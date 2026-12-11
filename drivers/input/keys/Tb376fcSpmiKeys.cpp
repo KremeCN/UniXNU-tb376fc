@@ -292,7 +292,7 @@ int xnuPsciHaltRestartCallback(unsigned int type) {
     return 0;
 }
 
-void installPsciHaltRestartIfRequested() {
+[[maybe_unused]] void installPsciHaltRestartIfRequested() {
     int32_t enablePsci = 1;
     (void)PE_parse_boot_argn("tb376fc-psci-reset", &enablePsci, sizeof(enablePsci));
     if (enablePsci == 0) {
@@ -884,7 +884,7 @@ void Tb376fcSpmiKeysService::free() {
 
 namespace {
 Tb376fcSpmiKeysService *gKeysService = nullptr;
-uint32_t gKeysStartOnce = 0U;
+[[maybe_unused]] uint32_t gKeysStartOnce = 0U;
 }  // namespace
 
 extern "C" void tb376fc_spmi_keys_probe(void) {

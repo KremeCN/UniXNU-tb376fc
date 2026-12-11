@@ -2885,7 +2885,7 @@ static void publishProbeTelemetry(const Tb376fcBtProbeResult &res) {
 }
 
 #include "bt_bridge.inc"
-#include "batch5_gpu_hook.inc"
+#include "bt_gpu_hook.inc"
 #include "bt_hw_verify.inc"
 
 }  // namespace

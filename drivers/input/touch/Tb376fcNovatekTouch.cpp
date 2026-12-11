@@ -179,12 +179,12 @@ inline bool isDisplayDsiUlps() {
 #endif
 }
 
-inline bool touchIsDisplayLiveAwake() {
+[[maybe_unused]] inline bool touchIsDisplayLiveAwake() {
     return tb376fcTddiIsDisplayLiveAwake(
         isDisplayPanelPowered(), isDisplayDcsAsleep(), isDisplayDsiUlps());
 }
 
-inline bool isSmartCoverClosed() {
+[[maybe_unused]] inline bool isSmartCoverClosed() {
 #if !defined(TB376FC_TOUCH_HOST_TEST) && defined(TB376FC_WITH_ORIGINAL_HID_ABI)
     if (&tb376fc_hid2_hall_mask == nullptr) return false;
     return (__atomic_load_n(&tb376fc_hid2_hall_mask, __ATOMIC_ACQUIRE) & 1U) != 0U;
@@ -193,7 +193,7 @@ inline bool isSmartCoverClosed() {
 #endif
 }
 
-inline bool isDisplayWakeInProgress() {
+[[maybe_unused]] inline bool isDisplayWakeInProgress() {
 #if !defined(TB376FC_TOUCH_HOST_TEST) && defined(TB376FC_WITH_ORIGINAL_HID_ABI)
     if (&tb376fc_display_wake_in_progress == nullptr) return false;
     return tb376fc_display_wake_in_progress() != 0U;
@@ -202,7 +202,7 @@ inline bool isDisplayWakeInProgress() {
 #endif
 }
 
-inline bool isSmartCoverOpenHoldoffFromSensor() {
+[[maybe_unused]] inline bool isSmartCoverOpenHoldoffFromSensor() {
 #if !defined(TB376FC_TOUCH_HOST_TEST) && defined(TB376FC_WITH_ORIGINAL_HID_ABI)
     if (&tb376fc_hid2_smart_cover_open_holdoff_active == nullptr) return false;
     return tb376fc_hid2_smart_cover_open_holdoff_active() != 0U;
@@ -223,11 +223,11 @@ inline uint64_t touchNowNs() {
 #endif
 }
 
-inline uint64_t touchNowMs() {
+[[maybe_unused]] inline uint64_t touchNowMs() {
     return touchNowNs() / 1000000ULL;
 }
 
-inline void bumpStylusActivitySeq() {
+[[maybe_unused]] inline void bumpStylusActivitySeq() {
     uint32_t seq = native_touch_seq;
     if ((seq & 1U) != 0U) {
         seq++;
@@ -236,7 +236,7 @@ inline void bumpStylusActivitySeq() {
     __atomic_store_n(&tb376fc_promo_boost_req, 1U, __ATOMIC_RELEASE);
 }
 
-inline uint32_t curBacklightLevel() {
+[[maybe_unused]] inline uint32_t curBacklightLevel() {
 #if !defined(TB376FC_TOUCH_HOST_TEST) && defined(TB376FC_WITH_ORIGINAL_HID_ABI)
     return __atomic_load_n(&tb376fc_bl_level, __ATOMIC_ACQUIRE);
 #else
@@ -244,7 +244,7 @@ inline uint32_t curBacklightLevel() {
 #endif
 }
 
-inline uint32_t curBacklightSvcReqs() {
+[[maybe_unused]] inline uint32_t curBacklightSvcReqs() {
 #if !defined(TB376FC_TOUCH_HOST_TEST) && defined(TB376FC_WITH_ORIGINAL_HID_ABI)
     return __atomic_load_n(&tb376fc_bl_svc_requests, __ATOMIC_ACQUIRE);
 #else

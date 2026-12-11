@@ -2895,30 +2895,6 @@ uint64_t nextSensorTimestampTicks() {
     }
 }
 
-#ifdef TB376FC_WITH_ORIGINAL_HID_ABI
-// Zero-vtable-mutation PAC bridge for TB376FCAmbientLightSensor's IOHIDEventDriver.
-// IOHIDEventDriver::parseElements has no ALS parser on 24A446, so we resolve Apple's own
-// IOHIDEventService::dispatchAmbientLightSensorEvent (origDispatch + 0x11714, verified
-// BTI+PACIBSP + BL target == origDispatch + 0x14d0) from the matched IOHIDEventDriver's
-// PAC-authenticated slot 198 (0x1134) WITHOUT mutating drv's ROM vtable!
-static constexpr uint64_t kAlsDispatchFromDispatchOff = 0x11714ULL;
-static constexpr uint64_t kAlsCtorFromDispatchOff     = 0x14d0ULL;
-static constexpr uint32_t kArm64InsnBtiC              = 0xd503245fU;
-static constexpr uint32_t kArm64InsnPacibsp           = 0xd503237fU;
-
-void      *gAlsDispatchFn       = nullptr;
-void      *gAlsCtorFn           = nullptr;
-void      *gAlsOrigDispatchFn   = nullptr;
-IOService *gAlsWrappedDrvObj    = nullptr;
-uint32_t   gAlsBridgeInstalling = 0U;
-uint32_t   gAlsLastLux          = 300U;
-uint32_t   gAlsLastMlux         = 300000U;
-uint32_t   gAlsLastCh0          = 5500U;
-uint32_t   gAlsLastCx           = 0U;
-uint32_t   gAlsLastCy           = 0U;
-uint32_t   gAlsHidDispatchCount = 0U;
-uint64_t   gAlsLastDispatchNs   = 0ULL;
-
 static bool tb376fcAlsTrueToneEnabled() {
     static uint32_t sInit = 0U;
     static uint32_t sEn = 1U;
@@ -2998,6 +2974,30 @@ static void publishTrueToneDtHarmonyNode() {
           chk ? 1U : 0U);
     OSSafeReleaseNULL(chk);
 }
+
+#ifdef TB376FC_WITH_ORIGINAL_HID_ABI
+// Zero-vtable-mutation PAC bridge for TB376FCAmbientLightSensor's IOHIDEventDriver.
+// IOHIDEventDriver::parseElements has no ALS parser on 24A446, so we resolve Apple's own
+// IOHIDEventService::dispatchAmbientLightSensorEvent (origDispatch + 0x11714, verified
+// BTI+PACIBSP + BL target == origDispatch + 0x14d0) from the matched IOHIDEventDriver's
+// PAC-authenticated slot 198 (0x1134) WITHOUT mutating drv's ROM vtable!
+static constexpr uint64_t kAlsDispatchFromDispatchOff = 0x11714ULL;
+static constexpr uint64_t kAlsCtorFromDispatchOff     = 0x14d0ULL;
+static constexpr uint32_t kArm64InsnBtiC              = 0xd503245fU;
+static constexpr uint32_t kArm64InsnPacibsp           = 0xd503237fU;
+
+void      *gAlsDispatchFn       = nullptr;
+void      *gAlsCtorFn           = nullptr;
+void      *gAlsOrigDispatchFn   = nullptr;
+IOService *gAlsWrappedDrvObj    = nullptr;
+uint32_t   gAlsBridgeInstalling = 0U;
+uint32_t   gAlsLastLux          = 300U;
+uint32_t   gAlsLastMlux         = 300000U;
+uint32_t   gAlsLastCh0          = 5500U;
+uint32_t   gAlsLastCx           = 0U;
+uint32_t   gAlsLastCy           = 0U;
+uint32_t   gAlsHidDispatchCount = 0U;
+uint64_t   gAlsLastDispatchNs   = 0ULL;
 
 static inline uint64_t alsBlendPacDisc(const void *addr, uint16_t disc) {
     return (reinterpret_cast<uint64_t>(addr) & 0x0000ffffffffffffULL) |
@@ -4772,6 +4772,7 @@ int tb376fc_hid2_feed_qsh_glink_rx(const uint8_t *pkt, size_t len) {
         seq    = ++rt->pubSeq;
         lux    = rt->qshState.illuminanceLux;
         mlux   = rt->qshState.illuminanceMlux;
+        (void)mlux;
         cct    = rt->qshState.colorTempK;
         liveCx = rt->qshState.chromaticityX1e4;
         liveCy = rt->qshState.chromaticityY1e4;

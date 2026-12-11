@@ -32,9 +32,9 @@ static constexpr unsigned kLegacyDefaultSurface=7000;
 #define opaque182 opaque182_163895
 #define opaque183 opaque183_122311
 #define opaque184 opaque184_100232
-#define opaque185 opaque185_166234
+#define setDisplayDevice setDisplayDevice_158294
 #define isMainDisplay isMainDisplay_177863
-#define opaque187 opaque187_160122
+#define setDigitalOutMode setDigitalOutMode_115863
 #define opaque188 opaque188_200749
 #define opaque189 opaque189_315084
 #define getDotPitch getDotPitch_135996
@@ -50,7 +50,7 @@ static constexpr unsigned kLegacyDefaultSurface=7000;
 #define opaque200 opaque200_165201
 #define opaque201 opaque201_197509
 #define opaque202 opaque202_183060
-#define opaque203 opaque203_115630
+#define setGammaTable setGammaTable_218985
 #define getMatrix getMatrix_113028
 #define setMatrix setMatrix_343848
 #define opaque206 opaque206_110667
@@ -76,7 +76,7 @@ static constexpr unsigned kLegacyDefaultSurface=7000;
 #define opaque226 opaque226_170734
 #define opaque227 opaque227_154445
 #define opaque228 opaque228_121163
-#define opaque229 opaque229_334550
+#define getBlock getBlock_116872
 #define opaque230 opaque230_374177
 #define opaque231 opaque231_131072
 #define opaque232 opaque232_101963
@@ -295,9 +295,9 @@ public:
  virtual __attribute__((deprecated("Unclassified ABI: never call from source"))) void opaque182();
  virtual __attribute__((deprecated("Unclassified ABI: never call from source"))) void opaque183();
  virtual __attribute__((deprecated("Unclassified ABI: never call from source"))) void opaque184();
- virtual __attribute__((deprecated("Unclassified ABI: never call from source"))) void opaque185();
+ virtual IOReturn setDisplayDevice(uint32_t);
  virtual bool isMainDisplay();
- virtual __attribute__((deprecated("Unclassified ABI: never call from source"))) void opaque187();
+ virtual IOReturn setDigitalOutMode(uint32_t, uint32_t);
  virtual __attribute__((deprecated("Unclassified ABI: never call from source"))) void opaque188();
  virtual __attribute__((deprecated("Unclassified ABI: never call from source"))) void opaque189();
  virtual IOReturn getDotPitch(uint32_t *);
@@ -313,7 +313,7 @@ public:
  virtual __attribute__((deprecated("Unclassified ABI: never call from source"))) void opaque200();
  virtual __attribute__((deprecated("Unclassified ABI: never call from source"))) void opaque201();
  virtual __attribute__((deprecated("Unclassified ABI: never call from source"))) void opaque202();
- virtual __attribute__((deprecated("Unclassified ABI: never call from source"))) void opaque203();
+ virtual IOReturn setGammaTable(const void *);
  virtual IOReturn getMatrix(uint32_t, void *);
  virtual IOReturn setMatrix(uint32_t, const void *);
  virtual __attribute__((deprecated("Unclassified ABI: never call from source"))) void opaque206();
@@ -339,7 +339,7 @@ public:
  virtual __attribute__((deprecated("Unclassified ABI: never call from source"))) void opaque226();
  virtual __attribute__((deprecated("Unclassified ABI: never call from source"))) void opaque227();
  virtual __attribute__((deprecated("Unclassified ABI: never call from source"))) void opaque228();
- virtual __attribute__((deprecated("Unclassified ABI: never call from source"))) void opaque229();
+ virtual IOReturn getBlock(task_t, uint32_t, uint32_t, const uint64_t *, uint32_t, void *, uint32_t);
  virtual __attribute__((deprecated("Unclassified ABI: never call from source"))) void opaque230();
  virtual __attribute__((deprecated("Unclassified ABI: never call from source"))) void opaque231();
  virtual __attribute__((deprecated("Unclassified ABI: never call from source"))) void opaque232();

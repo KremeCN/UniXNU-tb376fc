@@ -44,7 +44,7 @@ public:
     virtual IOReturn _ioa2Slot181_035d3();                                                                   // 181: 0xe879
     virtual IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory);   // 182: 0x3ebf
     virtual IOReturn setControlValue(UInt32 controlID, UInt32 value, UInt32 *outValue);                      // 183: 0x7d05
-    virtual IOReturn _ioa2Slot184_04e7b();                                                                   // 184: 0x095f
+    virtual IOReturn _ioa2SetMultiControlValue_032b1(const void *inStruct, void *outStruct, size_t inSize, size_t *outSize); // 184: 0x095f
     virtual IOReturn _ioa2Slot185_0231a();                                                                   // 185: 0x5131
     virtual IOReturn _ioa2Slot186_0af16();                                                                   // 186: 0x9864
     virtual IOReturn _ioa2Slot187_22d76();                                                                   // 187: 0xb7ce
@@ -56,7 +56,7 @@ public:
     virtual IOReturn _ioa2ClientMemoryForStream_0c914(UInt32 streamID, IOOptionBits *options, IOMemoryDescriptor **memory); // 193: 0xc245
     virtual IOReturn _ioa2Slot194_0724b();                                                                   // 194: 0xced1
     virtual IOReturn _ioa2Slot195_09270();                                                                   // 195: 0xdd2a
-    virtual IOReturn _ioa2Slot196_1376f();                                                                   // 196: 0xf90c
+    virtual IOReturn _ioa2PerformConfigChange_04617(const void *notification);                               // 196: 0xf90c
 };
 
 static_assert(sizeof(IOService) == 0x88u, "24A446 IOService instance size must be 0x88");

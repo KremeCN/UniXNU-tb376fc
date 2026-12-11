@@ -7094,7 +7094,7 @@ OSDefineMetaClassAndStructors(Tb376fcUsbHidDevice, TB376FC_OTGHID_BASE)
 
 namespace {
 
-void copyTrimmedAscii(char *dst, size_t dstCap, const char *src, const char *fallback) {
+[[maybe_unused]] void copyTrimmedAscii(char *dst, size_t dstCap, const char *src, const char *fallback) {
     if (!dst || dstCap == 0U) {
         return;
     }
