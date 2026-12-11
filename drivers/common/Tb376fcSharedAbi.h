@@ -199,13 +199,24 @@ void     tb376fc_dp_altmode_stop(void);
 void     tb376fc_dp_audio_note_speaker_uc(uint32_t type, int rc, int pid, const char *proc_name);
 
 /* --------------------------------------------------------------------------
- * 9. Cross-Subsystem Weak/Optional Integration Hooks
- *    Implemented by sibling drivers (GPU, IMU, camera, haptics) when linked
- *    into a unified kernel image.
+ * 9. Camera CAMSS Kernel Driver
+ *    Defined in drivers/camera/kernel/Tb376fcCameraXnu.cpp
+ * -------------------------------------------------------------------------- */
+extern volatile int      tb376fc_cam_status;
+extern volatile uint32_t tb376fc_cam_mode;
+extern volatile uint32_t tb376fc_cam_rear_id;
+extern volatile uint32_t tb376fc_cam_front_id;
+extern volatile uint32_t tb376fc_cam_audit_off;
+
+int  tb376fc_camera_start(void);
+void tb376fc_camera_will_sleep(void);
+
+/* --------------------------------------------------------------------------
+ * 10. Cross-Subsystem Weak/Optional Integration Hooks
+ *     Implemented by sibling drivers (GPU, IMU, haptics) when linked
+ *     into a unified kernel image.
  * -------------------------------------------------------------------------- */
 int      tb376fc_imu_start(void);
-int      tb376fc_camera_start(void);
-void     tb376fc_camera_will_sleep(void);
 int      tb376fc_vib_probe_run(void);
 uint32_t tb376fc_gpu_get_pwr_telemetry(uint8_t *out_opp);
 
