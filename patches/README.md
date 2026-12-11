@@ -32,8 +32,8 @@ Apply top-level patches in `patches/unixnu/series` order (`git apply --check` / 
 
 ---
 
-## `patches/xnu/` (12 patches)
-Apply cumulatively in `patches/xnu/series` order (`patch -p1 --fuzz=0`) on top of `xnu-12377@7b12379`. Every cumulative prefix compiles cleanly.
+## `patches/xnu/` (22 patches)
+Apply cumulatively in `patches/xnu/series` order (`patch -p1 --fuzz=0`) on top of `xnu-12377@7b12379`. Every cumulative prefix compiles cleanly. (`iokit/KernelConfigTables.cpp` compiles verbatim from upstream `xnu-12377@7b12379` with `-UXNU_NATIVE_VIRTIO_BLOCK -DXNU_NATIVE_RAM_BLOCK=1`.)
 
 | Patch | Files | +/- | Description |
 |---|---|---|---|
@@ -49,6 +49,16 @@ Apply cumulatively in `patches/xnu/series` order (`patch -p1 --fuzz=0`) on top o
 | `patches/xnu/0010-bsd-kern-exec-boot-runtime-hooks.patch` | `bsd/kern/tb376fc_ngpu_stamp.h`, `bsd/kern/kern_exec.c` | `+4591/-24` | Boot/runtime hooks in `kern_exec` (`NGPUADD2` stamp, exec-redirect, cache-cleaner guard, `launchd` policy) |
 | `patches/xnu/0011-bsd-hvg-sysctl-vmm-mask.patch` | `bsd/kern/hvg_sysctl.c` | `+61/-0` | Mask `kern.hv_vmm_present=0` for `backboardd`, `bluetoothd`, `cameracaptured`, and `audiomxd` |
 | `patches/xnu/0012-bsd-kern-exit-corpse-cap-and-crash-diag.patch` | `bsd/kern/tb376fc_crash_diag.h`, `bsd/kern/kern_exit.c` | `+164/-0` | VM corpse creation cap (`tb376fc-corpse-cap`) and rate-limited crash backtrace telemetry |
+| `patches/xnu/0013-iokit-bsd-init-tb376fc-platform-bootstrap.patch` | `iokit/bsddev/IOKitBSDInit.cpp` | `+512/-0` | TB376FC platform driver bootstrap sequence in `IOKitBSDInit` |
+| `patches/xnu/0014-iokit-userclient-bt-prodid-and-sandbox-grant.patch` | `iokit/Kernel/IOUserClient.cpp`, `osfmk/kern/ipc_kobject.c` | `+180/-5` | Bluetooth product-ID isolation and `NativeSandboxGrant` UserClient authorization |
+| `patches/xnu/0015-libclosure-arm64e-pac-block-descriptor.patch` | `libkern/libclosure/runtime.cpp` | `+82/-20` | `arm64e` pointer-authenticated block descriptor handling in `libclosure` |
+| `patches/xnu/0016-bsd-bindfs-applications-self-merge.patch` | `bsd/miscfs/bindfs/bind_vnops.c` | `+416/-7` | Applications directory self-merge union in `bindfs` |
+| `patches/xnu/0017-vm-native-swap-compressor-and-backing-store.patch` | `osfmk/vm/vm_compressor{,_backing_store}.c`, `bsd/vm/vm_compressor_backing_file.c`, `osfmk/vm/vm_pageout.c` | `+516/-41` | Native APFS swap backing store and VM compressor responsiveness tuning |
+| `patches/xnu/0018-pexpert-bootargs-default-fallback.patch` | `pexpert/gen/bootargs.c` | `+86/-2` | Default TB376FC boot-arg fallback when omitted (with `tb376fc-defaults=0` kill-switch) |
+| `patches/xnu/0019-pexpert-arm-virtual-timebase-24mhz.patch` | `pexpert/arm/pe_identify_machine.c` | `+44/-0` | 24 MHz ARM virtual timebase reporting for SM8735P |
+| `patches/xnu/0020-osfmk-serial-console-usb-debug-tap.patch` | `osfmk/console/serial_console.c` | `+12/-0` | Non-blocking USB debug ring mirror hook in kernel console output |
+| `patches/xnu/0021-bsd-kern-proc-kqworkloop-limits-sentinel.patch` | `bsd/kern/kern_proc.c` | `+4/-2` | `kqworkloop` process limits sentinel guard |
+| `patches/xnu/0022-iokit-ioservice-storage-epoch-barrier.patch` | `iokit/Kernel/IOService.cpp` | `+42/-12` | Storage matching epoch barrier in `IOService` |
 
 ---
 

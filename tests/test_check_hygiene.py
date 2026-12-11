@@ -247,6 +247,32 @@ class TestCheckHygiene(unittest.TestCase):
                     f"Expected phase-tag-symbol violation for {sample!r}, got {v}",
                 )
 
+    def test_sprint_prefix_filenames_blocked(self) -> None:
+        blocked = [
+            "drivers/storage/" + "M" + "4VerifiedMemory.c",
+            "drivers/audio/" + "P" + "14Audio.cpp",
+            "tools/" + "R" + "12Pack.py",
+            "tools/" + "Wave" + "2Helper.py",
+            "tools/" + "Stage" + "6Loader.S",
+        ]
+        for path in blocked:
+            with self.subTest(path=path):
+                v = check_hygiene.scan_path_name(path)
+                self.assertTrue(
+                    any(x.rule == "path-sprint-prefix" for x in v),
+                    f"Expected path-sprint-prefix violation for {path!r}, got {v}",
+                )
+
+        allowed = [
+            "drivers/storage/Tb376fcVerifiedMemory.c",
+            "drivers/storage/Tb376fcMemoryBounds.h",
+            "drivers/display/dpu/LegacyDisplaySupport.cpp",
+            "tools/codesign4k.py",
+        ]
+        for path in allowed:
+            with self.subTest(path=path):
+                self.assertEqual(check_hygiene.scan_path_name(path), [])
+
     def test_repository_itself_is_clean(self) -> None:
         count, violations = check_hygiene.scan_repository(REPO_ROOT)
         self.assertGreaterEqual(count, 3)

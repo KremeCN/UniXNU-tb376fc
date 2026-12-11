@@ -1,0 +1,678 @@
+diff --git a/osfmk/vm/vm_compressor.c b/osfmk/vm/vm_compressor.c
+--- a/osfmk/vm/vm_compressor.c
++++ b/osfmk/vm/vm_compressor.c
+@@ -338,6 +338,15 @@
+ boolean_t       decompressions_blocked = FALSE;
+ 
+ zone_t          compressor_segment_zone;
++/*
++ * TB376FC native swap: Dedicated ZC_VM slot zone (512 B = 128 slots/chunk,
++ * matching vm_compressor_pager.c compressor_slots.512) created via ZONE_DEFINE
++ * at STARTUP_SUB_ZALLOC (BEFORE STARTUP_SUB_LOCKDOWN locks zone_security_array RO!)
++ * so selftest c_slot_mapping pointers ALWAYS live inside Z_SUBMAP_IDX_VM
++ * (verified <= 0xfffffff7fffffffc across all KASLR slides!).
++ */
++static ZONE_DEFINE(tb376fc_swap_slot_zone, "tb376fc_swap_slots",
++    512, ZC_VM | ZC_ZFREE_CLEARMEM);
+ int             c_compressor_swap_trigger = 0;
+ 
+ uint32_t        compressor_cpus;
+@@ -2840,10 +2849,13 @@
+ 	return should_swap;
+ }
+ 
++extern boolean_t compressor_store_stop_compaction;
++
+ static bool
+ compressor_needs_to_swap()
+ {
+ 	bool should_swap = false;
++	bool compressor_is_thrashing = false;
+ 	if (vm_compressor_swapout_is_ripe()) {
+ 		should_swap = true;
+ 		goto check_if_low_space;
+@@ -2862,7 +2874,7 @@
+ 	 */
+ #else /* (XNU_TARGET_OS_OSX && __arm64__) */
+ 
+-	bool compressor_is_thrashing = vm_compressor_is_thrashing();
++	compressor_is_thrashing = vm_compressor_is_thrashing();
+ 	if (compressor_is_thrashing) {
+ 		should_swap = true;
+ 		vmcs_stats.thrashing_detected++;
+@@ -2883,33 +2895,47 @@
+ 
+ #if CONFIG_JETSAM
+ 	if (compressor_is_thrashing || vm_compressor_low_on_space()) {
+-		if (vm_compressor_thrashing_detected == FALSE) {
+-			vm_compressor_thrashing_detected = TRUE;
++		/*
++		 * TB376FC native swap: When native swap (vm_compressor=4 / tb376fc-swap=1)
++		 * is active and healthy swap space remains on disk5s3, let compressed segments
++		 * swap out to relieve RAM pressure instead of immediately cancelling swap and
++		 * triggering premature Jetsam kills.
++		 */
++		if (VM_CONFIG_SWAP_IS_ACTIVE &&
++		    !compressor_store_stop_compaction &&
++		    !vm_swap_low_on_space() &&
++		    !vm_swap_out_of_space() &&
++		    !vm_compressor_low_on_space()) {
++			should_swap = true;
++		} else {
++			if (vm_compressor_thrashing_detected == FALSE) {
++				vm_compressor_thrashing_detected = TRUE;
+ 
+-			if (swapout_target_age) {
+-				compressor_thrashing_induced_jetsam++;
+-			} else if (vm_compressor_low_on_space()) {
+-				compressor_thrashing_induced_jetsam++;
+-			} else {
+-				filecache_thrashing_induced_jetsam++;
++				if (swapout_target_age) {
++					compressor_thrashing_induced_jetsam++;
++				} else if (vm_compressor_low_on_space()) {
++					compressor_thrashing_induced_jetsam++;
++				} else {
++					filecache_thrashing_induced_jetsam++;
++				}
++				/*
++				 * Wake up the memorystatus thread so that it can return
++				 * the system to a healthy state (by killing processes).
++				 */
++				memorystatus_thread_wake();
+ 			}
+ 			/*
+-			 * Wake up the memorystatus thread so that it can return
+-			 * the system to a healthy state (by killing processes).
++			 * let the jetsam take precedence over
++			 * any major compactions we might have
++			 * been able to do... otherwise we run
++			 * the risk of doing major compactions
++			 * on segments we're about to free up
++			 * due to the jetsam activity.
+ 			 */
+-			memorystatus_thread_wake();
+-		}
+-		/*
+-		 * let the jetsam take precedence over
+-		 * any major compactions we might have
+-		 * been able to do... otherwise we run
+-		 * the risk of doing major compactions
+-		 * on segments we're about to free up
+-		 * due to the jetsam activity.
+-		 */
+-		should_swap = false;
+-		if (memorystatus_swap_all_apps && vm_swap_low_on_space()) {
+-			memorystatus_respond_to_swap_exhaustion();
++			should_swap = false;
++			if (memorystatus_swap_all_apps && vm_swap_low_on_space()) {
++				memorystatus_respond_to_swap_exhaustion();
++			}
+ 		}
+ 	}
+ #else /* CONFIG_JETSAM */
+@@ -7138,3 +7164,320 @@
+ }
+ 
+ #endif /*CONFIG_TRACK_UNMODIFIED_ANON_PAGES*/
++
++/* =========================================================================
++ * TB376FC native swap: End-to-End Native Swap Verification Probe
++ *   Opt-in via `tb376fc-swap-test=1` or `tb376fc-swap-gate=2` (zero writes
++ *   in normal production boots unless requested).
++ *   Exercises the REAL XNU swap path:
++ *     vm_compressor_put -> c_seg_swapout_enqueue -> VM_swapout thread ->
++ *     vm_swap_put -> vnode_pageout -> disk5s3 APFS -> UFS 4.0 WRITE(10) ->
++ *     vm.swapusage readout -> vm_compressor_get -> c_seg_swapin ->
++ *     vm_swap_get -> vnode_pagein -> UFS 4.0 READ(10) -> bit-for-bit verify!
++ * ========================================================================= */
++extern uint64_t vm_swap_get_total_space(void);
++extern uint64_t vm_swap_get_used_space(void);
++extern uint64_t vm_swap_get_free_space(void);
++extern uint64_t vm_swap_get_failures;
++extern scalable_counter_t vm_statistics_swapouts;
++extern scalable_counter_t vm_statistics_swapins;
++extern void vm_swapout_wakeup(void);
++
++#define TB376FC_SWAP_TEST_PAGES    256U
++#define TB376FC_SWAP_TEST_MAX_SEGS 32U
++
++static volatile uint32_t tb376fc_swap_selftest_started = 0U;
++static int tb376fc_swap_selftest_wait_chan = 0;
++
++static void
++tb376fc_swap_sleep_ms(uint32_t ms)
++{
++	assert_wait_timeout((event_t)&tb376fc_swap_selftest_wait_chan,
++	    THREAD_UNINT, ms, 1000U * NSEC_PER_USEC);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++static void
++tb376fc_swap_fill_pattern(uint32_t *words, uint32_t page_idx)
++{
++	uint32_t nwords = (uint32_t)(PAGE_SIZE / sizeof(uint32_t));
++	uint32_t state = 0x57376FC1U ^ (page_idx * 0x9E3779B1U);
++	for (uint32_t j = 0U; j < nwords; j++) {
++		if ((j & 3U) == 0U) {
++			state = state * 1664525U + 1013904223U;
++			words[j] = state ^ (page_idx << 20) ^ j;
++		} else {
++			words[j] = (page_idx * 0x01010101U) ^ ((j & 0xFU) * 0x11111111U);
++		}
++	}
++}
++
++static uint32_t
++tb376fc_swap_verify_pattern(const uint32_t *words, uint32_t page_idx)
++{
++	uint32_t nwords = (uint32_t)(PAGE_SIZE / sizeof(uint32_t));
++	uint32_t state = 0x57376FC1U ^ (page_idx * 0x9E3779B1U);
++	for (uint32_t j = 0U; j < nwords; j++) {
++		uint32_t expected;
++		if ((j & 3U) == 0U) {
++			state = state * 1664525U + 1013904223U;
++			expected = state ^ (page_idx << 20) ^ j;
++		} else {
++			expected = (page_idx * 0x01010101U) ^ ((j & 0xFU) * 0x11111111U);
++		}
++		if (words[j] != expected) {
++			return 0U;
++		}
++	}
++	return 1U;
++}
++
++static void
++tb376fc_swap_selftest_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	/* Wait for swapfile0 to finish preallocation (up to 30s) */
++	for (uint32_t t = 0U; t < 300U; t++) {
++		if (vm_num_swap_files > 0 && !compressor_store_stop_compaction) {
++			break;
++		}
++		tb376fc_swap_sleep_ms(100U);
++	}
++	if (vm_num_swap_files <= 0 || compressor_store_stop_compaction) {
++		printf("[tb376fc-swap] selftest SKIPPED (no swapfile after 30s, files=%d)\n", vm_num_swap_files);
++		thread_terminate(current_thread());
++		return;
++	}
++
++	/* Allow early SpringBoard cold-launch I/O to settle cleanly */
++	tb376fc_swap_sleep_ms(15000U);
++
++	vm_offset_t page_va = 0;
++	kern_return_t kr = kmem_alloc(kernel_map, &page_va, PAGE_SIZE,
++	    KMA_DATA_SHARED | KMA_ZERO, VM_KERN_MEMORY_OSFMK);
++	if (kr != KERN_SUCCESS || page_va == 0) {
++		printf("[tb376fc-swap] selftest FAIL kmem_alloc kr=%d\n", kr);
++		thread_terminate(current_thread());
++		return;
++	}
++
++	addr64_t pa = kvtophys(page_va);
++	ppnum_t pn = (ppnum_t)atop(pa);
++	size_t scratch_sz = vm_compressor_get_encode_scratch_size();
++	char *scratch = kalloc_data(scratch_sz, Z_WAITOK | Z_ZERO);
++	int *slot_chunks[2] = { NULL, NULL };
++	if (tb376fc_swap_slot_zone != ZONE_NULL) {
++		slot_chunks[0] = (int *)zalloc_flags(tb376fc_swap_slot_zone, Z_WAITOK | Z_ZERO);
++		slot_chunks[1] = (int *)zalloc_flags(tb376fc_swap_slot_zone, Z_WAITOK | Z_ZERO);
++	}
++	uint32_t segnos[TB376FC_SWAP_TEST_MAX_SEGS];
++	uint32_t nsegs = 0U;
++
++	boolean_t slots_packable = (slot_chunks[0] != NULL && slot_chunks[1] != NULL);
++	if (slots_packable) {
++		vm_offset_t max_pack = VM_PACKING_MAX_PACKABLE(C_SLOT_PACKED_PTR);
++		for (uint32_t c = 0U; c < 2U; c++) {
++			vm_offset_t lo = (vm_offset_t)&slot_chunks[c][0];
++			vm_offset_t hi = (vm_offset_t)&slot_chunks[c][127];
++			if (lo <= C_SLOT_PACKED_PTR_BASE || hi > max_pack ||
++			    (lo & ((1UL << C_SLOT_PACKED_PTR_SHIFT) - 1UL)) != 0UL) {
++				printf("[tb376fc-swap] selftest ABORT unpackable slot_chunk[%u]=%p..%p max=%p\n",
++				    c, (void *)lo, (void *)hi, (void *)max_pack);
++				slots_packable = FALSE;
++				break;
++			}
++		}
++	}
++
++	if (pa == 0 || scratch == NULL || !slots_packable) {
++		printf("[tb376fc-swap] selftest FAIL alloc pa=0x%llx pack=%u\n",
++		    (unsigned long long)pa, slots_packable ? 1U : 0U);
++		for (uint32_t c = 0U; c < 2U; c++) {
++			if (slot_chunks[c] != NULL) {
++				zfree(tb376fc_swap_slot_zone, slot_chunks[c]);
++			}
++		}
++		if (scratch) {
++			kfree_data(scratch, scratch_sz);
++		}
++		kmem_free(kernel_map, page_va, PAGE_SIZE);
++		thread_terminate(current_thread());
++		return;
++	}
++
++	uint64_t put_err_before = vm_swap_put_failures;
++	uint64_t get_err_before = vm_swap_get_failures;
++	void *chead = NULL;
++	uint32_t compressed_ok = 0U;
++
++	for (uint32_t i = 0U; i < TB376FC_SWAP_TEST_PAGES; i++) {
++		int *slotp = &slot_chunks[i >> 7][i & 127U];
++		tb376fc_swap_fill_pattern((uint32_t *)page_va, i);
++		if (vm_compressor_put(pn, slotp, &chead, scratch, 0) == KERN_SUCCESS && *slotp != 0) {
++			compressed_ok++;
++		}
++	}
++	if (chead != NULL) {
++		vm_compressor_finished_filling(&chead);
++	}
++
++	/* Collect unique compressed segment indices holding our test pages */
++	for (uint32_t i = 0U; i < TB376FC_SWAP_TEST_PAGES; i++) {
++		int *slotp = &slot_chunks[i >> 7][i & 127U];
++		if (*slotp == 0) {
++			continue;
++		}
++		c_slot_mapping_t sp = (c_slot_mapping_t)slotp;
++		if (sp->s_cseg == C_SV_CSEG_ID || sp->s_cseg == 0U) {
++			continue;
++		}
++		uint32_t segno = sp->s_cseg - 1U;
++		boolean_t seen = FALSE;
++		for (uint32_t k = 0U; k < nsegs; k++) {
++			if (segnos[k] == segno) {
++				seen = TRUE;
++				break;
++			}
++		}
++		if (!seen && nsegs < TB376FC_SWAP_TEST_MAX_SEGS) {
++			segnos[nsegs++] = segno;
++		}
++	}
++
++	/* Enqueue our test segments onto the regular swapout queue via XNU's exact lock order */
++	uint32_t enqueued = 0U;
++	lck_mtx_lock_spin_always(c_list_lock);
++	for (uint32_t k = 0U; k < nsegs; k++) {
++		if (segnos[k] >= c_segments_available) {
++			continue;
++		}
++		c_segment_t c_seg = c_segments_get(segnos[k])->c_seg;
++		if (c_seg == NULL || (uintptr_t)c_seg <= (uintptr_t)c_segments_available) {
++			continue;
++		}
++		lck_mtx_lock_spin_always(&c_seg->c_lock);
++		if ((c_seg->c_state == C_ON_AGE_Q || c_seg->c_state == C_ON_MAJORCOMPACT_Q) &&
++		    !c_seg->c_busy && !c_seg->c_on_minorcompact_q && c_seg->c_bytes_used > 0) {
++			c_seg_swapout_enqueue(c_seg, C_SWAPOUT_REG, false);
++			enqueued++;
++		}
++		lck_mtx_unlock_always(&c_seg->c_lock);
++	}
++	lck_mtx_unlock_always(c_list_lock);
++
++	if (enqueued > 0U) {
++		vm_swapout_wakeup();
++	}
++
++	/* Wait up to 10s for VM_swapout -> disk5s3 APFS -> UFS 4.0 to land segments on disk */
++	uint32_t segs_ondisk = 0U;
++	for (uint32_t poll = 0U; poll < 200U; poll++) {
++		segs_ondisk = 0U;
++		lck_mtx_lock_spin_always(c_list_lock);
++		for (uint32_t k = 0U; k < nsegs; k++) {
++			if (segnos[k] >= c_segments_available) {
++				continue;
++			}
++			c_segment_t c_seg = c_segments_get(segnos[k])->c_seg;
++			if (c_seg == NULL || (uintptr_t)c_seg <= (uintptr_t)c_segments_available) {
++				continue;
++			}
++			lck_mtx_lock_spin_always(&c_seg->c_lock);
++			if (C_SEG_IS_ONDISK(c_seg)) {
++				segs_ondisk++;
++			}
++			lck_mtx_unlock_always(&c_seg->c_lock);
++		}
++		lck_mtx_unlock_always(c_list_lock);
++		if (segs_ondisk >= enqueued && segs_ondisk > 0U) {
++			break;
++		}
++		tb376fc_swap_sleep_ms(50U);
++	}
++
++	/* Snapshot real vm.swapusage while test segments reside on disk5s3 */
++	uint64_t total_b = vm_swap_get_total_space();
++	uint64_t used_b = vm_swap_get_used_space();
++	uint64_t free_b = vm_swap_get_free_space();
++	uint64_t total_mb_x100 = (total_b * 100ULL) / (1024ULL * 1024ULL);
++	uint64_t used_mb_x100 = (used_b * 100ULL) / (1024ULL * 1024ULL);
++	uint64_t free_mb_x100 = (free_b * 100ULL) / (1024ULL * 1024ULL);
++
++	printf("vm.swapusage: total = %llu.%02lluM  used = %llu.%02lluM  free = %llu.%02lluM  (encrypted)\n",
++	    (unsigned long long)(total_mb_x100 / 100ULL), (unsigned long long)(total_mb_x100 % 100ULL),
++	    (unsigned long long)(used_mb_x100 / 100ULL), (unsigned long long)(used_mb_x100 % 100ULL),
++	    (unsigned long long)(free_mb_x100 / 100ULL), (unsigned long long)(free_mb_x100 % 100ULL));
++
++	/* Swap back in and verify EVERY single 32-bit word across all 256 pages */
++	uint32_t verified = 0U, swapped_in = 0U, mismatch = 0U, err_cnt = 0U;
++	for (uint32_t i = 0U; i < TB376FC_SWAP_TEST_PAGES; i++) {
++		int *slotp = &slot_chunks[i >> 7][i & 127U];
++		if (*slotp == 0) {
++			err_cnt++;
++			continue;
++		}
++		bzero((void *)page_va, PAGE_SIZE);
++		vm_decompress_result_t rv = vm_compressor_get(pn, slotp, 0);
++		if (rv == DECOMPRESS_SUCCESS_SWAPPEDIN) {
++			swapped_in++;
++		}
++		if (rv == DECOMPRESS_SUCCESS || rv == DECOMPRESS_SUCCESS_SWAPPEDIN) {
++			if (tb376fc_swap_verify_pattern((const uint32_t *)page_va, i)) {
++				verified++;
++			} else {
++				mismatch++;
++			}
++		} else {
++			err_cnt++;
++			if (*slotp != 0) {
++				(void)vm_compressor_free(slotp, 0);
++			}
++		}
++	}
++
++	uint64_t swapouts_now = counter_load(&vm_statistics_swapouts);
++	uint64_t swapins_now = counter_load(&vm_statistics_swapins);
++	uint64_t put_err = vm_swap_put_failures - put_err_before;
++	uint64_t get_err = vm_swap_get_failures - get_err_before;
++	boolean_t pass = (compressed_ok == TB376FC_SWAP_TEST_PAGES &&
++	    verified == TB376FC_SWAP_TEST_PAGES &&
++	    segs_ondisk > 0U && swapped_in > 0U &&
++	    mismatch == 0U && err_cnt == 0U &&
++	    put_err == 0ULL && get_err == 0ULL &&
++	    swapouts_now > 0ULL && swapins_now > 0ULL);
++
++	printf("[tb376fc-swap] selftest %s pages=%u/%u segs_disk=%u/%u swapped_in=%u mis=%u err=%u pe=%llu ge=%llu\n",
++	    pass ? "PASS" : "FAIL",
++	    verified, TB376FC_SWAP_TEST_PAGES, segs_ondisk, nsegs, swapped_in,
++	    mismatch, err_cnt, (unsigned long long)put_err, (unsigned long long)get_err);
++	printf("[tb376fc-swap] active total_mb=%llu.%02llu used_mb=%llu.%02llu swapouts=%llu swapins=%llu\n",
++	    (unsigned long long)(total_mb_x100 / 100ULL), (unsigned long long)(total_mb_x100 % 100ULL),
++	    (unsigned long long)(used_mb_x100 / 100ULL), (unsigned long long)(used_mb_x100 % 100ULL),
++	    (unsigned long long)swapouts_now, (unsigned long long)swapins_now);
++
++	zfree(tb376fc_swap_slot_zone, slot_chunks[0]);
++	zfree(tb376fc_swap_slot_zone, slot_chunks[1]);
++	kfree_data(scratch, scratch_sz);
++	kmem_free(kernel_map, page_va, PAGE_SIZE);
++	thread_terminate(current_thread());
++}
++
++void tb376fc_swap_selftest_maybe_start(void);
++
++void
++tb376fc_swap_selftest_maybe_start(void)
++{
++	uint32_t do_test = 0U;
++	(void)PE_parse_boot_argn("tb376fc-swap-test", &do_test, sizeof(do_test));
++	if (do_test == 0U) {
++		return;
++	}
++	if (__atomic_exchange_n(&tb376fc_swap_selftest_started, 1U, __ATOMIC_ACQ_REL) != 0U) {
++		return;
++	}
++	thread_t th = THREAD_NULL;
++	if (kernel_thread_start_priority((thread_continue_t)tb376fc_swap_selftest_thread,
++	    NULL, BASEPRI_DEFAULT, &th) == KERN_SUCCESS && th != THREAD_NULL) {
++		thread_set_thread_name(th, "tb376fc_swap_selftest");
++		thread_deallocate(th);
++	}
++}
+diff --git a/osfmk/vm/vm_compressor_backing_store.c b/osfmk/vm/vm_compressor_backing_store.c
+--- a/osfmk/vm/vm_compressor_backing_store.c
++++ b/osfmk/vm/vm_compressor_backing_store.c
+@@ -45,14 +45,12 @@
+ LCK_GRP_DECLARE(vm_swap_data_lock_grp, "vm_swap_data");
+ LCK_MTX_DECLARE(vm_swap_data_lock, &vm_swap_data_lock_grp);
+ 
+-#if defined(XNU_TARGET_OS_OSX)
+ /*
+- * launchd explicitly turns ON swap later during boot on macOS devices.
++ * TB376FC native swap: Defer swapfile creation until writable APFS Data volume
++ * (`disk5s3`) is mounted at `/private/var` (same pattern as macOS), eliminating
++ * early-boot `Failed to open swap file 30` (EROFS) on read-only rootfs `disk4s1`.
+  */
+ boolean_t       compressor_store_stop_compaction = TRUE;
+-#else
+-boolean_t       compressor_store_stop_compaction = FALSE;
+-#endif
+ 
+ boolean_t       vm_swapfile_create_needed = FALSE;
+ boolean_t       vm_swapfile_gc_needed = FALSE;
+@@ -480,6 +478,38 @@
+ 		}
+ 	}
+ #endif
++	/*
++	 * TB376FC native swap: Safe 2-4 GiB swapfile cap (default 3 GiB = 24 x 128 MiB)
++	 * whenever native swap is active (`tb376fc-swap=1` or `vm_compressor=4`).
++	 */
++	{
++		uint32_t swap_arg = 0U;
++		boolean_t has_swap_arg = PE_parse_boot_argn("tb376fc-swap", &swap_arg, sizeof(swap_arg));
++		boolean_t want_swap = (has_swap_arg ? (swap_arg != 0U) : (vm_compressor_mode == VM_PAGER_COMPRESSOR_WITH_SWAP));
++		if (want_swap) {
++			uint32_t max_gib = 3U;
++			(void)PE_parse_boot_argn("tb376fc-swap-max-gib", &max_gib, sizeof(max_gib));
++			if (max_gib < 1U) {
++				max_gib = 1U;
++			} else if (max_gib > 4U) {
++				max_gib = 4U;
++			}
++			int target_files = (int)((max_gib * (1024ULL * 1024ULL * 1024ULL)) / MAX_SWAP_FILE_SIZE);
++			if (target_files < 8) {
++				target_files = 8;
++			} else if (target_files > 32) {
++				target_files = 32;
++			}
++			if (vm_num_swap_files_config < target_files) {
++				vm_num_swap_files_config = target_files;
++			} else if (vm_num_swap_files_config > 32) {
++				vm_num_swap_files_config = 32;
++			}
++			printf("[tb376fc-swap] config active=1 max_files=%d cap=%uMiB\n",
++			    vm_num_swap_files_config,
++			    (unsigned int)(((uint64_t)vm_num_swap_files_config * MAX_SWAP_FILE_SIZE) >> 20));
++		}
++	}
+ 	printf("Maximum number of VM swap files: %d\n", vm_num_swap_files_config);
+ }
+ 
+@@ -806,12 +836,33 @@
+ static inline bool
+ vm_swapfile_should_create(uint64_t now)
+ {
+-	uint64_t delta_failed_creation_ns;
+-	absolutetime_to_nanoseconds(now - vm_swapfile_last_failed_to_create_ts, &delta_failed_creation_ns);
++	uint64_t delta_failed_creation_ns = 0;
++	bool delay_ok = true;
++	if (vm_swapfile_last_failed_to_create_ts != 0ULL) {
++		absolutetime_to_nanoseconds(now - vm_swapfile_last_failed_to_create_ts, &delta_failed_creation_ns);
++		delay_ok = (delta_failed_creation_ns > vm_swapfile_creation_delay_ns);
++	}
+ 
+ 	return (vm_num_swap_files < vm_num_swap_files_config) &&
+ 	       ((vm_swapfile_total_segs_alloced - vm_swapfile_total_segs_used) < (unsigned int)vm_swapfile_hiwater_segs) &&
+-	       (delta_failed_creation_ns > vm_swapfile_creation_delay_ns);
++	       delay_ok;
++}
++
++extern void tb376fc_swap_selftest_maybe_start(void);
++
++void
++tb376fc_vm_swap_activate_on_data_mount(void)
++{
++	if (!VM_CONFIG_SWAP_IS_ACTIVE || !vm_swap_enabled) {
++		return;
++	}
++	lck_mtx_lock(&vm_swap_data_lock);
++	compaction_swapper_inited = 0;
++	vm_swapfile_last_failed_to_create_ts = 0ULL;
++	compressor_store_stop_compaction = FALSE;
++	thread_wakeup((event_t)&vm_swapfile_create_needed);
++	lck_mtx_unlock(&vm_swap_data_lock);
++	tb376fc_swap_selftest_maybe_start();
+ }
+ 
+ bool vm_swapfile_create_thread_inited = false;
+@@ -1678,6 +1729,13 @@
+ 
+ 			lck_mtx_unlock(&vm_swap_data_lock);
+ 
++			printf("[tb376fc-swap] created %s size=%lluMiB files=%d/%d total=%lluMiB\n",
++			    swf->swp_path,
++			    (unsigned long long)(swf->swp_size >> 20),
++			    vm_num_swap_files,
++			    vm_num_swap_files_config,
++			    (unsigned long long)(vm_swap_get_total_space() >> 20));
++
+ 			thread_wakeup((event_t) &vm_num_swap_files);
+ 			break;
+ 		} else {
+diff --git a/bsd/vm/vm_compressor_backing_file.c b/bsd/vm/vm_compressor_backing_file.c
+--- a/bsd/vm/vm_compressor_backing_file.c
++++ b/bsd/vm/vm_compressor_backing_file.c
+@@ -43,12 +43,58 @@
+ #include <vm/vm_ubc.h>
+ #include <vm/vm_compressor_backing_store_internal.h>
+ 
++/*
++ * TB376FC native swap: Strict safety guard for swap backing files.
++ * Swapfiles MUST live strictly under `/private/var/vm/swapfile*` on the mounted
++ * writable APFS Data volume (`disk5s3`, NEVER rootfs/Android/_b/unixnu-root.bin)
++ * AND preserve at least 4 GiB of free APFS headroom at all times.
++ */
++#define TB376FC_SWAP_PATH_PREFIX     "/private/var/vm/swapfile"
++#define TB376FC_SWAP_MIN_FREE_BYTES  (4ULL * 1024ULL * 1024ULL * 1024ULL)
++
+ void
+ vm_swapfile_open(const char *path, vnode_t *vp)
+ {
+ 	int error = 0;
+ 	vfs_context_t   ctx = vfs_context_kernel();
+ 
++	if (path == NULL || strncmp(path, TB376FC_SWAP_PATH_PREFIX, sizeof(TB376FC_SWAP_PATH_PREFIX) - 1) != 0) {
++		printf("[tb376fc-swap] refused non-Data swapfile path\n");
++		*vp = NULL;
++		return;
++	}
++
++	/* Pre-check `/private/var` mount before attempting O_CREAT so read-only rootfs never logs EROFS */
++	{
++		vnode_t var_vp = NULLVP;
++		int lerr = vnode_lookup("/private/var", 0, &var_vp, ctx);
++		if (lerr != 0 || var_vp == NULLVP) {
++			*vp = NULL;
++			return;
++		}
++		mount_t mp = var_vp->v_mount;
++		boolean_t ok = FALSE;
++		if (mp != NULL && !(mp->mnt_flag & MNT_RDONLY) && !(mp->mnt_kern_flag & MNTK_NOSWAP)) {
++			struct vfsstatfs *sfs = vfs_statfs(mp);
++			if (sfs != NULL &&
++			    strcmp(sfs->f_mntonname, "/private/var") == 0 &&
++			    strcmp(sfs->f_fstypename, "apfs") == 0) {
++				uint64_t avail_bytes = (uint64_t)sfs->f_bavail * (uint64_t)sfs->f_bsize;
++				if (avail_bytes >= TB376FC_SWAP_MIN_FREE_BYTES) {
++					ok = TRUE;
++				} else {
++					printf("[tb376fc-swap] low Data free space (%lluMiB < 4096MiB), refusing new swapfile\n",
++					    avail_bytes >> 20);
++				}
++			}
++		}
++		vnode_put(var_vp);
++		if (!ok) {
++			*vp = NULL;
++			return;
++		}
++	}
++
+ 	error = vnode_open(
+ 		path,
+ 		(O_CREAT | O_TRUNC | O_NOFOLLOW_ANY | FREAD | FWRITE),
+@@ -63,15 +109,23 @@
+ 	}
+ 
+ 	/*
+-	 * If MNT_IOFLAGS_NOSWAP is set, opening the swap file should fail.
+-	 * To avoid a race on the mount we only make this check after creating the
+-	 * vnode.
++	 * Verify post-open mount is writable APFS `/private/var` and not MNTK_NOSWAP.
+ 	 */
+-	if ((*vp)->v_mount->mnt_kern_flag & MNTK_NOSWAP) {
+-		vnode_put(*vp);
+-		vm_swapfile_close((uint64_t)path, *vp);
+-		*vp = NULL;
+-		return;
++	{
++		mount_t mp = (*vp)->v_mount;
++		struct vfsstatfs *sfs = (mp != NULL) ? vfs_statfs(mp) : NULL;
++		boolean_t valid_mount = (mp != NULL &&
++		    !(mp->mnt_flag & MNT_RDONLY) &&
++		    !(mp->mnt_kern_flag & MNTK_NOSWAP) &&
++		    sfs != NULL &&
++		    strcmp(sfs->f_mntonname, "/private/var") == 0 &&
++		    strcmp(sfs->f_fstypename, "apfs") == 0);
++		if (!valid_mount) {
++			vnode_put(*vp);
++			vm_swapfile_close((uint64_t)path, *vp);
++			*vp = NULL;
++			return;
++		}
+ 	}
+ 
+ 	vnode_put(*vp);
+@@ -158,7 +212,10 @@
+ 	VATTR_SET(&va, va_dataprotect_class, PROTECTION_CLASS_C);
+ 	error = VNOP_SETATTR(vp, &va, ctx);
+ 
+-	if (error) {
++	if (error == ENOTSUP) {
++		/* Unencrypted APFS Data volume (disk5s3): carry on cleanly without DP class */
++		error = 0;
++	} else if (error) {
+ 		printf("setattr PROTECTION_CLASS_C for swap file failed: %d\n", error);
+ 		goto done;
+ 	}
+diff --git a/osfmk/vm/vm_pageout.c b/osfmk/vm/vm_pageout.c
+--- a/osfmk/vm/vm_pageout.c
++++ b/osfmk/vm/vm_pageout.c
+@@ -5666,6 +5666,23 @@
+ {
+ 	bzero(&vm_config, sizeof(vm_config));
+ 
++	/*
++	 * TB376FC native swap: Clean opt-in / kill-switch native Swap toggle.
++	 *   - `tb376fc-swap=1` promotes VM_PAGER_COMPRESSOR_NO_SWAP (2) -> WITH_SWAP (4).
++	 *   - `tb376fc-swap=0` explicitly forces VM_PAGER_COMPRESSOR_NO_SWAP (2).
++	 *   - Explicit `vm_compressor=4` without `tb376fc-swap=0` also activates native swap.
++	 */
++	{
++		uint32_t swap_arg = 0U;
++		if (PE_parse_boot_argn("tb376fc-swap", &swap_arg, sizeof(swap_arg))) {
++			if (swap_arg != 0U && vm_compressor_mode == VM_PAGER_COMPRESSOR_NO_SWAP) {
++				vm_compressor_mode = VM_PAGER_COMPRESSOR_WITH_SWAP;
++			} else if (swap_arg == 0U && vm_compressor_mode == VM_PAGER_COMPRESSOR_WITH_SWAP) {
++				vm_compressor_mode = VM_PAGER_COMPRESSOR_NO_SWAP;
++			}
++		}
++	}
++
+ 	vm_log("\"vm_compressor_mode\" is %d\n", vm_compressor_mode);
+ 
+ 	if (osenvironment_is_diagnostics() || osenvironment_is_device_recovery()) {

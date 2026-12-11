@@ -309,6 +309,11 @@ def check_binary_magic(data: bytes, rel_path: str) -> list[Violation]:
     return violations
 
 
+PATH_SPRINT_PREFIX_RE = re.compile(
+    r"(?:^|/)(?:[MmPpRr]\d+|Wave\d+|Sprint\d+|Stage\d+)(?=[A-Z_.-])"
+)
+
+
 def scan_path_name(
     rel_path: str,
     extra_forbidden: Sequence[str] = (),
@@ -324,6 +329,18 @@ def scan_path_name(
                 line=0,
                 rule="forbidden-extension",
                 message=f"forbidden artifact extension '{suffix}'",
+            )
+        )
+
+    m_pfx = PATH_SPRINT_PREFIX_RE.search(norm)
+    if m_pfx:
+        violations.append(
+            Violation(
+                path=norm,
+                line=0,
+                rule="path-sprint-prefix",
+                message="forbidden sprint/milestone/phase filename prefix in path",
+                snippet=m_pfx.group(0).lstrip("/"),
             )
         )
 

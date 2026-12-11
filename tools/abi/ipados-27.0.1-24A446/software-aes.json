@@ -1,0 +1,24 @@
+{
+  "target": "ipados-27.0.1-24A446",
+  "kernelcache_sha256": "38e6d9fa5f789b8228f4617ef4c6d2a3fd8ab564abdc9b62920f1db53fc1780a",
+  "bundle": "com.apple.iokit.IOCryptoAcceleratorFamily",
+  "class": "IOAESAccelerator",
+  "collection_slide": "0x1f000000000",
+  "instance_size": "0x120",
+  "data_symbols": {
+    "__ZN16IOAESAccelerator10gMetaClassE": "0xfffffff00bb3ddf0",
+    "__ZTV16IOAESAccelerator": "0xfffffff008312668"
+  },
+  "text_symbols": {
+    "__ZN16IOAESAccelerator12_completeAESEP23IOAESAcceleratorCommand": "0xfffffff00a0a93f0",
+    "__ZN16IOAESAccelerator12_queueLockedEP23IOAESAcceleratorCommand": "0xfffffff00a0a915c",
+    "__ZN16IOAESAccelerator13_startCommandEv": "0xfffffff00a0a9314",
+    "__ZN16IOAESAccelerator17createSpecialKeysEv": "0xfffffff00a0a95fc",
+    "__ZN16IOAESAccelerator17performAESQuantumEP23IOAESAcceleratorCommand": "0xfffffff00a0a90f4",
+    "__ZN16IOAESAccelerator18completeAESQuantumEP23IOAESAcceleratorCommand": "0xfffffff00a0a8ff8",
+    "__ZN16IOAESAccelerator18disableHardwareKeyEj": "0xfffffff00a0a9130",
+    "__ZN16IOAESAccelerator19performImmediateAESEP23IOAESAcceleratorCommand": "0xfffffff00a0a9120",
+    "__ZN16IOAESAcceleratorC2EPK11OSMetaClass": "0xfffffff00a0a7fd0",
+    "__ZN16IOAESAcceleratorD2Ev": "0xfffffff00a0a7e84"
+  }
+}

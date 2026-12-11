@@ -1,0 +1,498 @@
+diff --git a/bsd/miscfs/bindfs/bind_vnops.c b/bsd/miscfs/bindfs/bind_vnops.c
+--- a/bsd/miscfs/bindfs/bind_vnops.c
++++ b/bsd/miscfs/bindfs/bind_vnops.c
+@@ -83,6 +83,161 @@
+ 
+ #define BIND_ROOT_INO 2
+ 
++/* =========================================================================
++ * TB376FC System Apps: Zero-Copy Self-Merging `/Applications` BindFS
++ *   `OS.raw:/private/var/staged_system_apps` is bound (`MNT_RDONLY`, non-union)
++ *   onto `/Applications` BEFORE `disk5` mounts `/private/var`.
++ *   Why self-merging instead of `MNT_UNION`:
++ *     - XNU's `getattrlistbulk()` (`vfs_attrlist.c`) does NOT traverse
++ *       `MNT_UNION` mounts, and `MIFilesystemScanner::_scanAppsDirectory:`
++ *       (`installd`/`lsd`) enumerates `/Applications` via `getattrlistbulk()`!
++ *     - Self-merging `staged_system_apps` + `mp->mnt_vnodecovered`
++ *       (`OS.raw:/Applications`, 214 built-in apps incl. `Preferences.app`)
++ *       inside BOTH `bind_lookup` AND `bindfs_readdir` makes ALL 37 staged
++ *       apps + 213 built-in apps visible across EVERY syscall (`getattrlistbulk`,
++ *       `getdirentries64`, `stat`/`open`/`execve`), with a unique `f_fsid`
++ *       (0 `coreservicesd` `FileIDTree` duplicate-device aborts!) AND cleanly
++ *       hides the 8 Poster apps + 7 HW-absent apps + `DockFolderViewService.app`
++ *       with ZERO nested bindfs mounts!
++ *   Boot-args:
++ *     - `tb376fc-sysapps-filter=<0|1>` (default 1: hides 8 Poster + 7 HW-absent)
++ *     - `tb376fc-hide-dockfolder=<0|1>` (default 1: hides `DockFolderViewService.app`)
++ * ========================================================================= */
++extern boolean_t PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_len);
++
++static int tb376fc_bindfs_filter_cached = -1;
++static int tb376fc_bindfs_hide_dfvs_cached = -1;
++static int tb376fc_bindfs_wp_unhide_cached = -1;
++static uint32_t tb376fc_apps_dir_count = 0;
++
++static inline int
++tb376fc_bindfs_filter_enabled(void)
++{
++	int m = tb376fc_bindfs_filter_cached;
++	if (__improbable(m < 0)) {
++		uint32_t v = 1U;
++		(void)PE_parse_boot_argn("tb376fc-sysapps-filter", &v, sizeof(v));
++		m = (v != 0U) ? 1 : 0;
++		tb376fc_bindfs_filter_cached = m;
++	}
++	return m;
++}
++
++static inline int
++tb376fc_bindfs_hide_dfvs_enabled(void)
++{
++	int m = tb376fc_bindfs_hide_dfvs_cached;
++	if (__improbable(m < 0)) {
++		uint32_t v = 1U;
++		(void)PE_parse_boot_argn("tb376fc-hide-dockfolder", &v, sizeof(v));
++		m = (v != 0U) ? 1 : 0;
++		tb376fc_bindfs_hide_dfvs_cached = m;
++	}
++	return m;
++}
++
++/* Wallpaper unhide switch: A/B switch `tb376fc-wp-unhide=1` (or `tb376fc-wp-diag=2`) temporarily stops hiding
++ * the 8 `/Applications` Poster app bundles so we can test whether hiding
++ * them prevented PosterBoard from discovering/populating wallpaper extensions. */
++static inline int
++tb376fc_bindfs_wp_unhide_enabled(void)
++{
++	int m = tb376fc_bindfs_wp_unhide_cached;
++	if (__improbable(m < 0)) {
++		uint32_t v = 0U, d = 0U;
++		(void)PE_parse_boot_argn("tb376fc-wp-unhide", &v, sizeof(v));
++		(void)PE_parse_boot_argn("tb376fc-wp-diag", &d, sizeof(d));
++		m = (v != 0U || d >= 2U) ? 1 : 0;
++		tb376fc_bindfs_wp_unhide_cached = m;
++		if (m != 0) {
++			printf("[tb376fc-wp-unhide] bindfs: exposing 8 /Applications Poster bundles (unhide=%u diag=%u)\n", v, d);
++		}
++	}
++	return m;
++}
++
++static int
++tb376fc_bindfs_streq_ci_n(const char *a, size_t alen, const char *b)
++{
++	size_t i = 0;
++	for (; i < alen && b[i] != '\0'; i++) {
++		char ca = a[i];
++		char cb = b[i];
++		if (ca >= 'A' && ca <= 'Z') {
++			ca = (char)(ca + ('a' - 'A'));
++		}
++		if (cb >= 'A' && cb <= 'Z') {
++			cb = (char)(cb + ('a' - 'A'));
++		}
++		if (ca != cb) {
++			return 0;
++		}
++	}
++	return (i == alen && b[i] == '\0') ? 1 : 0;
++}
++
++static int
++tb376fc_bindfs_is_apps_mount(struct vnode *vp)
++{
++	if (vp == NULL || !vnode_isvroot(vp)) {
++		return 0;
++	}
++	struct mount *mp = vnode_mount(vp);
++	if (mp == NULL) {
++		return 0;
++	}
++	return (strcmp(vfs_statfs(mp)->f_mntonname, "/Applications") == 0) ? 1 : 0;
++}
++
++static int
++tb376fc_bindfs_is_excluded_app(const char *name, size_t namelen)
++{
++	static const char * const excluded_posters[] = {
++		/* 8 GPU wallpaper Poster proxy apps (exposed when tb376fc-wp-unhide=1) */
++		"AegirProxyApp.app",
++		"KaleidoscopePosterApp.app",
++		"UnityPosterApp.app",
++		"PridePosterApp.app",
++		"EmojiPoster.app",
++		"GradientPoster.app",
++		"HelloPoster.app",
++		"WeatherPosterApp.app",
++	};
++	static const char * const excluded_hw[] = {
++		/* 7 hardware-absent / incompatible apps (no ISP/ARKit/ANE/VisionPro) */
++		"Camera.app",
++		"Photo Booth.app",
++		"Magnifier.app",
++		"Measure.app",
++		"Image Playground.app",
++		"SiriApp.app",
++		"AppleVisionProApp.app",
++	};
++	if (name == NULL || namelen < 5 || namelen > 32) {
++		return 0;
++	}
++	if (tb376fc_bindfs_hide_dfvs_enabled() &&
++	    tb376fc_bindfs_streq_ci_n(name, namelen, "DockFolderViewService.app")) {
++		return 1;
++	}
++	if (!tb376fc_bindfs_filter_enabled()) {
++		return 0;
++	}
++	for (size_t i = 0; i < sizeof(excluded_hw) / sizeof(excluded_hw[0]); i++) {
++		if (tb376fc_bindfs_streq_ci_n(name, namelen, excluded_hw[i])) {
++			return 1;
++		}
++	}
++	if (!tb376fc_bindfs_wp_unhide_enabled()) {
++		for (size_t i = 0; i < sizeof(excluded_posters) / sizeof(excluded_posters[0]); i++) {
++			if (tb376fc_bindfs_streq_ci_n(name, namelen, excluded_posters[i])) {
++				return 1;
++			}
++		}
++	}
++	return 0;
++}
++
+ vop_t * bindfs_vnodeop_p = NULL;
+ 
+ static int
+@@ -134,6 +289,17 @@
+ 					// The parent of the root is itself
+ 					VATTR_RETURN(args->a_vap, va_parentid, BIND_ROOT_INO);
+ 				}
++				if (tb376fc_bindfs_is_apps_mount(args->a_vp)) {
++					uint32_t mcnt = __atomic_load_n(&tb376fc_apps_dir_count, __ATOMIC_ACQUIRE);
++					if (mcnt > 0U) {
++						if (VATTR_IS_ACTIVE(args->a_vap, va_nchildren)) {
++							VATTR_RETURN(args->a_vap, va_nchildren, mcnt);
++						}
++						if (VATTR_IS_ACTIVE(args->a_vap, va_dirlinkcount)) {
++							VATTR_RETURN(args->a_vap, va_dirlinkcount, mcnt);
++						}
++					}
++				}
+ 			} else if (parent != NULL && vnode_isvroot(parent)) {
+ 				if (VATTR_IS_ACTIVE(args->a_vap, va_parentid)) {
+ 					// This vnode's parent is the root.
+@@ -228,6 +394,12 @@
+ 	}
+ 
+ notdot:
++	const int is_apps = tb376fc_bindfs_is_apps_mount(dvp);
++	if (is_apps &&
++	    tb376fc_bindfs_is_excluded_app(cnp->cn_nameptr, (size_t)cnp->cn_namelen)) {
++		return ENOENT;
++	}
++
+ 	ldvp = BINDVPTOLOWERVP(dvp);
+ 	vp = lvp = NULL;
+ 
+@@ -240,10 +412,24 @@
+ 		return error;
+ 	}
+ 
++	const uint32_t saved_cn_flags = cnp->cn_flags;
++	const long saved_cn_hash = cnp->cn_hash;
+ 	error = VNOP_LOOKUP(ldvp, &lvp, cnp, ap->a_context);
+ 
+ 	vnode_put(ldvp);
+ 
++	/* Self-merging `/Applications` fallback to covered `OS.raw:/Applications`. */
++	if (error == ENOENT && is_apps && mp->mnt_vnodecovered != NULLVP) {
++		struct vnode *cov = mp->mnt_vnodecovered;
++		if (vnode_getwithref(cov) == 0) {
++			lvp = NULL;
++			cnp->cn_flags = saved_cn_flags;
++			cnp->cn_hash = saved_cn_hash;
++			error = VNOP_LOOKUP(cov, &lvp, cnp, ap->a_context);
++			vnode_put(cov);
++		}
++	}
++
+ 	if ((error == 0 || error == EJUSTRETURN) && lvp != NULL) {
+ 		if (ldvp == lvp) {
+ 			vp    = dvp;
+@@ -309,6 +495,152 @@
+ #define DIRENT_END(dep) \
+ 	(((char *)(dep)) + (dep)->d_reclen - 1)
+ 
++/*
++ * Merged read-only `struct dirent` snapshot for `/Applications`
++ * (`staged_system_apps` + `mp->mnt_vnodecovered` minus excluded apps).
++ * Warmed single-threaded during `tb376fc_sysapps_mount_early()` and served
++ * from monotonic byte offsets so `getattrlistbulk` (`vnode_readdir64`),
++ * `getdirentries64`, and `readdir` all enumerate every merged app identically.
++ */
++#define TB376FC_APPS_DIR_CAP 24576u
++
++static char *tb376fc_apps_dir_buf = NULL;
++static size_t tb376fc_apps_dir_len = 0;
++static int tb376fc_apps_dir_state = 0; /* 0=unbuilt, 1=building, 2=ready */
++
++static int
++tb376fc_apps_dir_has_name(const char *buf, size_t len, const char *name, size_t namelen)
++{
++	size_t pos = 0;
++	while (pos + offsetof(struct dirent, d_name) <= len) {
++		const struct dirent *rec = (const struct dirent *)(const void *)(buf + pos);
++		if (rec->d_reclen == 0 || pos + rec->d_reclen > len) {
++			break;
++		}
++		if (tb376fc_bindfs_streq_ci_n(name, namelen, rec->d_name)) {
++			return 1;
++		}
++		pos += rec->d_reclen;
++	}
++	return 0;
++}
++
++static void
++tb376fc_apps_dir_append(char *buf, size_t *lenp, ino_t ino, uint8_t dtype, const char *name, size_t namelen)
++{
++	if (namelen == 0 || namelen > 255) {
++		return;
++	}
++	const size_t reclen = DIRENT_LEN(namelen);
++	if (*lenp + reclen > TB376FC_APPS_DIR_CAP) {
++		return;
++	}
++	char *dst = buf + *lenp;
++	for (size_t i = 0; i < reclen; i++) {
++		dst[i] = 0;
++	}
++	struct dirent *rec = (struct dirent *)(void *)dst;
++	rec->d_ino = (ino != 0) ? ino : (ino_t)(0x40000000u + (uint32_t)(*lenp));
++	rec->d_reclen = (uint16_t)reclen;
++	rec->d_type = dtype;
++	rec->d_namlen = (uint8_t)namelen;
++	for (size_t i = 0; i < namelen; i++) {
++		rec->d_name[i] = name[i];
++	}
++	*lenp += reclen;
++}
++
++static void __attribute__((noinline, cold))
++tb376fc_apps_dir_scan_layer(struct vnode *dirvp, char *snap, size_t *snap_len,
++    uint32_t *entry_count, char *tmpbuf, size_t tmpcap, uio_t auio, vfs_context_t ctx)
++{
++	off_t cur_off = 0;
++	int local_eof = 0;
++	for (int iter = 0; iter < 64 && !local_eof; iter++) {
++		int chunk_dirents = 0;
++		uio_reset(auio, cur_off, UIO_SYSSPACE, UIO_READ);
++		uio_addiov(auio, (uintptr_t)tmpbuf, tmpcap);
++		if (VNOP_READDIR(dirvp, auio, 0, &local_eof, &chunk_dirents, ctx) != 0) {
++			break;
++		}
++		cur_off = uio_offset(auio);
++		size_t bytesread = tmpcap - (size_t)uio_resid(auio);
++		if (bytesread == 0) {
++			break;
++		}
++		char *p = tmpbuf;
++		char *end = tmpbuf + bytesread;
++		while (p + offsetof(struct dirent, d_name) <= end) {
++			struct dirent *dep = (struct dirent *)(void *)p;
++			if (dep->d_reclen == 0 || p + dep->d_reclen > end || DIRENT_LEN(dep->d_namlen) > dep->d_reclen) {
++				break;
++			}
++			const size_t nl = dep->d_namlen;
++			int is_dot = (nl == 1 && dep->d_name[0] == '.') ||
++			    (nl == 2 && dep->d_name[0] == '.' && dep->d_name[1] == '.');
++			if (!is_dot &&
++			    !tb376fc_bindfs_is_excluded_app(dep->d_name, nl) &&
++			    !tb376fc_apps_dir_has_name(snap, *snap_len, dep->d_name, nl)) {
++				size_t prev_len = *snap_len;
++				tb376fc_apps_dir_append(snap, snap_len, dep->d_ino, dep->d_type, dep->d_name, nl);
++				if (*snap_len > prev_len && entry_count != NULL) {
++					(*entry_count)++;
++				}
++			}
++			p += dep->d_reclen;
++		}
++	}
++}
++
++static int __attribute__((noinline, cold))
++tb376fc_apps_dir_ensure(struct vnode *vp, struct vnode *lvp, vfs_context_t ctx)
++{
++	if (__atomic_load_n(&tb376fc_apps_dir_state, __ATOMIC_ACQUIRE) == 2) {
++		return 0;
++	}
++	int expected = 0;
++	if (__atomic_compare_exchange_n(&tb376fc_apps_dir_state, &expected, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++		char *snap = kalloc_data(TB376FC_APPS_DIR_CAP, Z_WAITOK);
++		char *tmpbuf = kalloc_data(4096, Z_WAITOK);
++		uio_t auio = (snap != NULL && tmpbuf != NULL) ? uio_create(1, 0, UIO_SYSSPACE, UIO_READ) : NULL;
++		if (snap == NULL || tmpbuf == NULL || auio == NULL) {
++			if (auio != NULL) {
++				uio_free(auio);
++			}
++			if (tmpbuf != NULL) {
++				kfree_data(tmpbuf, 4096);
++			}
++			if (snap != NULL) {
++				kfree_data(snap, TB376FC_APPS_DIR_CAP);
++			}
++			__atomic_store_n(&tb376fc_apps_dir_state, 0, __ATOMIC_RELEASE);
++			return ENOMEM;
++		}
++		size_t snap_len = 0;
++		uint32_t merged_cnt = 0;
++		tb376fc_apps_dir_append(snap, &snap_len, BIND_ROOT_INO, DT_DIR, ".", 1);
++		tb376fc_apps_dir_append(snap, &snap_len, BIND_ROOT_INO, DT_DIR, "..", 2);
++		tb376fc_apps_dir_scan_layer(lvp, snap, &snap_len, &merged_cnt, tmpbuf, 4096, auio, ctx);
++		struct mount *mp = vnode_mount(vp);
++		struct vnode *cov = (mp != NULL) ? mp->mnt_vnodecovered : NULLVP;
++		if (cov != NULLVP && vnode_getwithref(cov) == 0) {
++			tb376fc_apps_dir_scan_layer(cov, snap, &snap_len, &merged_cnt, tmpbuf, 4096, auio, ctx);
++			vnode_put(cov);
++		}
++		uio_free(auio);
++		kfree_data(tmpbuf, 4096);
++		tb376fc_apps_dir_buf = snap;
++		tb376fc_apps_dir_len = snap_len;
++		__atomic_store_n(&tb376fc_apps_dir_count, merged_cnt, __ATOMIC_RELEASE);
++		__atomic_store_n(&tb376fc_apps_dir_state, 2, __ATOMIC_RELEASE);
++		return 0;
++	}
++	while (__atomic_load_n(&tb376fc_apps_dir_state, __ATOMIC_ACQUIRE) == 1) {
++		__asm__ volatile("yield");
++	}
++	return (__atomic_load_n(&tb376fc_apps_dir_state, __ATOMIC_ACQUIRE) == 2) ? 0 : ENOMEM;
++}
++
+ static int
+ bindfs_readdir(struct vnop_readdir_args * ap)
+ {
+@@ -332,31 +664,108 @@
+ 		goto lb_end;
+ 	}
+ 
++	if (tb376fc_bindfs_is_apps_mount(vp)) {
++		error = tb376fc_apps_dir_ensure(vp, lvp, ap->a_context);
++		vnode_put(lvp);
++		if (error != 0) {
++			goto lb_end;
++		}
++		const char *snap = tb376fc_apps_dir_buf;
++		const size_t total_len = tb376fc_apps_dir_len;
++		off_t off = uio_offset(uio);
++		int total_dirents = 0;
++		if (off < 0) {
++			return EINVAL;
++		}
++		if (uio_resid(uio) <= 0) {
++			return 0;
++		}
++		if ((size_t)off >= total_len) {
++			uio_setoffset(uio, (off_t)total_len);
++			if (ap->a_eofflag != NULL) {
++				*ap->a_eofflag = 1;
++			}
++			if (ap->a_numdirent != NULL) {
++				*ap->a_numdirent = 0;
++			}
++			return 0;
++		}
++		if (off > 0) {
++			size_t pos = 0;
++			while (pos < (size_t)off && pos + offsetof(struct dirent, d_name) <= total_len) {
++				const struct dirent *r = (const struct dirent *)(const void *)(snap + pos);
++				if (r->d_reclen == 0 || pos + r->d_reclen > total_len) {
++					break;
++				}
++				pos += r->d_reclen;
++			}
++			if (pos != (size_t)off) {
++				return EINVAL;
++			}
++		}
++		size_t cur = (size_t)off;
++		while (cur + offsetof(struct dirent, d_name) <= total_len) {
++			const struct dirent *rec = (const struct dirent *)(const void *)(snap + cur);
++			if (rec->d_reclen == 0 || cur + rec->d_reclen > total_len) {
++				break;
++			}
++			if ((user_size_t)uio_resid(uio) < (user_size_t)rec->d_reclen) {
++				if (total_dirents == 0) {
++					return EINVAL;
++				}
++				break;
++			}
++			error = uiomove((caddr_t)(uintptr_t)rec, rec->d_reclen, uio);
++			if (error != 0) {
++				break;
++			}
++			cur += rec->d_reclen;
++			total_dirents++;
++		}
++		if (error == 0) {
++			uio_setoffset(uio, (off_t)cur);
++			if (ap->a_eofflag != NULL) {
++				*ap->a_eofflag = (cur >= total_len) ? 1 : 0;
++			}
++			if (ap->a_numdirent != NULL) {
++				*ap->a_numdirent = total_dirents;
++			}
++		}
++		goto lb_end;
++	}
++
+ 	if (vnode_isvroot(vp) || (dvp != NULL && vnode_isvroot(dvp))) {
+ 		size_t bufsize;
+ 		void * bufptr;
+ 		uio_t auio;
+ 		struct dirent *dep;
+ 		size_t bytesread;
+-		bufsize = 3 * MIN((user_size_t)uio_resid(uio), 87371u) / 8;
++		/* bindfs_readdir copies struct dirent 1:1 (no expansion), so use full caller buffer up to 32 KiB. */
++		bufsize = MIN((user_size_t)uio_resid(uio), 32768u);
++		if (bufsize == 0) {
++			vnode_put(lvp);
++			return 0;
++		}
+ 		bufptr = kalloc_data(bufsize, Z_WAITOK);
+ 		if (bufptr == NULL) {
+ 			vnode_put(lvp);
+ 			return ENOMEM;
+ 		}
+ 		auio = uio_create(1, 0, UIO_SYSSPACE, UIO_READ);
++		if (auio == NULL) {
++			kfree_data(bufptr, bufsize);
++			vnode_put(lvp);
++			return ENOMEM;
++		}
+ 		uio_addiov(auio, (uintptr_t)bufptr, bufsize);
+ 		uio_setoffset(auio, uio_offset(uio));
+ 		error = VNOP_READDIR(lvp, auio, ap->a_flags, ap->a_eofflag, ap->a_numdirent, ap->a_context);
+ 		vnode_put(lvp);
+-		if (error != 0) {
+-			goto lb_end;
+-		}
+-
+ 		dep = (struct dirent *)bufptr;
+ 		bytesread = bufsize - uio_resid(auio);
+ 		while (error == 0 && (char *)dep < ((char *)bufptr + bytesread)) {
+-			if (DIRENT_END(dep) > ((char *)bufptr + bytesread) ||
++			if (dep->d_reclen == 0 ||
++			    DIRENT_END(dep) > ((char *)bufptr + bytesread) ||
+ 			    DIRENT_LEN(dep->d_namlen) > dep->d_reclen) {
+ 				printf("%s: %s: Bad dirent received from directory %s\n", __func__,
+ 				    vfs_statfs(vnode_mount(vp))->f_mntonname,
+@@ -373,7 +782,7 @@
+ 					dep->d_ino = BIND_ROOT_INO;
+ 				}
+ 			}
+-			/* Copy entry64 to user's buffer. */
++			/* Copy entry to user's buffer. */
+ 			error = uiomove((caddr_t)dep, dep->d_reclen, uio);
+ 			/* Move to next entry. */
+ 			dep = (struct dirent *)((char *)dep + dep->d_reclen);

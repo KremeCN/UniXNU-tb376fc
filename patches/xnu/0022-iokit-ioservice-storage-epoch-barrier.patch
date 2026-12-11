@@ -1,0 +1,93 @@
+diff --git a/iokit/Kernel/IOService.cpp b/iokit/Kernel/IOService.cpp
+--- a/iokit/Kernel/IOService.cpp
++++ b/iokit/Kernel/IOService.cpp
+@@ -790,6 +790,26 @@
+ 	}
+ }
+ 
++
++static uint64_t m4StorageEpoch;
++static uint32_t m4StorageWriters;
++extern "C" uint64_t m4_storage_epoch_snapshot(void) {
++  if (__atomic_load_n(&m4StorageWriters, __ATOMIC_SEQ_CST)) return UINT64_MAX;
++  uint64_t epoch = __atomic_load_n(&m4StorageEpoch, __ATOMIC_SEQ_CST);
++  return __atomic_load_n(&m4StorageWriters, __ATOMIC_SEQ_CST) ? UINT64_MAX : epoch;
++}
++class M4StorageStateWrite {
++public:
++  M4StorageStateWrite() {
++    __atomic_fetch_add(&m4StorageWriters, 1U, __ATOMIC_SEQ_CST);
++    __atomic_fetch_add(&m4StorageEpoch, 1ULL, __ATOMIC_SEQ_CST);
++  }
++  ~M4StorageStateWrite() {
++    __atomic_fetch_add(&m4StorageEpoch, 1ULL, __ATOMIC_SEQ_CST);
++    __atomic_fetch_sub(&m4StorageWriters, 1U, __ATOMIC_SEQ_CST);
++  }
++};
++
+ bool
+ IOService::init( OSDictionary * dictionary )
+ {
+@@ -2575,6 +2595,7 @@
+ 	if (options & kIOServiceRecursing) {
+ 		lockForArbitration();
+ 		if (0 == (kIOServiceInactiveState & __state[0])) {
++			M4StorageStateWrite m4Write;
+ 			__state[0] |= kIOServiceInactiveState;
+ 			__state[1] |= kIOServiceRecursing | kIOServiceTermPhase1State;
+ 		}
+@@ -2632,9 +2653,12 @@
+ 					}while (wait && (waitResult != THREAD_TIMED_OUT));
+ 				}
+ 			} else {
+-				victim->__state[0] |= kIOServiceInactiveState;
+-				victim->__state[0] &= ~(kIOServiceRegisteredState | kIOServiceMatchedState
+-				    | kIOServiceFirstPublishState | kIOServiceFirstMatchState);
++				{
++					M4StorageStateWrite m4Write;
++					victim->__state[0] |= kIOServiceInactiveState;
++					victim->__state[0] &= ~(kIOServiceRegisteredState | kIOServiceMatchedState
++					    | kIOServiceFirstPublishState | kIOServiceFirstMatchState);
++				}
+ 				victim->__state[1] &= ~kIOServiceRecursing;
+ 				victim->__state[1] |= kIOServiceTermPhase1State;
+ 				waitingInactive->headQ(victim);
+@@ -5535,15 +5559,18 @@
+ 			__state[1] &= ~kIOServiceNeedConfigState;
+ 			__state[1] |= kIOServiceConfigState | kIOServiceConfigRunning;
+ 			didRegister = (0 == (kIOServiceRegisteredState & __state[0]));
+-			__state[0] |= kIOServiceRegisteredState;
++			{
++				M4StorageStateWrite m4Write;
++				__state[0] |= kIOServiceRegisteredState;
+ 
+-			if (gIOServiceHideIOMedia
+-			    && metaCast(gIOMediaKey)
+-			    && !(kIOServiceUserUnhidden & __state[1])
+-			    && gIOServiceRootMediaParent
+-			    && !hasParent(gIOServiceRootMediaParent)
+-			    && propertyExists(gIOPrimaryDriverTerminateOptionsKey, gIOServicePlane)) {
+-				__state[0] |= kIOServiceUserInvisibleMatchState;
++				if (gIOServiceHideIOMedia
++				    && metaCast(gIOMediaKey)
++				    && !(kIOServiceUserUnhidden & __state[1])
++				    && gIOServiceRootMediaParent
++				    && !hasParent(gIOServiceRootMediaParent)
++				    && propertyExists(gIOPrimaryDriverTerminateOptionsKey, gIOServicePlane)) {
++					__state[0] |= kIOServiceUserInvisibleMatchState;
++				}
+ 			}
+ 
+ 			keepGuessing &= (0 == (__state[0] & kIOServiceInactiveState));
+@@ -6888,7 +6915,10 @@
+ 			}
+ 			iter->release();
+ 		}
+-		__state[0] = (__state[0] | orNewState) & andNewState;
++		{
++			M4StorageStateWrite m4Write;
++			__state[0] = (__state[0] | orNewState) & andNewState;
++		}
+ 		UNLOCKNOTIFY();
+ 	}
+ 

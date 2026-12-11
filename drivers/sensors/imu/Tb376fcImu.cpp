@@ -35,7 +35,7 @@ bool tb376fc_audio_mux_is_ready(void) __attribute__((weak_import));
 int  tb376fc_audio_mux_glink_open(const char *channel_name, uint32_t owner_filter, uint16_t *out_lcid) __attribute__((weak_import));
 int  tb376fc_audio_mux_glink_send(uint16_t lcid, const void *payload, uint32_t payload_len) __attribute__((weak_import));
 int  tb376fc_audio_mux_glink_recv(uint16_t lcid, uint32_t owner_filter, void *out_buf, uint32_t out_cap, uint32_t *out_len) __attribute__((weak_import));
-int  tb376fc_audio_auto_lpass_smmu_map_dma(uint64_t pa, uint32_t bytes, uint32_t *out_iova) __attribute__((weak_import));
+int  tb376fc_audio_lpass_smmu_map_dma(uint64_t pa, uint32_t bytes, uint32_t *out_iova) __attribute__((weak_import));
 
 /* Weak Sensors/Orientation/Hall IOHID bridge (strong in Tb376fcSensorsAndPeripherals) */
 int  tb376fc_hid2_feed_qsh_glink_rx(const uint8_t *pkt, size_t len) __attribute__((weak_import));
@@ -1749,7 +1749,7 @@ static void checkImuSmmuCb11Faults(uint32_t *outSgfsr, uint32_t *outCbFsr) {
 static bool initAndBindImuSmmuOnCb11(void) {
     if (gImuRt.smmuReady) return true;
     if (gImuRt.smmuFailed) return false;
-    if (&tb376fc_audio_auto_lpass_smmu_map_dma == nullptr) {
+    if (&tb376fc_audio_lpass_smmu_map_dma == nullptr) {
         gImuRt.smmuFailed = true;
         return false;
     }
@@ -1767,7 +1767,7 @@ static bool initAndBindImuSmmuOnCb11(void) {
     /* Map 256 KiB DMA buffer into AudioP11's verified NS CB11 (zero CB13/TZ access!) */
     if (gImuRt.dmaIova == 0u) {
         uint32_t iova = 0u;
-        const int mrc = tb376fc_audio_auto_lpass_smmu_map_dma(gImuRt.dmaPa, tb376fc_imu_frpc::kSmmuDmaBytes, &iova);
+        const int mrc = tb376fc_audio_lpass_smmu_map_dma(gImuRt.dmaPa, tb376fc_imu_frpc::kSmmuDmaBytes, &iova);
         if (mrc != 0 || iova == 0u) {
             if (++gImuRt.smmuRetries >= 60u) {
                 gImuRt.smmuFailed = true;

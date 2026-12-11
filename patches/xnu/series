@@ -10,3 +10,13 @@
 0010-bsd-kern-exec-boot-runtime-hooks.patch
 0011-bsd-hvg-sysctl-vmm-mask.patch
 0012-bsd-kern-exit-corpse-cap-and-crash-diag.patch
+0013-iokit-bsd-init-tb376fc-platform-bootstrap.patch
+0014-iokit-userclient-bt-prodid-and-sandbox-grant.patch
+0015-libclosure-arm64e-pac-block-descriptor.patch
+0016-bsd-bindfs-applications-self-merge.patch
+0017-vm-native-swap-compressor-and-backing-store.patch
+0018-pexpert-bootargs-default-fallback.patch
+0019-pexpert-arm-virtual-timebase-24mhz.patch
+0020-osfmk-serial-console-usb-debug-tap.patch
+0021-bsd-kern-proc-kqworkloop-limits-sentinel.patch
+0022-iokit-ioservice-storage-epoch-barrier.patch

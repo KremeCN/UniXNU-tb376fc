@@ -73,6 +73,7 @@ FP_REG_RE = re.compile(
 DRIVER_INCLUDE_SUBDIRS: tuple[str, ...] = (
     "drivers/common",
     "drivers/audio",
+    "drivers/power",
     "drivers/power/backlight",
     "drivers/power/battery",
     "drivers/power/vpu",
@@ -93,6 +94,7 @@ DRIVER_INCLUDE_SUBDIRS: tuple[str, ...] = (
 
 # Required freestanding kernel safety flags plus minimal XNU/IOKit warning compatibility.
 KERNEL_SAFETY_FLAGS: tuple[str, ...] = (
+    "-Os",
     "-mgeneral-regs-only",
     "-fno-builtin",
     "-fno-stack-protector",
@@ -161,9 +163,12 @@ COMPONENTS: tuple[ComponentSpec, ...] = (
     ComponentSpec(
         name="common",
         kind="kernel",
-        description="Shared QCOM IPC/SMMU helpers and VerifiedRoot verifier",
+        description="Shared QCOM IPC/SMMU, VerifiedRoot, KeyStore, late registration, and peripherals glue",
         output_name="libtb376fc_common.a",
         sources=(
+            "drivers/common/Tb376fcKeyStoreProbe.cpp",
+            "drivers/common/Tb376fcLateRegistration.cpp",
+            "drivers/common/Tb376fcPeripheralsGlue.cpp",
             "drivers/common/Tb376fcQcomIpcSmmu.cpp",
             "drivers/common/verified_root.c",
         ),
@@ -191,10 +196,11 @@ COMPONENTS: tuple[ComponentSpec, ...] = (
     ComponentSpec(
         name="power",
         kind="kernel",
-        description="WLED backlight, SmartBattery telemetry, and Iris VPU HFI drivers",
+        description="WLED backlight, EPSS smooth governor, SmartBattery telemetry, and Iris VPU HFI drivers",
         output_name="libtb376fc_power.a",
         sources=(
             "drivers/power/Tb376fcBacklight.cpp",
+            "drivers/power/Tb376fcEpssSmooth.cpp",
             "drivers/power/Tb376fcSmartBattery.cpp",
             "drivers/power/Tb376fcVpu.cpp",
             "drivers/power/Tb376fcVpuCtrl.cpp",
@@ -207,9 +213,23 @@ COMPONENTS: tuple[ComponentSpec, ...] = (
     ComponentSpec(
         name="storage",
         kind="kernel",
-        description="Qualcomm UFSHCI block storage driver",
+        description="Qualcomm UFSHCI block storage, VerifiedBlock bridge, NVRAM/CoW, and persist canary",
         output_name="libtb376fc_storage.a",
-        sources=("drivers/storage/Tb376fcUfsStorage.cpp",),
+        sources=(
+            "drivers/storage/Tb376fcVerifiedMemory.c",
+            "drivers/storage/Sm8735UfsRoProbe.cpp",
+            "drivers/storage/Tb376fcNvramAndCow.cpp",
+            "drivers/storage/Tb376fcPersistCanary.c",
+            "drivers/storage/Tb376fcStorageWeakDefaults.c",
+            "drivers/storage/Tb376fcUfsStorage.cpp",
+            "drivers/storage/Tb376fcVerifiedBlockBridge.cpp",
+        ),
+        extra_defines=(
+            "NATIVE_VERIFIED_BLOCK=1",
+            "XNU_NATIVE_RAM_BLOCK=1",
+            "TB376FC_UFS_DEFAULT_WINDOW_MASK=3",
+            "TB376FC_EXPECTED_UFS_WINDOWS=2",
+        ),
     ),
     ComponentSpec(
         name="connectivity-wifi",
@@ -234,6 +254,7 @@ COMPONENTS: tuple[ComponentSpec, ...] = (
         description="WCN7750 Bluetooth HCI, Skywalk, mSBC, and HID bridge drivers",
         output_name="libtb376fc_connectivity_bt.a",
         sources=(
+            "drivers/connectivity/bt/Tb376fcAw882xxCompat.cpp",
             "drivers/connectivity/bt/Tb376fcBt.cpp",
             "drivers/connectivity/bt/Tb376fcBtEngine.cpp",
             "drivers/connectivity/bt/Tb376fcBtHciBridge.c",
@@ -273,6 +294,9 @@ COMPONENTS: tuple[ComponentSpec, ...] = (
         description="DPU11 scanout, NativeLegacyDisplay, backlight service, and IOSurface bindings",
         output_name="libtb376fc_display_dpu.a",
         sources=(
+            "drivers/display/dpu/LegacyDisplayProbe.cpp",
+            "drivers/display/dpu/LegacyDisplaySupport.cpp",
+            "drivers/display/dpu/LegacyDisplayWeakDefaults.cpp",
             "drivers/display/dpu/NativeLegacyDisplay.cpp",
             "drivers/display/dpu/Tb376fcBacklightService.cpp",
             "drivers/display/dpu/Tb376fcDpuDisplay.cpp",
@@ -313,6 +337,8 @@ COMPONENTS: tuple[ComponentSpec, ...] = (
             "drivers/gpu/kmd/Tb376fcAdreno825ScanoutBridge.cpp",
             "drivers/gpu/kmd/Tb376fcAdreno825Service.cpp",
             "drivers/gpu/kmd/Tb376fcAdreno825ZapScanout.cpp",
+            "drivers/gpu/kmd/Tb376fcIoGpuProvider.cpp",
+            "drivers/gpu/kmd/Tb376fcIoGpuRegistration.cpp",
         ),
     ),
     ComponentSpec(
@@ -402,6 +428,8 @@ class XnuContext:
     cxx_cwd: Path
     c_flags: tuple[str, ...]
     c_cwd: Path
+    osfmk_c_flags: tuple[str, ...]
+    osfmk_c_cwd: Path
     cxx_unixnu_includes: tuple[str, ...]
     c_unixnu_includes: tuple[str, ...]
 
@@ -588,9 +616,16 @@ def discover_xnu_context(unixnu_root: Path, xnu_obj_override: Path | None) -> Xn
     if not bsd_jsons:
         raise BuildError(f"No BSD C .o.json compile record found under {xnu_obj_dir / 'bsd/DEVELOPMENT'}")
     c_json = bsd_jsons[0]
+    osfmk_json = xnu_obj_dir / "osfmk/DEVELOPMENT/startup.o.json"
+    if not osfmk_json.is_file():
+        osfmk_jsons = sorted((xnu_obj_dir / "osfmk/DEVELOPMENT").glob("*.o.json"))
+        if not osfmk_jsons:
+            raise BuildError(f"No OSFMK C .o.json compile record found under {xnu_obj_dir / 'osfmk/DEVELOPMENT'}")
+        osfmk_json = osfmk_jsons[0]
 
     cxx_flags, cxx_cwd = _parse_xnu_recipe(cpo_json)
     c_flags, c_cwd = _parse_xnu_recipe(c_json)
+    osfmk_c_flags, osfmk_c_cwd = _parse_xnu_recipe(osfmk_json)
 
     cxx_inc_dirs = [
         tree_root / ".cache/xnu-work/osfmk",
@@ -601,6 +636,7 @@ def discover_xnu_context(unixnu_root: Path, xnu_obj_override: Path | None) -> Xn
         unixnu_root / "drivers/QcomGeniSpi",
     ]
     c_inc_dirs = [
+        tree_root / ".cache/xnu-work/osfmk",
         tree_root / "build/storage-abi/include",
         unixnu_root / "drivers/Adreno740",
         unixnu_root / "drivers/GopFramebuffer",
@@ -624,6 +660,8 @@ def discover_xnu_context(unixnu_root: Path, xnu_obj_override: Path | None) -> Xn
         cxx_cwd=cxx_cwd,
         c_flags=c_flags,
         c_cwd=c_cwd,
+        osfmk_c_flags=osfmk_c_flags,
+        osfmk_c_cwd=osfmk_c_cwd,
         cxx_unixnu_includes=tuple(cxx_unixnu_includes),
         c_unixnu_includes=tuple(c_unixnu_includes),
     )
@@ -798,6 +836,8 @@ def build_kernel_component(
             raise BuildError(f"Missing source file for component '{comp.name}': {src_rel}")
         obj_path = comp_stage / f"{src_path.stem}.o"
         defines = [f"-D{d}" for d in comp.extra_defines]
+        if src_path.name == "Tb376fcVerifiedMemory.c":
+            defines.append("-DMACH_KERNEL_PRIVATE=1")
         if src_path.suffix == ".S":
             cmd: list[object] = [
                 tc.clang,
@@ -809,9 +849,11 @@ def build_kernel_component(
             ]
             cwd = REPO_ROOT
         elif src_path.suffix == ".c":
+            use_osfmk = src_path.name == "Tb376fcVerifiedMemory.c"
+            base_c_flags = xnu.osfmk_c_flags if use_osfmk else xnu.c_flags
             cmd = [
                 tc.clang,
-                *xnu.c_flags,
+                *base_c_flags,
                 *KERNEL_SAFETY_FLAGS,
                 *prefix_maps,
                 *defines,
@@ -824,7 +866,7 @@ def build_kernel_component(
                 "-o",
                 obj_path,
             ]
-            cwd = xnu.c_cwd
+            cwd = xnu.osfmk_c_cwd if use_osfmk else xnu.c_cwd
         else:
             cmd = [
                 tc.clang,

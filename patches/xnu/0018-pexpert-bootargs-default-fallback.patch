@@ -1,0 +1,111 @@
+diff --git a/pexpert/gen/bootargs.c b/pexpert/gen/bootargs.c
+--- a/pexpert/gen/bootargs.c
++++ b/pexpert/gen/bootargs.c
+@@ -188,13 +188,88 @@
+ 	return arg_found;
+ }
+ 
++/*
++ * TB376FC boot-arg defaults: Converged battle-tested baseline hardware defaults.
++ * Any key explicitly passed in the live UEFI/boot.img boot-args ALWAYS takes
++ * precedence (full kill-switch & override compatibility, e.g. passing foo=0
++ * overrides foo=1). Passing `tb376fc-defaults=0` in live boot-args disables
++ * this fallback table completely.
++ *
++ * Flags read by UEFI (`serial=0`), userspace `sysctl kern.bootargs`
++ * (`fb-bgra=1`, `gpu-ycbcr-planes=0`, `tum=n`, `vsync=120`), verifier safety
++ * gates (`tb376fc-audio=1`), or top-level runtime feature switches
++ * (`smp=1`, `wdt=-1`, `vm_compressor=...`, `timebase-hz=24000000`,
++ * `tb376fc-ufs-data=1`, `tb376fc-wifi=2`, `tb376fc-wifi-settings=1`,
++ * `tb376fc-bt=1`, `tb376fc-bt-settings=1`, `tb376fc-epss=1`,
++ * `tb376fc-dfps=120`, `tb376fc-lite=7`, `tb376fc-touch=1`,
++ * `tb376fc-usb-dbg=1`, `tb376fc-usb-ncm=1`) remain explicitly in live
++ * boot-args (~314 B / 1023 B -> >700 B headroom).
++ */
++static const char tb376fc_default_boot_args[] =
++	"armcpu-self-ipi=1 "
++	"use_contiguous_hint=0 "
++	"offline-mobile-graphics-load=1 "
++	"offline-legacy-gop=1 "
++	"offline-legacy-register=1 "
++	"offline-legacy-pm=1 "
++	"offline-legacy-phase=4 "
++	"offline-legacy-validate=1 "
++	"offline-legacy-transfer=1 "
++	"offline-legacy-retire=1 "
++	"aks=1 "
++	"vsync-fixed=1 "
++	"tb376fc-dpu-relocate=1 "
++	"tb376fc-backlight=1 "
++	"tb376fc-usb=1 "
++	"tb376fc-keys=1 "
++	"tb376fc-keys-reboot-chord=1 "
++	"sched_preemption_disable_debug_mode=0 "
++	"dpu-scanout=2 "
++	"gpu-pool=2 "
++	"tb376fc-mair-llcc=1 "
++	"tb376fc-llcc-imports=1 "
++	"tb376fc-async-free=1 "
++	"tb376fc-gpu-provider=1 "
++	"gpu-addon=1 "
++	"fb-gpu=1 "
++	"no-lc=1 "
++	"tb376fc-ignore-cprot=1 "
++	"tb376fc-no-false-purge=1 "
++	"tb376fc-usb-adaptive=1 "
++	"tb376fc-battery=1 "
++	"tb376fc-rtc=1 "
++	"tb376fc-nvram=1 "
++	"tb376fc-dsi-backlight=0 "
++	"tb376fc-ipc2=1";
++
++static boolean_t
++tb376fc_defaults_enabled(char *live_args)
++{
++	int v = 1;
++	if (live_args != NULL && *live_args != '\0' &&
++	    PE_parse_boot_argn_internal(live_args, "tb376fc-defaults", &v, (int)sizeof(v), FALSE) &&
++	    v == 0) {
++		return FALSE;
++	}
++	return TRUE;
++}
++
+ boolean_t
+ PE_parse_boot_argn(
+ 	const char      *arg_string,
+ 	void            *arg_ptr,
+ 	int                     max_len)
+ {
+-	return PE_parse_boot_argn_internal(PE_boot_args(), arg_string, arg_ptr, max_len, FALSE);
++	char *live_args = PE_boot_args();
++	if (PE_parse_boot_argn_internal(live_args, arg_string, arg_ptr, max_len, FALSE)) {
++		return TRUE;
++	}
++	if (tb376fc_defaults_enabled(live_args)) {
++		return PE_parse_boot_argn_internal(
++			(char *)(uintptr_t)tb376fc_default_boot_args,
++			arg_string, arg_ptr, max_len, FALSE);
++	}
++	return FALSE;
+ }
+ 
+ boolean_t
+@@ -214,7 +289,16 @@
+ 	char            *arg_ptr,
+ 	int                     strlen)
+ {
+-	return PE_parse_boot_argn_internal(PE_boot_args(), arg_string, arg_ptr, strlen, TRUE);
++	char *live_args = PE_boot_args();
++	if (PE_parse_boot_argn_internal(live_args, arg_string, arg_ptr, strlen, TRUE)) {
++		return TRUE;
++	}
++	if (tb376fc_defaults_enabled(live_args)) {
++		return PE_parse_boot_argn_internal(
++			(char *)(uintptr_t)tb376fc_default_boot_args,
++			arg_string, arg_ptr, strlen, TRUE);
++	}
++	return FALSE;
+ }
+ 
+ #if defined(CONFIG_XNUPOST)

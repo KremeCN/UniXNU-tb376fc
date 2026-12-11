@@ -1,0 +1,532 @@
+diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -113,9 +113,503 @@
+ SECURITY_READ_ONLY_LATE(const char*) kdp_corefile_path = kIOCoreDumpPath;
+ #endif
+ 
++extern "C" {
++extern kern_return_t OSKextLoadKextWithIdentifier(const char *identifier);
++extern bool m4_ufs_storage_registered(void);
++extern int tb376fc_ufs_ro_block_start(IOService *parent);
++extern volatile uint32_t tb376fc_ufs_probe_mode;
++extern void tb376fc_keystore_start(void);
++extern void tb376fc_novatek_touch_probe(void);
++extern void tb376fc_novatek_touch_start(void);
++extern int tb376fc_dpu_display_probe(void);
++extern int tb376fc_dpu_display_start(void);
++extern int tb376fc_dwc3_usb_probe(void);
++extern int tb376fc_dwc3_usb_start(void);
++extern void tb376fc_spmi_keys_probe(void);
++extern void tb376fc_spmi_keys_start(void);
++}
++
++extern "C" {
++extern volatile int tb376fc_dpu_probe_status;
++extern volatile int tb376fc_dpu_relocate_status;
++extern volatile uint64_t tb376fc_dpu_relocated_pa;
++extern volatile uint32_t tb376fc_dpu_relocated_iova;
++extern volatile uint32_t tb376fc_bl_chip_kind;
++extern volatile uint32_t tb376fc_bl_level;
++extern volatile uint32_t tb376fc_bl_ready;
++extern volatile uint32_t tb376fc_bl_svc_registered;
++extern volatile uint32_t tb376fc_bl_svc_meta_spoofed;
++extern int tb376fc_backlight_service_start(void);
++extern volatile int tb376fc_usb_probe_status;
++extern volatile int tb376fc_usb_start_status;
++extern volatile uint32_t tb376fc_usb_connected;
++extern volatile uint32_t tb376fc_usb_configured;
++extern volatile uint32_t tb376fc_usb_speed;
++extern volatile uint32_t tb376fc_usb_smmu_faults;
++extern volatile int tb376fc_keys_probe_status;
++extern volatile uint32_t tb376fc_keys_psci_installed;
++extern volatile uint32_t tb376fc_keys_reboot_chord_enabled;
++extern volatile uint32_t tb376fc_keys_pressed_mask;
++}
++
++static uint32_t tb376fc_p1_drivers_started_once = 0;
++
++__attribute__((noinline))
++extern "C" void
++tb376fc_start_p1_drivers_once(void)
++{
++	if (__atomic_exchange_n(&tb376fc_p1_drivers_started_once, 1u, __ATOMIC_ACQ_REL) != 0u) {
++		return;
++	}
++	uint32_t dpuProbe = 0, dpuReloc = 0, blEnable = 0;
++	uint32_t usbProbe = 0, usbActive = 0;
++	uint32_t keysProbe = 0, keysActive = 0;
++	uint32_t p1Banner = 0;
++	(void)PE_parse_boot_argn("tb376fc-dpu-probe", &dpuProbe, sizeof(dpuProbe));
++	(void)PE_parse_boot_argn("tb376fc-dpu-relocate", &dpuReloc, sizeof(dpuReloc));
++	(void)PE_parse_boot_argn("tb376fc-backlight", &blEnable, sizeof(blEnable));
++	(void)PE_parse_boot_argn("tb376fc-usb-probe", &usbProbe, sizeof(usbProbe));
++	(void)PE_parse_boot_argn("tb376fc-usb", &usbActive, sizeof(usbActive));
++	(void)PE_parse_boot_argn("tb376fc-keys-probe", &keysProbe, sizeof(keysProbe));
++	(void)PE_parse_boot_argn("tb376fc-keys", &keysActive, sizeof(keysActive));
++	(void)PE_parse_boot_argn("tb376fc-p1-banner", &p1Banner, sizeof(p1Banner));
++
++	if (dpuProbe == 1u) {
++		(void)tb376fc_dpu_display_probe();
++	} else if (dpuReloc == 1u || blEnable == 1u) {
++		(void)tb376fc_dpu_display_start();
++		if (blEnable == 1u) {
++			(void)tb376fc_backlight_service_start();
++		}
++	}
++	if (keysProbe != 0u) {
++		tb376fc_spmi_keys_probe();
++	} else if (keysActive != 0u) {
++		tb376fc_spmi_keys_start();
++	}
++	if (usbProbe == 1u) {
++		(void)tb376fc_dwc3_usb_probe();
++	} else if (usbActive == 1u) {
++		(void)tb376fc_dwc3_usb_start();
++	}
++	if (p1Banner == 1u) {
++		// Brief 1.5s settle so USB poll thread catches initial host reset/enumeration before printing summary.
++		IOSleep(1500);
++		PE_Video v{};
++		(void)PE_current_console(&v);
++		if (tb376fc_dpu_relocate_status == 0 && tb376fc_dpu_relocated_pa != 0ULL) {
++			v.v_baseAddr = (unsigned long)tb376fc_dpu_relocated_pa;
++			v.v_width = 3504UL;
++			v.v_height = 2190UL;
++			v.v_rowBytes = 14016UL;
++			v.v_depth = 32UL;
++		}
++		printf("\n================ [tb376fc-disp-active] TB376FC A+B BRINGUP STATUS ================\n");
++		printf("[tb376fc-disp-active] VIDEO  %lux%lu stride=%lu pa=0x%lx depth=%lu\n",
++		    v.v_width, v.v_height, v.v_rowBytes, v.v_baseAddr, v.v_depth);
++		printf("[tb376fc-disp-active] P1-1   dpu_probe=%d reloc=%d pa=0x%llx iova=0x%08x bl_ready=%u chip=%u lvl=%u svc=%u/%u\n",
++		    tb376fc_dpu_probe_status, tb376fc_dpu_relocate_status,
++		    (unsigned long long)tb376fc_dpu_relocated_pa, (unsigned)tb376fc_dpu_relocated_iova,
++		    (unsigned)tb376fc_bl_ready, (unsigned)tb376fc_bl_chip_kind, (unsigned)tb376fc_bl_level,
++		    (unsigned)tb376fc_bl_svc_registered, (unsigned)tb376fc_bl_svc_meta_spoofed);
++		printf("[tb376fc-disp-active] P1-2   usb_probe=%d start=%d conn=%u cfg=%u spd=%u smmu_faults=%u\n",
++		    tb376fc_usb_probe_status, tb376fc_usb_start_status,
++		    (unsigned)tb376fc_usb_connected, (unsigned)tb376fc_usb_configured,
++		    (unsigned)tb376fc_usb_speed, (unsigned)tb376fc_usb_smmu_faults);
++		printf("[tb376fc-disp-active] P1-3   keys_probe=%d psci=%u chord=%u mask=0x%x\n",
++		    tb376fc_keys_probe_status, (unsigned)tb376fc_keys_psci_installed,
++		    (unsigned)tb376fc_keys_reboot_chord_enabled, (unsigned)tb376fc_keys_pressed_mask);
++		printf("[tb376fc-disp-active] holding 8s for visual capture...\n");
++		printf("===========================================================================\n");
++		IOSleep(8000);
++	}
++}
++
++
++
++extern "C" {
++/* P3-1: QCOM IPC / SMMU / RPMh / SMEM / IPCC (libTb376fcQcomIpc.a) */
++extern int tb376fc_qcom_ipc_probe(void);
++extern int tb376fc_qcom_ipc_start(void);
++extern volatile int tb376fc_qcom_ipc_probe_status;
++extern volatile uint32_t tb376fc_qcom_ipc_rpmh_rsc_id;
++extern volatile uint32_t tb376fc_qcom_ipc_ipcc_version;
++extern volatile uint32_t tb376fc_qcom_ipc_smem_entries;
++extern volatile uint32_t tb376fc_qcom_ipc_smmu_fault_banks;
++extern volatile uint32_t tb376fc_qcom_ipc_blocked_writes;
++extern volatile uint32_t tb376fc_qcom_ipc_active_enabled;
++
++/* P3-2: USB Debuglog + CDC-NCM (libTb376fcUsbNetDbg.a) */
++extern int tb376fc_usb_dbg_probe(void);
++extern int tb376fc_usb_dbg_start(void);
++extern int tb376fc_usb_dbg_write(uint8_t level, const char *data, uint32_t len);
++extern int tb376fc_usb_dbg_poll(void);
++extern volatile uint32_t tb376fc_usb_dbg_mode;
++extern volatile int tb376fc_usb_dbg_status;
++extern volatile uint64_t tb376fc_usb_dbg_tx_frames;
++extern volatile uint64_t tb376fc_usb_dbg_ring_written;
++extern volatile uint64_t tb376fc_usb_dbg_ring_dropped;
++extern volatile uint32_t tb376fc_usb_dbg_smmu_faults;
++
++extern int tb376fc_usb_ncm_probe(void);
++extern int tb376fc_usb_ncm_start(void);
++extern int tb376fc_usb_ncm_net_start(void);
++extern volatile uint32_t tb376fc_usb_ncm_mode;
++extern volatile int tb376fc_usb_ncm_status;
++extern volatile uint64_t tb376fc_usb_ncm_tx_frames;
++extern volatile uint64_t tb376fc_usb_ncm_rx_frames;
++extern volatile uint32_t tb376fc_usb_ncm_link_up;
++extern volatile uint32_t tb376fc_usb_ncm_smmu_faults;
++
++/* P3-3: Audio AW882xx + ADSP (libTb376fcAudioAdsp.a) */
++extern int tb376fc_audio_aw882xx_probe(void);
++extern int tb376fc_audio_aw882xx_start(void);
++extern volatile int tb376fc_audio_probe_status;
++extern volatile int tb376fc_audio_aw882xx_status;
++extern volatile uint32_t tb376fc_audio_speaker_id_level;
++extern volatile uint32_t tb376fc_audio_detected_amp_mask;
++extern volatile uint32_t tb376fc_audio_wcd939x_present;
++extern volatile uint32_t tb376fc_audio_blocked_writes;
++
++extern int tb376fc_adsp_audio_probe(void);
++extern int tb376fc_adsp_audio_start(void);
++extern volatile int tb376fc_adsp_audio_probe_status;
++extern volatile int tb376fc_adsp_audio_start_status;
++extern volatile uint32_t tb376fc_adsp_audio_active;
++extern volatile uint32_t tb376fc_adsp_audio_smmu_faults;
++extern volatile uint32_t tb376fc_adsp_batt_capacity_pct;
++extern volatile uint32_t tb376fc_adsp_batt_voltage_uv;
++
++/* P3-4: Wireless Bluetooth Orne (libTb376fcOrneBt.a) */
++extern int tb376fc_orne_bt_probe(void);
++extern int tb376fc_orne_bt_start(void);
++extern volatile uint32_t tb376fc_bt_mode;
++extern volatile int tb376fc_bt_probe_status;
++extern volatile int tb376fc_bt_start_status;
++extern volatile uint32_t tb376fc_bt_qup_hw_ver;
++extern volatile uint32_t tb376fc_bt_fw_rev;
++extern volatile uint32_t tb376fc_bt_protocol;
++extern volatile uint32_t tb376fc_bt_smmu_bank;
++extern volatile uint32_t tb376fc_bt_smmu_fsr_masked;
++extern volatile uint32_t tb376fc_bt_spmi_hw_ver;
++extern volatile int32_t tb376fc_bt_spmi_apid;
++extern volatile uint32_t tb376fc_bt_en_state;
++
++/* P3-5: Wireless Wi-Fi WCN7750 (libTb376fcWcn7750Ctrl.a) */
++extern int tb376fc_wcn7750_probe(void);
++extern int tb376fc_wcn7750_start(void);
++extern volatile uint32_t tb376fc_wcn7750_mode;
++extern volatile int tb376fc_wcn7750_probe_status;
++extern volatile int tb376fc_wcn7750_start_status;
++extern volatile uint32_t tb376fc_wcn7750_smmu_fsr;
++extern volatile uint32_t tb376fc_wcn7750_blocked_writes;
++extern volatile uint32_t tb376fc_wcn7750_qmi_state;
++extern volatile uint32_t tb376fc_wcn7750_active_enabled;
++
++/* P3-6: GPU Adreno 825 KMD (libTb376fcAdreno825Kmd.a) */
++extern int tb376fc_gpu_kmd_probe(void);
++extern int tb376fc_gpu_kmd_start(void);
++extern volatile uint32_t tb376fc_gpu_kmd_mode;
++extern volatile int tb376fc_gpu_kmd_status;
++extern volatile uint32_t tb376fc_gpu_kmd_chipid;
++extern volatile uint32_t tb376fc_gpu_kmd_speed_bin;
++extern volatile uint32_t tb376fc_gpu_kmd_smmu_faults;
++
++/* P3-7: GPU Adreno 825 IOGPUFamily Provider ABI (libTb376fcIoGpuAbi.a) */
++extern int tb376fc_gpu_provider_probe(void);
++extern int tb376fc_gpu_provider_start(void);
++extern volatile uint32_t tb376fc_gpu_provider_mode;
++extern volatile int tb376fc_gpu_provider_status;
++extern volatile uint32_t tb376fc_gpu_provider_state;
++extern volatile uint32_t tb376fc_gpu_provider_abi_mask;
++extern volatile uint32_t tb376fc_gpu_provider_kmd_bound;
++}
++
++extern "C" { volatile uint32_t tb376fc_p3_usb_bind_ready = 0u; }
++static uint32_t tb376fc_usb_dbg_early_started = 0u;
++static uint32_t tb376fc_p3_drivers_started_once = 0;
++
++__attribute__((noinline))
++extern "C" void tb376fc_start_usb_dbg_early_once(void)
++{
++	if (__atomic_exchange_n(&tb376fc_usb_dbg_early_started, 1u, __ATOMIC_ACQ_REL) != 0u) {
++		return;
++	}
++	uint32_t dbgProbe = 0u, dbgActive = 0u;
++	(void)PE_parse_boot_argn("tb376fc-usb-dbg-probe", &dbgProbe, sizeof(dbgProbe));
++	(void)PE_parse_boot_argn("tb376fc-usb-dbg", &dbgActive, sizeof(dbgActive));
++	if (dbgProbe == 0u && dbgActive == 1u) {
++		if (tb376fc_usb_dbg_start() == 0) {
++			IOLog("[TB376FC-p3-usb-console] full XNU console->USB 480Mbps mirror active (pre-P1)\n");
++		}
++	}
++	uint32_t ncmProbe = 0u, ncmActive = 0u;
++	(void)PE_parse_boot_argn("tb376fc-usb-ncm-probe", &ncmProbe, sizeof(ncmProbe));
++	(void)PE_parse_boot_argn("tb376fc-usb-ncm", &ncmActive, sizeof(ncmActive));
++	if (ncmProbe == 0u && ncmActive == 1u) {
++		(void)tb376fc_usb_ncm_start();
++	}
++}
++
++static __attribute__((always_inline)) inline void
++tb376fc_p3_emit_line(bool usbDbgStream, const char *line)
++{
++	(void)usbDbgStream;
++	printf("%s", line);
++}
++
++extern "C" void tb376fc_track_d_peripherals_start(void);
++
++__attribute__((noinline))
++extern "C" void
++tb376fc_start_p3_drivers_once(void)
++{
++	if (__atomic_exchange_n(&tb376fc_p3_drivers_started_once, 1u, __ATOMIC_ACQ_REL) != 0u) {
++		return;
++	}
++
++	uint32_t usbDbgProbe = 0u, usbDbgActive = 0u;
++	uint32_t usbNcmProbe = 0u, usbNcmActive = 0u;
++	uint32_t ipcProbe = 0u, ipcActive = 0u;
++	uint32_t audioProbe = 0u, adspAudioProbe = 0u, audioAwActive = 0u, adspAudioActive = 0u;
++	uint32_t btProbe = 0u, btActive = 0u;
++	uint32_t wifiProbe = 0u, wifiActive = 0u;
++	uint32_t gpuProbe = 0u, gpuActive = 0u;
++	uint32_t gpuProvProbe = 0u, gpuProvActive = 0u;
++	uint32_t p3Banner = 0u;
++
++	(void)PE_parse_boot_argn("tb376fc-usb-dbg-probe", &usbDbgProbe, sizeof(usbDbgProbe));
++	(void)PE_parse_boot_argn("tb376fc-usb-dbg", &usbDbgActive, sizeof(usbDbgActive));
++	(void)PE_parse_boot_argn("tb376fc-usb-ncm-probe", &usbNcmProbe, sizeof(usbNcmProbe));
++	(void)PE_parse_boot_argn("tb376fc-usb-ncm", &usbNcmActive, sizeof(usbNcmActive));
++	(void)PE_parse_boot_argn("tb376fc-ipc-probe", &ipcProbe, sizeof(ipcProbe));
++	(void)PE_parse_boot_argn("tb376fc-ipc", &ipcActive, sizeof(ipcActive));
++	(void)PE_parse_boot_argn("tb376fc-audio-probe", &audioProbe, sizeof(audioProbe));
++	(void)PE_parse_boot_argn("tb376fc-adsp-audio-probe", &adspAudioProbe, sizeof(adspAudioProbe));
++	(void)PE_parse_boot_argn("tb376fc-audio", &audioAwActive, sizeof(audioAwActive));
++	(void)PE_parse_boot_argn("tb376fc-adsp-audio", &adspAudioActive, sizeof(adspAudioActive));
++	(void)PE_parse_boot_argn("tb376fc-bt-probe", &btProbe, sizeof(btProbe));
++	(void)PE_parse_boot_argn("tb376fc-bt", &btActive, sizeof(btActive));
++	(void)PE_parse_boot_argn("tb376fc-wifi-probe", &wifiProbe, sizeof(wifiProbe));
++	(void)PE_parse_boot_argn("tb376fc-wifi", &wifiActive, sizeof(wifiActive));
++	(void)PE_parse_boot_argn("tb376fc-gpu-probe", &gpuProbe, sizeof(gpuProbe));
++	(void)PE_parse_boot_argn("tb376fc-gpu", &gpuActive, sizeof(gpuActive));
++	(void)PE_parse_boot_argn("tb376fc-gpu-provider-probe", &gpuProvProbe, sizeof(gpuProvProbe));
++	(void)PE_parse_boot_argn("tb376fc-gpu-provider", &gpuProvActive, sizeof(gpuProvActive));
++	(void)PE_parse_boot_argn("tb376fc-p3-banner", &p3Banner, sizeof(p3Banner));
++
++	/* 1. USB Debuglog: start first so downstream P3 status banners stream when active. */
++	if (usbDbgProbe == 1u) {
++		(void)tb376fc_usb_dbg_probe();
++	} else if (usbDbgActive == 1u && tb376fc_usb_dbg_mode != 2u) {
++		(void)tb376fc_usb_dbg_start();
++	}
++
++	/* 2. USB CDC-NCM wired networking (strict RO probe precedence). */
++	if (usbNcmProbe == 1u) {
++		(void)tb376fc_usb_ncm_probe();
++	} else if (usbNcmActive == 1u) {
++		if (tb376fc_usb_ncm_mode != 2u) {
++			(void)tb376fc_usb_ncm_start();
++		}
++		(void)tb376fc_usb_ncm_net_start();
++	}
++
++	__atomic_store_n(&tb376fc_p3_usb_bind_ready, 1u, __ATOMIC_RELEASE);
++
++	/* 3. Shared SM8735 QCOM IPC / SMMU / RPMh / SMEM / IPCC substrate. */
++	if (ipcProbe == 1u) {
++		(void)tb376fc_qcom_ipc_probe();
++	} else if (ipcActive == 1u) {
++		(void)tb376fc_qcom_ipc_start();
++	}
++
++	/* 4. Audio AW882xx + ADSP (strict RO probe precedence over both active flags). */
++	if (audioProbe == 1u || adspAudioProbe == 1u) {
++		(void)tb376fc_audio_aw882xx_probe();
++		(void)tb376fc_adsp_audio_probe();
++	} else {
++		if (audioAwActive == 1u) {
++			(void)tb376fc_audio_aw882xx_start();
++		}
++		if (adspAudioActive == 1u) {
++			(void)tb376fc_adsp_audio_start();
++		}
++	}
++
++	/* 5. Wireless Bluetooth Orne (QUP2 SE6 + SPMI BT_EN). */
++	if (btProbe != 0u) {
++		(void)tb376fc_orne_bt_probe();
++	} else if (btActive != 0u) {
++		(void)tb376fc_orne_bt_start();
++	}
++
++	/* 6. Wireless Wi-Fi WCN7750 WPSS/ICNSS2 control plane. */
++	if (wifiProbe == 1u) {
++		(void)tb376fc_wcn7750_probe();
++	} else if (wifiActive == 1u) {
++		(void)tb376fc_wcn7750_start();
++	}
++
++	/* 7. GPU Adreno 825 KMD (QFPROM/GPUCC/GMU/kgsl-smmu). */
++	if (gpuProbe == 1u) {
++		(void)tb376fc_gpu_kmd_probe();
++	} else if (gpuActive == 1u) {
++		(void)tb376fc_gpu_kmd_start();
++	}
++
++	/* 8. GPU Adreno 825 24A446 IOGPUFamily Provider ABI. */
++	if (gpuProvProbe == 1u) {
++		(void)tb376fc_gpu_provider_probe();
++	} else if (gpuProvActive == 1u) {
++		IOLog("[TB376FC-batch4] deferring tb376fc_gpu_provider_start() until post-KextLog\n");
++	}
++
++	if (p3Banner == 1u) {
++		bool dbgStream = (usbDbgActive == 1u && usbDbgProbe == 0u && tb376fc_usb_dbg_mode == 2u);
++		static char line[256];
++
++		tb376fc_p3_emit_line(dbgStream,
++		    "\n================ [TB376FC-p3-probe] TB376FC GATE 7 P3 STATUS ================\n");
++
++		(void)snprintf(line, sizeof(line),
++		    "[TB376FC-p3-probe] IPC    probe=%d active=%u rsc=0x%08x ipcc=0x%08x smem_pt=%u smmu_flt=0x%x blk_wr=%u\n",
++		    tb376fc_qcom_ipc_probe_status,
++		    static_cast<unsigned>(tb376fc_qcom_ipc_active_enabled),
++		    static_cast<unsigned>(tb376fc_qcom_ipc_rpmh_rsc_id),
++		    static_cast<unsigned>(tb376fc_qcom_ipc_ipcc_version),
++		    static_cast<unsigned>(tb376fc_qcom_ipc_smem_entries),
++		    static_cast<unsigned>(tb376fc_qcom_ipc_smmu_fault_banks),
++		    static_cast<unsigned>(tb376fc_qcom_ipc_blocked_writes));
++		tb376fc_p3_emit_line(dbgStream, line);
++
++		(void)snprintf(line, sizeof(line),
++		    "[TB376FC-p3-probe] USB    dbg_mode=%u dbg_st=%d dbg_wr=%llu dbg_flt=%u | ncm_mode=%u ncm_st=%d ncm_link=%u ncm_flt=%u\n",
++		    static_cast<unsigned>(tb376fc_usb_dbg_mode),
++		    tb376fc_usb_dbg_status,
++		    static_cast<unsigned long long>(tb376fc_usb_dbg_ring_written),
++		    static_cast<unsigned>(tb376fc_usb_dbg_smmu_faults),
++		    static_cast<unsigned>(tb376fc_usb_ncm_mode),
++		    tb376fc_usb_ncm_status,
++		    static_cast<unsigned>(tb376fc_usb_ncm_link_up),
++		    static_cast<unsigned>(tb376fc_usb_ncm_smmu_faults));
++		tb376fc_p3_emit_line(dbgStream, line);
++
++		(void)snprintf(line, sizeof(line),
++		    "[TB376FC-p3-probe] AUDIO  aw_probe=%d aw_st=%d spkr_id=%u amp_mask=0x%x wcd=%u blk_wr=%u | adsp_probe=%d adsp_st=%d act=%u flt=0x%x batt=%u%%/%uuV\n",
++		    tb376fc_audio_probe_status,
++		    tb376fc_audio_aw882xx_status,
++		    static_cast<unsigned>(tb376fc_audio_speaker_id_level),
++		    static_cast<unsigned>(tb376fc_audio_detected_amp_mask),
++		    static_cast<unsigned>(tb376fc_audio_wcd939x_present),
++		    static_cast<unsigned>(tb376fc_audio_blocked_writes),
++		    tb376fc_adsp_audio_probe_status,
++		    tb376fc_adsp_audio_start_status,
++		    static_cast<unsigned>(tb376fc_adsp_audio_active),
++		    static_cast<unsigned>(tb376fc_adsp_audio_smmu_faults),
++		    static_cast<unsigned>(tb376fc_adsp_batt_capacity_pct),
++		    static_cast<unsigned>(tb376fc_adsp_batt_voltage_uv));
++		tb376fc_p3_emit_line(dbgStream, line);
++
++		(void)snprintf(line, sizeof(line),
++		    "[TB376FC-p3-probe] BT     mode=%u probe=%d start=%d qup=0x%08x fw=0x%08x proto=%u bank=%u fsr=0x%08x spmi=0x%08x apid=%d en=%u\n",
++		    static_cast<unsigned>(tb376fc_bt_mode),
++		    tb376fc_bt_probe_status,
++		    tb376fc_bt_start_status,
++		    static_cast<unsigned>(tb376fc_bt_qup_hw_ver),
++		    static_cast<unsigned>(tb376fc_bt_fw_rev),
++		    static_cast<unsigned>(tb376fc_bt_protocol),
++		    static_cast<unsigned>(tb376fc_bt_smmu_bank),
++		    static_cast<unsigned>(tb376fc_bt_smmu_fsr_masked),
++		    static_cast<unsigned>(tb376fc_bt_spmi_hw_ver),
++		    static_cast<int>(tb376fc_bt_spmi_apid),
++		    static_cast<unsigned>(tb376fc_bt_en_state));
++		tb376fc_p3_emit_line(dbgStream, line);
++
++		(void)snprintf(line, sizeof(line),
++		    "[TB376FC-p3-probe] WIFI   mode=%u probe=%d start=%d fsr=0x%08x qmi=%u act=%u blk_wr=%u\n",
++		    static_cast<unsigned>(tb376fc_wcn7750_mode),
++		    tb376fc_wcn7750_probe_status,
++		    tb376fc_wcn7750_start_status,
++		    static_cast<unsigned>(tb376fc_wcn7750_smmu_fsr),
++		    static_cast<unsigned>(tb376fc_wcn7750_qmi_state),
++		    static_cast<unsigned>(tb376fc_wcn7750_active_enabled),
++		    static_cast<unsigned>(tb376fc_wcn7750_blocked_writes));
++		tb376fc_p3_emit_line(dbgStream, line);
++
++		(void)snprintf(line, sizeof(line),
++		    "[TB376FC-p3-probe] GPU    kmd_mode=%u kmd_st=%d chip=0x%08x bin=0x%03x flt=%u | abi_mode=%u abi_st=%d state=%u mask=0x%x bound=%u\n",
++		    static_cast<unsigned>(tb376fc_gpu_kmd_mode),
++		    tb376fc_gpu_kmd_status,
++		    static_cast<unsigned>(tb376fc_gpu_kmd_chipid),
++		    static_cast<unsigned>(tb376fc_gpu_kmd_speed_bin),
++		    static_cast<unsigned>(tb376fc_gpu_kmd_smmu_faults),
++		    static_cast<unsigned>(tb376fc_gpu_provider_mode),
++		    tb376fc_gpu_provider_status,
++		    static_cast<unsigned>(tb376fc_gpu_provider_state),
++		    static_cast<unsigned>(tb376fc_gpu_provider_abi_mask),
++		    static_cast<unsigned>(tb376fc_gpu_provider_kmd_bound));
++		tb376fc_p3_emit_line(dbgStream, line);
++
++		tb376fc_p3_emit_line(dbgStream, "[TB376FC-p3-probe] holding 8s for visual capture...\n");
++		tb376fc_p3_emit_line(dbgStream,
++		    "===========================================================================\n");
++		IOSleep(8000);
++	}
++}
++
++static uint32_t tb376fc_ufs_ro_started_once = 0;
++
++__attribute__((noinline))
++static bool
++tb376fc_ensure_storage_registered(void)
++{
++	if (m4_ufs_storage_registered()) {
++		return true;
++	}
++	(void)OSKextLoadKextWithIdentifier("com.apple.iokit.IOStorageFamily");
++	if (m4_ufs_storage_registered()) {
++		return true;
++	}
++	uint64_t deadline = 0;
++	clock_interval_to_deadline(30000, kMillisecondScale, &deadline);
++	while (!m4_ufs_storage_registered() && mach_absolute_time() < deadline) {
++		IOSleep(1);
++	}
++	return m4_ufs_storage_registered();
++}
++
++__attribute__((noinline))
++static void
++tb376fc_start_ufs_ro_block_once(void)
++{
++	if (__atomic_exchange_n(&tb376fc_ufs_ro_started_once, 1u, __ATOMIC_ACQ_REL) != 0u) {
++		return;
++	}
++	uint32_t probeMode = 0;
++	if ((PE_parse_boot_argn("native-ufs-probe", &probeMode, sizeof(probeMode)) &&
++	     (probeMode == 2u || probeMode == 3u)) ||
++	    __atomic_load_n(&tb376fc_ufs_probe_mode, __ATOMIC_ACQUIRE) != 0u) {
++		IOLog("[tb376fc-ufs-ro] skipping block start: legacy tb376fc_ufs_ro_probe active (mode=%u)\n",
++		    probeMode);
++		return;
++	}
++	if (!tb376fc_ensure_storage_registered()) {
++		IOLog("[tb376fc-ufs-ro] skipping block start: IOStorageFamily late registration unavailable\n");
++		return;
++	}
++	IOService *parent = IOService::getResourceService();
++	if (!parent) {
++		IOLog("[tb376fc-ufs-ro] skipping block start: IOResources unavailable\n");
++		return;
++	}
++	(void)tb376fc_ufs_ro_block_start(parent);
++}
++
+ kern_return_t
+ IOKitBSDInit( void )
+ {
++	(void)tb376fc_ensure_storage_registered();
+ 	IOService::publishResource("IOBSD");
+ 
+ #if IOPOLLED_COREFILE
+@@ -779,6 +1273,24 @@
+ 	matching->release();
+ 	matching = NULL;
+ 
++	tb376fc_start_ufs_ro_block_once();
++	tb376fc_keystore_start();
++	{
++		uint32_t touchProbe = 0;
++		uint32_t touchActive = 0;
++		(void)PE_parse_boot_argn("tb376fc-touch-probe", &touchProbe, sizeof(touchProbe));
++		(void)PE_parse_boot_argn("tb376fc-touch", &touchActive, sizeof(touchActive));
++		if (touchProbe != 0) {
++			tb376fc_novatek_touch_probe();
++		} else if (touchActive != 0) {
++			tb376fc_novatek_touch_start();
++		}
++	}
++	tb376fc_start_usb_dbg_early_once();
++	tb376fc_start_p1_drivers_once();
++	tb376fc_start_p3_drivers_once();
++	tb376fc_track_d_peripherals_start();
++
+ 	if (mountAttempts++) {
+ 		IOLog("mount(%d) failed\n", mountAttempts);
+ 		IOSleep( 5 * 1000 );

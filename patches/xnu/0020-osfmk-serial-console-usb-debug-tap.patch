@@ -1,0 +1,36 @@
+diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
+--- a/osfmk/console/serial_console.c
++++ b/osfmk/console/serial_console.c
+@@ -112,6 +112,9 @@
+ #define MAX_TOTAL_FLUSH_SIZE (MAX(2, MAX_CPUS) * CPU_CONS_BUF_SIZE)
+ 
+ extern int serial_getc(void);
++extern volatile uint32_t tb376fc_usb_dbg_mode;
++extern volatile int tb376fc_usb_dbg_status;
++extern int tb376fc_usb_dbg_write(uint8_t level, const char *data, uint32_t len);
+ extern void serial_putc_options(char, bool);
+ 
+ #if DEBUG || DEVELOPMENT
+@@ -525,6 +528,11 @@
+ void
+ console_write(char *str, int size)
+ {
++	if (str != NULL && size > 0 && !pmap_in_ppl() &&
++	    tb376fc_usb_dbg_mode == 2u && tb376fc_usb_dbg_status == 0) {
++		(void)tb376fc_usb_dbg_write(6u, str, (uint32_t)size);
++	}
++
+ 	if (disableConsoleOutput) {
+ 		return;
+ 	}
+@@ -610,6 +618,10 @@
+ void
+ console_write_unbuffered(char c)
+ {
++	if (!pmap_in_ppl() && tb376fc_usb_dbg_mode == 2u && tb376fc_usb_dbg_status == 0) {
++		(void)tb376fc_usb_dbg_write(0u, &c, 1u);
++	}
++
+ 	if (disableConsoleOutput) {
+ 		return;
+ 	}

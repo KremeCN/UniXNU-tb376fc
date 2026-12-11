@@ -1,0 +1,61 @@
+diff --git a/pexpert/arm/pe_identify_machine.c b/pexpert/arm/pe_identify_machine.c
+--- a/pexpert/arm/pe_identify_machine.c
++++ b/pexpert/arm/pe_identify_machine.c
+@@ -31,6 +31,49 @@
+  *
+  * Sets up platform parameters. Returns:    nothing
+  */
++/*
++ * The timebase userspace is built for, timebase-hz (macOS-DroidVM 0042) (24 MHz, every Apple arm64 SoC's), over an
++ * architected counter that runs at the host's rate (19.2 MHz on Qualcomm SoCs). iOS userspace assumes Apple's rate:
++ * libswift_Concurrency (swift_dispatchEnqueueWithDeadline) converts a ContinuousClock or SuspendingClock deadline to mach ticks as
++ * ns * 3 / 125, so on a 19.2 MHz counter every Task.sleep, debounce and timeout waited until 1.25 times the counter's value, a
++ * quarter of the host's uptime later (Settings' sidebar never took an update: its channel is debounced). The kernel scales every
++ * counter read by target/hardware (machine_routines.c), converts decrementer values back, and reports the target frequency here.
++ */
++extern uint32_t ml_timebase_scale_num, ml_timebase_scale_den;
++extern uint32_t ml_timebase_scale_den_shift;            /* log2(den), or 64 when den is not a power of two */
++extern uint64_t ml_timebase_scale_num_inverse;          /* ceil(2^64 / num), or 0 when num is 1 */
++static void
++native_virtual_timebase(void)
++{
++	uint32_t target = 0;
++	const uint64_t hardware = gPEClockFrequencyInfo.timebase_frequency_hz;
++
++	if (!PE_parse_boot_argn("timebase-hz", &target, sizeof(target)) || target == 0 || hardware == 0 || target == hardware) {
++		return;
++	}
++	uint64_t a = target, b = hardware;
++	while (b != 0) {
++		const uint64_t r = a % b;
++		a = b;
++		b = r;
++	}
++	/* The scaled read (machine_routines.c) multiplies a remainder below den by num: both stay small. */
++	if (target / a > 0xffff || hardware / a > 0xffff) {
++		return;
++	}
++	/*
++	 * What the scaled read and the decrementer conversion use in place of their divisions (machine_routines.c), stored
++	 * before the scale itself: num and den differ from here on, and every read after that takes the scaled path.
++	 */
++	const uint32_t num = (uint32_t)(target / a), den = (uint32_t)(hardware / a);
++
++	ml_timebase_scale_den_shift = (den & (den - 1)) == 0 ? (uint32_t)__builtin_ctz(den) : 64;
++	ml_timebase_scale_num_inverse = num > 1 ? UINT64_MAX / num + 1 : 0;
++	ml_timebase_scale_num = num;
++	ml_timebase_scale_den = den;
++	gPEClockFrequencyInfo.timebase_frequency_hz = target;
++}
++
+ void
+ pe_identify_machine(boot_args * bootArgs)
+ {
+@@ -79,6 +122,7 @@
+ 				gPEClockFrequencyInfo.timebase_frequency_hz = *(uint32_t const *)value;
+ 			}
+ 		}
++		native_virtual_timebase();
+ 		gPEClockFrequencyInfo.dec_clock_rate_hz = gPEClockFrequencyInfo.timebase_frequency_hz;
+ 
+ 		/* Find the bus frequency next. */

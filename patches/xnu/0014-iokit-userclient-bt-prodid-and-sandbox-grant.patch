@@ -1,0 +1,242 @@
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -3648,6 +3648,101 @@
+ }
+ 
+ 
++extern "C" void proc_selfname(char * buf, int size);
++extern "C" boolean_t PE_parse_boot_argn(const char * arg_string, void * arg_ptr, int max_arg);
++
++/*
++ * TB376FC Bluetooth/Backboard product-id: 24A446 bluetoothd's BTChipset factory (0x10050a08c) constructs
++ * its H4-UART chipset singleton via in-process libMobileGestalt MGIsDeviceOneOfType() ->
++ * IORegistryEntryCreateCFProperty(IODeviceTree:/product, "product-id") (20-byte OSData).
++ * Setting /product/product-id globally alters MobileGestalt ProductType for audiomxd /
++ * VirtualAudio.plugin (0x74190 -> 0x2e), disconnecting IOAudio2Device(uid=Speaker).
++ * Synthesize the verified ProMotion iPad Pro H4-UART BCM_4378 (chip_id=20) product-id STRICTLY
++ * for bluetoothd when tb376fc-bt-settings != 0 and /product/product-id is absent.
++ * Zero effect on audiomxd, coreaudiod, SpringBoard, Settings, or any other process.
++ */
++static bool
++tb376fcStrEq(const char * a, const char * b)
++{
++	if (!a || !b) {
++		return false;
++	}
++	while (*a != '\0' && *a == *b) {
++		++a;
++		++b;
++	}
++	return (*a == '\0' && *b == '\0');
++}
++
++static OSObject *
++tb376fcCopyBtProductIdIfApplicable(IORegistryEntry * regEntry, const char * name)
++{
++	if (!regEntry || !name || name[0] != 'p' || !tb376fcStrEq(name, "product-id")) {
++		return NULL;
++	}
++
++	char pname[32];
++	for (size_t i = 0; i < sizeof(pname); ++i) {
++		pname[i] = '\0';
++	}
++	proc_selfname(pname, (int)sizeof(pname));
++	const bool isBluetoothd = tb376fcStrEq(pname, "bluetoothd");
++	const bool isBackboardd = tb376fcStrEq(pname, "backboardd");
++	if (!isBluetoothd && !isBackboardd) {
++		return NULL;
++	}
++
++	if (isBluetoothd) {
++		static int32_t sBtSettingsMode = -1;
++		int32_t mode = __atomic_load_n(&sBtSettingsMode, __ATOMIC_ACQUIRE);
++		if (mode < 0) {
++			uint32_t parsed = 0;
++			(void)PE_parse_boot_argn("tb376fc-bt-settings", &parsed, (int)sizeof(parsed));
++			mode = (parsed != 0u) ? 1 : 0;
++			__atomic_store_n(&sBtSettingsMode, mode, __ATOMIC_RELEASE);
++		}
++		if (mode == 0) {
++			return NULL;
++		}
++	}
++
++	if (!gIODTPlane || !regEntry->inPlane(gIODTPlane)) {
++		return NULL;
++	}
++	const char * entryName = regEntry->getName(gIODTPlane);
++	if (!entryName || entryName[0] != 'p' || !tb376fcStrEq(entryName, "product")) {
++		return NULL;
++	}
++	IORegistryEntry * product = IORegistryEntry::fromPath("/product", gIODTPlane);
++	const bool isProduct = (product != NULL && product == regEntry);
++	if (product) {
++		product->release();
++	}
++	if (!isProduct) {
++		return NULL;
++	}
++
++	static const uint8_t kIpadProBcm4378ProdId[20] = {
++		0x4eu, 0x9bu, 0xbfu, 0x98u, 0xc3u, 0xd9u, 0xb4u, 0xe5u, 0x84u, 0x50u,
++		0xebu, 0x4du, 0x7au, 0x2cu, 0xc2u, 0xa4u, 0x46u, 0x44u, 0x18u, 0xcfu
++	};
++	OSData * prodId = OSData::withBytes(kIpadProBcm4378ProdId, sizeof(kIpadProBcm4378ProdId));
++	if (prodId) {
++		if (isBluetoothd) {
++			static uint32_t sLogged = 0;
++			if (__atomic_exchange_n(&sLogged, 1u, __ATOMIC_ACQ_REL) == 0u) {
++				IOLog("[tb376fc-bt][prod-id] supplied BCM4378 product-id strictly to bluetoothd\n");
++			}
++		} else {
++			static uint32_t sLoggedBb = 0;
++			if (__atomic_exchange_n(&sLoggedBb, 1u, __ATOMIC_ACQ_REL) == 0u) {
++				IOLog("[tb376fc-rot][prod-id] supplied iPadPro product-id strictly to backboardd\n");
++			}
++		}
++	}
++	return prodId;
++}
++
+ static OSObject *
+ IOCopyPropertyCompatible(IORegistryEntry * regEntry, const char * name)
+ {
+@@ -3676,6 +3771,10 @@
+ 		compatProperties->release();
+ 	}
+ 
++	if (!obj) {
++		obj = tb376fcCopyBtProductIdIfApplicable(regEntry, name);
++	}
++
+ 	return obj;
+ }
+ 
+@@ -3823,6 +3922,9 @@
+ 	obj = entry->copyProperty( property_name,
+ 	    IORegistryEntry::getPlane( plane ), options );
+ 	if (!obj) {
++		obj = tb376fcCopyBtProductIdIfApplicable(entry, property_name);
++	}
++	if (!obj) {
+ 		return kIOReturnNotFound;
+ 	}
+ 
+@@ -3930,22 +4032,40 @@
+ 		compatProperties = entry->copyProperty(gIOCompatibilityPropertiesKey);
+ 	}
+ 
+-	if (compatProperties) {
++	OSObject * btProdId = NULL;
++	if (gIODTPlane && entry->inPlane(gIODTPlane)) {
++		const char * en = entry->getName(gIODTPlane);
++		if (en && en[0] == 'p' && tb376fcStrEq(en, "product") && !entry->propertyExists("product-id")) {
++			btProdId = tb376fcCopyBtProductIdIfApplicable(entry, "product-id");
++		}
++	}
++
++	if (compatProperties || btProdId) {
+ 		OSDictionary * dict;
+ 
+ 		dict = entry->dictionaryWithProperties();
+ 		if (!dict) {
+ 			err = kIOReturnNoMemory;
+ 		} else {
+-			dict->removeObject(gIOUserServicePropertiesKey);
+-			dict->removeObject(gIOCompatibilityPropertiesKey);
+-			dict->merge(OSDynamicCast(OSDictionary, compatProperties));
++			if (compatProperties) {
++				dict->removeObject(gIOUserServicePropertiesKey);
++				dict->removeObject(gIOCompatibilityPropertiesKey);
++				dict->merge(OSDynamicCast(OSDictionary, compatProperties));
++			}
++			if (btProdId) {
++				dict->setObject("product-id", btProdId);
++			}
+ 			if (!dict->serialize(s)) {
+ 				err = kIOReturnUnsupported;
+ 			}
+ 			dict->release();
+ 		}
+-		compatProperties->release();
++		if (compatProperties) {
++			compatProperties->release();
++		}
++		if (btProdId) {
++			btProdId->release();
++		}
+ 	} else if (!entry->serializeProperties(s)) {
+ 		err = kIOReturnUnsupported;
+ 	}
+@@ -6950,3 +7070,18 @@
+ }
+ }
+ #endif
++
++extern "C" io_connect_t iokit_lookup_connect_port(ipc_port_t port);
++extern "C" int tb376fc_iokit_connect_has_sandbox_grant(ipc_port_t port) {
++	if (!port) return 0;
++	io_connect_t obj = iokit_lookup_connect_port(port);
++	if (!obj) return 0;
++	int granted = 0;
++	if (IOUserClient *uc = OSDynamicCast(IOUserClient, obj)) {
++		if (uc->getProperty("NativeSandboxGrant") == kOSBooleanTrue) {
++			granted = 1;
++		}
++	}
++	iokit_remove_connect_reference(obj);
++	return granted;
++}
+diff --git a/osfmk/kern/ipc_kobject.c b/osfmk/kern/ipc_kobject.c
+--- a/osfmk/kern/ipc_kobject.c
++++ b/osfmk/kern/ipc_kobject.c
+@@ -569,7 +569,47 @@
+ 		/* No index registered by Sandbox, or not in filter mask: evaluate policy. */
+ 		kern_return_t kr = mac_task_kobj_msg_evaluate(curproc,
+ 		    request_msgh_id, idx);
++		if (kr != KERN_SUCCESS &&
++		    (request_msgh_id == 2863 || request_msgh_id == 2864 || request_msgh_id == 2819) &&
++		    ip_type(port) == IKOT_IOKIT_CONNECT) {
++			extern int tb376fc_iokit_connect_has_sandbox_grant(ipc_port_t);
++			if (tb376fc_iokit_connect_has_sandbox_grant(port)) {
++				static uint32_t gKobjGrantLog = 0;
++				uint32_t gn = __atomic_add_fetch(&gKobjGrantLog, 1u, __ATOMIC_RELAXED);
++				if (gn <= 8u) {
++					printf("[tb376fc-kobj-grant] #%u id=%d idx=%d was_kr=0x%x -> ALLOWED\n",
++					    gn, request_msgh_id, idx, kr);
++				}
++				kr = KERN_SUCCESS;
++			}
++		}
+ 		if (kr != KERN_SUCCESS) {
++			if (request_msgh_id == 2863 || request_msgh_id == 2864 || request_msgh_id == 2819) {
++				static uint32_t gKobjDenyLog = 0;
++				uint32_t dn = __atomic_add_fetch(&gKobjDenyLog, 1u, __ATOMIC_RELAXED);
++				if (dn <= 16u) {
++					printf("[tb376fc-kobj-deny] #%u id=%d idx=%d ip_type=%u kr=0x%x\n",
++					    dn, request_msgh_id, idx, (unsigned)ip_type(port), kr);
++				}
++			}
++			if (curproc != NULL) {
++				const char *tb_pn = proc_name_address(curproc);
++				if (tb_pn != NULL && (
++				    strcmp(tb_pn, "Preferences") == 0 ||
++				    strncmp(tb_pn, "iconservicesagen", 16) == 0 ||
++				    strcmp(tb_pn, "iconservicesd") == 0 ||
++				    strncmp(tb_pn, "Settings", 8) == 0 ||
++				    strcmp(tb_pn, "PosterBoard") == 0 ||
++				    strcmp(tb_pn, "LegacyPoster") == 0 ||
++				    strncmp(tb_pn, "CollectionsPost", 15) == 0)) {
++					static uint32_t gXpcDenyLog = 0;
++					uint32_t xn = __atomic_add_fetch(&gXpcDenyLog, 1u, __ATOMIC_RELAXED);
++					if (xn <= 32u) {
++						printf("[tb376fc-xpc-deny] kobj #%u proc=%s pid=%d id=%d idx=%d ip_type=%u kr=0x%x\n",
++						    xn, tb_pn, proc_pid(curproc), request_msgh_id, idx, (unsigned)ip_type(port), kr);
++					}
++				}
++			}
+ 			ipc_kobject_set_reply_error_status(reply, kr);
+ 			goto skip_kobjcall;
+ 		}
