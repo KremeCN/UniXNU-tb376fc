@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 // Host ASan+UBSan verification suite for TB376FC upstream AdrenoMetal + Turnip patches.
 // Covers:
 //   1. MTLResourceOptions sanitization (& 0x10003ffULL)
@@ -8,6 +9,10 @@
 //   6. Precision 0x7102 surface/wrapped-buffer seed tracker & kernel submit-manifest v2 auto-bypass
 //   7. Turnip HIC-RT UBWC usage filter & GMEM-NoBin scissor-tile culling geometry
 //   8. Lock Screen clock salient normalization helpers
+//   9. metal2vulkan SHARED_MEMORY coherent fallback (WC HOST_VISIBLE | HOST_COHERENT)
+//  10. Remapped host-import alias VA routing (0x7102 O(1) boHit) & post-GPU seed refresh
+//  11. Single-sample MSAA resolveTexture RenderTarget usage guard
+//  12. Host buffer copy_readable KERN_DENIED (53) Seatbelt fallback
 
 #include <algorithm>
 #include <atomic>
@@ -22,6 +27,7 @@
 #include <thread>
 #include <tuple>
 #include <unordered_map>
+#include <functional>
 #include <vector>
 
 namespace {
@@ -583,6 +589,330 @@ static void test_shared_memory_coherent_fallback() {
     assert(!chooseSharedMemoryTypes(noDeviceLocal, chosen));
 }
 
+// -----------------------------------------------------------------------------
+// 10. Remapped host-import alias VA routing (0x7102 O(1) boHit) &
+//     safe pre-clean seed refresh on post-GPU invalidate (dc civac)
+// -----------------------------------------------------------------------------
+struct AliasSurfReq {
+    uint64_t id;
+    uint64_t origBase;
+    uint64_t alignedBytes;
+    uint64_t aliasPtr;
+    uint64_t aliasLen;
+    uint32_t seedBeforeClean;
+};
+
+struct AliasWrapReq {
+    uint64_t origBase;
+    uint64_t len;
+    uint64_t aliasPtr;
+    uint64_t aliasLen;
+    bool dirty;
+    uint8_t cacheKind;
+};
+
+struct KmdImpSlot {
+    uint64_t userAddr;
+    uint64_t bytes;
+    bool cacheable;
+};
+
+static bool matchKmdImport(const std::vector<KmdImpSlot> &slots, uint64_t addr, uint64_t bytes,
+                           bool &outCacheable) {
+    for (const auto &s : slots) {
+        if (addr >= s.userAddr && bytes <= s.bytes && (addr - s.userAddr) <= (s.bytes - bytes)) {
+            outCacheable = s.cacheable;
+            return true;
+        }
+    }
+    return false;
+}
+
+static void test_alias_va_routing_and_post_inv_seed_refresh() {
+    struct Key {
+        uint64_t id, base, bytes;
+        bool operator==(const Key &o) const { return id == o.id && base == o.base && bytes == o.bytes; }
+    };
+    struct KeyHash {
+        size_t operator()(const Key &k) const {
+            return static_cast<size_t>(k.id * 11400714819323198485ull) ^
+                   static_cast<size_t>(k.base >> 12) ^ static_cast<size_t>(k.bytes * 2654435761ull);
+        }
+    };
+    struct State {
+        uint32_t lastFlushedSeed = 0;
+        uint8_t hasFlushed = 0;
+        uint8_t cacheKind = 0;
+    };
+
+    std::unordered_map<Key, State, KeyHash> seedMap;
+    // KMD impIdx[] stores HostMapping::alias() VA, never caller's original VA!
+    const std::vector<KmdImpSlot> kmdSlots = {
+        {0x200000000ull, 29ULL << 20, true},   // 29 MiB IOSurface (cacheable)
+        {0x210000000ull, 2ULL << 20, true},    // 2 MiB small IOSurface (<= 4 MiB guard)
+        {0x220000000ull, 16384ull, true},      // sub-page wrapped buffer expanded to 16 KiB alias
+        {0x230000000ull, 8ULL << 20, false},   // 8 MiB WC IOSurface (hc=0)
+    };
+
+    uint64_t cleanCalls = 0, boHits = 0, boMisses = 0, seedSkips = 0, wcSkips = 0;
+    auto kmdClean = [&](uint64_t addr, uint64_t bytes) -> int {
+        ++cleanCalls;
+        bool cacheable = true;
+        if (matchKmdImport(kmdSlots, addr, bytes, cacheable)) {
+            ++boHits;
+            return cacheable ? 1 : 0;
+        }
+        ++boMisses;
+        return 1; // fallback transient IOMemoryDescriptor still cleans DRAM
+    };
+
+    auto flushSurfaces = [&](std::vector<AliasSurfReq> items, bool afterGpu) {
+        // Resolve cleanAddr/cleanBytes and prefer alias entries during dedup (matches patch 0006)
+        struct Resolved {
+            uint64_t id, base, bytes, cleanAddr, cleanBytes;
+            uint32_t seed;
+        };
+        std::vector<Resolved> res;
+        for (const auto &it : items) {
+            uint64_t cAddr = it.origBase;
+            uint64_t cBytes = it.alignedBytes;
+            if (it.aliasPtr && it.aliasLen >= it.alignedBytes) {
+                cAddr = it.aliasPtr;
+                cBytes = it.aliasLen;
+            }
+            res.push_back({it.id, it.origBase, it.alignedBytes, cAddr, cBytes, it.seedBeforeClean});
+        }
+        std::sort(res.begin(), res.end(), [](const Resolved &a, const Resolved &b) {
+            if (a.id != b.id) return a.id < b.id;
+            if (a.base != b.base) return a.base < b.base;
+            if (a.bytes != b.bytes) return a.bytes < b.bytes;
+            const bool aHasAlias = (a.cleanAddr != a.base);
+            const bool bHasAlias = (b.cleanAddr != b.base);
+            if (aHasAlias != bHasAlias) return aHasAlias > bHasAlias;
+            return a.seed < b.seed;
+        });
+        auto last = std::unique(res.begin(), res.end(), [](const Resolved &a, const Resolved &b) {
+            return a.id == b.id && a.base == b.base && a.bytes == b.bytes;
+        });
+        for (auto it = res.begin(); it != last; ++it) {
+            const Key key{it->id, it->base, it->bytes};
+            bool skipWc = false, skipSeed = false;
+            auto found = seedMap.find(key);
+            if (found != seedMap.end()) {
+                if (found->second.cacheKind == 2u) {
+                    skipWc = true;
+                } else if (!afterGpu && found->second.hasFlushed &&
+                           found->second.lastFlushedSeed == it->seed &&
+                           it->id != 0ull && it->bytes > (4ULL << 20)) {
+                    skipSeed = true;
+                }
+            }
+            if (skipWc) { ++wcSkips; continue; }
+            if (skipSeed) { ++seedSkips; continue; }
+            const int rc = kmdClean(it->cleanAddr, it->cleanBytes);
+            if (rc >= 0) {
+                State &st = seedMap[key];
+                st.cacheKind = (rc == 0) ? 2u : 1u;
+                if (!afterGpu || rc > 0) {
+                    if (!st.hasFlushed || static_cast<int32_t>(it->seed - st.lastFlushedSeed) > 0) {
+                        st.lastFlushedSeed = it->seed;
+                        st.hasFlushed = 1u;
+                    }
+                }
+            }
+            if (rc == 0) ++wcSkips;
+        }
+    };
+
+    // 1. Two texture views of the same 29 MiB IOSurface (one missing alias, one with alias):
+    //    dedup MUST keep the alias VA and hit KMD impIdx[] in O(1) (boHits=1, boMisses=0)!
+    flushSurfaces({
+        {700, 0x100000000ull, 29ULL << 20, 0ull, 0ull, 10},
+        {700, 0x100000000ull, 29ULL << 20, 0x200000000ull, 29ULL << 20, 10},
+    }, true /* afterGpu dc civac on GPU render target */);
+    assert(cleanCalls == 1 && boHits == 1 && boMisses == 0);
+    // 2. Post-GPU dc civac refreshed st.lastFlushedSeed=10, hasFlushed=1:
+    //    next pre-submit with unchanged seed 10 MUST skip redundant dc cvac!
+    flushSurfaces({{700, 0x100000000ull, 29ULL << 20, 0x200000000ull, 29ULL << 20, 10}}, false);
+    assert(cleanCalls == 1 && seedSkips == 1);
+    // 3. Concurrent CPU write bumps seed 10 -> 11 during/after dc civac:
+    //    next pre-submit MUST clean (using pre-clean seed 10 never swallowed seed 11)!
+    flushSurfaces({{700, 0x100000000ull, 29ULL << 20, 0x200000000ull, 29ULL << 20, 11}}, false);
+    assert(cleanCalls == 2 && boHits == 2 && boMisses == 0);
+
+    // 4. <= 4 MiB guard stays intact: 2 MiB surface still pre-cleans even when seed unchanged.
+    flushSurfaces({{701, 0x110000000ull, 2ULL << 20, 0x210000000ull, 2ULL << 20, 3}}, true);
+    flushSurfaces({{701, 0x110000000ull, 2ULL << 20, 0x210000000ull, 2ULL << 20, 3}}, false);
+    assert(cleanCalls == 4 && boHits == 4 && boMisses == 0);
+
+    // 5. WC IOSurface probes once via alias VA -> O(1) boHit + rc=0 -> cached as WC forever.
+    flushSurfaces({{702, 0x130000000ull, 8ULL << 20, 0x230000000ull, 8ULL << 20, 1}}, false);
+    flushSurfaces({{702, 0x130000000ull, 8ULL << 20, 0x230000000ull, 8ULL << 20, 2}}, false);
+    assert(cleanCalls == 5 && boHits == 5 && boMisses == 0 && wcSkips == 2);
+
+    // 6. Null / undersized alias falls back safely to (origBase, alignedBytes).
+    flushSurfaces({{703, 0x140000000ull, 8ULL << 20, 0x240000000ull, 4ULL << 20, 1}}, false);
+    assert(cleanCalls == 6 && boHits == 5 && boMisses == 1);
+
+    // 7. Sub-page unaligned wrapped buffer uses 16 KiB granule alias -> O(1) boHit!
+    AliasWrapReq wr{0x120000100ull, 256ull, 0x220000000ull, 16384ull, true, 0u};
+    const uint64_t wAddr = (wr.aliasPtr && wr.aliasLen >= wr.len) ? wr.aliasPtr : wr.origBase;
+    const uint64_t wLen  = (wr.aliasPtr && wr.aliasLen >= wr.len) ? wr.aliasLen : wr.len;
+    assert(wAddr == 0x220000000ull && wLen == 16384ull);
+    const int wRc = kmdClean(wAddr, wLen);
+    assert(wRc == 1 && boHits == 6 && boMisses == 1);
+
+    // 8. Model NBTexture's Metal spec `-buffer` (nil for IOSurface) vs `-backingBuffer` (_buffer):
+    //    IOSurface flush MUST query backingBuffer (never Metal-public `-buffer`), preserving 100% O(1) boHit!
+    struct MockNbTexture {
+        bool hasSurface;
+        uint64_t backingAliasPtr;
+        uint64_t backingAliasLen;
+        uint64_t metalPublicBuffer() const { return hasSurface ? 0ull : backingAliasPtr; }
+        uint64_t backingBuffer() const { return backingAliasPtr; }
+    };
+    const MockNbTexture iosurfTex{true, 0x200000000ull, 29ULL << 20};
+    assert(iosurfTex.metalPublicBuffer() == 0ull);
+    assert(iosurfTex.backingBuffer() == 0x200000000ull);
+    const uint64_t hitsBefore = boHits;
+    flushSurfaces({{704, 0x150000000ull, 29ULL << 20, iosurfTex.backingBuffer(), iosurfTex.backingAliasLen, 1}}, false);
+    assert(boHits == hitsBefore + 1 && boMisses == 1);
+}
+
+// -----------------------------------------------------------------------------
+// 11. Single-sample MSAA resolveTexture RenderTarget usage guard
+//     (matches patches/adreno-metal/0008-msaa-resolve-usage-guard.patch)
+// -----------------------------------------------------------------------------
+enum : uint64_t {
+    kTexUsageUnknown        = 0x00ull,
+    kTexUsageShaderRead     = 0x01ull,
+    kTexUsageShaderWrite    = 0x02ull,
+    kTexUsageRenderTarget   = 0x04ull,
+    kTexUsagePixelFormatView = 0x10ull,
+};
+
+enum : uint32_t {
+    kLoadDontCare = 0u,
+    kLoadLoad     = 1u,
+    kLoadClear    = 2u,
+};
+
+enum : uint32_t {
+    kStoreDontCare              = 0u,
+    kStoreStore                 = 1u,
+    kStoreMultisampleResolve    = 2u,
+    kStoreStoreAndResolve       = 3u,
+    kStoreUnknown               = 4u,
+};
+
+static bool singleSampleShouldDirectDrawResolve(uint32_t loadAction, uint32_t storeAction,
+                                                uint64_t resolveUsage) {
+    const bool resolves = (storeAction == kStoreMultisampleResolve ||
+                           storeAction == kStoreStoreAndResolve);
+    const bool resolveCanRender = (resolveUsage == kTexUsageUnknown) ||
+                                  ((resolveUsage & kTexUsageRenderTarget) != 0);
+    return resolves && loadAction != kLoadLoad &&
+           storeAction == kStoreMultisampleResolve && resolveCanRender;
+}
+
+static void test_msaa_single_sample_resolve_usage_guard() {
+    // MapKit BGRA8UnormSRGB case: resolveTexture has ShaderRead only (no RenderTarget) ->
+    // MUST use blit resolveCopies path (returns false), never direct-draw into non-RT resolve!
+    assert(!singleSampleShouldDirectDrawResolve(kLoadClear, kStoreMultisampleResolve,
+                                                kTexUsageShaderRead));
+    assert(!singleSampleShouldDirectDrawResolve(kLoadDontCare, kStoreMultisampleResolve,
+                                                kTexUsageShaderRead | kTexUsagePixelFormatView));
+    assert(!singleSampleShouldDirectDrawResolve(kLoadClear, kStoreMultisampleResolve,
+                                                kTexUsageShaderWrite));
+
+    // Normal RenderTarget or Unknown usage resolveTexture keeps zero-copy direct-draw fast path.
+    assert(singleSampleShouldDirectDrawResolve(kLoadClear, kStoreMultisampleResolve,
+                                               kTexUsageRenderTarget));
+    assert(singleSampleShouldDirectDrawResolve(kLoadClear, kStoreMultisampleResolve,
+                                               kTexUsageShaderRead | kTexUsageRenderTarget));
+    assert(singleSampleShouldDirectDrawResolve(kLoadDontCare, kStoreMultisampleResolve,
+                                               kTexUsageUnknown));
+
+    // Load, StoreAndResolve, or deferred Unknown store action always retain source & blit-copy.
+    assert(!singleSampleShouldDirectDrawResolve(kLoadLoad, kStoreMultisampleResolve,
+                                                kTexUsageRenderTarget));
+    assert(!singleSampleShouldDirectDrawResolve(kLoadClear, kStoreStoreAndResolve,
+                                                kTexUsageRenderTarget));
+    assert(!singleSampleShouldDirectDrawResolve(kLoadClear, kStoreUnknown,
+                                                kTexUsageRenderTarget));
+}
+
+// -----------------------------------------------------------------------------
+// 12. Host buffer copy_readable KERN_DENIED (53) Seatbelt fallback
+//     (matches patches/adreno-metal/0009-host-copy-kern-denied-fallback.patch)
+// -----------------------------------------------------------------------------
+struct MockVmReadResult {
+    int32_t status;
+    uint64_t copied;
+};
+
+static bool copyReadableModel(const uint8_t *source, uint8_t *dst, uint64_t len,
+                              const std::function<MockVmReadResult(const uint8_t *, uint8_t *, uint64_t)> &vmRead,
+                              bool &usedFallback) {
+    usedFallback = false;
+    if (len == 0) return true;
+    if (!source || !dst) return false;
+    const MockVmReadResult r = vmRead(source, dst, len);
+    constexpr int32_t kKernDenied = 53;
+    if (r.status == kKernDenied) {
+        std::memcpy(dst, source, static_cast<size_t>(len));
+        usedFallback = true;
+        return true;
+    }
+    return r.status == 0 && r.copied == len;
+}
+
+static void test_host_copy_kern_denied_fallback() {
+    uint8_t src[32];
+    for (uint8_t i = 0; i < 32; ++i) src[i] = static_cast<uint8_t>(0xA0u + i);
+    uint8_t dst[32] = {};
+    bool fallback = false;
+
+    // 1. Normal mach_vm_read_overwrite success -> uses VM copy, no fallback.
+    assert(copyReadableModel(src, dst, 32, [](const uint8_t *s, uint8_t *d, uint64_t n) {
+        std::memcpy(d, s, static_cast<size_t>(n));
+        return MockVmReadResult{0, n};
+    }, fallback));
+    assert(!fallback && std::memcmp(src, dst, 32) == 0);
+
+    // 2. Seatbelt KERN_DENIED (53, copied=0/32) -> falls back to direct copy & succeeds.
+    std::memset(dst, 0, sizeof(dst));
+    assert(copyReadableModel(src, dst, 32, [](const uint8_t *, uint8_t *, uint64_t) {
+        return MockVmReadResult{53, 0};
+    }, fallback));
+    assert(fallback && std::memcmp(src, dst, 32) == 0);
+
+    // 3. KERN_INVALID_ADDRESS (1) and KERN_PROTECTION_FAILURE (2) MUST fail closed
+    //    without dereferencing source!
+    const uint8_t *badPtr = reinterpret_cast<const uint8_t *>(static_cast<uintptr_t>(0x1000));
+    std::memset(dst, 0, sizeof(dst));
+    assert(!copyReadableModel(badPtr, dst, 32, [](const uint8_t *, uint8_t *, uint64_t) {
+        return MockVmReadResult{1, 0};
+    }, fallback));
+    assert(!fallback);
+    assert(!copyReadableModel(badPtr, dst, 32, [](const uint8_t *, uint8_t *, uint64_t) {
+        return MockVmReadResult{2, 0};
+    }, fallback));
+    assert(!fallback);
+
+    // 4. Short copy (status=0, copied < len) fails closed; zero-length succeeds no-op.
+    assert(!copyReadableModel(src, dst, 32, [](const uint8_t *, uint8_t *, uint64_t) {
+        return MockVmReadResult{0, 16};
+    }, fallback));
+    assert(!fallback);
+    assert(copyReadableModel(nullptr, dst, 0, [](const uint8_t *, uint8_t *, uint64_t) {
+        return MockVmReadResult{1, 0};
+    }, fallback));
+    assert(!copyReadableModel(nullptr, dst, 32, [](const uint8_t *, uint8_t *, uint64_t) {
+        return MockVmReadResult{53, 0};
+    }, fallback));
+}
+
 } // namespace
 
 int main() {
@@ -595,6 +925,9 @@ int main() {
     test_turnip_hic_and_gmem_scissor();
     test_lock_screen_salient_rect();
     test_shared_memory_coherent_fallback();
-    std::printf("PASS: 9/9 upstream GPU addon host ASan+UBSan suites verified.\n");
+    test_alias_va_routing_and_post_inv_seed_refresh();
+    test_msaa_single_sample_resolve_usage_guard();
+    test_host_copy_kern_denied_fallback();
+    std::printf("PASS: 12/12 upstream GPU addon host ASan+UBSan suites verified.\n");
     return 0;
 }

@@ -62,8 +62,8 @@ Apply cumulatively in `patches/xnu/series` order (`patch -p1 --fuzz=0`) on top o
 
 ---
 
-## `patches/adreno-metal/` (6 patches)
-Apply in `patches/adreno-metal/series` order (`patch -p1 --fuzz=0`) on top of `UniXNU` `drivers/AdrenoMetal`, paired with `drivers/gpu/metal/{Tb376fcIos27MetalShim.mm,Tb376fcLockScreenClockFix.h}`.
+## `patches/adreno-metal/` (9 patches)
+Apply in `patches/adreno-metal/series` order (`patch -p1 --fuzz=0`) on top of `UniXNU` `drivers/AdrenoMetal`, paired with `drivers/gpu/metal/{Tb376fcIos27MetalShim.mm,Tb376fcLockScreenClockFix.h}`. (Patches `0007` and `0009` modify `drivers/AdrenoMetal/bridge/` and must also be applied when building `libNativeMetalBridge_pac.a`.)
 
 | Patch | Description |
 |---|---|
@@ -72,7 +72,10 @@ Apply in `patches/adreno-metal/series` order (`patch -p1 --fuzz=0`) on top of `U
 | `patches/adreno-metal/0003-freeform-atomic-present-and-sync.patch` | Dual-layer atomic `CATransaction` present batching and `waitUntilScheduled` external sync ordering |
 | `patches/adreno-metal/0004-rotated-iosurface-unrotated-twin.patch` | Rotated `IOSurface` unrotated-twin classifier and deferred queue ordering |
 | `patches/adreno-metal/0005-barcode-scanner-preview-rotation-fix.patch` | BarcodeScanner preview pre-swizzle and orientation convergence state machine |
-| `patches/adreno-metal/0006-precision-import-flush-and-telemetry.patch` | Precision `0x7102` surface/wrapped-buffer import seed tracking and submit-manifest telemetry |
+| `patches/adreno-metal/0006-precision-import-flush-and-telemetry.patch` | Precision `0x7102` surface/wrapped-buffer import alias VA routing (`backingBuffer` + `nmb_buffer_imported_alias`), seed tracking, post-GPU seed refresh, and submit-manifest telemetry |
+| `patches/adreno-metal/0007-bridge-imported-alias-getter.patch` | Store `HostMapping::alias()` `(addr, len)` on imported Rust bridge `Buffer` and export `nmb_buffer_imported_alias()` for O(1) KMD import cache matching |
+| `patches/adreno-metal/0008-msaa-resolve-usage-guard.patch` | Gate single-sample MSAA direct-draw resolve shortcut on `RenderTarget` (or `Unknown`) resolve texture usage, falling back to blit copy otherwise |
+| `patches/adreno-metal/0009-host-copy-kern-denied-fallback.patch` | Fall back to direct copy in `NativeMetalHostMapping::copy_readable()` only when Seatbelt denies `mach_vm_read_overwrite` with `KERN_DENIED (53)` |
 
 ---
 

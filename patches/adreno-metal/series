@@ -4,3 +4,6 @@
 0004-rotated-iosurface-unrotated-twin.patch
 0005-barcode-scanner-preview-rotation-fix.patch
 0006-precision-import-flush-and-telemetry.patch
+0007-bridge-imported-alias-getter.patch
+0008-msaa-resolve-usage-guard.patch
+0009-host-copy-kern-denied-fallback.patch

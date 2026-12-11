@@ -1,0 +1,20 @@
+--- a/bridge/NativeMetalHostMapping.rs
++++ b/bridge/NativeMetalHostMapping.rs
+@@ -363,6 +363,17 @@
+             &mut copied,
+         )
+     };
++    const KERN_DENIED: i32 = 53;
++    if status == KERN_DENIED {
++        // Restricted system daemons may deny mach_vm_read_overwrite on mach_task_self_ via Seatbelt;
++        // fall back to direct copy per Metal newBufferWithBytes: contract while preserving hard errors
++        // for KERN_INVALID_ADDRESS / KERN_PROTECTION_FAILURE and all other VM failures.
++        // SAFETY: length was range-checked above and caller owns [source, source + length) for this call.
++        unsafe {
++            std::ptr::copy_nonoverlapping(source, destination.as_ptr(), length as usize);
++        }
++        return Ok(());
++    }
+     if status != 0 || copied != length {
+         return Err(format!(
+             "host bytes unavailable: VM status {status}, copied {copied}/{length}"

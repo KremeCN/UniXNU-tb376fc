@@ -6,9 +6,10 @@ Builds strictly from UniXNU-tb376fc/patches/{adreno-metal,turnip,metal2vulkan}/,
 UniXNU-tb376fc/drivers/gpu/metal/, and external upstream checkouts (--unixnu-root,
 --mesa-src, --mesa-build, --sdk-root, --bridge-archive):
   - libvulkan_freedreno.dylib (Mesa A8xx + patches/turnip/0001..0004)
-  - NativeAdrenoMetal bundle (UniXNU AdrenoMetal + patches/adreno-metal/0001..0006
+  - NativeAdrenoMetal bundle (UniXNU AdrenoMetal + patches/adreno-metal/0001..0009
     + drivers/gpu/metal/{Tb376fcIos27MetalShim.mm,Tb376fcLockScreenClockFix.h}
-    + libNativeMetalBridge_pac.a)
+    + libNativeMetalBridge_pac.a built with patches/metal2vulkan/0001 +
+      patches/adreno-metal/{0007,0009})
   - gpuaddon.bin (deterministic NGPUADD2 archive)
   - trustcache.bin (deterministic 3-module v2 TrustCache)
   - gpu-addon-manifest.json (verification manifest, zero host paths)
@@ -643,12 +644,25 @@ def build_metal_plugin(
     uni_am = unixnu_root / "drivers/AdrenoMetal"
     plugin_mm = mdir / "NativeAdrenoMetalPlugin.mm"
     frontend_mm = mdir / "NativeBridgeMetalFrontend.mm"
-    shutil.copy2(uni_am / "NativeAdrenoMetalPlugin.mm", plugin_mm)
-    shutil.copy2(uni_am / "NativeBridgeMetalFrontend.mm", frontend_mm)
 
     patch_files = _read_patch_series(REPO_ROOT / "patches/adreno-metal")
     if not patch_files:
         raise AddonBuildError("No patches found under patches/adreno-metal/")
+
+    patched_rels: set[str] = {"NativeAdrenoMetalPlugin.mm", "NativeBridgeMetalFrontend.mm"}
+    for pf in patch_files:
+        txt = pf.read_text(encoding="utf-8")
+        for m in re.finditer(r"^\+\+\+ b/(.+)$", txt, re.M):
+            patched_rels.add(m.group(1).split("\t")[0])
+
+    for rel in sorted(patched_rels):
+        src_f = uni_am / rel
+        if not src_f.is_file():
+            raise AddonBuildError(f"Missing AdrenoMetal source file for patch: {src_f}")
+        dst = mdir / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src_f, dst)
+
     for pf in patch_files:
         r = subprocess.run(["patch", "-p1", "--fuzz=0", "-i", str(pf)], cwd=mdir, capture_output=True, text=True)
         if r.returncode != 0:
@@ -663,9 +677,12 @@ def build_metal_plugin(
         if not p.is_file():
             raise AddonBuildError(f"Missing Metal build input: {p}")
 
-    metal_build_id = sha256_bytes(
-        plugin_mm.read_bytes() + frontend_mm.read_bytes() + shim_mm.read_bytes() + clock_h.read_bytes()
-    )
+    metal_hash_in = bytearray()
+    for rel in sorted(patched_rels):
+        metal_hash_in.extend((mdir / rel).read_bytes())
+    metal_hash_in.extend(shim_mm.read_bytes())
+    metal_hash_in.extend(clock_h.read_bytes())
+    metal_build_id = sha256_bytes(bytes(metal_hash_in))
 
     remap_flags = [
         f"-ffile-prefix-map={REPO_ROOT}=/repo",
@@ -697,6 +714,8 @@ def build_metal_plugin(
     inc_flags = [
         "-I",
         str(metal_src_dir),
+        "-I",
+        str(mdir),
         "-I",
         str(uni_am),
         "-I",
@@ -836,11 +855,15 @@ def build_metal_plugin(
     for req_sym in (
         "_OBJC_CLASS_$_NativeAdrenoMetalDevice",
         "_nmb_selftest",
+        "_nmb_buffer_imported_alias",
         "_native_bridge_metal_open",
         "_native_bridge_metal_system_cache",
     ):
         if req_sym not in nm_plugin:
             raise AddonBuildError(f"Missing required symbol {req_sym} in NativeAdrenoMetal")
+
+    if b"backingBuffer\x00" not in exe_path.read_bytes():
+        raise AddonBuildError("Missing NBTexture -backingBuffer selector in NativeAdrenoMetal")
 
     dylibs_out = subprocess.check_output([str(objdump_bin), "--macho", "--dylibs-used", str(exe_path)], text=True)
     linked_dylibs = [ln.strip().split()[0] for ln in dylibs_out.splitlines()[1:] if ln.strip()]

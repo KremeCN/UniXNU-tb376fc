@@ -1,0 +1,15 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -5537,7 +5537,11 @@
+    const bool unknown=a.storeAction==MTLStoreActionUnknown;
+    if(singleSample()) {
+     if(resolves || unknown) {
+-     if(resolves && a.loadAction!=MTLLoadActionLoad && a.storeAction==MTLStoreActionMultisampleResolve) {
++     // Metal allows MSAA resolve into any texture usage, whereas drawing directly into resolve as a color
++     // attachment requires RenderTarget (or Unknown) usage; non-RenderTarget resolve targets use the blit copy path.
++     const bool resolveCanRender=(resolve.descriptor.usage==MTLTextureUsageUnknown) ||
++                                 ((resolve.descriptor.usage&MTLTextureUsageRenderTarget)!=0);
++     if(resolves && a.loadAction!=MTLLoadActionLoad && a.storeAction==MTLStoreActionMultisampleResolve && resolveCanRender) {
+       // The source is discarded, so draw into the final attachment directly.
+       out.texture=resolve.handle;out.level=a.resolveLevel;out.slice=a.resolveSlice;out.depth_plane=a.resolveDepthPlane;
+      } else {

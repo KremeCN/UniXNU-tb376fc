@@ -1,0 +1,102 @@
+--- a/bridge/NativeMetalObjects.h
++++ b/bridge/NativeMetalObjects.h
+@@ -175,6 +175,9 @@
+ void nmb_buffer_release(NmbBuffer *);
+ /* The CPU pointer and the GPU address are the buffer's for its life: once either is handed out the buffer is never discarded. */
+ void *nmb_buffer_contents(const NmbBuffer *);
++/* For host-imported no-copy buffers, returns the granule-aligned remapped alias VA imported by the GPU
++ * and writes its byte length to *out_length (if non-NULL); returns NULL for non-imported buffers. */
++void *nmb_buffer_imported_alias(const NmbBuffer *, uint64_t *out_length);
+ uint64_t nmb_buffer_length(const NmbBuffer *);
+ uint64_t nmb_buffer_gpu_address(const NmbBuffer *);
+ /* A command buffer names the resource from the hold until the unhold (its completion, or its release without a commit): the
+--- a/bridge/NativeMetalObjects.rs
++++ b/bridge/NativeMetalObjects.rs
+@@ -1078,6 +1078,24 @@
+             buffer.0.pin();
+         }
+         Ok(buffer.0.live()?.contents().map_or(std::ptr::null_mut(), |p| p.as_ptr() as *mut c_void))
++    })
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_buffer_imported_alias(buffer: *const NmbBuffer, out_length: *mut u64) -> *mut c_void {
++    if !out_length.is_null() {
++        // SAFETY: caller provides a writable u64 slot or null.
++        unsafe { *out_length = 0 };
++    }
++    guard(std::ptr::null_mut(), || {
++        let Some((ptr, len)) = get(buffer)?.0.live()?.imported_alias() else {
++            return Ok(std::ptr::null_mut());
++        };
++        if !out_length.is_null() {
++            // SAFETY: caller provides a writable u64 slot.
++            unsafe { *out_length = len };
++        }
++        Ok(ptr.as_ptr() as *mut c_void)
+     })
+ }
+ 
+--- a/bridge/NativeMetalResources.rs
++++ b/bridge/NativeMetalResources.rs
+@@ -76,6 +76,7 @@
+     // Claims keep placement IDs valid for views constructed after this call.
+     _blocks: Arc<Vec<rt::Block>>,
+     imported_pointer: Option<usize>,
++    imported_alias: Option<(usize, u64)>,
+     lease: Option<Arc<crate::heap::Lease>>,
+     pub(crate) ownership: Arc<crate::ownership::Ownership>,
+ }
+@@ -101,6 +102,7 @@
+             state: Arc::new(AtomicU64::new(2)),
+             _blocks: Arc::new(Vec::new()),
+             imported_pointer: None,
++            imported_alias: None,
+             ownership: crate::ownership::Ownership::new(vec![lease.clone()]),
+             lease: Some(lease),
+         }
+@@ -163,6 +165,7 @@
+             state: Arc::new(AtomicU64::new(2)),
+             _blocks: Arc::new(blocks),
+             imported_pointer: None,
++            imported_alias: None,
+             ownership: crate::ownership::Ownership::new(placements.into_iter().map(|p| p as crate::ownership::Owner).collect()),
+             lease: None,
+         };
+@@ -278,7 +281,7 @@
+         // virtual address the client gave. Read-only aliases stay read-only and are pinned
+         // read-only by the kernel driver. This mapping is released after Vulkan frees the import.
+         let mut min_align = 4096u64;
+-        let (block, offset) = loop {
++        let (block, offset, imported_alias) = loop {
+             let mapping =
+                 unsafe { crate::host_mapping::HostMapping::alias(pointer, length, min_align) }?;
+             if !mapping.is_writable() && options.storage_mode() == StorageMode::Managed {
+@@ -307,7 +310,7 @@
+                 unsafe { device.import_host_memory(imported, imported_len, Some(callback)) }
+             };
+             match attempt {
+-                Ok((block, _)) => break (block, offset),
++                Ok((block, _)) => break (block, offset, (imported.as_ptr() as usize, imported_len)),
+                 Err(rt::Error::Limit(rt::Limit::ImportAlignment { alignment, .. }))
+                     if alignment > min_align && alignment.is_power_of_two() =>
+                 {
+@@ -350,6 +353,7 @@
+             state: Arc::new(AtomicU64::new(2)),
+             _blocks: Arc::new(blocks),
+             imported_pointer: Some(pointer.as_ptr() as usize),
++            imported_alias: Some(imported_alias),
+             ownership: crate::ownership::Ownership::new(vec![]),
+             lease: None,
+         })
+@@ -362,6 +366,10 @@
+         self.imported_pointer
+             .and_then(|p| NonNull::new(p as *mut u8))
+             .or_else(|| self.raw.contents())
++    }
++    pub fn imported_alias(&self) -> Option<(NonNull<u8>, u64)> {
++        self.imported_alias
++            .and_then(|(p, len)| NonNull::new(p as *mut u8).map(|ptr| (ptr, len)))
+     }
+     /// Registers a live surface seed callback (e.g. `IOSurfaceGetSeed`) on an imported host buffer.
+     ///
