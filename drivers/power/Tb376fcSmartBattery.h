@@ -960,6 +960,28 @@ static inline bool tb376fc_pwr_glink_drain_can_stop_early(
     return true;
 }
 
+/* Resolve standby tier from explicit tb376fc-standby-tier (preferred) or
+ * tb376fc-a1-tier fallback, normalizing stage-3 sub-tiers (31/32 -> 3) and
+ * clamping values above 4 to 4. */
+static inline uint32_t tb376fc_pwr_resolve_standby_tier(
+    bool hasStandbyTier,
+    uint32_t standbyTierVal,
+    bool hasA1Tier,
+    uint32_t a1TierVal) {
+    uint32_t raw = 0U;
+    if (hasStandbyTier) {
+        raw = standbyTierVal;
+    } else if (hasA1Tier) {
+        raw = a1TierVal;
+    } else {
+        return 0U;
+    }
+    if (raw == 31U || raw == 32U) {
+        return 3U;
+    }
+    return (raw <= 4U) ? raw : 4U;
+}
+
 /* Kernel / Runtime Entrypoints & Pluggable ADSP pmic_glink Feed */
 void tb376fc_pwr_probe(void);
 void tb376fc_pwr_start(void);

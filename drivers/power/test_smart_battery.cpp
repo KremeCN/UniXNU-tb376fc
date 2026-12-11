@@ -1674,6 +1674,21 @@ int testSuite11StandbyRingSubsysFlagsAndFields() {
     return 0;
 }
 
+int testSuite12StandbyTierBootArgResolver() {
+    CHECK(tb376fc_pwr_resolve_standby_tier(false, 4U, false, 4U) == 0U, "Neither key present -> tier 0");
+    CHECK(tb376fc_pwr_resolve_standby_tier(false, 0U, true, 4U) == 4U, "tb376fc-a1-tier=4 fallback resolves tier 4");
+    CHECK(tb376fc_pwr_resolve_standby_tier(false, 0U, true, 0U) == 0U, "tb376fc-a1-tier=0 resolves tier 0");
+    CHECK(tb376fc_pwr_resolve_standby_tier(false, 0U, true, 31U) == 3U, "tb376fc-a1-tier=31 normalizes to tier 3");
+    CHECK(tb376fc_pwr_resolve_standby_tier(false, 0U, true, 32U) == 3U, "tb376fc-a1-tier=32 normalizes to tier 3");
+    CHECK(tb376fc_pwr_resolve_standby_tier(false, 0U, true, 9U) == 4U, "tb376fc-a1-tier=9 clamps to tier 4");
+    CHECK(tb376fc_pwr_resolve_standby_tier(true, 3U, false, 0U) == 3U, "tb376fc-standby-tier=3 resolves tier 3");
+    CHECK(tb376fc_pwr_resolve_standby_tier(true, 0U, true, 4U) == 0U,
+          "Explicit tb376fc-standby-tier=0 overrides tb376fc-a1-tier=4");
+    CHECK(tb376fc_pwr_resolve_standby_tier(true, 2U, true, 4U) == 2U,
+          "Explicit tb376fc-standby-tier=2 takes precedence over tb376fc-a1-tier=4");
+    return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -1688,10 +1703,12 @@ int main() {
     if (testSuite9ChgCtrlVoteDeduplicationAndGlinkResync() != 0) return 1;
     if (testSuite10BatteryHealthDataLifetimeAndAdapterEnrichment() != 0) return 1;
     if (testSuite11StandbyRingSubsysFlagsAndFields() != 0) return 1;
-    printf("PASS [test_smart_battery]: 11/11 suites (%u assertions) PASS — RO allowlist, SPMI/QBG parity, "
+    if (testSuite12StandbyTierBootArgResolver() != 0) return 1;
+    printf("PASS [test_smart_battery]: 12/12 suites (%u assertions) PASS — RO allowlist, SPMI/QBG parity, "
            "GLINK firewall (0x0036/0x004a/TN_SHIPMODE/0x0033), Phase 2 opt-in 0x0031/0x0048/0x0061 + (fcc,lim,mon) dedup & GLINK resync, "
            "unplugged S2Idle >=10s backoff & instant wake/USB-edge reset, 45W PD/PPS USB_REAL_TYPE(11) AdapterDetails/UsbHvcMenu/PowerTier, "
-           "BATT-01 BatteryData/LifetimeData/DesignCycleCount9C/BatteryHealthData, and 24 KiB PWR1 ring + subsystem telemetry verified under ASan+UBSan!\n",
+           "BATT-01 BatteryData/LifetimeData/DesignCycleCount9C/BatteryHealthData, 24 KiB PWR1 ring + subsystem telemetry, "
+           "and standby-tier/a1-tier boot-arg fallback verified under ASan+UBSan!\n",
            static_cast<unsigned>(gChecksPassed));
     return 0;
 }

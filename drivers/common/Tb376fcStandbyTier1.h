@@ -137,7 +137,8 @@ static inline uint32_t tb376fc_a1_normalize_tier(uint32_t raw_tier) {
 
 static inline uint32_t tb376fc_a1_parse_tier_from_bootargs(const char *boot_args) {
     uint32_t raw = 0U;
-    if (!tb376fc_a1_parse_u32_bootarg(boot_args, "tb376fc-standby-tier", &raw)) {
+    if (!tb376fc_a1_parse_u32_bootarg(boot_args, "tb376fc-standby-tier", &raw) &&
+        !tb376fc_a1_parse_u32_bootarg(boot_args, "tb376fc-a1-tier", &raw)) {
         return TB376FC_A1_TIER_OFF;
     }
     return tb376fc_a1_normalize_tier(raw);

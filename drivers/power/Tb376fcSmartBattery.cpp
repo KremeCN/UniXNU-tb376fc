@@ -4623,10 +4623,13 @@ bool Tb376fcSmartBattery::start(IOService *provider) {
     if (PE_parse_boot_argn("tb376fc-standby-log", &standbyLogArg, sizeof(standbyLogArg))) {
         standbyLogEnabled_ = (standbyLogArg != 0U) ? 1U : 0U;
     }
-    uint32_t tierArg = 0U;
-    if (PE_parse_boot_argn("tb376fc-standby-tier", &tierArg, sizeof(tierArg))) {
-        a1Tier_ = (tierArg <= 4U) ? tierArg : 4U;
-    }
+    uint32_t standbyTierArg = 0U;
+    uint32_t a1TierArg = 0U;
+    const bool hasStandbyTier =
+        PE_parse_boot_argn("tb376fc-standby-tier", &standbyTierArg, sizeof(standbyTierArg)) != 0;
+    const bool hasA1Tier =
+        PE_parse_boot_argn("tb376fc-a1-tier", &a1TierArg, sizeof(a1TierArg)) != 0;
+    a1Tier_ = tb376fc_pwr_resolve_standby_tier(hasStandbyTier, standbyTierArg, hasA1Tier, a1TierArg);
     // Strict 100% RO default (tb376fc-chg-ctrl=0): opt-in bounded 0x0031/0x0061 ONLY when tb376fc-chg-ctrl=1
     tb376fc_pwr_firewall_policy_init_ro(&fwPolicy_);
     tb376fc_pwr_chg_ctrl_init_ro(&chgCtrl_);

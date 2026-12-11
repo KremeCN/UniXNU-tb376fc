@@ -277,6 +277,7 @@ COMPONENTS: tuple[ComponentSpec, ...] = (
             "drivers/connectivity/usb/Tb376fcUsbNcmNetV4.cpp",
             "drivers/connectivity/usb/Tb376fcUsbOtg.cpp",
         ),
+        extra_defines=("TB376FC_WITH_IOBLOCKSTORAGE_ABI=1",),
     ),
     ComponentSpec(
         name="connectivity-sdcard",

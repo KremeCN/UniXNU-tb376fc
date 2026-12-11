@@ -498,12 +498,40 @@ static void testSuite4FullControllerDecode(const char *realFwPath) {
     assert(hw.seenPcPrep && hw.smcShut == 1u && !ctrl.fw_booted && !ctrl.powered_on);
 }
 
+void testSuite5StandbyTierBootArgCompat() {
+    assert(tb376fc_a1_parse_tier_from_bootargs(nullptr) == TB376FC_A1_TIER_OFF);
+    assert(tb376fc_a1_parse_tier_from_bootargs("") == TB376FC_A1_TIER_OFF);
+    assert(tb376fc_a1_parse_tier_from_bootargs("serial=0 tb376fc-vpu=2") == TB376FC_A1_TIER_OFF);
+
+    // Primary key: tb376fc-standby-tier
+    assert(tb376fc_a1_parse_tier_from_bootargs("tb376fc-standby-tier=0") == TB376FC_A1_TIER_OFF);
+    assert(tb376fc_a1_parse_tier_from_bootargs("tb376fc-standby-tier=4") == TB376FC_A1_TIER_T4_PSCI_RPMH);
+    assert(tb376fc_a1_parse_tier_from_bootargs("tb376fc-standby-tier=31") == TB376FC_A1_TIER_T3_STAGE_3A1);
+    assert(tb376fc_a1_parse_tier_from_bootargs("tb376fc-standby-tier=32") == TB376FC_A1_TIER_T3_STAGE_3A2);
+    assert(tb376fc_a1_parse_tier_from_bootargs("tb376fc-standby-tier=9") == TB376FC_A1_TIER_T4_PSCI_RPMH);
+
+    // Fallback key: tb376fc-a1-tier (used by pack.py and sibling drivers)
+    assert(tb376fc_a1_parse_tier_from_bootargs("serial=0 tb376fc-a1-tier=4 tb376fc-vpu=2") ==
+           TB376FC_A1_TIER_T4_PSCI_RPMH);
+    assert(tb376fc_a1_parse_tier_from_bootargs("tb376fc-a1-tier=0") == TB376FC_A1_TIER_OFF);
+    assert(tb376fc_a1_parse_tier_from_bootargs("tb376fc-a1-tier=2") == TB376FC_A1_TIER_T2_SUBSYSTEM);
+    assert(tb376fc_a1_parse_tier_from_bootargs("tb376fc-a1-tier=31") == TB376FC_A1_TIER_T3_STAGE_3A1);
+    assert(tb376fc_a1_parse_tier_from_bootargs("tb376fc-a1-tier=32") == TB376FC_A1_TIER_T3_STAGE_3A2);
+
+    // Precedence: explicit tb376fc-standby-tier overrides tb376fc-a1-tier (including kill-switch =0)
+    assert(tb376fc_a1_parse_tier_from_bootargs("tb376fc-a1-tier=4 tb376fc-standby-tier=0") ==
+           TB376FC_A1_TIER_OFF);
+    assert(tb376fc_a1_parse_tier_from_bootargs("tb376fc-standby-tier=2 tb376fc-a1-tier=4") ==
+           TB376FC_A1_TIER_T2_SUBSYSTEM);
+}
+
 int main(int argc, char **argv) {
     const char *fwPath = (argc > 1) ? argv[1] : "";
     testSuite1SafetyAndUnclockedBarrier();
     testSuite2RealElfAndSmmu(fwPath);
     testSuite3LayoutAndUbwcRoundtrip();
     testSuite4FullControllerDecode(fwPath);
-    std::printf("PASS [test_vpu]: 4/4 suites PASS (unclocked barrier, real vpu30_2v.mbn PAS ELF, SMMU 0x1940/0x1947, 420v+UBWC roundtrip, HFI v4 H.264 decode+PSC+shutdown)\n");
+    testSuite5StandbyTierBootArgCompat();
+    std::printf("PASS [test_vpu]: 5/5 suites PASS (unclocked barrier, real vpu30_2v.mbn PAS ELF, SMMU 0x1940/0x1947, 420v+UBWC roundtrip, HFI v4 H.264 decode+PSC+shutdown, standby-tier/a1-tier boot-arg compat)\n");
     return 0;
 }
