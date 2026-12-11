@@ -21,8 +21,9 @@ enum {
     TB376FC_TAP_WAKE_DOUBLE = 2U  /* Optional: double-tap wake (tb376fc-tap-wake=2) */
 };
 
-#define TB376FC_TAP_WAKE_POST_SLEEP_GUARD_MS UINT64_C(700)
-#define TB376FC_TAP_WAKE_COOLDOWN_MS         UINT64_C(1200)
+#define TB376FC_TAP_WAKE_POST_SLEEP_GUARD_MS  UINT64_C(700)
+#define TB376FC_TAP_WAKE_COOLDOWN_MS          UINT64_C(1200)
+#define TB376FC_TAP_WAKE_COVER_OPEN_HOLDOFF_MS UINT64_C(600)
 #define TB376FC_TAP_WAKE_MIN_MS              UINT64_C(10)
 #define TB376FC_TAP_WAKE_MAX_MS              UINT64_C(350)
 #define TB376FC_TAP_WAKE_MAX_MOVE_PX         UINT32_C(140)
@@ -47,6 +48,7 @@ typedef struct Tb376fcTapWakeState {
     uint64_t lastWakeMs;
     uint32_t wakeCount;
     uint32_t coverBlockedCount;
+    uint32_t coverHoldoffBlockedCount;
 } Tb376fcTapWakeState;
 
 static inline uint32_t tb376fcTapWakeAbsDiffU16(uint16_t a, uint16_t b) {
@@ -74,6 +76,7 @@ static inline void tb376fcTapWakeInit(Tb376fcTapWakeState *st, uint32_t mode) {
     st->lastWakeMs = 0ULL;
     st->wakeCount = 0U;
     st->coverBlockedCount = 0U;
+    st->coverHoldoffBlockedCount = 0U;
 }
 
 static inline void tb376fcTapWakeSyncPower(Tb376fcTapWakeState *st, bool panelPowered, uint64_t nowMs) {
@@ -94,10 +97,11 @@ static inline void tb376fcTapWakeSyncPower(Tb376fcTapWakeState *st, bool panelPo
     }
 }
 
-static inline bool tb376fcTapWakeStep(
+static inline bool tb376fcTapWakeStepEx(
     Tb376fcTapWakeState *st,
     bool panelPowered,
     bool coverClosed,
+    bool coverOpenHoldoff,
     uint8_t activeFingers,
     uint16_t x,
     uint16_t y,
@@ -113,6 +117,15 @@ static inline bool tb376fcTapWakeStep(
     if (coverClosed) {
         if (activeFingers > 0U && !st->tapActive) {
             st->coverBlockedCount++;
+        }
+        st->tapActive = 0U;
+        st->movedTooFar = 0U;
+        st->waitSecondTap = 0U;
+        return false;
+    }
+    if (coverOpenHoldoff) {
+        if (activeFingers > 0U && !st->tapActive) {
+            st->coverHoldoffBlockedCount++;
         }
         st->tapActive = 0U;
         st->movedTooFar = 0U;
@@ -194,6 +207,19 @@ static inline bool tb376fcTapWakeStep(
     st->firstTapX = st->downX;
     st->firstTapY = st->downY;
     return false;
+}
+
+static inline bool tb376fcTapWakeStep(
+    Tb376fcTapWakeState *st,
+    bool panelPowered,
+    bool coverClosed,
+    uint8_t activeFingers,
+    uint16_t x,
+    uint16_t y,
+    uint64_t nowMs,
+    uint32_t *outDurMs) {
+    return tb376fcTapWakeStepEx(
+        st, panelPowered, coverClosed, false, activeFingers, x, y, nowMs, outDurMs);
 }
 
 #ifdef __cplusplus

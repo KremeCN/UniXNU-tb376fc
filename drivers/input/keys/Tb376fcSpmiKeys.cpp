@@ -729,10 +729,11 @@ void Tb376fcSpmiKeysService::pollLoop() {
             ? ((__atomic_load_n(&tb376fc_display_panel_powered, __ATOMIC_ACQUIRE) != 0U) ? 1U : 0U)
             : 1U;
 
-        /* LID-WAKE-01 + RC5 + COVER-WAKE-02: Piggyback RO TLMM GPIO135 Smart Cover poll
-         * on existing standby keys tick (single standby poll owner, 0 extra CPU wakeups). Keep fast-poll
-         * armed on BOTH PENDING (1: debounce or openWake armed/reemit) AND CHANGED (2: lid-open just armed
-         * 450 ms openWake fallback) so standby backoff can never overshoot the wake window. */
+        /* Piggyback read-only TLMM GPIO135 smart-cover polling on the standby keys tick
+         * (single standby poll owner, zero extra CPU wakeups). Keep fast polling armed on
+         * both PENDING (debounce, open-wake holdoff, or cooldown retry) and CHANGED (open
+         * transition just armed the 850 ms open-wake fallback) so standby backoff never
+         * overshoots the wake window. */
         bool hallStandbyAct = false;
         if (panelOnNow == 0U) {
             const int hrc = tb376fc_hid2_poll_standby_hall_gpio();

@@ -190,6 +190,7 @@ extern volatile uint32_t tb376fc_bl_ready;
 extern volatile uint32_t tb376fc_bl_level;
 extern volatile uint32_t tb376fc_bl_svc_registered;
 
+uint32_t tb376fc_display_wake_in_progress(void);
 int      tb376fc_display_set_brightness(uint32_t level);
 int      tb376fc_bl_set_panel_power(uint32_t active);
 void     tb376fc_bl_on_display_client_open(void);
@@ -233,10 +234,11 @@ extern volatile uint32_t tb376fc_keys_pressed_mask;
 extern volatile uint32_t tb376fc_keys_hid_reports_sent;
 extern volatile uint32_t native_touch_seq;
 
-int  tb376fc_imu_start(void);
-int  tb376fc_imu_inject_orientation(uint8_t orient);
-void tb376fc_imu_clear_injection(void);
-int  tb376fc_spmi_keys_inject_power(uint32_t hold_ms);
+int      tb376fc_imu_start(void);
+int      tb376fc_imu_inject_orientation(uint8_t orient);
+void     tb376fc_imu_clear_injection(void);
+uint32_t tb376fc_hid2_smart_cover_open_holdoff_active(void);
+int      tb376fc_spmi_keys_inject_power(uint32_t hold_ms);
 
 /* --------------------------------------------------------------------------
  * 12. Cross-Subsystem Weak/Optional Integration Hooks

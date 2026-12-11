@@ -72,6 +72,21 @@ int main() {
     assert(!tb376fcTapWakeStep(&st, false, false, 0U, 1600U, 1000U, 2050ULL, &dur));
     assert(st.wakeCount == 0U);
 
-    std::printf("PASS [test_tap_wake]: all 8 Tap-to-Wake & SmartCover interlock assertions passed!\n");
+    // 4. Post-cover-open holdoff suppresses competing tap-to-wake pulses until holdoff ends
+    tb376fcTapWakeInit(&st, TB376FC_TAP_WAKE_SINGLE);
+    tb376fcTapWakeSyncPower(&st, false, 1000ULL);
+    assert(!tb376fcTapWakeStepEx(&st, false, false, true, 1U, 1600U, 1000U, 2000ULL, &dur));
+    assert(!tb376fcTapWakeStepEx(&st, false, false, true, 0U, 1600U, 1000U, 2050ULL, &dur));
+    assert(st.wakeCount == 0U && st.coverHoldoffBlockedCount == 1U);
+    // Lifting a finger that touched down during holdoff must not trigger a stale wake once holdoff clears
+    assert(!tb376fcTapWakeStepEx(&st, false, false, true, 1U, 1600U, 1000U, 2550ULL, &dur));
+    assert(!tb376fcTapWakeStepEx(&st, false, false, false, 0U, 1600U, 1000U, 2610ULL, &dur));
+    assert(st.wakeCount == 0U && st.coverHoldoffBlockedCount == 2U);
+    // Fresh clean tap after holdoff ends wakes normally
+    assert(!tb376fcTapWakeStepEx(&st, false, false, false, 1U, 1600U, 1000U, 2700ULL, &dur));
+    assert(tb376fcTapWakeStepEx(&st, false, false, false, 0U, 1600U, 1000U, 2760ULL, &dur));
+    assert(st.wakeCount == 1U && dur == 60U);
+
+    std::printf("PASS [test_tap_wake]: all 9 Tap-to-Wake, SmartCover interlock & cover-open holdoff assertions passed!\n");
     return 0;
 }

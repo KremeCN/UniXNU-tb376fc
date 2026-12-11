@@ -134,6 +134,7 @@ enum {
 #define TB376FC_TDDI_DEEP_SLEEP_POLL_MS     UINT32_C(5000) /* 0.2 Hz (-96% vs 200 ms): instant wake via IOLockWakeup */
 #define TB376FC_TDDI_POST_SLEEP_GUARD_MS    UINT64_C(700)
 #define TB376FC_TDDI_WAKE_COOLDOWN_MS       UINT64_C(1200)
+#define TB376FC_TDDI_COVER_OPEN_HOLDOFF_MS  UINT64_C(600)
 
 /* TOUCH-POLISH-01: Active screen-ON polling & GPIO 176 edge-latch gating constants */
 #define TB376FC_TOUCH_ACTIVE_POLL_DEFAULT_MS UINT32_C(4)     /* 250 Hz (-50% vs 2 ms / 500 Hz; >240 Hz stylus) */
@@ -227,6 +228,7 @@ typedef struct Tb376fcTddiLpwgState {
     uint32_t gpio176IrqCount;
     uint32_t lpwgWakeCount;
     uint32_t coverBlockedCount;
+    uint32_t coverHoldoffIgnoredCount;
     uint32_t guardIgnoredCount;
     uint32_t cooldownIgnoredCount;
     uint32_t invalidGestureCount;
@@ -812,10 +814,43 @@ static inline int tb376fcTddiEnterSleep(
     return TB376FC_TDDI_OK;
 }
 
-static inline int tb376fcTddiStepAsleep(
+typedef struct Tb376fcTddiCoverHoldoffState {
+    uint8_t  lastCoverClosed;
+    uint8_t  reserved[7];
+    uint64_t coverOpenedAtMs;
+} Tb376fcTddiCoverHoldoffState;
+
+static inline bool tb376fcTddiCoverHoldoffTrack(
+    Tb376fcTddiCoverHoldoffState *h,
+    bool coverClosed,
+    uint64_t nowMs) {
+    if (!h) {
+        return false;
+    }
+    if (coverClosed) {
+        h->lastCoverClosed = 1U;
+        h->coverOpenedAtMs = 0ULL;
+        return false;
+    }
+    if (h->lastCoverClosed != 0U) {
+        h->lastCoverClosed = 0U;
+        h->coverOpenedAtMs = (nowMs != 0ULL) ? nowMs : 1ULL;
+    }
+    if (h->coverOpenedAtMs != 0ULL) {
+        if (nowMs >= h->coverOpenedAtMs &&
+            (nowMs - h->coverOpenedAtMs) < TB376FC_TDDI_COVER_OPEN_HOLDOFF_MS) {
+            return true;
+        }
+        h->coverOpenedAtMs = 0ULL;
+    }
+    return false;
+}
+
+static inline int tb376fcTddiStepAsleepEx(
     Tb376fcTddiLpwgState *st,
     const Tb376fcTddiHwOps *ops,
     bool coverClosed,
+    bool coverOpenHoldoff,
     bool dcsAsleep,
     uint8_t irqActiveLevel,
     uint64_t nowMs,
@@ -859,6 +894,12 @@ static inline int tb376fcTddiStepAsleep(
     st->gpio176IrqCount++;
     if (coverClosed) {
         st->coverBlockedCount++;
+        return TB376FC_TDDI_OK;
+    }
+    /* Suppress tap-wake power injection right after smart-cover open (or during an
+     * in-flight display wake) so folio lift never races Hall wake or trips key cooldown. */
+    if (coverOpenHoldoff) {
+        st->coverHoldoffIgnoredCount++;
         return TB376FC_TDDI_OK;
     }
     if (nowMs < st->sleepEnterMs + TB376FC_TDDI_POST_SLEEP_GUARD_MS) {
@@ -905,6 +946,19 @@ static inline int tb376fcTddiStepAsleep(
         *outGestureId = gid;
     }
     return TB376FC_TDDI_OK;
+}
+
+static inline int tb376fcTddiStepAsleep(
+    Tb376fcTddiLpwgState *st,
+    const Tb376fcTddiHwOps *ops,
+    bool coverClosed,
+    bool dcsAsleep,
+    uint8_t irqActiveLevel,
+    uint64_t nowMs,
+    bool *outWoke,
+    uint8_t *outGestureId) {
+    return tb376fcTddiStepAsleepEx(
+        st, ops, coverClosed, false, dcsAsleep, irqActiveLevel, nowMs, outWoke, outGestureId);
 }
 
 static inline bool tb376fcTddiPollResetCompleteInterval(

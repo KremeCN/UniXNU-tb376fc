@@ -926,7 +926,8 @@ Tb376fcHid2HallConfig tb376fc_hid2_hall_default_config(void) {
     cfg.folioGpio = TB376FC_HID2_GPIO_FOLIO_HALL;
     cfg.folioActiveLow = 1U; // Verified stock nvt_touch.ko & ROHM BU52053NVX: GPIO135=1 open, 0=closed (once sensor_vddio is up)
     cfg.enablePenHallCluster = 1U;
-    cfg.debounceMs = 25U;
+    cfg.debounceMs = TB376FC_HID2_HALL_DEBOUNCE_OPEN_MS;
+    cfg.closeDebounceMs = TB376FC_HID2_HALL_DEBOUNCE_CLOSE_MS;
     return cfg;
 }
 
@@ -988,6 +989,11 @@ int tb376fc_hid2_hall_init(Tb376fcHid2HallState *st,
     st->cfg = cfg ? *cfg : tb376fc_hid2_hall_default_config();
     if (st->cfg.debounceMs < 5U) st->cfg.debounceMs = 5U;
     if (st->cfg.debounceMs > 250U) st->cfg.debounceMs = 250U;
+    if (st->cfg.closeDebounceMs == 0U) {
+        st->cfg.closeDebounceMs = st->cfg.debounceMs;
+    }
+    if (st->cfg.closeDebounceMs < 5U) st->cfg.closeDebounceMs = 5U;
+    if (st->cfg.closeDebounceMs > 250U) st->cfg.closeDebounceMs = 250U;
     st->initialized = 1U;
     st->stableMask = static_cast<uint8_t>(initialMask & 0x3FU);
     st->candidateMask = st->stableMask;
@@ -1020,12 +1026,16 @@ int tb376fc_hid2_hall_step(Tb376fcHid2HallState *st,
         st->pendingCandidate = 1U;
         st->candidateMask = cleanMask;
         st->candidateSinceMs = nowMs;
-    } else if (nowMs >= st->candidateSinceMs &&
-               (nowMs - st->candidateSinceMs) >= static_cast<uint64_t>(st->cfg.debounceMs)) {
-        st->stableMask = cleanMask;
-        st->pendingCandidate = 0U;
-        st->transitionCount++;
-        changed = 1;
+    } else {
+        const uint32_t reqDebounceMs = tb376fc_hid2_hall_required_debounce_ms(
+            &st->cfg, st->stableMask, st->candidateMask);
+        if (nowMs >= st->candidateSinceMs &&
+            (nowMs - st->candidateSinceMs) >= static_cast<uint64_t>(reqDebounceMs)) {
+            st->stableMask = cleanMask;
+            st->pendingCandidate = 0U;
+            st->transitionCount++;
+            changed = 1;
+        }
     }
 
     if (outChanged) *outChanged = changed;
@@ -1042,6 +1052,22 @@ int tb376fc_hid2_hall_build_report(uint8_t stableMask,
     /* Single-HES 0xFF09/0x01 bit 0: 1=engaged (cover closed), 0=disengaged (cover open) */
     outReport[1] = (stableMask & TB376FC_HID2_HALL_BIT_COVER_CLOSED) ? 1U : 0U;
     return TB376FC_HID2_OK;
+}
+
+int tb376fc_hid2_hall_build_resync_open_reports(
+    uint8_t stableMask,
+    uint8_t outClosedReport[TB376FC_HID2_HALL_REPORT_BYTES],
+    uint8_t outOpenReport[TB376FC_HID2_HALL_REPORT_BYTES]) {
+    if (!outClosedReport || !outOpenReport) {
+        return TB376FC_HID2_ERR_BAD_ARG;
+    }
+    const uint8_t closedMask = static_cast<uint8_t>(stableMask | TB376FC_HID2_HALL_BIT_COVER_CLOSED);
+    const uint8_t openMask = static_cast<uint8_t>(stableMask & ~static_cast<uint8_t>(TB376FC_HID2_HALL_BIT_COVER_CLOSED));
+    const int rcClosed = tb376fc_hid2_hall_build_report(closedMask, outClosedReport);
+    const int rcOpen = tb376fc_hid2_hall_build_report(openMask, outOpenReport);
+    return (rcClosed == TB376FC_HID2_OK && rcOpen == TB376FC_HID2_OK)
+        ? TB376FC_HID2_OK
+        : TB376FC_HID2_ERR_BAD_ARG;
 }
 
 // --- 2. Novatek NT36536 Active Stylus (0x0D/0x02 Pen) Implementation ---
@@ -1903,6 +1929,10 @@ uint32_t tb376fc_hid2_consume_hall_wake_hint(void) {
     return 0U;
 }
 
+uint32_t tb376fc_hid2_smart_cover_open_holdoff_active(void) {
+    return 0U;
+}
+
 int tb376fc_hid2_feed_stylus_nt36536(const uint8_t *cascadePkt, size_t len) {
     if (!gHostStarted) {
         return TB376FC_HID2_ERR_DISABLED;
@@ -1994,10 +2024,21 @@ extern "C" {
 extern volatile uint32_t tb376fc_display_panel_powered __attribute__((weak_import));
 extern volatile uint32_t tb376fc_display_dcs_asleep __attribute__((weak_import));
 extern volatile uint32_t tb376fc_s2idle_current_state __attribute__((weak_import));
+uint32_t tb376fc_display_wake_in_progress(void) __attribute__((weak_import));
 int tb376fc_spmi_keys_inject_power(uint32_t holdMs) __attribute__((weak_import));
 }
 
 namespace {
+
+static volatile uint64_t gLastCoverOpenMs = 0ULL;
+
+inline void noteCoverOpenTransition(bool closed, uint64_t nowMs) {
+    if (closed) {
+        __atomic_store_n(&gLastCoverOpenMs, 0ULL, __ATOMIC_RELEASE);
+    } else {
+        __atomic_store_n(&gLastCoverOpenMs, (nowMs != 0ULL) ? nowMs : 1ULL, __ATOMIC_RELEASE);
+    }
+}
 
 inline uint32_t readPanelOnFlag() {
     return (&tb376fc_display_panel_powered != nullptr)
@@ -2019,6 +2060,12 @@ inline uint32_t readDcsAsleepFlag() {
 
 inline uint32_t readDispSleepInProgress(uint32_t panelOn) {
     return tb376fc_hid2_is_disp_sleep_in_progress(panelOn, readDcsAsleepFlag(), readS2IdleState());
+}
+
+inline uint32_t readDispWakeInProgress() {
+    return (&tb376fc_display_wake_in_progress != nullptr)
+        ? (tb376fc_display_wake_in_progress() ? 1U : 0U)
+        : 0U;
 }
 
 enum Hid2DeviceRole : uint32_t {
@@ -2704,18 +2751,18 @@ struct Hid2RuntimeContext {
     Tb376fcHid2Device      *orientGyroDev{nullptr};
     Tb376fcHid2Device      *alsDev{nullptr};
     Tb376fcHid2Device      *pogoDev{nullptr};
-    uint8_t                 folioArmed{0U};
-    uint8_t                 gpio135SeenOpen{0U};
+    Tb376fcHid2HallRailState hallRail{};
     uint8_t                 qshHallLive{0U};
     uint8_t                 hallPowerEnabled{1U};
-    uint8_t                 hallPowerArmed{0U};
     uint8_t                 lastFolioRawLevel{0xFFU};
     uint8_t                 hallLogCount{0U};
     uint8_t                 hallWakeHintPending{0U};
     uint64_t                lastHallPowerMs{0ULL};
     uint64_t                hallWakeHintMs{0ULL};
     Tb376fcHid2StandbyHallState standbyHall{};
+    Tb376fcHid2StandbyHallState awakeReconcile{};
     Tb376fcHid2OpenWakeState    openWake{};
+    Tb376fcHid2CloseLockState   closeLock{};
     uint64_t                startMs{0ULL};
     uint32_t                defaultDispRot{270U};
     uint8_t                 defaultOrient{TB376FC_HID2_ORIENT_LANDSCAPE_LEFT};
@@ -3281,43 +3328,36 @@ void triggerSmartCoverPowerAction(Hid2RuntimeContext *rt, bool closed, uint64_t 
         return;
     }
     if (closed) {
-        IOLockLock(rt->stateLock);
-        tb376fc_hid2_open_wake_on_close(&rt->openWake);
-        IOLockUnlock(rt->stateLock);
-        if (&tb376fc_spmi_keys_inject_power == nullptr || nowMs < rt->startMs + 4000ULL) {
-            return;
-        }
-        IOLockLock(rt->stateLock);
-        const bool cooldownOk =
-            (rt->lastHallPowerMs == 0ULL) ||
-            (nowMs >= rt->lastHallPowerMs + TB376FC_HID2_HALL_POWER_COOLDOWN_MS);
-        if (!cooldownOk) {
-            IOLockUnlock(rt->stateLock);
-            return;
-        }
-        IOLockUnlock(rt->stateLock);
-
+        /* Cover close is native-first: 0xFF09/0x01=1 was already emitted to backboardd /
+         * SpringBoard. Disarm any pending open wake and arm a guarded 600 ms lock fallback
+         * that injects Power only if the panel stays powered and the cover stays closed. */
         const uint32_t panelOn = readPanelOnFlag();
         const uint32_t dispSleep = readDispSleepInProgress(panelOn);
-        /* Cover CLOSED while screen ON (and not already tearing down sleep) -> Power(80ms). */
-        if (panelOn != 0U && dispSleep == 0U) {
-            IOLockLock(rt->stateLock);
-            rt->lastHallPowerMs = nowMs;
-            rt->hallWakeHintPending = 0U;
-            IOLockUnlock(rt->stateLock);
-            const int prc = tb376fc_spmi_keys_inject_power(TB376FC_HID2_HALL_POWER_HOLD_MS);
-            IOLog("[tb376fc-hall] cover-pwr closed=1 panel=1 hold=%ums -> inject_power rc=%d\n",
-                  static_cast<unsigned>(TB376FC_HID2_HALL_POWER_HOLD_MS), prc);
+        uint8_t closeFbArmed = 0U;
+        IOLockLock(rt->stateLock);
+        tb376fc_hid2_open_wake_on_close(&rt->openWake);
+        rt->hallWakeHintPending = 0U;
+        if (nowMs >= rt->startMs + 4000ULL) {
+            tb376fc_hid2_close_lock_on_close(&rt->closeLock, panelOn, dispSleep, nowMs);
+            closeFbArmed = rt->closeLock.fallbackArmed;
+        } else {
+            tb376fc_hid2_close_lock_disarm(&rt->closeLock);
         }
+        IOLockUnlock(rt->stateLock);
+        IOLog("[tb376fc-hall] close-lock arm panel=%u slp=%u fb=%u\n",
+              static_cast<unsigned>(panelOn),
+              static_cast<unsigned>(dispSleep),
+              static_cast<unsigned>(closeFbArmed));
         return;
     }
 
-    /* RC1 + RC3 + RC6: Cover OPEN (0) is native-first!
-     * AppleSmartCoverHIDDevice 0xFF09/0x01=0 was already emitted; do NOT immediately inject
-     * Power(80ms) (which raced SpringBoard's native wake and re-locked the screen). Instead
-     * arm a 450 ms guarded fallback (if panelOn==0 && !dispSleep) or a bounded 1500 ms 1-shot
-     * retry (if reopened during SpringBoard lock-lag or display-sleep teardown). */
+    /* Cover open is native-first: 0xFF09/0x01=0 was already emitted to backboardd /
+     * SpringBoard. Disarm any pending close fallback and arm the 850 ms guarded open
+     * fallback (with in-flight display wake interlock) or bounded 1500 ms resync window. */
     if (nowMs < rt->startMs + 4000ULL) {
+        IOLockLock(rt->stateLock);
+        tb376fc_hid2_close_lock_disarm(&rt->closeLock);
+        IOLockUnlock(rt->stateLock);
         return;
     }
     const uint32_t panelOn = readPanelOnFlag();
@@ -3325,6 +3365,7 @@ void triggerSmartCoverPowerAction(Hid2RuntimeContext *rt, bool closed, uint64_t 
     uint8_t fbArmed = 0U;
     uint8_t rtyRem = 0U;
     IOLockLock(rt->stateLock);
+    tb376fc_hid2_close_lock_disarm(&rt->closeLock);
     tb376fc_hid2_open_wake_on_open(&rt->openWake, panelOn, dispSleep, nowMs);
     if (panelOn == 0U && dispSleep == 0U) {
         rt->hallWakeHintPending = 1U;
@@ -3340,6 +3381,63 @@ void triggerSmartCoverPowerAction(Hid2RuntimeContext *rt, bool closed, uint64_t 
           static_cast<unsigned>(rtyRem));
 }
 
+void processCloseLockPending(
+    Hid2RuntimeContext *rt,
+    uint64_t nowMs,
+    uint32_t liveGpioOpenPause,
+    uint32_t *outNeedFastPoll) {
+    if (outNeedFastPoll) {
+        *outNeedFastPoll = 0U;
+    }
+    if (!rt || !rt->stateLock) {
+        return;
+    }
+    const uint32_t panelOn = readPanelOnFlag();
+    const uint32_t dispSleep = readDispSleepInProgress(panelOn);
+    uint32_t needFast = 0U;
+    uint32_t fireFallback = 0U;
+    bool doInject = false;
+
+    IOLockLock(rt->stateLock);
+    const uint32_t curClosed =
+        (rt->hallState.stableMask & TB376FC_HID2_HALL_BIT_COVER_CLOSED) ? 1U : 0U;
+    fireFallback = tb376fc_hid2_close_lock_poll(
+        &rt->closeLock,
+        curClosed,
+        liveGpioOpenPause,
+        panelOn,
+        dispSleep,
+        rt->lastHallPowerMs,
+        nowMs,
+        &needFast);
+    if (fireFallback != 0U) {
+        doInject = (rt->hallPowerEnabled != 0U &&
+                    rt->hallRail.folioArmed != 0U &&
+                    rt->hallRail.hallPowerArmed != 0U &&
+                    &tb376fc_spmi_keys_inject_power != nullptr);
+    }
+    IOLockUnlock(rt->stateLock);
+
+    if (outNeedFastPoll) {
+        *outNeedFastPoll = needFast;
+    }
+    if (fireFallback != 0U && doInject) {
+        const uint32_t livePanelOn = readPanelOnFlag();
+        const uint32_t liveDispSleep = readDispSleepInProgress(livePanelOn);
+        if (livePanelOn != 0U && liveDispSleep == 0U) {
+            const int prc = tb376fc_spmi_keys_inject_power(TB376FC_HID2_HALL_POWER_HOLD_MS);
+            if (prc == 0) {
+                IOLockLock(rt->stateLock);
+                rt->lastHallPowerMs = nowMs;
+                rt->hallWakeHintPending = 0U;
+                IOLockUnlock(rt->stateLock);
+            }
+            IOLog("[tb376fc-hall] close-lock fb inject_power hold=%ums rc=%d\n",
+                  static_cast<unsigned>(TB376FC_HID2_HALL_POWER_HOLD_MS), prc);
+        }
+    }
+}
+
 uint32_t processOpenWakePending(
     Hid2RuntimeContext *rt,
     uint64_t nowMs,
@@ -3353,6 +3451,7 @@ uint32_t processOpenWakePending(
     }
     const uint32_t panelOn = readPanelOnFlag();
     const uint32_t dispSleep = readDispSleepInProgress(panelOn);
+    const uint32_t dispWake = readDispWakeInProgress();
     uint32_t act = TB376FC_HID2_OPEN_WAKE_ACT_NONE;
     uint32_t needFast = 0U;
     Tb376fcHid2Device *hallRef = nullptr;
@@ -3369,10 +3468,11 @@ uint32_t processOpenWakePending(
         liveGpioClosedPause,
         panelOn,
         dispSleep,
+        dispWake,
         rt->lastHallPowerMs,
         nowMs,
         &needFast);
-    if (act == TB376FC_HID2_OPEN_WAKE_ACT_REEMIT_OPEN_HID) {
+    if (act == TB376FC_HID2_OPEN_WAKE_ACT_RESYNC_OPEN_HID) {
         reemitMask = rt->hallState.stableMask;
         seq = ++rt->pubSeq;
         rt->hallWakeHintPending = 1U;
@@ -3383,47 +3483,88 @@ uint32_t processOpenWakePending(
         }
     } else if (act == TB376FC_HID2_OPEN_WAKE_ACT_INJECT_POWER) {
         doInject = (rt->hallPowerEnabled != 0U &&
-                    rt->folioArmed != 0U &&
-                    rt->hallPowerArmed != 0U &&
+                    rt->hallRail.folioArmed != 0U &&
+                    rt->hallRail.hallPowerArmed != 0U &&
                     &tb376fc_spmi_keys_inject_power != nullptr);
-        if (doInject) {
-            rt->lastHallPowerMs = nowMs;
-        }
     }
     IOLockUnlock(rt->stateLock);
 
     if (outNeedFastPoll) {
         *outNeedFastPoll = needFast;
     }
-    if (act == TB376FC_HID2_OPEN_WAKE_ACT_REEMIT_OPEN_HID) {
+    if (act == TB376FC_HID2_OPEN_WAKE_ACT_RESYNC_OPEN_HID) {
+        noteCoverOpenTransition(false, nowMs);
         if (hallRef) {
-            uint8_t rep[TB376FC_HID2_HALL_REPORT_BYTES];
-            if (tb376fc_hid2_hall_build_report(reemitMask, rep) == TB376FC_HID2_OK) {
-                const IOReturn hrc = hallRef->emitInputReportGated(rep, sizeof(rep));
-                if (hrc == kIOReturnSuccess) {
+            uint8_t closedRep[TB376FC_HID2_HALL_REPORT_BYTES];
+            uint8_t openRep[TB376FC_HID2_HALL_REPORT_BYTES];
+            if (tb376fc_hid2_hall_build_resync_open_reports(
+                    reemitMask, closedRep, openRep) == TB376FC_HID2_OK) {
+                /* Emit a real 1 -> 0 edge so backboardd BKSmartCoverHIDEventProcessor
+                 * transitions Closed -> Open instead of dropping a duplicate 0 -> 0 report. */
+                const IOReturn rcClosed = hallRef->emitInputReportGated(closedRep, sizeof(closedRep));
+                IOSleep(10U);
+                const IOReturn rcOpen = hallRef->emitInputReportGated(openRep, sizeof(openRep));
+                if (rcClosed == kIOReturnSuccess) {
                     __atomic_fetch_add(&tb376fc_hid2_hall_reports_sent, 1U, __ATOMIC_RELAXED);
                 }
-                hallRef->publishHallStateGated(seq, reemitMask);
-                IOLog("[tb376fc-hall] open-wake reemit mask=0x%02x rc=0x%x\n",
+                if (rcOpen == kIOReturnSuccess) {
+                    __atomic_fetch_add(&tb376fc_hid2_hall_reports_sent, 1U, __ATOMIC_RELAXED);
+                }
+                hallRef->publishHallStateGated(
+                    seq,
+                    static_cast<uint8_t>(reemitMask & ~static_cast<uint8_t>(TB376FC_HID2_HALL_BIT_COVER_CLOSED)));
+                IOLog("[tb376fc-hall] open-wake resync 1->0 mask=0x%02x rc=(0x%x,0x%x)\n",
                       static_cast<unsigned>(reemitMask),
-                      static_cast<unsigned>(hrc));
+                      static_cast<unsigned>(rcClosed),
+                      static_cast<unsigned>(rcOpen));
             }
             hallRef->release();
         }
-    } else if (act == TB376FC_HID2_OPEN_WAKE_ACT_INJECT_POWER && doInject) {
+    } else if (act == TB376FC_HID2_OPEN_WAKE_ACT_INJECT_POWER) {
+        if (!doInject) {
+            uint32_t commitFast = 0U;
+            IOLockLock(rt->stateLock);
+            tb376fc_hid2_open_wake_commit_inject(&rt->openWake, -1, nowMs, &commitFast);
+            IOLockUnlock(rt->stateLock);
+            if (outNeedFastPoll) {
+                *outNeedFastPoll = commitFast;
+            }
+            return TB376FC_HID2_OPEN_WAKE_ACT_NONE;
+        }
         const uint32_t livePanelOn = readPanelOnFlag();
         const uint32_t liveDispSleep = readDispSleepInProgress(livePanelOn);
-        if (livePanelOn == 0U && liveDispSleep == 0U) {
+        const uint32_t liveDispWake = readDispWakeInProgress();
+        if (livePanelOn == 0U && liveDispSleep == 0U && liveDispWake == 0U) {
             const int prc = tb376fc_spmi_keys_inject_power(TB376FC_HID2_HALL_POWER_HOLD_MS);
+            uint32_t commitFast = 0U;
+            uint8_t retriesLeft = 0U;
+            IOLockLock(rt->stateLock);
+            tb376fc_hid2_open_wake_commit_inject(&rt->openWake, prc, nowMs, &commitFast);
+            retriesLeft = rt->openWake.cooldownRetriesLeft;
             if (prc == 0) {
-                IOLockLock(rt->stateLock);
+                rt->lastHallPowerMs = nowMs;
                 rt->hallWakeHintPending = 1U;
                 rt->hallWakeHintMs = nowMs;
-                IOLockUnlock(rt->stateLock);
             }
-            IOLog("[tb376fc-hall] open-wake fb inject_power hold=%ums rc=%d\n",
-                  static_cast<unsigned>(TB376FC_HID2_HALL_POWER_HOLD_MS), prc);
+            IOLockUnlock(rt->stateLock);
+            if (outNeedFastPoll) {
+                *outNeedFastPoll = commitFast;
+            }
+            IOLog("[tb376fc-hall] open-wake fb inject_power hold=%ums rc=%d retries_left=%u\n",
+                  static_cast<unsigned>(TB376FC_HID2_HALL_POWER_HOLD_MS),
+                  prc,
+                  static_cast<unsigned>(retriesLeft));
+            if (prc != 0) {
+                act = TB376FC_HID2_OPEN_WAKE_ACT_NONE;
+            }
         } else {
+            uint32_t deferFast = 0U;
+            IOLockLock(rt->stateLock);
+            tb376fc_hid2_open_wake_defer_inject(&rt->openWake, liveDispWake, nowMs, &deferFast);
+            IOLockUnlock(rt->stateLock);
+            if (outNeedFastPoll) {
+                *outNeedFastPoll = deferFast;
+            }
             act = TB376FC_HID2_OPEN_WAKE_ACT_NONE;
         }
     }
@@ -3481,7 +3622,12 @@ void hid2PollThreadMain(void *arg, wait_result_t) {
 
             bool logRawEdge = false;
             uint8_t prevRaw = 0xFFU;
-            bool becameArmed = false;
+            uint8_t becameArmedU8 = 0U;
+            bool coverBitChanged = false;
+            bool fromAwakeReconcile = false;
+            uint8_t armedSnap = 0U;
+            uint8_t powerArmedSnap = 0U;
+            uint8_t qshLiveSnap = 0U;
 
             const uint32_t panelOnHall = readPanelOnFlag();
             const uint32_t s2StateHall = readS2IdleState();
@@ -3499,23 +3645,53 @@ void hid2PollThreadMain(void *arg, wait_result_t) {
             }
             /* Safety rail guard: BU52053NVX on GPIO135 is active-low (1=open, 0=closed) powered by sensor_vddio.
              * Never emit SmartCoverClosed while sensor_vddio is unpowered (GPIO135==0 at early boot).
-             * Arm GPIO135 polling once open level (1 for active-low, 0 for active-high) has been observed! */
+             * Arm GPIO135 polling once open level has been observed or live QSH verifies the rail. */
             const uint8_t openRawLevel = rt->hallState.cfg.folioActiveLow ? 1U : 0U;
             liveGpioClosed = (sample.folioRawLevel != openRawLevel) ? 1U : 0U;
-            if (sample.folioRawLevel == openRawLevel) {
-                rt->gpio135SeenOpen = 1U;
-                if (!rt->folioArmed) {
-                    rt->folioArmed = 1U;
-                    rt->hallPowerArmed = 1U;
-                    becameArmed = true;
-                }
-            }
-            const uint8_t effMask = rt->folioArmed
+            tb376fc_hid2_hall_rail_on_gpio_level(
+                &rt->hallRail, sample.folioRawLevel, rt->hallState.cfg.folioActiveLow, &becameArmedU8);
+            const uint8_t effMask = rt->hallRail.folioArmed
                 ? sample.rawMask
                 : static_cast<uint8_t>(sample.rawMask & ~static_cast<uint8_t>(TB376FC_HID2_HALL_BIT_COVER_CLOSED |
                                                                               TB376FC_HID2_HALL_BIT_FLAP1_CLOSED));
+            const uint8_t prevStableMask = rt->hallState.stableMask;
             if (!rt->qshHallLive && allowAwakeGpioHall) {
                 (void)tb376fc_hid2_hall_step(&rt->hallState, effMask, nowMs, &changed, &stable);
+                if (changed != 0) {
+                    coverBitChanged = (tb376fc_hid2_hall_cover_bit_changed(prevStableMask, stable) != 0);
+                }
+            } else if (rt->qshHallLive && panelOnHall != 0U &&
+                       tb376fc_hid2_hall_can_trust_gpio135(&rt->hallRail) != 0) {
+                /* Continuous awake GPIO135 reconciliation while QSH Hall is active:
+                 * if live RO GPIO135 disagrees with bit 0 for >= 250 ms, reconcile cleanly. */
+                uint8_t recNextMask = prevStableMask;
+                uint8_t recNewClosed = 0U;
+                const int recRc = tb376fc_hid2_awake_hall_reconcile_step(
+                    &rt->awakeReconcile,
+                    prevStableMask,
+                    static_cast<uint8_t>(liveGpioClosed),
+                    nowMs,
+                    &recNextMask,
+                    &recNewClosed);
+                if (recRc == TB376FC_HID2_STANDBY_HALL_CHANGED) {
+                    rt->hallState.stableMask = recNextMask;
+                    rt->hallState.candidateMask = recNextMask;
+                    rt->hallState.pendingCandidate = 0U;
+                    rt->hallState.transitionCount++;
+                    rt->standbyHall.pending = 0U;
+                    rt->standbyHall.candidate = recNewClosed;
+                    rt->standbyHall.sinceMs = 0ULL;
+                    changed = 1;
+                    stable = recNextMask;
+                    coverBitChanged = true;
+                    fromAwakeReconcile = true;
+                }
+            } else if (panelOnHall == 0U) {
+                rt->awakeReconcile.pending = 0U;
+            }
+            if (panelOnHall == 0U) {
+                /* Once panel power is off, any native-first close-lock fallback is satisfied. */
+                tb376fc_hid2_close_lock_disarm(&rt->closeLock);
             }
             const bool prevDocked = (rt->pogoState.physicallyDocked != 0U);
             if (prevDocked != pogoPlugged) {
@@ -3525,50 +3701,70 @@ void hid2PollThreadMain(void *arg, wait_result_t) {
                     needDetachPogo = true;
                 }
             }
-            if (changed && !rt->qshHallLive && rt->hallDev) {
+            if (changed != 0 && rt->hallDev) {
                 seq = ++rt->pubSeq;
                 hallRef = rt->hallDev;
                 hallRef->retain();
             }
+            armedSnap = rt->hallRail.folioArmed;
+            powerArmedSnap = rt->hallRail.hallPowerArmed;
+            qshLiveSnap = rt->qshHallLive;
             IOLockUnlock(rt->stateLock);
 
-            if (logRawEdge || becameArmed) {
+            if (logRawEdge || becameArmedU8 != 0U) {
                 IOLog("[tb376fc-hall] gpio135 %u->%u armed=%u qsh=%u\n",
                       static_cast<unsigned>(prevRaw),
                       static_cast<unsigned>(sample.folioRawLevel),
-                      becameArmed ? 1U : (rt->folioArmed ? 1U : 0U),
-                      rt->qshHallLive ? 1U : 0U);
+                      static_cast<unsigned>(armedSnap),
+                      static_cast<unsigned>(qshLiveSnap));
             }
 
-            /* RC5: Single standby Hall poll owner — when S2Idle >= 2, SpmiKeys::pollLoop()
+            /* Single standby Hall poll owner: when S2Idle >= 2, SpmiKeys::pollLoop()
              * exclusively polls standby Hall GPIO; skip duplicate polling from hid2PollThreadMain(). */
             if (tb376fc_hid2_should_hid2_poll_standby_hall(
-                    panelOnHall, rt->qshHallLive, rt->folioArmed, s2StateHall)) {
+                    panelOnHall, qshLiveSnap, armedSnap, s2StateHall)) {
                 (void)tb376fc_hid2_poll_standby_hall_gpio();
             }
 
             if (hallRef) {
-                uint8_t rep[TB376FC_HID2_HALL_REPORT_BYTES];
-                if (tb376fc_hid2_hall_build_report(stable, rep) == TB376FC_HID2_OK) {
-                    const IOReturn hrc = hallRef->emitInputReportGated(rep, sizeof(rep));
-                    if (hrc == kIOReturnSuccess) {
-                        __atomic_fetch_add(&tb376fc_hid2_hall_reports_sent, 1U, __ATOMIC_RELAXED);
+                const bool isClosed = (stable & TB376FC_HID2_HALL_BIT_COVER_CLOSED) != 0U;
+                if (coverBitChanged) {
+                    /* Publish post-cover-open touch holdoff timestamp strictly before clearing
+                     * cover-closed bit 0 so Touch never observes an unguarded open transition. */
+                    noteCoverOpenTransition(isClosed, nowMs);
+                }
+                __atomic_store_n(&tb376fc_hid2_hall_mask, stable, __ATOMIC_RELEASE);
+                if (coverBitChanged) {
+                    uint8_t rep[TB376FC_HID2_HALL_REPORT_BYTES];
+                    if (tb376fc_hid2_hall_build_report(stable, rep) == TB376FC_HID2_OK) {
+                        const IOReturn hrc = hallRef->emitInputReportGated(rep, sizeof(rep));
+                        if (hrc == kIOReturnSuccess) {
+                            __atomic_fetch_add(&tb376fc_hid2_hall_reports_sent, 1U, __ATOMIC_RELAXED);
+                        }
+                        hallRef->publishHallStateGated(seq, stable);
+                        IOLog("[tb376fc-hall] src=%s gpio135=%u closed=%u mask=0x%02x rc=0x%x\n",
+                              fromAwakeReconcile ? "gpio135-reconcile" : "gpio135",
+                              static_cast<unsigned>(sample.folioRawLevel),
+                              isClosed ? 1U : 0U,
+                              static_cast<unsigned>(stable),
+                              static_cast<unsigned>(hrc));
+                        if (armedSnap != 0U && powerArmedSnap != 0U) {
+                            triggerSmartCoverPowerAction(rt, isClosed, nowMs);
+                        }
                     }
+                } else {
+                    /* Non-cover Hall bits (pen-dock / pogo-attach) update registry state only;
+                     * never emit duplicate smart-cover reports or trigger cover power actions. */
                     hallRef->publishHallStateGated(seq, stable);
-                    __atomic_store_n(&tb376fc_hid2_hall_mask, stable, __ATOMIC_RELEASE);
-                    const bool isClosed = (stable & TB376FC_HID2_HALL_BIT_COVER_CLOSED) != 0U;
-                    IOLog("[tb376fc-hall] gpio135=%u closed=%u mask=0x%02x rc=0x%x\n",
-                          static_cast<unsigned>(sample.folioRawLevel),
-                          isClosed ? 1U : 0U,
-                          static_cast<unsigned>(stable),
-                          static_cast<unsigned>(hrc));
-                    if (rt->folioArmed && rt->hallPowerArmed) {
-                        triggerSmartCoverPowerAction(rt, isClosed, nowMs);
+                    if (allowAwakeGpioHall) {
+                        (void)processOpenWakePending(rt, nowMs, liveGpioClosed, nullptr);
+                        processCloseLockPending(rt, nowMs, liveGpioClosed ? 0U : 1U, nullptr);
                     }
                 }
                 hallRef->release();
             } else if (allowAwakeGpioHall) {
                 (void)processOpenWakePending(rt, nowMs, liveGpioClosed, nullptr);
+                processCloseLockPending(rt, nowMs, liveGpioClosed ? 0U : 1U, nullptr);
             }
 
             if (needDetachPogo) {
@@ -3878,7 +4074,14 @@ void hid2PollThreadMain(void *arg, wait_result_t) {
         const bool standbyEn = tb376fcAlsStandbyEnabled();
         const uint32_t rearmNow = (__atomic_load_n(&gOrientEnableRearmTicks, __ATOMIC_ACQUIRE) != 0U) ? 1U : 0U;
         IOLockLock(rt->stateLock);
-        const uint32_t openWakeActive = tb376fc_hid2_open_wake_is_active(&rt->openWake);
+        if (!panelOnSleep) {
+            /* Never allow a stale close-lock fallback to keep hid2PollThreadMain awake at 10 Hz
+             * once native lock has powered off the panel and entered S2Idle. */
+            tb376fc_hid2_close_lock_disarm(&rt->closeLock);
+        }
+        const uint32_t openWakeActive =
+            (tb376fc_hid2_open_wake_is_active(&rt->openWake) != 0U ||
+             (panelOnSleep && tb376fc_hid2_close_lock_is_active(&rt->closeLock) != 0U)) ? 1U : 0U;
         const uint32_t sleepMs = tb376fc_hid2_poll_sleep_ms_open_wake(
             panelOnSleep ? 1U : 0U,
             standbyEn ? 1U : 0U,
@@ -4068,7 +4271,7 @@ int tb376fc_hid2_start(void) {
     uint32_t hallPwrArg = 1U;
     (void)PE_parse_boot_argn("tb376fc-hall-power", &hallPwrArg, sizeof(hallPwrArg));
     rt->hallPowerEnabled = (enableHall && hallPwrArg != 0U) ? 1U : 0U;
-    rt->hallPowerArmed = 0U;
+    rt->hallRail.hallPowerArmed = 0U;
     uint32_t sbSyncArg = 1U;
     (void)PE_parse_boot_argn("tb376fc-hid-sb-sync", &sbSyncArg, sizeof(sbSyncArg));
     __atomic_store_n(&gOrientSbSyncArmSeq, 0U, __ATOMIC_RELEASE);
@@ -4108,15 +4311,14 @@ int tb376fc_hid2_start(void) {
     if (!tlmmOk || tb376fc_hid2_hall_sample_ro(&rt->tlmmOps, &hallCfg, &initSample) != TB376FC_HID2_OK) {
         hid2ZeroBytes(&initSample, sizeof(initSample));
     }
-    /* Safe boot initialization: start SmartCover in OPEN state (0) until QSH hall or armed GPIO135 confirms state!
-     * RC4: When booting with GPIO135 at openRawLevel, arm folioArmed + gpio135SeenOpen + hallPowerArmed together. */
-    tb376fc_hid2_hall_boot_arm_state(
+    /* Safe boot initialization: start SmartCover in OPEN state (0) until QSH hall or verified GPIO135 confirms state.
+     * When booting with GPIO135 at openRawLevel, arm folioArmed + hallRailVerified + gpio135SeenOpen + hallPowerArmed. */
+    tb376fc_hid2_hall_rail_init_from_boot(
+        &rt->hallRail,
         tlmmOk ? 1 : 0,
         initSample.folioRawLevel,
-        hallCfg.folioActiveLow,
-        &rt->folioArmed,
-        &rt->gpio135SeenOpen,
-        &rt->hallPowerArmed);
+        hallCfg.folioActiveLow);
+    __atomic_store_n(&gLastCoverOpenMs, 0ULL, __ATOMIC_RELEASE);
     rt->lastFolioRawLevel = tlmmOk ? initSample.folioRawLevel : 0xFFU;
     const uint8_t initSafeMask = static_cast<uint8_t>(
         initSample.rawMask & ~static_cast<uint8_t>(TB376FC_HID2_HALL_BIT_COVER_CLOSED |
@@ -4221,7 +4423,7 @@ int tb376fc_hid2_start(void) {
           rt->hallDev ? 1 : 0,
           rt->alsDev ? 1 : 0,
           static_cast<unsigned>(initSample.folioRawLevel),
-          static_cast<unsigned>(rt->folioArmed),
+          static_cast<unsigned>(rt->hallRail.folioArmed),
           static_cast<unsigned>(initAppleUsage),
           rt->defaultDispRot);
 
@@ -4283,6 +4485,7 @@ void tb376fc_hid2_stop(void) {
     if (rt->providerRoot) rt->providerRoot->release();
     IODelete(rt, Hid2RuntimeContext, 1);
 
+    __atomic_store_n(&gLastCoverOpenMs, 0ULL, __ATOMIC_RELEASE);
     __atomic_store_n(&gOrientSbSyncOverride, 0U, __ATOMIC_RELEASE);
     __atomic_store_n(&tb376fc_hid2_qsh_live_present, 0U, __ATOMIC_RELEASE);
     __atomic_store_n(&tb376fc_hid2_pogo_docked, 0U, __ATOMIC_RELEASE);
@@ -4306,17 +4509,15 @@ int tb376fc_hid2_read_live_hall_gpio_closed(uint8_t *outClosed) {
     Hid2RuntimeContext *rt = acquireRuntime();
     if (!rt) return TB376FC_HID2_ERR_DISABLED;
     int rc = TB376FC_HID2_ERR_DISABLED;
-    uint8_t armed = 0U;
-    uint8_t seenOpen = 0U;
+    Tb376fcHid2HallRailState railSnap{};
     Tb376fcHid2HallConfig cfg{};
     if (rt->stateLock) {
         IOLockLock(rt->stateLock);
-        armed = rt->folioArmed;
-        seenOpen = rt->gpio135SeenOpen;
+        railSnap = rt->hallRail;
         cfg = rt->hallState.cfg;
         IOLockUnlock(rt->stateLock);
     }
-    if (armed != 0U && seenOpen != 0U && rt->tlmmWin.virt != 0U) {
+    if (tb376fc_hid2_hall_can_trust_gpio135(&railSnap) != 0 && rt->tlmmWin.virt != 0U) {
         uint8_t rawLevel = 0U;
         if (readTlmmLevelRo(&rt->tlmmOps, cfg.folioGpio, &rawLevel) == TB376FC_HID2_OK) {
             const bool isClosed = cfg.folioActiveLow ? (rawLevel == 0U) : (rawLevel != 0U);
@@ -4341,6 +4542,11 @@ uint32_t tb376fc_hid2_consume_hall_wake_hint(void) {
     }
     releaseRuntime(rt);
     return hit;
+}
+
+uint32_t tb376fc_hid2_smart_cover_open_holdoff_active(void) {
+    const uint64_t openedMs = __atomic_load_n(&gLastCoverOpenMs, __ATOMIC_ACQUIRE);
+    return tb376fc_hid2_is_cover_open_holdoff_active(openedMs, monotonicNowMs());
 }
 
 int tb376fc_hid2_poll_standby_hall_gpio(void) {
@@ -4374,8 +4580,8 @@ int tb376fc_hid2_poll_standby_hall_gpio(void) {
     }
 
     const uint64_t nowMs = monotonicNowMs();
-    const uint8_t openRawLevel = cfg.folioActiveLow ? 1U : 0U;
     const uint8_t gpioClosed = (cfg.folioActiveLow ? (rawLevel == 0U) : (rawLevel != 0U)) ? 1U : 0U;
+    const uint32_t standbyDebounceMs = gpioClosed ? cfg.closeDebounceMs : cfg.debounceMs;
 
     int stepRc = TB376FC_HID2_STANDBY_HALL_IDLE;
     uint8_t nextMask = 0U;
@@ -4389,6 +4595,8 @@ int tb376fc_hid2_poll_standby_hall_gpio(void) {
     uint8_t qshLive = 0U;
 
     IOLockLock(rt->stateLock);
+    /* Panel is off (standby): any pending close-lock fallback has already succeeded. */
+    tb376fc_hid2_close_lock_disarm(&rt->closeLock);
     prevRaw = rt->lastFolioRawLevel;
     if (rawLevel != rt->lastFolioRawLevel) {
         rt->lastFolioRawLevel = rawLevel;
@@ -4397,22 +4605,16 @@ int tb376fc_hid2_poll_standby_hall_gpio(void) {
             logEdge = true;
         }
     }
-    if (rawLevel == openRawLevel) {
-        rt->gpio135SeenOpen = 1U;
-        if (!rt->folioArmed) {
-            rt->folioArmed = 1U;
-            rt->hallPowerArmed = 1U;
-        }
-    }
-    armedNow = rt->folioArmed;
+    tb376fc_hid2_hall_rail_on_gpio_level(&rt->hallRail, rawLevel, cfg.folioActiveLow, nullptr);
+    armedNow = rt->hallRail.folioArmed;
     qshLive = rt->qshHallLive;
-    if (rt->folioArmed && rt->gpio135SeenOpen) {
+    if (tb376fc_hid2_hall_can_trust_gpio135(&rt->hallRail) != 0) {
         stepRc = tb376fc_hid2_standby_hall_step(
             &rt->standbyHall,
             rt->hallState.stableMask,
             gpioClosed,
             nowMs,
-            cfg.debounceMs,
+            standbyDebounceMs,
             &nextMask,
             &newClosed);
         if (stepRc == TB376FC_HID2_STANDBY_HALL_CHANGED) {
@@ -4420,8 +4622,11 @@ int tb376fc_hid2_poll_standby_hall_gpio(void) {
             rt->hallState.candidateMask = nextMask;
             rt->hallState.pendingCandidate = 0U;
             rt->hallState.transitionCount++;
+            rt->awakeReconcile.pending = 0U;
+            rt->awakeReconcile.candidate = newClosed;
+            rt->awakeReconcile.sinceMs = 0ULL;
             seq = ++rt->pubSeq;
-            powerArmed = (rt->hallPowerArmed != 0U);
+            powerArmed = (rt->hallRail.hallPowerArmed != 0U);
             if (rt->hallDev) {
                 hallRef = rt->hallDev;
                 hallRef->retain();
@@ -4439,6 +4644,7 @@ int tb376fc_hid2_poll_standby_hall_gpio(void) {
     }
 
     if (stepRc == TB376FC_HID2_STANDBY_HALL_CHANGED) {
+        noteCoverOpenTransition(newClosed != 0U, nowMs);
         __atomic_store_n(&tb376fc_hid2_hall_mask, nextMask, __ATOMIC_RELEASE);
         if (hallRef) {
             uint8_t rep[TB376FC_HID2_HALL_REPORT_BYTES];
@@ -4469,7 +4675,7 @@ int tb376fc_hid2_poll_standby_hall_gpio(void) {
         if (owAct == TB376FC_HID2_OPEN_WAKE_ACT_INJECT_POWER) {
             stepRc = TB376FC_HID2_STANDBY_HALL_CHANGED;
         } else if (stepRc == TB376FC_HID2_STANDBY_HALL_IDLE &&
-                   (owAct == TB376FC_HID2_OPEN_WAKE_ACT_REEMIT_OPEN_HID || needFast != 0U)) {
+                   (owAct == TB376FC_HID2_OPEN_WAKE_ACT_RESYNC_OPEN_HID || needFast != 0U)) {
             stepRc = TB376FC_HID2_STANDBY_HALL_PENDING;
         }
     }
@@ -4723,13 +4929,13 @@ int tb376fc_hid2_feed_hall_state(int closed, uint32_t source) {
     uint64_t seq = 0ULL;
     bool changed = false;
     bool wasArmed = false;
+    const uint64_t nowMs = monotonicNowMs();
 
     IOLockLock(rt->stateLock);
-    wasArmed = (rt->hallPowerArmed != 0U);
+    wasArmed = (rt->hallRail.hallPowerArmed != 0U);
     if (source != 0U) {
         rt->qshHallLive = 1U;
-        rt->folioArmed = 1U;
-        rt->hallPowerArmed = 1U;
+        tb376fc_hid2_hall_rail_on_qsh_event(&rt->hallRail);
     }
     const uint8_t prevMask = rt->hallState.stableMask;
     const bool prevClosed = (prevMask & TB376FC_HID2_HALL_BIT_COVER_CLOSED) != 0U;
@@ -4754,8 +4960,14 @@ int tb376fc_hid2_feed_hall_state(int closed, uint32_t source) {
     rt->standbyHall.pending = 0U;
     rt->standbyHall.candidate = newClosed ? 1U : 0U;
     rt->standbyHall.sinceMs = 0ULL;
+    rt->awakeReconcile.pending = 0U;
+    rt->awakeReconcile.candidate = newClosed ? 1U : 0U;
+    rt->awakeReconcile.sinceMs = 0ULL;
     IOLockUnlock(rt->stateLock);
 
+    if (prevClosed != newClosed) {
+        noteCoverOpenTransition(newClosed, nowMs);
+    }
     __atomic_store_n(&tb376fc_hid2_hall_mask, nextMask, __ATOMIC_RELEASE);
     if (hallRef) {
         uint8_t rep[TB376FC_HID2_HALL_REPORT_BYTES];
@@ -4776,7 +4988,7 @@ int tb376fc_hid2_feed_hall_state(int closed, uint32_t source) {
     }
 
     if (wasArmed && prevClosed != newClosed) {
-        triggerSmartCoverPowerAction(rt, newClosed, monotonicNowMs());
+        triggerSmartCoverPowerAction(rt, newClosed, nowMs);
     }
 
     releaseRuntime(rt);

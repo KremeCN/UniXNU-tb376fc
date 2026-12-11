@@ -404,6 +404,7 @@ extern "C" volatile uint32_t tb376fc_bl_svc_last_level __attribute__((weak_impor
 extern "C" volatile uint32_t tb376fc_bl_svc_hw_writes __attribute__((weak_import));
 extern "C" volatile uint32_t tb376fc_bl_svc_off_suppressed __attribute__((weak_import));
 extern "C" volatile uint32_t tb376fc_bl_svc_restore_level __attribute__((weak_import));
+static volatile uint32_t gTb376fcDisplayWakeInProgress = 0u;
 extern "C" {
 volatile uint32_t tb376fc_display_panel_powered = 1u;
 volatile uint32_t tb376fc_display_power_sleeps = 0u;
@@ -411,6 +412,9 @@ volatile uint32_t tb376fc_display_power_wakes = 0u;
 volatile uint32_t tb376fc_nld_iomfb_bl_props = 0u;
 volatile uint32_t tb376fc_nld_client_opens = 0u;
 volatile uint32_t tb376fc_nld_pwr_auto_heals = 0u;
+uint32_t tb376fc_display_wake_in_progress(void) {
+    return (__atomic_load_n(&gTb376fcDisplayWakeInProgress, __ATOMIC_ACQUIRE) != 0u) ? 1u : 0u;
+}
 }
 static uint32_t tb376fcSavedBlLevel = 1372u;
 static inline void tb376fcApplyPanelPowerBacklight(uint32_t powerState) {
@@ -3837,6 +3841,7 @@ public:
         const uint32_t prev=__atomic_load_n(&tb376fc_display_panel_powered,__ATOMIC_ACQUIRE);
         const uint32_t a1Stage=__atomic_load_n(&tb376fc_display_a1_stage,__ATOMIC_ACQUIRE);
         if(active==0U) {
+            __atomic_store_n(&gTb376fcDisplayWakeInProgress,0u,__ATOMIC_RELEASE);
             __atomic_store_n(&gTb376fcLastPowerOffNs,tb376fcNldNowNs(),__ATOMIC_RELEASE);
             __atomic_store_n(&gTb376fcClientOpenedSinceSleep,0u,__ATOMIC_RELEASE);
             tb376fcDpuSetS2IdlePark(true);
@@ -3849,7 +3854,7 @@ public:
                 tb376fc_promo_bl_filter_on_sleep(&gDispPromoBlFilter);
                 tb376fcDispPromoSyncTelemetry();
                 const int rc=tb376fcDispDispUlpsRunSleep();
-                /* RC6: Publish panel_powered=0 strictly AFTER DCS/ULPS sleep teardown
+                /* Publish panel_powered=0 strictly after DCS/ULPS sleep teardown
                  * finishes so Hall/SpmiKeys standby wake polling cannot fire mid-teardown. */
                 __atomic_store_n(&tb376fc_display_panel_powered,0U,__ATOMIC_RELEASE);
                 tb376fc_display_power_sleeps=tb376fc_display_power_sleeps+1u;
@@ -3889,6 +3894,11 @@ public:
                 }
             }
         } else {
+            if(prev==0U) {
+                /* Signal in-flight display wake before exiting S2Idle or starting ULPS/DCS
+                 * bringup so smart-cover and touch wake fallbacks hold off cleanly. */
+                __atomic_store_n(&gTb376fcDisplayWakeInProgress,1u,__ATOMIC_RELEASE);
+            }
             __atomic_store_n(&gTb376fcClientOpenedSinceSleep,0u,__ATOMIC_RELEASE);
             tb376fcDpuSetS2IdlePark(false);
             if(prev==0U && a1Stage!=TB376FC_DISP_A1_STAGE_OFF &&
@@ -3946,6 +3956,7 @@ public:
                     (void)tb376fc_sdcard_notify_sleep(false);
                 }
             }
+            __atomic_store_n(&gTb376fcDisplayWakeInProgress,0u,__ATOMIC_RELEASE);
         }
         return kIOReturnSuccess;
     }

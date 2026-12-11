@@ -1121,6 +1121,64 @@ void testSuite9Rc6SleepTeardownGuard() {
     }
 }
 
+void testSuite10CoverOpenHoldoff() {
+    // 1. Local cover-open edge tracker enforces an exact 600 ms holdoff window on closed -> open.
+    Tb376fcTddiCoverHoldoffState h{};
+    assert(!tb376fcTddiCoverHoldoffTrack(&h, false, 1000ULL));
+    assert(!tb376fcTddiCoverHoldoffTrack(&h, true, 2000ULL));
+    assert(h.lastCoverClosed == 1U);
+    assert(tb376fcTddiCoverHoldoffTrack(&h, false, 3000ULL));
+    assert(tb376fcTddiCoverHoldoffTrack(&h, false, 3599ULL));
+    assert(!tb376fcTddiCoverHoldoffTrack(&h, false, 3600ULL));
+    assert(!tb376fcTddiCoverHoldoffTrack(&h, false, 4000ULL));
+    // Re-closing resets cleanly; reopening starts a fresh 600 ms holdoff window.
+    assert(!tb376fcTddiCoverHoldoffTrack(&h, true, 5000ULL));
+    assert(tb376fcTddiCoverHoldoffTrack(&h, false, 6000ULL));
+    assert(!tb376fcTddiCoverHoldoffTrack(&h, true, 6200ULL));
+    assert(tb376fcTddiCoverHoldoffTrack(&h, false, 7000ULL));
+    assert(tb376fcTddiCoverHoldoffTrack(&h, false, 7599ULL));
+    assert(!tb376fcTddiCoverHoldoffTrack(&h, false, 7600ULL));
+
+    // 2. LPWG asleep step suppresses gesture power injection during the 600 ms cover-open holdoff:
+    //    GPIO 176 latch is W0C-cleared, 0 SPI event reads, 0 power wakes; wakes normally after holdoff.
+    Tb376fcTddiLpwgState st;
+    tb376fcTddiLpwgInit(&st, TB376FC_TDDI_LPWG_MODE_LPWG);
+    MockTddiHw hw;
+    Tb376fcTddiHwOps ops = hw.ops();
+    assert(tb376fcTddiEnterSleep(&st, &ops, true, false, 10000ULL) == TB376FC_TDDI_OK);
+
+    Tb376fcTddiCoverHoldoffState holdoff{};
+    assert(!tb376fcTddiCoverHoldoffTrack(&holdoff, true, 11000ULL));
+
+    // Cover opens at t=12000ms; folio lift triggers a valid double-click pulse on GPIO 176 at t=12200ms
+    hw.setGesturePacket(static_cast<uint8_t>(TB376FC_TDDI_GESTURE_DOUBLE_CLICK << 3), 0U, 0U, true);
+    bool woke = false;
+    uint8_t gid = 0U;
+    assert(tb376fcTddiCoverHoldoffTrack(&holdoff, false, 12000ULL));
+    hw.gpio176IntrStatus = 1U;
+    assert(tb376fcTddiStepAsleepEx(
+               &st, &ops, false, tb376fcTddiCoverHoldoffTrack(&holdoff, false, 12200ULL),
+               true, 0U, 12200ULL, &woke, &gid) == TB376FC_TDDI_OK);
+    assert(!woke && gid == 0U && hw.gpio176IntrStatus == 0U);
+    assert(hw.spiReadEventCount == 0U && hw.powerWakeCount == 0U && st.coverHoldoffIgnoredCount == 1U);
+
+    // Still suppressed at t=12599ms
+    hw.gpio176IntrStatus = 1U;
+    assert(tb376fcTddiStepAsleepEx(
+               &st, &ops, false, tb376fcTddiCoverHoldoffTrack(&holdoff, false, 12599ULL),
+               true, 0U, 12599ULL, &woke, &gid) == TB376FC_TDDI_OK);
+    assert(!woke && hw.gpio176IntrStatus == 0U && hw.spiReadEventCount == 0U);
+    assert(hw.powerWakeCount == 0U && st.coverHoldoffIgnoredCount == 2U);
+
+    // After 600 ms holdoff expires (t=12600ms), a fresh intentional tap wakes normally!
+    hw.gpio176IntrStatus = 1U;
+    assert(tb376fcTddiStepAsleepEx(
+               &st, &ops, false, tb376fcTddiCoverHoldoffTrack(&holdoff, false, 12600ULL),
+               true, 0U, 12600ULL, &woke, &gid) == TB376FC_TDDI_OK);
+    assert(woke && gid == TB376FC_TDDI_GESTURE_DOUBLE_CLICK);
+    assert(hw.spiReadEventCount == 1U && hw.powerWakeCount == 1U && st.lpwgWakeCount == 1U);
+}
+
 }  // namespace
 
 int main() {
@@ -1133,9 +1191,10 @@ int main() {
     testSuite7SleepPollCadence();
     testSuite8ActivePolishCadenceAndLatch();
     testSuite9Rc6SleepTeardownGuard();
-    std::printf("PASS [test_tddi_lpwg] 9/9 suites (bootargs/=0 bypass, {0x50,0x13}/{0x50,0x11} enc, "
+    testSuite10CoverOpenHoldoff();
+    std::printf("PASS [test_tddi_lpwg] 10/10 suites (bootargs/=0 bypass, {0x50,0x13}/{0x50,0x11} enc, "
                 "VDDI/VEEN/VDDP/RESET+TLMM-gap firewall, SPI silence+GPIO176 wake, 4-step resume+10x cycles, "
-                "post-reset single-reload fast path, TOUCH-SLEEP-01 250ms/5000ms, TOUCH-POLISH-01 4ms+IRQ-gate, "
-                "sleep-teardown guard)\n");
+                "post-reset single-reload fast path, sleep cadence, active poll+IRQ-gate, "
+                "sleep-teardown guard, 600ms cover-open holdoff)\n");
     return 0;
 }

@@ -122,6 +122,8 @@ volatile uint64_t tb376fc_stylus_last_activity_ns = 0ULL;
 // Weak fallback for Track A2 ProMotion 120Hz boost flag (overridden when NativeLegacyDisplay is linked).
 __attribute__((weak)) volatile uint32_t tb376fc_promo_boost_req = 0U;
 extern volatile uint32_t tb376fc_hid2_hall_mask __attribute__((weak_import));
+extern uint32_t tb376fc_hid2_smart_cover_open_holdoff_active(void) __attribute__((weak_import));
+extern uint32_t tb376fc_display_wake_in_progress(void) __attribute__((weak_import));
 // Weak default (=1, powered) overridden by NativeLegacyDisplay 's strong definition when linked.
 __attribute__((weak)) volatile uint32_t tb376fc_display_panel_powered = 1U;
 // Weak defaults (=0) overridden by NativeLegacyDisplay's strong definitions when linked.
@@ -186,6 +188,24 @@ inline bool isSmartCoverClosed() {
 #if !defined(TB376FC_TOUCH_HOST_TEST) && defined(TB376FC_WITH_ORIGINAL_HID_ABI)
     if (&tb376fc_hid2_hall_mask == nullptr) return false;
     return (__atomic_load_n(&tb376fc_hid2_hall_mask, __ATOMIC_ACQUIRE) & 1U) != 0U;
+#else
+    return false;
+#endif
+}
+
+inline bool isDisplayWakeInProgress() {
+#if !defined(TB376FC_TOUCH_HOST_TEST) && defined(TB376FC_WITH_ORIGINAL_HID_ABI)
+    if (&tb376fc_display_wake_in_progress == nullptr) return false;
+    return tb376fc_display_wake_in_progress() != 0U;
+#else
+    return false;
+#endif
+}
+
+inline bool isSmartCoverOpenHoldoffFromSensor() {
+#if !defined(TB376FC_TOUCH_HOST_TEST) && defined(TB376FC_WITH_ORIGINAL_HID_ABI)
+    if (&tb376fc_hid2_smart_cover_open_holdoff_active == nullptr) return false;
+    return tb376fc_hid2_smart_cover_open_holdoff_active() != 0U;
 #else
     return false;
 #endif
@@ -1436,6 +1456,19 @@ class Tb376fcNovatekTouchService : public TB376FC_TOUCH_BASE_CLASS {
     uint32_t tddiWakeRequested_{0U};
     uint32_t tddiDispSleepPending_{0U};
     Tb376fcTddiLpwgState tddiLpwg_;
+    Tb376fcTddiCoverHoldoffState coverOpenHoldoff_{};
+
+    bool isTouchWakeHoldoffActive(bool coverClosed, uint64_t nowMs) {
+        const bool localHoldoff = tb376fcTddiCoverHoldoffTrack(&coverOpenHoldoff_, coverClosed, nowMs);
+#if !defined(TB376FC_TOUCH_HOST_TEST) && defined(TB376FC_WITH_ORIGINAL_HID_ABI)
+        const bool sensorHoldoff = (&tb376fc_hid2_smart_cover_open_holdoff_active != nullptr)
+            ? isSmartCoverOpenHoldoffFromSensor()
+            : localHoldoff;
+#else
+        const bool sensorHoldoff = localHoldoff;
+#endif
+        return sensorHoldoff || isDisplayWakeInProgress();
+    }
 
     static void pollThreadEntry(void *arg, wait_result_t waitResult);
     void pollLoop();
@@ -3401,6 +3434,7 @@ void Tb376fcNovatekTouchService::enterTddiLpwgSleep(const char *reason) {
         const bool tapEn = (tapWake_.mode != TB376FC_TAP_WAKE_OFF);
         const bool covClosed = isSmartCoverClosed();
         const uint64_t nowMs = touchNowMs();
+        (void)tb376fcTddiCoverHoldoffTrack(&coverOpenHoldoff_, covClosed, nowMs);
         const int rc = tb376fcTddiEnterSleep(&tddiLpwg_, &ops, tapEn, covClosed, nowMs);
         __atomic_store_n(&tb376fc_touch_lpwg_state, tddiLpwg_.state, __ATOMIC_RELEASE);
         __atomic_store_n(&tb376fc_touch_lpwg_sleeps, tddiLpwg_.sleepEnterCount, __ATOMIC_RELEASE);
@@ -4168,8 +4202,11 @@ bool Tb376fcNovatekTouchService::pollActiveEventOnce() {
     if (evt.packetType == TB376FC_NT36536_PKT_IDLE) {
         if (!touchIsDisplayLiveAwake() && tapWake_.tapActive != 0U) {
             uint32_t durMs = 0U;
-            if (tb376fcTapWakeStep(&tapWake_, false, isSmartCoverClosed(), 0U,
-                                   tapWake_.downX, tapWake_.downY, touchNowMs(), &durMs)) {
+            const uint64_t nowMs = touchNowMs();
+            const bool covClosed = isSmartCoverClosed();
+            const bool wakeHoldoff = isTouchWakeHoldoffActive(covClosed, nowMs);
+            if (tb376fcTapWakeStepEx(&tapWake_, false, covClosed, wakeHoldoff, 0U,
+                                     tapWake_.downX, tapWake_.downY, nowMs, &durMs)) {
                 const int wrc = tb376fc_spmi_keys_inject_power(40U);
                 const uint32_t wakes = __atomic_add_fetch(&tb376fc_touch_tap_wakes, 1U, __ATOMIC_RELAXED);
                 IOLog("[tb376fc-touch] tap-to-wake mode=%u xy=(%u,%u) dur=%ums wakes=%u rc=%d\n",
@@ -4226,8 +4263,11 @@ bool Tb376fcNovatekTouchService::pollActiveEventOnce() {
                   isSmartCoverClosed() ? 1U : 0U);
         }
         uint32_t durMs = 0U;
-        if (tb376fcTapWakeStep(&tapWake_, false, isSmartCoverClosed(), activeCnt,
-                               fx, fy, touchNowMs(), &durMs)) {
+        const uint64_t tapNowMs = touchNowMs();
+        const bool covClosed = isSmartCoverClosed();
+        const bool wakeHoldoff = isTouchWakeHoldoffActive(covClosed, tapNowMs);
+        if (tb376fcTapWakeStepEx(&tapWake_, false, covClosed, wakeHoldoff, activeCnt,
+                                 fx, fy, tapNowMs, &durMs)) {
             const int wrc = tb376fc_spmi_keys_inject_power(40U);
             const uint32_t wakes = __atomic_add_fetch(&tb376fc_touch_tap_wakes, 1U, __ATOMIC_RELAXED);
             IOLog("[tb376fc-touch] tap-to-wake mode=%u xy=(%u,%u) dur=%ums wakes=%u rc=%d\n",
@@ -7294,11 +7334,14 @@ void Tb376fcNovatekTouchService::pollLoop() {
                 if (tb376fcTddiIsSpiSilenced(&tddiLpwg_)) {
                     Tb376fcTddiHwOps ops = buildTddiHwOps();
                     const uint8_t irqActLvl = (touchIrqPol_ == 0U) ? 0U : 1U;
+                    const uint64_t lpwgNowMs = touchNowMs();
+                    const bool covClosed = isSmartCoverClosed();
+                    const bool wakeHoldoff = isTouchWakeHoldoffActive(covClosed, lpwgNowMs);
                     bool woke = false;
                     uint8_t gid = 0U;
-                    (void)tb376fcTddiStepAsleep(
-                        &tddiLpwg_, &ops, isSmartCoverClosed(), nowDcsAsleep || nowDsiUlps,
-                        irqActLvl, touchNowMs(), &woke, &gid);
+                    (void)tb376fcTddiStepAsleepEx(
+                        &tddiLpwg_, &ops, covClosed, wakeHoldoff, nowDcsAsleep || nowDsiUlps,
+                        irqActLvl, lpwgNowMs, &woke, &gid);
                     __atomic_store_n(&tb376fc_touch_lpwg_spi_silenced,
                                      tddiLpwg_.spiSilencedTicks, __ATOMIC_RELEASE);
                     __atomic_store_n(&tb376fc_touch_lpwg_gpio176_irqs,
@@ -7365,8 +7408,9 @@ void Tb376fcNovatekTouchService::pollLoop() {
 
             const uint64_t nowMs = touchNowMs();
             const bool covClosed = isSmartCoverClosed();
+            const bool wakeHoldoff = isTouchWakeHoldoffActive(covClosed, nowMs);
             tb376fcTapWakeSyncPower(&tapWake_, false, nowMs);
-            if (tapWake_.mode != TB376FC_TAP_WAKE_OFF && !covClosed &&
+            if (tapWake_.mode != TB376FC_TAP_WAKE_OFF && !covClosed && !wakeHoldoff &&
                 nowMs >= tapWake_.panelOffSinceMs + TB376FC_TAP_WAKE_POST_SLEEP_GUARD_MS) {
                 /* NT36536 GPIO 176 is a sub-ms falling-edge pulse (0x2008), NOT a latched level:
                  * poll SPI directly at 16ms idle / 4ms during active tap (identical to screen-ON pollPeriodUs).

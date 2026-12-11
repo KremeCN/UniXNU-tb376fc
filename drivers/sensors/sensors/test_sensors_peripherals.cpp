@@ -197,7 +197,7 @@ void testHallDebounceAndRoSampling() {
     Tb376fcHid2HallState st{};
     CHECK(tb376fc_hid2_hall_init(&st, nullptr, sample.rawMask, 1000ULL) == TB376FC_HID2_OK);
 
-    // Close cover (active-low -> 0) at t=1010ms, bounce open (-> 1) at t=1020ms (<25ms debounce) -> glitch rejected!
+    // Close cover (active-low -> 0) at t=1010ms, bounce open (-> 1) at t=1060ms (50ms < 80ms close debounce) -> glitch rejected!
     hw.setGpioLevel(TB376FC_HID2_GPIO_FOLIO_HALL, 0U);
     CHECK(tb376fc_hid2_hall_sample_ro(&ops, nullptr, &sample) == TB376FC_HID2_OK);
     int changed = 0;
@@ -207,16 +207,18 @@ void testHallDebounceAndRoSampling() {
 
     hw.setGpioLevel(TB376FC_HID2_GPIO_FOLIO_HALL, 1U);
     CHECK(tb376fc_hid2_hall_sample_ro(&ops, nullptr, &sample) == TB376FC_HID2_OK);
-    CHECK(tb376fc_hid2_hall_step(&st, sample.rawMask, 1020ULL, &changed, &stable) == TB376FC_HID2_OK);
+    CHECK(tb376fc_hid2_hall_step(&st, sample.rawMask, 1060ULL, &changed, &stable) == TB376FC_HID2_OK);
     CHECK(changed == 0 && stable == 0U && st.glitchRejectedCount == 1U);
 
-    // Sustained cover close (active-low -> 0) + Pen1 magnetic dock (>=25ms) -> transitions cleanly
+    // Sustained cover close (active-low -> 0) + Pen1 magnetic dock: still pending at +79ms, commits at +80ms!
     hw.setGpioLevel(TB376FC_HID2_GPIO_FOLIO_HALL, 0U);
     hw.setGpioLevel(TB376FC_HID2_GPIO_PEN1_HALL, 0U); // active-low magnet present
     CHECK(tb376fc_hid2_hall_sample_ro(&ops, nullptr, &sample) == TB376FC_HID2_OK);
     CHECK(tb376fc_hid2_hall_step(&st, sample.rawMask, 1100ULL, &changed, &stable) == TB376FC_HID2_OK);
     CHECK(changed == 0);
-    CHECK(tb376fc_hid2_hall_step(&st, sample.rawMask, 1126ULL, &changed, &stable) == TB376FC_HID2_OK);
+    CHECK(tb376fc_hid2_hall_step(&st, sample.rawMask, 1179ULL, &changed, &stable) == TB376FC_HID2_OK);
+    CHECK(changed == 0);
+    CHECK(tb376fc_hid2_hall_step(&st, sample.rawMask, 1180ULL, &changed, &stable) == TB376FC_HID2_OK);
     CHECK(changed == 1);
     const uint8_t expMask = TB376FC_HID2_HALL_BIT_COVER_CLOSED |
                             TB376FC_HID2_HALL_BIT_FLAP1_CLOSED |
@@ -224,9 +226,19 @@ void testHallDebounceAndRoSampling() {
                             TB376FC_HID2_HALL_BIT_PEN1_DOCKED;
     CHECK(stable == expMask);
 
+    // Cover open uses 60 ms open debounce: 45 ms chatter rejected, 60 ms sustained open commits!
+    hw.setGpioLevel(TB376FC_HID2_GPIO_FOLIO_HALL, 1U);
+    CHECK(tb376fc_hid2_hall_sample_ro(&ops, nullptr, &sample) == TB376FC_HID2_OK);
+    CHECK(tb376fc_hid2_hall_step(&st, sample.rawMask, 1300ULL, &changed, &stable) == TB376FC_HID2_OK);
+    CHECK(changed == 0);
+    CHECK(tb376fc_hid2_hall_step(&st, sample.rawMask, 1359ULL, &changed, &stable) == TB376FC_HID2_OK);
+    CHECK(changed == 0);
+    CHECK(tb376fc_hid2_hall_step(&st, sample.rawMask, 1360ULL, &changed, &stable) == TB376FC_HID2_OK);
+    CHECK(changed == 1 && stable == TB376FC_HID2_HALL_BIT_PEN1_DOCKED);
+
     // Single-HES 0xFF09/0x01 HID report carries ONLY bit 0 (1=closed, 0=open)
     uint8_t rep[TB376FC_HID2_HALL_REPORT_BYTES];
-    CHECK(tb376fc_hid2_hall_build_report(stable, rep) == TB376FC_HID2_OK);
+    CHECK(tb376fc_hid2_hall_build_report(expMask, rep) == TB376FC_HID2_OK);
     CHECK(rep[0] == TB376FC_HID2_HALL_REPORT_ID && rep[1] == 1U);
     CHECK(tb376fc_hid2_hall_build_report(TB376FC_HID2_HALL_BIT_PEN1_DOCKED, rep) == TB376FC_HID2_OK);
     CHECK(rep[0] == TB376FC_HID2_HALL_REPORT_ID && rep[1] == 0U);
@@ -632,146 +644,150 @@ void testLidWakeReplayAndWakeHint() {
 }
 
 void testCoverOpenWakeReliability() {
-    // 1. RC1: Native-first cover OPEN (panelOn==0, dispSleep==0):
-    //    No immediate Power inject; arms 450 ms guarded fallback ONLY if panel remains OFF.
+    // 1. Native-first cover OPEN (panelOn==0, dispSleep==0):
+    //    No immediate Power inject; arms 850 ms guarded fallback ONLY if panel remains OFF.
     {
         Tb376fcHid2OpenWakeState ow{};
         uint32_t needFast = 0U;
         tb376fc_hid2_open_wake_on_open(&ow, 0U, 0U, 10000ULL);
         CHECK(ow.fallbackArmed == 1U);
-        CHECK(ow.fallbackAtMs == 10450ULL);
+        CHECK(ow.fallbackAtMs == 10850ULL);
         CHECK(ow.retryRemaining == 0U);
         CHECK(ow.sawPanelOff == 1U);
 
-        // Subtest 1A: SpringBoard wakes natively at +180 ms -> fast-poll stays armed while panel==0,
+        // Subtest 1A: Native wake succeeds at +180 ms -> fast-poll stays armed while panel==0,
         //             then fallback cancels cleanly on panel==1 with 0 Power inject!
-        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 0U, 0U, 0ULL, 10100ULL, &needFast)
+        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 0U, 0U, 0U, 0ULL, 10100ULL, &needFast)
               == TB376FC_HID2_OPEN_WAKE_ACT_NONE);
         CHECK(needFast == 1U);
-        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 1U, 0U, 0ULL, 10180ULL, &needFast)
+        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 1U, 0U, 0U, 0ULL, 10180ULL, &needFast)
               == TB376FC_HID2_OPEN_WAKE_ACT_NONE);
         CHECK(ow.fallbackArmed == 0U && ow.retryRemaining == 0U);
-        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 0U, 0U, 0ULL, 10450ULL, &needFast)
+        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 0U, 0U, 0U, 0ULL, 10850ULL, &needFast)
               == TB376FC_HID2_OPEN_WAKE_ACT_NONE);
-        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 0U, 0U, 0ULL, 10600ULL, &needFast)
+        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 0U, 0U, 0U, 0ULL, 11000ULL, &needFast)
               == TB376FC_HID2_OPEN_WAKE_ACT_NONE);
     }
     {
-        // Subtest 1B: Native wake missed -> requests fast poll continuously across [0..449 ms],
-        //             fires EXACTLY ONE fallback Power inject at +450 ms, then disarms!
+        // Subtest 1B: Native wake missed -> requests fast poll continuously across [0..849 ms],
+        //             fires EXACTLY ONE fallback Power inject at +850 ms, then disarms on commit(0)!
         Tb376fcHid2OpenWakeState ow{};
         uint32_t needFast = 0U;
         tb376fc_hid2_open_wake_on_open(&ow, 0U, 0U, 20000ULL);
-        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 0U, 0U, 0ULL, 20200ULL, &needFast)
+        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 0U, 0U, 0U, 0ULL, 20200ULL, &needFast)
               == TB376FC_HID2_OPEN_WAKE_ACT_NONE);
         CHECK(needFast == 1U);
-        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 0U, 0U, 0ULL, 20400ULL, &needFast)
+        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 0U, 0U, 0U, 0ULL, 20600ULL, &needFast)
               == TB376FC_HID2_OPEN_WAKE_ACT_NONE);
         CHECK(needFast == 1U);
-        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 0U, 0U, 0ULL, 20449ULL, &needFast)
+        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 0U, 0U, 0U, 0ULL, 20849ULL, &needFast)
               == TB376FC_HID2_OPEN_WAKE_ACT_NONE);
         CHECK(needFast == 1U);
         // Live GPIO showing closed (close debounce in progress) pauses fallback!
-        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 1U, 0U, 0U, 0ULL, 20450ULL, &needFast)
+        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 1U, 0U, 0U, 0U, 0ULL, 20850ULL, &needFast)
               == TB376FC_HID2_OPEN_WAKE_ACT_NONE);
         CHECK(ow.fallbackArmed == 1U);
-        // Live GPIO still OPEN at +450 ms -> fires strictly ONE fallback Power inject!
-        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 0U, 0U, 0ULL, 20450ULL, &needFast)
+        // Live GPIO still OPEN at +850 ms -> fires strictly ONE fallback Power inject, then commits!
+        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 0U, 0U, 0U, 0ULL, 20850ULL, &needFast)
               == TB376FC_HID2_OPEN_WAKE_ACT_INJECT_POWER);
-        CHECK(ow.fallbackArmed == 0U && ow.retryRemaining == 0U);
+        CHECK(ow.fallbackArmed == 1U && ow.injectPendingCommit == 1U);
+        tb376fc_hid2_open_wake_commit_inject(&ow, 0, 20850ULL, &needFast);
+        CHECK(ow.fallbackArmed == 0U && ow.retryRemaining == 0U && needFast == 0U);
         // Subsequent polls never re-fire
-        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 0U, 0U, 20450ULL, 20500ULL, &needFast)
+        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 0U, 0U, 0U, 20850ULL, 20900ULL, &needFast)
               == TB376FC_HID2_OPEN_WAKE_ACT_NONE);
     }
     {
-        // Subtest 1C: Cover closes before 450 ms -> cancels fallback immediately!
+        // Subtest 1C: Cover closes before 850 ms -> cancels fallback immediately!
         Tb376fcHid2OpenWakeState ow{};
         uint32_t needFast = 0U;
         tb376fc_hid2_open_wake_on_open(&ow, 0U, 0U, 30000ULL);
-        CHECK(tb376fc_hid2_open_wake_poll(&ow, 1U, 1U, 0U, 0U, 0ULL, 30200ULL, &needFast)
+        CHECK(tb376fc_hid2_open_wake_poll(&ow, 1U, 1U, 0U, 0U, 0U, 0ULL, 30200ULL, &needFast)
               == TB376FC_HID2_OPEN_WAKE_ACT_NONE);
         CHECK(ow.fallbackArmed == 0U && ow.retryRemaining == 0U);
-        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 0U, 0U, 0ULL, 30500ULL, &needFast)
+        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 0U, 0U, 0U, 0ULL, 30900ULL, &needFast)
               == TB376FC_HID2_OPEN_WAKE_ACT_NONE);
     }
 
-    // 2. RC3 + RC6: Reopen during 500-1200 ms SpringBoard lock-lag / display sleep teardown recovers!
+    // 2. Reopen during 500-1200 ms lock-lag / display sleep teardown recovers via 1->0 HID resync!
     {
         Tb376fcHid2OpenWakeState ow{};
         uint32_t needFast = 0U;
         const uint64_t closePowerMs = 40000ULL;
-        // Cover reopens at +300 ms while SpringBoard still has panelOn == 1
+        // Cover reopens at +300 ms while panelOn is still 1
         tb376fc_hid2_open_wake_on_open(&ow, 1U, 0U, 40300ULL);
         CHECK(ow.fallbackArmed == 0U && ow.retryRemaining == 1U && ow.sawPanelOff == 0U);
         CHECK(ow.retryDeadlineMs == 41800ULL);
 
         // At +600 ms: panelOn still 1 (lock-lag in flight) -> MUST keep retryRemaining==1!
-        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 1U, 0U, closePowerMs, 40600ULL, &needFast)
+        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 1U, 0U, 0U, closePowerMs, 40600ULL, &needFast)
               == TB376FC_HID2_OPEN_WAKE_ACT_NONE);
         CHECK(ow.retryRemaining == 1U);
 
-        // At +950 ms: display enters ULPS sleep teardown (RC6: panelOn==1, dcsAsleep==1, s2idle==3 -> dispSleep==1)
+        // At +950 ms: display enters ULPS sleep teardown (panelOn==1, dcsAsleep==1, s2idle==3 -> dispSleep==1)
         const uint32_t dispSleep = tb376fc_hid2_is_disp_sleep_in_progress(1U, 1U, 3U);
         CHECK(dispSleep == 1U);
         CHECK(tb376fc_hid2_is_disp_sleep_in_progress(1U, 0U, 3U) == 1U);
         CHECK(tb376fc_hid2_is_disp_sleep_in_progress(1U, 0U, 0U) == 0U);
         CHECK(tb376fc_hid2_is_disp_sleep_in_progress(0U, 1U, 3U) == 0U);
-        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 1U, dispSleep, closePowerMs, 40950ULL, &needFast)
+        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 1U, dispSleep, 0U, closePowerMs, 40950ULL, &needFast)
               == TB376FC_HID2_OPEN_WAKE_ACT_NONE);
         CHECK(ow.retryRemaining == 1U && ow.fallbackArmed == 0U);
 
         // At +1150 ms: sleep teardown completes -> panelOn==0, dispSleep==0 (within 1500ms deadline, cooldown OK!)
-        // -> Bounded 1-shot retry re-emits 0xFF09/0x01=0 and arms 450 ms fallback!
-        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 0U, 0U, closePowerMs, 41150ULL, &needFast)
-              == TB376FC_HID2_OPEN_WAKE_ACT_REEMIT_OPEN_HID);
-        CHECK(ow.retryRemaining == 0U && ow.fallbackArmed == 1U && ow.fallbackAtMs == 41600ULL);
+        // -> Bounded 1-shot resync emits 1->0 HID edge and arms 850 ms fallback!
+        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 0U, 0U, 0U, closePowerMs, 41150ULL, &needFast)
+              == TB376FC_HID2_OPEN_WAKE_ACT_RESYNC_OPEN_HID);
+        CHECK(ow.retryRemaining == 0U && ow.fallbackArmed == 1U && ow.fallbackAtMs == 42000ULL);
 
-        // If SpringBoard ignores duplicate open HID, guarded fallback fires ONE Power press at 41600 ms!
-        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 0U, 0U, closePowerMs, 41550ULL, &needFast)
+        // If native wake still misses, guarded fallback fires ONE Power press at 42000 ms!
+        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 0U, 0U, 0U, closePowerMs, 41950ULL, &needFast)
               == TB376FC_HID2_OPEN_WAKE_ACT_NONE);
         CHECK(needFast == 1U);
-        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 0U, 0U, closePowerMs, 41600ULL, &needFast)
+        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 0U, 0U, 0U, closePowerMs, 42000ULL, &needFast)
               == TB376FC_HID2_OPEN_WAKE_ACT_INJECT_POWER);
+        tb376fc_hid2_open_wake_commit_inject(&ow, 0, 42000ULL, &needFast);
         CHECK(ow.fallbackArmed == 0U && ow.retryRemaining == 0U);
     }
     {
-        // RC3 Subtest: Reopen near end of 1500 ms window (+1400 ms) still gets full 450 ms fallback!
+        // Reopen near end of 1500 ms window (+1400 ms) still gets full 850 ms fallback!
         Tb376fcHid2OpenWakeState ow{};
         uint32_t needFast = 0U;
         tb376fc_hid2_open_wake_on_open(&ow, 1U, 0U, 50000ULL);
-        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 0U, 0U, 49000ULL, 51400ULL, &needFast)
-              == TB376FC_HID2_OPEN_WAKE_ACT_REEMIT_OPEN_HID);
-        CHECK(ow.fallbackArmed == 1U && ow.fallbackAtMs == 51850ULL);
-        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 0U, 0U, 49000ULL, 51850ULL, &needFast)
+        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 0U, 0U, 0U, 49000ULL, 51400ULL, &needFast)
+              == TB376FC_HID2_OPEN_WAKE_ACT_RESYNC_OPEN_HID);
+        CHECK(ow.fallbackArmed == 1U && ow.fallbackAtMs == 52250ULL);
+        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 0U, 0U, 0U, 49000ULL, 52250ULL, &needFast)
               == TB376FC_HID2_OPEN_WAKE_ACT_INJECT_POWER);
+        tb376fc_hid2_open_wake_commit_inject(&ow, 0, 52250ULL, &needFast);
         CHECK(ow.fallbackArmed == 0U);
     }
     {
-        // RC3 Subtest: Cooldown hold-off — close at 60000, reopen at 60100, panel OFF at 60350 (<60500)
-        // waits with needFast=1 until 60500, then fires REEMIT_OPEN_HID!
+        // Cooldown hold-off: close at 60000, reopen at 60100, panel OFF at 60350 (<60500)
+        // waits with needFast=1 until 60500, then fires RESYNC_OPEN_HID!
         Tb376fcHid2OpenWakeState ow{};
         uint32_t needFast = 0U;
         tb376fc_hid2_open_wake_on_open(&ow, 1U, 0U, 60100ULL);
-        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 0U, 0U, 60000ULL, 60350ULL, &needFast)
+        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 0U, 0U, 0U, 60000ULL, 60350ULL, &needFast)
               == TB376FC_HID2_OPEN_WAKE_ACT_NONE);
         CHECK(needFast == 1U && ow.retryRemaining == 1U);
-        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 0U, 0U, 60000ULL, 60500ULL, &needFast)
-              == TB376FC_HID2_OPEN_WAKE_ACT_REEMIT_OPEN_HID);
+        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 0U, 0U, 0U, 60000ULL, 60500ULL, &needFast)
+              == TB376FC_HID2_OPEN_WAKE_ACT_RESYNC_OPEN_HID);
         CHECK(ow.retryRemaining == 0U && ow.fallbackArmed == 1U);
     }
     {
-        // RC3 Boundedness: Manual Power-button sleep 5 seconds after cover open MUST NOT auto-wake!
+        // Boundedness: manual Power-button sleep 5 seconds after cover open MUST NOT auto-wake!
         Tb376fcHid2OpenWakeState ow{};
         uint32_t needFast = 0U;
         tb376fc_hid2_open_wake_on_open(&ow, 1U, 0U, 70000ULL);
-        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 1U, 0U, 0ULL, 71501ULL, &needFast)
+        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 1U, 0U, 0U, 0ULL, 71501ULL, &needFast)
               == TB376FC_HID2_OPEN_WAKE_ACT_NONE);
         CHECK(ow.retryRemaining == 0U && ow.fallbackArmed == 0U);
-        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 0U, 0U, 0ULL, 75000ULL, &needFast)
+        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 0U, 0U, 0U, 0ULL, 75000ULL, &needFast)
               == TB376FC_HID2_OPEN_WAKE_ACT_NONE);
     }
 
-    // 3. RC4: Boot-state init arms folioArmed + gpio135SeenOpen + hallPowerArmed when booting OPEN,
+    // 3. Boot-state init arms folioArmed + gpio135SeenOpen + hallPowerArmed when booting OPEN,
     //    and preserves rail-safety guard (all 0) when booting CLOSED / unpowered.
     {
         uint8_t folioArmed = 9U, seenOpen = 9U, powerArmed = 9U;
@@ -788,7 +804,7 @@ void testCoverOpenWakeReliability() {
         CHECK(folioArmed == 0U && seenOpen == 0U && powerArmed == 0U);
     }
 
-    // 4. RC5: Single standby Hall poll owner when tb376fc_s2idle_current_state >= 2
+    // 4. Single standby Hall poll owner when tb376fc_s2idle_current_state >= 2
     CHECK(tb376fc_hid2_should_hid2_poll_standby_hall(0U, 1U, 1U, 0U) == 1);
     CHECK(tb376fc_hid2_should_hid2_poll_standby_hall(0U, 1U, 1U, 1U) == 1);
     CHECK(tb376fc_hid2_should_hid2_poll_standby_hall(0U, 1U, 1U, 2U) == 0);
@@ -799,8 +815,8 @@ void testCoverOpenWakeReliability() {
 }
 
 void testCoverOpenWakeEdgeCases() {
-    // Timeline 1 (Bug 1 + Bug 4): SpmiKeys standby poll keeps fast-poll active immediately after
-    // lid-open CHANGED (hrc==2) and across the entire [0..449 ms] fallbackArmed window & REEMIT_OPEN_HID!
+    // Timeline 1: SpmiKeys standby poll keeps fast-poll active immediately after
+    // lid-open CHANGED (hrc==2) and across the entire [0..849 ms] fallbackArmed window & RESYNC_OPEN_HID!
     {
         Tb376fcHid2OpenWakeState ow{};
         uint32_t needFast = 0U;
@@ -809,58 +825,57 @@ void testCoverOpenWakeEdgeCases() {
 
         tb376fc_hid2_open_wake_on_open(&ow, 0U, 0U, 100000ULL);
         CHECK(tb376fc_hid2_open_wake_is_active(&ow) == 1U);
-        // Simulate SpmiKeys hrc == CHANGED (2) -> lastHallPending = (hrc != 0) MUST stay 1U
         const int hrcChanged = TB376FC_HID2_STANDBY_HALL_CHANGED;
         CHECK((hrcChanged != 0) == true);
 
-        // Every poll in [0..449 ms] MUST return needFast == 1U (so standby poll returns PENDING=1)
-        const uint64_t earlyTicks[] = { 100010ULL, 100100ULL, 100200ULL, 100349ULL, 100449ULL };
+        // Every poll in [0..849 ms] MUST return needFast == 1U (so standby poll returns PENDING=1)
+        const uint64_t earlyTicks[] = { 100010ULL, 100200ULL, 100450ULL, 100700ULL, 100849ULL };
         for (uint64_t t : earlyTicks) {
             needFast = 0U;
-            CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 0U, 0U, 0ULL, t, &needFast)
+            CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 0U, 0U, 0U, 0ULL, t, &needFast)
                   == TB376FC_HID2_OPEN_WAKE_ACT_NONE);
             CHECK(needFast == 1U);
             CHECK(tb376fc_hid2_open_wake_is_active(&ow) == 1U);
         }
-        // At +450 ms -> fires INJECT_POWER once and disarms
-        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 0U, 0U, 0ULL, 100450ULL, &needFast)
+        // At +850 ms -> fires INJECT_POWER once and disarms cleanly on commit(0)
+        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 0U, 0U, 0U, 0ULL, 100850ULL, &needFast)
               == TB376FC_HID2_OPEN_WAKE_ACT_INJECT_POWER);
+        tb376fc_hid2_open_wake_commit_inject(&ow, 0, 100850ULL, &needFast);
         CHECK(tb376fc_hid2_open_wake_is_active(&ow) == 0U);
     }
 
-    // Timeline 2 (Bug 2): Delayed S2Idle tick arriving AFTER retryDeadlineMs (> 1500 ms after open,
-    // and > 700 ms after REEMIT_OPEN_HID) MUST STILL fire INJECT_POWER while cover is open & panel off!
+    // Timeline 2: Delayed S2Idle tick arriving AFTER retryDeadlineMs (> 1500 ms after open)
+    // MUST STILL fire INJECT_POWER while cover is open & panel off!
     {
-        // 2A: Direct S2Idle cover-open at 200000 (fallbackAt=200450, retryDeadline=201500),
-        //     first tick delayed until 202500 (> retryDeadline!) -> MUST fire INJECT_POWER, NOT cancel!
         Tb376fcHid2OpenWakeState ow{};
         uint32_t needFast = 0U;
         tb376fc_hid2_open_wake_on_open(&ow, 0U, 0U, 200000ULL);
-        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 0U, 0U, 0ULL, 202500ULL, &needFast)
+        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 0U, 0U, 0U, 0ULL, 202500ULL, &needFast)
               == TB376FC_HID2_OPEN_WAKE_ACT_INJECT_POWER);
+        tb376fc_hid2_open_wake_commit_inject(&ow, 0, 202500ULL, &needFast);
         CHECK(tb376fc_hid2_open_wake_is_active(&ow) == 0U);
-        // Never double-fires afterwards
-        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 0U, 0U, 202500ULL, 203000ULL, &needFast)
+        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 0U, 0U, 0U, 202500ULL, 203000ULL, &needFast)
               == TB376FC_HID2_OPEN_WAKE_ACT_NONE);
 
-        // 2B: Quick close->reopen -> REEMIT_OPEN_HID at 210500 sets needFast=1 & fallbackAt=210950,
-        //     retryDeadline=211200; delayed tick at 212000 (> 211200!) MUST STILL fire INJECT_POWER!
+        // Quick close->reopen -> RESYNC_OPEN_HID at 210500 sets needFast=1 & fallbackAt=211350;
+        // delayed tick at 212500 MUST STILL fire INJECT_POWER!
         tb376fc_hid2_open_wake_on_open(&ow, 1U, 0U, 210000ULL);
         needFast = 0U;
-        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 1U, 0U, 209000ULL, 210200ULL, &needFast)
+        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 1U, 0U, 0U, 209000ULL, 210200ULL, &needFast)
               == TB376FC_HID2_OPEN_WAKE_ACT_NONE);
         CHECK(needFast == 1U);
         needFast = 0U;
-        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 0U, 0U, 209000ULL, 210500ULL, &needFast)
-              == TB376FC_HID2_OPEN_WAKE_ACT_REEMIT_OPEN_HID);
+        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 0U, 0U, 0U, 209000ULL, 210500ULL, &needFast)
+              == TB376FC_HID2_OPEN_WAKE_ACT_RESYNC_OPEN_HID);
         CHECK(needFast == 1U);
-        CHECK(ow.fallbackArmed == 1U && ow.fallbackAtMs == 210950ULL);
-        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 0U, 0U, 209000ULL, 212000ULL, &needFast)
+        CHECK(ow.fallbackArmed == 1U && ow.fallbackAtMs == 211350ULL);
+        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 0U, 0U, 0U, 209000ULL, 212500ULL, &needFast)
               == TB376FC_HID2_OPEN_WAKE_ACT_INJECT_POWER);
+        tb376fc_hid2_open_wake_commit_inject(&ow, 0, 212500ULL, &needFast);
         CHECK(tb376fc_hid2_open_wake_is_active(&ow) == 0U);
     }
 
-    // Timeline 3 (Bug 3): hid2PollThreadMain sleep cap — NEVER sleep 15000 ms while openWake is active,
+    // Timeline 3: hid2PollThreadMain sleep cap — NEVER sleep 15000 ms while openWake is active,
     // and immediately return to 15000 ms once disarmed (0 standby power regression)!
     {
         CHECK(tb376fc_hid2_poll_sleep_ms_open_wake(0U, 1U, 20U, 1U, 1U, 1U, 0U, 1U)
@@ -875,35 +890,290 @@ void testCoverOpenWakeEdgeCases() {
               == TB376FC_HID2_AWAKE_POLL_QSH_LIVE_MS);
     }
 
-    // Timeline 4 (Negative cover-reclose disarm): Reclosing cover while fallbackArmed OR retryRemaining
-    // is active MUST disarm immediately (needFast==0) and NEVER fire INJECT_POWER even past +2000 ms!
+    // Timeline 4: Negative cover-reclose disarm — reclosing cover while fallbackArmed OR retryRemaining
+    // is active MUST disarm immediately (needFast==0) and NEVER fire INJECT_POWER!
     {
         Tb376fcHid2OpenWakeState ow{};
         uint32_t needFast = 9U;
-        // 4A: Armed fallbackArmed=1 -> reclose before +450 ms
         tb376fc_hid2_open_wake_on_open(&ow, 0U, 0U, 300000ULL);
-        CHECK(tb376fc_hid2_open_wake_poll(&ow, 1U, 1U, 0U, 0U, 0ULL, 300250ULL, &needFast)
+        CHECK(tb376fc_hid2_open_wake_poll(&ow, 1U, 1U, 0U, 0U, 0U, 0ULL, 300250ULL, &needFast)
               == TB376FC_HID2_OPEN_WAKE_ACT_NONE);
         CHECK(needFast == 0U && tb376fc_hid2_open_wake_is_active(&ow) == 0U);
-        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 0U, 0U, 0ULL, 302500ULL, &needFast)
+        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 0U, 0U, 0U, 0ULL, 302500ULL, &needFast)
               == TB376FC_HID2_OPEN_WAKE_ACT_NONE);
 
-        // 4B: Armed retryRemaining=1 -> reclose during display-sleep teardown
         tb376fc_hid2_open_wake_on_open(&ow, 1U, 1U, 310000ULL);
         CHECK(tb376fc_hid2_open_wake_is_active(&ow) == 1U);
-        CHECK(tb376fc_hid2_open_wake_poll(&ow, 1U, 1U, 1U, 1U, 0ULL, 310200ULL, &needFast)
+        CHECK(tb376fc_hid2_open_wake_poll(&ow, 1U, 1U, 1U, 1U, 0U, 0ULL, 310200ULL, &needFast)
               == TB376FC_HID2_OPEN_WAKE_ACT_NONE);
         CHECK(needFast == 0U && tb376fc_hid2_open_wake_is_active(&ow) == 0U);
-        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 0U, 0U, 0ULL, 311000ULL, &needFast)
+        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 0U, 0U, 0U, 0ULL, 311500ULL, &needFast)
               == TB376FC_HID2_OPEN_WAKE_ACT_NONE);
 
-        // 4C: Delayed tick when liveGpioClosedPause==1 MUST NOT fire INJECT_POWER!
         tb376fc_hid2_open_wake_on_open(&ow, 0U, 0U, 320000ULL);
-        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 1U, 0U, 0U, 0ULL, 322500ULL, &needFast)
+        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 1U, 0U, 0U, 0U, 0ULL, 322500ULL, &needFast)
               == TB376FC_HID2_OPEN_WAKE_ACT_NONE);
-        CHECK(tb376fc_hid2_open_wake_poll(&ow, 1U, 1U, 0U, 0U, 0ULL, 322560ULL, &needFast)
+        CHECK(tb376fc_hid2_open_wake_poll(&ow, 1U, 1U, 0U, 0U, 0U, 0ULL, 322580ULL, &needFast)
               == TB376FC_HID2_OPEN_WAKE_ACT_NONE);
         CHECK(tb376fc_hid2_open_wake_is_active(&ow) == 0U);
+    }
+}
+
+void testSmartCoverWakeInterlocksAndReconcile() {
+    // 1. In-flight display wake interlock (850 ms window + holdoff + 1200 ms safety cap + TOCTOU defer)
+    {
+        Tb376fcHid2OpenWakeState ow{};
+        uint32_t needFast = 0U;
+        tb376fc_hid2_open_wake_on_open(&ow, 0U, 0U, 10000ULL);
+        CHECK(ow.fallbackAtMs == 10850ULL);
+
+        // Display ULPS wake starts at +700 ms (panelOn still 0 while DCS 0x11/0x29 run).
+        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 0U, 0U, 1U, 0ULL, 10700ULL, &needFast)
+              == TB376FC_HID2_OPEN_WAKE_ACT_NONE);
+        CHECK(needFast == 1U && ow.wakeHoldActive == 1U && ow.wakeHoldSinceMs == 10700ULL);
+
+        // Crossing 850 ms while display wake is in flight MUST NOT inject Power (prevents double-toggle)!
+        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 0U, 0U, 1U, 0ULL, 10850ULL, &needFast)
+              == TB376FC_HID2_OPEN_WAKE_ACT_NONE);
+        CHECK(needFast == 1U && ow.fallbackArmed == 1U);
+        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 0U, 0U, 1U, 0ULL, 11000ULL, &needFast)
+              == TB376FC_HID2_OPEN_WAKE_ACT_NONE);
+        CHECK(needFast == 1U && ow.fallbackArmed == 1U);
+
+        // Panel finishes waking -> panelOn becomes 1 -> disarms cleanly with 0 fallback inject!
+        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 1U, 0U, 0U, 0ULL, 11050ULL, &needFast)
+              == TB376FC_HID2_OPEN_WAKE_ACT_NONE);
+        CHECK(tb376fc_hid2_open_wake_is_active(&ow) == 0U && needFast == 0U);
+    }
+    {
+        // Bounded 1200 ms safety cap if dispWakeInProgress ever stalls without setting panelOn=1
+        Tb376fcHid2OpenWakeState ow{};
+        uint32_t needFast = 0U;
+        tb376fc_hid2_open_wake_on_open(&ow, 0U, 0U, 20000ULL);
+        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 0U, 0U, 1U, 0ULL, 20800ULL, &needFast)
+              == TB376FC_HID2_OPEN_WAKE_ACT_NONE);
+        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 0U, 0U, 1U, 0ULL, 21999ULL, &needFast)
+              == TB376FC_HID2_OPEN_WAKE_ACT_NONE);
+        CHECK(needFast == 1U);
+        // At 20800 + 1200 = 22000 ms, safety cap expires and permits fallback wake
+        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 0U, 0U, 1U, 0ULL, 22000ULL, &needFast)
+              == TB376FC_HID2_OPEN_WAKE_ACT_INJECT_POWER);
+        tb376fc_hid2_open_wake_commit_inject(&ow, 0, 22000ULL, &needFast);
+        CHECK(tb376fc_hid2_open_wake_is_active(&ow) == 0U);
+    }
+    {
+        // Transient wake flag clears without powering panel -> hold resets, fallback still fires at +850 ms
+        Tb376fcHid2OpenWakeState ow{};
+        uint32_t needFast = 0U;
+        tb376fc_hid2_open_wake_on_open(&ow, 0U, 0U, 30000ULL);
+        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 0U, 0U, 1U, 0ULL, 30200ULL, &needFast)
+              == TB376FC_HID2_OPEN_WAKE_ACT_NONE);
+        CHECK(ow.wakeHoldActive == 1U);
+        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 0U, 0U, 0U, 0ULL, 30400ULL, &needFast)
+              == TB376FC_HID2_OPEN_WAKE_ACT_NONE);
+        CHECK(ow.wakeHoldActive == 0U);
+        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 0U, 0U, 0U, 0ULL, 30850ULL, &needFast)
+              == TB376FC_HID2_OPEN_WAKE_ACT_INJECT_POWER);
+        // TOCTOU race: display wake starts right before inject_power -> defer_inject holds off cleanly!
+        tb376fc_hid2_open_wake_defer_inject(&ow, 1U, 30851ULL, &needFast);
+        CHECK(ow.fallbackArmed == 1U && ow.injectPendingCommit == 0U && ow.wakeHoldActive == 1U && needFast == 1U);
+        // Next poll sees panelOn=1 -> disarms cleanly!
+        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 1U, 0U, 0U, 0ULL, 31020ULL, &needFast)
+              == TB376FC_HID2_OPEN_WAKE_ACT_NONE);
+        CHECK(tb376fc_hid2_open_wake_is_active(&ow) == 0U);
+    }
+
+    // 2. SpmiKeys -11 cooldown retry (+250 ms, up to 3 retries = 750 ms > 600 ms key cooldown) + 600 ms touch holdoff
+    {
+        Tb376fcHid2OpenWakeState ow{};
+        uint32_t needFast = 0U;
+        tb376fc_hid2_open_wake_on_open(&ow, 0U, 0U, 40000ULL);
+        CHECK(ow.cooldownRetriesLeft == 3U);
+
+        // Worst-case dt=0ms: competing key inject occurred at t=40850ms (600 ms cooldown until 41450ms).
+        // Initial fallback at +850 ms (40850 ms)
+        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 0U, 0U, 0U, 0ULL, 40850ULL, &needFast)
+              == TB376FC_HID2_OPEN_WAKE_ACT_INJECT_POWER);
+        // Re-entering poll while commit is pending must NOT double-fire
+        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 0U, 0U, 0U, 0ULL, 40855ULL, &needFast)
+              == TB376FC_HID2_OPEN_WAKE_ACT_NONE);
+        CHECK(needFast == 1U);
+
+        // Attempt 0 (dt=0ms < 600ms) -> -11 -> schedules retry #1 at +250 ms (41100 ms)
+        tb376fc_hid2_open_wake_commit_inject(&ow, TB376FC_HID2_ERR_POWER_COOLDOWN, 40850ULL, &needFast);
+        CHECK(ow.fallbackArmed == 1U && ow.injectPendingCommit == 0U);
+        CHECK(ow.cooldownRetriesLeft == 2U && ow.fallbackAtMs == 41100ULL && needFast == 1U);
+
+        // Before 41100 ms -> stays pending
+        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 0U, 0U, 0U, 0ULL, 41099ULL, &needFast)
+              == TB376FC_HID2_OPEN_WAKE_ACT_NONE);
+        CHECK(needFast == 1U);
+
+        // Retry #1 at 41100 ms (dt=250ms < 600ms) -> -11 -> schedules retry #2 at +250 ms (41350 ms)
+        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 0U, 0U, 0U, 0ULL, 41100ULL, &needFast)
+              == TB376FC_HID2_OPEN_WAKE_ACT_INJECT_POWER);
+        tb376fc_hid2_open_wake_commit_inject(&ow, TB376FC_HID2_ERR_POWER_COOLDOWN, 41100ULL, &needFast);
+        CHECK(ow.fallbackArmed == 1U && ow.cooldownRetriesLeft == 1U && ow.fallbackAtMs == 41350ULL && needFast == 1U);
+
+        // Retry #2 at 41350 ms (dt=500ms < 600ms) -> -11 -> schedules retry #3 at +250 ms (41600 ms)
+        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 0U, 0U, 0U, 0ULL, 41350ULL, &needFast)
+              == TB376FC_HID2_OPEN_WAKE_ACT_INJECT_POWER);
+        tb376fc_hid2_open_wake_commit_inject(&ow, TB376FC_HID2_ERR_POWER_COOLDOWN, 41350ULL, &needFast);
+        CHECK(ow.fallbackArmed == 1U && ow.cooldownRetriesLeft == 0U && ow.fallbackAtMs == 41600ULL && needFast == 1U);
+
+        // Retry #3 at 41600 ms (dt=750ms >= 600ms cooldown!) -> succeeds (rc == 0) -> disarms completely!
+        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 0U, 0U, 0U, 0ULL, 41600ULL, &needFast)
+              == TB376FC_HID2_OPEN_WAKE_ACT_INJECT_POWER);
+        tb376fc_hid2_open_wake_commit_inject(&ow, 0, 41600ULL, &needFast);
+        CHECK(tb376fc_hid2_open_wake_is_active(&ow) == 0U && needFast == 0U);
+
+        // Retry exhaustion: 4 consecutive -11 results (initial + 3 retries) MUST disarm cleanly
+        tb376fc_hid2_open_wake_on_open(&ow, 0U, 0U, 50000ULL);
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            const uint64_t t = 50850ULL + static_cast<uint64_t>(attempt) * 250ULL;
+            CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 0U, 0U, 0U, 0ULL, t, &needFast)
+                  == TB376FC_HID2_OPEN_WAKE_ACT_INJECT_POWER);
+            tb376fc_hid2_open_wake_commit_inject(&ow, TB376FC_HID2_ERR_POWER_COOLDOWN, t, &needFast);
+        }
+        CHECK(tb376fc_hid2_open_wake_is_active(&ow) == 0U && needFast == 0U);
+
+        // Cover close during unlocked inject: late commit(-11) MUST NOT re-arm!
+        tb376fc_hid2_open_wake_on_open(&ow, 0U, 0U, 60000ULL);
+        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 0U, 0U, 0U, 0ULL, 60850ULL, &needFast)
+              == TB376FC_HID2_OPEN_WAKE_ACT_INJECT_POWER);
+        tb376fc_hid2_open_wake_on_close(&ow);
+        tb376fc_hid2_open_wake_commit_inject(&ow, TB376FC_HID2_ERR_POWER_COOLDOWN, 60855ULL, &needFast);
+        CHECK(tb376fc_hid2_open_wake_is_active(&ow) == 0U && needFast == 0U);
+
+        // Permanent error (-1) disarms immediately on first commit
+        tb376fc_hid2_open_wake_on_open(&ow, 0U, 0U, 70000ULL);
+        CHECK(tb376fc_hid2_open_wake_poll(&ow, 0U, 0U, 0U, 0U, 0U, 0ULL, 70850ULL, &needFast)
+              == TB376FC_HID2_OPEN_WAKE_ACT_INJECT_POWER);
+        tb376fc_hid2_open_wake_commit_inject(&ow, -1, 70850ULL, &needFast);
+        CHECK(tb376fc_hid2_open_wake_is_active(&ow) == 0U && needFast == 0U);
+
+        // Post-cover-open 600 ms touch wake holdoff timing helper
+        CHECK(tb376fc_hid2_is_cover_open_holdoff_active(0ULL, 10000ULL) == 0U);
+        CHECK(tb376fc_hid2_is_cover_open_holdoff_active(10000ULL, 9999ULL) == 0U);
+        CHECK(tb376fc_hid2_is_cover_open_holdoff_active(10000ULL, 10000ULL) == 1U);
+        CHECK(tb376fc_hid2_is_cover_open_holdoff_active(10000ULL, 10599ULL) == 1U);
+        CHECK(tb376fc_hid2_is_cover_open_holdoff_active(10000ULL, 10600ULL) == 0U);
+        CHECK(tb376fc_hid2_smart_cover_open_holdoff_active() == 0U);
+    }
+
+    // 3. 1->0 HID resync reports + boot-closed rail separation + continuous 250 ms awake GPIO135 reconciliation
+    {
+        uint8_t closedRep[TB376FC_HID2_HALL_REPORT_BYTES] = {0U, 0U};
+        uint8_t openRep[TB376FC_HID2_HALL_REPORT_BYTES] = {0U, 0U};
+        CHECK(tb376fc_hid2_hall_build_resync_open_reports(0x04U, closedRep, openRep) == TB376FC_HID2_OK);
+        CHECK(closedRep[0] == TB376FC_HID2_HALL_REPORT_ID && closedRep[1] == 1U);
+        CHECK(openRep[0] == TB376FC_HID2_HALL_REPORT_ID && openRep[1] == 0U);
+        CHECK(tb376fc_hid2_hall_build_resync_open_reports(0x07U, closedRep, openRep) == TB376FC_HID2_OK);
+        CHECK(closedRep[1] == 1U && openRep[1] == 0U);
+        CHECK(tb376fc_hid2_hall_build_resync_open_reports(0x00U, nullptr, openRep) == TB376FC_HID2_ERR_BAD_ARG);
+        CHECK(tb376fc_hid2_hall_build_resync_open_reports(0x00U, closedRep, nullptr) == TB376FC_HID2_ERR_BAD_ARG);
+
+        // Boot with folio CLOSED (active-low gpio135==0): unverified until QSH event or open edge
+        Tb376fcHid2HallRailState rail{};
+        tb376fc_hid2_hall_rail_init_from_boot(&rail, 1, 0U, 1U);
+        CHECK(rail.folioArmed == 0U && rail.hallRailVerified == 0U &&
+              rail.gpio135SeenOpen == 0U && rail.hallPowerArmed == 0U);
+        CHECK(tb376fc_hid2_hall_can_trust_gpio135(&rail) == 0);
+
+        // Live QSH Hall event arrives while still closed -> verifies sensor rail WITHOUT setting gpio135SeenOpen!
+        tb376fc_hid2_hall_rail_on_qsh_event(&rail);
+        CHECK(rail.folioArmed == 1U && rail.hallRailVerified == 1U &&
+              rail.hallPowerArmed == 1U && rail.gpio135SeenOpen == 0U);
+        CHECK(tb376fc_hid2_hall_can_trust_gpio135(&rail) == 1);
+
+        // First physical lid open (gpio135==1) sets gpio135SeenOpen without spurious becameArmed
+        uint8_t becameArmed = 9U;
+        tb376fc_hid2_hall_rail_on_gpio_level(&rail, 1U, 1U, &becameArmed);
+        CHECK(rail.gpio135SeenOpen == 1U && becameArmed == 0U);
+
+        // Continuous awake GPIO135 reconciliation (>= 250 ms) while QSH Hall is active:
+        Tb376fcHid2StandbyHallState rec{};
+        uint8_t nextMask = 0U, newClosed = 0U;
+        uint8_t curMask = TB376FC_HID2_HALL_BIT_FOLIO_ATTACH; // stable OPEN (0x04)
+        // Brief 150 ms mismatch clears cleanly if QSH/GPIO realigns
+        CHECK(tb376fc_hid2_awake_hall_reconcile_step(&rec, curMask, 1U, 80000ULL, &nextMask, &newClosed)
+              == TB376FC_HID2_STANDBY_HALL_PENDING);
+        CHECK(tb376fc_hid2_awake_hall_reconcile_step(&rec, curMask, 1U, 80150ULL, &nextMask, &newClosed)
+              == TB376FC_HID2_STANDBY_HALL_PENDING);
+        CHECK(tb376fc_hid2_awake_hall_reconcile_step(&rec, curMask, 0U, 80180ULL, &nextMask, &newClosed)
+              == TB376FC_HID2_STANDBY_HALL_IDLE);
+        CHECK(rec.pending == 0U);
+
+        // Sustained >= 250 ms missed QSH close reconciles bit 0 to CLOSED preserving FOLIO_ATTACH!
+        CHECK(tb376fc_hid2_awake_hall_reconcile_step(&rec, curMask, 1U, 81000ULL, &nextMask, &newClosed)
+              == TB376FC_HID2_STANDBY_HALL_PENDING);
+        CHECK(tb376fc_hid2_awake_hall_reconcile_step(&rec, curMask, 1U, 81249ULL, &nextMask, &newClosed)
+              == TB376FC_HID2_STANDBY_HALL_PENDING);
+        CHECK(tb376fc_hid2_awake_hall_reconcile_step(&rec, curMask, 1U, 81250ULL, &nextMask, &newClosed)
+              == TB376FC_HID2_STANDBY_HALL_CHANGED);
+        CHECK(nextMask == (TB376FC_HID2_HALL_BIT_COVER_CLOSED | TB376FC_HID2_HALL_BIT_FOLIO_ATTACH));
+        CHECK(newClosed == 1U);
+
+        // Sustained >= 250 ms missed QSH open reconciles bits 0 & 1 back to OPEN!
+        curMask = static_cast<uint8_t>(nextMask | TB376FC_HID2_HALL_BIT_FLAP1_CLOSED);
+        CHECK(tb376fc_hid2_awake_hall_reconcile_step(&rec, curMask, 0U, 82000ULL, &nextMask, &newClosed)
+              == TB376FC_HID2_STANDBY_HALL_PENDING);
+        CHECK(tb376fc_hid2_awake_hall_reconcile_step(&rec, curMask, 0U, 82250ULL, &nextMask, &newClosed)
+              == TB376FC_HID2_STANDBY_HALL_CHANGED);
+        CHECK(nextMask == TB376FC_HID2_HALL_BIT_FOLIO_ATTACH && newClosed == 0U);
+    }
+
+    // 4. Asymmetric 60/80 ms debounce + strict bit-0 change gating + native-first 600 ms close fallback
+    {
+        const Tb376fcHid2HallConfig defCfg = tb376fc_hid2_hall_default_config();
+        CHECK(defCfg.debounceMs == 60U && defCfg.closeDebounceMs == 80U);
+        CHECK(tb376fc_hid2_hall_required_debounce_ms(&defCfg, 0x00U, 0x07U) == 80U);
+        CHECK(tb376fc_hid2_hall_required_debounce_ms(&defCfg, 0x07U, 0x04U) == 60U);
+        CHECK(tb376fc_hid2_hall_required_debounce_ms(&defCfg, 0x00U, 0x08U) == 60U);
+
+        // Pen-dock and pogo-attach changes MUST NOT count as cover bit-0 edges!
+        CHECK(tb376fc_hid2_hall_cover_bit_changed(0x34U, 0x00U) == 0);
+        CHECK(tb376fc_hid2_hall_cover_bit_changed(0x00U, 0x3CU) == 0);
+        CHECK(tb376fc_hid2_hall_cover_bit_changed(0x05U, 0x0DU) == 0);
+        CHECK(tb376fc_hid2_hall_cover_bit_changed(0x04U, 0x05U) == 1);
+        CHECK(tb376fc_hid2_hall_cover_bit_changed(0x07U, 0x04U) == 1);
+
+        // Native-first cover close: arms 600 ms fallback, disarms cleanly if panel sleeps natively
+        Tb376fcHid2CloseLockState cl{};
+        uint32_t needFast = 0U;
+        tb376fc_hid2_close_lock_on_close(&cl, 1U, 0U, 90000ULL);
+        CHECK(tb376fc_hid2_close_lock_is_active(&cl) == 1U && cl.fallbackAtMs == 90600ULL);
+        CHECK(tb376fc_hid2_close_lock_poll(&cl, 1U, 0U, 1U, 0U, 0ULL, 90200ULL, &needFast) == 0U);
+        CHECK(needFast == 1U && tb376fc_hid2_close_lock_is_active(&cl) == 1U);
+        // Native lock drops panelOn to 0 -> disarms with 0 fallback Power inject AND enters 15000 ms S2Idle sleep!
+        CHECK(tb376fc_hid2_close_lock_poll(&cl, 1U, 0U, 0U, 0U, 0ULL, 90250ULL, &needFast) == 0U);
+        CHECK(needFast == 0U && tb376fc_hid2_close_lock_is_active(&cl) == 0U);
+        // Simulate native lock entering S2Idle directly (panelOn=0 without awake poll running):
+        // closeLock disarms unconditionally on panelOn==0 so hid2PollThreadMain sleeps 15000 ms (0 mW regression)!
+        tb376fc_hid2_close_lock_on_close(&cl, 1U, 0U, 90500ULL);
+        CHECK(tb376fc_hid2_close_lock_is_active(&cl) == 1U);
+        tb376fc_hid2_close_lock_disarm(&cl);
+        CHECK(tb376fc_hid2_close_lock_is_active(&cl) == 0U);
+        CHECK(tb376fc_hid2_poll_sleep_ms_open_wake(
+                  0U, 1U, 20U, 1U, 1U, 1U, 0U, tb376fc_hid2_close_lock_is_active(&cl))
+              == TB376FC_HID2_STANDBY_SLEEP_MS);
+
+        // Reopen before 600 ms disarms immediately
+        tb376fc_hid2_close_lock_on_close(&cl, 1U, 0U, 91000ULL);
+        CHECK(tb376fc_hid2_close_lock_poll(&cl, 0U, 1U, 1U, 0U, 0ULL, 91200ULL, &needFast) == 0U);
+        CHECK(tb376fc_hid2_close_lock_is_active(&cl) == 0U);
+
+        // Native lock missed past 600 ms (and live GPIO still closed) -> fires ONCE and disarms
+        tb376fc_hid2_close_lock_on_close(&cl, 1U, 0U, 92000ULL);
+        CHECK(tb376fc_hid2_close_lock_poll(&cl, 1U, 1U, 1U, 0U, 0ULL, 92600ULL, &needFast) == 0U);
+        CHECK(tb376fc_hid2_close_lock_is_active(&cl) == 1U);
+        CHECK(tb376fc_hid2_close_lock_poll(&cl, 1U, 0U, 1U, 0U, 0ULL, 92600ULL, &needFast) == 1U);
+        CHECK(tb376fc_hid2_close_lock_is_active(&cl) == 0U);
+        CHECK(tb376fc_hid2_close_lock_poll(&cl, 1U, 0U, 1U, 0U, 92600ULL, 92700ULL, &needFast) == 0U);
+
+        // Close while panel is already OFF never arms fallback
+        tb376fc_hid2_close_lock_on_close(&cl, 0U, 0U, 93000ULL);
+        CHECK(tb376fc_hid2_close_lock_is_active(&cl) == 0U);
     }
 }
 
@@ -1186,8 +1456,9 @@ int main() {
     testLidWakeReplayAndWakeHint();
     testCoverOpenWakeReliability();
     testCoverOpenWakeEdgeCases();
+    testSmartCoverWakeInterlocksAndReconcile();
     testBootFlatOrientResolve();
     testPostSpringBoardOrientSync();
-    std::printf("PASS [test_sensors_peripherals]: 9/9 suites (Hall RO, NT36536 Stylus, QSH Accel/Gyro/ALS, Pogo Kbd/Trackpad, Safety/Descriptors, Landscape 0xFF0C 0x64..0x6A, 15000ms Standby+Wake & 0.1-lux ALS, Lid-Wake replay + 80ms hold + HALL_COVER hint, Cover-Open Wake + Boot-Flat Orient Resolve + Post-SB Orient Sync) passed!\n");
+    std::printf("PASS [test_sensors_peripherals]: 10/10 suites (Hall RO, NT36536 Stylus, QSH Accel/Gyro/ALS, Pogo Kbd/Trackpad, Safety/Descriptors, Landscape 0xFF0C 0x64..0x6A, 15000ms Standby+Wake & 0.1-lux ALS, Lid-Wake replay + 80ms hold, Cover-Open Wake Interlocks/Retries/Resync/Reconcile/Debounce, Boot-Flat & Post-SB Orient Sync) passed!\n");
     return 0;
 }
