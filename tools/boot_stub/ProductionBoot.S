@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 .section .text.entry,"ax",%progbits
 .balign 4
 .global production_boot

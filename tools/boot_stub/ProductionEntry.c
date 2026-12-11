@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "ProductionFlow.h"
 
 extern uint64_t production_transfer(void *context, uint64_t entry, uint64_t stack_top);

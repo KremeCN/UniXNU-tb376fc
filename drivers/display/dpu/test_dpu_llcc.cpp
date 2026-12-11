@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 // Host C++17 ASan+UBSan unit test suite for DISP-PACING-02
 // (`Tb376fcDpuLlcc.h`: DPU APPS_SMMU CB2 + VBIF LLCC/SCID coherency).
 #include <cassert>

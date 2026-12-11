@@ -74,7 +74,7 @@ using IOOptionBits = uint32_t;
 #endif
 #endif
 
-// Coherent seqlock snapshot globals matching ShengHidInput / sheng-novatek-touch.md conventions.
+// Coherent seqlock snapshot globals matching TB376FC touch HID input conventions.
 extern "C" {
 volatile uint32_t native_touch_seq = 0U;
 volatile uint32_t native_touch_count = 0U;

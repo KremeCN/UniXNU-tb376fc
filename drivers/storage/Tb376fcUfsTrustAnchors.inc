@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 #if defined(__APPLE__)
 #define TB376FC_DATA_CONST_ATTR __attribute__((section("__DATA_CONST,__const")))
 #else

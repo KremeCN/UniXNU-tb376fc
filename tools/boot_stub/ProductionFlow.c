@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "ProductionFlow.h"
 _Static_assert(sizeof(MD_SEC_CONTEXT_V2)==480, "production context ABI");
 static int valid(MD_RANGE r)

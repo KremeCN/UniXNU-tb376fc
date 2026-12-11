@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 /*
  * DISP-PACING-02: Pure-logic DPU APPS_SMMU CB2 + VBIF LLCC/SCID Coherency
  * policy & register computation helpers for SM8735P (Tuna / TB376FC).

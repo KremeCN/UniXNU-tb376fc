@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /*
- * Comprehensive Host C++17 ASan+UBSan Unit & Live-Firmware Integration Test Suite
- * for Track P1-WiFi (Tb376fcWcn7750P7).
+ * Comprehensive Host C++17 ASan+UBSan Unit & Optional Firmware Integration Test Suite
+ * for WCN7750 Wi-Fi (Tb376fcWcn7750).
  */
 
 #include <cstdio>
@@ -215,16 +215,19 @@ static void testStageW1QmiAndLiveFw() {
     T_REQ(tb376fc_wifi_wlfw_handle_rx_qmi(&s, rMode.data(), rMode.size()) == TB376FC_WIFI_OK);
     T_REQ(s.state == TB376FC_WIFI_WLFW_MISSION_MODE);
 
-    /* Live firmware sanity check against /tmp/p7-fw/wcn7750 if staged */
-    std::ifstream mdt("/tmp/p7-fw/wcn7750/wpss.mdt", std::ios::binary);
-    if (mdt.good()) {
-        std::vector<uint8_t> mdtBytes((std::istreambuf_iterator<char>(mdt)), std::istreambuf_iterator<char>());
-        T_REQ(mdtBytes.size() == 4844u);
-        Tb376fcIpc2PasImage img;
-        T_REQ(tb376fc_ipc2_pas_parse_elf(mdtBytes.data(), mdtBytes.size(), &img) == TB376FC_IPC2_OK);
-        uint64_t relocPa = 0ull;
-        T_REQ(tb376fc_ipc2_pas_validate_carveout(
-                  &img, TB376FC_WIFI_WPSS_CARVEOUT_PA, TB376FC_WIFI_WPSS_CARVEOUT_SIZE, &relocPa) == TB376FC_IPC2_OK);
+    /* Optional firmware sanity check when TB376FC_WIFI_FW_DIR is configured */
+    const char *fwDir = std::getenv("TB376FC_WIFI_FW_DIR");
+    if (fwDir && fwDir[0] != '\0') {
+        std::ifstream mdt(std::string(fwDir) + "/wpss.mdt", std::ios::binary);
+        if (mdt.good()) {
+            std::vector<uint8_t> mdtBytes((std::istreambuf_iterator<char>(mdt)), std::istreambuf_iterator<char>());
+            T_REQ(mdtBytes.size() == 4844u);
+            Tb376fcIpc2PasImage img;
+            T_REQ(tb376fc_ipc2_pas_parse_elf(mdtBytes.data(), mdtBytes.size(), &img) == TB376FC_IPC2_OK);
+            uint64_t relocPa = 0ull;
+            T_REQ(tb376fc_ipc2_pas_validate_carveout(
+                      &img, TB376FC_WIFI_WPSS_CARVEOUT_PA, TB376FC_WIFI_WPSS_CARVEOUT_SIZE, &relocPa) == TB376FC_IPC2_OK);
+        }
     }
 }
 
@@ -622,8 +625,10 @@ static void testStageW3CryptoAndAssoc() {
     T_REQ(tb376fc_wifi_wmi_build_install_key_cmd(2u, 0u, aa, 0u, 1u, 4u, tk, 16u, wbuf, sizeof(wbuf)) > 64u);
 }
 
-static void testWave2WpssSparseHoleExclusion() {
-    std::ifstream ifs("/tmp/p7-fw/wcn7750/wpss.mdt", std::ios::binary);
+static void testWpssSparseHoleExclusion() {
+    const char *fwDir = std::getenv("TB376FC_WIFI_FW_DIR");
+    if (!fwDir || fwDir[0] == '\0') return;
+    std::ifstream ifs(std::string(fwDir) + "/wpss.mdt", std::ios::binary);
     if (!ifs.good()) return;
     std::vector<uint8_t> mdt((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
     T_REQ(mdt.size() >= 52u && mdt[0] == 0x7fu && mdt[4] == 1u); /* QDSP6 ELF32 */
@@ -671,7 +676,7 @@ int main() {
     testStageW1QmiAndLiveFw();
     testStageW2WmiAnd80211Scan();
     testStageW3CryptoAndAssoc();
-    testWave2WpssSparseHoleExclusion();
+    testWpssSparseHoleExclusion();
     std::printf("PASS [test_wifi_core]: Stage W1 QMI/PAS + Stage W2 CE/HTC/WMI/802.11 Scan + Stage W3 WPA2/WPA3-SAE + PAS hole exclusion verified\n");
     return 0;
 }

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "Tb376fcDpuPcc.h"
 #include <cassert>
 #include <cmath>

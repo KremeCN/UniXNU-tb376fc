@@ -81,7 +81,7 @@ __attribute__((weak)) int tb376fc_audio_rpmh_stream_hold(bool hold) {
     return TB376FC_DP_OK;
 }
 
-// Verified 24A446 XNU kernel exports (present in m4_xnu, m6_gate5, m7_gate6) for newUserClient owner PID/name
+// Verified 24A446 XNU kernel exports for newUserClient owner PID/name lookup
 extern int  task_pid(task_t task);
 extern int  proc_selfpid(void);
 extern void proc_name(int pid, char *buf, int size);

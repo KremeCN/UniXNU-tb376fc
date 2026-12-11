@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 #ifndef TB376FC_PRECLEAN_PROBE_H
 #define TB376FC_PRECLEAN_PROBE_H
 

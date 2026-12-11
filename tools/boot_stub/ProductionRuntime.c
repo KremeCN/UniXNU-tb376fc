@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 #include <stddef.h>
 
 void *memcpy(void *destination, const void *source, size_t bytes) {

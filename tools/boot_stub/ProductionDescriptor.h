@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 #ifndef TB376FC_PRODUCTION_DESCRIPTOR_H
 #define TB376FC_PRODUCTION_DESCRIPTOR_H
 #include "ProductionFlow.h"

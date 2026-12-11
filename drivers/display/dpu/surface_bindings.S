@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 .text
 .p2align 2
 .globl _tb376fc_surface_inc_use_count

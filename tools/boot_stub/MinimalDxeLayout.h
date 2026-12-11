@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 #ifndef TB376FC_MINIMAL_DXE_LAYOUT_H
 #define TB376FC_MINIMAL_DXE_LAYOUT_H
 

@@ -120,7 +120,7 @@ extern volatile uint32_t tb376fc_display_panel_powered __attribute__((weak_impor
 extern volatile uint32_t tb376fc_s2idle_current_state __attribute__((weak_import));
 
 // Exported XNU BSD kernel VFS_SYNC prototype (guarded by BSD_KERNEL_PRIVATE in <sys/mount.h>;
-// verified exported as _VFS_SYNC in m4/m6/m7 24A446 kernels, matching Tb376fcP0PersistCanary.c).
+// verified exported as _VFS_SYNC in 24A446 XNU, matching Tb376fcPersistCanary.c).
 extern int VFS_SYNC(mount_t, int, vfs_context_t);
 
 // Weak UFS Data uncoalesced SYNCHRONIZE CACHE(10) hook (automatically binds strongly to
@@ -129,7 +129,7 @@ __attribute__((weak)) int tb376fc_ufs_data_force_sync(void) {
     return -1;
 }
 
-// Kernel-exported IOMobileFramebufferLegacy / IOSurface helper thunks (present in m4/m6/m7 & display)
+// Kernel-exported IOMobileFramebufferLegacy / IOSurface helper thunks
 extern IOMemoryDescriptor *native_legacy_surface_descriptor(OSObject *);
 extern uint64_t native_legacy_surface_width(OSObject *);
 extern uint64_t native_legacy_surface_height(OSObject *);

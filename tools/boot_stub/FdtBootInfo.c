@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "FdtBootInfo.h"
 
 #if defined(__STDC_HOSTED__) && __STDC_HOSTED__

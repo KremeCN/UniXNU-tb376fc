@@ -1046,7 +1046,7 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type, IOOptionBits *opt
         if (options) *options = static_cast<IOOptionBits>(kIOMapAnywhere) | static_cast<IOOptionBits>(kIOMapWriteCombineCache);
     } else {
         // IOBufferMemoryDescriptor pageable-wc fallback ALREADY carries wimg=0x6 (Normal-NC 0x44);
-        // return kIOMapAnywhere (inheriting VM entry WC mode, matching P6-C/Boot 94) so IOKit never forces
+        // return kIOMapAnywhere (inheriting the VM entry WC mode) so IOKit never forces
         // Device-GRE (EXC_ARM_DA_ALIGN 0x101 SIGBUS on unaligned CPU accesses).
         if (options) *options = static_cast<IOOptionBits>(kIOMapAnywhere);
     }

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 #ifndef TB_IMAGE_LOADER_H
 #define TB_IMAGE_LOADER_H
 #include "MinimalDxeLayout.h"

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 // 24A446 com.apple.iokit.IOSurface disassembly-verified entry points:
 // - 0xfffffe000a433d14: IOSurface::incrementUseCount() (category=0 -> 0x0a433d20)
 // - 0xfffffe000a433e60: IOSurface::decrementUseCount() (category=0 -> 0x0a433e6c)

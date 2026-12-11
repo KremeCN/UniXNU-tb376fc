@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 #ifndef TB376FC_FDT_BOOT_INFO_H
 #define TB376FC_FDT_BOOT_INFO_H
 

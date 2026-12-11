@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "ProductionDescriptor.h"
 
 static int extent(uint64_t offset, uint64_t size, uint64_t backing) {

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 """Repository hygiene checker for UniXNU-tb376fc.
 
 Enforces clean open-source standards before every commit:
