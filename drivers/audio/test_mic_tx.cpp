@@ -1,0 +1,830 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Host ASan+UBSan Exhaustive Test Suite for TB376FC Microphone TX Driver:
+//   1. WCD939x / SWR2 / VA-TX RO probe & setup sequence + ZERO speaker/quin_tdm touches
+//   2. GPR v0 + ADSP SPF TX (CODEC_DMA_SOURCE -> PCM_CONVERTER -> RD_SH_MEM_EP) wire & state machine
+//   3. RD_SH_MEM_EP_DATA_BUFFER_V2 DMA capture -> IOAudio2 input ring producer + ambient/RMS/DC/clip + 24 MHz PLL
+//   4. Forbidden PA + WC safety + weak-hook absent degradation + adversarial corrupted GPR/DMA inputs
+#include "Tb376fcMicTx.h"
+
+#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <deque>
+#include <map>
+#include <vector>
+
+namespace {
+
+static uint32_t rdLe32(const uint8_t *p) {
+    return static_cast<uint32_t>(p[0]) |
+           (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) |
+           (static_cast<uint32_t>(p[3]) << 24);
+}
+
+static void wrLe32(uint8_t *p, uint32_t v) {
+    p[0] = static_cast<uint8_t>(v & 0xffu);
+    p[1] = static_cast<uint8_t>((v >> 8) & 0xffu);
+    p[2] = static_cast<uint8_t>((v >> 16) & 0xffu);
+    p[3] = static_cast<uint8_t>((v >> 24) & 0xffu);
+}
+
+/* ========================================================================== */
+/* Mock Hardware MMIO + SoundWire2 + WCD939x Slave Simulator                  */
+/* ========================================================================== */
+
+struct MockMicHw {
+    std::map<uint64_t, uint32_t> mmio;
+    std::map<uint16_t, uint8_t> wcdRegs;
+    uint32_t totalReads = 0u;
+    uint32_t totalWrites = 0u;
+    uint32_t speakerTouches = 0u;
+    uint32_t resetLowCount = 0u;
+    uint32_t resetHighCount = 0u;
+    uint32_t lastRdFifoRsp = 0u;
+    uint8_t wcdDevNum = 2u;
+
+    void initDefaults() {
+        mmio.clear();
+        wcdRegs.clear();
+        totalReads = totalWrites = speakerTouches = resetLowCount = resetHighCount = 0u;
+        /* TLMM GPIOs 138/139/140/152 (TX SWR EGPIO: lpi 0,1,2,14) + GPIO 150 (WCD reset) */
+        for (uint32_t g : {138u, 139u, 140u, 152u}) {
+            mmio[TB376FC_MIC_TLMM_GPIO_BASE + static_cast<uint64_t>(g) * 0x1000ull] =
+                TB376FC_MIC_TLMM_EGPIO_PRESENT | TB376FC_MIC_TLMM_EGPIO_ENABLE;
+        }
+        mmio[TB376FC_MIC_TLMM_GPIO_BASE + 139ull * 0x1000ull + 8ull] = (1u << 7); /* starts in sleep wakeup */
+        /* Real SM8735P silicon: TLMM 150 = lpi_gpio12, so EGPIO_PRESENT (0x800) IS set! */
+        mmio[TB376FC_MIC_TLMM_GPIO_BASE + 150ull * 0x1000ull] = TB376FC_MIC_TLMM_EGPIO_PRESENT;
+        mmio[TB376FC_MIC_TLMM_GPIO_BASE + 150ull * 0x1000ull + 4ull] = 0u;
+        /* LPI_TLMM tx_swr_clk_data_pinctrl pins (0, 1, 2, 14) */
+        for (uint32_t p : {0u, 1u, 2u, 14u}) {
+            mmio[TB376FC_MIC_LPI_TLMM_BASE + static_cast<uint64_t>(p) * 0x1000ull] = 0x0400u;
+        }
+        /* swr2 (va_swr_master@0x07630000): SWRM v2.0.0 + wcd939x-tx-slave <0x0e 0x01170223> at slot 2 */
+        mmio[TB376FC_MIC_SWR2_BASE + TB376FC_MIC_SWRM_COMP_HW_VERSION] = 0x02000000u;
+        mmio[TB376FC_MIC_SWR2_BASE + TB376FC_MIC_SWRM_COMP_MASTER_ID] = TB376FC_MIC_SWR2_MASTER_ID;
+        mmio[TB376FC_MIC_SWR2_BASE + TB376FC_MIC_SWRM_ENUMERATOR_CFG] = 0u;
+        mmio[TB376FC_MIC_SWR2_BASE + TB376FC_MIC_SWRM_ENUM_SLV_ID1_BASE + (wcdDevNum << 3)] = TB376FC_MIC_WCD939X_SWR_ID_LO;
+        mmio[TB376FC_MIC_SWR2_BASE + TB376FC_MIC_SWRM_ENUM_SLV_ID2_BASE + (wcdDevNum << 3)] = TB376FC_MIC_WCD939X_SWR_ID_HI;
+        /* VA_MACRO & TX_MACRO (seed VA_DMIC_CLK_CTL bit7=1 & TX_PATH_MUTE_CTL bit0=1 to prove both get cleared!) */
+        mmio[TB376FC_MIC_VA_MACRO_BASE + TB376FC_MIC_VA_TOP_CFG0] = 0u;
+        mmio[TB376FC_MIC_VA_MACRO_BASE + TB376FC_MIC_VA_DMIC_CLK_CTL] = 0x80u;
+        mmio[TB376FC_MIC_TX_MACRO_BASE + TB376FC_MIC_TX_TOP_CFG0] = 0u;
+        mmio[TB376FC_MIC_TX_MACRO_BASE + TB376FC_MIC_TX_PATH_MUTE_CTL_BASE + 2u * 0x80u] = 0x01u;
+        /* WCD939x chip ID0 */
+        wcdRegs[TB376FC_MIC_WCD939X_CHIP_ID0] = 0x39u;
+    }
+
+    static int read32(void *ctx, uint64_t pa, uint32_t *outVal) {
+        auto *m = static_cast<MockMicHw *>(ctx);
+        m->totalReads += 1u;
+        if (tb376fc_mic_is_forbidden_speaker_pa(pa, 4ull)) {
+            m->speakerTouches += 1u;
+            return -1;
+        }
+        const uint64_t rdFifoPa = TB376FC_MIC_SWR2_BASE + TB376FC_MIC_SWRM_CMD_FIFO_DATA_BASE +
+                                  (static_cast<uint64_t>(TB376FC_MIC_SWR2_EE_VAL) << 12);
+        if (pa == rdFifoPa) {
+            *outVal = m->lastRdFifoRsp;
+            return 0;
+        }
+        auto it = m->mmio.find(pa);
+        *outVal = (it != m->mmio.end()) ? it->second : 0u;
+        return 0;
+    }
+
+    static int write32(void *ctx, uint64_t pa, uint32_t val) {
+        auto *m = static_cast<MockMicHw *>(ctx);
+        m->totalWrites += 1u;
+        if (tb376fc_mic_is_forbidden_speaker_pa(pa, 4ull)) {
+            m->speakerTouches += 1u;
+            return -1;
+        }
+        m->mmio[pa] = val;
+        const uint64_t rstIoPa = TB376FC_MIC_TLMM_GPIO_BASE + 150ull * 0x1000ull + 4ull;
+        if (pa == rstIoPa) {
+            if (val == 0u) m->resetLowCount += 1u;
+            if ((val & TB376FC_MIC_TLMM_OUT_HIGH) != 0u) m->resetHighCount += 1u;
+        }
+        const uint64_t wrFifoPa = TB376FC_MIC_SWR2_BASE + TB376FC_MIC_SWRM_CMD_FIFO_WR_BASE +
+                                  (static_cast<uint64_t>(TB376FC_MIC_SWR2_EE_VAL) << 12);
+        const uint64_t rdCmdPa  = TB376FC_MIC_SWR2_BASE + TB376FC_MIC_SWRM_CMD_FIFO_RD_BASE +
+                                  (static_cast<uint64_t>(TB376FC_MIC_SWR2_EE_VAL) << 12);
+        if (pa == wrFifoPa) {
+            const uint8_t dev = static_cast<uint8_t>((val >> 20) & 0x0fu);
+            const uint16_t reg = static_cast<uint16_t>(val & 0xffffu);
+            const uint8_t data = static_cast<uint8_t>((val >> 24) & 0xffu);
+            if (dev == m->wcdDevNum) m->wcdRegs[reg] = data;
+        } else if (pa == rdCmdPa) {
+            const uint8_t dev = static_cast<uint8_t>((val >> 20) & 0x0fu);
+            const uint8_t cid = static_cast<uint8_t>((val >> 16) & 0x0fu);
+            const uint16_t reg = static_cast<uint16_t>(val & 0xffffu);
+            uint8_t v = 0u;
+            if (dev == m->wcdDevNum && m->wcdRegs.count(reg)) v = m->wcdRegs[reg];
+            m->lastRdFifoRsp = (static_cast<uint32_t>(cid) << 8) | static_cast<uint32_t>(v);
+        }
+        return 0;
+    }
+
+    static void dsb(void *) {}
+    static void udelay(void *, uint32_t) {}
+
+    Tb376fcMicHwOps makeOps() {
+        Tb376fcMicHwOps ops{};
+        ops.ctx = this;
+        ops.read32 = read32;
+        ops.write32 = write32;
+        ops.dsb = dsb;
+        ops.udelay = udelay;
+        return ops;
+    }
+};
+
+/* ========================================================================== */
+/* Mock ADSP SPF TX Capture Engine (CODEC_DMA_SOURCE -> PCM_CNV -> RD_EP)     */
+/* ========================================================================== */
+
+struct MockAdspTx {
+    bool ready = true;
+    bool graphDevOpened = false;
+    bool graphStreamOpened = false;
+    bool setCfgSeen = false;
+    bool prepared = false;
+    bool started = false;
+    bool mapped = false;
+    uint32_t memHandle = 0x55aa1001u;
+    uint32_t lastLpaifType = 0u;
+    uint32_t lastIntfIdx = 0u;
+    uint32_t lastChMask = 0u;
+    uint32_t forceBasicRspStatus = 0u;
+    uint8_t *dmaMem = nullptr;
+    uint32_t dmaMemBytes = 0u;
+    uint64_t nextTsUs = 1000000ull;
+    uint32_t synthPhase = 0u;
+    std::deque<std::vector<uint8_t>> rxQueue;
+
+    void pushGpr(uint32_t srcPort, uint32_t dstPort, uint32_t token, uint32_t opcode, const std::vector<uint8_t> &pl) {
+        Tb376fcMicGprHdr h{};
+        h.hdr_words = TB376FC_MIC_GPR_HDR_WORDS;
+        h.dst_domain = TB376FC_MIC_GPR_DOMAIN_APPS;
+        h.src_domain = TB376FC_MIC_GPR_DOMAIN_ADSP;
+        h.src_port = srcPort;
+        h.dst_port = dstPort;
+        h.token = token;
+        h.opcode = opcode;
+        std::vector<uint8_t> pkt(TB376FC_MIC_GPR_HDR_BYTES + pl.size());
+        uint32_t outLen = 0u;
+        const int rc = tb376fc_mic_gpr_encode(&h, pl.empty() ? nullptr : pl.data(),
+                                                  static_cast<uint32_t>(pl.size()),
+                                                  pkt.data(), pkt.size(), &outLen);
+        assert(rc == TB376FC_MIC_OK);
+        pkt.resize(outLen);
+        rxQueue.push_back(std::move(pkt));
+    }
+
+    void pushBasicRsp(const Tb376fcMicGprHdr &req, uint32_t status) {
+        std::vector<uint8_t> pl(8u, 0u);
+        wrLe32(pl.data() + 0u, req.opcode);
+        wrLe32(pl.data() + 4u, status);
+        pushGpr(req.dst_port, req.src_port, req.token, TB376FC_MIC_GPR_IBASIC_RSP_RESULT, pl);
+    }
+
+    void synthesizeAmbientPcm(uint8_t *dst, uint32_t bytes) {
+        /* 48 kHz 2-ch S32_LE live ambient mic waveform (non-zero varying AC signal, ~ -24 dBFS, no clipping) */
+        const uint32_t frames = bytes / 8u;
+        for (uint32_t f = 0u; f < frames; ++f) {
+            const double ph = static_cast<double>(synthPhase++) * (2.0 * 3.14159265358979 / 48.0); /* 1 kHz + harmonics */
+            const int32_t s0 = static_cast<int32_t>(std::sin(ph) * 120000000.0 + std::sin(ph * 0.37) * 35000000.0);
+            const int32_t s1 = static_cast<int32_t>(std::cos(ph) * 110000000.0 - std::sin(ph * 0.53) * 25000000.0);
+            wrLe32(dst + f * 8u + 0u, static_cast<uint32_t>(s0));
+            wrLe32(dst + f * 8u + 4u, static_cast<uint32_t>(s1));
+        }
+    }
+
+    static bool isReady(void *ctx) {
+        return static_cast<MockAdspTx *>(ctx)->ready;
+    }
+
+    static int send(void *ctx, const void *pkt, uint32_t len) {
+        auto *a = static_cast<MockAdspTx *>(ctx);
+        if (!a->ready) return TB376FC_MIC_ERR_NOT_READY;
+        Tb376fcMicGprHdr h{};
+        const uint8_t *pl = nullptr;
+        uint32_t plen = 0u;
+        assert(tb376fc_mic_gpr_decode(pkt, len, &h, &pl, &plen) == TB376FC_MIC_OK);
+        assert(h.src_port == TB376FC_MIC_GPR_PORT_MIC_TX_CLIENT);
+
+        if (h.opcode == TB376FC_MIC_APM_CMD_GET_SPF_STATE) {
+            std::vector<uint8_t> rsp(4u, 0u);
+            wrLe32(rsp.data(), 1u);
+            a->pushGpr(h.dst_port, h.src_port, h.token, TB376FC_MIC_APM_RSP_GET_SPF_STATE, rsp);
+        } else if (h.opcode == TB376FC_MIC_PRM_CMD_REQUEST_HW_RSC) {
+            a->pushGpr(h.dst_port, h.src_port, h.token, TB376FC_MIC_PRM_RSP_REQUEST_HW_RSC, {0, 0, 0, 0});
+        } else if (h.opcode == TB376FC_MIC_PRM_CMD_RELEASE_HW_RSC) {
+            a->pushGpr(h.dst_port, h.src_port, h.token, TB376FC_MIC_PRM_RSP_RELEASE_HW_RSC, {0, 0, 0, 0});
+        } else if (h.opcode == TB376FC_MIC_APM_CMD_SHMEM_MAP_REGIONS) {
+            assert(plen == 20u);
+            a->mapped = true;
+            std::vector<uint8_t> rsp(4u, 0u);
+            wrLe32(rsp.data(), a->memHandle);
+            a->pushGpr(h.dst_port, h.src_port, h.token, TB376FC_MIC_APM_RSP_SHMEM_MAP_REGIONS, rsp);
+        } else if (h.opcode == TB376FC_MIC_APM_CMD_SHMEM_UNMAP_REGIONS) {
+            a->mapped = false;
+            a->pushBasicRsp(h, 0u);
+        } else if (h.opcode == TB376FC_MIC_APM_CMD_GRAPH_OPEN) {
+            assert(plen > 16u);
+            const uint32_t tlvSz = rdLe32(pl + 12u);
+            assert(16u + tlvSz == plen);
+            /* Scan TLVs to verify CODEC_DMA_SOURCE & RD_SH_MEM_EP */
+            for (uint32_t off = 16u; off + 16u <= plen; ) {
+                const uint32_t pid = rdLe32(pl + off + 4u);
+                const uint32_t psz = rdLe32(pl + off + 8u);
+                if (pid == TB376FC_MIC_APM_PARAM_MODULE_LIST && psz >= 24u) {
+                    const uint32_t sg = rdLe32(pl + off + 20u);
+                    if (sg == TB376FC_MIC_SG_ID_TX_DEV) a->graphDevOpened = true;
+                    if (sg == TB376FC_MIC_SG_ID_TX_STREAM) a->graphStreamOpened = true;
+                }
+                off += 16u + ((psz + 7u) & ~7u);
+            }
+            a->pushBasicRsp(h, a->forceBasicRspStatus);
+        } else if (h.opcode == TB376FC_MIC_APM_CMD_SET_CFG) {
+            for (uint32_t off = 16u; off + 16u <= plen; ) {
+                const uint32_t miid = rdLe32(pl + off + 0u);
+                const uint32_t pid = rdLe32(pl + off + 4u);
+                const uint32_t psz = rdLe32(pl + off + 8u);
+                if (miid == TB376FC_MIC_IID_CODEC_DMA_SRC &&
+                    pid == TB376FC_MIC_PARAM_CODEC_DMA_INTF_CFG && psz == 12u) {
+                    a->lastLpaifType = rdLe32(pl + off + 16u);
+                    a->lastIntfIdx = rdLe32(pl + off + 20u);
+                    a->lastChMask = rdLe32(pl + off + 24u);
+                    a->setCfgSeen = true;
+                }
+                off += 16u + ((psz + 7u) & ~7u);
+            }
+            a->pushBasicRsp(h, a->forceBasicRspStatus);
+        } else if (h.opcode == TB376FC_MIC_APM_CMD_GRAPH_PREPARE) {
+            a->prepared = true;
+            a->pushBasicRsp(h, a->forceBasicRspStatus);
+        } else if (h.opcode == TB376FC_MIC_APM_CMD_GRAPH_START) {
+            a->started = true;
+            a->pushBasicRsp(h, a->forceBasicRspStatus);
+        } else if (h.opcode == TB376FC_MIC_APM_CMD_GRAPH_STOP) {
+            a->started = false;
+            a->pushBasicRsp(h, 0u);
+        } else if (h.opcode == TB376FC_MIC_APM_CMD_GRAPH_CLOSE) {
+            a->graphDevOpened = false;
+            a->graphStreamOpened = false;
+            a->pushBasicRsp(h, 0u);
+        } else if (h.opcode == TB376FC_MIC_DATA_CMD_RD_SH_MEM_DATA_V2) {
+            assert(plen == 32u);
+            const uint32_t addrLsw = rdLe32(pl + 0u);
+            const uint32_t addrMsw = rdLe32(pl + 4u);
+            const uint32_t hnd = rdLe32(pl + 8u);
+            const uint32_t bufSz = rdLe32(pl + 12u);
+            assert(hnd == a->memHandle);
+            if (a->dmaMem && addrLsw + bufSz <= a->dmaMemBytes) {
+                a->synthesizeAmbientPcm(a->dmaMem + addrLsw, bufSz);
+            }
+            /* Exact libar-gsl.so gsl_handle_read_buff_done (0x374d0..0x37544) layout (no offset field!):
+             * +0:status +4:addr_lsw +8:addr_msw +12:handle +16:data_size +20:ts_lsw +24:ts_msw +28:flags +32:num_frames */
+            std::vector<uint8_t> rsp(56u, 0u);
+            wrLe32(rsp.data() + 0u, 0u); /* status = OK */
+            wrLe32(rsp.data() + 4u, addrLsw);
+            wrLe32(rsp.data() + 8u, addrMsw);
+            wrLe32(rsp.data() + 12u, hnd);
+            wrLe32(rsp.data() + 16u, bufSz);
+            wrLe32(rsp.data() + 20u, static_cast<uint32_t>(a->nextTsUs & 0xffffffffull));
+            wrLe32(rsp.data() + 24u, static_cast<uint32_t>(a->nextTsUs >> 32));
+            wrLe32(rsp.data() + 28u, 1u << 31); /* timestamp valid */
+            wrLe32(rsp.data() + 32u, 1u);       /* num_frames */
+            a->nextTsUs += 10000ull; /* +10 ms */
+            a->pushGpr(h.dst_port, h.src_port, h.token, TB376FC_MIC_DATA_RSP_RD_SH_MEM_DONE_V2, rsp);
+        }
+        return TB376FC_MIC_OK;
+    }
+
+    static int recv(void *ctx, void *outBuf, uint32_t outCap, uint32_t *outLen) {
+        auto *a = static_cast<MockAdspTx *>(ctx);
+        if (a->rxQueue.empty()) {
+            if (outLen) *outLen = 0u;
+            return TB376FC_MIC_ERR_NOT_FOUND;
+        }
+        const auto &front = a->rxQueue.front();
+        const uint32_t n = static_cast<uint32_t>(front.size());
+        if (n > outCap) return TB376FC_MIC_ERR_NO_SPACE;
+        std::memcpy(outBuf, front.data(), n);
+        if (outLen) *outLen = n;
+        a->rxQueue.pop_front();
+        return TB376FC_MIC_OK;
+    }
+
+    static void udelay(void *, uint32_t) {}
+
+    Tb376fcMicGprOps makeOps() {
+        Tb376fcMicGprOps ops{};
+        ops.ctx = this;
+        ops.is_ready = isReady;
+        ops.send = send;
+        ops.recv = recv;
+        ops.udelay = udelay;
+        return ops;
+    }
+};
+
+/* ========================================================================== */
+/* Test 1: WCD939x / SWR2 / VA-TX RO Probe & Setup + ZERO Speaker Touches     */
+/* ========================================================================== */
+
+static void testCodecSwr2AndSpeakerSafety() {
+    MockMicHw hw;
+    hw.initDefaults();
+    const Tb376fcMicHwOps ops = hw.makeOps();
+
+    /* 1a. Strictly RO probe: 0 writes, detects WCD939x TX slave <0x0e 0x01170223> */
+    Tb376fcMicCodecRoProbe pr{};
+    assert(tb376fc_mic_codec_ro_probe(&ops, &pr) == TB376FC_MIC_OK);
+    assert(hw.totalWrites == 0u);
+    assert(hw.speakerTouches == 0u);
+    assert(pr.tlmm_wcd_rst_ok && pr.tlmm_tx_swr_ok && pr.lpi_tx_swr_ok);
+    assert(pr.swr2_ok && pr.va_macro_ok && pr.tx_macro_ok);
+    assert(pr.swr2_hw_version == 0x02000000u && pr.swr2_master_id == 3u);
+    assert(pr.wcd_tx_slave_found && pr.wcd_tx_dev_num == 2u);
+    assert(pr.wcd_tx_dev_id48 == TB376FC_MIC_WCD939X_SWR_DEVID48);
+
+    /* 1b. Setup blocked when allow_writes=false */
+    Tb376fcMicCodecState st{};
+    assert(tb376fc_mic_codec_setup(&ops, TB376FC_MIC_ROUTE_RXTX_TX3_STEREO, false, &st) == TB376FC_MIC_ERR_READONLY);
+    assert(hw.totalWrites == 0u);
+
+    /* 1c. Full setup on CODEC_DMA-LPAIF_RXTX-TX-3 stereo (AMIC1 + AMIC3) */
+    assert(tb376fc_mic_codec_setup(&ops, TB376FC_MIC_ROUTE_RXTX_TX3_STEREO, true, &st) == TB376FC_MIC_OK);
+    assert(st.initialized && st.swr_enumerated && st.micbias_on && st.adcs_enabled && st.macros_enabled);
+    assert(st.wcd_dev_num == 2u && st.wcd_chip_id0 == 0x39u);
+    assert(hw.resetLowCount == 1u && hw.resetHighCount == 1u);
+    assert(hw.speakerTouches == 0u);
+    assert(tb376fc_mic_speaker_writes_must_be_zero == 0u);
+    /* Verify exact swrm_master_init + wcd939x_init_reg + wcd939x_enable_micbias (0xa4) + wcd939x_enable_req! */
+    assert(hw.mmio[TB376FC_MIC_SWR2_BASE + TB376FC_MIC_SWRM_COMP_SW_RESET] == 0x01u);
+    assert(hw.mmio[TB376FC_MIC_SWR2_BASE + TB376FC_MIC_SWRM_MCP_BUS_CTRL] == 0x01u);
+    assert(hw.mmio[TB376FC_MIC_SWR2_BASE + TB376FC_MIC_SWRM_COMP_CFG_ADDR] == 0x03u);
+    assert(hw.mmio[TB376FC_MIC_SWR2_BASE + TB376FC_MIC_SWRM_MCP_CFG_ADDR] == 0x002f0008u);
+    assert(hw.mmio[TB376FC_MIC_SWR2_BASE + TB376FC_MIC_SWRM_MCP_FRAME_CTRL_BK1] == 0x0005000fu);
+    assert((hw.mmio[TB376FC_MIC_SWR2_BASE + TB376FC_MIC_SWRM_ENUMERATOR_CFG] & 0x80000000u) != 0u);
+    assert(hw.mmio[TB376FC_MIC_SWR2_BASE + TB376FC_MIC_SWRM_BUS_CTRL_BASE + (1ull << 12)] == 0x01u);
+    assert(hw.mmio[TB376FC_MIC_VA_MACRO_BASE + TB376FC_MIC_VA_SWR_CLK_RST] == 0x01u);
+    assert(hw.mmio[TB376FC_MIC_TX_MACRO_BASE + TB376FC_MIC_TX_CLK_MCLK_CTRL] == 0x01u);
+    assert(hw.mmio[TB376FC_MIC_TX_MACRO_BASE + TB376FC_MIC_TX_CLK_FS_CNT_CTRL] == 0x01u);
+    assert(hw.mmio[TB376FC_MIC_TX_MACRO_BASE + TB376FC_MIC_TX_CLK_SWR_CTRL] == 0x01u);
+    assert(hw.wcdRegs[TB376FC_MIC_WCD939X_ANA_BIAS] == 0x80u);
+    assert(hw.wcdRegs[TB376FC_MIC_WCD939X_TX_ANA_MODE_01] == 0x00u);
+    assert(hw.wcdRegs[TB376FC_MIC_WCD939X_ANA_CLK_CTL] == 0x18u);
+    assert(hw.wcdRegs[TB376FC_MIC_WCD939X_DIG_SWR_TX_CLK] == 0x02u);
+    assert(hw.wcdRegs[TB376FC_MIC_WCD939X_DIG_TX_REQ_12] == 0x33u);
+    assert(hw.wcdRegs[TB376FC_MIC_WCD939X_DIG_CLK_CTL] == 0xf0u);
+    assert(hw.wcdRegs[TB376FC_MIC_WCD939X_ANA_TX_CH1] == TB376FC_MIC_WCD939X_ANA_TX_CH1_VAL);
+    assert(hw.wcdRegs[TB376FC_MIC_WCD939X_ANA_TX_CH2] == TB376FC_MIC_WCD939X_ANA_TX_CH2_RUN);
+    assert(hw.wcdRegs[TB376FC_MIC_WCD939X_ANA_MICB1] == 0xa4u);
+    assert(hw.wcdRegs[TB376FC_MIC_WCD939X_ANA_MICB2] == 0xa4u);
+    assert(hw.wcdRegs[TB376FC_MIC_WCD939X_ANA_MICB3] == 0xa4u);
+    assert(hw.wcdRegs[TB376FC_MIC_WCD939X_TX_CH12_MUX_SEL] == 0x19u);
+    assert(st.wcd_r10_rb == 0x33u && st.wcd_micb1_rb == 0xa4u && st.wcd_micb3_rb == 0xa4u);
+    /* Verify ALL 4 TX SWR TLMM EGPIOs (138,139,140,152) cleared to LPI & TLMM 139 wakeup bit 7 CLEARED! */
+    for (uint32_t g : {138u, 139u, 140u, 152u}) {
+        assert((hw.mmio[TB376FC_MIC_TLMM_GPIO_BASE + static_cast<uint64_t>(g) * 0x1000ull] &
+                TB376FC_MIC_TLMM_EGPIO_ENABLE) == 0u);
+    }
+    assert((hw.mmio[TB376FC_MIC_TLMM_GPIO_BASE + 139ull * 0x1000ull + 8ull] & (1u << 7)) == 0u);
+    /* Verify TLMM 150 (WCD_RESET_N = lpi_gpio12) SETS BOTH EGPIO_PRESENT | EGPIO_ENABLE | DRV_16MA | OE (0x1bc0)! */
+    const uint32_t wantT150 = TB376FC_MIC_TLMM_EGPIO_PRESENT | TB376FC_MIC_TLMM_EGPIO_ENABLE |
+                              TB376FC_MIC_TLMM_DRV_16MA | TB376FC_MIC_TLMM_OE_BIT;
+    assert(wantT150 == 0x1bc0u);
+    assert(hw.mmio[TB376FC_MIC_TLMM_GPIO_BASE + 150ull * 0x1000ull] == wantT150);
+    assert(st.tlmm_150_cfg == wantT150);
+    /* Verify LPI_TLMM pin 0 wrote ONLY [9:0] (no bit 11 corruption) */
+    assert((hw.mmio[TB376FC_MIC_LPI_TLMM_BASE] & 0x1800u) == 0u);
+    assert((hw.mmio[TB376FC_MIC_LPI_TLMM_BASE] & 0x03ffu) == TB376FC_MIC_LPI_SWR_CLK_ACTIVE_CFG);
+    /* Verify exact lpass_cdc_tx/va_macro_dlkm.ko registers:
+     *   VA_MACRO: 0x0094 bit7=0 (SWR_MIC!), 0x00d0/d4/d8=0xcc (EVEN on RXTX_TX3!)
+     *   TX_MACRO: 0x042c=0x0a, CFG0=0xc0 (bit7=1 SWR_MIC!), MUTE_CTL(0x0408) bit0=0, CTL=0x24, VOL=92! */
+    assert((hw.mmio[TB376FC_MIC_VA_MACRO_BASE + TB376FC_MIC_VA_DMIC_CLK_CTL] & 0x80u) == 0u);
+    assert((st.va_r94_rb & 0x80u) == 0u);
+    assert(hw.mmio[TB376FC_MIC_VA_MACRO_BASE + TB376FC_MIC_VA_SWR_MIC_CTL0] == 0xccu);
+    assert(hw.mmio[TB376FC_MIC_VA_MACRO_BASE + TB376FC_MIC_VA_SWR_MIC_CTL1] == 0xccu);
+    assert(hw.mmio[TB376FC_MIC_VA_MACRO_BASE + TB376FC_MIC_VA_SWR_MIC_CTL2] == 0xccu);
+    assert(hw.mmio[TB376FC_MIC_TX_MACRO_BASE + TB376FC_MIC_TX_TOP_CFG0] == 0x00u);
+    assert(hw.mmio[TB376FC_MIC_TX_MACRO_BASE + TB376FC_MIC_TX_PATH_SEC2] == 0x0au);
+    assert(hw.mmio[TB376FC_MIC_TX_MACRO_BASE + TB376FC_MIC_TX_INP_MUX_CFG0_BASE + 1u * 8u] == 0x05u);
+    assert(hw.mmio[TB376FC_MIC_TX_MACRO_BASE + TB376FC_MIC_TX_INP_MUX_CFG1_BASE + 1u * 8u] == 0x01u);
+    assert(hw.mmio[TB376FC_MIC_TX_MACRO_BASE + TB376FC_MIC_TX_INP_MUX_CFG0_BASE + 2u * 8u] == 0x06u);
+    assert(hw.mmio[TB376FC_MIC_TX_MACRO_BASE + TB376FC_MIC_TX_INP_MUX_CFG1_BASE + 2u * 8u] == 0x01u);
+    assert(hw.mmio[TB376FC_MIC_TX_MACRO_BASE + TB376FC_MIC_TX_PATH_CFG0_BASE + 2u * 0x80u] == 0xc0u);
+    assert(st.tx_dec2_cfg0_rb == 0xc0u);
+    assert((hw.mmio[TB376FC_MIC_TX_MACRO_BASE + TB376FC_MIC_TX_PATH_MUTE_CTL_BASE + 2u * 0x80u] & 0x01u) == 0u);
+    assert(hw.mmio[TB376FC_MIC_TX_MACRO_BASE + TB376FC_MIC_TX_PATH_CTL_BASE + 2u * 0x80u] == 0x24u);
+    assert(st.tx_dec2_ctl_rb == 0x24u);
+    assert(hw.mmio[TB376FC_MIC_TX_MACRO_BASE + TB376FC_MIC_TX_VOL_CTL_BASE + 2u * 0x80u] == TB376FC_MIC_TX_DEC_VOL_DEFAULT);
+    assert(hw.mmio[TB376FC_MIC_TX_MACRO_BASE + TB376FC_MIC_TX_VOL_CTL_BASE + 3u * 0x80u] == TB376FC_MIC_TX_DEC_VOL_DEFAULT);
+    assert(hw.mmio[TB376FC_MIC_TX_MACRO_BASE + TB376FC_MIC_TX_PATH_CFG1_BASE + 2u * 0x80u] == 0x01u);
+    /* Verify exact 1-bit PDM Slave DP1 (NO PCM-only 0x01d4/0x01cc/0x01c4!) + Master Port 3 (0x1368=1 bp_mode, 0x137c=0 si>>8)! */
+    assert(hw.wcdRegs.find(0x01d4u) == hw.wcdRegs.end());
+    assert(hw.wcdRegs.find(0x01ccu) == hw.wcdRegs.end());
+    assert(hw.wcdRegs.find(0x01c4u) == hw.wcdRegs.end());
+    assert(hw.wcdRegs[0x0130u] == 0x03u && hw.wcdRegs[0x0132u] == 0x01u &&
+           hw.wcdRegs[0x0136u] == 0xf0u && hw.wcdRegs[0x0137u] == 0x01u && hw.wcdRegs[0x0138u] == 0x01u);
+    assert(hw.mmio[TB376FC_MIC_SWR2_BASE + 0x1364u] == 0x03000001u);
+    assert(hw.mmio[TB376FC_MIC_SWR2_BASE + 0x1368u] == 0x01u);
+    assert(hw.mmio[TB376FC_MIC_SWR2_BASE + 0x1374u] == 0xf0u);
+    assert(hw.mmio[TB376FC_MIC_SWR2_BASE + 0x1378u] == 0x01u);
+    assert(hw.mmio[TB376FC_MIC_SWR2_BASE + 0x137cu] == 0x00u);
+    assert(hw.mmio.find(TB376FC_MIC_FORBID_SPK_I2C_START) == hw.mmio.end());
+    for (uint32_t spkPin = 6u; spkPin <= 9u; ++spkPin) {
+        assert(hw.mmio.find(TB376FC_MIC_LPI_TLMM_BASE + static_cast<uint64_t>(spkPin) * 0x1000ull) == hw.mmio.end());
+    }
+
+    /* 1d. Teardown mutes decimators & disables MICBIAS while preserving 2.8V code */
+    assert(tb376fc_mic_codec_teardown(&ops, &st) == TB376FC_MIC_OK);
+    assert(!st.initialized && !st.micbias_on);
+    assert(hw.wcdRegs[TB376FC_MIC_WCD939X_ANA_MICB1] == TB376FC_MIC_WCD939X_MICB_2800MV);
+    assert(hw.mmio[TB376FC_MIC_TX_MACRO_BASE + TB376FC_MIC_TX_PATH_CTL_BASE + 2u * 0x80u] == TB376FC_MIC_TX_DEC_CTL_MUTE);
+    assert(hw.speakerTouches == 0u);
+
+    /* 1e. VA_TX0 stereo route setup + teardown */
+    hw.initDefaults();
+    assert(tb376fc_mic_codec_setup(&ops, TB376FC_MIC_ROUTE_VA_TX0_STEREO, true, &st) == TB376FC_MIC_OK);
+    assert((hw.mmio[TB376FC_MIC_VA_MACRO_BASE + TB376FC_MIC_VA_DMIC_CLK_CTL] & 0x80u) == 0u);
+    assert(hw.mmio[TB376FC_MIC_VA_MACRO_BASE + TB376FC_MIC_VA_SWR_MIC_CTL0] == 0xccu);
+    assert(hw.mmio[TB376FC_MIC_VA_MACRO_BASE + TB376FC_MIC_VA_SWR_MIC_CTL1] == 0xccu);
+    assert(hw.mmio[TB376FC_MIC_VA_MACRO_BASE + TB376FC_MIC_VA_SWR_MIC_CTL2] == 0xccu);
+    assert(hw.mmio[TB376FC_MIC_VA_MACRO_BASE + TB376FC_MIC_VA_TX_PATH_CFG0_BASE] == 0xc0u);
+    assert(st.tx_dec2_cfg0_rb == 0xc0u);
+    assert(hw.mmio[TB376FC_MIC_VA_MACRO_BASE + TB376FC_MIC_VA_TX_PATH_CTL_BASE + 3u * 0x80u] == TB376FC_MIC_TX_DEC_CTL_48K_EN);
+    assert(hw.mmio[TB376FC_MIC_VA_MACRO_BASE + TB376FC_MIC_VA_TX_PATH_CTL_BASE + 1u * 0x80u] == TB376FC_MIC_TX_DEC_CTL_48K_EN);
+    assert(tb376fc_mic_codec_teardown(&ops, &st) == TB376FC_MIC_OK);
+    assert(hw.speakerTouches == 0u);
+
+    /* 1f. Verify every forbidden speaker PA is rejected */
+    const uint64_t spkPas[] = {
+        0x00a94000ull, 0x00a94100ull, 0x00a97fffull,
+        0x07766000ull, 0x07767000ull, 0x07768000ull, 0x07769000ull,
+        0x0f10c000ull, 0x0f10d000ull, 0x0f10f000ull, 0x0f126000ull,
+        0x0f180000ull, 0x0f190000ull, 0x0f193000ull, 0x0f1ab000ull, 0x0f1af000ull
+    };
+    for (uint64_t pa : spkPas) {
+        assert(tb376fc_mic_is_forbidden_speaker_pa(pa, 4ull));
+    }
+    /* Allowed mic PAs must NOT be flagged */
+    assert(!tb376fc_mic_is_forbidden_speaker_pa(0x0f18b000ull, 4ull)); /* TLMM 139 */
+    assert(!tb376fc_mic_is_forbidden_speaker_pa(0x0f196000ull, 4ull)); /* TLMM 150 */
+    assert(!tb376fc_mic_is_forbidden_speaker_pa(0x07760000ull, 4ull)); /* LPI 0 */
+    assert(!tb376fc_mic_is_forbidden_speaker_pa(0x0776e000ull, 4ull)); /* LPI 14 */
+    assert(!tb376fc_mic_is_forbidden_speaker_pa(TB376FC_MIC_SWR2_BASE, 4ull));
+    assert(!tb376fc_mic_is_forbidden_speaker_pa(TB376FC_MIC_VA_MACRO_BASE, 4ull));
+    assert(!tb376fc_mic_is_forbidden_speaker_pa(TB376FC_MIC_TX_MACRO_BASE, 4ull));
+}
+
+/* ========================================================================== */
+/* Test 2: GPR v0 + ADSP SPF TX Capture Graph & State Machine                 */
+/* ========================================================================== */
+
+static void testGprAndSpfTxCaptureSession() {
+    std::vector<uint8_t> dmaRing(TB376FC_MIC_DMA_RING_BYTES, 0u);
+    MockAdspTx adsp;
+    adsp.dmaMem = dmaRing.data();
+    adsp.dmaMemBytes = static_cast<uint32_t>(dmaRing.size());
+    const Tb376fcMicGprOps gops = adsp.makeOps();
+
+    /* 2a. Weak-hook absent degradation check (mux not ready => ERR_NOT_READY, no crash) */
+    adsp.ready = false;
+    Tb376fcMicSpfSession sess{};
+    assert(tb376fc_mic_spf_session_init(&sess, &gops, TB376FC_MIC_ROUTE_RXTX_TX3_STEREO,
+                                            TB376FC_MIC_FMT_S32_LE_2CH) == TB376FC_MIC_OK);
+    assert(tb376fc_mic_spf_session_open_and_start(&sess, 0x20000000u, TB376FC_MIC_DMA_RING_BYTES, 4u, 0u) ==
+           TB376FC_MIC_ERR_NOT_READY);
+    assert(sess.state == TB376FC_MIC_SPF_IDLE);
+    assert(!tb376fc_audio_mux_is_ready());
+    uint32_t dummyLen = 99u, dummyIova = 99u;
+    assert(tb376fc_audio_gpr_tx_send(dmaRing.data(), 24u) == TB376FC_MIC_ERR_NOT_READY);
+    assert(tb376fc_audio_gpr_tx_recv(dmaRing.data(), 64u, &dummyLen) == TB376FC_MIC_ERR_NOT_READY && dummyLen == 0u);
+    assert(tb376fc_audio_lpass_smmu_map_dma(0x90000000ull, 4096u, &dummyIova) == TB376FC_MIC_ERR_NOT_READY && dummyIova == 0u);
+    assert(tb376fc_audio_lpass_smmu_unmap_dma(0x20000000u, 4096u) == TB376FC_MIC_ERR_NOT_READY);
+
+    /* 2b. Full CODEC_DMA-LPAIF_RXTX-TX-3 Stereo session lifecycle */
+    adsp.ready = true;
+    assert(tb376fc_mic_spf_session_open_and_start(&sess, 0x20000000u, TB376FC_MIC_DMA_RING_BYTES, 8u, 0u) ==
+           TB376FC_MIC_OK);
+    assert(sess.state == TB376FC_MIC_SPF_STARTED);
+    assert(sess.mem_map_handle == adsp.memHandle);
+    assert(sess.va_clk_voted && sess.tx_clk_voted && sess.rx_tx_clk_voted && sess.hw_core_a6e_voted);
+    assert(adsp.mapped && adsp.graphDevOpened && adsp.graphStreamOpened && adsp.setCfgSeen && adsp.prepared && adsp.started);
+    assert(adsp.lastLpaifType == TB376FC_MIC_LPAIF_TYPE_RXTX);
+    assert(adsp.lastIntfIdx == TB376FC_MIC_CODEC_DMA_RXTX_TX3_INTF);
+    assert(adsp.lastChMask == 0x06u);
+
+    /* 2c. Stop & close releases clocks, unmaps SHMEM, closes graphs */
+    assert(tb376fc_mic_spf_session_stop_and_close(&sess, 8u, 0u) == TB376FC_MIC_OK);
+    assert(sess.state == TB376FC_MIC_SPF_STOPPED);
+    assert(!adsp.started && !adsp.mapped && !sess.va_clk_voted && !sess.tx_clk_voted &&
+           !sess.rx_tx_clk_voted && !sess.hw_core_a6e_voted && sess.mem_map_handle == 0u);
+
+    /* 2d. CODEC_DMA-LPAIF_VA-TX-0 Mono S16_LE session */
+    MockAdspTx adspVa;
+    adspVa.dmaMem = dmaRing.data();
+    adspVa.dmaMemBytes = static_cast<uint32_t>(dmaRing.size());
+    const Tb376fcMicGprOps gopsVa = adspVa.makeOps();
+    assert(tb376fc_mic_spf_session_init(&sess, &gopsVa, TB376FC_MIC_ROUTE_VA_TX0_MONO,
+                                            TB376FC_MIC_FMT_S16_LE_1CH) == TB376FC_MIC_OK);
+    assert(tb376fc_mic_spf_session_open_and_start(&sess, 0x20100000u, TB376FC_MIC_DMA_RING_BYTES, 8u, 0u) ==
+           TB376FC_MIC_OK);
+    assert(adspVa.lastLpaifType == TB376FC_MIC_LPAIF_TYPE_VA);
+    assert(adspVa.lastIntfIdx == TB376FC_MIC_CODEC_DMA_VA_TX0_INTF);
+    assert(adspVa.lastChMask == 0x01u);
+    assert(tb376fc_mic_spf_session_stop_and_close(&sess, 8u, 0u) == TB376FC_MIC_OK);
+}
+
+/* ========================================================================== */
+/* Test 3: End-to-End DMA Capture -> IOAudio2 Ring Producer, Stats & 24M PLL  */
+/* ========================================================================== */
+
+static void testDmaCaptureToIoAudio2RingAndPll() {
+    std::vector<uint8_t> dmaRing(TB376FC_MIC_DMA_RING_BYTES, 0u);
+    MockAdspTx adsp;
+    adsp.dmaMem = dmaRing.data();
+    adsp.dmaMemBytes = static_cast<uint32_t>(dmaRing.size());
+    const Tb376fcMicGprOps gops = adsp.makeOps();
+
+    Tb376fcMicSpfSession sess{};
+    assert(tb376fc_mic_spf_session_init(&sess, &gops, TB376FC_MIC_ROUTE_RXTX_TX3_STEREO,
+                                            TB376FC_MIC_FMT_S32_LE_2CH) == TB376FC_MIC_OK);
+    assert(tb376fc_mic_spf_session_open_and_start(&sess, 0x20000000u, TB376FC_MIC_DMA_RING_BYTES, 8u, 0u) ==
+           TB376FC_MIC_OK);
+
+    /* Allocate 15,360-frame IOAudio2 capture ring & 40B engine status */
+    std::vector<uint8_t> ioa2Buf(TB376FC_MIC_IO_BUFFER_BYTES, 0u);
+    Tb376fcMicPcmRing ring{};
+    assert(tb376fc_mic_ring_init(&ring, ioa2Buf.data(), TB376FC_MIC_IO_BUFFER_FRAMES,
+                                     TB376FC_MIC_FRAME_BYTES_S32_2CH) == TB376FC_MIC_OK);
+    volatile Tb376fcMicIoAudio2EngineStatus engStatus{};
+    const uint64_t t0 = UINT64_C(1000000000);
+    const uint64_t seed = 2ull;
+    tb376fc_mic_zero_ts_reset(&engStatus, t0, seed);
+
+    Tb376fcMicGainState gs{};
+    tb376fc_mic_gain_init(&gs, 100u, false);
+    std::vector<uint8_t> convBuf(TB376FC_MIC_PERIOD_BYTES_S32, 0u);
+
+    uint64_t anchor = t0, lastHost = t0, lastWrap = 0ull, pendingObs = 0ull, nzTotal = 0ull;
+    uint32_t wrapsPublished = 0u;
+    const uint32_t kTotalPeriods = 160u; /* 1.6 seconds = 5 exact 320 ms wraps @ 48 kHz */
+
+    for (uint32_t p = 0u; p < kTotalPeriods; ++p) {
+        const uint32_t slot = p % TB376FC_MIC_DMA_SLOTS;
+        const uint32_t off = slot * TB376FC_MIC_PERIOD_BYTES_S32;
+        uint32_t tok = 0u;
+        assert(tb376fc_mic_spf_session_post_rx_buf(&sess, off, TB376FC_MIC_PERIOD_BYTES_S32, &tok) ==
+               TB376FC_MIC_OK);
+
+        Tb376fcMicRdDoneInfo done{};
+        bool got = false;
+        assert(tb376fc_mic_spf_session_poll_rx_done(&sess, &done, &got) == TB376FC_MIC_OK && got);
+        assert(done.token == tok && done.actual_data_size == TB376FC_MIC_PERIOD_BYTES_S32 && done.status == 0u);
+
+        const uint8_t *slotPtr = dmaRing.data() + done.buf_addr_lsw + done.offset;
+        Tb376fcMicPcmStats stats{};
+        assert(tb376fc_mic_analyze_pcm(slotPtr, TB376FC_MIC_FMT_S32_LE_2CH,
+                                           TB376FC_MIC_PERIOD_FRAMES, &stats) == TB376FC_MIC_OK);
+        assert(stats.ambient_detected);
+        assert(stats.nonzero_frames > 450u);
+        assert(stats.rms_abs > 40000000u && stats.peak_abs >= stats.rms_abs);
+        assert(stats.clipped_samples == 0u);
+        assert(std::abs(stats.dc_mean_ch0) < 10000000);
+
+        assert(tb376fc_mic_convert_pcm(&gs, slotPtr, TB376FC_MIC_FMT_S32_LE_2CH,
+                                           convBuf.data(), TB376FC_MIC_FMT_S32_LE_2CH,
+                                           TB376FC_MIC_PERIOD_FRAMES) == TB376FC_MIC_OK);
+        const uint32_t nz = tb376fc_mic_ioa2_produce_period(
+            &ring, &engStatus, convBuf.data(), TB376FC_MIC_PERIOD_FRAMES, &nzTotal);
+        assert(nz > 450u);
+
+        /* Simulate 24 MHz wall clock (tpf=500) with +/-400 us OS poll jitter */
+        const uint64_t capturedFrames = static_cast<uint64_t>(p + 1u) * TB376FC_MIC_PERIOD_FRAMES;
+        const int64_t jitterTicks = (static_cast<int64_t>((p * 17u) % 19u) - 4) * 1200; /* -200..+750 us */
+        const uint64_t nowTicks = t0 + capturedFrames * TB376FC_MIC_TICKS_PER_FRAME_24M +
+                                  static_cast<uint64_t>((jitterTicks > 0) ? jitterTicks : 0);
+        const uint64_t prevSt = engStatus.sample_time;
+        const uint64_t prevHt = engStatus.host_time;
+        if (tb376fc_mic_zero_ts_advance_pll(
+                &engStatus, capturedFrames, nowTicks, TB376FC_MIC_IO_BUFFER_FRAMES,
+                seed, &anchor, &lastHost, &lastWrap, &pendingObs, TB376FC_MIC_TICKS_PER_FRAME_24M)) {
+            wrapsPublished += 1u;
+            assert(engStatus.sample_time > prevSt);
+            assert(engStatus.host_time > prevHt);
+            assert(engStatus.host_time <= nowTicks); /* HALS_IOClock.cpp:105 invariant! */
+            assert(engStatus.seed == seed);
+        }
+    }
+    assert(ring.total_frames_written == static_cast<uint64_t>(kTotalPeriods) * TB376FC_MIC_PERIOD_FRAMES);
+    assert(engStatus.input_position == ring.total_frames_written);
+    assert(nzTotal > 70000ull);
+    assert(wrapsPublished == 5u);
+    assert(sess.dma_errors == 0u);
+
+    /* Verify S32_LE -> S16_LE 2-ch conversion + mute ramp */
+    std::vector<uint8_t> s16Out(TB376FC_MIC_PERIOD_BYTES_S16, 0u);
+    assert(tb376fc_mic_convert_pcm(&gs, dmaRing.data(), TB376FC_MIC_FMT_S32_LE_2CH,
+                                       s16Out.data(), TB376FC_MIC_FMT_S16_LE_2CH,
+                                       TB376FC_MIC_PERIOD_FRAMES) == TB376FC_MIC_OK);
+    Tb376fcMicPcmStats st16{};
+    assert(tb376fc_mic_analyze_pcm(s16Out.data(), TB376FC_MIC_FMT_S16_LE_2CH,
+                                       TB376FC_MIC_PERIOD_FRAMES, &st16) == TB376FC_MIC_OK);
+    assert(st16.ambient_detected && st16.rms_abs > 500u && st16.clipped_samples == 0u);
+
+    /* Verify J820AP AID2029 4-ch S32_LE & S16_LE upmix (L,R -> L,R,L,R) and 245,760 B ring */
+    std::vector<uint8_t> s32Quad(TB376FC_MIC_PERIOD_BYTES_S32_4CH, 0u);
+    assert(tb376fc_mic_convert_pcm(&gs, dmaRing.data(), TB376FC_MIC_FMT_S32_LE_2CH,
+                                       s32Quad.data(), TB376FC_MIC_FMT_S32_LE_4CH,
+                                       TB376FC_MIC_PERIOD_FRAMES) == TB376FC_MIC_OK);
+    for (uint32_t f = 0u; f < TB376FC_MIC_PERIOD_FRAMES; ++f) {
+        const uint8_t *q = s32Quad.data() + static_cast<size_t>(f) * TB376FC_MIC_FRAME_BYTES_S32_4CH;
+        const uint32_t c0 = rdLe32(q + 0u);
+        const uint32_t c1 = rdLe32(q + 4u);
+        const uint32_t c2 = rdLe32(q + 8u);
+        const uint32_t c3 = rdLe32(q + 12u);
+        assert(c2 == c0 && c3 == c1);
+    }
+    Tb376fcMicPcmStats stQuad{};
+    assert(tb376fc_mic_analyze_pcm(s32Quad.data(), TB376FC_MIC_FMT_S32_LE_4CH,
+                                       TB376FC_MIC_PERIOD_FRAMES, &stQuad) == TB376FC_MIC_OK);
+    assert(stQuad.ambient_detected && stQuad.nonzero_frames > 450u && stQuad.clipped_samples == 0u);
+
+    std::vector<uint8_t> ioa2QuadBuf(TB376FC_MIC_IO_BUFFER_BYTES_4CH, 0u);
+    Tb376fcMicPcmRing quadRing{};
+    assert(tb376fc_mic_ring_init(&quadRing, ioa2QuadBuf.data(), TB376FC_MIC_IO_BUFFER_FRAMES,
+                                     TB376FC_MIC_FRAME_BYTES_S32_4CH) == TB376FC_MIC_OK);
+    uint64_t quadNz = 0ull;
+    const uint32_t qProduced = tb376fc_mic_ioa2_produce_period(
+        &quadRing, nullptr, s32Quad.data(), TB376FC_MIC_PERIOD_FRAMES, &quadNz);
+    assert(qProduced > 450u && quadNz == static_cast<uint64_t>(qProduced));
+
+    std::vector<uint8_t> s16Quad(TB376FC_MIC_PERIOD_BYTES_S16_4CH, 0u);
+    assert(tb376fc_mic_convert_pcm(&gs, dmaRing.data(), TB376FC_MIC_FMT_S32_LE_2CH,
+                                       s16Quad.data(), TB376FC_MIC_FMT_S16_LE_4CH,
+                                       TB376FC_MIC_PERIOD_FRAMES) == TB376FC_MIC_OK);
+    Tb376fcMicPcmStats stQuad16{};
+    assert(tb376fc_mic_analyze_pcm(s16Quad.data(), TB376FC_MIC_FMT_S16_LE_4CH,
+                                       TB376FC_MIC_PERIOD_FRAMES, &stQuad16) == TB376FC_MIC_OK);
+    assert(stQuad16.ambient_detected && stQuad16.rms_abs > 500u && stQuad16.clipped_samples == 0u);
+
+    /* Verify pure-integer 1-pole DC blocker strips ~+1.8e9 / -2.0e9 WCD939x DC offset cleanly without pop */
+    Tb376fcMicGainState dcGs{};
+    tb376fc_mic_gain_init(&dcGs, 100u, false);
+    dcGs.current_gain_q15 = TB376FC_MIC_Q15_UNITY;
+    dcGs.dc_block_enable = true;
+    std::vector<int32_t> dcBiased(TB376FC_MIC_PERIOD_FRAMES * 2u, 0);
+    for (uint32_t f = 0u; f < TB376FC_MIC_PERIOD_FRAMES; ++f) {
+        const int32_t ac = static_cast<int32_t>(
+            std::sin(2.0 * 3.14159265358979323846 * 1000.0 * static_cast<double>(f) / 48000.0) * 50000000.0);
+        dcBiased[f * 2u + 0u] = 1800000000 + ac;
+        dcBiased[f * 2u + 1u] = -1950000000 - ac;
+    }
+    std::vector<uint8_t> dcCleanOut(TB376FC_MIC_PERIOD_BYTES_S16_4CH, 0u);
+    /* Run 6 periods (~60 ms) so filter settles completely, checking sample 0 pop on period 0 */
+    for (uint32_t p = 0u; p < 6u; ++p) {
+        assert(tb376fc_mic_convert_pcm(&dcGs, dcBiased.data(), TB376FC_MIC_FMT_S32_LE_2CH,
+                                           dcCleanOut.data(), TB376FC_MIC_FMT_S16_LE_4CH,
+                                           TB376FC_MIC_PERIOD_FRAMES) == TB376FC_MIC_OK);
+        if (p == 0u) {
+            const int16_t firstS0 = static_cast<int16_t>(
+                static_cast<uint16_t>(dcCleanOut[0]) | (static_cast<uint16_t>(dcCleanOut[1]) << 8));
+            assert(firstS0 == 0);
+        }
+    }
+    Tb376fcMicPcmStats stDcClean{};
+    assert(tb376fc_mic_analyze_pcm(dcCleanOut.data(), TB376FC_MIC_FMT_S16_LE_4CH,
+                                       TB376FC_MIC_PERIOD_FRAMES, &stDcClean) == TB376FC_MIC_OK);
+    assert(stDcClean.ambient_detected);
+    assert(stDcClean.clipped_samples == 0u);
+    assert(stDcClean.peak_abs > 500u && stDcClean.peak_abs < 1200u);
+    assert(std::abs(stDcClean.dc_mean_ch0) < 32 && std::abs(stDcClean.dc_mean_ch1) < 32);
+
+    /* Verify silence, DC-stuck rail, and clipping detection */
+    std::vector<int32_t> silent(TB376FC_MIC_PERIOD_FRAMES * 2u, 0);
+    Tb376fcMicPcmStats stSil{};
+    assert(tb376fc_mic_analyze_pcm(silent.data(), TB376FC_MIC_FMT_S32_LE_2CH,
+                                       TB376FC_MIC_PERIOD_FRAMES, &stSil) == TB376FC_MIC_OK);
+    assert(!stSil.ambient_detected && stSil.nonzero_frames == 0u && stSil.peak_abs == 0u);
+
+    std::vector<int32_t> dcStuck(TB376FC_MIC_PERIOD_FRAMES * 2u, 0x7fffffff);
+    Tb376fcMicPcmStats stDc{};
+    assert(tb376fc_mic_analyze_pcm(dcStuck.data(), TB376FC_MIC_FMT_S32_LE_2CH,
+                                       TB376FC_MIC_PERIOD_FRAMES, &stDc) == TB376FC_MIC_OK);
+    assert(!stDc.ambient_detected);
+    assert(stDc.clipped_samples == TB376FC_MIC_PERIOD_FRAMES * 2u);
+    assert(stDc.dc_mean_ch0 == 0x7fffffff);
+
+    /* Verify 19.2 MHz (tpf=400) PLL future-timestamp deferral */
+    volatile Tb376fcMicIoAudio2EngineStatus st19{};
+    tb376fc_mic_zero_ts_reset(&st19, t0, 7ull);
+    uint64_t a19 = t0, lh19 = t0, lw19 = 0ull, po19 = 0ull;
+    const uint64_t earlyNow = t0 + TB376FC_MIC_IO_BUFFER_FRAMES * 400ull - 80000ull; /* 4.16 ms early */
+    /* First poll is too early -> PLL must defer rather than publish host_time > now */
+    const bool pubEarly = tb376fc_mic_zero_ts_advance_pll(
+        &st19, TB376FC_MIC_IO_BUFFER_FRAMES, earlyNow, TB376FC_MIC_IO_BUFFER_FRAMES,
+        7ull, &a19, &lh19, &lw19, &po19, TB376FC_MIC_TICKS_PER_FRAME_19M2);
+    assert(!pubEarly && st19.sample_time == 0ull && po19 != 0ull);
+    const uint64_t onTime = t0 + TB376FC_MIC_IO_BUFFER_FRAMES * 400ull + 1000ull;
+    const bool pubOk = tb376fc_mic_zero_ts_advance_pll(
+        &st19, TB376FC_MIC_IO_BUFFER_FRAMES, onTime, TB376FC_MIC_IO_BUFFER_FRAMES,
+        7ull, &a19, &lh19, &lw19, &po19, TB376FC_MIC_TICKS_PER_FRAME_19M2);
+    assert(pubOk && st19.sample_time == TB376FC_MIC_IO_BUFFER_FRAMES && st19.host_time <= onTime);
+
+    assert(tb376fc_mic_spf_session_stop_and_close(&sess, 8u, 0u) == TB376FC_MIC_OK);
+}
+
+/* ========================================================================== */
+/* Test 4: Forbidden PA, WC Safety & Adversarial Corrupted GPR/DMA Inputs     */
+/* ========================================================================== */
+
+static void testAdversarialAndSafetyGuards() {
+    /* 4a. Forbidden PA boundaries & 64-bit wraparound */
+    assert(tb376fc_mic_is_forbidden_pa(0x0f000000ull, 4ull));
+    assert(tb376fc_mic_is_forbidden_pa(0x0f0ffffcull, 4ull));
+    assert(!tb376fc_mic_is_forbidden_pa(0x0f100000ull, 4ull));
+    assert(tb376fc_mic_is_forbidden_pa(0xfc800000ull, 4ull));
+    assert(tb376fc_mic_is_forbidden_pa(0xfc7ffff0ull, 32ull)); /* straddling start */
+    assert(tb376fc_mic_is_forbidden_pa(0x9f4110000ull, 4096ull));
+    assert(tb376fc_mic_is_forbidden_pa(UINT64_MAX - 8ull, 32ull)); /* overflow */
+
+    /* 4b. SHMEM_MAP & RD_SH_MEM_V2 bounds / alignment / forbidden-PA rejection */
+    uint8_t pkt[256];
+    uint32_t plen = 0u;
+    assert(tb376fc_mic_spf_build_shmem_map(1u, 0x2002u, 1u, 0xfc800000ull, 1u, 4096u, pkt, sizeof(pkt), &plen) ==
+           TB376FC_MIC_ERR_FORBIDDEN_PA);
+    assert(tb376fc_mic_spf_build_shmem_map(1u, 0x2002u, 1u, 0x20000004ull, 1u, 4096u, pkt, sizeof(pkt), &plen) ==
+           TB376FC_MIC_ERR_BOUNDS); /* not 4K aligned */
+    assert(tb376fc_mic_spf_build_shmem_map(1u, 0x2002u, 1u, 0x100000000ull, 1u, 4096u, pkt, sizeof(pkt), &plen) ==
+           TB376FC_MIC_ERR_BOUNDS); /* >= 4 GiB */
+    assert(tb376fc_mic_spf_build_rd_shmem_v2(0x2002u, 0x4029u, 1u, 0u, 0x1000u, 0u, 3840u, pkt, sizeof(pkt), &plen) ==
+           TB376FC_MIC_ERR_BOUNDS); /* handle == 0 */
+    assert(tb376fc_mic_spf_build_rd_shmem_v2(0x2002u, 0x4029u, 1u, 0x1234u, 0x1000u, 0u, 3u, pkt, sizeof(pkt), &plen) ==
+           TB376FC_MIC_ERR_BOUNDS); /* odd byte size */
+    assert(tb376fc_mic_spf_build_rd_shmem_v2(0x2002u, 0x4029u, 1u, 0x1234u, 0xfc800000ull, 0u, 3840u, pkt, sizeof(pkt), &plen) ==
+           TB376FC_MIC_ERR_FORBIDDEN_PA);
+
+    /* 4c. Adversarial corrupted GPR / RD_DONE_V2 packets */
+    Tb376fcMicGprHdr h{};
+    const uint8_t *pl = nullptr;
+    uint32_t plLen = 0u;
+    uint8_t bad[64] = {};
+    assert(tb376fc_mic_gpr_decode(bad, 12u, &h, &pl, &plLen) == TB376FC_MIC_ERR_GPR); /* truncated */
+    wrLe32(bad, (64u << 8) | (6u << 4) | 1u); /* bad version = 1 */
+    assert(tb376fc_mic_gpr_decode(bad, sizeof(bad), &h, &pl, &plLen) == TB376FC_MIC_ERR_GPR);
+    wrLe32(bad, (128u << 8) | (6u << 4) | 0u); /* declared sz > pkt_len */
+    assert(tb376fc_mic_gpr_decode(bad, sizeof(bad), &h, &pl, &plLen) == TB376FC_MIC_ERR_GPR);
+    wrLe32(bad, (24u << 8) | (4u << 4) | 0u); /* hdr_words < 6 */
+    assert(tb376fc_mic_gpr_decode(bad, sizeof(bad), &h, &pl, &plLen) == TB376FC_MIC_ERR_GPR);
+
+    /* Valid GPR header with RD_DONE_V2 payload, then mutate handle & actual_data_size */
+    uint8_t rdDonePkt[64] = {};
+    wrLe32(rdDonePkt + 0u, (60u << 8) | (6u << 4) | 0u);
+    wrLe32(rdDonePkt + 20u, TB376FC_MIC_DATA_RSP_RD_SH_MEM_DONE_V2);
+    wrLe32(rdDonePkt + 24u + 12u, 0xdeadbeefu); /* mismatched handle */
+    wrLe32(rdDonePkt + 24u + 16u, 3840u);
+    Tb376fcMicRdDoneInfo info{};
+    assert(tb376fc_mic_spf_parse_rd_done_v2(rdDonePkt, 60u, 0x55aa1001u, 65536u, &info) ==
+           TB376FC_MIC_ERR_DMA);
+    /* Fix handle, overflow actual_data_size past DMA ring */
+    wrLe32(rdDonePkt + 24u + 12u, 0x55aa1001u);
+    wrLe32(rdDonePkt + 24u + 16u, 80000u);
+    assert(tb376fc_mic_spf_parse_rd_done_v2(rdDonePkt, 60u, 0x55aa1001u, 65536u, &info) ==
+           TB376FC_MIC_ERR_BOUNDS);
+    /* Verify large timestamp_lsw at +20 (> DMA ring size!) is NOT misread as offset */
+    wrLe32(rdDonePkt + 24u + 16u, 3840u);
+    wrLe32(rdDonePkt + 24u + 20u, 0x12345678u);
+    wrLe32(rdDonePkt + 24u + 24u, 0x00000001u);
+    wrLe32(rdDonePkt + 24u + 28u, 0x80000000u);
+    assert(tb376fc_mic_spf_parse_rd_done_v2(rdDonePkt, 60u, 0x55aa1001u, 65536u, &info) ==
+           TB376FC_MIC_OK);
+    assert(info.offset == 0u && info.actual_data_size == 3840u &&
+           info.timestamp_us == UINT64_C(0x0000000112345678) && info.flags == 0x80000000u);
+    /* Truncated RD_DONE payload (only 20 B instead of >= 32 B) */
+    wrLe32(rdDonePkt + 0u, (44u << 8) | (6u << 4) | 0u);
+    assert(tb376fc_mic_spf_parse_rd_done_v2(rdDonePkt, 44u, 0x55aa1001u, 65536u, &info) ==
+           TB376FC_MIC_ERR_GPR);
+}
+
+}  // namespace
+
+int main() {
+    testCodecSwr2AndSpeakerSafety();
+    testGprAndSpfTxCaptureSession();
+    testDmaCaptureToIoAudio2RingAndPll();
+    testAdversarialAndSafetyGuards();
+    std::printf(
+        "PASS [test_mic_tx]: 4/4 suites PASS (WCD939x/SWR2/VA-TX + 0 speaker touches, "
+        "GPR/SPF TX CODEC_DMA_SOURCE->RD_SH_MEM_EP, DMA->IOAudio2 ring/stats/24MHz-PLL, "
+        "forbidden-PA & adversarial corrupted GPR/DMA)\n");
+    return 0;
+}
