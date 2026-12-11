@@ -73,7 +73,7 @@ diff --git a/ArmCpu.cpp b/ArmCpu.cpp
 +  cleanToMemory (LowResetVectorBase, 0x10000);
 +  cleanToMemory (reinterpret_cast<const void *> (reinterpret_cast<uintptr_t> (ResetHandlerData) & ~0xfffULL), 0x2000);
 +  cleanToMemory (reinterpret_cast<const void *> (reinterpret_cast<uintptr_t> (&cpu_ttep) & ~0xfffULL), 0x2000);
-+  cleanToMemory (bootstrap_pagetables, 0x10000);
++  cleanToMemory (bootstrap_pagetables, 0x18000);
 +  cleanToMemory (CpuDataEntries, 0x1000);
 +  cleanToMemory (lowGlo, 0x1000);
 +  if (cpu_tte != nullptr) { cleanToMemory (cpu_tte, 0x4000); }

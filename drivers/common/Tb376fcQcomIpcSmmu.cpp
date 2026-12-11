@@ -2792,6 +2792,40 @@ static void freePtPageByPa(Tb376fcIpc2SmmuDomain *dom, uint64_t tablePa) {
     }
 }
 
+static void deferFreePtPageByPa(
+    const Tb376fcIpc2SmmuDomain *dom,
+    uint64_t tablePa,
+    uint64_t deferredMask[TB376FC_IPC2_SMMU_MAX_POOL_PAGES / 64u],
+    bool *hasDeferred) {
+    const int32_t idx = ptPaToIndex(dom, tablePa);
+    if (idx <= 0) {
+        return;
+    }
+    const uint32_t u = static_cast<uint32_t>(idx);
+    if (u >= TB376FC_IPC2_SMMU_MAX_POOL_PAGES) {
+        return;
+    }
+    deferredMask[u / 64u] |= (UINT64_C(1) << (u & 63u));
+    if (hasDeferred) {
+        *hasDeferred = true;
+    }
+}
+
+static void releaseDeferredPtPages(
+    Tb376fcIpc2SmmuDomain *dom,
+    const uint64_t deferredMask[TB376FC_IPC2_SMMU_MAX_POOL_PAGES / 64u]) {
+    const uint32_t limit = (dom->total_pages < TB376FC_IPC2_SMMU_MAX_POOL_PAGES)
+        ? dom->total_pages
+        : TB376FC_IPC2_SMMU_MAX_POOL_PAGES;
+    for (uint32_t idx = 1u; idx < limit; ++idx) {
+        if ((deferredMask[idx / 64u] & (UINT64_C(1) << (idx & 63u))) != 0ull) {
+            const uint64_t pa =
+                dom->pool_phys + static_cast<uint64_t>(idx) * TB376FC_IPC2_SMMU_PAGE_SIZE;
+            freePtPageByPa(dom, pa);
+        }
+    }
+}
+
 static bool tableIsAllZero(const uint64_t *tbl) {
     for (uint32_t i = 0u; i < 512u; ++i) {
         if (tbl[i] != 0ull) {
@@ -3108,17 +3142,38 @@ extern "C" int tb376fc_ipc2_smmu_map_4k(
     const uint32_t l2Idx = static_cast<uint32_t>((iova >> 21) & 0x1ffull);
     const uint32_t l3Idx = static_cast<uint32_t>((iova >> 12) & 0x1ffull);
 
+    uint64_t *l1 = ptPageVirt(dom, 0u);
+    if (!l1) {
+        return TB376FC_IPC2_ERR_NOT_READY;
+    }
+    const bool l2WasEmpty = (l1[l1Idx] == 0ull);
     uint64_t *l2 = nullptr;
     int rc = ensureL2(dom, l1Idx, &l2);
     if (rc != TB376FC_IPC2_OK) {
         return rc;
     }
+    const bool l3WasEmpty = (l2[l2Idx] == 0ull);
     uint64_t *l3 = nullptr;
     rc = ensureL3(dom, l2, l2Idx, &l3);
     if (rc != TB376FC_IPC2_OK) {
+        if (l2WasEmpty && tableIsAllZero(l2)) {
+            const uint64_t l2Pa = l1[l1Idx] & TB376FC_IPC2_LPAE_ADDR_4K_MASK;
+            l1[l1Idx] = 0ull;
+            freePtPageByPa(dom, l2Pa);
+        }
         return rc;
     }
     if ((l3[l3Idx] & 0x1ull) != 0ull) {
+        if (l3WasEmpty && tableIsAllZero(l3)) {
+            const uint64_t l3Pa = l2[l2Idx] & TB376FC_IPC2_LPAE_ADDR_4K_MASK;
+            l2[l2Idx] = 0ull;
+            freePtPageByPa(dom, l3Pa);
+            if (l2WasEmpty && tableIsAllZero(l2)) {
+                const uint64_t l2Pa = l1[l1Idx] & TB376FC_IPC2_LPAE_ADDR_4K_MASK;
+                l1[l1Idx] = 0ull;
+                freePtPageByPa(dom, l2Pa);
+            }
+        }
         return TB376FC_IPC2_ERR_ALREADY_MAPPED;
     }
     const uint64_t pte = (pa & TB376FC_IPC2_LPAE_ADDR_4K_MASK) | leafAttrs | UINT64_C(0x3);
@@ -3167,6 +3222,7 @@ extern "C" int tb376fc_ipc2_smmu_map_range(
     uint64_t curIova = iova;
     uint64_t curPa = pa;
     uint64_t rem = bytes;
+    int mapRc = TB376FC_IPC2_OK;
     while (rem > 0ull) {
         if (allow_2m_blocks &&
             rem >= TB376FC_IPC2_SMMU_BLOCK_2M_SIZE &&
@@ -3177,10 +3233,12 @@ extern "C" int tb376fc_ipc2_smmu_map_range(
             uint64_t *l2 = nullptr;
             const int rc = ensureL2(dom, l1Idx, &l2);
             if (rc != TB376FC_IPC2_OK) {
-                return rc;
+                mapRc = rc;
+                break;
             }
             if ((l2[l2Idx] & 0x1ull) != 0ull) {
-                return TB376FC_IPC2_ERR_ALREADY_MAPPED;
+                mapRc = TB376FC_IPC2_ERR_ALREADY_MAPPED;
+                break;
             }
             l2[l2Idx] = (curPa & TB376FC_IPC2_LPAE_ADDR_2M_MASK) | leafAttrs | UINT64_C(0x1);
             dom->mapped_2m_blocks += 1u;
@@ -3190,12 +3248,19 @@ extern "C" int tb376fc_ipc2_smmu_map_range(
         } else {
             const int rc = tb376fc_ipc2_smmu_map_4k(dom, curIova, curPa, perm, attr);
             if (rc != TB376FC_IPC2_OK) {
-                return rc;
+                mapRc = rc;
+                break;
             }
             curIova += TB376FC_IPC2_SMMU_PAGE_SIZE;
             curPa += TB376FC_IPC2_SMMU_PAGE_SIZE;
             rem -= TB376FC_IPC2_SMMU_PAGE_SIZE;
         }
+    }
+    if (mapRc != TB376FC_IPC2_OK) {
+        if (curIova > iova) {
+            (void)tb376fc_ipc2_smmu_unmap_range(dom, nullptr, iova, curIova - iova);
+        }
+        return mapRc;
     }
     return TB376FC_IPC2_OK;
 }
@@ -3294,6 +3359,11 @@ extern "C" int tb376fc_ipc2_smmu_unmap_range(
     if (!l1) {
         return TB376FC_IPC2_ERR_NOT_READY;
     }
+    uint64_t deferredFreeMask[TB376FC_IPC2_SMMU_MAX_POOL_PAGES / 64u];
+    zeroMem(deferredFreeMask, sizeof(deferredFreeMask));
+    bool hasDeferredFree = false;
+    bool mutated = false;
+    int unmapRc = TB376FC_IPC2_OK;
     uint64_t curIova = iova;
     uint64_t rem = bytes;
     while (rem > 0ull) {
@@ -3302,26 +3372,30 @@ extern "C" int tb376fc_ipc2_smmu_unmap_range(
         const uint32_t l3Idx = static_cast<uint32_t>((curIova >> 12) & 0x1ffull);
         const uint64_t l1d = l1[l1Idx];
         if ((l1d & 0x3ull) != 0x3ull) {
-            return TB376FC_IPC2_ERR_NOT_FOUND;
+            unmapRc = TB376FC_IPC2_ERR_NOT_FOUND;
+            break;
         }
         const uint64_t l2Pa = l1d & TB376FC_IPC2_LPAE_ADDR_4K_MASK;
         uint64_t *l2 = ptPaToVirt(dom, l2Pa);
         if (!l2) {
-            return TB376FC_IPC2_ERR_FORMAT;
+            unmapRc = TB376FC_IPC2_ERR_FORMAT;
+            break;
         }
         const uint64_t l2d = l2[l2Idx];
         if ((l2d & 0x3ull) == 0x1ull) {
             if ((curIova & TB376FC_IPC2_SMMU_BLOCK_2M_MASK) != 0ull ||
                 rem < TB376FC_IPC2_SMMU_BLOCK_2M_SIZE) {
-                return TB376FC_IPC2_ERR_BOUNDS;
+                unmapRc = TB376FC_IPC2_ERR_BOUNDS;
+                break;
             }
             l2[l2Idx] = 0ull;
+            mutated = true;
             if (dom->mapped_2m_blocks > 0u) {
                 dom->mapped_2m_blocks -= 1u;
             }
             if (tableIsAllZero(l2)) {
                 l1[l1Idx] = 0ull;
-                freePtPageByPa(dom, l2Pa);
+                deferFreePtPageByPa(dom, l2Pa, deferredFreeMask, &hasDeferredFree);
             }
             curIova += TB376FC_IPC2_SMMU_BLOCK_2M_SIZE;
             rem -= TB376FC_IPC2_SMMU_BLOCK_2M_SIZE;
@@ -3329,37 +3403,48 @@ extern "C" int tb376fc_ipc2_smmu_unmap_range(
             const uint64_t l3Pa = l2d & TB376FC_IPC2_LPAE_ADDR_4K_MASK;
             uint64_t *l3 = ptPaToVirt(dom, l3Pa);
             if (!l3) {
-                return TB376FC_IPC2_ERR_FORMAT;
+                unmapRc = TB376FC_IPC2_ERR_FORMAT;
+                break;
             }
             if ((l3[l3Idx] & 0x3ull) != 0x3ull) {
-                return TB376FC_IPC2_ERR_NOT_FOUND;
+                unmapRc = TB376FC_IPC2_ERR_NOT_FOUND;
+                break;
             }
             l3[l3Idx] = 0ull;
+            mutated = true;
             if (dom->mapped_4k_pages > 0u) {
                 dom->mapped_4k_pages -= 1u;
             }
             if (tableIsAllZero(l3)) {
                 l2[l2Idx] = 0ull;
-                freePtPageByPa(dom, l3Pa);
+                deferFreePtPageByPa(dom, l3Pa, deferredFreeMask, &hasDeferredFree);
                 if (tableIsAllZero(l2)) {
                     l1[l1Idx] = 0ull;
-                    freePtPageByPa(dom, l2Pa);
+                    deferFreePtPageByPa(dom, l2Pa, deferredFreeMask, &hasDeferredFree);
                 }
             }
             curIova += TB376FC_IPC2_SMMU_PAGE_SIZE;
             rem -= TB376FC_IPC2_SMMU_PAGE_SIZE;
         } else {
-            return TB376FC_IPC2_ERR_NOT_FOUND;
+            unmapRc = TB376FC_IPC2_ERR_NOT_FOUND;
+            break;
         }
     }
 
-    if (ops && dom->hw_programmed) {
+    int syncRc = TB376FC_IPC2_OK;
+    if (mutated && ops && dom->hw_programmed) {
         if (ops->cache_clean) {
             ops->cache_clean(ops->ctx, dom->pool_virt, dom->pool_phys, dom->pool_bytes);
         }
-        return tb376fc_ipc2_smmu_tlb_sync(ops, dom);
+        syncRc = tb376fc_ipc2_smmu_tlb_sync(ops, dom);
     }
-    return TB376FC_IPC2_OK;
+    if (hasDeferredFree && syncRc == TB376FC_IPC2_OK) {
+        releaseDeferredPtPages(dom, deferredFreeMask);
+    }
+    if (unmapRc != TB376FC_IPC2_OK) {
+        return unmapRc;
+    }
+    return syncRc;
 }
 
 extern "C" int tb376fc_ipc2_smmu_walk(
@@ -4047,8 +4132,8 @@ static int xnuSmcCall(void *raw, const Tb376fcIpc2SmcReq *req, Tb376fcIpc2SmcRes
         "dsb sy\n "
         "smc #0\n "
         "dsb sy\n "
-        : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x6)
-        : "r"(x4), "r"(x5)
+        : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4), "+r"(x5), "+r"(x6)
+        :
         : "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
     resp->status = static_cast<int64_t>(x0);
     resp->ret[0] = x1;

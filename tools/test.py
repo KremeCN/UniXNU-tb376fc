@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Unified host test, header syntax, and repository hygiene runner for UniXNU-tb376fc.
 
-Compiles and executes all 45 standalone driver ASan+UBSan suites, strict ISO C11/C++17
+Compiles and executes all 46 standalone driver ASan+UBSan suites, strict ISO C11/C++17
 header checks, and repository hygiene gates strictly inside a temporary directory
 (leaving zero build artifacts in the working tree).
 """
@@ -186,6 +186,18 @@ def _build_registry() -> list[SuiteSpec]:
                 '#include "Tb376fcTddiLpwg.h"\n'
                 "int sens_in_c11_ok(void) { return TB376FC_IMU_OK; }\n"
             ),
+        ),
+
+        # --- Common (1 suite) ---
+        SuiteSpec(
+            name="test_qcom_ipc_smmu",
+            subsystem="common",
+            kind="test",
+            description="QCOM IPC/SMMU page-table unmap flush, sync fail-closed & rollback (6 tests)",
+            needs_shared=("qcom_ipc",),
+            defines=("TB376FC_IPC2_HOST_TEST=1",),
+            includes=("drivers/common",),
+            sources=("drivers/common/tests/test_qcom_ipc_smmu.cpp",),
         ),
 
         # --- Audio (2 suites) ---
