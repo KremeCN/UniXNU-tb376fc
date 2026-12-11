@@ -14,11 +14,14 @@
 //  11. Single-sample MSAA resolveTexture RenderTarget usage guard
 //  12. Host buffer copy_readable KERN_DENIED (53) Seatbelt fallback
 //  13. Turnip rate-limited KMD NativeAdrenoParamsMemoryPressure (4) BO-cache drain
+//  14. Unlocked present-kick GPU wait, Turnip darwin_device_finish stats unpublish
+//      before close/VA reset, and single-sample MSAA direct-draw portrait rotTwin promotion
 
 #include <algorithm>
 #include <atomic>
 #include <cassert>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -1025,6 +1028,247 @@ static void test_turnip_kmd_memory_pressure_trim() {
     assert(queryCalls == 4u && r.flushes == 2u && r.cache.empty());
 }
 
+// -----------------------------------------------------------------------------
+// 14. Commit #21 hardening:
+//     (a) Unlocked present-kick GPU wait (0003-freeform-atomic-present-and-sync.patch)
+//     (b) Turnip darwin_device_finish() clearing darwin_stats_state before
+//         dw_close_connection() / darwin_va_reset_locked() (turnip 0001..0002)
+//     (c) Single-sample MSAA direct-draw resolve target promotion for rotTwin
+//         (0004-rotated-iosurface-unrotated-twin.patch + 0008 guard)
+// -----------------------------------------------------------------------------
+static void test_present_kick_unlocked_turnip_teardown_and_msaa_rot_twin() {
+    // --- (a) tbPresentKickQueue snapshots handle under gRuntimeHandleLock,
+    //         unlocks BEFORE nmb_command_buffer_wait(h, 0), so concurrent
+    //         waitForResource() never stalls behind a multi-ms GPU wait! ---
+    {
+        std::mutex runtimeHandleLock;
+        std::mutex cvMu;
+        std::condition_variable cv;
+        bool waitEntered = false;
+        bool allowWaitFinish = false;
+        uint32_t waitCalls = 0;
+
+        struct MockCmdBuf {
+            bool failedLocally;
+            uintptr_t handle;
+        };
+
+        auto runPresentKick = [&](const MockCmdBuf &cb) {
+            uintptr_t h = 0;
+            {
+                std::lock_guard<std::mutex> guard(runtimeHandleLock);
+                if (!cb.failedLocally) h = cb.handle;
+            }
+            if (h) {
+                std::unique_lock<std::mutex> lk(cvMu);
+                ++waitCalls;
+                waitEntered = true;
+                cv.notify_one();
+                cv.wait(lk, [&] { return allowWaitFinish; });
+            }
+        };
+
+        MockCmdBuf committed{false, 0xCAFEBABEull};
+        std::thread kickThread([&] { runPresentKick(committed); });
+
+        // Wait until kickThread is actively blocked inside nmb_command_buffer_wait(h, 0).
+        {
+            std::unique_lock<std::mutex> lk(cvMu);
+            cv.wait(lk, [&] { return waitEntered; });
+        }
+        // If gRuntimeHandleLock were still held during the wait, try_lock() would FAIL!
+        assert(runtimeHandleLock.try_lock());
+        runtimeHandleLock.unlock();
+
+        {
+            std::lock_guard<std::mutex> lk(cvMu);
+            allowWaitFinish = true;
+        }
+        cv.notify_one();
+        kickThread.join();
+        assert(waitCalls == 1u);
+
+        // Locally failed command buffer must yield h == 0 and never call wait.
+        MockCmdBuf failed{true, 0xDEADBEEFull};
+        runPresentKick(failed);
+        assert(waitCalls == 1u);
+    }
+
+    // --- (b) Turnip darwin_device_finish() unpublishes darwin_stats_state under
+    //         darwin_stats_lock strictly BEFORE acquiring dw.lock / closing the
+    //         connection / resetting VA, so concurrent tu_darwin_bo_cache_trim()
+    //         never observes a closed connection or reset VA heap! ---
+    {
+        struct RetireState {
+            std::mutex lock;
+            bool ownerAlive = true;
+            uint32_t cacheCount = 4;
+        };
+
+        std::mutex statsLock;
+        std::mutex dwLock;
+        std::mutex vaLock;
+        RetireState *statsState = nullptr;
+        std::atomic<bool> connOpen{false};
+        std::atomic<bool> vaHeapValid{false};
+        std::atomic<uint64_t> raceViolations{0};
+        std::atomic<uint64_t> trimCompletions{0};
+        std::atomic<bool> stopTrimmer{false};
+
+        auto boCacheTrim = [&]() {
+            std::lock_guard<std::mutex> sGuard(statsLock);
+            RetireState *retire = statsState;
+            if (!retire || !retire->ownerAlive) return;
+            std::lock_guard<std::mutex> rGuard(retire->lock);
+            // Any access inside trim while statsState is published MUST see live conn & VA!
+            if (!connOpen.load(std::memory_order_acquire) ||
+                !vaHeapValid.load(std::memory_order_acquire)) {
+                raceViolations.fetch_add(1, std::memory_order_relaxed);
+            }
+            if (retire->cacheCount > 0) --retire->cacheCount;
+            trimCompletions.fetch_add(1, std::memory_order_relaxed);
+        };
+
+        std::thread trimmer([&] {
+            while (!stopTrimmer.load(std::memory_order_acquire)) {
+                boCacheTrim();
+                std::this_thread::yield();
+            }
+        });
+
+        for (int iter = 0; iter < 200; ++iter) {
+            auto *retire = new RetireState{};
+            {
+                std::lock_guard<std::mutex> dGuard(dwLock);
+                connOpen.store(true, std::memory_order_release);
+                std::lock_guard<std::mutex> vGuard(vaLock);
+                vaHeapValid.store(true, std::memory_order_release);
+            }
+            {
+                std::lock_guard<std::mutex> sGuard(statsLock);
+                statsState = retire;
+            }
+            std::this_thread::yield();
+
+            // Fixed darwin_device_finish() order:
+            // 1. Unpublish darwin_stats_state BEFORE closing connection / resetting VA!
+            {
+                std::lock_guard<std::mutex> sGuard(statsLock);
+                if (statsState == retire) statsState = nullptr;
+            }
+            // 2. Now close connection and reset VA safely under dwLock -> vaLock.
+            {
+                std::lock_guard<std::mutex> dGuard(dwLock);
+                connOpen.store(false, std::memory_order_release);
+                std::lock_guard<std::mutex> vGuard(vaLock);
+                vaHeapValid.store(false, std::memory_order_release);
+            }
+            // 3. Free retire (ASan catches any UAF if trimmer still held retire!).
+            retire->ownerAlive = false;
+            delete retire;
+        }
+
+        stopTrimmer.store(true, std::memory_order_release);
+        trimmer.join();
+        assert(raceViolations.load() == 0ull);
+        assert(statsState == nullptr);
+    }
+
+    // --- (c) Single-sample MSAA direct-draw resolve promotes resolveTexture
+    //         into slotTex[attachmentIndex] and t0 so portrait rotated IOSurface
+    //         drawables still engage rotTwin (while non-direct-draw blit-copy
+    //         resolve keeps c.texture and skips rotTwin). ---
+    {
+        struct MockTex {
+            uintptr_t handle;
+            uint64_t usage;
+            bool rotTwinEligible;
+        };
+        struct MockAttDesc {
+            const MockTex *texture;
+            const MockTex *resolveTexture;
+            uint32_t level;
+            uint32_t resolveLevel;
+            uint32_t loadAction;
+            uint32_t storeAction;
+        };
+        struct PassResult {
+            uintptr_t boundHandle;
+            uint32_t boundLevel;
+            const MockTex *slotTex;
+            const MockTex *t0;
+            const MockTex *rotTex;
+            bool hasResolveCopy;
+        };
+
+        auto evalColor0Pass = [](const MockAttDesc &a, bool singleSampleMode) -> PassResult {
+            PassResult r{};
+            if (!a.texture) return r;
+            r.boundHandle = a.texture->handle;
+            r.boundLevel = a.level;
+            if (a.resolveTexture) {
+                const bool resolves = (a.storeAction == kStoreMultisampleResolve ||
+                                       a.storeAction == kStoreStoreAndResolve);
+                const bool unknown = (a.storeAction == kStoreUnknown);
+                if (singleSampleMode && (resolves || unknown)) {
+                    if (singleSampleShouldDirectDrawResolve(a.loadAction, a.storeAction,
+                                                            a.resolveTexture->usage)) {
+                        r.boundHandle = a.resolveTexture->handle;
+                        r.boundLevel = a.resolveLevel;
+                    } else {
+                        r.hasResolveCopy = true;
+                    }
+                }
+            }
+            r.slotTex = (r.boundHandle == a.texture->handle) ? a.texture : a.resolveTexture;
+            r.t0 = r.slotTex ? r.slotTex : a.texture;
+            r.rotTex = (r.t0 && r.t0->rotTwinEligible &&
+                        r.boundHandle == r.t0->handle && r.boundLevel == 0u &&
+                        !r.hasResolveCopy)
+                           ? r.t0
+                           : nullptr;
+            return r;
+        };
+
+        const MockTex msaaSrc{0x1001ull, kTexUsageRenderTarget, false};
+        const MockTex rotDrawable{0x2002ull, kTexUsageRenderTarget | kTexUsageShaderRead, true};
+        const MockTex rotReadOnly{0x3003ull, kTexUsageShaderRead, true};
+
+        // 1. Portrait 4x MSAA direct-draw resolve into rotated IOSurface drawable:
+        //    slotTex[0] and t0 promote to rotDrawable -> rotTex ENGAGES rotTwin!
+        const PassResult r1 = evalColor0Pass(
+            {&msaaSrc, &rotDrawable, 0u, 0u, kLoadClear, kStoreMultisampleResolve}, true);
+        assert(r1.boundHandle == rotDrawable.handle && !r1.hasResolveCopy);
+        assert(r1.slotTex == &rotDrawable && r1.t0 == &rotDrawable && r1.rotTex == &rotDrawable);
+
+        // 2. Non-RenderTarget resolve target (0008 guard): uses blit copy, keeps msaaSrc,
+        //    and skips rotTwin cleanly!
+        const PassResult r2 = evalColor0Pass(
+            {&msaaSrc, &rotReadOnly, 0u, 0u, kLoadClear, kStoreMultisampleResolve}, true);
+        assert(r2.boundHandle == msaaSrc.handle && r2.hasResolveCopy);
+        assert(r2.slotTex == &msaaSrc && r2.t0 == &msaaSrc && r2.rotTex == nullptr);
+
+        // 3. LoadActionLoad or StoreAndResolve retains msaaSrc + blit copy -> skips rotTwin.
+        const PassResult r3 = evalColor0Pass(
+            {&msaaSrc, &rotDrawable, 0u, 0u, kLoadLoad, kStoreMultisampleResolve}, true);
+        assert(r3.boundHandle == msaaSrc.handle && r3.hasResolveCopy && r3.rotTex == nullptr);
+        const PassResult r4 = evalColor0Pass(
+            {&msaaSrc, &rotDrawable, 0u, 0u, kLoadClear, kStoreStoreAndResolve}, true);
+        assert(r4.boundHandle == msaaSrc.handle && r4.hasResolveCopy && r4.rotTex == nullptr);
+
+        // 4. Direct-draw resolve to mip level > 0 updates t0 to resolveTexture,
+        //    while level == 0 guard still keeps rotTex == nullptr.
+        const PassResult r5 = evalColor0Pass(
+            {&msaaSrc, &rotDrawable, 0u, 1u, kLoadDontCare, kStoreMultisampleResolve}, true);
+        assert(r5.boundHandle == rotDrawable.handle && r5.t0 == &rotDrawable && r5.rotTex == nullptr);
+
+        // 5. Hardware MSAA mode (!singleSampleMode): draws into msaaSrc, keeps slotTex/t0 == msaaSrc.
+        const PassResult r6 = evalColor0Pass(
+            {&msaaSrc, &rotDrawable, 0u, 0u, kLoadClear, kStoreMultisampleResolve}, false);
+        assert(r6.boundHandle == msaaSrc.handle && r6.t0 == &msaaSrc && r6.rotTex == nullptr);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1041,6 +1285,7 @@ int main() {
     test_msaa_single_sample_resolve_usage_guard();
     test_host_copy_kern_denied_fallback();
     test_turnip_kmd_memory_pressure_trim();
-    std::printf("PASS: 13/13 upstream GPU addon host ASan+UBSan suites verified.\n");
+    test_present_kick_unlocked_turnip_teardown_and_msaa_rot_twin();
+    std::printf("PASS: 14/14 upstream GPU addon host ASan+UBSan suites verified.\n");
     return 0;
 }

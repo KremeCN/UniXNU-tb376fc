@@ -300,7 +300,7 @@
 @@ -3851,6 +4037,42 @@
   return val!=0;
  }
- 
+
 +static inline bool tbRotSiblingCanTranspose(NBTexture *sib, const NmbPassAttachment &att,
 +                                            uint64_t rotW, uint64_t rotH) {
 + if (!sib || sib.surface || sib.parent || sib.parentHeap) return false;
@@ -344,13 +344,12 @@
   const void *_lastPipeline;
   const void *_lastDepthStencil;
   bool _hasViewport1,_hasScissor1,_hasPipeline,_hasDepthStencil;
--}
 + NmbRenderPassDescriptor _rotPass;
 + uint8_t _rotSibSlots[9];
 + uint8_t _rotSibCount;
 + bool _rotScissorExplicit;
 + bool _rotTrackTelemetry;
-+}
+ }
 +@property(nonatomic,strong) NBTexture *rotColor0;
 +@property(nonatomic,strong) NSMutableArray<NBTexture *> *rotSibTextures;
  @property(nonatomic) uint64_t passKey;   // colour 0 format | load << 16 | surface << 18 | big << 19
@@ -516,7 +515,7 @@
   gDraws++;self.commandBuffer->encodedWork.draws++;if(drawStatsOn())[self noteDraw];[self noteDrawArea];
   if(dumpMaybe(self.commandBuffer))[self dumpDraw:[NSString stringWithFormat:@"patches %lu start %lu count %lu instances %lu base %lu%@",(unsigned long)points,(unsigned long)start,
                   (unsigned long)count,(unsigned long)instances,(unsigned long)base,ib?@" indirect":@""]];
-@@ -4949,9 +5249,11 @@
+@@ -4949,6 +5249,7 @@
     if(pixels>=2000000)gFullScreenPasses++;
    }
   }
@@ -524,10 +523,32 @@
   auto attachment=[&](MTLRenderPassAttachmentDescriptor *a,NmbPassAttachment &out,unsigned attachmentIndex)->bool {
    if(!a.texture)return true;
    if(![(id)a.texture isKindOfClass:[NBTexture class]])return false;
-+  if(attachmentIndex<10)slotTex[attachmentIndex]=a.texture;
-   NBTexture *texture=(NBTexture *)a.texture;
-   if(IOSurfaceRef surf=texture.surface) {
-    [_surfaces addObject:texture];
+@@ -4992,6 +5293,7 @@
+     out.resolve_slice=a.resolveSlice;out.resolve_depth_plane=a.resolveDepthPlane;
+    }
+   }
++  if(attachmentIndex<10)slotTex[attachmentIndex]=(out.texture==texture.handle)?a.texture:a.resolveTexture;
+   if(diagOn()) {
+    TraceRec rec{};rec.type=16;rec.t0=nowUs();rec.t1=traceNumber;rec.t2=(uintptr_t)out.texture;rec.t3=(uintptr_t)out.resolve_texture;
+    rec.a=_dumpPasses;rec.b=attachmentIndex;rec.c=(uint32_t)out.load|((uint32_t)out.store<<8)|((uint32_t)texture.descriptor.samples<<16);
+@@ -5035,7 +5337,7 @@
+     if(pass.colors[i].texture) {
+      const MTLClearColor cc=c.clearColor;
+      pass.colors[i].clear[0]=cc.red;pass.colors[i].clear[1]=cc.green;pass.colors[i].clear[2]=cc.blue;pass.colors[i].clear[3]=cc.alpha;
+-     if(i==0){t0=c.texture;color0Load=pass.colors[0].load;}
++     if(i==0){t0=slotTex[0]?:c.texture;color0Load=pass.colors[0].load;}
+     }
+    }
+    void *dObj=nullptr,*sObj=nullptr;
+@@ -5076,7 +5378,7 @@
+    if(pass.colors[i].texture) {
+     const MTLClearColor cc=c.clearColor;
+     pass.colors[i].clear[0]=cc.red;pass.colors[i].clear[1]=cc.green;pass.colors[i].clear[2]=cc.blue;pass.colors[i].clear[3]=cc.alpha;
+-    if(i==0){t0=c.texture;color0Load=pass.colors[0].load;}
++    if(i==0){t0=slotTex[0]?:c.texture;color0Load=pass.colors[0].load;}
+    }
+   }
+   MTLRenderPassDepthAttachmentDescriptor *da=d.depthAttachment;
 @@ -5096,10 +5398,80 @@
   NmbCommandBuffer *handle=_handle;
   const uint64_t mkT0=_cpuProf.active?cpuProfNowNs():0;
@@ -620,7 +641,7 @@
    encoder->_scissor[0]=encoder->_scissor[1]=0;encoder->_scissor[2]=encoder->_targetW;encoder->_scissor[3]=encoder->_targetH;
   }
   encoder.passKey=(t0?(uint64_t)t0.pixelFormat:0)|(color0Load<<16)|
-@@ -6581,6 +6954,18 @@
+@@ -6585,6 +6958,18 @@
    texture.lastSurfaceSeed=seed;texture.hasSurfaceSeed=YES;
    nmb_texture_set_surface_seed(texture.handle,seed);
   }
@@ -639,7 +660,7 @@
   [texture countUse];return (id<MTLTexture>)texture;
  }
  - (id<MTLLibrary>)newLibraryWithData:(dispatch_data_t)data error:(NSError **)error {
-@@ -8081,6 +8466,21 @@
+@@ -8085,6 +8470,21 @@
   row("SA big %llu whole %llu empty %llu | target %lluM scissors %lluM | tile pipelines %llu dispatches %llu",(ull)gBigPassesEnded.load(),
    (ull)gBigPassesWhole.load(),(ull)gBigPassesEmpty.load(),(ull)(gBigPassTargetPixels.load()/1000000),(ull)(gBigPassScissorPixels.load()/1000000),
    (ull)gTilePipelines.load(),(ull)gTileDispatches.load());
@@ -661,7 +682,7 @@
   row("G commit-to-complete n=%llu total=%llums max=%llums mean=%lluus",(ull)gTimeEncodeToCommit.count.load(),ms(gTimeEncodeToCommit.total.load()),
    ms(gTimeEncodeToCommit.slowest.load()),(ull)(gTimeEncodeToCommit.count.load()?gTimeEncodeToCommit.total.load()/gTimeEncodeToCommit.count.load():0));
   for(int k=0;k<3;k++) {
-@@ -8145,9 +8545,10 @@
+@@ -8149,9 +8549,10 @@
     (ull)r.height,r.pixelFormat);
    if(r.step)row("SR layout surface=%llux%llu rotation=%llu framebuffer=%u",(ull)r.surfaceWidth,
     (ull)r.surfaceHeight,(ull)r.rotation,r.framebufferOnly);

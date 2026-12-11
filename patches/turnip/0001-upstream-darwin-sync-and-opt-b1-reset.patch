@@ -209,18 +209,26 @@
     darwin_watch_memory_pressure();
     retire->pressure_seen = p_atomic_read(&darwin_memory_pressure);
     return VK_SUCCESS;
-@@ -1651,6 +1742,10 @@
-    dw_close_connection();
-    struct darwin_retire_state *retire = (struct darwin_retire_state *)dev->darwin_retire;
-    if (retire) {
+@@ -1647,9 +1738,17 @@
+ static void
+ darwin_device_finish(struct tu_device *dev)
+ {
++   /* Unpublish darwin_stats_state before closing the connection so a concurrent
++    * tu_darwin_bo_cache_trim() cannot race into a closed connection or reset VA heap. */
++   struct darwin_retire_state *retire = (struct darwin_retire_state *)dev->darwin_retire;
++   if (retire) {
 +      pthread_mutex_lock(&darwin_stats_lock);
 +      if (darwin_stats_state == retire)
 +         darwin_stats_state = NULL;
 +      pthread_mutex_unlock(&darwin_stats_lock);
++   }
+    /* Closing the connection makes the kernel drain the GPU and free every object this client created. */
+    dw_close_connection();
+-   struct darwin_retire_state *retire = (struct darwin_retire_state *)dev->darwin_retire;
+    if (retire) {
        /* Some CreateDevice failure paths already destroyed the VMA heap/mutex.
         * Never return ranges here: they are either gone or about to be destroyed. */
-       if (debug_get_bool_option("TU_DARWIN_RETIRE_TRACE", false))
-@@ -1659,7 +1754,6 @@
+@@ -1659,7 +1758,6 @@
                     retire->count, (unsigned long long)retire->pressure_waits);
        if (retire->cache_stats.lookups)
           darwin_cache_log(retire);

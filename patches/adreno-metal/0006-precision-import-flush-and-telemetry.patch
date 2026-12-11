@@ -416,7 +416,7 @@
 + return (id<MTLTexture>)texture;
  }
  @end
- 
+
 @@ -2766,7 +3002,8 @@
  @property(nonatomic) uint64_t committedUs;
  @property(nonatomic) uint32_t commitIndex;
@@ -510,7 +510,7 @@
   }
   if(prof) {
    _cpuProf.objcOwnNs+=(cpuProfNowNs()-t0);
-@@ -5265,7 +5526,7 @@
+@@ -5264,7 +5525,7 @@
      else encodeLater([tHandle,seed]{nmb_texture_set_surface_seed(tHandle,seed);},__func__,__LINE__,0);
     }
    }
@@ -548,7 +548,7 @@
    if(_cpuProf.active) {
     _cpuProf.flushSurfacesNs+=(cpuProfNowNs()-fsT0);
     if(onEncodeQueue()) {
-@@ -6892,7 +7153,7 @@
+@@ -6896,7 +7157,7 @@
    NBLOG(@"native-metal: no-copy buffer refused: %@",lastError());return nil;
   }
   gNoCopyAll++;if(context)gNoCopyMade++;
@@ -557,7 +557,7 @@
   return (id<MTLBuffer>)buffer;
  }
  - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d {
-@@ -7597,7 +7858,9 @@
+@@ -7601,7 +7862,9 @@
   if(loader) {
    if(void *h=dlopen(loader,RTLD_NOW|RTLD_NOLOAD)) {
     auto supportsManifest=(uint32_t (*)(void))dlsym(h,"tu_darwin_supports_submit_manifest");
@@ -568,7 +568,7 @@
     auto setDontCare=(void (*)(void *,uint32_t,bool,bool))dlsym(h,"tu_darwin_set_renderpass_store_dontcare");
     if(setDontCare) nmb_device_set_turnip_store_dontcare_hook(gDevice,setDontCare);
     auto querySurfaceGen=(uint64_t (*)(uint64_t))dlsym(h,"tu_darwin_query_surface_gen");
-@@ -7610,6 +7873,7 @@
+@@ -7614,6 +7877,7 @@
     dlclose(h);
    }
   }
@@ -576,7 +576,7 @@
   watchImportPressure();
   logFlowCounts();
   logClientWork();
-@@ -8205,10 +8469,14 @@
+@@ -8209,10 +8473,14 @@
   // Turnip's own counters, once the runtime has loaded it.
   static void *turnip;
   static void (*cacheStats)(uint64_t *),(*modeStats)(uint64_t *),(*sideStats)(uint64_t *);
@@ -591,11 +591,10 @@
   }
   // ---- where this process's GPU memory is ----
   if(diagOn() && gDevice) {
-@@ -8327,6 +8595,33 @@
-     modeStats(rm);
+@@ -8332,6 +8600,33 @@
      row("RM gmem %llu %lluM | sys auto %llu %lluM other %llu %lluM | exact %llu",(ull)rm[0],(ull)(rm[1]/1000),(ull)rm[2],
       (ull)(rm[3]/1000),(ull)rm[4],(ull)(rm[5]/1000),(ull)rm[6]);
-+   }
+    }
 +   if(ubwcStats) {
 +    uint64_t ub[12]={};
 +    ubwcStats(ub);
@@ -622,10 +621,11 @@
 +     (ull)gTbPrivBufTexN.load(std::memory_order_relaxed),
 +     (ull)(gTbPrivBufTexBytes.load(std::memory_order_relaxed)>>20),
 +     (unsigned)(mwh>>32),(unsigned)(mwh&0xffffffffULL));
-    }
++   }
    }
    // Where passes cost more than one pass in tile memory: passes begun as instances, split inline; instance splits for a barrier, tile
-@@ -8494,9 +8789,13 @@
+   // memory, a memoryless write, a pending pipeline; stand-ins made and MiB; stand-in copies, of them at draws.
+@@ -8498,9 +8793,13 @@
   row("J completed wait n=%llu total=%llums max=%llums t=%llu",(ull)gTimeWaitCompleted.count.load(),ms(gTimeWaitCompleted.total.load()),ms(gTimeWaitCompleted.slowest.load()),(ull)gWaitTimeouts.load());
   row("J resource wait n=%llu total=%llums max=%llums",(ull)gTimeResourceWait.count.load(),ms(gTimeResourceWait.total.load()),ms(gTimeResourceWait.slowest.load()));
   row("J resource checks=%llu skipped=%llu",(ull)gResourceChecks.load(),(ull)gResourceSkipped.load());

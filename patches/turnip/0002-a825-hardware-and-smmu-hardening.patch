@@ -609,10 +609,10 @@
        return vk_error(dev, VK_ERROR_INITIALIZATION_FAILED);
     }
     retire->owner_dev = dev;
-@@ -1738,8 +1965,17 @@
- static void
- darwin_device_finish(struct tu_device *dev)
- {
+@@ -1747,8 +1974,17 @@
+          darwin_stats_state = NULL;
+       pthread_mutex_unlock(&darwin_stats_lock);
+    }
 -   /* Closing the connection makes the kernel drain the GPU and free every object this client created. */
 -   dw_close_connection();
 +   /* Closing the last device connection drains the GPU and resets process VA for any future slot. */
@@ -626,10 +626,10 @@
 +      pthread_mutex_unlock(&darwin_process_va_lock);
 +   }
 +   pthread_mutex_unlock(&dw.lock);
-    struct darwin_retire_state *retire = (struct darwin_retire_state *)dev->darwin_retire;
     if (retire) {
-       pthread_mutex_lock(&darwin_stats_lock);
-@@ -1883,7 +2119,12 @@
+       /* Some CreateDevice failure paths already destroyed the VMA heap/mutex.
+        * Never return ranges here: they are either gone or about to be destroyed. */
+@@ -1887,7 +2123,12 @@
        return vk_errorf(instance, VK_ERROR_INITIALIZATION_FAILED, "I can't KHR_display");
     }
 
@@ -643,7 +643,7 @@
     if (result != VK_SUCCESS) {
        if (result != VK_ERROR_INCOMPATIBLE_DRIVER)
           mesa_loge("NativeAdreno: could not open the kernel client (%d)", result);
-@@ -1893,7 +2134,10 @@
+@@ -1897,7 +2138,10 @@
     struct tu_physical_device *device = (struct tu_physical_device *)
        vk_zalloc(&instance->vk.alloc, sizeof(*device), 8, VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE);
     if (!device) {
@@ -655,7 +655,7 @@
        return vk_error(instance, VK_ERROR_OUT_OF_HOST_MEMORY);
     }
 
-@@ -1948,15 +2192,29 @@
+@@ -1952,15 +2196,29 @@
     device->sync_types[2] = NULL;
 
     device->heap.size = tu_get_system_heap_size(device);

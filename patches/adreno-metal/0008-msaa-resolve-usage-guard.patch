@@ -1,6 +1,6 @@
 --- a/NativeBridgeMetalFrontend.mm
 +++ b/NativeBridgeMetalFrontend.mm
-@@ -5537,7 +5537,11 @@
+@@ -5536,7 +5536,11 @@
     const bool unknown=a.storeAction==MTLStoreActionUnknown;
     if(singleSample()) {
      if(resolves || unknown) {

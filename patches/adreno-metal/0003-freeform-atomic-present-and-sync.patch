@@ -200,7 +200,7 @@
    encodeDrain();
    if(!self.failedLocally && _handle) {
     gTbCamGpuFlushes.fetch_add(1,std::memory_order_relaxed);
-@@ -5374,6 +5443,14 @@
+@@ -5374,6 +5443,18 @@
       nmb_command_buffer_on_scheduled(_handle,scheduled,context) && nmb_command_buffer_commit(_handle)) {
     frontStage(traceNumber,self.commitIndex,7);
     self.submitted=YES;
@@ -208,35 +208,39 @@
 +    gTbPresentKicks.fetch_add(1,std::memory_order_relaxed);
 +    NBCommandBuffer *strongSelf=self;
 +    dispatch_async(tbPresentKickQueue(),^{
-+     std::lock_guard<std::mutex> guard(gRuntimeHandleLock);
-+     if(!strongSelf.failedLocally && strongSelf->_handle)(void)nmb_command_buffer_wait(strongSelf->_handle,0);
++     NmbCommandBuffer *h=nullptr;
++     {
++      std::lock_guard<std::mutex> guard(gRuntimeHandleLock);
++      if(!strongSelf.failedLocally)h=strongSelf->_handle;
++     }
++     if(h)(void)nmb_command_buffer_wait(h,0);
 +    });
 +   }
     if(capture && !dumpAtPassEnd())dumpReadback(self,appIndex);
     [self fireEarly];return;
    }
-@@ -5411,7 +5488,7 @@
+@@ -5411,9 +5492,41 @@
   noteWaitCaller((uint64_t)__builtin_return_address(0)&0xfffffffffull,(uint64_t)__builtin_return_address(0),nowUs()-began);
   gTimeWaitCompleted.add(began);
  }
--- (void)waitUntilScheduled {
 +- (void)waitUntilScheduledRaw {
-  if(!self.committed)return;
-  encodeDrain();
-  const uint64_t began=nowUs();
-@@ -5420,10 +5497,39 @@
-  }
-  const uint32_t cpuStart=threadCpuUs();
-  dispatch_group_wait(_schedulingHandlers,DISPATCH_TIME_FOREVER);
++ if(!self.committed)return;
++ encodeDrain();
++ const uint64_t began=nowUs();
++ if(!self.failedLocally && !nmb_command_buffer_wait_scheduled(_handle)){
++  NBLOG(@"native-metal: waitUntilScheduled refused: %@",lastError());return;
++ }
++ const uint32_t cpuStart=threadCpuUs();
++ dispatch_group_wait(_schedulingHandlers,DISPATCH_TIME_FOREVER);
 + {
 +  TraceRec rec={};rec.type=3;rec.t0=began;rec.t1=nowUs();rec.tid=threadIdLow();rec.a=(uint32_t)(uintptr_t)__builtin_return_address(0);
 +  rec.cpu0=cpuStart;rec.cpu1=threadCpuUs();traceNote(rec.tid);tracePush(rec);
 + }
 + gTimeWaitScheduled.add(began);
 +}
-+- (void)waitUntilScheduled {
-+ if(!self.committed)return;
-+ encodeDrain();
+ - (void)waitUntilScheduled {
+  if(!self.committed)return;
+  encodeDrain();
 + if(!isRenderServer() && tbWusSyncOn() && gTbInHandlerDepth==0 && (self.hasExternalWrite || self.hasPresents)) {
 +  const uint64_t began=nowUs();
 +  if(!self.failedLocally && nmb_command_buffer_wait(_handle,0)!=0) {
@@ -254,12 +258,12 @@
 +  gTbWusUpgrades.fetch_add(1,std::memory_order_relaxed);
 +  return;
 + }
-+ const uint64_t began=nowUs();
-+ if(!self.failedLocally && !nmb_command_buffer_wait_scheduled(_handle)){
-+  NBLOG(@"native-metal: waitUntilScheduled refused: %@",lastError());return;
-+ }
-+ const uint32_t cpuStart=threadCpuUs();
-+ dispatch_group_wait(_schedulingHandlers,DISPATCH_TIME_FOREVER);
+  const uint64_t began=nowUs();
+  if(!self.failedLocally && !nmb_command_buffer_wait_scheduled(_handle)){
+   NBLOG(@"native-metal: waitUntilScheduled refused: %@",lastError());return;
+@@ -5421,9 +5534,6 @@
+  const uint32_t cpuStart=threadCpuUs();
+  dispatch_group_wait(_schedulingHandlers,DISPATCH_TIME_FOREVER);
   if(!self.failedLocally && waitSchedSurfaceEnabled() && !isRenderServer() && self.nativePresentation) {
 -  // Non-WS command buffer wrote an IOSurface (e.g. CAMetalLayer presentsWithTransaction=YES).
 -  // Wait for GPU completion directly via nmb_command_buffer_wait() so WindowServer (ring=0)
