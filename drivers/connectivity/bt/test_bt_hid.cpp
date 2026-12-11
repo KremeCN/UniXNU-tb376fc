@@ -476,12 +476,91 @@ void testBtHidServiceTeardownLifecycleGuard() {
     std::printf("[PASS] BT HID service stop/inject retain-release teardown guard (0 UAF)\n");
 }
 
+static void testAclWrapAndReportMapBounds() {
+    /* 1. tb376fc_bt_eng_pack_acl must reject 16-bit wrapping pduLen values cleanly */
+    const uint8_t dummyPdu[4] = { 0x01U, 0x02U, 0x03U, 0x04U };
+    uint8_t smallWire[16] = {};
+    uint16_t outLen = 0xAAAAU;
+    const uint16_t badPackLens[] = { 0xFFF7U, 0xFFF8U, 0xFFFCU, 0xFFFFU };
+    for (uint16_t badLen : badPackLens) {
+        assert(tb376fc_bt_eng_pack_acl(
+                   0x0040U, 0x00U, 0x0004U, dummyPdu, badLen,
+                   smallWire, sizeof(smallWire), &outLen) == TB376FC_BT_ENG_ERR_OVERFLOW);
+        assert(outLen == 0xAAAAU);
+    }
+
+    /* 2. handleAclPacket must reject 16-bit wrapping L2CAP lengths (0xfffc..0xffff) on 4-byte ACL frames */
+    Tb376fcBtEngine eng;
+    const uint8_t localMac[6] = { 0xFEU, 0xC2U, 0x36U, 0x72U, 0x44U, 0x50U };
+    tb376fc_bt_eng_engine_init(&eng, localMac, 0xCAFEBABE12345678ULL, nullptr);
+    eng.connHandle = 0x0040U;
+    eng.connState  = TB376FC_BT_ENG_CONN_GATT_REPORT_MAP;
+    eng.connIsBle  = 1U;
+
+    const uint16_t wrapL2Lens[] = { 0xFFFCU, 0xFFFDU, 0xFFFEU, 0xFFFFU };
+    const uint16_t targetCids[] = { 0x0001U, 0x0004U, 0x0006U };
+    const uint8_t  pbFlags[]    = { 0x00U, 0x02U };
+    for (uint8_t pb : pbFlags) {
+        for (uint16_t cid : targetCids) {
+            for (uint16_t l2Len : wrapL2Lens) {
+                uint8_t wire[9];
+                const uint16_t hf = static_cast<uint16_t>(0x0040U | (static_cast<uint16_t>(pb) << 12U));
+                wire[0] = 0x02U; /* H4 ACL */
+                wire[1] = static_cast<uint8_t>(hf & 0xFFU);
+                wire[2] = static_cast<uint8_t>(hf >> 8U);
+                wire[3] = 0x04U; /* aclLen = 4 */
+                wire[4] = 0x00U;
+                wire[5] = static_cast<uint8_t>(l2Len & 0xFFU);
+                wire[6] = static_cast<uint8_t>(l2Len >> 8U);
+                wire[7] = static_cast<uint8_t>(cid & 0xFFU);
+                wire[8] = static_cast<uint8_t>(cid >> 8U);
+                tb376fc_bt_eng_feed_uart_rx(&eng, wire, sizeof(wire), 1000ULL);
+                assert(eng.aclReasmLen == 0U);
+                assert(eng.aclReasmHave == 0U);
+                assert(eng.txCount == 0U);
+                assert(eng.reportMapLen == 0U);
+            }
+        }
+    }
+
+    /* 3. tb376fc_bt_eng_parse_report_map must bound huge 32-bit reportCount / reportSize without spinning */
+    const uint8_t hostileMap[] = {
+        0x05U, 0x01U,                         /* Usage Page (Generic Desktop) */
+        0x09U, 0x02U,                         /* Usage (Mouse) */
+        0xA1U, 0x01U,                         /* Collection (Application) */
+        0x85U, 0x02U,                         /*   Report ID (2) */
+        0x09U, 0x30U,                         /*   Usage (X) */
+        0x09U, 0x31U,                         /*   Usage (Y) */
+        0x75U, 0x08U,                         /*   Report Size (8) */
+        0x97U, 0xFFU, 0xFFU, 0xFFU, 0xFFU,    /*   Report Count (0xFFFFFFFF) */
+        0x81U, 0x06U,                         /*   Input (Data, Var, Rel) -> must skip, 0 spin */
+        0x05U, 0x0CU,                         /*   Usage Page (Consumer) */
+        0x0AU, 0x38U, 0x02U,                  /*   Usage (AC Pan) */
+        0x81U, 0x06U,                         /*   Input (Data, Var, Rel) -> must skip, 0 spin */
+        0x05U, 0x01U,                         /*   Usage Page (Generic Desktop) */
+        0x1BU, 0xFFU, 0xFFU, 0xFFU, 0xFFU,    /*   Usage Min (0xFFFFFFFF) */
+        0x2BU, 0xFFU, 0xFFU, 0xFFU, 0xFFU,    /*   Usage Max (0xFFFFFFFF) */
+        0x76U, 0x08U, 0x01U,                  /*   Report Size (264 -> exceeds 32b max) */
+        0x95U, 0x02U,                         /*   Report Count (2) */
+        0x81U, 0x06U,                         /*   Input (Data, Var, Rel) -> must skip */
+        0xC0U                                 /* End Collection */
+    };
+    Tb376fcBtHidLayout badLayout;
+    tb376fc_bt_eng_parse_report_map(hostileMap, sizeof(hostileMap), &badLayout);
+    assert(badLayout.mouse.present == 0U);
+    assert(badLayout.mouse.xyBits == 0U);
+    assert(badLayout.mouse.panBits == 0U);
+
+    std::printf("[PASS] BT ACL 16-bit wrap rejection & HID Report Map reportCount/reportSize bounds\n");
+}
+
 } // namespace
 
 int main() {
     testDescriptorsAndCryptoVectors();
     testScanBleHogpAndClassicHid();
     testBtHidServiceTeardownLifecycleGuard();
+    testAclWrapAndReportMapBounds();
     std::printf("PASS [test_bt_hid]: BT HID UNIT TESTS PASSED (ASan+UBSan clean)\n");
     return 0;
 }

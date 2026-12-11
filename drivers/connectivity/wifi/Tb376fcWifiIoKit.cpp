@@ -267,7 +267,7 @@ public:
         OSObject *target = NULL,
         void *reference = NULL) override;
 
-    void teardownEventPipe(void);
+    void teardownEventPipe(bool closing = false);
     bool pushEventLocked(
         uint64_t ts_sec,
         uint64_t ts_usec,
@@ -283,6 +283,7 @@ private:
     uint16_t                  mEventSeq;
     uint8_t                   mPipeInited;
     uint8_t                   mAsyncRegistered;
+    uint8_t                   mClosing;
 };
 OSDefineMetaClassAndStructors(IO80211APIUserClient, IOUserClient)
 
@@ -301,6 +302,7 @@ bool IO80211APIUserClient::initWithTask(
     mEventSeq = 0u;
     mPipeInited = 0u;
     mAsyncRegistered = 0u;
+    mClosing = 0u;
     return true;
 }
 
@@ -312,13 +314,16 @@ bool IO80211APIUserClient::start(IOService *provider) {
     return true;
 }
 
-void IO80211APIUserClient::teardownEventPipe(void) {
+void IO80211APIUserClient::teardownEventPipe(bool closing) {
     OSAsyncReference64 oldRef;
     ioucZero(oldRef, sizeof(oldRef));
     bool hadAsync = false;
 
     if (gEventPipeLock) {
         IOLockLock(gEventPipeLock);
+        if (closing) {
+            mClosing = 1u;
+        }
         for (uint32_t i = 0u; i < kMaxEventPipeClients; ++i) {
             if (gEventPipeClients[i] == this) {
                 gEventPipeClients[i] = nullptr;
@@ -336,6 +341,9 @@ void IO80211APIUserClient::teardownEventPipe(void) {
         mPipeInited = 0u;
         IOLockUnlock(gEventPipeLock);
     } else {
+        if (closing) {
+            mClosing = 1u;
+        }
         mAsyncRegistered = 0u;
         mPipeInited = 0u;
     }
@@ -346,13 +354,13 @@ void IO80211APIUserClient::teardownEventPipe(void) {
 }
 
 IOReturn IO80211APIUserClient::clientClose(void) {
-    teardownEventPipe();
+    teardownEventPipe(true);
     terminate();
     return kIOReturnSuccess;
 }
 
 void IO80211APIUserClient::free(void) {
-    teardownEventPipe();
+    teardownEventPipe(true);
     OSSafeReleaseNULL(mEventRingBuf);
     OSSafeReleaseNULL(mEventRingState);
     IOUserClient::free();
@@ -365,17 +373,22 @@ IOReturn IO80211APIUserClient::clientMemoryForType(
     if (!options || !memory) return kIOReturnBadArgument;
     *options = 0u;
     *memory = nullptr;
-    if (type == 1u && mEventRingBuf) {
-        mEventRingBuf->retain();
-        *memory = mEventRingBuf;
-        return kIOReturnSuccess;
+    if (!gEventPipeLock) return kIOReturnNotReady;
+    IOLockLock(gEventPipeLock);
+    IOReturn ret = kIOReturnUnsupported;
+    if (!mClosing && !isInactive()) {
+        if (type == 1u && mEventRingBuf) {
+            mEventRingBuf->retain();
+            *memory = mEventRingBuf;
+            ret = kIOReturnSuccess;
+        } else if (type == 2u && mEventRingState) {
+            mEventRingState->retain();
+            *memory = mEventRingState;
+            ret = kIOReturnSuccess;
+        }
     }
-    if (type == 2u && mEventRingState) {
-        mEventRingState->retain();
-        *memory = mEventRingState;
-        return kIOReturnSuccess;
-    }
-    return kIOReturnUnsupported;
+    IOLockUnlock(gEventPipeLock);
+    return ret;
 }
 
 bool IO80211APIUserClient::pushEventLocked(
@@ -432,25 +445,37 @@ IOReturn IO80211APIUserClient::externalMethod(
     if (selector == 3u) {
         /* Apple80211EventMonitoringInitIOUC: allocate shared ringBuffer (32KB) + ringState (4KB) */
         if (!gEventPipeLock) return kIOReturnNotReady;
-        IOLockLock(gEventPipeLock);
         const IOOptionBits ringOpts =
             static_cast<IOOptionBits>(kIODirectionInOut) |
             static_cast<IOOptionBits>(kIOMemoryKernelUserShared);
+        IOLockLock(gEventPipeLock);
+        if (mClosing || isInactive()) {
+            IOLockUnlock(gEventPipeLock);
+            return kIOReturnNotReady;
+        }
+        IOBufferMemoryDescriptor *newBuf = nullptr;
+        IOBufferMemoryDescriptor *newState = nullptr;
         if (!mEventRingBuf) {
-            mEventRingBuf = IOBufferMemoryDescriptor::withOptions(
+            newBuf = IOBufferMemoryDescriptor::withOptions(
                 ringOpts, kEventRingBufBytes, 4096u);
         }
         if (!mEventRingState) {
-            mEventRingState = IOBufferMemoryDescriptor::withOptions(
+            newState = IOBufferMemoryDescriptor::withOptions(
                 ringOpts, kEventRingStateBytes, 4096u);
         }
-        if (!mEventRingBuf || !mEventRingState ||
-            !mEventRingBuf->getBytesNoCopy() || !mEventRingState->getBytesNoCopy()) {
+        IOBufferMemoryDescriptor *ringBuf = mEventRingBuf ? mEventRingBuf : newBuf;
+        IOBufferMemoryDescriptor *ringState = mEventRingState ? mEventRingState : newState;
+        if (!ringBuf || !ringState ||
+            !ringBuf->getBytesNoCopy() || !ringState->getBytesNoCopy()) {
             IOLockUnlock(gEventPipeLock);
+            OSSafeReleaseNULL(newBuf);
+            OSSafeReleaseNULL(newState);
             return kIOReturnNoMemory;
         }
-        ioucZero(mEventRingBuf->getBytesNoCopy(), kEventRingBufBytes);
-        ioucZero(mEventRingState->getBytesNoCopy(), kEventRingStateBytes);
+        ioucZero(ringBuf->getBytesNoCopy(), kEventRingBufBytes);
+        ioucZero(ringState->getBytesNoCopy(), kEventRingStateBytes);
+        if (newBuf) mEventRingBuf = newBuf;
+        if (newState) mEventRingState = newState;
         mEventSeq = 0u;
         mPipeInited = 1u;
         IOLockUnlock(gEventPipeLock);
@@ -467,7 +492,6 @@ IOReturn IO80211APIUserClient::externalMethod(
     if (selector == 2u) {
         /* IOConnectCallAsyncMethod: retain wakePort send right & register for event broadcasts */
         if (!gEventPipeLock) return kIOReturnNotReady;
-        if (!mPipeInited || !mEventRingBuf || !mEventRingState) return kIOReturnNotReady;
         if (args->asyncWakePort == MACH_PORT_NULL || !args->asyncReference || args->asyncReferenceCount < 1u) {
             return kIOReturnBadArgument;
         }
@@ -492,45 +516,53 @@ IOReturn IO80211APIUserClient::externalMethod(
         OSAsyncReference64 oldRef;
         ioucZero(oldRef, sizeof(oldRef));
         bool hadOld = false;
+        bool pipeReady = false;
         bool slotOk = false;
         uint32_t activeClients = 0u;
 
         IOLockLock(gEventPipeLock);
-        if (mAsyncRegistered) {
-            for (uint32_t i = 0u; i < kOSAsyncRef64Count; ++i) {
-                oldRef[i] = mAsyncRef[i];
+        if (!mClosing && !isInactive() && mPipeInited && mEventRingBuf && mEventRingState) {
+            pipeReady = true;
+            if (mAsyncRegistered) {
+                for (uint32_t i = 0u; i < kOSAsyncRef64Count; ++i) {
+                    oldRef[i] = mAsyncRef[i];
+                }
+                hadOld = true;
             }
-            hadOld = true;
-        }
-        for (uint32_t i = 0u; i < kMaxEventPipeClients; ++i) {
-            if (gEventPipeClients[i] == this) {
-                slotOk = true;
-                break;
-            }
-        }
-        if (!slotOk) {
             for (uint32_t i = 0u; i < kMaxEventPipeClients; ++i) {
-                if (gEventPipeClients[i] == nullptr) {
-                    gEventPipeClients[i] = this;
+                if (gEventPipeClients[i] == this) {
                     slotOk = true;
                     break;
                 }
             }
-        }
-        if (slotOk) {
-            for (uint32_t i = 0u; i < kOSAsyncRef64Count; ++i) {
-                mAsyncRef[i] = newRef[i];
+            if (!slotOk) {
+                for (uint32_t i = 0u; i < kMaxEventPipeClients; ++i) {
+                    if (gEventPipeClients[i] == nullptr) {
+                        gEventPipeClients[i] = this;
+                        slotOk = true;
+                        break;
+                    }
+                }
             }
-            mAsyncRefCount = copyCnt;
-            mAsyncRegistered = 1u;
-            for (uint32_t i = 0u; i < kMaxEventPipeClients; ++i) {
-                if (gEventPipeClients[i] != nullptr) ++activeClients;
+            if (slotOk) {
+                for (uint32_t i = 0u; i < kOSAsyncRef64Count; ++i) {
+                    mAsyncRef[i] = newRef[i];
+                }
+                mAsyncRefCount = copyCnt;
+                mAsyncRegistered = 1u;
+                for (uint32_t i = 0u; i < kMaxEventPipeClients; ++i) {
+                    if (gEventPipeClients[i] != nullptr) ++activeClients;
+                }
             }
         }
         IOLockUnlock(gEventPipeLock);
 
         if (hadOld) {
             (void)IOUserClient::releaseAsyncReference64(oldRef);
+        }
+        if (!pipeReady) {
+            (void)IOUserClient::releaseAsyncReference64(newRef);
+            return kIOReturnNotReady;
         }
         if (!slotOk) {
             (void)IOUserClient::releaseAsyncReference64(newRef);

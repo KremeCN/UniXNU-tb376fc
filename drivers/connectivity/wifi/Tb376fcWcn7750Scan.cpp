@@ -1296,7 +1296,7 @@ extern "C" int tb376fc_wifi_wmi_handle_rx_pkt(
             const uint32_t hdr = rdLe32(tlvs + p);
             const uint16_t tag = static_cast<uint16_t>(TB376FC_WIFI_WMI_TLV_TAG(hdr));
             const uint16_t len = static_cast<uint16_t>(TB376FC_WIFI_WMI_TLV_LEN(hdr));
-            const uint16_t step = static_cast<uint16_t>((len + 3u) & ~3u);
+            const size_t step = (static_cast<size_t>(len) + 3u) & ~static_cast<size_t>(3u);
             if (p + 4u + step > tlvTotal) {
                 break;
             }
@@ -1310,7 +1310,7 @@ extern "C" int tb376fc_wifi_wmi_handle_rx_pkt(
                 while (ip + 20u <= len && ctx->num_mem_reqs < TB376FC_WIFI_MAX_HOST_MEM_CHUNKS) {
                     const uint32_t ihdr = rdLe32(body + ip);
                     const uint16_t ilen = static_cast<uint16_t>(TB376FC_WIFI_WMI_TLV_LEN(ihdr));
-                    const uint16_t istep = static_cast<uint16_t>((ilen + 3u) & ~3u);
+                    const size_t istep = (static_cast<size_t>(ilen) + 3u) & ~static_cast<size_t>(3u);
                     if (ilen < 16u || ip + 4u + istep > len) {
                         break;
                     }
@@ -1400,7 +1400,7 @@ extern "C" int tb376fc_wifi_wmi_handle_rx_pkt(
             const uint32_t hdr = rdLe32(tlvs + p);
             const uint16_t tag = static_cast<uint16_t>(TB376FC_WIFI_WMI_TLV_TAG(hdr));
             const uint16_t len = static_cast<uint16_t>(TB376FC_WIFI_WMI_TLV_LEN(hdr));
-            const uint16_t step = static_cast<uint16_t>((len + 3u) & ~3u);
+            const size_t step = (static_cast<size_t>(len) + 3u) & ~static_cast<size_t>(3u);
             if (p + 4u + step > tlvTotal) {
                 scan_tbl->malformed_dropped += 1u;
                 return TB376FC_WIFI_ERR_FORMAT;

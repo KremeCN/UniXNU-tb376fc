@@ -52,8 +52,10 @@ extern volatile uint32_t tb376fc_s2idle_current_state __attribute__((weak_import
 
 typedef struct BtKpipeInst {
     uint32_t             in_use;
+    uint32_t             ch_attached;
     uint32_t             ch_connected;
     uint32_t             ctl_closed;
+    uint32_t             reaping;
     uint32_t             unit;
     pid_t                owner_pid;
     uuid_t               nx_uuid;
@@ -177,15 +179,19 @@ static void sk_wait_notify_drain(BtKpipeInst *inst) {
  * Must be called with gBtSk.lock NOT held (kern_nexus_controller_free_provider_instance takes SK_LOCK). */
 static void sk_reap_stale_instances(void) {
     uuid_t to_free[BT_SK_MAX_INSTANCES];
+    uint32_t to_free_idx[BT_SK_MAX_INSTANCES];
     uint32_t nfree = 0u;
 
     lck_mtx_lock(gBtSk.lock);
     for (uint32_t i = 0u; i < BT_SK_MAX_INSTANCES; ++i) {
         BtKpipeInst *inst = &gBtSk.insts[i];
-        if (inst->in_use && !inst->ch_connected && inst->ctl_closed && !sk_uuid_is_null(inst->nx_uuid)) {
+        if (inst->in_use && !inst->reaping && !inst->ch_attached && !inst->ch_connected &&
+            inst->ctl_closed && !sk_uuid_is_null(inst->nx_uuid) &&
+            __atomic_load_n(&inst->notify_inflight, __ATOMIC_ACQUIRE) == 0u) {
+            inst->reaping = 1u;
+            to_free_idx[nfree] = i;
             sk_copy(to_free[nfree], inst->nx_uuid, 16u);
             nfree++;
-            sk_zero(inst, sizeof(*inst));
             if (gBtSk.active_idx == (int32_t)i) {
                 gBtSk.active_idx = -1;
             }
@@ -194,9 +200,22 @@ static void sk_reap_stale_instances(void) {
     lck_mtx_unlock(gBtSk.lock);
 
     for (uint32_t i = 0u; i < nfree; ++i) {
+        errno_t err = 0;
         if (gBtSk.ncd != NULL) {
-            (void)kern_nexus_controller_free_provider_instance(gBtSk.ncd, to_free[i]);
+            err = kern_nexus_controller_free_provider_instance(gBtSk.ncd, to_free[i]);
         }
+        lck_mtx_lock(gBtSk.lock);
+        BtKpipeInst *inst = &gBtSk.insts[to_free_idx[i]];
+        if (err != EBUSY && !inst->ch_attached &&
+            __atomic_load_n(&inst->notify_inflight, __ATOMIC_ACQUIRE) == 0u) {
+            sk_zero(inst, sizeof(*inst));
+            if (gBtSk.active_idx == (int32_t)to_free_idx[i]) {
+                gBtSk.active_idx = -1;
+            }
+        } else {
+            inst->reaping = 0u;
+        }
+        lck_mtx_unlock(gBtSk.lock);
     }
 }
 
@@ -237,6 +256,11 @@ static errno_t bt_kpipe_pre_connect(
     }
 
     lck_mtx_lock(gBtSk.lock);
+    if (!inst->in_use || inst->reaping) {
+        lck_mtx_unlock(gBtSk.lock);
+        return ENXIO;
+    }
+    inst->ch_attached = 1u;
     inst->tx_pp = tx_pp;
     inst->rx_pp = rx_pp;
     lck_mtx_unlock(gBtSk.lock);
@@ -308,12 +332,18 @@ static void bt_kpipe_disconnected(
     int32_t idx = (int32_t)(inst - gBtSk.insts);
     lck_mtx_lock(gBtSk.lock);
     inst->ch_connected = 0u;
+    inst->tx_ring = NULL;
+    inst->rx_ring = NULL;
+    lck_mtx_unlock(gBtSk.lock);
+
+    sk_wait_notify_drain(inst);
+
+    lck_mtx_lock(gBtSk.lock);
+    inst->ch_attached = 0u;
     inst->tx_backpressured = 0u;
     inst->rx_more_pending = 0u;
     inst->tx_pp = NULL;
     inst->rx_pp = NULL;
-    inst->tx_ring = NULL;
-    inst->rx_ring = NULL;
     gBtSk.disconnects++;
     if (gBtSk.active_idx == idx) {
         gBtSk.active_idx = -1;
@@ -619,7 +649,8 @@ static errno_t sk_ensure_instance_for_unit(uint32_t unit, pid_t pid, uuid_t out_
     lck_mtx_lock(gBtSk.lock);
     /* Check if this unit already has an active instance */
     for (uint32_t i = 0u; i < BT_SK_MAX_INSTANCES; ++i) {
-        if (gBtSk.insts[i].in_use && !gBtSk.insts[i].ctl_closed && gBtSk.insts[i].unit == unit) {
+        if (gBtSk.insts[i].in_use && !gBtSk.insts[i].reaping &&
+            !gBtSk.insts[i].ctl_closed && gBtSk.insts[i].unit == unit) {
             if (!sk_uuid_is_null(gBtSk.insts[i].nx_uuid)) {
                 sk_copy(out_uuid, gBtSk.insts[i].nx_uuid, 16u);
                 lck_mtx_unlock(gBtSk.lock);

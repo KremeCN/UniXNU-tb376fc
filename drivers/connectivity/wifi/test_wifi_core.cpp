@@ -670,6 +670,79 @@ static void testWpssSparseHoleExclusion() {
     }
 }
 
+static void testWmiTlvWrapBounds() {
+    Tb376fcWifiWmiCtx wmi = {};
+    Tb376fcWifiScanTable scan;
+    tb376fc_wifi_scan_table_init(&scan);
+
+    const uint16_t wrapLens[3] = {0xfffdu, 0xfffeu, 0xffffu};
+
+    /* 1. WMI_MGMT_RX_EVENTID with wrapped MGMT_RX_HDR TLV length (0xfffd..0xffff) */
+    for (uint16_t badLen : wrapLens) {
+        const uint32_t beforeDrops = scan.malformed_dropped;
+        std::vector<uint8_t> pkt(16u, 0u);
+        pkt[0] = 1u;
+        tb376fc_wifi_priv::wrLe16(pkt.data() + 2u, 8u);
+        tb376fc_wifi_priv::wrLe32(pkt.data() + 8u, TB376FC_WIFI_WMI_MGMT_RX_EVENTID);
+        tb376fc_wifi_priv::wrLe32(
+            pkt.data() + 12u,
+            TB376FC_WIFI_WMI_TLV_HDR(TB376FC_WIFI_WMI_TAG_MGMT_RX_HDR, badLen));
+        T_REQ(tb376fc_wifi_wmi_handle_rx_pkt(&wmi, &scan, pkt.data(), pkt.size()) == TB376FC_WIFI_ERR_FORMAT);
+        T_REQ(scan.malformed_dropped == beforeDrops + 1u);
+        T_REQ(scan.count == 0u);
+    }
+
+    /* 2. WMI_MGMT_RX_EVENTID with valid MGMT_RX_HDR followed by wrapped ARRAY_BYTE length */
+    for (uint16_t badLen : wrapLens) {
+        const uint32_t beforeDrops = scan.malformed_dropped;
+        const size_t hdrBodyLen = 0x20u;
+        std::vector<uint8_t> pkt(12u + 4u + hdrBodyLen + 4u, 0u);
+        pkt[0] = 1u;
+        tb376fc_wifi_priv::wrLe16(pkt.data() + 2u, static_cast<uint16_t>(pkt.size() - 8u));
+        tb376fc_wifi_priv::wrLe32(pkt.data() + 8u, TB376FC_WIFI_WMI_MGMT_RX_EVENTID);
+        tb376fc_wifi_priv::wrLe32(
+            pkt.data() + 12u,
+            TB376FC_WIFI_WMI_TLV_HDR(TB376FC_WIFI_WMI_TAG_MGMT_RX_HDR, hdrBodyLen));
+        tb376fc_wifi_priv::wrLe32(pkt.data() + 12u + 0x04u, 6u);    /* channel 6 */
+        tb376fc_wifi_priv::wrLe32(pkt.data() + 12u + 0x08u, 35u);   /* SNR */
+        tb376fc_wifi_priv::wrLe32(pkt.data() + 12u + 0x14u, badLen);/* buf_len */
+        tb376fc_wifi_priv::wrLe32(
+            pkt.data() + 12u + 4u + hdrBodyLen,
+            TB376FC_WIFI_WMI_TLV_HDR(TB376FC_WIFI_WMI_TAG_ARRAY_BYTE, badLen));
+        T_REQ(tb376fc_wifi_wmi_handle_rx_pkt(&wmi, &scan, pkt.data(), pkt.size()) == TB376FC_WIFI_ERR_FORMAT);
+        T_REQ(scan.malformed_dropped == beforeDrops + 1u);
+        T_REQ(scan.count == 0u);
+    }
+
+    /* 3. WMI_SERVICE_READY_EVENTID with wrapped outer and inner host_mem_req TLV lengths */
+    for (uint16_t badLen : wrapLens) {
+        Tb376fcWifiWmiCtx wmiOuter = {};
+        std::vector<uint8_t> outerPkt(16u, 0u);
+        outerPkt[0] = 1u;
+        tb376fc_wifi_priv::wrLe16(outerPkt.data() + 2u, 8u);
+        tb376fc_wifi_priv::wrLe32(outerPkt.data() + 8u, TB376FC_WIFI_WMI_SERVICE_READY_EVENTID);
+        tb376fc_wifi_priv::wrLe32(
+            outerPkt.data() + 12u,
+            TB376FC_WIFI_WMI_TLV_HDR(TB376FC_WIFI_WMI_TAG_ARRAY_STRUCT, badLen));
+        T_REQ(tb376fc_wifi_wmi_handle_rx_pkt(&wmiOuter, &scan, outerPkt.data(), outerPkt.size()) == TB376FC_WIFI_OK);
+        T_REQ(wmiOuter.num_mem_reqs == 0u);
+
+        Tb376fcWifiWmiCtx wmiInner = {};
+        std::vector<uint8_t> innerPkt(12u + 4u + 20u, 0u);
+        innerPkt[0] = 1u;
+        tb376fc_wifi_priv::wrLe16(innerPkt.data() + 2u, static_cast<uint16_t>(innerPkt.size() - 8u));
+        tb376fc_wifi_priv::wrLe32(innerPkt.data() + 8u, TB376FC_WIFI_WMI_SERVICE_READY_EVENTID);
+        tb376fc_wifi_priv::wrLe32(
+            innerPkt.data() + 12u,
+            TB376FC_WIFI_WMI_TLV_HDR(TB376FC_WIFI_WMI_TAG_ARRAY_STRUCT, 20u));
+        tb376fc_wifi_priv::wrLe32(
+            innerPkt.data() + 16u,
+            TB376FC_WIFI_WMI_TLV_HDR(0x0022u, badLen));
+        T_REQ(tb376fc_wifi_wmi_handle_rx_pkt(&wmiInner, &scan, innerPkt.data(), innerPkt.size()) == TB376FC_WIFI_OK);
+        T_REQ(wmiInner.num_mem_reqs == 0u);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -677,6 +750,7 @@ int main() {
     testStageW2WmiAnd80211Scan();
     testStageW3CryptoAndAssoc();
     testWpssSparseHoleExclusion();
-    std::printf("PASS [test_wifi_core]: Stage W1 QMI/PAS + Stage W2 CE/HTC/WMI/802.11 Scan + Stage W3 WPA2/WPA3-SAE + PAS hole exclusion verified\n");
+    testWmiTlvWrapBounds();
+    std::printf("PASS [test_wifi_core]: Stage W1 QMI/PAS + Stage W2 CE/HTC/WMI/802.11 Scan + Stage W3 WPA2/WPA3-SAE + PAS hole exclusion + WMI TLV wrap bounds verified\n");
     return 0;
 }

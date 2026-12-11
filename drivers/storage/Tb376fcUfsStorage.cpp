@@ -2301,6 +2301,12 @@ void releaseOwnerRef(ControllerOwner *cur) {
     }
 }
 
+void dropOwnerSetupRef(ControllerOwner *owner) {
+    if (!owner || !owner->gate) return;
+    IOLockLock(owner->gate);
+    releaseOwnerRef(owner);
+}
+
 }  // namespace
 
 class Tb376fcUfsWindowDevice : public IOBlockStorageDevice {
@@ -2397,7 +2403,13 @@ bool Tb376fcUfsWindowDevice::initWithOwner(ControllerOwner *ctrlOwner, uint32_t 
     windowId = win.windowId;
     tb376fc_ufs_fast_zero(productString, sizeof(productString));
     snprintf(productString, sizeof(productString), "Verified UFS %.24s", win.name);
-    owner->refCount++;
+    if (owner->gate) {
+        IOLockLock(owner->gate);
+        owner->refCount++;
+        IOLockUnlock(owner->gate);
+    } else {
+        owner->refCount++;
+    }
     return true;
 }
 
@@ -2570,7 +2582,13 @@ bool Tb376fcUfsDataWindowDevice::initWithOwner(ControllerOwner *ctrlOwner) {
     sectorCount = dataBlockCount * (TB376FC_UFS_BLOCK_BYTES / TB376FC_UFS_SECTOR_BYTES);
     writeCacheEnabled = !ctrlOwner->dataFua;
     online = true;
-    owner->refCount++;
+    if (owner->gate) {
+        IOLockLock(owner->gate);
+        owner->refCount++;
+        IOLockUnlock(owner->gate);
+    } else {
+        owner->refCount++;
+    }
     return true;
 }
 
@@ -3063,6 +3081,13 @@ extern "C" int tb376fc_ufs_create_host(
     }
 
     gGlobalUfsOwner = owner;
+    /* Hold a setup reference across window publish so partial teardown cannot free owner mid-cleanup. */
+    owner->refCount = 1u;
+
+    if (owner->ctrl.windowCount == 0u) {
+        dropOwnerSetupRef(owner);
+        return TB376FC_UFS_ERR_NOMEM;
+    }
 
     for (uint32_t i = 0; i < owner->ctrl.windowCount; ++i) {
         Tb376fcUfsWindowDevice *dev = new Tb376fcUfsWindowDevice();
@@ -3075,12 +3100,7 @@ extern "C" int tb376fc_ufs_create_host(
                 outWindows[j] = nullptr;
             }
             *outCount = 0;
-            if (owner->refCount == 0u) {
-                p0FreeOwnerResources(owner);
-                tb376fcControllerDestroy(&owner->ctrl);
-                IOLockFree(owner->gate);
-                ops->freeMem(ops->ctx, owner, sizeof(ControllerOwner));
-            }
+            dropOwnerSetupRef(owner);
             return TB376FC_UFS_ERR_NOMEM;
         }
         dev->registerService();
@@ -3120,6 +3140,7 @@ extern "C" int tb376fc_ufs_create_host(
             __atomic_store_n(&tb376fc_ufs_data_decision, -1, __ATOMIC_RELEASE);
         }
     }
+    dropOwnerSetupRef(owner);
     return TB376FC_UFS_OK;
 }
 
@@ -3288,6 +3309,15 @@ extern "C" int tb376fc_ufs_ro_block_start(IOService *parent) {
     }
 
     gGlobalUfsOwner = owner;
+    /* Hold a setup reference across window publish and optional container bringup. */
+    owner->refCount = 1u;
+
+    if (owner->ctrl.windowCount == 0u) {
+        dropOwnerSetupRef(owner);
+        tb376fc_ufs_ro_status = TB376FC_UFS_ERR_NOMEM;
+        p0FailClosedToRamBlock("ro-publish", TB376FC_UFS_ERR_NOMEM);
+        return TB376FC_UFS_ERR_NOMEM;
+    }
 
     Tb376fcUfsWindowDevice *published[TB376FC_UFS_MAX_WINDOWS];
     tb376fc_ufs_fast_zero(published, sizeof(published));
@@ -3301,17 +3331,7 @@ extern "C" int tb376fc_ufs_ro_block_start(IOService *parent) {
                 published[j]->detach(parent);
                 published[j]->release();
             }
-            if (owner->refCount == 0u) {
-                IOLockLock(owner->gate);
-                p0FreeOwnerResources(owner);
-                tb376fcControllerDestroy(&owner->ctrl);
-                IOLockUnlock(owner->gate);
-                IOLockFree(owner->gate);
-                unmapMmioWindow(&owner->hc);
-                unmapMmioWindow(&owner->smmu);
-                unmapMmioWindow(&owner->gcc);
-                delete owner;
-            }
+            dropOwnerSetupRef(owner);
             tb376fc_ufs_ro_status = TB376FC_UFS_ERR_NOMEM;
             p0FailClosedToRamBlock("ro-publish", TB376FC_UFS_ERR_NOMEM);
             return TB376FC_UFS_ERR_NOMEM;
@@ -3419,6 +3439,7 @@ extern "C" int tb376fc_ufs_ro_block_start(IOService *parent) {
     /* Optional P0 SHNGDAT1 32 GiB Persistent APFS Data RW Window (Fail-Closed!) */
     if (!tb376fc_ufs_data_boot_arg_enabled()) {
         p0FailClosedToRamBlock("boot-arg-off", TB376FC_UFS_ERR_OFFLINE);
+        dropOwnerSetupRef(owner);
         return TB376FC_UFS_OK;
     }
 
@@ -3436,6 +3457,7 @@ extern "C" int tb376fc_ufs_ro_block_start(IOService *parent) {
     if (!datBlob || datLen == 0u) {
         if (chosenDat) IOFree(chosenDat, chosenDatLen);
         p0FailClosedToRamBlock("missing-shngdat1", TB376FC_P0_ERR_SHNGDAT_FORMAT);
+        dropOwnerSetupRef(owner);
         return TB376FC_UFS_OK;
     }
 
@@ -3448,6 +3470,7 @@ extern "C" int tb376fc_ufs_ro_block_start(IOService *parent) {
 
     if (datRc != TB376FC_UFS_OK) {
         p0FailClosedToRamBlock("shngdat1-canary-or-nxsb", datRc);
+        dropOwnerSetupRef(owner);
         return TB376FC_UFS_OK;
     }
 
@@ -3455,6 +3478,7 @@ extern "C" int tb376fc_ufs_ro_block_start(IOService *parent) {
     if (!dataDev || !dataDev->initWithOwner(owner) || !dataDev->attach(parent) || !dataDev->start(parent)) {
         if (dataDev) dataDev->release();
         p0FailClosedToRamBlock("iokit-attach", TB376FC_UFS_ERR_NOMEM);
+        dropOwnerSetupRef(owner);
         return TB376FC_UFS_OK;
     }
 
@@ -3474,6 +3498,7 @@ extern "C" int tb376fc_ufs_ro_block_start(IOService *parent) {
           owner->dataFua ? 0u : 1u);
 
     tb376fc_ufs_persist_worker_start();
+    dropOwnerSetupRef(owner);
     return TB376FC_UFS_OK;
 }
 #endif

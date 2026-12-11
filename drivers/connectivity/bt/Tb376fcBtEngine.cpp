@@ -671,9 +671,13 @@ int tb376fc_bt_eng_pack_acl(uint16_t handle, uint8_t pbFlag, uint16_t l2capCid,
                            const uint8_t *pdu, uint16_t pduLen,
                            uint8_t *outWire, size_t cap, uint16_t *outLen) {
     if (!outWire || !outLen || (pduLen > 0U && !pdu)) return TB376FC_BT_ENG_ERR_ARG;
-    const uint16_t aclLen = static_cast<uint16_t>(4U + pduLen);
-    const uint16_t total  = static_cast<uint16_t>(5U + aclLen);
-    if (cap < total) return TB376FC_BT_ENG_ERR_OVERFLOW;
+    const uint32_t aclLen32 = 4U + static_cast<uint32_t>(pduLen);
+    const uint32_t total32  = 5U + aclLen32;
+    if (aclLen32 > 0xFFFFU || total32 > 0xFFFFU || cap < static_cast<size_t>(total32)) {
+        return TB376FC_BT_ENG_ERR_OVERFLOW;
+    }
+    const uint16_t aclLen = static_cast<uint16_t>(aclLen32);
+    const uint16_t total  = static_cast<uint16_t>(total32);
     outWire[0] = kH4Acl;
     const uint16_t hFlags = static_cast<uint16_t>((handle & 0x0FFFU) | (static_cast<uint16_t>(pbFlag & 0x03U) << 12U));
     wrLe16(outWire + 1U, hFlags);
@@ -2011,20 +2015,20 @@ void handleAclPacket(Tb376fcBtEngine *eng, const uint8_t *wire, uint16_t wireLen
     if (pb == 0x02U || pb == 0x00U) {
         if (aclLen < 4U) return;
         const uint16_t l2Len = rdLe16(aclBody + 0U);
-        const uint16_t total = static_cast<uint16_t>(4U + l2Len);
+        const uint32_t total = 4U + static_cast<uint32_t>(l2Len);
         if (total > sizeof(eng->aclReasmBuf)) {
             eng->aclReasmLen  = 0U;
             eng->aclReasmHave = 0U;
             return;
         }
-        if (aclLen >= total) {
+        if (static_cast<uint32_t>(aclLen) >= total) {
             const uint16_t cid = rdLe16(aclBody + 2U);
             handleL2capFrame(eng, cid, aclBody + 4U, l2Len, nowMs);
             eng->aclReasmLen  = 0U;
             eng->aclReasmHave = 0U;
             return;
         }
-        eng->aclReasmLen  = total;
+        eng->aclReasmLen  = static_cast<uint16_t>(total);
         eng->aclReasmHave = aclLen;
         p7Copy(eng->aclReasmBuf, aclBody, aclLen);
     } else if (pb == 0x01U && eng->aclReasmLen > 0U) {
@@ -2983,11 +2987,13 @@ void tb376fc_bt_eng_parse_report_map(const uint8_t *mapBytes, size_t mapLen, str
         case 0x80U: { // Input (Main)
             uint16_t *pBitOff = findRptBitOff(cursors, 12U, reportId);
             const uint16_t startBit = *pBitOff;
-            const uint32_t totalBits = reportSize * reportCount;
+            const uint64_t totalBits64 = static_cast<uint64_t>(reportSize) * static_cast<uint64_t>(reportCount);
             const bool isConst = ((val & 0x01U) != 0U);
             const bool isVar   = ((val & 0x02U) != 0U);
+            const bool fieldSane = (reportCount <= 256U && reportSize <= 32U && totalBits64 <= 4096ULL);
 
-            if (!isConst && totalBits > 0U) {
+            if (!isConst && totalBits64 > 0ULL && fieldSane) {
+                const uint32_t totalBits = static_cast<uint32_t>(totalBits64);
                 if (usagePage == 0x07U || (appUsagePage == 0x01U && appUsage == 0x06U && usagePage == 0x07U)) {
                     outLayout->kbdReportId = reportId;
                     outLayout->parsedFromMap = 1U;
@@ -3008,7 +3014,7 @@ void tb376fc_bt_eng_parse_report_map(const uint8_t *mapBytes, size_t mapLen, str
                             for (uint32_t idx = 0U; idx < reportCount; ++idx) {
                                 uint32_t u = 0U;
                                 if (idx < localUsageCount) u = localUsages[idx];
-                                else if (hasUsageRange && (usageMin + idx) <= usageMax) u = usageMin + idx;
+                                else if (hasUsageRange && usageMin <= usageMax && idx <= (usageMax - usageMin)) u = usageMin + idx;
                                 else if (localUsageCount > 0U) u = localUsages[localUsageCount - 1U];
                                 const uint16_t fOff = static_cast<uint16_t>(startBit + idx * reportSize);
                                 if (u == 0x30U) {
@@ -3034,7 +3040,11 @@ void tb376fc_bt_eng_parse_report_map(const uint8_t *mapBytes, size_t mapLen, str
                     }
                 }
             }
-            *pBitOff = static_cast<uint16_t>(startBit + totalBits);
+            if (totalBits64 <= 4096ULL && static_cast<uint32_t>(startBit) + static_cast<uint32_t>(totalBits64) <= 4096U) {
+                *pBitOff = static_cast<uint16_t>(startBit + static_cast<uint32_t>(totalBits64));
+            } else {
+                *pBitOff = 4096U;
+            }
             localUsageCount = 0U;
             hasUsageRange   = false;
             break;
