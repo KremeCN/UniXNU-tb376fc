@@ -793,6 +793,37 @@ static void *tb376fc_stream_worker_trampoline(void *arg);
         }
     };
 
+    auto fallbackRawBytesForMode = [&](Tb376fcCamIpcModeId modeId) -> size_t {
+        if (_sensorSlot == TB376FC_CAM_SLOT_FRONT) {
+            return TB376FC_CAM_IPC_FRONT_FRAME_BYTES;
+        }
+        if (_sensorSlot == TB376FC_CAM_SLOT_REAR) {
+            return (modeId == TB376FC_CAM_MODE_FULL_4X3)
+                ? TB376FC_CAM_IPC_REAR_4X3_BYTES
+                : TB376FC_CAM_IPC_REAR_16X9_BYTES;
+        }
+        if (_sensorSlot == TB376FC_CAM_SLOT_TPG) {
+            return TB376FC_CAM_IPC_TPG_FRAME_BYTES;
+        }
+        return 0u;
+    };
+
+    auto prepareSafeRawCopyForMode = [&](const Tb376fcCamIpcModeDesc &mode, Tb376fcCamIpcModeId modeId) {
+        if (_usingSyntheticRuntime) {
+            return;
+        }
+        const size_t targetBytes = tb376fc_isp_expected_raw_copy_bytes(
+            mode.raw_frame_bytes, mode.raw_stride, mode.raw_height,
+            fallbackRawBytesForMode(modeId));
+        if (targetBytes == 0u) {
+            return;
+        }
+        if (safeRawCopy.size() < targetBytes) {
+            safeRawCopy.resize(targetBytes);
+        }
+        (void)tb376fc_isp_prefault_buffer(safeRawCopy.data(), targetBytes, 0u);
+    };
+
     auto resetPostOpenState = [&](const Tb376fcCamIpcOpenResp &oresp, bool resetRec) {
         consecutiveErrs = 0u;
         if (resetRec) recoveryAttempts = 0u;
@@ -805,6 +836,7 @@ static void *tb376fc_stream_worker_trampoline(void *arg);
         tb376fc_awb_init_for_sensor(&_awb, static_cast<uint32_t>(_sensorSlot), isColorBar);
         tb376fc_af_init(&_af, TB376FC_AF_DAC_DEFAULT);
         _afSupported = (_sensorSlot == TB376FC_CAM_SLOT_REAR);
+        prepareSafeRawCopyForMode(oresp.mode, spec.mode_id);
     };
 
     auto parkForSleepAndResume = [&](int triggerRc, int kernErr) -> bool {
@@ -937,6 +969,11 @@ static void *tb376fc_stream_worker_trampoline(void *arg);
                 _streaming.store(false);
             }
         }
+    } else {
+        // Pre-allocate and pre-fault safeRawCopy BEFORE entering the dequeue loop / sampling
+        // genBefore so Frame #1 never incurs 10-16 MiB cold allocation + demand-zero page faults
+        // inside the live 30 fps DMA ring slot_gen window.
+        prepareSafeRawCopyForMode(_ipc.open_resp.mode, spec.mode_id);
     }
     while (_streaming.load()) {
         @autoreleasepool {
@@ -973,12 +1010,12 @@ static void *tb376fc_stream_worker_trampoline(void *arg);
                         framePeriodNs = 1000000000ULL / (spec.fps > 0u ? spec.fps : 30u);
                         if (modeChanged && !_usingSyntheticRuntime) {
                             int rrc = 0;
+                            Tb376fcCamIpcOpenResp oresp{};
                             {
                                 std::lock_guard<std::mutex> hwLk(g_hwMutex);
                                 Tb376fcCamIpcCloseResp cresp{};
                                 tb376fc_cam_ipc_close_stream(&_ipc, &cresp);
                                 if (_streaming.load()) {
-                                    Tb376fcCamIpcOpenResp oresp{};
                                     rrc = tb376fc_cam_ipc_open_stream(
                                         &_ipc, _sensorSlot, newSpec.mode_id, newSpec.fps, 0u, &oresp);
                                 }
@@ -997,6 +1034,8 @@ static void *tb376fc_stream_worker_trampoline(void *arg);
                                     }
                                     break;
                                 }
+                            } else {
+                                prepareSafeRawCopyForMode(oresp.mode, newSpec.mode_id);
                             }
                             needAeSync = true;
                             prevMetaSeq = 0u;

@@ -1053,6 +1053,50 @@ bool tb376fc_isp_pack_raw10_row(const uint16_t *in_pixels,
     return true;
 }
 
+size_t tb376fc_isp_expected_raw_copy_bytes(uint32_t raw_frame_bytes,
+                                           uint32_t raw_stride,
+                                           uint32_t raw_height,
+                                           size_t fallback_bytes) {
+    const uint64_t geom64 = static_cast<uint64_t>(raw_stride) * static_cast<uint64_t>(raw_height);
+    const size_t geom = (geom64 <= static_cast<uint64_t>(SIZE_MAX))
+        ? static_cast<size_t>(geom64)
+        : static_cast<size_t>(SIZE_MAX);
+    const size_t declared = static_cast<size_t>(raw_frame_bytes);
+    const size_t best = (declared >= geom) ? declared : geom;
+    return (best > 0u) ? best : fallback_bytes;
+}
+
+size_t tb376fc_isp_prefault_buffer(uint8_t *buf,
+                                   size_t bytes,
+                                   size_t page_bytes) {
+    if (!buf || bytes == 0u) {
+        return 0u;
+    }
+    const size_t stride = (page_bytes > 0u)
+        ? page_bytes
+        : static_cast<size_t>(TB376FC_ISP_PREFAULT_DEFAULT_PAGE_BYTES);
+    volatile uint8_t *vp = buf;
+    size_t touched = 0u;
+    size_t off = 0u;
+    for (;;) {
+        vp[off] = 0u;
+        touched += 1u;
+        if (stride >= (bytes - off)) {
+            break;
+        }
+        off += stride;
+    }
+    if (off < bytes - 1u) {
+        const uintptr_t last_page = reinterpret_cast<uintptr_t>(buf + (bytes - 1u)) / stride;
+        const uintptr_t prev_page = reinterpret_cast<uintptr_t>(buf + off) / stride;
+        if (last_page != prev_page) {
+            vp[bytes - 1u] = 0u;
+            touched += 1u;
+        }
+    }
+    return touched;
+}
+
 void tb376fc_isp_stripe_byte_range(size_t total_bytes,
                                    size_t stripe_idx,
                                    size_t num_stripes,

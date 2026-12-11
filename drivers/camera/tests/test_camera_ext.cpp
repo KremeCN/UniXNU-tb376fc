@@ -3038,6 +3038,109 @@ static void test_ptx_stale_frame_drop_guard() {
     std::printf("  [PASS] Suite 20: BWPixelTransferNode stale-frame drop guard (boundaries, >=10fps floor, metadata safety, kill-switch)\n");
 }
 
+// ============================================================================
+// Suite 21: safeRawCopy pre-allocation sizing & page pre-fault helper
+// ============================================================================
+static void test_safe_raw_copy_prealloc_and_prefault() {
+    // 1. Expected RAW10 snapshot sizing across all live TB376FC sensor modes & edge cases
+    CHECK(tb376fc_isp_expected_raw_copy_bytes(
+              TB376FC_CAM_IPC_FRONT_FRAME_BYTES,
+              TB376FC_CAM_IPC_FRONT_RAW_STRIDE,
+              TB376FC_CAM_IPC_FRONT_RAW_H, 0u) == TB376FC_CAM_IPC_FRONT_FRAME_BYTES);
+    CHECK(tb376fc_isp_expected_raw_copy_bytes(
+              TB376FC_CAM_IPC_REAR_16X9_BYTES,
+              TB376FC_CAM_IPC_REAR_RAW_STRIDE,
+              TB376FC_CAM_IPC_REAR_16X9_RAW_H, 0u) == TB376FC_CAM_IPC_REAR_16X9_BYTES);
+    CHECK(tb376fc_isp_expected_raw_copy_bytes(
+              TB376FC_CAM_IPC_REAR_4X3_BYTES,
+              TB376FC_CAM_IPC_REAR_RAW_STRIDE,
+              TB376FC_CAM_IPC_REAR_4X3_RAW_H, 0u) == TB376FC_CAM_IPC_REAR_4X3_BYTES);
+    CHECK(tb376fc_isp_expected_raw_copy_bytes(
+              TB376FC_CAM_IPC_TPG_FRAME_BYTES,
+              TB376FC_CAM_IPC_TPG_RAW_STRIDE,
+              TB376FC_CAM_IPC_TPG_RAW_H, 0u) == TB376FC_CAM_IPC_TPG_FRAME_BYTES);
+    // Zero raw_frame_bytes falls back to stride * height
+    CHECK(tb376fc_isp_expected_raw_copy_bytes(0u, 4080u, 2448u, 1234u) == 9987840u);
+    // Under-reported raw_frame_bytes uses larger stride * height safely
+    CHECK(tb376fc_isp_expected_raw_copy_bytes(1024u, 5264u, 2368u, 0u) == 12465152u);
+    // Larger declared raw_frame_bytes preserved
+    CHECK(tb376fc_isp_expected_raw_copy_bytes(16433152u, 5264u, 3120u, 0u) == 16433152u);
+    // All-zero descriptor uses fallback_bytes (and 0 if fallback is 0)
+    CHECK(tb376fc_isp_expected_raw_copy_bytes(0u, 0u, 0u, TB376FC_CAM_IPC_REAR_16X9_BYTES) == TB376FC_CAM_IPC_REAR_16X9_BYTES);
+    CHECK(tb376fc_isp_expected_raw_copy_bytes(0u, 0u, 0u, 0u) == 0u);
+    // 64-bit multiply avoids 32-bit wraparound on large stride * height
+    CHECK(tb376fc_isp_expected_raw_copy_bytes(0u, 65536u, 65536u, 0u) == static_cast<size_t>(UINT64_C(4294967296)));
+
+    // 2. Null & zero-length guards
+    uint8_t tiny[8] = {0xa5u, 0xa5u, 0xa5u, 0xa5u, 0xa5u, 0xa5u, 0xa5u, 0xa5u};
+    CHECK(tb376fc_isp_prefault_buffer(nullptr, 4096u, 4096u) == 0u);
+    CHECK(tb376fc_isp_prefault_buffer(tiny, 0u, 4096u) == 0u);
+    CHECK(tiny[0] == 0xa5u);
+    CHECK(tb376fc_isp_prefault_buffer(tiny, 1u, 0u) == 1u);
+    CHECK(tiny[0] == 0u && tiny[1] == 0xa5u);
+
+    // 3. Page-aligned exact & +1 boundary + unaligned cross-page tail guarantee
+    {
+        // Allocate 32 KiB and find a 4 KiB-aligned base inside it
+        std::vector<uint8_t> arena(32768u + 4096u, 0xa5u);
+        const uintptr_t rawAddr = reinterpret_cast<uintptr_t>(arena.data());
+        const size_t alignOff = static_cast<size_t>((4096u - (rawAddr & 4095u)) & 4095u);
+        uint8_t *aligned = arena.data() + alignOff;
+
+        // Exact 1 aligned 4 KiB page -> 1 write at offset 0, interior sentinel untouched
+        std::fill(aligned, aligned + 16384u, 0xa5u);
+        CHECK(tb376fc_isp_prefault_buffer(aligned, 4096u, 0u) == 1u);
+        CHECK(aligned[0] == 0u && aligned[1] == 0xa5u && aligned[4095] == 0xa5u);
+
+        // 4097 bytes (2 aligned pages) -> writes at 0 and 4096
+        std::fill(aligned, aligned + 16384u, 0xa5u);
+        CHECK(tb376fc_isp_prefault_buffer(aligned, 4097u, 4096u) == 2u);
+        CHECK(aligned[0] == 0u && aligned[4096] == 0u && aligned[4095] == 0xa5u);
+
+        // Unaligned slice starting at +3840 of length 4096 spans 2 pages -> touches offset 0 AND 4095!
+        uint8_t *unaligned = aligned + 3840u;
+        std::fill(unaligned, unaligned + 8192u, 0xa5u);
+        CHECK(tb376fc_isp_prefault_buffer(unaligned, 4096u, 4096u) == 2u);
+        CHECK(unaligned[0] == 0u && unaligned[4095] == 0u && unaligned[1] == 0xa5u);
+
+        // Unaligned slice starting at +3840 of length 8192 spans 3 pages -> touches 0, 4096, and 8191!
+        std::fill(unaligned, unaligned + 8192u, 0xa5u);
+        CHECK(tb376fc_isp_prefault_buffer(unaligned, 8192u, 4096u) == 3u);
+        CHECK(unaligned[0] == 0u && unaligned[4096] == 0u && unaligned[8191] == 0u);
+
+        // Huge page_bytes == SIZE_MAX must not overflow
+        std::fill(aligned, aligned + 128u, 0xa5u);
+        CHECK(tb376fc_isp_prefault_buffer(aligned, 128u, SIZE_MAX) == 1u);
+        CHECK(aligned[0] == 0u && aligned[127] == 0xa5u);
+    }
+
+    // 4. Full-size Rear 16:9 RAW10 buffer (12,465,152 B) pre-fault + parallel copy roundtrip
+    {
+        const size_t rearBytes = TB376FC_CAM_IPC_REAR_16X9_BYTES;
+        std::vector<uint8_t> safeCopy(rearBytes, 0x5au);
+        const size_t touched4k = tb376fc_isp_prefault_buffer(safeCopy.data(), safeCopy.size(), 0u);
+        const size_t minPages4k = (rearBytes + TB376FC_ISP_PREFAULT_DEFAULT_PAGE_BYTES - 1u) /
+                                  TB376FC_ISP_PREFAULT_DEFAULT_PAGE_BYTES;
+        CHECK(touched4k >= minPages4k && touched4k <= minPages4k + 1u);
+        CHECK(safeCopy[0] == 0u && safeCopy[4096u] == 0u);
+
+        const size_t touched16k = tb376fc_isp_prefault_buffer(safeCopy.data(), safeCopy.size(), 16384u);
+        const size_t minPages16k = (rearBytes + 16384u - 1u) / 16384u;
+        CHECK(touched16k >= minPages16k && touched16k <= minPages16k + 1u);
+
+        std::vector<uint8_t> src(rearBytes);
+        for (size_t i = 0u; i < 4096u; ++i) {
+            src[i] = static_cast<uint8_t>((i * 7u) & 0xffu);
+            src[rearBytes - 1u - i] = static_cast<uint8_t>((i * 13u) & 0xffu);
+        }
+        tb376fc_isp_copy_raw_parallel(safeCopy.data(), src.data(), rearBytes);
+        CHECK(std::memcmp(safeCopy.data(), src.data(), 4096u) == 0);
+        CHECK(std::memcmp(safeCopy.data() + (rearBytes - 4096u), src.data() + (rearBytes - 4096u), 4096u) == 0);
+    }
+
+    std::printf("  [PASS] Suite 21: safeRawCopy pre-allocation sizing & page pre-fault helper (aligned/unaligned/overflow/12.5MB)\n");
+}
+
 } // namespace
 
 int main() {
@@ -3061,6 +3164,7 @@ int main() {
     test_diag_h6isp_and_crash_helpers();
     test_zero_ane_vfx_disable_policy_and_matchers();
     test_ptx_stale_frame_drop_guard();
-    std::printf("PASS [test_camera_ext] checks=%d all 20 suites green (ASan+UBSan)\n", g_checks);
+    test_safe_raw_copy_prealloc_and_prefault();
+    std::printf("PASS [test_camera_ext] checks=%d all 21 suites green (ASan+UBSan)\n", g_checks);
     return 0;
 }

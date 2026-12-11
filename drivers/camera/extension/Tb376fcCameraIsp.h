@@ -173,6 +173,26 @@ bool tb376fc_isp_pack_raw10_row(const uint16_t *in_pixels,
                                 uint8_t *raw_row,
                                 size_t raw_bytes);
 
+// Default byte stride for pre-faulting reusable RAW10 snapshot buffers (4 KiB covers both
+// 4 KiB host/Linux pages and 16 KiB Apple arm64e pages with zero architecture divergence).
+#define TB376FC_ISP_PREFAULT_DEFAULT_PAGE_BYTES 4096u
+
+// Compute expected RAW10 snapshot buffer byte size from mode descriptor fields without 32-bit
+// overflow. Uses max(raw_frame_bytes, raw_stride * raw_height), falling back to fallback_bytes
+// if both are zero.
+size_t tb376fc_isp_expected_raw_copy_bytes(uint32_t raw_frame_bytes,
+                                           uint32_t raw_stride,
+                                           uint32_t raw_height,
+                                           size_t fallback_bytes);
+
+// Pre-fault every virtual page spanning [buf, buf + bytes) using volatile byte stores so
+// demand-zero or compressed pages are resident RW before live DMA slot_gen snapshots run.
+// `page_bytes == 0` uses TB376FC_ISP_PREFAULT_DEFAULT_PAGE_BYTES (4096 B).
+// Returns the number of page-touch writes performed (0 if buf == NULL or bytes == 0).
+size_t tb376fc_isp_prefault_buffer(uint8_t *buf,
+                                   size_t bytes,
+                                   size_t page_bytes);
+
 // Compute 64-byte cache-line-aligned byte range [out_start, out_end) for stripe `stripe_idx`
 // of `num_stripes` covering `total_bytes` with zero gaps and zero overlaps.
 void tb376fc_isp_stripe_byte_range(size_t total_bytes,

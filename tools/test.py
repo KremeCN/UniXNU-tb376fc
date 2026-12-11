@@ -561,7 +561,7 @@ def _build_registry() -> list[SuiteSpec]:
             name="test_camera_ext",
             subsystem="camera",
             kind="test",
-            description="UVC extension, RAW10->NV12 ISP, IPC & H6ISP shim (20 suites)",
+            description="UVC extension, RAW10->NV12 ISP, IPC & H6ISP shim (21 suites)",
             includes=("drivers/camera/kernel", "drivers/camera/extension", "drivers/camera/h6isp-shim"),
             sources=(
                 "drivers/camera/extension/Tb376fcCameraIsp.cpp",

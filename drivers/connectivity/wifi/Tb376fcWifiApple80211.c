@@ -1253,7 +1253,9 @@ int tb376fc_wifi_a11_handle_ioctl(
             disp_on = 1u;
         }
         if (disp_on != 0u) {
-            tb376fc_wifi_a11_note_interactive_scan(st, 0u);
+            /* Reset scan pacer on panel wake (instant 45 ms cached APs) while preserving the
+             * 90 s unassociated background OTA RF TTL unless an explicit UI/control trigger
+             * fires (APP_STATE, SCANCACHE_CLEAR, POWER 0->1, ASSOCIATE/DISASSOCIATE/DEAUTH). */
             if (out_actions) *out_actions |= TB376FC_A11_ACT_SCAN_INTERACTIVE;
         }
         return TB376FC_A11_ERR_OK;

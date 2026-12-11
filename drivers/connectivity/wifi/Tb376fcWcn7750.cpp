@@ -5627,6 +5627,9 @@ static void clampBgRescanAfterMsLocked(uint64_t now_ms) {
 static void noteInteractiveScanWake(uint64_t now_ms) {
     if (!gA11StateLock) return;
     IOLockLock(gA11StateLock);
+    /* Reset scan pacer on panel/S2Idle wake for instant 45 ms cached AP delivery while
+     * leaving the unassociated background OTA RF TTL at 90 s unless an explicit UI/control
+     * ioctl calls tb376fc_wifi_a11_note_interactive_scan(). */
     tb376fc_wifi_ps_scan_pacer_reset_interactive(&gWifiScanPacer, now_ms);
     if (gWifiScanPacer.pending != 0u && gWifiScanPacer.deferred_in_sleep == 0u) {
         __atomic_store_n(&gPendingScanDoneAtMs, gWifiScanPacer.ready_at_ms, __ATOMIC_RELEASE);
@@ -5635,9 +5638,6 @@ static void noteInteractiveScanWake(uint64_t now_ms) {
                          __ATOMIC_RELEASE);
     } else {
         clampBgRescanAfterMsLocked(now_ms);
-    }
-    if (gA11) {
-        tb376fc_wifi_a11_note_interactive_scan(gA11, 0u);
     }
     IOLockUnlock(gA11StateLock);
 }

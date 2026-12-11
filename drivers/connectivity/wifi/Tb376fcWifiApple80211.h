@@ -220,7 +220,7 @@ extern "C" {
 #define TB376FC_A11_ACT_COUNTRY_CHANGED      (1u << 5)
 #define TB376FC_A11_ACT_SCALAR_OUT           (1u << 6)
 #define TB376FC_A11_ACT_CIPHER_KEY_SET       (1u << 7)
-#define TB376FC_A11_ACT_SCAN_INTERACTIVE     (1u << 8)
+#define TB376FC_A11_ACT_SCAN_INTERACTIVE     (1u << 8) /* Reset scan pacer to instant 45ms cached APs */
 
 /* Background OTA RF rescan TTLs & sleep-abort cooldown */
 #define TB376FC_A11_HW_SCAN_TTL_INTERACTIVE_MS  UINT64_C(30000)
