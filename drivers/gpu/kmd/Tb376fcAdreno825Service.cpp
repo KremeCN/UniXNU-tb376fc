@@ -1183,12 +1183,16 @@ IOReturn AGXDeviceUserClient::dispatchAbi(uint32_t method, const void *inBuf, si
     switch (method) {
         case NativeAdrenoMethodQuery: {
             if (!outBuf || outSz != sizeof(NativeAdrenoAbiParams)) return kIOReturnBadArgument;
+            static_assert(kA825AbiParamsHostImport == NativeAdrenoParamsHostImport,
+                          "HostImport ABI flag mismatch");
+            static_assert(kA825AbiParamsMemoryPressure == NativeAdrenoParamsMemoryPressure,
+                          "MemoryPressure ABI flag mismatch");
             auto *p = static_cast<NativeAdrenoAbiParams *>(outBuf);
             tb376fcA825ZeroBytes(p, sizeof(*p));
             p->abi_version = NativeAdrenoAbiVersion;
             p->input_bits = 48u;
             p->output_bits = 36u;
-            p->flags = NativeAdrenoParamsHostImport;
+            p->flags = tb376fcA825BuildQueryFlags(a825QueryPoolPressure());
             p->max_bo_bytes = kV8MaxBoBytes;
             return kIOReturnSuccess;
         }
@@ -1253,7 +1257,11 @@ IOReturn AGXDeviceUserClient::dispatchAbi(uint32_t method, const void *inBuf, si
                 return kIOReturnBadArgument;
             const auto *q = static_cast<const NativeAdrenoAbiBoMap *>(inBuf);
             auto *r = static_cast<NativeAdrenoAbiBoMapReply *>(outBuf);
-            const int mRc = a825BoMapForClient(q->handle, clientId_, q->iova, q->permissions, q->writeback);
+            r->iova = 0ull;
+            const int mRc = a825BoMapForClientEx(
+                q->handle, clientId_, q->iova, q->permissions, q->writeback, q->shareability, q->reserved);
+            if (mRc == kA825BoMapProbeUnsupported) return kIOReturnUnsupported;
+            if (mRc == kA825BoMapProbeBadArg) return kIOReturnBadArgument;
             if (mRc != 0) { logClientErr("BoMap", mRc, q->iova, clientId_); return kIOReturnError; }
             r->iova = q->iova;
             return kIOReturnSuccess;

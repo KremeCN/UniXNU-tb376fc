@@ -99,11 +99,16 @@ int tb376fc_cam_ipc_map_ioreturn(int32_t kr);
 // while hdr->active_state is still STREAMING).
 bool tb376fc_cam_ipc_is_terminal_dequeue_error(int rc);
 
-// Sleep-park state machine for mid-stream S2Idle abort -> 0 mW park -> wake resume.
+// Sleep-park state machine for S2Idle standby -> 0 mW park -> wake resume.
 #define TB376FC_CAM_IPC_ERR_SLEEP_ABORT           (-20)
 #define TB376FC_CAM_SLEEP_PARK_SLICE_MS           100u
-#define TB376FC_CAM_SLEEP_PARK_SLICES_PER_PROBE   5u   // 500 ms between 0-MMIO standby probes
+#define TB376FC_CAM_SLEEP_PARK_SLICES_PER_PROBE   5u   // 500 ms between steady 0-MMIO standby probes
 #define TB376FC_CAM_SLEEP_PARK_MAX_POSTWAKE_ERRS  6u   // 3 s max persistent post-wake errors
+// Progressive probe backoff: fast initial probes (4 x 50 ms = 200 ms) catch brief sleep/wake
+// transitions and rapid camera switches before settling to steady 500 ms standby polling.
+#define TB376FC_CAM_SLEEP_PARK_FAST_PROBES        4u
+#define TB376FC_CAM_SLEEP_PARK_FAST_SLICE_MS      50u
+#define TB376FC_CAM_SLEEP_PARK_FAST_SLICES        1u
 
 typedef enum Tb376fcCamSleepParkAction {
     TB376FC_CAM_SLEEP_PARK_STAY_PARKED = 0, // Still in S2Idle standby (-ECANCELED / -20)
@@ -133,6 +138,26 @@ static inline bool tb376fc_cam_ipc_is_sleep_abort_open(int open_rc) {
     return (open_rc == -89 /* Darwin ECANCELED */) ||
            (open_rc == -125 /* Linux ECANCELED */) ||
            (open_rc == TB376FC_CAM_IPC_ERR_SLEEP_ABORT);
+}
+
+// True iff startStream() encountering open_stream() rc should defer into 0 mW sleep-park
+// instead of failing startup (e.g. front/rear switch during an S2Idle sleep/wake window).
+static inline bool tb376fc_cam_start_should_park_for_sleep(int open_rc) {
+    return tb376fc_cam_ipc_is_sleep_abort_open(open_rc);
+}
+
+// Per-slice sleep duration (ms) for sleep-park probe `completed_probes`.
+static inline uint32_t tb376fc_cam_sleep_park_probe_slice_ms(uint32_t completed_probes) {
+    return (completed_probes < TB376FC_CAM_SLEEP_PARK_FAST_PROBES)
+        ? TB376FC_CAM_SLEEP_PARK_FAST_SLICE_MS
+        : TB376FC_CAM_SLEEP_PARK_SLICE_MS;
+}
+
+// Number of interruptible slices before sleep-park probe `completed_probes`.
+static inline uint32_t tb376fc_cam_sleep_park_probe_slices(uint32_t completed_probes) {
+    return (completed_probes < TB376FC_CAM_SLEEP_PARK_FAST_PROBES)
+        ? TB376FC_CAM_SLEEP_PARK_FAST_SLICES
+        : TB376FC_CAM_SLEEP_PARK_SLICES_PER_PROBE;
 }
 
 // Classify open_stream() return code during sleep-park; resets *inout_postwake_errs on standby/resume.

@@ -116,6 +116,82 @@ int main() {
     assert(tb376fcA825ShouldReapGraveInline(1u, true, 32u, 4ull << 20, 500u << 10));  // high count -> reap inline
     assert(tb376fcA825ShouldReapGraveInline(1u, true, 1u, 64ull << 20, 500u << 10));  // high bytes -> reap inline
 
-    std::printf("PASS: Hotfix KMD Coherence(32-case) + RangeAlign + pmap_batch WIMG + Graveyard/Overflow(8x128M/512M) ASan+UBSan\n");
+    // 6. NativeAdrenoABI Query MemoryPressure hysteresis + RequireUncached BoMap probe
+    // Hard SM8735P invariant: ImportRwCoherent (128) MUST NEVER be advertised!
+    const uint32_t qNoPress = tb376fcA825BuildQueryFlags(false);
+    const uint32_t qPress   = tb376fcA825BuildQueryFlags(true);
+    assert(qNoPress == (kA825AbiParamsHostImport | kA825AbiParamsImportUncachedProbe));
+    assert(qPress == (kA825AbiParamsHostImport | kA825AbiParamsMemoryPressure | kA825AbiParamsImportUncachedProbe));
+    assert((qNoPress & kA825AbiParamsImportRwCoherent) == 0u);
+    assert((qPress & kA825AbiParamsImportRwCoherent) == 0u);
+
+    // 2-bit pool pressure state machine (2686 MiB total pool -> low < 256 MiB, clear >= 384 MiB)
+    constexpr uint32_t kPoolTotKiB = 2686u << 10;
+    uint8_t pSt = 0u;
+    // Healthy pool stays clear
+    pSt = tb376fcA825StepPoolPressure(pSt, true, kPoolTotKiB, 1500u << 10, false, false);
+    assert(pSt == 0u);
+    // Exact 256 MiB boundary stays clear
+    pSt = tb376fcA825StepPoolPressure(pSt, true, kPoolTotKiB, 256u << 10, false, false);
+    assert(pSt == 0u);
+    // Dropping below 256 MiB asserts LowWater
+    pSt = tb376fcA825StepPoolPressure(pSt, true, kPoolTotKiB, 255u << 10, false, false);
+    assert(pSt == kA825PressureBitLowWater);
+    // Hysteresis holds between 256 MiB and 383 MiB even after successful alloc
+    pSt = tb376fcA825StepPoolPressure(pSt, true, kPoolTotKiB, 300u << 10, false, true);
+    assert(pSt == kA825PressureBitLowWater);
+    pSt = tb376fcA825StepPoolPressure(pSt, true, kPoolTotKiB, 383u << 10, false, false);
+    assert(pSt == kA825PressureBitLowWater);
+    // Reaching 384 MiB clears LowWater immediately on Query
+    pSt = tb376fcA825StepPoolPressure(pSt, true, kPoolTotKiB, 384u << 10, false, false);
+    assert(pSt == 0u);
+    // Fragmentation fallback at high free (500 MiB) sets Fallback latch and holds across Query until alloc succeeds
+    pSt = tb376fcA825StepPoolPressure(pSt, true, kPoolTotKiB, 500u << 10, true, false);
+    assert(pSt == kA825PressureBitFallback);
+    pSt = tb376fcA825StepPoolPressure(pSt, true, kPoolTotKiB, 500u << 10, false, false);
+    assert(pSt == kA825PressureBitFallback);
+    pSt = tb376fcA825StepPoolPressure(pSt, true, kPoolTotKiB, 500u << 10, false, true);
+    assert(pSt == 0u);
+    // Combined exhaustion fallback at 10 MiB sets both bits; alloc success at 200 MiB clears Fallback only
+    pSt = tb376fcA825StepPoolPressure(0u, true, kPoolTotKiB, 10u << 10, true, false);
+    assert(pSt == (kA825PressureBitLowWater | kA825PressureBitFallback));
+    pSt = tb376fcA825StepPoolPressure(pSt, true, kPoolTotKiB, 200u << 10, false, true);
+    assert(pSt == kA825PressureBitLowWater);
+    pSt = tb376fcA825StepPoolPressure(pSt, true, kPoolTotKiB, 400u << 10, false, false);
+    assert(pSt == 0u);
+    // Small pool clamp (128 MiB -> clear=64 MiB, low=32 MiB) and disabled pool behavior
+    assert(tb376fcA825StepPoolPressure(0u, true, 128u << 10, 31u << 10, false, false) == kA825PressureBitLowWater);
+    assert(tb376fcA825StepPoolPressure(kA825PressureBitLowWater, true, 128u << 10, 64u << 10, false, false) == 0u);
+    assert(tb376fcA825StepPoolPressure(kA825PressureBitLowWater, false, 0u, 0u, false, false) == 0u);
+    assert(tb376fcA825StepPoolPressure(0u, false, 0u, 0u, true, false) == kA825PressureBitFallback);
+    assert(tb376fcA825StepPoolPressure(kA825PressureBitFallback, false, 0u, 0u, false, true) == 0u);
+
+    // BoMap request validation & NativeAdrenoMapFlagRequireUncached probe matrix
+    assert(tb376fcA825ValidateBoMapRequest(1u, 0u, 2u, 0u) == kA825BoMapProbeOk);
+    assert(tb376fcA825ValidateBoMapRequest(3u, 0u, 2u, 0u) == kA825BoMapProbeOk);
+    assert(tb376fcA825ValidateBoMapRequest(3u, 1u, 3u, 0u) == kA825BoMapProbeOk);
+    assert(tb376fcA825ValidateBoMapRequest(0u, 0u, 2u, 0u) == kA825BoMapProbeBadArg);
+    assert(tb376fcA825ValidateBoMapRequest(2u, 0u, 2u, 0u) == kA825BoMapProbeBadArg);
+    assert(tb376fcA825ValidateBoMapRequest(4u, 0u, 2u, 0u) == kA825BoMapProbeBadArg);
+    assert(tb376fcA825ValidateBoMapRequest(3u, 2u, 2u, 0u) == kA825BoMapProbeBadArg);
+    assert(tb376fcA825ValidateBoMapRequest(3u, 0u, 0u, 0u) == kA825BoMapProbeBadArg);
+    assert(tb376fcA825ValidateBoMapRequest(3u, 0u, 1u, 0u) == kA825BoMapProbeBadArg);
+    assert(tb376fcA825ValidateBoMapRequest(3u, 0u, 4u, 0u) == kA825BoMapProbeBadArg);
+    assert(tb376fcA825ValidateBoMapRequest(3u, 0u, 2u, 2u) == kA825BoMapProbeBadArg);
+    assert(tb376fcA825ValidateBoMapRequest(3u, 0u, 2u, 0xffu) == kA825BoMapProbeBadArg);
+
+    // RequireUncached probe: succeeds iff imported RW non-coherent outer-shareable AND ownerUncached==true
+    assert(tb376fcA825CheckBoMapRequireUncached(true, false, true, 3u, 0u, 2u, kA825AbiMapFlagRequireUncached) == kA825BoMapProbeOk);
+    assert(tb376fcA825CheckBoMapRequireUncached(true, false, false, 3u, 0u, 2u, kA825AbiMapFlagRequireUncached) == kA825BoMapProbeUnsupported);
+    assert(tb376fcA825CheckBoMapRequireUncached(false, false, true, 3u, 0u, 2u, kA825AbiMapFlagRequireUncached) == kA825BoMapProbeBadArg);
+    assert(tb376fcA825CheckBoMapRequireUncached(true, true, true, 3u, 0u, 2u, kA825AbiMapFlagRequireUncached) == kA825BoMapProbeBadArg);
+    assert(tb376fcA825CheckBoMapRequireUncached(true, false, true, 1u, 0u, 2u, kA825AbiMapFlagRequireUncached) == kA825BoMapProbeBadArg);
+    assert(tb376fcA825CheckBoMapRequireUncached(true, false, true, 3u, 1u, 2u, kA825AbiMapFlagRequireUncached) == kA825BoMapProbeBadArg);
+    assert(tb376fcA825CheckBoMapRequireUncached(true, false, true, 3u, 0u, 3u, kA825AbiMapFlagRequireUncached) == kA825BoMapProbeBadArg);
+    // Normal map (reserved=0) still passes regardless of ownerUncached / import status
+    assert(tb376fcA825CheckBoMapRequireUncached(true, false, false, 3u, 0u, 2u, 0u) == kA825BoMapProbeOk);
+    assert(tb376fcA825CheckBoMapRequireUncached(false, false, false, 3u, 0u, 2u, 0u) == kA825BoMapProbeOk);
+
+    std::printf("PASS: KMD Coherence(32-case) + RangeAlign + pmap_batch WIMG + Graveyard/Overflow + MemoryPressure/RequireUncached ASan+UBSan\n");
     return 0;
 }

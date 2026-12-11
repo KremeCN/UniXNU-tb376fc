@@ -436,6 +436,102 @@ static inline bool tb376fcA825PoolRunsAllowed(uint32_t runCount, bool pmapWcombO
 }
 
 // ============================================================================
+// Pure-Core: NativeAdrenoABI Query MemoryPressure & RequireUncached BoMap Probe
+// ============================================================================
+// Exact wire parity with NativeAdrenoABI.h.
+// HARD SM8735P SILICON INVARIANT: Adreno 825 TPL1/UCHE only snoops LLCC (SCID=9,
+// MAIR 0xF4, attrIdx=2), NEVER Cortex-X4/A720 DSU L1/L2/L3. Therefore
+// kA825AbiParamsImportRwCoherent (128) MUST remain 0 (disabled) on SM8735P.
+static constexpr uint32_t kA825AbiParamsHostImport          = 1u;
+static constexpr uint32_t kA825AbiParamsMemoryPressure      = 4u;
+static constexpr uint32_t kA825AbiParamsImportRwCoherent    = 128u;
+static constexpr uint32_t kA825AbiParamsImportUncachedProbe = 256u;
+static constexpr uint32_t kA825AbiMapFlagRequireUncached    = 1u;
+
+// Pool memory-pressure hysteresis thresholds (KiB) and 2-bit latch state.
+static constexpr uint32_t kA825PoolPressureLowKiB           = (256u << 10); // assert < 256 MiB free
+static constexpr uint32_t kA825PoolPressureClearKiB         = (384u << 10); // clear >= 384 MiB free
+static constexpr uint8_t  kA825PressureBitLowWater          = (1u << 0);
+static constexpr uint8_t  kA825PressureBitFallback          = (1u << 1);
+
+static inline uint8_t tb376fcA825StepPoolPressure(
+    uint8_t prevState,
+    bool poolEnabled,
+    uint32_t poolTotalKiB,
+    uint32_t poolFreeKiB,
+    bool fallbackHit,
+    bool allocSucceeded) {
+    uint8_t st = static_cast<uint8_t>(prevState & (kA825PressureBitLowWater | kA825PressureBitFallback));
+    if (fallbackHit) {
+        st = static_cast<uint8_t>(st | kA825PressureBitFallback);
+    } else if (allocSucceeded) {
+        st = static_cast<uint8_t>(st & ~kA825PressureBitFallback);
+    }
+    if (poolEnabled && poolTotalKiB > 0u) {
+        const uint32_t clearKiB = (poolTotalKiB > kA825PoolPressureClearKiB)
+            ? kA825PoolPressureClearKiB
+            : (poolTotalKiB / 2u);
+        const uint32_t lowKiB = (clearKiB > kA825PoolPressureLowKiB)
+            ? kA825PoolPressureLowKiB
+            : (clearKiB / 2u);
+        if (poolFreeKiB < lowKiB) {
+            st = static_cast<uint8_t>(st | kA825PressureBitLowWater);
+        } else if (poolFreeKiB >= clearKiB) {
+            st = static_cast<uint8_t>(st & ~kA825PressureBitLowWater);
+        }
+    } else {
+        st = static_cast<uint8_t>(st & ~kA825PressureBitLowWater);
+    }
+    return st;
+}
+
+static inline uint32_t tb376fcA825BuildQueryFlags(bool poolPressure) {
+    return kA825AbiParamsHostImport |
+           (poolPressure ? kA825AbiParamsMemoryPressure : 0u) |
+           kA825AbiParamsImportUncachedProbe;
+}
+
+enum Tb376fcA825BoMapProbeStatus : int {
+    kA825BoMapProbeOk          =  0,
+    kA825BoMapProbeBadArg      = -1,
+    kA825BoMapProbeUnsupported = -9,
+};
+
+static inline int tb376fcA825ValidateBoMapRequest(
+    uint32_t permissions,
+    uint32_t writeback,
+    uint32_t shareability,
+    uint32_t reserved) {
+    const bool reqUncached = (reserved == kA825AbiMapFlagRequireUncached);
+    if ((reserved != 0u && !reqUncached) ||
+        (permissions & 1u) == 0u ||
+        (permissions & ~3u) != 0u ||
+        writeback > 1u ||
+        (shareability != 2u && shareability != 3u)) {
+        return kA825BoMapProbeBadArg;
+    }
+    return kA825BoMapProbeOk;
+}
+
+static inline int tb376fcA825CheckBoMapRequireUncached(
+    bool boIsImport,
+    bool boReadOnly,
+    bool boOwnerUncached,
+    uint32_t permissions,
+    uint32_t writeback,
+    uint32_t shareability,
+    uint32_t reserved) {
+    const int reqRc = tb376fcA825ValidateBoMapRequest(permissions, writeback, shareability, reserved);
+    if (reqRc != kA825BoMapProbeOk) return reqRc;
+    if (reserved != kA825AbiMapFlagRequireUncached) return kA825BoMapProbeOk;
+    const uint32_t effPerms = boReadOnly ? (permissions & ~2u) : permissions;
+    if (!boIsImport || (effPerms & 2u) == 0u || writeback != 0u || shareability != 2u) {
+        return kA825BoMapProbeBadArg;
+    }
+    return boOwnerUncached ? kA825BoMapProbeOk : kA825BoMapProbeUnsupported;
+}
+
+// ============================================================================
 // XNU Kernel State & Hardware Helpers (Verbatim V7 + v8 Extensions)
 // ============================================================================
 #ifndef TB376FC_A825_HOST_TEST
@@ -475,6 +571,7 @@ struct A825BoSlot {
     bool cacheableDram;
     bool coherentImport;
     bool hasCacheable;
+    bool ownerUncached;  // Verified per-page !hasCacheable at BoImport (uses existing pad before pa0)
     bool isPool;
     bool isPageable;
     uint8_t mappedAttr;
@@ -608,6 +705,7 @@ struct A825CoreState {
     bool poolEnabled;
     bool ioCoherent;
     bool poolPmapWcombOk;  // pmap_cache_attributes(pool_pa) == VM_WIMG_WCOMB (uses existing 2B pad, +0 B __DATA)
+    uint8_t poolPressure;  // 2-bit low-water / fallback latch (uses final 1B pad before compositorClientId, +0 B __DATA)
     uint32_t compositorClientId;
     thread_call_t fenceWakeCall;
     bool irqAttached;
@@ -814,7 +912,9 @@ IOMemoryDescriptor *a825ScanoutHandoffMemory(void);
 
 int a825BoAllocForClient(uint64_t bytes, uint32_t alignLog2, uint32_t ownerClientId, uint64_t *outHandle, void **outVirt);
 int a825BoImportForClient(void *task, uint64_t address, uint64_t bytes, uint32_t ownerClientId, uint64_t *outHandle, uint32_t *outSpanCount);
+int a825BoMapForClientEx(uint64_t handle, uint32_t ownerClientId, uint64_t iova, uint32_t permissions, uint32_t writeback, uint32_t shareability, uint32_t mapFlags);
 int a825BoMapForClient(uint64_t handle, uint32_t ownerClientId, uint64_t iova, uint32_t permissions, uint32_t writeback);
+bool a825QueryPoolPressure(void);
 int a825BoDetachForClient(uint64_t handle, uint32_t ownerClientId, IOMemoryDescriptor **outDesc);
 bool a825BoDetachNextForClient(uint32_t ownerClientId, IOMemoryDescriptor **outDesc);
 void a825OverflowDrainForClient(uint32_t ownerClientId);

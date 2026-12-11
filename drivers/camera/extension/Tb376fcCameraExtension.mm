@@ -271,11 +271,14 @@ static id g_osTransaction = nil;
     bool _preferMetal;
 
     std::atomic<bool> _streaming;
+    std::atomic<bool> _sleepParked;
     std::atomic<uint32_t> _logStmPropsCnt;
     std::atomic<uint32_t> _logSetPropsCnt;
     std::atomic<uint32_t> _logAuthCnt;
     pthread_t _workerThread;
     bool _workerRunning;
+    bool _startParkedForSleep;
+    int _startSleepParkRc;
     std::mutex _stateMutex;
 
     Tb376fcCamIpcClient _ipc;
@@ -340,10 +343,13 @@ static void *tb376fc_stream_worker_trampoline(void *arg);
     _allowSyntheticFallback = allowFallback;
     _preferMetal = preferMetal;
     _streaming.store(false);
+    _sleepParked.store(false);
     _logStmPropsCnt.store(0u);
     _logSetPropsCnt.store(0u);
     _logAuthCnt.store(0u);
     _workerRunning = false;
+    _startParkedForSleep = false;
+    _startSleepParkRc = 0;
     _usingSyntheticRuntime = synthetic;
     _metalIsp = nullptr;
     _pixelPool = nullptr;
@@ -540,6 +546,9 @@ static void *tb376fc_stream_worker_trampoline(void *arg);
         CVPixelBufferPoolRelease(_pixelPool);
         _pixelPool = nullptr;
     }
+    _startParkedForSleep = false;
+    _startSleepParkRc = 0;
+    _sleepParked.store(false);
     if (_activeFmtDesc) {
         CFRelease(_activeFmtDesc);
         _activeFmtDesc = nullptr;
@@ -596,6 +605,7 @@ static void *tb376fc_stream_worker_trampoline(void *arg);
         if (!_streaming.load() && _workerRunning) {
             needCleanupSelf = true;
         } else if (_streaming.load() && !_usingSyntheticRuntime &&
+                   !_sleepParked.load() &&
                    !tb376fc_cam_ipc_is_ring_streaming(&_ipc)) {
             needCleanupSelf = true;
         }
@@ -649,25 +659,38 @@ static void *tb376fc_stream_worker_trampoline(void *arg);
     _e2sTotalUs = 0u;
     _e2sFrames = 0u;
     _usingSyntheticRuntime = _syntheticMode;
+    _startParkedForSleep = false;
+    _startSleepParkRc = 0;
+    _sleepParked.store(false);
 
     if (!_usingSyntheticRuntime) {
         Tb376fcCamIpcOpenResp oresp{};
         int rc = tb376fc_cam_ipc_open_stream(&_ipc, _sensorSlot, spec.mode_id, spec.fps, 0u, &oresp);
         if (rc != 0) {
-            os_log_error(cam_log(), "[tb376fc-cam-ext] open_stream slot=%u failed rc=%d",
-                         static_cast<unsigned>(_sensorSlot), rc);
-            uvc_e2e_emitf(false, "uvc start_stm slot=%u fmt=%ux%u rc=%d",
-                          static_cast<unsigned>(_sensorSlot), spec.out_width, spec.out_height, rc);
-            if (_allowSyntheticFallback) {
-                os_log_info(cam_log(), "[tb376fc-cam-ext] falling back to synthetic test-pattern stream");
-                _usingSyntheticRuntime = true;
-                tb376fc_awb_init_for_sensor(&_awb, static_cast<uint32_t>(_sensorSlot), true);
+            if (tb376fc_cam_start_should_park_for_sleep(rc)) {
+                _startParkedForSleep = true;
+                _startSleepParkRc = rc;
+                _sleepParked.store(true);
+                os_log_info(cam_log(), "[tb376fc-cam-ext] open_stream slot=%u deferred to 0mW sleep-park rc=%d",
+                            static_cast<unsigned>(_sensorSlot), rc);
+                uvc_e2e_emitf(false, "uvc start_park slot=%u fmt=%ux%u rc=%d",
+                              static_cast<unsigned>(_sensorSlot), spec.out_width, spec.out_height, rc);
             } else {
-                [self teardownRuntimeLocked];
-                if (outError) {
-                    *outError = [NSError errorWithDomain:NSPOSIXErrorDomain code:(-rc > 0 ? -rc : EIO) userInfo:nil];
+                os_log_error(cam_log(), "[tb376fc-cam-ext] open_stream slot=%u failed rc=%d",
+                             static_cast<unsigned>(_sensorSlot), rc);
+                uvc_e2e_emitf(false, "uvc start_stm slot=%u fmt=%ux%u rc=%d",
+                              static_cast<unsigned>(_sensorSlot), spec.out_width, spec.out_height, rc);
+                if (_allowSyntheticFallback) {
+                    os_log_info(cam_log(), "[tb376fc-cam-ext] falling back to synthetic test-pattern stream");
+                    _usingSyntheticRuntime = true;
+                    tb376fc_awb_init_for_sensor(&_awb, static_cast<uint32_t>(_sensorSlot), true);
+                } else {
+                    [self teardownRuntimeLocked];
+                    if (outError) {
+                        *outError = [NSError errorWithDomain:NSPOSIXErrorDomain code:(-rc > 0 ? -rc : EIO) userInfo:nil];
+                    }
+                    return NO;
                 }
-                return NO;
             }
         } else {
             const bool isColorBar = ((oresp.mode.flags & TB376FC_CAM_IPC_FLAG_COLOR_BAR) != 0u);
@@ -786,8 +809,15 @@ static void *tb376fc_stream_worker_trampoline(void *arg);
 
     auto parkForSleepAndResume = [&](int triggerRc, int kernErr) -> bool {
         if (_usingSyntheticRuntime || !_streaming.load()) {
+            _sleepParked.store(false);
             return false;
         }
+        struct SleepParkFlagGuard {
+            std::atomic<bool> &flag;
+            ~SleepParkFlagGuard() { flag.store(false); }
+        };
+        _sleepParked.store(true);
+        SleepParkFlagGuard parkGuard{_sleepParked};
         uvc_e2e_emitf(false, "uvc park_sleep slot=%u rc=%d kerr=%d",
                       static_cast<unsigned>(_sensorSlot), triggerRc, kernErr);
         {
@@ -806,8 +836,10 @@ static void *tb376fc_stream_worker_trampoline(void *arg);
         uint32_t postWakeErrs = 0u;
         uint32_t probes = 0u;
         while (_streaming.load()) {
-            for (uint32_t sl = 0u; sl < TB376FC_CAM_SLEEP_PARK_SLICES_PER_PROBE && _streaming.load(); ++sl) {
-                usleep(TB376FC_CAM_SLEEP_PARK_SLICE_MS * 1000u);
+            const uint32_t probeSlices = tb376fc_cam_sleep_park_probe_slices(probes);
+            const uint32_t probeSliceMs = tb376fc_cam_sleep_park_probe_slice_ms(probes);
+            for (uint32_t sl = 0u; sl < probeSlices && _streaming.load(); ++sl) {
+                usleep(probeSliceMs * 1000u);
             }
             if (!_streaming.load()) {
                 return false;
@@ -895,6 +927,17 @@ static void *tb376fc_stream_worker_trampoline(void *arg);
     NSDictionary *poolAux = @{
         (id)kCVPixelBufferPoolAllocationThresholdKey: @(kTb376fcPoolMaxBuffers),
     };
+    if (_startParkedForSleep) {
+        const int parkRc = _startSleepParkRc;
+        _startParkedForSleep = false;
+        _startSleepParkRc = 0;
+        if (!parkForSleepAndResume(parkRc, TB376FC_CAM_IPC_ERR_SLEEP_ABORT)) {
+            if (_streaming.load()) {
+                abnormalExit = true;
+                _streaming.store(false);
+            }
+        }
+    }
     while (_streaming.load()) {
         @autoreleasepool {
             // Handle live format switching (e.g. FaceTime / AVConference switching 720p <-> 1080p

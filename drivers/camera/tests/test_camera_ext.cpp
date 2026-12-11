@@ -2122,7 +2122,54 @@ void test_wave3c_s2idle_sleep_park_and_wake_resume() {
     CHECK(tb376fc_cam_ipc_close_stream(&cli, nullptr) == 0);
     CHECK(!svc.powered && svc.open_count == svc.close_count && svc.map_calls == svc.unmap_calls);
 
-    std::printf("  [PASS] Suite 14: S2Idle sleep-abort (-20) + 0mW sleep-park + wake-resume state machine\n");
+    // 4. startStream() deferred sleep-park + progressive wake-probe backoff (front/rear switch across S2Idle)
+    CHECK(tb376fc_cam_start_should_park_for_sleep(-89));
+    CHECK(tb376fc_cam_start_should_park_for_sleep(-125));
+    CHECK(tb376fc_cam_start_should_park_for_sleep(TB376FC_CAM_IPC_ERR_SLEEP_ABORT));
+    CHECK(!tb376fc_cam_start_should_park_for_sleep(0));
+    CHECK(!tb376fc_cam_start_should_park_for_sleep(-EBUSY));
+    CHECK(!tb376fc_cam_start_should_park_for_sleep(-EIO));
+    CHECK(!tb376fc_cam_start_should_park_for_sleep(-ENOMEM));
+
+    CHECK(TB376FC_CAM_SLEEP_PARK_FAST_PROBES == 4u);
+    CHECK(TB376FC_CAM_SLEEP_PARK_FAST_SLICE_MS == 50u);
+    CHECK(TB376FC_CAM_SLEEP_PARK_FAST_SLICES == 1u);
+    for (uint32_t p = 0u; p < TB376FC_CAM_SLEEP_PARK_FAST_PROBES; ++p) {
+        CHECK(tb376fc_cam_sleep_park_probe_slices(p) == 1u);
+        CHECK(tb376fc_cam_sleep_park_probe_slice_ms(p) == 50u);
+    }
+    for (uint32_t p : {4u, 5u, 10u, 1000u}) {
+        CHECK(tb376fc_cam_sleep_park_probe_slices(p) == TB376FC_CAM_SLEEP_PARK_SLICES_PER_PROBE);
+        CHECK(tb376fc_cam_sleep_park_probe_slice_ms(p) == TB376FC_CAM_SLEEP_PARK_SLICE_MS);
+    }
+
+    // End-to-end mock-IPC startStream during S2Idle standby:
+    // open_stream fails with sleep-abort -> startStream defers to 0 mW sleep-park -> wake -> resume cleanly.
+    standbyActive = true;
+    Tb376fcCamIpcClient cliStart{};
+    tb376fc_cam_ipc_init(&cliStart, &ops);
+    const int startRc = tb376fc_cam_ipc_open_stream(
+        &cliStart, TB376FC_CAM_SLOT_FRONT, TB376FC_CAM_MODE_FULL_4X3, 30u, 0u, &oresp);
+    CHECK(tb376fc_cam_start_should_park_for_sleep(startRc));
+    CHECK(!cliStart.service_opened && !cliStart.powered_on && !cliStart.ring_mapped && !svc.powered);
+    // Closing an unopened start-parked client (early stopStream while parked) is 100% idempotent & 0 mW.
+    CHECK(tb376fc_cam_ipc_close_stream(&cliStart, nullptr) == 0);
+    CHECK(!svc.powered && svc.open_count == svc.close_count);
+    // Standby probe stays parked with 0 handle leaks, then wake opens sensor cleanly.
+    errs = 0u;
+    const int stayRc = tb376fc_cam_ipc_open_stream(
+        &cliStart, TB376FC_CAM_SLOT_FRONT, TB376FC_CAM_MODE_FULL_4X3, 30u, 0u, &oresp);
+    CHECK(tb376fc_cam_sleep_park_step(stayRc, &errs) == TB376FC_CAM_SLEEP_PARK_STAY_PARKED);
+    CHECK(!cliStart.service_opened && !svc.powered && svc.open_count == svc.close_count);
+    standbyActive = false;
+    const int wakeRc = tb376fc_cam_ipc_open_stream(
+        &cliStart, TB376FC_CAM_SLOT_FRONT, TB376FC_CAM_MODE_FULL_4X3, 30u, 0u, &oresp);
+    CHECK(tb376fc_cam_sleep_park_step(wakeRc, &errs) == TB376FC_CAM_SLEEP_PARK_RESUME);
+    CHECK(cliStart.service_opened && cliStart.powered_on && cliStart.ring_mapped && svc.powered);
+    CHECK(tb376fc_cam_ipc_close_stream(&cliStart, nullptr) == 0);
+    CHECK(!svc.powered && svc.open_count == svc.close_count && svc.map_calls == svc.unmap_calls);
+
+    std::printf("  [PASS] Suite 14: S2Idle sleep-abort (-20) + startStream sleep-park + progressive wake-resume\n");
 }
 
 static void test_always_snapshot_moving_phase_anti_tear() {

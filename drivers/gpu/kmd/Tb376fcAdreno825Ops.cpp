@@ -634,6 +634,25 @@ bool a825ZeroDescWc(IOMemoryDescriptor *desc, uint64_t bytes) {
     return true;
 }
 
+static bool a825UpdatePoolPressure(bool fallbackHit, bool allocSucceeded) {
+    const uint32_t totalKiB = __atomic_load_n(&native_adreno_pool_state[1], __ATOMIC_RELAXED);
+    const uint32_t freeKiB = __atomic_load_n(&native_adreno_pool_state[2], __ATOMIC_RELAXED);
+    uint8_t cur = __atomic_load_n(&gA825.poolPressure, __ATOMIC_ACQUIRE);
+    for (;;) {
+        const uint8_t next = tb376fcA825StepPoolPressure(
+            cur, gA825.poolEnabled, totalKiB, freeKiB, fallbackHit, allocSucceeded);
+        if (next == cur ||
+            __atomic_compare_exchange_n(
+                &gA825.poolPressure, &cur, next, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            return next != 0u;
+        }
+    }
+}
+
+bool a825QueryPoolPressure(void) {
+    return a825UpdatePoolPressure(false, false);
+}
+
 int a825BoAllocForClient(uint64_t bytes, uint32_t alignLog2, uint32_t ownerClientId, uint64_t *outHandle, void **outVirt) {
     if (!outHandle || bytes == 0ull || (bytes & 4095ull) != 0ull || bytes > kV8MaxBoBytes) return -1;
     if (alignLog2 < 12u || alignLog2 > 24u || !gA825.lock) return -2;
@@ -743,6 +762,7 @@ int a825BoAllocForClient(uint64_t bytes, uint32_t alignLog2, uint32_t ownerClien
                 static_cast<size_t>(bytes), kA825Phys36Limit, true, ownerPid, allowZeroSkip, true, &grant);
         }
         if (prc != kIOReturnSuccess || !grant) {
+            (void)a825UpdatePoolPressure(true, false);
             const uint32_t fbSeq = __atomic_add_fetch(&gA825.perfPoolFbLog, 1u, __ATOMIC_RELAXED);
             if (fbSeq <= 12u) {
                 const char *cname = (ownerClientId <= kV8MaxClients && gA825.clientProcName[ownerClientId][0])
@@ -813,8 +833,8 @@ int a825BoAllocForClient(uint64_t bytes, uint32_t alignLog2, uint32_t ownerClien
             d = kd;
             isPageableUser = true;
         }
-        if (!d) return -3;
-        if (d->prepare() != kIOReturnSuccess) { d->release(); return -4; }
+        if (!d) { (void)a825UpdatePoolPressure(true, false); return -3; }
+        if (d->prepare() != kIOReturnSuccess) { d->release(); (void)a825UpdatePoolPressure(true, false); return -4; }
         if (!validateDescPhys36(d, bytes, &spans)) { (void)d->complete(); d->release(); return -5; }
     }
     void *kv = nullptr;
@@ -851,6 +871,9 @@ int a825BoAllocForClient(uint64_t bytes, uint32_t alignLog2, uint32_t ownerClien
     }
     *outHandle = s.handle; if (outVirt) *outVirt = kv;
     IOLockUnlock(gA825.lock);
+    if (isPoolUser || !poolEligible) {
+        (void)a825UpdatePoolPressure(false, true);
+    }
     return 0;
 }
 
@@ -933,7 +956,7 @@ int a825BoImportForClient(void *task, uint64_t address, uint64_t bytes, uint32_t
     A825BoSlot &s = gA825.bos[slotIdx];
     tb376fcA825ZeroBytes(&s, sizeof(s));
     s.inUse = true; s.isImport = true; s.readOnly = readOnly; s.cacheableDram = cacheableDram;
-    s.coherentImport = coherentImport; s.hasCacheable = (hasCacheable && !isDpuScan); s.pa0 = pa0; s.userAddr = address; s.mappedAttr = 0xffu;
+    s.coherentImport = coherentImport; s.hasCacheable = (hasCacheable && !isDpuScan); s.ownerUncached = !hasCacheable; s.pa0 = pa0; s.userAddr = address; s.mappedAttr = 0xffu;
     if (cacheableDram) { s.cachePos = static_cast<uint16_t>(gA825.cacheCount); gA825.cacheIdx[gA825.cacheCount++] = static_cast<uint16_t>(slotIdx); }
     a825ImpListAddLocked(static_cast<uint32_t>(slotIdx));
     s.token = static_cast<uint32_t>(slotIdx + 1u);
@@ -949,13 +972,29 @@ int a825BoImportForClient(void *task, uint64_t address, uint64_t bytes, uint32_t
     return 0;
 }
 
-int a825BoMapForClient(uint64_t handle, uint32_t ownerClientId, uint64_t iova, uint32_t permissions, uint32_t writeback) {
+int a825BoMapForClientEx(
+    uint64_t handle,
+    uint32_t ownerClientId,
+    uint64_t iova,
+    uint32_t permissions,
+    uint32_t writeback,
+    uint32_t shareability,
+    uint32_t mapFlags) {
     if (!gA825.lock || (iova & 4095ull) != 0ull || iova < TB376FC_A825_VA_START) return -1;
+    if (tb376fcA825ValidateBoMapRequest(permissions, writeback, shareability, mapFlags) != kA825BoMapProbeOk) {
+        return kA825BoMapProbeBadArg;
+    }
     IOLockLock(gA825.lock);
     if (!gA825.started || !gA825.cb0Ok) { IOLockUnlock(gA825.lock); return -2; }
     const int ix = findBoIdxForClientLocked(handle, ownerClientId);
     if (ix < 0 || !gA825.bos[ix].desc) { IOLockUnlock(gA825.lock); return -3; }
     A825BoSlot &s = gA825.bos[ix];
+    const int probeRc = tb376fcA825CheckBoMapRequireUncached(
+        s.isImport, s.readOnly, s.ownerUncached, permissions, writeback, shareability, mapFlags);
+    if (probeRc != kA825BoMapProbeOk) {
+        IOLockUnlock(gA825.lock);
+        return probeRc;
+    }
     const uint64_t mapBytes = s.bytes;
     if (tb376fcA825CheckClientBoMapIova(ownerClientId, iova, mapBytes) != TB376FC_A825_OK) {
         const uint32_t gr = __atomic_add_fetch(&gA825.guardRejects, 1u, __ATOMIC_RELAXED);
@@ -1067,6 +1106,10 @@ int a825BoMapForClient(uint64_t handle, uint32_t ownerClientId, uint64_t iova, u
     a825MappedListAddLocked(static_cast<uint32_t>(ix), iova, s.bytes, ownerClientId);
     IOLockUnlock(gA825.lock);
     return 0;
+}
+
+int a825BoMapForClient(uint64_t handle, uint32_t ownerClientId, uint64_t iova, uint32_t permissions, uint32_t writeback) {
+    return a825BoMapForClientEx(handle, ownerClientId, iova, permissions, writeback, 2u, 0u);
 }
 
 static bool a825SilentWaitFence(uint32_t targetFence, uint32_t timeoutMs) {
