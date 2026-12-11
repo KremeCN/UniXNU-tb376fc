@@ -9,7 +9,9 @@ external upstream/device inputs.
 
 ### Host Tools
 
-- **Linux x86_64/arm64 host** with Python 3.11+ (`tomllib` stdlib) and GNU `patch`.
+- **Linux x86_64/arm64 host** with Python 3.11+ (`tomllib` stdlib), GNU `patch`,
+  **`mtools`** (`mformat`, `mmd`, `mcopy`, `mdir`), **`dosfstools`** (`fsck.fat`),
+  and OpenSSL development headers (`libssl-dev` / `-lcrypto` for `test_ufs_storage`).
 - **Host Clang/LLVM** (for ASan+UBSan unit tests and freestanding AArch64
   `boot_stub` compilation: `clang`, `clang++`, `ld.lld`, `llvm-nm`).
 - **UniXNU Cross-Toolchain** (default paths can be overridden via CLI flags or
@@ -25,7 +27,9 @@ None of the build scripts modify external checkouts or the `UniXNU-tb376fc/`
 working tree; all patching and intermediate compilation happen inside temporary
 directories or `--out-dir`.
 
-1. **`--unixnu-root` (`UNIXNU_ROOT`)**: A pre-built UniXNU checkout containing:
+1. **`--unixnu-root` (`UNIXNU_ROOT`)**: A pre-built UniXNU checkout (from
+   upstream `UniXNU@7b12379` with `patches/unixnu/` top-level and submodule
+   patches applied — see [patches/README.md](../patches/README.md)) containing:
    - Built XNU object tree (`out/**/build/xnu/ios-obj/DEVELOPMENT_ARM64_*` with
      `link.filelist`, `.LDFLAGS`, `*.json` compile recipes, and
      `fileset-reference/mach.release.*.unstripped.noctf`).
@@ -35,7 +39,8 @@ directories or `--out-dir`.
      `drivers/{ArmCpu,AdrenoMetal,Adreno740,RamBlock,GopFramebuffer,QcomGeniSpi,SoftwareAES,AppleKeyStoreState}`,
      `kits/{AdrenoPM4,VerifiedRoot}`, and `scripts/{macho-self-bind-weak-imports.py,rust-pac-rewrite.py}`.
 2. **`--sdk-root` (`IPHONEOS_SDK_ROOT`)**: iOS SDK directory containing
-   `iPhoneOS-ld64.sdk/` and `darwin/` (`libclang_rt.ios.a`).
+   `iPhoneOS.sdk/` (frameworks & `CoreMediaIO.tbd` for `camera-ext`),
+   `iPhoneOS-ld64.sdk/`, and `darwin/` (`libclang_rt.ios.a`).
 3. **GPU Addon Inputs** (for `tools/build_gpu_addon.py`):
    - `--mesa-src`: Mesa Freedreno A8xx source checkout.
    - `--mesa-build`: Preconfigured arm64e Mesa build directory containing
@@ -97,7 +102,8 @@ TB376FC_EXTRA_FORBIDDEN="${USER}:<DEVICE_SERIAL>" python3 -B tools/check_hygiene
 
 `tools/pack.py` invokes `tools/abi_gen.py` and `tools/build.py` automatically,
 but you can run them independently to audit driver objects or verify 2x
-determinism:
+determinism (when `--hid-abi-dir` is omitted, `tools/build.py` auto-generates
+the `24A446` HID ABI headers into its temporary staging directory):
 
 ```bash
 python3 -B tools/abi_gen.py --out-dir /tmp/tb376fc-abi
@@ -129,7 +135,7 @@ python3 -B tools/build_gpu_addon.py \
   --verify-determinism
 ```
 
-`tools/build_gpu_addon.py` runs the 12-suite host ASan+UBSan GPU addon test
+`tools/build_gpu_addon.py` runs the 14-suite host ASan+UBSan GPU addon test
 suite, applies `patches/adreno-metal/0001..0009` and `patches/turnip/0001..0004`
 at `--fuzz=0`, runs `rust-pac-rewrite.py` and asserts `raw_blr=0` and
 `quartzcore_linked=False`, signs both Mach-O binaries with 4 KiB pages,

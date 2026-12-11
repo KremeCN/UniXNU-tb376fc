@@ -30,7 +30,7 @@ clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
   drivers/camera/tests/test_camera_kernel.cpp \
   -o /tmp/test_camera_kernel && /tmp/test_camera_kernel
 
-# 2. UVC camera extension, ISP, IPC & H6ISP shim suite (20 suites, 753,562 checks)
+# 2. UVC camera extension, ISP, IPC & H6ISP shim suite (21 suites, 753,643 checks)
 clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
   -Idrivers/camera/kernel -Idrivers/camera/extension -Idrivers/camera/h6isp-shim \
   drivers/camera/extension/Tb376fcCameraIsp.cpp \

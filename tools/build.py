@@ -817,14 +817,21 @@ def build_kernel_component(
         repo_includes.extend(["-I", str(REPO_ROOT / sub)])
 
     extra_hid: list[str] = []
+    hid_prefix_maps: list[str] = []
     if hid_abi_dir is not None:
-        extra_hid = ["-DTB376FC_WITH_ORIGINAL_HID_ABI=1", "-isystem", str(hid_abi_dir.resolve())]
+        hid_resolved = hid_abi_dir.resolve()
+        extra_hid = ["-DTB376FC_WITH_ORIGINAL_HID_ABI=1", "-isystem", str(hid_resolved)]
+        hid_prefix_maps = [
+            f"-ffile-prefix-map={hid_resolved}=abi",
+            f"-fdebug-prefix-map={hid_resolved}=abi",
+        ]
 
     prefix_maps = [
         f"-ffile-prefix-map={REPO_ROOT}=.",
         f"-fdebug-prefix-map={REPO_ROOT}=.",
         f"-ffile-prefix-map={xnu.unixnu_root}=unixnu",
         f"-fdebug-prefix-map={xnu.unixnu_root}=unixnu",
+        *hid_prefix_maps,
         "-fdebug-compilation-dir=.",
     ]
 
@@ -1484,6 +1491,17 @@ def run_build_pass(
     results: list[ComponentResult] = []
     with tempfile.TemporaryDirectory(prefix="tb376fc-stage-") as td:
         stage_dir = Path(td)
+        eff_hid_abi_dir = hid_abi_dir
+        if eff_hid_abi_dir is None and any(c.kind == "kernel" for c in selected):
+            tools_dir = str(REPO_ROOT / "tools")
+            if tools_dir not in sys.path:
+                sys.path.insert(0, tools_dir)
+            import abi_gen  # local tools/abi_gen.py
+
+            eff_hid_abi_dir = abi_gen.generate_headers(
+                REPO_ROOT / "tools/abi/ipados-27.0.1-24A446",
+                stage_dir / "abi",
+            )
         for comp in selected:
             if comp.kind == "kernel":
                 assert xnu is not None
@@ -1493,7 +1511,7 @@ def run_build_pass(
                     stage_dir=stage_dir,
                     tc=tc,
                     xnu=xnu,
-                    hid_abi_dir=hid_abi_dir,
+                    hid_abi_dir=eff_hid_abi_dir,
                     jobs=jobs,
                     verbose=verbose,
                 )
@@ -1644,7 +1662,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--hid-abi-dir",
         default="",
-        help="Optional directory containing OriginalHidDeviceABI.h/OriginalHidEventDriverABI.h/EventDriverEdgeABI.h.",
+        help="Optional directory containing OriginalHidDeviceABI.h/OriginalHidEventDriverABI.h/EventDriverEdgeABI.h (auto-generated via tools/abi_gen.py when omitted).",
     )
     parser.add_argument(
         "--verbose",

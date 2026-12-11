@@ -19,6 +19,17 @@ import textwrap
 sys.dont_write_bytecode = True
 
 
+def _print_help() -> None:
+    print(
+        "usage: retained_emit.py [--xnu-prelink-dir PATH] [fileset_emit.py args...]\n\n"
+        "Retained-corecrypto fileset emitter wrapper for UniXNU XnuPrelink.\n\n"
+        "options:\n"
+        "  -h, --help                show this help message and exit\n"
+        "  --xnu-prelink-dir PATH    path to UniXNU kits/XnuPrelink (or set UNIXNU_ROOT)\n\n"
+        "All remaining arguments are forwarded verbatim to XnuPrelink/fileset_emit.py."
+    )
+
+
 def _resolve_xnu_prelink(argv: list[str]) -> tuple[Path, list[str]]:
     prelink_dir = None
     remaining: list[str] = []
@@ -27,6 +38,12 @@ def _resolve_xnu_prelink(argv: list[str]) -> tuple[Path, list[str]]:
         if argv[i] == "--xnu-prelink-dir" and i + 1 < len(argv):
             prelink_dir = Path(argv[i + 1]).resolve()
             i += 2
+            continue
+        if argv[i].startswith("--xnu-prelink-dir="):
+            val = argv[i].split("=", 1)[1].strip()
+            if val:
+                prelink_dir = Path(val).resolve()
+            i += 1
             continue
         remaining.append(argv[i])
         i += 1
@@ -43,6 +60,9 @@ def _resolve_xnu_prelink(argv: list[str]) -> tuple[Path, list[str]]:
 
 
 def main() -> int:
+    if any(arg in ("-h", "--help") for arg in sys.argv[1:]):
+        _print_help()
+        return 0
     prelink_dir, forwarded = _resolve_xnu_prelink(sys.argv[1:])
     sys.path.insert(0, str(prelink_dir))
     sys.argv = [sys.argv[0], *forwarded]

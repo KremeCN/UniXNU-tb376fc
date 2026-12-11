@@ -35,7 +35,7 @@ clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
 clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
   -I$DPU $DPU/test_disp_ulps.cpp -o /tmp/test_disp_ulps && /tmp/test_disp_ulps
 
-# 3. Adaptive 120 Hz ProMotion + VBlank guard (16 tests)
+# 3. Adaptive 120 Hz ProMotion, VBlank guard & 2-stage latch timer (17 tests)
 clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
   -I$DPU $DPU/test_promotion.cpp -o /tmp/test_promotion && /tmp/test_promotion
 

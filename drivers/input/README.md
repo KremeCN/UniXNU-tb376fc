@@ -27,7 +27,7 @@ KEY=drivers/input/keys
 clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
   -I$TCH $TCH/test_tap_wake.cpp -o /tmp/test_tap_wake && /tmp/test_tap_wake
 
-# 2. Active Stylus tilt/pressure/palm rejection (14 suites)
+# 2. Active Stylus tilt/pressure/palm rejection & dock SPI guard (15 suites)
 clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
   -I$TCH $TCH/test_stylus.cpp -o /tmp/test_stylus && /tmp/test_stylus
 

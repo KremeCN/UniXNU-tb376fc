@@ -1,16 +1,16 @@
 # TB376FC Hardware Support Matrix
 
 Target device: **Lenovo Xiaoxin Pad Pro 13 (TB376FC)** — Qualcomm **SM8735P**
-SoC, 12.7-inch 2944x1840 120 Hz Dual-DSI LCD, 12 GiB LPDDR5X, UFS 4.0 storage,
-running **UniXNU** + iPadOS 27.0.1 (`24A446`, `arm64e`).
+SoC, 13.0-inch 3504x2190 Dual-DSI LCD (144 Hz panel, 120 Hz ProMotion), 12 GiB
+LPDDR5X, UFS 4.0 storage, running **UniXNU** + iPadOS 27.0.1 (`24A446`, `arm64e`).
 
 ## Subsystem Support Matrix
 
 | Subsystem | SoC / Hardware Block | Driver Path | Key Capabilities | Primary Boot-Args | Host ASan+UBSan Suites | Status |
 |---|---|---|---|---|---|---|
 | **GPU (KMD)** | Adreno 825 (Gen8.6.0), GMU CM3, TZ Zap (`PAS 13`), SMMU | `drivers/gpu/kmd/` | Full 3D acceleration, GMU HFI/IFPC + Mode 2 CX slumber, `NativeAdrenoPool` zero-init cross-PID grants, decoupled CPU/GPU thermal ladder (`< 85 C`), DPU scanout bridge | `tb376fc-gpu-ifpc=2`, `tb376fc-gpu-cam-pace=1` | 6 suites (`test_gpu_{ifpc,ptpool,pool,thermal_gov,coherence,guard}`) | **Verified** |
-| **GPU (Userspace)** | Metal -> Metal2Vulkan -> Mesa Turnip (A8xx) | `drivers/gpu/metal/`, `patches/{adreno-metal,turnip,metal2vulkan}/` | `NativeAdrenoMetal` bundle, alias-VA import fast path, MSAA resolve guard, `KERN_DENIED` host-copy fallback, GMEM/UBWC/scissor culling, `raw_blr=0`, 4K signed | *(loaded via NGPUADD2 + TrustCache)* | 12-suite addon test (`test_gpu_metal_addon`) | **Verified** |
-| **Internal Display** | Qualcomm DPU 12.0.3, Dual-DSI NT36536 (2944x1840) | `drivers/display/dpu/` | 60/120 Hz adaptive ProMotion + stylus boost, VBlank underrun guard, Dual-DSI ULPS sleep/wake, linear color (`UCSC_IGC+PCC+GC_HPM`), DPU LLCC, backlight soft-ramp | `vsync=120`, `fb-bgra=1`, `tb376fc-dfps=120`, `tb376fc-promotion=1`, `tb376fc-dpu-llcc=1` | 5 suites (`test_{dpu_pcc,disp_ulps,promotion,bl_wake_ramp,dpu_llcc}`) | **Verified** |
+| **GPU (Userspace)** | Metal -> Metal2Vulkan -> Mesa Turnip (A8xx) | `drivers/gpu/metal/`, `patches/{adreno-metal,turnip,metal2vulkan}/` | `NativeAdrenoMetal` bundle, alias-VA import fast path, MSAA resolve guard, `KERN_DENIED` host-copy fallback, KMD memory-pressure BO-cache drain, GMEM/UBWC/scissor culling, `raw_blr=0`, 4K signed | *(loaded via NGPUADD2 + TrustCache)* | 14-suite addon test (`test_gpu_metal_addon`) | **Verified** |
+| **Internal Display** | Qualcomm DPU 12.0.3, Dual-DSI NT36536 (3504x2190) | `drivers/display/dpu/` | 60/120 Hz adaptive ProMotion + stylus boost, hardware-scanline 2-stage latch timer, VBlank underrun guard, Dual-DSI ULPS sleep/wake, linear color (`UCSC_IGC+PCC+GC_HPM`), DPU LLCC, backlight soft-ramp | `vsync=120`, `fb-bgra=1`, `tb376fc-dfps=120`, `tb376fc-promotion=1`, `tb376fc-dpu-llcc=1` | 5 suites (`test_{dpu_pcc,disp_ulps,promotion,bl_wake_ramp,dpu_llcc}`) | **Verified** |
 | **External Display & DP Audio** | QMP v420 Combo PHY, 4 nm DP PLL, DPU `INTF_0`, ADSP SPF `0x2005` | `drivers/display/dp/` | USB-C DP Alt-Mode (AUX/EDID CTA-861, HBR3..RBR link training, up to 2560x1440@60+), `sde_dp` Audio SDP + `IOAudio2Device` (`'thun'`) volume control | `tb376fc-dp=3`, `tb376fc-dp-pm=1`, `tb376fc-dp-audio=2`, `tb376fc-dp-aud-ladder=1` | 2 suites (`test_dp_ext`, `test_usb_dp`) | **Verified** |
 | **Camera (Rear & Front)** | Spectra CAMSS (CSIPHY/CSI/IFE/CCI), dual sensors | `drivers/camera/{kernel,extension,h6isp-shim}/` | Live dual-sensor capture (rear 1080p, front 1632x1224), FaceTime/Camera switching, Metal ISP, `UVCAssistant` CMIO extension + `H6ISP.mediacapture`, S2Idle sleep-park | `tb376fc-cam=7` | 2 suites (`test_camera_kernel`, `test_camera_ext`) | **Verified** |
 | **Speakers & Microphones** | ADSP (`PAS 36`/`1`), AudioReach SPF/GPR, 4x AW88461 SmartPA, WCD939x (`swr2`) | `drivers/audio/` | Quad-speaker 4-channel IMU orientation matrix, ACF factory calibration, pure-integer DSP limiter & PLL, silent-default boot, hardware mute gate, dual-mic TX capture | `tb376fc-audio=1`, `tb376fc-mic=1`, `tb376fc-audio-delay-ms=8500` | 2 suites (`test_audio`, `test_mic_tx`) | **Verified** |
@@ -32,19 +32,23 @@ exclusively from this repository (`tools/build_gpu_addon.py` + `tools/pack.py`):
 - **Graphics & Compositor**:
   - 9,540+ GPU command submissions with **0 GPU faults**, **0 pool fallbacks**,
     and **0 unexpected process exits**.
-  - Import cache-maintenance fast-path hit rate: **100.000%** (13,222 / 13,222
+  - Import cache-maintenance fast-path hit rate: **100.000%** (12,168 / 12,168
     checks, 0 transient `IOMemoryDescriptor` allocations).
   - 0 MapKit MSAA attachment refusals; 0 `cameracaptured` `VM status 53` errors.
-  - Steady `backboardd` frame time **2.41–2.53 ms** at GPU OPP 5 (`688 MHz`),
-    6,288 DPU flips at 120 Hz (`3.37–3.68 ms` average flip wait).
+  - Steady `backboardd` frame time **2.23–2.40 ms** at GPU OPP 5 (`688 MHz`);
+    hardware-scanline 2-stage DPU latch timer cuts display `IOWorkLoop` timer
+    wakeups by **~96%** (`2.56–2.93` ticks/flip vs `~65`/flip) with **0 late
+    direct flips** across 5,055 flips at 120 Hz, plus verified 2560x1440@60 Hz
+    external DP mirror portrait/landscape rotation (`0` flicker, `0` faults).
 - **Camera**:
-  - Rear 1920x1080 live capture (**14 ms** median frame latency) and front
-    1632x1224 live capture (**166 frames, 0 drops, 0 tears**), clean front/rear
+  - Rear 1920x1080 and front 1632x1224 live real-sensor capture (**354/354
+    frames, 0 drops, 0 tears** with pre-faulted copy buffer), clean front/rear
     switching, and safe S2Idle sleep-park resume.
-- **Power & Standby**:
+- **Power, Wi-Fi & Standby**:
   - Full standby tier 4 active across SmartBattery, VPU, SPMI Keys, EPSS,
-    Audio, Mic, and UFS; GMU IFPC CX slumber (`61.9 s` total sleep residency),
-    Dual-DSI ULPS, touch LPWG, and Hall on-change wake with 0 spurious wakes.
+    Audio, Mic, and UFS; GMU IFPC CX slumber (`64.9 s` total sleep residency),
+    Dual-DSI ULPS, touch LPWG, Hall on-change wake with 0 spurious wakes, and
+    Wi-Fi `90 s` unassociated wake TTL with **0 sleep-aborted scans**.
 - **Image & Link Margins**:
   - Boot image: **110,071,808 B** (2x bit-exact SHA-256 deterministic),
     **13.13 MiB** free space in the 48 MiB FAT32 ESP (`--mode prod`),

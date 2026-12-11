@@ -652,33 +652,36 @@ def build_xnu_overlays_and_armcpu(
     audit_kernel_obj(wd_obj, nm=nm, otool=otool, objdump=objdump, allow_mod_init=False)
 
     # Patch & compile ArmCpu (patches/unixnu/submodules/drivers-ArmCpu.patch).
-    # If the target UniXNU checkout already carries the multi-range GICv3 bus-translation
-    # commit in ArmCpu::mapGic, omit that single already-applied hunk while still enforcing
-    # --fuzz=0 on all remaining hunks and verifying all TB376FC invariants post-patch.
+    # Support all three valid UniXNU checkout states:
+    #   1. Already has full drivers-ArmCpu.patch applied -> skip re-patching cleanly.
+    #   2. Has only the multi-range GICv3 mapGic hunk applied -> apply remaining hunks at --fuzz=0.
+    #   3. Unpatched upstream ArmCpu@7620b65 -> apply full patch at --fuzz=0.
     arm_work = tmp / "armcpu-work"
     arm_work.mkdir(parents=True, exist_ok=True)
     arm_src_p = arm_work / "ArmCpu.cpp"
     shutil.copy2(unixnu_root / "drivers/ArmCpu/ArmCpu.cpp", arm_src_p)
     arm_patch = REPO_ROOT / "patches/unixnu/submodules/drivers-ArmCpu.patch"
     require(arm_patch.is_file(), f"missing ArmCpu patch: {arm_patch}")
+    arm_markers = ("unsigned matches = 0;", "armcpu_smp_step[logicalId] < 2", "CleanPoC_Dcache ();")
     arm_txt = arm_src_p.read_text(encoding="utf-8")
-    patch_to_apply = arm_patch
-    if "unsigned matches = 0;" in arm_txt and "ranges->getLength () % sizeof (bus) == 0" in arm_txt:
-        raw_patch = arm_patch.read_text(encoding="utf-8")
-        parts = re.split(r"(?m)(?=^@@ )", raw_patch)
-        kept = [parts[0]] + [h for h in parts[1:] if "unsigned matches = 0;" not in h]
-        patch_to_apply = arm_work / "drivers-ArmCpu-filtered.patch"
-        patch_to_apply.write_text("".join(kept), encoding="utf-8")
-    res = subprocess.run(
-        ["patch", "-p1", "--no-backup-if-mismatch", "--fuzz=0", "-s", "-i", str(patch_to_apply)],
-        cwd=str(arm_work),
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-    )
-    require(res.returncode == 0, f"ArmCpu patch failed:\n{res.stdout}")
+    if not all(marker in arm_txt for marker in arm_markers):
+        patch_to_apply = arm_patch
+        if "unsigned matches = 0;" in arm_txt and "ranges->getLength () % sizeof (bus) == 0" in arm_txt:
+            raw_patch = arm_patch.read_text(encoding="utf-8")
+            parts = re.split(r"(?m)(?=^@@ )", raw_patch)
+            kept = [parts[0]] + [h for h in parts[1:] if "unsigned matches = 0;" not in h]
+            patch_to_apply = arm_work / "drivers-ArmCpu-filtered.patch"
+            patch_to_apply.write_text("".join(kept), encoding="utf-8")
+        res = subprocess.run(
+            ["patch", "-p1", "--no-backup-if-mismatch", "--fuzz=0", "-s", "-i", str(patch_to_apply)],
+            cwd=str(arm_work),
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+        require(res.returncode == 0, f"ArmCpu patch failed:\n{res.stdout}")
     patched_arm = arm_src_p.read_text(encoding="utf-8")
-    for marker in ("unsigned matches = 0;", "armcpu_smp_step[logicalId] < 2", "CleanPoC_Dcache ();"):
+    for marker in arm_markers:
         require(marker in patched_arm, f"ArmCpu post-patch invariant missing: {marker}")
 
     cc_json = tree_root / "build/armcpu/compile-command.json"
@@ -1439,19 +1442,29 @@ def compress_zboot_lzma(raw_kernel: bytes, *, extreme: bool = True) -> bytes:
     return struct.pack("<8sIIQQ32s", b"ZBOOTLZ1", 1, 64, len(raw_kernel), len(stream), hashlib.sha256(raw_kernel).digest()) + bytes(stream)
 
 
-def build_fat32_esp(stage_dir: Path, sectors: int, tmp: Path) -> tuple[bytes, int]:
+def build_fat32_esp(
+    stage_dir: Path,
+    sectors: int,
+    tmp: Path,
+    *,
+    mformat: Path,
+    mmd: Path,
+    mcopy: Path,
+    mdir: Path,
+    fsck_fat: Path,
+) -> tuple[bytes, int]:
     env = dict(os.environ, MTOOLS_SKIP_CHECK="1", TZ="UTC", SOURCE_DATE_EPOCH=str(FAT_EPOCH))
     for p in [stage_dir, *stage_dir.rglob("*")]:
         os.utime(p, (FAT_EPOCH, FAT_EPOCH))
     fat_path = tmp / "esp.fat"
     fat_path.unlink(missing_ok=True)
-    run_cmd(["mformat", "-C", "-F", "-T", str(sectors), "-v", "TB376FC", "-N", "53484e47", "-i", fat_path, "::"], env=env)
+    run_cmd([mformat, "-C", "-F", "-T", str(sectors), "-v", "TB376FC", "-N", "53484e47", "-i", fat_path, "::"], env=env)
     for d in sorted(p for p in stage_dir.rglob("*") if p.is_dir()):
         rel = d.relative_to(stage_dir).as_posix()
-        run_cmd(["mmd", "-i", fat_path, f"::/{rel}"], env=env)
+        run_cmd([mmd, "-i", fat_path, f"::/{rel}"], env=env)
     for f in sorted(p for p in stage_dir.rglob("*") if p.is_file()):
         rel = f.relative_to(stage_dir).as_posix()
-        run_cmd(["mcopy", "-i", fat_path, "-Q", "-m", f, f"::/{rel}"], env=env)
+        run_cmd([mcopy, "-i", fat_path, "-Q", "-m", f, f"::/{rel}"], env=env)
 
     # Insert deterministic VFAT LFN entry for shngext1.bin (exact lowercase match expected by UEFI)
     fat_buf = bytearray(fat_path.read_bytes())
@@ -1478,8 +1491,8 @@ def build_fat32_esp(stage_dir: Path, sectors: int, tmp: Path) -> tuple[bytes, in
     fat_bytes = bytes(fat_buf)
     require(len(fat_bytes) == sectors * 512 and fat_bytes[510:512] == b"\x55\xaa" and fat_bytes[82:87] == b"FAT32", "invalid FAT32 image")
     fat_path.write_bytes(fat_bytes)
-    run_cmd(["fsck.fat", "-n", fat_path], env=env)
-    mdir_out = run_cmd(["mdir", "-i", fat_path, "-/", "::"], env=env).stdout
+    run_cmd([fsck_fat, "-n", fat_path], env=env)
+    mdir_out = run_cmd([mdir, "-i", fat_path, "-/", "::"], env=env).stdout
     m = re.search(r"([\d\s]+)\s+bytes free", mdir_out)
     require(m is not None, f"failed parsing mdir free space:\n{mdir_out}")
     free_bytes = int(m.group(1).replace(" ", ""))
@@ -1946,6 +1959,22 @@ def render_unixnu_toml(boot_args_str: str, uefi_timeout: int, uefi_console: str)
     return toml_txt
 
 
+def _guard_output_path(path: Path, label: str) -> None:
+    try:
+        rel = path.relative_to(REPO_ROOT)
+        if not rel.parts or rel.parts[0] not in ("build", "out"):
+            raise SystemExit(
+                f"FATAL: refusing to write {label} into tracked repository path: {path}. "
+                "Use an external path (e.g. under /tmp) or build/."
+            )
+    except ValueError:
+        pass
+
+
+def _redact_boot_args_for_report(args_str: str) -> str:
+    return re.sub(r"\btb376fc-wifi-psk=\S+", "tb376fc-wifi-psk=<REDACTED>", args_str)
+
+
 def main(argv: list[str] | None = None) -> int:
     t0 = time.monotonic()
     ap = argparse.ArgumentParser(description=__doc__)
@@ -1996,6 +2025,11 @@ def main(argv: list[str] | None = None) -> int:
     if is_prod and (args.extra_addon or args.extra_trustcache):
         ap.error("FATAL: --extra-addon / --extra-trustcache are strictly forbidden in --mode prod!")
 
+    out_img_target = args.out.resolve()
+    rep_target = args.report_out.resolve()
+    _guard_output_path(out_img_target, "--out")
+    _guard_output_path(rep_target, "--report-out")
+
     unixnu_raw = args.unixnu_root or (Path(os.environ["UNIXNU_ROOT"]) if os.environ.get("UNIXNU_ROOT") else None)
     require(unixnu_raw is not None and unixnu_raw.is_dir(), "pass --unixnu-root or set UNIXNU_ROOT")
     unixnu_root = unixnu_raw.resolve()
@@ -2013,7 +2047,15 @@ def main(argv: list[str] | None = None) -> int:
     otool = resolve_tool("otool", [clt_dir])
     objcopy = resolve_tool("llvm-objcopy", [llvm_dir, Path("/usr/bin")])
     objdump = resolve_tool("llvm-objdump", [llvm_dir, Path("/usr/bin")])
+    host_sys_dirs = [Path("/usr/bin"), Path("/usr/sbin"), Path("/sbin")]
+    patch_bin = resolve_tool("patch", host_sys_dirs)
+    mformat_bin = resolve_tool("mformat", host_sys_dirs)
+    mmd_bin = resolve_tool("mmd", host_sys_dirs)
+    mcopy_bin = resolve_tool("mcopy", host_sys_dirs)
+    mdir_bin = resolve_tool("mdir", host_sys_dirs)
+    fsck_fat_bin = resolve_tool("fsck.fat", host_sys_dirs)
     assert clang and host_clang and lld and llvm_nm and ar and nm and otool and objcopy and objdump
+    assert patch_bin and mformat_bin and mmd_bin and mcopy_bin and mdir_bin and fsck_fat_bin
 
     env = deterministic_env(clt_dir)
     if str(TOOLS_DIR) not in sys.path:
@@ -2245,7 +2287,16 @@ def main(argv: list[str] | None = None) -> int:
             encoding="utf-8",
         )
 
-        fat_bytes, fat_free = build_fat32_esp(esp_root, FAT_SECTORS, tmp)
+        fat_bytes, fat_free = build_fat32_esp(
+            esp_root,
+            FAT_SECTORS,
+            tmp,
+            mformat=mformat_bin,
+            mmd=mmd_bin,
+            mcopy=mcopy_bin,
+            mdir=mdir_bin,
+            fsck_fat=fsck_fat_bin,
+        )
         require(fat_free >= MIN_FAT32_FREE_BYTES, f"FAT32 free space < 2.00 MiB: {fat_free} B")
 
         boot_img, margin, trailing_meta = build_stage6_dynamic_image_and_boot_v4(
@@ -2280,7 +2331,7 @@ def main(argv: list[str] | None = None) -> int:
             "production_mode": is_prod,
             "audio_gate": audio_gate,
             "elapsed_s": elapsed_s,
-            "boot_args": args_str,
+            "boot_args": _redact_boot_args_for_report(args_str),
             "boot_args_bytes": args_len,
             "boot_args_headroom_bytes": 1023 - args_len,
             "kernel": link_meta,

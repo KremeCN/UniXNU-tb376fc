@@ -583,7 +583,7 @@ def build_turnip(
     shutil.copyfile(raw_dylib, signed_dylib)
     subprocess.run([str(strip_bin), "-x", str(signed_dylib)], env=env, check=True)
     subprocess.run(
-        [sys.executable, str(unixnu_root / "scripts/macho-self-bind-weak-imports.py"), str(signed_dylib)],
+        [sys.executable, "-B", str(unixnu_root / "scripts/macho-self-bind-weak-imports.py"), str(signed_dylib)],
         check=True,
     )
     signed_dylib.chmod(0o755)
@@ -840,7 +840,7 @@ def build_metal_plugin(
     )
 
     pac_out = subprocess.check_output(
-        [sys.executable, str(unixnu_root / "scripts/rust-pac-rewrite.py"), str(exe_path), str(map_path), bridge_archive.name],
+        [sys.executable, "-B", str(unixnu_root / "scripts/rust-pac-rewrite.py"), str(exe_path), str(map_path), bridge_archive.name],
         text=True,
     ).strip()
 

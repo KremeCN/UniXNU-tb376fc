@@ -19,6 +19,7 @@ import sys
 import tempfile
 import time
 
+sys.dont_write_bytecode = True
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -225,7 +226,7 @@ def _build_registry() -> list[SuiteSpec]:
             name="test_smart_battery",
             subsystem="power",
             kind="test",
-            description="Smart Battery, SPMI RO, GLINK firewall, 45W PD & PWR1 ring (11 suites)",
+            description="Smart Battery, SPMI RO, GLINK firewall, 45W PD & PWR1 ring (12 suites)",
             defines=("TB376FC_PWR_HOST_TEST=1",),
             includes=("drivers/power", "drivers/common"),
             sources=(
@@ -249,7 +250,7 @@ def _build_registry() -> list[SuiteSpec]:
             name="test_vpu",
             subsystem="power",
             kind="test",
-            description="Iris 3.3 VPU unclocked barrier, PAS ELF, HFI v4 & PC prep (4 suites)",
+            description="Iris 3.3 VPU unclocked barrier, PAS ELF, HFI v4 & PC prep (5 suites)",
             defines=("TB376FC_VPU_HOST_TEST=1",),
             includes=("drivers/power", "drivers/common"),
             sources=(
@@ -571,7 +572,7 @@ def _build_registry() -> list[SuiteSpec]:
             ),
         ),
 
-        # --- GPU (6 suites) ---
+        # --- GPU (7 suites) ---
         SuiteSpec(
             name="test_gpu_ifpc",
             subsystem="gpu",
@@ -692,7 +693,7 @@ def _build_registry() -> list[SuiteSpec]:
             name="test_stylus",
             subsystem="input",
             kind="test",
-            description="Active Stylus tilt/pressure/palm rejection (14 suites)",
+            description="Active Stylus tilt/pressure/palm rejection (15 suites)",
             includes=("drivers/input/touch",),
             sources=("drivers/input/touch/test_stylus.cpp",),
         ),
@@ -853,7 +854,7 @@ def _run_suite(
     cmds: list[str] = []
 
     if spec.kind == "hygiene":
-        cmd = [sys.executable, *spec.py_cmd]
+        cmd = [sys.executable, "-B", *spec.py_cmd]
         cmds.append(" ".join(cmd))
         rc, out = _run_cmd(cmd)
         elapsed = time.monotonic() - t0

@@ -19,7 +19,7 @@ This directory contains the freestanding XNU power management, display backlight
 From the repository root:
 
 ```bash
-# Smart Battery, GLINK firewall & PWR1 standby ring suite (11 suites)
+# Smart Battery, GLINK firewall & PWR1 standby ring suite (12 suites)
 clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
   -DTB376FC_PWR_HOST_TEST=1 \
   -Idrivers/power -Idrivers/common \
@@ -35,7 +35,7 @@ clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
   drivers/power/Tb376fcBacklight.cpp \
   -o /tmp/test_backlight && /tmp/test_backlight
 
-# Iris 3.3 VPU unclocked barrier, PAS ELF, HFI v4 & power-collapse suite (4 suites)
+# Iris 3.3 VPU unclocked barrier, PAS ELF, HFI v4 & power-collapse suite (5 suites)
 clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
   -DTB376FC_VPU_HOST_TEST=1 \
   -Idrivers/power -Idrivers/common \

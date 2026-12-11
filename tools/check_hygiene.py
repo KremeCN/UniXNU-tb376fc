@@ -27,6 +27,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Iterable, Sequence
 
+sys.dont_write_bytecode = True
+
 # Directories never walked when running outside git ls-files.
 SKIP_DIRS = frozenset({".git", "__pycache__", "build", "out", ".cache", ".venv"})
 
