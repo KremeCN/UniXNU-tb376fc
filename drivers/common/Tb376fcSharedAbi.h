@@ -155,20 +155,39 @@ int  tb376fc_iris_vpu_stop(void);
 void tb376fc_vpu_notify_s2idle(uint32_t s2idle_state);
 
 /* --------------------------------------------------------------------------
- * 7. Cross-Subsystem Weak/Optional Integration Hooks
- *    Implemented by sibling drivers (display, GPU, USB/DP, IMU, camera,
- *    Wi-Fi, microSD, haptics) when linked into a unified kernel image.
+ * 7. Connectivity Drivers (Wi-Fi, Bluetooth, USB/OTG/NCM, microSD)
+ *    Defined in drivers/connectivity/{wifi,bt,usb,sdcard}/
+ * -------------------------------------------------------------------------- */
+extern volatile uint32_t tb376fc_usb_mode;
+extern volatile uint32_t tb376fc_usb_connected;
+extern volatile uint32_t tb376fc_usb_configured;
+extern volatile uint32_t tb376fc_usb_otg_host_active;
+
+int      tb376fc_wifi_start(void);
+uint32_t tb376fc_wifi_get_ps_active(void);
+int      tb376fc_bt_start(void);
+void     tb376fc_bt_notify_wake(void);
+int      tb376fc_dwc3_usb_start(void);
+int      tb376fc_dwc3_usb_poll(void);
+uint32_t tb376fc_usb_is_suspended(void);
+int      tb376fc_usb_otg_start(void);
+uint32_t tb376fc_otg_ring_pull(uint8_t *out_buf, uint32_t out_cap);
+int      tb376fc_sdcard_start(void);
+void     tb376fc_ufs_persist_wake(void);
+
+/* --------------------------------------------------------------------------
+ * 8. Cross-Subsystem Weak/Optional Integration Hooks
+ *    Implemented by sibling drivers (display, DP Alt-Mode, GPU, IMU, camera,
+ *    haptics) when linked into a unified kernel image.
  * -------------------------------------------------------------------------- */
 int      tb376fc_imu_start(void);
-int      tb376fc_usb_otg_start(void);
 int      tb376fc_camera_start(void);
 void     tb376fc_camera_will_sleep(void);
-int      tb376fc_sdcard_start(void);
 int      tb376fc_vib_probe_run(void);
+int      tb376fc_dp_altmode_start(void);
+void     tb376fc_dp_altmode_stop(void);
 void     tb376fc_dp_audio_note_speaker_uc(uint32_t type, int rc, int pid, const char *proc_name);
 uint32_t tb376fc_gpu_get_pwr_telemetry(uint8_t *out_opp);
-uint32_t tb376fc_wifi_get_ps_active(void);
-uint32_t tb376fc_usb_is_suspended(void);
 
 #ifdef __cplusplus
 } /* extern "C" */

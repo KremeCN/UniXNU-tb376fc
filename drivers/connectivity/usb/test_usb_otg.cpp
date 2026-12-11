@@ -1,0 +1,990 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Comprehensive Host ASan+UBSan Simulation Suite for USB-C OTG Controller
+// Tests: Forbidden PAs, SPMI v7.0.2 Observer RO CC decoding, UCSI v2 + AltMode + GLINK mux,
+//        CRITICAL PC-cable hard-latch (0 writes), full simulated DWC3 DRD + xHCI Host bring-up,
+//        Boot HID Keyboard/Mouse + Mass Storage BOT enumeration, and clean Host->Device teardown.
+
+#include "Tb376fcUsbOtg.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+namespace {
+
+int gAssertions = 0;
+
+#define REQUIRE(cond) do {                                                                 \
+    ++gAssertions;                                                                         \
+    if (!(cond)) {                                                                         \
+        std::fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, #cond);             \
+        std::exit(1);                                                                      \
+    }                                                                                      \
+} while (0)
+
+inline void putLe16(uint8_t *p, uint16_t v) {
+    p[0] = static_cast<uint8_t>(v & 0xffU);
+    p[1] = static_cast<uint8_t>((v >> 8U) & 0xffU);
+}
+
+inline void putLe32(uint8_t *p, uint32_t v) {
+    p[0] = static_cast<uint8_t>(v & 0xffU);
+    p[1] = static_cast<uint8_t>((v >> 8U) & 0xffU);
+    p[2] = static_cast<uint8_t>((v >> 16U) & 0xffU);
+    p[3] = static_cast<uint8_t>((v >> 24U) & 0xffU);
+}
+
+inline void putBe32(uint8_t *p, uint32_t v) {
+    p[0] = static_cast<uint8_t>((v >> 24U) & 0xffU);
+    p[1] = static_cast<uint8_t>((v >> 16U) & 0xffU);
+    p[2] = static_cast<uint8_t>((v >> 8U) & 0xffU);
+    p[3] = static_cast<uint8_t>(v & 0xffU);
+}
+
+inline uint32_t getLe32(const uint8_t *p) {
+    return static_cast<uint32_t>(p[0]) |
+           (static_cast<uint32_t>(p[1]) << 8U) |
+           (static_cast<uint32_t>(p[2]) << 16U) |
+           (static_cast<uint32_t>(p[3]) << 24U);
+}
+
+// ============================================================================
+// Test 1: Forbidden PA Guard, DMA32 Bounds & SPMI RO Command Enforcement
+// ============================================================================
+void testForbiddenPaAndSpmiGuard() {
+    // Forbidden display rdump & continuous splash
+    REQUIRE(tb376fc_usb_otg_is_forbidden_pa(0x0fc800000ULL, 4ULL));
+    REQUIRE(tb376fc_usb_otg_is_forbidden_pa(0x0fcffffffULL, 1ULL));
+    REQUIRE(tb376fc_usb_otg_is_forbidden_pa(0x0fd000000ULL, 4ULL));
+    // High DRAM reserved tail [0x9f4110000, 0xa00000000) & >= 36-bit ceiling
+    REQUIRE(tb376fc_usb_otg_is_forbidden_pa(0x9f4110000ULL, 4ULL));
+    REQUIRE(tb376fc_usb_otg_is_forbidden_pa(0x9f410fff0ULL, 32ULL));
+    REQUIRE(tb376fc_usb_otg_is_forbidden_pa(0x1000000000ULL, 4ULL));
+    // TLMM XPU [0x0f000000, 0x0f100000)
+    REQUIRE(tb376fc_usb_otg_is_forbidden_pa(0x0f000000ULL, 4ULL));
+    REQUIRE(tb376fc_usb_otg_is_forbidden_pa(0x0f0ffffcULL, 4ULL));
+    // Mutating SPMI apertures (CNFG, INTR, CHNLS)
+    REQUIRE(tb376fc_usb_otg_is_forbidden_pa(0x0c42d000ULL, 4ULL));
+    REQUIRE(tb376fc_usb_otg_is_forbidden_pa(0x0c4c0000ULL, 4ULL));
+    REQUIRE(tb376fc_usb_otg_is_forbidden_pa(0x0c500000ULL, 4ULL));
+    // Legacy non-SM8735 QMP addresses
+    REQUIRE(tb376fc_usb_otg_is_forbidden_pa(0x0a6eb000ULL, 4ULL));
+    REQUIRE(tb376fc_usb_otg_is_forbidden_pa(0x0aec2000ULL, 4ULL));
+    // Overflow & zero-len point probe inside forbidden region
+    REQUIRE(tb376fc_usb_otg_is_forbidden_pa(UINT64_MAX - 2ULL, 16ULL));
+    REQUIRE(tb376fc_usb_otg_is_forbidden_pa(0x0fc800100ULL, 0ULL));
+
+    // Legitimate SM8735P PAs must be allowed
+    REQUIRE(!tb376fc_usb_otg_is_forbidden_pa(TB376FC_OTG_DWC3_BASE_PA, TB376FC_OTG_DWC3_WINDOW_SIZE));
+    REQUIRE(!tb376fc_usb_otg_is_forbidden_pa(TB376FC_OTG_SPMI_CORE_PA, TB376FC_OTG_SPMI_CORE_SIZE));
+    REQUIRE(!tb376fc_usb_otg_is_forbidden_pa(TB376FC_OTG_SPMI_OBSRVR_PA, TB376FC_OTG_SPMI_OBSRVR_SIZE));
+
+    // DMA32 checks (< 4 GiB, aligned, non-forbidden)
+    REQUIRE(tb376fc_usb_otg_validate_dma32(0x88000000ULL, 65536ULL, 4096ULL));
+    REQUIRE(!tb376fc_usb_otg_validate_dma32(0x88000004ULL, 65536ULL, 4096ULL)); // unaligned
+    REQUIRE(!tb376fc_usb_otg_validate_dma32(0x100000000ULL, 65536ULL, 4096ULL)); // >= 4 GiB
+    REQUIRE(!tb376fc_usb_otg_validate_dma32(0xfc800000ULL, 65536ULL, 4096ULL));  // display rdump
+    REQUIRE(!tb376fc_usb_otg_validate_dma32(0ULL, 4096ULL, 4096ULL));
+
+    // SPMI Observer RO command validation (strictly OP_EXT_READL = 1)
+    const uint32_t validCmd = tb376fc_usb_otg_spmi_build_obs_cmd(0x0bU);
+    REQUIRE(tb376fc_usb_otg_spmi_validate_obs_cmd(validCmd));
+    REQUIRE(!tb376fc_usb_otg_spmi_validate_obs_cmd(0U));                        // OP_EXT_WRITEL = 0!
+    REQUIRE(!tb376fc_usb_otg_spmi_validate_obs_cmd((UINT32_C(2) << 27U) | 0x50U));
+    REQUIRE(!tb376fc_usb_otg_spmi_validate_obs_cmd(validCmd | 0x01U));          // nonzero byte_cnt
+    std::printf("[PASS] Test 1: Forbidden PA, DMA32 & SPMI RO guard\n");
+}
+
+// ============================================================================
+// Test 2: Simulated SPMI v7.0.2 Observer RO Type-C CC Decoding
+// ============================================================================
+struct SimSpmi {
+    uint32_t version = 0x70020000U;
+    uint32_t apidMap[1024] = {};
+    uint8_t regs[1024][256] = {};
+    uint32_t lastRdata[1024] = {};
+    uint32_t lastSts[1024] = {};
+    uint32_t writeRejections = 0U;
+    uint32_t readOps = 0U;
+};
+
+int simSpmiReadCore(void *raw, uint32_t off, uint32_t *out) {
+    SimSpmi *s = static_cast<SimSpmi *>(raw);
+    if (off == 0U) {
+        *out = s->version;
+        return 0;
+    }
+    if (off >= 0x2000U && off < 0x3000U && (off & 3U) == 0U) {
+        *out = s->apidMap[(off - 0x2000U) / 4U];
+        return 0;
+    }
+    return -1;
+}
+
+int simSpmiWriteObsCmd(void *raw, uint32_t off, uint32_t cmd) {
+    SimSpmi *s = static_cast<SimSpmi *>(raw);
+    if (!tb376fc_usb_otg_spmi_validate_obs_cmd(cmd)) {
+        s->writeRejections += 1U;
+        return -1;
+    }
+    const uint32_t apid = off / 0x20U;
+    const uint8_t regOff = static_cast<uint8_t>((cmd >> 4U) & 0xffU);
+    if (apid >= 1024U) return -1;
+    s->lastRdata[apid] = s->regs[apid][regOff];
+    s->lastSts[apid] = 0x01U; // DONE
+    s->readOps += 1U;
+    return 0;
+}
+
+int simSpmiReadObs(void *raw, uint32_t off, uint32_t *out) {
+    SimSpmi *s = static_cast<SimSpmi *>(raw);
+    const uint32_t apid = off / 0x20U;
+    const uint32_t reg  = off % 0x20U;
+    if (apid >= 1024U) return -1;
+    if (reg == 0x08U) { *out = s->lastSts[apid]; return 0; }
+    if (reg == 0x18U) { *out = s->lastRdata[apid]; return 0; }
+    return -1;
+}
+
+void testSpmiObserverCcDecoding() {
+    SimSpmi sim;
+    sim.apidMap[12] = (static_cast<uint32_t>(TB376FC_OTG_PPID_SDAM71_USB_MODE) << 8U);
+    sim.apidMap[40] = (static_cast<uint32_t>(TB376FC_OTG_PPID_SCHG_USB) << 8U);
+    sim.apidMap[41] = (static_cast<uint32_t>(TB376FC_OTG_PPID_SCHG_TYPEC) << 8U);
+    sim.apidMap[88] = (static_cast<uint32_t>(TB376FC_OTG_PPID_EUSB2_REPEATER) << 8U);
+
+    sim.regs[88][TB376FC_OTG_REG_PERPH_TYPE]    = 0x24U;
+    sim.regs[88][TB376FC_OTG_REG_PERPH_SUBTYPE] = 0x02U;
+
+    Tb376fcOtgSpmiOps ops = {&sim, simSpmiReadCore, simSpmiReadObs, simSpmiWriteObsCmd, nullptr};
+    Tb376fcOtgSpmiLayout layout;
+    REQUIRE(tb376fc_usb_otg_spmi_init(&ops, &layout) == TB376FC_OTG_OK);
+    REQUIRE(layout.initialized);
+    REQUIRE(layout.apidSdam71 == 12);
+    REQUIRE(layout.apidSchgUsb == 40);
+    REQUIRE(layout.apidSchgTypec == 41);
+    REQUIRE(layout.apidEusb2Rep == 88);
+
+    Tb376fcOtgSpmiSnapshot snap;
+    // 2a. PC Host Rp-Default on CC1 (UFP/Sink, VBUS present)
+    sim.regs[40][TB376FC_OTG_SCHG_USB_INT_RT_STS]   = 0x01U;
+    sim.regs[41][TB376FC_OTG_TYPEC_REG_SNK_STATUS]  = 0x01U; // Rp-Default
+    sim.regs[41][TB376FC_OTG_TYPEC_REG_SRC_STATUS]  = 0x00U;
+    sim.regs[41][TB376FC_OTG_TYPEC_REG_SM_STATUS]   = 0x08U;
+    sim.regs[41][TB376FC_OTG_TYPEC_REG_MISC_STATUS] = 0x01U; // Attached, CC1, Sink
+    REQUIRE(tb376fc_usb_otg_spmi_sample_ro(&ops, &layout, &snap) == TB376FC_OTG_OK);
+    REQUIRE(snap.valid && snap.attached && snap.vbusPresent);
+    REQUIRE(snap.polarity == TB376FC_OTG_CC_CC1);
+    REQUIRE(snap.role == TB376FC_OTG_ROLE_SINK_UFP);
+    REQUIRE(snap.rpLevel == TB376FC_OTG_RP_DEFAULT_USB);
+    REQUIRE(snap.hasEusb2Repeater && snap.eusb2PerphType == 0x24U);
+
+    // 2b. Rp-1.5A on CC2, then Rp-3.0A on CC2
+    sim.regs[41][TB376FC_OTG_TYPEC_REG_SNK_STATUS]  = 0x02U;
+    sim.regs[41][TB376FC_OTG_TYPEC_REG_MISC_STATUS] = 0x03U; // Attached + CC2
+    REQUIRE(tb376fc_usb_otg_spmi_sample_ro(&ops, &layout, &snap) == TB376FC_OTG_OK);
+    REQUIRE(snap.polarity == TB376FC_OTG_CC_CC2 && snap.rpLevel == TB376FC_OTG_RP_1500MA);
+
+    sim.regs[41][TB376FC_OTG_TYPEC_REG_SNK_STATUS]  = 0x04U;
+    REQUIRE(tb376fc_usb_otg_spmi_sample_ro(&ops, &layout, &snap) == TB376FC_OTG_OK);
+    REQUIRE(snap.rpLevel == TB376FC_OTG_RP_3P0A);
+
+    // 2c. External Rd pull-down (DFP/Source) on CC1 and CC2
+    sim.regs[40][TB376FC_OTG_SCHG_USB_INT_RT_STS]   = 0x00U;
+    sim.regs[41][TB376FC_OTG_TYPEC_REG_SNK_STATUS]  = 0x00U;
+    sim.regs[41][TB376FC_OTG_TYPEC_REG_MISC_STATUS] = 0x05U; // Attached + DFP/Source + CC1
+    REQUIRE(tb376fc_usb_otg_spmi_sample_ro(&ops, &layout, &snap) == TB376FC_OTG_OK);
+    REQUIRE(snap.attached && snap.role == TB376FC_OTG_ROLE_SOURCE_DFP && snap.polarity == TB376FC_OTG_CC_CC1);
+
+    sim.regs[41][TB376FC_OTG_TYPEC_REG_MISC_STATUS] = 0x07U; // Attached + DFP/Source + CC2
+    REQUIRE(tb376fc_usb_otg_spmi_sample_ro(&ops, &layout, &snap) == TB376FC_OTG_OK);
+    REQUIRE(snap.attached && snap.role == TB376FC_OTG_ROLE_SOURCE_DFP && snap.polarity == TB376FC_OTG_CC_CC2);
+
+    // 2d. Audio Accessory (Ra/Ra) & Debug Accessory (Rd/Rd)
+    sim.regs[41][TB376FC_OTG_TYPEC_REG_MISC_STATUS] = 0x21U;
+    REQUIRE(tb376fc_usb_otg_spmi_sample_ro(&ops, &layout, &snap) == TB376FC_OTG_OK);
+    REQUIRE(snap.role == TB376FC_OTG_ROLE_AUDIO_ACC);
+
+    sim.regs[41][TB376FC_OTG_TYPEC_REG_MISC_STATUS] = 0x01U;
+    sim.regs[41][TB376FC_OTG_TYPEC_REG_SNK_STATUS]  = 0x08U;
+    REQUIRE(tb376fc_usb_otg_spmi_sample_ro(&ops, &layout, &snap) == TB376FC_OTG_OK);
+    REQUIRE(snap.role == TB376FC_OTG_ROLE_DEBUG_ACC);
+
+    // 2e. SDAM71 fallback encoding (when SCHG_TYPEC APID is absent)
+    tb376fc_usb_otg_decode_spmi_cc(0, 0, 0, 0, 0, 4U, false, false, true, &snap);
+    REQUIRE(snap.attached && snap.polarity == TB376FC_OTG_CC_CC2 && snap.role == TB376FC_OTG_ROLE_SINK_UFP);
+    tb376fc_usb_otg_decode_spmi_cc(0, 0, 0, 0, 0, 5U, false, false, true, &snap);
+    REQUIRE(snap.attached && snap.polarity == TB376FC_OTG_CC_CC1 && snap.role == TB376FC_OTG_ROLE_SOURCE_DFP);
+    REQUIRE(sim.writeRejections == 0U && sim.readOps > 0U);
+    std::printf("[PASS] Test 2: SPMI v7.0.2 Observer RO CC decoding (Rp/Rd/CC1/CC2/Acc/SDAM71)\n");
+}
+
+// ============================================================================
+// Test 3: ADSP PMIC_RTR_ADSP_APPS UCSI v2 (0x800b), AltMode (0x800c) & Mux
+// ============================================================================
+struct SimGlinkMux {
+    bool ready = true;
+    uint16_t assignedLcid = 2U;
+    uint32_t battPktsRemaining = 2U; // SmartBattery 0x800a packets MUST NOT be stolen!
+    uint8_t lastUcsiCmd = 0U;
+    uint32_t connectorPartnerType = 1U; // 1=DFP (PC Host -> we are Sink/UFP), 2=UFP (external Rd -> we are Source/DFP)
+    bool connectorConnected = true;
+    bool powerSource = false;
+    bool queuedAltMode = true;
+};
+
+bool simMuxReady(void *raw) { return static_cast<SimGlinkMux *>(raw)->ready; }
+
+int simMuxOpen(void *raw, const char *ch, uint32_t ownerFilter, uint16_t *outLcid) {
+    SimGlinkMux *m = static_cast<SimGlinkMux *>(raw);
+    if (std::strcmp(ch, TB376FC_OTG_GLINK_CHAN_PMIC_RTR) != 0 || ownerFilter != TB376FC_OTG_GLINK_OWNER_UCSI) {
+        return -1;
+    }
+    *outLcid = m->assignedLcid;
+    return 0;
+}
+
+int simMuxSend(void *raw, uint16_t lcid, const void *payload, uint32_t len) {
+    SimGlinkMux *m = static_cast<SimGlinkMux *>(raw);
+    if (lcid != m->assignedLcid || len < 12U) return -1;
+    const uint8_t *p = static_cast<const uint8_t *>(payload);
+    if (getLe32(p + 0U) != TB376FC_OTG_GLINK_OWNER_UCSI) return -1;
+    const uint32_t op = getLe32(p + 8U);
+    if (op == TB376FC_OTG_UCSI_OP_WRITE_BUF && len >= 64U) {
+        m->lastUcsiCmd = p[20];
+    }
+    return 0;
+}
+
+int simMuxRecv(void *raw, uint16_t lcid, uint32_t ownerFilter, void *outBuf, uint32_t outCap, uint32_t *outLen) {
+    SimGlinkMux *m = static_cast<SimGlinkMux *>(raw);
+    if (lcid != m->assignedLcid) return -1;
+    // Never touch SmartBattery 0x800a queue!
+    REQUIRE(ownerFilter == TB376FC_OTG_GLINK_OWNER_UCSI || ownerFilter == TB376FC_OTG_GLINK_OWNER_ALTMODE);
+    uint8_t *buf = static_cast<uint8_t *>(outBuf);
+
+    if (ownerFilter == TB376FC_OTG_GLINK_OWNER_ALTMODE) {
+        if (!m->queuedAltMode || outCap < 32U) return -2;
+        std::memset(buf, 0, 32U);
+        putLe32(buf + 0U, TB376FC_OTG_GLINK_OWNER_ALTMODE);
+        putLe32(buf + 4U, TB376FC_OTG_GLINK_TYPE_NOTIFY);
+        putLe32(buf + 8U, (static_cast<uint32_t>(TB376FC_OTG_ALT_SVID_DP) << 16U) | TB376FC_OTG_ALT_OP_NOTIFY_IND);
+        buf[12] = 0U;      // port 0
+        buf[13] = 1U;      // CC2
+        buf[20] = 0x44U;   // HPD=1, Pin D (2-lane DP + 2-lane USB3 SS)
+        *outLen = 32U;
+        m->queuedAltMode = false;
+        return 0;
+    }
+
+    if (outCap < 64U) return -1;
+    std::memset(buf, 0, 64U);
+    putLe32(buf + 0U, TB376FC_OTG_GLINK_OWNER_UCSI);
+    putLe32(buf + 4U, TB376FC_OTG_GLINK_TYPE_REQ_RESP);
+    putLe32(buf + 8U, TB376FC_OTG_UCSI_OP_READ_BUF);
+    putLe16(buf + 12U, 0x0200U); // UCSI v2.0
+    putLe32(buf + 16U, UINT32_C(1) << 31U); // CCI Command Completed
+    buf[20] = m->lastUcsiCmd;
+    uint8_t *msgIn = buf + 28U;
+    if (m->lastUcsiCmd == TB376FC_OTG_UCSI_CMD_GET_CAPABILITY) {
+        putLe32(msgIn + 0U, 0x00004046U);
+        msgIn[4] = 1U; // 1 connector
+        msgIn[8] = 2U; // 2 alt modes
+        putLe16(msgIn + 10U, 0x0120U);
+        putLe16(msgIn + 12U, 0x0300U);
+        putLe16(msgIn + 14U, 0x0130U);
+    } else if (m->lastUcsiCmd == TB376FC_OTG_UCSI_CMD_GET_CONNECTOR_STATUS) {
+        uint32_t w0 = 0x0001U | (3U << 16U); // powerOpMode=3 (PD)
+        if (m->connectorConnected) {
+            w0 |= (UINT32_C(1) << 19U);
+            if (m->powerSource) w0 |= (UINT32_C(1) << 20U);
+            w0 |= (UINT32_C(0x03) << 21U); // USB + AltMode
+            w0 |= ((m->connectorPartnerType & 7U) << 29U);
+        }
+        putLe32(msgIn + 0U, w0);
+        putLe32(msgIn + 4U, (300U << 10U)); // 3000 mA RDO
+    }
+    putLe32(buf + 60U, 0U); // rc = 0
+    *outLen = 64U;
+    return 0;
+}
+
+void testUcsiV2AndGlinkMux() {
+    Tb376fcOtgUcsiState ucsi;
+    tb376fc_usb_otg_ucsi_init(&ucsi);
+
+    // Mutating UCSI commands (SET_PDR, SET_UOR, PPM_RESET, etc.) MUST be blocked when locked!
+    uint8_t buf[64];
+    size_t len = 0U;
+    const uint32_t blkBefore = tb376fc_usb_otg_blocked_host_swaps;
+    REQUIRE(tb376fc_usb_otg_ucsi_build_cmd_req(&ucsi, TB376FC_OTG_UCSI_CMD_SET_PDR, 1U, 1ULL, true, true, buf, sizeof(buf), &len) == TB376FC_OTG_ERR_DEVICE_LOCKED);
+    REQUIRE(tb376fc_usb_otg_ucsi_build_cmd_req(&ucsi, TB376FC_OTG_UCSI_CMD_SET_UOR, 1U, 1ULL, true, true, buf, sizeof(buf), &len) == TB376FC_OTG_ERR_DEVICE_LOCKED);
+    REQUIRE(tb376fc_usb_otg_ucsi_build_cmd_req(&ucsi, TB376FC_OTG_UCSI_CMD_PPM_RESET, 1U, 0ULL, true, true, buf, sizeof(buf), &len) == TB376FC_OTG_ERR_DEVICE_LOCKED);
+    REQUIRE(tb376fc_usb_otg_blocked_host_swaps == blkBefore + 3U);
+
+    // Non-mutating read commands are allowed while locked
+    REQUIRE(tb376fc_usb_otg_ucsi_build_cmd_req(&ucsi, TB376FC_OTG_UCSI_CMD_GET_CONNECTOR_STATUS, 1U, 0ULL, true, false, buf, sizeof(buf), &len) == TB376FC_OTG_OK);
+    REQUIRE(len == 64U);
+
+    // Poll via simulated non-destructive GLINK mux (owner 0x800b + 0x800c, SmartBattery 0x800a untouched!)
+    SimGlinkMux mux;
+    Tb376fcOtgGlinkOps glinkOps = {&mux, simMuxReady, simMuxOpen, simMuxSend, simMuxRecv};
+    uint16_t lcid = 0U;
+    REQUIRE(tb376fc_usb_otg_ucsi_poll_via_mux(&glinkOps, &lcid, &ucsi, true) == TB376FC_OTG_OK);
+    REQUIRE(lcid == 2U);
+    REQUIRE(mux.battPktsRemaining == 2U); // SmartBattery ring completely untouched
+    REQUIRE(ucsi.hasCapability && ucsi.ucsiVersionBcd == 0x0200U);
+    REQUIRE(ucsi.capAttributes == 0x4046U && ucsi.numConnectors == 1U && ucsi.bcdPdVersion == 0x0300U);
+    REQUIRE(ucsi.hasConnectorStatus && ucsi.connected && ucsi.role == TB376FC_OTG_ROLE_SINK_UFP);
+    REQUIRE(ucsi.negotiatedCurrentMa == 3000U);
+    REQUIRE(ucsi.hasAltMode && ucsi.altmodePolarity == TB376FC_OTG_CC_CC2 && ucsi.dpPinAssignment == 4U && ucsi.usb3SuperSpeedConcurrent);
+
+    // Switch UCSI partner to downstream peripheral (pType=2 UFP -> we are DFP/Source)
+    mux.connectorPartnerType = 2U;
+    mux.powerSource = true;
+    REQUIRE(tb376fc_usb_otg_ucsi_poll_via_mux(&glinkOps, &lcid, &ucsi, false) == TB376FC_OTG_OK);
+    REQUIRE(ucsi.connected && ucsi.role == TB376FC_OTG_ROLE_SOURCE_DFP && ucsi.powerRoleSource);
+    std::printf("[PASS] Test 3: UCSI v2 (0x800b) + DP-AltMode (0x800c) + GLINK mux & mutating cmd block\n");
+}
+
+// ============================================================================
+// Test 4: CRITICAL SAFETY LAW — PC-Cable Hard-Latch Proves ZERO Writes
+// ============================================================================
+struct WriteTrapMmio {
+    uint32_t writeCount = 0U;
+    uint32_t gctl = (TB376FC_OTG_DWC3_PRTCAP_DEVICE << TB376FC_OTG_DWC3_GCTL_PRTCAP_SHIFT);
+    uint32_t gsts = TB376FC_OTG_DWC3_CURMOD_DEVICE;
+    uint32_t dctl = TB376FC_OTG_DWC3_DCTL_RUN_STOP;
+    uint32_t dsts = 0U;
+};
+
+int trapRead32(void *raw, uint64_t pa, uint32_t *out) {
+    WriteTrapMmio *t = static_cast<WriteTrapMmio *>(raw);
+    const uint32_t off = static_cast<uint32_t>(pa - TB376FC_OTG_DWC3_BASE_PA);
+    if (off == TB376FC_OTG_DWC3_GSNPSID) { *out = TB376FC_OTG_DWC3_GSNPSID_3110; return 0; }
+    if (off == TB376FC_OTG_DWC3_GCTL)    { *out = t->gctl; return 0; }
+    if (off == TB376FC_OTG_DWC3_GSTS)    { *out = t->gsts; return 0; }
+    if (off == TB376FC_OTG_DWC3_DCTL)    { *out = t->dctl; return 0; }
+    if (off == TB376FC_OTG_DWC3_DSTS)    { *out = t->dsts; return 0; }
+    *out = 0U;
+    return 0;
+}
+
+int trapWrite32(void *raw, uint64_t, uint32_t) {
+    static_cast<WriteTrapMmio *>(raw)->writeCount += 1U;
+    return 0;
+}
+
+void testPcCableHardLatchSafety() {
+    WriteTrapMmio trap;
+    Tb376fcOtgMmioOps trapOps = {&trap, trapRead32, trapWrite32, nullptr, nullptr, nullptr};
+    std::vector<uint8_t> dummyArena(TB376FC_XHCI_DMA_ARENA_BYTES, 0U);
+    Tb376fcOtgDmaArena dma = {dummyArena.data(), 0x80000000ULL, TB376FC_XHCI_DMA_ARENA_BYTES};
+
+    Tb376fcOtgDwc3RoSnapshot dwc3Snap;
+    REQUIRE(tb376fc_usb_otg_dwc3_probe_ro(&trapOps, &dwc3Snap) == TB376FC_OTG_OK);
+    REQUIRE(dwc3Snap.valid && dwc3Snap.deviceCtrlRunning);
+    REQUIRE(trap.writeCount == 0U);
+
+    // Spoofed Rd (Source/DFP) snapshot
+    Tb376fcOtgSpmiSnapshot spoofRd;
+    std::memset(&spoofRd, 0, sizeof(spoofRd));
+    spoofRd.valid    = true;
+    spoofRd.attached = true;
+    spoofRd.polarity = TB376FC_OTG_CC_CC1;
+    spoofRd.role     = TB376FC_OTG_ROLE_SOURCE_DFP;
+
+    // 4a. usb-dbg=1 + usb-otg=1 + spoofed Rd -> HARD-LATCHED, STRICTLY 0 WRITES!
+    Tb376fcOtgBootConfig cfg = {true, false, true, false, 1000U};
+    Tb376fcOtgController ctrl;
+    tb376fc_usb_otg_controller_init(&ctrl, &cfg);
+    tb376fc_usb_otg_eval_drd_policy(&ctrl, &spoofRd, nullptr, &dwc3Snap);
+    REQUIRE(ctrl.deviceModeLocked && !ctrl.hostSwapAuthorized);
+    REQUIRE(tb376fc_usb_otg_enter_host_mode(&ctrl, &trapOps, &dma) == TB376FC_OTG_ERR_DEVICE_LOCKED);
+    REQUIRE(trap.writeCount == 0U && ctrl.blockedHostSwaps >= 1U);
+
+    // 4b. usb-ncm=1 + usb-otg=1 + spoofed Rd -> HARD-LATCHED, STRICTLY 0 WRITES!
+    cfg = {false, true, true, false, 1000U};
+    tb376fc_usb_otg_controller_init(&ctrl, &cfg);
+    tb376fc_usb_otg_eval_drd_policy(&ctrl, &spoofRd, nullptr, &dwc3Snap);
+    REQUIRE(ctrl.deviceModeLocked && !ctrl.hostSwapAuthorized);
+    REQUIRE(tb376fc_usb_otg_enter_host_mode(&ctrl, &trapOps, &dma) == TB376FC_OTG_ERR_DEVICE_LOCKED);
+    REQUIRE(trap.writeCount == 0U);
+
+    // 4c. Default passive mode (usb-otg=0, no dbg/ncm) + Rd -> HARD-LATCHED, STRICTLY 0 WRITES!
+    cfg = {false, false, false, false, 1000U};
+    tb376fc_usb_otg_controller_init(&ctrl, &cfg);
+    tb376fc_usb_otg_eval_drd_policy(&ctrl, &spoofRd, nullptr, &dwc3Snap);
+    REQUIRE(ctrl.deviceModeLocked && !ctrl.hostSwapAuthorized);
+    REQUIRE(tb376fc_usb_otg_enter_host_mode(&ctrl, &trapOps, &dma) == TB376FC_OTG_ERR_DEVICE_LOCKED);
+    REQUIRE(trap.writeCount == 0U);
+
+    // 4d. usb-otg=1 (no dbg/ncm) + Rp (PC Host) or ambiguous conflict -> LOCKED, 0 WRITES!
+    cfg = {false, false, true, false, 1000U};
+    tb376fc_usb_otg_controller_init(&ctrl, &cfg);
+    Tb376fcOtgSpmiSnapshot rpSnap = spoofRd;
+    rpSnap.role = TB376FC_OTG_ROLE_SINK_UFP;
+    rpSnap.vbusPresent = true;
+    tb376fc_usb_otg_eval_drd_policy(&ctrl, &rpSnap, nullptr, &dwc3Snap);
+    REQUIRE(ctrl.deviceModeLocked && !ctrl.hostSwapAuthorized);
+    // Conflict between SPMI=Rd and UCSI=Rp -> conservative LOCKED!
+    Tb376fcOtgUcsiState ucsiRp;
+    tb376fc_usb_otg_ucsi_init(&ucsiRp);
+    ucsiRp.hasConnectorStatus = true;
+    ucsiRp.connected = true;
+    ucsiRp.role = TB376FC_OTG_ROLE_SINK_UFP;
+    tb376fc_usb_otg_eval_drd_policy(&ctrl, &spoofRd, &ucsiRp, &dwc3Snap);
+    REQUIRE(ctrl.deviceModeLocked && !ctrl.hostSwapAuthorized);
+    REQUIRE(tb376fc_usb_otg_enter_host_mode(&ctrl, &trapOps, &dma) == TB376FC_OTG_ERR_DEVICE_LOCKED);
+    REQUIRE(trap.writeCount == 0U);
+
+    // 4e. usb-dbg=1 + usb-otg=1 + allow-swap=1:
+    //     MUST stay locked until genuine PC cable unplug (attached=0, vbus=0) -> THEN Rd unlocks!
+    cfg = {true, true, true, true, 1000U};
+    tb376fc_usb_otg_controller_init(&ctrl, &cfg);
+    tb376fc_usb_otg_eval_drd_policy(&ctrl, &spoofRd, nullptr, &dwc3Snap);
+    REQUIRE(ctrl.deviceModeLocked && !ctrl.hostSwapAuthorized); // NO unplug observed yet -> STILL LOCKED!
+    REQUIRE(trap.writeCount == 0U);
+
+    Tb376fcOtgSpmiSnapshot detachSnap;
+    std::memset(&detachSnap, 0, sizeof(detachSnap));
+    detachSnap.valid = true;
+    detachSnap.attached = false;
+    detachSnap.vbusPresent = false;
+    tb376fc_usb_otg_eval_drd_policy(&ctrl, &detachSnap, nullptr, &dwc3Snap);
+    REQUIRE(ctrl.deviceModeLocked && ctrl.sawPcUnplugAfterLatch);
+    // Now external Rd plugs in after genuine PC unplug -> authorized!
+    tb376fc_usb_otg_eval_drd_policy(&ctrl, &spoofRd, nullptr, &dwc3Snap);
+    REQUIRE(!ctrl.deviceModeLocked && ctrl.hostSwapAuthorized);
+    // If PC Rp reattaches -> immediately re-locks!
+    tb376fc_usb_otg_eval_drd_policy(&ctrl, &rpSnap, nullptr, &dwc3Snap);
+    REQUIRE(ctrl.deviceModeLocked && !ctrl.hostSwapAuthorized && !ctrl.sawPcUnplugAfterLatch);
+    REQUIRE(trap.writeCount == 0U);
+    std::printf("[PASS] Test 4: PC-cable hard-latch safety (0 writes under usb-dbg/usb-ncm/Rp/conflict)\n");
+}
+
+// ============================================================================
+// Simulated SM8735P DWC3 3.11a + xHCI 1.10 Hardware Model
+// ============================================================================
+struct SimUsbDevice {
+    bool attached = false;
+    uint8_t speed = TB376FC_XHCI_SPEED_FS;
+    uint8_t devDesc[18] = {};
+    std::vector<uint8_t> cfgDesc;
+    std::vector<uint8_t> hidReport;
+    bool isMsc = false;
+    uint32_t lastCbwTag = 0U;
+    uint8_t lastScsiOp = 0U;
+    uint8_t mscStage = 0U; // 0=CBW, 1=Data, 2=CSW
+    uint8_t configSet = 0U;
+    bool bootProtoSet = false;
+};
+
+struct SimXhciHw {
+    // DWC3 core registers
+    uint32_t gsnpsid = TB376FC_OTG_DWC3_GSNPSID_3110;
+    uint32_t gctl = (TB376FC_OTG_DWC3_PRTCAP_DEVICE << TB376FC_OTG_DWC3_GCTL_PRTCAP_SHIFT);
+    uint32_t gsts = TB376FC_OTG_DWC3_CURMOD_DEVICE;
+    uint32_t dctl = TB376FC_OTG_DWC3_DCTL_RUN_STOP;
+    uint32_t dsts = 0U;
+    uint32_t gusb2phycfg0 = TB376FC_OTG_DWC3_GUSB2PHY_SUSPHY;
+    uint32_t gusb3pipectl0 = TB376FC_OTG_DWC3_GUSB3PIPE_SUSPHY;
+
+    // xHCI capability & operational registers
+    uint32_t capLen = 0x20U;
+    uint16_t hciVer = 0x0110U;
+    uint32_t dbOff  = 0x0480U;
+    uint32_t rtsOff = 0x0440U;
+    bool csz64 = false;
+    uint32_t maxSlots = 8U;
+    uint32_t maxPorts = 4U;
+    uint32_t maxScratchpads = 2U;
+
+    uint32_t usbcmd = 0U;
+    uint32_t usbsts = TB376FC_XHCI_STS_HCH;
+    uint32_t configReg = 0U;
+    uint64_t dcbaap = 0ULL;
+    uint64_t crcr = 0ULL;
+    uint32_t iman = 0U;
+    uint32_t erstsz = 0U;
+    uint64_t erstba = 0ULL;
+    uint64_t erdp = 0ULL;
+    uint32_t portsc[4] = {};
+
+    // DMA memory window backing
+    uint8_t *dmaVirt = nullptr;
+    uint64_t dmaPhys = 0ULL;
+    uint32_t dmaSize = 0U;
+
+    // Internal xHCI controller ring trackers
+    uint32_t cmdDeqIdx = 0U;
+    uint8_t  cmdCycle = 1U;
+    uint32_t evtEnqIdx = 0U;
+    uint8_t  evtCycle = 1U;
+    uint8_t  nextSlotId = 1U;
+
+    struct SlotState {
+        bool enabled = false;
+        uint8_t portNum = 0U;
+        uint64_t epDeqPhys[32] = {};
+        uint8_t epCycle[32] = {};
+    } slots[9] = {};
+
+    SimUsbDevice ports[4];
+    uint32_t totalWrites = 0U;
+    uint32_t coreResetWrites = 0U;
+
+    uint8_t *physToPtr(uint64_t pa, size_t len) {
+        if (pa < dmaPhys || pa + len > dmaPhys + dmaSize) return nullptr;
+        return dmaVirt + (pa - dmaPhys);
+    }
+
+    void pushEvent(uint64_t param, uint32_t status, uint32_t ctrlNoCyc) {
+        uint8_t *erst = physToPtr(erstba, 16U);
+        REQUIRE(erst != nullptr);
+        const uint64_t evtBase = static_cast<uint64_t>(getLe32(erst)) | (static_cast<uint64_t>(getLe32(erst + 4U)) << 32U);
+        const uint32_t segSize = getLe32(erst + 8U);
+        REQUIRE(segSize == TB376FC_XHCI_EVT_RING_TRBS);
+        uint8_t *slot = physToPtr(evtBase + static_cast<uint64_t>(evtEnqIdx) * 16U, 16U);
+        REQUIRE(slot != nullptr);
+        putLe32(slot + 0U, static_cast<uint32_t>(param & UINT64_C(0xffffffff)));
+        putLe32(slot + 4U, static_cast<uint32_t>((param >> 32U) & UINT64_C(0xffffffff)));
+        putLe32(slot + 8U, status);
+        putLe32(slot + 12U, (ctrlNoCyc & ~UINT32_C(1)) | static_cast<uint32_t>(evtCycle & 1U));
+        evtEnqIdx += 1U;
+        if (evtEnqIdx >= segSize) {
+            evtEnqIdx = 0U;
+            evtCycle ^= 1U;
+        }
+        iman |= TB376FC_XHCI_IMAN_IP;
+    }
+
+    void processCommandRing() {
+        const uint64_t cmdBase = crcr & ~UINT64_C(0x3f);
+        for (uint32_t guard = 0U; guard < 64U; ++guard) {
+            const uint64_t trbPa = cmdBase + static_cast<uint64_t>(cmdDeqIdx) * 16U;
+            uint8_t *trb = physToPtr(trbPa, 16U);
+            REQUIRE(trb != nullptr);
+            const uint32_t ctrl = getLe32(trb + 12U);
+            if ((ctrl & 1U) != static_cast<uint32_t>(cmdCycle & 1U)) break;
+
+            const uint32_t type = (ctrl >> 10U) & 0x3fU;
+            if (type == TB376FC_XHCI_TRB_LINK) {
+                cmdDeqIdx = 0U;
+                if ((ctrl & 2U) != 0U) cmdCycle ^= 1U;
+                continue;
+            }
+            cmdDeqIdx += 1U;
+
+            if (type == TB376FC_XHCI_TRB_NOOP_CMD) {
+                pushEvent(trbPa, TB376FC_XHCI_CC_SUCCESS << 24U, TB376FC_XHCI_TRB_EVT_CMD_COMP << 10U);
+            } else if (type == TB376FC_XHCI_TRB_ENABLE_SLOT) {
+                uint8_t sid = 0U;
+                for (uint8_t s = 1U; s <= maxSlots; ++s) {
+                    if (!slots[s].enabled) { sid = s; slots[s].enabled = true; break; }
+                }
+                const uint32_t cc = (sid > 0U) ? TB376FC_XHCI_CC_SUCCESS : 9U;
+                pushEvent(trbPa, cc << 24U, (TB376FC_XHCI_TRB_EVT_CMD_COMP << 10U) | (static_cast<uint32_t>(sid) << 24U));
+            } else if (type == TB376FC_XHCI_TRB_DISABLE_SLOT) {
+                const uint8_t sid = static_cast<uint8_t>((ctrl >> 24U) & 0xffU);
+                if (sid >= 1U && sid <= 8U) slots[sid] = SlotState{};
+                pushEvent(trbPa, TB376FC_XHCI_CC_SUCCESS << 24U, (TB376FC_XHCI_TRB_EVT_CMD_COMP << 10U) | (static_cast<uint32_t>(sid) << 24U));
+            } else if (type == TB376FC_XHCI_TRB_ADDRESS_DEVICE || type == TB376FC_XHCI_TRB_CONFIG_EP) {
+                const uint8_t sid = static_cast<uint8_t>((ctrl >> 24U) & 0xffU);
+                const uint64_t inCtxPa = static_cast<uint64_t>(getLe32(trb + 0U)) | (static_cast<uint64_t>(getLe32(trb + 4U)) << 32U);
+                const uint32_t ctxSz = csz64 ? 64U : 32U;
+                uint8_t *inCtx = physToPtr(inCtxPa, ctxSz * 33U);
+                REQUIRE(inCtx != nullptr && sid >= 1U && sid <= 8U && slots[sid].enabled);
+                const uint32_t addFlags = getLe32(inCtx + 4U);
+                uint8_t *slotCtx = inCtx + ctxSz;
+                if (type == TB376FC_XHCI_TRB_ADDRESS_DEVICE) {
+                    slots[sid].portNum = static_cast<uint8_t>((getLe32(slotCtx + 4U) >> 16U) & 0xffU);
+                }
+                for (uint32_t dci = 1U; dci < 32U; ++dci) {
+                    if ((addFlags & (UINT32_C(1) << dci)) != 0U) {
+                        uint8_t *epCtx = inCtx + (dci + 1U) * ctxSz;
+                        const uint64_t deq = static_cast<uint64_t>(getLe32(epCtx + 8U)) | (static_cast<uint64_t>(getLe32(epCtx + 12U)) << 32U);
+                        slots[sid].epDeqPhys[dci] = deq & ~UINT64_C(0xf);
+                        slots[sid].epCycle[dci]   = static_cast<uint8_t>(deq & 1U);
+                    }
+                }
+                // Mirror Slot Context into DCBAA[sid] Output Device Context
+                uint8_t *dcbaa = physToPtr(dcbaap, 256U);
+                REQUIRE(dcbaa != nullptr);
+                const uint64_t outDevPa = static_cast<uint64_t>(getLe32(dcbaa + sid * 8U)) |
+                                          (static_cast<uint64_t>(getLe32(dcbaa + sid * 8U + 4U)) << 32U);
+                uint8_t *outDev = physToPtr(outDevPa, ctxSz);
+                REQUIRE(outDev != nullptr);
+                std::memcpy(outDev, slotCtx, ctxSz);
+                pushEvent(trbPa, TB376FC_XHCI_CC_SUCCESS << 24U, (TB376FC_XHCI_TRB_EVT_CMD_COMP << 10U) | (static_cast<uint32_t>(sid) << 24U));
+            }
+        }
+    }
+
+    void processEpDoorbell(uint8_t sid, uint8_t dci) {
+        REQUIRE(sid >= 1U && sid <= 8U && slots[sid].enabled && dci >= 1U && dci < 32U);
+        const uint8_t pIdx = static_cast<uint8_t>(slots[sid].portNum - 1U);
+        REQUIRE(pIdx < maxPorts && ports[pIdx].attached);
+        SimUsbDevice &dev = ports[pIdx];
+        uint64_t &deqPa = slots[sid].epDeqPhys[dci];
+        uint8_t &cyc = slots[sid].epCycle[dci];
+
+        uint8_t setup[8] = {};
+        uint64_t dataPa = 0ULL;
+        uint32_t dataLen = 0U;
+        bool hasData = false;
+
+        for (uint32_t guard = 0U; guard < 64U; ++guard) {
+            uint8_t *trb = physToPtr(deqPa, 16U);
+            REQUIRE(trb != nullptr);
+            const uint32_t ctrl = getLe32(trb + 12U);
+            if ((ctrl & 1U) != static_cast<uint32_t>(cyc & 1U)) break;
+            const uint32_t type = (ctrl >> 10U) & 0x3fU;
+            const uint64_t curPa = deqPa;
+            if (type == TB376FC_XHCI_TRB_LINK) {
+                deqPa = static_cast<uint64_t>(getLe32(trb)) | (static_cast<uint64_t>(getLe32(trb + 4U)) << 32U);
+                if ((ctrl & 2U) != 0U) cyc ^= 1U;
+                continue;
+            }
+            deqPa += 16U;
+
+            if (type == TB376FC_XHCI_TRB_SETUP_STAGE) {
+                putLe32(setup + 0U, getLe32(trb + 0U));
+                putLe32(setup + 4U, getLe32(trb + 4U));
+                hasData = false;
+                dataLen = 0U;
+            } else if (type == TB376FC_XHCI_TRB_DATA_STAGE) {
+                dataPa = static_cast<uint64_t>(getLe32(trb + 0U)) | (static_cast<uint64_t>(getLe32(trb + 4U)) << 32U);
+                dataLen = getLe32(trb + 8U) & 0x1ffffU;
+                hasData = true;
+            } else if (type == TB376FC_XHCI_TRB_STATUS_STAGE) {
+                uint32_t residual = 0U;
+                if (setup[0] == 0x80U && setup[1] == 0x06U && hasData) {
+                    uint8_t *dst = physToPtr(dataPa, dataLen);
+                    REQUIRE(dst != nullptr);
+                    const uint8_t dType = setup[3];
+                    if (dType == TB376FC_USB_DESC_DEVICE) {
+                        const uint32_t n = (dataLen < 18U) ? dataLen : 18U;
+                        std::memcpy(dst, dev.devDesc, n);
+                        residual = dataLen - n;
+                    } else if (dType == TB376FC_USB_DESC_CONFIG) {
+                        const uint32_t n = (dataLen < dev.cfgDesc.size()) ? dataLen : static_cast<uint32_t>(dev.cfgDesc.size());
+                        std::memcpy(dst, dev.cfgDesc.data(), n);
+                        residual = dataLen - n;
+                    }
+                } else if (setup[0] == 0x00U && setup[1] == 0x09U) {
+                    dev.configSet = setup[2];
+                } else if (setup[0] == 0x21U && setup[1] == 0x0bU) {
+                    dev.bootProtoSet = (setup[2] == 0U);
+                } else if (setup[0] == 0xa1U && setup[1] == 0xfeU && hasData && dataLen >= 1U) {
+                    uint8_t *dst = physToPtr(dataPa, 1U);
+                    REQUIRE(dst != nullptr);
+                    dst[0] = 0U; // Max LUN = 0
+                }
+                pushEvent(curPa, (TB376FC_XHCI_CC_SUCCESS << 24U) | residual,
+                          (TB376FC_XHCI_TRB_EVT_TRANSFER << 10U) | (static_cast<uint32_t>(dci) << 16U) | (static_cast<uint32_t>(sid) << 24U));
+            } else if (type == TB376FC_XHCI_TRB_NORMAL) {
+                const uint64_t bufPa = static_cast<uint64_t>(getLe32(trb + 0U)) | (static_cast<uint64_t>(getLe32(trb + 4U)) << 32U);
+                const uint32_t reqLen = getLe32(trb + 8U) & 0x1ffffU;
+                uint8_t *buf = physToPtr(bufPa, reqLen);
+                REQUIRE(buf != nullptr);
+                uint32_t residual = 0U;
+                if (!dev.isMsc) {
+                    const uint32_t n = (reqLen < dev.hidReport.size()) ? reqLen : static_cast<uint32_t>(dev.hidReport.size());
+                    std::memcpy(buf, dev.hidReport.data(), n);
+                    residual = reqLen - n;
+                } else if ((dci & 1U) == 0U) {
+                    // Bulk OUT: CBW
+                    REQUIRE(reqLen == 31U && getLe32(buf) == TB376FC_USB_MSC_CBW_SIG);
+                    dev.lastCbwTag = getLe32(buf + 4U);
+                    dev.lastScsiOp = buf[15];
+                    dev.mscStage = 1U;
+                } else if (dev.mscStage == 1U) {
+                    // Bulk IN: SCSI Data
+                    std::memset(buf, 0, reqLen);
+                    if (dev.lastScsiOp == 0x12U && reqLen >= 36U) {
+                        buf[0] = 0x00U; buf[1] = 0x80U; // Direct-access removable disk
+                        std::memcpy(buf + 8U,  "SanDisk ", 8U);
+                        std::memcpy(buf + 16U, "Ultra USB 3.0   ", 16U);
+                        std::memcpy(buf + 32U, "1.00", 4U);
+                    } else if (dev.lastScsiOp == 0x25U && reqLen >= 8U) {
+                        putBe32(buf + 0U, 62530623U); // ~32 GB flash drive
+                        putBe32(buf + 4U, 512U);
+                    }
+                    dev.mscStage = 2U;
+                } else {
+                    // Bulk IN: CSW
+                    REQUIRE(reqLen >= 13U);
+                    std::memset(buf, 0, 13U);
+                    putLe32(buf + 0U, TB376FC_USB_MSC_CSW_SIG);
+                    putLe32(buf + 4U, dev.lastCbwTag);
+                    putLe32(buf + 8U, 0U);
+                    buf[12] = 0U;
+                    dev.mscStage = 0U;
+                }
+                pushEvent(curPa, (TB376FC_XHCI_CC_SUCCESS << 24U) | residual,
+                          (TB376FC_XHCI_TRB_EVT_TRANSFER << 10U) | (static_cast<uint32_t>(dci) << 16U) | (static_cast<uint32_t>(sid) << 24U));
+            }
+        }
+    }
+};
+
+int simXhciRead32(void *raw, uint64_t pa, uint32_t *out) {
+    SimXhciHw *hw = static_cast<SimXhciHw *>(raw);
+    REQUIRE(pa >= TB376FC_OTG_DWC3_BASE_PA && pa + 4ULL <= TB376FC_OTG_DWC3_BASE_PA + TB376FC_OTG_DWC3_WINDOW_SIZE);
+    const uint32_t off = static_cast<uint32_t>(pa - TB376FC_OTG_DWC3_BASE_PA);
+
+    if (off == TB376FC_OTG_DWC3_GSNPSID)       { *out = hw->gsnpsid; return 0; }
+    if (off == TB376FC_OTG_DWC3_GCTL)          { *out = hw->gctl; return 0; }
+    if (off == TB376FC_OTG_DWC3_GSTS)          { *out = hw->gsts; return 0; }
+    if (off == TB376FC_OTG_DWC3_DCTL)          { *out = hw->dctl; return 0; }
+    if (off == TB376FC_OTG_DWC3_DSTS)          { *out = hw->dsts; return 0; }
+    if (off == TB376FC_OTG_DWC3_GUSB2PHYCFG0)  { *out = hw->gusb2phycfg0; return 0; }
+    if (off == TB376FC_OTG_DWC3_GUSB3PIPECTL0) { *out = hw->gusb3pipectl0; return 0; }
+
+    if (off == TB376FC_XHCI_CAP_CAPLENGTH_VER) { *out = hw->capLen | (static_cast<uint32_t>(hw->hciVer) << 16U); return 0; }
+    if (off == TB376FC_XHCI_CAP_HCSPARAMS1)    { *out = (hw->maxSlots & 0xffU) | (3U << 8U) | ((hw->maxPorts & 0xffU) << 24U); return 0; }
+    if (off == TB376FC_XHCI_CAP_HCSPARAMS2)    { *out = ((hw->maxScratchpads & 0x1fU) << 27U) | (((hw->maxScratchpads >> 5U) & 0x1fU) << 21U); return 0; }
+    if (off == TB376FC_XHCI_CAP_HCSPARAMS3)    { *out = 0x000a000aU; return 0; }
+    if (off == TB376FC_XHCI_CAP_HCCPARAMS1)    { *out = 0x1U | (hw->csz64 ? 0x4U : 0U); return 0; }
+    if (off == TB376FC_XHCI_CAP_DBOFF)         { *out = hw->dbOff; return 0; }
+    if (off == TB376FC_XHCI_CAP_RTSOFF)        { *out = hw->rtsOff; return 0; }
+
+    const uint32_t op = hw->capLen;
+    if (off == op + TB376FC_XHCI_OP_USBCMD)    { *out = hw->usbcmd; return 0; }
+    if (off == op + TB376FC_XHCI_OP_USBSTS)    { *out = hw->usbsts; return 0; }
+    if (off == op + TB376FC_XHCI_OP_PAGESIZE)  { *out = 0x1U; return 0; }
+    if (off == op + TB376FC_XHCI_OP_CONFIG)    { *out = hw->configReg; return 0; }
+    for (uint32_t p = 0U; p < hw->maxPorts; ++p) {
+        if (off == op + TB376FC_XHCI_OP_PORTSC(p)) { *out = hw->portsc[p]; return 0; }
+    }
+    if (off == hw->rtsOff + TB376FC_XHCI_RT_IMAN(0U)) { *out = hw->iman; return 0; }
+    *out = 0U;
+    return 0;
+}
+
+int simXhciWrite32(void *raw, uint64_t pa, uint32_t val) {
+    SimXhciHw *hw = static_cast<SimXhciHw *>(raw);
+    REQUIRE(!tb376fc_usb_otg_is_forbidden_pa(pa, 4ULL));
+    REQUIRE(pa >= TB376FC_OTG_DWC3_BASE_PA && pa + 4ULL <= TB376FC_OTG_DWC3_BASE_PA + TB376FC_OTG_DWC3_WINDOW_SIZE);
+    hw->totalWrites += 1U;
+    const uint32_t off = static_cast<uint32_t>(pa - TB376FC_OTG_DWC3_BASE_PA);
+
+    if (off == TB376FC_OTG_DWC3_DCTL) {
+        hw->dctl = val;
+        if ((val & TB376FC_OTG_DWC3_DCTL_RUN_STOP) == 0U) {
+            hw->dsts |= TB376FC_OTG_DWC3_DSTS_DEVCTRLHLT;
+        }
+        return 0;
+    }
+    if (off == TB376FC_OTG_DWC3_GUSB2PHYCFG0)  { hw->gusb2phycfg0 = val; return 0; }
+    if (off == TB376FC_OTG_DWC3_GUSB3PIPECTL0) { hw->gusb3pipectl0 = val; return 0; }
+    if (off == TB376FC_OTG_DWC3_GCTL) {
+        if ((val & TB376FC_OTG_DWC3_GCTL_CORESOFTRST) != 0U) hw->coreResetWrites += 1U;
+        hw->gctl = val;
+        const uint32_t dir = (val & TB376FC_OTG_DWC3_GCTL_PRTCAP_MASK) >> TB376FC_OTG_DWC3_GCTL_PRTCAP_SHIFT;
+        if (dir == TB376FC_OTG_DWC3_PRTCAP_HOST) hw->gsts = TB376FC_OTG_DWC3_CURMOD_HOST;
+        else if (dir == TB376FC_OTG_DWC3_PRTCAP_DEVICE) hw->gsts = TB376FC_OTG_DWC3_CURMOD_DEVICE;
+        return 0;
+    }
+
+    const uint32_t op = hw->capLen;
+    if (off == op + TB376FC_XHCI_OP_USBCMD) {
+        if ((val & TB376FC_XHCI_CMD_HCRST) != 0U) {
+            hw->usbcmd = 0U;
+            hw->usbsts = TB376FC_XHCI_STS_HCH;
+            hw->cmdDeqIdx = 0U; hw->cmdCycle = 1U;
+            hw->evtEnqIdx = 0U; hw->evtCycle = 1U;
+        } else {
+            hw->usbcmd = val;
+            if ((val & TB376FC_XHCI_CMD_RS) != 0U) hw->usbsts &= ~TB376FC_XHCI_STS_HCH;
+            else hw->usbsts |= TB376FC_XHCI_STS_HCH;
+        }
+        return 0;
+    }
+    if (off == op + TB376FC_XHCI_OP_CONFIG)    { hw->configReg = val; return 0; }
+    if (off == op + TB376FC_XHCI_OP_DCBAAP_LO) { hw->dcbaap = (hw->dcbaap & UINT64_C(0xffffffff00000000)) | val; return 0; }
+    if (off == op + TB376FC_XHCI_OP_DCBAAP_HI) { hw->dcbaap = (hw->dcbaap & UINT64_C(0xffffffff)) | (static_cast<uint64_t>(val) << 32U); return 0; }
+    if (off == op + TB376FC_XHCI_OP_CRCR_LO)   { hw->crcr = (hw->crcr & UINT64_C(0xffffffff00000000)) | val; hw->cmdDeqIdx = 0U; hw->cmdCycle = static_cast<uint8_t>(val & 1U); return 0; }
+    if (off == op + TB376FC_XHCI_OP_CRCR_HI)   { hw->crcr = (hw->crcr & UINT64_C(0xffffffff)) | (static_cast<uint64_t>(val) << 32U); return 0; }
+
+    for (uint32_t p = 0U; p < hw->maxPorts; ++p) {
+        if (off == op + TB376FC_XHCI_OP_PORTSC(p)) {
+            REQUIRE((val & TB376FC_XHCI_PORTSC_PED) == 0U); // Driver must never accidentally clear PED!
+            hw->portsc[p] &= ~(val & TB376FC_XHCI_PORTSC_W1C_MASK);
+            if ((val & TB376FC_XHCI_PORTSC_PR) != 0U && hw->ports[p].attached) {
+                hw->portsc[p] |= TB376FC_XHCI_PORTSC_PED | TB376FC_XHCI_PORTSC_PRC;
+                hw->portsc[p] &= ~TB376FC_XHCI_PORTSC_SPEED_MASK;
+                hw->portsc[p] |= (static_cast<uint32_t>(hw->ports[p].speed) << TB376FC_XHCI_PORTSC_SPEED_SHIFT);
+            }
+            return 0;
+        }
+    }
+
+    const uint32_t rt = hw->rtsOff;
+    if (off == rt + TB376FC_XHCI_RT_IMAN(0U))      { hw->iman = (hw->iman & ~(val & TB376FC_XHCI_IMAN_IP)) | (val & TB376FC_XHCI_IMAN_IE); return 0; }
+    if (off == rt + TB376FC_XHCI_RT_ERSTSZ(0U))    { hw->erstsz = val; return 0; }
+    if (off == rt + TB376FC_XHCI_RT_ERSTBA_LO(0U)) { hw->erstba = (hw->erstba & UINT64_C(0xffffffff00000000)) | val; return 0; }
+    if (off == rt + TB376FC_XHCI_RT_ERSTBA_HI(0U)) { hw->erstba = (hw->erstba & UINT64_C(0xffffffff)) | (static_cast<uint64_t>(val) << 32U); return 0; }
+    if (off == rt + TB376FC_XHCI_RT_ERDP_LO(0U))   { hw->erdp = (hw->erdp & UINT64_C(0xffffffff00000000)) | val; return 0; }
+    if (off == rt + TB376FC_XHCI_RT_ERDP_HI(0U))   { hw->erdp = (hw->erdp & UINT64_C(0xffffffff)) | (static_cast<uint64_t>(val) << 32U); return 0; }
+
+    if (off == hw->dbOff && val == 0U) {
+        hw->processCommandRing();
+        return 0;
+    }
+    if (off > hw->dbOff && off < hw->dbOff + 36U && ((off - hw->dbOff) & 3U) == 0U) {
+        const uint8_t sid = static_cast<uint8_t>((off - hw->dbOff) / 4U);
+        hw->processEpDoorbell(sid, static_cast<uint8_t>(val & 0xffU));
+        return 0;
+    }
+    return 0;
+}
+
+void setupSimulatedPeripherals(SimXhciHw &hw) {
+    // Port 0: USB HID Boot Keyboard (Full-Speed, VID=0x046d PID=0xc31c)
+    {
+        SimUsbDevice &d = hw.ports[0];
+        d.attached = true;
+        d.speed = TB376FC_XHCI_SPEED_FS;
+        const uint8_t dd[18] = {18, 1, 0x00, 0x02, 0, 0, 0, 64, 0x6d, 0x04, 0x1c, 0xc3, 0x00, 0x01, 1, 2, 0, 1};
+        std::memcpy(d.devDesc, dd, 18);
+        d.cfgDesc = {
+            9, 2, 34, 0, 1, 1, 0, 0xa0, 50,
+            9, 4, 0, 0, 1, 0x03, 0x01, 0x01, 0,       // HID Boot Keyboard
+            9, 0x21, 0x11, 0x01, 0, 1, 0x22, 63, 0,   // HID descriptor (63B report)
+            7, 5, 0x81, 0x03, 8, 0, 10                // EP 0x81 Interrupt IN MPS=8
+        };
+        d.hidReport = {0x02U, 0x00U, 0x04U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U}; // Left Shift + 'A'
+        hw.portsc[0] = TB376FC_XHCI_PORTSC_CCS | TB376FC_XHCI_PORTSC_PP | TB376FC_XHCI_PORTSC_CSC;
+    }
+    // Port 1: USB HID Boot Mouse (Low-Speed, VID=0x046d PID=0xc077)
+    {
+        SimUsbDevice &d = hw.ports[1];
+        d.attached = true;
+        d.speed = TB376FC_XHCI_SPEED_LS;
+        const uint8_t dd[18] = {18, 1, 0x00, 0x02, 0, 0, 0, 8, 0x6d, 0x04, 0x77, 0xc0, 0x00, 0x01, 1, 2, 0, 1};
+        std::memcpy(d.devDesc, dd, 18);
+        d.cfgDesc = {
+            9, 2, 34, 0, 1, 1, 0, 0xa0, 50,
+            9, 4, 0, 0, 1, 0x03, 0x01, 0x02, 0,       // HID Boot Mouse
+            9, 0x21, 0x11, 0x01, 0, 1, 0x22, 52, 0,
+            7, 5, 0x81, 0x03, 4, 0, 10                // EP 0x81 Interrupt IN MPS=4
+        };
+        d.hidReport = {0x01U, 12U, static_cast<uint8_t>(-5), 0x00U}; // Left click, dx=+12, dy=-5
+        hw.portsc[1] = TB376FC_XHCI_PORTSC_CCS | TB376FC_XHCI_PORTSC_PP | TB376FC_XHCI_PORTSC_CSC;
+    }
+    // Port 2: USB3 SuperSpeed Mass Storage BOT Flash Drive (VID=0x0781 PID=0x5583)
+    {
+        SimUsbDevice &d = hw.ports[2];
+        d.attached = true;
+        d.isMsc = true;
+        d.speed = TB376FC_XHCI_SPEED_SS;
+        const uint8_t dd[18] = {18, 1, 0x00, 0x03, 0, 0, 0, 9, 0x81, 0x07, 0x83, 0x55, 0x00, 0x01, 1, 2, 3, 1};
+        std::memcpy(d.devDesc, dd, 18);
+        d.cfgDesc = {
+            9, 2, 32, 0, 1, 1, 0, 0x80, 100,
+            9, 4, 0, 0, 2, 0x08, 0x06, 0x50, 0,       // MSC SCSI BOT
+            7, 5, 0x81, 0x02, 0x00, 0x04, 0,          // EP 0x81 Bulk IN MPS=1024
+            7, 5, 0x02, 0x02, 0x00, 0x04, 0           // EP 0x02 Bulk OUT MPS=1024
+        };
+        hw.portsc[2] = TB376FC_XHCI_PORTSC_CCS | TB376FC_XHCI_PORTSC_PED | TB376FC_XHCI_PORTSC_PP |
+                       (TB376FC_XHCI_SPEED_SS << TB376FC_XHCI_PORTSC_SPEED_SHIFT);
+    }
+}
+
+void runFullXhciHostScenario(bool useCsz64) {
+    SimXhciHw hw;
+    hw.csz64 = useCsz64;
+    std::vector<uint8_t> arena(TB376FC_XHCI_DMA_ARENA_BYTES, 0U);
+    hw.dmaVirt = arena.data();
+    hw.dmaPhys = 0x84000000ULL;
+    hw.dmaSize = TB376FC_XHCI_DMA_ARENA_BYTES;
+    setupSimulatedPeripherals(hw);
+
+    Tb376fcOtgMmioOps ops = {&hw, simXhciRead32, simXhciWrite32, nullptr, nullptr, nullptr};
+    Tb376fcOtgDmaArena dma = {hw.dmaVirt, hw.dmaPhys, hw.dmaSize};
+
+    Tb376fcOtgBootConfig cfg = {false, false, true, false, 1000U};
+    Tb376fcOtgController ctrl;
+    tb376fc_usb_otg_controller_init(&ctrl, &cfg);
+
+    Tb376fcOtgSpmiSnapshot rdSnap;
+    std::memset(&rdSnap, 0, sizeof(rdSnap));
+    rdSnap.valid = true; rdSnap.attached = true;
+    rdSnap.polarity = TB376FC_OTG_CC_CC1; rdSnap.role = TB376FC_OTG_ROLE_SOURCE_DFP;
+
+    Tb376fcOtgDwc3RoSnapshot dwc3Snap;
+    REQUIRE(tb376fc_usb_otg_dwc3_probe_ro(&ops, &dwc3Snap) == TB376FC_OTG_OK);
+    tb376fc_usb_otg_eval_drd_policy(&ctrl, &rdSnap, nullptr, &dwc3Snap);
+    REQUIRE(!ctrl.deviceModeLocked && ctrl.hostSwapAuthorized);
+
+    // 1. Bring up DWC3 Host + xHCI
+    REQUIRE(tb376fc_usb_otg_enter_host_mode(&ctrl, &ops, &dma) == TB376FC_OTG_OK);
+    REQUIRE(ctrl.hostActive && hw.gsts == TB376FC_OTG_DWC3_CURMOD_HOST && hw.coreResetWrites == 0U);
+    REQUIRE(ctrl.hciVersion == 0x0110U && ctrl.ctxSize == (useCsz64 ? 64U : 32U));
+    REQUIRE(tb376fc_usb_otg_xhci_noop(&ctrl, &ops) == TB376FC_OTG_OK);
+
+    // 2. Enumerate all 3 attached devices (HID Keyboard, HID Mouse, MSC BOT Flash Drive)
+    REQUIRE(tb376fc_usb_otg_xhci_enumerate_ports(&ctrl, &ops) == TB376FC_OTG_OK);
+    REQUIRE(ctrl.enumDeviceCount == 3U && tb376fc_usb_otg_enum_devices == 3U);
+
+    // 2a. Verify HID Boot Keyboard
+    REQUIRE(ctrl.devices[0].kind == TB376FC_OTG_DEV_KIND_HID_KBD);
+    REQUIRE(ctrl.devices[0].vendorId == 0x046dU && ctrl.devices[0].productId == 0xc31cU);
+    REQUIRE(ctrl.devices[0].hidIntInEp == 0x81U && hw.ports[0].bootProtoSet);
+    uint8_t kbdRpt[8] = {}; uint32_t rptLen = 0U;
+    REQUIRE(tb376fc_usb_otg_xhci_read_hid_boot_report(&ctrl, &ops, 0U, kbdRpt, sizeof(kbdRpt), &rptLen) == TB376FC_OTG_OK);
+    REQUIRE(rptLen == 8U && kbdRpt[0] == 0x02U && kbdRpt[2] == 0x04U);
+
+    // 2b. Verify HID Boot Mouse
+    REQUIRE(ctrl.devices[1].kind == TB376FC_OTG_DEV_KIND_HID_MOUSE);
+    REQUIRE(ctrl.devices[1].vendorId == 0x046dU && ctrl.devices[1].productId == 0xc077U);
+    uint8_t mouseRpt[4] = {};
+    REQUIRE(tb376fc_usb_otg_xhci_read_hid_boot_report(&ctrl, &ops, 1U, mouseRpt, sizeof(mouseRpt), &rptLen) == TB376FC_OTG_OK);
+    REQUIRE(rptLen == 4U && mouseRpt[0] == 0x01U && mouseRpt[1] == 12U && static_cast<int8_t>(mouseRpt[2]) == -5);
+
+    // 2c. Verify SuperSpeed MSC BOT Flash Drive (INQUIRY + READ_CAPACITY_10)
+    REQUIRE(ctrl.devices[2].kind == TB376FC_OTG_DEV_KIND_MSC_BOT && ctrl.devices[2].speed == TB376FC_XHCI_SPEED_SS);
+    REQUIRE(ctrl.devices[2].vendorId == 0x0781U && ctrl.devices[2].productId == 0x5583U);
+    REQUIRE(ctrl.devices[2].mscBulkInEp == 0x81U && ctrl.devices[2].mscBulkOutEp == 0x02U);
+    Tb376fcOtgMscInfo msc;
+    REQUIRE(tb376fc_usb_otg_xhci_msc_probe_bot(&ctrl, &ops, 2U, &msc) == TB376FC_OTG_OK);
+    REQUIRE(msc.removable && std::strncmp(msc.vendor, "SanDisk", 7) == 0 && std::strncmp(msc.product, "Ultra", 5) == 0);
+    REQUIRE(msc.lastLba == 62530623U && msc.blockSize == 512U && msc.cswStatus == 0U && msc.cswResidue == 0U);
+
+    // 3. Clean Host -> Device Teardown on Detach
+    REQUIRE(tb376fc_usb_otg_exit_host_mode(&ctrl, &ops) == TB376FC_OTG_OK);
+    REQUIRE(!ctrl.hostActive && ctrl.deviceModeLocked && ctrl.enumDeviceCount == 0U);
+    REQUIRE(hw.gsts == TB376FC_OTG_DWC3_CURMOD_DEVICE && (hw.usbsts & TB376FC_XHCI_STS_HCH) != 0U);
+    REQUIRE(hw.gusb2phycfg0 == TB376FC_OTG_DWC3_GUSB2PHY_SUSPHY);
+    REQUIRE(hw.gusb3pipectl0 == TB376FC_OTG_DWC3_GUSB3PIPE_SUSPHY);
+    REQUIRE(tb376fc_usb_otg_host_active == 0U && tb376fc_usb_otg_device_locked == 1U);
+}
+
+void testXhciHostAndMalformedDescs() {
+    runFullXhciHostScenario(false); // 32B context mode (CSZ=0)
+    runFullXhciHostScenario(true);  // 64B context mode (CSZ=1)
+
+    // Malformed / truncated config descriptor safety check
+    Tb376fcOtgUsbDevice dev;
+    std::memset(&dev, 0, sizeof(dev));
+    const uint8_t badCfg[4] = {4, 2, 4, 0};
+    REQUIRE(tb376fc_usb_otg_parse_config_desc(badCfg, sizeof(badCfg), &dev) == TB376FC_OTG_ERR_ARG);
+    const uint8_t zeroLenLoop[12] = {9, 2, 12, 0, 1, 1, 0, 0x80, 50, 0, 4, 0};
+    REQUIRE(tb376fc_usb_otg_parse_config_desc(zeroLenLoop, sizeof(zeroLenLoop), &dev) == TB376FC_OTG_OK);
+    std::printf("[PASS] Test 5: Full DWC3 DRD + xHCI Host (CSZ=32/64, HID Kbd/Mouse, MSC BOT, Clean Teardown)\n");
+}
+
+} // namespace
+
+int main() {
+    testForbiddenPaAndSpmiGuard();
+    testSpmiObserverCcDecoding();
+    testUcsiV2AndGlinkMux();
+    testPcCableHardLatchSafety();
+    testXhciHostAndMalformedDescs();
+    std::printf("[ALL PASS] test_usb_otg complete (%d assertions, 0 failures)\n", gAssertions);
+    return 0;
+}

@@ -1,0 +1,1173 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Host ASan+UBSan Unit Test Suite for TB376FC P3 Live USB Debuglog + USB-NCM Bridge
+// Target Device: Lenovo Xiaoxin Pad Pro 13 (Lenovo TB376FC, Qualcomm SM8735)
+#include "Tb376fcDwc3Usb.h"
+#include "Tb376fcUsbDebugLog.h"
+#include "Tb376fcUsbNcm.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <string>
+#include <vector>
+
+namespace {
+
+static int gFailures = 0;
+
+#define CHECK(cond)                                                                              \
+    do {                                                                                         \
+        if (!(cond)) {                                                                           \
+            std::fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, #cond);               \
+            ++gFailures;                                                                         \
+            return false;                                                                        \
+        }                                                                                        \
+    } while (0)
+
+static void writeLe16(uint8_t *p, uint16_t v) {
+    p[0] = static_cast<uint8_t>(v & 0xffu);
+    p[1] = static_cast<uint8_t>((v >> 8) & 0xffu);
+}
+
+static void writeLe32(uint8_t *p, uint32_t v) {
+    p[0] = static_cast<uint8_t>(v & 0xffu);
+    p[1] = static_cast<uint8_t>((v >> 8) & 0xffu);
+    p[2] = static_cast<uint8_t>((v >> 16) & 0xffu);
+    p[3] = static_cast<uint8_t>((v >> 24) & 0xffu);
+}
+
+static uint16_t readLe16(const uint8_t *p) {
+    return static_cast<uint16_t>(static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8));
+}
+
+static uint32_t readLe32(const uint8_t *p) {
+    return static_cast<uint32_t>(p[0]) |
+           (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) |
+           (static_cast<uint32_t>(p[3]) << 24);
+}
+
+// ============================================================================
+// Mock SM8735 GCC + APPS_SMMU + QSCRATCH + DWC3.1 Peripheral Hardware Model
+// ============================================================================
+struct MockDmaRegion {
+    uint64_t phys;
+    uint8_t *virt;
+    uint32_t bytes;
+};
+
+struct MockBulkXfer {
+    uint32_t phyEp;
+    uint64_t trbPhys;
+    uint64_t bufPhys;
+    uint32_t length;
+};
+
+struct MockSm8735UsbHw {
+    std::map<uint64_t, uint32_t> regs;
+    std::vector<MockDmaRegion> dmaRegions;
+    std::vector<MockBulkXfer> activeBulk;
+    uint32_t writeCount = 0u;
+    uint32_t cacheFlushCount = 0u;
+    uint32_t evtWriteOff = 0u;
+    uint32_t nextRscIdx = 2u;
+
+    static constexpr uint32_t kSmmuNumCb = 83u;
+    static constexpr uint32_t kSmmuNumSmrg = 64u;
+    static constexpr uint32_t kSmmuGlobalPages = 16u;
+    static constexpr uint64_t kSmmuPageSize = 4096ull;
+    static constexpr uint32_t kUsbSlot = 3u;
+    static constexpr uint32_t kUsbBank = 3u;
+
+    uint64_t smmuCbBase(uint32_t bank) const {
+        return TB376FC_USB_APPS_SMMU_BASE + (static_cast<uint64_t>(kSmmuGlobalPages) + bank) * kSmmuPageSize;
+    }
+
+    MockSm8735UsbHw() {
+        // 1. GCC clocks ready (UEFI handoff state)
+        regs[TB376FC_USB_GCC_BASE + TB376FC_GCC_QUSB2PHY_PRIM_BCR] = 0u;
+        regs[TB376FC_USB_GCC_BASE + TB376FC_GCC_USB30_PRIM_BCR] = 0u;
+        regs[TB376FC_USB_GCC_BASE + TB376FC_GCC_USB30_PRIM_GDSCR] = TB376FC_GCC_GDSCR_PWR_ON;
+        regs[TB376FC_USB_GCC_BASE + TB376FC_GCC_USB3_PHY_GDSCR] = TB376FC_GCC_GDSCR_PWR_ON;
+        regs[TB376FC_USB_GCC_BASE + TB376FC_GCC_USB30_PRIM_MASTER_CBCR] = TB376FC_GCC_CBCR_CLK_ENABLE;
+        regs[TB376FC_USB_GCC_BASE + TB376FC_GCC_USB30_PRIM_SLEEP_CBCR] = TB376FC_GCC_CBCR_CLK_ENABLE;
+        regs[TB376FC_USB_GCC_BASE + TB376FC_GCC_USB30_PRIM_MOCK_UTMI_CBCR] = TB376FC_GCC_CBCR_CLK_ENABLE;
+        regs[TB376FC_USB_GCC_BASE + TB376FC_GCC_CFG_NOC_USB3_PRIM_AXI_CBCR] = TB376FC_GCC_CBCR_CLK_ENABLE;
+        regs[TB376FC_USB_GCC_BASE + TB376FC_GCC_AGGRE_USB3_PRIM_AXI_CBCR] = TB376FC_GCC_CBCR_CLK_ENABLE;
+        regs[TB376FC_USB_GCC_BASE + TB376FC_GCC_USB3_PRIM_PHY_AUX_CBCR] = TB376FC_GCC_CBCR_CLK_ENABLE;
+        regs[TB376FC_USB_GCC_BASE + TB376FC_GCC_USB3_PRIM_PHY_COM_AUX_CBCR] = TB376FC_GCC_CBCR_CLK_ENABLE;
+        regs[TB376FC_USB_GCC_BASE + TB376FC_GCC_USB3_PRIM_PHY_PIPE_CBCR] = 0u;
+
+        // 2. APPS_SMMU (QSMMU-500 @ 0x15000000, 36-bit IAS/OAS/UBS, SID 0x40 on slot 3 -> bank 3 S1-bypass)
+        regs[TB376FC_USB_APPS_SMMU_BASE + TB376FC_USB_SMMU_GR0_sCR0] = 0u;
+        regs[TB376FC_USB_APPS_SMMU_BASE + TB376FC_USB_SMMU_GR0_IDR0] = (1u << 27) | kSmmuNumSmrg;
+        // globalPages = 1 << (3 + 1) = 16; pageSize = 4096 (bit31=0); numCb = 83
+        regs[TB376FC_USB_APPS_SMMU_BASE + TB376FC_USB_SMMU_GR0_IDR1] = (3u << 28) | kSmmuNumCb;
+        // IAS=36(1), OAS=36(1), UBS=36(1)
+        regs[TB376FC_USB_APPS_SMMU_BASE + TB376FC_USB_SMMU_GR0_IDR2] = (1u << 0) | (1u << 4) | (1u << 8);
+        regs[TB376FC_USB_APPS_SMMU_BASE + TB376FC_USB_SMMU_GR0_sGFSR] = 0u;
+
+        regs[TB376FC_USB_APPS_SMMU_BASE + TB376FC_USB_SMMU_GR0_SMR_BASE + 4ull * kUsbSlot] =
+            (1u << 31) | TB376FC_USB_SMMU_SID;
+        regs[TB376FC_USB_APPS_SMMU_BASE + TB376FC_USB_SMMU_GR0_S2CR_BASE + 4ull * kUsbSlot] = kUsbBank;
+        regs[TB376FC_USB_APPS_SMMU_BASE + kSmmuPageSize + 4ull * kUsbBank] = TB376FC_USB_SMMU_CBAR_S1_BYPASS;
+        regs[TB376FC_USB_APPS_SMMU_BASE + kSmmuPageSize + TB376FC_USB_SMMU_GR1_CBA2R_OFF + 4ull * kUsbBank] =
+            TB376FC_USB_SMMU_CBA2R_VA64;
+        regs[smmuCbBase(kUsbBank) + TB376FC_USB_SMMU_CB_SCTLR_OFF] = 0u;
+        // SM8735 hardware quirk: CB_FSR permanently sets bit 10 (0x400, FSR_FORMAT) with no fault!
+        regs[smmuCbBase(kUsbBank) + TB376FC_USB_SMMU_CB_FSR_OFF] = 0x400u;
+
+        // 3. QSCRATCH
+        regs[TB376FC_USB_QSCRATCH_BASE + TB376FC_QSCRATCH_RAM1_REG] = 0u;
+        regs[TB376FC_USB_QSCRATCH_BASE + TB376FC_QSCRATCH_GENERAL_CFG] = TB376FC_QSCRATCH_GCFG_PIPE_UTMI_SEL;
+        regs[TB376FC_USB_QSCRATCH_BASE + TB376FC_QSCRATCH_HS_PHY_CTRL] =
+            TB376FC_QSCRATCH_HS_SW_SESSVLD_SEL | TB376FC_QSCRATCH_HS_UTMI_VBUS_VALID;
+        regs[TB376FC_USB_QSCRATCH_BASE + TB376FC_QSCRATCH_SS_PHY_CTRL] = TB376FC_QSCRATCH_SS_LANE0_PWR_PRESENT;
+        regs[TB376FC_USB_QSCRATCH_BASE + TB376FC_QSCRATCH_PWR_EVNT_IRQ_STAT] = 0u;
+        regs[TB376FC_USB_QSCRATCH_BASE + TB376FC_QSCRATCH_PWR_EVNT_IRQ_MASK] = 0u;
+
+        // 4. DWC3.1 Core (SM8735 real hardware signature 0x3331xxxx)
+        regs[TB376FC_USB_DWC3_BASE + TB376FC_DWC3_GSNPSID] = 0x33313830u;
+        regs[TB376FC_USB_DWC3_BASE + TB376FC_DWC3_VER_NUMBER] = 0x31383061u;
+        regs[TB376FC_USB_DWC3_BASE + TB376FC_DWC3_VER_TYPE] = 0x67612a2au;
+        regs[TB376FC_USB_DWC3_BASE + TB376FC_DWC3_GHWPARAMS1] = (1u << 15);  // 1 event buffer
+        regs[TB376FC_USB_DWC3_BASE + TB376FC_DWC3_GHWPARAMS3] = (16u << 12) | (8u << 18);  // 16 EPs, 8 IN EPs
+        regs[TB376FC_USB_DWC3_BASE + TB376FC_DWC3_GCTL] = (TB376FC_DWC3_GCTL_PRTCAP_DEVICE << 12);
+        regs[TB376FC_USB_DWC3_BASE + TB376FC_DWC3_DSTS] = TB376FC_DWC3_DSTS_DEVCTRLHLT | TB376FC_DWC3_DSTS_HIGHSPEED;
+    }
+
+    void addDma(uint64_t phys, uint8_t *virt, uint32_t bytes) {
+        dmaRegions.push_back({ phys, virt, bytes });
+    }
+
+    uint8_t *physToVirt(uint64_t pa, uint32_t len) const {
+        for (const auto &r : dmaRegions) {
+            if (pa >= r.phys && pa + len <= r.phys + r.bytes) {
+                return r.virt + (pa - r.phys);
+            }
+        }
+        return nullptr;
+    }
+
+    void pushEvent(uint32_t rawEvt) {
+        const uint64_t evtPa =
+            (static_cast<uint64_t>(regs[TB376FC_USB_DWC3_BASE + TB376FC_DWC3_GEVNTADRHI(0u)]) << 32) |
+            static_cast<uint64_t>(regs[TB376FC_USB_DWC3_BASE + TB376FC_DWC3_GEVNTADRLO(0u)]);
+        const uint32_t evtSz = regs[TB376FC_USB_DWC3_BASE + TB376FC_DWC3_GEVNTSIZ(0u)] & 0xffffu;
+        uint8_t *buf = physToVirt(evtPa, evtSz);
+        if (!buf || evtSz == 0u) {
+            return;
+        }
+        writeLe32(buf + evtWriteOff, rawEvt);
+        evtWriteOff = (evtWriteOff + 4u) % evtSz;
+        regs[TB376FC_USB_DWC3_BASE + TB376FC_DWC3_GEVNTCOUNT(0u)] += 4u;
+    }
+
+    void pushDeviceEvent(uint32_t devt, uint32_t info = 0u) {
+        pushEvent(TB376FC_DWC3_EVENT_DEVT_BIT | ((devt & 0xfu) << 8) | ((info & 0x1ffu) << 16));
+    }
+
+    void pushEpEvent(uint32_t phyEp, uint32_t evtType, uint32_t evtStatus = 0u) {
+        pushEvent(((phyEp & 0x1fu) << 1) | ((evtType & 0xfu) << 6) | ((evtStatus & 0xfu) << 12));
+    }
+
+    bool findAndPopBulk(uint32_t phyEp, MockBulkXfer *out) {
+        for (auto it = activeBulk.begin(); it != activeBulk.end(); ++it) {
+            if (it->phyEp == phyEp) {
+                *out = *it;
+                activeBulk.erase(it);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool completeBulkIn(uint32_t phyEp, std::vector<uint8_t> *outCaptured) {
+        MockBulkXfer xfer;
+        if (!findAndPopBulk(phyEp, &xfer)) {
+            return false;
+        }
+        uint8_t *trbMem = physToVirt(xfer.trbPhys, sizeof(Tb376fcDwc3Trb));
+        uint8_t *bufMem = physToVirt(xfer.bufPhys, xfer.length);
+        if (!trbMem || !bufMem) {
+            return false;
+        }
+        if (outCaptured) {
+            outCaptured->assign(bufMem, bufMem + xfer.length);
+        }
+        auto *trb = reinterpret_cast<Tb376fcDwc3Trb *>(trbMem);
+        trb->size = 0u;  // 0 remaining, status=0
+        trb->ctrl &= ~TB376FC_DWC3_TRB_HWO;
+        pushEpEvent(phyEp, TB376FC_DWC3_DEPEVT_XFERCOMPLETE);
+        return true;
+    }
+
+    bool completeBulkOut(uint32_t phyEp, const uint8_t *hostData, uint32_t hostLen) {
+        MockBulkXfer xfer;
+        if (!findAndPopBulk(phyEp, &xfer)) {
+            return false;
+        }
+        if (hostLen > xfer.length) {
+            return false;
+        }
+        uint8_t *trbMem = physToVirt(xfer.trbPhys, sizeof(Tb376fcDwc3Trb));
+        uint8_t *bufMem = physToVirt(xfer.bufPhys, xfer.length);
+        if (!trbMem || !bufMem) {
+            return false;
+        }
+        if (hostLen > 0u) {
+            std::memcpy(bufMem, hostData, hostLen);
+        }
+        auto *trb = reinterpret_cast<Tb376fcDwc3Trb *>(trbMem);
+        trb->size = (xfer.length - hostLen) & TB376FC_DWC3_TRB_SIZE_MASK;
+        trb->ctrl &= ~TB376FC_DWC3_TRB_HWO;
+        pushEpEvent(phyEp, TB376FC_DWC3_DEPEVT_XFERCOMPLETE);
+        return true;
+    }
+
+    static int read32(void *rawCtx, uint64_t pa, uint32_t *outVal) {
+        auto *hw = static_cast<MockSm8735UsbHw *>(rawCtx);
+        auto it = hw->regs.find(pa);
+        *outVal = (it != hw->regs.end()) ? it->second : 0u;
+        return 0;
+    }
+
+    static int write32(void *rawCtx, uint64_t pa, uint32_t val) {
+        auto *hw = static_cast<MockSm8735UsbHw *>(rawCtx);
+        hw->writeCount += 1u;
+
+        if (pa == TB376FC_USB_DWC3_BASE + TB376FC_DWC3_GEVNTCOUNT(0u)) {
+            uint32_t cur = hw->regs[pa];
+            hw->regs[pa] = (val <= cur) ? (cur - val) : 0u;
+            return 0;
+        }
+        if (pa == TB376FC_USB_DWC3_BASE + TB376FC_DWC3_DCTL) {
+            hw->regs[pa] = val & ~TB376FC_DWC3_DCTL_CSFTRST;
+            if ((val & TB376FC_DWC3_DCTL_RUN_STOP) != 0u) {
+                hw->regs[TB376FC_USB_DWC3_BASE + TB376FC_DWC3_DSTS] &= ~TB376FC_DWC3_DSTS_DEVCTRLHLT;
+            } else {
+                hw->regs[TB376FC_USB_DWC3_BASE + TB376FC_DWC3_DSTS] |= TB376FC_DWC3_DSTS_DEVCTRLHLT;
+            }
+            return 0;
+        }
+        if (pa >= TB376FC_USB_DWC3_BASE + TB376FC_DWC3_DEPCMD(0u) &&
+            pa <= TB376FC_USB_DWC3_BASE + TB376FC_DWC3_DEPCMD(31u) &&
+            ((pa - (TB376FC_USB_DWC3_BASE + TB376FC_DWC3_DEPCMD(0u))) % 0x10u) == 0u) {
+            const uint32_t phyEp = static_cast<uint32_t>((pa - (TB376FC_USB_DWC3_BASE + TB376FC_DWC3_DEPCMD(0u))) / 0x10u);
+            const uint32_t op = val & 0xfu;
+            uint32_t result = val & ~TB376FC_DWC3_DEPCMD_CMDACT;
+            if (op == TB376FC_DWC3_DEPCMD_STARTTRANSFER) {
+                const uint32_t rsc = (hw->nextRscIdx++ & 0x3fu) | 1u;
+                result = (result & ~(TB376FC_DWC3_DEPCMD_PARAM_MASK << TB376FC_DWC3_DEPCMD_PARAM_SHIFT)) |
+                         (rsc << TB376FC_DWC3_DEPCMD_PARAM_SHIFT);
+                if (phyEp >= TB376FC_USB_PHY_EP_MUX_OUT && phyEp <= TB376FC_USB_PHY_EP_DBG_IN) {
+                    const uint64_t trbPa =
+                        (static_cast<uint64_t>(hw->regs[TB376FC_USB_DWC3_BASE + TB376FC_DWC3_DEPCMDPAR0(phyEp)]) << 32) |
+                        static_cast<uint64_t>(hw->regs[TB376FC_USB_DWC3_BASE + TB376FC_DWC3_DEPCMDPAR1(phyEp)]);
+                    uint8_t *trbMem = hw->physToVirt(trbPa, sizeof(Tb376fcDwc3Trb));
+                    if (trbMem) {
+                        const auto *trb = reinterpret_cast<const Tb376fcDwc3Trb *>(trbMem);
+                        const uint64_t bufPa = (static_cast<uint64_t>(trb->bph) << 32) | trb->bpl;
+                        const uint32_t len = trb->size & TB376FC_DWC3_TRB_SIZE_MASK;
+                        hw->activeBulk.push_back({ phyEp, trbPa, bufPa, len });
+                    }
+                }
+            }
+            hw->regs[pa] = result;
+            return 0;
+        }
+        hw->regs[pa] = val;
+        return 0;
+    }
+
+    static void dsb(void * /*ctx*/) {}
+    static void udelay(void * /*ctx*/, uint32_t /*usec*/) {}
+    static void cacheFlush(void *rawCtx, void * /*va*/, uint64_t /*pa*/, size_t /*bytes*/) {
+        static_cast<MockSm8735UsbHw *>(rawCtx)->cacheFlushCount += 1u;
+    }
+
+    Tb376fcDwc3Ops makeOps(bool withWrite = true) {
+        Tb376fcDwc3Ops ops;
+        std::memset(&ops, 0, sizeof(ops));
+        ops.ctx = this;
+        ops.read32 = read32;
+        ops.write32 = withWrite ? write32 : nullptr;
+        ops.dsb = dsb;
+        ops.udelay = udelay;
+        ops.cacheCleanInvalidate = cacheFlush;
+        return ops;
+    }
+};
+
+struct ActiveDwc3Fixture {
+    MockSm8735UsbHw hw;
+    Tb376fcDwc3Engine engine;
+    alignas(64) uint8_t evtBuf[4096];
+    alignas(64) uint8_t ctrlBuf[4096];
+    static constexpr uint64_t kEvtPhys = UINT64_C(0x8c1000000);
+    static constexpr uint64_t kCtrlPhys = UINT64_C(0x8c1001000);
+
+    bool bringUpConfigured() {
+        std::memset(evtBuf, 0, sizeof(evtBuf));
+        std::memset(ctrlBuf, 0, sizeof(ctrlBuf));
+        hw.addDma(kEvtPhys, evtBuf, sizeof(evtBuf));
+        hw.addDma(kCtrlPhys, ctrlBuf, sizeof(ctrlBuf));
+
+        Tb376fcDwc3DmaArena dma;
+        dma.evtVirt = evtBuf;
+        dma.evtPhys = kEvtPhys;
+        dma.evtBytes = TB376FC_USB_EVT_BUF_DEFAULT_BYTES;
+        dma.ctrlVirt = ctrlBuf;
+        dma.ctrlPhys = kCtrlPhys;
+        dma.ctrlBytes = TB376FC_USB_DMA_PAGE_BYTES;
+
+        Tb376fcDwc3Config cfg;
+        tb376fcDwc3DefaultConfig(&cfg);
+        Tb376fcDwc3Ops ops = hw.makeOps(true);
+        if (tb376fcDwc3Start(&engine, &ops, &dma, &cfg) != TB376FC_USB_OK) {
+            return false;
+        }
+        // Simulate host USBRST + CONNECTDONE (High Speed 480 Mbps)
+        hw.pushDeviceEvent(TB376FC_DWC3_DEVT_USBRST);
+        hw.pushDeviceEvent(TB376FC_DWC3_DEVT_CONNECTDONE);
+        uint32_t proc = 0u;
+        if (tb376fcDwc3PollEvents(&engine, &proc) != TB376FC_USB_OK || !engine.connected) {
+            return false;
+        }
+        // Simulate SET_CONFIGURATION(1) over EP0
+        uint8_t setup[8] = { 0x00u, TB376FC_USB_REQ_SET_CONFIGURATION, 1u, 0u, 0u, 0u, 0u, 0u };
+        std::memcpy(engine.ep0SetupVirt, setup, 8u);
+        hw.pushEpEvent(TB376FC_USB_PHY_EP0_OUT, TB376FC_DWC3_DEPEVT_XFERCOMPLETE);
+        hw.pushEpEvent(TB376FC_USB_PHY_EP0_IN, TB376FC_DWC3_DEPEVT_XFERNOTREADY,
+                       TB376FC_DWC3_DEPEVT_STATUS_CTRL_STATUS);
+        hw.pushEpEvent(TB376FC_USB_PHY_EP0_IN, TB376FC_DWC3_DEPEVT_XFERCOMPLETE);
+        if (tb376fcDwc3PollEvents(&engine, &proc) != TB376FC_USB_OK || !engine.configured) {
+            return false;
+        }
+        return true;
+    }
+};
+
+static uint64_t gFakeClock = 1000000ull;
+static uint64_t fakeClockFn(void * /*ctx*/) {
+    gFakeClock += 1000ull;
+    return gFakeClock;
+}
+
+// ============================================================================
+// Test 1: DMA Bounds (36-bit) & Forbidden Physical Range Exclusions
+// ============================================================================
+static bool testDmaBoundsAndExclusions() {
+    // Valid M6 High DRAM and 36-bit ceiling
+    CHECK(tb376fcUsbDbgValidateDmaRange(UINT64_C(0x8c0004000), 4096ull, 64ull));
+    CHECK(tb376fcUsbNcmValidateDmaRange(UINT64_C(0x9bfff0000), 16384ull, 64ull));
+    CHECK(tb376fcUsbNcmValidateDmaRange(UINT64_C(0x0000000fffffe000), 8192ull, 64ull));
+
+    // >36-bit physical address rejected
+    CHECK(!tb376fcUsbDbgValidateDmaRange(UINT64_C(0x0000001000000000), 4096ull, 64ull));
+    CHECK(!tb376fcUsbNcmValidateDmaRange(UINT64_C(0x0000000ffffffc00), 4096ull, 64ull));
+
+    // Zero / misaligned / overflow rejected
+    CHECK(!tb376fcUsbDbgValidateDmaRange(0ull, 4096ull, 64ull));
+    CHECK(!tb376fcUsbNcmValidateDmaRange(UINT64_C(0x8c0004004), 4096ull, 64ull));
+    CHECK(!tb376fcUsbNcmValidateDmaRange(UINT64_C(0x8c0004000), 0ull, 64ull));
+
+    // Hard refusal of disp_rdump_region [0xfc800000, 0xfd000000)
+    CHECK(!tb376fcUsbDbgValidateDmaRange(UINT64_C(0xfc800000), 4096ull, 64ull));
+    CHECK(!tb376fcUsbDbgValidateDmaRange(UINT64_C(0xfcc00000), 4096ull, 64ull));
+    CHECK(!tb376fcUsbNcmValidateDmaRange(UINT64_C(0xfc7ff000), 8192ull, 64ull));
+    CHECK(!tb376fcUsbNcmValidateDmaRange(UINT64_C(0xfcfff000), 8192ull, 64ull));
+    // Adjacent right outside disp_rdump is permitted
+    CHECK(tb376fcUsbNcmValidateDmaRange(UINT64_C(0xfc7ff000), 4096ull, 64ull));
+    CHECK(tb376fcUsbNcmValidateDmaRange(UINT64_C(0xfd000000), 4096ull, 64ull));
+
+    // Hard refusal of High-DRAM reserved top [0x9f4110000, 0xa00000000)
+    CHECK(!tb376fcUsbDbgValidateDmaRange(UINT64_C(0x9f4110000), 4096ull, 64ull));
+    CHECK(!tb376fcUsbDbgValidateDmaRange(UINT64_C(0x9f8000000), 4096ull, 64ull));
+    CHECK(!tb376fcUsbNcmValidateDmaRange(UINT64_C(0x9f410f000), 8192ull, 64ull));
+    CHECK(!tb376fcUsbNcmValidateDmaRange(UINT64_C(0x9fffff000), 4096ull, 64ull));
+    CHECK(tb376fcUsbNcmValidateDmaRange(UINT64_C(0x9f410f000), 4096ull, 64ull));
+
+    // Init APIs must reject forbidden DMA ranges fail-closed
+    uint8_t ring[256];
+    uint8_t bufA[4096];
+    uint8_t bufB[4096];
+    Tb376fcUsbDbgSession dbg;
+    CHECK(tb376fcUsbDbgInit(&dbg, ring, sizeof(ring), bufA, UINT64_C(0xfc800000), 512u, bufB, UINT64_C(0x8c2000000), 512u) ==
+          TB376FC_USBDBG_ERR_DMA_BOUNDS);
+    CHECK(tb376fcUsbDbgInit(&dbg, ring, sizeof(ring), bufA, UINT64_C(0x8c2000000), 512u, bufB, UINT64_C(0x9f4110000), 512u) ==
+          TB376FC_USBDBG_ERR_DMA_BOUNDS);
+
+    Tb376fcUsbNcmEngine ncm;
+    CHECK(tb376fcUsbNcmInit(&ncm, bufA, UINT64_C(0xfc900000), 4096u, bufB, UINT64_C(0x8c2000000), 4096u) ==
+          TB376FC_USBNCM_ERR_DMA_BOUNDS);
+    CHECK(tb376fcUsbNcmInit(&ncm, bufA, UINT64_C(0x8c2000000), 4096u, bufB, UINT64_C(0x9f5000000), 4096u) ==
+          TB376FC_USBNCM_ERR_DMA_BOUNDS);
+    return true;
+}
+
+// ============================================================================
+// Test 2: Fail-Closed Default & Strictly RO Probe (0 MMIO Writes + CB_FSR Mask)
+// ============================================================================
+static bool testFailClosedAndRoProbe() {
+    // Host-test kernel entrypoints fail closed OFF
+    CHECK(tb376fc_usb_dbg_probe() == TB376FC_USBDBG_ERR_DISABLED);
+    CHECK(tb376fc_usb_dbg_start() == TB376FC_USBDBG_ERR_DISABLED);
+    CHECK(tb376fc_usb_ncm_probe() == TB376FC_USBNCM_ERR_DISABLED);
+    CHECK(tb376fc_usb_ncm_start() == TB376FC_USBNCM_ERR_DISABLED);
+
+    MockSm8735UsbHw hw;
+    // Pass write32 != nullptr intentionally to prove RO probes strip it and issue 0 MMIO writes!
+    Tb376fcDwc3Ops opsWithTrapWrite = hw.makeOps(true);
+
+    Tb376fcUsbDbgProbeResult dbgProbe;
+    CHECK(tb376fcUsbDbgProbeReadOnly(&opsWithTrapWrite, &dbgProbe) == TB376FC_USBDBG_OK);
+    CHECK(hw.writeCount == 0u);
+    CHECK(dbgProbe.smmuCbFsrClean);  // CB_FSR == 0x400 (FSR_FORMAT bit 10) MUST be clean!
+    CHECK(dbgProbe.debugEndpointsPresent);
+    CHECK(dbgProbe.readyForActive);
+
+    Tb376fcUsbNcmProbeResult ncmProbe;
+    CHECK(tb376fcUsbNcmProbeReadOnly(&opsWithTrapWrite, &ncmProbe) == TB376FC_USBNCM_OK);
+    CHECK(hw.writeCount == 0u);
+    CHECK(ncmProbe.smmuCbFsrClean);
+    CHECK(ncmProbe.bulkEndpointsPresent);
+    CHECK(ncmProbe.readyForActive);
+    CHECK(ncmProbe.abi.ioUsbDevCtrlTotalSlots == 242u);
+
+    // Inject real SMMU Translation Fault (bit 1 = 0x2) alongside permanent bit 10 (0x400) -> 0x402
+    hw.regs[hw.smmuCbBase(MockSm8735UsbHw::kUsbBank) + TB376FC_USB_SMMU_CB_FSR_OFF] = 0x402u;
+    CHECK(tb376fcUsbDbgProbeReadOnly(&opsWithTrapWrite, &dbgProbe) == TB376FC_USBDBG_ERR_SMMU_FAULT);
+    CHECK(!dbgProbe.smmuCbFsrClean && !dbgProbe.readyForActive && hw.writeCount == 0u);
+    CHECK(tb376fcUsbNcmProbeReadOnly(&opsWithTrapWrite, &ncmProbe) == TB376FC_USBNCM_ERR_SMMU_FAULT);
+    CHECK(!ncmProbe.smmuCbFsrClean && !ncmProbe.readyForActive && hw.writeCount == 0u);
+
+    // Explicit readOnlyMode guard on active objects
+    uint8_t ring[256], bufA[4096], bufB[4096];
+    Tb376fcUsbDbgSession dbg;
+    CHECK(tb376fcUsbDbgInit(&dbg, ring, sizeof(ring), bufA, UINT64_C(0x8c2000000), 512u,
+                            bufB, UINT64_C(0x8c2001000), 512u) == TB376FC_USBDBG_OK);
+    dbg.readOnlyMode = true;
+    CHECK(tb376fcUsbDbgPoll(&dbg) == TB376FC_USBDBG_ERR_READONLY);
+
+    Tb376fcUsbNcmEngine ncm;
+    CHECK(tb376fcUsbNcmInit(&ncm, bufA, UINT64_C(0x8c2002000), 4096u,
+                            bufB, UINT64_C(0x8c2004000), 4096u) == TB376FC_USBNCM_OK);
+    ncm.readOnlyMode = true;
+    uint8_t dummyEth[60] = {};
+    CHECK(tb376fcUsbNcmEnqueueTxFrame(&ncm, dummyEth, sizeof(dummyEth)) == TB376FC_USBNCM_ERR_READONLY);
+    CHECK(tb376fcUsbNcmPoll(&ncm) == TB376FC_USBNCM_ERR_READONLY);
+    return true;
+}
+
+// ============================================================================
+// Test 3: Lock-Free Ring Buffer Wraparound, Drops, Contention & Panic Flag
+// ============================================================================
+static bool testLockFreeRingWraparound() {
+    uint8_t storage[256];
+    Tb376fcUsbDbgRing ring;
+    CHECK(tb376fcUsbDbgRingInit(&ring, storage, 200u) == TB376FC_USBDBG_ERR_ARG);  // not power of 2
+    CHECK(tb376fcUsbDbgRingInit(&ring, storage, 128u) == TB376FC_USBDBG_ERR_ARG);  // < 256
+    CHECK(tb376fcUsbDbgRingInit(&ring, storage, 256u) == TB376FC_USBDBG_OK);
+    CHECK(tb376fcUsbDbgRingUsed(&ring) == 0u && tb376fcUsbDbgRingFree(&ring) == 256u);
+
+    // 20 iterations x 97 bytes = 1940 bytes across a 256-byte ring (>7 full wraps!)
+    std::string expectedAll;
+    std::string actualAll;
+    uint8_t popBuf[128];
+    for (int iter = 0; iter < 20; ++iter) {
+        std::string chunk(97u, static_cast<char>('A' + (iter % 26)));
+        chunk[0] = static_cast<char>('0' + (iter % 10));
+        chunk[96] = '\n';
+        CHECK(tb376fcUsbDbgRingWrite(&ring, reinterpret_cast<const uint8_t *>(chunk.data()),
+                                     static_cast<uint32_t>(chunk.size())) == TB376FC_USBDBG_OK);
+        expectedAll += chunk;
+
+        // Pop 64 bytes on even iters, 128 on odd iters to exercise misaligned wrap edges
+        uint32_t want = (iter % 2 == 0) ? 64u : 128u;
+        uint32_t got = tb376fcUsbDbgRingPop(&ring, popBuf, want);
+        actualAll.append(reinterpret_cast<const char *>(popBuf), got);
+    }
+    while (tb376fcUsbDbgRingUsed(&ring) > 0u) {
+        uint32_t got = tb376fcUsbDbgRingPop(&ring, popBuf, sizeof(popBuf));
+        actualAll.append(reinterpret_cast<const char *>(popBuf), got);
+    }
+    CHECK(actualAll == expectedAll);
+    CHECK(ring.wrapCount >= 7u);
+    CHECK(ring.droppedBytes == 0ull && ring.droppedWrites == 0ull);
+
+    // Exact capacity fill + overfill drop check
+    std::vector<uint8_t> fullPayload(256u, 0x5Au);
+    CHECK(tb376fcUsbDbgRingWrite(&ring, fullPayload.data(), 256u) == TB376FC_USBDBG_OK);
+    CHECK(tb376fcUsbDbgRingUsed(&ring) == 256u && tb376fcUsbDbgRingFree(&ring) == 0u);
+    uint8_t extra[16] = { 1, 2, 3, 4 };
+    CHECK(tb376fcUsbDbgRingWrite(&ring, extra, sizeof(extra)) == TB376FC_USBDBG_ERR_FULL);
+    CHECK(ring.droppedBytes == 16ull && ring.droppedWrites == 1ull);
+
+    // Bounded lock-free contention check (simulates IRQ preempting active writer -> never deadlocks)
+    __atomic_store_n(&ring.writerClaim, 1u, __ATOMIC_RELEASE);
+    CHECK(tb376fcUsbDbgRingWrite(&ring, extra, 8u) == TB376FC_USBDBG_ERR_BUSY);
+    CHECK(ring.contendedDrops == 1ull && ring.droppedBytes == 24ull);
+    __atomic_store_n(&ring.writerClaim, 0u, __ATOMIC_RELEASE);
+
+    // Panic flag
+    tb376fcUsbDbgRingMarkPanic(&ring);
+    CHECK(__atomic_load_n(&ring.panicFlag, __ATOMIC_ACQUIRE) == 1u);
+    return true;
+}
+
+// ============================================================================
+// Test 4: Framed Debuglog (TDBG v1) Packetizer Encode/Decode & Rejection
+// ============================================================================
+static bool testDebugLogPacketizer() {
+    const char *msg = "[tb376fc] hello live usb debuglog!";
+    Tb376fcUsbDbgFrameHeader hdr = {};
+    hdr.magic = TB376FC_USBDBG_MAGIC;
+    hdr.version = TB376FC_USBDBG_PROTO_VERSION;
+    hdr.type = TB376FC_USBDBG_PKT_LOG_DATA;
+    hdr.level = TB376FC_USBDBG_LVL_INFO;
+    hdr.flags = 0u;
+    hdr.seq = 42u;
+    hdr.timestamp = UINT64_C(0x1122334455667788);
+    hdr.payloadLen = static_cast<uint16_t>(std::strlen(msg));
+
+    uint8_t wire[512];
+    uint32_t wireLen = 0u;
+    CHECK(tb376fcUsbDbgEncodeFrame(&hdr, reinterpret_cast<const uint8_t *>(msg), wire, 16u, &wireLen) ==
+          TB376FC_USBDBG_ERR_TOO_SMALL);
+    CHECK(tb376fcUsbDbgEncodeFrame(&hdr, reinterpret_cast<const uint8_t *>(msg), wire, sizeof(wire), &wireLen) ==
+          TB376FC_USBDBG_OK);
+    CHECK(wireLen == TB376FC_USBDBG_HEADER_BYTES + hdr.payloadLen);
+
+    Tb376fcUsbDbgFrameHeader dec = {};
+    const uint8_t *pay = nullptr;
+    uint32_t consumed = 0u;
+    CHECK(tb376fcUsbDbgDecodeFrame(wire, wireLen, &dec, &pay, &consumed) == TB376FC_USBDBG_OK);
+    CHECK(consumed == wireLen);
+    CHECK(dec.seq == 42u && dec.timestamp == UINT64_C(0x1122334455667788) && dec.payloadLen == hdr.payloadLen);
+    CHECK(std::memcmp(pay, msg, hdr.payloadLen) == 0);
+
+    // Reject truncated header & truncated payload
+    CHECK(tb376fcUsbDbgDecodeFrame(wire, 12u, &dec, &pay, &consumed) == TB376FC_USBDBG_ERR_MALFORMED);
+    CHECK(tb376fcUsbDbgDecodeFrame(wire, wireLen - 1u, &dec, &pay, &consumed) == TB376FC_USBDBG_ERR_MALFORMED);
+
+    // Reject bad CRC (payload bit flip & header bit flip)
+    wire[wireLen - 1u] ^= 0x01u;
+    CHECK(tb376fcUsbDbgDecodeFrame(wire, wireLen, &dec, &pay, &consumed) == TB376FC_USBDBG_ERR_BAD_CRC);
+    wire[wireLen - 1u] ^= 0x01u;
+
+    wire[8] ^= 0x80u;  // flip seq MSB
+    CHECK(tb376fcUsbDbgDecodeFrame(wire, wireLen, &dec, &pay, &consumed) == TB376FC_USBDBG_ERR_BAD_CRC);
+    wire[8] ^= 0x80u;
+
+    // Reject bad magic, bad version, non-zero reserved
+    wire[0] ^= 0x01u;
+    CHECK(tb376fcUsbDbgDecodeFrame(wire, wireLen, &dec, &pay, &consumed) == TB376FC_USBDBG_ERR_MALFORMED);
+    wire[0] ^= 0x01u;
+    wire[4] = 99u;
+    CHECK(tb376fcUsbDbgDecodeFrame(wire, wireLen, &dec, &pay, &consumed) == TB376FC_USBDBG_ERR_MALFORMED);
+    wire[4] = TB376FC_USBDBG_PROTO_VERSION;
+    wire[22] = 1u;
+    CHECK(tb376fcUsbDbgDecodeFrame(wire, wireLen, &dec, &pay, &consumed) == TB376FC_USBDBG_ERR_MALFORMED);
+    return true;
+}
+
+// ============================================================================
+// Test 5: End-to-End Live USB Debuglog over Mock SM8735 DWC3 EP 0x02/0x82
+// ============================================================================
+static bool testLiveDebugLogOverDwc3() {
+    ActiveDwc3Fixture f;
+    CHECK(f.bringUpConfigured());
+    f.engine.ncmDataAlt = 1u;  // Host SET_INTERFACE(IF3, alt=1) activates CDC-NCM data plane
+
+    alignas(64) uint8_t dbgTx[512] = {};
+    alignas(64) uint8_t dbgRx[512] = {};
+    uint8_t ringStorage[512] = {};
+    const uint64_t kDbgTxPhys = UINT64_C(0x8c1002000);
+    const uint64_t kDbgRxPhys = UINT64_C(0x8c1002400);
+    f.hw.addDma(kDbgTxPhys, dbgTx, sizeof(dbgTx));
+    f.hw.addDma(kDbgRxPhys, dbgRx, sizeof(dbgRx));
+
+    Tb376fcUsbDbgSession sess;
+    CHECK(tb376fcUsbDbgInit(&sess, ringStorage, sizeof(ringStorage),
+                            dbgTx, kDbgTxPhys, sizeof(dbgTx),
+                            dbgRx, kDbgRxPhys, sizeof(dbgRx)) == TB376FC_USBDBG_OK);
+    tb376fcUsbDbgSetTimestampHook(&sess, fakeClockFn, nullptr);
+
+    // Log messages before attach (buffered) + force one overflow to verify DROP_NOTICE
+    const char *m1 = "[boot] Lenovo Xiaoxin Pad Pro 13 (TB376FC) DWC3 debug online\n";
+    CHECK(tb376fcUsbDbgWrite(&sess, TB376FC_USBDBG_LVL_INFO, m1, static_cast<uint32_t>(std::strlen(m1))) ==
+          TB376FC_USBDBG_OK);
+    std::string bigDrop(600u, 'X');
+    CHECK(tb376fcUsbDbgWrite(&sess, TB376FC_USBDBG_LVL_INFO, bigDrop.data(),
+                             static_cast<uint32_t>(bigDrop.size())) == TB376FC_USBDBG_ERR_FULL);
+
+    CHECK(tb376fcUsbDbgAttachEngine(&sess, &f.engine, nullptr) == TB376FC_USBDBG_OK);
+    CHECK(tb376fcUsbDbgPoll(&sess) == TB376FC_USBDBG_OK);
+    CHECK(sess.rxArmed && sess.txInFlight);
+
+    std::vector<uint8_t> rawCaptureStream;
+    auto drainTxFrame = [&](Tb376fcUsbDbgFrameHeader *outHdr, std::vector<uint8_t> *outPayload) -> bool {
+        std::vector<uint8_t> pkt;
+        if (!f.hw.completeBulkIn(TB376FC_USB_PHY_EP_DBG_IN, &pkt)) {
+            return false;
+        }
+        uint32_t proc = 0u;
+        if (tb376fcDwc3PollEvents(&f.engine, &proc) != TB376FC_USB_OK) {
+            return false;
+        }
+        const uint8_t *p = nullptr;
+        uint32_t consumed = 0u;
+        if (tb376fcUsbDbgDecodeFrame(pkt.data(), static_cast<uint32_t>(pkt.size()), outHdr, &p, &consumed) !=
+            TB376FC_USBDBG_OK) {
+            return false;
+        }
+        rawCaptureStream.insert(rawCaptureStream.end(), pkt.begin(), pkt.end());
+        if (outPayload) {
+            outPayload->assign(p, p + outHdr->payloadLen);
+        }
+        return true;
+    };
+
+    // Frame 1 must be DROP_NOTICE (600 bytes dropped)
+    Tb376fcUsbDbgFrameHeader h1 = {};
+    std::vector<uint8_t> p1;
+    CHECK(drainTxFrame(&h1, &p1));
+    CHECK(h1.type == TB376FC_USBDBG_PKT_DROP_NOTICE && h1.seq == 1u && p1.size() == 24u);
+
+    // Frame 2 must auto-chain on completion and contain m1!
+    Tb376fcUsbDbgFrameHeader h2 = {};
+    std::vector<uint8_t> p2;
+    CHECK(drainTxFrame(&h2, &p2));
+    CHECK(h2.type == TB376FC_USBDBG_PKT_LOG_DATA && h2.seq == 2u);
+    CHECK(std::string(p2.begin(), p2.end()) == m1);
+
+    // Send CMD_PING from host over EP 0x02 OUT
+    uint8_t cmdBuf[128];
+    uint32_t cmdLen = 0u;
+    Tb376fcUsbDbgFrameHeader pingHdr = {};
+    pingHdr.magic = TB376FC_USBDBG_MAGIC;
+    pingHdr.version = TB376FC_USBDBG_PROTO_VERSION;
+    pingHdr.type = TB376FC_USBDBG_CMD_PING;
+    pingHdr.seq = 1u;
+    pingHdr.payloadLen = 4u;
+    const uint8_t pingPay[4] = { 'T', 'E', 'S', 'T' };
+    CHECK(tb376fcUsbDbgEncodeFrame(&pingHdr, pingPay, cmdBuf, sizeof(cmdBuf), &cmdLen) == TB376FC_USBDBG_OK);
+    CHECK(f.hw.completeBulkOut(TB376FC_USB_PHY_EP_DBG_OUT, cmdBuf, cmdLen));
+    uint32_t proc = 0u;
+    CHECK(tb376fcDwc3PollEvents(&f.engine, &proc) == TB376FC_USB_OK);
+
+    Tb376fcUsbDbgFrameHeader h3 = {};
+    std::vector<uint8_t> p3;
+    CHECK(drainTxFrame(&h3, &p3));
+    CHECK(h3.type == TB376FC_USBDBG_PKT_CMD_REPLY && h3.seq == 3u);
+    CHECK(std::string(p3.begin(), p3.end()) == "PONGTEST");
+
+    // Send CMD_SET_LEVEL(WARN=4) and verify INFO is filtered while WARN passes
+    Tb376fcUsbDbgFrameHeader lvlHdr = {};
+    lvlHdr.magic = TB376FC_USBDBG_MAGIC;
+    lvlHdr.version = TB376FC_USBDBG_PROTO_VERSION;
+    lvlHdr.type = TB376FC_USBDBG_CMD_SET_LEVEL;
+    lvlHdr.seq = 2u;
+    lvlHdr.payloadLen = 1u;
+    const uint8_t lvlPay[1] = { TB376FC_USBDBG_LVL_WARN };
+    CHECK(tb376fcUsbDbgEncodeFrame(&lvlHdr, lvlPay, cmdBuf, sizeof(cmdBuf), &cmdLen) == TB376FC_USBDBG_OK);
+    CHECK(f.hw.completeBulkOut(TB376FC_USB_PHY_EP_DBG_OUT, cmdBuf, cmdLen));
+    CHECK(tb376fcDwc3PollEvents(&f.engine, &proc) == TB376FC_USB_OK);
+    Tb376fcUsbDbgFrameHeader h4 = {};
+    std::vector<uint8_t> p4;
+    CHECK(drainTxFrame(&h4, &p4));
+    CHECK(h4.type == TB376FC_USBDBG_PKT_CMD_REPLY && p4.size() == 3u && p4[0] == 'O' && p4[1] == 'K' && p4[2] == 4u);
+
+    CHECK(tb376fcUsbDbgWrite(&sess, TB376FC_USBDBG_LVL_INFO, "filtered", 8u) == TB376FC_USBDBG_OK);
+    CHECK(tb376fcUsbDbgRingUsed(&sess.ring) == 0u);
+    CHECK(tb376fcUsbDbgWrite(&sess, TB376FC_USBDBG_LVL_WARN, "warn-kept\n", 10u) == TB376FC_USBDBG_OK);
+    CHECK(tb376fcUsbDbgPoll(&sess) == TB376FC_USBDBG_OK);
+    Tb376fcUsbDbgFrameHeader h5 = {};
+    std::vector<uint8_t> p5;
+    CHECK(drainTxFrame(&h5, &p5));
+    CHECK(std::string(p5.begin(), p5.end()) == "warn-kept\n");
+
+    // Malformed garbage on EP 0x02 increments rxMalformed and re-arms cleanly
+    const uint8_t garbage[8] = { 0xde, 0xad, 0xbe, 0xef, 1, 2, 3, 4 };
+    CHECK(f.hw.completeBulkOut(TB376FC_USB_PHY_EP_DBG_OUT, garbage, sizeof(garbage)));
+    CHECK(tb376fcDwc3PollEvents(&f.engine, &proc) == TB376FC_USB_OK);
+    CHECK(sess.rxMalformed == 1ull && sess.rxArmed);
+
+    // Emit raw capture file if requested by harness for host_usb_debuglog.py interop test
+    if (const char *capPath = std::getenv("TB376FC_DBG_CAPTURE_OUT")) {
+        FILE *fp = std::fopen(capPath, "wb");
+        CHECK(fp != nullptr);
+        CHECK(std::fwrite(rawCaptureStream.data(), 1u, rawCaptureStream.size(), fp) == rawCaptureStream.size());
+        std::fclose(fp);
+    }
+    return true;
+}
+
+// ============================================================================
+// Test 6: Ethernet Frame Encode / Decode, 802.1Q VLAN & Packet Filter
+// ============================================================================
+static bool testEthernetFramesAndFilter() {
+    uint8_t devMac[6], hostMac[6];
+    tb376fcUsbNcmDefaultMacs(devMac, hostMac);
+    char hexMac[13];
+    tb376fcUsbNcmFormatMacHex(devMac, hexMac);
+    CHECK(std::strcmp(hexMac, "025442376FC1") == 0);
+
+    const uint8_t ipv4Pay[20] = { 0x45, 0x00, 0x00, 0x14, 0x12, 0x34, 0x00, 0x00, 64, 17, 0, 0, 10, 0, 0, 1, 10, 0, 0, 2 };
+    uint8_t frame[128];
+    uint32_t frameLen = 0u;
+    CHECK(tb376fcUsbNcmEthBuildFrame(devMac, hostMac, TB376FC_ETH_TYPE_IPV4, ipv4Pay, sizeof(ipv4Pay),
+                                     true, frame, sizeof(frame), &frameLen) == TB376FC_USBNCM_OK);
+    CHECK(frameLen == 60u);
+
+    Tb376fcEthFrameView view;
+    CHECK(tb376fcUsbNcmEthParseFrame(frame, frameLen, &view) == TB376FC_USBNCM_OK);
+    CHECK(!view.hasVlan && view.etherType == TB376FC_ETH_TYPE_IPV4 && view.payloadLen == 46u);
+    CHECK(std::memcmp(view.dstMac, devMac, 6u) == 0 && std::memcmp(view.srcMac, hostMac, 6u) == 0);
+    CHECK(std::memcmp(view.payload, ipv4Pay, sizeof(ipv4Pay)) == 0);
+
+    // 802.1Q VLAN frame parse
+    uint8_t vlanFrame[64] = {};
+    std::memcpy(vlanFrame + 0, devMac, 6u);
+    std::memcpy(vlanFrame + 6, hostMac, 6u);
+    vlanFrame[12] = 0x81u; vlanFrame[13] = 0x00u;  // 802.1Q
+    vlanFrame[14] = 0x00u; vlanFrame[15] = 0x2Au;  // VID = 42
+    vlanFrame[16] = 0x86u; vlanFrame[17] = 0xDDu;  // IPv6
+    CHECK(tb376fcUsbNcmEthParseFrame(vlanFrame, sizeof(vlanFrame), &view) == TB376FC_USBNCM_OK);
+    CHECK(view.hasVlan && view.vlanTci == 0x002Au && view.etherType == TB376FC_ETH_TYPE_IPV6 && view.payloadLen == 46u);
+
+    // Malformed runt frames rejected
+    CHECK(tb376fcUsbNcmEthParseFrame(vlanFrame, 13u, &view) == TB376FC_USBNCM_ERR_MALFORMED);
+    CHECK(tb376fcUsbNcmEthParseFrame(vlanFrame, 16u, &view) == TB376FC_USBNCM_ERR_MALFORMED);
+
+    // Packet filter behavior
+    const uint8_t bcast[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+    const uint8_t mcast[6] = { 0x01, 0x00, 0x5e, 0x00, 0x00, 0xfb };
+    const uint8_t foreign[6] = { 0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee };
+
+    CHECK(tb376fcUsbNcmEthFilterAccepts(TB376FC_NCM_PKT_FILTER_DEFAULT, devMac, devMac));
+    CHECK(tb376fcUsbNcmEthFilterAccepts(TB376FC_NCM_PKT_FILTER_DEFAULT, devMac, bcast));
+    CHECK(!tb376fcUsbNcmEthFilterAccepts(TB376FC_NCM_PKT_FILTER_DEFAULT, devMac, mcast));
+    CHECK(!tb376fcUsbNcmEthFilterAccepts(TB376FC_NCM_PKT_FILTER_DEFAULT, devMac, foreign));
+    CHECK(tb376fcUsbNcmEthFilterAccepts(TB376FC_NCM_PKT_FILTER_ALL_MULTICAST, devMac, mcast));
+    CHECK(tb376fcUsbNcmEthFilterAccepts(TB376FC_NCM_PKT_FILTER_PROMISCUOUS, devMac, foreign));
+    return true;
+}
+
+// ============================================================================
+// Test 7: CDC-NCM NTB16 Multi-Datagram Pack / Unpack (NCM0, NCM1, Alignment, Chained NDP)
+// ============================================================================
+struct CollectedFrames {
+    std::vector<std::vector<uint8_t>> frames;
+    uint16_t lastSeq = 0u;
+    static void cb(void *ctx, const uint8_t *frame, uint32_t frameLen, uint16_t seq) {
+        auto *c = static_cast<CollectedFrames *>(ctx);
+        c->frames.emplace_back(frame, frame + frameLen);
+        c->lastSeq = seq;
+    }
+};
+
+static bool testNtb16MultiDatagramRoundtrip() {
+    uint8_t devMac[6], hostMac[6];
+    tb376fcUsbNcmDefaultMacs(devMac, hostMac);
+
+    // Prepare 10 distinct Ethernet frames of varying lengths (60..300 bytes)
+    std::vector<std::vector<uint8_t>> srcFrames;
+    for (uint32_t i = 0u; i < 10u; ++i) {
+        std::vector<uint8_t> pay(46u + i * 23u);
+        for (size_t j = 0u; j < pay.size(); ++j) {
+            pay[j] = static_cast<uint8_t>((i * 31u + j * 7u) & 0xffu);
+        }
+        uint8_t buf[512];
+        uint32_t flen = 0u;
+        CHECK(tb376fcUsbNcmEthBuildFrame(devMac, hostMac, TB376FC_ETH_TYPE_IPV4,
+                                         pay.data(), static_cast<uint32_t>(pay.size()),
+                                         false, buf, sizeof(buf), &flen) == TB376FC_USBNCM_OK);
+        srcFrames.emplace_back(buf, buf + flen);
+    }
+
+    // Test both NCM0 (no CRC) and NCM1 (IEEE CRC-32) with non-zero remainder (div=4, rem=2, align=8)
+    for (int mode = 0; mode < 2; ++mode) {
+        const bool crcMode = (mode == 1);
+        Tb376fcNcmNtbParams params;
+        tb376fcUsbNcmDefaultParams(&params, 8192u);
+        params.ndpInDivisor = 4u;
+        params.ndpInPayloadRemainder = 2u;
+        params.ndpInAlignment = 8u;
+
+        std::vector<uint8_t> ntb(8192u, 0xCCu);
+        Tb376fcNcmTxBuilder tx;
+        CHECK(tb376fcUsbNcmTxBegin(&tx, ntb.data(), static_cast<uint32_t>(ntb.size()), &params,
+                                   8192u, TB376FC_ETH_DEFAULT_MAX_FRAME_LEN,
+                                   static_cast<uint16_t>(0x100u + mode), crcMode) == TB376FC_USBNCM_OK);
+        for (const auto &fr : srcFrames) {
+            CHECK(tb376fcUsbNcmTxAddDatagram(&tx, fr.data(), static_cast<uint32_t>(fr.size())) == TB376FC_USBNCM_OK);
+        }
+        // Verify exact alignment constraint (offset % 4 == 2) on every packed datagram
+        for (uint16_t i = 0u; i < tx.datagramCount; ++i) {
+            CHECK((tx.entries[i].offset % 4u) == 2u);
+        }
+        uint32_t ntbLen = 0u;
+        bool needsZlp = false;
+        CHECK(tb376fcUsbNcmTxFinalize(&tx, 512u, &ntbLen, &needsZlp) == TB376FC_USBNCM_OK);
+        const uint16_t ndpOff = readLe16(ntb.data() + 10u);
+        CHECK((ndpOff % 8u) == 0u);
+        CHECK(needsZlp == ((ntbLen % 512u) == 0u && ntbLen < 8192u));
+
+        CollectedFrames rx;
+        Tb376fcNcmUnpackInfo info = {};
+        CHECK(tb376fcUsbNcmUnpackNtb16(ntb.data(), ntbLen, TB376FC_ETH_DEFAULT_MAX_FRAME_LEN,
+                                       CollectedFrames::cb, &rx, &info) == TB376FC_USBNCM_OK);
+        CHECK(info.sequence == static_cast<uint16_t>(0x100u + mode));
+        CHECK(info.blockLength == ntbLen && info.ndpCount == 1u && info.datagramCount == 10u);
+        CHECK(info.crcUsed == crcMode);
+        CHECK(rx.frames.size() == srcFrames.size());
+        for (size_t i = 0u; i < srcFrames.size(); ++i) {
+            CHECK(rx.frames[i] == srcFrames[i]);
+        }
+    }
+
+    // Chained NDP16 decode test (NDP #1 before datagrams -> wNextNdpIndex -> NDP #2 after datagrams)
+    std::vector<uint8_t> chained(512u, 0u);
+    const uint16_t ndp1Off = 16u;
+    const uint16_t d1Off = 40u;
+    const uint16_t d2Off = 120u;
+    const uint16_t ndp2Off = 224u;
+    const uint16_t totalBlock = 240u;
+    std::memcpy(chained.data() + d1Off, srcFrames[0].data(), srcFrames[0].size());
+    std::memcpy(chained.data() + d2Off, srcFrames[1].data(), srcFrames[1].size());
+    writeLe32(chained.data() + 0u, TB376FC_NCM_NTH16_SIG);
+    writeLe16(chained.data() + 4u, 12u);
+    writeLe16(chained.data() + 6u, 77u);
+    writeLe16(chained.data() + 8u, totalBlock);
+    writeLe16(chained.data() + 10u, ndp1Off);
+
+    writeLe32(chained.data() + ndp1Off + 0u, TB376FC_NCM_NDP16_NOCRC_SIG);
+    writeLe16(chained.data() + ndp1Off + 4u, 16u);
+    writeLe16(chained.data() + ndp1Off + 6u, ndp2Off);
+    writeLe16(chained.data() + ndp1Off + 8u, d1Off);
+    writeLe16(chained.data() + ndp1Off + 10u, static_cast<uint16_t>(srcFrames[0].size()));
+    writeLe16(chained.data() + ndp1Off + 12u, 0u);
+    writeLe16(chained.data() + ndp1Off + 14u, 0u);
+
+    writeLe32(chained.data() + ndp2Off + 0u, TB376FC_NCM_NDP16_NOCRC_SIG);
+    writeLe16(chained.data() + ndp2Off + 4u, 16u);
+    writeLe16(chained.data() + ndp2Off + 6u, 0u);
+    writeLe16(chained.data() + ndp2Off + 8u, d2Off);
+    writeLe16(chained.data() + ndp2Off + 10u, static_cast<uint16_t>(srcFrames[1].size()));
+    writeLe16(chained.data() + ndp2Off + 12u, 0u);
+    writeLe16(chained.data() + ndp2Off + 14u, 0u);
+
+    CollectedFrames rxChain;
+    Tb376fcNcmUnpackInfo cinfo = {};
+    CHECK(tb376fcUsbNcmUnpackNtb16(chained.data(), totalBlock, TB376FC_ETH_DEFAULT_MAX_FRAME_LEN,
+                                   CollectedFrames::cb, &rxChain, &cinfo) == TB376FC_USBNCM_OK);
+    CHECK(cinfo.ndpCount == 2u && cinfo.datagramCount == 2u && rxChain.frames.size() == 2u);
+    CHECK(rxChain.frames[0] == srcFrames[0] && rxChain.frames[1] == srcFrames[1]);
+    return true;
+}
+
+// ============================================================================
+// Test 8: Adversarial / Malformed NTB16 Rejection & Atomic CRC Verification
+// ============================================================================
+static bool testMalformedNtb16Rejection() {
+    uint8_t devMac[6], hostMac[6];
+    tb376fcUsbNcmDefaultMacs(devMac, hostMac);
+    uint8_t eth1[64] = {}, eth2[64] = {};
+    uint32_t e1Len = 0u, e2Len = 0u;
+    const uint8_t p1[20] = { 1, 2, 3 };
+    const uint8_t p2[20] = { 4, 5, 6 };
+    CHECK(tb376fcUsbNcmEthBuildFrame(devMac, hostMac, TB376FC_ETH_TYPE_IPV4, p1, 20u, true, eth1, 64u, &e1Len) == TB376FC_USBNCM_OK);
+    CHECK(tb376fcUsbNcmEthBuildFrame(devMac, hostMac, TB376FC_ETH_TYPE_IPV4, p2, 20u, true, eth2, 64u, &e2Len) == TB376FC_USBNCM_OK);
+
+    Tb376fcNcmNtbParams params;
+    tb376fcUsbNcmDefaultParams(&params, 4096u);
+    std::vector<uint8_t> goodNtb(4096u, 0u);
+    Tb376fcNcmTxBuilder tx;
+    CHECK(tb376fcUsbNcmTxBegin(&tx, goodNtb.data(), 4096u, &params, 4096u, 1514u, 1u, true) == TB376FC_USBNCM_OK);
+    CHECK(tb376fcUsbNcmTxAddDatagram(&tx, eth1, e1Len) == TB376FC_USBNCM_OK);
+    CHECK(tb376fcUsbNcmTxAddDatagram(&tx, eth2, e2Len) == TB376FC_USBNCM_OK);
+    uint32_t goodLen = 0u;
+    CHECK(tb376fcUsbNcmTxFinalize(&tx, 512u, &goodLen, nullptr) == TB376FC_USBNCM_OK);
+    const uint16_t ndpOff = readLe16(goodNtb.data() + 10u);
+
+    auto expectFail = [&](const std::vector<uint8_t> &buf, uint32_t rxLen, int expectedRc) -> bool {
+        CollectedFrames rx;
+        const int rc = tb376fcUsbNcmUnpackNtb16(buf.data(), rxLen, 1514u, CollectedFrames::cb, &rx, nullptr);
+        return rc == expectedRc && rx.frames.empty();
+    };
+
+    // 1. Truncated buffer
+    CHECK(expectFail(goodNtb, 20u, TB376FC_USBNCM_ERR_MALFORMED));
+    // 2. Bad NTH16 signature
+    { auto b = goodNtb; b[0] ^= 1u; CHECK(expectFail(b, goodLen, TB376FC_USBNCM_ERR_MALFORMED)); }
+    // 3. Wrong wHeaderLength
+    { auto b = goodNtb; writeLe16(b.data() + 4u, 16u); CHECK(expectFail(b, goodLen, TB376FC_USBNCM_ERR_MALFORMED)); }
+    // 4. wBlockLength > rxBytes
+    { auto b = goodNtb; writeLe16(b.data() + 8u, static_cast<uint16_t>(goodLen + 4u)); CHECK(expectFail(b, goodLen, TB376FC_USBNCM_ERR_MALFORMED)); }
+    // 5. Misaligned / overlapping wNdpIndex
+    { auto b = goodNtb; writeLe16(b.data() + 10u, 8u); CHECK(expectFail(b, goodLen, TB376FC_USBNCM_ERR_MALFORMED)); }
+    { auto b = goodNtb; writeLe16(b.data() + 10u, static_cast<uint16_t>(ndpOff + 2u)); CHECK(expectFail(b, goodLen, TB376FC_USBNCM_ERR_MALFORMED)); }
+    // 6. Bad NDP16 signature
+    { auto b = goodNtb; b[ndpOff + 3u] = '9'; CHECK(expectFail(b, goodLen, TB376FC_USBNCM_ERR_MALFORMED)); }
+    // 7. Self-looping wNextNdpIndex (infinite loop DoS defense!)
+    { auto b = goodNtb; writeLe16(b.data() + ndpOff + 6u, ndpOff); CHECK(expectFail(b, goodLen, TB376FC_USBNCM_ERR_MALFORMED)); }
+    // 8. Missing null terminator
+    { auto b = goodNtb; writeLe16(b.data() + ndpOff + 16u, 12u); writeLe16(b.data() + ndpOff + 18u, 64u); CHECK(expectFail(b, goodLen, TB376FC_USBNCM_ERR_MALFORMED)); }
+    // 9. Half-null entry (idx=0, len=60)
+    { auto b = goodNtb; writeLe16(b.data() + ndpOff + 8u, 0u); CHECK(expectFail(b, goodLen, TB376FC_USBNCM_ERR_MALFORMED)); }
+    // 10. Datagram overlapping NTH16 (idx=4) or overlapping NDP16 table
+    { auto b = goodNtb; writeLe16(b.data() + ndpOff + 8u, 4u); CHECK(expectFail(b, goodLen, TB376FC_USBNCM_ERR_MALFORMED)); }
+    { auto b = goodNtb; writeLe16(b.data() + ndpOff + 8u, static_cast<uint16_t>(ndpOff - 4u)); CHECK(expectFail(b, goodLen, TB376FC_USBNCM_ERR_MALFORMED)); }
+    // 11. uint16 overflow in datagram offset + length
+    { auto b = goodNtb; writeLe16(b.data() + ndpOff + 8u, 0xfff0u); writeLe16(b.data() + ndpOff + 10u, 64u); CHECK(expectFail(b, goodLen, TB376FC_USBNCM_ERR_MALFORMED)); }
+    // 12. Runt Ethernet frame (< 14 bytes after stripping 4-byte CRC)
+    { auto b = goodNtb; writeLe16(b.data() + ndpOff + 10u, 12u); CHECK(expectFail(b, goodLen, TB376FC_USBNCM_ERR_MALFORMED)); }
+    // 13. Bad NCM1 CRC-32 on 2nd datagram must reject atomically and deliver ZERO frames!
+    {
+        auto b = goodNtb;
+        const uint16_t d2Off = readLe16(b.data() + ndpOff + 12u);
+        b[d2Off + 10u] ^= 0x55u;
+        CHECK(expectFail(b, goodLen, TB376FC_USBNCM_ERR_BAD_CRC));
+    }
+    return true;
+}
+
+// ============================================================================
+// Test 9: CDC-NCM Class Control Requests, Descriptors, Notifications & 24A446 ABI
+// ============================================================================
+static bool testNcmControlRequestsAndAbi() {
+    alignas(64) uint8_t txBuf[4096] = {};
+    alignas(64) uint8_t rxBuf[4096] = {};
+    Tb376fcUsbNcmEngine ncm;
+    CHECK(tb376fcUsbNcmInit(&ncm, txBuf, UINT64_C(0x8c3000000), sizeof(txBuf),
+                            rxBuf, UINT64_C(0x8c3002000), sizeof(rxBuf)) == TB376FC_USBNCM_OK);
+
+    uint8_t inBuf[64] = {};
+    uint32_t inLen = 0u;
+
+    // GET_NTB_PARAMETERS
+    Tb376fcUsbSetupPacket s = { 0xA1u, TB376FC_NCM_REQ_GET_NTB_PARAMETERS, 0u, 0u, 28u };
+    CHECK(tb376fcUsbNcmHandleControlRequest(&ncm, &s, nullptr, 0u, inBuf, sizeof(inBuf), &inLen) == TB376FC_USBNCM_OK);
+    CHECK(inLen == 28u && readLe16(inBuf) == 28u && readLe16(inBuf + 2u) == 0x0001u && readLe32(inBuf + 4u) == 4096u);
+
+    // GET/SET_NTB_FORMAT (NTB16 accepted, NTB32 rejected)
+    s = { 0x21u, TB376FC_NCM_REQ_SET_NTB_FORMAT, 0x0001u, 0u, 0u };
+    CHECK(tb376fcUsbNcmHandleControlRequest(&ncm, &s, nullptr, 0u, nullptr, 0u, nullptr) == TB376FC_USBNCM_ERR_UNSUPPORTED);
+    s.wValue = 0x0000u;
+    CHECK(tb376fcUsbNcmHandleControlRequest(&ncm, &s, nullptr, 0u, nullptr, 0u, nullptr) == TB376FC_USBNCM_OK);
+    s = { 0xA1u, TB376FC_NCM_REQ_GET_NTB_FORMAT, 0u, 0u, 2u };
+    CHECK(tb376fcUsbNcmHandleControlRequest(&ncm, &s, nullptr, 0u, inBuf, sizeof(inBuf), &inLen) == TB376FC_USBNCM_OK);
+    CHECK(inLen == 2u && readLe16(inBuf) == 0u);
+
+    // SET/GET_NTB_INPUT_SIZE
+    uint8_t szOut[4];
+    writeLe32(szOut, 2048u);
+    s = { 0x21u, TB376FC_NCM_REQ_SET_NTB_INPUT_SIZE, 0u, 0u, 4u };
+    CHECK(tb376fcUsbNcmHandleControlRequest(&ncm, &s, szOut, 4u, nullptr, 0u, nullptr) == TB376FC_USBNCM_OK);
+    CHECK(ncm.activeNtbInSize == 2048u);
+    writeLe32(szOut, 1024u);  // below 2048 minimum rejected
+    CHECK(tb376fcUsbNcmHandleControlRequest(&ncm, &s, szOut, 4u, nullptr, 0u, nullptr) == TB376FC_USBNCM_ERR_ARG);
+    writeLe32(szOut, 8192u);  // above buffer max rejected
+    CHECK(tb376fcUsbNcmHandleControlRequest(&ncm, &s, szOut, 4u, nullptr, 0u, nullptr) == TB376FC_USBNCM_ERR_ARG);
+
+    // SET/GET_CRC_MODE
+    s = { 0x21u, TB376FC_NCM_REQ_SET_CRC_MODE, 1u, 0u, 0u };
+    CHECK(tb376fcUsbNcmHandleControlRequest(&ncm, &s, nullptr, 0u, nullptr, 0u, nullptr) == TB376FC_USBNCM_OK);
+    CHECK(ncm.crcEnabled);
+    s = { 0xA1u, TB376FC_NCM_REQ_GET_CRC_MODE, 0u, 0u, 2u };
+    CHECK(tb376fcUsbNcmHandleControlRequest(&ncm, &s, nullptr, 0u, inBuf, sizeof(inBuf), &inLen) == TB376FC_USBNCM_OK);
+    CHECK(inLen == 2u && readLe16(inBuf) == 1u);
+
+    // SET/GET_NET_ADDRESS (reject multicast & zero MAC; accept valid locally-administered MAC)
+    const uint8_t mcastMac[6] = { 0x01, 0x00, 0x5e, 0x00, 0x00, 0x01 };
+    const uint8_t validMac[6] = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x55 };
+    s = { 0x21u, TB376FC_NCM_REQ_SET_NET_ADDRESS, 0u, 0u, 6u };
+    CHECK(tb376fcUsbNcmHandleControlRequest(&ncm, &s, mcastMac, 6u, nullptr, 0u, nullptr) == TB376FC_USBNCM_ERR_ARG);
+    CHECK(tb376fcUsbNcmHandleControlRequest(&ncm, &s, validMac, 6u, nullptr, 0u, nullptr) == TB376FC_USBNCM_OK);
+    s = { 0xA1u, TB376FC_NCM_REQ_GET_NET_ADDRESS, 0u, 0u, 6u };
+    CHECK(tb376fcUsbNcmHandleControlRequest(&ncm, &s, nullptr, 0u, inBuf, sizeof(inBuf), &inLen) == TB376FC_USBNCM_OK);
+    CHECK(inLen == 6u && std::memcmp(inBuf, validMac, 6u) == 0);
+
+    // SET_MAX_DATAGRAM_SIZE & SET_ETHERNET_PACKET_FILTER
+    uint8_t mds[2];
+    writeLe16(mds, 1518u);
+    s = { 0x21u, TB376FC_NCM_REQ_SET_MAX_DATAGRAM_SIZE, 0u, 0u, 2u };
+    CHECK(tb376fcUsbNcmHandleControlRequest(&ncm, &s, mds, 2u, nullptr, 0u, nullptr) == TB376FC_USBNCM_OK);
+    CHECK(ncm.activeMaxDatagramSize == 1518u);
+    s = { 0x21u, TB376FC_NCM_REQ_SET_ETH_PKT_FILTER, TB376FC_NCM_PKT_FILTER_PROMISCUOUS, 0u, 0u };
+    CHECK(tb376fcUsbNcmHandleControlRequest(&ncm, &s, nullptr, 0u, nullptr, 0u, nullptr) == TB376FC_USBNCM_OK);
+    CHECK(ncm.packetFilter == TB376FC_NCM_PKT_FILTER_PROMISCUOUS);
+
+    // CDC-NCM Config Descriptor (HS + SS) & Notifications
+    uint8_t desc[128] = {};
+    const uint32_t hsLen = tb376fcUsbNcmBuildConfigDescriptor(512u, false, 6u, desc, sizeof(desc));
+    CHECK(hsLen > 60u && desc[0] == 9u && desc[1] == TB376FC_USB_DT_CONFIG && readLe16(desc + 2u) == hsLen);
+    const uint32_t ssLen = tb376fcUsbNcmBuildConfigDescriptor(1024u, true, 6u, desc, sizeof(desc));
+    CHECK(ssLen == hsLen + 12u && readLe16(desc + 2u) == ssLen);
+
+    uint8_t notif[16] = {};
+    uint32_t nLen = 0u;
+    CHECK(tb376fcUsbNcmBuildLinkNotification(0u, true, notif, sizeof(notif), &nLen) == TB376FC_USBNCM_OK);
+    CHECK(nLen == 8u && notif[1] == TB376FC_NCM_NOTIFY_NETWORK_CONNECTION && readLe16(notif + 2u) == 1u);
+    CHECK(tb376fcUsbNcmBuildSpeedNotification(0u, 480000000u, 480000000u, notif, sizeof(notif), &nLen) == TB376FC_USBNCM_OK);
+    CHECK(nLen == 16u && notif[1] == TB376FC_NCM_NOTIFY_SPEED_CHANGE && readLe32(notif + 8u) == 480000000u);
+
+    // 24A446 ABI Metadata sanity
+    Tb376fcUsbNcm24A446Abi abi;
+    tb376fcUsbNcmGet24A446Abi(&abi);
+    CHECK(abi.collectionSlide == UINT64_C(0x1f000000000));
+    CHECK(abi.ioUsbDevCtrlInstanceSize == 0x448u && abi.ioUsbDevCtrlTotalSlots == 242u && abi.ioUsbDevCtrlPureSlots == 18u);
+    CHECK(abi.appleNcm11CtrlTotalSlots == 180u && abi.appleNcm11DataTotalSlots == 255u);
+    CHECK(std::strcmp(abi.configTypeNcmBringup, "ncmBringup") == 0);
+    CHECK(std::strcmp(abi.funcNcmControl, "AppleUSBNCMControl") == 0);
+    CHECK(std::strcmp(abi.funcNcmData, "AppleUSBNCMData") == 0);
+    return true;
+}
+
+// ============================================================================
+// Test 10: Simultaneous USB-NCM (EP 0x01/0x81) + DebugLog (EP 0x02/0x82) + SMMU Fault Quiesce
+// ============================================================================
+static bool testCoexistenceAndSmmuFaultQuiesce() {
+    ActiveDwc3Fixture f;
+    CHECK(f.bringUpConfigured());
+    f.engine.ncmDataAlt = 1u;  // Host SET_INTERFACE(IF3, alt=1) activates CDC-NCM data plane
+
+    alignas(64) uint8_t ncmTx[4096] = {};
+    alignas(64) uint8_t ncmRx[4096] = {};
+    alignas(64) uint8_t dbgTx[512] = {};
+    alignas(64) uint8_t dbgRx[512] = {};
+    uint8_t dbgRing[1024] = {};
+
+    const uint64_t kNcmTxPa = UINT64_C(0x8c4000000);
+    const uint64_t kNcmRxPa = UINT64_C(0x8c4002000);
+    const uint64_t kDbgTxPa = UINT64_C(0x8c4004000);
+    const uint64_t kDbgRxPa = UINT64_C(0x8c4005000);
+    f.hw.addDma(kNcmTxPa, ncmTx, sizeof(ncmTx));
+    f.hw.addDma(kNcmRxPa, ncmRx, sizeof(ncmRx));
+    f.hw.addDma(kDbgTxPa, dbgTx, sizeof(dbgTx));
+    f.hw.addDma(kDbgRxPa, dbgRx, sizeof(dbgRx));
+
+    Tb376fcUsbBulkRouter router;
+    tb376fcUsbBulkRouterInit(&router);
+
+    Tb376fcUsbNcmEngine ncm;
+    CHECK(tb376fcUsbNcmInit(&ncm, ncmTx, kNcmTxPa, sizeof(ncmTx), ncmRx, kNcmRxPa, sizeof(ncmRx)) == TB376FC_USBNCM_OK);
+    CollectedFrames rxDelivered;
+    tb376fcUsbNcmSetRxCallback(&ncm, CollectedFrames::cb, &rxDelivered);
+    CHECK(tb376fcUsbNcmAttachEngine(&ncm, &f.engine, &router) == TB376FC_USBNCM_OK);
+
+    Tb376fcUsbDbgSession dbg;
+    CHECK(tb376fcUsbDbgInit(&dbg, dbgRing, sizeof(dbgRing), dbgTx, kDbgTxPa, sizeof(dbgTx),
+                            dbgRx, kDbgRxPa, sizeof(dbgRx)) == TB376FC_USBDBG_OK);
+    CHECK(tb376fcUsbDbgAttachEngine(&dbg, &f.engine, &router) == TB376FC_USBDBG_OK);
+
+    // Queue 2 Ethernet frames on NCM + 1 log line on DebugLog simultaneously
+    uint8_t devMac[6], hostMac[6];
+    tb376fcUsbNcmDefaultMacs(devMac, hostMac);
+    uint8_t ethA[64], ethB[64];
+    uint32_t ethALen = 0u, ethBLen = 0u;
+    const uint8_t payloadA[12] = { 'A', 'R', 'P', '1' };
+    const uint8_t payloadB[12] = { 'I', 'P', 'V', '4' };
+    CHECK(tb376fcUsbNcmEthBuildFrame(hostMac, devMac, TB376FC_ETH_TYPE_ARP, payloadA, 12u, true, ethA, 64u, &ethALen) == TB376FC_USBNCM_OK);
+    CHECK(tb376fcUsbNcmEthBuildFrame(hostMac, devMac, TB376FC_ETH_TYPE_IPV4, payloadB, 12u, true, ethB, 64u, &ethBLen) == TB376FC_USBNCM_OK);
+    CHECK(tb376fcUsbNcmEnqueueTxFrame(&ncm, ethA, ethALen) == TB376FC_USBNCM_OK);
+    CHECK(tb376fcUsbNcmEnqueueTxFrame(&ncm, ethB, ethBLen) == TB376FC_USBNCM_OK);
+
+    const char *logMsg = "[coexist] ncm+dbg active\n";
+    CHECK(tb376fcUsbDbgWrite(&dbg, TB376FC_USBDBG_LVL_INFO, logMsg, static_cast<uint32_t>(std::strlen(logMsg))) == TB376FC_USBDBG_OK);
+
+    CHECK(tb376fcUsbNcmPoll(&ncm) == TB376FC_USBNCM_OK);
+    CHECK(tb376fcUsbDbgPoll(&dbg) == TB376FC_USBDBG_OK);
+    CHECK(ncm.txInFlight && ncm.rxArmed && dbg.txInFlight && dbg.rxArmed);
+
+    // Complete BOTH Bulk IN transfers (EP 0x81 NCM + EP 0x82 Debug) and verify independent decode!
+    std::vector<uint8_t> capturedNtb, capturedDbg;
+    CHECK(f.hw.completeBulkIn(TB376FC_USB_PHY_EP_MUX_IN, &capturedNtb));
+    CHECK(f.hw.completeBulkIn(TB376FC_USB_PHY_EP_DBG_IN, &capturedDbg));
+    uint32_t proc = 0u;
+    CHECK(tb376fcDwc3PollEvents(&f.engine, &proc) == TB376FC_USB_OK);
+    CHECK(ncm.txNtbsSent == 1ull && ncm.txFramesSent == 2ull && !ncm.txInFlight);
+    CHECK(dbg.txFramesSent == 1ull && !dbg.txInFlight);
+
+    CollectedFrames hostDecNtb;
+    CHECK(tb376fcUsbNcmUnpackNtb16(capturedNtb.data(), static_cast<uint32_t>(capturedNtb.size()),
+                                   1514u, CollectedFrames::cb, &hostDecNtb, nullptr) == TB376FC_USBNCM_OK);
+    CHECK(hostDecNtb.frames.size() == 2u);
+    CHECK(std::memcmp(hostDecNtb.frames[0].data(), ethA, ethALen) == 0);
+    CHECK(std::memcmp(hostDecNtb.frames[1].data(), ethB, ethBLen) == 0);
+
+    Tb376fcUsbDbgFrameHeader dbgHdr = {};
+    const uint8_t *dbgPay = nullptr;
+    CHECK(tb376fcUsbDbgDecodeFrame(capturedDbg.data(), static_cast<uint32_t>(capturedDbg.size()),
+                                   &dbgHdr, &dbgPay, nullptr) == TB376FC_USBDBG_OK);
+    CHECK(std::string(reinterpret_cast<const char *>(dbgPay), dbgHdr.payloadLen) == logMsg);
+
+    // Host sends an NTB16 containing 3 frames (directed, broadcast, foreign unicast) on EP 0x01 OUT:
+    // default filter must deliver directed + broadcast (2) and drop foreign unicast (1).
+    uint8_t rxNtbHost[1024] = {};
+    Tb376fcNcmNtbParams hp;
+    tb376fcUsbNcmDefaultParams(&hp, sizeof(rxNtbHost));
+    Tb376fcNcmTxBuilder htx;
+    CHECK(tb376fcUsbNcmTxBegin(&htx, rxNtbHost, sizeof(rxNtbHost), &hp, sizeof(rxNtbHost), 1514u, 9u, true) == TB376FC_USBNCM_OK);
+    const uint8_t bcast[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+    const uint8_t foreign[6] = { 0x02, 0xde, 0xad, 0xbe, 0xef, 0x01 };
+    uint8_t fDir[64], fBc[64], fFor[64];
+    uint32_t lDir = 0u, lBc = 0u, lFor = 0u;
+    CHECK(tb376fcUsbNcmEthBuildFrame(devMac, hostMac, TB376FC_ETH_TYPE_IPV4, payloadB, 12u, true, fDir, 64u, &lDir) == TB376FC_USBNCM_OK);
+    CHECK(tb376fcUsbNcmEthBuildFrame(bcast, hostMac, TB376FC_ETH_TYPE_ARP, payloadA, 12u, true, fBc, 64u, &lBc) == TB376FC_USBNCM_OK);
+    CHECK(tb376fcUsbNcmEthBuildFrame(foreign, hostMac, TB376FC_ETH_TYPE_IPV4, payloadB, 12u, true, fFor, 64u, &lFor) == TB376FC_USBNCM_OK);
+    CHECK(tb376fcUsbNcmTxAddDatagram(&htx, fDir, lDir) == TB376FC_USBNCM_OK);
+    CHECK(tb376fcUsbNcmTxAddDatagram(&htx, fBc, lBc) == TB376FC_USBNCM_OK);
+    CHECK(tb376fcUsbNcmTxAddDatagram(&htx, fFor, lFor) == TB376FC_USBNCM_OK);
+    uint32_t hNtbLen = 0u;
+    CHECK(tb376fcUsbNcmTxFinalize(&htx, 512u, &hNtbLen, nullptr) == TB376FC_USBNCM_OK);
+    CHECK(f.hw.completeBulkOut(TB376FC_USB_PHY_EP_MUX_OUT, rxNtbHost, hNtbLen));
+    CHECK(tb376fcDwc3PollEvents(&f.engine, &proc) == TB376FC_USB_OK);
+    CHECK(ncm.rxNtbsReceived == 1ull && ncm.rxFramesDelivered == 2ull && ncm.rxFramesFiltered == 1ull);
+    CHECK(rxDelivered.frames.size() == 2u);
+
+    // Inject runtime APPS_SMMU fault (CB_FSR = 0x402): DWC3 quiesces & BOTH layers fail closed!
+    f.hw.regs[f.hw.smmuCbBase(MockSm8735UsbHw::kUsbBank) + TB376FC_USB_SMMU_CB_FSR_OFF] = 0x402u;
+    CHECK(tb376fcDwc3PollEvents(&f.engine, &proc) == TB376FC_USB_ERR_SMMU_FAULT);
+    CHECK(f.engine.faulted && !f.engine.running);
+    CHECK(tb376fcUsbNcmPoll(&ncm) == TB376FC_USBNCM_ERR_SMMU_FAULT && ncm.faulted);
+    CHECK(tb376fcUsbDbgPoll(&dbg) == TB376FC_USBDBG_ERR_SMMU_FAULT && dbg.faulted);
+    return true;
+}
+
+}  // namespace
+
+int main() {
+    struct TestCase {
+        const char *name;
+        bool (*fn)();
+    };
+    const TestCase cases[] = {
+        { "dma_bounds_and_forbidden_exclusions", testDmaBoundsAndExclusions },
+        { "fail_closed_and_ro_probe", testFailClosedAndRoProbe },
+        { "lock_free_ring_wraparound", testLockFreeRingWraparound },
+        { "debuglog_framed_packetizer", testDebugLogPacketizer },
+        { "live_debuglog_over_dwc3", testLiveDebugLogOverDwc3 },
+        { "ethernet_frames_and_filter", testEthernetFramesAndFilter },
+        { "ntb16_multi_datagram_roundtrip", testNtb16MultiDatagramRoundtrip },
+        { "malformed_ntb16_rejection", testMalformedNtb16Rejection },
+        { "ncm_control_requests_and_24A446_abi", testNcmControlRequestsAndAbi },
+        { "coexistence_and_smmu_fault_quiesce", testCoexistenceAndSmmuFaultQuiesce },
+    };
+
+    int passed = 0;
+    const int total = static_cast<int>(sizeof(cases) / sizeof(cases[0]));
+    for (int i = 0; i < total; ++i) {
+        if (cases[i].fn()) {
+            std::printf("PASS [%d/%d] %s\n", i + 1, total, cases[i].name);
+            ++passed;
+        } else {
+            std::printf("FAIL [%d/%d] %s\n", i + 1, total, cases[i].name);
+        }
+    }
+    std::printf("SUMMARY: %d/%d tests passed (%d failures)\n", passed, total, gFailures);
+    return (passed == total && gFailures == 0) ? 0 : 1;
+}
