@@ -56,16 +56,16 @@
 +   static const uint64_t limit = darwin_env_mb_to_bytes("TU_DARWIN_BO_CACHE_MAX_MB");
 +   return limit;
 +}
- 
+
  extern "C" __attribute__((visibility("default"))) void tu_darwin_bo_cache_stats(uint64_t out[8]);
  extern "C" __attribute__((visibility("default"))) void
  tu_darwin_bo_cache_stats(uint64_t out[8])
  {
-+   memset(out, 0, 8 * sizeof(uint64_t));
-+   pthread_mutex_lock(&darwin_stats_lock);
-    struct darwin_retire_state *retire = darwin_stats_state;
--   memset(out, 0, 8 * sizeof(uint64_t));
+-   struct darwin_retire_state *retire = darwin_stats_state;
+    memset(out, 0, 8 * sizeof(uint64_t));
 -   if (!retire)
++   pthread_mutex_lock(&darwin_stats_lock);
++   struct darwin_retire_state *retire = darwin_stats_state;
 +   if (!retire) {
 +      pthread_mutex_unlock(&darwin_stats_lock);
        return;
@@ -79,12 +79,42 @@
     pthread_mutex_unlock(&retire->lock);
 +   pthread_mutex_unlock(&darwin_stats_lock);
  }
- 
+
  /* The priority the driver was last given for this process (NativeAdrenoMethodSetPriority). */
-@@ -803,6 +836,38 @@
+@@ -714,6 +747,18 @@
+  * within a second of entering it, as freedreno's own BO cache keeps a freed BO (freedreno_bo_cache.c, fd_bo_cache_cleanup: "keep things
+  * in cache for at least 1 second", at most once a second). Without the second rule the cache held every BO the render server ever freed
+  * once the kernel stopped refusing allocations (untagged-7c2c611f: backboardd held 3099 MiB, the system's memory ran out). */
++static bool
++darwin_kmd_memory_pressure_active(void)
++{
++   if (!dw.conn)
++      return false;
++   NativeAdrenoAbiParams q = {};
++   if (dw_call(NativeAdrenoMethodQuery, NULL, 0, &q, sizeof(q)) != KERN_SUCCESS)
++      return false;
++   return q.abi_version == NativeAdrenoAbiVersion &&
++          (q.flags & NativeAdrenoParamsMemoryPressure) != 0;
++}
++
+ static void
+ darwin_cache_trim(struct tu_device *dev, struct darwin_retire_state *retire)
+ {
+@@ -727,6 +772,10 @@
+    if (now == retire->cache_cleaned_s)
+       return;
+    retire->cache_cleaned_s = now;
++   if (retire->cache_count > 0 && darwin_kmd_memory_pressure_active()) {
++      darwin_cache_flush(dev, retire);
++      return;
++   }
+    for (unsigned i = retire->cache_count; i-- > 0;)
+       if (now - retire->cache[i].freed_s > 1)
+          darwin_cache_evict(dev, retire, i);
+@@ -803,6 +852,38 @@
     return VK_SUCCESS;
  }
- 
+
 +extern "C" __attribute__((visibility("default"))) uint64_t tu_darwin_bo_cache_trim(uint64_t max_age_s);
 +extern "C" __attribute__((visibility("default"))) uint64_t
 +tu_darwin_bo_cache_trim(uint64_t max_age_s)
@@ -120,7 +150,7 @@
  static VkResult
  darwin_collect_retired(struct tu_device *dev, bool opportunistic)
  {
-@@ -855,7 +920,9 @@
+@@ -855,7 +936,9 @@
     /* TU_DARWIN_BO_CACHE=0 turns the cache off (the host checks of the release paths need every free to reach the kernel). */
     static const bool cache_enabled = debug_get_bool_option("TU_DARWIN_BO_CACHE", true);
     /* A lazy BO lies at its sparse VMA's range (darwin_sparse_vma_init) and goes back with that range, never to the cache. */
@@ -130,9 +160,9 @@
 +                          (!max_bo_bytes || size <= max_bo_bytes);
     const bool read_only = !!(flags & TU_BO_ALLOC_GPU_READ_ONLY);
     uint64_t alloc_size = cacheable ? darwin_size_class(size) : size;
- 
-@@ -1150,6 +1217,14 @@
- 
+
+@@ -1150,6 +1233,14 @@
+
     struct darwin_retire_state *retire = (struct darwin_retire_state *)dev->darwin_retire;
     pthread_mutex_lock(&retire->lock);
 +   /* The BO structs live in a sparse array indexed by the handle: the entry is zeroed (marked free) here, before anything can hand the
@@ -146,7 +176,7 @@
     darwin_reap_locked(dev, retire);
     if (retire->count == retire->capacity && retire->failure == VK_SUCCESS) {
        /* The ring grows, its records in order from the head. */
-@@ -1169,8 +1244,8 @@
+@@ -1169,8 +1260,8 @@
        uint32_t fence = dw.last_fence;
        pthread_mutex_unlock(&dw.lock);
        unsigned slot = (retire->head + retire->count) % retire->capacity;
@@ -157,17 +187,17 @@
        ++retire->count;
        ++retire->enqueued;
        darwin_reap_locked(dev, retire);
-@@ -1180,9 +1255,6 @@
-       retire->failure = vk_device_set_lost(&dev->vk, "deferred BO queue cannot grow; retaining native allocation");
+@@ -1181,9 +1272,6 @@
     }
     pthread_mutex_unlock(&retire->lock);
--
+
 -   /* The BO structs live in a sparse array: zero the entry to mark it free. */
 -   memset(bo, 0, sizeof(*bo));
- 
+-
     u_rwlock_rdunlock(&dev->dma_bo_lock);
  }
-@@ -1637,8 +1709,11 @@
+
+@@ -1637,8 +1725,11 @@
        dw_close_connection();
        return vk_error(dev, VK_ERROR_INITIALIZATION_FAILED);
     }
@@ -179,7 +209,7 @@
     darwin_watch_memory_pressure();
     retire->pressure_seen = p_atomic_read(&darwin_memory_pressure);
     return VK_SUCCESS;
-@@ -1651,15 +1726,18 @@
+@@ -1651,6 +1742,10 @@
     dw_close_connection();
     struct darwin_retire_state *retire = (struct darwin_retire_state *)dev->darwin_retire;
     if (retire) {
@@ -190,8 +220,7 @@
        /* Some CreateDevice failure paths already destroyed the VMA heap/mutex.
         * Never return ranges here: they are either gone or about to be destroyed. */
        if (debug_get_bool_option("TU_DARWIN_RETIRE_TRACE", false))
-          mesa_logi("darwin BO retirement: enqueued=%llu reaped=%llu pending-at-close=%u pressure=%llu",
-                    (unsigned long long)retire->enqueued, (unsigned long long)retire->reaped,
+@@ -1659,7 +1754,6 @@
                     retire->count, (unsigned long long)retire->pressure_waits);
        if (retire->cache_stats.lookups)
           darwin_cache_log(retire);

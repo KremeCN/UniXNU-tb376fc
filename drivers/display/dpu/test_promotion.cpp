@@ -1125,6 +1125,64 @@ void test_dp_disp0_swap_transform_parity() {
     ++gPassed;
 }
 
+static void test_hw_scanline_2stage_latch_timer() {
+    // 1. Uncalibrated or invalid inputs ALWAYS fail closed to 100 us fine polling.
+    CHECK(tb376fcDispComputeLatchNextDelayUs(500U, 2400U, 2440U, 8333U, false) == 100U);
+    CHECK(tb376fcDispComputeLatchNextDelayUs(500U, 2400U, 0U, 8333U, true) == 100U);
+    CHECK(tb376fcDispComputeLatchNextDelayUs(2440U, 2400U, 2440U, 8333U, true) == 100U);
+    CHECK(tb376fcDispComputeLatchNextDelayUs(500U, 2440U, 2440U, 8333U, true) == 100U);
+    CHECK(tb376fcDispComputeLatchNextDelayUs(500U, 2400U, 2440U, 1000U, true) == 100U);
+    CHECK(tb376fcDispComputeLatchNextDelayUs(500U, 2400U, 2440U, 1100U, true) == 100U);
+
+    // 2. 120 Hz (vtotal=2440, periodUs=8333, latchLine=2400):
+    //    - Mid-frame (curLine=500): remLines=1900, remUs=6488 -> 5888 us coarse sleep.
+    CHECK(tb376fcDispComputeLatchNextDelayUs(500U, 2400U, 2440U, 8333U, true) == 5888U);
+    //    - Approaching latchLine (remUs <= 800 us): fine poll 100 us.
+    CHECK(tb376fcDispComputeLatchNextDelayUs(2200U, 2400U, 2440U, 8333U, true) == 100U);
+    CHECK(tb376fcDispComputeLatchNextDelayUs(2400U, 2400U, 2440U, 8333U, true) == 100U);
+    //    - Just past latchLine (within 300 us post-edge jitter window): fine poll 100 us!
+    CHECK(tb376fcDispComputeLatchNextDelayUs(2405U, 2400U, 2440U, 8333U, true) == 100U);
+    CHECK(tb376fcDispComputeLatchNextDelayUs(2430U, 2400U, 2440U, 8333U, true) == 100U);
+    CHECK(tb376fcDispComputeLatchNextDelayUs(20U, 2400U, 2440U, 8333U, true) == 100U);
+    //    - Well past latchLine across wraparound (curLine=100, ~478 us past edge):
+    //      remLines=2300, remUs=7854 -> 7254 us coarse sleep (<= 8333 - 800 = 7533).
+    const uint32_t wrap120 = tb376fcDispComputeLatchNextDelayUs(100U, 2400U, 2440U, 8333U, true);
+    CHECK(wrap120 == 7254U);
+    CHECK(wrap120 <= (8333U - TB376FC_DISP_LATCH_GUARD_MARGIN_US));
+
+    // 3. 60 Hz (vtotal=4880, periodUs=16667, latchLine=4800):
+    const uint32_t mid60 = tb376fcDispComputeLatchNextDelayUs(1000U, 4800U, 4880U, 16667U, true);
+    CHECK(mid60 == 12378U);
+    CHECK(mid60 <= (16667U - TB376FC_DISP_LATCH_GUARD_MARGIN_US));
+    //    - Near 60 Hz approach (curLine=4600, remLines=200, remUs=683 <= 800): fine poll 100 us.
+    CHECK(tb376fcDispComputeLatchNextDelayUs(4600U, 4800U, 4880U, 16667U, true) == 100U);
+    //    - Just past 60 Hz edge (curLine=4820, ~68 us past edge): fine poll 100 us.
+    CHECK(tb376fcDispComputeLatchNextDelayUs(4820U, 4800U, 4880U, 16667U, true) == 100U);
+    //    - Wraparound well past 60 Hz edge (curLine=200, remLines=4600, remUs=15710): 15110 us.
+    const uint32_t wrap60 = tb376fcDispComputeLatchNextDelayUs(200U, 4800U, 4880U, 16667U, true);
+    CHECK(wrap60 == 15110U);
+    CHECK(wrap60 <= (16667U - TB376FC_DISP_LATCH_GUARD_MARGIN_US));
+
+    // 4. Exhaustive sweep across every scanline at 120 Hz & 60 Hz: verify strict bounds
+    //    and confirm >= 85% of scanlines select a coarse sleep (> 100 us) that lands
+    //    at least 600 us before latchLine without ever overshooting vblank!
+    uint32_t coarse120 = 0U;
+    for (uint32_t ln = 0U; ln < 2440U; ++ln) {
+        const uint32_t d = tb376fcDispComputeLatchNextDelayUs(ln, 2400U, 2440U, 8333U, true);
+        CHECK(d >= 100U && d <= (8333U - TB376FC_DISP_LATCH_GUARD_MARGIN_US));
+        if (d > 100U) {
+            const uint32_t remLines = (2400U >= ln) ? (2400U - ln) : (2440U - (ln - 2400U));
+            const uint32_t remUs = static_cast<uint32_t>((static_cast<uint64_t>(remLines) * 8333ULL) / 2440ULL);
+            CHECK(d + TB376FC_DISP_LATCH_LEAD_US <= remUs);
+            ++coarse120;
+        }
+    }
+    // 1100 us out of 8333 us is fine-poll (~13.2%), leaving ~86.8% coarse!
+    CHECK(coarse120 >= 2080U && coarse120 <= 2160U);
+
+    ++gPassed;
+}
+
 } // namespace
 
 int main() {
@@ -1144,6 +1202,7 @@ int main() {
     test_promo_sleep_01_bl_dim_filter();
     test_dp_ext_mirror_60hz_clamp();
     test_dp_disp0_swap_transform_parity();
-    std::printf("PASS [test_promotion]: %d/16 Adaptive ProMotion + VBlank Guard host tests PASSED!\n", gPassed);
+    test_hw_scanline_2stage_latch_timer();
+    std::printf("PASS [test_promotion]: %d/17 Adaptive ProMotion + VBlank Guard + 2-Stage Latch host tests PASSED!\n", gPassed);
     return 0;
 }

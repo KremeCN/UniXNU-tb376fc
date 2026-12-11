@@ -84,7 +84,7 @@ Apply in `patches/turnip/series` order (`patch -p1 --fuzz=0`) on top of Mesa A8x
 
 | Patch | Description |
 |---|---|
-| `patches/turnip/0001-upstream-darwin-sync-and-opt-b1-reset.patch` | Upstream Darwin sync, `tu_darwin_bo_cache_trim` export, and post-present BO cache hygiene |
+| `patches/turnip/0001-upstream-darwin-sync-and-opt-b1-reset.patch` | Upstream Darwin sync, `tu_darwin_bo_cache_trim` export, rate-limited `NativeAdrenoParamsMemoryPressure` BO-cache drain, and post-present BO cache hygiene |
 | `patches/turnip/0002-a825-hardware-and-smmu-hardening.patch` | Adreno 825 (`Gen8.6.0`) hardware parameters and SMMU alignment/mapping hardening |
 | `patches/turnip/0003-a825-nv12-and-hic-rt-ubwc-rescue.patch` | NV12 camera plane handling and HIC-RT UBWC usage filter on Adreno 825 |
 | `patches/turnip/0004-gmem-nobin-and-scissor-tile-culling.patch` | GMEM-NoBin fallback and scissor-tile culling geometry |

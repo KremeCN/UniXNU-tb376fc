@@ -13,6 +13,7 @@
 //  10. Remapped host-import alias VA routing (0x7102 O(1) boHit) & post-GPU seed refresh
 //  11. Single-sample MSAA resolveTexture RenderTarget usage guard
 //  12. Host buffer copy_readable KERN_DENIED (53) Seatbelt fallback
+//  13. Turnip rate-limited KMD NativeAdrenoParamsMemoryPressure (4) BO-cache drain
 
 #include <algorithm>
 #include <atomic>
@@ -913,6 +914,117 @@ static void test_host_copy_kern_denied_fallback() {
     }, fallback));
 }
 
+// -----------------------------------------------------------------------------
+// 13. Turnip rate-limited KMD NativeAdrenoParamsMemoryPressure (4) BO-cache drain
+//     (matches patches/turnip/0001-upstream-darwin-sync-and-opt-b1-reset.patch)
+// -----------------------------------------------------------------------------
+static void test_turnip_kmd_memory_pressure_trim() {
+    constexpr uint32_t kAbiVersion = 1u;
+    constexpr uint32_t kParamsMemoryPressure = 4u;
+
+    struct CachedBo {
+        uint64_t bytes;
+        uint64_t freedS;
+    };
+    struct RetireState {
+        uint32_t osPressureSeen = 0;
+        uint64_t cacheCleanedS = 0;
+        uint64_t flushes = 0;
+        uint64_t evictions = 0;
+        std::vector<CachedBo> cache;
+    };
+    struct KmdQueryReply {
+        int kr;
+        uint32_t abiVersion;
+        uint32_t flags;
+    };
+
+    uint32_t osPressure = 0;
+    uint32_t queryCalls = 0;
+    bool hasConn = true;
+    KmdQueryReply nextReply{0, kAbiVersion, 0u};
+
+    auto kmdPressureActive = [&]() -> bool {
+        if (!hasConn) return false;
+        ++queryCalls;
+        return nextReply.kr == 0 &&
+               nextReply.abiVersion == kAbiVersion &&
+               (nextReply.flags & kParamsMemoryPressure) != 0u;
+    };
+
+    auto cacheFlush = [&](RetireState &r) {
+        if (!r.cache.empty()) {
+            r.evictions += r.cache.size();
+            r.cache.clear();
+            ++r.flushes;
+        }
+    };
+
+    auto cacheTrim = [&](RetireState &r, uint64_t nowS) {
+        if (osPressure != r.osPressureSeen) {
+            r.osPressureSeen = osPressure;
+            cacheFlush(r);
+            return;
+        }
+        if (nowS == r.cacheCleanedS) return;
+        r.cacheCleanedS = nowS;
+        if (!r.cache.empty() && kmdPressureActive()) {
+            cacheFlush(r);
+            return;
+        }
+        for (size_t i = r.cache.size(); i-- > 0;) {
+            if (nowS - r.cache[i].freedS > 1ull) {
+                r.cache.erase(r.cache.begin() + static_cast<std::ptrdiff_t>(i));
+                ++r.evictions;
+            }
+        }
+    };
+
+    RetireState r{};
+    // 1. Empty cache -> 0 KMD Query syscalls even when second advances!
+    cacheTrim(r, 10ull);
+    assert(queryCalls == 0u && r.flushes == 0u);
+
+    // 2. Non-empty cache without KMD pressure -> 1 query per second max, keeps fresh (<=1s) BOs.
+    r.cache.push_back({4ULL << 20, 11ull});
+    r.cache.push_back({8ULL << 20, 10ull});
+    cacheTrim(r, 11ull);
+    assert(queryCalls == 1u && r.flushes == 0u && r.cache.size() == 2u);
+    // Same second -> rate-limited, 0 extra Query syscalls!
+    cacheTrim(r, 11ull);
+    cacheTrim(r, 11ull);
+    assert(queryCalls == 1u && r.cache.size() == 2u);
+
+    // 3. KMD asserts NativeAdrenoParamsMemoryPressure (4) -> next second drains ENTIRE cache
+    //    immediately (including brand-new <= 1s BOs!).
+    nextReply = {0, kAbiVersion, kParamsMemoryPressure};
+    r.cache.push_back({16ULL << 20, 12ull});
+    cacheTrim(r, 12ull);
+    assert(queryCalls == 2u && r.flushes == 1u && r.cache.empty() && r.evictions == 3u);
+
+    // 4. ABI mismatch, IPC failure, or closed connection fail closed (do not spurious-flush fresh BOs).
+    r.cache.push_back({4ULL << 20, 13ull});
+    nextReply = {0, kAbiVersion + 1u, kParamsMemoryPressure};
+    cacheTrim(r, 13ull);
+    assert(queryCalls == 3u && r.flushes == 1u && r.cache.size() == 1u);
+
+    nextReply = {-1, kAbiVersion, kParamsMemoryPressure};
+    cacheTrim(r, 14ull);
+    assert(queryCalls == 4u && r.flushes == 1u && r.cache.size() == 1u); // age=1s -> kept
+
+    hasConn = false;
+    nextReply = {0, kAbiVersion, kParamsMemoryPressure};
+    cacheTrim(r, 15ull); // age=2s > 1s -> normal TTL eviction, 0 query calls
+    assert(queryCalls == 4u && r.flushes == 1u && r.cache.empty());
+
+    // 5. OS dispatch memory-pressure still bypasses 1s rate limit immediately.
+    hasConn = true;
+    r.cache.push_back({4ULL << 20, 15ull});
+    ++osPressure;
+    cacheTrim(r, 15ull);
+    assert(queryCalls == 4u && r.flushes == 2u && r.cache.empty());
+}
+
 } // namespace
 
 int main() {
@@ -928,6 +1040,7 @@ int main() {
     test_alias_va_routing_and_post_inv_seed_refresh();
     test_msaa_single_sample_resolve_usage_guard();
     test_host_copy_kern_denied_fallback();
-    std::printf("PASS: 12/12 upstream GPU addon host ASan+UBSan suites verified.\n");
+    test_turnip_kmd_memory_pressure_trim();
+    std::printf("PASS: 13/13 upstream GPU addon host ASan+UBSan suites verified.\n");
     return 0;
 }

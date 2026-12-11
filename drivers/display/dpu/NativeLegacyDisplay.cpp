@@ -962,6 +962,9 @@ volatile uint32_t tb376fc_disp_fence_late_caught = 0u;
 volatile uint32_t tb376fc_disp_vblank_spins = 0u;
 volatile uint32_t tb376fc_disp_vblank_timeouts = 0u;
 volatile uint32_t tb376fc_boot_clean_ok = 0u;
+static bool gTb376fcLatchCoarseUsed = false;
+static uint32_t gTb376fcLatchCoarseCount = 0u;
+static uint32_t gTb376fcLatchFineCount = 0u;
 
 void tb376fc_disp0_rot_diag_snapshot(uint32_t out[8]) {
     if (!out) return;
@@ -3363,7 +3366,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                     native_legacy_direct[0]=native_legacy_direct[0]+1;countFormat(5);stat(9);
                     if(native_legacy_direct[0]==1u)tb376fcLogPrecleanFb(true);
                     shadowValid=false;pendingSlot=slot;latchPending=true;latchRetired=true;latchRequest=nullptr;
-                    latchStart=mach_absolute_time();latchTimer->setTimeoutUS(kLatchPollUs);
+                    latchStart=mach_absolute_time();armLatchTimer(true);
                 } else {
                     releasePendingScanoutSurface();transferred=false;kickSwapQueue();
                 }
@@ -3376,6 +3379,28 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         }
         transferred=false;kickSwapQueue();
     }
+    void armLatchTimer(bool initial) {
+        if(!latchTimer)return;
+        if(initial)gTb376fcLatchCoarseUsed=false;
+        uint32_t delayUs=kLatchPollUs;
+        if(!gTb376fcLatchCoarseUsed && hwLatchCalibrated && vsyncLockOn && hwVtotal>0u) {
+            uint32_t f=0u,ln=0u;
+            if(readHwDpuCounters(&f,&ln)) {
+                const uint64_t period=hwPeriodTicks?hwPeriodTicks:vsyncInterval;
+                const uint64_t tps=vsyncTicksPerSec?vsyncTicksPerSec:19200000ull;
+                const uint32_t periodUs=(tps>0ull)?static_cast<uint32_t>((period*1000000ull)/tps):0u;
+                delayUs=tb376fcDispComputeLatchNextDelayUs(ln,hwLatchLine,hwVtotal,periodUs,true);
+                if(delayUs>kLatchPollUs) {
+                    gTb376fcLatchCoarseUsed=true;
+                    gTb376fcLatchCoarseCount=gTb376fcLatchCoarseCount+1u;
+                }
+            }
+        }
+        if(delayUs<=kLatchPollUs) {
+            gTb376fcLatchFineCount=gTb376fcLatchFineCount+1u;
+        }
+        latchTimer->setTimeoutUS(delayUs);
+    }
     static void latchFired(OSObject *owner,IOTimerEventSource *) {static_cast<NativeLegacyDisplay *>(owner)->latchTick();}
     void latchTick() {
         if(!latchPending && !latchRequest)return;
@@ -3384,7 +3409,12 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         const bool flushBusy=((mdp[kCtlFlush/4]&0x3u)!=0u);
         const uint64_t maxWaitFrameNs=(vsyncHz<=35u && vsyncHz>0u)?40000000ull:((vsyncHz<=70u && vsyncHz>0u)?22000000ull:12000000ull);
         const bool waitFrame=(!flushBusy && hwVtotal>0u && mdp[kIntf1FrameCount/4]==latchPreFrame && ns<maxWaitFrameNs);
-        if((flushBusy && ns<50000000ull) || waitFrame){latchTimer->setTimeoutUS(kLatchPollUs);return;}
+        if((flushBusy && ns<50000000ull) || waitFrame){
+            if(ns>=1000000ull)gTb376fcLatchCoarseUsed=true;
+            armLatchTimer(false);
+            return;
+        }
+        gTb376fcLatchCoarseUsed=false;
         if(ns>=50000000ull)native_legacy_direct[3]=native_legacy_direct[3]+1;
         else if(vsyncLockOn && hwVtotal)calibrateHwLatch();
         const uint32_t us=uint32_t(ns/1000);
@@ -3425,12 +3455,13 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                 if(hwVtotal>0u && liveSkew>(hwVtotal>>1))liveSkew=hwVtotal-liveSkew;
                 liveCfg=mdp[(kIntf1Base+0x004u)/4];
             }
-            IOLog("[tb376fc-dpu-early] #%u fl=%u m2=%u m1=%u thr=%u late=%u vb=%u/%u ema=%u ufln_post=(0x%x,0x%x) uf_cnt=(%u,%u) skew=%u\n",
+            IOLog("[tb376fc-dpu-early] #%u fl=%u m2=%u m1=%u thr=%u late=%u vb=%u/%u ema=%u ufln_post=(0x%x,0x%x) uf_cnt=(%u,%u) skew=%u lt=(%u/%u)\n",
                   totFlips>>8,totFlips,earlyM2Count,earlyM1Count,
                   tb376fc_disp_early_throttled,tb376fc_disp_fence_late_caught,
                   tb376fc_disp_vblank_spins,tb376fc_disp_vblank_timeouts,emaGpuWaitUs,
                   tb376fc_dfps_ufln_post0,tb376fc_dfps_ufln_post1,
-                  tb376fc_dfps_uf_cnt0,tb376fc_dfps_uf_cnt1,liveSkew);
+                  tb376fc_dfps_uf_cnt0,tb376fc_dfps_uf_cnt1,liveSkew,
+                  gTb376fcLatchCoarseCount,gTb376fcLatchFineCount);
             (void)liveCfg;
         }
         stat(10);
@@ -3469,7 +3500,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         }
         releasePendingScanoutSurface();
         pendingSlot=-1;latchPending=true;latchRetired=false;latchRequest=request;
-        latchStart=mach_absolute_time();latchTimer->setTimeoutUS(kLatchPollUs);
+        latchStart=mach_absolute_time();armLatchTimer(true);
     }
     bool vsyncWanted() const {
         const void *head=nullptr;memcpy(&head,reinterpret_cast<const unsigned char *>(this)+kLegacyVsyncClients,sizeof(head));return head;
@@ -3604,6 +3635,10 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
          * was already armed for the longer 16.67/33.33 ms deadline, reschedule immediately! */
         if(vsyncTimer && vsyncArmed && !vsyncPausedByPower) {
             vsyncTimer->wakeAtTime(vsyncNext);
+        }
+        if(latchTimer && (latchPending || latchRequest!=nullptr)) {
+            gTb376fcLatchCoarseUsed=true;
+            latchTimer->setTimeoutUS(kLatchPollUs);
         }
     }
     bool stepProMotionLocked(uint64_t nowTicks,uint32_t curLine,bool postLatchIdle=false) {
@@ -3778,6 +3813,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                 self->fenceTimer->setTimeoutUS(self->fencePollUs());
             }
             if(self->latchTimer && (self->latchPending || self->latchRequest!=nullptr)) {
+                gTb376fcLatchCoarseUsed=true;
                 self->latchTimer->setTimeoutUS(kLatchPollUs);
             }
             return kIOReturnSuccess;
@@ -4231,7 +4267,7 @@ public:
                         tb376fc_disp_dpu_early_retires=tb376fc_disp_dpu_early_retires+1u;
                     }
                 }
-                latchStart=mach_absolute_time();latchTimer->setTimeoutUS(kLatchPollUs);
+                latchStart=mach_absolute_time();armLatchTimer(true);
                 return;
             }
             native_legacy_direct[7]=native_legacy_direct[7]+1;

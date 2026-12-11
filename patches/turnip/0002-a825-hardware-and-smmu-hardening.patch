@@ -160,7 +160,7 @@
 --- a/src/freedreno/vulkan/tu_knl_darwin.cc
 +++ b/src/freedreno/vulkan/tu_knl_darwin.cc
 @@ -7,6 +7,7 @@
- 
+
  #include <errno.h>
  #include <pthread.h>
 +#include <stdarg.h>
@@ -169,7 +169,7 @@
  #include <string.h>
 @@ -185,6 +186,47 @@
  }
- 
+
  /* The priority the driver was last given for this process (NativeAdrenoMethodSetPriority). */
 +static char dw_init_err[64] = "";
 +static uint64_t dw_heap_bytes = 0;
@@ -214,7 +214,7 @@
 +
  static NativeAdrenoAbiPriority dw_priority;
  static bool dw_priority_known;
- 
+
 @@ -212,12 +254,17 @@
  dw_probe_selector(void)
  {
@@ -227,18 +227,17 @@
           dw.selector = s;
           return true;
        }
--   }
 +      if (s == 0) kr0 = kr;
 +      if (s == 1) kr1 = kr;
-+   }
+    }
 +   dw_set_init_err("prb:%x/%x", (unsigned)kr0, (unsigned)kr1);
     return false;
  }
- 
+
 @@ -239,9 +286,11 @@
     if (!service)
        return VK_ERROR_INCOMPATIBLE_DRIVER;
- 
+
 +   dw_init_err[0] = '\0';
     kern_return_t kr = IOServiceOpen(service, mach_task_self(), open_type, &dw.conn);
     IOObjectRelease(service);
@@ -249,7 +248,7 @@
     }
 @@ -253,10 +302,16 @@
     }
- 
+
     kr = dw_call(NativeAdrenoMethodQuery, NULL, 0, &dw.params, sizeof(dw.params));
 -   if (kr == KERN_SUCCESS && dw.params.abi_version != NativeAdrenoAbiVersion)
 +   if (kr != KERN_SUCCESS) {
@@ -266,12 +265,10 @@
     if (kr != KERN_SUCCESS) {
        IOServiceClose(dw.conn);
        dw.conn = 0;
-@@ -342,6 +397,42 @@
-    if(!dw.open || !data || method!=0x7102 ||
-       bytes!=120)return false;
+@@ -344,6 +399,42 @@
     return dw_call(method,data,bytes,NULL,0)==KERN_SUCCESS;
-+}
-+
+ }
+
 +/* TB376FC: Fast KMD 0x7102 clean-import-range bridge over the process's already-open,
 + * sandbox-admitted AGXAccelerator connection (dw.conn / dw.selector).
 + * flags:
@@ -306,13 +303,15 @@
 +   if (kr != KERN_SUCCESS)
 +      return -1;
 +   return (rep.result_flags & 1u) ? 1 : 0;
- }
- 
++}
++
  static void
+ dw_close_connection(void)
+ {
 @@ -611,12 +702,34 @@
     return *iova ? VK_SUCCESS : VK_ERROR_OUT_OF_DEVICE_MEMORY;
  }
- 
+
 +static uint32_t dw_device_refs = 0;
 +
 +static void
@@ -344,11 +343,11 @@
 +      darwin_va_free(&darwin_process_va, iova, size);
     pthread_mutex_unlock(&darwin_process_va_lock);
  }
- 
+
 @@ -685,10 +798,42 @@
     return VK_SUCCESS;
  }
- 
+
 +static uint64_t
 +darwin_bo_cache_max_bytes(void)
 +{
@@ -388,10 +387,10 @@
     if (retire->cache_count == retire->cache_capacity) {
        const unsigned capacity = retire->cache_capacity ? retire->cache_capacity * 2 : 64;
        struct darwin_cached_bo *cache = (struct darwin_cached_bo *)realloc(retire->cache, capacity * sizeof(*cache));
-@@ -760,8 +905,16 @@
-    if (now == retire->cache_cleaned_s)
+@@ -776,8 +921,16 @@
+       darwin_cache_flush(dev, retire);
        return;
-    retire->cache_cleaned_s = now;
+    }
 +   static uint64_t cached_ttl_s = UINT64_MAX;
 +   if (unlikely(cached_ttl_s == UINT64_MAX)) {
 +      const char *prog = getprogname();
@@ -405,8 +404,8 @@
 +      if (now - retire->cache[i].freed_s > cached_ttl_s)
           darwin_cache_evict(dev, retire, i);
  }
- 
-@@ -945,11 +1098,20 @@
+
+@@ -961,11 +1114,20 @@
        VkResult swept = retire->failure;
        reused = swept == VK_SUCCESS &&
                 darwin_cache_get(retire, alloc_size, read_only, !!(flags & TU_BO_ALLOC_INTERNAL_RESOURCE), &hit);
@@ -430,7 +429,7 @@
           }
        }
        pthread_mutex_unlock(&retire->lock);
-@@ -1067,17 +1229,31 @@
+@@ -1083,17 +1245,31 @@
     VkResult collected = darwin_collect_retired(dev);
     if (collected != VK_SUCCESS)
        return collected;
@@ -455,7 +454,7 @@
 +   }
 +   if (!iova)
 +      return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
- 
+
     NativeAdrenoAbiBoImport import = {.address = (uint64_t)(uintptr_t)pointer, .bytes = size};
     NativeAdrenoAbiBoAllocReply reply = {};
     kern_return_t kr = dw_call(NativeAdrenoMethodBoImport, &import, sizeof(import), &reply, sizeof(reply));
@@ -467,10 +466,10 @@
     }
     NativeAdrenoAbiBoMap map = {.handle = reply.handle, .iova = iova, .permissions = 3u, .writeback = 0, .shareability = 2};
     NativeAdrenoAbiBoMapReply mapped = {};
-@@ -1215,15 +1391,19 @@
+@@ -1231,15 +1407,19 @@
        TU_RMV(bo_unmap, dev, bo);
     TU_RMV(bo_destroy, dev, bo);
- 
+
 +   /* TB376FC UBWC fix (darwin_bo_finish Submit rc=-4 handle=0 / BoCpuMap rc=-2 / backboardd SIGSEGV):
 +    * Snapshot all BO fields and zero the sparse-array slot UNDER retire->lock BEFORE
 +    * exposing bo_handle to retire->entries, retire->cache, or NativeAdrenoMethodBoFree. */
@@ -494,7 +493,7 @@
     memset(bo, 0, sizeof(*bo));
     darwin_reap_locked(dev, retire);
     if (retire->count == retire->capacity && retire->failure == VK_SUCCESS) {
-@@ -1244,11 +1424,12 @@
+@@ -1260,11 +1440,12 @@
        uint32_t fence = dw.last_fence;
        pthread_mutex_unlock(&dw.lock);
        unsigned slot = (retire->head + retire->count) % retire->capacity;
@@ -510,7 +509,7 @@
     } else if (retire->failure == VK_SUCCESS) {
        /* No reusable range is reported on error. The kernel still owns the handle
         * and view; connection teardown must drain them, even if this record cannot fit. */
-@@ -1310,11 +1491,17 @@
+@@ -1326,11 +1507,17 @@
     NativeAdrenoAbiSubmitBuffer *cmds = (NativeAdrenoAbiSubmitBuffer *)
        util_dynarray_grow(&submit->commands, NativeAdrenoAbiSubmitBuffer, num_entries);
     for (unsigned i = 0; i < num_entries; i++) {
@@ -532,8 +531,8 @@
 +      }
     }
  }
- 
-@@ -1562,8 +1749,19 @@
+
+@@ -1578,8 +1765,19 @@
     NativeAdrenoAbiSubmit req = {};
     req.buffer_count = count;
     req.queue = 0;
@@ -552,10 +551,10 @@
 +      }
 +      req.buffers[i] = *e;
 +   }
- 
+
     for (;;) {
        NativeAdrenoAbiSubmitReply reply = {};
-@@ -1692,21 +1890,50 @@
+@@ -1708,21 +1906,50 @@
  darwin_device_init(struct tu_device *dev)
  {
     dev->fd = -1;
@@ -570,7 +569,6 @@
 +      if (result != VK_SUCCESS) {
 +         pthread_mutex_unlock(&dw.lock);
           return result;
--   }
 +      }
 +   }
 +   dev->physical_device->va_start = dw.info.va_start;
@@ -579,7 +577,7 @@
 +      pthread_mutex_lock(&darwin_process_va_lock);
 +      darwin_va_reset_locked(dw.info.va_start, dw.info.va_size);
 +      pthread_mutex_unlock(&darwin_process_va_lock);
-+   }
+    }
 +   ++dw_device_refs;
 +   pthread_mutex_unlock(&dw.lock);
 +
@@ -611,7 +609,7 @@
        return vk_error(dev, VK_ERROR_INITIALIZATION_FAILED);
     }
     retire->owner_dev = dev;
-@@ -1722,8 +1949,17 @@
+@@ -1738,8 +1965,17 @@
  static void
  darwin_device_finish(struct tu_device *dev)
  {
@@ -631,10 +629,10 @@
     struct darwin_retire_state *retire = (struct darwin_retire_state *)dev->darwin_retire;
     if (retire) {
        pthread_mutex_lock(&darwin_stats_lock);
-@@ -1867,7 +2103,12 @@
+@@ -1883,7 +2119,12 @@
        return vk_errorf(instance, VK_ERROR_INITIALIZATION_FAILED, "I can't KHR_display");
     }
- 
+
 -   VkResult result = dw_open_connection(instance);
 +   pthread_mutex_lock(&dw.lock);
 +   const bool was_open = dw.open;
@@ -645,7 +643,7 @@
     if (result != VK_SUCCESS) {
        if (result != VK_ERROR_INCOMPATIBLE_DRIVER)
           mesa_loge("NativeAdreno: could not open the kernel client (%d)", result);
-@@ -1877,7 +2118,10 @@
+@@ -1893,7 +2134,10 @@
     struct tu_physical_device *device = (struct tu_physical_device *)
        vk_zalloc(&instance->vk.alloc, sizeof(*device), 8, VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE);
     if (!device) {
@@ -656,10 +654,10 @@
 +      pthread_mutex_unlock(&dw.lock);
        return vk_error(instance, VK_ERROR_OUT_OF_HOST_MEMORY);
     }
- 
-@@ -1932,15 +2176,29 @@
+
+@@ -1948,15 +2192,29 @@
     device->sync_types[2] = NULL;
- 
+
     device->heap.size = tu_get_system_heap_size(device);
 +   if (device->heap.size == 0) {
 +      /* TB376FC: Tight sandboxes (com.apple.WebKit.GPU) can deny sysctl(HW_MEMSIZE), returning 0
@@ -672,9 +670,9 @@
 +   dw_heap_bytes = device->heap.size;
     device->heap.used = 0u;
     device->heap.flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
- 
+
     instance->knl = &darwin_knl_funcs;
- 
+
     result = tu_physical_device_init(device, instance);
 -   /* The enumeration probe only needed the facts; the device takes the slot again in device_init. */
 -   dw_close_connection();

@@ -2206,6 +2206,52 @@ static inline bool tb376fcDispBootLogoMeasureCoreBbox(
     return true;
 }
 
+// ============================================================================
+// 12. Hardware-Scanline 2-Stage DPU Latch Timer Schedule
+//     Uses live INTF1 scanline (`curLine`), calibrated `latchLine`, `vtotal`,
+//     and active refresh period (`periodUs`) to take a single coarse sleep to
+//     600 us before `latchLine`, then poll at 100 us inside the final approach
+//     and 300 us post-edge jitter window (~90% fewer Display IOWorkLoop timer
+//     wakeups per flip with exact 100 us calibrateHwLatch() precision).
+// ============================================================================
+#define TB376FC_DISP_LATCH_FINE_POLL_US        UINT32_C(100)
+#define TB376FC_DISP_LATCH_LEAD_US             UINT32_C(600)
+#define TB376FC_DISP_LATCH_COARSE_MIN_REM_US   UINT32_C(800)
+#define TB376FC_DISP_LATCH_GUARD_MARGIN_US     UINT32_C(800)
+#define TB376FC_DISP_LATCH_POST_EDGE_FINE_US   UINT32_C(300)
+
+static inline uint32_t tb376fcDispComputeLatchNextDelayUs(
+    uint32_t curLine,
+    uint32_t latchLine,
+    uint32_t vtotal,
+    uint32_t periodUs,
+    bool calibrated) {
+    if (!calibrated || vtotal == 0U ||
+        periodUs <= (TB376FC_DISP_LATCH_COARSE_MIN_REM_US + TB376FC_DISP_LATCH_POST_EDGE_FINE_US) ||
+        curLine >= vtotal || latchLine >= vtotal) {
+        return TB376FC_DISP_LATCH_FINE_POLL_US;
+    }
+    const uint32_t remLines = (latchLine >= curLine)
+        ? (latchLine - curLine)
+        : (vtotal - (curLine - latchLine));
+    const uint64_t remUs64 = ((uint64_t)remLines * (uint64_t)periodUs) / (uint64_t)vtotal;
+    if (remUs64 <= (uint64_t)TB376FC_DISP_LATCH_COARSE_MIN_REM_US) {
+        return TB376FC_DISP_LATCH_FINE_POLL_US;
+    }
+    if (remUs64 > (uint64_t)(periodUs - TB376FC_DISP_LATCH_POST_EDGE_FINE_US)) {
+        return TB376FC_DISP_LATCH_FINE_POLL_US;
+    }
+    uint64_t sleepUs = remUs64 - (uint64_t)TB376FC_DISP_LATCH_LEAD_US;
+    const uint64_t maxSleepUs = (uint64_t)(periodUs - TB376FC_DISP_LATCH_GUARD_MARGIN_US);
+    if (sleepUs > maxSleepUs) {
+        sleepUs = maxSleepUs;
+    }
+    if (sleepUs < (uint64_t)TB376FC_DISP_LATCH_FINE_POLL_US) {
+        return TB376FC_DISP_LATCH_FINE_POLL_US;
+    }
+    return (uint32_t)sleepUs;
+}
+
 #ifdef __cplusplus
 }
 #endif
