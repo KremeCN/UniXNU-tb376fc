@@ -679,14 +679,14 @@ IOReturn IO80211APIUserClient::externalMethod(
         }
     }
     const bool crit_trace =
-        (req_type == TB376FC_A11_IOC_SCAN_REQ ||
-         req_type == TB376FC_A11_IOC_SCAN_REQ_MULTIPLE ||
-         req_type == TB376FC_A11_IOC_ASSOCIATE ||
+        (req_type == TB376FC_A11_IOC_ASSOCIATE ||
          req_type == TB376FC_A11_IOC_DISASSOCIATE ||
          req_type == TB376FC_A11_IOC_DEAUTH ||
          req_type == TB376FC_A11_IOC_ASSOCIATE_RESULT ||
          req_type == TB376FC_A11_IOC_CONNECTION_ID ||
-         (is_set && req_type == TB376FC_A11_IOC_POWER));
+         (is_set && req_type == TB376FC_A11_IOC_POWER) ||
+         ((req_type == TB376FC_A11_IOC_SCAN_REQ ||
+           req_type == TB376FC_A11_IOC_SCAN_REQ_MULTIPLE) && rc != 0));
 
     bool do_log = false;
     if (crit_trace) {

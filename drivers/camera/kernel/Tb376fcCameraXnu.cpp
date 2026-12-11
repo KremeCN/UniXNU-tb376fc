@@ -2089,7 +2089,9 @@ IOReturn Tb376fcCameraService::newUserClient(
         uc->release();
         return kIOReturnError;
     }
-    IOLog("[tb376fc-cam] uc attach id=%u\n", static_cast<unsigned>(uc->clientId()));
+    if (tb376fc_cam_should_log_uc_attach(uc->clientId()) != 0) {
+        IOLog("[tb376fc-cam] uc attach id=%u\n", static_cast<unsigned>(uc->clientId()));
+    }
     *handler = uc;
     return kIOReturnSuccess;
 }

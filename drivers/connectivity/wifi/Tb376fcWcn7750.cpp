@@ -2148,6 +2148,8 @@ static uint32_t isA11PowerOn(void);
 static void maybeLogWifiA11Stats(bool force_first);
 static uint64_t wifiNowMs(void);
 static void noteLiveScanDoneToPacer(uint64_t now_ms);
+static void noteInteractiveScanWake(uint64_t now_ms);
+static void noteHwScanAborted(uint64_t now_ms);
 static void deferSleepHwScanDone(uint64_t now_ms);
 static void getScanPacerDiagCounts(uint32_t *out_sleep_sup, uint32_t *out_coalesced);
 static bool isWifiSleepScanSuppressedNow(void);
@@ -5024,6 +5026,7 @@ static int runStageW2ScanOnBar(
         uint64_t lastDpSum = 0ull;
         uint32_t diagHbSeq = 0u;
         uint32_t stallXrayLogged = 0u;
+        bool prevSleepScanSuppressed = false;
         Tb376fcWifiPsDataTracker psDataTr;
         tb376fc_wifi_ps_data_tracker_init(&psDataTr);
         for (;;) {
@@ -5041,6 +5044,10 @@ static int runStageW2ScanOnBar(
                 : 0u;
             const bool suppressSleepScan = tb376fc_wifi_ps_should_suppress_hw_scan(
                 gWifiPsRt.ps.mode, panelOn, s2State);
+            if (prevSleepScanSuppressed && !suppressSleepScan) {
+                noteInteractiveScanWake(loopNowMs);
+            }
+            prevSleepScanSuppressed = suppressSleepScan;
 
             const bool ringsIdlePre = areRingsIdleNoBar();
             bool wbm2sw0PendingPre = false;
@@ -5193,6 +5200,9 @@ static int runStageW2ScanOnBar(
                         }
                     }
                     const bool asleepPost = isWifiSleepScanSuppressedNow();
+                    if (scanAborted && !hasUrgentWifiCtrlCmd()) {
+                        noteHwScanAborted(wifiNowMs());
+                    }
                     if (scanAborted && asleepPost) {
                         gWifiPsRt.ps.sleep_scan_suppressed += 1u;
                         const uint32_t supN = gWifiPsRt.ps.sleep_scan_suppressed;
@@ -5606,6 +5616,39 @@ static void noteLiveScanDoneToPacer(uint64_t now_ms) {
     IOLockUnlock(gA11StateLock);
 }
 
+static void clampBgRescanAfterMsLocked(uint64_t now_ms) {
+    const uint64_t cur = __atomic_load_n(&gBgRescanAfterMs, __ATOMIC_ACQUIRE);
+    const uint64_t clamped = tb376fc_wifi_ps_clamp_bg_rescan_after_ms(cur, now_ms);
+    if (clamped != cur) {
+        __atomic_store_n(&gBgRescanAfterMs, clamped, __ATOMIC_RELEASE);
+    }
+}
+
+static void noteInteractiveScanWake(uint64_t now_ms) {
+    if (!gA11StateLock) return;
+    IOLockLock(gA11StateLock);
+    tb376fc_wifi_ps_scan_pacer_reset_interactive(&gWifiScanPacer, now_ms);
+    if (gWifiScanPacer.pending != 0u && gWifiScanPacer.deferred_in_sleep == 0u) {
+        __atomic_store_n(&gPendingScanDoneAtMs, gWifiScanPacer.ready_at_ms, __ATOMIC_RELEASE);
+        __atomic_store_n(&gBgRescanAfterMs,
+                         gWifiScanPacer.ready_at_ms + TB376FC_WIFI_PS_BG_RESCAN_DELAY_MS,
+                         __ATOMIC_RELEASE);
+    } else {
+        clampBgRescanAfterMsLocked(now_ms);
+    }
+    if (gA11) {
+        tb376fc_wifi_a11_note_interactive_scan(gA11, 0u);
+    }
+    IOLockUnlock(gA11StateLock);
+}
+
+static void noteHwScanAborted(uint64_t now_ms) {
+    if (!gA11StateLock || !gA11) return;
+    IOLockLock(gA11StateLock);
+    tb376fc_wifi_a11_note_hw_scan_aborted(gA11, now_ms);
+    IOLockUnlock(gA11StateLock);
+}
+
 static void deferSleepHwScanDone(uint64_t now_ms) {
     if (!gA11StateLock) return;
     const uint32_t psMode = queryEffectiveWifiPsMode();
@@ -5651,11 +5694,27 @@ static void scheduleScanActionsLocked(uint32_t actions, uint64_t nowMs) {
     }
     const uint32_t psMode = queryEffectiveWifiPsMode();
     const bool asleep = isWifiSleepScanSuppressedNow();
+    if ((actions & TB376FC_A11_ACT_SCAN_INTERACTIVE) != 0u && !asleep) {
+        tb376fc_wifi_ps_scan_pacer_reset_interactive(&gWifiScanPacer, nowMs);
+        if (gWifiScanPacer.pending != 0u && gWifiScanPacer.deferred_in_sleep == 0u) {
+            __atomic_store_n(&gPendingScanDoneAtMs, gWifiScanPacer.ready_at_ms, __ATOMIC_RELEASE);
+            __atomic_store_n(&gBgRescanAfterMs,
+                             gWifiScanPacer.ready_at_ms + TB376FC_WIFI_PS_BG_RESCAN_DELAY_MS,
+                             __ATOMIC_RELEASE);
+        } else {
+            clampBgRescanAfterMsLocked(nowMs);
+        }
+    }
     if ((actions & TB376FC_A11_ACT_POST_SCAN_DONE_NOW) != 0u) {
+        const bool assocNow = (gA11 != nullptr && gA11->associated != 0u);
+        const uint32_t apCountNow = (gA11 != nullptr) ? gA11->ap_count : 0u;
         uint64_t readyAtMs = nowMs + TB376FC_WIFI_PS_SCAN_DONE_FAST_MS;
-        (void)tb376fc_wifi_ps_scan_pacer_on_req(&gWifiScanPacer, psMode, asleep, nowMs, &readyAtMs);
+        (void)tb376fc_wifi_ps_scan_pacer_on_req_ex(
+            &gWifiScanPacer, psMode, asleep, assocNow, apCountNow, nowMs, &readyAtMs);
         __atomic_store_n(&gPendingScanDoneAtMs, readyAtMs, __ATOMIC_RELEASE);
-        __atomic_store_n(&gBgRescanAfterMs, readyAtMs + TB376FC_WIFI_PS_BG_RESCAN_DELAY_MS, __ATOMIC_RELEASE);
+        if (!asleep && gWifiScanPacer.deferred_in_sleep == 0u) {
+            __atomic_store_n(&gBgRescanAfterMs, readyAtMs + TB376FC_WIFI_PS_BG_RESCAN_DELAY_MS, __ATOMIC_RELEASE);
+        }
         __atomic_store_n(&gPendingScanDoneNow, 1u, __ATOMIC_RELEASE);
     }
     if ((actions & TB376FC_A11_ACT_START_HW_SCAN) != 0u) {
@@ -6040,6 +6099,7 @@ static void servicePendingWifiEventsNoHw(bool hw_live) {
             IOLockLock(gA11StateLock);
             const bool fireNow = tb376fc_wifi_ps_scan_pacer_poll(&gWifiScanPacer, psMode, asleep, nowMs);
             if (fireNow) {
+                clampBgRescanAfterMsLocked(nowMs);
                 __atomic_store_n(&gPendingScanDoneNow, 0u, __ATOMIC_RELEASE);
             } else {
                 __atomic_store_n(&gPendingScanDoneAtMs, gWifiScanPacer.ready_at_ms, __ATOMIC_RELEASE);
@@ -6150,7 +6210,8 @@ static errno_t handleApple80211Ioctl(bool is_set, void *data) {
     if (!suppressBootArgDisassocIoctl(is_set, req_type)) {
         rc = tb376fc_wifi_a11_handle_ioctl(
             gA11, is_set ? 1 : 0, req_type, &req_val, kbuf, &req_len, cap, nowMs, &actions);
-        if ((actions & (TB376FC_A11_ACT_POST_SCAN_DONE_NOW | TB376FC_A11_ACT_START_HW_SCAN)) != 0u) {
+        if ((actions & (TB376FC_A11_ACT_POST_SCAN_DONE_NOW | TB376FC_A11_ACT_START_HW_SCAN |
+                        TB376FC_A11_ACT_SCAN_INTERACTIVE)) != 0u) {
             scheduleScanActionsLocked(actions, nowMs);
         }
     }
@@ -6172,7 +6233,9 @@ static errno_t handleApple80211Ioctl(bool is_set, void *data) {
         (actions & (TB376FC_A11_ACT_POWER_CHANGED | TB376FC_A11_ACT_COUNTRY_CHANGED |
                     TB376FC_A11_ACT_DISASSOC_REQ | TB376FC_A11_ACT_ASSOC_REQ)) != 0u;
     const bool hasScanAct =
-        (actions & (TB376FC_A11_ACT_POST_SCAN_DONE_NOW | TB376FC_A11_ACT_START_HW_SCAN)) != 0u;
+        (actions & (TB376FC_A11_ACT_POST_SCAN_DONE_NOW | TB376FC_A11_ACT_START_HW_SCAN)) != 0u ||
+        ((actions & TB376FC_A11_ACT_SCAN_INTERACTIVE) != 0u &&
+         __atomic_load_n(&gPendingScanDoneNow, __ATOMIC_ACQUIRE) != 0u);
     if ((actions & TB376FC_A11_ACT_POWER_CHANGED) != 0u) {
         __atomic_store_n(&gPendingPowerEv, 1u, __ATOMIC_RELEASE);
     }
@@ -6192,8 +6255,6 @@ static errno_t handleApple80211Ioctl(bool is_set, void *data) {
         wifiSvcWakeLoop();
     }
     const bool bsdCrit =
-        ((req_type == TB376FC_A11_IOC_SCAN_REQ ||
-          req_type == TB376FC_A11_IOC_SCAN_REQ_MULTIPLE) && !asleepNow) ||
         req_type == TB376FC_A11_IOC_ASSOCIATE ||
         req_type == TB376FC_A11_IOC_DISASSOCIATE ||
         req_type == TB376FC_A11_IOC_DEAUTH ||
@@ -6252,7 +6313,8 @@ extern "C" int tb376fc_wifi_iouc_ioctl(
     if (!suppressBootArgDisassocIoctl(is_set != 0, req_type)) {
         rc = tb376fc_wifi_a11_handle_ioctl(
             gA11, is_set ? 1 : 0, req_type, io_val, io_buf, io_len, buf_cap, nowMs, &actions);
-        if ((actions & (TB376FC_A11_ACT_POST_SCAN_DONE_NOW | TB376FC_A11_ACT_START_HW_SCAN)) != 0u) {
+        if ((actions & (TB376FC_A11_ACT_POST_SCAN_DONE_NOW | TB376FC_A11_ACT_START_HW_SCAN |
+                        TB376FC_A11_ACT_SCAN_INTERACTIVE)) != 0u) {
             scheduleScanActionsLocked(actions, nowMs);
         }
     }
@@ -6266,7 +6328,9 @@ extern "C" int tb376fc_wifi_iouc_ioctl(
         (actions & (TB376FC_A11_ACT_POWER_CHANGED | TB376FC_A11_ACT_COUNTRY_CHANGED |
                     TB376FC_A11_ACT_DISASSOC_REQ | TB376FC_A11_ACT_ASSOC_REQ)) != 0u;
     const bool hasScanAct =
-        (actions & (TB376FC_A11_ACT_POST_SCAN_DONE_NOW | TB376FC_A11_ACT_START_HW_SCAN)) != 0u;
+        (actions & (TB376FC_A11_ACT_POST_SCAN_DONE_NOW | TB376FC_A11_ACT_START_HW_SCAN)) != 0u ||
+        ((actions & TB376FC_A11_ACT_SCAN_INTERACTIVE) != 0u &&
+         __atomic_load_n(&gPendingScanDoneNow, __ATOMIC_ACQUIRE) != 0u);
     if ((actions & TB376FC_A11_ACT_POWER_CHANGED) != 0u) {
         __atomic_store_n(&gPendingPowerEv, 1u, __ATOMIC_RELEASE);
     }

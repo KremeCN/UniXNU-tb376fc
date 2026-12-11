@@ -104,12 +104,14 @@ extern "C" {
 #define TB376FC_WIFI_PS_POLL_SLEEP_IDLE_MS        UINT32_C(200)
 #define TB376FC_WIFI_PS_POLL_SLEEP_DEEP_MS        UINT32_C(2000)
 
-/* SLEEP-02 scan-done pacing, burst coalescing & S2Idle deferral constants */
+/* Scan-done pacing, burst coalescing & S2Idle deferral constants */
 #define TB376FC_WIFI_PS_SCAN_DONE_FAST_MS            UINT64_C(45)
 #define TB376FC_WIFI_PS_SCAN_DONE_AWAKE_COOLDOWN_MS  UINT64_C(1000)
-#define TB376FC_WIFI_PS_SCAN_DONE_AWAKE_BURST_MS     UINT64_C(2000)
-#define TB376FC_WIFI_PS_SCAN_DONE_BURST_RESET_MS     UINT64_C(4000)
+#define TB376FC_WIFI_PS_SCAN_DONE_AWAKE_BURST_MS     UINT64_C(3000)
+#define TB376FC_WIFI_PS_SCAN_DONE_UNASSOC_BG_MS      UINT64_C(8000)
+#define TB376FC_WIFI_PS_SCAN_DONE_BURST_RESET_MS     UINT64_C(15000)
 #define TB376FC_WIFI_PS_SCAN_DONE_BURST_THRESH       UINT32_C(3)
+#define TB376FC_WIFI_PS_SCAN_DONE_UNASSOC_BG_THRESH  UINT32_C(5)
 #define TB376FC_WIFI_PS_SCAN_DONE_SLEEP_DEFER_MS     UINT64_C(20000)
 #define TB376FC_WIFI_PS_BG_RESCAN_DELAY_MS           UINT64_C(1800)
 
@@ -1841,7 +1843,7 @@ typedef struct Tb376fcWifiPsScanPacer {
     uint32_t sleep_deferred_count;
     uint32_t sleep_hw_suppressed_count;
     uint32_t wake_flushed_count;
-    uint32_t pad;
+    uint32_t interactive_reset_count;
 } Tb376fcWifiPsScanPacer;
 
 static inline void tb376fc_wifi_ps_scan_pacer_init(Tb376fcWifiPsScanPacer *p) {
@@ -1852,20 +1854,47 @@ static inline void tb376fc_wifi_ps_scan_pacer_init(Tb376fcWifiPsScanPacer *p) {
 }
 
 /*
+ * Reset scan-pacer backoff to instant 45 ms on interactive triggers (Settings -> Wi-Fi
+ * APP_STATE, Wi-Fi POWER 0->1, SCANCACHE_CLEAR, DISPLAY_STATE / panel wake, ASSOC/DISASSOC).
+ * If an awake paced scan is already pending, pulls its deadline forward to now + 45 ms.
+ */
+static inline void tb376fc_wifi_ps_scan_pacer_reset_interactive(
+    Tb376fcWifiPsScanPacer *p,
+    uint64_t now_ms) {
+    if (!p) {
+        return;
+    }
+    p->burst_count = 0u;
+    p->last_done_ms = 0ull;
+    p->interactive_reset_count += 1u;
+    if (p->pending != 0u && p->deferred_in_sleep == 0u) {
+        const uint64_t fast_ready = now_ms + TB376FC_WIFI_PS_SCAN_DONE_FAST_MS;
+        if (fast_ready < p->ready_at_ms) {
+            p->ready_at_ms = fast_ready;
+        }
+    }
+}
+
+/*
  * Handle a cached/deferred M_SCAN_DONE scheduling request (SET IOC_SCAN_REQ / IOC_SCAN_REQ_MULTIPLE):
  *   - Mode 0 kill-switch: exact 45 ms completion.
  *   - S2Idle asleep (`asleep == true`, `ps_mode != OFF`): defer M_SCAN_DONE by 20,000 ms
  *     (flushed immediately upon panel wake!) and coalesce duplicate scan requests so wifid
  *     never enters a 45 ms wake/scan loop during sleep.
- *   - Awake (`asleep == false`, `ps_mode != OFF`): first interactive scan after >= 4s quiet
- *     completes in 45 ms; back-to-back storm scans are paced to 1000 ms (then 2000 ms after
- *     3 consecutive scans) and overlapping requests coalesce into one completion.
+ *   - Awake (`asleep == false`, `ps_mode != OFF`):
+ *       * Empty cache (`cached_ap_count == 0`), interactive reset, or >= 15s quiet: 45 ms instant.
+ *       * burst 1..2: 1000 ms (snappy Settings multi-pass refresh).
+ *       * burst 3..4 (or associated burst >= 5): 3000 ms.
+ *       * Sustained unassociated background (`burst >= 5`, `!associated && cached_ap_count > 0`):
+ *         8000 ms (cuts unassociated wifid scan churn ~70% while staying well below scan watchdog).
  * Returns true if the request was coalesced into an already-pending completion.
  */
-static inline bool tb376fc_wifi_ps_scan_pacer_on_req(
+static inline bool tb376fc_wifi_ps_scan_pacer_on_req_ex(
     Tb376fcWifiPsScanPacer *p,
     uint32_t ps_mode,
     bool asleep,
+    bool associated,
+    uint32_t cached_ap_count,
     uint64_t now_ms,
     uint64_t *out_ready_at_ms) {
     uint64_t ready_at;
@@ -1915,6 +1944,11 @@ static inline bool tb376fc_wifi_ps_scan_pacer_on_req(
         if (p->deferred_in_sleep != 0u) {
             p->deferred_in_sleep = 0u;
             p->ready_at_ms = now_ms + TB376FC_WIFI_PS_SCAN_DONE_FAST_MS;
+        } else if (cached_ap_count == 0u) {
+            const uint64_t fast_ready = now_ms + TB376FC_WIFI_PS_SCAN_DONE_FAST_MS;
+            if (fast_ready < p->ready_at_ms) {
+                p->ready_at_ms = fast_ready;
+            }
         }
         p->coalesced_count += 1u;
         if (out_ready_at_ms) {
@@ -1923,14 +1957,20 @@ static inline bool tb376fc_wifi_ps_scan_pacer_on_req(
         return true;
     }
 
-    if (p->last_done_ms == 0ull || now_ms < p->last_done_ms ||
+    if (cached_ap_count == 0u ||
+        p->last_done_ms == 0ull || now_ms < p->last_done_ms ||
         (now_ms - p->last_done_ms) >= TB376FC_WIFI_PS_SCAN_DONE_BURST_RESET_MS) {
         p->burst_count = 0u;
         ready_at = now_ms + TB376FC_WIFI_PS_SCAN_DONE_FAST_MS;
     } else {
-        const uint64_t gap = (p->burst_count >= TB376FC_WIFI_PS_SCAN_DONE_BURST_THRESH)
-                                 ? TB376FC_WIFI_PS_SCAN_DONE_AWAKE_BURST_MS
-                                 : TB376FC_WIFI_PS_SCAN_DONE_AWAKE_COOLDOWN_MS;
+        uint64_t gap;
+        if (p->burst_count >= TB376FC_WIFI_PS_SCAN_DONE_UNASSOC_BG_THRESH && !associated) {
+            gap = TB376FC_WIFI_PS_SCAN_DONE_UNASSOC_BG_MS;
+        } else if (p->burst_count >= TB376FC_WIFI_PS_SCAN_DONE_BURST_THRESH) {
+            gap = TB376FC_WIFI_PS_SCAN_DONE_AWAKE_BURST_MS;
+        } else {
+            gap = TB376FC_WIFI_PS_SCAN_DONE_AWAKE_COOLDOWN_MS;
+        }
         const uint64_t min_ready = p->last_done_ms + gap;
         const uint64_t fast_ready = now_ms + TB376FC_WIFI_PS_SCAN_DONE_FAST_MS;
         ready_at = (min_ready > fast_ready) ? min_ready : fast_ready;
@@ -1942,6 +1982,16 @@ static inline bool tb376fc_wifi_ps_scan_pacer_on_req(
         *out_ready_at_ms = ready_at;
     }
     return false;
+}
+
+static inline bool tb376fc_wifi_ps_scan_pacer_on_req(
+    Tb376fcWifiPsScanPacer *p,
+    uint32_t ps_mode,
+    bool asleep,
+    uint64_t now_ms,
+    uint64_t *out_ready_at_ms) {
+    return tb376fc_wifi_ps_scan_pacer_on_req_ex(
+        p, ps_mode, asleep, false, 1u, now_ms, out_ready_at_ms);
 }
 
 /*
@@ -1991,8 +2041,8 @@ static inline bool tb376fc_wifi_ps_scan_pacer_poll(
     if (p->deferred_in_sleep != 0u) {
         p->pending = 0u;
         p->deferred_in_sleep = 0u;
-        p->last_done_ms = now_ms;
-        p->burst_count = 1u;
+        p->last_done_ms = 0ull;
+        p->burst_count = 0u;
         p->wake_flushed_count += 1u;
         return true;
     }
@@ -2014,6 +2064,17 @@ static inline void tb376fc_wifi_ps_scan_pacer_note_done(
         return;
     }
     p->last_done_ms = now_ms;
+}
+
+/*
+ * Clamp a pending background RF rescan gate (`gBgRescanAfterMs`) so a stale
+ * sleep-deferral timestamp (up to +20s) can never stall post-wake HW scans.
+ */
+static inline uint64_t tb376fc_wifi_ps_clamp_bg_rescan_after_ms(
+    uint64_t cur_after_ms,
+    uint64_t now_ms) {
+    const uint64_t ceiling = now_ms + TB376FC_WIFI_PS_BG_RESCAN_DELAY_MS;
+    return (cur_after_ms > ceiling) ? ceiling : cur_after_ms;
 }
 
 /*

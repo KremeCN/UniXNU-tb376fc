@@ -4367,6 +4367,12 @@ void testSuite9VcmHysteresisAndRecovery() {
         CHECK(tb376fc_cam_stream_close(&rops, &rrails, &rsctx, &raud) == TB376FC_CAM_OK);
         CHECK(raud.all_off);
     }
+
+    /* UserClient attach IOLog hygiene: emit first attach proof only, curb routine IPC attach spam */
+    CHECK(tb376fc_cam_should_log_uc_attach(0U) == 0);
+    CHECK(tb376fc_cam_should_log_uc_attach(1U) != 0);
+    CHECK(tb376fc_cam_should_log_uc_attach(2U) == 0);
+    CHECK(tb376fc_cam_should_log_uc_attach(173U) == 0);
 }
 
 }  // namespace

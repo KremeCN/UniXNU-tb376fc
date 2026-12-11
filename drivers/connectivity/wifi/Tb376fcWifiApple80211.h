@@ -220,6 +220,13 @@ extern "C" {
 #define TB376FC_A11_ACT_COUNTRY_CHANGED      (1u << 5)
 #define TB376FC_A11_ACT_SCALAR_OUT           (1u << 6)
 #define TB376FC_A11_ACT_CIPHER_KEY_SET       (1u << 7)
+#define TB376FC_A11_ACT_SCAN_INTERACTIVE     (1u << 8)
+
+/* Background OTA RF rescan TTLs & sleep-abort cooldown */
+#define TB376FC_A11_HW_SCAN_TTL_INTERACTIVE_MS  UINT64_C(30000)
+#define TB376FC_A11_HW_SCAN_TTL_UNASSOC_BG_MS   UINT64_C(90000)
+#define TB376FC_A11_HW_SCAN_ABORT_COOLDOWN_MS   UINT64_C(15000)
+#define TB376FC_A11_UNASSOC_INTERACTIVE_STREAK  UINT32_C(3)
 
 /* Portable POSIX errno values used by host tests & XNU alike */
 #define TB376FC_A11_ERR_OK                   0
@@ -287,7 +294,10 @@ typedef struct Tb376fcWifiA11State {
     uint32_t scan_cursor;
     uint32_t beacon_scan_cursor;
     uint32_t scan_generation;
+    uint32_t interactive_scan_hint; /* 1 = next SCAN_REQ uses 30s interactive OTA TTL */
+    uint32_t unassoc_scan_streak;   /* consecutive cached unassociated SCAN_REQs since interactive trigger */
     uint64_t last_hw_scan_ms;
+    uint64_t scan_abort_cooldown_until_ms; /* suppresses immediate bg RF retry after sleep-abort */
 
     uint8_t  sta_mac[6];
     char     country_code[4];   /* e.g. "CN" */
@@ -352,6 +362,16 @@ void tb376fc_wifi_a11_set_aps(
     Tb376fcWifiA11State *st,
     const Tb376fcWifiA11Ap *aps,
     uint32_t count,
+    uint64_t now_ms);
+
+/* Mark the next scan as interactive (30s OTA TTL); optionally clear sleep-abort cooldown. */
+void tb376fc_wifi_a11_note_interactive_scan(
+    Tb376fcWifiA11State *st,
+    uint32_t clear_abort_cooldown);
+
+/* Record a sleep-aborted background RF scan so cached APs enforce a 15s retry cooldown. */
+void tb376fc_wifi_a11_note_hw_scan_aborted(
+    Tb376fcWifiA11State *st,
     uint64_t now_ms);
 
 /* Commit final association outcome (called by WCN7750 worker after 802.11 Auth+Assoc+4-way). */

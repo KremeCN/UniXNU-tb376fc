@@ -136,6 +136,7 @@ void tb376fc_wifi_a11_init(
     st->country_code[3] = '\0';
     st->cur_channel = 1u;
     st->cur_rssi_dbm = -60;
+    st->interactive_scan_hint = 1u;
     st->log_fn = log_fn;
     st->log_ctx = log_ctx;
     if (sta_mac) {
@@ -187,9 +188,34 @@ void tb376fc_wifi_a11_set_aps(
     st->scan_in_progress = 0u;
     st->scan_generation += 1u;
     st->last_hw_scan_ms = now_ms;
+    st->scan_abort_cooldown_until_ms = 0ull;
     st->hw_ready = 1u;
     if (st->state == TB376FC_A11_S_SCAN) {
         st->state = st->associated ? TB376FC_A11_S_RUN : TB376FC_A11_S_INIT;
+    }
+}
+
+void tb376fc_wifi_a11_note_interactive_scan(
+    Tb376fcWifiA11State *st,
+    uint32_t clear_abort_cooldown) {
+    if (!st) return;
+    st->interactive_scan_hint = 1u;
+    st->unassoc_scan_streak = 0u;
+    if (clear_abort_cooldown != 0u) {
+        st->scan_abort_cooldown_until_ms = 0ull;
+    }
+}
+
+void tb376fc_wifi_a11_note_hw_scan_aborted(
+    Tb376fcWifiA11State *st,
+    uint64_t now_ms) {
+    if (!st) return;
+    st->scan_in_progress = 0u;
+    if (st->state == TB376FC_A11_S_SCAN) {
+        st->state = st->associated ? TB376FC_A11_S_RUN : TB376FC_A11_S_INIT;
+    }
+    if (st->ap_count > 0u) {
+        st->scan_abort_cooldown_until_ms = now_ms + TB376FC_A11_HW_SCAN_ABORT_COOLDOWN_MS;
     }
 }
 
@@ -996,8 +1022,16 @@ int tb376fc_wifi_a11_handle_ioctl(
             msg[pos] = '\0';
             st->log_fn(st->log_ctx, msg);
         }
-        if (changed && out_actions) {
-            *out_actions |= TB376FC_A11_ACT_POWER_CHANGED;
+        if (changed) {
+            if (new_pwr != 0u) {
+                tb376fc_wifi_a11_note_interactive_scan(st, 1u);
+            }
+            if (out_actions) {
+                *out_actions |= TB376FC_A11_ACT_POWER_CHANGED;
+                if (new_pwr != 0u) {
+                    *out_actions |= TB376FC_A11_ACT_SCAN_INTERACTIVE;
+                }
+            }
         }
         return TB376FC_A11_ERR_OK;
     }
@@ -1027,24 +1061,48 @@ int tb376fc_wifi_a11_handle_ioctl(
         }
         /* When live WCN7750 APs are already cached, deliver SCAN_DONE quickly (~45ms after
          * SET IOC_10 returns so Apple80211ScanAsync has armed [handle+232]=1) so Settings ->
-         * Wi-Fi populates immediately without blocking 4s; also schedule an async background
-         * over-the-air rescan if the cache is >= 30s old (posts M_SCAN_CACHE_UPDATED). */
+         * Wi-Fi populates immediately without blocking 4s; schedule an async background OTA
+         * rescan after 30s (interactive/associated) or 90s (sustained unassociated background),
+         * honoring any 15s cooldown following a sleep-aborted RF scan. */
         if (st->hw_ready && st->ap_count > 0u) {
+            const uint32_t interactive = (st->associated != 0u || st->interactive_scan_hint != 0u) ? 1u : 0u;
+            const uint64_t hw_ttl_ms = interactive
+                ? TB376FC_A11_HW_SCAN_TTL_INTERACTIVE_MS
+                : TB376FC_A11_HW_SCAN_TTL_UNASSOC_BG_MS;
+            const uint32_t in_abort_cooldown =
+                (st->scan_abort_cooldown_until_ms != 0ull && now_ms < st->scan_abort_cooldown_until_ms) ? 1u : 0u;
+            uint32_t trig_hw = 0u;
+            if (!in_abort_cooldown &&
+                now_ms >= st->last_hw_scan_ms &&
+                (now_ms - st->last_hw_scan_ms) >= hw_ttl_ms) {
+                trig_hw = 1u;
+            }
             if (out_actions) {
                 *out_actions |= TB376FC_A11_ACT_POST_SCAN_DONE_NOW;
-                if (now_ms >= st->last_hw_scan_ms && (now_ms - st->last_hw_scan_ms) >= 30000ull) {
+                if (trig_hw != 0u) {
                     *out_actions |= TB376FC_A11_ACT_START_HW_SCAN;
+                }
+            }
+            if (st->associated == 0u) {
+                if (st->unassoc_scan_streak < 16u) {
+                    st->unassoc_scan_streak += 1u;
+                }
+                if (trig_hw != 0u || st->unassoc_scan_streak >= TB376FC_A11_UNASSOC_INTERACTIVE_STREAK) {
+                    st->interactive_scan_hint = 0u;
                 }
             }
         } else {
             st->scan_in_progress = 1u;
             st->state = TB376FC_A11_S_SCAN;
+            st->interactive_scan_hint = 0u;
             if (out_actions) *out_actions |= TB376FC_A11_ACT_START_HW_SCAN;
         }
         return TB376FC_A11_ERR_OK;
 
     case TB376FC_A11_IOC_SCANCACHE_CLEAR:
         st->scan_cursor = 0u;
+        tb376fc_wifi_a11_note_interactive_scan(st, 1u);
+        if (out_actions) *out_actions |= TB376FC_A11_ACT_SCAN_INTERACTIVE;
         return TB376FC_A11_ERR_OK;
 
     case TB376FC_A11_IOC_ASSOCIATE:
@@ -1119,7 +1177,8 @@ int tb376fc_wifi_a11_handle_ioctl(
         st->state = TB376FC_A11_S_AUTH;
         st->last_assoc_result = TB376FC_A11_ASSOC_RES_UNAVAILABLE; /* pending until HW 4-way finishes */
         st->last_assoc_status = 0u;
-        if (out_actions) *out_actions |= TB376FC_A11_ACT_ASSOC_REQ;
+        tb376fc_wifi_a11_note_interactive_scan(st, 1u);
+        if (out_actions) *out_actions |= (TB376FC_A11_ACT_ASSOC_REQ | TB376FC_A11_ACT_SCAN_INTERACTIVE);
         return TB376FC_A11_ERR_OK;
 
     case TB376FC_A11_IOC_CIPHER_KEY:
@@ -1164,7 +1223,8 @@ int tb376fc_wifi_a11_handle_ioctl(
             st->last_deauth_valid = have_ea ? 1u : 0u;
         }
         tb376fc_wifi_a11_mark_disconnected(st);
-        if (out_actions) *out_actions |= TB376FC_A11_ACT_DISASSOC_REQ;
+        tb376fc_wifi_a11_note_interactive_scan(st, 1u);
+        if (out_actions) *out_actions |= (TB376FC_A11_ACT_DISASSOC_REQ | TB376FC_A11_ACT_SCAN_INTERACTIVE);
         return TB376FC_A11_ERR_OK;
     }
 
@@ -1185,6 +1245,25 @@ int tb376fc_wifi_a11_handle_ioctl(
         }
         return TB376FC_A11_ERR_OK;
 
+    case TB376FC_A11_IOC_DISPLAY_STATE: {
+        uint32_t disp_on = 0u;
+        if (io_buf && len >= 4u) {
+            disp_on = (a11_rd_le32(io_buf) != 0u) ? 1u : 0u;
+        } else if (io_val && *io_val != 0) {
+            disp_on = 1u;
+        }
+        if (disp_on != 0u) {
+            tb376fc_wifi_a11_note_interactive_scan(st, 0u);
+            if (out_actions) *out_actions |= TB376FC_A11_ACT_SCAN_INTERACTIVE;
+        }
+        return TB376FC_A11_ERR_OK;
+    }
+
+    case TB376FC_A11_IOC_APP_STATE:
+        tb376fc_wifi_a11_note_interactive_scan(st, 1u);
+        if (out_actions) *out_actions |= TB376FC_A11_ACT_SCAN_INTERACTIVE;
+        return TB376FC_A11_ERR_OK;
+
     case TB376FC_A11_IOC_POWERSAVE:
     case TB376FC_A11_IOC_PROTMODE:
     case TB376FC_A11_IOC_TXPOWER:
@@ -1194,7 +1273,6 @@ int tb376fc_wifi_a11_handle_ioctl(
     case TB376FC_A11_IOC_ROAM_THRESH:
     case TB376FC_A11_IOC_OFFLOAD_ARP_NDP:
     case TB376FC_A11_IOC_ROAM_PROFILE:
-    case TB376FC_A11_IOC_DISPLAY_STATE:
     case TB376FC_A11_IOC_SET_PROPERTY:
     case TB376FC_A11_IOC_USERSPACE_P2P_OPTS:
     case TB376FC_A11_IOC_DHCP_RENEWAL_DATA:
@@ -1205,7 +1283,6 @@ int tb376fc_wifi_a11_handle_ioctl(
     case TB376FC_A11_IOC_HEARTBEAT:
     case TB376FC_A11_IOC_INTERFACE_SETTING:
     case TB376FC_A11_IOC_EXTERNAL_POWER_STATE:
-    case TB376FC_A11_IOC_APP_STATE:
     case TB376FC_A11_IOC_WIFID_HINT_489:
     case TB376FC_A11_IOC_WOW_LPAS_CONFIG:
     case TB376FC_A11_IOC_INFRA_ENUMERATED:

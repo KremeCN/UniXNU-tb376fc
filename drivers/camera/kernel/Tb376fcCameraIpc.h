@@ -391,6 +391,12 @@ typedef struct Tb376fcCamIpcFocusResp {
 } Tb376fcCamIpcFocusResp;
 TB376FC_CAM_IPC_STATIC_ASSERT(sizeof(Tb376fcCamIpcFocusResp) == 24U, "Tb376fcCamIpcFocusResp must be 24 bytes");
 
+/* Rate-limit routine UserClient attach IOLog (keeps first attach proof while suppressing
+ * per-message IPC log-client churn; real open/setmode/error paths log independently). */
+static inline int tb376fc_cam_should_log_uc_attach(uint32_t client_id) {
+    return (client_id == 1U) ? 1 : 0;
+}
+
 #ifdef __cplusplus
 }
 #endif

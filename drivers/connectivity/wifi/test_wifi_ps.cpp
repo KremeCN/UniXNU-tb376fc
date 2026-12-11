@@ -990,7 +990,8 @@ static void testScanPacerSleep02() {
     assert(tb376fc_wifi_ps_scan_pacer_poll(&sp, TB376FC_WIFI_PS_MODE_OFF, true, 1045ull));
     assert(sp.sleep_deferred_count == 0u && sp.coalesced_count == 0u);
 
-    /* 2) Awake interactive first scan -> instant 45 ms; back-to-back boot storm paced 1000ms -> 2000ms */
+    /* 2) Awake interactive first scan -> instant 45 ms; progressive unassociated backoff:
+     *    burst 1..2 -> 1000ms, burst 3..4 -> 3000ms, burst >= 5 (!associated && aps > 0) -> 8000ms */
     tb376fc_wifi_ps_scan_pacer_init(&sp);
     assert(!tb376fc_wifi_ps_scan_pacer_on_req(&sp, TB376FC_WIFI_PS_MODE_FULL, false, 10000ull, &readyAt));
     assert(readyAt == 10045ull); /* Instant interactive response! */
@@ -1014,39 +1015,91 @@ static void testScanPacerSleep02() {
     assert(tb376fc_wifi_ps_scan_pacer_poll(&sp, TB376FC_WIFI_PS_MODE_FULL, false, 12045ull));
     assert(sp.burst_count == 3u);
 
-    /* Scan #4 at 12060ms -> burst threshold hit -> paced to 12045 + 2000 = 14045ms! */
+    /* Scan #4 at 12060ms -> burst 3 -> paced to 12045 + 3000 = 15045ms */
     assert(!tb376fc_wifi_ps_scan_pacer_on_req(&sp, TB376FC_WIFI_PS_MODE_FULL, false, 12060ull, &readyAt));
-    assert(readyAt == 14045ull);
-    assert(!tb376fc_wifi_ps_scan_pacer_poll(&sp, TB376FC_WIFI_PS_MODE_FULL, false, 14044ull));
-    assert(tb376fc_wifi_ps_scan_pacer_poll(&sp, TB376FC_WIFI_PS_MODE_FULL, false, 14045ull));
+    assert(readyAt == 15045ull);
+    assert(!tb376fc_wifi_ps_scan_pacer_poll(&sp, TB376FC_WIFI_PS_MODE_FULL, false, 15044ull));
+    assert(tb376fc_wifi_ps_scan_pacer_poll(&sp, TB376FC_WIFI_PS_MODE_FULL, false, 15045ull));
+    assert(sp.burst_count == 4u);
 
-    /* After >= 4000ms quiet (18045ms), next interactive Settings->Wi-Fi scan snaps right back to 45 ms! */
-    assert(!tb376fc_wifi_ps_scan_pacer_on_req(&sp, TB376FC_WIFI_PS_MODE_FULL, false, 18045ull, &readyAt));
-    assert(readyAt == 18090ull && sp.burst_count == 0u);
-    assert(tb376fc_wifi_ps_scan_pacer_poll(&sp, TB376FC_WIFI_PS_MODE_FULL, false, 18090ull));
+    /* Scan #5 at 15060ms -> burst 4 -> paced to 15045 + 3000 = 18045ms (burst reaches 5) */
+    assert(!tb376fc_wifi_ps_scan_pacer_on_req(&sp, TB376FC_WIFI_PS_MODE_FULL, false, 15060ull, &readyAt));
+    assert(readyAt == 18045ull);
+    assert(tb376fc_wifi_ps_scan_pacer_poll(&sp, TB376FC_WIFI_PS_MODE_FULL, false, 18045ull));
+    assert(sp.burst_count == 5u);
 
-    /* 3) S2Idle sleep (asleep=true): ZERO M_SCAN_DONE wakeups during 15s sleep, immediate flush on wake! */
-    assert(!tb376fc_wifi_ps_scan_pacer_on_req(&sp, TB376FC_WIFI_PS_MODE_FULL, true, 30000ull, &readyAt));
-    assert(readyAt == 50000ull && sp.deferred_in_sleep == 1u && sp.sleep_deferred_count == 1u);
+    /* Scan #6 at 18060ms (sustained unassociated bg, ap_count > 0) -> paced to 18045 + 8000 = 26045ms! */
+    assert(!tb376fc_wifi_ps_scan_pacer_on_req_ex(
+        &sp, TB376FC_WIFI_PS_MODE_FULL, false, false, 38u, 18060ull, &readyAt));
+    assert(readyAt == 26045ull);
+    assert(!tb376fc_wifi_ps_scan_pacer_poll(&sp, TB376FC_WIFI_PS_MODE_FULL, false, 26044ull));
+    assert(tb376fc_wifi_ps_scan_pacer_poll(&sp, TB376FC_WIFI_PS_MODE_FULL, false, 26045ull));
+    assert(sp.burst_count == 6u);
+
+    /* Associated burst >= 5 stays capped at 3000ms (never 8000ms)! */
+    assert(!tb376fc_wifi_ps_scan_pacer_on_req_ex(
+        &sp, TB376FC_WIFI_PS_MODE_FULL, false, true, 38u, 26060ull, &readyAt));
+    assert(readyAt == 29045ull);
+    assert(tb376fc_wifi_ps_scan_pacer_poll(&sp, TB376FC_WIFI_PS_MODE_FULL, false, 29045ull));
+    assert(sp.burst_count == 7u);
+
+    /* Empty cache (ap_count == 0) always snaps to instant 45ms even mid-burst! */
+    assert(!tb376fc_wifi_ps_scan_pacer_on_req_ex(
+        &sp, TB376FC_WIFI_PS_MODE_FULL, false, false, 0u, 29060ull, &readyAt));
+    assert(readyAt == 29105ull && sp.burst_count == 0u);
+    assert(tb376fc_wifi_ps_scan_pacer_poll(&sp, TB376FC_WIFI_PS_MODE_FULL, false, 29105ull));
+
+    /* Interactive reset during an already-pending 8000ms scan pulls deadline forward to now + 45ms! */
+    sp.burst_count = 6u;
+    sp.last_done_ms = 29105ull;
+    assert(!tb376fc_wifi_ps_scan_pacer_on_req_ex(
+        &sp, TB376FC_WIFI_PS_MODE_FULL, false, false, 40u, 29200ull, &readyAt));
+    assert(readyAt == 37105ull);
+    tb376fc_wifi_ps_scan_pacer_reset_interactive(&sp, 29500ull);
+    assert(sp.burst_count == 0u && sp.last_done_ms == 0ull && sp.ready_at_ms == 29545ull);
+    assert(sp.interactive_reset_count == 1u);
+    assert(!tb376fc_wifi_ps_scan_pacer_poll(&sp, TB376FC_WIFI_PS_MODE_FULL, false, 29544ull));
+    assert(tb376fc_wifi_ps_scan_pacer_poll(&sp, TB376FC_WIFI_PS_MODE_FULL, false, 29545ull));
+
+    /* After >= 15000ms quiet (44545ms), next interactive Settings->Wi-Fi scan snaps right back to 45 ms! */
+    sp.burst_count = 6u;
+    assert(!tb376fc_wifi_ps_scan_pacer_on_req(&sp, TB376FC_WIFI_PS_MODE_FULL, false, 44545ull, &readyAt));
+    assert(readyAt == 44590ull && sp.burst_count == 0u);
+    assert(tb376fc_wifi_ps_scan_pacer_poll(&sp, TB376FC_WIFI_PS_MODE_FULL, false, 44590ull));
+
+    /* 3) S2Idle sleep (asleep=true): ZERO M_SCAN_DONE wakeups during 15s sleep, immediate flush + burst reset on wake! */
+    assert(!tb376fc_wifi_ps_scan_pacer_on_req(&sp, TB376FC_WIFI_PS_MODE_FULL, true, 50000ull, &readyAt));
+    assert(readyAt == 70000ull && sp.deferred_in_sleep == 1u && sp.sleep_deferred_count == 1u);
     /* Repeated wifid SET ioc=10 calls during sleep coalesce without shortening deadline */
-    assert(tb376fc_wifi_ps_scan_pacer_on_req(&sp, TB376FC_WIFI_PS_MODE_FULL, true, 32000ull, &readyAt));
-    assert(readyAt == 50000ull && sp.sleep_deferred_count == 2u && sp.coalesced_count == 2u);
-    for (uint64_t t = 30050ull; t <= 45000ull; t += 2000ull) {
+    assert(tb376fc_wifi_ps_scan_pacer_on_req(&sp, TB376FC_WIFI_PS_MODE_FULL, true, 52000ull, &readyAt));
+    assert(readyAt == 70000ull && sp.sleep_deferred_count == 2u && sp.coalesced_count == 2u);
+    /* Interactive reset while deferred_in_sleep must NOT pull the sleep-deferred scan forward */
+    tb376fc_wifi_ps_scan_pacer_reset_interactive(&sp, 55000ull);
+    assert(sp.ready_at_ms == 70000ull && sp.deferred_in_sleep == 1u);
+    for (uint64_t t = 50050ull; t <= 65000ull; t += 2000ull) {
         assert(!tb376fc_wifi_ps_scan_pacer_poll(&sp, TB376FC_WIFI_PS_MODE_FULL, true, t));
     }
-    /* Panel wakes at t=45500ms -> IMMEDIATE wake flush! */
-    assert(tb376fc_wifi_ps_scan_pacer_poll(&sp, TB376FC_WIFI_PS_MODE_FULL, false, 45500ull));
-    assert(sp.wake_flushed_count == 1u && sp.pending == 0u && sp.deferred_in_sleep == 0u);
+    /* Panel wakes at t=65500ms -> IMMEDIATE wake flush & instant 45ms next scan! */
+    assert(tb376fc_wifi_ps_scan_pacer_poll(&sp, TB376FC_WIFI_PS_MODE_FULL, false, 65500ull));
+    assert(sp.wake_flushed_count == 1u && sp.pending == 0u && sp.deferred_in_sleep == 0u && sp.burst_count == 0u);
+    assert(!tb376fc_wifi_ps_scan_pacer_on_req(&sp, TB376FC_WIFI_PS_MODE_FULL, false, 65600ull, &readyAt));
+    assert(readyAt == 65645ull);
+    assert(tb376fc_wifi_ps_scan_pacer_poll(&sp, TB376FC_WIFI_PS_MODE_FULL, false, 65645ull));
 
     /* 4) Sleep-entry boundary race: scan armed awake (now+45ms), system enters S2Idle before firing -> upgraded to sleep defer */
-    assert(!tb376fc_wifi_ps_scan_pacer_on_req(&sp, TB376FC_WIFI_PS_MODE_FULL, false, 60000ull, &readyAt));
-    assert(readyAt == 60045ull && sp.deferred_in_sleep == 0u);
-    assert(!tb376fc_wifi_ps_scan_pacer_poll(&sp, TB376FC_WIFI_PS_MODE_FULL, true, 60020ull));
-    assert(sp.deferred_in_sleep == 1u && sp.ready_at_ms == 80020ull);
-    assert(!tb376fc_wifi_ps_scan_pacer_poll(&sp, TB376FC_WIFI_PS_MODE_FULL, true, 75000ull));
+    assert(!tb376fc_wifi_ps_scan_pacer_on_req(&sp, TB376FC_WIFI_PS_MODE_FULL, false, 90000ull, &readyAt));
+    assert(readyAt == 90045ull && sp.deferred_in_sleep == 0u);
+    assert(!tb376fc_wifi_ps_scan_pacer_poll(&sp, TB376FC_WIFI_PS_MODE_FULL, true, 90020ull));
+    assert(sp.deferred_in_sleep == 1u && sp.ready_at_ms == 110020ull);
+    assert(!tb376fc_wifi_ps_scan_pacer_poll(&sp, TB376FC_WIFI_PS_MODE_FULL, true, 105000ull));
     /* Long sleep ceiling (20s) eventually fires once so wifid never hits a scan watchdog */
-    assert(tb376fc_wifi_ps_scan_pacer_poll(&sp, TB376FC_WIFI_PS_MODE_FULL, true, 80020ull));
+    assert(tb376fc_wifi_ps_scan_pacer_poll(&sp, TB376FC_WIFI_PS_MODE_FULL, true, 110020ull));
     assert(sp.pending == 0u && sp.deferred_in_sleep == 0u);
+
+    /* 5) Post-wake gBgRescanAfterMs clamp: stale +20s sleep-deferral timestamp clamps to now + 1800ms */
+    assert(tb376fc_wifi_ps_clamp_bg_rescan_after_ms(71800ull, 55000ull) == 56800ull);
+    assert(tb376fc_wifi_ps_clamp_bg_rescan_after_ms(56000ull, 55000ull) == 56000ull);
+    assert(tb376fc_wifi_ps_clamp_bg_rescan_after_ms(0ull, 55000ull) == 0ull);
 }
 
 static void testInterruptibleWakeAndScanAbortPolish() {

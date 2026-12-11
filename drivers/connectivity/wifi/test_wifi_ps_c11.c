@@ -49,7 +49,16 @@ int main(void) {
         assert(tb376fc_wifi_ps_scan_pacer_on_req(&sp, TB376FC_WIFI_PS_MODE_FULL, true, 11000ull, &ready_at));
         assert(!tb376fc_wifi_ps_scan_pacer_poll(&sp, TB376FC_WIFI_PS_MODE_FULL, true, 18000ull));
         assert(tb376fc_wifi_ps_scan_pacer_poll(&sp, TB376FC_WIFI_PS_MODE_FULL, false, 18500ull));
-        assert(sp.wake_flushed_count == 1u && sp.coalesced_count == 1u);
+        assert(sp.wake_flushed_count == 1u && sp.coalesced_count == 1u && sp.burst_count == 0u);
+        sp.burst_count = TB376FC_WIFI_PS_SCAN_DONE_UNASSOC_BG_THRESH;
+        sp.last_done_ms = 20000ull;
+        assert(!tb376fc_wifi_ps_scan_pacer_on_req_ex(
+            &sp, TB376FC_WIFI_PS_MODE_FULL, false, false, 16u, 20100ull, &ready_at));
+        assert(ready_at == 20000ull + TB376FC_WIFI_PS_SCAN_DONE_UNASSOC_BG_MS);
+        tb376fc_wifi_ps_scan_pacer_reset_interactive(&sp, 20200ull);
+        assert(sp.burst_count == 0u && sp.ready_at_ms == 20245ull && sp.interactive_reset_count == 1u);
+        assert(tb376fc_wifi_ps_clamp_bg_rescan_after_ms(42000ull, 20200ull) ==
+               20200ull + TB376FC_WIFI_PS_BG_RESCAN_DELAY_MS);
     }
 
     assert(!tb376fc_wifi_ps_should_wake_svc_on_ioctl(
