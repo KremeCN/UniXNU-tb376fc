@@ -212,13 +212,24 @@ int  tb376fc_camera_start(void);
 void tb376fc_camera_will_sleep(void);
 
 /* --------------------------------------------------------------------------
- * 10. Cross-Subsystem Weak/Optional Integration Hooks
- *     Implemented by sibling drivers (GPU, IMU, haptics) when linked
+ * 10. Adreno 825 GPU Kernel Mode Driver & Thermal Governor
+ *     Defined in drivers/gpu/kmd/Tb376fcAdreno825*.cpp
+ * -------------------------------------------------------------------------- */
+extern volatile uint32_t tb376fc_epss_row0_active;
+
+int      tb376fc_gpu_provider_start(void);
+uint32_t tb376fc_gpu_get_pwr_telemetry(uint8_t *out_opp);
+bool     native_adreno_fences(uint32_t *submitted, uint32_t *retired);
+bool     native_adreno_fences_detail(uint32_t *submitted, uint32_t *retired, uint32_t *last_ts);
+void     tb376fc_a825_mark_dpu_scanout_pa(uint64_t pa0);
+
+/* --------------------------------------------------------------------------
+ * 11. Cross-Subsystem Weak/Optional Integration Hooks
+ *     Implemented by sibling drivers (sensors/IMU, haptics) when linked
  *     into a unified kernel image.
  * -------------------------------------------------------------------------- */
 int      tb376fc_imu_start(void);
 int      tb376fc_vib_probe_run(void);
-uint32_t tb376fc_gpu_get_pwr_telemetry(uint8_t *out_opp);
 
 #ifdef __cplusplus
 } /* extern "C" */

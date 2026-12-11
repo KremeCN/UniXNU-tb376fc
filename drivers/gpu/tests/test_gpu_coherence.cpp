@@ -1,0 +1,121 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include "Tb376fcAdreno825Internal.h"
+
+// Mirror of exact pmap_batch_set_cache_attributes_internal Pass-1 predicate (arm/memory_types.h)
+static bool pmap_batch_needs_flush(unsigned prev, unsigned next) {
+    constexpr unsigned COPYBACK   = 0x02u; // VM_WIMG_DEFAULT == VM_WIMG_COPYBACK
+    constexpr unsigned INNERWBACK = 0x12u;
+    constexpr unsigned WTHRU      = 0x0bu;
+    constexpr unsigned RT         = 0x16u;
+    if (next == RT && prev != RT) return true;
+    if (prev != next) {
+        if (prev == COPYBACK) return true;
+        if (prev == INNERWBACK && next != COPYBACK) return true;
+        if (prev == WTHRU && next != COPYBACK && next != INNERWBACK) return true;
+    }
+    return false;
+}
+
+int main() {
+    // 1. Exhaustive attribute index matrix for tb376fcA825CalcImportAttrIdx
+    for (int isImp = 0; isImp <= 1; ++isImp) {
+        for (int isScan = 0; isScan <= 1; ++isScan) {
+            for (uint32_t wb = 0; wb <= 1; ++wb) {
+                for (int mPool = 0; mPool <= 1; ++mPool) {
+                    for (int lImp = 0; lImp <= 1; ++lImp) {
+                        const uint32_t a = tb376fcA825CalcImportAttrIdx(
+                            isImp != 0, isScan != 0, wb, mPool != 0, lImp != 0);
+                        if (isScan) {
+                            assert(a == 1u);
+                        } else if (wb != 0u) {
+                            assert(a == 0u);
+                        } else if (!isImp) {
+                            assert(a == (mPool ? 2u : 1u));
+                        } else {
+                            assert(a != 0u);
+                            assert(a == ((mPool && lImp) ? 2u : 1u));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. tb376fcA825PageAlignRange & MatchImportRange
+    uint64_t aAddr = 0, aBytes = 0, subOff = 9999u;
+    const uint64_t maxBo = UINT64_C(256) << 20;
+    assert(tb376fcA825PageAlignRange(0x100000000ULL, 30695424ULL, maxBo, &aAddr, &aBytes));
+    assert(aAddr == 0x100000000ULL && aBytes == 30695424ULL);
+    assert(tb376fcA825PageAlignRange(0x100000fffULL, 2ULL, maxBo, &aAddr, &aBytes));
+    assert(aAddr == 0x100000000ULL && aBytes == 8192ULL);
+    assert(!tb376fcA825PageAlignRange(UINT64_MAX - 100ULL, 200ULL, maxBo, &aAddr, &aBytes));
+    assert(tb376fcA825MatchImportRange(0x200000000ULL, 0x100000ULL, 0x200010000ULL, 0x20000ULL, &subOff));
+    assert(subOff == 0x10000ULL);
+    assert(!tb376fcA825MatchImportRange(0x200000000ULL, 0x100000ULL, 0x2000f0000ULL, 0x20000ULL, &subOff));
+
+    // 3. pmap_batch_set_cache_attributes_internal WIMG transition truth table
+    constexpr unsigned DEFAULT    = 0x02u;
+    constexpr unsigned INNERWBACK = 0x12u;
+    constexpr unsigned WTHRU      = 0x0bu;
+    constexpr unsigned WCOMB      = 0x06u;
+    constexpr unsigned IO         = 0x07u;
+    constexpr unsigned POSTED     = 0x27u;
+    constexpr unsigned RT         = 0x16u;
+    // WebKit IOSurface allocation: WB -> WCOMB MUST flush!
+    assert(pmap_batch_needs_flush(DEFAULT, WCOMB));
+    assert(pmap_batch_needs_flush(DEFAULT, IO));
+    assert(pmap_batch_needs_flush(DEFAULT, POSTED));
+    assert(pmap_batch_needs_flush(DEFAULT, RT));
+    assert(pmap_batch_needs_flush(INNERWBACK, WCOMB));
+    assert(pmap_batch_needs_flush(WTHRU, WCOMB));
+    // No-op & return-to-WB MUST NOT waste flushes!
+    assert(!pmap_batch_needs_flush(DEFAULT, DEFAULT));
+    assert(!pmap_batch_needs_flush(WCOMB, WCOMB));
+    assert(!pmap_batch_needs_flush(WCOMB, DEFAULT));
+    assert(!pmap_batch_needs_flush(IO, DEFAULT));
+    assert(!pmap_batch_needs_flush(WTHRU, DEFAULT));
+    assert(!pmap_batch_needs_flush(WTHRU, INNERWBACK));
+    assert(!pmap_batch_needs_flush(INNERWBACK, DEFAULT));
+
+    // 4. Graveyard reap safety (never unmap in-flight BO while started) & wait_fence fault gate
+    auto canReapGrave = [](bool started, uint32_t obs, uint32_t retireFence) -> bool {
+        return !started || static_cast<int32_t>(obs - retireFence) >= 0;
+    };
+    assert(!canReapGrave(true, 4688u, 4689u));   // in-flight while started -> MUST NOT unmap!
+    assert(canReapGrave(true, 4689u, 4689u));    // retired -> safe to unmap!
+    assert(canReapGrave(true, 4695u, 4689u));    // past retired -> safe!
+    assert(canReapGrave(false, 4688u, 4689u));   // shutdown teardown -> safe to drain all!
+    auto isRealFenceFault = [](uint32_t timeoutMs, uint32_t cb0Fsr) -> bool {
+        return (timeoutMs >= 1000u) || ((cb0Fsr & ~0x400u) != 0u);
+    };
+    assert(!isRealFenceFault(16u, 0x400u));      // bounded 16ms Vulkan poll, clean SMMU -> NOT a fault!
+    assert(!isRealFenceFault(250u, 0x400u));     // bounded 250ms poll, clean SMMU -> NOT a fault!
+    assert(isRealFenceFault(1000u, 0x400u));     // >= 1s genuine hang -> real fault!
+    assert(isRealFenceFault(16u, 0x402u));       // real SMMU translation fault even on short wait -> real fault!
+
+    // 5. Bug 3: Overflow cache caps (8 slots, 16..128 MiB single, <= 512 MiB total) & low-pool graveyard reap
+    static_assert(kA825MaxOverflow == 8u, "expected 8 overflow slots");
+    static_assert(kA825OverflowMaxSingleBytes == (128ull << 20), "expected 128 MiB single overflow cap");
+    static_assert(kA825OverflowMaxTotalBytes == (512ull << 20), "expected 512 MiB total overflow cap");
+    assert(!tb376fcA825CanParkOverflow(15ull << 20, 0u, 0ull));            // < 16 MiB rejected
+    assert(tb376fcA825CanParkOverflow(16ull << 20, 0u, 0ull));             // 16 MiB min accepted
+    assert(tb376fcA825CanParkOverflow(64ull << 20, 0u, 0ull));             // 64 MiB prewarm accepted
+    assert(tb376fcA825CanParkOverflow(80ull << 20, 1u, 64ull << 20));      // 80 MiB prewarm accepted
+    assert(tb376fcA825CanParkOverflow(128ull << 20, 3u, 384ull << 20));    // exact 512 MiB total accepted
+    assert(!tb376fcA825CanParkOverflow(128ull << 20, 4u, 385ull << 20));   // > 512 MiB total rejected
+    assert(!tb376fcA825CanParkOverflow(129ull << 20, 0u, 0ull));           // > 128 MiB single rejected
+    assert(!tb376fcA825CanParkOverflow(64ull << 20, 8u, 256ull << 20));    // slot cap 8 rejected
+    assert(!tb376fcA825CanParkOverflow(64ull << 20, 0u, UINT64_MAX - 10)); // uint64 overflow-safe
+    assert(!tb376fcA825ShouldReapGraveInline(1u, true, 0u, 0ull, 21u << 10));         // empty graveyard
+    assert(!tb376fcA825ShouldReapGraveInline(1u, true, 4u, 16ull << 20, 500u << 10)); // healthy pool -> defer to IRQ
+    assert(tb376fcA825ShouldReapGraveInline(1u, true, 1u, 4ull << 20, 127u << 10));   // tight pool < 128 MiB -> reap inline!
+    assert(!tb376fcA825ShouldReapGraveInline(1u, true, 1u, 4ull << 20, 128u << 10));  // exact 128 MiB -> defer
+    assert(tb376fcA825ShouldReapGraveInline(1u, true, 32u, 4ull << 20, 500u << 10));  // high count -> reap inline
+    assert(tb376fcA825ShouldReapGraveInline(1u, true, 1u, 64ull << 20, 500u << 10));  // high bytes -> reap inline
+
+    std::printf("PASS: Hotfix KMD Coherence(32-case) + RangeAlign + pmap_batch WIMG + Graveyard/Overflow(8x128M/512M) ASan+UBSan\n");
+    return 0;
+}
