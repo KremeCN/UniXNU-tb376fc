@@ -224,12 +224,26 @@ bool     native_adreno_fences_detail(uint32_t *submitted, uint32_t *retired, uin
 void     tb376fc_a825_mark_dpu_scanout_pa(uint64_t pa0);
 
 /* --------------------------------------------------------------------------
- * 11. Cross-Subsystem Weak/Optional Integration Hooks
- *     Implemented by sibling drivers (sensors/IMU, haptics) when linked
- *     into a unified kernel image.
+ * 11. Sensors (QSH IMU, Hall/ALS/Orientation) & Input (Touch, Stylus, Keys)
+ *     Defined in drivers/sensors/ and drivers/input/
  * -------------------------------------------------------------------------- */
-int      tb376fc_imu_start(void);
-int      tb376fc_vib_probe_run(void);
+extern volatile uint32_t tb376fc_imu_last_orient;
+extern volatile uint32_t tb376fc_als_live_samples;
+extern volatile uint32_t tb376fc_keys_pressed_mask;
+extern volatile uint32_t tb376fc_keys_hid_reports_sent;
+extern volatile uint32_t native_touch_seq;
+
+int  tb376fc_imu_start(void);
+int  tb376fc_imu_inject_orientation(uint8_t orient);
+void tb376fc_imu_clear_injection(void);
+int  tb376fc_spmi_keys_inject_power(uint32_t hold_ms);
+
+/* --------------------------------------------------------------------------
+ * 12. Cross-Subsystem Weak/Optional Integration Hooks
+ *     Implemented by companion drivers (haptics) when linked into a unified
+ *     kernel image.
+ * -------------------------------------------------------------------------- */
+int  tb376fc_vib_probe_run(void);
 
 #ifdef __cplusplus
 } /* extern "C" */

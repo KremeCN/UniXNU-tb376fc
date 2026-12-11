@@ -1,0 +1,42 @@
+# TB376FC Input Drivers (Novatek Touch, Active Stylus & SPMI Keys)
+
+This directory contains the freestanding XNU touchscreen, active stylus, and physical button drivers for the **Lenovo Xiaoxin Pad Pro 13 (TB376FC / Qualcomm SM8735P)**:
+
+- **Novatek NT36536 TDDI Touch, LPWG & Active Stylus (`touch/`)**:
+  - `Tb376fcNovatekTouch.{h,cpp}`, `Tb376fcNt36536Protocol.h`, `Tb376fcQupGpiSpi.h`, `Tb376fcRpmhTcs.h`: QUP GPI SPI controller transport, NT36536 multi-touch frame parser, `IOHIDDevice` digitizer service, and hold/coordinate filter (`Tb376fcTouchFilter.h`).
+  - `Tb376fcTddiLpwg.h`, `Tb376fcTapWake.h`: Low-Power Wakeup Gesture (LPWG) sleep/wake controller with SmartCover closed-lid interlock, GPIO 176 wake latch, and display sleep-teardown guard.
+  - `Tb376fcStylus.h`: Active stylus (AP501U) tilt/azimuth/pressure/button decoder, palm rejection, and 120 Hz ProMotion boost integration.
+
+- **SPMI v7.0.2 Physical Power/Volume Keys & PSCI Halt/Restart (`keys/`)**:
+  - `Tb376fcSpmiKeys.{h,cpp}`: Strictly read-only SPMI observer polling for PMK8550/PM8550 physical Power/Vol+/Vol- keys (`0x0C/0x30`, `0xE9`, `0xEA`), debounce, synthetic Power-key injection with cooldown guard, standby Hall-poll piggyback, emergency reboot chord, and PSCI SMC shutdown/restart handler.
+
+## Boot Arguments
+
+- `tb376fc-touch-lpwg=0|1` — Disable (`0`) or enable (`1`) NT36536 TDDI LPWG sleep/wake.
+- `tb376fc-tap-wake=0|1|2` — Disable (`0`), single-tap (`1`), or double-tap (`2`) wake.
+
+## Host ASan + UBSan Unit Tests
+
+From the repository root (all 4 standalone suites compile with `-Wall -Wextra -Werror -fsanitize=address,undefined`):
+
+```bash
+TCH=drivers/input/touch
+KEY=drivers/input/keys
+
+# 1. Tap-to-Wake & SmartCover interlock (8 assertions)
+clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
+  -I$TCH $TCH/test_tap_wake.cpp -o /tmp/test_tap_wake && /tmp/test_tap_wake
+
+# 2. Active Stylus tilt/pressure/palm rejection (14 suites)
+clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
+  -I$TCH $TCH/test_stylus.cpp -o /tmp/test_stylus && /tmp/test_stylus
+
+# 3. NT36536 TDDI LPWG & sleep-teardown guard (9 suites)
+clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
+  -I$TCH $TCH/test_tddi_lpwg.cpp -o /tmp/test_tddi_lpwg && /tmp/test_tddi_lpwg
+
+# 4. SPMI v7.0.2 Physical Keys & PSCI Shutdown/Restart (8 tests)
+clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
+  -DTB376FC_KEYS_HOST_TEST=1 -I$KEY -Idrivers/common \
+  $KEY/Tb376fcSpmiKeys.cpp $KEY/test_spmi_keys.cpp -o /tmp/test_spmi_keys && /tmp/test_spmi_keys
+```
