@@ -176,17 +176,37 @@ int      tb376fc_sdcard_start(void);
 void     tb376fc_ufs_persist_wake(void);
 
 /* --------------------------------------------------------------------------
- * 8. Cross-Subsystem Weak/Optional Integration Hooks
- *    Implemented by sibling drivers (display, DP Alt-Mode, GPU, IMU, camera,
- *    haptics) when linked into a unified kernel image.
+ * 8. Display (DPU / ProMotion / Backlight) & DisplayPort Alt-Mode / DP Audio
+ *    Defined in drivers/display/{dpu,dp}/
+ * -------------------------------------------------------------------------- */
+extern volatile uint32_t tb376fc_display_panel_powered;
+extern volatile uint32_t tb376fc_display_dcs_asleep;
+extern volatile uint32_t tb376fc_display_dsi_ulps;
+extern volatile uint32_t tb376fc_dfps_active_hz;
+extern volatile uint32_t tb376fc_dfps_uflow0;
+extern volatile uint32_t tb376fc_dfps_uflow1;
+extern volatile uint32_t tb376fc_s2idle_current_state;
+extern volatile uint32_t tb376fc_bl_ready;
+extern volatile uint32_t tb376fc_bl_level;
+extern volatile uint32_t tb376fc_bl_svc_registered;
+
+int      tb376fc_display_set_brightness(uint32_t level);
+int      tb376fc_bl_set_panel_power(uint32_t active);
+void     tb376fc_bl_on_display_client_open(void);
+uint32_t tb376fc_dpu_llcc_is_active(void);
+int      tb376fc_dp_altmode_start(void);
+void     tb376fc_dp_altmode_stop(void);
+void     tb376fc_dp_audio_note_speaker_uc(uint32_t type, int rc, int pid, const char *proc_name);
+
+/* --------------------------------------------------------------------------
+ * 9. Cross-Subsystem Weak/Optional Integration Hooks
+ *    Implemented by sibling drivers (GPU, IMU, camera, haptics) when linked
+ *    into a unified kernel image.
  * -------------------------------------------------------------------------- */
 int      tb376fc_imu_start(void);
 int      tb376fc_camera_start(void);
 void     tb376fc_camera_will_sleep(void);
 int      tb376fc_vib_probe_run(void);
-int      tb376fc_dp_altmode_start(void);
-void     tb376fc_dp_altmode_stop(void);
-void     tb376fc_dp_audio_note_speaker_uc(uint32_t type, int rc, int pid, const char *proc_name);
 uint32_t tb376fc_gpu_get_pwr_telemetry(uint8_t *out_opp);
 
 #ifdef __cplusplus
