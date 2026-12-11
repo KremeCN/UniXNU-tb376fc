@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Unified host test, header syntax, and repository hygiene runner for UniXNU-tb376fc.
 
-Compiles and executes all 44 standalone driver ASan+UBSan suites, strict ISO C11/C++17
+Compiles and executes all 45 standalone driver ASan+UBSan suites, strict ISO C11/C++17
 header checks, and repository hygiene gates strictly inside a temporary directory
 (leaving zero build artifacts in the working tree).
 """
@@ -635,6 +635,16 @@ def _build_registry() -> list[SuiteSpec]:
             defines=("TB376FC_A825_HOST_TEST=1",),
             includes=("drivers/gpu/kmd",),
             sources=("drivers/gpu/tests/test_gpu_guard.cpp", "drivers/gpu/kmd/Tb376fcAdreno825ZapScanout.cpp"),
+            env=(("ASAN_OPTIONS", "detect_leaks=0"),),
+        ),
+        SuiteSpec(
+            name="test_gpu_metal_addon",
+            subsystem="gpu",
+            kind="test",
+            description="AdrenoMetal, Turnip, metal2vulkan & Lock Screen clock 9-suite host verifier",
+            extra_flags=("-O2", "-pthread"),
+            includes=("drivers/gpu/metal",),
+            sources=("drivers/gpu/metal/test_gpu_addon.cpp",),
             env=(("ASAN_OPTIONS", "detect_leaks=0"),),
         ),
 

@@ -1,0 +1,401 @@
+diff --git a/DarwinBootPkg/Driver/BootVideo.h b/DarwinBootPkg/Driver/BootVideo.h
+index 2bbb634..b8f8496 100644
+--- a/DarwinBootPkg/Driver/BootVideo.h
++++ b/DarwinBootPkg/Driver/BootVideo.h
+@@ -6,6 +6,23 @@
+ #include <Library/BaseMemoryLib.h>
+ #include <Protocol/GraphicsOutput.h>
+ 
++STATIC
++UINT64
++DarwinBootVideoDisplayMode (CONST CHAR8 *CommandLine)
++{
++  CONST CHAR8 *Token;
++
++  if (CommandLine == NULL) { return 1; }
++  while (*CommandLine != 0) {
++    while ((*CommandLine == ' ') || ((*CommandLine >= '\t') && (*CommandLine <= '\r'))) { CommandLine++; }
++    Token = CommandLine;
++    while ((*CommandLine != 0) && (*CommandLine != ' ') &&
++           !((*CommandLine >= '\t') && (*CommandLine <= '\r'))) { CommandLine++; }
++    if ((CommandLine - Token == 2) && (Token[0] == '-') && (Token[1] == 'v')) { return 0; }
++  }
++  return 1;
++}
++
+ STATIC
+ EFI_STATUS
+ DarwinBootVideoFromGop (CONST EFI_GRAPHICS_OUTPUT_PROTOCOL *Gop, UINT64 Video[6])
+diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot.c
+index 0d76d14..910deb8 100644
+--- a/DarwinBootPkg/Driver/DarwinBoot.c
++++ b/DarwinBootPkg/Driver/DarwinBoot.c
+@@ -5,6 +5,7 @@
+ #include <Library/BaseMemoryLib.h>
+ #include <Library/DebugLib.h>
+ #include <Library/MemoryAllocationLib.h>
++#include <Library/PcdLib.h>
+ #include <Library/UefiBootServicesTableLib.h>
+ #include <Library/PrintLib.h>
+ #include <Library/UefiLib.h>
+@@ -15,6 +16,7 @@
+ #include <Protocol/LoadedImage.h>
+ #include <Protocol/GraphicsOutput.h>
+ #include <Protocol/SimpleFileSystem.h>
++#include <Library/ZBootLz1.h>
+ #include "BootArgs.h"
+ #include "BootVideo.h"
+ #include "PackedRamdisk.h"
+@@ -129,6 +131,19 @@ Done:
+   return Status;
+ }
+ 
++STATIC
++EFI_STATUS
++ReadFileRawCb (
++  VOID          *Context,
++  CONST CHAR16  *Path,
++  UINTN         Limit,
++  VOID          **Data,
++  UINTN         *Size
++  )
++{
++  return ReadFile ((EFI_FILE_PROTOCOL *)Context, Path, Limit, Data, Size);
++}
++
+ STATIC
+ EFI_STATUS
+ ParseKernelHeader (CONST UINT8 *Data, UINTN Size, UINTN Header, KERNEL *Kernel)
+@@ -255,7 +270,7 @@ ParseKernel (CONST UINT8 *Data, UINTN Size, KERNEL *Kernel)
+       if ((Index - Name == sizeof ("com.apple.kernel") - 1) &&
+           (CompareMem (Data + Offset + Name, "com.apple.kernel", sizeof ("com.apple.kernel")) == 0)) {
+         if (Found || (U32 (Data + Header + 12) != 2) ||
+-            (U32 (Data + Header + 8) != U32 (Data + 8)) ||
++            ((U32 (Data + Header + 8) & 0x00ffffff) != (U32 (Data + 8) & 0x00ffffff)) ||
+             ((U32 (Data + Header + 24) & 0x80000000) == 0)) { return EFI_LOAD_ERROR; }
+         Found = TRUE;
+         Status = ParseKernelHeader (Data, Size, Header, &Member);
+@@ -418,27 +433,40 @@ STATIC
+ BOOLEAN
+ ValidTrustCaches (CONST UINT8 *Data, UINTN Size)
+ {
+-  UINTN Count;
+-  UINTN Index;
+-  UINTN Start;
+-  UINTN End;
+-  UINTN Entries;
+-  UINTN Entry;
++  UINTN  Count;
++  UINTN  Index;
++  UINTN  Start;
++  UINTN  End;
++  UINT32 Version;
++  UINTN  Stride;
++  UINTN  Entries;
++  UINTN  Entry;
+ 
+-  if (Size < 8) { return FALSE; }
++  if ((Data == NULL) || (Size < 8)) { return FALSE; }
+   Count = U32 (Data);
+   if ((Count == 0) || (Count > 128) || (Count > (Size - 4) / 4)) { return FALSE; }
+   for (Index = 0; Index < Count; Index++) {
+     Start = U32 (Data + 4 + Index * 4);
+     End = (Index + 1 < Count) ? U32 (Data + 8 + Index * 4) : Size;
+-    if ((Start < 4 + Count * 4) || (Start & 3) || (End > Size) ||
+-        (End < Start) || (End - Start < 24) || (U32 (Data + Start) != 2)) { return FALSE; }
++    if ((Index == 0) && (Start != 4 + Count * 4)) { return FALSE; }
++    if ((Start < 4 + Count * 4) || (End > Size) ||
++        (End < Start) || (End - Start < 24)) { return FALSE; }
++    Version = U32 (Data + Start);
++    if (Version == 2) {
++      if ((Start & 3) != 0) { return FALSE; }
++      Stride = 24;
++    } else if (Version == 1) {
++      if ((Start & 1) != 0) { return FALSE; }
++      Stride = 22;
++    } else {
++      return FALSE;
++    }
+     Entries = U32 (Data + Start + 20);
+-    if ((Entries > (End - Start - 24) / 24) || (End - Start != 24 + Entries * 24)) { return FALSE; }
++    if ((Entries > (End - Start - 24) / Stride) || (End - Start != 24 + Entries * Stride)) { return FALSE; }
+     for (Entry = 0; Entry < Entries; Entry++) {
+-      CONST UINT8 *Hash = Data + Start + 24 + Entry * 24;
++      CONST UINT8 *Hash = Data + Start + 24 + Entry * Stride;
+       if ((Hash[20] < 1) || (Hash[20] > 4) ||
+-          ((Entry != 0) && (CompareMem (Hash - 24, Hash, 20) >= 0))) { return FALSE; }
++          ((Entry != 0) && (CompareMem (Hash - Stride, Hash, 20) >= 0))) { return FALSE; }
+     }
+   }
+   return TRUE;
+@@ -1046,7 +1074,17 @@ Boot (
+   if (EFI_ERROR (Status)) { return Status; }
+   Status = Fs->OpenVolume (Fs, &Root);
+   if (EFI_ERROR (Status)) { return Status; }
+-  Status = ReadFile (Root, Request->KernelPath, KERNEL_LIMIT, &Image, &ImageSize);
++  Status = ZBootLookupAndRead (
++             Root,
++             Request->KernelPath,
++             KERNEL_LIMIT,
++             ReadFileRawCb,
++             Root,
++             FixedPcdGet64 (PcdUniXNUZBootExcludeLo),
++             FixedPcdGet64 (PcdUniXNUZBootExcludeHi),
++             &Image,
++             &ImageSize
++             );
+   if (EFI_ERROR (Status)) { goto Fail; }
+   Status = ParseKernel (Image, ImageSize, &Kernel);
+   if (EFI_ERROR (Status)) { goto Fail; }
+@@ -1216,6 +1254,7 @@ Boot (
+   Args->MemorySize = WindowSize;
+   Args->MemorySizeActual = WindowSize;
+   Args->TopOfKernelData = Address + Used;
++  Video[1] = DarwinBootVideoDisplayMode (CommandLine);
+   CopyMem (Args->Video, Video, sizeof (Video));
+   Args->DeviceTree = Kernel.Base + TreeAddress - Address;
+   Args->DeviceTreeLength = (UINT32)TreeSize;
+diff --git a/DarwinBootPkg/Driver/DarwinBoot.inf b/DarwinBootPkg/Driver/DarwinBoot.inf
+index 4d403b8..1c33345 100644
+--- a/DarwinBootPkg/Driver/DarwinBoot.inf
++++ b/DarwinBootPkg/Driver/DarwinBoot.inf
+@@ -19,6 +19,7 @@
+ 
+ [Packages]
+   MdePkg/MdePkg.dec
++  MdeModulePkg/MdeModulePkg.dec
+   UniXNUPkg/UniXNUPkg.dec
+ 
+ [LibraryClasses]
+@@ -26,6 +27,7 @@
+   BaseMemoryLib
+   DebugLib
+   MemoryAllocationLib
++  PcdLib
+   PrintLib
+   UefiBootServicesTableLib
+   UefiDriverEntryPoint
+@@ -42,3 +44,12 @@
+ [Guids]
+   gEfiFileInfoGuid
+   gEfiHobListGuid ## SOMETIMES_CONSUMES ## SystemTable
++
++[Pcd]
++  gUniXNUPkgTokenSpaceGuid.PcdUniXNUZBootExcludeLo
++  gUniXNUPkgTokenSpaceGuid.PcdUniXNUZBootExcludeHi
++
++[BuildOptions]
++  CLANGDWARF:*_*_AARCH64_CC_FLAGS = -I$(EDK_TOOLS_PATH)/../MdeModulePkg/Library/LzmaCustomDecompressLib -I$(EDK_TOOLS_PATH)/../MdeModulePkg/Library/LzmaCustomDecompressLib/Sdk/C -I$(WORKSPACE)/Mu_Basecore/MdeModulePkg/Library/LzmaCustomDecompressLib -I$(WORKSPACE)/Mu_Basecore/MdeModulePkg/Library/LzmaCustomDecompressLib/Sdk/C -mgeneral-regs-only -fno-vectorize -fno-slp-vectorize -Wno-sign-compare -Wno-unused-parameter -Wno-unused-function
++  CLANGPDB:*_*_AARCH64_CC_FLAGS   = -I$(EDK_TOOLS_PATH)/../MdeModulePkg/Library/LzmaCustomDecompressLib -I$(EDK_TOOLS_PATH)/../MdeModulePkg/Library/LzmaCustomDecompressLib/Sdk/C -I$(WORKSPACE)/Mu_Basecore/MdeModulePkg/Library/LzmaCustomDecompressLib -I$(WORKSPACE)/Mu_Basecore/MdeModulePkg/Library/LzmaCustomDecompressLib/Sdk/C -mgeneral-regs-only -fno-vectorize -fno-slp-vectorize -Wno-sign-compare -Wno-unused-parameter -Wno-unused-function
++  GCC:*_*_AARCH64_CC_FLAGS        = -I$(EDK_TOOLS_PATH)/../MdeModulePkg/Library/LzmaCustomDecompressLib -I$(EDK_TOOLS_PATH)/../MdeModulePkg/Library/LzmaCustomDecompressLib/Sdk/C -I$(WORKSPACE)/Mu_Basecore/MdeModulePkg/Library/LzmaCustomDecompressLib -I$(WORKSPACE)/Mu_Basecore/MdeModulePkg/Library/LzmaCustomDecompressLib/Sdk/C -mgeneral-regs-only -Wno-sign-compare -Wno-unused-parameter -Wno-unused-function
+diff --git a/Test/Validation.c b/Test/Validation.c
+index fae9cfe..049fc41 100644
+--- a/Test/Validation.c
++++ b/Test/Validation.c
+@@ -48,6 +48,8 @@ ValidateVideo (VOID)
+     if (Status != Expected) { break; }
+   }
+   if (Index != 8) { return EFI_DEVICE_ERROR; }
++  if ((DarwinBootVideoDisplayMode ("rd=md0 -v serial=3") != 0) ||
++      (DarwinBootVideoDisplayMode ("serial=3 cpus=1") != 1)) { return EFI_DEVICE_ERROR; }
+   Print (L"DARWINBOOT-VIDEO-VALIDATION: 8 malformed/unsupported GOP field sets refused PASS\n");
+   return EFI_SUCCESS;
+ }
+diff --git a/Test/test-kernel-parser.py b/Test/test-kernel-parser.py
+index bb21e23..3bc0a34 100644
+--- a/Test/test-kernel-parser.py
++++ b/Test/test-kernel-parser.py
+@@ -62,6 +62,25 @@ with tempfile.TemporaryDirectory(prefix='darwinboot-kernel-') as tmp:
+         struct.pack_into(fmt, bad, offset, value)
+         assert check(bad) == status, (offset, value)
+     assert check(blob[:31]) == 3
++    # MH_FILESET with outer capability bits 0xc0000002 and com.apple.kernel member 0x80000002
++    fileset = bytearray(12288)
++    f_entry_cmd = struct.pack('<IIQQII', 0x80000035, 56, base + 4096, 4096, 32, 0) + b'com.apple.kernel\x00'.ljust(24, b'\x00')
++    f_seg = struct.pack('<II16sQQQQiiII', 0x19, 72, b'__TEXT', base, 12288, 0, 12288, 5, 5, 0, 0)
++    f_thr = bytearray(288)
++    struct.pack_into('<4I', f_thr, 0, 5, 288, 6, 68)
++    struct.pack_into('<Q', f_thr, 272, base + 8192)
++    f_cmds = f_seg + bytes(f_thr) + f_entry_cmd
++    struct.pack_into('<8I', fileset, 0, 0xfeedfacf, 0x100000c, 0xc0000002, 12, 3, len(f_cmds), 0, 0)
++    fileset[32:32 + len(f_cmds)] = f_cmds
++    m_seg = struct.pack('<II16sQQQQiiII', 0x19, 72, b'__TEXT', base + 4096, 8192, 4096, 8192, 5, 5, 0, 0)
++    m_cmds = m_seg + bytes(f_thr)
++    struct.pack_into('<8I', fileset, 4096, 0xfeedfacf, 0x100000c, 0x80000002, 2, 2, len(m_cmds), 0x80000000, 0)
++    fileset[4096 + 32:4096 + 32 + len(m_cmds)] = m_cmds
++    assert check(fileset) == 0
++    # Mismatched underlying subtype (arm64e outer vs arm64 inner) must still fail
++    bad_fileset = bytearray(fileset)
++    struct.pack_into('<I', bad_fileset, 4096 + 8, 0)
++    assert check(bad_fileset) == 1
+     for filename in sys.argv[1:]:
+         assert check(Path(filename).read_bytes()) == 0, filename
+         print('PASS: actual kernel', filename)
+diff --git a/Test/test-trustcache-v1v2.py b/Test/test-trustcache-v1v2.py
+new file mode 100644
+index 0000000..08d53b5
+--- /dev/null
++++ b/Test/test-trustcache-v1v2.py
+@@ -0,0 +1,162 @@
++#!/usr/bin/env python3
++"""Compile ValidTrustCaches from DarwinBoot.c and verify v1 + v2 bundles and negative cases."""
++import ctypes
++import struct
++import subprocess
++import sys
++import tempfile
++from pathlib import Path
++
++DARWINBOOT_C = Path(__file__).resolve().parents[1] / 'DarwinBootPkg/Driver/DarwinBoot.c'
++source = DARWINBOOT_C.read_text(encoding='utf-8')
++fn_src = source[source.index('STATIC\nBOOLEAN\nValidTrustCaches'):source.index('STATIC\nEFI_STATUS\nGetMap')]
++
++PREAMBLE = '''
++#include <stdint.h>
++#include <stddef.h>
++#include <string.h>
++typedef uint8_t UINT8;
++typedef uint32_t UINT32;
++typedef uint64_t UINT64;
++typedef size_t UINTN;
++typedef int BOOLEAN;
++#define STATIC static
++#define CONST const
++#define TRUE 1
++#define FALSE 0
++#define CompareMem(a, b, n) memcmp((a), (b), (n))
++static UINT32 U32(const void *p) { UINT32 v; memcpy(&v, p, 4); return v; }
++'''
++
++WRAPPER = '''
++int check_trustcaches(const UINT8 *data, size_t size) {
++  return ValidTrustCaches(data, (UINTN)size) ? 1 : 0;
++}
++'''
++
++
++def make_module(version: int, entries: list[tuple[bytes, int, int]]) -> bytes:
++    hdr = struct.pack('<I16sI', version, bytes(range(16)), len(entries))
++    body = bytearray()
++    for cdhash, hash_type, extra in entries:
++        assert len(cdhash) == 20
++        if version == 1:
++            body += cdhash + struct.pack('<BB', hash_type, extra & 0xFF)
++        else:
++            body += cdhash + struct.pack('<BBH', hash_type, extra & 0xFF, (extra >> 8) & 0xFFFF)
++    return hdr + bytes(body)
++
++
++def make_bundle(modules: list[bytes], start_bias: int = 0) -> bytes:
++    count = len(modules)
++    cur = 4 + 4 * count + start_bias
++    offsets = []
++    blob = bytearray()
++    if start_bias > 0:
++        blob += bytes(start_bias)
++    for mod in modules:
++        offsets.append(cur)
++        blob += mod
++        cur += len(mod)
++    return struct.pack(f'<{1 + count}I', count, *offsets) + bytes(blob)
++
++
++def main() -> int:
++    with tempfile.TemporaryDirectory(prefix='darwinboot-tc-v1v2-') as tmp:
++        work = Path(tmp)
++        c_file = work / 'tc_check.c'
++        so_file = work / 'tc_check.so'
++        c_file.write_text(PREAMBLE + fn_src + WRAPPER, encoding='utf-8')
++        subprocess.run(
++            [
++                'clang',
++                '-O2',
++                '-Wall',
++                '-Wextra',
++                '-Werror',
++                '-fsanitize=undefined',
++                '-fsanitize-trap=undefined',
++                '-shared',
++                '-fPIC',
++                str(c_file),
++                '-o',
++                str(so_file),
++            ],
++            check=True,
++        )
++        lib = ctypes.CDLL(str(so_file))
++        lib.check_trustcaches.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
++        lib.check_trustcaches.restype = ctypes.c_int
++
++        def check(blob: bytes) -> bool:
++            buf = ctypes.create_string_buffer(blob, len(blob)) if blob else ctypes.create_string_buffer(1)
++            return bool(lib.check_trustcaches(buf, len(blob)))
++
++        assert lib.check_trustcaches(None, 64) == 0, 'neg:null-data'
++
++        h1 = bytes([0x10] * 20)
++        h2 = bytes([0x20] * 20)
++        h3 = bytes([0x30] * 20)
++        mod_v1_odd = make_module(1, [(h1, 2, 0)])  # 24 + 22 = 46 bytes (2-byte aligned, not 4-byte)
++        mod_v1_two = make_module(1, [(h1, 2, 0), (h2, 4, 1)])  # 24 + 44 = 68 bytes
++        mod_v2_two = make_module(2, [(h1, 1, 0), (h3, 2, 0)])  # 24 + 48 = 72 bytes
++        mod_v2_one = make_module(2, [(h2, 2, 0)])  # 24 + 24 = 48 bytes
++
++        pos_cases = [
++            ('synth:v1-odd-single', make_bundle([mod_v1_odd])),
++            ('synth:v1-odd-then-v1', make_bundle([mod_v1_odd, mod_v1_two])),
++            ('synth:v2-then-v1-odd', make_bundle([mod_v2_two, mod_v1_odd])),
++            ('synth:v2-v2-then-v1-odd', make_bundle([mod_v2_two, mod_v2_one, mod_v1_odd])),
++            ('synth:empty-entries-v1', make_bundle([make_module(1, [])])),
++            ('synth:empty-entries-v2', make_bundle([make_module(2, [])])),
++        ]
++        for label, bundle in pos_cases:
++            assert check(bundle), label
++
++        overflow_blob = bytearray(make_bundle([mod_v1_two]))
++        struct.pack_into('<I', overflow_blob, 8 + 20, 0xFFFFFFFF)
++
++        neg_cases: list[tuple[str, bytes]] = [
++            ('neg:too-short-0', b''),
++            ('neg:too-short-7', b'\x01' + bytes(6)),
++            ('neg:count-zero', struct.pack('<2I', 0, 8) + mod_v2_two),
++            ('neg:count-129', struct.pack('<I', 129) + bytes(129 * 4)),
++            ('neg:version-0', make_bundle([make_module(0, [(h1, 2, 0)])])),
++            ('neg:version-3', make_bundle([make_module(3, [(h1, 2, 0)])])),
++            ('neg:v1-unsorted', make_bundle([make_module(1, [(h2, 2, 0), (h1, 2, 0)])])),
++            ('neg:v2-unsorted', make_bundle([make_module(2, [(h3, 2, 0), (h1, 2, 0)])])),
++            ('neg:v1-duplicate-hash', make_bundle([make_module(1, [(h1, 2, 0), (h1, 2, 1)])])),
++            ('neg:v2-duplicate-hash', make_bundle([make_module(2, [(h1, 2, 0), (h1, 2, 1)])])),
++            ('neg:v1-hashtype-0', make_bundle([make_module(1, [(h1, 0, 0)])])),
++            ('neg:v1-hashtype-5', make_bundle([make_module(1, [(h1, 5, 0)])])),
++            ('neg:v2-hashtype-0', make_bundle([make_module(2, [(h1, 0, 0)])])),
++            ('neg:v2-hashtype-5', make_bundle([make_module(2, [(h1, 5, 0)])])),
++            ('neg:v1-truncated', make_bundle([mod_v1_two])[:-1]),
++            ('neg:v2-truncated', make_bundle([mod_v2_two])[:-1]),
++            ('neg:v1-trailing-byte', make_bundle([mod_v1_two]) + b'\x00'),
++            ('neg:v1-trailing-2bytes', make_bundle([mod_v1_odd]) + b'\x00\x00'),
++            ('neg:v2-trailing-4bytes', make_bundle([mod_v2_two]) + bytes(4)),
++            ('neg:bad-offset-leading-gap', make_bundle([mod_v2_two], start_bias=4)),
++            ('neg:bad-offset-into-header', struct.pack('<2I', 1, 4) + mod_v2_two),
++            ('neg:bad-offset-past-end', struct.pack('<2I', 1, 0xFFFF0000) + mod_v2_two),
++            ('neg:v2-after-odd-v1-unaligned-2mod4', make_bundle([mod_v1_odd, mod_v2_two])),
++            ('neg:v1-odd-byte-offset', struct.pack('<3I', 2, 12, 13 + len(mod_v2_two)) + mod_v2_two + b'\x00' + mod_v1_odd),
++            ('neg:entries-overflow', bytes(overflow_blob)),
++        ]
++        for label, blob in neg_cases:
++            assert not check(blob), label
++
++        extra_count = 0
++        for filename in sys.argv[1:]:
++            data = Path(filename).read_bytes()
++            assert check(data), filename
++            extra_count += 1
++            print('PASS: actual trustcache', filename)
++
++        total = 1 + len(pos_cases) + len(neg_cases) + extra_count
++        print(f'PASS: {total}/{total} TrustCache v1+v2 positive and negative cases verified')
++        return 0
++
++
++if __name__ == '__main__':
++    raise SystemExit(main())

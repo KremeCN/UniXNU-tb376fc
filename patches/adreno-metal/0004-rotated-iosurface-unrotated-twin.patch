@@ -1,0 +1,676 @@
+--- a/NativeAdrenoMetalPlugin.mm
++++ b/NativeAdrenoMetalPlugin.mm
+@@ -431,6 +431,9 @@
+         else unsetenv("TB376FC_PRESENT_TX");
+         if (bootArgSet("tb376fc-present-kick=0")) setenv("TB376FC_PRESENT_KICK", "0", 1);
+         else unsetenv("TB376FC_PRESENT_KICK");
++        // Rotated-IOSurface unrotated-twin workaround (default ON; =0 kill-switch).
++        if (bootArgSet("tb376fc-rot-twin=0")) setenv("TB376FC_ROT_TWIN", "0", 1);
++        else unsetenv("TB376FC_ROT_TWIN");
+         // M6.2..M6.4 wired GPU memory reclamation (M5.0 promoted default ON; =0 kill-switches preserved).
+         if (bootArgSet("m2v-lazy-staging=0")) unsetenv("METAL2VULKAN_LAZY_STAGING");
+         else setenv("METAL2VULKAN_LAZY_STAGING", "1", 1);
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -1274,7 +1274,13 @@
+ @property(nonatomic) BOOL counted;   // its surface counted in use (countUse)
+ @property(nonatomic) uint32_t lastSurfaceSeed;
+ @property(nonatomic) BOOL hasSurfaceSeed;
++@property(nonatomic) uint64_t unrotatedTwinW,unrotatedTwinH;
++@property(nonatomic) BOOL rotTwinEligible;
++@property(atomic) BOOL preferUnrotatedTwin;
+ - (void)countUse;
++- (NmbTexture *)ensureUnrotatedTwinHandle;
++- (NmbTexture *)ensureTransposedScratchTwinHandle:(uint64_t)twinW height:(uint64_t)twinH;
++- (NmbTexture *)peekUnrotatedTwinHandle;
+ @end
+ // The render server counts the surfaces it uses in flight. By default (m2v-surface-use-cmdbuf=1)
+ // counts follow in-flight NBCommandBuffer ownership (own: -> disown at actual GPU completion),
+@@ -1683,6 +1689,109 @@
+  TbPresentKind kind;
+  CFTimeInterval value;
+ };
++// Rotated-IOSurface unrotated-twin workaround for external display mirroring rotation races:
++// Defers render-encoder creation strictly for rotation==1||3 single-plane IOSurface textures until
++// setViewport:/setScissorRect: (0 ns overhead on rotation==0), swapping to a lazy rotation=0 twin
++// over the same IOSurface plane and transposing transient memoryless/discard-only sibling attachments.
++static bool tbRotTwinOn() {
++ static const bool on = []() { const char *v = getenv("TB376FC_ROT_TWIN"); return !(v && !strcmp(v, "0")); }();
++ return on;
++}
++static std::mutex gTbRotTwinLock;
++static std::atomic<uint64_t> gTbRotEligible{0}, gTbRot13Imports{0};
++static std::atomic<uint64_t> gTbRotTwinsCreated{0}, gTbRotTwinPasses{0}, gTbRotOrigPasses{0};
++static std::atomic<uint64_t> gTbRotSkipInelig{0}, gTbRotSkipNotRotTex{0}, gTbRotSkipRigidOrFail{0};
++static std::atomic<uint64_t> gTbRotLastVp{0}, gTbRotLastSc{0};
++static inline void tbRotNoteViewports(const MTLViewport *v, NSUInteger count) {
++ uint32_t mw = 0, mh = 0;
++ for (NSUInteger i = 0; i < count; ++i) {
++  if (v[i].width > 0.0 && v[i].width < 65536.0) mw = std::max(mw, (uint32_t)v[i].width);
++  if (v[i].height > 0.0 && v[i].height < 65536.0) mh = std::max(mh, (uint32_t)v[i].height);
++ }
++ gTbRotLastVp.store(((uint64_t)mw << 32) | (uint64_t)mh, std::memory_order_relaxed);
++}
++static inline void tbRotNoteScissors(const MTLScissorRect *r, NSUInteger count) {
++ uint32_t mx = 0, my = 0;
++ for (NSUInteger i = 0; i < count; ++i) {
++  const uint64_t ex = r[i].x + r[i].width, ey = r[i].y + r[i].height;
++  mx = std::max(mx, (uint32_t)std::min<uint64_t>(ex, 65535ULL));
++  my = std::max(my, (uint32_t)std::min<uint64_t>(ey, 65535ULL));
++ }
++ gTbRotLastSc.store(((uint64_t)mx << 32) | (uint64_t)my, std::memory_order_relaxed);
++}
++static inline int tbRotClassifyExtent(double x1, double y1, double w, double h,
++                                      uint64_t rotW, uint64_t rotH,
++                                      uint64_t twinW, uint64_t twinH) {
++ if (rotW == rotH || twinW != rotH || twinH != rotW) return 0;
++ if (w <= 0.0 || h <= 0.0) return 0;
++ if (w == (double)twinW && h == (double)twinH) return +1;
++ if (w == (double)rotW && h == (double)rotH) return -1;
++ const bool exceedsRot = (x1 > (double)rotW) || (y1 > (double)rotH);
++ const bool exceedsTwin = (x1 > (double)twinW) || (y1 > (double)twinH);
++ if (exceedsRot && !exceedsTwin) return +1;
++ if (exceedsTwin && !exceedsRot) return -1;
++ return 0;
++}
++static inline int tbRotClassifyViewports(const MTLViewport *v, NSUInteger count,
++                                         uint64_t rotW, uint64_t rotH,
++                                         uint64_t twinW, uint64_t twinH) {
++ int decision = 0;
++ for (NSUInteger i = 0; i < count; ++i) {
++  const int c = tbRotClassifyExtent(v[i].originX + v[i].width, v[i].originY + v[i].height,
++                                    v[i].width, v[i].height, rotW, rotH, twinW, twinH);
++  if (c == 0) continue;
++  if (decision == 0) decision = c;
++  else if (decision != c) return 0;
++ }
++ return decision;
++}
++static inline int tbRotClassifyScissors(const MTLScissorRect *r, NSUInteger count,
++                                        uint64_t rotW, uint64_t rotH,
++                                        uint64_t twinW, uint64_t twinH) {
++ int decision = 0;
++ for (NSUInteger i = 0; i < count; ++i) {
++  const double dw = (double)r[i].width, dh = (double)r[i].height;
++  const int c = tbRotClassifyExtent((double)r[i].x + dw, (double)r[i].y + dh,
++                                    dw, dh, rotW, rotH, twinW, twinH);
++  if (c == 0) continue;
++  if (decision == 0) decision = c;
++  else if (decision != c) return 0;
++ }
++ return decision;
++}
++class TbRotDeferredQueue {
++ struct Node {
++  void (*run)(void *);
++  void (*destroy)(void *);
++  Node *next;
++ };
++ Node *head = nullptr, *tail = nullptr;
++public:
++ ~TbRotDeferredQueue() { clear(); }
++ template<class F> void add(F &&work) {
++  using Closure = std::decay_t<F>;
++  struct Item { Node hdr; Closure fn; };
++  Item *item = new Item{{
++   [](void *p) { static_cast<Item *>(p)->fn(); },
++   [](void *p) { delete static_cast<Item *>(p); },
++   nullptr}, std::forward<F>(work)};
++  if (tail) tail->next = &item->hdr; else head = &item->hdr;
++  tail = &item->hdr;
++ }
++ void run() {
++  Node *cur = head; head = tail = nullptr;
++  while (cur) {
++   Node *next = cur->next;
++   cur->run(cur);
++   cur->destroy(cur);
++   cur = next;
++  }
++ }
++ void clear() {
++  Node *cur = head; head = tail = nullptr;
++  while (cur) { Node *next = cur->next; cur->destroy(cur); cur = next; }
++ }
++};
+ static bool waitSchedSurfaceEnabled() {
+  static const bool enabled=[] {
+   const char *value=getenv("METAL2VULKAN_WAIT_SCHED_SURFACE");
+@@ -1719,6 +1828,50 @@
+ }
+ @implementation NBTexture {
+  uint8_t _purgeCounted;   // as NBBuffer's
++ std::atomic<NmbTexture *> _unrotatedTwinHandle;
++}
++- (NmbTexture *)peekUnrotatedTwinHandle {
++ return _unrotatedTwinHandle.load(std::memory_order_acquire);
++}
++- (NmbTexture *)ensureUnrotatedTwinHandle {
++ if(NmbTexture *existing=_unrotatedTwinHandle.load(std::memory_order_acquire))return existing;
++ std::lock_guard<std::mutex> lock(gTbRotTwinLock);
++ if(NmbTexture *existing=_unrotatedTwinHandle.load(std::memory_order_relaxed))return existing;
++ if(!_rotTwinEligible || !_buffer)return nullptr;
++ NmbTextureDescriptor twinDesc=_descriptor;
++ twinDesc.width=_unrotatedTwinW;
++ twinDesc.height=_unrotatedTwinH;
++ twinDesc.rotation=0;
++ NmbTexture *twin=nmb_texture_new_on_buffer(_buffer.handle,&twinDesc,_offset,_rowBytes,true);
++ if(!twin){NBLOG(@"native-metal: rot-twin unrotated handle refused: %@",lastError());return nullptr;}
++ if(_surface)nmb_texture_set_surface_seed(twin,IOSurfaceGetSeed(_surface));
++ _unrotatedTwinHandle.store(twin,std::memory_order_release);
++ gTbRotTwinsCreated.fetch_add(1,std::memory_order_relaxed);
++ return twin;
++}
++- (NmbTexture *)ensureTransposedScratchTwinHandle:(uint64_t)twinW height:(uint64_t)twinH {
++ if(NmbTexture *existing=_unrotatedTwinHandle.load(std::memory_order_acquire)) {
++  if(_unrotatedTwinW==twinW && _unrotatedTwinH==twinH)return existing;
++  return nullptr;
++ }
++ std::lock_guard<std::mutex> lock(gTbRotTwinLock);
++ if(NmbTexture *existing=_unrotatedTwinHandle.load(std::memory_order_relaxed)) {
++  if(_unrotatedTwinW==twinW && _unrotatedTwinH==twinH)return existing;
++  return nullptr;
++ }
++ if(_surface || _buffer || _descriptor.rotation!=0 ||
++    _descriptor.width!=twinH || _descriptor.height!=twinW)return nullptr;
++ NmbTextureDescriptor twinDesc=_descriptor;
++ twinDesc.width=twinW;
++ twinDesc.height=twinH;
++ twinDesc.rotation=0;
++ twinDesc.framebuffer_only=0;
++ NmbTexture *twin=nmb_texture_new(gDevice,&twinDesc);
++ if(!twin){NBLOG(@"native-metal: rot-twin scratch sibling handle refused: %@",lastError());return nullptr;}
++ _unrotatedTwinW=twinW;
++ _unrotatedTwinH=twinH;
++ _unrotatedTwinHandle.store(twin,std::memory_order_release);
++ return twin;
+ }
+ - (BOOL)purgeHold:(BOOL)hold {if(hold)return nmb_texture_hold(_handle);nmb_texture_unhold(_handle);return NO;}
+ - (NSUInteger)allocatedSize {return nmb_texture_allocated_size(_handle);}
+@@ -1732,6 +1885,7 @@
+ - (void)dealloc {
+  DetailSpan timing(5,(uintptr_t)_handle);
+  if(_purgeCounted)countPurgeable(_purgeCounted,0,nmb_texture_allocated_size(_handle));
++ if(NmbTexture *twin=_unrotatedTwinHandle.exchange(nullptr,std::memory_order_acq_rel))nmb_texture_release(twin);
+  nmb_texture_release(_handle);if(_surface){if(_counted)IOSurfaceDecrementUseCount(_surface);CFRelease(_surface);}
+  // What it was made of (a viewed texture, a buffer, a heap) may be discarded now: the age timer runs again if that waits for it.
+  if(_parent || _parentHeap || _buffer)armPurgeAge();
+@@ -1768,6 +1922,12 @@
+  NBTexture *view=[NBTexture new];view.handle=handle;NmbTextureDescriptor descriptor;nmb_texture_describe(handle,&descriptor);view.descriptor=descriptor;
+  view.parent=(id<MTLTexture>)self;view.buffer=_buffer;view.offset=_offset;view.rowBytes=_rowBytes;
+  if(_surface){view.surface=(IOSurfaceRef)CFRetain(_surface);view.surfacePlane=_surfacePlane;view.hasSurfaceSeed=_hasSurfaceSeed;view.lastSurfaceSeed=_lastSurfaceSeed;[view countUse];}
++ if(_rotTwinEligible && (view.descriptor.rotation==1 || view.descriptor.rotation==3) &&
++    view.descriptor.width==_descriptor.width && view.descriptor.height==_descriptor.height &&
++    view.descriptor.levels==1) {
++  view.rotTwinEligible=YES;view.unrotatedTwinW=_unrotatedTwinW;view.unrotatedTwinH=_unrotatedTwinH;
++  gTbRotEligible.fetch_add(1,std::memory_order_relaxed);
++ }
+  return (id<MTLTexture>)view;
+ }
+ - (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)format {
+@@ -2658,6 +2818,8 @@
+  NmbEncoder *_handle;
+  std::vector<SingleSampleCopy> *_resolveCopies;
+  DrawStateNote *_drawNote;
++ bool _rotPending;
++ TbRotDeferredQueue *_rotDeferred;
+ }
+ @property(nonatomic) NmbEncoder *handle;
+ @property(nonatomic,strong) NBCommandBuffer *commandBuffer;
+@@ -3401,8 +3563,24 @@
+  encodeLaterRaw(TracedEncodeCall<Closure>{std::optional<Closure>(std::forward<F>(work)),label,line,
+                 ++gDetailSequence,command,0,nowUs()});
+ }
+-#define ENCODE(...) encodeLater([=]{__VA_ARGS__;},__func__,__LINE__,diagOn()?encodeCommandOf(self):0)
+-template<class F> static inline void encodeLaterPinned(__unsafe_unretained id owner,F &&work,const char *label,uint32_t line,uint64_t command) {
++template<class F>
++static inline void encodeDispatch(NBEncoder *enc,F &&work,const char *label,uint32_t line,uint64_t command) {
++ if(__builtin_expect(enc && enc->_rotPending && enc->_rotDeferred,0)) {
++  enc->_rotDeferred->add(std::forward<F>(work));
++  return;
++ }
++ encodeLater(std::forward<F>(work),label,line,command);
++}
++template<class F>
++static inline void encodeDispatch(id,F &&work,const char *label,uint32_t line,uint64_t command) {
++ encodeLater(std::forward<F>(work),label,line,command);
++}
++#define ENCODE(...) encodeDispatch(self,[=]{__VA_ARGS__;},__func__,__LINE__,diagOn()?encodeCommandOf(self):0)
++template<class F> static inline void encodeLaterPinned(__unsafe_unretained NBEncoder *owner,F &&work,const char *label,uint32_t line,uint64_t command) {
++ if(__builtin_expect(owner && owner->_rotPending && owner->_rotDeferred,0)) {
++  owner->_rotDeferred->add(std::forward<F>(work));
++  return;
++ }
+  if(!gEncodeThread || onEncodeQueue()){work();return;}
+  if(__builtin_expect(diagOn(),0)) {
+   __strong id strongOwner=owner;
+@@ -3442,7 +3620,12 @@
+   {
+    std::lock_guard<std::mutex> guard(gRuntimeHandleLock);
+    if([resource isKindOfClass:[NBBuffer class]])dependency=nmb_command_buffer_uses_buffer(commandBuffer.handle,[(NBBuffer *)resource handle]);
+-   else if([resource isKindOfClass:[NBTexture class]])dependency=nmb_command_buffer_uses_texture(commandBuffer.handle,[(NBTexture *)resource handle]);
++   else if([resource isKindOfClass:[NBTexture class]]) {
++    NBTexture *nt=(NBTexture *)resource;
++    dependency=nmb_command_buffer_uses_texture(commandBuffer.handle,nt.handle);
++    if(dependency==0)if(NmbTexture *twin=[nt peekUnrotatedTwinHandle])
++     dependency=nmb_command_buffer_uses_texture(commandBuffer.handle,twin);
++   }
+   }
+   gResourceChecks++;
+   // An unknown result retains the old conservative wait. False means no matching storage
+@@ -3500,6 +3683,7 @@
+ }
+ static inline void nbEncoderCleanup(__unsafe_unretained NBEncoder *e) {
+  DetailSpan timing(16,(uintptr_t)e->_handle);
++ if(e->_rotDeferred){delete e->_rotDeferred;e->_rotDeferred=nullptr;}
+  if(e->_handle){nmb_encoder_discard(e->_handle);e->_handle=nullptr;}
+  if(e->_resolveCopies){delete e->_resolveCopies;e->_resolveCopies=nullptr;}
+  if(e->_drawNote){delete e->_drawNote;e->_drawNote=nullptr;}
+@@ -3755,17 +3939,19 @@
+  if(dumpMaybe(_commandBuffer))[self dumpBind:[NSData dataWithBytes:bytes length:length] index:index stage:stage];
+  if(drawStatsOn())[self noteState:kDSBytes key:stage<<8|(uint32_t)index object:nullptr value:hashBytes(bytes,length)];
+  const uint32_t idx=(uint32_t)index;
+- if(!gEncodeThread || onEncodeQueue()){encCheck(self,nmb_encoder_set_bytes(_handle,stage,bytes,length,idx),"setBytes");return;}
+- if(__builtin_expect(!diagOn(),1)) {
+-  EncodeBatch *b=ensureBatch();
+-  b->pin(self);
+-  const void *copied=b->allocData(bytes,length);
+-  __unsafe_unretained NBEncoder *enc=self;
+-  b->add([enc,stage,copied,length,idx]{
+-   encCheck(enc,nmb_encoder_set_bytes(enc->_handle,stage,copied,length,idx),"setBytes");
+-  });
+-  if(b->count>=128)encodeFlush();
+-  return;
++ if(__builtin_expect(!_rotPending,1)) {
++  if(!gEncodeThread || onEncodeQueue()){encCheck(self,nmb_encoder_set_bytes(_handle,stage,bytes,length,idx),"setBytes");return;}
++  if(__builtin_expect(!diagOn(),1)) {
++   EncodeBatch *b=ensureBatch();
++   b->pin(self);
++   const void *copied=b->allocData(bytes,length);
++   __unsafe_unretained NBEncoder *enc=self;
++   b->add([enc,stage,copied,length,idx]{
++    encCheck(enc,nmb_encoder_set_bytes(enc->_handle,stage,copied,length,idx),"setBytes");
++   });
++   if(b->count>=128)encodeFlush();
++   return;
++  }
+  }
+  const std::vector<uint8_t> copy((const uint8_t *)bytes,(const uint8_t *)bytes+(bytes?length:0));
+  ENCODE([self check:nmb_encoder_set_bytes(self->_handle,stage,copy.empty()?nullptr:copy.data(),length,idx) what:"setBytes"]);
+@@ -3851,6 +4037,42 @@
+  return val!=0;
+ }
+ 
++static inline bool tbRotSiblingCanTranspose(NBTexture *sib, const NmbPassAttachment &att,
++                                            uint64_t rotW, uint64_t rotH) {
++ if (!sib || sib.surface || sib.parent || sib.parentHeap) return false;
++ if (att.level != 0 || att.resolve_texture) return false;
++ if (att.load == MTLLoadActionLoad || att.store == MTLStoreActionStore ||
++     att.store == MTLStoreActionStoreAndMultisampleResolve) return false;
++ if (sib.descriptor.rotation != 0) return false;
++ if (sib.descriptor.width != rotW || sib.descriptor.height != rotH) return false;
++ const MTLStorageMode sm = sib.storageMode;
++ return sm == MTLStorageModeMemoryless || sm == MTLStorageModePrivate;
++}
++static bool tbRotApplyTwinToPass(NmbRenderPassDescriptor &pass, NBTexture *rotTex,
++                                 NBTexture * const *sibTex, const uint8_t *sibSlot, uint8_t sibCount) {
++ if (!rotTex) return false;
++ const uint64_t rotW = rotTex.descriptor.width, rotH = rotTex.descriptor.height;
++ const uint64_t twinW = rotTex.unrotatedTwinW, twinH = rotTex.unrotatedTwinH;
++ NmbTexture *twin0 = [rotTex ensureUnrotatedTwinHandle];
++ if (!twin0) return false;
++ NmbTexture *sibTwins[9] = {};
++ for (uint8_t k = 0; k < sibCount; ++k) {
++  sibTwins[k] = [sibTex[k] ensureTransposedScratchTwinHandle:twinW height:twinH];
++  if (!sibTwins[k]) return false;
++ }
++ pass.colors[0].texture = twin0;
++ for (uint8_t k = 0; k < sibCount; ++k) {
++  const uint8_t slot = sibSlot[k];
++  if (slot < 7) pass.colors[slot + 1].texture = sibTwins[k];
++  else if (slot == 7) pass.depth.texture = sibTwins[k];
++  else if (slot == 8) pass.stencil.texture = sibTwins[k];
++ }
++ if (pass.width == rotW && pass.height == rotH) {
++  pass.width = twinW;
++  pass.height = twinH;
++ }
++ return true;
++}
+ @interface NBRenderEncoder : NBEncoder {
+  @public
+  // The pass's target size, its current scissor (x0, y0, x1, y1; the whole target until set) and the bounding box of the scissors its
+@@ -3865,7 +4087,14 @@
+  const void *_lastPipeline;
+  const void *_lastDepthStencil;
+  bool _hasViewport1,_hasScissor1,_hasPipeline,_hasDepthStencil;
+-}
++ NmbRenderPassDescriptor _rotPass;
++ uint8_t _rotSibSlots[9];
++ uint8_t _rotSibCount;
++ bool _rotScissorExplicit;
++ bool _rotTrackTelemetry;
++}
++@property(nonatomic,strong) NBTexture *rotColor0;
++@property(nonatomic,strong) NSMutableArray<NBTexture *> *rotSibTextures;
+ @property(nonatomic) uint64_t passKey;   // colour 0 format | load << 16 | surface << 18 | big << 19
+ @end
+ @implementation NBRenderEncoder
+@@ -3875,7 +4104,58 @@
+  _drawn[0]=std::min(_drawn[0],_scissor[0]);_drawn[1]=std::min(_drawn[1],_scissor[1]);
+  _drawn[2]=std::max(_drawn[2],_scissor[2]);_drawn[3]=std::max(_drawn[3],_scissor[3]);
+ }
++- (void)materializeRotEncoder:(BOOL)useUnrotated {
++ if(!_rotPending)return;
++ _rotPending=false;
++ std::shared_ptr<TbRotDeferredQueue> deferred(_rotDeferred);
++ _rotDeferred=nullptr;
++ NBTexture *t0=_rotColor0;
++ _rotColor0=nil;
++ NSMutableArray<NBTexture *> *sibs=_rotSibTextures;
++ _rotSibTextures=nil;
++ const uint8_t sibCount=_rotSibCount;
++ _rotSibCount=0;
++ NBTexture *sibArr[9]={};
++ const uint8_t nSib=(uint8_t)std::min<NSUInteger>(sibCount,sibs?sibs.count:0);
++ for(uint8_t k=0;k<nSib;++k)sibArr[k]=sibs[k];
++ bool usingTwin=false;
++ if(useUnrotated && t0) {
++  if(tbRotApplyTwinToPass(_rotPass,t0,sibArr,_rotSibSlots,nSib)) {
++   usingTwin=true;
++   if(_targetW) {
++    _targetW=(uint32_t)t0.unrotatedTwinW;
++    _targetH=(uint32_t)t0.unrotatedTwinH;
++    if(!_rotScissorExplicit){_scissor[0]=_scissor[1]=0;_scissor[2]=_targetW;_scissor[3]=_targetH;}
++   }
++  } else {
++   gTbRotSkipRigidOrFail.fetch_add(1,std::memory_order_relaxed);
++  }
++ }
++ if(usingTwin)gTbRotTwinPasses.fetch_add(1,std::memory_order_relaxed);
++ else gTbRotOrigPasses.fetch_add(1,std::memory_order_relaxed);
++ NBCommandBuffer *cb=self.commandBuffer;
++ NmbCommandBuffer *cbHandle=cb.handle;
++ NmbRenderPassDescriptor passCopy=_rotPass;
++ NBRenderEncoder *enc=self;
++ encodeLater([cb,enc,cbHandle,passCopy,deferred]() mutable {
++  NmbEncoder *h=nmb_render_encoder_new(cbHandle,&passCopy);
++  if(!h)[cb refuse:[NSString stringWithFormat:@"renderCommandEncoder: %@",lastError()]];
++  enc->_handle=h;
++  if(deferred)deferred->run();
++ },__func__,__LINE__,diagOn()?encodeCommandOf(self):0);
++}
++- (void)applyRotDecision:(int)decision {
++ if(!_rotPending || decision==0)return;
++ const BOOL useUnrot=(decision>0);
++ if(_rotColor0)_rotColor0.preferUnrotatedTwin=useUnrot;
++ [self materializeRotEncoder:useUnrot];
++}
++- (void)materializeRotFallback {
++ if(!_rotPending)return;
++ [self materializeRotEncoder:_rotColor0?_rotColor0.preferUnrotatedTwin:NO];
++}
+ - (void)noteScissor:(const MTLScissorRect *)r count:(NSUInteger)count {
++ _rotScissorExplicit=true;
+  if(!_targetW)return;
+  uint32_t box[4]={UINT32_MAX,UINT32_MAX,0,0};
+  for(NSUInteger i=0;i<count;i++) {
+@@ -3886,6 +4166,7 @@
+  memcpy(_scissor,box,sizeof _scissor);
+ }
+ - (void)endEncoding {
++ if(_rotPending)[self materializeRotFallback];
+  if(_targetW) {
+   const uint64_t target=(uint64_t)_targetW*_targetH;
+   const uint64_t drawn=_drawn[2]>_drawn[0] && _drawn[3]>_drawn[1]?(uint64_t)(_drawn[2]-_drawn[0])*(_drawn[3]-_drawn[1]):0;
+@@ -3965,6 +4246,9 @@
+ }
+ - (void)setViewport:(MTLViewport)v {
+  MetalTimeScope mtlScope;
++ if(_rotTrackTelemetry)tbRotNoteViewports(&v,1);
++ if(_rotPending && _rotColor0)
++  [self applyRotDecision:tbRotClassifyViewports(&v,1,_rotColor0.descriptor.width,_rotColor0.descriptor.height,_rotColor0.unrotatedTwinW,_rotColor0.unrotatedTwinH)];
+  const std::array<double,6> values={v.originX,v.originY,v.width,v.height,v.znear,v.zfar};
+  uint64_t bits[6];memcpy(bits,values.data(),sizeof bits);
+  if(dumpMaybe(self.commandBuffer) && dumpShown(self.dumpDraws+1))dumpLine(self.commandBuffer,[NSString stringWithFormat:@"pass %u viewport %g,%g %gx%g depth %g..%g",self.commandBuffer.dumpPasses,
+@@ -3979,6 +4263,9 @@
+ }
+ - (void)setViewports:(const MTLViewport *)v count:(NSUInteger)count {
+  if(!v || !count || count>16){[self.commandBuffer refuse:@"invalid viewport array"];return;}
++ if(_rotTrackTelemetry)tbRotNoteViewports(v,count);
++ if(_rotPending && _rotColor0)
++  [self applyRotDecision:tbRotClassifyViewports(v,count,_rotColor0.descriptor.width,_rotColor0.descriptor.height,_rotColor0.unrotatedTwinW,_rotColor0.unrotatedTwinH)];
+  if(count==1){[self setViewport:v[0]];return;}
+  _hasViewport1=false;
+  std::array<double,16*6> values{};
+@@ -3990,6 +4277,9 @@
+ }
+ - (void)setScissorRects:(const MTLScissorRect *)r count:(NSUInteger)count {
+  if(!r || !count || count>16){[self.commandBuffer refuse:@"invalid scissor array"];return;}
++ if(_rotTrackTelemetry)tbRotNoteScissors(r,count);
++ if(_rotPending && _rotColor0)
++  [self applyRotDecision:tbRotClassifyScissors(r,count,_rotColor0.descriptor.width,_rotColor0.descriptor.height,_rotColor0.unrotatedTwinW,_rotColor0.unrotatedTwinH)];
+  if(count==1){[self setScissorRect:r[0]];return;}
+  _hasScissor1=false;
+  [self noteScissor:r count:count];
+@@ -4002,6 +4292,9 @@
+ }
+ - (void)setScissorRect:(MTLScissorRect)r {
+  MetalTimeScope mtlScope;
++ if(_rotTrackTelemetry)tbRotNoteScissors(&r,1);
++ if(_rotPending && _rotColor0)
++  [self applyRotDecision:tbRotClassifyScissors(&r,1,_rotColor0.descriptor.width,_rotColor0.descriptor.height,_rotColor0.unrotatedTwinW,_rotColor0.unrotatedTwinH)];
+  const std::array<uint64_t,4> values={r.x,r.y,r.width,r.height};
+  if(dumpMaybe(self.commandBuffer) && dumpShown(self.dumpDraws+1))dumpLine(self.commandBuffer,[NSString stringWithFormat:@"pass %u scissor %lu,%lu %lux%lu",self.commandBuffer.dumpPasses,
+                                                  (unsigned long)r.x,(unsigned long)r.y,(unsigned long)r.width,(unsigned long)r.height]);
+@@ -4123,10 +4416,12 @@
+  ENCODE([self check:nmb_render_set_threadgroup_memory_length(self.handle,length,offset,(uint32_t)index) what:"setThreadgroupMemoryLength"]);
+ }
+ - (void)dispatchThreadsPerTile:(MTLSize)size {
++ if(_rotPending)[self materializeRotFallback];
+  const uint64_t threads[3]={size.width,size.height,size.depth};gTileDispatches++;
+  ENCODE([self check:nmb_render_dispatch_threads_per_tile(self.handle,threads) what:"dispatchThreadsPerTile"]);
+ }
+ - (void)dispatchThreadsPerTile:(MTLSize)size inRegion:(MTLRegion)region {
++ if(_rotPending)[self materializeRotFallback];
+  const uint64_t threads[3]={size.width,size.height,size.depth};
+  const uint64_t words[6]={region.origin.x,region.origin.y,region.origin.z,region.size.width,region.size.height,region.size.depth};gTileDispatches++;
+  ENCODE([self check:nmb_render_dispatch_threads_per_tile_in_region(self.handle,threads,words) what:"dispatchThreadsPerTile"]);
+@@ -4153,6 +4448,7 @@
+ - (void)drawPrimitives:(MTLPrimitiveType)t vertexStart:(NSUInteger)s vertexCount:(NSUInteger)n instanceCount:(NSUInteger)i baseInstance:(NSUInteger)b {
+  MetalTimeScope mtlScope;
+  if([self skipDraw])return;
++ if(_rotPending)[self materializeRotFallback];
+  gDraws++;self.commandBuffer->encodedWork.draws++;if(drawStatsOn())[self noteDraw];[self noteDrawArea];
+  if(dumpMaybe(self.commandBuffer))[self dumpDraw:[NSString stringWithFormat:@"prim %lu start %lu count %lu instances %lu base %lu",(unsigned long)t,(unsigned long)s,(unsigned long)n,
+                  (unsigned long)i,(unsigned long)b]];
+@@ -4174,6 +4470,7 @@
+  if(![(id)b isKindOfClass:[NBBuffer class]]){[self.commandBuffer refuse:@"foreign index buffer"];return;}
+  [self.commandBuffer own:b];
+  if([self skipDraw])return;
++ if(_rotPending)[self materializeRotFallback];
+  gDraws++;self.commandBuffer->encodedWork.draws++;if(drawStatsOn())[self noteDraw];[self noteDrawArea];
+  if(dumpMaybe(self.commandBuffer)) {
+   if(dumpShown(self.dumpDraws+1)) {
+@@ -4207,6 +4504,7 @@
+  if(![(id)ib isKindOfClass:[NBBuffer class]]){[self.commandBuffer refuse:@"foreign indirect buffer"];return;}
+  [self.commandBuffer own:ib];
+  if([self skipDraw])return;
++ if(_rotPending)[self materializeRotFallback];
+  gDraws++;self.commandBuffer->encodedWork.draws++;if(drawStatsOn())[self noteDraw];[self noteDrawArea];
+  if(dumpMaybe(self.commandBuffer))[self dumpDraw:[NSString stringWithFormat:@"prim %lu indirect offset %lu",(unsigned long)t,(unsigned long)io]];
+  __unsafe_unretained NBEncoder *enc=self;
+@@ -4223,6 +4521,7 @@
+  [self.commandBuffer own:b];
+  [self.commandBuffer own:ib];
+  if([self skipDraw])return;
++ if(_rotPending)[self materializeRotFallback];
+  gDraws++;self.commandBuffer->encodedWork.draws++;if(drawStatsOn())[self noteDraw];[self noteDrawArea];
+  if(dumpMaybe(self.commandBuffer))[self dumpDraw:[NSString stringWithFormat:@"indexed prim %lu type %lu idxOff %lu indirectOff %lu",
+                  (unsigned long)t,(unsigned long)k,(unsigned long)o,(unsigned long)io]];
+@@ -4253,6 +4552,7 @@
+           points:(id<MTLBuffer>)ci offset:(NSUInteger)co instances:(NSUInteger)instances base:(NSUInteger)base indirect:(id<MTLBuffer>)ib offset:(NSUInteger)io {
+  if(![self own:pi what:@"patch index buffer"] || ![self own:ci what:@"control point index buffer"] || ![self own:ib what:@"indirect buffer"])return;
+  if([self skipDraw])return;
++ if(_rotPending)[self materializeRotFallback];
+  gDraws++;self.commandBuffer->encodedWork.draws++;if(drawStatsOn())[self noteDraw];[self noteDrawArea];
+  if(dumpMaybe(self.commandBuffer))[self dumpDraw:[NSString stringWithFormat:@"patches %lu start %lu count %lu instances %lu base %lu%@",(unsigned long)points,(unsigned long)start,
+                  (unsigned long)count,(unsigned long)instances,(unsigned long)base,ib?@" indirect":@""]];
+@@ -4949,9 +5249,11 @@
+    if(pixels>=2000000)gFullScreenPasses++;
+   }
+  }
++ id<MTLTexture> slotTex[10]={};
+  auto attachment=[&](MTLRenderPassAttachmentDescriptor *a,NmbPassAttachment &out,unsigned attachmentIndex)->bool {
+   if(!a.texture)return true;
+   if(![(id)a.texture isKindOfClass:[NBTexture class]])return false;
++  if(attachmentIndex<10)slotTex[attachmentIndex]=a.texture;
+   NBTexture *texture=(NBTexture *)a.texture;
+   if(IOSurfaceRef surf=texture.surface) {
+    [_surfaces addObject:texture];
+@@ -5096,10 +5398,80 @@
+  NmbCommandBuffer *handle=_handle;
+  const uint64_t mkT0=_cpuProf.active?cpuProfNowNs():0;
+  m47_pool::initOnce();
++ NBTexture *t0nb=(t0 && [(id)t0 isKindOfClass:[NBTexture class]])?(NBTexture *)t0:nil;
++ NBTexture *rotTex=(t0nb && t0nb.rotTwinEligible &&
++                    pass.colors[0].texture==t0nb.handle && pass.colors[0].level==0 &&
++                    resolveCopies.empty())?t0nb:nil;
++ if(!rotTex && t0nb && (t0nb.descriptor.rotation==1 || t0nb.descriptor.rotation==3))
++  gTbRotSkipNotRotTex.fetch_add(1,std::memory_order_relaxed);
++ bool rotUsedTwinNow=false,rotDeferNow=false;
++ NBTexture *rotSibTex[9]={};
++ uint8_t rotSibSlot[9]={};
++ uint8_t rotSibCount=0;
++ if(rotTex) {
++  const uint64_t rotW=rotTex.descriptor.width,rotH=rotTex.descriptor.height;
++  const uint64_t twinW=rotTex.unrotatedTwinW,twinH=rotTex.unrotatedTwinH;
++  int hint=0;
++  if(pass.width && pass.height) {
++   const int ph=tbRotClassifyExtent((double)pass.width,(double)pass.height,(double)pass.width,(double)pass.height,rotW,rotH,twinW,twinH);
++   if(ph>0)hint=+1;
++  }
++  bool sawRigidOrig=false,sawTwin=false;
++  auto checkSibling=[&](id<MTLTexture> sib,const NmbPassAttachment &att,uint8_t slot) {
++   if(!sib)return;
++   const uint64_t sw=std::max<uint64_t>(1,sib.width>>att.level),sh=std::max<uint64_t>(1,sib.height>>att.level);
++   if(sw==rotW && sh==rotH) {
++    NBTexture *snb=[(id)sib isKindOfClass:[NBTexture class]]?(NBTexture *)sib:nil;
++    if(snb && tbRotSiblingCanTranspose(snb,att,rotW,rotH) && rotSibCount<9) {
++     rotSibTex[rotSibCount]=snb;rotSibSlot[rotSibCount]=slot;rotSibCount++;
++    } else {
++     sawRigidOrig=true;
++    }
++   } else if(sw==twinW && sh==twinH) {
++    sawTwin=true;
++   }
++  };
++  for(unsigned i=1;i<8;i++)checkSibling(slotTex[i],pass.colors[i],(uint8_t)(i-1));
++  checkSibling(slotTex[8],pass.depth,7);
++  checkSibling(slotTex[9],pass.stencil,8);
++  if(sawRigidOrig) {
++   if(hint>0 || sawTwin)gTbRotSkipRigidOrFail.fetch_add(1,std::memory_order_relaxed);
++   hint=-1;
++  } else if(sawTwin && hint>=0) {
++   hint=+1;
++  }
++  if(hint<0) {
++   rotTex.preferUnrotatedTwin=NO;
++   gTbRotOrigPasses.fetch_add(1,std::memory_order_relaxed);
++  } else if(hint>0) {
++   rotTex.preferUnrotatedTwin=YES;
++   if(tbRotApplyTwinToPass(pass,rotTex,rotSibTex,rotSibSlot,rotSibCount)) {
++    rotUsedTwinNow=true;
++    gTbRotTwinPasses.fetch_add(1,std::memory_order_relaxed);
++   } else {
++    gTbRotSkipRigidOrFail.fetch_add(1,std::memory_order_relaxed);
++    gTbRotOrigPasses.fetch_add(1,std::memory_order_relaxed);
++   }
++  } else {
++   rotDeferNow=true;
++  }
++ }
+  NBRenderEncoder *encoder=[NBRenderEncoder new];
+  encoder.commandBuffer=self;
+  if(!resolveCopies.empty())encoder->_resolveCopies=new std::vector<SingleSampleCopy>(std::move(resolveCopies));
+- if(!gEncodeThread || onEncodeQueue()) {
++ if(rotTex)encoder->_rotTrackTelemetry=true;
++ if(rotDeferNow) {
++  encoder->_rotPending=true;
++  encoder->_rotDeferred=new TbRotDeferredQueue;
++  encoder->_rotPass=pass;
++  encoder.rotColor0=rotTex;
++  if(rotSibCount) {
++   NSMutableArray<NBTexture *> *arr=[NSMutableArray arrayWithCapacity:rotSibCount];
++   for(uint8_t k=0;k<rotSibCount;++k){[arr addObject:rotSibTex[k]];encoder->_rotSibSlots[k]=rotSibSlot[k];}
++   encoder.rotSibTextures=arr;
++   encoder->_rotSibCount=rotSibCount;
++  }
++ } else if(!gEncodeThread || onEncodeQueue()) {
+   NmbEncoder *eh=nmb_render_encoder_new(handle,&pass);
+   if(!eh)[self refuse:[NSString stringWithFormat:@"renderCommandEncoder: %@",lastError()]];
+   encoder->_handle=eh;
+@@ -5133,7 +5505,8 @@
+  }
+  const uint64_t big=t0 && (uint64_t)t0.width*t0.height>=2000000;
+  if(big) {
+-  encoder->_targetW=(uint32_t)t0.width;encoder->_targetH=(uint32_t)t0.height;
++  encoder->_targetW=rotUsedTwinNow?(uint32_t)rotTex.unrotatedTwinW:(uint32_t)t0.width;
++  encoder->_targetH=rotUsedTwinNow?(uint32_t)rotTex.unrotatedTwinH:(uint32_t)t0.height;
+   encoder->_scissor[0]=encoder->_scissor[1]=0;encoder->_scissor[2]=encoder->_targetW;encoder->_scissor[3]=encoder->_targetH;
+  }
+  encoder.passKey=(t0?(uint64_t)t0.pixelFormat:0)|(color0Load<<16)|
+@@ -6581,6 +6954,18 @@
+   texture.lastSurfaceSeed=seed;texture.hasSurfaceSeed=YES;
+   nmb_texture_set_surface_seed(texture.handle,seed);
+  }
++ if(rotation==1 || rotation==3) {
++  gTbRot13Imports.fetch_add(1,std::memory_order_relaxed);
++  const uint64_t surfW=(uint64_t)IOSurfaceGetWidth(surface),surfH=(uint64_t)IOSurfaceGetHeight(surface);
++  if(tbRotTwinOn() && planes<2 && (texture.descriptor.rotation==1 || texture.descriptor.rotation==3) &&
++     texture.descriptor.width!=texture.descriptor.height &&
++     surfW==texture.descriptor.height && surfH==texture.descriptor.width) {
++   texture.rotTwinEligible=YES;texture.unrotatedTwinW=surfW;texture.unrotatedTwinH=surfH;
++   gTbRotEligible.fetch_add(1,std::memory_order_relaxed);
++  } else {
++   gTbRotSkipInelig.fetch_add(1,std::memory_order_relaxed);
++  }
++ }
+  [texture countUse];return (id<MTLTexture>)texture;
+ }
+ - (id<MTLLibrary>)newLibraryWithData:(dispatch_data_t)data error:(NSError **)error {
+@@ -8081,6 +8466,21 @@
+  row("SA big %llu whole %llu empty %llu | target %lluM scissors %lluM | tile pipelines %llu dispatches %llu",(ull)gBigPassesEnded.load(),
+   (ull)gBigPassesWhole.load(),(ull)gBigPassesEmpty.load(),(ull)(gBigPassTargetPixels.load()/1000000),(ull)(gBigPassScissorPixels.load()/1000000),
+   (ull)gTilePipelines.load(),(ull)gTileDispatches.load());
++ {
++  const uint64_t vp=gTbRotLastVp.load(std::memory_order_relaxed);
++  const uint64_t sc=gTbRotLastSc.load(std::memory_order_relaxed);
++  row("RT el=%llu r3=%llu tw=%llu tp=%llu op=%llu sk=%llu,%llu,%llu vp=%ux%u sc=%ux%u",
++   (ull)gTbRotEligible.load(std::memory_order_relaxed),
++   (ull)gTbRot13Imports.load(std::memory_order_relaxed),
++   (ull)gTbRotTwinsCreated.load(std::memory_order_relaxed),
++   (ull)gTbRotTwinPasses.load(std::memory_order_relaxed),
++   (ull)gTbRotOrigPasses.load(std::memory_order_relaxed),
++   (ull)gTbRotSkipInelig.load(std::memory_order_relaxed),
++   (ull)gTbRotSkipNotRotTex.load(std::memory_order_relaxed),
++   (ull)gTbRotSkipRigidOrFail.load(std::memory_order_relaxed),
++   (unsigned)(vp>>32),(unsigned)(vp&0xffffffffu),
++   (unsigned)(sc>>32),(unsigned)(sc&0xffffffffu));
++ }
+  row("G commit-to-complete n=%llu total=%llums max=%llums mean=%lluus",(ull)gTimeEncodeToCommit.count.load(),ms(gTimeEncodeToCommit.total.load()),
+   ms(gTimeEncodeToCommit.slowest.load()),(ull)(gTimeEncodeToCommit.count.load()?gTimeEncodeToCommit.total.load()/gTimeEncodeToCommit.count.load():0));
+  for(int k=0;k<3;k++) {
+@@ -8145,9 +8545,10 @@
+    (ull)r.height,r.pixelFormat);
+   if(r.step)row("SR layout surface=%llux%llu rotation=%llu framebuffer=%u",(ull)r.surfaceWidth,
+    (ull)r.surfaceHeight,(ull)r.rotation,r.framebufferOnly);
+-  row("ROT imports 0=%llu 1=%llu 2=%llu 3=%llu 4=%llu",(ull)gSurfaceRotations[0].load(),
++  row("ROT imports 0=%llu 1=%llu 2=%llu 3=%llu 4=%llu tw=%llu tp=%llu op=%llu",(ull)gSurfaceRotations[0].load(),
+    (ull)gSurfaceRotations[1].load(),(ull)gSurfaceRotations[2].load(),
+-   (ull)gSurfaceRotations[3].load(),(ull)gSurfaceRotations[4].load());
++   (ull)gSurfaceRotations[3].load(),(ull)gSurfaceRotations[4].load(),
++   (ull)gTbRotTwinsCreated.load(),(ull)gTbRotTwinPasses.load(),(ull)gTbRotOrigPasses.load());
+  }
+  {
+   std::lock_guard<std::mutex> lock(gCommitLock);

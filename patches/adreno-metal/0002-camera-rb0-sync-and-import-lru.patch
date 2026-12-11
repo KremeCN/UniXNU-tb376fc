@@ -1,0 +1,180 @@
+--- a/NativeAdrenoMetalPlugin.mm
++++ b/NativeAdrenoMetalPlugin.mm
+@@ -416,6 +416,14 @@
+         // m2v-surface-use-cmdbuf=0: revert render-server IOSurface use-count tracking to NBTexture lifetime (default 1 = in-flight command buffer lifetime, fixing C2 CAImageQueue deadlock).
+         if (bootArgSet("m2v-surface-use-cmdbuf=0")) setenv("METAL2VULKAN_SURFACE_USE_CMDBUF", "0", 1);
+         else unsetenv("METAL2VULKAN_SURFACE_USE_CMDBUF");
++        // Camera Ring-1 -> Ring-0 bounded 2 ms FIFO sync (default ON; =0 kill-switch) & opt-in surface-use pin (=1).
++        if (bootArgSet("tb376fc-cam-gpu-sync=0")) setenv("TB376FC_CAM_GPU_SYNC", "0", 1);
++        else unsetenv("TB376FC_CAM_GPU_SYNC");
++        if (bootArgSet("tb376fc-surf-use=1")) setenv("TB376FC_SURF_USE", "1", 1);
++        else unsetenv("TB376FC_SURF_USE");
++        // Bounded LRU eviction cap on gHeldImports (default ON; =0 kill-switch).
++        if (bootArgSet("tb376fc-import-cap=0")) setenv("TB376FC_IMPORT_CAP", "0", 1);
++        else unsetenv("TB376FC_IMPORT_CAP");
+         // M6.2..M6.4 wired GPU memory reclamation (M5.0 promoted default ON; =0 kill-switches preserved).
+         if (bootArgSet("m2v-lazy-staging=0")) unsetenv("METAL2VULKAN_LAZY_STAGING");
+         else setenv("METAL2VULKAN_LAZY_STAGING", "1", 1);
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -1346,16 +1346,67 @@
+ // completion and on memory pressure (native_bridge_metal_trim_surface_imports).
+ #include <map>
+ #include <tuple>
+-struct HeldImport {NBBuffer *buffer;IOSurfaceRef surface;};
++static bool tbCamGpuSyncOn() {
++ static const bool on = []() { const char *v = getenv("TB376FC_CAM_GPU_SYNC"); return !(v && !strcmp(v, "0")); }();
++ return on;
++}
++static bool tbSurfUsePinOn() {
++ static const bool on = []() { const char *v = getenv("TB376FC_SURF_USE"); return (v && !strcmp(v, "1")); }();
++ return on;
++}
++static bool tbImportCapOn() {
++ static const bool on = []() { const char *v = getenv("TB376FC_IMPORT_CAP"); return !(v && !strcmp(v, "0")); }();
++ return on;
++}
++static bool tbIsCameraClientProc() {
++ static const bool cam = []() {
++  const char *p = getprogname();
++  return p && (!strcmp(p, "cameracaptured") || !strcmp(p, "avconferenced"));
++ }();
++ return cam;
++}
++static std::atomic<uint64_t> gTbCamGpuFlushes{0}, gTbCamGpuFlushTimeouts{0}, gTbSurfUsePins{0}, gTbHeldImportLruEvicts{0};
++struct HeldImport {
++ __strong NBBuffer *buffer;
++ IOSurfaceRef surface;
++ uint64_t bytes;
++ uint64_t lastUse;
++};
+ // Under gSurfaceImportLock. Never destroyed: a completion thread may still trim it while the process exits.
+ static auto &gHeldImports=*new std::map<std::tuple<uint64_t,uint64_t,uint64_t>,HeldImport>;
++static uint64_t gHeldImportSeq=0;
++static constexpr size_t kTbHeldImportMaxCountRS=32;
++static constexpr uint64_t kTbHeldImportMaxBytesRS=288ULL<<20;
++static constexpr size_t kTbHeldImportMaxCountClient=24;
++static constexpr uint64_t kTbHeldImportMaxBytesClient=64ULL<<20;
+ static NSUInteger gSurfaceImportsPruned=64;     // the table size at which dead associations are next pruned
+ // Drops (into `gone`, released by the caller outside the lock) every held import whose surface only the import still retains, or every
+-// one when `all`.
+-static void pruneHeldImports(bool all,std::vector<NBBuffer *> &gone) {
++// one when `all`. When `!all` and import cap is enabled (default ON; tb376fc-import-cap=0 disables), also evicts oldest LRU entries
++// (never evicting `keepSurface`) to stay within render-server (32 / 288 MiB) or client (24 / 64 MiB) caps.
++static void pruneHeldImports(bool all,std::vector<NBBuffer *> &gone,IOSurfaceRef keepSurface=nullptr) {
++ uint64_t totalBytes=0;
+  for(auto it=gHeldImports.begin();it!=gHeldImports.end();) {
+-  if(all || CFGetRetainCount(it->second.surface)<=1){gone.push_back(it->second.buffer);it=gHeldImports.erase(it);}
+-  else ++it;
++  if(all || (it->second.surface!=keepSurface && CFGetRetainCount(it->second.surface)<=1)) {
++   gone.push_back(it->second.buffer);it=gHeldImports.erase(it);
++  } else {
++   totalBytes+=it->second.bytes;
++   ++it;
++  }
++ }
++ if(all || !tbImportCapOn())return;
++ const size_t maxCount=gCountsSurfaceUse?kTbHeldImportMaxCountRS:kTbHeldImportMaxCountClient;
++ const uint64_t maxBytes=gCountsSurfaceUse?kTbHeldImportMaxBytesRS:kTbHeldImportMaxBytesClient;
++ while(gHeldImports.size()>maxCount || totalBytes>maxBytes) {
++  auto victim=gHeldImports.end();
++  for(auto it=gHeldImports.begin();it!=gHeldImports.end();++it) {
++   if(keepSurface && it->second.surface==keepSurface)continue;
++   if(victim==gHeldImports.end() || it->second.lastUse<victim->second.lastUse)victim=it;
++  }
++  if(victim==gHeldImports.end())break;
++  totalBytes=totalBytes>=victim->second.bytes?(totalBytes-victim->second.bytes):0;
++  gone.push_back(victim->second.buffer);
++  gHeldImports.erase(victim);
++  gTbHeldImportLruEvicts.fetch_add(1,std::memory_order_relaxed);
+  }
+ }
+ static void trimHeldImports(bool all) {
+@@ -1460,8 +1511,16 @@
+ // surface, which nothing here retains, and a later prune read its retain count after the caller freed it (backboardd died on the isa
+ // authentication inside CFGetRetainCount, called from pruneHeldImports at a command buffer's completion).
+ static void holdImport(uint64_t identity,uint64_t address,uint64_t bytes,NBBuffer *buffer,std::vector<NBBuffer *> &gone) {
+- pruneHeldImports(false,gone);
+- gHeldImports[{identity,address,bytes}]={buffer,buffer.importedSurface};
++ const uint64_t entryBytes=buffer.handle?nmb_buffer_length(buffer.handle):bytes;
++ const auto keyTuple=std::make_tuple(identity,address,bytes);
++ auto it=gHeldImports.find(keyTuple);
++ if(it!=gHeldImports.end()) {
++  if(it->second.buffer!=buffer)gone.push_back(it->second.buffer);
++  it->second={buffer,buffer.importedSurface,entryBytes,++gHeldImportSeq};
++ } else {
++  gHeldImports.emplace(keyTuple,HeldImport{buffer,buffer.importedSurface,entryBytes,++gHeldImportSeq});
++ }
++ pruneHeldImports(false,gone,buffer.importedSurface);
+ }
+ static uint32_t surfaceSeed(const void *context);
+ static NBBuffer *surfaceBuffer(IOSurfaceRef surface,void *base,size_t bytes) {
+@@ -4638,6 +4697,7 @@
+ 
+ @implementation NBCommandBuffer {
+  std::vector<IOSurfaceRef> _countedSurfaces;
++ std::vector<IOSurfaceRef> _pinnedSurfaces;
+  m47_sync::OwnMemo _ownMemo;
+  CpuProfFront _cpuProf;
+ }
+@@ -4713,9 +4773,10 @@
+  _ownMemo.clear();
+  for(NBObject *resource in _resourceOwners)[resource purgeHold:NO];
+  [_resourceOwners removeAllObjects];
+- std::vector<IOSurfaceRef> releaseSurfaces;
+- {std::lock_guard<std::mutex> lock(_surfaceUseLock);releaseSurfaces.swap(_countedSurfaces);}
++ std::vector<IOSurfaceRef> releaseSurfaces,unpinSurfaces;
++ {std::lock_guard<std::mutex> lock(_surfaceUseLock);releaseSurfaces.swap(_countedSurfaces);unpinSurfaces.swap(_pinnedSurfaces);}
+  for(IOSurfaceRef s : releaseSurfaces){IOSurfaceDecrementUseCount(s);CFRelease(s);}
++ for(IOSurfaceRef s : unpinSurfaces){IOSurfaceDecrementUseCount(s);CFRelease(s);}
+ }
+ - (void)watchTexture:(NBTexture *)texture {
+  const uint8_t *bytes=texture.surface?(const uint8_t *)IOSurfaceGetBaseAddress(texture.surface):(const uint8_t *)texture.buffer.wrapped;
+@@ -5226,8 +5287,35 @@
+   _cpuProf.objcFlushCalls=tCpuProfFlushCalls-_cpuProf.flushCallsStart;
+   _cpuProf.objcEndEncFlushes=tCpuProfEndEncFlushes-_cpuProf.endEncFlushStart;
+  }
++ const bool camPin=(!isRenderServer() && tbSurfUsePinOn() && self.nativePresentation);
++ if(camPin && _surfaces.count) {
++  std::vector<IOSurfaceRef> toPin;
++  toPin.reserve(_surfaces.count);
++  for(NBTexture *t in _surfaces) {
++   IOSurfaceRef s=t.surface;
++   if(!s)continue;
++   bool dup=false;
++   for(IOSurfaceRef e : toPin)if(e==s){dup=true;break;}
++   if(!dup){IOSurfaceIncrementUseCount(s);CFRetain(s);toPin.push_back(s);}
++  }
++  if(!toPin.empty()) {
++   gTbSurfUsePins.fetch_add((uint64_t)toPin.size(),std::memory_order_relaxed);
++   std::lock_guard<std::mutex> lock(_surfaceUseLock);
++   _pinnedSurfaces.insert(_pinnedSurfaces.end(),toPin.begin(),toPin.end());
++  }
++ }
+  ENCODE([self submit]);
+  encodeFlush();
++ // Bounded 2 ms GPU wait on camera client IOSurface writers so Ring-1 camera frames finish
++ // cleanly before compositor Ring-0 sampling without stalling the encode thread.
++ if(!isRenderServer() && tbCamGpuSyncOn() && tbIsCameraClientProc() && self.nativePresentation) {
++  encodeDrain();
++  if(!self.failedLocally && _handle) {
++   gTbCamGpuFlushes.fetch_add(1,std::memory_order_relaxed);
++   if(nmb_command_buffer_wait(_handle,2ULL)!=0)
++    gTbCamGpuFlushTimeouts.fetch_add(1,std::memory_order_relaxed);
++  }
++ }
+ }
+ // The runtime's half of a commit, on the encoding thread after the command buffer's encoders.
+ - (void)submit {
+@@ -7726,8 +7814,9 @@
+    uint64_t held=0,heldBytes=0;
+    {std::lock_guard<std::mutex> lock(gSurfaceImportLock);
+     for(const auto &entry:gHeldImports){++held;heldBytes+=nmb_buffer_length(entry.second.buffer.handle);}}
+-   row("PE warn %llu crit %llu freed %llu | imports held %llu %lluM | tuc flush %llu",(ull)gPressureEvents[0].load(),
+-    (ull)gPressureEvents[1].load(),(ull)gPressureEvents[2].load(),(ull)held,(ull)(heldBytes>>20),(ull)bc[4]);
++   row("PE warn %llu crit %llu freed %llu | imports held %llu %lluM lru=%llu | tuc flush %llu",(ull)gPressureEvents[0].load(),
++    (ull)gPressureEvents[1].load(),(ull)gPressureEvents[2].load(),(ull)held,(ull)(heldBytes>>20),
++    (ull)gTbHeldImportLruEvicts.load(std::memory_order_relaxed),(ull)bc[4]);
+   }
+   // Two-plane YCbCr surface textures (video frames; bridge patch 0035): made over their planes alone and made with a converted
+   // image, images made later at a slot binding that could not read the planes in place, textures another call made whole, the

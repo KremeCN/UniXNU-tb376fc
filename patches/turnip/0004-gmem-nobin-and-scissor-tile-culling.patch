@@ -1,0 +1,313 @@
+--- a/src/freedreno/vulkan/tu_frame_diagnostic.h
++++ b/src/freedreno/vulkan/tu_frame_diagnostic.h
+@@ -29,7 +29,7 @@
+       char args[1100] = {};
+       size_t size = sizeof args - 1;
+       const char *at = sysctlbyname("kern.bootargs", args, &size, nullptr, 0) == 0 ? args : nullptr;
+-      while (at && (at = strstr(at, "tum=")) && at != args && at[-1] != ' ') at += 4; mode = at && (at[4] == 'g' || at[4] == 's' || at[4] == 'a') ? at[4] : 0;
++      while (at && (at = strstr(at, "tum=")) && at != args && at[-1] != ' ') at += 4; mode = at && (at[4] == 'g' || at[4] == 's' || at[4] == 'h' || at[4] == 'n' || at[4] == 'm' || at[4] == 'a') ? at[4] : 0;
+    }
+    if (mode == 'a')
+       return (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 8000000000ull) & 1 ? 'g' : 0;
+--- a/src/freedreno/vulkan/tu_cmd_buffer.h
++++ b/src/freedreno/vulkan/tu_cmd_buffer.h
+@@ -325,6 +325,13 @@
+ 
+    /* Track whether conditional predicate for COND_REG_EXEC is changed in draw_cs */
+    bool draw_cs_writes_to_cond_pred;
++
++   /* TB376FC GMEM-NoBin scissor-tile culling flags (packed in existing 3-byte pad before drawcall_count):
++    *   bit 0 (1u): disabled (conservative invalidation: missing scissor, rasterizer_discard,
++    *               CmdClearAttachments, secondary CB / suspend-resume merge, queries, xfb)
++    *   bit 1 (2u): has_draw (at least one valid non-empty scissor unioned into tb_sc_min/max)
++    */
++   uint8_t tb_scissor_flags;
+ 
+    uint32_t drawcall_count;
+ 
+@@ -361,12 +368,25 @@
+ 
+    const char *lrz_disable_reason;
+    uint32_t lrz_disabled_at_draw;
++   /* TB376FC scissor union min bounds (packed in existing 4-byte pad before lrz_write_disable_reason) */
++   uint16_t tb_sc_min_x;
++   uint16_t tb_sc_min_y;
+    const char *lrz_write_disable_reason;
+    uint32_t lrz_write_disabled_at_draw;
++   /* TB376FC scissor union max bounds (packed in existing 4-byte pad before gmem_disable_reason) */
++   uint16_t tb_sc_max_x;
++   uint16_t tb_sc_max_y;
+ 
+    const char *gmem_disable_reason;
+    const char *cb_disable_reason;
+ };
++static_assert(sizeof(struct tu_render_pass_state) == 88 &&
++              offsetof(struct tu_render_pass_state, drawcall_count) == 12 &&
++              offsetof(struct tu_render_pass_state, lrz_disable_reason) == 40 &&
++              offsetof(struct tu_render_pass_state, lrz_write_disable_reason) == 56 &&
++              offsetof(struct tu_render_pass_state, gmem_disable_reason) == 72 &&
++              offsetof(struct tu_render_pass_state, cb_disable_reason) == 80,
++              "TB376FC: tu_render_pass_state ABI offset shift forbidden!");
+ 
+ /* These are the states of the suspend/resume state machine. In addition to
+  * tracking whether we're in the middle of a chain of suspending and
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -3925,6 +3925,48 @@
+    free(dst);
+ }
+ 
++/* TB376FC GMEM-NoBin scissor-tile culling kill-switch & 4-word telemetry export. */
++static uint64_t tu_gmem_scissor_counts[4];
++
++static inline bool
++tu_gmem_scissor_cull_enabled(void)
++{
++   static int mode = -1;
++   if (mode < 0) {
++      int enabled = 1;
++#ifdef __APPLE__
++      char args[1100] = {};
++      size_t size = sizeof(args) - 1;
++      if (sysctlbyname("kern.bootargs", args, &size, nullptr, 0) == 0) {
++         const char *at = args;
++         while ((at = strstr(at, "tb376fc-gmem-scissor=")) != nullptr) {
++            if (at == args || at[-1] == ' ') {
++               if (at[21] == '0')
++                  enabled = 0;
++               else if (at[21] == '1')
++                  enabled = 1;
++            }
++            at += 21;
++         }
++      }
++#endif
++      mode = enabled;
++      p_atomic_set(&tu_gmem_scissor_counts[3], enabled ? 1ull : 0ull);
++   }
++   return mode != 0;
++}
++
++extern "C" __attribute__((visibility("default"))) void tu_gmem_scissor_stats(uint64_t out[4]);
++extern "C" __attribute__((visibility("default"))) void
++tu_gmem_scissor_stats(uint64_t out[4])
++{
++   const bool en = tu_gmem_scissor_cull_enabled();
++   out[0] = p_atomic_read(&tu_gmem_scissor_counts[0]);
++   out[1] = p_atomic_read(&tu_gmem_scissor_counts[1]);
++   out[2] = p_atomic_read(&tu_gmem_scissor_counts[2]);
++   out[3] = en ? 1ull : 0ull;
++}
++
+ template <chip CHIP>
+ static void
+ tu_cmd_render_tiles(struct tu_cmd_buffer *cmd,
+@@ -3970,6 +4012,77 @@
+    tu_cs_end(&cmd->tile_store_cs);
+ 
+    tu6_tile_render_begin<CHIP>(cmd, &cmd->cs, rp_ctx, fdm_offsets);
++
++   /* TB376FC GMEM-NoBin Scissor-Tile Culling:
++    * When HW visibility binning is disabled (tum=n/tum=m), skip GMEM LOAD+DRAW+STORE
++    * for tiles strictly disjoint from (draw scissor union) intersect (render_areas[0]).
++    * Strictly conservative: requires !has_fdm, single-view, no per_layer_render_area,
++    * no MSAA/resolve, no stored attachment clear_mask (non-stored memoryless clears stay
++    * allowed), no xfb/queries/CmdClearAttachments/secondary-CB merges, and >= 1 surviving tile. */
++   const bool tb_cull_en = tu_gmem_scissor_cull_enabled();
++   const struct tu_render_pass_state *tb_rp = &cmd->state.rp;
++   bool tb_cull_active =
++      tb_cull_en &&
++      !use_hw_binning(cmd) &&
++      !has_fdm &&
++      !cmd->state.per_layer_render_area &&
++      cmd->state.pass &&
++      cmd->state.framebuffer &&
++      cmd->state.pass->num_views <= 1 &&
++      !(tb_rp->tb_scissor_flags & 1u) &&
++      (tb_rp->tb_scissor_flags & 2u) &&
++      !tb_rp->xfb_used &&
++      !tb_rp->has_prim_generated_query_in_rp &&
++      !tb_rp->has_vtx_stats_query_in_rp &&
++      !tb_rp->has_zpass_done_sample_count_write_in_rp;
++   if (tb_cull_active) {
++      for (uint32_t ai = 0; ai < cmd->state.pass->attachment_count; ai++) {
++         const struct tu_render_pass_attachment *att = &cmd->state.pass->attachments[ai];
++         if (att->will_be_resolved || att->resolve_views != 0 ||
++             att->samples != VK_SAMPLE_COUNT_1_BIT) {
++            tb_cull_active = false;
++            break;
++         }
++         if ((att->store || att->store_stencil) && att->clear_mask != 0) {
++            tb_cull_active = false;
++            break;
++         }
++      }
++   }
++   if (tb_cull_active) {
++      for (uint32_t si = 0; si < cmd->state.pass->subpass_count; si++) {
++         const struct tu_subpass *sp = &cmd->state.pass->subpasses[si];
++         if (sp->resolve_count != 0 || sp->unresolve_count != 0 ||
++             sp->resolve_depth_stencil || sp->custom_resolve) {
++            tb_cull_active = false;
++            break;
++         }
++      }
++   }
++   uint32_t tb_cull_x1 = 0, tb_cull_y1 = 0, tb_cull_x2 = 0, tb_cull_y2 = 0;
++   if (tb_cull_active) {
++      const VkRect2D *ra0 = &cmd->state.render_areas[0];
++      const int64_t fb_w = MIN2((int64_t)cmd->state.framebuffer->width, (int64_t)MAX_VIEWPORT_SIZE);
++      const int64_t fb_h = MIN2((int64_t)cmd->state.framebuffer->height, (int64_t)MAX_VIEWPORT_SIZE);
++      const int64_t rx1 = MAX2((int64_t)ra0->offset.x, (int64_t)0);
++      const int64_t ry1 = MAX2((int64_t)ra0->offset.y, (int64_t)0);
++      const int64_t rx2 = MIN2((int64_t)ra0->offset.x + (int64_t)ra0->extent.width, fb_w);
++      const int64_t ry2 = MIN2((int64_t)ra0->offset.y + (int64_t)ra0->extent.height, fb_h);
++      const int64_t ix1 = MAX2((int64_t)tb_rp->tb_sc_min_x, rx1);
++      const int64_t iy1 = MAX2((int64_t)tb_rp->tb_sc_min_y, ry1);
++      const int64_t ix2 = MIN2((int64_t)tb_rp->tb_sc_max_x, rx2);
++      const int64_t iy2 = MIN2((int64_t)tb_rp->tb_sc_max_y, ry2);
++      if (ix1 < ix2 && iy1 < iy2) {
++         tb_cull_x1 = (uint32_t)ix1;
++         tb_cull_y1 = (uint32_t)iy1;
++         tb_cull_x2 = (uint32_t)ix2;
++         tb_cull_y2 = (uint32_t)iy2;
++      } else {
++         tb_cull_active = false;
++      }
++   }
++   uint32_t tb_pass_total = 0;
++   uint32_t tb_pass_skipped = 0;
+ 
+    /* Note: we reverse the order of walking the pipes and tiles on every
+     * other row, to improve texture cache locality compared to raster order.
+@@ -4015,11 +4128,31 @@
+                   tu_identity_frag_area(cmd, tile);
+                }
+ 
++               tb_pass_total++;
++               if (tb_cull_active) {
++                  const uint32_t tx_lo = tiling->tile0.width * tile->pos.x;
++                  const uint32_t ty_lo = tiling->tile0.height * tile->pos.y;
++                  const uint32_t tx_hi = MIN2(tx_lo + tiling->tile0.width, (uint32_t)MAX_VIEWPORT_SIZE);
++                  const uint32_t ty_hi = MIN2(ty_lo + tiling->tile0.height, (uint32_t)MAX_VIEWPORT_SIZE);
++                  if (tx_hi <= tb_cull_x1 || tx_lo >= tb_cull_x2 ||
++                      ty_hi <= tb_cull_y1 || ty_lo >= tb_cull_y2) {
++                     tb_pass_skipped++;
++                     continue;
++                  }
++               }
++
+                tu6_render_tile<CHIP>(cmd, &cmd->cs, tile, fdm_offsets, rp_ctx, vsc);
+             }
+             slot_row += tile_row_stride;
+          }
+       }
++   }
++
++   if (tb_pass_total > 0)
++      p_atomic_add(&tu_gmem_scissor_counts[2], tb_pass_total);
++   if (tb_pass_skipped > 0) {
++      p_atomic_inc(&tu_gmem_scissor_counts[0]);
++      p_atomic_add(&tu_gmem_scissor_counts[1], tb_pass_skipped);
+    }
+ 
+    tu6_tile_render_end<CHIP>(cmd, &cmd->cs, rp_ctx);
+@@ -6441,6 +6574,8 @@
+    dst->sysmem_single_prim_mode |= src->sysmem_single_prim_mode;
+    dst->draw_cs_writes_to_cond_pred |= src->draw_cs_writes_to_cond_pred;
+    dst->shared_viewport |= src->shared_viewport;
++   /* TB376FC: Conservatively disable scissor-tile culling on secondary CB / suspend-resume merges. */
++   dst->tb_scissor_flags |= 1u;
+ 
+    dst->drawcall_bandwidth_per_sample_sum +=
+       src->drawcall_bandwidth_per_sample_sum;
+@@ -8638,6 +8773,49 @@
+    /* Fill draw stats for autotuner */
+    rp->drawcall_count++;
+ 
++   /* TB376FC: Union active draw scissors into rp->tb_sc_min/max (or invalidate conservatively). */
++   if (!(rp->tb_scissor_flags & 1u)) {
++      const struct vk_viewport_state *tb_vp = &cmd->vk.dynamic_graphics_state.vp;
++      if (tb_vp->scissor_count == 0 ||
++          rp->xfb_used ||
++          rp->has_prim_generated_query_in_rp ||
++          rp->has_vtx_stats_query_in_rp ||
++          rp->has_zpass_done_sample_count_write_in_rp ||
++          cmd->vk.dynamic_graphics_state.rs.rasterizer_discard_enable) {
++         rp->tb_scissor_flags |= 1u;
++      } else {
++         for (uint32_t si = 0; si < tb_vp->scissor_count; si++) {
++            const VkRect2D *sc = &tb_vp->scissors[si];
++            int64_t sx1 = (int64_t)sc->offset.x;
++            int64_t sy1 = (int64_t)sc->offset.y;
++            int64_t sx2 = sx1 + (int64_t)sc->extent.width;
++            int64_t sy2 = sy1 + (int64_t)sc->extent.height;
++            if (sx1 < 0) sx1 = 0;
++            if (sy1 < 0) sy1 = 0;
++            if (sx2 > (int64_t)MAX_VIEWPORT_SIZE) sx2 = (int64_t)MAX_VIEWPORT_SIZE;
++            if (sy2 > (int64_t)MAX_VIEWPORT_SIZE) sy2 = (int64_t)MAX_VIEWPORT_SIZE;
++            if (sx1 < sx2 && sy1 < sy2) {
++               const uint16_t ux1 = (uint16_t)sx1;
++               const uint16_t uy1 = (uint16_t)sy1;
++               const uint16_t ux2 = (uint16_t)sx2;
++               const uint16_t uy2 = (uint16_t)sy2;
++               if (!(rp->tb_scissor_flags & 2u)) {
++                  rp->tb_sc_min_x = ux1;
++                  rp->tb_sc_min_y = uy1;
++                  rp->tb_sc_max_x = ux2;
++                  rp->tb_sc_max_y = uy2;
++                  rp->tb_scissor_flags |= 2u;
++               } else {
++                  if (ux1 < rp->tb_sc_min_x) rp->tb_sc_min_x = ux1;
++                  if (uy1 < rp->tb_sc_min_y) rp->tb_sc_min_y = uy1;
++                  if (ux2 > rp->tb_sc_max_x) rp->tb_sc_max_x = ux2;
++                  if (uy2 > rp->tb_sc_max_y) rp->tb_sc_max_y = uy2;
++               }
++            }
++         }
++      }
++   }
++
+    if (tu_pass_trace_on()) {
+       const struct tu_shader *fs = cmd->state.shaders[MESA_SHADER_FRAGMENT];
+       if (fs && fs->variant && fs->variant->info.instrs_count >= rp->fs_instrs) {
+--- a/src/freedreno/vulkan/tu_clear_blit.cc
++++ b/src/freedreno/vulkan/tu_clear_blit.cc
+@@ -5272,6 +5272,9 @@
+ {
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+ 
++   /* TB376FC: ClearAttachments can write pixels outside draw scissors; conservatively disable culling. */
++   cmd->state.rp.tb_scissor_flags |= 1u;
++
+    for (uint32_t j = 0; j < attachmentCount; j++) {
+       if ((pAttachments[j].aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) == 0)
+          continue;
+--- a/src/freedreno/vulkan/tu_util.cc
++++ b/src/freedreno/vulkan/tu_util.cc
+@@ -17,6 +17,7 @@
+ #include "common/freedreno_rd_output.h"
+ #include "tu_device.h"
+ #include "tu_pass.h"
++#include "tu_frame_diagnostic.h"
+ 
+ static const struct debug_control tu_debug_options[] = {
+    { "startup", TU_DEBUG_STARTUP },
+@@ -512,6 +513,17 @@
+       vsc->binning_useful = true;
+    if (TU_DEBUG(NOBIN))
+       vsc->binning_useful = false;
++
++   /* TB376FC Gen8.6 (Adreno 825) Hardware GMEM without HW visibility-stream binning:
++    * tum=n (GMEM autotune NoBin) and tum=m (Hybrid SYSMEM + GMEM-NoBin for transients)
++    * clear BOTH binning_useful AND binning_possible so tu6_tile_render_begin skips
++    * A6XX VSC_CHANNEL_VISIBILITY(0) / CP_REG_TEST / CP_COND_REG_EXEC while preserving
++    * 2.375 MiB GMEM SRAM tiling and 100% accurate icon rendering! */
++   const char rmode = tu_sheng_render_mode();
++   if (rmode == 'n' || rmode == 'm') {
++      vsc->binning_useful = false;
++      vsc->binning_possible = false;
++   }
+ }
+ 
+ void

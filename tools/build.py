@@ -350,6 +350,13 @@ COMPONENTS: tuple[ComponentSpec, ...] = (
             "drivers/camera/h6isp-shim/Tb376fcH6IspShim.m",
         ),
     ),
+    ComponentSpec(
+        name="gpu-metal-shim",
+        kind="userspace",
+        description="Userspace iPadOS 27 NativeAdrenoMetal ObjC++ adaptation shim archive",
+        output_name="libtb376fc_gpu_metal_shim.a",
+        sources=("drivers/gpu/metal/Tb376fcIos27MetalShim.mm",),
+    ),
 )
 
 COMPONENT_MAP: dict[str, ComponentSpec] = {c.name: c for c in COMPONENTS}
@@ -366,7 +373,7 @@ GROUP_ALIASES: dict[str, tuple[str, ...]] = {
     ),
     "display": ("display-dpu", "display-dp"),
     "camera": ("camera-kernel", "camera-ext"),
-    "gpu": ("gpu-kmd",),
+    "gpu": ("gpu-kmd", "gpu-metal-shim"),
 }
 
 
@@ -1304,6 +1311,83 @@ def build_camera_ext_component(
     )
 
 
+def build_gpu_metal_shim_component(
+    comp: ComponentSpec,
+    out_dir: Path,
+    stage_dir: Path,
+    tc: Toolchain,
+    sdk: SdkContext,
+    verbose: bool,
+) -> ComponentResult:
+    t0 = time.monotonic()
+    env = deterministic_env(tc.clt_bin)
+
+    comp_stage = stage_dir / comp.name
+    comp_stage.mkdir(parents=True, exist_ok=True)
+    src_path = REPO_ROOT / comp.sources[0]
+    if not src_path.is_file():
+        raise BuildError(f"Missing Metal shim source: {src_path}")
+    obj_path = comp_stage / f"{src_path.stem}.o"
+
+    run_cmd(
+        [
+            tc.clangxx,
+            "-target",
+            TARGET_TRIPLE,
+            "-fptrauth-calls",
+            "-fptrauth-intrinsics",
+            "-isysroot",
+            str(sdk.sdk_ld64),
+            "-iframework",
+            str(sdk.sdk_src / "System/Library/Frameworks"),
+            "-Os",
+            "-g0",
+            "-std=c++17",
+            "-fobjc-arc",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wno-deprecated-declarations",
+            "-Wno-unused-command-line-argument",
+            "-Wno-unused-but-set-global",
+            f"-ffile-prefix-map={REPO_ROOT}=.",
+            f"-fdebug-prefix-map={REPO_ROOT}=.",
+            "-fdebug-compilation-dir=.",
+            "-x",
+            "objective-c++",
+            "-c",
+            src_path,
+            "-o",
+            obj_path,
+        ],
+        env=env,
+        verbose=verbose,
+    )
+    os.chmod(obj_path, 0o644)
+    os.utime(obj_path, (0, 0))
+
+    shim_out_dir = out_dir / "gpu-metal"
+    shim_out_dir.mkdir(parents=True, exist_ok=True)
+    archive_path = shim_out_dir / comp.output_name
+    if archive_path.exists():
+        archive_path.unlink()
+    run_cmd([tc.ar, "rcs", archive_path, obj_path], env=env, verbose=verbose)
+    run_cmd([tc.ranlib, archive_path], env=env, verbose=verbose)
+
+    rec = ArtifactRecord(
+        rel_path=str(archive_path.relative_to(out_dir)),
+        size_bytes=archive_path.stat().st_size,
+        sha256=sha256_file(archive_path),
+    )
+    return ComponentResult(
+        name=comp.name,
+        kind=comp.kind,
+        elapsed_s=time.monotonic() - t0,
+        artifacts=[rec],
+        tu_count=len(comp.sources),
+    )
+
+
 def verify_source_coverage() -> list[str]:
     """Return any non-test source files under drivers/ not covered by COMPONENTS."""
     registered = {src for comp in COMPONENTS for src in comp.sources}
@@ -1370,7 +1454,7 @@ def run_build_pass(
                     jobs=jobs,
                     verbose=verbose,
                 )
-            else:
+            elif comp.name == "camera-ext":
                 assert sdk is not None
                 res = build_camera_ext_component(
                     comp=comp,
@@ -1380,6 +1464,18 @@ def run_build_pass(
                     sdk=sdk,
                     verbose=verbose,
                 )
+            elif comp.name == "gpu-metal-shim":
+                assert sdk is not None
+                res = build_gpu_metal_shim_component(
+                    comp=comp,
+                    out_dir=out_dir,
+                    stage_dir=stage_dir,
+                    tc=tc,
+                    sdk=sdk,
+                    verbose=verbose,
+                )
+            else:
+                raise BuildError(f"Unsupported userspace component: {comp.name}")
             results.append(res)
             art_summary = ", ".join(
                 f"{a.rel_path} ({a.size_bytes:,} B, sha256={a.sha256[:12]})"

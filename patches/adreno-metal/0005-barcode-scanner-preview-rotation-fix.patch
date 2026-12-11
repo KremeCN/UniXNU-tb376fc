@@ -1,0 +1,150 @@
+--- a/NativeAdrenoMetalPlugin.mm
++++ b/NativeAdrenoMetalPlugin.mm
+@@ -237,6 +237,139 @@
+             }
+     }
+ }
++// BarcodeSupportUI (BCSRootViewController) init-vs-loadView race fix:
++// Strictly inside BarcodeScanner (kill-switch: tb376fc-bcs-rotfix=0, zero new framework links).
++// Hooks -[AVCaptureVideoPreviewLayer setSession:] + idempotent startup catch-up (+0/+200/+600 ms)
++// to re-bind _videoRotationCoordinator and invoke _updateVideoRotationAngle once converged.
++static Gpu *gTbBcsLogGpu = nullptr;
++static std::atomic<bool> gTbBcsSetSessionHooked{false};
++static std::atomic<bool> gTbBcsConverged{false};
++static void (*gTbOrigBcsSetSession)(id, SEL, id) = nullptr;
++
++static id tbBcsMsgId(id obj, const char *selName) {
++    if (!obj || !selName) return nil;
++    @try {
++        SEL sel = NSSelectorFromString([NSString stringWithUTF8String:selName]);
++        if (!sel || ![obj respondsToSelector:sel]) return nil;
++        return ((id (*)(id, SEL))objc_msgSend)(obj, sel);
++    } @catch (NSException *) { return nil; }
++}
++static double tbBcsMsgDouble(id obj, const char *selName, double defVal) {
++    if (!obj || !selName) return defVal;
++    @try {
++        SEL sel = NSSelectorFromString([NSString stringWithUTF8String:selName]);
++        if (!sel || ![obj respondsToSelector:sel]) return defVal;
++        return ((double (*)(id, SEL))objc_msgSend)(obj, sel);
++    } @catch (NSException *) { return defVal; }
++}
++static id tbBcsSafeKvc(id obj, NSString *key) {
++    if (!obj || !key) return nil;
++    @try { return [obj valueForKey:key]; } @catch (NSException *) { return nil; }
++}
++static id tbFindBcsRootVC(id root, Class bcsCls) {
++    if (!root || !bcsCls) return nil;
++    if ([root isKindOfClass:bcsCls]) return root;
++    id kids = tbBcsMsgId(root, "childViewControllers");
++    if ([kids respondsToSelector:@selector(objectEnumerator)]) {
++        for (id k in kids) {
++            if (id found = tbFindBcsRootVC(k, bcsCls)) return found;
++        }
++    }
++    return nil;
++}
++static bool tbSyncBcsRotation(const char *tag) {
++    bool converged = false;
++    @autoreleasepool {
++        @try {
++            Class bcsCls = NSClassFromString(@"BCSRootViewController");
++            id app = tbBcsMsgId((id)NSClassFromString(@"UIApplication"), "sharedApplication");
++            if (!bcsCls || !app) return false;
++            id scenes = tbBcsMsgId(app, "connectedScenes");
++            if (![scenes respondsToSelector:@selector(objectEnumerator)]) return false;
++            SEL createSel = NSSelectorFromString(@"_createVideoRotationCoordinatorForDevice:previewLayer:");
++            SEL updateSel = NSSelectorFromString(@"_updateVideoRotationAngle");
++            for (id sc in scenes) {
++                id wins = tbBcsMsgId(sc, "windows");
++                if (![wins respondsToSelector:@selector(objectEnumerator)]) continue;
++                for (id w in wins) {
++                    id rvc = tbFindBcsRootVC(tbBcsMsgId(w, "rootViewController"), bcsCls);
++                    if (!rvc) continue;
++                    id pl = tbBcsSafeKvc(rvc, @"_previewLayer");
++                    if (!pl) continue;
++                    id dev = tbBcsSafeKvc(rvc, @"_cameraDevice");
++                    id rc = tbBcsSafeKvc(rvc, @"_videoRotationCoordinator");
++                    const bool rcHasPl = (rc != nil && tbBcsMsgId(rc, "previewLayer") != nil);
++                    if ((!rc || !rcHasPl) && dev && createSel && [rvc respondsToSelector:createSel]) {
++                        ((void (*)(id, SEL, id, id))objc_msgSend)(rvc, createSel, dev, pl);
++                        rc = tbBcsSafeKvc(rvc, @"_videoRotationCoordinator");
++                    }
++                    id conn = tbBcsMsgId(pl, "connection");
++                    if (conn && updateSel && [rvc respondsToSelector:updateSel]) {
++                        const double beforeA = tbBcsMsgDouble(conn, "videoRotationAngle", -999.0);
++                        const double rcP = tbBcsMsgDouble(rc, "videoRotationAngleForHorizonLevelPreview", -999.0);
++                        ((void (*)(id, SEL))objc_msgSend)(rvc, updateSel);
++                        const double afterA = tbBcsMsgDouble(conn, "videoRotationAngle", -999.0);
++                        const int plBound = (rc && tbBcsMsgId(rc, "previewLayer") != nil) ? 1 : 0;
++                        const double diff = afterA - rcP;
++                        if (rc && rcP >= -0.5 && afterA >= -0.5 && diff > -0.5 && diff < 0.5) {
++                            converged = true;
++                            gTbBcsConverged.store(true, std::memory_order_release);
++                        }
++                        if (gTbBcsLogGpu) {
++                            char line[86];
++                            snprintf(line, sizeof line, "bcs-rotfix(%s) cn=%.0f->%.0f rcP=%.0f pl=%d",
++                                     tag ? tag : "?", beforeA, afterA, rcP, plBound);
++                            streamTextFlush(*gTbBcsLogGpu, line);
++                        }
++                    }
++                }
++            }
++        } @catch (NSException *) {}
++    }
++    return converged;
++}
++static void tbBcsSetSessionHook(id self, SEL _cmd, id session) {
++    if (auto orig = __atomic_load_n(&gTbOrigBcsSetSession, __ATOMIC_ACQUIRE)) orig(self, _cmd, session);
++    if (session) {
++        dispatch_async(dispatch_get_main_queue(), ^{ (void)tbSyncBcsRotation("setS"); });
++    }
++}
++static void tbTryHookBcsPreviewLayerSetSession() {
++    if (gTbBcsSetSessionHooked.load(std::memory_order_acquire)) return;
++    Class cls = NSClassFromString(@"AVCaptureVideoPreviewLayer");
++    if (!cls) return;
++    SEL sel = NSSelectorFromString(@"setSession:");
++    Method m = sel ? class_getInstanceMethod(cls, sel) : nullptr;
++    if (!m) return;
++    IMP orig = method_getImplementation(m);
++    if (!orig || orig == (IMP)tbBcsSetSessionHook) return;
++    if (gTbBcsSetSessionHooked.exchange(true, std::memory_order_acq_rel)) return;
++    __atomic_store_n(&gTbOrigBcsSetSession, (void (*)(id, SEL, id))orig, __ATOMIC_RELEASE);
++    (void)method_setImplementation(m, (IMP)tbBcsSetSessionHook);
++}
++static void tbMaybeInstallBcsRotFix(unsigned port) {
++    static std::atomic<bool> installed{false};
++    if (installed.exchange(true, std::memory_order_acq_rel)) return;
++    const char *proc = getprogname();
++    if (!proc || strcmp(proc, "BarcodeScanner") != 0) return;
++    if (bootArgSet("tb376fc-bcs-rotfix=0")) return;
++    if (bootArgSet("tb376fc-e2e-probe=1")) {
++        gTbBcsLogGpu = makeGpu(port);
++    }
++    tbTryHookBcsPreviewLayerSetSession();
++    static const int kDelaysMs[3] = {0, 200, 600};
++    static const char *const kTags[3] = {"init0", "init200", "init600"};
++    for (int i = 0; i < 3; ++i) {
++        const char *tag = kTags[i];
++        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)kDelaysMs[i] * NSEC_PER_MSEC),
++                       dispatch_get_main_queue(), ^{
++            tbTryHookBcsPreviewLayerSetSession();
++            if (!gTbBcsConverged.load(std::memory_order_acquire)) {
++                (void)tbSyncBcsRotation(tag);
++            }
++        });
++    }
++}
+ static id clientDevice(unsigned port) {
+     char turnip[1024];
+     if (!turnip::libraryPath(turnip, sizeof turnip) || access(turnip, R_OK) != 0) {clientFailure(port, "no-turnip", ""); return nil;}
+@@ -304,6 +437,7 @@
+         native_bridge_metal_problem_hook = [](const char *problem) {clientFailure(gClientPort, "problem", problem);};
+         char problem[200] = {};
+         if (native_bridge_metal_first_problem(problem, sizeof problem) && problem[0]) clientFailure(port, "problem", problem);
++        tbMaybeInstallBcsRotFix(port);
+     }
+     return device;
+ }

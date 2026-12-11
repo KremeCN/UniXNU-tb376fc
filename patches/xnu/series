@@ -1,0 +1,12 @@
+0001-pmap-adreno-gpu-pool-wc-and-dcache-flush.patch
+0002-arm64-psci-deep-idle-and-osi-memtimer.patch
+0003-bsd-ubc-parallel-4k-codesign.patch
+0004-osfmk-host-vm-info64-ext-abi.patch
+0005-vfs-apfs-unencrypted-cprot-and-root-union.patch
+0006-oskext-retained-storage-family-hook.patch
+0007-prng-retained-corecrypto-guard.patch
+0008-bsd-init-owner-root-trust-and-weak-defaults.patch
+0009-bsd-memorystatus-jetsam-relax.patch
+0010-bsd-kern-exec-boot-runtime-hooks.patch
+0011-bsd-hvg-sysctl-vmm-mask.patch
+0012-bsd-kern-exit-corpse-cap-and-crash-diag.patch

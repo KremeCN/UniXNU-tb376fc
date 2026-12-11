@@ -220,6 +220,33 @@ class TestCheckHygiene(unittest.TestCase):
             self.assertEqual(count_all, 2)
             self.assertTrue(len(v_all) > 0)
 
+    def test_itanium_mangled_ptr_exemption_is_strict(self) -> None:
+        # Genuine Apple IOKit Itanium C++ ABI mangled pointer-to-type parameter encodings.
+        allowed_mangled = [
+            "__ZN18IOTimerEventSource4initEjP8OSObjectPFvS1_PS_E",
+            "__ZN12IODMACommand24prepareWithSpecificationEPFbPS_NS_9Segment64EPvjEPKNS_14SegmentOptionsEjP8IOMapperyybb",
+            "__ZN18IODTPlatformExpert18writeNVRAMPropertyEP15IORegistryEntryPK8OSSymbolP6OSData",
+            "__ZN12IOUserClient14externalMethodEjP25IOExternalMethodArgumentsP24IOExternalMethodDispatchP8OSObjectPv",
+            "__ZN9IOService15serviceMatchingEPK8OSStringP12OSDictionary",
+            "_ZN9IOService15serviceMatchingEPK8OSStringP12OSDictionary",
+        ]
+        violations = check_hygiene.scan_text("\n".join(allowed_mangled), "patches/unixnu/kits-XnuPrelink.patch")
+        self.assertEqual(violations, [], f"Unexpected false positives on Itanium ABI symbols: {violations}")
+
+        # Must still block sprint phase tags inside nested names, bogus suffixes, or same-line leaks.
+        blocked_cases = [
+            "__ZN22Tb376fcDpAudio" + "P" + "15Device4initEv",
+            "__ZN9IOService4initEj" + "P" + "15Bad",
+            "__ZN9IOService15serviceMatchingEPK8OSStringP12OSDictionary // Tb376fcAudio" + "P" + "15Fix",
+        ]
+        for sample in blocked_cases:
+            with self.subTest(sample=sample):
+                v = check_hygiene.scan_text(sample, "drivers/test.cpp")
+                self.assertTrue(
+                    any(x.rule == "phase-tag-symbol" for x in v),
+                    f"Expected phase-tag-symbol violation for {sample!r}, got {v}",
+                )
+
     def test_repository_itself_is_clean(self) -> None:
         count, violations = check_hygiene.scan_repository(REPO_ROOT)
         self.assertGreaterEqual(count, 3)

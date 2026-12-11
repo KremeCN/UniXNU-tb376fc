@@ -1,0 +1,269 @@
+--- a/NativeAdrenoMetalPlugin.mm
++++ b/NativeAdrenoMetalPlugin.mm
+@@ -424,6 +424,13 @@
+         // Bounded LRU eviction cap on gHeldImports (default ON; =0 kill-switch).
+         if (bootArgSet("tb376fc-import-cap=0")) setenv("TB376FC_IMPORT_CAP", "0", 1);
+         else unsetenv("TB376FC_IMPORT_CAP");
++        // Dual-layer atomic presentation & waitUntilScheduled sync (default ON; =0 kill-switches).
++        if (bootArgSet("tb376fc-wus-sync=0")) setenv("TB376FC_WUS_SYNC", "0", 1);
++        else unsetenv("TB376FC_WUS_SYNC");
++        if (bootArgSet("tb376fc-present-tx=0")) setenv("TB376FC_PRESENT_TX", "0", 1);
++        else unsetenv("TB376FC_PRESENT_TX");
++        if (bootArgSet("tb376fc-present-kick=0")) setenv("TB376FC_PRESENT_KICK", "0", 1);
++        else unsetenv("TB376FC_PRESENT_KICK");
+         // M6.2..M6.4 wired GPU memory reclamation (M5.0 promoted default ON; =0 kill-switches preserved).
+         if (bootArgSet("m2v-lazy-staging=0")) unsetenv("METAL2VULKAN_LAZY_STAGING");
+         else setenv("METAL2VULKAN_LAZY_STAGING", "1", 1);
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -1652,6 +1652,37 @@
+  }();
+  return enabled;
+ }
++static bool tbWusSyncOn() {
++ static const bool on = []() { const char *v = getenv("TB376FC_WUS_SYNC"); return !(v && !strcmp(v, "0")); }();
++ return on;
++}
++static bool tbPresentTxOn() {
++ static const bool on = []() { const char *v = getenv("TB376FC_PRESENT_TX"); return !(v && !strcmp(v, "0")); }();
++ return on;
++}
++static bool tbPresentKickOn() {
++ static const bool on = []() { const char *v = getenv("TB376FC_PRESENT_KICK"); return !(v && !strcmp(v, "0")); }();
++ return on;
++}
++static dispatch_queue_t tbPresentKickQueue() {
++ static dispatch_queue_t q = []() {
++  dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
++  return dispatch_queue_create("org.tb376fc.present-kick", attr);
++ }();
++ return q;
++}
++static thread_local uint32_t gTbInHandlerDepth = 0;
++struct TbHandlerDepthGuard {
++ TbHandlerDepthGuard() { ++gTbInHandlerDepth; }
++ ~TbHandlerDepthGuard() { --gTbInHandlerDepth; }
++};
++static std::atomic<uint64_t> gTbWusUpgrades{0}, gTbPresentBatches{0}, gTbPresentDrawables{0}, gTbPresentKicks{0};
++enum class TbPresentKind : uint8_t { Now = 0, AtTime = 1, AfterMinDuration = 2 };
++struct TbPendingPresent {
++ __strong id<MTLDrawable> drawable;
++ TbPresentKind kind;
++ CFTimeInterval value;
++};
+ static bool waitSchedSurfaceEnabled() {
+  static const bool enabled=[] {
+   const char *value=getenv("METAL2VULKAN_WAIT_SCHED_SURFACE");
+@@ -2562,12 +2593,15 @@
+  uint32_t createCpu,createTid,commitCpu,commitTid;
+  BOOL earlyEligible;   // made by the render server's thread: its completed handlers may run at submission (see fireEarly)
+  std::vector<WatchedSource> watched;
++ std::vector<TbPendingPresent> pendingPresents;
+ }
+ @property(nonatomic) NmbCommandBuffer *handle;
+ @property(nonatomic,strong) NBQueue *queue;
+ @property(atomic,copy) NSString *encodeFailure;
+ @property(atomic) BOOL committed,failedLocally;
+-@property(nonatomic) BOOL nativePresentation;
++@property(atomic) BOOL nativePresentation,hasExternalWrite,hasPresents;
++@property(nonatomic,strong) dispatch_group_t externalSyncGroup;
++- (void)waitUntilScheduledRaw;
+ @property(atomic) BOOL submitted;   // the runtime has been given the commit (the encoding thread's half of it, -submit)
+ @property(nonatomic) uint64_t committedUs;
+ @property(nonatomic) uint32_t commitIndex;
+@@ -4711,7 +4745,7 @@
+  }
+ }
+ - (void)noteSurfaceWrite:(NBTexture *)texture {
+- if(texture.surface)self.nativePresentation=YES;
++ if(texture.surface){self.nativePresentation=YES;self.hasExternalWrite=YES;}
+ }
+ // IOGPUMetalCommandBuffer's userDictionary: a mutable dictionary per command buffer, which MPS keeps its per-buffer state in (nil lost it).
+ static char kUserDictionaryKey;
+@@ -4724,7 +4758,7 @@
+ // iPadOS 27: QuartzCore names the tasks a command buffer works for (GPU time attribution), on every buffer; there is no such accounting here.
+ - (void)setResponsibleTaskIDs:(const void *)ids count:(NSUInteger)count {(void)ids;(void)count;}
+ - (instancetype)init {
+- if((self=[super init])){_schedulingDelivered=false;_scheduledHandlers=[NSMutableArray array];_completedHandlers=[NSMutableArray array];_surfaces=[NSMutableSet set];_resourceOwners=[NSMutableSet set];_handlers=dispatch_group_create();_schedulingHandlers=dispatch_group_create();}
++ if((self=[super init])){_schedulingDelivered=false;_scheduledHandlers=[NSMutableArray array];_completedHandlers=[NSMutableArray array];_surfaces=[NSMutableSet set];_resourceOwners=[NSMutableSet set];_handlers=dispatch_group_create();_schedulingHandlers=dispatch_group_create();_externalSyncGroup=dispatch_group_create();}
+  if(self){traceNumber=++gFrameNumber;createdUs=nowUs();createCpu=threadCpuUs();createTid=threadIdLow();earlyEligible=onRenderServerThread();if(earlyEligible){pthread_t none=nullptr;gEncodeReference.compare_exchange_strong(none,pthread_self());traceThread(1);}frontStage(traceNumber,0,1);}
+  if(self && cpuProfOn()) {
+   _cpuProf.active=true;
+@@ -4831,7 +4865,7 @@
+ // The kernel driver's own submission times are not recorded: 0 is Metal's answer where they are unavailable.
+ - (CFTimeInterval)kernelStartTime {return 0;}
+ - (CFTimeInterval)kernelEndTime {return 0;}
+-- (BOOL)commitAndWaitUntilSubmitted {[(id<MTLCommandBuffer>)self commit];[self waitUntilScheduled];return !self.failedLocally;}
++- (BOOL)commitAndWaitUntilSubmitted {[(id<MTLCommandBuffer>)self commit];[self waitUntilScheduledRaw];return !self.failedLocally;}
+ - (CFTimeInterval)GPUStartTime {return self.submitted && !self.failedLocally?nmb_command_buffer_gpu_time(_handle,false):0;}
+ - (CFTimeInterval)GPUEndTime {return self.submitted && !self.failedLocally?nmb_command_buffer_gpu_time(_handle,true):0;}
+ // An encoder whose runtime half `make` makes, on the encoding thread when that is on. A refused encoder is still an object: its calls
+@@ -5131,11 +5165,20 @@
+   dispatch_async(queue,^{copy((id<MTLCommandBuffer>)self);});
+  }
+ }
+-// A drawable (RenderBox's CAMetalLayer path) is presented once the GPU has written it: this runtime's scheduling comes before completion.
+-- (void)presentDrawable:(id<MTLDrawable>)drawable {[self addCompletedHandler:^(id<MTLCommandBuffer>){[drawable present];}];}
+-- (void)presentDrawable:(id<MTLDrawable>)drawable atTime:(CFTimeInterval)time {[self addCompletedHandler:^(id<MTLCommandBuffer>){[drawable presentAtTime:time];}];}
++// Queue drawables on NBCommandBuffer and present them atomically in -finish inside a single
++// CATransaction after GPU completion & surface cache maintenance, before _externalSyncGroup leave
++// and before user completedHandlers.
++- (void)queuePendingPresent:(id<MTLDrawable>)drawable kind:(TbPresentKind)kind value:(CFTimeInterval)value {
++ if(!drawable)return;
++ if(self.committed){[self refuse:@"presentDrawable after commit"];return;}
++ std::lock_guard<std::mutex> lock(_callbackLock);
++ pendingPresents.push_back({drawable,kind,value});
++ self.hasPresents=YES;
++}
++- (void)presentDrawable:(id<MTLDrawable>)drawable {[self queuePendingPresent:drawable kind:TbPresentKind::Now value:0.0];}
++- (void)presentDrawable:(id<MTLDrawable>)drawable atTime:(CFTimeInterval)time {[self queuePendingPresent:drawable kind:TbPresentKind::AtTime value:time];}
+ - (void)presentDrawable:(id<MTLDrawable>)drawable afterMinimumDuration:(CFTimeInterval)duration {
+- [self addCompletedHandler:^(id<MTLCommandBuffer>){[drawable presentAfterMinimumDuration:duration];}];
++ [self queuePendingPresent:drawable kind:TbPresentKind::AfterMinDuration value:duration];
+ }
+ - (void)enqueue {
+  if(self.committed){[self refuse:@"enqueue after commit"];return;}
+@@ -5168,7 +5211,7 @@
+  // Run on the runtime's scheduled-handler thread, preserving its ordering and own-wait
+  // deadlock checks. The queue's completionQueue routes completed handlers only.
+  if(leave){
+-  for(MTLCommandBufferHandler block in handlers)block((id<MTLCommandBuffer>)self);
++  {TbHandlerDepthGuard depthGuard;for(MTLCommandBufferHandler block in handlers)block((id<MTLCommandBuffer>)self);}
+   dispatch_group_leave(self->_schedulingHandlers);
+  }
+ }
+@@ -5202,7 +5245,32 @@
+  // Actual GPU completion (or a local refusal that never submitted) is the
+  // release point. A retained completed command must not pin every old frame.
+  frontStage(traceNumber,self.commitIndex,10);
++ std::vector<TbPendingPresent> presents;
++ {std::lock_guard<std::mutex> lock(_callbackLock);presents.swap(pendingPresents);}
++ if(!presents.empty() && !self.failedLocally) {
++  @autoreleasepool {
++   TbHandlerDepthGuard depthGuard;
++   Class caTx=tbPresentTxOn()?NSClassFromString(@"CATransaction"):Nil;
++   if(caTx) {
++    ((void (*)(id,SEL))objc_msgSend)((id)caTx,sel_registerName("begin"));
++    ((void (*)(id,SEL,BOOL))objc_msgSend)((id)caTx,sel_registerName("setDisableActions:"),YES);
++   }
++   for(const TbPendingPresent &p : presents) {
++    if(p.kind==TbPresentKind::Now)[p.drawable present];
++    else if(p.kind==TbPresentKind::AtTime)[p.drawable presentAtTime:p.value];
++    else [p.drawable presentAfterMinimumDuration:p.value];
++   }
++   if(caTx) {
++    ((void (*)(id,SEL))objc_msgSend)((id)caTx,sel_registerName("commit"));
++    ((void (*)(id,SEL))objc_msgSend)((id)caTx,sel_registerName("flush"));
++   }
++   gTbPresentBatches.fetch_add(1,std::memory_order_relaxed);
++   gTbPresentDrawables.fetch_add((uint64_t)presents.size(),std::memory_order_relaxed);
++  }
++ }
++ presents.clear();
+  [_surfaces removeAllObjects];[self disown];
++ dispatch_group_leave(_externalSyncGroup);
+  self.wallpaperOutput=nil;
+  @synchronized(gInFlight){[gInFlight removeObject:self];}
+  // Surfaces this command buffer kept alive may now have no other owner: their held imports go.
+@@ -5232,7 +5300,7 @@
+   completedHandlers=[_completedHandlers copy];[_completedHandlers removeAllObjects];
+  }
+  if(leaveScheduling){
+-  for(MTLCommandBufferHandler block in scheduledHandlers)block((id<MTLCommandBuffer>)self);
++  {TbHandlerDepthGuard depthGuard;for(MTLCommandBufferHandler block in scheduledHandlers)block((id<MTLCommandBuffer>)self);}
+   dispatch_group_leave(self->_schedulingHandlers);
+  }
+  if(!watched.empty()) {
+@@ -5252,7 +5320,7 @@
+  void (^run)(void)=^{
+   frontStage(self->traceNumber,self.commitIndex,12);
+   DetailCommandScope commandScope(self->traceNumber);
+-  for(MTLCommandBufferHandler block in completedHandlers){DetailSpan timing(3,(uintptr_t)(__bridge void *)block,blockInvoke(block),true);block((id<MTLCommandBuffer>)self);}
++  {TbHandlerDepthGuard depthGuard;for(MTLCommandBufferHandler block in completedHandlers){DetailSpan timing(3,(uintptr_t)(__bridge void *)block,blockInvoke(block),true);block((id<MTLCommandBuffer>)self);}}
+   frontStage(self->traceNumber,self.commitIndex,13);
+   dispatch_group_leave(self->_handlers);
+   if(lost)endRenderServerAfterGpuLoss();
+@@ -5276,6 +5344,7 @@
+  }
+  dispatch_group_enter(_handlers);
+  dispatch_group_enter(_schedulingHandlers);
++ dispatch_group_enter(_externalSyncGroup);
+  @synchronized(gInFlight){[gInFlight addObject:self];}
+  frontStage(traceNumber,self.commitIndex,2);
+  if(_cpuProf.active) {
+@@ -5308,7 +5377,7 @@
+  encodeFlush();
+  // Bounded 2 ms GPU wait on camera client IOSurface writers so Ring-1 camera frames finish
+  // cleanly before compositor Ring-0 sampling without stalling the encode thread.
+- if(!isRenderServer() && tbCamGpuSyncOn() && tbIsCameraClientProc() && self.nativePresentation) {
++ if(!isRenderServer() && tbCamGpuSyncOn() && tbIsCameraClientProc() && gTbInHandlerDepth==0 && self.hasExternalWrite) {
+   encodeDrain();
+   if(!self.failedLocally && _handle) {
+    gTbCamGpuFlushes.fetch_add(1,std::memory_order_relaxed);
+@@ -5374,6 +5443,14 @@
+      nmb_command_buffer_on_scheduled(_handle,scheduled,context) && nmb_command_buffer_commit(_handle)) {
+    frontStage(traceNumber,self.commitIndex,7);
+    self.submitted=YES;
++   if(!isRenderServer() && self.hasPresents && tbPresentKickOn()) {
++    gTbPresentKicks.fetch_add(1,std::memory_order_relaxed);
++    NBCommandBuffer *strongSelf=self;
++    dispatch_async(tbPresentKickQueue(),^{
++     std::lock_guard<std::mutex> guard(gRuntimeHandleLock);
++     if(!strongSelf.failedLocally && strongSelf->_handle)(void)nmb_command_buffer_wait(strongSelf->_handle,0);
++    });
++   }
+    if(capture && !dumpAtPassEnd())dumpReadback(self,appIndex);
+    [self fireEarly];return;
+   }
+@@ -5411,7 +5488,7 @@
+  noteWaitCaller((uint64_t)__builtin_return_address(0)&0xfffffffffull,(uint64_t)__builtin_return_address(0),nowUs()-began);
+  gTimeWaitCompleted.add(began);
+ }
+-- (void)waitUntilScheduled {
++- (void)waitUntilScheduledRaw {
+  if(!self.committed)return;
+  encodeDrain();
+  const uint64_t began=nowUs();
+@@ -5420,10 +5497,39 @@
+  }
+  const uint32_t cpuStart=threadCpuUs();
+  dispatch_group_wait(_schedulingHandlers,DISPATCH_TIME_FOREVER);
++ {
++  TraceRec rec={};rec.type=3;rec.t0=began;rec.t1=nowUs();rec.tid=threadIdLow();rec.a=(uint32_t)(uintptr_t)__builtin_return_address(0);
++  rec.cpu0=cpuStart;rec.cpu1=threadCpuUs();traceNote(rec.tid);tracePush(rec);
++ }
++ gTimeWaitScheduled.add(began);
++}
++- (void)waitUntilScheduled {
++ if(!self.committed)return;
++ encodeDrain();
++ if(!isRenderServer() && tbWusSyncOn() && gTbInHandlerDepth==0 && (self.hasExternalWrite || self.hasPresents)) {
++  const uint64_t began=nowUs();
++  if(!self.failedLocally && nmb_command_buffer_wait(_handle,0)!=0) {
++   gWaitTimeouts++;
++   NBLOG(@"native-metal: waitUntilScheduled sync wait failed (status %llu)",(unsigned long long)nmb_command_buffer_status(_handle));
++  }
++  const uint32_t cpuStart=threadCpuUs();
++  dispatch_group_wait(_schedulingHandlers,DISPATCH_TIME_FOREVER);
++  dispatch_group_wait(_externalSyncGroup,DISPATCH_TIME_FOREVER);
++  {
++   TraceRec rec={};rec.type=3;rec.t0=began;rec.t1=nowUs();rec.tid=threadIdLow();rec.a=(uint32_t)(uintptr_t)__builtin_return_address(0);
++   rec.cpu0=cpuStart;rec.cpu1=threadCpuUs();traceNote(rec.tid);tracePush(rec);
++  }
++  gTimeWaitScheduled.add(began);
++  gTbWusUpgrades.fetch_add(1,std::memory_order_relaxed);
++  return;
++ }
++ const uint64_t began=nowUs();
++ if(!self.failedLocally && !nmb_command_buffer_wait_scheduled(_handle)){
++  NBLOG(@"native-metal: waitUntilScheduled refused: %@",lastError());return;
++ }
++ const uint32_t cpuStart=threadCpuUs();
++ dispatch_group_wait(_schedulingHandlers,DISPATCH_TIME_FOREVER);
+  if(!self.failedLocally && waitSchedSurfaceEnabled() && !isRenderServer() && self.nativePresentation) {
+-  // Non-WS command buffer wrote an IOSurface (e.g. CAMetalLayer presentsWithTransaction=YES).
+-  // Wait for GPU completion directly via nmb_command_buffer_wait() so WindowServer (ring=0)
+-  // cannot sample an in-flight ring=1 IOSurface, without blocking on _handlers.
+   if(nmb_command_buffer_wait(_handle,0)!=0)
+    NBLOG(@"native-metal: waitUntilScheduled(surface) wait refused: %@",lastError());
+  }

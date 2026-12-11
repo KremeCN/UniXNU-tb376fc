@@ -1,0 +1,18 @@
+diff --git a/libkern/c++/OSKext.cpp b/libkern/c++/OSKext.cpp
+--- a/libkern/c++/OSKext.cpp
++++ b/libkern/c++/OSKext.cpp
+@@ -8581,6 +8581,14 @@
+ 	 */
+ 	if (result == KERN_SUCCESS) {
+ 		flags.started = 1;
++#if XNU_M4_QEMU_STORAGE
++        if (strcmp(getIdentifierCString(), "com.apple.iokit.IOStorageFamily") == 0) {
++            extern bool m4_storage_after_load(kmod_info_t *, bool);
++            if (!isPrelinked() || !m4_storage_after_load(kmod_info, flags.started)) {
++                panic("M4 storage: retained family registration failed");
++            }
++        }
++#endif
+ 
+ 		// xxx - log start error from kernel?
+ 		OSKextLog(this,

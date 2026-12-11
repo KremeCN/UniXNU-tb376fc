@@ -354,6 +354,69 @@ def scan_path_name(
     return violations
 
 
+ITANIUM_MANGLED_SYM_RE = re.compile(r"(?<![A-Za-z0-9_])_{1,2}ZN[0-9KVrRO][A-Za-z0-9_]+")
+ITANIUM_PTR_LEN_RE = re.compile(r"^P([1-9][0-9]*)")
+
+
+def _itanium_nested_name_end(sym: str) -> int | None:
+    """Return index immediately after nested-name terminator 'E' in _ZN...E, or None."""
+    if sym.startswith("__ZN"):
+        i = 4
+    elif sym.startswith("_ZN"):
+        i = 3
+    else:
+        return None
+    while i < len(sym) and sym[i] in "KVrRO":
+        i += 1
+    saw_component = False
+    while i < len(sym):
+        ch = sym[i]
+        if ch == "E":
+            return i + 1 if saw_component else None
+        if ch.isdigit():
+            j = i
+            while j < len(sym) and sym[j].isdigit():
+                j += 1
+            length = int(sym[i:j])
+            if length <= 0 or j + length > len(sym):
+                return None
+            i = j + length
+            saw_component = True
+        elif ch in "CD" and i + 1 < len(sym) and sym[i + 1] in "0123":
+            i += 2
+            saw_component = True
+        else:
+            return None
+    return None
+
+
+def _is_itanium_mangled_ptr_param(line: str, match_start: int, match_end: int) -> bool:
+    """Return True if line[match_start:match_end] is a P<len><Type> param inside _ZN...E."""
+    token = line[match_start:match_end]
+    m_len = ITANIUM_PTR_LEN_RE.match(token)
+    if not m_len:
+        return False
+    expected_len = int(m_len.group(1))
+    for sym_match in ITANIUM_MANGLED_SYM_RE.finditer(line):
+        s_start, s_end = sym_match.span()
+        if not (s_start <= match_start and match_end <= s_end):
+            continue
+        sym = sym_match.group(0)
+        nested_end = _itanium_nested_name_end(sym)
+        if nested_end is None:
+            return False
+        rel_start = match_start - s_start
+        rel_end = match_end - s_start
+        # Only exempt parameter-type pointer encodings strictly after the nested-name 'E',
+        # where the length prefix N matches at least N identifier chars of the pointed type.
+        if rel_start < nested_end or rel_end + expected_len > len(sym):
+            return False
+        pointed = sym[rel_end : rel_end + expected_len]
+        if pointed and (pointed[0].isalpha() or pointed[0] == "_"):
+            return True
+    return False
+
+
 def scan_text(
     text: str,
     rel_path: str,
@@ -366,8 +429,11 @@ def scan_text(
 
     for lineno, line in enumerate(text.splitlines(), start=1):
         for rule_id, desc, pattern in HYGIENE_RULES:
-            m = pattern.search(line)
-            if m:
+            for m in pattern.finditer(line):
+                if rule_id == "phase-tag-symbol" and _is_itanium_mangled_ptr_param(
+                    line, m.start(), m.end()
+                ):
+                    continue
                 violations.append(
                     Violation(
                         path=norm,
@@ -377,6 +443,7 @@ def scan_text(
                         snippet=m.group(0),
                     )
                 )
+                break
         if extra_lower:
             low = line.lower()
             for tok in extra_lower:

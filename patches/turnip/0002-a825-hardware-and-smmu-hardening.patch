@@ -1,0 +1,960 @@
+--- a/src/util/disk_cache.c
++++ b/src/util/disk_cache.c
+@@ -64,6 +64,57 @@
+  *   compatible but effort should be taken to limit disruption where possible.
+  */
+ #define CACHE_VERSION 1
++#include <pthread.h>
++static uint64_t tb_dc_stats[12];
++static pthread_mutex_t tb_dc_live_mtx = PTHREAD_MUTEX_INITIALIZER;
++static struct disk_cache *tb_dc_live = NULL;
++
++static _Thread_local bool tb_dc_cap_on = false;
++static _Thread_local unsigned tb_dc_cap_n = 0;
++static _Thread_local cache_key tb_dc_cap_keys[64];
++
++__attribute__((visibility("default"))) void tb_dc_capture_begin(void);
++__attribute__((visibility("default"))) void
++tb_dc_capture_begin(void)
++{
++   tb_dc_cap_n = 0;
++   tb_dc_cap_on = true;
++}
++
++__attribute__((visibility("default"))) uint32_t tb_dc_capture_end_and_remove(struct disk_cache *cache);
++__attribute__((visibility("default"))) uint32_t
++tb_dc_capture_end_and_remove(struct disk_cache *cache)
++{
++   tb_dc_cap_on = false;
++   unsigned n = tb_dc_cap_n;
++   tb_dc_cap_n = 0;
++   if (!cache || !n)
++      return 0;
++   disk_cache_wait_for_idle(cache);
++   for (unsigned i = 0; i < n; i++) {
++      disk_cache_remove(cache, tb_dc_cap_keys[i]);
++      p_atomic_inc(&tb_dc_stats[8]);
++   }
++   return n;
++}
++
++__attribute__((visibility("default"))) void tu_disk_cache_stats(uint64_t out[12]);
++__attribute__((visibility("default"))) void
++tu_disk_cache_stats(uint64_t out[12])
++{
++   if (!out)
++      return;
++   for (unsigned i = 0; i < 12; i++)
++      out[i] = p_atomic_read(&tb_dc_stats[i]);
++   pthread_mutex_lock(&tb_dc_live_mtx);
++   if (tb_dc_live && !tb_dc_live->path_init_failed) {
++      if (tb_dc_live->size)
++         out[4] = p_atomic_read_relaxed(&tb_dc_live->size->value);
++      out[5] = tb_dc_live->max_size;
++      out[6] = 1;
++   }
++   pthread_mutex_unlock(&tb_dc_live_mtx);
++}
+ 
+ #define DRV_KEY_CPY(_dst, _src, _src_size) \
+ do {                                       \
+@@ -167,6 +218,12 @@
+       goto fail;
+ 
+    cache->path_init_failed = false;
++   pthread_mutex_lock(&tb_dc_live_mtx);
++   tb_dc_live = cache;
++   pthread_mutex_unlock(&tb_dc_live_mtx);
++   p_atomic_set(&tb_dc_stats[5], cache->max_size);
++   p_atomic_set(&tb_dc_stats[6], 1);
++   p_atomic_inc(&tb_dc_stats[7]);
+ 
+  path_fail:
+ 
+@@ -208,6 +265,10 @@
+    return cache;
+ 
+  fail:
++   pthread_mutex_lock(&tb_dc_live_mtx);
++   if (tb_dc_live == cache)
++      tb_dc_live = NULL;
++   pthread_mutex_unlock(&tb_dc_live_mtx);
+    ralloc_free(cache);
+    ralloc_free(local);
+ 
+@@ -467,10 +528,12 @@
+       while (p_atomic_read_relaxed(&dc_job->cache->size->value) + dc_job->size > dc_job->cache->max_size &&
+              i < 8) {
+          disk_cache_evict_lru_item(dc_job->cache);
++         p_atomic_inc(&tb_dc_stats[3]);
+          i++;
+       }
+ 
+       disk_cache_write_item_to_disk(dc_job, filename);
++      p_atomic_inc(&tb_dc_stats[2]);
+ 
+ done:
+       free(filename);
+@@ -567,6 +630,10 @@
+ {
+    if (!util_queue_is_initialized(&cache->cache_queue))
+       return;
++
++   if (tb_dc_cap_on && tb_dc_cap_n < 64) {
++      memcpy(tb_dc_cap_keys[tb_dc_cap_n++], key, sizeof(cache_key));
++   }
+ 
+    struct disk_cache_put_job *dc_job =
+       create_put_job(cache, key, (void*)data, size, cache_item_metadata, false);
+@@ -623,6 +690,11 @@
+       }
+    }
+ 
++   if (buf)
++      p_atomic_inc(&tb_dc_stats[0]);
++   else
++      p_atomic_inc(&tb_dc_stats[1]);
++
+    if (unlikely(cache->stats.enabled)) {
+       if (buf)
+          p_atomic_inc(&cache->stats.hits);
+--- a/src/freedreno/vulkan/tu_cmd_buffer.h
++++ b/src/freedreno/vulkan/tu_cmd_buffer.h
+@@ -1022,4 +1022,24 @@
+       (cmd->state.fdm_per_layer ? cmd->state.framebuffer->layers : 1);
+ }
+ 
++/* A8XX dropped the bindless bits from SP_UPDATE_CNTL; invalidate bindless
++ * descriptor caches through dedicated registers instead.
++ */
++template <chip CHIP>
++static inline void
++tu_emit_bindless_invalidate(struct tu_cs *cs, bool gfx, bool compute)
++{
++   if (CHIP >= A8XX) {
++      if (gfx)
++         tu_cs_emit_regs(cs, A6XX_SP_GFX_BINDLESS_INVALIDATE(.dword = 1));
++      if (compute)
++         tu_cs_emit_regs(cs, A6XX_SP_CS_BINDLESS_INVALIDATE(.dword = 1));
++   } else {
++      tu_cs_emit_regs(cs, SP_UPDATE_CNTL(CHIP,
++         .cs_bindless = compute ? (CHIP == A6XX ? 0x1f : 0xff) : 0,
++         .gfx_bindless = gfx ? (CHIP == A6XX ? 0x1f : 0xff) : 0,
++      ));
++   }
++}
++
+ #endif /* TU_CMD_BUFFER_H */
+--- a/src/freedreno/vulkan/tu_descriptor_set.h
++++ b/src/freedreno/vulkan/tu_descriptor_set.h
+@@ -32,7 +32,8 @@
+  * ensure we can allocate the entire BO without hitting zero. The actual
+  * amount doesn't matter.
+  */
+-#define TU_POOL_HEAP_OFFSET 32
++#define TU_DESCRIPTOR_SET_ALIGNMENT 64
++#define TU_POOL_HEAP_OFFSET 64
+ 
+ struct tu_descriptor_set_binding_layout
+ {
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -7,6 +7,7 @@
+ 
+ #include <errno.h>
+ #include <pthread.h>
++#include <stdarg.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -185,6 +186,47 @@
+ }
+ 
+ /* The priority the driver was last given for this process (NativeAdrenoMethodSetPriority). */
++static char dw_init_err[64] = "";
++static uint64_t dw_heap_bytes = 0;
++static uint32_t dw_heap_fallback = 0;
++
++static void dw_set_init_err(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
++static void
++dw_set_init_err(const char *fmt, ...)
++{
++   va_list ap;
++   va_start(ap, fmt);
++   vsnprintf(dw_init_err, sizeof(dw_init_err), fmt, ap);
++   va_end(ap);
++}
++
++extern "C" __attribute__((visibility("default"))) const char *
++tu_darwin_last_init_error(void);
++extern "C" __attribute__((visibility("default"))) const char *
++tu_darwin_last_init_error(void)
++{
++   return dw_init_err;
++}
++
++extern "C" __attribute__((visibility("default"))) void
++tu_darwin_note_init_error(const char *tag, int code);
++extern "C" __attribute__((visibility("default"))) void
++tu_darwin_note_init_error(const char *tag, int code)
++{
++   if (!dw_init_err[0] && tag)
++      snprintf(dw_init_err, sizeof(dw_init_err), "%s:%d", tag, code);
++}
++
++extern "C" __attribute__((visibility("default"))) uint64_t
++tu_darwin_heap_info(uint32_t *used_fallback);
++extern "C" __attribute__((visibility("default"))) uint64_t
++tu_darwin_heap_info(uint32_t *used_fallback)
++{
++   if (used_fallback)
++      *used_fallback = dw_heap_fallback;
++   return dw_heap_bytes;
++}
++
+ static NativeAdrenoAbiPriority dw_priority;
+ static bool dw_priority_known;
+ 
+@@ -212,12 +254,17 @@
+ dw_probe_selector(void)
+ {
+    const uint32_t header[2] = {DW_TUNNEL_MAGIC, 0xffffffffu};
++   kern_return_t kr0 = 0, kr1 = 0;
+    for (uint32_t s = 0; s < 256; s++) {
+-      if (IOConnectCallStructMethod(dw.conn, s, header, sizeof(header), NULL, NULL) == KERN_SUCCESS) {
++      kern_return_t kr = IOConnectCallStructMethod(dw.conn, s, header, sizeof(header), NULL, NULL);
++      if (kr == KERN_SUCCESS) {
+          dw.selector = s;
+          return true;
+       }
+-   }
++      if (s == 0) kr0 = kr;
++      if (s == 1) kr1 = kr;
++   }
++   dw_set_init_err("prb:%x/%x", (unsigned)kr0, (unsigned)kr1);
+    return false;
+ }
+ 
+@@ -239,9 +286,11 @@
+    if (!service)
+       return VK_ERROR_INCOMPATIBLE_DRIVER;
+ 
++   dw_init_err[0] = '\0';
+    kern_return_t kr = IOServiceOpen(service, mach_task_self(), open_type, &dw.conn);
+    IOObjectRelease(service);
+    if (kr != KERN_SUCCESS) {
++      dw_set_init_err("opn:%x", (unsigned)kr);
+       return vk_startup_errorf(instance, VK_ERROR_INITIALIZATION_FAILED,
+                                "IOServiceOpen(%s, 0x%x) failed: 0x%x", service_name, open_type, kr);
+    }
+@@ -253,10 +302,16 @@
+    }
+ 
+    kr = dw_call(NativeAdrenoMethodQuery, NULL, 0, &dw.params, sizeof(dw.params));
+-   if (kr == KERN_SUCCESS && dw.params.abi_version != NativeAdrenoAbiVersion)
++   if (kr != KERN_SUCCESS) {
++      dw_set_init_err("qry:%x", (unsigned)kr);
++   } else if (dw.params.abi_version != NativeAdrenoAbiVersion) {
++      dw_set_init_err("abi:%u", (unsigned)dw.params.abi_version);
+       kr = kIOReturnUnsupported;
+-   if (kr == KERN_SUCCESS)
++   } else {
+       kr = dw_call(NativeAdrenoMethodGetDeviceInfo, NULL, 0, &dw.info, sizeof(dw.info));
++      if (kr != KERN_SUCCESS)
++         dw_set_init_err("inf:%x", (unsigned)kr);
++   }
+    if (kr != KERN_SUCCESS) {
+       IOServiceClose(dw.conn);
+       dw.conn = 0;
+@@ -342,6 +397,42 @@
+    if(!dw.open || !data || method!=0x7102 ||
+       bytes!=120)return false;
+    return dw_call(method,data,bytes,NULL,0)==KERN_SUCCESS;
++}
++
++/* TB376FC: Fast KMD 0x7102 clean-import-range bridge over the process's already-open,
++ * sandbox-admitted AGXAccelerator connection (dw.conn / dw.selector).
++ * flags:
++ *   bit 0 (0x1): invalidate (dc civac instead of clean-only dc cvac; used after GPU writes to hc=1)
++ *   bit 1 (0x2): register client as precision userspace flusher
++ * Returns:
++ *   1 = cleaned cacheable DRAM pages (hc=1)
++ *   0 = non-cacheable / WriteCombine pages (hc=0, caller caches & skips future calls!)
++ *  -1 = transport/kernel error or device not open
++ */
++struct tu_darwin_clean_req {
++   uint64_t addr;
++   uint64_t bytes;
++   uint32_t flags;
++   uint32_t reserved;
++};
++struct tu_darwin_clean_reply {
++   uint64_t cleaned_bytes;
++   uint32_t result_flags;
++   uint32_t reserved;
++};
++extern "C" __attribute__((visibility("default"))) int
++tu_darwin_clean_import_range(uint64_t addr, uint64_t bytes, uint32_t flags);
++extern "C" __attribute__((visibility("default"))) int
++tu_darwin_clean_import_range(uint64_t addr, uint64_t bytes, uint32_t flags)
++{
++   if (!dw.open)
++      return -1;
++   struct tu_darwin_clean_req req = { addr, bytes, flags, 0u };
++   struct tu_darwin_clean_reply rep = { 0u, 0u, 0u };
++   kern_return_t kr = dw_call(0x7102u, &req, sizeof(req), &rep, sizeof(rep));
++   if (kr != KERN_SUCCESS)
++      return -1;
++   return (rep.result_flags & 1u) ? 1 : 0;
+ }
+ 
+ static void
+@@ -611,12 +702,34 @@
+    return *iova ? VK_SUCCESS : VK_ERROR_OUT_OF_DEVICE_MEMORY;
+ }
+ 
++static uint32_t dw_device_refs = 0;
++
++static void
++darwin_va_reset_locked(uint64_t start, uint64_t size)
++{
++   struct darwin_va *va = &darwin_process_va;
++   while (!rb_tree_is_empty(&va->address)) {
++      struct rb_node *n = rb_tree_first(&va->address);
++      struct darwin_va_hole *h = rb_node_data(struct darwin_va_hole, n, by_address);
++      darwin_va_del(va, h);
++   }
++   va->used = 0;
++   va->seeded = false;
++   if (start && size) {
++      va->seeded = true;
++      darwin_va_add(va, start, size);
++   }
++}
++
+ static void
+ darwin_free_iova(struct tu_device *dev, uint64_t iova, uint64_t size)
+ {
+    (void)dev;
++   if (!iova || !size)
++      return;
+    pthread_mutex_lock(&darwin_process_va_lock);
+-   darwin_va_free(&darwin_process_va, iova, size);
++   if (darwin_process_va.seeded)
++      darwin_va_free(&darwin_process_va, iova, size);
+    pthread_mutex_unlock(&darwin_process_va_lock);
+ }
+ 
+@@ -685,10 +798,42 @@
+    return VK_SUCCESS;
+ }
+ 
++static uint64_t
++darwin_bo_cache_max_bytes(void)
++{
++   static uint64_t cached_limit = UINT64_MAX;
++   if (unlikely(cached_limit == UINT64_MAX)) {
++      const char *env = getenv("TU_DARWIN_BO_CACHE_MAX_MB");
++      if (env && *env) {
++         cached_limit = (uint64_t)strtoull(env, NULL, 0) << 20;
++      } else {
++         const char *prog = getprogname();
++         const bool is_comp = prog && strcmp(prog, "backboardd") == 0;
++         const char rmode = tu_sheng_render_mode();
++         (void)rmode;
++         const uint64_t mb = is_comp ? 96u : 12u;
++         cached_limit = mb << 20;
++      }
++   }
++   return cached_limit;
++}
++
+ /* Called under retire->lock with a BO whose fence completed. True: the cache took it whole. */
+ static bool
+ darwin_cache_put(struct tu_device *dev, struct darwin_retire_state *retire, const struct darwin_retired_bo *bo)
+ {
++   const uint64_t max_cache_bytes = darwin_bo_cache_max_bytes();
++   if (max_cache_bytes == 0 || bo->size > max_cache_bytes)
++      return false;
++   while (retire->cache_count > 0 && retire->cache_bytes + bo->size > max_cache_bytes) {
++      unsigned oldest = 0;
++      for (unsigned i = 1; i < retire->cache_count; ++i) {
++         if (retire->cache[i].stamp < retire->cache[oldest].stamp)
++            oldest = i;
++      }
++      if (darwin_cache_evict(dev, retire, oldest) != VK_SUCCESS)
++         return false;
++   }
+    if (retire->cache_count == retire->cache_capacity) {
+       const unsigned capacity = retire->cache_capacity ? retire->cache_capacity * 2 : 64;
+       struct darwin_cached_bo *cache = (struct darwin_cached_bo *)realloc(retire->cache, capacity * sizeof(*cache));
+@@ -760,8 +905,16 @@
+    if (now == retire->cache_cleaned_s)
+       return;
+    retire->cache_cleaned_s = now;
++   static uint64_t cached_ttl_s = UINT64_MAX;
++   if (unlikely(cached_ttl_s == UINT64_MAX)) {
++      const char *prog = getprogname();
++      const bool is_comp = prog && strcmp(prog, "backboardd") == 0;
++      const char rmode = tu_sheng_render_mode();
++      (void)rmode;
++      cached_ttl_s = 1u;
++   }
+    for (unsigned i = retire->cache_count; i-- > 0;)
+-      if (now - retire->cache[i].freed_s > 1)
++      if (now - retire->cache[i].freed_s > cached_ttl_s)
+          darwin_cache_evict(dev, retire, i);
+ }
+ 
+@@ -945,11 +1098,20 @@
+       VkResult swept = retire->failure;
+       reused = swept == VK_SUCCESS &&
+                darwin_cache_get(retire, alloc_size, read_only, !!(flags & TU_BO_ALLOC_INTERNAL_RESOURCE), &hit);
+-      if (swept == VK_SUCCESS && !reused && retire->count) {
+-         swept = darwin_reap_locked(dev, retire);
++      if (swept == VK_SUCCESS && !reused) {
++         const bool had_retired = retire->count != 0;
++         if (had_retired)
++            swept = darwin_reap_locked(dev, retire);
+          if (swept == VK_SUCCESS) {
+             darwin_cache_trim(dev, retire);
+-            reused = darwin_cache_get(retire, alloc_size, read_only, !!(flags & TU_BO_ALLOC_INTERNAL_RESOURCE), &hit);
++            if (had_retired && retire->cache_count)
++               reused = darwin_cache_get(retire, alloc_size, read_only, !!(flags & TU_BO_ALLOC_INTERNAL_RESOURCE), &hit);
++            if (!reused && alloc_size >= (32ull << 20) && retire->cache_count) {
++               for (unsigned i = retire->cache_count; i-- > 0;) {
++                  if (retire->cache[i].size >= (4ull << 20))
++                     darwin_cache_evict(dev, retire, i);
++               }
++            }
+          }
+       }
+       pthread_mutex_unlock(&retire->lock);
+@@ -1067,17 +1229,31 @@
+    VkResult collected = darwin_collect_retired(dev);
+    if (collected != VK_SUCCESS)
+       return collected;
+-   uint64_t iova;
++   uint64_t iova = 0;
+    VkResult result = darwin_allocate_iova(dev, size, 0, TU_BO_ALLOC_NO_FLAGS, &iova);
+-   if (result != VK_SUCCESS)
+-      return result;
++   if (result != VK_SUCCESS) {
++      struct darwin_retire_state *retire = (struct darwin_retire_state *)dev->darwin_retire;
++      if (retire) {
++         pthread_mutex_lock(&retire->lock);
++         if (darwin_reap_locked(dev, retire) == VK_SUCCESS) {
++            while (retire->cache_count)
++               darwin_cache_evict(dev, retire, retire->cache_count - 1);
++         }
++         pthread_mutex_unlock(&retire->lock);
++      }
++      result = darwin_allocate_iova(dev, size, 0, TU_BO_ALLOC_NO_FLAGS, &iova);
++      if (result != VK_SUCCESS)
++         return result;
++   }
++   if (!iova)
++      return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+ 
+    NativeAdrenoAbiBoImport import = {.address = (uint64_t)(uintptr_t)pointer, .bytes = size};
+    NativeAdrenoAbiBoAllocReply reply = {};
+    kern_return_t kr = dw_call(NativeAdrenoMethodBoImport, &import, sizeof(import), &reply, sizeof(reply));
+-   if (kr != KERN_SUCCESS) {
++   if (kr != KERN_SUCCESS || !reply.handle) {
+       darwin_free_iova(dev, iova, size);
+-      return vk_errorf(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE, "BoImport failed: 0x%x", kr);
++      return vk_errorf(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE, "BoImport failed: 0x%x hdl=%llu", kr, (unsigned long long)reply.handle);
+    }
+    NativeAdrenoAbiBoMap map = {.handle = reply.handle, .iova = iova, .permissions = 3u, .writeback = 0, .shareability = 2};
+    NativeAdrenoAbiBoMapReply mapped = {};
+@@ -1215,15 +1391,19 @@
+       TU_RMV(bo_unmap, dev, bo);
+    TU_RMV(bo_destroy, dev, bo);
+ 
++   /* TB376FC UBWC fix (darwin_bo_finish Submit rc=-4 handle=0 / BoCpuMap rc=-2 / backboardd SIGSEGV):
++    * Snapshot all BO fields and zero the sparse-array slot UNDER retire->lock BEFORE
++    * exposing bo_handle to retire->entries, retire->cache, or NativeAdrenoMethodBoFree. */
++   const uint64_t bo_handle = bo->darwin_handle;
++   const uint64_t bo_iova = bo->iova;
++   const uint64_t bo_size = bo->darwin_alloc_size ? bo->darwin_alloc_size : bo->size;
++   void *const bo_map = bo->map;
++   const uint32_t bo_token = bo->darwin_token;
++   const bool bo_cacheable = bo->darwin_alloc_size != 0;
++   const bool bo_read_only = bo->darwin_read_only;
++
+    struct darwin_retire_state *retire = (struct darwin_retire_state *)dev->darwin_retire;
+    pthread_mutex_lock(&retire->lock);
+-   /* The BO structs live in a sparse array indexed by the handle: the entry is zeroed (marked free) here, before anything can hand the
+-    * handle on. A reap below may put it in the BO cache, where another thread's darwin_bo_init takes it (darwin_cache_get) and fills
+-    * this same entry once retire->lock goes, or release it to the kernel (darwin_release_native), whose next BoAlloc on any thread may
+-    * return the same handle. Zeroed after the unlock, the entry could already be that live BO, whose command stream then sent the GPU
+-    * to address 0 + offset (allocations on one thread overlapping frees on another). tu_knl_drm.cc clears its GEM handle's entry under
+-    * the VMA mutex for the same reason. */
+-   const struct tu_bo gone = *bo;
+    memset(bo, 0, sizeof(*bo));
+    darwin_reap_locked(dev, retire);
+    if (retire->count == retire->capacity && retire->failure == VK_SUCCESS) {
+@@ -1244,11 +1424,12 @@
+       uint32_t fence = dw.last_fence;
+       pthread_mutex_unlock(&dw.lock);
+       unsigned slot = (retire->head + retire->count) % retire->capacity;
+-      retire->entries[slot] = {gone.darwin_handle, gone.iova, gone.darwin_alloc_size ? gone.darwin_alloc_size : gone.size, gone.map,
+-                               gone.darwin_token, fence, gone.darwin_alloc_size != 0, gone.darwin_read_only};
++      retire->entries[slot] = {bo_handle, bo_iova, bo_size, bo_map,
++                               bo_token, fence, bo_cacheable, bo_read_only};
+       ++retire->count;
+       ++retire->enqueued;
+-      darwin_reap_locked(dev, retire);
++      if (darwin_reap_locked(dev, retire) == VK_SUCCESS)
++         darwin_cache_trim(dev, retire);
+    } else if (retire->failure == VK_SUCCESS) {
+       /* No reusable range is reported on error. The kernel still owns the handle
+        * and view; connection teardown must drain them, even if this record cannot fit. */
+@@ -1310,11 +1491,17 @@
+    NativeAdrenoAbiSubmitBuffer *cmds = (NativeAdrenoAbiSubmitBuffer *)
+       util_dynarray_grow(&submit->commands, NativeAdrenoAbiSubmitBuffer, num_entries);
+    for (unsigned i = 0; i < num_entries; i++) {
+-      cmds[i] = (NativeAdrenoAbiSubmitBuffer) {
+-         .handle = entries[i].bo->darwin_handle,
+-         .iova = entries[i].bo->iova + entries[i].offset,
+-         .bytes = entries[i].size,
+-      };
++      const struct tu_bo *eb = entries[i].bo;
++      if (!eb || !eb->darwin_handle || !eb->iova || !entries[i].size ||
++          entries[i].offset > eb->size || entries[i].size > eb->size - entries[i].offset) {
++         cmds[i] = (NativeAdrenoAbiSubmitBuffer) { .handle = 0, .iova = 0, .bytes = entries[i].size };
++      } else {
++         cmds[i] = (NativeAdrenoAbiSubmitBuffer) {
++            .handle = eb->darwin_handle,
++            .iova = eb->iova + entries[i].offset,
++            .bytes = entries[i].size,
++         };
++      }
+    }
+ }
+ 
+@@ -1562,8 +1749,19 @@
+    NativeAdrenoAbiSubmit req = {};
+    req.buffer_count = count;
+    req.queue = 0;
+-   for (unsigned i = 0; i < count; i++)
+-      req.buffers[i] = entries[i];
++   const uint64_t win_lo = dw.info.va_start;
++   const uint64_t win_hi = dw.info.va_start + dw.info.va_size;
++   for (unsigned i = 0; i < count; i++) {
++      const NativeAdrenoAbiSubmitBuffer *e = &entries[i];
++      if (!e->handle || !e->iova || !e->bytes || (e->iova & 3ull) || (e->bytes & 3ull) ||
++          e->iova < win_lo || e->iova >= win_hi || e->bytes > win_hi - e->iova) {
++         mesa_loge("NativeAdreno: reject_iova0/bounds idx=%u/%u hdl=0x%llx iova=0x%llx bytes=0x%llx win=[0x%llx,0x%llx)",
++                   i, count, (unsigned long long)e->handle, (unsigned long long)e->iova,
++                   (unsigned long long)e->bytes, (unsigned long long)win_lo, (unsigned long long)win_hi);
++         return vk_device_set_lost(&dev->vk, "reject_iova0/bounds idx=%u iova=0x%llx", i, (unsigned long long)e->iova);
++      }
++      req.buffers[i] = *e;
++   }
+ 
+    for (;;) {
+       NativeAdrenoAbiSubmitReply reply = {};
+@@ -1692,21 +1890,50 @@
+ darwin_device_init(struct tu_device *dev)
+ {
+    dev->fd = -1;
+-   /* The enumeration probe closed its connection; take the single slot for this device. */
++   /* TB376FC SMMU guard: refcount dw.open and ALWAYS re-sync physical_device->va_start/va_size
++    * + reset darwin_process_va to the newly assigned kernel slot so stale enumeration slots
++    * can NEVER collide with another process's live SMMU CB0 mappings! */
++   pthread_mutex_lock(&dw.lock);
+    if (!dw.open) {
+       VkResult result = dw_open_connection(dev->physical_device->instance);
+-      if (result != VK_SUCCESS)
++      if (result != VK_SUCCESS) {
++         pthread_mutex_unlock(&dw.lock);
+          return result;
+-   }
++      }
++   }
++   dev->physical_device->va_start = dw.info.va_start;
++   dev->physical_device->va_size = dw.info.va_size;
++   if (dw_device_refs == 0) {
++      pthread_mutex_lock(&darwin_process_va_lock);
++      darwin_va_reset_locked(dw.info.va_start, dw.info.va_size);
++      pthread_mutex_unlock(&darwin_process_va_lock);
++   }
++   ++dw_device_refs;
++   pthread_mutex_unlock(&dw.lock);
++
+    struct darwin_retire_state *retire = (struct darwin_retire_state *)
+       vk_zalloc(&dev->vk.alloc, sizeof(*retire), 8, VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+    if (!retire) {
+-      dw_close_connection();
++      pthread_mutex_lock(&dw.lock);
++      if (dw_device_refs > 0 && --dw_device_refs == 0) {
++         dw_close_connection();
++         pthread_mutex_lock(&darwin_process_va_lock);
++         darwin_va_reset_locked(0, 0);
++         pthread_mutex_unlock(&darwin_process_va_lock);
++      }
++      pthread_mutex_unlock(&dw.lock);
+       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+    }
+    if (pthread_mutex_init(&retire->lock, NULL)) {
+       vk_free(&dev->vk.alloc, retire);
+-      dw_close_connection();
++      pthread_mutex_lock(&dw.lock);
++      if (dw_device_refs > 0 && --dw_device_refs == 0) {
++         dw_close_connection();
++         pthread_mutex_lock(&darwin_process_va_lock);
++         darwin_va_reset_locked(0, 0);
++         pthread_mutex_unlock(&darwin_process_va_lock);
++      }
++      pthread_mutex_unlock(&dw.lock);
+       return vk_error(dev, VK_ERROR_INITIALIZATION_FAILED);
+    }
+    retire->owner_dev = dev;
+@@ -1722,8 +1949,17 @@
+ static void
+ darwin_device_finish(struct tu_device *dev)
+ {
+-   /* Closing the connection makes the kernel drain the GPU and free every object this client created. */
+-   dw_close_connection();
++   /* Closing the last device connection drains the GPU and resets process VA for any future slot. */
++   pthread_mutex_lock(&dw.lock);
++   if (dw_device_refs > 0)
++      --dw_device_refs;
++   if (dw_device_refs == 0) {
++      dw_close_connection();
++      pthread_mutex_lock(&darwin_process_va_lock);
++      darwin_va_reset_locked(0, 0);
++      pthread_mutex_unlock(&darwin_process_va_lock);
++   }
++   pthread_mutex_unlock(&dw.lock);
+    struct darwin_retire_state *retire = (struct darwin_retire_state *)dev->darwin_retire;
+    if (retire) {
+       pthread_mutex_lock(&darwin_stats_lock);
+@@ -1867,7 +2103,12 @@
+       return vk_errorf(instance, VK_ERROR_INITIALIZATION_FAILED, "I can't KHR_display");
+    }
+ 
+-   VkResult result = dw_open_connection(instance);
++   pthread_mutex_lock(&dw.lock);
++   const bool was_open = dw.open;
++   VkResult result = VK_SUCCESS;
++   if (!was_open)
++      result = dw_open_connection(instance);
++   pthread_mutex_unlock(&dw.lock);
+    if (result != VK_SUCCESS) {
+       if (result != VK_ERROR_INCOMPATIBLE_DRIVER)
+          mesa_loge("NativeAdreno: could not open the kernel client (%d)", result);
+@@ -1877,7 +2118,10 @@
+    struct tu_physical_device *device = (struct tu_physical_device *)
+       vk_zalloc(&instance->vk.alloc, sizeof(*device), 8, VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE);
+    if (!device) {
+-      dw_close_connection();
++      pthread_mutex_lock(&dw.lock);
++      if (!was_open && dw_device_refs == 0)
++         dw_close_connection();
++      pthread_mutex_unlock(&dw.lock);
+       return vk_error(instance, VK_ERROR_OUT_OF_HOST_MEMORY);
+    }
+ 
+@@ -1932,15 +2176,29 @@
+    device->sync_types[2] = NULL;
+ 
+    device->heap.size = tu_get_system_heap_size(device);
++   if (device->heap.size == 0) {
++      /* TB376FC: Tight sandboxes (com.apple.WebKit.GPU) can deny sysctl(HW_MEMSIZE), returning 0
++       * and causing every vkAllocateMemory() to fail with VK_ERROR_OUT_OF_DEVICE_MEMORY.
++       * Fall back to 3 GiB (75% of 4 GiB DRAM), clamped to va_size. */
++      const uint64_t fallback = 3ull << 30;
++      device->heap.size = device->va_size ? MIN2(fallback, device->va_size) : fallback;
++      dw_heap_fallback = 1u;
++   }
++   dw_heap_bytes = device->heap.size;
+    device->heap.used = 0u;
+    device->heap.flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
+ 
+    instance->knl = &darwin_knl_funcs;
+ 
+    result = tu_physical_device_init(device, instance);
+-   /* The enumeration probe only needed the facts; the device takes the slot again in device_init. */
+-   dw_close_connection();
++   /* Close the temporary enumeration probe ONLY if no live device owns the connection. */
++   pthread_mutex_lock(&dw.lock);
++   if (!was_open && dw_device_refs == 0)
++      dw_close_connection();
++   pthread_mutex_unlock(&dw.lock);
+    if (result != VK_SUCCESS) {
++      if (!dw_init_err[0])
++         dw_set_init_err("phys:%d", (int)result);
+       mesa_loge("NativeAdreno: tu_physical_device_init failed (%d)", result);
+       vk_free(&instance->vk.alloc, device);
+       return result;
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -386,10 +386,7 @@
+    if (flushes & TU_CMD_FLAG_CACHE_INVALIDATE)
+       tu_emit_event_write<CHIP>(cmd_buffer, cs, FD_CACHE_INVALIDATE);
+    if (flushes & TU_CMD_FLAG_BINDLESS_DESCRIPTOR_INVALIDATE) {
+-      tu_cs_emit_regs(cs, SP_UPDATE_CNTL(CHIP,
+-            .cs_bindless = CHIP == A6XX ? 0x1f : 0xff,
+-            .gfx_bindless = CHIP == A6XX ? 0x1f : 0xff,
+-      ));
++      tu_emit_bindless_invalidate<CHIP>(cs, true, true);
+    }
+    if (CHIP >= A7XX && flushes & TU_CMD_FLAG_BLIT_CACHE_CLEAN)
+       /* On A7XX, blit cache flushes are required to ensure blit writes are visible
+@@ -1402,7 +1399,7 @@
+     * read every transient attachment in DRAM (a 3048x2032 pass with RGBA16F and R32F transients took 9-12 ms of GPU time) and
+     * backed it for good. */
+    const char sheng_mode = tu_thread_render_mode ? tu_thread_render_mode : tu_sheng_render_mode();
+-   const bool forced_sysmem = sheng_mode == 'g' ? false : sheng_mode == 's' ? true : TU_DEBUG(SYSMEM);
++   const bool forced_sysmem = (sheng_mode == 'g' || sheng_mode == 'n') ? false : (sheng_mode == 's' || sheng_mode == 'h' || sheng_mode == 'm') ? true : TU_DEBUG(SYSMEM);
+ 
+    /* can't fit attachments into gmem */
+    if (!cmd->state.tiling->possible) {
+@@ -1481,7 +1478,9 @@
+    }
+ 
+    if (forced_sysmem) {
+-      cmd->state.rp.gmem_disable_reason = "TU_DEBUG(SYSMEM)";
++      cmd->state.rp.gmem_disable_reason =
++         (sheng_mode == 'm') ? "Hybrid SYSMEM NoBin (tum=m)" :
++         (sheng_mode == 'h') ? "Hybrid SYSMEM (tum=h)" : "TU_DEBUG(SYSMEM)";
+       return true;
+    }
+ 
+@@ -2485,6 +2484,8 @@
+          .gfx_shared_const = true,
+          .cs_bindless = CHIP == A6XX ? 0x1f : 0xff,
+          .gfx_bindless = CHIP == A6XX ? 0x1f : 0xff,));
++   if (CHIP >= A8XX)
++      tu_emit_bindless_invalidate<CHIP>(cs, true, true);
+ 
+    tu_cs_emit_wfi(cs);
+ 
+@@ -4966,10 +4967,9 @@
+       }
+    }
+ 
+-   tu_cs_emit_regs(cs, SP_UPDATE_CNTL(CHIP,
+-      .cs_bindless = bind_point == VK_PIPELINE_BIND_POINT_COMPUTE ? CHIP == A6XX ? 0x1f : 0xff : 0,
+-      .gfx_bindless = bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS ? CHIP == A6XX ? 0x1f : 0xff : 0,
+-   ));
++   tu_emit_bindless_invalidate<CHIP>(cs,
++      bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS,
++      bind_point == VK_PIPELINE_BIND_POINT_COMPUTE);
+ 
+    if (bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
+       assert(cs->cur == cs->end); /* validate draw state size */
+--- a/src/freedreno/vulkan/tu_clear_blit.cc
++++ b/src/freedreno/vulkan/tu_clear_blit.cc
+@@ -1204,6 +1204,8 @@
+          .gfx_shared_const = true,
+          .cs_bindless = CHIP == A6XX ? 0x1f : 0xff,
+          .gfx_bindless = CHIP == A6XX ? 0x1f : 0xff,));
++   if (CHIP >= A8XX)
++      tu_emit_bindless_invalidate<CHIP>(cs, true, true);
+ 
+    with_crb (cs, 2 * 5 + 2 * 12) {
+       tu6_emit_xs_config<CHIP>(crb, { .vs = vs, .fs = fs });
+--- a/src/freedreno/vulkan/tu_descriptor_set.cc
++++ b/src/freedreno/vulkan/tu_descriptor_set.cc
+@@ -644,30 +644,30 @@
+    }
+ 
+    if (layout_size) {
+-      set->size = layout_size;
++      set->size = align(layout_size, TU_DESCRIPTOR_SET_ALIGNMENT);
+ 
+       if (!pool->host_memory_base && pool->entry_count == pool->max_entry_count) {
+          vk_object_free(&device->vk, NULL, set);
+          return VK_ERROR_OUT_OF_POOL_MEMORY;
+       }
+ 
+-      uint64_t current_offset = pool->current_offset;
++      uint64_t current_offset = align64(pool->current_offset, TU_DESCRIPTOR_SET_ALIGNMENT);
+ 
+       if (!pool->host_memory_base) {
+          uint64_t pool_vma_offset =
+-            util_vma_heap_alloc(&pool->bo_heap, set->size, 1);
++            util_vma_heap_alloc(&pool->bo_heap, set->size, TU_DESCRIPTOR_SET_ALIGNMENT);
+          if (!pool_vma_offset)
+             return VK_ERROR_FRAGMENTED_POOL;
+ 
+          assert(pool_vma_offset >= TU_POOL_HEAP_OFFSET &&
+-                pool_vma_offset <= pool->size + TU_POOL_HEAP_OFFSET);
++                pool_vma_offset + set->size <= pool->size + TU_POOL_HEAP_OFFSET);
+          set->offset = pool_vma_offset - TU_POOL_HEAP_OFFSET;
+          current_offset = set->offset;
+       } else {
+          if (current_offset + set->size > pool->size)
+             return VK_ERROR_OUT_OF_POOL_MEMORY;
+ 
+-         pool->current_offset += set->size;
++         pool->current_offset = current_offset + set->size;
+       }
+ 
+       set->mapped_ptr = (uint32_t*)(pool_base(pool) + current_offset);
+@@ -784,6 +784,11 @@
+       }
+    }
+ 
++   if (bo_size) {
++      bo_size = align64(bo_size, TU_DESCRIPTOR_SET_ALIGNMENT) +
++                (uint64_t)pCreateInfo->maxSets * TU_DESCRIPTOR_SET_ALIGNMENT;
++   }
++
+    if (!(pCreateInfo->flags & VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT)) {
+       uint64_t host_size = pCreateInfo->maxSets * sizeof(struct tu_descriptor_set);
+       host_size += dynamic_size;
+@@ -801,8 +806,7 @@
+       pool->host_memory_end = (uint8_t*)pool + size;
+    } else {
+       if (bo_size) {
+-         util_vma_heap_init(&pool->bo_heap, TU_POOL_HEAP_OFFSET,
+-                            bo_size + TU_POOL_HEAP_OFFSET);
++         util_vma_heap_init(&pool->bo_heap, TU_POOL_HEAP_OFFSET, bo_size);
+          pool->bo_heap.alloc_high = false;
+       }
+    }
+@@ -898,8 +902,8 @@
+ 
+    if (!pool->host_memory_base && pool->size) {
+       util_vma_heap_finish(&pool->bo_heap);
+-      util_vma_heap_init(&pool->bo_heap, TU_POOL_HEAP_OFFSET,
+-                         pool->size + TU_POOL_HEAP_OFFSET);
++      util_vma_heap_init(&pool->bo_heap, TU_POOL_HEAP_OFFSET, pool->size);
++      pool->bo_heap.alloc_high = false;
+    }
+ 
+    pool->entry_count = 0;
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -170,6 +170,10 @@
+    .EXT_swapchain_colorspace            = true,
+ #endif
+ } };
++
++#ifdef TU_HAS_DARWIN
++extern "C" void tu_darwin_note_init_error(const char *tag, int code);
++#endif
+ 
+ static bool
+ is_kgsl(struct tu_instance *instance)
+@@ -1683,8 +1687,22 @@
+                                device->dev_id.chip_id, device->dev_id.gpu_id);
+    }
+ 
+-   const struct fd_dev_info info = fd_dev_info(&device->dev_id);
++   struct fd_dev_info info = fd_dev_info(&device->dev_id);
+    assert(info.chip);
++   if (device->dev_id.chip_id == 0x44030000 ||
++       device->dev_id.chip_id == 0xffff44030000) {
++      info.props.gmem_ccu_color_cache_fraction = CCU_CACHE_SIZE_HALF;
++      info.props.gmem_per_ccu_color_cache_size = 128 * 1024;
++      info.props.gmem_ccu_depth_cache_fraction = CCU_CACHE_SIZE_HALF;
++      info.props.gmem_per_ccu_depth_cache_size = 128 * 1024;
++      info.props.sysmem_ccu_color_cache_fraction = CCU_CACHE_SIZE_FULL;
++      info.props.sysmem_per_ccu_color_cache_size = 128 * 1024;
++      info.props.sysmem_ccu_depth_cache_fraction = CCU_CACHE_SIZE_THREE_QUARTER;
++      info.props.sysmem_per_ccu_depth_cache_size = 96 * 1024;
++      info.props.shading_rate_matches_vk = true;
++      info.tile_max_w = 16416;
++      info.cs_shared_mem_size = 64 * 1024;
++   }
+ 
+    /* Print a suffix if raytracing is disabled by the SW fuse, in an attempt
+     * to avoid confusion when apps don't work.
+@@ -1748,6 +1766,9 @@
+    }
+ 
+    if (tu_device_get_cache_uuid(device, device->cache_uuid)) {
++#ifdef TU_HAS_DARWIN
++      tu_darwin_note_init_error("uuid", -3);
++#endif
+       result = vk_startup_errorf(instance, VK_ERROR_INITIALIZATION_FAILED,
+                                  "cannot generate UUID");
+       goto fail_free_name;
+@@ -2837,6 +2858,9 @@
+    case 8:
+       vk_device_dispatch_table_from_entrypoints(
+          &dispatch_table, &tu_device_entrypoints_a8xx, false);
++      tu_env.start_debug |= TU_DEBUG_NO_CONCURRENT_BINNING;
++      tu_env.debug.fetch_or(TU_DEBUG_NO_CONCURRENT_BINNING, std::memory_order_acq_rel);
++      break;
+    }
+ 
+    vk_device_dispatch_table_from_entrypoints(
+@@ -2983,6 +3007,9 @@
+          NULL, &physical_device->dev_id, physical_device->info, &ir3_options);
+    }
+    if (!device->compiler) {
++#ifdef TU_HAS_DARWIN
++      tu_darwin_note_init_error("ir3", -3);
++#endif
+       result = vk_startup_errorf(physical_device->instance,
+                                  VK_ERROR_INITIALIZATION_FAILED,
+                                  "failed to initialize ir3 compiler");
+@@ -3038,12 +3065,18 @@
+                                 TU_BO_ALLOC_INTERNAL_RESOURCE),
+       "global");
+    if (result != VK_SUCCESS) {
++#ifdef TU_HAS_DARWIN
++      tu_darwin_note_init_error("gbo", (int)result);
++#endif
+       vk_startup_errorf(device->instance, result, "BO init");
+       goto fail_global_bo;
+    }
+ 
+    result = tu_bo_map(device, device->global_bo, NULL);
+    if (result != VK_SUCCESS) {
++#ifdef TU_HAS_DARWIN
++      tu_darwin_note_init_error("gmap", (int)result);
++#endif
+       vk_startup_errorf(device->instance, result, "BO map");
+       goto fail_global_bo_map;
+    }
+@@ -3052,8 +3085,10 @@
+    device->global_bo_map = global;
+ #ifdef TU_HAS_DARWIN
+    result = tu_builtin_pack_load(device);
+-   if (result != VK_SUCCESS)
++   if (result != VK_SUCCESS) {
++      tu_darwin_note_init_error("btin", (int)result);
+       goto fail_null_accel_struct;
++   }
+ #endif
+    tu_init_clear_blit_shaders(device);
+ 
+--- a/src/freedreno/vulkan/tu_queue.cc
++++ b/src/freedreno/vulkan/tu_queue.cc
+@@ -194,12 +194,16 @@
+       dev->vis_stream_count = MAX2(dev->vis_stream_count,
+                                    min_vis_stream_count);
+       dev->vis_stream_size = MAX2(dev->vis_stream_size, max_size);
+-      if (dev->vis_stream_bo)
++      if (dev->vis_stream_bo) {
+          tu_bo_finish(dev, dev->vis_stream_bo);
++         dev->vis_stream_bo = NULL;
++      }
+       result = tu_bo_init_new(dev, &dev->vk.base, &dev->vis_stream_bo,
+-                              dev->vis_stream_size * dev->vis_stream_count, 
++                              dev->vis_stream_size * dev->vis_stream_count,
+                               TU_BO_ALLOC_INTERNAL_RESOURCE,
+                               "visibility stream");
++      if (result != VK_SUCCESS)
++         dev->vis_stream_bo = NULL;
+    }
+ 
+    bo = dev->vis_stream_bo;
+@@ -207,8 +211,8 @@
+ 
+    mtx_unlock(&dev->vis_stream_mtx);
+ 
+-   if (!bo)
+-      return result;
++   if (result != VK_SUCCESS || !bo || !bo->iova)
++      return result != VK_SUCCESS ? result : VK_ERROR_OUT_OF_DEVICE_MEMORY;
+ 
+    /* Attach a reference to the BO to each command buffer involved in the
+     * submit.

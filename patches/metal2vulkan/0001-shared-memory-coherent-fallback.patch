@@ -1,0 +1,25 @@
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -301,6 +301,13 @@
+         | vk::MemoryPropertyFlags::HOST_CACHED.as_raw(),
+ );
+ 
++/// Fallback flags for Shared storage on unified-memory GPUs whose host-coherent allocations are
++/// write-combined rather than hardware IO-coherent write-back cached.
++const SHARED_MEMORY_FALLBACK: vk::MemoryPropertyFlags = vk::MemoryPropertyFlags::from_raw(
++    vk::MemoryPropertyFlags::HOST_VISIBLE.as_raw()
++        | vk::MemoryPropertyFlags::HOST_COHERENT.as_raw(),
++);
++
+ /// The flags of the memory type the parameter ring lives in: memory the GPU reads at its own speed
+ /// and the host writes without a flush.
+ pub(crate) const RING_MEMORY: vk::MemoryPropertyFlags = vk::MemoryPropertyFlags::from_raw(
+@@ -1550,7 +1557,7 @@
+     };
+     match (
+         first(PRIVATE_MEMORY),
+-        first(SHARED_MEMORY),
++        first(SHARED_MEMORY).or_else(|| first(SHARED_MEMORY_FALLBACK)),
+         first(RING_MEMORY),
+     ) {
+         (Some(private), Some(shared), Some(ring)) => Ok(MemoryTypes {

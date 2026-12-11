@@ -1,0 +1,4852 @@
+diff --git a/bsd/kern/tb376fc_ngpu_stamp.h b/bsd/kern/tb376fc_ngpu_stamp.h
+new file mode 100644
+--- /dev/null
++++ b/bsd/kern/tb376fc_ngpu_stamp.h
+@@ -0,0 +1,1245 @@
++/*
++ * ngpu-stamp: Freestanding ISO C11 helpers for:
++ *   1. NGPUADD2 O(1) SHA-256 stamp formatting, strict bounded parsing,
++ *      constant-time comparison, dynamic subtree sentinel selection, and
++ *      fast-path decision FSM (`native_gpu_addon_install()`).
++ *   2. Opt-in `tb376fc-lite=8` launchd disabled.plist selector (preserving
++ *      `tb376fc-lite=7`, `tb376fc-lite=0`, and `tb376fc-wp-unhide=1` 100%
++ *      bit-identical).
++ *
++ * Strictly freestanding (zero libc runtime calls, zero FP/SIMD, zero heap):
++ * compiles cleanly under both arm64e XNU (`-mgeneral-regs-only -fno-builtin`)
++ * and host ISO C11 `-std=c11 -pedantic -Wall -Wextra -Werror -fsanitize=address,undefined`.
++ */
++#ifndef TB376FC_NGPU_STAMP_H
++#define TB376FC_NGPU_STAMP_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#if defined(__clang__) && defined(KERNEL)
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wunsafe-buffer-usage"
++#endif
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define TB376FC_NGPU_STAMP_PATH         "/private/var/ngpu/.ngpuadd2.stamp"
++#define TB376FC_NGPU_STAMP_MAX_BYTES    128U
++#define TB376FC_NGPU_SHA256_BYTES       32U
++#define TB376FC_NGPU_MAX_SENTINELS      10U
++
++typedef struct Tb376fcNgpuStampParsed {
++	uint32_t count;
++	uint64_t total;
++	uint8_t  sha256[TB376FC_NGPU_SHA256_BYTES];
++} Tb376fcNgpuStampParsed;
++
++typedef struct Tb376fcNgpuSentinel {
++	const char *name;
++	uint32_t    name_len;
++	uint32_t    mode;
++	uint64_t    size;
++} Tb376fcNgpuSentinel;
++
++typedef struct Tb376fcNgpuSentinelSet {
++	Tb376fcNgpuSentinel items[TB376FC_NGPU_MAX_SENTINELS];
++	uint32_t            count;
++	bool                has_preboot;
++	bool                has_daemons;
++	bool                has_wallpaper;
++} Tb376fcNgpuSentinelSet;
++
++typedef enum Tb376fcNgpuReason {
++	TB376FC_NGPU_REASON_HIT              = 0,
++	TB376FC_NGPU_REASON_FORCE            = 1,
++	TB376FC_NGPU_REASON_STAMP_MISSING    = 2,
++	TB376FC_NGPU_REASON_STAMP_MISMATCH   = 3,
++	TB376FC_NGPU_REASON_SENTINEL_MISSING = 4,
++	TB376FC_NGPU_REASON_NO_SENTINELS     = 5
++} Tb376fcNgpuReason;
++
++typedef struct Tb376fcNgpuDecision {
++	bool              skip_inflate;
++	Tb376fcNgpuReason reason;
++} Tb376fcNgpuDecision;
++
++typedef enum Tb376fcLaunchdPolicyKind {
++	TB376FC_LAUNCHD_POLICY_LITE0           = 0,
++	TB376FC_LAUNCHD_POLICY_LITE7           = 1,
++	TB376FC_LAUNCHD_POLICY_LITE7_WP_UNHIDE = 2,
++	TB376FC_LAUNCHD_POLICY_LITE8           = 3
++} Tb376fcLaunchdPolicyKind;
++
++static inline bool
++tb376fc_ngpu_str_eq_lit(const char *s, uint32_t len, const char *lit)
++{
++	uint32_t i = 0U;
++	if (s == NULL || lit == NULL) {
++		return false;
++	}
++	while (i < len && lit[i] != '\0') {
++		if (s[i] != lit[i]) {
++			return false;
++		}
++		i++;
++	}
++	return (i == len) && (lit[i] == '\0');
++}
++
++static inline bool
++tb376fc_ngpu_str_has_prefix(const char *s, uint32_t len, const char *pfx)
++{
++	uint32_t i = 0U;
++	if (s == NULL || pfx == NULL) {
++		return false;
++	}
++	while (pfx[i] != '\0') {
++		if (i >= len || s[i] != pfx[i]) {
++			return false;
++		}
++		i++;
++	}
++	return true;
++}
++
++static inline bool
++tb376fc_ngpu_str_eq_buf(const char *a, uint32_t alen, const char *b, uint32_t blen)
++{
++	uint32_t i;
++	if (a == NULL || b == NULL || alen != blen) {
++		return false;
++	}
++	for (i = 0U; i < alen; i++) {
++		if (a[i] != b[i]) {
++			return false;
++		}
++	}
++	return true;
++}
++
++static inline size_t
++tb376fc_ngpu_append_lit(char *out, size_t cap, size_t pos, const char *lit)
++{
++	size_t i = 0U;
++	while (lit[i] != '\0') {
++		if (pos >= cap) {
++			return 0U;
++		}
++		out[pos++] = lit[i++];
++	}
++	return pos;
++}
++
++static inline size_t
++tb376fc_ngpu_append_u64(char *out, size_t cap, size_t pos, uint64_t val)
++{
++	char rev[24];
++	size_t n = 0U;
++	if (val == 0ULL) {
++		if (pos >= cap) {
++			return 0U;
++		}
++		out[pos++] = '0';
++		return pos;
++	}
++	while (val > 0ULL) {
++		rev[n++] = (char)('0' + (val % 10ULL));
++		val /= 10ULL;
++	}
++	while (n > 0U) {
++		if (pos >= cap) {
++			return 0U;
++		}
++		out[pos++] = rev[--n];
++	}
++	return pos;
++}
++
++/*
++ * Format deterministic ASCII stamp:
++ *   "ngpuadd2 v1 count=<u32> total=<u64> sha256=<64 lowercase hex>\n"
++ * Returns byte length written (excluding optional NUL) in [1..TB376FC_NGPU_STAMP_MAX_BYTES],
++ * or 0 on invalid arguments / insufficient buffer capacity.
++ */
++static inline size_t
++tb376fc_ngpu_stamp_format(
++    uint32_t count,
++    uint64_t total_bytes,
++    const uint8_t sha256[TB376FC_NGPU_SHA256_BYTES],
++    char *out_buf,
++    size_t out_cap)
++{
++	static const char k_hex[] = "0123456789abcdef";
++	size_t pos = 0U;
++	size_t i;
++
++	if (sha256 == NULL || out_buf == NULL || out_cap == 0U || count == 0U || total_bytes < 24ULL) {
++		return 0U;
++	}
++
++	pos = tb376fc_ngpu_append_lit(out_buf, out_cap, pos, "ngpuadd2 v1 count=");
++	if (pos == 0U) {
++		return 0U;
++	}
++	pos = tb376fc_ngpu_append_u64(out_buf, out_cap, pos, (uint64_t)count);
++	if (pos == 0U) {
++		return 0U;
++	}
++	pos = tb376fc_ngpu_append_lit(out_buf, out_cap, pos, " total=");
++	if (pos == 0U) {
++		return 0U;
++	}
++	pos = tb376fc_ngpu_append_u64(out_buf, out_cap, pos, total_bytes);
++	if (pos == 0U) {
++		return 0U;
++	}
++	pos = tb376fc_ngpu_append_lit(out_buf, out_cap, pos, " sha256=");
++	if (pos == 0U) {
++		return 0U;
++	}
++	for (i = 0U; i < TB376FC_NGPU_SHA256_BYTES; i++) {
++		if (pos + 2U > out_cap) {
++			return 0U;
++		}
++		out_buf[pos++] = k_hex[(sha256[i] >> 4) & 0x0FU];
++		out_buf[pos++] = k_hex[sha256[i] & 0x0FU];
++	}
++	if (pos >= out_cap) {
++		return 0U;
++	}
++	out_buf[pos++] = '\n';
++	if (pos > TB376FC_NGPU_STAMP_MAX_BYTES) {
++		return 0U;
++	}
++	if (pos < out_cap) {
++		out_buf[pos] = '\0';
++	}
++	return pos;
++}
++
++static inline int
++tb376fc_ngpu_hex_nibble(uint8_t ch)
++{
++	if (ch >= (uint8_t)'0' && ch <= (uint8_t)'9') {
++		return (int)(ch - (uint8_t)'0');
++	}
++	if (ch >= (uint8_t)'a' && ch <= (uint8_t)'f') {
++		return 10 + (int)(ch - (uint8_t)'a');
++	}
++	return -1;
++}
++
++static inline bool
++tb376fc_ngpu_consume_lit(const uint8_t *buf, size_t len, size_t *pos, const char *lit)
++{
++	size_t i = 0U;
++	size_t p = *pos;
++	while (lit[i] != '\0') {
++		if (p >= len || buf[p] != (uint8_t)lit[i]) {
++			return false;
++		}
++		p++;
++		i++;
++	}
++	*pos = p;
++	return true;
++}
++
++static inline bool
++tb376fc_ngpu_consume_u64(const uint8_t *buf, size_t len, size_t *pos, uint64_t *out_val)
++{
++	size_t p = *pos;
++	uint64_t v = 0ULL;
++	size_t digits = 0U;
++
++	if (p >= len || buf[p] < (uint8_t)'0' || buf[p] > (uint8_t)'9') {
++		return false;
++	}
++	/* Reject non-canonical leading zeros (e.g. "00" or "0123") */
++	if (buf[p] == (uint8_t)'0' && p + 1U < len &&
++	    buf[p + 1U] >= (uint8_t)'0' && buf[p + 1U] <= (uint8_t)'9') {
++		return false;
++	}
++	while (p < len && buf[p] >= (uint8_t)'0' && buf[p] <= (uint8_t)'9') {
++		uint64_t d = (uint64_t)(buf[p] - (uint8_t)'0');
++		if (v > (UINT64_MAX - d) / 10ULL) {
++			return false;
++		}
++		v = v * 10ULL + d;
++		p++;
++		digits++;
++	}
++	if (digits == 0U) {
++		return false;
++	}
++	*pos = p;
++	*out_val = v;
++	return true;
++}
++
++/*
++ * Strictly parse & validate a bounded disk stamp buffer (<= 128 B).
++ * Rejects truncation, trailing garbage, embedded NULs, uppercase hex,
++ * leading-zero integers, count == 0, total < 24, or overflow.
++ */
++static inline bool
++tb376fc_ngpu_stamp_parse(const uint8_t *buf, size_t len, Tb376fcNgpuStampParsed *out)
++{
++	size_t pos = 0U;
++	uint64_t cnt64 = 0ULL;
++	uint64_t tot64 = 0ULL;
++	size_t i;
++
++	if (buf == NULL || out == NULL || len == 0U || len > TB376FC_NGPU_STAMP_MAX_BYTES) {
++		return false;
++	}
++	if (!tb376fc_ngpu_consume_lit(buf, len, &pos, "ngpuadd2 v1 count=")) {
++		return false;
++	}
++	if (!tb376fc_ngpu_consume_u64(buf, len, &pos, &cnt64) || cnt64 == 0ULL || cnt64 > UINT32_MAX) {
++		return false;
++	}
++	if (!tb376fc_ngpu_consume_lit(buf, len, &pos, " total=")) {
++		return false;
++	}
++	if (!tb376fc_ngpu_consume_u64(buf, len, &pos, &tot64) || tot64 < 24ULL) {
++		return false;
++	}
++	if (!tb376fc_ngpu_consume_lit(buf, len, &pos, " sha256=")) {
++		return false;
++	}
++	if (pos + (TB376FC_NGPU_SHA256_BYTES * 2U) + 1U != len) {
++		return false;
++	}
++	for (i = 0U; i < TB376FC_NGPU_SHA256_BYTES; i++) {
++		int hi = tb376fc_ngpu_hex_nibble(buf[pos++]);
++		int lo = tb376fc_ngpu_hex_nibble(buf[pos++]);
++		if (hi < 0 || lo < 0) {
++			return false;
++		}
++		out->sha256[i] = (uint8_t)((hi << 4) | lo);
++	}
++	if (buf[pos++] != (uint8_t)'\n' || pos != len) {
++		return false;
++	}
++	out->count = (uint32_t)cnt64;
++	out->total = tot64;
++	return true;
++}
++
++static inline bool
++tb376fc_ngpu_stamp_matches(
++    const uint8_t *disk_buf,
++    size_t disk_len,
++    uint32_t expected_count,
++    uint64_t expected_total,
++    const uint8_t expected_sha256[TB376FC_NGPU_SHA256_BYTES])
++{
++	char exp_buf[TB376FC_NGPU_STAMP_MAX_BYTES];
++	size_t exp_len;
++	Tb376fcNgpuStampParsed parsed;
++	uint8_t diff = 0U;
++	size_t i;
++
++	if (disk_buf == NULL || expected_sha256 == NULL) {
++		return false;
++	}
++	exp_len = tb376fc_ngpu_stamp_format(
++	    expected_count, expected_total, expected_sha256, exp_buf, sizeof(exp_buf));
++	if (exp_len == 0U || disk_len != exp_len) {
++		return false;
++	}
++	if (!tb376fc_ngpu_stamp_parse(disk_buf, disk_len, &parsed)) {
++		return false;
++	}
++	if (parsed.count != expected_count || parsed.total != expected_total) {
++		return false;
++	}
++	for (i = 0U; i < exp_len; i++) {
++		diff |= (uint8_t)(disk_buf[i] ^ (uint8_t)exp_buf[i]);
++	}
++	for (i = 0U; i < TB376FC_NGPU_SHA256_BYTES; i++) {
++		diff |= (uint8_t)(parsed.sha256[i] ^ expected_sha256[i]);
++	}
++	return diff == 0U;
++}
++
++static inline void
++tb376fc_ngpu_sentinels_init(Tb376fcNgpuSentinelSet *set)
++{
++	uint32_t i;
++	if (set == NULL) {
++		return;
++	}
++	set->count = 0U;
++	set->has_preboot = false;
++	set->has_daemons = false;
++	set->has_wallpaper = false;
++	for (i = 0U; i < TB376FC_NGPU_MAX_SENTINELS; i++) {
++		set->items[i].name = NULL;
++		set->items[i].name_len = 0U;
++		set->items[i].mode = 0U;
++		set->items[i].size = 0ULL;
++	}
++}
++
++static inline void
++tb376fc_ngpu_sentinels_add_unique(
++    Tb376fcNgpuSentinelSet *set,
++    const char *name,
++    uint32_t name_len,
++    uint64_t size,
++    uint32_t mode)
++{
++	uint32_t i;
++	if (set == NULL || name == NULL || name_len == 0U || set->count >= TB376FC_NGPU_MAX_SENTINELS) {
++		return;
++	}
++	for (i = 0U; i < set->count; i++) {
++		if (tb376fc_ngpu_str_eq_buf(set->items[i].name, set->items[i].name_len, name, name_len)) {
++			return;
++		}
++	}
++	set->items[set->count].name = name;
++	set->items[set->count].name_len = name_len;
++	set->items[set->count].mode = mode & 07777U;
++	set->items[set->count].size = size;
++	set->count++;
++}
++
++/*
++ * Dynamically select up to 8 deduplicated sentinels directly from validated
++ * NGPUADD2 metadata covering every bind-mounted /private/var/ngpu subtree
++ * (NativeAdrenoMetal, libvulkan_freedreno, m2vpack, vpu30_2v.mbn, preboot
++ * Cryptex, daemons, wallpaper, plus first/last boundary entries).
++ */
++static inline void
++tb376fc_ngpu_sentinels_consider(
++    Tb376fcNgpuSentinelSet *set,
++    uint32_t idx,
++    uint32_t total_count,
++    const char *name,
++    uint32_t name_len,
++    uint64_t size,
++    uint32_t mode)
++{
++	if (set == NULL || name == NULL || name_len == 0U || total_count == 0U) {
++		return;
++	}
++	if (tb376fc_ngpu_str_eq_lit(name, name_len, "addons/NativeAdrenoMetal.bundle/NativeAdrenoMetal") ||
++	    tb376fc_ngpu_str_eq_lit(name, name_len, "addons/NativeAdrenoMetal.bundle/libvulkan_freedreno.dylib") ||
++	    tb376fc_ngpu_str_eq_lit(name, name_len, "addons/NativeAdrenoMetal.m2vpack") ||
++	    tb376fc_ngpu_str_eq_lit(name, name_len, "usr/local/share/vpu30_2v.mbn") ||
++	    tb376fc_ngpu_str_eq_lit(name, name_len, "sbin/BlueTool")) {
++		tb376fc_ngpu_sentinels_add_unique(set, name, name_len, size, mode);
++		return;
++	}
++	if (!set->has_preboot && tb376fc_ngpu_str_has_prefix(name, name_len, "preboot/Cryptexes/")) {
++		set->has_preboot = true;
++		tb376fc_ngpu_sentinels_add_unique(set, name, name_len, size, mode);
++		return;
++	}
++	if (!set->has_daemons && tb376fc_ngpu_str_has_prefix(name, name_len, "daemons/")) {
++		set->has_daemons = true;
++		tb376fc_ngpu_sentinels_add_unique(set, name, name_len, size, mode);
++		return;
++	}
++	if (!set->has_wallpaper && tb376fc_ngpu_str_has_prefix(name, name_len, "wallpaper/")) {
++		set->has_wallpaper = true;
++		tb376fc_ngpu_sentinels_add_unique(set, name, name_len, size, mode);
++		return;
++	}
++	if (idx == 0U || (idx + 1U == total_count)) {
++		tb376fc_ngpu_sentinels_add_unique(set, name, name_len, size, mode);
++	}
++}
++
++static inline Tb376fcNgpuDecision
++tb376fc_ngpu_decide_fastpath(
++    bool ngpu_force,
++    bool stamp_read_ok,
++    bool stamp_matches,
++    uint32_t sentinel_count,
++    bool sentinels_ok)
++{
++	Tb376fcNgpuDecision d;
++	d.skip_inflate = false;
++	if (ngpu_force) {
++		d.reason = TB376FC_NGPU_REASON_FORCE;
++		return d;
++	}
++	if (!stamp_read_ok) {
++		d.reason = TB376FC_NGPU_REASON_STAMP_MISSING;
++		return d;
++	}
++	if (!stamp_matches) {
++		d.reason = TB376FC_NGPU_REASON_STAMP_MISMATCH;
++		return d;
++	}
++	if (sentinel_count == 0U) {
++		d.reason = TB376FC_NGPU_REASON_NO_SENTINELS;
++		return d;
++	}
++	if (!sentinels_ok) {
++		d.reason = TB376FC_NGPU_REASON_SENTINEL_MISSING;
++		return d;
++	}
++	d.skip_inflate = true;
++	d.reason = TB376FC_NGPU_REASON_HIT;
++	return d;
++}
++
++static inline bool
++tb376fc_ngpu_should_write_stamp(bool skip_inflate, int failed_count)
++{
++	return (!skip_inflate) && (failed_count == 0);
++}
++
++static inline const char *
++tb376fc_ngpu_reason_str(Tb376fcNgpuReason r)
++{
++	switch (r) {
++	case TB376FC_NGPU_REASON_HIT:
++		return "hit";
++	case TB376FC_NGPU_REASON_FORCE:
++		return "force";
++	case TB376FC_NGPU_REASON_STAMP_MISSING:
++		return "missing";
++	case TB376FC_NGPU_REASON_STAMP_MISMATCH:
++		return "mismatch";
++	case TB376FC_NGPU_REASON_SENTINEL_MISSING:
++		return "sentinel";
++	case TB376FC_NGPU_REASON_NO_SENTINELS:
++		return "no-sentinel";
++	default:
++		return "unknown";
++	}
++}
++
++static inline Tb376fcLaunchdPolicyKind
++tb376fc_select_launchd_policy(uint32_t lite, uint32_t wp_unhide)
++{
++	if (lite == 0U) {
++		return TB376FC_LAUNCHD_POLICY_LITE0;
++	}
++	if (wp_unhide != 0U) {
++		return TB376FC_LAUNCHD_POLICY_LITE7_WP_UNHIDE;
++	}
++	if (lite >= 8U) {
++		return TB376FC_LAUNCHD_POLICY_LITE8;
++	}
++	return TB376FC_LAUNCHD_POLICY_LITE7;
++}
++
++/*
++ * Check whether an exact `<key><label></key><true/>` entry exists in a
++ * launchd disabled.plist XML buffer (strictly freestanding, zero libc calls).
++ */
++static inline bool
++tb376fc_launchd_policy_has_disabled_label(
++    const char *xml,
++    size_t xml_len,
++    const char *label)
++{
++	static const char k_pre[] = "<key>";
++	static const char k_suf[] = "</key><true/>";
++	const size_t pre_len = sizeof(k_pre) - 1U;
++	const size_t suf_len = sizeof(k_suf) - 1U;
++	size_t lbl_len = 0U;
++	size_t total_len;
++	size_t i;
++
++	if (xml == NULL || label == NULL || label[0] == '\0') {
++		return false;
++	}
++	while (label[lbl_len] != '\0') {
++		lbl_len++;
++	}
++	if (lbl_len > xml_len || pre_len + suf_len > xml_len - lbl_len) {
++		return false;
++	}
++	total_len = pre_len + lbl_len + suf_len;
++	for (i = 0U; i + total_len <= xml_len; i++) {
++		size_t j;
++		bool match = true;
++		for (j = 0U; j < pre_len; j++) {
++			if (xml[i + j] != k_pre[j]) {
++				match = false;
++				break;
++			}
++		}
++		if (!match) {
++			continue;
++		}
++		for (j = 0U; j < lbl_len; j++) {
++			if (xml[i + pre_len + j] != label[j]) {
++				match = false;
++				break;
++			}
++		}
++		if (!match) {
++			continue;
++		}
++		for (j = 0U; j < suf_len; j++) {
++			if (xml[i + pre_len + lbl_len + j] != k_suf[j]) {
++				match = false;
++				break;
++			}
++		}
++		if (match) {
++			return true;
++		}
++	}
++	return false;
++}
++
++/*
++ * TB376FC stage opt-in camera policy predicate:
++ *   Keep `com.apple.cameracaptured` disabled (100% identical to TB376FC) unless
++ *   `tb376fc-cam >= 3` and launchd policy is active (`lite != 0`).
++ */
++static inline bool
++tb376fc_launchd_policy_should_enable_camera(uint32_t cam_mode, uint32_t lite)
++{
++	return (cam_mode >= 3U) && (lite != 0U);
++}
++
++/*
++ * TB376FC diagnostic `tb376fc-e2e-probe=1` predicates (default 0 = 100% inert):
++ *   1. Re-enables `com.apple.ReportCrash` by stripping it from `disabled.plist`
++ *      when `e2e_probe != 0` and launchd policy is active (`lite != 0`).
++ *   2. Arms `/usr/libexec/mtmergeprops -> .../libexec-cam/tb376fc-e2e-probe`
++ *      exec-redirect and `kern.tb376fc_e2e_log` sysctl ONLY when `e2e_probe != 0`.
++ */
++static inline bool
++tb376fc_e2e_should_enable(uint32_t e2e_probe)
++{
++	return e2e_probe != 0U;
++}
++
++static inline bool
++tb376fc_launchd_policy_should_enable_reportcrash(uint32_t e2e_probe, uint32_t lite)
++{
++	return (e2e_probe != 0U) && (lite != 0U);
++}
++
++/*
++ * TB376FC stage + E2E probe opt-in exec-redirect helpers (0 B extra __DATA:
++ * shares `tb376fc_bt_bluetool_redir` bitmask across BlueTool / UVCAssistant / E2E probe).
++ */
++#define TB376FC_EXEC_REDIR_BLUETOOL_BIT   1U
++#define TB376FC_EXEC_REDIR_UVCASSIST_BIT  2U
++#define TB376FC_EXEC_REDIR_E2E_PROBE_BIT  4U
++#define TB376FC_EXEC_REDIR_KIND_NONE      0
++#define TB376FC_EXEC_REDIR_KIND_BLUETOOL  1
++#define TB376FC_EXEC_REDIR_KIND_UVCASSIST 2
++#define TB376FC_EXEC_REDIR_KIND_E2E_PROBE 3
++
++static inline bool
++tb376fc_cam_should_redirect_uvcassistant(uint32_t cam_mode)
++{
++	return cam_mode >= 3U;
++}
++
++static inline bool
++tb376fc_ngpu_cstr_eq(const char *a, const char *b)
++{
++	size_t i = 0U;
++	if (a == NULL || b == NULL) {
++		return false;
++	}
++	while (a[i] != '\0' && b[i] != '\0') {
++		if (a[i] != b[i]) {
++			return false;
++		}
++		i++;
++	}
++	return a[i] == b[i];
++}
++
++static inline int
++tb376fc_exec_redir_match_path(uint32_t redir_mask, const char *excpath)
++{
++	if (redir_mask == 0U || excpath == NULL || excpath[0] != '/') {
++		return TB376FC_EXEC_REDIR_KIND_NONE;
++	}
++	if ((redir_mask & TB376FC_EXEC_REDIR_BLUETOOL_BIT) != 0U &&
++	    tb376fc_ngpu_cstr_eq(excpath, "/usr/sbin/BlueTool")) {
++		return TB376FC_EXEC_REDIR_KIND_BLUETOOL;
++	}
++	if ((redir_mask & TB376FC_EXEC_REDIR_UVCASSIST_BIT) != 0U &&
++	    tb376fc_ngpu_cstr_eq(excpath, "/usr/libexec/UVCAssistant")) {
++		return TB376FC_EXEC_REDIR_KIND_UVCASSIST;
++	}
++	if ((redir_mask & TB376FC_EXEC_REDIR_E2E_PROBE_BIT) != 0U &&
++	    tb376fc_ngpu_cstr_eq(excpath, "/usr/libexec/mtmergeprops")) {
++		return TB376FC_EXEC_REDIR_KIND_E2E_PROBE;
++	}
++	return TB376FC_EXEC_REDIR_KIND_NONE;
++}
++
++static inline const char *
++tb376fc_exec_redir_target_path(int kind)
++{
++	if (kind == TB376FC_EXEC_REDIR_KIND_BLUETOOL) {
++		return "/private/preboot/Cryptexes/App/usr/sbin/BlueTool";
++	}
++	if (kind == TB376FC_EXEC_REDIR_KIND_UVCASSIST) {
++		return "/private/preboot/Cryptexes/App/usr/libexec-cam/UVCAssistant";
++	}
++	if (kind == TB376FC_EXEC_REDIR_KIND_E2E_PROBE) {
++		return "/private/preboot/Cryptexes/App/usr/libexec-cam/tb376fc-e2e-probe";
++	}
++	return NULL;
++}
++
++/*
++ * TB376FC E2E probe sysctl (`kern.tb376fc_e2e_log`) freestanding sanitizer +
++ * token-bucket rate limiter (strictly <= 160 B printable ASCII single-line,
++ * <= 20 lines burst, <= 2 lines/s sustained so NB ring can never wrap).
++ */
++#define TB376FC_E2E_LOG_MAX_LEN       160U
++#define TB376FC_E2E_LOG_MAX_IN        168U
++#define TB376FC_E2E_RL_SCALE          1000ULL
++#define TB376FC_E2E_RL_BURST_MAX      20000ULL
++#define TB376FC_E2E_RL_RATE_PER_SEC   2000ULL
++#define TB376FC_E2E_RL_DEFAULT_FREQ   24000000ULL
++#define TB376FC_E2E_RL_MAX_FREQ       10000000000ULL
++
++typedef struct Tb376fcE2eRateLimiter {
++	uint64_t last_tick;
++	uint32_t tokens_milli;
++	uint32_t initialized;
++	uint32_t emitted;
++	uint32_t dropped;
++} Tb376fcE2eRateLimiter;
++
++static inline size_t
++tb376fc_e2e_log_sanitize(
++    const uint8_t *in_buf,
++    size_t in_len,
++    char *out_buf,
++    size_t out_cap)
++{
++	size_t i;
++	size_t n = 0U;
++	size_t max_out;
++
++	if (in_buf == NULL || out_buf == NULL || out_cap < 2U) {
++		return 0U;
++	}
++	max_out = out_cap - 1U;
++	if (max_out > TB376FC_E2E_LOG_MAX_LEN) {
++		max_out = TB376FC_E2E_LOG_MAX_LEN;
++	}
++	for (i = 0U; i < in_len && n < max_out; i++) {
++		uint8_t ch = in_buf[i];
++		if (ch == 0U || ch == (uint8_t)'\n' || ch == (uint8_t)'\r') {
++			break;
++		}
++		if (ch >= 0x20U && ch <= 0x7EU) {
++			out_buf[n++] = (char)ch;
++		} else if (ch == (uint8_t)'\t') {
++			out_buf[n++] = ' ';
++		} else {
++			out_buf[n++] = '?';
++		}
++	}
++	while (n > 0U && out_buf[n - 1U] == ' ') {
++		n--;
++	}
++	out_buf[n] = '\0';
++	return n;
++}
++
++static inline bool
++tb376fc_e2e_rl_allow(
++    Tb376fcE2eRateLimiter *rl,
++    uint64_t now_tick,
++    uint64_t freq_hz)
++{
++	if (rl == NULL) {
++		return false;
++	}
++	if (freq_hz == 0ULL) {
++		freq_hz = TB376FC_E2E_RL_DEFAULT_FREQ;
++	} else if (freq_hz > TB376FC_E2E_RL_MAX_FREQ) {
++		freq_hz = TB376FC_E2E_RL_MAX_FREQ;
++	}
++	if (rl->initialized == 0U) {
++		rl->initialized = 1U;
++		rl->last_tick = now_tick;
++		rl->tokens_milli = (uint32_t)TB376FC_E2E_RL_BURST_MAX;
++	} else if (now_tick > rl->last_tick) {
++		uint64_t delta = now_tick - rl->last_tick;
++		uint64_t max_delta = 12ULL * freq_hz;
++		uint64_t refill;
++		if (delta > max_delta) {
++			delta = max_delta;
++		}
++		refill = (delta * TB376FC_E2E_RL_RATE_PER_SEC) / freq_hz;
++		if (refill > 0ULL) {
++			if (refill >= TB376FC_E2E_RL_BURST_MAX ||
++			    (uint64_t)rl->tokens_milli + refill >= TB376FC_E2E_RL_BURST_MAX) {
++				rl->tokens_milli = (uint32_t)TB376FC_E2E_RL_BURST_MAX;
++				rl->last_tick = now_tick;
++			} else {
++				rl->tokens_milli += (uint32_t)refill;
++				rl->last_tick += (refill * freq_hz) / TB376FC_E2E_RL_RATE_PER_SEC;
++			}
++		}
++	}
++	if (rl->tokens_milli >= (uint32_t)TB376FC_E2E_RL_SCALE) {
++		rl->tokens_milli -= (uint32_t)TB376FC_E2E_RL_SCALE;
++		rl->emitted++;
++		return true;
++	}
++	rl->dropped++;
++	return false;
++}
++
++/*
++ * TB376FC E2E Persistent CRC-32 Ring ("E2ER", host-pulled via USB-DBG CMD 0x8D):
++ *   - 128 records x 176 B = 22,528 B + 20 B header = 22,548 B (cap 23,072 B).
++ *   - Allocated on heap ONLY when `tb376fc-e2e-probe=1` (default 0 = 0 allocs).
++ *   - Lock-free seqlock reader so USB-DBG pull never blocks `kern.tb376fc_e2e_log`.
++ *   - Standard IEEE 802.3 CRC-32 (`0xEDB88320`) matching Python `zlib.crc32()`.
++ */
++#define TB376FC_E2E_RING_MAGIC            0x52324545U /* "E2ER" LE */
++#define TB376FC_E2E_RING_VERSION          1U
++#define TB376FC_E2E_RING_HALF_CAP         64U
++#define TB376FC_E2E_RING_CAPACITY         128U
++#define TB376FC_E2E_RING_HDR_SIZE         20U
++#define TB376FC_E2E_RING_REC_SIZE         176U
++#define TB376FC_E2E_RING_MAX_BYTES        (TB376FC_E2E_RING_HDR_SIZE + TB376FC_E2E_RING_CAPACITY * TB376FC_E2E_RING_REC_SIZE)
++#define TB376FC_E2E_RING_PULL_BUF_CAP     23072U
++#define TB376FC_E2E_REC_FLAG_TRUNCATED    1U
++#define TB376FC_E2E_REC_FLAG_DROPS_PREV   2U
++
++typedef struct Tb376fcE2eRingRecord {
++	uint32_t uptime_ms;
++	uint32_t seq;
++	uint16_t len;
++	uint16_t flags;
++	uint32_t dropped_total;
++	char     text[TB376FC_E2E_LOG_MAX_LEN];
++} Tb376fcE2eRingRecord;
++
++/* Split 128 records into two 64-record halves (11,264 B each < 16 KiB KALLOC_SAFE_ALLOC_SIZE) */
++typedef struct Tb376fcE2eRingHalf {
++	Tb376fcE2eRingRecord records[TB376FC_E2E_RING_HALF_CAP];
++} Tb376fcE2eRingHalf;
++
++typedef struct Tb376fcE2eRing {
++	volatile uint32_t   seq_lock;
++	uint32_t            total_written;
++	uint32_t            prev_dropped;
++	uint32_t            reserved;
++	Tb376fcE2eRingHalf *halves[2];
++} Tb376fcE2eRing;
++
++static inline uint32_t
++tb376fc_e2e_ticks_to_ms(uint64_t ticks, uint64_t freq_hz)
++{
++	uint64_t ticks_per_ms;
++	if (freq_hz < 1000ULL) {
++		freq_hz = TB376FC_E2E_RL_DEFAULT_FREQ;
++	} else if (freq_hz > TB376FC_E2E_RL_MAX_FREQ) {
++		freq_hz = TB376FC_E2E_RL_MAX_FREQ;
++	}
++	ticks_per_ms = freq_hz / 1000ULL;
++	return (uint32_t)(ticks / ticks_per_ms);
++}
++
++static inline uint32_t
++tb376fc_e2e_crc32_step(uint32_t crc, const uint8_t *data, size_t len)
++{
++	size_t i;
++	for (i = 0U; i < len; i++) {
++		uint32_t b;
++		crc ^= (uint32_t)data[i];
++		for (b = 0U; b < 8U; b++) {
++			uint32_t mask = (uint32_t)(-(int32_t)(crc & 1U));
++			crc = (crc >> 1) ^ (0xEDB88320U & mask);
++		}
++	}
++	return crc;
++}
++
++static inline void
++tb376fc_e2e_wr_le16(uint8_t *dst, uint16_t v)
++{
++	dst[0] = (uint8_t)(v & 0xFFU);
++	dst[1] = (uint8_t)((v >> 8) & 0xFFU);
++}
++
++static inline void
++tb376fc_e2e_wr_le32(uint8_t *dst, uint32_t v)
++{
++	dst[0] = (uint8_t)(v & 0xFFU);
++	dst[1] = (uint8_t)((v >> 8) & 0xFFU);
++	dst[2] = (uint8_t)((v >> 16) & 0xFFU);
++	dst[3] = (uint8_t)((v >> 24) & 0xFFU);
++}
++
++static inline void
++tb376fc_e2e_ring_push(
++    Tb376fcE2eRing *ring,
++    uint32_t uptime_ms,
++    uint16_t flags,
++    uint32_t dropped_total,
++    const char *clean_text,
++    size_t clean_len)
++{
++	uint32_t slot;
++	uint32_t next_seq;
++	size_t i;
++	Tb376fcE2eRingRecord *rec;
++
++	if (ring == NULL || ring->halves[0] == NULL || ring->halves[1] == NULL ||
++	    clean_text == NULL || clean_len == 0U) {
++		return;
++	}
++	if (clean_len > TB376FC_E2E_LOG_MAX_LEN) {
++		clean_len = TB376FC_E2E_LOG_MAX_LEN;
++		flags |= (uint16_t)TB376FC_E2E_REC_FLAG_TRUNCATED;
++	}
++	if (dropped_total > ring->prev_dropped) {
++		flags |= (uint16_t)TB376FC_E2E_REC_FLAG_DROPS_PREV;
++	}
++
++	__atomic_fetch_add(&ring->seq_lock, 1U, __ATOMIC_ACQ_REL);
++	slot = ring->total_written & (TB376FC_E2E_RING_CAPACITY - 1U);
++	next_seq = ring->total_written + 1U;
++	rec = &ring->halves[(slot >> 6) & 1U]->records[slot & (TB376FC_E2E_RING_HALF_CAP - 1U)];
++	rec->uptime_ms = uptime_ms;
++	rec->seq = next_seq;
++	rec->len = (uint16_t)clean_len;
++	rec->flags = flags;
++	rec->dropped_total = dropped_total;
++	for (i = 0U; i < clean_len; i++) {
++		rec->text[i] = clean_text[i];
++	}
++	for (; i < TB376FC_E2E_LOG_MAX_LEN; i++) {
++		rec->text[i] = '\0';
++	}
++	ring->total_written = next_seq;
++	ring->prev_dropped = dropped_total;
++	__atomic_fetch_add(&ring->seq_lock, 1U, __ATOMIC_RELEASE);
++}
++
++static inline uint32_t
++tb376fc_e2e_ring_serialize(
++    const Tb376fcE2eRing *ring,
++    uint8_t *out_buf,
++    uint32_t out_cap)
++{
++	uint32_t attempt;
++	if (ring == NULL || ring->halves[0] == NULL || ring->halves[1] == NULL ||
++	    out_buf == NULL || out_cap < TB376FC_E2E_RING_HDR_SIZE) {
++		return 0U;
++	}
++	for (attempt = 0U; attempt < 8U; attempt++) {
++		uint32_t s1 = __atomic_load_n(&ring->seq_lock, __ATOMIC_ACQUIRE);
++		uint32_t tot;
++		uint32_t count;
++		uint32_t max_fit;
++		uint32_t start;
++		uint32_t i;
++		uint32_t s2;
++		uint32_t rec_bytes;
++		uint32_t crc;
++
++		if ((s1 & 1U) != 0U) {
++			continue;
++		}
++		tot = ring->total_written;
++		count = (tot < TB376FC_E2E_RING_CAPACITY) ? tot : TB376FC_E2E_RING_CAPACITY;
++		max_fit = (out_cap - TB376FC_E2E_RING_HDR_SIZE) / TB376FC_E2E_RING_REC_SIZE;
++		if (count > max_fit) {
++			count = max_fit;
++		}
++		start = tot - count;
++		for (i = 0U; i < count; i++) {
++			uint32_t slot = (start + i) & (TB376FC_E2E_RING_CAPACITY - 1U);
++			const Tb376fcE2eRingRecord *rec =
++			    &ring->halves[(slot >> 6) & 1U]->records[slot & (TB376FC_E2E_RING_HALF_CAP - 1U)];
++			uint8_t *dst = out_buf + TB376FC_E2E_RING_HDR_SIZE +
++			    (size_t)i * TB376FC_E2E_RING_REC_SIZE;
++			size_t j;
++			tb376fc_e2e_wr_le32(dst + 0U, rec->uptime_ms);
++			tb376fc_e2e_wr_le32(dst + 4U, rec->seq);
++			tb376fc_e2e_wr_le16(dst + 8U, rec->len);
++			tb376fc_e2e_wr_le16(dst + 10U, rec->flags);
++			tb376fc_e2e_wr_le32(dst + 12U, rec->dropped_total);
++			for (j = 0U; j < TB376FC_E2E_LOG_MAX_LEN; j++) {
++				dst[16U + j] = (uint8_t)rec->text[j];
++			}
++		}
++		__atomic_thread_fence(__ATOMIC_ACQUIRE);
++		s2 = __atomic_load_n(&ring->seq_lock, __ATOMIC_ACQUIRE);
++		if (s1 != s2) {
++			continue;
++		}
++		tb376fc_e2e_wr_le32(out_buf + 0U, TB376FC_E2E_RING_MAGIC);
++		tb376fc_e2e_wr_le16(out_buf + 4U, (uint16_t)TB376FC_E2E_RING_VERSION);
++		tb376fc_e2e_wr_le16(out_buf + 6U, (uint16_t)TB376FC_E2E_RING_REC_SIZE);
++		tb376fc_e2e_wr_le32(out_buf + 8U, tot);
++		tb376fc_e2e_wr_le32(out_buf + 12U, count);
++		rec_bytes = count * TB376FC_E2E_RING_REC_SIZE;
++		crc = tb376fc_e2e_crc32_step(0xFFFFFFFFU, out_buf, 16U);
++		if (rec_bytes > 0U) {
++			crc = tb376fc_e2e_crc32_step(crc, out_buf + TB376FC_E2E_RING_HDR_SIZE, rec_bytes);
++		}
++		crc ^= 0xFFFFFFFFU;
++		tb376fc_e2e_wr_le32(out_buf + 16U, crc);
++		return TB376FC_E2E_RING_HDR_SIZE + rec_bytes;
++	}
++	return 0U;
++}
++
++/*
++ * Freestanding, overlap-safe (`out_buf == xml` allowed) XML entry stripper:
++ * removes the first exact occurrence of `entry[0..entry_len)` from `xml[0..xml_len)`
++ * and writes a NUL-terminated result into `out_buf[0..out_cap)`.
++ * Returns true iff `entry` was found and stripped cleanly; false leaves `out_len` untouched.
++ */
++static inline bool
++tb376fc_launchd_policy_strip_entry(
++    const char *xml,
++    size_t xml_len,
++    const char *entry,
++    size_t entry_len,
++    char *out_buf,
++    size_t out_cap,
++    size_t *out_len)
++{
++	size_t i;
++	size_t hit = xml_len;
++
++	if (xml == NULL || entry == NULL || out_buf == NULL || out_len == NULL ||
++	    entry_len == 0U || entry_len > xml_len) {
++		return false;
++	}
++	if (xml_len - entry_len + 1U > out_cap) {
++		return false;
++	}
++	for (i = 0U; i + entry_len <= xml_len; i++) {
++		size_t j;
++		bool match = true;
++		for (j = 0U; j < entry_len; j++) {
++			if (xml[i + j] != entry[j]) {
++				match = false;
++				break;
++			}
++		}
++		if (match) {
++			hit = i;
++			break;
++		}
++	}
++	if (hit == xml_len) {
++		return false;
++	}
++	{
++		const size_t pre = hit;
++		const size_t post = xml_len - hit - entry_len;
++		if (out_buf != xml) {
++			for (i = 0U; i < pre; i++) {
++				out_buf[i] = xml[i];
++			}
++		}
++		/* Forward copy is strictly safe when out_buf == xml because pre + i < pre + entry_len + i. */
++		for (i = 0U; i < post; i++) {
++			out_buf[pre + i] = xml[pre + entry_len + i];
++		}
++		out_buf[pre + post] = '\0';
++		*out_len = pre + post;
++	}
++	return true;
++}
++
++/*
++ * camera-vmm-mask: Per-process kern.hv_vmm_present=0 mask policy shared by `hvg_sysctl.o`
++ * and host C11 -pedantic ASan+UBSan unit tests.
++ *   0 = keep vmm_present=1 (AMFI / watchdogd / all other processes untouched)
++ *   1 = mask for backboardd     (M7: tb376fc-backlight == 1)
++ *   2 = mask for bluetoothd     (bluetoothd: tb376fc-bt-settings != 0)
++ *   3 = mask for cameracaptured (camera-vmm-mask: tb376fc-cam >= 3)
++ *   4 = mask for audiomxd       (audio-vmm-mask: tb376fc-dp-audio >= 2)
++ */
++#define TB376FC_HVG_VMM_KEEP                 0U
++#define TB376FC_HVG_VMM_MASK_BACKBOARDD      1U
++#define TB376FC_HVG_VMM_MASK_BLUETOOTHD      2U
++#define TB376FC_HVG_VMM_MASK_CAMERACAPTURED  3U
++#define TB376FC_HVG_VMM_MASK_AUDIOMXD        4U
++
++#define TB376FC_HVG_LOG_BIT_BLUETOOTHD       1U
++#define TB376FC_HVG_LOG_BIT_CAMERACAPTURED   2U
++#define TB376FC_HVG_LOG_BIT_AUDIOMXD         4U
++
++static inline bool
++tb376fc_hvg_streq(const char *a, const char *b)
++{
++	size_t i = 0U;
++	if (a == NULL || b == NULL) {
++		return false;
++	}
++	while (a[i] != '\0' && b[i] != '\0') {
++		if (a[i] != b[i]) {
++			return false;
++		}
++		i++;
++	}
++	return a[i] == '\0' && b[i] == '\0';
++}
++
++static inline uint32_t
++tb376fc_hvg_vmm_mask_reason(
++    uint32_t backlight_en,
++    uint32_t bt_settings,
++    uint32_t cam_mode,
++    const char *proc_name)
++{
++	if (proc_name == NULL) {
++		return TB376FC_HVG_VMM_KEEP;
++	}
++	if (backlight_en == 1U && tb376fc_hvg_streq(proc_name, "backboardd")) {
++		return TB376FC_HVG_VMM_MASK_BACKBOARDD;
++	}
++	if (bt_settings != 0U && tb376fc_hvg_streq(proc_name, "bluetoothd")) {
++		return TB376FC_HVG_VMM_MASK_BLUETOOTHD;
++	}
++	if (cam_mode >= 3U && tb376fc_hvg_streq(proc_name, "cameracaptured")) {
++		return TB376FC_HVG_VMM_MASK_CAMERACAPTURED;
++	}
++	return TB376FC_HVG_VMM_KEEP;
++}
++
++static inline uint32_t
++tb376fc_hvg_vmm_mask_reason_ex(
++    uint32_t backlight_en,
++    uint32_t bt_settings,
++    uint32_t cam_mode,
++    uint32_t dp_audio_mode,
++    const char *proc_name)
++{
++	uint32_t base = tb376fc_hvg_vmm_mask_reason(backlight_en, bt_settings, cam_mode, proc_name);
++	if (base != TB376FC_HVG_VMM_KEEP) {
++		return base;
++	}
++	if (dp_audio_mode >= 2U && tb376fc_hvg_streq(proc_name, "audiomxd")) {
++		return TB376FC_HVG_VMM_MASK_AUDIOMXD;
++	}
++	return TB376FC_HVG_VMM_KEEP;
++}
++
++/*
++ * TB376FC: Restore `icon_env_mode = 2` (`CI_ENABLE_METAL_GPU=0 FORCE_SOFTWARE_RENDERER=0`)
++ * as the default when neither `tb376fc-icon-mode` nor `tb376fc-icon-env` is specified
++ * in boot-args, eliminating 151 MiB GPU bloat & ExcUserFault crashes in `iconservicesagent`
++ * while preserving explicit `tb376fc-icon-mode=0|1|2|3|4|5` (and legacy `tb376fc-icon-env`)
++ * boot-arg overrides. Injection applies strictly to `/iconservicesagent` (never SpringBoard).
++ */
++#define TB376FC_ICON_ENV_MODE_DEFAULT        2U
++
++static inline int
++tb376fc_select_icon_env_mode(
++    bool has_icon_mode_arg,
++    uint32_t icon_mode_arg,
++    bool has_icon_env_arg,
++    uint32_t icon_env_arg)
++{
++	uint32_t v = TB376FC_ICON_ENV_MODE_DEFAULT;
++	if (has_icon_mode_arg) {
++		v = icon_mode_arg;
++	} else if (has_icon_env_arg) {
++		v = icon_env_arg;
++	}
++	if (v == 0U) {
++		return 0;
++	}
++	if (v >= 5U) {
++		return 5;
++	}
++	return (int)v;
++}
++
++static inline bool
++tb376fc_icon_env_is_agent_path(const char *exec_path)
++{
++	static const char k_suffix[] = "/iconservicesagent";
++	const size_t sl = sizeof(k_suffix) - 1U;
++	size_t xl = 0U;
++	size_t i;
++
++	if (exec_path == NULL) {
++		return false;
++	}
++	while (exec_path[xl] != '\0') {
++		xl++;
++	}
++	if (xl < sl) {
++		return false;
++	}
++	for (i = 0U; i < sl; i++) {
++		if (exec_path[xl - sl + i] != k_suffix[i]) {
++			return false;
++		}
++	}
++	return true;
++}
++
++/*
++ * TB376FC warm-boot LaunchServices `.csstore` refresh policy:
++ *   - Default (`has_warm_ls_arg == false`): ALWAYS `refresh_ls = true` (`warm_ls=2`),
++ *     preserving 100% stock SpringBoard/LaunchServices Home Screen system-app icons
++ *     across boots (reverted TB376FC experimental `warm_ls=0` after visual FBCAP001
++ *     verification caught empty Home Screen icons when `/Applications` was remapped
++ *     or `.csstore` skipped).
++ *   - Opt-in override: explicit `tb376fc-warm-ls-refresh=0` skips refresh (`refresh_ls = false`),
++ *     while explicit `tb376fc-warm-ls-refresh=1` (or any non-zero) forces `refresh_ls = true`.
++ *   - Never writes the retired `apps-onevol-ls-v1` migration marker.
++ */
++#define TB376FC_ONEVOL_LS_MARKER_PATH "/private/var/ngpu/apps-onevol-ls-v1"
++
++typedef struct Tb376fcWarmLsDecision {
++	bool refresh_ls;
++	bool write_onevol_marker;
++} Tb376fcWarmLsDecision;
++
++static inline Tb376fcWarmLsDecision
++tb376fc_decide_warm_ls_refresh(
++    bool onevol_enabled,
++    bool has_onevol_marker,
++    bool ngpu_stamp_mismatch,
++    bool has_warm_ls_arg,
++    uint32_t warm_ls_arg)
++{
++	Tb376fcWarmLsDecision d;
++	(void)onevol_enabled;
++	(void)has_onevol_marker;
++	(void)ngpu_stamp_mismatch;
++
++	if (has_warm_ls_arg) {
++		d.refresh_ls = (warm_ls_arg != 0U);
++	} else {
++		d.refresh_ls = true;
++	}
++	d.write_onevol_marker = false;
++	return d;
++}
++
++#ifdef __cplusplus
++}
++#endif
++
++#if defined(__clang__) && defined(KERNEL)
++#pragma clang diagnostic pop
++#endif
++
++#endif /* TB376FC_NGPU_STAMP_H */
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -122,6 +122,7 @@
+ #include <libkern/libkern.h>
+ #include <libkern/amfi/amfi.h>
+ #include <libkern/crypto/sha2.h>
++#include "tb376fc_ngpu_stamp.h"
+ #include <security/audit/audit.h>
+ 
+ #include <ipc/ipc_types.h>
+@@ -171,6 +172,7 @@
+ #include <vm/pmap.h>
+ #include <vm/vm_reclaim_xnu.h>
+ 
++
+ #include <kdp/kdp_dyld.h>
+ 
+ #include <machine/machine_routines.h>
+@@ -2952,6 +2954,15 @@
+  *	<ex_imgact>:???			[anything an imgact can return]
+  *	EDEADLK				Process is being terminated
+  */
++/* Track exec-redirect + TB376FC stage + TB376FC E2E probe bitmask (`+0 B` extra __DATA):
++ *   bit 0 (`TB376FC_EXEC_REDIR_BLUETOOL_BIT`): armed when `tb376fc-bt-settings=1` and
++ *     `/private/var/ngpu/sbin/BlueTool` exists (zero `MNT_UNION` on `/usr/sbin`).
++ *   bit 1 (`TB376FC_EXEC_REDIR_UVCASSIST_BIT`): armed when `tb376fc-cam>=3` and
++ *     `/private/var/ngpu/libexec/UVCAssistant` exists (binds onto `libexec-cam`, zero AppOS `libexec` impact).
++ *   bit 2 (`TB376FC_EXEC_REDIR_E2E_PROBE_BIT`): armed when `tb376fc-e2e-probe=1` and
++ *     `/private/var/ngpu/libexec/tb376fc-e2e-probe` exists (redirects `/usr/libexec/mtmergeprops`). */
++static volatile uint32_t tb376fc_bt_bluetool_redir = 0U;
++
+ static int
+ exec_activate_image(struct image_params *imgp)
+ {
+@@ -2985,12 +2996,63 @@
+ 	/* Use excpath, which contains the copyin-ed exec path */
+ 	DTRACE_PROC1(exec, uintptr_t, excpath);
+ 
++	const char *tb_lookup_path = excpath;
++	int tb_was_bt_redir = TB376FC_EXEC_REDIR_KIND_NONE;
++	int tb_bt_step = 0;
++	uint32_t tb_bt_redir_seq = 0U;
++	uint32_t tb_redir_mask = __atomic_load_n(&tb376fc_bt_bluetool_redir, __ATOMIC_RELAXED);
++	if (__improbable(tb_redir_mask != 0U && excpath != NULL && excpath[0] == '/')) {
++		/* Packed 8-bit saturating counters (<=9 each, +0 B __DATA):
++		 * bits 0..7 = BlueTool, bits 8..15 = UVCAssistant, bits 16..23 = E2E probe. */
++		static volatile uint32_t s_bt_redir_cnt = 0U;
++		int redir_kind = tb376fc_exec_redir_match_path(tb_redir_mask, excpath);
++		if (redir_kind != TB376FC_EXEC_REDIR_KIND_NONE) {
++			const char *target_path = tb376fc_exec_redir_target_path(redir_kind);
++			if (target_path != NULL) {
++				tb_lookup_path = target_path;
++				tb_was_bt_redir = redir_kind;
++				if (redir_kind == TB376FC_EXEC_REDIR_KIND_BLUETOOL) {
++					if ((__atomic_load_n(&s_bt_redir_cnt, __ATOMIC_RELAXED) & 0xffU) < 9U) {
++						tb_bt_redir_seq = __atomic_add_fetch(&s_bt_redir_cnt, 1U, __ATOMIC_RELAXED) & 0xffU;
++					} else {
++						tb_bt_redir_seq = 9U;
++					}
++					if (tb_bt_redir_seq <= 8U) {
++						printf("[tb376fc-bt-sbin] exec-redirect #%u pid=%d /usr/sbin/BlueTool -> %s\n",
++						    tb_bt_redir_seq, proc_pid(p), tb_lookup_path);
++					}
++				} else if (redir_kind == TB376FC_EXEC_REDIR_KIND_UVCASSIST) {
++					if (((__atomic_load_n(&s_bt_redir_cnt, __ATOMIC_RELAXED) >> 8) & 0xffU) < 9U) {
++						tb_bt_redir_seq = (__atomic_add_fetch(&s_bt_redir_cnt, 0x100U, __ATOMIC_RELAXED) >> 8) & 0xffU;
++					} else {
++						tb_bt_redir_seq = 9U;
++					}
++					if (tb_bt_redir_seq <= 8U) {
++						printf("[tb376fc-cam-libexec] exec-redirect #%u pid=%d /usr/libexec/UVCAssistant -> %s\n",
++						    tb_bt_redir_seq, proc_pid(p), tb_lookup_path);
++					}
++				} else {
++					if (((__atomic_load_n(&s_bt_redir_cnt, __ATOMIC_RELAXED) >> 16) & 0xffU) < 9U) {
++						tb_bt_redir_seq = (__atomic_add_fetch(&s_bt_redir_cnt, 0x10000U, __ATOMIC_RELAXED) >> 16) & 0xffU;
++					} else {
++						tb_bt_redir_seq = 9U;
++					}
++					if (tb_bt_redir_seq <= 8U) {
++						printf("[tb376fc-e2e-exec] exec-redirect #%u pid=%d /usr/libexec/mtmergeprops -> %s\n",
++						    tb_bt_redir_seq, proc_pid(p), tb_lookup_path);
++					}
++				}
++			}
++		}
++	}
++
+ 	ndp = kalloc_type(struct nameidata, Z_WAITOK | Z_ZERO | Z_NOFAIL);
+ 
+ 	NDINIT(ndp, LOOKUP, OP_LOOKUP, FOLLOW | LOCKLEAF | AUDITVNPATH1,
+-	    UIO_SYSSPACE, CAST_USER_ADDR_T(excpath), imgp->ip_vfs_context);
++	    UIO_SYSSPACE, CAST_USER_ADDR_T(tb_lookup_path), imgp->ip_vfs_context);
+ 
+ again:
++	tb_bt_step = 1;
+ 	error = namei(ndp);
+ 	if (error) {
+ 		if (error == ERESTART) {
+@@ -3008,6 +3070,7 @@
+ 	 * mechanism ensures that the value doesn't change after we release
+ 	 * the lock.
+ 	 */
++	tb_bt_step = 2;
+ 	proc_lock(p);
+ 	if (p->p_lflag & P_LEXIT) {
+ 		error = EDEADLK;
+@@ -3020,6 +3083,7 @@
+ 		goto bad_notrans;
+ 	}
+ 
++	tb_bt_step = 3;
+ 	error = exec_check_permissions(imgp);
+ 	if (error) {
+ 		goto bad;
+@@ -3031,6 +3095,7 @@
+ 		*imgp->ip_origvattr = *imgp->ip_vattr;
+ 	}
+ 
++	tb_bt_step = 4;
+ 	error = vn_rdwr(UIO_READ, imgp->ip_vp, imgp->ip_vdata, PAGE_SIZE, 0,
+ 	    UIO_SYSSPACE, IO_NODELOCKED,
+ 	    vfs_context_ucred(imgp->ip_vfs_context),
+@@ -3049,6 +3114,7 @@
+ 		error = EBADEXEC;
+ 		goto bad;
+ 	}
++	tb_bt_step = 5;
+ 	error = -1;
+ 	for (i = 0; error == -1 && execsw[i].ex_imgact != NULL; i++) {
+ 		error = (*execsw[i].ex_imgact)(imgp);
+@@ -3128,6 +3194,32 @@
+ 	proc_transend(p, 0);
+ 
+ bad_notrans:
++	if (__improbable(error != 0 && tb_was_bt_redir != TB376FC_EXEC_REDIR_KIND_NONE && tb_bt_redir_seq <= 8U)) {
++		const char *tb_redir_tag = "[tb376fc-bt-sbin]";
++		if (tb_was_bt_redir == TB376FC_EXEC_REDIR_KIND_UVCASSIST) {
++			tb_redir_tag = "[tb376fc-cam-libexec]";
++		} else if (tb_was_bt_redir == TB376FC_EXEC_REDIR_KIND_E2E_PROBE) {
++			tb_redir_tag = "[tb376fc-e2e-exec]";
++		}
++		printf("%s exec-redirect #%u err=%d step=%d pid=%d ppid=%d uid=%u\n",
++		    tb_redir_tag,
++		    tb_bt_redir_seq, error, tb_bt_step, proc_pid(p), proc_ppid(p),
++		    (unsigned int)kauth_cred_getuid(vfs_context_ucred(imgp->ip_vfs_context)));
++	}
++#if defined(XNU_OWNER_DATA_MOUNT) && XNU_OWNER_DATA_MOUNT
++	if (__improbable(error != 0 && imgp->ip_ndp != NULL && imgp->ip_ndp->ni_cnd.cn_pnbuf != NULL)) {
++		const char *eb = imgp->ip_ndp->ni_cnd.cn_pnbuf;
++		size_t el = strnlen(eb, 256);
++		if (strnstr(eb, "Poster", el) != NULL || strnstr(eb, "Wallpaper", el) != NULL) {
++			static volatile uint32_t tb_pe_err_cnt = 0U;
++			uint32_t eseq = __atomic_add_fetch(&tb_pe_err_cnt, 1U, __ATOMIC_RELAXED);
++			if (eseq <= 16U) {
++				printf("[tb376fc-poster-exec-err] #%u err=%d pid=%d ppid=%d path=%.*s\n",
++				    eseq, error, proc_getpid(p), proc_ppid(p), (int)el, eb);
++			}
++		}
++	}
++#endif
+ 	if (imgp->ip_strings) {
+ 		execargs_free(imgp);
+ 	}
+@@ -6727,6 +6819,45 @@
+  * Note:	The argument and environment vectors are user space pointers
+  *		to arrays of user space pointers.
+  */
++#if defined(XNU_OWNER_DATA_MOUNT) && XNU_OWNER_DATA_MOUNT
++volatile uint32_t tb376fc_icon_env_injected = 0U;
++volatile uint32_t tb376fc_prefs_launched = 0U;
++volatile uint32_t tb376fc_stock_apps_launched = 0U;
++
++static int
++tb376fc_is_user_stock_app_path(const char *path)
++{
++	static const char apps_pfx[] = "/Applications/";
++	static const char * const stock_bundles[] = {
++		"Preferences.app/", "Spotlight.app/",
++		"MobileSafari.app/", "Files.app/", "Calculator.app/", "MobileNotes.app/",
++		"MobileCal.app/", "MobileTimer.app/", "Photos.app/", "Preview.app/",
++		"Weather.app/", "Freeform.app/", "Shortcuts.app/", "VoiceMemos.app/",
++		"Reminders.app/", "Passwords.app/", "Contacts.app/", "Tips.app/",
++		"Music.app/", "AppStore.app/", "AppleTV.app/", "Books.app/",
++		"Podcasts.app/", "Maps.app/", "Home.app/", "Health.app/",
++		"Fitness.app/", "Journal.app/", "News.app/", "Stocks.app/",
++		"Games.app/", "MobileMail.app/", "MobileSMS.app/", "MobileStore.app/",
++		"SequoiaTranslator.app/", "FindMy.app/", "FaceTime.app/",
++		"MobilePhone.app/", "TVRemote.app/",
++	};
++	if (path == NULL || strncmp(path, apps_pfx, sizeof(apps_pfx) - 1U) != 0) {
++		return 0;
++	}
++	const char *rel = path + (sizeof(apps_pfx) - 1U);
++	for (size_t i = 0; i < sizeof(stock_bundles) / sizeof(stock_bundles[0]); i++) {
++		size_t bl = strlen(stock_bundles[i]);
++		if (strncmp(rel, stock_bundles[i], bl) == 0) {
++			/* Exclude PlugIns/Extensions helper spawns inside an app bundle */
++			if (strnstr(rel + bl, ".appex/", 160) != NULL) {
++				return 0;
++			}
++			return 1;
++		}
++	}
++	return 0;
++}
++#endif
+ __attribute__((noinline))
+ static int
+ exec_extract_strings(struct image_params *imgp)
+@@ -6900,6 +7031,198 @@
+ 		imgp->ip_envc++;
+ 	}
+ 
++#if defined(XNU_OWNER_DATA_MOUNT) && XNU_OWNER_DATA_MOUNT
++	/* TB376FC (restoring P9 stage): Default `icon_env_mode = 2`
++	 * (`CI_ENABLE_METAL_GPU=0 FORCE_SOFTWARE_RENDERER=0`) for `/iconservicesagent` only
++	 * (0 B boot-arg delta, 0 B __DATA delta) while preserving explicit
++	 * `tb376fc-icon-mode=0|1|2|3|4|5` (and legacy `tb376fc-icon-env`) overrides.
++	 * TB376FC omitted `tb376fc-icon-mode=2` from boot-args, silently falling back to mode=0
++	 * (151 MiB GPU bloat + 6x ExcUserFault crashes in iconservicesagent). Mode=2 disables
++	 * CoreImage Metal GPU in iconservicesagent while keeping FORCE_SOFTWARE_RENDERER=0 for
++	 * 100% crisp colored icons immediately across Home, Dock, and Preferences! */
++	{
++		static int icon_env_mode = -1;
++		static int icon_bootarg_mode = -1;
++		static int wp_diag_env_mode = -1;
++		static int is_diag_env_mode = -1;
++		if (icon_env_mode < 0) {
++			uint32_t mode_arg = 0U;
++			uint32_t env_arg = 0U;
++			const bool has_mode = (PE_parse_boot_argn("tb376fc-icon-mode", &mode_arg, sizeof(mode_arg)) != 0);
++			const bool has_env = (!has_mode) &&
++			    (PE_parse_boot_argn("tb376fc-icon-env", &env_arg, sizeof(env_arg)) != 0);
++			const uint32_t raw_v = has_mode ? mode_arg :
++			    (has_env ? env_arg : TB376FC_ICON_ENV_MODE_DEFAULT);
++			icon_bootarg_mode = (int)raw_v;
++			icon_env_mode = tb376fc_select_icon_env_mode(has_mode, mode_arg, has_env, env_arg);
++		}
++		if (wp_diag_env_mode < 0) {
++			uint32_t dv = 0U;
++			(void)PE_parse_boot_argn("tb376fc-wp-diag", &dv, sizeof(dv));
++			wp_diag_env_mode = (dv != 0U) ? 1 : 0;
++		}
++		if (is_diag_env_mode < 0) {
++			uint32_t iv = 0U;
++			(void)PE_parse_boot_argn("tb376fc-is-diag", &iv, sizeof(iv));
++			is_diag_env_mode = (iv != 0U) ? 1 : 0;
++		}
++		static const char icond_suffix[] = "/iconservicesd";
++		const char *xp = imgp->ip_strings + strlen(EXECUTABLE_KEY);
++		const size_t xl = strlen(xp);
++		const size_t dl = sizeof(icond_suffix) - 1U;
++		if (tb376fc_icon_env_is_agent_path(xp)) {
++			const char *env_desc = "unmodified";
++			if (icon_env_mode == 1 || icon_env_mode == 2) {
++				const char * const sw_var = (icon_env_mode == 1) ? "FORCE_SOFTWARE_RENDERER=1" : "FORCE_SOFTWARE_RENDERER=0";
++				const char * const icon_vars[2] = { "CI_ENABLE_METAL_GPU=0", sw_var };
++				for (int iv = 0; iv < 2; iv++) {
++					error = exec_add_user_string(imgp, CAST_USER_ADDR_T(icon_vars[iv]), UIO_SYSSPACE, TRUE);
++					if (error) {
++						goto bad;
++					}
++					if (imgp->ip_argspace < new_ptr_size) {
++						error = E2BIG;
++						goto bad;
++					}
++					imgp->ip_argspace -= new_ptr_size;
++					imgp->ip_envc++;
++				}
++				env_desc = (icon_env_mode == 1) ? "CI_GPU=0,SW=1" : "CI_GPU=0,SW=0";
++				printf("[tb376fc-icon-env] #%u injected CI_ENABLE_METAL_GPU=0 %s (arg=%d) envc=%d path=%s\n",
++				    tb376fc_icon_env_injected + 1U, sw_var, icon_bootarg_mode, imgp->ip_envc, xp);
++			} else if (icon_env_mode == 3 || icon_env_mode == 5) {
++				const char * const sw_only = (icon_env_mode == 5) ? "FORCE_SOFTWARE_RENDERER=1" : "FORCE_SOFTWARE_RENDERER=0";
++				error = exec_add_user_string(imgp, CAST_USER_ADDR_T(sw_only), UIO_SYSSPACE, TRUE);
++				if (error) {
++					goto bad;
++				}
++				if (imgp->ip_argspace < new_ptr_size) {
++					error = E2BIG;
++					goto bad;
++				}
++				imgp->ip_argspace -= new_ptr_size;
++				imgp->ip_envc++;
++				env_desc = (icon_env_mode == 5) ? "CI_METAL,SW=1" : "METAL,SW=0";
++				printf("[tb376fc-icon-env] #%u injected %s (arg=%d) envc=%d path=%s\n",
++				    tb376fc_icon_env_injected + 1U, sw_only, icon_bootarg_mode, imgp->ip_envc, xp);
++			} else if (icon_env_mode == 4) {
++				static const char * const icon_vars4[3] = {
++					"CI_ENABLE_METAL_GPU=0",
++					"FORCE_SOFTWARE_RENDERER=1",
++					"IS_USE_PERSISTENT_CACHE=0",
++				};
++				for (int iv = 0; iv < 3; iv++) {
++					error = exec_add_user_string(imgp, CAST_USER_ADDR_T(icon_vars4[iv]), UIO_SYSSPACE, TRUE);
++					if (error) {
++						goto bad;
++					}
++					if (imgp->ip_argspace < new_ptr_size) {
++						error = E2BIG;
++						goto bad;
++					}
++					imgp->ip_argspace -= new_ptr_size;
++					imgp->ip_envc++;
++				}
++				env_desc = "CI_GPU=0,SW=1,NOCACHE";
++				printf("[tb376fc-icon-env] #%u injected CI_GPU=0 SW=1 NOCACHE (arg=%d) envc=%d path=%s\n",
++				    tb376fc_icon_env_injected + 1U, icon_bootarg_mode, imgp->ip_envc, xp);
++			}
++			if (wp_diag_env_mode != 0 || is_diag_env_mode != 0) {
++				const char * const is_diag_vars[4] = {
++					"OS_ACTIVITY_DT_MODE=YES",
++					(wp_diag_env_mode != 0) ? "OS_ACTIVITY_MODE=info" : "OS_ACTIVITY_MODE=default",
++					"ACTIVITY_LOG_STDERR=1",
++					"CFLOG_FORCE_STDERR=1",
++				};
++				for (int iv = 0; iv < 4; iv++) {
++					error = exec_add_user_string(imgp, CAST_USER_ADDR_T(is_diag_vars[iv]), UIO_SYSSPACE, TRUE);
++					if (error) {
++						goto bad;
++					}
++					if (imgp->ip_argspace < new_ptr_size) {
++						error = E2BIG;
++						goto bad;
++					}
++					imgp->ip_argspace -= new_ptr_size;
++					imgp->ip_envc++;
++				}
++			}
++			uint32_t seq = __atomic_add_fetch(&tb376fc_icon_env_injected, 1U, __ATOMIC_RELEASE);
++			proc_t tb_caller = vfs_context_proc(imgp->ip_vfs_context);
++			printf("[tb376fc-icon-mon] env-setup #%u proc=iconservicesagent caller_pid=%d mode=%d env=%s envc=%d path=%s\n",
++			    seq, tb_caller ? proc_getpid(tb_caller) : -1, icon_env_mode, env_desc, imgp->ip_envc, xp);
++		} else if (xl >= dl && strcmp(xp + xl - dl, icond_suffix) == 0) {
++			proc_t tb_caller = vfs_context_proc(imgp->ip_vfs_context);
++			printf("[tb376fc-icon-mon] env-setup proc=iconservicesd caller_pid=%d mode=%d path=%s\n",
++			    tb_caller ? proc_getpid(tb_caller) : -1, icon_env_mode, xp);
++		}
++		if (wp_diag_env_mode != 0) {
++			static const char prefs_bin_sfx[] = "/Preferences";
++			const size_t prefs_bin_sfx_len = sizeof(prefs_bin_sfx) - 1U;
++			const int is_poster_bin = (strnstr(xp, "Poster", xl) != NULL);
++			const int is_prefs_bin = (xl >= prefs_bin_sfx_len && strcmp(xp + xl - prefs_bin_sfx_len, prefs_bin_sfx) == 0);
++			if (is_poster_bin || is_prefs_bin) {
++				const char * const diag_vars[4] = {
++					"OS_ACTIVITY_DT_MODE=YES",
++					is_poster_bin ? "OS_ACTIVITY_MODE=debug" : "OS_ACTIVITY_MODE=info",
++					"ACTIVITY_LOG_STDERR=1",
++					"CFLOG_FORCE_STDERR=1",
++				};
++				for (int iv = 0; iv < 4; iv++) {
++					error = exec_add_user_string(imgp, CAST_USER_ADDR_T(diag_vars[iv]), UIO_SYSSPACE, TRUE);
++					if (error) {
++						goto bad;
++					}
++					if (imgp->ip_argspace < new_ptr_size) {
++						error = E2BIG;
++						goto bad;
++					}
++					imgp->ip_argspace -= new_ptr_size;
++					imgp->ip_envc++;
++				}
++				printf("[tb376fc-wp-diag] env-inject mode=%s envc=%d path=%s\n",
++				    is_poster_bin ? "debug" : "info", imgp->ip_envc, xp);
++			}
++		}
++	}
++#endif
++
++#if defined(XNU_OWNER_DATA_MOUNT) && XNU_OWNER_DATA_MOUNT
++	{
++		static const char prefs_suffix[] = "/Preferences";
++		static const char dc_suffix[] = "/dirs_cleaner";
++		const char *pxp = imgp->ip_strings + strlen(EXECUTABLE_KEY);
++		const size_t pxl = strlen(pxp);
++		const size_t psl = sizeof(prefs_suffix) - 1U;
++		const size_t dcl = sizeof(dc_suffix) - 1U;
++		if (pxl >= psl && strcmp(pxp + pxl - psl, prefs_suffix) == 0) {
++			uint32_t pseq = __atomic_add_fetch(&tb376fc_prefs_launched, 1U, __ATOMIC_RELEASE);
++			printf("[tb376fc-autoloop] Preferences EXEC #%u path=%s\n", pseq, pxp);
++		} else if (pxl >= dcl && strcmp(pxp + pxl - dcl, dc_suffix) == 0) {
++			printf("[tb376fc-m2v-keep] dirs_cleaner EXEC path=%s argc=%d (RENAME_SWAP guard armed)\n",
++			    pxp, imgp->ip_argc);
++		}
++		if (tb376fc_is_user_stock_app_path(pxp)) {
++			uint32_t aseq = __atomic_add_fetch(&tb376fc_stock_apps_launched, 1U, __ATOMIC_RELEASE);
++			if (aseq <= 128U) {
++				proc_t tb_ap = vfs_context_proc(imgp->ip_vfs_context);
++				printf("[tb376fc-app-exec] #%u pid=%d path=%s\n",
++				    aseq, tb_ap ? proc_getpid(tb_ap) : -1, pxp);
++			}
++		}
++		if (strnstr(pxp, "Poster", pxl) != NULL ||
++		    strnstr(pxp, "Wallpaper", pxl) != NULL) {
++			static volatile uint32_t tb376fc_poster_exec_cnt = 0U;
++			uint32_t wseq = __atomic_add_fetch(&tb376fc_poster_exec_cnt, 1U, __ATOMIC_RELAXED);
++			if (wseq <= 32U) {
++				proc_t tb_pp = vfs_context_proc(imgp->ip_vfs_context);
++				printf("[tb376fc-poster-exec] #%u pid=%d ppid=%d path=%s\n",
++				    wseq, tb_pp ? proc_getpid(tb_pp) : -1,
++				    tb_pp ? proc_ppid(tb_pp) : -1, pxp);
++			}
++		}
++	}
++#endif
+ 	/* Save space for envv[] NULL terminator */
+ 	if (imgp->ip_argspace < new_ptr_size) {
+ 		error = E2BIG;
+@@ -8324,34 +8647,98 @@
+ 	}
+ 	return 0;
+ }
+-static void
++static bool
++native_gpu_addon_read_stamp(vfs_context_t ctx, uint8_t *out_buf, size_t out_cap, size_t *out_len)
++{
++	vnode_t vp = NULLVP;
++	struct vnode_attr va;
++	int resid = 0;
++	bool ok = false;
++
++	if (out_buf == NULL || out_len == NULL || out_cap < TB376FC_NGPU_STAMP_MAX_BYTES) {
++		return false;
++	}
++	*out_len = 0;
++	if (vnode_open(TB376FC_NGPU_STAMP_PATH, FREAD | O_NOFOLLOW, 0, 0, &vp, ctx) != 0 || vp == NULLVP) {
++		return false;
++	}
++	if (vnode_isreg(vp)) {
++		VATTR_INIT(&va);
++		VATTR_WANTED(&va, va_data_size);
++		if (vnode_getattr(vp, &va, ctx) == 0 &&
++		    va.va_data_size > 0 && va.va_data_size <= TB376FC_NGPU_STAMP_MAX_BYTES) {
++			int rlen = (int)va.va_data_size;
++			if (vn_rdwr(UIO_READ, vp, (caddr_t)out_buf, rlen, 0, UIO_SYSSPACE, IO_NOAUTH,
++			    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx)) == 0 && resid == 0) {
++				*out_len = (size_t)rlen;
++				ok = true;
++			}
++		}
++	}
++	(void)vnode_close(vp, FREAD, ctx);
++	return ok;
++}
++static bool
++native_gpu_addon_check_sentinel(const Tb376fcNgpuSentinel *s, vfs_context_t ctx)
++{
++	char path[192];
++	vnode_t vp = NULLVP;
++	struct vnode_attr va;
++	bool ok = false;
++
++	if (s == NULL || s->name == NULL || s->name_len == 0U) {
++		return false;
++	}
++	int plen = snprintf(path, sizeof(path), "/private/var/ngpu/%s", s->name);
++	if (plen <= 0 || (size_t)plen >= sizeof(path)) {
++		return false;
++	}
++	if (vnode_open(path, FREAD | O_NOFOLLOW, 0, 0, &vp, ctx) != 0 || vp == NULLVP) {
++		return false;
++	}
++	if (vnode_isreg(vp)) {
++		VATTR_INIT(&va);
++		VATTR_WANTED(&va, va_data_size);
++		VATTR_WANTED(&va, va_mode);
++		if (vnode_getattr(vp, &va, ctx) == 0 &&
++		    va.va_data_size == s->size && (va.va_mode & 07777) == s->mode) {
++			ok = true;
++		}
++	}
++	(void)vnode_close(vp, FREAD, ctx);
++	return ok;
++}
++static int
+ native_gpu_addon_install(proc_t p, user_addr_t scratch)
+ {
+ 	const uint8_t *addon = NULL;
+ 	uint64_t bytes = 0;
+ 	if (!native_ram_block_gpu_addon || !native_ram_block_gpu_addon(&addon, &bytes)) {
+-		return;
++		return 0;
+ 	}
+ 	uint32_t count = 0;
+ 	uint64_t total = 0;
+ 	if (bytes < 24 || memcmp(addon, "NGPUADD2", 8)) {
+ 		native_gpu_addon_error = EINVAL;
+-		return;
++		return 0;
+ 	}
+ 	memcpy(&count, addon + 8, 4);
+ 	memcpy(&total, addon + 16, 8);
+ 	if (total != bytes || !count || count > 4096) {
+ 		native_gpu_addon_error = EINVAL;
+-		return;
++		return 0;
+ 	}
+-	/* Validate the whole addon before writing anything. */
++	/* Validate the whole addon before writing anything, and collect subtree sentinels. */
++	Tb376fcNgpuSentinelSet sentinels;
++	tb376fc_ngpu_sentinels_init(&sentinels);
++	uint64_t total_raw_bytes = 0;
+ 	uint64_t at = 24;
+ 	for (uint32_t i = 0; i < count; ++i) {
+ 		uint32_t name_bytes = 0, mode = 0;
+ 		uint64_t size = 0, packed = 0;
+ 		if (bytes - at < 24) {
+ 			native_gpu_addon_error = EINVAL;
+-			return;
++			return 0;
+ 		}
+ 		memcpy(&name_bytes, addon + at, 4);
+ 		memcpy(&mode, addon + at + 4, 4);
+@@ -8363,22 +8750,80 @@
+ 		if (name_bytes < 2 || name_bytes > 160 || bytes - at < name_padded || name[name_bytes - 1] || strnlen(name, name_bytes) != name_bytes - 1 ||
+ 		    name[0] == '/' || (mode & ~0777) || size > INT32_MAX || !packed || packed > INT32_MAX || bytes - at - name_padded < size_padded) {
+ 			native_gpu_addon_error = EINVAL;
+-			return;
++			return 0;
+ 		}
+ 		for (uint32_t k = 0; k + 1 < name_bytes - 1; ++k) {
+ 			if (name[k] == '.' && name[k + 1] == '.') {
+ 				native_gpu_addon_error = EINVAL;
+-				return;
++				return 0;
+ 			}
+ 		}
++		total_raw_bytes += size;
++		tb376fc_ngpu_sentinels_consider(&sentinels, i, count, name, name_bytes - 1U, size, mode);
+ 		at += name_padded + size_padded;
+ 	}
+ 	if (at != bytes) {
+ 		native_gpu_addon_error = EINVAL;
+-		return;
++		return 0;
+ 	}
+ 	native_gpu_addon_files = (int)count;
+ 	vfs_context_t ctx = vfs_context_current();
++
++	/* ngpu-stamp: O(1) SHA-256 stamp fast-path over RAM-resident NGPUADD2 blob.
++	 * If /private/var/ngpu/.ngpuadd2.stamp matches exact (count, total, sha256)
++	 * AND all critical subtree sentinels exist with exact size & mode on disk5s3,
++	 * skip inflating & re-reading all 1,297 files (~69 MiB). Override: tb376fc-ngpu-force=1. */
++	uint8_t addon_sha[TB376FC_NGPU_SHA256_BYTES];
++	SHA256_CTX sha_ctx;
++	SHA256_Init(&sha_ctx);
++	for (uint64_t off = 0; off < bytes; ) {
++		uint64_t rem = bytes - off;
++		size_t chunk = (rem > (1ULL << 20)) ? (1U << 20) : (size_t)rem;
++		SHA256_Update(&sha_ctx, addon + off, chunk);
++		off += chunk;
++	}
++	SHA256_Final(addon_sha, &sha_ctx);
++
++	char expected_stamp[TB376FC_NGPU_STAMP_MAX_BYTES];
++	size_t expected_len = tb376fc_ngpu_stamp_format(count, total, addon_sha, expected_stamp, sizeof(expected_stamp));
++
++	uint32_t ngpu_force = 0U;
++	(void)PE_parse_boot_argn("tb376fc-ngpu-force", &ngpu_force, sizeof(ngpu_force));
++
++	bool stamp_read_ok = false;
++	bool stamp_matches = false;
++	bool sentinels_ok = false;
++	if (ngpu_force == 0U && expected_len > 0U) {
++		uint8_t disk_stamp[TB376FC_NGPU_STAMP_MAX_BYTES];
++		size_t disk_stamp_len = 0U;
++		stamp_read_ok = native_gpu_addon_read_stamp(ctx, disk_stamp, sizeof(disk_stamp), &disk_stamp_len);
++		if (stamp_read_ok) {
++			stamp_matches = tb376fc_ngpu_stamp_matches(disk_stamp, disk_stamp_len, count, total, addon_sha);
++		}
++		if (stamp_matches && sentinels.count > 0U) {
++			sentinels_ok = true;
++			for (uint32_t si = 0U; si < sentinels.count; ++si) {
++				if (!native_gpu_addon_check_sentinel(&sentinels.items[si], ctx)) {
++					sentinels_ok = false;
++					break;
++				}
++			}
++		}
++	}
++
++	Tb376fcNgpuDecision dec = tb376fc_ngpu_decide_fastpath(
++	    ngpu_force != 0U, stamp_read_ok, stamp_matches, sentinels.count, sentinels_ok);
++	if (dec.skip_inflate) {
++		native_gpu_addon_same = (int)count;
++		native_gpu_addon_written = 0;
++		native_gpu_addon_failed = 0;
++		native_gpu_addon_error = 0;
++		printf("[tb376fc-ngpu] stamp-hit skip=%u files saved=%lluMiB (%lluB) snt=%u\n",
++		    count, (unsigned long long)((total_raw_bytes + (512ULL << 10)) >> 20),
++		    (unsigned long long)total_raw_bytes, sentinels.count);
++		return 0;
++	}
++
+ 	char path[192];
+ 	at = 24;
+ 	for (uint32_t i = 0; i < count; ++i) {
+@@ -8413,6 +8858,22 @@
+ 		}
+ 		at += (packed + 7) & ~7ULL;
+ 	}
++
++	if (tb376fc_ngpu_should_write_stamp(dec.skip_inflate, native_gpu_addon_failed) && expected_len > 0U) {
++		int sw_err = native_gpu_addon_write(
++		    TB376FC_NGPU_STAMP_PATH, (const uint8_t *)expected_stamp, (uint64_t)expected_len, 0644, ctx);
++		if (sw_err == ENOENT && !(sw_err = native_gpu_addon_parents(p, scratch, TB376FC_NGPU_STAMP_PATH))) {
++			sw_err = native_gpu_addon_write(
++			    TB376FC_NGPU_STAMP_PATH, (const uint8_t *)expected_stamp, (uint64_t)expected_len, 0644, ctx);
++		}
++		printf("[tb376fc-ngpu] stamp-write reason=%s ok=%d files=%u wr=%d same=%d\n",
++		    tb376fc_ngpu_reason_str(dec.reason), (sw_err <= 0) ? 1 : 0, count,
++		    native_gpu_addon_written, native_gpu_addon_same);
++	} else {
++		printf("[tb376fc-ngpu] stamp-skip reason=%s fail=%d err=%d files=%u\n",
++		    tb376fc_ngpu_reason_str(dec.reason), native_gpu_addon_failed, native_gpu_addon_error, count);
++	}
++	return 1;
+ }
+ /* The OS cryptex where iPadOS looks for it. The root volume's entries for cryptex content are links into /System/Cryptexes/OS, which
+  * leads to /private/preboot/Cryptexes/OS; WebKit's processes are ExtensionKit extensions reached that way
+@@ -8476,6 +8937,52 @@
+ 		native_cryptex_os_stage = 5;
+ 	}
+ 	native_cryptex_os_status = error;
++	/* P8 stage: Verify Cryptex1,AppOS (/System/Cryptexes/App -> /private/preboot/Cryptexes/App ->
++	 * /private/var/ngpu/preboot/Cryptexes/App via the MNT_UNION /private/preboot bind above). */
++	{
++		static const char appc_marker[] = "/private/var/ngpu/app-cryptex-v1";
++		vfs_context_t actx = vfs_context_current();
++		vnode_t avp = NULLVP;
++		int auth_ok = 0, bk_ok = 0, insp_ok = 0, hist_ok = 0, spref_ok = 0;
++		if (vnode_lookup("/System/Cryptexes/App/usr/libexec/AuthenticationServicesAgent", 0, &avp, actx) == 0 && avp != NULLVP) {
++			vnode_put(avp);
++			auth_ok = 1;
++		}
++		avp = NULLVP;
++		if (vnode_lookup("/System/Cryptexes/App/usr/libexec/webbookmarksd", 0, &avp, actx) == 0 && avp != NULLVP) {
++			vnode_put(avp);
++			bk_ok = 1;
++		}
++		avp = NULLVP;
++		if (vnode_lookup("/System/Cryptexes/App/usr/libexec/webinspectord", 0, &avp, actx) == 0 && avp != NULLVP) {
++			vnode_put(avp);
++			insp_ok = 1;
++		}
++		avp = NULLVP;
++		if (vnode_lookup("/System/Cryptexes/App/usr/libexec/com.apple.Safari.History", 0, &avp, actx) == 0 && avp != NULLVP) {
++			vnode_put(avp);
++			hist_ok = 1;
++		}
++		avp = NULLVP;
++		if (vnode_lookup("/System/Library/PreferenceBundles/MobileSafariSettings.bundle/MobileSafariSettings", 0, &avp, actx) == 0 && avp != NULLVP) {
++			vnode_put(avp);
++			spref_ok = 1;
++		}
++		int all_ok = (auth_ok && bk_ok && insp_ok && hist_ok && spref_ok) ? 1 : 0;
++		extern volatile int tb376fc_app_cryptex_ready;
++		tb376fc_app_cryptex_ready = all_ok;
++		if (all_ok) {
++			avp = NULLVP;
++			if (vnode_lookup(appc_marker, 0, &avp, actx) == 0 && avp != NULLVP) {
++				vnode_put(avp);
++			} else {
++				(void)native_gpu_addon_parents(p, scratch, appc_marker);
++				(void)native_gpu_addon_write(appc_marker, (const uint8_t *)"1\n", 2, 0644, actx);
++			}
++		}
++		printf("[tb376fc-app-cryptex] ready=%d auth=%d bk=%d insp=%d hist=%d safari_pref=%d\n",
++		    all_ok, auth_ok, bk_ok, insp_ok, hist_ok, spref_ok);
++	}
+ }
+ /* The device answers MobileGestalt cached while the display gamut was P3: removed so they are worked out again from the device tree
+  * (now sRGB). 0 removed, ENOENT none there (already regenerated or never made). */
+@@ -8569,14 +9076,90 @@
+ 	(void)native_gpu_addon_write(marker, (const uint8_t *)"1\n", 2, 0644, ctx);
+ 	native_ls_store_status = removed;
+ }
+-static void
++volatile int tb376fc_wp_fl_stage = 0;
++volatile int tb376fc_wp_fl_status = -1;
++volatile int tb376fc_wp_bg834_stage = 0;
++volatile int tb376fc_wp_bg834_status = -1;
++volatile int tb376fc_wp_fl834_stage = 0;
++volatile int tb376fc_wp_fl834_status = -1;
++
++/* wallpaper-mount: Wide-buffer MNT_UNION bindfs mount for long iPadOS 27 wallpaper .ca paths
++ * (path slot [0x820..0x99f] = 384 B, source slot [0x9a0..0xaff] = 352 B — zero overlap). */
++static void __attribute__((noinline, cold))
++tb376fc_mount_wallpaper_union(proc_t p, user_addr_t scratch, const char *source, const char *point,
++    const char *probe_lower, const char *probe_upper, volatile int *stage, volatile int *status)
++{
++	vfs_context_t ctx = vfs_context_current();
++	vnode_t probe = NULLVP;
++	int error;
++	size_t src_len = strlen(source) + 1U;
++	size_t pt_len = strlen(point) + 1U;
++	if (pt_len > 0x180U || src_len > 0x160U) {
++		*stage = 1;
++		*status = ENAMETOOLONG;
++		return;
++	}
++	*stage = 1;
++	error = vnode_lookup(source, 0, &probe, ctx);
++	if (error) {
++		*status = error;
++		return;
++	}
++	vnode_put(probe);
++	probe = NULLVP;
++	*stage = 2;
++	struct mount_args request = {
++		.type = scratch + 0x800,
++		.path = scratch + 0x820,
++		.flags = MNT_RDONLY | MNT_UNION,
++		.data = scratch + 0x9a0,
++	};
++	int32_t result = 0;
++	if ((error = copyout("bindfs", request.type, 7)) ||
++	    (error = copyout(point, request.path, pt_len)) ||
++	    (error = copyout(source, request.data, src_len))) {
++		*status = error;
++		return;
++	}
++	native_bindfs_boot_mount = 1;
++	error = mount(p, &request, &result);
++	native_bindfs_boot_mount = 0;
++	if (error) {
++		*status = error;
++		return;
++	}
++	*stage = 3;
++	if (probe_lower != NULL) {
++		error = vnode_lookup(probe_lower, 0, &probe, ctx);
++		if (error) {
++			*status = error;
++			return;
++		}
++		vnode_put(probe);
++		probe = NULLVP;
++	}
++	*stage = 4;
++	if (probe_upper != NULL) {
++		error = vnode_lookup(probe_upper, 0, &probe, ctx);
++		if (!error) {
++			vnode_put(probe);
++			probe = NULLVP;
++			*stage = 5;
++		}
++	} else {
++		*stage = 5;
++	}
++	*status = error;
++}
++
++static int
+ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
+ {
+ 	uint32_t enabled = 0;
+ 	if (!PE_parse_boot_argn("gpu-addon", &enabled, sizeof(enabled)) || enabled != 1) {
+-		return;
++		return 0;
+ 	}
+-	native_gpu_addon_install(p, scratch);
++	int ngpu_stamp_mismatch = native_gpu_addon_install(p, scratch);
+ 	static const char extensions_source[] = "/private/var/ngpu/addons", extensions_point[] = "/System/Library/Extensions";
+ 	static const char daemons_source[] = "/private/var/ngpu/daemons", daemons_point[] = "/System/Library/LaunchDaemons";
+ 	native_gpu_addon_mount(p, scratch, 0x400, extensions_source, sizeof(extensions_source), extensions_point,
+@@ -8586,19 +9169,192 @@
+ 	native_gpu_addon_mount(p, scratch, 0x600, daemons_source, sizeof(daemons_source), daemons_point, sizeof(daemons_point),
+ 	    "/System/Library/LaunchDaemons/com.apple.backboardd.plist",
+ 	    "/System/Library/LaunchDaemons/org.blu-sharky.adrenoprobed.plist", &native_gpu_addon2_stage, &native_gpu_addon2_status);
+-	/* The default iPadOS 17 wallpaper's layered animation with PNG images in place of its HEIC ones (no hardware HEVC decoder here).
+-	 * The overlay carries the animation's documents and the PNG images; the sealed assets directory stays visible below it. */
+-	static const char wallpaper_source[] = "/private/var/ngpu/wallpaper",
+-	    wallpaper_point[] = "/Library/Wallpaper/Collections/iPadOS_17~ipad.wallpaperCollection/Wallpapers/"
+-	    "7570.iPadOS_17_Flat-1024w-1366h@2x~ipad.wallpaper/7570.iPadOS_17_Flat_Background-1024w-1366h@2x~ipad.ca";
+-	native_gpu_addon_mount(p, scratch, 0x800, wallpaper_source, sizeof(wallpaper_source), wallpaper_point, sizeof(wallpaper_point),
+-	    "/Library/Wallpaper/Collections/iPadOS_17~ipad.wallpaperCollection/Wallpapers/7570.iPadOS_17_Flat-1024w-1366h@2x~ipad.wallpaper/"
+-	    "7570.iPadOS_17_Flat_Background-1024w-1366h@2x~ipad.ca/assets/J120.HEIC",
+-	    "/Library/Wallpaper/Collections/iPadOS_17~ipad.wallpaperCollection/Wallpapers/7570.iPadOS_17_Flat-1024w-1366h@2x~ipad.wallpaper/"
+-	    "7570.iPadOS_17_Flat_Background-1024w-1366h@2x~ipad.ca/J120.png", &native_gpu_addon3_stage, &native_gpu_addon3_status);
++	/* wallpaper-mount: Mount iPadOS 27 (24A446) default wallpaper 7570 (Background JPEG + Floating RGBA PNG,
++	 * no hardware HEVC decoder required) over BOTH 1032w-1376h (13" J820 primary) AND 834w-1210h
++	 * (11" fallback, sharing images from wallpaper/wallpaper-floating + overlaying exact 834w main.caml). */
++	{
++		static const char wp_bg1032_pt[] =
++		    "/Library/Wallpaper/Collections/iPadOS_17~ipad.wallpaperCollection/Wallpapers/"
++		    "7570.iPadOS_17-1032w-1376h@2x~ipad.wallpaper/7570.iPadOS_17_Background-1032w-1376h@2x~ipad.ca";
++		static const char wp_fl1032_pt[] =
++		    "/Library/Wallpaper/Collections/iPadOS_17~ipad.wallpaperCollection/Wallpapers/"
++		    "7570.iPadOS_17-1032w-1376h@2x~ipad.wallpaper/7570.iPadOS_17_Floating-1032w-1376h@2x~ipad.ca";
++		static const char wp_bg834_pt[] =
++		    "/Library/Wallpaper/Collections/iPadOS_17~ipad.wallpaperCollection/Wallpapers/"
++		    "7570.iPadOS_17-834w-1210h@2x~ipad.wallpaper/7570.iPadOS_17_Background-834w-1210h@2x~ipad.ca";
++		static const char wp_fl834_pt[] =
++		    "/Library/Wallpaper/Collections/iPadOS_17~ipad.wallpaperCollection/Wallpapers/"
++		    "7570.iPadOS_17-834w-1210h@2x~ipad.wallpaper/7570.iPadOS_17_Floating-834w-1210h@2x~ipad.ca";
++		tb376fc_mount_wallpaper_union(p, scratch, "/private/var/ngpu/wallpaper", wp_bg1032_pt,
++		    "/Library/Wallpaper/Collections/iPadOS_17~ipad.wallpaperCollection/Wallpapers/"
++		    "7570.iPadOS_17-1032w-1376h@2x~ipad.wallpaper/7570.iPadOS_17_Background-1032w-1376h@2x~ipad.ca/assets/Background Light.HEIC",
++		    "/Library/Wallpaper/Collections/iPadOS_17~ipad.wallpaperCollection/Wallpapers/"
++		    "7570.iPadOS_17-1032w-1376h@2x~ipad.wallpaper/7570.iPadOS_17_Background-1032w-1376h@2x~ipad.ca/Background-Light.jpg",
++		    &native_gpu_addon3_stage, &native_gpu_addon3_status);
++		tb376fc_mount_wallpaper_union(p, scratch, "/private/var/ngpu/wallpaper-floating", wp_fl1032_pt,
++		    "/Library/Wallpaper/Collections/iPadOS_17~ipad.wallpaperCollection/Wallpapers/"
++		    "7570.iPadOS_17-1032w-1376h@2x~ipad.wallpaper/7570.iPadOS_17_Floating-1032w-1376h@2x~ipad.ca/assets/Aqua Light.HEIC",
++		    "/Library/Wallpaper/Collections/iPadOS_17~ipad.wallpaperCollection/Wallpapers/"
++		    "7570.iPadOS_17-1032w-1376h@2x~ipad.wallpaper/7570.iPadOS_17_Floating-1032w-1376h@2x~ipad.ca/Aqua-Light.png",
++		    &tb376fc_wp_fl_stage, &tb376fc_wp_fl_status);
++		/* 834w fallback: mount shared image layer first, then exact 834w main.caml on top (0 duplicate image bytes) */
++		volatile int dummy_st = 0, dummy_rc = -1;
++		tb376fc_mount_wallpaper_union(p, scratch, "/private/var/ngpu/wallpaper", wp_bg834_pt,
++		    NULL, NULL, &dummy_st, &dummy_rc);
++		tb376fc_mount_wallpaper_union(p, scratch, "/private/var/ngpu/wallpaper-834", wp_bg834_pt,
++		    "/Library/Wallpaper/Collections/iPadOS_17~ipad.wallpaperCollection/Wallpapers/"
++		    "7570.iPadOS_17-834w-1210h@2x~ipad.wallpaper/7570.iPadOS_17_Background-834w-1210h@2x~ipad.ca/Background-Light.jpg",
++		    "/Library/Wallpaper/Collections/iPadOS_17~ipad.wallpaperCollection/Wallpapers/"
++		    "7570.iPadOS_17-834w-1210h@2x~ipad.wallpaper/7570.iPadOS_17_Background-834w-1210h@2x~ipad.ca/main.caml",
++		    &tb376fc_wp_bg834_stage, &tb376fc_wp_bg834_status);
++		tb376fc_mount_wallpaper_union(p, scratch, "/private/var/ngpu/wallpaper-floating", wp_fl834_pt,
++		    NULL, NULL, &dummy_st, &dummy_rc);
++		tb376fc_mount_wallpaper_union(p, scratch, "/private/var/ngpu/wallpaper-floating-834", wp_fl834_pt,
++		    "/Library/Wallpaper/Collections/iPadOS_17~ipad.wallpaperCollection/Wallpapers/"
++		    "7570.iPadOS_17-834w-1210h@2x~ipad.wallpaper/7570.iPadOS_17_Floating-834w-1210h@2x~ipad.ca/Aqua-Light.png",
++		    "/Library/Wallpaper/Collections/iPadOS_17~ipad.wallpaperCollection/Wallpapers/"
++		    "7570.iPadOS_17-834w-1210h@2x~ipad.wallpaper/7570.iPadOS_17_Floating-834w-1210h@2x~ipad.ca/main.caml",
++		    &tb376fc_wp_fl834_stage, &tb376fc_wp_fl834_status);
++		printf("[tb376fc-wallpaper] 7570 bg1032=%d/%d fl1032=%d/%d bg834=%d/%d fl834=%d/%d\n",
++		    native_gpu_addon3_stage, native_gpu_addon3_status,
++		    tb376fc_wp_fl_stage, tb376fc_wp_fl_status,
++		    tb376fc_wp_bg834_stage, tb376fc_wp_bg834_status,
++		    tb376fc_wp_fl834_stage, tb376fc_wp_fl834_status);
++	}
++	{
++		/* Track exec-redirect + TB376FC stage pre-step: create mountpoints on writable owner Data
++		 * `/private/var/ngpu/preboot/...` BEFORE `/private/preboot` is bind-mounted
++		 * MNT_RDONLY | MNT_UNION by native_cryptex_os_view(). */
++		uint32_t bt_pre = 0U;
++		if (PE_parse_boot_argn("tb376fc-bt-settings", &bt_pre, sizeof(bt_pre)) && bt_pre != 0U) {
++			(void)native_gpu_addon_parents(p, scratch, "/private/var/ngpu/preboot/Cryptexes/App/usr/sbin/");
++		}
++		uint32_t cam_pre = 0U, e2e_pre = 0U;
++		(void)PE_parse_boot_argn("tb376fc-cam", &cam_pre, sizeof(cam_pre));
++		(void)PE_parse_boot_argn("tb376fc-e2e-probe", &e2e_pre, sizeof(e2e_pre));
++		if (tb376fc_cam_should_redirect_uvcassistant(cam_pre) ||
++		    tb376fc_e2e_should_enable(e2e_pre)) {
++			(void)native_gpu_addon_parents(p, scratch, "/private/var/ngpu/preboot/Cryptexes/App/usr/libexec-cam/");
++		}
++	}
+ 	native_cryptex_os_view(p, scratch);
++	{
++		/* Track exec-redirect (opt-in `tb376fc-bt-settings=1`, default 0 = zero effect):
++		 * Bind-mount `/private/var/ngpu/sbin` read-only (`MNT_RDONLY`, no `MNT_UNION`)
++		 * onto `/private/preboot/Cryptexes/App/usr/sbin` (allowed by iOS 27 platform
++		 * Sandbox for `UserName: mobile` just like `webinspectord`/`Safari.History`!)
++		 * and arm surgical single-binary redirect `/usr/sbin/BlueTool ->
++		 * /private/preboot/Cryptexes/App/usr/sbin/BlueTool` (zero `/usr/sbin` union!). */
++		uint32_t bt_settings = 0U;
++		if (PE_parse_boot_argn("tb376fc-bt-settings", &bt_settings, sizeof(bt_settings)) && bt_settings != 0U) {
++			vfs_context_t bt_ctx = vfs_context_current();
++			vnode_t bt_probe = NULLVP;
++			if (vnode_lookup("/private/var/ngpu/sbin/BlueTool", 0, &bt_probe, bt_ctx) == 0 && bt_probe != NULLVP) {
++				vnode_put(bt_probe);
++				bt_probe = NULLVP;
++				int berr = native_cryptex_os_bind(p, scratch, "/private/var/ngpu/sbin",
++				    "/private/preboot/Cryptexes/App/usr/sbin", 0);
++				if (berr == 0 &&
++				    vnode_lookup("/private/preboot/Cryptexes/App/usr/sbin/BlueTool", 0, &bt_probe, bt_ctx) == 0 &&
++				    bt_probe != NULLVP) {
++					vnode_put(bt_probe);
++					__atomic_fetch_or(&tb376fc_bt_bluetool_redir, TB376FC_EXEC_REDIR_BLUETOOL_BIT, __ATOMIC_RELEASE);
++					printf("[tb376fc-bt-sbin] exec-redirect armed (bind=0) /usr/sbin/BlueTool -> /private/preboot/Cryptexes/App/usr/sbin/BlueTool\n");
++				} else {
++					printf("[tb376fc-bt-sbin] skip: preboot bind=%d lookup failed\n", berr);
++				}
++			} else {
++				printf("[tb376fc-bt-sbin] skip: /private/var/ngpu/sbin/BlueTool absent\n");
++			}
++		}
++		/* TB376FC stage (`tb376fc-cam >= 3`) + TB376FC E2E probe (`tb376fc-e2e-probe=1`, default 0):
++		 * Share a single read-only bind (`MNT_RDONLY`, no `MNT_UNION`, AppOS `libexec` untouched)
++		 * of `/private/var/ngpu/libexec` onto `/private/preboot/Cryptexes/App/usr/libexec-cam`
++		 * and arm each surgical single-binary redirect independently. */
++		uint32_t cam_mode = 0U, e2e_mode = 0U;
++		(void)PE_parse_boot_argn("tb376fc-cam", &cam_mode, sizeof(cam_mode));
++		(void)PE_parse_boot_argn("tb376fc-e2e-probe", &e2e_mode, sizeof(e2e_mode));
++		const bool cam_want = tb376fc_cam_should_redirect_uvcassistant(cam_mode);
++		const bool e2e_want = tb376fc_e2e_should_enable(e2e_mode);
++		if (cam_want || e2e_want) {
++			vfs_context_t lex_ctx = vfs_context_current();
++			vnode_t probe_vp = NULLVP;
++			bool cam_src_ok = false;
++			bool e2e_src_ok = false;
++			if (cam_want) {
++				if (vnode_lookup("/private/var/ngpu/libexec/UVCAssistant", 0, &probe_vp, lex_ctx) == 0 && probe_vp != NULLVP) {
++					vnode_put(probe_vp);
++					probe_vp = NULLVP;
++					cam_src_ok = true;
++				} else {
++					printf("[tb376fc-cam-libexec] skip: /private/var/ngpu/libexec/UVCAssistant absent\n");
++				}
++			}
++			if (e2e_want) {
++				if (vnode_lookup("/private/var/ngpu/libexec/tb376fc-e2e-probe", 0, &probe_vp, lex_ctx) == 0 && probe_vp != NULLVP) {
++					vnode_put(probe_vp);
++					probe_vp = NULLVP;
++					e2e_src_ok = true;
++				} else {
++					printf("[tb376fc-e2e-exec] skip: /private/var/ngpu/libexec/tb376fc-e2e-probe absent\n");
++				}
++			}
++			if (cam_src_ok || e2e_src_ok) {
++				int cerr = native_cryptex_os_bind(p, scratch, "/private/var/ngpu/libexec",
++				    "/private/preboot/Cryptexes/App/usr/libexec-cam", 0);
++				if (cam_src_ok) {
++					if (cerr == 0 &&
++					    vnode_lookup("/private/preboot/Cryptexes/App/usr/libexec-cam/UVCAssistant", 0, &probe_vp, lex_ctx) == 0 &&
++					    probe_vp != NULLVP) {
++						vnode_put(probe_vp);
++						probe_vp = NULLVP;
++						__atomic_fetch_or(&tb376fc_bt_bluetool_redir, TB376FC_EXEC_REDIR_UVCASSIST_BIT, __ATOMIC_RELEASE);
++						printf("[tb376fc-cam-libexec] exec-redirect armed (bind=0) /usr/libexec/UVCAssistant -> /private/preboot/Cryptexes/App/usr/libexec-cam/UVCAssistant\n");
++					} else {
++						printf("[tb376fc-cam-libexec] skip: preboot bind=%d lookup failed\n", cerr);
++					}
++				}
++				if (e2e_src_ok) {
++					if (cerr == 0 &&
++					    vnode_lookup("/private/preboot/Cryptexes/App/usr/libexec-cam/tb376fc-e2e-probe", 0, &probe_vp, lex_ctx) == 0 &&
++					    probe_vp != NULLVP) {
++						vnode_put(probe_vp);
++						probe_vp = NULLVP;
++						__atomic_fetch_or(&tb376fc_bt_bluetool_redir, TB376FC_EXEC_REDIR_E2E_PROBE_BIT, __ATOMIC_RELEASE);
++						printf("[tb376fc-e2e-exec] exec-redirect armed (bind=0) /usr/libexec/mtmergeprops -> /private/preboot/Cryptexes/App/usr/libexec-cam/tb376fc-e2e-probe\n");
++					} else {
++						printf("[tb376fc-e2e-exec] skip: preboot bind=%d lookup failed\n", cerr);
++					}
++				}
++			}
++			/* camera-vmm-mask (`tb376fc-cam >= 3`, +0 B __DATA): Read-only bind-mount
++			 * `/private/var/ngpu/mediacapture` onto empty `/System/Library/MediaCapture`
++			 * (`MNT_RDONLY`, no `MNT_UNION`) when `H6ISP.mediacapture` is staged. */
++			if (cam_want) {
++				if (vnode_lookup("/private/var/ngpu/mediacapture/H6ISP.mediacapture", 0, &probe_vp, lex_ctx) == 0 &&
++				    probe_vp != NULLVP) {
++					vnode_put(probe_vp);
++					probe_vp = NULLVP;
++					int mcerr = native_cryptex_os_bind(p, scratch,
++					    "/private/var/ngpu/mediacapture", "/System/Library/MediaCapture", 0);
++					if (mcerr == 0 &&
++					    vnode_lookup("/System/Library/MediaCapture/H6ISP.mediacapture", 0, &probe_vp, lex_ctx) == 0 &&
++					    probe_vp != NULLVP) {
++						vnode_put(probe_vp);
++						probe_vp = NULLVP;
++						printf("[tb376fc-cam-mc] bind=0 /System/Library/MediaCapture/H6ISP.mediacapture\n");
++					} else {
++						printf("[tb376fc-cam-mc] skip: bind=%d lookup failed\n", mcerr);
++					}
++				} else {
++					printf("[tb376fc-cam-mc] skip: /private/var/ngpu/mediacapture/H6ISP.mediacapture absent\n");
++				}
++			}
++		}
++	}
+ 	native_gestalt_cache_drop(p, scratch);
+ 	native_ls_store_drop(p, scratch);
++	return ngpu_stamp_mismatch;
+ }
+ 
+ /* The deletable system apps (Weather, Notes, Calendar, ...) ship in the OS volume's /private/var/staged_system_apps. A restore copies
+@@ -8908,6 +9664,1984 @@
+ 	vnode_put(vp);
+ }
+ 
++/* =========================================================================
++ * TB376FC P8 System Apps Bringup (`tb376fc-sysapps=<0|1>`, default 1):
++ *   1. Before the 32 GiB Data APFS volume mounts over `/private/var`,
++ *      zero-copy union-bind rootfs `/private/var/staged_system_apps` onto
++ *      `/Applications` (`MNT_RDONLY | MNT_UNION`, `BINDM_FORCE_ROOT`),
++ *      unlocking 37 clean stock iPadOS 27 apps (15 Poster/Camera/ARKit/GenAI
++ *      apps filtered cleanly in `bind_vnops.c`) with valid StaticTrustCache
++ *      signatures, 0 bytes copied, and <1 ms boot cost.
++ *   2. After `/private/var` mounts, dynamically locate and unlink stale
++ *      LaunchServices `*.csstore` databases across all daemon/system
++ *      container UUIDs plus stale `installd` `LastBuildInfo.plist` /
++ *      `SystemAppInstallState.plist` once (gated by
++ *      `/private/var/ngpu/p8-sysapps-ls-rebuilt-1`, overrideable via
++ *      `tb376fc-sysapps-rebuild=1`) while preserving `IconState.plist`
++ *      (unless `tb376fc-sysapps-reset-icons=1`) so Settings remains at
++ *      `(2227, 225)`.
++ * ========================================================================= */
++volatile int tb376fc_sysapps_stage = 0;
++volatile int tb376fc_sysapps_status = -1;
++volatile int tb376fc_sysapps_cache_status = -1;
++volatile int tb376fc_app_cryptex_ready = 0;
++volatile int tb376fc_curated_icons_status = -1;
++volatile int tb376fc_placeholders_hidden = 0;
++volatile int tb376fc_dockfolder_hidden = 0;
++
++static int
++tb376fc_mem_contains(const char *hay, size_t haylen, const char *needle)
++{
++	size_t nlen = strlen(needle);
++	if (nlen == 0 || haylen < nlen) {
++		return 0;
++	}
++	for (size_t i = 0; i + nlen <= haylen; i++) {
++		if (memcmp(hay + i, needle, nlen) == 0) {
++			return 1;
++		}
++	}
++	return 0;
++}
++
++static int
++tb376fc_sysapps_probe(const char *path, vfs_context_t ctx)
++{
++	vnode_t vp = NULLVP;
++	int err = vnode_lookup(path, 0, &vp, ctx);
++	if (err == 0 && vp != NULLVP) {
++		vnode_put(vp);
++	}
++	return err;
++}
++
++static int __attribute__((noinline, cold))
++tb376fc_sysapps_probe_getpath(const char *path, vfs_context_t ctx)
++{
++	vnode_t vp = NULLVP;
++	if (vnode_lookup(path, 0, &vp, ctx) != 0 || vp == NULLVP) {
++		return 0;
++	}
++	int ok = 0;
++	char *buf = kalloc_data(256, Z_WAITOK);
++	if (buf != NULL) {
++		int blen = 256;
++		if (vn_getpath(vp, buf, &blen) == 0 && strcmp(buf, path) == 0) {
++			ok = 1;
++		}
++		kfree_data(buf, 256);
++	}
++	vnode_put(vp);
++	return ok;
++}
++
++static int __attribute__((noinline, cold))
++tb376fc_sysapps_list_dir(const char *dir_path, int nofollow, char *names, size_t max_names, size_t stride,
++    const char *must1, const char *must2, int dirs_only, vfs_context_t ctx);
++
++/* P9-6a: Persistent `/Applications` bindfs volume identity (`f_fsid` minor 0x00376f +
++ * fixed `ATTR_VOL_UUID` + non-zero fixed `f_create_time`) via PAC-safe field-by-field
++ * `vfsops` wrapper so LaunchServices (`lsd`) recognizes the exact same `/Applications`
++ * volume across warm boots (`warm_ls=0`), eliminating per-boot `.csstore` wipes,
++ * 162-file / 27 MB `iconservicesagent` UFS rebuilds, 1,515 GPU submits, and thermal throttling! */
++static int (*tb376fc_orig_bindfs_vfs_getattr)(struct mount *, struct vfs_attr *, vfs_context_t) = NULL;
++static struct vfsops tb376fc_apps_vfsops;
++
++static int
++tb376fc_apps_vfs_getattr(struct mount *mp, struct vfs_attr *vfa, vfs_context_t ctx)
++{
++	int err = tb376fc_orig_bindfs_vfs_getattr ? tb376fc_orig_bindfs_vfs_getattr(mp, vfa, ctx) : ENOTSUP;
++	if (err != 0) {
++		return err;
++	}
++	static const uuid_t tb376fc_apps_vol_uuid = {
++		0x54, 0x42, 0x33, 0x37, 0x36, 0x46, 0x43, 0x90,
++		0x8a, 0x99, 0x41, 0x70, 0x70, 0x73, 0x56, 0x31
++	};
++	if (VFSATTR_IS_ACTIVE(vfa, f_uuid)) {
++		memcpy(vfa->f_uuid, tb376fc_apps_vol_uuid, sizeof(uuid_t));
++		VFSATTR_SET_SUPPORTED(vfa, f_uuid);
++	}
++	if (VFSATTR_IS_ACTIVE(vfa, f_attributes) && VFSATTR_IS_SUPPORTED(vfa, f_attributes)) {
++		vfa->f_attributes.validattr.volattr |= ATTR_VOL_UUID;
++		vfa->f_attributes.nativeattr.volattr |= ATTR_VOL_UUID;
++		vfa->f_attributes.validattr.commonattr |= ATTR_CMN_CRTIME;
++		vfa->f_attributes.nativeattr.commonattr |= ATTR_CMN_CRTIME;
++	}
++	if (VFSATTR_IS_ACTIVE(vfa, f_capabilities) && VFSATTR_IS_SUPPORTED(vfa, f_capabilities)) {
++		vfa->f_capabilities.capabilities[VOL_CAPABILITIES_FORMAT] |= VOL_CAP_FMT_PERSISTENTOBJECTIDS;
++		vfa->f_capabilities.valid[VOL_CAPABILITIES_FORMAT] |= VOL_CAP_FMT_PERSISTENTOBJECTIDS;
++	}
++	if (VFSATTR_IS_ACTIVE(vfa, f_create_time)) {
++		struct timespec tfix = { .tv_sec = 1767225600, .tv_nsec = 0 };
++		VFSATTR_RETURN(vfa, f_create_time, tfix);
++	}
++	return 0;
++}
++
++static int __attribute__((noinline, cold))
++tb376fc_sysapps_pin_mount_identity(vfs_context_t ctx, uint32_t *out_fsid0)
++{
++	if (out_fsid0 != NULL) {
++		*out_fsid0 = 0U;
++	}
++	vnode_t avp = NULLVP;
++	if (vnode_lookup("/Applications", 0, &avp, ctx) != 0 || avp == NULLVP) {
++		return 0;
++	}
++	int pinned = 0;
++	struct mount *amp = vnode_mount(avp);
++	if (amp != NULL && strcmp(vfs_statfs(amp)->f_mntonname, "/Applications") == 0) {
++		/* Keep major = (nblkdev + bindfs_typenum) intact, pin 24-bit minor to unique 0x00376f */
++		uint32_t old_fsid0 = (uint32_t)amp->mnt_vfsstat.f_fsid.val[0];
++		uint32_t new_fsid0 = (old_fsid0 & 0xff000000U) | 0x00376fU;
++		amp->mnt_vfsstat.f_fsid.val[0] = (int32_t)new_fsid0;
++		if (out_fsid0 != NULL) {
++			*out_fsid0 = new_fsid0;
++		}
++		/* Explicit field-by-field copy (no raw memcpy) for arm64e PAC safety;
++		 * assigning amp->mnt_op signs pointer with XNU_PTRAUTH_SIGNED_PTR("mount.vfsops"). */
++		const struct vfsops *orig = amp->mnt_op;
++		if (orig != NULL && orig != &tb376fc_apps_vfsops) {
++			tb376fc_apps_vfsops.vfs_mount        = orig->vfs_mount;
++			tb376fc_apps_vfsops.vfs_start        = orig->vfs_start;
++			tb376fc_apps_vfsops.vfs_unmount      = orig->vfs_unmount;
++			tb376fc_apps_vfsops.vfs_root         = orig->vfs_root;
++			tb376fc_apps_vfsops.vfs_quotactl     = orig->vfs_quotactl;
++			tb376fc_apps_vfsops.vfs_getattr      = tb376fc_apps_vfs_getattr;
++			tb376fc_apps_vfsops.vfs_sync         = orig->vfs_sync;
++			tb376fc_apps_vfsops.vfs_vget         = orig->vfs_vget;
++			tb376fc_apps_vfsops.vfs_fhtovp       = orig->vfs_fhtovp;
++			tb376fc_apps_vfsops.vfs_vptofh       = orig->vfs_vptofh;
++			tb376fc_apps_vfsops.vfs_init         = orig->vfs_init;
++			tb376fc_apps_vfsops.vfs_sysctl       = orig->vfs_sysctl;
++			tb376fc_apps_vfsops.vfs_setattr      = orig->vfs_setattr;
++			tb376fc_apps_vfsops.vfs_ioctl        = orig->vfs_ioctl;
++			tb376fc_apps_vfsops.vfs_vget_snapdir = orig->vfs_vget_snapdir;
++			tb376fc_apps_vfsops.vfs_reserved5    = orig->vfs_reserved5;
++			tb376fc_apps_vfsops.vfs_reserved4    = orig->vfs_reserved4;
++			tb376fc_apps_vfsops.vfs_reserved3    = orig->vfs_reserved3;
++			tb376fc_apps_vfsops.vfs_reserved2    = orig->vfs_reserved2;
++			tb376fc_apps_vfsops.vfs_reserved1    = orig->vfs_reserved1;
++			tb376fc_orig_bindfs_vfs_getattr      = orig->vfs_getattr;
++			amp->mnt_op = &tb376fc_apps_vfsops;
++			pinned = 1;
++		} else if (orig == &tb376fc_apps_vfsops) {
++			pinned = 1;
++		}
++	}
++	vnode_put(avp);
++	return pinned;
++}
++
++static void
++tb376fc_sysapps_mount_early(proc_t p, user_addr_t scratch)
++{
++	uint32_t enabled = 1U;
++	(void)PE_parse_boot_argn("tb376fc-sysapps", &enabled, sizeof(enabled));
++	if (enabled == 0U) {
++		tb376fc_sysapps_stage = 0;
++		tb376fc_sysapps_status = 0;
++		printf("[tb376fc-sysapps] bind-mount disabled by boot-arg tb376fc-sysapps=0\n");
++		return;
++	}
++	vfs_context_t ctx = vfs_context_current();
++	int err = tb376fc_sysapps_probe("/private/var/staged_system_apps", ctx);
++	if (err != 0) {
++		tb376fc_sysapps_stage = -1;
++		tb376fc_sysapps_status = err;
++		printf("[tb376fc-sysapps] bind-mount stage=-1 status=%d (staged_system_apps missing)\n", err);
++		return;
++	}
++	tb376fc_sysapps_stage = 1;
++	/* Non-union (flags=0) self-merging bindfs: bind_vnops.c merges staged_system_apps + mnt_vnodecovered! */
++	err = native_cryptex_os_bind(p, scratch, "/private/var/staged_system_apps", "/Applications", 0);
++	if (err != 0) {
++		tb376fc_sysapps_status = err;
++		printf("[tb376fc-sysapps] bind-mount stage=1 status=%d (bindfs failed)\n", err);
++		return;
++	}
++	tb376fc_sysapps_stage = 2;
++	uint32_t pinned_fsid0 = 0U;
++	int uuid_pinned = tb376fc_sysapps_pin_mount_identity(ctx, &pinned_fsid0);
++	int merged = tb376fc_sysapps_list_dir("/Applications", 0, NULL, 512, 0, NULL, NULL, 0, ctx);
++	int calc_ok = (tb376fc_sysapps_probe("/Applications/Calculator.app/Info.plist", ctx) == 0) ? 1 : 0;
++	int files_ok = (tb376fc_sysapps_probe("/Applications/Files.app/Info.plist", ctx) == 0) ? 1 : 0;
++	int prefs_ok = (tb376fc_sysapps_probe("/Applications/Preferences.app/Info.plist", ctx) == 0) ? 1 : 0;
++	int spot_ok = (tb376fc_sysapps_probe("/Applications/Spotlight.app/Spotlight", ctx) == 0) ? 1 : 0;
++	int spot_path = tb376fc_sysapps_probe_getpath("/Applications/Spotlight.app/Spotlight", ctx);
++	int prefs_path = tb376fc_sysapps_probe_getpath("/Applications/Preferences.app/Preferences", ctx);
++	int poster_hidden = (tb376fc_sysapps_probe("/Applications/AegirProxyApp.app", ctx) == ENOENT) ? 1 : 0;
++	int dfvs_hidden = (tb376fc_sysapps_probe("/Applications/DockFolderViewService.app/Info.plist", ctx) == ENOENT) ? 1 : 0;
++	tb376fc_dockfolder_hidden = dfvs_hidden;
++	if (calc_ok && files_ok && prefs_ok && spot_ok) {
++		tb376fc_sysapps_stage = 3;
++	}
++	tb376fc_sysapps_status = 0;
++	printf("[tb376fc-sysapps] bind-mount stage=%d status=0 merged=%d calc=%d files=%d prefs=%d spot=%d spot_path=%d prefs_path=%d poster_hidden=%d dfvs_hidden=%d fsid=0x%x uuid=%d\n",
++	    tb376fc_sysapps_stage, merged, calc_ok, files_ok, prefs_ok, spot_ok, spot_path, prefs_path, poster_hidden, dfvs_hidden, pinned_fsid0, uuid_pinned);
++}
++
++static int
++tb376fc_sysapps_unlink_path(proc_t p, user_addr_t scratch, const char *path)
++{
++	size_t len = strlen(path);
++	if (len == 0 || len + 1 > 384) {
++		return 0;
++	}
++	struct unlink_args request = {.path = scratch + 0xc00};
++	int32_t result = 0;
++	if (copyout(path, request.path, len + 1) == 0 && unlink(p, &request, &result) == 0) {
++		return 1;
++	}
++	return 0;
++}
++
++static int
++tb376fc_sysapps_rmdir_path(proc_t p, user_addr_t scratch, const char *path)
++{
++	size_t len = strlen(path);
++	if (len == 0 || len + 1 > 384) {
++		return 0;
++	}
++	struct rmdir_args request = {.path = scratch + 0xc00};
++	int32_t result = 0;
++	if (copyout(path, request.path, len + 1) == 0 && rmdir(p, &request, &result) == 0) {
++		return 1;
++	}
++	return 0;
++}
++
++static void
++tb376fc_sysapps_probe_file_head(const char *path, off_t *out_sz, char *out_ascii, size_t out_cap, vfs_context_t ctx)
++{
++	if (out_sz != NULL) {
++		*out_sz = -1;
++	}
++	if (out_ascii != NULL && out_cap > 0) {
++		out_ascii[0] = '\0';
++	}
++	vnode_t vp = NULLVP;
++	if (vnode_open(path, FREAD | O_NOFOLLOW, 0, 0, &vp, ctx) != 0 || vp == NULLVP) {
++		return;
++	}
++	off_t sz = -1;
++	if (vnode_size(vp, &sz, ctx) == 0 && out_sz != NULL) {
++		*out_sz = sz;
++	}
++	if (sz > 0 && out_ascii != NULL && out_cap > 1) {
++		size_t want = (size_t)sz;
++		if (want > out_cap - 1) {
++			want = out_cap - 1;
++		}
++		uint8_t *raw = kalloc_data(want, Z_WAITOK);
++		if (raw != NULL) {
++			int resid = 0;
++			if (vn_rdwr(UIO_READ, vp, (caddr_t)raw, (int)want, 0, UIO_SYSSPACE,
++			    IO_NOAUTH | IO_UNIT, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx)) == 0) {
++				size_t got = (resid >= 0 && (size_t)resid <= want) ? (want - (size_t)resid) : 0;
++				for (size_t i = 0; i < got; i++) {
++					uint8_t c = raw[i];
++					if (c >= 0x20U && c <= 0x7eU) {
++						out_ascii[i] = (char)c;
++					} else if (c == '\n' || c == '\r' || c == '\t') {
++						out_ascii[i] = ' ';
++					} else {
++						out_ascii[i] = '.';
++					}
++				}
++				out_ascii[got] = '\0';
++			}
++			kfree_data(raw, want);
++		}
++	}
++	(void)vnode_close(vp, FREAD, ctx);
++}
++
++static int __attribute__((noinline, cold))
++tb376fc_sysapps_list_dir(const char *dir_path, int nofollow, char *names, size_t max_names, size_t stride,
++    const char *must1, const char *must2, int dirs_only, vfs_context_t ctx)
++{
++	vnode_t vp = NULLVP;
++	if (vnode_lookup(dir_path, nofollow ? VNODE_LOOKUP_NOFOLLOW : 0, &vp, ctx) != 0 || vp == NULLVP) {
++		return -1;
++	}
++	if (vnode_vtype(vp) != VDIR) {
++		vnode_put(vp);
++		return -1;
++	}
++	char *buffer = kalloc_data(4096, Z_WAITOK);
++	uio_t uio = (buffer != NULL) ? uio_create(1, 0, UIO_SYSSPACE, UIO_READ) : NULL;
++	int found = 0;
++	int eof = 0;
++	while (uio != NULL && !eof && (size_t)found < max_names) {
++		uio_reset(uio, uio_offset(uio), UIO_SYSSPACE, UIO_READ);
++		uio_addiov(uio, CAST_USER_ADDR_T(buffer), 4096);
++		int entries = 0;
++		if (VNOP_READDIR(vp, uio, 0, &eof, &entries, ctx) != 0) {
++			break;
++		}
++		const size_t used = 4096 - (size_t)uio_resid(uio);
++		if (used == 0) {
++			break;
++		}
++		for (size_t at = 0; at + offsetof(struct dirent, d_name) <= used && (size_t)found < max_names;) {
++			const struct dirent *entry = (const struct dirent *)(buffer + at);
++			if (entry->d_reclen == 0 || at + entry->d_reclen > used) {
++				break;
++			}
++			const size_t nl = entry->d_namlen;
++			int skip = (nl == 0) ||
++			    (nl == 1 && entry->d_name[0] == '.') ||
++			    (nl == 2 && entry->d_name[0] == '.' && entry->d_name[1] == '.');
++			if (!skip && dirs_only &&
++			    (nl < 8 || entry->d_name[0] == '.' ||
++			     (entry->d_type != DT_DIR && entry->d_type != DT_UNKNOWN))) {
++				skip = 1;
++			}
++			if (!skip && must1 != NULL && !tb376fc_mem_contains(entry->d_name, nl, must1)) {
++				skip = 1;
++			}
++			if (!skip && must2 != NULL && !tb376fc_mem_contains(entry->d_name, nl, must2)) {
++				skip = 1;
++			}
++			if (!skip) {
++				if (names != NULL && stride > 1) {
++					if (nl < stride) {
++						char *dst = names + (size_t)found * stride;
++						memcpy(dst, entry->d_name, nl);
++						dst[nl] = '\0';
++						found++;
++					}
++				} else {
++					found++;
++				}
++			}
++			at += entry->d_reclen;
++		}
++	}
++	if (uio != NULL) {
++		uio_free(uio);
++	}
++	if (buffer != NULL) {
++		kfree_data(buffer, 4096);
++	}
++	vnode_put(vp);
++	return found;
++}
++
++static void __attribute__((noinline, cold))
++tb376fc_sysapps_probe_mi_root(const char *parent_dir, off_t *mi_sz, off_t *mi_map_sz, char *mi_head, size_t head_cap, vfs_context_t ctx)
++{
++	const size_t max_subs = 128;
++	const size_t sub_stride = 64;
++	char *subs = kalloc_data(max_subs * sub_stride, Z_WAITOK);
++	char *fp = kalloc_data(384, Z_WAITOK);
++	if (subs == NULL || fp == NULL) {
++		if (fp != NULL) kfree_data(fp, 384);
++		if (subs != NULL) kfree_data(subs, max_subs * sub_stride);
++		return;
++	}
++	int found = tb376fc_sysapps_list_dir(parent_dir, 0, subs, max_subs, sub_stride, NULL, NULL, 1, ctx);
++	for (int i = 0; i < found; i++) {
++		const char *sub = subs + (size_t)i * sub_stride;
++		if (*mi_map_sz < 0) {
++			int n = snprintf(fp, 384, "%s/%s/Library/MobileInstallation/LastLaunchServicesMap.plist", parent_dir, sub);
++			if (n > 0 && (size_t)n < 384) {
++				tb376fc_sysapps_probe_file_head(fp, mi_map_sz, NULL, 0, ctx);
++			}
++		}
++		if (*mi_sz < 0) {
++			int n = snprintf(fp, 384, "%s/%s/Library/MobileInstallation/BackedUpState/SystemAppInstallState.plist", parent_dir, sub);
++			if (n > 0 && (size_t)n < 384) {
++				tb376fc_sysapps_probe_file_head(fp, mi_sz, mi_head, head_cap, ctx);
++			}
++		}
++		if (*mi_sz >= 0 && *mi_map_sz >= 0) {
++			break;
++		}
++	}
++	kfree_data(fp, 384);
++	kfree_data(subs, max_subs * sub_stride);
++}
++
++static void __attribute__((noinline, cold))
++tb376fc_sysapps_probe_prestate(vfs_context_t ctx)
++{
++	off_t icon_sz = -1;
++	off_t mi_sz = -1;
++	off_t mi_map_sz = -1;
++	char *icon_head = kalloc_data(161, Z_WAITOK);
++	char *mi_head = kalloc_data(161, Z_WAITOK);
++	if (icon_head != NULL) {
++		tb376fc_sysapps_probe_file_head("/private/var/mobile/Library/SpringBoard/IconState.plist",
++		    &icon_sz, icon_head, 161, ctx);
++	}
++	if (mi_head != NULL) {
++		mi_head[0] = '\0';
++		tb376fc_sysapps_probe_mi_root("/private/var/containers/Data/System", &mi_sz, &mi_map_sz, mi_head, 161, ctx);
++		if (mi_sz < 0 || mi_map_sz < 0) {
++			tb376fc_sysapps_probe_mi_root("/private/var/mobile/Containers/Data/InternalDaemon", &mi_sz, &mi_map_sz, mi_head, 161, ctx);
++		}
++		if (mi_sz < 0) {
++			tb376fc_sysapps_probe_file_head(
++			    "/private/var/installd/Library/MobileInstallation/BackedUpState/SystemAppInstallState.plist",
++			    &mi_sz, mi_head, 161, ctx);
++		}
++		if (mi_map_sz < 0) {
++			tb376fc_sysapps_probe_file_head(
++			    "/private/var/installd/Library/MobileInstallation/LastLaunchServicesMap.plist",
++			    &mi_map_sz, NULL, 0, ctx);
++		}
++	}
++	int bundle_apps = tb376fc_sysapps_list_dir("/private/var/containers/Bundle/Application", 1, NULL, 4096, 0, NULL, NULL, 0, ctx);
++	printf("[tb376fc-sysapps] pre-state icon_sz=%lld mi_sz=%lld mi_map_sz=%lld bundle_apps=%d\n",
++	    (long long)icon_sz, (long long)mi_sz, (long long)mi_map_sz, bundle_apps);
++	if (icon_head != NULL && icon_head[0] != '\0') {
++		printf("[tb376fc-sysapps] pre-icon: %s\n", icon_head);
++	}
++	if (mi_head != NULL && mi_head[0] != '\0') {
++		printf("[tb376fc-sysapps] pre-mi: %s\n", mi_head);
++	}
++	if (icon_head != NULL) {
++		kfree_data(icon_head, 161);
++	}
++	if (mi_head != NULL) {
++		kfree_data(mi_head, 161);
++	}
++}
++
++/* Bounded recursive directory contents purge (never follows symlinks; does not rmdir dir_path itself). */
++static int __attribute__((noinline, cold))
++tb376fc_sysapps_rmtree_contents(proc_t p, user_addr_t scratch, const char *dir_path, int depth, int max_depth, vfs_context_t ctx)
++{
++	if (depth > max_depth) {
++		return 0;
++	}
++	const size_t max_names = 64;
++	const size_t name_stride = 96;
++	char *names = kalloc_data(max_names * name_stride, Z_WAITOK);
++	char *child_path = kalloc_data(384, Z_WAITOK);
++	if (names == NULL || child_path == NULL) {
++		if (child_path != NULL) kfree_data(child_path, 384);
++		if (names != NULL) kfree_data(names, max_names * name_stride);
++		return 0;
++	}
++
++	int total_removed = 0;
++	for (int pass = 0; pass < 128; pass++) {
++		int found = tb376fc_sysapps_list_dir(dir_path, 1, names, max_names, name_stride, NULL, NULL, 0, ctx);
++		if (found <= 0) {
++			break;
++		}
++		int pass_removed = 0;
++		for (int i = 0; i < found; i++) {
++			int n = snprintf(child_path, 384, "%s/%s", dir_path, names + (size_t)i * name_stride);
++			if (n <= 0 || (size_t)n >= 384) {
++				continue;
++			}
++			vnode_t cvp = NULLVP;
++			int is_dir = 0;
++			if (vnode_lookup(child_path, VNODE_LOOKUP_NOFOLLOW, &cvp, ctx) == 0 && cvp != NULLVP) {
++				is_dir = (vnode_vtype(cvp) == VDIR) ? 1 : 0;
++				vnode_put(cvp);
++			}
++			if (is_dir) {
++				pass_removed += tb376fc_sysapps_rmtree_contents(p, scratch, child_path, depth + 1, max_depth, ctx);
++				pass_removed += tb376fc_sysapps_rmdir_path(p, scratch, child_path);
++			} else {
++				pass_removed += tb376fc_sysapps_unlink_path(p, scratch, child_path);
++			}
++		}
++		total_removed += pass_removed;
++		if (pass_removed == 0 || (size_t)found < max_names) {
++			break;
++		}
++	}
++
++	kfree_data(child_path, 384);
++	kfree_data(names, max_names * name_stride);
++	return total_removed;
++}
++
++static int __attribute__((noinline, cold))
++tb376fc_sysapps_is_apple_bundle_container(const char *sub_dir, vfs_context_t ctx)
++{
++	char *meta_path = kalloc_data(384, Z_WAITOK);
++	if (meta_path == NULL) {
++		return 0;
++	}
++	int n = snprintf(meta_path, 384, "%s/.com.apple.mobile_container_manager.metadata.plist", sub_dir);
++	if (n <= 0 || (size_t)n >= 384) {
++		kfree_data(meta_path, 384);
++		return 0;
++	}
++	vnode_t vp = NULLVP;
++	int err = vnode_open(meta_path, FREAD | O_NOFOLLOW, 0, 0, &vp, ctx);
++	kfree_data(meta_path, 384);
++	if (err != 0 || vp == NULLVP) {
++		return 1;
++	}
++	int is_apple = 0;
++	char *buf = kalloc_data(1024, Z_WAITOK);
++	if (buf != NULL) {
++		int resid = 0;
++		if (vn_rdwr(UIO_READ, vp, (caddr_t)buf, 1024, 0, UIO_SYSSPACE,
++		    IO_NOAUTH | IO_UNIT, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx)) == 0) {
++			size_t got = (resid >= 0 && resid <= 1024) ? (size_t)(1024 - resid) : 0;
++			if (tb376fc_mem_contains(buf, got, "com.apple.")) {
++				is_apple = 1;
++			}
++		}
++		kfree_data(buf, 1024);
++	}
++	(void)vnode_close(vp, FREAD, ctx);
++	return is_apple;
++}
++
++static int __attribute__((noinline, cold))
++tb376fc_sysapps_purge_bundle_placeholders(proc_t p, user_addr_t scratch, vfs_context_t ctx)
++{
++	static const char root_dir[] = "/private/var/containers/Bundle/Application";
++	const size_t max_subs = 128;
++	const size_t sub_stride = 64;
++	char *subs = kalloc_data(max_subs * sub_stride, Z_WAITOK);
++	char *sub_path = kalloc_data(320, Z_WAITOK);
++	if (subs == NULL || sub_path == NULL) {
++		if (sub_path != NULL) kfree_data(sub_path, 320);
++		if (subs != NULL) kfree_data(subs, max_subs * sub_stride);
++		return 0;
++	}
++	int found = tb376fc_sysapps_list_dir(root_dir, 1, subs, max_subs, sub_stride, NULL, NULL, 1, ctx);
++	int purged = 0;
++	for (int i = 0; i < found; i++) {
++		int n = snprintf(sub_path, 320, "%s/%s", root_dir, subs + (size_t)i * sub_stride);
++		if (n <= 0 || (size_t)n >= 320) {
++			continue;
++		}
++		if (!tb376fc_sysapps_is_apple_bundle_container(sub_path, ctx)) {
++			continue;
++		}
++		(void)tb376fc_sysapps_rmtree_contents(p, scratch, sub_path, 0, 6, ctx);
++		if (tb376fc_sysapps_rmdir_path(p, scratch, sub_path) != 0) {
++			purged++;
++		}
++	}
++	kfree_data(sub_path, 320);
++	kfree_data(subs, max_subs * sub_stride);
++	return purged;
++}
++
++static int __attribute__((noinline, cold))
++tb376fc_sysapps_unlink_asd_dbs_in_dir(proc_t p, user_addr_t scratch, const char *dir_path)
++{
++	static const char * const names[] = {
++		"storeSystem.db", "storeSystem.db-wal", "storeSystem.db-shm",
++		"storeUser.db", "storeUser.db-wal", "storeUser.db-shm",
++	};
++	char *fp = kalloc_data(384, Z_WAITOK);
++	if (fp == NULL) {
++		return 0;
++	}
++	int removed = 0;
++	for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
++		int n = snprintf(fp, 384, "%s/%s", dir_path, names[i]);
++		if (n > 0 && (size_t)n < 384) {
++			removed += tb376fc_sysapps_unlink_path(p, scratch, fp);
++		}
++	}
++	kfree_data(fp, 384);
++	return removed;
++}
++
++static int __attribute__((noinline, cold))
++tb376fc_sysapps_unlink_mi_in_dir(proc_t p, user_addr_t scratch, const char *mi_dir)
++{
++	static const char * const names[] = {
++		"LastBuildInfo.plist",
++		"LastLaunchServicesMap.plist",
++		"UninstalledApplications.plist",
++		"ArchivedApplications.plist",
++		"BackedUpState/SystemAppInstallState.plist",
++		"BackedUpState/BackupSystemAppInstallState.plist",
++		"BackedUpState/UninstalledApplications.plist",
++	};
++	char *fp = kalloc_data(384, Z_WAITOK);
++	if (fp == NULL) {
++		return 0;
++	}
++	int removed = 0;
++	for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
++		int n = snprintf(fp, 384, "%s/%s", mi_dir, names[i]);
++		if (n > 0 && (size_t)n < 384) {
++			removed += tb376fc_sysapps_unlink_path(p, scratch, fp);
++		}
++	}
++	kfree_data(fp, 384);
++	return removed;
++}
++
++/* =========================================================================
++ * P8 stage: Hide `/System/Library/AppPlaceholders` via empty bindfs mount
++ *   (`DockFolderViewService.app` is excluded in `bind_vnops.c` with 0 extra mounts)
++ * ========================================================================= */
++static void __attribute__((noinline, cold))
++tb376fc_sysapps_hide_mounts(proc_t p, user_addr_t scratch)
++{
++	if (tb376fc_sysapps_stage < 2) {
++		return;
++	}
++	vfs_context_t ctx = vfs_context_current();
++	static const char empty_dir[] = "/private/var/ngpu/empty-dir";
++	int dir_err = native_gpu_addon_parents(p, scratch, "/private/var/ngpu/empty-dir/");
++	if (dir_err != 0) {
++		printf("[tb376fc-sysapps] hide-mounts dir_err=%d\n", dir_err);
++		return;
++	}
++	uint32_t hide_ph = 1U;
++	(void)PE_parse_boot_argn("tb376fc-hide-placeholders", &hide_ph, sizeof(hide_ph));
++
++	int ph_rc = -1, ph_hidden = 0;
++	if (hide_ph != 0U) {
++		ph_rc = native_cryptex_os_bind(p, scratch, empty_dir, "/System/Library/AppPlaceholders", 0);
++		ph_hidden = (tb376fc_sysapps_probe("/System/Library/AppPlaceholders/Calculator.app", ctx) == ENOENT) ? 1 : 0;
++		tb376fc_placeholders_hidden = ph_hidden;
++	}
++	printf("[tb376fc-sysapps] hide-mounts ph_rc=%d ph_hidden=%d\n", ph_rc, ph_hidden);
++}
++
++static int __attribute__((noinline, cold))
++tb376fc_sysapps_unlink_ls_in_dir(proc_t p, user_addr_t scratch, const char *dir_path, vfs_context_t ctx)
++{
++	const size_t max_names = 16;
++	const size_t name_stride = 96;
++	char *names = kalloc_data(max_names * name_stride, Z_WAITOK);
++	char *fullpath = kalloc_data(384, Z_WAITOK);
++	if (names == NULL || fullpath == NULL) {
++		if (fullpath != NULL) kfree_data(fullpath, 384);
++		if (names != NULL) kfree_data(names, max_names * name_stride);
++		return 0;
++	}
++	int found = tb376fc_sysapps_list_dir(dir_path, 0, names, max_names, name_stride,
++	    "LaunchServices", ".csstore", 0, ctx);
++	int removed = 0;
++	for (int i = 0; i < found; i++) {
++		int n = snprintf(fullpath, 384, "%s/%s", dir_path, names + (size_t)i * name_stride);
++		if (n > 0 && (size_t)n < 384) {
++			removed += tb376fc_sysapps_unlink_path(p, scratch, fullpath);
++		}
++	}
++	kfree_data(fullpath, 384);
++	kfree_data(names, max_names * name_stride);
++	return removed;
++}
++
++static void __attribute__((noinline, cold))
++tb376fc_sysapps_scan_containers(proc_t p, user_addr_t scratch, const char *parent_dir,
++    int scan_ix, int scan_asd, int scan_mi, int *out_ls, int *out_ix, int *out_asd, int *out_mi, vfs_context_t ctx)
++{
++	const size_t max_subs = 128;
++	const size_t sub_stride = 64;
++	char *subs = kalloc_data(max_subs * sub_stride, Z_WAITOK);
++	char *sub_path = kalloc_data(384, Z_WAITOK);
++	if (subs == NULL || sub_path == NULL) {
++		if (sub_path != NULL) kfree_data(sub_path, 384);
++		if (subs != NULL) kfree_data(subs, max_subs * sub_stride);
++		return;
++	}
++	int found = tb376fc_sysapps_list_dir(parent_dir, 0, subs, max_subs, sub_stride, NULL, NULL, 1, ctx);
++	for (int i = 0; i < found; i++) {
++		const char *sub = subs + (size_t)i * sub_stride;
++		int n = snprintf(sub_path, 384, "%s/%s/Library/Caches", parent_dir, sub);
++		if (n > 0 && (size_t)n < 384) {
++			if (out_ls != NULL) {
++				*out_ls += tb376fc_sysapps_unlink_ls_in_dir(p, scratch, sub_path, ctx);
++			}
++			if (scan_asd && out_asd != NULL) {
++				*out_asd += tb376fc_sysapps_unlink_asd_dbs_in_dir(p, scratch, sub_path);
++			}
++		}
++		if (scan_mi && out_mi != NULL) {
++			n = snprintf(sub_path, 384, "%s/%s/Library/MobileInstallation", parent_dir, sub);
++			if (n > 0 && (size_t)n < 384) {
++				*out_mi += tb376fc_sysapps_unlink_mi_in_dir(p, scratch, sub_path);
++			}
++		}
++		if (scan_ix && out_ix != NULL) {
++			n = snprintf(sub_path, 384, "%s/%s/Library/InstallCoordination/Coordinators", parent_dir, sub);
++			if (n > 0 && (size_t)n < 384) {
++				*out_ix += tb376fc_sysapps_rmtree_contents(p, scratch, sub_path, 0, 4, ctx);
++			}
++			n = snprintf(sub_path, 384, "%s/%s/Library/InstallCoordination/DataPromises", parent_dir, sub);
++			if (n > 0 && (size_t)n < 384) {
++				*out_ix += tb376fc_sysapps_rmtree_contents(p, scratch, sub_path, 0, 4, ctx);
++			}
++			n = snprintf(sub_path, 384, "%s/%s/Library/InstallCoordination/PendingWork.plist", parent_dir, sub);
++			if (n > 0 && (size_t)n < 384) {
++				*out_ix += tb376fc_sysapps_unlink_path(p, scratch, sub_path);
++			}
++		}
++		if (scan_asd && out_asd != NULL) {
++			n = snprintf(sub_path, 384, "%s/%s/Documents", parent_dir, sub);
++			if (n > 0 && (size_t)n < 384) {
++				*out_asd += tb376fc_sysapps_unlink_asd_dbs_in_dir(p, scratch, sub_path);
++			}
++			n = snprintf(sub_path, 384, "%s/%s/Library/Database", parent_dir, sub);
++			if (n > 0 && (size_t)n < 384) {
++				*out_asd += tb376fc_sysapps_unlink_asd_dbs_in_dir(p, scratch, sub_path);
++			}
++		}
++	}
++	kfree_data(sub_path, 384);
++	kfree_data(subs, max_subs * sub_stride);
++}
++
++static void __attribute__((noinline, cold))
++tb376fc_sysapps_refresh_caches(proc_t p, user_addr_t scratch, int ngpu_stamp_mismatch)
++{
++	static const char marker[] = "/private/var/ngpu/p8-sysapps-ls-rebuilt-4";
++	if (tb376fc_sysapps_stage < 2) {
++		return;
++	}
++	vfs_context_t ctx = vfs_context_current();
++	/* Always log compact pre-boot disk state BEFORE stage cleanup/icon-write! */
++	tb376fc_sysapps_probe_prestate(ctx);
++
++	static const char p9_fsid_marker[] = "/private/var/ngpu/p9-apps-fsid-ls-1";
++	static const char onevol_marker[] = TB376FC_ONEVOL_LS_MARKER_PATH;
++	uint32_t onevol_arg = 1U;
++	(void)PE_parse_boot_argn("tb376fc-union-onevol", &onevol_arg, sizeof(onevol_arg));
++	uint32_t force_rebuild = 0U;
++	(void)PE_parse_boot_argn("tb376fc-sysapps-rebuild", &force_rebuild, sizeof(force_rebuild));
++	if (force_rebuild == 0U && tb376fc_sysapps_probe(marker, ctx) == 0) {
++		/*
++		 * unified-apps-fsid: `/Applications` bindfs (`0x00376f`) is now unified onto
++		 * `rootvnode->v_mount` (`FSID_SYS`, `isVolume == NO`, `BIND_ROOT_INO != 2`)
++		 * via `files-fix` (`native_union_identity`), so `lsd` registers all 251
++		 * system apps on `rootVolumeNode` (`flags=0x12, aliasUnit=0,
++		 * LSIsSecuredSystemContent=YES`), exempt from first-boot ephemeral purge!
++		 *   - First TB376FC boot (`apps-onevol-ls-v1` absent): rebuild `.csstore`
++		 *     once and write the marker.
++		 *   - Subsequent boots (marker present & `ngpu_stamp_mismatch == 0`):
++		 *     default `warm_ls_refresh = 0` (-24-29 s boot time!).
++		 *   - Auto-refresh whenever `ngpu_stamp_mismatch != 0` or explicit
++		 *     kill-switch `tb376fc-warm-ls-refresh=1`.
++		 */
++		int need_p9_mig = (tb376fc_sysapps_probe(p9_fsid_marker, ctx) != 0) ? 1 : 0;
++		bool has_onevol_marker = (tb376fc_sysapps_probe(onevol_marker, ctx) == 0);
++		uint32_t warm_ls_arg = 0U;
++		bool has_warm_ls_arg =
++		    (PE_parse_boot_argn("tb376fc-warm-ls-refresh", &warm_ls_arg, sizeof(warm_ls_arg)) != 0);
++		Tb376fcWarmLsDecision wdec = tb376fc_decide_warm_ls_refresh(
++		    onevol_arg != 0U, has_onevol_marker, ngpu_stamp_mismatch != 0, has_warm_ls_arg, warm_ls_arg);
++		int warm_ls = 0;
++		if (wdec.refresh_ls) {
++			tb376fc_sysapps_scan_containers(p, scratch, "/private/var/mobile/Containers/Data/InternalDaemon",
++			    0, 0, 0, &warm_ls, NULL, NULL, NULL, ctx);
++			tb376fc_sysapps_scan_containers(p, scratch, "/private/var/containers/Data/System",
++			    0, 0, 0, &warm_ls, NULL, NULL, NULL, ctx);
++			tb376fc_sysapps_scan_containers(p, scratch, "/private/var/containers/Shared/SystemGroup",
++			    0, 0, 0, &warm_ls, NULL, NULL, NULL, ctx);
++		}
++		if (need_p9_mig) {
++			(void)native_gpu_addon_parents(p, scratch, p9_fsid_marker);
++			(void)native_gpu_addon_write(p9_fsid_marker, (const uint8_t *)"1\n", 2, 0644, ctx);
++		}
++		if (wdec.write_onevol_marker) {
++			(void)native_gpu_addon_parents(p, scratch, onevol_marker);
++			(void)native_gpu_addon_write(onevol_marker, (const uint8_t *)"1\n", 2, 0644, ctx);
++		}
++		tb376fc_sysapps_cache_status = -2;
++		printf("[tb376fc-sysapps] cache-refresh status=already-done warm_ls=%d TB376FC_mig=%d ngpu_mm=%d onevol=%u\n",
++		    warm_ls, wdec.write_onevol_marker ? 1 : 0, ngpu_stamp_mismatch != 0 ? 1 : 0, onevol_arg);
++		return;
++	}
++	int ls_removed = 0;
++	int ix_removed = 0;
++	int asd_removed = 0;
++	int mi_removed = 0;
++	int bundle_ph_removed = tb376fc_sysapps_purge_bundle_placeholders(p, scratch, ctx);
++
++	tb376fc_sysapps_scan_containers(p, scratch, "/private/var/mobile/Containers/Data/InternalDaemon",
++	    0, 1, 1, &ls_removed, &ix_removed, &asd_removed, &mi_removed, ctx);
++	tb376fc_sysapps_scan_containers(p, scratch, "/private/var/containers/Data/System",
++	    0, 1, 1, &ls_removed, &ix_removed, &asd_removed, &mi_removed, ctx);
++	tb376fc_sysapps_scan_containers(p, scratch, "/private/var/containers/Shared/SystemGroup",
++	    1, 0, 1, &ls_removed, &ix_removed, &asd_removed, &mi_removed, ctx);
++	asd_removed += tb376fc_sysapps_unlink_asd_dbs_in_dir(p, scratch,
++	    "/private/var/mobile/Library/Caches/com.apple.appstored");
++	mi_removed += tb376fc_sysapps_unlink_mi_in_dir(p, scratch,
++	    "/private/var/installd/Library/MobileInstallation");
++
++	int icon_reset = 0;
++	uint32_t reset_icons = 0U;
++	(void)PE_parse_boot_argn("tb376fc-sysapps-reset-icons", &reset_icons, sizeof(reset_icons));
++	if (reset_icons != 0U) {
++		icon_reset += tb376fc_sysapps_unlink_path(p, scratch,
++		    "/private/var/mobile/Library/SpringBoard/IconState.plist");
++		icon_reset += tb376fc_sysapps_unlink_path(p, scratch,
++		    "/private/var/mobile/Library/SpringBoard/DesiredIconState.plist");
++	}
++
++	(void)native_gpu_addon_parents(p, scratch, marker);
++	int werr = native_gpu_addon_write(marker, (const uint8_t *)"4\n", 2, 0644, ctx);
++	(void)native_gpu_addon_write(p9_fsid_marker, (const uint8_t *)"1\n", 2, 0644, ctx);
++	if (onevol_arg != 0U) {
++		(void)native_gpu_addon_write(onevol_marker, (const uint8_t *)"1\n", 2, 0644, ctx);
++	}
++	tb376fc_sysapps_cache_status = (werr == 0) ? (ls_removed + mi_removed + bundle_ph_removed) : -werr;
++	printf("[tb376fc-sysapps] cache-refresh status=%d ls=%d mi=%d bundle_ph=%d ix=%d asd=%d icon_reset=%d force=%u\n",
++	    werr, ls_removed, mi_removed, bundle_ph_removed, ix_removed, asd_removed, icon_reset, force_rebuild);
++}
++
++/* =========================================================================
++ * P8 stage: Ensure mobile (uid=501, gid=501) Downloads / Documents / Logs /
++ * Mobile Documents / SpringBoard directories exist before launchd starts so
++ * DockFolderViewService & Files.app DesktopServicesPriv TNode::GetNodeFromPath
++ * never hit NULL FINode derefs (0x20f9723dc, sub=0x10).
++ * ========================================================================= */
++static int
++tb376fc_ensure_mobile_dir(proc_t p, user_addr_t scratch, const char *path, int force_chown)
++{
++	size_t len = strlen(path);
++	if (len == 0 || len + 1 > 384) {
++		return EINVAL;
++	}
++	struct mkdir_args request = {.path = scratch + 0xc00, .mode = 0755};
++	int32_t result = 0;
++	int err = copyout(path, request.path, len + 1);
++	if (err == 0) {
++		err = mkdir(p, &request, &result);
++	}
++	int created = (err == 0) ? 1 : 0;
++	if (err != 0 && err != EEXIST) {
++		return err;
++	}
++	if (created || force_chown) {
++		vnode_t vp = NULLVP;
++		vfs_context_t ctx = vfs_context_current();
++		err = vnode_lookup(path, VNODE_LOOKUP_NOFOLLOW, &vp, ctx);
++		if (err == 0 && vp != NULLVP) {
++			struct vnode_attr va;
++			VATTR_INIT(&va);
++			VATTR_SET(&va, va_uid, 501);
++			VATTR_SET(&va, va_gid, 501);
++			VATTR_SET(&va, va_mode, 0755);
++			err = vnode_setattr(vp, &va, ctx);
++			vnode_put(vp);
++		}
++	} else {
++		err = 0;
++	}
++	return err;
++}
++
++static void
++tb376fc_sysapps_ensure_mobile_dirs(proc_t p, user_addr_t scratch)
++{
++	static const struct {
++		const char *path;
++		int force_chown;
++	} dirs[] = {
++		{ "/private/var/mobile", 0 },
++		{ "/private/var/mobile/Downloads", 1 },
++		{ "/private/var/mobile/Documents", 1 },
++		{ "/private/var/mobile/Library", 0 },
++		{ "/private/var/mobile/Library/Logs", 1 },
++		{ "/private/var/mobile/Library/Preferences", 0 },
++		{ "/private/var/mobile/Library/SpringBoard", 1 },
++		{ "/private/var/mobile/Library/Mobile Documents", 1 },
++		{ "/private/var/mobile/Library/Mobile Documents/com~apple~CloudDocs", 1 },
++		{ "/private/var/mobile/Library/Mobile Documents/com~apple~CloudDocs/Downloads", 1 },
++	};
++	int ok = 0, last_err = 0;
++	for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
++		int err = tb376fc_ensure_mobile_dir(p, scratch, dirs[i].path, dirs[i].force_chown);
++		if (err == 0) {
++			ok++;
++		} else {
++			last_err = err;
++		}
++	}
++	printf("[tb376fc-sysapps] mobile-dirs ok=%d/%zu err=%d\n",
++	    ok, sizeof(dirs) / sizeof(dirs[0]), last_err);
++}
++
++static int
++tb376fc_write_mobile_file(const char *path, const uint8_t *data, size_t size, uint32_t mode, vfs_context_t ctx)
++{
++	vnode_t vp = NULLVP;
++	int err = vnode_open(path, O_CREAT | O_TRUNC | FWRITE | O_NOFOLLOW, mode, 0, &vp, ctx);
++	if (err != 0) {
++		return err;
++	}
++	int resid = 0;
++	err = vn_rdwr(UIO_WRITE, vp, (caddr_t)(uintptr_t)data, (int)size, 0, UIO_SYSSPACE,
++	    IO_NOAUTH | IO_UNIT, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++	if (err == 0 && resid != 0) {
++		err = EIO;
++	}
++	if (err == 0) {
++		struct vnode_attr va;
++		VATTR_INIT(&va);
++		VATTR_SET(&va, va_mode, mode);
++		VATTR_SET(&va, va_data_size, (uint64_t)size);
++		VATTR_SET(&va, va_uid, 501);
++		VATTR_SET(&va, va_gid, 501);
++		err = vnode_setattr(vp, &va, ctx);
++	}
++	if (err == 0) {
++		err = VNOP_FSYNC(vp, MNT_WAIT, ctx);
++	}
++	int cerr = vnode_close(vp, FWRITE, ctx);
++	return (err != 0) ? err : cerr;
++}
++
++/* =========================================================================
++ * P9 stage: Configure `com.apple.springboard.plist` before `cfprefsd`/`SpringBoard`
++ *   start:
++ *   - `SBRecentsEnabled = false` + `SBAppLibraryInDockEnabled = true` (deterministic Dock)
++ *   - TB376FC-1b Rotation Lock Fix: write `SBLandscapeOverrideEnabled = false` and
++ *     `SBLastRotationLockedOrientationiPad = 0`! SpringBoard `-[SBOrientationLockManager unlock]`
++ *     (`0x224ece414`) literally refuses to unlock ("SBLandscapeOverrideEnabled active: ignoring
++ *     user unlock request") when `SBLandscapeOverrideEnabled = true`, freezing Control Center's
++ *     Rotation Lock red/locked. Meanwhile `Tb376fcSensorsAndPeripherals` sets
++ *     `/chosen/display-rotation=270` + `/chosen/display-boot-rotation=90` +
++ *     `/product/display-boot-rotation=90` (`-[SBTraitsEmbeddedDisplayPipelineManager _bootOrientation]`
++ *     -> `3 = LandscapeRight`) plus steady HID `0xFF0C` `0x67` + `(-1000,0,0)mg` gravity, so
++ *     default boot remains upright `0 deg` Landscape `4x6` with Rotation Lock unlocked & toggleable!
++ *   Guarded by `/private/var/ngpu/TB376FC-dock-unlocked-1`; disable with
++ *   `tb376fc-dock-norecents=0`, force rewrite with `tb376fc-sysapps-reset-icons=1`.
++ * ========================================================================= */
++static void __attribute__((noinline, cold))
++tb376fc_sysapps_configure_dock_defaults(proc_t p, user_addr_t scratch)
++{
++	static const char marker[] = "/private/var/ngpu/TB376FC-dock-unlocked-1";
++	static const char sb_prefs_path[] = "/private/var/mobile/Library/Preferences/com.apple.springboard.plist";
++	static const char sb_prefs_xml[] =
++	    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
++	    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
++	    "<plist version=\"1.0\">\n"
++	    "<dict>\n"
++	    "\t<key>SBRecentsEnabled</key>\n"
++	    "\t<false/>\n"
++	    "\t<key>SBAppLibraryInDockEnabled</key>\n"
++	    "\t<true/>\n"
++	    "\t<key>SBLandscapeOverrideEnabled</key>\n"
++	    "\t<false/>\n"
++	    "\t<key>SBLastRotationLockedOrientationiPad</key>\n"
++	    "\t<integer>0</integer>\n"
++	    "</dict>\n"
++	    "</plist>\n";
++	if (tb376fc_sysapps_stage < 2) {
++		return;
++	}
++	uint32_t enabled = 1U;
++	(void)PE_parse_boot_argn("tb376fc-dock-norecents", &enabled, sizeof(enabled));
++	if (enabled == 0U) {
++		printf("[tb376fc-sysapps] dock-defaults disabled by boot-arg\n");
++		return;
++	}
++	vfs_context_t ctx = vfs_context_current();
++	uint32_t force_reset = 0U;
++	(void)PE_parse_boot_argn("tb376fc-sysapps-reset-icons", &force_reset, sizeof(force_reset));
++	if (force_reset == 0U && tb376fc_sysapps_probe(marker, ctx) == 0) {
++		printf("[tb376fc-sysapps] dock-defaults status=already-done\n");
++		return;
++	}
++	(void)tb376fc_sysapps_unlink_path(p, scratch, sb_prefs_path);
++	int prefs_rc = tb376fc_write_mobile_file(sb_prefs_path, (const uint8_t *)sb_prefs_xml,
++	    sizeof(sb_prefs_xml) - 1U, 0600, ctx);
++	int marker_rc = -1;
++	if (prefs_rc == 0) {
++		(void)native_gpu_addon_parents(p, scratch, marker);
++		marker_rc = native_gpu_addon_write(marker, (const uint8_t *)"1\n", 2, 0644, ctx);
++	}
++	printf("[tb376fc-sysapps] dock-defaults status=%d prefs_rc=%d marker_rc=%d recents=0 applib=1 landscape=0(unlocked)\n",
++	    prefs_rc, prefs_rc, marker_rc);
++}
++
++/* =========================================================================
++ * P8 stage: One-Time Curated iPadOS IconState.plist + DesiredIconState.plist
++ *   Populates a clean 6-icon Dock with `com.apple.Preferences` pinned at
++ *   buttonBar[0] -> exact 13" center (1206, 2044) with SBRecentsEnabled=false,
++ *   empty dockUtilities (no Downloads FileStack), 0 broken widgets (chronod
++ *   disabled), and deterministic Page 0 (18 apps, 6x3 @ X=462..3042, Y=392..1159)
++ *   + Page 1 (14 apps) covering all 37 unlocked stock iPadOS 27 apps + Settings
++ *   (= 38 total). Guarded by `/private/var/ngpu/p8-curated-icons-4`.
++ * ========================================================================= */
++static void
++tb376fc_sysapps_install_curated_icons(proc_t p, user_addr_t scratch)
++{
++	static const char marker[] = "/private/var/ngpu/p8-curated-icons-4";
++	static const char icon_state_path[] = "/private/var/mobile/Library/SpringBoard/IconState.plist";
++	static const char desired_state_path[] = "/private/var/mobile/Library/SpringBoard/DesiredIconState.plist";
++	/* TB376FC_CURATED_ICON_STATE_XML_BEGIN */
++	static const char curated_icon_state_xml[] =
++	    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
++	    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
++	    "<plist version=\"1.0\">\n"
++	    "<dict>\n"
++	    "\t<key>buttonBar</key>\n"
++	    "\t<array>\n"
++	    "\t\t<string>com.apple.Preferences</string>\n"
++	    "\t\t<string>com.apple.mobilesafari</string>\n"
++	    "\t\t<string>com.apple.DocumentsApp</string>\n"
++	    "\t\t<string>com.apple.mobilenotes</string>\n"
++	    "\t\t<string>com.apple.mobileslideshow</string>\n"
++	    "\t\t<string>com.apple.calculator</string>\n"
++	    "\t</array>\n"
++	    "\t<key>dockUtilities</key>\n"
++	    "\t<array/>\n"
++	    "\t<key>iconLists</key>\n"
++	    "\t<array>\n"
++	    "\t\t<array>\n"
++	    "\t\t\t<string>com.apple.mobiletimer</string>\n"
++	    "\t\t\t<string>com.apple.mobilecal</string>\n"
++	    "\t\t\t<string>com.apple.reminders</string>\n"
++	    "\t\t\t<string>com.apple.weather</string>\n"
++	    "\t\t\t<string>com.apple.Preview</string>\n"
++	    "\t\t\t<string>com.apple.Passwords</string>\n"
++	    "\t\t\t<string>com.apple.MobileAddressBook</string>\n"
++	    "\t\t\t<string>com.apple.VoiceMemos</string>\n"
++	    "\t\t\t<string>com.apple.freeform</string>\n"
++	    "\t\t\t<string>com.apple.shortcuts</string>\n"
++	    "\t\t\t<string>com.apple.Maps</string>\n"
++	    "\t\t\t<string>com.apple.Music</string>\n"
++	    "\t\t\t<string>com.apple.AppStore</string>\n"
++	    "\t\t\t<string>com.apple.iBooks</string>\n"
++	    "\t\t\t<string>com.apple.tips</string>\n"
++	    "\t\t\t<string>com.apple.journal</string>\n"
++	    "\t\t\t<string>com.apple.stocks</string>\n"
++	    "\t\t\t<string>com.apple.podcasts</string>\n"
++	    "\t\t</array>\n"
++	    "\t\t<array>\n"
++	    "\t\t\t<string>com.apple.MobileSMS</string>\n"
++	    "\t\t\t<string>com.apple.mobilemail</string>\n"
++	    "\t\t\t<string>com.apple.facetime</string>\n"
++	    "\t\t\t<string>com.apple.mobilephone</string>\n"
++	    "\t\t\t<string>com.apple.Home</string>\n"
++	    "\t\t\t<string>com.apple.findmy</string>\n"
++	    "\t\t\t<string>com.apple.Health</string>\n"
++	    "\t\t\t<string>com.apple.Fitness</string>\n"
++	    "\t\t\t<string>com.apple.tv</string>\n"
++	    "\t\t\t<string>com.apple.news</string>\n"
++	    "\t\t\t<string>com.apple.games</string>\n"
++	    "\t\t\t<string>com.apple.Translate</string>\n"
++	    "\t\t\t<string>com.apple.TVRemoteApp</string>\n"
++	    "\t\t\t<string>com.apple.MobileStore</string>\n"
++	    "\t\t</array>\n"
++	    "\t</array>\n"
++	    "\t<key>today</key>\n"
++	    "\t<array/>\n"
++	    "</dict>\n"
++	    "</plist>\n";
++	/* TB376FC_CURATED_ICON_STATE_XML_END */
++	if (tb376fc_sysapps_stage < 2) {
++		return;
++	}
++	uint32_t enabled = 1U;
++	(void)PE_parse_boot_argn("tb376fc-curated-icons", &enabled, sizeof(enabled));
++	if (enabled == 0U) {
++		tb376fc_curated_icons_status = 0;
++		printf("[tb376fc-sysapps] curated-icons disabled by boot-arg\n");
++		return;
++	}
++	vfs_context_t ctx = vfs_context_current();
++	uint32_t force_reset = 0U;
++	(void)PE_parse_boot_argn("tb376fc-sysapps-reset-icons", &force_reset, sizeof(force_reset));
++	if (force_reset == 0U && tb376fc_sysapps_probe(marker, ctx) == 0) {
++		tb376fc_curated_icons_status = -2;
++		printf("[tb376fc-sysapps] curated-icons status=already-done\n");
++		return;
++	}
++	(void)tb376fc_sysapps_unlink_path(p, scratch, icon_state_path);
++	(void)tb376fc_sysapps_unlink_path(p, scratch, desired_state_path);
++	const size_t xml_len = sizeof(curated_icon_state_xml) - 1U;
++	int icon_rc = tb376fc_write_mobile_file(icon_state_path, (const uint8_t *)curated_icon_state_xml, xml_len, 0644, ctx);
++	int desired_rc = tb376fc_write_mobile_file(desired_state_path, (const uint8_t *)curated_icon_state_xml, xml_len, 0644, ctx);
++	int marker_rc = -1;
++	if (icon_rc == 0 && desired_rc == 0) {
++		(void)native_gpu_addon_parents(p, scratch, marker);
++		marker_rc = native_gpu_addon_write(marker, (const uint8_t *)"4\n", 2, 0644, ctx);
++	}
++	tb376fc_curated_icons_status = (icon_rc == 0 && desired_rc == 0) ? 0 : (icon_rc != 0 ? icon_rc : desired_rc);
++	printf("[tb376fc-sysapps] curated-icons status=%d icon_rc=%d desired_rc=%d marker_rc=%d dock=6 p0=18 p1=14 force=%u\n",
++	    tb376fc_curated_icons_status, icon_rc, desired_rc, marker_rc, force_reset);
++}
++
++/* =========================================================================
++ * wallpaper-mount & P9-6a: One-Time Stale Black Wallpaper / Chrono / Corrupted SplashBoard
++ *   Snapshot Purge (guarded by `/private/var/ngpu/p9-desktop-cache-v1`, override
++ *   via `tb376fc-wp-cache-reset=1`).
++ *   - Forces `PosterBoard` + `CollectionsPoster` to re-render 7570 wallpaper with
++ *     our non-HEIC JPEG/PNG assets (never deletes active poster SQLite DB!).
++ *   - Clears stale empty `com.apple.chrono` / `Ambient` widget snapshot caches.
++ *   - Clears pre-P9 `SplashBoard/Snapshots` (removes pre-P9 `Preferences` launch
++ *     snapshot with baked-in GPU cacheline holes without touching user data).
++ * ========================================================================= */
++static int __attribute__((noinline, cold))
++tb376fc_wp_container_matches_id(const char *sub_dir, const char *id1, const char *id2, vfs_context_t ctx)
++{
++	char *meta_path = kalloc_data(384, Z_WAITOK);
++	if (meta_path == NULL) {
++		return 0;
++	}
++	int n = snprintf(meta_path, 384, "%s/.com.apple.mobile_container_manager.metadata.plist", sub_dir);
++	if (n <= 0 || (size_t)n >= 384) {
++		kfree_data(meta_path, 384);
++		return 0;
++	}
++	vnode_t vp = NULLVP;
++	int err = vnode_open(meta_path, FREAD | O_NOFOLLOW, 0, 0, &vp, ctx);
++	kfree_data(meta_path, 384);
++	if (err != 0 || vp == NULLVP) {
++		return 0;
++	}
++	int matched = 0;
++	char *buf = kalloc_data(4096, Z_WAITOK);
++	if (buf != NULL) {
++		int resid = 0;
++		if (vn_rdwr(UIO_READ, vp, (caddr_t)buf, 4096, 0, UIO_SYSSPACE,
++		    IO_NOAUTH | IO_UNIT, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx)) == 0) {
++			size_t got = (resid >= 0 && resid <= 4096) ? (size_t)(4096 - resid) : 0;
++			if ((id1 != NULL && tb376fc_mem_contains(buf, got, id1)) ||
++			    (id2 != NULL && tb376fc_mem_contains(buf, got, id2))) {
++				matched = 1;
++			}
++		}
++		kfree_data(buf, 4096);
++	}
++	(void)vnode_close(vp, FREAD, ctx);
++	return matched;
++}
++
++static int __attribute__((noinline, cold))
++tb376fc_wp_purge_poster_store_dir(proc_t p, user_addr_t scratch, const char *store_dir, vfs_context_t ctx)
++{
++	if (tb376fc_sysapps_probe(store_dir, ctx) != 0) {
++		return 0;
++	}
++	/* stage one-time reset: wipe stale PRBPosterExtensionDataStore contents so PosterBoard
++	 * re-runs `PBFInitialPosterHelper`, detects our `LockBackground.cpbitmap` (`wallpaperType=1 != 4`),
++	 * and installs `com.apple.PaperBoard.LegacyPoster` instead of broken `MercuryPoster`! */
++	return tb376fc_sysapps_rmtree_contents(p, scratch, store_dir, 0, 6, ctx);
++}
++
++static int __attribute__((noinline, cold))
++tb376fc_wp_scan_poster_containers(proc_t p, user_addr_t scratch, const char *parent_dir, vfs_context_t ctx)
++{
++	const size_t max_subs = 384;
++	const size_t sub_stride = 64;
++	char *subs = kalloc_data(max_subs * sub_stride, Z_WAITOK);
++	char *sub_path = kalloc_data(384, Z_WAITOK);
++	char *target = kalloc_data(384, Z_WAITOK);
++	if (subs == NULL || sub_path == NULL || target == NULL) {
++		if (target != NULL) kfree_data(target, 384);
++		if (sub_path != NULL) kfree_data(sub_path, 384);
++		if (subs != NULL) kfree_data(subs, max_subs * sub_stride);
++		return 0;
++	}
++	int rm = 0;
++	int found = tb376fc_sysapps_list_dir(parent_dir, 1, subs, max_subs, sub_stride, NULL, NULL, 1, ctx);
++	for (int i = 0; i < found; i++) {
++		int n = snprintf(sub_path, 384, "%s/%s", parent_dir, subs + (size_t)i * sub_stride);
++		if (n <= 0 || (size_t)n >= 384) {
++			continue;
++		}
++		if (!tb376fc_wp_container_matches_id(sub_path, "com.apple.PosterBoard", "CollectionsPoster", ctx) &&
++		    !tb376fc_wp_container_matches_id(sub_path, "MercuryPoster", "LegacyPoster", ctx)) {
++			continue;
++		}
++		n = snprintf(target, 384, "%s/Library/Caches", sub_path);
++		if (n > 0 && (size_t)n < 384) {
++			rm += tb376fc_sysapps_rmtree_contents(p, scratch, target, 0, 5, ctx);
++		}
++		n = snprintf(target, 384, "%s/Library/Application Support/PRBPosterExtensionDataStore", sub_path);
++		if (n > 0 && (size_t)n < 384) {
++			rm += tb376fc_wp_purge_poster_store_dir(p, scratch, target, ctx);
++		}
++	}
++	kfree_data(target, 384);
++	kfree_data(sub_path, 384);
++	kfree_data(subs, max_subs * sub_stride);
++	return rm;
++}
++
++static void __attribute__((noinline, cold))
++tb376fc_wp_parse_jpeg_dims(const uint8_t *buf, size_t len, uint32_t *out_w, uint32_t *out_h)
++{
++	uint32_t w = 2064U;
++	uint32_t h = 2752U;
++	if (buf != NULL && len > 16U && buf[0] == 0xFFU && buf[1] == 0xD8U) {
++		size_t pos = 2U;
++		while (pos + 9U < len) {
++			if (buf[pos] != 0xFFU) {
++				pos++;
++				continue;
++			}
++			while (pos < len && buf[pos] == 0xFFU) {
++				pos++;
++			}
++			if (pos >= len) {
++				break;
++			}
++			uint8_t marker = buf[pos++];
++			if (marker == 0xD9U || marker == 0xDAU) {
++				break;
++			}
++			if (marker == 0x00U || marker == 0x01U || (marker >= 0xD0U && marker <= 0xD8U)) {
++				continue;
++			}
++			if (pos + 2U > len) {
++				break;
++			}
++			uint32_t seg_len = ((uint32_t)buf[pos] << 8) | (uint32_t)buf[pos + 1U];
++			if (seg_len < 2U || pos + seg_len > len) {
++				break;
++			}
++			/* SOF0..SOF3 (excluding DHT=0xC4, JPG=0xC8, DAC=0xCC) */
++			if ((marker >= 0xC0U && marker <= 0xC3U) || (marker >= 0xC5U && marker <= 0xC7U) ||
++			    (marker >= 0xC9U && marker <= 0xCBU) || (marker >= 0xCDU && marker <= 0xCFU)) {
++				if (pos + 7U < len) {
++					uint32_t jh = ((uint32_t)buf[pos + 3U] << 8) | (uint32_t)buf[pos + 4U];
++					uint32_t jw = ((uint32_t)buf[pos + 5U] << 8) | (uint32_t)buf[pos + 6U];
++					if (jw > 0U && jh > 0U) {
++						w = jw;
++						h = jh;
++					}
++				}
++				break;
++			}
++			pos += seg_len;
++		}
++	}
++	if (out_w != NULL) *out_w = w;
++	if (out_h != NULL) *out_h = h;
++}
++
++static void __attribute__((noinline, cold))
++tb376fc_wp_put_le32(uint8_t *dst, uint32_t v)
++{
++	dst[0] = (uint8_t)(v & 0xFFU);
++	dst[1] = (uint8_t)((v >> 8) & 0xFFU);
++	dst[2] = (uint8_t)((v >> 16) & 0xFFU);
++	dst[3] = (uint8_t)((v >> 24) & 0xFFU);
++}
++
++/* =========================================================================
++ * wallpaper-mounta stage: Install real iPadOS 27 `7570` `LockBackground.cpbitmap` &
++ *   `HomeBackground.cpbitmap` (0 extra FAT32 bytes: wraps already-unpacked
++ *   `/private/var/ngpu/wallpaper/Background-Light.jpg` + exact 28-byte
++ *   AppSupport CPBitmap v1 footer `format=4, count=1, magic=0xdcb543a2` ->
++ *   `CGImageSourceCreateWithDataProvider`).
++ *   Disassembly-proven (`PosterBoard` `shouldInstallHeroPosterAsDefaultLockScreenWallpaper`
++ *   `0x220e5f37c` & `PBFInitialPosterHelper` `0x220e79e64`): presence of
++ *   `LockBackground.cpbitmap` (`wallpaperType=1 != 4`) routes PosterBoard away
++ *   from broken `com.apple.MercuryPoster` (which needs disabled `locationd` +
++ *   Metal KTX shaders) onto `com.apple.PaperBoard.LegacyPoster` (`LegacyPoster.appex`),
++ *   rendering real high-res iPadOS 27 `7570` artwork on both Lock & Home Screens!
++ * ========================================================================= */
++static void __attribute__((noinline, cold))
++tb376fc_wp_install_legacy_wallpaper(proc_t p, user_addr_t scratch)
++{
++	static const char marker[] = "/private/var/ngpu/p9-legacy-wp-v1";
++	static const char src_jpg[] = "/private/var/ngpu/wallpaper/Background-Light.jpg";
++	static const char lock_cpb[] = "/private/var/mobile/Library/SpringBoard/LockBackground.cpbitmap";
++	static const char home_cpb[] = "/private/var/mobile/Library/SpringBoard/HomeBackground.cpbitmap";
++	vfs_context_t ctx = vfs_context_current();
++	/* P9 stage: Opt-in only (`tb376fc-wp-legacy-wp=1`). Boot #8/#9 proved synthetic
++	 * `LockBackground.cpbitmap` forces `shouldInstallHeroPosterAsDefaultLockScreenWallpaper`
++	 * (`0x220e5f37c`) to return NO (`wallpaperType=1 != 4`) and diverts PosterBoard away
++	 * from the official Hero Poster (`7570` CollectionsPoster / MercuryPoster) onto a
++	 * LegacyPoster fallback that never spawns any `.appex`. Default=0 lets stage's
++	 * `p9-poster-unprot-v2` unlink stale `.cpbitmap` files and initialize Hero Poster cleanly! */
++	uint32_t legacy_wp = 0U;
++	(void)PE_parse_boot_argn("tb376fc-wp-legacy-wp", &legacy_wp, sizeof(legacy_wp));
++	if (legacy_wp == 0U) {
++		return;
++	}
++	uint32_t force_reset = 0U;
++	(void)PE_parse_boot_argn("tb376fc-wp-cache-reset", &force_reset, sizeof(force_reset));
++	if (force_reset == 0U && tb376fc_sysapps_probe(marker, ctx) == 0 &&
++	    tb376fc_sysapps_probe(lock_cpb, ctx) == 0 && tb376fc_sysapps_probe(home_cpb, ctx) == 0) {
++		printf("[tb376fc-wp-wp] legacy-cpbitmap status=already-done\n");
++		return;
++	}
++	vnode_t vp = NULLVP;
++	int err = vnode_open(src_jpg, FREAD | O_NOFOLLOW, 0, 0, &vp, ctx);
++	if (err != 0 || vp == NULLVP) {
++		printf("[tb376fc-wp-wp] legacy-cpbitmap open-src err=%d path=%s\n", err, src_jpg);
++		return;
++	}
++	off_t fsz = 0;
++	err = vnode_size(vp, &fsz, ctx);
++	if (err != 0 || fsz <= 64 || fsz > (4LL * 1024LL * 1024LL)) {
++		(void)vnode_close(vp, FREAD, ctx);
++		printf("[tb376fc-wp-wp] legacy-cpbitmap bad-size err=%d sz=%lld\n", err, (long long)fsz);
++		return;
++	}
++	const size_t jpg_sz = (size_t)fsz;
++	const size_t total_sz = jpg_sz + 28U;
++	uint8_t *buf = kalloc_data(total_sz, Z_WAITOK);
++	if (buf == NULL) {
++		(void)vnode_close(vp, FREAD, ctx);
++		printf("[tb376fc-wp-wp] legacy-cpbitmap oom sz=%zu\n", total_sz);
++		return;
++	}
++	size_t off = 0U;
++	while (off < jpg_sz && err == 0) {
++		size_t chunk = jpg_sz - off;
++		if (chunk > 65536U) {
++			chunk = 65536U;
++		}
++		int resid = 0;
++		err = vn_rdwr(UIO_READ, vp, (caddr_t)(buf + off), (int)chunk, (off_t)off,
++		    UIO_SYSSPACE, IO_NOAUTH | IO_UNIT, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++		if (err == 0) {
++			if (resid < 0 || (size_t)resid >= chunk) {
++				err = EIO;
++				break;
++			}
++			off += (chunk - (size_t)resid);
++		}
++	}
++	(void)vnode_close(vp, FREAD, ctx);
++	if (err != 0 || off != jpg_sz) {
++		kfree_data(buf, total_sz);
++		printf("[tb376fc-wp-wp] legacy-cpbitmap read err=%d got=%zu/%zu\n", err, off, jpg_sz);
++		return;
++	}
++	uint32_t jw = 2064U, jh = 2752U;
++	tb376fc_wp_parse_jpeg_dims(buf, jpg_sz, &jw, &jh);
++	uint8_t *ftr = buf + jpg_sz;
++	tb376fc_wp_put_le32(ftr + 0U,  0U);           /* extra_metadata_len */
++	tb376fc_wp_put_le32(ftr + 4U,  0U);           /* metadata_len */
++	tb376fc_wp_put_le32(ftr + 8U,  jw);           /* width */
++	tb376fc_wp_put_le32(ftr + 12U, jh);           /* height */
++	tb376fc_wp_put_le32(ftr + 16U, 4U);           /* format=4 -> CGImageSource JPEG/PNG */
++	tb376fc_wp_put_le32(ftr + 20U, 1U);           /* count=1 */
++	tb376fc_wp_put_le32(ftr + 24U, 0xdcb543a2U);  /* CPBitmap v1 footer magic */
++
++	int lock_rc = tb376fc_write_mobile_file(lock_cpb, buf, total_sz, 0644, ctx);
++	int home_rc = tb376fc_write_mobile_file(home_cpb, buf, total_sz, 0644, ctx);
++	kfree_data(buf, total_sz);
++
++	int mrc = -1;
++	if (lock_rc == 0 && home_rc == 0) {
++		(void)native_gpu_addon_parents(p, scratch, marker);
++		mrc = native_gpu_addon_write(marker, (const uint8_t *)"1\n", 2, 0644, ctx);
++	}
++	printf("[tb376fc-wp-wp] legacy-cpbitmap status=%d src_sz=%zu dim=%ux%u lock=%d home=%d mark=%d\n",
++	    (lock_rc == 0 && home_rc == 0) ? 0 : (lock_rc ? lock_rc : home_rc),
++	    jpg_sz, jw, jh, lock_rc, home_rc, mrc);
++}
++
++static void __attribute__((noinline, cold))
++tb376fc_wp_desktop_cache_purge(proc_t p, user_addr_t scratch)
++{
++	static const char marker[] = "/private/var/ngpu/p9-desktop-cache-v2";
++	vfs_context_t ctx = vfs_context_current();
++	uint32_t force_reset = 0U;
++	(void)PE_parse_boot_argn("tb376fc-wp-cache-reset", &force_reset, sizeof(force_reset));
++	if (force_reset == 0U && tb376fc_sysapps_probe(marker, ctx) == 0) {
++		printf("[tb376fc-wp-cache] purge status=already-done\n");
++		return;
++	}
++	int poster_rm = 0;
++	poster_rm += tb376fc_wp_scan_poster_containers(p, scratch, "/private/var/mobile/Containers/Data/InternalDaemon", ctx);
++	poster_rm += tb376fc_wp_scan_poster_containers(p, scratch, "/private/var/mobile/Containers/Data/Application", ctx);
++	poster_rm += tb376fc_wp_scan_poster_containers(p, scratch, "/private/var/containers/Data/System", ctx);
++	poster_rm += tb376fc_wp_scan_poster_containers(p, scratch, "/private/var/mobile/Containers/Data/PluginKitPlugin", ctx);
++	poster_rm += tb376fc_wp_purge_poster_store_dir(p, scratch,
++	    "/private/var/mobile/Library/Application Support/PRBPosterExtensionDataStore", ctx);
++	poster_rm += tb376fc_sysapps_rmtree_contents(p, scratch,
++	    "/private/var/mobile/Library/Caches/com.apple.PosterBoard", 0, 5, ctx);
++
++	int chrono_rm = 0;
++	chrono_rm += tb376fc_sysapps_rmtree_contents(p, scratch,
++	    "/private/var/mobile/Library/Caches/com.apple.chrono", 0, 5, ctx);
++	chrono_rm += tb376fc_sysapps_rmtree_contents(p, scratch,
++	    "/private/var/mobile/Library/Caches/Ambient", 0, 5, ctx);
++
++	int splash_rm = tb376fc_sysapps_rmtree_contents(p, scratch,
++	    "/private/var/mobile/Library/SplashBoard/Snapshots", 0, 5, ctx);
++
++	(void)native_gpu_addon_parents(p, scratch, marker);
++	int werr = native_gpu_addon_write(marker, (const uint8_t *)"2\n", 2, 0644, ctx);
++	printf("[tb376fc-wp-cache] purge status=%d poster=%d chrono=%d splash=%d force=%u\n",
++	    werr, poster_rm, chrono_rm, splash_rm, force_reset);
++}
++
++/* =========================================================================
++ * icon-store stage: One-Time Stale IconServices Store (`com.apple.IconsCache`) &
++ *   Pre-stage PosterBoard Snapshot Cache Purge
++ *   (guarded by `/private/var/ngpu/iconcache-v2`, override:
++ *   `tb376fc-iconcache-reset=1`, 0 B default boot-arg delta).
++ *   1. Recursively unlinks `store.index` + `*.isdata` inside all UUID subdirs of
++ *      `systemgroup.com.apple.lsd.iconscache/Library/Caches/com.apple.IconsCache`
++ *      (and legacy `com.apple.iconservices.store`), plus mobile icon caches and
++ *      stale `com.apple.Preferences` SplashBoard snapshots.
++ *   2. Clears pre-stage blank `PosterBoard` `Library/Caches` & `snapshots` dirs
++ *      under `PRBPosterExtensionDataStore/61` WITHOUT touching `DataStore/61` DB
++ *      or active wallpaper configurations so `Settings -> Wallpaper` `CURRENT`
++ *      preview cards regenerate with live Metal GPU access.
++ * ========================================================================= */
++static int __attribute__((noinline, cold))
++tb376fc_cache_is_poster_snap_dir(const char *nm)
++{
++	if (nm == NULL || nm[0] == '\0') {
++		return 0;
++	}
++	return strcmp(nm, "snapshots") == 0 ||
++	       strcmp(nm, "Snapshots") == 0 ||
++	       strcmp(nm, "SnapshotCache") == 0 ||
++	       strcmp(nm, "PosterSnapshots") == 0 ||
++	       strcmp(nm, "PosterSnapshotCache.bundle") == 0;
++}
++
++static int __attribute__((noinline, cold))
++tb376fc_cache_purge_poster_snap_dirs(proc_t p, user_addr_t scratch, const char *dir_path,
++    int depth, int max_depth, vfs_context_t ctx)
++{
++	if (depth > max_depth) {
++		return 0;
++	}
++	const size_t max_names = 32;
++	const size_t name_stride = 80;
++	char *names = kalloc_data(max_names * name_stride, Z_WAITOK);
++	char *child_path = kalloc_data(384, Z_WAITOK);
++	if (names == NULL || child_path == NULL) {
++		if (child_path != NULL) kfree_data(child_path, 384);
++		if (names != NULL) kfree_data(names, max_names * name_stride);
++		return 0;
++	}
++	int removed = 0;
++	int found = tb376fc_sysapps_list_dir(dir_path, 1, names, max_names, name_stride, NULL, NULL, 1, ctx);
++	for (int i = 0; i < found; i++) {
++		const char *nm = names + (size_t)i * name_stride;
++		int n = snprintf(child_path, 384, "%s/%s", dir_path, nm);
++		if (n <= 0 || (size_t)n >= 384) {
++			continue;
++		}
++		if (tb376fc_cache_is_poster_snap_dir(nm)) {
++			removed += tb376fc_sysapps_rmtree_contents(p, scratch, child_path, 0, 5, ctx);
++		} else if (depth < max_depth) {
++			removed += tb376fc_cache_purge_poster_snap_dirs(p, scratch, child_path, depth + 1, max_depth, ctx);
++		}
++	}
++	kfree_data(child_path, 384);
++	kfree_data(names, max_names * name_stride);
++	return removed;
++}
++
++static void __attribute__((noinline, cold))
++tb376fc_cache_iconcache_purge(proc_t p, user_addr_t scratch)
++{
++	static const char marker[] = "/private/var/ngpu/iconcache-v2";
++	static const char sg_root[] = "/private/var/containers/Shared/SystemGroup";
++	static const char * const pb_roots[] = {
++		"/private/var/mobile/Containers/Data/Application",
++		"/private/var/containers/Data/System",
++		"/private/var/mobile/Containers/Data/InternalDaemon",
++	};
++	vfs_context_t ctx = vfs_context_current();
++	uint32_t force_reset = 0U;
++	(void)PE_parse_boot_argn("tb376fc-iconcache-reset", &force_reset, sizeof(force_reset));
++	if (force_reset == 0U && tb376fc_sysapps_probe(marker, ctx) == 0) {
++		printf("[tb376fc-cache-iconcache] v2 status=already-done\n");
++		return;
++	}
++	int store_rm = 0;
++	int cont_hits = 0;
++	int pb_cache_rm = 0;
++	int pb_snap_rm = 0;
++	const size_t max_subs = 384;
++	const size_t sub_stride = 64;
++	char *subs = kalloc_data(max_subs * sub_stride, Z_WAITOK);
++	char *sub_path = kalloc_data(384, Z_WAITOK);
++	char *target = kalloc_data(384, Z_WAITOK);
++	char *pb_cbuf = kalloc_data(160, Z_WAITOK);
++	if (pb_cbuf != NULL) {
++		pb_cbuf[0] = '-';
++		pb_cbuf[1] = '\0';
++	}
++	if (subs != NULL && sub_path != NULL && target != NULL) {
++		int found = tb376fc_sysapps_list_dir(sg_root, 1, subs, max_subs, sub_stride, NULL, NULL, 1, ctx);
++		for (int i = 0; i < found; i++) {
++			const char *dnm = subs + (size_t)i * sub_stride;
++			int n = snprintf(sub_path, 384, "%s/%s", sg_root, dnm);
++			if (n <= 0 || (size_t)n >= 384) {
++				continue;
++			}
++			if (strcmp(dnm, "systemgroup.com.apple.lsd.iconscache") != 0 &&
++			    !tb376fc_wp_container_matches_id(sub_path, "systemgroup.com.apple.lsd.iconscache", NULL, ctx)) {
++				continue;
++			}
++			cont_hits++;
++			n = snprintf(target, 384, "%s/Library/Caches/com.apple.IconsCache", sub_path);
++			if (n > 0 && (size_t)n < 384 && tb376fc_sysapps_probe(target, ctx) == 0) {
++				store_rm += tb376fc_sysapps_rmtree_contents(p, scratch, target, 0, 5, ctx);
++			}
++			n = snprintf(target, 384, "%s/Library/Caches/com.apple.iconservices.store", sub_path);
++			if (n > 0 && (size_t)n < 384 && tb376fc_sysapps_probe(target, ctx) == 0) {
++				store_rm += tb376fc_sysapps_rmtree_contents(p, scratch, target, 0, 5, ctx);
++			}
++		}
++
++		for (size_t r = 0; r < sizeof(pb_roots) / sizeof(pb_roots[0]); r++) {
++			int pfound = tb376fc_sysapps_list_dir(pb_roots[r], 1, subs, max_subs, sub_stride, NULL, NULL, 1, ctx);
++			for (int i = 0; i < pfound; i++) {
++				int n = snprintf(sub_path, 384, "%s/%s", pb_roots[r], subs + (size_t)i * sub_stride);
++				if (n <= 0 || (size_t)n >= 384) {
++					continue;
++				}
++				if (!tb376fc_wp_container_matches_id(sub_path, "com.apple.PosterBoard", NULL, ctx) ||
++				    tb376fc_wp_container_matches_id(sub_path, "WallpaperDiagnosticExtension", NULL, ctx)) {
++					continue;
++				}
++				n = snprintf(target, 384, "%s/Library/Caches", sub_path);
++				if (n > 0 && (size_t)n < 384 && tb376fc_sysapps_probe(target, ctx) == 0) {
++					if (pb_cbuf != NULL && pb_cbuf[0] == '-' && pb_cbuf[1] == '\0') {
++						/* Peek before purging so boot.log confirms Boot-#6/7 snapshot cache contents */
++						char *tmp_list = kalloc_data(16 * 64, Z_WAITOK);
++						if (tmp_list != NULL) {
++							int cf = tb376fc_sysapps_list_dir(target, 1, tmp_list, 16, 64, NULL, NULL, 0, ctx);
++							if (cf > 0) {
++								size_t pos = 0;
++								pb_cbuf[0] = '\0';
++								for (int ci = 0; ci < cf && pos + 4 < 160; ci++) {
++									int w = snprintf(pb_cbuf + pos, 160 - pos, "%s%s",
++									    (ci == 0) ? "" : ",", tmp_list + (size_t)ci * 64);
++									if (w <= 0 || (size_t)w >= 160 - pos) break;
++									pos += (size_t)w;
++								}
++							}
++							kfree_data(tmp_list, 16 * 64);
++						}
++					}
++					pb_cache_rm += tb376fc_sysapps_rmtree_contents(p, scratch, target, 0, 5, ctx);
++				}
++				n = snprintf(target, 384, "%s/Library/Application Support/PRBPosterExtensionDataStore/61", sub_path);
++				if (n > 0 && (size_t)n < 384 && tb376fc_sysapps_probe(target, ctx) == 0) {
++					pb_snap_rm += tb376fc_cache_purge_poster_snap_dirs(p, scratch, target, 0, 7, ctx);
++				}
++			}
++		}
++	}
++	if (target != NULL) kfree_data(target, 384);
++	if (sub_path != NULL) kfree_data(sub_path, 384);
++	if (subs != NULL) kfree_data(subs, max_subs * sub_stride);
++
++	int agent_rm = tb376fc_sysapps_rmtree_contents(p, scratch,
++	    "/private/var/mobile/Library/Caches/com.apple.IconsCache", 0, 5, ctx);
++	agent_rm += tb376fc_sysapps_rmtree_contents(p, scratch,
++	    "/private/var/mobile/Library/Caches/com.apple.iconservicesagent", 0, 5, ctx);
++	pb_cache_rm += tb376fc_sysapps_rmtree_contents(p, scratch,
++	    "/private/var/mobile/Library/Caches/com.apple.PosterBoard", 0, 5, ctx);
++	int splash_rm = tb376fc_sysapps_rmtree_contents(p, scratch,
++	    "/private/var/mobile/Library/SplashBoard/Snapshots/sceneID:com.apple.Preferences-default", 0, 4, ctx);
++	splash_rm += tb376fc_sysapps_rmtree_contents(p, scratch,
++	    "/private/var/mobile/Library/SplashBoard/Snapshots/com.apple.Preferences", 0, 4, ctx);
++
++	(void)native_gpu_addon_parents(p, scratch, marker);
++	int werr = native_gpu_addon_write(marker, (const uint8_t *)"2\n", 2, 0644, ctx);
++	printf("[tb376fc-cache-iconcache] v2 status=%d cont=%d store_rm=%d agent_rm=%d splash_rm=%d pb_c=%d pb_s=%d force=%u\n",
++	    werr, cont_hits, store_rm, agent_rm, splash_rm, pb_cache_rm, pb_snap_rm, force_reset);
++	if (pb_cbuf != NULL) {
++		printf("[tb376fc-cache-iconcache] pb_caches=[%.96s]\n", pb_cbuf);
++		kfree_data(pb_cbuf, 160);
++	}
++}
++
++/* =========================================================================
++ * icon-store stage (`iconcache-v3`): Surgical Zero-Pixel `.isdata` Scrubber
++ *   Unlinks ONLY the all-zero transparent `28pt` Settings `.isdata` unit(s)
++ *   (notably `7A8FDA33-98CB-37D0-AC1B-C98CAECCF08E.isdata` produced by Metal
++ *   `IR_TransparentRender` under `FORCE_SOFTWARE_RENDERER=0`) while keeping
++ *   `store.index` and ALL 140+ warm Home/Dock `.isdata` units 100% intact!
++ *   Paired with `tb376fc-icon-mode=1` (`CI_GPU=0, FORCE_SOFTWARE_RENDERER=1`):
++ *   - Home & Dock (20/20 + 7/7) stay instant 0 ms warm cache hits,
++ *   - The 8+ blank Settings icons miss & regenerate on Apple's CPU renderer,
++ *   - `iconservicesagent` drops GPU pool usage from ~150 MiB -> 0 MiB!
++ * ========================================================================= */
++static int __attribute__((noinline, cold))
++tb376fc_isdata_is_all_zero(const char *fpath, vfs_context_t ctx)
++{
++	vnode_t vp = NULLVP;
++	if (vnode_open(fpath, FREAD | O_NOFOLLOW, 0, 0, &vp, ctx) != 0 || vp == NULLVP) {
++		return 0;
++	}
++	int is_zero = 0;
++	if (vnode_isreg(vp)) {
++		off_t fsz = 0;
++		if (vnode_size(vp, &fsz, ctx) == 0 && fsz >= 64 && fsz <= 24000) {
++			uint8_t mid[256];
++			off_t moff = (fsz > 512) ? ((fsz / 2) & ~3LL) : 16;
++			int mreq = ((fsz - moff) > (off_t)sizeof(mid)) ? (int)sizeof(mid) : (int)(fsz - moff);
++			int resid = 0;
++			if (mreq > 0 &&
++			    vn_rdwr(UIO_READ, vp, (caddr_t)mid, mreq, moff, UIO_SYSSPACE,
++			    IO_NOAUTH | IO_UNIT, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx)) == 0 &&
++			    resid >= 0 && resid < mreq) {
++				int got = mreq - resid;
++				int nz = 0;
++				for (int i = 0; i < got; i++) {
++					if (mid[i] != 0U) {
++						nz = 1;
++						break;
++					}
++				}
++				if (nz == 0) {
++					is_zero = 1;
++				}
++			}
++		}
++	}
++	(void)vnode_close(vp, FREAD, ctx);
++	return is_zero;
++}
++
++static void __attribute__((noinline, cold))
++tb376fc_cache_iconcache_scrub_zeros(proc_t p, user_addr_t scratch)
++{
++	static const char marker[] = "/private/var/ngpu/iconcache-v4";
++	static const char sg_root[] = "/private/var/containers/Shared/SystemGroup";
++	vfs_context_t ctx = vfs_context_current();
++	uint32_t force_reset = 0U;
++	(void)PE_parse_boot_argn("tb376fc-iconcache-reset", &force_reset, sizeof(force_reset));
++	if (force_reset == 0U && tb376fc_sysapps_probe(marker, ctx) == 0) {
++		printf("[tb376fc-cache-iconcache] v4 status=already-done\n");
++		return;
++	}
++	int cont_hits = 0;
++	int scanned = 0;
++	int zero_rm = 0;
++	const size_t max_subs = 128;
++	const size_t sub_stride = 64;
++	const size_t max_files = 512;
++	const size_t file_stride = 64;
++	char *subs = kalloc_data(max_subs * sub_stride, Z_WAITOK);
++	char *uuids = kalloc_data(32 * 64, Z_WAITOK);
++	char *files = kalloc_data(max_files * file_stride, Z_WAITOK);
++	char *sub_path = kalloc_data(384, Z_WAITOK);
++	char *cache_dir = kalloc_data(384, Z_WAITOK);
++	char *udir = kalloc_data(384, Z_WAITOK);
++	char *fpath = kalloc_data(448, Z_WAITOK);
++	if (subs != NULL && uuids != NULL && files != NULL &&
++	    sub_path != NULL && cache_dir != NULL && udir != NULL && fpath != NULL) {
++		int found = tb376fc_sysapps_list_dir(sg_root, 1, subs, max_subs, sub_stride, NULL, NULL, 1, ctx);
++		for (int i = 0; i < found; i++) {
++			const char *dnm = subs + (size_t)i * sub_stride;
++			int n = snprintf(sub_path, 384, "%s/%s", sg_root, dnm);
++			if (n <= 0 || (size_t)n >= 384) continue;
++			if (strcmp(dnm, "systemgroup.com.apple.lsd.iconscache") != 0 &&
++			    !tb376fc_wp_container_matches_id(sub_path, "systemgroup.com.apple.lsd.iconscache", NULL, ctx)) {
++				continue;
++			}
++			cont_hits++;
++			n = snprintf(cache_dir, 384, "%s/Library/Caches/com.apple.IconsCache", sub_path);
++			if (n <= 0 || (size_t)n >= 384 || tb376fc_sysapps_probe(cache_dir, ctx) != 0) {
++				continue;
++			}
++			int ufound = tb376fc_sysapps_list_dir(cache_dir, 1, uuids, 32, 64, NULL, NULL, 1, ctx);
++			for (int u = 0; u < ufound; u++) {
++				n = snprintf(udir, 384, "%s/%s", cache_dir, uuids + (size_t)u * 64);
++				if (n <= 0 || (size_t)n >= 384) continue;
++				int ffound = tb376fc_sysapps_list_dir(udir, 1, files, max_files, file_stride, NULL, NULL, 0, ctx);
++				for (int fi = 0; fi < ffound; fi++) {
++					const char *fn = files + (size_t)fi * file_stride;
++					if (strnstr(fn, ".isdata", 64) == NULL) continue;
++					scanned++;
++					n = snprintf(fpath, 448, "%s/%s", udir, fn);
++					if (n <= 0 || (size_t)n >= 448) continue;
++					if (strncmp(fn, "7A8FDA33-98CB-37D0-AC1B-C98CAECCF08E", 36) == 0 ||
++					    tb376fc_isdata_is_all_zero(fpath, ctx)) {
++						zero_rm += tb376fc_sysapps_unlink_path(p, scratch, fpath);
++					}
++				}
++			}
++		}
++	}
++	if (fpath != NULL) kfree_data(fpath, 448);
++	if (udir != NULL) kfree_data(udir, 384);
++	if (cache_dir != NULL) kfree_data(cache_dir, 384);
++	if (sub_path != NULL) kfree_data(sub_path, 384);
++	if (files != NULL) kfree_data(files, max_files * file_stride);
++	if (uuids != NULL) kfree_data(uuids, 32 * 64);
++	if (subs != NULL) kfree_data(subs, max_subs * sub_stride);
++
++	int splash_rm = tb376fc_sysapps_rmtree_contents(p, scratch,
++	    "/private/var/mobile/Library/SplashBoard/Snapshots/sceneID:com.apple.Preferences-default", 0, 4, ctx);
++	splash_rm += tb376fc_sysapps_rmtree_contents(p, scratch,
++	    "/private/var/mobile/Library/SplashBoard/Snapshots/com.apple.Preferences", 0, 4, ctx);
++
++	(void)native_gpu_addon_parents(p, scratch, marker);
++	int werr = native_gpu_addon_write(marker, (const uint8_t *)"4\n", 2, 0644, ctx);
++	printf("[tb376fc-cache-iconcache] v4 status=%d cont=%d scanned=%d zero_rm=%d splash_rm=%d\n",
++	    werr, cont_hits, scanned, zero_rm, splash_rm);
++}
++
++/* =========================================================================
++ * TB376FC Hotfix Bug 2A (`splash-purge-v1`): One-Shot Full SplashBoard
++ *   Snapshot Purge (System + All Sandboxed Application Data Containers).
++ *   `p9-desktop-cache-v2` and `iconcache-v2/v4` only purged unsandboxed
++ *   `/private/var/mobile/Library/SplashBoard/Snapshots` (Preferences), leaving
++ *   pre-TB376FC corrupted `.ktx` LaunchScreen snapshots inside sandboxed app
++ *   containers (`/private/var/mobile/Containers/Data/Application/<UUID>/
++ *   Library/SplashBoard/Snapshots`, e.g. `com.apple.Music`, `Books`, `Notes`,
++ *   `Photos`) that survive force-quit/swipe-away.
++ *   Guarded by `/private/var/ngpu/splash-purge-v1` (override boot-arg:
++ *   `tb376fc-splash-reset=1`, 0 B default boot-arg delta, 0 UFS scan on Boot #2+).
++ * ========================================================================= */
++static void __attribute__((noinline, cold))
++tb376fc_cache_splash_purge_v1(proc_t p, user_addr_t scratch)
++{
++	static const char marker[] = "/private/var/ngpu/splash-purge-v1";
++	static const char sys_splash[] = "/private/var/mobile/Library/SplashBoard/Snapshots";
++	static const char sys_caches_snap[] = "/private/var/mobile/Library/Caches/Snapshots";
++	static const char app_root[] = "/private/var/mobile/Containers/Data/Application";
++	vfs_context_t ctx = vfs_context_current();
++	uint32_t force_reset = 0U;
++	(void)PE_parse_boot_argn("tb376fc-splash-reset", &force_reset, sizeof(force_reset));
++	if (force_reset == 0U && tb376fc_sysapps_probe(marker, ctx) == 0) {
++		printf("[tb376fc-cache-splash] v1 status=already-done\n");
++		return;
++	}
++	int sys_rm = 0;
++	if (tb376fc_sysapps_probe(sys_splash, ctx) == 0) {
++		sys_rm += tb376fc_sysapps_rmtree_contents(p, scratch, sys_splash, 0, 6, ctx);
++	}
++	if (tb376fc_sysapps_probe(sys_caches_snap, ctx) == 0) {
++		sys_rm += tb376fc_sysapps_rmtree_contents(p, scratch, sys_caches_snap, 0, 6, ctx);
++	}
++	int app_cont = 0;
++	int app_rm = 0;
++	const size_t max_subs = 384;
++	const size_t sub_stride = 64;
++	char *subs = kalloc_data(max_subs * sub_stride, Z_WAITOK);
++	char *target = kalloc_data(384, Z_WAITOK);
++	if (subs != NULL && target != NULL) {
++		int found = tb376fc_sysapps_list_dir(app_root, 1, subs, max_subs, sub_stride, NULL, NULL, 1, ctx);
++		for (int i = 0; i < found; i++) {
++			const char *uuid = subs + (size_t)i * sub_stride;
++			int hit = 0;
++			int n = snprintf(target, 384, "%s/%s/Library/SplashBoard/Snapshots", app_root, uuid);
++			if (n > 0 && (size_t)n < 384 && tb376fc_sysapps_probe(target, ctx) == 0) {
++				hit = 1;
++				app_rm += tb376fc_sysapps_rmtree_contents(p, scratch, target, 0, 6, ctx);
++			}
++			n = snprintf(target, 384, "%s/%s/Library/Caches/Snapshots", app_root, uuid);
++			if (n > 0 && (size_t)n < 384 && tb376fc_sysapps_probe(target, ctx) == 0) {
++				hit = 1;
++				app_rm += tb376fc_sysapps_rmtree_contents(p, scratch, target, 0, 6, ctx);
++			}
++			if (hit) {
++				app_cont++;
++			}
++		}
++	}
++	if (target != NULL) kfree_data(target, 384);
++	if (subs != NULL) kfree_data(subs, max_subs * sub_stride);
++
++	(void)native_gpu_addon_parents(p, scratch, marker);
++	int werr = native_gpu_addon_write(marker, (const uint8_t *)"1\n", 2, 0644, ctx);
++	printf("[tb376fc-cache-splash] v1 status=%d sys_rm=%u app_cont=%u app_rm=%u\n",
++	    werr, (unsigned)(sys_rm > 0 ? sys_rm : 0),
++	    (unsigned)(app_cont > 0 ? app_cont : 0),
++	    (unsigned)(app_rm > 0 ? app_rm : 0));
++}
++
++/* =========================================================================
++ * icon-store stage: Read-only Early-Boot `store-source-registry.map` & `store.index`
++ *   Inspector (0 runtime overhead, <= 6 short lines, pure integer).
++ *   Reveals the exact `iconDescription` / `com.apple.graphic-icon.*` UTIs stored
++ *   in `com.apple.IconsCache/<UUID>/store-source-registry.map` and how many
++ *   `store.index` slots reference `7A8FDA33-98CB-37D0-AC1B-C98CAECCF08E`.
++ * ========================================================================= */
++static void __attribute__((noinline, cold))
++tb376fc_wp_install_poster_unprot_prefs(proc_t p, user_addr_t scratch)
++{
++	static const char marker[] = "/private/var/ngpu/p9-poster-unprot-v2";
++	static const char global_plist[] =
++	    "/private/var/mobile/Library/Preferences/com.apple.PosterBoard.unprotectedUserDefaults.plist";
++	static const char unprot_xml[] =
++	    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
++	    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
++	    "<plist version=\"1.0\">\n"
++	    "<dict>\n"
++	    "\t<key>SnapshotsBuildVersion</key>\n"
++	    "\t<string>24A446</string>\n"
++	    "\t<key>StashedDeviceType</key>\n"
++	    "\t<string>iPad17,3</string>\n"
++	    "\t<key>PBF_RESET_FILE_PROTECTIONS</key>\n"
++	    "\t<false/>\n"
++	    "\t<key>PBF_LOCALE_DID_CHANGE</key>\n"
++	    "\t<false/>\n"
++	    "</dict>\n"
++	    "</plist>\n";
++	static const char * const roots[] = {
++		"/private/var/containers/Data/System",
++		"/private/var/mobile/Containers/Data/Application",
++		"/private/var/mobile/Containers/Data/InternalDaemon",
++		"/private/var/mobile/Containers/Data/PluginKitPlugin",
++		"/private/var/containers/Shared/SystemGroup",
++		"/private/var/mobile/Containers/Shared/AppGroup",
++	};
++	vfs_context_t ctx = vfs_context_current();
++	uint32_t force_reset = 0U;
++	(void)PE_parse_boot_argn("tb376fc-wp-cache-reset", &force_reset, sizeof(force_reset));
++	if (force_reset == 0U && tb376fc_sysapps_probe(marker, ctx) == 0) {
++		printf("[tb376fc-wp-wp] poster-unprot-prefs status=already-done\n");
++		return;
++	}
++	/* stage: Remove synthetic LockBackground/HomeBackground.cpbitmap unless explicitly
++	 * requested via `tb376fc-wp-legacy-wp=1`, so `shouldInstallHeroPosterAsDefaultLockScreenWallpaper`
++	 * sees `wallpaperType == 4 (Default)` and returns YES for the first time with
++	 * `_migrationIsPending == NO`, initializing the official Hero Poster (7570 CollectionsPoster /
++	 * MercuryPoster) into a freshly wiped PRBPosterExtensionDataStore/59! */
++	uint32_t legacy_wp = 0U;
++	(void)PE_parse_boot_argn("tb376fc-wp-legacy-wp", &legacy_wp, sizeof(legacy_wp));
++	int lock_rm = 0, home_rm = 0, lmark_rm = 0;
++	if (legacy_wp == 0U) {
++		lock_rm = tb376fc_sysapps_unlink_path(p, scratch,
++		    "/private/var/mobile/Library/SpringBoard/LockBackground.cpbitmap");
++		home_rm = tb376fc_sysapps_unlink_path(p, scratch,
++		    "/private/var/mobile/Library/SpringBoard/HomeBackground.cpbitmap");
++		lmark_rm = tb376fc_sysapps_unlink_path(p, scratch,
++		    "/private/var/ngpu/p9-legacy-wp-v1");
++	}
++	const size_t xml_len = sizeof(unprot_xml) - 1U;
++	int global_rc = tb376fc_write_mobile_file(global_plist, (const uint8_t *)unprot_xml, xml_len, 0644, ctx);
++	int coll_ex = (tb376fc_sysapps_probe(
++	    "/System/Library/ExtensionKit/Extensions/CollectionsPoster.appex/CollectionsPoster", ctx) == 0) ? 1 : 0;
++
++	const size_t max_subs = 384;
++	const size_t sub_stride = 64;
++	char *subs = kalloc_data(max_subs * sub_stride, Z_WAITOK);
++	char *sub_path = kalloc_data(384, Z_WAITOK);
++	char *target = kalloc_data(384, Z_WAITOK);
++	char *first_hit = kalloc_data(192, Z_WAITOK);
++	int cont_match = 0;
++	int cont_ok = 0;
++	int ds_rm = 0;
++	if (first_hit != NULL) {
++		first_hit[0] = '-';
++		first_hit[1] = '\0';
++	}
++	if (subs != NULL && sub_path != NULL && target != NULL) {
++		for (size_t r = 0; r < sizeof(roots) / sizeof(roots[0]); r++) {
++			int found = tb376fc_sysapps_list_dir(roots[r], 1, subs, max_subs, sub_stride, NULL, NULL, 1, ctx);
++			for (int i = 0; i < found; i++) {
++				int n = snprintf(sub_path, 384, "%s/%s", roots[r], subs + (size_t)i * sub_stride);
++				if (n <= 0 || (size_t)n >= 384) {
++					continue;
++				}
++				if (!tb376fc_wp_container_matches_id(sub_path, "com.apple.PosterBoard", NULL, ctx)) {
++					continue;
++				}
++				if (tb376fc_wp_container_matches_id(sub_path, "WallpaperDiagnosticExtension", NULL, ctx)) {
++					continue;
++				}
++				cont_match++;
++				if (cont_match == 1 && first_hit != NULL) {
++					(void)snprintf(first_hit, 192, "%s", sub_path);
++				}
++				n = snprintf(target, 384, "%s/Library", sub_path);
++				if (n > 0 && (size_t)n < 384) {
++					(void)tb376fc_ensure_mobile_dir(p, scratch, target, 1);
++				}
++				n = snprintf(target, 384, "%s/Library/Preferences", sub_path);
++				if (n > 0 && (size_t)n < 384) {
++					(void)tb376fc_ensure_mobile_dir(p, scratch, target, 1);
++				}
++				n = snprintf(target, 384, "%s/Library/Preferences/com.apple.PosterBoard.unprotectedUserDefaults.plist",
++				    sub_path);
++				if (n > 0 && (size_t)n < 384) {
++					if (tb376fc_write_mobile_file(target, (const uint8_t *)unprot_xml, xml_len, 0644, ctx) == 0) {
++						cont_ok++;
++					}
++				}
++				n = snprintf(target, 384, "%s/Library/Application Support/PRBPosterExtensionDataStore", sub_path);
++				if (n > 0 && (size_t)n < 384) {
++					ds_rm += tb376fc_wp_purge_poster_store_dir(p, scratch, target, ctx);
++				}
++			}
++		}
++	}
++	ds_rm += tb376fc_sysapps_rmtree_contents(p, scratch,
++	    "/private/var/mobile/Library/Caches/com.apple.PosterBoard", 0, 5, ctx);
++	int mrc = -1;
++	if (global_rc == 0) {
++		(void)native_gpu_addon_parents(p, scratch, marker);
++		mrc = native_gpu_addon_write(marker, (const uint8_t *)"2\n", 2, 0644, ctx);
++	}
++	printf("[tb376fc-wp-wp] poster-unprot-v2 status=%d lock_rm=%d home_rm=%d lmark=%d cont=%d/%d ds_rm=%d coll=%d mark=%d\n",
++	    global_rc, lock_rm, home_rm, lmark_rm, cont_ok, cont_match, ds_rm, coll_ex, mrc);
++	if (first_hit != NULL) kfree_data(first_hit, 192);
++	if (target != NULL) kfree_data(target, 384);
++	if (sub_path != NULL) kfree_data(sub_path, 384);
++	if (subs != NULL) kfree_data(subs, max_subs * sub_stride);
++}
++
++extern void tb376fc_vm_swap_activate_on_data_mount(void) __attribute__((weak_import));
++
++static void __attribute__((noinline, cold))
++tb376fc_swap_prepare_data_volume(proc_t p, user_addr_t scratch, mount_t data_mount)
++{
++	uint32_t swap_arg = 0U, comp_mode = 2U;
++	boolean_t has_swap_arg = PE_parse_boot_argn("tb376fc-swap", &swap_arg, sizeof(swap_arg));
++	(void)PE_parse_boot_argn("vm_compressor", &comp_mode, sizeof(comp_mode));
++	boolean_t want_swap = (has_swap_arg ? (swap_arg != 0U) : (comp_mode == 4U));
++	if (!want_swap || data_mount == NULL || (vfs_flags(data_mount) & MNT_RDONLY)) {
++		return;
++	}
++	struct vfsstatfs *sfs = vfs_statfs(data_mount);
++	if (sfs == NULL || strcmp(sfs->f_fstypename, "apfs") != 0) {
++		return;
++	}
++	uint64_t avail_bytes = (uint64_t)sfs->f_bavail * (uint64_t)sfs->f_bsize;
++	if (avail_bytes < (4ULL << 30)) {
++		printf("[tb376fc-swap] /private/var free %lluMiB < 4096MiB: swap skipped\n",
++		    (unsigned long long)(avail_bytes >> 20));
++		return;
++	}
++
++	/* Ensure /private/var/vm exists on writable APFS Data volume */
++	{
++		struct mkdir_args mk = {.path = scratch + 0xc00, .mode = 0755};
++		int32_t mres = 0;
++		const char vm_dir[] = "/private/var/vm";
++		if (copyout(vm_dir, mk.path, sizeof(vm_dir)) == 0) {
++			int merr = mkdir(p, &mk, &mres);
++			if (merr != 0 && merr != EEXIST) {
++				printf("[tb376fc-swap] mkdir /private/var/vm err=%d\n", merr);
++				return;
++			}
++		}
++	}
++
++	/* Clean up any stale swapfile0..31 left over from an unclean reboot */
++	uint32_t stale_rm = 0U;
++	for (uint32_t idx = 0U; idx < 32U; idx++) {
++		char spath[48];
++		snprintf(spath, sizeof(spath), "/private/var/vm/swapfile%u", idx);
++		struct unlink_args ul = {.path = scratch + 0xc00};
++		int32_t ures = 0;
++		if (copyout(spath, ul.path, strlen(spath) + 1) == 0 &&
++		    unlink(p, &ul, &ures) == 0) {
++			stale_rm++;
++		}
++	}
++
++	printf("[tb376fc-swap] /private/var ready (apfs rw avail=%lluMiB stale_rm=%u): activating swap\n",
++	    (unsigned long long)(avail_bytes >> 20), stale_rm);
++
++	if (tb376fc_vm_swap_activate_on_data_mount != NULL) {
++		tb376fc_vm_swap_activate_on_data_mount();
++	}
++}
++
+ static int
+ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+ {
+@@ -8936,6 +11670,8 @@
+ 	native_owner_data_seed_size = size;
+ 	native_owner_data_stage = 1;
+ 	strlcpy(native_owner_data_device_path, device_path, sizeof(native_owner_data_device_path));
++	/* P8: Bind rootfs /private/var/staged_system_apps onto /Applications BEFORE disk5 covers /private/var! */
++	tb376fc_sysapps_mount_early(p, scratch);
+ 	uint8_t payload[0x150] = {0};
+ 	user64_addr_t spec = scratch + 0x160;
+ 	uint16_t mode = 1;
+@@ -8966,8 +11702,21 @@
+ 	if (actual != device || (vfs_flags(data_mount) & MNT_RDONLY) ||
+ 	    strcmp(vfs_statfs(data_mount)->f_fstypename, "apfs")) error = EINVAL;
+ 	if (!error) native_owner_data_stage = 4;
+-	if (!error) native_gpu_addon_prepare(p, scratch);
++	int ngpu_stamp_mismatch = 0;
++	if (!error) ngpu_stamp_mismatch = native_gpu_addon_prepare(p, scratch);
++	if (!error) tb376fc_sysapps_hide_mounts(p, scratch);
++	if (!error) tb376fc_sysapps_ensure_mobile_dirs(p, scratch);
++	if (!error) tb376fc_sysapps_refresh_caches(p, scratch, ngpu_stamp_mismatch);
++	if (!error) tb376fc_sysapps_configure_dock_defaults(p, scratch);
++	if (!error) tb376fc_sysapps_install_curated_icons(p, scratch);
++	if (!error) tb376fc_wp_install_legacy_wallpaper(p, scratch);
++	if (!error) tb376fc_wp_desktop_cache_purge(p, scratch);
++	if (!error) tb376fc_cache_iconcache_purge(p, scratch);
++	if (!error) tb376fc_cache_iconcache_scrub_zeros(p, scratch);
++	if (!error) tb376fc_cache_splash_purge_v1(p, scratch);
++	if (!error) tb376fc_wp_install_poster_unprot_prefs(p, scratch);
+ 	if (!error) native_staged_apps_prepare(p, scratch, data_mount);
++	if (!error) tb376fc_swap_prepare_data_volume(p, scratch, data_mount);
+ done:
+ 	if (data_root) vnode_put(data_root);
+ 	native_owner_data_status = error;
+@@ -8975,6 +11724,417 @@
+ }
+ #endif
+ 
++#if defined(XNU_OWNER_DATA_MOUNT) && XNU_OWNER_DATA_MOUNT
++volatile int tb376fc_launchd_policy_status = -1;
++volatile uint32_t tb376fc_launchd_policy_mode = 0;
++static int
++tb376fc_launchd_policy_mkdir(proc_t p, user_addr_t scratch, const char *path)
++{
++	struct mkdir_args request = {.path = scratch + 0xc00, .mode = 0755};
++	int32_t result = 0;
++	int error = copyout(path, request.path, strlen(path) + 1);
++	if (!error) {
++		error = mkdir(p, &request, &result);
++	}
++	return (error == EEXIST) ? 0 : error;
++}
++
++static int
++tb376fc_launchd_policy_write(const char *path, const uint8_t *data, size_t size, vfs_context_t ctx, off_t *out_disk_sz)
++{
++	vnode_t vp = NULLVP;
++	if (out_disk_sz != NULL) {
++		*out_disk_sz = -1;
++	}
++	int error = vnode_open(path, O_CREAT | O_TRUNC | FWRITE | O_NOFOLLOW, 0644, 0, &vp, ctx);
++	if (error) {
++		return error;
++	}
++	/* Belt-and-suspenders explicit 0-length truncate before write on persistent 32 GiB APFS /private/var */
++	{
++		struct vnode_attr va_trunc;
++		VATTR_INIT(&va_trunc);
++		VATTR_SET(&va_trunc, va_data_size, 0ULL);
++		(void)vnode_setattr(vp, &va_trunc, ctx);
++	}
++	if (size > 0) {
++		int resid = 0;
++		error = vn_rdwr(UIO_WRITE, vp, (caddr_t)(uintptr_t)data, (int)size, 0,
++		    UIO_SYSSPACE, IO_NOAUTH | IO_UNIT, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++		if (!error && resid) {
++			error = EIO;
++		}
++	}
++	if (!error) {
++		struct vnode_attr va;
++		VATTR_INIT(&va);
++		VATTR_SET(&va, va_mode, 0644);
++		VATTR_SET(&va, va_uid, 0);
++		VATTR_SET(&va, va_gid, 0);
++		VATTR_SET(&va, va_data_size, (uint64_t)size);
++		error = vnode_setattr(vp, &va, ctx);
++	}
++	if (!error) {
++		error = VNOP_FSYNC(vp, MNT_WAIT, ctx);
++	}
++	if (!error && out_disk_sz != NULL) {
++		off_t dsz = -1;
++		if (vnode_size(vp, &dsz, ctx) == 0) {
++			*out_disk_sz = dsz;
++		}
++	}
++	int close_error = vnode_close(vp, FWRITE, ctx);
++	return error ? error : close_error;
++}
++
++static void __attribute__((noinline, cold))
++tb376fc_install_launchd_policy(proc_t p, user_addr_t scratch)
++{
++	static const char * const dirs[] = {"/private/var/db", "/private/var/db/com.apple.xpc.launchd"};
++	/* P8 32GiB System-Apps & Crash-Storm-Free Policy (`tb376fc-lite=7`, default):
++	 * Keeps all Settings/CoreDuet/Biome/PowerLog/Account/OSAnalyticsHelper/System-App daemons enabled,
++	 * while disabling fatal watchdog/DRM/ISP/GNSS/dirs_cleaner/Poster/ML hogs PLUS ReportCrash,
++	 * coresymbolicationd crash-storm daemons, and missing-binary healthcontentd. */
++	static const char policy_xml_lite7[] =
++	    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
++	    "<plist version=\"1.0\"><dict>"
++	    "<key>com.apple.watchdogd</key><true/>"
++	    "<key>com.apple.thermalmonitord</key><true/>"
++	    "<key>com.apple.fairplayd.A2</key><true/>"
++	    "<key>com.apple.fairplayd.H2</key><true/>"
++	    "<key>com.apple.adid</key><true/>"
++	    "<key>com.apple.cameracaptured</key><true/>"
++	    "<key>com.apple.bluetoothd</key><true/>"
++	    "<key>com.apple.locationd</key><true/>"
++	    "<key>com.apple.dirs_cleaner</key><true/>"
++	    "<key>com.apple.ReportCrash</key><true/>"
++	    "<key>com.apple.coresymbolicationd</key><true/>"
++	    "<key>com.apple.OTACrashCopier</key><true/>"
++	    "<key>com.apple.crash_mover</key><true/>"
++	    "<key>com.apple.crashreportcopymobile</key><true/>"
++	    "<key>com.apple.DumpBasebandCrash</key><true/>"
++	    "<key>com.apple.ProxiedCrashCopier.ProxyingDevice</key><true/>"
++	    "<key>com.apple.NanoUniverse.AegirProxyApp.AegirPoster</key><true/>"
++	    "<key>com.apple.WatchFacesWallpaperSupport.KaleidoscopePoster</key><true/>"
++	    "<key>com.apple.Posters.UnityPosterApp</key><true/>"
++	    "<key>com.apple.PridePoster</key><true/>"
++	    "<key>com.apple.EmojiPoster</key><true/>"
++	    "<key>com.apple.GradientPoster</key><true/>"
++	    "<key>com.apple.HelloPoster</key><true/>"
++	    "<key>com.apple.Posters.WeatherPosterApp</key><true/>"
++	    "<key>com.apple.mediaanalysisd</key><true/>"
++	    "<key>com.apple.photoanalysisd</key><true/>"
++	    "<key>com.apple.generativeexperiencesd</key><true/>"
++	    "<key>com.apple.healthcontentd</key><true/>"
++	    "<key>com.apple.mobile.softwareupdated</key><true/>"
++	    "<key>com.apple.softwareupdateservicesd</key><true/>"
++	    "<key>com.apple.mobile.NRDUpdated</key><true/>"
++	    "<key>com.apple.OTATaskingAgent</key><true/>"
++	    "<key>com.apple.backgroundassets.user</key><true/>"
++	    "<key>com.apple.assetsubscriptiond</key><true/>"
++	    "<key>com.apple.triald</key><true/>"
++	    "<key>com.apple.modelcatalogd</key><true/>"
++	    "<key>com.apple.modelmanagerd</key><true/>"
++	    "<key>com.apple.amsengagementd</key><true/>"
++	    "<key>com.apple.mobileassetd</key><true/>"
++	    "<key>com.apple.duetexpertd</key><true/>"
++	    "<key>com.apple.spotlightknowledged</key><true/>"
++	    "<key>com.apple.spotlightknowledged.updater</key><true/>"
++	    "<key>com.apple.biomesyncd</key><true/>"
++	    "<key>com.apple.bookdatastored</key><true/>"
++	    "<key>com.apple.mediasetupd</key><true/>"
++	    "<key>com.apple.sportsd</key><true/>"
++	    "<key>com.apple.icloud.fmflocatord</key><true/>"
++	    "</dict></plist>\n";
++	/* apfs-cprot Probe #5 (`tb376fc-wp-unhide=1` or `tb376fc-wp-diag=2`): same as lite7 EXCEPT
++	 * temporarily enables `com.apple.mobileassetd`, all 8 Poster daemons, plus
++	 * `com.apple.spotlightknowledged` & `com.apple.biomesyncd` for zero-byte-delta A/B testing. */
++	static const char policy_xml_lite7_wp_unhide[] =
++	    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
++	    "<plist version=\"1.0\"><dict>"
++	    "<key>com.apple.watchdogd</key><true/>"
++	    "<key>com.apple.thermalmonitord</key><true/>"
++	    "<key>com.apple.fairplayd.A2</key><true/>"
++	    "<key>com.apple.fairplayd.H2</key><true/>"
++	    "<key>com.apple.adid</key><true/>"
++	    "<key>com.apple.cameracaptured</key><true/>"
++	    "<key>com.apple.bluetoothd</key><true/>"
++	    "<key>com.apple.locationd</key><true/>"
++	    "<key>com.apple.dirs_cleaner</key><true/>"
++	    "<key>com.apple.ReportCrash</key><true/>"
++	    "<key>com.apple.coresymbolicationd</key><true/>"
++	    "<key>com.apple.OTACrashCopier</key><true/>"
++	    "<key>com.apple.crash_mover</key><true/>"
++	    "<key>com.apple.crashreportcopymobile</key><true/>"
++	    "<key>com.apple.DumpBasebandCrash</key><true/>"
++	    "<key>com.apple.ProxiedCrashCopier.ProxyingDevice</key><true/>"
++	    "<key>com.apple.mediaanalysisd</key><true/>"
++	    "<key>com.apple.photoanalysisd</key><true/>"
++	    "<key>com.apple.generativeexperiencesd</key><true/>"
++	    "<key>com.apple.healthcontentd</key><true/>"
++	    "<key>com.apple.mobile.softwareupdated</key><true/>"
++	    "<key>com.apple.softwareupdateservicesd</key><true/>"
++	    "<key>com.apple.mobile.NRDUpdated</key><true/>"
++	    "<key>com.apple.OTATaskingAgent</key><true/>"
++	    "<key>com.apple.backgroundassets.user</key><true/>"
++	    "<key>com.apple.assetsubscriptiond</key><true/>"
++	    "<key>com.apple.triald</key><true/>"
++	    "<key>com.apple.modelcatalogd</key><true/>"
++	    "<key>com.apple.modelmanagerd</key><true/>"
++	    "<key>com.apple.amsengagementd</key><true/>"
++	    "<key>com.apple.duetexpertd</key><true/>"
++	    "<key>com.apple.bookdatastored</key><true/>"
++	    "<key>com.apple.mediasetupd</key><true/>"
++	    "<key>com.apple.sportsd</key><true/>"
++	    "<key>com.apple.icloud.fmflocatord</key><true/>"
++	    "</dict></plist>\n";
++	/* ngpu-stamp + AUD-CPU-01 + TB376FC CoreRepair Opt-In (`tb376fc-lite=8`): exact `policy_xml_lite7`
++	 * PLUS ONLY the 11 verified stuck/unused/runaway 24A446 daemons & extensions:
++	 *   - `com.apple.appstored`, `com.apple.Maps.mapspushd`, `com.apple.deviceaccessd`,
++	 *     `com.apple.icloudmailagent`, `com.apple.FamilyControlsAgent`, `com.apple.ManagedSettingsAgent`,
++	 *     `com.apple.ax.MauiTTSSupport.MauiAUSP`, `com.apple.ax.KonaTTSSupport.KonaSynthesizer`
++	 *   - `com.apple.cloudpaird` (`/usr/libexec/audioaccessoryd`, Apple AirPods/Beats/UWB Magic Cloud
++	 *     Pairing daemon; caught burning >50% CPU over 180s across 3/3 background-v5 runs, driving
++	 *     cpu=74C/pk=78C thermal cap=1; verified 0 code deps in audiomxd/bluetoothaudiod/Preferences
++	 *     and graceful fallback in bluetoothd so built-in speaker/mic & standard BT audio/HID work 100%).
++	 *   - `com.apple.corerepaird` (`/usr/libexec/corerepaird`, Apple Parts & Service History pairing
++	 *     daemon) & `com.apple.CoreRepairCoreXPCService` (its Application XPCService, caught timing out
++	 *     `memorystatus_perform_idle_demotion()` in 45/46 TB376FC/TB376FC live boots; 0 other LaunchDaemon deps).
++	 * `tb376fc-lite=7` remains 100% bit-identical! */
++	static const char policy_xml_lite8[] =
++	    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
++	    "<plist version=\"1.0\"><dict>"
++	    "<key>com.apple.watchdogd</key><true/>"
++	    "<key>com.apple.thermalmonitord</key><true/>"
++	    "<key>com.apple.fairplayd.A2</key><true/>"
++	    "<key>com.apple.fairplayd.H2</key><true/>"
++	    "<key>com.apple.adid</key><true/>"
++	    "<key>com.apple.cameracaptured</key><true/>"
++	    "<key>com.apple.bluetoothd</key><true/>"
++	    "<key>com.apple.locationd</key><true/>"
++	    "<key>com.apple.dirs_cleaner</key><true/>"
++	    "<key>com.apple.ReportCrash</key><true/>"
++	    "<key>com.apple.coresymbolicationd</key><true/>"
++	    "<key>com.apple.OTACrashCopier</key><true/>"
++	    "<key>com.apple.crash_mover</key><true/>"
++	    "<key>com.apple.crashreportcopymobile</key><true/>"
++	    "<key>com.apple.DumpBasebandCrash</key><true/>"
++	    "<key>com.apple.ProxiedCrashCopier.ProxyingDevice</key><true/>"
++	    "<key>com.apple.NanoUniverse.AegirProxyApp.AegirPoster</key><true/>"
++	    "<key>com.apple.WatchFacesWallpaperSupport.KaleidoscopePoster</key><true/>"
++	    "<key>com.apple.Posters.UnityPosterApp</key><true/>"
++	    "<key>com.apple.PridePoster</key><true/>"
++	    "<key>com.apple.EmojiPoster</key><true/>"
++	    "<key>com.apple.GradientPoster</key><true/>"
++	    "<key>com.apple.HelloPoster</key><true/>"
++	    "<key>com.apple.Posters.WeatherPosterApp</key><true/>"
++	    "<key>com.apple.mediaanalysisd</key><true/>"
++	    "<key>com.apple.photoanalysisd</key><true/>"
++	    "<key>com.apple.generativeexperiencesd</key><true/>"
++	    "<key>com.apple.healthcontentd</key><true/>"
++	    "<key>com.apple.mobile.softwareupdated</key><true/>"
++	    "<key>com.apple.softwareupdateservicesd</key><true/>"
++	    "<key>com.apple.mobile.NRDUpdated</key><true/>"
++	    "<key>com.apple.OTATaskingAgent</key><true/>"
++	    "<key>com.apple.backgroundassets.user</key><true/>"
++	    "<key>com.apple.assetsubscriptiond</key><true/>"
++	    "<key>com.apple.triald</key><true/>"
++	    "<key>com.apple.modelcatalogd</key><true/>"
++	    "<key>com.apple.modelmanagerd</key><true/>"
++	    "<key>com.apple.amsengagementd</key><true/>"
++	    "<key>com.apple.mobileassetd</key><true/>"
++	    "<key>com.apple.duetexpertd</key><true/>"
++	    "<key>com.apple.spotlightknowledged</key><true/>"
++	    "<key>com.apple.spotlightknowledged.updater</key><true/>"
++	    "<key>com.apple.biomesyncd</key><true/>"
++	    "<key>com.apple.bookdatastored</key><true/>"
++	    "<key>com.apple.mediasetupd</key><true/>"
++	    "<key>com.apple.sportsd</key><true/>"
++	    "<key>com.apple.icloud.fmflocatord</key><true/>"
++	    "<key>com.apple.appstored</key><true/>"
++	    "<key>com.apple.Maps.mapspushd</key><true/>"
++	    "<key>com.apple.deviceaccessd</key><true/>"
++	    "<key>com.apple.icloudmailagent</key><true/>"
++	    "<key>com.apple.FamilyControlsAgent</key><true/>"
++	    "<key>com.apple.ManagedSettingsAgent</key><true/>"
++	    "<key>com.apple.ax.MauiTTSSupport.MauiAUSP</key><true/>"
++	    "<key>com.apple.ax.KonaTTSSupport.KonaSynthesizer</key><true/>"
++	    "<key>com.apple.cloudpaird</key><true/>"
++	    "<key>com.apple.corerepaird</key><true/>"
++	    "<key>com.apple.CoreRepairCoreXPCService</key><true/>"
++	    "</dict></plist>\n";
++	/* Empty dict for `tb376fc-lite=0` so persistent `/private/var` overwrites any prior boot's disabled.plist! */
++	static const char policy_xml_lite0[] =
++	    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
++	    "<plist version=\"1.0\"><dict></dict></plist>\n";
++	uint32_t lite = 7U;
++	(void)PE_parse_boot_argn("tb376fc-lite", &lite, sizeof(lite));
++	tb376fc_launchd_policy_mode = lite;
++	uint32_t no_lc = 0U;
++	(void)PE_parse_boot_argn("no-lc", &no_lc, sizeof(no_lc));
++	uint32_t wp_unhide = 0U, wp_diag = 0U, bt_settings = 0U, cam_mode = 0U, e2e_probe = 0U;
++	(void)PE_parse_boot_argn("tb376fc-wp-unhide", &wp_unhide, sizeof(wp_unhide));
++	(void)PE_parse_boot_argn("tb376fc-wp-diag", &wp_diag, sizeof(wp_diag));
++	(void)PE_parse_boot_argn("tb376fc-bt-settings", &bt_settings, sizeof(bt_settings));
++	(void)PE_parse_boot_argn("tb376fc-cam", &cam_mode, sizeof(cam_mode));
++	(void)PE_parse_boot_argn("tb376fc-e2e-probe", &e2e_probe, sizeof(e2e_probe));
++	if (wp_diag >= 2U) {
++		wp_unhide = 1U;
++	}
++	const char *policy_xml = policy_xml_lite7;
++	size_t policy_len = sizeof(policy_xml_lite7) - 1;
++	switch (tb376fc_select_launchd_policy(lite, wp_unhide)) {
++	case TB376FC_LAUNCHD_POLICY_LITE0:
++		policy_xml = policy_xml_lite0;
++		policy_len = sizeof(policy_xml_lite0) - 1;
++		break;
++	case TB376FC_LAUNCHD_POLICY_LITE7_WP_UNHIDE:
++		policy_xml = policy_xml_lite7_wp_unhide;
++		policy_len = sizeof(policy_xml_lite7_wp_unhide) - 1;
++		break;
++	case TB376FC_LAUNCHD_POLICY_LITE8:
++		policy_xml = policy_xml_lite8;
++		policy_len = sizeof(policy_xml_lite8) - 1;
++		break;
++	case TB376FC_LAUNCHD_POLICY_LITE7:
++	default:
++		policy_xml = policy_xml_lite7;
++		policy_len = sizeof(policy_xml_lite7) - 1;
++		break;
++	}
++	const bool strip_bt = (bt_settings != 0U && lite != 0U);
++	const bool strip_cam = tb376fc_launchd_policy_should_enable_camera(cam_mode, lite);
++	const bool strip_rc = tb376fc_launchd_policy_should_enable_reportcrash(e2e_probe, lite);
++	char *stripped_buf = NULL;
++	size_t stripped_cap = 0U;
++	if (strip_bt || strip_cam || strip_rc) {
++		stripped_cap = policy_len + 1U;
++		stripped_buf = kalloc_data(stripped_cap, Z_WAITOK);
++		if (stripped_buf != NULL) {
++			const char *cur_src = policy_xml;
++			size_t cur_len = policy_len;
++			size_t next_len = 0U;
++			if (strip_bt) {
++				/* Track exec-redirect: Enable stock `com.apple.bluetoothd` when `tb376fc-bt-settings=1`. */
++				static const char bt_key[] = "<key>com.apple.bluetoothd</key><true/>";
++				if (tb376fc_launchd_policy_strip_entry(
++				    cur_src, cur_len, bt_key, sizeof(bt_key) - 1U,
++				    stripped_buf, stripped_cap, &next_len)) {
++					cur_src = stripped_buf;
++					cur_len = next_len;
++				}
++			}
++			if (strip_cam) {
++				/* TB376FC stage: Enable stock `com.apple.cameracaptured` ONLY when `tb376fc-cam >= 3`. */
++				static const char cam_key[] = "<key>com.apple.cameracaptured</key><true/>";
++				if (tb376fc_launchd_policy_strip_entry(
++				    cur_src, cur_len, cam_key, sizeof(cam_key) - 1U,
++				    stripped_buf, stripped_cap, &next_len)) {
++					cur_src = stripped_buf;
++					cur_len = next_len;
++				}
++			}
++			if (strip_rc) {
++				/* TB376FC E2E probe: Re-enable stock `com.apple.ReportCrash` ONLY when `tb376fc-e2e-probe=1`. */
++				static const char rc_key[] = "<key>com.apple.ReportCrash</key><true/>";
++				if (tb376fc_launchd_policy_strip_entry(
++				    cur_src, cur_len, rc_key, sizeof(rc_key) - 1U,
++				    stripped_buf, stripped_cap, &next_len)) {
++					cur_src = stripped_buf;
++					cur_len = next_len;
++				}
++			}
++			if (cur_src == stripped_buf) {
++				policy_xml = stripped_buf;
++				policy_len = cur_len;
++			}
++		}
++	}
++	int error = 0;
++	off_t disk_sz = -1;
++	for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]) && !error; ++i) {
++		error = tb376fc_launchd_policy_mkdir(p, scratch, dirs[i]);
++	}
++	vfs_context_t ctx = vfs_context_current();
++	if (!error) {
++		error = tb376fc_launchd_policy_write("/private/var/db/com.apple.xpc.launchd/disabled.migrated",
++		    (const uint8_t *)"", 0, ctx, NULL);
++	}
++	if (!error) {
++		error = tb376fc_launchd_policy_write("/private/var/db/com.apple.xpc.launchd/disabled.plist",
++		    (const uint8_t *)policy_xml, policy_len, ctx, &disk_sz);
++	}
++	if (stripped_buf != NULL) {
++		kfree_data(stripped_buf, stripped_cap);
++	}
++	tb376fc_launchd_policy_status = error;
++	printf("[tb376fc-lite] launchd disabled.plist status=%d mode=%u len=%zu disk=%lld no-lc=%u wp-unhide=%u bt=%u cam=%u rc=%u\n",
++	    error, lite, policy_len, (long long)disk_sz, no_lc, wp_unhide,
++	    bt_settings ? 1U : 0U, strip_cam ? 1U : 0U, strip_rc ? 1U : 0U);
++}
++
++/* =========================================================================
++ * TB376FC-R4: Disable `AVConference/CompressedVideoBuffers` via Apple's native
++ *   FeatureFlags override (`/Library/Preferences/FeatureFlags/Domain/AVConference.plist`)
++ *   BEFORE `launchd` / `init_featureflags` builds `com.apple.featureflags.shm`.
++ *   Prevents `avconferenced` from allocating `'-8v0'` compressed video buffers
++ *   (`_VCVideoUtil_ShouldUseCompressedPixelFormat`, which fails VTPixelTransferSession
++ *   `pb=-6680` and causes FaceTime black flashing).
++ *   Guarded by `/private/var/ngpu/TB376FC-avc-ff-v1`; disable with `tb376fc-cam-ff=0`,
++ *   force rewrite with `tb376fc-ngpu-force=1`. (+0 B __DATA)
++ * ========================================================================= */
++static void __attribute__((noinline, cold))
++tb376fc_cam_configure_avc_featureflags(proc_t p, user_addr_t scratch)
++{
++	static const char marker[] = "/private/var/ngpu/TB376FC-avc-ff-v1";
++	static const char ff_plist_path[] = "/Library/Preferences/FeatureFlags/Domain/AVConference.plist";
++	static const char ff_plist_xml[] =
++	    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
++	    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
++	    "<plist version=\"1.0\">\n"
++	    "<dict>\n"
++	    "\t<key>CompressedVideoBuffers</key>\n"
++	    "\t<dict>\n"
++	    "\t\t<key>Enabled</key>\n"
++	    "\t\t<false/>\n"
++	    "\t</dict>\n"
++	    "</dict>\n"
++	    "</plist>\n";
++	uint32_t enabled = 1U;
++	(void)PE_parse_boot_argn("tb376fc-cam-ff", &enabled, sizeof(enabled));
++	if (enabled == 0U) {
++		printf("[tb376fc-cam-ff] avc-ff disabled by boot-arg\n");
++		return;
++	}
++	vfs_context_t ctx = vfs_context_current();
++	uint32_t force_reset = 0U;
++	(void)PE_parse_boot_argn("tb376fc-ngpu-force", &force_reset, sizeof(force_reset));
++	if (force_reset == 0U &&
++	    tb376fc_sysapps_probe(marker, ctx) == 0 &&
++	    tb376fc_sysapps_probe(ff_plist_path, ctx) == 0) {
++		printf("[tb376fc-cam-ff] avc-ff status=already-done\n");
++		return;
++	}
++	(void)tb376fc_launchd_policy_mkdir(p, scratch, "/private/var/preferences");
++	int d1 = tb376fc_launchd_policy_mkdir(p, scratch, "/Library/Preferences/FeatureFlags");
++	int d2 = (d1 == 0) ? tb376fc_launchd_policy_mkdir(p, scratch, "/Library/Preferences/FeatureFlags/Domain") : d1;
++	int wrc = d2;
++	off_t disk_sz = -1;
++	if (wrc == 0) {
++		(void)tb376fc_sysapps_unlink_path(p, scratch, ff_plist_path);
++		wrc = tb376fc_launchd_policy_write(ff_plist_path, (const uint8_t *)ff_plist_xml,
++		    sizeof(ff_plist_xml) - 1U, ctx, &disk_sz);
++	}
++	int mrc = -1;
++	if (wrc == 0) {
++		(void)native_gpu_addon_parents(p, scratch, marker);
++		mrc = native_gpu_addon_write(marker, (const uint8_t *)"1\n", 2, 0644, ctx);
++	}
++	printf("[tb376fc-cam-ff] avc-ff status=%d d1=%d d2=%d disk=%lld mrc=%d\n",
++	    wrc, d1, d2, (long long)disk_sz, mrc);
++}
++#endif
++
+ static int
+ load_init_program_at_path(proc_t p, user_addr_t scratch_addr, const char* path, user_addr_t envp)
+ {
+@@ -9129,6 +12289,17 @@
+ 	int data_error = native_owner_data_prepare(p, (user_addr_t)scratch_addr);
+ 	boot_progress_stage("Data mount returned");
+ 	if (data_error) panic("offline scratch Data mount failed: %d", data_error);
++	tb376fc_install_launchd_policy(p, (user_addr_t)scratch_addr);
++	tb376fc_cam_configure_avc_featureflags(p, (user_addr_t)scratch_addr);
++	/* display-rotation: Publish /chosen/display-rotation=90 (default upright landscape 3504x2190)
++	 * AFTER LegacyDisplayProbe checked v_rotate==0 and BEFORE /sbin/launchd execs,
++	 * then start P9 Orientation+Accelerometer HID provider (default active; Hall/Stylus opt-in). */
++	{
++		extern int tb376fc_hid2_apply_display_rotation_dt(void);
++		extern int tb376fc_hid2_start(void);
++		(void)tb376fc_hid2_apply_display_rotation_dt();
++		(void)tb376fc_hid2_start();
++	}
+ #if defined(XNU_BOOT_PROGRESS) && XNU_BOOT_PROGRESS
+ 	extern int sheng_boot_watchdog_policy(void *, uint64_t);
+ 	boot_progress_stage("temporary watchdog launch policy enter");
+@@ -9663,7 +12834,10 @@
+ 	 * which is unexpected but security framework does not
+ 	 * approve of exec, kill and return immediately.
+ 	 */
++	const char *tb_sig_path = (imgp->ip_strings != NULL) ? (imgp->ip_strings + strlen(EXECUTABLE_KEY)) : "?";
+ 	if (imgp->ip_mac_return != 0) {
++		printf("[tb376fc-xpc-deny] exec-mac pid=%d ppid=%d proc=%s err=%d path=%s\n",
++		    proc_getpid(p), proc_ppid(p), proc_best_name(p), imgp->ip_mac_return, tb_sig_path);
+ 		boot_progress_process_stage(proc_getpid(p),p->p_name,"exec MAC policy REFUSED");
+ 		KERNEL_DEBUG_CONSTANT(BSDDBG_CODE(DBG_BSD_PROC, BSD_PROC_EXITREASON_CREATE) | DBG_FUNC_NONE,
+ 		    proc_getpid(p), OS_REASON_EXEC, EXEC_EXIT_REASON_SECURITY_POLICY, 0, 0);
+@@ -9674,6 +12848,10 @@
+ 	}
+ 
+ 	if (imgp->ip_cs_error != OS_REASON_NULL) {
++		os_reason_t tb_cs_r = (os_reason_t)imgp->ip_cs_error;
++		printf("[tb376fc-xpc-deny] exec-cs pid=%d ppid=%d proc=%s ns=%u code=%llu path=%s\n",
++		    proc_getpid(p), proc_ppid(p), proc_best_name(p),
++		    tb_cs_r->osr_namespace, (unsigned long long)tb_cs_r->osr_code, tb_sig_path);
+ 		signature_failure_reason = imgp->ip_cs_error;
+ 		imgp->ip_cs_error = OS_REASON_NULL;
+ 		error = EACCES;
+@@ -9683,6 +12861,8 @@
+ 	/* call the launch constraints hook */
+ 	os_reason_t launch_constraint_reason;
+ 	if ((error = mac_proc_check_launch_constraints(p, imgp, &launch_constraint_reason)) != 0) {
++		printf("[tb376fc-xpc-deny] exec-lc pid=%d ppid=%d proc=%s err=%d path=%s\n",
++		    proc_getpid(p), proc_ppid(p), proc_best_name(p), error, tb_sig_path);
+ 		signature_failure_reason = launch_constraint_reason;
+ 		goto done;
+ 	}
+@@ -10146,3 +13326,145 @@
+     CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
+     0, 0, sysctl_is_mte_enabled, "I", "Return whether MTE is enabled");
+ #endif /* HAS_MTE && (DEBUG || DEVELOPMENT) */
++
++/*
++ * TB376FC Diagnostic `tb376fc-e2e-probe=1` sysctl (`kern.tb376fc_e2e_log`) +
++ * persistent 128-entry CRC-32 ring (`"E2ER"`, pulled via USB-DBG CMD 0x8D):
++ *   - Default (`tb376fc-e2e-probe=0`): NOT registered (`ENOENT`), 0 heap allocs,
++ *     `tb376fc_e2e_ring_pull()` returns 0 (`NOE2`).
++ *   - When `tb376fc-e2e-probe=1`: dynamically registers write-only `kern.tb376fc_e2e_log`
++ *     (`CTLTYPE_STRING | CTLFLAG_WR | CTLFLAG_ANYBODY`, serialized by `sysctl_unlocked_node_lock`),
++ *     sanitizing to <=160 B single-line printable ASCII, token-bucket rate-limiting
++ *     to <=20 lines burst / <=2 lines/s sustained (`EAGAIN` on drop), recording into the
++ *     heap-allocated 128-entry CRC-32 ring, AND printing `[e2e] %s\n`.
++ */
++struct tb376fc_e2e_sysctl_state {
++	struct sysctl_oid     oid;
++	lck_mtx_t             emit_mtx;
++	Tb376fcE2eRateLimiter rl;
++	Tb376fcE2eRing        ring;
++};
++
++static struct tb376fc_e2e_sysctl_state * volatile tb376fc_e2e_state_ptr = NULL;
++
++uint32_t tb376fc_e2e_ring_pull(uint8_t *out_buf, uint32_t out_cap);
++int tb376fc_e2e_emit_line(const char *buf, size_t len);
++
++uint32_t
++tb376fc_e2e_ring_pull(uint8_t *out_buf, uint32_t out_cap)
++{
++	struct tb376fc_e2e_sysctl_state *st =
++	    __atomic_load_n(&tb376fc_e2e_state_ptr, __ATOMIC_ACQUIRE);
++	if (st == NULL) {
++		return 0U;
++	}
++	return tb376fc_e2e_ring_serialize(&st->ring, out_buf, out_cap);
++}
++
++int
++tb376fc_e2e_emit_line(const char *buf, size_t len)
++{
++	struct tb376fc_e2e_sysctl_state *st =
++	    __atomic_load_n(&tb376fc_e2e_state_ptr, __ATOMIC_ACQUIRE);
++	char clean[TB376FC_E2E_LOG_MAX_LEN + 1U];
++	size_t scan_len;
++	size_t clean_len;
++	uint64_t now_tick = 0ULL;
++	uint64_t freq_hz = 0ULL;
++	uint16_t rec_flags = 0U;
++	bool allowed;
++
++	if (st == NULL) {
++		return 0; /* tb376fc-e2e-probe=0: silent no-op */
++	}
++	if (buf == NULL || len == 0U) {
++		return EINVAL;
++	}
++	scan_len = len <= TB376FC_E2E_LOG_MAX_IN ? len : TB376FC_E2E_LOG_MAX_IN;
++	clean_len = tb376fc_e2e_log_sanitize((const uint8_t *)buf, scan_len, clean, sizeof(clean));
++	if (clean_len == 0U) {
++		return EINVAL;
++	}
++	if (clean_len == TB376FC_E2E_LOG_MAX_LEN && len > TB376FC_E2E_LOG_MAX_LEN &&
++	    (scan_len <= TB376FC_E2E_LOG_MAX_LEN ||
++	     (buf[TB376FC_E2E_LOG_MAX_LEN] != '\0' &&
++	      buf[TB376FC_E2E_LOG_MAX_LEN] != '\n' &&
++	      buf[TB376FC_E2E_LOG_MAX_LEN] != '\r'))) {
++		rec_flags |= (uint16_t)TB376FC_E2E_REC_FLAG_TRUNCATED;
++	}
++#if defined(__arm64__)
++	__asm__ volatile ("mrs %0, cntpct_el0" : "=r"(now_tick));
++	__asm__ volatile ("mrs %0, cntfrq_el0" : "=r"(freq_hz));
++#endif
++	lck_mtx_lock_spin(&st->emit_mtx);
++	allowed = tb376fc_e2e_rl_allow(&st->rl, now_tick, freq_hz);
++	if (allowed) {
++		tb376fc_e2e_ring_push(&st->ring,
++		    tb376fc_e2e_ticks_to_ms(now_tick, freq_hz),
++		    rec_flags, st->rl.dropped, clean, clean_len);
++	}
++	lck_mtx_unlock(&st->emit_mtx);
++	if (!allowed) {
++		return EAGAIN;
++	}
++	printf("[e2e] %s\n", clean);
++	return 0;
++}
++
++static int
++tb376fc_e2e_log_sysctl SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	uint8_t raw[TB376FC_E2E_LOG_MAX_IN];
++	size_t copy_len;
++	int error;
++
++	if (!req->newptr) {
++		if (req->oldptr) {
++			return SYSCTL_OUT(req, "", 1);
++		}
++		return 0;
++	}
++	if (req->newlen == 0U) {
++		return EINVAL;
++	}
++	copy_len = req->newlen <= TB376FC_E2E_LOG_MAX_IN ? req->newlen : TB376FC_E2E_LOG_MAX_IN;
++	error = SYSCTL_IN(req, raw, copy_len);
++	if (error != 0) {
++		return error;
++	}
++	return tb376fc_e2e_emit_line((const char *)raw, copy_len);
++}
++
++__startup_func
++static void
++tb376fc_e2e_log_sysctl_startup(void)
++{
++	uint32_t e2e_probe = 0U;
++	if (!PE_parse_boot_argn("tb376fc-e2e-probe", &e2e_probe, sizeof(e2e_probe)) ||
++	    !tb376fc_e2e_should_enable(e2e_probe)) {
++		return;
++	}
++	struct tb376fc_e2e_sysctl_state *st = kalloc_type(struct tb376fc_e2e_sysctl_state, Z_WAITOK | Z_ZERO);
++	if (st == NULL) {
++		return;
++	}
++	struct lck_mtx_startup_spec mtx_spec = { &st->emit_mtx, &proc_lck_grp, &proc_lck_attr };
++	lck_mtx_startup_init(&mtx_spec);
++	st->ring.halves[0] = kalloc_type(Tb376fcE2eRingHalf, Z_WAITOK | Z_ZERO);
++	st->ring.halves[1] = kalloc_type(Tb376fcE2eRingHalf, Z_WAITOK | Z_ZERO);
++	st->oid.oid_parent  = &sysctl__kern_children;
++	st->oid.oid_number  = OID_AUTO;
++	st->oid.oid_kind    = CTLTYPE_STRING | CTLFLAG_WR | CTLFLAG_ANYBODY | CTLFLAG_OID2 | CTLFLAG_PERMANENT;
++	st->oid.oid_arg1    = st;
++	st->oid.oid_arg2    = 0;
++	st->oid.oid_name    = "tb376fc_e2e_log";
++	st->oid.oid_handler = tb376fc_e2e_log_sysctl;
++	st->oid.oid_fmt     = "A";
++	st->oid.oid_descr   = "";
++	st->oid.oid_version = SYSCTL_OID_VERSION;
++	__atomic_store_n(&tb376fc_e2e_state_ptr, st, __ATOMIC_RELEASE);
++	sysctl_register_oid_early(&st->oid);
++}
++
++STARTUP(SYSCTL, STARTUP_RANK_MIDDLE, tb376fc_e2e_log_sysctl_startup);

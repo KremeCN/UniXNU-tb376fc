@@ -1,0 +1,193 @@
+diff --git a/bsd/kern/tb376fc_crash_diag.h b/bsd/kern/tb376fc_crash_diag.h
+new file mode 100644
+--- /dev/null
++++ b/bsd/kern/tb376fc_crash_diag.h
+@@ -0,0 +1,104 @@
++/*
++ * TB376FC CRASH-CHRONO-01: Pure-logic crash-diagnostic backtrace & noise filter helpers
++ * for `kern_exit.c` (`[tb376fc-crash-diag]` / `[tb376fc-crash-bt]`).
++ *
++ * Strictly freestanding ISO C11 (zero kernel headers, zero global mutable state,
++ * +0 B __DATA overhead) so the exact same logic is host-tested under ASan+UBSan
++ * and cross-checked with `-std=c11 -pedantic -mgeneral-regs-only`.
++ */
++#ifndef TB376FC_CRASH_DIAG_H
++#define TB376FC_CRASH_DIAG_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++enum {
++	TB376FC_CRASH_DIAG_BT_MAX         = 6U,
++	TB376FC_CRASH_DIAG_MAX_LOGGED     = 16U,
++	TB376FC_CRASH_DIAG_BT_EXTRA_MAX   = 8U,
++	TB376FC_CRASH_DIAG_CORPSE_CAP_MAX = 32U,
++	TB376FC_OS_REASON_LIBXPC          = 7U
++};
++
++#define TB376FC_LIBXPC_CODE_BENIGN_FILTER ((uint64_t)3ULL)
++
++/* Clamp `tb376fc-corpse-cap=<N>` boot-arg identically to P8/TB376FC (0..32). */
++static inline int
++tb376fc_crash_diag_clamp_cap(uint32_t raw_boot_arg)
++{
++	if (raw_boot_arg > (uint32_t)TB376FC_CRASH_DIAG_CORPSE_CAP_MAX) {
++		return (int)TB376FC_CRASH_DIAG_CORPSE_CAP_MAX;
++	}
++	return (int)raw_boot_arg;
++}
++
++/*
++ * Filter known benign stock iPadOS 27 OS_REASON_LIBXPC (rns=7, rcode=3)
++ * termination noise from `[tb376fc-crash-diag]` logging while preserving corpse
++ * suppression under `tb376fc-corpse-cap=0`.
++ */
++static inline bool
++tb376fc_crash_diag_is_benign_noise(uint32_t r_ns, uint64_t r_code)
++{
++	return (r_ns == (uint32_t)TB376FC_OS_REASON_LIBXPC) &&
++	       (r_code == TB376FC_LIBXPC_CODE_BENIGN_FILTER);
++}
++
++/* Decide whether to emit the primary `[tb376fc-crash-diag]` line for `dseq`. */
++static inline bool
++tb376fc_crash_diag_should_log_main(uint32_t r_ns, uint64_t r_code, uint32_t dseq)
++{
++	if (tb376fc_crash_diag_is_benign_noise(r_ns, r_code)) {
++		return false;
++	}
++	return (dseq >= 1U) && (dseq <= (uint32_t)TB376FC_CRASH_DIAG_MAX_LOGGED);
++}
++
++/*
++ * Decide whether to emit the follow-up `[tb376fc-crash-bt]` caller-frame line
++ * (`bt2..bt5`, capped to the first 8 real crashes so serial logs stay lean).
++ * Emits whenever >2 frames were captured OR `backtrace_user()` reported a walk
++ * error so partial/truncated arm64e stacks remain visible.
++ */
++static inline bool
++tb376fc_crash_diag_should_log_bt_extra(uint32_t dseq, int bt_err, unsigned int bt_fc)
++{
++	if (dseq < 1U || dseq > (uint32_t)TB376FC_CRASH_DIAG_BT_EXTRA_MAX) {
++		return false;
++	}
++	return (bt_fc > 2U) || (bt_err != 0);
++}
++
++/* Fixed-size stack buffer for arm64e user backtrace capture (zero -Wunsafe-buffer-usage). */
++typedef struct {
++	uintptr_t frames[TB376FC_CRASH_DIAG_BT_MAX];
++} tb376fc_crash_bt_buf_t;
++
++/*
++ * Bounds-checked frame accessor over the `bt_fc` valid frames returned by
++ * `backtrace_user()` (which only increments `frame_index` after capturing a
++ * valid, PAC-stripped frame, even if a later frame faults with `btui_error`).
++ */
++static inline uint64_t
++tb376fc_crash_diag_bt_frame(const tb376fc_crash_bt_buf_t *buf, unsigned int bt_fc,
++    unsigned int idx)
++{
++	unsigned int valid = (bt_fc < (unsigned int)TB376FC_CRASH_DIAG_BT_MAX)
++	    ? bt_fc
++	    : (unsigned int)TB376FC_CRASH_DIAG_BT_MAX;
++	if (buf == NULL || idx >= valid) {
++		return 0ULL;
++	}
++	switch (idx) {
++	case 0U: return (uint64_t)buf->frames[0];
++	case 1U: return (uint64_t)buf->frames[1];
++	case 2U: return (uint64_t)buf->frames[2];
++	case 3U: return (uint64_t)buf->frames[3];
++	case 4U: return (uint64_t)buf->frames[4];
++	case 5U: return (uint64_t)buf->frames[5];
++	default: return 0ULL;
++	}
++}
++
++#endif /* TB376FC_CRASH_DIAG_H */
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -88,6 +88,7 @@
+ #include <sys/resource.h>
+ #include <sys/kernel.h>
+ #include <sys/wait.h>
++#include "tb376fc_crash_diag.h"
+ #include <sys/file_internal.h>
+ #include <sys/vnode_internal.h>
+ #include <sys/syslog.h>
+@@ -124,6 +125,7 @@
+ #include <kern/kalloc.h>
+ #include <kern/task.h>
+ #include <corpses/task_corpse.h>
++#include <pexpert/pexpert.h>
+ #include <kern/thread.h>
+ #include <kern/thread_call.h>
+ #include <kern/sched_prim.h>
+@@ -2186,6 +2188,64 @@
+ 
+ 	/* stash the usage into corpse data if making_corpse == true */
+ 	if (create_corpse == TRUE) {
++		/* TB376FC corpse-cap: Eliminate corpse/ReportCrash storms
++		 * (`Too many corpses being created`) while logging compact rate-limited
++		 * crash diagnostics (sig/exc/code/sub/reason/pc/lr + bt2..bt5 for dseq<=8)
++		 * and filtering benign OS_REASON_LIBXPC (rns=7, rcode=3) noise.
++		 * Boot-arg `tb376fc-corpse-cap=<N>` (default 0: suppress VM corpse clones). */
++		static int tb376fc_corpse_cap_cached = -1;
++		static uint32_t tb376fc_corpses_created = 0U;
++		static uint32_t tb376fc_corpses_suppressed = 0U;
++		static uint32_t tb376fc_crash_diag_logged = 0U;
++		int cap = tb376fc_corpse_cap_cached;
++		if (__improbable(cap < 0)) {
++			uint32_t v = 0U;
++			(void)PE_parse_boot_argn("tb376fc-corpse-cap", &v, sizeof(v));
++			cap = tb376fc_crash_diag_clamp_cap(v);
++			tb376fc_corpse_cap_cached = cap;
++		}
++		bool suppress_corpse = (cap == 0);
++		if (!suppress_corpse) {
++			uint32_t prev = __atomic_fetch_add(&tb376fc_corpses_created, 1U, __ATOMIC_RELAXED);
++			if (prev >= (uint32_t)cap) {
++				suppress_corpse = true;
++			}
++		}
++		uint32_t sup_cnt = suppress_corpse ?
++		    __atomic_add_fetch(&tb376fc_corpses_suppressed, 1U, __ATOMIC_RELAXED) :
++		    __atomic_load_n(&tb376fc_corpses_suppressed, __ATOMIC_RELAXED);
++		const uint32_t r_ns = PROC_HAS_EXITREASON(p) ? p->p_exit_reason->osr_namespace : 0U;
++		const uint64_t r_code = PROC_HAS_EXITREASON(p) ? p->p_exit_reason->osr_code : 0ULL;
++		if (!tb376fc_crash_diag_is_benign_noise(r_ns, r_code)) {
++			uint32_t dseq = __atomic_add_fetch(&tb376fc_crash_diag_logged, 1U, __ATOMIC_RELAXED);
++			if (tb376fc_crash_diag_should_log_main(r_ns, r_code, dseq)) {
++				tb376fc_crash_bt_buf_t dbg_bt = {{0, 0, 0, 0, 0, 0}};
++				struct backtrace_user_info dbg_bti = BTUINFO_INIT;
++				unsigned int dbg_fc = backtrace_user(dbg_bt.frames, TB376FC_CRASH_DIAG_BT_MAX, NULL, &dbg_bti);
++				const uint64_t dbg_pc = tb376fc_crash_diag_bt_frame(&dbg_bt, dbg_fc, 0U);
++				const uint64_t dbg_lr = tb376fc_crash_diag_bt_frame(&dbg_bt, dbg_fc, 1U);
++				printf("[tb376fc-crash-diag] #%u pid=%d proc=%s sig=%d exc=%d code=0x%llx sub=0x%llx rns=%u rcode=0x%llx pc=0x%llx lr=0x%llx cap=%d sup=%u\n",
++				    dseq, proc_getpid(p), p->p_comm, WTERMSIG(rv), (int)etype,
++				    (unsigned long long)saved_code, (unsigned long long)subcode,
++				    r_ns, (unsigned long long)r_code,
++				    (unsigned long long)dbg_pc, (unsigned long long)dbg_lr,
++				    cap, sup_cnt);
++				if (tb376fc_crash_diag_should_log_bt_extra(dseq, dbg_bti.btui_error, dbg_fc)) {
++					printf("[tb376fc-crash-bt] #%u pid=%d proc=%s fc=%u err=%d bt2=0x%llx bt3=0x%llx bt4=0x%llx bt5=0x%llx\n",
++					    dseq, proc_getpid(p), p->p_comm, dbg_fc, dbg_bti.btui_error,
++					    (unsigned long long)tb376fc_crash_diag_bt_frame(&dbg_bt, dbg_fc, 2U),
++					    (unsigned long long)tb376fc_crash_diag_bt_frame(&dbg_bt, dbg_fc, 3U),
++					    (unsigned long long)tb376fc_crash_diag_bt_frame(&dbg_bt, dbg_fc, 4U),
++					    (unsigned long long)tb376fc_crash_diag_bt_frame(&dbg_bt, dbg_fc, 5U));
++				}
++			}
++		}
++		if (suppress_corpse) {
++			create_corpse = FALSE;
++		}
++	}
++
++	if (create_corpse == TRUE) {
+ 		kr = task_mark_corpse(task);
+ 		if (kr != KERN_SUCCESS) {
+ 			if (kr == KERN_NO_SPACE) {

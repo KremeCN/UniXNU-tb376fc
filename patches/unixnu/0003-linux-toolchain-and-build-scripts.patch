@@ -1,0 +1,944 @@
+diff --git a/scripts/build-fileset-release-reference.py b/scripts/build-fileset-release-reference.py
+index 2e87000..5e94219 100644
+--- a/scripts/build-fileset-release-reference.py
++++ b/scripts/build-fileset-release-reference.py
+@@ -8,6 +8,7 @@ import hashlib
+ import argparse
+ import fnmatch
+ from pathlib import Path
++import platform
+ import subprocess
+ 
+ 
+@@ -97,7 +98,7 @@ def main():
+             ('UNIXNU_XNU_VERSION', '12377.121.6'))},
+         'compiler': subprocess.check_output(['xcrun', 'clang', '--version'], text=True),
+         'environment': {name: value for name, value in os.environ.items()
+-                        if name.startswith(('XNU_', 'RC_', 'CCC_')) or name in ('CC', 'CXX', 'LD')},
++                        if name.startswith(('XNU_', 'RC_', 'CCC_', 'CROSS_')) or name in ('CC', 'CXX', 'LD')},
+     }
+     if reusable(final, cache_record, inputs):
+         print(f'reference inputs and digest match ({mode}): {final}')
+@@ -125,6 +126,8 @@ def main():
+     env = dict(os.environ, KERNEL_SDKROOT=str(sdk),
+                XNU_AVAILABILITY_PL=str(sdk/'usr/local/libexec/availability.pl'))
+     flags = '-Wno-reserved-identifier -Wno-pre-c11-compat -Wno-missing-designated-field-initializers -Wno-suggest-override -Wno-unnecessary-virtual-specifier -Wno-suggest-destructor-override -Wno-ms-bitfield-padding -DXNU_NATIVE_PAN=1 -DXNU_SOURCE_CORECRYPTO14=1 -DXNU_BOOT_PROGRESS=0'
++    if platform.system() == 'Linux':
++        flags += ' -fno-ptrauth-auth-traps'
+     args = ['make','-C',str(source),'build','SDKROOT=iphoneos',
+         'ARCH_CONFIGS=ARM64','MACHINE_CONFIGS=BCM2837','KERNEL_CONFIGS=RELEASE',
+         'ARCH_STRING_FOR_CURRENT_MACHINE_CONFIG=arm64e','LARGE_MEMORY_DEFINE=-UARM_LARGE_MEMORY',
+@@ -137,10 +140,26 @@ def main():
+         f'LDFLAGS_KERNEL_LTO=-miphoneos-version-min={inputs["versions"]["UNIXNU_IOS_VERSION"]} -Wl,-mllvm,-inline-threshold=100',
+         f'CFLAGS_EXTRA={flags}',
+         'copyio.o_CFLAGS_ADD=-march=armv8.1-a','pcb.o_CFLAGS_ADD=-march=armv8.1-a',
++        f'XNU_KERNEL_CHAINED_FIXUPS={os.environ.get("XNU_KERNEL_CHAINED_FIXUPS", "1")}',
+         'LD_KERNEL_ARCHIVES='+' '.join([f'-L{sdk}/usr/local/lib/kernel','-lfirehose_kernel',
+                                         *map(str,archives),*(f'-Wl,-force_load,{p}' for p in forced)]),
+         'XNU_EXTERNAL_KERNEL_ARCHIVES='+' '.join(map(str,archives+forced)),
+         f'OBJROOT={output}/{mode}-obj',f'SYMROOT={output}/{mode}-sym',f'DSTROOT={output}/{mode}-dst']
++    if platform.system() == 'Linux':
++        clt = os.environ.get('CLT_PREFIX', '/opt/unixnu-linux/CommandLineTools/usr')
++        env['PLATFORM'] = 'iPhoneOS'
++        env['HOST_CC'] = f'{clt}/bin/xnu-host-cc'
++        env['MIGCOM'] = f'{clt}/libexec/migcom'
++        mem_bytes = os.sysconf('SC_PHYS_PAGES') * os.sysconf('SC_PAGE_SIZE')
++        ncpu = os.cpu_count() or 4
++        args += [
++            'TIGHTBEAMC=tightbeamc-not-supported',
++            'BUILD_DSYM=0',
++            f'MEMORY_SIZE={mem_bytes}',
++            f'SYSCTL_HW_PHYSICALCPU={ncpu}',
++            f'SYSCTL_HW_LOGICALCPU={ncpu}',
++            f'LD_KERNEL_LIBS={sdk}/usr/local/lib/kernel/libcc_kext.a',
++        ]
+     (output/f'{mode}-command.json').write_text(json.dumps(args,indent=2)+'\n')
+     with (output/f'{mode}-build.log').open('w') as log:
+         result = subprocess.run(args,cwd=root,env=env,stdout=log,stderr=subprocess.STDOUT)
+diff --git a/scripts/build-xnu-4k-baseline.sh b/scripts/build-xnu-4k-baseline.sh
+index 394299b..5bb046c 100755
+--- a/scripts/build-xnu-4k-baseline.sh
++++ b/scripts/build-xnu-4k-baseline.sh
+@@ -197,6 +197,30 @@ if [ "$CRYPTO_BOOTSTRAP_MODE" = prelinked ]; then
+ else
+   EXTRA_MAKE_ARGS+=("prng_random.o_CFLAGS_ADD=")
+ fi
++M4_COMPILE_ONLY=${XNU_M4_COMPILE_ONLY:-0}
++if [ "$M4_COMPILE_ONLY" != 0 ] && [ "$M4_COMPILE_ONLY" != 1 ]; then
++  exit 1
++fi
++if [ "$M4_COMPILE_ONLY" = 1 ]; then
++  if [ "$XNU_ARCH_STRING" != arm64e ] || [ "$IOS_VERSION" != 27.0 ] || \
++     [ "${XNU_NATIVE_AES:-0}" != 0 ] || [ "${XNU_NATIVE_UFS:-0}" != 0 ]; then
++    echo 'M4 compile-only requires selected arm64e/iOS27 and no AES/UFS' >&2
++    exit 1
++  fi
++  python3 scripts/m4-compile-only.py .cache/xnu-work/makedefs/MakeInc.kernel
++  EXTRA_MAKE_ARGS+=("XNU_M4_COMPILE_ONLY=1")
++  if [ "${XNU_M4_PRIVATE_LINK:-0}" = 1 ]; then
++    test -f "${XNU_M4_STORAGE_ARCHIVE:?}"
++    EXTRA_MAKE_ARGS+=("OSKext.cpo_CFLAGS_ADD=-DXNU_M4_QEMU_STORAGE=1")
++    EXTRA_MAKE_ARGS+=("prng_random.o_CFLAGS_ADD=-DXNU_M4_RETAINED_CRYPTO=1")
++    M4_DISPLAY_ARCHIVE=${XNU_M4_DISPLAY_ARCHIVE:-$ROOT/build/native-legacy-display/libNativeLegacyDisplay.late.a}
++    test -f "$M4_DISPLAY_ARCHIVE"
++    EXTRA_MAKE_ARGS+=("LD_KERNEL_ARCHIVES=-L$KERNEL_SDKROOT/usr/local/lib/kernel -lfirehose_kernel -Wl,-force_load,$XNU_M4_STORAGE_ARCHIVE -Wl,-force_load,$M4_DISPLAY_ARCHIVE")
++    EXTRA_MAKE_ARGS+=("VERBOSE=YES" "_v=")
++    EXTRA_MAKE_ARGS+=("XNU_M4_PRIVATE_LINK=1")
++  fi
++fi
++if [ "$M4_COMPILE_ONLY" = 0 ]; then
+ if [ "${XNU_NATIVE_AES:-0}" = 1 ]; then
+   if [ "$CRYPTO_BOOTSTRAP_MODE" != prelinked ] || [ "${XNU_SOURCE_CORECRYPTO14:-0}" != 1 ]; then
+     echo 'NativeAES currently requires the qualified original AES/crypto prelink closure' >&2
+@@ -226,6 +250,10 @@ if [ "$NATIVE_RAM_BLOCK" = 1 ] && [ "${XNU_SOURCE_STORAGE:-0}" != 1 ]; then
+   fi
+   PERSONALITY_CFLAGS="$PERSONALITY_CFLAGS -DXNU_NATIVE_RAM_BLOCK=1"
+ fi
++else
++  PERSONALITY_CFLAGS=
++  NATIVE_RAM_BLOCK=0
++fi
+ if [ "${XNU_NATIVE_UFS:-0}" = 1 ]; then
+   PERSONALITY_CFLAGS="$PERSONALITY_CFLAGS -DXNU_NATIVE_UFS=1"
+ fi
+@@ -295,7 +323,7 @@ if [ "$OWNER_ROOT_AUDIT" != 0 ] && [ "$OWNER_ROOT_AUDIT" != 1 ]; then
+   exit 1
+ fi
+ # Source storage verifies its root windows with the source corecrypto adapter instead of the probe.
+-if [ "$OWNER_ROOT_AUDIT" = 1 ] && [ "$OWNER_ROOT_PROBE" != 1 ] && [ "${XNU_SOURCE_STORAGE:-0}" != 1 ]; then
++if [ "$M4_COMPILE_ONLY" = 0 ] && [ "$OWNER_ROOT_AUDIT" = 1 ] && [ "$OWNER_ROOT_PROBE" != 1 ] && [ "${XNU_SOURCE_STORAGE:-0}" != 1 ]; then
+   echo 'The root-binding audit requires real owner-verified block crypto' >&2
+   exit 1
+ fi
+@@ -304,7 +332,7 @@ if [ "$OWNER_ROOT_TRUST" != 0 ] && [ "$OWNER_ROOT_TRUST" != 1 ]; then
+   echo 'XNU_OWNER_ROOT_TRUST must be 0 or 1' >&2
+   exit 1
+ fi
+-if [ "$OWNER_ROOT_TRUST" = 1 ] && { [ "$OWNER_ROOT_AUDIT" != 1 ] || \
++if [ "$M4_COMPILE_ONLY" = 0 ] && [ "$OWNER_ROOT_TRUST" = 1 ] && { [ "$OWNER_ROOT_AUDIT" != 1 ] || \
+    { [ "${XNU_NATIVE_VIRTIO_BLOCK:-0}" != 1 ] && [ "${XNU_SOURCE_STORAGE:-0}" != 1 ]; }; }; then
+   echo 'Owner root acceptance requires actual mounted-media binding and verified block storage' >&2
+   exit 1
+@@ -603,7 +631,7 @@ fi
+ if [ "${XNU_SOURCE_CORECRYPTO14:-0}" = 1 ]; then
+   EXTRA_CFLAGS="$EXTRA_CFLAGS -DXNU_SOURCE_CORECRYPTO14=1"
+ fi
+-if [ "${XNU_SOURCE_CORECRYPTO14:-0}" = 1 ] && [ "$BOOTSTRAP" = 0 ]; then
++if [ "$M4_COMPILE_ONLY" = 0 ] && [ "${XNU_SOURCE_CORECRYPTO14:-0}" = 1 ] && [ "$BOOTSTRAP" = 0 ]; then
+   CRYPTO_ARCHIVE=$ROOT/build/corecrypto-2023/libcorecrypto_kernel_noasm-namespaced.a
+   test -f "$CRYPTO_ARCHIVE"
+   KERNEL_EXTRA_ARCHIVES="-L$KERNEL_SDKROOT/usr/local/lib/kernel -lfirehose_kernel $CRYPTO_ARCHIVE"
+@@ -842,6 +870,9 @@ make -C .cache/xnu-work "${XNU_BUILD_TARGET:-build}" SDKROOT="${XNU_SDKROOT:-iph
+   BUILD_LTO=0 BOUND_CHECKS=0 BUILD_WERROR="${XNU_BUILD_WERROR:-0}" MAKEJOBS=-j"${JOBS:-4}" \
+   CFLAGS_EXTRA="$EXTRA_CFLAGS" "${EXTRA_MAKE_ARGS[@]}" ${XNU_HOST_MAKE_ARGS[@]+"${XNU_HOST_MAKE_ARGS[@]}"} \
+   OBJROOT="$ROOT/build/xnu/ios-obj" SYMROOT="$ROOT/build/xnu/ios-sym" DSTROOT="$ROOT/build/xnu/ios-dst"
++if [ "$M4_COMPILE_ONLY" = 1 ]; then
++  exit 0
++fi
+ if [ "${XNU_SOURCE_CORECRYPTO14:-0}" = 1 ] && [ "$CRYPTO_BOOTSTRAP_MODE" = source ]; then
+   python3 scripts/seal-source-crypto-kernel.py \
+     build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped
+diff --git a/scripts/linux/clang b/scripts/linux/clang
+index b24f2a7..975d633 100755
+--- a/scripts/linux/clang
++++ b/scripts/linux/clang
+@@ -30,5 +30,5 @@ for a in "$@"; do
+     [ "$skip" = 1 ] || args+=("$a")
+ done
+ exec "${real}" -target "${DARWIN_TRIPLE:-arm64e-apple-macos26.0}" \
+-    ${CROSS_EXTRA_FLAGS--fptrauth-function-pointer-type-discrimination -mllvm -disable-atexit-based-global-dtor-lowering -D__ARM_ARCH_8_2__=1 -D__ARM_ARCH_8_3__=1 -D__ARM_ARCH_8_4__=1 -D__ARM_ARCH_8_5__=1} \
++    ${CROSS_EXTRA_FLAGS--fptrauth-function-pointer-type-discrimination -mbranch-protection=bti -mllvm -disable-atexit-based-global-dtor-lowering -D__ARM_ARCH_8_2__=1 -D__ARM_ARCH_8_3__=1 -D__ARM_ARCH_8_4__=1 -D__ARM_ARCH_8_5__=1} \
+     "${args[@]}"
+diff --git a/scripts/linux/iig-port-member-pac.patch b/scripts/linux/iig-port-member-pac.patch
+new file mode 100644
+index 0000000..dfe0969
+--- /dev/null
++++ b/scripts/linux/iig-port-member-pac.patch
+@@ -0,0 +1,26 @@
++Against Nyktis/iig-port @ ea6d147d668ca15d490da638012243fcd705f30d.
++Use a typed adapter instead of reinterpreting the member-pointer representation.
++Clang owns inheritance adjustment, virtual dispatch and handler pointer signing.
++
++--- a/iig.cpp
+++++ b/iig.cpp
++@@ -4770,7 +4770,18 @@
++ 	    << "#if __has_builtin(__builtin_load_member_function_pointer)\n"
++ 	    << "#define SimpleMemberFunctionCast(cfnty, self, func) (cfnty)__builtin_load_member_function_pointer(self, func)\n"
++ 	    << "#else\n"
++-	    << "#define SimpleMemberFunctionCast(cfnty, self, func) ({ union { typeof(func) memfun; cfnty cfun; } pair; pair.memfun = func; pair.cfun; })\n"
+++	    << "template <typename Member> struct IIGMemberClass;\n"
+++	    << "template <typename R, typename C, typename... A> struct IIGMemberClass<R (C::*)(A...)> { typedef C type; };\n"
+++	    << "template <typename R, typename C, typename... A> struct IIGMemberClass<R (C::*)(A...) const> { typedef C type; };\n"
+++	    << "template <typename Handler, typename Member, Member method> struct IIGMemberThunk;\n"
+++	    << "template <typename R, typename Target, typename... A, typename Member, Member method>\n"
+++	    << "struct IIGMemberThunk<R (*)(Target *, A...), Member, method> {\n"
+++	    << "    static R invoke(Target * target, A... args) {\n"
+++	    << "        typedef typename IIGMemberClass<Member>::type Class;\n"
+++	    << "        return (static_cast<Class *>(target)->*method)(args...);\n"
+++	    << "    }\n"
+++	    << "};\n"
+++	    << "#define SimpleMemberFunctionCast(cfnty, self, func) (&IIGMemberThunk<cfnty, decltype(func), func>::invoke)\n"
++ 	    << "#endif\n";
++ 	if (classes.empty()) {
++ 		out << "\n";
+diff --git a/scripts/linux/prepare-xnu.py b/scripts/linux/prepare-xnu.py
+index efef7a6..999e2ac 100755
+--- a/scripts/linux/prepare-xnu.py
++++ b/scripts/linux/prepare-xnu.py
+@@ -9,6 +9,7 @@
+ Each rewrite checks whether it is still needed, so both modes can run on every build.
+ """
+ from pathlib import Path
++import os
+ import shutil
+ import subprocess
+ import sys
+@@ -26,6 +27,14 @@ PROFILE_SOURCES = ('InstrProfiling', 'InstrProfilingBuffer', 'InstrProfilingPlat
+ 
+ ISA_APPLE = '#if defined(__clang__) && ((defined(__apple_build_version__) && __apple_build_version__ > 5010000))\n'
+ ISA_ANY = '#if defined(__clang__) && (!defined(__apple_build_version__) || __apple_build_version__ > 5010000)\n'
++PTRAUTH_NULL_OLD = '#define OS_PTRAUTH_SIGNED_PTR_AUTH_NULL(type) __ptrauth(ptrauth_key_process_independent_data, 1, ptrauth_string_discriminator(type), "authenticates-null-values")\n'
++PTRAUTH_NULL_NEW = (
++    '#if defined(__apple_build_version__)\n'
++    + PTRAUTH_NULL_OLD
++    + '#else\n'
++    '#define OS_PTRAUTH_SIGNED_PTR_AUTH_NULL(type) __ptrauth(ptrauth_key_process_independent_data, 1, ptrauth_string_discriminator(type))\n'
++    '#endif\n'
++)
+ SEEK_OLD = '''	if (offset != lseek(fd, offset, SEEK_SET)) {
+ 		err = kErrorDiskFull;
+ 	} else {
+@@ -73,6 +82,24 @@ def rewrite_sources():
+         isa.write_text(text.replace(ISA_APPLE, ISA_ANY))
+         info('patched corecrypto/arm64_isa_compatibility.h: standard vector syntax for non-Apple clang')
+ 
++    # Apple clang accepts a 4th string option ("authenticates-null-values") in __ptrauth(); upstream clang accepts
++    # 1 to 3 arguments. Fall back to the 3-argument __ptrauth() qualifier with the same key and discriminator.
++    refreshed_ptrauth = False
++    for rel in ('libkern/os/base.h', 'iokit/IOKit/IOCircularDataQueueImplementation.h'):
++        header = XNU / rel
++        if header.is_file():
++            htext = header.read_text()
++            if PTRAUTH_NULL_OLD in htext and PTRAUTH_NULL_NEW not in htext:
++                header.write_text(htext.replace(PTRAUTH_NULL_OLD, PTRAUTH_NULL_NEW))
++                refreshed_ptrauth = True
++                info(f'patched {rel}: 3-argument __ptrauth() for non-Apple clang')
++    installed_base = FAKEROOT / 'System/Library/Frameworks/Kernel.framework/Versions/A/PrivateHeaders/os/base.h'
++    if refreshed_ptrauth or (installed_base.is_file() and PTRAUTH_NULL_OLD in installed_base.read_text()
++                             and PTRAUTH_NULL_NEW not in installed_base.read_text()):
++        for stamp in FAKEROOT.glob('.xnu-*-headers'):
++            stamp.unlink()
++            info(f'removed stale header stamp {stamp} to reinstall patched headers')
++
+     # SETUP/kextsymboltool's seekFile() treats `offset != lseek()` as a full disk. check_all_exports runs it with
+     # `-output /dev/null`, where Linux lseek() returns 0, so the export check failed after the kernel link. make
+     # rebuilds the tool when its source changes.
+@@ -109,7 +136,11 @@ def build_cc_kext():
+     # kernel headers (Kernel.framework); inttypes.h, stdio.h and gethostuuid.h come from Libc and Libsyscall, as they
+     # do from an SDK's usr/include.
+     out = FAKEROOT / 'usr/local/lib/kernel/libcc_kext.a'
+-    if out.is_file():
++    arch = os.environ.get('UNIXNU_XNU_ARCH', 'arm64')
++    ios_version = os.environ.get('UNIXNU_IOS_VERSION', '17.0')
++    triple = os.environ.get('DARWIN_TRIPLE', f'{arch}-apple-ios{ios_version}')
++    stamp = out.with_suffix('.a.target')
++    if out.is_file() and stamp.is_file() and stamp.read_text().strip() == f'{arch}:{triple}':
+         return
+     src = ROOT / '.cache/linux'
+     fetch(src / 'llvm-project', 'https://github.com/llvm/llvm-project', LLVM_COMMIT,
+@@ -120,14 +151,15 @@ def build_cc_kext():
+     objects.mkdir(parents=True, exist_ok=True)
+     out.parent.mkdir(parents=True, exist_ok=True)
+     for name in PROFILE_SOURCES:
+-        subprocess.run(['xcrun', 'clang', '-target', 'arm64-apple-ios17.0', '-arch', 'arm64', '-isysroot', FAKEROOT,
++        subprocess.run(['xcrun', 'clang', '-target', triple, '-arch', arch, '-isysroot', FAKEROOT,
+                         '-mkernel', '-DKERNEL_USE', '-O3', '-fPIC', '-w',
+                         '-I', rt / 'include', '-I', FAKEROOT / 'System/Library/Frameworks/Kernel.framework/Headers',
+                         '-idirafter', src / 'Libc/include', '-idirafter', XNU / 'libsyscall/wrappers',
+                         '-c', rt / f'lib/profile/{name}.c', '-o', objects / f'{name}.o'], check=True)
+     subprocess.run(['xcrun', 'libtool', '-static', '-o', out, *(objects / f'{n}.o' for n in PROFILE_SOURCES)],
+                    check=True)
+-    info(f'libcc_kext.a: {out}')
++    stamp.write_text(f'{arch}:{triple}\n')
++    info(f'libcc_kext.a ({arch} {triple}): {out}')
+ 
+ 
+ if __name__ == '__main__':
+diff --git a/scripts/linux/setup-toolchain.py b/scripts/linux/setup-toolchain.py
+index 2bbb6ed..19d78dd 100755
+--- a/scripts/linux/setup-toolchain.py
++++ b/scripts/linux/setup-toolchain.py
+@@ -209,9 +209,11 @@ def host_tools(llvm_config=None):
+ 
+ 
+ def llvm(prefix, work, jobs, host):
+-    """clang with llvm-xnu-builtin-type.patch, for AArch64 only."""
++    """clang and libLTO with llvm-xnu-builtin-type.patch, for AArch64 only."""
+     clang = prefix / 'llvm/bin/clang'
+-    if not clang.exists():
++    lto_lib = prefix / 'llvm/lib/libLTO.so'
++    llvm_cfg = prefix / 'llvm/bin/llvm-config'
++    if not (clang.exists() and lto_lib.exists() and llvm_cfg.exists()):
+         src = work / 'llvm-project'
+         git_checkout(src, 'https://github.com/llvm/llvm-project', LLVM_COMMIT)
+         run(['git', '-C', src, 'apply', HERE / 'llvm-xnu-builtin-type.patch'])
+@@ -222,7 +224,9 @@ def llvm(prefix, work, jobs, host):
+              '-DCLANG_ENABLE_STATIC_ANALYZER=OFF', '-DCLANG_ENABLE_ARCMT=OFF', '-DLLVM_PARALLEL_LINK_JOBS=1',
+              f'-DCMAKE_C_COMPILER={host.cc}', f'-DCMAKE_CXX_COMPILER={host.cxx}',
+              f'-DCMAKE_INSTALL_PREFIX={prefix / "llvm"}'])
+-        run(['ninja', '-C', src / 'build', f'-j{jobs}', 'install-clang', 'install-clang-resource-headers'])
++        run(['ninja', '-C', src / 'build', f'-j{jobs}',
++             'install-clang', 'install-clang-resource-headers',
++             'install-LTO', 'install-llvm-config', 'install-llvm-headers'])
+         shutil.rmtree(src)
+     if not has_xnu_builtins([clang, '-target', 'arm64e-apple-macos26.0']):
+         sys.exit(f'{clang} has no __builtin_xnu_type_summary')
+@@ -242,12 +246,16 @@ def shims(clt, xctoolchain, clang):
+         sys.exit('xcrun clang has no __builtin_xnu_type_summary')
+ 
+ 
+-def cctools(clt, include, work, jobs, host):
++def cctools(clt, include, work, jobs, host, llvm_config=None):
+     """ld64 that links a kernel Mach-O (ld64.lld rejects -kernel), the Mach-O tools, and the Darwin <mach-o/*.h>,
+     <mach/*.h> and libmacho that xnu's SETUP tools use. libtapi is not built: a kernel links from objects and
+     archives only."""
+-    if all((clt / path).exists() for path in ('bin/ld', 'lib/libmacho.a', 'lib/libstuff.a')):
+-        return
++    if all((clt / path).exists() for path in ('bin/ld', 'lib/libmacho.a', 'lib/libstuff.a', 'lib/libLTO.so')):
++        ld_ver = subprocess.run([clt / 'bin/ld', '-v'], capture_output=True, text=True)
++        if 'LTO support' in (ld_ver.stdout + ld_ver.stderr):
++            return
++    selected_llvm_config = llvm_config or host.config
++    llvm_libdir = Path(run([selected_llvm_config, '--libdir'], input='').strip())
+     env = dict(os.environ, CC=str(host.cc), CXX=str(host.cxx))
+     src = work / 'cctools-port'
+     git_checkout(src, 'https://github.com/tpoechtrager/cctools-port.git', CCTOOLS_PORT_REF)
+@@ -262,22 +270,26 @@ def cctools(clt, include, work, jobs, host):
+         run(['ninja', '-C', dispatch / 'build', f'-j{jobs}'], env=env)
+         run(['ninja', '-C', dispatch / 'build', 'install'], env=env)
+     tree = src / 'cctools'
+-    # --disable-lto-support: the kernel link uses no LTO, and libstuff/lto.c needs LLVM headers cctools-port does not
+-    # ship. --target sets the default -arch; --program-prefix= and PROGRAM_PREFIX= keep the plain names (ld, lipo,
+-    # otool) that xcrun is asked for and that the tools use to run each other.
++    # Enable LTO against the toolchain's matching libLTO.so so build-fileset-release-reference.py --lto works on Linux.
++    # --target sets the default -arch; --program-prefix= and PROGRAM_PREFIX= keep the plain names (ld, lipo, otool)
++    # that xcrun is asked for and that the tools use to run each other.
+     run(['./configure', f'--prefix={clt}', '--target=arm64-apple-darwin', '--program-prefix=',
+-         '--disable-lto-support', f'--with-libdispatch={dispatch_prefix}',
+-         f'--with-libblocksruntime={dispatch_prefix}'], cwd=tree, env=env)
++         '--enable-lto-support', f'--with-llvm-config={selected_llvm_config}',
++         f'--with-libdispatch={dispatch_prefix}', f'--with-libblocksruntime={dispatch_prefix}'], cwd=tree, env=env)
+     run(['make', f'-j{jobs}', 'PROGRAM_PREFIX='], cwd=tree, env=env)
+     run(['make', 'install', 'PROGRAM_PREFIX='], cwd=tree, env=env)
+     # The headers xnu's SETUP tools include (<libc.h>, <mach-o/arch.h>, <mach-o/swap.h>, <mach/mach_init.h>); the
+     # host compiler wrapper adds them with -idirafter, after glibc's.
+     include.mkdir(parents=True, exist_ok=True)
+     shutil.copytree(tree / 'include', include, dirs_exist_ok=True)
+-    # The host compiler wrapper links these archives from the toolchain's lib directory.
++    # The host compiler wrapper links these archives from the toolchain's lib directory; libstuff dlopens ../lib/libLTO.so.
+     (clt / 'lib').mkdir(exist_ok=True)
+     for name in ('libmacho/.libs/libmacho.a', 'libstuff/.libs/libstuff.a'):
+         shutil.copy2(tree / name, clt / 'lib')
++    lto_link = clt / 'lib/libLTO.so'
++    if lto_link.is_symlink() or lto_link.exists():
++        lto_link.unlink()
++    lto_link.symlink_to(llvm_libdir / 'libLTO.so')
+ 
+ 
+ def mig(clt, include, work, host):
+@@ -310,6 +322,9 @@ def iig(xctoolchain, work, host):
+     src = work / 'iig-port'
+     git_checkout(src, 'https://github.com/Nyktis/iig-port', IIG_PORT_COMMIT)
+     run(['patch', '-d', src, '-p1', '--batch', '--forward', '-i', HERE / 'iig-port-darwin-target.patch'])
++    run(['patch', '-d', src, '-p1', '--batch', '--forward', '-i', HERE / 'iig-port-member-pac.patch'])
++    run([sys.executable, HERE / 'test-iig-member-pac.py', src / 'iig.cpp',
++         '--clang', xctoolchain.parents[1] / 'llvm/bin/clang++'])
+     flags = shlex.split(run([host.config, '--cxxflags', '--ldflags'], input=''))
+     (xctoolchain / 'bin').mkdir(parents=True, exist_ok=True)
+     run([host.cxx, *flags, '-std=c++17',
+@@ -377,7 +392,7 @@ def main(argv=None):
+         work = Path(tmp)
+         clang = llvm(prefix, work, jobs, host)
+         shims(clt, xctoolchain, clang)
+-        cctools(clt, include, work, jobs, host)
++        cctools(clt, include, work, jobs, host, llvm_config=prefix / 'llvm/bin/llvm-config')
+         mig(clt, include, work, host)
+         iig(xctoolchain, work, host)
+         host_cc(clt, include, host)
+diff --git a/scripts/linux/test-iig-member-pac.py b/scripts/linux/test-iig-member-pac.py
+new file mode 100644
+index 0000000..4494716
+--- /dev/null
++++ b/scripts/linux/test-iig-member-pac.py
+@@ -0,0 +1,60 @@
++#!/usr/bin/env python3
++"""Compile the pinned IIG fallback contract and independently check PAC types."""
++import argparse
++import ast
++from pathlib import Path
++import re
++import subprocess
++import tempfile
++
++
++def main():
++    parser = argparse.ArgumentParser()
++    parser.add_argument('generator', type=Path)
++    parser.add_argument('--clang', default='/opt/unixnu-linux/llvm/bin/clang++')
++    args = parser.parse_args()
++    text = args.generator.read_text()
++    block = text[text.index('<< "#if __has_builtin(__builtin_load_member_function_pointer)'):]
++    block = block[:block.index('if (classes.empty())')]
++    macro = ''.join(ast.literal_eval(s) for s in re.findall(r'"(?:[^"\\]|\\.)*"', block))
++    source = '''#include <ptrauth.h>
++struct OSMetaClassBase {};
++struct OSString;
++struct OSDictionary;
++struct IOService : OSMetaClassBase {
++ int StateNotificationItemCreate_Impl(OSString *, OSDictionary *);
++};
++using Handler = int (*)(OSMetaClassBase *, OSString *, OSDictionary *);
++''' + macro + '''
++extern "C" Handler cast(IOService *self) {
++ return SimpleMemberFunctionCast(Handler, *self, &IOService::StateNotificationItemCreate_Impl);
++}
++extern "C" unsigned long expected() {
++ return ptrauth_type_discriminator(Handler);
++}
++extern "C" int consume(Handler h, OSMetaClassBase *p, OSString *s, OSDictionary *d) {
++ return h(p, s, d);
++}
++'''
++    with tempfile.TemporaryDirectory(prefix='iig-pac-') as tmp:
++        cpp = Path(tmp) / 'contract.cpp'
++        cpp.write_text(source)
++        result = subprocess.run([args.clang, '-target', 'arm64e-apple-macos26.0', '-fptrauth-function-pointer-type-discrimination', '-O2', '-S', '-o', '-', str(cpp)], text=True, capture_output=True)
++        if result.returncode:
++            raise RuntimeError(result.stderr)
++    assembly = result.stdout
++    print(assembly)
++    expected = re.search(r'_expected:.*?mov\s+w0, #(\d+)', assembly, re.S)
++    assert expected, 'missing independent type discriminator witness'
++    discriminator = int(expected.group(1))
++    producer = assembly.split('_cast:', 1)[1].split('.cfi_endproc', 1)[0]
++    assert 'pacia' in producer, 'PAC producer missing'
++    assert f'#{discriminator}' in producer, f'producer does not sign for Handler discriminator {discriminator:#x}'
++    consumer = assembly.split('_consume:', 1)[1].split('.cfi_endproc', 1)[0]
++    assert re.search(r'\b(?:braa|blraa)\b', consumer), 'authenticated consumer missing'
++    assert f'#{discriminator}' in consumer, f'consumer does not authenticate Handler discriminator {discriminator:#x}'
++    print(f'PASS: producer and independent Handler witness agree: {discriminator:#x}')
++
++
++if __name__ == '__main__':
++    main()
+diff --git a/scripts/prepare-storage-headers.py b/scripts/prepare-storage-headers.py
+index 638b7d9..9c9389b 100644
+--- a/scripts/prepare-storage-headers.py
++++ b/scripts/prepare-storage-headers.py
+@@ -40,7 +40,11 @@ def prepare(source, revision, out):
+         if not copied:
+             raise SystemExit(f'{source}: no public IOStorageFamily headers')
+         target = include / 'TargetConditionals.h'
+-        shutil.copyfile(sdk / 'usr/include/TargetConditionals.h', target)
++        sdk_tc = sdk / 'usr/include/TargetConditionals.h'
++        if not sdk_tc.is_file() and (ROOT / 'scripts/linux/TargetConditionals.h').is_file():
++            sdk_tc.parent.mkdir(parents=True, exist_ok=True)
++            shutil.copyfile(ROOT / 'scripts/linux/TargetConditionals.h', sdk_tc)
++        shutil.copyfile(sdk_tc, target)
+         report = dict(source=str(source.resolve()), source_revision=revision, headers=copied,
+                       sdk=str(sdk), target_conditionals_sha256=hashlib.sha256(target.read_bytes()).hexdigest(),
+                       qualification=False)
+diff --git a/scripts/prepare-xnu-source.py b/scripts/prepare-xnu-source.py
+index 93a0341..65e1914 100755
+--- a/scripts/prepare-xnu-source.py
++++ b/scripts/prepare-xnu-source.py
+@@ -6,7 +6,9 @@ import http.client
+ import json
+ import os
+ from pathlib import Path
++import subprocess
+ import tarfile
++import threading
+ import time
+ import urllib.error
+ import urllib.parse
+@@ -22,8 +24,11 @@ CACHE = Path(f'.cache/sources/xnu-driverkit-{TAG.removeprefix("xnu-")}.json')
+ TOKEN = os.environ.get('GITHUB_TOKEN') or os.environ.get('GH_TOKEN')
+ 
+ 
+-def fetch(url):
+-    request = urllib.request.Request(url, headers={'User-Agent': 'unixnu-prepare-xnu-source'})
++def fetch(url, accept=None):
++    headers = {'User-Agent': 'unixnu-prepare-xnu-source'}
++    if accept:
++        headers['Accept'] = accept
++    request = urllib.request.Request(url, headers=headers)
+     if TOKEN and urllib.parse.urlsplit(url).hostname in ('api.github.com', 'raw.githubusercontent.com'):
+         request.add_header('Authorization', f'Bearer {TOKEN}')
+     for attempt in range(3):
+@@ -89,6 +94,26 @@ def directory_entries(cache, directory, tag):
+     return entries
+ 
+ 
++GIT_LOCK = threading.Lock()
++
++
++def git_blob(sha, tag):
++    repo = CACHE.parent / 'xnu-blobs.git'
++    with GIT_LOCK:
++        if not (repo / 'HEAD').is_file():
++            repo.mkdir(parents=True, exist_ok=True)
++            subprocess.run(['git', 'init', '--bare', '-q', str(repo)], check=True)
++        probe = subprocess.run(['git', '--git-dir', str(repo), 'cat-file', 'blob', sha],
++                               capture_output=True)
++        if probe.returncode != 0:
++            subprocess.run(['git', '--git-dir', str(repo), 'fetch', '-q', '--depth', '1',
++                            '--filter=blob:none', 'https://github.com/apple-oss-distributions/xnu.git',
++                            f'refs/tags/{tag}:refs/tags/{tag}'], check=True)
++            probe = subprocess.run(['git', '--git-dir', str(repo), 'cat-file', 'blob', sha],
++                                   capture_output=True, check=True)
++        return probe.stdout
++
++
+ def restore(entry, destination=DESTINATION, tag=TAG):
+     if entry['type'] != 'file' or not entry['name'].endswith('.h'):
+         return None
+@@ -96,10 +121,25 @@ def restore(entry, destination=DESTINATION, tag=TAG):
+     target = destination / name
+     if target.exists():
+         return None
+-    data = fetch(entry['download_url'])
++    blob_cache = CACHE.parent / 'blobs'
++    cached_blob = blob_cache / entry['sha']
++    if cached_blob.is_file():
++        data = cached_blob.read_bytes()
++    else:
++        try:
++            data = fetch(entry['download_url'])
++        except Exception:
++            try:
++                blob_url = f'https://api.github.com/repos/apple-oss-distributions/xnu/git/blobs/{entry["sha"]}'
++                data = fetch(blob_url, accept='application/vnd.github.raw')
++            except Exception:
++                data = git_blob(entry['sha'], tag)
+     digest = hashlib.sha1(b'blob ' + str(len(data)).encode() + b'\0' + data).hexdigest()
+     if digest != entry['sha']:
+         raise ValueError(f'Git blob hash mismatch: {entry["name"]}')
++    blob_cache.mkdir(parents=True, exist_ok=True)
++    if not cached_blob.is_file():
++        cached_blob.write_bytes(data)
+     target.parent.mkdir(parents=True, exist_ok=True)
+     target.write_bytes(data)
+     return {'name': name, 'source_tag': tag, 'git_blob': digest,
+diff --git a/scripts/unixnu/cli.py b/scripts/unixnu/cli.py
+index 67e42d9..a4a31d2 100644
+--- a/scripts/unixnu/cli.py
++++ b/scripts/unixnu/cli.py
+@@ -2,6 +2,7 @@ from pathlib import Path
+ """Command line of the UniXNU build driver."""
+ import argparse
+ import json
++import os
+ import platform
+ import shutil
+ import sys
+@@ -192,6 +193,8 @@ def cmd_build(ctx):
+     if builds_kernel:
+         with toolchain.environment(ctx):
+             adreno_abi = kernel.build(ctx, modules) if 'kernel' in steps else None
++            if 'kernel' in steps and os.environ.get('XNU_M4_COMPILE_ONLY') == '1':
++                return
+             kernel.prelink(ctx, adreno_abi)
+     if 'package' in steps:
+         package.build(ctx, modules, ctx.args.target)
+diff --git a/scripts/unixnu/devicetree.py b/scripts/unixnu/devicetree.py
+index 398af9b..78d90e1 100644
+--- a/scripts/unixnu/devicetree.py
++++ b/scripts/unixnu/devicetree.py
+@@ -202,16 +202,41 @@ def arm_io_window(hardware):
+     return base, top - base
+ 
+ 
++PHANDLE_KEYS = ('phandle', 'linux,phandle')
+ STRINGS = {'compatible', 'device_type', 'reg-names', 'interrupt-names', 'clock-names', 'method'}
+-U32 = {'phandle', 'linux,phandle', '#interrupt-cells', '#iommu-cells', '#clock-cells', 'clock-frequency', 'timebase-frequency', 'transport-encoding', 'transport-speed'}
++U32 = {*PHANDLE_KEYS, '#interrupt-cells', '#iommu-cells', '#clock-cells', 'clock-frequency', 'timebase-frequency', 'transport-encoding', 'transport-speed'}
+ U64 = {'redistributor-stride'}
+ FLAGS = {'interrupt-controller', 'dma-coherent'}
+ REFERENCES = {'interrupt-parent': None, 'iommus': '#iommu-cells', 'clocks': '#clock-cells'}
+ 
+ 
++def fdt_phandle(entry):
++    values = {entry.scalar(key) for key in PHANDLE_KEYS if key in entry.properties}
++    if len(values) > 1:
++        raise Error(f'{entry.name}: phandle and linux,phandle disagree')
++    return next(iter(values), None)
++
++
+ def hardware_properties(entry, handles, base=0):
+     properties = []
++    handle = fdt_phandle(entry)
++    if handle is not None:
++        # IOKit indexes AAPL,phandle when resolving interrupt-parent.
++        properties.append(('AAPL,phandle', struct.pack('<I', handle)))
++    interrupt_handle = None
++    omit_self_interrupt = False
++    if 'interrupts' in entry.properties:
++        provider = entry
++        while provider and 'interrupt-parent' not in provider.properties:
++            provider = provider.parent
++        interrupt_handle = provider.scalar('interrupt-parent') if provider else None
++        # The root GIC's FDT maintenance PPI has no upstream controller in IOKit.
++        omit_self_interrupt = (handles.get(interrupt_handle) is entry
++                               and 'interrupt-controller' in entry.properties
++                               and 'arm,gic-v3' in entry.strings('compatible'))
+     for key, raw in entry.properties.items():
++        if key == 'interrupt-parent' and omit_self_interrupt:
++            continue
+         if key in STRINGS:
+             entry.strings(key)
+             properties.append((key, raw))
+@@ -238,18 +263,16 @@ def hardware_properties(entry, handles, base=0):
+                 raise Error(f'{entry.name}: invalid {key} arguments')
+             properties.append((key, struct.pack(f'<{len(cells)}I', *cells)))
+         elif key == 'interrupts':
+-            provider = entry
+-            while provider and 'interrupt-parent' not in provider.properties:
+-                provider = provider.parent
+-            handle = provider.scalar('interrupt-parent') if provider else None
+-            controller = handles.get(handle)
++            controller = handles.get(interrupt_handle)
+             cells = entry.cells(key)
+             width = controller.scalar('#interrupt-cells') if controller else 0
+             if not width or len(cells) % width:
+                 raise Error(f'{entry.name}: interrupt provider or specifier is invalid')
++            if omit_self_interrupt:
++                continue
+             properties.append((key, struct.pack(f'<{len(cells)}I', *cells)))
+             if 'interrupt-parent' not in entry.properties:
+-                properties.append(('interrupt-parent', struct.pack('<I', handle)))
++                properties.append(('interrupt-parent', struct.pack('<I', interrupt_handle)))
+         elif key == 'reg':
+             pairs = [(physical(entry.parent, address, size) - base, size) for address, size in registers(entry)]
+             properties.append((key, b''.join(struct.pack('<QQ', *pair) for pair in pairs)))
+@@ -292,8 +315,8 @@ def generate(dtb, config, *, unique_chip_id=None, data=False, trust=False, addon
+     entries = list(root.walk())
+     handles = {}
+     for entry in entries:
+-        if 'phandle' in entry.properties:
+-            handle = entry.scalar('phandle')
++        handle = fdt_phandle(entry)
++        if handle is not None:
+             if not handle or handle in handles:
+                 raise Error('FDT phandles must be unique and nonzero')
+             handles[handle] = entry
+diff --git a/scripts/unixnu/ipsw.py b/scripts/unixnu/ipsw.py
+index de3ef3c..9a3676f 100644
+--- a/scripts/unixnu/ipsw.py
++++ b/scripts/unixnu/ipsw.py
+@@ -16,8 +16,10 @@ import json
+ import os
+ import platform
+ import plistlib
++import shutil
+ import struct
+ import subprocess
++import tempfile
+ import threading
+ import time
+ import urllib.error
+@@ -327,18 +329,44 @@ class Ipsw:
+ def decrypt_aea(path):
+     """Decrypt an AEA archive beside it (name without .aea), cached with the sha256 of both files.
+ 
+-    The key is fetched by `ipsw fw aea --key` from the key URL in the archive header and passed to macOS aea;
+-    it is not written to disk or the log.
++    Darwin fetches the header key with `ipsw fw aea --key` and passes it to macOS aea.
++    Linux uses ipsw's internal key retrieval and decryption in a private staging directory.
++    Keys and subprocess diagnostics are not written to disk or the log on Linux.
+     """
+     out = path.with_suffix('')
+     record = out.with_suffix(out.suffix + '.json')
+     if out.is_file() and record.is_file():
+         data = json.loads(record.read_text())
+         if data.get('aea_sha256') == json.loads(path.with_suffix(path.suffix + '.json').read_text()).get('sha256') \
+-                and data.get('size') == out.stat().st_size:
++                and data.get('size') == out.stat().st_size \
++                and data.get('sha256') == sha256_file(out):
+             return out
+     if platform.system() != 'Darwin':
+-        raise Error(f'{path.name} is AEA encrypted; decrypting it needs macOS /usr/bin/aea')
++        ipsw = tool('ipsw', 'install the upstream blacktop/ipsw Linux CLI')
++        help_result = subprocess.run([ipsw, 'fw', 'aea', '--help'], capture_output=True, text=True)
++        if help_result.returncode or '--output' not in help_result.stdout or 'Folder to extract' not in help_result.stdout:
++            raise Error('ipsw fw aea does not expose the supported output-directory interface')
++        if shutil.disk_usage(path.parent).free < path.stat().st_size + (1 << 30):
++            raise Error('insufficient disk space for AEA plaintext and safety reserve')
++        source = json.loads(path.with_suffix(path.suffix + '.json').read_text())
++        if source.get('sha256') != sha256_file(path):
++            raise Error(f'{path.name}: archive differs from extraction identity')
++        # Let ipsw obtain the header key internally: no secret in argv or diagnostics.
++        with tempfile.TemporaryDirectory(prefix='.aea-partial-', dir=path.parent) as staging:
++            result = subprocess.run([ipsw, 'fw', 'aea', str(path.resolve()), '--output', staging],
++                                    capture_output=True)
++            candidate = Path(staging) / out.name
++            if result.returncode or not candidate.is_file() or not candidate.stat().st_size:
++                raise Error(f'Linux AEA decryption of {path.name} failed (diagnostics withheld)')
++            digest = sha256_file(candidate)
++            size = candidate.stat().st_size
++            candidate.replace(out)
++        partial_record = record.with_suffix(record.suffix + '.partial')
++        partial_record.write_text(json.dumps({'member': source.get('member'),
++                                             'aea_sha256': source['sha256'], 'size': size,
++                                             'sha256': digest}, indent=2) + '\n')
++        partial_record.replace(record)
++        return out
+     tool('aea', 'macOS /usr/bin/aea decrypts AEA disk images')
+     ipsw = tool('ipsw', 'the ipsw tool fetches the AEA key (brew install blacktop/tap/ipsw)')
+     log(f'ipsw: fetching the AEA key of {path.name}')
+diff --git a/scripts/unixnu/kernel.py b/scripts/unixnu/kernel.py
+index 8c74739..acbfced 100644
+--- a/scripts/unixnu/kernel.py
++++ b/scripts/unixnu/kernel.py
+@@ -10,7 +10,7 @@ import tempfile
+ from pathlib import Path
+ 
+ from . import components, ipsw, patches
+-from .config import load_toml
++from .config import ROOT, load_toml
+ from .util import Error, expand, log, run, sha256_file, tool
+ 
+ 
+@@ -99,13 +99,40 @@ def linux_env(ctx):
+         if not path.exists():
+             raise Error(f'{path} missing; run "sudo scripts/linux/setup-toolchain.py {toolchain}"')
+     fakeroot = ctx.tree / '.cache/fakeroot'
+-    return {'PATH': os.pathsep.join([str(clt / 'bin'), str(toolchain / 'bin'), os.environ.get('PATH', '')]),
++    arch = 'arm64'
++    ios_version = '17.0'
++    sdk_build = '21H461'
++    if ctx and ctx.schema_version == 2:
++        profile = ctx.board.get('os', {})
++        arch = load_toml(ctx.profile_roots['arch'] / 'profile.toml').get('arch', {}).get('name', profile.get('arch', 'arm64'))
++        ios_version = str(profile.get('ios_version', '17.0'))
++        sdk_build = str(ctx.board.get('ipsw', {}).get('build', '21H461'))
++    if arch == 'arm64e':
++        extra_flags = ('-fptrauth-function-pointer-type-discrimination '
++                       '-mbranch-protection=bti '
++                       '-mllvm -disable-atexit-based-global-dtor-lowering '
++                       '-D__ARM_ARCH_8_2__=1 -D__ARM_ARCH_8_3__=1')
++    else:
++        extra_flags = '-mllvm -disable-atexit-based-global-dtor-lowering'
++    lto_clt_bin = ROOT / '.cache/lto-cctools/CommandLineTools/usr/bin'
++    clt_bins = ([lto_clt_bin] if (lto_clt_bin / 'ld').is_file() or (lto_clt_bin / 'iig').is_file() else []) + [clt / 'bin']
++    if platform.system() == 'Linux' and arch == 'arm64e':
++        for iig_dir in [*clt_bins, xctoolchain / 'bin']:
++            iig_path = iig_dir / 'iig'
++            if iig_path.is_file():
++                if b'IIGMemberThunk' not in iig_path.read_bytes():
++                    raise Error(
++                        f'{iig_path} lacks iig-port-member-pac.patch (arm64e IOService::_Dispatch PAC mismatch); '
++                        'rebuild iig with scripts/linux/setup-toolchain.py or scripts/linux/iig-port-member-pac.patch'
++                    )
++                break
++    return {'PATH': os.pathsep.join([*(str(p) for p in clt_bins), str(toolchain / 'bin'), os.environ.get('PATH', '')]),
+             'LC_ALL': 'C', 'CLT_PREFIX': str(clt), 'XCTOOLCHAIN_PREFIX': str(xctoolchain),
+-            'XNU_TOOLCHAIN_BIN': f'{clt / "bin"} {xctoolchain / "bin"}',
+-            'UNIXNU_SDKROOT': str(fakeroot), 'UNIXNU_SDK_VERSION': '17.0',
++            'XNU_TOOLCHAIN_BIN': ' '.join(str(p) for p in [*clt_bins, xctoolchain / 'bin']),
++            'UNIXNU_SDKROOT': str(fakeroot), 'UNIXNU_SDK_VERSION': ios_version, 'UNIXNU_SDK_BUILD': sdk_build,
+             'UNIXNU_PLATFORM_PATH': str(fakeroot / 'Platforms/iPhoneOS.platform'),
+-            'CROSS_CLANG': str(toolchain / 'llvm/bin/clang'), 'DARWIN_TRIPLE': 'arm64-apple-ios17.0',
+-            'CROSS_EXTRA_FLAGS': '-mllvm -disable-atexit-based-global-dtor-lowering',
++            'CROSS_CLANG': str(toolchain / 'llvm/bin/clang'), 'DARWIN_TRIPLE': f'{arch}-apple-ios{ios_version}',
++            'CROSS_EXTRA_FLAGS': extra_flags,
+             'CCC_OVERRIDE_OPTIONS': '# +-Wno-missing-designated-field-initializers +-Wno-unused-but-set-global'}
+ 
+ 
+@@ -261,6 +288,10 @@ def build(ctx, modules):
+         env['UNIXNU_GENERATED_DIR'] = str(generated)
+     env['JOBS'] = str(ctx.jobs)
+     record = ctx.tree / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/osfmk/DEVELOPMENT/startup.o.json'
++    if env.get('XNU_M4_COMPILE_ONLY') == '1':
++        run(['bash', script], cwd=ctx.tree, env={**env, 'XNU_BOOTSTRAP': '1'},
++            log_file=ctx.logs / 'm4-compile-bootstrap.log')
++        return None
+     framework = ctx.tree / '.cache/fakeroot/System/Library/Frameworks/Kernel.framework/Versions/A'
+     headers_ready = any((framework / directory / 'kern/clock.h').is_file()
+                         for directory in ('Headers', 'PrivateHeaders'))
+diff --git a/scripts/unixnu/patches.py b/scripts/unixnu/patches.py
+index bcd6e68..1cfaff3 100644
+--- a/scripts/unixnu/patches.py
++++ b/scripts/unixnu/patches.py
+@@ -2,8 +2,9 @@
+ import hashlib
+ import json
+ import os
+-import tempfile
++import platform
+ import shutil
++import tempfile
+ 
+ from pathlib import Path
+ 
+@@ -63,7 +64,10 @@ def prepare(ctx, modules, env=None):
+                 for path in selected:
+                     log(f'kernel: patch {path.name}')
+                     git(work, 'apply', str(path))
++                # A fresh clone lacks the public headers newer xnu omits (TrustCache among them); archives compile against it before the kernel build.
+                 run(['python3', ctx.tree / 'scripts/prepare-xnu-source.py'], cwd=ctx.tree, env=env)
++                if platform.system() == 'Linux':
++                    run(['python3', ctx.tree / 'scripts/linux/prepare-xnu.py', 'source'], cwd=ctx.tree, env=env)
+                 # Unchanged source and restored headers retain their timestamps,
+                 # so make can reuse the matching compiled objects.
+                 for directory, folders, files in os.walk(work):
+diff --git a/scripts/unixnu/test_devicetree.py b/scripts/unixnu/test_devicetree.py
+new file mode 100644
+index 0000000..56b948c
+--- /dev/null
++++ b/scripts/unixnu/test_devicetree.py
+@@ -0,0 +1,144 @@
++#!/usr/bin/env python3
++"""Host-only FDT-to-ADT interrupt reference regression tests."""
++import shutil
++import struct
++import subprocess
++import sys
++import unittest
++from pathlib import Path
++from tempfile import TemporaryDirectory
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
++from unixnu.devicetree import generate
++
++
++DTS = b'''/dts-v1/;
++/ {
++    model = "IRQ fixture";
++    compatible = "unixnu,irq-fixture";
++    #address-cells = <1>;
++    #size-cells = <1>;
++    interrupt-parent = <&intc>;
++
++    memory@80000000 {
++        device_type = "memory";
++        reg = <0x80000000 0x10000000>;
++    };
++    cpus {
++        #address-cells = <1>;
++        #size-cells = <0>;
++        timebase-frequency = <19200000>;
++        cpu@0 {
++            reg = <0>;
++            compatible = "arm,armv8";
++        };
++    };
++    intc: interrupt-controller {
++        compatible = "arm,gic-v3";
++        HANDLE_PROPERTIES
++        GIC_INTERRUPTS
++        unixnu,adt-name = "intc";
++        interrupt-controller;
++        #address-cells = <0>;
++        #interrupt-cells = <3>;
++    };
++    explicit {
++        unixnu,adt-name = "explicit";
++        interrupt-parent = <&intc>;
++        interrupts = <0 51 4>;
++    };
++    inherited {
++        unixnu,adt-name = "inherited";
++        interrupts = <1 9 4>;
++    };
++    EXTRA_NODES
++};
++'''
++
++
++def adt_properties(blob):
++    """Decode the generated ADT into property dictionaries keyed by node path."""
++    nodes = {}
++
++    def decode(offset, parent=None):
++        count, children = struct.unpack_from('<II', blob, offset)
++        offset += 8
++        properties = {}
++        for _ in range(count):
++            key, size = struct.unpack_from('<32sI', blob, offset)
++            offset += 36
++            key = key.rstrip(b'\0').decode()
++            if key in properties:
++                raise AssertionError(f'Duplicate ADT property: {key}')
++            properties[key] = blob[offset:offset + size]
++            offset += (size + 3) & ~3
++        path = '' if parent is None else parent + '/' + properties['name'].rstrip(b'\0').decode()
++        nodes[path] = properties
++        for _ in range(children):
++            offset = decode(offset, path)
++        return offset
++
++    if decode(0) != len(blob):
++        raise AssertionError('ADT decoder did not consume the entire tree')
++    return nodes
++
++
++@unittest.skipUnless(shutil.which('dtc'), 'requires dtc')
++class InterruptReferences(unittest.TestCase):
++    def generate_fixture(self, style, declarations, gic_interrupts=b'', extra_nodes=b''):
++        with TemporaryDirectory() as tmp:
++            dtb = Path(tmp) / 'fixture.dtb'
++            source = DTS.replace(b'HANDLE_PROPERTIES', declarations).replace(b'GIC_INTERRUPTS', gic_interrupts)
++            source = source.replace(b'EXTRA_NODES', extra_nodes)
++            subprocess.run(['dtc', '-I', 'dts', '-O', 'dtb', '-H', style, '-o', dtb], input=source, check=True)
++            return adt_properties(generate(dtb, {}))
++
++    def assert_interrupt_references(self, nodes):
++        controller = nodes['/arm-io/intc']
++        handle = struct.pack('<I', 0x01020304)
++        self.assertEqual(controller.get('AAPL,phandle'), handle)
++        self.assertEqual(controller['interrupt-controller'], b'')
++        self.assertEqual(controller['#interrupt-cells'], struct.pack('<I', 3))
++        for name, interrupt in [('explicit', (0, 51, 4)), ('inherited', (1, 9, 4))]:
++            consumer = nodes[f'/arm-io/{name}']
++            self.assertEqual(consumer['interrupt-parent'], handle)
++            self.assertEqual(consumer['interrupts'], struct.pack('<3I', *interrupt))
++
++    def test_standard_phandle(self):
++        self.assert_interrupt_references(self.generate_fixture('epapr', b'phandle = <0x01020304>;'))
++
++    def test_legacy_phandle(self):
++        self.assert_interrupt_references(self.generate_fixture('legacy', b'linux,phandle = <0x01020304>;'))
++
++    def test_matching_standard_and_legacy_phandles(self):
++        self.assert_interrupt_references(self.generate_fixture(
++            'both', b'phandle = <0x01020304>; linux,phandle = <0x01020304>;'))
++
++    def test_root_gic_self_interrupt_is_not_exported(self):
++        for parent in (b'', b'interrupt-parent = <&intc>;'):
++            with self.subTest(parent=parent):
++                nodes = self.generate_fixture('epapr', b'phandle = <0x01020304>;',
++                                              b'interrupts = <1 9 4>; ' + parent)
++                self.assert_interrupt_references(nodes)
++                self.assertNotIn('interrupts', nodes['/arm-io/intc'])
++                self.assertNotIn('interrupt-parent', nodes['/arm-io/intc'])
++
++    def test_gic_interrupt_to_another_controller_is_preserved(self):
++        nodes = self.generate_fixture('epapr', b'phandle = <0x01020304>;',
++                                      b'interrupts = <0 10 4>; interrupt-parent = <&upstream>;', b'''
++            upstream: upstream-controller {
++                unixnu,adt-name = "upstream";
++                interrupt-controller;
++                #address-cells = <0>;
++                #interrupt-cells = <3>;
++            };
++        ''')
++        self.assert_interrupt_references(nodes)
++        gic = nodes['/arm-io/intc']
++        self.assertEqual(gic['interrupts'], struct.pack('<3I', 0, 10, 4))
++        self.assertEqual(gic['interrupt-parent'], nodes['/arm-io/upstream']['AAPL,phandle'])
++        self.assertNotEqual(gic['interrupt-parent'], gic['AAPL,phandle'])
++
++
++if __name__ == '__main__':
++    unittest.main()

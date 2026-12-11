@@ -1,0 +1,419 @@
+diff --git a/bsd/kern/tb376fc_jetsam_policy.h b/bsd/kern/tb376fc_jetsam_policy.h
+new file mode 100644
+--- /dev/null
++++ b/bsd/kern/tb376fc_jetsam_policy.h
+@@ -0,0 +1,238 @@
++/*
++ * jetsam-policy: Freestanding ISO C11 Jetsam protection policy helpers for
++ * `kern_memorystatus.c` (`tb376fc-jetsam-relax >= 1`, +0 B __DATA / __DATA_CONST).
++ *
++ * Strictly freestanding (zero libc runtime calls, zero pointer tables,
++ * zero FP/SIMD, zero heap): compiles cleanly under both arm64e XNU
++ * (`-mgeneral-regs-only -fno-builtin -fno-stack-protector`) and host ISO C11
++ * (`-std=c11 -pedantic -Wall -Wextra -Werror -fsanitize=address,undefined`).
++ */
++#ifndef TB376FC_JETSAM_POLICY_H
++#define TB376FC_JETSAM_POLICY_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#if defined(__clang__) && defined(KERNEL)
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wunsafe-buffer-usage"
++#endif
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++typedef enum Tb376fcJetsamFloorTier {
++	TB376FC_JETSAM_FLOOR_NONE   = 0,
++	TB376FC_JETSAM_FLOOR_256MB  = 256,
++	TB376FC_JETSAM_FLOOR_384MB  = 384,
++	TB376FC_JETSAM_FLOOR_512MB  = 512,
++	TB376FC_JETSAM_FLOOR_768MB  = 768,
++	TB376FC_JETSAM_FLOOR_1024MB = 1024
++} Tb376fcJetsamFloorTier;
++
++typedef struct Tb376fcJetsamLimitClamp {
++	int32_t active_limit;
++	int32_t inactive_limit;
++	bool    active_fatal;
++	bool    inactive_fatal;
++	bool    protected_proc;
++	int32_t floor_mb;
++} Tb376fcJetsamLimitClamp;
++
++static inline bool
++tb376fc_jetsam_cstr_eq(const char *a, const char *b)
++{
++	size_t i = 0U;
++	if (a == NULL || b == NULL) {
++		return false;
++	}
++	while (a[i] != '\0' && b[i] != '\0') {
++		if (a[i] != b[i]) {
++			return false;
++		}
++		i++;
++	}
++	return a[i] == b[i];
++}
++
++static inline bool
++tb376fc_jetsam_cstr_prefix_n(const char *s, const char *pfx, size_t n)
++{
++	size_t i;
++	if (s == NULL || pfx == NULL) {
++		return false;
++	}
++	for (i = 0U; i < n; i++) {
++		if (s[i] != pfx[i]) {
++			return false;
++		}
++		if (pfx[i] == '\0') {
++			return true;
++		}
++	}
++	return true;
++}
++
++/* Exact BSD `strnstr(hay, needle, max_len) != NULL` semantics. */
++static inline bool
++tb376fc_jetsam_cstr_contains_n(const char *hay, const char *needle, size_t max_len)
++{
++	size_t i;
++	if (hay == NULL || needle == NULL) {
++		return false;
++	}
++	if (needle[0] == '\0') {
++		return true;
++	}
++	for (i = 0U; i < max_len && hay[i] != '\0'; i++) {
++		size_t j = 0U;
++		while (needle[j] != '\0' && (i + j) < max_len && hay[i + j] == needle[j]) {
++			j++;
++		}
++		if (needle[j] == '\0') {
++			return true;
++		}
++	}
++	return false;
++}
++
++/*
++ * Sealed bluetoothd non-array Jetsam protection tiers (100% preserved).
++ * Returns 0 if not matched by bluetoothd inline rules (caller next checks stock_apps[]
++ * and jetsam-policy Turnip/Metal XPC rules).
++ */
++static inline int32_t
++tb376fc_jetsam_core_floor_mb(const char *name)
++{
++	if (name == NULL || name[0] == '\0') {
++		return TB376FC_JETSAM_FLOOR_NONE;
++	}
++	if (tb376fc_jetsam_cstr_prefix_n(name, "iconservicesagen", 16U) ||
++	    tb376fc_jetsam_cstr_eq(name, "iconservicesd")) {
++		return TB376FC_JETSAM_FLOOR_1024MB;
++	}
++	if (tb376fc_jetsam_cstr_eq(name, "Preferences") ||
++	    tb376fc_jetsam_cstr_eq(name, "SpringBoard") ||
++	    tb376fc_jetsam_cstr_eq(name, "backboardd")) {
++		return TB376FC_JETSAM_FLOOR_768MB;
++	}
++	if (tb376fc_jetsam_cstr_eq(name, "lsd")) {
++		return TB376FC_JETSAM_FLOOR_256MB;
++	}
++	if (tb376fc_jetsam_cstr_eq(name, "PosterBoard") ||
++	    tb376fc_jetsam_cstr_eq(name, "LegacyPoster") ||
++	    tb376fc_jetsam_cstr_eq(name, "chronod") ||
++	    tb376fc_jetsam_cstr_prefix_n(name, "CollectionsPost", 15U) ||
++	    tb376fc_jetsam_cstr_prefix_n(name, "MercuryPosterEx", 15U) ||
++	    tb376fc_jetsam_cstr_prefix_n(name, "WidgetRenderer_", 15U) ||
++	    tb376fc_jetsam_cstr_contains_n(name, "Poster", 32U)) {
++		return TB376FC_JETSAM_FLOOR_512MB;
++	}
++	return TB376FC_JETSAM_FLOOR_NONE;
++}
++
++/*
++ * jetsam-policy / TB376FC stage Turnip/Metal XPC, Widget, Camera, FaceTime & Spotlight inline tier policy:
++ *   - 512 MiB: Camera, BarcodeScanner, Spotlight
++ *   - 384 MiB: avconferenced (FaceTime A/V daemon: peaks ~270 MiB, idles ~30 MiB vs stock 25 MB limit)
++ *   - 256 MiB: com.apple.MapKit* (matches both p_name SnapshotService and 16-char p_comm),
++ *              *Widget* (within 32 chars, evaluated AFTER WidgetRenderer_ 512 MiB),
++ *              UVCAssistant
++ * String literals live strictly in __TEXT,__cstring (+0 B __DATA / __DATA_CONST).
++ */
++static inline int32_t
++tb376fc_jetsam_extra_floor_mb(const char *name)
++{
++	if (name == NULL || name[0] == '\0') {
++		return TB376FC_JETSAM_FLOOR_NONE;
++	}
++	if (tb376fc_jetsam_cstr_eq(name, "Camera") ||
++	    tb376fc_jetsam_cstr_eq(name, "BarcodeScanner") ||
++	    tb376fc_jetsam_cstr_eq(name, "Spotlight")) {
++		return TB376FC_JETSAM_FLOOR_512MB;
++	}
++	if (tb376fc_jetsam_cstr_eq(name, "avconferenced")) {
++		return TB376FC_JETSAM_FLOOR_384MB;
++	}
++	if (tb376fc_jetsam_cstr_prefix_n(name, "com.apple.MapKit", 16U) ||
++	    tb376fc_jetsam_cstr_contains_n(name, "Widget", 32U) ||
++	    tb376fc_jetsam_cstr_eq(name, "UVCAssistant")) {
++		return TB376FC_JETSAM_FLOOR_256MB;
++	}
++	return TB376FC_JETSAM_FLOOR_NONE;
++}
++
++static inline int32_t
++tb376fc_jetsam_floor_mb_for_name(const char *name, bool is_stock_ui_app)
++{
++	int32_t floor_mb = tb376fc_jetsam_core_floor_mb(name);
++	if (floor_mb > 0) {
++		return floor_mb;
++	}
++	if (is_stock_ui_app) {
++		return TB376FC_JETSAM_FLOOR_512MB;
++	}
++	return tb376fc_jetsam_extra_floor_mb(name);
++}
++
++static inline bool
++tb376fc_jetsam_clear_active_fatal_for_name(const char *name)
++{
++	if (name == NULL || name[0] == '\0') {
++		return false;
++	}
++	return tb376fc_jetsam_cstr_prefix_n(name, "iconservicesagen", 16U) ||
++	       tb376fc_jetsam_cstr_eq(name, "iconservicesd") ||
++	       tb376fc_jetsam_cstr_eq(name, "lsd");
++}
++
++static inline Tb376fcJetsamLimitClamp
++tb376fc_jetsam_clamp_limits(
++    uint32_t relax_mode,
++    const char *name,
++    bool is_stock_ui_app,
++    int32_t active_limit,
++    int32_t inactive_limit,
++    bool active_fatal,
++    bool inactive_fatal)
++{
++	Tb376fcJetsamLimitClamp out;
++	out.active_limit = active_limit;
++	out.inactive_limit = inactive_limit;
++	out.active_fatal = active_fatal;
++	out.inactive_fatal = inactive_fatal;
++	out.protected_proc = false;
++	out.floor_mb = TB376FC_JETSAM_FLOOR_NONE;
++
++	if (relax_mode < 1U || name == NULL || name[0] == '\0') {
++		return out;
++	}
++	out.floor_mb = tb376fc_jetsam_floor_mb_for_name(name, is_stock_ui_app);
++	if (out.floor_mb <= 0) {
++		return out;
++	}
++	out.protected_proc = true;
++	if (out.inactive_limit > 0 && out.inactive_limit < out.floor_mb) {
++		out.inactive_limit = out.floor_mb;
++	}
++	if (out.active_limit > 0 && out.active_limit < out.floor_mb) {
++		out.active_limit = out.floor_mb;
++	}
++	out.inactive_fatal = false;
++	if (tb376fc_jetsam_clear_active_fatal_for_name(name)) {
++		out.active_fatal = false;
++	}
++	return out;
++}
++
++#ifdef __cplusplus
++}
++#endif
++
++#if defined(__clang__) && defined(KERNEL)
++#pragma clang diagnostic pop
++#endif
++
++#endif /* TB376FC_JETSAM_POLICY_H */
+diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
+--- a/bsd/kern/kern_memorystatus.c
++++ b/bsd/kern/kern_memorystatus.c
+@@ -184,6 +184,69 @@
+ 
+ static int memorystatus_highwater_enabled = 1;  /* Update the cached memlimit data. */
+ 
++#include "tb376fc_jetsam_policy.h"
++
++/* TB376FC Track B + jetsam-policy: boot-arg tb376fc-jetsam-relax=<0|1> (default 1).
++ *   0 = stock J820 Jetsam (15 MiB inactive hard limit on iconservicesagent)
++ *   1 = raise iconservicesagent/iconservicesd limits to >=1024 MiB non-fatal,
++ *       Preferences/SpringBoard/backboardd to >=768 MiB non-fatal inactive,
++ *       stock UI apps / PosterBoard / WidgetRenderer_* / Camera / BarcodeScanner / Spotlight to >=512 MiB,
++ *       lsd / com.apple.MapKit* / *Widget* / UVCAssistant to >=256 MiB,
++ *       and protect them from highwater and fatal per-process-limit kills
++ *       (leaving JETSAM_REASON_MEMORY_IDLE_EXIT reason=(1,17) 100% intact)
++ */
++static uint32_t tb376fc_jetsam_relax = 1U;
++static uint32_t tb376fc_jetsam_relax_hits = 0U;
++static uint32_t tb376fc_jetsam_fatal_blocks = 0U;
++
++static bool
++tb376fc_jetsam_is_stock_ui_app(const char *name)
++{
++	static const char * const stock_apps[] = {
++		"MobileSafari", "Files", "Calculator", "MobileNotes", "MobileCal",
++		"MobileTimer", "Photos", "Preview", "Weather", "Freeform",
++		"Shortcuts", "VoiceMemos", "Reminders", "Passwords", "Contacts",
++		"Tips", "Music", "AppStore", "AppleTV", "Books", "Podcasts",
++		"Maps", "Home", "Health", "Fitness", "Journal", "News", "Stocks",
++		"Games", "MobileMail", "MobileSMS", "MobileStore", "FaceTime",
++		"MobilePhone", "TVRemote", "FindMy", "SequoiaTranslato",
++		"DockFolderViewSe", "com.apple.WebKi",
++	};
++	for (size_t i = 0; i < sizeof(stock_apps) / sizeof(stock_apps[0]); i++) {
++		if (strncmp(name, stock_apps[i], 15) == 0 &&
++		    (name[strlen(stock_apps[i])] == '\0' || strlen(stock_apps[i]) >= 15)) {
++			return true;
++		}
++	}
++	return false;
++}
++
++static int32_t
++tb376fc_jetsam_protected_floor_mb(proc_t p)
++{
++	if (p == PROC_NULL) {
++		return 0;
++	}
++	const char *name = proc_best_name(p);
++	if (name == NULL || name[0] == '\0') {
++		return 0;
++	}
++	const int32_t core_floor = tb376fc_jetsam_core_floor_mb(name);
++	if (core_floor > 0) {
++		return core_floor;
++	}
++	if (tb376fc_jetsam_is_stock_ui_app(name)) {
++		return TB376FC_JETSAM_FLOOR_512MB;
++	}
++	return tb376fc_jetsam_extra_floor_mb(name);
++}
++
++static bool
++tb376fc_jetsam_is_protected(proc_t p)
++{
++	return tb376fc_jetsam_protected_floor_mb(p) > 0;
++}
++
+ /*
+  * Cache this proc's active limit as its current limit before writing it to
+  * the ledger. Returns whether the new limit should be written to the ledger.
+@@ -2046,6 +2109,14 @@
+ 	assert(JETSAM_PRIORITY_ELEVATED_INACTIVE > system_procs_aging_band_stuck);
+ 	assert(JETSAM_PRIORITY_ELEVATED_INACTIVE > applications_aging_band);
+ 
++	{
++		uint32_t relax_v = 1U;
++		(void)PE_parse_boot_argn("tb376fc-jetsam-relax", &relax_v, sizeof(relax_v));
++		tb376fc_jetsam_relax = relax_v;
++		printf("[tb376fc-icon-mon] jetsam-init tb376fc-jetsam-relax=%u (icon_floor=1024MB ui_floor=768MB ext_xpc=256MB)\n",
++		    tb376fc_jetsam_relax);
++	}
++
+ 	/* Take snapshots for idle-exit kills by default? First check the boot-arg... */
+ 	if (!PE_parse_boot_argn("jetsam_idle_snapshot", &memorystatus_idle_snapshot, sizeof(memorystatus_idle_snapshot))) {
+ 		/* ...no boot-arg, so check the device tree */
+@@ -3322,6 +3393,42 @@
+ 		options |= MEMLIMIT_INACTIVE_FATAL;
+ 	}
+ 
++	const int32_t floor_mb = (tb376fc_jetsam_relax >= 1U) ? tb376fc_jetsam_protected_floor_mb(p) : 0;
++	if (floor_mb > 0) {
++		const char *pname = proc_best_name(p);
++		const int32_t orig_act = active_limit;
++		const int32_t orig_inact = inactive_limit;
++		const memlimit_options_t orig_opts = options;
++		if (inactive_limit > 0 && inactive_limit < floor_mb) {
++			inactive_limit = floor_mb;
++		}
++		if (active_limit > 0 && active_limit < floor_mb) {
++			active_limit = floor_mb;
++		}
++		options &= ~MEMLIMIT_INACTIVE_FATAL;
++		if (tb376fc_jetsam_clear_active_fatal_for_name(pname)) {
++			options &= ~MEMLIMIT_ACTIVE_FATAL;
++		}
++		const bool prev_inact_fatal = (p->p_memstat_state & P_MEMSTAT_MEMLIMIT_INACTIVE_FATAL) != 0;
++		const bool prev_act_fatal = (p->p_memstat_state & P_MEMSTAT_MEMLIMIT_ACTIVE_FATAL) != 0;
++		const bool new_inact_fatal = (options & MEMLIMIT_INACTIVE_FATAL) != 0;
++		const bool new_act_fatal = (options & MEMLIMIT_ACTIVE_FATAL) != 0;
++		const bool effective_changed =
++		    (active_limit != p->p_memstat_memlimit_active) ||
++		    (inactive_limit != p->p_memstat_memlimit_inactive) ||
++		    (new_inact_fatal != prev_inact_fatal) ||
++		    (new_act_fatal != prev_act_fatal);
++		if (effective_changed && (active_limit != orig_act || inactive_limit != orig_inact || options != orig_opts)) {
++			uint32_t hit = __atomic_add_fetch(&tb376fc_jetsam_relax_hits, 1U, __ATOMIC_RELAXED);
++			if (hit <= 24U) {
++				printf("[tb376fc-icon-mon] jetsam-relax #%u proc=%s pid=%d act=%d->%dMB(%s) inact=%d->%dMB(%s)\n",
++				    hit, proc_best_name(p), proc_getpid(p),
++				    orig_act, active_limit, new_act_fatal ? "F" : "NF",
++				    orig_inact, inactive_limit, new_inact_fatal ? "F" : "NF");
++			}
++		}
++	}
++
+ 	memorystatus_log_debug(
+ 		"memorystatus: setting memlimit for %s [%d], "
+ 		"Active(%dMB %s), Inactive(%dMB, %s)\n",
+@@ -5198,6 +5305,17 @@
+ 	}
+ #endif /* VM_PRESSURE_EVENTS */
+ 
++	if (memlimit_is_fatal && tb376fc_jetsam_relax >= 1U && tb376fc_jetsam_is_protected(p)) {
++		uint32_t blk = __atomic_add_fetch(&tb376fc_jetsam_fatal_blocks, 1U, __ATOMIC_RELAXED);
++		if (blk <= 32U) {
++			printf("[tb376fc-icon-mon] jetsam-block-fatal #%u proc=%s pid=%d active=%d rss=%lluMiB lim=%dMB\n",
++			    blk, proc_best_name(p), proc_getpid(p), memlimit_is_active ? 1 : 0,
++			    (unsigned long long)(get_task_phys_footprint(proc_task(p)) >> 20),
++			    p->p_memstat_memlimit);
++		}
++		memlimit_is_fatal = FALSE;
++	}
++
+ 	if (memlimit_is_fatal) {
+ 		/*
+ 		 * If this process has no high watermark or has a fatal task limit, then we have been invoked because the task
+@@ -6494,6 +6612,16 @@
+ 
+ 	aPid = proc_getpid(p);
+ 	aPid_ep = p->p_memstat_effectivepriority;
++	if (tb376fc_jetsam_is_protected(p) ||
++	    cause == kMemorystatusKilledHiwat ||
++	    cause == kMemorystatusKilledPerProcessLimit) {
++		const char *cname = (cause < (sizeof(memstat_kill_cause_name) / sizeof(memstat_kill_cause_name[0]))) ?
++		    memstat_kill_cause_name[cause] : "unknown";
++		printf("[tb376fc-icon-mon] jetsam-kill proc=%s pid=%d prio=%u cause=%u(%s) rss=%lluMiB lim=%dMB\n",
++		    proc_best_name(p), aPid, aPid_ep, cause, cname,
++		    (unsigned long long)(get_task_phys_footprint(proc_task(p)) >> 20),
++		    p->p_memstat_memlimit);
++	}
+ 
+ 	if (cause != kMemorystatusKilledVnodes && cause != kMemorystatusKilledZoneMapExhaustion) {
+ 		/*
+@@ -7255,6 +7383,9 @@
+ 		if (p->p_memstat_memlimit <= 0) {
+ 			continue;
+ 		}
++		if (tb376fc_jetsam_relax >= 1U && tb376fc_jetsam_is_protected(p)) {
++			continue;
++		}
+ 
+ 		footprint_in_bytes = get_task_phys_footprint(proc_task(p));
+ 		memlimit_in_bytes  = (((uint64_t)p->p_memstat_memlimit) * 1024ULL * 1024ULL);   /* convert MB to bytes */

@@ -1,0 +1,2571 @@
+diff --git a/bsd/vfs/kpi_vfs.c b/bsd/vfs/kpi_vfs.c
+--- a/bsd/vfs/kpi_vfs.c
++++ b/bsd/vfs/kpi_vfs.c
+@@ -93,6 +93,7 @@
+ #include <sys/errno.h>
+ #include <kern/kalloc.h>
+ #include <sys/domain.h>
++#include <pexpert/pexpert.h>
+ #include <sys/mbuf.h>
+ #include <sys/syslog.h>
+ #include <sys/ubc.h>
+@@ -105,6 +106,7 @@
+ #include <sys/user.h>
+ #include <sys/lockf.h>
+ #include <sys/xattr.h>
++#include <sys/attr.h>
+ #include <sys/kdebug.h>
+ #include <vfs/vfs_disk_conditioner.h>
+ 
+@@ -117,6 +119,8 @@
+ 
+ #include <miscfs/specfs/specdev.h>
+ 
++extern mount_t native_union_identity(mount_t mp);
++
+ #include <mach/mach_types.h>
+ #include <mach/memory_object_types.h>
+ #include <mach/task.h>
+@@ -1447,12 +1451,41 @@
+  * APFS calls them by address; the original kernel resolves the process like
+  * vfs_context_proc() and tests one p_vfs_iopolicy bit.
+  */
++uint64_t tb376fc_ignore_cprot_hits = 0;
++uint64_t tb376fc_no_false_purge_hits = 0;
++uint64_t tb376fc_cprot_getattr_hits = 0;
++uint64_t tb376fc_cprot_setattr_hits = 0;
++uint64_t tb376fc_cprot_bulk_fallback_hits = 0;
++static int tb376fc_ignore_cprot_state = -1;
++
++static boolean_t
++tb376fc_ignore_cprot_enabled(void)
++{
++	int st = os_atomic_load(&tb376fc_ignore_cprot_state, acquire);
++	if (__improbable(st < 0)) {
++		uint32_t arg = 0;
++		st = (PE_parse_boot_argn("tb376fc-ignore-cprot", &arg, sizeof(arg)) && arg == 1) ? 1 : 0;
++		os_atomic_store(&tb376fc_ignore_cprot_state, st, release);
++		if (st == 1) {
++			printf("[tb376fc-cprot] tb376fc-ignore-cprot=1 active: permitting APFS class 1/2/6 opens/setattrs on unencrypted disk1s1\n");
++		}
++	}
++	return st == 1;
++}
++
+ boolean_t
+ vfs_context_ignores_content_protection(vfs_context_t ctx)
+ {
+ 	proc_t p = vfs_context_proc(ctx);
+ 
+-	return p && (os_atomic_load(&p->p_vfs_iopolicy, relaxed) & P_VFS_IOPOLICY_IGNORE_CONTENT_PROTECTION);
++	if (p && (os_atomic_load(&p->p_vfs_iopolicy, relaxed) & P_VFS_IOPOLICY_IGNORE_CONTENT_PROTECTION)) {
++		return true;
++	}
++	if (tb376fc_ignore_cprot_enabled()) {
++		os_atomic_inc(&tb376fc_ignore_cprot_hits, relaxed);
++		return true;
++	}
++	return false;
+ }
+ 
+ /*
+@@ -3085,6 +3118,25 @@
+ 	    vap->va_vaflags & VA_REALFSID || !(vap->va_vaflags & VA_USEFSID))) {
+ 		VATTR_RETURN(vap, va_fsid, vp->v_mount->mnt_vfsstat.f_fsid.val[0]);
+ 	}
++	/*
++	 * TB376FC: Unified SystemOS root volume identity (native_union_identity).
++	 * Files on the covered root volume report the upper union volume's devid/fsid
++	 * unless the caller explicitly requests VA_REALFSID.
++	 */
++	if (!(vap->va_vaflags & VA_REALFSID) && vp->v_mount != NULL) {
++		mount_t union_top = native_union_identity(vp->v_mount);
++		if (union_top != vp->v_mount) {
++			if (VATTR_IS_ACTIVE(vap, va_fsid)) {
++				VATTR_RETURN(vap, va_fsid, union_top->mnt_vfsstat.f_fsid.val[0]);
++			}
++			if (VATTR_IS_SUPPORTED(vap, va_fsid64)) {
++				vap->va_fsid64 = union_top->mnt_vfsstat.f_fsid;
++			}
++			if (VATTR_IS_SUPPORTED(vap, va_devid)) {
++				vap->va_devid = union_top->mnt_vfsstat.f_fsid.val[0];
++			}
++		}
++	}
+ 
+ out:
+ 	vap->va_vaflags &= ~VA_USEFSID;
+@@ -3924,6 +3976,24 @@
+ 	a.a_context = ctx;
+ 
+ 	_err = (*vp->v_op[vnop_getattr_desc.vdesc_offset])(&a);
++	/*
++	 * TB376FC apfs-cprot (tb376fc-ignore-cprot=1): on unencrypted APFS volumes,
++	 * files have no encryption key, which in Darwin's NSURLFileProtectionKey
++	 * model is PROTECTION_CLASS_D (4 = NSURLFileProtectionNone), not 0 (nil).
++	 * CoreServicesInternal:createFileProtectionValue maps class 0 -> nil,
++	 * causing PosterBoard's PRBPosterExtensionDataStore viability & migration
++	 * checks (NSURLFileProtectionKey == NSURLFileProtectionNone) to fail.
++	 */
++	if (_err == 0 && vap != NULL && tb376fc_ignore_cprot_enabled() &&
++	    VATTR_IS_ACTIVE(vap, va_dataprotect_class) &&
++	    (!VATTR_IS_SUPPORTED(vap, va_dataprotect_class) ||
++	     vap->va_dataprotect_class == 0U)) {
++		VATTR_RETURN(vap, va_dataprotect_class, 4U);
++		uint64_t hit = os_atomic_inc(&tb376fc_cprot_getattr_hits, relaxed);
++		if (hit == 1U) {
++			printf("[tb376fc-cprot] VNOP_GETATTR: reporting PROTECTION_CLASS_D(4) on unencrypted volume\n");
++		}
++	}
+ 	DTRACE_FSINFO(getattr, vnode_t, vp);
+ 
+ 	return _err;
+@@ -3954,6 +4024,38 @@
+ 	a.a_context = ctx;
+ 
+ 	_err = (*vp->v_op[vnop_setattr_desc.vdesc_offset])(&a);
++	/*
++	 * TB376FC apfs-cprot (tb376fc-ignore-cprot=1): on unencrypted APFS volumes,
++	 * setattrlist(ATTR_CMN_DATA_PROTECT_FLAGS) / fcntl(F_SETPROTECTIONCLASS)
++	 * may return ENOTSUP (or succeed without marking va_dataprotect_class
++	 * supported). Permission & MAC checks already ran in callers.
++	 */
++	if (vap != NULL && tb376fc_ignore_cprot_enabled() &&
++	    VATTR_IS_ACTIVE(vap, va_dataprotect_class)) {
++		if (_err == ENOTSUP) {
++			uint64_t saved_active = vap->va_active;
++			VATTR_CLEAR_ACTIVE(vap, va_dataprotect_class);
++			if (vap->va_active != 0ULL) {
++				_err = (*vp->v_op[vnop_setattr_desc.vdesc_offset])(&a);
++			} else {
++				_err = 0;
++			}
++			vap->va_active = saved_active;
++			if (_err == 0) {
++				VATTR_SET_SUPPORTED(vap, va_dataprotect_class);
++				uint64_t hit = os_atomic_inc(&tb376fc_cprot_setattr_hits, relaxed);
++				if (hit == 1U) {
++					printf("[tb376fc-cprot] VNOP_SETATTR: accepted unencrypted va_dataprotect_class\n");
++				}
++			}
++		} else if (_err == 0 && !VATTR_IS_SUPPORTED(vap, va_dataprotect_class)) {
++			VATTR_SET_SUPPORTED(vap, va_dataprotect_class);
++			uint64_t hit = os_atomic_inc(&tb376fc_cprot_setattr_hits, relaxed);
++			if (hit == 1U) {
++				printf("[tb376fc-cprot] VNOP_SETATTR: marked va_dataprotect_class supported\n");
++			}
++		}
++	}
+ 	DTRACE_FSINFO(setattr, vnode_t, vp);
+ 
+ #if CONFIG_APPLEDOUBLE
+@@ -4164,6 +4266,47 @@
+ 		return 0;
+ 	}
+ 
++	/*
++	 * TB376FC Track D (tb376fc-no-false-purge=1): prevent CacheDelete/deleted
++	 * false-lowdisk purge storms (desired_amt ~1.86 GiB on our 1 GiB RAM disk)
++	 * from deleting freshly rendered iconservices / system caches while real
++	 * free space is >= 128 MiB. Real <128 MiB purges and ENOSPC stay intact.
++	 */
++	if ((command == 0xc0204a45UL || command == 0xc0a84a6eUL) && data != NULL && vp != NULL) {
++		extern uint64_t tb376fc_no_false_purge_hits;
++		static int tb376fc_no_false_purge_state = -1;
++		int pst = os_atomic_load(&tb376fc_no_false_purge_state, acquire);
++		if (__improbable(pst < 0)) {
++			uint32_t parg = 0;
++			pst = (PE_parse_boot_argn("tb376fc-no-false-purge", &parg, sizeof(parg)) && parg == 1) ? 1 : 0;
++			os_atomic_store(&tb376fc_no_false_purge_state, pst, release);
++		}
++		if (pst == 1) {
++			mount_t mp = vnode_mount(vp);
++			struct vfsstatfs *sp = mp ? vfs_statfs(mp) : NULL;
++			uint64_t bsize = sp ? (uint64_t)sp->f_bsize : 0;
++			uint64_t tot_bytes = (sp && bsize) ? ((uint64_t)sp->f_blocks * bsize) : 0;
++			uint64_t avail_bytes = (sp && bsize) ? ((uint64_t)sp->f_bavail * bsize) : 0;
++			if (tot_bytes > 0 && tot_bytes <= (2ULL << 30) && avail_bytes >= (128ULL << 20)) {
++				if (command == 0xc0204a45UL) {
++					uint64_t zero64 = 0;
++					memcpy((char *)data + 24, &zero64, sizeof(zero64));
++				} else {
++					bzero((char *)data + 144, 24);
++				}
++				uint64_t hit = os_atomic_inc(&tb376fc_no_false_purge_hits, relaxed);
++				if (hit <= 4) {
++					printf("[tb376fc-purge] blocked false APFS purge ioctl #%llu cmd=0x%lx "
++					    "avail=%lluMiB/%lluMiB (real <128MiB purge & ENOSPC preserved)\n",
++					    (unsigned long long)hit, command,
++					    (unsigned long long)(avail_bytes >> 20),
++					    (unsigned long long)(tot_bytes >> 20));
++				}
++				return 0;
++			}
++		}
++	}
++
+ 	a.a_desc = &vnop_ioctl_desc;
+ 	a.a_vp = vp;
+ 	a.a_command = command;
+@@ -5640,6 +5783,21 @@
+ 	a.a_actualcount = actualcount;
+ 	a.a_context = ctx;
+ 
++	/*
++	 * TB376FC apfs-cprot (tb376fc-ignore-cprot=1): when getattrlistbulk asks for
++	 * ATTR_CMN_DATA_PROTECT_FLAGS, return ENOTSUP so sys_getattrlistbulk
++	 * uses XNU's readdirattr() -> VNOP_GETATTR() path and reports
++	 * PROTECTION_CLASS_D (4 = NSURLFileProtectionNone) on unencrypted APFS.
++	 */
++	if (alist != NULL && (alist->commonattr & ATTR_CMN_DATA_PROTECT_FLAGS) != 0 &&
++	    tb376fc_ignore_cprot_enabled()) {
++		uint64_t hit = os_atomic_inc(&tb376fc_cprot_bulk_fallback_hits, relaxed);
++		if (hit == 1U) {
++			printf("[tb376fc-cprot] VNOP_GETATTRLISTBULK: DATA_PROTECT fallback -> readdirattr\n");
++		}
++		return ENOTSUP;
++	}
++
+ 	_err = (*vp->v_op[vnop_getattrlistbulk_desc.vdesc_offset])(&a);
+ 	DTRACE_FSINFO_IO(getattrlistbulk,
+ 	    vnode_t, vp, user_ssize_t, (resid - uio_resid(uio)));
+diff --git a/bsd/kern/proc_info.c b/bsd/kern/proc_info.c
+--- a/bsd/kern/proc_info.c
++++ b/bsd/kern/proc_info.c
+@@ -2685,6 +2685,8 @@
+ 
+ 
+ 
++extern mount_t native_union_identity(mount_t mp);
++
+ int
+ fill_vnodeinfo(vnode_t vp, struct vnode_info *vinfo, __unused boolean_t check_fsgetpath)
+ {
+@@ -2709,8 +2711,8 @@
+ 		goto out;
+ 	}
+ 
+-	if (vp->v_mount != dead_mountp) {
+-		vinfo->vi_fsid = vp->v_mount->mnt_vfsstat.f_fsid;
++	if (vp->v_mount != NULL && vp->v_mount != dead_mountp) {
++		vinfo->vi_fsid = native_union_identity(vp->v_mount)->mnt_vfsstat.f_fsid;
+ 	} else {
+ 		vinfo->vi_fsid.val[0] = 0;
+ 		vinfo->vi_fsid.val[1] = 0;
+diff --git a/bsd/vfs/vfs_attrlist.c b/bsd/vfs/vfs_attrlist.c
+--- a/bsd/vfs/vfs_attrlist.c
++++ b/bsd/vfs/vfs_attrlist.c
+@@ -237,6 +237,79 @@
+ 	attrlist_pack_variable2(ab, source, count, NULL, 0);
+ }
+ 
++extern mount_t native_union_identity(mount_t mp);
++extern uint32_t native_union_visflags(mount_t mp);
++
++/*
++ * Zero-ABI-change per-thread tracker for getattrlistbulk() / readdirattr() on
++ * the covered lower root volume under the SystemOS union. Does NOT alter
++ * struct uthread layout (preserves 100% binary compatibility with precompiled
++ * XNU .o units). Fast path checks a single atomic active counter (0 for all
++ * non-lower-root mounts).
++ */
++#define NATIVE_UNION_BULK_SLOTS 64
++
++static struct {
++	uthread_t ut;
++	mount_t   top;
++} native_union_bulk_tbl[NATIVE_UNION_BULK_SLOTS];
++static int32_t native_union_bulk_active = 0;
++
++static int
++native_union_bulk_enter(uthread_t self, mount_t top)
++{
++	if (self == NULL || top == NULL) {
++		return -1;
++	}
++	for (int i = 0; i < NATIVE_UNION_BULK_SLOTS; i++) {
++		uthread_t expected = NULL;
++		if (__atomic_compare_exchange_n(&native_union_bulk_tbl[i].ut, &expected, self,
++		    false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
++			__atomic_store_n(&native_union_bulk_tbl[i].top, top, __ATOMIC_RELEASE);
++			__atomic_fetch_add(&native_union_bulk_active, 1, __ATOMIC_RELEASE);
++			return i;
++		}
++	}
++	return -1;
++}
++
++static void
++native_union_bulk_leave(int slot)
++{
++	if (slot < 0 || slot >= NATIVE_UNION_BULK_SLOTS) {
++		return;
++	}
++	__atomic_fetch_sub(&native_union_bulk_active, 1, __ATOMIC_ACQ_REL);
++	__atomic_store_n(&native_union_bulk_tbl[slot].top, NULL, __ATOMIC_RELEASE);
++	__atomic_store_n(&native_union_bulk_tbl[slot].ut, NULL, __ATOMIC_RELEASE);
++}
++
++static mount_t
++native_union_bulk_current_top(void)
++{
++	if (__probable(__atomic_load_n(&native_union_bulk_active, __ATOMIC_ACQUIRE) <= 0)) {
++		return NULL;
++	}
++	uthread_t self = current_uthread();
++	for (int i = 0; i < NATIVE_UNION_BULK_SLOTS; i++) {
++		if (__atomic_load_n(&native_union_bulk_tbl[i].ut, __ATOMIC_ACQUIRE) == self) {
++			return __atomic_load_n(&native_union_bulk_tbl[i].top, __ATOMIC_ACQUIRE);
++		}
++	}
++	return NULL;
++}
++
++static mount_t
++native_union_pack_top(mount_t mp, vnode_t vp)
++{
++	mount_t real = (mp != NULL) ? mp : ((vp != NULL) ? vp->v_mount : NULL);
++	if (real != NULL) {
++		mount_t top = native_union_identity(real);
++		return (top != real) ? top : NULL;
++	}
++	return native_union_bulk_current_top();
++}
++
+ /*
+  * Attempt to pack a string. This is a special case of a variable width attribute.
+  *
+@@ -1015,7 +1088,7 @@
+ 	vs.f_vol_name = NULL;
+ 	attr_max_buffer = proc_support_long_paths(vfs_context_proc(ctx)) ?
+ 	    ATTR_MAX_BUFFER_LONGPATHS : ATTR_MAX_BUFFER;
+-	mnt = vp->v_mount;
++	mnt = native_union_identity(vp->v_mount);
+ 
+ 	/* Check for invalid or dead mounts. */
+ 	if (!mnt || mnt == dead_mountp) {
+@@ -1040,8 +1113,8 @@
+ 		bcopy(&alp->commonattr, &ab.valid, sizeof(attribute_set_t));
+ 	}
+ 
+-	/* If we do not have root vnode, look it up and substitute it in */
+-	if (!vnode_isvroot(vp)) {
++	/* If we do not have root vnode (or mount was redirected to union top), look it up and substitute it in */
++	if (!vnode_isvroot(vp) || vp->v_mount != mnt) {
+ 		if (mnt != NULL) {
+ 			error = VFS_ROOT(mnt, &root_vp, ctx);
+ 			if (error) {
+@@ -1581,7 +1654,8 @@
+ 		ab.actual.volattr |= ATTR_VOL_NAME;
+ 	}
+ 	if (alp->volattr & ATTR_VOL_MOUNTFLAGS) {
+-		ATTR_PACK_CAST(&ab, uint32_t, mnt->mnt_flag);
++		uint32_t mflags = mnt->mnt_flag | (native_union_visflags(mnt) & MNT_ROOTFS);
++		ATTR_PACK_CAST(&ab, uint32_t, mflags);
+ 		ab.actual.volattr |= ATTR_VOL_MOUNTFLAGS;
+ 	}
+ 	if (alp->volattr & ATTR_VOL_MOUNTEDDEVICE) {
+@@ -1764,8 +1838,12 @@
+ 		attrlist_pack_string(abp, cnp, cnl);
+ 		abp->actual.commonattr |= ATTR_CMN_NAME;
+ 	}
++	const mount_t union_top = native_union_pack_top(mp, vp);
+ 	if (alp->commonattr & ATTR_CMN_DEVID) {
+-		if (mp) { /* caller needs real devid */
++		if (union_top) {
++			ATTR_PACK4((*abp), union_top->mnt_vfsstat.f_fsid.val[0]);
++			abp->actual.commonattr |= ATTR_CMN_DEVID;
++		} else if (mp) { /* caller needs real devid */
+ 			ATTR_PACK4((*abp),
+ 			    mp->mnt_vfsstat.f_fsid.val[0]);
+ 			abp->actual.commonattr |= ATTR_CMN_DEVID;
+@@ -1784,7 +1862,10 @@
+ 		}
+ 	}
+ 	if (alp->commonattr & ATTR_CMN_FSID) {
+-		if (mp) { /* caller needs real fsid */
++		if (union_top) {
++			ATTR_PACK8((*abp), union_top->mnt_vfsstat.f_fsid);
++			abp->actual.commonattr |= ATTR_CMN_FSID;
++		} else if (mp) { /* caller needs real fsid */
+ 			ATTR_PACK8((*abp),
+ 			    mp->mnt_vfsstat.f_fsid);
+ 			abp->actual.commonattr |= ATTR_CMN_FSID;
+@@ -2493,8 +2574,12 @@
+ 		abp->actual.forkattr |= ATTR_CMNEXT_NOFIRMLINKPATH;
+ 	}
+ 
++	const mount_t union_top = native_union_pack_top(mp, vp);
+ 	if (alp->forkattr & ATTR_CMNEXT_REALDEVID) {
+-		if (mp) {
++		if (union_top) {
++			ATTR_PACK4((*abp), union_top->mnt_vfsstat.f_fsid.val[0]);
++			abp->actual.forkattr |= ATTR_CMNEXT_REALDEVID;
++		} else if (mp) {
+ 			ATTR_PACK4((*abp),
+ 			    mp->mnt_vfsstat.f_fsid.val[0]);
+ 			abp->actual.forkattr |= ATTR_CMNEXT_REALDEVID;
+@@ -2511,7 +2596,10 @@
+ 	}
+ 
+ 	if (alp->forkattr & ATTR_CMNEXT_REALFSID) {
+-		if (mp) {
++		if (union_top) {
++			ATTR_PACK8((*abp), union_top->mnt_vfsstat.f_fsid);
++			abp->actual.forkattr |= ATTR_CMNEXT_REALFSID;
++		} else if (mp) {
+ 			ATTR_PACK8((*abp),
+ 			    mp->mnt_vfsstat.f_fsid);
+ 			abp->actual.forkattr |= ATTR_CMNEXT_REALFSID;
+@@ -4437,8 +4525,12 @@
+ 			 * filesystem to be rapidly aged.
+ 			 */
+ 			ut->uu_flag |= UT_KERN_RAGE_VNODES;
++			mount_t bulk_top = native_union_identity(dvp->v_mount);
++			int bulk_slot = (bulk_top != dvp->v_mount) ?
++			    native_union_bulk_enter(ut, bulk_top) : -1;
+ 			error = VNOP_GETATTRLISTBULK(dvp, &al, va, auio, NULL,
+ 			    options, &eofflag, &count, ctx);
++			native_union_bulk_leave(bulk_slot);
+ 			ut->uu_flag &= ~UT_KERN_RAGE_VNODES;
+ 
+ 			zfree(ZV_NAMEI, va_name);
+@@ -4462,8 +4554,12 @@
+ 		count = 0;
+ 
+ 		ut->uu_flag |= UT_KERN_RAGE_VNODES;
++		mount_t bulk_top = native_union_identity(dvp->v_mount);
++		int bulk_slot = (bulk_top != dvp->v_mount) ?
++		    native_union_bulk_enter(ut, bulk_top) : -1;
+ 		error = readdirattr(dvp, fvdata, auio, &al, options,
+ 		    &count, &eofflag, ctx);
++		native_union_bulk_leave(bulk_slot);
+ 		ut->uu_flag &= ~UT_KERN_RAGE_VNODES;
+ 	}
+ 
+diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
+--- a/bsd/vfs/vfs_subr.c
++++ b/bsd/vfs/vfs_subr.c
+@@ -111,6 +111,7 @@
+ #include <sys/kern_memorystatus_xnu.h>
+ #include <sys/lockf.h>
+ #include <sys/reboot.h>
++#include <pexpert/pexpert.h>
+ #include <miscfs/fifofs/fifo.h>
+ 
+ #include <nfs/nfs.h>
+@@ -4746,9 +4747,54 @@
+ 	klist_init(&fs_klist);
+ }
+ 
++uint64_t tb376fc_suppressed_lowdisk_events = 0;
++static int tb376fc_no_false_purge_ev_state = -1;
++
++static boolean_t
++tb376fc_no_false_purge_ev_enabled(void)
++{
++	int st = os_atomic_load(&tb376fc_no_false_purge_ev_state, acquire);
++	if (__improbable(st < 0)) {
++		uint32_t arg = 0;
++		st = (PE_parse_boot_argn("tb376fc-no-false-purge", &arg, sizeof(arg)) && arg == 1) ? 1 : 0;
++		os_atomic_store(&tb376fc_no_false_purge_ev_state, st, release);
++	}
++	return st == 1;
++}
++
+ void
+ vfs_event_signal(fsid_t *fsid, u_int32_t event, intptr_t data)
+ {
++	if (((event & (VQ_IDLE_PURGE_NOTIFY | VQ_NEARLOWDISK | VQ_LOWDISK)) != 0) &&
++	    ((event & VQ_VERYLOWDISK) == 0) && tb376fc_no_false_purge_ev_enabled()) {
++		struct mount *lmp = fsid ? vfs_getvfs(fsid) : NULL;
++		uint64_t bsize = lmp ? (uint64_t)lmp->mnt_vfsstat.f_bsize : 0;
++		uint64_t tot_bytes = (lmp && bsize) ? ((uint64_t)lmp->mnt_vfsstat.f_blocks * bsize) : 0;
++		uint64_t avail_bytes = (lmp && bsize) ? ((uint64_t)lmp->mnt_vfsstat.f_bavail * bsize) : 0;
++		u_int32_t mask_clear = 0;
++		if (tot_bytes == 0) {
++			/* Mount-time APFS idle-purge notification before mnt_vfsstat is populated. */
++			mask_clear = VQ_IDLE_PURGE_NOTIFY;
++		} else if (tot_bytes <= (2ULL << 30) && avail_bytes >= (128ULL << 20)) {
++			mask_clear = (VQ_IDLE_PURGE_NOTIFY | VQ_NEARLOWDISK | VQ_LOWDISK);
++		}
++		if ((event & mask_clear) != 0) {
++			u_int32_t orig_event = event;
++			event &= ~mask_clear;
++			uint64_t n = os_atomic_inc(&tb376fc_suppressed_lowdisk_events, relaxed);
++			if (n <= 4) {
++				printf("[tb376fc-purge] suppressed false lowdisk event #%llu 0x%x->0x%x "
++				    "(avail=%lluMiB/%lluMiB)\n",
++				    (unsigned long long)n, orig_event, event,
++				    (unsigned long long)(avail_bytes >> 20),
++				    (unsigned long long)(tot_bytes >> 20));
++			}
++			if (event == 0) {
++				return;
++			}
++		}
++	}
++
+ 	if (event == VQ_DEAD || event == VQ_NOTRESP) {
+ 		struct mount *mp = vfs_getvfs(fsid);
+ 		if (mp) {
+@@ -4790,6 +4836,10 @@
+ 
+ 
+ 
++extern bool tb376fc_union_onevol_enabled(void);
++extern mount_t native_union_identity(mount_t mp);
++extern uint32_t native_union_visflags(mount_t mp);
++
+ static int
+ mount_fillfsids(fsid_t *fsidlst, int count)
+ {
+@@ -4799,6 +4849,9 @@
+ 	actual = 0;
+ 	mount_list_lock();
+ 	TAILQ_FOREACH(mp, &mountlist, mnt_list) {
++		if (native_union_identity(mp) != mp) {
++			continue; /* root volume under SystemOS union is reported as the union */
++		}
+ 		if (actual < count) {
+ 			fsidlst[actual] = mp->mnt_vfsstat.f_fsid;
+ 			actual++;
+@@ -4823,6 +4876,9 @@
+ 	*actual = 0;
+ 	mount_list_lock();
+ 	TAILQ_FOREACH(mp, &mountlist, mnt_list) {
++		if (native_union_identity(mp) != mp) {
++			continue;
++		}
+ 		(*actual)++;
+ 		if (*actual <= count) {
+ 			fsidlst[(*actual) - 1] = mp->mnt_vfsstat.f_fsid;
+@@ -5039,7 +5095,7 @@
+ 			struct user64_statfs *sfs = &sfsbuf->osfs64;
+ 
+ 			bzero(sfs, sizeof(*sfs));
+-			sfs->f_flags = mp->mnt_flag & MNT_VISFLAGMASK;
++			sfs->f_flags = native_union_visflags(mp);
+ 			sfs->f_type = (short)mp->mnt_vtable->vfc_typenum;
+ 			sfs->f_bsize = (user64_long_t)sp->f_bsize;
+ 			sfs->f_iosize = (user64_long_t)sp->f_iosize;
+@@ -5060,7 +5116,7 @@
+ 			long temp;
+ 
+ 			bzero(sfs, sizeof(*sfs));
+-			sfs->f_flags = mp->mnt_flag & MNT_VISFLAGMASK;
++			sfs->f_flags = native_union_visflags(mp);
+ 			sfs->f_type = (short)mp->mnt_vtable->vfc_typenum;
+ 
+ 			/*
+@@ -13504,3 +13560,66 @@
+ {
+ 	return os_atomic_load(&vp->v_ext_flag, relaxed) & VE_APPENDONLY;
+ }
++
++/*
++ * TB376FC files-app-union-fsid: unified SystemOS root volume identity.
++ *
++ * The owner chain union-mounts the SystemOS volume (disk3s1, MNT_UNION) over
++ * the OS root volume (disk4s1, MNT_ROOTFS) at "/". Previously, vfs_get_statfs64()
++ * rewrote disk3s1's f_fsid to disk4s1's f_fsid while getattrlist("/") still
++ * returned disk3s1's f_fsid. CoreServicesInternal!_MountInfoPrepare looked up
++ * disk3s1's f_fsid in getmntinfo_r_np() (getfsstat64), got ENOENT, caused
++ * DesktopServicesPriv!TGlobalNodes::BootNode() to cache NULL via dispatch_once,
++ * and crashed Files.app (SIGSEGV at NULL+0x10 in TNode::GetNodeFromPath+0x2b4)
++ * whenever the user clicked "On My iPad".
++ *
++ * Report the covered root volume (disk4s1) as the upper union volume (disk3s1)
++ * consistently across getfsstat/getfsstat64/statfs/stat/getattrlist/vnode_getattr/
++ * proc_info/sysctl, keeping MNT_UNION on statfs for libc!opendir layer-merging
++ * and exposing MNT_ROOTFS in visible flags. Kill-switch: tb376fc-union-onevol=0.
++ */
++static int tb376fc_union_onevol_state = -1;
++
++bool
++tb376fc_union_onevol_enabled(void)
++{
++	int st = os_atomic_load(&tb376fc_union_onevol_state, acquire);
++	if (__improbable(st < 0)) {
++		uint32_t arg = 1U;
++		(void)PE_parse_boot_argn("tb376fc-union-onevol", &arg, sizeof(arg));
++		st = (arg != 0U) ? 1 : 0;
++		os_atomic_store(&tb376fc_union_onevol_state, st, release);
++	}
++	return st == 1;
++}
++
++mount_t
++native_union_identity(mount_t mp)
++{
++	mount_t top = rootvnode != NULLVP ? rootvnode->v_mount : NULL;
++	if (mp != NULL && top != NULL && top != mp &&
++	    tb376fc_union_onevol_enabled()) {
++		if ((top->mnt_flag & MNT_UNION) &&
++		    top->mnt_vnodecovered != NULLVP &&
++		    top->mnt_vnodecovered->v_mount == mp &&
++		    (mp->mnt_flag & MNT_ROOTFS)) {
++			return top;
++		}
++	}
++	return mp;
++}
++
++uint32_t
++native_union_visflags(mount_t mp)
++{
++	uint32_t flags = mp->mnt_flag & MNT_VISFLAGMASK;
++	vnode_t covered = mp->mnt_vnodecovered;
++
++	if ((mp->mnt_flag & MNT_UNION) && covered != NULLVP &&
++	    (covered->v_flag & VROOT) && covered->v_mount != NULL &&
++	    (covered->v_mount->mnt_flag & MNT_ROOTFS) &&
++	    tb376fc_union_onevol_enabled()) {
++		flags |= MNT_ROOTFS;
++	}
++	return flags;
++}
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -935,6 +935,229 @@
+ 
+ #define MAX_NESTED_UNION_MOUNTS  10
+ 
++/*
++ * TB376FC microSD/LiveFiles diagnostic gate + FileProvider readiness latch:
++ *   - Default (`tb376fc-lifs-diag=0`): ZERO `[tb376fc-lifs-*]` syscall logging and
++ *     ZERO `copyinstr()` overhead across all VFS syscalls; `tb376fc_fp_setup_seen`
++ *     latches 1-shot lock-free (0 copyinstr, 0 printf) on `fileproviderd` mkdir/rename
++ *     so `sdcard` can observe FileProvider readiness cleanly.
++ *   - Opt-in (`tb376fc-lifs-diag=1`):
++ *     1) Logs every __mac_mount("lifs", ...) (<= 16 lines, <= 185 B) with flags, dir, rc.
++ *     2) Logs mkdir/rmdir/unlink/rename/openw/open (<= 40 lines, <= 190 B) by fskitd/
++ *        userfsd/UVFSService/fileproviderd/userfs_provider on LiveFiles/livefsd/UserFS/
++ *        FileProvider/userfs.
++ *     3) Also sets lock-free `tb376fc_fp_setup_seen = 1` once `fileproviderd` accesses
++ *        AlternateContents / pausedSyncItems / Domains.plist.
++ */
++volatile uint32_t tb376fc_fp_setup_seen = 0U;
++static int tb376fc_lifs_diag_cached = -1;
++static int tb376fc_reap_tmp_cached = -1;
++
++static inline int
++tb376fc_reap_tmp_enabled(void)
++{
++	int m = __atomic_load_n(&tb376fc_reap_tmp_cached, __ATOMIC_RELAXED);
++	if (__improbable(m < 0)) {
++		uint32_t v = 1U;
++		(void)PE_parse_boot_argn("tb376fc-reap-tmp", &v, sizeof(v));
++		m = (v != 0U) ? 1 : 0;
++		__atomic_store_n(&tb376fc_reap_tmp_cached, m, __ATOMIC_RELAXED);
++	}
++	return m;
++}
++
++static inline int
++tb376fc_lifs_diag_enabled(void)
++{
++	int m = __atomic_load_n(&tb376fc_lifs_diag_cached, __ATOMIC_RELAXED);
++	if (__improbable(m < 0)) {
++		uint32_t v = 0U;
++		(void)PE_parse_boot_argn("tb376fc-lifs-diag", &v, sizeof(v));
++		m = (v != 0U) ? 1 : 0;
++		__atomic_store_n(&tb376fc_lifs_diag_cached, m, __ATOMIC_RELAXED);
++	}
++	return m;
++}
++
++static inline void
++tb376fc_lifs_latch_fp_setup_fast(proc_t p)
++{
++	if (__improbable(__atomic_load_n(&tb376fc_fp_setup_seen, __ATOMIC_RELAXED) == 0U)) {
++		if (p == PROC_NULL) {
++			p = current_proc();
++		}
++		if (p != PROC_NULL && p->p_comm[0] == 'f' &&
++		    strcmp(p->p_comm, "fileproviderd") == 0) {
++			__atomic_store_n(&tb376fc_fp_setup_seen, 1U, __ATOMIC_RELEASE);
++		}
++	}
++}
++
++static void __attribute__((noinline, cold))
++tb376fc_lifs_diag_log_mount(proc_t p, const char *fstype, user_addr_t path_uaddr,
++    int flags, int err)
++{
++	static volatile uint32_t g_lifs_mnt_cnt = 0U;
++	if (__probable(!tb376fc_lifs_diag_enabled() ||
++	    fstype == NULL || strcmp(fstype, "lifs") != 0)) {
++		return;
++	}
++	uint32_t seq = __atomic_add_fetch(&g_lifs_mnt_cnt, 1U, __ATOMIC_RELAXED);
++	if (seq > 16U) {
++		return;
++	}
++	if (p == PROC_NULL) {
++		p = current_proc();
++	}
++	const char *nm = (p != PROC_NULL && p->p_comm[0] != '\0') ? p->p_comm : "?";
++	int pid = (p != PROC_NULL) ? proc_getpid(p) : -1;
++	char dbuf[256];
++	dbuf[0] = '\0';
++	if (path_uaddr != USER_ADDR_NULL) {
++		size_t dlen = 0;
++		int cerr = copyinstr(path_uaddr, dbuf, sizeof(dbuf) - 1U, &dlen);
++		if (cerr != 0 && cerr != ENAMETOOLONG) {
++			dbuf[0] = '\0';
++		} else {
++			dbuf[sizeof(dbuf) - 1U] = '\0';
++		}
++	}
++	size_t slen = 0U;
++	while (slen < sizeof(dbuf) - 1U && dbuf[slen] != '\0') {
++		unsigned char c = (unsigned char)dbuf[slen];
++		if (c < 0x20U || c > 0x7eU) {
++			dbuf[slen] = '.';
++		}
++		slen++;
++	}
++	dbuf[slen] = '\0';
++	const char *disp = dbuf[0] ? dbuf : "-";
++	const char *pfx = "";
++	if (slen > 88U) {
++		disp = dbuf + (slen - 88U);
++		pfx = "..";
++	}
++	printf("[tb376fc-lifs-mnt] #%u %.16s[%d] fl=0x%x rc=%d dir=%s%.88s\n",
++	    seq, nm, pid, flags, err, pfx, disp);
++}
++
++static void __attribute__((noinline, cold))
++tb376fc_lifs_diag_log_vfs_op(proc_t p, const char *op, user_addr_t path_uaddr,
++    enum uio_seg segflg, int err, bool log_success)
++{
++	static volatile uint32_t g_lifs_vfs_cnt = 0U;
++	static volatile uint32_t g_fp_alt_logged = 0U;
++	static volatile uint32_t g_fp_paused_logged = 0U;
++	if (__probable(!tb376fc_lifs_diag_enabled() ||
++	    (!log_success && err == 0) || path_uaddr == USER_ADDR_NULL)) {
++		return;
++	}
++	if (p == PROC_NULL) {
++		p = current_proc();
++	}
++	if (__probable(p == PROC_NULL)) {
++		return;
++	}
++	const char c0 = p->p_comm[0];
++	if (__probable(c0 != 'f' && c0 != 'u' && c0 != 'U')) {
++		return;
++	}
++	const char *nm = p->p_comm;
++	const bool is_fp = (strcmp(nm, "fileproviderd") == 0);
++	const bool is_openr = (op != NULL && strcmp(op, "openr") == 0);
++	if (is_openr) {
++		if (!is_fp) {
++			return;
++		}
++	} else if (!is_fp &&
++	    strcmp(nm, "fskitd") != 0 &&
++	    strcmp(nm, "userfsd") != 0 &&
++	    strcmp(nm, "UVFSService") != 0 &&
++	    strcmp(nm, "userfs_provider") != 0) {
++		return;
++	}
++	const bool fp_seen_already =
++	    (__atomic_load_n(&tb376fc_fp_setup_seen, __ATOMIC_RELAXED) != 0U);
++	if (__atomic_load_n(&g_lifs_vfs_cnt, __ATOMIC_RELAXED) >= 40U &&
++	    (!is_fp || fp_seen_already)) {
++		return;
++	}
++	char pbuf[256];
++	pbuf[0] = '\0';
++	if (UIO_SEG_IS_USER_SPACE(segflg)) {
++		size_t plen = 0;
++		int cerr = copyinstr(path_uaddr, pbuf, sizeof(pbuf) - 1U, &plen);
++		if (cerr != 0 && cerr != ENAMETOOLONG) {
++			return;
++		}
++		pbuf[sizeof(pbuf) - 1U] = '\0';
++	} else {
++		strlcpy(pbuf, CAST_DOWN(const char *, path_uaddr), sizeof(pbuf));
++		pbuf[sizeof(pbuf) - 1U] = '\0';
++	}
++	size_t slen = 0U;
++	while (slen < sizeof(pbuf) - 1U && pbuf[slen] != '\0') {
++		slen++;
++	}
++	pbuf[slen] = '\0';
++	if (slen == 0U) {
++		return;
++	}
++	const bool is_fp_alt = (strnstr(pbuf, "AlternateContents", slen) != NULL);
++	const bool is_fp_paused = (strnstr(pbuf, "pausedSyncItems", slen) != NULL);
++	const bool is_fp_dom = (strnstr(pbuf, "Domains.plist", slen) != NULL);
++	if (is_fp && (is_fp_alt || is_fp_paused || is_fp_dom)) {
++		__atomic_store_n(&tb376fc_fp_setup_seen, 1U, __ATOMIC_RELEASE);
++	}
++	if (is_openr && !(is_fp_alt || is_fp_paused)) {
++		return;
++	}
++	if (strncmp(pbuf, "/System/", 8) == 0 ||
++	    strncmp(pbuf, "/Library/Preferences/", 21) == 0 ||
++	    strnstr(pbuf, "/Preferences/Logging/", slen) != NULL ||
++	    strnstr(pbuf, ".lproj", slen) != NULL ||
++	    strnstr(pbuf, "knownPlugins.internal.plist", slen) != NULL) {
++		return;
++	}
++	if (is_fp_alt) {
++		if (!is_fp || __atomic_exchange_n(&g_fp_alt_logged, 1U, __ATOMIC_RELAXED) != 0U) {
++			return;
++		}
++	} else if (is_fp_paused) {
++		if (!is_fp || __atomic_exchange_n(&g_fp_paused_logged, 1U, __ATOMIC_RELAXED) != 0U) {
++			return;
++		}
++	}
++	if (strnstr(pbuf, "LiveFiles", slen) == NULL &&
++	    strnstr(pbuf, "livefsd", slen) == NULL &&
++	    strnstr(pbuf, "UserFS", slen) == NULL &&
++	    strnstr(pbuf, "FileProvider", slen) == NULL &&
++	    strnstr(pbuf, "userfs", slen) == NULL) {
++		return;
++	}
++	if (__atomic_load_n(&g_lifs_vfs_cnt, __ATOMIC_RELAXED) >= 40U) {
++		return;
++	}
++	for (size_t i = 0; i < slen; i++) {
++		unsigned char c = (unsigned char)pbuf[i];
++		if (c < 0x20U || c > 0x7eU) {
++			pbuf[i] = '.';
++		}
++	}
++	uint32_t seq = __atomic_add_fetch(&g_lifs_vfs_cnt, 1U, __ATOMIC_RELAXED);
++	if (seq > 40U) {
++		return;
++	}
++	const char *disp = pbuf;
++	const char *pfx = "";
++	if (slen > 88U) {
++		disp = pbuf + (slen - 88U);
++		pfx = "..";
++	}
++	printf("[tb376fc-lifs-vfs] #%u %.16s[%d] %s rc=%d path=%s%.88s\n",
++	    seq, nm, proc_getpid(p), op ? op : "?", err, pfx, disp);
++}
++
+ int
+ __mac_mount(struct proc *p, register struct __mac_mount_args *uap, __unused int32_t *retval)
+ {
+@@ -1133,6 +1356,11 @@
+ 		}
+ 	}
+ 
++	if (__improbable(tb376fc_lifs_diag_enabled() != 0 &&
++	    fstypename[0] == 'l' && strcmp(fstypename, "lifs") == 0)) {
++		tb376fc_lifs_diag_log_mount(p, fstypename, uap->path, flags, error);
++	}
++
+ 	return error;
+ }
+ 
+@@ -3748,6 +3976,10 @@
+  *	vfs_update_vfsstat:???
+  *	munge_statfs:EFAULT
+  */
++extern bool tb376fc_union_onevol_enabled(void);
++extern mount_t native_union_identity(mount_t mp);
++extern uint32_t native_union_visflags(mount_t mp);
++
+ /* ARGSUSED */
+ int
+ statfs(proc_t p, struct statfs_args *uap, __unused int32_t *retval)
+@@ -3765,7 +3997,7 @@
+ 		return error;
+ 	}
+ 	vp = nd.ni_vp;
+-	mp = vp->v_mount;
++	mp = native_union_identity(vp->v_mount);
+ 	nameidone(&nd);
+ 
+ 	error = statfs_internal(p, mp, uap->buf);
+@@ -3794,7 +4026,7 @@
+ 
+ 	AUDIT_ARG(vnpath_withref, vp, ARG_VNODE1);
+ 
+-	mp = vp->v_mount;
++	mp = native_union_identity(vp->v_mount);
+ 	if (!mp) {
+ 		error = EBADF;
+ 		goto out_vnode;
+@@ -3829,19 +4061,24 @@
+ 	sfs->f_ffree = vsfs->f_ffree;
+ 	sfs->f_fsid = vsfs->f_fsid;
+ 	/*
+-	 * The SystemOS volume is a union over the root volume, and an Apple device has their files on one system partition: BaseBoard's
+-	 * BSPathExistsOnSystemPartition compares this number for /System with the one for a daemon's executable. Report one number.
+-	 * macOS reports the root volume as the union instead (macos-union-one-volume.patch, native_union_identity).
++	 * TB376FC: Unified SystemOS root volume identity (native_union_identity)
++	 * reports the covered root volume as the upper union volume across all VFS
++	 * interfaces (preventing CoreServicesInternal!_MountInfoPrepare ENOENT and
++	 * DesktopServicesPriv!TGlobalNodes::BootNode() NULL crash in Files.app).
++	 * Only retain the legacy statfs64 overwrite if explicitly disabled via
++	 * tb376fc-union-onevol=0.
+ 	 */
+ #if !XNU_TARGET_OS_OSX
+-	if ((mp->mnt_flag & MNT_UNION) && mp->mnt_vnodecovered != NULLVP && (mp->mnt_vnodecovered->v_flag & VROOT) &&
++	if (!tb376fc_union_onevol_enabled() &&
++	    (mp->mnt_flag & MNT_UNION) && mp->mnt_vnodecovered != NULLVP &&
++	    (mp->mnt_vnodecovered->v_flag & VROOT) &&
+ 	    (mp->mnt_vnodecovered->v_mount->mnt_flag & MNT_ROOTFS)) {
+ 		sfs->f_fsid = mp->mnt_vnodecovered->v_mount->mnt_vfsstat.f_fsid;
+ 	}
+ #endif
+ 	sfs->f_owner = vsfs->f_owner;
+ 	sfs->f_type = mp->mnt_vtable->vfc_typenum;
+-	sfs->f_flags = mp->mnt_flag & MNT_VISFLAGMASK;
++	sfs->f_flags = native_union_visflags(mp);
+ 	sfs->f_fssubtype = vsfs->f_fssubtype;
+ 	sfs->f_flags_ext = vfs_getextflags(mp);
+ 	vfs_getfstypename(mp, sfs->f_fstypename, MFSTYPENAMELEN);
+@@ -3877,7 +4114,7 @@
+ 		goto out;
+ 	}
+ 	vp = ndp->ni_vp;
+-	mp = vp->v_mount;
++	mp = native_union_identity(vp->v_mount);
+ 	nameidone(ndp);
+ 
+ #if CONFIG_MACF
+@@ -3935,7 +4172,7 @@
+ 
+ 	AUDIT_ARG(vnpath_withref, vp, ARG_VNODE1);
+ 
+-	mp = vp->v_mount;
++	mp = native_union_identity(vp->v_mount);
+ 	if (!mp) {
+ 		error = EBADF;
+ 		goto out;
+@@ -3985,6 +4222,10 @@
+ 	int error, my_size;
+ 	vfs_context_t ctx = vfs_context_current();
+ 
++	/* The root volume under the SystemOS union is reported as the union. */
++	if (native_union_identity(mp) != mp) {
++		return VFS_RETURNED;
++	}
+ 	if (fstp->sfsp && fstp->count < fstp->maxcount) {
+ #if CONFIG_MACF
+ 		error = mac_mount_check_stat(ctx, mp);
+@@ -4168,6 +4409,10 @@
+ 	struct statfs64 sfs;
+ 	int error;
+ 
++	/* The root volume under the SystemOS union is reported as the union. */
++	if (native_union_identity(mp) != mp) {
++		return VFS_RETURNED;
++	}
+ 	if (fstp->sfsp && fstp->count < fstp->maxcount) {
+ #if CONFIG_MACF
+ 		error = mac_mount_check_stat(vfs_context_current(), mp);
+@@ -4355,9 +4600,167 @@
+  * return ENOTDIR if the file descriptor does not refer to a directory.
+  * and EBADF if the file descriptor is not valid.
+  */
++/* =========================================================================
++ * TB376FC apfs-cprot Probe #2: `PosterBoard` VFS failure trace (`tb376fc-wp-diag=1`,
++ * 0 overhead when unset). Shared by `nameiat()` (`vfs_syscalls.c`) AND
++ * `vn_open_auth()` (`vfs_vnops.c`) so EVERY `open`/`stat`/`access`/`fstatat`/
++ * `readlink`/`getattrlist` `ENOENT`/`EACCES`/`EPERM` failure is captured!
++ * ========================================================================= */
++static int tb376fc_vfs_wp_diag_cached = -1;
++
++static inline int
++tb376fc_vfs_wp_diag_enabled(void)
++{
++	int m = tb376fc_vfs_wp_diag_cached;
++	if (__improbable(m < 0)) {
++		uint32_t v = 0U;
++		(void)PE_parse_boot_argn("tb376fc-wp-diag", &v, sizeof(v));
++		m = (v != 0U) ? 1 : 0;
++		tb376fc_vfs_wp_diag_cached = m;
++	}
++	return m;
++}
++
++void tb376fc_wp_diag_log_vfs_err(proc_t p, const char *op, int dirfd,
++    user_addr_t dirp, enum uio_seg segflg, const char *pnbuf, int err);
++
++void __attribute__((noinline, cold))
++tb376fc_wp_diag_log_vfs_err(proc_t p, const char *op, int dirfd,
++    user_addr_t dirp, enum uio_seg segflg, const char *pnbuf, int err)
++{
++	static volatile uint32_t g_pb_vfs_cnt = 0U;
++	static volatile uint32_t g_pr_vfs_cnt = 0U;
++	if (!tb376fc_vfs_wp_diag_enabled()) {
++		return;
++	}
++	if (err != ENOENT && err != EACCES && err != EPERM) {
++		return;
++	}
++	if (p == NULL) {
++		p = current_proc();
++	}
++	if (p == NULL || p->p_name[0] == '\0') {
++		return;
++	}
++	const char *nm = p->p_name;
++	int is_pb = (strcmp(nm, "PosterBoard") == 0 || strnstr(nm, "Poster", 32) != NULL);
++	int is_pr = (!is_pb && (err == EACCES || err == EPERM) &&
++	    (strcmp(nm, "Preferences") == 0 || strncmp(nm, "iconservicesagen", 16) == 0));
++	if (!is_pb && !is_pr) {
++		return;
++	}
++	if (is_pb && __atomic_load_n(&g_pb_vfs_cnt, __ATOMIC_RELAXED) >= 64U) {
++		return;
++	}
++	if (is_pr && __atomic_load_n(&g_pr_vfs_cnt, __ATOMIC_RELAXED) >= 16U) {
++		return;
++	}
++
++	char pbuf[256];
++	pbuf[0] = '\0';
++	if (pnbuf != NULL && pnbuf[0] != '\0') {
++		strlcpy(pbuf, pnbuf, sizeof(pbuf));
++	} else if (dirp != 0) {
++		if (UIO_SEG_IS_USER_SPACE(segflg)) {
++			size_t plen = 0;
++			(void)copyinstr(dirp, pbuf, sizeof(pbuf), &plen);
++		} else {
++			strlcpy(pbuf, CAST_DOWN(const char *, dirp), sizeof(pbuf));
++		}
++	}
++	size_t slen = strlen(pbuf);
++	/* Filter static framework/lproj/logging ENOENT noise so all 64 slots capture real PosterBoard paths */
++	if (err == ENOENT && slen > 0U) {
++		if (strnstr(pbuf, ".framework/", slen) != NULL ||
++		    strnstr(pbuf, ".lproj", slen) != NULL ||
++		    strnstr(pbuf, "SystemVersion.bundle", slen) != NULL ||
++		    strnstr(pbuf, "/Preferences/Logging/", slen) != NULL ||
++		    strnstr(pbuf, "PosterBoard.app/Resources", slen) != NULL) {
++			return;
++		}
++	}
++	for (size_t i = 0; i < slen; i++) {
++		unsigned char c = (unsigned char)pbuf[i];
++		if (c < 0x20U || c > 0x7eU) {
++			pbuf[i] = '.';
++		}
++	}
++	const char *pdisp = pbuf[0] ? pbuf : "-";
++	const char *ppfx = "";
++	if (slen > 94U) {
++		pdisp = pbuf + (slen - 94U);
++		ppfx = "..";
++	}
++	if (is_pb) {
++		uint32_t seq = __atomic_add_fetch(&g_pb_vfs_cnt, 1U, __ATOMIC_RELAXED);
++		if (seq <= 64U) {
++			printf("[tb376fc-pb-vfs] #%u %.20s[%d] %s dfd=%d err=%d path=%s%.94s\n",
++			    seq, nm, proc_getpid(p), op ? op : "?", dirfd, err, ppfx, pdisp);
++		}
++	} else {
++		uint32_t seq = __atomic_add_fetch(&g_pr_vfs_cnt, 1U, __ATOMIC_RELAXED);
++		if (seq <= 16U) {
++			printf("[tb376fc-pr-vfs] #%u %.20s[%d] %s dfd=%d err=%d path=%s%.94s\n",
++			    seq, nm, proc_getpid(p), op ? op : "?", dirfd, err, ppfx, pdisp);
++		}
++	}
++}
++
++static bool
++tb376fc_hide_mobilegestalt_for_proc(proc_t p, user_addr_t dirp, enum uio_seg segflg)
++{
++	if (__probable(p == PROC_NULL || !UIO_SEG_IS_USER_SPACE(segflg) ||
++	    dirp == USER_ADDR_NULL || (p->p_comm[0] != 'b' && p->p_comm[0] != 'a'))) {
++		return false;
++	}
++	bool is_audiomxd = false;
++	if (p->p_comm[0] == 'a') {
++		if (strcmp(p->p_comm, "audiomxd") != 0) {
++			return false;
++		}
++		is_audiomxd = true;
++	} else if (strcmp(p->p_comm, "backboardd") != 0 && strcmp(p->p_comm, "bluetoothd") != 0) {
++		return false;
++	}
++	char mgpath[256];
++	size_t mgcop = 0;
++	if (copyinstr(dirp, mgpath, sizeof(mgpath), &mgcop) != 0 || mgcop <= 29u) {
++		return false;
++	}
++	static const char kMgSuffix[] = "com.apple.MobileGestalt.plist";
++	const size_t slen = sizeof(kMgSuffix) - 1u;
++	const size_t plen = mgcop - 1u;
++	if (plen >= slen && strcmp(mgpath + plen - slen, kMgSuffix) == 0) {
++		if (is_audiomxd) {
++			/* audio-vmm-mask: opt-in tb376fc-dp-audio>=2 hides cached MobileGestalt plist from
++			 * audiomxd (+0 B __DATA) so IsVirtualDevice evaluates live kern.hv_vmm_present=0
++			 * and AcousticID reads live ADT /product/audio/acoustic-id. */
++			uint32_t dp_audio = 0u;
++			if (!PE_parse_boot_argn("tb376fc-dp-audio", &dp_audio, sizeof(dp_audio)) ||
++			    dp_audio < 2u) {
++				return false;
++			}
++		}
++		static uint32_t g_mg_hide_cnt = 0;
++		uint32_t seq = __atomic_add_fetch(&g_mg_hide_cnt, 1u, __ATOMIC_RELAXED);
++		if (seq <= 16u) {
++			printf("[tb376fc-bl-mg] #%u hide MobileGestalt cache for %s[%d]\n",
++			    seq, p->p_comm, proc_getpid(p));
++		}
++		return true;
++	}
++	return false;
++}
++
+ int
+ nameiat(struct nameidata *ndp, int dirfd)
+ {
++	user_addr_t orig_dirp = ndp->ni_dirp;
++	enum uio_seg orig_seg = ndp->ni_segflg;
++	if (tb376fc_hide_mobilegestalt_for_proc(
++	    vfs_context_proc(ndp->ni_cnd.cn_context), orig_dirp, orig_seg)) {
++		return ENOENT;
++	}
+ 	if ((dirfd != AT_FDCWD) &&
+ 	    !(ndp->ni_flag & NAMEI_CONTLOOKUP) &&
+ 	    !(ndp->ni_cnd.cn_flags & USEDVP)) {
+@@ -4367,7 +4770,13 @@
+ 		ndp->ni_atfd = AT_FDCWD;
+ 		ndp->ni_flag &= ~NAMEI_ATFD;
+ 	}
+-	return namei(ndp);
++	int error = namei(ndp);
++	if (__improbable((error == ENOENT || error == EACCES || error == EPERM) &&
++	    tb376fc_vfs_wp_diag_enabled() != 0)) {
++		tb376fc_wp_diag_log_vfs_err(vfs_context_proc(ndp->ni_cnd.cn_context),
++		    "namei", dirfd, orig_dirp, orig_seg, NULL, error);
++	}
++	return error;
+ }
+ 
+ /*
+@@ -4924,6 +5333,8 @@
+ 	int type, indx, error;
+ 	struct vfs_context context;
+ 	vnode_t authvp = NULLVP;
++	user_addr_t diag_orig_dirp = (ndp != NULL) ? ndp->ni_dirp : USER_ADDR_NULL;
++	enum uio_seg diag_orig_seg = (ndp != NULL) ? ndp->ni_segflg : UIO_SYSSPACE;
+ 
+ 	oflags = uflags;
+ 
+@@ -4936,6 +5347,10 @@
+ 	if ((amode == O_ACCMODE) || (amode && (oflags & O_EXEC))) {
+ 		return EINVAL;
+ 	}
++	if (ndp != NULL &&
++	    tb376fc_hide_mobilegestalt_for_proc(p, ndp->ni_dirp, ndp->ni_segflg)) {
++		return ENOENT;
++	}
+ 
+ 	flags = FFLAGS(uflags);
+ 	CLR(flags, FENCRYPTED);
+@@ -4987,6 +5402,9 @@
+ 			error = EINTR;
+ 		}
+ 		fp_free(p, indx, fp);
++		if (__improbable(tb376fc_lifs_diag_enabled() != 0)) {
++			tb376fc_lifs_diag_log_vfs_op(p, "open", diag_orig_dirp, diag_orig_seg, error, false);
++		}
+ 		return error;
+ 	}
+ 
+@@ -5195,6 +5613,15 @@
+ 
+ 	*retval = indx;
+ 
++	if (__improbable(tb376fc_lifs_diag_enabled() != 0)) {
++		if ((uflags & (O_CREAT | O_WRONLY | O_RDWR | O_TRUNC)) != 0) {
++			tb376fc_lifs_diag_log_vfs_op(p, "openw", diag_orig_dirp, diag_orig_seg, 0, true);
++		} else if (__atomic_load_n(&tb376fc_fp_setup_seen, __ATOMIC_RELAXED) == 0U &&
++		    p != PROC_NULL && p->p_comm[0] == 'f') {
++			tb376fc_lifs_diag_log_vfs_op(p, "openr", diag_orig_dirp, diag_orig_seg, 0, true);
++		}
++	}
++
+ 	return 0;
+ bad:
+ 	context = *vfs_context_current();
+@@ -5215,6 +5642,9 @@
+ 	vnode_put(vp);
+ 	fp_free(p, indx, fp);
+ 
++	if (__improbable(error != 0 && tb376fc_lifs_diag_enabled() != 0)) {
++		tb376fc_lifs_diag_log_vfs_op(p, "open", diag_orig_dirp, diag_orig_seg, error, false);
++	}
+ 	return error;
+ }
+ 
+@@ -6734,6 +7164,9 @@
+ 
+ early_out:
+ 	kfree_type(typeof(*__unlink_data), __unlink_data);
++	if (__improbable(tb376fc_lifs_diag_enabled() != 0)) {
++		tb376fc_lifs_diag_log_vfs_op(vfs_context_proc(ctx), "unlink", path_arg, segflg, error, true);
++	}
+ 	return error;
+ }
+ 
+@@ -9739,6 +10172,43 @@
+ 		goto out1;
+ 	}
+ 
++	/* TB376FC P7 stage + disk-diag:
++	 *   1) Preserve persistent /private/var/tmp/m2v (iconservicesagent v1/ + ir3/ shader cache)
++	 *      across reboots by returning 0 (no-op) for dirs_cleaner's RENAME_SWAP on /private/var/tmp.
++	 *   2) On iPadOS 27 (24A446), launchd invokes `dirs_cleaner /tmp /var/run /var/mobile/tmp /var/boot`
++	 *      WITHOUT `--init` (`argc=5`). When RENAME_SWAP succeeds, dirs_cleaner moves each dir into
++	 *      `/private/var/dirs_cleaner/XXXXXX` and exits 0 WITHOUT calling `dc_should_reclaim()`, relying
++	 *      on `com.apple.deleted_helper.daily` (24h Maintenance) to delete it later — causing ~140 MiB/boot
++	 *      accumulation across short automated test reboots.
++	 *      When `tb376fc-reap-tmp` is enabled (default=1, kill-switch=0), returning ENOTSUP for
++	 *      dirs_cleaner's RENAME_SWAP on non-/var/tmp targets (/var/run, /var/mobile/tmp, /var/boot)
++	 *      causes dirs_cleaner's own stock fallback (`dc_swap_dirs` -> `rmdir(tmp)` -> `dc_clean_sync`
++	 *      -> `removefile(dir, state, 0x303)`) to synchronously delete contents while keeping each
++	 *      parent directory + permissions intact and exiting 0 cleanly! */
++	if (__improbable(ISSET(flags, VFS_RENAME_SWAP))) {
++		proc_t _rp = vfs_context_proc(ctx);
++		if (_rp != NULL && _rp->p_comm[0] == 'd' &&
++		    strncmp(_rp->p_comm, "dirs_cleaner", 12) == 0 && fdvp != NULL) {
++			char _fpbuf[192];
++			int _ftrunc = 0;
++			_fpbuf[0] = '\0';
++			(void)safe_getpath(fdvp, fromnd->ni_cnd.cn_nameptr, _fpbuf, (int)sizeof(_fpbuf), &_ftrunc);
++			if (strcmp(_fpbuf, "/private/var/tmp") == 0 || strcmp(_fpbuf, "/var/tmp") == 0) {
++				printf("[tb376fc-m2v-keep] noop RENAME_SWAP by dirs_cleaner from=%s (preserving /private/var/tmp/m2v)\n",
++				    _fpbuf);
++				error = 0;
++				goto out1;
++			}
++			if (tb376fc_reap_tmp_enabled() != 0) {
++				printf("[tb376fc-reap-tmp] sync-reap RENAME_SWAP->ENOTSUP by dirs_cleaner from=%.96s\n",
++				    _fpbuf);
++				error = ENOTSUP;
++				goto out1;
++			}
++			printf("[tb376fc-m2v-keep] allow RENAME_SWAP by dirs_cleaner from=%s\n", _fpbuf);
++		}
++	}
++
+ 	if (tvp && ISSET(flags, VFS_RENAME_EXCL)) {
+ 		int32_t pval = 0;
+ 		int err = 0;
+@@ -10436,6 +10906,12 @@
+ 	}
+ 
+ 	kfree_type(typeof(*__rename_data), __rename_data);
++	if (__improbable(tb376fc_lifs_diag_enabled() != 0)) {
++		tb376fc_lifs_diag_log_vfs_op(vfs_context_proc(ctx), "rename", to,
++		    (enum uio_seg)segflg, error, true);
++	} else if (error == 0) {
++		tb376fc_lifs_latch_fp_setup_fast(vfs_context_proc(ctx));
++	}
+ 	return error;
+ }
+ 
+@@ -10497,6 +10973,9 @@
+ continue_lookup:
+ 	error = nameiat(&nd, fd);
+ 	if (error) {
++		if (__improbable(tb376fc_lifs_diag_enabled() != 0)) {
++			tb376fc_lifs_diag_log_vfs_op(vfs_context_proc(ctx), "mkdir", path, segflg, error, true);
++		}
+ 		return error;
+ 	}
+ 	dvp = nd.ni_dvp;
+@@ -10591,6 +11070,11 @@
+ 		vnode_put(dvp);
+ 	}
+ 
++	if (__improbable(tb376fc_lifs_diag_enabled() != 0)) {
++		tb376fc_lifs_diag_log_vfs_op(vfs_context_proc(ctx), "mkdir", path, segflg, error, true);
++	} else if (error == 0 || error == EEXIST) {
++		tb376fc_lifs_latch_fp_setup_fast(vfs_context_proc(ctx));
++	}
+ 	return error;
+ }
+ 
+@@ -10980,6 +11464,9 @@
+ err_out:
+ 	kfree_type(typeof(*__rmdir_data), __rmdir_data);
+ 
++	if (__improbable(tb376fc_lifs_diag_enabled() != 0)) {
++		tb376fc_lifs_diag_log_vfs_op(vfs_context_proc(ctx), "rmdir", dirpath, segflg, error, true);
++	}
+ 	return error;
+ }
+ 
+@@ -11109,14 +11596,27 @@
+  */
+ #if CONFIG_UNION_MOUNTS
+ /*
+- * Measurement (sheng macOS run34): the outcome of continuing a union directory in the one below it, for the first 48 switches:
+- * the upper directory, lookup_traverse_union's error, the step that failed (1 not a directory, 2 MAC open check, 3 vnode_ref,
+- * 4 VNOP_OPEN) and its error. A step of 0 with errors 0 is a switch that happened.
++ * TB376FC union-readdir: Strip noisy benign `union readdir: ... lookup {0,ENOENT} step 0 error 0`
++ * boot spam while keeping real errors (or opt-in `tb376fc-union-diag=1`) visible.
+  */
++static int tb376fc_union_diag_cached = -1;
++
+ static void
+ native_union_readdir_report(vnode_t vp, int lookup, int step, int err)
+ {
+ 	static _Atomic uint32_t reports;
++	if ((lookup == 0 || lookup == ENOENT) && step == 0 && err == 0) {
++		int diag = tb376fc_union_diag_cached;
++		if (__improbable(diag < 0)) {
++			uint32_t v = 0U;
++			(void)PE_parse_boot_argn("tb376fc-union-diag", &v, sizeof(v));
++			diag = (v != 0U) ? 1 : 0;
++			tb376fc_union_diag_cached = diag;
++		}
++		if (diag == 0) {
++			return;
++		}
++	}
+ 	if (os_atomic_inc_orig(&reports, relaxed) < 48) {
+ 		printf("union readdir: %s lookup %d step %d error %d\n", vp->v_name ? vp->v_name : "?", lookup, step, err);
+ 	}
+@@ -14664,7 +15164,7 @@
+ 		struct user64_statfs sfs;
+ 		my_size = copy_size = sizeof(sfs);
+ 		bzero(&sfs, my_size);
+-		sfs.f_flags = mp->mnt_flag & MNT_VISFLAGMASK;
++		sfs.f_flags = native_union_visflags(mp);
+ 		sfs.f_type = (short)mp->mnt_vtable->vfc_typenum;
+ 		sfs.f_reserved1 = (short)sfsp->f_fssubtype;
+ 		sfs.f_bsize = (user64_long_t)sfsp->f_bsize;
+@@ -14690,7 +15190,7 @@
+ 		my_size = copy_size = sizeof(sfs);
+ 		bzero(&sfs, my_size);
+ 
+-		sfs.f_flags = mp->mnt_flag & MNT_VISFLAGMASK;
++		sfs.f_flags = native_union_visflags(mp);
+ 		sfs.f_type = (short)mp->mnt_vtable->vfc_typenum;
+ 		sfs.f_reserved1 = (short)sfsp->f_fssubtype;
+ 
+diff --git a/bsd/vfs/vfs_vnops.c b/bsd/vfs/vfs_vnops.c
+--- a/bsd/vfs/vfs_vnops.c
++++ b/bsd/vfs/vfs_vnops.c
+@@ -111,6 +111,8 @@
+ #include <IOKit/IOBSD.h>
+ #include <libkern/section_keywords.h>
+ 
++extern mount_t native_union_identity(mount_t mp);
++
+ static int vn_closefile(struct fileglob *fp, vfs_context_t ctx);
+ static int vn_ioctl(struct fileproc *fp, u_long com, caddr_t data,
+     vfs_context_t ctx);
+@@ -157,6 +159,1054 @@
+  *
+  * XXX the profusion of interfaces here is probably a bad thing.
+  */
++
++/* =========================================================================
++ * TB376FC Track B Follow-Up: Icon-Cache VFS Probe (`tb376fc-icon-vfs`)
++ *   Mode 0: disabled
++ *   Mode 1 (default): track iconservicesagent/iconservicesd & Preferences
++ *                     store opens/writes/writable-closes + non-empty sizes
++ *   Mode 2: verbose per-file cap (256 lines instead of 48)
++ * ========================================================================= */
++extern boolean_t PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_len);
++
++static int tb376fc_icon_vfs_mode_cached = -1;
++
++static uint32_t tb376fc_ivfs_open_ok = 0;
++static uint32_t tb376fc_ivfs_open_wr = 0;
++static uint32_t tb376fc_ivfs_open_cr = 0;
++static uint32_t tb376fc_ivfs_open_err = 0;
++static uint32_t tb376fc_ivfs_wr_ops = 0;
++static uint32_t tb376fc_ivfs_wr_store_ops = 0;
++static uint64_t tb376fc_ivfs_wr_bytes = 0;
++static uint64_t tb376fc_ivfs_wr_store_bytes = 0;
++static uint32_t tb376fc_ivfs_wr_err = 0;
++static uint32_t tb376fc_ivfs_close_store = 0;
++static uint32_t tb376fc_ivfs_close_other = 0;
++static uint32_t tb376fc_ivfs_close_nonempty = 0;
++static uint32_t tb376fc_ivfs_close_empty = 0;
++static uint32_t tb376fc_ivfs_close_tmp_dedup = 0;
++static uint32_t tb376fc_ivfs_close_ge1k = 0;
++static uint32_t tb376fc_ivfs_close_ge8k = 0;
++static uint64_t tb376fc_ivfs_close_bytes = 0;
++static uint32_t tb376fc_ivfs_pref_rd_ok = 0;
++static uint32_t tb376fc_ivfs_pref_rd_nonempty = 0;
++static uint32_t tb376fc_ivfs_pref_rd_empty = 0;
++static uint32_t tb376fc_ivfs_pref_rd_err = 0;
++static uint32_t tb376fc_ivfs_log_close_cnt = 0;
++static uint32_t tb376fc_ivfs_log_err_cnt = 0;
++static uint32_t tb376fc_ivfs_log_pref_cnt = 0;
++
++static inline int
++tb376fc_icon_vfs_mode(void)
++{
++	int m = tb376fc_icon_vfs_mode_cached;
++	if (__improbable(m < 0)) {
++		/* P9-6a: Default 0 (zero per-open/write/close vn_getpath overhead on Preferences/iconservicesagent);
++		 * opt-in via tb376fc-icon-vfs=1 (compact summary) or =2 (verbose trace). */
++		uint32_t v = 0U;
++		(void)PE_parse_boot_argn("tb376fc-icon-vfs", &v, sizeof(v));
++		m = (v > 2U) ? 2 : (int)v;
++		tb376fc_icon_vfs_mode_cached = m;
++	}
++	return m;
++}
++
++static inline int
++tb376fc_icon_vfs_proc_role(proc_t p)
++{
++	if (p == NULL) {
++		return 0;
++	}
++	const char *c = p->p_comm;
++	if (c[0] == 'i' && strncmp(c, "iconservices", 12) == 0) {
++		return 1; /* iconservicesagent ("iconservicesagen") or iconservicesd */
++	}
++	if (c[0] == 'P' && strcmp(c, "Preferences") == 0) {
++		return 2; /* Settings app */
++	}
++	return 0;
++}
++
++static int
++tb376fc_ivfs_icontains(const char *hay, const char *needle)
++{
++	if (hay == NULL || needle == NULL || needle[0] == '\0') {
++		return 0;
++	}
++	for (const char *h = hay; *h != '\0'; h++) {
++		const char *a = h;
++		const char *b = needle;
++		while (*a != '\0' && *b != '\0') {
++			char ca = (*a >= 'A' && *a <= 'Z') ? (char)(*a + ('a' - 'A')) : *a;
++			char cb = (*b >= 'A' && *b <= 'Z') ? (char)(*b + ('a' - 'A')) : *b;
++			if (ca != cb) {
++				break;
++			}
++			a++;
++			b++;
++		}
++		if (*b == '\0') {
++			return 1;
++		}
++	}
++	return 0;
++}
++
++static int
++tb376fc_ivfs_is_store_path(const char *path)
++{
++	if (path == NULL || path[0] == '\0') {
++		return 0;
++	}
++	return tb376fc_ivfs_icontains(path, "iconservices") ||
++	       tb376fc_ivfs_icontains(path, "iconscache") ||
++	       tb376fc_ivfs_icontains(path, ".isdata") ||
++	       tb376fc_ivfs_icontains(path, "isstore") ||
++	       tb376fc_ivfs_icontains(path, "iconcache");
++}
++
++static const char *
++tb376fc_ivfs_tail(const char *path, size_t max_chars)
++{
++	if (path == NULL) {
++		return "?";
++	}
++	size_t len = strlen(path);
++	if (len <= max_chars) {
++		return path;
++	}
++	return path + (len - max_chars);
++}
++
++static void __attribute__((noinline))
++tb376fc_ivfs_emit_summary(const char *tag, proc_t p)
++{
++	printf("[tb376fc-icon-vfs] summary(%s) proc=%s[%d] "
++	    "open=(ok=%u wr=%u cr=%u err=%u) "
++	    "wr=(ops=%u st_ops=%u B=%llu st_B=%llu err=%u) "
++	    "close_wr=(st=%u oth=%u nonempty=%u empty=%u tmp_dedup=%u ge1k=%u ge8k=%u B=%llu) "
++	    "pref_rd=(ok=%u nonempty=%u empty=%u err=%u)\n",
++	    tag,
++	    p ? p->p_comm : "?",
++	    p ? proc_pid(p) : -1,
++	    __atomic_load_n(&tb376fc_ivfs_open_ok, __ATOMIC_RELAXED),
++	    __atomic_load_n(&tb376fc_ivfs_open_wr, __ATOMIC_RELAXED),
++	    __atomic_load_n(&tb376fc_ivfs_open_cr, __ATOMIC_RELAXED),
++	    __atomic_load_n(&tb376fc_ivfs_open_err, __ATOMIC_RELAXED),
++	    __atomic_load_n(&tb376fc_ivfs_wr_ops, __ATOMIC_RELAXED),
++	    __atomic_load_n(&tb376fc_ivfs_wr_store_ops, __ATOMIC_RELAXED),
++	    (unsigned long long)__atomic_load_n(&tb376fc_ivfs_wr_bytes, __ATOMIC_RELAXED),
++	    (unsigned long long)__atomic_load_n(&tb376fc_ivfs_wr_store_bytes, __ATOMIC_RELAXED),
++	    __atomic_load_n(&tb376fc_ivfs_wr_err, __ATOMIC_RELAXED),
++	    __atomic_load_n(&tb376fc_ivfs_close_store, __ATOMIC_RELAXED),
++	    __atomic_load_n(&tb376fc_ivfs_close_other, __ATOMIC_RELAXED),
++	    __atomic_load_n(&tb376fc_ivfs_close_nonempty, __ATOMIC_RELAXED),
++	    __atomic_load_n(&tb376fc_ivfs_close_empty, __ATOMIC_RELAXED),
++	    __atomic_load_n(&tb376fc_ivfs_close_tmp_dedup, __ATOMIC_RELAXED),
++	    __atomic_load_n(&tb376fc_ivfs_close_ge1k, __ATOMIC_RELAXED),
++	    __atomic_load_n(&tb376fc_ivfs_close_ge8k, __ATOMIC_RELAXED),
++	    (unsigned long long)__atomic_load_n(&tb376fc_ivfs_close_bytes, __ATOMIC_RELAXED),
++	    __atomic_load_n(&tb376fc_ivfs_pref_rd_ok, __ATOMIC_RELAXED),
++	    __atomic_load_n(&tb376fc_ivfs_pref_rd_nonempty, __ATOMIC_RELAXED),
++	    __atomic_load_n(&tb376fc_ivfs_pref_rd_empty, __ATOMIC_RELAXED),
++	    __atomic_load_n(&tb376fc_ivfs_pref_rd_err, __ATOMIC_RELAXED));
++}
++
++static void __attribute__((noinline))
++tb376fc_icon_vfs_on_open(struct nameidata *ndp, struct vnode *vp, int fmode,
++    boolean_t did_create, int error, vfs_context_t ctx)
++{
++	int mode = tb376fc_icon_vfs_mode();
++	if (mode <= 0) {
++		return;
++	}
++	proc_t p = vfs_context_proc(ctx);
++	int role = tb376fc_icon_vfs_proc_role(p);
++	if (role == 0) {
++		return;
++	}
++
++	char pathbuf[320];
++	const char *path = NULL;
++	const char *vname = NULL;
++
++	if (vp != NULLVP) {
++		int plen = (int)sizeof(pathbuf);
++		if (vn_getpath(vp, pathbuf, &plen) == 0 && pathbuf[0] != '\0') {
++			path = pathbuf;
++		}
++	}
++	if (path == NULL && ndp != NULL && (ndp->ni_cnd.cn_flags & HASBUF) &&
++	    ndp->ni_cnd.cn_pnbuf != NULL && ndp->ni_cnd.cn_pnbuf[0] != '\0') {
++		path = ndp->ni_cnd.cn_pnbuf;
++	}
++	if (path == NULL && vp != NULLVP) {
++		vname = vnode_getname_printable(vp);
++		path = vname;
++	}
++
++	int is_store = tb376fc_ivfs_is_store_path(path);
++	int is_wr = (fmode & (FWRITE | O_CREAT | O_TRUNC)) != 0;
++
++	if (role == 1) {
++		if (error != 0) {
++			/* Log write/create errors (skipping noisy ENOENT probes when path is unknown) and non-ENOENT store errors. */
++			if ((is_wr && (error != ENOENT || path != NULL)) || (is_store && error != ENOENT)) {
++				uint32_t ec = __atomic_add_fetch(&tb376fc_ivfs_open_err, 1U, __ATOMIC_RELAXED);
++				uint32_t lc = __atomic_add_fetch(&tb376fc_ivfs_log_err_cnt, 1U, __ATOMIC_RELAXED);
++				if (lc <= (mode >= 2 ? 128U : 32U)) {
++					printf("[tb376fc-icon-vfs] open-err#%u proc=%s[%d] err=%d fmode=0x%x store=%d path=%s\n",
++					    ec, p->p_comm, proc_pid(p), error, fmode, is_store,
++					    tb376fc_ivfs_tail(path, 92));
++				}
++			}
++		} else if (is_store) {
++			(void)__atomic_add_fetch(&tb376fc_ivfs_open_ok, 1U, __ATOMIC_RELAXED);
++			if (fmode & FWRITE) {
++				(void)__atomic_add_fetch(&tb376fc_ivfs_open_wr, 1U, __ATOMIC_RELAXED);
++			}
++			if (did_create) {
++				(void)__atomic_add_fetch(&tb376fc_ivfs_open_cr, 1U, __ATOMIC_RELAXED);
++			}
++		}
++	} else if (role == 2 && is_store) {
++		if (error != 0) {
++			uint32_t ec = __atomic_add_fetch(&tb376fc_ivfs_pref_rd_err, 1U, __ATOMIC_RELAXED);
++			if (error != ENOENT || ec <= 8U) {
++				uint32_t lc = __atomic_add_fetch(&tb376fc_ivfs_log_err_cnt, 1U, __ATOMIC_RELAXED);
++				if (lc <= (mode >= 2 ? 128U : 32U)) {
++					printf("[tb376fc-icon-vfs] pref-open-err#%u proc=%s[%d] err=%d fmode=0x%x path=%s\n",
++					    ec, p->p_comm, proc_pid(p), error, fmode, tb376fc_ivfs_tail(path, 92));
++				}
++			}
++		} else if (vp != NULLVP && vnode_isreg(vp)) {
++			off_t sz = ubc_getsize(vp);
++			if (sz <= 0) {
++				off_t vsz = 0;
++				if (vnode_size(vp, &vsz, ctx) == 0 && vsz > 0) {
++					sz = vsz;
++				}
++			}
++			uint32_t okc = __atomic_add_fetch(&tb376fc_ivfs_pref_rd_ok, 1U, __ATOMIC_RELAXED);
++			if (sz > 0) {
++				(void)__atomic_add_fetch(&tb376fc_ivfs_pref_rd_nonempty, 1U, __ATOMIC_RELAXED);
++			} else {
++				(void)__atomic_add_fetch(&tb376fc_ivfs_pref_rd_empty, 1U, __ATOMIC_RELAXED);
++			}
++			uint32_t lp = __atomic_add_fetch(&tb376fc_ivfs_log_pref_cnt, 1U, __ATOMIC_RELAXED);
++			if (mode >= 2 && lp <= 64U) {
++				printf("[tb376fc-icon-vfs] pref-rd#%u proc=%s[%d] sz=%lldB path=%s\n",
++				    okc, p->p_comm, proc_pid(p), (long long)sz, tb376fc_ivfs_tail(path, 92));
++			}
++			if (okc == 1U || okc == 25U || (okc > 25U && (okc % 100U) == 0U)) {
++				tb376fc_ivfs_emit_summary("pref-rd", p);
++			}
++		}
++	}
++
++	if (vname != NULL) {
++		vnode_putname_printable(vname);
++	}
++}
++
++static void __attribute__((noinline))
++tb376fc_icon_vfs_on_write(proc_t p, struct vnode *vp, user_ssize_t written, int error)
++{
++	int mode = tb376fc_icon_vfs_mode();
++	if (mode <= 0 || p == NULL || vp == NULLVP) {
++		return;
++	}
++
++	char pathbuf[320];
++	const char *path = NULL;
++	const char *vname = NULL;
++	int plen = (int)sizeof(pathbuf);
++	if (vn_getpath(vp, pathbuf, &plen) == 0 && pathbuf[0] != '\0') {
++		path = pathbuf;
++	} else {
++		vname = vnode_getname_printable(vp);
++		path = vname;
++	}
++
++	int is_store = tb376fc_ivfs_is_store_path(path);
++	(void)__atomic_add_fetch(&tb376fc_ivfs_wr_ops, 1U, __ATOMIC_RELAXED);
++	if (written > 0) {
++		(void)__atomic_add_fetch(&tb376fc_ivfs_wr_bytes, (uint64_t)written, __ATOMIC_RELAXED);
++	}
++	if (is_store) {
++		(void)__atomic_add_fetch(&tb376fc_ivfs_wr_store_ops, 1U, __ATOMIC_RELAXED);
++		if (written > 0) {
++			(void)__atomic_add_fetch(&tb376fc_ivfs_wr_store_bytes, (uint64_t)written, __ATOMIC_RELAXED);
++		}
++	}
++	if (error != 0) {
++		uint32_t ec = __atomic_add_fetch(&tb376fc_ivfs_wr_err, 1U, __ATOMIC_RELAXED);
++		uint32_t lc = __atomic_add_fetch(&tb376fc_ivfs_log_err_cnt, 1U, __ATOMIC_RELAXED);
++		if (lc <= (mode >= 2 ? 128U : 32U)) {
++			printf("[tb376fc-icon-vfs] write-err#%u proc=%s[%d] err=%d wr=%ld store=%d path=%s\n",
++			    ec, p->p_comm, proc_pid(p), error, (long)written, is_store,
++			    tb376fc_ivfs_tail(path, 92));
++		}
++	}
++
++	if (vname != NULL) {
++		vnode_putname_printable(vname);
++	}
++}
++
++static void __attribute__((noinline))
++tb376fc_icon_vfs_on_close_wr(proc_t p, struct vnode *vp, int fg_flag, vfs_context_t ctx)
++{
++	int mode = tb376fc_icon_vfs_mode();
++	if (mode <= 0 || p == NULL || vp == NULLVP) {
++		return;
++	}
++
++	char pathbuf[320];
++	const char *path = NULL;
++	const char *vname = NULL;
++	int plen = (int)sizeof(pathbuf);
++	if (vn_getpath(vp, pathbuf, &plen) == 0 && pathbuf[0] != '\0') {
++		path = pathbuf;
++	} else {
++		vname = vnode_getname_printable(vp);
++		path = vname;
++	}
++
++	int is_store = tb376fc_ivfs_is_store_path(path);
++	off_t fsize = ubc_getsize(vp);
++	if (fsize <= 0) {
++		off_t vsz = 0;
++		if (vnode_size(vp, &vsz, ctx) == 0 && vsz > 0) {
++			fsize = vsz;
++		}
++	}
++
++	uint32_t total_closed;
++	if (is_store) {
++		(void)__atomic_add_fetch(&tb376fc_ivfs_close_store, 1U, __ATOMIC_RELAXED);
++	} else {
++		(void)__atomic_add_fetch(&tb376fc_ivfs_close_other, 1U, __ATOMIC_RELAXED);
++	}
++	if (fsize > 0) {
++		(void)__atomic_add_fetch(&tb376fc_ivfs_close_nonempty, 1U, __ATOMIC_RELAXED);
++		(void)__atomic_add_fetch(&tb376fc_ivfs_close_bytes, (uint64_t)fsize, __ATOMIC_RELAXED);
++		if (fsize >= 1024) {
++			(void)__atomic_add_fetch(&tb376fc_ivfs_close_ge1k, 1U, __ATOMIC_RELAXED);
++		}
++		if (fsize >= 8192) {
++			(void)__atomic_add_fetch(&tb376fc_ivfs_close_ge8k, 1U, __ATOMIC_RELAXED);
++		}
++	} else {
++		(void)__atomic_add_fetch(&tb376fc_ivfs_close_empty, 1U, __ATOMIC_RELAXED);
++		if (path != NULL && strnstr(path, "mesa_shader_cache", 256) != NULL) {
++			/* Healthy Mesa disk_cache_write_item_to_disk() deduplication on warm shader cache hit */
++			(void)__atomic_add_fetch(&tb376fc_ivfs_close_tmp_dedup, 1U, __ATOMIC_RELAXED);
++		}
++	}
++	total_closed = __atomic_load_n(&tb376fc_ivfs_close_store, __ATOMIC_RELAXED) +
++	               __atomic_load_n(&tb376fc_ivfs_close_other, __ATOMIC_RELAXED);
++
++	/* P8: Gate noisy per-file close-wr/m2v-dir/probe-dir/store-dir traces behind verbose mode>=2;
++	 * default mode=1 emits compact summary milestones only (avoiding 50+ serial stalls during launch). */
++	if (mode >= 2) {
++		uint32_t lc = __atomic_add_fetch(&tb376fc_ivfs_log_close_cnt, 1U, __ATOMIC_RELAXED);
++		if (lc <= 256U) {
++			printf("[tb376fc-icon-vfs] close-wr#%u proc=%s[%d] store=%d flags=0x%x sz=%lldB path=%s\n",
++			    total_closed, p->p_comm, proc_pid(p), is_store, fg_flag,
++			    (long long)fsize, tb376fc_ivfs_tail(path, 92));
++		}
++		if (is_store) {
++			static volatile uint32_t s_store_dir_logged = 0U;
++			uint32_t sc = __atomic_add_fetch(&s_store_dir_logged, 1U, __ATOMIC_RELAXED);
++			if (sc <= 2U) {
++				printf("[tb376fc-icon-vfs] store-dir#%u proc=%s[%d] full=%.160s\n",
++				    sc, p->p_comm, proc_pid(p), path);
++			}
++		}
++		if (path != NULL && strnstr(path, "m2v/ir3", 256) != NULL) {
++			static volatile uint32_t s_m2v_dir_logged = 0U;
++			uint32_t mc = __atomic_add_fetch(&s_m2v_dir_logged, 1U, __ATOMIC_RELAXED);
++			if (mc <= 3U) {
++				printf("[tb376fc-icon-vfs] m2v-dir#%u proc=%s[%d] full=%.160s\n",
++				    mc, p->p_comm, proc_pid(p), path);
++			}
++		} else if (path != NULL && (strnstr(path, "/.probe.", 256) != NULL || strnstr(path, "/.write-", 256) != NULL)) {
++			static volatile uint32_t s_probe_dir_logged = 0U;
++			uint32_t pc = __atomic_add_fetch(&s_probe_dir_logged, 1U, __ATOMIC_RELAXED);
++			if (pc <= 2U) {
++				printf("[tb376fc-icon-vfs] probe-dir#%u proc=%s[%d] full=%.160s\n",
++				    pc, p->p_comm, proc_pid(p), path);
++			}
++		}
++	}
++	if (total_closed == 1U || total_closed == 25U || total_closed == 100U ||
++	    (total_closed > 100U && (total_closed % 200U) == 0U)) {
++		tb376fc_ivfs_emit_summary("close-wr", p);
++	}
++
++	if (vname != NULL) {
++		vnode_putname_printable(vname);
++	}
++}
++
++/*
++ * icon-store stage: Lightweight post-Preferences `.isdata` / icon store payload audit.
++ * Strictly gated on `tb376fc_prefs_launched != 0` (0 overhead before Settings opens) and
++ * capped at 24 lines each for `iconservicesagent` (write-close) and `Preferences` (read-close).
++ * Pure integer byte inspection (0 FP/SIMD) to distinguish live all-transparent renders from
++ * missing store writes without enabling verbose `tb376fc-icon-vfs`.
++ */
++extern volatile uint32_t tb376fc_prefs_launched;
++static uint32_t tb376fc_isdata_is_cnt = 0U;
++static uint32_t tb376fc_isdata_is28_cnt = 0U;
++static uint32_t tb376fc_isdata_pr_cnt = 0U;
++static uint32_t tb376fc_isdata_pr28_cnt = 0U;
++
++static inline uint32_t
++tb376fc_isdata_rd32_le(const uint8_t *b)
++{
++	return (uint32_t)b[0] |
++	       ((uint32_t)b[1] << 8) |
++	       ((uint32_t)b[2] << 16) |
++	       ((uint32_t)b[3] << 24);
++}
++
++static void __attribute__((noinline, cold))
++tb376fc_prefs_isdata_audit(proc_t p, struct vnode *vp, vfs_context_t ctx, int src)
++{
++	if (p == NULL || vp == NULLVP || ctx == NULL) {
++		return;
++	}
++	/* Fast bail only once BOTH large-icon and 28pt-sidebar buckets for this role are saturated */
++	if (src == 1) {
++		if (__atomic_load_n(&tb376fc_isdata_is_cnt, __ATOMIC_RELAXED) >= 12U &&
++		    __atomic_load_n(&tb376fc_isdata_is28_cnt, __ATOMIC_RELAXED) >= 24U) {
++			return;
++		}
++	} else {
++		if (__atomic_load_n(&tb376fc_isdata_pr_cnt, __ATOMIC_RELAXED) >= 12U &&
++		    __atomic_load_n(&tb376fc_isdata_pr28_cnt, __ATOMIC_RELAXED) >= 24U) {
++			return;
++		}
++	}
++
++	char pathbuf[320];
++	int plen = (int)sizeof(pathbuf);
++	if (vn_getpath(vp, pathbuf, &plen) != 0 || pathbuf[0] == '\0') {
++		return;
++	}
++	if (!tb376fc_ivfs_is_store_path(pathbuf)) {
++		return;
++	}
++
++	off_t fsize = ubc_getsize(vp);
++	if (fsize <= 0) {
++		off_t vsz = 0;
++		if (vnode_size(vp, &vsz, ctx) == 0 && vsz > 0) {
++			fsize = vsz;
++		}
++	}
++
++	int is_small = (fsize > 0 && fsize <= 24000) ? 1 : 0;
++	uint32_t *cntp = (src == 1)
++	    ? (is_small ? &tb376fc_isdata_is28_cnt : &tb376fc_isdata_is_cnt)
++	    : (is_small ? &tb376fc_isdata_pr28_cnt : &tb376fc_isdata_pr_cnt);
++	uint32_t cap = is_small ? 24U : 12U;
++	if (__atomic_load_n(cntp, __ATOMIC_RELAXED) >= cap) {
++		return;
++	}
++	uint32_t idx = __atomic_add_fetch(cntp, 1U, __ATOMIC_RELAXED);
++	if (idx > cap) {
++		return;
++	}
++
++	uint8_t hdr[24];
++	for (unsigned i = 0; i < (unsigned)sizeof(hdr); i++) {
++		hdr[i] = 0U;
++	}
++	int resid = 0;
++	int hlen = (fsize > 0 && fsize < (off_t)sizeof(hdr)) ? (int)fsize : (int)sizeof(hdr);
++	if (fsize > 0) {
++		(void)vn_rdwr(UIO_READ, vp, (caddr_t)hdr, hlen, 0, UIO_SYSSPACE,
++		    IO_NOAUTH | IO_UNIT, vfs_context_ucred(ctx), &resid, p);
++	}
++
++	uint8_t mid[256];
++	unsigned mid_got = 0U;
++	unsigned mid_nz = 0U;
++	unsigned mid_apx = 0U;
++	if (fsize >= 32) {
++		off_t mid_off = (fsize > 512) ? ((fsize / 2) & ~3LL) : 16;
++		int mid_req = ((fsize - mid_off) > (off_t)sizeof(mid)) ? (int)sizeof(mid) : (int)(fsize - mid_off);
++		if (mid_req > 0) {
++			resid = 0;
++			if (vn_rdwr(UIO_READ, vp, (caddr_t)mid, mid_req, mid_off, UIO_SYSSPACE,
++			    IO_NOAUTH | IO_UNIT, vfs_context_ucred(ctx), &resid, p) == 0 &&
++			    resid >= 0 && resid <= mid_req) {
++				mid_got = (unsigned)(mid_req - resid);
++				for (unsigned i = 0; i < mid_got; i++) {
++					if (mid[i] != 0U) {
++						mid_nz++;
++					}
++				}
++				for (unsigned i = 3U; i < mid_got; i += 4U) {
++					if (mid[i] != 0U) {
++						mid_apx++;
++					}
++				}
++			}
++		}
++	}
++
++	const char *tag = (src == 1)
++	    ? (is_small ? "is-28" : "is-wr")
++	    : (is_small ? "pr-28" : "pr-rd");
++	printf("[tb376fc-isdata] %s#%u sz=%lld h=%08x:%08x:%08x:%08x:%08x mid=%u/%u a=%u p=%s\n",
++	    tag,
++	    idx,
++	    (long long)fsize,
++	    tb376fc_isdata_rd32_le(&hdr[0]),
++	    tb376fc_isdata_rd32_le(&hdr[4]),
++	    tb376fc_isdata_rd32_le(&hdr[8]),
++	    tb376fc_isdata_rd32_le(&hdr[12]),
++	    tb376fc_isdata_rd32_le(&hdr[16]),
++	    mid_nz,
++	    mid_got,
++	    mid_apx,
++	    tb376fc_ivfs_tail(pathbuf, 52));
++}
++
++/* =========================================================================
++ * TB376FC Track B Follow-Up (#275): RAM-Disk Log/Crash Write Guard (`tb376fc-cap-logd`)
++ *   Prevents `logd` (`Persist/tracev3`), `logd_helper` (`/db/uuidtext/` ~430 MiB boot storm),
++ *   and `ReportCrash`/`osanalytics` from filling our 1-2 GiB volatile RAM `disk1s1` to ENOSPC.
++ *   Swallows bulk writes cleanly in `vn_write()` (`uio_update` + `fg_offset += len`, returns 0)
++ *   so userspace sees full-byte success with 0 errors, 0 retries, 0 crashes, and 0 APFS blocks!
++ *   Mode 0: disabled
++ *   Mode 1 (default): cap tracev3, uuidtext, CrashReporter dumps (+ <384 MiB low-space safety net)
++ *   Mode 2: same + verbose per-drop logging (up to 48 lines)
++ * ========================================================================= */
++static int tb376fc_cap_logd_cached = -1;
++static uint32_t tb376fc_dg_drops = 0;
++static uint64_t tb376fc_dg_saved_total = 0;
++static uint64_t tb376fc_dg_saved_trace = 0;
++static uint64_t tb376fc_dg_saved_uuid = 0;
++static uint64_t tb376fc_dg_saved_crash = 0;
++static uint64_t tb376fc_dg_saved_lowsp = 0;
++static uint64_t tb376fc_dg_next_sum_mb = 16ULL;
++static uint32_t tb376fc_dg_log_drop_cnt = 0;
++static uint32_t tb376fc_dg_large_close_cnt = 0;
++
++static inline int
++tb376fc_cap_logd_mode(void)
++{
++	int m = tb376fc_cap_logd_cached;
++	if (__improbable(m < 0)) {
++		uint32_t v = 1U;
++		(void)PE_parse_boot_argn("tb376fc-cap-logd", &v, sizeof(v));
++		m = (v > 2U) ? 2 : (int)v;
++		tb376fc_cap_logd_cached = m;
++	}
++	return m;
++}
++
++static inline int
++tb376fc_disk_guard_proc_role(proc_t p)
++{
++	if (p == NULL) {
++		return 0;
++	}
++	const char *c = p->p_comm;
++	switch (c[0]) {
++	case 'l':
++		if (strcmp(c, "logd") == 0 || strcmp(c, "logd_helper") == 0) {
++			return 1; /* logd family */
++		}
++		break;
++	case 'd':
++		if (strcmp(c, "diagnosticd") == 0) {
++			return 1;
++		}
++		break;
++	case 'R':
++		if (strncmp(c, "ReportCrash", 11) == 0) {
++			return 2; /* ReportCrash / ReportCrashService */
++		}
++		break;
++	case 'o':
++		if (strncmp(c, "osanalytics", 11) == 0) {
++			return 2;
++		}
++		break;
++	case 'S':
++		if (strcmp(c, "SubmitDiagInfo") == 0) {
++			return 2;
++		}
++		break;
++	case 's':
++		if (strcmp(c, "spindump") == 0) {
++			return 2;
++		}
++		break;
++	case 't':
++		if (strcmp(c, "tailspind") == 0) {
++			return 2;
++		}
++		break;
++	default:
++		break;
++	}
++	return 0;
++}
++
++static int
++tb376fc_dg_ends_with_ci(const char *s, const char *suf)
++{
++	if (s == NULL || suf == NULL) {
++		return 0;
++	}
++	size_t sl = strlen(s);
++	size_t fl = strlen(suf);
++	if (sl < fl) {
++		return 0;
++	}
++	const char *a = s + (sl - fl);
++	for (size_t i = 0; i < fl; i++) {
++		char ca = (a[i] >= 'A' && a[i] <= 'Z') ? (char)(a[i] + ('a' - 'A')) : a[i];
++		char cb = (suf[i] >= 'A' && suf[i] <= 'Z') ? (char)(suf[i] + ('a' - 'A')) : suf[i];
++		if (ca != cb) {
++			return 0;
++		}
++	}
++	return 1;
++}
++
++static int __attribute__((noinline))
++tb376fc_disk_guard_drop_write(proc_t p, struct vnode *vp, off_t write_offset, user_ssize_t write_len)
++{
++	int mode = tb376fc_cap_logd_mode();
++	if (mode <= 0 || p == NULL || vp == NULLVP || write_len <= 0) {
++		return 0;
++	}
++	int role = tb376fc_disk_guard_proc_role(p);
++	if (role == 0) {
++		return 0;
++	}
++
++	char pathbuf[320];
++	const char *path = NULL;
++	const char *vname = NULL;
++	int plen = (int)sizeof(pathbuf);
++	if (vn_getpath(vp, pathbuf, &plen) == 0 && pathbuf[0] != '\0') {
++		path = pathbuf;
++	} else {
++		vname = vnode_getname_printable(vp);
++		path = vname;
++	}
++
++	/* Hard never-drop allowlist: timesync metadata & plists/prefs stay 100% real on disk! */
++	if (path != NULL &&
++	    (tb376fc_ivfs_icontains(path, "timesync") ||
++	     tb376fc_dg_ends_with_ci(path, ".plist") ||
++	     tb376fc_ivfs_icontains(path, "/preferences/"))) {
++		if (vname != NULL) {
++			vnode_putname_printable(vname);
++		}
++		return 0;
++	}
++
++	uint64_t avail_mib = 0, total_mib = 0;
++	if (vp->v_mount != NULL) {
++		uint64_t bs = (uint64_t)vp->v_mount->mnt_vfsstat.f_bsize;
++		if (bs == 0) {
++			bs = 4096ULL;
++		}
++		avail_mib = ((uint64_t)vp->v_mount->mnt_vfsstat.f_bavail * bs) >> 20;
++		total_mib = ((uint64_t)vp->v_mount->mnt_vfsstat.f_blocks * bs) >> 20;
++	}
++
++	const char *rule = NULL;
++	int rule_id = 0; /* 1=tracev3, 2=uuidtext, 3=crash, 4=lowsp */
++
++	if (path != NULL &&
++	    (tb376fc_dg_ends_with_ci(path, ".tracev3") ||
++	     tb376fc_ivfs_icontains(path, "/db/diagnostics/persist/") ||
++	     tb376fc_ivfs_icontains(path, "/db/diagnostics/special/") ||
++	     tb376fc_ivfs_icontains(path, "/db/diagnostics/signpost/") ||
++	     tb376fc_ivfs_icontains(path, "/db/diagnostics/highvolume/") ||
++	     tb376fc_ivfs_icontains(path, "/db/diagnostics/faultsanderrors/"))) {
++		/* Preserve tiny <= 4 KiB initial tracev3 header; drop all bulk chunk payloads cleanly. */
++		if (write_offset > 0 || write_len > 4096) {
++			rule = "tracev3";
++			rule_id = 1;
++		}
++	} else if (path != NULL && tb376fc_ivfs_icontains(path, "/db/uuidtext/")) {
++		/* Preserve tiny <= 4 KiB headers; drop bulk uuidtext / dsc shared-cache blobs (~300-430 MiB!). */
++		if (write_offset > 0 || write_len > 4096) {
++			rule = "uuidtext";
++			rule_id = 2;
++		}
++	} else if (role == 2 &&
++	    (path == NULL ||
++	     tb376fc_ivfs_icontains(path, "/crashreporter/") ||
++	     tb376fc_ivfs_icontains(path, "/diagnosticreports/") ||
++	     tb376fc_ivfs_icontains(path, "osanalytics.stability") ||
++	     tb376fc_dg_ends_with_ci(path, ".ips") ||
++	     tb376fc_dg_ends_with_ci(path, ".crash") ||
++	     tb376fc_dg_ends_with_ci(path, ".spin") ||
++	     tb376fc_dg_ends_with_ci(path, ".diag") ||
++	     tb376fc_dg_ends_with_ci(path, ".synced") ||
++	     write_offset > 0 || write_len > 4096)) {
++		rule = "crash";
++		rule_id = 3;
++	} else if (total_mib > 0 && total_mib <= 2560ULL && avail_mib < 384ULL) {
++		/* Low-space safety net on <= 2.5 GiB RAM disk: cap any other bulk diagnostic/log write. */
++		if (write_offset > 0 || write_len > 4096) {
++			rule = "lowsp";
++			rule_id = 4;
++		}
++	}
++
++	if (rule_id == 0) {
++		if (vname != NULL) {
++			vnode_putname_printable(vname);
++		}
++		return 0;
++	}
++
++	uint32_t dn = __atomic_add_fetch(&tb376fc_dg_drops, 1U, __ATOMIC_RELAXED);
++	uint64_t saved = __atomic_add_fetch(&tb376fc_dg_saved_total, (uint64_t)write_len, __ATOMIC_RELAXED);
++	if (rule_id == 1) {
++		(void)__atomic_add_fetch(&tb376fc_dg_saved_trace, (uint64_t)write_len, __ATOMIC_RELAXED);
++	} else if (rule_id == 2) {
++		(void)__atomic_add_fetch(&tb376fc_dg_saved_uuid, (uint64_t)write_len, __ATOMIC_RELAXED);
++	} else if (rule_id == 3) {
++		(void)__atomic_add_fetch(&tb376fc_dg_saved_crash, (uint64_t)write_len, __ATOMIC_RELAXED);
++	} else {
++		(void)__atomic_add_fetch(&tb376fc_dg_saved_lowsp, (uint64_t)write_len, __ATOMIC_RELAXED);
++	}
++
++	uint32_t max_log = (mode >= 2) ? 48U : 12U;
++	uint32_t lc = __atomic_add_fetch(&tb376fc_dg_log_drop_cnt, 1U, __ATOMIC_RELAXED);
++	if (lc <= max_log) {
++		printf("[tb376fc-disk-guard] drop#%u proc=%s[%d] rule=%s off=%lld len=%ldB avail=%lluMiB/%lluMiB path=%s\n",
++		    dn, p->p_comm, proc_pid(p), rule, (long long)write_offset, (long)write_len,
++		    (unsigned long long)avail_mib, (unsigned long long)total_mib,
++		    tb376fc_ivfs_tail(path, 88));
++	}
++
++	uint64_t saved_mb = saved >> 20;
++	uint64_t next_mb = __atomic_load_n(&tb376fc_dg_next_sum_mb, __ATOMIC_RELAXED);
++	if (saved_mb >= next_mb &&
++	    __atomic_compare_exchange_n(&tb376fc_dg_next_sum_mb, &next_mb, saved_mb + 16ULL, false,
++	        __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
++		printf("[tb376fc-disk-guard] summary drops=%u saved=%lluMiB (trace=%lluMiB uuid=%lluMiB crash=%lluMiB lowsp=%lluMiB) avail=%lluMiB/%lluMiB\n",
++		    dn, (unsigned long long)saved_mb,
++		    (unsigned long long)(__atomic_load_n(&tb376fc_dg_saved_trace, __ATOMIC_RELAXED) >> 20),
++		    (unsigned long long)(__atomic_load_n(&tb376fc_dg_saved_uuid, __ATOMIC_RELAXED) >> 20),
++		    (unsigned long long)(__atomic_load_n(&tb376fc_dg_saved_crash, __ATOMIC_RELAXED) >> 20),
++		    (unsigned long long)(__atomic_load_n(&tb376fc_dg_saved_lowsp, __ATOMIC_RELAXED) >> 20),
++		    (unsigned long long)avail_mib, (unsigned long long)total_mib);
++	}
++
++	if (vname != NULL) {
++		vnode_putname_printable(vname);
++	}
++	return 1;
++}
++
++static void __attribute__((noinline))
++tb376fc_disk_guard_on_close_wr(proc_t p, struct vnode *vp)
++{
++	if (tb376fc_cap_logd_mode() <= 0 || p == NULL || vp == NULLVP) {
++		return;
++	}
++	off_t fsize = ubc_getsize(vp);
++	if (fsize < (off_t)(1024 * 1024)) {
++		return;
++	}
++	uint32_t lc = __atomic_add_fetch(&tb376fc_dg_large_close_cnt, 1U, __ATOMIC_RELAXED);
++	if (lc > 16U) {
++		return;
++	}
++	char pathbuf[320];
++	const char *path = NULL;
++	const char *vname = NULL;
++	int plen = (int)sizeof(pathbuf);
++	if (vn_getpath(vp, pathbuf, &plen) == 0 && pathbuf[0] != '\0') {
++		path = pathbuf;
++	} else {
++		vname = vnode_getname_printable(vp);
++		path = vname;
++	}
++	uint64_t avail_mib = 0;
++	if (vp->v_mount != NULL) {
++		uint64_t bs = (uint64_t)vp->v_mount->mnt_vfsstat.f_bsize;
++		avail_mib = ((uint64_t)vp->v_mount->mnt_vfsstat.f_bavail * (bs ? bs : 4096ULL)) >> 20;
++	}
++	printf("[tb376fc-disk-guard] large-close#%u proc=%s[%d] sz=%lldKiB avail=%lluMiB path=%s\n",
++	    lc, p->p_comm, proc_pid(p), (long long)(fsize >> 10),
++	    (unsigned long long)avail_mib, tb376fc_ivfs_tail(path, 88));
++	if (vname != NULL) {
++		vnode_putname_printable(vname);
++	}
++}
++
++/*
++ * TB376FC disk-diag opt-in disk-write diagnostic (`tb376fc-disk-diag=1`, default 0):
++ *   - Default (`0`): ZERO per-write/per-close overhead for all role==0 processes (1 relaxed load).
++ *   - Opt-in (`1`): bounded <= 24 lines/boot (<= 12 large-close# >= 2 MiB + <= 12 wr-cum# >= 8 MiB
++ *     with 8/24/48/96/192... MiB ladder & per-pid close cap <= 3) across ALL processes
++ *     (including role==0, iconservicesagent, kernel_task, and non-dropped role!=0 writes).
++ */
++#define TB376FC_DD_SLOTS           64U
++#define TB376FC_DD_EVICT_MAX_B     (64ULL * 1024ULL)
++#define TB376FC_DD_CLOSE_MIN_B     (2ULL * 1024ULL * 1024ULL)
++#define TB376FC_DD_CUM_FIRST_MB    8ULL
++#define TB376FC_DD_MAX_CLOSE_LOGS  12U
++#define TB376FC_DD_MAX_CUM_LOGS    12U
++#define TB376FC_DD_MAX_PER_PID_CL  3U
++#define TB376FC_DD_NEXT_MB_MASK    0x00ffffffU
++#define TB376FC_DD_CL_SHIFT        24U
++
++typedef struct {
++	int32_t  pid_key;   /* 0=empty, -1=resetting, >0=(pid + 1) */
++	uint32_t meta;      /* [23:0]=next_cum_mb, [31:24]=per_pid_close_logs */
++	uint64_t wr_bytes;  /* cumulative non-dropped bytes written via vn_write */
++} tb376fc_dd_slot_t;
++
++static int tb376fc_disk_diag_cached = -1;
++static uint32_t tb376fc_dd_close_log_cnt = 0;
++static uint32_t tb376fc_dd_cum_log_cnt = 0;
++static uint64_t tb376fc_dd_total_wr_bytes = 0ULL;
++static tb376fc_dd_slot_t tb376fc_dd_table[TB376FC_DD_SLOTS];
++
++static inline int
++tb376fc_disk_diag_enabled(void)
++{
++	int m = __atomic_load_n(&tb376fc_disk_diag_cached, __ATOMIC_RELAXED);
++	if (__improbable(m < 0)) {
++		uint32_t v = 0U;
++		(void)PE_parse_boot_argn("tb376fc-disk-diag", &v, sizeof(v));
++		m = (v != 0U) ? 1 : 0;
++		__atomic_store_n(&tb376fc_disk_diag_cached, m, __ATOMIC_RELAXED);
++	}
++	return m;
++}
++
++static tb376fc_dd_slot_t *
++tb376fc_dd_find_existing(int32_t pid)
++{
++	if (pid < 0 || pid >= 0x7ffffffe) {
++		return NULL;
++	}
++	const int32_t key = pid + 1;
++	const uint32_t start = ((uint32_t)key * 2654435761U) & (TB376FC_DD_SLOTS - 1U);
++	for (uint32_t k = 0; k < TB376FC_DD_SLOTS; k++) {
++		const uint32_t idx = (start + k) & (TB376FC_DD_SLOTS - 1U);
++		if (__atomic_load_n(&tb376fc_dd_table[idx].pid_key, __ATOMIC_ACQUIRE) == key) {
++			return &tb376fc_dd_table[idx];
++		}
++	}
++	return NULL;
++}
++
++static tb376fc_dd_slot_t *
++tb376fc_dd_find_or_alloc(int32_t pid)
++{
++	if (pid < 0 || pid >= 0x7ffffffe) {
++		return NULL;
++	}
++	const int32_t key = pid + 1;
++	const uint32_t start = ((uint32_t)key * 2654435761U) & (TB376FC_DD_SLOTS - 1U);
++	int32_t first_empty = -1;
++	int32_t evict_idx = -1;
++	int32_t evict_key = 0;
++	uint64_t evict_bytes = TB376FC_DD_EVICT_MAX_B;
++
++	for (uint32_t k = 0; k < TB376FC_DD_SLOTS; k++) {
++		const uint32_t idx = (start + k) & (TB376FC_DD_SLOTS - 1U);
++		int32_t cur = __atomic_load_n(&tb376fc_dd_table[idx].pid_key, __ATOMIC_ACQUIRE);
++		if (cur == key) {
++			return &tb376fc_dd_table[idx];
++		}
++		if (cur == 0) {
++			if (first_empty < 0) {
++				first_empty = (int32_t)idx;
++			}
++		} else if (cur > 0) {
++			uint64_t wb = __atomic_load_n(&tb376fc_dd_table[idx].wr_bytes, __ATOMIC_RELAXED);
++			if (wb < evict_bytes) {
++				evict_bytes = wb;
++				evict_idx = (int32_t)idx;
++				evict_key = cur;
++			}
++		}
++	}
++
++	if (first_empty >= 0) {
++		for (uint32_t k = 0; k < TB376FC_DD_SLOTS; k++) {
++			const uint32_t idx = ((uint32_t)first_empty + k) & (TB376FC_DD_SLOTS - 1U);
++			int32_t exp = 0;
++			if (__atomic_compare_exchange_n(&tb376fc_dd_table[idx].pid_key, &exp, -1,
++			    false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
++				__atomic_store_n(&tb376fc_dd_table[idx].wr_bytes, 0ULL, __ATOMIC_RELAXED);
++				__atomic_store_n(&tb376fc_dd_table[idx].meta,
++				    (uint32_t)TB376FC_DD_CUM_FIRST_MB, __ATOMIC_RELAXED);
++				__atomic_store_n(&tb376fc_dd_table[idx].pid_key, key, __ATOMIC_RELEASE);
++				return &tb376fc_dd_table[idx];
++			}
++		}
++	}
++
++	if (evict_idx >= 0 && evict_key > 0) {
++		tb376fc_dd_slot_t *es = &tb376fc_dd_table[(uint32_t)evict_idx];
++		if (__atomic_load_n(&es->wr_bytes, __ATOMIC_RELAXED) < TB376FC_DD_EVICT_MAX_B) {
++			int32_t exp = evict_key;
++			if (__atomic_compare_exchange_n(&es->pid_key, &exp, -1,
++			    false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
++				__atomic_store_n(&es->wr_bytes, 0ULL, __ATOMIC_RELAXED);
++				__atomic_store_n(&es->meta,
++				    (uint32_t)TB376FC_DD_CUM_FIRST_MB, __ATOMIC_RELAXED);
++				__atomic_store_n(&es->pid_key, key, __ATOMIC_RELEASE);
++				return es;
++			}
++		}
++	}
++	return NULL;
++}
++
++static void __attribute__((noinline, cold))
++tb376fc_disk_diag_log_event(proc_t p, struct vnode *vp, int is_cum, uint32_t seq,
++    uint64_t wr_mib, uint64_t tot_mib, off_t fsize)
++{
++	char pathbuf[320];
++	const char *path = NULL;
++	const char *vname = NULL;
++	int plen = (int)sizeof(pathbuf);
++	if (vn_getpath(vp, pathbuf, &plen) == 0 && pathbuf[0] != '\0') {
++		pathbuf[sizeof(pathbuf) - 1U] = '\0';
++		path = pathbuf;
++	} else {
++		vname = vnode_getname_printable(vp);
++		path = vname;
++	}
++	uint64_t avail_mib = 0ULL;
++	if (vp->v_mount != NULL) {
++		uint64_t bs = (uint64_t)vp->v_mount->mnt_vfsstat.f_bsize;
++		avail_mib = ((uint64_t)vp->v_mount->mnt_vfsstat.f_bavail * (bs ? bs : 4096ULL)) >> 20;
++	}
++	const uint64_t sz_kib = (fsize > 0) ? ((uint64_t)fsize >> 10) : 0ULL;
++	const char *nm = (p->p_comm[0] != '\0') ? p->p_comm : "?";
++	const int pid = proc_pid(p);
++	const char *tail = tb376fc_ivfs_tail(path, 88);
++	if (is_cum) {
++		printf("[tb376fc-disk-diag] wr-cum#%u %.16s[%d] wr=%lluM tot=%lluM sz=%lluK av=%lluM path=%.88s\n",
++		    seq, nm, pid, (unsigned long long)wr_mib, (unsigned long long)tot_mib,
++		    (unsigned long long)sz_kib, (unsigned long long)avail_mib, tail);
++	} else {
++		printf("[tb376fc-disk-diag] large-close#%u %.16s[%d] sz=%lluK wr=%lluM tot=%lluM av=%lluM path=%.88s\n",
++		    seq, nm, pid, (unsigned long long)sz_kib, (unsigned long long)wr_mib,
++		    (unsigned long long)tot_mib, (unsigned long long)avail_mib, tail);
++	}
++	if (vname != NULL) {
++		vnode_putname_printable(vname);
++	}
++}
++
++static void __attribute__((noinline, cold))
++tb376fc_disk_diag_on_write(proc_t p, struct vnode *vp, user_ssize_t written)
++{
++	if (__probable(!tb376fc_disk_diag_enabled() || p == NULL || vp == NULLVP || written <= 0)) {
++		return;
++	}
++	const uint64_t tot_b = __atomic_add_fetch(&tb376fc_dd_total_wr_bytes, (uint64_t)written, __ATOMIC_RELAXED);
++	const int32_t pid = (int32_t)proc_pid(p);
++	tb376fc_dd_slot_t *slot = tb376fc_dd_find_or_alloc(pid);
++	if (slot == NULL) {
++		return;
++	}
++	const uint64_t total_b = __atomic_add_fetch(&slot->wr_bytes, (uint64_t)written, __ATOMIC_RELAXED);
++	if (__atomic_load_n(&tb376fc_dd_cum_log_cnt, __ATOMIC_RELAXED) >= TB376FC_DD_MAX_CUM_LOGS) {
++		return;
++	}
++	const uint64_t total_mb = total_b >> 20;
++	if (total_mb < TB376FC_DD_CUM_FIRST_MB) {
++		return;
++	}
++	uint32_t meta = __atomic_load_n(&slot->meta, __ATOMIC_RELAXED);
++	for (;;) {
++		uint32_t next_mb = meta & TB376FC_DD_NEXT_MB_MASK;
++		if (next_mb < (uint32_t)TB376FC_DD_CUM_FIRST_MB) {
++			next_mb = (uint32_t)TB376FC_DD_CUM_FIRST_MB;
++		}
++		if (total_mb < (uint64_t)next_mb) {
++			return;
++		}
++		uint64_t new_next = (total_mb * 2ULL > total_mb + 16ULL) ?
++		    (total_mb * 2ULL) : (total_mb + 16ULL);
++		if (new_next > (uint64_t)TB376FC_DD_NEXT_MB_MASK) {
++			new_next = (uint64_t)TB376FC_DD_NEXT_MB_MASK;
++		}
++		const uint32_t new_meta = (meta & ~TB376FC_DD_NEXT_MB_MASK) | (uint32_t)new_next;
++		if (__atomic_compare_exchange_n(&slot->meta, &meta, new_meta,
++		    false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
++			break;
++		}
++	}
++	if (__atomic_load_n(&slot->pid_key, __ATOMIC_ACQUIRE) != (pid + 1)) {
++		return;
++	}
++	const uint32_t seq = __atomic_add_fetch(&tb376fc_dd_cum_log_cnt, 1U, __ATOMIC_RELAXED);
++	if (seq > TB376FC_DD_MAX_CUM_LOGS) {
++		return;
++	}
++	tb376fc_disk_diag_log_event(p, vp, 1, seq, total_mb, tot_b >> 20, ubc_getsize(vp));
++}
++
++static void __attribute__((noinline, cold))
++tb376fc_disk_diag_on_close_wr(proc_t p, struct vnode *vp)
++{
++	if (__probable(!tb376fc_disk_diag_enabled() || p == NULL || vp == NULLVP)) {
++		return;
++	}
++	if (__atomic_load_n(&tb376fc_dd_close_log_cnt, __ATOMIC_RELAXED) >= TB376FC_DD_MAX_CLOSE_LOGS) {
++		return;
++	}
++	const off_t fsize = ubc_getsize(vp);
++	if (fsize < (off_t)TB376FC_DD_CLOSE_MIN_B) {
++		return;
++	}
++	const int32_t pid = (int32_t)proc_pid(p);
++	tb376fc_dd_slot_t *slot = tb376fc_dd_find_existing(pid);
++	if (slot == NULL) {
++		return;
++	}
++	const uint64_t wr_mib = __atomic_load_n(&slot->wr_bytes, __ATOMIC_RELAXED) >> 20;
++	if (wr_mib == 0ULL) {
++		return;
++	}
++	uint32_t meta = __atomic_load_n(&slot->meta, __ATOMIC_RELAXED);
++	for (;;) {
++		uint32_t cl = meta >> TB376FC_DD_CL_SHIFT;
++		if (cl >= TB376FC_DD_MAX_PER_PID_CL) {
++			return;
++		}
++		uint32_t new_meta = ((cl + 1U) << TB376FC_DD_CL_SHIFT) | (meta & TB376FC_DD_NEXT_MB_MASK);
++		if (__atomic_compare_exchange_n(&slot->meta, &meta, new_meta,
++		    false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
++			break;
++		}
++	}
++	const uint32_t lc = __atomic_add_fetch(&tb376fc_dd_close_log_cnt, 1U, __ATOMIC_RELAXED);
++	if (lc > TB376FC_DD_MAX_CLOSE_LOGS) {
++		return;
++	}
++	const uint64_t tot_mib = __atomic_load_n(&tb376fc_dd_total_wr_bytes, __ATOMIC_RELAXED) >> 20;
++	tb376fc_disk_diag_log_event(p, vp, 0, lc, wr_mib, tot_mib, fsize);
++}
++
+ int
+ vn_open(struct nameidata *ndp, int fmode, int cmode)
+ {
+@@ -653,6 +1703,27 @@
+ 		panic("Haven't cleaned up adequately in vn_open_auth()");
+ 	}
+ 
++	/* TB376FC P7 stage: Preserve persistent /private/var/tmp/m2v (iconservicesagent v1/ + ir3/ shader cache)
++	 * from com.apple.dirs_cleaner boot-task recursive deletion (launchd boot-tasks ignore disabled.plist). */
++	{
++		proc_t _dp = vfs_context_proc(ctx);
++		if (__improbable(_dp != NULL && _dp->p_comm[0] == 'd' &&
++		    strncmp(_dp->p_comm, "dirs_cleaner", 12) == 0)) {
++			char _pbuf[192];
++			int _plen = (int)sizeof(_pbuf);
++			if (vn_getpath(vp, _pbuf, &_plen) == 0 &&
++			    strnstr(_pbuf, "/m2v", sizeof(_pbuf)) != NULL) {
++				static volatile uint32_t s_dc_prot = 0U;
++				uint32_t _n = __atomic_add_fetch(&s_dc_prot, 1U, __ATOMIC_RELAXED);
++				if (_n <= 4U) {
++					printf("[tb376fc-m2v-keep] #%u blocked dirs_cleaner open of %s\n", _n, _pbuf);
++				}
++				error = EACCES;
++				goto bad;
++			}
++		}
++	}
++
+ 	/* Verify that the vnode returned from namei() has the expected fileid and fsid */
+ 	if (VATTR_IS_ACTIVE(vap, va_flags) && ISSET(vap->va_flags, VA_VAFILEID)) {
+ 		vnode_t tmp_vp;
+@@ -760,6 +1831,9 @@
+ 	}
+ 
+ 	*fmodep = fmode;
++	if (__improbable(tb376fc_icon_vfs_proc_role(vfs_context_proc(ctx)) != 0)) {
++		tb376fc_icon_vfs_on_open(ndp, vp, fmode, did_create, 0, ctx);
++	}
+ 	nameidone(ndp);
+ 	return 0;
+ 
+@@ -822,6 +1896,17 @@
+ 	}
+ 
+ out:
++	if (__improbable(error == ENOENT || error == EACCES || error == EPERM)) {
++		extern void tb376fc_wp_diag_log_vfs_err(proc_t p, const char *op, int dirfd,
++		    user_addr_t dirp, enum uio_seg segflg, const char *pnbuf, int err);
++		const char *pnb = ((ndp->ni_cnd.cn_flags & HASBUF) && ndp->ni_cnd.cn_pnbuf != NULL) ?
++		    ndp->ni_cnd.cn_pnbuf : NULL;
++		tb376fc_wp_diag_log_vfs_err(vfs_context_proc(ctx), "open", ndp->ni_atfd,
++		    ndp->ni_dirp, ndp->ni_segflg, pnb, error);
++	}
++	if (__improbable(tb376fc_icon_vfs_proc_role(vfs_context_proc(ctx)) != 0)) {
++		tb376fc_icon_vfs_on_open(ndp, NULLVP, fmode, did_create, error, ctx);
++	}
+ 	nameidone(ndp);
+ 	return error;
+ }
+@@ -1458,7 +2543,16 @@
+ 		clippedsize = write_len - adjusted_write_len;
+ 	}
+ 
+-	error = VNOP_WRITE(vp, uio, ioflag, ctx);
++	int tb_dg_dropped = 0;
++	if (__improbable(vp->v_type == VREG && adjusted_write_len > 0 &&
++	    tb376fc_disk_guard_proc_role(p) != 0 &&
++	    tb376fc_disk_guard_drop_write(p, vp, write_offset, adjusted_write_len))) {
++		uio_update(uio, (user_size_t)adjusted_write_len);
++		error = 0;
++		tb_dg_dropped = 1;
++	} else {
++		error = VNOP_WRITE(vp, uio, ioflag, ctx);
++	}
+ 
+ 	/*
+ 	 * If we had to reduce the size of write requested either because
+@@ -1501,6 +2595,13 @@
+ 	}
+ #endif /* CONFIG_FILE_LEASES */
+ 
++	if (__improbable(tb376fc_icon_vfs_proc_role(p) == 1 && vnode_isreg(vp))) {
++		tb376fc_icon_vfs_on_write(p, vp, (user_ssize_t)(write_len - uio_resid(uio)), error);
++	}
++	if (__improbable(tb376fc_disk_diag_enabled() != 0 &&
++	    error == 0 && !tb_dg_dropped && vnode_isreg(vp))) {
++		tb376fc_disk_diag_on_write(p, vp, (user_ssize_t)(write_len - uio_resid(uio)));
++	}
+ 	(void)vnode_put(vp);
+ 	return error;
+ 
+@@ -1508,6 +2609,9 @@
+ 	if (offset_locked) {
+ 		vn_offset_unlock(fp->fp_glob);
+ 	}
++	if (__improbable(tb376fc_icon_vfs_proc_role(p) == 1 && vnode_isreg(vp))) {
++		tb376fc_icon_vfs_on_write(p, vp, 0, error);
++	}
+ 	(void)vnode_put(vp);
+ 	return error;
+ }
+@@ -1592,6 +2696,18 @@
+ 		sb->st_dev = va.va_fsid;
+ 		sb->st_ino = (ino_t)va.va_fileid;
+ 	}
++	/* A file of the root volume under the SystemOS union carries the union's dev_t. */
++	{
++		mount_t union_top = native_union_identity(vp->v_mount);
++		if (union_top != vp->v_mount) {
++			dev_t root_dev = union_top->mnt_vfsstat.f_fsid.val[0];
++			if (isstat64 != 0) {
++				sb64->st_dev = root_dev;
++			} else {
++				sb->st_dev = root_dev;
++			}
++		}
++	}
+ 	mode = va.va_mode;
+ 	switch (vp->v_type) {
+ 	case VREG:
+@@ -1911,6 +3027,28 @@
+ 			(void)vnode_setlease(vp, fg, F_UNLCK, 0, ctx);
+ 		}
+ #endif
++		if (__improbable(FILEGLOB_DTYPE(fg) == DTYPE_VNODE && vnode_isreg(vp))) {
++			proc_t tb_cp = vfs_context_proc(ctx);
++			int tb_irole = tb376fc_icon_vfs_proc_role(tb_cp);
++			if ((fg->fg_flag & FWRITE) != 0) {
++				int tb_dg_role = tb376fc_disk_guard_proc_role(tb_cp);
++				if (tb_irole == 1) {
++					tb376fc_icon_vfs_on_close_wr(tb_cp, vp, fg->fg_flag, ctx);
++					if (__improbable(__atomic_load_n(&tb376fc_prefs_launched, __ATOMIC_RELAXED) != 0U)) {
++						tb376fc_prefs_isdata_audit(tb_cp, vp, ctx, 1);
++					}
++				} else if (tb_dg_role != 0) {
++					tb376fc_disk_guard_on_close_wr(tb_cp, vp);
++				}
++				if (__improbable(tb376fc_disk_diag_enabled() != 0 &&
++				    (tb_dg_role == 0 || tb_irole == 1 || tb376fc_cap_logd_mode() <= 0))) {
++					tb376fc_disk_diag_on_close_wr(tb_cp, vp);
++				}
++			} else if (tb_irole == 2 &&
++			    __improbable(__atomic_load_n(&tb376fc_prefs_launched, __ATOMIC_RELAXED) != 0U)) {
++				tb376fc_prefs_isdata_audit(tb_cp, vp, ctx, 2);
++			}
++		}
+ 		error = vn_close(vp, fg->fg_flag, ctx);
+ 		(void) vnode_put(vp);
+ 	}

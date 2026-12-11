@@ -1,0 +1,168 @@
+diff --git a/osfmk/kern/tb376fc_host_abi.h b/osfmk/kern/tb376fc_host_abi.h
+new file mode 100644
+--- /dev/null
++++ b/osfmk/kern/tb376fc_host_abi.h
+@@ -0,0 +1,89 @@
++/*
++ * TB376FC HOST-ABI-01: Pure-logic 104-word `HOST_VM_INFO64` ABI compatibility
++ * helpers for `osfmk/kern/host.c` (iPadOS 27.0.1 / 24A446 userspace).
++ *
++ * Strictly freestanding ISO C11 (zero kernel headers, zero global mutable
++ * state, +0 B __DATA overhead) so the exact same logic is host-tested under
++ * ASan+UBSan and cross-checked with `-std=c11 -pedantic -mgeneral-regs-only`.
++ */
++#ifndef TB376FC_HOST_ABI_H
++#define TB376FC_HOST_ABI_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++/*
++ * iPadOS 27.0.1 (24A446) userspace (`cameracaptured`, `PerfPowerServices`)
++ * passes `count = 104` (416 B) for `HOST_VM_INFO64`, whereas our XNU headers
++ * define `HOST_VM_INFO64_COUNT = HOST_VM_INFO64_REV3_COUNT = 62` (248 B).
++ * MIG `_Xhost_statistics64_from_user` caps `OutUP->host_info64_outCnt` at
++ * 256 words (1024 B) and sets `msgh_size` from `4 * OutUP->host_info64_outCnt`,
++ * so zero-filling words `62..orig_count-1` and returning `*count = orig_count`
++ * cleanly delivers zeroed extension fields to userspace without leaking caller
++ * stack bytes or spamming truncated boot `vm_log_error()` warnings.
++ */
++#define TB376FC_HOST_VM_INFO64_BASE_COUNT 62U
++#define TB376FC_HOST_VM_INFO64_EXT_COUNT  104U
++#define TB376FC_HOST_VM_INFO64_MIG_MAX    256U
++
++/*
++ * Return true iff `req_count` exceeds the supported extended ABI ceiling
++ * (> 104 words) and should trigger the stock `vm_log_error()` + DTrace probe
++ * and clamp back to `base_count`.
++ */
++static inline bool
++tb376fc_host_vm_info64_should_warn(uint32_t req_count, uint32_t base_count)
++{
++	const uint32_t limit = (TB376FC_HOST_VM_INFO64_EXT_COUNT > base_count)
++	    ? (uint32_t)TB376FC_HOST_VM_INFO64_EXT_COUNT
++	    : base_count;
++	return req_count > limit;
++}
++
++/*
++ * After populating (or copying from cache) `base_count` words
++ * (`HOST_VM_INFO64_COUNT == 62`), handle extended iPadOS 27 callers with
++ * `base_count < orig_count <= TB376FC_HOST_VM_INFO64_EXT_COUNT`:
++ *   - Explicitly zero-fill `((integer_t *)info)[base_count .. orig_count - 1]`
++ *     using volatile 32-bit stores (never lowered to `memset`/`bzero` under
++ *     `-fno-builtin` and never vectorized to NEON/SIMD),
++ *   - Return `orig_count` so MIG copies all `orig_count` words to userspace.
++ * Otherwise return `base_count` unchanged (clamping `orig_count > 104` to
++ * `base_count` identically to stock XNU).
++ */
++static inline uint32_t
++tb376fc_host_vm_info64_finalize_ext(void *info, uint32_t base_count,
++    uint32_t orig_count)
++{
++	if (info != NULL && base_count < orig_count &&
++	    orig_count <= (uint32_t)TB376FC_HOST_VM_INFO64_EXT_COUNT) {
++		volatile int32_t *words = (volatile int32_t *)info;
++#if defined(__clang__)
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wunsafe-buffer-usage"
++#endif
++		for (uint32_t idx = base_count; idx < orig_count; ++idx) {
++			words[idx] = 0;
++		}
++#if defined(__clang__)
++#pragma clang diagnostic pop
++#endif
++		return orig_count;
++	}
++	return base_count;
++}
++
++/*
++ * Clamp cache write word count for `HOST_VM_INFO64_REV3` so
++ * `cache_host_statistics()` never writes more than `base_count` (62) words
++ * into the fixed-size `host_vm_info64_rev3` cache slot.
++ */
++static inline uint32_t
++tb376fc_host_vm_info64_cache_copy_count(uint32_t slot_count,
++    uint32_t base_count)
++{
++	return (slot_count > base_count) ? base_count : slot_count;
++}
++
++#endif /* TB376FC_HOST_ABI_H */
+diff --git a/osfmk/kern/host.c b/osfmk/kern/host.c
+--- a/osfmk/kern/host.c
++++ b/osfmk/kern/host.c
+@@ -123,6 +123,7 @@
+ #endif
+ 
+ #include <pexpert/pexpert.h>
++#include "tb376fc_host_abi.h"
+ 
+ extern bool proc_sdk_26_4_or_later(proc_t);
+ 
+@@ -663,7 +664,11 @@
+ 		return;
+ 	}
+ 
+-	memcpy((void *)g_host_stats_cache[index].data, info, g_host_stats_cache[index].count * sizeof(integer_t));
++	mach_msg_type_number_t copy_count = g_host_stats_cache[index].count;
++	if (index == HOST_VM_INFO64_REV3) {
++		copy_count = tb376fc_host_vm_info64_cache_copy_count(copy_count, HOST_VM_INFO64_COUNT);
++	}
++	memcpy((void *)g_host_stats_cache[index].data, info, copy_count * sizeof(integer_t));
+ 	return;
+ }
+ 
+@@ -675,8 +680,13 @@
+ 		return;
+ 	}
+ 
+-	*count = g_host_stats_cache[index].count;
+-	memcpy(info, (void *)g_host_stats_cache[index].data, g_host_stats_cache[index].count * sizeof(integer_t));
++	const mach_msg_type_number_t orig_count = *count;
++	const mach_msg_type_number_t cached_count = g_host_stats_cache[index].count;
++	*count = cached_count;
++	memcpy(info, (void *)g_host_stats_cache[index].data, cached_count * sizeof(integer_t));
++	if (index == HOST_VM_INFO64_REV3) {
++		*count = tb376fc_host_vm_info64_finalize_ext(info, cached_count, orig_count);
++	}
+ }
+ 
+ static int
+@@ -817,6 +827,15 @@
+ 
+ _Static_assert(HOST_VM_INFO64_COUNT <= HOST_INFO_MAX,
+     "vm_statistics64_data_t exceeds maximum host_info size");
++_Static_assert(HOST_VM_INFO64_COUNT == TB376FC_HOST_VM_INFO64_BASE_COUNT &&
++    HOST_VM_INFO64_REV3_COUNT == HOST_VM_INFO64_COUNT,
++    "HOST_VM_INFO64_COUNT base size mismatch");
++_Static_assert(TB376FC_HOST_VM_INFO64_EXT_COUNT <= TB376FC_HOST_VM_INFO64_MIG_MAX &&
++    TB376FC_HOST_VM_INFO64_EXT_COUNT <= HOST_INFO_MAX,
++    "TB376FC_HOST_VM_INFO64_EXT_COUNT exceeds MIG reply buffer");
++_Static_assert(sizeof(integer_t) == sizeof(int32_t) &&
++    sizeof(host_vm_info64_rev3) == HOST_VM_INFO64_COUNT * sizeof(integer_t),
++    "host_vm_info64_rev3 cache slot size mismatch");
+ 
+ kern_return_t
+ vm_stats(void *info, unsigned int *count)
+@@ -828,7 +847,7 @@
+ 	natural_t speculative_count = vm_page_speculative_count;
+ 	natural_t throttled_count = vm_page_throttled_count;
+ 
+-	if (*count > HOST_VM_INFO64_COUNT) {
++	if (tb376fc_host_vm_info64_should_warn(*count, HOST_VM_INFO64_COUNT)) {
+ 		vm_log_error("host_statistics64() count is larger than expected "
+ 		    "(actual:%u > HOST_VM_INFO64_COUNT:%u). This is most likely a bug in "
+ 		    "%s [%d] and is likely to result in memory corruption. The buffer count "
+@@ -964,7 +983,7 @@
+ 	stat->total_tagged_pages = 0;
+ #endif /* HAS_MTE */
+ 
+-	*count = HOST_VM_INFO64_REV3_COUNT;
++	*count = tb376fc_host_vm_info64_finalize_ext(info, HOST_VM_INFO64_REV3_COUNT, original_count);
+ 	return KERN_SUCCESS;
+ }
+ 

@@ -1,0 +1,210 @@
+diff --git a/NativeLegacyDisplay.cpp b/NativeLegacyDisplay.cpp
+index a26472a..55f508c 100644
+--- a/NativeLegacyDisplay.cpp
++++ b/NativeLegacyDisplay.cpp
+@@ -471,10 +471,15 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+     static uint64_t nowUs() {uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time(),&ns);return ns/1000;}
+     unsigned validatedCount() const {unsigned n=0;for(auto entry: validated)if(entry)++n;return n;}
+     void stat(unsigned index) {native_legacy_swapstat[index]=native_legacy_swapstat[index]+1;}
++    static OSObject *requestSurface(const OriginalLegacySwapRequest *request) {
++        if(!request)return nullptr;
++        OSObject *surfaces[4]={};
++        memcpy(surfaces,reinterpret_cast<const unsigned char *>(request)+kRequestSurfaces,sizeof(surfaces));
++        return surfaces[1]?surfaces[1]:surfaces[0];
++    }
+     void note(unsigned event,int slot,const OriginalLegacySwapRequest *request) {
+         if(&native_gpu_trace_enabled && native_gpu_trace_enabled()) {
+-            OSObject *surface=nullptr;
+-            if(request)memcpy(&surface,reinterpret_cast<const unsigned char *>(request)+kRequestSurfaces,sizeof(surface));
++            OSObject *surface=requestSurface(request);
+             IOMemoryDescriptor *memory=surface?native_legacy_surface_descriptor(surface):nullptr;
+             uint64_t physical=0;
+             // Validation precedes prepare(). Only a retained direct slot owns wired pages.
+@@ -1084,8 +1089,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+         const OriginalLegacySwapRequest *next=firstUntaken();
+         if(!next || !isValidated(next))return;
+         if(presentNotDue(next))return;
+-        OSObject *surface=nullptr;
+-        memcpy(&surface,reinterpret_cast<const unsigned char *>(next)+kRequestSurfaces,sizeof(surface));
++        OSObject *surface=requestSurface(next);
+         if(!surface || !surface->metaCast("IOSurface"))return;
+         IOMemoryDescriptor *memory=native_legacy_surface_descriptor(surface);
+         uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
+@@ -1411,9 +1415,21 @@ public:
+     // port, so without it the user client's wait (selector 6) answers kIOReturnBusy forever and the compositor never presents. This is the
+     // original state setter (the virtual the original code calls with this same request shape) with only the powered word named.
+     void announcePoweredByFirmware() {
+-        OriginalLegacyStateRequest request={1,0,0,1,1,{}};
++        OriginalLegacyStateRequest request={0,1,0,1,1,{}};
+         applyStateRequest(&request,false);
+     }
++#if defined(NATIVE_LEGACY_POWER_CHANGE) && NATIVE_LEGACY_POWER_CHANGE
++    bool isPanelPowered() override {
++        return primary && bootMapping!=nullptr;
++    }
++    IOReturn requestPowerChange(uint32_t powerState) override {
++        if(!bootMapping || !primary)return kIOReturnNotReady;
++        const uint32_t active=powerState?1U:0U;
++        OriginalLegacyStateRequest request={0,active,0,active,1,{}};
++        applyStateRequest(&request,false);
++        return kIOReturnSuccess;
++    }
++#endif
+     bool start(IOService *provider) override {
+         unsigned observe=0;
+         phase1=PE_parse_boot_argn("phase1-obs",&observe,sizeof observe) && observe==1;
+@@ -1546,8 +1562,7 @@ public:
+         // The owned GPU instrument completes its work before submission.
+         // The separate original software-renderer experiment uses completed
+         // synchronous CPU surfaces, with no GPU or display fence fabricated.
+-        OSObject *surface=nullptr;
+-        memcpy(&surface,reinterpret_cast<const unsigned char *>(request)+kRequestSurfaces,sizeof(surface));
++        OSObject *surface=requestSurface(request);
+         if(!surface) {
+             // Validated blank swap (all layers disabled over black): solid-fill the actual GOP.
+             PE_Video blank={};
+@@ -1976,12 +1991,15 @@ public:
+         OSObject *surface=nullptr;unsigned reason=1;bool accepted=false;
+         unsigned enabled=0;PE_parse_boot_argn("offline-legacy-validate",&enabled,sizeof(enabled));
+         if(enabled==1 && logicalPM && primary && bootMapping && request) {
+-            reason=2;OSObject *surfaces[4]={};memcpy(surfaces,bytes+kRequestSurfaces,sizeof(surfaces));surface=surfaces[0];
++            reason=2;OSObject *surfaces[4]={};memcpy(surfaces,bytes+kRequestSurfaces,sizeof(surfaces));
++            const uint32_t m0=word(kRequestMasks),m1=word(kRequestMasks+4),m2=word(kRequestMasks+8);
++            const unsigned layer=native_legacy_single_layer_state(m0,m1,m2)?0U:(native_legacy_opaque_layer1_state(m0,m1,m2)?1U:4U);
++            surface=layer<2U?surfaces[layer]:surfaces[0];
+             uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
+-            if(surface && surface->metaCast("IOSurface") && !surfaces[1] && !surfaces[2] && !surfaces[3] &&
+-               native_legacy_single_layer_state(word(kRequestMasks),word(kRequestMasks+4),word(kRequestMasks+8))) {
++            const bool lowerOk=layer==0U?!surfaces[1]:(!surfaces[0] || surfaces[0]->metaCast("IOSurface")!=nullptr);
++            if(layer<2U && surface && surface->metaCast("IOSurface") && lowerOk && !surfaces[2] && !surfaces[3]) {
+                 reason=3;bool rectangles=true;
+-                const unsigned rectOffsets[]={kRequestRect0,kRequestRect1};
++                const unsigned rectOffsets[]={kRequestRect0+16U*layer,kRequestRect1+16U*layer};
+                 for(unsigned offset: rectOffsets) {
+                     uint32_t rect[4]={};memcpy(rect,bytes+offset,sizeof(rect));
+                     rectangles=rectangles && rect[0]==0 && rect[1]==0 && rect[2]==width && rect[3]==height;
+@@ -1993,18 +2011,34 @@ public:
+                     // A surface larger than the display (rows or lines padded to the GPU's alignment) is accepted: only the visible rectangle,
+                     // which the request's rectangles already name as the whole display, is copied.
+                     const uint32_t format=native_legacy_surface_format(surface),planes=native_legacy_surface_planes(surface);
+-                    if(native_legacy_surface_width(surface)>=width && native_legacy_surface_height(surface)>=height &&
++                    const uint64_t stride=native_legacy_surface_stride(surface),allocation=native_legacy_surface_allocation(surface);
++                    bool layer1Opaque=true;
++                    if(layer==1U) {
++                        unsigned checkOpaque=0;PE_parse_boot_argn("offline-legacy-check-opaque",&checkOpaque,sizeof(checkOpaque));
++                        if(checkOpaque==1) {
++                            layer1Opaque=false;
++                            if(format==0x42475241 && !planes && memory && memory->metaCast("IOMemoryDescriptor") &&
++                               native_legacy_surface_bounds(width,height,stride,allocation,memory->getLength())) {
++                                IOMemoryMap *view=memory->map(kIOMapAnywhere|kIOMapReadOnly|kIOMapCopybackCache);
++                                if(view && view->getVirtualAddress() && view->getLength()>=allocation) {
++                                    flush_dcache64((addr64_t)view->getVirtualAddress(),(unsigned)view->getLength(),false);
++                                    layer1Opaque=native_legacy_opaque_bgra(reinterpret_cast<const void *>(view->getVirtualAddress()),
++                                        view->getLength(),stride,width,height);
++                                }
++                                OSSafeReleaseNULL(view);
++                            }
++                        }
++                    }
++                    if(layer1Opaque && native_legacy_surface_width(surface)>=width && native_legacy_surface_height(surface)>=height &&
+                        nativeScanoutFormat(format,planes) &&
+                        memory && memory->metaCast("IOMemoryDescriptor") &&
+-                       native_legacy_surface_bounds(width,height,native_legacy_surface_stride(surface),
+-                           native_legacy_surface_allocation(surface),memory->getLength())) {
++                       native_legacy_surface_bounds(width,height,stride,allocation,memory->getLength())) {
+                         reason=0;accepted=true;
+                         countFormat(nativeHalf(format,planes)?2:format==0x26424741?1:0);
+                     } else {
+                         if(!nativeScanoutFormat(format,planes)) {countFormat(3);native_legacy_formats[4]=format;}
+                         native_legacy_surface_rejected(native_legacy_surface_width(surface),native_legacy_surface_height(surface),
+-                            native_legacy_surface_format(surface),native_legacy_surface_planes(surface),native_legacy_surface_stride(surface),
+-                            native_legacy_surface_allocation(surface),memory?memory->getLength():0);
++                            format,planes,stride,allocation,memory?memory->getLength():0);
+                     }
+                 }
+             }
+@@ -2084,7 +2118,9 @@ public:
+             uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
+             valid=width==video.v_width && height==video.v_height;
+             if(valid) {
+-                OSSafeReleaseNULL(bootMapping);bootMapping=mapping;mapping=nullptr;primary=video.v_display==1;
++                unsigned forcePrimary=0;
++                PE_parse_boot_argn("offline-legacy-force-primary",&forcePrimary,sizeof(forcePrimary));
++                OSSafeReleaseNULL(bootMapping);bootMapping=mapping;mapping=nullptr;primary=(video.v_display==1) || (forcePrimary==1);
+                 valid=native_legacy_gop_mapping_observed(this,bootMapping,width,height);
+ #if defined(NATIVE_LEGACY_DEFAULT_SURFACE) && NATIVE_LEGACY_DEFAULT_SURFACE
+                 // The family calls its void slot 316 after startHardware. Our backend supplies the client's default surface.
+diff --git a/NativeLegacyRequest.h b/NativeLegacyRequest.h
+index c5a1e1b..0483a0b 100644
+--- a/NativeLegacyRequest.h
++++ b/NativeLegacyRequest.h
+@@ -16,6 +16,17 @@ static inline int native_legacy_single_layer_state(uint32_t updated,
+     return background == 0;
+ }
+ 
++static inline int native_legacy_opaque_layer1_state(uint32_t updated,
++    uint32_t disabled, uint32_t background) {
++    const uint32_t known = 0x8000000fU;
++    const uint32_t active = updated & ~disabled;
++    if (((updated | disabled) & ~known) || (disabled & ~updated) ||
++        (active != 2U && active != 3U)) return 0;
++    if (updated & 0x80000000U)
++        return (disabled & 0x80000000U) && background == 0xff000000U;
++    return background == 0;
++}
++
+ // A swap that disables every updated layer over the black background asks the
+ // display to show nothing. It carries no surface; presenting it is a solid fill,
+ // not composition. Bit 31 is the background pseudo-layer, as above.
+@@ -36,6 +47,24 @@ static inline int native_legacy_surface_bounds(uint32_t width,uint32_t height,
+     return allocation>=stride*height && descriptorBytes>=allocation;
+ }
+ 
++static inline int native_legacy_opaque_bgra(const void *source,
++    uint64_t sourceBytes, uint64_t sourceStride, uint32_t width, uint32_t height) {
++    uintptr_t src=(uintptr_t)source;
++    if (!src || !native_legacy_surface_bounds(width,height,sourceStride,sourceBytes,sourceBytes) ||
++        sourceBytes>UINTPTR_MAX || src>UINTPTR_MAX-sourceBytes) return 0;
++    for (uint32_t row=0;row<height;++row) {
++        const unsigned char *in=(const unsigned char *)(src+row*sourceStride);
++        uint32_t column=0;
++        for (;column+2<=width;column+=2) {
++            uint64_t pair;
++            __builtin_memcpy(&pair,in+(uint64_t)column*4,8);
++            if ((pair & 0xff000000ff000000ULL) != 0xff000000ff000000ULL) return 0;
++        }
++        if (column<width && in[(uint64_t)column*4+3]!=0xffU) return 0;
++    }
++    return 1;
++}
++
+ // The GOP destination is device memory: use aligned scalar pixel stores,
+ // never a general memcpy that may issue unaligned or wider device accesses.
+ // The source is normal mapped IOSurface memory and may have padded rows.
+diff --git a/Test/request-state.c b/Test/request-state.c
+index 18eb405..627453d 100644
+--- a/Test/request-state.c
++++ b/Test/request-state.c
+@@ -18,6 +18,22 @@ int main(void) {
+     assert(!native_legacy_single_layer_state(1,0,0xff000000U));
+     assert(!native_legacy_single_layer_state(0x101,0x100,0));
+     assert(!native_legacy_single_layer_state(0x80000001U,0x80000000U,0));
++    assert(native_legacy_opaque_layer1_state(2,0,0));
++    assert(native_legacy_opaque_layer1_state(7,4,0));
++    assert(native_legacy_opaque_layer1_state(0x80000007U,0x80000004U,0xff000000U));
++    assert(!native_legacy_opaque_layer1_state(1,0,0));
++    assert(!native_legacy_opaque_layer1_state(7,0,0));
++    assert(!native_legacy_opaque_layer1_state(2,0,0xff000000U));
++    {
++        unsigned char opaque[3*5*4];
++        for(unsigned i=0;i<sizeof(opaque);i+=4){opaque[i]=1;opaque[i+1]=2;opaque[i+2]=3;opaque[i+3]=0xff;}
++        assert(native_legacy_opaque_bgra(opaque,sizeof(opaque),20,5,3));
++        opaque[2*20+4*4+3]=0xfe;
++        assert(!native_legacy_opaque_bgra(opaque,sizeof(opaque),20,5,3));
++        opaque[2*20+4*4+3]=0xff;
++        opaque[1*20+1*4+3]=0;
++        assert(!native_legacy_opaque_bgra(opaque,sizeof(opaque),20,5,3));
++    }
+     // Blank swaps: every updated layer disabled over black, nothing enabled.
+     assert(native_legacy_blank_state(0x80000007U,0x80000007U,0xff000000U));
+     assert(native_legacy_blank_state(0x80000000U,0x80000000U,0xff000000U));

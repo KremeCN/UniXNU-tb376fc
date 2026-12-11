@@ -1,0 +1,102 @@
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -144,6 +144,33 @@
+ static void free_asid(pmap_t pmap);
+ static void flush_mmu_tlb_region_asid_async(vm_offset_t va, size_t length, pmap_t pmap, bool last_level_only, bool strong);
+ static void flush_mmu_tlb_full_asid_async(pmap_t pmap);
++/* TB376FC_GPU_POOL_PA_HELPER_BEGIN */
++/*
++ * TB376FC: Exact 7 merged intervals covering all 9 GPU DRAM pool ranges (add[0..8], 2,686 MiB)
++ * already whitelisted in pmap.o wimg_to_pte(VM_WIMG_WCOMB) + add[1] [0x9e2000000, 0x9f4000000):
++ *   - [0x880000000, 0x8c0000000): add[0] (0x880000000+760M) + add[2] (0x8b0000000+158M)
++ *   - [0x9e2000000, 0x9f4000000): add[1] (0x9e2000000+288M; strictly above DPU scanout & below TZ/PIL)
++ *   - [0x0b8400000, 0x0d8000000): add[6] (0xb8400000+124M) + add[3] (0xc0000000+384M)
++ *   - [0x0a8000000, 0x0b8000000): add[4] (0xa8000000+256M)
++ *   - [0x0dc000000, 0x0f3000000): add[5] (0xdc000000+368M)
++ *   - [0x09d000000, 0x0a6400000): add[7] (0x9d000000+148M)
++ *   - [0x088400000, 0x094c00000): add[8] (0x88400000+200M)
++ * Shared by PMAP_MAP_BD_WCOMB, wimg_to_pte(VM_WIMG_WCOMB), and pmap_cache_attributes().
++ */
++static inline __attribute__((always_inline)) bool
++tb376fc_is_gpu_pool_pa(pmap_paddr_t pa)
++{
++	const uint64_t addr = (uint64_t)pa;
++	return (addr >= 0x880000000ULL && addr < 0x8c0000000ULL) ||
++	       (addr >= 0x9e2000000ULL && addr < 0x9f4000000ULL) ||
++	       (addr >= 0x0b8400000ULL && addr < 0x0d8000000ULL) ||
++	       (addr >= 0x0a8000000ULL && addr < 0x0b8000000ULL) ||
++	       (addr >= 0x0dc000000ULL && addr < 0x0f3000000ULL) ||
++	       (addr >= 0x09d000000ULL && addr < 0x0a6400000ULL) ||
++	       (addr >= 0x088400000ULL && addr < 0x094c00000ULL);
++}
++/* TB376FC_GPU_POOL_PA_HELPER_END */
++
+ static pt_entry_t wimg_to_pte(unsigned int wimg, pmap_paddr_t pa);
+ 
+ const struct page_table_ops native_pt_ops =
+@@ -1975,7 +2002,7 @@
+ 
+ 	switch (options & PMAP_MAP_BD_MASK) {
+ 	case PMAP_MAP_BD_WCOMB:
+-		if (is_dram_addr(start)) {
++		if (is_dram_addr(start) || tb376fc_is_gpu_pool_pa(start)) {
+ 			mem_attr = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_WRITECOMB);
+ 		} else {
+ #if HAS_FEAT_XS
+@@ -6074,7 +6101,8 @@
+ 		pte |= ARM_PTE_NX | ARM_PTE_PNX;
+ 		break;
+ 	case VM_WIMG_WCOMB:
+-		if (is_dram_addr(pa)) {
++		/* TB376FC GPU-WC: recognize unused High-DRAM GPU pool banks [0x880000000, 0x8c0000000) as DRAM (Normal NC 0x44) */
++		if (is_dram_addr(pa) || tb376fc_is_gpu_pool_pa(pa)) {
+ 			pte = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_WRITECOMB);
+ 		} else {
+ #if HAS_FEAT_XS
+@@ -10655,7 +10683,17 @@
+ 
+ 	if (!pa_valid(paddr)) {
+ 		pmap_io_range_t *io_rgn = pmap_find_io_attr(paddr);
+-		return (io_rgn == NULL) ? VM_WIMG_IO : io_rgn->wimg;
++		if (io_rgn != NULL) {
++			return io_rgn->wimg;
++		}
++		/* TB376FC: Multi-run non-contiguous Tb376fcPoolView device_pager pages fault via
++		 * vm_fault -> pmap_enter_object_options_check(flags=0) -> pmap_cache_attributes(pn).
++		 * Return VM_WIMG_WCOMB (Normal-NC 0x44) for our 9 GPU DRAM pool ranges so unaligned
++		 * 64-bit PM4 stores never hit Device-GRE/nGnRnE EXC_ARM_DA_ALIGN (0x101) SIGBUS. */
++		if (tb376fc_is_gpu_pool_pa(paddr)) {
++			return VM_WIMG_WCOMB;
++		}
++		return VM_WIMG_IO;
+ 	}
+ 
+ 	result = VM_WIMG_DEFAULT;
+@@ -10977,7 +11015,15 @@
+ 				pmap_update_pp_attr_wimg_bits_locked(pai, cacheattr);
+ 			}
+ 
+-			if (wimg_bits_new == VM_WIMG_RT && wimg_bits_prev != VM_WIMG_RT) {
++			/* dcache-coherency root fix: flush+invalidate dirty CPU zero-fill lines on ANY cacheable->NC
++			 * transition (especially WB -> VM_WIMG_WCOMB for WebKit IOSurface allocations), matching
++			 * non-batched pmap_sync_wimg() so evicted zero lines never clobber later WC pixel writes. */
++			if ((wimg_bits_new == VM_WIMG_RT && wimg_bits_prev != VM_WIMG_RT) ||
++			    ((wimg_bits_prev != wimg_bits_new) &&
++			     ((wimg_bits_prev == VM_WIMG_COPYBACK) ||
++			      (wimg_bits_prev == VM_WIMG_INNERWBACK && wimg_bits_new != VM_WIMG_COPYBACK) ||
++			      (wimg_bits_prev == VM_WIMG_WTHRU &&
++			       (wimg_bits_new != VM_WIMG_COPYBACK && wimg_bits_new != VM_WIMG_INNERWBACK))))) {
+ 				rt_cache_flush_pass_needed = true;
+ 			}
+ 
+@@ -11105,7 +11151,8 @@
+ 				panic("%s: page is not managed; addr: 0x%016llx", __func__, paddr);
+ 			}
+ 
+-			CleanPoC_DcacheRegion_Force_nopreempt_nohid(phystokv(paddr), PAGE_SIZE);
++			/* TB376FC: clean+invalidate (dc civac) via flush_dcache so dirty lines are evicted AND invalidated. */
++			flush_dcache((vm_offset_t)paddr, PAGE_SIZE, TRUE);
+ 
+ 			page_index++;
+ 

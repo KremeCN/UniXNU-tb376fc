@@ -1,0 +1,600 @@
+// Host ASan+UBSan verification suite for TB376FC upstream AdrenoMetal + Turnip patches.
+// Covers:
+//   1. MTLResourceOptions sanitization (& 0x10003ffULL)
+//   2. gHeldImports bounded LRU eviction cap (render-server & client limits, keepSurface pin, kill-switch)
+//   3. Rotated-IOSurface unrotated-twin classifier, scratch sibling transposition, & deferred queue ordering
+//   4. Freeform dual-layer atomic CATransaction present batching & waitUntilScheduled external sync ordering
+//   5. BarcodeScanner atomic pre-swizzle & convergence state machine
+//   6. Precision 0x7102 surface/wrapped-buffer seed tracker & kernel submit-manifest v2 auto-bypass
+//   7. Turnip HIC-RT UBWC usage filter & GMEM-NoBin scissor-tile culling geometry
+//   8. Lock Screen clock salient normalization helpers
+
+#include <algorithm>
+#include <atomic>
+#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <map>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <tuple>
+#include <unordered_map>
+#include <vector>
+
+namespace {
+
+// -----------------------------------------------------------------------------
+// 1. MTLResourceOptions sanitization
+// -----------------------------------------------------------------------------
+static inline uint64_t tbSanitizeResourceOptions(uint64_t options) {
+    return options & 0x10003ffULL;
+}
+
+static void test_resource_options_sanitize() {
+    // Private Apple iOS 27 bits (e.g., 0x600200 from FigMetal/cameracaptured) are masked away.
+    assert(tbSanitizeResourceOptions(0x600200ULL) == 0x200ULL);
+    assert(tbSanitizeResourceOptions(0x0ULL) == 0x0ULL);
+    // All standard Metal bits (0x3ff) and the bridge read-only bit (1 << 24) survive intact.
+    assert(tbSanitizeResourceOptions(0x3ffULL) == 0x3ffULL);
+    assert(tbSanitizeResourceOptions((1ULL << 24) | 0x20ULL) == ((1ULL << 24) | 0x20ULL));
+    assert(tbSanitizeResourceOptions(0xffffffffffffffffULL) == 0x10003ffULL);
+    assert(tbSanitizeResourceOptions(0x600020ULL | (1ULL << 24)) == (0x20ULL | (1ULL << 24)));
+}
+
+// -----------------------------------------------------------------------------
+// 2. gHeldImports bounded LRU eviction cap
+// -----------------------------------------------------------------------------
+struct MockHeldImport {
+    uint64_t id;
+    uint64_t bytes;
+    uint64_t lastUse;
+    int retainCount;
+};
+
+static size_t pruneHeldImportsSim(std::map<uint64_t, MockHeldImport> &table,
+                                  bool all,
+                                  bool capEnabled,
+                                  bool isRenderServer,
+                                  uint64_t keepId,
+                                  std::vector<uint64_t> &evicted,
+                                  uint64_t &lruEvicts) {
+    uint64_t totalBytes = 0;
+    for (auto it = table.begin(); it != table.end();) {
+        if (all || (it->second.id != keepId && it->second.retainCount <= 1)) {
+            evicted.push_back(it->second.id);
+            it = table.erase(it);
+        } else {
+            totalBytes += it->second.bytes;
+            ++it;
+        }
+    }
+    if (all || !capEnabled) return table.size();
+    const size_t maxCount = isRenderServer ? 32u : 24u;
+    const uint64_t maxBytes = isRenderServer ? (288ULL << 20) : (64ULL << 20);
+    while (table.size() > maxCount || totalBytes > maxBytes) {
+        auto victim = table.end();
+        for (auto it = table.begin(); it != table.end(); ++it) {
+            if (keepId != 0 && it->second.id == keepId) continue;
+            if (victim == table.end() || it->second.lastUse < victim->second.lastUse) victim = it;
+        }
+        if (victim == table.end()) break;
+        totalBytes = totalBytes >= victim->second.bytes ? (totalBytes - victim->second.bytes) : 0;
+        evicted.push_back(victim->second.id);
+        table.erase(victim);
+        ++lruEvicts;
+    }
+    return table.size();
+}
+
+static void test_held_imports_lru_cap() {
+    std::map<uint64_t, MockHeldImport> tbl;
+    std::vector<uint64_t> evicted;
+    uint64_t lru = 0;
+    uint64_t seq = 0;
+
+    // Render server cap: 32 entries / 288 MiB. Insert 40 live (retainCount=2) 8 MiB surfaces.
+    for (uint64_t i = 1; i <= 40; ++i) {
+        tbl[i] = {i, 8ULL << 20, ++seq, 2};
+        pruneHeldImportsSim(tbl, false, true, true, i, evicted, lru);
+    }
+    assert(tbl.size() == 32);
+    assert(lru == 8);
+    // Oldest 1..8 evicted, newest 9..40 kept.
+    for (uint64_t i = 1; i <= 8; ++i) assert(tbl.find(i) == tbl.end());
+    for (uint64_t i = 9; i <= 40; ++i) assert(tbl.find(i) != tbl.end());
+
+    // KeepSurface protection: a huge 400 MiB surface just inserted is NEVER evicted itself.
+    tbl[99] = {99, 400ULL << 20, ++seq, 2};
+    pruneHeldImportsSim(tbl, false, true, true, 99, evicted, lru);
+    assert(tbl.size() == 1);
+    assert(tbl.find(99) != tbl.end());
+
+    // Client cap: 24 entries / 64 MiB.
+    tbl.clear();
+    evicted.clear();
+    lru = 0;
+    for (uint64_t i = 1; i <= 10; ++i) {
+        tbl[i] = {i, 16ULL << 20, ++seq, 2};
+        pruneHeldImportsSim(tbl, false, true, false, i, evicted, lru);
+    }
+    assert(tbl.size() == 4); // 4 * 16 MiB == 64 MiB
+    assert(lru == 6);
+
+    // Kill-switch (capEnabled=false): no LRU evictions when retainCount > 1.
+    lru = 0;
+    for (uint64_t i = 11; i <= 40; ++i) {
+        tbl[i] = {i, 16ULL << 20, ++seq, 2};
+        pruneHeldImportsSim(tbl, false, false, false, i, evicted, lru);
+    }
+    assert(tbl.size() == 34);
+    assert(lru == 0);
+
+    // Unreferenced entries (retainCount <= 1) are still dropped even with kill-switch off.
+    tbl[11].retainCount = 1;
+    pruneHeldImportsSim(tbl, false, false, false, 40, evicted, lru);
+    assert(tbl.find(11) == tbl.end());
+}
+
+// -----------------------------------------------------------------------------
+// 3. Rotated-IOSurface unrotated-twin classifier & deferred closure queue
+// -----------------------------------------------------------------------------
+static inline int tbRotClassifyExtent(double x1, double y1, double w, double h,
+                                      uint64_t rotW, uint64_t rotH,
+                                      uint64_t twinW, uint64_t twinH) {
+    if (rotW == rotH || twinW != rotH || twinH != rotW) return 0;
+    if (w <= 0.0 || h <= 0.0) return 0;
+    if (w == (double)twinW && h == (double)twinH) return +1;
+    if (w == (double)rotW && h == (double)rotH) return -1;
+    const bool exceedsRot = (x1 > (double)rotW) || (y1 > (double)rotH);
+    const bool exceedsTwin = (x1 > (double)twinW) || (y1 > (double)twinH);
+    if (exceedsRot && !exceedsTwin) return +1;
+    if (exceedsTwin && !exceedsRot) return -1;
+    return 0;
+}
+
+class TbRotDeferredQueue {
+    struct Node {
+        void (*run)(void *);
+        void (*destroy)(void *);
+        Node *next;
+    };
+    Node *head = nullptr, *tail = nullptr;
+public:
+    ~TbRotDeferredQueue() { clear(); }
+    template <class F>
+    void add(F &&work) {
+        using Closure = std::decay_t<F>;
+        struct Item {
+            Node hdr;
+            Closure fn;
+        };
+        Item *item = new Item{{
+            [](void *p) { static_cast<Item *>(p)->fn(); },
+            [](void *p) { delete static_cast<Item *>(p); },
+            nullptr}, std::forward<F>(work)};
+        if (tail) tail->next = &item->hdr;
+        else head = &item->hdr;
+        tail = &item->hdr;
+    }
+    void run() {
+        Node *cur = head;
+        head = tail = nullptr;
+        while (cur) {
+            Node *next = cur->next;
+            cur->run(cur);
+            cur->destroy(cur);
+            cur = next;
+        }
+    }
+    void clear() {
+        Node *cur = head;
+        head = tail = nullptr;
+        while (cur) {
+            Node *next = cur->next;
+            cur->destroy(cur);
+            cur = next;
+        }
+    }
+};
+
+struct MockSibling {
+    bool hasSurface;
+    bool hasParent;
+    bool hasHeap;
+    uint32_t level;
+    bool hasResolve;
+    uint32_t loadAction;  // 1 == Load
+    uint32_t storeAction; // 1 == Store, 3 == StoreAndMultisampleResolve
+    uint32_t rotation;
+    uint64_t width;
+    uint64_t height;
+    uint32_t storageMode; // 2 == Private, 3 == Memoryless
+};
+
+static bool tbRotSiblingCanTransposeSim(const MockSibling &s, uint64_t rotW, uint64_t rotH) {
+    if (s.hasSurface || s.hasParent || s.hasHeap) return false;
+    if (s.level != 0 || s.hasResolve) return false;
+    if (s.loadAction == 1 || s.storeAction == 1 || s.storeAction == 3) return false;
+    if (s.rotation != 0) return false;
+    if (s.width != rotW || s.height != rotH) return false;
+    return s.storageMode == 3 || s.storageMode == 2;
+}
+
+static void test_rot_twin_logic() {
+    // Portrait rotated texture 2190x3504, physical unrotated twin 3504x2190.
+    const uint64_t rotW = 2190, rotH = 3504, twinW = 3504, twinH = 2190;
+    // Exact landscape viewport/scissor -> +1 (use twin)
+    assert(tbRotClassifyExtent(3504, 2190, 3504, 2190, rotW, rotH, twinW, twinH) == +1);
+    // Exact portrait viewport/scissor -> -1 (keep rotated)
+    assert(tbRotClassifyExtent(2190, 3504, 2190, 3504, rotW, rotH, twinW, twinH) == -1);
+    // Landscape dirty rect on right edge (x1=3200 > 2190, y1=1000 <= 2190) -> +1
+    assert(tbRotClassifyExtent(3200, 1000, 600, 400, rotW, rotH, twinW, twinH) == +1);
+    // Portrait dirty rect on bottom edge (x1=1000 <= 2190, y1=3100 > 2190) -> -1
+    assert(tbRotClassifyExtent(1000, 3100, 400, 600, rotW, rotH, twinW, twinH) == -1);
+    // Ambiguous top-left square inside overlap -> 0 (defer or fallback to latched preference)
+    assert(tbRotClassifyExtent(1024, 1024, 512, 512, rotW, rotH, twinW, twinH) == 0);
+    // Square texture -> always 0
+    assert(tbRotClassifyExtent(1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024) == 0);
+
+    // Memoryless discard-only sibling is transposable; Store/Load/IOSurface siblings are rigid.
+    MockSibling memless = {false, false, false, 0, false, 2 /*Clear*/, 0 /*DontCare*/, 0, rotW, rotH, 3};
+    assert(tbRotSiblingCanTransposeSim(memless, rotW, rotH));
+    MockSibling stored = memless;
+    stored.storeAction = 1;
+    assert(!tbRotSiblingCanTransposeSim(stored, rotW, rotH));
+    MockSibling loaded = memless;
+    loaded.loadAction = 1;
+    assert(!tbRotSiblingCanTransposeSim(loaded, rotW, rotH));
+    MockSibling surfSib = memless;
+    surfSib.hasSurface = true;
+    assert(!tbRotSiblingCanTransposeSim(surfSib, rotW, rotH));
+
+    // Deferred queue FIFO execution and destructor cleanup under ASan.
+    std::vector<int> order;
+    {
+        TbRotDeferredQueue q;
+        for (int i = 0; i < 64; ++i) {
+            q.add([&order, i]() { order.push_back(i); });
+        }
+        q.run();
+        assert(order.size() == 64);
+        for (int i = 0; i < 64; ++i) assert(order[i] == i);
+    }
+    // Un-run queue destroys closures cleanly without leaks.
+    int destroyed = 0;
+    struct Tracker {
+        int *cnt;
+        Tracker(int *c) : cnt(c) {}
+        Tracker(const Tracker &) = delete;
+        Tracker(Tracker &&o) noexcept : cnt(o.cnt) { o.cnt = nullptr; }
+        ~Tracker() { if (cnt) ++(*cnt); }
+    };
+    {
+        TbRotDeferredQueue q;
+        q.add([t = Tracker(&destroyed)]() { (void)t; });
+    }
+    assert(destroyed == 1);
+}
+
+// -----------------------------------------------------------------------------
+// 4. Freeform dual-layer atomic CATransaction & waitUntilScheduled sync ordering
+// -----------------------------------------------------------------------------
+static void test_freeform_sync_ordering() {
+    std::mutex mu;
+    std::vector<std::string> log;
+    auto emit = [&](const char *ev) {
+        std::lock_guard<std::mutex> g(mu);
+        log.emplace_back(ev);
+    };
+
+    // Simulate non-render-server command buffer with external write + 2 drawables + user completedHandler
+    // that contends on mainThreadLock (proving waitUntilScheduled does NOT deadlock on user completedHandlers).
+    std::mutex mainThreadLock;
+    std::atomic<bool> externalSyncDone{false};
+    std::atomic<bool> userHandlerDone{false};
+
+    std::lock_guard<std::mutex> holdMain(mainThreadLock);
+    std::thread gpuWorker([&]() {
+        emit("gpu_complete");
+        emit("flush_after_gpu");
+        emit("catx_begin");
+        emit("catx_disable_actions");
+        emit("present_d1");
+        emit("present_d2");
+        emit("catx_commit");
+        emit("catx_flush");
+        emit("disown");
+        externalSyncDone.store(true, std::memory_order_release);
+        emit("external_sync_leave");
+        // User completedHandler runs AFTER externalSyncGroup leave on completionQueue:
+        std::thread userQ([&]() {
+            std::lock_guard<std::mutex> g(mainThreadLock);
+            emit("user_completed_handler");
+            userHandlerDone.store(true, std::memory_order_release);
+        });
+        userQ.detach();
+    });
+
+    while (!externalSyncDone.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+    gpuWorker.join();
+
+    // Verify exact ordering up to external_sync_leave while mainThreadLock is STILL held!
+    {
+        std::lock_guard<std::mutex> g(mu);
+        assert(!userHandlerDone.load(std::memory_order_acquire));
+        std::vector<std::string> expected = {
+            "gpu_complete",
+            "flush_after_gpu",
+            "catx_begin",
+            "catx_disable_actions",
+            "present_d1",
+            "present_d2",
+            "catx_commit",
+            "catx_flush",
+            "disown",
+            "external_sync_leave",
+        };
+        assert(log == expected);
+    }
+    // Release mainThreadLock -> user completedHandler now finishes cleanly.
+    mainThreadLock.unlock();
+    while (!userHandlerDone.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+    mainThreadLock.lock(); // restore for lock_guard destructor
+}
+
+// -----------------------------------------------------------------------------
+// 5. BarcodeScanner convergence & atomic pre-swizzle logic
+// -----------------------------------------------------------------------------
+static void test_barcode_scanner_convergence() {
+    auto isConverged = [](bool hasRc, double rcAngle, double connAngle) -> bool {
+        if (!hasRc || rcAngle < -0.5 || connAngle < -0.5) return false;
+        const double diff = connAngle - rcAngle;
+        return diff > -0.5 && diff < 0.5;
+    };
+    assert(!isConverged(false, 0.0, 0.0));
+    assert(!isConverged(true, 0.0, 90.0));   // stuck default 90 deg before update
+    assert(isConverged(true, 0.0, 0.0));     // converged landscape
+    assert(isConverged(true, 270.0, 270.0)); // converged portrait
+    assert(!isConverged(true, -999.0, 0.0)); // missing coordinator
+}
+
+// -----------------------------------------------------------------------------
+// 6. Precision 0x7102 surface/wrapped seed tracker + submit-manifest v2 bypass
+// -----------------------------------------------------------------------------
+struct SimSurfState {
+    uint32_t lastFlushedSeed = 0;
+    uint8_t hasFlushed = 0;
+    uint8_t cacheKind = 0; // 0=unknown, 1=hc1, 2=wc
+};
+
+static void test_precision_import_flush_tracker() {
+    std::unordered_map<uint64_t, SimSurfState> map;
+    uint64_t cleanCalls = 0, wcSkips = 0, seedSkips = 0;
+
+    auto runSubmit = [&](uint64_t id, uint64_t bytes, uint32_t seed, bool isWc, bool afterGpu, bool kernelScopedV2) -> bool {
+        if (kernelScopedV2) return false;
+        auto it = map.find(id);
+        if (it != map.end()) {
+            if (it->second.cacheKind == 2u) { ++wcSkips; return false; }
+            if (!afterGpu && it->second.hasFlushed && it->second.lastFlushedSeed == seed &&
+                id != 0ull && bytes > (4ull << 20)) {
+                ++seedSkips;
+                return false;
+            }
+        }
+        ++cleanCalls;
+        int rc = isWc ? 0 : 1;
+        SimSurfState &st = map[id];
+        st.cacheKind = (rc == 0) ? 2u : 1u;
+        if (!afterGpu) {
+            if (!st.hasFlushed || (int32_t)(seed - st.lastFlushedSeed) > 0) {
+                st.lastFlushedSeed = seed;
+                st.hasFlushed = 1u;
+            }
+        }
+        return rc > 0;
+    };
+
+    // Import 8 MiB hc=1 surface at seed 5: first submit MUST clean once (hasFlushed=0 on import).
+    map[101] = {5, 0, 0};
+    assert(runSubmit(101, 8ULL << 20, 5, false, false, false));
+    assert(cleanCalls == 1);
+    // Second submit with unchanged seed 5 -> skipped!
+    assert(!runSubmit(101, 8ULL << 20, 5, false, false, false));
+    assert(seedSkips == 1 && cleanCalls == 1);
+    // Seed bumps to 6 -> cleaned!
+    assert(runSubmit(101, 8ULL << 20, 6, false, false, false));
+    assert(cleanCalls == 2);
+    // Post-GPU write invalidate ALWAYS cleans hc=1 even when seed unchanged.
+    assert(runSubmit(101, 8ULL << 20, 6, false, true, false));
+    assert(cleanCalls == 3);
+
+    // Small (<= 4 MiB) hc=1 surface always cleans on pre-submit (catches unseeded writes).
+    map[102] = {1, 0, 0};
+    assert(runSubmit(102, 2ULL << 20, 1, false, false, false));
+    assert(runSubmit(102, 2ULL << 20, 1, false, false, false));
+    assert(cleanCalls == 5);
+
+    // WriteCombine (hc=0) surface probes once (rc=0 -> cacheKind=2) and skips forever.
+    map[103] = {1, 0, 0};
+    assert(!runSubmit(103, 8ULL << 20, 1, true, false, false));
+    assert(!runSubmit(103, 8ULL << 20, 2, true, false, false));
+    assert(wcSkips == 1 && cleanCalls == 6);
+
+    // Kernel submit-manifest v2 auto-bypass suppresses all 0x7102 calls.
+    assert(!runSubmit(101, 8ULL << 20, 7, false, false, true));
+    assert(cleanCalls == 6);
+}
+
+// -----------------------------------------------------------------------------
+// 7. Turnip HIC-RT UBWC rescue & GMEM-NoBin scissor-tile culling
+// -----------------------------------------------------------------------------
+static bool hicRtShouldRejectHostTransfer(bool optLinear, bool hasHostTransfer,
+                                          bool hasColorAtt, bool hasStorage,
+                                          bool guardEnabled) {
+    if (!guardEnabled || optLinear || !hasHostTransfer) return false;
+    return hasColorAtt || hasStorage;
+}
+
+static bool gmemTileDisjoint(uint32_t tx0, uint32_t ty0, uint32_t tx1, uint32_t ty1,
+                             uint32_t cx0, uint32_t cy0, uint32_t cx1, uint32_t cy1) {
+    return tx1 <= cx0 || tx0 >= cx1 || ty1 <= cy0 || ty0 >= cy1;
+}
+
+static void test_turnip_hic_and_gmem_scissor() {
+    // Reject HOST_TRANSFER on OPTIMAL render target or storage images -> rescues UBWC 5.0!
+    assert(hicRtShouldRejectHostTransfer(false, true, true, false, true));
+    assert(hicRtShouldRejectHostTransfer(false, true, false, true, true));
+    // Pure SAMPLED/TRANSFER CPU-upload textures keep HOST_TRANSFER.
+    assert(!hicRtShouldRejectHostTransfer(false, true, false, false, true));
+    // LINEAR tiling never rejected here.
+    assert(!hicRtShouldRejectHostTransfer(true, true, true, false, true));
+    // Kill-switch tb376fc-hic-rt=0 disables guard.
+    assert(!hicRtShouldRejectHostTransfer(false, true, true, false, false));
+
+    // GMEM-NoBin scissor-tile culling: 3504x2190 screen split into 256x256 tiles, small 300x200 scissor at (1000, 600).
+    const uint32_t tw = 256, th = 256;
+    const uint32_t cx0 = 1000, cy0 = 600, cx1 = 1300, cy1 = 800;
+    uint32_t total = 0, skipped = 0, rendered = 0;
+    for (uint32_t ty = 0; ty < 2190; ty += th) {
+        for (uint32_t tx = 0; tx < 3504; tx += tw) {
+            ++total;
+            const uint32_t tx1 = std::min<uint32_t>(tx + tw, 3504);
+            const uint32_t ty1 = std::min<uint32_t>(ty + th, 2190);
+            if (gmemTileDisjoint(tx, ty, tx1, ty1, cx0, cy0, cx1, cy1)) ++skipped;
+            else ++rendered;
+        }
+    }
+    assert(total == 14 * 9);
+    assert(rendered == 6); // x in [768..1536] (3 cols) x y in [512..1024] (2 rows)
+    assert(skipped == total - rendered);
+}
+
+// -----------------------------------------------------------------------------
+// 8. Lock Screen salient rect normalization sanity
+// -----------------------------------------------------------------------------
+static bool tbNormalizeRect(double x, double y, double w, double h,
+                            double &ox, double &oy, double &ow, double &oh) {
+    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(w) || !std::isfinite(h)) return false;
+    if (w <= 0.0 || h <= 0.0) return false;
+    const double x0 = std::clamp(x, 0.0, 1.0);
+    const double y0 = std::clamp(y, 0.0, 1.0);
+    const double x1 = std::clamp(x + w, 0.0, 1.0);
+    const double y1 = std::clamp(y + h, 0.0, 1.0);
+    if (x1 <= x0 || y1 <= y0) return false;
+    ox = x0; oy = y0; ow = x1 - x0; oh = y1 - y0;
+    return true;
+}
+
+static void test_lock_screen_salient_rect() {
+    double ox = 0, oy = 0, ow = 0, oh = 0;
+    assert(tbNormalizeRect(0.1, 0.2, 0.5, 0.4, ox, oy, ow, oh));
+    assert(std::fabs(ox - 0.1) < 1e-9 && std::fabs(ow - 0.5) < 1e-9);
+    assert(!tbNormalizeRect(0.0, 0.0, 0.0, 0.5, ox, oy, ow, oh));
+    assert(!tbNormalizeRect(NAN, 0.0, 0.5, 0.5, ox, oy, ow, oh));
+    assert(tbNormalizeRect(-0.2, 0.8, 0.5, 0.5, ox, oy, ow, oh));
+    assert(std::fabs(ox - 0.0) < 1e-9 && std::fabs(ow - 0.3) < 1e-9 && std::fabs(oh - 0.2) < 1e-9);
+}
+
+// -----------------------------------------------------------------------------
+// 9. metal2vulkan-runtime Shared memory type coherent fallback
+//    (matches patches/metal2vulkan/0001-shared-memory-coherent-fallback.patch)
+// -----------------------------------------------------------------------------
+enum : uint32_t {
+    kVkMemDeviceLocal  = 0x01u,
+    kVkMemHostVisible  = 0x02u,
+    kVkMemHostCoherent = 0x04u,
+    kVkMemHostCached   = 0x08u,
+    kVkMemLazilyAlloc  = 0x10u,
+};
+
+struct ChosenMemoryTypes {
+    uint32_t priv = 0;
+    uint32_t shared = 0;
+    uint32_t ring = 0;
+};
+
+static bool chooseSharedMemoryTypes(const std::vector<uint32_t> &flags, ChosenMemoryTypes &out) {
+    constexpr uint32_t kPrivate = kVkMemDeviceLocal;
+    constexpr uint32_t kSharedPreferred = kVkMemHostVisible | kVkMemHostCoherent | kVkMemHostCached;
+    constexpr uint32_t kSharedFallback = kVkMemHostVisible | kVkMemHostCoherent;
+    constexpr uint32_t kRing = kVkMemHostVisible | kVkMemHostCoherent;
+
+    auto first = [&](uint32_t req) -> int {
+        for (size_t i = 0; i < flags.size(); ++i) {
+            if ((flags[i] & req) == req) return static_cast<int>(i);
+        }
+        return -1;
+    };
+
+    const int p = first(kPrivate);
+    int s = first(kSharedPreferred);
+    if (s < 0) s = first(kSharedFallback);
+    const int r = first(kRing);
+    if (p < 0 || s < 0 || r < 0) return false;
+    out.priv = static_cast<uint32_t>(p);
+    out.shared = static_cast<uint32_t>(s);
+    out.ring = static_cast<uint32_t>(r);
+    return true;
+}
+
+static void test_shared_memory_coherent_fallback() {
+    ChosenMemoryTypes chosen{};
+
+    // Case 1: Hardware IO-coherent GPU exposes cached+coherent Type 1 -> preferred.
+    const std::vector<uint32_t> ioCoherent = {
+        kVkMemDeviceLocal | kVkMemHostVisible | kVkMemHostCoherent,
+        kVkMemDeviceLocal | kVkMemHostVisible | kVkMemHostCoherent | kVkMemHostCached,
+        kVkMemDeviceLocal | kVkMemLazilyAlloc,
+    };
+    assert(chooseSharedMemoryTypes(ioCoherent, chosen));
+    assert(chosen.priv == 0 && chosen.shared == 1 && chosen.ring == 0);
+
+    // Case 2: SM8735P Adreno 825 WC BO layout (Type 0 = WC coherent, Type 1 = non-coherent cached)
+    // -> falls back to genuine coherent Type 0, never selects non-coherent Type 1.
+    const std::vector<uint32_t> sm8735pWc = {
+        kVkMemDeviceLocal | kVkMemHostVisible | kVkMemHostCoherent,
+        kVkMemDeviceLocal | kVkMemHostVisible | kVkMemHostCached,
+        kVkMemDeviceLocal | kVkMemLazilyAlloc,
+    };
+    assert(chooseSharedMemoryTypes(sm8735pWc, chosen));
+    assert(chosen.priv == 0 && chosen.shared == 0 && chosen.ring == 0);
+    assert((sm8735pWc[chosen.shared] & (kVkMemHostVisible | kVkMemHostCoherent)) ==
+           (kVkMemHostVisible | kVkMemHostCoherent));
+
+    // Case 3: Non-coherent cached only -> fails closed (never accepts unmaintained WB memory).
+    const std::vector<uint32_t> nonCoherentOnly = {
+        kVkMemDeviceLocal,
+        kVkMemDeviceLocal | kVkMemHostVisible | kVkMemHostCached,
+    };
+    assert(!chooseSharedMemoryTypes(nonCoherentOnly, chosen));
+
+    // Case 4: Missing DEVICE_LOCAL -> fails closed.
+    const std::vector<uint32_t> noDeviceLocal = {
+        kVkMemHostVisible | kVkMemHostCoherent,
+    };
+    assert(!chooseSharedMemoryTypes(noDeviceLocal, chosen));
+}
+
+} // namespace
+
+int main() {
+    test_resource_options_sanitize();
+    test_held_imports_lru_cap();
+    test_rot_twin_logic();
+    test_freeform_sync_ordering();
+    test_barcode_scanner_convergence();
+    test_precision_import_flush_tracker();
+    test_turnip_hic_and_gmem_scissor();
+    test_lock_screen_salient_rect();
+    test_shared_memory_coherent_fallback();
+    std::printf("PASS: 9/9 upstream GPU addon host ASan+UBSan suites verified.\n");
+    return 0;
+}

@@ -1,0 +1,16 @@
+diff --git a/osfmk/prng/prng_random.c b/osfmk/prng/prng_random.c
+--- a/osfmk/prng/prng_random.c
++++ b/osfmk/prng/prng_random.c
+@@ -612,8 +612,12 @@
+ 		}
+ 		return;
+ 	}
++#if defined(XNU_M4_RETAINED_CRYPTO)
++	panic("M4 original corecrypto: required boot collection module absent");
++#else
+ 	info.address = (vm_address_t)&_mh_execute_header;
+ 	source_corecrypto14_status = corecrypto_kext_start(&info, NULL);
++#endif
+ 	if (source_corecrypto14_status != KERN_SUCCESS) {
+ 		panic("source corecrypto initialization failed: %d", source_corecrypto14_status);
+ 	}

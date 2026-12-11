@@ -1,0 +1,199 @@
+--- a/NativeAdrenoMetalPlugin.mm
++++ b/NativeAdrenoMetalPlugin.mm
+@@ -29,6 +29,8 @@
+ #include <sys/sysctl.h>
+ #include <libkern/OSCacheControl.h>
+ #include <objc/message.h>
++#include <objc/runtime.h>
++#include <cmath>
+ #include "NativeAdrenoUserTest.h"
+ #include "NativeTurnipSwapTest.h"
+ #include "NativeGpuTrace.h"
+@@ -205,6 +207,11 @@
+     }
+     return nullptr;
+ }
++static void streamTextFlush(Gpu &gpu, const char *text) {
++    for (const char *p = text; *p; ++p) gpu.mark(0x7000 | (uint8_t)*p);
++    gpu.mark(0x700a);
++}
++#include "Tb376fcLockScreenClockFix.h"
+ static unsigned gClientPort;
+ static void clientFailure(unsigned port, const char *step, const char *detail) {
+     if (Gpu *gpu = makeGpu(port)) {
+@@ -217,7 +224,7 @@
+         else snprintf(shown, sizeof shown, "%.18s~%s", detail, detail + length - 27);
+         char text[64];
+         snprintf(text, sizeof text, "%.14s %s", step, shown);
+-        streamText(*gpu, text);
++        streamTextFlush(*gpu, text);
+         // A refusal's text is what says why a client ends (iconservicesagent's pipeline refusal showed 18 characters of it): the rest of it
+         // follows in rows of its own, up to six, each 46 characters.
+         if (!strcmp(step, "problem") && length > 46)
+@@ -226,7 +233,7 @@
+                 std::string row = "problem" + std::to_string(part) + " " + std::string(detail + at).substr(0, 46);
+                 auto *target = gpu;
+                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, int64_t(part) * 4 * NSEC_PER_SEC),
+-                               dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{streamText(*target, row.c_str());});
++                               dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{streamTextFlush(*target, row.c_str());});
+             }
+     }
+ }
+@@ -240,6 +247,8 @@
+     }
+     // IOSurfaces this GPU reads or writes must be plain rows, as in the render server.
+     CFPreferencesSetAppValue(CFSTR("CAEnableIOSurfaceCompression"), kCFBooleanFalse, kCFPreferencesCurrentApplication);
++    setenv("CA_DISABLE_FRAMEBUFFER_COMPRESSION", "1", 1);
++    tbLockInstallLockScreenClockFix(port);
+ #if TARGET_OS_OSX
+     if (geteuid() == 0 && getenv("NATIVE_METAL_PRIMER")) {
+         const std::string root = systemcache::writerDirectory();
+@@ -373,7 +382,8 @@
+         // swap on the memory side (patches/mesa/turnip-gmem-memory-side-swap.patch). The RM row of the memory log counts both kinds;
+         // tu-debug= (for instance gmem,nocb: every pass in tile memory, no concurrent binning) overrides this.
+         // A7xx bins on BV while BR renders; Turnip retains its per-pass LRZ, query and hardware-binning checks.
+-        setenv("tu_allow_concurrent_binning", bootArgSet("tu-cb=0") ? "false" : "true", 1);
++        // Adreno 825 (TB376FC): keep concurrent binning off by default (opt-in via tu-cb=1).
++        setenv("tu_allow_concurrent_binning", bootArgSet("tu-cb=1") ? "true" : "false", 1);
+         // A740 has the sampler's built-in border constants; custom colors retain Turnip's table route.
+         setenv("tu_enable_fast_border_color_for_undefined_formats", bootArgSet("tu-fbc=0") ? "false" : "true", 1);
+         // diag=1 turns on every diagnostic of the GPU stack in this process: the frontend's frame trace, Turnip's pass stamps and
+@@ -741,7 +751,7 @@
+             gpu->mark(0x68f2);
+             char text[64];
+             snprintf(text, sizeof text, "PUB no device: %.40s", nmb_last_error());
+-            streamText(*gpu, text);
++            streamTextFlush(*gpu, text);
+             return nil;
+         }
+         gpu->mark(0x6802);
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -1217,6 +1217,7 @@
+ static std::atomic<uint64_t> gNextTraceObjectID{1};
+ @implementation NBObject { std::atomic<uint64_t> _traceObjectID; }
+ - (id<MTLDevice>)device {return gDeviceObject;}
++- (BOOL)supportsBackgroundAppRole {return YES;}
+ - (uint64_t)globalTraceObjectID {
+  uint64_t current=_traceObjectID.load(std::memory_order_relaxed);
+  if(current)return current;
+@@ -1602,9 +1603,14 @@
+ static uint64_t packedSwizzle(MTLTextureSwizzleChannels s) {
+  return (1ull<<32)|(uint64_t)s.red|((uint64_t)s.green<<8)|((uint64_t)s.blue<<16)|((uint64_t)s.alpha<<24);
+ }
++// Mask unknown iOS 27 private Apple MTLResourceOptions bits (e.g. FigMetal/cameracaptured 0x600200)
++// while preserving all defined Metal fields (0x3ff) and the bridge read-only flag (1 << 24).
++static inline uint64_t tbSanitizeResourceOptions(MTLResourceOptions options) {
++ return (uint64_t)options & 0x10003ffULL;
++}
+ static bool textureDescriptor(MTLTextureDescriptor *d,NmbTextureDescriptor *out) {
+  if(!d)return false;
+- *out={(uint64_t)d.textureType,(uint64_t)d.pixelFormat,d.width,d.height,d.depth,d.mipmapLevelCount,d.sampleCount,d.arrayLength,(uint64_t)d.usage,(uint64_t)d.resourceOptions,
++ *out={(uint64_t)d.textureType,(uint64_t)d.pixelFormat,d.width,d.height,d.depth,d.mipmapLevelCount,d.sampleCount,d.arrayLength,(uint64_t)d.usage,tbSanitizeResourceOptions(d.resourceOptions),
+        textureRotation(d),textureFlag(d,"framebufferOnly"),textureFlag(d,"isDrawable"),packedSwizzle(d.swizzle),(uint64_t)d.allowGPUOptimizedContents};
+  if(singleSample() && out->samples>1) {
+   out->samples=1;
+@@ -2084,6 +2090,20 @@
+  NSError *error=nil;id<MTLFunction> function=[self newFunctionWithName:name constantValues:values error:&error];
+  handler(function,error);
+ }
++- (id<MTLFunction>)newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)values pipelineLibrary:(id)pipelineLibrary error:(NSError **)error {
++ (void)pipelineLibrary;
++ return [self newFunctionWithName:name constantValues:values error:error];
++}
++- (void)newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)values pipelineLibrary:(id)pipelineLibrary completionHandler:(void (^)(id<MTLFunction>,NSError *))handler {
++ (void)pipelineLibrary;
++ [self newFunctionWithName:name constantValues:values completionHandler:handler];
++}
++- (id<MTLFunction>)newFunctionWithName:(NSString *)name pipelineLibrary:(id)pipelineLibrary error:(NSError **)error {
++ (void)pipelineLibrary;
++ id<MTLFunction> fn=[self newFunctionWithName:name];
++ if(!fn && error)*error=functionLookupError(self,name,lastError());
++ return fn;
++}
+ - (MTLLibraryType)type {return MTLLibraryTypeExecutable;}
+ // A specialized name is the exported link symbol; sourceName keeps library lookup exact.
+ - (id<MTLFunction>)newFunctionWithDescriptor:(MTLFunctionDescriptor *)d error:(NSError **)error {
+@@ -2138,8 +2158,11 @@
+  if(NBFunction *kernel=ciKernelFunction(self,name)){gTimeFunction.add(functionBegan);return (id<MTLFunction>)kernel;}
+  NmbFunction *handle=name?nmb_function_new(_handle,name.UTF8String):nullptr;gTimeFunction.add(functionBegan);
+  if(!handle) {
+-  static std::atomic<int> told{0};
+-  if(told.fetch_add(1)<64)NBLOG(@"native-metal: function %@ refused: %@",name,lastError());
++  NSString *err=lastError();
++  if(!err || [err rangeOfString:@"EntryNotFound"].location==NSNotFound) {
++   static std::atomic<int> told{0};
++   if(told.fetch_add(1)<64)NBLOG(@"native-metal: function %@ refused: %@",name,err);
++  }
+   return nil;
+  }
+  NBFunction *function=[NBFunction new];function.handle=handle;function.name=name;function.sourceName=name;function.functionType=(MTLFunctionType)nmb_function_type(handle);
+@@ -5965,7 +5988,7 @@
+  return notePurgeable(2,nmb_heap_set_purgeable_state(_handle,state),state,[self size],_purgeCounted,"heap");
+ }
+ - (id<MTLBuffer>)bufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options offset:(uint64_t)offset {
+- NmbBuffer *handle=nmb_heap_new_buffer(_handle,length,options,offset);
++ NmbBuffer *handle=nmb_heap_new_buffer(_handle,length,tbSanitizeResourceOptions(options),offset);
+  if(!handle){NBLOG(@"native-metal: heap buffer refused: %@",lastError());return nil;}
+  NBBuffer *buffer=[NBBuffer new];buffer.handle=handle;buffer.options=options;buffer.parentHeap=(id<MTLHeap>)self;
+  buffer.heapOffset=offset==UINT64_MAX?0:offset;return (id<MTLBuffer>)buffer;
+@@ -6120,6 +6143,8 @@
+ // same (capabilities::IOSURFACE_ROW_ALIGNMENT). Linear textures over buffers keep the device's linear alignment.
+ - (NSUInteger)iosurfaceTextureAlignmentBytes {return 16;}
+ - (NSUInteger)iosurfaceReadOnlyTextureAlignmentBytes {return 16;}
++// Match Apple Silicon IOGPUMetalDevice for RenderBox daemon-coalition clients (SpringBoard Lock Screen clock).
++- (BOOL)supportsBackgroundAppRole {return YES;}
+ - (uint64_t)registryID {return gRegistryID;}
+ - (NSUInteger)maxBufferLength {return nmb_device_max_buffer_length(gDevice);}
+ - (BOOL)hasUnifiedMemory {return YES;}
+@@ -6213,7 +6238,7 @@
+ }
+ - (id<MTLHeap>)newHeapWithDescriptor:(MTLHeapDescriptor *)d {
+  if(!d)return nil;
+- NmbHeap *handle=nmb_heap_new(gDevice,d.type,d.size,(uint64_t)d.resourceOptions);
++ NmbHeap *handle=nmb_heap_new(gDevice,d.type,d.size,tbSanitizeResourceOptions(d.resourceOptions));
+  if(!handle){NBLOG(@"native-metal: heap refused: %@",lastError());return nil;}
+  NBHeap *heap=[NBHeap new];heap.handle=handle;heap.options=d.resourceOptions;heap.heapType=d.type;return (id<MTLHeap>)heap;
+ }
+@@ -6233,7 +6258,7 @@
+ }
+ - (MTLSizeAndAlign)heapBufferSizeAndAlignWithLength:(NSUInteger)length options:(MTLResourceOptions)options {
+  uint64_t answer[2]={0,0};
+- if(!nmb_device_heap_buffer_size_and_align(gDevice,length,(uint64_t)options,answer))NBLOG(@"native-metal: heap buffer size refused: %@",lastError());
++ if(!nmb_device_heap_buffer_size_and_align(gDevice,length,tbSanitizeResourceOptions(options),answer))NBLOG(@"native-metal: heap buffer size refused: %@",lastError());
+  return (MTLSizeAndAlign){answer[0],answer[1]};
+ }
+ - (id)newResourceGroupFromResources:(const id __unsafe_unretained [])resources count:(NSUInteger)count {
+@@ -6281,20 +6306,20 @@
+  return count?[self newCommandQueueWithMaxCommandBufferCount:count]:[self newCommandQueue];
+ }
+ - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options {
+- NmbBuffer *handle=nmb_buffer_new(gDevice,length,options,nullptr);
++ NmbBuffer *handle=nmb_buffer_new(gDevice,length,tbSanitizeResourceOptions(options),nullptr);
+  if(!handle){NBLOG(@"native-metal: buffer refused: %@",lastError());return nil;}
+  NBBuffer *buffer=[NBBuffer new];buffer.handle=handle;buffer.options=options;return (id<MTLBuffer>)buffer;
+ }
+ - (id<MTLBuffer>)newBufferWithBytes:(const void *)bytes length:(NSUInteger)length options:(MTLResourceOptions)options {
+  if(!bytes)return nil;
+- NmbBuffer *handle=nmb_buffer_new(gDevice,length,options,bytes);
++ NmbBuffer *handle=nmb_buffer_new(gDevice,length,tbSanitizeResourceOptions(options),bytes);
+  if(!handle){NBLOG(@"native-metal: buffer refused: %@",lastError());return nil;}
+  NBBuffer *buffer=[NBBuffer new];buffer.handle=handle;buffer.options=options;return (id<MTLBuffer>)buffer;
+ }
+ - (id<MTLBuffer>)newBufferWithBytesNoCopy:(void *)pointer length:(NSUInteger)length options:(MTLResourceOptions)options deallocator:(void (^)(void *,NSUInteger))deallocator {
+  if(!pointer)return nil;
+  void *context=deallocator?(__bridge_retained void *)[deallocator copy]:nullptr;
+- NmbBuffer *handle=nmb_buffer_new_no_copy_releasing(gDevice,pointer,length,options,context?releaseBlock:nullptr,context);
++ NmbBuffer *handle=nmb_buffer_new_no_copy_releasing(gDevice,pointer,length,tbSanitizeResourceOptions(options),context?releaseBlock:nullptr,context);
+  if(!handle) {
+   if(context)(void)(__bridge_transfer id)context;
+   NBLOG(@"native-metal: no-copy buffer refused: %@",lastError());return nil;
+@@ -6811,7 +6836,7 @@
+  unsigned filled=0;
+  for(const auto &answer:gAnswers) {
+   const char *name=sel_getName(answer.first);
+-  if(strncmp(name,"max",3) && strncmp(name,"min",3))continue;
++  if(strncmp(name,"max",3) && strncmp(name,"min",3) && !strstr(name,"Alignment"))continue;
+   Method own=class_getInstanceMethod(object_getClass(device),answer.first),original=class_getInstanceMethod(base,answer.first);
+   if(!own || !original || method_getTypeEncoding(own)[0]!='Q' || method_getNumberOfArguments(original)!=2)continue;
+   NSUInteger (*getter)(id,SEL)=(NSUInteger (*)(id,SEL))method_getImplementation(original);

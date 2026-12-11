@@ -1,0 +1,1576 @@
+diff --git a/package/UniXNUPkg/Include/Library/ZBootLz1.h b/package/UniXNUPkg/Include/Library/ZBootLz1.h
+new file mode 100644
+index 0000000..1e6d020
+--- /dev/null
++++ b/package/UniXNUPkg/Include/Library/ZBootLz1.h
+@@ -0,0 +1,767 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#ifndef ZBOOT_LZ1_H_
++#define ZBOOT_LZ1_H_
++
++#include "LzmaDec.c"
++#undef SpecPos
++#undef IsRep0Long
++#undef RepLenCoder
++#undef LenCoder
++#undef IsMatch
++#undef Align
++#undef IsRep
++#undef IsRepG0
++#undef IsRepG1
++#undef IsRepG2
++#undef PosSlot
++#undef Literal
++
++#define ZBOOT_PROGRESS_STRIDE  (16UL * 1024UL * 1024UL)
++#define ZBOOT_SCRATCH_BYTES    65536U
++#define ZBOOT_MAX_CHUNK_BYTES  (2UL * 1024UL * 1024UL)
++
++typedef INT32 (*ZBOOT_STREAM_READ)(VOID *Context, UINT8 *Buffer, UINTN *Bytes);
++typedef VOID  (*ZBOOT_STREAM_PROGRESS)(VOID *Context, UINTN DecodedBytes);
++typedef EFI_STATUS (*ZBOOT_RAW_READER)(
++  VOID          *Context,
++  CONST CHAR16  *Path,
++  UINTN         Limit,
++  VOID          **Data,
++  UINTN         *Size
++  );
++
++typedef struct {
++  ISzAlloc  Api;
++  UINT8     *Base;
++  UINTN     Left;
++} ZBOOT_SCRATCH_ALLOC;
++
++STATIC
++VOID *
++ZBootSzAlloc (
++  ISzAllocPtr  Ptr,
++  size_t       Bytes
++  )
++{
++  ZBOOT_SCRATCH_ALLOC  *Scratch;
++  VOID                 *Out;
++
++  Scratch = (ZBOOT_SCRATCH_ALLOC *)Ptr;
++  if (Bytes > Scratch->Left) {
++    return NULL;
++  }
++  Out            = Scratch->Base;
++  Scratch->Base += Bytes;
++  Scratch->Left -= Bytes;
++  return Out;
++}
++
++STATIC
++VOID
++ZBootSzFree (
++  ISzAllocPtr  Ptr,
++  VOID         *Address
++  )
++{
++  (VOID)Ptr;
++  (VOID)Address;
++}
++
++STATIC
++UINT64
++ZBootReadLe (
++  CONST UINT8  *Bytes,
++  UINTN        Count
++  )
++{
++  UINT64  Value;
++  UINTN   Index;
++
++  Value = 0;
++  for (Index = 0; Index < Count; Index++) {
++    Value |= (UINT64)Bytes[Index] << (8U * Index);
++  }
++  return Value;
++}
++
++STATIC
++UINT32
++ZBootRotr32 (
++  UINT32  Value,
++  UINT32  Shift
++  )
++{
++  return (Value >> Shift) | (Value << (32U - Shift));
++}
++
++STATIC
++VOID
++ZBootSha256Block (
++  UINT32       State[8],
++  CONST UINT8  Block[64]
++  )
++{
++  STATIC CONST UINT32  K[64] = {
++    0x428a2f98U, 0x71374491U, 0xb5c0fbcfU, 0xe9b5dba5U, 0x3956c25bU, 0x59f111f1U, 0x923f82a4U, 0xab1c5ed5U,
++    0xd807aa98U, 0x12835b01U, 0x243185beU, 0x550c7dc3U, 0x72be5d74U, 0x80deb1feU, 0x9bdc06a7U, 0xc19bf174U,
++    0xe49b69c1U, 0xefbe4786U, 0x0fc19dc6U, 0x240ca1ccU, 0x2de92c6fU, 0x4a7484aaU, 0x5cb0a9dcU, 0x76f988daU,
++    0x983e5152U, 0xa831c66dU, 0xb00327c8U, 0xbf597fc7U, 0xc6e00bf3U, 0xd5a79147U, 0x06ca6351U, 0x14292967U,
++    0x27b70a85U, 0x2e1b2138U, 0x4d2c6dfcU, 0x53380d13U, 0x650a7354U, 0x766a0abbU, 0x81c2c92eU, 0x92722c85U,
++    0xa2bfe8a1U, 0xa81a664bU, 0xc24b8b70U, 0xc76c51a3U, 0xd192e819U, 0xd6990624U, 0xf40e3585U, 0x106aa070U,
++    0x19a4c116U, 0x1e376c08U, 0x2748774cU, 0x34b0bcb5U, 0x391c0cb3U, 0x4ed8aa4aU, 0x5b9cca4fU, 0x682e6ff3U,
++    0x748f82eeU, 0x78a5636fU, 0x84c87814U, 0x8cc70208U, 0x90befffaU, 0xa4506cebU, 0xbef9a3f7U, 0xc67178f2U
++  };
++  UINT32               W[64];
++  UINT32               A;
++  UINT32               B;
++  UINT32               C;
++  UINT32               D;
++  UINT32               E;
++  UINT32               F;
++  UINT32               G;
++  UINT32               H;
++  UINT32               T1;
++  UINT32               T2;
++  UINTN                Idx;
++
++  for (Idx = 0; Idx < 16U; Idx++) {
++    W[Idx] = ((UINT32)Block[Idx * 4U] << 24)
++           | ((UINT32)Block[Idx * 4U + 1U] << 16)
++           | ((UINT32)Block[Idx * 4U + 2U] << 8)
++           | ((UINT32)Block[Idx * 4U + 3U]);
++  }
++  for (Idx = 16U; Idx < 64U; Idx++) {
++    W[Idx] = W[Idx - 16U]
++           + (ZBootRotr32 (W[Idx - 15U], 7U) ^ ZBootRotr32 (W[Idx - 15U], 18U) ^ (W[Idx - 15U] >> 3U))
++           + W[Idx - 7U]
++           + (ZBootRotr32 (W[Idx - 2U], 17U) ^ ZBootRotr32 (W[Idx - 2U], 19U) ^ (W[Idx - 2U] >> 10U));
++  }
++
++  A = State[0];
++  B = State[1];
++  C = State[2];
++  D = State[3];
++  E = State[4];
++  F = State[5];
++  G = State[6];
++  H = State[7];
++
++  for (Idx = 0; Idx < 64U; Idx++) {
++    T1 = H
++       + (ZBootRotr32 (E, 6U) ^ ZBootRotr32 (E, 11U) ^ ZBootRotr32 (E, 25U))
++       + ((E & F) ^ (~E & G))
++       + K[Idx]
++       + W[Idx];
++    T2 = (ZBootRotr32 (A, 2U) ^ ZBootRotr32 (A, 13U) ^ ZBootRotr32 (A, 22U))
++       + ((A & B) ^ (A & C) ^ (B & C));
++    H  = G;
++    G  = F;
++    F  = E;
++    E  = D + T1;
++    D  = C;
++    C  = B;
++    B  = A;
++    A  = T1 + T2;
++  }
++
++  State[0] += A;
++  State[1] += B;
++  State[2] += C;
++  State[3] += D;
++  State[4] += E;
++  State[5] += F;
++  State[6] += G;
++  State[7] += H;
++}
++
++STATIC
++VOID
++ZBootSha256 (
++  CONST UINT8  *Data,
++  UINTN        Size,
++  UINT8        Out[32]
++  )
++{
++  UINT32  State[8] = {
++    0x6a09e667U, 0xbb67ae85U, 0x3c6ef372U, 0xa54ff53aU,
++    0x510e527fU, 0x9b05688cU, 0x1f83d9abU, 0x5be0cd19U
++  };
++  UINT8   Tail[128];
++  UINTN   Offset;
++  UINTN   Rem;
++  UINTN   PadBytes;
++  UINT64  BitLen;
++  UINTN   Idx;
++
++  Offset = 0;
++  while (Size - Offset >= 64U) {
++    ZBootSha256Block (State, Data + Offset);
++    Offset += 64U;
++  }
++
++  Rem = Size - Offset;
++  ZeroMem (Tail, sizeof (Tail));
++  if (Rem != 0) {
++    CopyMem (Tail, Data + Offset, Rem);
++  }
++  Tail[Rem] = 0x80U;
++  PadBytes  = (Rem < 56U) ? 64U : 128U;
++  BitLen    = (UINT64)Size * 8ULL;
++  for (Idx = 0; Idx < 8U; Idx++) {
++    Tail[PadBytes - 1U - Idx] = (UINT8)(BitLen >> (8U * Idx));
++  }
++  ZBootSha256Block (State, Tail);
++  if (PadBytes == 128U) {
++    ZBootSha256Block (State, Tail + 64U);
++  }
++
++  for (Idx = 0; Idx < 32U; Idx++) {
++    Out[Idx] = (UINT8)(State[Idx / 4U] >> (24U - 8U * (Idx % 4U)));
++  }
++}
++
++/* Returns 0 if valid, 1 if malformed/size-mismatched, 2 if Raw > Cap. */
++STATIC
++INT32
++ZBootHeaderCheck (
++  CONST UINT8  Header[64],
++  UINT64       FileSize,
++  UINTN        Cap,
++  UINTN        *RawOut,
++  UINTN        *PackedOut
++  )
++{
++  STATIC CONST UINT8  Magic[8] = { 'Z', 'B', 'O', 'O', 'T', 'L', 'Z', '1' };
++  UINTN               Idx;
++  UINT64              Raw;
++  UINT64              Packed;
++
++  if ((Header == NULL) || (RawOut == NULL) || (PackedOut == NULL)) {
++    return 1;
++  }
++  for (Idx = 0; Idx < 8U; Idx++) {
++    if (Header[Idx] != Magic[Idx]) {
++      return 1;
++    }
++  }
++  Raw    = ZBootReadLe (Header + 16U, 8U);
++  Packed = ZBootReadLe (Header + 24U, 8U);
++  if ((ZBootReadLe (Header + 8U, 4U) != 1ULL) ||
++      (ZBootReadLe (Header + 12U, 4U) != 64ULL) ||
++      (Raw == 0ULL) ||
++      (Raw > (UINT64)MAX_UINTN) ||
++      (Packed < 18ULL) ||
++      (Packed > (UINT64)MAX_UINTN) ||
++      (Packed > MAX_UINT64 - 64ULL) ||
++      (FileSize != Packed + 64ULL))
++  {
++    return 1;
++  }
++  if (Raw > (UINT64)Cap) {
++    return 2;
++  }
++  *RawOut    = (UINTN)Raw;
++  *PackedOut = (UINTN)Packed;
++  return 0;
++}
++
++STATIC
++BOOLEAN
++ZBootWindowOverlap (
++  UINT64  Base,
++  UINT64  Length,
++  UINT64  ExcludeLo,
++  UINT64  ExcludeHi
++  )
++{
++  UINT64  Lo;
++  UINT64  Hi;
++
++  if (ExcludeLo >= ExcludeHi) {
++    return FALSE;
++  }
++  if ((Length == 0ULL) || (Base > MAX_UINT64 - Length) || (Base + Length > MAX_UINT64 - 0xFFFULL)) {
++    return TRUE;
++  }
++  Lo = Base & ~(UINT64)0xFFFULL;
++  Hi = (Base + Length + 0xFFFULL) & ~(UINT64)0xFFFULL;
++  return (BOOLEAN)((Lo < ExcludeHi) && (Hi > ExcludeLo));
++}
++
++STATIC
++UINT64
++ZBootElapsedMs (
++  UINT64  StartTicks,
++  UINT64  EndTicks,
++  UINT64  RawFreq
++  )
++{
++  UINT64  Freq;
++  UINT64  Delta;
++
++  Freq = RawFreq & 0xFFFFFFFFULL;
++  if ((Freq == 0ULL) || (EndTicks < StartTicks)) {
++    return 0ULL;
++  }
++  Delta = EndTicks - StartTicks;
++  return (Delta / Freq) * 1000ULL + ((Delta % Freq) * 1000ULL) / Freq;
++}
++
++STATIC
++UINT64
++ZBootReadCntvct (
++  VOID
++  )
++{
++#if defined (__aarch64__)
++  UINT64  Val;
++  __asm__ volatile ("mrs %0, cntvct_el0" : "=r" (Val));
++  return Val;
++#else
++  return 0ULL;
++#endif
++}
++
++STATIC
++UINT64
++ZBootReadCntfrq (
++  VOID
++  )
++{
++#if defined (__aarch64__)
++  UINT64  Val;
++  __asm__ volatile ("mrs %0, cntfrq_el0" : "=r" (Val));
++  return Val;
++#else
++  return 0ULL;
++#endif
++}
++
++STATIC
++INT32
++ZBootStreamDecode (
++  ZBOOT_STREAM_READ      ReadCb,
++  VOID                   *Context,
++  CONST UINT8            Header[64],
++  UINT64                 FileSize,
++  UINTN                  Cap,
++  UINT8                  *Output,
++  UINT8                  *Chunk,
++  UINTN                  ChunkSize,
++  VOID                   *Scratch,
++  UINTN                  ScratchSize,
++  ZBOOT_STREAM_PROGRESS  ProgressCb
++  )
++{
++  UINTN                Raw;
++  UINTN                Packed;
++  UINT8                Alone[13];
++  UINTN                Have;
++  UINT64               DictSize;
++  ZBOOT_SCRATCH_ALLOC  AllocCtx;
++  CLzmaDec             Dec;
++  UINTN                Remaining;
++  UINTN                UsedTotal;
++  UINTN                Mark;
++  ELzmaStatus          LzStatus;
++
++  if ((ReadCb == NULL) || (Output == NULL) || (Chunk == NULL) || (ChunkSize == 0U) ||
++      (Scratch == NULL) || (ZBootHeaderCheck (Header, FileSize, Cap, &Raw, &Packed) != 0))
++  {
++    return 1;
++  }
++
++  Have = 0U;
++  while (Have < 13U) {
++    UINTN  Step = 13U - Have;
++    if ((ReadCb (Context, Alone + Have, &Step) != 0) || (Step == 0U) || (Step > 13U - Have)) {
++      return 2;
++    }
++    Have += Step;
++  }
++
++  DictSize = ZBootReadLe (Alone + 1U, 4U);
++  if ((Alone[0] != 0x5dU) ||
++      (ZBootReadLe (Alone + 5U, 8U) != (UINT64)Raw) ||
++      (DictSize < 4096ULL) ||
++      (DictSize > 64ULL * 1024ULL * 1024ULL))
++  {
++    return 3;
++  }
++
++  AllocCtx.Api.Alloc = ZBootSzAlloc;
++  AllocCtx.Api.Free  = ZBootSzFree;
++  AllocCtx.Base      = (UINT8 *)Scratch;
++  AllocCtx.Left      = ScratchSize;
++
++  LzmaDec_Construct (&Dec);
++  if (LzmaDec_AllocateProbs (&Dec, Alone, 5U, &AllocCtx.Api) != SZ_OK) {
++    return 4;
++  }
++  Dec.dic        = Output;
++  Dec.dicBufSize = Raw;
++  LzmaDec_Init (&Dec);
++
++  Remaining = Packed - 13U;
++  UsedTotal = 0U;
++  Mark      = ZBOOT_PROGRESS_STRIDE;
++  LzStatus  = LZMA_STATUS_NOT_SPECIFIED;
++
++  while (Remaining != 0U) {
++    UINTN  Got = (Remaining < ChunkSize) ? Remaining : ChunkSize;
++    UINTN  Offset;
++
++    if ((ReadCb (Context, Chunk, &Got) != 0) || (Got == 0U) || (Got > Remaining) || (Got > ChunkSize)) {
++      return 5;
++    }
++    Remaining -= Got;
++    Offset     = 0U;
++
++    while (Offset < Got) {
++      SizeT  Used   = Got - Offset;
++      UINTN  Before = Dec.dicPos;
++      SRes   Rc     = LzmaDec_DecodeToDic (&Dec, Raw, Chunk + Offset, &Used, LZMA_FINISH_END, &LzStatus);
++
++      Offset    += Used;
++      UsedTotal += Used;
++      while (Dec.dicPos >= Mark) {
++        if (ProgressCb != NULL) {
++          ProgressCb (Context, Mark);
++        }
++        Mark += ZBOOT_PROGRESS_STRIDE;
++      }
++      if (Rc != SZ_OK) {
++        return 6;
++      }
++      if (LzStatus == LZMA_STATUS_FINISHED_WITH_MARK) {
++        UINT8   Digest[32];
++        UINT32  Diff = 0U;
++        UINTN   Idx;
++
++        if ((Offset != Got) || (Remaining != 0U) || (Dec.dicPos != Raw) || (UsedTotal != Packed - 13U)) {
++          return 7;
++        }
++        ZBootSha256 (Output, Raw, Digest);
++        for (Idx = 0U; Idx < 32U; Idx++) {
++          Diff |= (UINT32)(Digest[Idx] ^ Header[32U + Idx]);
++        }
++        return (Diff != 0U) ? 8 : 0;
++      }
++      if ((Used == 0U) && (Dec.dicPos == Before)) {
++        return 9;
++      }
++    }
++  }
++
++  return 10;
++}
++
++typedef struct {
++  EFI_FILE_PROTOCOL  *File;
++  CONST CHAR16       *BaseName;
++} ZBOOT_SFS_STREAM_CTX;
++
++STATIC
++INT32
++ZBootSfsReadCb (
++  VOID   *Context,
++  UINT8  *Buffer,
++  UINTN  *Bytes
++  )
++{
++  ZBOOT_SFS_STREAM_CTX  *Ctx;
++  EFI_STATUS            Status;
++
++  Ctx    = (ZBOOT_SFS_STREAM_CTX *)Context;
++  Status = Ctx->File->Read (Ctx->File, Bytes, Buffer);
++  return EFI_ERROR (Status) ? 1 : 0;
++}
++
++STATIC
++VOID
++ZBootSfsProgressCb (
++  VOID   *Context,
++  UINTN  DecodedBytes
++  )
++{
++  ZBOOT_SFS_STREAM_CTX  *Ctx;
++
++  Ctx = (ZBOOT_SFS_STREAM_CTX *)Context;
++  Print (L"ZBOOT: %s %lu MiB...\n", Ctx->BaseName, (UINT64)(DecodedBytes >> 20));
++}
++
++STATIC
++CONST CHAR16 *
++ZBootPathBaseName (
++  CONST CHAR16  *Path
++  )
++{
++  CONST CHAR16  *Base;
++  CONST CHAR16  *Cur;
++
++  Base = Path;
++  for (Cur = Path; *Cur != L'\0'; Cur++) {
++    if ((*Cur == L'\\') || (*Cur == L'/')) {
++      if (*(Cur + 1) != L'\0') {
++        Base = Cur + 1;
++      }
++    }
++  }
++  return Base;
++}
++
++STATIC
++EFI_STATUS
++ZBootLookupAndRead (
++  EFI_FILE_PROTOCOL  *Root,
++  CONST CHAR16       *Path,
++  UINTN              Limit,
++  ZBOOT_RAW_READER   RawReader,
++  VOID               *RawContext,
++  UINT64             ExcludeLo,
++  UINT64             ExcludeHi,
++  VOID               **Data,
++  UINTN              *Size
++  )
++{
++  EFI_STATUS            RawStatus;
++  EFI_STATUS            ZStatus;
++  EFI_STATUS            Status;
++  EFI_FILE_PROTOCOL     *RawFile;
++  EFI_FILE_PROTOCOL     *ZFile;
++  EFI_FILE_INFO         *Info;
++  UINTN                 InfoSize;
++  UINTN                 PathLen;
++  CHAR16                *ZPath;
++  CONST CHAR16          *BaseName;
++  UINT64                FileSize;
++  UINT8                 Header[64];
++  UINTN                 HeaderRead;
++  UINTN                 RawSize;
++  UINTN                 PackedSize;
++  INT32                 HdrRc;
++  INT32                 StreamRc;
++  UINT8                 *Out;
++  UINT8                 *Chunk;
++  VOID                  *Scratch;
++  UINTN                 ChunkSize;
++  UINT64                OutBase;
++  UINT64                StartTicks;
++  UINT64                EndTicks;
++  UINT64                Ms;
++  ZBOOT_SFS_STREAM_CTX  StreamCtx;
++  CHAR8                 Hex[9];
++  STATIC CONST CHAR8    HexDigits[17] = "0123456789abcdef";
++  UINTN                 Idx;
++
++  if ((Data == NULL) || (Size == NULL)) {
++    return EFI_INVALID_PARAMETER;
++  }
++  *Data = NULL;
++  *Size = 0U;
++  if ((Root == NULL) || (Path == NULL) || (RawReader == NULL)) {
++    return EFI_INVALID_PARAMETER;
++  }
++
++  PathLen = StrLen (Path);
++  if (PathLen > (MAX_UINTN / sizeof (CHAR16)) - 3U) {
++    return EFI_BAD_BUFFER_SIZE;
++  }
++  ZPath = AllocatePool ((PathLen + 3U) * sizeof (CHAR16));
++  if (ZPath == NULL) {
++    return EFI_OUT_OF_RESOURCES;
++  }
++  CopyMem (ZPath, Path, PathLen * sizeof (CHAR16));
++  ZPath[PathLen]      = L'.';
++  ZPath[PathLen + 1U] = L'z';
++  ZPath[PathLen + 2U] = L'\0';
++
++  RawFile   = NULL;
++  ZFile     = NULL;
++  RawStatus = Root->Open (Root, &RawFile, (CHAR16 *)Path, EFI_FILE_MODE_READ, 0);
++  if (EFI_ERROR (RawStatus) && (RawStatus != EFI_NOT_FOUND)) {
++    FreePool (ZPath);
++    return RawStatus;
++  }
++  ZStatus = Root->Open (Root, &ZFile, ZPath, EFI_FILE_MODE_READ, 0);
++  if (EFI_ERROR (ZStatus) && (ZStatus != EFI_NOT_FOUND)) {
++    if (RawFile != NULL) {
++      RawFile->Close (RawFile);
++    }
++    FreePool (ZPath);
++    return ZStatus;
++  }
++
++  if (!EFI_ERROR (RawStatus) && !EFI_ERROR (ZStatus)) {
++    RawFile->Close (RawFile);
++    ZFile->Close (ZFile);
++    Print (L"ZBOOT: ambiguous raw and .z for %s\n", Path);
++    FreePool (ZPath);
++    return EFI_COMPROMISED_DATA;
++  }
++
++  if (EFI_ERROR (RawStatus) && EFI_ERROR (ZStatus)) {
++    FreePool (ZPath);
++    return EFI_NOT_FOUND;
++  }
++
++  if (!EFI_ERROR (RawStatus)) {
++    RawFile->Close (RawFile);
++    FreePool (ZPath);
++    return RawReader (RawContext, Path, Limit, Data, Size);
++  }
++
++  /* Only <Path>.z exists: stream-decode into AllocatePool buffer. */
++  BaseName = ZBootPathBaseName (ZPath);
++  Info     = NULL;
++  Out      = NULL;
++  Chunk    = NULL;
++  Scratch  = NULL;
++
++  InfoSize = 0U;
++  Status   = ZFile->GetInfo (ZFile, &gEfiFileInfoGuid, &InfoSize, NULL);
++  if (Status != EFI_BUFFER_TOO_SMALL) {
++    Print (L"ZBOOT FAIL: %s GetInfo size (%r)\n", BaseName, Status);
++    Status = EFI_DEVICE_ERROR;
++    goto Done;
++  }
++  Info = AllocatePool (InfoSize);
++  if (Info == NULL) {
++    Print (L"ZBOOT FAIL: %s info alloc\n", BaseName);
++    Status = EFI_OUT_OF_RESOURCES;
++    goto Done;
++  }
++  Status = ZFile->GetInfo (ZFile, &gEfiFileInfoGuid, &InfoSize, Info);
++  if (EFI_ERROR (Status)) {
++    Print (L"ZBOOT FAIL: %s GetInfo (%r)\n", BaseName, Status);
++    goto Done;
++  }
++  if ((Info->Attribute & EFI_FILE_DIRECTORY) != 0U) {
++    Print (L"ZBOOT FAIL: %s is a directory\n", BaseName);
++    Status = EFI_COMPROMISED_DATA;
++    goto Done;
++  }
++  FileSize = Info->FileSize;
++  FreePool (Info);
++  Info = NULL;
++
++  if (FileSize < 82ULL) {
++    Print (L"ZBOOT FAIL: %s truncated container (%lu bytes)\n", BaseName, FileSize);
++    Status = EFI_COMPROMISED_DATA;
++    goto Done;
++  }
++
++  HeaderRead = sizeof (Header);
++  Status     = ZFile->Read (ZFile, &HeaderRead, Header);
++  if (EFI_ERROR (Status) || (HeaderRead != sizeof (Header))) {
++    Print (L"ZBOOT FAIL: %s header read (%r, %lu)\n", BaseName, Status, (UINT64)HeaderRead);
++    Status = EFI_ERROR (Status) ? Status : EFI_COMPROMISED_DATA;
++    goto Done;
++  }
++
++  HdrRc = ZBootHeaderCheck (Header, FileSize, Limit, &RawSize, &PackedSize);
++  if (HdrRc == 2) {
++    Print (L"ZBOOT FAIL: %s raw %lu exceeds cap %lu\n", BaseName, ZBootReadLe (Header + 16U, 8U), (UINT64)Limit);
++    Status = EFI_BAD_BUFFER_SIZE;
++    goto Done;
++  }
++  if (HdrRc != 0) {
++    Print (L"ZBOOT FAIL: %s invalid ZBOOTLZ1 header (file=%lu)\n", BaseName, FileSize);
++    Status = EFI_COMPROMISED_DATA;
++    goto Done;
++  }
++
++  Out = AllocatePool (RawSize);
++  if (Out == NULL) {
++    Print (L"ZBOOT FAIL: %s output alloc (%lu bytes)\n", BaseName, (UINT64)RawSize);
++    Status = EFI_OUT_OF_RESOURCES;
++    goto Done;
++  }
++  OutBase = (UINT64)(UINTN)Out;
++  if (ZBootWindowOverlap (OutBase, (UINT64)RawSize, ExcludeLo, ExcludeHi)) {
++    Print (
++      L"ZBOOT FAIL: %s staging [0x%lx..0x%lx) overlaps Darwin window [0x%lx..0x%lx)\n",
++      BaseName,
++      OutBase,
++      OutBase + (UINT64)RawSize,
++      ExcludeLo,
++      ExcludeHi
++      );
++    Status = EFI_OUT_OF_RESOURCES;
++    goto Done;
++  }
++  Print (L"ZBOOT: %s staging [0x%lx..0x%lx)\n", BaseName, OutBase, OutBase + (UINT64)RawSize);
++
++  ChunkSize = (PackedSize < ZBOOT_MAX_CHUNK_BYTES) ? ((PackedSize > 4096U) ? PackedSize : 4096U) : ZBOOT_MAX_CHUNK_BYTES;
++  Chunk     = AllocatePool (ChunkSize);
++  Scratch   = AllocatePool (ZBOOT_SCRATCH_BYTES);
++  if ((Chunk == NULL) || (Scratch == NULL)) {
++    Print (L"ZBOOT FAIL: %s work buffer alloc\n", BaseName);
++    Status = EFI_OUT_OF_RESOURCES;
++    goto Done;
++  }
++
++  StreamCtx.File     = ZFile;
++  StreamCtx.BaseName = BaseName;
++  StartTicks         = ZBootReadCntvct ();
++  StreamRc           = ZBootStreamDecode (
++                         ZBootSfsReadCb,
++                         &StreamCtx,
++                         Header,
++                         FileSize,
++                         Limit,
++                         Out,
++                         Chunk,
++                         ChunkSize,
++                         Scratch,
++                         ZBOOT_SCRATCH_BYTES,
++                         ZBootSfsProgressCb
++                         );
++  EndTicks = ZBootReadCntvct ();
++  Ms       = ZBootElapsedMs (StartTicks, EndTicks, ZBootReadCntfrq ());
++
++  if (StreamRc != 0) {
++    Print (L"ZBOOT FAIL: %s decode/digest error rc=%d\n", BaseName, StreamRc);
++    Status = EFI_COMPROMISED_DATA;
++    goto Done;
++  }
++
++  for (Idx = 0U; Idx < 4U; Idx++) {
++    Hex[Idx * 2U]      = HexDigits[Header[32U + Idx] >> 4];
++    Hex[Idx * 2U + 1U] = HexDigits[Header[32U + Idx] & 0x0FU];
++  }
++  Hex[8] = '\0';
++
++  Print (
++    L"ZBOOT: %s %lu -> %lu bytes %lums sha256=%a PASS\n",
++    BaseName,
++    (UINT64)PackedSize,
++    (UINT64)RawSize,
++    Ms,
++    Hex
++    );
++
++  *Data  = Out;
++  *Size  = RawSize;
++  Out    = NULL;
++  Status = EFI_SUCCESS;
++
++Done:
++  if (Scratch != NULL) {
++    FreePool (Scratch);
++  }
++  if (Chunk != NULL) {
++    FreePool (Chunk);
++  }
++  if (Out != NULL) {
++    FreePool (Out);
++  }
++  if (Info != NULL) {
++    FreePool (Info);
++  }
++  ZFile->Close (ZFile);
++  FreePool (ZPath);
++  return Status;
++}
++
++#endif /* ZBOOT_LZ1_H_ */
+diff --git a/package/UniXNUPkg/Library/UniXNULib/Boot.c b/package/UniXNUPkg/Library/UniXNULib/Boot.c
+index 4b1e737..77d60cb 100644
+--- a/package/UniXNUPkg/Library/UniXNULib/Boot.c
++++ b/package/UniXNUPkg/Library/UniXNULib/Boot.c
+@@ -144,7 +144,7 @@ UniXNUBootEntry (
+   }
+ 
+   if (Entry->Initrd != NULL) {
+-    Status = UniXNUReadFile (Entry->Volume, Entry->Initrd, &Initrd, &InitrdSize);
++    Status = UniXNUReadInitrd (Entry->Volume, Entry->Initrd, SIZE_256MB, &Initrd, &InitrdSize);
+     if (EFI_ERROR (Status)) {
+       UniXNULog ("boot: cannot read initrd %s: %r", Entry->Initrd, Status);
+       goto Done;
+diff --git a/package/UniXNUPkg/Library/UniXNULib/Internal.h b/package/UniXNUPkg/Library/UniXNULib/Internal.h
+index e3a1220..ee6022e 100644
+--- a/package/UniXNUPkg/Library/UniXNULib/Internal.h
++++ b/package/UniXNUPkg/Library/UniXNULib/Internal.h
+@@ -326,6 +326,15 @@ UniXNUReadFile (
+   OUT UINTN         *Size
+   );
+ 
++EFI_STATUS
++UniXNUReadInitrd (
++  IN  EFI_HANDLE    Volume,
++  IN  CONST CHAR16  *Path,
++  IN  UINTN         Limit,
++  OUT VOID          **Buffer,
++  OUT UINTN         *Size
++  );
++
+ BOOLEAN
+ UniXNUFileExists (
+   IN EFI_HANDLE    Volume,
+diff --git a/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf b/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf
+index 2128590..4846096 100644
+--- a/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf
++++ b/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf
+@@ -32,6 +32,7 @@
+ 
+ [Packages]
+   MdePkg/MdePkg.dec
++  MdeModulePkg/MdeModulePkg.dec
+   UniXNUPkg/UniXNUPkg.dec
+ 
+ [LibraryClasses]
+@@ -71,3 +72,10 @@
+ [Pcd]
+   gUniXNUPkgTokenSpaceGuid.PcdUniXNUDebugLevel
+   gUniXNUPkgTokenSpaceGuid.PcdUniXNUConfigPath
++  gUniXNUPkgTokenSpaceGuid.PcdUniXNUZBootExcludeLo
++  gUniXNUPkgTokenSpaceGuid.PcdUniXNUZBootExcludeHi
++
++[BuildOptions]
++  CLANGDWARF:*_*_AARCH64_CC_FLAGS = -I$(EDK_TOOLS_PATH)/../MdeModulePkg/Library/LzmaCustomDecompressLib -I$(EDK_TOOLS_PATH)/../MdeModulePkg/Library/LzmaCustomDecompressLib/Sdk/C -I$(WORKSPACE)/Mu_Basecore/MdeModulePkg/Library/LzmaCustomDecompressLib -I$(WORKSPACE)/Mu_Basecore/MdeModulePkg/Library/LzmaCustomDecompressLib/Sdk/C -mgeneral-regs-only -fno-vectorize -fno-slp-vectorize -Wno-sign-compare -Wno-unused-parameter -Wno-unused-function
++  CLANGPDB:*_*_AARCH64_CC_FLAGS   = -I$(EDK_TOOLS_PATH)/../MdeModulePkg/Library/LzmaCustomDecompressLib -I$(EDK_TOOLS_PATH)/../MdeModulePkg/Library/LzmaCustomDecompressLib/Sdk/C -I$(WORKSPACE)/Mu_Basecore/MdeModulePkg/Library/LzmaCustomDecompressLib -I$(WORKSPACE)/Mu_Basecore/MdeModulePkg/Library/LzmaCustomDecompressLib/Sdk/C -mgeneral-regs-only -fno-vectorize -fno-slp-vectorize -Wno-sign-compare -Wno-unused-parameter -Wno-unused-function
++  GCC:*_*_AARCH64_CC_FLAGS        = -I$(EDK_TOOLS_PATH)/../MdeModulePkg/Library/LzmaCustomDecompressLib -I$(EDK_TOOLS_PATH)/../MdeModulePkg/Library/LzmaCustomDecompressLib/Sdk/C -I$(WORKSPACE)/Mu_Basecore/MdeModulePkg/Library/LzmaCustomDecompressLib -I$(WORKSPACE)/Mu_Basecore/MdeModulePkg/Library/LzmaCustomDecompressLib/Sdk/C -mgeneral-regs-only -Wno-sign-compare -Wno-unused-parameter -Wno-unused-function
+diff --git a/package/UniXNUPkg/Library/UniXNULib/Volume.c b/package/UniXNUPkg/Library/UniXNULib/Volume.c
+index 15b602c..2b49fa1 100644
+--- a/package/UniXNUPkg/Library/UniXNULib/Volume.c
++++ b/package/UniXNUPkg/Library/UniXNULib/Volume.c
+@@ -11,6 +11,7 @@
+ 
+ #include <Guid/FileInfo.h>
+ #include <Protocol/FirmwareVolume2.h>
++#include <Library/ZBootLz1.h>
+ 
+ CHAR16 *
+ UniXNUAsciiToUnicode (
+@@ -252,6 +253,79 @@ UniXNUReadFile (
+   return EFI_SUCCESS;
+ }
+ 
++STATIC
++EFI_STATUS
++UniXNURawInitrdCb (
++  VOID          *Context,
++  CONST CHAR16  *Path,
++  UINTN         Limit,
++  VOID          **Data,
++  UINTN         *Size
++  )
++{
++  EFI_STATUS         Status;
++  EFI_FILE_PROTOCOL  *File;
++  EFI_FILE_INFO      *Info;
++  UINT64             FileSize;
++
++  Status = OpenPath ((EFI_HANDLE)Context, Path, &File);
++  if (EFI_ERROR (Status)) {
++    return Status;
++  }
++  Info = GetInfo (File);
++  File->Close (File);
++  if (Info == NULL) {
++    return EFI_DEVICE_ERROR;
++  }
++  if ((Info->Attribute & EFI_FILE_DIRECTORY) != 0) {
++    FreePool (Info);
++    return EFI_NOT_FOUND;
++  }
++  FileSize = Info->FileSize;
++  FreePool (Info);
++  if (FileSize > (UINT64)Limit) {
++    return EFI_BAD_BUFFER_SIZE;
++  }
++  return UniXNUReadFile ((EFI_HANDLE)Context, Path, Data, Size);
++}
++
++EFI_STATUS
++UniXNUReadInitrd (
++  IN  EFI_HANDLE    Volume,
++  IN  CONST CHAR16  *Path,
++  IN  UINTN         Limit,
++  OUT VOID          **Buffer,
++  OUT UINTN         *Size
++  )
++{
++  EFI_STATUS         Status;
++  EFI_FILE_PROTOCOL  *Root;
++
++  if ((Buffer == NULL) || (Size == NULL)) {
++    return EFI_INVALID_PARAMETER;
++  }
++  *Buffer = NULL;
++  *Size   = 0;
++
++  Status = OpenRoot (Volume, &Root);
++  if (EFI_ERROR (Status)) {
++    return Status;
++  }
++  Status = ZBootLookupAndRead (
++             Root,
++             Path,
++             Limit,
++             UniXNURawInitrdCb,
++             Volume,
++             FixedPcdGet64 (PcdUniXNUZBootExcludeLo),
++             FixedPcdGet64 (PcdUniXNUZBootExcludeHi),
++             Buffer,
++             Size
++             );
++  Root->Close (Root);
++  return Status;
++}
++
+ BOOLEAN
+ UniXNUFileExists (
+   IN EFI_HANDLE    Volume,
+diff --git a/package/UniXNUPkg/Test/test-zboot-lz1.py b/package/UniXNUPkg/Test/test-zboot-lz1.py
+new file mode 100644
+index 0000000..ae2f90b
+--- /dev/null
++++ b/package/UniXNUPkg/Test/test-zboot-lz1.py
+@@ -0,0 +1,632 @@
++#!/usr/bin/env python3
++"""Host tests for UniXNUPkg/Include/Library/ZBootLz1.h: lookup/ambiguity/cap/window/timer/SHA/leak checks."""
++import ctypes as C
++import hashlib
++import lzma
++import os
++import shutil
++import struct
++import subprocess
++import tempfile
++from pathlib import Path
++
++UNIPKG_DIR = Path(__file__).resolve().parents[1]
++HEADER_INC = UNIPKG_DIR / 'Include'
++
++
++def find_lzma_sdk() -> Path:
++    pkg_dir = UNIPKG_DIR.parent
++    workspace_dir = pkg_dir.parent.parent
++    candidates = []
++    if os.environ.get('UNIXNU_EDK2'):
++        candidates.append(Path(os.environ['UNIXNU_EDK2']))
++    candidates.extend([
++        pkg_dir / 'Mu_Basecore',
++        pkg_dir.parent / 'refer/edk2',
++        workspace_dir / 'uefi-tb376fc/Mu_Basecore',
++    ])
++    for base in candidates:
++        sdk = base / 'MdeModulePkg/Library/LzmaCustomDecompressLib/Sdk/C'
++        if (sdk / 'LzmaDec.c').is_file():
++            return sdk
++    raise FileNotFoundError('Unable to locate MdeModulePkg/Library/LzmaCustomDecompressLib/Sdk/C/LzmaDec.c')
++
++
++SHIM_C = r'''
++#include <stdint.h>
++#include <stddef.h>
++#include <stdlib.h>
++#include <string.h>
++#include <stdio.h>
++#include <stdarg.h>
++#include <wchar.h>
++
++typedef uint8_t   UINT8;
++typedef uint16_t  UINT16;
++typedef uint32_t  UINT32;
++typedef int32_t   INT32;
++typedef uint64_t  UINT64;
++typedef size_t    UINTN;
++typedef char      CHAR8;
++typedef uint16_t  CHAR16;
++typedef int       BOOLEAN;
++typedef void      VOID;
++typedef uint64_t  EFI_STATUS;
++typedef struct { uint32_t a; uint16_t b; uint16_t c; uint8_t d[8]; } EFI_GUID;
++
++#define STATIC static
++#define CONST const
++#define TRUE 1
++#define FALSE 0
++#define MAX_UINTN  ((UINTN)~(UINTN)0)
++#define MAX_UINT64 UINT64_MAX
++
++#define EFI_SUCCESS            0ULL
++#define EFI_LOAD_ERROR         (0x8000000000000001ULL)
++#define EFI_INVALID_PARAMETER  (0x8000000000000002ULL)
++#define EFI_BAD_BUFFER_SIZE    (0x8000000000000004ULL)
++#define EFI_BUFFER_TOO_SMALL   (0x8000000000000005ULL)
++#define EFI_DEVICE_ERROR       (0x8000000000000007ULL)
++#define EFI_OUT_OF_RESOURCES   (0x8000000000000009ULL)
++#define EFI_NOT_FOUND          (0x800000000000000EULL)
++#define EFI_COMPROMISED_DATA   (0x8000000000000021ULL)
++#define EFI_ERROR(s)           (((s) & 0x8000000000000000ULL) != 0ULL)
++
++#define EFI_FILE_MODE_READ     0x0000000000000001ULL
++#define EFI_FILE_DIRECTORY     0x0000000000000010ULL
++
++typedef struct {
++  UINT64 Size;
++  UINT64 FileSize;
++  UINT64 PhysicalSize;
++  UINT8  Pad[48];
++  UINT64 Attribute;
++  CHAR16 FileName[1];
++} EFI_FILE_INFO;
++
++static EFI_GUID gEfiFileInfoGuid = { 0x09576e92, 0x6d3f, 0x11d2, {0x8e,0x39,0x00,0xa0,0xc9,0x69,0x72,0x3b} };
++
++typedef struct _EFI_FILE_PROTOCOL EFI_FILE_PROTOCOL;
++struct _EFI_FILE_PROTOCOL {
++  UINT64 Revision;
++  EFI_STATUS (*Open)(EFI_FILE_PROTOCOL *This, EFI_FILE_PROTOCOL **NewHandle, CHAR16 *FileName, UINT64 OpenMode, UINT64 Attributes);
++  EFI_STATUS (*Close)(EFI_FILE_PROTOCOL *This);
++  void *Delete;
++  EFI_STATUS (*Read)(EFI_FILE_PROTOCOL *This, UINTN *BufferSize, VOID *Buffer);
++  void *Write;
++  void *GetPosition;
++  void *SetPosition;
++  EFI_STATUS (*GetInfo)(EFI_FILE_PROTOCOL *This, EFI_GUID *InformationType, UINTN *BufferSize, VOID *Buffer);
++};
++
++#define ZeroMem(p, n)       memset((p), 0, (n))
++#define CopyMem(d, s, n)    memcpy((d), (s), (n))
++
++static UINTN StrLen(CONST CHAR16 *s) {
++  UINTN n = 0;
++  while (s[n] != 0) n++;
++  return n;
++}
++
++/* Tracked pool allocator + optional fake physical address test hook */
++static int      g_live_allocs = 0;
++static size_t   g_max_single_alloc = 0;
++static uint64_t g_fake_big_addr = 0;
++static void    *g_fake_big_ptr = NULL;
++
++static VOID *AllocatePool(UINTN Size) {
++  if (Size == 0) return NULL;
++  if (Size > g_max_single_alloc) g_max_single_alloc = Size;
++  g_live_allocs++;
++  if (g_fake_big_addr != 0 && Size >= 4096 && g_fake_big_ptr == NULL) {
++    g_fake_big_ptr = (void *)(uintptr_t)g_fake_big_addr;
++    return g_fake_big_ptr;
++  }
++  return malloc(Size);
++}
++
++static VOID FreePool(VOID *Ptr) {
++  if (!Ptr) return;
++  g_live_allocs--;
++  if (Ptr == g_fake_big_ptr) {
++    g_fake_big_ptr = NULL;
++    return;
++  }
++  free(Ptr);
++}
++
++/* Capture Print(L"...", ...) into a UTF-8 log buffer supporting EDK II %s, %a, %lu, %lx, %d, %r */
++static char   g_log[16384];
++static size_t g_log_pos = 0;
++
++static void append_ch(char c) {
++  if (g_log_pos + 1 < sizeof(g_log)) {
++    g_log[g_log_pos++] = c;
++    g_log[g_log_pos] = '\0';
++  }
++}
++static void append_str(const char *s) {
++  while (*s) append_ch(*s++);
++}
++static void append_u16(const CHAR16 *s) {
++  while (s && *s) {
++    append_ch((*s < 0x80) ? (char)*s : '?');
++    s++;
++  }
++}
++
++static void Print(const wchar_t *fmt, ...) {
++  va_list ap;
++  va_start(ap, fmt);
++  for (size_t i = 0; fmt[i] != 0; i++) {
++    if (fmt[i] != L'%') {
++      append_ch((char)fmt[i]);
++      continue;
++    }
++    i++;
++    if (fmt[i] == L'l') {
++      i++;
++      if (fmt[i] == L'u') {
++        unsigned long long v = va_arg(ap, uint64_t);
++        char tmp[32]; snprintf(tmp, sizeof(tmp), "%llu", v); append_str(tmp);
++      } else if (fmt[i] == L'x') {
++        unsigned long long v = va_arg(ap, uint64_t);
++        char tmp[32]; snprintf(tmp, sizeof(tmp), "%llx", v); append_str(tmp);
++      }
++    } else if (fmt[i] == L's') {
++      append_u16(va_arg(ap, const CHAR16 *));
++    } else if (fmt[i] == L'a') {
++      append_str(va_arg(ap, const char *));
++    } else if (fmt[i] == L'd') {
++      int v = va_arg(ap, int);
++      char tmp[32]; snprintf(tmp, sizeof(tmp), "%d", v); append_str(tmp);
++    } else if (fmt[i] == L'r') {
++      uint64_t st = va_arg(ap, uint64_t);
++      char tmp[32]; snprintf(tmp, sizeof(tmp), "0x%llx", (unsigned long long)st); append_str(tmp);
++    } else {
++      append_ch((char)fmt[i]);
++    }
++  }
++  va_end(ap);
++}
++
++#include <Library/ZBootLz1.h>
++
++/* Mock in-memory SFS Root */
++typedef struct {
++  CHAR16   Name[128];
++  UINT8   *Bytes;
++  UINTN    Len;
++  BOOLEAN  IsDir;
++} MOCK_ENTRY;
++
++typedef struct {
++  EFI_FILE_PROTOCOL Proto;
++  MOCK_ENTRY       *Entry;
++  UINTN             Pos;
++} MOCK_HANDLE;
++
++static MOCK_ENTRY g_files[8];
++static UINTN      g_file_count = 0;
++static int        g_open_handles = 0;
++
++static void u16_from_ascii(CHAR16 *dst, const char *src) {
++  size_t i = 0;
++  for (; src[i] && i < 127; i++) dst[i] = (UINT8)src[i];
++  dst[i] = 0;
++}
++
++static int u16_eq(const CHAR16 *a, const CHAR16 *b) {
++  size_t i = 0;
++  while (a[i] && b[i]) {
++    if (a[i] != b[i]) return 0;
++    i++;
++  }
++  return a[i] == b[i];
++}
++
++static EFI_STATUS MockClose(EFI_FILE_PROTOCOL *This) {
++  g_open_handles--;
++  free(This);
++  return EFI_SUCCESS;
++}
++
++static EFI_STATUS MockRead(EFI_FILE_PROTOCOL *This, UINTN *BufferSize, VOID *Buffer) {
++  MOCK_HANDLE *h = (MOCK_HANDLE *)This;
++  UINTN avail = (h->Pos < h->Entry->Len) ? (h->Entry->Len - h->Pos) : 0;
++  UINTN n = (*BufferSize < avail) ? *BufferSize : avail;
++  if (n > 0) memcpy(Buffer, h->Entry->Bytes + h->Pos, n);
++  h->Pos += n;
++  *BufferSize = n;
++  return EFI_SUCCESS;
++}
++
++static EFI_STATUS MockGetInfo(EFI_FILE_PROTOCOL *This, EFI_GUID *Guid, UINTN *BufferSize, VOID *Buffer) {
++  MOCK_HANDLE *h = (MOCK_HANDLE *)This;
++  (void)Guid;
++  if (*BufferSize < sizeof(EFI_FILE_INFO)) {
++    *BufferSize = sizeof(EFI_FILE_INFO);
++    return EFI_BUFFER_TOO_SMALL;
++  }
++  EFI_FILE_INFO *info = (EFI_FILE_INFO *)Buffer;
++  memset(info, 0, sizeof(*info));
++  info->Size = sizeof(*info);
++  info->FileSize = h->Entry->Len;
++  info->PhysicalSize = h->Entry->Len;
++  info->Attribute = h->Entry->IsDir ? EFI_FILE_DIRECTORY : 0;
++  *BufferSize = sizeof(*info);
++  return EFI_SUCCESS;
++}
++
++static EFI_STATUS MockOpen(EFI_FILE_PROTOCOL *This, EFI_FILE_PROTOCOL **NewHandle, CHAR16 *FileName, UINT64 Mode, UINT64 Attr) {
++  (void)This; (void)Mode; (void)Attr;
++  for (UINTN i = 0; i < g_file_count; i++) {
++    if (u16_eq(g_files[i].Name, FileName)) {
++      MOCK_HANDLE *h = calloc(1, sizeof(MOCK_HANDLE));
++      h->Proto.Close = MockClose;
++      h->Proto.Read = MockRead;
++      h->Proto.GetInfo = MockGetInfo;
++      h->Entry = &g_files[i];
++      h->Pos = 0;
++      g_open_handles++;
++      *NewHandle = &h->Proto;
++      return EFI_SUCCESS;
++    }
++  }
++  return EFI_NOT_FOUND;
++}
++
++static EFI_FILE_PROTOCOL g_root = { 0, MockOpen, NULL, NULL, NULL, NULL, NULL, NULL, NULL };
++
++static EFI_STATUS RawReaderCb(VOID *Ctx, CONST CHAR16 *Path, UINTN Limit, VOID **Data, UINTN *Size) {
++  EFI_FILE_PROTOCOL *Root = (EFI_FILE_PROTOCOL *)Ctx;
++  EFI_FILE_PROTOCOL *f = NULL;
++  EFI_STATUS st = Root->Open(Root, &f, (CHAR16 *)Path, EFI_FILE_MODE_READ, 0);
++  if (EFI_ERROR(st)) return st;
++  EFI_FILE_INFO info;
++  UINTN isz = sizeof(info);
++  st = f->GetInfo(f, &gEfiFileInfoGuid, &isz, &info);
++  if (EFI_ERROR(st)) { f->Close(f); return st; }
++  if ((info.Attribute & EFI_FILE_DIRECTORY) || info.FileSize == 0 || info.FileSize > Limit) {
++    f->Close(f);
++    return EFI_BAD_BUFFER_SIZE;
++  }
++  VOID *buf = AllocatePool((UINTN)info.FileSize);
++  UINTN rsz = (UINTN)info.FileSize;
++  st = f->Read(f, &rsz, buf);
++  f->Close(f);
++  *Data = buf;
++  *Size = rsz;
++  return st;
++}
++
++void reset_mock(uint64_t fake_big_addr) {
++  for (UINTN i = 0; i < g_file_count; i++) {
++    free(g_files[i].Bytes);
++    g_files[i].Bytes = NULL;
++  }
++  g_file_count = 0;
++  g_live_allocs = 0;
++  g_open_handles = 0;
++  g_max_single_alloc = 0;
++  g_fake_big_addr = fake_big_addr;
++  g_fake_big_ptr = NULL;
++  g_log[0] = '\0';
++  g_log_pos = 0;
++}
++
++void add_mock_file(const char *path, const uint8_t *data, size_t len, int is_dir) {
++  MOCK_ENTRY *e = &g_files[g_file_count++];
++  memset(e, 0, sizeof(*e));
++  u16_from_ascii(e->Name, path);
++  if (len > 0) {
++    e->Bytes = malloc(len);
++    memcpy(e->Bytes, data, len);
++  }
++  e->Len = len;
++  e->IsDir = is_dir;
++}
++
++uint64_t call_lookup(
++  const char *path,
++  size_t limit,
++  uint64_t exclude_lo,
++  uint64_t exclude_hi,
++  uint8_t *out_copy,
++  size_t out_cap,
++  size_t *out_size
++  ) {
++  CHAR16 upath[128];
++  u16_from_ascii(upath, path);
++  VOID *data = NULL;
++  UINTN sz = 0;
++  EFI_STATUS st = ZBootLookupAndRead(&g_root, upath, limit, RawReaderCb, &g_root, exclude_lo, exclude_hi, &data, &sz);
++  *out_size = sz;
++  if (!EFI_ERROR(st) && data != NULL) {
++    if (sz <= out_cap && out_copy != NULL) {
++      memcpy(out_copy, data, sz);
++    }
++    FreePool(data);
++  }
++  return st;
++}
++
++int get_live_allocs(void) { return g_live_allocs; }
++int get_open_handles(void) { return g_open_handles; }
++size_t get_max_single_alloc(void) { return g_max_single_alloc; }
++const char *get_log(void) { return g_log; }
++
++void host_sha256(const uint8_t *data, size_t size, uint8_t out[32]) {
++  ZBootSha256(data, size, out);
++}
++
++int host_window_overlap(uint64_t base, uint64_t length, uint64_t exclude_lo, uint64_t exclude_hi) {
++  return ZBootWindowOverlap(base, length, exclude_lo, exclude_hi) ? 1 : 0;
++}
++
++uint64_t host_elapsed_ms(uint64_t start, uint64_t end, uint64_t freq) {
++  return ZBootElapsedMs(start, end, freq);
++}
++'''
++
++
++def pack_zboot(raw: bytes, dict_size: int = 1 << 20) -> bytes:
++    stream = bytearray(
++        lzma.compress(raw, format=lzma.FORMAT_ALONE, filters=[{'id': lzma.FILTER_LZMA1, 'dict_size': dict_size}])
++    )
++    stream[5:13] = struct.pack('<Q', len(raw))
++    hdr = struct.pack('<8sIIQQ32s', b'ZBOOTLZ1', 1, 64, len(raw), len(stream), hashlib.sha256(raw).digest())
++    return hdr + bytes(stream)
++
++
++def main() -> int:
++    lzma_sdk = find_lzma_sdk()
++    cc = shutil.which('clang') or shutil.which('cc') or 'cc'
++    with tempfile.TemporaryDirectory(prefix='unixnu-zboot-lookup-') as tmp:
++        work = Path(tmp)
++        c_path = work / 'lookup_test.c'
++        so_path = work / 'lookup_test.so'
++        c_path.write_text(SHIM_C, encoding='utf-8')
++        subprocess.run(
++            [
++                cc,
++                '-O2',
++                '-Wall',
++                '-Wextra',
++                '-Werror',
++                '-shared',
++                '-fPIC',
++                '-I',
++                str(HEADER_INC),
++                '-I',
++                str(lzma_sdk),
++                str(c_path),
++                '-o',
++                str(so_path),
++            ],
++            check=True,
++        )
++        lib = C.CDLL(str(so_path))
++        lib.reset_mock.argtypes = [C.c_uint64]
++        lib.add_mock_file.argtypes = [C.c_char_p, C.c_void_p, C.c_size_t, C.c_int]
++        lib.call_lookup.argtypes = [
++            C.c_char_p,
++            C.c_size_t,
++            C.c_uint64,
++            C.c_uint64,
++            C.c_void_p,
++            C.c_size_t,
++            C.POINTER(C.c_size_t),
++        ]
++        lib.call_lookup.restype = C.c_uint64
++        lib.get_live_allocs.restype = C.c_int
++        lib.get_open_handles.restype = C.c_int
++        lib.get_max_single_alloc.restype = C.c_size_t
++        lib.get_log.restype = C.c_char_p
++        lib.host_sha256.argtypes = [C.c_void_p, C.c_size_t, C.c_void_p]
++        lib.host_window_overlap.argtypes = [C.c_uint64, C.c_uint64, C.c_uint64, C.c_uint64]
++        lib.host_window_overlap.restype = C.c_int
++        lib.host_elapsed_ms.argtypes = [C.c_uint64, C.c_uint64, C.c_uint64]
++        lib.host_elapsed_ms.restype = C.c_uint64
++
++        EFI_SUCCESS = 0
++        EFI_BAD_BUFFER_SIZE = 0x8000000000000004
++        EFI_OUT_OF_RESOURCES = 0x8000000000000009
++        EFI_NOT_FOUND = 0x800000000000000E
++        EFI_COMPROMISED_DATA = 0x8000000000000021
++        STAGE6_LO = 0x8C0000000
++        STAGE6_HI = 0x900004000
++
++        cases = 0
++
++        # 1. SHA-256 boundary vector tests
++        for n in (0, 1, 3, 55, 56, 57, 63, 64, 65, 119, 120, 127, 128, 129, 100_003):
++            msg = bytes(((i * 131 + 17) & 0xFF) for i in range(n))
++            out = C.create_string_buffer(32)
++            src = C.create_string_buffer(msg, len(msg)) if msg else C.create_string_buffer(1)
++            lib.host_sha256(src, len(msg), out)
++            assert out.raw == hashlib.sha256(msg).digest(), f'sha256-len-{n}'
++            cases += 1
++
++        # 2. Parameterized window overlap tests
++        for label, base, length, ex_lo, ex_hi, expected in [
++            ('win:below', 0x8BFFFF000, 4096, STAGE6_LO, STAGE6_HI, 0),
++            ('win:at-lo', 0x8C0000000, 4096, STAGE6_LO, STAGE6_HI, 1),
++            ('win:darwin-base', 0x8C0004000, 95141888, STAGE6_LO, STAGE6_HI, 1),
++            ('win:straddle-hi', 0x900003FF0, 4096, STAGE6_LO, STAGE6_HI, 1),
++            ('win:exact-above-hi', 0x900004000, 243269632, STAGE6_LO, STAGE6_HI, 0),
++            ('win:stage6-upper', 0x911300018, 243269632, STAGE6_LO, STAGE6_HI, 0),
++            ('win:zero-len', 0x900004000, 0, STAGE6_LO, STAGE6_HI, 1),
++            ('win:overflow', 0xFFFFFFFFFFFFF800, 4096, STAGE6_LO, STAGE6_HI, 1),
++            ('win:disabled-0-0', 0x8C0004000, 95141888, 0, 0, 0),
++            ('win:disabled-0-0-zero-len', 0x900004000, 0, 0, 0, 0),
++            ('win:disabled-equal', 0x8C0004000, 4096, STAGE6_LO, STAGE6_LO, 0),
++            ('win:disabled-inverted', 0x8C0004000, 4096, STAGE6_HI, STAGE6_LO, 0),
++        ]:
++            got = lib.host_window_overlap(base, length, ex_lo, ex_hi)
++            assert got == expected, (label, got, expected)
++            cases += 1
++
++        # 3. Timer div-by-zero / wrap / large-delta tests
++        for label, s, e, f, exp in [
++            ('timer:zero-freq', 100, 5000, 0, 0),
++            ('timer:backwards', 5000, 100, 19_200_000, 0),
++            ('timer:1s-19.2mhz', 1_000_000, 20_200_000, 19_200_000, 1000),
++            ('timer:large-10000s', 0, 19_200_000 * 10000, 19_200_000 | (0xDEAD << 32), 10_000_000),
++        ]:
++            got = lib.host_elapsed_ms(s, e, f)
++            assert got == exp, (label, got, exp)
++            cases += 1
++
++        # 4. Lookup: neither exists
++        lib.reset_mock(0)
++        sz = C.c_size_t()
++        st = lib.call_lookup(b'\\EFI\\UniXNU\\Payloads\\kernel.macho', 256 << 20, 0, 0, None, 0, C.byref(sz))
++        assert st == EFI_NOT_FOUND and lib.get_live_allocs() == 0 and lib.get_open_handles() == 0
++        cases += 1
++
++        # 5. Lookup: raw only
++        raw_payload = b'RAW-KERNEL-PAYLOAD-' * 300
++        lib.reset_mock(0)
++        lib.add_mock_file(b'\\EFI\\UniXNU\\Payloads\\kernel.macho', raw_payload, len(raw_payload), 0)
++        out_buf = C.create_string_buffer(len(raw_payload))
++        st = lib.call_lookup(
++            b'\\EFI\\UniXNU\\Payloads\\kernel.macho', 256 << 20, STAGE6_LO, STAGE6_HI, out_buf, len(raw_payload), C.byref(sz)
++        )
++        assert (
++            st == EFI_SUCCESS
++            and sz.value == len(raw_payload)
++            and out_buf.raw == raw_payload
++            and lib.get_live_allocs() == 0
++            and lib.get_open_handles() == 0
++        )
++        cases += 1
++
++        # 6. Lookup: BOTH raw and .z -> fail closed EFI_COMPROMISED_DATA
++        z_payload = pack_zboot(raw_payload)
++        lib.reset_mock(0)
++        lib.add_mock_file(b'\\EFI\\UniXNU\\Payloads\\kernel.macho', raw_payload, len(raw_payload), 0)
++        lib.add_mock_file(b'\\EFI\\UniXNU\\Payloads\\kernel.macho.z', z_payload, len(z_payload), 0)
++        st = lib.call_lookup(b'\\EFI\\UniXNU\\Payloads\\kernel.macho', 256 << 20, 0, 0, None, 0, C.byref(sz))
++        log = lib.get_log().decode()
++        assert (
++            st == EFI_COMPROMISED_DATA
++            and 'ZBOOT: ambiguous raw and .z for \\EFI\\UniXNU\\Payloads\\kernel.macho' in log
++            and lib.get_live_allocs() == 0
++            and lib.get_open_handles() == 0
++        )
++        cases += 1
++
++        # 7. Lookup: .z only (34 MiB payload -> 16/32 MiB progress + multi-chunk 2 MiB reads + SHA8)
++        big_raw = (b'ZBOOT-34MIB-STREAM-TEST-BLOCK!!' * 32) * (34 * 1024)
++        big_sha8 = hashlib.sha256(big_raw).hexdigest()[:8]
++        big_z = pack_zboot(big_raw)
++        lib.reset_mock(0)
++        lib.add_mock_file(b'\\EFI\\UniXNU\\Payloads\\restore-root.apfs.z', big_z, len(big_z), 0)
++        big_out = C.create_string_buffer(len(big_raw))
++        st = lib.call_lookup(
++            b'\\EFI\\UniXNU\\Payloads\\restore-root.apfs',
++            256 << 20,
++            STAGE6_LO,
++            STAGE6_HI,
++            big_out,
++            len(big_raw),
++            C.byref(sz),
++        )
++        log = lib.get_log().decode()
++        assert (
++            st == EFI_SUCCESS
++            and sz.value == len(big_raw)
++            and hashlib.sha256(big_out.raw).hexdigest()[:8] == big_sha8
++            and 'ZBOOT: restore-root.apfs.z 16 MiB...' in log
++            and 'ZBOOT: restore-root.apfs.z 32 MiB...' in log
++            and f'sha256={big_sha8} PASS' in log
++            and lib.get_live_allocs() == 0
++            and lib.get_open_handles() == 0
++        )
++        cases += 1
++
++        # 8. Lookup: .z exceeds caller cap -> rejected BEFORE allocating output buffer
++        lib.reset_mock(0)
++        lib.add_mock_file(b'\\EFI\\UniXNU\\Payloads\\restore-root.apfs.z', big_z, len(big_z), 0)
++        st = lib.call_lookup(
++            b'\\EFI\\UniXNU\\Payloads\\restore-root.apfs', 16 << 20, STAGE6_LO, STAGE6_HI, None, 0, C.byref(sz)
++        )
++        log = lib.get_log().decode()
++        assert (
++            st == EFI_BAD_BUFFER_SIZE
++            and lib.get_max_single_alloc() < 4096
++            and 'ZBOOT FAIL:' in log
++            and lib.get_live_allocs() == 0
++            and lib.get_open_handles() == 0
++        )
++        cases += 1
++
++        # 9. Lookup: .z staging overlaps exclusion window -> fail closed
++        lib.reset_mock(0x8FF000000)
++        lib.add_mock_file(b'\\EFI\\UniXNU\\Payloads\\kernel.macho.z', z_payload, len(z_payload), 0)
++        st = lib.call_lookup(
++            b'\\EFI\\UniXNU\\Payloads\\kernel.macho', 256 << 20, STAGE6_LO, STAGE6_HI, None, 0, C.byref(sz)
++        )
++        log = lib.get_log().decode()
++        assert (
++            st == EFI_OUT_OF_RESOURCES
++            and 'overlaps Darwin window' in log
++            and lib.get_live_allocs() == 0
++            and lib.get_open_handles() == 0
++        )
++        cases += 1
++
++        # 10. Lookup: .z bad digest -> fail closed, output freed
++        bad_digest_z = bytearray(z_payload)
++        bad_digest_z[32] ^= 0xFF
++        lib.reset_mock(0)
++        lib.add_mock_file(b'\\EFI\\UniXNU\\Payloads\\kernel.macho.z', bytes(bad_digest_z), len(bad_digest_z), 0)
++        st = lib.call_lookup(
++            b'\\EFI\\UniXNU\\Payloads\\kernel.macho', 256 << 20, 0, 0, None, 0, C.byref(sz)
++        )
++        log = lib.get_log().decode()
++        assert (
++            st == EFI_COMPROMISED_DATA
++            and 'ZBOOT FAIL:' in log
++            and lib.get_live_allocs() == 0
++            and lib.get_open_handles() == 0
++        )
++        cases += 1
++
++        # 11. Lookup: .z file_size mismatch -> fail closed before output alloc
++        lib.reset_mock(0)
++        lib.add_mock_file(b'\\EFI\\UniXNU\\Payloads\\kernel.macho.z', z_payload + b'\x00', len(z_payload) + 1, 0)
++        st = lib.call_lookup(
++            b'\\EFI\\UniXNU\\Payloads\\kernel.macho', 256 << 20, 0, 0, None, 0, C.byref(sz)
++        )
++        assert (
++            st == EFI_COMPROMISED_DATA
++            and lib.get_max_single_alloc() < 4096
++            and lib.get_live_allocs() == 0
++            and lib.get_open_handles() == 0
++        )
++        cases += 1
++
++        # 12. Lookup: .z with (0, 0) exclusion window succeeds cleanly
++        lib.reset_mock(0)
++        lib.add_mock_file(b'\\EFI\\UniXNU\\Payloads\\kernel.macho.z', z_payload, len(z_payload), 0)
++        out_buf = C.create_string_buffer(len(raw_payload))
++        st = lib.call_lookup(
++            b'\\EFI\\UniXNU\\Payloads\\kernel.macho', 256 << 20, 0, 0, out_buf, len(raw_payload), C.byref(sz)
++        )
++        assert (
++            st == EFI_SUCCESS
++            and sz.value == len(raw_payload)
++            and out_buf.raw == raw_payload
++            and lib.get_live_allocs() == 0
++            and lib.get_open_handles() == 0
++        )
++        cases += 1
++
++        print(f'PASS: {cases}/{cases} ZBootLz1.h lookup/ambiguity/cap/window/timer/SHA/leak cases verified')
++        return 0
++
++
++if __name__ == '__main__':
++    raise SystemExit(main())
+diff --git a/package/UniXNUPkg/UniXNUPkg.dec b/package/UniXNUPkg/UniXNUPkg.dec
+index bdf8d38..cb19fb6 100644
+--- a/package/UniXNUPkg/UniXNUPkg.dec
++++ b/package/UniXNUPkg/UniXNUPkg.dec
+@@ -50,3 +50,12 @@
+ 
+   ## ASCII model name reported by menu plugins that export device files.
+   gUniXNUPkgTokenSpaceGuid.PcdUniXNUDeviceModel|"UniXNU"|VOID*|0x00000004
++
++[PcdsFixedAtBuild.common]
++  ## Inclusive lower physical address of the memory window excluded from
++  #  ZBOOTLZ1 pool staging. Disabled when PcdUniXNUZBootExcludeLo >= PcdUniXNUZBootExcludeHi.
++  gUniXNUPkgTokenSpaceGuid.PcdUniXNUZBootExcludeLo|0x0|UINT64|0x00000005
++
++  ## Exclusive upper physical address of the memory window excluded from
++  #  ZBOOTLZ1 pool staging.
++  gUniXNUPkgTokenSpaceGuid.PcdUniXNUZBootExcludeHi|0x0|UINT64|0x00000006

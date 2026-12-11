@@ -1,0 +1,48 @@
+diff --git a/tests/check.py b/tests/check.py
+index cee0baf..c38db3f 100644
+--- a/tests/check.py
++++ b/tests/check.py
+@@ -8,6 +8,7 @@ import json
+ import os
+ from pathlib import Path
+ import subprocess
++import sys
+ import uuid
+ 
+ ROOT = Path(__file__).resolve().parents[1]
+@@ -36,13 +37,28 @@ data = bytes((i * 23 + i // 4096) & 255 for i in range(4096 * 3 + 512))
+ record = manifest.make(io.BytesIO(data), len(data), keys / 'owner.pem', keys / 'owner-public.pem',
+                        uuid.UUID('01e286f1-f4dd-4b2f-99d9-4973337fc788'), 7, out / 'signed')
+ library = out / 'verified-root.dylib'
+-subprocess.run(['xcrun', 'clang', '-std=c11', '-Wall', '-Wextra', '-Werror', '-dynamiclib',
+-                '-I', ROOT / 'include', '-I', args.openssl_prefix / 'include', ROOT / 'src/verified_root.c',
+-                ROOT / 'tests/openssl_provider.c', '-L', args.openssl_prefix / 'lib', '-lcrypto', '-o', library], check=True)
+-sdk = subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
+-subprocess.run(['xcrun', 'clang', '-target', 'arm64-apple-ios17.0', '-isysroot', sdk,
+-                '-std=c11', '-ffreestanding', '-Wall', '-Wextra', '-Werror', '-I', ROOT / 'include',
+-                '-c', ROOT / 'src/verified_root.c', '-o', out / 'verified-root-arm64.o'], check=True)
++if sys.platform == 'darwin':
++    subprocess.run(['xcrun', 'clang', '-std=c11', '-Wall', '-Wextra', '-Werror', '-dynamiclib',
++                    '-I', ROOT / 'include', '-I', args.openssl_prefix / 'include', ROOT / 'src/verified_root.c',
++                    ROOT / 'tests/openssl_provider.c', '-L', args.openssl_prefix / 'lib', '-lcrypto', '-o', library], check=True)
++    sdk = subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
++    subprocess.run(['xcrun', 'clang', '-target', 'arm64-apple-ios17.0', '-isysroot', sdk,
++                    '-std=c11', '-ffreestanding', '-Wall', '-Wextra', '-Werror', '-I', ROOT / 'include',
++                    '-c', ROOT / 'src/verified_root.c', '-o', out / 'verified-root-arm64.o'], check=True)
++    ios_cross_compiled = True
++else:
++    cc = os.environ.get('CC', 'cc')
++    subprocess.run([cc, '-std=c11', '-Wall', '-Wextra', '-Werror', '-shared', '-fPIC',
++                    '-I', str(ROOT / 'include'), '-I', str(args.openssl_prefix / 'include'),
++                    str(ROOT / 'src/verified_root.c'), str(ROOT / 'tests/openssl_provider.c'),
++                    '-L', str(args.openssl_prefix / 'lib'), '-lcrypto', '-o', str(library)], check=True)
++    xnu_clang = Path('/opt/unixnu-linux/llvm/bin/clang')
++    cross_clang = str(xnu_clang) if xnu_clang.is_file() else 'clang'
++    res_dir = subprocess.check_output([cross_clang, '-print-resource-dir'], text=True).strip()
++    subprocess.run([cross_clang, '-target', 'arm64-apple-ios17.0', '-nostdinc', '-isystem', f'{res_dir}/include',
++                    '-std=c11', '-ffreestanding', '-Wall', '-Wextra', '-Werror', '-I', str(ROOT / 'include'),
++                    '-c', str(ROOT / 'src/verified_root.c'), '-o', str(out / 'verified-root-arm64.o')], check=True)
++    ios_cross_compiled = True
+ 
+ 
+ class View(ctypes.Structure):

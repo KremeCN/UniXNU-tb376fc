@@ -1,0 +1,6 @@
+0001-ios27-metal-compat-and-spi.patch
+0002-camera-rb0-sync-and-import-lru.patch
+0003-freeform-atomic-present-and-sync.patch
+0004-rotated-iosurface-unrotated-twin.patch
+0005-barcode-scanner-preview-rotation-fix.patch
+0006-precision-import-flush-and-telemetry.patch

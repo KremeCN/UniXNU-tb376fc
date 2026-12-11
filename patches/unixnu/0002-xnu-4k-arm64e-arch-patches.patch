@@ -1,0 +1,381 @@
+diff --git a/patches/xnu-12377/darwin26-lockdown-sysctl.patch b/patches/xnu-12377/darwin26-lockdown-sysctl.patch
+new file mode 100644
+index 0000000..4fa4ee5
+--- /dev/null
++++ b/patches/xnu-12377/darwin26-lockdown-sysctl.patch
+@@ -0,0 +1,16 @@
++Export the read-only security.mac.lockdown_mode_state_public sysctl for Darwin 26 userspace.
++
++Darwin 26 libsystem_darwin queries security.mac.lockdown_mode_state_public via sysctlbyname()
++during launchd startup and aborts on ENOENT. Expose it as a read-only alias of lockdown_mode_state.
++
++diff --git a/bsd/kern/lockdown_mode.c b/bsd/kern/lockdown_mode.c
++--- a/bsd/kern/lockdown_mode.c
+++++ b/bsd/kern/lockdown_mode.c
++@@ -39,6 +39,7 @@
++ 
++ SYSCTL_DECL(_security_mac);
++ SYSCTL_INT(_security_mac, OID_AUTO, lockdown_mode_state, CTLFLAG_RD | CTLFLAG_LOCKED, &lockdown_mode_state, 0, "Lockdown Mode state");
+++SYSCTL_INT(_security_mac, OID_AUTO, lockdown_mode_state_public, CTLFLAG_RD | CTLFLAG_LOCKED, &lockdown_mode_state, 0, "Lockdown Mode state (public)");
++ 
++ __startup_func
++ void
+diff --git a/patches/xnu-12377/dev-commpage-dyld-flags.patch b/patches/xnu-12377/dev-commpage-dyld-flags.patch
+new file mode 100644
+index 0000000..ffa0219
+--- /dev/null
++++ b/patches/xnu-12377/dev-commpage-dyld-flags.patch
+@@ -0,0 +1,23 @@
++Propagate nonzero dyld_flags boot-arg into _COMM_PAGE_DYLD_FLAGS on DEVELOPMENT/DEBUG builds.
++
++Darwin 26 dyld reads _COMM_PAGE_DYLD_FLAGS directly from the commpage rather than relying on the
++apple[] dyld_flags= string alone. When dyld_flags is nonzero at commpage_populate(), publish it
++to the commpage under #if DEVELOPMENT || DEBUG; omitting dyld_flags leaves the slot zero.
++
++diff --git a/osfmk/arm/commpage/commpage.c b/osfmk/arm/commpage/commpage.c
++--- a/osfmk/arm/commpage/commpage.c
+++++ b/osfmk/arm/commpage/commpage.c
++@@ -237,6 +237,13 @@
++ #endif
++ 
++ 	commpage_set_erm_active(extended_research_mode_state());
+++
+++#if DEVELOPMENT || DEBUG
+++	extern uint64_t dyld_flags;
+++	if (dyld_flags != 0) {
+++		commpage_update_dyld_flags(dyld_flags);
+++	}
+++#endif
++ }
++ 
++ #define COMMPAGE_TEXT_SEGMENT "__TEXT_EXEC"
+diff --git a/patches/xnu-12377/native-4k-kernel-stack-shift.patch b/patches/xnu-12377/native-4k-kernel-stack-shift.patch
+new file mode 100644
+index 0000000..966bb19
+--- /dev/null
++++ b/patches/xnu-12377/native-4k-kernel-stack-shift.patch
+@@ -0,0 +1,32 @@
++--- a/osfmk/kern/stack.c
+++++ b/osfmk/kern/stack.c
++@@ -154,6 +154,13 @@
++ static vm_offset_t stack_alloc_internal(void);
++ static void stack_free_stack(vm_offset_t);
++ 
+++/*
+++ * log2 of the stack allocation alignment (stack_addr_mask + 1). Original components measure the stack room left as
+++ * sp & ((1 << shift) - 1) and read PAGE_SHIFT_CONST for the shift, which is right only where the lower guard pages
+++ * keep the stack base aligned (16 KiB pages). XnuPrelink binds those reads here (reviewed sites in its fixtures).
+++ */
+++__attribute__((used)) SECURITY_READ_ONLY_LATE(uint32_t) unixnu_kernel_stack_shift;
+++
++ static void
++ stack_init(void)
++ {
++@@ -173,8 +180,14 @@
++ 		    (void *) kernel_stack_size, PAGE_SIZE);
++ 	}
++ 
++-	stack_addr_mask = roundup_pow2(kernel_stack_size) - 1;
+++	/*
+++	 * Align the whole allocation (two guard pages below the stack, one above) rather than the stack size alone:
+++	 * with 4 KiB pages the stack then starts at least 8 KiB above an aligned address, so sp & stack_addr_mask
+++	 * never comes near zero inside a stack (see unixnu_kernel_stack_shift).
+++	 */
+++	stack_addr_mask = roundup_pow2(kernel_stack_size + ptoa(3)) - 1;
++ 	kernel_stack_mask = ~stack_addr_mask;
+++	unixnu_kernel_stack_shift = (uint32_t)__builtin_ctzl(stack_addr_mask + 1);
++ }
++ STARTUP(TUNABLES, STARTUP_RANK_MIDDLE, stack_init);
++ 
+diff --git a/patches/xnu-12377/native-4k-kext-assertions-off.patch b/patches/xnu-12377/native-4k-kext-assertions-off.patch
+new file mode 100644
+index 0000000..c73e545
+--- /dev/null
++++ b/patches/xnu-12377/native-4k-kext-assertions-off.patch
+@@ -0,0 +1,18 @@
++diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
++--- a/osfmk/kern/debug.c
+++++ b/osfmk/kern/debug.c
++@@ -2589,3 +2589,14 @@ unixnu_fileset_unmapped(uint64_t arg0, uint64_t arg1)
++ 	panic("fileset: original component called an unmapped kernel function from %p (x0 0x%llx x1 0x%llx)",
++ 	    __builtin_ptrauth_strip(__builtin_return_address(0), 0), arg0, arg1);
++ }
+++
+++/*
+++ * Immutable zero compatibility object for XnuPrelink site bindings of _kext_assertions_enable
+++ * (P2: 32-bit int read via ldr w9, [x8] at IOHIDFamily GOT slot 0xfffffe00083586a8).
+++ * DEVELOPMENT kernels initialize kext_assertions_enable to TRUE, which activates runtime kext
+++ * assertions against unavailable PMGR/Exclave services; binding selected sites here preserves
+++ * Apple RELEASE assertion-off semantics without risking DEVELOPMENT assertion panics or
+++ * relying on stale .common alias slots.
+++ */
+++__attribute__((used))
+++SECURITY_READ_ONLY_LATE(int) unixnu_kext_assertions_disabled = 0;
+diff --git a/patches/xnu-12377/native-4k-ttbr0-va47.patch b/patches/xnu-12377/native-4k-ttbr0-va47.patch
+new file mode 100644
+index 0000000..4467ff7
+--- /dev/null
++++ b/patches/xnu-12377/native-4k-ttbr0-va47.patch
+@@ -0,0 +1,203 @@
++Use an asymmetric 47-bit TTBR0 and 38-bit TTBR1 layout for native 4 KiB arm64e builds.
++
++On arm64e with 38-bit TTBR0 (T0SZ_BOOT = 26), PACDA signatures occupy bits [54:38] and overlap
++libobjc's 43-bit ISA_MASK (bits [42:3]), causing EL0 SIGSEGV on class pointer dereference.
++Configure BCM2837 4 KiB builds with 47-bit user/commpage TTBR0 (T0SZ_BOOT = 17, 4-level L0->L3)
++and 38-bit kernel TTBR1 (T1SZ_BOOT = 26, 3-level L1->L3 via pmap_pt_attr_4k_kern and
++ARM_PARAMETERIZED_PMAP / HAS_ARM_INDEPENDENT_TNSZ), expand BOOTSTRAP_TABLE_SIZE to 24 pages,
++and build the V=P L0->L1->L2 bootstrap tables in start_first_cpu.
++
++diff --git a/pexpert/pexpert/arm64/BCM2837.h b/pexpert/pexpert/arm64/BCM2837.h
++--- a/pexpert/pexpert/arm64/BCM2837.h
+++++ b/pexpert/pexpert/arm64/BCM2837.h
++@@ -17,6 +17,9 @@
++ #define __ARM_COHERENT_CACHE__    1
++ #define __ARM_DEBUG__             7
++ #define __ARM64_PMAP_SUBPAGE_L1__ 1
+++#define ARM_PARAMETERIZED_PMAP        1
+++#define HAS_ARM_INDEPENDENT_TNSZ      1
+++#define __ARM64_PMAP_KERN_SUBPAGE_L1__ 1
++ 
++ /* Native ARMv8.1+ targets select PAN explicitly; the original A53 target has none. */
++ #if defined(XNU_NATIVE_PAN) && XNU_NATIVE_PAN
++diff --git a/osfmk/arm64/proc_reg.h b/osfmk/arm64/proc_reg.h
++--- a/osfmk/arm64/proc_reg.h
+++++ b/osfmk/arm64/proc_reg.h
++@@ -1096,7 +1096,9 @@
++ #define T0SZ_BOOT 17ULL
++ #endif /* !__ARM64_PMAP_SUBPAGE_L1__ */
++ #else /* __ARM_16K_PG__ */
++-#if __ARM64_PMAP_SUBPAGE_L1__
+++#if defined(BCM2837)
+++#define T0SZ_BOOT 17ULL
+++#elif __ARM64_PMAP_SUBPAGE_L1__
++ #define T0SZ_BOOT 26ULL
++ #else /* __ARM64_PMAP_SUBPAGE_L1__ */
++ #define T0SZ_BOOT 25ULL
++diff --git a/osfmk/arm/pmap/pmap.h b/osfmk/arm/pmap/pmap.h
++--- a/osfmk/arm/pmap/pmap.h
+++++ b/osfmk/arm/pmap/pmap.h
++@@ -116,10 +116,8 @@
++  */
++ #define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 34)
++ #elif !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
++-/* Native 4 KiB: two roots plus up to seven L2 pages per 6 GiB mapping.
++- * The physical and virtual bases may each straddle an extra 1 GiB region.
++- */
++-#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 16)
+++/* Native 4 KiB: three roots (V=P L0, V=P L1, KVA L1) plus L2 pages. */
+++#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 24)
++ #else /* defined(ARM_LARGE_MEMORY) */
++ #define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 8)
++ #endif /* defined(ARM_LARGE_MEMORY) */
++diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
++--- a/osfmk/arm/pmap/pmap.c
+++++ b/osfmk/arm/pmap/pmap.c
++@@ -308,6 +308,26 @@
++ 	.pta_va_valid_mask = ARM_PTE_T0_REGION_MASK(TCR_EL1_4KB),
++ };
++ 
+++#if !__ARM_16K_PG__ && HAS_ARM_INDEPENDENT_TNSZ && ARM_PARAMETERIZED_PMAP
+++const struct page_table_attr pmap_pt_attr_4k_kern = {
+++	.pta_level_info = pmap_table_level_info_4k,
+++	.pta_root_level = (T1SZ_BOOT - 16) / 9,
+++	.pta_commpage_level = PMAP_TT_L1_LEVEL,
+++	.pta_max_level  = PMAP_TT_L3_LEVEL,
+++	.pta_ops = &native_pt_ops,
+++	.ap_ro = ARM_PTE_AP(AP_RORO),
+++	.ap_rw = ARM_PTE_AP(AP_RWRW),
+++	.ap_rona = ARM_PTE_AP(AP_RONA),
+++	.ap_rwna = ARM_PTE_AP(AP_RWNA),
+++	.ap_xn = ARM_PTE_PNX | ARM_PTE_NX,
+++	.ap_x = ARM_PTE_PNX,
+++	.pta_page_size  = 4096,
+++	.pta_pagezero_size = 4096,
+++	.pta_page_shift = 12,
+++	.pta_va_valid_mask = ARM_PTE_T1_REGION_MASK(TCR_EL1_4KB),
+++};
+++#endif /* !__ARM_16K_PG__ && HAS_ARM_INDEPENDENT_TNSZ && ARM_PARAMETERIZED_PMAP */
+++
++ const struct page_table_attr pmap_pt_attr_16k = {
++ 	.pta_level_info = pmap_table_level_info_16k,
++ 	.pta_root_level = PMAP_TT_L1_LEVEL,
++@@ -2278,7 +2298,11 @@
++ 	 *	Initialize the kernel pmap.
++ 	 */
++ #if ARM_PARAMETERIZED_PMAP
+++#if !__ARM_16K_PG__ && HAS_ARM_INDEPENDENT_TNSZ
+++	kernel_pmap->pmap_pt_attr = &pmap_pt_attr_4k_kern;
+++#else
++ 	kernel_pmap->pmap_pt_attr = native_pt_attr;
+++#endif
++ #endif /* ARM_PARAMETERIZED_PMAP */
++ #if HAS_APPLE_PAC
++ 	kernel_pmap->disable_jop = 0;
++diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
++--- a/osfmk/arm64/start.s
+++++ b/osfmk/arm64/start.s
++@@ -382,6 +382,17 @@
++ 	str		$5, [$3]							// Write entry to L1 table
++ .endmacro
++ 
+++.macro create_l1_table_entry_t0
+++	and		$3,	$0, #(ARM_TT_L1_INDEX_MASK)
+++	lsr		$3, $3, #(ARM_TT_L1_SHIFT)			// Get index in L1 table for L2 table
+++	lsl		$3, $3, #(TTE_SHIFT)				// Convert index into pointer offset
+++	add		$3, $1, $3							// Get L1 entry pointer
+++	mov		$4, #(ARM_TTE_BOOT_TABLE)			// Get L1 table entry template
+++	and		$5, $2, #(ARM_TTE_TABLE_MASK)		// Get address bits of L2 table
+++	orr		$5, $4, $5							// Create table entry for L2 table
+++	str		$5, [$3]							// Write entry to L1 table
+++.endmacro
+++
++ /*
++  * create_l2_block_entries
++  *
++@@ -464,6 +475,44 @@
++ 2:
++ .endmacro
++ 
+++.macro create_bootstrap_mapping_t0
+++	/* calculate entries left in this page */
+++	and	$5, $0, #(ARM_TT_L2_INDEX_MASK)
+++	lsr	$5, $5, #(ARM_TT_L2_SHIFT)
+++	mov	$6, #(TTE_PGENTRIES)
+++	sub	$5, $6, $5
+++
+++	/* allocate an L2 table */
+++3:	add	$4, $4, PGBYTES
+++	/* Refuse before a new table can overwrite adjacent kernel globals. */
+++	add $6, x25, #(BOOTSTRAP_TABLE_BYTES >> 12), lsl #12
+++	cmp $4, $6
+++	b.hs Lbootstrap_tables_exhausted
+++
+++	/* create_l1_table_entry_t0(virt_base, L1 table, L2 table, scratch1, scratch2, scratch3) */
+++	create_l1_table_entry_t0	$0, $3, $4, $6, $7, $8
+++
+++	/* determine how many entries to map this loop - the smaller of entries
+++	 * remaining in page and total entries left */
+++	cmp	$2, $5
+++	csel	$5, $2, $5, lt
+++
+++	/* create_l2_block_entries(virt_base, phys_base, L2 table, num_ents, scratch1, scratch2, scratch3) */
+++	create_l2_block_entries	$0, $1, $4, $5, $6, $7, $8, $9
+++
+++	/* subtract entries just mapped and bail out if we're done */
+++	subs	$2, $2, $5
+++	beq	2f
+++
+++	/* entries left to map - advance base pointers */
+++	add		$0, $0, $5, lsl #(ARM_TT_L2_SHIFT)
+++	add		$1, $1, $5, lsl #(ARM_TT_L2_SHIFT)
+++
+++	mov	$5, #(TTE_PGENTRIES)  /* subsequent loops map (up to) a whole L2 page */
+++	b	3b
+++2:
+++.endmacro
+++
++ /*
++  * _start_first_cpu
++  * Cold boot init routine.  Called from __start
++@@ -610,6 +659,34 @@
++ 	 * slide, we need 1xL1 and up to 3xL2 pages (1GB mapped per L1 entry), so
++ 	 * 8 total pages for V=P and KVA.
++ 	 */
+++#if defined(BCM2837) && !defined(__ARM_16K_PG__)
+++	/*
+++	 * 47-bit TTBR0 + 38-bit TTBR1 at 4 KiB:
+++	 * Page 0 (x25) = V=P L0 table; Page 1 (x3) = KVA L1 table; Page 2 (x1) = V=P L1 table.
+++	 */
+++	add		x3, x25, PGBYTES
+++	add		x1, x3, PGBYTES
+++	mov		x2, x1
+++
+++	and		x6, x0, #(ARM_PTE_T0_REGION_MASK(TCR_EL1_BOOT))
+++	lsr		x6, x6, #(ARM_TT_L0_SHIFT)
+++	add		x7, x0, x24
+++	sub		x7, x7, #1
+++	and		x7, x7, #(ARM_PTE_T0_REGION_MASK(TCR_EL1_BOOT))
+++	lsr		x7, x7, #(ARM_TT_L0_SHIFT)
+++	cmp		x6, x7
+++	b.ne	Lbootstrap_tables_exhausted
+++
+++	lsl		x6, x6, #(TTE_SHIFT)
+++	add		x6, x25, x6
+++	mov		x10, #(ARM_TTE_BOOT_TABLE)
+++	and		x11, x1, #(ARM_TTE_TABLE_MASK)
+++	orr		x11, x10, x11
+++	str		x11, [x6]
+++
+++	lsr		x5, x24, #(ARM_TT_L2_SHIFT)
+++	create_bootstrap_mapping_t0 x0, x4, x5, x1, x2, x6, x10, x11, x12, x13
+++#else
++ 	mov		x1, x25
++ 	add		x3, x1, PGBYTES
++ 	mov		x2, x3
++@@ -621,6 +698,7 @@
++ 	lsr		x5,  x24, #(ARM_TT_L2_SHIFT)
++ 	/* create_bootstrap_mapping(vbase, pbase, num_ents, L1 table, freeptr) */
++ 	create_bootstrap_mapping x0,  x4,  x5, x1, x2, x6, x10, x11, x12, x13
+++#endif
++ 
++ 	/* Setup the KVA bootstrap mapping */
++ 	lsr		x5,  x24, #(ARM_TT_L2_SHIFT)
+diff --git a/patches/xnu-12377/native-4k-vm-sanitize-lva.patch b/patches/xnu-12377/native-4k-vm-sanitize-lva.patch
+new file mode 100644
+index 0000000..512e103
+--- /dev/null
++++ b/patches/xnu-12377/native-4k-vm-sanitize-lva.patch
+@@ -0,0 +1,19 @@
++Allow FEAT_LVA-capable CPUs when TCR_EL1 keeps <= 48-bit VA (T0SZ_BOOT >= 16 && T1SZ_BOOT >= 16).
++
++vm_sanitize_addr_size() asserts ID_AA64MMFR2_EL1.VARange == 0 to guard against > 48-bit
++virtual addresses. Hardware and emulators implementing FEAT_LVA (VARange != 0) still run
++<= 48-bit VA whenever T0SZ_BOOT >= 16 && T1SZ_BOOT >= 16, so qualify the assertion accordingly.
++
++diff --git a/osfmk/vm/vm_sanitize.c b/osfmk/vm/vm_sanitize.c
++--- a/osfmk/vm/vm_sanitize.c
+++++ b/osfmk/vm/vm_sanitize.c
++@@ -640,7 +640,8 @@
++ 		 * instead of assuming it is 48 bits.
++ 		 * This is excluded from unit-test build due to being EL1 only instruction
++ 		 */
++-		assert((__builtin_arm_rsr64("ID_AA64MMFR2_EL1") & ID_AA64MMFR2_EL1_VARANGE_MASK) == 0);
+++		assert((T0SZ_BOOT >= 16 && T1SZ_BOOT >= 16) ||
+++		    (__builtin_arm_rsr64("ID_AA64MMFR2_EL1") & ID_AA64MMFR2_EL1_VARANGE_MASK) == 0);
++ #endif /* defined(__arm64__) && MACH_ASSERT && !__BUILDING_XNU_LIBRARY__ */
++ 		const uint64_t max_va_bits = 48;
++ 		const mach_vm_offset_t va_range_upper_bound = (1ULL << max_va_bits);
+diff --git a/profiles/arch/arm64e/patches/xnu/series b/profiles/arch/arm64e/patches/xnu/series
+index 8a03af6..8e85995 100644
+--- a/profiles/arch/arm64e/patches/xnu/series
++++ b/profiles/arch/arm64e/patches/xnu/series
+@@ -65,6 +65,7 @@
+ ../../../../../patches/xnu-12377/trustcache-runtime-layout.patch
+ ../../../../../patches/xnu-12377/fileset-unmapped-call.patch
+ ../../../../../patches/xnu-12377/native-4k-block-split.patch
++../../../../../patches/xnu-12377/native-4k-kernel-stack-shift.patch
+ ../../../../../patches/xnu-12377/native-modload-lock-order.patch
+ ../../../../../patches/xnu-12377/native-union-readdir-eof.patch
+ ../../../../../patches/xnu-12377/arm64-ccidx-cache-info.patch
+@@ -73,3 +74,8 @@
+ ../../../../../patches/xnu-12377/arm64-hotpath-cache-idle.patch
+ ../../../../../patches/xnu-12377/arm64-memorystatus-idle-warn.patch
+ ../../../../../patches/xnu-12377/arm64-ui-critical-tg-ageout.patch
++../../../../../patches/xnu-12377/native-4k-ttbr0-va47.patch
++../../../../../patches/xnu-12377/native-4k-vm-sanitize-lva.patch
++../../../../../patches/xnu-12377/darwin26-lockdown-sysctl.patch
++../../../../../patches/xnu-12377/dev-commpage-dyld-flags.patch
++../../../../../patches/xnu-12377/native-4k-kext-assertions-off.patch
+diff --git a/profiles/os/ipados-27.0.1-24A446/profile.toml b/profiles/os/ipados-27.0.1-24A446/profile.toml
+index 114db28..57b92be 100644
+--- a/profiles/os/ipados-27.0.1-24A446/profile.toml
++++ b/profiles/os/ipados-27.0.1-24A446/profile.toml
+@@ -38,7 +38,7 @@ regression_policy = "scripts/policies/ipados-27.0.1-24A446/prelink-regression.js
+ # (scripts/build-fileset-release-reference.py --lto) and send unmatched calls to the
+ # reporting stub of fileset-unmapped-call.patch.
+ "extra_args" = ["--fileset-reference", "build/xnu/fileset-reference/mach.release.bcm2837.unstripped.noctf", "--allow-missing"]
+-"roots" = ["com.apple.AppleFSCompression.AppleFSCompressionTypeZlib", "com.apple.driver.AppleARMPlatform", "com.apple.driver.AppleARMWatchdogTimer", "com.apple.driver.AppleAudioClockLibs", "com.apple.driver.AppleEffaceableStorage", "com.apple.driver.AppleIISController", "com.apple.driver.AppleM2ScalerCSCDriver", "com.apple.driver.AppleMobileFileIntegrity", "com.apple.driver.ApplePMGR", "com.apple.driver.IODARTFamily", "com.apple.filesystems.apfs", "com.apple.iokit.CoreAnalyticsFamily", "com.apple.iokit.IOAVFamily", "com.apple.iokit.IOAudio2Family", "com.apple.iokit.IOCECFamily", "com.apple.iokit.IOCryptoAcceleratorFamily", "com.apple.iokit.IOGPUFamily", "com.apple.iokit.IOHDCPFamily", "com.apple.iokit.IOMobileGraphicsFamily", "com.apple.iokit.IOReportFamily", "com.apple.iokit.IOSlowAdaptiveClockingFamily", "com.apple.iokit.IOStorageFamily", "com.apple.iokit.IOSurface", "com.apple.kec.Libm", "com.apple.kec.corecrypto", "com.apple.kext.AppleMatch", "com.apple.kext.CoreTrust", "com.apple.security.AppleImage4", "com.apple.security.sandbox", "com.apple.iokit.IOHIDFamily", "com.apple.iokit.IOHIDEventDriver"]
++"roots" = ["com.apple.AppleFSCompression.AppleFSCompressionTypeZlib", "com.apple.driver.AppleARMPlatform", "com.apple.driver.AppleARMWatchdogTimer", "com.apple.driver.AppleAudioClockLibs", "com.apple.driver.AppleEffaceableStorage", "com.apple.driver.AppleIISController", "com.apple.driver.AppleM2ScalerCSCDriver", "com.apple.driver.AppleMobileFileIntegrity", "com.apple.driver.ApplePMGR", "com.apple.driver.IODARTFamily", "com.apple.filesystems.apfs", "com.apple.iokit.CoreAnalyticsFamily", "com.apple.iokit.IOAVFamily", "com.apple.iokit.IOAudio2Family", "com.apple.iokit.IOCECFamily", "com.apple.iokit.IOCryptoAcceleratorFamily", "com.apple.iokit.IOGPUFamily", "com.apple.iokit.IOHDCPFamily", "com.apple.iokit.IOMobileGraphicsFamily", "com.apple.iokit.IOReportFamily", "com.apple.iokit.IOSlowAdaptiveClockingFamily", "com.apple.iokit.IOStorageFamily", "com.apple.iokit.IOSurface", "com.apple.kec.Libm", "com.apple.kec.corecrypto", "com.apple.kec.pthread", "com.apple.kext.AppleMatch", "com.apple.kext.CoreTrust", "com.apple.security.AppleImage4", "com.apple.security.sandbox", "com.apple.iokit.IOHIDFamily", "com.apple.iokit.IOHIDEventDriver"]
+ 
+ 
+ ["adt"]
