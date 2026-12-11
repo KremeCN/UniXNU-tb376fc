@@ -1906,7 +1906,7 @@ static void pen_snoop_handle_att_rx(Tb376fcBtHciBridge *br, Tb376fcBtPenSlot *sl
     if (op == 0x09u && alen >= 4u) {
         /* ATT_READ_BY_TYPE_RSP: [1]=entry_len, [2..]=entries */
         const uint8_t elen = att[1];
-        if (elen >= 4u) {
+        if (elen >= 3u) {
             if (slot->pending_op == 0x08u && slot->pending_uuid16 == 0x2803u && elen == 7u) {
                 /* Characteristic Declaration (16-bit UUID): [0..1]=decl, [2]=props, [3..4]=val, [5..6]=uuid16 */
                 slot->gatt_disc_seen = 1u;
@@ -1935,8 +1935,9 @@ static void pen_snoop_handle_att_rx(Tb376fcBtHciBridge *br, Tb376fcBtPenSlot *sl
                     const uint16_t dhdl = br_rd_le16(att + off);
                     pen_slot_on_report_ref_val(br, slot, dhdl, att + off + 2u, (uint32_t)(elen - 2u));
                 }
-            } else if (slot->pending_op == 0x08u && slot->pending_uuid16 == 0x2A19u && elen >= 3u) {
-                /* Direct ReadByType of Battery Level (0x2A19) */
+            } else if (slot->pending_op == 0x08u && slot->pending_uuid16 == 0x2A19u &&
+                       elen >= 3u && alen >= 5u && (2u + (uint32_t)elen) <= alen) {
+                /* Direct ReadByType of Battery Level (0x2A19): [0..1]=hdl, [2]=batt_pct */
                 const uint16_t bhdl = br_rd_le16(att + 2u);
                 slot->batt_val_hdl = bhdl;
                 if (att[4] <= 100u) pen_slot_note_battery(br, slot, bhdl, att[4]);

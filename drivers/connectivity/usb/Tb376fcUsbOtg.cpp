@@ -4588,17 +4588,29 @@ int xhciEnumerateDeviceOnSlot(
         }
         if ((dev->hid2Kind == TB376FC_OTG_DEV_KIND_HID_MOUSE || dev->hid2Kind == TB376FC_OTG_DEV_KIND_HID_OTHER) &&
             dev->hid2IntInEp != 0U) {
-            probeMouseReportDesc(dev->hid2IfaceNum, dev->hid2ReportDescLen, &dev->hid2MouseLayout);
-            if (dev->hid2MouseLayout.valid) {
-                dev->hid2Kind = TB376FC_OTG_DEV_KIND_HID_MOUSE;
-            } else if (dev->hid2Kind == TB376FC_OTG_DEV_KIND_HID_OTHER) {
-                // Not a mouse (e.g. Vendor RGB / Consumer Control) -> prune unused secondary endpoint
+            if (dev->kind == TB376FC_OTG_DEV_KIND_HID_MOUSE) {
+                // Primary interface is already HID_MOUSE; prune duplicate mouse/other secondary HID
+                // so both endpoints never alias the single per-device hidMouseBurst* state & DMA buffer!
                 dev->hid2Kind          = TB376FC_OTG_DEV_KIND_UNKNOWN;
                 dev->hid2IfaceNum      = 0U;
                 dev->hid2IntInEp       = 0U;
                 dev->hid2IntInMps      = 0U;
                 dev->hid2IntInInterval = 0U;
                 dev->hid2ReportDescLen = 0U;
+                otgZeroMem(&dev->hid2MouseLayout, sizeof(dev->hid2MouseLayout));
+            } else {
+                probeMouseReportDesc(dev->hid2IfaceNum, dev->hid2ReportDescLen, &dev->hid2MouseLayout);
+                if (dev->hid2MouseLayout.valid) {
+                    dev->hid2Kind = TB376FC_OTG_DEV_KIND_HID_MOUSE;
+                } else if (dev->hid2Kind == TB376FC_OTG_DEV_KIND_HID_OTHER) {
+                    // Not a mouse (e.g. Vendor RGB / Consumer Control) -> prune unused secondary endpoint
+                    dev->hid2Kind          = TB376FC_OTG_DEV_KIND_UNKNOWN;
+                    dev->hid2IfaceNum      = 0U;
+                    dev->hid2IntInEp       = 0U;
+                    dev->hid2IntInMps      = 0U;
+                    dev->hid2IntInInterval = 0U;
+                    dev->hid2ReportDescLen = 0U;
+                }
             }
         }
 
@@ -6717,8 +6729,13 @@ extern "C" int tb376fc_usb_otg_xhci_msc_probe_bot(
         outInfo->cswResidue = capRes;
         outInfo->cswStatus  = capSts;
         if (capSts == 0U && !dataStalled && dataActual >= 8U) {
-            outInfo->lastLba   = readBe32(dat + 0U);
-            outInfo->blockSize = readBe32(dat + 4U);
+            const uint32_t lastLba = readBe32(dat + 0U);
+            const uint32_t blkSz   = readBe32(dat + 4U);
+            if (!tb376fc_usb_otg_msc_block_size_supported(blkSz)) {
+                return TB376FC_OTG_ERR_PROTO;
+            }
+            outInfo->lastLba   = lastLba;
+            outInfo->blockSize = blkSz;
             tb376fc_otg_ring_log(TB376FC_OTGR_SRC_OTG, TB376FC_OTGR_EVT_OTG_MSC_ATTACH,
                                  dev->slotId, outInfo->blockSize, outInfo->lastLba + 1U,
                                  ctrl->readOnlyMsc ? 1U : 0U);
@@ -6746,7 +6763,7 @@ extern "C" int tb376fc_usb_otg_xhci_msc_read10(
     void *outBuf,
     size_t bufCap) {
     if (!ctrl || !ops || !ctrl->hostActive || !outBuf || blockCount == 0U ||
-        (blockSize != 512U && blockSize != 1024U && blockSize != 2048U && blockSize != 4096U) ||
+        !tb376fc_usb_otg_msc_block_size_supported(blockSize) ||
         devIndex >= TB376FC_XHCI_MAX_SLOTS || !ctrl->devices[devIndex].valid) {
         return TB376FC_OTG_ERR_ARG;
     }
@@ -6793,7 +6810,7 @@ extern "C" int tb376fc_usb_otg_xhci_msc_write10(
     const void *inBuf,
     size_t bufLen) {
     if (!ctrl || !ops || !ctrl->hostActive || !inBuf || blockCount == 0U ||
-        (blockSize != 512U && blockSize != 1024U && blockSize != 2048U && blockSize != 4096U) ||
+        !tb376fc_usb_otg_msc_block_size_supported(blockSize) ||
         devIndex >= TB376FC_XHCI_MAX_SLOTS || !ctrl->devices[devIndex].valid) {
         return TB376FC_OTG_ERR_ARG;
     }
@@ -7947,7 +7964,7 @@ void collectPeripheralPlanLocked(const Tb376fcOtgMmioOps *mmioOps, PendingPeriph
             Tb376fcOtgMscInfo info;
             otgZeroMem(&info, sizeof(info));
             if (tb376fc_usb_otg_xhci_msc_probe_bot(&gOtgRt->ctrl, mmioOps, i, &info) == TB376FC_OTG_OK &&
-                info.blockSize > 0U && info.lastLba < UINT32_MAX) {
+                tb376fc_usb_otg_msc_block_size_supported(info.blockSize) && info.lastLba < UINT32_MAX) {
                 PendingPeripheralItem *it = &plan->items[plan->count++];
                 it->valid       = true;
                 it->isSecondary = false;
@@ -8020,24 +8037,37 @@ void publishPeripheralsUnlocked(IOLock *lk, const PendingPeripheralPlan *plan) {
             Tb376fcUsbMscBlockDevice *blk = OSTypeAlloc(Tb376fcUsbMscBlockDevice);
             if (blk) {
                 if (blk->initWithMsc(it->devIndex, it->slotId, &it->mscInfo, it->mscReadOnly) &&
-                    blk->attach(parent) && blk->start(parent)) {
-                    blk->registerService();
-                    IOLockLock(lk);
-                    if (gOtgRt && gOtgRt->ctrl.hostActive && !gOtgRt->mscDevs[it->devIndex]) {
-                        gOtgRt->mscDevs[it->devIndex] = blk;
-                        blk = nullptr;
-                    }
-                    IOLockUnlock(lk);
-                    if (blk) {
-                        blk->markOffline();
-                        blk->terminate(kIOServiceRequired | kIOServiceSynchronous);
-                        blk->release();
+                    blk->attach(parent)) {
+                    if (blk->start(parent)) {
+                        Tb376fcUsbMscBlockDevice *regBlk = nullptr;
+                        IOLockLock(lk);
+                        if (gOtgRt && gOtgRt->ctrl.hostActive && !gOtgRt->mscDevs[it->devIndex] &&
+                            gOtgRt->ctrl.devices[it->devIndex].valid &&
+                            gOtgRt->ctrl.devices[it->devIndex].slotId == it->slotId) {
+                            gOtgRt->mscDevs[it->devIndex] = blk;
+                            regBlk = blk;
+                            regBlk->retain();
+                            blk = nullptr;
+                        }
+                        IOLockUnlock(lk);
+                        if (blk) {
+                            blk->markOffline();
+                            blk->terminate(kIOServiceRequired | kIOServiceSynchronous);
+                            blk->release();
+                        } else {
+                            if (regBlk) {
+                                regBlk->registerService();
+                                regBlk->release();
+                            }
+                            IOLog("[tb376fc-otg] MSC mounted slot=%u blksz=%u blks=%u ro=%u\n",
+                                  static_cast<unsigned>(it->slotId),
+                                  static_cast<unsigned>(it->mscInfo.blockSize),
+                                  static_cast<unsigned>(it->mscInfo.lastLba + 1U),
+                                  it->mscReadOnly ? 1U : 0U);
+                        }
                     } else {
-                        IOLog("[tb376fc-otg] MSC mounted slot=%u blksz=%u blks=%u ro=%u\n",
-                              static_cast<unsigned>(it->slotId),
-                              static_cast<unsigned>(it->mscInfo.blockSize),
-                              static_cast<unsigned>(it->mscInfo.lastLba + 1U),
-                              it->mscReadOnly ? 1U : 0U);
+                        blk->detach(parent);
+                        blk->release();
                     }
                 } else {
                     blk->release();
@@ -8968,7 +8998,8 @@ bool Tb376fcUsbMscBlockDevice::initWithMsc(
     uint8_t slotId,
     const Tb376fcOtgMscInfo *info,
     bool readOnly) {
-    if (!IOBlockStorageDevice::init(nullptr) || !info || info->blockSize == 0U ||
+    if (!IOBlockStorageDevice::init(nullptr) || !info ||
+        !tb376fc_usb_otg_msc_block_size_supported(info->blockSize) ||
         info->lastLba == UINT32_MAX || devIndex >= TB376FC_XHCI_MAX_SLOTS) {
         return false;
     }
@@ -9173,7 +9204,15 @@ IOReturn Tb376fcUsbMscBlockDevice::doAsyncReadWrite(
 
     Tb376fcOtgMmioOps mmioOps;
     buildXnuMmioOps(&gOtgRt->mmio, &mmioOps);
-    const uint32_t maxChunkBlks = TB376FC_USB_MSC_BOT_MAX_CHUNK / blockSize_;
+    const uint32_t maxChunkBlks =
+        tb376fc_usb_otg_msc_block_size_supported(blockSize_)
+            ? (TB376FC_USB_MSC_BOT_MAX_CHUNK / blockSize_)
+            : 0U;
+    if (maxChunkBlks == 0U) {
+        IOLockUnlock(gOtgLock);
+        release();
+        return kIOReturnUnsupported;
+    }
     uint64_t curLba = block;
     uint64_t remBlks = nblks;
     uint64_t doneBytes = 0ULL;

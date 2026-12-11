@@ -538,6 +538,12 @@ int      tb376fc_hid2_pogo_probe_ro(const Tb376fcHid2RoMmioOps *tlmmOps,
                                     Tb376fcHid2PogoProbeReport *outReport);
 void     tb376fc_hid2_pogo_init(Tb376fcHid2PogoState *st);
 void     tb376fc_hid2_pogo_set_plug_state(Tb376fcHid2PogoState *st, int physicallyDocked);
+static inline int tb376fc_hid2_pogo_should_adopt_device(
+    uint8_t physicallyDocked,
+    uint8_t handshakeComplete,
+    uint8_t hasExistingDev) {
+    return (physicallyDocked != 0U && handshakeComplete != 0U && hasExistingDev == 0U) ? 1 : 0;
+}
 int      tb376fc_hid2_pogo_encode_frame(uint8_t pktType,
                                         const uint8_t *payload, uint8_t payloadLen,
                                         uint8_t *outBuf, size_t outCap, size_t *outLen);

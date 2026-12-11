@@ -2,6 +2,7 @@
 /* Host ASan+UBSan unit test suite for Tb376fcBtHciBridge */
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "Tb376fcBtHciBridge.h"
@@ -1497,6 +1498,89 @@ static void test_bt_a3_passkey_keyboard_rpa_fallback_and_lru(void) {
     assert(own_sent == 0x01u);
 }
 
+static void test_bt_pen_snoop_read_by_type_bounds_and_battery(void) {
+    static Tb376fcBtHciBridge br;
+    const uint8_t pub_bd[6] = {0xC0, 0x6F, 0x37, 0x00, 0x00, 0x02};
+    const uint8_t pen_bd[6] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66};
+    uint8_t tx[64], rx[64];
+
+    tb376fc_bt_hci_bridge_init(&br, pub_bd, TB376FC_BT_VSC_MODE_SMART, test_log_cb, NULL);
+
+    /* Establish LE connection handle 0x0041 so pen-snoop tracks L2CAP CID 0x0004 ATT traffic */
+    uint8_t cc[34];
+    memset(cc, 0, sizeof(cc));
+    cc[0] = 0x04u; cc[1] = 0x3Eu; cc[2] = 31u; cc[3] = 0x0Au;
+    test_wr_le16(cc + 5u, 0x0041u);
+    cc[8] = 0x01u;
+    memcpy(cc + 9u, pen_bd, 6u);
+    assert(tb376fc_bt_hci_bridge_feed_uart_rx(&br, cc, sizeof(cc)) == sizeof(cc));
+    (void)tb376fc_bt_hci_bridge_pop_host_rx(&br, rx, sizeof(rx));
+
+    /* TX ATT_READ_BY_TYPE_REQ (0x08) for Battery Level UUID 0x2A19 */
+    const uint8_t req_2a19[16] = {
+        0x02u, 0x41u, 0x00u, 11u, 0x00u,
+        7u, 0x00u, 0x04u, 0x00u,
+        0x08u, 0x01u, 0x00u, 0xFFu, 0xFFu, 0x19u, 0x2Au
+    };
+
+    /* 1. Malformed truncated 4-byte ATT_READ_BY_TYPE_RSP (alen=4, elen=4):
+     *    Must NOT read att[4] out-of-bounds or set batt_val_hdl! */
+    assert(tb376fc_bt_hci_bridge_feed_host_tx(&br, req_2a19, sizeof(req_2a19)) == 0u);
+    (void)tb376fc_bt_hci_bridge_pop_uart_tx(&br, tx, sizeof(tx));
+    uint8_t *bad_rsp4 = (uint8_t *)malloc(13u);
+    assert(bad_rsp4 != NULL);
+    const uint8_t bad_rsp4_bytes[13] = {
+        0x02u, 0x41u, 0x20u, 8u, 0x00u,
+        4u, 0x00u, 0x04u, 0x00u,
+        0x09u, 0x04u, 0x25u, 0x00u
+    };
+    memcpy(bad_rsp4, bad_rsp4_bytes, 13u);
+    assert(tb376fc_bt_hci_bridge_feed_uart_rx(&br, bad_rsp4, 13u) == 13u);
+    free(bad_rsp4);
+    (void)tb376fc_bt_hci_bridge_pop_host_rx(&br, rx, sizeof(rx));
+    assert(br.pen_slots[0].active == 1u && br.pen_slots[0].hdl == 0x0041u);
+    assert(br.pen_slots[0].batt_val_hdl == 0u);
+    assert(br.pen_slots[0].batt_valid == 0u);
+
+    /* 2. Malformed truncated 4-byte ATT_READ_BY_TYPE_RSP (alen=4, elen=3):
+     *    Still missing the 1-byte battery value at att[4] -> must be rejected cleanly! */
+    assert(tb376fc_bt_hci_bridge_feed_host_tx(&br, req_2a19, sizeof(req_2a19)) == 0u);
+    (void)tb376fc_bt_hci_bridge_pop_uart_tx(&br, tx, sizeof(tx));
+    uint8_t *bad_rsp3 = (uint8_t *)malloc(13u);
+    assert(bad_rsp3 != NULL);
+    const uint8_t bad_rsp3_bytes[13] = {
+        0x02u, 0x41u, 0x20u, 8u, 0x00u,
+        4u, 0x00u, 0x04u, 0x00u,
+        0x09u, 0x03u, 0x25u, 0x00u
+    };
+    memcpy(bad_rsp3, bad_rsp3_bytes, 13u);
+    assert(tb376fc_bt_hci_bridge_feed_uart_rx(&br, bad_rsp3, 13u) == 13u);
+    free(bad_rsp3);
+    (void)tb376fc_bt_hci_bridge_pop_host_rx(&br, rx, sizeof(rx));
+    assert(br.pen_slots[0].batt_val_hdl == 0u);
+    assert(br.pen_slots[0].batt_valid == 0u);
+
+    /* 3. Standard BLE Battery Level ATT_READ_BY_TYPE_RSP (alen=5, elen=3: [hdl(2), pct(1)]):
+     *    Previously unreachable behind elen >= 4u; must now latch batt_val_hdl & 87% battery! */
+    assert(tb376fc_bt_hci_bridge_feed_host_tx(&br, req_2a19, sizeof(req_2a19)) == 0u);
+    (void)tb376fc_bt_hci_bridge_pop_uart_tx(&br, tx, sizeof(tx));
+    uint8_t *ok_rsp = (uint8_t *)malloc(14u);
+    assert(ok_rsp != NULL);
+    const uint8_t ok_rsp_bytes[14] = {
+        0x02u, 0x41u, 0x20u, 9u, 0x00u,
+        5u, 0x00u, 0x04u, 0x00u,
+        0x09u, 0x03u, 0x25u, 0x00u, 87u
+    };
+    memcpy(ok_rsp, ok_rsp_bytes, 14u);
+    assert(tb376fc_bt_hci_bridge_feed_uart_rx(&br, ok_rsp, 14u) == 14u);
+    free(ok_rsp);
+    (void)tb376fc_bt_hci_bridge_pop_host_rx(&br, rx, sizeof(rx));
+    assert(br.pen_slots[0].batt_val_hdl == 0x0025u);
+    assert(br.pen_slots[0].batt_valid == 1u);
+    assert(br.pen_slots[0].batt_pct == 87u);
+    assert(br.pen_last_batt_pct == 87u);
+}
+
 int main(void) {
     test_vsc_interception();
     test_standard_hci_and_acl_passthrough_fragmented();
@@ -1514,6 +1598,7 @@ int main(void) {
     test_bt_a1_ble_hid_mouse_interval_and_conn_update_diag();
     test_bt_a2_foreground_active_scan_and_fe29_live_reapply();
     test_bt_a3_passkey_keyboard_rpa_fallback_and_lru();
+    test_bt_pen_snoop_read_by_type_bounds_and_battery();
     assert(g_log_lines > 0u);
     printf("PASS [test_bt_hci_bridge]: BT HCI BRIDGE UNIT TESTS PASSED (logs=%u diag=%u)\n", g_log_lines, g_diag_hits);
     return 0;

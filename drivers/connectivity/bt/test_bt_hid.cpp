@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Host ASan+UBSan Verification Suite for Track P1-BT (Tb376fcBtEngine)
 #include "Tb376fcBtEngine.h"
+#include "Tb376fcBtHidService.h"
 
 #include <cassert>
 #include <cstdio>
@@ -383,11 +384,104 @@ void testScanBleHogpAndClassicHid() {
     std::printf("[PASS] BLE Extended+Legacy Scan, Classic GIAC+EIR, SMP+GATT HOGP (12-bit mouse + kbd), Classic HIDP & Shadow HCI\n");
 }
 
+void testBtHidServiceTeardownLifecycleGuard() {
+    struct MockLock {
+        bool locked{false};
+        uint32_t lockCount{0U};
+    };
+    auto lockFn = [](MockLock *lk) {
+        assert(lk != nullptr && !lk->locked);
+        lk->locked = true;
+        lk->lockCount++;
+    };
+    auto unlockFn = [](MockLock *lk) {
+        assert(lk != nullptr && lk->locked);
+        lk->locked = false;
+    };
+
+    struct MockBtHidSvc {
+        int refCount{1};
+        bool baseStarted{true};
+        bool iohidStopped{false};
+        uint32_t reportsEmitted{0U};
+        MockLock reportLock{};
+        bool *destroyedFlag{nullptr};
+
+        void retain() {
+            assert(refCount > 0);
+            refCount++;
+        }
+        void release() {
+            assert(refCount > 0);
+            if (--refCount == 0) {
+                if (destroyedFlag) *destroyedFlag = true;
+                delete this;
+            }
+        }
+        void stop() {
+            tb376fc_bt_hid_mark_stopped_locked(&reportLock, &baseStarted,
+                [](MockLock *l) { assert(!l->locked); l->locked = true; l->lockCount++; },
+                [](MockLock *l) { assert(l->locked); l->locked = false; });
+            iohidStopped = true;
+        }
+        int emitReport() {
+            return tb376fc_bt_hid_emit_locked(&reportLock, &baseStarted,
+                [](MockLock *l) { assert(!l->locked); l->locked = true; l->lockCount++; },
+                [](MockLock *l) { assert(l->locked); l->locked = false; },
+                [&]() -> int {
+                    assert(!iohidStopped); // Must NEVER touch IOHIDDevice after stop()!
+                    reportsEmitted++;
+                    return 0;
+                });
+        }
+    };
+
+    MockLock svcLock{};
+    bool destroyed = false;
+    MockBtHidSvc *slot = new MockBtHidSvc();
+    slot->destroyedFlag = &destroyed;
+
+    // 1. Active acquire -> emit -> release succeeds cleanly
+    MockBtHidSvc *held1 = tb376fc_bt_hid_acquire_service_locked(&svcLock, &slot, lockFn, unlockFn);
+    assert(held1 == slot && held1->refCount == 2);
+    assert(held1->emitReport() == 0 && held1->reportsEmitted == 1U);
+    held1->release();
+    assert(!destroyed && slot->refCount == 1);
+
+    // 2. Interleaved teardown race: injector acquires ref, stop_services nulls slot + stops + releases,
+    //    then injector tries emitReport() -> must stay alive (0 UAF), skip handleReport (-1), and free on release!
+    MockBtHidSvc *inflight = tb376fc_bt_hid_acquire_service_locked(&svcLock, &slot, lockFn, unlockFn);
+    assert(inflight != nullptr && inflight->refCount == 2);
+
+    lockFn(&svcLock);
+    MockBtHidSvc *victim = slot;
+    slot = nullptr;
+    unlockFn(&svcLock);
+    victim->stop();
+    victim->release();
+    assert(!destroyed && inflight->refCount == 1 && inflight->iohidStopped);
+
+    // Subsequent acquire sees empty slot cleanly
+    assert(tb376fc_bt_hid_acquire_service_locked(&svcLock, &slot, lockFn, unlockFn) == nullptr);
+
+    // In-flight injector safely skips handleReport (baseStarted == false) and frees last reference
+    assert(inflight->emitReport() == -1 && inflight->reportsEmitted == 1U);
+    inflight->release();
+    assert(destroyed);
+
+    // 3. Null lock edge case on mark_stopped_locked still clears baseStarted safely
+    bool startedNoLock = true;
+    tb376fc_bt_hid_mark_stopped_locked(static_cast<MockLock *>(nullptr), &startedNoLock, lockFn, unlockFn);
+    assert(!startedNoLock);
+    std::printf("[PASS] BT HID service stop/inject retain-release teardown guard (0 UAF)\n");
+}
+
 } // namespace
 
 int main() {
     testDescriptorsAndCryptoVectors();
     testScanBleHogpAndClassicHid();
+    testBtHidServiceTeardownLifecycleGuard();
     std::printf("PASS [test_bt_hid]: BT HID UNIT TESTS PASSED (ASan+UBSan clean)\n");
     return 0;
 }

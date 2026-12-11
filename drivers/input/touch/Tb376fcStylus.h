@@ -1606,6 +1606,31 @@ static inline void tb376fcStylusDockStepLevels(Tb376fcStylusDockState *st,
     tb376fcStylusDockStep(st, rawDocked, nowMs, outChanged, outStableDocked);
 }
 
+/* Gate for dispatching NT36536 dock SPI command (0x7E) strictly inside pollActiveLock_:
+ * blocks SPI writes when display sleep is pending, LPWG SPI is silenced, or stylus 0x7B
+ * resume init has not yet run + settled for TB376FC_STYLUS_DOCK_POST_INIT_SETTLE_MS. */
+static inline uint8_t tb376fcStylusShouldDispatchDockSpi(
+    uint8_t dockCmdPending,
+    uint8_t dockArmed,
+    uint8_t spiReady,
+    uint8_t liveAwake,
+    uint8_t dispSleepPending,
+    uint8_t spiSilenced,
+    uint8_t reinitPending,
+    uint64_t nowMs,
+    uint64_t lastInitMs) {
+    if (dockCmdPending == 0U || dockArmed == 0U || spiReady == 0U ||
+        liveAwake == 0U || dispSleepPending != 0U || spiSilenced != 0U ||
+        reinitPending != 0U) {
+        return 0U;
+    }
+    if (lastInitMs != 0ULL &&
+        (nowMs < lastInitMs || (nowMs - lastInitMs) < TB376FC_STYLUS_DOCK_POST_INIT_SETTLE_MS)) {
+        return 0U;
+    }
+    return 1U;
+}
+
 #ifdef __cplusplus
 }
 #endif

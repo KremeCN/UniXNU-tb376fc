@@ -473,7 +473,10 @@ struct SimUsbDevice {
     uint8_t devDesc[18] = {};
     std::vector<uint8_t> cfgDesc;
     std::vector<uint8_t> hidReport;
+    std::vector<uint8_t> hidReportDescIf0;
+    std::vector<uint8_t> hidReportDescIf1;
     bool isMsc = false;
+    uint32_t mscBlockSize = 512U;
     uint32_t lastCbwTag = 0U;
     uint8_t lastScsiOp = 0U;
     uint8_t mscStage = 0U; // 0=CBW, 1=Data, 2=CSW
@@ -673,6 +676,15 @@ struct SimXhciHw {
                         std::memcpy(dst, dev.cfgDesc.data(), n);
                         residual = dataLen - n;
                     }
+                } else if (setup[0] == 0x81U && setup[1] == 0x06U && setup[3] == 0x22U && hasData) {
+                    const uint8_t iface = setup[4];
+                    const std::vector<uint8_t> &rdesc =
+                        (iface == 1U) ? dev.hidReportDescIf1 : dev.hidReportDescIf0;
+                    uint8_t *dst = physToPtr(dataPa, dataLen);
+                    REQUIRE(dst != nullptr);
+                    const uint32_t n = (dataLen < rdesc.size()) ? dataLen : static_cast<uint32_t>(rdesc.size());
+                    if (n > 0U) std::memcpy(dst, rdesc.data(), n);
+                    residual = dataLen - n;
                 } else if (setup[0] == 0x00U && setup[1] == 0x09U) {
                     dev.configSet = setup[2];
                 } else if (setup[0] == 0x21U && setup[1] == 0x0bU) {
@@ -710,7 +722,7 @@ struct SimXhciHw {
                         std::memcpy(buf + 32U, "1.00", 4U);
                     } else if (dev.lastScsiOp == 0x25U && reqLen >= 8U) {
                         putBe32(buf + 0U, 62530623U); // ~32 GB flash drive
-                        putBe32(buf + 4U, 512U);
+                        putBe32(buf + 4U, dev.mscBlockSize);
                     }
                     dev.mscStage = 2U;
                 } else {
@@ -977,6 +989,141 @@ void testXhciHostAndMalformedDescs() {
     std::printf("[PASS] Test 5: Full DWC3 DRD + xHCI Host (CSZ=32/64, HID Kbd/Mouse, MSC BOT, Clean Teardown)\n");
 }
 
+void testMscBlockSizeAndDualMouseCompositeGuards() {
+    // 1. Supported MSC sector sizes strictly match msc_read10/msc_write10 & BOT max chunk
+    REQUIRE(!tb376fc_usb_otg_msc_block_size_supported(0U));
+    REQUIRE(!tb376fc_usb_otg_msc_block_size_supported(256U));
+    REQUIRE(tb376fc_usb_otg_msc_block_size_supported(512U));
+    REQUIRE(tb376fc_usb_otg_msc_block_size_supported(1024U));
+    REQUIRE(tb376fc_usb_otg_msc_block_size_supported(2048U));
+    REQUIRE(!tb376fc_usb_otg_msc_block_size_supported(2352U));
+    REQUIRE(tb376fc_usb_otg_msc_block_size_supported(4096U));
+    REQUIRE(!tb376fc_usb_otg_msc_block_size_supported(8192U));
+    REQUIRE(!tb376fc_usb_otg_msc_block_size_supported(16384U));
+    REQUIRE(!tb376fc_usb_otg_msc_block_size_supported(32768U));
+
+    // Standard Mouse HID Report Descriptor (Usage Page 0x01, Usage 0x02 Mouse, 3 buttons + 8b X/Y/Wheel)
+    const std::vector<uint8_t> kMouseReportDesc = {
+        0x05U, 0x01U, 0x09U, 0x02U, 0xA1U, 0x01U, 0x09U, 0x01U, 0xA1U, 0x00U,
+        0x05U, 0x09U, 0x19U, 0x01U, 0x29U, 0x03U, 0x15U, 0x00U, 0x25U, 0x01U,
+        0x95U, 0x03U, 0x75U, 0x01U, 0x81U, 0x02U, 0x95U, 0x01U, 0x75U, 0x05U, 0x81U, 0x01U,
+        0x05U, 0x01U, 0x09U, 0x30U, 0x09U, 0x31U, 0x09U, 0x38U, 0x15U, 0x81U, 0x25U, 0x7FU,
+        0x75U, 0x08U, 0x95U, 0x03U, 0x81U, 0x06U, 0xC0U, 0xC0U
+    };
+
+    SimXhciHw hw;
+    std::vector<uint8_t> arena(TB376FC_XHCI_DMA_ARENA_BYTES, 0U);
+    hw.dmaVirt = arena.data();
+    hw.dmaPhys = 0x84000000ULL;
+    hw.dmaSize = TB376FC_XHCI_DMA_ARENA_BYTES;
+
+    // Port 0: Composite Gaming Mouse (IF0 = Boot Mouse, IF1 = Non-Boot HID also exposing a Mouse collection!)
+    {
+        SimUsbDevice &d = hw.ports[0];
+        d.attached = true;
+        d.speed = TB376FC_XHCI_SPEED_FS;
+        const uint8_t dd[18] = {18, 1, 0x00, 0x02, 0, 0, 0, 64, 0x32, 0x15, 0x84, 0x00, 0x00, 0x01, 1, 2, 0, 1};
+        std::memcpy(d.devDesc, dd, 18);
+        const uint8_t rdLen = static_cast<uint8_t>(kMouseReportDesc.size());
+        d.cfgDesc = {
+            9, 2, 59, 0, 2, 1, 0, 0xa0, 50,
+            9, 4, 0, 0, 1, 0x03, 0x01, 0x02, 0,          // IF0: HID Boot Mouse
+            9, 0x21, 0x11, 0x01, 0, 1, 0x22, rdLen, 0,
+            7, 5, 0x81, 0x03, 8, 0, 1,
+            9, 4, 1, 0, 1, 0x03, 0x00, 0x00, 0,          // IF1: Non-Boot HID with duplicate Mouse descriptor
+            9, 0x21, 0x11, 0x01, 0, 1, 0x22, rdLen, 0,
+            7, 5, 0x82, 0x03, 8, 0, 1
+        };
+        d.hidReportDescIf0 = kMouseReportDesc;
+        d.hidReportDescIf1 = kMouseReportDesc;
+        hw.portsc[0] = TB376FC_XHCI_PORTSC_CCS | TB376FC_XHCI_PORTSC_PP | TB376FC_XHCI_PORTSC_CSC;
+    }
+
+    // Port 1: Positive control — Composite Keyboard + Mouse dongle (IF0 = Boot Kbd, IF1 = Non-Boot Mouse)
+    {
+        SimUsbDevice &d = hw.ports[1];
+        d.attached = true;
+        d.speed = TB376FC_XHCI_SPEED_FS;
+        const uint8_t dd[18] = {18, 1, 0x00, 0x02, 0, 0, 0, 64, 0x6d, 0x04, 0x2b, 0xc5, 0x00, 0x01, 1, 2, 0, 1};
+        std::memcpy(d.devDesc, dd, 18);
+        const uint8_t rdLen = static_cast<uint8_t>(kMouseReportDesc.size());
+        d.cfgDesc = {
+            9, 2, 59, 0, 2, 1, 0, 0xa0, 50,
+            9, 4, 0, 0, 1, 0x03, 0x01, 0x01, 0,          // IF0: HID Boot Keyboard
+            9, 0x21, 0x11, 0x01, 0, 1, 0x22, 63, 0,
+            7, 5, 0x81, 0x03, 8, 0, 4,
+            9, 4, 1, 0, 1, 0x03, 0x00, 0x00, 0,          // IF1: Non-Boot HID Mouse
+            9, 0x21, 0x11, 0x01, 0, 1, 0x22, rdLen, 0,
+            7, 5, 0x82, 0x03, 8, 0, 4
+        };
+        d.hidReportDescIf1 = kMouseReportDesc;
+        hw.portsc[1] = TB376FC_XHCI_PORTSC_CCS | TB376FC_XHCI_PORTSC_PP | TB376FC_XHCI_PORTSC_CSC;
+    }
+
+    // Port 2: MSC BOT Flash Drive (varying reported blockSize in READ_CAPACITY_10)
+    {
+        SimUsbDevice &d = hw.ports[2];
+        d.attached = true;
+        d.isMsc = true;
+        d.mscBlockSize = 32768U; // > TB376FC_USB_MSC_BOT_MAX_CHUNK (16384): must be rejected!
+        d.speed = TB376FC_XHCI_SPEED_SS;
+        const uint8_t dd[18] = {18, 1, 0x00, 0x03, 0, 0, 0, 9, 0x81, 0x07, 0x83, 0x55, 0x00, 0x01, 1, 2, 3, 1};
+        std::memcpy(d.devDesc, dd, 18);
+        d.cfgDesc = {
+            9, 2, 32, 0, 1, 1, 0, 0x80, 100,
+            9, 4, 0, 0, 2, 0x08, 0x06, 0x50, 0,
+            7, 5, 0x81, 0x02, 0x00, 0x04, 0,
+            7, 5, 0x02, 0x02, 0x00, 0x04, 0
+        };
+        hw.portsc[2] = TB376FC_XHCI_PORTSC_CCS | TB376FC_XHCI_PORTSC_PED | TB376FC_XHCI_PORTSC_PP |
+                       (TB376FC_XHCI_SPEED_SS << TB376FC_XHCI_PORTSC_SPEED_SHIFT);
+    }
+
+    Tb376fcOtgMmioOps ops = {&hw, simXhciRead32, simXhciWrite32, nullptr, nullptr, nullptr};
+    Tb376fcOtgDmaArena dma = {hw.dmaVirt, hw.dmaPhys, hw.dmaSize};
+    Tb376fcOtgBootConfig cfg = {false, false, true, false, 1000U};
+    Tb376fcOtgController ctrl;
+    tb376fc_usb_otg_controller_init(&ctrl, &cfg);
+
+    Tb376fcOtgSpmiSnapshot rdSnap;
+    std::memset(&rdSnap, 0, sizeof(rdSnap));
+    rdSnap.valid = true; rdSnap.attached = true;
+    rdSnap.polarity = TB376FC_OTG_CC_CC1; rdSnap.role = TB376FC_OTG_ROLE_SOURCE_DFP;
+    Tb376fcOtgDwc3RoSnapshot dwc3Snap;
+    REQUIRE(tb376fc_usb_otg_dwc3_probe_ro(&ops, &dwc3Snap) == TB376FC_OTG_OK);
+    tb376fc_usb_otg_eval_drd_policy(&ctrl, &rdSnap, nullptr, &dwc3Snap);
+    REQUIRE(tb376fc_usb_otg_enter_host_mode(&ctrl, &ops, &dma) == TB376FC_OTG_OK);
+    REQUIRE(tb376fc_usb_otg_xhci_enumerate_ports(&ctrl, &ops) == TB376FC_OTG_OK);
+    REQUIRE(ctrl.enumDeviceCount == 3U);
+
+    // 2. Dual-mouse composite gaming mouse MUST prune duplicate hid2 mouse endpoint!
+    REQUIRE(ctrl.devices[0].kind == TB376FC_OTG_DEV_KIND_HID_MOUSE);
+    REQUIRE(ctrl.devices[0].hidIntInEp == 0x81U);
+    REQUIRE(ctrl.devices[0].hid2Kind == TB376FC_OTG_DEV_KIND_UNKNOWN);
+    REQUIRE(ctrl.devices[0].hid2IntInEp == 0U);
+    REQUIRE(!ctrl.devices[0].hid2MouseLayout.valid);
+
+    // 3. Keyboard + Non-Boot Mouse dongle MUST still promote hid2 to HID_MOUSE!
+    REQUIRE(ctrl.devices[1].kind == TB376FC_OTG_DEV_KIND_HID_KBD);
+    REQUIRE(ctrl.devices[1].hid2Kind == TB376FC_OTG_DEV_KIND_HID_MOUSE);
+    REQUIRE(ctrl.devices[1].hid2IntInEp == 0x82U);
+    REQUIRE(ctrl.devices[1].hid2MouseLayout.valid);
+
+    // 4. MSC probe rejects unsupported block sizes (32768, 2352, 0) and accepts 4096
+    Tb376fcOtgMscInfo msc;
+    REQUIRE(tb376fc_usb_otg_xhci_msc_probe_bot(&ctrl, &ops, 2U, &msc) == TB376FC_OTG_ERR_PROTO);
+    hw.ports[2].mscBlockSize = 2352U;
+    REQUIRE(tb376fc_usb_otg_xhci_msc_probe_bot(&ctrl, &ops, 2U, &msc) == TB376FC_OTG_ERR_PROTO);
+    hw.ports[2].mscBlockSize = 0U;
+    REQUIRE(tb376fc_usb_otg_xhci_msc_probe_bot(&ctrl, &ops, 2U, &msc) == TB376FC_OTG_ERR_PROTO);
+    hw.ports[2].mscBlockSize = 4096U;
+    REQUIRE(tb376fc_usb_otg_xhci_msc_probe_bot(&ctrl, &ops, 2U, &msc) == TB376FC_OTG_OK);
+    REQUIRE(msc.blockSize == 4096U);
+
+    REQUIRE(tb376fc_usb_otg_exit_host_mode(&ctrl, &ops) == TB376FC_OTG_OK);
+    std::printf("[PASS] Test 6: MSC blockSize validation & dual-mouse composite hid2 pruning guards\n");
+}
+
 } // namespace
 
 int main() {
@@ -985,6 +1132,7 @@ int main() {
     testUcsiV2AndGlinkMux();
     testPcCableHardLatchSafety();
     testXhciHostAndMalformedDescs();
+    testMscBlockSizeAndDualMouseCompositeGuards();
     std::printf("[ALL PASS] test_usb_otg complete (%d assertions, 0 failures)\n", gAssertions);
     return 0;
 }

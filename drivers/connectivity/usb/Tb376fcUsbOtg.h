@@ -1027,6 +1027,9 @@ int tb376fc_usb_otg_xhci_enumerate_hub_ports(
     const Tb376fcOtgMmioOps *ops,
     uint32_t hubDevIndex,
     uint32_t *outDownstreamCount);
+static inline bool tb376fc_usb_otg_msc_block_size_supported(uint32_t blockSize) {
+    return (blockSize == 512U || blockSize == 1024U || blockSize == 2048U || blockSize == 4096U);
+}
 int tb376fc_usb_otg_xhci_msc_read10(
     Tb376fcOtgController *ctrl,
     const Tb376fcOtgMmioOps *ops,

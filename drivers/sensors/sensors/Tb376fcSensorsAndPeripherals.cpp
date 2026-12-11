@@ -5015,28 +5015,40 @@ int tb376fc_hid2_feed_pogo_uart_rx(const uint8_t *bytes, size_t len) {
     if (needAttach) {
         Tb376fcHid2Device *created = createAndStartDevice(rt->providerRoot, kHid2RolePogoKeyboard);
         if (created) {
+            bool adopted = false;
             IOLockLock(rt->stateLock);
-            rt->pogoDev = created;
+            if (tb376fc_hid2_pogo_should_adopt_device(
+                    rt->pogoState.physicallyDocked,
+                    rt->pogoState.handshakeComplete,
+                    (rt->pogoDev != nullptr) ? 1U : 0U) != 0) {
+                rt->pogoDev = created;
+                adopted = true;
+            }
             IOLockUnlock(rt->stateLock);
+            if (!adopted) {
+                stopAndDestroyDevice(rt->providerRoot, &created);
+            }
         }
     }
 
     Tb376fcHid2Device *dev = nullptr;
     if (ready) {
         IOLockLock(rt->stateLock);
-        if (rt->pogoState.kbdDirty) {
-            sendKbd = (tb376fc_hid2_pogo_build_kbd_report(&rt->pogoState, kbdRep) == TB376FC_HID2_OK);
-            rt->pogoState.kbdDirty = 0U;
-        }
-        if (rt->pogoState.mediaDirty) {
-            sendMed = (tb376fc_hid2_pogo_build_media_report(&rt->pogoState, medRep) == TB376FC_HID2_OK);
-            rt->pogoState.mediaDirty = 0U;
-        }
-        if (rt->pogoState.tpadDirty) {
-            sendTp = (tb376fc_hid2_pogo_build_trackpad_report(&rt->pogoState, tpRep) == TB376FC_HID2_OK);
-            rt->pogoState.tpadDirty = 0U;
-        }
-        if (rt->pogoDev) {
+        if (rt->pogoState.physicallyDocked != 0U &&
+            rt->pogoState.handshakeComplete != 0U &&
+            rt->pogoDev != nullptr) {
+            if (rt->pogoState.kbdDirty) {
+                sendKbd = (tb376fc_hid2_pogo_build_kbd_report(&rt->pogoState, kbdRep) == TB376FC_HID2_OK);
+                rt->pogoState.kbdDirty = 0U;
+            }
+            if (rt->pogoState.mediaDirty) {
+                sendMed = (tb376fc_hid2_pogo_build_media_report(&rt->pogoState, medRep) == TB376FC_HID2_OK);
+                rt->pogoState.mediaDirty = 0U;
+            }
+            if (rt->pogoState.tpadDirty) {
+                sendTp = (tb376fc_hid2_pogo_build_trackpad_report(&rt->pogoState, tpRep) == TB376FC_HID2_OK);
+                rt->pogoState.tpadDirty = 0U;
+            }
             dev = rt->pogoDev;
             dev->retain();
         }

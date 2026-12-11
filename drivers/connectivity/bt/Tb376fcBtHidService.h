@@ -26,6 +26,45 @@ int  tb376fc_bt_hid_run_selftest(uint32_t mode);
 
 #ifdef __cplusplus
 }
+
+// Zero-overhead inlined lifecycle helpers (0 B __DATA, 0 indirect calls) shared by
+// Tb376fcBtHidService.cpp (XNU IOKit) and test_bt_hid.cpp (ASan+UBSan concurrency test).
+template <typename LockT, typename SvcT, typename LockFn, typename UnlockFn>
+static inline SvcT *tb376fc_bt_hid_acquire_service_locked(
+    LockT *lk, SvcT *const *slot, LockFn &&lockFn, UnlockFn &&unlockFn) {
+    if (!lk || !slot) return nullptr;
+    lockFn(lk);
+    SvcT *svc = *slot;
+    if (svc) svc->retain();
+    unlockFn(lk);
+    return svc;
+}
+
+template <typename LockT, typename LockFn, typename UnlockFn>
+static inline void tb376fc_bt_hid_mark_stopped_locked(
+    LockT *lk, bool *baseStarted, LockFn &&lockFn, UnlockFn &&unlockFn) {
+    if (!baseStarted) return;
+    if (lk) {
+        lockFn(lk);
+        __atomic_store_n(baseStarted, false, __ATOMIC_RELEASE);
+        unlockFn(lk);
+    } else {
+        __atomic_store_n(baseStarted, false, __ATOMIC_RELEASE);
+    }
+}
+
+template <typename LockT, typename LockFn, typename UnlockFn, typename EmitFn>
+static inline int tb376fc_bt_hid_emit_locked(
+    LockT *lk, const bool *baseStarted, LockFn &&lockFn, UnlockFn &&unlockFn, EmitFn &&emitFn) {
+    if (!lk || !baseStarted) return -1;
+    lockFn(lk);
+    int rc = -1;
+    if (*baseStarted) {
+        rc = emitFn();
+    }
+    unlockFn(lk);
+    return rc;
+}
 #endif
 
 #endif // TB376FC_BT_HID_SERVICE_H

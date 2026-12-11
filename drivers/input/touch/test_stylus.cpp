@@ -786,6 +786,28 @@ static void testSuite14Rev4PalmAreaDeferAndMultiCancel() {
     assert(nOut == 1U && out[0].trackingId == 1U && out[0].tipDown == 1U && sup == 0U);
 }
 
+// Suite 15: Locked Dock SPI 0x7E Dispatch Gate vs LPWG Sleep & Resume Init Ordering
+static void testSuite15DockSpiLockAndOrderingGate() {
+    // 1. Blocked if not pending, unarmed, or SPI not ready
+    assert(tb376fcStylusShouldDispatchDockSpi(0U, 1U, 1U, 1U, 0U, 0U, 0U, 1000ULL, 900ULL) == 0U);
+    assert(tb376fcStylusShouldDispatchDockSpi(1U, 0U, 1U, 1U, 0U, 0U, 0U, 1000ULL, 900ULL) == 0U);
+    assert(tb376fcStylusShouldDispatchDockSpi(1U, 1U, 0U, 1U, 0U, 0U, 0U, 1000ULL, 900ULL) == 0U);
+
+    // 2. Blocked during display sleep / pending sleep hook / LPWG SPI silence
+    assert(tb376fcStylusShouldDispatchDockSpi(1U, 1U, 1U, 0U, 0U, 0U, 0U, 1000ULL, 900ULL) == 0U);
+    assert(tb376fcStylusShouldDispatchDockSpi(1U, 1U, 1U, 1U, 1U, 0U, 0U, 1000ULL, 900ULL) == 0U);
+    assert(tb376fcStylusShouldDispatchDockSpi(1U, 1U, 1U, 1U, 0U, 1U, 0U, 1000ULL, 900ULL) == 0U);
+
+    // 3. Blocked while stylus 0x7B resume reinit is still pending or within 20ms post-init settle
+    assert(tb376fcStylusShouldDispatchDockSpi(1U, 1U, 1U, 1U, 0U, 0U, 1U, 1000ULL, 900ULL) == 0U);
+    assert(tb376fcStylusShouldDispatchDockSpi(1U, 1U, 1U, 1U, 0U, 0U, 0U, 1019ULL, 1000ULL) == 0U);
+    assert(tb376fcStylusShouldDispatchDockSpi(1U, 1U, 1U, 1U, 0U, 0U, 0U, 999ULL, 1000ULL) == 0U);
+
+    // 4. Permitted once awake, unsilenced, reinit complete, and >= 20ms post-init settle (or initMode=0 -> lastInitMs=0)
+    assert(tb376fcStylusShouldDispatchDockSpi(1U, 1U, 1U, 1U, 0U, 0U, 0U, 1020ULL, 1000ULL) == 1U);
+    assert(tb376fcStylusShouldDispatchDockSpi(1U, 1U, 1U, 1U, 0U, 0U, 0U, 500ULL, 0ULL) == 1U);
+}
+
 }  // namespace
 
 int main() {
@@ -803,6 +825,7 @@ int main() {
     testSuite12BootArgsDescriptorAndProMotion();
     testSuite13ZeroOffsetFullGridParity();
     testSuite14Rev4PalmAreaDeferAndMultiCancel();
-    std::printf("PASS [test_stylus]: all 14 Track S1 AP501U stylus suites passed (ASan+UBSan)!\n");
+    testSuite15DockSpiLockAndOrderingGate();
+    std::printf("PASS [test_stylus]: all 15 Track S1 AP501U stylus suites passed (ASan+UBSan)!\n");
     return 0;
 }

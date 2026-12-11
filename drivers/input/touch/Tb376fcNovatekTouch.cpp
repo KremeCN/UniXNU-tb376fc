@@ -1480,7 +1480,7 @@ class Tb376fcNovatekTouchService : public TB376FC_TOUCH_BASE_CLASS {
     void syncDisplayUuidAndHidStack(bool forceLog, uint32_t elapsedSec);
     void sendStylusInitCommands(const char *reason);
     void sendStylusDockCommand(uint8_t docked);
-    void pollStylusDockHalls(uint64_t nowMs, bool panelPowered);
+    void pollStylusDockHalls(uint64_t nowMs);
     void dispatchStylusGestureAction(uint64_t nowTicks, uint64_t nowNs,
                                      const Tb376fcStylusGestureAction &act,
                                      const char *srcTag);
@@ -3052,11 +3052,12 @@ void Tb376fcNovatekTouchService::sendStylusDockCommand(uint8_t docked) {
           static_cast<unsigned>(docked ? 1U : 0U), rc, static_cast<unsigned>(polls));
 }
 
-void Tb376fcNovatekTouchService::pollStylusDockHalls(uint64_t nowMs, bool panelPowered) {
+void Tb376fcNovatekTouchService::pollStylusDockHalls(uint64_t nowMs) {
     if (stylusCfg_.enabled == 0U || !hwMapped_ || !hw_.tlmm.virt) {
         return;
     }
     // Strictly READ-ONLY TLMM IN_OUT reads for Pen Hall cluster (GPIO 157/78/129). ZERO writes!
+    // SPI 0x7E host command dispatch runs exclusively inside pollActiveLock_ after stylusReinitPending_.
     uint32_t v1 = 1U, v2 = 1U, v3 = 1U;
     if (xnuTlmmRead32(&hw_, TB376FC_STYLUS_HALL_PEN1_PHYS, &v1) != 0 ||
         xnuTlmmRead32(&hw_, TB376FC_STYLUS_HALL_PEN2_PHYS, &v2) != 0 ||
@@ -3082,11 +3083,6 @@ void Tb376fcNovatekTouchService::pollStylusDockHalls(uint64_t nowMs, bool panelP
               static_cast<unsigned>(v2 & 1U),
               static_cast<unsigned>(v3 & 1U));
         stylusDockCmdPending_ = true;
-    }
-    if (stylusDockCmdPending_ && stylusDock_.armed != 0U && spiReady_ && panelPowered &&
-        nowMs >= lastStylusInitMs_ + TB376FC_STYLUS_DOCK_POST_INIT_SETTLE_MS) {
-        stylusDockCmdPending_ = false;
-        sendStylusDockCommand(stableDocked);
     }
 }
 
@@ -7309,10 +7305,7 @@ void Tb376fcNovatekTouchService::pollLoop() {
         // Read-only 3-Hall magnetic pen-dock check (GPIO 157/78/129 active-LOW, 50 ms debounce).
         if (stylusCfg_.enabled != 0U && msSinceDockPoll_ >= 24U) {
             msSinceDockPoll_ = 0U;
-            const bool allowDockSpi = touchIsDisplayLiveAwake() &&
-                                      (__atomic_load_n(&tddiDispSleepPending_, __ATOMIC_ACQUIRE) == 0U) &&
-                                      !tb376fcTddiIsSpiSilenced(&tddiLpwg_);
-            pollStylusDockHalls(touchNowMs(), allowDockSpi);
+            pollStylusDockHalls(touchNowMs());
         }
 
         // Track A1 Tier-3B: NT36536 TDDI LPWG ({0x50,0x13}) / Deep Sleep ({0x50,0x11}) + GPIO 176 wake.
@@ -7437,7 +7430,21 @@ void Tb376fcNovatekTouchService::pollLoop() {
             }
             const uint64_t drainTicks = mach_absolute_time();
             const uint64_t drainNs = touchNowNs();
-            drainStylusBleAndTimers(drainNs / 1000000ULL, drainTicks, drainNs);
+            const uint64_t drainMs = drainNs / 1000000ULL;
+            if (tb376fcStylusShouldDispatchDockSpi(
+                    stylusDockCmdPending_ ? 1U : 0U,
+                    stylusDock_.armed,
+                    spiReady_ ? 1U : 0U,
+                    touchIsDisplayLiveAwake() ? 1U : 0U,
+                    (__atomic_load_n(&tddiDispSleepPending_, __ATOMIC_ACQUIRE) != 0U) ? 1U : 0U,
+                    tb376fcTddiIsSpiSilenced(&tddiLpwg_) ? 1U : 0U,
+                    stylusReinitPending_ ? 1U : 0U,
+                    drainMs,
+                    lastStylusInitMs_) != 0U) {
+                stylusDockCmdPending_ = false;
+                sendStylusDockCommand(stylusDock_.stableDocked);
+            }
+            drainStylusBleAndTimers(drainMs, drainTicks, drainNs);
         }
 
         uint32_t level = (touchIrqPol_ == 0U) ? 1U : 0U;

@@ -29,6 +29,9 @@
 
 namespace {
 
+inline void btHidLock(IOLock *lk) { IOLockLock(lk); }
+inline void btHidUnlock(IOLock *lk) { IOLockUnlock(lk); }
+
 void addBtHidEventDriverPersonality(OSArray *drivers, uint32_t usagePage, uint32_t usage) {
     OSDictionary *pair      = OSDictionary::withCapacity(2U);
     OSNumber     *up        = OSNumber::withNumber(static_cast<uint64_t>(usagePage), 32U);
@@ -222,12 +225,15 @@ bool Tb376fcBtHidService::start(IOService *provider) {
     if (!TB376FC_BTHID_BASE::start(provider)) {
         return false;
     }
-    baseStarted_ = true;
+    IOLockLock(reportLock_);
+    __atomic_store_n(&baseStarted_, true, __ATOMIC_RELEASE);
+    IOLockUnlock(reportLock_);
     registerService();
     return true;
 }
 
 void Tb376fcBtHidService::stop(IOService *provider) {
+    tb376fc_bt_hid_mark_stopped_locked(reportLock_, &baseStarted_, btHidLock, btHidUnlock);
     TB376FC_BTHID_BASE::stop(provider);
 }
 
@@ -240,15 +246,21 @@ void Tb376fcBtHidService::free() {
 }
 
 IOReturn Tb376fcBtHidService::emitReportGated(const uint8_t *bytes, size_t len) {
-    if (!bytes || len == 0U || !reportLock_ || !baseStarted_) return kIOReturnNotReady;
+    if (!bytes || len == 0U || !reportLock_ ||
+        !__atomic_load_n(&baseStarted_, __ATOMIC_ACQUIRE)) {
+        return kIOReturnNotReady;
+    }
     IOBufferMemoryDescriptor *mem = IOBufferMemoryDescriptor::withBytes(bytes, len, kIODirectionIn);
     if (!mem) return kIOReturnNoMemory;
-    IOReturn rc = kIOReturnSuccess;
-    IOLockLock(reportLock_);
+    IOReturn rc = kIOReturnNotReady;
+    (void)tb376fc_bt_hid_emit_locked(reportLock_, &baseStarted_, btHidLock, btHidUnlock, [&]() -> int {
 #ifdef TB376FC_WITH_ORIGINAL_HID_ABI
-    rc = handleReport(mem, kIOHIDReportTypeInput, 0U);
+        rc = handleReport(mem, kIOHIDReportTypeInput, 0U);
+#else
+        rc = kIOReturnSuccess;
 #endif
-    IOLockUnlock(reportLock_);
+        return 0;
+    });
     mem->release();
     return rc;
 }
@@ -258,6 +270,26 @@ namespace {
 static Tb376fcBtHidService *gBtKbdService   = nullptr;
 static Tb376fcBtHidService *gBtMouseService = nullptr;
 static IOLock              *gBtHidSvcLock   = nullptr;
+
+IOLock *ensureBtHidSvcLock() {
+    IOLock *lk = __atomic_load_n(&gBtHidSvcLock, __ATOMIC_ACQUIRE);
+    if (lk) return lk;
+    IOLock *fresh = IOLockAlloc();
+    if (!fresh) return nullptr;
+    IOLock *expected = nullptr;
+    if (__atomic_compare_exchange_n(&gBtHidSvcLock, &expected, fresh, false,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        return fresh;
+    }
+    IOLockFree(fresh);
+    return expected;
+}
+
+Tb376fcBtHidService *acquireBtHidService(bool isMouse) {
+    IOLock *lk = __atomic_load_n(&gBtHidSvcLock, __ATOMIC_ACQUIRE);
+    Tb376fcBtHidService *const *slot = isMouse ? &gBtMouseService : &gBtKbdService;
+    return tb376fc_bt_hid_acquire_service_locked(lk, slot, btHidLock, btHidUnlock);
+}
 
 Tb376fcBtHidService *spawnBtHidRole(IOService *root, uint32_t role) {
     Tb376fcBtHidService *dev = OSTypeAlloc(Tb376fcBtHidService);
@@ -282,36 +314,39 @@ extern "C" {
 
 int tb376fc_bt_hid_start_services(void) {
     if (!tb376fc_bt_hid_ensure_registered()) return -1;
-    if (!gBtHidSvcLock) gBtHidSvcLock = IOLockAlloc();
-    if (!gBtHidSvcLock) return -1;
+    IOLock *lk = ensureBtHidSvcLock();
+    if (!lk) return -1;
 
-    IOLockLock(gBtHidSvcLock);
+    IOLockLock(lk);
     if (gBtKbdService != nullptr && gBtMouseService != nullptr) {
-        IOLockUnlock(gBtHidSvcLock);
+        IOLockUnlock(lk);
         return 0;
     }
     IOService *root = IOService::getPlatform();
     if (!root) root = IOService::getResourceService();
     if (!root) {
-        IOLockUnlock(gBtHidSvcLock);
+        IOLockUnlock(lk);
         return -1;
     }
     if (!gBtKbdService)   gBtKbdService   = spawnBtHidRole(root, TB376FC_BTHID_ROLE_KEYBOARD);
     if (!gBtMouseService) gBtMouseService = spawnBtHidRole(root, TB376FC_BTHID_ROLE_MOUSE);
     const bool ok = (gBtKbdService != nullptr && gBtMouseService != nullptr);
-    IOLockUnlock(gBtHidSvcLock);
+    Tb376fcBtHidService *kbdSnap   = gBtKbdService;
+    Tb376fcBtHidService *mouseSnap = gBtMouseService;
+    IOLockUnlock(lk);
 
     IOLog("[tb376fc-bt-hid] services started kbd=%p mouse=%p ok=%d\n",
-          gBtKbdService, gBtMouseService, ok ? 1 : 0);
+          kbdSnap, mouseSnap, ok ? 1 : 0);
     return ok ? 0 : -1;
 }
 
 void tb376fc_bt_hid_stop_services(void) {
-    if (!gBtHidSvcLock) return;
-    IOLockLock(gBtHidSvcLock);
+    IOLock *lk = __atomic_load_n(&gBtHidSvcLock, __ATOMIC_ACQUIRE);
+    if (!lk) return;
+    IOLockLock(lk);
     Tb376fcBtHidService *kbd   = gBtKbdService;   gBtKbdService   = nullptr;
     Tb376fcBtHidService *mouse = gBtMouseService; gBtMouseService = nullptr;
-    IOLockUnlock(gBtHidSvcLock);
+    IOLockUnlock(lk);
 
     if (kbd) {
         kbd->terminate(kIOServiceRequired | kIOServiceSynchronous);
@@ -324,18 +359,27 @@ void tb376fc_bt_hid_stop_services(void) {
 }
 
 void tb376fc_bt_hid_inject_kbd(const uint8_t report[TB376FC_BT_ENG_KBD_REPORT_BYTES]) {
-    if (!report || !gBtKbdService) return;
-    (void)gBtKbdService->emitReportGated(report, TB376FC_BT_ENG_KBD_REPORT_BYTES);
+    if (!report) return;
+    Tb376fcBtHidService *svc = acquireBtHidService(false);
+    if (!svc) return;
+    (void)svc->emitReportGated(report, TB376FC_BT_ENG_KBD_REPORT_BYTES);
+    svc->release();
 }
 
 void tb376fc_bt_hid_inject_mouse(const uint8_t report[TB376FC_BT_ENG_MOUSE_REPORT_BYTES]) {
-    if (!report || !gBtMouseService) return;
-    (void)gBtMouseService->emitReportGated(report, TB376FC_BT_ENG_MOUSE_REPORT_BYTES);
+    if (!report) return;
+    Tb376fcBtHidService *svc = acquireBtHidService(true);
+    if (!svc) return;
+    (void)svc->emitReportGated(report, TB376FC_BT_ENG_MOUSE_REPORT_BYTES);
+    svc->release();
 }
 
 void tb376fc_bt_hid_inject_consumer(const uint8_t report[TB376FC_BT_ENG_CONS_REPORT_BYTES]) {
-    if (!report || !gBtKbdService) return;
-    (void)gBtKbdService->emitReportGated(report, TB376FC_BT_ENG_CONS_REPORT_BYTES);
+    if (!report) return;
+    Tb376fcBtHidService *svc = acquireBtHidService(false);
+    if (!svc) return;
+    (void)svc->emitReportGated(report, TB376FC_BT_ENG_CONS_REPORT_BYTES);
+    svc->release();
 }
 
 int tb376fc_bt_hid_run_selftest(uint32_t mode) {

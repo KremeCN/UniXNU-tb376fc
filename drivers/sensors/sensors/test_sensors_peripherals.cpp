@@ -1441,6 +1441,35 @@ void testPostSpringBoardOrientSync() {
     }
 }
 
+void testPogoHotUnplugAdoptGuard() {
+    Tb376fcHid2PogoState st{};
+    tb376fc_hid2_pogo_init(&st);
+
+    // Undocked -> must not adopt
+    CHECK(tb376fc_hid2_pogo_should_adopt_device(st.physicallyDocked, st.handshakeComplete, 0U) == 0);
+
+    // Docked without handshake -> must not adopt
+    tb376fc_hid2_pogo_set_plug_state(&st, 1);
+    CHECK(tb376fc_hid2_pogo_should_adopt_device(st.physicallyDocked, st.handshakeComplete, 0U) == 0);
+
+    // Docked + valid DOCK_HELLO handshake -> ready to adopt iff no existing pogoDev
+    const uint8_t helloPay[5] = {0x76U, 0x03U, 0x01U, 0x02U, 0x01U};
+    uint8_t frame[16]{};
+    size_t frameLen = 0U;
+    CHECK(tb376fc_hid2_pogo_encode_frame(
+              TB376FC_HID2_POGO_PKT_DOCK_HELLO, helloPay, sizeof(helloPay),
+              frame, sizeof(frame), &frameLen) == TB376FC_HID2_OK);
+    CHECK(tb376fc_hid2_pogo_feed_bytes(&st, frame, frameLen) == TB376FC_HID2_OK);
+    CHECK(tb376fc_hid2_pogo_should_adopt_device(st.physicallyDocked, st.handshakeComplete, 0U) == 1);
+    CHECK(tb376fc_hid2_pogo_should_adopt_device(st.physicallyDocked, st.handshakeComplete, 1U) == 0);
+
+    // Simulate hot-unplug racing while createAndStartDevice() ran unlocked ->
+    // re-checking under stateLock MUST reject adoption so the caller tears down created!
+    tb376fc_hid2_pogo_set_plug_state(&st, 0);
+    CHECK(st.physicallyDocked == 0U && st.handshakeComplete == 0U);
+    CHECK(tb376fc_hid2_pogo_should_adopt_device(st.physicallyDocked, st.handshakeComplete, 0U) == 0);
+}
+
 } // namespace
 
 int main() {
@@ -1459,6 +1488,7 @@ int main() {
     testSmartCoverWakeInterlocksAndReconcile();
     testBootFlatOrientResolve();
     testPostSpringBoardOrientSync();
+    testPogoHotUnplugAdoptGuard();
     std::printf("PASS [test_sensors_peripherals]: 10/10 suites (Hall RO, NT36536 Stylus, QSH Accel/Gyro/ALS, Pogo Kbd/Trackpad, Safety/Descriptors, Landscape 0xFF0C 0x64..0x6A, 15000ms Standby+Wake & 0.1-lux ALS, Lid-Wake replay + 80ms hold, Cover-Open Wake Interlocks/Retries/Resync/Reconcile/Debounce, Boot-Flat & Post-SB Orient Sync) passed!\n");
     return 0;
 }
