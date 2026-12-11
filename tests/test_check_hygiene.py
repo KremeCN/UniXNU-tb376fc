@@ -1,0 +1,230 @@
+#!/usr/bin/env python3
+"""Unit tests for tools/check_hygiene.py.
+
+Synthetic violation fixtures are constructed programmatically so this test file
+itself remains 100% clean when scanned by check_hygiene.py without exclusions.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT / "tools"))
+
+import check_hygiene  # noqa: E402
+
+
+class TestCheckHygiene(unittest.TestCase):
+    def test_clean_hardware_and_spec_tokens_allowed(self) -> None:
+        clean_samples = [
+            "/* SM8735P Adreno 825 GPU RBBM/CP/GMEM driver */",
+            "const uint32_t clk_mhz = 680; // 680 MHz, PM8550 rail, 24 MHz QTimer",
+            "enum PowerState { P0 = 0, P1 = 1, P2 = 2, P3 = 3, P4 = 4 };",
+            "/* Display P3 gamut, P010 / P016 YUV, FP16 / FP32 / FP64, VP9, BPP24 */",
+            "/* Vulkan formats: R8, R16, R16Unorm, R16Float, R32Float, R8G8B8A8 */",
+            "/* ARM64 / ARM64e, I2C, SPI, QUP5, QUP12, USB3, GPIO135, DP1.4, HBR3 */",
+            "/* Compatible with Apple M4 / iPad Pro M4 and AdrenoMetal M4.8 -> M5.0 */",
+            "/* Upstream reference: PR #77, PR #79, PR #84, issue #123 */",
+            "/* Standard POSIX paths: /dev/null, /dev/zero, /dev/urandom, $HOME/work */",
+            "/* Timestamp 01:25:07, IPv6 fe80::1, C++ std::vector, UUID 550e8400-e29b-41d4-a716-446655440000 */",
+            "/* Placeholder command: fastboot -s <serial> boot boot.img_template */",
+            "/* Placeholder command: adb -s $DEVICE_SERIAL shell uname -a */",
+            "/* Waveforms and wavetables for audio DSP, phase-locked loop (PLL) */",
+        ]
+        joined = "\n".join(clean_samples)
+        violations = check_hygiene.scan_text(joined, "drivers/gpu/adreno_rbbm.cpp")
+        self.assertEqual(violations, [], f"Unexpected false positives: {violations}")
+
+    def test_blocks_sprint_and_phase_leaks_in_text(self) -> None:
+        cases = [
+            ("p" + "14-section-a/usb-dp", "sprint-section-path"),
+            ("p" + "15-complete/gpu-metal", "sprint-phase-dir"),
+            ("p" + "14-final-production", "sprint-phase-dir"),
+            ("m" + "10-" + "p" + "3-complete", "sprint-milestone-dir"),
+            ("m" + "4-1/extracted", "sprint-milestone-dir"),
+            ("p" + "2s2 bringup", "sprint-phase-stage"),
+            ("offline-" + "sprint notes", "sprint-offline-run"),
+            ("over" + "night job", "sprint-batch-run"),
+            ("daytime-" + "r" + "18 log", "sprint-daytime-run"),
+            ("standby-" + "t4/audio", "sprint-standby-track"),
+            ("standby-" + "p2/sensors", "sprint-standby-track"),
+            ("Wa" + "ve 3 rollout", "sprint-wave"),
+            ("Wa" + "ve6 patch", "sprint-wave"),
+            ("spri" + "nt-4 cleanup", "sprint-numbered"),
+            ("see #" + "2321 for details", "internal-board-ref"),
+            ("see #" + "1945 discussion", "internal-board-ref"),
+            ("extern void tb376fc_dp_audio_" + "p" + "15_init(void);", "phase-tag-delimited"),
+            ("class Tb376fcDpAudio" + "P" + "15Device {};", "phase-tag-symbol"),
+            ("static bool " + "p" + "15CamGpuSyncOn(void);", "phase-tag-symbol"),
+            ("static void " + "p" + "28BcsSetSessionHook(void);", "phase-tag-symbol"),
+            ("static IMP g" + "P" + "28OrigSetSession;", "phase-tag-symbol"),
+            ("class Tb376fcAudio2" + "P" + "7Device {};", "phase-tag-symbol"),
+            ("void tb376fc_audio_" + "p" + "7_start(void);", "phase-tag-single-delimited"),
+            ("Milestone " + "M" + "9 complete", "milestone-tag"),
+            ("Milestone " + "M" + "10 target", "milestone-tag"),
+            ("Run " + "R" + "18-A passed", "run-tag"),
+            ("Run " + "R" + "22 verified", "run-tag"),
+            ("Run " + "R" + "28-C clean", "run-tag"),
+            ("checked " + "r" + "28c output", "run-tag"),
+            ("checked " + "r" + "3b-rot capture", "run-tag"),
+        ]
+        for sample, expected_rule in cases:
+            with self.subTest(sample=sample):
+                violations = check_hygiene.scan_text(sample, "docs/notes.md")
+                rules = {v.rule for v in violations}
+                self.assertIn(
+                    expected_rule,
+                    rules,
+                    f"Expected rule {expected_rule!r} for {sample!r}, got {violations}",
+                )
+
+    def test_blocks_sprint_leaks_in_filenames(self) -> None:
+        bad_paths = [
+            "drivers/audio/Tb376fcDpAudio" + "P" + "15.cpp",
+            "drivers/camera/Tb376fcCamera" + "P" + "14Core.cpp",
+            "docs/daytime-" + "r" + "19-notes.md",
+            "drivers/power/standby-" + "t1/keys.cpp",
+            "drivers/gpu/libAdreno.a",
+            "docs/capture.png",
+            "out/boot.img",
+            "firmware/restore." + "ipsw",
+        ]
+        for rel in bad_paths:
+            with self.subTest(rel=rel):
+                violations = check_hygiene.scan_path_name(rel)
+                self.assertTrue(
+                    len(violations) > 0,
+                    f"Expected path violation for {rel!r}",
+                )
+
+    def test_blocks_privacy_and_machine_leaks(self) -> None:
+        cases = [
+            ("path = /ho" + "me/alice/project/src", "privacy-home-path"),
+            ("path = /Us" + "ers/bob/Desktop", "privacy-home-path"),
+            ("path = C:\\Us" + "ers\\carol\\repo", "privacy-home-path"),
+            ("disk = /d" + "ev/nvme0n1p2", "privacy-block-device"),
+            ("disk = /d" + "ev/sda1", "privacy-block-device"),
+            ("disk = /d" + "ev/disk3s1", "privacy-block-device"),
+            ("mac = aa:bb:" + "cc:dd:ee:ff", "privacy-mac-address"),
+            ("mac = 01-23-" + "45-67-89-ab", "privacy-mac-address"),
+            ("ad" + "b -s ZX9912AB shell id", "privacy-cli-serial"),
+            ("fast" + "boot -s DEV123456 boot", "privacy-cli-serial"),
+            ("img = iPad_18.0_Restore." + "ipsw", "privacy-ipsw-ref"),
+            ("-----BEG" + "IN RSA PRIVATE KEY-----", "privacy-private-key"),
+        ]
+        for sample, expected_rule in cases:
+            with self.subTest(sample=sample):
+                violations = check_hygiene.scan_text(sample, "tools/script.sh")
+                rules = {v.rule for v in violations}
+                self.assertIn(
+                    expected_rule,
+                    rules,
+                    f"Expected rule {expected_rule!r} for {sample!r}, got {violations}",
+                )
+
+    def test_gitignore_wildcard_ipsw_not_flagged(self) -> None:
+        violations = check_hygiene.scan_text("*.ipsw\n*.img\n*.bin\n", ".gitignore")
+        self.assertEqual(violations, [])
+
+    def test_blocks_binary_magic_and_nul_blobs(self) -> None:
+        blobs = [
+            ("macho_le64", b"\xcf\xfa\xed\xfe" + b"\x00" * 60),
+            ("macho_fat", b"\xca\xfe\xba\xbe" + b"\x00" * 60),
+            ("android_boot", b"ANDROID!" + b"\x00" * 60),
+            ("elf", b"\x7fELF" + b"\x00" * 60),
+            ("archive", b"!<arch>\n" + b"foo/" + b" " * 56),
+            ("png", b"\x89PNG\r\n\x1a\n" + b"\x00" * 32),
+            ("zip_ipsw", b"PK\x03\x04" + b"\x00" * 32),
+            ("pe_uefi", b"MZ" + b"\x00" * 58 + (64).to_bytes(4, "little") + b"PE\x00\x00"),
+            ("nul_blob", b"hello\x00world"),
+        ]
+        for name, data in blobs:
+            with self.subTest(blob=name):
+                violations = check_hygiene.check_binary_magic(data, f"drivers/{name}.txt")
+                self.assertTrue(
+                    any(v.rule == "binary-blob" for v in violations),
+                    f"Expected binary-blob violation for {name}, got {violations}",
+                )
+
+    def test_extra_forbidden_env_and_cli(self) -> None:
+        secret = "SecretHost" + "Token42"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "docs").mkdir()
+            (root / "docs" / "clean.md").write_text(
+                f"Configured for {secret} locally.\n", encoding="utf-8"
+            )
+
+            # Without extra-forbidden, synthetic token passes.
+            _, clean_v = check_hygiene.scan_repository(root)
+            self.assertEqual(clean_v, [])
+
+            # With extra-forbidden via TB376FC_EXTRA_FORBIDDEN, token is blocked (case-insensitive).
+            env = dict(os.environ)
+            env["TB376FC_EXTRA_FORBIDDEN"] = "other_token:" + secret.lower()
+            proc = subprocess.run(
+                [sys.executable, str(REPO_ROOT / "tools" / "check_hygiene.py"), "--root", str(root), "--json"],
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertEqual(proc.returncode, 1)
+            payload = json.loads(proc.stdout)
+            self.assertFalse(payload["ok"])
+            self.assertTrue(any(v["rule"] == "extra-forbidden" for v in payload["violations"]))
+
+    def test_commit_msg_check(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            msg_file = Path(td) / "COMMIT_EDITMSG"
+            msg_file.write_text(
+                "feat(audio): add DisplayPort audio driver\n\n# Comment with " + "P" + "15 ignored\n",
+                encoding="utf-8",
+            )
+            rc_ok = check_hygiene.main(["--check-commit-msg", str(msg_file), "--quiet"])
+            self.assertEqual(rc_ok, 0)
+
+            msg_file.write_text(
+                "fix: port " + "P" + "15 change from #" + "2321\n",
+                encoding="utf-8",
+            )
+            buf = io.StringIO()
+            with contextlib.redirect_stderr(buf):
+                rc_bad = check_hygiene.main(["--check-commit-msg", str(msg_file), "--quiet"])
+            self.assertEqual(rc_bad, 1)
+            self.assertIn("internal-board-ref", buf.getvalue())
+
+    def test_staged_mode_in_git_repo(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            subprocess.run(["git", "-C", str(root), "init", "-b", "main"], check=True, capture_output=True)
+            (root / "good.c").write_text("int ok = 1;\n", encoding="utf-8")
+            (root / "bad.c").write_text("/* " + "P" + "14 leak */\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "add", "good.c"], check=True, capture_output=True)
+
+            # Staged only sees good.c -> PASS
+            count_staged, v_staged = check_hygiene.scan_repository(root, staged_only=True)
+            self.assertEqual(count_staged, 1)
+            self.assertEqual(v_staged, [])
+
+            # Full repo scan sees untracked bad.c -> FAIL
+            count_all, v_all = check_hygiene.scan_repository(root, staged_only=False)
+            self.assertEqual(count_all, 2)
+            self.assertTrue(len(v_all) > 0)
+
+    def test_repository_itself_is_clean(self) -> None:
+        count, violations = check_hygiene.scan_repository(REPO_ROOT)
+        self.assertGreaterEqual(count, 3)
+        self.assertEqual(violations, [], f"Repository has hygiene violations: {violations}")
+
+
+if __name__ == "__main__":
+    unittest.main()

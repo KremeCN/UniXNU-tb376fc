@@ -1,0 +1,574 @@
+#!/usr/bin/env python3
+"""Repository hygiene checker for UniXNU-tb376fc.
+
+Enforces clean open-source standards before every commit:
+  1. Blocks internal sprint/phase naming leaks in file paths, symbols, logs,
+     comments, and documentation while preserving genuine hardware/ARM/spec
+     identifiers (e.g. MHz, PM8550, RBBM, P0..P4, P010, ARM64, I2C, SPI,
+     USB3, GPIO, DP1.4, FP16, R16, R32, M4, M5.0, PR #77).
+  2. Blocks privacy and machine-specific leaks using generic patterns only
+     (home directory paths, host block devices, MAC addresses, hardcoded CLI
+     device serials, concrete IPSW filenames, private keys, and optional local
+     tokens via TB376FC_EXTRA_FORBIDDEN).
+  3. Blocks compiled binaries, Mach-O/ELF/PE/archive/Android-boot blobs,
+     images, logs, crash dumps, and IPSW artifacts from entering the tree.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Iterable, Sequence
+
+# Directories never walked when running outside git ls-files.
+SKIP_DIRS = frozenset({".git", "__pycache__", "build", "out", ".cache", ".venv"})
+
+# Artifact extensions that must never be committed to the source repository.
+FORBIDDEN_EXTENSIONS = frozenset(
+    {
+        ".a",
+        ".bin",
+        ".bmp",
+        ".crash",
+        ".dll",
+        ".dmg",
+        ".dylib",
+        ".efi",
+        ".elf",
+        ".fd",
+        ".fv",
+        ".img",
+        ".ips",
+        ".ipsw",
+        ".jpeg",
+        ".jpg",
+        ".kext",
+        ".log",
+        ".ngpuadd2",
+        ".o",
+        ".obj",
+        ".otgr",
+        ".panic",
+        ".pcap",
+        ".pcapng",
+        ".pcm",
+        ".pe32",
+        ".pkg",
+        ".png",
+        ".ppm",
+        ".raw",
+        ".so",
+        ".tar",
+        ".tgz",
+        ".trustcache",
+        ".wav",
+        ".xz",
+        ".yuv",
+        ".zip",
+        ".zst",
+    }
+)
+
+# Magic byte prefixes indicating binary/firmware/media blobs.
+BINARY_MAGIC_PREFIXES: tuple[tuple[bytes, str], ...] = (
+    (b"\xfe\xed\xfa\xce", "Mach-O 32-bit BE binary"),
+    (b"\xce\xfa\xed\xfe", "Mach-O 32-bit LE binary"),
+    (b"\xfe\xed\xfa\xcf", "Mach-O 64-bit BE binary"),
+    (b"\xcf\xfa\xed\xfe", "Mach-O 64-bit LE binary"),
+    (b"\xca\xfe\xba\xbe", "Mach-O universal/fat binary"),
+    (b"\xbe\xba\xfe\xca", "Mach-O universal/fat binary"),
+    (b"\xca\xfe\xba\xbf", "Mach-O 64-bit universal/fat binary"),
+    (b"\xbf\xba\xfe\xca", "Mach-O 64-bit universal/fat binary"),
+    (b"ANDROID!", "Android boot image"),
+    (b"\x7fELF", "ELF binary"),
+    (b"!<arch>\n", "static archive (.a)"),
+    (b"\x89PNG\r\n\x1a\n", "PNG image"),
+    (b"\xff\xd8\xff", "JPEG image"),
+    (b"PK\x03\x04", "ZIP/IPSW archive"),
+    (b"\x1f\x8b\x08", "gzip archive"),
+    (b"\xfd7zXZ\x00", "XZ archive"),
+    (b"\x28\xb5\x2f\xfd", "Zstandard archive"),
+    (b"bplist00", "binary property list"),
+)
+
+# Text & path regex rules: (rule_id, description, compiled_regex)
+HYGIENE_RULES: tuple[tuple[str, str, re.Pattern[str]], ...] = (
+    # --- Internal sprint / phase / workflow leak rules ---
+    (
+        "sprint-section-path",
+        "internal sprint section tag",
+        re.compile(r"(?i)(?<![a-z0-9])p\d+-section-[a-z0-9]+(?![a-z0-9])"),
+    ),
+    (
+        "sprint-phase-dir",
+        "internal phase directory/image tag",
+        re.compile(
+            r"(?i)(?<![a-z0-9])p\d+-(?:complete|final-production|over"
+            r"night|daytime|candidate)(?![a-z0-9])"
+        ),
+    ),
+    (
+        "sprint-milestone-dir",
+        "internal milestone directory tag",
+        re.compile(r"(?i)(?<![a-z0-9])m\d+-(?:p\d+|\d+)(?![a-z0-9])"),
+    ),
+    (
+        "sprint-phase-stage",
+        "internal phase-stage tag",
+        re.compile(r"(?i)(?<![a-z0-9])p\d+s\d+(?![a-z0-9])"),
+    ),
+    (
+        "sprint-offline-run",
+        "internal offline bringup tag",
+        re.compile(r"(?i)(?<![a-z0-9])offline[-_ ]" r"sprint(?![a-z0-9])"),
+    ),
+    (
+        "sprint-batch-run",
+        "internal batch run tag",
+        re.compile(r"(?i)(?<![a-z0-9])over" r"night(?![a-z0-9])"),
+    ),
+    (
+        "sprint-daytime-run",
+        "internal daytime run tag",
+        re.compile(r"(?i)(?<![a-z0-9])daytime[-_]r\d+[a-z]?(?![a-z0-9])"),
+    ),
+    (
+        "sprint-standby-track",
+        "internal standby track tag",
+        re.compile(r"(?i)(?<![a-z0-9])standby[-_][tp]\d+(?![a-z0-9])"),
+    ),
+    (
+        "sprint-wave",
+        "internal wave tag",
+        re.compile(r"(?i)(?<![a-z0-9])wave[-_ ]?\d+(?![a-z0-9])"),
+    ),
+    (
+        "sprint-numbered",
+        "internal numbered sprint tag",
+        re.compile(r"(?i)(?<![a-z0-9])sprint[-_ ]?\d+(?![a-z0-9])"),
+    ),
+    (
+        "internal-board-ref",
+        "internal message board reference",
+        re.compile(r"(?<![0-9a-fA-F&/])#[1-9][0-9]{3,4}(?![0-9a-fA-F])"),
+    ),
+    (
+        "phase-tag-delimited",
+        "internal double-digit phase tag",
+        re.compile(r"(?<![A-Za-z0-9])[Pp][1-3][0-9](?![A-Za-z0-9])"),
+    ),
+    (
+        "phase-tag-symbol",
+        "internal phase suffix/prefix in identifier",
+        re.compile(
+            r"(?:(?<=[a-z0-9])(?<![A-Z])P(?:[5-9]|[1-3][0-9])(?=[A-Z_.\-/]|$))"
+            r"|(?:(?<![A-Za-z0-9])[Pp][1-3][0-9](?=[A-Z]))"
+        ),
+    ),
+    (
+        "phase-tag-single-delimited",
+        "internal single-digit phase tag on bringup identifier",
+        re.compile(
+            r"(?i)(?<![a-z0-9])(?:tb376fc|boot|audio|disp|display|cam|camera|gpu|usb|dp|pmap)"
+            r"(?:[-_][a-z0-9]+)*[-_]p[5-9](?![a-z0-9])"
+        ),
+    ),
+    (
+        "milestone-tag",
+        "internal milestone tag",
+        re.compile(
+            r"(?:(?<![A-Za-z0-9])[Mm](?:[89]|1[0-9])(?![A-Za-z0-9]))"
+            r"|(?:(?<=[a-z])M(?:[89]|1[0-9])(?=[A-Z_.\-/]|$))"
+        ),
+    ),
+    (
+        "run-tag",
+        "internal hardware run tag",
+        re.compile(
+            r"(?:(?<![A-Za-z0-9])[Rr](?:1[7-9]|2[0-9]|3[01])(?:[-_]?[A-Fa-f])?(?![A-Za-z0-9]))"
+            r"|(?:(?<![A-Za-z0-9])r\d+[a-f][-_](?:rot|cam|dp|e2e|sim|fast|live|prod|boot)(?![A-Za-z0-9]))"
+        ),
+    ),
+    # --- Privacy & machine-specific leak rules (generic patterns only) ---
+    (
+        "privacy-home-path",
+        "machine-specific user home directory path",
+        re.compile(
+            r"(?:(?<![A-Za-z0-9_])/(?:home|Users)/[A-Za-z0-9._-]+(?:/|(?=$|[\s'\"`)\]}:;,\r\n])))"
+            r"|(?i:(?<![A-Za-z0-9_])[A-Z]:\\Users\\[A-Za-z0-9._-]+)"
+        ),
+    ),
+    (
+        "privacy-block-device",
+        "host disk/partition device path",
+        re.compile(
+            r"(?<![A-Za-z0-9_])/dev/(?:nvme\d+n\d+(?:p\d+)?|sd[a-z]\d*|hd[a-z]\d*|"
+            r"disk\d+(?:s\d+)?|mmcblk\d+(?:p\d+)?)(?![A-Za-z0-9_])"
+        ),
+    ),
+    (
+        "privacy-mac-address",
+        "literal MAC address",
+        re.compile(
+            r"(?:(?<![0-9a-fA-F:])(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}(?![0-9a-fA-F:]))"
+            r"|(?:(?<![0-9a-fA-F-])(?:[0-9a-fA-F]{2}-){5}[0-9a-fA-F]{2}(?![0-9a-fA-F-]))"
+        ),
+    ),
+    (
+        "privacy-cli-serial",
+        "hardcoded device serial in adb/fastboot command",
+        re.compile(r"(?i)\b(?:adb|fastboot)\s+-s\s+(?![<$%])[A-Za-z0-9]{6,32}\b"),
+    ),
+    (
+        "privacy-ipsw-ref",
+        "concrete IPSW filename or path",
+        re.compile(r"(?i)(?<![*])[A-Za-z0-9_.,-]+\.ipsw(?![A-Za-z0-9_])"),
+    ),
+    (
+        "privacy-private-key",
+        "embedded private key material",
+        re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----"),
+    ),
+)
+
+
+@dataclass(frozen=True)
+class Violation:
+    path: str
+    line: int
+    rule: str
+    message: str
+    snippet: str = ""
+
+    def format(self) -> str:
+        loc = f"{self.path}:{self.line}" if self.line > 0 else self.path
+        if self.snippet:
+            return f"{loc}: [{self.rule}] {self.message} ({self.snippet})"
+        return f"{loc}: [{self.rule}] {self.message}"
+
+
+def parse_extra_forbidden(raw: str | None) -> tuple[str, ...]:
+    """Parse colon/comma/newline-delimited local forbidden tokens."""
+    if not raw:
+        return ()
+    tokens: list[str] = []
+    for part in re.split(r"[:,\n\r]+", raw):
+        tok = part.strip()
+        if tok:
+            tokens.append(tok)
+    return tuple(dict.fromkeys(tokens))
+
+
+def check_binary_magic(data: bytes, rel_path: str) -> list[Violation]:
+    """Detect binary/firmware/media blobs from raw file bytes."""
+    violations: list[Violation] = []
+    if not data:
+        return violations
+
+    for magic, desc in BINARY_MAGIC_PREFIXES:
+        if data.startswith(magic):
+            violations.append(
+                Violation(
+                    path=rel_path,
+                    line=0,
+                    rule="binary-blob",
+                    message=f"forbidden binary artifact ({desc})",
+                )
+            )
+            return violations
+
+    # PE/COFF/UEFI executable ("MZ" header with valid PE signature or NUL bytes).
+    if len(data) >= 64 and data.startswith(b"MZ"):
+        pe_off = int.from_bytes(data[60:64], "little")
+        if 64 <= pe_off <= len(data) - 4 and data[pe_off : pe_off + 4] == b"PE\x00\x00":
+            violations.append(
+                Violation(
+                    path=rel_path,
+                    line=0,
+                    rule="binary-blob",
+                    message="forbidden binary artifact (PE/UEFI executable)",
+                )
+            )
+            return violations
+
+    if b"\x00" in data[:8192]:
+        violations.append(
+            Violation(
+                path=rel_path,
+                line=0,
+                rule="binary-blob",
+                message="file contains NUL bytes (binary blob)",
+            )
+        )
+    return violations
+
+
+def scan_path_name(
+    rel_path: str,
+    extra_forbidden: Sequence[str] = (),
+) -> list[Violation]:
+    """Check a repository-relative path for forbidden extensions or naming leaks."""
+    violations: list[Violation] = []
+    norm = rel_path.replace("\\", "/")
+    suffix = Path(norm).suffix.lower()
+    if suffix in FORBIDDEN_EXTENSIONS:
+        violations.append(
+            Violation(
+                path=norm,
+                line=0,
+                rule="forbidden-extension",
+                message=f"forbidden artifact extension '{suffix}'",
+            )
+        )
+
+    for rule_id, desc, pattern in HYGIENE_RULES:
+        m = pattern.search(norm)
+        if m:
+            violations.append(
+                Violation(
+                    path=norm,
+                    line=0,
+                    rule=f"path-{rule_id}",
+                    message=f"forbidden {desc} in path",
+                    snippet=m.group(0),
+                )
+            )
+
+    norm_lower = norm.lower()
+    for token in extra_forbidden:
+        if token.lower() in norm_lower:
+            violations.append(
+                Violation(
+                    path=norm,
+                    line=0,
+                    rule="path-extra-forbidden",
+                    message="matched TB376FC_EXTRA_FORBIDDEN token in path",
+                )
+            )
+    return violations
+
+
+def scan_text(
+    text: str,
+    rel_path: str,
+    extra_forbidden: Sequence[str] = (),
+) -> list[Violation]:
+    """Scan UTF-8 text content line-by-line for hygiene violations."""
+    violations: list[Violation] = []
+    norm = rel_path.replace("\\", "/")
+    extra_lower = [tok.lower() for tok in extra_forbidden]
+
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        for rule_id, desc, pattern in HYGIENE_RULES:
+            m = pattern.search(line)
+            if m:
+                violations.append(
+                    Violation(
+                        path=norm,
+                        line=lineno,
+                        rule=rule_id,
+                        message=f"forbidden {desc}",
+                        snippet=m.group(0),
+                    )
+                )
+        if extra_lower:
+            low = line.lower()
+            for tok in extra_lower:
+                if tok in low:
+                    violations.append(
+                        Violation(
+                            path=norm,
+                            line=lineno,
+                            rule="extra-forbidden",
+                            message="matched TB376FC_EXTRA_FORBIDDEN token",
+                        )
+                    )
+    return violations
+
+
+def scan_file(
+    file_path: Path,
+    rel_path: str,
+    extra_forbidden: Sequence[str] = (),
+) -> list[Violation]:
+    """Scan a single file (path, binary magic, and text rules)."""
+    violations = scan_path_name(rel_path, extra_forbidden=extra_forbidden)
+    if file_path.is_symlink() or not file_path.is_file():
+        return violations
+
+    data = file_path.read_bytes()
+    bin_violations = check_binary_magic(data, rel_path.replace("\\", "/"))
+    if bin_violations:
+        violations.extend(bin_violations)
+        return violations
+
+    text = data.decode("utf-8", errors="replace")
+    violations.extend(scan_text(text, rel_path, extra_forbidden=extra_forbidden))
+    return violations
+
+
+def discover_files(root: Path, staged_only: bool = False) -> list[Path]:
+    """Return repository files to inspect (git-aware when .git is present)."""
+    git_dir = root / ".git"
+    if git_dir.exists():
+        if staged_only:
+            cmd = [
+                "git",
+                "-C",
+                str(root),
+                "diff",
+                "--cached",
+                "--name-only",
+                "--diff-filter=ACMR",
+                "-z",
+            ]
+        else:
+            cmd = [
+                "git",
+                "-C",
+                str(root),
+                "ls-files",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+                "-z",
+            ]
+        proc = subprocess.run(cmd, capture_output=True, check=True)
+        rel_paths = [
+            p.decode("utf-8", errors="surrogateescape")
+            for p in proc.stdout.split(b"\x00")
+            if p
+        ]
+        result: list[Path] = []
+        for rel in sorted(set(rel_paths)):
+            full = root / rel
+            if full.is_file() and not full.is_symlink():
+                result.append(full)
+        return result
+
+    if staged_only:
+        raise RuntimeError("--staged requires a git repository")
+
+    files: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
+        for fname in sorted(filenames):
+            full = Path(dirpath) / fname
+            if full.is_file() and not full.is_symlink():
+                files.append(full)
+    return files
+
+
+def scan_repository(
+    root: Path,
+    staged_only: bool = False,
+    extra_forbidden: Sequence[str] = (),
+) -> tuple[int, list[Violation]]:
+    """Scan all selected files under root. Returns (files_scanned, violations)."""
+    files = discover_files(root, staged_only=staged_only)
+    violations: list[Violation] = []
+    for full in files:
+        rel = full.relative_to(root).as_posix()
+        violations.extend(scan_file(full, rel, extra_forbidden=extra_forbidden))
+    return len(files), violations
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    default_root = Path(__file__).resolve().parent.parent
+    parser = argparse.ArgumentParser(
+        description="Check repository for sprint/phase leaks, privacy leaks, and binary blobs."
+    )
+    parser.add_argument(
+        "--root",
+        type=Path,
+        default=default_root,
+        help="Repository root to scan (default: parent of tools/).",
+    )
+    parser.add_argument(
+        "--staged",
+        action="store_true",
+        help="Scan only git staged files.",
+    )
+    parser.add_argument(
+        "--check-commit-msg",
+        type=Path,
+        default=None,
+        help="Scan a commit message file instead of the repository tree.",
+    )
+    parser.add_argument(
+        "--extra-forbidden",
+        default="",
+        help="Extra colon/comma-separated forbidden tokens (merged with TB376FC_EXTRA_FORBIDDEN).",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="Emit machine-readable JSON output.",
+    )
+    parser.add_argument(
+        "--quiet",
+        action="store_true",
+        help="Suppress summary output when clean.",
+    )
+    args = parser.parse_args(argv)
+
+    env_extra = parse_extra_forbidden(os.environ.get("TB376FC_EXTRA_FORBIDDEN"))
+    cli_extra = parse_extra_forbidden(args.extra_forbidden)
+    extra_tokens = tuple(dict.fromkeys((*env_extra, *cli_extra)))
+
+    if args.check_commit_msg is not None:
+        if not args.check_commit_msg.is_file():
+            print(f"error: commit message file not found: {args.check_commit_msg}", file=sys.stderr)
+            return 2
+        raw_msg = args.check_commit_msg.read_text(encoding="utf-8", errors="replace")
+        # Strip git comment lines starting with '#'
+        filtered = "\n".join(
+            "" if line.lstrip().startswith("#") else line for line in raw_msg.splitlines()
+        )
+        violations = scan_text(filtered, "COMMIT_MSG", extra_forbidden=extra_tokens)
+        files_scanned = 1
+    else:
+        root = args.root.resolve()
+        if not root.is_dir():
+            print(f"error: root directory not found: {root}", file=sys.stderr)
+            return 2
+        try:
+            files_scanned, violations = scan_repository(
+                root,
+                staged_only=args.staged,
+                extra_forbidden=extra_tokens,
+            )
+        except (OSError, RuntimeError, subprocess.CalledProcessError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+
+    if args.as_json:
+        payload = {
+            "ok": len(violations) == 0,
+            "files_scanned": files_scanned,
+            "violations": [asdict(v) for v in violations],
+        }
+        print(json.dumps(payload, indent=2))
+    else:
+        if violations:
+            for v in violations:
+                print(v.format(), file=sys.stderr)
+            print(
+                f"FAIL: {len(violations)} hygiene violation(s) across {files_scanned} file(s).",
+                file=sys.stderr,
+            )
+        elif not args.quiet:
+            print(f"PASS: {files_scanned} file(s) scanned, 0 hygiene violations.")
+
+    return 0 if not violations else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
