@@ -20,16 +20,18 @@
   m47_sync::OwnMemo _ownMemo;
   CpuProfFront _cpuProf;
  }
-@@ -5370,15 +5374,31 @@
+@@ -5370,15 +5374,33 @@
    _cpuProf.objcOwnCalls+=1;
   }
  }
 +- (void)tbBumpWrittenSurfaceSeedsOnce {
-+ std::lock_guard<std::mutex> lock(_writtenSeedLock);
-+ if(_writtenSeedsBumped)return;
-+ _writtenSeedsBumped=true;
 + std::vector<IOSurfaceRef> surfaces;
-+ surfaces.swap(_writtenSeedSurfaces);
++ {
++  std::lock_guard<std::mutex> lock(_writtenSeedLock);
++  if(_writtenSeedsBumped)return;
++  _writtenSeedsBumped=true;
++  surfaces.swap(_writtenSeedSurfaces);
++ }
 + for(IOSurfaceRef s : surfaces) {
 +  if(IOSurfaceLock(s,0,nullptr)==KERN_SUCCESS) {
 +   IOSurfaceUnlock(s,0,nullptr);
@@ -53,7 +55,7 @@
  }
  - (void)watchTexture:(NBTexture *)texture {
   const uint8_t *bytes=texture.surface?(const uint8_t *)IOSurfaceGetBaseAddress(texture.surface):(const uint8_t *)texture.buffer.wrapped;
-@@ -5866,6 +5886,9 @@
+@@ -5866,6 +5888,9 @@
   traceThread(3);
   frontStage(traceNumber,self.commitIndex,8);
   const uint64_t flushed=self.failedLocally?0:flushSurfacesTb(_writtenSurfaces,_writtenWrappedBuffers,true);
@@ -63,7 +65,7 @@
   frontStage(traceNumber,self.commitIndex,9,flushed,(uint32_t)_writtenSurfaces.count);
   if(_dumpAppIndex) {
    if(self.status==MTLCommandBufferStatusCompleted)for(NSDictionary *read in _dumpPassReads)dumpPrint(_dumpAppIndex,read);
-@@ -6018,6 +6041,26 @@
+@@ -6018,6 +6043,26 @@
     _pinnedSurfaces.insert(_pinnedSurfaces.end(),toPin.begin(),toPin.end());
    }
   }
@@ -90,7 +92,7 @@
   ENCODE([self submit]);
   encodeFlush();
   // Bounded 2 ms GPU wait on camera client IOSurface writers so Ring-1 camera frames finish
-@@ -6026,8 +6069,11 @@
+@@ -6026,8 +6071,11 @@
    encodeDrain();
    if(!self.failedLocally && _handle) {
     gTbCamGpuFlushes.fetch_add(1,std::memory_order_relaxed);
