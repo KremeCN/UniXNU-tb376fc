@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Unified host test, header syntax, and repository hygiene runner for UniXNU-tb376fc.
 
-Compiles and executes all 46 standalone driver ASan+UBSan suites, strict ISO C11/C++17
+Compiles and executes all 47 standalone driver ASan+UBSan suites, strict ISO C11/C++17
 header checks, and repository hygiene gates strictly inside a temporary directory
 (leaving zero build artifacts in the working tree).
 """
@@ -193,7 +193,7 @@ def _build_registry() -> list[SuiteSpec]:
             name="test_qcom_ipc_smmu",
             subsystem="common",
             kind="test",
-            description="QCOM IPC/SMMU page-table unmap flush, sync fail-closed & rollback (6 tests)",
+            description="QCOM IPC/SMMU page-table, EXIDS SMR, IPCC, GLINK, SMEM & DRV2 RPMh (14 tests)",
             needs_shared=("qcom_ipc",),
             defines=("TB376FC_IPC2_HOST_TEST=1",),
             includes=("drivers/common",),
@@ -221,7 +221,7 @@ def _build_registry() -> list[SuiteSpec]:
             name="test_mic_tx",
             subsystem="audio",
             kind="test",
-            description="WCD939x/SWR2/VA-TX microphone capture & SPF TX graph (4 suites)",
+            description="WCD939x/SWR2/VA-TX microphone capture & SPF TX graph (6 suites)",
             defines=("TB376FC_MIC_HOST_TEST=1",),
             includes=("drivers/audio", "drivers/common"),
             sources=(
@@ -238,7 +238,7 @@ def _build_registry() -> list[SuiteSpec]:
             name="test_smart_battery",
             subsystem="power",
             kind="test",
-            description="Smart Battery, SPMI RO, GLINK firewall, 45W PD & PWR1 ring (12 suites)",
+            description="Smart Battery, SPMI RO, GLINK firewall, 45W PD & PWR1 ring (13 suites)",
             defines=("TB376FC_PWR_HOST_TEST=1",),
             includes=("drivers/power", "drivers/common"),
             sources=(
@@ -262,7 +262,7 @@ def _build_registry() -> list[SuiteSpec]:
             name="test_vpu",
             subsystem="power",
             kind="test",
-            description="Iris 3.3 VPU unclocked barrier, PAS ELF, HFI v4 & PC prep (5 suites)",
+            description="Iris 3.3 VPU unclocked barrier, PAS ELF, HFI v4 & PC prep (7 suites)",
             defines=("TB376FC_VPU_HOST_TEST=1",),
             includes=("drivers/power", "drivers/common"),
             sources=(
@@ -275,12 +275,12 @@ def _build_registry() -> list[SuiteSpec]:
             ),
         ),
 
-        # --- Storage (1 suite) ---
+        # --- Storage (2 suites) ---
         SuiteSpec(
             name="test_ufs_storage",
             subsystem="storage",
             kind="test",
-            description="UFS 4.0 QD=8 fast read, write-firewall & VerifiedRoot (9 suites)",
+            description="UFS 4.0 QD=8 fast read, write-firewall, quiesce & VerifiedRoot (10 suites)",
             needs_shared=("verified_root",),
             extra_flags=("-Wno-deprecated-declarations",),
             defines=("TB376FC_UFS_HOST_TEST=1",),
@@ -462,7 +462,7 @@ def _build_registry() -> list[SuiteSpec]:
             name="test_usb_otg",
             subsystem="connectivity/usb",
             kind="test",
-            description="USB-OTG DRD, SPMI Type-C CC, UCSI v2 & xHCI host (5 suites)",
+            description="USB-OTG DRD, SPMI Type-C CC, UCSI v2 & xHCI host (7 tests)",
             defines=("TB376FC_OTG_HOST_TEST=1",),
             includes=("drivers/connectivity/usb",),
             sources=(
@@ -474,7 +474,7 @@ def _build_registry() -> list[SuiteSpec]:
             name="test_usb_net_dbg",
             subsystem="connectivity/usb",
             kind="test",
-            description="USB DebugLog framed packetizer & CDC-NCM NTB16 (10 tests)",
+            description="USB DebugLog framed packetizer & CDC-NCM NTB16 (13 tests)",
             extra_flags=("-Wno-unused-parameter",),
             defines=("TB376FC_USB_HOST_TEST=1",),
             includes=("drivers/connectivity/usb", "drivers/audio", "drivers/common"),
@@ -492,7 +492,7 @@ def _build_registry() -> list[SuiteSpec]:
             name="test_sdcard",
             subsystem="connectivity/sdcard",
             kind="test",
-            description="SDCC2 SDHCI hotplug, block I/O & S2Idle (8 suites)",
+            description="SDCC2 SDHCI hotplug, block I/O & S2Idle (9 suites)",
             includes=("drivers/connectivity/sdcard",),
             sources=(
                 "drivers/connectivity/sdcard/Tb376fcSdcardCore.cpp",
@@ -521,7 +521,7 @@ def _build_registry() -> list[SuiteSpec]:
             name="test_promotion",
             subsystem="display/dpu",
             kind="test",
-            description="Adaptive 120 Hz ProMotion, VBlank guard & 2-stage latch timer (17 tests)",
+            description="Adaptive 120 Hz ProMotion, VBlank guard & 2-stage latch timer (19 tests)",
             includes=("drivers/display/dpu",),
             sources=("drivers/display/dpu/test_promotion.cpp",),
         ),
@@ -547,7 +547,7 @@ def _build_registry() -> list[SuiteSpec]:
             name="test_dp_ext",
             subsystem="display/dp",
             kind="test",
-            description="DP Alt-Mode external display, PM & DP Audio (11 suites)",
+            description="DP Alt-Mode external display, PM & DP Audio (12 suites)",
             defines=("TB376FC_DP_HOST_TEST=1",),
             includes=("drivers/display/dp", "drivers/connectivity/usb", "drivers/common"),
             sources=(
@@ -560,7 +560,7 @@ def _build_registry() -> list[SuiteSpec]:
             name="test_usb_dp",
             subsystem="display/dp",
             kind="test",
-            description="USB-OTG + DP Alt-Mode + Hub/Dock integration (10 suites)",
+            description="USB-OTG + DP Alt-Mode + Hub/Dock integration (11 suites)",
             defines=("TB376FC_OTG_HOST_TEST=1", "TB376FC_DP_HOST_TEST=1"),
             includes=("drivers/display/dp", "drivers/connectivity/usb", "drivers/common"),
             sources=(
@@ -666,7 +666,7 @@ def _build_registry() -> list[SuiteSpec]:
             name="test_gpu_metal_addon",
             subsystem="gpu",
             kind="test",
-            description="AdrenoMetal, Turnip, metal2vulkan & Lock Screen clock 14-suite host verifier",
+            description="AdrenoMetal, Turnip, metal2vulkan & Lock Screen clock 20-suite host verifier",
             extra_flags=("-O2", "-pthread"),
             includes=("drivers/gpu/metal",),
             sources=("drivers/gpu/metal/test_gpu_addon.cpp",),
@@ -678,7 +678,7 @@ def _build_registry() -> list[SuiteSpec]:
             name="test_imu",
             subsystem="sensors",
             kind="test",
-            description="ADSP QSH IMU, FastRPC sensorspd, ALS & Hall QSH (11 suites)",
+            description="ADSP QSH IMU, FastRPC sensorspd, ALS & Hall QSH (12 suites)",
             defines=("TB376FC_IMU_HOST_TEST=1",),
             includes=("drivers/sensors/imu", "drivers/sensors/sensors"),
             sources=("drivers/sensors/imu/Tb376fcImu.cpp", "drivers/sensors/imu/test_imu.cpp"),
@@ -695,7 +695,7 @@ def _build_registry() -> list[SuiteSpec]:
             name="test_sensors_peripherals",
             subsystem="sensors",
             kind="test",
-            description="Hall RO, cover-open wake, boot-flat & post-SB orient sync (9 suites)",
+            description="Hall RO, cover-open wake, boot-flat & post-SB orient sync (11 suites)",
             defines=("TB376FC_HID2_HOST_TEST=1",),
             includes=("drivers/sensors/sensors",),
             sources=(
@@ -709,7 +709,7 @@ def _build_registry() -> list[SuiteSpec]:
             name="test_tap_wake",
             subsystem="input",
             kind="test",
-            description="Tap-to-Wake & SmartCover interlock (8 assertions)",
+            description="Tap-to-Wake & SmartCover interlock (9 assertions)",
             includes=("drivers/input/touch",),
             sources=("drivers/input/touch/test_tap_wake.cpp",),
         ),
@@ -725,7 +725,7 @@ def _build_registry() -> list[SuiteSpec]:
             name="test_tddi_lpwg",
             subsystem="input",
             kind="test",
-            description="NT36536 TDDI LPWG & sleep-teardown guard (9 suites)",
+            description="NT36536 TDDI LPWG & sleep-teardown guard (11 suites)",
             includes=("drivers/input/touch",),
             sources=("drivers/input/touch/test_tddi_lpwg.cpp",),
         ),

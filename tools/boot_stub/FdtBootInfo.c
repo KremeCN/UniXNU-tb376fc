@@ -77,6 +77,8 @@ FBI_STATUS fbi_parse(const void *fdt, size_t max_readable, FBI_INFO *out)
         (uintptr_t)out > UINTPTR_MAX - sizeof(*out)) {
         return FBI_ARGUMENT;
     }
+    /* MD_SEC_CONTEXT_V2.Fdt carries info.fdt_pages as both the exact DTB header
+     * pointer and a 4 KiB page-aligned external region, so require 4 KiB alignment. */
     if (((uintptr_t)fdt & 4095u) != 0) {
         return FBI_ALIGNMENT;
     }

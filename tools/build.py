@@ -52,6 +52,17 @@ STACK_CHK_FORBIDDEN = frozenset(
         "___stack_chk_guard",
     }
 )
+WC_FORBIDDEN_BUILTINS = frozenset(
+    {
+        "_bzero",
+        "___bzero",
+        "_memset",
+        "_memcpy",
+        "_memmove",
+        "_bcopy",
+    }
+)
+WC_AUDITED_COMPONENTS = frozenset({"gpu-kmd"})
 
 # Disassembly audit patterns for freestanding kernel code (no FP/SIMD, no dc zva).
 INSN_LINE_RE = re.compile(r"^\s*[0-9a-fA-F]+:\s+(.*)$")
@@ -926,6 +937,19 @@ def build_kernel_component(
     ot_ar = run_cmd([tc.otool, "-l", archive_path], env=env)
     if "__mod_init_func" in ot_ar or "__mod_term_func" in ot_ar:
         raise BuildError(f"Archive safety gate FAIL ({archive_path.name}): __mod_init_func present")
+
+    # Write-combining builtin safety gate on WC-sensitive kernel archives (matches tools/pack.py).
+    if comp.name in WC_AUDITED_COMPONENTS:
+        nm_u_ar = {
+            ln.strip()
+            for ln in run_cmd([tc.nm, "-j", "-u", archive_path], env=env).splitlines()
+            if ln.strip() and not ln.strip().endswith(":")
+        }
+        bad_wc = sorted(nm_u_ar & WC_FORBIDDEN_BUILTINS)
+        if bad_wc:
+            raise BuildError(
+                f"Archive safety gate FAIL ({archive_path.name}): WC-unsafe builtin import(s) {bad_wc}"
+            )
 
     rel = str(archive_path.relative_to(out_dir))
     rec = ArtifactRecord(

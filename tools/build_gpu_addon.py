@@ -6,10 +6,10 @@ Builds strictly from UniXNU-tb376fc/patches/{adreno-metal,turnip,metal2vulkan}/,
 UniXNU-tb376fc/drivers/gpu/metal/, and external upstream checkouts (--unixnu-root,
 --mesa-src, --mesa-build, --sdk-root, --bridge-archive):
   - libvulkan_freedreno.dylib (Mesa A8xx + patches/turnip/0001..0004)
-  - NativeAdrenoMetal bundle (UniXNU AdrenoMetal + patches/adreno-metal/0001..0009
+  - NativeAdrenoMetal bundle (UniXNU AdrenoMetal + patches/adreno-metal/0001..0012
     + drivers/gpu/metal/{Tb376fcIos27MetalShim.mm,Tb376fcLockScreenClockFix.h}
     + libNativeMetalBridge_pac.a built with patches/metal2vulkan/0001 +
-      patches/adreno-metal/{0007,0009})
+      patches/adreno-metal/{0007,0009,0010,0011} + patched shaders/scanout_convert.ll)
   - gpuaddon.bin (deterministic NGPUADD2 archive)
   - trustcache.bin (deterministic 3-module v2 TrustCache)
   - gpu-addon-manifest.json (verification manifest, zero host paths)
@@ -29,7 +29,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import re
 import shlex
 import shutil
 import struct
@@ -314,6 +313,50 @@ def _read_patch_series(patch_dir: Path) -> list[Path]:
     return sorted(patch_dir.glob("*.patch"))
 
 
+def _collect_patch_targets(
+    patch_files: list[Path],
+    initial_rels: tuple[str, ...] = (),
+) -> tuple[set[str], set[str], bytes]:
+    """Compute (precopy_rels, patched_rels, concat_bytes) across an ordered patch series.
+
+    Tracks files newly created by earlier patches (`--- /dev/null` -> `+++ b/<rel>`) in
+    `created_rels` so a later patch modifying that newly created file is not added to
+    `precopy_rels` (where copying from the unpatched upstream checkout would fail).
+    """
+    precopy_rels: set[str] = set(initial_rels)
+    patched_rels: set[str] = set(initial_rels)
+    created_rels: set[str] = set()
+    hash_in = bytearray()
+    for pf in patch_files:
+        txt = pf.read_text(encoding="utf-8")
+        hash_in.extend(txt.encode("utf-8"))
+        lines = txt.splitlines()
+        for idx, ln in enumerate(lines):
+            if not ln.startswith("--- ") or idx + 1 >= len(lines):
+                continue
+            nxt = lines[idx + 1]
+            if not nxt.startswith("+++ "):
+                continue
+            raw_old = ln[4:].split("\t", 1)[0].strip()
+            raw_new = nxt[4:].split("\t", 1)[0].strip()
+            if raw_old == "/dev/null":
+                if raw_new.startswith("b/"):
+                    rel = raw_new[2:]
+                    if rel != "/dev/null":
+                        patched_rels.add(rel)
+                        if rel not in precopy_rels:
+                            created_rels.add(rel)
+            elif raw_old.startswith("a/"):
+                old_rel = raw_old[2:]
+                if old_rel != "/dev/null" and old_rel not in created_rels:
+                    precopy_rels.add(old_rel)
+                if raw_new.startswith("b/"):
+                    new_rel = raw_new[2:]
+                    if new_rel != "/dev/null":
+                        patched_rels.add(new_rel)
+    return precopy_rels, patched_rels, bytes(hash_in)
+
+
 def run_host_asan_suite(work_dir: Path) -> str:
     host_cxx = resolve_tool("g++", [Path("/usr/bin")], required=False) or resolve_tool("clang++", [Path("/usr/bin")])
     assert host_cxx is not None
@@ -438,22 +481,18 @@ def build_turnip(
     if not patch_files:
         raise AddonBuildError("No patches found under patches/turnip/")
 
-    patched_rels: set[str] = set()
-    patch_hash_in = bytearray()
-    for pf in patch_files:
-        txt = pf.read_text(encoding="utf-8")
-        patch_hash_in.extend(txt.encode("utf-8"))
-        for m in re.finditer(r"^\+\+\+ b/(.+)$", txt, re.M):
-            patched_rels.add(m.group(1).split("\t")[0])
-    tu_build_id = sha256_bytes(bytes(patch_hash_in))[:32]
+    precopy_rels, patched_rels, patch_hash_bytes = _collect_patch_targets(patch_files)
+    tu_build_id = sha256_bytes(patch_hash_bytes)[:32]
 
-    for rel in sorted(patched_rels):
+    for rel in sorted(precopy_rels):
         src_f = mesa_src / rel
         if not src_f.is_file():
             raise AddonBuildError(f"Missing Mesa source file for Turnip patch: {src_f}")
         dst = src_tree / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src_f, dst)
+    for rel in sorted(patched_rels - precopy_rels):
+        (src_tree / rel).parent.mkdir(parents=True, exist_ok=True)
 
     for pf in patch_files:
         r = subprocess.run(["patch", "-p1", "--fuzz=0", "-i", str(pf)], cwd=src_tree, capture_output=True, text=True)
@@ -610,7 +649,7 @@ def build_turnip(
         if sym not in nm_out:
             raise AddonBuildError(f"Missing required exported symbol {sym} in Turnip dylib")
 
-    nm_dev_u = subprocess.check_output([str(nm_bin), "-u", str(tdir / "tu_device.cc.o")], text=True)
+    nm_dev_u = subprocess.check_output([str(nm_bin), "-j", "-u", str(tdir / "tu_device.cc.o")], text=True)
     if "build_id_find_nhdr_for_addr" in nm_dev_u:
         raise AddonBuildError("tu_device.cc.o fell back to runtime build_id lookup")
 
@@ -620,6 +659,116 @@ def build_turnip(
         flush=True,
     )
     return signed_dylib, v_turnip, tu_build_id, patch_files
+
+
+BRIDGE_FORBIDDEN_RAW_PAC_UNDEFS: frozenset[str] = frozenset(
+    {
+        "_pthread_create",
+        "__tlv_atexit",
+        "_atexit",
+        "___cxa_atexit",
+        "__dyld_register_func_for_add_image",
+        "__Unwind_Backtrace",
+        "_dlsym",
+    }
+)
+
+
+BRIDGE_PATCH_MARKERS: dict[str, tuple[tuple[str, ...], tuple[bytes, ...]]] = {
+    "0007": (
+        ("_nmb_buffer_imported_alias",),
+        (),
+    ),
+    "0009": (
+        ("copy_readable",),
+        (b"host copy destination range overflows",),
+    ),
+    "0010": (
+        (),
+        (b"rotate_texels_words", b"rotate_texels_bytes", b"rotated pass texture"),
+    ),
+    "0011": (
+        ("flush_for_commit", "refresh_for_cpu_read"),
+        (),
+    ),
+    "0013": (
+        (),
+        (
+            b"undeclared render target load blit",
+            b"undeclared render target store blit",
+            b"undeclared render target scratch",
+        ),
+    ),
+}
+
+
+def audit_bridge_archive(
+    bridge_archive: Path,
+    nm_bin: Path,
+    patch_names: list[str] | None = None,
+) -> dict[str, object]:
+    """Verify libNativeMetalBridge_pac.a is PAC-safe and contains all required Rust bridge patches."""
+    if not bridge_archive.is_file():
+        raise AddonBuildError(f"Missing bridge archive: {bridge_archive}")
+
+    if patch_names is None:
+        patch_names = [p.name for p in _read_patch_series(REPO_ROOT / "patches/adreno-metal")]
+
+    nm_all = subprocess.check_output([str(nm_bin), str(bridge_archive)], text=True)
+    nm_lines = nm_all.splitlines()
+    outlined = sum(1 for ln in nm_lines if "OUTLINED_FUNCTION" in ln)
+    if outlined != 0:
+        raise AddonBuildError(
+            f"Bridge archive {bridge_archive} contains {outlined} OUTLINED_FUNCTION symbol(s); "
+            "rebuild with -C llvm-args=-enable-machine-outliner=never"
+        )
+
+    defined_text = "\n".join(
+        ln for ln in nm_lines
+        if ln.strip() and not ln.strip().endswith(":") and " U " not in ln and " u " not in ln
+    )
+
+    nm_u_raw = subprocess.check_output([str(nm_bin), "-j", "-u", str(bridge_archive)], text=True)
+    undef_syms = {ln.strip() for ln in nm_u_raw.splitlines() if ln.strip() and not ln.strip().endswith(":")}
+    raw_pac = sorted(undef_syms & BRIDGE_FORBIDDEN_RAW_PAC_UNDEFS)
+    if raw_pac:
+        raise AddonBuildError(
+            f"Bridge archive {bridge_archive} has unrenamed raw PAC callback undef(s): {raw_pac}; "
+            "apply the 7 _nmb_pac_* llvm-objcopy renames"
+        )
+
+    raw_bytes = bridge_archive.read_bytes()
+    has_patch = lambda pfx: any(name.startswith(pfx) for name in patch_names)
+
+    missing_syms: list[str] = []
+    missing_markers: list[str] = []
+    verified_patches: list[str] = []
+    for patch_id, (req_syms, req_bytes) in BRIDGE_PATCH_MARKERS.items():
+        if not has_patch(f"{patch_id}-"):
+            continue
+        verified_patches.append(patch_id)
+        for sym in req_syms:
+            if sym not in defined_text:
+                missing_syms.append(f"{sym} ({patch_id})")
+        for needle in req_bytes:
+            if needle not in raw_bytes:
+                missing_markers.append(f"{needle.decode('ascii')} ({patch_id})")
+
+    if missing_syms or missing_markers:
+        details = ", ".join(missing_syms + missing_markers)
+        patch_list = ",".join(verified_patches)
+        raise AddonBuildError(
+            f"Stale or incomplete --bridge-archive {bridge_archive}: missing required Rust bridge markers: {details}. "
+            f"Rebuild libNativeMetalBridge_pac.a with patches/adreno-metal/{{{patch_list}}} + patched shaders/scanout_convert.ll."
+        )
+
+    pac_undefs = sorted(s for s in undef_syms if "nmb_pac" in s)
+    return {
+        "outlined_functions": 0,
+        "raw_pac_undefs": 0,
+        "pac_undefs": pac_undefs,
+        "verified_patches": verified_patches,
+    }
 
 
 def build_metal_plugin(
@@ -649,19 +798,22 @@ def build_metal_plugin(
     if not patch_files:
         raise AddonBuildError("No patches found under patches/adreno-metal/")
 
-    patched_rels: set[str] = {"NativeAdrenoMetalPlugin.mm", "NativeBridgeMetalFrontend.mm"}
-    for pf in patch_files:
-        txt = pf.read_text(encoding="utf-8")
-        for m in re.finditer(r"^\+\+\+ b/(.+)$", txt, re.M):
-            patched_rels.add(m.group(1).split("\t")[0])
+    audit_bridge_archive(bridge_archive, nm_bin, [p.name for p in patch_files])
 
-    for rel in sorted(patched_rels):
+    precopy_rels, patched_rels, _ = _collect_patch_targets(
+        patch_files,
+        initial_rels=("NativeAdrenoMetalPlugin.mm", "NativeBridgeMetalFrontend.mm"),
+    )
+
+    for rel in sorted(precopy_rels):
         src_f = uni_am / rel
         if not src_f.is_file():
             raise AddonBuildError(f"Missing AdrenoMetal source file for patch: {src_f}")
         dst = mdir / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src_f, dst)
+    for rel in sorted(patched_rels - precopy_rels):
+        (mdir / rel).parent.mkdir(parents=True, exist_ok=True)
 
     for pf in patch_files:
         r = subprocess.run(["patch", "-p1", "--fuzz=0", "-i", str(pf)], cwd=mdir, capture_output=True, text=True)

@@ -36,6 +36,7 @@ SKIP_DIRS = frozenset({".git", "__pycache__", "build", "out", ".cache", ".venv"}
 FORBIDDEN_EXTENSIONS = frozenset(
     {
         ".a",
+        ".air",
         ".bin",
         ".bmp",
         ".crash",
@@ -53,6 +54,7 @@ FORBIDDEN_EXTENSIONS = frozenset(
         ".jpg",
         ".kext",
         ".log",
+        ".metallib",
         ".ngpuadd2",
         ".o",
         ".obj",
@@ -98,6 +100,8 @@ BINARY_MAGIC_PREFIXES: tuple[tuple[bytes, str], ...] = (
     (b"\xfd7zXZ\x00", "XZ archive"),
     (b"\x28\xb5\x2f\xfd", "Zstandard archive"),
     (b"bplist00", "binary property list"),
+    (b"BC\xc0\xde", "LLVM/AIR bitcode"),
+    (b"MTLB", "Apple Metal library"),
 )
 
 # Text & path regex rules: (rule_id, description, compiled_regex)
@@ -196,6 +200,7 @@ HYGIENE_RULES: tuple[tuple[str, str, re.Pattern[str]], ...] = (
         re.compile(
             r"(?:(?<![A-Za-z0-9])[Rr](?:1[7-9]|2[0-9]|3[01])(?:[-_]?[A-Fa-f])?(?![A-Za-z0-9]))"
             r"|(?:(?<![A-Za-z0-9])r\d+[a-f][-_](?:rot|cam|dp|e2e|sim|fast|live|prod|boot)(?![A-Za-z0-9]))"
+            r"|(?i:(?<![A-Za-z0-9])r-oss\d+[a-z]?(?![A-Za-z0-9]))"
         ),
     ),
     # --- Privacy & machine-specific leak rules (generic patterns only) ---
@@ -300,7 +305,7 @@ def check_binary_magic(data: bytes, rel_path: str) -> list[Violation]:
             )
             return violations
 
-    if b"\x00" in data[:8192]:
+    if b"\x00" in data:
         violations.append(
             Violation(
                 path=rel_path,
@@ -484,9 +489,25 @@ def scan_file(
     rel_path: str,
     extra_forbidden: Sequence[str] = (),
 ) -> list[Violation]:
-    """Scan a single file (path, binary magic, and text rules)."""
+    """Scan a single file or symlink (path, symlink target, binary magic, and text rules)."""
     violations = scan_path_name(rel_path, extra_forbidden=extra_forbidden)
-    if file_path.is_symlink() or not file_path.is_file():
+    if file_path.is_symlink():
+        try:
+            target = os.readlink(file_path)
+        except OSError:
+            return violations
+        for v in scan_text(target, rel_path, extra_forbidden=extra_forbidden):
+            violations.append(
+                Violation(
+                    path=v.path,
+                    line=0,
+                    rule=f"symlink-{v.rule}",
+                    message=f"{v.message} in symlink target",
+                    snippet=v.snippet,
+                )
+            )
+        return violations
+    if not file_path.is_file():
         return violations
 
     data = file_path.read_bytes()
@@ -535,7 +556,7 @@ def discover_files(root: Path, staged_only: bool = False) -> list[Path]:
         result: list[Path] = []
         for rel in sorted(set(rel_paths)):
             full = root / rel
-            if full.is_file() and not full.is_symlink():
+            if full.is_symlink() or full.is_file():
                 result.append(full)
         return result
 
@@ -544,10 +565,19 @@ def discover_files(root: Path, staged_only: bool = False) -> list[Path]:
 
     files: list[Path] = []
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
+        kept_dirs: list[str] = []
+        for d in sorted(dirnames):
+            if d in SKIP_DIRS:
+                continue
+            dfull = Path(dirpath) / d
+            if dfull.is_symlink():
+                files.append(dfull)
+            else:
+                kept_dirs.append(d)
+        dirnames[:] = kept_dirs
         for fname in sorted(filenames):
             full = Path(dirpath) / fname
-            if full.is_file() and not full.is_symlink():
+            if full.is_symlink() or full.is_file():
                 files.append(full)
     return files
 

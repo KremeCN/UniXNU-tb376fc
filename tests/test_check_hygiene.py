@@ -79,6 +79,8 @@ class TestCheckHygiene(unittest.TestCase):
             ("Run " + "R" + "28-C clean", "run-tag"),
             ("checked " + "r" + "28c output", "run-tag"),
             ("checked " + "r" + "3b-rot capture", "run-tag"),
+            ("verified " + "R" + "-OSS10 image", "run-tag"),
+            ("checked " + "r" + "-oss7b smoke", "run-tag"),
         ]
         for sample, expected_rule in cases:
             with self.subTest(sample=sample):
@@ -99,6 +101,8 @@ class TestCheckHygiene(unittest.TestCase):
             "drivers/gpu/libAdreno.a",
             "docs/capture.png",
             "out/boot.img",
+            "drivers/gpu/shader.air",
+            "drivers/gpu/default.metallib",
             "firmware/restore." + "ipsw",
         ]
         for rel in bad_paths:
@@ -148,7 +152,10 @@ class TestCheckHygiene(unittest.TestCase):
             ("png", b"\x89PNG\r\n\x1a\n" + b"\x00" * 32),
             ("zip_ipsw", b"PK\x03\x04" + b"\x00" * 32),
             ("pe_uefi", b"MZ" + b"\x00" * 58 + (64).to_bytes(4, "little") + b"PE\x00\x00"),
+            ("llvm_air", b"BC\xc0\xde" + b"\x01\x02\x03\x04"),
+            ("metallib", b"MTLB" + b"\x01\x02\x03\x04"),
             ("nul_blob", b"hello\x00world"),
+            ("late_nul_blob", b"A" * 10000 + b"\x00" + b"B" * 64),
         ]
         for name, data in blobs:
             with self.subTest(blob=name):
@@ -275,6 +282,27 @@ class TestCheckHygiene(unittest.TestCase):
         for path in allowed:
             with self.subTest(path=path):
                 self.assertEqual(check_hygiene.scan_path_name(path), [])
+
+    def test_symlink_target_scanned_for_leaks(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "docs").mkdir()
+            (root / "docs" / "real.md").write_text("Clean doc.\n", encoding="utf-8")
+            os.symlink("real.md", root / "docs" / "clean_link.md")
+
+            # Clean relative symlink passes.
+            count_ok, v_ok = check_hygiene.scan_repository(root)
+            self.assertEqual(count_ok, 2)
+            self.assertEqual(v_ok, [])
+
+            # Symlink pointing to a user home directory is caught without dereferencing.
+            os.symlink("/ho" + "me/alice/secret/file.txt", root / "docs" / "bad_link.txt")
+            count_bad, v_bad = check_hygiene.scan_repository(root)
+            self.assertEqual(count_bad, 3)
+            self.assertTrue(
+                any(v.rule == "symlink-privacy-home-path" for v in v_bad),
+                f"Expected symlink-privacy-home-path violation, got {v_bad}",
+            )
 
     def test_repository_itself_is_clean(self) -> None:
         count, violations = check_hygiene.scan_repository(REPO_ROOT)

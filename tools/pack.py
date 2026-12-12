@@ -136,11 +136,32 @@ DEFAULT_VERIFY_BOOT_ARGS: tuple[str, ...] = (
 PROD_FORBIDDEN_TEST_KEYS: tuple[str, ...] = (
     "tb376fc-loop-timeout",
     "tb376fc-audio-hw-mute",
+    "tb376fc-audio-qa",
+    "tb376fc-audio-test",
     "tb376fc-dp-audio-tone",
+    "tb376fc-dp-aud-sim",
+    "tb376fc-dp-sim",
     "tb376fc-fbcap-preclean",
     "tb376fc-e2e-probe",
     "tb376fc-cam-cbar",
     "tb376fc-fbcap",
+    "tb376fc-rot-diag",
+    "tb376fc-icon-vfs",
+    "tb376fc-disk-diag",
+    "tb376fc-is-diag",
+    "tb376fc-lifs-diag",
+    "tb376fc-union-diag",
+    "tb376fc-wp-diag",
+    "tb376fc-imu-test-rot",
+    "tb376fc-touch-sim",
+    "tb376fc-touch-bench",
+    "tb376fc-settings-bench",
+    "tb376fc-s2idle-test",
+    "tb376fc-swap-test",
+    "tb376fc-pcc-test",
+    "tb376fc-data-persist-test",
+    "tb376fc-bt-hid-selftest",
+    "tb376fc-bt-udp-ctrl",
     "tb376fc-bt-scan",
     "tb376fc-bt-tag27-ds",
     "tb376fc-wifi-coex",
@@ -148,6 +169,9 @@ PROD_FORBIDDEN_TEST_KEYS: tuple[str, ...] = (
     "tb376fc-wifi-band",
     "tb376fc-wifi-ssid",
     "tb376fc-wifi-psk",
+)
+PROD_FORBIDDEN_TEST_PREFIXES: tuple[str, ...] = (
+    "tb376fc-bench-",
 )
 
 STACK_CHK_FORBIDDEN = frozenset({"___chkstk_darwin", "___stack_chk_fail", "___stack_chk_guard"})
@@ -392,7 +416,7 @@ def build_and_validate_boot_args(
         leaked = []
         for tok in args:
             k = tok.split("=", 1)[0]
-            if k in PROD_FORBIDDEN_TEST_KEYS:
+            if k in PROD_FORBIDDEN_TEST_KEYS or any(k.startswith(pfx) for pfx in PROD_FORBIDDEN_TEST_PREFIXES):
                 leaked.append("tb376fc-wifi-psk=<REDACTED>" if k == "tb376fc-wifi-psk" else tok)
         require(not leaked, f"prod mode forbids test/debug/mute boot-args: {leaked}")
         require(args_len <= PROD_MAX_BOOT_ARGS_BYTES, f"prod boot-args exceed {PROD_MAX_BOOT_ARGS_BYTES} B: {args_len}")
@@ -456,7 +480,7 @@ def strip_mod_init_globalize(obj: Path, *, nm: Path, otool: Path, objcopy: Path,
     return ctors
 
 
-def apply_xnu_patch_series(xnu_src_orig: Path, work_xnu: Path) -> list[str]:
+def apply_xnu_patch_series(xnu_src_orig: Path, work_xnu: Path, *, patch_bin: Path | str = "patch") -> list[str]:
     """Copy only the files touched by patches/xnu/series into work_xnu and apply all 22 patches at --fuzz=0."""
     patch_dir = REPO_ROOT / "patches/xnu"
     series = [
@@ -486,7 +510,7 @@ def apply_xnu_patch_series(xnu_src_orig: Path, work_xnu: Path) -> list[str]:
     for pname in series:
         pfile = patch_dir / pname
         res = subprocess.run(
-            ["patch", "-p1", "--no-backup-if-mismatch", "--fuzz=0", "-s", "-i", str(pfile)],
+            [str(patch_bin), "-p1", "--no-backup-if-mismatch", "--fuzz=0", "-s", "-i", str(pfile)],
             cwd=str(work_xnu),
             text=True,
             stdout=subprocess.PIPE,
@@ -584,6 +608,7 @@ def build_xnu_overlays_and_armcpu(
     nm: Path,
     otool: Path,
     objdump: Path,
+    patch_bin: Path | str = "patch",
     root_uuid: str,
     cache_uuid: str,
     data_uuid: str,
@@ -592,7 +617,7 @@ def build_xnu_overlays_and_armcpu(
 ) -> tuple[dict[str, Path], Path, Path]:
     orig_xnu = tree_root / ".cache/xnu-work"
     work_xnu = tmp / "xnu-patched"
-    apply_xnu_patch_series(orig_xnu, work_xnu)
+    apply_xnu_patch_series(orig_xnu, work_xnu, patch_bin=patch_bin)
 
     owner_hdr = tmp / "owner-data-volume.h"
     owner_hdr.write_text(
@@ -682,7 +707,7 @@ def build_xnu_overlays_and_armcpu(
             patch_to_apply = arm_work / "drivers-ArmCpu-filtered.patch"
             patch_to_apply.write_text("".join(kept), encoding="utf-8")
         res = subprocess.run(
-            ["patch", "-p1", "--no-backup-if-mismatch", "--fuzz=0", "-s", "-i", str(patch_to_apply)],
+            [str(patch_bin), "-p1", "--no-backup-if-mismatch", "--fuzz=0", "-s", "-i", str(patch_to_apply)],
             cwd=str(arm_work),
             text=True,
             stdout=subprocess.PIPE,
@@ -970,7 +995,7 @@ def build_upstream_support_archive(
     objdump: Path,
     env: dict[str, str],
 ) -> Path:
-    """Compile the 7 UniXNU-side support units cleanly into libtb376fc_unixnu_support.a."""
+    """Compile the 8 UniXNU-side support units cleanly into libtb376fc_unixnu_support.a."""
     sup_dir = tmp / "unixnu-support"
     sup_dir.mkdir(parents=True, exist_ok=True)
 
@@ -2077,7 +2102,12 @@ def main(argv: list[str] | None = None) -> int:
     tb_cands = [p for p in cpo_cands if "tb376fc" in p.parts]
     ios_obj = (tb_cands[0] if tb_cands else cpo_cands[0]).parents[2].resolve()
     tree_root = ios_obj.parents[3].resolve()
-    ref_kernel = tree_root / "build/xnu/fileset-reference/mach.release.bcm2837.unstripped.noctf"
+    ref_dir = tree_root / "build/xnu/fileset-reference"
+    ref_kernel = ref_dir / "mach.release.bcm2837.unstripped.noctf"
+    if not ref_kernel.is_file():
+        ref_cands = sorted(ref_dir.glob("mach.release.*.unstripped.noctf"))
+        if ref_cands:
+            ref_kernel = ref_cands[0]
     profile_toml = unixnu_root / "profiles/os/ipados-27.0.1-24A446/profile.toml"
     prelink_dir = unixnu_root / "kits/XnuPrelink"
     uefi_dir = unixnu_root / "out/uefi-stage6m6/Build/TB376FCStage6M6/RELEASE_CLANGDWARF"
@@ -2126,7 +2156,7 @@ def main(argv: list[str] | None = None) -> int:
         # 2. Patch & compile all 32 XNU overlays + weak defaults + ArmCpu
         fl_swaps, wd_obj, armcpu_ar = build_xnu_overlays_and_armcpu(
             unixnu_root, tree_root, ios_obj, tmp,
-            clang=clang, ar=ar, nm=nm, otool=otool, objdump=objdump,
+            clang=clang, ar=ar, nm=nm, otool=otool, objdump=objdump, patch_bin=patch_bin,
             root_uuid=args.root_volume_uuid, cache_uuid=args.cache_volume_uuid, data_uuid=args.data_volume_uuid,
             jobs=args.jobs, env=env,
         )
@@ -2321,6 +2351,8 @@ def main(argv: list[str] | None = None) -> int:
         if is_prod:
             for fk in PROD_FORBIDDEN_TEST_KEYS:
                 require(f"{fk}=".encode("ascii") not in boot_img, f"PROD LEAK: {fk}= found in boot.img bytes")
+            for pfx in PROD_FORBIDDEN_TEST_PREFIXES:
+                require(pfx.encode("ascii") not in boot_img, f"PROD LEAK: {pfx}* found in boot.img bytes")
             require(b"libexec/tb376fc-e2e-probe" not in boot_img, "PROD LEAK: e2e-probe path found in boot.img bytes")
         else:
             require(b"tb376fc-audio-hw-mute=1" in boot_img, "STRICT_SILENT_PASS: missing tb376fc-audio-hw-mute=1 in boot.img")
