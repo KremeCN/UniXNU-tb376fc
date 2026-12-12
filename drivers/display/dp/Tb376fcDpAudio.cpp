@@ -1308,6 +1308,11 @@ extern "C" int tb376fc_dp_audio_spf_start(
             (maxPolls > 200U) ? 200U : maxPolls, pollDelayUs, nullptr);
     }
 
+    // Reconcile any uncompleted counter drift from a prior closed session before streaming.
+    if (sess->submittedBuffers > sess->completedBuffers) {
+        sess->completedBuffers = sess->submittedBuffers;
+    }
+
     sess->state = TB376FC_DP_AUD_SPF_STARTED;
     return TB376FC_DP_OK;
 }
@@ -1509,6 +1514,16 @@ extern "C" int tb376fc_dp_audio_spf_stop_and_close(
     if (sess->rpmhHeld && sess->ops.rpmhHold) {
         (void)sess->ops.rpmhHold(sess->ops.ctx, false);
         sess->rpmhHeld = false;
+    }
+
+    // 7. Drain any trailing WR_DONE_V2 completions and reconcile buffers dropped on GRAPH_CLOSE
+    //    so a subsequent start or resume session begins with zero stale in-flight count.
+    if (sess->ops.recvGpr) {
+        uint32_t drainDelta = 0U;
+        (void)tb376fc_dp_audio_spf_poll_done(sess, &drainDelta);
+    }
+    if (sess->submittedBuffers > sess->completedBuffers) {
+        sess->completedBuffers = sess->submittedBuffers;
     }
 
     sess->state = TB376FC_DP_AUD_SPF_IDLE;
@@ -2356,12 +2371,11 @@ IOReturn Tb376fcDpAudio2Device::newUserClient(
             wakeRt = fRt;
         }
         IOLockUnlock(fRt->stateLock);
+        if (wakeRt) {
+            dpAudWakeWorker(wakeRt);
+        }
     }
     IOLockUnlock(fStateLock);
-
-    if (wakeRt) {
-        dpAudWakeWorker(wakeRt);
-    }
 
     const uint32_t a2 = ((static_cast<uint32_t>(type) & 0x0fU) << 28U) |
                         ((propSet & 0x0fU) << 24U) |
@@ -2971,13 +2985,8 @@ void dpAudWorkerThread(void *arg, wait_result_t) {
         const bool suspended    = rt->suspended;
         const bool wantStream   = (!stopping) && (!suspended) &&
                                   (rt->engineWanted || (rt->diagToneEnabled && rt->diagToneFramesLeft > 0U));
-        const uint32_t volPct   = rt->volPct;
-        const bool userMuted    = rt->userMuted;
-        const bool isS16        = rt->streamIsS16;
-        const uint64_t reqSeed  = rt->engineSeed;
-        const uint64_t reqAnc   = rt->engineAnchorTicks;
-        uint8_t *ringVa         = rt->pcmRingVa;
-        volatile DpIoAudio2EngineStatus *engSt = rt->engineStatus;
+        uint64_t reqSeed        = rt->engineSeed;
+        uint64_t reqAnc         = rt->engineAnchorTicks;
         IOLockUnlock(rt->stateLock);
 
         uint32_t tokSnap = 0U;
@@ -3060,6 +3069,12 @@ void dpAudWorkerThread(void *arg, wait_result_t) {
                 IOSleep(100U);
                 continue;
             }
+            // Re-read the latest engine seed/anchor after blocking spf_start so rapid restarts stay synchronized.
+            IOLockLock(rt->stateLock);
+            reqSeed = rt->engineSeed;
+            reqAnc  = rt->engineAnchorTicks;
+            IOLockUnlock(rt->stateLock);
+
             startFailCount  = 0U;
             nextDmaSlot     = 0U;
             lastWrapIdx     = 0ULL;
@@ -3111,7 +3126,7 @@ void dpAudWorkerThread(void *arg, wait_result_t) {
         // 1. Poll ADSP WR_DONE_V2 completions & advance 40 B IOAudio2EngineStatus ZeroTimeStamp
         uint32_t doneDelta = 0U;
         (void)tb376fc_dp_audio_spf_poll_done(&rt->spf, &doneDelta);
-        if (engSt && rt->engineWanted && rt->spf.completedBuffers >= startCompleted) {
+        if (rt->spf.completedBuffers >= startCompleted) {
             const uint64_t hwPlayed = static_cast<uint64_t>(rt->spf.completedBuffers - startCompleted) *
                                       static_cast<uint64_t>(TB376FC_DP_AUD_PERIOD_FRAMES);
             const uint64_t wrapIdx  = hwPlayed / static_cast<uint64_t>(TB376FC_DP_AUD_IO_RING_FRAMES);
@@ -3126,10 +3141,19 @@ void dpAudWorkerThread(void *arg, wait_result_t) {
                     nextHt = lastZtHostTime + 1ULL;
                 }
                 if (nextHt <= nowTicks) {
-                    lastWrapIdx    = wrapIdx;
-                    lastZtHostTime = nextHt;
-                    engSt->seed    = activeSeed;
-                    dpAudWriteZeroTsPair(engSt, wrapIdx * static_cast<uint64_t>(TB376FC_DP_AUD_IO_RING_FRAMES), nextHt);
+                    IOLockLock(rt->stateLock);
+                    volatile DpIoAudio2EngineStatus *curEngSt = rt->engineStatus;
+                    if (curEngSt && rt->engineWanted && !rt->stopping && !rt->suspended &&
+                        rt->engineSeed == activeSeed) {
+                        lastWrapIdx    = wrapIdx;
+                        lastZtHostTime = nextHt;
+                        curEngSt->seed = activeSeed;
+                        dpAudWriteZeroTsPair(
+                            curEngSt,
+                            wrapIdx * static_cast<uint64_t>(TB376FC_DP_AUD_IO_RING_FRAMES),
+                            nextHt);
+                    }
+                    IOLockUnlock(rt->stateLock);
                 }
             }
         }
@@ -3140,7 +3164,35 @@ void dpAudWorkerThread(void *arg, wait_result_t) {
                           : 0U;
         while (inFlight < TB376FC_DP_AUD_TARGET_IN_FLIGHT) {
             uint32_t nz = 0U;
-            if (rt->diagToneEnabled && rt->diagToneFramesLeft > 0U && !rt->engineWanted) {
+            bool runDiagTone = false;
+            bool abortSubmit = false;
+            IOLockLock(rt->stateLock);
+            if (rt->stopping || rt->suspended) {
+                abortSubmit = true;
+            } else if (rt->diagToneEnabled && rt->diagToneFramesLeft > 0U && !rt->engineWanted) {
+                runDiagTone = true;
+            } else if (!rt->engineWanted || rt->engineSeed != activeSeed || !rt->pcmRingVa) {
+                abortSubmit = true;
+            } else {
+                uint64_t cur = rt->hwReadCursor;
+                dpAudConsumeAndMixPeriod(
+                    rt->pcmRingVa,
+                    TB376FC_DP_AUD_IO_RING_FRAMES,
+                    &cur,
+                    rt->streamIsS16,
+                    rt->volPct,
+                    rt->userMuted,
+                    rt->mixScratch,
+                    TB376FC_DP_AUD_PERIOD_FRAMES,
+                    &nz);
+                rt->hwReadCursor   = cur;
+                rt->nonZeroFrames += static_cast<uint64_t>(nz);
+            }
+            IOLockUnlock(rt->stateLock);
+            if (abortSubmit) {
+                break;
+            }
+            if (runDiagTone) {
                 // Opt-in diagnostic -18 dBFS 1 kHz stereo sine (tb376fc-dp-audio-tone=1 ONLY!)
                 const uint32_t stepQ16 = static_cast<uint32_t>((UINT64_C(1000) * UINT64_C(16777216)) /
                                                                TB376FC_DP_AUD_SAMPLE_RATE_HZ);
@@ -3159,22 +3211,6 @@ void dpAudWorkerThread(void *arg, wait_result_t) {
                         rt->mixScratch[f * 2U + 1U] = 0;
                     }
                 }
-            } else {
-                IOLockLock(rt->stateLock);
-                uint64_t cur = rt->hwReadCursor;
-                dpAudConsumeAndMixPeriod(
-                    ringVa,
-                    TB376FC_DP_AUD_IO_RING_FRAMES,
-                    &cur,
-                    isS16,
-                    volPct,
-                    userMuted,
-                    rt->mixScratch,
-                    TB376FC_DP_AUD_PERIOD_FRAMES,
-                    &nz);
-                rt->hwReadCursor   = cur;
-                rt->nonZeroFrames += static_cast<uint64_t>(nz);
-                IOLockUnlock(rt->stateLock);
             }
 
             const uint32_t slotOff = nextDmaSlot * TB376FC_DP_AUD_DMA_SLOT_STRIDE;

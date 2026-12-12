@@ -1162,12 +1162,21 @@ IOReturn Tb376fcIrisVpuUserClient::externalMethod(
             const uint64_t pts = args->scalarInput[1];
             const uint32_t flg = static_cast<uint32_t>(args->scalarInput[2]);
             uint64_t sessTotalBytes = TB376FC_VPU_OUT_DMA_MIN_BYTES;
+            bool foundSess = false;
+            bool ownedSess = false;
             for (uint32_t i = 0u; i < TB376FC_VPU_MAX_SESSIONS; ++i) {
                 if (gVpuRt->ctrl.sessions[i].active && gVpuRt->ctrl.sessions[i].session_id == sid) {
+                    foundSess = true;
+                    ownedSess = (gVpuRt->ctrl.sessions[i].owner_client_id == clientId_);
                     sessTotalBytes = gVpuRt->ctrl.sessions[i].layout.total_bytes;
                     break;
                 }
             }
+            if (!foundSess) {
+                ret = kIOReturnBadArgument;
+            } else if (!ownedSess) {
+                ret = kIOReturnNotPrivileged;
+            } else {
             const uint32_t wantOutBytes = tb376fc_vpu_calc_out_dma_bytes(sessTotalBytes);
             const IOOptionBits contigOpts =
                 static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous);
@@ -1225,25 +1234,44 @@ IOReturn Tb376fcIrisVpuUserClient::externalMethod(
                     ret = (rc == TB376FC_VPU_OK) ? kIOReturnSuccess : kIOReturnIOError;
                 }
             }
+            }
         }
     } else if (selector == TB376FC_VPU_UC_DRAIN_AND_DESTROY_SESSION) {
         if (args->scalarInputCount < 1u) {
             ret = kIOReturnBadArgument;
         } else {
-            int rc = tb376fc_iris_vpu_ctrl_drain_destroy_session(&gVpuRt->ctrl, static_cast<uint32_t>(args->scalarInput[0]));
-            if (rc == TB376FC_VPU_OK) {
-                if (tb376fc_vpu_idle_on_session_close(&gVpuRt->idleFsm, 0ull) &&
-                    countActiveSessionsLocked() == 0u) {
-                    collapseIdleVpuLocked("idle");
+            const uint32_t sid = static_cast<uint32_t>(args->scalarInput[0]);
+            bool foundSess = false;
+            bool ownedSess = false;
+            for (uint32_t i = 0u; i < TB376FC_VPU_MAX_SESSIONS; ++i) {
+                if (gVpuRt->ctrl.sessions[i].active && gVpuRt->ctrl.sessions[i].session_id == sid) {
+                    foundSess = true;
+                    ownedSess = (gVpuRt->ctrl.sessions[i].owner_client_id == clientId_);
+                    break;
                 }
-                releaseIdleScratchLocked();
-                ret = kIOReturnSuccess;
+            }
+            if (!foundSess) {
+                ret = kIOReturnBadArgument;
+            } else if (!ownedSess) {
+                ret = kIOReturnNotPrivileged;
             } else {
-                ret = (rc == TB376FC_VPU_ERR_TIMEOUT) ? kIOReturnTimeout : kIOReturnBadArgument;
+                int rc = tb376fc_iris_vpu_ctrl_drain_destroy_session(&gVpuRt->ctrl, sid);
+                if (rc == TB376FC_VPU_OK) {
+                    if (tb376fc_vpu_idle_on_session_close(&gVpuRt->idleFsm, 0ull) &&
+                        countActiveSessionsLocked() == 0u) {
+                        collapseIdleVpuLocked("idle");
+                    }
+                    releaseIdleScratchLocked();
+                    ret = kIOReturnSuccess;
+                } else {
+                    ret = (rc == TB376FC_VPU_ERR_TIMEOUT) ? kIOReturnTimeout : kIOReturnBadArgument;
+                }
             }
         }
     } else if (selector == TB376FC_VPU_UC_SHUTDOWN_VPU) {
-        if (gVpuRt->ctrl.powered_on) {
+        if (countActiveSessionsLocked() != 0u) {
+            ret = kIOReturnBusy;
+        } else if (gVpuRt->ctrl.powered_on) {
             if (tb376fc_iris_vpu_ctrl_shutdown(&gVpuRt->ctrl) == TB376FC_VPU_OK) {
                 releaseAllDpbLocked();
                 releaseIdleScratchLocked();

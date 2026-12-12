@@ -335,6 +335,12 @@ int tb376fc_iris_vpu_ctrl_boot_fw(
 
 }  // extern "C"
 
+static uint32_t drainMsgAndDbgQueues(Tb376fcVpuController *ctrl, uint32_t maxPkts);
+static int sendSessionCmdWithFlags(
+    Tb376fcVpuController *ctrl, uint32_t session_id, uint32_t cmd_type, uint32_t flags, uint32_t port);
+static int waitForSessionCmdAck(
+    Tb376fcVpuController *ctrl, uint32_t sessionId, uint32_t expectType, uint32_t expectPort, uint32_t maxPolls);
+
 extern "C" {
 
 int tb376fc_iris_vpu_ctrl_create_session(
@@ -373,6 +379,20 @@ int tb376fc_iris_vpu_ctrl_create_session(
     rc = pollMsgQueue(ctrl, 4000u, &rsp);
     if (rc != TB376FC_VPU_OK || rsp.has_error) return (rc != TB376FC_VPU_OK) ? rc : TB376FC_VPU_ERR_SESSION;
 
+    /* Register slot once FW opens sid so any failure in Steps 2..8 closes the FW session
+     * via drain_destroy_session() and keeps CB12 scratch mapped if CLOSE ACK fails. */
+    vpuZero(slot, sizeof(*slot));
+    slot->active = true;
+    slot->session_id = sid;
+    slot->owner_client_id = owner_client_id;
+
+    auto abortOpenSession = [&](int errRc) -> int {
+        const uint8_t savedStep = ctrl->last_fail_step;
+        (void)tb376fc_iris_vpu_ctrl_drain_destroy_session(ctrl, sid);
+        ctrl->last_fail_step = savedStep;
+        return errRc;
+    };
+
     /* 2. Session & Tuna v4l2 properties (exact instance_cap_data_tuna_v0 + msm_vdec_streamon_input!) */
     ctrl->last_fail_step = 2u;
     const uint32_t workMode = (cfg->work_mode == TB376FC_VPU_WORK_MODE_1STAGE) ?
@@ -394,12 +414,12 @@ int tb376fc_iris_vpu_ctrl_create_session(
         rc = tb376fc_iris_vpu_hfi_build_session_prop_u32(
             gVpuTxPkt, sizeof(gVpuTxPkt), sid, ctrl->rings.next_header_id++, ctrl->rings.next_packet_id++,
             inProps[i].prop, inProps[i].pinfo, inProps[i].port, inProps[i].val);
-        if (rc != TB376FC_VPU_OK) return rc;
+        if (rc != TB376FC_VPU_OK) return abortOpenSession(rc);
         rc = pushAndDoorbell(ctrl, gVpuTxPkt);
-        if (rc != TB376FC_VPU_OK) return rc;
+        if (rc != TB376FC_VPU_OK) return abortOpenSession(rc);
     }
     rc = drainAsyncErrors(ctrl, 50u);
-    if (rc != TB376FC_VPU_OK) return rc;
+    if (rc != TB376FC_VPU_OK) return abortOpenSession(rc);
 
     /* 3. Queue Iris 3.3 input internal buffers in exact msm_vdec_queue_input_internal_buffers order:
      *    BIN, COMV (+ COMV_BUF_COUNT right before), NON_COMV, LINE, PERSIST — ALL 5 on PORT_BITSTREAM (1)!
@@ -410,12 +430,12 @@ int tb376fc_iris_vpu_ctrl_create_session(
             uint64_t scIova = 0ull;
             rc = tb376fc_iris_vpu_smmu_map(
                 &ctrl->smmu_cmdq, ctrl->scratch_pa, TB376FC_VPU_SCRATCH_MIN_BYTES, 1u, &scIova);
-            if (rc != TB376FC_VPU_OK) return rc;
+            if (rc != TB376FC_VPU_OK) return abortOpenSession(rc);
             if (ctrl->mmio.smmu_hw_map &&
                 ctrl->mmio.smmu_hw_map(ctrl->mmio.ctx, ctrl->smmu_cmdq.bank, scIova, ctrl->scratch_pa,
                                        TB376FC_VPU_SCRATCH_MIN_BYTES, 1u) != 0) {
                 (void)tb376fc_iris_vpu_smmu_unmap(&ctrl->smmu_cmdq, scIova, TB376FC_VPU_SCRATCH_MIN_BYTES);
-                return TB376FC_VPU_ERR_SMMU;
+                return abortOpenSession(TB376FC_VPU_ERR_SMMU);
             }
             ctrl->scratch_iova = scIova;
         }
@@ -433,9 +453,9 @@ int tb376fc_iris_vpu_ctrl_create_session(
                     gVpuTxPkt, sizeof(gVpuTxPkt), sid, ctrl->rings.next_header_id++, ctrl->rings.next_packet_id++,
                     TB376FC_VPU_HFI_PROP_COMV_BUF_COUNT, TB376FC_VPU_HFI_PAYLOAD_U32,
                     TB376FC_VPU_HFI_PORT_BITSTREAM, 4u);
-                if (rc != TB376FC_VPU_OK) return rc;
+                if (rc != TB376FC_VPU_OK) return abortOpenSession(rc);
                 rc = pushAndDoorbell(ctrl, gVpuTxPkt);
-                if (rc != TB376FC_VPU_OK) return rc;
+                if (rc != TB376FC_VPU_OK) return abortOpenSession(rc);
             }
             Tb376fcVpuHfiBuffer ib;
             vpuZero(&ib, sizeof(ib));
@@ -447,12 +467,12 @@ int tb376fc_iris_vpu_ctrl_create_session(
             rc = tb376fc_iris_vpu_hfi_build_buffer(
                 gVpuTxPkt, sizeof(gVpuTxPkt), sid, ctrl->rings.next_header_id++,
                 ctrl->rings.next_packet_id++, ibufs[i].port, &ib);
-            if (rc != TB376FC_VPU_OK) return rc;
+            if (rc != TB376FC_VPU_OK) return abortOpenSession(rc);
             rc = pushAndDoorbell(ctrl, gVpuTxPkt);
-            if (rc != TB376FC_VPU_OK) return rc;
+            if (rc != TB376FC_VPU_OK) return abortOpenSession(rc);
         }
         rc = drainAsyncErrors(ctrl, 50u);
-        if (rc != TB376FC_VPU_OK) return rc;
+        if (rc != TB376FC_VPU_OK) return abortOpenSession(rc);
     }
 
     /* 4. Exact msm_vdec_subscribe_input_port_settings_change (SUBSCRIBE_MODE mode=1 + ALL 9 initial PSC props)
@@ -461,26 +481,26 @@ int tb376fc_iris_vpu_ctrl_create_session(
     rc = tb376fc_iris_vpu_hfi_build_subscribe_mode(
         gVpuTxPkt, sizeof(gVpuTxPkt), sid, ctrl->rings.next_header_id++, ctrl->rings.next_packet_id++,
         TB376FC_VPU_HFI_PORT_BITSTREAM, 1u);
-    if (rc != TB376FC_VPU_OK) return rc;
+    if (rc != TB376FC_VPU_OK) return abortOpenSession(rc);
     rc = pushAndDoorbell(ctrl, gVpuTxPkt);
-    if (rc != TB376FC_VPU_OK) return rc;
+    if (rc != TB376FC_VPU_OK) return abortOpenSession(rc);
     rc = pollMsgQueue(ctrl, 4000u, &rsp);
-    if (rc != TB376FC_VPU_OK || rsp.has_error) return (rc != TB376FC_VPU_OK) ? rc : TB376FC_VPU_ERR_SESSION;
+    if (rc != TB376FC_VPU_OK || rsp.has_error) return abortOpenSession((rc != TB376FC_VPU_OK) ? rc : TB376FC_VPU_ERR_SESSION);
 
     rc = tb376fc_iris_vpu_hfi_build_session_prop_u32(
         gVpuTxPkt, sizeof(gVpuTxPkt), sid, ctrl->rings.next_header_id++, ctrl->rings.next_packet_id++,
         TB376FC_VPU_HFI_PROP_BITSTREAM_RES, TB376FC_VPU_HFI_PAYLOAD_U32, TB376FC_VPU_HFI_PORT_BITSTREAM, packedRes);
-    if (rc != TB376FC_VPU_OK) return rc;
+    if (rc != TB376FC_VPU_OK) return abortOpenSession(rc);
     rc = pushAndDoorbell(ctrl, gVpuTxPkt);
-    if (rc != TB376FC_VPU_OK) return rc;
+    if (rc != TB376FC_VPU_OK) return abortOpenSession(rc);
 
     rc = tb376fc_iris_vpu_hfi_build_session_prop_u32x2(
         gVpuTxPkt, sizeof(gVpuTxPkt), sid, ctrl->rings.next_header_id++, ctrl->rings.next_packet_id++,
         TB376FC_VPU_HFI_PROP_CROP_OFFSETS, TB376FC_VPU_HFI_PAYLOAD_64_PACKED,
         TB376FC_VPU_HFI_PORT_BITSTREAM, 0u, packedRes);
-    if (rc != TB376FC_VPU_OK) return rc;
+    if (rc != TB376FC_VPU_OK) return abortOpenSession(rc);
     rc = pushAndDoorbell(ctrl, gVpuTxPkt);
-    if (rc != TB376FC_VPU_OK) return rc;
+    if (rc != TB376FC_VPU_OK) return abortOpenSession(rc);
 
     const SessProp pscInitProps[7] = {
         {TB376FC_VPU_HFI_PROP_FW_MIN_COUNT,     TB376FC_VPU_HFI_PAYLOAD_U32,       TB376FC_VPU_HFI_PORT_BITSTREAM, 1u},
@@ -495,42 +515,42 @@ int tb376fc_iris_vpu_ctrl_create_session(
         rc = tb376fc_iris_vpu_hfi_build_session_prop_u32(
             gVpuTxPkt, sizeof(gVpuTxPkt), sid, ctrl->rings.next_header_id++, ctrl->rings.next_packet_id++,
             pscInitProps[i].prop, pscInitProps[i].pinfo, pscInitProps[i].port, pscInitProps[i].val);
-        if (rc != TB376FC_VPU_OK) return rc;
+        if (rc != TB376FC_VPU_OK) return abortOpenSession(rc);
         rc = pushAndDoorbell(ctrl, gVpuTxPkt);
-        if (rc != TB376FC_VPU_OK) return rc;
+        if (rc != TB376FC_VPU_OK) return abortOpenSession(rc);
     }
 
     rc = tb376fc_iris_vpu_hfi_build_subscribe_mode(
         gVpuTxPkt, sizeof(gVpuTxPkt), sid, ctrl->rings.next_header_id++, ctrl->rings.next_packet_id++,
         TB376FC_VPU_HFI_PORT_BITSTREAM, 2u);
-    if (rc != TB376FC_VPU_OK) return rc;
+    if (rc != TB376FC_VPU_OK) return abortOpenSession(rc);
     rc = pushAndDoorbell(ctrl, gVpuTxPkt);
-    if (rc != TB376FC_VPU_OK) return rc;
+    if (rc != TB376FC_VPU_OK) return abortOpenSession(rc);
     rc = pollMsgQueue(ctrl, 4000u, &rsp);
-    if (rc != TB376FC_VPU_OK || rsp.has_error) return (rc != TB376FC_VPU_OK) ? rc : TB376FC_VPU_ERR_SESSION;
+    if (rc != TB376FC_VPU_OK || rsp.has_error) return abortOpenSession((rc != TB376FC_VPU_OK) ? rc : TB376FC_VPU_ERR_SESSION);
 
     rc = drainAsyncErrors(ctrl, 20u);
-    if (rc != TB376FC_VPU_OK) return rc;
+    if (rc != TB376FC_VPU_OK) return abortOpenSession(rc);
 
     /* 5. START PORT_BITSTREAM (exact msm_vdec_streamon_input completion!) */
     ctrl->last_fail_step = 5u;
     rc = tb376fc_iris_vpu_hfi_build_session_cmd(
         gVpuTxPkt, sizeof(gVpuTxPkt), sid, ctrl->rings.next_header_id++, ctrl->rings.next_packet_id++,
         TB376FC_VPU_HFI_CMD_START, TB376FC_VPU_HFI_PORT_BITSTREAM);
-    if (rc != TB376FC_VPU_OK) return rc;
+    if (rc != TB376FC_VPU_OK) return abortOpenSession(rc);
     rc = pushAndDoorbell(ctrl, gVpuTxPkt);
-    if (rc != TB376FC_VPU_OK) return rc;
+    if (rc != TB376FC_VPU_OK) return abortOpenSession(rc);
     rc = pollMsgQueue(ctrl, 4000u, &rsp);
-    if (rc != TB376FC_VPU_OK || rsp.has_error) return (rc != TB376FC_VPU_OK) ? rc : TB376FC_VPU_ERR_SESSION;
+    if (rc != TB376FC_VPU_OK || rsp.has_error) return abortOpenSession((rc != TB376FC_VPU_OK) ? rc : TB376FC_VPU_ERR_SESSION);
 
     /* 6. Output port properties + SUBSCRIBE_MODE + DELIVERY_MODE (exact msm_vdec_streamon_output 0x22df0..0x23418)! */
     ctrl->last_fail_step = 6u;
     rc = tb376fc_iris_vpu_hfi_build_session_prop_u32(
         gVpuTxPkt, sizeof(gVpuTxPkt), sid, ctrl->rings.next_header_id++, ctrl->rings.next_packet_id++,
         TB376FC_VPU_HFI_PROP_COLOR_FORMAT, TB376FC_VPU_HFI_PAYLOAD_U32, TB376FC_VPU_HFI_PORT_RAW, cfg->color_format);
-    if (rc != TB376FC_VPU_OK) return rc;
+    if (rc != TB376FC_VPU_OK) return abortOpenSession(rc);
     rc = pushAndDoorbell(ctrl, gVpuTxPkt);
-    if (rc != TB376FC_VPU_OK) return rc;
+    if (rc != TB376FC_VPU_OK) return abortOpenSession(rc);
 
     if (cfg->color_format == TB376FC_VPU_COLOR_NV12_LINEAR) {
         const uint32_t yStrideScan  = (lay.y_stride << 16) | (lay.y_scanlines & 0xffffu);
@@ -539,90 +559,90 @@ int tb376fc_iris_vpu_ctrl_create_session(
             gVpuTxPkt, sizeof(gVpuTxPkt), sid, ctrl->rings.next_header_id++, ctrl->rings.next_packet_id++,
             TB376FC_VPU_HFI_PROP_LINEAR_STRIDE, TB376FC_VPU_HFI_PAYLOAD_U64,
             TB376FC_VPU_HFI_PORT_RAW, yStrideScan, uvStrideScan);
-        if (rc != TB376FC_VPU_OK) return rc;
+        if (rc != TB376FC_VPU_OK) return abortOpenSession(rc);
         rc = pushAndDoorbell(ctrl, gVpuTxPkt);
-        if (rc != TB376FC_VPU_OK) return rc;
+        if (rc != TB376FC_VPU_OK) return abortOpenSession(rc);
     }
     rc = tb376fc_iris_vpu_hfi_build_subscribe_mode(
         gVpuTxPkt, sizeof(gVpuTxPkt), sid, ctrl->rings.next_header_id++, ctrl->rings.next_packet_id++,
         TB376FC_VPU_HFI_PORT_RAW, 2u);
-    if (rc != TB376FC_VPU_OK) return rc;
+    if (rc != TB376FC_VPU_OK) return abortOpenSession(rc);
     rc = pushAndDoorbell(ctrl, gVpuTxPkt);
-    if (rc != TB376FC_VPU_OK) return rc;
+    if (rc != TB376FC_VPU_OK) return abortOpenSession(rc);
     rc = pollMsgQueue(ctrl, 4000u, &rsp);
-    if (rc != TB376FC_VPU_OK || rsp.has_error) return (rc != TB376FC_VPU_OK) ? rc : TB376FC_VPU_ERR_SESSION;
+    if (rc != TB376FC_VPU_OK || rsp.has_error) return abortOpenSession((rc != TB376FC_VPU_OK) ? rc : TB376FC_VPU_ERR_SESSION);
 
     /* Exact msm_vdec_set_delivery_mode_property (0x238b4..0x239a4): 0x0100000a, flags=0x3, U32_ARRAY, [2] */
     rc = tb376fc_iris_vpu_hfi_hdr_init(gVpuTxPkt, sizeof(gVpuTxPkt), sid, ctrl->rings.next_header_id++);
-    if (rc != TB376FC_VPU_OK) return rc;
+    if (rc != TB376FC_VPU_OK) return abortOpenSession(rc);
     {
         const uint32_t delMode = 2u;
         rc = tb376fc_iris_vpu_hfi_pkt_append(
             gVpuTxPkt, sizeof(gVpuTxPkt), TB376FC_VPU_HFI_CMD_DELIVERY_MODE,
             TB376FC_VPU_HFI_FLAG_HOST_SESS_CMD, TB376FC_VPU_HFI_PAYLOAD_U32_ARRAY,
             TB376FC_VPU_HFI_PORT_RAW, ctrl->rings.next_packet_id++, &delMode, sizeof(delMode));
-        if (rc != TB376FC_VPU_OK) return rc;
+        if (rc != TB376FC_VPU_OK) return abortOpenSession(rc);
     }
     rc = pushAndDoorbell(ctrl, gVpuTxPkt);
-    if (rc != TB376FC_VPU_OK) return rc;
+    if (rc != TB376FC_VPU_OK) return abortOpenSession(rc);
     rc = pollMsgQueue(ctrl, 4000u, &rsp);
-    if (rc != TB376FC_VPU_OK || rsp.has_error) return (rc != TB376FC_VPU_OK) ? rc : TB376FC_VPU_ERR_SESSION;
+    if (rc != TB376FC_VPU_OK || rsp.has_error) return abortOpenSession((rc != TB376FC_VPU_OK) ? rc : TB376FC_VPU_ERR_SESSION);
     rc = drainAsyncErrors(ctrl, 20u);
-    if (rc != TB376FC_VPU_OK) return rc;
+    if (rc != TB376FC_VPU_OK) return abortOpenSession(rc);
 
     /* 7. START PORT_RAW (MUST run BEFORE queuing DPB buffers — exact msm_vdec_streamon_output 0x23418!) */
     ctrl->last_fail_step = 7u;
     rc = tb376fc_iris_vpu_hfi_build_session_cmd(
         gVpuTxPkt, sizeof(gVpuTxPkt), sid, ctrl->rings.next_header_id++, ctrl->rings.next_packet_id++,
         TB376FC_VPU_HFI_CMD_START, TB376FC_VPU_HFI_PORT_RAW);
-    if (rc != TB376FC_VPU_OK) return rc;
+    if (rc != TB376FC_VPU_OK) return abortOpenSession(rc);
     rc = pushAndDoorbell(ctrl, gVpuTxPkt);
-    if (rc != TB376FC_VPU_OK) return rc;
+    if (rc != TB376FC_VPU_OK) return abortOpenSession(rc);
     rc = pollMsgQueue(ctrl, 4000u, &rsp);
-    if (rc != TB376FC_VPU_OK || rsp.has_error) return (rc != TB376FC_VPU_OK) ? rc : TB376FC_VPU_ERR_SESSION;
+    if (rc != TB376FC_VPU_OK || rsp.has_error) return abortOpenSession((rc != TB376FC_VPU_OK) ? rc : TB376FC_VPU_ERR_SESSION);
 
-    /* 8. Linear NV12 DPB internal buffers AFTER START(PORT_RAW) (exact msm_vdec_streamon_output 0x2342c!).
-     *    VPU-4K10B-01 Ph.1: size each DPB slot dynamically from UBWC NV12 geometry (512 KiB .. 20 MiB)
-     *    supporting 128x128 selftest, 1080p, and 4K 8-bit NV12 decode cleanly without static 2 MiB cap! */
+    /* 8. Linear NV12 DPB internal buffers AFTER START(PORT_RAW) (exact msm_vdec_streamon_output 0x2342c!):
+     *    size each DPB slot dynamically from UBWC NV12 geometry (512 KiB .. 20 MiB)
+     *    supporting 128x128 selftest, 1080p, and 4K 8-bit NV12 decode without a static 2 MiB cap. */
     ctrl->last_fail_step = 8u;
     uint32_t createdDpbBytes = 0u;
     if (cfg->color_format == TB376FC_VPU_COLOR_NV12_LINEAR) {
         Tb376fcVpu420vLayout dpbLay;
         rc = tb376fc_iris_vpu_calc_420v_layout(
             cfg->width, cfg->height, TB376FC_VPU_COLOR_NV12_UBWC, &dpbLay);
-        if (rc != TB376FC_VPU_OK) return rc;
+        if (rc != TB376FC_VPU_OK) return abortOpenSession(rc);
         const uint32_t dpbSlotBytes = tb376fc_vpu_calc_dpb_slot_bytes(
             cfg->width, cfg->height, dpbLay.total_bytes);
-        if (dpbSlotBytes == 0u) return TB376FC_VPU_ERR_BOUNDS;
+        if (dpbSlotBytes == 0u) return abortOpenSession(TB376FC_VPU_ERR_BOUNDS);
 
         if (gVpuDpbOps.acquire_dpb != nullptr) {
             Tb376fcVpuDpbSlot dpbSlots[TB376FC_VPU_DPB_SLOT_COUNT];
             vpuZero(dpbSlots, sizeof(dpbSlots));
             rc = gVpuDpbOps.acquire_dpb(
                 gVpuDpbOps.ctx, sid, TB376FC_VPU_DPB_SLOT_COUNT, dpbSlotBytes, dpbSlots);
-            if (rc != TB376FC_VPU_OK) return rc;
+            if (rc != TB376FC_VPU_OK) return abortOpenSession(rc);
             rc = queueDpbSlots(ctrl, sid, 0u, dpbSlots, TB376FC_VPU_DPB_SLOT_COUNT);
             if (rc == TB376FC_VPU_OK) rc = drainAsyncErrors(ctrl, 50u);
             if (rc != TB376FC_VPU_OK) {
-                if (gVpuDpbOps.release_dpb) gVpuDpbOps.release_dpb(gVpuDpbOps.ctx, sid);
-                return rc;
+                /* Close session before releasing DPB so FW never touches freed DPB pages. */
+                return abortOpenSession(rc);
             }
             createdDpbBytes = dpbSlotBytes;
         } else if (ctrl->scratch_pa != 0ull && ctrl->scratch_bytes >= TB376FC_VPU_SCRATCH_WITH_DPB_BYTES) {
             if (dpbSlotBytes > TB376FC_VPU_DPB_MIN_SLOT_BYTES) {
-                return TB376FC_VPU_ERR_NOMEM;
+                return abortOpenSession(TB376FC_VPU_ERR_NOMEM);
             }
             const uint64_t dpbPa = ctrl->scratch_pa + TB376FC_VPU_SCRATCH_MIN_BYTES;
             const uint32_t dpbPoolBytes = UINT32_C(0x200000); /* 2 MiB = 4 x 512 KiB legacy fallback */
             if (ctrl->dpb_iova == 0ull) {
                 uint64_t dIova = 0ull;
                 rc = tb376fc_iris_vpu_smmu_map(&ctrl->smmu_pixel, dpbPa, dpbPoolBytes, 1u, &dIova);
-                if (rc != TB376FC_VPU_OK) return rc;
+                if (rc != TB376FC_VPU_OK) return abortOpenSession(rc);
                 if (ctrl->mmio.smmu_hw_map &&
                     ctrl->mmio.smmu_hw_map(ctrl->mmio.ctx, ctrl->smmu_pixel.bank, dIova, dpbPa,
                                            dpbPoolBytes, 1u) != 0) {
                     (void)tb376fc_iris_vpu_smmu_unmap(&ctrl->smmu_pixel, dIova, dpbPoolBytes);
-                    return TB376FC_VPU_ERR_SMMU;
+                    return abortOpenSession(TB376FC_VPU_ERR_SMMU);
                 }
                 ctrl->dpb_iova = dIova;
             }
@@ -633,9 +653,9 @@ int tb376fc_iris_vpu_ctrl_create_session(
                 legacySlots[d].reserved = 0u;
             }
             rc = queueDpbSlots(ctrl, sid, 0u, legacySlots, TB376FC_VPU_DPB_SLOT_COUNT);
-            if (rc != TB376FC_VPU_OK) return rc;
+            if (rc != TB376FC_VPU_OK) return abortOpenSession(rc);
             rc = drainAsyncErrors(ctrl, 50u);
-            if (rc != TB376FC_VPU_OK) return rc;
+            if (rc != TB376FC_VPU_OK) return abortOpenSession(rc);
             createdDpbBytes = TB376FC_VPU_DPB_MIN_SLOT_BYTES;
         }
     }
@@ -768,6 +788,7 @@ int tb376fc_iris_vpu_ctrl_decode_frame(
 
     bool gotRawDone = false;
     bool sawEmptyEosRaw = false;
+    bool pscAborted = false;
     uint32_t rawRequeues = 0u;
     uint32_t pscChanged = 0u;
     uint64_t written = 0ull;
@@ -808,6 +829,7 @@ int tb376fc_iris_vpu_ctrl_decode_frame(
                     const int sIdx = findSessionIdx(ctrl, session_id);
                     if (reqDpbBytes == 0u) {
                         rc = TB376FC_VPU_ERR_BOUNDS;
+                        pscAborted = true;
                         break;
                     }
                     if (sIdx >= 0 && tb376fc_vpu_dpb_needs_realloc(gVpuSessionDpbBytes[sIdx], reqDpbBytes) != 0) {
@@ -817,12 +839,14 @@ int tb376fc_iris_vpu_ctrl_decode_frame(
                             gVpuDpbOps.ctx, session_id, TB376FC_VPU_DPB_SLOT_COUNT, reqDpbBytes, grownSlots);
                         if (drc != TB376FC_VPU_OK) {
                             rc = drc;
+                            pscAborted = true;
                             break;
                         }
                         const int qrc = queueDpbSlots(
                             ctrl, session_id, TB376FC_VPU_DPB_SLOT_COUNT, grownSlots, TB376FC_VPU_DPB_SLOT_COUNT);
                         if (qrc != TB376FC_VPU_OK) {
                             rc = qrc;
+                            pscAborted = true;
                             break;
                         }
                         gVpuSessionDpbBytes[sIdx] = reqDpbBytes;
@@ -832,6 +856,7 @@ int tb376fc_iris_vpu_ctrl_decode_frame(
             /* Prevent DMA overrun / SMMU fault if caller output buffer is smaller than new PSC layout! */
             if (out_bytes < sess->layout.total_bytes) {
                 rc = TB376FC_VPU_ERR_BOUNDS;
+                pscAborted = true;
                 break;
             }
             /* Exact msm_vidc_process_resume (0x34218..0x34260): RESUME payload = 0x0100000c on BOTH ports! */
@@ -877,15 +902,45 @@ int tb376fc_iris_vpu_ctrl_decode_frame(
         }
     }
 
-    mmioInval(&ctrl->mmio, out_va, out_pa, out_bytes);
-    if (ctrl->mmio.smmu_hw_unmap) {
-        const uint32_t nalAligned = alignUpU32(nal_bytes, 4096u);
-        const uint32_t outAligned = alignUpU32(out_bytes, 4096u);
-        (void)ctrl->mmio.smmu_hw_unmap(ctrl->mmio.ctx, ctrl->smmu_pixel.bank, outIova, outAligned);
-        (void)ctrl->mmio.smmu_hw_unmap(ctrl->mmio.ctx, ctrl->smmu_cmdq.bank, nalIova, nalAligned);
+    bool safeToUnmap = true;
+    if (pscAborted) {
+        /* FW is paused at PSC holding queued RAW/BITSTREAM buffers: STOP both ports to
+         * force buffer release before unmapping outIova/nalIova from SMMU CB20/CB12. */
+        int stopRawRc = sendSessionCmdWithFlags(
+            ctrl, session_id, TB376FC_VPU_HFI_CMD_STOP,
+            TB376FC_VPU_HFI_FLAG_HOST_CMD_STD, TB376FC_VPU_HFI_PORT_RAW);
+        if (stopRawRc == TB376FC_VPU_OK) {
+            stopRawRc = waitForSessionCmdAck(
+                ctrl, session_id, TB376FC_VPU_HFI_CMD_STOP,
+                TB376FC_VPU_HFI_PORT_RAW, TB376FC_VPU_TEARDOWN_STOP_POLLS);
+        }
+        int stopInRc = sendSessionCmdWithFlags(
+            ctrl, session_id, TB376FC_VPU_HFI_CMD_STOP,
+            TB376FC_VPU_HFI_FLAG_HOST_CMD_STD, TB376FC_VPU_HFI_PORT_BITSTREAM);
+        if (stopInRc == TB376FC_VPU_OK) {
+            stopInRc = waitForSessionCmdAck(
+                ctrl, session_id, TB376FC_VPU_HFI_CMD_STOP,
+                TB376FC_VPU_HFI_PORT_BITSTREAM, TB376FC_VPU_TEARDOWN_STOP_POLLS);
+        }
+        (void)drainMsgAndDbgQueues(ctrl, 32u);
+        sess->started = false;
+        if (stopRawRc != TB376FC_VPU_OK || stopInRc != TB376FC_VPU_OK) {
+            /* Fail-closed: do not unmap live IOVAs if FW did not ACK STOP on both ports. */
+            safeToUnmap = false;
+        }
     }
-    (void)tb376fc_iris_vpu_smmu_unmap(&ctrl->smmu_pixel, outIova, out_bytes);
-    (void)tb376fc_iris_vpu_smmu_unmap(&ctrl->smmu_cmdq, nalIova, nal_bytes);
+
+    mmioInval(&ctrl->mmio, out_va, out_pa, out_bytes);
+    if (safeToUnmap) {
+        if (ctrl->mmio.smmu_hw_unmap) {
+            const uint32_t nalAligned = alignUpU32(nal_bytes, 4096u);
+            const uint32_t outAligned = alignUpU32(out_bytes, 4096u);
+            (void)ctrl->mmio.smmu_hw_unmap(ctrl->mmio.ctx, ctrl->smmu_pixel.bank, outIova, outAligned);
+            (void)ctrl->mmio.smmu_hw_unmap(ctrl->mmio.ctx, ctrl->smmu_cmdq.bank, nalIova, nalAligned);
+        }
+        (void)tb376fc_iris_vpu_smmu_unmap(&ctrl->smmu_pixel, outIova, out_bytes);
+        (void)tb376fc_iris_vpu_smmu_unmap(&ctrl->smmu_cmdq, nalIova, nal_bytes);
+    }
 
     if (rc == TB376FC_VPU_OK && !gotRawDone) rc = TB376FC_VPU_ERR_TIMEOUT;
     if (rc == TB376FC_VPU_OK) {

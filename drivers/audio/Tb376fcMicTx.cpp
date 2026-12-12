@@ -542,6 +542,7 @@ static void processCompletedRxBuffer(
     MicRuntime *rt,
     const Tb376fcMicRdDoneInfo *done,
     bool produceToRing,
+    uint64_t expectedSeed,
     Tb376fcMicPcmStats *optStats) {
     if (!rt || !done || !rt->dmaBuf.va) return;
     const uint32_t relBase = (rt->dmaIova32 != 0u &&
@@ -585,6 +586,10 @@ static void processCompletedRxBuffer(
     }
 
     if (produceToRing) {
+        if (!__atomic_load_n(&rt->engineWanted, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&rt->engineSeed, __ATOMIC_ACQUIRE) != expectedSeed) {
+            return;
+        }
         Tb376fcMicPcmRing *ring = __atomic_load_n(&rt->devRing, __ATOMIC_ACQUIRE);
         volatile Tb376fcMicIoAudio2EngineStatus *st = __atomic_load_n(&rt->devStatus, __ATOMIC_ACQUIRE);
         uint64_t *nzCtr = __atomic_load_n(&rt->devNonZeroFrames, __ATOMIC_ACQUIRE);
@@ -623,13 +628,21 @@ static void processCompletedRxBuffer(
                 rt->lastOutPeak0 = pk0;
                 rt->lastOutPeak1 = pk1;
             }
+            if (!__atomic_load_n(&rt->engineWanted, __ATOMIC_ACQUIRE) ||
+                __atomic_load_n(&rt->engineSeed, __ATOMIC_ACQUIRE) != expectedSeed) {
+                return;
+            }
             (void)tb376fc_mic_ioa2_produce_period(ring, st, rt->convBuf, frames, nzCtr);
+        }
+        if (!__atomic_load_n(&rt->engineWanted, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&rt->engineSeed, __ATOMIC_ACQUIRE) != expectedSeed) {
+            return;
         }
         rt->sessionFrames += static_cast<uint64_t>(frames);
         (void)tb376fc_mic_zero_ts_advance_pll(
             st, rt->sessionFrames, mach_absolute_time(),
             TB376FC_MIC_IO_BUFFER_FRAMES,
-            __atomic_load_n(&rt->engineSeed, __ATOMIC_ACQUIRE),
+            expectedSeed,
             &rt->anchorTicks, &rt->lastHostTime, &rt->lastWrapIdx,
             &rt->pendingWrapObs, rt->ticksPerFrame48k);
     }
@@ -904,7 +917,7 @@ static void micWorkerThread(void *, wait_result_t) {
             (void)tb376fc_mic_spf_session_poll_rx_done(&gMicRt.spf, &done, &got);
             if (got) {
                 if (gMicRt.inFlightSlots > 0u) gMicRt.inFlightSlots -= 1u;
-                processCompletedRxBuffer(&gMicRt, &done, false, &lastSt);
+                processCompletedRxBuffer(&gMicRt, &done, false, 0ull, &lastSt);
                 gotPeriods += 1u;
                 if (gotPeriods + TB376FC_MIC_PREPOST_SLOTS <= 10u) {
                     postNextRxSlotLocked(&gMicRt);
@@ -938,7 +951,7 @@ static void micWorkerThread(void *, wait_result_t) {
                     (void)tb376fc_mic_spf_session_poll_rx_done(&gMicRt.spf, &done, &got);
                     if (got) {
                         if (gMicRt.inFlightSlots > 0u) gMicRt.inFlightSlots -= 1u;
-                        processCompletedRxBuffer(&gMicRt, &done, false, &lastSt);
+                        processCompletedRxBuffer(&gMicRt, &done, false, 0ull, &lastSt);
                         gotPeriods += 1u;
                         if (gotPeriods + TB376FC_MIC_PREPOST_SLOTS <= 10u) {
                             postNextRxSlotLocked(&gMicRt);
@@ -978,11 +991,20 @@ static void micWorkerThread(void *, wait_result_t) {
 
     /* Live CoreAudio capture loop: services RD_SH_MEM_EP_DATA_BUFFER_V2 while startIOEngine active */
     bool liveActive = false;
+    uint64_t activeSeed = 0ull;
     while (!__atomic_load_n(&gMicRt.stopRequested, __ATOMIC_ACQUIRE)) {
         const bool wanted = __atomic_load_n(&gMicRt.engineWanted, __ATOMIC_ACQUIRE);
         if (!wanted) {
             if (liveActive) {
                 liveActive = false;
+                if (!__atomic_load_n(&gMicRt.engineWanted, __ATOMIC_ACQUIRE)) {
+                    Tb376fcMicPcmRing *stopRing = __atomic_load_n(&gMicRt.devRing, __ATOMIC_ACQUIRE);
+                    if (stopRing && stopRing->buf && stopRing->capacity_frames > 0u && stopRing->frame_bytes > 0u) {
+                        zeroMem(stopRing->buf,
+                                static_cast<size_t>(stopRing->capacity_frames) * stopRing->frame_bytes);
+                        stopRing->hw_write_cursor = 0ull;
+                    }
+                }
                 gMicRt.stage = TB376FC_MIC_STAGE_IOAUDIO2;
                 IOLog("[tb376fc-mic-tx] frames=%llu nz=%llu dma_err=%u\n",
                       static_cast<unsigned long long>(__atomic_load_n(&tb376fc_mic_frames_rx, __ATOMIC_RELAXED)),
@@ -1011,7 +1033,13 @@ static void micWorkerThread(void *, wait_result_t) {
             sleepMicIdleMs(idleMs, parkInf);
             continue;
         }
+        const uint64_t curSeed = __atomic_load_n(&gMicRt.engineSeed, __ATOMIC_ACQUIRE);
+        if (liveActive && curSeed != activeSeed) {
+            /* Rapid stopIO -> startIO before idle poll saw wanted == false: force clean session reset. */
+            liveActive = false;
+        }
         if (!liveActive) {
+            activeSeed = curSeed;
             uint64_t t0 = __atomic_load_n(&gMicRt.startIoTicks, __ATOMIC_ACQUIRE);
             if (t0 == 0ull) t0 = mach_absolute_time();
             gMicRt.anchorTicks = t0;
@@ -1031,6 +1059,9 @@ static void micWorkerThread(void *, wait_result_t) {
             Tb376fcMicPcmRing *ring = __atomic_load_n(&gMicRt.devRing, __ATOMIC_ACQUIRE);
             volatile Tb376fcMicIoAudio2EngineStatus *st0 = __atomic_load_n(&gMicRt.devStatus, __ATOMIC_ACQUIRE);
             if (ring) {
+                if (ring->buf && ring->capacity_frames > 0u && ring->frame_bytes > 0u) {
+                    zeroMem(ring->buf, static_cast<size_t>(ring->capacity_frames) * ring->frame_bytes);
+                }
                 ring->hw_write_cursor = 0ull;
                 /* Pre-fill 1 period (480 frames = 10 ms) of clean silence so CoreAudio's reader
                  * (at now - 960 frames safetyOffset) never catches up to hw_write_cursor during
@@ -1061,6 +1092,10 @@ static void micWorkerThread(void *, wait_result_t) {
         bool needVaFallback = false;
         IOLockLock(gMicRt.hwLock);
         for (uint32_t burst = 0u; burst < 4u; ++burst) {
+            if (!__atomic_load_n(&gMicRt.engineWanted, __ATOMIC_ACQUIRE) ||
+                __atomic_load_n(&gMicRt.engineSeed, __ATOMIC_ACQUIRE) != activeSeed) {
+                break;
+            }
             Tb376fcMicRdDoneInfo done;
             bool got = false;
             (void)tb376fc_mic_spf_session_poll_rx_done(&gMicRt.spf, &done, &got);
@@ -1068,7 +1103,7 @@ static void micWorkerThread(void *, wait_result_t) {
             if (gMicRt.inFlightSlots > 0u) gMicRt.inFlightSlots -= 1u;
             Tb376fcMicPcmStats st;
             zeroMem(&st, sizeof(st));
-            processCompletedRxBuffer(&gMicRt, &done, true, &st);
+            processCompletedRxBuffer(&gMicRt, &done, true, activeSeed, &st);
             gMicRt.livePeriods += 1u;
             gMicRt.liveNzFrames += static_cast<uint64_t>(st.nonzero_frames);
             if (gMicRt.inFlightSlots < TB376FC_MIC_PREPOST_SLOTS) {

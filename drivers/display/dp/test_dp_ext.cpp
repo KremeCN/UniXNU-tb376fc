@@ -3806,6 +3806,7 @@ struct MockDpAdsp {
     uint32_t                          failOpcode     = 0U;
     uint32_t                          txCount        = 0U;
     uint32_t                          wrDataCount    = 0U;
+    bool                              dropWrDone     = false;
 
     void pushRsp(uint32_t dstPort, uint32_t srcPort, uint32_t token, uint32_t opcode, const uint32_t *w, uint32_t nw) {
         uint8_t pl[64] = {};
@@ -3909,8 +3910,10 @@ int mockDpSpfSend(void *ctx, const void *pkt, uint32_t len) {
         m->pushRsp(h.src_port, h.dst_port, h.token, TB376FC_DP_AUD_GPR_IBASIC_RSP, w, 2U);
     } else if (h.opcode == TB376FC_DP_AUD_DATA_CMD_WR_BUFFER_V2) {
         m->wrDataCount += 1U;
-        const uint32_t w[4] = { 0U, 0U, 0x40009001U, 0U }; // WR_DONE_V2 status=0 at +12
-        m->pushRsp(h.src_port, h.dst_port, h.token, TB376FC_DP_AUD_DATA_RSP_WR_DONE_V2_A, w, 4U);
+        if (!m->dropWrDone) {
+            const uint32_t w[4] = { 0U, 0U, 0x40009001U, 0U }; // WR_DONE_V2 status=0 at +12
+            m->pushRsp(h.src_port, h.dst_port, h.token, TB376FC_DP_AUD_DATA_RSP_WR_DONE_V2_A, w, 4U);
+        }
     }
     return TB376FC_DP_OK;
 }
@@ -4450,6 +4453,45 @@ void testSuite11DpAudioSpfAndMixer() {
     REQUIRE(tb376fc_dp_audio_spf_start(&wrMfFailSess, 32U, 0U) == TB376FC_DP_OK);
     REQUIRE(wrMfFailSess.state == TB376FC_DP_AUD_SPF_STARTED && wrMfFailSess.lastRxStatus == 5U);
     REQUIRE(tb376fc_dp_audio_spf_stop_and_close(&wrMfFailSess, 32U, 0U) == TB376FC_DP_OK);
+
+    // 7. Restart / post-S2Idle inflight reconciliation: if GRAPH_CLOSE discards in-flight WR_BUFFER_V2
+    //    packets without emitting WR_DONE_V2, stop_and_close() reconciles completedBuffers == submittedBuffers
+    //    so a subsequent spf_start() + prime_silent() submits a full cushion instead of deadlocking at 0.
+    {
+        MockDpAdsp restartAdsp;
+        Tb376fcDpAudSpfOps restartOps = {
+            &restartAdsp, mockDpSpfReady, mockDpSpfSend, mockDpSpfRecv, mockDpSpfRpmh, mockDpSpfLink, nullptr
+        };
+        Tb376fcDpAudSpfSession rSess;
+        tb376fc_dp_audio_spf_init(&rSess, &restartOps, 0x80070000U, TB376FC_DP_AUD_DMA_TOTAL_BYTES, 24U);
+        REQUIRE(tb376fc_dp_audio_spf_start(&rSess, 32U, 0U) == TB376FC_DP_OK);
+        restartAdsp.dropWrDone = true;
+        uint32_t rNextSlot = 0U;
+        uint32_t rPre1 = 0U;
+        REQUIRE(tb376fc_dp_audio_spf_prime_silent(
+                    &rSess, simDma.data(), TB376FC_DP_AUD_DMA_SLOTS, TB376FC_DP_AUD_DMA_SLOT_STRIDE,
+                    TB376FC_DP_AUD_PERIOD_BYTES, TB376FC_DP_AUD_TARGET_IN_FLIGHT, &rNextSlot,
+                    nullptr, nullptr, &rPre1) == TB376FC_DP_OK);
+        REQUIRE(rPre1 == TB376FC_DP_AUD_TARGET_IN_FLIGHT);
+        REQUIRE(rSess.submittedBuffers == TB376FC_DP_AUD_TARGET_IN_FLIGHT && rSess.completedBuffers == 0U);
+        REQUIRE(tb376fc_dp_audio_spf_stop_and_close(&rSess, 32U, 0U) == TB376FC_DP_OK);
+        REQUIRE(rSess.state == TB376FC_DP_AUD_SPF_IDLE);
+        REQUIRE(rSess.completedBuffers == rSess.submittedBuffers);
+
+        restartAdsp.dropWrDone = false;
+        REQUIRE(tb376fc_dp_audio_spf_start(&rSess, 32U, 0U) == TB376FC_DP_OK);
+        uint32_t rPre2 = 0U;
+        REQUIRE(tb376fc_dp_audio_spf_prime_silent(
+                    &rSess, simDma.data(), TB376FC_DP_AUD_DMA_SLOTS, TB376FC_DP_AUD_DMA_SLOT_STRIDE,
+                    TB376FC_DP_AUD_PERIOD_BYTES, TB376FC_DP_AUD_TARGET_IN_FLIGHT, &rNextSlot,
+                    nullptr, nullptr, &rPre2) == TB376FC_DP_OK);
+        REQUIRE(rPre2 == TB376FC_DP_AUD_TARGET_IN_FLIGHT);
+        uint32_t rDone = 0U;
+        REQUIRE(tb376fc_dp_audio_spf_poll_done(&rSess, &rDone) == TB376FC_DP_OK);
+        REQUIRE(rDone == TB376FC_DP_AUD_TARGET_IN_FLIGHT);
+        REQUIRE(rSess.completedBuffers == rSess.submittedBuffers);
+        REQUIRE(tb376fc_dp_audio_spf_stop_and_close(&rSess, 32U, 0U) == TB376FC_DP_OK);
+    }
 
     std::printf("  [PASS] Suite 11: ADSP SPF DP graph (0x2005/0x434d), 36-bit DMA, split SET_CFG, PRM fallback & OTGR\n");
 }

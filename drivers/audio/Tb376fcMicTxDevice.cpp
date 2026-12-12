@@ -473,17 +473,18 @@ IOReturn Tb376fcMicAudio2Device::startIOEngine() {
     fTimestampSeed += 1ull;
     const uint64_t seed = fTimestampSeed;
     const uint64_t t0 = mach_absolute_time();
+    /* Publish the new seed and anchor before resetting fEngineStatus so an in-flight
+     * worker on the previous seed during a rapid restart cannot clobber (0, t0, seed). */
+    tb376fc_mic_runtime_set_anchor(seed, t0);
     if (fEngineStatus) {
         tb376fc_mic_zero_ts_reset(fEngineStatus, t0, seed);
     }
-    fPcmRing.hw_write_cursor = 0ull;
     fEngineStarted = true;
     const uint32_t gain = fGainPct;
     const bool mut = fInputMuted;
     const Tb376fcMicPcmFormat fmt = fStreamFmt;
     IOLockUnlock(fStateLock);
 
-    tb376fc_mic_runtime_set_anchor(seed, t0);
     (void)tb376fc_mic_runtime_notify_engine(true, gain, mut, fmt);
     const IOReturn rc = IOAudio2Device::startIOEngine();
     IOLog("[tb376fc-mic] startIO rc=0x%x seed=%llu gain=%u mut=%u fmt=%u\n",
@@ -499,15 +500,13 @@ IOReturn Tb376fcMicAudio2Device::stopIOEngine() {
     IOLockLock(fStateLock);
     const bool wasStarted = fEngineStarted;
     fEngineStarted = false;
-    if (fPcmMem && fPcmMem->getBytesNoCopy()) {
-        tb376fc_mic_volatile_zero(fPcmMem->getBytesNoCopy(), TB376FC_MIC_IO_BUFFER_BYTES_4CH);
-    }
     const uint32_t gain = fGainPct;
     const bool mut = fInputMuted;
     const Tb376fcMicPcmFormat fmt = fStreamFmt;
     const uint64_t nz = __atomic_load_n(&fNonZeroFrames, __ATOMIC_RELAXED);
     IOLockUnlock(fStateLock);
 
+    /* Notify worker before any ring teardown; worker exclusively owns ring zeroing and cursor reset. */
     (void)tb376fc_mic_runtime_notify_engine(false, gain, mut, fmt);
     const IOReturn rc = IOAudio2Device::stopIOEngine();
     if (wasStarted) {

@@ -8,6 +8,7 @@
 
 #ifndef TB376FC_RTC_HOST_TEST
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <pexpert/pexpert.h>
 extern "C" {
 extern volatile uint32_t native_legacy_direct[14] __attribute__((weak_import));
@@ -56,8 +57,10 @@ constexpr uint32_t kSmoothEpssTierMhz[TB376FC_SMOOTH_CPU_TIER_COUNT][4] = {
 #ifndef TB376FC_RTC_HOST_TEST
 volatile uint32_t gSmoothBootInit = 0U; // 0 = uninit, 1 = disabled, 2 = enabled
 volatile uint32_t gA1EpssInit     = 0U; // 0 = uninit, 1 = initialized
-volatile uint32_t gA1EpssSpin     = 0U;
+IOLock           *gA1SyncLock     = nullptr;
+uint32_t          gA1SyncLockInit = 0U; // 0 = uninit, 1 = allocating, 2 = ready
 volatile uint32_t gA1RingActive   = 0U;
+volatile uint32_t gA1ParkTicksAct = 0U;
 Tb376fcEpssRow0State gA1EpssRow0  = {};
 vm_offset_t gA1EpssCpuVa[4]       = { 0U, 0U, 0U, 0U };
 vm_offset_t gA1EpssL3Va           = 0U;
@@ -81,17 +84,30 @@ static inline void a1EpssWr32(vm_offset_t base, uint32_t off, uint32_t val) {
 #endif
 }
 
-static void a1EpssEnsureInit(void) {
+static IOLock *ensureA1SyncLock(void) {
+    if (__atomic_load_n(&gA1SyncLockInit, __ATOMIC_ACQUIRE) == 2U) {
+        return gA1SyncLock;
+    }
+    uint32_t exp = 0U;
+    if (__atomic_compare_exchange_n(
+            &gA1SyncLockInit, &exp, 1U, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        gA1SyncLock = IOLockAlloc();
+        __atomic_store_n(&gA1SyncLockInit, (gA1SyncLock != nullptr) ? 2U : 0U, __ATOMIC_RELEASE);
+        return gA1SyncLock;
+    }
+    while (__atomic_load_n(&gA1SyncLockInit, __ATOMIC_ACQUIRE) == 1U) {
+        IOSleep(1U);
+    }
+    return gA1SyncLock;
+}
+
+static void a1EpssEnsureInitLocked(void) {
     if (__atomic_load_n(&gA1EpssInit, __ATOMIC_ACQUIRE) != 0U) {
         return;
     }
     const uint32_t tier = tb376fc_a1_parse_tier_from_bootargs(PE_boot_args());
-    while (__atomic_test_and_set(&gA1EpssSpin, __ATOMIC_ACQUIRE)) {}
-    if (__atomic_load_n(&gA1EpssInit, __ATOMIC_ACQUIRE) == 0U) {
-        tb376fc_epss_row0_init(&gA1EpssRow0, tier);
-        __atomic_store_n(&gA1EpssInit, 1U, __ATOMIC_RELEASE);
-    }
-    __atomic_clear(&gA1EpssSpin, __ATOMIC_RELEASE);
+    tb376fc_epss_row0_init(&gA1EpssRow0, tier);
+    __atomic_store_n(&gA1EpssInit, 1U, __ATOMIC_RELEASE);
 }
 
 static void a1EpssEnsureMappedLocked(void) {
@@ -412,11 +428,22 @@ void tb376fc_a1_s2idle_sync_power_state(uint32_t s2idleState, uint32_t wakeReaso
         tb376fc_vpu_notify_s2idle(s2idleState);
     }
 #else
-    a1EpssEnsureInit();
-    const bool isSleep = (s2idleState == TB376FC_S2IDLE_STATE_DISPLAY_BLANKED ||
-                          s2idleState == TB376FC_S2IDLE_STATE_QUIESCED);
-    bool notifySleep = false;
-    bool notifyWake = false;
+    const uint32_t fastS2 = __atomic_load_n(&tb376fc_s2idle_current_state, __ATOMIC_ACQUIRE);
+    const bool fastSleep = (fastS2 == TB376FC_S2IDLE_STATE_DISPLAY_BLANKED ||
+                            fastS2 == TB376FC_S2IDLE_STATE_QUIESCED);
+    if (!fastSleep && wakeReason == 0U &&
+        __atomic_load_n(&gA1EpssInit, __ATOMIC_ACQUIRE) != 0U &&
+        __atomic_load_n(&gA1RingActive, __ATOMIC_ACQUIRE) == 0U &&
+        __atomic_load_n(&tb376fc_epss_row0_active, __ATOMIC_ACQUIRE) == 0U &&
+        __atomic_load_n(&gA1ParkTicksAct, __ATOMIC_ACQUIRE) == 0U) {
+        return;
+    }
+
+    IOLock *syncLk = ensureA1SyncLock();
+    if (!syncLk) {
+        return;
+    }
+
     uint32_t logDropMask = 0U;
     uint32_t logDropL3 = 0U;
     uint32_t logDropCnt = 0U;
@@ -426,16 +453,26 @@ void tb376fc_a1_s2idle_sync_power_state(uint32_t s2idleState, uint32_t wakeReaso
     uint32_t logRestCnt = 0U;
     bool didRestore = false;
 
-    while (__atomic_test_and_set(&gA1EpssSpin, __ATOMIC_ACQUIRE)) {}
+    IOLockLock(syncLk);
+    a1EpssEnsureInitLocked();
+    // Re-sample the live S2Idle state under syncLk so a delayed caller never delivers
+    // an out-of-order sleep notification after wake (or vice versa).
+    const uint32_t curS2 = __atomic_load_n(&tb376fc_s2idle_current_state, __ATOMIC_ACQUIRE);
+    const bool isSleep = (curS2 == TB376FC_S2IDLE_STATE_DISPLAY_BLANKED ||
+                          curS2 == TB376FC_S2IDLE_STATE_QUIESCED);
+    bool notifySleep = false;
+    bool notifyWake = false;
+
     if (isSleep) {
         if (__atomic_load_n(&gA1RingActive, __ATOMIC_ACQUIRE) == 0U) {
             __atomic_store_n(&gA1RingActive, 1U, __ATOMIC_RELEASE);
             notifySleep = true;
         }
         if (gA1EpssRow0.tier1_enabled != 0U &&
-            s2idleState == TB376FC_S2IDLE_STATE_QUIESCED &&
+            curS2 == TB376FC_S2IDLE_STATE_QUIESCED &&
             gA1EpssRow0.dropped == 0U) {
             gA1EpssRow0.sleep_park_ticks++;
+            __atomic_store_n(&gA1ParkTicksAct, 1U, __ATOMIC_RELEASE);
             if (gA1EpssRow0.sleep_park_ticks >= 2U) {
                 a1EpssEnsureMappedLocked();
                 uint32_t cpuEn[4] = { 0U, 0U, 0U, 0U };
@@ -500,12 +537,33 @@ void tb376fc_a1_s2idle_sync_power_state(uint32_t s2idleState, uint32_t wakeReaso
             }
         }
         gA1EpssRow0.sleep_park_ticks = 0U;
+        __atomic_store_n(&gA1ParkTicksAct, 0U, __ATOMIC_RELEASE);
         if (__atomic_load_n(&gA1RingActive, __ATOMIC_ACQUIRE) != 0U) {
             __atomic_store_n(&gA1RingActive, 0U, __ATOMIC_RELEASE);
             notifyWake = true;
         }
     }
-    __atomic_clear(&gA1EpssSpin, __ATOMIC_RELEASE);
+
+    // Dispatch downstream sleep/wake hooks while holding syncLk so SmartBattery, Camera,
+    // and VPU strictly observe transitions in serialized order.
+    if (notifySleep) {
+        tb376fc_pwr_ring_set_active(1U);
+        tb376fc_vpu_notify_s2idle(curS2);
+    } else if (notifyWake) {
+        const bool callerWasAwake = (s2idleState != TB376FC_S2IDLE_STATE_DISPLAY_BLANKED &&
+                                     s2idleState != TB376FC_S2IDLE_STATE_QUIESCED);
+        uint32_t effWake = callerWasAwake ? wakeReason : 0U;
+        if (effWake == 0U && tb376fc_hid2_consume_hall_wake_hint() != 0U) {
+            effWake = TB376FC_A1_WAKE_REASON_HALL_COVER;
+        }
+        if (effWake == 0U) {
+            effWake = TB376FC_A1_WAKE_REASON_POWER_KEY;
+        }
+        tb376fc_pwr_ring_note_wake(effWake);
+        tb376fc_pwr_ring_set_active(0U);
+        tb376fc_vpu_notify_s2idle(curS2);
+    }
+    IOLockUnlock(syncLk);
 
     if (didDrop) {
         IOLog("[tb376fc-epss-a1] row0 drop cpu=0x%x l3=%u n=%u\n",
@@ -516,21 +574,6 @@ void tb376fc_a1_s2idle_sync_power_state(uint32_t s2idleState, uint32_t wakeReaso
         IOLog("[tb376fc-epss-a1] row0 restore cpu=0x%x l3=%u n=%u\n",
               static_cast<unsigned>(logRestMask), static_cast<unsigned>(logRestL3),
               static_cast<unsigned>(logRestCnt));
-    }
-    if (notifySleep) {
-        tb376fc_pwr_ring_set_active(1U);
-        tb376fc_vpu_notify_s2idle(s2idleState);
-    } else if (notifyWake) {
-        uint32_t effWake = wakeReason;
-        if (effWake == 0U && tb376fc_hid2_consume_hall_wake_hint() != 0U) {
-            effWake = TB376FC_A1_WAKE_REASON_HALL_COVER;
-        }
-        if (effWake == 0U) {
-            effWake = TB376FC_A1_WAKE_REASON_POWER_KEY;
-        }
-        tb376fc_pwr_ring_note_wake(effWake);
-        tb376fc_pwr_ring_set_active(0U);
-        tb376fc_vpu_notify_s2idle(s2idleState);
     }
 #endif
 }
