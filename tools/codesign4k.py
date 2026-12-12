@@ -265,7 +265,7 @@ def sign_macho_4k(path: Path, identifier: str, entitlements: dict | None = None)
 
 
 def verify_macho_4k_signature(path: Path) -> dict[str, object]:
-    """Validate a 4 KiB Mach-O CodeSignature blob and return metadata + 20-byte CDHash."""
+    """Validate a 4 KiB Mach-O CodeSignature blob (bounds, all code-page & special-slot SHA-256 digests)."""
     data = path.read_bytes()
     if len(data) < 32 or struct.unpack_from("<I", data, 0)[0] != MH_MAGIC_64:
         raise ValueError(f"Not a 64-bit little-endian Mach-O: {path}")
@@ -273,34 +273,87 @@ def verify_macho_4k_signature(path: Path) -> dict[str, object]:
     off = 32
     sig_off = sig_size = 0
     for _ in range(ncmds):
+        if off + 8 > len(data):
+            raise ValueError(f"Truncated load commands in {path}")
         cmd, cmdsize = struct.unpack_from("<II", data, off)
+        if cmdsize < 8 or off + cmdsize > len(data):
+            raise ValueError(f"Invalid load command size in {path}")
         if cmd == LC_CODE_SIGNATURE:
+            if cmdsize < 16:
+                raise ValueError(f"Truncated LC_CODE_SIGNATURE in {path}")
             sig_off, sig_size = struct.unpack_from("<II", data, off + 8)
             break
         off += cmdsize
     if sig_off <= 0 or sig_size <= 0 or sig_off + sig_size > len(data):
         raise ValueError(f"Missing LC_CODE_SIGNATURE in {path}")
     sb = data[sig_off : sig_off + sig_size]
+    if len(sb) < 12:
+        raise ValueError(f"Truncated SuperBlob in {path}")
     sb_magic, sb_len, sb_cnt = struct.unpack_from(">III", sb, 0)
-    if sb_magic != CSMAGIC_EMBEDDED_SIGNATURE or sb_len > sig_size:
+    if sb_magic != CSMAGIC_EMBEDDED_SIGNATURE or sb_len < 12 + sb_cnt * 8 or sb_len > sig_size:
         raise ValueError(f"Invalid SuperBlob in {path}")
+
     cd_blob = None
+    slot_blobs: dict[int, bytes] = {}
     for i in range(sb_cnt):
         btype, boff = struct.unpack_from(">II", sb, 12 + i * 8)
+        if boff + 8 > sb_len:
+            raise ValueError(f"SuperBlob entry {i} offset out of bounds in {path}")
+        bmagic, blen = struct.unpack_from(">II", sb, boff)
+        if blen < 8 or boff + blen > sb_len:
+            raise ValueError(f"SuperBlob entry {i} length out of bounds in {path}")
+        blob = sb[boff : boff + blen]
         if btype == CSSLOT_CODEDIRECTORY:
-            cd_magic, cd_len = struct.unpack_from(">II", sb, boff)
-            if cd_magic != CSMAGIC_CODEDIRECTORY:
+            if bmagic != CSMAGIC_CODEDIRECTORY:
                 raise ValueError(f"Invalid CodeDirectory magic in {path}")
-            cd_blob = sb[boff : boff + cd_len]
-            break
-    if cd_blob is None:
-        raise ValueError(f"Missing CodeDirectory in {path}")
+            cd_blob = blob
+        else:
+            slot_blobs[btype] = blob
+
+    if cd_blob is None or len(cd_blob) < 40:
+        raise ValueError(f"Missing or truncated CodeDirectory in {path}")
     cd_ver, _flags, hash_off, ident_off, n_special, n_code, code_limit, hash_size, hash_type, _plat, page_shift = (
         struct.unpack_from(">IIIIIIIBBBB", cd_blob, 8)
     )
-    if page_shift != 12 or hash_type != 2 or hash_size != 32 or code_limit != sig_off:
+    expected_n_code = (code_limit + 4095) // 4096
+    if (
+        page_shift != 12
+        or hash_type != 2
+        or hash_size != 32
+        or code_limit != sig_off
+        or n_code != expected_n_code
+    ):
         raise ValueError(f"Unexpected CodeDirectory format in {path}")
-    ident_end = cd_blob.index(0, ident_off)
+    if hash_off < n_special * 32 or hash_off + n_code * 32 > len(cd_blob):
+        raise ValueError(f"CodeDirectory hash table out of bounds in {path}")
+    if ident_off >= len(cd_blob):
+        raise ValueError(f"CodeDirectory ident offset out of bounds in {path}")
+
+    # Fail-closed verification of every 4 KiB code page SHA-256 digest
+    for i in range(n_code):
+        actual = hashlib.sha256(data[i * 4096 : min((i + 1) * 4096, code_limit)]).digest()
+        expected = cd_blob[hash_off + i * 32 : hash_off + (i + 1) * 32]
+        if actual != expected:
+            raise ValueError(f"Code page {i} SHA-256 mismatch in {path}")
+
+    # Fail-closed verification of every special-slot blob SHA-256 digest
+    for btype in slot_blobs:
+        if btype > n_special:
+            raise ValueError(f"Unbound special slot {btype} exceeds nSpecialSlots ({n_special}) in {path}")
+    for slot in range(1, n_special + 1):
+        slot_hash_off = hash_off - slot * 32
+        expected = cd_blob[slot_hash_off : slot_hash_off + 32]
+        if slot in slot_blobs:
+            actual = hashlib.sha256(slot_blobs[slot]).digest()
+            if actual != expected:
+                raise ValueError(f"Special slot {slot} SHA-256 mismatch in {path}")
+        elif expected != b"\x00" * 32:
+            raise ValueError(f"Missing special slot {slot} blob referenced by CodeDirectory in {path}")
+
+    try:
+        ident_end = cd_blob.index(0, ident_off)
+    except ValueError as exc:
+        raise ValueError(f"Unterminated CodeDirectory identifier in {path}") from exc
     ident = cd_blob[ident_off:ident_end].decode("utf-8")
     return {
         "name": path.name,

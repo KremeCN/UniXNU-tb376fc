@@ -179,10 +179,12 @@ STACK_CHK_FORBIDDEN = frozenset({"___chkstk_darwin", "___stack_chk_fail", "___st
 WC_FORBIDDEN_BUILTINS = frozenset({"_bzero", "___bzero", "_memset", "_memcpy", "_memmove", "_bcopy"})
 FP_SIMD_RE = re.compile(
     r"\b(?:fadd|fsub|fmul|fdiv|fmadd|fmsub|fnmadd|fnmsub|fmov|fcvt\w*|fcmp\w*|fcsel|fabs|fneg|fsqrt|frint\w*|"
-    r"scvtf|ucvtf|fcvtzs|fcvtzu|ld1|st1|ld2|st2|ld3|st3|ld4|st4|movi|mvni|dup|ins|umov|smov|addv|uaddlv|tbl|tbx|"
-    r"zip1|zip2|uzp1|uzp2|trn1|trn2|ext|cnt|bic|orr|eor|and)\b.*\b[vqsdhb][0-9]+|\b(?:ldr|str|ldp|stp)\s+[vqsdhb][0-9]+",
+    r"scvtf|ucvtf|fcvtzs|fcvtzu|ld1r?|st1|ld2|st2|ld3|st3|ld4|st4|movi|mvni|dup|ins|umov|smov|addv|uaddlv|tbl|tbx|"
+    r"zip1|zip2|uzp1|uzp2|trn1|trn2|ext|cnt|bsl|bit|bif|bic|orr|eor|and)\b.*\b[vqsdhb](?:3[01]|[12]?[0-9])\b|"
+    r"\b(?:ldr|str|ldp|stp|ldur|stur|ldnp|stnp)\s+[vqsdhb](?:3[01]|[12]?[0-9])\b",
     re.IGNORECASE,
 )
+INSN_LINE_RE = re.compile(r"^\s*[0-9a-fA-F]+:\s+(.*)$")
 DC_ZVA_RE = re.compile(r"\bdc\s+zva\b", re.IGNORECASE)
 
 # All 31 patched XNU overlays + verbatim KernelConfigTables.cpp (-UXNU_NATIVE_VIRTIO_BLOCK -DXNU_NATIVE_RAM_BLOCK=1).
@@ -335,11 +337,39 @@ def deterministic_env(clt_bin: Path) -> dict[str, str]:
 # Boot-args & audio/prod policy gates
 # ---------------------------------------------------------------------------
 
+def _parse_xnu_int_strict(tok: str, raw_val: str) -> int:
+    """Parse XNU PE_parse_boot_argn integer syntax (decimal, 0x hex, 0-prefixed octal, 0b binary)."""
+    s = raw_val.strip()
+    require(bool(s), f"empty numeric boot-arg value: {tok}")
+    sign = -1 if s[0] == "-" else 1
+    body = s[1:] if s[0] in ("+", "-") else s
+    require(bool(body), f"invalid numeric boot-arg value: {tok}")
+    try:
+        if body.startswith(("0x", "0X")):
+            return sign * int(body, 16)
+        if body.startswith(("0b", "0B")):
+            return sign * int(body, 2)
+        if body.startswith(("0o", "0O")):
+            return sign * int(body, 8)
+        if len(body) > 1 and body.startswith("0"):
+            return sign * int(body, 8)
+        return sign * int(body, 10)
+    except ValueError as exc:
+        raise SystemExit(f"FATAL: invalid integer boot-arg value: {tok}") from exc
+
+
 def parse_overrides(extra: list[str]) -> dict[str, str | None]:
     overrides: dict[str, str | None] = {}
     for tok in extra:
+        require(
+            bool(tok)
+            and tok.isascii()
+            and not any(ch.isspace() or ch in '"\\' or ord(ch) < 0x21 or ord(ch) > 0x7E for ch in tok),
+            f"invalid --extra boot-arg token (whitespace/quotes/control chars forbidden): {tok!r}",
+        )
         if "=" in tok:
             k, v = tok.split("=", 1)
+            require(bool(k), f"empty boot-arg key in --extra token: {tok!r}")
             overrides[k] = None if v in ("", "NONE") else v
         else:
             overrides[tok] = "1"
@@ -363,6 +393,70 @@ def update_boot_args(base_args: list[str], overrides: dict[str, str | None]) -> 
             out.append(f"{key}={val}")
             seen.add(key)
     return out
+
+
+def validate_boot_arg_tokens(tokens: list[str], *, is_prod: bool, watchdog: int | None = None) -> None:
+    """Enforce audio/chime/prod fail-closed policy on tokenized XNU boot-args."""
+    for tok in tokens:
+        k, sep, v = tok.partition("=")
+        if k == "tb376fc-audio-chime":
+            if not sep or _parse_xnu_int_strict(tok, v) != 0:
+                raise SystemExit(f"FATAL: forbidden chime boot-arg: {tok}")
+        if k == "tb376fc-audio":
+            if sep and _parse_xnu_int_strict(tok, v) == 2:
+                raise SystemExit(f"FATAL: forbidden live audio boot-arg: {tok}")
+        if not is_prod and k == "tb376fc-audio-hw-mute":
+            if sep and _parse_xnu_int_strict(tok, v) != 1:
+                raise SystemExit(f"FATAL: verify mode forbids disabling tb376fc-audio-hw-mute: {tok}")
+
+    if is_prod:
+        leaked = []
+        for tok in tokens:
+            k = tok.split("=", 1)[0]
+            if k in PROD_FORBIDDEN_TEST_KEYS or any(k.startswith(pfx) for pfx in PROD_FORBIDDEN_TEST_PREFIXES):
+                leaked.append("tb376fc-wifi-psk=<REDACTED>" if k == "tb376fc-wifi-psk" else tok)
+        require(not leaked, f"prod mode forbids test/debug/mute boot-args: {leaked}")
+    else:
+        require("tb376fc-audio-hw-mute=1" in tokens, "verify mode missing tb376fc-audio-hw-mute=1")
+        if watchdog is not None:
+            require(f"tb376fc-loop-timeout={watchdog}" in tokens, f"verify mode missing tb376fc-loop-timeout={watchdog}")
+
+
+def validate_packed_boot_img(
+    boot_img: bytes,
+    unixnu_toml_text: str,
+    *,
+    is_prod: bool,
+    watchdog: int,
+) -> None:
+    """Post-pack fail-closed audit of both tokenized unixnu.toml boot-args and raw boot.img bytes."""
+    toml_bytes = unixnu_toml_text.encode("utf-8")
+    require(toml_bytes in boot_img, "POST-PACK ABORT: rendered unixnu.toml not found verbatim in boot.img")
+    parsed = tomllib.loads(unixnu_toml_text)
+    entries = parsed.get("entry") or []
+    xnu_entries = [e for e in entries if isinstance(e, dict) and e.get("id") == "xnu"]
+    require(len(xnu_entries) == 1 and isinstance(xnu_entries[0].get("args"), str), "POST-PACK ABORT: missing xnu entry args")
+    tokens = xnu_entries[0]["args"].split()
+    validate_boot_arg_tokens(tokens, is_prod=is_prod, watchdog=None if is_prod else watchdog)
+    require("timebase-hz=24000000" in tokens and b"timebase-hz=24000000" in boot_img, "POST-PACK ABORT: missing timebase-hz=24000000")
+
+    require(
+        not re.search(rb"tb376fc-audio-chime=(?!(?:[+-]?(?:0[xXoObB]?)?0+)\b)\S+", boot_img),
+        "POST-PACK ABORT: chime token found in boot.img",
+    )
+    require(
+        not re.search(rb"tb376fc-audio=[+-]?(?:0[xXoObB]?)?0*2\b", boot_img),
+        "POST-PACK ABORT: tb376fc-audio=2 found in boot.img",
+    )
+    if is_prod:
+        for fk in PROD_FORBIDDEN_TEST_KEYS:
+            require(f"{fk}=".encode("ascii") not in boot_img, f"PROD LEAK: {fk}= found in boot.img bytes")
+        for pfx in PROD_FORBIDDEN_TEST_PREFIXES:
+            require(pfx.encode("ascii") not in boot_img, f"PROD LEAK: {pfx}* found in boot.img bytes")
+        require(b"libexec/tb376fc-e2e-probe" not in boot_img, "PROD LEAK: e2e-probe path found in boot.img bytes")
+    else:
+        require(b"tb376fc-audio-hw-mute=1" in boot_img, "STRICT_SILENT_PASS: missing tb376fc-audio-hw-mute=1 in boot.img")
+        require(f"tb376fc-loop-timeout={watchdog}".encode("ascii") in boot_img, "missing watchdog in boot.img")
 
 
 def build_and_validate_boot_args(
@@ -389,9 +483,25 @@ def build_and_validate_boot_args(
 
     user_ov = parse_overrides(extra)
     if not is_prod:
-        require(user_ov.get("tb376fc-audio-hw-mute", "1") == "1", "verify mode forbids disabling tb376fc-audio-hw-mute")
-        require(user_ov.get("tb376fc-audio-chime") in (None, "0"), "verify mode forbids tb376fc-audio-chime")
-        require(user_ov.get("tb376fc-audio", "1") != "2", "verify mode forbids tb376fc-audio=2")
+        if "tb376fc-audio-hw-mute" in user_ov:
+            hwm_v = user_ov["tb376fc-audio-hw-mute"]
+            require(
+                hwm_v is not None and _parse_xnu_int_strict(f"tb376fc-audio-hw-mute={hwm_v}", hwm_v) == 1,
+                "verify mode forbids disabling tb376fc-audio-hw-mute",
+            )
+            user_ov["tb376fc-audio-hw-mute"] = "1"
+        if "tb376fc-audio-chime" in user_ov and user_ov["tb376fc-audio-chime"] is not None:
+            ch_v = user_ov["tb376fc-audio-chime"]
+            require(
+                _parse_xnu_int_strict(f"tb376fc-audio-chime={ch_v}", ch_v) == 0,
+                "verify mode forbids tb376fc-audio-chime",
+            )
+        if "tb376fc-audio" in user_ov and user_ov["tb376fc-audio"] is not None:
+            au_v = user_ov["tb376fc-audio"]
+            require(
+                _parse_xnu_int_strict(f"tb376fc-audio={au_v}", au_v) != 2,
+                "verify mode forbids tb376fc-audio=2",
+            )
         require(
             "tb376fc-loop-timeout" not in user_ov,
             "verify mode forbids overriding tb376fc-loop-timeout via --extra (use --watchdog instead)",
@@ -402,28 +512,16 @@ def build_and_validate_boot_args(
     if persistent_storage and "-apfs_shared_datavolume" not in args:
         args.append("-apfs_shared_datavolume")
 
-    for tok in args:
-        k, sep, v = tok.partition("=")
-        if k == "tb376fc-audio-chime" and (not sep or v != "0"):
-            raise SystemExit(f"FATAL: forbidden chime boot-arg: {tok}")
-        if k == "tb376fc-audio" and v == "2":
-            raise SystemExit(f"FATAL: forbidden live audio boot-arg: {tok}")
+    validate_boot_arg_tokens(args, is_prod=is_prod, watchdog=None if is_prod else watchdog)
 
     args_str = " ".join(args)
     args_len = len(args_str.encode("ascii"))
     require(args_len <= 1023, f"BOOT_LINE_LENGTH overflow: {args_len}/1023 B")
 
     if is_prod:
-        leaked = []
-        for tok in args:
-            k = tok.split("=", 1)[0]
-            if k in PROD_FORBIDDEN_TEST_KEYS or any(k.startswith(pfx) for pfx in PROD_FORBIDDEN_TEST_PREFIXES):
-                leaked.append("tb376fc-wifi-psk=<REDACTED>" if k == "tb376fc-wifi-psk" else tok)
-        require(not leaked, f"prod mode forbids test/debug/mute boot-args: {leaked}")
         require(args_len <= PROD_MAX_BOOT_ARGS_BYTES, f"prod boot-args exceed {PROD_MAX_BOOT_ARGS_BYTES} B: {args_len}")
         gate = "PROD_CLEAN_NO_CHIME"
     else:
-        require("tb376fc-audio-hw-mute=1" in args, "verify mode missing tb376fc-audio-hw-mute=1")
         gate = "STRICT_SILENT_PASS"
 
     return args, gate
@@ -447,10 +545,20 @@ def audit_kernel_obj(
     nm_u = {ln.strip() for ln in run_cmd([nm, "-j", "-u", obj]).stdout.splitlines() if ln.strip()}
     bad_stk = sorted(nm_u & STACK_CHK_FORBIDDEN)
     require(not bad_stk, f"forbidden stack-chk imports in {obj.name}: {bad_stk}")
-    dis = run_cmd([objdump, "-d", obj]).stdout
-    fp_hits = [ln for ln in dis.splitlines() if FP_SIMD_RE.search(ln)]
+    dis = run_cmd([objdump, "-d", "--no-show-raw-insn", obj]).stdout
+    fp_hits: list[str] = []
+    zva_hits: list[str] = []
+    for ln in dis.splitlines():
+        m = INSN_LINE_RE.match(ln)
+        if not m:
+            continue
+        ins = m.group(1).strip()
+        if DC_ZVA_RE.search(ins):
+            zva_hits.append(ins)
+        cleaned = re.sub(r"0x[0-9a-fA-F]+|<[^>]*>|//.*$", "", ins)
+        if FP_SIMD_RE.search(cleaned):
+            fp_hits.append(ins)
     require(not fp_hits, f"forbidden FP/SIMD in {obj.name}: {fp_hits[:3]}")
-    zva_hits = [ln for ln in dis.splitlines() if DC_ZVA_RE.search(ln)]
     require(not zva_hits, f"forbidden dc zva in {obj.name}: {zva_hits[:3]}")
 
 
@@ -521,6 +629,25 @@ def apply_xnu_patch_series(xnu_src_orig: Path, work_xnu: Path, *, patch_bin: Pat
     return series
 
 
+def _work_xnu_overlay_include(inc_dir: str, work_xnu: Path, orig_xnu: Path) -> Path | None:
+    """Return matching work_xnu/<subdir> when inc_dir points into orig_xnu or EXPORT_HDRS."""
+    p = Path(inc_dir)
+    for base_p, cand_p in ((orig_xnu, p), (orig_xnu.resolve(), p.resolve())):
+        try:
+            rel = cand_p.relative_to(base_p)
+            ovl = work_xnu / rel
+            if ovl.is_dir():
+                return ovl
+        except ValueError:
+            pass
+    parts = p.parts
+    if len(parts) >= 2 and parts[-2] == "EXPORT_HDRS":
+        ovl = work_xnu / parts[-1]
+        if ovl.is_dir():
+            return ovl
+    return None
+
+
 def compile_xnu_overlay_from_recipe(
     recipe_path: Path,
     src_file: Path,
@@ -558,6 +685,20 @@ def compile_xnu_overlay_from_recipe(
             i += 1
             continue
         if arg.startswith("-fstack-protector"):
+            i += 1
+            continue
+        if arg == "-I" and i + 1 < len(args):
+            ovl_inc = _work_xnu_overlay_include(args[i + 1], work_xnu, orig_xnu)
+            if ovl_inc is not None:
+                cmd.extend(["-I", str(ovl_inc)])
+            cmd.extend(["-I", args[i + 1]])
+            i += 2
+            continue
+        if arg.startswith("-I") and len(arg) > 2:
+            ovl_inc = _work_xnu_overlay_include(arg[2:], work_xnu, orig_xnu)
+            if ovl_inc is not None:
+                cmd.extend(["-I", str(ovl_inc)])
+            cmd.append(arg)
             i += 1
             continue
         if force_include is not None and arg == "-include" and i + 1 < len(args) and args[i + 1].endswith("owner-data-volume.h"):
@@ -780,12 +921,39 @@ extern int tb376fc_ufs_data_seed_info(IOService *provider, uint64_t *outBase, ui
 
 static NativeRamBlock *gDeferredNativeRamBlock = nullptr;
 static uint32_t gDeferredRamSpin = 0;
+static uint32_t gPackedRamDiskReleased = 0;
 
 static inline void lockDeferredRam(void) {
   while (__atomic_test_and_set(&gDeferredRamSpin, __ATOMIC_ACQUIRE)) {}
 }
 static inline void unlockDeferredRam(void) {
   __atomic_clear(&gDeferredRamSpin, __ATOMIC_RELEASE);
+}
+
+static void releasePackedRamDiskOnce(void)
+{
+  if (__atomic_exchange_n(&gPackedRamDiskReleased, 1u, __ATOMIC_ACQ_REL) != 0u) {
+    return;
+  }
+  uint32_t release = 0;
+  if (PE_parse_boot_argn("boot-payload-release", &release, sizeof(release)) && release == 1 && ml_static_mfree_prepare) {
+    IORegistryEntry *mm = IORegistryEntry::fromPath("/chosen/memory-map", gIODTPlane);
+    if (mm) {
+      OSData *packed = OSDynamicCast(OSData, mm->getProperty("PackedRAMDisk"));
+      uint64_t physical = 0, bytes = 0;
+      if (packed && packed->getLength() == 16) {
+        memcpy(&physical, packed->getBytesNoCopy(), 8);
+        memcpy(&bytes, static_cast<const uint8_t *>(packed->getBytesNoCopy()) + 8, 8);
+      }
+      mm->release();
+      if (bytes && bytes <= INT32_MAX && !(physical & 4095) &&
+          physical >= gPhysBase && bytes <= gPhysSize && physical - gPhysBase <= gPhysSize - bytes &&
+          ml_static_mfree_prepare(ml_static_ptovirt(physical), bytes)) {
+        IODTFreeLoaderInfo("PackedRAMDisk", reinterpret_cast<void *>(physical), static_cast<int>(bytes));
+        native_ram_block_seed_released = static_cast<uint32_t>(bytes >> 12);
+      }
+    }
+  }
 }
 
 extern "C" void tb376fc_native_ram_block_activate_fallback(void)
@@ -806,26 +974,8 @@ extern "C" void tb376fc_native_ram_block_discard_deferred(void)
   NativeRamBlock *ram = gDeferredNativeRamBlock;
   gDeferredNativeRamBlock = nullptr;
   unlockDeferredRam();
+  releasePackedRamDiskOnce();
   if (ram) {
-    uint32_t release = 0;
-    if (PE_parse_boot_argn("boot-payload-release", &release, sizeof(release)) && release == 1 && ml_static_mfree_prepare) {
-      IORegistryEntry *mm = IORegistryEntry::fromPath("/chosen/memory-map", gIODTPlane);
-      if (mm) {
-        OSData *packed = OSDynamicCast(OSData, mm->getProperty("PackedRAMDisk"));
-        uint64_t physical = 0, bytes = 0;
-        if (packed && packed->getLength() == 16) {
-          memcpy(&physical, packed->getBytesNoCopy(), 8);
-          memcpy(&bytes, static_cast<const uint8_t *>(packed->getBytesNoCopy()) + 8, 8);
-        }
-        mm->release();
-        if (bytes && bytes <= INT32_MAX && !(physical & 4095) &&
-            physical >= gPhysBase && bytes <= gPhysSize && physical - gPhysBase <= gPhysSize - bytes &&
-            ml_static_mfree_prepare(ml_static_ptovirt(physical), bytes)) {
-          IODTFreeLoaderInfo("PackedRAMDisk", reinterpret_cast<void *>(physical), static_cast<int>(bytes));
-          native_ram_block_seed_released = static_cast<uint32_t>(bytes >> 12);
-        }
-      }
-    }
     ram->release();
   }
 }
@@ -836,6 +986,7 @@ bool NativeRamBlock::start(IOService *provider)
   if (tb376fc_ufs_data_boot_arg_enabled()) {
     const int32_t dec = __atomic_load_n(&tb376fc_ufs_data_decision, __ATOMIC_ACQUIRE);
     if (dec == 1) {
+      releasePackedRamDiskOnce();
       return false;
     }
     if (dec == 0) {
@@ -848,7 +999,10 @@ bool NativeRamBlock::start(IOService *provider)
         return true;
       }
       unlockDeferredRam();
-      if (dec2 == 1) return false;
+      if (dec2 == 1) {
+        releasePackedRamDiskOnce();
+        return false;
+      }
     }
   }
   return importAndPublish();
@@ -2322,10 +2476,8 @@ def main(argv: list[str] | None = None) -> int:
 
         shutil.copyfile(data_seed, pay_dir / "owner-data-1g.packed")
         shutil.copyfile(shngext1, pay_dir / "shngext1.bin")
-        (esp_root / "EFI/UniXNU/unixnu.toml").write_text(
-            render_unixnu_toml(args_str, args.uefi_timeout, args.uefi_console),
-            encoding="utf-8",
-        )
+        unixnu_toml_text = render_unixnu_toml(args_str, args.uefi_timeout, args.uefi_console)
+        (esp_root / "EFI/UniXNU/unixnu.toml").write_text(unixnu_toml_text, encoding="utf-8")
 
         fat_bytes, fat_free = build_fat32_esp(
             esp_root,
@@ -2345,19 +2497,8 @@ def main(argv: list[str] | None = None) -> int:
         )
         require(len(boot_img) == EXPECTED_BOOT_IMG_BYTES, f"unexpected boot.img size: {len(boot_img)} != {EXPECTED_BOOT_IMG_BYTES}")
 
-        # Post-pack binary byte safety scan on boot.img
-        require(not re.search(rb"tb376fc-audio-chime=[1-9]\d*\b", boot_img), "POST-PACK ABORT: chime token found in boot.img")
-        require(not re.search(rb"tb376fc-audio=2\b", boot_img), "POST-PACK ABORT: tb376fc-audio=2 found in boot.img")
-        require(b"timebase-hz=24000000" in boot_img, "POST-PACK ABORT: missing timebase-hz=24000000")
-        if is_prod:
-            for fk in PROD_FORBIDDEN_TEST_KEYS:
-                require(f"{fk}=".encode("ascii") not in boot_img, f"PROD LEAK: {fk}= found in boot.img bytes")
-            for pfx in PROD_FORBIDDEN_TEST_PREFIXES:
-                require(pfx.encode("ascii") not in boot_img, f"PROD LEAK: {pfx}* found in boot.img bytes")
-            require(b"libexec/tb376fc-e2e-probe" not in boot_img, "PROD LEAK: e2e-probe path found in boot.img bytes")
-        else:
-            require(b"tb376fc-audio-hw-mute=1" in boot_img, "STRICT_SILENT_PASS: missing tb376fc-audio-hw-mute=1 in boot.img")
-            require(f"tb376fc-loop-timeout={args.watchdog}".encode("ascii") in boot_img, "missing watchdog in boot.img")
+        # Post-pack tokenized unixnu.toml + binary byte safety scan on boot.img
+        validate_packed_boot_img(boot_img, unixnu_toml_text, is_prod=is_prod, watchdog=args.watchdog)
 
         out_img = args.out.resolve()
         out_img.parent.mkdir(parents=True, exist_ok=True)

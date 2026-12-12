@@ -528,6 +528,7 @@ def build_turnip(
         "-fdebug-compilation-dir=/build",
     ]
 
+    env = dict(os.environ, PATH=f"{clt_bin}:{os.environ.get('PATH', '')}", ZERO_AR_DATE="1", LC_ALL="C", TZ="UTC")
     vk_objs_map: dict[str, Path] = {}
     prepend_objs: dict[str, Path] = {}
     for rel in compile_units:
@@ -555,7 +556,7 @@ def build_turnip(
         new_argv[1:1] = inc_overlay + remap_flags
         if rel.endswith("/tu_device.cc"):
             new_argv.append(f'-DTU_BUILD_ID_OVERRIDE="{tu_build_id}"')
-        res = subprocess.run(new_argv, cwd=rec["directory"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        res = subprocess.run(new_argv, cwd=rec["directory"], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         if res.returncode != 0:
             raise AddonBuildError(f"Turnip compile {rel} failed:\n{res.stdout[-4000:]}")
         if rel.startswith("src/freedreno/vulkan/"):
@@ -592,7 +593,6 @@ def build_turnip(
 
     raw_dylib = tdir / "libvulkan_freedreno.raw.dylib"
     map_path = tdir / "libvulkan_freedreno.map"
-    env = dict(os.environ, PATH=f"{clt_bin}:{os.environ.get('PATH', '')}", ZERO_AR_DATE="1", LC_ALL="C", TZ="UTC")
     link_cmd = [
         str(clangxx),
         "-target",

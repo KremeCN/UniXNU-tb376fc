@@ -1,0 +1,309 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Unit tests for tools/pack.py policy/header gates and tools/codesign4k.py verification."""
+from __future__ import annotations
+
+from pathlib import Path
+import struct
+import sys
+import tempfile
+import unittest
+
+sys.dont_write_bytecode = True
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+TOOLS_DIR = REPO_ROOT / "tools"
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+
+import codesign4k  # noqa: E402
+import pack  # noqa: E402
+
+
+def _make_minimal_macho64(text_payload: bytes, linkedit_payload: bytes = b"LINKEDIT\x00" * 4) -> bytes:
+    """Construct a minimal valid 64-bit arm64e Mach-O with __TEXT and __LINKEDIT segments."""
+    page = 16384
+    text_seg_size = 72 + 80  # 1 segment + 1 section_64
+    linkedit_seg_size = 72
+    sizeofcmds = text_seg_size + linkedit_seg_size
+    sect_off = 0x1000  # generous headerpad for LC_CODE_SIGNATURE
+    assert 32 + sizeofcmds + 64 <= sect_off
+
+    text_file_size = max(page, (sect_off + len(text_payload) + page - 1) // page * page)
+    linkedit_off = text_file_size
+    linkedit_sz = len(linkedit_payload)
+    linkedit_vmsz = (linkedit_sz + page - 1) // page * page
+
+    buf = bytearray(linkedit_off + linkedit_sz)
+    # mach_header_64: magic, cputype(ARM64), cpusubtype(ARM64E), filetype(MH_EXECUTE=2), ncmds, sizeofcmds, flags, reserved
+    struct.pack_into("<8I", buf, 0, codesign4k.MH_MAGIC_64, 0x0100000C, 0x80000002, 2, 2, sizeofcmds, 0, 0)
+
+    # LC_SEGMENT_64 __TEXT + __text section
+    off = 32
+    struct.pack_into(
+        "<II16s4Q4I",
+        buf,
+        off,
+        codesign4k.LC_SEGMENT_64,
+        text_seg_size,
+        b"__TEXT".ljust(16, b"\x00"),
+        0x100000000,
+        text_file_size,
+        0,
+        text_file_size,
+        5,
+        5,
+        1,
+        0,
+    )
+    struct.pack_into(
+        "<16s16s2Q8I",
+        buf,
+        off + 72,
+        b"__text".ljust(16, b"\x00"),
+        b"__TEXT".ljust(16, b"\x00"),
+        0x100000000 + sect_off,
+        len(text_payload),
+        sect_off,
+        2,
+        0,
+        0,
+        0x80000400,
+        0,
+        0,
+        0,
+    )
+    off += text_seg_size
+
+    # LC_SEGMENT_64 __LINKEDIT
+    struct.pack_into(
+        "<II16s4Q4I",
+        buf,
+        off,
+        codesign4k.LC_SEGMENT_64,
+        linkedit_seg_size,
+        b"__LINKEDIT".ljust(16, b"\x00"),
+        0x100000000 + text_file_size,
+        linkedit_vmsz,
+        linkedit_off,
+        linkedit_sz,
+        1,
+        1,
+        0,
+        0,
+    )
+
+    buf[sect_off : sect_off + len(text_payload)] = text_payload
+    buf[linkedit_off : linkedit_off + linkedit_sz] = linkedit_payload
+    return bytes(buf)
+
+
+class PackBootArgGateTests(unittest.TestCase):
+    def test_valid_verify_and_prod_modes(self) -> None:
+        v_args, v_gate = pack.build_and_validate_boot_args("verify", 240, [], True)
+        self.assertEqual(v_gate, "STRICT_SILENT_PASS")
+        self.assertIn("tb376fc-audio-hw-mute=1", v_args)
+        self.assertIn("tb376fc-loop-timeout=240", v_args)
+
+        p_args, p_gate = pack.build_and_validate_boot_args("prod", 240, [], True)
+        self.assertEqual(p_gate, "PROD_CLEAN_NO_CHIME")
+        self.assertNotIn("tb376fc-audio-hw-mute=1", p_args)
+        self.assertNotIn("tb376fc-loop-timeout=240", p_args)
+
+        p_toml = pack.render_unixnu_toml(" ".join(p_args), 0, "none")
+        pack.validate_packed_boot_img(b"\x00" * 64 + p_toml.encode("utf-8"), p_toml, is_prod=True, watchdog=240)
+
+        v_toml = pack.render_unixnu_toml(" ".join(v_args), 2, "auto")
+        pack.validate_packed_boot_img(b"\x00" * 64 + v_toml.encode("utf-8"), v_toml, is_prod=False, watchdog=240)
+
+    def test_reject_whitespace_and_quote_injection_in_extra(self) -> None:
+        bad_extras = [
+            ["tb376fc-foo=1 tb376fc-audio-chime"],
+            ["tb376fc-foo=1 tb376fc-s2idle-test=1"],
+            ["tb376fc-foo=1\ttb376fc-audio=2"],
+            ['tb376fc-foo="1"'],
+            ["tb376fc-foo=1\\2"],
+            ["=1"],
+            [""],
+        ]
+        for extra in bad_extras:
+            for mode in ("verify", "prod"):
+                with self.subTest(mode=mode, extra=extra):
+                    with self.assertRaises(SystemExit):
+                        pack.build_and_validate_boot_args(mode, 240, extra, True)
+
+    def test_reject_hex_octal_signed_and_bare_audio_bypasses(self) -> None:
+        bypass_extras = [
+            ["tb376fc-audio=2"],
+            ["tb376fc-audio=0x2"],
+            ["tb376fc-audio=0X2"],
+            ["tb376fc-audio=02"],
+            ["tb376fc-audio=+2"],
+            ["tb376fc-audio=0b10"],
+            ["tb376fc-audio=abc"],
+            ["tb376fc-audio-chime"],
+            ["tb376fc-audio-chime=1"],
+            ["tb376fc-audio-chime=0x1"],
+            ["tb376fc-audio-chime=01"],
+            ["tb376fc-audio-chime=+1"],
+            ["tb376fc-audio-chime=yes"],
+        ]
+        for extra in bypass_extras:
+            for mode in ("verify", "prod"):
+                with self.subTest(mode=mode, extra=extra):
+                    with self.assertRaises(SystemExit):
+                        pack.build_and_validate_boot_args(mode, 240, extra, True)
+
+        # Verify mode must also reject hex/octal attempts to disable hw-mute
+        for mute_bypass in (["tb376fc-audio-hw-mute=0"], ["tb376fc-audio-hw-mute=0x0"], ["tb376fc-audio-hw-mute=00"], ["tb376fc-audio-hw-mute="]):
+            with self.subTest(mute_bypass=mute_bypass):
+                with self.assertRaises(SystemExit):
+                    pack.build_and_validate_boot_args("verify", 240, mute_bypass, True)
+
+    def test_reject_valueless_forbidden_keys_in_prod_post_pack(self) -> None:
+        p_args, _ = pack.build_and_validate_boot_args("prod", 240, [], True)
+        for bad_tok in (
+            "tb376fc-s2idle-test",
+            "tb376fc-audio-hw-mute",
+            "tb376fc-audio-chime",
+            "tb376fc-audio=0x2",
+            "tb376fc-audio=02",
+            "tb376fc-bench-vm",
+        ):
+            with self.subTest(bad_tok=bad_tok):
+                tampered_args = " ".join([*p_args, bad_tok])
+                toml_txt = pack.render_unixnu_toml(tampered_args, 0, "none")
+                fake_img = toml_txt.encode("utf-8")
+                with self.assertRaises(SystemExit):
+                    pack.validate_packed_boot_img(fake_img, toml_txt, is_prod=True, watchdog=240)
+
+    def test_xnu_overlay_include_shadow_resolution(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="tb376fc-inc-test-") as td:
+            root = Path(td)
+            orig_xnu = root / "orig_xnu"
+            work_xnu = root / "work_xnu"
+            (orig_xnu / "bsd").mkdir(parents=True)
+            (orig_xnu / "osfmk").mkdir(parents=True)
+            (orig_xnu / "EXTERNAL_HEADERS").mkdir(parents=True)
+            (work_xnu / "bsd").mkdir(parents=True)
+            (work_xnu / "osfmk").mkdir(parents=True)
+
+            self.assertEqual(
+                pack._work_xnu_overlay_include(str(orig_xnu / "bsd"), work_xnu, orig_xnu),
+                work_xnu / "bsd",
+            )
+            self.assertEqual(
+                pack._work_xnu_overlay_include(str(root / "ios-obj/EXPORT_HDRS/osfmk"), work_xnu, orig_xnu),
+                work_xnu / "osfmk",
+            )
+            # Untouched subdir must NOT be prepended
+            self.assertIsNone(
+                pack._work_xnu_overlay_include(str(orig_xnu / "EXTERNAL_HEADERS"), work_xnu, orig_xnu)
+            )
+
+    def test_fp_simd_regex_catches_unaligned_ldur_stur_and_passes_gpr(self) -> None:
+        for bad in (
+            "ldur q0, [x0, #-16]",
+            "stur d1, [x1, #8]",
+            "ldnp q2, q3, [x2]",
+            "stnp s4, s5, [x3]",
+            "fmov d0, x0",
+            "ld1r { v0.4s }, [x0]",
+        ):
+            with self.subTest(bad=bad):
+                self.assertIsNotNone(pack.FP_SIMD_RE.search(bad))
+        for ok in (
+            "ldur x0, [x1, #-16]",
+            "stur w2, [x3, #4]",
+            "and x0, x0, #0xb0",
+            "orr w8, w8, #0xd0",
+            "ldp x29, x30, [sp], #16",
+        ):
+            with self.subTest(ok=ok):
+                cleaned = pack.re.sub(r"0x[0-9a-fA-F]+|<[^>]*>|//.*$", "", ok)
+                self.assertIsNone(pack.FP_SIMD_RE.search(cleaned))
+
+
+class Codesign4kVerificationTests(unittest.TestCase):
+    def test_sign_and_verify_with_and_without_entitlements(self) -> None:
+        ent = {
+            "com.apple.private.security.no-sandbox": True,
+            "com.apple.security.iokit-user-client-class": ["Tb376fcCameraUserClient"],
+        }
+        with tempfile.TemporaryDirectory(prefix="tb376fc-cs4k-test-") as td:
+            p1 = Path(td) / "plain.bin"
+            p1.write_bytes(_make_minimal_macho64(b"\x1f\x20\x03\xd5" * 1500))
+            cd1 = codesign4k.sign_macho_4k(p1, "org.tb376fc.test.plain", None)
+            meta1 = codesign4k.verify_macho_4k_signature(p1)
+            self.assertEqual(meta1["cdhash"], cd1)
+            self.assertEqual(meta1["n_special_slots"], 0)
+
+            p2 = Path(td) / "ent.bin"
+            p2.write_bytes(_make_minimal_macho64(b"\x1f\x20\x03\xd5" * 1500))
+            cd2 = codesign4k.sign_macho_4k(p2, "org.tb376fc.test.ent", ent)
+            meta2 = codesign4k.verify_macho_4k_signature(p2)
+            self.assertEqual(meta2["cdhash"], cd2)
+            self.assertEqual(meta2["n_special_slots"], 7)
+
+    def test_reject_tampered_code_page(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="tb376fc-cs4k-tamper-") as td:
+            p = Path(td) / "tamper_code.bin"
+            p.write_bytes(_make_minimal_macho64(b"\x1f\x20\x03\xd5" * 1500))
+            codesign4k.sign_macho_4k(p, "org.tb376fc.test.code", None)
+            raw = bytearray(p.read_bytes())
+            raw[0x1004] ^= 0x01  # flip 1 bit inside __TEXT,__text page 1
+            p.write_bytes(bytes(raw))
+            with self.assertRaisesRegex(ValueError, "Code page .* SHA-256 mismatch"):
+                codesign4k.verify_macho_4k_signature(p)
+
+    def test_reject_tampered_special_slot_entitlements(self) -> None:
+        ent = {"com.apple.private.security.no-sandbox": True}
+        with tempfile.TemporaryDirectory(prefix="tb376fc-cs4k-ent-") as td:
+            p = Path(td) / "tamper_ent.bin"
+            p.write_bytes(_make_minimal_macho64(b"\x1f\x20\x03\xd5" * 1500))
+            codesign4k.sign_macho_4k(p, "org.tb376fc.test.ent", ent)
+            raw = bytearray(p.read_bytes())
+            pos = raw.index(b"no-sandbox")
+            raw[pos] ^= 0x01  # corrupt XML entitlement payload in slot 5
+            p.write_bytes(bytes(raw))
+            with self.assertRaisesRegex(ValueError, "Special slot 5 SHA-256 mismatch"):
+                codesign4k.verify_macho_4k_signature(p)
+
+    def test_reject_oob_cd_len_and_bad_ncode(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="tb376fc-cs4k-bounds-") as td:
+            p = Path(td) / "bad_bounds.bin"
+            p.write_bytes(_make_minimal_macho64(b"\x1f\x20\x03\xd5" * 1500))
+            codesign4k.sign_macho_4k(p, "org.tb376fc.test.bounds", None)
+            orig = p.read_bytes()
+
+            # Locate LC_CODE_SIGNATURE
+            ncmds = struct.unpack_from("<I", orig, 16)[0]
+            off = 32
+            sig_off = 0
+            for _ in range(ncmds):
+                cmd, cmdsize = struct.unpack_from("<II", orig, off)
+                if cmd == codesign4k.LC_CODE_SIGNATURE:
+                    sig_off, _ = struct.unpack_from("<II", orig, off + 8)
+                    break
+                off += cmdsize
+            sb_cnt = struct.unpack_from(">I", orig, sig_off + 8)[0]
+            self.assertGreaterEqual(sb_cnt, 1)
+            cd_boff = struct.unpack_from(">I", orig, sig_off + 12 + 4)[0]
+
+            # 1. Inflate CodeDirectory length past SuperBlob length
+            bad1 = bytearray(orig)
+            struct.pack_into(">I", bad1, sig_off + cd_boff + 4, 0x100000)
+            p.write_bytes(bytes(bad1))
+            with self.assertRaisesRegex(ValueError, "out of bounds"):
+                codesign4k.verify_macho_4k_signature(p)
+
+            # 2. Corrupt nCodeSlots
+            bad2 = bytearray(orig)
+            struct.pack_into(">I", bad2, sig_off + cd_boff + 28, 1)
+            p.write_bytes(bytes(bad2))
+            with self.assertRaisesRegex(ValueError, "Unexpected CodeDirectory format"):
+                codesign4k.verify_macho_4k_signature(p)
+
+
+if __name__ == "__main__":
+    unittest.main()

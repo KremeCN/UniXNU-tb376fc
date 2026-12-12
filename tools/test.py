@@ -87,6 +87,20 @@ def _build_registry() -> list[SuiteSpec]:
             description="Hygiene checker unit tests",
             py_cmd=("-m", "unittest", "tests/test_check_hygiene.py"),
         ),
+        SuiteSpec(
+            name="test_pack_and_codesign",
+            subsystem="tools",
+            kind="hygiene",
+            description="Pack boot-arg/header gates & codesign4k digest verifier unit tests",
+            py_cmd=("-m", "unittest", "tests/test_pack_and_codesign.py"),
+        ),
+        SuiteSpec(
+            name="check_camera_metallib",
+            subsystem="camera",
+            kind="hygiene",
+            description="Deterministic Metal ISP MTLB v2.8 AIR64 generator check",
+            py_cmd=("drivers/camera/extension/gen_camera_isp_metallib.py", "--check"),
+        ),
 
         # --- Strict C11 / C++17 Header & Host-Stub Syntax Checks ---
         SuiteSpec(
@@ -630,7 +644,7 @@ def _build_registry() -> list[SuiteSpec]:
             name="test_camera_ext",
             subsystem="camera",
             kind="test",
-            description="UVC extension, RAW10->NV12 ISP, IPC & H6ISP shim (23 suites)",
+            description="UVC extension, RAW10->NV12 ISP, IPC & H6ISP shim (25 suites)",
             includes=("drivers/camera/kernel", "drivers/camera/extension", "drivers/camera/h6isp-shim"),
             sources=(
                 "drivers/camera/extension/Tb376fcCameraIsp.cpp",
