@@ -42,7 +42,7 @@ clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
   /tmp/acf.o \
   -o /tmp/test_audio && /tmp/test_audio
 
-# Microphone TX codec, SPF & DSP suite (4 suites)
+# Microphone TX codec, SPF & DSP suite (6 suites)
 clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
   -DTB376FC_MIC_HOST_TEST=1 \
   -Idrivers/audio -Idrivers/common \

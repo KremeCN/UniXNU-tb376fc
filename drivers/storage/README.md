@@ -14,6 +14,7 @@ This directory contains the unified freestanding UFS 4.0 (`ufshci` + QMP UFS PHY
 From the repository root (requires OpenSSL `libcrypto` headers/library on the host):
 
 ```bash
+# 1. UFS 4.0 QD=8 fast read, write-firewall, quiesce & VerifiedRoot (10 suites)
 clang -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined \
   -Idrivers/common -c drivers/common/verified_root.c -o /tmp/verified_root.o
 
@@ -22,4 +23,12 @@ clang++ -std=c++17 -Wall -Wextra -Werror -Wno-deprecated-declarations -fsanitize
   -Idrivers/storage -Idrivers/common \
   drivers/storage/test_ufs_storage.cpp /tmp/verified_root.o \
   -lcrypto -lpthread -o /tmp/test_ufs_storage && /tmp/test_ufs_storage
+
+# 2. NVRAM/COW atomic capacity, persist worker backoff & Jetsam bounds (4 suites, 72 assertions)
+clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
+  -DTB376FC_NVRAM_HOST_TEST=1 \
+  -Idrivers/storage -Idrivers/common \
+  drivers/storage/Tb376fcNvramAndCow.cpp \
+  drivers/storage/tests/test_nvram_cow_persist.cpp \
+  -o /tmp/test_nvram_cow_persist && /tmp/test_nvram_cow_persist
 ```

@@ -35,7 +35,7 @@ clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
 clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
   -I$DPU $DPU/test_disp_ulps.cpp -o /tmp/test_disp_ulps && /tmp/test_disp_ulps
 
-# 3. Adaptive 120 Hz ProMotion, VBlank guard & 2-stage latch timer (17 tests)
+# 3. Adaptive 120 Hz ProMotion, VBlank guard & 2-stage latch timer (19 tests)
 clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
   -I$DPU $DPU/test_promotion.cpp -o /tmp/test_promotion && /tmp/test_promotion
 
@@ -47,13 +47,13 @@ clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
 clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
   -I$DPU $DPU/test_dpu_llcc.cpp -o /tmp/test_dpu_llcc && /tmp/test_dpu_llcc
 
-# 6. DP Alt-Mode external display & DP Audio (11 suites)
+# 6. DP Alt-Mode external display & DP Audio (12 suites)
 clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
   -DTB376FC_DP_HOST_TEST=1 -I$DP -I$USB -Idrivers/common \
   $DP/Tb376fcDpAltMode.cpp $DP/Tb376fcDpAudio.cpp $DP/test_dp_ext.cpp \
   -o /tmp/test_dp_ext && /tmp/test_dp_ext
 
-# 7. USB-OTG + DP Alt-Mode integrated suite (10 suites)
+# 7. USB-OTG + DP Alt-Mode integrated suite (11 suites)
 clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
   -DTB376FC_OTG_HOST_TEST=1 -DTB376FC_DP_HOST_TEST=1 -I$DP -I$USB -Idrivers/common \
   $USB/Tb376fcUsbOtg.cpp $DP/Tb376fcDpAltMode.cpp $DP/test_usb_dp.cpp \

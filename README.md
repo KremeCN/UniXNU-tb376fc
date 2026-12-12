@@ -24,14 +24,14 @@ UniXNU checkout, Mesa checkout, iOS SDK, and user-supplied stock/device assets.
   Venus VPU H.264/HEVC decoder, PMK8550 SPMI smart battery/backlight/RTC/keys,
   Novatek SPI touch + active stylus, and QSH IMU/ALS/Hall sensors.
 - **Userspace graphics & camera stack**:
-  - `NativeAdrenoMetal` (Metal bridge + `patches/adreno-metal/0001..0009` +
+  - `NativeAdrenoMetal` (Metal bridge + `patches/adreno-metal/0001..0015` +
     iPadOS 27 shim) and Mesa Freedreno Turnip (`patches/turnip/0001..0004`)
     built by `tools/build_gpu_addon.py` with 4K Mach-O signing and 2x bit-exact
     determinism verification.
   - `UVCAssistant` (`CMIOExtensionProvider`) and `H6ISP.mediacapture` built
     from `drivers/camera/`.
 - **Zero-legacy standalone build & packaging**:
-  - `tools/test.py` runs **55 host verification targets** (46 ASan+UBSan C/C++
+  - `tools/test.py` runs **56 host verification targets** (47 ASan+UBSan C/C++
     driver test suites, 7 strict C11/C++17 header syntax checks, and 2
     repository hygiene checks).
   - `tools/build.py` cross-compiles all 16 components (14 kernel archives +
@@ -46,7 +46,7 @@ UniXNU checkout, Mesa checkout, iOS SDK, and user-supplied stock/device assets.
 ## Quick Start
 
 ```bash
-# 1. Run all 55 host unit tests (46 ASan+UBSan suites + headers + hygiene)
+# 1. Run all 56 host unit tests (47 ASan+UBSan suites + headers + hygiene)
 python3 -B tools/test.py
 
 # 2. Run repository hygiene & binary-blob check standalone

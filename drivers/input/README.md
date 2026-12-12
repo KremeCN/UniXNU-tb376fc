@@ -23,7 +23,7 @@ From the repository root (all 4 standalone suites compile with `-Wall -Wextra -W
 TCH=drivers/input/touch
 KEY=drivers/input/keys
 
-# 1. Tap-to-Wake & SmartCover interlock (8 assertions)
+# 1. Tap-to-Wake & SmartCover interlock (9 assertions)
 clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
   -I$TCH $TCH/test_tap_wake.cpp -o /tmp/test_tap_wake && /tmp/test_tap_wake
 
@@ -31,7 +31,7 @@ clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
 clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
   -I$TCH $TCH/test_stylus.cpp -o /tmp/test_stylus && /tmp/test_stylus
 
-# 3. NT36536 TDDI LPWG & sleep-teardown guard (9 suites)
+# 3. NT36536 TDDI LPWG & sleep-teardown guard (11 suites)
 clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
   -I$TCH $TCH/test_tddi_lpwg.cpp -o /tmp/test_tddi_lpwg && /tmp/test_tddi_lpwg
 

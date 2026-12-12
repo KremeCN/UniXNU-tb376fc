@@ -46,7 +46,13 @@ directories or `--out-dir`.
    - `--mesa-build`: Preconfigured arm64e Mesa build directory containing
      `compile_commands.json` and `build.ninja`.
    - `--bridge-archive`: Prebuilt arm64e `libNativeMetalBridge_pac.a` (built
-     from `metal2vulkan` with `patches/metal2vulkan/0001-shared-memory-coherent-fallback.patch`).
+     from pinned `metal2vulkan@87a869f7` + upstream UniXNU bridge patches +
+     `patches/metal2vulkan/0001-shared-memory-coherent-fallback.patch`, paired
+     with `drivers/AdrenoMetal/{bridge/,shaders/}` patched with
+     `patches/adreno-metal/{0007,0009,0010,0011,0013}` and assembled
+     `shaders/scanout_convert.ll` -> `NMB_SCANOUT_AIR`, compiled with
+     `-C llvm-args=-enable-machine-outliner=never` and the 7 `_nmb_pac_*`
+     callback symbol renames).
 
 ### External Non-OSS Asset Directories
 
@@ -88,7 +94,7 @@ two external directories to `tools/pack.py`:
 ### Step 1: Run All Host Unit Tests & Hygiene Gates
 
 ```bash
-# Run all 55 targets (46 ASan+UBSan suites, 7 header checks, 2 hygiene checks)
+# Run all 56 targets (47 ASan+UBSan suites, 7 header checks, 2 hygiene checks)
 python3 -B tools/test.py
 
 # Filter by subsystem if iterating on one driver area
@@ -135,9 +141,11 @@ python3 -B tools/build_gpu_addon.py \
   --verify-determinism
 ```
 
-`tools/build_gpu_addon.py` runs the 14-suite host ASan+UBSan GPU addon test
-suite, applies `patches/adreno-metal/0001..0009` and `patches/turnip/0001..0004`
-at `--fuzz=0`, runs `rust-pac-rewrite.py` and asserts `raw_blr=0` and
+`tools/build_gpu_addon.py` runs the 20-suite host ASan+UBSan GPU addon test
+suite, audits `--bridge-archive` (`OUTLINED_FUNCTION=0`, 0 raw PAC callback
+undefs, and required Rust bridge patch markers), applies
+`patches/adreno-metal/0001..0015` and `patches/turnip/0001..0004` at
+`--fuzz=0`, runs `rust-pac-rewrite.py` and asserts `raw_blr=0` and
 `quartzcore_linked=False`, signs both Mach-O binaries with 4 KiB pages,
 transparently unwraps DER IM4P stock trustcaches if needed, emits
 `gpuaddon.bin` + `trustcache.bin` + `gpu-addon-manifest.json`, and verifies 2x
@@ -197,7 +205,7 @@ python3 -B tools/pack.py \
 
 | Gate | Enforced By | Requirement |
 |---|---|---|
-| Host unit tests | `tools/test.py` | 55/55 PASS (46 ASan+UBSan suites, 7 header checks, 2 hygiene checks) |
+| Host unit tests | `tools/test.py` | 56/56 PASS (47 ASan+UBSan suites, 7 header checks, 2 hygiene checks) |
 | Repository hygiene | `tools/check_hygiene.py` | 0 binary blobs, 0 privacy/path/serial leaks, 0 sprint-tag filenames |
 | Kernel safety | `tools/build.py` | 0 FP/SIMD, 0 `dc zva`, 0 stack-chk, 0 `__mod_init_func`, `-Wall -Wextra -Werror` |
 | GPU KMD WC safety | `tools/pack.py` | 0 `_bzero`/`_memset`/`_memcpy`/`_memmove`/`_bcopy` imports in `libtb376fc_gpu_kmd.a` |

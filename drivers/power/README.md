@@ -11,6 +11,9 @@ This directory contains the freestanding XNU power management, display backlight
   - Ripple-safe PMK8550 SPMI RTC reader with UFS wall-clock offset persistence (`tb376fc-utc`).
   - Dual-DSI NT36536 12-bit DCS `0x51` backlight ramp controller and S2Idle/folio Hall coordinator.
 
+- **EPSS CPU Frequency Smooth Governor (`Tb376fcEpssSmooth.{h,cpp}`)**:
+  - SM8735P Oryon cluster EPSS LUT scaling with boot-lift hysteresis, decoupled CPU/GPU thermal coordination (`< 85 C`), and S2Idle sleep lock.
+
 - **Qualcomm Iris 3.3 Hardware Video Decoder (`Tb376fcVpu*.{h,cpp}`)**:
   - `VIDEO_CC` unclocked-access barrier, TZ PAS (`PAS_ID=9`) ELF32/ELF64 firmware loader for `vpu30_2v.mbn`, `apps_smmu` CB12 DMA mapping, HFI v4 3-queue lock-free ring transport, NV12 (`420v`/`420f`) + UBWC 4.0 layout helpers, and S2Idle `SYS_PC_PREP` power-collapse / transparent re-wake FSM.
 
@@ -19,7 +22,7 @@ This directory contains the freestanding XNU power management, display backlight
 From the repository root:
 
 ```bash
-# Smart Battery, GLINK firewall & PWR1 standby ring suite (12 suites)
+# Smart Battery, GLINK firewall & PWR1 standby ring suite (13 suites)
 clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
   -DTB376FC_PWR_HOST_TEST=1 \
   -Idrivers/power -Idrivers/common \
@@ -35,7 +38,7 @@ clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
   drivers/power/Tb376fcBacklight.cpp \
   -o /tmp/test_backlight && /tmp/test_backlight
 
-# Iris 3.3 VPU unclocked barrier, PAS ELF, HFI v4 & power-collapse suite (5 suites)
+# Iris 3.3 VPU unclocked barrier, PAS ELF, HFI v4 & power-collapse suite (7 suites)
 clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
   -DTB376FC_VPU_HOST_TEST=1 \
   -Idrivers/power -Idrivers/common \

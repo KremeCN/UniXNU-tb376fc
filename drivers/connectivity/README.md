@@ -22,7 +22,7 @@ This directory contains the freestanding XNU connectivity drivers for the **Leno
 
 - `tb376fc-wifi=0|1|2|3`, `tb376fc-wifi-probe=1`, `tb376fc-wifi-ro-probe=1`, `tb376fc-wifi-ps=0..3` — Control WCN7750 bring-up stage and power-save mode.
 - `tb376fc-bt=0|1`, `tb376fc-bt-sco=0|1` — Control WCN7750 Bluetooth and HCI SCO routing.
-- `tb376fc-usb-otg=0|1`, `tb376fc-usb-dbg=0|1`, `tb376fc-usb-ncm=0|1` — Control DWC3 USB-OTG host mode, framed DebugLog, and CDC-NCM networking.
+- `tb376fc-otg-host=0|1|2`, `tb376fc-usb-otg=0|1`, `tb376fc-usb-dbg=0|1`, `tb376fc-usb-ncm=0|1` — Control DWC3 USB-OTG host mode (`tb376fc-otg-host=2` enables HID + Mass Storage), framed DebugLog, and CDC-NCM networking.
 - `tb376fc-sdcard=0|1|2` — Disable (`0`), read-only (`1`), or read/write (`2`) microSD storage.
 
 ## Host ASan + UBSan Unit Tests
@@ -64,7 +64,7 @@ clang++ -std=c++17 -Wall -Wextra -Werror -Wno-unused-parameter -fsanitize=addres
 clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -DTB376FC_OTG_HOST_TEST=1 -I$U $U/Tb376fcUsbOtg.cpp $U/test_usb_otg.cpp -o /tmp/test_usb_otg && /tmp/test_usb_otg
 clang++ -std=c++17 -Wall -Wextra -Werror -Wno-unused-parameter -fsanitize=address,undefined -DTB376FC_USB_HOST_TEST=1 -I$U -Idrivers/audio -Idrivers/common $U/test_usb_net_dbg.cpp $U/Tb376fcUsbDebugLog.cpp $U/Tb376fcUsbNcm.cpp $U/Tb376fcDwc3Usb.cpp -o /tmp/test_usb_net_dbg && TB376FC_DBG_CAPTURE_OUT=/tmp/dbg_cap.bin /tmp/test_usb_net_dbg
 
-# 4. microSD (8 sub-suites)
+# 4. microSD (9 suites)
 S=drivers/connectivity/sdcard
 clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -I$S $S/Tb376fcSdcardCore.cpp $S/test_sdcard.cpp -o /tmp/test_sdcard && /tmp/test_sdcard
 ```

@@ -23,14 +23,14 @@ This directory contains the end-to-end freestanding kernel and userspace camera 
 From the repository root (all suites compile with `-Wall -Wextra -Werror -fsanitize=address,undefined`):
 
 ```bash
-# 1. CAMSS kernel driver suite (9 suites, 1,123 assertions)
+# 1. CAMSS kernel driver suite (9 suites, 1,196 assertions)
 clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
   -Idrivers/camera/kernel \
   drivers/camera/kernel/Tb376fcCameraCore.cpp \
   drivers/camera/tests/test_camera_kernel.cpp \
   -o /tmp/test_camera_kernel && /tmp/test_camera_kernel
 
-# 2. UVC camera extension, ISP, IPC & H6ISP shim suite (21 suites, 753,643 checks)
+# 2. UVC camera extension, ISP, IPC & H6ISP shim suite (21 suites, 754,002 checks)
 clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
   -Idrivers/camera/kernel -Idrivers/camera/extension -Idrivers/camera/h6isp-shim \
   drivers/camera/extension/Tb376fcCameraIsp.cpp \

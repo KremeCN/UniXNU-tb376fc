@@ -23,7 +23,7 @@ From the repository root (all 3 standalone suites compile with `-Wall -Wextra -W
 IMU=drivers/sensors/imu
 SEN=drivers/sensors/sensors
 
-# 1. QSH IMU, FastRPC sensorspd, orientation hysteresis, ALS & Hall QSH (11 suites)
+# 1. QSH IMU, FastRPC sensorspd, orientation hysteresis, ALS & Hall QSH (12 suites)
 clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
   -DTB376FC_IMU_HOST_TEST=1 -I$IMU -I$SEN \
   $IMU/Tb376fcImu.cpp $IMU/test_imu.cpp -o /tmp/test_imu && /tmp/test_imu
@@ -32,7 +32,7 @@ clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
 clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
   -I$SEN $SEN/test_als_color.cpp -o /tmp/test_als_color && /tmp/test_als_color
 
-# 3. Hall RO, Cover-Open Wake, Boot-Flat & Post-SpringBoard Orientation Sync (9 suites)
+# 3. Hall RO, Cover-Open Wake, Boot-Flat & Post-SpringBoard Orientation Sync (11 suites)
 clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
   -DTB376FC_HID2_HOST_TEST=1 -I$SEN \
   $SEN/Tb376fcSensorsAndPeripherals.cpp $SEN/test_sensors_peripherals.cpp \
