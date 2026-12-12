@@ -57,5 +57,5 @@ exclusively from this repository (`tools/build_gpu_addon.py` + `tools/pack.py`):
     `__TEXT_EXEC = 0xb20000` (`432 KiB` headroom below `0xb90000` limit),
     prelink `1` missing / `11` stubbed (0 regressions).
 - **Host Verification**:
-  - `python3 -B tools/test.py`: **54/54 targets PASS** (45/45 ASan+UBSan suites,
+  - `python3 -B tools/test.py`: **55/55 targets PASS** (46/46 ASan+UBSan suites,
     7/7 header syntax checks, 2/2 hygiene checks).

@@ -31,7 +31,7 @@ UniXNU checkout, Mesa checkout, iOS SDK, and user-supplied stock/device assets.
   - `UVCAssistant` (`CMIOExtensionProvider`) and `H6ISP.mediacapture` built
     from `drivers/camera/`.
 - **Zero-legacy standalone build & packaging**:
-  - `tools/test.py` runs **54 host verification targets** (45 ASan+UBSan C/C++
+  - `tools/test.py` runs **55 host verification targets** (46 ASan+UBSan C/C++
     driver test suites, 7 strict C11/C++17 header syntax checks, and 2
     repository hygiene checks).
   - `tools/build.py` cross-compiles all 14 kernel archives + `camera-ext` and
@@ -45,7 +45,7 @@ UniXNU checkout, Mesa checkout, iOS SDK, and user-supplied stock/device assets.
 ## Quick Start
 
 ```bash
-# 1. Run all 54 host unit tests (45 ASan+UBSan suites + headers + hygiene)
+# 1. Run all 55 host unit tests (46 ASan+UBSan suites + headers + hygiene)
 python3 -B tools/test.py
 
 # 2. Run repository hygiene & binary-blob check standalone

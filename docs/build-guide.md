@@ -88,7 +88,7 @@ two external directories to `tools/pack.py`:
 ### Step 1: Run All Host Unit Tests & Hygiene Gates
 
 ```bash
-# Run all 54 targets (45 ASan+UBSan suites, 7 header checks, 2 hygiene checks)
+# Run all 55 targets (46 ASan+UBSan suites, 7 header checks, 2 hygiene checks)
 python3 -B tools/test.py
 
 # Filter by subsystem if iterating on one driver area
@@ -197,7 +197,7 @@ python3 -B tools/pack.py \
 
 | Gate | Enforced By | Requirement |
 |---|---|---|
-| Host unit tests | `tools/test.py` | 54/54 PASS (45 ASan+UBSan suites, 7 header checks, 2 hygiene checks) |
+| Host unit tests | `tools/test.py` | 55/55 PASS (46 ASan+UBSan suites, 7 header checks, 2 hygiene checks) |
 | Repository hygiene | `tools/check_hygiene.py` | 0 binary blobs, 0 privacy/path/serial leaks, 0 sprint-tag filenames |
 | Kernel safety | `tools/build.py` | 0 FP/SIMD, 0 `dc zva`, 0 stack-chk, 0 `__mod_init_func`, `-Wall -Wextra -Werror` |
 | GPU KMD WC safety | `tools/pack.py` | 0 `_bzero`/`_memset`/`_memcpy`/`_memmove`/`_bcopy` imports in `libtb376fc_gpu_kmd.a` |

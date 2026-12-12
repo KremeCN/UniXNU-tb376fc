@@ -662,7 +662,12 @@ def build_xnu_overlays_and_armcpu(
     shutil.copy2(unixnu_root / "drivers/ArmCpu/ArmCpu.cpp", arm_src_p)
     arm_patch = REPO_ROOT / "patches/unixnu/submodules/drivers-ArmCpu.patch"
     require(arm_patch.is_file(), f"missing ArmCpu patch: {arm_patch}")
-    arm_markers = ("unsigned matches = 0;", "armcpu_smp_step[logicalId] < 2", "CleanPoC_Dcache ();")
+    arm_markers = (
+        "unsigned matches = 0;",
+        "armcpu_smp_step[logicalId] < 2",
+        "CleanPoC_Dcache ();",
+        "cleanToMemory (bootstrap_pagetables, 0x18000);",
+    )
     arm_txt = arm_src_p.read_text(encoding="utf-8")
     if not all(marker in arm_txt for marker in arm_markers):
         patch_to_apply = arm_patch
