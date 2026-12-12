@@ -818,7 +818,8 @@ IOReturn Tb376fcSdcardBlockDevice::doAsyncReadWrite(
             }
         } else if (wakeAct == TB376FC_SD_WAKE_EJECTED || wakeAct == TB376FC_SD_WAKE_CARD_SWAPPED) {
             const bool swapped = (wakeAct == TB376FC_SD_WAKE_CARD_SWAPPED);
-            rt->mediaOnline = swapped;
+            /* Keep mediaOnline=false across Offline notification so no concurrent Card 1 I/O can hit Card 2! */
+            rt->mediaOnline = false;
             rt->mediaChanged = true;
             rt->mediaGen += 1U;
             tb376fc_sd_hotplug_init(&rt->hp, swapped ? 1U : 0U);
@@ -826,21 +827,32 @@ IOReturn Tb376fcSdcardBlockDevice::doAsyncReadWrite(
                 updateProductFromCid(&rt->bdev.card.cid);
             }
             tb376fc_sd_card_present = swapped ? 1U : 0U;
-            __atomic_store_n(&tb376fc_sd_online, swapped ? 1U : 0U, __ATOMIC_RELEASE);
+            __atomic_store_n(&tb376fc_sd_online, 0U, __ATOMIC_RELEASE);
             __atomic_store_n(&tb376fc_sd_ro_enforced, isEffectiveReadOnlyLocked(rt) ? 1U : 0U, __ATOMIC_RELEASE);
             if (wakeRc != TB376FC_SD_OK && wakeRc != TB376FC_SD_ERR_NO_CARD) {
                 logInitFailureLocked("demand-wake", wakeRc, &rt->lastAct);
             }
             IOLockUnlock(rt->hwLock);
+            messageClients(kIOMessageMediaStateHasChanged,
+                           reinterpret_cast<void *>(static_cast<uintptr_t>(kIOMediaStateOffline)));
             if (swapped) {
-                publishDeviceCharacteristics();
-                messageClients(kIOMessageMediaStateHasChanged,
-                               reinterpret_cast<void *>(static_cast<uintptr_t>(kIOMediaStateOffline)));
-                messageClients(kIOMessageMediaStateHasChanged,
-                               reinterpret_cast<void *>(static_cast<uintptr_t>(kIOMediaStateOnline)));
-            } else {
-                messageClients(kIOMessageMediaStateHasChanged,
-                               reinterpret_cast<void *>(static_cast<uintptr_t>(kIOMediaStateOffline)));
+                bool bringNewOnline = false;
+                IOLockLock(rt->hwLock);
+                if (rt->bdev.initialized != 0U && rt->bdev.suspended == 0U &&
+                    rt->hp.software_ejected == 0U && rt->blockDev == this) {
+                    rt->mediaOnline = true;
+                    rt->mediaChanged = true;
+                    rt->mediaGen += 1U;
+                    __atomic_store_n(&tb376fc_sd_online, 1U, __ATOMIC_RELEASE);
+                    __atomic_store_n(&tb376fc_sd_ro_enforced, isEffectiveReadOnlyLocked(rt) ? 1U : 0U, __ATOMIC_RELEASE);
+                    bringNewOnline = true;
+                }
+                IOLockUnlock(rt->hwLock);
+                if (bringNewOnline) {
+                    publishDeviceCharacteristics();
+                    messageClients(kIOMessageMediaStateHasChanged,
+                                   reinterpret_cast<void *>(static_cast<uintptr_t>(kIOMediaStateOnline)));
+                }
             }
             release();
             return kIOReturnNoMedia;
@@ -1041,7 +1053,8 @@ static void sdHotplugWorkerThread(void *arg, wait_result_t) {
     (void)tb376fc_sd_check_card_present(&rt->ops, &initCd);
     tb376fc_sd_hotplug_init(&rt->hp, initCd);
     tb376fc_sd_card_present = initCd;
-    if (initCd != 0U) {
+    if (initCd != 0U && rt->bdev.suspended == 0U &&
+        __atomic_load_n(&rt->sleepingFlag, __ATOMIC_ACQUIRE) == 0U) {
         const int rc = tb376fc_sd_reinit_card(&rt->ops, rt->configReadOnly, &rt->bdev, &rt->lastAct);
         tb376fc_sd_status = rc;
         tb376fc_sd_ahb_on = rt->lastAct.ro.ahb_clk_on;
@@ -1069,6 +1082,10 @@ static void sdHotplugWorkerThread(void *arg, wait_result_t) {
             logInitFailureLocked("init", rc, &rt->lastAct);
         }
     } else {
+        if (initCd != 0U) {
+            /* Boot entered S2Idle before cold-boot init: keep hp=0 so wake hotplug detects card cleanly */
+            tb376fc_sd_hotplug_init(&rt->hp, 0U);
+        }
         tb376fc_sd_status = TB376FC_SD_OK;
         IOLog("[tb376fc-sdcard] mode=%u ready (no card, ro=%u, hotplug active) g39_ctl=0x%x g39_io=0x%x\n",
               static_cast<unsigned>(rt->mode), rt->configReadOnly ? 1U : 0U, g39Ctl, g39Io);
@@ -1120,7 +1137,8 @@ static void sdHotplugWorkerThread(void *arg, wait_result_t) {
         if (tb376fc_sd_check_card_present(&rt->ops, &rawCd) != TB376FC_SD_OK) continue;
 
         IOLockLock(rt->hwLock);
-        if (rt->bdev.suspended != 0U) {
+        if (rt->bdev.suspended != 0U ||
+            __atomic_load_n(&rt->sleepingFlag, __ATOMIC_ACQUIRE) != 0U) {
             IOLockUnlock(rt->hwLock);
             continue;
         }
@@ -1129,7 +1147,11 @@ static void sdHotplugWorkerThread(void *arg, wait_result_t) {
             IOLockUnlock(rt->hwLock);
             IOSleep(150U); /* Contact bounce settle before powering ldob13/ldob23 */
             IOLockLock(rt->hwLock);
-            if (rt->bdev.suspended != 0U) {
+            if (rt->bdev.suspended != 0U ||
+                __atomic_load_n(&rt->sleepingFlag, __ATOMIC_ACQUIRE) != 0U ||
+                __atomic_load_n(&rt->stopWorker, __ATOMIC_ACQUIRE) != 0U) {
+                /* Roll back stable_present=0 so card insert is re-detected after S2Idle wake */
+                tb376fc_sd_hotplug_init(&rt->hp, 0U);
                 IOLockUnlock(rt->hwLock);
                 continue;
             }
@@ -1394,13 +1416,14 @@ extern "C" int tb376fc_sdcard_notify_sleep(bool sleeping) {
         tb376fc_sd_card_present = 0U;
         __atomic_store_n(&tb376fc_sd_online, 0U, __ATOMIC_RELEASE);
     } else if (action == TB376FC_SD_WAKE_CARD_SWAPPED) {
-        rt->mediaOnline = true;
+        /* Keep mediaOnline=false across Offline notification so stale Card 1 I/O cannot hit Card 2! */
+        rt->mediaOnline = false;
         rt->mediaChanged = true;
         rt->mediaGen += 1U;
         tb376fc_sd_hotplug_init(&rt->hp, 1U);
         if (dev) dev->updateProductFromCid(&rt->bdev.card.cid);
         tb376fc_sd_card_present = 1U;
-        __atomic_store_n(&tb376fc_sd_online, 1U, __ATOMIC_RELEASE);
+        __atomic_store_n(&tb376fc_sd_online, 0U, __ATOMIC_RELEASE);
         __atomic_store_n(&tb376fc_sd_ro_enforced, isEffectiveReadOnlyLocked(rt) ? 1U : 0U, __ATOMIC_RELEASE);
     }
     if (rc != TB376FC_SD_OK && rc != TB376FC_SD_ERR_NO_CARD) {
@@ -1414,11 +1437,25 @@ extern "C" int tb376fc_sdcard_notify_sleep(bool sleeping) {
             dev->messageClients(kIOMessageMediaStateHasChanged,
                                 reinterpret_cast<void *>(static_cast<uintptr_t>(kIOMediaStateOffline)));
         } else if (action == TB376FC_SD_WAKE_CARD_SWAPPED) {
-            dev->publishDeviceCharacteristics();
             dev->messageClients(kIOMessageMediaStateHasChanged,
                                 reinterpret_cast<void *>(static_cast<uintptr_t>(kIOMediaStateOffline)));
-            dev->messageClients(kIOMessageMediaStateHasChanged,
-                                reinterpret_cast<void *>(static_cast<uintptr_t>(kIOMediaStateOnline)));
+            bool bringNewOnline = false;
+            IOLockLock(rt->hwLock);
+            if (rt->bdev.initialized != 0U && rt->bdev.suspended == 0U &&
+                rt->hp.software_ejected == 0U && rt->blockDev == dev) {
+                rt->mediaOnline = true;
+                rt->mediaChanged = true;
+                rt->mediaGen += 1U;
+                __atomic_store_n(&tb376fc_sd_online, 1U, __ATOMIC_RELEASE);
+                __atomic_store_n(&tb376fc_sd_ro_enforced, isEffectiveReadOnlyLocked(rt) ? 1U : 0U, __ATOMIC_RELEASE);
+                bringNewOnline = true;
+            }
+            IOLockUnlock(rt->hwLock);
+            if (bringNewOnline) {
+                dev->publishDeviceCharacteristics();
+                dev->messageClients(kIOMessageMediaStateHasChanged,
+                                    reinterpret_cast<void *>(static_cast<uintptr_t>(kIOMediaStateOnline)));
+            }
         } else if (reOnlineAfterWake) {
             dev->publishDeviceCharacteristics();
             dev->messageClients(kIOMessageMediaStateHasChanged,
@@ -1528,10 +1565,8 @@ extern "C" int tb376fc_sdcard_start(void) {
         return TB376FC_SD_ERR_NOMEM;
     }
 
-    __atomic_store_n(&gSdRt, rt, __ATOMIC_RELEASE);
     thread_t th = THREAD_NULL;
     if (kernel_thread_start(sdHotplugWorkerThread, rt, &th) != KERN_SUCCESS || th == THREAD_NULL) {
-        __atomic_store_n(&gSdRt, nullptr, __ATOMIC_RELEASE);
         IOLockFree(rt->hwLock);
         unmapWins(rt);
         IOFreeData(rt, sizeof(SdXnuRt));
@@ -1539,6 +1574,7 @@ extern "C" int tb376fc_sdcard_start(void) {
         IOLog("[tb376fc-sdcard] worker spawn failed\n");
         return TB376FC_SD_ERR_NOMEM;
     }
+    __atomic_store_n(&gSdRt, rt, __ATOMIC_RELEASE);
     thread_deallocate(th);
     return TB376FC_SD_OK;
 }

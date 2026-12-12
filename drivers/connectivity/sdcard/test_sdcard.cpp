@@ -1510,6 +1510,52 @@ static void testHighSpeed50MhzFallbackAndFastFifo() {
     }
 }
 
+/* ============================================================================
+ * Suite 9: P1-SD-1 Card-Swap Isolation & P1-SD-2 S2Idle Hotplug Insert Rollback
+ * ============================================================================ */
+static void testCardSwapIsolationAndHotplugSleepRollback() {
+    /* 1. P1-SD-1: Suspend Card 1 -> swap PSN -> resume reports WAKE_CARD_SWAPPED & suspended I/O fails closed */
+    MockSdHw hw;
+    hw.setupMockCardBlocks();
+    hw.regs[TB376FC_SD_GPIO39_IO_PA] = 1U;
+    Tb376fcSdHwOps ops{&hw, mockRd, mockWr, mockBarrier, mockUdelay, mockMsleep, mockNow,
+                       mockWr16, mockWr8, mockReadFifo32, 0U};
+    Tb376fcSdBlockDev bdev;
+    tb376fc_sd_zero_volatile(&bdev, sizeof(bdev));
+    Tb376fcSdActiveResult act;
+    CHK(tb376fc_sd_reinit_card(&ops, false, &bdev, &act) == TB376FC_SD_OK, "card1 rw init PASS");
+    const uint32_t origPsn = bdev.card.cid.psn;
+
+    CHK(tb376fc_sd_suspend_dev(&bdev) == TB376FC_SD_OK && bdev.suspended == 1U, "card1 suspend PASS");
+    uint8_t sec[512] = {};
+    const uint32_t wrBefore = hw.writeCount;
+    CHK(tb376fc_sd_read_blocks(&bdev, 0ULL, 1U, sec, sizeof(sec)) == TB376FC_SD_ERR_SUSPENDED,
+        "suspended read rejected fail-closed");
+    CHK(tb376fc_sd_write_blocks(&bdev, 2ULL, 1U, sec, sizeof(sec)) == TB376FC_SD_ERR_SUSPENDED,
+        "suspended write rejected fail-closed");
+    CHK(hw.writeCount == wrBefore, "suspended I/O performed 0 MMIO writes");
+
+    /* Swap card serial while sleeping -> resume MUST report WAKE_CARD_SWAPPED */
+    hw.cidPsn ^= 0x00ff00ffU;
+    Tb376fcSdWakeAction wact = TB376FC_SD_WAKE_NOOP;
+    CHK(tb376fc_sd_resume_dev(&bdev, false, &wact, &act) == TB376FC_SD_OK, "swapped resume PASS");
+    CHK(wact == TB376FC_SD_WAKE_CARD_SWAPPED, "swapped card reported TB376FC_SD_WAKE_CARD_SWAPPED");
+    CHK(bdev.card.cid.psn != origPsn, "swapped card CID PSN updated");
+
+    /* 2. P1-SD-2: Hotplug insert interrupted by S2Idle during 150ms settle rolls back cleanly */
+    Tb376fcSdHotplugState hp;
+    tb376fc_sd_hotplug_init(&hp, 0U);
+    CHK(tb376fc_sd_hotplug_step(&hp, 1U) == TB376FC_SD_HP_NONE, "insert tick 1 debouncing");
+    CHK(tb376fc_sd_hotplug_step(&hp, 1U) == TB376FC_SD_HP_INSERTED, "insert tick 2 fires HP_INSERTED");
+    CHK(hp.stable_present == 1U, "stable_present advanced to 1 before 150ms settle");
+    /* Simulate S2Idle abort during 150ms bounce sleep: rollback to 0 */
+    tb376fc_sd_hotplug_init(&hp, 0U);
+    CHK(hp.stable_present == 0U, "S2Idle abort rolled back stable_present to 0");
+    /* After wake, card still inserted -> MUST fire HP_INSERTED again cleanly */
+    CHK(tb376fc_sd_hotplug_step(&hp, 1U) == TB376FC_SD_HP_NONE, "post-wake tick 1 debouncing");
+    CHK(tb376fc_sd_hotplug_step(&hp, 1U) == TB376FC_SD_HP_INSERTED, "post-wake tick 2 re-detects insert");
+}
+
 }  // namespace
 
 int main() {
@@ -1521,10 +1567,11 @@ int main() {
     testSiliconBugfixesAndFailTelemetry();
     testPostBootRemountPolicy();
     testHighSpeed50MhzFallbackAndFastFifo();
+    testCardSwapIsolationAndHotplugSleepRollback();
     if (gFails != 0) {
         std::fprintf(stderr, "FAIL [test_sdcard]: %d/%d assertions failed\n", gFails, gAsserts);
         return 1;
     }
-    std::printf("PASS [test_sdcard]: 8/8 suites (%d assertions) PASS\n", gAsserts);
+    std::printf("PASS [test_sdcard]: 9/9 suites (%d assertions) PASS\n", gAsserts);
     return 0;
 }
