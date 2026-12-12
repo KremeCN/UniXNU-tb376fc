@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "Tb376fcTddiLpwg.h"
+#include "Tb376fcRpmhTcs.h"
 
 namespace {
 
@@ -894,9 +895,31 @@ void testSuite7SleepPollCadence() {
     assert(tb376fcTddiSleepPollMs(&st, true, true) == 5000U);
     assert(tb376fcTddiSleepPollMs(&st, false, false) == 5000U);
 
-    // Sleep-entering -> 5000 ms; transient WAKING -> 10 ms defensive fallback
+    // Sleep-entering & ACTIVE-transition: 250 ms in LPWG mode when cover open & tap-wake ON
+    // (prevents 5.0 s Tap-to-Wake / Pen-Tap-to-Wake stall if pollLoop sleeps mid-enterSleep!),
+    // dropping to 5000 ms when cover closed, tap-wake OFF, or force-deep-sleep / OFF mode.
     st.state = TB376FC_TDDI_STATE_SLEEP_ENTERING;
-    assert(tb376fcTddiSleepPollMs(&st, false, true) == 5000U);
+    assert(tb376fcTddiSleepPollMs(&st, false, true) == 250U);
+    assert(tb376fcTddiSleepPollMs(&st, true, true) == 5000U);
+    assert(tb376fcTddiSleepPollMs(&st, false, false) == 5000U);
+    st.state = TB376FC_TDDI_STATE_ACTIVE;
+    assert(tb376fcTddiSleepPollMs(&st, false, true) == 250U);
+    assert(tb376fcTddiSleepPollMs(&st, true, true) == 5000U);
+    assert(tb376fcTddiSleepPollMs(&st, false, false) == 5000U);
+
+    Tb376fcTddiLpwgState forceDsSt;
+    tb376fcTddiLpwgInit(&forceDsSt, TB376FC_TDDI_LPWG_MODE_FORCE_DEEP_SLEEP);
+    forceDsSt.state = TB376FC_TDDI_STATE_SLEEP_ENTERING;
+    assert(tb376fcTddiSleepPollMs(&forceDsSt, false, true) == 5000U);
+    forceDsSt.state = TB376FC_TDDI_STATE_ACTIVE;
+    assert(tb376fcTddiSleepPollMs(&forceDsSt, false, true) == 5000U);
+
+    Tb376fcTddiLpwgState offSt;
+    tb376fcTddiLpwgInit(&offSt, TB376FC_TDDI_LPWG_MODE_OFF);
+    offSt.state = TB376FC_TDDI_STATE_SLEEP_ENTERING;
+    assert(tb376fcTddiSleepPollMs(&offSt, false, true) == 5000U);
+
+    // Transient WAKING -> 10 ms defensive fallback
     st.state = TB376FC_TDDI_STATE_WAKING;
     assert(tb376fcTddiSleepPollMs(&st, false, true) == TB376FC_TDDI_RESUME_POLL_MS);
 }
@@ -1179,6 +1202,206 @@ void testSuite10CoverOpenHoldoff() {
     assert(hw.spiReadEventCount == 1U && hw.powerWakeCount == 1U && st.lpwgWakeCount == 1U);
 }
 
+// Suite 11: Apps RSC DRV2 Active TCS Oryon-safe polling, slot reclaim & error-path cleanup
+void testSuite11RpmhActiveTcs() {
+    struct MockRscV3 {
+        uint32_t rscId = 0x00030000U;  // RSC v3.0
+        uint32_t irqEnable = 0x00000055U;
+        uint32_t irqStatus = 0U;
+        uint32_t irqClearedMask = 0U;
+        uint32_t status[2] = {1U, 1U};
+        uint32_t control[2] = {0U, 0U};
+        uint32_t cmdEnable[2] = {0U, 0U};
+        uint32_t waitForCmpl[2] = {0U, 0U};
+        uint32_t cmdStatus[2][3] = {{0U, 0U, 0U}, {0U, 0U, 0U}};
+
+        bool triggered = false;
+        uint32_t triggeredTcs = 0xffffffffU;
+        uint32_t firstDelayAfterTriggerUs = 0U;
+        uint32_t statusReadsAfterTrigger = 0U;
+        bool sawEarlyCmdEnableClear = false;
+        bool sawFiveUsConfirmDelay = false;
+        bool concurrentVoterSetBit3 = false;
+        bool freezeControl = false;
+        uint32_t completeAfterStatusReads = 5U;
+
+        static uint32_t rd(void *c, uint32_t off) {
+            auto *m = static_cast<MockRscV3 *>(c);
+            if (off == 0x0U) return m->rscId;
+            const uint32_t base = TB376FC_APPS_RSC_DRV2_TCS_OFFSET;
+            if (off == base + 0x000U) return m->irqEnable;
+            if (off == base + 0x004U) return m->irqStatus;
+            for (uint32_t t = 0U; t < 2U; ++t) {
+                const uint32_t tb = base + t * TB376FC_APPS_RSC_DRV2_TCS_DISTANCE;
+                if (off == tb + 0x020U) return m->waitForCmpl[t];
+                if (off == tb + 0x024U) return m->control[t];
+                if (off == tb + 0x028U) {
+                    if (m->triggered && t == m->triggeredTcs) {
+                        m->statusReadsAfterTrigger++;
+                        if (m->statusReadsAfterTrigger == 1U) {
+                            // Stale pre-trigger IDLE while commands are still ISSUED (in-flight).
+                            m->cmdStatus[t][0] = TB376FC_RPMH_CMD_STAT_ISSUED;
+                            m->cmdStatus[t][1] = TB376FC_RPMH_CMD_STAT_ISSUED;
+                            m->cmdStatus[t][2] = TB376FC_RPMH_CMD_STAT_ISSUED;
+                            return 1U;
+                        }
+                        if (m->statusReadsAfterTrigger < m->completeAfterStatusReads) {
+                            // Still in flight (status=1 but unconfirmed or status=0).
+                            m->cmdStatus[t][0] = 0U;
+                            m->cmdStatus[t][1] = 0U;
+                            m->cmdStatus[t][2] = 0U;
+                            return (m->statusReadsAfterTrigger == 2U) ? 1U : 0U;
+                        }
+                        // Completed cleanly!
+                        m->irqStatus |= (1U << t);
+                        for (uint32_t i = 0U; i < 3U; ++i) {
+                            m->cmdStatus[t][i] = TB376FC_RPMH_CMD_STAT_ISSUED | TB376FC_RPMH_CMD_STAT_COMPL;
+                        }
+                        return 1U;
+                    }
+                    return m->status[t];
+                }
+                if (off == tb + 0x02cU) return m->cmdEnable[t];
+                for (uint32_t i = 0U; i < 3U; ++i) {
+                    if (off == tb + 0x040U + i * 0x018U) return m->cmdStatus[t][i];
+                }
+            }
+            return 0U;
+        }
+
+        static void wr(void *c, uint32_t off, uint32_t val) {
+            auto *m = static_cast<MockRscV3 *>(c);
+            const uint32_t base = TB376FC_APPS_RSC_DRV2_TCS_OFFSET;
+            if (off == base + 0x000U) {
+                m->irqEnable = val;
+                if (!m->concurrentVoterSetBit3 && (val & 1U) == 0U) {
+                    // Simulate concurrent Display/Audio voter enabling TCS bit 3 while our TCS is masked.
+                    m->irqEnable |= (1U << 3);
+                    m->concurrentVoterSetBit3 = true;
+                }
+                return;
+            }
+            if (off == base + 0x008U) {
+                m->irqClearedMask |= val;
+                m->irqStatus &= ~val;
+                return;
+            }
+            for (uint32_t t = 0U; t < 2U; ++t) {
+                const uint32_t tb = base + t * TB376FC_APPS_RSC_DRV2_TCS_DISTANCE;
+                if (off == tb + 0x020U) { m->waitForCmpl[t] = val; return; }
+                if (off == tb + 0x024U) {
+                    if (m->freezeControl) return;
+                    m->control[t] = val;
+                    if ((val & (TB376FC_RPMH_TCS_CTRL_SYNC_MODE | TB376FC_RPMH_TCS_CTRL_TRIGGER)) ==
+                        (TB376FC_RPMH_TCS_CTRL_SYNC_MODE | TB376FC_RPMH_TCS_CTRL_TRIGGER)) {
+                        m->triggered = true;
+                        m->triggeredTcs = t;
+                    }
+                    return;
+                }
+                if (off == tb + 0x02cU) {
+                    if (m->triggered && t == m->triggeredTcs && val == 0U &&
+                        m->statusReadsAfterTrigger < m->completeAfterStatusReads) {
+                        m->sawEarlyCmdEnableClear = true;
+                    }
+                    m->cmdEnable[t] = val;
+                    return;
+                }
+            }
+        }
+
+        static void delay(void *c, uint32_t us) {
+            auto *m = static_cast<MockRscV3 *>(c);
+            if (m->triggered && m->firstDelayAfterTriggerUs == 0U) {
+                m->firstDelayAfterTriggerUs = us;
+            }
+            if (m->triggered && m->statusReadsAfterTrigger >= m->completeAfterStatusReads && us == 5U) {
+                m->sawFiveUsConfirmDelay = true;
+            }
+        }
+
+        Tb376fcRpmhIoOps ops() {
+            Tb376fcRpmhIoOps o{};
+            o.ctx = this;
+            o.rd32 = rd;
+            o.wr32 = wr;
+            o.delayUs = delay;
+            return o;
+        }
+    };
+
+    // 11a. Oryon stale-IDLE rejection, 20 us post-TRIGGER delay, 5 us double-read IDLE confirm,
+    //      full teardown, and RMW irqEnable restore preserving concurrent voter bits.
+    {
+        MockRscV3 rsc;
+        Tb376fcRpmhIoOps io = rsc.ops();
+        Tb376fcRpmhVoteResult res{};
+        assert(tb376fcRpmhVoteQup1Active(&io, &res));
+        assert(res.ok && res.chosenTcs == 0U && res.majorVer == 3U);
+        assert(rsc.firstDelayAfterTriggerUs == 20U);
+        assert(!rsc.sawEarlyCmdEnableClear);
+        assert(rsc.sawFiveUsConfirmDelay);
+        assert(rsc.statusReadsAfterTrigger >= rsc.completeAfterStatusReads + 1U);
+        assert(res.cmdStatus[0] == (TB376FC_RPMH_CMD_STAT_ISSUED | TB376FC_RPMH_CMD_STAT_COMPL));
+        assert(res.cmdStatus[2] == (TB376FC_RPMH_CMD_STAT_ISSUED | TB376FC_RPMH_CMD_STAT_COMPL));
+        assert(rsc.control[0] == 0U);
+        assert(rsc.cmdEnable[0] == 0U);
+        assert(rsc.waitForCmpl[0] == 0U);
+        assert((rsc.irqClearedMask & 1U) != 0U);
+        // Original 0x55 bit 0 restored AND concurrent voter's bit 3 preserved -> 0x5D!
+        assert(rsc.irqEnable == 0x0000005DU);
+    }
+
+    // 11b. Error-path cleanup: frozen control register in Step 3 MUST clear CMD_ENABLE/WAIT_FOR_CMPL
+    //      and RMW-restore irqEnable without clobbering concurrent voter bits.
+    {
+        MockRscV3 rsc;
+        rsc.irqEnable = 0x00000005U;
+        rsc.control[0] = 0U;
+        rsc.freezeControl = true;
+        Tb376fcRpmhIoOps io = rsc.ops();
+        const Tb376fcRpmhCmd cmds[1] = {
+            { TB376FC_RPMH_BCM_ADDR_QUP1, TB376FC_RPMH_BCM_DATA_QUP1_ACTIVE, true },
+        };
+        Tb376fcRpmhVoteResult res{};
+        assert(!tb376fcRpmhSendActiveTcs(
+            &io, TB376FC_APPS_RSC_DRV2_TCS_OFFSET, TB376FC_APPS_RSC_DRV2_TCS_DISTANCE,
+            2U, cmds, 1U, 10U, &res));
+        assert(!res.ok);
+        assert(rsc.cmdEnable[0] == 0U);
+        assert(rsc.waitForCmpl[0] == 0U);
+        assert(rsc.irqEnable == 0x0000000DU);  // bit 0 restored, bit 3 preserved!
+    }
+
+    // 11c. Slot selection prefers IDLE && TRIGGER==0 (picks TCS 1 when TCS 0 has stale TRIGGER=1),
+    //      and reclaims IDLE with stale TRIGGER=1 if all active TCS slots have stale TRIGGER=1.
+    {
+        MockRscV3 rsc;
+        rsc.control[0] = TB376FC_RPMH_TCS_CTRL_SYNC_MODE | TB376FC_RPMH_TCS_CTRL_TRIGGER;
+        rsc.control[1] = 0U;
+        Tb376fcRpmhIoOps io = rsc.ops();
+        Tb376fcRpmhVoteResult res{};
+        assert(tb376fcRpmhVoteQup1Active(&io, &res));
+        assert(res.ok && res.chosenTcs == 1U);
+    }
+    {
+        MockRscV3 rsc;
+        rsc.control[0] = TB376FC_RPMH_TCS_CTRL_SYNC_MODE | TB376FC_RPMH_TCS_CTRL_TRIGGER;
+        rsc.control[1] = TB376FC_RPMH_TCS_CTRL_SYNC_MODE | TB376FC_RPMH_TCS_CTRL_TRIGGER;
+        Tb376fcRpmhIoOps io = rsc.ops();
+        const Tb376fcRpmhCmd cmds[3] = {
+            { TB376FC_RPMH_BCM_ADDR_QUP1, TB376FC_RPMH_BCM_DATA_QUP1_ACTIVE, true },
+            { TB376FC_RPMH_BCM_ADDR_CN0,  TB376FC_RPMH_BCM_DATA_CN0_ACTIVE,  true },
+            { TB376FC_RPMH_BCM_ADDR_SN0,  TB376FC_RPMH_BCM_DATA_SN0_ACTIVE,  true },
+        };
+        Tb376fcRpmhVoteResult res{};
+        assert(tb376fcRpmhSendActiveTcs(
+            &io, TB376FC_APPS_RSC_DRV2_TCS_OFFSET, TB376FC_APPS_RSC_DRV2_TCS_DISTANCE,
+            2U, cmds, 3U, 40U, &res));
+        assert(res.ok && res.chosenTcs == 0U && rsc.control[0] == 0U && rsc.cmdEnable[0] == 0U);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1192,9 +1415,10 @@ int main() {
     testSuite8ActivePolishCadenceAndLatch();
     testSuite9Rc6SleepTeardownGuard();
     testSuite10CoverOpenHoldoff();
-    std::printf("PASS [test_tddi_lpwg] 10/10 suites (bootargs/=0 bypass, {0x50,0x13}/{0x50,0x11} enc, "
+    testSuite11RpmhActiveTcs();
+    std::printf("PASS [test_tddi_lpwg] 11/11 suites (bootargs/=0 bypass, {0x50,0x13}/{0x50,0x11} enc, "
                 "VDDI/VEEN/VDDP/RESET+TLMM-gap firewall, SPI silence+GPIO176 wake, 4-step resume+10x cycles, "
                 "post-reset single-reload fast path, sleep cadence, active poll+IRQ-gate, "
-                "sleep-teardown guard, 600ms cover-open holdoff)\n");
+                "sleep-teardown guard, 600ms cover-open holdoff, Oryon-safe DRV2 active TCS)\n");
     return 0;
 }

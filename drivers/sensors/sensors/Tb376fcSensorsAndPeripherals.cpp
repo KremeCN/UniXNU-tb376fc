@@ -3146,8 +3146,8 @@ static void dispatchAlsHidEvent(uint32_t lux, uint32_t mlux, uint32_t ch0, uint3
         register uint64_t cfn __asm__("x9") = reinterpret_cast<uint64_t>(ctorFn);
         __asm__ volatile(
             "blr %7"
-            : "+r"(c0), "+r"(c1), "+r"(c2), "+r"(c3), "+r"(c4), "+r"(c5), "+r"(c6)
-            : "r"(cfn)
+            : "+r"(c0), "+r"(c1), "+r"(c2), "+r"(c3), "+r"(c4), "+r"(c5), "+r"(c6), "+r"(cfn)
+            :
             : "x7", "x8", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "x30", "memory", "cc");
         OSObject *evObj = reinterpret_cast<OSObject *>(c0);
         if (evObj) {
@@ -3169,8 +3169,8 @@ static void dispatchAlsHidEvent(uint32_t lux, uint32_t mlux, uint32_t ch0, uint3
             register uint64_t dfn __asm__("x9") = reinterpret_cast<uint64_t>(origDispFn);
             __asm__ volatile(
                 "blr %3"
-                : "+r"(d0), "+r"(d1), "+r"(d2)
-                : "r"(dfn)
+                : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(dfn)
+                :
                 : "x3", "x4", "x5", "x6", "x7", "x8", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "x30", "memory", "cc");
             // 4) Release IOHIDEvent cleanly
             evObj->release();
@@ -3190,8 +3190,8 @@ static void dispatchAlsHidEvent(uint32_t lux, uint32_t mlux, uint32_t ch0, uint3
         register uint64_t r9 __asm__("x9") = fn;
         __asm__ volatile(
             "blr %8"
-            : "+r"(r0), "+r"(r1), "+r"(r2), "+r"(r3), "+r"(r4), "+r"(r5), "+r"(r6), "+r"(r7)
-            : "r"(r9)
+            : "+r"(r0), "+r"(r1), "+r"(r2), "+r"(r3), "+r"(r4), "+r"(r5), "+r"(r6), "+r"(r7), "+r"(r9)
+            :
             : "x8", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "x30", "memory", "cc");
     }
     const uint32_t n = __atomic_fetch_add(&gAlsHidDispatchCount, 1U, __ATOMIC_RELAXED) + 1U;

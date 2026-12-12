@@ -1402,6 +1402,7 @@ class Tb376fcNovatekTouchService : public TB376FC_TOUCH_BASE_CLASS {
     thread_t pollThread_{nullptr};
     uint32_t stopping_{0U};
     uint32_t pollThreadExited_{1U};
+    uint32_t activeCallers_{0U};
     uint8_t lastActiveFingerCount_{0U};
     uint8_t lastContactCount_{0U};
     Tb376fcTouchMappedContact lastContacts_[TB376FC_TOUCH_MAX_FINGERS]{};
@@ -1508,6 +1509,16 @@ public:
     void free() override;
 
 #ifdef TB376FC_WITH_ORIGINAL_HID_ABI
+    bool tryBeginExternalCall() {
+        if (__atomic_load_n(&stopping_, __ATOMIC_ACQUIRE) != 0U) {
+            return false;
+        }
+        __atomic_fetch_add(&activeCallers_, 1U, __ATOMIC_ACQ_REL);
+        return true;
+    }
+    void endExternalCall() {
+        __atomic_fetch_sub(&activeCallers_, 1U, __ATOMIC_ACQ_REL);
+    }
     void setFirmwareInfo(const Tb376fcNt36536FwInfo *fwInfo);
     void onDisplaySleepHook();
     void onDisplayPreResetHook();
@@ -1587,6 +1598,7 @@ bool Tb376fcNovatekTouchService::init(OSDictionary *properties) {
     pollThread_ = nullptr;
     stopping_ = 0U;
     pollThreadExited_ = 1U;
+    activeCallers_ = 0U;
     lastActiveFingerCount_ = 0U;
     lastContactCount_ = 0U;
     memset(lastContacts_, 0, sizeof(lastContacts_));
@@ -3423,6 +3435,7 @@ void Tb376fcNovatekTouchService::enterTddiLpwgSleep(const char *reason) {
         __atomic_load_n(&stopping_, __ATOMIC_ACQUIRE) != 0U) {
         return;
     }
+    bool enteredLpwg = false;
     if (pollActiveLock_) IOLockLock(pollActiveLock_);
     if (tddiLpwg_.state != TB376FC_TDDI_STATE_LPWG &&
         tddiLpwg_.state != TB376FC_TDDI_STATE_DEEP_SLEEP) {
@@ -3432,6 +3445,7 @@ void Tb376fcNovatekTouchService::enterTddiLpwgSleep(const char *reason) {
         const uint64_t nowMs = touchNowMs();
         (void)tb376fcTddiCoverHoldoffTrack(&coverOpenHoldoff_, covClosed, nowMs);
         const int rc = tb376fcTddiEnterSleep(&tddiLpwg_, &ops, tapEn, covClosed, nowMs);
+        enteredLpwg = (tddiLpwg_.state == TB376FC_TDDI_STATE_LPWG);
         __atomic_store_n(&tb376fc_touch_lpwg_state, tddiLpwg_.state, __ATOMIC_RELEASE);
         __atomic_store_n(&tb376fc_touch_lpwg_sleeps, tddiLpwg_.sleepEnterCount, __ATOMIC_RELEASE);
         if (tddiLpwg_.forbiddenOpRejects != 0U) {
@@ -3450,6 +3464,11 @@ void Tb376fcNovatekTouchService::enterTddiLpwgSleep(const char *reason) {
               static_cast<unsigned>(tddiLpwg_.sleepEnterCount));
     }
     if (pollActiveLock_) IOLockUnlock(pollActiveLock_);
+    if (enteredLpwg) {
+        // Wake pollLoop() so it transitions immediately to 250 ms GPIO 176 LPWG polling
+        // even if it entered interruptible sleep during the SLEEP_ENTERING settle window.
+        wakePollWaiter();
+    }
 }
 
 void Tb376fcNovatekTouchService::exitTddiLpwgSleepLocked(const char *reason) {
@@ -4701,6 +4720,7 @@ void Tb376fcNovatekTouchService::runAutoloopSwipeSuite(uint32_t profile) {
             IOSleep(stepMs);
         }
         for (uint32_t c = 0U; c < oscCycles; ++c) {
+            if (__atomic_load_n(&stopping_, __ATOMIC_ACQUIRE) != 0U) break;
             for (uint32_t s = 1U; s <= oscSteps; ++s) {
                 if (__atomic_load_n(&stopping_, __ATOMIC_ACQUIRE) != 0U) break;
                 const int32_t xi = x1 + ((x2 - x1) * static_cast<int32_t>(s)) / static_cast<int32_t>(oscSteps);
@@ -7545,6 +7565,49 @@ void Tb376fcNovatekTouchService::pollThreadEntry(void *arg, wait_result_t waitRe
 #ifdef TB376FC_WITH_ORIGINAL_HID_ABI
 static Tb376fcNovatekTouchService *gTouchService = nullptr;
 static uint32_t gTouchStartOnce = 0U;
+static IOLock *gTouchLifeLock = nullptr;
+static uint32_t gTouchLifeLockInit = 0U;
+
+static IOLock *ensureTouchLifeLock() {
+    if (__atomic_load_n(&gTouchLifeLockInit, __ATOMIC_ACQUIRE) == 2U) {
+        return gTouchLifeLock;
+    }
+    uint32_t expected = 0U;
+    if (__atomic_compare_exchange_n(&gTouchLifeLockInit, &expected, 1U, false,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        gTouchLifeLock = IOLockAlloc();
+        __atomic_store_n(&gTouchLifeLockInit, (gTouchLifeLock != nullptr) ? 2U : 0U, __ATOMIC_RELEASE);
+        return gTouchLifeLock;
+    }
+    while (__atomic_load_n(&gTouchLifeLockInit, __ATOMIC_ACQUIRE) == 1U) {
+        IOSleep(1U);
+    }
+    return gTouchLifeLock;
+}
+
+static Tb376fcNovatekTouchService *acquireTouchService() {
+    IOLock *lk = ensureTouchLifeLock();
+    if (!lk) {
+        return nullptr;
+    }
+    IOLockLock(lk);
+    Tb376fcNovatekTouchService *svc = __atomic_load_n(&gTouchService, __ATOMIC_ACQUIRE);
+    if (svc && !svc->tryBeginExternalCall()) {
+        svc = nullptr;
+    }
+    IOLockUnlock(lk);
+    return svc;
+}
+
+static void releaseTouchService(Tb376fcNovatekTouchService *svc) {
+    if (!svc) {
+        return;
+    }
+    IOLock *lk = ensureTouchLifeLock();
+    if (lk) IOLockLock(lk);
+    svc->endExternalCall();
+    if (lk) IOLockUnlock(lk);
+}
 #endif
 
 bool Tb376fcNovatekTouchService::start(IOService *provider) {
@@ -7712,15 +7775,23 @@ bool Tb376fcNovatekTouchService::start(IOService *provider) {
     __atomic_store_n(&tddiDispSleepPending_, 0U, __ATOMIC_RELEASE);
     __atomic_store_n(&stopping_, 0U, __ATOMIC_RELEASE);
     __atomic_store_n(&pollThreadExited_, 0U, __ATOMIC_RELEASE);
+    __atomic_store_n(&activeCallers_, 0U, __ATOMIC_RELEASE);
     retain();
     if (kernel_thread_start(pollThreadEntry, this, &pollThread_) != KERN_SUCCESS) {
+        pollThread_ = nullptr;
         __atomic_store_n(&pollThreadExited_, 1U, __ATOMIC_RELEASE);
         release();
         IOLog("[tb376fc-touch] ERROR: kernel_thread_start failed\n");
         stop(provider);
         return false;
     }
-    __atomic_store_n(&gTouchService, this, __ATOMIC_RELEASE);
+    if (IOLock *lk = ensureTouchLifeLock()) {
+        IOLockLock(lk);
+        __atomic_store_n(&gTouchService, this, __ATOMIC_RELEASE);
+        IOLockUnlock(lk);
+    } else {
+        __atomic_store_n(&gTouchService, this, __ATOMIC_RELEASE);
+    }
     IOLog("[tb376fc-touch] step=33 poll thread running\n");
     return true;
 #else
@@ -7761,23 +7832,33 @@ bool Tb376fcNovatekTouchService::start(IOService *provider) {
 void Tb376fcNovatekTouchService::stop(IOService *provider) {
     spiReady_ = false;
 #ifdef TB376FC_WITH_ORIGINAL_HID_ABI
-    if (__atomic_load_n(&gTouchService, __ATOMIC_ACQUIRE) == this) {
-        __atomic_store_n(&gTouchService, nullptr, __ATOMIC_RELEASE);
+    if (IOLock *lk = ensureTouchLifeLock()) {
+        IOLockLock(lk);
+        if (__atomic_load_n(&gTouchService, __ATOMIC_ACQUIRE) == this) {
+            __atomic_store_n(&gTouchService, nullptr, __ATOMIC_RELEASE);
+        }
+        __atomic_store_n(&stopping_, 1U, __ATOMIC_RELEASE);
+        IOLockUnlock(lk);
+    } else {
+        if (__atomic_load_n(&gTouchService, __ATOMIC_ACQUIRE) == this) {
+            __atomic_store_n(&gTouchService, nullptr, __ATOMIC_RELEASE);
+        }
+        __atomic_store_n(&stopping_, 1U, __ATOMIC_RELEASE);
     }
-    __atomic_store_n(&stopping_, 1U, __ATOMIC_RELEASE);
     wakePollWaiter();
     if (pollThread_) {
-        for (uint32_t waitMs = 0U; waitMs < 200U; ++waitMs) {
-            if (__atomic_load_n(&pollThreadExited_, __ATOMIC_ACQUIRE) != 0U) {
-                break;
-            }
+        while (__atomic_load_n(&pollThreadExited_, __ATOMIC_ACQUIRE) == 0U) {
+            wakePollWaiter();
             IOSleep(1U);
         }
         thread_deallocate(pollThread_);
         pollThread_ = nullptr;
     }
+    while (__atomic_load_n(&activeCallers_, __ATOMIC_ACQUIRE) != 0U) {
+        IOSleep(1U);
+    }
     if (pollActiveLock_) {
-        // Drain any in-flight display sleep hook before tearing down locks/MMIO.
+        // Defense-in-depth drain before tearing down locks/MMIO.
         IOLockLock(pollActiveLock_);
         IOLockUnlock(pollActiveLock_);
     }
@@ -7798,36 +7879,36 @@ void Tb376fcNovatekTouchService::free() {
 
 extern "C" void tb376fc_touch_on_display_sleep(void) {
 #ifdef TB376FC_WITH_ORIGINAL_HID_ABI
-    Tb376fcNovatekTouchService *svc = __atomic_load_n(&gTouchService, __ATOMIC_ACQUIRE);
-    if (svc != nullptr) {
+    if (Tb376fcNovatekTouchService *svc = acquireTouchService()) {
         svc->onDisplaySleepHook();
+        releaseTouchService(svc);
     }
 #endif
 }
 
 extern "C" void tb376fc_touch_on_display_pre_reset(void) {
 #ifdef TB376FC_WITH_ORIGINAL_HID_ABI
-    Tb376fcNovatekTouchService *svc = __atomic_load_n(&gTouchService, __ATOMIC_ACQUIRE);
-    if (svc != nullptr) {
+    if (Tb376fcNovatekTouchService *svc = acquireTouchService()) {
         svc->onDisplayPreResetHook();
+        releaseTouchService(svc);
     }
 #endif
 }
 
 extern "C" void tb376fc_touch_on_display_post_reset_fw_load(void) {
 #ifdef TB376FC_WITH_ORIGINAL_HID_ABI
-    Tb376fcNovatekTouchService *svc = __atomic_load_n(&gTouchService, __ATOMIC_ACQUIRE);
-    if (svc != nullptr) {
+    if (Tb376fcNovatekTouchService *svc = acquireTouchService()) {
         svc->onDisplayPostResetFwLoadHook();
+        releaseTouchService(svc);
     }
 #endif
 }
 
 extern "C" void tb376fc_touch_on_display_wake(void) {
 #ifdef TB376FC_WITH_ORIGINAL_HID_ABI
-    Tb376fcNovatekTouchService *svc = __atomic_load_n(&gTouchService, __ATOMIC_ACQUIRE);
-    if (svc != nullptr) {
+    if (Tb376fcNovatekTouchService *svc = acquireTouchService()) {
         svc->onDisplayWakeHook();
+        releaseTouchService(svc);
     }
     tb376fc_imu_notify_wake();
     tb376fc_hid2_notify_wake();
@@ -8013,7 +8094,6 @@ extern "C" void tb376fc_novatek_touch_start(void) {
             // ~IOHIDDevice() panics if IOHIDDevice::start() never completed.
             break;
         }
-        __atomic_store_n(&gTouchService, svc, __ATOMIC_RELEASE);
     } while (false);
     holdAfterTouchStartIfRequested();
 #else

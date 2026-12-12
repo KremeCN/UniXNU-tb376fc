@@ -32,9 +32,17 @@ extern "C" {
 
 #define TB376FC_RPMH_TCS_CTRL_SYNC_MODE     (1U << 16)
 #define TB376FC_RPMH_TCS_CTRL_TRIGGER       (1U << 24)
+#define TB376FC_RPMH_CMD_STAT_ISSUED        (1U << 8)
+#define TB376FC_RPMH_CMD_STAT_COMPL         (1U << 16)
 
 #define TB376FC_RPMH_MAX_CMDS_PER_TCS       16U
 #define TB376FC_RPMH_DEFAULT_POLL_LIMIT     100000U
+
+static inline void tb376fcRpmhDsbSy(void) {
+#if defined(__arm64__) || defined(__aarch64__)
+    __asm__ volatile("dsb sy" ::: "memory");
+#endif
+}
 
 struct Tb376fcRpmhIoOps {
     void *ctx;
@@ -187,15 +195,26 @@ static inline bool tb376fcRpmhSendActiveTcs(
         outRes->majorVer = (rscId >> 16) & 0xffU;
     }
 
-    // Pick first idle active-only TCS (status bit 0 == 1 means controller idle/free)
+    // Bounded retry to find an idle active-only TCS (coexists with Display / Audio / Wi-Fi):
+    // require IDLE && TRIGGER==0 initially, then allow reclaiming an IDLE slot with stale TRIGGER=1.
     uint32_t chosen = 0xffffffffU;
     uint32_t stBefore = 0U;
-    for (uint32_t t = 0U; t < activeTcsCount; ++t) {
-        const uint32_t st = io->rd32(io->ctx, tb376fcRpmhTcsReg(&r, t, r.status));
-        if ((st & 0x1U) != 0U) {
-            chosen = t;
-            stBefore = st;
-            break;
+    const uint32_t findLimit = (limit < 500U) ? limit : 500U;
+    const uint32_t requireClearLimit = ((findLimit / 2U) < 100U) ? (findLimit / 2U) : 100U;
+    for (uint32_t attempt = 0U; attempt < findLimit && chosen == 0xffffffffU; ++attempt) {
+        const bool requireTriggerClear = (attempt < requireClearLimit);
+        for (uint32_t t = 0U; t < activeTcsCount; ++t) {
+            const uint32_t st = io->rd32(io->ctx, tb376fcRpmhTcsReg(&r, t, r.status));
+            const uint32_t ct = io->rd32(io->ctx, tb376fcRpmhTcsReg(&r, t, r.control));
+            if ((st & 0x1U) != 0U &&
+                (!requireTriggerClear || (ct & TB376FC_RPMH_TCS_CTRL_TRIGGER) == 0U)) {
+                chosen = t;
+                stBefore = st;
+                break;
+            }
+        }
+        if (chosen == 0xffffffffU && io->delayUs != NULL) {
+            io->delayUs(io->ctx, 10U);
         }
     }
     if (chosen == 0xffffffffU) {
@@ -214,6 +233,20 @@ static inline bool tb376fcRpmhSendActiveTcs(
     const uint32_t irqStReg = r.tcsBase + r.irqStatus;
     const uint32_t irqClrReg = r.tcsBase + r.irqClear;
     const uint32_t tcsMask = 1U << chosen;
+    const uint32_t shortLimit = (limit < 1000U) ? limit : 1000U;
+
+    // Clear stale bootloader TRIGGER/SYNC_MODE if reclaiming an IDLE slot.
+    {
+        const uint32_t preCtrl = io->rd32(io->ctx, ctrlReg);
+        if ((preCtrl & (TB376FC_RPMH_TCS_CTRL_TRIGGER | TB376FC_RPMH_TCS_CTRL_SYNC_MODE)) != 0U) {
+            const uint32_t preClrTrig = preCtrl & ~TB376FC_RPMH_TCS_CTRL_TRIGGER;
+            const uint32_t preClrBoth = preCtrl & ~(TB376FC_RPMH_TCS_CTRL_TRIGGER | TB376FC_RPMH_TCS_CTRL_SYNC_MODE);
+            io->wr32(io->ctx, ctrlReg, preClrTrig);
+            (void)tb376fcRpmhWaitRegEq(io, ctrlReg, preClrTrig, shortLimit);
+            io->wr32(io->ctx, ctrlReg, preClrBoth);
+            (void)tb376fcRpmhWaitRegEq(io, ctrlReg, preClrBoth, shortLimit);
+        }
+    }
 
     // Step 1: Clear CMD_ENABLE & WAIT_FOR_CMPL (matches rpmh_rsc_send_data)
     io->wr32(io->ctx, cmdEnReg, 0U);
@@ -245,46 +278,86 @@ static inline bool tb376fcRpmhSendActiveTcs(
     }
     io->wr32(io->ctx, waitReg, waitMask);
     io->wr32(io->ctx, cmdEnReg, enableMask);
+    tb376fcRpmhDsbSy();
 
-    // Step 3: Trigger TCS cleanly (matches __tcs_set_trigger: clear TRIGGER -> clear SYNC+TRIGGER -> set SYNC -> set SYNC|TRIGGER)
+    // Step 3: Trigger TCS cleanly (clear TRIGGER -> clear SYNC+TRIGGER -> set SYNC -> set SYNC|TRIGGER)
+    bool prepOk = true;
     const uint32_t ctrlOrig = io->rd32(io->ctx, ctrlReg);
     const uint32_t ctrlNoTrig = ctrlOrig & ~TB376FC_RPMH_TCS_CTRL_TRIGGER;
     io->wr32(io->ctx, ctrlReg, ctrlNoTrig);
     if (!tb376fcRpmhWaitRegEq(io, ctrlReg, ctrlNoTrig, limit)) {
+        prepOk = false;
+    }
+    if (prepOk) {
+        const uint32_t ctrlClean = ctrlOrig & ~(TB376FC_RPMH_TCS_CTRL_TRIGGER | TB376FC_RPMH_TCS_CTRL_SYNC_MODE);
+        io->wr32(io->ctx, ctrlReg, ctrlClean);
+        if (!tb376fcRpmhWaitRegEq(io, ctrlReg, ctrlClean, limit)) {
+            prepOk = false;
+        }
+    }
+    if (prepOk) {
+        io->wr32(io->ctx, ctrlReg, TB376FC_RPMH_TCS_CTRL_SYNC_MODE);
+        if (!tb376fcRpmhWaitRegEq(io, ctrlReg, TB376FC_RPMH_TCS_CTRL_SYNC_MODE, limit)) {
+            prepOk = false;
+        }
+    }
+    if (!prepOk) {
+        io->wr32(io->ctx, cmdEnReg, 0U);
+        (void)tb376fcRpmhWaitRegEq(io, cmdEnReg, 0U, shortLimit);
+        io->wr32(io->ctx, waitReg, 0U);
+        (void)tb376fcRpmhWaitRegEq(io, waitReg, 0U, shortLimit);
+        const uint32_t curIrqEn = io->rd32(io->ctx, irqEnReg);
+        io->wr32(io->ctx, irqEnReg, (curIrqEn & ~tcsMask) | (origIrqEn & tcsMask));
+        tb376fcRpmhDsbSy();
         return false;
     }
-    const uint32_t ctrlClean = ctrlOrig & ~(TB376FC_RPMH_TCS_CTRL_TRIGGER | TB376FC_RPMH_TCS_CTRL_SYNC_MODE);
-    io->wr32(io->ctx, ctrlReg, ctrlClean);
-    if (!tb376fcRpmhWaitRegEq(io, ctrlReg, ctrlClean, limit)) {
-        return false;
-    }
-    io->wr32(io->ctx, ctrlReg, TB376FC_RPMH_TCS_CTRL_SYNC_MODE);
-    if (!tb376fcRpmhWaitRegEq(io, ctrlReg, TB376FC_RPMH_TCS_CTRL_SYNC_MODE, limit)) {
-        return false;
-    }
+    tb376fcRpmhDsbSy();
     io->wr32(io->ctx, ctrlReg, TB376FC_RPMH_TCS_CTRL_SYNC_MODE | TB376FC_RPMH_TCS_CTRL_TRIGGER);
+    tb376fcRpmhDsbSy();
 
-    // Step 4: Poll until TCS completes (status bit 0 returns to 1 or IRQ status latches)
+    // Mandatory 20 us post-TRIGGER delay (~384 XO cycles) before first TCS_STATUS poll so fast
+    // Oryon cores never read stale pre-trigger STATUS[0]==1 IDLE and abort an in-flight TCS.
+    if (io->delayUs != NULL) {
+        io->delayUs(io->ctx, 20U);
+    }
+
+    // Step 4: Poll until TCS completes with positive completion evidence + double-read IDLE confirmation.
+    const uint32_t fallbackTries = (limit > 50U) ? 50U : (limit / 2U);
     bool done = false;
     uint32_t stAfter = 0U;
     uint32_t irqSt = 0U;
     for (uint32_t i = 0U; i < limit; ++i) {
-        stAfter = io->rd32(io->ctx, statReg);
         irqSt = io->rd32(io->ctx, irqStReg);
-        if ((irqSt & tcsMask) != 0U || (stAfter & 0x1U) != 0U) {
-            // Confirm controller idle before releasing TCS
-            if ((stAfter & 0x1U) != 0U) {
-                done = true;
-                break;
+        stAfter = io->rd32(io->ctx, statReg);
+        if ((stAfter & 0x1U) != 0U) {
+            bool allSettled = true;
+            size_t complCnt = 0U;
+            for (size_t c = 0U; c < cmdCount; ++c) {
+                const uint32_t cst = io->rd32(io->ctx, tb376fcRpmhCmdReg(&r, chosen, (uint32_t)c, r.cmdStatus));
+                if ((cst & (TB376FC_RPMH_CMD_STAT_ISSUED | TB376FC_RPMH_CMD_STAT_COMPL)) ==
+                    TB376FC_RPMH_CMD_STAT_ISSUED) {
+                    allSettled = false;
+                    break;
+                }
+                if ((cst & TB376FC_RPMH_CMD_STAT_COMPL) != 0U) {
+                    complCnt += 1U;
+                }
+            }
+            const bool confirmed = ((irqSt & tcsMask) != 0U) || (complCnt == cmdCount) || (i >= fallbackTries);
+            if (allSettled && confirmed) {
+                if (io->delayUs != NULL) {
+                    io->delayUs(io->ctx, 5U);
+                }
+                stAfter = io->rd32(io->ctx, statReg);
+                if ((stAfter & 0x1U) != 0U) {
+                    done = true;
+                    break;
+                }
             }
         }
         if (io->delayUs != NULL) {
-            io->delayUs(io->ctx, 1U);
+            io->delayUs(io->ctx, 10U);
         }
-    }
-
-    if ((irqSt & tcsMask) != 0U) {
-        io->wr32(io->ctx, irqClrReg, tcsMask);
     }
 
     if (outRes != NULL) {
@@ -295,12 +368,26 @@ static inline bool tb376fcRpmhSendActiveTcs(
         }
     }
 
-    // Clear CMD_ENABLE after completion so the TCS slot stays clean
+    // Full slot teardown after completion so DRV2 active TCS remains clean for other voters.
     if (done) {
+        const uint32_t curCtrl = io->rd32(io->ctx, ctrlReg);
+        const uint32_t tdTrig = curCtrl & ~TB376FC_RPMH_TCS_CTRL_TRIGGER;
+        const uint32_t tdBoth = curCtrl & ~(TB376FC_RPMH_TCS_CTRL_TRIGGER | TB376FC_RPMH_TCS_CTRL_SYNC_MODE);
+        io->wr32(io->ctx, ctrlReg, tdTrig);
+        (void)tb376fcRpmhWaitRegEq(io, ctrlReg, tdTrig, shortLimit);
+        io->wr32(io->ctx, ctrlReg, tdBoth);
+        (void)tb376fcRpmhWaitRegEq(io, ctrlReg, tdBoth, shortLimit);
         io->wr32(io->ctx, cmdEnReg, 0U);
-        (void)tb376fcRpmhWaitRegEq(io, cmdEnReg, 0U, 1000U);
+        (void)tb376fcRpmhWaitRegEq(io, cmdEnReg, 0U, shortLimit);
+        io->wr32(io->ctx, waitReg, 0U);
+        (void)tb376fcRpmhWaitRegEq(io, waitReg, 0U, shortLimit);
     }
-    io->wr32(io->ctx, irqEnReg, origIrqEn);
+    io->wr32(io->ctx, irqClrReg, tcsMask);
+    {
+        const uint32_t curIrqEn = io->rd32(io->ctx, irqEnReg);
+        io->wr32(io->ctx, irqEnReg, (curIrqEn & ~tcsMask) | (origIrqEn & tcsMask));
+    }
+    tb376fcRpmhDsbSy();
 
     if (outRes != NULL) {
         outRes->ok = done;

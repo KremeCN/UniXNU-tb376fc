@@ -27,6 +27,8 @@ extern kmod_info_t g_kernel_kmod_info;
 typedef void (*thread_continue_t)(void *param, wait_result_t wres);
 kern_return_t kernel_thread_start(thread_continue_t continuation, void *parameter, thread_t *new_thread);
 void thread_deallocate(thread_t thread);
+kern_return_t thread_terminate(thread_t thread);
+thread_t current_thread(void);
 uint64_t mach_absolute_time(void);
 void absolutetime_to_nanoseconds(uint64_t abstime, uint64_t *result);
 
@@ -1807,26 +1809,57 @@ static bool initAndBindImuSmmuOnCb11(void) {
         return false;
     }
 
-    /* Bind compute-cb@2 SIDs (<0x1004 0x80>, <0x1044 0x20>) via two FREE GR0 SMR slots (55..8) -> CB11 */
+    /* Bind compute-cb@2 SIDs (<0x1004 0x80>, <0x1044 0x20>) via two FREE GR0 SMR slots -> CB11.
+     * Pass 1 scans ALL 0..numSmrg-1 for existing exact or overlapping SMR matches first so we
+     * never install a duplicate/overlapping entry (which raises ARM SMMUv2 SGFSR.SMC).
+     * Pass 2 allocates free unlocked slots from 55..9. */
+    const uint32_t sids[2] = { tb376fc_imu_frpc::kSmmuSidSns0, tb376fc_imu_frpc::kSmmuSidSns1 };
+    const uint32_t msks[2] = { tb376fc_imu_frpc::kSmmuMaskSns0, tb376fc_imu_frpc::kSmmuMaskSns1 };
+    const uint32_t sidFieldMask = (exids != 0u) ? 0xFFFFu : 0x7FFFu;
     int32_t slot[2] = {-1, -1};
+
+    for (uint32_t k = 0u; k < 2u; ++k) {
+        const uint32_t wantSid = sids[k] & sidFieldMask;
+        const uint32_t wantMsk = msks[k] & sidFieldMask;
+        for (uint32_t s = 0u; s < numSmrg; ++s) {
+            const int32_t si = static_cast<int32_t>(s);
+            const uint32_t smr = imuSmmuRd32(0x800ull + 4ull * s);
+            const uint32_t s2cr = imuSmmuRd32(0xC00ull + 4ull * s);
+            const bool valid = (exids != 0u) ? ((s2cr & (1u << 10)) != 0u) : ((smr & (1u << 31)) != 0u);
+            if (!valid) continue;
+            const uint32_t id = smr & sidFieldMask;
+            const uint32_t msk = (smr >> 16) & sidFieldMask;
+            if (id == wantSid && msk == wantMsk) {
+                if (imuSmrSlotLocked(si) || si == slot[0] || slot[k] >= 0) {
+                    gImuRt.smmuFailed = true;
+                    IOLog("[tb376fc-imu] smmu_cb11 conflicting exact smr slot=%d k=%u\n",
+                          static_cast<int>(si), static_cast<unsigned>(k));
+                    return false;
+                }
+                slot[k] = si;
+                continue;
+            }
+            if (((id ^ wantSid) & ~(msk | wantMsk) & sidFieldMask) == 0u) {
+                gImuRt.smmuFailed = true;
+                IOLog("[tb376fc-imu] smmu_cb11 overlapping smr slot=%d id=0x%x msk=0x%x want=0x%x/0x%x\n",
+                      static_cast<int>(si), static_cast<unsigned>(id), static_cast<unsigned>(msk),
+                      static_cast<unsigned>(wantSid), static_cast<unsigned>(wantMsk));
+                return false;
+            }
+        }
+    }
+
     const uint32_t scanTop = (numSmrg > 56u) ? 56u : numSmrg;
     for (uint32_t k = 0u; k < 2u; ++k) {
-        const uint32_t wantSid = (k == 0u) ? tb376fc_imu_frpc::kSmmuSidSns0 : tb376fc_imu_frpc::kSmmuSidSns1;
-        const uint32_t wantMsk = (k == 0u) ? tb376fc_imu_frpc::kSmmuMaskSns0 : tb376fc_imu_frpc::kSmmuMaskSns1;
+        if (slot[k] >= 0) continue;
         for (uint32_t s = scanTop; s > 8u; ) {
             --s;
             const int32_t si = static_cast<int32_t>(s);
-            if (imuSmrSlotLocked(si) || si == slot[0]) continue;
+            if (imuSmrSlotLocked(si) || si == slot[0] || si == slot[1]) continue;
             const uint32_t smr = imuSmmuRd32(0x800ull + 4ull * s);
             const uint32_t s2cr = imuSmmuRd32(0xC00ull + 4ull * s);
             const bool valid = (exids != 0u) ? ((s2cr & (1u << 10)) != 0u) : ((smr & (1u << 31)) != 0u);
             if (!valid) {
-                slot[k] = si;
-                break;
-            }
-            const uint32_t id = exids ? (smr & 0xFFFFu) : (smr & 0x7FFFu);
-            const uint32_t msk = exids ? ((smr >> 16) & 0xFFFFu) : ((smr >> 16) & 0x7FFFu);
-            if (id == wantSid && msk == wantMsk) {
                 slot[k] = si;
                 break;
             }
@@ -1839,16 +1872,27 @@ static bool initAndBindImuSmmuOnCb11(void) {
         return false;
     }
 
-    const uint32_t sids[2] = { tb376fc_imu_frpc::kSmmuSidSns0, tb376fc_imu_frpc::kSmmuSidSns1 };
-    const uint32_t msks[2] = { tb376fc_imu_frpc::kSmmuMaskSns0, tb376fc_imu_frpc::kSmmuMaskSns1 };
     for (uint32_t k = 0u; k < 2u; ++k) {
         const uint32_t sl = static_cast<uint32_t>(slot[k]);
         const uint32_t smrVal = exids
             ? (((msks[k] & 0xFFFFu) << 16) | (sids[k] & 0xFFFFu))
             : ((1u << 31) | ((msks[k] & 0x7FFFu) << 16) | (sids[k] & 0x7FFFu));
         const uint32_t s2crVal = (exids ? (1u << 10) : 0u) | kSmmuBankSharedCb11;
-        imuSmmuWr32(0xC00ull + 4ull * sl, s2crVal);
-        imuSmmuWr32(0x800ull + 4ull * sl, smrVal);
+        if (imuSmmuRd32(0x800ull + 4ull * sl) == smrVal &&
+            imuSmmuRd32(0xC00ull + 4ull * sl) == s2crVal) {
+            continue;
+        }
+        if (exids != 0u) {
+            /* QSMMU-500 EXID order: disable EXIDVALID -> write SMR -> enable EXIDVALID. */
+            imuSmmuWr32(0xC00ull + 4ull * sl, kSmmuBankSharedCb11);
+            imuSmmuWr32(0x800ull + 4ull * sl, smrVal);
+            imuSmmuWr32(0xC00ull + 4ull * sl, s2crVal);
+        } else {
+            /* ARM SMMUv2 order: disable SMR.VALID -> write S2CR -> enable SMR.VALID. */
+            imuSmmuWr32(0x800ull + 4ull * sl, 0u);
+            imuSmmuWr32(0xC00ull + 4ull * sl, s2crVal);
+            imuSmmuWr32(0x800ull + 4ull * sl, smrVal);
+        }
     }
 
     uint32_t sgfsr = 0u, cbFsr = 0u;
@@ -2685,6 +2729,7 @@ static void imuWorkerMain(void *, wait_result_t) {
             IOSleep(sleepMs);
         }
     }
+    (void)thread_terminate(current_thread());
 }
 
 }  // namespace

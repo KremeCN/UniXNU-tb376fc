@@ -394,6 +394,7 @@ class Tb376fcSpmiKeysService : public TB376FC_KEYS_BASE_CLASS {
     thread_t pollThread_{nullptr};
     uint32_t stopping_{0U};
     uint32_t pollThreadExited_{1U};
+    uint32_t activeCallers_{0U};
     bool hwMapped_{false};
 
     bool bringupSpmiHardware();
@@ -404,6 +405,16 @@ class Tb376fcSpmiKeysService : public TB376FC_KEYS_BASE_CLASS {
     void pollLoop();
 
 public:
+    bool tryBeginExternalCall() {
+        if (__atomic_load_n(&stopping_, __ATOMIC_ACQUIRE) != 0U) {
+            return false;
+        }
+        __atomic_fetch_add(&activeCallers_, 1U, __ATOMIC_ACQ_REL);
+        return true;
+    }
+    void endExternalCall() {
+        __atomic_fetch_sub(&activeCallers_, 1U, __ATOMIC_ACQ_REL);
+    }
     bool init(OSDictionary *properties = nullptr) override;
     bool start(IOService *provider) override;
     void stop(IOService *provider) override;
@@ -441,6 +452,7 @@ bool Tb376fcSpmiKeysService::init(OSDictionary *properties) {
     pollThread_ = nullptr;
     stopping_ = 0U;
     pollThreadExited_ = 1U;
+    activeCallers_ = 0U;
     hwMapped_ = false;
     return true;
 }
@@ -820,6 +832,54 @@ void Tb376fcSpmiKeysService::pollThreadEntry(void *arg, wait_result_t waitResult
     thread_terminate(current_thread());
 }
 
+namespace {
+Tb376fcSpmiKeysService *gKeysService = nullptr;
+[[maybe_unused]] uint32_t gKeysStartOnce = 0U;
+IOLock *gKeysLifeLock = nullptr;
+uint32_t gKeysLifeLockInit = 0U;
+
+IOLock *ensureKeysLifeLock() {
+    if (__atomic_load_n(&gKeysLifeLockInit, __ATOMIC_ACQUIRE) == 2U) {
+        return gKeysLifeLock;
+    }
+    uint32_t expected = 0U;
+    if (__atomic_compare_exchange_n(&gKeysLifeLockInit, &expected, 1U, false,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        gKeysLifeLock = IOLockAlloc();
+        __atomic_store_n(&gKeysLifeLockInit, (gKeysLifeLock != nullptr) ? 2U : 0U, __ATOMIC_RELEASE);
+        return gKeysLifeLock;
+    }
+    while (__atomic_load_n(&gKeysLifeLockInit, __ATOMIC_ACQUIRE) == 1U) {
+        IOSleep(1U);
+    }
+    return gKeysLifeLock;
+}
+
+Tb376fcSpmiKeysService *acquireKeysService() {
+    IOLock *lk = ensureKeysLifeLock();
+    if (!lk) {
+        return nullptr;
+    }
+    IOLockLock(lk);
+    Tb376fcSpmiKeysService *svc = __atomic_load_n(&gKeysService, __ATOMIC_ACQUIRE);
+    if (svc && !svc->tryBeginExternalCall()) {
+        svc = nullptr;
+    }
+    IOLockUnlock(lk);
+    return svc;
+}
+
+void releaseKeysService(Tb376fcSpmiKeysService *svc) {
+    if (!svc) {
+        return;
+    }
+    IOLock *lk = ensureKeysLifeLock();
+    if (lk) IOLockLock(lk);
+    svc->endExternalCall();
+    if (lk) IOLockUnlock(lk);
+}
+}  // namespace
+
 bool Tb376fcSpmiKeysService::start(IOService *provider) {
     lock_ = IOLockAlloc();
     if (!lock_) {
@@ -844,20 +904,41 @@ bool Tb376fcSpmiKeysService::start(IOService *provider) {
 
     __atomic_store_n(&stopping_, 0U, __ATOMIC_RELEASE);
     __atomic_store_n(&pollThreadExited_, 0U, __ATOMIC_RELEASE);
+    __atomic_store_n(&activeCallers_, 0U, __ATOMIC_RELEASE);
     retain();
     if (kernel_thread_start(pollThreadEntry, this, &pollThread_) != KERN_SUCCESS) {
+        pollThread_ = nullptr;
         __atomic_store_n(&pollThreadExited_, 1U, __ATOMIC_RELEASE);
         release();
         IOLog("[tb376fc-keys] ERROR: kernel_thread_start failed\n");
         stop(provider);
         return false;
     }
+    if (IOLock *lk = ensureKeysLifeLock()) {
+        IOLockLock(lk);
+        __atomic_store_n(&gKeysService, this, __ATOMIC_RELEASE);
+        IOLockUnlock(lk);
+    } else {
+        __atomic_store_n(&gKeysService, this, __ATOMIC_RELEASE);
+    }
     IOLog("[tb376fc-keys] active Consumer Control (0x0C/0x01) HID service running\n");
     return true;
 }
 
 void Tb376fcSpmiKeysService::stop(IOService *provider) {
-    __atomic_store_n(&stopping_, 1U, __ATOMIC_RELEASE);
+    if (IOLock *lk = ensureKeysLifeLock()) {
+        IOLockLock(lk);
+        if (__atomic_load_n(&gKeysService, __ATOMIC_ACQUIRE) == this) {
+            __atomic_store_n(&gKeysService, nullptr, __ATOMIC_RELEASE);
+        }
+        __atomic_store_n(&stopping_, 1U, __ATOMIC_RELEASE);
+        IOLockUnlock(lk);
+    } else {
+        if (__atomic_load_n(&gKeysService, __ATOMIC_ACQUIRE) == this) {
+            __atomic_store_n(&gKeysService, nullptr, __ATOMIC_RELEASE);
+        }
+        __atomic_store_n(&stopping_, 1U, __ATOMIC_RELEASE);
+    }
     if (lock_) {
         IOLockLock(lock_);
         __atomic_store_n(&gKeysWakePending, 1U, __ATOMIC_RELEASE);
@@ -865,14 +946,20 @@ void Tb376fcSpmiKeysService::stop(IOService *provider) {
         IOLockUnlock(lock_);
     }
     if (pollThread_) {
-        for (uint32_t waitMs = 0U; waitMs < 200U; ++waitMs) {
-            if (__atomic_load_n(&pollThreadExited_, __ATOMIC_ACQUIRE) != 0U) {
-                break;
+        while (__atomic_load_n(&pollThreadExited_, __ATOMIC_ACQUIRE) == 0U) {
+            if (lock_) {
+                IOLockLock(lock_);
+                __atomic_store_n(&gKeysWakePending, 1U, __ATOMIC_RELEASE);
+                IOLockWakeup(lock_, &gKeysWakePending, false);
+                IOLockUnlock(lock_);
             }
             IOSleep(1U);
         }
         thread_deallocate(pollThread_);
         pollThread_ = nullptr;
+    }
+    while (__atomic_load_n(&activeCallers_, __ATOMIC_ACQUIRE) != 0U) {
+        IOSleep(1U);
     }
     cleanupHardware();
     TB376FC_KEYS_BASE_CLASS::stop(provider);
@@ -881,11 +968,6 @@ void Tb376fcSpmiKeysService::stop(IOService *provider) {
 void Tb376fcSpmiKeysService::free() {
     TB376FC_KEYS_BASE_CLASS::free();
 }
-
-namespace {
-Tb376fcSpmiKeysService *gKeysService = nullptr;
-[[maybe_unused]] uint32_t gKeysStartOnce = 0U;
-}  // namespace
 
 extern "C" void tb376fc_spmi_keys_probe(void) {
     uint32_t probeMode = 0U;
@@ -973,7 +1055,6 @@ extern "C" void tb376fc_spmi_keys_start(void) {
             // ~IOHIDDevice() panics if IOHIDDevice::start() never completed.
             break;
         }
-        __atomic_store_n(&gKeysService, svc, __ATOMIC_RELEASE);
     } while (false);
 #else
     IOLog("[tb376fc-keys] ERROR: active start requires IOHIDDevice ABI build\n");
@@ -981,11 +1062,13 @@ extern "C" void tb376fc_spmi_keys_start(void) {
 }
 
 extern "C" int tb376fc_spmi_keys_inject_mask(uint8_t mask, uint32_t holdMs) {
-    Tb376fcSpmiKeysService *svc = __atomic_load_n(&gKeysService, __ATOMIC_ACQUIRE);
+    Tb376fcSpmiKeysService *svc = acquireKeysService();
     if (!svc) {
         return TB376FC_KEYS_ERR_NOT_READY;
     }
-    return svc->injectKeyMask(mask, holdMs);
+    const int rc = svc->injectKeyMask(mask, holdMs);
+    releaseKeysService(svc);
+    return rc;
 }
 
 extern "C" int tb376fc_spmi_keys_inject_power(uint32_t holdMs) {

@@ -467,10 +467,15 @@ static inline bool tb376fcTddiShouldPollWake(
 }
 
 /* TOUCH-SLEEP-01: S2Idle interruptible sleep cadence selector.
- * - Active LPWG with cover open & tap-wake enabled: 250 ms (4 Hz, -68% vs 80 ms) because
- *   GPIO 176 intentionally keeps TLMM INTR_ENABLE=0 (no GIC IRQ, W0C RAW_STATUS latch poll).
- * - Deep Sleep ({0x50,0x11}), Smart Cover closed, tap-wake disabled, or sleep-entering:
- *   5000 ms (0.2 Hz, -96% vs 200 ms) with 0 ms instant wake via onDisplayWakeHook() -> IOLockWakeup.
+ * - Active LPWG, SLEEP_ENTERING, or ACTIVE-while-sleep-pending (in LPWG mode) with
+ *   cover open & tap-wake enabled: 250 ms (4 Hz, -68% vs 80 ms) because GPIO 176
+ *   intentionally keeps TLMM INTR_ENABLE=0 (no GIC IRQ, W0C RAW_STATUS latch poll).
+ *   Returning 250 ms during SLEEP_ENTERING / ACTIVE-transition prevents a 5000 ms
+ *   Tap-to-Wake / Pen-Tap-to-Wake stall if pollLoop() sleeps while enterTddiLpwgSleep()
+ *   is mid-50 ms settle.
+ * - Deep Sleep ({0x50,0x11}), force-deep-sleep mode, Smart Cover closed, or tap-wake
+ *   disabled: 5000 ms (0.2 Hz, -96% vs 200 ms) with 0 ms instant wake via
+ *   onDisplayWakeHook() -> IOLockWakeup.
  * - Transient WAKING state: 10 ms defensive fallback. */
 static inline uint32_t tb376fcTddiSleepPollMs(
     const Tb376fcTddiLpwgState *st,
@@ -482,8 +487,15 @@ static inline uint32_t tb376fcTddiSleepPollMs(
     if (st->state == TB376FC_TDDI_STATE_WAKING) {
         return TB376FC_TDDI_RESUME_POLL_MS;
     }
-    if (st->state == TB376FC_TDDI_STATE_LPWG && !coverClosed && tapWakeEnabled) {
-        return TB376FC_TDDI_LPWG_POLL_MS;
+    if (!coverClosed && tapWakeEnabled) {
+        if (st->state == TB376FC_TDDI_STATE_LPWG) {
+            return TB376FC_TDDI_LPWG_POLL_MS;
+        }
+        if ((st->state == TB376FC_TDDI_STATE_SLEEP_ENTERING ||
+             st->state == TB376FC_TDDI_STATE_ACTIVE) &&
+            st->mode == TB376FC_TDDI_LPWG_MODE_LPWG) {
+            return TB376FC_TDDI_LPWG_POLL_MS;
+        }
     }
     return TB376FC_TDDI_DEEP_SLEEP_POLL_MS;
 }
