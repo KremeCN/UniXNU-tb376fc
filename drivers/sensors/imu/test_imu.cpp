@@ -797,6 +797,110 @@ static void testSuite11StandbyGlinkGateAndSubLuxAls() {
     std::printf("[PASS] Suite 11: standby GLINK gate (0 recv / 15000ms + notify_wake), sub-lux ALS QSH2, ALS throttle, & lid-wake v9-L0188-L0204 + truncated-FIFO GPIO135-wins coalesce\n");
 }
 
+static void testSuite12AuditRegressionGuards() {
+    /* 1. P1-IMU-1: FastRPC handshake timeout guard (prevents S2Idle standby-pause wedge) */
+    assert(tb376fc_imu_frpc_handshake_timed_out(0u, 1000ull, 20000ull, 10000ull) == 0); /* Idle */
+    assert(tb376fc_imu_frpc_handshake_timed_out(5u, 1000ull, 20000ull, 10000ull) == 0); /* Running */
+    assert(tb376fc_imu_frpc_handshake_timed_out(6u, 1000ull, 20000ull, 10000ull) == 0); /* Failed */
+    assert(tb376fc_imu_frpc_handshake_timed_out(1u, 0ull, 20000ull, 10000ull) == 0);    /* Unarmed */
+    assert(tb376fc_imu_frpc_handshake_timed_out(1u, 1000ull, 999ull, 10000ull) == 0);   /* Clock wrap */
+    assert(tb376fc_imu_frpc_handshake_timed_out(1u, 1000ull, 10999ull, 10000ull) == 0);
+    assert(tb376fc_imu_frpc_handshake_timed_out(1u, 1000ull, 11000ull, 10000ull) == 1);
+    assert(tb376fc_imu_frpc_handshake_timed_out(4u, 1000ull, 15000ull, 10000ull) == 1);
+
+    /* 2. P2-IMU-1: VFS scratch slot open-fd protection, unlink-while-open, accurate fwrite, & undersized outLens */
+    tb376fc_imu_apps_std::Server srv;
+    srv.init();
+    const char *p0 = "/mnt/vendor/persist/sensors/registry/registry/tmp0";
+    const char *p1 = "/mnt/vendor/persist/sensors/registry/registry/tmp1";
+    const char *p2 = "/mnt/vendor/persist/sensors/registry/registry/tmp2";
+    const char *p3 = "/mnt/vendor/persist/sensors/registry/registry/tmp3";
+    const char *p4 = "/mnt/vendor/persist/sensors/registry/registry/tmp4";
+    const int32_t fd0 = srv.vfs.openFile(p0, "w");
+    const int32_t fd1 = srv.vfs.openFile(p1, "w");
+    const int32_t fd2 = srv.vfs.openFile(p2, "w");
+    const int32_t fd3 = srv.vfs.openFile(p3, "w");
+    assert(fd0 >= 1 && fd1 >= 1 && fd2 >= 1 && fd3 >= 1);
+    /* All 4 scratch slots are held by open fds -> 5th open MUST fail instead of aliasing fd0! */
+    assert(srv.vfs.openFile(p4, "w") == -1);
+    /* Write marker to fd0, unlink p0 while open -> hidden from statPath, but fd0 keeps its data until closeFd! */
+    std::vector<uint8_t> outBuf(4096u);
+    uint32_t outLen = 0u;
+    auto doWrite = [&](uint32_t fd, const std::vector<uint8_t> &data, uint32_t *outWritten, uint32_t *outErr) -> int32_t {
+        std::vector<uint8_t> hdr(8u);
+        tb376fc_imu_frpc::wr32(hdr.data() + 0u, fd);
+        tb376fc_imu_frpc::wr32(hdr.data() + 4u, static_cast<uint32_t>(data.size()));
+        auto ib = packInBufsForTest({hdr, data}, {8u});
+        const int32_t rc = srv.dispatch(0x101u, (5u << 24) | (2u << 16) | (1u << 8),
+                                        ib.data(), static_cast<uint32_t>(ib.size()),
+                                        outBuf.data(), static_cast<uint32_t>(outBuf.size()), &outLen);
+        auto ob = unpackOutBufsForTest(outBuf.data(), outLen, 1u);
+        if (ob.size() == 1u && ob[0].size() >= 8u) {
+            if (outWritten) *outWritten = tb376fc_imu_frpc::rd32(ob[0].data() + 0u);
+            if (outErr) *outErr = tb376fc_imu_frpc::rd32(ob[0].data() + 4u);
+        }
+        return rc;
+    };
+    uint32_t wr = 0u, err = 0u;
+    assert(doWrite(static_cast<uint32_t>(fd0), {'A', 'B', 'C', 'D'}, &wr, &err) == 0);
+    assert(wr == 4u && err == 0u);
+    assert(srv.vfs.removePath(p0));
+    assert(!srv.vfs.statPath(p0, nullptr, nullptr, nullptr));
+    /* Even after unlink while open, slot 0 is still pinned by fd0 -> 5th open still rejected! */
+    assert(srv.vfs.openFile(p4, "w") == -1);
+    /* Close fd0 via fclose (m=3) -> reclaims unlinked scratch slot 0 so p4 now opens cleanly! */
+    std::vector<uint8_t> fd0In(4u);
+    tb376fc_imu_frpc::wr32(fd0In.data(), static_cast<uint32_t>(fd0));
+    auto ibClose = packInBufsForTest({fd0In}, {});
+    assert(srv.dispatch(0x101u, (3u << 24) | (1u << 16),
+                        ibClose.data(), static_cast<uint32_t>(ibClose.size()),
+                        outBuf.data(), static_cast<uint32_t>(outBuf.size()), &outLen) == 0);
+    const int32_t fd4 = srv.vfs.openFile(p4, "w");
+    assert(fd4 >= 1);
+
+    /* fwrite truncation at 16 KiB MUST report actual bytes written (not requested length) */
+    std::vector<uint8_t> big(tb376fc_imu_vfs::kScratchFileCap + 100u, 0x5Au);
+    assert(doWrite(static_cast<uint32_t>(fd4), big, &wr, &err) == 0);
+    assert(wr == tb376fc_imu_vfs::kScratchFileCap && err == 1u);
+
+    /* fwrite to a read-only fd MUST fail with kAeeEbadf and report 0 bytes written */
+    const std::vector<uint8_t> synthImg = buildSyntheticQshRegistryImage();
+    assert(srv.vfs.bindRegistryImage(synthImg.data(), synthImg.size()));
+    const int32_t roFd = srv.vfs.openFile(
+        "/mnt/vendor/persist/sensors/registry/registry/bonito_lsm6dsv_0_factory.json.lsm6dsv_0_platform.config", "r");
+    assert(roFd >= 1);
+    assert(doWrite(static_cast<uint32_t>(roFd), {'X', 'Y'}, &wr, &err) == tb376fc_imu_apps_std::kAeeEbadf);
+    assert(wr == 0u && err == 1u);
+
+    /* undersized outLens for flen (m=10, needs 8B) and ftell (m=8, needs 4B) MUST return kAeeEbadparm */
+    std::vector<uint8_t> roFdIn(4u);
+    tb376fc_imu_frpc::wr32(roFdIn.data(), static_cast<uint32_t>(roFd));
+    auto ibFlenBad = packInBufsForTest({roFdIn}, {4u});
+    assert(srv.dispatch(0x101u, (10u << 24) | (1u << 16) | (1u << 8),
+                        ibFlenBad.data(), static_cast<uint32_t>(ibFlenBad.size()),
+                        outBuf.data(), static_cast<uint32_t>(outBuf.size()), &outLen) == tb376fc_imu_apps_std::kAeeEbadparm);
+    auto ibFtellBad = packInBufsForTest({roFdIn}, {2u});
+    assert(srv.dispatch(0x101u, (8u << 24) | (1u << 16) | (1u << 8),
+                        ibFtellBad.data(), static_cast<uint32_t>(ibFtellBad.size()),
+                        outBuf.data(), static_cast<uint32_t>(outBuf.size()), &outLen) == tb376fc_imu_apps_std::kAeeEbadparm);
+
+    /* 3. P2-IMU-3: Defensive NULL / uint32 wrap / size_t overflow checks */
+    tb376fc_imu_frpc::UnpackedCall uc{};
+    assert(!tb376fc_imu_frpc::unpackListenerInBufs((1u << 16), nullptr, 16u, &uc));
+    const uint32_t oneLen = 4u;
+    uint32_t totLen = 0u;
+    assert(!tb376fc_imu_frpc::packListenerOutBufs(1u, nullptr, &oneLen, outBuf.data(), 64u, &totLen));
+    const uint8_t *nullElem[1] = {nullptr};
+    assert(!tb376fc_imu_frpc::packListenerOutBufs(1u, nullElem, &oneLen, outBuf.data(), 64u, &totLen));
+    std::vector<uint8_t> ptPool(0x3000u, 0u);
+    assert(!tb376fc_imu_frpc::buildSmmuCb13PageTables(
+        ptPool.data(), 0x80000000ull, 0x3000u, 0xFFFFF000u, 0x80010000ull, 0x2000u));
+    uint8_t qbuf[64];
+    assert(tb376fc_imu_qrtr_pack(1u, 1u, 2u, 3u, 4u, 4u, qbuf, SIZE_MAX - 10u, qbuf, sizeof(qbuf)) == 0u);
+
+    std::printf("[PASS] Suite 12: FastRPC handshake timeout, VFS open-fd/unlink/fwrite/outLens & FastRPC/QRTR overflow guards\n");
+}
+
 int main() {
     testSuite1BootAndPa();
     testSuite2IntegerIeee754();
@@ -809,6 +913,7 @@ int main() {
     testSuite9AppsStdRegistryVfs();
     testSuite10AlsAndHallQsh();
     testSuite11StandbyGlinkGateAndSubLuxAls();
-    std::printf("PASS [test_imu] 11/11 suites passed!\n");
+    testSuite12AuditRegressionGuards();
+    std::printf("PASS [test_imu] 12/12 suites passed!\n");
     return 0;
 }

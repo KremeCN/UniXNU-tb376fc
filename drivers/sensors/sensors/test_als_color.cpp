@@ -72,6 +72,22 @@ int main() {
     assert(std::fabs(Y - 400.0) < 1e-9);
     assert(std::fabs(X / S - 0.3135) < 0.001 && std::fabs(Y / S - 0.3237) < 0.001);
 
+    // 6. P2-SNS-4: Bit-63 u64 inputs must never trigger negative-shift UB and keep <1e-12 accuracy
+    const struct { uint64_t n, d; } bit63Cases[] = {
+        { UINT64_MAX, 1ULL },
+        { 1ULL, UINT64_MAX },
+        { UINT64_C(1) << 63, UINT64_C(1) << 63 },
+        { UINT64_C(0xC000000000000000), UINT64_C(0x8000000000000000) },
+        { UINT64_C(0x8000000000000001), UINT64_C(0x8000000000000000) },
+        { UINT64_MAX, UINT64_C(1000) }
+    };
+    for (const auto &c : bit63Cases) {
+        const double got = bitsToDouble(tb376fc_als_u64_div_to_f64_bits(c.n, c.d));
+        const double want = static_cast<double>(c.n) / static_cast<double>(c.d);
+        const double rel = std::fabs(got - want) / (want > 0.0 ? want : 1.0);
+        assert(std::isfinite(got) && rel < 1e-12);
+    }
+
     std::printf("PASS [test_als_color] all assertions passed!\n");
     return 0;
 }

@@ -91,6 +91,7 @@ static inline void normalizePath(const char *in, char *out, size_t outCap) {
 
 struct ScratchFile {
     bool     used;
+    bool     unlinked;
     char     path[kMaxPathLen];
     uint32_t size;
     uint8_t  data[kScratchFileCap];
@@ -220,9 +221,35 @@ struct VirtualFs {
 
     int32_t findScratch(const char *normPath) const {
         for (uint32_t i = 0u; i < kMaxScratch; ++i) {
-            if (scratch[i].used && strEq(scratch[i].path, normPath)) return static_cast<int32_t>(i);
+            if (scratch[i].used && !scratch[i].unlinked && strEq(scratch[i].path, normPath)) {
+                return static_cast<int32_t>(i);
+            }
         }
         return -1;
+    }
+
+    bool scratchInUseByOpenFd(int32_t si) const {
+        for (uint32_t i = 0u; i < kMaxFds; ++i) {
+            if (fds[i].used && fds[i].isScratch && fds[i].targetIdx == si) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool closeFd(uint32_t fd) {
+        if (fd == 0u || fd > kMaxFds || !fds[fd - 1u].used) return false;
+        const bool wasScratch = fds[fd - 1u].isScratch;
+        const int32_t si = fds[fd - 1u].targetIdx;
+        fds[fd - 1u].used = false;
+        if (wasScratch && si >= 0 && si < static_cast<int32_t>(kMaxScratch) &&
+            scratch[si].unlinked && !scratchInUseByOpenFd(si)) {
+            scratch[si].used = false;
+            scratch[si].unlinked = false;
+            scratch[si].size = 0u;
+            scratch[si].path[0] = '\0';
+        }
+        return true;
     }
 
     static bool isKnownDir(const char *p) {
@@ -293,8 +320,18 @@ struct VirtualFs {
                 for (uint32_t i = 0u; i < kMaxScratch; ++i) {
                     if (!scratch[i].used) { si = static_cast<int32_t>(i); break; }
                 }
-                if (si < 0) si = 0; /* Recycle oldest scratch slot if exhausted */
+                if (si < 0) {
+                    /* Recycle a scratch slot ONLY if no open fd currently references it. */
+                    for (uint32_t i = 0u; i < kMaxScratch; ++i) {
+                        if (!scratchInUseByOpenFd(static_cast<int32_t>(i))) {
+                            si = static_cast<int32_t>(i);
+                            break;
+                        }
+                    }
+                    if (si < 0) return -1;
+                }
                 scratch[si].used = true;
+                scratch[si].unlinked = false;
                 tb376fc_imu_frpc::zeroMem(scratch[si].path, sizeof(scratch[si].path));
                 const size_t pl = strLen(p);
                 tb376fc_imu_frpc::copyMem(scratch[si].path, p, (pl < kMaxPathLen) ? pl : (kMaxPathLen - 1u));
@@ -330,7 +367,17 @@ struct VirtualFs {
         char p[kMaxPathLen];
         normalizePath(rawPath, p, sizeof(p));
         const int32_t si = findScratch(p);
-        if (si >= 0) { scratch[si].used = false; scratch[si].size = 0u; return true; }
+        if (si >= 0) {
+            if (scratchInUseByOpenFd(si)) {
+                scratch[si].unlinked = true;
+                scratch[si].path[0] = '\0';
+            } else {
+                scratch[si].used = false;
+                scratch[si].unlinked = false;
+                scratch[si].size = 0u;
+            }
+            return true;
+        }
         return true;
     }
 
@@ -341,7 +388,16 @@ struct VirtualFs {
         const int32_t oi = findScratch(o);
         if (oi >= 0) {
             const int32_t ni = findScratch(n);
-            if (ni >= 0 && ni != oi) scratch[ni].used = false;
+            if (ni >= 0 && ni != oi) {
+                if (scratchInUseByOpenFd(ni)) {
+                    scratch[ni].unlinked = true;
+                    scratch[ni].path[0] = '\0';
+                } else {
+                    scratch[ni].used = false;
+                    scratch[ni].unlinked = false;
+                    scratch[ni].size = 0u;
+                }
+            }
             tb376fc_imu_frpc::zeroMem(scratch[oi].path, sizeof(scratch[oi].path));
             const size_t nl = strLen(n);
             tb376fc_imu_frpc::copyMem(scratch[oi].path, n, (nl < kMaxPathLen) ? nl : (kMaxPathLen - 1u));
@@ -385,7 +441,7 @@ struct VirtualFs {
         }
         while (d.scratchCursor < kMaxScratch) {
             const uint32_t si = d.scratchCursor++;
-            if (!scratch[si].used) continue;
+            if (!scratch[si].used || scratch[si].unlinked) continue;
             const char *fp = scratch[si].path;
             if (findRo(fp) >= 0) continue;
             if (strStartsWith(fp, d.dirPath) && fp[dlen] == '/') {

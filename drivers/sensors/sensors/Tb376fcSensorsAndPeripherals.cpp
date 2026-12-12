@@ -1428,20 +1428,44 @@ int tb376fc_hid2_qsh_feed_frame(Tb376fcHid2QshState *st,
         return TB376FC_HID2_ERR_BAD_CHECKSUM;
     }
 
+    /* Validate ALL payload fields (IMU + ALS sentinels) before mutating state so
+     * rejected MSG_COMBINED frames never leave partial accel/gyro updates behind. */
     size_t off = 16U;
-    if (msgType == TB376FC_HID2_QSH_MSG_IMU || msgType == TB376FC_HID2_QSH_MSG_COMBINED) {
-        int32_t vals[6];
+    int32_t imuVals[6] = {0, 0, 0, 0, 0, 0};
+    const bool hasImuBlock =
+        (msgType == TB376FC_HID2_QSH_MSG_IMU || msgType == TB376FC_HID2_QSH_MSG_COMBINED);
+    const bool hasAlsBlock =
+        (msgType == TB376FC_HID2_QSH_MSG_ALS || msgType == TB376FC_HID2_QSH_MSG_COMBINED);
+    if (hasImuBlock) {
         for (unsigned i = 0U; i < 6U; ++i) {
-            vals[i] = readLeI32(&pkt[off + i * 4U]);
-            if (isSentinelI32(vals[i])) {
+            imuVals[i] = readLeI32(&pkt[off + i * 4U]);
+            if (isSentinelI32(imuVals[i])) {
                 st->rejectedPackets++;
                 return TB376FC_HID2_ERR_OUT_OF_RANGE;
             }
         }
+        off += 24U;
+    }
+    uint32_t rawMlux = 0U;
+    uint16_t rawCct  = 0U;
+    uint16_t rawCx   = 0U;
+    uint16_t rawCy   = 0U;
+    if (hasAlsBlock) {
+        rawMlux = readLeU32(&pkt[off]);
+        if (rawMlux == 0xFFFFFFFFU) {
+            st->rejectedPackets++;
+            return TB376FC_HID2_ERR_OUT_OF_RANGE;
+        }
+        rawCct = readLeU16(&pkt[off + 4U]);
+        rawCx  = readLeU16(&pkt[off + 6U]);
+        rawCy  = readLeU16(&pkt[off + 8U]);
+    }
+
+    if (hasImuBlock) {
         if ((flags & TB376FC_HID2_QSH_FLAG_ACCEL) != 0U) {
-            const int64_t cx = clampI64(vals[0], -TB376FC_HID2_QSH_ACCEL_MAX_UG, TB376FC_HID2_QSH_ACCEL_MAX_UG);
-            const int64_t cy = clampI64(vals[1], -TB376FC_HID2_QSH_ACCEL_MAX_UG, TB376FC_HID2_QSH_ACCEL_MAX_UG);
-            const int64_t cz = clampI64(vals[2], -TB376FC_HID2_QSH_ACCEL_MAX_UG, TB376FC_HID2_QSH_ACCEL_MAX_UG);
+            const int64_t cx = clampI64(imuVals[0], -TB376FC_HID2_QSH_ACCEL_MAX_UG, TB376FC_HID2_QSH_ACCEL_MAX_UG);
+            const int64_t cy = clampI64(imuVals[1], -TB376FC_HID2_QSH_ACCEL_MAX_UG, TB376FC_HID2_QSH_ACCEL_MAX_UG);
+            const int64_t cz = clampI64(imuVals[2], -TB376FC_HID2_QSH_ACCEL_MAX_UG, TB376FC_HID2_QSH_ACCEL_MAX_UG);
             st->accelMgX = static_cast<int16_t>((cx >= 0) ? ((cx + 500LL) / 1000LL) : ((cx - 500LL) / 1000LL));
             st->accelMgY = static_cast<int16_t>((cy >= 0) ? ((cy + 500LL) / 1000LL) : ((cy - 500LL) / 1000LL));
             st->accelMgZ = static_cast<int16_t>((cz >= 0) ? ((cz + 500LL) / 1000LL) : ((cz - 500LL) / 1000LL));
@@ -1450,34 +1474,23 @@ int tb376fc_hid2_qsh_feed_frame(Tb376fcHid2QshState *st,
             st->hasAccel = 1U;
         }
         if ((flags & TB376FC_HID2_QSH_FLAG_GYRO) != 0U) {
-            st->gyroMdpsX = static_cast<int32_t>(clampI64(vals[3], -TB376FC_HID2_QSH_GYRO_MAX_MDPS, TB376FC_HID2_QSH_GYRO_MAX_MDPS));
-            st->gyroMdpsY = static_cast<int32_t>(clampI64(vals[4], -TB376FC_HID2_QSH_GYRO_MAX_MDPS, TB376FC_HID2_QSH_GYRO_MAX_MDPS));
-            st->gyroMdpsZ = static_cast<int32_t>(clampI64(vals[5], -TB376FC_HID2_QSH_GYRO_MAX_MDPS, TB376FC_HID2_QSH_GYRO_MAX_MDPS));
+            st->gyroMdpsX = static_cast<int32_t>(clampI64(imuVals[3], -TB376FC_HID2_QSH_GYRO_MAX_MDPS, TB376FC_HID2_QSH_GYRO_MAX_MDPS));
+            st->gyroMdpsY = static_cast<int32_t>(clampI64(imuVals[4], -TB376FC_HID2_QSH_GYRO_MAX_MDPS, TB376FC_HID2_QSH_GYRO_MAX_MDPS));
+            st->gyroMdpsZ = static_cast<int32_t>(clampI64(imuVals[5], -TB376FC_HID2_QSH_GYRO_MAX_MDPS, TB376FC_HID2_QSH_GYRO_MAX_MDPS));
             st->hasGyro = 1U;
         }
-        off += 24U;
     }
 
-    if (msgType == TB376FC_HID2_QSH_MSG_ALS || msgType == TB376FC_HID2_QSH_MSG_COMBINED) {
-        const uint32_t rawMlux = readLeU32(&pkt[off]);
-        if (rawMlux == 0xFFFFFFFFU) {
-            st->rejectedPackets++;
-            return TB376FC_HID2_ERR_OUT_OF_RANGE;
-        }
-        if ((flags & TB376FC_HID2_QSH_FLAG_ALS) != 0U) {
-            const uint64_t clampedMlux = (rawMlux <= TB376FC_HID2_QSH_ALS_MAX_MLUX)
-                                             ? static_cast<uint64_t>(rawMlux)
-                                             : static_cast<uint64_t>(TB376FC_HID2_QSH_ALS_MAX_MLUX);
-            st->illuminanceMlux = static_cast<uint32_t>(clampedMlux);
-            st->illuminanceLux = static_cast<uint32_t>((clampedMlux + 500ULL) / 1000ULL);
-            const uint16_t rawCct = readLeU16(&pkt[off + 4U]);
-            const uint16_t rawCx  = readLeU16(&pkt[off + 6U]);
-            const uint16_t rawCy  = readLeU16(&pkt[off + 8U]);
-            st->colorTempK        = (rawCct <= 30000U) ? rawCct : 30000U;
-            st->chromaticityX1e4  = (rawCx <= 10000U) ? rawCx : 10000U;
-            st->chromaticityY1e4  = (rawCy <= 10000U) ? rawCy : 10000U;
-            st->hasAls = 1U;
-        }
+    if (hasAlsBlock && (flags & TB376FC_HID2_QSH_FLAG_ALS) != 0U) {
+        const uint64_t clampedMlux = (rawMlux <= TB376FC_HID2_QSH_ALS_MAX_MLUX)
+                                         ? static_cast<uint64_t>(rawMlux)
+                                         : static_cast<uint64_t>(TB376FC_HID2_QSH_ALS_MAX_MLUX);
+        st->illuminanceMlux = static_cast<uint32_t>(clampedMlux);
+        st->illuminanceLux = static_cast<uint32_t>((clampedMlux + 500ULL) / 1000ULL);
+        st->colorTempK        = (rawCct <= 30000U) ? rawCct : 30000U;
+        st->chromaticityX1e4  = (rawCx <= 10000U) ? rawCx : 10000U;
+        st->chromaticityY1e4  = (rawCy <= 10000U) ? rawCy : 10000U;
+        st->hasAls = 1U;
     }
 
     st->discoveredMask |= flags;
@@ -2318,8 +2331,8 @@ public:
     IOReturn  newReportDescriptor(IOMemoryDescriptor **descriptor) const;
 #endif
 
-    uint32_t setReportCount() const { return setReportCount_; }
-    uint32_t currentReportIntervalUs() const { return reportIntervalUs_; }
+    uint32_t setReportCount() const { return __atomic_load_n(&setReportCount_, __ATOMIC_ACQUIRE); }
+    uint32_t currentReportIntervalUs() const { return __atomic_load_n(&reportIntervalUs_, __ATOMIC_ACQUIRE); }
 
     IOReturn emitInputReportGated(const uint8_t *bytes, size_t len);
     void     publishQshTelemetryGated(uint64_t seq, bool hasAls, uint32_t lux,
@@ -2548,10 +2561,12 @@ IOReturn Tb376fcHid2Device::getReport(IOMemoryDescriptor *report,
             report->writeBytes(0, buf, 13U);
         } else if (len == 12U) {
             report->writeBytes(0, buf + 1, 12U);
+        } else {
+            return kIOReturnBadArgument;
         }
         return kIOReturnSuccess;
     }
-    return kIOReturnSuccess;
+    return kIOReturnUnsupported;
 }
 
 IOReturn Tb376fcHid2Device::setReport(IOMemoryDescriptor *report,
@@ -2575,26 +2590,27 @@ IOReturn Tb376fcHid2Device::setReport(IOMemoryDescriptor *report,
     if (reportType == kIOHIDReportTypeFeature &&
         reportId == TB376FC_HID2_SENSOR_PROP_FEATURE_ID) {
         const size_t off = (copyLen >= 13U && buf[0] == TB376FC_HID2_SENSOR_PROP_FEATURE_ID) ? 1U : 0U;
-        if (copyLen >= off + 12U) {
-            ri = static_cast<uint32_t>(buf[off + 0U]) |
-                 (static_cast<uint32_t>(buf[off + 1U]) << 8U) |
-                 (static_cast<uint32_t>(buf[off + 2U]) << 16U) |
-                 (static_cast<uint32_t>(buf[off + 3U]) << 24U);
-            rl = static_cast<uint32_t>(buf[off + 4U]) |
-                 (static_cast<uint32_t>(buf[off + 5U]) << 8U) |
-                 (static_cast<uint32_t>(buf[off + 6U]) << 16U) |
-                 (static_cast<uint32_t>(buf[off + 7U]) << 24U);
-            fifo = static_cast<uint32_t>(buf[off + 8U]) |
-                   (static_cast<uint32_t>(buf[off + 9U]) << 8U) |
-                   (static_cast<uint32_t>(buf[off + 10U]) << 16U) |
-                   (static_cast<uint32_t>(buf[off + 11U]) << 24U);
+        if (copyLen < off + 12U) {
+            return kIOReturnBadArgument;
         }
+        ri = static_cast<uint32_t>(buf[off + 0U]) |
+             (static_cast<uint32_t>(buf[off + 1U]) << 8U) |
+             (static_cast<uint32_t>(buf[off + 2U]) << 16U) |
+             (static_cast<uint32_t>(buf[off + 3U]) << 24U);
+        rl = static_cast<uint32_t>(buf[off + 4U]) |
+             (static_cast<uint32_t>(buf[off + 5U]) << 8U) |
+             (static_cast<uint32_t>(buf[off + 6U]) << 16U) |
+             (static_cast<uint32_t>(buf[off + 7U]) << 24U);
+        fifo = static_cast<uint32_t>(buf[off + 8U]) |
+               (static_cast<uint32_t>(buf[off + 9U]) << 8U) |
+               (static_cast<uint32_t>(buf[off + 10U]) << 16U) |
+               (static_cast<uint32_t>(buf[off + 11U]) << 24U);
         if (ioLock_) {
             IOLockLock(ioLock_);
-            reportIntervalUs_ = ri;
+            __atomic_store_n(&reportIntervalUs_, ri, __ATOMIC_RELEASE);
             reportLatencyUs_ = rl;
             maxFifoEvents_ = fifo;
-            cnt = ++setReportCount_;
+            cnt = __atomic_add_fetch(&setReportCount_, 1U, __ATOMIC_RELEASE);
             IOLockUnlock(ioLock_);
         }
         setProperty("ReportInterval", static_cast<uint64_t>(ri), 32U);
@@ -2605,7 +2621,7 @@ IOReturn Tb376fcHid2Device::setReport(IOMemoryDescriptor *report,
         }
     } else if (ioLock_) {
         IOLockLock(ioLock_);
-        cnt = ++setReportCount_;
+        cnt = __atomic_add_fetch(&setReportCount_, 1U, __ATOMIC_RELEASE);
         IOLockUnlock(ioLock_);
     }
     if (role_ == kHid2RoleDeviceOrient && cnt <= 12U) {
@@ -2780,6 +2796,8 @@ struct Hid2RuntimeContext {
     uint32_t                accelTickDiv{0U};
     uint64_t                lastQshImuFeedMs{0ULL};
     uint64_t                lastAlsPollCheckMs{0ULL};
+    uint32_t                alsPrevUc{0U};
+    uint8_t                 alsLateXrayDone{0U};
     uint8_t                 inStandbySleep{0U};
     thread_t                pollThread{nullptr};
     volatile uint32_t       stopping{0U};
@@ -3343,6 +3361,10 @@ void triggerSmartCoverPowerAction(Hid2RuntimeContext *rt, bool closed, uint64_t 
         } else {
             tb376fc_hid2_close_lock_disarm(&rt->closeLock);
         }
+        if (closeFbArmed != 0U) {
+            __atomic_store_n(&rt->wakePending, 1U, __ATOMIC_RELEASE);
+            IOLockWakeup(rt->stateLock, const_cast<uint32_t *>(&rt->stopping), false);
+        }
         IOLockUnlock(rt->stateLock);
         IOLog("[tb376fc-hall] close-lock arm panel=%u slp=%u fb=%u\n",
               static_cast<unsigned>(panelOn),
@@ -3373,6 +3395,12 @@ void triggerSmartCoverPowerAction(Hid2RuntimeContext *rt, bool closed, uint64_t 
     }
     fbArmed = rt->openWake.fallbackArmed;
     rtyRem = rt->openWake.retryRemaining;
+    if (fbArmed != 0U || rtyRem != 0U) {
+        /* Wake hid2PollThreadMain AFTER arming openWake so it switches from 15s standby
+         * sleep to 100ms fast-poll without racing an earlier wakeup before openWake was set. */
+        __atomic_store_n(&rt->wakePending, 1U, __ATOMIC_RELEASE);
+        IOLockWakeup(rt->stateLock, const_cast<uint32_t *>(&rt->stopping), false);
+    }
     IOLockUnlock(rt->stateLock);
     IOLog("[tb376fc-hall] open-wake arm panel=%u slp=%u fb=%u rty=%u\n",
           static_cast<unsigned>(panelOn),
@@ -3929,8 +3957,6 @@ void hid2PollThreadMain(void *arg, wait_result_t) {
             // ALS bridge maintenance: time-based (>= 320 ms cadence, independent of awake poll period)
             // so CoreBrightness client-attach & 2s awake refreshes work identically at 20/50/100 ms cadence.
             {
-                static uint32_t sAlsPrevUc = 0U;
-                static bool     sAlsLateXrayDone = false;
                 const bool dueAlsCheck = (rt->lastAlsPollCheckMs == 0ULL) ||
                                          (nowMs >= rt->lastAlsPollCheckMs + 320ULL);
                 if (dueAlsCheck) {
@@ -3954,7 +3980,7 @@ void hid2PollThreadMain(void *arg, wait_result_t) {
                         const uint32_t curCh0  = __atomic_load_n(&gAlsLastCh0, __ATOMIC_ACQUIRE);
                         const uint32_t curCx   = __atomic_load_n(&gAlsLastCx, __ATOMIC_ACQUIRE);
                         const uint32_t curCy   = __atomic_load_n(&gAlsLastCy, __ATOMIC_ACQUIRE);
-                        if (curUc > 0U && sAlsPrevUc == 0U) {
+                        if (curUc > 0U && rt->alsPrevUc == 0U) {
                             IOLog("[tb376fc-als-hid] client-attached uc=%u lux=%u cct=%u\n",
                                   static_cast<unsigned>(curUc),
                                   static_cast<unsigned>(curLux),
@@ -3970,10 +3996,10 @@ void hid2PollThreadMain(void *arg, wait_result_t) {
                                 dispatchAlsHidEvent(curLux, curMlux, curCh0, curCx, curCy, false);
                             }
                         }
-                        sAlsPrevUc = curUc;
+                        rt->alsPrevUc = curUc;
                     }
-                    if (!sAlsLateXrayDone && nowMs >= rt->startMs + 18000ULL) {
-                        sAlsLateXrayDone = true;
+                    if (rt->alsLateXrayDone == 0U && nowMs >= rt->startMs + 18000ULL) {
+                        rt->alsLateXrayDone = 1U;
                         Tb376fcHid2Device *aRef = nullptr;
                         IOLockLock(rt->stateLock);
                         if (rt->alsDev) { aRef = rt->alsDev; aRef->retain(); }
@@ -4392,9 +4418,20 @@ int tb376fc_hid2_start(void) {
     rt->orientAccelDev->publishQshTelemetryGated(++rt->pubSeq, false, 0U, 0U, true, static_cast<uint8_t>(initAppleUsage));
     rt->deviceOrientDev->publishQshTelemetryGated(++rt->pubSeq, false, 0U, 0U, true, static_cast<uint8_t>(initAppleUsage));
 
+    const uint8_t initFolioArmed = rt->hallRail.folioArmed;
+    __atomic_store_n(&tb376fc_hid2_hall_mask, initSafeMask, __ATOMIC_RELEASE);
+    __atomic_store_n(&tb376fc_hid2_pogo_docked, rt->pogoState.physicallyDocked, __ATOMIC_RELEASE);
+    __atomic_store_n(&tb376fc_hid2_qsh_live_present, 0U, __ATOMIC_RELEASE);
+    __atomic_store_n(&tb376fc_hid2_qsh_last_orient, initAppleUsage, __ATOMIC_RELEASE);
+    __atomic_store_n(&tb376fc_hid2_orient_pulses, 1U, __ATOMIC_RELEASE);
+    __atomic_store_n(&tb376fc_hid2_last_probe_rc, TB376FC_HID2_OK, __ATOMIC_RELEASE);
+
     rt->pollThreadExited = 0U;
     if (kernel_thread_start(hid2PollThreadMain, rt, &rt->pollThread) != KERN_SUCCESS) {
         rt->pollThreadExited = 1U;
+#ifdef TB376FC_WITH_ORIGINAL_HID_ABI
+        teardownAlsEventDriverBridge();
+#endif
         stopAndDestroyDevice(root, &rt->alsDev);
         stopAndDestroyDevice(root, &rt->orientGyroDev);
         stopAndDestroyDevice(root, &rt->deviceOrientDev);
@@ -4412,18 +4449,11 @@ int tb376fc_hid2_start(void) {
         return TB376FC_HID2_ERR_IO;
     }
 
-    __atomic_store_n(&tb376fc_hid2_hall_mask, initSafeMask, __ATOMIC_RELEASE);
-    __atomic_store_n(&tb376fc_hid2_pogo_docked, rt->pogoState.physicallyDocked, __ATOMIC_RELEASE);
-    __atomic_store_n(&tb376fc_hid2_qsh_live_present, 0U, __ATOMIC_RELEASE);
-    __atomic_store_n(&tb376fc_hid2_qsh_last_orient, initAppleUsage, __ATOMIC_RELEASE);
-    __atomic_store_n(&tb376fc_hid2_orient_pulses, 1U, __ATOMIC_RELEASE);
-    __atomic_store_n(&tb376fc_hid2_last_probe_rc, TB376FC_HID2_OK, __ATOMIC_RELEASE);
-
     IOLog("[tb376fc-hid2] started hall_dev=%d als_dev=%d gpio135=%u armed=%u orient=0x%02x rot=%u\n",
           rt->hallDev ? 1 : 0,
           rt->alsDev ? 1 : 0,
           static_cast<unsigned>(initSample.folioRawLevel),
-          static_cast<unsigned>(rt->hallRail.folioArmed),
+          static_cast<unsigned>(initFolioArmed),
           static_cast<unsigned>(initAppleUsage),
           rt->defaultDispRot);
 
@@ -4956,6 +4986,7 @@ int tb376fc_hid2_feed_hall_state(int closed, uint32_t source) {
             hallRef = rt->hallDev;
             hallRef->retain();
         }
+        __atomic_store_n(&rt->wakePending, 1U, __ATOMIC_RELEASE);
         IOLockWakeup(rt->stateLock, const_cast<uint32_t *>(&rt->stopping), false);
     }
     rt->standbyHall.pending = 0U;

@@ -244,6 +244,24 @@ static inline uint32_t tb376fc_imu_worker_poll_plan(
     return (accel_subscribed != 0U) ? UINT32_C(20) : UINT32_C(50);
 }
 
+/* FastRPC control handshake timeout guard: prevents a wedged kFrpcWait* state
+ * from blocking S2Idle standby-pause forever (state 1..4 = WaitAttach..WaitRegDl). */
+#define TB376FC_IMU_FRPC_HANDSHAKE_TIMEOUT_MS UINT64_C(10000)
+
+static inline int tb376fc_imu_frpc_handshake_timed_out(
+    uint32_t frpc_state,
+    uint64_t start_ms,
+    uint64_t now_ms,
+    uint64_t timeout_ms) {
+    if (frpc_state < 1U || frpc_state > 4U) {
+        return 0;
+    }
+    if (start_ms == 0ULL || timeout_ms == 0ULL || now_ms < start_ms) {
+        return 0;
+    }
+    return ((now_ms - start_ms) >= timeout_ms) ? 1 : 0;
+}
+
 /* ========================================================================= */
 /* 4. Data Structures                                                        */
 /* ========================================================================= */

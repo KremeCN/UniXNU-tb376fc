@@ -1470,6 +1470,54 @@ void testPogoHotUnplugAdoptGuard() {
     CHECK(tb376fc_hid2_pogo_should_adopt_device(st.physicallyDocked, st.handshakeComplete, 0U) == 0);
 }
 
+void testCombinedQshAtomicReject() {
+    // P2-SNS-3: MSG_COMBINED with valid IMU payload + sentinel ALS (0xFFFFFFFF) must fail
+    // atomically without partially mutating prior accel/gyro/orientation fields.
+    Tb376fcHid2QshState st{};
+    tb376fc_hid2_qsh_init(&st);
+
+    // Seed initial valid IMU state (LandscapeLeft, gyro 100/200/300)
+    uint8_t initImu[24]{};
+    const int32_t initVals[6] = {-1000000, 0, 0, 100, 200, 300};
+    for (unsigned i = 0U; i < 6U; ++i) {
+        const uint32_t u = static_cast<uint32_t>(initVals[i]);
+        initImu[i * 4U + 0U] = static_cast<uint8_t>(u & 0xFFU);
+        initImu[i * 4U + 1U] = static_cast<uint8_t>((u >> 8U) & 0xFFU);
+        initImu[i * 4U + 2U] = static_cast<uint8_t>((u >> 16U) & 0xFFU);
+        initImu[i * 4U + 3U] = static_cast<uint8_t>((u >> 24U) & 0xFFU);
+    }
+    uint8_t pkt[64]{};
+    size_t pktLen = 0U;
+    CHECK(tb376fc_hid2_qsh_encode_packet(
+              TB376FC_HID2_QSH_MSG_IMU,
+              TB376FC_HID2_QSH_FLAG_ACCEL | TB376FC_HID2_QSH_FLAG_GYRO,
+              1U, initImu, sizeof(initImu), pkt, sizeof(pkt), &pktLen) == TB376FC_HID2_OK);
+    CHECK(tb376fc_hid2_qsh_feed_frame(&st, pkt, pktLen) == TB376FC_HID2_OK);
+    CHECK(st.accelMgX == -1000 && st.accelMgY == 0 && st.orientation == TB376FC_HID2_ORIENT_LANDSCAPE_LEFT);
+    CHECK(st.gyroMdpsX == 100 && st.gyroMdpsY == 200 && st.gyroMdpsZ == 300 && st.hasAls == 0U);
+
+    // Build MSG_COMBINED with different Portrait accel + gyro 999, BUT sentinel ALS 0xFFFFFFFF
+    uint8_t badComb[36]{};
+    const int32_t badVals[6] = {0, -1000000, 0, 999, 888, 777};
+    for (unsigned i = 0U; i < 6U; ++i) {
+        const uint32_t u = static_cast<uint32_t>(badVals[i]);
+        badComb[i * 4U + 0U] = static_cast<uint8_t>(u & 0xFFU);
+        badComb[i * 4U + 1U] = static_cast<uint8_t>((u >> 8U) & 0xFFU);
+        badComb[i * 4U + 2U] = static_cast<uint8_t>((u >> 16U) & 0xFFU);
+        badComb[i * 4U + 3U] = static_cast<uint8_t>((u >> 24U) & 0xFFU);
+    }
+    badComb[24] = 0xFFU; badComb[25] = 0xFFU; badComb[26] = 0xFFU; badComb[27] = 0xFFU;
+    CHECK(tb376fc_hid2_qsh_encode_packet(
+              TB376FC_HID2_QSH_MSG_COMBINED,
+              TB376FC_HID2_QSH_FLAG_ACCEL | TB376FC_HID2_QSH_FLAG_GYRO | TB376FC_HID2_QSH_FLAG_ALS,
+              2U, badComb, sizeof(badComb), pkt, sizeof(pkt), &pktLen) == TB376FC_HID2_OK);
+    CHECK(tb376fc_hid2_qsh_feed_frame(&st, pkt, pktLen) == TB376FC_HID2_ERR_OUT_OF_RANGE);
+    // Prior IMU state MUST remain completely untouched!
+    CHECK(st.accelMgX == -1000 && st.accelMgY == 0 && st.orientation == TB376FC_HID2_ORIENT_LANDSCAPE_LEFT);
+    CHECK(st.gyroMdpsX == 100 && st.gyroMdpsY == 200 && st.gyroMdpsZ == 300);
+    CHECK(st.hasAls == 0U && st.validPackets == 1U && st.rejectedPackets == 1U);
+}
+
 } // namespace
 
 int main() {
@@ -1489,6 +1537,7 @@ int main() {
     testBootFlatOrientResolve();
     testPostSpringBoardOrientSync();
     testPogoHotUnplugAdoptGuard();
-    std::printf("PASS [test_sensors_peripherals]: 10/10 suites (Hall RO, NT36536 Stylus, QSH Accel/Gyro/ALS, Pogo Kbd/Trackpad, Safety/Descriptors, Landscape 0xFF0C 0x64..0x6A, 15000ms Standby+Wake & 0.1-lux ALS, Lid-Wake replay + 80ms hold, Cover-Open Wake Interlocks/Retries/Resync/Reconcile/Debounce, Boot-Flat & Post-SB Orient Sync) passed!\n");
+    testCombinedQshAtomicReject();
+    std::printf("PASS [test_sensors_peripherals]: 11/11 suites (Hall RO, NT36536 Stylus, QSH Accel/Gyro/ALS + Atomic Reject, Pogo Kbd/Trackpad, Safety/Descriptors, Landscape 0xFF0C 0x64..0x6A, 15000ms Standby+Wake & 0.1-lux ALS, Lid-Wake replay + 80ms hold, Cover-Open Wake Interlocks/Retries/Resync/Reconcile/Debounce, Boot-Flat & Post-SB Orient Sync) passed!\n");
     return 0;
 }

@@ -710,6 +710,7 @@ extern "C" size_t tb376fc_imu_qrtr_pack(
     const void *payload, size_t payload_len,
     uint8_t *out_buf, size_t out_cap) {
     if (!out_buf || (payload_len > 0u && !payload)) return 0u;
+    if (payload_len > (SIZE_MAX - 35u)) return 0u;
     const size_t alignedPl = (payload_len + 3u) & ~static_cast<size_t>(3u);
     if (hdr_ver == 3u) {
         const size_t total = 16u + alignedPl;
@@ -1333,12 +1334,15 @@ extern "C" int tb376fc_imu_encode_qsh2_als(
 
 class TB376FCImuService : public IOService {
     OSDeclareDefaultStructors(TB376FCImuService)
+    IOLock  *pubLock_{nullptr};
+    uint64_t lastPubSeq_{0ull};
 public:
     bool init(OSDictionary *dict = nullptr) override;
     bool start(IOService *provider) override;
     void stop(IOService *provider) override;
+    void free() override;
     IOReturn setProperties(OSObject *properties) override;
-    void publishStatsLocked(const Tb376fcImuStats &st);
+    void publishStatsGated(uint64_t seq, const Tb376fcImuStats &st);
 };
 
 OSDefineMetaClassAndStructors(TB376FCImuService, IOService)
@@ -1360,11 +1364,15 @@ struct ImuRuntime {
     IOLock                   *sleepLock;
     volatile uint32_t         started;
     volatile uint32_t         stopping;
+    volatile uint32_t         workerExited;
+    volatile uint32_t         activeCallers;
+    thread_t                  workerThread;
     uint32_t                  mode;
     uint32_t                  testRotBootArg;
-    bool                      injectActive;
+    volatile uint32_t         injectActive;
     int32_t                   injectAccelMg[3];
-    uint32_t                  qsh2Seq;
+    volatile uint32_t         qsh2Seq;
+    uint64_t                  pubSeq;
     uint16_t                  ipcrtrLcid;
     uint16_t                  fastrpcLcid;
     bool                      fastrpcProbed;
@@ -1382,9 +1390,15 @@ struct ImuRuntime {
     uint64_t                  dmaPa;
     uint32_t                  dmaIova;
     uint32_t                  frpcState;
+    uint64_t                  frpcStartMs;
     uint64_t                  frpcNextSeq;
     uint64_t                  frpcCtrlCtx;
     uint64_t                  frpcListCtx;
+    uint8_t                   frpcListNeedRepost;
+    uint32_t                  frpcListRepostRetries;
+    uint32_t                  frpcListPendingCtx;
+    int32_t                   frpcListPendingRc;
+    uint32_t                  frpcListPendingOutLen;
     uint32_t                  frpcDlHandle;
     uint32_t                  frpcListVer; /* 1=adsp_listener1(h=7), 0=adsp_listener(h=3) */
     uint32_t                  frpcDlVer;   /* 1=remotectl1(h=8)+v1 URI, 0=remotectl(h=0)+v0 */
@@ -1431,6 +1445,20 @@ struct ImuRuntime {
 static ImuRuntime gImuRt = {};
 static tb376fc_imu_apps_std::Server gImuAppsStd = {};
 static volatile uint32_t gImuMetaInitDone = 0u;
+
+static inline bool imuEnterExternal(void) {
+    __atomic_fetch_add(&gImuRt.activeCallers, 1u, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&gImuRt.started, __ATOMIC_SEQ_CST) == 0u ||
+        __atomic_load_n(&gImuRt.stopping, __ATOMIC_SEQ_CST) != 0u) {
+        __atomic_fetch_sub(&gImuRt.activeCallers, 1u, __ATOMIC_RELEASE);
+        return false;
+    }
+    return true;
+}
+
+static inline void imuLeaveExternal(void) {
+    __atomic_fetch_sub(&gImuRt.activeCallers, 1u, __ATOMIC_RELEASE);
+}
 
 extern "C" {
 extern volatile uint32_t tb376fc_display_panel_powered __attribute__((weak_import));
@@ -1565,18 +1593,21 @@ static void logImuGate3Vector(int32_t axMg, int32_t ayMg, int32_t azMg, uint32_t
 static void pushSampleToHid2(const Tb376fcImuSample &s, bool immediateOrient) {
     /* Gyro-only QSH indication: forward directly without clobbering accel/orientation filter */
     if (!s.has_accel && s.has_gyro) {
-        uint32_t seq = 0u;
-        if (gImuRt.lock) IOLockLock(gImuRt.lock);
+        const uint32_t seq = __atomic_add_fetch(&gImuRt.qsh2Seq, 1u, __ATOMIC_RELAXED);
+        IOLock *lk = __atomic_load_n(&gImuRt.lock, __ATOMIC_ACQUIRE);
+        if (lk) IOLockLock(lk);
         gImuRt.stats.last_gyro_mdps[0] = s.gyro_mdps[0];
         gImuRt.stats.last_gyro_mdps[1] = s.gyro_mdps[1];
         gImuRt.stats.last_gyro_mdps[2] = s.gyro_mdps[2];
-        seq = ++gImuRt.qsh2Seq;
-        if (gImuRt.lock) IOLockUnlock(gImuRt.lock);
+        if (lk) IOLockUnlock(lk);
         uint8_t pkt[TB376FC_IMU_QSH2_IMU_PKT_BYTES];
         if (tb376fc_imu_encode_qsh2_imu(&s, seq, pkt) == TB376FC_IMU_OK &&
             &tb376fc_hid2_feed_qsh_glink_rx != nullptr) {
             if (tb376fc_hid2_feed_qsh_glink_rx(pkt, sizeof(pkt)) == 0) {
-                (void)__atomic_add_fetch(&tb376fc_imu_hid2_fed_count, 1u, __ATOMIC_RELAXED);
+                const uint32_t fed = __atomic_add_fetch(&tb376fc_imu_hid2_fed_count, 1u, __ATOMIC_RELAXED);
+                if (lk) IOLockLock(lk);
+                gImuRt.stats.hid2_fed_count = fed;
+                if (lk) IOLockUnlock(lk);
             }
         }
         return;
@@ -1591,17 +1622,19 @@ static void pushSampleToHid2(const Tb376fcImuSample &s, bool immediateOrient) {
     const bool grav1g = tb376fc_imu_verify_gravity_1g(s.accel_ug[0], s.accel_ug[1], s.accel_ug[2], &magMg);
 
     uint8_t stableOrient = TB376FC_IMU_ORIENT_LANDSCAPE_LEFT;
-    uint32_t seq = 0u;
+    const uint32_t seq = __atomic_add_fetch(&gImuRt.qsh2Seq, 1u, __ATOMIC_RELAXED);
+    uint64_t pubSeq = 0ull;
     Tb376fcImuStats snap;
     imuZeroMem(&snap, sizeof(snap));
+    TB376FCImuService *svcRef = nullptr;
 
-    if (gImuRt.lock) IOLockLock(gImuRt.lock);
+    IOLock *lk = __atomic_load_n(&gImuRt.lock, __ATOMIC_ACQUIRE);
+    if (lk) IOLockLock(lk);
     stableOrient = tb376fc_imu_orient_step(&gImuRt.orientFlt, axMg, ayMg, azMg, nowMs, immediateOrient, &changed);
     gImuRt.lastSample = s;
     gImuRt.lastSample.gravity_mag_mg = magMg;
     gImuRt.lastSample.stationary_1g  = grav1g ? 1u : 0u;
     gImuRt.lastSample.orientation    = stableOrient;
-    seq = ++gImuRt.qsh2Seq;
 
     gImuRt.stats.active_source      = s.source;
     gImuRt.stats.gravity_mag_mg     = magMg;
@@ -1620,7 +1653,12 @@ static void pushSampleToHid2(const Tb376fcImuSample &s, bool immediateOrient) {
         gImuRt.stats.live_samples += 1u;
     }
     snap = gImuRt.stats;
-    if (gImuRt.lock) IOLockUnlock(gImuRt.lock);
+    pubSeq = ++gImuRt.pubSeq;
+    if (gImuRt.service) {
+        svcRef = gImuRt.service;
+        svcRef->retain();
+    }
+    if (lk) IOLockUnlock(lk);
 
     __atomic_store_n(&tb376fc_imu_active_source, snap.active_source, __ATOMIC_RELEASE);
     __atomic_store_n(&tb376fc_imu_live_samples, snap.live_samples, __ATOMIC_RELEASE);
@@ -1640,6 +1678,9 @@ static void pushSampleToHid2(const Tb376fcImuSample &s, bool immediateOrient) {
         if (tb376fc_hid2_feed_qsh_glink_rx(pkt, sizeof(pkt)) == 0) {
             const uint32_t fed = __atomic_add_fetch(&tb376fc_imu_hid2_fed_count, 1u, __ATOMIC_RELAXED);
             snap.hid2_fed_count = fed;
+            if (lk) IOLockLock(lk);
+            gImuRt.stats.hid2_fed_count = fed;
+            if (lk) IOLockUnlock(lk);
         }
     }
 
@@ -1663,8 +1704,9 @@ static void pushSampleToHid2(const Tb376fcImuSample &s, bool immediateOrient) {
         }
     }
 
-    if (gImuRt.service) {
-        gImuRt.service->publishStatsLocked(snap);
+    if (svcRef) {
+        svcRef->publishStatsGated(pubSeq, snap);
+        svcRef->release();
     }
 }
 
@@ -1748,6 +1790,27 @@ static void checkImuSmmuCb11Faults(uint32_t *outSgfsr, uint32_t *outCbFsr) {
     if (outCbFsr) *outCbFsr = imuSmmuRd32(cbOff + 0x058ull);
 }
 
+static void imuCleanupSmmuResourcesOnFailure(void) {
+    gImuRt.smmuVa = 0u;
+    if (gImuRt.smmuMap) {
+        gImuRt.smmuMap->release();
+        gImuRt.smmuMap = nullptr;
+    }
+    if (gImuRt.smmuMem) {
+        gImuRt.smmuMem->release();
+        gImuRt.smmuMem = nullptr;
+    }
+    /* Only free dmaDesc if it was never mapped into AudioP11 CB11; once dmaIova != 0,
+     * keep backing RAM pinned so CB11 PTEs can never alias freed memory. */
+    if (gImuRt.dmaDesc && gImuRt.dmaIova == 0u) {
+        gImuRt.dmaDesc->complete();
+        gImuRt.dmaDesc->release();
+        gImuRt.dmaDesc = nullptr;
+        gImuRt.dmaVa = nullptr;
+        gImuRt.dmaPa = 0ull;
+    }
+}
+
 static bool initAndBindImuSmmuOnCb11(void) {
     if (gImuRt.smmuReady) return true;
     if (gImuRt.smmuFailed) return false;
@@ -1773,6 +1836,7 @@ static bool initAndBindImuSmmuOnCb11(void) {
         if (mrc != 0 || iova == 0u) {
             if (++gImuRt.smmuRetries >= 60u) {
                 gImuRt.smmuFailed = true;
+                imuCleanupSmmuResourcesOnFailure();
                 IOLog("[tb376fc-imu] smmu_cb11 map_dma fail rc=%d\n", mrc);
             }
             return false;
@@ -1785,12 +1849,24 @@ static bool initAndBindImuSmmuOnCb11(void) {
         gImuRt.smmuMem = IODeviceMemory::withRange(
             static_cast<IOPhysicalAddress>(tb376fc_imu_frpc::kSmmuBase),
             static_cast<IOPhysicalLength>(tb376fc_imu_frpc::kSmmuSize));
-        if (!gImuRt.smmuMem) { gImuRt.smmuFailed = true; return false; }
+        if (!gImuRt.smmuMem) {
+            gImuRt.smmuFailed = true;
+            imuCleanupSmmuResourcesOnFailure();
+            return false;
+        }
         gImuRt.smmuMap = gImuRt.smmuMem->map(kIOMapAnywhere | kIOMapInhibitCache);
-        if (!gImuRt.smmuMap) { gImuRt.smmuFailed = true; return false; }
+        if (!gImuRt.smmuMap) {
+            gImuRt.smmuFailed = true;
+            imuCleanupSmmuResourcesOnFailure();
+            return false;
+        }
         gImuRt.smmuVa = static_cast<uintptr_t>(gImuRt.smmuMap->getVirtualAddress());
     }
-    if (!gImuRt.smmuVa) { gImuRt.smmuFailed = true; return false; }
+    if (!gImuRt.smmuVa) {
+        gImuRt.smmuFailed = true;
+        imuCleanupSmmuResourcesOnFailure();
+        return false;
+    }
 
     /* Read ONLY verified NS GR0 registers (SCR0/IDR0/IDR1/SGFSR/SMR/S2CR); NEVER touch CB13! */
     const uint32_t scr0 = imuSmmuRd32(0x000ull);
@@ -1804,6 +1880,7 @@ static bool initAndBindImuSmmuOnCb11(void) {
     gImuRt.smmuGlobalPages = 1u << (((idr1 >> 28) & 7u) + 1u);
     if (numSmrg <= 16u || sgfsr0 != 0u) {
         gImuRt.smmuFailed = true;
+        imuCleanupSmmuResourcesOnFailure();
         IOLog("[tb376fc-imu] smmu_cb11 gr0 bad smrg=%u sgfsr=0x%x\n",
               static_cast<unsigned>(numSmrg), static_cast<unsigned>(sgfsr0));
         return false;
@@ -1832,6 +1909,7 @@ static bool initAndBindImuSmmuOnCb11(void) {
             if (id == wantSid && msk == wantMsk) {
                 if (imuSmrSlotLocked(si) || si == slot[0] || slot[k] >= 0) {
                     gImuRt.smmuFailed = true;
+                    imuCleanupSmmuResourcesOnFailure();
                     IOLog("[tb376fc-imu] smmu_cb11 conflicting exact smr slot=%d k=%u\n",
                           static_cast<int>(si), static_cast<unsigned>(k));
                     return false;
@@ -1841,6 +1919,7 @@ static bool initAndBindImuSmmuOnCb11(void) {
             }
             if (((id ^ wantSid) & ~(msk | wantMsk) & sidFieldMask) == 0u) {
                 gImuRt.smmuFailed = true;
+                imuCleanupSmmuResourcesOnFailure();
                 IOLog("[tb376fc-imu] smmu_cb11 overlapping smr slot=%d id=0x%x msk=0x%x want=0x%x/0x%x\n",
                       static_cast<int>(si), static_cast<unsigned>(id), static_cast<unsigned>(msk),
                       static_cast<unsigned>(wantSid), static_cast<unsigned>(wantMsk));
@@ -1867,6 +1946,7 @@ static bool initAndBindImuSmmuOnCb11(void) {
     }
     if (slot[0] < 0 || slot[1] < 0 || slot[0] == slot[1]) {
         gImuRt.smmuFailed = true;
+        imuCleanupSmmuResourcesOnFailure();
         IOLog("[tb376fc-imu] smmu_cb11 no free smr slots (%d,%d)\n",
               static_cast<int>(slot[0]), static_cast<int>(slot[1]));
         return false;
@@ -1899,6 +1979,9 @@ static bool initAndBindImuSmmuOnCb11(void) {
     checkImuSmmuCb11Faults(&sgfsr, &cbFsr);
     gImuRt.smmuReady = (sgfsr == 0u && (cbFsr & 0xC00001FEu) == 0u);
     gImuRt.smmuFailed = !gImuRt.smmuReady;
+    if (gImuRt.smmuFailed) {
+        imuCleanupSmmuResourcesOnFailure();
+    }
     IOLog("[tb376fc-imu] smmu_cb11 ok=%u slots=(%d,%d) exids=%u iova=0x%x sgfsr=0x%x fsr=0x%x\n",
           gImuRt.smmuReady ? 1u : 0u, static_cast<int>(slot[0]), static_cast<int>(slot[1]),
           static_cast<unsigned>(exids), static_cast<unsigned>(gImuRt.dmaIova),
@@ -2035,7 +2118,11 @@ static bool pollAdspFastRpcSlice(void) {
     }
 
     bool busy = false;
+    const uint64_t frpcNowMs = imuNowMs();
     if (gImuRt.frpcState == kFrpcIdle) {
+        if (gImuRt.frpcStartMs == 0ull) {
+            gImuRt.frpcStartMs = frpcNowMs;
+        }
         /* Step 1: INIT_ATTACH_SNS (pid=0 kernel invoke, handle=1, sc=0x00010000, in[0]={u32 clientPid}) */
         tb376fc_imu_frpc::wr32(gImuRt.dmaVa + kSlot1In0Off, tb376fc_imu_frpc::kClientPid);
         tb376fc_imu_frpc::BufDesc b[1] = {
@@ -2048,8 +2135,37 @@ static bool pollAdspFastRpcSlice(void) {
             gImuRt.frpcCtrlCtx = ctx;
             gImuRt.frpcState = kFrpcWaitAttach;
             busy = true;
+        } else if (frpcNowMs >= gImuRt.frpcStartMs + TB376FC_IMU_FRPC_HANDSHAKE_TIMEOUT_MS) {
+            gImuRt.frpcState = kFrpcFailed;
+            IOLog("[tb376fc-imu] frpc attach tx timeout -> failed\n");
         }
         return busy;
+    }
+
+    if (tb376fc_imu_frpc_handshake_timed_out(
+            gImuRt.frpcState, gImuRt.frpcStartMs, frpcNowMs,
+            TB376FC_IMU_FRPC_HANDSHAKE_TIMEOUT_MS) != 0) {
+        IOLog("[tb376fc-imu] frpc handshake timeout st=%u -> failed\n",
+              static_cast<unsigned>(gImuRt.frpcState));
+        gImuRt.frpcCtrlCtx = 0ull;
+        gImuRt.frpcState = kFrpcFailed;
+        return false;
+    }
+
+    if (gImuRt.frpcListNeedRepost != 0u && gImuRt.frpcListCtx == 0ull) {
+        if (frpcPostListenerNext2(
+                gImuRt.frpcListPendingCtx, gImuRt.frpcListPendingRc, gImuRt.frpcListPendingOutLen)) {
+            gImuRt.frpcListNeedRepost = 0u;
+            gImuRt.frpcListRepostRetries = 0u;
+            busy = true;
+        } else if (++gImuRt.frpcListRepostRetries >= 20u) {
+            gImuRt.frpcListNeedRepost = 0u;
+            IOLog("[tb376fc-imu] frpc next2 repost exhausted\n");
+            if (gImuRt.frpcState != kFrpcRunning) {
+                gImuRt.frpcState = kFrpcFailed;
+                return false;
+            }
+        }
     }
 
     for (uint32_t iter = 0u; iter < 16u; ++iter) {
@@ -2070,7 +2186,13 @@ static bool pollAdspFastRpcSlice(void) {
         if (gImuRt.frpcListCtx != 0ull && rspCtx == gImuRt.frpcListCtx) {
             gImuRt.frpcListCtx = 0ull;
             if (rspRc != 0) {
-                IOLog("[tb376fc-imu] frpc next2 err rc=%d\n", static_cast<int>(rspRc));
+                IOLog("[tb376fc-imu] frpc next2 err rc=%d (reposting)\n", static_cast<int>(rspRc));
+                if (!frpcPostListenerNext2(0u, -1, 0u)) {
+                    gImuRt.frpcListNeedRepost = 1u;
+                    gImuRt.frpcListPendingCtx = 0u;
+                    gImuRt.frpcListPendingRc = -1;
+                    gImuRt.frpcListPendingOutLen = 0u;
+                }
                 continue;
             }
             imuCacheCleanInv(gImuRt.dmaVa + kSlot0Out0Off, 0xA000u);
@@ -2085,7 +2207,13 @@ static bool pollAdspFastRpcSlice(void) {
             const int32_t dispRc = gImuAppsStd.dispatch(
                 revHdl, revSc, gImuRt.dmaVa + kSlot0Out1Off, inLen,
                 gImuRt.dmaVa + kSlot0In1Off, kSlot0BufCap, &outBufsLen);
-            (void)frpcPostListenerNext2(revCtx, dispRc, (dispRc == 0) ? outBufsLen : 0u);
+            const uint32_t replyOutLen = (dispRc == 0) ? outBufsLen : 0u;
+            if (!frpcPostListenerNext2(revCtx, dispRc, replyOutLen)) {
+                gImuRt.frpcListNeedRepost = 1u;
+                gImuRt.frpcListPendingCtx = revCtx;
+                gImuRt.frpcListPendingRc = dispRc;
+                gImuRt.frpcListPendingOutLen = replyOutLen;
+            }
 
             const uint32_t tc = gImuAppsStd.totalCalls;
             if (tc == 1u || tc == 25u || tc == 150u || tc == 500u || tc == 1000u ||
@@ -2113,7 +2241,13 @@ static bool pollAdspFastRpcSlice(void) {
                     kSlot1MetaOff, 0x1000u,
                     tb376fc_imu_frpc::kClientPid, tb376fc_imu_frpc::kTidCtrl,
                     tb376fc_imu_frpc::kHandleListener1, tb376fc_imu_frpc::kScListener1Init2, nullptr, 0u);
-                if (ctx != 0ull) { gImuRt.frpcCtrlCtx = ctx; gImuRt.frpcState = kFrpcWaitInit2; }
+                if (ctx != 0ull) {
+                    gImuRt.frpcCtrlCtx = ctx;
+                    gImuRt.frpcState = kFrpcWaitInit2;
+                } else {
+                    gImuRt.frpcState = kFrpcFailed;
+                    break;
+                }
             } else if (gImuRt.frpcState == kFrpcWaitInit2) {
                 IOLog("[tb376fc-imu] frpc init2 v=%u rc=%d (0x%x)\n",
                       static_cast<unsigned>(gImuRt.frpcListVer), static_cast<int>(rspRc),
@@ -2133,12 +2267,20 @@ static bool pollAdspFastRpcSlice(void) {
                     break;
                 }
                 /* Start Slot 0 listener BEFORE opening adsp_default_listener so ADSP can call back immediately! */
-                (void)frpcPostListenerNext2(0u, -1, 0u);
+                if (!frpcPostListenerNext2(0u, -1, 0u)) {
+                    gImuRt.frpcListNeedRepost = 1u;
+                    gImuRt.frpcListPendingCtx = 0u;
+                    gImuRt.frpcListPendingRc = -1;
+                    gImuRt.frpcListPendingOutLen = 0u;
+                }
                 /* Match libssc_default_listener.so: try V1 remotectl1(h=8) + libadsp_default_listener1_skel.so first */
                 gImuRt.frpcDlVer = 1u;
                 if (frpcSendRemotectlOpen(
                         1u, "file:///libadsp_default_listener1_skel.so?adsp_default_listener1_skel_handle_invoke&_modver=1.0")) {
                     gImuRt.frpcState = kFrpcWaitOpenDl;
+                } else {
+                    gImuRt.frpcState = kFrpcFailed;
+                    break;
                 }
             } else if (gImuRt.frpcState == kFrpcWaitOpenDl) {
                 const uint32_t dlH   = tb376fc_imu_frpc::rd32(gImuRt.dmaVa + kSlot1Out0Off + 0u);
@@ -2157,10 +2299,19 @@ static bool pollAdspFastRpcSlice(void) {
                         kSlot1MetaOff, 0x1000u,
                         tb376fc_imu_frpc::kClientPid, tb376fc_imu_frpc::kTidCtrl,
                         dlH, regSc, nullptr, 0u);
-                    if (ctx != 0ull) { gImuRt.frpcCtrlCtx = ctx; gImuRt.frpcState = kFrpcWaitRegDl; }
+                    if (ctx != 0ull) {
+                        gImuRt.frpcCtrlCtx = ctx;
+                        gImuRt.frpcState = kFrpcWaitRegDl;
+                    } else {
+                        gImuRt.frpcState = kFrpcFailed;
+                        break;
+                    }
                 } else if (gImuRt.frpcDlVer == 1u) {
                     gImuRt.frpcDlVer = 0u;
-                    (void)frpcSendRemotectlOpen(0u, "adsp_default_listener");
+                    if (!frpcSendRemotectlOpen(0u, "adsp_default_listener")) {
+                        gImuRt.frpcState = kFrpcFailed;
+                        break;
+                    }
                 } else {
                     gImuRt.frpcState = kFrpcFailed;
                 }
@@ -2348,7 +2499,11 @@ static void pollAdspQshQrtrSlice(void) {
                 gImuRt.qrtr.sns_node         = node;
                 gImuRt.qrtr.sns_port         = port;
                 gImuRt.qrtr.sns_ver_inst     = verInst;
-                gImuRt.stats.qrtr_sns_found  = 1u;
+                if (IOLock *lk = __atomic_load_n(&gImuRt.lock, __ATOMIC_ACQUIRE)) {
+                    IOLockLock(lk);
+                    gImuRt.stats.qrtr_sns_found = 1u;
+                    IOLockUnlock(lk);
+                }
                 __atomic_store_n(&tb376fc_imu_qrtr_sns_found, 1u, __ATOMIC_RELEASE);
                 IOLog("[tb376fc-imu] QRTR SNS_CLIENT svc=0x190 node=%u port=%u v=%u\n",
                       static_cast<unsigned>(node), static_cast<unsigned>(port), static_cast<unsigned>(ver));
@@ -2446,7 +2601,8 @@ static void pollAdspQshQrtrSlice(void) {
                     IOLog("[tb376fc-rgb] subscribed QSH rgb SUID on-change lo=0x%llx\n",
                           static_cast<unsigned long long>(gImuRt.qrtr.rgb_suid.lo));
                 }
-                if (gotSample && samp.has_accel && !gImuRt.injectActive) {
+                if (gotSample && samp.has_accel &&
+                    __atomic_load_n(&gImuRt.injectActive, __ATOMIC_ACQUIRE) == 0u) {
                     /* Convert Android QSH proper-acceleration (+Y Portrait, +X LandLeft, +Z FaceUp)
                      * to iPadOS Tb376fcSensorsAndPeripherals gravity (-Y Portrait, -X LandLeft, +Z FaceUp) */
                     const int32_t rxMg = samp.accel_ug[0] / 1000;
@@ -2465,7 +2621,8 @@ static void pollAdspQshQrtrSlice(void) {
                     }
                     pushSampleToHid2(samp, false);
                 }
-                if (gotSample && samp.has_gyro && !samp.has_accel && !gImuRt.injectActive) {
+                if (gotSample && samp.has_gyro && !samp.has_accel &&
+                    __atomic_load_n(&gImuRt.injectActive, __ATOMIC_ACQUIRE) == 0u) {
                     /* Match (-x, -y, +z) body axis convention used for accel */
                     samp.gyro_mdps[0] = -samp.gyro_mdps[0];
                     samp.gyro_mdps[1] = -samp.gyro_mdps[1];
@@ -2532,7 +2689,7 @@ static void pollAdspQshQrtrSlice(void) {
                             cctK,
                             alsNowMs) != 0) {
                         uint8_t alsPkt[TB376FC_IMU_QSH2_ALS_PKT_BYTES];
-                        const uint32_t seq = ++gImuRt.qsh2Seq;
+                        const uint32_t seq = __atomic_add_fetch(&gImuRt.qsh2Seq, 1u, __ATOMIC_RELAXED);
                         if (tb376fc_imu_encode_qsh2_als(samp.als_mlux, cctK, cx10k, cy10k, seq, alsPkt) == TB376FC_IMU_OK &&
                             &tb376fc_hid2_feed_qsh_glink_rx != nullptr) {
                             if (tb376fc_hid2_feed_qsh_glink_rx(alsPkt, sizeof(alsPkt)) == 0) {
@@ -2625,35 +2782,52 @@ static void imuWorkerMain(void *, wait_result_t) {
         }
     }
     gImuRt.lastDriLevel = sampleDriGpioRo();
-    gImuRt.stats.dri_gpio_level = gImuRt.lastDriLevel;
+    if (IOLock *lk = __atomic_load_n(&gImuRt.lock, __ATOMIC_ACQUIRE)) {
+        IOLockLock(lk);
+        gImuRt.stats.dri_gpio_level = gImuRt.lastDriLevel;
+        IOLockUnlock(lk);
+    }
 
     bool metaOk = false;
-    if (__atomic_exchange_n(&gImuMetaInitDone, 1u, __ATOMIC_ACQ_REL) == 0u) {
-        void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
-        if (handle) {
-            if (OSMetaClass::checkModLoad(handle)) {
-                tb376fc_imu_static_init();
+    if (__atomic_load_n(&gImuRt.stopping, __ATOMIC_ACQUIRE) == 0u) {
+        if (__atomic_exchange_n(&gImuMetaInitDone, 1u, __ATOMIC_ACQ_REL) == 0u) {
+            void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
+            if (handle) {
+                if (OSMetaClass::checkModLoad(handle)) {
+                    tb376fc_imu_static_init();
+                }
+                const bool good = OSMetaClass::checkModLoad(handle);
+                const OSReturn prc = OSMetaClass::postModLoad(handle);
+                metaOk = (good && prc == kOSReturnSuccess);
+                if (!metaOk) {
+                    IOLog("[tb376fc-imu] postModLoad failed good=%d rc=0x%x\n",
+                          good ? 1 : 0, static_cast<unsigned>(prc));
+                }
             }
-            const bool good = OSMetaClass::checkModLoad(handle);
-            const OSReturn prc = OSMetaClass::postModLoad(handle);
-            metaOk = (good && prc == kOSReturnSuccess);
-            if (!metaOk) {
-                IOLog("[tb376fc-imu] postModLoad failed good=%d rc=0x%x\n",
-                      good ? 1 : 0, static_cast<unsigned>(prc));
-            }
+        } else {
+            metaOk = true;
         }
-    } else {
-        metaOk = true;
     }
-    if (metaOk) {
+    if (metaOk && __atomic_load_n(&gImuRt.stopping, __ATOMIC_ACQUIRE) == 0u) {
         IOService *root = IOService::getResourceService();
         if (root) {
             TB376FCImuService *svc = OSTypeAlloc(TB376FCImuService);
             if (svc) {
                 if (svc->init() && svc->attach(root) && svc->start(root)) {
-                    gImuRt.service = svc;
-                    svc->publishStatsLocked(gImuRt.stats);
+                    Tb376fcImuStats initSnap;
+                    imuZeroMem(&initSnap, sizeof(initSnap));
+                    uint64_t initSeq = 0ull;
+                    IOLock *lk = __atomic_load_n(&gImuRt.lock, __ATOMIC_ACQUIRE);
+                    if (lk) IOLockLock(lk);
+                    gImuRt.service = svc; /* transfers creator's +1 ref; released on stop */
+                    initSnap = gImuRt.stats;
+                    initSeq = ++gImuRt.pubSeq;
+                    if (lk) IOLockUnlock(lk);
+                    svc->publishStatsGated(initSeq, initSnap);
                 } else {
+                    if (svc->getProvider() == root) {
+                        svc->detach(root);
+                    }
                     svc->release();
                 }
             }
@@ -2678,7 +2852,11 @@ static void imuWorkerMain(void *, wait_result_t) {
         bool frpcBusy = false;
         if (pollGlink != 0u) {
             gImuRt.lastDriLevel = sampleDriGpioRo();
-            gImuRt.stats.dri_gpio_level = gImuRt.lastDriLevel;
+            if (IOLock *lk = __atomic_load_n(&gImuRt.lock, __ATOMIC_ACQUIRE)) {
+                IOLockLock(lk);
+                gImuRt.stats.dri_gpio_level = gImuRt.lastDriLevel;
+                IOLockUnlock(lk);
+            }
 
             frpcBusy = pollAdspFastRpcSlice();
             pollAdspQshQrtrSlice();
@@ -2729,6 +2907,7 @@ static void imuWorkerMain(void *, wait_result_t) {
             IOSleep(sleepMs);
         }
     }
+    __atomic_store_n(&gImuRt.workerExited, 1u, __ATOMIC_RELEASE);
     (void)thread_terminate(current_thread());
 }
 
@@ -2736,6 +2915,9 @@ static void imuWorkerMain(void *, wait_result_t) {
 
 bool TB376FCImuService::init(OSDictionary *dict) {
     if (!IOService::init(dict)) return false;
+    pubLock_ = IOLockAlloc();
+    if (!pubLock_) return false;
+    lastPubSeq_ = 0ull;
     setProperty("ImuChip", "ST LSM6DSV");
     setProperty("ImuBus", "SSC_QUP_0_SE_2 SPI 9.6MHz / ADSP QSH IPCRTR");
     setProperty("ImuOrientMatrix", "(-x,-y,+z)");
@@ -2749,24 +2931,47 @@ bool TB376FCImuService::start(IOService *provider) {
 }
 
 void TB376FCImuService::stop(IOService *provider) {
+    TB376FCImuService *drop = nullptr;
+    IOLock *lk = __atomic_load_n(&gImuRt.lock, __ATOMIC_ACQUIRE);
+    if (lk) IOLockLock(lk);
+    if (gImuRt.service == this) {
+        drop = gImuRt.service;
+        gImuRt.service = nullptr;
+    }
+    if (lk) IOLockUnlock(lk);
     IOService::stop(provider);
+    if (drop) drop->release();
 }
 
-void TB376FCImuService::publishStatsLocked(const Tb376fcImuStats &st) {
-    setProperty("ImuMode", static_cast<uint64_t>(st.mode), 32u);
-    setProperty("ImuSource", static_cast<uint64_t>(st.active_source), 32u);
-    setProperty("GravityMagMg", static_cast<uint64_t>(st.gravity_mag_mg), 32u);
-    setProperty("Stationary1gOk", st.stationary_1g_ok != 0u);
-    setProperty("AccelMgX", static_cast<uint64_t>(static_cast<int64_t>(st.last_accel_mg[0])), 32u);
-    setProperty("AccelMgY", static_cast<uint64_t>(static_cast<int64_t>(st.last_accel_mg[1])), 32u);
-    setProperty("AccelMgZ", static_cast<uint64_t>(static_cast<int64_t>(st.last_accel_mg[2])), 32u);
-    setProperty("Orientation", static_cast<uint64_t>(st.last_orientation), 32u);
-    setProperty("OrientTransitions", static_cast<uint64_t>(st.orient_transitions), 32u);
-    setProperty("LiveSamples", static_cast<uint64_t>(st.live_samples), 32u);
-    setProperty("InjectedSamples", static_cast<uint64_t>(st.injected_samples), 32u);
-    setProperty("QrtrSnsFound", st.qrtr_sns_found != 0u);
-    setProperty("Hid2FedCount", static_cast<uint64_t>(st.hid2_fed_count), 32u);
-    setProperty("DriGpio136Level", static_cast<uint64_t>(st.dri_gpio_level), 32u);
+void TB376FCImuService::free() {
+    if (pubLock_) {
+        IOLockFree(pubLock_);
+        pubLock_ = nullptr;
+    }
+    IOService::free();
+}
+
+void TB376FCImuService::publishStatsGated(uint64_t seq, const Tb376fcImuStats &st) {
+    if (!pubLock_) return;
+    IOLockLock(pubLock_);
+    if (seq > lastPubSeq_) {
+        lastPubSeq_ = seq;
+        setProperty("ImuMode", static_cast<uint64_t>(st.mode), 32u);
+        setProperty("ImuSource", static_cast<uint64_t>(st.active_source), 32u);
+        setProperty("GravityMagMg", static_cast<uint64_t>(st.gravity_mag_mg), 32u);
+        setProperty("Stationary1gOk", st.stationary_1g_ok != 0u);
+        setProperty("AccelMgX", static_cast<uint64_t>(static_cast<int64_t>(st.last_accel_mg[0])), 32u);
+        setProperty("AccelMgY", static_cast<uint64_t>(static_cast<int64_t>(st.last_accel_mg[1])), 32u);
+        setProperty("AccelMgZ", static_cast<uint64_t>(static_cast<int64_t>(st.last_accel_mg[2])), 32u);
+        setProperty("Orientation", static_cast<uint64_t>(st.last_orientation), 32u);
+        setProperty("OrientTransitions", static_cast<uint64_t>(st.orient_transitions), 32u);
+        setProperty("LiveSamples", static_cast<uint64_t>(st.live_samples), 32u);
+        setProperty("InjectedSamples", static_cast<uint64_t>(st.injected_samples), 32u);
+        setProperty("QrtrSnsFound", st.qrtr_sns_found != 0u);
+        setProperty("Hid2FedCount", static_cast<uint64_t>(st.hid2_fed_count), 32u);
+        setProperty("DriGpio136Level", static_cast<uint64_t>(st.dri_gpio_level), 32u);
+    }
+    IOLockUnlock(pubLock_);
 }
 
 IOReturn TB376FCImuService::setProperties(OSObject *properties) {
@@ -2845,16 +3050,34 @@ extern "C" int tb376fc_imu_start(void) {
     __atomic_store_n(&tb376fc_imu_mode, static_cast<uint32_t>(mode), __ATOMIC_RELEASE);
     if (mode == static_cast<int>(TB376FC_IMU_MODE_OFF)) {
         __atomic_store_n(&tb376fc_imu_status, TB376FC_IMU_ERR_DISABLED, __ATOMIC_RELEASE);
+        __atomic_store_n(&gImuRt.started, 0u, __ATOMIC_RELEASE);
         return TB376FC_IMU_ERR_DISABLED;
     }
 
-    gImuRt.lock           = IOLockAlloc();
-    gImuRt.wakePending    = 0u;
-    __atomic_store_n(&gImuRt.sleepLock, IOLockAlloc(), __ATOMIC_RELEASE);
+    IOLock *lk = IOLockAlloc();
+    IOLock *sl = IOLockAlloc();
+    if (!lk || !sl) {
+        if (sl) IOLockFree(sl);
+        if (lk) IOLockFree(lk);
+        __atomic_store_n(&tb376fc_imu_status, TB376FC_IMU_ERR_IO, __ATOMIC_RELEASE);
+        __atomic_store_n(&gImuRt.started, 0u, __ATOMIC_RELEASE);
+        IOLog("[tb376fc-imu] ERROR: failed to allocate locks\n");
+        return TB376FC_IMU_ERR_IO;
+    }
+    __atomic_store_n(&gImuRt.lock, lk, __ATOMIC_RELEASE);
+    __atomic_store_n(&gImuRt.sleepLock, sl, __ATOMIC_RELEASE);
+    __atomic_store_n(&gImuRt.wakePending, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gImuRt.stopping, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gImuRt.workerExited, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gImuRt.injectActive, 0u, __ATOMIC_RELEASE);
+    gImuRt.workerThread   = nullptr;
     gImuRt.mode           = static_cast<uint32_t>(mode);
     gImuRt.testRotBootArg = testRot;
-    gImuRt.stopping       = 0u;
+    gImuRt.frpcStartMs    = 0ull;
+    gImuRt.frpcListNeedRepost = 0u;
+    gImuRt.frpcListRepostRetries = 0u;
     gImuRt.stats.mode     = static_cast<uint32_t>(mode);
+    gImuRt.stats.status   = TB376FC_IMU_OK;
     tb376fc_imu_qrtr_init(&gImuRt.qrtr);
     tb376fc_imu_orient_init(&gImuRt.orientFlt,
                                 static_cast<uint8_t>(TB376FC_IMU_ORIENT_LANDSCAPE_LEFT),
@@ -2862,24 +3085,33 @@ extern "C" int tb376fc_imu_start(void) {
 
     /* Spawn worker asynchronously; all TLMM GPIO MMIO + OSMetaClass registration happens inside worker */
     thread_t th = nullptr;
-    if (kernel_thread_start(imuWorkerMain, nullptr, &th) == KERN_SUCCESS && th) {
-        thread_deallocate(th);
+    if (kernel_thread_start(imuWorkerMain, nullptr, &th) != KERN_SUCCESS || !th) {
+        __atomic_store_n(&gImuRt.workerExited, 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gImuRt.stopping, 1u, __ATOMIC_SEQ_CST);
+        while (__atomic_load_n(&gImuRt.activeCallers, __ATOMIC_ACQUIRE) != 0u) {
+            IOSleep(1u);
+        }
+        __atomic_store_n(&gImuRt.sleepLock, nullptr, __ATOMIC_RELEASE);
+        __atomic_store_n(&gImuRt.lock, nullptr, __ATOMIC_RELEASE);
+        IOLockFree(sl);
+        IOLockFree(lk);
+        __atomic_store_n(&tb376fc_imu_status, TB376FC_IMU_ERR_IO, __ATOMIC_RELEASE);
+        __atomic_store_n(&gImuRt.started, 0u, __ATOMIC_RELEASE);
+        IOLog("[tb376fc-imu] ERROR: kernel_thread_start failed\n");
+        return TB376FC_IMU_ERR_IO;
     }
+    gImuRt.workerThread = th;
     __atomic_store_n(&tb376fc_imu_status, TB376FC_IMU_OK, __ATOMIC_RELEASE);
     return TB376FC_IMU_OK;
 }
 
 extern "C" void tb376fc_imu_stop(void) {
-    __atomic_store_n(&gImuRt.stopping, 1u, __ATOMIC_RELEASE);
-    IOLock *sl = __atomic_load_n(&gImuRt.sleepLock, __ATOMIC_ACQUIRE);
-    if (sl) {
-        IOLockLock(sl);
-        IOLockWakeup(sl, const_cast<uint32_t *>(&gImuRt.stopping), false);
-        IOLockUnlock(sl);
+    if (__atomic_load_n(&gImuRt.started, __ATOMIC_ACQUIRE) == 0u) {
+        return;
     }
-}
-
-extern "C" void tb376fc_imu_notify_wake(void) {
+    if (__atomic_exchange_n(&gImuRt.stopping, 1u, __ATOMIC_SEQ_CST) != 0u) {
+        return;
+    }
     IOLock *sl = __atomic_load_n(&gImuRt.sleepLock, __ATOMIC_ACQUIRE);
     if (sl) {
         IOLockLock(sl);
@@ -2887,13 +3119,74 @@ extern "C" void tb376fc_imu_notify_wake(void) {
         IOLockWakeup(sl, const_cast<uint32_t *>(&gImuRt.stopping), false);
         IOLockUnlock(sl);
     }
+
+    while (__atomic_load_n(&gImuRt.workerExited, __ATOMIC_ACQUIRE) == 0u) {
+        if (sl) {
+            IOLockLock(sl);
+            __atomic_store_n(&gImuRt.wakePending, 1u, __ATOMIC_RELEASE);
+            IOLockWakeup(sl, const_cast<uint32_t *>(&gImuRt.stopping), false);
+            IOLockUnlock(sl);
+        }
+        IOSleep(2u);
+    }
+    if (gImuRt.workerThread) {
+        thread_deallocate(gImuRt.workerThread);
+        gImuRt.workerThread = nullptr;
+    }
+
+    while (__atomic_load_n(&gImuRt.activeCallers, __ATOMIC_ACQUIRE) != 0u) {
+        IOSleep(1u);
+    }
+
+    TB376FCImuService *svc = nullptr;
+    IOLock *lk = __atomic_load_n(&gImuRt.lock, __ATOMIC_ACQUIRE);
+    if (lk) IOLockLock(lk);
+    svc = gImuRt.service;
+    gImuRt.service = nullptr;
+    if (lk) IOLockUnlock(lk);
+    if (svc) {
+        svc->terminate(kIOServiceRequired | kIOServiceSynchronous);
+        if (IOService *prov = svc->getProvider()) {
+            svc->stop(prov);
+            svc->detach(prov);
+        }
+        svc->release();
+    }
+
+    if (gImuRt.driMap) {
+        gImuRt.driMap->release();
+        gImuRt.driMap = nullptr;
+    }
+    imuCleanupSmmuResourcesOnFailure();
+    gImuRt.smmuReady = false;
+
+    __atomic_store_n(&gImuRt.sleepLock, nullptr, __ATOMIC_RELEASE);
+    __atomic_store_n(&gImuRt.lock, nullptr, __ATOMIC_RELEASE);
+    if (sl) IOLockFree(sl);
+    if (lk) IOLockFree(lk);
+    __atomic_store_n(&gImuRt.started, 0u, __ATOMIC_RELEASE);
+}
+
+extern "C" void tb376fc_imu_notify_wake(void) {
+    if (!imuEnterExternal()) return;
+    IOLock *sl = __atomic_load_n(&gImuRt.sleepLock, __ATOMIC_ACQUIRE);
+    if (sl) {
+        IOLockLock(sl);
+        __atomic_store_n(&gImuRt.wakePending, 1u, __ATOMIC_RELEASE);
+        IOLockWakeup(sl, const_cast<uint32_t *>(&gImuRt.stopping), false);
+        IOLockUnlock(sl);
+    }
+    imuLeaveExternal();
 }
 
 extern "C" int tb376fc_imu_get_stats(Tb376fcImuStats *out_stats) {
     if (!out_stats) return TB376FC_IMU_ERR_ARG;
-    if (gImuRt.lock) IOLockLock(gImuRt.lock);
+    if (!imuEnterExternal()) return TB376FC_IMU_ERR_DISABLED;
+    IOLock *lk = __atomic_load_n(&gImuRt.lock, __ATOMIC_ACQUIRE);
+    if (lk) IOLockLock(lk);
     *out_stats = gImuRt.stats;
-    if (gImuRt.lock) IOLockUnlock(gImuRt.lock);
+    if (lk) IOLockUnlock(lk);
+    imuLeaveExternal();
     return TB376FC_IMU_OK;
 }
 
@@ -2901,12 +3194,14 @@ extern "C" int tb376fc_imu_inject_accel_mg(int32_t ax_mg, int32_t ay_mg, int32_t
     if (absI32(ax_mg) > 16000 || absI32(ay_mg) > 16000 || absI32(az_mg) > 16000) {
         return TB376FC_IMU_ERR_RANGE;
     }
-    if (gImuRt.lock) IOLockLock(gImuRt.lock);
-    gImuRt.injectActive     = true;
+    if (!imuEnterExternal()) return TB376FC_IMU_ERR_DISABLED;
+    IOLock *lk = __atomic_load_n(&gImuRt.lock, __ATOMIC_ACQUIRE);
+    if (lk) IOLockLock(lk);
+    __atomic_store_n(&gImuRt.injectActive, 1u, __ATOMIC_RELEASE);
     gImuRt.injectAccelMg[0] = ax_mg;
     gImuRt.injectAccelMg[1] = ay_mg;
     gImuRt.injectAccelMg[2] = az_mg;
-    if (gImuRt.lock) IOLockUnlock(gImuRt.lock);
+    if (lk) IOLockUnlock(lk);
 
     Tb376fcImuSample s;
     imuZeroMem(&s, sizeof(s));
@@ -2917,6 +3212,7 @@ extern "C" int tb376fc_imu_inject_accel_mg(int32_t ax_mg, int32_t ay_mg, int32_t
     s.has_gyro    = 0u;
     s.source      = static_cast<uint8_t>(TB376FC_IMU_SRC_SW_INJECT);
     pushSampleToHid2(s, true);
+    imuLeaveExternal();
     return TB376FC_IMU_OK;
 }
 
@@ -2928,9 +3224,12 @@ extern "C" int tb376fc_imu_inject_orientation(uint8_t orient) {
 }
 
 extern "C" void tb376fc_imu_clear_injection(void) {
-    if (gImuRt.lock) IOLockLock(gImuRt.lock);
-    gImuRt.injectActive = false;
-    if (gImuRt.lock) IOLockUnlock(gImuRt.lock);
+    if (!imuEnterExternal()) return;
+    IOLock *lk = __atomic_load_n(&gImuRt.lock, __ATOMIC_ACQUIRE);
+    if (lk) IOLockLock(lk);
+    __atomic_store_n(&gImuRt.injectActive, 0u, __ATOMIC_RELEASE);
+    if (lk) IOLockUnlock(lk);
+    imuLeaveExternal();
     IOLog("[tb376fc-imu] injection cleared; resumed live IMU\n");
 }
 

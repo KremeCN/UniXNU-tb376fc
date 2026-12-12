@@ -150,7 +150,7 @@ struct Server {
             if (c.inCount < 1u || c.inLen[0] < 4u) return kAeeEbadparm;
             const uint32_t fd = tb376fc_imu_frpc::rd32(c.inPtr[0]);
             if (fd == 0u || fd > tb376fc_imu_vfs::kMaxFds || !vfs.fds[fd - 1u].used) return kAeeEbadf;
-            if (m == 3u) vfs.fds[fd - 1u].used = false;
+            if (m == 3u) (void)vfs.closeFd(fd);
             else if (m == 11u) { vfs.fds[fd - 1u].pos = 0u; vfs.fds[fd - 1u].eofFlag = false; }
             else if (m == 14u) { vfs.fds[fd - 1u].eofFlag = false; }
             return kAeeSuccess;
@@ -182,19 +182,24 @@ struct Server {
             const uint32_t len = tb376fc_imu_frpc::rd32(c.inPtr[0] + 4u);
             if (fd == 0u || fd > tb376fc_imu_vfs::kMaxFds || !vfs.fds[fd - 1u].used) return kAeeEbadf;
             tb376fc_imu_vfs::OpenFd &f = vfs.fds[fd - 1u];
-            uint32_t w = (len <= c.inLen[1]) ? len : c.inLen[1];
-            if (f.isScratch && f.writable) {
-                tb376fc_imu_vfs::ScratchFile &sf = vfs.scratch[f.targetIdx];
-                if (f.pos < tb376fc_imu_vfs::kScratchFileCap) {
-                    const uint32_t space = tb376fc_imu_vfs::kScratchFileCap - f.pos;
-                    const uint32_t toCopy = (w <= space) ? w : space;
-                    if (toCopy > 0u) tb376fc_imu_frpc::copyMem(sf.data + f.pos, c.inPtr[1], toCopy);
-                    f.pos += toCopy;
-                    if (f.pos > sf.size) sf.size = f.pos;
-                }
+            if (!f.isScratch || !f.writable) {
+                tb376fc_imu_frpc::wr32(outBufs[0] + 0u, 0u);
+                tb376fc_imu_frpc::wr32(outBufs[0] + 4u, 1u);
+                return kAeeEbadf;
             }
-            tb376fc_imu_frpc::wr32(outBufs[0] + 0u, w);
-            tb376fc_imu_frpc::wr32(outBufs[0] + 4u, 0u);
+            const uint32_t w = (len <= c.inLen[1]) ? len : c.inLen[1];
+            uint32_t written = 0u;
+            tb376fc_imu_vfs::ScratchFile &sf = vfs.scratch[f.targetIdx];
+            if (f.pos < tb376fc_imu_vfs::kScratchFileCap) {
+                const uint32_t space = tb376fc_imu_vfs::kScratchFileCap - f.pos;
+                const uint32_t toCopy = (w <= space) ? w : space;
+                if (toCopy > 0u) tb376fc_imu_frpc::copyMem(sf.data + f.pos, c.inPtr[1], toCopy);
+                f.pos += toCopy;
+                if (f.pos > sf.size) sf.size = f.pos;
+                written = toCopy;
+            }
+            tb376fc_imu_frpc::wr32(outBufs[0] + 0u, written);
+            tb376fc_imu_frpc::wr32(outBufs[0] + 4u, (written < w) ? 1u : 0u);
             return kAeeSuccess;
         }
         return handleAppsStdPart2(m, sc, c, outBufs, outLens);
@@ -202,16 +207,17 @@ struct Server {
     int32_t handleAppsStdPart2(uint32_t m, uint32_t sc, const tb376fc_imu_frpc::UnpackedCall &c,
                                uint8_t *outBufs[], const uint32_t outLens[]) {
         if (m == 8u || m == 10u || m == 12u || m == 13u) { /* ftell, flen, feof, ferror */
-            if (c.inCount < 1u || c.inLen[0] < 4u || c.outCount < 1u) return kAeeEbadparm;
+            const uint32_t needOut = (m == 10u) ? 8u : 4u;
+            if (c.inCount < 1u || c.inLen[0] < 4u || c.outCount < 1u || outLens[0] < needOut) return kAeeEbadparm;
             const uint32_t fd = tb376fc_imu_frpc::rd32(c.inPtr[0]);
             if (fd == 0u || fd > tb376fc_imu_vfs::kMaxFds || !vfs.fds[fd - 1u].used) return kAeeEbadf;
             const tb376fc_imu_vfs::OpenFd &f = vfs.fds[fd - 1u];
             uint32_t sz = 0u;
             (void)fdData(f, &sz);
-            if (m == 10u && outLens[0] >= 8u) tb376fc_imu_frpc::wr64(outBufs[0], static_cast<uint64_t>(sz));
-            else if (m == 8u && outLens[0] >= 4u) tb376fc_imu_frpc::wr32(outBufs[0], f.pos);
-            else if (m == 12u && outLens[0] >= 4u) tb376fc_imu_frpc::wr32(outBufs[0], f.eofFlag ? 1u : 0u);
-            else if (m == 13u && outLens[0] >= 4u) tb376fc_imu_frpc::wr32(outBufs[0], 0u);
+            if (m == 10u) tb376fc_imu_frpc::wr64(outBufs[0], static_cast<uint64_t>(sz));
+            else if (m == 8u) tb376fc_imu_frpc::wr32(outBufs[0], f.pos);
+            else if (m == 12u) tb376fc_imu_frpc::wr32(outBufs[0], f.eofFlag ? 1u : 0u);
+            else tb376fc_imu_frpc::wr32(outBufs[0], 0u);
             return kAeeSuccess;
         }
         if (m == 9u) { /* fseek */
@@ -374,6 +380,7 @@ struct Server {
         uint8_t *outPtrs[tb376fc_imu_frpc::kMaxReverseBufs];
         uint32_t outLens[tb376fc_imu_frpc::kMaxReverseBufs];
         uint32_t pos = 0u;
+        if (call.outCount > 0u && !outBufsDst) return kAeeEbadparm;
         for (uint32_t j = 0u; j < call.outCount; ++j) {
             uint32_t cap = call.outCap[j];
             if (cap > kMaxSingleOutSlice) return kAeeEbadparm;

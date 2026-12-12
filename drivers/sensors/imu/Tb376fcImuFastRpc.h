@@ -176,14 +176,16 @@ static inline bool unpackListenerInBufs(
     const uint32_t nIn = scInBufs(sc);
     const uint32_t nOut = scOutBufs(sc);
     if (nIn > kMaxReverseBufs || nOut > kMaxReverseBufs) return false;
+    if ((nIn > 0u || nOut > 0u) && !buf) return false;
     out->inCount = nIn;
     out->outCount = nOut;
     uint32_t pos = 0u;
     for (uint32_t i = 0u; i < nIn; ++i) {
-        if (pos + 4u > bufLen) return false;
+        if (bufLen < 4u || pos > bufLen - 4u) return false;
         const uint32_t l = rd32(buf + pos);
         pos += 4u;
         if (l > 0u) {
+            if (pos > UINT32_MAX - 7u) return false;
             pos = (pos + 7u) & ~7u;
             if (pos > bufLen || l > bufLen - pos) return false;
             out->inPtr[i] = buf + pos;
@@ -192,7 +194,7 @@ static inline bool unpackListenerInBufs(
         }
     }
     for (uint32_t j = 0u; j < nOut; ++j) {
-        if (pos + 4u > bufLen) return false;
+        if (bufLen < 4u || pos > bufLen - 4u) return false;
         out->outCap[j] = rd32(buf + pos);
         pos += 4u;
     }
@@ -211,10 +213,12 @@ static inline bool packListenerOutBufs(
     uint32_t pos = 0u;
     for (uint32_t j = 0u; j < outCount; ++j) {
         const uint32_t l = outLens ? outLens[j] : 0u;
-        if (pos + 4u > dstCap) return false;
+        if (dstCap < 4u || pos > dstCap - 4u) return false;
         wr32(dst + pos, l);
         pos += 4u;
         if (l > 0u) {
+            if (!outPtrs || !outPtrs[j]) return false;
+            if (pos > UINT32_MAX - 7u) return false;
             const uint32_t aligned = (pos + 7u) & ~7u;
             if (aligned > dstCap || l > dstCap - aligned) return false;
             while (pos < aligned) dst[pos++] = 0u;
@@ -235,6 +239,7 @@ static inline bool buildSmmuCb13PageTables(
         dmaBytes == 0u || (dmaBytes & 0xFFFull) != 0u || dmaBytes > 0x200000u) {
         return false;
     }
+    if (iovaBase > UINT32_MAX - (dmaBytes - 1u)) return false;
     /* Ensure range fits within one 2 MiB L2 block (e.g. 0x81000000..0x81040000) */
     if (((iovaBase + dmaBytes - 1u) >> 21) != (iovaBase >> 21)) return false;
     zeroMem(ptPoolVa, 0x3000u);

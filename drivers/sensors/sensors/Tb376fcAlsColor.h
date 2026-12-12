@@ -28,9 +28,9 @@ static inline uint64_t tb376fc_als_u64_div_to_f64_bits(uint64_t num, uint64_t de
     int exp = numMsb - denMsb;
 
     // Normalize num and den to compare num * 2^(-exp) vs den:
-    // Shift both up so leading bits align at bit 62 without overflow.
-    const uint64_t nNorm = num << (62 - numMsb);
-    const uint64_t dNorm = den << (62 - denMsb);
+    // Shift both so leading bits align at bit 62 without overflow or negative shifts (msb == 63).
+    const uint64_t nNorm = (numMsb <= 62) ? (num << (62 - numMsb)) : (num >> 1);
+    const uint64_t dNorm = (denMsb <= 62) ? (den << (62 - denMsb)) : (den >> 1);
     if (nNorm < dNorm) {
         exp -= 1;
     }
