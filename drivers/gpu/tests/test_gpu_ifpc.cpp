@@ -3505,6 +3505,87 @@ void testTouchActiveIdGuard() {
     assert(ifpc.oobHeld == 1u && hw.atomicOobHeld && govOut.tgtOpp == 5u && ifpcIdleMs == 0u);
 }
 
+void testAppExecCpuLaunchBoost() {
+    Tb376fcA825SmoothGovState st{};
+    Tb376fcA825SmoothGovOutput out{};
+
+    auto mkIn = [](uint64_t ms, uint32_t execSeq, int32_t cpuDc, int32_t gpuDc, int32_t pkgDc) {
+        Tb376fcA825SmoothGovInput in{};
+        in.nowNs = ms * 1000000ull;
+        in.tsensValid = true;
+        in.tsensCpuDeciC = cpuDc;
+        in.tsensGpuDeciC = gpuDc;
+        in.tsensMaxDeciC = pkgDc;
+        in.idleOppFloor = 1u;
+        in.idleBwFloor = 3u;
+        in.appExecSeq = execSeq;
+        return in;
+    };
+
+    // Baseline idle (post-boot, GPU idle > 500 ms) drops CPU to t0 and GPU to OPP 1
+    Tb376fcA825SmoothGovInput in0 = mkIn(300000ull, 0u, 450, 440, 460);
+    tb376fcA825EvalSmoothGovP14(&st, &in0, 0u, 200u, &out);
+    Tb376fcA825SmoothGovInput in1 = mkIn(300500ull, 0u, 450, 440, 460);
+    tb376fcA825EvalSmoothGovP14(&st, &in1, 0u, 200u, &out);
+    assert(out.tgtOpp == 1u && out.tgtBw == 3u && out.cpuTier == 0u && st.appExecBoostMs == 0u);
+
+    // Stock app execve() (e.g. Preferences cold launch) while GPU stays idle:
+    // CPU jumps immediately to t3 (LaunchTurbo) while GPU remains at OPP 1 / BW 3!
+    Tb376fcA825SmoothGovInput inExec = mkIn(300520ull, 1u, 450, 440, 460);
+    tb376fcA825EvalSmoothGovP14(&st, &inExec, 0u, 200u, &out);
+    assert(st.lastAppExecSeq == 1u && st.appExecBoostMs == kA825GovAppExecBoostMs);
+    assert(out.cpuTier == 3u && out.tgtOpp == 1u && out.tgtBw == 3u);
+
+    // Hold across 4000 ms of GPU-idle CPU-bound startup (t3 when cool)
+    uint64_t curMs = 300520ull;
+    for (uint32_t step = 0u; step < 8u; ++step) {
+        curMs += 500ull;
+        Tb376fcA825SmoothGovInput inHold = mkIn(curMs, 1u, 480, 440, 480);
+        tb376fcA825EvalSmoothGovP14(&st, &inHold, 0u, 200u, &out);
+        assert(out.cpuTier == 3u && out.tgtOpp == 1u && out.tgtBw == 3u);
+    }
+    assert(st.appExecBoostMs == 500u);
+
+    // Thermal guard still strictly bounds app-exec boost:
+    //   CPU >= 72 C -> turboThermalBlocked -> t2 (ActiveEff); CPU >= 80 C -> t1 (ThermalCap)
+    curMs += 200ull;
+    Tb376fcA825SmoothGovInput inWarm = mkIn(curMs, 1u, 730, 500, 730);
+    tb376fcA825EvalSmoothGovP14(&st, &inWarm, 0u, 200u, &out);
+    assert(out.turboThermalBlocked && out.cpuTier == 2u && out.tgtOpp == 1u);
+
+    curMs += 200ull;
+    Tb376fcA825SmoothGovInput inHot = mkIn(curMs, 1u, 805, 500, 805);
+    tb376fcA825EvalSmoothGovP14(&st, &inHot, 0u, 200u, &out);
+    assert(out.thermalCapped && out.cpuTier == 1u && out.tgtOpp == 1u);
+
+    // After 4500 ms total elapsed, boost expires and CPU returns to t0 IDLE
+    curMs += 200ull;
+    Tb376fcA825SmoothGovInput inExp = mkIn(curMs, 1u, 450, 440, 460);
+    tb376fcA825EvalSmoothGovP14(&st, &inExp, 0u, 200u, &out);
+    assert(st.appExecBoostMs == 0u);
+    curMs += 20ull;
+    Tb376fcA825SmoothGovInput inPost = mkIn(curMs, 1u, 450, 440, 460);
+    tb376fcA825EvalSmoothGovP14(&st, &inPost, 0u, 200u, &out);
+    assert(out.cpuTier == 0u && out.tgtOpp == 1u && out.tgtBw == 3u);
+
+    // S2Idle immediately clears active app-exec boost AND absorbs background execs during sleep
+    curMs += 20ull;
+    Tb376fcA825SmoothGovInput inExec2 = mkIn(curMs, 2u, 450, 440, 460);
+    tb376fcA825EvalSmoothGovP14(&st, &inExec2, 0u, 200u, &out);
+    assert(out.cpuTier == 3u && st.appExecBoostMs == kA825GovAppExecBoostMs);
+
+    curMs += 20ull;
+    Tb376fcA825SmoothGovInput inSleep = mkIn(curMs, 3u, 450, 440, 460);
+    tb376fcA825EvalSmoothGovP14(&st, &inSleep, 2u, 200u, &out);
+    assert(out.cpuTier == 0u && out.tgtOpp == 1u && st.appExecBoostMs == 0u && st.lastAppExecSeq == 3u);
+
+    // Waking later without a new exec does NOT replay the sleep-absorbed exec
+    curMs += 500ull;
+    Tb376fcA825SmoothGovInput inAwakeNoExec = mkIn(curMs, 3u, 450, 440, 460);
+    tb376fcA825EvalSmoothGovP14(&st, &inAwakeNoExec, 0u, 200u, &out);
+    assert(st.appExecBoostMs == 0u && out.cpuTier == 0u && out.tgtOpp == 1u);
+}
+
 }  // namespace
 
 int main() {
@@ -3529,6 +3610,7 @@ int main() {
     testSecondaryOpenTurnipWait();
     testCamPaceAndTier2Bw11();
     testTouchActiveIdGuard();
-    std::printf("PASS: Adreno 825 GPU IFPC (modes 0/1/2A/2B Non-IFPC CX Slumber + Warm-Wake No-SECVID-TSB/HFI-Check/gmuBuf-Zero/cx_st=930..936, GPU-WAKE-BOOST-01, BOOT-02 512M-BootScrub, Multi-Tier 74/78/81/83C + Decoupled cpuSevere/gpuSevere + Tier2-BW11 + CamPace 250ms/45ms + TouchActiveIdGuard + CPU80/75C + BootPkg78C + PackedCap, OVF-TRIM-30s/512M/S2Idle+Concurrent, F2-02 Cold-Boot EPSS<68C/64C-Hyst + S2-03 Autoloop 5s + MultiRun-PMAP-WCOMB + PoolBeforeOvf + SecondaryOpenWait, 100x+50x soak) ASan+UBSan\n");
+    testAppExecCpuLaunchBoost();
+    std::printf("PASS: Adreno 825 GPU IFPC (modes 0/1/2A/2B Non-IFPC CX Slumber + Warm-Wake No-SECVID-TSB/HFI-Check/gmuBuf-Zero/cx_st=930..936, GPU-WAKE-BOOST-01, AppExecCpuLaunchBoost, BOOT-02 512M-BootScrub, Multi-Tier 74/78/81/83C + Decoupled cpuSevere/gpuSevere + Tier2-BW11 + CamPace 250ms/45ms + TouchActiveIdGuard + CPU80/75C + BootPkg78C + PackedCap, OVF-TRIM-30s/512M/S2Idle+Concurrent, F2-02 Cold-Boot EPSS<68C/64C-Hyst + S2-03 Autoloop 5s + MultiRun-PMAP-WCOMB + PoolBeforeOvf + SecondaryOpenWait, 100x+50x soak) ASan+UBSan\n");
     return 0;
 }

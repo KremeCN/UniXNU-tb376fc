@@ -1531,6 +1531,7 @@ static constexpr uint32_t kA825GovStepdownHoldMs       = 200u;
 static constexpr uint32_t kA825GovIdleTransMs          = 250u;
 static constexpr uint32_t kA825GovIdleCoolMs           = 500u;
 static constexpr uint32_t kA825GovWakeBoostMs          = 600u;  // GPU-WAKE-BOOST-01: 600 ms opp10 burst on S2Idle wake
+static constexpr uint32_t kA825GovAppExecBoostMs       = 4500u; // Hold CPU turbo across pre-AGX cold app startup (Settings/Safari/Freeform)
 static constexpr uint32_t kA825GovHeavyCompMinIbs      = 8u;    // Heavy compositor submit IB1 count pre-boost threshold
 static constexpr uint32_t kA825GovHeavyCompMinDwords   = 16384u; // Heavy compositor submit total dwords pre-boost threshold
 
@@ -1628,6 +1629,12 @@ static inline uint32_t tb376fcA825PackWarmHfiDiag(
            ((pwrClkPost & 0xffu) << 24);
 }
 
+#if defined(KERNEL) && !defined(TB376FC_A825_HOST_TEST)
+extern "C" {
+extern volatile uint32_t tb376fc_stock_apps_launched __attribute__((weak_import));
+}
+#endif
+
 struct Tb376fcA825SmoothGovInput {
     uint64_t nowNs;
     bool     touchActive;
@@ -1643,6 +1650,7 @@ struct Tb376fcA825SmoothGovInput {
     int32_t  tsensGpuDeciC;
     uint32_t idleOppFloor;
     uint32_t idleBwFloor;
+    uint32_t appExecSeq;
 };
 
 struct Tb376fcA825SmoothGovState {
@@ -1658,6 +1666,8 @@ struct Tb376fcA825SmoothGovState {
     bool     gpuThermalMid;
     bool     gpuThermalCapped;
     bool     severeThermal;
+    uint32_t lastAppExecSeq;
+    uint32_t appExecBoostMs;
 };
 
 struct Tb376fcA825SmoothGovOutput {
@@ -1742,11 +1752,20 @@ static inline void tb376fcA825EvalSmoothGovP14(
     const uint32_t idleOpp = (in->idleOppFloor >= 1u && in->idleOppFloor <= 5u) ? in->idleOppFloor : 1u;
     const uint32_t idleBw  = (in->idleBwFloor  >= 1u && in->idleBwFloor  <= 6u) ? in->idleBwFloor  : 3u;
 
+    uint32_t curExecSeq = in->appExecSeq;
+#if defined(KERNEL) && !defined(TB376FC_A825_HOST_TEST)
+    if (curExecSeq == 0u && &tb376fc_stock_apps_launched != nullptr) {
+        curExecSeq = __atomic_load_n(&tb376fc_stock_apps_launched, __ATOMIC_ACQUIRE);
+    }
+#endif
+
     // S2Idle immediate park (DISPLAY_BLANKED=2 or QUIESCED=3): drop GPU->OPP1 & CPU->Idle!
     if (s2idleState == 2u || s2idleState == 3u) {
         st->idleMs = kA825GovIdleCoolMs;
         st->heavyHoldMs = 0u;
         st->wakeBoostMs = 0u;
+        st->lastAppExecSeq = curExecSeq;
+        st->appExecBoostMs = 0u;
         st->curOpp = idleOpp;
         st->curBw = idleBw;
         out->tgtOpp = idleOpp;
@@ -1766,6 +1785,16 @@ static inline void tb376fcA825EvalSmoothGovP14(
         st->idleMs = 0u;
     }
 
+    // Arm a CPU-only launch boost on stock app execve() so CPU-bound pre-Metal app
+    // startup (e.g. Preferences/Freeform/Safari) does not collapse to 614/787 MHz
+    // after 500 ms of GPU idle before the app opens AGXDeviceUserClient.
+    const bool appExecArmedNow = (curExecSeq != st->lastAppExecSeq);
+    if (appExecArmedNow) {
+        st->lastAppExecSeq = curExecSeq;
+        st->appExecBoostMs = kA825GovAppExecBoostMs;
+    }
+    const bool cpuLaunchBoost = in->launchTurboActive || (st->appExecBoostMs > 0u);
+
     const uint32_t turboTier = st->turboThermalBlocked ? 2u : 3u;  // ActiveEff vs LaunchTurbo
     uint32_t tgtOpp = st->curOpp ? st->curOpp : 5u;
     uint32_t tgtBw  = st->curBw  ? st->curBw  : 7u;
@@ -1774,7 +1803,7 @@ static inline void tb376fcA825EvalSmoothGovP14(
     const bool active = in->touchActive || in->gpuBusy || (in->recentGpuUs > 0u) || in->heavyCompHint;
     if (active) {
         st->idleMs = 0u;
-        cpuTier = (in->touchActive || in->launchTurboActive) ? turboTier : 2u;
+        cpuTier = (in->touchActive || cpuLaunchBoost) ? turboTier : 2u;
 
         const uint32_t thOpp8  = in->touchActive ? 3000u : 3400u;
         const uint32_t thOpp10 = in->touchActive ? 4800u : 5000u;
@@ -1841,7 +1870,7 @@ static inline void tb376fcA825EvalSmoothGovP14(
 
         if (st->idleMs >= kA825GovIdleCoolMs) {
             st->heavyHoldMs = 0u;
-            if (in->launchTurboActive) {
+            if (cpuLaunchBoost) {
                 cpuTier = turboTier;
             } else if (coldBootFloor) {
                 cpuTier = 2u;  // kA825CpuTierActiveEff
@@ -1851,7 +1880,7 @@ static inline void tb376fcA825EvalSmoothGovP14(
             tgtOpp = idleOpp;
             tgtBw  = idleBw;
         } else if (st->idleMs >= kA825GovIdleTransMs) {
-            cpuTier = in->launchTurboActive ? turboTier : 2u;
+            cpuTier = cpuLaunchBoost ? turboTier : 2u;
             if (st->heavyHoldMs > 0u && st->curOpp > 5u) {
                 tgtOpp = (st->curOpp > 8u) ? 8u : st->curOpp;
                 tgtBw  = (tgtOpp >= 8u) ? 9u : 7u;
@@ -1861,7 +1890,7 @@ static inline void tb376fcA825EvalSmoothGovP14(
                 tgtBw  = 6u;
             }
         } else {
-            cpuTier = in->launchTurboActive ? turboTier : 2u;
+            cpuTier = cpuLaunchBoost ? turboTier : 2u;
             if (st->heavyHoldMs > 0u && st->curOpp > 5u) {
                 tgtOpp = st->curOpp;
                 tgtBw  = st->curBw;
@@ -1881,6 +1910,10 @@ static inline void tb376fcA825EvalSmoothGovP14(
         if (!in->wakingFromSleep) {
             st->wakeBoostMs = (st->wakeBoostMs > dtMs) ? (st->wakeBoostMs - dtMs) : 0u;
         }
+    }
+
+    if (st->appExecBoostMs > 0u && !appExecArmedNow) {
+        st->appExecBoostMs = (st->appExecBoostMs > dtMs) ? (st->appExecBoostMs - dtMs) : 0u;
     }
 
     // Hard thermal safety envelope (< 85 C guaranteed!)
