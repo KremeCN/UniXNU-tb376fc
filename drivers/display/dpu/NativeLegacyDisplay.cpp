@@ -8,6 +8,7 @@
 #include "NativeGOPWire.h"
 #include "NativeHalfCodes.h"
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOWorkLoop.h>
@@ -23,6 +24,8 @@
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
 #include <pexpert/pexpert.h>
+#include <sys/errno.h>
+#include <sys/sysctl.h>
 #include "Tb376fcDisplayCore.h"
 #include "fbcap_codec.h"
 #include "Tb376fcPrecleanProbe.h"
@@ -43,6 +46,7 @@ __attribute__((weak)) void tb376fc_touch_on_display_post_reset_fw_load(void) {}
 __attribute__((weak)) void tb376fc_audio_notify_wake(void) {}
 __attribute__((weak)) void tb376fc_bt_notify_wake(void) {}
 __attribute__((weak)) void tb376fc_vpu_notify_s2idle(uint32_t s2idle_state) { (void)s2idle_state; }
+extern void tb376fc_a1_s2idle_sync_power_state(uint32_t s2idle_state, uint32_t wake_reason) __attribute__((weak_import));
 __attribute__((weak)) int tb376fc_sdcard_notify_sleep(bool sleeping) { (void)sleeping; return 0; }
 __attribute__((weak, noinline)) uint32_t tb376fc_dp_ext_is_active(void) { return 0u; }
 volatile uint32_t tb376fc_display_dsi_ulps = 0u;
@@ -80,6 +84,7 @@ void tb376fc_fbcap_arm_flips(uint32_t tag1, uint32_t dFlips1, uint32_t tag2, uin
 bool tb376fc_fbcap_capture_now(uint32_t tag);
 uint32_t tb376fc_fbcap_finalize(void);
 }
+static void tb376fcFbCapSysctlRegisterIfAllowed(void);
 namespace {
 // FBCAP001 lossless scanout capture state: STRICTLY ZERO memory allocated
 // unless tb376fc_fbcap_init() is explicitly invoked during verification!
@@ -100,6 +105,9 @@ static uint32_t gFbCapArmTag1 = 0u;
 static uint32_t gFbCapArmFlip1 = 0u;
 static uint32_t gFbCapArmTag2 = 0u;
 static uint32_t gFbCapArmFlip2 = 0u;
+static volatile uint32_t gFbCapInitBusy = 0u;
+static uint32_t gDirectPendingStride = 0u;
+static bool gDirectDeferredBootFlip = false;
 // P9 respring / sleep-wake reconciliation state (file-scope: 0 impact on NativeLegacyDisplay C2 size!)
 static uint64_t gTb376fcLastPowerOffNs = 0ull;
 static uint32_t gTb376fcClientOpenedSinceSleep = 0u;
@@ -1545,7 +1553,13 @@ static void tb376fcDpuSetS2IdlePark(bool park) {
         if (park) {
             __atomic_add_fetch(&tb376fc_dpu_s2idle_parks, 1u, __ATOMIC_RELAXED);
         }
-        tb376fc_vpu_notify_s2idle(nextState);
+        // Route through EPSS syncLk so SmartBattery/VPU/EPSS observe transitions in strict
+        // serialized order and display wake unparks CPU/L3 immediately (0 ms lag).
+        if (&tb376fc_a1_s2idle_sync_power_state != nullptr) {
+            tb376fc_a1_s2idle_sync_power_state(nextState, 0U);
+        } else {
+            tb376fc_vpu_notify_s2idle(nextState);
+        }
     }
 }
 
@@ -3202,7 +3216,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         self->mdp[kCtlFlush/4]=mask;
     }
     void flip(uint32_t iova,uint32_t stride,uint32_t *outPreFrame=nullptr) {
-        shownStride=stride;
+        gDirectPendingStride=stride;
         if(!mdp) {if(outPreFrame)*outPreFrame=0u;return;}
         const Tb376fcDispFlipOps ops={
             this,
@@ -3438,6 +3452,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(us>native_legacy_direct[4])native_legacy_direct[4]=us;
         native_legacy_direct[5]=native_legacy_direct[5]+us;
         shownSlot=pendingSlot;pendingSlot=-1;
+        shownStride=gDirectPendingStride;
         promotePendingToShownScanout();
         const uint32_t totFlips=native_legacy_direct[0];
         if (gFbCapArmFlip1 != 0u && static_cast<int32_t>(totFlips - gFbCapArmFlip1) >= 0) {
@@ -3496,10 +3511,12 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     }
     // Back to the boot loader's memory synchronously (used only during stop / timeout teardown).
     void directToBoot() {
+        gDirectDeferredBootFlip=false;
         if(!directOn || directBoot)return;
         flip(kBootIova,kBootStride);directBoot=true;shownSlot=-1;
         native_legacy_direct[8]=native_legacy_direct[8]+1;
         for(unsigned i=0u;i<150u && mdp && (mdp[kCtlFlush/4]&0x3u)!=0u;++i)IODelay(100);
+        shownStride=kBootStride;
     }
     // Tear-free transition to off-screen kBootIova AFTER bootMapping pixels have finished rendering:
     // keeps scanoutShownSurf pinned until latchTick() confirms VSYNC latch.
@@ -3675,11 +3692,14 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                             if(tb376fc_promo_hw_commit_vfp(&hwOps,curVt,120u,gTb376fcDpuDfps.cfg120,60u,&revAnchor)) {
                                 gDispPromo.dbClearPending=1u;
                                 gDispPromo.switchFrameAnchor=revAnchor;
+                                gDispPromo.currentHz=120u;
+                                gTb376fcDpuDfps.curHz=120u;
+                                tb376fc_dfps_active_hz=120u;
+                                applyProMotionPllReanchor(120u,nowTicks,curLine);
+                            } else {
+                                IOLog("[tb376fc-promo] WARN fault rollback 120Hz commit failed; keeping %uHz\n",
+                                      static_cast<unsigned>(gDispPromo.currentHz));
                             }
-                            gDispPromo.currentHz=120u;
-                            gTb376fcDpuDfps.curHz=120u;
-                            tb376fc_dfps_active_hz=120u;
-                            applyProMotionPllReanchor(120u,nowTicks,curLine);
                         }
                         tb376fcDispPromoSyncTelemetry();
                         IOLog("[tb376fc-promo] FAULT latch120 uf=(%u,%u) skew=%u flt=%u\n",
@@ -3824,12 +3844,22 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             if(gTb376fcDpuDfps.valid!=0u && gTb376fcDpuDfps.curHz>=30u && self->vsyncHz!=gTb376fcDpuDfps.curHz) {
                 self->applyProMotionPllReanchor(gTb376fcDpuDfps.curHz,mach_absolute_time(),0u);
             }
+            if(gDirectDeferredBootFlip) {
+                gDirectDeferredBootFlip=false;
+                if(self->directOn && !self->directBoot && self->isPanelHardwareAwake()) {
+                    self->directToBoot();
+                }
+                self->releasePendingScanoutSurface();
+                self->releaseShownScanoutSurface();
+                self->shownSlot=-1;
+            }
             self->armVsync();
             self->rearmProMotionTimerLocked(false);
             if(self->fenceTimer && (self->earlyFenceActive || self->fenceFor!=nullptr)) {
                 self->fenceTimer->setTimeoutUS(self->fencePollUs());
             }
             if(self->latchTimer && (self->latchPending || self->latchRequest!=nullptr)) {
+                self->latchStart=mach_absolute_time();
                 gTb376fcLatchCoarseUsed=true;
                 self->latchTimer->setTimeoutUS(kLatchPollUs);
             }
@@ -4028,6 +4058,7 @@ public:
         publishOneLayer();
         setProperty("NativeSandboxGrantProcess","backboardd,SpringBoard");
         startVsync();startDirect();startProMotionTimer();
+        tb376fcFbCapSysctlRegisterIfAllowed();
         if (!fenceTimer) {
             if (IOWorkLoop *fl = getWorkLoop()) {
                 fenceTimer = IOTimerEventSource::timerEventSource(this, &NativeLegacyDisplay::fenceFired);
@@ -4439,12 +4470,24 @@ public:
         __atomic_store_n(&gTb376fcFenceWaitArmed,0u,__ATOMIC_RELEASE);
         if(fenceTimer)fenceTimer->cancelTimeout();
         if(latchTimer)latchTimer->cancelTimeout();
-        if(scanoutShownSurf || scanoutPendingSurf) {
-            if(directOn && !directBoot && isPanelHardwareAwake())directToBoot();
+        if(directOn && !directBoot) {
+            if(isPanelHardwareAwake()) {
+                directToBoot();
+                releasePendingScanoutSurface();
+                releaseShownScanoutSurface();
+                shownSlot=-1;
+                gDirectDeferredBootFlip=false;
+            } else {
+                // Panel/DPU is asleep: keep live-scanning slot & surface refs pinned until wake
+                // flips back to kBootIova, preventing directSlot() from unmapping active DMA PTEs.
+                gDirectDeferredBootFlip=true;
+            }
+        } else {
             releasePendingScanoutSurface();
             releaseShownScanoutSurface();
+            shownSlot=-1;
+            gDirectDeferredBootFlip=false;
         }
-        shownSlot=-1;
         earlyFenceActive=false;earlyFenceSlot=-1;earlyFenceSince=0;lastFrameGpuWaitUs=0;emaGpuWaitUs=0;lastFenceOutstanding=0;lastThrottledReq=nullptr;
         latchPending=false;latchRetired=false;latchRequest=nullptr;pendingSlot=-1;
         fenceFor=nullptr;fenceTarget=0;fenceSince=0;fenceCaptured=false;fenceSlow=false;traceGpuComplete=false;
@@ -4950,15 +4993,33 @@ public:
 #undef LEAF
 };
 OSDefineMetaClassAndStructors(NativeLegacyDisplay,IOMobileFramebufferLegacy)
-extern "C" void native_legacy_direct_snapshot(void) {if(gDirectDisplay)gDirectDisplay->snapshot();}
+extern "C" void native_legacy_direct_snapshot(void) {
+    NativeLegacyDisplay *disp = gDirectDisplay;
+    if (!disp) return;
+    if (IOWorkLoop *wl = disp->getWorkLoop()) {
+        (void)wl->runAction([](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
+            static_cast<NativeLegacyDisplay *>(owner)->snapshot();
+            return kIOReturnSuccess;
+        }, disp);
+    } else {
+        disp->snapshot();
+    }
+}
 extern "C" bool tb376fc_fbcap_init(void) {
-    if (!gFbCapBuf) {
+    while (__atomic_exchange_n(&gFbCapInitBusy, 1u, __ATOMIC_ACQ_REL) != 0u) {
+        IOSleep(1u);
+    }
+    uint8_t *newBuf = nullptr;
+    uint32_t newCap = 0u;
+    IOBufferMemoryDescriptor *newDesc = nullptr;
+    IOMemoryMap *newMap = nullptr;
+    if (__atomic_load_n(&gFbCapBuf, __ATOMIC_ACQUIRE) == nullptr) {
         // Tier 1: 128 MiB single contiguous VA via IOMallocAligned (kernel_map KMA_DATA_SHARED,
         // scattered physical pages, bypasses ARM64 kIOPageableMaxAllocSize=96 MiB in IOLib.cpp).
         void *aligned = IOMallocAligned(static_cast<vm_size_t>(kFbCapTargetBytes), 16384u);
         if (aligned) {
-            gFbCapBuf = static_cast<uint8_t *>(aligned);
-            gFbCapCap = kFbCapTargetBytes;
+            newBuf = static_cast<uint8_t *>(aligned);
+            newCap = kFbCapTargetBytes;
         } else {
             IOLog("[tb376fc-fbcap] WARN aligned 128MiB null; trying pageable\n");
             // Tier 2 & 3 fallback: 96 MiB (exact ARM64 kIOPageableMaxAllocSize) -> 64 MiB (7/7 proven).
@@ -4966,7 +5027,7 @@ extern "C" bool tb376fc_fbcap_init(void) {
             const IOOptionBits opts = static_cast<IOOptionBits>(kIODirectionInOut) |
                                       static_cast<IOOptionBits>(kIOMemoryPageable) |
                                       static_cast<IOOptionBits>(kIOMapDefaultCache);
-            for (uint32_t fi = 0u; fi < 2u && !gFbCapBuf; ++fi) {
+            for (uint32_t fi = 0u; fi < 2u && !newBuf; ++fi) {
                 const uint32_t tryBytes = fallbackSizes[fi];
                 IOBufferMemoryDescriptor *d = IOBufferMemoryDescriptor::inTaskWithOptions(
                     nullptr, opts, static_cast<vm_size_t>(tryBytes), 4096u);
@@ -4987,51 +5048,101 @@ extern "C" bool tb376fc_fbcap_init(void) {
                     IOLog("[tb376fc-fbcap] WARN map %uB failed\n", tryBytes);
                     continue;
                 }
-                gFbCapDesc = d;
-                gFbCapMap = m;
-                gFbCapBuf = reinterpret_cast<uint8_t *>(m->getVirtualAddress());
-                gFbCapCap = tryBytes;
+                newDesc = d;
+                newMap = m;
+                newBuf = reinterpret_cast<uint8_t *>(m->getVirtualAddress());
+                newCap = tryBytes;
             }
-            if (!gFbCapBuf) {
+            if (!newBuf) {
                 IOLog("[tb376fc-fbcap] ERR alloc 128/96/64MiB failed\n");
+                __atomic_store_n(&gFbCapInitBusy, 0u, __ATOMIC_RELEASE);
                 return false;
             }
         }
     }
-    if (&tb376fc_cache_ready != nullptr) {
-        __atomic_store_n(&tb376fc_cache_ready, 0u, __ATOMIC_RELEASE);
-    }
-    gFbCapBuf[0] = 'F'; gFbCapBuf[1] = 'B'; gFbCapBuf[2] = 'C'; gFbCapBuf[3] = 'A';
-    gFbCapBuf[4] = 'P'; gFbCapBuf[5] = '0'; gFbCapBuf[6] = '0'; gFbCapBuf[7] = '1';
-    fbcapWriteLe32(gFbCapBuf + 8u, kFbCapStreamHdrBytes);
-    fbcapWriteLe32(gFbCapBuf + 12u, 0u);
-    gFbCapUsed = kFbCapStreamHdrBytes;
-    gFbCapFrames = 0u;
-    gFbCapArmFlip1 = 0u;
-    gFbCapArmFlip2 = 0u;
-    IOLog("[tb376fc-fbcap] INIT ok cap=%u\n", gFbCapCap);
-    tb376fcLogPrecleanFb(false);
-    if (__atomic_exchange_n(&gPrecleanReady, 0u, __ATOMIC_ACQ_REL) == 1u) {
-        if (gPrecleanFrmPtr && gPrecleanFrmBytes > kFbCapFrameHdrBytes &&
-            gPrecleanFrmBytes <= (gFbCapCap - gFbCapUsed)) {
-            uint8_t * const dst = gFbCapBuf + gFbCapUsed;
-            const uint8_t * const src = gPrecleanFrmPtr;
-            for (uint32_t i = 0u; i < gPrecleanFrmBytes; ++i) {
-                dst[i] = src[i];
-            }
-            const uint32_t idx = gFbCapFrames;
-            gFbCapUsed += gPrecleanFrmBytes;
-            gFbCapFrames = idx + 1u;
-            fbcapWriteLe32(gFbCapBuf + 8u, gFbCapUsed);
-            fbcapWriteLe32(gFbCapBuf + 12u, gFbCapFrames);
-            IOLog("[tb376fc-fbcap] cap #%u tag=%u slot=255 fl=0 bytes=%u us=%u (%ux%u)\n",
-                  idx, TB376FC_PRECLEAN_FBCAP_TAG, gPrecleanFrmBytes, gPrecleanCapUs,
-                  gPrecleanCapW, gPrecleanCapH);
-        } else {
-            IOLog("[tb376fc-fbcap] WARN tag=%u preclean skipped (bytes=%u)\n",
-                  TB376FC_PRECLEAN_FBCAP_TAG, gPrecleanFrmBytes);
+    struct FbCapInitArgs {
+        uint8_t *buf;
+        uint32_t cap;
+        IOBufferMemoryDescriptor *desc;
+        IOMemoryMap *map;
+        uint32_t installedCap;
+        bool precleanCopied;
+        bool precleanSkipped;
+        uint32_t precleanIdx;
+        uint32_t precleanBytes;
+        uint32_t precleanUs;
+        uint32_t precleanW;
+        uint32_t precleanH;
+    } args = { newBuf, newCap, newDesc, newMap, 0u, false, false, 0u, 0u, 0u, 0u, 0u };
+    auto commitAction = [](OSObject *, void *a0, void *, void *, void *) -> IOReturn {
+        FbCapInitArgs *a = static_cast<FbCapInitArgs *>(a0);
+        if (!gFbCapBuf && a->buf) {
+            gFbCapDesc = a->desc;
+            gFbCapMap = a->map;
+            gFbCapCap = a->cap;
+            __atomic_store_n(&gFbCapBuf, a->buf, __ATOMIC_RELEASE);
         }
-        tb376fcFreePrecleanCapBuf();
+        if (!gFbCapBuf) return kIOReturnNoMemory;
+        if (&tb376fc_cache_ready != nullptr) {
+            __atomic_store_n(&tb376fc_cache_ready, 0u, __ATOMIC_RELEASE);
+        }
+        gFbCapBuf[0] = 'F'; gFbCapBuf[1] = 'B'; gFbCapBuf[2] = 'C'; gFbCapBuf[3] = 'A';
+        gFbCapBuf[4] = 'P'; gFbCapBuf[5] = '0'; gFbCapBuf[6] = '0'; gFbCapBuf[7] = '1';
+        fbcapWriteLe32(gFbCapBuf + 8u, kFbCapStreamHdrBytes);
+        fbcapWriteLe32(gFbCapBuf + 12u, 0u);
+        gFbCapUsed = kFbCapStreamHdrBytes;
+        gFbCapFrames = 0u;
+        gFbCapArmFlip1 = 0u;
+        gFbCapArmFlip2 = 0u;
+        a->installedCap = gFbCapCap;
+        if (__atomic_exchange_n(&gPrecleanReady, 0u, __ATOMIC_ACQ_REL) == 1u) {
+            if (gPrecleanFrmPtr && gPrecleanFrmBytes > kFbCapFrameHdrBytes &&
+                gPrecleanFrmBytes <= (gFbCapCap - gFbCapUsed)) {
+                uint8_t * const dst = gFbCapBuf + gFbCapUsed;
+                const uint8_t * const src = gPrecleanFrmPtr;
+                for (uint32_t i = 0u; i < gPrecleanFrmBytes; ++i) {
+                    dst[i] = src[i];
+                }
+                const uint32_t idx = gFbCapFrames;
+                gFbCapUsed += gPrecleanFrmBytes;
+                gFbCapFrames = idx + 1u;
+                fbcapWriteLe32(gFbCapBuf + 8u, gFbCapUsed);
+                fbcapWriteLe32(gFbCapBuf + 12u, gFbCapFrames);
+                a->precleanCopied = true;
+                a->precleanIdx = idx;
+                a->precleanBytes = gPrecleanFrmBytes;
+                a->precleanUs = gPrecleanCapUs;
+                a->precleanW = gPrecleanCapW;
+                a->precleanH = gPrecleanCapH;
+            } else {
+                a->precleanSkipped = true;
+                a->precleanBytes = gPrecleanFrmBytes;
+            }
+            tb376fcFreePrecleanCapBuf();
+        }
+        return kIOReturnSuccess;
+    };
+    NativeLegacyDisplay *disp = gDirectDisplay;
+    IOWorkLoop *wl = disp ? disp->getWorkLoop() : nullptr;
+    IOReturn commitRc = kIOReturnSuccess;
+    if (wl) {
+        commitRc = wl->runAction(commitAction, disp, &args);
+    } else {
+        commitRc = commitAction(nullptr, &args, nullptr, nullptr, nullptr);
+    }
+    __atomic_store_n(&gFbCapInitBusy, 0u, __ATOMIC_RELEASE);
+    if (commitRc != kIOReturnSuccess) {
+        return false;
+    }
+    IOLog("[tb376fc-fbcap] INIT ok cap=%u\n", args.installedCap);
+    tb376fcLogPrecleanFb(false);
+    if (args.precleanCopied) {
+        IOLog("[tb376fc-fbcap] cap #%u tag=%u slot=255 fl=0 bytes=%u us=%u (%ux%u)\n",
+              args.precleanIdx, TB376FC_PRECLEAN_FBCAP_TAG, args.precleanBytes, args.precleanUs,
+              args.precleanW, args.precleanH);
+    } else if (args.precleanSkipped) {
+        IOLog("[tb376fc-fbcap] WARN tag=%u preclean skipped (bytes=%u)\n",
+              TB376FC_PRECLEAN_FBCAP_TAG, args.precleanBytes);
     }
     return true;
 }
@@ -5087,6 +5198,91 @@ extern "C" uint32_t tb376fc_fbcap_finalize(void) {
     }
     IOLog("[tb376fc-fbcap] READY frames=%u bytes=%u\n", readyFrames, readyBytes);
     return readyBytes;
+}
+namespace {
+static IOLock *gFbCapSysctlLock = nullptr;
+static uint32_t gFbCapSysctlReg = 0u;
+
+static bool tb376fcFbCapSysctlAllowedKernel(void) {
+    uint32_t fbcapArg = 0u;
+    uint32_t e2eProbeArg = 0u;
+    (void)PE_parse_boot_argn("tb376fc-fbcap", &fbcapArg, sizeof(fbcapArg));
+    (void)PE_parse_boot_argn("tb376fc-e2e-probe", &e2eProbeArg, sizeof(e2eProbeArg));
+    return tb376fcDispFbCapSysctlAllowed(fbcapArg, e2eProbeArg);
+}
+
+static int tb376fcFbCapSnapSysctl(
+    struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req) {
+    (void)oidp;
+    (void)arg1;
+    (void)arg2;
+    if (!tb376fcFbCapSysctlAllowedKernel()) {
+        return EPERM;
+    }
+    const int curFrames = static_cast<int>(__atomic_load_n(&gFbCapFrames, __ATOMIC_ACQUIRE));
+    int newVal = curFrames;
+    int changed = 0;
+    const int err = sysctl_io_number(req, curFrames, sizeof(int), &newVal, &changed);
+    if (err != 0 || changed == 0) {
+        return err;
+    }
+    uint32_t tag = 0u;
+    const uint32_t cmd = tb376fcDispFbCapSysctlDecodeCmd(static_cast<int32_t>(newVal), &tag);
+    if (cmd == TB376FC_DISP_FBCAP_CMD_INVALID) {
+        return EINVAL;
+    }
+    if (gFbCapSysctlLock != nullptr) {
+        IOLockLock(gFbCapSysctlLock);
+    }
+    int rc = 0;
+    if (cmd == TB376FC_DISP_FBCAP_CMD_INIT) {
+        if (&tb376fc_cache_pull_busy != nullptr &&
+            __atomic_load_n(&tb376fc_cache_pull_busy, __ATOMIC_ACQUIRE) != 0u) {
+            rc = EBUSY;
+        } else if (!tb376fc_fbcap_init()) {
+            rc = ENOMEM;
+        }
+    } else if (cmd == TB376FC_DISP_FBCAP_CMD_CAPTURE) {
+        if (!gFbCapBuf) {
+            rc = ENODEV;
+        } else if (!tb376fc_fbcap_capture_now(tag)) {
+            rc = EIO;
+        }
+    } else if (cmd == TB376FC_DISP_FBCAP_CMD_FINALIZE) {
+        if (tb376fc_fbcap_finalize() == 0u) {
+            rc = ENODEV;
+        }
+    }
+    if (gFbCapSysctlLock != nullptr) {
+        IOLockUnlock(gFbCapSysctlLock);
+    }
+    return rc;
+}
+
+static struct sysctl_oid gOidFbCapSnap = {};
+}  // namespace
+
+static void tb376fcFbCapSysctlRegisterIfAllowed(void) {
+    if (!tb376fcFbCapSysctlAllowedKernel()) {
+        return;
+    }
+    if (__atomic_exchange_n(&gFbCapSysctlReg, 1u, __ATOMIC_ACQ_REL) != 0u) {
+        return;
+    }
+    gFbCapSysctlLock = IOLockAlloc();
+    gOidFbCapSnap.oid_parent  = &sysctl__kern_children;
+    gOidFbCapSnap.oid_number  = OID_AUTO;
+    gOidFbCapSnap.oid_kind    = CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2;
+    gOidFbCapSnap.oid_arg1    = nullptr;
+    gOidFbCapSnap.oid_arg2    = 0;
+    gOidFbCapSnap.oid_name    = "tb376fc_fbcap_snap";
+    gOidFbCapSnap.oid_handler = tb376fcFbCapSnapSysctl;
+    gOidFbCapSnap.oid_fmt     = "I";
+    gOidFbCapSnap.oid_descr   = "TB376FC verify-only framebuffer capture trigger";
+    gOidFbCapSnap.oid_version = SYSCTL_OID_VERSION;
+    gOidFbCapSnap.oid_refcnt  = 0;
+    sysctl_register_oid(&gOidFbCapSnap);
+    IOLog("[tb376fc-fbcap] sysctl kern.tb376fc_fbcap_snap registered (verify-only)\n");
 }
 IOService *native_legacy_display_allocate(void) {return new NativeLegacyDisplay;}
 extern "C" void native_legacy_gpu_complete(void *display,int status) {if(display)static_cast<NativeLegacyDisplay *>(display)->gpuComplete(status);}
