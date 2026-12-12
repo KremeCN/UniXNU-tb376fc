@@ -524,7 +524,7 @@ static inline uint32_t tb376fc_bt_stream_hold_ms(
     return TB376FC_BT_STREAM_HOLD_SLEEP_CTRL_MS;
 }
 
-/* S2-01: Track in-flight UART HCI commands and clear the S2Idle control-only
+/* Track in-flight UART HCI commands and clear the S2Idle control-only
  * stream hold early once the controller's HCI Event 0x0E (Command Complete) or
  * 0x0F (Command Status) arrives and no further TX commands remain queued/in-flight.
  * Awake, active ACL/HID/Pen data traffic, and active SCO paths NEVER clear early. */

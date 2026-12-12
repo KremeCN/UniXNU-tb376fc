@@ -963,7 +963,7 @@ void testWcSafeMemHelpers() {
 }
 
 void testStandbyPollCoalescingHelpers() {
-    // S2-03 part 4: autoloopControl sleeps 5000 ms whenever asleep (even with loop-timeout>0),
+    // Standby poll coalescing: autoloopControl sleeps 5000 ms whenever asleep (even with loop-timeout>0),
     // and stays 1000 ms unchanged while awake!
     assert(tb376fcA825AutoloopSleepMs(0u, true) == 5000u);
     assert(tb376fcA825AutoloopSleepMs(0u, false) == 1000u);
@@ -3993,6 +3993,6 @@ int main() {
     testMetal120HzTuning();
     testAutoloopZeroHzParkAndDirectWake();
     testDcvsAndWatchZeroHzS2IdlePark();
-    std::printf("PASS: Adreno 825 GPU IFPC (modes 0/1/2A/2B Non-IFPC CX Slumber + Warm-Wake No-SECVID-TSB/HFI-Check/gmuBuf-Zero/cx_st=930..936, GPU-WAKE-BOOST-01, AppExecCpuLaunchBoost, Metal120HzTuning, Autoloop-0Hz-Park+DirectWake, DCVS+Watch-0Hz-S2IdlePark, BOOT-02 512M-BootScrub, Multi-Tier 74/78/81/83C + Decoupled cpuSevere/gpuSevere + Tier2-BW11 + CamPace 250ms/45ms + TouchActiveIdGuard + CPU80/75C + BootPkg78C + PackedCap, OVF-TRIM-30s/512M/S2Idle+Concurrent, F2-02 Cold-Boot EPSS<68C/64C-Hyst + S2-03 Autoloop 5s + MultiRun-PMAP-WCOMB + PoolBeforeOvf + SecondaryOpenWait, 100x+50x soak) ASan+UBSan\n");
+    std::printf("PASS: Adreno 825 GPU IFPC (modes 0/1/2A/2B Non-IFPC CX Slumber + Warm-Wake No-SECVID-TSB/HFI-Check/gmuBuf-Zero/cx_st=930..936, GPU-WAKE-BOOST-01, AppExecCpuLaunchBoost, Metal120HzTuning, Autoloop-0Hz-Park+DirectWake, DCVS+Watch-0Hz-S2IdlePark, BOOT-02 512M-BootScrub, Multi-Tier 74/78/81/83C + Decoupled cpuSevere/gpuSevere + Tier2-BW11 + CamPace 250ms/45ms + TouchActiveIdGuard + CPU80/75C + BootPkg78C + PackedCap, OVF-TRIM-30s/512M/S2Idle+Concurrent, F2-02 Cold-Boot EPSS<68C/64C-Hyst + Autoloop 5s + MultiRun-PMAP-WCOMB + PoolBeforeOvf + SecondaryOpenWait, 100x+50x soak) ASan+UBSan\n");
     return 0;
 }

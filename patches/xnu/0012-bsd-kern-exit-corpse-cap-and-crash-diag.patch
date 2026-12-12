@@ -28,7 +28,7 @@ new file mode 100644
 +
 +#define TB376FC_LIBXPC_CODE_BENIGN_FILTER ((uint64_t)3ULL)
 +
-+/* Clamp `tb376fc-corpse-cap=<N>` boot-arg identically to P8/TB376FC (0..32). */
++/* Clamp `tb376fc-corpse-cap=<N>` boot-arg to safe bounds (0..32). */
 +static inline int
 +tb376fc_crash_diag_clamp_cap(uint32_t raw_boot_arg)
 +{

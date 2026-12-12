@@ -183,8 +183,26 @@ HYGIENE_RULES: tuple[tuple[str, str, re.Pattern[str]], ...] = (
         "internal development track tag",
         re.compile(
             r"(?<![A-Za-z0-9_])Track\s+"
-            r"(?:P\d+(?:-[A-Za-z0-9]+)?|\d+|Stage\s+[0-9A-Za-z]+|Bug\s+\d+|ZERO-GHOSTING)"
+            r"(?:P\d+(?:-[A-Za-z0-9]+)?|[A-Z]\d+|[A-F](?=\b)|\d+|Stage\s+[0-9A-Za-z]+|Bug\s+\d+|ZERO-GHOSTING)"
             r"(?![A-Za-z0-9_])"
+        ),
+    ),
+    (
+        "sprint-wave-code",
+        "internal wave subsystem tag",
+        re.compile(
+            r"(?<![A-Za-z0-9_])W[1-9][A-Za-z]?-"
+            r"(?:SOC|GPU|USB|WIFI|DISP|TOUCH|CAM|AUD|SD|BT|PWR|DP|BOOT|CORE)"
+            r"(?![A-Za-z0-9_])"
+        ),
+    ),
+    (
+        "sprint-step-tag",
+        "internal standby-step or bare phase-item tag",
+        re.compile(
+            r"(?:(?<![A-Za-z0-9_])S2-[0-9]{2}(?![A-Za-z0-9_]))"
+            r"|(?:(?<![A-Za-z0-9_])P[0-2]-\d+(?![A-Za-z0-9_]))"
+            r"|(?:(?<![A-Za-z0-9_])P[5-9]/)"
         ),
     ),
     (

@@ -164,7 +164,7 @@ diff --git a/bsd/vfs/kpi_vfs.c b/bsd/vfs/kpi_vfs.c
  	}
  
 +	/*
-+	 * TB376FC Track D (tb376fc-no-false-purge=1): prevent CacheDelete/deleted
++	 * TB376FC (tb376fc-no-false-purge=1): prevent CacheDelete/deleted
 +	 * false-lowdisk purge storms (desired_amt ~1.86 GiB on our 1 GiB RAM disk)
 +	 * from deleting freshly rendered iconservices / system caches while real
 +	 * free space is >= 128 MiB. Real <128 MiB purges and ENOSPC stay intact.
@@ -1383,7 +1383,7 @@ diff --git a/bsd/vfs/vfs_vnops.c b/bsd/vfs/vfs_vnops.c
   */
 +
 +/* =========================================================================
-+ * TB376FC Track B Follow-Up: Icon-Cache VFS Probe (`tb376fc-icon-vfs`)
++ * TB376FC Icon-Cache VFS Probe (`tb376fc-icon-vfs`)
 + *   Mode 0: disabled
 + *   Mode 1 (default): track iconservicesagent/iconservicesd & Preferences
 + *                     store opens/writes/writable-closes + non-empty sizes
@@ -1900,7 +1900,7 @@ diff --git a/bsd/vfs/vfs_vnops.c b/bsd/vfs/vfs_vnops.c
 +}
 +
 +/* =========================================================================
-+ * TB376FC Track B Follow-Up (#275): RAM-Disk Log/Crash Write Guard (`tb376fc-cap-logd`)
++ * TB376FC RAM-Disk Log/Crash Write Guard (`tb376fc-cap-logd`)
 + *   Prevents `logd` (`Persist/tracev3`), `logd_helper` (`/db/uuidtext/` ~430 MiB boot storm),
 + *   and `ReportCrash`/`osanalytics` from filling our 1-2 GiB volatile RAM `disk1s1` to ENOSPC.
 + *   Swallows bulk writes cleanly in `vn_write()` (`uio_update` + `fg_offset += len`, returns 0)

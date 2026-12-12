@@ -99,16 +99,16 @@ diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
 +		printf("\n================ [tb376fc-disp-active] TB376FC A+B BRINGUP STATUS ================\n");
 +		printf("[tb376fc-disp-active] VIDEO  %lux%lu stride=%lu pa=0x%lx depth=%lu\n",
 +		    v.v_width, v.v_height, v.v_rowBytes, v.v_baseAddr, v.v_depth);
-+		printf("[tb376fc-disp-active] P1-1   dpu_probe=%d reloc=%d pa=0x%llx iova=0x%08x bl_ready=%u chip=%u lvl=%u svc=%u/%u\n",
++		printf("[tb376fc-disp-active] DPU    dpu_probe=%d reloc=%d pa=0x%llx iova=0x%08x bl_ready=%u chip=%u lvl=%u svc=%u/%u\n",
 +		    tb376fc_dpu_probe_status, tb376fc_dpu_relocate_status,
 +		    (unsigned long long)tb376fc_dpu_relocated_pa, (unsigned)tb376fc_dpu_relocated_iova,
 +		    (unsigned)tb376fc_bl_ready, (unsigned)tb376fc_bl_chip_kind, (unsigned)tb376fc_bl_level,
 +		    (unsigned)tb376fc_bl_svc_registered, (unsigned)tb376fc_bl_svc_meta_spoofed);
-+		printf("[tb376fc-disp-active] P1-2   usb_probe=%d start=%d conn=%u cfg=%u spd=%u smmu_faults=%u\n",
++		printf("[tb376fc-disp-active] USB    usb_probe=%d start=%d conn=%u cfg=%u spd=%u smmu_faults=%u\n",
 +		    tb376fc_usb_probe_status, tb376fc_usb_start_status,
 +		    (unsigned)tb376fc_usb_connected, (unsigned)tb376fc_usb_configured,
 +		    (unsigned)tb376fc_usb_speed, (unsigned)tb376fc_usb_smmu_faults);
-+		printf("[tb376fc-disp-active] P1-3   keys_probe=%d psci=%u chord=%u mask=0x%x\n",
++		printf("[tb376fc-disp-active] KEYS   keys_probe=%d psci=%u chord=%u mask=0x%x\n",
 +		    tb376fc_keys_probe_status, (unsigned)tb376fc_keys_psci_installed,
 +		    (unsigned)tb376fc_keys_reboot_chord_enabled, (unsigned)tb376fc_keys_pressed_mask);
 +		printf("[tb376fc-disp-active] holding 8s for visual capture...\n");

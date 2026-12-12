@@ -1354,7 +1354,7 @@ extern "C" int tb376fc_dp_geni_se3_enable_clocks_gpio(const Tb376fcDpMmioOps *mm
 
 // ----------------------------------------------------------------------------
 // XPU-Safe Open-Drain TLMM GPIO 60 (SDA) / GPIO 61 (SCL) Bit-Bang I2C Master
-//   - Proven 100% XPU-safe on TB376FC SM8735P (same pattern as P7/AW882xx
+//   - Proven 100% XPU-safe on TB376FC SM8735P (same pattern as AW882xx
 //     on GPIO 12/13 when QUPv3_1 SE has GENI_IF_DISABLE_RO=1 GSI-only firmware).
 //   - ZERO touches to 0x00a8c000 GENI FIFO/GSI MMIO!
 //   - Strictly open-drain (OE=1/OUT=0 for LOW; OE=0/PULL-UP+I2C_PULL for HIGH),

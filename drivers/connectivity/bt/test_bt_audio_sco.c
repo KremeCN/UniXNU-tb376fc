@@ -1347,7 +1347,7 @@ static void test_s2idle_poll_backoff_and_sleep_diag_gate(void) {
     assert(tb376fc_bt_worker_idle_wait_us_ex(1u, 0u, 1u, 1u, 0u, 0u, 0u, 1u) == 1000u);
     assert(tb376fc_bt_worker_idle_wait_us_ex(1u, 0u, 1u, 0u, 12u, 0u, 0u, 0u) == 1000u);
     assert(tb376fc_bt_worker_idle_wait_us_ex(1u, 0u, 1u, 0u, 0u, 8u, 0u, 0u) == 1000u);
-    /* Pending LE connect/establishment: 150 ms when no active link (S2-01), responsive 40 ms when active link exists */
+    /* Pending LE connect/establishment: 150 ms when no active link, responsive 40 ms when active link exists */
     assert(tb376fc_bt_worker_idle_wait_us_ex(1u, 0u, 1u, 0u, 0u, 0u, 1u, 0u) == TB376FC_BT_IDLE_WAIT_SLEEP_BUSY_IDLE_US);
     assert(tb376fc_bt_worker_idle_wait_us_ex(1u, 0u, 1u, 0u, 0u, 0u, 1u, 0u) == 150000u);
     assert(tb376fc_bt_worker_idle_wait_us_ex(1u, 0u, 1u, 0u, 0u, 0u, 1u, 1u) == TB376FC_BT_IDLE_WAIT_SLEEP_BUSY_US);
@@ -1642,7 +1642,7 @@ static void test_vsc_audit_non_spoofing_spam_and_s2idle_hold(void) {
     assert(rlen == 7u && rd_le16(rx + 4u) == 0xFE29u && rx[6] == 0x0Cu);
     assert(ls.cc_err == 1u);
 
-    /* 10e. S2Idle stream-hold window: 500 ms awake or active ACL/SCO data; 8 ms sleep control-only (S2-01) */
+    /* 10e. S2Idle stream-hold window: 500 ms awake or active ACL/SCO data; 8 ms sleep control-only */
     assert(tb376fc_bt_stream_hold_ms(0u, 0u) == TB376FC_BT_STREAM_HOLD_AWAKE_MS);
     assert(tb376fc_bt_stream_hold_ms(0u, 1u) == TB376FC_BT_STREAM_HOLD_AWAKE_MS);
     assert(tb376fc_bt_stream_hold_ms(1u, 1u) == TB376FC_BT_STREAM_HOLD_AWAKE_MS);
@@ -2291,12 +2291,12 @@ static void test_bt_batch4_boot_wait_policy(void) {
 }
 
 /* ============================================================================
- * Suite 14: S2-01 BT S2Idle 1 kHz Storm Quiesce
+ * Suite 14: BT S2Idle 1 kHz Storm Quiesce
  *   - S2Idle control-VSC hold: 4000 us x 8 ms (<= 2 polls) + early clear on 0x0E/0x0F
  *   - S2Idle le_pending with active_conn_count == 0 -> 150 ms (active link keeps 40 ms)
  *   - Awake, active ACL/HID/Pen data, and active SCO poll timing 100% unchanged
  * ============================================================================ */
-static void test_bt_s2_01_bt_s2idle_1khz_storm_quiesce(void) {
+static void test_bt_s2idle_1khz_storm_quiesce(void) {
     /* 14a. S2Idle control-VSC burst uses 4000 us cadence x 8 ms hold (<= 2 polls vs 20 at 1 kHz) */
     assert(TB376FC_BT_IDLE_WAIT_SLEEP_CTRL_US == 4000u);
     assert(TB376FC_BT_STREAM_HOLD_SLEEP_CTRL_MS == 8u);
@@ -2889,7 +2889,7 @@ int main(void) {
     test_bt_hfp_01_02_03_ev3_cts_recovery_and_wrap();
     test_bt_bt_wifi_coex_throttle_and_scan_reconf();
     test_bt_batch4_boot_wait_policy();
-    test_bt_s2_01_bt_s2idle_1khz_storm_quiesce();
+    test_bt_s2idle_1khz_storm_quiesce();
     test_sco_reseg_shrink_underflow_and_equal_guard();
     test_sco_cvsd_pipelined_nocp_sync_changed_and_acl_orphan_cleanup();
     test_s2idle_disconnected_rx_gate_le_est_expiry_and_msbc_clamp();

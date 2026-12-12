@@ -250,7 +250,7 @@ diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
  
 +#include "tb376fc_jetsam_policy.h"
 +
-+/* TB376FC Track B + jetsam-policy: boot-arg tb376fc-jetsam-relax=<0|1> (default 1).
++/* TB376FC jetsam-policy: boot-arg tb376fc-jetsam-relax=<0|1> (default 1).
 + *   0 = stock J820 Jetsam (15 MiB inactive hard limit on iconservicesagent)
 + *   1 = raise iconservicesagent/iconservicesd limits to >=1024 MiB non-fatal,
 + *       Preferences/SpringBoard/backboardd to >=768 MiB non-fatal inactive,

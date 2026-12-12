@@ -211,7 +211,7 @@ static inline uint32_t tb376fc_usb_vbus_effective_major_tier(uint32_t raw_tier) 
 }
 
 /*
- * Exact W2A-USB enable gate:
+ * Exact VBUS-track enable gate:
  *   - Explicit tb376fc-usb-vbus-track=0 -> 0 (ALWAYS bypasses to exact DWC3 behavior)
  *   - Explicit tb376fc-usb-vbus-track=1 (or nonzero) -> 1
  *   - Unset tb376fc-usb-vbus-track -> 1 iff tb376fc-a1-tier >= 2 (incl. 31/32), else 0 (default OFF)

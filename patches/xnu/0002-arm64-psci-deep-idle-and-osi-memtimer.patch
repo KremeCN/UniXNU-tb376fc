@@ -6,14 +6,14 @@ new file mode 100644
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent */
 +/*
 + * Lenovo Xiaoxin Pad Pro 13 (Lenovo TB376FC, Qualcomm SM8735P / TUNAP)
-+ * TB376FC Track A1 Tier 4 — Pure-Logic Standby SoC Power Header
++ * TB376FC Standby Tier 4 — Pure-Logic Standby SoC Power Header
 + *
 + * Strictly freestanding ISO C11 (-pedantic) + C++17 compatible:
 + *   - 0 floating-point / SIMD instructions
 + *   - 0 libc builtins (_memcpy/_memset/_bzero avoided via explicit loops)
 + *   - 0 dynamic allocations
 + *
-+ * Covers all 3 Track A1 Tier-4 (W2B-SOC) levers:
++ * Covers all 3 Standby Tier-4 SoC power levers:
 + *   1. Audio refcounted cx/mx/xo RPMh sleep release & wake re-vote
 + *      (gated on tb376fc-a1-tier >= 4, strict invariant cxCollapseAllowed == 0
 + *       whenever usb_online == 1, structural firewall blocking mxc.lvl/ldob2/ldob4/mmcx/MM0).
@@ -4896,7 +4896,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
 -		 * fall back to WFI.
 -		 */
 -		Idle_context();
-+		/* Track A1 Tier-4: staged PSCI CPU_SUSPEND (4A-1 retention / 4B-1 secondary PC)
++		/* Standby Tier-4: staged PSCI CPU_SUSPEND (4A-1 retention / 4B-1 secondary PC)
 +		 * when tb376fc-psci-idle >= 1; falls back immediately to WFI Idle_context(). */
 +		if (tb376fc_psci_try_idle() == false) {
 +			/* If WFE recommendation absent, or WFE deadline
