@@ -30,11 +30,16 @@ struct FakeVpuHw {
     uint32_t smcMpv = 0u;
     uint32_t smcShut = 0u;
     bool injectPscOnDecode = true;
+    uint32_t pscInjectWidth = 1280u;
+    uint32_t pscInjectHeight = 720u;
     Tb376fcVpuHfiRings *simRings = nullptr;
     Tb376fcVpuMmioOps *simMmio = nullptr;
     uint32_t simRespSeq = 100u;
     uint32_t internalBufMask = 0u;
     uint32_t dpbBufCount = 0u;
+    std::vector<uint32_t> dpbIndicesSeen;
+    std::vector<uint32_t> dpbSizesSeen;
+    uint32_t openCmds = 0u;
     bool seenPersistPortBs = false;
     bool seenSubInProp = false;
     bool seenSubOutProp = false;
@@ -104,6 +109,7 @@ struct FakeVpuHw {
                 }
                 if (m.primary_type == TB376FC_VPU_HFI_CMD_OPEN) {
                     /* Verify exact msm_video.ko HFI_CMD_OPEN layout: header.sid=0, payload=u32 sid */
+                    openCmds += 1u;
                     assert(m.session_id == 0u);
                     assert(cmdBytes >= sizeof(Tb376fcVpuHfiHeader) + sizeof(Tb376fcVpuHfiPacket) + 4u);
                     std::memcpy(&rspSid, cmdBuf + sizeof(Tb376fcVpuHfiHeader) + sizeof(Tb376fcVpuHfiPacket), 4u);
@@ -160,6 +166,8 @@ struct FakeVpuHw {
                 assert(seenStartRaw);
                 assert((m.done_buf.flags & TB376FC_VPU_HFI_BUF_FLAG_CB_NON_SEC_PXL) != 0u);
                 dpbBufCount += 1u;
+                dpbIndicesSeen.push_back(m.done_buf.index);
+                dpbSizesSeen.push_back(m.done_buf.buffer_size);
             } else if (m.primary_type == TB376FC_VPU_HFI_CMD_BUFFER && m.has_buffer_done &&
                        m.done_buf.type >= TB376FC_VPU_HFI_BUF_BIN &&
                        m.done_buf.type <= TB376FC_VPU_HFI_BUF_PERSIST) {
@@ -185,7 +193,7 @@ struct FakeVpuHw {
                     assert(tb376fc_iris_vpu_hfi_pkt_append(
                                rspBuf, sizeof(rspBuf), TB376FC_VPU_HFI_MSG_EVENT_NOTIFY, TB376FC_VPU_HFI_FLAG_FW_PSC,
                                TB376FC_VPU_HFI_PAYLOAD_NONE, TB376FC_VPU_HFI_PORT_BITSTREAM, simRespSeq++, nullptr, 0u) == TB376FC_VPU_OK);
-                    uint32_t packed = (1280u << 16) | 720u;
+                    uint32_t packed = (pscInjectWidth << 16) | (pscInjectHeight & 0xffffu);
                     assert(tb376fc_iris_vpu_hfi_pkt_append(
                                rspBuf, sizeof(rspBuf), TB376FC_VPU_HFI_PROP_BITSTREAM_RES, 0u,
                                TB376FC_VPU_HFI_PAYLOAD_32_PACKED, TB376FC_VPU_HFI_PORT_BITSTREAM, simRespSeq++, &packed, 4u) == TB376FC_VPU_OK);
@@ -835,6 +843,248 @@ static void testSuite7BootRollbackTimeoutAndFwUpload() {
     }
 }
 
+static void testSuite8ConcurrencyCloseRecoveryAndMultiPsc() {
+    std::vector<uint8_t> fw(8192u, 0u);
+    auto wr16 = [&](size_t off, uint16_t v) {
+        fw[off] = static_cast<uint8_t>(v & 0xffu);
+        fw[off + 1u] = static_cast<uint8_t>((v >> 8u) & 0xffu);
+    };
+    auto wr32 = [&](size_t off, uint32_t v) {
+        for (size_t i = 0u; i < 4u; ++i) fw[off + i] = static_cast<uint8_t>((v >> (i * 8u)) & 0xffu);
+    };
+    fw[0] = 0x7fu; fw[1] = 'E'; fw[2] = 'L'; fw[3] = 'F';
+    fw[4] = 1u; fw[5] = 1u; fw[6] = 1u;
+    wr16(16u, 2u); wr16(18u, 40u); wr32(20u, 1u); wr32(24u, 0x00100000u);
+    wr32(28u, 52u); wr16(40u, 52u); wr16(42u, 32u); wr16(44u, 2u);
+    wr32(52u + 4u, 0x1000u); wr32(52u + 8u, 0x000ff000u); wr32(52u + 12u, 0x000ff000u);
+    wr32(52u + 16u, 0x100u); wr32(52u + 20u, 0x100u); wr32(52u + 24u, 0x02000000u); wr32(52u + 28u, 0x1000u);
+    const size_t ph1 = 84u;
+    wr32(ph1 + 0u, 1u); wr32(ph1 + 4u, 0x1100u); wr32(ph1 + 8u, 0x00100000u); wr32(ph1 + 12u, 0x00100000u);
+    wr32(ph1 + 16u, 0x0800u); wr32(ph1 + 20u, 0x1000u); wr32(ph1 + 24u, 0x08000005u); wr32(ph1 + 28u, 0x1000u);
+    fw[0x1000u] = 0xa5u; fw[0x1100u] = 0x5au;
+
+    struct SimDpbPoolMgr {
+        struct Pool {
+            bool inUse = false;
+            uint32_t sessionId = 0u;
+            uint32_t gen = 0u;
+            uint32_t slotBytes = 0u;
+        };
+        enum : uint32_t { kCap = TB376FC_VPU_MAX_SESSIONS * 2u }; /* 8 pools (matches Tb376fcVpu.cpp) */
+        Pool pools[kCap];
+        uint32_t nextGen = 0u;
+        uint64_t nextIova = 0x50000000ull;
+        uint32_t acquireCalls = 0u;
+        uint32_t releaseCalls = 0u;
+        uint32_t supersededReleaseCalls = 0u;
+        uint32_t supersededPoolsFreed = 0u;
+        uint32_t livePools = 0u;
+        uint32_t peakPools = 0u;
+
+        static int acquireFn(void *raw, uint32_t sid, uint32_t slotCount, uint32_t slotBytes, Tb376fcVpuDpbSlot *outSlots) {
+            auto *m = static_cast<SimDpbPoolMgr *>(raw);
+            m->acquireCalls += 1u;
+            Pool *p = nullptr;
+            for (uint32_t i = 0u; i < kCap; ++i) {
+                if (!m->pools[i].inUse) { p = &m->pools[i]; break; }
+            }
+            if (!p) return TB376FC_VPU_ERR_NOMEM;
+            p->inUse = true;
+            p->sessionId = sid;
+            p->gen = ++m->nextGen;
+            p->slotBytes = slotBytes;
+            m->livePools += 1u;
+            if (m->livePools > m->peakPools) m->peakPools = m->livePools;
+            for (uint32_t d = 0u; d < slotCount; ++d) {
+                outSlots[d].iova = m->nextIova;
+                outSlots[d].bytes = slotBytes;
+                outSlots[d].reserved = 0u;
+                m->nextIova += static_cast<uint64_t>(slotBytes);
+            }
+            return TB376FC_VPU_OK;
+        }
+        static void releaseFn(void *raw, uint32_t sid) {
+            auto *m = static_cast<SimDpbPoolMgr *>(raw);
+            m->releaseCalls += 1u;
+            for (uint32_t i = 0u; i < kCap; ++i) {
+                if (m->pools[i].inUse && m->pools[i].sessionId == sid) {
+                    m->pools[i] = Pool{};
+                    m->livePools -= 1u;
+                }
+            }
+        }
+        static void releaseSupersededFn(void *raw, uint32_t sid) {
+            auto *m = static_cast<SimDpbPoolMgr *>(raw);
+            m->supersededReleaseCalls += 1u;
+            uint32_t newestGen = 0u;
+            for (uint32_t i = 0u; i < kCap; ++i) {
+                if (m->pools[i].inUse && m->pools[i].sessionId == sid && m->pools[i].gen > newestGen) {
+                    newestGen = m->pools[i].gen;
+                }
+            }
+            for (uint32_t i = 0u; i < kCap; ++i) {
+                if (m->pools[i].inUse && m->pools[i].sessionId == sid && m->pools[i].gen < newestGen) {
+                    m->pools[i] = Pool{};
+                    m->livePools -= 1u;
+                    m->supersededPoolsFreed += 1u;
+                }
+            }
+        }
+    };
+
+    FakeVpuHw hw;
+    hw.injectPscOnDecode = false;
+    Tb376fcVpuMmioOps mmio{};
+    mmio.ctx = &hw; mmio.read32 = simRead32; mmio.write32 = simWrite32; mmio.allow_writes = true;
+    mmio.smmu_hw_map = simSmmuHwMap; mmio.smmu_hw_unmap = simSmmuHwUnmap;
+    Tb376fcVpuSmcOps smc{};
+    smc.ctx = &hw; smc.pas_is_supported = simPasSup; smc.pas_init_image = simPasInit;
+    smc.pas_mem_setup = simPasMem; smc.pas_auth_and_reset = simPasAuth; smc.pas_shutdown = simPasShut;
+    smc.mem_protect_video_var = simMemProtectVideoVar; smc.allow_mutating = true;
+
+    SimDpbPoolMgr dpbMgr;
+    Tb376fcVpuDpbOps dpbOps = {
+        &dpbMgr, &SimDpbPoolMgr::acquireFn, &SimDpbPoolMgr::releaseFn, &SimDpbPoolMgr::releaseSupersededFn
+    };
+    tb376fc_iris_vpu_ctrl_set_dpb_ops(&dpbOps);
+
+    Tb376fcVpuController ctrl{};
+    assert(tb376fc_iris_vpu_ctrl_init(&ctrl, TB376FC_VPU_BOOT_ACTIVE, &mmio, &smc) == TB376FC_VPU_OK);
+    hw.simRings = &ctrl.rings;
+    hw.simMmio = &ctrl.mmio;
+
+    std::vector<uint8_t> meta(65536u, 0u);
+    std::vector<uint8_t> carveout(TB376FC_VPU_CARVEOUT_SIZE, 0u);
+    std::vector<uint8_t> uc(TB376FC_VPU_HFI_UC_REGION_BYTES, 0u);
+    assert(tb376fc_iris_vpu_ctrl_boot_fw(
+               &ctrl, fw.data(), fw.size(),
+               meta.data(), 0xa1000000ull, meta.size(),
+               carveout.data(), TB376FC_VPU_CARVEOUT_BASE, carveout.size(),
+               uc.data(), 0xa2000000ull, uc.size()) == TB376FC_VPU_OK);
+    ctrl.scratch_pa = 0xa5000000ull;
+    ctrl.scratch_bytes = TB376FC_VPU_SCRATCH_MIN_BYTES;
+
+    const uint8_t h264Idr[] = {0, 0, 0, 1, 0x67, 0x42, 0xc0, 0x1f, 0, 0, 0, 1, 0x65, 0x88, 0x84, 0x00};
+    std::vector<uint8_t> outBuf4k(16u * 1024u * 1024u, 0u);
+
+    /* Case A: Concurrent session guard prevents 2nd session from colliding on global ctrl->scratch_iova. */
+    Tb376fcVpuSessionConfig cfg480{
+        TB376FC_VPU_CODEC_H264, 640u, 480u, TB376FC_VPU_COLOR_NV12_LINEAR, TB376FC_VPU_WORK_MODE_2STAGE, 0u
+    };
+    Tb376fcVpuSessionInfo s1{}, s2{};
+    assert(tb376fc_iris_vpu_ctrl_create_session(&ctrl, 42u, &cfg480, &s1) == TB376FC_VPU_OK);
+    assert(hw.openCmds == 1u && dpbMgr.livePools == 1u);
+    assert(ctrl.sessions[0].dpb_next_base_index == TB376FC_VPU_DPB_SLOT_COUNT);
+    assert(tb376fc_iris_vpu_ctrl_create_session(&ctrl, 99u, &cfg480, &s2) == TB376FC_VPU_ERR_BUSY);
+    assert(hw.openCmds == 1u); /* Zero HFI_CMD_OPEN sent when busy! */
+    assert(dpbMgr.livePools == 1u);
+
+    /* Case B: Multi-PSC adaptive-bitrate growth 480p -> 720p -> 1080p -> 4K (+ shrink + 9-step ABR stress). */
+    const struct { uint32_t w; uint32_t h; } pscSteps[] = {
+        { 1280u, 720u },
+        { 1920u, 1080u },
+        { 3840u, 2160u },
+    };
+    for (uint32_t k = 0u; k < 3u; ++k) {
+        hw.injectPscOnDecode = true;
+        hw.pscInjectWidth = pscSteps[k].w;
+        hw.pscInjectHeight = pscSteps[k].h;
+        Tb376fcVpuDecodeResult res{};
+        assert(tb376fc_iris_vpu_ctrl_decode_frame(
+                   &ctrl, s1.session_id, h264Idr, 0xa3000000ull, sizeof(h264Idr),
+                   outBuf4k.data(), 0xa4000000ull, static_cast<uint32_t>(outBuf4k.size()),
+                   1000ull * (k + 1u), TB376FC_VPU_HFI_BUF_FLAG_KEYFRAME, &res) == TB376FC_VPU_OK);
+        assert(res.psc_changed == 1u && res.width == pscSteps[k].w && res.height == pscSteps[k].h);
+        assert(ctrl.sessions[0].dpb_next_base_index == (k + 2u) * TB376FC_VPU_DPB_SLOT_COUNT);
+        assert(dpbMgr.livePools == 1u); /* Superseded pool freed immediately after PSC flush! */
+    }
+    assert(hw.dpbIndicesSeen.size() == 16u);
+    for (uint32_t idx = 0u; idx < 16u; ++idx) {
+        assert(hw.dpbIndicesSeen[idx] == idx); /* Strictly unique DPB indices 0..15 — ZERO collisions! */
+    }
+    assert(dpbMgr.peakPools == 2u && dpbMgr.supersededPoolsFreed == 3u);
+
+    /* Resolution shrink 4K -> 1080p reuses existing 4K DPB pool without realloc or baseIndex bump. */
+    const uint32_t prevAcq = dpbMgr.acquireCalls;
+    hw.injectPscOnDecode = true;
+    hw.pscInjectWidth = 1920u;
+    hw.pscInjectHeight = 1080u;
+    {
+        Tb376fcVpuDecodeResult res{};
+        assert(tb376fc_iris_vpu_ctrl_decode_frame(
+                   &ctrl, s1.session_id, h264Idr, 0xa3000000ull, sizeof(h264Idr),
+                   outBuf4k.data(), 0xa4000000ull, static_cast<uint32_t>(outBuf4k.size()),
+                   5000ull, TB376FC_VPU_HFI_BUF_FLAG_KEYFRAME, &res) == TB376FC_VPU_OK);
+        assert(res.psc_changed == 1u && res.width == 1920u && res.height == 1080u);
+    }
+    assert(dpbMgr.acquireCalls == prevAcq && dpbMgr.livePools == 1u);
+    assert(ctrl.sessions[0].dpb_next_base_index == 16u);
+
+    /* Close session 1 cleanly -> frees active DPB pool & unlocks next session. */
+    assert(tb376fc_iris_vpu_ctrl_drain_destroy_session(&ctrl, s1.session_id) == TB376FC_VPU_OK);
+    assert(dpbMgr.livePools == 0u);
+
+    /* Case C: 9 consecutive PSC growths exceed the 8-slot dpbPools[] cap — proves ZERO pool leaks! */
+    Tb376fcVpuSessionConfig cfgSmall{
+        TB376FC_VPU_CODEC_H264, 320u, 240u, TB376FC_VPU_COLOR_NV12_LINEAR, TB376FC_VPU_WORK_MODE_2STAGE, 0u
+    };
+    hw.dpbIndicesSeen.clear();
+    assert(tb376fc_iris_vpu_ctrl_create_session(&ctrl, 77u, &cfgSmall, &s2) == TB376FC_VPU_OK);
+    for (uint32_t step = 1u; step <= 9u; ++step) {
+        hw.injectPscOnDecode = true;
+        hw.pscInjectWidth = 384u * step;
+        hw.pscInjectHeight = 240u * step;
+        Tb376fcVpuDecodeResult res{};
+        assert(tb376fc_iris_vpu_ctrl_decode_frame(
+                   &ctrl, s2.session_id, h264Idr, 0xa3000000ull, sizeof(h264Idr),
+                   outBuf4k.data(), 0xa4000000ull, static_cast<uint32_t>(outBuf4k.size()),
+                   10000ull + step, TB376FC_VPU_HFI_BUF_FLAG_KEYFRAME, &res) == TB376FC_VPU_OK);
+        assert(dpbMgr.livePools == 1u);
+    }
+    assert(dpbMgr.peakPools == 2u);
+    for (size_t i = 0u; i < hw.dpbIndicesSeen.size(); ++i) {
+        assert(hw.dpbIndicesSeen[i] == static_cast<uint32_t>(i));
+    }
+
+    /* Case D: Failed clientClose() (hung FW fails CLOSE ACK) escalates to force_reset + DPB/scratch release
+     *         so no session is orphaned and VPU S2Idle collapse + subsequent re-boot succeed cleanly! */
+    Tb376fcVpuIdleFsm idleFsm{};
+    tb376fc_vpu_idle_init(&idleFsm, 1u);
+    tb376fc_vpu_idle_on_fw_booted(&idleFsm, 0ull);
+    tb376fc_vpu_idle_on_session_open(&idleFsm, 10ull);
+    hw.failCloseAck = true;
+    hw.smcShut = 0u;
+    uint32_t closedCnt = 0u;
+    bool didForceReset = false;
+    assert(tb376fc_iris_vpu_ctrl_close_client_sessions(&ctrl, 77u, &closedCnt, &didForceReset) == TB376FC_VPU_OK);
+    assert(closedCnt == 0u && didForceReset);
+    assert(hw.smcShut == 1u && !hw.clocked());
+    assert(!ctrl.powered_on && !ctrl.fw_booted && !ctrl.sys_inited);
+    assert(!ctrl.sessions[0].active && dpbMgr.livePools == 0u && ctrl.scratch_iova == 0ull);
+
+    /* Simulate clientClose() idle FSM completion & verify clean re-boot + new session decode! */
+    idleFsm.active_sessions = 0u;
+    tb376fc_vpu_idle_on_collapsed(&idleFsm);
+    assert(idleFsm.state == TB376FC_VPU_IDLE_STATE_COLLAPSED && idleFsm.collapse_count == 1u);
+
+    hw.failCloseAck = false;
+    assert(tb376fc_iris_vpu_ctrl_boot_fw(
+               &ctrl, fw.data(), fw.size(),
+               meta.data(), 0xa1000000ull, meta.size(),
+               carveout.data(), TB376FC_VPU_CARVEOUT_BASE, carveout.size(),
+               uc.data(), 0xa2000000ull, uc.size()) == TB376FC_VPU_OK);
+    tb376fc_vpu_idle_on_fw_booted(&idleFsm, 100ull);
+    assert(idleFsm.rewake_count == 1u);
+    ctrl.scratch_pa = 0xa5000000ull;
+    ctrl.scratch_bytes = TB376FC_VPU_SCRATCH_MIN_BYTES;
+    Tb376fcVpuSessionInfo s3{};
+    assert(tb376fc_iris_vpu_ctrl_create_session(&ctrl, 88u, &cfg480, &s3) == TB376FC_VPU_OK);
+    assert(tb376fc_iris_vpu_ctrl_close_client_sessions(&ctrl, 88u, &closedCnt, &didForceReset) == TB376FC_VPU_OK);
+    assert(closedCnt == 1u && !didForceReset && dpbMgr.livePools == 0u);
+    assert(tb376fc_iris_vpu_ctrl_shutdown(&ctrl) == TB376FC_VPU_OK);
+    tb376fc_iris_vpu_ctrl_set_dpb_ops(nullptr);
+}
+
 int main(int argc, char **argv) {
     const char *fwPath = (argc > 1) ? argv[1] : "";
     testSuite1SafetyAndUnclockedBarrier();
@@ -844,6 +1094,7 @@ int main(int argc, char **argv) {
     testSuite5StandbyTierBootArgCompat();
     testSuite6SessionAbortAndPscSafety();
     testSuite7BootRollbackTimeoutAndFwUpload();
-    std::printf("PASS [test_vpu]: 7/7 suites PASS (unclocked barrier, real vpu30_2v.mbn PAS ELF, SMMU 0x1940/0x1947, 420v+UBWC roundtrip, HFI v4 H.264 decode+PSC+shutdown, standby-tier/a1-tier boot-arg compat, session abort & PSC SMMU safety, boot rollback & timeout force-reset & contiguous FW upload)\n");
+    testSuite8ConcurrencyCloseRecoveryAndMultiPsc();
+    std::printf("PASS [test_vpu]: 8/8 suites PASS (unclocked barrier, real vpu30_2v.mbn PAS ELF, SMMU 0x1940/0x1947, 420v+UBWC roundtrip, HFI v4 H.264 decode+PSC+shutdown, standby-tier/a1-tier boot-arg compat, session abort & PSC SMMU safety, boot rollback & timeout force-reset & contiguous FW upload, single-session scratch guard & failed clientClose recovery & multi-PSC DPB pool growth)\n");
     return 0;
 }

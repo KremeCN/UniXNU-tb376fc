@@ -1344,6 +1344,7 @@ typedef struct Tb376fcVpuDpbOps {
     int (*acquire_dpb)(void *ctx, uint32_t session_id, uint32_t slot_count,
                        uint32_t slot_bytes, Tb376fcVpuDpbSlot *out_slots);
     void (*release_dpb)(void *ctx, uint32_t session_id);
+    void (*release_superseded_dpb)(void *ctx, uint32_t session_id);
 } Tb376fcVpuDpbOps;
 
 static inline uint32_t tb376fc_vpu_calc_dpb_slot_bytes(

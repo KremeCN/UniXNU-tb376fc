@@ -223,7 +223,8 @@ typedef enum Tb376fcVpuStatus {
     TB376FC_VPU_ERR_BOUNDS = -18,
     TB376FC_VPU_ERR_OVERLAP = -19,
     TB376FC_VPU_ERR_NOMEM = -20,
-    TB376FC_VPU_ERR_HW_ERROR = -21
+    TB376FC_VPU_ERR_HW_ERROR = -21,
+    TB376FC_VPU_ERR_BUSY = -22
 } Tb376fcVpuStatus;
 
 typedef enum Tb376fcVpuBootMode {
@@ -652,6 +653,8 @@ typedef struct Tb376fcVpuSession {
     uint32_t frames_decoded;
     uint32_t psc_events;
     uint32_t buf_index_seq;
+    uint32_t dpb_next_base_index;
+    uint32_t dpb_slot_bytes;
     bool started;
     Tb376fcVpu420vLayout layout;
 } Tb376fcVpuSession;
@@ -1044,6 +1047,11 @@ int tb376fc_iris_vpu_ctrl_decode_frame(
 int tb376fc_iris_vpu_ctrl_drain_destroy_session(
     Tb376fcVpuController *ctrl,
     uint32_t session_id);
+int tb376fc_iris_vpu_ctrl_close_client_sessions(
+    Tb376fcVpuController *ctrl,
+    uint32_t owner_client_id,
+    uint32_t *out_closed_count,
+    bool *out_force_reset);
 int tb376fc_iris_vpu_ctrl_shutdown(Tb376fcVpuController *ctrl);
 int tb376fc_iris_vpu_ctrl_force_reset(Tb376fcVpuController *ctrl);
 int tb376fc_vpu_validate_fw_chunk(

@@ -12,8 +12,7 @@ namespace {
 /* Static BSS packet scratch buffers (2 KiB each; all HFI v4 packets <= 512 B) */
 static uint8_t gVpuTxPkt[2048];
 static uint8_t gVpuRxPkt[2048];
-static Tb376fcVpuDpbOps gVpuDpbOps = { nullptr, nullptr, nullptr };
-static uint32_t gVpuSessionDpbBytes[TB376FC_VPU_MAX_SESSIONS] = { 0u, 0u, 0u, 0u };
+static Tb376fcVpuDpbOps gVpuDpbOps = { nullptr, nullptr, nullptr, nullptr };
 
 static void ringDoorbell(Tb376fcVpuController *ctrl) {
     if (!ctrl || !ctrl->mmio.allow_writes) return;
@@ -125,10 +124,12 @@ void tb376fc_iris_vpu_ctrl_set_dpb_ops(const Tb376fcVpuDpbOps *ops) {
         gVpuDpbOps.ctx = ops->ctx;
         gVpuDpbOps.acquire_dpb = ops->acquire_dpb;
         gVpuDpbOps.release_dpb = ops->release_dpb;
+        gVpuDpbOps.release_superseded_dpb = ops->release_superseded_dpb;
     } else {
         gVpuDpbOps.ctx = nullptr;
         gVpuDpbOps.acquire_dpb = nullptr;
         gVpuDpbOps.release_dpb = nullptr;
+        gVpuDpbOps.release_superseded_dpb = nullptr;
     }
 }
 
@@ -168,9 +169,6 @@ int tb376fc_iris_vpu_ctrl_init(
     const Tb376fcVpuSmcOps *smc) {
     if (!ctrl || !mmio) return TB376FC_VPU_ERR_ARG;
     vpuZero(ctrl, sizeof(*ctrl));
-    for (uint32_t i = 0u; i < TB376FC_VPU_MAX_SESSIONS; ++i) {
-        gVpuSessionDpbBytes[i] = 0u;
-    }
     ctrl->boot_mode = boot_mode;
     vpuCopy(&ctrl->mmio, mmio, sizeof(*mmio));
     if (smc) vpuCopy(&ctrl->smc, smc, sizeof(*smc));
@@ -394,12 +392,16 @@ int tb376fc_iris_vpu_ctrl_create_session(
     int rc = tb376fc_iris_vpu_calc_420v_layout(cfg->width, cfg->height, cfg->color_format, &lay);
     if (rc != TB376FC_VPU_OK) return rc;
 
-    Tb376fcVpuSession *slot = nullptr;
-    uint32_t slotIdx = 0u;
+    /* Single active HW session guard: all Iris 3.3 internal scratch buffers (BIN/COMV/NON_COMV/
+     * LINE/PERSIST, 10 MiB) share global ctrl->scratch_iova, so reject concurrent HW sessions
+     * cleanly with TB376FC_VPU_ERR_BUSY before sending HFI_CMD_OPEN. */
     for (uint32_t i = 0u; i < TB376FC_VPU_MAX_SESSIONS; ++i) {
-        if (!ctrl->sessions[i].active) { slot = &ctrl->sessions[i]; slotIdx = i; break; }
+        if (ctrl->sessions[i].active) {
+            return TB376FC_VPU_ERR_BUSY;
+        }
     }
-    if (!slot) return TB376FC_VPU_ERR_SESSION;
+
+    Tb376fcVpuSession *slot = &ctrl->sessions[0];
 
     const uint32_t sid = ctrl->next_session_id++;
     if (ctrl->next_session_id == 0u) ctrl->next_session_id = 1u;
@@ -642,6 +644,7 @@ int tb376fc_iris_vpu_ctrl_create_session(
      *    supporting 128x128 selftest, 1080p, and 4K 8-bit NV12 decode without a static 2 MiB cap. */
     ctrl->last_fail_step = 8u;
     uint32_t createdDpbBytes = 0u;
+    uint32_t createdDpbNextBase = 0u;
     if (cfg->color_format == TB376FC_VPU_COLOR_NV12_LINEAR) {
         Tb376fcVpu420vLayout dpbLay;
         rc = tb376fc_iris_vpu_calc_420v_layout(
@@ -664,6 +667,7 @@ int tb376fc_iris_vpu_ctrl_create_session(
                 return abortOpenSession(rc);
             }
             createdDpbBytes = dpbSlotBytes;
+            createdDpbNextBase = TB376FC_VPU_DPB_SLOT_COUNT;
         } else if (ctrl->scratch_pa != 0ull && ctrl->scratch_bytes >= TB376FC_VPU_SCRATCH_WITH_DPB_BYTES) {
             if (dpbSlotBytes > TB376FC_VPU_DPB_MIN_SLOT_BYTES) {
                 return abortOpenSession(TB376FC_VPU_ERR_NOMEM);
@@ -693,10 +697,10 @@ int tb376fc_iris_vpu_ctrl_create_session(
             rc = drainAsyncErrors(ctrl, 50u);
             if (rc != TB376FC_VPU_OK) return abortOpenSession(rc);
             createdDpbBytes = TB376FC_VPU_DPB_MIN_SLOT_BYTES;
+            createdDpbNextBase = TB376FC_VPU_DPB_SLOT_COUNT;
         }
     }
     ctrl->last_fail_step = 0u;
-    gVpuSessionDpbBytes[slotIdx] = createdDpbBytes;
 
     vpuZero(slot, sizeof(*slot));
     slot->active = true;
@@ -708,6 +712,8 @@ int tb376fc_iris_vpu_ctrl_create_session(
     slot->color_format = cfg->color_format;
     slot->work_mode = workMode;
     slot->min_out_bufs = 4u;
+    slot->dpb_next_base_index = createdDpbNextBase;
+    slot->dpb_slot_bytes = createdDpbBytes;
     slot->started = true;
     vpuCopy(&slot->layout, &lay, sizeof(lay));
 
@@ -825,6 +831,7 @@ int tb376fc_iris_vpu_ctrl_decode_frame(
     bool gotRawDone = false;
     bool sawEmptyEosRaw = false;
     bool pscAborted = false;
+    bool pscDpbGrown = false;
     uint32_t rawRequeues = 0u;
     uint32_t pscChanged = 0u;
     uint64_t written = 0ull;
@@ -862,13 +869,18 @@ int tb376fc_iris_vpu_ctrl_decode_frame(
                         sess->width, sess->height, TB376FC_VPU_COLOR_NV12_UBWC, &newDpbLay) == TB376FC_VPU_OK) {
                     const uint32_t reqDpbBytes = tb376fc_vpu_calc_dpb_slot_bytes(
                         sess->width, sess->height, newDpbLay.total_bytes);
-                    const int sIdx = findSessionIdx(ctrl, session_id);
                     if (reqDpbBytes == 0u) {
                         rc = TB376FC_VPU_ERR_BOUNDS;
                         pscAborted = true;
                         break;
                     }
-                    if (sIdx >= 0 && tb376fc_vpu_dpb_needs_realloc(gVpuSessionDpbBytes[sIdx], reqDpbBytes) != 0) {
+                    if (tb376fc_vpu_dpb_needs_realloc(sess->dpb_slot_bytes, reqDpbBytes) != 0) {
+                        const uint32_t nextBase = sess->dpb_next_base_index;
+                        if (nextBase > UINT32_MAX - TB376FC_VPU_DPB_SLOT_COUNT) {
+                            rc = TB376FC_VPU_ERR_BOUNDS;
+                            pscAborted = true;
+                            break;
+                        }
                         Tb376fcVpuDpbSlot grownSlots[TB376FC_VPU_DPB_SLOT_COUNT];
                         vpuZero(grownSlots, sizeof(grownSlots));
                         const int drc = gVpuDpbOps.acquire_dpb(
@@ -879,13 +891,15 @@ int tb376fc_iris_vpu_ctrl_decode_frame(
                             break;
                         }
                         const int qrc = queueDpbSlots(
-                            ctrl, session_id, TB376FC_VPU_DPB_SLOT_COUNT, grownSlots, TB376FC_VPU_DPB_SLOT_COUNT);
+                            ctrl, session_id, nextBase, grownSlots, TB376FC_VPU_DPB_SLOT_COUNT);
                         if (qrc != TB376FC_VPU_OK) {
                             rc = qrc;
                             pscAborted = true;
                             break;
                         }
-                        gVpuSessionDpbBytes[sIdx] = reqDpbBytes;
+                        sess->dpb_next_base_index = nextBase + TB376FC_VPU_DPB_SLOT_COUNT;
+                        sess->dpb_slot_bytes = reqDpbBytes;
+                        pscDpbGrown = true;
                     }
                 }
             }
@@ -974,6 +988,11 @@ int tb376fc_iris_vpu_ctrl_decode_frame(
 
     mmioInval(&ctrl->mmio, out_va, out_pa, out_bytes);
     if (safeToUnmap) {
+        if (pscDpbGrown && gVpuDpbOps.release_superseded_dpb) {
+            /* PSC flush & switchover complete (decoded at new res or both ports cleanly STOPPED):
+             * reclaim superseded smaller DPB pools so multi-PSC growth never leaks dpbPools[]. */
+            gVpuDpbOps.release_superseded_dpb(gVpuDpbOps.ctx, session_id);
+        }
         if (ctrl->mmio.smmu_hw_unmap) {
             const uint32_t nalAligned = alignUpU32(nal_bytes, 4096u);
             const uint32_t outAligned = alignUpU32(out_bytes, 4096u);
@@ -1211,9 +1230,51 @@ int tb376fc_iris_vpu_ctrl_drain_destroy_session(
     if (gVpuDpbOps.release_dpb) {
         gVpuDpbOps.release_dpb(gVpuDpbOps.ctx, session_id);
     }
-    gVpuSessionDpbBytes[sIdx] = 0u;
     vpuZero(sess, sizeof(*sess));
     return TB376FC_VPU_OK;
+}
+
+int tb376fc_iris_vpu_ctrl_close_client_sessions(
+    Tb376fcVpuController *ctrl,
+    uint32_t owner_client_id,
+    uint32_t *out_closed_count,
+    bool *out_force_reset) {
+    if (out_closed_count) *out_closed_count = 0u;
+    if (out_force_reset) *out_force_reset = false;
+    if (!ctrl) return TB376FC_VPU_ERR_ARG;
+
+    uint32_t closedCount = 0u;
+    int firstErr = TB376FC_VPU_OK;
+    for (uint32_t i = 0u; i < TB376FC_VPU_MAX_SESSIONS; ++i) {
+        if (ctrl->sessions[i].active && ctrl->sessions[i].owner_client_id == owner_client_id) {
+            const int drc = tb376fc_iris_vpu_ctrl_drain_destroy_session(ctrl, ctrl->sessions[i].session_id);
+            if (drc == TB376FC_VPU_OK) {
+                closedCount += 1u;
+            } else if (firstErr == TB376FC_VPU_OK) {
+                firstErr = drc;
+            }
+        }
+    }
+    if (out_closed_count) *out_closed_count = closedCount;
+    if (firstErr == TB376FC_VPU_OK) {
+        return TB376FC_VPU_OK;
+    }
+
+    /* Escalate failed clientClose teardown to hard PAS + VideoCC reset when no other client
+     * holds an active session, preventing orphaned sessions from permanently blocking S2Idle! */
+    bool otherClientLive = false;
+    for (uint32_t i = 0u; i < TB376FC_VPU_MAX_SESSIONS; ++i) {
+        if (ctrl->sessions[i].active && ctrl->sessions[i].owner_client_id != owner_client_id) {
+            otherClientLive = true;
+            break;
+        }
+    }
+    if (!otherClientLive) {
+        const int resetRc = tb376fc_iris_vpu_ctrl_force_reset(ctrl);
+        if (out_force_reset) *out_force_reset = (resetRc == TB376FC_VPU_OK);
+        return resetRc;
+    }
+    return firstErr;
 }
 
 int tb376fc_iris_vpu_ctrl_prepare_pc_diag(
@@ -1394,7 +1455,6 @@ int tb376fc_iris_vpu_ctrl_force_reset(Tb376fcVpuController *ctrl) {
             if (gVpuDpbOps.release_dpb) {
                 gVpuDpbOps.release_dpb(gVpuDpbOps.ctx, ctrl->sessions[i].session_id);
             }
-            gVpuSessionDpbBytes[i] = 0u;
             vpuZero(&ctrl->sessions[i], sizeof(ctrl->sessions[i]));
         }
     }
