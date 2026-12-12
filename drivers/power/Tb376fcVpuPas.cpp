@@ -194,6 +194,9 @@ int tb376fc_iris_vpu_pas_load_and_auth(
         if (!seg.loadable) continue;
         const uint64_t relOff = seg.p_paddr - sElfInfo.min_paddr;
         if (relOff > carveout_size || seg.p_memsz > (carveout_size - relOff)) {
+            if (smc->allow_mutating && smc->pas_shutdown) {
+                (void)smc->pas_shutdown(smc->ctx, TB376FC_VPU_PAS_ID);
+            }
             return TB376FC_VPU_ERR_BOUNDS;
         }
         if (seg.p_filesz > 0ull) {
@@ -207,9 +210,15 @@ int tb376fc_iris_vpu_pas_load_and_auth(
     mmioDsb(mmio);
 
     if (smc->pas_mem_setup(smc->ctx, TB376FC_VPU_PAS_ID, carveout_pa, sElfInfo.mem_span_aligned) != 0) {
+        if (smc->allow_mutating && smc->pas_shutdown) {
+            (void)smc->pas_shutdown(smc->ctx, TB376FC_VPU_PAS_ID);
+        }
         return TB376FC_VPU_ERR_PAS;
     }
     if (smc->pas_auth_and_reset(smc->ctx, TB376FC_VPU_PAS_ID) != 0) {
+        if (smc->allow_mutating && smc->pas_shutdown) {
+            (void)smc->pas_shutdown(smc->ctx, TB376FC_VPU_PAS_ID);
+        }
         return TB376FC_VPU_ERR_PAS;
     }
     return TB376FC_VPU_OK;

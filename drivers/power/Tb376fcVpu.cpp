@@ -52,6 +52,13 @@ int vnode_close(vnode_t vp, int flags, vfs_context_t ctx);
 
 __attribute__((weak)) int tb376fc_ufs_fw_ready(void) { return 0; }
 __attribute__((weak)) int tb376fc_ufs_fw_read(const char *, void *, size_t, size_t *) { return -1; }
+#if defined(__APPLE__)
+extern void tb376fc_rpmh_drv2_lock(void) __attribute__((weak_import));
+extern void tb376fc_rpmh_drv2_unlock(void) __attribute__((weak_import));
+#else
+extern void tb376fc_rpmh_drv2_lock(void) __attribute__((weak));
+extern void tb376fc_rpmh_drv2_unlock(void) __attribute__((weak));
+#endif
 extern volatile uint32_t tb376fc_s2idle_current_state __attribute__((weak_import));
 extern int tb376fc_iris_vpu_ctrl_shutdown_diag(Tb376fcVpuController *ctrl, Tb376fcVpuPcDiag *out_diag);
 extern void tb376fc_iris_vpu_ctrl_set_dpb_ops(const Tb376fcVpuDpbOps *ops);
@@ -120,6 +127,7 @@ struct VpuXnuRuntime {
     Tb376fcIpc2SmmuDomain cmdqDom;
     Tb376fcIpc2SmmuDomain pixelDom;
     uint32_t stagedFwBytes;
+    Tb376fcVpuFwUploadState fwUpload;
     bool ufsFwAvail;
     uint32_t nextClientId;
     uint32_t s2idleSkipCount;
@@ -440,6 +448,7 @@ static int xnuSmmuHwMap(void *, uint32_t bank, uint64_t iova, uint64_t pa, uint6
 
 static int xnuSmmuHwUnmap(void *, uint32_t bank, uint64_t iova, uint64_t bytes) {
     if (!gVpuRt || !gVpuRt->smmuProgrammed) return 0;
+    if (iova == TB376FC_VPU_IOVA_START) return 0;
     const Tb376fcIpc2MmioOps *ipcMmio = tb376fc_ipc2_get_mmio_ops();
     if (!ipcMmio || !gVpuRt->cmdqDom.hw_programmed) return 0;
     (void)bank;
@@ -550,42 +559,71 @@ static bool vpuRscWaitEq(vm_offset_t base, uint32_t off, uint32_t exp, uint32_t 
     return false;
 }
 
+static void vpuRscRestoreIrqBit(vm_offset_t rscVa, uint32_t tcsMask, uint32_t origBit) {
+    const uint32_t cur = vpuRscRd(rscVa, 0x0d00u);
+    vpuRscWr(rscVa, 0x0d00u, (origBit != 0u) ? (cur | tcsMask) : (cur & ~tcsMask));
+}
+
 static bool voteVpuRpmhRailsLocked(void) {
     if (!gVpuRt) return false;
     if (!gVpuRt->rscVa) gVpuRt->rscVa = ml_io_map(0x17a20000ull, 0x10000u);
     const vm_offset_t rscVa = gVpuRt->rscVa;
     if (!rscVa) return false;
+
+    if (tb376fc_rpmh_drv2_lock) tb376fc_rpmh_drv2_lock();
+
+    bool done = false;
     const uint32_t rscId = vpuRscRd(rscVa, 0x000u);
-    if (rscId == 0u || rscId == 0xffffffffu) return false;
+    if (rscId == 0u || rscId == 0xffffffffu) {
+        if (tb376fc_rpmh_drv2_unlock) tb376fc_rpmh_drv2_unlock();
+        return false;
+    }
     const bool v3 = (((rscId >> 16) & 0xffu) > 2u);
-    const uint32_t cmdStride = v3 ? 0x18u : 0x14u;
-    const uint32_t waitOff   = v3 ? 0x20u : 0x10u;
-    const uint32_t ctrlOff   = v3 ? 0x24u : 0x14u;
-    const uint32_t statOff   = v3 ? 0x28u : 0x18u;
-    const uint32_t cmdEnOff  = v3 ? 0x2cu : 0x1cu;
-    const uint32_t msgIdOff  = v3 ? 0x34u : 0x30u;
-    const uint32_t addrOff   = v3 ? 0x38u : 0x34u;
-    const uint32_t dataOff   = v3 ? 0x3cu : 0x38u;
+    const uint32_t cmdStride  = v3 ? 0x18u : 0x14u;
+    const uint32_t waitOff    = v3 ? 0x20u : 0x10u;
+    const uint32_t ctrlOff    = v3 ? 0x24u : 0x14u;
+    const uint32_t statOff    = v3 ? 0x28u : 0x18u;
+    const uint32_t cmdEnOff   = v3 ? 0x2cu : 0x1cu;
+    const uint32_t msgIdOff   = v3 ? 0x34u : 0x30u;
+    const uint32_t addrOff    = v3 ? 0x38u : 0x34u;
+    const uint32_t dataOff    = v3 ? 0x3cu : 0x38u;
+    const uint32_t cmdStatOff = v3 ? 0x40u : 0x3cu;
     /* Vote mmcx.lvl=6 (NOM_L1 0x140), mxc.lvl=8 (NOM_L1 0x140), BCM MM0=0x60004001 */
     const uint32_t addrs[3] = { 0x30080u, 0x300a0u, 0x50028u };
     const uint32_t datas[3] = { 6u,       8u,       0x60004001u };
     const uint32_t candTcs[4] = { 4u, 3u, 1u, 0u };
     uint32_t chosen = 0xffffffffu;
-    for (uint32_t k = 0u; k < 4u; ++k) {
-        if ((vpuRscRd(rscVa, 0x0d00u + candTcs[k] * 0x02a0u + statOff) & 1u) != 0u) {
-            chosen = candTcs[k];
-            break;
+    for (uint32_t tries = 0u; tries < 200u && chosen == 0xffffffffu; ++tries) {
+        const bool requireTriggerClear = (tries < 100u);
+        for (uint32_t k = 0u; k < 4u; ++k) {
+            const uint32_t slotOff = 0x0d00u + candTcs[k] * 0x02a0u;
+            if ((vpuRscRd(rscVa, slotOff + statOff) & 1u) != 0u) {
+                if (!requireTriggerClear || (vpuRscRd(rscVa, slotOff + ctrlOff) & (1u << 24)) == 0u) {
+                    chosen = candTcs[k];
+                    break;
+                }
+            }
         }
+        if (chosen == 0xffffffffu) IODelay(10u);
     }
-    if (chosen == 0xffffffffu) return false;
+    if (chosen == 0xffffffffu) {
+        if (tb376fc_rpmh_drv2_unlock) tb376fc_rpmh_drv2_unlock();
+        return false;
+    }
     const uint32_t tcsOff = 0x0d00u + chosen * 0x02a0u;
     const uint32_t tcsMask = 1u << chosen;
     vpuRscWr(rscVa, tcsOff + cmdEnOff, 0u);
-    if (!vpuRscWaitEq(rscVa, tcsOff + cmdEnOff, 0u, 50000u)) return false;
+    if (!vpuRscWaitEq(rscVa, tcsOff + cmdEnOff, 0u, 50000u)) {
+        if (tb376fc_rpmh_drv2_unlock) tb376fc_rpmh_drv2_unlock();
+        return false;
+    }
     vpuRscWr(rscVa, tcsOff + waitOff, 0u);
-    if (!vpuRscWaitEq(rscVa, tcsOff + waitOff, 0u, 50000u)) return false;
-    const uint32_t origIrq = vpuRscRd(rscVa, 0x0d00u);
-    vpuRscWr(rscVa, 0x0d00u, origIrq & ~tcsMask);
+    if (!vpuRscWaitEq(rscVa, tcsOff + waitOff, 0u, 50000u)) {
+        if (tb376fc_rpmh_drv2_unlock) tb376fc_rpmh_drv2_unlock();
+        return false;
+    }
+    const uint32_t origIrqBit = vpuRscRd(rscVa, 0x0d00u) & tcsMask;
+    vpuRscWr(rscVa, 0x0d00u, vpuRscRd(rscVa, 0x0d00u) & ~tcsMask);
     vpuRscWr(rscVa, 0x0d08u, tcsMask);
     for (uint32_t i = 0u; i < 3u; ++i) {
         const uint32_t cOff = tcsOff + i * cmdStride;
@@ -603,18 +641,53 @@ static bool voteVpuRpmhRailsLocked(void) {
     vpuRscWr(rscVa, tcsOff + ctrlOff, (1u << 16));
     (void)vpuRscWaitEq(rscVa, tcsOff + ctrlOff, (1u << 16), 50000u);
     vpuRscWr(rscVa, tcsOff + ctrlOff, (1u << 16) | (1u << 24));
-    bool done = false;
-    for (uint32_t i = 0u; i < 100000u; ++i) {
+
+    /* Oryon-safe DRV2 sequence: wait 20 us after TRIGGER+DSB before first status poll. */
+    IODelay(20u);
+
+    for (uint32_t i = 0u; i < 10000u; ++i) {
         const uint32_t st = vpuRscRd(rscVa, tcsOff + statOff);
-        if ((st & 1u) != 0u) { done = true; break; }
-        IODelay(1u);
+        if ((st & 1u) != 0u) {
+            const uint32_t irqSt = vpuRscRd(rscVa, 0x0d04u);
+            bool anyPending = false;
+            uint32_t complCnt = 0u;
+            for (uint32_t c = 0u; c < 3u; ++c) {
+                const uint32_t cst = vpuRscRd(rscVa, tcsOff + c * cmdStride + cmdStatOff);
+                if ((cst & ((1u << 8) | (1u << 16))) == (1u << 8)) {
+                    anyPending = true;
+                    break;
+                }
+                if ((cst & (1u << 16)) != 0u) {
+                    complCnt += 1u;
+                }
+            }
+            const bool positiveDone = ((irqSt & tcsMask) != 0u) || (complCnt == 3u);
+            if (!anyPending && (positiveDone || i >= 50u)) {
+                IODelay(5u);
+                if ((vpuRscRd(rscVa, tcsOff + statOff) & 1u) != 0u) {
+                    done = true;
+                    break;
+                }
+            }
+        }
+        IODelay(10u);
     }
-    vpuRscWr(rscVa, 0x0d08u, tcsMask);
     if (done) {
+        const uint32_t curCtrl = vpuRscRd(rscVa, tcsOff + ctrlOff);
+        const uint32_t tdTrig = curCtrl & ~(1u << 24);
+        const uint32_t tdBoth = curCtrl & ~((1u << 24) | (1u << 16));
+        vpuRscWr(rscVa, tcsOff + ctrlOff, tdTrig);
+        (void)vpuRscWaitEq(rscVa, tcsOff + ctrlOff, tdTrig, 2000u);
+        vpuRscWr(rscVa, tcsOff + ctrlOff, tdBoth);
+        (void)vpuRscWaitEq(rscVa, tcsOff + ctrlOff, tdBoth, 2000u);
         vpuRscWr(rscVa, tcsOff + cmdEnOff, 0u);
         (void)vpuRscWaitEq(rscVa, tcsOff + cmdEnOff, 0u, 2000u);
+        vpuRscWr(rscVa, tcsOff + waitOff, 0u);
+        (void)vpuRscWaitEq(rscVa, tcsOff + waitOff, 0u, 2000u);
     }
-    vpuRscWr(rscVa, 0x0d00u, origIrq);
+    vpuRscWr(rscVa, 0x0d08u, tcsMask);
+    vpuRscRestoreIrqBit(rscVa, tcsMask, origIrqBit);
+    if (tb376fc_rpmh_drv2_unlock) tb376fc_rpmh_drv2_unlock();
     return done;
 }
 
@@ -1106,15 +1179,26 @@ IOReturn Tb376fcIrisVpuUserClient::externalMethod(
         const uint32_t offset = (args->scalarInputCount >= 1u) ? static_cast<uint32_t>(args->scalarInput[0]) : 0u;
         const uint32_t total = (args->scalarInputCount >= 2u) ? static_cast<uint32_t>(args->scalarInput[1]) : 0u;
         const size_t chunk = args->structureInputSize;
-        if (!args->structureInput || chunk == 0u || total == 0u || total > TB376FC_VPU_FW_MAX_BYTES ||
-            offset > total || chunk > (total - offset)) {
+        Tb376fcVpuFwUploadState nextUpload = gVpuRt->fwUpload;
+        bool uploadComplete = false;
+        const int vrc = (!args->structureInput || chunk > TB376FC_VPU_FW_MAX_BYTES)
+            ? TB376FC_VPU_ERR_ARG
+            : tb376fc_vpu_validate_fw_chunk(
+                  &nextUpload, gVpuRt->ctrl.fw_booted, gVpuRt->stagedFwBytes,
+                  offset, total, static_cast<uint32_t>(chunk), &uploadComplete);
+        if (vrc == TB376FC_VPU_ERR_STATE) {
+            ret = kIOReturnBusy;
+        } else if (vrc != TB376FC_VPU_OK) {
             ret = kIOReturnBadArgument;
         } else if (ensureFwBufLocked() != TB376FC_VPU_OK) {
             ret = kIOReturnNoMemory;
         } else {
             uint8_t *dst = static_cast<uint8_t *>(gVpuRt->fwBufDesc->getBytesNoCopy());
             vpuCopy(dst + offset, args->structureInput, chunk);
-            if (offset + static_cast<uint32_t>(chunk) == total) gVpuRt->stagedFwBytes = total;
+            gVpuRt->fwUpload = nextUpload;
+            if (uploadComplete) {
+                gVpuRt->stagedFwBytes = total;
+            }
         }
     } else if (selector == TB376FC_VPU_UC_BOOT_FIRMWARE) {
         int rc = bootStagedFwLocked(false);
@@ -1226,6 +1310,16 @@ IOReturn Tb376fcIrisVpuUserClient::externalMethod(
                     gVpuRt->activeOutDesc = nullptr;
                     gVpuRt->activeOutPa0 = 0ull;
                     gVpuRt->activeOutBytes = 0u;
+                    if (gVpuRt->ctrl.dma_quiesce_required) {
+                        /* FW failed to ACK STOP while holding outIova/nalIova: hard-reset VPU
+                         * (PAS_SHUTDOWN(9) + VideoCC collapse) and unmap before outDma_/nalDma_
+                         * can ever be resized or freed. */
+                        IOLog("[tb376fc-vpu] decode_abort force_reset sid=%u rc=%d\n", sid, rc);
+                        (void)tb376fc_iris_vpu_ctrl_force_reset(&gVpuRt->ctrl);
+                        releaseAllDpbLocked();
+                        releaseIdleScratchLocked();
+                        tb376fc_vpu_idle_on_collapsed(&gVpuRt->idleFsm);
+                    }
                     vpuCopy(args->structureOutput, &res, sizeof(res));
                     args->structureOutputSize = sizeof(res);
                     const uint32_t errU = (rc < 0) ? static_cast<uint32_t>(-rc) : 0u;

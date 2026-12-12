@@ -1689,6 +1689,61 @@ int testSuite12StandbyTierBootArgResolver() {
     return 0;
 }
 
+int testSuite13StandbyRingLockAndSequencePublish() {
+    // 1. Standby ring push/pull/reset/active/wake round-trip under lock helper
+    tb376fc_pwr_ring_reset();
+    tb376fc_pwr_ring_set_active(1U);
+    tb376fc_pwr_ring_note_wake(TB376FC_WAKE_REASON_USB_PLUGIN);
+
+    Tb376fcStandbySample s;
+    tb376fc_ring_zero_volatile(&s, sizeof(s));
+    s.cntvct_ticks = TB376FC_PWR_RING_DEFAULT_TICK_HZ * 50ULL;
+    s.ibat_ma = -95;
+    s.vbat_mv = 4120U;
+    s.soc_centipct = 7800U;
+    tb376fc_pwr_ring_push_sample(&s);
+
+    uint8_t out[TB376FC_PWR_RING_HEADER_BYTES + 4U * TB376FC_PWR_RING_SAMPLE_BYTES];
+    const uint32_t got = tb376fc_pwr_ring_pull(out, sizeof(out));
+    CHECK(got == TB376FC_PWR_RING_HEADER_BYTES + TB376FC_PWR_RING_SAMPLE_BYTES,
+          "Standby ring pull returns header + 1 sample after push");
+
+    Tb376fcStandbyRingHeader hdr{};
+    CHECK(tb376fc_standby_ring_verify_blob(out, got, &hdr),
+          "Pulled 1-sample standby ring blob CRC-32 passes");
+    Tb376fcStandbySample dec;
+    tb376fc_standby_sample_decode(out + TB376FC_PWR_RING_HEADER_BYTES, &dec);
+    CHECK(tb376fc_standby_sample_verify(&dec), "Pulled standby sample CRC-32 passes");
+    CHECK((dec.flags & TB376FC_RING_FLAG_RING_ACTIVE) != 0U, "RING_ACTIVE flag latched under lock");
+    CHECK((dec.flags & TB376FC_RING_FLAG_WAKE_EDGE) != 0U &&
+              dec.wake_reason == TB376FC_WAKE_REASON_USB_PLUGIN,
+          "WAKE_EDGE and USB_PLUGIN reason preserved across lock");
+
+    // 2. Second sample clears one-shot wake edge cleanly
+    tb376fc_pwr_ring_set_active(0U);
+    tb376fc_ring_zero_volatile(&s, sizeof(s));
+    s.cntvct_ticks = TB376FC_PWR_RING_DEFAULT_TICK_HZ * 60ULL;
+    s.ibat_ma = 420;
+    s.vbat_mv = 4180U;
+    s.soc_centipct = 7900U;
+    tb376fc_pwr_ring_push_sample(&s);
+    const uint32_t got2 = tb376fc_pwr_ring_pull(out, sizeof(out));
+    CHECK(got2 == TB376FC_PWR_RING_HEADER_BYTES + 2U * TB376FC_PWR_RING_SAMPLE_BYTES,
+          "Second push appends second sample cleanly");
+    CHECK(tb376fc_standby_ring_verify_blob(out, got2, &hdr),
+          "Pulled 2-sample standby ring blob CRC-32 passes");
+    tb376fc_standby_sample_decode(
+        out + TB376FC_PWR_RING_HEADER_BYTES + TB376FC_PWR_RING_SAMPLE_BYTES, &dec);
+    CHECK(tb376fc_standby_sample_verify(&dec), "Second sample CRC-32 passes");
+    CHECK((dec.flags & (TB376FC_RING_FLAG_RING_ACTIVE | TB376FC_RING_FLAG_WAKE_EDGE)) == 0U,
+          "One-shot wake edge and inactive state cleared on second sample");
+
+    tb376fc_pwr_ring_reset();
+    CHECK(tb376fc_pwr_ring_pull(out, sizeof(out)) == 0U,
+          "Ring reset clears all stored samples cleanly");
+    return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -1704,7 +1759,8 @@ int main() {
     if (testSuite10BatteryHealthDataLifetimeAndAdapterEnrichment() != 0) return 1;
     if (testSuite11StandbyRingSubsysFlagsAndFields() != 0) return 1;
     if (testSuite12StandbyTierBootArgResolver() != 0) return 1;
-    printf("PASS [test_smart_battery]: 12/12 suites (%u assertions) PASS — RO allowlist, SPMI/QBG parity, "
+    if (testSuite13StandbyRingLockAndSequencePublish() != 0) return 1;
+    printf("PASS [test_smart_battery]: 13/13 suites (%u assertions) PASS — RO allowlist, SPMI/QBG parity, "
            "GLINK firewall (0x0036/0x004a/TN_SHIPMODE/0x0033), Phase 2 opt-in 0x0031/0x0048/0x0061 + (fcc,lim,mon) dedup & GLINK resync, "
            "unplugged S2Idle >=10s backoff & instant wake/USB-edge reset, 45W PD/PPS USB_REAL_TYPE(11) AdapterDetails/UsbHvcMenu/PowerTier, "
            "BATT-01 BatteryData/LifetimeData/DesignCycleCount9C/BatteryHealthData, 24 KiB PWR1 ring + subsystem telemetry, "

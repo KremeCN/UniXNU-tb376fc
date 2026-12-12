@@ -1933,11 +1933,19 @@ void stageRtcPersistRecord(RtcBlKernelRuntime *rt,
     IOLockUnlock(rt->persistLock);
 }
 
-void onRtcSoftSetPersist(void *ctx,
+RtcBlKernelRuntime *acquireRtcBlRuntime();
+void releaseRtcBlRuntime(RtcBlKernelRuntime *rt);
+
+void onRtcSoftSetPersist(void * /*ctx*/,
                          const uint8_t recBuf[TB376FC_RTC_OFFSET_RECORD_BYTES],
                          uint64_t utcSec,
                          int64_t swOffSec) {
-    stageRtcPersistRecord(static_cast<RtcBlKernelRuntime *>(ctx), recBuf, utcSec, swOffSec);
+    // Re-acquire runtime safely via activeCallers so external IORTC::setUTCTimeOfDay()
+    // callbacks executing outside Tb376fcPmk8550Rtc::lock_ can never UAF a stopping runtime.
+    RtcBlKernelRuntime *rt = acquireRtcBlRuntime();
+    if (!rt) return;
+    stageRtcPersistRecord(rt, recBuf, utcSec, swOffSec);
+    releaseRtcBlRuntime(rt);
 }
 
 bool sleepInterruptibleMs(const RtcBlKernelRuntime *rt, uint32_t totalMs) {
@@ -2263,17 +2271,14 @@ void stopAndDestroyRtcService(IOService *root, Tb376fcPmk8550Rtc **slot) {
 void stopRtcPersistThread(RtcBlKernelRuntime *rt) {
     if (!rt) return;
     __atomic_store_n(&rt->stopping, 1U, __ATOMIC_RELEASE);
-    if (rt->persistLock) {
-        IOLockLock(rt->persistLock);
-        IOLockWakeup(rt->persistLock, &rt->persistWaitToken, false);
-        IOLockUnlock(rt->persistLock);
-    }
     if (rt->persistThread) {
-        for (uint32_t waitMs = 0U; waitMs < 500U; ++waitMs) {
-            if (__atomic_load_n(&rt->persistThreadExited, __ATOMIC_ACQUIRE) != 0U) {
-                break;
+        while (__atomic_load_n(&rt->persistThreadExited, __ATOMIC_ACQUIRE) == 0U) {
+            if (rt->persistLock) {
+                IOLockLock(rt->persistLock);
+                IOLockWakeup(rt->persistLock, &rt->persistWaitToken, false);
+                IOLockUnlock(rt->persistLock);
             }
-            IOSleep(1U);
+            IOSleep(2U);
         }
         thread_deallocate(rt->persistThread);
         rt->persistThread = nullptr;
@@ -2285,11 +2290,8 @@ void stopS2IdleTestThread(RtcBlKernelRuntime *rt) {
     __atomic_store_n(&rt->stopping, 1U, __ATOMIC_RELEASE);
     __atomic_store_n(&rt->s2idleWakeRequested, 1U, __ATOMIC_RELEASE);
     if (rt->s2idleTestThread) {
-        for (uint32_t waitMs = 0U; waitMs < 1000U; ++waitMs) {
-            if (__atomic_load_n(&rt->s2idleTestExited, __ATOMIC_ACQUIRE) != 0U) {
-                break;
-            }
-            IOSleep(1U);
+        while (__atomic_load_n(&rt->s2idleTestExited, __ATOMIC_ACQUIRE) == 0U) {
+            IOSleep(2U);
         }
         thread_deallocate(rt->s2idleTestThread);
         rt->s2idleTestThread = nullptr;
@@ -2298,11 +2300,13 @@ void stopS2IdleTestThread(RtcBlKernelRuntime *rt) {
 
 void s2idleSelftestThreadEntry(void *arg, wait_result_t) {
     RtcBlKernelRuntime *rt = static_cast<RtcBlKernelRuntime *>(arg);
-    if (rt && __atomic_load_n(&rt->stopping, __ATOMIC_ACQUIRE) == 0U) {
-        const uint32_t delayMs = rt->s2idleTestDelaySec * 1000U;
-        if (sleepInterruptibleMs(rt, delayMs) &&
-            __atomic_load_n(&rt->stopping, __ATOMIC_ACQUIRE) == 0U) {
-            (void)tb376fc_s2idle_run_short_cycle(rt->s2idleTestSleepMs, nullptr);
+    if (rt) {
+        if (__atomic_load_n(&rt->stopping, __ATOMIC_ACQUIRE) == 0U) {
+            const uint32_t delayMs = rt->s2idleTestDelaySec * 1000U;
+            if (sleepInterruptibleMs(rt, delayMs) &&
+                __atomic_load_n(&rt->stopping, __ATOMIC_ACQUIRE) == 0U) {
+                (void)tb376fc_s2idle_run_short_cycle(rt->s2idleTestSleepMs, nullptr);
+            }
         }
         __atomic_store_n(&rt->s2idleTestExited, 1U, __ATOMIC_RELEASE);
     }
@@ -2473,7 +2477,6 @@ int tb376fc_rtc_bl_start(void) {
             IOLockUnlock(lifeLk);
             return TB376FC_RTC_ERR_IO;
         }
-        svc->setPersistCallback(onRtcSoftSetPersist, rt);
         rt->rtcService = svc;
     }
 
@@ -2526,6 +2529,9 @@ int tb376fc_rtc_bl_start(void) {
     IOLockUnlock(mgrLk);
 
     if (cfg.rtcEnabled) {
+        if (rt->rtcService) {
+            rt->rtcService->setPersistCallback(onRtcSoftSetPersist, nullptr);
+        }
         armdt_platform_clock_register(platformClockReadBridge, platformClockSetBridge);
         // Re-sync XNU live calendar immediately from our newly anchored PMK8550 + tb376fc-utc clock
         // so launchd starts on real UTC (not kernel build date 2026-11-19)!

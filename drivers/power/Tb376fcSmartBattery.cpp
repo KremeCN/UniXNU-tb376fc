@@ -111,7 +111,11 @@ Tb376fcStandbyRing *gStandbyRing = nullptr;
 Tb376fcStandbyRing gHostStandbyRingStorage;
 bool gHostStandbyRingInited = false;
 #endif
+#ifndef TB376FC_PWR_HOST_TEST
+IOLock *gStandbyRingLock = nullptr;
+#else
 uint32_t gStandbyRingSpin = 0U;
+#endif
 uint32_t gPendingWakeEdge = 0U;
 uint32_t gPendingWakeReason = TB376FC_WAKE_REASON_NONE;
 uint32_t gRingShadowActive = 0U;
@@ -119,17 +123,49 @@ uint32_t gRingShadowLogEnabled = 0U;
 uint32_t gRingShadowLastWake = TB376FC_WAKE_REASON_NONE;
 uint32_t gRingShadowWakeEvents = 0U;
 
-inline void standbyRingLock() {
-    while (__atomic_exchange_n(&gStandbyRingSpin, 1U, __ATOMIC_ACQUIRE) != 0U) {
-#if defined(__arm64__) || defined(__aarch64__)
-        __asm__ volatile("yield" ::: "memory");
-#endif
+#ifndef TB376FC_PWR_HOST_TEST
+IOLock *ensureStandbyRingLock() {
+    IOLock *lk = __atomic_load_n(&gStandbyRingLock, __ATOMIC_ACQUIRE);
+    if (lk != nullptr) {
+        return lk;
     }
+    IOLock *cand = IOLockAlloc();
+    if (!cand) {
+        return nullptr;
+    }
+    IOLock *expected = nullptr;
+    if (__atomic_compare_exchange_n(
+            &gStandbyRingLock, &expected, cand, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        return cand;
+    }
+    IOLockFree(cand);
+    return expected;
 }
 
-inline void standbyRingUnlock() {
+inline IOLock *standbyRingLock() {
+    IOLock *lk = ensureStandbyRingLock();
+    if (lk != nullptr) {
+        IOLockLock(lk);
+    }
+    return lk;
+}
+
+inline void standbyRingUnlock(IOLock *lk) {
+    if (lk != nullptr) {
+        IOLockUnlock(lk);
+    }
+}
+#else
+inline uint32_t standbyRingLock() {
+    while (__atomic_exchange_n(&gStandbyRingSpin, 1U, __ATOMIC_ACQUIRE) != 0U) {
+    }
+    return 1U;
+}
+
+inline void standbyRingUnlock(uint32_t) {
     __atomic_store_n(&gStandbyRingSpin, 0U, __ATOMIC_RELEASE);
 }
+#endif
 
 Tb376fcStandbyRing *ensureStandbyRingAlloc() {
     Tb376fcStandbyRing *cur = __atomic_load_n(&gStandbyRing, __ATOMIC_ACQUIRE);
@@ -137,7 +173,7 @@ Tb376fcStandbyRing *ensureStandbyRingAlloc() {
         return cur;
     }
 #ifdef TB376FC_PWR_HOST_TEST
-    standbyRingLock();
+    const uint32_t lk = standbyRingLock();
     if (!gHostStandbyRingInited) {
         tb376fc_standby_ring_init(&gHostStandbyRingStorage);
         gHostStandbyRingStorage.active = gRingShadowActive;
@@ -148,10 +184,10 @@ Tb376fcStandbyRing *ensureStandbyRingAlloc() {
     }
     __atomic_store_n(&gStandbyRing, &gHostStandbyRingStorage, __ATOMIC_RELEASE);
     cur = &gHostStandbyRingStorage;
-    standbyRingUnlock();
+    standbyRingUnlock(lk);
     return cur;
 #else
-    // Allocate OUTSIDE spinlock (IOMallocData may block); zero via volatile byte loop (0 WC-unsafe builtins)
+    // Allocate OUTSIDE lock (IOMallocData may block); zero via volatile byte loop (0 WC-unsafe builtins)
     void *raw = tb376fc_pwr_iomalloc_data(sizeof(Tb376fcStandbyRing));
     if (!raw) {
         return nullptr;
@@ -159,7 +195,11 @@ Tb376fcStandbyRing *ensureStandbyRingAlloc() {
     Tb376fcStandbyRing *cand = static_cast<Tb376fcStandbyRing *>(raw);
     tb376fc_standby_ring_init(cand);
     Tb376fcStandbyRing *dup = nullptr;
-    standbyRingLock();
+    IOLock *lk = standbyRingLock();
+    if (!lk) {
+        tb376fc_pwr_iofree_data(cand, sizeof(Tb376fcStandbyRing));
+        return nullptr;
+    }
     if (gStandbyRing == nullptr) {
         cand->active = gRingShadowActive;
         cand->log_enabled = gRingShadowLogEnabled;
@@ -171,7 +211,7 @@ Tb376fcStandbyRing *ensureStandbyRingAlloc() {
         dup = cand;
         cur = gStandbyRing;
     }
-    standbyRingUnlock();
+    standbyRingUnlock(lk);
     if (dup != nullptr) {
         tb376fc_pwr_iofree_data(dup, sizeof(Tb376fcStandbyRing));
     }
@@ -182,12 +222,15 @@ Tb376fcStandbyRing *ensureStandbyRingAlloc() {
 #ifndef TB376FC_PWR_HOST_TEST
 inline void standbyRingSetLogEnabled(bool enabled) {
     const uint32_t norm = enabled ? 1U : 0U;
-    standbyRingLock();
+    IOLock *lk = standbyRingLock();
+    if (!lk) {
+        return;
+    }
     gRingShadowLogEnabled = norm;
     if (gStandbyRing != nullptr) {
         gStandbyRing->log_enabled = norm;
     }
-    standbyRingUnlock();
+    standbyRingUnlock(lk);
 }
 
 inline uint32_t standbyRingIsActive() {
@@ -402,9 +445,12 @@ extern "C" uint32_t tb376fc_pwr_ring_pull(uint8_t *outBuf, uint32_t outCap) {
     if (!ring) {
         return 0U;
     }
-    standbyRingLock();
+    const auto lk = standbyRingLock();
+    if (!lk) {
+        return 0U;
+    }
     const uint32_t written = tb376fc_standby_ring_serialize(ring, outBuf, outCap);
-    standbyRingUnlock();
+    standbyRingUnlock(lk);
     return written;
 }
 
@@ -414,12 +460,14 @@ extern "C" void tb376fc_camera_will_sleep(void);
 
 extern "C" void tb376fc_pwr_ring_set_active(uint32_t active) {
     const uint32_t norm = (active != 0U) ? 1U : 0U;
-    standbyRingLock();
-    gRingShadowActive = norm;
-    if (gStandbyRing != nullptr) {
-        gStandbyRing->active = norm;
+    const auto lk = standbyRingLock();
+    if (lk) {
+        gRingShadowActive = norm;
+        if (gStandbyRing != nullptr) {
+            gStandbyRing->active = norm;
+        }
+        standbyRingUnlock(lk);
     }
-    standbyRingUnlock();
     __atomic_store_n(&tb376fc_pwr_standby_active, norm, __ATOMIC_RELEASE);
     tb376fcPwrNotifyPollWake();
 #if !defined(TB376FC_PWR_HOST_TEST)
@@ -430,16 +478,18 @@ extern "C" void tb376fc_pwr_ring_set_active(uint32_t active) {
 }
 
 extern "C" void tb376fc_pwr_ring_note_wake(uint32_t wakeReason) {
-    standbyRingLock();
-    gRingShadowLastWake = wakeReason;
-    gRingShadowWakeEvents++;
-    if (gStandbyRing != nullptr) {
-        gStandbyRing->last_wake_reason = wakeReason;
-        gStandbyRing->wake_events++;
+    const auto lk = standbyRingLock();
+    if (lk) {
+        gRingShadowLastWake = wakeReason;
+        gRingShadowWakeEvents++;
+        if (gStandbyRing != nullptr) {
+            gStandbyRing->last_wake_reason = wakeReason;
+            gStandbyRing->wake_events++;
+        }
+        gPendingWakeEdge = 1U;
+        gPendingWakeReason = wakeReason;
+        standbyRingUnlock(lk);
     }
-    gPendingWakeEdge = 1U;
-    gPendingWakeReason = wakeReason;
-    standbyRingUnlock();
     if (wakeReason == TB376FC_WAKE_REASON_USB_PLUGIN) {
         tb376fcPwrNotifyUsbEdgeWake();
     } else {
@@ -448,17 +498,19 @@ extern "C" void tb376fc_pwr_ring_note_wake(uint32_t wakeReason) {
 }
 
 extern "C" void tb376fc_pwr_ring_reset(void) {
-    standbyRingLock();
-    gRingShadowActive = 0U;
-    gRingShadowLogEnabled = 0U;
-    gRingShadowLastWake = TB376FC_WAKE_REASON_NONE;
-    gRingShadowWakeEvents = 0U;
-    if (gStandbyRing != nullptr) {
-        tb376fc_standby_ring_init(gStandbyRing);
+    const auto lk = standbyRingLock();
+    if (lk) {
+        gRingShadowActive = 0U;
+        gRingShadowLogEnabled = 0U;
+        gRingShadowLastWake = TB376FC_WAKE_REASON_NONE;
+        gRingShadowWakeEvents = 0U;
+        if (gStandbyRing != nullptr) {
+            tb376fc_standby_ring_init(gStandbyRing);
+        }
+        gPendingWakeEdge = 0U;
+        gPendingWakeReason = TB376FC_WAKE_REASON_NONE;
+        standbyRingUnlock(lk);
     }
-    gPendingWakeEdge = 0U;
-    gPendingWakeReason = TB376FC_WAKE_REASON_NONE;
-    standbyRingUnlock();
     __atomic_store_n(&tb376fc_pwr_ring_samples, 0U, __ATOMIC_RELEASE);
     __atomic_store_n(&tb376fc_pwr_standby_active, 0U, __ATOMIC_RELEASE);
 }
@@ -473,7 +525,10 @@ extern "C" void tb376fc_pwr_ring_push_sample(const Tb376fcStandbySample *sample)
     }
     Tb376fcStandbySample tmp;
     tb376fc_ring_copy_volatile(&tmp, sample, sizeof(tmp));
-    standbyRingLock();
+    const auto lk = standbyRingLock();
+    if (!lk) {
+        return;
+    }
     if (ring->active != 0U) {
         tmp.flags = static_cast<uint16_t>(tmp.flags | TB376FC_RING_FLAG_RING_ACTIVE);
     }
@@ -489,7 +544,7 @@ extern "C" void tb376fc_pwr_ring_push_sample(const Tb376fcStandbySample *sample)
     }
     tb376fc_standby_ring_push(ring, &tmp);
     const uint32_t total = ring->total_written;
-    standbyRingUnlock();
+    standbyRingUnlock(lk);
     __atomic_store_n(&tb376fc_pwr_ring_samples, total, __ATOMIC_RELEASE);
 }
 
@@ -3410,7 +3465,7 @@ class Tb376fcSmartBattery : public IOPMPowerSource {
     uint64_t lastPsciPcOk_{0ULL};
     uint64_t lastPsciWakeTotal_{0ULL};
     uint8_t psciSnapValid_{0U};
-    bool forceSlowRefresh_{false};
+    uint32_t forceSlowRefresh_{0U};
 
     const OSSymbol *fullyChargedKey_{nullptr};
     const OSSymbol *rawExtConnKey_{nullptr};
@@ -3446,7 +3501,7 @@ class Tb376fcSmartBattery : public IOPMPowerSource {
     void setNumberProperty32(const OSSymbol *key, uint32_t val);
     void setSignedProperty32(const OSSymbol *key, int32_t val);
     void removePSProperty(const OSSymbol *key);
-    void requestBattmgrRefreshLocked();
+    void requestBattmgrRefreshUnlocked(Tb376fcPwrGlinkSendFn sendFn, void *sendCtx);
     bool drainAsyncGlinkNotify();
     void pollAdspBattmgrGlink(uint32_t elapsedMs);
     void applyChargeControlStep(bool parked);
@@ -3520,7 +3575,7 @@ bool Tb376fcSmartBattery::init(void) {
     lastPsciPcOk_ = 0ULL;
     lastPsciWakeTotal_ = 0ULL;
     psciSnapValid_ = 0U;
-    forceSlowRefresh_ = false;
+    forceSlowRefresh_ = 0U;
 
     fullyChargedKey_ = OSSymbol::withCString(kIOPMFullyChargedKey);
     rawExtConnKey_ = OSSymbol::withCString("AppleRawExternalConnected");
@@ -3676,8 +3731,8 @@ void Tb376fcSmartBattery::notifyUsbEdgeWake() {
     wakePollThread();
 }
 
-void Tb376fcSmartBattery::requestBattmgrRefreshLocked() {
-    if (!battmgr_.online || !glinkSend_) {
+void Tb376fcSmartBattery::requestBattmgrRefreshUnlocked(Tb376fcPwrGlinkSendFn sendFn, void *sendCtx) {
+    if (!sendFn) {
         return;
     }
     static_assert(Tb376fcPwrCompileTimeFirewall<TB376FC_PWR_OP_BC_BATT_STATUS_GET, 0U>::kReadOnlyGet,
@@ -3703,7 +3758,7 @@ void Tb376fcSmartBattery::requestBattmgrRefreshLocked() {
         if (tb376fc_pwr_battmgr_build_query(
                 TB376FC_PWR_OP_BC_BATT_STATUS_GET, 0U, kBattProps[i], req, sizeof(req), &reqLen) == TB376FC_PWR_OK &&
             tb376fc_pwr_firewall_validate_packet(&fwPolicy_, req, reqLen) == TB376FC_PWR_OK) {
-            (void)glinkSend_(glinkSendCtx_, req, reqLen);
+            (void)sendFn(sendCtx, req, reqLen);
         }
     }
     static const uint32_t kUsbProps[] = {
@@ -3718,7 +3773,7 @@ void Tb376fcSmartBattery::requestBattmgrRefreshLocked() {
         if (tb376fc_pwr_battmgr_build_query(
                 TB376FC_PWR_OP_BC_USB_STATUS_GET, 0U, kUsbProps[i], req, sizeof(req), &reqLen) == TB376FC_PWR_OK &&
             tb376fc_pwr_firewall_validate_packet(&fwPolicy_, req, reqLen) == TB376FC_PWR_OK) {
-            (void)glinkSend_(glinkSendCtx_, req, reqLen);
+            (void)sendFn(sendCtx, req, reqLen);
         }
     }
 }
@@ -3748,7 +3803,7 @@ bool Tb376fcSmartBattery::drainAsyncGlinkNotify() {
             }
             if (tb376fc_pwr_battmgr_notify_needs_refresh(code)) {
                 needRefresh = true;
-                forceSlowRefresh_ = true;
+                __atomic_store_n(&forceSlowRefresh_, 1U, __ATOMIC_RELEASE);
             }
         }
     }
@@ -3850,8 +3905,9 @@ void Tb376fcSmartBattery::pollAdspBattmgrGlink(uint32_t elapsedMs) {
     uint8_t req[24];
     uint32_t reqLen = 0U;
     uint32_t sentCnt = 0U;
-    const bool querySlow = forceSlowRefresh_ || (glinkPollCycles_ == 0U) || ((glinkPollCycles_ % 15U) == 0U);
-    forceSlowRefresh_ = false;
+    const bool querySlow =
+        (__atomic_exchange_n(&forceSlowRefresh_, 0U, __ATOMIC_ACQ_REL) != 0U) ||
+        (glinkPollCycles_ == 0U) || ((glinkPollCycles_ % 15U) == 0U);
     glinkPollCycles_++;
 
     auto sendGuardedRoGet = [&](uint32_t op, uint32_t prop) {
@@ -3987,7 +4043,7 @@ void Tb376fcSmartBattery::applyChargeControlStep(bool parked) {
         if (chgCtrl_.hasAppliedFcc) {
             __atomic_store_n(&tb376fc_pwr_chg_ctrl_last_fcc_ua, chgCtrl_.lastAppliedFccUa, __ATOMIC_RELAXED);
         }
-        forceSlowRefresh_ = true;
+        __atomic_store_n(&forceSlowRefresh_, 1U, __ATOMIC_RELEASE);
         // Drain 16B SET ACK replies cleanly in bounded short window (<= 20 ms)
         uint8_t rxBuf[256];
         for (uint32_t slice = 0U; slice < 4U && __atomic_load_n(&stopping_, __ATOMIC_ACQUIRE) == 0U; ++slice) {
@@ -4019,7 +4075,10 @@ void Tb376fcSmartBattery::emitStandbyReconnectReport() {
     if (!ring) {
         return;
     }
-    standbyRingLock();
+    IOLock *lk = standbyRingLock();
+    if (!lk) {
+        return;
+    }
     const uint32_t stored = tb376fc_standby_ring_count(ring);
     uint32_t startSeq = ring->total_written - stored;
     uint32_t cnt = 0U;
@@ -4051,7 +4110,7 @@ void Tb376fcSmartBattery::emitStandbyReconnectReport() {
         if (s.ibat_ma > maxMa) maxMa = s.ibat_ma;
         cnt++;
     }
-    standbyRingUnlock();
+    standbyRingUnlock(lk);
 
     if (cnt >= 2U) {
         const uint32_t durS = (tLast >= tFirst)
@@ -4527,17 +4586,19 @@ void Tb376fcSmartBattery::applyResolvedStatus(const Tb376fcPwrResolvedStatus &st
     OSSafeReleaseNULL(lAmp);
     OSSafeReleaseNULL(leg);
 
-    updateStatus();
-
-    __atomic_store_n(&tb376fc_pwr_last_source, static_cast<uint32_t>(st.source), __ATOMIC_RELAXED);
-    __atomic_store_n(&tb376fc_pwr_last_soc_pct, st.currentCapacityPct, __ATOMIC_RELAXED);
-    __atomic_store_n(&tb376fc_pwr_last_vbat_mv, st.voltageMv, __ATOMIC_RELAXED);
-    __atomic_store_n(&tb376fc_pwr_last_curr_ma, st.amperageMa, __ATOMIC_RELAXED);
+    // Publish telemetry globals with release semantics BEFORE updateStatus() increments
+    // tb376fc_pwr_update_count so DWC3 VBUS-track never pairs a new sample_seq with stale usb_online!
+    __atomic_store_n(&tb376fc_pwr_last_source, static_cast<uint32_t>(st.source), __ATOMIC_RELEASE);
+    __atomic_store_n(&tb376fc_pwr_last_soc_pct, st.currentCapacityPct, __ATOMIC_RELEASE);
+    __atomic_store_n(&tb376fc_pwr_last_vbat_mv, st.voltageMv, __ATOMIC_RELEASE);
+    __atomic_store_n(&tb376fc_pwr_last_curr_ma, st.amperageMa, __ATOMIC_RELEASE);
     if (st.temperatureValid) {
-        __atomic_store_n(&tb376fc_pwr_last_temp_centi_c, st.temperatureCentiDegC, __ATOMIC_RELAXED);
+        __atomic_store_n(&tb376fc_pwr_last_temp_centi_c, st.temperatureCentiDegC, __ATOMIC_RELEASE);
     }
-    __atomic_store_n(&tb376fc_pwr_last_usb_online, st.externalConnected ? 1U : 0U, __ATOMIC_RELAXED);
-    __atomic_store_n(&tb376fc_pwr_adapter_watts, st.adapterWatts, __ATOMIC_RELAXED);
+    __atomic_store_n(&tb376fc_pwr_last_usb_online, st.externalConnected ? 1U : 0U, __ATOMIC_RELEASE);
+    __atomic_store_n(&tb376fc_pwr_adapter_watts, st.adapterWatts, __ATOMIC_RELEASE);
+
+    updateStatus();
     IOLockUnlock(publishLock_);
 }
 
@@ -4549,7 +4610,7 @@ IOReturn Tb376fcSmartBattery::setPowerState(unsigned long powerStateOrdinal, IOS
 
 void Tb376fcSmartBattery::updateStatus(void) {
     IOPMPowerSource::updateStatus();
-    __atomic_fetch_add(&tb376fc_pwr_update_count, 1U, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&tb376fc_pwr_update_count, 1U, __ATOMIC_RELEASE);
 }
 
 bool Tb376fcSmartBattery::start(IOService *provider) {
@@ -4645,6 +4706,7 @@ bool Tb376fcSmartBattery::start(IOService *provider) {
         }
     }
     __atomic_store_n(&tb376fc_pwr_chg_ctrl_enabled, fwPolicy_.chgCtrlEnabled ? 1U : 0U, __ATOMIC_RELEASE);
+    (void)ensureStandbyRingLock();
     standbyRingSetLogEnabled(standbyLogEnabled_ != 0U);
     if (standbyLogEnabled_ != 0U) {
         (void)ensureStandbyRingAlloc();
@@ -4701,12 +4763,12 @@ bool Tb376fcSmartBattery::start(IOService *provider) {
 
 void Tb376fcSmartBattery::stop(IOService *provider) {
     Tb376fcSmartBattery *expected = this;
-    (void)__atomic_compare_exchange_n(&gSmartBattery, &expected, nullptr, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+    (void)__atomic_compare_exchange_n(&gSmartBattery, &expected, nullptr, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
     __atomic_store_n(&stopping_, 1U, __ATOMIC_RELEASE);
     wakePollThread();
 
     // Wait for any in-flight external C API calls (feedGlinkPacket / setGlinkOnline / ring hooks) to drain.
-    while (__atomic_load_n(&gSmartBatteryActiveUsers, __ATOMIC_ACQUIRE) != 0U) {
+    while (__atomic_load_n(&gSmartBatteryActiveUsers, __ATOMIC_SEQ_CST) != 0U) {
         IOSleep(1U);
     }
 
@@ -4732,7 +4794,7 @@ void Tb376fcSmartBattery::pollLoop() {
     while (__atomic_load_n(&stopping_, __ATOMIC_ACQUIRE) == 0U) {
         if (__atomic_exchange_n(&pendingUsbEdge_, 0U, __ATOMIC_ACQ_REL) != 0U) {
             tb376fc_pwr_poll_policy_note_usb_edge(&pollPolicy_);
-            forceSlowRefresh_ = true;
+            __atomic_store_n(&forceSlowRefresh_, 1U, __ATOMIC_RELEASE);
         }
         const bool parked = (standbyRingIsActive() != 0U);
         (void)tb376fc_pwr_poll_policy_set_s2idle(&pollPolicy_, parked);
@@ -4800,7 +4862,7 @@ void Tb376fcSmartBattery::pollLoop() {
         (void)tb376fc_pwr_poll_policy_set_s2idle(&pollPolicy_, parkedNow);
         if (__atomic_exchange_n(&pendingUsbEdge_, 0U, __ATOMIC_ACQ_REL) != 0U) {
             tb376fc_pwr_poll_policy_note_usb_edge(&pollPolicy_);
-            forceSlowRefresh_ = true;
+            __atomic_store_n(&forceSlowRefresh_, 1U, __ATOMIC_RELEASE);
         }
         if (__atomic_exchange_n(&pendingChgCtrlReset_, 0U, __ATOMIC_ACQ_REL) != 0U) {
             tb376fc_pwr_chg_ctrl_reset_applied(&chgCtrl_);
@@ -4824,11 +4886,16 @@ void Tb376fcSmartBattery::pollLoop() {
         int resRc = TB376FC_PWR_ERR_HW_ABSENT;
         uint64_t seq = 0ULL;
         uint32_t rawOcvPct = 0U;
+        Tb376fcPwrGlinkSendFn extSend = nullptr;
+        void *extSendCtx = nullptr;
         IOLockLock(lock_);
         if (tsensSnap.valid) {
             copyBytes(&lastTsensSnap_, &tsensSnap, sizeof(tsensSnap));
         }
-        requestBattmgrRefreshLocked();
+        if (battmgr_.online && glinkSend_) {
+            extSend = glinkSend_;
+            extSendCtx = glinkSendCtx_;
+        }
         resRc = tb376fc_pwr_resolve_snapshot_filtered(
             &spmiSnap,
             lastTsensSnap_.valid ? &lastTsensSnap_ : nullptr,
@@ -4842,10 +4909,13 @@ void Tb376fcSmartBattery::pollLoop() {
             seq = ++snapshotSeq_;
         }
         IOLockUnlock(lock_);
+        if (extSend) {
+            requestBattmgrRefreshUnlocked(extSend, extSendCtx);
+        }
 
         if (resRc == TB376FC_PWR_OK && resolved.hardwarePresent) {
             if (tb376fc_pwr_poll_policy_note_usb(&pollPolicy_, resolved.externalConnected)) {
-                forceSlowRefresh_ = true;
+                __atomic_store_n(&forceSlowRefresh_, 1U, __ATOMIC_RELEASE);
             }
             __atomic_fetch_add(&pendingLifetimeElapsedMs_, sleptMs, __ATOMIC_RELAXED);
             applyResolvedStatus(resolved, seq);
@@ -4910,7 +4980,7 @@ int Tb376fcSmartBattery::feedGlinkPacket(const void *pkt, size_t pktBytes) {
             usbEdgeNow = true;
         }
         if (tb376fc_pwr_battmgr_notify_needs_refresh(battmgr_.lastNotifyCode)) {
-            forceSlowRefresh_ = true;
+            __atomic_store_n(&forceSlowRefresh_, 1U, __ATOMIC_RELEASE);
             wakeNow = true;
         }
     }
@@ -4946,10 +5016,10 @@ void Tb376fcSmartBattery::setGlinkOnline(bool online, Tb376fcPwrGlinkSendFn send
     battmgr_.online = online;
     glinkSend_ = online ? sendFn : nullptr;
     glinkSendCtx_ = online ? sendCtx : nullptr;
-    if (online) {
-        requestBattmgrRefreshLocked();
-    }
     IOLockUnlock(lock_);
+    if (online && sendFn) {
+        requestBattmgrRefreshUnlocked(sendFn, sendCtx);
+    }
     __atomic_store_n(&pendingChgCtrlReset_, 1U, __ATOMIC_RELEASE);
     if (online) {
         wakePollThread();
@@ -4959,8 +5029,8 @@ void Tb376fcSmartBattery::setGlinkOnline(bool online, Tb376fcPwrGlinkSendFn send
 namespace {
 
 void tb376fcPwrNotifyPollWake() {
-    __atomic_fetch_add(&gSmartBatteryActiveUsers, 1U, __ATOMIC_ACQ_REL);
-    Tb376fcSmartBattery *svc = __atomic_load_n(&gSmartBattery, __ATOMIC_ACQUIRE);
+    __atomic_fetch_add(&gSmartBatteryActiveUsers, 1U, __ATOMIC_SEQ_CST);
+    Tb376fcSmartBattery *svc = __atomic_load_n(&gSmartBattery, __ATOMIC_SEQ_CST);
     if (svc) {
         svc->wakePollThread();
     }
@@ -4968,8 +5038,8 @@ void tb376fcPwrNotifyPollWake() {
 }
 
 void tb376fcPwrNotifyUsbEdgeWake() {
-    __atomic_fetch_add(&gSmartBatteryActiveUsers, 1U, __ATOMIC_ACQ_REL);
-    Tb376fcSmartBattery *svc = __atomic_load_n(&gSmartBattery, __ATOMIC_ACQUIRE);
+    __atomic_fetch_add(&gSmartBatteryActiveUsers, 1U, __ATOMIC_SEQ_CST);
+    Tb376fcSmartBattery *svc = __atomic_load_n(&gSmartBattery, __ATOMIC_SEQ_CST);
     if (svc) {
         svc->notifyUsbEdgeWake();
     }
@@ -5072,23 +5142,25 @@ extern "C" void tb376fc_pwr_start(void) {
         OSSafeReleaseNULL(svc);
         return;
     }
-    __atomic_store_n(&gSmartBattery, svc, __ATOMIC_RELEASE);
+    __atomic_store_n(&gSmartBattery, svc, __ATOMIC_SEQ_CST);
+    // Provider root retains svc after attach(); release OSTypeAlloc reference cleanly.
+    svc->release();
     (void)tb376fc_vib_probe_run();
     (void)tb376fc_camera_start();
     (void)tb376fc_sdcard_start();
 }
 
 extern "C" int tb376fc_pwr_feed_glink_rx(const void *pkt, size_t pktBytes) {
-    __atomic_fetch_add(&gSmartBatteryActiveUsers, 1U, __ATOMIC_ACQ_REL);
-    Tb376fcSmartBattery *svc = __atomic_load_n(&gSmartBattery, __ATOMIC_ACQUIRE);
+    __atomic_fetch_add(&gSmartBatteryActiveUsers, 1U, __ATOMIC_SEQ_CST);
+    Tb376fcSmartBattery *svc = __atomic_load_n(&gSmartBattery, __ATOMIC_SEQ_CST);
     const int rc = svc ? svc->feedGlinkPacket(pkt, pktBytes) : TB376FC_PWR_ERR_HW_ABSENT;
     __atomic_fetch_sub(&gSmartBatteryActiveUsers, 1U, __ATOMIC_RELEASE);
     return rc;
 }
 
 extern "C" void tb376fc_pwr_set_glink_online(bool online, Tb376fcPwrGlinkSendFn sendFn, void *sendCtx) {
-    __atomic_fetch_add(&gSmartBatteryActiveUsers, 1U, __ATOMIC_ACQ_REL);
-    Tb376fcSmartBattery *svc = __atomic_load_n(&gSmartBattery, __ATOMIC_ACQUIRE);
+    __atomic_fetch_add(&gSmartBatteryActiveUsers, 1U, __ATOMIC_SEQ_CST);
+    Tb376fcSmartBattery *svc = __atomic_load_n(&gSmartBattery, __ATOMIC_SEQ_CST);
     if (svc) {
         svc->setGlinkOnline(online, sendFn, sendCtx);
     }

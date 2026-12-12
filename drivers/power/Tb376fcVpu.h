@@ -688,8 +688,18 @@ typedef struct Tb376fcVpuController {
     uint64_t scratch_iova;
     uint64_t dpb_iova;
     uint32_t scratch_bytes;
+    bool dma_quiesce_required;
+    uint64_t stuck_out_iova;
+    uint32_t stuck_out_bytes;
+    uint64_t stuck_nal_iova;
+    uint32_t stuck_nal_bytes;
     Tb376fcVpuProbeReport last_probe;
 } Tb376fcVpuController;
+
+typedef struct Tb376fcVpuFwUploadState {
+    uint32_t expected_total;
+    uint32_t next_offset;
+} Tb376fcVpuFwUploadState;
 
 /* ========================================================================== */
 /* 5. IOUserClient Selectors & Shared Kernel/Userspace ABI Structs            */
@@ -1035,6 +1045,15 @@ int tb376fc_iris_vpu_ctrl_drain_destroy_session(
     Tb376fcVpuController *ctrl,
     uint32_t session_id);
 int tb376fc_iris_vpu_ctrl_shutdown(Tb376fcVpuController *ctrl);
+int tb376fc_iris_vpu_ctrl_force_reset(Tb376fcVpuController *ctrl);
+int tb376fc_vpu_validate_fw_chunk(
+    Tb376fcVpuFwUploadState *state,
+    bool fw_booted,
+    uint32_t staged_fw_bytes,
+    uint32_t offset,
+    uint32_t total,
+    uint32_t chunk,
+    bool *out_complete);
 int tb376fc_iris_vpu_ctrl_get_caps(
     const Tb376fcVpuController *ctrl,
     uint32_t staged_fw_bytes,
