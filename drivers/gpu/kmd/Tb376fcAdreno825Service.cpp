@@ -76,6 +76,7 @@ extern volatile uint32_t native_touch_seq __attribute__((weak_import));
 extern volatile uint32_t native_touch_count __attribute__((weak_import));
 extern volatile int native_touch_xs[] __attribute__((weak_import));
 extern volatile int native_touch_ys[] __attribute__((weak_import));
+extern volatile int native_touch_ids[10] __attribute__((weak_import));
 extern volatile uint32_t tb376fc_display_panel_powered __attribute__((weak_import));
 extern volatile uint32_t tb376fc_s2idle_current_state __attribute__((weak_import));
 extern int tb376fc_epss_eval_governor_v2(void *st, const void *in, void *out);
@@ -2067,9 +2068,65 @@ static void a825InitGpuIrq(void) {
           static_cast<unsigned long long>(armcpu_spi_count(332u)));
 }
 
+static uint32_t a825ReadTouchSnapshot(uint32_t *outSeq, int *outFirstX, int *outFirstY) {
+    if (outSeq) *outSeq = 0u;
+    if (outFirstX) *outFirstX = -1;
+    if (outFirstY) *outFirstY = -1;
+    if (&native_touch_seq == nullptr || &native_touch_count == nullptr) {
+        return 0u;
+    }
+    const bool haveIds = (&native_touch_ids[0] != nullptr);
+    const bool haveXY = (&native_touch_xs[0] != nullptr && &native_touch_ys[0] != nullptr);
+    uint32_t seq = 0u;
+    uint32_t active = 0u;
+    int fx = -1, fy = -1;
+    for (uint32_t tries = 0u; tries < 4u; ++tries) {
+        const uint32_t s0 = __atomic_load_n(&native_touch_seq, __ATOMIC_ACQUIRE);
+        if ((s0 & 1u) != 0u) {
+            seq = s0;
+            continue;
+        }
+        const uint32_t rawCnt = __atomic_load_n(&native_touch_count, __ATOMIC_ACQUIRE);
+        const uint32_t lim = (rawCnt < kA825MaxTouchSlots) ? rawCnt : kA825MaxTouchSlots;
+        int ids[kA825MaxTouchSlots] A825_UNINIT;
+        int xs[kA825MaxTouchSlots] A825_UNINIT;
+        int ys[kA825MaxTouchSlots] A825_UNINIT;
+        if (haveIds) {
+            for (uint32_t i = 0u; i < lim; ++i) {
+                ids[i] = __atomic_load_n(&native_touch_ids[i], __ATOMIC_RELAXED);
+                if (haveXY) {
+                    xs[i] = __atomic_load_n(&native_touch_xs[i], __ATOMIC_RELAXED);
+                    ys[i] = __atomic_load_n(&native_touch_ys[i], __ATOMIC_RELAXED);
+                }
+            }
+        }
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        const uint32_t s1 = __atomic_load_n(&native_touch_seq, __ATOMIC_ACQUIRE);
+        seq = s1;
+        if (s0 == s1) {
+            active = haveIds ? tb376fcA825CountActiveTouches(rawCnt, ids, kA825MaxTouchSlots) : 0u;
+            if (active > 0u && haveXY) {
+                for (uint32_t i = 0u; i < lim; ++i) {
+                    if (ids[i] != 0) {
+                        fx = xs[i];
+                        fy = ys[i];
+                        break;
+                    }
+                }
+            }
+            break;
+        }
+    }
+    if (outSeq) *outSeq = seq;
+    if (outFirstX) *outFirstX = fx;
+    if (outFirstY) *outFirstY = fy;
+    return active;
+}
+
 static void a825DcvsEntry(void *, wait_result_t) {
     uint32_t lastSubs = __atomic_load_n(&gA825.submits, __ATOMIC_RELAXED);
-    uint32_t lastTouch = (&native_touch_seq) ? native_touch_seq : 0u;
+    uint32_t lastTouch = (&native_touch_seq != nullptr)
+        ? __atomic_load_n(&native_touch_seq, __ATOMIC_ACQUIRE) : 0u;
     uint32_t lastFl = (&native_legacy_direct) ? native_legacy_direct[0] : 0u;
     uint64_t lastFlipNs = 0ull, lastPollNs = 0ull, lastTsensNs = 0ull, lastOvfTrimNs = 0ull;
     uint32_t ovfTrimLogs = 0u;
@@ -2140,9 +2197,10 @@ static void a825DcvsEntry(void *, wait_result_t) {
         const uint32_t curSubs = __atomic_load_n(&gA825.submits, __ATOMIC_RELAXED);
         const uint32_t nextF = __atomic_load_n(&gA825.nextFence, __ATOMIC_RELAXED);
         const uint32_t obsF = a825RefreshObservedFence();
-        const uint32_t curTouch = (&native_touch_seq) ? native_touch_seq : 0u;
-        const uint32_t tCnt = (&native_touch_count) ? native_touch_count : 0u;
-        const bool touchActive = (curTouch != lastTouch) || (tCnt > 0u);
+        uint32_t curTouch = 0u;
+        int tx = -1, ty = -1;
+        const uint32_t activeFingers = a825ReadTouchSnapshot(&curTouch, &tx, &ty);
+        const bool touchActive = tb376fcA825IsTouchActive(curTouch, lastTouch, activeFingers);
         if (curTouch != lastTouch) {
             lastTouch = curTouch;
             __atomic_fetch_add(&gA825.dcvsTouchBoosts, 1u, __ATOMIC_RELAXED);
@@ -2153,8 +2211,6 @@ static void a825DcvsEntry(void *, wait_result_t) {
         // Finger-moving frame pacing (the user-visible stutter metric)
         const uint32_t fl = (&native_legacy_direct) ? native_legacy_direct[0] : 0u;
         {
-            const int tx = (tCnt > 0u && &native_touch_xs) ? native_touch_xs[0] : -1;
-            const int ty = (tCnt > 0u && &native_touch_ys) ? native_touch_ys[0] : -1;
             const int dx = tx - lastTx, dy = ty - lastTy;
             const bool moving = (tx >= 0) && (lastTx >= 0) && (dx > 2 || dx < -2 || dy > 2 || dy < -2);
             if (moving && !wasMoving) lastFlipNs = nowNs;

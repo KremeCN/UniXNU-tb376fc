@@ -2424,4 +2424,39 @@ static inline bool tb376fcA825ShouldPaceCompSubmit(
     return static_cast<int32_t>(observedFence - prevCompFence) < 0;
 }
 
+// ============================================================================
+// 13. Coherent Active-Touch Filtering for DCVS & Awake IFPC (0 __DATA, 0 FP/SIMD)
+//     Novatek finger-up and palm-cancel frames emit contactCount >= 1 with
+//     tipDown == 0 (native_touch_ids[i] == 0), leaving native_touch_count > 0
+//     after finger lift. Counting only slots with native_touch_ids[i] != 0
+//     keeps touch-down/hold/stylus boost instant while allowing awake idle to
+//     step down to OPP 1 and release OOB_GPU after finger lift.
+// ============================================================================
+static constexpr uint32_t kA825MaxTouchSlots = 10u;
+
+static inline uint32_t tb376fcA825CountActiveTouches(
+    uint32_t reportedCount,
+    const int *touchIds,
+    uint32_t maxSlots) {
+    if (!touchIds || reportedCount == 0u || maxSlots == 0u) {
+        return 0u;
+    }
+    const uint32_t cap = (maxSlots < kA825MaxTouchSlots) ? maxSlots : kA825MaxTouchSlots;
+    const uint32_t lim = (reportedCount < cap) ? reportedCount : cap;
+    uint32_t active = 0u;
+    for (uint32_t i = 0u; i < lim; ++i) {
+        if (touchIds[i] != 0) {
+            ++active;
+        }
+    }
+    return active;
+}
+
+static inline bool tb376fcA825IsTouchActive(
+    uint32_t curSeq,
+    uint32_t lastSeq,
+    uint32_t activeFingers) {
+    return (curSeq != lastSeq) || (activeFingers > 0u);
+}
+
 #endif  // TB376FC_ADRENO825_IFPC_H

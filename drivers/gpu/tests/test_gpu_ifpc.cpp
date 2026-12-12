@@ -3400,6 +3400,111 @@ void testCamPaceAndTier2Bw11() {
     }
 }
 
+void testTouchActiveIdGuard() {
+    // 1. Null / zero / bounds-clamp checks
+    assert(tb376fcA825CountActiveTouches(0u, nullptr, 10u) == 0u);
+    assert(tb376fcA825CountActiveTouches(3u, nullptr, 10u) == 0u);
+    const int fullIds[10] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 };
+    assert(tb376fcA825CountActiveTouches(10u, fullIds, 0u) == 0u);
+    assert(tb376fcA825CountActiveTouches(99u, fullIds, 10u) == 10u);
+    assert(tb376fcA825CountActiveTouches(10u, fullIds, 4u) == 4u);
+
+    // 2. Novatek finger-up / palm-cancel regression: native_touch_count == 1 with ids[0] == 0
+    const int liftedIds[10] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    assert(tb376fcA825CountActiveTouches(1u, liftedIds, kA825MaxTouchSlots) == 0u);
+    assert(tb376fcA825CountActiveTouches(4u, liftedIds, kA825MaxTouchSlots) == 0u);
+
+    // 3. Multi-touch partial lift: slot 0 lifted (id=0), slot 1 still down (id=2)
+    const int partialIds[10] = { 0, 2, 0, 0, 0, 0, 0, 0, 0, 0 };
+    assert(tb376fcA825CountActiveTouches(2u, partialIds, kA825MaxTouchSlots) == 1u);
+
+    // 4. Touch-activity predicate: down, stationary hold, stylus seq bump, and post-lift idle
+    assert(tb376fcA825IsTouchActive(12u, 10u, 1u));   // touch-down
+    assert(tb376fcA825IsTouchActive(12u, 12u, 1u));   // stationary finger hold
+    assert(tb376fcA825IsTouchActive(14u, 12u, 0u));   // stylus activity or lift-edge seq tick
+    assert(!tb376fcA825IsTouchActive(14u, 14u, 0u));  // post-lift idle (count=1, ids={0})
+
+    // 5. End-to-end DCVS + awake Mode 2A IFPC sequence across Novatek finger-up
+    Tb376fcA825SmoothGovState gov{};
+    gov.curOpp = 5u;
+    gov.curBw = 7u;
+    Tb376fcA825SmoothGovOutput govOut{};
+    Tb376fcA825IfpcState ifpc{};
+    ifpc.mode = kA825IfpcModeSlumber;
+    ifpc.oobHeld = 1u;
+    MockGpuHw hw{};
+    hw.atomicOobHeld = true;
+    auto ops = hw.ops();
+
+    auto step = [&](uint64_t tMs, uint32_t curSeq, uint32_t &lastSeq,
+                    uint32_t rawCnt, const int *ids, uint32_t &ifpcIdleMs, uint32_t dtMs) {
+        const uint32_t act = tb376fcA825CountActiveTouches(rawCnt, ids, kA825MaxTouchSlots);
+        const bool tAct = tb376fcA825IsTouchActive(curSeq, lastSeq, act);
+        lastSeq = curSeq;
+        Tb376fcA825SmoothGovInput in{};
+        in.nowNs = tMs * UINT64_C(1000000);
+        in.touchActive = tAct;
+        in.gpuBusy = false;
+        in.tsensValid = true;
+        in.tsensMaxDeciC = 480;
+        in.tsensCpuDeciC = 480;
+        in.tsensGpuDeciC = 460;
+        in.idleOppFloor = 1u;
+        in.idleBwFloor = 3u;
+        tb376fcA825EvalSmoothGovP14(&gov, &in, 0u, 200u, &govOut);
+        if (tAct) {
+            ifpcIdleMs = 0u;
+            if (!ifpc.oobHeld) {
+                uint32_t rOpp = 0u, rBw = 0u;
+                assert(tb376fcA825IfpcEnsureAwake(&ifpc, &ops, true, &rOpp, &rBw) == 0);
+            }
+        } else {
+            ifpcIdleMs += dtMs;
+            if (ifpcIdleMs >= kA825IfpcIdleGraceAwakeMs && ifpc.oobHeld) {
+                uint32_t vOpp = govOut.tgtOpp, vBw = govOut.tgtBw;
+                const auto rc = tb376fcA825IfpcTryEnterIdle(
+                    &ifpc, &ops, 0u, 10u, 10u, 10u, false, false, ifpcIdleMs,
+                    govOut.tgtOpp, govOut.tgtBw, 1u, 3u, &vOpp, &vBw);
+                assert(rc == kA825IfpcIdleEnteredOobRelease);
+            }
+        }
+    };
+
+    const int downIds[10] = { 1, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    uint32_t lastSeq = 10u;
+    uint32_t ifpcIdleMs = 0u;
+
+    // Touch down + stationary hold keeps OPP 5 and OOB_GPU=1
+    step(1000u, 12u, lastSeq, 1u, downIds, ifpcIdleMs, 20u);
+    assert(govOut.tgtOpp == 5u && ifpc.oobHeld == 1u);
+    step(1020u, 12u, lastSeq, 1u, downIds, ifpcIdleMs, 20u);
+    assert(govOut.tgtOpp == 5u && ifpc.oobHeld == 1u);
+
+    // Novatek finger-up: seq advances to 14, rawCount stays 1, ids[0] becomes 0
+    step(1040u, 14u, lastSeq, 1u, liftedIds, ifpcIdleMs, 20u);
+    assert(govOut.tgtOpp == 5u && ifpcIdleMs == 0u);  // lift-edge tick stays active
+
+    // Subsequent awake idle ticks with stale native_touch_count == 1, ids[0] == 0
+    for (uint32_t t = 1060u; t <= 1300u; t += 20u) {
+        step(t, 14u, lastSeq, 1u, liftedIds, ifpcIdleMs, 20u);
+    }
+    assert(govOut.tgtOpp == 3u && govOut.tgtBw == 6u && ifpc.oobHeld == 1u);
+
+    for (uint32_t t = 1320u; t <= 1560u; t += 20u) {
+        step(t, 14u, lastSeq, 1u, liftedIds, ifpcIdleMs, 20u);
+    }
+    assert(govOut.tgtOpp == 1u && govOut.tgtBw == 3u && govOut.cpuTier == 0u && ifpc.oobHeld == 1u);
+
+    for (uint32_t t = 1580u; t <= 2600u; t += 20u) {
+        step(t, 14u, lastSeq, 1u, liftedIds, ifpcIdleMs, 20u);
+    }
+    assert(ifpc.oobHeld == 0u && !hw.atomicOobHeld && ifpc.oobReleaseCount == 1u);
+
+    // Next touch-down wakes GPU immediately and boosts back to OPP 5
+    step(2620u, 16u, lastSeq, 1u, downIds, ifpcIdleMs, 20u);
+    assert(ifpc.oobHeld == 1u && hw.atomicOobHeld && govOut.tgtOpp == 5u && ifpcIdleMs == 0u);
+}
+
 }  // namespace
 
 int main() {
@@ -3423,6 +3528,7 @@ int main() {
     testWave5cPoolBeforeOvfPriority();
     testSecondaryOpenTurnipWait();
     testCamPaceAndTier2Bw11();
-    std::printf("PASS: Adreno 825 GPU IFPC (modes 0/1/2A/2B Non-IFPC CX Slumber + Warm-Wake No-SECVID-TSB/HFI-Check/gmuBuf-Zero/cx_st=930..936, GPU-WAKE-BOOST-01, BOOT-02 512M-BootScrub, Multi-Tier 74/78/81/83C + Decoupled cpuSevere/gpuSevere + Tier2-BW11 + CamPace 250ms/45ms + CPU80/75C + BootPkg78C + PackedCap, OVF-TRIM-30s/512M/S2Idle+Concurrent, F2-02 Cold-Boot EPSS<68C/64C-Hyst + S2-03 Autoloop 5s + MultiRun-PMAP-WCOMB + PoolBeforeOvf + SecondaryOpenWait, 100x+50x soak) ASan+UBSan\n");
+    testTouchActiveIdGuard();
+    std::printf("PASS: Adreno 825 GPU IFPC (modes 0/1/2A/2B Non-IFPC CX Slumber + Warm-Wake No-SECVID-TSB/HFI-Check/gmuBuf-Zero/cx_st=930..936, GPU-WAKE-BOOST-01, BOOT-02 512M-BootScrub, Multi-Tier 74/78/81/83C + Decoupled cpuSevere/gpuSevere + Tier2-BW11 + CamPace 250ms/45ms + TouchActiveIdGuard + CPU80/75C + BootPkg78C + PackedCap, OVF-TRIM-30s/512M/S2Idle+Concurrent, F2-02 Cold-Boot EPSS<68C/64C-Hyst + S2-03 Autoloop 5s + MultiRun-PMAP-WCOMB + PoolBeforeOvf + SecondaryOpenWait, 100x+50x soak) ASan+UBSan\n");
     return 0;
 }
