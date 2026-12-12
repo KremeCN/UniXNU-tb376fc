@@ -290,6 +290,7 @@ int dpAudRunCmdSync(
     if (!sess || !sess->ops.sendGpr || !sess->ops.recvGpr || !pkt || pktLen < TB376FC_DP_AUD_GPR_HDR_BYTES) {
         return TB376FC_DP_ERR_ARG;
     }
+    const uint32_t sentToken = dpAudRdLe32(pkt + 16U);
     const int txRc = sess->ops.sendGpr(sess->ops.ctx, pkt, pktLen);
     if (txRc != TB376FC_DP_OK) {
         return txRc;
@@ -317,6 +318,9 @@ int dpAudRunCmdSync(
                     continue;
                 }
                 if (expectRspOpcode != 0U && rh.opcode == expectRspOpcode) {
+                    if (sentToken != 0U && rh.token != sentToken) {
+                        continue;
+                    }
                     if (expectRspOpcode == TB376FC_DP_AUD_PRM_RSP_REQ_HW_RSC ||
                         expectRspOpcode == TB376FC_DP_AUD_PRM_RSP_REL_HW_RSC) {
                         // Boot 124 silicon + Linux q6prm.c: param_id at +0, status at +4 (0 = OK)
@@ -333,6 +337,9 @@ int dpAudRunCmdSync(
                     return TB376FC_DP_OK;
                 }
                 if (rh.opcode == TB376FC_DP_AUD_GPR_IBASIC_RSP && plen >= 8U) {
+                    if (sentToken != 0U && rh.token != sentToken) {
+                        continue;
+                    }
                     const uint32_t cmdOp = dpAudRdLe32(pl + 0U);
                     const uint32_t st    = dpAudRdLe32(pl + 4U);
                     sess->lastRxStatus = st;
@@ -466,6 +473,22 @@ extern "C" bool tb376fc_dp_audio_should_ladder_fallback(
         return false;
     }
     return (nowTicks - firstUcTicks) >= delayTicks;
+}
+
+extern "C" bool tb376fc_dp_audio_should_poll_ladder_timer(
+    bool suspended,
+    uint32_t ladderMode,
+    bool attempted,
+    bool restartDetected,
+    uint32_t ucSeenCount,
+    uint32_t mapStreamCount) {
+    if (suspended || ladderMode != TB376FC_DP_AUD_LADDER_ON) {
+        return false;
+    }
+    if (attempted || restartDetected) {
+        return false;
+    }
+    return (ucSeenCount > 0U) && (mapStreamCount == 0U);
 }
 
 extern "C" void tb376fc_dp_audio_get_prop_policy(
@@ -1308,10 +1331,8 @@ extern "C" int tb376fc_dp_audio_spf_start(
             (maxPolls > 200U) ? 200U : maxPolls, pollDelayUs, nullptr);
     }
 
-    // Reconcile any uncompleted counter drift from a prior closed session before streaming.
-    if (sess->submittedBuffers > sess->completedBuffers) {
-        sess->completedBuffers = sess->submittedBuffers;
-    }
+    // Reconcile any counter drift (both under- and over-completion) from a prior closed session before streaming.
+    sess->completedBuffers = sess->submittedBuffers;
 
     sess->state = TB376FC_DP_AUD_SPF_STARTED;
     return TB376FC_DP_OK;
@@ -1516,15 +1537,13 @@ extern "C" int tb376fc_dp_audio_spf_stop_and_close(
         sess->rpmhHeld = false;
     }
 
-    // 7. Drain any trailing WR_DONE_V2 completions and reconcile buffers dropped on GRAPH_CLOSE
+    // 7. Drain any trailing WR_DONE_V2 completions and reconcile buffers dropped/late on GRAPH_CLOSE
     //    so a subsequent start or resume session begins with zero stale in-flight count.
     if (sess->ops.recvGpr) {
         uint32_t drainDelta = 0U;
         (void)tb376fc_dp_audio_spf_poll_done(sess, &drainDelta);
     }
-    if (sess->submittedBuffers > sess->completedBuffers) {
-        sess->completedBuffers = sess->submittedBuffers;
-    }
+    sess->completedBuffers = sess->submittedBuffers;
 
     sess->state = TB376FC_DP_AUD_SPF_IDLE;
     return TB376FC_DP_OK;
@@ -1663,6 +1682,8 @@ struct XnuDpAudioRt {
     uint32_t                          threadExited;
     bool                              stopping;
     bool                              suspended;
+    bool                              workerParked;
+    bool                              ladderPendingResume;
     bool                              engineWanted;
     bool                              streamIsS16;
     bool                              userMuted;
@@ -1694,6 +1715,7 @@ struct XnuDpAudioRt {
     Tb376fcDpLinkAudioCb              linkCb;
     void                             *linkCtx;
     Tb376fcDpAudio2Device            *dev;
+    Tb376fcDpAudio2Device            *drainingDev;
     IOService                        *provider;
     IOBufferMemoryDescriptor         *dmaDesc;
     uint8_t                          *dmaVa;
@@ -2769,126 +2791,23 @@ bool dpAudEnsureDmaMapped(XnuDpAudioRt *rt) {
     return (rt->dmaIova32 != 0U);
 }
 
-void dpAudRunOneShotLadder(XnuDpAudioRt *rt, uint32_t ucSeen, uint32_t elapsedMs) {
+void dpAudPublishLadderReplacement(XnuDpAudioRt *rt, uint32_t targetPs, uint32_t waitMs) {
     if (!rt || !rt->stateLock) {
         return;
     }
-    const uint32_t targetPs = TB376FC_DP_AUD_PROPSET_SPEAKER_PARITY;
-    Tb376fcDpAudio2Device *oldDev = nullptr;
-    IOService *prov               = nullptr;
-
+    IOService *prov = nullptr;
     IOLockLock(rt->stateLock);
-    if (rt->ladderAttempted || rt->restartDetected || rt->stopping || rt->suspended ||
-        rt->mapStreamCount != 0U || rt->engineWanted ||
-        (rt->diagToneEnabled && rt->diagToneFramesLeft > 0U)) {
+    if (rt->stopping || rt->suspended || rt->dev != nullptr) {
         IOLockUnlock(rt->stateLock);
         return;
     }
-    // Guard 2: latch one-shot BEFORE unpublish; never re-arms until next connect after STEP265 DISCONNECT!
-    rt->ladderAttempted = true;
-    oldDev = rt->dev;
-    prov   = rt->provider;
-    if (oldDev) oldDev->retain();
-    if (prov)   prov->retain();
-    IOLockUnlock(rt->stateLock);
-
-    if (!oldDev || !prov) {
-        OSSafeReleaseNULL(oldDev);
-        OSSafeReleaseNULL(prov);
-        return;
-    }
-
-    tb376fc_dp_altmode_trace_dp_audio(
-        TB376FC_DP_AUD_TRACE_LADDER, TB376FC_DP_OK,
-        (targetPs << 16U) | (TB376FC_DP_AUD_LADDER_PHASE_START << 8U) | (ucSeen & 0xffU),
-        elapsedMs, true);
-
-    // Guard 3: request clean async termination & wait up to 2000 ms for UC count == 0!
-    // Never force-free if a client remains open past timeout — skip republish cleanly instead.
-    oldDev->terminate(kIOServiceRequired);
-
-    uint32_t waitMs = 0U;
-    bool drained    = false;
-    bool aborted    = false;
-    while (waitMs < TB376FC_DP_AUD_LADDER_UC_DRAIN_MS) {
-        IOLockLock(rt->stateLock);
-        const bool stopNow = rt->stopping || rt->suspended || rt->restartDetected;
-        IOLockUnlock(rt->stateLock);
-        if (stopNow) {
-            aborted = true;
-            break;
-        }
-        if (!oldDev->isOpen(nullptr) && oldDev->openUcCount() == 0U && oldDev->getClient() == nullptr) {
-            drained = true;
-            break;
-        }
-        IOSleep(20U);
-        waitMs += 20U;
-    }
-    if (!aborted && !drained) {
-        drained = (!oldDev->isOpen(nullptr) && oldDev->openUcCount() == 0U && oldDev->getClient() == nullptr);
-    }
-
-    if (!drained || aborted) {
-        const bool isOpenNow  = oldDev->isOpen(nullptr);
-        const uint32_t openUc = oldDev->openUcCount();
-        const bool hasCli     = (oldDev->getClient() != nullptr);
-        IOLockLock(rt->stateLock);
-        const bool rstNow = rt->restartDetected;
-        IOLockUnlock(rt->stateLock);
-        const int skipRc = aborted ? TB376FC_DP_ERR_STATE : TB376FC_DP_ERR_TIMEOUT;
-        const uint32_t a3 = (isOpenNow ? 1U : 0U) |
-                            ((openUc & 0xffU) << 4U) |
-                            (hasCli ? 0x1000U : 0U) |
-                            (rstNow ? 0x2000U : 0U) |
-                            ((waitMs & 0xffffU) << 16U);
-        tb376fc_dp_altmode_trace_dp_audio(
-            TB376FC_DP_AUD_TRACE_LADDER, skipRc,
-            (targetPs << 16U) | (TB376FC_DP_AUD_LADDER_PHASE_SKIPPED << 8U) | (aborted ? 1U : 0U),
-            a3, true);
-        IOLog("[tb376fc-dp-aud] ladder skip rc=%d open=%u uc=%u cli=%u ms=%u\n",
-              skipRc, isOpenNow ? 1U : 0U, static_cast<unsigned>(openUc),
-              hasCli ? 1U : 0U, static_cast<unsigned>(waitMs));
-        // Keep rt->dev intact (do NOT force-free); on_dp_disconnect cleans it up on unplug!
-        oldDev->release();
-        prov->release();
-        return;
-    }
-
-    // All user-clients closed & detached cleanly -> detach old device & release
-    oldDev->detachRuntime();
-    if (oldDev->getProvider() == prov) {
-        oldDev->stop(prov);
-        oldDev->detach(prov);
-    }
-    Tb376fcDpAudio2Device *rtOldRef = nullptr;
-    IOLockLock(rt->stateLock);
-    rt->pcmRingVa    = nullptr;
-    rt->engineStatus = nullptr;
-    if (rt->dev == oldDev) {
-        rtOldRef = rt->dev;
-        rt->dev  = nullptr;
+    prov = rt->provider;
+    if (prov) {
+        prov->retain();
     }
     IOLockUnlock(rt->stateLock);
-    if (rtOldRef) {
-        rtOldRef->release();
-    }
-    oldDev->release();
-
-    // Guard 3 settle gap: >= 500 ms before republishing the same "DisplayPort" UID
-    for (uint32_t sMs = 0U; sMs < TB376FC_DP_AUD_LADDER_SETTLE_MS; sMs += 25U) {
-        IOLockLock(rt->stateLock);
-        const bool stopNow = rt->stopping || rt->suspended || rt->restartDetected;
-        IOLockUnlock(rt->stateLock);
-        if (stopNow) {
-            tb376fc_dp_altmode_trace_dp_audio(
-                TB376FC_DP_AUD_TRACE_LADDER, TB376FC_DP_ERR_STATE,
-                (targetPs << 16U) | (TB376FC_DP_AUD_LADDER_PHASE_SKIPPED << 8U) | 2U,
-                sMs, true);
-            prov->release();
-            return;
-        }
-        IOSleep(25U);
+    if (!prov) {
+        return;
     }
 
     // Guard 4: republish with EXACT same "DisplayPort" UID & Speaker-parity properties (propSet=1)
@@ -2926,10 +2845,14 @@ void dpAudRunOneShotLadder(XnuDpAudioRt *rt, uint32_t ucSeen, uint32_t elapsedMs
 
     bool adopted = false;
     IOLockLock(rt->stateLock);
-    if (!rt->stopping && !rt->suspended) {
-        rt->dev           = newDev;
-        rt->activePropSet = targetPs;
-        adopted           = true;
+    if (!rt->stopping && !rt->suspended && rt->dev == nullptr) {
+        rt->dev                 = newDev;
+        rt->activePropSet       = targetPs;
+        rt->ladderPendingResume = false;
+        adopted                 = true;
+    } else if (!rt->stopping && rt->suspended && rt->dev == nullptr) {
+        // Suspended mid-publish: defer re-publish cleanly to wake so DP audio never strands nullptr!
+        rt->ladderPendingResume = true;
     }
     IOLockUnlock(rt->stateLock);
 
@@ -2957,6 +2880,198 @@ void dpAudRunOneShotLadder(XnuDpAudioRt *rt, uint32_t ucSeen, uint32_t elapsedMs
     prov->release();
 }
 
+void dpAudTryFinishPendingLadder(XnuDpAudioRt *rt) {
+    if (!rt || !rt->stateLock) {
+        return;
+    }
+    Tb376fcDpAudio2Device *drainRef = nullptr;
+    IOService *prov                 = nullptr;
+    bool pending                    = false;
+    IOLockLock(rt->stateLock);
+    if (rt->stopping || rt->suspended) {
+        IOLockUnlock(rt->stateLock);
+        return;
+    }
+    pending  = rt->ladderPendingResume;
+    drainRef = rt->drainingDev;
+    prov     = rt->provider;
+    if (drainRef) drainRef->retain();
+    if (prov)     prov->retain();
+    IOLockUnlock(rt->stateLock);
+
+    if (!pending) {
+        OSSafeReleaseNULL(drainRef);
+        OSSafeReleaseNULL(prov);
+        return;
+    }
+    if (drainRef) {
+        if (drainRef->isOpen(nullptr) || drainRef->openUcCount() != 0U || drainRef->getClient() != nullptr) {
+            drainRef->release();
+            OSSafeReleaseNULL(prov);
+            return; // Still waiting for user client to close; will retry on next timer tick
+        }
+        if (prov && drainRef->getProvider() == prov) {
+            drainRef->stop(prov);
+            drainRef->detach(prov);
+        }
+        Tb376fcDpAudio2Device *rtDrain = nullptr;
+        IOLockLock(rt->stateLock);
+        if (rt->drainingDev == drainRef) {
+            rtDrain         = rt->drainingDev;
+            rt->drainingDev = nullptr;
+        }
+        IOLockUnlock(rt->stateLock);
+        OSSafeReleaseNULL(rtDrain);
+        drainRef->release();
+    }
+    OSSafeReleaseNULL(prov);
+    dpAudPublishLadderReplacement(rt, TB376FC_DP_AUD_PROPSET_SPEAKER_PARITY, TB376FC_DP_AUD_LADDER_UC_DRAIN_MS);
+}
+
+void dpAudRunOneShotLadder(XnuDpAudioRt *rt, uint32_t ucSeen, uint32_t elapsedMs) {
+    if (!rt || !rt->stateLock) {
+        return;
+    }
+    const uint32_t targetPs = TB376FC_DP_AUD_PROPSET_SPEAKER_PARITY;
+    Tb376fcDpAudio2Device *oldDev = nullptr;
+    IOService *prov               = nullptr;
+
+    IOLockLock(rt->stateLock);
+    if (rt->ladderAttempted || rt->restartDetected || rt->stopping || rt->suspended ||
+        rt->mapStreamCount != 0U || rt->engineWanted ||
+        (rt->diagToneEnabled && rt->diagToneFramesLeft > 0U)) {
+        IOLockUnlock(rt->stateLock);
+        return;
+    }
+    // Guard 2: latch one-shot BEFORE unpublish; never re-arms until next connect after disconnect!
+    rt->ladderAttempted = true;
+    oldDev = rt->dev;
+    prov   = rt->provider;
+    if (oldDev) oldDev->retain();
+    if (prov)   prov->retain();
+    IOLockUnlock(rt->stateLock);
+
+    if (!oldDev || !prov) {
+        OSSafeReleaseNULL(oldDev);
+        OSSafeReleaseNULL(prov);
+        return;
+    }
+
+    tb376fc_dp_altmode_trace_dp_audio(
+        TB376FC_DP_AUD_TRACE_LADDER, TB376FC_DP_OK,
+        (targetPs << 16U) | (TB376FC_DP_AUD_LADDER_PHASE_START << 8U) | (ucSeen & 0xffU),
+        elapsedMs, true);
+
+    // Guard 3: request clean async termination & wait up to 2000 ms for UC count == 0!
+    // Never force-free if a client remains open past timeout — defer republish cleanly until closed/resumed.
+    oldDev->terminate(kIOServiceRequired);
+
+    uint32_t waitMs = 0U;
+    bool drained    = false;
+    bool stoppingNow = false;
+    bool suspendedNow = false;
+    while (waitMs < TB376FC_DP_AUD_LADDER_UC_DRAIN_MS) {
+        IOLockLock(rt->stateLock);
+        stoppingNow  = rt->stopping;
+        suspendedNow = rt->suspended;
+        IOLockUnlock(rt->stateLock);
+        if (stoppingNow || suspendedNow) {
+            break;
+        }
+        if (!oldDev->isOpen(nullptr) && oldDev->openUcCount() == 0U && oldDev->getClient() == nullptr) {
+            drained = true;
+            break;
+        }
+        IOSleep(20U);
+        waitMs += 20U;
+    }
+    if (!stoppingNow && !suspendedNow && !drained) {
+        drained = (!oldDev->isOpen(nullptr) && oldDev->openUcCount() == 0U && oldDev->getClient() == nullptr);
+    }
+
+    if (stoppingNow) {
+        oldDev->release();
+        prov->release();
+        return;
+    }
+
+    if (!drained) {
+        const bool isOpenNow  = oldDev->isOpen(nullptr);
+        const uint32_t openUc = oldDev->openUcCount();
+        const bool hasCli     = (oldDev->getClient() != nullptr);
+        const int skipRc = suspendedNow ? TB376FC_DP_ERR_STATE : TB376FC_DP_ERR_TIMEOUT;
+        const uint32_t a3 = (isOpenNow ? 1U : 0U) |
+                            ((openUc & 0xffU) << 4U) |
+                            (hasCli ? 0x1000U : 0U) |
+                            ((waitMs & 0xffffU) << 16U);
+        tb376fc_dp_altmode_trace_dp_audio(
+            TB376FC_DP_AUD_TRACE_LADDER, skipRc,
+            (targetPs << 16U) | (TB376FC_DP_AUD_LADDER_PHASE_SKIPPED << 8U) | (suspendedNow ? 1U : 0U),
+            a3, true);
+        IOLog("[tb376fc-dp-aud] ladder defer rc=%d open=%u uc=%u cli=%u ms=%u\n",
+              skipRc, isOpenNow ? 1U : 0U, static_cast<unsigned>(openUc),
+              hasCli ? 1U : 0U, static_cast<unsigned>(waitMs));
+        // oldDev is already terminating: detach runtime & move to drainingDev so worker finishes
+        // republishing once clients close (or after suspend resumes) without stranding DP audio!
+        oldDev->detachRuntime();
+        IOLockLock(rt->stateLock);
+        rt->pcmRingVa    = nullptr;
+        rt->engineStatus = nullptr;
+        if (rt->dev == oldDev) {
+            rt->drainingDev = rt->dev;
+            rt->dev         = nullptr;
+        }
+        rt->ladderPendingResume = true;
+        IOLockUnlock(rt->stateLock);
+        oldDev->release();
+        prov->release();
+        return;
+    }
+
+    // All user-clients closed & detached cleanly -> detach old device & release
+    oldDev->detachRuntime();
+    if (oldDev->getProvider() == prov) {
+        oldDev->stop(prov);
+        oldDev->detach(prov);
+    }
+    Tb376fcDpAudio2Device *rtOldRef = nullptr;
+    IOLockLock(rt->stateLock);
+    rt->pcmRingVa    = nullptr;
+    rt->engineStatus = nullptr;
+    if (rt->dev == oldDev) {
+        rtOldRef = rt->dev;
+        rt->dev  = nullptr;
+    }
+    IOLockUnlock(rt->stateLock);
+    if (rtOldRef) {
+        rtOldRef->release();
+    }
+    oldDev->release();
+
+    // Guard 3 settle gap: >= 500 ms before republishing the same "DisplayPort" UID
+    for (uint32_t sMs = 0U; sMs < TB376FC_DP_AUD_LADDER_SETTLE_MS; sMs += 25U) {
+        IOLockLock(rt->stateLock);
+        const bool stopNow = rt->stopping;
+        const bool suspNow = rt->suspended;
+        if (!stopNow && suspNow) {
+            rt->ladderPendingResume = true;
+        }
+        IOLockUnlock(rt->stateLock);
+        if (stopNow || suspNow) {
+            tb376fc_dp_altmode_trace_dp_audio(
+                TB376FC_DP_AUD_TRACE_LADDER, TB376FC_DP_ERR_STATE,
+                (targetPs << 16U) | (TB376FC_DP_AUD_LADDER_PHASE_SKIPPED << 8U) | 2U,
+                sMs, true);
+            prov->release();
+            return;
+        }
+        IOSleep(25U);
+    }
+
+    prov->release();
+    dpAudPublishLadderReplacement(rt, targetPs, waitMs);
+}
+
 void xnuDpCacheCleanCb(void *, const void *va, size_t len) {
     dpAudCleanCacheRange(va, len);
 }
@@ -2980,7 +3095,15 @@ void dpAudWorkerThread(void *arg, wait_result_t) {
     uint32_t startFailCount  = 0U;
 
     for (;;) {
+        // Sample wakeToken BEFORE locking stateLock so a concurrent startIOEngine/newUserClient/
+        // suspend/resume/disconnect can NEVER bump wakeToken between our state read and IOLockSleep.
+        uint32_t tokSnap = 0U;
+        IOLockLock(rt->wakeLock);
+        tokSnap = rt->wakeToken;
+        IOLockUnlock(rt->wakeLock);
+
         IOLockLock(rt->stateLock);
+        rt->workerParked        = false;
         const bool stopping     = rt->stopping;
         const bool suspended    = rt->suspended;
         const bool wantStream   = (!stopping) && (!suspended) &&
@@ -2988,11 +3111,6 @@ void dpAudWorkerThread(void *arg, wait_result_t) {
         uint64_t reqSeed        = rt->engineSeed;
         uint64_t reqAnc         = rt->engineAnchorTicks;
         IOLockUnlock(rt->stateLock);
-
-        uint32_t tokSnap = 0U;
-        IOLockLock(rt->wakeLock);
-        tokSnap = rt->wakeToken;
-        IOLockUnlock(rt->wakeLock);
 
         if (!wantStream) {
             if (rt->spf.state != TB376FC_DP_AUD_SPF_IDLE) {
@@ -3007,13 +3125,16 @@ void dpAudWorkerThread(void *arg, wait_result_t) {
             if (stopping) {
                 break;
             }
+            bool needLadderTimer = false;
             if (!suspended) {
                 uint32_t ldrMode = 0U, ucSeen = 0U, mapCnt = 0U;
-                bool ldrAtt = false, rstDet = false, busy = false;
+                bool ldrAtt = false, rstDet = false, busy = false, curSusp = false, ldrPend = false;
                 uint64_t firstUcT = 0ULL, delayT = 0ULL;
                 IOLockLock(rt->stateLock);
+                curSusp  = rt->suspended;
                 ldrMode  = rt->ladderMode;
                 ldrAtt   = rt->ladderAttempted;
+                ldrPend  = rt->ladderPendingResume;
                 rstDet   = rt->restartDetected;
                 ucSeen   = rt->ucSeenCount;
                 mapCnt   = rt->mapStreamCount;
@@ -3022,23 +3143,61 @@ void dpAudWorkerThread(void *arg, wait_result_t) {
                 busy     = rt->engineWanted || (rt->diagToneEnabled && rt->diagToneFramesLeft > 0U);
                 IOLockUnlock(rt->stateLock);
 
-                const uint64_t nowT = mach_absolute_time();
-                if (tb376fc_dp_audio_should_ladder_fallback(
-                        ldrMode, ldrAtt, rstDet, ucSeen, mapCnt, nowT, firstUcT, delayT, busy)) {
-                    uint64_t elapsedNs = 0ULL;
-                    absolutetime_to_nanoseconds(nowT - firstUcT, &elapsedNs);
-                    dpAudRunOneShotLadder(rt, ucSeen, static_cast<uint32_t>(elapsedNs / 1000000ULL));
-                    continue;
+                if (!curSusp) {
+                    if (ldrPend) {
+                        dpAudTryFinishPendingLadder(rt);
+                        IOLockLock(rt->stateLock);
+                        const bool stillPend = rt->ladderPendingResume && !rt->stopping && !rt->suspended;
+                        IOLockUnlock(rt->stateLock);
+                        needLadderTimer = stillPend;
+                    } else {
+                        const uint64_t nowT = mach_absolute_time();
+                        if (tb376fc_dp_audio_should_ladder_fallback(
+                                ldrMode, ldrAtt, rstDet, ucSeen, mapCnt, nowT, firstUcT, delayT, busy)) {
+                            uint64_t elapsedNs = 0ULL;
+                            absolutetime_to_nanoseconds(nowT - firstUcT, &elapsedNs);
+                            dpAudRunOneShotLadder(rt, ucSeen, static_cast<uint32_t>(elapsedNs / 1000000ULL));
+                            continue;
+                        }
+                        needLadderTimer = !busy && tb376fc_dp_audio_should_poll_ladder_timer(
+                            curSusp, ldrMode, ldrAtt, rstDet, ucSeen, mapCnt);
+                    }
                 }
             }
             startFailCount = 0U;
-            AbsoluteTime dl = 0ULL;
-            clock_interval_to_deadline(250U, kMillisecondScale, &dl);
-            IOLockLock(rt->wakeLock);
-            if (rt->wakeToken == tokSnap) {
-                (void)IOLockSleepDeadline(rt->wakeLock, &rt->wakeToken, dl, THREAD_UNINT);
+            // Publish workerParked=true ONLY when SPF is confirmed IDLE and no stream/stop is pending,
+            // so on_dp_suspend() never exits early while spf_start()/DMA/ladder is active!
+            bool stillIdleToPark = false;
+            IOLockLock(rt->stateLock);
+            stillIdleToPark = (!rt->stopping) &&
+                              (rt->suspended || (!rt->engineWanted && !(rt->diagToneEnabled && rt->diagToneFramesLeft > 0U))) &&
+                              (rt->spf.state == TB376FC_DP_AUD_SPF_IDLE);
+            if (stillIdleToPark) {
+                rt->workerParked = true;
             }
-            IOLockUnlock(rt->wakeLock);
+            IOLockUnlock(rt->stateLock);
+            if (!stillIdleToPark) {
+                continue;
+            }
+            if (needLadderTimer) {
+                AbsoluteTime dl = 0ULL;
+                clock_interval_to_deadline(250U, kMillisecondScale, &dl);
+                IOLockLock(rt->wakeLock);
+                if (rt->wakeToken == tokSnap) {
+                    (void)IOLockSleepDeadline(rt->wakeLock, &rt->wakeToken, dl, THREAD_UNINT);
+                }
+                IOLockUnlock(rt->wakeLock);
+            } else {
+                // True 0 Hz indefinite park during S2Idle and steady-state idle.
+                IOLockLock(rt->wakeLock);
+                if (rt->wakeToken == tokSnap) {
+                    (void)IOLockSleep(rt->wakeLock, &rt->wakeToken, THREAD_UNINT);
+                }
+                IOLockUnlock(rt->wakeLock);
+            }
+            IOLockLock(rt->stateLock);
+            rt->workerParked = false;
+            IOLockUnlock(rt->stateLock);
             continue;
         }
 
@@ -3410,12 +3569,24 @@ extern "C" void tb376fc_dp_audio_on_dp_connect(
     __atomic_store_n(&rt->threadExited, 0U, __ATOMIC_RELEASE);
     __atomic_store_n(&rt->threadActive, 1U, __ATOMIC_RELEASE);
     thread_t thr = THREAD_NULL;
-    if (kernel_thread_start(dpAudWorkerThread, rt, &thr) == KERN_SUCCESS && thr != THREAD_NULL) {
-        thread_deallocate(thr);
-    } else {
+    if (kernel_thread_start(dpAudWorkerThread, rt, &thr) != KERN_SUCCESS || thr == THREAD_NULL) {
         __atomic_store_n(&rt->threadActive, 0U, __ATOMIC_RELEASE);
         __atomic_store_n(&rt->threadExited, 1U, __ATOMIC_RELEASE);
+        IOLog("[tb376fc-dp-aud] err: worker thread start failed; rolling back device\n");
+        dev->detachRuntime();
+        dev->terminate(kIOServiceRequired | kIOServiceSynchronous);
+        if (dev->getProvider() == prov) {
+            dev->stop(prov);
+            dev->detach(prov);
+        }
+        dev->release();
+        prov->release();
+        IOLockFree(rt->wakeLock);
+        IOLockFree(rt->stateLock);
+        IOFreeData(rt, sizeof(XnuDpAudioRt));
+        return;
     }
+    thread_deallocate(thr);
 
     IOLockLock(lk);
     __atomic_store_n(&gDpAudRt, rt, __ATOMIC_RELEASE);
@@ -3447,16 +3618,22 @@ extern "C" void tb376fc_dp_audio_on_dp_suspend(void) {
     dpAudWakeWorker(rt);
     IOLockUnlock(lk);
 
-    // Wait cleanly until worker stops SPF graph & releases RPMh BEFORE DP clocks drop!
+    // Wait cleanly until worker stops SPF graph, finishes any in-flight start/DMA/ladder op,
+    // releases RPMh, and explicitly parks in idle BEFORE DP clocks drop!
     // Re-check gDpAudRt under gDpAudLock on each slice so a concurrent disconnect can never UAF rt.
     for (uint32_t ms = 0U; ms < 2000U; ms += 5U) {
         bool idle = false;
         IOLockLock(lk);
         if (gDpAudRt != rt) {
             idle = true;
-        } else if (__atomic_load_n(&tb376fc_dp_audio_streaming, __ATOMIC_ACQUIRE) == 0U &&
-                   rt->spf.state == TB376FC_DP_AUD_SPF_IDLE) {
-            idle = true;
+        } else {
+            IOLockLock(rt->stateLock);
+            const bool exited = (__atomic_load_n(&rt->threadExited, __ATOMIC_ACQUIRE) != 0U);
+            idle = exited ||
+                   (rt->workerParked &&
+                    __atomic_load_n(&tb376fc_dp_audio_streaming, __ATOMIC_ACQUIRE) == 0U &&
+                    rt->spf.state == TB376FC_DP_AUD_SPF_IDLE);
+            IOLockUnlock(rt->stateLock);
         }
         IOLockUnlock(lk);
         if (idle) {
@@ -3518,17 +3695,23 @@ extern "C" void tb376fc_dp_audio_on_dp_disconnect(void) {
     dpAudWakeWorker(rt);
 
     if (__atomic_load_n(&rt->threadActive, __ATOMIC_ACQUIRE) != 0U) {
-        for (uint32_t ms = 0U; ms < 5000U; ms += 10U) {
-            if (__atomic_load_n(&rt->threadExited, __ATOMIC_ACQUIRE) != 0U) {
-                break;
-            }
+        uint32_t waitedMs = 0U;
+        bool warnedSlow   = false;
+        while (__atomic_load_n(&rt->threadExited, __ATOMIC_ACQUIRE) == 0U) {
             dpAudWakeWorker(rt);
             IOSleep(10U);
+            waitedMs += 10U;
+            if (!warnedSlow && waitedMs >= 5000U) {
+                warnedSlow = true;
+                IOLog("[tb376fc-dp-aud] warn: waiting for worker exit before teardown (%ums)\n",
+                      static_cast<unsigned>(waitedMs));
+            }
         }
         __atomic_store_n(&rt->threadActive, 0U, __ATOMIC_RELEASE);
     }
 
-    // 2. Detach & terminate Tb376fcDpAudio2Device so VirtualAudio restores built-in Speaker route
+    // 2. Detach & terminate Tb376fcDpAudio2Device (plus any deferred ladder drainingDev)
+    //    so VirtualAudio restores built-in Speaker route cleanly
     if (rt->dev) {
         rt->dev->detachRuntime();
         rt->dev->terminate(kIOServiceRequired | kIOServiceSynchronous);
@@ -3537,6 +3720,15 @@ extern "C" void tb376fc_dp_audio_on_dp_disconnect(void) {
             rt->dev->detach(rt->provider);
         }
         OSSafeReleaseNULL(rt->dev);
+    }
+    if (rt->drainingDev) {
+        rt->drainingDev->detachRuntime();
+        rt->drainingDev->terminate(kIOServiceRequired | kIOServiceSynchronous);
+        if (rt->provider && rt->drainingDev->getProvider() == rt->provider) {
+            rt->drainingDev->stop(rt->provider);
+            rt->drainingDev->detach(rt->provider);
+        }
+        OSSafeReleaseNULL(rt->drainingDev);
     }
     OSSafeReleaseNULL(rt->provider);
 

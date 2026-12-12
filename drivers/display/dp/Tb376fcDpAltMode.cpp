@@ -3773,21 +3773,45 @@ int trainSingleRateLanes(
     if (rc != TB376FC_DP_OK) {
         return rc;
     }
+
+    bool linkClksOn = false;
+    bool mainlinkOn = false;
+    auto cleanupFailedAttempt = [&]() {
+        if (mainlinkOn) {
+            uint8_t tpOff = 0x00U;
+            (void)tb376fc_dp_aux_write_dpcd(mmio, TB376FC_DPCD_TRAINING_PATTERN_SET, &tpOff, 1U);
+            uint32_t curMl = 0U;
+            (void)dpSafeRead32(mmio, link + TB376FC_DP_LINK_MAINLINK_CTRL, &curMl, true);
+            (void)dpSafeWrite32(mmio, link + TB376FC_DP_LINK_MAINLINK_CTRL, curMl & ~UINT32_C(0x3), true);
+            (void)dpSafeWrite32(mmio, link + TB376FC_DP_LINK_STATE_CTRL, UINT32_C(0x00), true);
+            doDsb(mmio);
+        }
+        if (linkClksOn) {
+            (void)tb376fc_dp_disable_link_clocks(mmio);
+        }
+        (void)tb376fc_dp_pll_4nm_disable(mmio);
+        doUdelay(mmio, 20000U); // Verified msm_drm.ko dp_ctrl_on@0x29038: msleep(20)
+    };
+
     dpStepLog(TB376FC_DP_STEP_LINK_CLKS, false, 0, rateKhz, lanes);
     rc = tb376fc_dp_enable_link_clocks(mmio, &pllCfg);
     dpStepLog(TB376FC_DP_STEP_LINK_CLKS, true, rc, rateKhz, lanes);
     if (rc != TB376FC_DP_OK) {
+        cleanupFailedAttempt();
         return rc;
     }
+    linkClksOn = true;
     dpStepLog(TB376FC_DP_STEP_LATE_PHY, false, 0, lanes, flipped ? 1U : 0U);
     rc = tb376fc_dp_phy_v420_late_init(mmio, lanes, flipped);
     dpStepLog(TB376FC_DP_STEP_LATE_PHY, true, rc, lanes, flipped ? 1U : 0U);
     if (rc != TB376FC_DP_OK) {
+        cleanupFailedAttempt();
         return rc;
     }
     // dp_catalog_ctrl_lane_pnswap_v420: TX0/TX1 +0x5c = 0x0a (before DP_LINK writes)
     if (dpSafeWrite32(mmio, TB376FC_DP_TX0_PA + TB376FC_DP_TX_LANE_MODE_1, UINT32_C(0x0a), true) != TB376FC_DP_OK ||
         dpSafeWrite32(mmio, TB376FC_DP_TX1_PA + TB376FC_DP_TX_LANE_MODE_1, UINT32_C(0x0a), true) != TB376FC_DP_OK) {
+        cleanupFailedAttempt();
         return TB376FC_DP_ERR_MMIO;
     }
     doDsb(mmio);
@@ -3811,8 +3835,11 @@ int trainSingleRateLanes(
         dpSafeWrite32(mmio, link + TB376FC_DP_LINK_MAINLINK_CTRL, mlClr | TB376FC_DP_LINK_MAINLINK_RST_BIT, true) != TB376FC_DP_OK ||
         dpSafeWrite32(mmio, link + TB376FC_DP_LINK_MAINLINK_CTRL, mlClr, true) != TB376FC_DP_OK ||
         dpSafeWrite32(mmio, link + TB376FC_DP_LINK_MAINLINK_CTRL, mlClr | TB376FC_DP_LINK_MAINLINK_EN_BIT, true) != TB376FC_DP_OK) {
+        mainlinkOn = true;
+        cleanupFailedAttempt();
         return TB376FC_DP_ERR_MMIO;
     }
+    mainlinkOn = true;
     doDsb(mmio);
 
     // Verified msm_drm.ko dp_ctrl_setup_main_link@0x2a9e4 -> dp_catalog_ctrl_reset():
@@ -3821,11 +3848,13 @@ int trainSingleRateLanes(
     uint32_t swRst = 0U;
     (void)dpSafeRead32(mmio, ahb + TB376FC_DP_AHB_SW_RESET, &swRst, true);
     if (dpSafeWrite32(mmio, ahb + TB376FC_DP_AHB_SW_RESET, swRst | UINT32_C(1), true) != TB376FC_DP_OK) {
+        cleanupFailedAttempt();
         return TB376FC_DP_ERR_MMIO;
     }
     doDsb(mmio);
     doUdelay(mmio, 1000U);
     if (dpSafeWrite32(mmio, ahb + TB376FC_DP_AHB_SW_RESET, swRst & ~UINT32_C(1), true) != TB376FC_DP_OK) {
+        cleanupFailedAttempt();
         return TB376FC_DP_ERR_MMIO;
     }
     doDsb(mmio);
@@ -3836,6 +3865,7 @@ int trainSingleRateLanes(
     const uint8_t linkSet[2] = { rateCode, static_cast<uint8_t>(lanes | (enhancedFrame ? 0x80U : 0x00U)) };
     rc = tb376fc_dp_aux_write_dpcd(mmio, TB376FC_DPCD_LINK_BW_SET, linkSet, 2U);
     if (rc != TB376FC_DP_OK) {
+        cleanupFailedAttempt();
         return rc;
     }
     // P1-1: Program sink DPCD 0x0107 (DOWNSPREAD_CTRL) matching PLL SSC state +
@@ -3869,14 +3899,17 @@ int trainSingleRateLanes(
     // Verified dp_ctrl_setup_main_link@0x2ac10..0x2acb0:
     //   Clear STATE_CTRL=0 -> program initial TX swing=0/pre=0 -> set STATE_CTRL=TP1 + poll READY BIT(3)
     if (dpSafeWrite32(mmio, link + TB376FC_DP_LINK_STATE_CTRL, UINT32_C(0x00), true) != TB376FC_DP_OK) {
+        cleanupFailedAttempt();
         return TB376FC_DP_ERR_MMIO;
     }
     doDsb(mmio);
     rc = tb376fc_dp_phy_apply_tx_swing_pre(mmio, rateKhz, lanes, swing, pre);
     if (rc != TB376FC_DP_OK) {
+        cleanupFailedAttempt();
         return rc;
     }
     if (dpSafeWrite32(mmio, link + TB376FC_DP_LINK_STATE_CTRL, TB376FC_DP_LINK_STATE_TP1, true) != TB376FC_DP_OK) {
+        cleanupFailedAttempt();
         return TB376FC_DP_ERR_MMIO;
     }
     doDsb(mmio);
@@ -3885,6 +3918,7 @@ int trainSingleRateLanes(
     uint8_t tp1 = 0x21U; // Scrambling disable + TP1
     rc = tb376fc_dp_aux_write_dpcd(mmio, TB376FC_DPCD_TRAINING_PATTERN_SET, &tp1, 1U);
     if (rc != TB376FC_DP_OK) {
+        cleanupFailedAttempt();
         return rc;
     }
 
@@ -3897,12 +3931,14 @@ int trainSingleRateLanes(
         if (iter > 0U) {
             rc = tb376fc_dp_phy_apply_tx_swing_pre(mmio, rateKhz, lanes, swing, pre);
             if (rc != TB376FC_DP_OK) {
+                cleanupFailedAttempt();
                 return rc;
             }
         }
         buildDpcdLaneSet(lanes, swing, pre, dpcdLane);
         rc = tb376fc_dp_aux_write_dpcd(mmio, TB376FC_DPCD_TRAINING_LANE0_SET, dpcdLane, lanes);
         if (rc != TB376FC_DP_OK) {
+            cleanupFailedAttempt();
             return rc;
         }
         doUdelay(mmio, 100U);
@@ -3910,6 +3946,7 @@ int trainSingleRateLanes(
         dpZeroMem(stsBuf, sizeof(stsBuf));
         rc = tb376fc_dp_aux_read_dpcd(mmio, TB376FC_DPCD_LANE0_1_STATUS, stsBuf, 6U);
         if (rc != TB376FC_DP_OK) {
+            cleanupFailedAttempt();
             return rc;
         }
         if (checkCrDone(stsBuf, lanes)) {
@@ -3931,18 +3968,6 @@ int trainSingleRateLanes(
             break;
         }
     }
-    auto cleanupFailedAttempt = [&]() {
-        uint8_t tpOff = 0x00U;
-        (void)tb376fc_dp_aux_write_dpcd(mmio, TB376FC_DPCD_TRAINING_PATTERN_SET, &tpOff, 1U);
-        uint32_t curMl = 0U;
-        (void)dpSafeRead32(mmio, link + TB376FC_DP_LINK_MAINLINK_CTRL, &curMl, true);
-        (void)dpSafeWrite32(mmio, link + TB376FC_DP_LINK_MAINLINK_CTRL, curMl & ~UINT32_C(0x3), true);
-        (void)dpSafeWrite32(mmio, link + TB376FC_DP_LINK_STATE_CTRL, UINT32_C(0x00), true);
-        doDsb(mmio);
-        (void)tb376fc_dp_disable_link_clocks(mmio);
-        (void)tb376fc_dp_pll_4nm_disable(mmio);
-        doUdelay(mmio, 20000U); // Verified msm_drm.ko dp_ctrl_on@0x29038: msleep(20)
-    };
 
     if (!crOk) {
         // Log exact live DPCD 0x202..0x207 + swing/pre + DP_PHY_STATUS/PD_CTL/CFG + MAINLINK_CTRL/READY
@@ -3988,12 +4013,14 @@ int trainSingleRateLanes(
         eqDpcd = 0x23U; // Scrambling disable + TP3
     }
     if (dpSafeWrite32(mmio, link + TB376FC_DP_LINK_STATE_CTRL, eqCtrl, true) != TB376FC_DP_OK) {
+        cleanupFailedAttempt();
         return TB376FC_DP_ERR_MMIO;
     }
     doDsb(mmio);
     pollPatternReady(eqCtrl);
     rc = tb376fc_dp_aux_write_dpcd(mmio, TB376FC_DPCD_TRAINING_PATTERN_SET, &eqDpcd, 1U);
     if (rc != TB376FC_DP_OK) {
+        cleanupFailedAttempt();
         return rc;
     }
 
@@ -4002,11 +4029,13 @@ int trainSingleRateLanes(
         outRes->eqAttempts += 1U;
         rc = tb376fc_dp_phy_apply_tx_swing_pre(mmio, rateKhz, lanes, swing, pre);
         if (rc != TB376FC_DP_OK) {
+            cleanupFailedAttempt();
             return rc;
         }
         buildDpcdLaneSet(lanes, swing, pre, dpcdLane);
         rc = tb376fc_dp_aux_write_dpcd(mmio, TB376FC_DPCD_TRAINING_LANE0_SET, dpcdLane, lanes);
         if (rc != TB376FC_DP_OK) {
+            cleanupFailedAttempt();
             return rc;
         }
         doUdelay(mmio, eqDelayUs);
@@ -4014,6 +4043,7 @@ int trainSingleRateLanes(
         dpZeroMem(stsBuf, sizeof(stsBuf));
         rc = tb376fc_dp_aux_read_dpcd(mmio, TB376FC_DPCD_LANE0_1_STATUS, stsBuf, 6U);
         if (rc != TB376FC_DP_OK) {
+            cleanupFailedAttempt();
             return rc;
         }
         if (!checkCrDone(stsBuf, lanes)) {
@@ -4032,6 +4062,7 @@ int trainSingleRateLanes(
     //   Clear DP_LINK_STATE_CTRL = 0x00 (idle, TPS off) at end of link training;
     //   SEND_VIDEO (0x80) MUST be written ONLY AFTER pixel clk + MSA + TU + TPG/DPU INTF_0!
     if (dpSafeWrite32(mmio, link + TB376FC_DP_LINK_STATE_CTRL, UINT32_C(0x00), true) != TB376FC_DP_OK) {
+        cleanupFailedAttempt();
         return TB376FC_DP_ERR_MMIO;
     }
     doDsb(mmio);
@@ -6140,6 +6171,7 @@ extern "C" void tb376fc_dp_ext_disp_init(Tb376fcDpExtDisplayState *st) {
     dpZeroMem(st, sizeof(*st));
     st->isExternal     = true;
     st->shownSlot      = -1;
+    st->prevShownSlot  = -1;
     st->colorId        = TB376FC_DP_EXT_COLOR_ID;
     st->timingId       = TB376FC_DP_EXT_TIMING_ID_BASE;
     st->colorRemapMode = 6U;
@@ -6174,6 +6206,7 @@ extern "C" int tb376fc_dp_ext_disp_connect(
     st->dpuConfigured    = false;
     st->blankActive      = false;
     st->shownSlot        = -1;
+    st->prevShownSlot    = -1;
     st->lastRejectReason = TB376FC_DP_EXT_REJECT_NONE;
     st->width            = mode->hActive;
     st->height           = mode->vActive;
@@ -6408,7 +6441,7 @@ extern "C" int tb376fc_dp_ext_disp_submit_swap(
         }
     }
 
-    // 2. Cache miss -> verify 4 KiB pages (strict forbidden-PA / 36-bit / <= 32 MiB check) and pick free or LRU slot != shownSlot
+    // 2. Cache miss -> verify 4 KiB pages (strict forbidden-PA / 36-bit / <= 32 MiB check) and pick free or LRU slot != shownSlot/prevShownSlot
     uint64_t slotIova = 0ULL;
     if (!cacheHit) {
         if (!extPagesValid(req->pages, req->pageCount, req->allocBytes)) {
@@ -6416,8 +6449,9 @@ extern "C" int tb376fc_dp_ext_disp_submit_swap(
         }
         uint64_t bestSeq = UINT64_MAX;
         for (uint32_t s = 0U; s < TB376FC_DP_CB2_EXT_SLOTS; ++s) {
-            if (static_cast<int32_t>(s) == st->shownSlot) {
-                continue; // Never evict the actively scanning-out external CB2 slot!
+            if (static_cast<int32_t>(s) == st->shownSlot ||
+                static_cast<int32_t>(s) == st->prevShownSlot) {
+                continue; // Never evict actively scanning-out OR unlatched previous CB2 slot!
             }
             if (st->slots[s].surfaceKey == 0ULL) {
                 chosenSlot = static_cast<int32_t>(s);
@@ -6442,11 +6476,6 @@ extern "C" int tb376fc_dp_ext_disp_submit_swap(
             if (mapRc == -13) return TB376FC_DP_ERR_FORBIDDEN_PA;
             return TB376FC_DP_ERR_CB2_BOUNDS;
         }
-        st->slots[uSlot].surfaceKey  = req->surfaceKey;
-        st->slots[uSlot].iova        = slotIova;
-        st->slots[uSlot].pageCount   = req->pageCount;
-        st->slots[uSlot].strideBytes = req->strideBytes;
-        st->cb2Maps += 1U;
     } else {
         slotIova = st->slots[chosenSlot].iova;
         if (!tb376fc_dp_validate_cb2_ext_iova(slotIova, req->allocBytes)) {
@@ -6474,13 +6503,34 @@ extern "C" int tb376fc_dp_ext_disp_submit_swap(
         dpuRc = tb376fc_dp_dpu_flip_rect(mmio, &st->dpuTopo, slotIova, req->strideBytes, &rect);
     }
     if (dpuRc != TB376FC_DP_OK) {
+        if (!cacheHit) {
+            const uint32_t uSlot = static_cast<uint32_t>(chosenSlot);
+            (void)cb2->mapSlot(cb2->ctx, uSlot, nullptr, 0U);
+            st->slots[uSlot].surfaceKey  = 0ULL;
+            st->slots[uSlot].pageCount   = 0U;
+            st->slots[uSlot].strideBytes = 0U;
+            st->slots[uSlot].lastUsedSeq = 0ULL;
+            st->cb2Unmaps += 1U;
+        }
         dpRingLog(TB376FC_OTGR_EVT_DP_ERR, 0x20U, static_cast<uint32_t>(dpuRc),
                   static_cast<uint32_t>(slotIova), static_cast<uint32_t>(chosenSlot));
         return dpuRc;
     }
 
+    if (!cacheHit) {
+        const uint32_t uSlot = static_cast<uint32_t>(chosenSlot);
+        st->slots[uSlot].surfaceKey  = req->surfaceKey;
+        st->slots[uSlot].iova        = slotIova;
+        st->slots[uSlot].pageCount   = req->pageCount;
+        st->slots[uSlot].strideBytes = req->strideBytes;
+        st->cb2Maps += 1U;
+    }
+
     st->lruClock += 1ULL;
     st->slots[chosenSlot].lastUsedSeq = st->lruClock;
+    if (st->shownSlot != chosenSlot && st->prevShownSlot < 0) {
+        st->prevShownSlot = st->shownSlot;
+    }
     st->shownSlot     = chosenSlot;
     st->blankActive   = false;
     st->activeSrcX    = rect.srcX;
@@ -6502,6 +6552,12 @@ extern "C" int tb376fc_dp_ext_disp_submit_swap(
                   st->swapsSubmitted);
     }
     return TB376FC_DP_OK;
+}
+
+extern "C" void tb376fc_dp_ext_disp_mark_latched(Tb376fcDpExtDisplayState *st) {
+    if (st) {
+        st->prevShownSlot = -1;
+    }
 }
 
 extern "C" int tb376fc_dp_ext_disp_set_power(Tb376fcDpExtDisplayState *st, bool powered) {
@@ -6623,6 +6679,7 @@ extern "C" int tb376fc_dp_ext_disp_suspend_quiesce(
     st->dpuConfigured = false;
     st->blankActive   = false;
     st->shownSlot     = -1;
+    st->prevShownSlot = -1;
     return TB376FC_DP_OK;
 }
 
@@ -6656,6 +6713,7 @@ extern "C" int tb376fc_dp_ext_disp_disconnect(
     st->blankActive        = false;
     st->simMode            = false;
     st->shownSlot          = -1;
+    st->prevShownSlot      = -1;
     st->hotplugDisconnects += 1U;
 
     dpRingLog(TB376FC_OTGR_EVT_DP_EXT_DISP, 6U, st->hotplugDisconnects, st->cb2Unmaps, st->swapsSubmitted);
@@ -7452,6 +7510,7 @@ struct XnuDpRuntime {
     uint32_t                  winCount;
     bool                      dtAttached;
     bool                      evtBusy;
+    bool                      linkRetraining;
     Tb376fcDpController       ctrl;
     Tb376fcDpPmContext        pm;
     IOLock                   *pmWakeLock;
@@ -7485,6 +7544,7 @@ uint32_t      gDpBootTraceBytes   = 0U;
 uint32_t      gDpTraceIoBusy      = 0U;
 uint32_t      gDpPrevThreadActive = 0U;
 uint32_t      gDpPrevThreadExited = 0U;
+uint32_t      gDpExtActive        = 0U;
 
 constexpr const char *kDpTraceFilePath = "/private/var/tb376fc_dp_trace.log";
 
@@ -8193,7 +8253,7 @@ int xnuDpLinkAudioCallback(void *ctx, bool enable, uint8_t bps) {
         return TB376FC_DP_ERR_NOT_READY;
     }
     IOLockLock(rt->linkMmioLock);
-    const bool linkLive = rt->ctrl.active &&
+    const bool linkLive = rt->ctrl.active && !rt->linkRetraining &&
                           (!rt->pm.pmEnabled || rt->pm.state == TB376FC_DP_PM_ACTIVE);
     if (!linkLive) {
         IOLockUnlock(rt->linkMmioLock);
@@ -8535,11 +8595,12 @@ private:
     }
 
     void syncExtActiveFlagLocked(bool forceInactive = false) const {
+        const uint32_t active = (!forceInactive && tb376fc_dp_ext_disp_is_active(extState)) ? 1U : 0U;
         XnuDpRuntime *rt = static_cast<XnuDpRuntime *>(dpRtCtx);
         if (rt) {
-            const uint32_t active = (!forceInactive && tb376fc_dp_ext_disp_is_active(extState)) ? 1U : 0U;
             __atomic_store_n(&rt->extActive, active, __ATOMIC_RELEASE);
         }
+        __atomic_store_n(&gDpExtActive, active, __ATOMIC_RELEASE);
     }
 
     void addExtValidated(const OriginalLegacySwapRequest *req) {
@@ -8901,6 +8962,7 @@ private:
         extPendingRetireReq = nullptr;
         extLatchPending     = false;
         extLatchHaveFrame   = false;
+        tb376fc_dp_ext_disp_mark_latched(extState);
         (void)retireExtSwapLocked(doneReq);
         extTransferred = false;
         kickSwapQueue();
@@ -8923,6 +8985,7 @@ private:
             extPendingRetireReq = nullptr;
             extLatchPending     = false;
             extLatchHaveFrame   = false;
+            tb376fc_dp_ext_disp_mark_latched(extState);
             (void)retireExtSwapLocked(doneReq);
             extTransferred = false;
             kickSwapQueue();
@@ -9674,6 +9737,16 @@ private:
             if (preparedHere) {
                 (void)memory->complete();
             }
+            for (uint32_t s = 0U; s < TB376FC_DP_CB2_EXT_SLOTS; ++s) {
+                if (extState->slots[s].surfaceKey == 0ULL && (extSlotSurf[s] || extSlotMem[s])) {
+                    if (extSlotMem[s]) {
+                        (void)extSlotMem[s]->complete();
+                        OSSafeReleaseNULL(extSlotMem[s]);
+                    }
+                    OSSafeReleaseNULL(extSlotSurf[s]);
+                    extSlotFirstPa[s] = 0ULL;
+                }
+            }
             if (extDiagErrCount < 4U) {
                 extDiagErrCount += 1U;
                 dpRingLog(TB376FC_OTGR_EVT_DP_EXT_DISP, 12U, 4U, static_cast<uint32_t>(rc), swapReq.format);
@@ -9738,6 +9811,7 @@ private:
             extLatchHaveFrame   = false;
             armExtVsyncLocked();
         } else {
+            tb376fc_dp_ext_disp_mark_latched(extState);
             extTransferred = true;
             if (retireExtSwapLocked(req)) {
                 extTransferred = false;
@@ -10171,6 +10245,28 @@ public:
         if (extLatchTimer) {
             extLatchTimer->cancelTimeout();
         }
+        if (extLatchPending && extState && extState->dpuConfigured && !extState->simMode &&
+            __atomic_load_n(&extPmSuspended, __ATOMIC_ACQUIRE) == 0U) {
+            Tb376fcDpMmioOps mmio;
+            dpFillMmioOps(dpRtCtx, &mmio);
+            if (mmio.read32 && extState->dpuTopo.ctlFlushMask != 0U) {
+                bool flushCleared = false;
+                for (uint32_t i = 0U; i < 200U; ++i) {
+                    uint32_t fl = 0U;
+                    if (dpSafeRead32(&mmio, TB376FC_DP_DPU_CTL1_PA + TB376FC_DP_CTL_FLUSH, &fl, true) == TB376FC_DP_OK &&
+                        (fl & extState->dpuTopo.ctlFlushMask) == 0U) {
+                        flushCleared = true;
+                        break;
+                    }
+                    IODelay(100U);
+                }
+                if (flushCleared) {
+                    tb376fc_dp_ext_disp_mark_latched(extState);
+                }
+            }
+        } else if (extState && (!extState->dpuConfigured || extState->simMode)) {
+            tb376fc_dp_ext_disp_mark_latched(extState);
+        }
         tb376fc_dp_ext_validated_clear(&extValTbl);
         extPendingRetireReq = nullptr;
         extLatchPending     = false;
@@ -10434,7 +10530,15 @@ void dpEnsureExtNubLocked(XnuDpRuntime *rt) {
             IOService *parent = IOService::getResourceService();
             if (!parent) parent = IOService::getPlatform();
             if (!parent) parent = IOService::getServiceRoot();
-            if (nub->init() && parent && nub->attach(parent) && nub->start(parent)) {
+            bool attached = false;
+            bool started  = false;
+            if (nub->init() && parent) {
+                attached = nub->attach(parent);
+                if (attached) {
+                    started = nub->start(parent);
+                }
+            }
+            if (started) {
                 nub->setName("dispext0");
                 // Binary-verified 24A446 IOMobileFramebuffer.framework ___iomfb_populate_all_display_infos_block_invoke:
                 //   ONLY set device_type="ext-display-subsystem" and attach under /arm-io when Stage 3
@@ -10492,6 +10596,9 @@ void dpEnsureExtNubLocked(XnuDpRuntime *rt) {
                     nub->registerService();
                 }
             } else {
+                if (attached && parent) {
+                    nub->detach(parent);
+                }
                 nub->release();
             }
         }
@@ -10848,14 +10955,18 @@ void dpPmWorkerThread(void *arg, wait_result_t) {
             syncDpGlobalsLocked(&rt->ctrl, TB376FC_DP_OK);
             dpSyncPmGlobalsLocked(&rt->pm);
             rCnt = rt->pm.resumeCount;
-            rt->evtBusy = false;
             IOLockUnlock(lk);
 
             if (dispRef) {
                 dispRef->onPmResumeReady();
                 OSSafeReleaseNULL(dispRef);
             }
-            tb376fc_dp_audio_on_dp_resume(xnuDpLinkAudioCallback, rt);
+            if (__atomic_load_n(&gDpStopping, __ATOMIC_ACQUIRE) == 0U) {
+                tb376fc_dp_audio_on_dp_resume(xnuDpLinkAudioCallback, rt);
+            }
+            IOLockLock(lk);
+            rt->evtBusy = false;
+            IOLockUnlock(lk);
             IOLog("[tb376fc-dp-pm] resume OK count=%u rate=%u lanes=%u\n",
                   static_cast<unsigned>(rCnt),
                   static_cast<unsigned>(rt->ctrl.trainRes.trainedRateKhz),
@@ -10952,6 +11063,8 @@ void xnuDpAltModeCallback(void *, const Tb376fcDpAltModeEvent *evt) {
         return;
     }
     rt->evtBusy = true;
+    const bool isIrqHpd = !isDisconnect && evt->hpdIrq && rt->ctrl.linkTrained &&
+                          (rt->ctrl.stage >= TB376FC_DP_STAGE_TPG_DPU);
     if (isDisconnect && rt->extDisp) {
         preDiscDisp = rt->extDisp;
         preDiscDisp->retain();
@@ -11012,28 +11125,50 @@ void xnuDpAltModeCallback(void *, const Tb376fcDpAltModeEvent *evt) {
     rpmh.ctx     = &mmio;
     rpmh.voteVrm = xnuDpRpmhVoteVrm;
 
+    // On short-pulse IRQ_HPD retrain, suspend DP audio & block xnuDpLinkAudioCallback MMIO
+    // BEFORE link/pixel clocks toggle during retrain, then resume cleanly once retrained.
+    if (isIrqHpd) {
+        tb376fc_dp_audio_on_dp_suspend();
+        if (rt->linkMmioLock) {
+            IOLockLock(rt->linkMmioLock);
+            rt->linkRetraining = true;
+            IOLockUnlock(rt->linkMmioLock);
+        }
+    }
+
     // Strictly UNLOCKED (neither gDpLock nor gOtgLock nor any spinlock held):
     // all hardware MMIO steps and VNOP_FSYNC'd DP_STEP VFS traces run deadlock-free!
     const int rc = tb376fc_dp_process_altmode_event(
         &rt->ctrl, evt, &mmio, &i2c, &rpmh, rt->fbIova, rt->fbStride);
 
+    if (isIrqHpd && rt->linkMmioLock) {
+        IOLockLock(rt->linkMmioLock);
+        rt->linkRetraining = false;
+        IOLockUnlock(rt->linkMmioLock);
+    }
+
     uint32_t rateKhz = 0U, lanes = 0U, w = 0U, h = 0U, hz = 0U, aud = 0U;
     IOService *audNubRef = nullptr;
     Tb376fcDpEdidInfo audEdidCopy;
     dpZeroMem(&audEdidCopy, sizeof(audEdidCopy));
-    bool notifyDpAudioConnect = false;
+    bool notifyDpAudioConnect  = false;
+    bool resumeDpAudioAfterIrq = false;
     IOLockLock(lk);
     if (!isDisconnect && rc == TB376FC_DP_OK && rt->ctrl.active) {
-        tb376fc_dp_pm_note_attach(&rt->pm, evt, true);
-        dpSyncPmGlobalsLocked(&rt->pm);
-        dpWakePmWorker(rt);
-        if (rt->dpAudioMode >= TB376FC_DP_AUD_MODE_EDID) {
-            if (rt->extNub) {
-                audNubRef = rt->extNub;
-                audNubRef->retain();
+        if (isIrqHpd) {
+            resumeDpAudioAfterIrq = (rt->dpAudioMode >= TB376FC_DP_AUD_MODE_EDID) && rt->ctrl.linkTrained;
+        } else {
+            tb376fc_dp_pm_note_attach(&rt->pm, evt, true);
+            dpSyncPmGlobalsLocked(&rt->pm);
+            dpWakePmWorker(rt);
+            if (rt->dpAudioMode >= TB376FC_DP_AUD_MODE_EDID) {
+                if (rt->extNub) {
+                    audNubRef = rt->extNub;
+                    audNubRef->retain();
+                }
+                dpCopyMem(&audEdidCopy, &rt->ctrl.edid, sizeof(audEdidCopy));
+                notifyDpAudioConnect = true;
             }
-            dpCopyMem(&audEdidCopy, &rt->ctrl.edid, sizeof(audEdidCopy));
-            notifyDpAudioConnect = true;
         }
     } else if (isDisconnect) {
         rt->pm.state = TB376FC_DP_PM_DISCONNECTED;
@@ -11058,8 +11193,10 @@ void xnuDpAltModeCallback(void *, const Tb376fcDpAltModeEvent *evt) {
         IOFreeData(syncPlan, sizeof(DpExtSyncPlan));
     }
 
-    if (notifyDpAudioConnect) {
+    if (notifyDpAudioConnect && __atomic_load_n(&gDpStopping, __ATOMIC_ACQUIRE) == 0U) {
         tb376fc_dp_audio_on_dp_connect(audNubRef, &audEdidCopy, xnuDpLinkAudioCallback, rt);
+    } else if (resumeDpAudioAfterIrq && __atomic_load_n(&gDpStopping, __ATOMIC_ACQUIRE) == 0U) {
+        tb376fc_dp_audio_on_dp_resume(xnuDpLinkAudioCallback, rt);
     }
     OSSafeReleaseNULL(audNubRef);
 
@@ -11542,7 +11679,9 @@ extern "C" void tb376fc_dp_altmode_stop(void) {
     }
     __atomic_store_n(&gDpTraceWrites, 0U, __ATOMIC_RELEASE);
     __atomic_store_n(&gDpBootTraceBytes, 0U, __ATOMIC_RELEASE);
-    __atomic_store_n(&gDpTraceIoBusy, 0U, __ATOMIC_RELEASE);
+    for (uint32_t ms = 0U; ms < 2000U && __atomic_load_n(&gDpTraceIoBusy, __ATOMIC_ACQUIRE) != 0U; ms += 10U) {
+        IOSleep(10U);
+    }
     if (wasStarted == 0U) {
         return;
     }
@@ -11578,8 +11717,6 @@ extern "C" void tb376fc_dp_altmode_stop(void) {
         __atomic_store_n(&wakeRt->simThreadActive, 0U, __ATOMIC_RELEASE);
     }
 
-    tb376fc_dp_audio_on_dp_disconnect();
-
     IOLockLock(lk);
     while (gDpRt && gDpRt->evtBusy) {
         IOLockUnlock(lk);
@@ -11588,11 +11725,16 @@ extern "C" void tb376fc_dp_altmode_stop(void) {
     }
     XnuDpRuntime *rt = gDpRt;
     __atomic_store_n(&gDpRt, nullptr, __ATOMIC_RELEASE);
+    __atomic_store_n(&gDpExtActive, 0U, __ATOMIC_RELEASE);
     __atomic_store_n(&tb376fc_dp_connected, 0U, __ATOMIC_RELEASE);
     __atomic_store_n(&tb376fc_dp_audio_active, 0U, __ATOMIC_RELEASE);
     __atomic_store_n(&tb376fc_dp_pm_state, static_cast<uint32_t>(TB376FC_DP_PM_DISCONNECTED), __ATOMIC_RELEASE);
     tb376fc_dp_status = TB376FC_DP_ERR_INERT;
     IOLockUnlock(lk);
+
+    // Tear down DP audio AFTER evtBusy==false and gDpRt==nullptr (so no racing attach/resume can
+    // re-bind rt), and strictly BEFORE disconnecting DP hardware or freeing rt!
+    tb376fc_dp_audio_on_dp_disconnect();
 
     if (rt) {
         if (rt->extDisp) {
@@ -11660,11 +11802,7 @@ extern "C" uint32_t tb376fc_dp_ext_is_active(void) {
     if (__atomic_load_n(&tb376fc_dp_connected, __ATOMIC_ACQUIRE) == 0U) {
         return 0U;
     }
-    XnuDpRuntime *rt = __atomic_load_n(&gDpRt, __ATOMIC_ACQUIRE);
-    if (!rt) {
-        return 0U;
-    }
-    return (__atomic_load_n(&rt->extActive, __ATOMIC_ACQUIRE) != 0U) ? 1U : 0U;
+    return (__atomic_load_n(&gDpExtActive, __ATOMIC_ACQUIRE) != 0U) ? 1U : 0U;
 }
 
 #else // TB376FC_DP_HOST_TEST

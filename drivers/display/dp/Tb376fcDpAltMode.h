@@ -1273,6 +1273,7 @@ typedef struct {
     char                 uuidStr[37];
     Tb376fcDpExtSlot     slots[TB376FC_DP_CB2_EXT_SLOTS];
     int32_t              shownSlot;        // -1 when none
+    int32_t              prevShownSlot;    // -1 once VSYNC latch confirmed; protects live scanout slot from eviction
     uint64_t             lruClock;
     uint32_t             swapsValidated;
     uint32_t             swapsRejected;
@@ -1324,6 +1325,7 @@ int tb376fc_dp_ext_disp_submit_swap(
     const Tb376fcDpMmioOps *mmio,
     const Tb376fcDpExtCb2Ops *cb2,
     uint64_t *outFlipIova);
+void tb376fc_dp_ext_disp_mark_latched(Tb376fcDpExtDisplayState *st);
 int tb376fc_dp_ext_disp_set_power(Tb376fcDpExtDisplayState *st, bool powered);
 int tb376fc_dp_ext_disp_set_digital_out_mode(
     Tb376fcDpExtDisplayState *st,

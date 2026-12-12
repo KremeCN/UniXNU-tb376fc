@@ -4055,6 +4055,20 @@ void testSuite11DpAudioSpfAndMixer() {
     REQUIRE(TB376FC_DP_AUD_LADDER_UC_DRAIN_MS == 2000U);
     REQUIRE(TB376FC_DP_AUD_LADDER_SETTLE_MS == 500U);
 
+    // 1c-2. 0 Hz idle & S2Idle park decision matrix (eliminates 4 Hz 250 ms wake-churn!)
+    //   - Suspended (S2Idle) -> ALWAYS 0 Hz indefinite park (false)
+    REQUIRE(!tb376fc_dp_audio_should_poll_ladder_timer(true,  1U, false, false, 1U, 0U));
+    //   - Ladder disabled -> 0 Hz park
+    REQUIRE(!tb376fc_dp_audio_should_poll_ladder_timer(false, 0U, false, false, 1U, 0U));
+    //   - Ladder already attempted or restart detected -> 0 Hz park
+    REQUIRE(!tb376fc_dp_audio_should_poll_ladder_timer(false, 1U, true,  false, 1U, 0U));
+    REQUIRE(!tb376fc_dp_audio_should_poll_ladder_timer(false, 1U, false, true,  1U, 0U));
+    //   - Before first userClient OR after mapStream succeeded (steady idle) -> 0 Hz park
+    REQUIRE(!tb376fc_dp_audio_should_poll_ladder_timer(false, 1U, false, false, 0U, 0U));
+    REQUIRE(!tb376fc_dp_audio_should_poll_ladder_timer(false, 1U, false, false, 1U, 1U));
+    //   - Narrow one-shot wait window (awake, ladder on, client connected, not yet mapped) -> 250 ms timer
+    REQUIRE( tb376fc_dp_audio_should_poll_ladder_timer(false, 1U, false, false, 1U, 0U));
+
     // 1d. Verify 24A446 binary- & silicon-proven Apple-native 'thun'/'hdmi' (PropSet 0) + 'hdmi'/'hdmi' (PropSet 1) policy:
     //   - tb376fc-dp-aud-propset resolution: fail-closed default 0 ('thun'), explicit 1 ('hdmi' fallback).
     //   - PropSet 0 (default): 'thun'/'hdmi' + IOAV UI/legacy UID -> VirtualAudio Device_Thunderbolt_Aspen
@@ -4496,6 +4510,220 @@ void testSuite11DpAudioSpfAndMixer() {
     std::printf("  [PASS] Suite 11: ADSP SPF DP graph (0x2005/0x434d), 36-bit DMA, split SET_CFG, PRM fallback & OTGR\n");
 }
 
+// ============================================================================
+// Suite 12: Display/DP/DP-Audio Deep-Audit Regression Tests
+//   - P1-DP-1: CB2 rollback on DPU configure/flip failure (no stale unwired PTEs)
+//   - P1-DP-2: prevShownSlot eviction protection across unlatched swap/timeout
+//   - P1-DP-3: trainSingleRateLanes() AUX failure tears down MAINLINK/clocks/PLL
+//   - P2-DPA-3: spf_start() reconciles over-completed WR_DONE_V2 counter drift
+//   - P2-DPA-4: dpAudRunCmdSync() skips stale mismatched-token GPR responses
+// ============================================================================
+void testSuite12DisplayDpAuditFixes() {
+    // 1. P1-DP-1: CB2 slot rollback on DPU flip failure
+    {
+        struct FailDpuCtx {
+            AuditHw *hw;
+            bool failDpuWrite;
+        };
+        AuditHw hw;
+        FailDpuCtx fctx = { &hw, true };
+        auto failWr32 = [](void *raw, uint64_t pa, uint32_t val) -> int {
+            auto *c = static_cast<FailDpuCtx *>(raw);
+            if (c->failDpuWrite && pa >= TB376FC_DP_DPU_DMA0_PA && pa < TB376FC_DP_DPU_DMA0_PA + 0x1000ULL) {
+                return -5;
+            }
+            return auditWr32(c->hw, pa, val);
+        };
+        auto passRd32 = [](void *raw, uint64_t pa, uint32_t *outVal) -> int {
+            return auditRd32(static_cast<FailDpuCtx *>(raw)->hw, pa, outVal);
+        };
+        auto passUdelay = [](void *raw, uint32_t us) {
+            auditUdelay(static_cast<FailDpuCtx *>(raw)->hw, us);
+        };
+        Tb376fcDpMmioOps mmio = { &fctx, passRd32, failWr32, nullptr, passUdelay };
+        Tb376fcDpExtCb2Ops cb2 = { &hw, auditCb2Map };
+
+        Tb376fcDpEdidInfo edid;
+        REQUIRE(tb376fc_dp_edid_parse(hw.edidRom.data(), hw.edidRom.size(), &edid) == TB376FC_DP_OK);
+        uint8_t uuid[16];
+        tb376fc_dp_build_ext_uuid(&edid, UINT64_C(0x376fc000000012a), uuid);
+
+        Tb376fcDpExtDisplayState st;
+        tb376fc_dp_ext_disp_init(&st);
+        REQUIRE(tb376fc_dp_ext_disp_connect(&st, &edid, &edid.modes[0], nullptr, uuid) == TB376FC_DP_OK);
+
+        constexpr uint32_t kStride = 1920U * 4U;
+        constexpr uint64_t kAlloc  = static_cast<uint64_t>(kStride) * 1080ULL;
+        constexpr uint32_t kPages  = static_cast<uint32_t>((kAlloc + 4095ULL) / 4096ULL);
+        std::vector<uint64_t> pg(kPages);
+        for (uint32_t i = 0U; i < kPages; ++i) {
+            pg[i] = UINT64_C(0x881000000) + static_cast<uint64_t>(i) * 4096ULL;
+        }
+        Tb376fcDpExtSwapReq req = {};
+        req.surfaceKey  = UINT64_C(0xfffffff020001000);
+        req.width       = 1920U;
+        req.height      = 1080U;
+        req.strideBytes = kStride;
+        req.format      = TB376FC_DP_EXT_FMT_BGRA8888;
+        req.allocBytes  = kAlloc;
+        req.memLength   = static_cast<uint64_t>(kPages) * 4096ULL;
+        req.pages       = pg.data();
+        req.pageCount   = kPages;
+
+        // First submit fails in DPU configure -> MUST unmap slot 0 & clear st.slots[0]!
+        REQUIRE(tb376fc_dp_ext_disp_submit_swap(&st, &req, &mmio, &cb2, nullptr) != TB376FC_DP_OK);
+        REQUIRE(hw.cb2MapCalls == 1U && hw.cb2UnmapCalls == 1U);
+        REQUIRE(!hw.cb2Slots[0].mapped && st.slots[0].surfaceKey == 0ULL && st.slots[0].pageCount == 0U);
+        REQUIRE(st.cb2Maps == 0U && st.cb2Unmaps == 1U && st.shownSlot == -1);
+
+        // Retry after DPU recovers -> must NOT false-hit stale cache; must re-map slot 0 cleanly!
+        fctx.failDpuWrite = false;
+        uint64_t flipIova = 0ULL;
+        REQUIRE(tb376fc_dp_ext_disp_submit_swap(&st, &req, &mmio, &cb2, &flipIova) == TB376FC_DP_OK);
+        REQUIRE(hw.cb2MapCalls == 2U && hw.cb2Slots[0].mapped);
+        REQUIRE(st.shownSlot == 0 && st.slots[0].surfaceKey == req.surfaceKey && flipIova == TB376FC_DP_CB2_EXT_IOVA_BASE);
+        REQUIRE(tb376fc_dp_ext_disp_disconnect(&st, &mmio, &cb2) == TB376FC_DP_OK);
+    }
+
+    // 2. P1-DP-2: prevShownSlot protects live-scanning slot from eviction until VSYNC latch
+    {
+        AuditHw hw;
+        Tb376fcDpMmioOps mmio = { &hw, auditRd32, auditWr32, nullptr, auditUdelay };
+        Tb376fcDpExtCb2Ops cb2 = { &hw, auditCb2Map };
+        Tb376fcDpEdidInfo edid;
+        REQUIRE(tb376fc_dp_edid_parse(hw.edidRom.data(), hw.edidRom.size(), &edid) == TB376FC_DP_OK);
+        uint8_t uuid[16];
+        tb376fc_dp_build_ext_uuid(&edid, UINT64_C(0x376fc000000012b), uuid);
+
+        Tb376fcDpExtDisplayState st;
+        tb376fc_dp_ext_disp_init(&st);
+        REQUIRE(st.prevShownSlot == -1);
+        REQUIRE(tb376fc_dp_ext_disp_connect(&st, &edid, &edid.modes[0], nullptr, uuid) == TB376FC_DP_OK);
+
+        constexpr uint32_t kStride = 1920U * 4U;
+        constexpr uint64_t kAlloc  = static_cast<uint64_t>(kStride) * 1080ULL;
+        constexpr uint32_t kPages  = static_cast<uint32_t>((kAlloc + 4095ULL) / 4096ULL);
+        std::vector<uint64_t> pages[6];
+        for (int i = 0; i < 6; ++i) {
+            pages[i].resize(kPages);
+            const uint64_t basePa = UINT64_C(0x890000000) + static_cast<uint64_t>(i) * UINT64_C(0x01000000);
+            for (uint32_t p = 0U; p < kPages; ++p) pages[i][p] = basePa + static_cast<uint64_t>(p) * 4096ULL;
+        }
+        auto mk = [&](int i) -> Tb376fcDpExtSwapReq {
+            Tb376fcDpExtSwapReq r = {};
+            r.surfaceKey  = UINT64_C(0xfffffff030000000) + static_cast<uint64_t>(i) * 0x1000ULL;
+            r.width       = 1920U;
+            r.height      = 1080U;
+            r.strideBytes = kStride;
+            r.format      = TB376FC_DP_EXT_FMT_BGRA8888;
+            r.allocBytes  = kAlloc;
+            r.memLength   = static_cast<uint64_t>(kPages) * 4096ULL;
+            r.pages       = pages[i].data();
+            r.pageCount   = kPages;
+            return r;
+        };
+
+        // S0 latches cleanly (slot 0 scanning out)
+        auto r0 = mk(0);
+        REQUIRE(tb376fc_dp_ext_disp_submit_swap(&st, &r0, &mmio, &cb2, nullptr) == TB376FC_DP_OK);
+        tb376fc_dp_ext_disp_mark_latched(&st);
+        REQUIRE(st.shownSlot == 0 && st.prevShownSlot == -1);
+
+        // S1, S2, S3 submitted without VSYNC latch confirmation -> slot 0 stays pinned as prevShownSlot!
+        for (int i = 1; i <= 3; ++i) {
+            auto ri = mk(i);
+            REQUIRE(tb376fc_dp_ext_disp_submit_swap(&st, &ri, &mmio, &cb2, nullptr) == TB376FC_DP_OK);
+            REQUIRE(st.prevShownSlot == 0 && st.shownSlot == i);
+        }
+
+        // S4 arrives while slot 0 is oldest LRU (seq 1) BUT still pinned as prevShownSlot!
+        // Must evict slot 1 (seq 2), NOT slot 0!
+        auto r4 = mk(4);
+        REQUIRE(tb376fc_dp_ext_disp_submit_swap(&st, &r4, &mmio, &cb2, nullptr) == TB376FC_DP_OK);
+        REQUIRE(st.shownSlot == 1 && st.prevShownSlot == 0);
+        REQUIRE(st.slots[0].surfaceKey == r0.surfaceKey);
+
+        // Once VSYNC latch is confirmed, prevShownSlot clears and S5 can cleanly evict slot 0!
+        tb376fc_dp_ext_disp_mark_latched(&st);
+        REQUIRE(st.prevShownSlot == -1);
+        auto r5 = mk(5);
+        REQUIRE(tb376fc_dp_ext_disp_submit_swap(&st, &r5, &mmio, &cb2, nullptr) == TB376FC_DP_OK);
+        REQUIRE(st.shownSlot == 0 && st.slots[0].surfaceKey == r5.surfaceKey);
+        REQUIRE(tb376fc_dp_ext_disp_disconnect(&st, &mmio, &cb2) == TB376FC_DP_OK);
+    }
+
+    // 3. P1-DP-3: trainSingleRateLanes() AUX failure calls cleanupFailedAttempt()
+    {
+        struct AuxDropHw {
+            AuditHw hw;
+            uint32_t auxGoCount = 0U;
+        };
+        AuxDropHw dhw;
+        auto dropRd32 = [](void *raw, uint64_t pa, uint32_t *outVal) -> int {
+            return auditRd32(&static_cast<AuxDropHw *>(raw)->hw, pa, outVal);
+        };
+        auto dropWr32 = [](void *raw, uint64_t pa, uint32_t val) -> int {
+            auto *c = static_cast<AuxDropHw *>(raw);
+            if (pa == TB376FC_DP_AUX_PA + TB376FC_DP_AUX_TRANS_CTRL && (val & TB376FC_DP_AUX_TRANS_GO) != 0U) {
+                c->auxGoCount += 1U;
+                if (c->auxGoCount >= 4U) {
+                    c->hw.failAux = true; // Drop AUX mid-CR training after PLL/clocks/MAINLINK are live!
+                }
+            }
+            return auditWr32(&c->hw, pa, val);
+        };
+        auto dropUdelay = [](void *raw, uint32_t us) {
+            auditUdelay(&static_cast<AuxDropHw *>(raw)->hw, us);
+        };
+        Tb376fcDpMmioOps mmio = { &dhw, dropRd32, dropWr32, nullptr, dropUdelay };
+
+        Tb376fcDpPll4nmConfig pllCfg = {};
+        Tb376fcDpLinkTrainResult res = {};
+        const int trc = tb376fc_dp_link_train_with_dpcd(&mmio, dhw.hw.dpcd, 2U, &pllCfg, &res);
+        REQUIRE(trc != TB376FC_DP_OK);
+        // Hardware MUST be torn down on AUX error: MAINLINK_CTRL[0]=0, STATE_CTRL=0, LINK_CBCR[0]=0, PLL_PD=0!
+        REQUIRE((dhw.hw.regs[TB376FC_DP_LINK_PA + TB376FC_DP_LINK_MAINLINK_CTRL] & UINT32_C(0x3)) == 0U);
+        REQUIRE(dhw.hw.regs[TB376FC_DP_LINK_PA + TB376FC_DP_LINK_STATE_CTRL] == 0U);
+        REQUIRE((dhw.hw.regs[TB376FC_DP_DISPCC_BASE_PA + TB376FC_DP_DISPCC_LINK_CBCR_OFF] & UINT32_C(0x1)) == 0U);
+    }
+
+    // 4. P2-DPA-3 & P2-DPA-4: over-completion reconciliation & stale-token rejection in dpAudRunCmdSync()
+    {
+        MockDpAdsp adsp;
+        Tb376fcDpAudSpfOps ops = {
+            &adsp, mockDpSpfReady, mockDpSpfSend, mockDpSpfRecv, mockDpSpfRpmh, mockDpSpfLink, nullptr
+        };
+        Tb376fcDpAudSpfSession sess;
+        tb376fc_dp_audio_spf_init(&sess, &ops, 0x80070000U, TB376FC_DP_AUD_DMA_TOTAL_BYTES, 24U);
+
+        // Pre-seed a stale mismatched-token PRM error response (token=0x1111, status=9) before spf_start()
+        const uint32_t stalePrm[2] = { TB376FC_DP_AUD_PRM_RSC_LPASS_CORE, 9U };
+        adsp.pushRsp(TB376FC_DP_AUD_GPR_PORT_CLIENT, TB376FC_DP_AUD_GPR_PORT_PRM,
+                     0x1111U, TB376FC_DP_AUD_PRM_RSP_REQ_HW_RSC, stalePrm, 2U);
+        // Also simulate over-completion drift (completedBuffers > submittedBuffers) prior to start
+        sess.submittedBuffers = 10U;
+        sess.completedBuffers = 14U;
+
+        // spf_start() MUST ignore the stale token=0x1111 error, succeed cleanly, and reconcile completed == submitted!
+        REQUIRE(tb376fc_dp_audio_spf_start(&sess, 32U, 0U) == TB376FC_DP_OK);
+        REQUIRE(sess.state == TB376FC_DP_AUD_SPF_STARTED);
+        REQUIRE(!sess.prmUsedHwCoreFallback);
+        REQUIRE(sess.completedBuffers == sess.submittedBuffers);
+
+        std::vector<uint8_t> simDma(TB376FC_DP_AUD_DMA_TOTAL_BYTES, 0U);
+        uint32_t nextSlot = 0U, preSub = 0U;
+        REQUIRE(tb376fc_dp_audio_spf_prime_silent(
+                    &sess, simDma.data(), TB376FC_DP_AUD_DMA_SLOTS, TB376FC_DP_AUD_DMA_SLOT_STRIDE,
+                    TB376FC_DP_AUD_PERIOD_BYTES, TB376FC_DP_AUD_TARGET_IN_FLIGHT, &nextSlot,
+                    nullptr, nullptr, &preSub) == TB376FC_DP_OK);
+        REQUIRE(preSub == TB376FC_DP_AUD_TARGET_IN_FLIGHT);
+        REQUIRE(sess.submittedBuffers - sess.completedBuffers == TB376FC_DP_AUD_TARGET_IN_FLIGHT);
+        REQUIRE(tb376fc_dp_audio_spf_stop_and_close(&sess, 32U, 0U) == TB376FC_DP_OK);
+    }
+
+    std::printf("  [PASS] Suite 12: Display/DP/DP-Audio audit fixes (CB2 rollback, prevShownSlot, AUX cleanup, token/drift)\n");
+}
+
 } // namespace
 
 int main() {
@@ -4511,6 +4739,7 @@ int main() {
     testSuite9DpS2IdleSleepWake();
     testSuite10DpAudioMmioFixes();
     testSuite11DpAudioSpfAndMixer();
-    std::printf("PASS [test_dp_ext]: 11/11 suites (%u assertions, %u failures)\n", gPass, gFail);
+    testSuite12DisplayDpAuditFixes();
+    std::printf("PASS [test_dp_ext]: 12/12 suites (%u assertions, %u failures)\n", gPass, gFail);
     return (gFail == 0U) ? 0 : 1;
 }
