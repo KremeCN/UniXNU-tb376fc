@@ -35,6 +35,10 @@ production_transfer:
   and x9, x9, #0x300000
   cmp x9, #0x300000
   b.ne 1f
+  dsb sy
+  ic iallu
+  dsb sy
+  isb
   mov sp, x2
   adr x30, production_transfer_unexpected_return
   br x1

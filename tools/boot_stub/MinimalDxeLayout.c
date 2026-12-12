@@ -84,13 +84,21 @@ md_sec_layout_v2(const MD_SEC_CONTEXT_V2 *c, uint64_t address,
     if (!md_contains(l.image, live[i])) return 0;
     for (j = 0; j < i; ++j) if (md_overlap(live[i], live[j])) return 0;
   }
+  for (i = (size_t)c->ExternalCount; i < MD_MAX_EXTERNAL; ++i) {
+    if (c->External[i].base || c->External[i].size) return 0;
+  }
   for (i = 0; i < c->ExternalCount + 2; ++i) {
     external = i == 0 ? c->Fdt : i == 1 ? c->Initrd : c->External[i - 2];
     if (!external.size) {
       if (external.base || (i == 0 && !no_fdt) || i >= 2) return 0;
       continue;
     }
-    if (!md_contains(external, external) || md_overlap(l.image, external)) return 0;
+    if (!external.base || !md_contains(external, external) ||
+        md_overlap(l.image, external)) return 0;
+    for (j = 0; j < i; ++j) {
+      MD_RANGE prev = j == 0 ? c->Fdt : j == 1 ? c->Initrd : c->External[j - 2];
+      if (prev.size && md_overlap(prev, external)) return 0;
+    }
   }
   *out = l;
   return 1;
