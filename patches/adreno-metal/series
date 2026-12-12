@@ -8,3 +8,5 @@
 0008-msaa-resolve-usage-guard.patch
 0009-host-copy-chunked-and-seatbelt-fallback.patch
 0010-bridge-rotated-iosurface-support.patch
+0011-bridge-ycbcr-queue-and-cache-sync.patch
+0012-frontend-getbytes-surface-clean.patch

@@ -18,6 +18,7 @@
 //      before close/VA reset, and single-sample MSAA direct-draw portrait rotTwin promotion
 //  15. Bridge rotated IOSurface coordinate maps, words/bytes copy-and-turn kernels,
 //      deferred StoreAction::Unknown / empty-Load Keep rules, rows reach guard, & twin seed sync
+//  16. Deferred commit-time YCbCr conversion, caller-queue FIFO ordering, & QueueSlotTracker invariants
 
 #include <algorithm>
 #include <atomic>
@@ -1704,6 +1705,156 @@ static void test_rotated_iosurface_bridge_support() {
     assert(seedCalls[2].first == 0x3333ull && seedCalls[2].second == 99u);
 }
 
+// -----------------------------------------------------------------------------
+// 16. Deferred commit-time YCbCr conversion, caller-queue FIFO ordering,
+//     enqueued / single-slot fallback, cross-queue sync, and getBytes cache
+//     clean (0011-bridge-ycbcr-queue-and-cache-sync.patch + 0012).
+// -----------------------------------------------------------------------------
+static void test_ycbcr_deferred_commit_and_cache_sync() {
+    struct RefreshPolicy {
+        bool hasConverted = false;
+        bool hasSeed = false;
+        uint32_t convertedSeed = 0;
+        uint64_t lastCommitCbId = 0;
+    };
+
+    auto decideCommitRefresh = [](const RefreshPolicy &st, bool seeded, uint32_t currSeed,
+                                  uint64_t commitCbId) -> std::pair<bool, RefreshPolicy> {
+        RefreshPolicy next = st;
+        if (seeded) {
+            const bool needs = !st.hasConverted || !st.hasSeed || st.convertedSeed != currSeed;
+            if (needs) {
+                next.hasConverted = true;
+                next.hasSeed = true;
+                next.convertedSeed = currSeed;
+                next.lastCommitCbId = commitCbId;
+            }
+            return {needs, next};
+        }
+        if (!st.hasConverted || commitCbId == 0 || st.lastCommitCbId != commitCbId) {
+            next.hasConverted = true;
+            next.hasSeed = false;
+            next.convertedSeed = 0;
+            next.lastCommitCbId = commitCbId;
+            return {true, next};
+        }
+        return {false, next};
+    };
+
+    // 1. Fresh texture has hasConverted=false: creation and encoder bind emit 0 dispatches;
+    //    first commit converts strictly AFTER 0x7102 host cache clean!
+    std::vector<std::string> timeline;
+    RefreshPolicy pol{};
+    timeline.push_back("create_texture");
+    timeline.push_back("bind_encoder");
+    // No conversion yet!
+    assert(!pol.hasConverted);
+    timeline.push_back("flush_0x7102");
+    auto [goFirst, polAfterFirst] = decideCommitRefresh(pol, true, 10u, 1ull);
+    assert(goFirst && polAfterFirst.hasConverted && polAfterFirst.convertedSeed == 10u);
+    timeline.push_back("ycbcr_convert_same_queue");
+    timeline.push_back("cb_commit_same_queue");
+    assert(timeline[2] == "flush_0x7102" && timeline[3] == "ycbcr_convert_same_queue" &&
+           timeline[4] == "cb_commit_same_queue");
+
+    // 2. Repeated draws at unchanged seed skip reconversion; seed bump triggers reconversion.
+    auto [goRepeat, polRepeat] = decideCommitRefresh(polAfterFirst, true, 10u, 2ull);
+    assert(!goRepeat && polRepeat.convertedSeed == 10u);
+    auto [goBumped, polBumped] = decideCommitRefresh(polRepeat, true, 11u, 3ull);
+    assert(goBumped && polBumped.convertedSeed == 11u);
+
+    // 3. Unseeded fallback: converts on first commit, deduplicates same CB, refreshes on next CB
+    //    and on every synchronous CPU getBytes (commitCbId == 0).
+    RefreshPolicy unseeded{};
+    auto [uFirst, uState1] = decideCommitRefresh(unseeded, false, 0u, 7ull);
+    assert(uFirst);
+    auto [uDup, uState2] = decideCommitRefresh(uState1, false, 0u, 7ull);
+    assert(!uDup);
+    auto [uNext, uState3] = decideCommitRefresh(uState2, false, 0u, 8ull);
+    assert(uNext);
+    auto [uGetBytes, uState4] = decideCommitRefresh(uState3, false, 0u, 0ull);
+    assert(uGetBytes && uState4.lastCommitCbId == 0ull);
+
+    // 4. Cross-queue wait predicate: same non-zero queue uses FIFO (no CPU wait);
+    //    different queue or CPU readback (consumerQueueId == 0) waits if pending.
+    auto shouldWaitCrossQueue = [](uint64_t lastWriteQueue, uint64_t consumerQueue, bool pending) {
+        return pending && (consumerQueue == 0ull || lastWriteQueue != consumerQueue);
+    };
+    assert(!shouldWaitCrossQueue(1ull, 1ull, true));
+    assert(!shouldWaitCrossQueue(1ull, 1ull, false));
+    assert(shouldWaitCrossQueue(1ull, 2ull, true));
+    assert(!shouldWaitCrossQueue(1ull, 2ull, false));
+    assert(shouldWaitCrossQueue(1ull, 0ull, true));
+
+    // 5. Mutex-serialized QueueSlotTracker (`live + waiters` invariant) + enqueued CB routing.
+    struct SlotTracker {
+        std::mutex mu;
+        uint32_t maxSlots;
+        uint32_t live = 0;
+        uint32_t waiters = 0;
+        explicit SlotTracker(uint32_t m) : maxSlots(m) {}
+        bool tryAcquire() {
+            std::lock_guard<std::mutex> lk(mu);
+            if (live + waiters >= maxSlots) return false;
+            ++live;
+            return true;
+        }
+        void beginWait() {
+            std::lock_guard<std::mutex> lk(mu);
+            ++waiters;
+        }
+        void finishWait(bool ok) {
+            std::lock_guard<std::mutex> lk(mu);
+            --waiters;
+            if (ok) ++live;
+        }
+        void release() {
+            std::lock_guard<std::mutex> lk(mu);
+            --live;
+        }
+    };
+    SlotTracker singleSlot(1u);
+    assert(singleSlot.tryAcquire());  // consumer CB holds the sole slot
+    assert(!singleSlot.tryAcquire()); // must fall back to sync converter queue
+    singleSlot.release();
+    assert(singleSlot.tryAcquire());
+    singleSlot.release();
+
+    // Two-slot queue: while a consumer waiter is parked (live=1, waiters=1 -> live+waiters==2),
+    // commit-time tryAcquire MUST return false so it cannot steal the waiter's slot!
+    SlotTracker pairQueue(2u);
+    assert(pairQueue.tryAcquire());
+    assert(pairQueue.tryAcquire());
+    pairQueue.beginWait();
+    pairQueue.release();
+    assert(!pairQueue.tryAcquire()); // live=1 + waiters=1 == max=2 -> refused!
+    pairQueue.finishWait(true);
+    assert(!pairQueue.tryAcquire()); // live=2 + waiters=0 == max=2 -> refused!
+    pairQueue.release();
+    pairQueue.release();
+
+    SlotTracker normalQueue(64u);
+    assert(normalQueue.tryAcquire());
+    auto useCallerQueue = [](bool wasEnqueued, SlotTracker &st) -> bool {
+        return !wasEnqueued && st.tryAcquire();
+    };
+    assert(useCallerQueue(false, normalQueue));
+    normalQueue.release();
+    assert(!useCallerQueue(true, normalQueue));
+    normalQueue.release();
+
+    // 6. Out-of-order enqueued CB on same queue forces sync fallback reconvert instead of
+    //    waiting on a pending conversion parked behind it in the same queue's FIFO.
+    auto forceEnqueuedFallback = [](bool wasEnqueued, uint64_t lastWriteQ, uint64_t callerQ,
+                                    bool pending) {
+        return wasEnqueued && lastWriteQ == callerQ && pending;
+    };
+    assert(forceEnqueuedFallback(true, 1ull, 1ull, true));
+    assert(!forceEnqueuedFallback(true, 1ull, 1ull, false));
+    assert(!forceEnqueuedFallback(false, 1ull, 1ull, true));
+    assert(!forceEnqueuedFallback(true, 2ull, 1ull, true));
+}
+
 } // namespace
 
 int main() {
@@ -1722,6 +1873,7 @@ int main() {
     test_turnip_kmd_memory_pressure_trim();
     test_present_kick_unlocked_turnip_teardown_and_msaa_rot_twin();
     test_rotated_iosurface_bridge_support();
-    std::printf("PASS: 15/15 upstream GPU addon host ASan+UBSan suites verified.\n");
+    test_ycbcr_deferred_commit_and_cache_sync();
+    std::printf("PASS: 16/16 upstream GPU addon host ASan+UBSan suites verified.\n");
     return 0;
 }

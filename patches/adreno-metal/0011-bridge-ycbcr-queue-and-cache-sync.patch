@@ -1,0 +1,1241 @@
+--- a/bridge/NativeMetalObjects.rs
++++ b/bridge/NativeMetalObjects.rs
+@@ -1535,7 +1535,7 @@
+         // SAFETY: the caller's contract.
+         let bytes = unsafe { std::slice::from_raw_parts_mut(bytes as *mut u8, length as usize) };
+         let texture = get(texture)?.0.live()?;
+-        texture.refresh_ycbcr_for_use(0)?;
++        texture.refresh_ycbcr_for_cpu_read()?;
+         texture.rows_raw()?.get_bytes(bytes, bytes_per_row, bytes_per_image, region(region_words)?, narrow(level)?, narrow(slice)?)
+             .map_err(e("get bytes"))?;
+         Ok(true)
+@@ -2550,7 +2550,12 @@
+ 
+ // ---- queues and command buffers ----
+ 
+-pub struct NmbQueue(CommandQueue, Arc<crate::texture::rotated::RotatedConverter>);
++pub struct NmbQueue(
++    CommandQueue,
++    Arc<crate::texture::rotated::RotatedConverter>,
++    u64,
++    crate::ycbcr::QueueSlotTracker,
++);
+ pub struct NmbCommandBuffer(
+     CommandBuffer,
+     Device,
+@@ -2559,14 +2564,34 @@
+     CommandQueue,
+     Mutex<Option<Arc<crate::completion::Completion>>>,
+     Arc<crate::texture::rotated::RotatedConverter>,
++    u64,
++    crate::ycbcr::QueueSlotTracker,
++    Arc<Mutex<Vec<Arc<crate::ycbcr::YCbCrRefresh>>>>,
++    std::sync::atomic::AtomicBool,
+ );
+ static COMMAND_BUFFER_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
++static QUEUE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
++
++fn record_ycbcr_read(
++    reads: &Mutex<Vec<Arc<crate::ycbcr::YCbCrRefresh>>>,
++    texture: &crate::texture::Texture,
++) {
++    if let Some(refresh) = texture.ycbcr_refresh() {
++        reads.lock().unwrap_or_else(|e| e.into_inner()).push(refresh);
++    }
++}
+ 
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nmb_queue_new(device: *mut NmbDevice) -> *mut NmbQueue {
+     guard(std::ptr::null_mut(), || {
+         let dev = get(device)?;
+-        Ok(boxed(NmbQueue(dev.0.new_command_queue(64).map_err(e("queue"))?, Arc::clone(&dev.5))))
++        let queue_id = QUEUE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++        Ok(boxed(NmbQueue(
++            dev.0.new_command_queue(64).map_err(e("queue"))?,
++            Arc::clone(&dev.5),
++            queue_id,
++            crate::ycbcr::QueueSlotTracker::new(64),
++        )))
+     })
+ }
+ 
+@@ -2580,13 +2605,28 @@
+     guard(std::ptr::null_mut(), || {
+         let q = get(queue)?;
+         let queue = &q.0;
+-        let command = queue.command_buffer().map_err(e("command buffer"))?;
+-        let owners = Arc::new(Mutex::new(Vec::<Owner>::new()));
++        let (command, slot_lease) = q.3.acquire_command_buffer(queue).map_err(e("command buffer"))?;
++        let slot_lease: Owner = Arc::new(slot_lease);
++        let owners = Arc::new(Mutex::new(vec![slot_lease]));
+         let held = owners.clone();
+-        command.add_completed_handler(move |_| held.lock().unwrap_or_else(|e| e.into_inner()).clear()).map_err(e("resource retirement"))?;
+-        Ok(boxed(NmbCommandBuffer(command, queue.device().clone(),
+-            COMMAND_BUFFER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed), owners, queue.clone(), Mutex::new(None),
+-            Arc::clone(&q.1))))
++        if let Err(err) = command.add_completed_handler(move |_| held.lock().unwrap_or_else(|e| e.into_inner()).clear()) {
++            // Drop `command` before `owners`/`slot_lease` so `QueueInner.live.count` releases before `SlotState.live`.
++            drop(command);
++            return Err(e("resource retirement")(err));
++        }
++        Ok(boxed(NmbCommandBuffer(
++            command,
++            queue.device().clone(),
++            COMMAND_BUFFER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
++            owners,
++            queue.clone(),
++            Mutex::new(None),
++            Arc::clone(&q.1),
++            q.2,
++            q.3.clone(),
++            Arc::new(Mutex::new(Vec::new())),
++            std::sync::atomic::AtomicBool::new(false),
++        )))
+     })
+ }
+ 
+@@ -2665,7 +2705,9 @@
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nmb_command_buffer_enqueue(command_buffer: *mut NmbCommandBuffer) -> bool {
+     guard(false, || {
+-        get(command_buffer)?.0.enqueue().map_err(e("enqueue"))?;
++        let cb = get(command_buffer)?;
++        cb.0.enqueue().map_err(e("enqueue"))?;
++        cb.10.store(true, std::sync::atomic::Ordering::Release);
+         Ok(true)
+     })
+ }
+@@ -2678,6 +2720,17 @@
+         let buffer = get(command_buffer)?;
+         crate::trace::mark(buffer.2, 1, 0);
+         crate::trace::mark(buffer.2, 3, 0);
++        let ycbcr_reads = std::mem::take(&mut *buffer.9.lock().unwrap_or_else(|e| e.into_inner()));
++        if !ycbcr_reads.is_empty() {
++            crate::ycbcr::YCbCrConverter::flush_for_commit(
++                ycbcr_reads,
++                &buffer.4,
++                buffer.7,
++                &buffer.8,
++                buffer.10.load(std::sync::atomic::Ordering::Acquire),
++                buffer.2,
++            )?;
++        }
+         let mut completion = buffer.5.lock().unwrap_or_else(|e| e.into_inner());
+         if completion.is_none() { *completion = Some(crate::completion::Completion::attach(&buffer.0).map_err(e("completion handler"))?); }
+         drop(completion);
+@@ -2929,10 +2982,10 @@
+ }
+ 
+ pub struct NmbEncoder {
+-    command_buffer_id: u64,
+     kind: NmbEncoderKind,
+     has_draw: bool,
+     rotated_post: Option<Box<RotatedRenderPost>>,
++    ycbcr_reads: Arc<Mutex<Vec<Arc<crate::ycbcr::YCbCrRefresh>>>>,
+ }
+ 
+ enum NmbEncoderKind {
+@@ -2956,10 +3009,10 @@
+         };
+         let cb = get(command_buffer)?;
+         Ok(boxed(NmbEncoder {
+-            command_buffer_id: cb.2,
+             kind: NmbEncoderKind::Compute(cb.0.compute_command_encoder(dispatch).map_err(e("compute encoder"))?),
+             has_draw: false,
+             rotated_post: None,
++            ycbcr_reads: Arc::clone(&cb.9),
+         }))
+     })
+ }
+@@ -2969,10 +3022,10 @@
+     guard(std::ptr::null_mut(), || {
+         let cb = get(command_buffer)?;
+         Ok(boxed(NmbEncoder {
+-            command_buffer_id: cb.2,
+             kind: NmbEncoderKind::Blit(cb.0.blit_command_encoder().map_err(e("blit encoder"))?),
+             has_draw: false,
+             rotated_post: None,
++            ycbcr_reads: Arc::clone(&cb.9),
+         }))
+     })
+ }
+@@ -3119,10 +3172,10 @@
+             }))
+         };
+         Ok(boxed(NmbEncoder {
+-            command_buffer_id: cb.2,
+             kind: NmbEncoderKind::Render(encoder),
+             has_draw: false,
+             rotated_post,
++            ycbcr_reads: Arc::clone(&cb.9),
+         }))
+     })
+ }
+@@ -3232,7 +3285,7 @@
+         let buffer = optional(buffer)?.map(|b| b.0.live()).transpose()?;
+         let texture = optional(texture)?.map(|t| t.0.live()).transpose()?;
+         if let Some(ref tex) = texture {
+-            tex.refresh_ycbcr_for_use(enc.command_buffer_id)?;
++            record_ycbcr_read(&enc.ycbcr_reads, tex);
+         }
+         let sampled = texture.as_deref().map(|t| t.sampled_raw()).transpose()?;
+         let resource = match (buffer.as_deref(), sampled.as_ref()) {
+@@ -3361,7 +3414,7 @@
+         let enc = get_mut(encoder)?;
+         let texture = optional(texture)?.map(|t| t.0.slot()).transpose()?;
+         if let Some(ref tex) = texture {
+-            tex.refresh_ycbcr_for_use(enc.command_buffer_id)?;
++            record_ycbcr_read(&enc.ycbcr_reads, tex);
+         }
+         let sampled = texture.as_deref().map(|t| t.sampled_raw()).transpose()?;
+         let texture = sampled.as_ref();
+@@ -3717,9 +3770,8 @@
+                                         source_origin: *const u64, extent: *const u64, destination: *mut NmbTexture,
+                                         destination_slice: u64, destination_level: u64, destination_origin: *const u64) -> bool {
+     guard(false, || {
+-        let use_tag = get(encoder)?.command_buffer_id;
+         let src = get(source)?.0.live()?;
+-        src.refresh_ycbcr_for_use(use_tag)?;
++        record_ycbcr_read(&get(encoder)?.ycbcr_reads, &src);
+         let dst = get(destination)?.0.live()?;
+         let src_raw = src.rows_raw()?;
+         let dst_raw = dst.rows_raw()?;
+@@ -3773,9 +3825,8 @@
+                                                      bytes_per_row: u64, bytes_per_image: u64, options: u64) -> bool {
+     guard(false, || {
+         let option = blit_option(options)?;
+-        let use_tag = get(encoder)?.command_buffer_id;
+         let src = get(source)?.0.live()?;
+-        src.refresh_ycbcr_for_use(use_tag)?;
++        record_ycbcr_read(&get(encoder)?.ycbcr_reads, &src);
+         let src_raw = src.rows_raw()?;
+         blit(encoder)?.copy_from_texture_to_buffer_with_options(&src_raw,
+             metal2vulkan_runtime::TexturePlace { slice: narrow(slice)?, level: narrow(level)?, origin: origin(source_origin)? },
+@@ -3943,7 +3994,13 @@
+         let count = u32::try_from(count).map_err(e("command queue limit"))?;
+         let dev = get(device)?;
+         let queue = dev.0.new_command_queue(count).map_err(e("command queue"))?;
+-        Ok(Box::into_raw(Box::new(NmbQueue(queue, Arc::clone(&dev.5)))))
++        let queue_id = QUEUE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++        Ok(Box::into_raw(Box::new(NmbQueue(
++            queue,
++            Arc::clone(&dev.5),
++            queue_id,
++            crate::ycbcr::QueueSlotTracker::new(count),
++        ))))
+     })
+ }
+ 
+@@ -4319,7 +4376,7 @@
+             0 => get(resource.cast::<NmbBuffer>())?.0.live()?.ownership.clone(),
+             1 => {
+                 let tex = get(resource.cast::<NmbTexture>())?.0.live()?;
+-                tex.refresh_ycbcr_for_use(get(command)?.2)?;
++                record_ycbcr_read(&get(command)?.9, &tex);
+                 tex.ownership.clone()
+             },
+             2 => get(resource.cast::<NmbSampler>())?.1.clone(),
+--- a/bridge/NativeMetalTexture.rs
++++ b/bridge/NativeMetalTexture.rs
+@@ -929,9 +929,13 @@
+         }
+     }
+ 
+-    pub fn refresh_ycbcr_for_use(&self, use_tag: u64) -> Result<(), String> {
++    pub(crate) fn ycbcr_refresh(&self) -> Option<Arc<crate::ycbcr::YCbCrRefresh>> {
++        self.ycbcr.clone()
++    }
++
++    pub fn refresh_ycbcr_for_cpu_read(&self) -> Result<(), String> {
+         if let Some(ref ycbcr) = self.ycbcr {
+-            ycbcr.refresh_for_use(use_tag)?;
++            ycbcr.refresh_for_cpu_read()?;
+         }
+         Ok(())
+     }
+--- a/bridge/NativeMetalYCbCr.rs
++++ b/bridge/NativeMetalYCbCr.rs
+@@ -12,7 +12,119 @@
+ use std::collections::{HashMap, VecDeque};
+ use std::ffi::c_void;
+ use std::sync::atomic::{AtomicU64, Ordering};
+-use std::sync::{Arc, Mutex, Weak};
++use std::sync::{Arc, Mutex, MutexGuard, Weak};
++
++struct SlotState {
++    max: u32,
++    live: u32,
++    waiters: u32,
++}
++
++/// Serializes consumer `CommandQueue::command_buffer()` allocations against commit-time YCbCr
++/// conversions using a `Mutex<SlotState>` invariant (`QueueInner.live.count <= live + waiters`).
++///
++/// When `live + waiters < max`, both consumer allocation and commit-time YCbCr allocation call
++/// `queue.command_buffer()` while holding the slot lock (guaranteed non-blocking). When
++/// `live + waiters >= max`, consumer allocation increments `waiters` and drops the lock before
++/// blocking natively, while commit-time YCbCr allocation immediately returns `None` to fall back
++/// to the internal converter queue — preventing TOCTOU deadlock between the caller thread and
++/// `gEncodeThread`.
++#[derive(Clone)]
++pub struct QueueSlotTracker {
++    state: Arc<Mutex<SlotState>>,
++}
++
++pub struct QueueSlotLease(Arc<Mutex<SlotState>>);
++
++impl Drop for QueueSlotLease {
++    fn drop(&mut self) {
++        let mut st = self.0.lock().unwrap_or_else(|e| e.into_inner());
++        st.live = st.live.saturating_sub(1);
++    }
++}
++
++struct WaiterGuard(Arc<Mutex<SlotState>>);
++
++impl Drop for WaiterGuard {
++    fn drop(&mut self) {
++        let mut st = self.0.lock().unwrap_or_else(|e| e.into_inner());
++        st.waiters = st.waiters.saturating_sub(1);
++    }
++}
++
++impl QueueSlotTracker {
++    pub fn new(max: u32) -> Self {
++        Self {
++            state: Arc::new(Mutex::new(SlotState {
++                max,
++                live: 0,
++                waiters: 0,
++            })),
++        }
++    }
++
++    fn acquire_with<T, E>(&self, make: impl FnOnce() -> Result<T, E>) -> Result<(T, QueueSlotLease), E> {
++        {
++            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
++            if st.live.saturating_add(st.waiters) < st.max {
++                // Guaranteed non-blocking: QueueInner.live.count <= live + waiters < max.
++                let item = make()?;
++                st.live += 1;
++                return Ok((item, QueueSlotLease(Arc::clone(&self.state))));
++            }
++            st.waiters += 1;
++        }
++        let waiter = WaiterGuard(Arc::clone(&self.state));
++        let res = make();
++        // Re-lock before releasing the waiter slot so `live + waiters` never dips transiently
++        // after `make()` has already reserved a `QueueInner` slot.
++        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
++        st.waiters = st.waiters.saturating_sub(1);
++        std::mem::forget(waiter);
++        match res {
++            Ok(item) => {
++                st.live += 1;
++                Ok((item, QueueSlotLease(Arc::clone(&self.state))))
++            }
++            Err(err) => Err(err),
++        }
++    }
++
++    fn try_with<T, E>(&self, make: impl FnOnce() -> Result<T, E>) -> Option<Result<(T, QueueSlotLease), E>> {
++        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
++        if st.live.saturating_add(st.waiters) >= st.max {
++            return None;
++        }
++        // Guaranteed non-blocking: QueueInner.live.count <= live + waiters < max.
++        match make() {
++            Ok(item) => {
++                st.live += 1;
++                Some(Ok((item, QueueSlotLease(Arc::clone(&self.state)))))
++            }
++            Err(err) => Some(Err(err)),
++        }
++    }
++
++    pub fn acquire_command_buffer(
++        &self,
++        queue: &rt::CommandQueue,
++    ) -> Result<(rt::CommandBuffer, QueueSlotLease), rt::Error> {
++        self.acquire_with(|| queue.command_buffer())
++    }
++
++    pub fn try_command_buffer(
++        &self,
++        queue: &rt::CommandQueue,
++    ) -> Option<Result<(rt::CommandBuffer, QueueSlotLease), rt::Error>> {
++        self.try_with(|| queue.command_buffer())
++    }
++
++    #[cfg(test)]
++    fn snapshot(&self) -> (u32, u32) {
++        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
++        (st.live, st.waiters)
++    }
++}
+ 
+ /// Maximum YCbCr conversion command buffers allowed in flight concurrently so bursty
+ /// 4K video/wallpaper startup cannot stack dozens of full-frame backings in VRAM.
+@@ -130,11 +242,12 @@
+     }
+ }
+ 
+-/// Lazily initialized compute queue, pipeline, weak backing cache, and in-flight throttle for YCbCr conversion.
++/// Lazily initialized fallback compute queue, pipeline, weak backing cache, and in-flight throttle
++/// for deferred commit-time YCbCr conversion.
+ pub struct YCbCrConverter {
+     state: Mutex<Option<ConverterState>>,
+     cache: Mutex<HashMap<BackingCacheKey, Weak<YCbCrRefresh>>>,
+-    in_flight: Mutex<VecDeque<rt::CommandBuffer>>,
++    in_flight: Mutex<VecDeque<(u64, rt::CommandBuffer)>>,
+     converted: AtomicU64,
+ }
+ 
+@@ -152,45 +265,37 @@
+         self.converted.load(Ordering::Relaxed)
+     }
+ 
+-    fn drain_in_flight(&self) {
++    fn drain_in_flight(&self, skip_queue_id: Option<u64>) {
+         loop {
+             let oldest = {
+                 let mut guard = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+-                while let Some(front) = guard.front() {
+-                    if matches!(
+-                        front.status(),
+-                        rt::CommandBufferStatus::Completed | rt::CommandBufferStatus::Error
+-                    ) {
+-                        guard.pop_front();
+-                    } else {
+-                        break;
+-                    }
+-                }
++                guard.retain(|(_, cb)| is_cb_pending(Some(cb)));
+                 if guard.len() < MAX_IN_FLIGHT_YCBCR {
+                     return;
+                 }
+-                guard.pop_front()
++                // Never block on a conversion sitting in the same queue's FIFO behind an
++                // uncommitted enqueued command buffer (would self-deadlock the queue).
++                let victim = guard
++                    .iter()
++                    .position(|(qid, _)| skip_queue_id.is_none_or(|skip| *qid != skip));
++                match victim {
++                    Some(idx) => guard.remove(idx).map(|(_, cb)| cb),
++                    None => return,
++                }
+             };
+             if let Some(cb) = oldest {
+                 // Ignore WaitOnOwnThread if invoked on a completion callback thread.
+-                let _ = cb.wait_until_completed();
++                if cb.wait_until_completed().is_err() {
++                    return;
++                }
+             }
+         }
+     }
+ 
+-    fn track_in_flight(&self, cb: rt::CommandBuffer) {
++    fn track_in_flight(&self, queue_id: u64, cb: rt::CommandBuffer) {
+         let mut guard = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+-        while let Some(front) = guard.front() {
+-            if matches!(
+-                front.status(),
+-                rt::CommandBufferStatus::Completed | rt::CommandBufferStatus::Error
+-            ) {
+-                guard.pop_front();
+-            } else {
+-                break;
+-            }
+-        }
+-        guard.push_back(cb);
++        guard.retain(|(_, existing)| is_cb_pending(Some(existing)));
++        guard.push_back((queue_id, cb));
+     }
+ 
+     fn lookup_backing(
+@@ -268,46 +373,77 @@
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ struct RefreshState {
+-    last_seed: Option<u32>,
+-    last_use_tag: u64,
+-    fresh_from_create: bool,
++    has_converted: bool,
++    converted_seed: Option<u32>,
++    last_commit_cb_id: u64,
++}
++
++struct RefreshSync {
++    policy: RefreshState,
++    last_write_queue_id: u64,
++    last_write_cb: Option<rt::CommandBuffer>,
++}
++
++fn is_cb_pending(cb: Option<&rt::CommandBuffer>) -> bool {
++    cb.is_some_and(|c| {
++        !matches!(
++            c.status(),
++            rt::CommandBufferStatus::Completed | rt::CommandBufferStatus::Error
++        )
++    })
++}
++
++fn should_wait_cross_queue(
++    last_write_queue_id: u64,
++    consumer_queue_id: u64,
++    last_write_pending: bool,
++) -> bool {
++    last_write_pending && (consumer_queue_id == 0 || last_write_queue_id != consumer_queue_id)
+ }
+ 
+-/// Pure refresh decision for a reused YCbCr texture backing.
++fn cross_queue_pending_cb(sync: &RefreshSync, consumer_queue_id: u64) -> Option<rt::CommandBuffer> {
++    let pending = is_cb_pending(sync.last_write_cb.as_ref());
++    if should_wait_cross_queue(sync.last_write_queue_id, consumer_queue_id, pending) {
++        sync.last_write_cb.clone()
++    } else {
++        None
++    }
++}
++
++/// Pure commit-time / CPU-readback refresh decision for a deferred YCbCr texture backing.
++///
++/// Conversion is deferred out of texture creation (`has_converted == false`) so GPU conversion
++/// runs strictly at command-buffer commit (after the frontend flushes dirty ARM64 D-cache lines
++/// to DRAM) or synchronous CPU `getBytes:` readback.
+ ///
+-/// - When an IOSurface seed is tracked (`last_seed` and `current_seed` are both `Some`),
+-///   reconversion runs only when the seed changes, avoiding redundant full-frame 4K compute
+-///   dispatches across command buffers on static video/wallpaper surfaces.
+-/// - When no seed callback is available (`None`), falls back to per-command-buffer refresh
+-///   (skipping the initial post-create bind/read and deduplicating within the same CB).
+-fn decide_refresh(state: &RefreshState, current_seed: Option<u32>, use_tag: u64) -> (bool, RefreshState) {
++/// - When an IOSurface seed is tracked (`current_seed == Some(curr)`): converts on first use
++///   (`!has_converted`) or whenever `converted_seed != Some(curr)`, avoiding redundant full-frame
++///   compute dispatches across repeated draws of an unchanged frame.
++/// - When no seed callback is available (`current_seed == None`): converts on first use, on every
++///   CPU readback (`commit_cb_id == 0`), or whenever a new command buffer commits, deduplicating
++///   multiple references within the same command buffer.
++fn decide_commit_refresh(
++    state: &RefreshState,
++    current_seed: Option<u32>,
++    commit_cb_id: u64,
++) -> (bool, RefreshState) {
+     let mut next = *state;
+-    if let (Some(prev), Some(curr)) = (state.last_seed, current_seed) {
+-        next.fresh_from_create = false;
+-        next.last_use_tag = use_tag;
+-        if prev != curr {
+-            next.last_seed = Some(curr);
+-            return (true, next);
+-        }
+-        return (false, next);
+-    }
+-    if use_tag == 0 {
+-        if state.fresh_from_create {
+-            next.fresh_from_create = false;
+-            return (false, next);
++    if let Some(curr) = current_seed {
++        let needs = !state.has_converted || state.converted_seed != Some(curr);
++        if needs {
++            next.has_converted = true;
++            next.converted_seed = Some(curr);
++            next.last_commit_cb_id = commit_cb_id;
+         }
+-        return (true, next);
++        return (needs, next);
+     }
+-    if state.last_use_tag == use_tag {
+-        return (false, next);
+-    }
+-    if state.fresh_from_create {
+-        next.fresh_from_create = false;
+-        next.last_use_tag = use_tag;
+-        return (false, next);
++    if !state.has_converted || commit_cb_id == 0 || state.last_commit_cb_id != commit_cb_id {
++        next.has_converted = true;
++        next.converted_seed = None;
++        next.last_commit_cb_id = commit_cb_id;
++        return (true, next);
+     }
+-    next.last_use_tag = use_tag;
+-    (true, next)
++    (false, next)
+ }
+ 
+ /// Refresh handle shared by a converted YCbCr backing texture and its same-format views.
+@@ -317,7 +453,7 @@
+     backing_ownership: Arc<crate::ownership::Ownership>,
+     backing_size: u64,
+     params: YCbCrParams,
+-    state: Mutex<RefreshState>,
++    state: Mutex<RefreshSync>,
+ }
+ 
+ impl YCbCrRefresh {
+@@ -325,57 +461,38 @@
+         &self.source
+     }
+ 
+-    /// Re-dispatches YCbCr->RGBA conversion into the existing backing image when the surface
+-    /// seed changed or the texture is reused in a new command buffer / CPU readback.
+-    pub fn refresh_for_use(&self, use_tag: u64) -> Result<(), String> {
+-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+-        let current_seed = self.source.seed.map(SurfaceSeed::read);
+-        let (needs_refresh, next_state) = decide_refresh(&guard, current_seed, use_tag);
+-        if needs_refresh {
+-            let converter_state = self.source.converter.state(self.source.buffer.device())?;
+-            self.source.dispatch_into(
+-                &converter_state,
+-                &self.backing_raw,
+-                &self.backing_ownership,
+-                self.params,
+-            )?;
++    /// Synchronously ensures `backing_raw` holds the latest converted IOSurface contents before
++    /// a CPU `getBytes:` readback (which executes via the runtime upload stream outside any
++    /// consumer `MTLCommandQueue`).
++    pub fn refresh_for_cpu_read(&self) -> Result<(), String> {
++        let converter = &self.source.converter;
++        loop {
++            let pending = {
++                let sync = self.state.lock().unwrap_or_else(|e| e.into_inner());
++                cross_queue_pending_cb(&sync, 0)
++            };
++            match pending {
++                Some(cb) => {
++                    if cb.wait_until_completed().is_err() {
++                        break;
++                    }
++                }
++                None => break,
++            }
+         }
+-        *guard = next_state;
+-        Ok(())
+-    }
+-}
+ 
+-/// Source surface metadata retained by converted YCbCr textures so views in sibling YCbCr formats can reconvert.
+-#[derive(Clone)]
+-pub struct YCbCrSource {
+-    converter: Arc<YCbCrConverter>,
+-    buffer: Buffer,
+-    layout: YCbCrSurfaceLayout,
+-    seed: Option<SurfaceSeed>,
+-}
+-
+-impl YCbCrSource {
+-    pub fn new(
+-        converter: Arc<YCbCrConverter>,
+-        buffer: Buffer,
+-        layout: YCbCrSurfaceLayout,
+-        seed: Option<SurfaceSeed>,
+-    ) -> Arc<Self> {
+-        Arc::new(Self {
+-            converter,
+-            buffer,
+-            layout,
+-            seed,
+-        })
+-    }
++        let mut sync = self.state.lock().unwrap_or_else(|e| e.into_inner());
++        let current_seed = self.source.seed.map(SurfaceSeed::read);
++        let (needs_refresh, next_policy) = decide_commit_refresh(&sync.policy, current_seed, 0);
++        if !needs_refresh {
++            if let Some(cb) = cross_queue_pending_cb(&sync, 0) {
++                drop(sync);
++                let _ = cb.wait_until_completed();
++            }
++            return Ok(());
++        }
+ 
+-    fn dispatch_into(
+-        &self,
+-        state: &ConverterState,
+-        target: &rt::Texture,
+-        target_ownership: &Arc<crate::ownership::Ownership>,
+-        params: YCbCrParams,
+-    ) -> Result<(), String> {
++        let state = converter.state(self.source.buffer.device())?;
+         let command_buffer = state
+             .queue
+             .command_buffer()
+@@ -387,45 +504,302 @@
+             .set_compute_pipeline_state(&state.pipeline)
+             .map_err(|e| format!("ycbcr pipeline bind: {e:?}"))?;
+         encoder
+-            .set_buffer(Some(&*self.buffer), 0, 0)
++            .set_buffer(Some(&*self.source.buffer), 0, 0)
+             .map_err(|e| format!("ycbcr source bind: {e:?}"))?;
+         encoder
+-            .set_bytes(&params.to_le_bytes(), 1)
++            .set_bytes(&self.params.to_le_bytes(), 1)
+             .map_err(|e| format!("ycbcr params bind: {e:?}"))?;
+         encoder
+-            .set_texture(Some(target), 0)
++            .set_texture(Some(&self.backing_raw), 0)
+             .map_err(|e| format!("ycbcr target bind: {e:?}"))?;
+         encoder
+-            .dispatch_threads([params.width, params.height, 1], [16, 16, 1])
++            .dispatch_threads([self.params.width, self.params.height, 1], [16, 16, 1])
+             .map_err(|e| format!("ycbcr dispatch: {e:?}"))?;
+         encoder.end_encoding();
+ 
+-        // Keep source pages, target image, and pipeline alive until the GPU conversion finishes.
+-        // Runtime v2 orders submissions across queues on the same device by commit order and inserts
+-        // the image write-to-read barrier automatically before any subsequent draw reads `target`.
+-        let owners = vec![
+-            self.buffer.ownership.clone(),
+-            target_ownership.clone(),
++        let owners: Vec<crate::ownership::Owner> = vec![
++            self.source.buffer.ownership.clone(),
++            self.backing_ownership.clone(),
+             state.pipeline.ownership.clone(),
+         ];
+         command_buffer
+             .add_completed_handler(move |_| drop(owners))
+             .map_err(|e| format!("ycbcr completion handler: {e:?}"))?;
+-        self.converter.drain_in_flight();
+         command_buffer
+             .commit()
+             .map_err(|e| format!("ycbcr commit: {e:?}"))?;
+-        self.converter.track_in_flight(command_buffer);
+-        self.converter.converted.fetch_add(1, Ordering::Relaxed);
++
++        sync.policy = next_policy;
++        sync.last_write_queue_id = 0;
++        sync.last_write_cb = Some(command_buffer.clone());
++        drop(sync);
++
++        converter.converted.fetch_add(1, Ordering::Relaxed);
++        // Complete before `rt::Texture::get_bytes` copies `backing_raw` on the upload stream.
++        let _ = command_buffer.wait_until_completed();
+         Ok(())
+     }
++}
++
++impl YCbCrConverter {
++    /// Flushes all dirty YCbCr conversions referenced by a command buffer strictly at commit time
++    /// (after the frontend cleaned dirty CPU cache lines for `_surfaces` into DRAM) and submits
++    /// them directly onto `queue` ahead of the consumer command buffer so same-queue FIFO order
++    /// prevents cross-queue overtake with zero CPU wait.
++    ///
++    /// Falls back to synchronous conversion on the internal converter queue when the consumer
++    /// command buffer was already `enqueue()`d into an earlier FIFO slot or when `queue` has no
++    /// spare command-buffer slot (e.g. `max_command_buffer_count == 1`).
++    pub fn flush_for_commit(
++        mut refreshes: Vec<Arc<YCbCrRefresh>>,
++        queue: &rt::CommandQueue,
++        queue_id: u64,
++        queue_slots: &QueueSlotTracker,
++        was_enqueued: bool,
++        commit_cb_id: u64,
++    ) -> Result<(), String> {
++        if refreshes.is_empty() {
++            return Ok(());
++        }
++        // Canonical pointer order deduplicates repeated binds/keep calls and establishes a
++        // deadlock-free lock order across concurrent commits.
++        refreshes.sort_unstable_by_key(|r| Arc::as_ptr(r) as usize);
++        refreshes.dedup_by(|a, b| Arc::ptr_eq(a, b));
++
++        let converter = Arc::clone(&refreshes[0].source.converter);
++        let device = refreshes[0].source.buffer.device();
++
++        let mut cached_state: Option<ConverterState> = None;
++        let mut drained_in_flight = false;
++        let mut skip_waits = false;
++
++        let (committed_cb, use_caller_queue, dirty_count) = loop {
++            // Acquire all unique refresh locks in canonical pointer order (deadlock-free).
++            let mut guards: Vec<MutexGuard<'_, RefreshSync>> = refreshes
++                .iter()
++                .map(|r| r.state.lock().unwrap_or_else(|e| e.into_inner()))
++                .collect();
++
++            // 1. Wait outside `guards` on any in-flight conversion from another queue, then
++            //    restart the loop so seeds and cross-queue writers are freshly re-checked.
++            if !skip_waits {
++                let cross_waits: Vec<rt::CommandBuffer> = guards
++                    .iter()
++                    .filter_map(|g| cross_queue_pending_cb(g, queue_id))
++                    .collect();
++                if !cross_waits.is_empty() {
++                    drop(guards);
++                    for cb in cross_waits {
++                        if cb.wait_until_completed().is_err() {
++                            skip_waits = true;
++                        }
++                    }
++                    continue;
++                }
++            }
++
++            // 2. Compute dirty set from fresh seeds while `guards` stays continuously held.
++            let mut dirty: Vec<(usize, RefreshState)> = Vec::new();
++            for (idx, (r, g)) in refreshes.iter().zip(guards.iter()).enumerate() {
++                let curr_seed = r.source.seed.map(SurfaceSeed::read);
++                let (mut needs, mut next_policy) =
++                    decide_commit_refresh(&g.policy, curr_seed, commit_cb_id);
++                if !needs
++                    && was_enqueued
++                    && g.last_write_queue_id == queue_id
++                    && is_cb_pending(g.last_write_cb.as_ref())
++                {
++                    // An uncommitted enqueued CB can sit ahead of a later-committed conversion on
++                    // the same queue; reconvert synchronously on the fallback queue rather than
++                    // blocking on our own queue's FIFO.
++                    needs = true;
++                    next_policy.has_converted = true;
++                    next_policy.converted_seed = curr_seed;
++                    next_policy.last_commit_cb_id = commit_cb_id;
++                }
++                if needs {
++                    dirty.push((idx, next_policy));
++                }
++            }
++
++            if dirty.is_empty() {
++                return Ok(());
++            }
++
++            // 3. Resolve `ConverterState` and drain the in-flight throttle strictly outside
++            //    `guards` (avoiding `r.state -> converter.state` lock nesting and waits under
++            //    locks), then restart so seeds and concurrent writers are re-evaluated atomically.
++            if cached_state.is_none() || !drained_in_flight {
++                drop(guards);
++                if cached_state.is_none() {
++                    cached_state = Some(converter.state(device)?);
++                }
++                if !drained_in_flight {
++                    drained_in_flight = true;
++                    converter.drain_in_flight(was_enqueued.then_some(queue_id));
++                }
++                continue;
++            }
++
++            let state = cached_state.as_ref().expect("converter state initialized");
++
++            // 4. Acquire a command buffer on caller's queue non-blockingly when not enqueued;
++            //    if full (`None`) or enqueued, fall back to `state.queue`.
++            let caller_cb = if !was_enqueued {
++                match queue_slots.try_command_buffer(queue) {
++                    Some(Ok(pair)) => Some(pair),
++                    Some(Err(err)) => return Err(format!("ycbcr command buffer: {err:?}")),
++                    None => None,
++                }
++            } else {
++                None
++            };
++
++            // 5. If a non-enqueued commit fell back to `state.queue` (consumer queue full), drain
++            //    any pending same-queue conversion for dirty entries outside `guards`, then
++            //    restart the loop so `dirty` and `cross_queue_pending_cb` are re-validated before
++            //    committing (zero TOCTOU seed regression).
++            if caller_cb.is_none() && !was_enqueued && !skip_waits {
++                let same_q_waits: Vec<rt::CommandBuffer> = dirty
++                    .iter()
++                    .filter_map(|&(idx, _)| {
++                        let g = &guards[idx];
++                        is_cb_pending(g.last_write_cb.as_ref())
++                            .then(|| g.last_write_cb.clone())
++                            .flatten()
++                    })
++                    .collect();
++                if !same_q_waits.is_empty() {
++                    drop(guards);
++                    for cb in same_q_waits {
++                        if cb.wait_until_completed().is_err() {
++                            skip_waits = true;
++                        }
++                    }
++                    continue;
++                }
++            }
++
++            // 6. From step 2 through commit + state update, `guards` has stayed continuously held.
++            let (use_caller_queue, recorded_queue_id, slot_lease, command_buffer) =
++                match caller_cb {
++                    Some((cb, lease)) => (true, queue_id, Some(lease), cb),
++                    None => {
++                        let cb = state
++                            .queue
++                            .command_buffer()
++                            .map_err(|e| format!("ycbcr command buffer: {e:?}"))?;
++                        (false, 0, None, cb)
++                    }
++                };
++
++            let mut owners: Vec<crate::ownership::Owner> = Vec::with_capacity(dirty.len() * 2 + 2);
++            owners.push(state.pipeline.ownership.clone());
++            if let Some(lease) = slot_lease {
++                owners.push(Arc::new(lease));
++            }
++            for &(idx, _) in &dirty {
++                let r = &refreshes[idx];
++                owners.push(r.source.buffer.ownership.clone());
++                owners.push(r.backing_ownership.clone());
++            }
++            // Hold `owners` in a shared cell so on any encode/handler/commit error we always drop
++            // `command_buffer` (releasing `QueueInner.live.count`) strictly BEFORE `QueueSlotLease`
++            // drops (decrementing `SlotState.live`).
++            let held = Arc::new(Mutex::new(owners));
++            let encode_res: Result<(), String> = (|| {
++                let mut encoder = command_buffer
++                    .compute_command_encoder(rt::DispatchType::Serial)
++                    .map_err(|e| format!("ycbcr compute encoder: {e:?}"))?;
++                encoder
++                    .set_compute_pipeline_state(&state.pipeline)
++                    .map_err(|e| format!("ycbcr pipeline bind: {e:?}"))?;
++                for &(idx, _) in &dirty {
++                    let r = &refreshes[idx];
++                    encoder
++                        .set_buffer(Some(&*r.source.buffer), 0, 0)
++                        .map_err(|e| format!("ycbcr source bind: {e:?}"))?;
++                    encoder
++                        .set_bytes(&r.params.to_le_bytes(), 1)
++                        .map_err(|e| format!("ycbcr params bind: {e:?}"))?;
++                    encoder
++                        .set_texture(Some(&r.backing_raw), 0)
++                        .map_err(|e| format!("ycbcr target bind: {e:?}"))?;
++                    encoder
++                        .dispatch_threads([r.params.width, r.params.height, 1], [16, 16, 1])
++                        .map_err(|e| format!("ycbcr dispatch: {e:?}"))?;
++                }
++                encoder.end_encoding();
++                let held_cb = Arc::clone(&held);
++                command_buffer
++                    .add_completed_handler(move |_| {
++                        held_cb.lock().unwrap_or_else(|e| e.into_inner()).clear();
++                    })
++                    .map_err(|e| format!("ycbcr completion handler: {e:?}"))?;
++                command_buffer
++                    .commit()
++                    .map_err(|e| format!("ycbcr commit: {e:?}"))?;
++                Ok(())
++            })();
++            if let Err(err) = encode_res {
++                drop(command_buffer);
++                drop(held);
++                return Err(err);
++            }
++            drop(held);
++
++            let dirty_count = dirty.len() as u64;
++            for (idx, next_policy) in dirty {
++                let g = &mut guards[idx];
++                g.policy = next_policy;
++                g.last_write_queue_id = recorded_queue_id;
++                g.last_write_cb = Some(command_buffer.clone());
++            }
++            drop(guards);
++            break (command_buffer, use_caller_queue, dirty_count);
++        };
++
++        converter.converted.fetch_add(dirty_count, Ordering::Relaxed);
++        if use_caller_queue {
++            converter.track_in_flight(queue_id, committed_cb);
++        } else {
++            // Wait until the fallback conversion finishes before returning to `cb.commit()`.
++            let _ = committed_cb.wait_until_completed();
++        }
++        Ok(())
++    }
++}
++
++/// Source surface metadata retained by converted YCbCr textures so views in sibling YCbCr formats can reconvert.
++#[derive(Clone)]
++pub struct YCbCrSource {
++    converter: Arc<YCbCrConverter>,
++    buffer: Buffer,
++    layout: YCbCrSurfaceLayout,
++    seed: Option<SurfaceSeed>,
++}
++
++impl YCbCrSource {
++    pub fn new(
++        converter: Arc<YCbCrConverter>,
++        buffer: Buffer,
++        layout: YCbCrSurfaceLayout,
++        seed: Option<SurfaceSeed>,
++    ) -> Arc<Self> {
++        Arc::new(Self {
++            converter,
++            buffer,
++            layout,
++            seed,
++        })
++    }
+ 
+     pub fn convert(self: &Arc<Self>, descriptor: &TextureDescriptor) -> Result<Texture, String> {
+         let params = build_params(descriptor, &self.layout, self.buffer.length())?;
+         let device = self.buffer.device();
+         let key = BackingCacheKey::of(&self.buffer, &self.layout, descriptor);
+         let backing = if let Some(refresh) = self.converter.lookup_backing(key, &self.buffer) {
+-            refresh.refresh_for_use(0)?;
++            // Defer conversion until command-buffer commit (after host D-cache clean) or CPU readback.
+             Texture::from_ycbcr_backing(
+                 device,
+                 descriptor,
+@@ -435,22 +809,24 @@
+                 refresh,
+             )
+         } else {
+-            self.converter.drain_in_flight();
+-            let state = self.converter.state(device)?;
++            // Warm the compute pipeline once so invalid device/AIR errors still surface at creation,
++            // while deferring actual GPU dispatch until commit (strictly after host D-cache clean).
++            let _ = self.converter.state(device)?;
+             let (raw, ownership, backing_size) = Texture::allocate_ycbcr_target(device, descriptor)?;
+-            let initial_seed = self.seed.map(SurfaceSeed::read);
+-            self.dispatch_into(&state, &raw, &ownership, params)?;
+-
+             let refresh = Arc::new(YCbCrRefresh {
+                 source: Arc::clone(self),
+                 backing_raw: raw.clone(),
+                 backing_ownership: ownership.clone(),
+                 backing_size,
+                 params,
+-                state: Mutex::new(RefreshState {
+-                    last_seed: initial_seed,
+-                    last_use_tag: 0,
+-                    fresh_from_create: true,
++                state: Mutex::new(RefreshSync {
++                    policy: RefreshState {
++                        has_converted: false,
++                        converted_seed: None,
++                        last_commit_cb_id: 0,
++                    },
++                    last_write_queue_id: 0,
++                    last_write_cb: None,
+                 }),
+             });
+             self.converter.insert_backing(key, &refresh);
+@@ -769,53 +1145,194 @@
+     }
+ 
+     #[test]
+-    fn refresh_policy_handles_create_dedup_seed_bump_and_reuse() {
++    fn refresh_policy_defers_create_and_tracks_seed_and_unseeded_commits() {
++        // Freshly created backing has not converted yet: first commit MUST convert even at seed 10
++        // (after frontend host cache clean has flushed dirty CPU lines into DRAM).
+         let s0 = RefreshState {
+-            last_seed: Some(10),
+-            last_use_tag: 0,
+-            fresh_from_create: true,
++            has_converted: false,
++            converted_seed: None,
++            last_commit_cb_id: 0,
+         };
+-        // Unchanged IOSurface seed across CB1 -> CB2 -> CB3 triggers zero redundant conversions.
+-        let (go, s1) = decide_refresh(&s0, Some(10), 1);
+-        assert!(!go);
+-        assert!(!s1.fresh_from_create);
+-        assert_eq!(s1.last_use_tag, 1);
+-        let (go, s2) = decide_refresh(&s1, Some(10), 2);
++        let (go, s1) = decide_commit_refresh(&s0, Some(10), 1);
++        assert!(go);
++        assert!(s1.has_converted);
++        assert_eq!(s1.converted_seed, Some(10));
++        assert_eq!(s1.last_commit_cb_id, 1);
++
++        // Unchanged IOSurface seed across CB2 -> CB3 triggers zero redundant conversions.
++        let (go, s2) = decide_commit_refresh(&s1, Some(10), 2);
+         assert!(!go);
+-        assert_eq!(s2.last_use_tag, 2);
+-        let (go, s3) = decide_refresh(&s2, Some(10), 3);
++        assert_eq!(s2.converted_seed, Some(10));
++        let (go, s3) = decide_commit_refresh(&s2, Some(10), 3);
+         assert!(!go);
+-        assert_eq!(s3.last_use_tag, 3);
+-        // Seed bump triggers immediate reconversion even within the same CB.
+-        let (go, s4) = decide_refresh(&s3, Some(11), 3);
++        assert_eq!(s3.converted_seed, Some(10));
++
++        // Seed bump triggers reconversion at the next commit.
++        let (go, s4) = decide_commit_refresh(&s3, Some(11), 3);
+         assert!(go);
+-        assert_eq!(s4.last_seed, Some(11));
++        assert_eq!(s4.converted_seed, Some(11));
++
+         // Subsequent CB with same new seed stays clean.
+-        let (go, s5) = decide_refresh(&s4, Some(11), 4);
++        let (go, s5) = decide_commit_refresh(&s4, Some(11), 4);
+         assert!(!go);
+-        assert_eq!(s5.last_seed, Some(11));
+-        // CPU get_bytes skips unchanged seed and refreshes immediately on seed bump.
+-        let (go, g1) = decide_refresh(&s0, Some(10), 0);
+-        assert!(!go);
+-        let (go, _) = decide_refresh(&g1, Some(10), 0);
++        assert_eq!(s5.converted_seed, Some(11));
++
++        // CPU getBytes on a freshly created backing converts immediately, skips unchanged seed,
++        // and reconverts when the seed bumps.
++        let (go, g1) = decide_commit_refresh(&s0, Some(10), 0);
++        assert!(go);
++        let (go, _) = decide_commit_refresh(&g1, Some(10), 0);
+         assert!(!go);
+-        let (go, _) = decide_refresh(&s0, Some(12), 0);
++        let (go, g2) = decide_commit_refresh(&g1, Some(12), 0);
+         assert!(go);
++        assert_eq!(g2.converted_seed, Some(12));
+ 
+-        // Unseeded fallback keeps per-CB refresh and same-CB deduplication.
++        // Unseeded fallback converts on first commit, deduplicates same CB, refreshes on next CB
++        // and on every CPU getBytes readback.
+         let u0 = RefreshState {
+-            last_seed: None,
+-            last_use_tag: 0,
+-            fresh_from_create: true,
++            has_converted: false,
++            converted_seed: None,
++            last_commit_cb_id: 0,
+         };
+-        let (go, u1) = decide_refresh(&u0, None, 1);
+-        assert!(!go);
+-        let (go, u2) = decide_refresh(&u1, None, 1);
++        let (go, u1) = decide_commit_refresh(&u0, None, 1);
++        assert!(go);
++        let (go, u2) = decide_commit_refresh(&u1, None, 1);
+         assert!(!go);
+-        let (go, u3) = decide_refresh(&u2, None, 2);
++        let (go, u3) = decide_commit_refresh(&u2, None, 2);
+         assert!(go);
+-        let (go, _) = decide_refresh(&u3, None, 2);
++        let (go, _) = decide_commit_refresh(&u3, None, 2);
+         assert!(!go);
++        let (go, _) = decide_commit_refresh(&u3, None, 0);
++        assert!(go);
++    }
++
++    #[test]
++    fn cross_queue_wait_predicate_respects_same_queue_fifo_and_cpu_readback() {
++        assert!(!should_wait_cross_queue(1, 1, false));
++        assert!(!should_wait_cross_queue(1, 1, true));
++        assert!(should_wait_cross_queue(1, 2, true));
++        assert!(!should_wait_cross_queue(1, 2, false));
++        assert!(should_wait_cross_queue(1, 0, true));
++        assert!(should_wait_cross_queue(0, 1, true));
++        assert!(!should_wait_cross_queue(0, 0, false));
++    }
++
++    #[test]
++    fn queue_slot_tracker_guards_single_slot_waiters_and_errors() {
++        let single = QueueSlotTracker::new(1);
++        let (_, cb_lease) = single.acquire_with(|| Ok::<(), ()>(())).unwrap();
++        assert_eq!(single.snapshot(), (1, 0));
++        assert!(single.try_with(|| Ok::<(), ()>(())).is_none());
++        drop(cb_lease);
++        assert_eq!(single.snapshot(), (0, 0));
++        let (_, reserved) = single
++            .try_with(|| Ok::<(), ()>(()))
++            .expect("free slot after release")
++            .unwrap();
++        assert_eq!(single.snapshot(), (1, 0));
++        assert!(single.try_with(|| Ok::<(), ()>(())).is_none());
++        drop(reserved);
++        assert_eq!(single.snapshot(), (0, 0));
++
++        // Verify `live + waiters >= max` blocks `try_with` while a consumer waiter is parked
++        // outside the mutex, and error rollback decrements `waiters` without leaking `live`.
++        let pair = QueueSlotTracker::new(2);
++        let (_, l1) = pair.acquire_with(|| Ok::<(), ()>(())).unwrap();
++        let (_, l2) = pair.acquire_with(|| Ok::<(), ()>(())).unwrap();
++        assert_eq!(pair.snapshot(), (2, 0));
++
++        let entered = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
++        let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
++        let pair_bg = pair.clone();
++        let entered_bg = Arc::clone(&entered);
++        let release_bg = Arc::clone(&release);
++        let handle = std::thread::spawn(move || {
++            pair_bg.acquire_with(|| {
++                {
++                    let mut e = entered_bg.0.lock().unwrap();
++                    *e = true;
++                    entered_bg.1.notify_one();
++                }
++                let mut r = release_bg.0.lock().unwrap();
++                while !*r {
++                    r = release_bg.1.wait(r).unwrap();
++                }
++                Ok::<u32, &'static str>(7)
++            })
++        });
++
++        {
++            let mut e = entered.0.lock().unwrap();
++            while !*e {
++                e = entered.1.wait(e).unwrap();
++            }
++        }
++        // Waiter is parked outside lock: live=2, waiters=1.
++        assert_eq!(pair.snapshot(), (2, 1));
++        // Even after one live CB retires (live=1, waiters=1 -> live+waiters == max == 2),
++        // `try_with` MUST return None so it cannot steal the waiter's slot!
++        drop(l1);
++        assert_eq!(pair.snapshot(), (1, 1));
++        assert!(pair.try_with(|| Ok::<(), ()>(())).is_none());
++
++        // Wake the waiter; it transitions atomically from (1, 1) -> (2, 0).
++        {
++            let mut r = release.0.lock().unwrap();
++            *r = true;
++            release.1.notify_one();
++        }
++        let (val, l3) = handle.join().unwrap().unwrap();
++        assert_eq!(val, 7);
++        assert_eq!(pair.snapshot(), (2, 0));
++
++        // Failing waiter cleans up `waiters` cleanly without bumping `live`.
++        let err: Result<((), QueueSlotLease), &str> = pair.acquire_with(|| Err("quiesced"));
++        assert!(err.is_err());
++        assert_eq!(pair.snapshot(), (2, 0));
++        drop((l2, l3));
++        assert_eq!(pair.snapshot(), (0, 0));
++    }
++
++    #[test]
++    fn camera_420v_and_420f_layouts_build_valid_params() {
++        // Front camera 1632x1224 420v (video range, non-zero plane offsets)
++        let mut desc_v = TextureDescriptor::texture_2d(PixelFormat::YCBCR84202P, 1632, 1224, false);
++        desc_v.usage = metal2vulkan::metal::TextureUsage::SHADER_READ;
++        let layout_v = YCbCrSurfaceLayout {
++            luma_offset: 512,
++            luma_bytes_per_row: 1664,
++            chroma_offset: 2_050_560,
++            chroma_bytes_per_row: 1664,
++            ostype: 0x34323076, // '420v'
++            plane: 0,
++            surface_width: 1632,
++            surface_height: 1224,
++            matrix: YCbCrMatrix::Bt709,
++        };
++        let params_v = build_params(&desc_v, &layout_v, 3_072_000).unwrap();
++        assert_eq!(params_v.chroma_w, 816);
++        assert_eq!(params_v.chroma_h, 612);
++        assert_eq!((params_v.flags >> 4) & 1, 0); // Video range
++
++        // Rear camera / scanner 1920x1080 420f (full range)
++        let mut desc_f = TextureDescriptor::texture_2d(PixelFormat::YCBCR84202P, 1920, 1080, false);
++        desc_f.usage = metal2vulkan::metal::TextureUsage::SHADER_READ;
++        let layout_f = YCbCrSurfaceLayout {
++            luma_offset: 0,
++            luma_bytes_per_row: 1920,
++            chroma_offset: 1920 * 1080,
++            chroma_bytes_per_row: 1920,
++            ostype: 0x34323066, // '420f'
++            plane: 0,
++            surface_width: 1920,
++            surface_height: 1080,
++            matrix: YCbCrMatrix::Bt709,
++        };
++        let params_f = build_params(&desc_f, &layout_f, 1920 * 1080 * 3 / 2).unwrap();
++        assert_eq!(params_f.chroma_w, 960);
++        assert_eq!(params_f.chroma_h, 540);
++        assert_eq!((params_f.flags >> 4) & 1, 1); // Full range
++        assert_eq!((params_f.kb_r, params_f.kr_r), (-1, 12900));
+     }
+ 
+     #[test]

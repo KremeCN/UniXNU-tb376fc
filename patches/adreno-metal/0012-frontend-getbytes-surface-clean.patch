@@ -1,0 +1,22 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -1917,6 +1917,7 @@
+  }
+  return true;
+ }
++static uint64_t flushSurfacesTb(NSMutableSet *surfaces,NSMutableSet *wrappedBuffers,bool afterGpu);
+ @implementation NBTexture {
+  uint8_t _purgeCounted;   // as NBBuffer's
+  std::atomic<NmbTexture *> _unrotatedTwinHandle;
+@@ -2089,6 +2090,11 @@
+  [self replaceRegion:r mipmapLevel:level slice:0 withBytes:bytes bytesPerRow:row bytesPerImage:row*r.size.height];
+ }
+ - (void)getBytes:(void *)bytes bytesPerRow:(NSUInteger)row bytesPerImage:(NSUInteger)image fromRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice {
++ if(_surface) {
++  @autoreleasepool {
++   flushSurfacesTb([NSMutableSet setWithObject:self],nil,false);
++  }
++ }
+  const uint64_t region[6]={r.origin.x,r.origin.y,r.origin.z,r.size.width,r.size.height,r.size.depth};
+  const uint64_t length=(r.size.depth>1?image*(r.size.depth-1):0)+row*r.size.height;
+  if(!nmb_texture_get_bytes(_handle,bytes,row,image,length,region,level,slice))NBLOG(@"native-metal: getBytes refused: %@",lastError());
