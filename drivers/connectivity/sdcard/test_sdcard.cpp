@@ -716,6 +716,15 @@ void testFirewallsAndModes() {
 
     CHK(tb376fc_sd_hotplug_poll_ms(0) == 250U, "hotplug poll 250ms awake");
     CHK(tb376fc_sd_hotplug_poll_ms(1) == 2000U, "hotplug poll 2000ms screen-off");
+    CHK(tb376fc_sd_hotplug_worker_wait_ms(0U, 0U, 0U) == 250U, "worker wait 250ms awake");
+    CHK(tb376fc_sd_hotplug_worker_wait_ms(0U, 0U, 1U) == 2000U, "worker wait 2000ms screen-off pre-suspend");
+    CHK(tb376fc_sd_hotplug_worker_wait_ms(1U, 0U, 0U) == 2000U, "worker wait 2000ms demand-resumed during sleep");
+    CHK(tb376fc_sd_hotplug_worker_wait_ms(1U, 0U, 1U) == 2000U, "worker wait 2000ms demand-resumed screen-off");
+    CHK(tb376fc_sd_hotplug_worker_wait_ms(1U, 1U, 0U) == TB376FC_SD_HOTPLUG_WAIT_INDEFINITE,
+        "worker parks indefinitely (0 Hz) once S2Idle-suspended");
+    CHK(tb376fc_sd_hotplug_worker_wait_ms(1U, 1U, 1U) == TB376FC_SD_HOTPLUG_WAIT_INDEFINITE,
+        "worker parks indefinitely (0 Hz) once S2Idle-suspended + screen-off");
+    CHK(tb376fc_sd_hotplug_worker_wait_ms(0U, 1U, 0U) == 250U, "worker resumes 250ms immediately on wake");
 
     CHK(tb376fc_sd_is_forbidden_pa(0x0f000000ULL, 4), "forbid TLMM gap start");
     CHK(tb376fc_sd_is_forbidden_pa(0x0f0ffffcULL, 4), "forbid TLMM gap end");

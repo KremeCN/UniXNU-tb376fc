@@ -1277,6 +1277,18 @@ uint32_t tb376fc_sd_hotplug_poll_ms(uint32_t screen_is_off) {
     return (screen_is_off != 0U) ? TB376FC_SD_HOTPLUG_POLL_SLEEP_MS : TB376FC_SD_HOTPLUG_POLL_AWAKE_MS;
 }
 
+uint32_t tb376fc_sd_hotplug_worker_wait_ms(
+    uint32_t sleeping_flag,
+    uint32_t bdev_suspended,
+    uint32_t screen_is_off) {
+    /* When S2Idle sleep is active and the SD controller is already suspended,
+     * park indefinitely (0 Hz) until wake or demand-resume signals the worker. */
+    if (sleeping_flag != 0U && bdev_suspended != 0U) {
+        return TB376FC_SD_HOTPLUG_WAIT_INDEFINITE;
+    }
+    return tb376fc_sd_hotplug_poll_ms((sleeping_flag != 0U || screen_is_off != 0U) ? 1U : 0U);
+}
+
 bool tb376fc_sd_is_forbidden_pa(uint64_t phys, uint64_t bytes) {
     if (bytes == 0ULL || phys < TB376FC_SD_PA_MIN || phys >= TB376FC_SD_PA_36BIT_LIMIT) {
         return true;

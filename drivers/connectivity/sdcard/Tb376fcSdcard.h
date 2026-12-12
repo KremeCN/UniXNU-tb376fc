@@ -462,6 +462,7 @@ typedef enum Tb376fcSdInitStage {
 
 #define TB376FC_SD_HOTPLUG_POLL_AWAKE_MS     UINT32_C(250)
 #define TB376FC_SD_HOTPLUG_POLL_SLEEP_MS     UINT32_C(2000)
+#define TB376FC_SD_HOTPLUG_WAIT_INDEFINITE   UINT32_C(0xFFFFFFFF)
 #define TB376FC_SD_HOTPLUG_DEBOUNCE_TICKS    UINT32_C(2)
 
 /* Post-boot 1-shot media re-announce settle thresholds (nanoseconds) */
@@ -730,6 +731,10 @@ uint32_t          tb376fc_sd_crc32(const uint8_t *data, size_t len);
 Tb376fcSdBootMode tb376fc_sd_parse_boot_mode(uint32_t raw_arg);
 bool              tb376fc_sd_resolve_effective_ro(Tb376fcSdBootMode mode, uint32_t ro_override_arg);
 uint32_t          tb376fc_sd_hotplug_poll_ms(uint32_t screen_is_off);
+uint32_t          tb376fc_sd_hotplug_worker_wait_ms(
+    uint32_t sleeping_flag,
+    uint32_t bdev_suspended,
+    uint32_t screen_is_off);
 
 bool     tb376fc_sd_is_forbidden_pa(uint64_t phys, uint64_t bytes);
 bool     tb376fc_sd_is_allowed_ro_pa(uint64_t phys, uint64_t bytes);

@@ -92,6 +92,7 @@ struct SdMmioWin {
 
 struct SdXnuRt {
     IOLock                   *hwLock;
+    IOLock                   *wakeLock;
     SdMmioWin                 wins[kSdMaxMmioWins];
     uint32_t                  winCount;
     Tb376fcSdHwOps            ops;
@@ -128,6 +129,8 @@ struct SdXnuRt {
     uint32_t                  diagDemandResumes;
     volatile uint32_t         sleepingFlag;
     volatile uint32_t         stopWorker;
+    volatile uint32_t         wakePending;
+    uint32_t                  wakeToken;
     uint8_t                   bounceBuf[kSdBounceBytes];
 };
 
@@ -257,6 +260,46 @@ static void xnuUdelay(void *, uint32_t us) {
 
 static void xnuMsleep(void *, uint32_t ms) {
     if (ms > 0U) IOSleep(ms);
+}
+
+static void sdWakeWorker(SdXnuRt *rt) {
+    if (!rt) return;
+    __atomic_store_n(&rt->wakePending, 1U, __ATOMIC_RELEASE);
+    IOLock *wk = rt->wakeLock;
+    if (wk) {
+        IOLockLock(wk);
+        IOLockWakeup(wk, &rt->wakeToken, false);
+        IOLockUnlock(wk);
+    }
+}
+
+static void sdSleepWorkerInterruptible(SdXnuRt *rt, uint32_t waitMs) {
+    if (!rt || waitMs == 0U) return;
+    IOLock *wk = rt->wakeLock;
+    if (!wk) {
+        IOSleep((waitMs == TB376FC_SD_HOTPLUG_WAIT_INDEFINITE) ? TB376FC_SD_HOTPLUG_POLL_SLEEP_MS : waitMs);
+        return;
+    }
+    const bool indefinite = (waitMs == TB376FC_SD_HOTPLUG_WAIT_INDEFINITE);
+    uint64_t deadline = 0ULL;
+    if (!indefinite) {
+        clock_interval_to_deadline(waitMs, kMillisecondScale, &deadline);
+    }
+    IOLockLock(wk);
+    const uint32_t curSleeping = __atomic_load_n(&rt->sleepingFlag, __ATOMIC_ACQUIRE);
+    const uint32_t curSusp = __atomic_load_n(&rt->bdev.suspended, __ATOMIC_ACQUIRE);
+    const bool stillParked = !indefinite || (curSleeping != 0U && curSusp != 0U);
+    if (__atomic_load_n(&rt->stopWorker, __ATOMIC_ACQUIRE) == 0U &&
+        __atomic_exchange_n(&rt->wakePending, 0U, __ATOMIC_ACQ_REL) == 0U &&
+        stillParked) {
+        if (indefinite) {
+            (void)IOLockSleep(wk, &rt->wakeToken, THREAD_UNINT);
+        } else {
+            (void)IOLockSleepDeadline(wk, &rt->wakeToken, deadline, THREAD_UNINT);
+        }
+        __atomic_store_n(&rt->wakePending, 0U, __ATOMIC_RELEASE);
+    }
+    IOLockUnlock(wk);
 }
 
 static uint64_t xnuNowNs(void *) {
@@ -802,7 +845,9 @@ IOReturn Tb376fcSdcardBlockDevice::doAsyncReadWrite(
         return kIOReturnNoMedia;
     }
     uint32_t demandResumeLogN = 0U;
+    bool didDemandResume = false;
     if (rt->bdev.suspended != 0U) {
+        didDemandResume = true;
         /* Transparent demand-resume so background LiveFiles/FAT32 reads during S2Idle never EIO. */
         Tb376fcSdWakeAction wakeAct = TB376FC_SD_WAKE_NOOP;
         const int wakeRc = tb376fc_sd_resume_dev(&rt->bdev, rt->configReadOnly, &wakeAct, &rt->lastAct);
@@ -833,6 +878,7 @@ IOReturn Tb376fcSdcardBlockDevice::doAsyncReadWrite(
                 logInitFailureLocked("demand-wake", wakeRc, &rt->lastAct);
             }
             IOLockUnlock(rt->hwLock);
+            sdWakeWorker(rt);
             messageClients(kIOMessageMediaStateHasChanged,
                            reinterpret_cast<void *>(static_cast<uintptr_t>(kIOMediaStateOffline)));
             if (swapped) {
@@ -861,11 +907,13 @@ IOReturn Tb376fcSdcardBlockDevice::doAsyncReadWrite(
                 logInitFailureLocked("demand-wake", wakeRc, &rt->lastAct);
             }
             IOLockUnlock(rt->hwLock);
+            sdWakeWorker(rt);
             release();
             return kIOReturnNotReady;
         }
         if (isWrite && isEffectiveReadOnlyLocked(rt)) {
             IOLockUnlock(rt->hwLock);
+            sdWakeWorker(rt);
             release();
             return kIOReturnNotWritable;
         }
@@ -873,6 +921,7 @@ IOReturn Tb376fcSdcardBlockDevice::doAsyncReadWrite(
     const uint64_t totalSec = rt->bdev.card.csd.sector_count;
     if (totalSec == 0ULL || block >= totalSec || count > (totalSec - block)) {
         IOLockUnlock(rt->hwLock);
+        if (didDemandResume) sdWakeWorker(rt);
         release();
         return kIOReturnBadArgument;
     }
@@ -984,6 +1033,9 @@ IOReturn Tb376fcSdcardBlockDevice::doAsyncReadWrite(
         rt->activeIoCount -= 1U;
     }
     IOLockUnlock(rt->hwLock);
+    if (didDemandResume) {
+        sdWakeWorker(rt);
+    }
     if (demandResumeLogN != 0U) {
         IOLog("[tb376fc-sdcard] S2Idle demand-resume rc=0 n=%u\n", demandResumeLogN);
     }
@@ -1100,11 +1152,14 @@ static void sdHotplugWorkerThread(void *arg, wait_result_t) {
     IOSleep(2000U);
     logChildStack(dev);
 
-    /* Lightweight debounced GPIO 39 hotplug loop (250ms awake, 2000ms screen-off/parked) */
+    /* Lightweight debounced GPIO 39 hotplug loop (250ms awake, 2000ms screen-off/re-sleep,
+     * 0 Hz indefinite park once S2Idle-suspended with instant IOLockWakeup on wake/demand-I/O) */
     while (__atomic_load_n(&rt->stopWorker, __ATOMIC_ACQUIRE) == 0U) {
         const uint32_t sleeping = __atomic_load_n(&rt->sleepingFlag, __ATOMIC_ACQUIRE);
+        const uint32_t suspended = __atomic_load_n(&rt->bdev.suspended, __ATOMIC_ACQUIRE);
         const uint32_t screenOff = (sleeping != 0U || tb376fc_a1_screen_is_off() != 0U) ? 1U : 0U;
-        IOSleep(tb376fc_sd_hotplug_poll_ms(screenOff));
+        const uint32_t waitMs = tb376fc_sd_hotplug_worker_wait_ms(sleeping, suspended, screenOff);
+        sdSleepWorkerInterruptible(rt, waitMs);
 
         if (__atomic_load_n(&rt->stopWorker, __ATOMIC_ACQUIRE) != 0U) break;
         if (__atomic_load_n(&rt->sleepingFlag, __ATOMIC_ACQUIRE) != 0U) {
@@ -1386,6 +1441,7 @@ extern "C" int tb376fc_sdcard_notify_sleep(bool sleeping) {
         const int rc = tb376fc_sd_suspend_dev(&rt->bdev);
         const uint32_t wasInit = rt->bdev.initialized;
         IOLockUnlock(rt->hwLock);
+        sdWakeWorker(rt);
         __atomic_fetch_add(&tb376fc_sd_sleep_cycles, 1U, __ATOMIC_RELAXED);
         IOLog("[tb376fc-sdcard] S2Idle sleep rc=%d mounted=%u\n", rc, wasInit);
         return rc;
@@ -1431,6 +1487,7 @@ extern "C" int tb376fc_sdcard_notify_sleep(bool sleeping) {
     }
     __atomic_store_n(&rt->sleepingFlag, 0U, __ATOMIC_RELEASE);
     IOLockUnlock(rt->hwLock);
+    sdWakeWorker(rt);
 
     if (dev) {
         if (action == TB376FC_SD_WAKE_EJECTED) {
@@ -1558,7 +1615,10 @@ extern "C" int tb376fc_sdcard_start(void) {
 
     /* Modes 2 (RO Files) and 3 (RW Files, honoring -ro=1): persistent IOBlockStorageDevice + hotplug */
     rt->hwLock = IOLockAlloc();
-    if (!rt->hwLock) {
+    rt->wakeLock = IOLockAlloc();
+    if (!rt->hwLock || !rt->wakeLock) {
+        if (rt->wakeLock) IOLockFree(rt->wakeLock);
+        if (rt->hwLock) IOLockFree(rt->hwLock);
         unmapWins(rt);
         IOFreeData(rt, sizeof(SdXnuRt));
         tb376fc_sd_status = TB376FC_SD_ERR_NOMEM;
@@ -1567,6 +1627,7 @@ extern "C" int tb376fc_sdcard_start(void) {
 
     thread_t th = THREAD_NULL;
     if (kernel_thread_start(sdHotplugWorkerThread, rt, &th) != KERN_SUCCESS || th == THREAD_NULL) {
+        IOLockFree(rt->wakeLock);
         IOLockFree(rt->hwLock);
         unmapWins(rt);
         IOFreeData(rt, sizeof(SdXnuRt));
