@@ -2487,6 +2487,100 @@ static void test_bt_s2_01_bt_s2idle_1khz_storm_quiesce(void) {
     assert(tb376fc_bt_sleep_ctrl_hold_step(1u, 0u, 0u, 0ull, 1ull, 1u, &guard_p) == 0u && guard_p == 0u); /* TX busy/queued */
 }
 
+/* P0-BT-2 regression: SCO handle length shrink & sco_reseg_len >= target_len underflow/loop guard */
+static void test_sco_reseg_shrink_underflow_and_equal_guard(void) {
+    static Tb376fcBtHciBridge br;
+    const uint8_t bd[6] = { 0xC0u, 0x6Fu, 0x37u, 0x00u, 0x00u, 0x02u };
+    uint8_t uout[1024], hout[1024];
+    size_t ulen = 0u, hlen = 0u;
+
+    /* 1) Raw reseg path (bflags=0x1000): shrink air_len from 60 -> 24 via second 0x2C on same handle */
+    tb376fc_bt_diag_flags = 0x1000u;
+    tb376fc_bt_hci_bridge_init(&br, bd, TB376FC_BT_VSC_MODE_SMART, on_log, NULL);
+    uint8_t evt2c[20];
+    memset(evt2c, 0, sizeof(evt2c));
+    evt2c[0] = 0x04u; evt2c[1] = 0x2Cu; evt2c[2] = 17u; evt2c[3] = 0x00u;
+    wr_le16(evt2c + 4u, 0x0010u);
+    evt2c[12] = 0x02u; evt2c[13] = 12u;
+    wr_le16(evt2c + 15u, 60u); wr_le16(evt2c + 17u, 60u);
+    assert(tb376fc_bt_hci_bridge_feed_uart_rx(&br, evt2c, sizeof(evt2c)) == sizeof(evt2c));
+    drain_all_host(&br, hout, sizeof(hout), &hlen);
+
+    /* Feed 100 B SCO packet (1x60 emitted, 40 B buffered in sco_reseg_buf) */
+    uint8_t sco100[104];
+    sco100[0] = 0x03u; wr_le16(sco100 + 1u, 0x0010u); sco100[3] = 100u;
+    memset(sco100 + 4u, 0x5Au, 100u);
+    assert(tb376fc_bt_hci_bridge_feed_host_tx(&br, sco100, sizeof(sco100)) == 0u);
+    drain_all_uart(&br, uout, sizeof(uout), &ulen);
+    assert(br.sco_reseg_hdl == 0x0010u && br.sco_reseg_len == 40u);
+
+    /* Update same handle 0x0010 to smaller air_len=24 -> MUST reset sco_reseg_len=0 */
+    wr_le16(evt2c + 15u, 24u); wr_le16(evt2c + 17u, 24u);
+    assert(tb376fc_bt_hci_bridge_feed_uart_rx(&br, evt2c, sizeof(evt2c)) == sizeof(evt2c));
+    drain_all_host(&br, hout, sizeof(hout), &hlen);
+    assert(br.sco_reseg_len == 0u);
+
+    /* Defensive loop guard: force sco_reseg_len > air_len (40 > 24) and == air_len (24 == 24) */
+    br.sco_reseg_hdl = 0x0010u;
+    br.sco_reseg_len = 40u;
+    uint8_t sco48[52];
+    sco48[0] = 0x03u; wr_le16(sco48 + 1u, 0x0010u); sco48[3] = 48u;
+    memset(sco48 + 4u, 0xA5u, 48u);
+    assert(tb376fc_bt_hci_bridge_feed_host_tx(&br, sco48, sizeof(sco48)) == 0u);
+    drain_all_uart(&br, uout, sizeof(uout), &ulen);
+    assert(ulen == 2u * (4u + 24u) && br.sco_reseg_len == 0u);
+
+    br.sco_reseg_hdl = 0x0010u;
+    br.sco_reseg_len = 24u; /* Exact equality: previously infinite-looped with space==0 */
+    assert(tb376fc_bt_hci_bridge_feed_host_tx(&br, sco48, sizeof(sco48)) == 0u);
+    drain_all_uart(&br, uout, sizeof(uout), &ulen);
+    assert(ulen == 2u * (4u + 24u) && br.sco_reseg_len == 0u);
+
+    /* 2) CVSD PCM reseg path: force sco_reseg_len > frame_len and == frame_len */
+    tb376fc_bt_diag_flags = 0u;
+    tb376fc_bt_hci_bridge_init(&br, bd, TB376FC_BT_VSC_MODE_SMART, on_log, NULL);
+    br.sco_active_count = 1u;
+    br.sco_active_hdls[0] = 0x0011u;
+    br.sco_tx_air_len[0] = 30u;
+    br.sco_rx_air_len[0] = 30u;
+    br.sco_tx_host_len[0] = 60u;
+    br.sco_rx_host_len[0] = 60u;
+    br.sco_cvsd_pcm[0] = 1u;
+    br.sco_reseg_hdl = 0x0011u;
+    br.sco_reseg_len = 96u; /* > frame_len=60 */
+    uint8_t cvsd120[124];
+    cvsd120[0] = 0x03u; wr_le16(cvsd120 + 1u, 0x0011u); cvsd120[3] = 120u;
+    memset(cvsd120 + 4u, 0x11u, 120u);
+    assert(tb376fc_bt_hci_bridge_feed_host_tx(&br, cvsd120, sizeof(cvsd120)) == 0u);
+    drain_all_uart(&br, uout, sizeof(uout), &ulen);
+    assert(ulen == 2u * (4u + 60u) && br.sco_reseg_len == 0u);
+
+    br.sco_reseg_hdl = 0x0011u;
+    br.sco_reseg_len = 60u; /* == frame_len */
+    assert(tb376fc_bt_hci_bridge_feed_host_tx(&br, cvsd120, sizeof(cvsd120)) == 0u);
+    drain_all_uart(&br, uout, sizeof(uout), &ulen);
+    assert(ulen == 2u * (4u + 60u) && br.sco_reseg_len == 0u);
+
+    /* 3) mSBC EV3 (<60 B) reseg path: force sco_reseg_len >= air_len=30 */
+    tb376fc_bt_hci_bridge_init(&br, bd, TB376FC_BT_VSC_MODE_SMART, on_log, NULL);
+    br.sco_active_count = 1u;
+    br.sco_active_hdls[0] = 0x0012u;
+    br.sco_tx_air_len[0] = 30u;
+    br.sco_rx_air_len[0] = 30u;
+    br.sco_tx_host_len[0] = 30u;
+    br.sco_rx_host_len[0] = 30u;
+    br.sco_sw_msbc[0] = 1u;
+    br.sco_reseg_hdl = 0x0012u;
+    br.sco_reseg_len = 48u; /* > air_len=30 */
+    uint8_t pcm240[244];
+    pcm240[0] = 0x03u; wr_le16(pcm240 + 1u, 0x0012u); pcm240[3] = 240u;
+    memset(pcm240 + 4u, 0x00u, 240u);
+    assert(tb376fc_bt_hci_bridge_feed_host_tx(&br, pcm240, sizeof(pcm240)) == 0u);
+    drain_all_uart(&br, uout, sizeof(uout), &ulen);
+    assert(ulen == 2u * (4u + 30u) && br.sco_reseg_len == 0u);
+    tb376fc_bt_diag_flags = 0u;
+}
+
 int main(void) {
     test_a2dp_split_acl_and_vscs();
     test_sco_enhanced_translation_tables();
@@ -2502,6 +2596,7 @@ int main(void) {
     test_bt_bt_wifi_coex_throttle_and_scan_reconf();
     test_bt_batch4_boot_wait_policy();
     test_bt_s2_01_bt_s2idle_1khz_storm_quiesce();
+    test_sco_reseg_shrink_underflow_and_equal_guard();
     puts("PASS [test_bt_audio_sco]: BT AUDIO + SCO + BLE HOGP UNIT TESTS PASSED");
     return 0;
 }

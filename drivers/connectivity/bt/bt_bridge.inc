@@ -25,6 +25,10 @@ volatile uint32_t tb376fc_bt_kctl_getopts = 0u;
 
 static uint8_t  gOrneNvmScratch[16384];
 static uint32_t gBatch3BtThreadStarted = 0u;
+static volatile uint32_t gBtStopRequested = 0u;
+static volatile uint32_t gBatch3BtThreadRunning = 0u;
+static volatile uint32_t gBatch4VerifyRunning = 0u;
+static uint32_t gBtUdpCtrlEnabled = 0u;
 static IOLock  *gBtUartLock = nullptr;
 static IOLock  *gBtEngineLock = nullptr;
 static IOLock  *gBtWakeLock = nullptr;
@@ -477,8 +481,21 @@ static void drainPendingEngineTxLocked(Tb376fcBtController *ctrl) {
     }
 }
 
+static bool btUdpCmdStartsWithCI(const char *s, const char *prefix) {
+    if (!s || !prefix) return false;
+    while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') ++s;
+    while (*prefix) {
+        char a = *s++;
+        char b = *prefix++;
+        if (a >= 'a' && a <= 'z') a = static_cast<char>(a - 'a' + 'A');
+        if (b >= 'a' && b <= 'z') b = static_cast<char>(b - 'a' + 'A');
+        if (a != b) return false;
+    }
+    return true;
+}
+
 static void ensureBtUdpControlSocket(void) {
-    if (gBtUdpSock != nullptr) return;
+    if (gBtUdpCtrlEnabled == 0u || gBtUdpSock != nullptr) return;
     socket_t so = nullptr;
     if (sock_socket(PF_INET, SOCK_DGRAM, IPPROTO_UDP, nullptr, nullptr, &so) != 0 || !so) {
         return;
@@ -487,20 +504,20 @@ static void ensureBtUdpControlSocket(void) {
     sin.sin_len    = sizeof(sin);
     sin.sin_family = AF_INET;
     sin.sin_port   = htons(static_cast<uint16_t>(TB376FC_BT_ENG_UDP_PORT));
-    sin.sin_addr.s_addr = INADDR_ANY;
+    sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     if (sock_bind(so, reinterpret_cast<const struct sockaddr *>(&sin)) != 0) {
         sock_close(so);
         return;
     }
     gBtUdpSock = so;
-    IOLog("[tb376fc-bt][ctl] listening on UDP 0.0.0.0:%u (USB NCM 10.77.0.2:%u)\n",
-          TB376FC_BT_ENG_UDP_PORT, TB376FC_BT_ENG_UDP_PORT);
+    IOLog("[tb376fc-bt][ctl] debug UDP control listening on 127.0.0.1:%u\n",
+          TB376FC_BT_ENG_UDP_PORT);
 }
 
 extern "C" volatile uint32_t tb376fc_bt_diag_flags;
 
 static void pollBtUdpControlSocket(Tb376fcBtController *ctrl) {
-    if (!gBtUdpSock) return;
+    if (gBtUdpCtrlEnabled == 0u || !gBtUdpSock) return;
     for (unsigned pkt = 0u; pkt < 4u; ++pkt) {
         char cmdBuf[256];
         zeroBytes(cmdBuf, sizeof(cmdBuf));
@@ -521,7 +538,10 @@ static void pollBtUdpControlSocket(Tb376fcBtController *ctrl) {
         static char sReplyBuf[3072];
         uint32_t selftestReq = 0u;
         int rlen = 0;
-        if (cmdBuf[0] == 'b' && cmdBuf[1] == 'f' && cmdBuf[2] == 'l' &&
+        if (btUdpCmdStartsWithCI(cmdBuf, "INJECT_KEY") ||
+            btUdpCmdStartsWithCI(cmdBuf, "INJECT_MOUSE")) {
+            rlen = snprintf(sReplyBuf, sizeof(sReplyBuf), "ERR FORBIDDEN_OVER_UDP\n");
+        } else if (cmdBuf[0] == 'b' && cmdBuf[1] == 'f' && cmdBuf[2] == 'l' &&
             cmdBuf[3] == 'a' && cmdBuf[4] == 'g' && cmdBuf[5] == 's') {
             if (cmdBuf[6] == ' ') {
                 uint32_t val = 0u;
@@ -594,20 +614,23 @@ static errno_t btCtrlSend(kern_ctl_ref kctlref, u_int32_t unit, void * /*unitinf
     }
     mbuf_freem(m);
 
-    static char sKctlReply[3072];
+    constexpr size_t kReplyCap = 3072u;
+    char *kctlReply = static_cast<char *>(IOMallocData(kReplyCap));
+    if (!kctlReply) return ENOMEM;
     uint32_t selftestReq = 0u;
     int rlen = 0;
     if (gBtEngineLock) IOLockLock(gBtEngineLock);
     rlen = tb376fc_bt_eng_handle_control_cmd(&gBtEngine, cmd, btNowMs(),
-                                             sKctlReply, sizeof(sKctlReply), &selftestReq);
+                                             kctlReply, kReplyCap, &selftestReq);
     drainPendingEngineTxLocked(&gXnuCtrl);
     if (gBtEngineLock) IOLockUnlock(gBtEngineLock);
     if (selftestReq != 0u) {
         __atomic_store_n(&gPendingSelftestMode, selftestReq, __ATOMIC_RELEASE);
     }
     if (rlen > 0 && kctlref != nullptr) {
-        (void)ctl_enqueuedata(kctlref, unit, sKctlReply, static_cast<size_t>(rlen), 0u);
+        (void)ctl_enqueuedata(kctlref, unit, kctlReply, static_cast<size_t>(rlen), 0u);
     }
+    IOFreeData(kctlReply, kReplyCap);
     return 0;
 }
 
@@ -706,16 +729,22 @@ static errno_t btBridgeSend(kern_ctl_ref kctlref, u_int32_t unit, void *unitinfo
             }
             if (gBtUserBridgeMode == 2u) {
                 // Virtual Shadow HCI Responder: absorb Broadcom 0xFCxx & replay cached scan results!
-                static uint8_t sShadowEvts[1536];
-                size_t evtLen = 0u;
-                if (gBtEngineLock) IOLockLock(gBtEngineLock);
-                evtLen = tb376fc_bt_eng_shadow_hci_handle_cmd(&gBtEngine, txBuf, totalLen,
-                                                             sShadowEvts, sizeof(sShadowEvts));
-                if (gBtEngineLock) IOLockUnlock(gBtEngineLock);
-                if (evtLen > 0u && kctlref != nullptr) {
-                    (void)ctl_enqueuedata(kctlref, unit, sShadowEvts, evtLen, 0u);
+                constexpr size_t kShadowCap = 1536u;
+                uint8_t *shadowEvts = static_cast<uint8_t *>(IOMallocData(kShadowCap));
+                if (!shadowEvts) {
+                    rc = ENOMEM;
+                } else {
+                    size_t evtLen = 0u;
+                    if (gBtEngineLock) IOLockLock(gBtEngineLock);
+                    evtLen = tb376fc_bt_eng_shadow_hci_handle_cmd(&gBtEngine, txBuf, totalLen,
+                                                                 shadowEvts, kShadowCap);
+                    if (gBtEngineLock) IOLockUnlock(gBtEngineLock);
+                    if (evtLen > 0u && kctlref != nullptr) {
+                        (void)ctl_enqueuedata(kctlref, unit, shadowEvts, evtLen, 0u);
+                    }
+                    IOFreeData(shadowEvts, kShadowCap);
+                    __atomic_fetch_add(&tb376fc_bt_kctl_tx_pkts, 1ull, __ATOMIC_RELAXED);
                 }
-                __atomic_fetch_add(&tb376fc_bt_kctl_tx_pkts, 1ull, __ATOMIC_RELAXED);
             } else if (gXnuCtrl.uartInitialized) {
                 if (gBtUartLock) IOLockLock(gBtUartLock);
                 const int trc = tb376fcBtUartTx(&gXnuCtrl, txBuf, totalLen);
@@ -739,6 +768,7 @@ static void onSkywalkTxWakeCb(void * /*ctx*/) {
     IOLockLock(gBtWakeLock);
     gBtWakePending = 1u;
     IOLockWakeup(gBtWakeLock, &gBtWakeEvent, true);
+    IOLockWakeup(gBtWakeLock, &gBtFifoWaitEvent, true);
     IOLockUnlock(gBtWakeLock);
 }
 
@@ -841,14 +871,14 @@ static void registerDualBtKernControls(void) {
     if (gBtCtrlKctlRef == nullptr) {
         struct kern_ctl_reg reg{};
         strlcpy(reg.ctl_name, TB376FC_BT_ENG_KCTL_CTRL_NAME, sizeof(reg.ctl_name));
-        reg.ctl_flags      = CTL_FLAG_REG_SOCK_STREAM; // non-privileged live BT control channel!
+        reg.ctl_flags      = CTL_FLAG_PRIVILEGED | CTL_FLAG_REG_SOCK_STREAM;
         reg.ctl_sendsize   = 16384u;
         reg.ctl_recvsize   = 32768u;
         reg.ctl_connect    = btCtrlConnect;
         reg.ctl_disconnect = btCtrlDisconnect;
         reg.ctl_send       = btCtrlSend;
         const errno_t err  = ctl_register(&reg, &gBtCtrlKctlRef);
-        IOLog("[tb376fc-bt][ctl] registered %s err=%d\n", TB376FC_BT_ENG_KCTL_CTRL_NAME, err);
+        IOLog("[tb376fc-bt][ctl] registered %s err=%d (priv=1)\n", TB376FC_BT_ENG_KCTL_CTRL_NAME, err);
     }
 }
 
@@ -856,12 +886,21 @@ static void batch3BtPumpThreadEntry(void *param, wait_result_t /*wr*/) {
     Tb376fcBtController *ctrl = static_cast<Tb376fcBtController *>(param);
     IOLog("[tb376fc-bt][p7] worker thread started; loading Orne 3.2Mbps FW persistently...\n");
 
+    if (__atomic_load_n(&gBtStopRequested, __ATOMIC_ACQUIRE) != 0u) {
+        __atomic_store_n(&gBatch3BtThreadRunning, 0u, __ATOMIC_RELEASE);
+        thread_terminate(current_thread());
+        return;
+    }
+
     if (gBtUartLock) IOLockLock(gBtUartLock);
     const bool ok = loadOrnePersistent3200k(ctrl);
     if (gBtUartLock) IOLockUnlock(gBtUartLock);
 
-    if (!ok) {
-        IOLog("[tb376fc-bt][p7] ERROR: persistent Orne 3.2Mbps FW load failed\n");
+    if (!ok || __atomic_load_n(&gBtStopRequested, __ATOMIC_ACQUIRE) != 0u) {
+        if (!ok) {
+            IOLog("[tb376fc-bt][p7] ERROR: persistent Orne 3.2Mbps FW load failed\n");
+        }
+        __atomic_store_n(&gBatch3BtThreadRunning, 0u, __ATOMIC_RELEASE);
         thread_terminate(current_thread());
         return;
     }
@@ -881,6 +920,7 @@ static void batch3BtPumpThreadEntry(void *param, wait_result_t /*wr*/) {
     uint32_t btSelftestArg   = 0u;
     uint32_t btIdleSleepArg  = 1u; // default low-power 50ms backoff once initial scan completes!
     uint32_t btHbArg         = 0u;
+    uint32_t btUdpCtrlArg    = 0u;
     char targetMacStr[24]    = {0};
     char targetNameStr[32]   = {0};
     (void)PE_parse_boot_argn("tb376fc-bt-scan", &btScanArg, sizeof(btScanArg));
@@ -892,8 +932,10 @@ static void batch3BtPumpThreadEntry(void *param, wait_result_t /*wr*/) {
     (void)PE_parse_boot_argn("tb376fc-bt-hid-selftest", &btSelftestArg, sizeof(btSelftestArg));
     (void)PE_parse_boot_argn("tb376fc-bt-idle-sleep", &btIdleSleepArg, sizeof(btIdleSleepArg));
     (void)PE_parse_boot_argn("tb376fc-bt-hb", &btHbArg, sizeof(btHbArg));
+    (void)PE_parse_boot_argn("tb376fc-bt-udp-ctrl", &btUdpCtrlArg, sizeof(btUdpCtrlArg));
     (void)PE_parse_boot_argn("tb376fc-bt-target-mac", targetMacStr, sizeof(targetMacStr));
     (void)PE_parse_boot_argn("tb376fc-bt-target-name", targetNameStr, sizeof(targetNameStr));
+    gBtUdpCtrlEnabled = (btUdpCtrlArg != 0u) ? 1u : 0u;
 
     const uint32_t btIdleSleepMs = (btIdleSleepArg == 0u) ? 1u
                                  : ((btIdleSleepArg == 1u) ? 50u
@@ -964,7 +1006,7 @@ static void batch3BtPumpThreadEntry(void *param, wait_result_t /*wr*/) {
     uint8_t  lastSyncedCon = 0xFFu;
     uint32_t hidRetryTicks = 0u;
 
-    while (ctrl->uartInitialized) {
+    while (ctrl->uartInitialized && __atomic_load_n(&gBtStopRequested, __ATOMIC_ACQUIRE) == 0u) {
         const uint64_t loopNowMs = btNowMs();
         const bool btAsleepPre = btIsDisplayAsleep();
         const bool btDataActivePre = (skLastScoCount > 0u) ||
@@ -974,7 +1016,7 @@ static void batch3BtPumpThreadEntry(void *param, wait_result_t /*wr*/) {
                                     (skStreamHoldActive && loopNowMs >= skLastStreamMs &&
                                      (loopNowMs - skLastStreamMs < udpHoldMs));
         const uint64_t udpPollPeriodMs = (btAsleepPre && !btStreamingPre) ? 2000ull : 4ull;
-        if (loopNowMs - lastUdpPollMs >= udpPollPeriodMs) {
+        if (gBtUdpCtrlEnabled != 0u && loopNowMs - lastUdpPollMs >= udpPollPeriodMs) {
             lastUdpPollMs = loopNowMs;
             ensureBtUdpControlSocket();
             pollBtUdpControlSocket(ctrl);
@@ -1000,6 +1042,7 @@ static void batch3BtPumpThreadEntry(void *param, wait_result_t /*wr*/) {
             bool skDidIo = false;
             bool txMadeProgress = false;
             for (unsigned round = 0u; round < 16u; ++round) {
+                if (__atomic_load_n(&gBtStopRequested, __ATOMIC_ACQUIRE) != 0u) break;
                 bool roundIo = false;
 
                 /* Step A: Drain UART RX completely first */
@@ -1366,5 +1409,6 @@ static void batch3BtPumpThreadEntry(void *param, wait_result_t /*wr*/) {
             IOSleep(sleepMs);
         }
     }
+    __atomic_store_n(&gBatch3BtThreadRunning, 0u, __ATOMIC_RELEASE);
     thread_terminate(current_thread());
 }

@@ -3146,6 +3146,7 @@ extern "C" int tb376fc_orne_bt_start(void) {
     tb376fc_bt_baud_rate = gXnuCtrl.currentBaud;
     tb376fc_bt_en_state = gXnuCtrl.btEnAsserted ? 1u : 0u;
     if (rc == TB376FC_BT_OK) {
+        __atomic_store_n(&gBtStopRequested, 0u, __ATOMIC_RELEASE);
         publishBtIoRegistry();
         registerDualBtKernControls();
         IOLog("[tb376fc-bt] active start OK baud=%u se_clk=%u bt_en_apid=%d kctl=%u\n",
@@ -3153,27 +3154,50 @@ extern "C" int tb376fc_orne_bt_start(void) {
               static_cast<unsigned>(tb376fc_bt_kctl_registered));
         if (__atomic_exchange_n(&gBatch3BtThreadStarted, 1u, __ATOMIC_ACQ_REL) == 0u) {
             thread_t bth = nullptr;
+            __atomic_store_n(&gBatch3BtThreadRunning, 1u, __ATOMIC_RELEASE);
             if (kernel_thread_start(batch3BtPumpThreadEntry, &gXnuCtrl, &bth) == KERN_SUCCESS) {
                 thread_deallocate(bth);
                 IOLog("[tb376fc-bt][batch3] spawned persistent 3.2Mbps + RX pump thread\n");
+            } else {
+                __atomic_store_n(&gBatch3BtThreadRunning, 0u, __ATOMIC_RELEASE);
+                __atomic_store_n(&gBatch3BtThreadStarted, 0u, __ATOMIC_RELEASE);
             }
         }
         if (__atomic_exchange_n(&gBatch4VerifyStarted, 1u, __ATOMIC_ACQ_REL) == 0u) {
             thread_t vth = nullptr;
+            __atomic_store_n(&gBatch4VerifyRunning, 1u, __ATOMIC_RELEASE);
             if (kernel_thread_start(batch4HwVerifyThreadEntry, reinterpret_cast<void *>(gXnuHw.tlmm.virt), &vth) == KERN_SUCCESS) {
                 thread_deallocate(vth);
                 IOLog("[tb376fc-bt] spawned Audio-ACF + IOAudio2 + IOGPU verification thread\n");
+            } else {
+                __atomic_store_n(&gBatch4VerifyRunning, 0u, __ATOMIC_RELEASE);
+                __atomic_store_n(&gBatch4VerifyStarted, 0u, __ATOMIC_RELEASE);
             }
         }
     } else {
         IOLog("[tb376fc-bt] active start FAILED rc=%d (quiescing BT; STILL spawning GPU+AES worker!)\n", rc);
         (void)tb376fcBtShutdown(&gXnuCtrl);
-        unmapAllWindows(&gXnuHw);
+        // Unmap BT-only MMIO windows, but KEEP gcc + rpmh + allowWrites + gXnuCtrl.ops mapped
+        // so the decoupled Persistent Adreno 825 GPU KMD bridge (Phase C) still brings up GPU!
+        unmapWindow(&gXnuHw.spmiChnls);
+        unmapWindow(&gXnuHw.spmiObsrvr);
+        unmapWindow(&gXnuHw.spmiCore);
+        unmapWindow(&gXnuHw.tlmm);
+        unmapWindow(&gXnuHw.smmu);
+        unmapWindow(&gXnuHw.qupSe6);
+        unmapWindow(&gXnuHw.qupWrap);
+        gXnuHw.allowSpmiObsReadCmd = false;
+        gXnuCtrl.ops = ops;
+        __atomic_store_n(&gBtStopRequested, 0u, __ATOMIC_RELEASE);
         if (__atomic_exchange_n(&gBatch4VerifyStarted, 1u, __ATOMIC_ACQ_REL) == 0u) {
             thread_t vth = nullptr;
+            __atomic_store_n(&gBatch4VerifyRunning, 1u, __ATOMIC_RELEASE);
             if (kernel_thread_start(batch4HwVerifyThreadEntry, nullptr, &vth) == KERN_SUCCESS) {
                 thread_deallocate(vth);
                 IOLog("[tb376fc-bt] spawned decoupled SoftwareAES + IOGPU thread (tlmm=0, BT failed rc=%d)\n", rc);
+            } else {
+                __atomic_store_n(&gBatch4VerifyRunning, 0u, __ATOMIC_RELEASE);
+                __atomic_store_n(&gBatch4VerifyStarted, 0u, __ATOMIC_RELEASE);
             }
         }
     }
@@ -3181,13 +3205,55 @@ extern "C" int tb376fc_orne_bt_start(void) {
 }
 
 extern "C" void tb376fc_orne_bt_stop(void) {
+    __atomic_store_n(&gBtStopRequested, 1u, __ATOMIC_RELEASE);
+    tb376fc_bt_notify_wake();
+
+    /* Deregister control/UART kctls first so no new callers enter while workers exit */
     if (gBtKctlRef != nullptr) {
         (void)ctl_deregister(gBtKctlRef);
         gBtKctlRef = nullptr;
-        tb376fc_bt_kctl_registered = 0u;
     }
+    if (gBtStdKctlRef != nullptr) {
+        (void)ctl_deregister(gBtStdKctlRef);
+        gBtStdKctlRef = nullptr;
+    }
+    if (gBtCtrlKctlRef != nullptr) {
+        (void)ctl_deregister(gBtCtrlKctlRef);
+        gBtCtrlKctlRef = nullptr;
+    }
+    tb376fc_bt_kctl_registered = 0u;
+
+    /* Join pump & HW-verify threads BEFORE shutting down UART or unmapping MMIO! */
+    for (uint32_t wait = 0u; wait < 500u; ++wait) {
+        const uint32_t r3 = __atomic_load_n(&gBatch3BtThreadRunning, __ATOMIC_ACQUIRE);
+        const uint32_t r4 = __atomic_load_n(&gBatch4VerifyRunning, __ATOMIC_ACQUIRE);
+        if (r3 == 0u && r4 == 0u) break;
+        tb376fc_bt_notify_wake();
+        IOSleep(10u);
+    }
+
+    const bool bothStopped =
+        (__atomic_load_n(&gBatch3BtThreadRunning, __ATOMIC_ACQUIRE) == 0u) &&
+        (__atomic_load_n(&gBatch4VerifyRunning, __ATOMIC_ACQUIRE) == 0u);
+
+    if (gBtUdpSock != nullptr) {
+        sock_close(gBtUdpSock);
+        gBtUdpSock = nullptr;
+    }
+    tb376fc_bt_hid_stop_services();
+
+    if (gBtUartLock) IOLockLock(gBtUartLock);
     (void)tb376fcBtShutdown(&gXnuCtrl);
-    unmapAllWindows(&gXnuHw);
+    if (gBtUartLock) IOLockUnlock(gBtUartLock);
+
+    if (bothStopped) {
+        unmapAllWindows(&gXnuHw);
+        __atomic_store_n(&gBatch3BtThreadStarted, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gBatch4VerifyStarted, 0u, __ATOMIC_RELEASE);
+    } else {
+        IOLog("[tb376fc-bt] WARN: stop timeout waiting for worker join (keeping MMIO mapped)\n");
+    }
+    __atomic_store_n(&tb376fc_bt_fw_ready, 0u, __ATOMIC_RELEASE);
     tb376fc_bt_mode = TB376FC_BT_MODE_OFF;
 }
 

@@ -386,21 +386,32 @@ int tb376fc_bt_hid_run_selftest(uint32_t mode) {
     if (tb376fc_bt_hid_start_services() != 0) return -1;
     IOSleep(50U);
 
+    Tb376fcBtHidService *kbd = acquireBtHidService(false);
+    Tb376fcBtHidService *mouse = acquireBtHidService(true);
+    if (!kbd || !mouse) {
+        if (kbd) kbd->release();
+        if (mouse) mouse->release();
+        return -1;
+    }
+
     // 1. Keyboard + Consumer neutral/Shift tap loopback into IOHIDEventDriver
     const uint8_t kbdDown[9] = { 0x01U, 0x02U, 0x00U, static_cast<uint8_t>((mode >= 2U) ? 0x2CU : 0x00U), 0, 0, 0, 0, 0 };
     const uint8_t kbdUp[9]   = { 0x01U, 0x00U, 0x00U, 0, 0, 0, 0, 0, 0 };
     const uint8_t consUp[2]  = { 0x03U, 0x00U };
-    const IOReturn r1 = gBtKbdService->emitReportGated(kbdDown, sizeof(kbdDown));
+    const IOReturn r1 = kbd->emitReportGated(kbdDown, sizeof(kbdDown));
     IOSleep(15U);
-    const IOReturn r2 = gBtKbdService->emitReportGated(kbdUp, sizeof(kbdUp));
-    const IOReturn r3 = gBtKbdService->emitReportGated(consUp, sizeof(consUp));
+    const IOReturn r2 = kbd->emitReportGated(kbdUp, sizeof(kbdUp));
+    const IOReturn r3 = kbd->emitReportGated(consUp, sizeof(consUp));
 
     // 2. Relative Pointer (+6, +4) -> (-6, -4) zero-net cursor loopback into backboardd
     const uint8_t msFwd[8] = { 0x02U, 0x00U, 0x06U, 0x00U, 0x04U, 0x00U, 0x00U, 0x00U };
     const uint8_t msRev[8] = { 0x02U, 0x00U, 0xFAU, 0xFFU, 0xFCU, 0xFFU, 0x00U, 0x00U };
-    const IOReturn r4 = gBtMouseService->emitReportGated(msFwd, sizeof(msFwd));
+    const IOReturn r4 = mouse->emitReportGated(msFwd, sizeof(msFwd));
     IOSleep(15U);
-    const IOReturn r5 = gBtMouseService->emitReportGated(msRev, sizeof(msRev));
+    const IOReturn r5 = mouse->emitReportGated(msRev, sizeof(msRev));
+
+    mouse->release();
+    kbd->release();
 
     const bool ok = (r1 == kIOReturnSuccess && r2 == kIOReturnSuccess &&
                      r3 == kIOReturnSuccess && r4 == kIOReturnSuccess && r5 == kIOReturnSuccess);

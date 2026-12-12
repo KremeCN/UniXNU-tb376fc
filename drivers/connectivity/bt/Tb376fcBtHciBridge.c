@@ -1184,6 +1184,9 @@ static void sco_hdl_add(
             br->sco_rx_host_len[i] = rx_host_len;
             br->sco_sw_msbc[i] = sw_msbc;
             br->sco_cvsd_pcm[i] = cvsd_pcm;
+            if (br->sco_reseg_hdl == hdl) {
+                br->sco_reseg_len = 0u;
+            }
             return;
         }
     }
@@ -2568,14 +2571,18 @@ static uint32_t handle_host_tx_packet(Tb376fcBtHciBridge *br, const uint8_t *pkt
                                     br_copy(first_h2, h2_pkt, 6u);
                                     emitted_any = 1;
                                 }
-                                if (air_len > 0u && air_len < TB376FC_BT_MSBC_H2_PKT_BYTES) {
+                                if (air_len > 0u && air_len < TB376FC_BT_MSBC_H2_PKT_BYTES &&
+                                    air_len <= sizeof(br->sco_reseg_buf)) {
                                     /* BT-HFP-01: EV3 (<60 B, e.g. 30 B or 24 B) air segmentation without runt packets */
-                                    if (br->sco_reseg_hdl != shdl) {
+                                    if (br->sco_reseg_hdl != shdl || br->sco_reseg_len >= air_len) {
                                         br->sco_reseg_hdl = shdl;
                                         br->sco_reseg_len = 0u;
                                     }
                                     uint32_t hoff = 0u;
                                     while (hoff < TB376FC_BT_MSBC_H2_PKT_BYTES) {
+                                        if (br->sco_reseg_len >= air_len) {
+                                            br->sco_reseg_len = 0u;
+                                        }
                                         const uint32_t rspace = (uint32_t)air_len - (uint32_t)br->sco_reseg_len;
                                         const uint32_t hrem = TB376FC_BT_MSBC_H2_PKT_BYTES - hoff;
                                         const uint32_t htake = (hrem < rspace) ? hrem : rspace;
@@ -2669,30 +2676,37 @@ static uint32_t handle_host_tx_packet(Tb376fcBtHciBridge *br, const uint8_t *pkt
                                 br->sco_last_host_plen = plen;
                                 sco_host_plen_push(br, plen);
                             }
-                            if (br->sco_reseg_hdl != shdl) {
+                            if (br->sco_reseg_hdl != shdl || br->sco_reseg_len >= frame_len ||
+                                frame_len > sizeof(br->sco_reseg_buf)) {
                                 br->sco_reseg_hdl = shdl;
                                 br->sco_reseg_len = 0u;
                             }
+                            const uint16_t safe_fl = (frame_len <= sizeof(br->sco_reseg_buf))
+                                                     ? frame_len
+                                                     : (uint16_t)sizeof(br->sco_reseg_buf);
                             uint32_t off = 0u;
-                            while (off < (uint32_t)plen) {
-                                const uint32_t space = (uint32_t)frame_len - (uint32_t)br->sco_reseg_len;
+                            while (off < (uint32_t)plen && safe_fl > 0u) {
+                                if (br->sco_reseg_len >= safe_fl) {
+                                    br->sco_reseg_len = 0u;
+                                }
+                                const uint32_t space = (uint32_t)safe_fl - (uint32_t)br->sco_reseg_len;
                                 const uint32_t rem_in = (uint32_t)plen - off;
                                 const uint32_t take = (rem_in < space) ? rem_in : space;
                                 br_copy(br->sco_reseg_buf + br->sco_reseg_len, pkt + 4u + off, take);
                                 br->sco_reseg_len = (uint16_t)(br->sco_reseg_len + take);
                                 off += take;
-                                if (br->sco_reseg_len == frame_len) {
+                                if (br->sco_reseg_len == safe_fl) {
                                     uint8_t frame[4u + 240u];
                                     frame[0] = TB376FC_BT_BRIDGE_H4_SCO;
                                     frame[1] = (uint8_t)(shdl & 0xFFu);
                                     frame[2] = (uint8_t)((shdl >> 8u) & 0x0Fu);
-                                    frame[3] = (uint8_t)frame_len;
-                                    br_copy(frame + 4u, br->sco_reseg_buf, frame_len);
+                                    frame[3] = (uint8_t)safe_fl;
+                                    br_copy(frame + 4u, br->sco_reseg_buf, safe_fl);
                                     br->sco_reseg_len = 0u;
                                     if ((tb376fc_bt_diag_flags & 0x2000u) != 0u) {
-                                        sco_bswap16_inplace(frame + 4u, frame_len);
+                                        sco_bswap16_inplace(frame + 4u, safe_fl);
                                     }
-                                    sco_emit_air_frame(br, frame, 4u + (uint32_t)frame_len);
+                                    sco_emit_air_frame(br, frame, 4u + (uint32_t)safe_fl);
                                 }
                             }
                         }
@@ -2717,17 +2731,21 @@ static uint32_t handle_host_tx_packet(Tb376fcBtHciBridge *br, const uint8_t *pkt
                             br_emit_log(br, sb.buf);
                         }
                         if ((tb376fc_bt_diag_flags & 0x1000u) != 0u &&
-                            plen > air_len && air_len > 0u && air_len <= 240u && len == 4u + (uint32_t)plen) {
+                            plen > air_len && air_len > 0u && air_len <= 240u &&
+                            air_len <= sizeof(br->sco_reseg_buf) && len == 4u + (uint32_t)plen) {
                             if (br->sco_fc_enabled) {
                                 br->sco_last_host_plen = plen;
                                 sco_host_plen_push(br, plen);
                             }
-                            if (br->sco_reseg_hdl != shdl) {
+                            if (br->sco_reseg_hdl != shdl || br->sco_reseg_len >= air_len) {
                                 br->sco_reseg_hdl = shdl;
                                 br->sco_reseg_len = 0u;
                             }
                             uint32_t off = 0u;
                             while (off < (uint32_t)plen) {
+                                if (br->sco_reseg_len >= air_len) {
+                                    br->sco_reseg_len = 0u;
+                                }
                                 const uint32_t space = (uint32_t)air_len - (uint32_t)br->sco_reseg_len;
                                 const uint32_t rem_in = (uint32_t)plen - off;
                                 const uint32_t take = (rem_in < space) ? rem_in : space;

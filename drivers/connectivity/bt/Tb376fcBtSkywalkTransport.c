@@ -52,6 +52,7 @@ extern volatile uint32_t tb376fc_s2idle_current_state __attribute__((weak_import
 
 typedef struct BtKpipeInst {
     uint32_t             in_use;
+    uint32_t             binding;
     uint32_t             ch_attached;
     uint32_t             ch_connected;
     uint32_t             ctl_closed;
@@ -348,13 +349,19 @@ static void bt_kpipe_disconnected(
     if (gBtSk.active_idx == idx) {
         gBtSk.active_idx = -1;
     }
+    uint64_t tx_pkts = 0u, rx_pkts = 0u, vsc_cnt = 0u;
+    if (gBtSk.bridge) {
+        tx_pkts = gBtSk.bridge->host_tx_pkts;
+        rx_pkts = gBtSk.bridge->host_rx_pkts;
+        vsc_cnt = gBtSk.bridge->vsc_intercepted;
+    }
     lck_mtx_unlock(gBtSk.lock);
 
     IOLog("[tb376fc-bt][sk] CHANNEL DISCONNECTED inst=%d tx_pkts=%llu rx_pkts=%llu vsc=%llu\n",
           idx,
-          (unsigned long long)(gBtSk.bridge ? gBtSk.bridge->host_tx_pkts : 0u),
-          (unsigned long long)(gBtSk.bridge ? gBtSk.bridge->host_rx_pkts : 0u),
-          (unsigned long long)(gBtSk.bridge ? gBtSk.bridge->vsc_intercepted : 0u));
+          (unsigned long long)tx_pkts,
+          (unsigned long long)rx_pkts,
+          (unsigned long long)vsc_cnt);
 }
 
 static errno_t bt_kpipe_ring_init(
@@ -646,28 +653,42 @@ static errno_t sk_ensure_instance_for_unit(uint32_t unit, pid_t pid, uuid_t out_
     sk_reap_stale_instances();
 
     int32_t free_slot = -1;
-    lck_mtx_lock(gBtSk.lock);
-    /* Check if this unit already has an active instance */
-    for (uint32_t i = 0u; i < BT_SK_MAX_INSTANCES; ++i) {
-        if (gBtSk.insts[i].in_use && !gBtSk.insts[i].reaping &&
-            !gBtSk.insts[i].ctl_closed && gBtSk.insts[i].unit == unit) {
-            if (!sk_uuid_is_null(gBtSk.insts[i].nx_uuid)) {
-                sk_copy(out_uuid, gBtSk.insts[i].nx_uuid, 16u);
-                lck_mtx_unlock(gBtSk.lock);
-                return 0;
+    for (uint32_t wait_try = 0u; wait_try < 200u; ++wait_try) {
+        int found_binding = 0;
+        lck_mtx_lock(gBtSk.lock);
+        /* Check if this unit already has an active or in-flight instance */
+        for (uint32_t i = 0u; i < BT_SK_MAX_INSTANCES; ++i) {
+            if (gBtSk.insts[i].in_use && !gBtSk.insts[i].reaping &&
+                !gBtSk.insts[i].ctl_closed && gBtSk.insts[i].unit == unit) {
+                if (!sk_uuid_is_null(gBtSk.insts[i].nx_uuid)) {
+                    sk_copy(out_uuid, gBtSk.insts[i].nx_uuid, 16u);
+                    lck_mtx_unlock(gBtSk.lock);
+                    return 0;
+                }
+                if (gBtSk.insts[i].binding) {
+                    found_binding = 1;
+                    break;
+                }
             }
         }
-    }
-    for (uint32_t i = 0u; i < BT_SK_MAX_INSTANCES; ++i) {
-        if (!gBtSk.insts[i].in_use) {
-            free_slot = (int32_t)i;
-            gBtSk.insts[i].in_use = 1u;
-            gBtSk.insts[i].unit = unit;
-            gBtSk.insts[i].owner_pid = pid;
-            break;
+        if (found_binding) {
+            lck_mtx_unlock(gBtSk.lock);
+            IOSleep(1u);
+            continue;
         }
+        for (uint32_t i = 0u; i < BT_SK_MAX_INSTANCES; ++i) {
+            if (!gBtSk.insts[i].in_use) {
+                free_slot = (int32_t)i;
+                gBtSk.insts[i].in_use = 1u;
+                gBtSk.insts[i].binding = 1u;
+                gBtSk.insts[i].unit = unit;
+                gBtSk.insts[i].owner_pid = pid;
+                break;
+            }
+        }
+        lck_mtx_unlock(gBtSk.lock);
+        break;
     }
-    lck_mtx_unlock(gBtSk.lock);
 
     if (free_slot < 0) {
         IOLog("[tb376fc-bt][sk] ERROR: all %u kpipe instance slots busy\n", BT_SK_MAX_INSTANCES);
@@ -710,6 +731,7 @@ static errno_t sk_ensure_instance_for_unit(uint32_t unit, pid_t pid, uuid_t out_
 
     lck_mtx_lock(gBtSk.lock);
     sk_copy(inst->nx_uuid, new_uuid, 16u);
+    inst->binding = 0u;
     gBtSk.nexus_allocs++;
     lck_mtx_unlock(gBtSk.lock);
 
@@ -948,11 +970,19 @@ int tb376fc_bt_skywalk_init(const uint8_t local_bd_addr_lsb[6], uint32_t vsc_mod
     gBtSk.lck_grp = lck_grp_alloc_init("tb376fc_bt_sk", LCK_GRP_ATTR_NULL);
     if (!gBtSk.lck_grp) return ENOMEM;
     gBtSk.lock = lck_mtx_alloc_init(gBtSk.lck_grp, LCK_ATTR_NULL);
-    if (!gBtSk.lock) return ENOMEM;
+    if (!gBtSk.lock) {
+        lck_grp_free(gBtSk.lck_grp);
+        gBtSk.lck_grp = NULL;
+        return ENOMEM;
+    }
 
     gBtSk.bridge = (Tb376fcBtHciBridge *)kalloc_data(sizeof(Tb376fcBtHciBridge), Z_WAITOK | Z_ZERO);
     if (!gBtSk.bridge) {
         IOLog("[tb376fc-bt-sk] ERROR: kalloc_data bridge failed\n");
+        lck_mtx_free(gBtSk.lock, gBtSk.lck_grp);
+        lck_grp_free(gBtSk.lck_grp);
+        sk_zero(&gBtSk, sizeof(gBtSk));
+        gBtSk.active_idx = -1;
         return -ENOMEM;
     }
     tb376fc_bt_hci_bridge_init(gBtSk.bridge, local_bd_addr_lsb, (uint8_t)vsc_mode, sk_bridge_log_cb, NULL);
@@ -971,20 +1001,22 @@ int tb376fc_bt_skywalk_init(const uint8_t local_bd_addr_lsb[6], uint32_t vsc_mod
         &dom_init, sizeof(dom_init), &gBtSk.dom_prov_uuid);
     if (err != 0) {
         IOLog("[tb376fc-bt][sk] register_domain_provider FAILED err=%d\n", err);
-        return err;
+        goto fail;
     }
 
     err = kern_nexus_controller_create(&gBtSk.ncd);
     if (err != 0 || !gBtSk.ncd) {
         IOLog("[tb376fc-bt][sk] controller_create FAILED err=%d\n", err);
-        return err ? err : ENOMEM;
+        if (err == 0) err = ENOMEM;
+        goto fail;
     }
 
     nexus_attr_t nxa = NULL;
     err = kern_nexus_attr_create(&nxa);
     if (err != 0 || !nxa) {
         IOLog("[tb376fc-bt][sk] attr_create FAILED err=%d\n", err);
-        return err ? err : ENOMEM;
+        if (err == 0) err = ENOMEM;
+        goto fail;
     }
 
     (void)kern_nexus_attr_set(nxa, NEXUS_ATTR_TX_RINGS, 1ull);
@@ -1017,7 +1049,7 @@ int tb376fc_bt_skywalk_init(const uint8_t local_bd_addr_lsb[6], uint32_t vsc_mod
     kern_nexus_attr_destroy(nxa);
     if (err != 0) {
         IOLog("[tb376fc-bt][sk] register_provider FAILED err=%d\n", err);
-        return err;
+        goto fail;
     }
 
     /* 2. Register non-privileged com.apple.uart.sk.bluetooth & com.apple.uart.bluetooth */
@@ -1035,7 +1067,7 @@ int tb376fc_bt_skywalk_init(const uint8_t local_bd_addr_lsb[6], uint32_t vsc_mod
     err = ctl_register(&reg, &gBtSk.sk_kctl_ref);
     if (err != 0) {
         IOLog("[tb376fc-bt][sk] ctl_register(uart.sk) FAILED err=%d\n", err);
-        return err;
+        goto fail;
     }
 
     sk_zero(&reg, sizeof(reg));
@@ -1058,6 +1090,37 @@ int tb376fc_bt_skywalk_init(const uint8_t local_bd_addr_lsb[6], uint32_t vsc_mod
     IOLog("[tb376fc-bt][sk] READY Skywalk kpipe (buf=%u slots=%u) + com.apple.uart.sk.bluetooth + kern.qbt_power_on (vsc_mode=%u)\n",
           BT_SK_SLOT_BUF_SIZE, BT_SK_RING_SLOTS, vsc_mode);
     return 0;
+
+fail:
+    if (gBtSk.sk_kctl_ref != NULL) {
+        (void)ctl_deregister(gBtSk.sk_kctl_ref);
+        gBtSk.sk_kctl_ref = NULL;
+    }
+    if (gBtSk.ncd != NULL) {
+        if (!sk_uuid_is_null(gBtSk.prov_uuid)) {
+            (void)kern_nexus_controller_deregister_provider(gBtSk.ncd, gBtSk.prov_uuid);
+        }
+        kern_nexus_controller_destroy(gBtSk.ncd);
+        gBtSk.ncd = NULL;
+    }
+    if (!sk_uuid_is_null(gBtSk.dom_prov_uuid)) {
+        (void)kern_nexus_deregister_domain_provider(gBtSk.dom_prov_uuid);
+    }
+    if (gBtSk.bridge != NULL) {
+        kfree_data(gBtSk.bridge, sizeof(Tb376fcBtHciBridge));
+        gBtSk.bridge = NULL;
+    }
+    if (gBtSk.lock != NULL) {
+        lck_mtx_free(gBtSk.lock, gBtSk.lck_grp);
+        gBtSk.lock = NULL;
+    }
+    if (gBtSk.lck_grp != NULL) {
+        lck_grp_free(gBtSk.lck_grp);
+        gBtSk.lck_grp = NULL;
+    }
+    sk_zero(&gBtSk, sizeof(gBtSk));
+    gBtSk.active_idx = -1;
+    return err;
 }
 
 void tb376fc_bt_skywalk_set_fw_ready(uint32_t ready, const uint8_t live_bd_addr_lsb[6]) {

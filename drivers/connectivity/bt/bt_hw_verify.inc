@@ -297,6 +297,17 @@ static void runBatch4Phase0_SoftwareAes(void) {
           static_cast<unsigned>(native_aes_unsupported_key));
 }
 
+static bool btVerifySleepInterruptibleMs(uint32_t ms) {
+    uint32_t rem = ms;
+    while (rem > 0u) {
+        if (__atomic_load_n(&gBtStopRequested, __ATOMIC_ACQUIRE) != 0u) return false;
+        const uint32_t step = (rem < 50u) ? rem : 50u;
+        IOSleep(step);
+        rem -= step;
+    }
+    return (__atomic_load_n(&gBtStopRequested, __ATOMIC_ACQUIRE) == 0u);
+}
+
 static void batch4HwVerifyThreadEntry(void *param, wait_result_t /*wr*/) {
     uintptr_t tlmm = reinterpret_cast<uintptr_t>(param);
     uint32_t usbDbgArg = 0u, usbDbgProbeArg = 0u, waitOverrideMs = 0u;
@@ -315,42 +326,39 @@ static void batch4HwVerifyThreadEntry(void *param, wait_result_t /*wr*/) {
     // USB-DBG 64 KiB ring buffers early boot cleanly (0 drops) while unplug saves 26.6-29.6s!
     uint32_t waitedMs = 0u;
     while (waitedMs < w.usb_wait_max_ms) {
+        if (__atomic_load_n(&gBtStopRequested, __ATOMIC_ACQUIRE) != 0u) goto done;
         if (__atomic_load_n(&tb376fc_usb_configured, __ATOMIC_ACQUIRE) != 0u) break;
         const uint32_t rem = w.usb_wait_max_ms - waitedMs;
         const uint32_t step = (rem < w.usb_poll_step_ms) ? rem : w.usb_poll_step_ms;
         IOSleep(step);
         waitedMs += step;
     }
-    if (w.post_usb_settle_ms > 0u) {
-        IOSleep(w.post_usb_settle_ms);
-    }
+    if (w.post_usb_settle_ms > 0u && !btVerifySleepInterruptibleMs(w.post_usb_settle_ms)) goto done;
     IOLog("[tb376fc-bt] boot-timing usb_dbg=%u cfg=%u waited=%ums cap=%ums settle=%ums\n",
           static_cast<unsigned>(usbDbgArg),
           static_cast<unsigned>(__atomic_load_n(&tb376fc_usb_configured, __ATOMIC_ACQUIRE)),
           static_cast<unsigned>(waitedMs),
           static_cast<unsigned>(w.usb_wait_max_ms),
           static_cast<unsigned>(w.post_usb_settle_ms));
+    if (__atomic_load_n(&gBtStopRequested, __ATOMIC_ACQUIRE) != 0u) goto done;
     runBatch4Phase0_SoftwareAes();
-    if (w.post_aes_ms > 0u) {
-        IOSleep(w.post_aes_ms);
-    }
+    if (w.post_aes_ms > 0u && !btVerifySleepInterruptibleMs(w.post_aes_ms)) goto done;
     if (runPhaseA) {
+        if (__atomic_load_n(&gBtStopRequested, __ATOMIC_ACQUIRE) != 0u) goto done;
         runBatch4PhaseA_QuadAw882xxAcf(tlmm);
     } else if (audioDrv != 0u || audioDrvProbe != 0u) {
         IOLog("[tb376fc-bt] skipping PhaseA Quad-AW882xx ACF (owned by tb376fc-audio=%u probe=%u)\n",
               static_cast<unsigned>(audioDrv), static_cast<unsigned>(audioDrvProbe));
     }
-    if (w.pre_audio2_ms > 0u) {
-        IOSleep(w.pre_audio2_ms);
-    }
+    if (w.pre_audio2_ms > 0u && !btVerifySleepInterruptibleMs(w.pre_audio2_ms)) goto done;
+    if (__atomic_load_n(&gBtStopRequested, __ATOMIC_ACQUIRE) != 0u) goto done;
     runBatch4PhaseB_IoAudio2();
-    if (w.pre_gpu_ms > 0u) {
-        IOSleep(w.pre_gpu_ms);
-    }
+    if (w.pre_gpu_ms > 0u && !btVerifySleepInterruptibleMs(w.pre_gpu_ms)) goto done;
+    if (__atomic_load_n(&gBtStopRequested, __ATOMIC_ACQUIRE) != 0u) goto done;
     runBatch5PhaseC_PersistentAdreno825();
     IOLog("[tb376fc-bt] === ALL HARDWARE & 24A446 KEXT ABI PHASES COMPLETE ===\n");
     for (uint32_t tick = 0u; tick < 6u; ++tick) {
-        IOSleep(10000);
+        if (!btVerifySleepInterruptibleMs(10000u)) goto done;
         IOLog("[tb376fc-bt][late-status] t=%us aes=(reg=%u kat=%u comp=%u nonce=%u unsup=%u) net=(dns=%u http=%u dhcp=%u)\n",
               static_cast<unsigned>((tick + 1u) * 10u),
               static_cast<unsigned>(native_aes_registered),
@@ -363,5 +371,7 @@ static void batch4HwVerifyThreadEntry(void *param, wait_result_t /*wr*/) {
               static_cast<unsigned>(tb376fc_ncm_dhcp_seen));
         logBatch5GpuHeartbeat(static_cast<unsigned>((tick + 1u) * 10u));
     }
+done:
+    __atomic_store_n(&gBatch4VerifyRunning, 0u, __ATOMIC_RELEASE);
     thread_terminate(current_thread());
 }
