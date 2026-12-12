@@ -21,6 +21,17 @@
 extern "C" {
 #endif
 
+#ifndef TB376FC_RPMH_DRV2_LOCK_DECLARED
+#define TB376FC_RPMH_DRV2_LOCK_DECLARED 1
+#if defined(__APPLE__)
+extern void tb376fc_rpmh_drv2_lock(void) __attribute__((weak_import));
+extern void tb376fc_rpmh_drv2_unlock(void) __attribute__((weak_import));
+#else
+extern void tb376fc_rpmh_drv2_lock(void) __attribute__((weak));
+extern void tb376fc_rpmh_drv2_unlock(void) __attribute__((weak));
+#endif
+#endif
+
 // ============================================================================
 // 0. Iron-Law Physical Memory Safety:
 //    - disp_rdump_region / tz_rdump_region [0xfc800000, 0xfd000000)
@@ -265,24 +276,13 @@ static inline bool tb376fcDispWaitRegEq(
     return false;
 }
 
-static inline bool tb376fcDispRpmhSendActiveTcs(
+static inline bool tb376fcDispRpmhSendActiveTcsLocked(
     const struct Tb376fcDispMmioOps *io,
     const struct Tb376fcDispRpmhCmd *cmds,
     size_t cmdCount,
     uint32_t pollLimit,
     uint32_t *outChosenTcs,
     uint32_t *outRscId) {
-    if (outChosenTcs != NULL) {
-        *outChosenTcs = 0xffffffffU;
-    }
-    if (outRscId != NULL) {
-        *outRscId = 0U;
-    }
-    if (io == NULL || io->rd32 == NULL || io->wr32 == NULL ||
-        cmds == NULL || cmdCount == 0U || cmdCount > 16U) {
-        return false;
-    }
-
     const uint32_t limit = pollLimit ? pollLimit : 50000U;
     const uint32_t rscId = io->rd32(io->ctx, 0x0U);
     if (outRscId != NULL) {
@@ -360,6 +360,7 @@ static inline bool tb376fcDispRpmhSendActiveTcs(
 
     uint32_t enableMask = 0U;
     uint32_t waitMask = 0U;
+    size_t waitExpected = 0U;
     for (size_t i = 0U; i < cmdCount; ++i) {
         const uint32_t msgId = cmds[i].wait ? TB376FC_DISP_RPMH_MSGID_WRITE_WAIT : TB376FC_DISP_RPMH_MSGID_WRITE_FIRE;
         io->wr32(io->ctx, tb376fcDispRpmhCmdReg(&r, chosen, (uint32_t)i, r.cmdMsgid), msgId);
@@ -368,6 +369,7 @@ static inline bool tb376fcDispRpmhSendActiveTcs(
         enableMask |= (UINT32_C(1) << i);
         if (cmds[i].wait) {
             waitMask |= (UINT32_C(1) << i);
+            waitExpected += 1U;
         }
     }
     io->wr32(io->ctx, waitReg, waitMask);
@@ -414,6 +416,11 @@ static inline bool tb376fcDispRpmhSendActiveTcs(
             bool allSettled = true;
             size_t complCnt = 0U;
             for (size_t c = 0U; c < cmdCount; ++c) {
+                if (!cmds[c].wait) {
+                    /* Fire-and-forget (MSG_WRITE_FIRE, MSG_RESP_REQ=0): SM8735P RSC v3.0
+                     * sets ISSUED=1 on dispatch and never sets COMPL=1 because no ack is requested. */
+                    continue;
+                }
                 const uint32_t cst = io->rd32(io->ctx, tb376fcDispRpmhCmdReg(&r, chosen, (uint32_t)c, r.cmdStatus));
                 if ((cst & (TB376FC_DISP_RPMH_CMD_STAT_ISSUED | TB376FC_DISP_RPMH_CMD_STAT_COMPL)) ==
                     TB376FC_DISP_RPMH_CMD_STAT_ISSUED) {
@@ -424,9 +431,10 @@ static inline bool tb376fcDispRpmhSendActiveTcs(
                     complCnt += 1U;
                 }
             }
-            // Require positive completion evidence (DRV_IRQ_STATUS[tcs] != 0 OR all slots COMPL=1,
-            // with bounded fallback after >= 500 us / 50 polls) plus double-read IDLE confirmation.
-            const bool confirmed = ((irqSt & tcsMask) != 0U) || (complCnt == cmdCount) || (i >= fallbackTries);
+            // Require positive completion evidence (DRV_IRQ_STATUS[tcs] != 0 OR all wait-flagged
+            // slots COMPL=1, with bounded fallback after >= 500 us / 50 polls) plus double-read IDLE.
+            const bool allWaitCompl = (waitExpected > 0U) && (complCnt == waitExpected);
+            const bool confirmed = ((irqSt & tcsMask) != 0U) || allWaitCompl || (i >= fallbackTries);
             if (allSettled && confirmed) {
                 if (io->delayUs != NULL) {
                     io->delayUs(io->ctx, 5U);
@@ -460,6 +468,34 @@ static inline bool tb376fcDispRpmhSendActiveTcs(
         io->wr32(io->ctx, irqEnReg, (curIrqEn & ~tcsMask) | (origIrqEn & tcsMask));
     }
     tb376fcDispDsbSy();
+    return done;
+}
+
+static inline bool tb376fcDispRpmhSendActiveTcs(
+    const struct Tb376fcDispMmioOps *io,
+    const struct Tb376fcDispRpmhCmd *cmds,
+    size_t cmdCount,
+    uint32_t pollLimit,
+    uint32_t *outChosenTcs,
+    uint32_t *outRscId) {
+    if (outChosenTcs != NULL) {
+        *outChosenTcs = 0xffffffffU;
+    }
+    if (outRscId != NULL) {
+        *outRscId = 0U;
+    }
+    if (io == NULL || io->rd32 == NULL || io->wr32 == NULL ||
+        cmds == NULL || cmdCount == 0U || cmdCount > 16U) {
+        return false;
+    }
+    if (&tb376fc_rpmh_drv2_lock != NULL) {
+        tb376fc_rpmh_drv2_lock();
+    }
+    const bool done = tb376fcDispRpmhSendActiveTcsLocked(
+        io, cmds, cmdCount, pollLimit, outChosenTcs, outRscId);
+    if (&tb376fc_rpmh_drv2_unlock != NULL) {
+        tb376fc_rpmh_drv2_unlock();
+    }
     return done;
 }
 
@@ -2317,6 +2353,38 @@ static inline uint32_t tb376fcDispComputeLatchNextDelayUs(
         return TB376FC_DISP_LATCH_FINE_POLL_US;
     }
     return (uint32_t)sleepUs;
+}
+
+// ============================================================================
+// 13. Verify-Only Framebuffer Capture Sysctl (`kern.tb376fc_fbcap_snap`) Policy
+//     Strictly gated on BOTH `tb376fc-fbcap=1` AND `tb376fc-e2e-probe=1`.
+// ============================================================================
+#define TB376FC_DISP_FBCAP_CMD_INVALID   0U
+#define TB376FC_DISP_FBCAP_CMD_INIT      1U
+#define TB376FC_DISP_FBCAP_CMD_FINALIZE  2U
+#define TB376FC_DISP_FBCAP_CMD_CAPTURE   3U
+
+static inline bool tb376fcDispFbCapSysctlAllowed(uint32_t fbcapArg, uint32_t e2eProbeArg) {
+    return (fbcapArg == 1U) && (e2eProbeArg == 1U);
+}
+
+static inline uint32_t tb376fcDispFbCapSysctlDecodeCmd(int32_t rawCmd, uint32_t *outTag) {
+    if (outTag != NULL) {
+        *outTag = 0U;
+    }
+    if (rawCmd == -1) {
+        return TB376FC_DISP_FBCAP_CMD_INIT;
+    }
+    if (rawCmd == -2) {
+        return TB376FC_DISP_FBCAP_CMD_FINALIZE;
+    }
+    if (rawCmd >= 0 && rawCmd <= 255) {
+        if (outTag != NULL) {
+            *outTag = (uint32_t)rawCmd;
+        }
+        return TB376FC_DISP_FBCAP_CMD_CAPTURE;
+    }
+    return TB376FC_DISP_FBCAP_CMD_INVALID;
 }
 
 #ifdef __cplusplus

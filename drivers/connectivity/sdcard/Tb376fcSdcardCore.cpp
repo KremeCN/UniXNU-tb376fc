@@ -8,6 +8,19 @@
  */
 #include "Tb376fcSdcard.h"
 
+#ifndef TB376FC_RPMH_DRV2_LOCK_DECLARED
+#define TB376FC_RPMH_DRV2_LOCK_DECLARED 1
+extern "C" {
+#if defined(__APPLE__)
+extern void tb376fc_rpmh_drv2_lock(void) __attribute__((weak_import));
+extern void tb376fc_rpmh_drv2_unlock(void) __attribute__((weak_import));
+#else
+extern void tb376fc_rpmh_drv2_lock(void) __attribute__((weak));
+extern void tb376fc_rpmh_drv2_unlock(void) __attribute__((weak));
+#endif
+}
+#endif
+
 namespace {
 
 static bool rangesOverlap(uint64_t a, uint64_t a_len, uint64_t b, uint64_t b_end) {
@@ -179,26 +192,12 @@ struct SdRpmhDiag {
  *     non-firing TCS never falsely reports OK; re-confirms idle 5 us later, then runs
  *     full qcom_rpmh.ko tcs_tx_done teardown.
  */
-static int rpmhSendActiveBatch(
+static int rpmhSendActiveBatchLocked(
     const Tb376fcSdHwOps *ops,
     const uint32_t *addrs,
     const uint32_t *datas,
     uint32_t count,
     SdRpmhDiag *diag) {
-    if (diag) {
-        diag->tcs = 0U;
-        diag->irq_st = 0U;
-        diag->cmd_st = 0U;
-    }
-    if (!ops || !addrs || !datas || count == 0U || count > 4U) {
-        return TB376FC_SD_ERR_ARG;
-    }
-    for (uint32_t i = 0U; i < count; ++i) {
-        const int vr = tb376fc_sd_rpmh_validate_write(addrs[i], datas[i]);
-        if (vr != TB376FC_SD_OK) {
-            return vr;
-        }
-    }
     uint32_t rsc_id = 0U;
     if (safeRd32(ops, TB376FC_SD_RPMH_RSC_BASE + TB376FC_SD_RPMH_RSC_ID_OFF, &rsc_id) != 0 ||
         rsc_id == 0U || rsc_id == 0xffffffffU) {
@@ -220,9 +219,13 @@ static int rpmhSendActiveBatch(
     uint32_t chosen = 0U;
     bool found = false;
     for (uint32_t tries = 0U; tries < 200U && !found; ++tries) {
+        const bool require_trig_clear = (tries < 100U);
         for (uint32_t t = 0U; t < TB376FC_SD_RPMH_ACTIVE_TCS_COUNT; ++t) {
             const uint64_t tb = tcs_base + (static_cast<uint64_t>(t) * TB376FC_SD_RPMH_TCS_DISTANCE);
-            if (safeRd32(ops, tb + stat_off, &status) == 0 && (status & 1U) != 0U) {
+            uint32_t ct = 0U;
+            if (safeRd32(ops, tb + stat_off, &status) == 0 && (status & 1U) != 0U &&
+                safeRd32(ops, tb + ctrl_off, &ct) == 0 &&
+                (!require_trig_clear || (ct & TB376FC_SD_RPMH_TCS_CTRL_TRIGGER) == 0U)) {
                 chosen = t;
                 found = true;
                 break;
@@ -243,6 +246,24 @@ static int rpmhSendActiveBatch(
     const uint32_t tmask = UINT32_C(1) << chosen;
     uint32_t orig_irq = 0U;
     (void)safeRd32(ops, TB376FC_SD_RPMH_RSC_BASE + TB376FC_SD_RPMH_IRQ_EN_OFF, &orig_irq);
+    auto restoreIrqBit = [ops, tmask, orig_irq]() {
+        uint32_t cur_irq = orig_irq;
+        (void)safeRd32(ops, TB376FC_SD_RPMH_RSC_BASE + TB376FC_SD_RPMH_IRQ_EN_OFF, &cur_irq);
+        (void)safeWr32(ops, TB376FC_SD_RPMH_RSC_BASE + TB376FC_SD_RPMH_IRQ_EN_OFF,
+                       (cur_irq & ~tmask) | (orig_irq & tmask));
+    };
+
+    /* Clear stale bootloader TRIGGER/SYNC if reclaiming an IDLE slot. */
+    uint32_t pre_ctrl = 0U;
+    if (safeRd32(ops, tb + ctrl_off, &pre_ctrl) == 0 &&
+        (pre_ctrl & (TB376FC_SD_RPMH_TCS_CTRL_TRIGGER | TB376FC_SD_RPMH_TCS_CTRL_SYNC)) != 0U) {
+        const uint32_t pre_clr_trig = pre_ctrl & ~TB376FC_SD_RPMH_TCS_CTRL_TRIGGER;
+        const uint32_t pre_clr_both = pre_ctrl & ~(TB376FC_SD_RPMH_TCS_CTRL_TRIGGER | TB376FC_SD_RPMH_TCS_CTRL_SYNC);
+        (void)safeWr32(ops, tb + ctrl_off, pre_clr_trig);
+        (void)rpmhWaitEq(ops, tb + ctrl_off, pre_clr_trig, 2000U);
+        (void)safeWr32(ops, tb + ctrl_off, pre_clr_both);
+        (void)rpmhWaitEq(ops, tb + ctrl_off, pre_clr_both, 2000U);
+    }
 
     if (safeWr32(ops, tb + cmd_en_off, 0U) != 0 ||
         !rpmhWaitEq(ops, tb + cmd_en_off, 0U, 2000U) ||
@@ -259,14 +280,14 @@ static int rpmhSendActiveBatch(
         if (safeWr32(ops, cb + msgid_off, TB376FC_SD_RPMH_MSGID_WRITE_WAIT) != 0 ||
             safeWr32(ops, cb + addr_off, addrs[i]) != 0 ||
             safeWr32(ops, cb + data_off, datas[i]) != 0) {
-            (void)safeWr32(ops, TB376FC_SD_RPMH_RSC_BASE + TB376FC_SD_RPMH_IRQ_EN_OFF, orig_irq);
+            restoreIrqBit();
             return TB376FC_SD_ERR_RPMH;
         }
         en_mask |= (UINT32_C(1) << i);
     }
     if (safeWr32(ops, tb + wait_off, en_mask) != 0 ||
         safeWr32(ops, tb + cmd_en_off, en_mask) != 0) {
-        (void)safeWr32(ops, TB376FC_SD_RPMH_RSC_BASE + TB376FC_SD_RPMH_IRQ_EN_OFF, orig_irq);
+        restoreIrqBit();
         return TB376FC_SD_ERR_RPMH;
     }
     safeBarrier(ops);
@@ -284,7 +305,7 @@ static int rpmhSendActiveBatch(
     (void)rpmhWaitEq(ops, tb + ctrl_off, TB376FC_SD_RPMH_TCS_CTRL_SYNC, 2000U);
     safeBarrier(ops);
     if (safeWr32(ops, tb + ctrl_off, TB376FC_SD_RPMH_TCS_CTRL_SYNC | TB376FC_SD_RPMH_TCS_CTRL_TRIGGER) != 0) {
-        (void)safeWr32(ops, TB376FC_SD_RPMH_RSC_BASE + TB376FC_SD_RPMH_IRQ_EN_OFF, orig_irq);
+        restoreIrqBit();
         return TB376FC_SD_ERR_RPMH;
     }
     safeBarrier(ops);
@@ -348,9 +369,39 @@ static int rpmhSendActiveBatch(
         (void)rpmhWaitEq(ops, tb + wait_off, 0U, 2000U);
     }
     (void)safeWr32(ops, TB376FC_SD_RPMH_RSC_BASE + TB376FC_SD_RPMH_IRQ_CLR_OFF, tmask);
-    (void)safeWr32(ops, TB376FC_SD_RPMH_RSC_BASE + TB376FC_SD_RPMH_IRQ_EN_OFF, orig_irq);
+    restoreIrqBit();
     safeBarrier(ops);
     return done ? TB376FC_SD_OK : TB376FC_SD_ERR_RPMH;
+}
+
+static int rpmhSendActiveBatch(
+    const Tb376fcSdHwOps *ops,
+    const uint32_t *addrs,
+    const uint32_t *datas,
+    uint32_t count,
+    SdRpmhDiag *diag) {
+    if (diag) {
+        diag->tcs = 0U;
+        diag->irq_st = 0U;
+        diag->cmd_st = 0U;
+    }
+    if (!ops || !addrs || !datas || count == 0U || count > 4U) {
+        return TB376FC_SD_ERR_ARG;
+    }
+    for (uint32_t i = 0U; i < count; ++i) {
+        const int vr = tb376fc_sd_rpmh_validate_write(addrs[i], datas[i]);
+        if (vr != TB376FC_SD_OK) {
+            return vr;
+        }
+    }
+    if (&tb376fc_rpmh_drv2_lock != nullptr) {
+        tb376fc_rpmh_drv2_lock();
+    }
+    const int rc = rpmhSendActiveBatchLocked(ops, addrs, datas, count, diag);
+    if (&tb376fc_rpmh_drv2_unlock != nullptr) {
+        tb376fc_rpmh_drv2_unlock();
+    }
+    return rc;
 }
 
 static int setVrmRail(

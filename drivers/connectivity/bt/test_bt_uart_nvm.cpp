@@ -328,7 +328,208 @@ void test_async_uart_tx_busy_guard(void) {
     assert(tx.active == 0u && !done && m.udelayCalls == 0u);
 }
 
+static uint32_t gBtDrv2LockCalls = 0u;
+static uint32_t gBtDrv2UnlockCalls = 0u;
+static int32_t  gBtDrv2LockDepth = 0;
+
+struct MockBtRpmhHw {
+    uint32_t rscId = 0x00030000u;
+    uint32_t irqEn = 0x3u;
+    uint32_t irqSt = 0u;
+    uint32_t status[2] = { 1u, 1u };
+    uint32_t ctrl[2] = { 0u, 0u };
+    uint32_t cmdEn[2] = { 0u, 0u };
+    uint32_t waitCmpl[2] = { 0u, 0u };
+    uint32_t cmdStat[2][16] = {};
+    uint32_t triggerCount = 0u;
+    uint32_t lastTcs = 0xffffffffu;
+    uint32_t postTrigDelayUs = 0u;
+    uint32_t pollsAfterTrig = 0u;
+    bool inFlight = false;
+    bool sawPollBefore20us = false;
+    bool sawUnlockedMmio = false;
+    bool injectPeerIrqOnTrigger = false;
+    uint32_t failWriteCallIdx = 0u;
+    uint32_t writeCalls = 0u;
+
+    static int read32(void *ctx, uint64_t pa, uint32_t *outVal) {
+        auto *h = static_cast<MockBtRpmhHw *>(ctx);
+        if (gBtDrv2LockDepth != 1) h->sawUnlockedMmio = true;
+        const uint32_t off = static_cast<uint32_t>(pa - TB376FC_BT_RPMH_RSC_BASE);
+        if (off == 0x0u) { *outVal = h->rscId; return TB376FC_BT_OK; }
+        if (off == 0x0d00u) { *outVal = h->irqEn; return TB376FC_BT_OK; }
+        if (off == 0x0d04u) { *outVal = h->irqSt; return TB376FC_BT_OK; }
+        if (off >= 0x0d00u) {
+            const uint32_t rel = off - 0x0d00u;
+            const uint32_t t = rel / 0x02a0u;
+            const uint32_t r = rel % 0x02a0u;
+            if (t < 2u) {
+                if (r == 0x20u) { *outVal = h->waitCmpl[t]; return TB376FC_BT_OK; }
+                if (r == 0x24u) { *outVal = h->ctrl[t]; return TB376FC_BT_OK; }
+                if (r == 0x28u) {
+                    if (h->inFlight && t == h->lastTcs) {
+                        if (h->postTrigDelayUs < 20u) h->sawPollBefore20us = true;
+                        h->pollsAfterTrig += 1u;
+                        if (h->pollsAfterTrig >= 2u) {
+                            h->status[t] = 1u;
+                            h->irqSt |= (1u << t);
+                            for (uint32_t c = 0u; c < 16u; ++c) {
+                                if ((h->cmdEn[t] & (1u << c)) != 0u) {
+                                    /* Match real SM8735P RSC v3.0 silicon: COMPL (bit 16) is ONLY set
+                                     * for wait-flagged commands; fire-and-forget stays ISSUED (bit 8). */
+                                    h->cmdStat[t][c] = (1u << 8) |
+                                        (((h->waitCmpl[t] & (1u << c)) != 0u) ? (1u << 16) : 0u);
+                                }
+                            }
+                        }
+                    }
+                    *outVal = h->status[t];
+                    return TB376FC_BT_OK;
+                }
+                if (r == 0x2cu) { *outVal = h->cmdEn[t]; return TB376FC_BT_OK; }
+                if (r >= 0x34u) {
+                    const uint32_t c = (r - 0x34u) / 0x18u;
+                    const uint32_t f = (r - 0x34u) % 0x18u;
+                    if (c < 16u && f == 0xcu) {
+                        *outVal = h->cmdStat[t][c];
+                        return TB376FC_BT_OK;
+                    }
+                }
+            }
+        }
+        *outVal = 0u;
+        return TB376FC_BT_OK;
+    }
+
+    static int write32(void *ctx, uint64_t pa, uint32_t val) {
+        auto *h = static_cast<MockBtRpmhHw *>(ctx);
+        if (gBtDrv2LockDepth != 1) h->sawUnlockedMmio = true;
+        h->writeCalls += 1u;
+        if (h->failWriteCallIdx != 0u && h->writeCalls == h->failWriteCallIdx) {
+            return TB376FC_BT_ERR_MMIO;
+        }
+        const uint32_t off = static_cast<uint32_t>(pa - TB376FC_BT_RPMH_RSC_BASE);
+        if (off == 0x0d00u) { h->irqEn = val; return TB376FC_BT_OK; }
+        if (off == 0x0d08u) { h->irqSt &= ~val; return TB376FC_BT_OK; }
+        if (off >= 0x0d00u) {
+            const uint32_t rel = off - 0x0d00u;
+            const uint32_t t = rel / 0x02a0u;
+            const uint32_t r = rel % 0x02a0u;
+            if (t < 2u) {
+                if (r == 0x20u) { h->waitCmpl[t] = val; return TB376FC_BT_OK; }
+                if (r == 0x24u) {
+                    const uint32_t prev = h->ctrl[t];
+                    h->ctrl[t] = val;
+                    if ((prev & TB376FC_BT_RPMH_TCS_CTRL_TRIGGER) == 0u &&
+                        (val & TB376FC_BT_RPMH_TCS_CTRL_TRIGGER) != 0u) {
+                        h->triggerCount += 1u;
+                        h->lastTcs = t;
+                        h->inFlight = true;
+                        h->postTrigDelayUs = 0u;
+                        h->pollsAfterTrig = 0u;
+                        h->status[t] = 0u;
+                        for (uint32_t c = 0u; c < 16u; ++c) {
+                            if ((h->cmdEn[t] & (1u << c)) != 0u) {
+                                h->cmdStat[t][c] = (1u << 8);
+                            }
+                        }
+                        if (h->injectPeerIrqOnTrigger) {
+                            h->irqEn |= (1u << 2);
+                        }
+                    }
+                    return TB376FC_BT_OK;
+                }
+                if (r == 0x2cu) { h->cmdEn[t] = val; return TB376FC_BT_OK; }
+            }
+        }
+        return TB376FC_BT_OK;
+    }
+
+    static void udelay(void *ctx, uint32_t us) {
+        auto *h = static_cast<MockBtRpmhHw *>(ctx);
+        if (h->inFlight) h->postTrigDelayUs += us;
+    }
+    static void dsb(void *) {}
+};
+
+void test_bt_rpmh_oryon_hardening_and_lock_balance(void) {
+    gBtDrv2LockCalls = gBtDrv2UnlockCalls = 0u;
+    gBtDrv2LockDepth = 0;
+    MockBtRpmhHw hw{};
+    hw.irqEn = 0x3u;
+    hw.injectPeerIrqOnTrigger = true;
+    Tb376fcBtMmioOps ops{};
+    ops.ctx = &hw;
+    ops.read32 = MockBtRpmhHw::read32;
+    ops.write32 = MockBtRpmhHw::write32;
+    ops.udelay = MockBtRpmhHw::udelay;
+    ops.dsb = MockBtRpmhHw::dsb;
+
+    assert(tb376fcBtVotePowerRails(&ops, true) == TB376FC_BT_OK);
+    assert(hw.triggerCount == 4u);
+    assert(!hw.sawPollBefore20us);
+    assert(!hw.sawUnlockedMmio);
+    assert(gBtDrv2LockCalls == 4u && gBtDrv2UnlockCalls == 4u && gBtDrv2LockDepth == 0);
+    /* Full teardown + masked RMW preserving peer bit 2 + fire-and-forget slots stayed ISSUED only */
+    assert((hw.ctrl[0] & (TB376FC_BT_RPMH_TCS_CTRL_TRIGGER | TB376FC_BT_RPMH_TCS_CTRL_SYNC)) == 0u);
+    assert(hw.cmdEn[0] == 0u && hw.waitCmpl[0] == 0u);
+    assert(hw.cmdStat[0][0] == (1u << 8)); /* last batch (VRM enable) had wait=false on slot 0 */
+    assert(hw.irqEn == 0x7u);
+}
+
+void test_bt_rpmh_early_write_error_restores_irq_and_unlocks(void) {
+    /* Fail mid-cmd write (call #6: after cmdEn=0, wait=0, irqEn&=~mask, irqClr, msgId, addr) */
+    const uint32_t failIndices[2] = { 6u, 15u };
+    for (uint32_t fi = 0u; fi < 2u; ++fi) {
+        const uint32_t failIdx = failIndices[fi];
+        gBtDrv2LockCalls = gBtDrv2UnlockCalls = 0u;
+        gBtDrv2LockDepth = 0;
+        MockBtRpmhHw hw{};
+        hw.irqEn = 0x5u;
+        hw.failWriteCallIdx = failIdx;
+        Tb376fcBtMmioOps ops{};
+        ops.ctx = &hw;
+        ops.read32 = MockBtRpmhHw::read32;
+        ops.write32 = MockBtRpmhHw::write32;
+        ops.udelay = MockBtRpmhHw::udelay;
+        ops.dsb = MockBtRpmhHw::dsb;
+
+        assert(tb376fcBtVotePowerRails(&ops, true) == TB376FC_BT_ERR_RPMH);
+        assert(hw.irqEn == 0x5u);
+        assert(gBtDrv2LockCalls == 1u && gBtDrv2UnlockCalls == 1u && gBtDrv2LockDepth == 0);
+    }
+}
+
+void test_bt_rpmh_reclaims_stale_bootloader_trigger(void) {
+    gBtDrv2LockCalls = gBtDrv2UnlockCalls = 0u;
+    gBtDrv2LockDepth = 0;
+    MockBtRpmhHw hw{};
+    hw.ctrl[0] = TB376FC_BT_RPMH_TCS_CTRL_SYNC | TB376FC_BT_RPMH_TCS_CTRL_TRIGGER;
+    hw.ctrl[1] = TB376FC_BT_RPMH_TCS_CTRL_SYNC | TB376FC_BT_RPMH_TCS_CTRL_TRIGGER;
+    Tb376fcBtMmioOps ops{};
+    ops.ctx = &hw;
+    ops.read32 = MockBtRpmhHw::read32;
+    ops.write32 = MockBtRpmhHw::write32;
+    ops.udelay = MockBtRpmhHw::udelay;
+    ops.dsb = MockBtRpmhHw::dsb;
+
+    assert(tb376fcBtVotePowerRails(&ops, false) == TB376FC_BT_OK);
+    assert(hw.triggerCount == 2u);
+    assert((hw.ctrl[0] & (TB376FC_BT_RPMH_TCS_CTRL_TRIGGER | TB376FC_BT_RPMH_TCS_CTRL_SYNC)) == 0u);
+    assert(gBtDrv2LockCalls == 2u && gBtDrv2UnlockCalls == 2u && gBtDrv2LockDepth == 0);
+}
+
 }  // namespace
+
+extern "C" void tb376fc_rpmh_drv2_lock(void) {
+    gBtDrv2LockCalls += 1u;
+    gBtDrv2LockDepth += 1;
+}
+
+extern "C" void tb376fc_rpmh_drv2_unlock(void) {
+    gBtDrv2UnlockCalls += 1u;
+    gBtDrv2LockDepth -= 1;
+}
 
 int main(void) {
     test_tx_timeout_never_cancels_rx();
@@ -337,6 +538,9 @@ int main(void) {
     test_nvm_tag27_deepsleep_bootarg_modes();
     test_async_uart_tx_256b_zero_spin();
     test_async_uart_tx_busy_guard();
-    printf("PASS [test_bt_uart_nvm]: ASYNC BT UART/NVM UNIT TESTS PASSED\n");
+    test_bt_rpmh_oryon_hardening_and_lock_balance();
+    test_bt_rpmh_early_write_error_restores_irq_and_unlocks();
+    test_bt_rpmh_reclaims_stale_bootloader_trigger();
+    printf("PASS [test_bt_uart_nvm]: ASYNC BT UART/NVM + DRV2 RPMH UNIT TESTS PASSED (9/9)\n");
     return 0;
 }

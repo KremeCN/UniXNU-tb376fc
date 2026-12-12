@@ -1730,6 +1730,13 @@ bool     tb376fc_dp_audio_should_ladder_fallback(
     uint64_t firstUcTicks,
     uint64_t delayTicks,
     bool ioOrToneBusy);
+bool     tb376fc_dp_audio_should_poll_ladder_timer(
+    bool suspended,
+    uint32_t ladderMode,
+    bool attempted,
+    bool restartDetected,
+    uint32_t ucSeenCount,
+    uint32_t mapStreamCount);
 typedef struct {
     uint32_t propSet;
     uint32_t transportType;

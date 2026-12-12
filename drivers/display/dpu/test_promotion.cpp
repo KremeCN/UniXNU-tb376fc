@@ -1220,9 +1220,14 @@ struct MockDispRpmhHw {
                     }
                     m->pollsAfterTrigger += 1U;
                     // Simulate stale IDLE=1 on poll #1 with CMD_STAT=ISSUED, then COMPL+IRQ on poll #3!
+                    // Real SM8735P RSC v3.0 sets COMPL only for wait-flagged commands.
                     if (m->pollsAfterTrigger >= 3U) {
-                        m->cmdStat[t][0] = TB376FC_DISP_RPMH_CMD_STAT_ISSUED | TB376FC_DISP_RPMH_CMD_STAT_COMPL;
-                        m->cmdStat[t][1] = TB376FC_DISP_RPMH_CMD_STAT_ISSUED | TB376FC_DISP_RPMH_CMD_STAT_COMPL;
+                        for (uint32_t c = 0U; c < 4U; ++c) {
+                            if ((m->cmdEn[t] & (UINT32_C(1) << c)) != 0U) {
+                                m->cmdStat[t][c] = TB376FC_DISP_RPMH_CMD_STAT_ISSUED |
+                                    (((m->waitCmpl[t] & (UINT32_C(1) << c)) != 0U) ? TB376FC_DISP_RPMH_CMD_STAT_COMPL : 0U);
+                            }
+                        }
                         m->irqSt |= (UINT32_C(1) << t);
                     }
                 }
@@ -1306,10 +1311,69 @@ static void test_display_rpmh_active_tcs_hardening() {
     CHECK(hw.irqEn == UINT32_C(0x7));
     CHECK(hw.irqSt == 0U && hw.irqClrWrites >= 2U);
 
+    // Mixed wait=false + wait=true batch MUST succeed when fire-and-forget stays ISSUED (COMPL=0)
+    MockDispRpmhHw hwMix = {};
+    hwMix.rscId = UINT32_C(0x00030000);
+    hwMix.status[0] = 0x1U;
+    hwMix.status[1] = 0x1U;
+    const Tb376fcDispMmioOps ioMix = { &hwMix, MockDispRpmhHw::rd32, MockDispRpmhHw::wr32, MockDispRpmhHw::delayUs };
+    const Tb376fcDispRpmhCmd mixCmds[2] = {
+        { TB376FC_DISP_CMDDB_BCM_SH0, 0x60004001U, false },
+        { TB376FC_DISP_CMDDB_BCM_MC0, 0x60004001U, true  },
+    };
+    chosen = 0xffffffffU;
+    CHECK(tb376fcDispRpmhSendActiveTcs(&ioMix, mixCmds, 2U, 200U, &chosen, &rscId));
+    CHECK(chosen == 0U);
+    CHECK(hwMix.cmdStat[0][0] == TB376FC_DISP_RPMH_CMD_STAT_ISSUED);
+    CHECK(hwMix.cmdStat[0][1] == (TB376FC_DISP_RPMH_CMD_STAT_ISSUED | TB376FC_DISP_RPMH_CMD_STAT_COMPL));
+    CHECK(hwMix.cmdEn[0] == 0U && hwMix.waitCmpl[0] == 0U);
+
+    ++gPassed;
+}
+
+static uint32_t gDispDrv2Locks = 0U;
+static uint32_t gDispDrv2Unlocks = 0U;
+static int32_t  gDispDrv2Depth = 0;
+
+static void test_fbcap_sysctl_verify_gate_and_cmds() {
+    // Verify DRV2 weak lock fired cleanly & stayed balanced across both calls in test 18
+    CHECK(gDispDrv2Locks == 2U && gDispDrv2Unlocks == 2U && gDispDrv2Depth == 0);
+
+    // Strictly fail-closed unless BOTH tb376fc-fbcap=1 AND tb376fc-e2e-probe=1
+    CHECK(!tb376fcDispFbCapSysctlAllowed(0U, 0U));
+    CHECK(!tb376fcDispFbCapSysctlAllowed(1U, 0U));
+    CHECK(!tb376fcDispFbCapSysctlAllowed(0U, 1U));
+    CHECK(!tb376fcDispFbCapSysctlAllowed(2U, 1U));
+    CHECK(!tb376fcDispFbCapSysctlAllowed(1U, 2U));
+    CHECK( tb376fcDispFbCapSysctlAllowed(1U, 1U));
+
+    uint32_t tag = 99U;
+    CHECK(tb376fcDispFbCapSysctlDecodeCmd(-1, &tag) == TB376FC_DISP_FBCAP_CMD_INIT && tag == 0U);
+    CHECK(tb376fcDispFbCapSysctlDecodeCmd(-2, &tag) == TB376FC_DISP_FBCAP_CMD_FINALIZE && tag == 0U);
+    CHECK(tb376fcDispFbCapSysctlDecodeCmd(0, &tag) == TB376FC_DISP_FBCAP_CMD_CAPTURE && tag == 0U);
+    CHECK(tb376fcDispFbCapSysctlDecodeCmd(60, &tag) == TB376FC_DISP_FBCAP_CMD_CAPTURE && tag == 60U);
+    CHECK(tb376fcDispFbCapSysctlDecodeCmd(67, &tag) == TB376FC_DISP_FBCAP_CMD_CAPTURE && tag == 67U);
+    CHECK(tb376fcDispFbCapSysctlDecodeCmd(255, &tag) == TB376FC_DISP_FBCAP_CMD_CAPTURE && tag == 255U);
+    CHECK(tb376fcDispFbCapSysctlDecodeCmd(-3, &tag) == TB376FC_DISP_FBCAP_CMD_INVALID);
+    CHECK(tb376fcDispFbCapSysctlDecodeCmd(256, &tag) == TB376FC_DISP_FBCAP_CMD_INVALID);
+    CHECK(tb376fcDispFbCapSysctlDecodeCmd(INT32_MIN, &tag) == TB376FC_DISP_FBCAP_CMD_INVALID);
+    CHECK(tb376fcDispFbCapSysctlDecodeCmd(INT32_MAX, &tag) == TB376FC_DISP_FBCAP_CMD_INVALID);
+    CHECK(tb376fcDispFbCapSysctlDecodeCmd(64, nullptr) == TB376FC_DISP_FBCAP_CMD_CAPTURE);
+
     ++gPassed;
 }
 
 } // namespace
+
+extern "C" void tb376fc_rpmh_drv2_lock(void) {
+    gDispDrv2Locks += 1U;
+    gDispDrv2Depth += 1;
+}
+
+extern "C" void tb376fc_rpmh_drv2_unlock(void) {
+    gDispDrv2Unlocks += 1U;
+    gDispDrv2Depth -= 1;
+}
 
 int main() {
     test_timing_tables();
@@ -1330,6 +1394,7 @@ int main() {
     test_dp_disp0_swap_transform_parity();
     test_hw_scanline_2stage_latch_timer();
     test_display_rpmh_active_tcs_hardening();
-    std::printf("PASS [test_promotion]: %d/18 Adaptive ProMotion + VBlank Guard + 2-Stage Latch + RPMh host tests PASSED!\n", gPassed);
+    test_fbcap_sysctl_verify_gate_and_cmds();
+    std::printf("PASS [test_promotion]: %d/19 Adaptive ProMotion + VBlank Guard + 2-Stage Latch + RPMh + FBCAP host tests PASSED!\n", gPassed);
     return 0;
 }

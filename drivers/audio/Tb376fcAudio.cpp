@@ -645,81 +645,34 @@ static bool waitMmioEq(uintptr_t base, uint32_t off, uint32_t exp, uint32_t limi
     return false;
 }
 
+static uint32_t audioRscRdCb(void *ctx, uint32_t off) {
+    return mmioRd32At(reinterpret_cast<uintptr_t>(ctx), off);
+}
+
+static void audioRscWrCb(void *ctx, uint32_t off, uint32_t val) {
+    mmioWr32At(reinterpret_cast<uintptr_t>(ctx), off, val);
+}
+
+static void audioRscDelayCb(void *, uint32_t us) {
+    IODelay(us);
+}
+
 static bool rpmhSendCmdBatch(uintptr_t rscVa, const RpmhSimpleCmd *cmds, uint32_t cmdCount) {
-    if (!rscVa || !cmds || cmdCount == 0u || cmdCount > 16u) return false;
-    const uint32_t rscId = mmioRd32At(rscVa, 0x000u);
-    if (rscId == 0u || rscId == 0xffffffffu) return false;
-    const bool v3 = (((rscId >> 16) & 0xffu) > 2u);
-    const uint32_t cmdStride = v3 ? 0x18u : 0x14u;
-    const uint32_t waitOff   = v3 ? 0x20u : 0x10u;
-    const uint32_t ctrlOff   = v3 ? 0x24u : 0x14u;
-    const uint32_t statOff   = v3 ? 0x28u : 0x18u;
-    const uint32_t cmdEnOff  = v3 ? 0x2cu : 0x1cu;
-    const uint32_t msgIdOff  = v3 ? 0x34u : 0x30u;
-    const uint32_t addrOff   = v3 ? 0x38u : 0x34u;
-    const uint32_t dataOff   = v3 ? 0x3cu : 0x38u;
-
-    /* Prefer dedicated ACTIVE_TCS slots 3..4 (running.dts:1747), fallback 0..1 */
-    const uint32_t candTcs[4] = { 3u, 4u, 0u, 1u };
-    uint32_t chosen = 0xffffffffu;
-    for (uint32_t k = 0u; k < 4u; ++k) {
-        const uint32_t t = candTcs[k];
-        if ((mmioRd32At(rscVa, 0x0d00u + t * 0x02a0u + statOff) & 1u) != 0u) {
-            chosen = t;
-            break;
-        }
-    }
-    if (chosen == 0xffffffffu) return false;
-
-    const uint32_t tcsOff = 0x0d00u + chosen * 0x02a0u;
-    const uint32_t tcsMask = 1u << chosen;
-    mmioWr32At(rscVa, tcsOff + cmdEnOff, 0u);
-    if (!waitMmioEq(rscVa, tcsOff + cmdEnOff, 0u, 50000u)) return false;
-    mmioWr32At(rscVa, tcsOff + waitOff, 0u);
-    if (!waitMmioEq(rscVa, tcsOff + waitOff, 0u, 50000u)) return false;
-
-    const uint32_t origIrq = mmioRd32At(rscVa, 0x0d00u);
-    mmioWr32At(rscVa, 0x0d00u, origIrq & ~tcsMask);
-    mmioWr32At(rscVa, 0x0d08u, tcsMask);
-
-    uint32_t enMask = 0u, wtMask = 0u;
+    if (!rscVa || !cmds || cmdCount == 0u || cmdCount > TB376FC_IPC2_RPMH_MAX_CMDS) return false;
+    Tb376fcIpc2RpmhIoOps io{};
+    io.ctx = reinterpret_cast<void *>(rscVa);
+    io.rd32 = audioRscRdCb;
+    io.wr32 = audioRscWrCb;
+    io.udelay = audioRscDelayCb;
+    Tb376fcIpc2RpmhCmd raw[TB376FC_IPC2_RPMH_MAX_CMDS];
     for (uint32_t i = 0u; i < cmdCount; ++i) {
-        const uint32_t cOff = tcsOff + i * cmdStride;
-        mmioWr32At(rscVa, cOff + msgIdOff, cmds[i].wait ? 0x00010108u : 0x00010008u);
-        mmioWr32At(rscVa, cOff + addrOff, cmds[i].addr);
-        mmioWr32At(rscVa, cOff + dataOff, cmds[i].data);
-        enMask |= (1u << i);
-        if (cmds[i].wait) wtMask |= (1u << i);
+        raw[i].addr = cmds[i].addr;
+        raw[i].data = cmds[i].data;
+        raw[i].wait = cmds[i].wait;
     }
-    mmioWr32At(rscVa, tcsOff + waitOff, wtMask);
-    mmioWr32At(rscVa, tcsOff + cmdEnOff, enMask);
-
-    const uint32_t ctrlOrig = mmioRd32At(rscVa, tcsOff + ctrlOff);
-    mmioWr32At(rscVa, tcsOff + ctrlOff, ctrlOrig & ~(1u << 24));
-    (void)waitMmioEq(rscVa, tcsOff + ctrlOff, ctrlOrig & ~(1u << 24), 50000u);
-    mmioWr32At(rscVa, tcsOff + ctrlOff, ctrlOrig & ~((1u << 24) | (1u << 16)));
-    (void)waitMmioEq(rscVa, tcsOff + ctrlOff, ctrlOrig & ~((1u << 24) | (1u << 16)), 50000u);
-    mmioWr32At(rscVa, tcsOff + ctrlOff, (1u << 16));
-    (void)waitMmioEq(rscVa, tcsOff + ctrlOff, (1u << 16), 50000u);
-    mmioWr32At(rscVa, tcsOff + ctrlOff, (1u << 16) | (1u << 24));
-
-    bool done = false;
-    for (uint32_t i = 0u; i < 100000u; ++i) {
-        const uint32_t st = mmioRd32At(rscVa, tcsOff + statOff);
-        const uint32_t iq = mmioRd32At(rscVa, 0x0d04u);
-        if (((iq & tcsMask) != 0u || (st & 1u) != 0u) && (st & 1u) != 0u) {
-            done = true;
-            break;
-        }
-        IODelay(1u);
-    }
-    mmioWr32At(rscVa, 0x0d08u, tcsMask);
-    if (done) {
-        mmioWr32At(rscVa, tcsOff + cmdEnOff, 0u);
-        (void)waitMmioEq(rscVa, tcsOff + cmdEnOff, 0u, 2000u);
-    }
-    mmioWr32At(rscVa, 0x0d00u, origIrq);
-    return done;
+    /* Prefer dedicated ACTIVE_TCS slots 3..4 (running.dts:1747), fallback 0..1 */
+    static const uint32_t kCandTcs[4] = { 3u, 4u, 0u, 1u };
+    return tb376fc_ipc2_rpmh_send_active_tcs(&io, kCandTcs, 4u, raw, cmdCount, 5000u, nullptr);
 }
 
 static uint64_t audioNowMs(void) {

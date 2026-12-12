@@ -408,61 +408,34 @@ struct P7RscCmd {
     bool wait;
 };
 
+static uint32_t wifiRscRdCb(void *ctx, uint32_t off) {
+    return *reinterpret_cast<volatile uint32_t *>(reinterpret_cast<uintptr_t>(ctx) + off);
+}
+
+static void wifiRscWrCb(void *ctx, uint32_t off, uint32_t val) {
+    *reinterpret_cast<volatile uint32_t *>(reinterpret_cast<uintptr_t>(ctx) + off) = val;
+    p7DsbSy();
+}
+
+static void wifiRscDelayCb(void *, uint32_t us) {
+    IODelay(us);
+}
+
 static bool rscSendActive(uintptr_t rsc_va, const P7RscCmd *cmds, uint32_t count) {
     if (!rsc_va || !cmds || count == 0u || count > 6u) return false;
-    const uint32_t rscId = *reinterpret_cast<volatile uint32_t *>(rsc_va + 0x00u);
-    if (rscId == 0u || rscId == 0xffffffffu) return false;
-    const bool v3 = (((rscId >> 16) & 0xffu) > 2u);
-    const uint32_t waitOff = v3 ? 0x20u : 0x10u;
-    const uint32_t ctrlOff = v3 ? 0x24u : 0x14u;
-    const uint32_t statOff = v3 ? 0x28u : 0x18u;
-    const uint32_t cmdEnOff = v3 ? 0x2cu : 0x1cu;
-    const uint32_t cmdMsgOff = v3 ? 0x34u : 0x30u;
-    const uint32_t cmdStride = v3 ? 0x18u : 0x14u;
-
-    uint32_t tcsIdx = 0xffffffffu;
-    for (uint32_t t = 0u; t < 2u; ++t) {
-        const uintptr_t tbase = rsc_va + 0x0d00u + static_cast<uintptr_t>(t) * 0x02a0u;
-        if ((*reinterpret_cast<volatile uint32_t *>(tbase + statOff) & 1u) != 0u) {
-            tcsIdx = t;
-            break;
-        }
-    }
-    if (tcsIdx == 0xffffffffu) return false;
-
-    const uintptr_t tbase = rsc_va + 0x0d00u + static_cast<uintptr_t>(tcsIdx) * 0x02a0u;
-    volatile uint32_t *irqClr = reinterpret_cast<volatile uint32_t *>(rsc_va + 0x0d08u);
-    const uint32_t tmask = (1u << tcsIdx);
-
-    *reinterpret_cast<volatile uint32_t *>(tbase + cmdEnOff) = 0u;
-    *reinterpret_cast<volatile uint32_t *>(tbase + waitOff) = 0u;
-    *irqClr = tmask;
-
-    uint32_t enMask = 0u, waitMask = 0u;
+    Tb376fcIpc2RpmhIoOps io{};
+    io.ctx = reinterpret_cast<void *>(rsc_va);
+    io.rd32 = wifiRscRdCb;
+    io.wr32 = wifiRscWrCb;
+    io.udelay = wifiRscDelayCb;
+    Tb376fcIpc2RpmhCmd raw[6];
     for (uint32_t i = 0u; i < count; ++i) {
-        const uintptr_t cbase = tbase + cmdMsgOff + static_cast<uintptr_t>(i) * cmdStride;
-        *reinterpret_cast<volatile uint32_t *>(cbase + 0u) = cmds[i].wait ? 0x00010108u : 0x00010008u;
-        *reinterpret_cast<volatile uint32_t *>(cbase + 4u) = cmds[i].addr;
-        *reinterpret_cast<volatile uint32_t *>(cbase + 8u) = cmds[i].data;
-        enMask |= (1u << i);
-        if (cmds[i].wait) waitMask |= (1u << i);
+        raw[i].addr = cmds[i].addr;
+        raw[i].data = cmds[i].data;
+        raw[i].wait = cmds[i].wait;
     }
-    *reinterpret_cast<volatile uint32_t *>(tbase + waitOff) = waitMask;
-    *reinterpret_cast<volatile uint32_t *>(tbase + cmdEnOff) = enMask;
-    *reinterpret_cast<volatile uint32_t *>(tbase + ctrlOff) = (1u << 16);
-    p7DsbSy();
-    *reinterpret_cast<volatile uint32_t *>(tbase + ctrlOff) = (1u << 16) | (1u << 24);
-    p7DsbSy();
-
-    for (uint32_t poll = 0u; poll < 10000u; ++poll) {
-        if ((*reinterpret_cast<volatile uint32_t *>(tbase + statOff) & 1u) != 0u) {
-            *irqClr = tmask;
-            *reinterpret_cast<volatile uint32_t *>(tbase + cmdEnOff) = 0u;
-            return true;
-        }
-        IODelay(1u);
-    }
-    return false;
+    static const uint32_t kCandTcs[3] = { 0u, 1u, 2u };
+    return tb376fc_ipc2_rpmh_send_active_tcs(&io, kCandTcs, 3u, raw, count, 5000u, nullptr);
 }
 
 static uint32_t queryMaxStepGate(void) {

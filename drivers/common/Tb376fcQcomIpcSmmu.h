@@ -1004,6 +1004,348 @@ const Tb376fcIpc2SmcOps *tb376fc_ipc2_get_smc_ops(void);
 int tb376fc_ipc2_get_smem_region(void **out_virt, size_t *out_bytes);
 int tb376fc_ipc2_get_last_probe(Tb376fcIpc2ProbeReport *out_report);
 
+/* --- Shared Apps RSC DRV2 (0x17a20000) Cross-Driver Leaf Lock & Oryon-Safe Active TCS --- */
+#ifndef TB376FC_RPMH_DRV2_LOCK_DECLARED
+#define TB376FC_RPMH_DRV2_LOCK_DECLARED 1
+#if defined(TB376FC_RPMH_DRV2_LOCK_STRONG_DECL)
+void tb376fc_rpmh_drv2_lock(void);
+void tb376fc_rpmh_drv2_unlock(void);
+#elif defined(__APPLE__)
+extern void tb376fc_rpmh_drv2_lock(void) __attribute__((weak_import));
+extern void tb376fc_rpmh_drv2_unlock(void) __attribute__((weak_import));
+#else
+extern void tb376fc_rpmh_drv2_lock(void) __attribute__((weak));
+extern void tb376fc_rpmh_drv2_unlock(void) __attribute__((weak));
+#endif
+#endif
+
+#define TB376FC_IPC2_RPMH_TCS_OFFSET        UINT32_C(0x00000d00)
+#define TB376FC_IPC2_RPMH_TCS_DISTANCE      UINT32_C(0x000002a0)
+#define TB376FC_IPC2_RPMH_IRQ_EN_OFF        UINT32_C(0x00000d00)
+#define TB376FC_IPC2_RPMH_IRQ_STAT_OFF      UINT32_C(0x00000d04)
+#define TB376FC_IPC2_RPMH_IRQ_CLR_OFF       UINT32_C(0x00000d08)
+#define TB376FC_IPC2_RPMH_MSG_WRITE_WAIT    UINT32_C(0x00010108)
+#define TB376FC_IPC2_RPMH_MSG_WRITE_FIRE    UINT32_C(0x00010008)
+#define TB376FC_IPC2_RPMH_TCS_CTRL_SYNC     (UINT32_C(1) << 16)
+#define TB376FC_IPC2_RPMH_TCS_CTRL_TRIGGER  (UINT32_C(1) << 24)
+#define TB376FC_IPC2_RPMH_CMD_STAT_ISSUED   (UINT32_C(1) << 8)
+#define TB376FC_IPC2_RPMH_CMD_STAT_COMPL    (UINT32_C(1) << 16)
+#define TB376FC_IPC2_RPMH_MAX_CMDS          UINT32_C(16)
+#define TB376FC_IPC2_RPMH_VRM_VOLT_OFF      UINT32_C(0x00000000)
+#define TB376FC_IPC2_RPMH_VRM_ENABLE_OFF    UINT32_C(0x00000004)
+#define TB376FC_IPC2_RPMH_VRM_MODE_OFF      UINT32_C(0x00000008)
+
+typedef struct Tb376fcIpc2RpmhIoOps {
+    void *ctx;
+    uint32_t (*rd32)(void *ctx, uint32_t off);
+    void (*wr32)(void *ctx, uint32_t off, uint32_t val);
+    void (*udelay)(void *ctx, uint32_t us);
+} Tb376fcIpc2RpmhIoOps;
+
+typedef struct Tb376fcIpc2RpmhCmd {
+    uint32_t addr;
+    uint32_t data;
+    bool wait;
+} Tb376fcIpc2RpmhCmd;
+
+static inline void tb376fc_ipc2_rpmh_dsb_sy(void) {
+#if defined(__arm64__) || defined(__aarch64__)
+    __asm__ volatile("dsb sy" ::: "memory");
+#else
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+}
+
+static inline bool tb376fc_ipc2_rpmh_wait_eq(
+    const Tb376fcIpc2RpmhIoOps *ops,
+    uint32_t off,
+    uint32_t expected,
+    uint32_t max_tries) {
+    uint32_t i;
+    for (i = 0U; i < max_tries; ++i) {
+        if (ops->rd32(ops->ctx, off) == expected) {
+            return true;
+        }
+        if (ops->udelay != NULL) {
+            ops->udelay(ops->ctx, 1U);
+        }
+    }
+    return false;
+}
+
+static inline void tb376fc_ipc2_rpmh_restore_irq_bit(
+    const Tb376fcIpc2RpmhIoOps *ops,
+    uint32_t tmask,
+    uint32_t orig_irq) {
+    const uint32_t cur_irq = ops->rd32(ops->ctx, TB376FC_IPC2_RPMH_IRQ_EN_OFF);
+    ops->wr32(ops->ctx, TB376FC_IPC2_RPMH_IRQ_EN_OFF, (cur_irq & ~tmask) | (orig_irq & tmask));
+}
+
+static inline bool tb376fc_ipc2_rpmh_send_active_tcs_locked(
+    const Tb376fcIpc2RpmhIoOps *ops,
+    const uint32_t *cand_tcs,
+    uint32_t cand_count,
+    const Tb376fcIpc2RpmhCmd *cmds,
+    uint32_t cmd_count,
+    uint32_t poll_limit,
+    uint32_t *out_chosen_tcs) {
+    const uint32_t limit = (poll_limit != 0U) ? poll_limit : UINT32_C(2000);
+    const uint32_t short_limit = (limit < UINT32_C(2000)) ? limit : UINT32_C(2000);
+    const uint32_t rsc_id = ops->rd32(ops->ctx, 0U);
+    if (rsc_id == 0U || rsc_id == UINT32_C(0xffffffff)) {
+        return false;
+    }
+    const bool v3 = (((rsc_id >> 16U) & UINT32_C(0xff)) > 2U);
+    const uint32_t cmd_stride   = v3 ? UINT32_C(0x18) : UINT32_C(0x14);
+    const uint32_t wait_off     = v3 ? UINT32_C(0x20) : UINT32_C(0x10);
+    const uint32_t ctrl_off     = v3 ? UINT32_C(0x24) : UINT32_C(0x14);
+    const uint32_t stat_off     = v3 ? UINT32_C(0x28) : UINT32_C(0x18);
+    const uint32_t cmd_en_off   = v3 ? UINT32_C(0x2c) : UINT32_C(0x1c);
+    const uint32_t msgid_off    = v3 ? UINT32_C(0x34) : UINT32_C(0x30);
+    const uint32_t addr_off     = v3 ? UINT32_C(0x38) : UINT32_C(0x34);
+    const uint32_t data_off     = v3 ? UINT32_C(0x3c) : UINT32_C(0x38);
+    const uint32_t cmd_stat_off = v3 ? UINT32_C(0x40) : UINT32_C(0x3c);
+
+    uint32_t chosen = UINT32_C(0xffffffff);
+    const uint32_t find_limit = (limit < UINT32_C(200)) ? limit : UINT32_C(200);
+    const uint32_t req_clr_limit = ((find_limit / 2U) < UINT32_C(100)) ? (find_limit / 2U) : UINT32_C(100);
+    uint32_t tries;
+    for (tries = 0U; tries < find_limit && chosen == UINT32_C(0xffffffff); ++tries) {
+        const bool require_trig_clear = (tries < req_clr_limit);
+        uint32_t k;
+        for (k = 0U; k < cand_count; ++k) {
+            const uint32_t t = cand_tcs[k];
+            if (t >= 8U) {
+                continue;
+            }
+            const uint32_t tb = TB376FC_IPC2_RPMH_TCS_OFFSET + (t * TB376FC_IPC2_RPMH_TCS_DISTANCE);
+            const uint32_t st = ops->rd32(ops->ctx, tb + stat_off);
+            const uint32_t ct = ops->rd32(ops->ctx, tb + ctrl_off);
+            if ((st & UINT32_C(1)) != 0U &&
+                (!require_trig_clear || (ct & TB376FC_IPC2_RPMH_TCS_CTRL_TRIGGER) == 0U)) {
+                chosen = t;
+                break;
+            }
+        }
+        if (chosen == UINT32_C(0xffffffff) && ops->udelay != NULL) {
+            ops->udelay(ops->ctx, 10U);
+        }
+    }
+    if (chosen == UINT32_C(0xffffffff)) {
+        return false;
+    }
+    if (out_chosen_tcs != NULL) {
+        *out_chosen_tcs = chosen;
+    }
+
+    const uint32_t tb = TB376FC_IPC2_RPMH_TCS_OFFSET + (chosen * TB376FC_IPC2_RPMH_TCS_DISTANCE);
+    const uint32_t tmask = UINT32_C(1) << chosen;
+
+    /* Clear stale bootloader TRIGGER/SYNC_MODE if reclaiming an IDLE slot. */
+    {
+        const uint32_t pre_ctrl = ops->rd32(ops->ctx, tb + ctrl_off);
+        if ((pre_ctrl & (TB376FC_IPC2_RPMH_TCS_CTRL_TRIGGER | TB376FC_IPC2_RPMH_TCS_CTRL_SYNC)) != 0U) {
+            const uint32_t pre_clr_trig = pre_ctrl & ~TB376FC_IPC2_RPMH_TCS_CTRL_TRIGGER;
+            const uint32_t pre_clr_both = pre_ctrl & ~(TB376FC_IPC2_RPMH_TCS_CTRL_TRIGGER | TB376FC_IPC2_RPMH_TCS_CTRL_SYNC);
+            ops->wr32(ops->ctx, tb + ctrl_off, pre_clr_trig);
+            (void)tb376fc_ipc2_rpmh_wait_eq(ops, tb + ctrl_off, pre_clr_trig, short_limit);
+            ops->wr32(ops->ctx, tb + ctrl_off, pre_clr_both);
+            (void)tb376fc_ipc2_rpmh_wait_eq(ops, tb + ctrl_off, pre_clr_both, short_limit);
+        }
+    }
+
+    ops->wr32(ops->ctx, tb + cmd_en_off, 0U);
+    if (!tb376fc_ipc2_rpmh_wait_eq(ops, tb + cmd_en_off, 0U, short_limit)) {
+        return false;
+    }
+    ops->wr32(ops->ctx, tb + wait_off, 0U);
+    if (!tb376fc_ipc2_rpmh_wait_eq(ops, tb + wait_off, 0U, short_limit)) {
+        return false;
+    }
+
+    const uint32_t orig_irq = ops->rd32(ops->ctx, TB376FC_IPC2_RPMH_IRQ_EN_OFF);
+    ops->wr32(ops->ctx, TB376FC_IPC2_RPMH_IRQ_EN_OFF, orig_irq & ~tmask);
+    ops->wr32(ops->ctx, TB376FC_IPC2_RPMH_IRQ_CLR_OFF, tmask);
+
+    uint32_t en_mask = 0U;
+    uint32_t wt_mask = 0U;
+    uint32_t wait_expected = 0U;
+    uint32_t i;
+    for (i = 0U; i < cmd_count; ++i) {
+        const uint32_t cb = tb + (i * cmd_stride);
+        ops->wr32(ops->ctx, cb + msgid_off,
+                  cmds[i].wait ? TB376FC_IPC2_RPMH_MSG_WRITE_WAIT : TB376FC_IPC2_RPMH_MSG_WRITE_FIRE);
+        ops->wr32(ops->ctx, cb + addr_off, cmds[i].addr);
+        ops->wr32(ops->ctx, cb + data_off, cmds[i].data);
+        en_mask |= (UINT32_C(1) << i);
+        if (cmds[i].wait) {
+            wt_mask |= (UINT32_C(1) << i);
+            wait_expected += 1U;
+        }
+    }
+    ops->wr32(ops->ctx, tb + wait_off, wt_mask);
+    ops->wr32(ops->ctx, tb + cmd_en_off, en_mask);
+    tb376fc_ipc2_rpmh_dsb_sy();
+
+    /* Verified qcom_rpmh.ko __tcs_set_trigger(true) with readback waits. */
+    bool prep_ok = true;
+    const uint32_t ctrl_orig = ops->rd32(ops->ctx, tb + ctrl_off);
+    const uint32_t clr_trig = ctrl_orig & ~TB376FC_IPC2_RPMH_TCS_CTRL_TRIGGER;
+    ops->wr32(ops->ctx, tb + ctrl_off, clr_trig);
+    if (!tb376fc_ipc2_rpmh_wait_eq(ops, tb + ctrl_off, clr_trig, short_limit)) {
+        prep_ok = false;
+    }
+    if (prep_ok) {
+        const uint32_t clr_both = ctrl_orig & ~(TB376FC_IPC2_RPMH_TCS_CTRL_TRIGGER | TB376FC_IPC2_RPMH_TCS_CTRL_SYNC);
+        ops->wr32(ops->ctx, tb + ctrl_off, clr_both);
+        if (!tb376fc_ipc2_rpmh_wait_eq(ops, tb + ctrl_off, clr_both, short_limit)) {
+            prep_ok = false;
+        }
+    }
+    if (prep_ok) {
+        ops->wr32(ops->ctx, tb + ctrl_off, TB376FC_IPC2_RPMH_TCS_CTRL_SYNC);
+        if (!tb376fc_ipc2_rpmh_wait_eq(ops, tb + ctrl_off, TB376FC_IPC2_RPMH_TCS_CTRL_SYNC, short_limit)) {
+            prep_ok = false;
+        }
+    }
+    if (!prep_ok) {
+        ops->wr32(ops->ctx, tb + cmd_en_off, 0U);
+        (void)tb376fc_ipc2_rpmh_wait_eq(ops, tb + cmd_en_off, 0U, short_limit);
+        ops->wr32(ops->ctx, tb + wait_off, 0U);
+        (void)tb376fc_ipc2_rpmh_wait_eq(ops, tb + wait_off, 0U, short_limit);
+        tb376fc_ipc2_rpmh_restore_irq_bit(ops, tmask, orig_irq);
+        tb376fc_ipc2_rpmh_dsb_sy();
+        return false;
+    }
+    tb376fc_ipc2_rpmh_dsb_sy();
+    ops->wr32(ops->ctx, tb + ctrl_off, TB376FC_IPC2_RPMH_TCS_CTRL_SYNC | TB376FC_IPC2_RPMH_TCS_CTRL_TRIGGER);
+    tb376fc_ipc2_rpmh_dsb_sy();
+
+    /* Mandatory 20 us post-TRIGGER delay (~384 XO cycles) before first TCS_STATUS poll so
+     * fast 3.2 GHz Oryon cores never read stale IDLE and abort an in-flight transaction. */
+    if (ops->udelay != NULL) {
+        ops->udelay(ops->ctx, 20U);
+    }
+
+    const uint32_t fallback_tries = (limit > UINT32_C(50)) ? UINT32_C(50) : (limit / 2U);
+    bool done = false;
+    for (tries = 0U; tries < limit; ++tries) {
+        const uint32_t irq_st = ops->rd32(ops->ctx, TB376FC_IPC2_RPMH_IRQ_STAT_OFF);
+        const uint32_t st = ops->rd32(ops->ctx, tb + stat_off);
+        if ((st & UINT32_C(1)) != 0U) {
+            bool all_settled = true;
+            uint32_t compl_cnt = 0U;
+            for (i = 0U; i < cmd_count; ++i) {
+                if (!cmds[i].wait) {
+                    /* Fire-and-forget (MSG_WRITE_FIRE, MSG_RESP_REQ=0): SM8735P RSC v3.0
+                     * sets ISSUED=1 on dispatch and never sets COMPL=1 because no ack is requested. */
+                    continue;
+                }
+                const uint32_t cb = tb + (i * cmd_stride);
+                const uint32_t cst = ops->rd32(ops->ctx, cb + cmd_stat_off);
+                if ((cst & (TB376FC_IPC2_RPMH_CMD_STAT_ISSUED | TB376FC_IPC2_RPMH_CMD_STAT_COMPL)) ==
+                    TB376FC_IPC2_RPMH_CMD_STAT_ISSUED) {
+                    all_settled = false;
+                    break;
+                }
+                if ((cst & TB376FC_IPC2_RPMH_CMD_STAT_COMPL) != 0U) {
+                    compl_cnt += 1U;
+                }
+            }
+            const bool all_wait_compl = (wait_expected > 0U) && (compl_cnt == wait_expected);
+            const bool confirmed =
+                ((irq_st & tmask) != 0U) || all_wait_compl || (tries >= fallback_tries);
+            if (all_settled && confirmed) {
+                if (ops->udelay != NULL) {
+                    ops->udelay(ops->ctx, 5U);
+                }
+                if ((ops->rd32(ops->ctx, tb + stat_off) & UINT32_C(1)) != 0U) {
+                    done = true;
+                    break;
+                }
+            }
+        }
+        if (ops->udelay != NULL) {
+            ops->udelay(ops->ctx, 10U);
+        }
+    }
+
+    /* Verified qcom_rpmh.ko tcs_tx_done teardown: clear TRIGGER/SYNC, CMD_EN=0, WAIT=0, IRQ_CLR. */
+    if (done) {
+        const uint32_t cur_ctrl = ops->rd32(ops->ctx, tb + ctrl_off);
+        const uint32_t td_trig = cur_ctrl & ~TB376FC_IPC2_RPMH_TCS_CTRL_TRIGGER;
+        const uint32_t td_both = cur_ctrl & ~(TB376FC_IPC2_RPMH_TCS_CTRL_TRIGGER | TB376FC_IPC2_RPMH_TCS_CTRL_SYNC);
+        ops->wr32(ops->ctx, tb + ctrl_off, td_trig);
+        (void)tb376fc_ipc2_rpmh_wait_eq(ops, tb + ctrl_off, td_trig, short_limit);
+        ops->wr32(ops->ctx, tb + ctrl_off, td_both);
+        (void)tb376fc_ipc2_rpmh_wait_eq(ops, tb + ctrl_off, td_both, short_limit);
+        ops->wr32(ops->ctx, tb + cmd_en_off, 0U);
+        (void)tb376fc_ipc2_rpmh_wait_eq(ops, tb + cmd_en_off, 0U, short_limit);
+        ops->wr32(ops->ctx, tb + wait_off, 0U);
+        (void)tb376fc_ipc2_rpmh_wait_eq(ops, tb + wait_off, 0U, short_limit);
+    }
+    ops->wr32(ops->ctx, TB376FC_IPC2_RPMH_IRQ_CLR_OFF, tmask);
+    tb376fc_ipc2_rpmh_restore_irq_bit(ops, tmask, orig_irq);
+    tb376fc_ipc2_rpmh_dsb_sy();
+    return done;
+}
+
+static inline bool tb376fc_ipc2_rpmh_send_active_tcs(
+    const Tb376fcIpc2RpmhIoOps *ops,
+    const uint32_t *cand_tcs,
+    uint32_t cand_count,
+    const Tb376fcIpc2RpmhCmd *cmds,
+    uint32_t cmd_count,
+    uint32_t poll_limit,
+    uint32_t *out_chosen_tcs) {
+    if (out_chosen_tcs != NULL) {
+        *out_chosen_tcs = UINT32_C(0xffffffff);
+    }
+    if (ops == NULL || ops->rd32 == NULL || ops->wr32 == NULL ||
+        cand_tcs == NULL || cand_count == 0U ||
+        cmds == NULL || cmd_count == 0U || cmd_count > TB376FC_IPC2_RPMH_MAX_CMDS) {
+        return false;
+    }
+    if (&tb376fc_rpmh_drv2_lock != NULL) {
+        tb376fc_rpmh_drv2_lock();
+    }
+    const bool ok = tb376fc_ipc2_rpmh_send_active_tcs_locked(
+        ops, cand_tcs, cand_count, cmds, cmd_count, poll_limit, out_chosen_tcs);
+    if (&tb376fc_rpmh_drv2_unlock != NULL) {
+        tb376fc_rpmh_drv2_unlock();
+    }
+    return ok;
+}
+
+/* SM8735P proven 3x 1-cmd Active TCS VRM rail sequence: VOLT (+0x0) -> MODE (+0x8) -> ENABLE (+0x4). */
+static inline int tb376fc_ipc2_rpmh_vote_vrm_rail(
+    const Tb376fcIpc2RpmhIoOps *ops,
+    const uint32_t *cand_tcs,
+    uint32_t cand_count,
+    uint32_t vrm_base,
+    uint32_t mv,
+    uint32_t mode,
+    bool enable,
+    uint32_t poll_limit) {
+    if (ops == NULL || ops->rd32 == NULL || ops->wr32 == NULL ||
+        cand_tcs == NULL || cand_count == 0U) {
+        return -1;
+    }
+    const Tb376fcIpc2RpmhCmd seq[3] = {
+        { vrm_base + TB376FC_IPC2_RPMH_VRM_VOLT_OFF,   mv,                true },
+        { vrm_base + TB376FC_IPC2_RPMH_VRM_MODE_OFF,   mode,              true },
+        { vrm_base + TB376FC_IPC2_RPMH_VRM_ENABLE_OFF, enable ? 1U : 0U,  true }
+    };
+    uint32_t step;
+    for (step = 0U; step < 3U; ++step) {
+        if (!tb376fc_ipc2_rpmh_send_active_tcs(
+                ops, cand_tcs, cand_count, &seq[step], 1U, poll_limit, NULL)) {
+            return -7 - (int)step;
+        }
+    }
+    return 0;
+}
+
 #ifdef __cplusplus
 }
 #endif

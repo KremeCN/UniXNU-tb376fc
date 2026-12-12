@@ -1252,10 +1252,12 @@ void testSuite11RpmhActiveTcs() {
                             m->cmdStatus[t][2] = 0U;
                             return (m->statusReadsAfterTrigger == 2U) ? 1U : 0U;
                         }
-                        // Completed cleanly!
+                        // Completed cleanly! Match real SM8735P RSC v3.0 silicon: only wait-flagged
+                        // commands set COMPL; fire-and-forget (CN0, wait=false) stays ISSUED only.
                         m->irqStatus |= (1U << t);
                         for (uint32_t i = 0U; i < 3U; ++i) {
-                            m->cmdStatus[t][i] = TB376FC_RPMH_CMD_STAT_ISSUED | TB376FC_RPMH_CMD_STAT_COMPL;
+                            m->cmdStatus[t][i] = TB376FC_RPMH_CMD_STAT_ISSUED |
+                                (((m->waitForCmpl[t] & (1U << i)) != 0U) ? TB376FC_RPMH_CMD_STAT_COMPL : 0U);
                         }
                         return 1U;
                     }
@@ -1343,6 +1345,7 @@ void testSuite11RpmhActiveTcs() {
         assert(rsc.sawFiveUsConfirmDelay);
         assert(rsc.statusReadsAfterTrigger >= rsc.completeAfterStatusReads + 1U);
         assert(res.cmdStatus[0] == (TB376FC_RPMH_CMD_STAT_ISSUED | TB376FC_RPMH_CMD_STAT_COMPL));
+        assert(res.cmdStatus[1] == TB376FC_RPMH_CMD_STAT_ISSUED);
         assert(res.cmdStatus[2] == (TB376FC_RPMH_CMD_STAT_ISSUED | TB376FC_RPMH_CMD_STAT_COMPL));
         assert(rsc.control[0] == 0U);
         assert(rsc.cmdEnable[0] == 0U);

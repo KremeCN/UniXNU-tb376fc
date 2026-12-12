@@ -4,6 +4,7 @@
 // Strictly -mgeneral-regs-only, 0 FP/SIMD, 0 dc zva, 0 __mod_init_func, 0 WC-unsafe builtins.
 #include "Tb376fcMicTxInternal.h"
 #include "Tb376fcStandbyTier1.h"
+#include "Tb376fcQcomIpcSmmu.h"
 
 extern "C" {
 volatile int32_t  tb376fc_mic_status = 0;
@@ -444,78 +445,28 @@ static inline void micRscWr(uintptr_t base, uint32_t off, uint32_t val) {
 #endif
 }
 
-static bool micRscWaitEq(uintptr_t base, uint32_t off, uint32_t want, uint32_t iters) {
-    for (uint32_t i = 0u; i < iters; ++i) {
-        if (micRscRd(base, off) == want) return true;
-        IODelay(1u);
-    }
-    return false;
+static uint32_t micRscRdCb(void *ctx, uint32_t off) {
+    return micRscRd(reinterpret_cast<uintptr_t>(ctx), off);
+}
+
+static void micRscWrCb(void *ctx, uint32_t off, uint32_t val) {
+    micRscWr(reinterpret_cast<uintptr_t>(ctx), off, val);
+}
+
+static void micRscDelayCb(void *, uint32_t us) {
+    IODelay(us);
 }
 
 static int voteOneVrmRail(uintptr_t rscVa, uint32_t vrmBase, uint32_t mv, uint32_t mode) {
-    const uint32_t rscId = micRscRd(rscVa, 0x0000u);
-    if (rscId == 0u || rscId == 0xffffffffu) return -3;
-    const bool v3 = (((rscId >> 16) & 0xffu) > 2u);
-    const uint32_t cmdStride = v3 ? 0x18u : 0x14u;
-    const uint32_t waitOff   = v3 ? 0x20u : 0x10u;
-    const uint32_t ctrlOff   = v3 ? 0x24u : 0x14u;
-    const uint32_t statOff   = v3 ? 0x28u : 0x18u;
-    const uint32_t cmdEnOff  = v3 ? 0x2cu : 0x1cu;
-    const uint32_t msgIdOff  = v3 ? 0x34u : 0x30u;
-    const uint32_t addrOff   = v3 ? 0x38u : 0x34u;
-    const uint32_t dataOff   = v3 ? 0x3cu : 0x38u;
-    /* VRM: +0x0 VOLTAGE(mV), +0x4 ENABLE=1, +0x8 MODE (4=NPM, 2=AUTO) */
-    const uint32_t addrs[3] = { vrmBase + 0u, vrmBase + 4u, vrmBase + 8u };
-    const uint32_t datas[3] = { mv,           1u,           mode };
-    const uint32_t candTcs[4] = { 4u, 3u, 1u, 0u };
-    uint32_t chosen = 0xffffffffu;
-    for (uint32_t attempt = 0u; attempt < 5u && chosen == 0xffffffffu; ++attempt) {
-        for (uint32_t k = 0u; k < 4u; ++k) {
-            if ((micRscRd(rscVa, 0x0d00u + candTcs[k] * 0x02a0u + statOff) & 1u) != 0u) {
-                chosen = candTcs[k];
-                break;
-            }
-        }
-        if (chosen == 0xffffffffu) IOSleep(2u);
-    }
-    if (chosen == 0xffffffffu) return -4;
-    const uint32_t tcsOff = 0x0d00u + chosen * 0x02a0u;
-    const uint32_t tcsMask = 1u << chosen;
-    micRscWr(rscVa, tcsOff + cmdEnOff, 0u);
-    if (!micRscWaitEq(rscVa, tcsOff + cmdEnOff, 0u, 50000u)) return -5;
-    micRscWr(rscVa, tcsOff + waitOff, 0u);
-    if (!micRscWaitEq(rscVa, tcsOff + waitOff, 0u, 50000u)) return -6;
-    const uint32_t origIrq = micRscRd(rscVa, 0x0d00u);
-    micRscWr(rscVa, 0x0d00u, origIrq & ~tcsMask);
-    micRscWr(rscVa, 0x0d08u, tcsMask);
-    for (uint32_t i = 0u; i < 3u; ++i) {
-        const uint32_t cOff = tcsOff + i * cmdStride;
-        micRscWr(rscVa, cOff + msgIdOff, 0x00010108u);
-        micRscWr(rscVa, cOff + addrOff, addrs[i]);
-        micRscWr(rscVa, cOff + dataOff, datas[i]);
-    }
-    micRscWr(rscVa, tcsOff + waitOff, 0x7u);
-    micRscWr(rscVa, tcsOff + cmdEnOff, 0x7u);
-    const uint32_t ctrlOrig = micRscRd(rscVa, tcsOff + ctrlOff);
-    micRscWr(rscVa, tcsOff + ctrlOff, ctrlOrig & ~(1u << 24));
-    (void)micRscWaitEq(rscVa, tcsOff + ctrlOff, ctrlOrig & ~(1u << 24), 50000u);
-    micRscWr(rscVa, tcsOff + ctrlOff, ctrlOrig & ~((1u << 24) | (1u << 16)));
-    (void)micRscWaitEq(rscVa, tcsOff + ctrlOff, ctrlOrig & ~((1u << 24) | (1u << 16)), 50000u);
-    micRscWr(rscVa, tcsOff + ctrlOff, (1u << 16));
-    (void)micRscWaitEq(rscVa, tcsOff + ctrlOff, (1u << 16), 50000u);
-    micRscWr(rscVa, tcsOff + ctrlOff, (1u << 16) | (1u << 24));
-    bool done = false;
-    for (uint32_t i = 0u; i < 100000u; ++i) {
-        if ((micRscRd(rscVa, tcsOff + statOff) & 1u) != 0u) { done = true; break; }
-        IODelay(1u);
-    }
-    micRscWr(rscVa, 0x0d08u, tcsMask);
-    if (done) {
-        micRscWr(rscVa, tcsOff + cmdEnOff, 0u);
-        (void)micRscWaitEq(rscVa, tcsOff + cmdEnOff, 0u, 2000u);
-    }
-    micRscWr(rscVa, 0x0d00u, origIrq);
-    return done ? 0 : -7;
+    if (!rscVa) return -3;
+    Tb376fcIpc2RpmhIoOps io{};
+    io.ctx = reinterpret_cast<void *>(rscVa);
+    io.rd32 = micRscRdCb;
+    io.wr32 = micRscWrCb;
+    io.udelay = micRscDelayCb;
+    /* SM8735P proven 3x 1-cmd Active TCS sequence: VOLT (+0x0) -> MODE (+0x8) -> ENABLE (+0x4). */
+    static const uint32_t kCandTcs[4] = { 4u, 3u, 1u, 0u };
+    return tb376fc_ipc2_rpmh_vote_vrm_rail(&io, kCandTcs, 4u, vrmBase, mv, mode, true, 5000u);
 }
 
 static int voteWcdBobb1Rail(MicRuntime *rt) {

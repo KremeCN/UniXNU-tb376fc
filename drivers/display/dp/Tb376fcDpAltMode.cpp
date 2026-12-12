@@ -1699,6 +1699,19 @@ extern "C" int tb376fc_dp_geni_i2c_read_reg8(
 // ============================================================================
 // 3. Oryon-Safe Apps RSC DRV2 (0x17a20000) RPMh Active TCS Sender & Clocks / GDSC / TCSRCC
 // ============================================================================
+#ifndef TB376FC_RPMH_DRV2_LOCK_DECLARED
+#define TB376FC_RPMH_DRV2_LOCK_DECLARED 1
+extern "C" {
+#if defined(__APPLE__)
+extern void tb376fc_rpmh_drv2_lock(void) __attribute__((weak_import));
+extern void tb376fc_rpmh_drv2_unlock(void) __attribute__((weak_import));
+#else
+extern void tb376fc_rpmh_drv2_lock(void) __attribute__((weak));
+extern void tb376fc_rpmh_drv2_unlock(void) __attribute__((weak));
+#endif
+}
+#endif
+
 namespace {
 
 constexpr uint32_t kDpRpmhTcsOffset        = UINT32_C(0x00000d00);
@@ -1753,22 +1766,11 @@ bool dpRpmhWaitEq(const Tb376fcDpMmioOps *mmio, uint64_t pa, uint32_t expected, 
     return false;
 }
 
-} // namespace
-
-extern "C" int tb376fc_dp_rpmh_send_active_batch(
+static int dpRpmhSendActiveBatchLocked(
     const Tb376fcDpMmioOps *mmio,
     const uint32_t *addrs,
     const uint32_t *datas,
     uint32_t count) {
-    if (!mmio || !mmio->read32 || !mmio->write32 || !addrs || !datas || count == 0U || count > 4U) {
-        return TB376FC_DP_ERR_ARG;
-    }
-    for (uint32_t i = 0U; i < count; ++i) {
-        if (!dpRpmhValidateCmd(addrs[i], datas[i])) {
-            return TB376FC_DP_ERR_FORBIDDEN_RAIL;
-        }
-    }
-
     uint32_t rscId = 0U;
     if (dpSafeRead32(mmio, TB376FC_DP_RPMH_DRV2_PA, &rscId, true) != TB376FC_DP_OK ||
         rscId == 0U || rscId == UINT32_C(0xffffffff)) {
@@ -1941,6 +1943,31 @@ extern "C" int tb376fc_dp_rpmh_send_active_batch(
     restoreIrqBit();
     doDsb(mmio);
     return done ? TB376FC_DP_OK : TB376FC_DP_ERR_TIMEOUT;
+}
+
+} // namespace
+
+extern "C" int tb376fc_dp_rpmh_send_active_batch(
+    const Tb376fcDpMmioOps *mmio,
+    const uint32_t *addrs,
+    const uint32_t *datas,
+    uint32_t count) {
+    if (!mmio || !mmio->read32 || !mmio->write32 || !addrs || !datas || count == 0U || count > 4U) {
+        return TB376FC_DP_ERR_ARG;
+    }
+    for (uint32_t i = 0U; i < count; ++i) {
+        if (!dpRpmhValidateCmd(addrs[i], datas[i])) {
+            return TB376FC_DP_ERR_FORBIDDEN_RAIL;
+        }
+    }
+    if (&tb376fc_rpmh_drv2_lock != nullptr) {
+        tb376fc_rpmh_drv2_lock();
+    }
+    const int rc = dpRpmhSendActiveBatchLocked(mmio, addrs, datas, count);
+    if (&tb376fc_rpmh_drv2_unlock != nullptr) {
+        tb376fc_rpmh_drv2_unlock();
+    }
+    return rc;
 }
 
 extern "C" int tb376fc_dp_rpmh_vote_vrm_mmio(

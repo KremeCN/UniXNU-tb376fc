@@ -1,12 +1,17 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Lenovo Xiaoxin Pad Pro 13 (Lenovo TB376FC, Qualcomm SM8735 / TUNAP)
 // Shared Qualcomm IPC (RPMh/SMEM/GLINK/IPCC) & 32-bit Stage-1 SMMU Foundation
+#define TB376FC_RPMH_DRV2_LOCK_STRONG_DECL 1
 #include "Tb376fcQcomIpcSmmu.h"
 
 #if !defined(TB376FC_IPC2_HOST_TEST) || !TB376FC_IPC2_HOST_TEST
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
+#include <libkern/OSAtomic.h>
 #include <pexpert/pexpert.h>
+#else
+#include <pthread.h>
 #endif
 
 extern "C" {
@@ -967,11 +972,19 @@ extern "C" int tb376fc_ipc2_pas_boot_image(
 
 namespace {
 
+static inline bool isValidSmemCacheline(uint32_t cacheline) {
+    return (cacheline == 0u) ||
+           (cacheline <= 4096u && (cacheline & (cacheline - 1u)) == 0u);
+}
+
 static inline uint32_t cachedHdrStride(uint32_t cacheline) {
+    if (!isValidSmemCacheline(cacheline)) {
+        return 0u;
+    }
     if (cacheline <= 16u) {
         return 16u;
     }
-    return (16u + cacheline - 1u) & ~(cacheline - 1u);
+    return cacheline;
 }
 
 static bool parsePartHdr(
@@ -985,7 +998,8 @@ static bool parsePartHdr(
     uint32_t cacheline,
     Tb376fcIpc2SmemPart *out) {
     zeroMem(out, sizeof(*out));
-    if (size < 32u || static_cast<uint64_t>(offset) > smemBytes ||
+    if (!isValidSmemCacheline(cacheline) ||
+        size < 32u || static_cast<uint64_t>(offset) > smemBytes ||
         static_cast<uint64_t>(size) > smemBytes - static_cast<uint64_t>(offset)) {
         return false;
     }
@@ -1057,6 +1071,9 @@ static int scanPartForItem(
     // 2. Scan cached items backward from partSize down to offset_free_cached (Linux smem.c verified:
     //    phdr_to_next_cached_entry = p - e->size - e->padding_hdr - ALIGN(sizeof(*e), cacheline)).
     const uint64_t stride = cachedHdrStride(part->cacheline);
+    if (stride == 0ull) {
+        return TB376FC_IPC2_ERR_FORMAT;
+    }
     const uint64_t floor = part->offset_free_cached;
     if (partSize >= floor + stride) {
         uint64_t hdrPos = partSize - stride;
@@ -1387,6 +1404,10 @@ extern "C" int tb376fc_ipc2_smem_alloc_item(
             return TB376FC_IPC2_OK;
         } else {
             const uint32_t cl = cachedHdrStride(targetPart.cacheline);
+            if (cl == 0u) {
+                releaseTcsrMutex(hwlock_ops);
+                return TB376FC_IPC2_ERR_FORMAT;
+            }
             if (size > UINT32_MAX - (2u * cl)) {
                 releaseTcsrMutex(hwlock_ops);
                 return TB376FC_IPC2_ERR_OVERFLOW;
@@ -1597,32 +1618,54 @@ extern "C" int tb376fc_ipc2_ipcc_register_route(
         return TB376FC_IPC2_ERR_ARG;
     }
     Tb376fcIpc2IpccRoute *slot = nullptr;
+    bool wasActive = false;
     for (uint32_t i = 0u; i < TB376FC_IPC2_IPCC_MAX_ROUTES; ++i) {
-        if (disp->routes[i].active &&
+        const bool isActive = __atomic_load_n(&disp->routes[i].active, __ATOMIC_ACQUIRE);
+        if (isActive &&
             disp->routes[i].client_id == client_id &&
             disp->routes[i].signal_id == signal_id) {
             slot = &disp->routes[i];
+            wasActive = true;
             break;
         }
-        if (!slot && !disp->routes[i].active) {
+        if (!slot && !isActive) {
             slot = &disp->routes[i];
         }
     }
     if (!slot) {
         return TB376FC_IPC2_ERR_NO_SPACE;
     }
-    if (ops) {
-        const int rc = tb376fc_ipc2_ipcc_set_rx_enable(ops, client_id, signal_id, true);
-        if (rc != TB376FC_IPC2_OK) {
-            return rc;
-        }
+    const Tb376fcIpc2IpccRoute prev = *slot;
+    if (wasActive) {
+        __atomic_store_n(&slot->active, false, __ATOMIC_RELEASE);
     }
-    slot->active = true;
     slot->client_id = client_id;
     slot->signal_id = signal_id;
     slot->handler = handler;
     slot->user_ctx = user_ctx;
     slot->hit_count = 0u;
+    __atomic_store_n(&slot->active, true, __ATOMIC_RELEASE);
+    if (ops) {
+        const int rc = tb376fc_ipc2_ipcc_set_rx_enable(ops, client_id, signal_id, true);
+        if (rc != TB376FC_IPC2_OK) {
+            __atomic_store_n(&slot->active, false, __ATOMIC_RELEASE);
+            if (wasActive) {
+                slot->client_id = prev.client_id;
+                slot->signal_id = prev.signal_id;
+                slot->handler = prev.handler;
+                slot->user_ctx = prev.user_ctx;
+                slot->hit_count = prev.hit_count;
+                __atomic_store_n(&slot->active, true, __ATOMIC_RELEASE);
+            } else {
+                slot->client_id = 0u;
+                slot->signal_id = 0u;
+                slot->handler = nullptr;
+                slot->user_ctx = nullptr;
+                slot->hit_count = 0u;
+            }
+            return rc;
+        }
+    }
     return TB376FC_IPC2_OK;
 }
 
@@ -1666,13 +1709,17 @@ extern "C" int tb376fc_ipc2_ipcc_dispatch_rx(
         disp->last_signal_id = sid;
         bool matched = false;
         for (uint32_t i = 0u; i < TB376FC_IPC2_IPCC_MAX_ROUTES; ++i) {
-            if (disp->routes[i].active &&
+            if (__atomic_load_n(&disp->routes[i].active, __ATOMIC_ACQUIRE) &&
                 disp->routes[i].client_id == cid &&
                 disp->routes[i].signal_id == sid) {
-                disp->routes[i].hit_count += 1u;
-                disp->handled_irqs += 1u;
-                disp->routes[i].handler(disp->routes[i].user_ctx, cid, sid);
-                matched = true;
+                Tb376fcIpc2IpccRxFn fn = disp->routes[i].handler;
+                void *ctx = disp->routes[i].user_ctx;
+                if (fn) {
+                    disp->routes[i].hit_count += 1u;
+                    disp->handled_irqs += 1u;
+                    fn(ctx, cid, sid);
+                    matched = true;
+                }
                 break;
             }
         }
@@ -2537,7 +2584,7 @@ extern "C" int tb376fc_ipc2_glink_poll_rx(
         }
         const uint32_t chunkSize = rdLe32(meta + 0u);
         const uint32_t leftSize = rdLe32(meta + 4u);
-        if (chunkSize > xprt->rx_fifo.size) {
+        if (chunkSize > xprt->rx_fifo.size || chunkSize > UINT32_MAX - 24u) {
             return TB376FC_IPC2_ERR_FORMAT;
         }
         const uint32_t wireLen = tb376fc_ipc2_glink_align8(16u + chunkSize);
@@ -2556,6 +2603,7 @@ extern "C" int tb376fc_ipc2_glink_poll_rx(
         out_event->chunk_size = chunkSize;
         out_event->left_size = leftSize;
 
+        int rxStatus = TB376FC_IPC2_OK;
         if (cmd == TB376FC_IPC2_GLINK_CMD_TX_DATA && leftSize == 0u && (!ch || !ch->reasm_active)) {
             out_event->message_size = chunkSize;
             out_event->message_complete = true;
@@ -2563,51 +2611,73 @@ extern "C" int tb376fc_ipc2_glink_poll_rx(
                 const uint32_t toCopy = (chunkSize <= payload_cap) ? chunkSize : payload_cap;
                 rc = tb376fc_ipc2_glink_fifo_peek(&xprt->rx_fifo, 16u, payload_out, toCopy);
                 if (rc != TB376FC_IPC2_OK) {
-                    return rc;
+                    rxStatus = rc;
+                } else {
+                    out_event->payload_copied = toCopy;
                 }
-                out_event->payload_copied = toCopy;
             }
         } else if (ch) {
             if (cmd == TB376FC_IPC2_GLINK_CMD_TX_DATA) {
                 if (chunkSize > TB376FC_IPC2_GLINK_REASM_CAP ||
                     leftSize > TB376FC_IPC2_GLINK_REASM_CAP - chunkSize) {
-                    return TB376FC_IPC2_ERR_OVERFLOW;
+                    ch->reasm_active = false;
+                    ch->reasm_len = 0u;
+                    ch->reasm_expected_left = 0u;
+                    rxStatus = TB376FC_IPC2_ERR_OVERFLOW;
+                } else {
+                    ch->reasm_active = true;
+                    ch->reasm_iid = param2;
+                    ch->reasm_len = 0u;
+                    ch->reasm_expected_left = chunkSize + leftSize;
                 }
-                ch->reasm_active = true;
-                ch->reasm_iid = param2;
-                ch->reasm_len = 0u;
-                ch->reasm_expected_left = chunkSize + leftSize;
             } else {
                 if (!ch->reasm_active || ch->reasm_iid != param2 ||
-                    chunkSize + leftSize != ch->reasm_expected_left) {
-                    return TB376FC_IPC2_ERR_FORMAT;
+                    leftSize > ch->reasm_expected_left ||
+                    chunkSize != ch->reasm_expected_left - leftSize) {
+                    ch->reasm_active = false;
+                    ch->reasm_len = 0u;
+                    ch->reasm_expected_left = 0u;
+                    rxStatus = TB376FC_IPC2_ERR_FORMAT;
                 }
             }
-            if (chunkSize > TB376FC_IPC2_GLINK_REASM_CAP - ch->reasm_len) {
-                return TB376FC_IPC2_ERR_OVERFLOW;
-            }
-            rc = tb376fc_ipc2_glink_fifo_peek(
-                &xprt->rx_fifo, 16u, ch->reasm_buf + ch->reasm_len, chunkSize);
-            if (rc != TB376FC_IPC2_OK) {
-                return rc;
-            }
-            ch->reasm_len += chunkSize;
-            ch->reasm_expected_left = leftSize;
-            if (leftSize == 0u) {
-                out_event->message_size = ch->reasm_len;
-                out_event->message_complete = true;
-                if (payload_out && payload_cap > 0u) {
-                    const uint32_t toCopy = (ch->reasm_len <= payload_cap) ? ch->reasm_len : payload_cap;
-                    copyMem(payload_out, ch->reasm_buf, toCopy);
-                    out_event->payload_copied = toCopy;
-                }
+            if (rxStatus == TB376FC_IPC2_OK &&
+                chunkSize > TB376FC_IPC2_GLINK_REASM_CAP - ch->reasm_len) {
                 ch->reasm_active = false;
+                ch->reasm_len = 0u;
+                ch->reasm_expected_left = 0u;
+                rxStatus = TB376FC_IPC2_ERR_OVERFLOW;
+            }
+            if (rxStatus == TB376FC_IPC2_OK) {
+                rc = tb376fc_ipc2_glink_fifo_peek(
+                    &xprt->rx_fifo, 16u, ch->reasm_buf + ch->reasm_len, chunkSize);
+                if (rc != TB376FC_IPC2_OK) {
+                    ch->reasm_active = false;
+                    ch->reasm_len = 0u;
+                    ch->reasm_expected_left = 0u;
+                    rxStatus = rc;
+                } else {
+                    ch->reasm_len += chunkSize;
+                    ch->reasm_expected_left = leftSize;
+                    if (leftSize == 0u) {
+                        out_event->message_size = ch->reasm_len;
+                        out_event->message_complete = true;
+                        if (payload_out && payload_cap > 0u) {
+                            const uint32_t toCopy = (ch->reasm_len <= payload_cap) ? ch->reasm_len : payload_cap;
+                            copyMem(payload_out, ch->reasm_buf, toCopy);
+                            out_event->payload_copied = toCopy;
+                        }
+                        ch->reasm_active = false;
+                    }
+                }
             }
         }
 
+        // Always consume the complete wire frame so a single oversized/malformed packet never wedges rx_fifo.
         (void)tb376fc_ipc2_glink_fifo_pop(&xprt->rx_fifo, nullptr, wireLen);
-        xprt->rx_packets += 1u;
-        return TB376FC_IPC2_OK;
+        if (rxStatus == TB376FC_IPC2_OK) {
+            xprt->rx_packets += 1u;
+        }
+        return rxStatus;
     }
 
     (void)tb376fc_ipc2_glink_fifo_pop(&xprt->rx_fifo, nullptr, 8u);
@@ -3323,7 +3393,6 @@ extern "C" int tb376fc_ipc2_smmu_alloc_and_map(
     if (rc != TB376FC_IPC2_OK) {
         return rc;
     }
-    dom->alloc_cursor = ((foundIova + bytes) < dom->iova_end) ? (foundIova + bytes) : dom->iova_start;
 
     if (ops && dom->hw_programmed) {
         if (ops->cache_clean) {
@@ -3331,9 +3400,14 @@ extern "C" int tb376fc_ipc2_smmu_alloc_and_map(
         }
         rc = tb376fc_ipc2_smmu_tlb_sync(ops, dom);
         if (rc != TB376FC_IPC2_OK) {
+            (void)tb376fc_ipc2_smmu_unmap_range(dom, nullptr, foundIova, bytes);
+            if (ops->cache_clean) {
+                ops->cache_clean(ops->ctx, dom->pool_virt, dom->pool_phys, dom->pool_bytes);
+            }
             return rc;
         }
     }
+    dom->alloc_cursor = ((foundIova + bytes) < dom->iova_end) ? (foundIova + bytes) : dom->iova_start;
     *out_iova = foundIova;
     return TB376FC_IPC2_OK;
 }
@@ -3808,15 +3882,42 @@ extern "C" int tb376fc_ipc2_smmu_program_bank(
         const uint32_t slot = static_cast<uint32_t>(dom->sids[i].smr_slot);
         const uint32_t sid = dom->sids[i].sid;
         const uint32_t mask = dom->sids[i].mask;
-        const uint32_t smrVal = snap.use_exids
-            ? (((mask & 0xffffu) << 16) | (sid & 0xffffu))
-            : ((1u << 31) | ((mask & 0x7fffu) << 16) | (sid & 0x7fffu));
-        const uint32_t s2crVal = (snap.use_exids ? (1u << 10) : 0u) | (dom->bank & 0xffu);
-        if ((rc = mmioWrite32(ops, TB376FC_IPC2_SMMU_APPS_BASE + TB376FC_IPC2_SMMU_GR0_S2CR_BASE + 4ull * slot, s2crVal)) != TB376FC_IPC2_OK ||
-            (rc = mmioWrite32(ops, TB376FC_IPC2_SMMU_APPS_BASE + TB376FC_IPC2_SMMU_GR0_SMR_BASE + 4ull * slot, smrVal)) != TB376FC_IPC2_OK) {
-            return rc;
+        const uint64_t s2crPa = TB376FC_IPC2_SMMU_APPS_BASE + TB376FC_IPC2_SMMU_GR0_S2CR_BASE + 4ull * slot;
+        const uint64_t smrPa = TB376FC_IPC2_SMMU_APPS_BASE + TB376FC_IPC2_SMMU_GR0_SMR_BASE + 4ull * slot;
+        if (snap.use_exids) {
+            // Under EXIDS=1, S2CR[10] (EXIDVALID) is the slot valid bit: disable -> dsb -> write SMR -> dsb -> enable.
+            const uint32_t s2crDisable = dom->bank & 0xffu;
+            const uint32_t smrVal = ((mask & 0xffffu) << 16) | (sid & 0xffffu);
+            const uint32_t s2crEnable = (1u << 10) | (dom->bank & 0xffu);
+            if ((rc = mmioWrite32(ops, s2crPa, s2crDisable)) != TB376FC_IPC2_OK) {
+                return rc;
+            }
+            mmioDsb(ops);
+            if ((rc = mmioWrite32(ops, smrPa, smrVal)) != TB376FC_IPC2_OK) {
+                return rc;
+            }
+            mmioDsb(ops);
+            if ((rc = mmioWrite32(ops, s2crPa, s2crEnable)) != TB376FC_IPC2_OK) {
+                return rc;
+            }
+            mmioDsb(ops);
+        } else {
+            // Under EXIDS=0, SMR[31] is the slot valid bit: disable SMR -> dsb -> write S2CR -> dsb -> enable SMR.
+            const uint32_t s2crVal = dom->bank & 0xffu;
+            const uint32_t smrVal = (1u << 31) | ((mask & 0x7fffu) << 16) | (sid & 0x7fffu);
+            if ((rc = mmioWrite32(ops, smrPa, 0u)) != TB376FC_IPC2_OK) {
+                return rc;
+            }
+            mmioDsb(ops);
+            if ((rc = mmioWrite32(ops, s2crPa, s2crVal)) != TB376FC_IPC2_OK) {
+                return rc;
+            }
+            mmioDsb(ops);
+            if ((rc = mmioWrite32(ops, smrPa, smrVal)) != TB376FC_IPC2_OK) {
+                return rc;
+            }
+            mmioDsb(ops);
         }
-        mmioDsb(ops);
     }
 
     uint32_t postSgfsr = 0u;
@@ -3912,16 +4013,41 @@ struct XnuIpc2State {
     uint64_t smmuPageSize;
     uint32_t smmuGlobalPages;
     bool coreMapped;
+    bool opsPublished;
     bool allowWrites;
     bool activeReady;
     bool probeValid;
+    bool initAttempted;
+    int initRc;
     Tb376fcIpc2MmioOps exposedMmioOps;
     Tb376fcIpc2SmcOps exposedSmcOps;
     Tb376fcIpc2ProbeReport lastReport;
 };
 
 static XnuIpc2State gIpc2State;
-static uint32_t gIpc2InitLock = 0u;
+static uint32_t gIpc2InitState = 0u;
+static IOLock * volatile gIpc2InitLock = nullptr;
+static IOLock * volatile gRpmhDrv2Lock = nullptr;
+
+static IOLock *ensureSingletonLock(IOLock * volatile *slot) {
+    IOLock *lk = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+    if (lk != nullptr) {
+        return lk;
+    }
+    IOLock *cand = IOLockAlloc();
+    if (cand == nullptr) {
+        return nullptr;
+    }
+    if (OSCompareAndSwapPtr(nullptr, cand, reinterpret_cast<void * volatile *>(slot))) {
+        return cand;
+    }
+    IOLockFree(cand);
+    return __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+}
+
+static IOLock *ensureRpmhDrv2Lock(void) {
+    return ensureSingletonLock(&gRpmhDrv2Lock);
+}
 
 static bool mapWindow(uint64_t pa, uint64_t bytes, IOOptionBits cacheMode, Ipc2Window *out) {
     zeroMem(out, sizeof(*out));
@@ -4158,35 +4284,43 @@ static Tb376fcIpc2Mode queryXnuBootArgs(void) {
     return TB376FC_IPC2_MODE_OFF;
 }
 
-static int executeXnuProbe(bool wantActive) {
+static int executeXnuInitLocked(bool wantActive) {
+    if (gIpc2State.initAttempted) {
+        return gIpc2State.initRc;
+    }
     if (!ensureCoreWindows(&gIpc2State, wantActive)) {
+        gIpc2State.initRc = TB376FC_IPC2_ERR_MMIO;
+        gIpc2State.initAttempted = true;
         tb376fc_ipc2_probe_status = TB376FC_IPC2_ERR_MMIO;
         IOLog("[tb376fc-ipc2] ERROR: failed to map RSC/SMMU/IPCC/SMEM windows\n");
         return TB376FC_IPC2_ERR_MMIO;
     }
     gIpc2State.allowWrites = false;
-    gIpc2State.activeReady = false;
+    __atomic_store_n(&gIpc2State.activeReady, false, __ATOMIC_RELEASE);
 
-    zeroMem(&gIpc2State.exposedMmioOps, sizeof(gIpc2State.exposedMmioOps));
-    gIpc2State.exposedMmioOps.ctx = &gIpc2State;
-    gIpc2State.exposedMmioOps.read32 = xnuRead32;
-    gIpc2State.exposedMmioOps.write32 = nullptr; // Forced RO during probe
-    gIpc2State.exposedMmioOps.dsb = xnuDsb;
-    gIpc2State.exposedMmioOps.udelay = xnuUdelay;
-    gIpc2State.exposedMmioOps.cache_clean = xnuCacheClean;
-    gIpc2State.exposedMmioOps.cache_invalidate = xnuCacheInvalidate;
+    // Run read-only probe against stack-local ops so global ops are never exposed half-initialized.
+    Tb376fcIpc2MmioOps probeMmio;
+    zeroMem(&probeMmio, sizeof(probeMmio));
+    probeMmio.ctx = &gIpc2State;
+    probeMmio.read32 = xnuRead32;
+    probeMmio.write32 = nullptr;
+    probeMmio.dsb = xnuDsb;
+    probeMmio.udelay = xnuUdelay;
+    probeMmio.cache_clean = xnuCacheClean;
+    probeMmio.cache_invalidate = xnuCacheInvalidate;
 
-    zeroMem(&gIpc2State.exposedSmcOps, sizeof(gIpc2State.exposedSmcOps));
-    gIpc2State.exposedSmcOps.ctx = &gIpc2State;
-    gIpc2State.exposedSmcOps.call = xnuSmcCall;
-    gIpc2State.exposedSmcOps.udelay = xnuUdelay;
-    gIpc2State.exposedSmcOps.allow_mutating = false;
+    Tb376fcIpc2SmcOps probeSmcOps;
+    zeroMem(&probeSmcOps, sizeof(probeSmcOps));
+    probeSmcOps.ctx = &gIpc2State;
+    probeSmcOps.call = xnuSmcCall;
+    probeSmcOps.udelay = xnuUdelay;
+    probeSmcOps.allow_mutating = false;
 
     uint32_t probeSmc = 0u;
     (void)PE_parse_boot_argn("tb376fc-ipc2-probe-smc", &probeSmc, sizeof(probeSmc));
     const int rc = tb376fc_ipc2_probe_all_ro(
-        &gIpc2State.exposedMmioOps,
-        (probeSmc == 1u) ? &gIpc2State.exposedSmcOps : nullptr,
+        &probeMmio,
+        (probeSmc == 1u) ? &probeSmcOps : nullptr,
         reinterpret_cast<const void *>(gIpc2State.smem.va),
         static_cast<size_t>(gIpc2State.smem.bytes),
         &gIpc2State.lastReport);
@@ -4203,12 +4337,34 @@ static int executeXnuProbe(bool wantActive) {
     if (!gIpc2State.lastReport.smmu_lpass_b11.fsr_fault_clean) fltMask |= (1u << 1);
     if (!gIpc2State.lastReport.smmu_lpass_b12.fsr_fault_clean) fltMask |= (1u << 2);
 
-    gIpc2State.probeValid = true;
+    // Populate global ops with their final RO/RW configuration BEFORE release-publishing opsPublished.
+    gIpc2State.exposedMmioOps = probeMmio;
+    gIpc2State.exposedSmcOps = probeSmcOps;
+    if (wantActive && rc == TB376FC_IPC2_OK) {
+        gIpc2State.smmuPageSize = gIpc2State.lastReport.smmu_pcie_b10.page_size;
+        gIpc2State.smmuGlobalPages = gIpc2State.lastReport.smmu_pcie_b10.global_pages;
+        gIpc2State.allowWrites = true;
+        gIpc2State.exposedMmioOps.write32 = xnuWrite32;
+        gIpc2State.exposedSmcOps.allow_mutating = true;
+        (void)tb376fc_ipc2_ipcc_init_ctrl(&gIpc2State.exposedMmioOps);
+    }
+
     tb376fc_ipc2_probe_status = rc;
     tb376fc_ipc2_ipcc_version = gIpc2State.lastReport.ipcc.version;
     tb376fc_ipc2_smem_ptable_entries = gIpc2State.lastReport.smem.ptable_entries;
     tb376fc_ipc2_smem_part_mask = partMask;
     tb376fc_ipc2_smmu_fault_mask = fltMask;
+
+    __atomic_store_n(&gIpc2State.probeValid, true, __ATOMIC_RELEASE);
+    __atomic_store_n(&gIpc2State.opsPublished, true, __ATOMIC_RELEASE);
+    if (wantActive && rc == TB376FC_IPC2_OK) {
+        __atomic_store_n(&tb376fc_ipc2_mode, static_cast<uint32_t>(TB376FC_IPC2_MODE_ACTIVE), __ATOMIC_RELEASE);
+        __atomic_store_n(&gIpc2State.activeReady, true, __ATOMIC_RELEASE);
+    } else if (!wantActive) {
+        __atomic_store_n(&tb376fc_ipc2_mode, static_cast<uint32_t>(TB376FC_IPC2_MODE_PROBE), __ATOMIC_RELEASE);
+    }
+    gIpc2State.initRc = rc;
+    gIpc2State.initAttempted = true;
 
     IOLog("[tb376fc-ipc2] probe rc=%d ipcc=0x%08x smem_pt=%u(mask=0x%x,max_items=%u) smmu_flt=0x%x\n",
           rc,
@@ -4220,6 +4376,29 @@ static int executeXnuProbe(bool wantActive) {
     return rc;
 }
 
+static int runXnuInitOnce(bool wantActive) {
+    IOLock *lk = ensureSingletonLock(&gIpc2InitLock);
+    if (lk != nullptr) {
+        IOLockLock(lk);
+        const int rc = executeXnuInitLocked(wantActive);
+        IOLockUnlock(lk);
+        return rc;
+    }
+    uint32_t expected = 0u;
+    if (__atomic_compare_exchange_n(&gIpc2InitState, &expected, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        const int rc = executeXnuInitLocked(wantActive);
+        __atomic_store_n(&gIpc2InitState, 2u, __ATOMIC_RELEASE);
+        return rc;
+    }
+    for (uint32_t spin = 0u; spin < 5000u; ++spin) {
+        if (__atomic_load_n(&gIpc2InitState, __ATOMIC_ACQUIRE) == 2u) {
+            return gIpc2State.initRc;
+        }
+        IOSleep(1u);
+    }
+    return TB376FC_IPC2_ERR_TIMEOUT;
+}
+
 }  // namespace
 
 extern "C" int tb376fc_ipc2_probe(void) {
@@ -4227,59 +4406,44 @@ extern "C" int tb376fc_ipc2_probe(void) {
     if (mode != TB376FC_IPC2_MODE_PROBE) {
         return TB376FC_IPC2_OK;
     }
-    tb376fc_ipc2_mode = static_cast<uint32_t>(TB376FC_IPC2_MODE_PROBE);
-    return executeXnuProbe(false);
+    return runXnuInitOnce(false);
 }
 
 extern "C" int tb376fc_ipc2_start(void) {
     const Tb376fcIpc2Mode mode = queryXnuBootArgs();
     if (mode == TB376FC_IPC2_MODE_PROBE) {
-        tb376fc_ipc2_mode = static_cast<uint32_t>(TB376FC_IPC2_MODE_PROBE);
-        return executeXnuProbe(false);
+        return runXnuInitOnce(false);
     }
     if (mode != TB376FC_IPC2_MODE_ACTIVE) {
-        tb376fc_ipc2_mode = static_cast<uint32_t>(TB376FC_IPC2_MODE_OFF);
+        __atomic_store_n(&tb376fc_ipc2_mode, static_cast<uint32_t>(TB376FC_IPC2_MODE_OFF), __ATOMIC_RELEASE);
         return TB376FC_IPC2_OK;
     }
-    if (__atomic_exchange_n(&gIpc2InitLock, 1u, __ATOMIC_ACQ_REL) != 0u) {
-        return tb376fc_ipc2_probe_status;
-    }
-    const int rc = executeXnuProbe(true);
-    if (rc != TB376FC_IPC2_OK) {
-        return rc;
-    }
-    gIpc2State.smmuPageSize = gIpc2State.lastReport.smmu_pcie_b10.page_size;
-    gIpc2State.smmuGlobalPages = gIpc2State.lastReport.smmu_pcie_b10.global_pages;
-    gIpc2State.allowWrites = true;
-    gIpc2State.exposedMmioOps.write32 = xnuWrite32;
-    gIpc2State.exposedSmcOps.allow_mutating = true;
-    (void)tb376fc_ipc2_ipcc_init_ctrl(&gIpc2State.exposedMmioOps);
-    gIpc2State.activeReady = true;
-    tb376fc_ipc2_mode = static_cast<uint32_t>(TB376FC_IPC2_MODE_ACTIVE);
-    return TB376FC_IPC2_OK;
+    return runXnuInitOnce(true);
 }
 
 extern "C" bool tb376fc_ipc2_is_active(void) {
-    return gIpc2State.coreMapped && gIpc2State.activeReady && gIpc2State.allowWrites;
+    return __atomic_load_n(&gIpc2State.activeReady, __ATOMIC_ACQUIRE) &&
+           __atomic_load_n(&gIpc2State.opsPublished, __ATOMIC_ACQUIRE) &&
+           gIpc2State.allowWrites;
 }
 
 extern "C" Tb376fcIpc2Mode tb376fc_ipc2_get_mode(void) {
-    return static_cast<Tb376fcIpc2Mode>(tb376fc_ipc2_mode);
+    return static_cast<Tb376fcIpc2Mode>(__atomic_load_n(&tb376fc_ipc2_mode, __ATOMIC_ACQUIRE));
 }
 
 extern "C" const Tb376fcIpc2MmioOps *tb376fc_ipc2_get_mmio_ops(void) {
-    return gIpc2State.coreMapped ? &gIpc2State.exposedMmioOps : nullptr;
+    return __atomic_load_n(&gIpc2State.opsPublished, __ATOMIC_ACQUIRE) ? &gIpc2State.exposedMmioOps : nullptr;
 }
 
 extern "C" const Tb376fcIpc2SmcOps *tb376fc_ipc2_get_smc_ops(void) {
-    return gIpc2State.coreMapped ? &gIpc2State.exposedSmcOps : nullptr;
+    return __atomic_load_n(&gIpc2State.opsPublished, __ATOMIC_ACQUIRE) ? &gIpc2State.exposedSmcOps : nullptr;
 }
 
 extern "C" int tb376fc_ipc2_get_smem_region(void **out_virt, size_t *out_bytes) {
     if (!out_virt || !out_bytes) {
         return TB376FC_IPC2_ERR_ARG;
     }
-    if (!gIpc2State.coreMapped || !gIpc2State.smem.va) {
+    if (!__atomic_load_n(&gIpc2State.opsPublished, __ATOMIC_ACQUIRE) || !gIpc2State.smem.va) {
         *out_virt = nullptr;
         *out_bytes = 0u;
         return TB376FC_IPC2_ERR_NOT_READY;
@@ -4293,14 +4457,40 @@ extern "C" int tb376fc_ipc2_get_last_probe(Tb376fcIpc2ProbeReport *out_report) {
     if (!out_report) {
         return TB376FC_IPC2_ERR_ARG;
     }
-    if (!gIpc2State.probeValid) {
+    if (!__atomic_load_n(&gIpc2State.probeValid, __ATOMIC_ACQUIRE)) {
         return TB376FC_IPC2_ERR_NOT_READY;
     }
     copyMem(out_report, &gIpc2State.lastReport, sizeof(*out_report));
     return TB376FC_IPC2_OK;
 }
 
+extern "C" void tb376fc_rpmh_drv2_lock(void) {
+    IOLock *lk = ensureRpmhDrv2Lock();
+    if (lk != nullptr) {
+        IOLockLock(lk);
+    }
+}
+
+extern "C" void tb376fc_rpmh_drv2_unlock(void) {
+    IOLock *lk = __atomic_load_n(&gRpmhDrv2Lock, __ATOMIC_ACQUIRE);
+    if (lk != nullptr) {
+        IOLockUnlock(lk);
+    }
+}
+
 #else  // TB376FC_IPC2_HOST_TEST
+
+namespace {
+static pthread_mutex_t gHostRpmhDrv2Mtx = PTHREAD_MUTEX_INITIALIZER;
+}  // namespace
+
+extern "C" __attribute__((weak)) void tb376fc_rpmh_drv2_lock(void) {
+    (void)pthread_mutex_lock(&gHostRpmhDrv2Mtx);
+}
+
+extern "C" __attribute__((weak)) void tb376fc_rpmh_drv2_unlock(void) {
+    (void)pthread_mutex_unlock(&gHostRpmhDrv2Mtx);
+}
 
 extern "C" int tb376fc_ipc2_probe(void) {
     return TB376FC_IPC2_ERR_DISABLED;

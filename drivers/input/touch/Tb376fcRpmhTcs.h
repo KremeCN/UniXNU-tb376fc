@@ -13,6 +13,17 @@
 extern "C" {
 #endif
 
+#ifndef TB376FC_RPMH_DRV2_LOCK_DECLARED
+#define TB376FC_RPMH_DRV2_LOCK_DECLARED 1
+#if defined(__APPLE__)
+extern void tb376fc_rpmh_drv2_lock(void) __attribute__((weak_import));
+extern void tb376fc_rpmh_drv2_unlock(void) __attribute__((weak_import));
+#else
+extern void tb376fc_rpmh_drv2_lock(void) __attribute__((weak));
+extern void tb376fc_rpmh_drv2_unlock(void) __attribute__((weak));
+#endif
+#endif
+
 #define TB376FC_APPS_RSC_DRV2_BASE          0x17a20000ULL
 #define TB376FC_APPS_RSC_DRV2_SIZE          0x00010000ULL
 #define TB376FC_APPS_RSC_DRV2_TCS_OFFSET    0x00000d00U
@@ -152,7 +163,7 @@ static inline bool tb376fcRpmhWaitRegEq(
     return false;
 }
 
-static inline bool tb376fcRpmhSendActiveTcs(
+static inline bool tb376fcRpmhSendActiveTcsLocked(
     const struct Tb376fcRpmhIoOps *io,
     uint32_t tcsBase,
     uint32_t tcsDistance,
@@ -161,24 +172,6 @@ static inline bool tb376fcRpmhSendActiveTcs(
     size_t cmdCount,
     uint32_t pollLimit,
     struct Tb376fcRpmhVoteResult *outRes) {
-    if (outRes != NULL) {
-        outRes->rscId = 0U;
-        outRes->majorVer = 0U;
-        outRes->chosenTcs = 0xffffffffU;
-        outRes->statusBefore = 0U;
-        outRes->statusAfter = 0U;
-        outRes->irqStatus = 0U;
-        outRes->cmdStatus[0] = 0U;
-        outRes->cmdStatus[1] = 0U;
-        outRes->cmdStatus[2] = 0U;
-        outRes->ok = false;
-    }
-    if (io == NULL || io->rd32 == NULL || io->wr32 == NULL ||
-        cmds == NULL || cmdCount == 0U || cmdCount > TB376FC_RPMH_MAX_CMDS_PER_TCS ||
-        activeTcsCount == 0U || activeTcsCount > 8U) {
-        return false;
-    }
-
     const uint32_t limit = pollLimit ? pollLimit : TB376FC_RPMH_DEFAULT_POLL_LIMIT;
     const uint32_t rscId = io->rd32(io->ctx, 0x0U);
     if (rscId == 0U || rscId == 0xffffffffU) {
@@ -266,6 +259,7 @@ static inline bool tb376fcRpmhSendActiveTcs(
     // Step 2: Program MSGID / ADDR / DATA for each command (matches __tcs_buffer_write)
     uint32_t enableMask = 0U;
     uint32_t waitMask = 0U;
+    size_t waitExpected = 0U;
     for (size_t i = 0U; i < cmdCount; ++i) {
         const uint32_t msgId = cmds[i].wait ? TB376FC_RPMH_MSGID_WRITE_WAIT : TB376FC_RPMH_MSGID_WRITE_FIRE;
         io->wr32(io->ctx, tb376fcRpmhCmdReg(&r, chosen, (uint32_t)i, r.cmdMsgid), msgId);
@@ -274,6 +268,7 @@ static inline bool tb376fcRpmhSendActiveTcs(
         enableMask |= (1U << i);
         if (cmds[i].wait) {
             waitMask |= (1U << i);
+            waitExpected += 1U;
         }
     }
     io->wr32(io->ctx, waitReg, waitMask);
@@ -333,6 +328,11 @@ static inline bool tb376fcRpmhSendActiveTcs(
             bool allSettled = true;
             size_t complCnt = 0U;
             for (size_t c = 0U; c < cmdCount; ++c) {
+                if (!cmds[c].wait) {
+                    /* Fire-and-forget (MSG_WRITE_FIRE, MSG_RESP_REQ=0): SM8735P RSC v3.0
+                     * sets ISSUED=1 on dispatch and never sets COMPL=1 because no ack is requested. */
+                    continue;
+                }
                 const uint32_t cst = io->rd32(io->ctx, tb376fcRpmhCmdReg(&r, chosen, (uint32_t)c, r.cmdStatus));
                 if ((cst & (TB376FC_RPMH_CMD_STAT_ISSUED | TB376FC_RPMH_CMD_STAT_COMPL)) ==
                     TB376FC_RPMH_CMD_STAT_ISSUED) {
@@ -343,7 +343,8 @@ static inline bool tb376fcRpmhSendActiveTcs(
                     complCnt += 1U;
                 }
             }
-            const bool confirmed = ((irqSt & tcsMask) != 0U) || (complCnt == cmdCount) || (i >= fallbackTries);
+            const bool allWaitCompl = (waitExpected > 0U) && (complCnt == waitExpected);
+            const bool confirmed = ((irqSt & tcsMask) != 0U) || allWaitCompl || (i >= fallbackTries);
             if (allSettled && confirmed) {
                 if (io->delayUs != NULL) {
                     io->delayUs(io->ctx, 5U);
@@ -391,6 +392,43 @@ static inline bool tb376fcRpmhSendActiveTcs(
 
     if (outRes != NULL) {
         outRes->ok = done;
+    }
+    return done;
+}
+
+static inline bool tb376fcRpmhSendActiveTcs(
+    const struct Tb376fcRpmhIoOps *io,
+    uint32_t tcsBase,
+    uint32_t tcsDistance,
+    uint32_t activeTcsCount,
+    const struct Tb376fcRpmhCmd *cmds,
+    size_t cmdCount,
+    uint32_t pollLimit,
+    struct Tb376fcRpmhVoteResult *outRes) {
+    if (outRes != NULL) {
+        outRes->rscId = 0U;
+        outRes->majorVer = 0U;
+        outRes->chosenTcs = 0xffffffffU;
+        outRes->statusBefore = 0U;
+        outRes->statusAfter = 0U;
+        outRes->irqStatus = 0U;
+        outRes->cmdStatus[0] = 0U;
+        outRes->cmdStatus[1] = 0U;
+        outRes->cmdStatus[2] = 0U;
+        outRes->ok = false;
+    }
+    if (io == NULL || io->rd32 == NULL || io->wr32 == NULL ||
+        cmds == NULL || cmdCount == 0U || cmdCount > TB376FC_RPMH_MAX_CMDS_PER_TCS ||
+        activeTcsCount == 0U || activeTcsCount > 8U) {
+        return false;
+    }
+    if (&tb376fc_rpmh_drv2_lock != NULL) {
+        tb376fc_rpmh_drv2_lock();
+    }
+    const bool done = tb376fcRpmhSendActiveTcsLocked(
+        io, tcsBase, tcsDistance, activeTcsCount, cmds, cmdCount, pollLimit, outRes);
+    if (&tb376fc_rpmh_drv2_unlock != NULL) {
+        tb376fc_rpmh_drv2_unlock();
     }
     return done;
 }

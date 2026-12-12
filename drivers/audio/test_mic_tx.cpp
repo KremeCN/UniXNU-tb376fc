@@ -5,6 +5,7 @@
 //   3. RD_SH_MEM_EP_DATA_BUFFER_V2 DMA capture -> IOAudio2 input ring producer + ambient/RMS/DC/clip + 24 MHz PLL
 //   4. Forbidden PA + WC safety + weak-hook absent degradation + adversarial corrupted GPR/DMA inputs
 #include "Tb376fcMicTx.h"
+#include "Tb376fcQcomIpcSmmu.h"
 
 #include <cassert>
 #include <cmath>
@@ -815,16 +816,141 @@ static void testAdversarialAndSafetyGuards() {
            TB376FC_MIC_ERR_GPR);
 }
 
+static uint32_t gMicDrv2Locks = 0u;
+static uint32_t gMicDrv2Unlocks = 0u;
+static int32_t  gMicDrv2Depth = 0;
+
+static void testMicVrmSingleCmdRpmhSequence() {
+    struct MockMicRsc {
+        uint32_t irqEn = 0x1fu;
+        uint32_t irqSt = 0u;
+        uint32_t status[5] = { 1u, 1u, 1u, 1u, 1u };
+        uint32_t ctrl[5] = {};
+        uint32_t cmdEn[5] = {};
+        uint32_t waitCmpl[5] = {};
+        uint32_t cmdAddr[5][4] = {};
+        uint32_t cmdData[5][4] = {};
+        uint32_t cmdStat[5][4] = {};
+        uint32_t trigCount = 0u;
+        uint32_t addrs[12] = {};
+        uint32_t datas[12] = {};
+        uint32_t enMasks[12] = {};
+        bool sawUnlocked = false;
+        uint32_t lastTcs = 0u;
+        uint32_t postDelay = 0u;
+        bool inFlight = false;
+
+        static uint32_t rd32(void *p, uint32_t off) {
+            auto *h = static_cast<MockMicRsc *>(p);
+            if (gMicDrv2Depth != 1) h->sawUnlocked = true;
+            if (off == 0u) return 0x00030000u;
+            if (off == 0x0d00u) return h->irqEn;
+            if (off == 0x0d04u) return h->irqSt;
+            const uint32_t rel = off - 0x0d00u;
+            const uint32_t t = rel / 0x02a0u;
+            const uint32_t r = rel % 0x02a0u;
+            if (t < 5u) {
+                if (r == 0x20u) return h->waitCmpl[t];
+                if (r == 0x24u) return h->ctrl[t];
+                if (r == 0x28u) {
+                    if (h->inFlight && t == h->lastTcs && h->postDelay >= 20u) {
+                        h->status[t] = 1u;
+                        h->irqSt |= (1u << t);
+                        h->cmdStat[t][0] = TB376FC_IPC2_RPMH_CMD_STAT_ISSUED | TB376FC_IPC2_RPMH_CMD_STAT_COMPL;
+                    }
+                    return h->status[t];
+                }
+                if (r == 0x2cu) return h->cmdEn[t];
+                if (r == 0x40u) return h->cmdStat[t][0];
+            }
+            return 0u;
+        }
+        static void wr32(void *p, uint32_t off, uint32_t val) {
+            auto *h = static_cast<MockMicRsc *>(p);
+            if (gMicDrv2Depth != 1) h->sawUnlocked = true;
+            if (off == 0x0d00u) { h->irqEn = val; return; }
+            if (off == 0x0d08u) { h->irqSt &= ~val; return; }
+            const uint32_t rel = off - 0x0d00u;
+            const uint32_t t = rel / 0x02a0u;
+            const uint32_t r = rel % 0x02a0u;
+            if (t < 5u) {
+                if (r == 0x20u) h->waitCmpl[t] = val;
+                else if (r == 0x2cu) h->cmdEn[t] = val;
+                else if (r == 0x38u) h->cmdAddr[t][0] = val;
+                else if (r == 0x3cu) h->cmdData[t][0] = val;
+                else if (r == 0x24u) {
+                    const uint32_t prev = h->ctrl[t];
+                    h->ctrl[t] = val;
+                    if ((prev & TB376FC_IPC2_RPMH_TCS_CTRL_TRIGGER) == 0u &&
+                        (val & TB376FC_IPC2_RPMH_TCS_CTRL_TRIGGER) != 0u) {
+                        if (h->trigCount < 12u) {
+                            h->addrs[h->trigCount] = h->cmdAddr[t][0];
+                            h->datas[h->trigCount] = h->cmdData[t][0];
+                            h->enMasks[h->trigCount] = h->cmdEn[t];
+                        }
+                        h->trigCount += 1u;
+                        h->lastTcs = t;
+                        h->postDelay = 0u;
+                        h->inFlight = true;
+                        h->status[t] = 0u;
+                        h->cmdStat[t][0] = TB376FC_IPC2_RPMH_CMD_STAT_ISSUED;
+                    }
+                }
+            }
+        }
+        static void udelay(void *p, uint32_t us) {
+            auto *h = static_cast<MockMicRsc *>(p);
+            if (h->inFlight) h->postDelay += us;
+        }
+    } rsc;
+
+    gMicDrv2Locks = gMicDrv2Unlocks = 0u;
+    gMicDrv2Depth = 0;
+    const Tb376fcIpc2RpmhIoOps io = { &rsc, MockMicRsc::rd32, MockMicRsc::wr32, MockMicRsc::udelay };
+    const uint32_t candTcs[4] = { 4u, 3u, 1u, 0u };
+    /* Exact 3 WCD939x codec rails: ldob5 (1200mV NPM), ldob7 (1800mV NPM), bobb1 (3300mV AUTO) */
+    assert(tb376fc_ipc2_rpmh_vote_vrm_rail(&io, candTcs, 4u, 0x40f00u, 1200u, 4u, true, 200u) == 0);
+    assert(tb376fc_ipc2_rpmh_vote_vrm_rail(&io, candTcs, 4u, 0x41b00u, 1800u, 4u, true, 200u) == 0);
+    assert(tb376fc_ipc2_rpmh_vote_vrm_rail(&io, candTcs, 4u, 0x40300u, 3300u, 2u, true, 200u) == 0);
+    assert(rsc.trigCount == 9u);
+    assert(!rsc.sawUnlocked);
+    assert(gMicDrv2Locks == 9u && gMicDrv2Unlocks == 9u && gMicDrv2Depth == 0);
+    for (uint32_t i = 0u; i < 9u; ++i) {
+        assert(rsc.enMasks[i] == 0x1u); /* strictly 1 cmd per Active TCS */
+    }
+    /* Verify strict VOLT (+0x0) -> MODE (+0x8) -> ENABLE (+0x4) order for all 3 rails */
+    assert(rsc.addrs[0] == 0x40f00u && rsc.datas[0] == 1200u);
+    assert(rsc.addrs[1] == 0x40f08u && rsc.datas[1] == 4u);
+    assert(rsc.addrs[2] == 0x40f04u && rsc.datas[2] == 1u);
+    assert(rsc.addrs[3] == 0x41b00u && rsc.datas[3] == 1800u);
+    assert(rsc.addrs[4] == 0x41b08u && rsc.datas[4] == 4u);
+    assert(rsc.addrs[5] == 0x41b04u && rsc.datas[5] == 1u);
+    assert(rsc.addrs[6] == 0x40300u && rsc.datas[6] == 3300u);
+    assert(rsc.addrs[7] == 0x40308u && rsc.datas[7] == 2u);
+    assert(rsc.addrs[8] == 0x40304u && rsc.datas[8] == 1u);
+}
+
 }  // namespace
+
+extern "C" void tb376fc_rpmh_drv2_lock(void) {
+    gMicDrv2Locks += 1u;
+    gMicDrv2Depth += 1;
+}
+
+extern "C" void tb376fc_rpmh_drv2_unlock(void) {
+    gMicDrv2Unlocks += 1u;
+    gMicDrv2Depth -= 1;
+}
 
 int main() {
     testCodecSwr2AndSpeakerSafety();
     testGprAndSpfTxCaptureSession();
     testDmaCaptureToIoAudio2RingAndPll();
     testAdversarialAndSafetyGuards();
+    testMicVrmSingleCmdRpmhSequence();
     std::printf(
-        "PASS [test_mic_tx]: 4/4 suites PASS (WCD939x/SWR2/VA-TX + 0 speaker touches, "
+        "PASS [test_mic_tx]: 5/5 suites PASS (WCD939x/SWR2/VA-TX + 0 speaker touches, "
         "GPR/SPF TX CODEC_DMA_SOURCE->RD_SH_MEM_EP, DMA->IOAudio2 ring/stats/24MHz-PLL, "
-        "forbidden-PA & adversarial corrupted GPR/DMA)\n");
+        "forbidden-PA & adversarial corrupted GPR/DMA, 3x1-cmd VOLT->MODE->ENABLE VRM)\n");
     return 0;
 }

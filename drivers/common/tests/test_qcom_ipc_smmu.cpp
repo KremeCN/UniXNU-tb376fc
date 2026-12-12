@@ -1,18 +1,29 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /*
- * Host ASan+UBSan unit tests for Tb376fcQcomIpcSmmu SMMU page-table manager:
+ * Host ASan+UBSan unit tests for Tb376fcQcomIpcSmmu SMMU, IPCC, GLINK, SMEM & DRV2 RPMh:
  *   1. Partial unmap on an unmapped hole flushes cache + syncs TLB before releasing PT pages.
  *   2. Partial unmap hitting a misaligned 2 MiB block flushes cache + syncs TLB.
  *   3. Failed TLB sync pins emptied PT pages (fail-closed against walk-cache reuse).
  *   4. Unmap failing on the first page skips unnecessary cache clean / TLB sync.
  *   5. Mid-range map_range / alloc_and_map pool exhaustion rolls back prefix PTEs & PT pages.
  *   6. map_4k L3 pool exhaustion cleans up a freshly allocated empty L2 table.
+ *   7. Shared DRV2 RPMh leaf lock mutual exclusion & reacquisition across threads.
+ *   8. Oryon-safe DRV2 Active TCS hardening & stale-TRIGGER reclaim.
+ *   9. VRM single-cmd VOLT -> MODE -> ENABLE sequence & mid-sequence timeout rollback.
+ *  10. SMMU program_bank EXIDS=1 and EXIDS=0 S2CR/SMR disable->dsb->write->dsb->enable ordering.
+ *  11. IPCC register_route publishes active slot before IRQ unmask & rolls back on error.
+ *  12. GLINK poll_rx pops oversized/malformed frames (no FIFO wedge) & rejects uint32 wrap.
+ *  13. SMMU alloc_and_map rolls back IOVA/PTE/PT pages when tlb_sync fails.
+ *  14. SMEM rejects non-power-of-two / oversized cacheline values cleanly.
  */
 #include "Tb376fcQcomIpcSmmu.h"
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
+#include <vector>
 
 namespace {
 
@@ -279,6 +290,770 @@ static void testMap4kL3ExhaustionCleansUpFreshL2() {
     CHECK(l1[(iova0 >> 30) & 0x3ull] == 0ull);
 }
 
+static void testRpmhDrv2LockExclusionAndReacquire() {
+    std::atomic<uint32_t> inCritical{0u};
+    std::atomic<bool> overlapSeen{false};
+    uint64_t sharedCounter = 0ull;
+    constexpr uint32_t kThreads = 4u;
+    constexpr uint32_t kIters = 1500u;
+
+    std::vector<std::thread> workers;
+    workers.reserve(kThreads);
+    for (uint32_t t = 0u; t < kThreads; ++t) {
+        workers.emplace_back([&]() {
+            for (uint32_t i = 0u; i < kIters; ++i) {
+                tb376fc_rpmh_drv2_lock();
+                if (inCritical.fetch_add(1u, std::memory_order_acq_rel) != 0u) {
+                    overlapSeen.store(true, std::memory_order_release);
+                }
+                sharedCounter += 1ull;
+                inCritical.fetch_sub(1u, std::memory_order_acq_rel);
+                tb376fc_rpmh_drv2_unlock();
+            }
+        });
+    }
+    for (auto &w : workers) {
+        w.join();
+    }
+    CHECK(!overlapSeen.load(std::memory_order_acquire));
+    CHECK(inCritical.load(std::memory_order_acquire) == 0u);
+    CHECK(sharedCounter == static_cast<uint64_t>(kThreads) * kIters);
+}
+
+struct MockIpc2RpmhHw {
+    uint32_t rscId = 0x00030000u;
+    uint32_t irqEn = 0x1fu;
+    uint32_t irqSt = 0u;
+    uint32_t status[5] = { 1u, 1u, 1u, 1u, 1u };
+    uint32_t ctrl[5] = { 0u, 0u, 0u, 0u, 0u };
+    uint32_t cmdEn[5] = { 0u, 0u, 0u, 0u, 0u };
+    uint32_t waitCmpl[5] = { 0u, 0u, 0u, 0u, 0u };
+    uint32_t cmdMsg[5][16] = {};
+    uint32_t cmdAddr[5][16] = {};
+    uint32_t cmdData[5][16] = {};
+    uint32_t cmdStat[5][16] = {};
+    uint32_t triggerCount = 0u;
+    uint32_t lastTriggeredTcs = 0xffffffffu;
+    uint32_t trigCmdEnLog[16] = {};
+    uint32_t trigAddrLog[16] = {};
+    uint32_t trigDataLog[16] = {};
+    uint32_t failTriggerOnCall = 0u;
+    bool injectPeerIrqBitOnTrigger = false;
+    bool saw20usPostTriggerDelay = false;
+    bool sawStatusPollBefore20us = false;
+    bool triggeredThisCall = false;
+    uint32_t postTriggerDelayUs = 0u;
+    uint32_t pollsAfterTrigger = 0u;
+
+    static uint32_t rd32(void *raw, uint32_t off) {
+        auto *h = static_cast<MockIpc2RpmhHw *>(raw);
+        if (off == 0x000u) return h->rscId;
+        if (off == TB376FC_IPC2_RPMH_IRQ_EN_OFF) return h->irqEn;
+        if (off == TB376FC_IPC2_RPMH_IRQ_STAT_OFF) return h->irqSt;
+        if (off >= TB376FC_IPC2_RPMH_TCS_OFFSET) {
+            const uint32_t rel = off - TB376FC_IPC2_RPMH_TCS_OFFSET;
+            const uint32_t t = rel / TB376FC_IPC2_RPMH_TCS_DISTANCE;
+            const uint32_t r = rel % TB376FC_IPC2_RPMH_TCS_DISTANCE;
+            if (t < 5u) {
+                if (r == 0x20u) return h->waitCmpl[t];
+                if (r == 0x24u) return h->ctrl[t];
+                if (r == 0x28u) {
+                    if (h->triggeredThisCall && t == h->lastTriggeredTcs) {
+                        if (h->postTriggerDelayUs < 20u) {
+                            h->sawStatusPollBefore20us = true;
+                        }
+                        h->pollsAfterTrigger += 1u;
+                        if (h->failTriggerOnCall != 0u && h->triggerCount == h->failTriggerOnCall) {
+                            return 0u; /* force timeout on target step */
+                        }
+                        if (h->pollsAfterTrigger >= 2u) {
+                            h->status[t] = 1u;
+                            h->irqSt |= (1u << t);
+                            for (uint32_t c = 0u; c < 16u; ++c) {
+                                if ((h->cmdEn[t] & (1u << c)) != 0u) {
+                                    /* Match real SM8735P RSC v3.0 silicon: COMPL is ONLY set for
+                                     * wait-flagged (MSG_RESP_REQ=1) commands; fire-and-forget stays ISSUED only. */
+                                    h->cmdStat[t][c] = TB376FC_IPC2_RPMH_CMD_STAT_ISSUED |
+                                        (((h->waitCmpl[t] & (1u << c)) != 0u) ? TB376FC_IPC2_RPMH_CMD_STAT_COMPL : 0u);
+                                }
+                            }
+                        }
+                    }
+                    return h->status[t];
+                }
+                if (r == 0x2cu) return h->cmdEn[t];
+                if (r >= 0x34u) {
+                    const uint32_t c = (r - 0x34u) / 0x18u;
+                    const uint32_t f = (r - 0x34u) % 0x18u;
+                    if (c < 16u) {
+                        if (f == 0x0u) return h->cmdMsg[t][c];
+                        if (f == 0x4u) return h->cmdAddr[t][c];
+                        if (f == 0x8u) return h->cmdData[t][c];
+                        if (f == 0xcu) return h->cmdStat[t][c];
+                    }
+                }
+            }
+        }
+        return 0u;
+    }
+
+    static void wr32(void *raw, uint32_t off, uint32_t val) {
+        auto *h = static_cast<MockIpc2RpmhHw *>(raw);
+        if (off == TB376FC_IPC2_RPMH_IRQ_EN_OFF) {
+            h->irqEn = val;
+            return;
+        }
+        if (off == TB376FC_IPC2_RPMH_IRQ_CLR_OFF) {
+            h->irqSt &= ~val;
+            return;
+        }
+        if (off >= TB376FC_IPC2_RPMH_TCS_OFFSET) {
+            const uint32_t rel = off - TB376FC_IPC2_RPMH_TCS_OFFSET;
+            const uint32_t t = rel / TB376FC_IPC2_RPMH_TCS_DISTANCE;
+            const uint32_t r = rel % TB376FC_IPC2_RPMH_TCS_DISTANCE;
+            if (t < 5u) {
+                if (r == 0x20u) { h->waitCmpl[t] = val; return; }
+                if (r == 0x24u) {
+                    const uint32_t prev = h->ctrl[t];
+                    h->ctrl[t] = val;
+                    if ((prev & TB376FC_IPC2_RPMH_TCS_CTRL_TRIGGER) == 0u &&
+                        (val & TB376FC_IPC2_RPMH_TCS_CTRL_TRIGGER) != 0u) {
+                        const uint32_t idx = h->triggerCount;
+                        h->triggerCount += 1u;
+                        h->lastTriggeredTcs = t;
+                        h->triggeredThisCall = true;
+                        h->postTriggerDelayUs = 0u;
+                        h->pollsAfterTrigger = 0u;
+                        h->status[t] = 0u;
+                        for (uint32_t c = 0u; c < 16u; ++c) {
+                            if ((h->cmdEn[t] & (1u << c)) != 0u) {
+                                h->cmdStat[t][c] = TB376FC_IPC2_RPMH_CMD_STAT_ISSUED;
+                            }
+                        }
+                        if (idx < 16u) {
+                            h->trigCmdEnLog[idx] = h->cmdEn[t];
+                            h->trigAddrLog[idx] = h->cmdAddr[t][0];
+                            h->trigDataLog[idx] = h->cmdData[t][0];
+                        }
+                        if (h->injectPeerIrqBitOnTrigger) {
+                            /* Simulate another voter toggling bit 0 concurrently in 0x0d00 */
+                            h->irqEn |= (1u << 0);
+                        }
+                    }
+                    return;
+                }
+                if (r == 0x2cu) { h->cmdEn[t] = val; return; }
+                if (r >= 0x34u) {
+                    const uint32_t c = (r - 0x34u) / 0x18u;
+                    const uint32_t f = (r - 0x34u) % 0x18u;
+                    if (c < 16u) {
+                        if (f == 0x0u) h->cmdMsg[t][c] = val;
+                        else if (f == 0x4u) h->cmdAddr[t][c] = val;
+                        else if (f == 0x8u) h->cmdData[t][c] = val;
+                    }
+                }
+            }
+        }
+    }
+
+    static void udelay(void *raw, uint32_t us) {
+        auto *h = static_cast<MockIpc2RpmhHw *>(raw);
+        if (h->triggeredThisCall) {
+            h->postTriggerDelayUs += us;
+            if (h->postTriggerDelayUs >= 20u) {
+                h->saw20usPostTriggerDelay = true;
+            }
+        }
+    }
+};
+
+static void testRpmhDrv2OryonActiveTcsHardening() {
+    MockIpc2RpmhHw hw{};
+    /* Slot 3 has stale bootloader TRIGGER=1, slot 4 is clean; bit 0 initially clear in irqEn */
+    hw.ctrl[3] = TB376FC_IPC2_RPMH_TCS_CTRL_SYNC | TB376FC_IPC2_RPMH_TCS_CTRL_TRIGGER;
+    hw.irqEn = (1u << 4) | (1u << 3);
+    hw.injectPeerIrqBitOnTrigger = true;
+
+    const Tb376fcIpc2RpmhIoOps io = { &hw, MockIpc2RpmhHw::rd32, MockIpc2RpmhHw::wr32, MockIpc2RpmhHw::udelay };
+    const uint32_t candTcs[4] = { 3u, 4u, 0u, 1u };
+    const Tb376fcIpc2RpmhCmd cmds[2] = {
+        { 0x00030000u, 9u, true },
+        { 0x00030010u, 9u, true }
+    };
+    uint32_t chosen = 0xffffffffu;
+    CHECK(tb376fc_ipc2_rpmh_send_active_tcs(&io, candTcs, 4u, cmds, 2u, 200u, &chosen));
+    CHECK(chosen == 4u);
+    CHECK(hw.saw20usPostTriggerDelay);
+    CHECK(!hw.sawStatusPollBefore20us);
+    CHECK((hw.ctrl[4] & (TB376FC_IPC2_RPMH_TCS_CTRL_TRIGGER | TB376FC_IPC2_RPMH_TCS_CTRL_SYNC)) == 0u);
+    CHECK(hw.cmdEn[4] == 0u && hw.waitCmpl[4] == 0u);
+    /* Masked RMW preserved peer bit 0 AND restored slot 4 bit! */
+    CHECK(hw.irqEn == ((1u << 4) | (1u << 3) | (1u << 0)));
+
+    /* Second pass: ALL slots stuck with stale bootloader TRIGGER=1 -> reclaim slot 3 cleanly */
+    MockIpc2RpmhHw hwStale{};
+    for (uint32_t t = 0u; t < 5u; ++t) {
+        hwStale.ctrl[t] = TB376FC_IPC2_RPMH_TCS_CTRL_SYNC | TB376FC_IPC2_RPMH_TCS_CTRL_TRIGGER;
+    }
+    const Tb376fcIpc2RpmhIoOps ioStale = { &hwStale, MockIpc2RpmhHw::rd32, MockIpc2RpmhHw::wr32, MockIpc2RpmhHw::udelay };
+    chosen = 0xffffffffu;
+    CHECK(tb376fc_ipc2_rpmh_send_active_tcs(&ioStale, candTcs, 4u, cmds, 2u, 200u, &chosen));
+    CHECK(chosen == 3u);
+    CHECK((hwStale.ctrl[3] & (TB376FC_IPC2_RPMH_TCS_CTRL_TRIGGER | TB376FC_IPC2_RPMH_TCS_CTRL_SYNC)) == 0u);
+    CHECK(hwStale.cmdEn[3] == 0u && hwStale.waitCmpl[3] == 0u);
+
+    /* Third pass (Audio BCM / Wi-Fi VRM regression): mixed wait=false + wait=true batch MUST
+     * succeed when fire-and-forget slots remain ISSUED (COMPL=0) as on real SM8735P RSC v3.0! */
+    MockIpc2RpmhHw hwMixed{};
+    const Tb376fcIpc2RpmhIoOps ioMixed = {
+        &hwMixed, MockIpc2RpmhHw::rd32, MockIpc2RpmhHw::wr32, MockIpc2RpmhHw::udelay
+    };
+    const Tb376fcIpc2RpmhCmd bcmCmds[4] = {
+        { 0x00050020u, 0x60004001u, false },
+        { 0x00050010u, 0x62204aafu, false },
+        { 0x00050004u, 0x60270005u, false },
+        { 0x00050000u, 0x60270005u, true  }
+    };
+    chosen = 0xffffffffu;
+    CHECK(tb376fc_ipc2_rpmh_send_active_tcs(&ioMixed, candTcs, 4u, bcmCmds, 4u, 200u, &chosen));
+    CHECK(chosen == 3u);
+    CHECK(hwMixed.cmdStat[3][0] == TB376FC_IPC2_RPMH_CMD_STAT_ISSUED);
+    CHECK(hwMixed.cmdStat[3][1] == TB376FC_IPC2_RPMH_CMD_STAT_ISSUED);
+    CHECK(hwMixed.cmdStat[3][2] == TB376FC_IPC2_RPMH_CMD_STAT_ISSUED);
+    CHECK(hwMixed.cmdStat[3][3] == (TB376FC_IPC2_RPMH_CMD_STAT_ISSUED | TB376FC_IPC2_RPMH_CMD_STAT_COMPL));
+    CHECK((hwMixed.ctrl[3] & (TB376FC_IPC2_RPMH_TCS_CTRL_TRIGGER | TB376FC_IPC2_RPMH_TCS_CTRL_SYNC)) == 0u);
+    CHECK(hwMixed.cmdEn[3] == 0u && hwMixed.waitCmpl[3] == 0u);
+
+    /* Fourth pass: all-fire-and-forget batch (wait_expected==0) still waits for IRQ_STATUS
+     * completion and completes cleanly with full teardown. */
+    MockIpc2RpmhHw hwFire{};
+    const Tb376fcIpc2RpmhIoOps ioFire = {
+        &hwFire, MockIpc2RpmhHw::rd32, MockIpc2RpmhHw::wr32, MockIpc2RpmhHw::udelay
+    };
+    const Tb376fcIpc2RpmhCmd fireCmds[2] = {
+        { 0x00050010u, 0x62204aafu, false },
+        { 0x00050030u, 0x20000001u, false }
+    };
+    chosen = 0xffffffffu;
+    CHECK(tb376fc_ipc2_rpmh_send_active_tcs(&ioFire, candTcs, 4u, fireCmds, 2u, 200u, &chosen));
+    CHECK(chosen == 3u);
+    CHECK(hwFire.pollsAfterTrigger >= 2u);
+    CHECK(hwFire.cmdStat[3][0] == TB376FC_IPC2_RPMH_CMD_STAT_ISSUED);
+    CHECK(hwFire.cmdStat[3][1] == TB376FC_IPC2_RPMH_CMD_STAT_ISSUED);
+    CHECK(hwFire.cmdEn[3] == 0u && hwFire.waitCmpl[3] == 0u);
+}
+
+static void testRpmhDrv2VrmSingleCmdVoltModeEnable() {
+    MockIpc2RpmhHw hw{};
+    const Tb376fcIpc2RpmhIoOps io = { &hw, MockIpc2RpmhHw::rd32, MockIpc2RpmhHw::wr32, MockIpc2RpmhHw::udelay };
+    const uint32_t candTcs[4] = { 4u, 3u, 1u, 0u };
+
+    const int rc = tb376fc_ipc2_rpmh_vote_vrm_rail(&io, candTcs, 4u, 0x00040f00u, 1200u, 4u, true, 200u);
+    CHECK(rc == 0);
+    /* Must emit 3 separate 1-cmd Active TCS transactions in VOLT -> MODE -> ENABLE order! */
+    CHECK(hw.triggerCount == 3u);
+    CHECK(hw.trigCmdEnLog[0] == 0x1u && hw.trigAddrLog[0] == 0x00040f00u && hw.trigDataLog[0] == 1200u);
+    CHECK(hw.trigCmdEnLog[1] == 0x1u && hw.trigAddrLog[1] == 0x00040f08u && hw.trigDataLog[1] == 4u);
+    CHECK(hw.trigCmdEnLog[2] == 0x1u && hw.trigAddrLog[2] == 0x00040f04u && hw.trigDataLog[2] == 1u);
+    CHECK(!hw.sawStatusPollBefore20us);
+
+    /* Mid-sequence MODE timeout returns -8 cleanly without issuing ENABLE */
+    MockIpc2RpmhHw hwFail{};
+    hwFail.failTriggerOnCall = 2u;
+    const Tb376fcIpc2RpmhIoOps ioFail = { &hwFail, MockIpc2RpmhHw::rd32, MockIpc2RpmhHw::wr32, MockIpc2RpmhHw::udelay };
+    const int rcFail = tb376fc_ipc2_rpmh_vote_vrm_rail(&ioFail, candTcs, 4u, 0x00041b00u, 1800u, 4u, true, 40u);
+    CHECK(rcFail == -8);
+    CHECK(hwFail.triggerCount == 2u);
+    CHECK(hwFail.irqEn == 0x1fu);
+}
+
+struct MockProgramSmmuHw {
+    struct Event {
+        bool isDsb;
+        uint64_t pa;
+        uint32_t val;
+    };
+    bool useExids = true;
+    uint32_t smr[128] = {};
+    uint32_t s2cr[128] = {};
+    uint32_t cbar[TB376FC_IPC2_SMMU_MAX_CB] = {};
+    uint32_t cba2r[TB376FC_IPC2_SMMU_MAX_CB] = {};
+    uint32_t sctlr[TB376FC_IPC2_SMMU_MAX_CB] = {};
+    bool sawStaleActiveWindow = false;
+    uint32_t staleSid = 0x1234u;
+    uint32_t staleBank = 2u;
+    std::vector<Event> log;
+
+    static int rd32(void *raw, uint64_t pa, uint32_t *outVal) {
+        auto *h = static_cast<MockProgramSmmuHw *>(raw);
+        if (pa < TB376FC_IPC2_SMMU_APPS_BASE ||
+            pa >= TB376FC_IPC2_SMMU_APPS_BASE + TB376FC_IPC2_SMMU_APPS_SIZE) {
+            return -1;
+        }
+        const uint64_t off = pa - TB376FC_IPC2_SMMU_APPS_BASE;
+        if (off == TB376FC_IPC2_SMMU_GR0_SCR0) {
+            *outVal = h->useExids ? (1u << 3) : 0u;
+            return 0;
+        }
+        if (off == TB376FC_IPC2_SMMU_GR0_IDR0) {
+            *outVal = (1u << 30) | (1u << 27) | (h->useExids ? (1u << 8) : 0u) | 64u;
+            return 0;
+        }
+        if (off == TB376FC_IPC2_SMMU_GR0_IDR1) {
+            /* num_pages = 32 (log2=5 -> 5<<28), page_size = 4K (bit 31 = 0), num_cb = 83 */
+            *outVal = (5u << 28) | TB376FC_IPC2_SMMU_MAX_CB;
+            return 0;
+        }
+        if (off == TB376FC_IPC2_SMMU_GR0_IDR2) {
+            /* IAS=36b (1), OAS=36b (1<<4) */
+            *outVal = 1u | (1u << 4);
+            return 0;
+        }
+        if (off == TB376FC_IPC2_SMMU_GR0_SGFSR) {
+            *outVal = 0u;
+            return 0;
+        }
+        if (off >= TB376FC_IPC2_SMMU_GR0_SMR_BASE && off < TB376FC_IPC2_SMMU_GR0_SMR_BASE + 512u) {
+            *outVal = h->smr[(off - TB376FC_IPC2_SMMU_GR0_SMR_BASE) / 4u];
+            return 0;
+        }
+        if (off >= TB376FC_IPC2_SMMU_GR0_S2CR_BASE && off < TB376FC_IPC2_SMMU_GR0_S2CR_BASE + 512u) {
+            *outVal = h->s2cr[(off - TB376FC_IPC2_SMMU_GR0_S2CR_BASE) / 4u];
+            return 0;
+        }
+        if (off >= 4096u && off < 4096u + 4u * TB376FC_IPC2_SMMU_MAX_CB) {
+            *outVal = h->cbar[(off - 4096u) / 4u];
+            return 0;
+        }
+        if (off >= 4096u + 0x800u && off < 4096u + 0x800u + 4u * TB376FC_IPC2_SMMU_MAX_CB) {
+            *outVal = h->cba2r[(off - 4096u - 0x800u) / 4u];
+            return 0;
+        }
+        *outVal = 0u;
+        return 0;
+    }
+
+    static int wr32(void *raw, uint64_t pa, uint32_t val) {
+        auto *h = static_cast<MockProgramSmmuHw *>(raw);
+        h->log.push_back({ false, pa, val });
+        const uint64_t off = pa - TB376FC_IPC2_SMMU_APPS_BASE;
+        if (off >= TB376FC_IPC2_SMMU_GR0_SMR_BASE && off < TB376FC_IPC2_SMMU_GR0_SMR_BASE + 512u) {
+            const uint32_t slot = static_cast<uint32_t>((off - TB376FC_IPC2_SMMU_GR0_SMR_BASE) / 4u);
+            h->smr[slot] = val;
+            if (!h->useExids && (val & (1u << 31)) != 0u && (h->s2cr[slot] & 0xffu) == h->staleBank) {
+                h->sawStaleActiveWindow = true;
+            }
+        } else if (off >= TB376FC_IPC2_SMMU_GR0_S2CR_BASE && off < TB376FC_IPC2_SMMU_GR0_S2CR_BASE + 512u) {
+            const uint32_t slot = static_cast<uint32_t>((off - TB376FC_IPC2_SMMU_GR0_S2CR_BASE) / 4u);
+            h->s2cr[slot] = val;
+            if (h->useExids && (val & (1u << 10)) != 0u && (h->smr[slot] & 0xffffu) == h->staleSid) {
+                h->sawStaleActiveWindow = true;
+            }
+            if (!h->useExids && (h->smr[slot] & (1u << 31)) != 0u) {
+                h->sawStaleActiveWindow = true;
+            }
+        }
+        return 0;
+    }
+
+    static void dsb(void *raw) {
+        auto *h = static_cast<MockProgramSmmuHw *>(raw);
+        h->log.push_back({ true, 0ull, 0u });
+    }
+};
+
+static void testSmmuProgramBankExidsAndLegacySmrWriteOrder() {
+    /* Case 1: EXIDS=1 -> S2CR(EXIDVALID=0) -> DSB -> SMR -> DSB -> S2CR(EXIDVALID=1) -> DSB */
+    {
+        alignas(4096) uint8_t pool[4u * 4096u] = {};
+        Tb376fcIpc2SmmuDomain dom{};
+        CHECK(initTestDomain(&dom, pool, sizeof(pool)) == TB376FC_IPC2_OK);
+
+        MockProgramSmmuHw hw{};
+        hw.useExids = true;
+        hw.smr[10] = hw.staleSid;
+        hw.s2cr[10] = (1u << 10) | hw.staleBank;
+        hw.smr[11] = hw.staleSid;
+        hw.s2cr[11] = (1u << 10) | hw.staleBank;
+
+        Tb376fcIpc2MmioOps ops{};
+        ops.ctx = &hw;
+        ops.read32 = MockProgramSmmuHw::rd32;
+        ops.write32 = MockProgramSmmuHw::wr32;
+        ops.dsb = MockProgramSmmuHw::dsb;
+        ops.udelay = mockUdelay;
+
+        CHECK(tb376fc_ipc2_smmu_program_bank(&ops, &dom) == TB376FC_IPC2_OK);
+        CHECK(dom.hw_programmed);
+        CHECK(!hw.sawStaleActiveWindow);
+
+        for (uint32_t slot : { 10u, 11u }) {
+            const uint64_t s2crPa = TB376FC_IPC2_SMMU_APPS_BASE + TB376FC_IPC2_SMMU_GR0_S2CR_BASE + 4ull * slot;
+            const uint64_t smrPa = TB376FC_IPC2_SMMU_APPS_BASE + TB376FC_IPC2_SMMU_GR0_SMR_BASE + 4ull * slot;
+            size_t firstS2cr = hw.log.size();
+            for (size_t i = 0u; i < hw.log.size(); ++i) {
+                if (!hw.log[i].isDsb && hw.log[i].pa == s2crPa) {
+                    firstS2cr = i;
+                    break;
+                }
+            }
+            CHECK(firstS2cr + 5u < hw.log.size());
+            CHECK(hw.log[firstS2cr + 0u].pa == s2crPa && (hw.log[firstS2cr + 0u].val & (1u << 10)) == 0u);
+            CHECK(hw.log[firstS2cr + 1u].isDsb);
+            CHECK(hw.log[firstS2cr + 2u].pa == smrPa);
+            CHECK(hw.log[firstS2cr + 3u].isDsb);
+            CHECK(hw.log[firstS2cr + 4u].pa == s2crPa && (hw.log[firstS2cr + 4u].val & (1u << 10)) != 0u);
+            CHECK(hw.log[firstS2cr + 5u].isDsb);
+        }
+    }
+
+    /* Case 2: EXIDS=0 -> SMR(VALID=0) -> DSB -> S2CR -> DSB -> SMR(VALID=1) -> DSB */
+    {
+        alignas(4096) uint8_t pool[4u * 4096u] = {};
+        Tb376fcIpc2SmmuDomain dom{};
+        CHECK(initTestDomain(&dom, pool, sizeof(pool)) == TB376FC_IPC2_OK);
+
+        MockProgramSmmuHw hw{};
+        hw.useExids = false;
+        hw.smr[10] = (1u << 31) | hw.staleSid;
+        hw.s2cr[10] = hw.staleBank;
+        hw.smr[11] = (1u << 31) | hw.staleSid;
+        hw.s2cr[11] = hw.staleBank;
+
+        Tb376fcIpc2MmioOps ops{};
+        ops.ctx = &hw;
+        ops.read32 = MockProgramSmmuHw::rd32;
+        ops.write32 = MockProgramSmmuHw::wr32;
+        ops.dsb = MockProgramSmmuHw::dsb;
+        ops.udelay = mockUdelay;
+
+        CHECK(tb376fc_ipc2_smmu_program_bank(&ops, &dom) == TB376FC_IPC2_OK);
+        CHECK(dom.hw_programmed);
+        CHECK(!hw.sawStaleActiveWindow);
+
+        for (uint32_t slot : { 10u, 11u }) {
+            const uint64_t s2crPa = TB376FC_IPC2_SMMU_APPS_BASE + TB376FC_IPC2_SMMU_GR0_S2CR_BASE + 4ull * slot;
+            const uint64_t smrPa = TB376FC_IPC2_SMMU_APPS_BASE + TB376FC_IPC2_SMMU_GR0_SMR_BASE + 4ull * slot;
+            size_t firstSmr = hw.log.size();
+            for (size_t i = 0u; i < hw.log.size(); ++i) {
+                if (!hw.log[i].isDsb && hw.log[i].pa == smrPa) {
+                    firstSmr = i;
+                    break;
+                }
+            }
+            CHECK(firstSmr + 5u < hw.log.size());
+            CHECK(hw.log[firstSmr + 0u].pa == smrPa && hw.log[firstSmr + 0u].val == 0u);
+            CHECK(hw.log[firstSmr + 1u].isDsb);
+            CHECK(hw.log[firstSmr + 2u].pa == s2crPa && (hw.log[firstSmr + 2u].val & 0xffu) == dom.bank);
+            CHECK(hw.log[firstSmr + 3u].isDsb);
+            CHECK(hw.log[firstSmr + 4u].pa == smrPa && (hw.log[firstSmr + 4u].val & (1u << 31)) != 0u);
+            CHECK(hw.log[firstSmr + 5u].isDsb);
+        }
+    }
+}
+
+struct MockIpccHw {
+    Tb376fcIpc2IpccDispatcher *disp = nullptr;
+    Tb376fcIpc2MmioOps *ops = nullptr;
+    uint32_t pendingRecvId = TB376FC_IPC2_IPCC_RECV_NONE;
+    bool fireImmediateIrqOnEnable = false;
+    bool failEnableWrite = false;
+    uint32_t immediateDispatched = 0u;
+
+    static int rd32(void *raw, uint64_t pa, uint32_t *outVal) {
+        auto *h = static_cast<MockIpccHw *>(raw);
+        if (pa == TB376FC_IPC2_IPCC_BASE + TB376FC_IPC2_IPCC_REG_RECV_ID) {
+            *outVal = h->pendingRecvId;
+            return 0;
+        }
+        *outVal = 0u;
+        return 0;
+    }
+
+    static int wr32(void *raw, uint64_t pa, uint32_t val) {
+        auto *h = static_cast<MockIpccHw *>(raw);
+        if (pa == TB376FC_IPC2_IPCC_BASE + TB376FC_IPC2_IPCC_REG_RECV_SIG_CLR) {
+            if (h->pendingRecvId == val) {
+                h->pendingRecvId = TB376FC_IPC2_IPCC_RECV_NONE;
+            }
+            return 0;
+        }
+        if (pa == TB376FC_IPC2_IPCC_BASE + TB376FC_IPC2_IPCC_REG_RECV_SIG_EN) {
+            if (h->failEnableWrite) {
+                return -1;
+            }
+            if (h->fireImmediateIrqOnEnable && h->disp && h->ops) {
+                h->pendingRecvId = val;
+                (void)tb376fc_ipc2_ipcc_dispatch_rx(h->disp, h->ops, 4u, &h->immediateDispatched);
+            }
+            return 0;
+        }
+        return 0;
+    }
+};
+
+struct IpccHandlerRecord {
+    uint32_t tag = 0u;
+    uint32_t calls = 0u;
+    uint16_t lastCid = 0u;
+    uint16_t lastSid = 0u;
+};
+
+static void recordIpccHandlerA(void *ctx, uint16_t cid, uint16_t sid) {
+    auto *rec = static_cast<IpccHandlerRecord *>(ctx);
+    rec->calls += 1u;
+    rec->lastCid = cid;
+    rec->lastSid = sid;
+}
+
+static void recordIpccHandlerB(void *ctx, uint16_t cid, uint16_t sid) {
+    auto *rec = static_cast<IpccHandlerRecord *>(ctx);
+    rec->calls += 10u;
+    rec->lastCid = cid;
+    rec->lastSid = sid;
+}
+
+static void testIpccRegisterRoutePublishesBeforeUnmaskAndRollsBack() {
+    Tb376fcIpc2IpccDispatcher disp{};
+    tb376fc_ipc2_ipcc_dispatcher_init(&disp);
+
+    MockIpccHw hw{};
+    Tb376fcIpc2MmioOps ops{};
+    ops.ctx = &hw;
+    ops.read32 = MockIpccHw::rd32;
+    ops.write32 = MockIpccHw::wr32;
+    ops.dsb = mockDsb;
+    hw.disp = &disp;
+    hw.ops = &ops;
+    hw.fireImmediateIrqOnEnable = true;
+
+    /* Immediate IRQ during RECV_SIG_EN must hit the already-published route cleanly. */
+    IpccHandlerRecord recA{ 0x1111u, 0u, 0u, 0u };
+    CHECK(tb376fc_ipc2_ipcc_register_route(
+              &disp, &ops, TB376FC_IPC2_IPCC_CLIENT_ADSP, TB376FC_IPC2_IPCC_SIG_GLINK,
+              recordIpccHandlerA, &recA) == TB376FC_IPC2_OK);
+    CHECK(hw.immediateDispatched == 1u);
+    CHECK(disp.handled_irqs == 1u);
+    CHECK(disp.unhandled_irqs == 0u);
+    CHECK(recA.calls == 1u);
+    CHECK(recA.lastCid == TB376FC_IPC2_IPCC_CLIENT_ADSP);
+    CHECK(recA.lastSid == TB376FC_IPC2_IPCC_SIG_GLINK);
+
+    /* Fresh route registration failure must roll back active/handler/user_ctx completely. */
+    hw.fireImmediateIrqOnEnable = false;
+    hw.failEnableWrite = true;
+    IpccHandlerRecord recB{ 0x2222u, 0u, 0u, 0u };
+    CHECK(tb376fc_ipc2_ipcc_register_route(
+              &disp, &ops, TB376FC_IPC2_IPCC_CLIENT_WPSS, TB376FC_IPC2_IPCC_SIG_GLINK,
+              recordIpccHandlerB, &recB) == TB376FC_IPC2_ERR_MMIO);
+    CHECK(!disp.routes[1].active);
+    CHECK(disp.routes[1].handler == nullptr);
+    CHECK(disp.routes[1].user_ctx == nullptr);
+
+    /* Updating an existing route must restore the previous handler/ctx if unmask fails. */
+    CHECK(tb376fc_ipc2_ipcc_register_route(
+              &disp, &ops, TB376FC_IPC2_IPCC_CLIENT_ADSP, TB376FC_IPC2_IPCC_SIG_GLINK,
+              recordIpccHandlerB, &recB) == TB376FC_IPC2_ERR_MMIO);
+    CHECK(disp.routes[0].active);
+    CHECK(disp.routes[0].handler == recordIpccHandlerA);
+    CHECK(disp.routes[0].user_ctx == &recA);
+    CHECK(disp.routes[0].hit_count == 1u);
+}
+
+static void pushRawGlinkTxFrame(
+    Tb376fcIpc2GlinkFifo *fifo,
+    uint16_t cmd,
+    uint16_t cid,
+    uint32_t iid,
+    uint32_t chunkSize,
+    uint32_t leftSize,
+    const uint8_t *payload) {
+    const uint32_t wireLen = tb376fc_ipc2_glink_align8(16u + chunkSize);
+    std::vector<uint8_t> pkt(wireLen, 0u);
+    pkt[0] = static_cast<uint8_t>(cmd & 0xffu);
+    pkt[1] = static_cast<uint8_t>((cmd >> 8) & 0xffu);
+    pkt[2] = static_cast<uint8_t>(cid & 0xffu);
+    pkt[3] = static_cast<uint8_t>((cid >> 8) & 0xffu);
+    pkt[4] = static_cast<uint8_t>(iid & 0xffu);
+    pkt[5] = static_cast<uint8_t>((iid >> 8) & 0xffu);
+    pkt[6] = static_cast<uint8_t>((iid >> 16) & 0xffu);
+    pkt[7] = static_cast<uint8_t>((iid >> 24) & 0xffu);
+    pkt[8] = static_cast<uint8_t>(chunkSize & 0xffu);
+    pkt[9] = static_cast<uint8_t>((chunkSize >> 8) & 0xffu);
+    pkt[10] = static_cast<uint8_t>((chunkSize >> 16) & 0xffu);
+    pkt[11] = static_cast<uint8_t>((chunkSize >> 24) & 0xffu);
+    pkt[12] = static_cast<uint8_t>(leftSize & 0xffu);
+    pkt[13] = static_cast<uint8_t>((leftSize >> 8) & 0xffu);
+    pkt[14] = static_cast<uint8_t>((leftSize >> 16) & 0xffu);
+    pkt[15] = static_cast<uint8_t>((leftSize >> 24) & 0xffu);
+    if (payload && chunkSize > 0u) {
+        std::memcpy(pkt.data() + 16u, payload, chunkSize);
+    }
+    (void)tb376fc_ipc2_glink_fifo_push(fifo, pkt.data(), wireLen);
+}
+
+static void testGlinkPollRxPopsMalformedAndRejectsUint32Wrap() {
+    Tb376fcIpc2GlinkDesc desc{};
+    alignas(8) uint8_t txBuf[8192] = {};
+    alignas(8) uint8_t rxBuf[8192] = {};
+    Tb376fcIpc2GlinkTransport xprt{};
+    CHECK(tb376fc_ipc2_glink_init_rings(
+              &xprt, &desc, txBuf, sizeof(txBuf), rxBuf, sizeof(rxBuf),
+              nullptr, TB376FC_IPC2_SMEM_HOST_ADSP,
+              TB376FC_IPC2_IPCC_CLIENT_ADSP, TB376FC_IPC2_IPCC_SIG_GLINK, false) == TB376FC_IPC2_OK);
+    xprt.channels[0].allocated = true;
+    xprt.channels[0].lcid = 1u;
+    xprt.channels[0].rcid = 1u;
+    std::memcpy(xprt.channels[0].name, "adsp_apps", 10u);
+
+    /* Case A: Oversized multi-fragment TX_DATA (> 4096 B) must pop wireLen and not wedge follow-up packet. */
+    std::vector<uint8_t> chunk512(512u, 0x5au);
+    const uint8_t goodMsg[4] = { 'G', 'O', 'O', 'D' };
+    pushRawGlinkTxFrame(&xprt.rx_fifo, TB376FC_IPC2_GLINK_CMD_TX_DATA, 1u, 10u, 512u, 4096u, chunk512.data());
+    pushRawGlinkTxFrame(&xprt.rx_fifo, TB376FC_IPC2_GLINK_CMD_TX_DATA, 1u, 11u, 4u, 0u, goodMsg);
+
+    uint8_t outBuf[64] = {};
+    Tb376fcIpc2GlinkEvent ev{};
+    CHECK(tb376fc_ipc2_glink_poll_rx(&xprt, outBuf, sizeof(outBuf), &ev) == TB376FC_IPC2_ERR_OVERFLOW);
+    CHECK(!xprt.channels[0].reasm_active);
+    CHECK(tb376fc_ipc2_glink_poll_rx(&xprt, outBuf, sizeof(outBuf), &ev) == TB376FC_IPC2_OK);
+    CHECK(ev.message_complete && ev.message_size == 4u && ev.payload_copied == 4u);
+    CHECK(std::memcmp(outBuf, goodMsg, 4u) == 0);
+
+    /* Case B: uint32_t addition wrap in TX_DATA_CONT (256 + 0xffffff80 == 128 mod 2^32) must fail and pop. */
+    std::vector<uint8_t> frag1(16u, 0x11u);
+    std::vector<uint8_t> wrapFrag(256u, 0x22u);
+    const uint8_t afterWrap[10] = { 'A', 'F', 'T', 'E', 'R', '_', 'W', 'R', 'A', 'P' };
+    pushRawGlinkTxFrame(&xprt.rx_fifo, TB376FC_IPC2_GLINK_CMD_TX_DATA, 1u, 7u, 16u, 128u, frag1.data());
+    pushRawGlinkTxFrame(&xprt.rx_fifo, TB376FC_IPC2_GLINK_CMD_TX_DATA_CONT, 1u, 7u, 256u, UINT32_C(0xffffff80), wrapFrag.data());
+    pushRawGlinkTxFrame(&xprt.rx_fifo, TB376FC_IPC2_GLINK_CMD_TX_DATA, 1u, 8u, 10u, 0u, afterWrap);
+
+    CHECK(tb376fc_ipc2_glink_poll_rx(&xprt, outBuf, sizeof(outBuf), &ev) == TB376FC_IPC2_OK);
+    CHECK(xprt.channels[0].reasm_active && xprt.channels[0].reasm_expected_left == 128u);
+    CHECK(tb376fc_ipc2_glink_poll_rx(&xprt, outBuf, sizeof(outBuf), &ev) == TB376FC_IPC2_ERR_FORMAT);
+    CHECK(!xprt.channels[0].reasm_active);
+    CHECK(xprt.channels[0].reasm_len == 0u && xprt.channels[0].reasm_expected_left == 0u);
+    CHECK(tb376fc_ipc2_glink_poll_rx(&xprt, outBuf, sizeof(outBuf), &ev) == TB376FC_IPC2_OK);
+    CHECK(ev.message_complete && ev.message_size == 10u && ev.payload_copied == 10u);
+    CHECK(std::memcmp(outBuf, afterWrap, 10u) == 0);
+    CHECK(tb376fc_ipc2_glink_fifo_avail_read(&xprt.rx_fifo) == 0u);
+}
+
+static void testAllocAndMapRollsBackOnTlbSyncFailure() {
+    alignas(4096) uint8_t pool[8u * 4096u] = {};
+    Tb376fcIpc2SmmuDomain dom{};
+    CHECK(initTestDomain(&dom, pool, sizeof(pool)) == TB376FC_IPC2_OK);
+    dom.hw_programmed = true;
+    const uint64_t initialCursor = dom.alloc_cursor;
+
+    MockSmmuHw hw{};
+    hw.dom = &dom;
+    hw.failSyncTimeout = true;
+    const Tb376fcIpc2MmioOps ops = makeMockOps(&hw);
+
+    uint64_t outIova = UINT64_C(0xdeadbeef);
+    const int rc = tb376fc_ipc2_smmu_alloc_and_map(
+        &dom, &ops, UINT64_C(0x900100000), 2u * 4096u, 4096u,
+        TB376FC_IPC2_SMMU_PERM_RW, TB376FC_IPC2_SMMU_ATTR_WB, &outIova);
+    CHECK(rc == TB376FC_IPC2_ERR_TIMEOUT);
+    CHECK(outIova == 0ull);
+    CHECK(dom.mapped_4k_pages == 0u);
+    CHECK(dom.active_table_pages == 1u);
+    CHECK(dom.alloc_cursor == initialCursor);
+    CHECK(hw.cacheCleanCalls == 2u);
+
+    Tb376fcIpc2SmmuWalkResult walk{};
+    CHECK(tb376fc_ipc2_smmu_walk(&dom, TB376FC_IPC2_SMMU_WCN_IOVA_START, &walk) == TB376FC_IPC2_ERR_NOT_FOUND);
+
+    /* Next alloc after hardware recovers must succeed and reuse the exact same IOVA slot. */
+    hw.failSyncTimeout = false;
+    CHECK(tb376fc_ipc2_smmu_alloc_and_map(
+              &dom, &ops, UINT64_C(0x900100000), 2u * 4096u, 4096u,
+              TB376FC_IPC2_SMMU_PERM_RW, TB376FC_IPC2_SMMU_ATTR_WB, &outIova) == TB376FC_IPC2_OK);
+    CHECK(outIova == TB376FC_IPC2_SMMU_WCN_IOVA_START);
+    CHECK(dom.mapped_4k_pages == 2u);
+    CHECK(dom.active_table_pages == 3u);
+}
+
+static void putLe16(uint8_t *p, uint16_t v) {
+    p[0] = static_cast<uint8_t>(v & 0xffu);
+    p[1] = static_cast<uint8_t>((v >> 8) & 0xffu);
+}
+
+static void putLe32(uint8_t *p, uint32_t v) {
+    p[0] = static_cast<uint8_t>(v & 0xffu);
+    p[1] = static_cast<uint8_t>((v >> 8) & 0xffu);
+    p[2] = static_cast<uint8_t>((v >> 16) & 0xffu);
+    p[3] = static_cast<uint8_t>((v >> 24) & 0xffu);
+}
+
+static void buildSyntheticSmemV12(std::vector<uint8_t> *smem, uint32_t cacheline) {
+    smem->assign(65536u, 0u);
+    uint8_t *base = smem->data();
+    const uint32_t partOff = 0x4000u;
+    const uint32_t partSz = 0x4000u;
+
+    /* $PRT header for APPS <-> ADSP */
+    uint8_t *ph = base + partOff;
+    putLe32(ph + 0u, TB376FC_IPC2_SMEM_PART_MAGIC);
+    putLe16(ph + 4u, TB376FC_IPC2_SMEM_HOST_APPS);
+    putLe16(ph + 6u, TB376FC_IPC2_SMEM_HOST_ADSP);
+    putLe32(ph + 8u, partSz);
+    putLe32(ph + 12u, 32u);
+    putLe32(ph + 16u, partSz);
+
+    /* $TOC in final 4 KiB page */
+    uint8_t *pt = base + (smem->size() - 4096u);
+    putLe32(pt + 0u, TB376FC_IPC2_SMEM_PTABLE_MAGIC);
+    putLe32(pt + 4u, 1u);
+    putLe32(pt + 8u, 1u);
+    uint8_t *ent = pt + TB376FC_IPC2_SMEM_PTABLE_HDR_BYTES;
+    putLe32(ent + 0u, partOff);
+    putLe32(ent + 4u, partSz);
+    putLe32(ent + 8u, 0u);
+    putLe16(ent + 12u, TB376FC_IPC2_SMEM_HOST_APPS);
+    putLe16(ent + 14u, TB376FC_IPC2_SMEM_HOST_ADSP);
+    putLe32(ent + 16u, cacheline);
+}
+
+static void testSmemRejectsNonPowerOfTwoCacheline() {
+    std::vector<uint8_t> smem;
+    for (uint32_t badCl : { 24u, 48u, 100u, 8192u, UINT32_C(0xffffffff) }) {
+        buildSyntheticSmemV12(&smem, badCl);
+        Tb376fcIpc2SmemPart part{};
+        CHECK(tb376fc_ipc2_smem_find_partition(
+                  smem.data(), smem.size(), TB376FC_IPC2_SMEM_HOST_APPS, TB376FC_IPC2_SMEM_HOST_ADSP,
+                  &part) == TB376FC_IPC2_ERR_FORMAT);
+        Tb376fcIpc2SmemSlice slice{};
+        CHECK(tb376fc_ipc2_smem_alloc_item(
+                  smem.data(), smem.size(), nullptr, TB376FC_IPC2_SMEM_HOST_ADSP,
+                  TB376FC_IPC2_SMEM_ITEM_GLINK_DESC, 32u, true, &slice) == TB376FC_IPC2_ERR_NOT_FOUND);
+    }
+
+    for (uint32_t goodCl : { 0u, 64u, 128u }) {
+        buildSyntheticSmemV12(&smem, goodCl);
+        Tb376fcIpc2SmemPart part{};
+        CHECK(tb376fc_ipc2_smem_find_partition(
+                  smem.data(), smem.size(), TB376FC_IPC2_SMEM_HOST_APPS, TB376FC_IPC2_SMEM_HOST_ADSP,
+                  &part) == TB376FC_IPC2_OK);
+        CHECK(part.valid && part.cacheline == goodCl);
+
+        Tb376fcIpc2SmemSlice slice{};
+        CHECK(tb376fc_ipc2_smem_alloc_item(
+                  smem.data(), smem.size(), nullptr, TB376FC_IPC2_SMEM_HOST_ADSP,
+                  TB376FC_IPC2_SMEM_ITEM_GLINK_DESC, 32u, true, &slice) == TB376FC_IPC2_OK);
+        CHECK(slice.cached && slice.size == 32u && slice.virt != nullptr);
+        const uint32_t expectedAlign = (goodCl <= 16u) ? 16u : goodCl;
+        CHECK((slice.offset_in_smem % expectedAlign) == 0u);
+
+        Tb376fcIpc2SmemSlice found{};
+        CHECK(tb376fc_ipc2_smem_get_item(
+                  smem.data(), smem.size(), TB376FC_IPC2_SMEM_HOST_ADSP,
+                  TB376FC_IPC2_SMEM_ITEM_GLINK_DESC, &found) == TB376FC_IPC2_OK);
+        CHECK(found.offset_in_smem == slice.offset_in_smem && found.size == 32u && found.cached);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -288,11 +1063,19 @@ int main() {
     testUnmapFirstPageMissingSkipsFlush();
     testMapRangeMidExhaustionRollsBackPrefix();
     testMap4kL3ExhaustionCleansUpFreshL2();
+    testRpmhDrv2LockExclusionAndReacquire();
+    testRpmhDrv2OryonActiveTcsHardening();
+    testRpmhDrv2VrmSingleCmdVoltModeEnable();
+    testSmmuProgramBankExidsAndLegacySmrWriteOrder();
+    testIpccRegisterRoutePublishesBeforeUnmaskAndRollsBack();
+    testGlinkPollRxPopsMalformedAndRejectsUint32Wrap();
+    testAllocAndMapRollsBackOnTlbSyncFailure();
+    testSmemRejectsNonPowerOfTwoCacheline();
 
     if (gFailures != 0) {
         std::fprintf(stderr, "FAILED: %d check(s)\n", gFailures);
         return 1;
     }
-    std::printf("PASS: 6/6 Tb376fcQcomIpcSmmu SMMU rollback & unmap TLB-sync tests\n");
+    std::printf("PASS: 14/14 Tb376fcQcomIpcSmmu SMMU, IPCC, GLINK, SMEM & DRV2 RPMh tests\n");
     return 0;
 }

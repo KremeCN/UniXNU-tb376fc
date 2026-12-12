@@ -6,6 +6,19 @@
 
 #include <string.h>
 
+#ifndef TB376FC_RPMH_DRV2_LOCK_DECLARED
+#define TB376FC_RPMH_DRV2_LOCK_DECLARED 1
+extern "C" {
+#if defined(__APPLE__)
+extern void tb376fc_rpmh_drv2_lock(void) __attribute__((weak_import));
+extern void tb376fc_rpmh_drv2_unlock(void) __attribute__((weak_import));
+#else
+extern void tb376fc_rpmh_drv2_lock(void) __attribute__((weak));
+extern void tb376fc_rpmh_drv2_unlock(void) __attribute__((weak));
+#endif
+}
+#endif
+
 #if !defined(TB376FC_BT_HOST_TEST) || !TB376FC_BT_HOST_TEST
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
@@ -591,18 +604,27 @@ static int readTlmmPin(const Tb376fcBtMmioOps *ops, uint32_t gpio, Tb376fcBtTlmm
     return TB376FC_BT_OK;
 }
 
-static int rpmhSendActiveCmds(
+static bool btRpmhWaitEq(
+    const Tb376fcBtMmioOps *ops,
+    uint64_t pa,
+    uint32_t expected,
+    uint32_t maxTries) {
+    for (uint32_t i = 0u; i < maxTries; ++i) {
+        uint32_t v = 0u;
+        if (readReg(ops, pa, &v) == TB376FC_BT_OK && v == expected) {
+            return true;
+        }
+        doUdelay(ops, 1u);
+    }
+    return false;
+}
+
+static int rpmhSendActiveCmdsLocked(
     const Tb376fcBtMmioOps *ops,
     const uint32_t *addrs,
     const uint32_t *datas,
     const bool *waits,
     size_t count) {
-    if (!ops || !ops->read32 || !addrs || !datas || !waits || count == 0u || count > 16u) {
-        return TB376FC_BT_ERR_ARG;
-    }
-    if (!ops->write32) {
-        return TB376FC_BT_ERR_READONLY_VIOLATION;
-    }
     uint32_t rscId = 0u;
     int rc = readReg(ops, TB376FC_BT_RPMH_RSC_BASE + 0x0u, &rscId);
     if (rc != TB376FC_BT_OK || rscId == 0u || rscId == 0xffffffffu) {
@@ -617,15 +639,28 @@ static int rpmhSendActiveCmds(
     const uint32_t msgIdOff = (major > 2u) ? 0x34u : 0x30u;
     const uint32_t addrOff = (major > 2u) ? 0x38u : 0x34u;
     const uint32_t dataOff = (major > 2u) ? 0x3cu : 0x38u;
+    const uint32_t cmdStatOff = (major > 2u) ? 0x40u : 0x3cu;
+    static constexpr uint32_t kCmdStatIssued = (1u << 8);
+    static constexpr uint32_t kCmdStatCompl = (1u << 16);
+    static constexpr uint32_t kShortWait = 2000u;
 
     uint32_t chosen = 0xffffffffu;
-    for (uint32_t t = 0u; t < TB376FC_BT_RPMH_ACTIVE_TCS_COUNT; ++t) {
-        const uint64_t stPa = TB376FC_BT_RPMH_RSC_BASE + TB376FC_BT_RPMH_TCS_OFFSET +
-                              (static_cast<uint64_t>(t) * TB376FC_BT_RPMH_TCS_DISTANCE) + statOff;
-        uint32_t st = 0u;
-        if (readReg(ops, stPa, &st) == TB376FC_BT_OK && (st & 0x1u) != 0u) {
-            chosen = t;
-            break;
+    for (uint32_t tries = 0u; tries < 200u && chosen == 0xffffffffu; ++tries) {
+        const bool requireTriggerClear = (tries < 100u);
+        for (uint32_t t = 0u; t < TB376FC_BT_RPMH_ACTIVE_TCS_COUNT; ++t) {
+            const uint64_t tb = TB376FC_BT_RPMH_RSC_BASE + TB376FC_BT_RPMH_TCS_OFFSET +
+                                (static_cast<uint64_t>(t) * TB376FC_BT_RPMH_TCS_DISTANCE);
+            uint32_t st = 0u;
+            uint32_t ct = 0u;
+            if (readReg(ops, tb + statOff, &st) == TB376FC_BT_OK && (st & 0x1u) != 0u &&
+                readReg(ops, tb + ctrlOff, &ct) == TB376FC_BT_OK &&
+                (!requireTriggerClear || (ct & TB376FC_BT_RPMH_TCS_CTRL_TRIGGER) == 0u)) {
+                chosen = t;
+                break;
+            }
+        }
+        if (chosen == 0xffffffffu) {
+            doUdelay(ops, 10u);
         }
     }
     if (chosen == 0xffffffffu) {
@@ -637,58 +672,189 @@ static int rpmhSendActiveCmds(
     const uint64_t irqBase = TB376FC_BT_RPMH_RSC_BASE + TB376FC_BT_RPMH_TCS_OFFSET;
     const uint32_t tcsMask = 1u << chosen;
 
+    // Clear stale bootloader TRIGGER/SYNC_MODE if reclaiming an IDLE slot.
+    uint32_t preCtrl = 0u;
+    if (readReg(ops, tcsBase + ctrlOff, &preCtrl) == TB376FC_BT_OK &&
+        (preCtrl & (TB376FC_BT_RPMH_TCS_CTRL_TRIGGER | TB376FC_BT_RPMH_TCS_CTRL_SYNC)) != 0u) {
+        const uint32_t preClrTrig = preCtrl & ~TB376FC_BT_RPMH_TCS_CTRL_TRIGGER;
+        const uint32_t preClrBoth = preCtrl & ~(TB376FC_BT_RPMH_TCS_CTRL_TRIGGER | TB376FC_BT_RPMH_TCS_CTRL_SYNC);
+        (void)writeReg(ops, tcsBase + ctrlOff, preClrTrig);
+        (void)btRpmhWaitEq(ops, tcsBase + ctrlOff, preClrTrig, kShortWait);
+        (void)writeReg(ops, tcsBase + ctrlOff, preClrBoth);
+        (void)btRpmhWaitEq(ops, tcsBase + ctrlOff, preClrBoth, kShortWait);
+    }
+
     if (writeReg(ops, tcsBase + cmdEnOff, 0u) != TB376FC_BT_OK ||
-        writeReg(ops, tcsBase + waitOff, 0u) != TB376FC_BT_OK) {
+        !btRpmhWaitEq(ops, tcsBase + cmdEnOff, 0u, kShortWait) ||
+        writeReg(ops, tcsBase + waitOff, 0u) != TB376FC_BT_OK ||
+        !btRpmhWaitEq(ops, tcsBase + waitOff, 0u, kShortWait)) {
         return TB376FC_BT_ERR_RPMH;
     }
     uint32_t origIrqEn = 0u;
     (void)readReg(ops, irqBase + 0x00u, &origIrqEn);
+    auto restoreIrqBit = [ops, tcsMask, origIrqEn]() {
+        uint32_t curIrqEn = origIrqEn;
+        (void)readReg(ops, irqBase + 0x00u, &curIrqEn);
+        (void)writeReg(ops, irqBase + 0x00u, (curIrqEn & ~tcsMask) | (origIrqEn & tcsMask));
+    };
     (void)writeReg(ops, irqBase + 0x00u, origIrqEn & ~tcsMask);
     (void)writeReg(ops, irqBase + 0x08u, tcsMask);
 
     uint32_t enMask = 0u;
     uint32_t wtMask = 0u;
+    size_t waitExpected = 0u;
     for (size_t i = 0u; i < count; ++i) {
         const uint64_t cBase = tcsBase + (static_cast<uint64_t>(i) * cmdStride);
         const uint32_t msgId = waits[i] ? TB376FC_BT_RPMH_MSGID_WRITE_WAIT : TB376FC_BT_RPMH_MSGID_WRITE_FIRE;
         if (writeReg(ops, cBase + msgIdOff, msgId) != TB376FC_BT_OK ||
             writeReg(ops, cBase + addrOff, addrs[i]) != TB376FC_BT_OK ||
             writeReg(ops, cBase + dataOff, datas[i]) != TB376FC_BT_OK) {
+            restoreIrqBit();
+            doDsb(ops);
             return TB376FC_BT_ERR_RPMH;
         }
         enMask |= (1u << i);
         if (waits[i]) {
             wtMask |= (1u << i);
+            waitExpected += 1u;
         }
     }
     if (writeReg(ops, tcsBase + waitOff, wtMask) != TB376FC_BT_OK ||
         writeReg(ops, tcsBase + cmdEnOff, enMask) != TB376FC_BT_OK) {
+        (void)writeReg(ops, tcsBase + cmdEnOff, 0u);
+        (void)writeReg(ops, tcsBase + waitOff, 0u);
+        restoreIrqBit();
+        doDsb(ops);
         return TB376FC_BT_ERR_RPMH;
     }
-
-    uint32_t ctrlOrig = 0u;
-    (void)readReg(ops, tcsBase + ctrlOff, &ctrlOrig);
-    (void)writeReg(ops, tcsBase + ctrlOff, ctrlOrig & ~TB376FC_BT_RPMH_TCS_CTRL_TRIGGER);
-    (void)writeReg(ops, tcsBase + ctrlOff, ctrlOrig & ~(TB376FC_BT_RPMH_TCS_CTRL_TRIGGER | TB376FC_BT_RPMH_TCS_CTRL_SYNC));
-    (void)writeReg(ops, tcsBase + ctrlOff, TB376FC_BT_RPMH_TCS_CTRL_SYNC);
-    (void)writeReg(ops, tcsBase + ctrlOff, TB376FC_BT_RPMH_TCS_CTRL_SYNC | TB376FC_BT_RPMH_TCS_CTRL_TRIGGER);
     doDsb(ops);
 
+    // Verified qcom_rpmh.ko __tcs_set_trigger(true) with readback waits.
+    bool prepOk = true;
+    uint32_t ctrlOrig = 0u;
+    (void)readReg(ops, tcsBase + ctrlOff, &ctrlOrig);
+    const uint32_t clrTrig = ctrlOrig & ~TB376FC_BT_RPMH_TCS_CTRL_TRIGGER;
+    const uint32_t clrBoth = ctrlOrig & ~(TB376FC_BT_RPMH_TCS_CTRL_TRIGGER | TB376FC_BT_RPMH_TCS_CTRL_SYNC);
+    if (writeReg(ops, tcsBase + ctrlOff, clrTrig) != TB376FC_BT_OK ||
+        !btRpmhWaitEq(ops, tcsBase + ctrlOff, clrTrig, kShortWait)) {
+        prepOk = false;
+    }
+    if (prepOk &&
+        (writeReg(ops, tcsBase + ctrlOff, clrBoth) != TB376FC_BT_OK ||
+         !btRpmhWaitEq(ops, tcsBase + ctrlOff, clrBoth, kShortWait))) {
+        prepOk = false;
+    }
+    if (prepOk &&
+        (writeReg(ops, tcsBase + ctrlOff, TB376FC_BT_RPMH_TCS_CTRL_SYNC) != TB376FC_BT_OK ||
+         !btRpmhWaitEq(ops, tcsBase + ctrlOff, TB376FC_BT_RPMH_TCS_CTRL_SYNC, kShortWait))) {
+        prepOk = false;
+    }
+    if (!prepOk) {
+        (void)writeReg(ops, tcsBase + cmdEnOff, 0u);
+        (void)btRpmhWaitEq(ops, tcsBase + cmdEnOff, 0u, kShortWait);
+        (void)writeReg(ops, tcsBase + waitOff, 0u);
+        (void)btRpmhWaitEq(ops, tcsBase + waitOff, 0u, kShortWait);
+        restoreIrqBit();
+        doDsb(ops);
+        return TB376FC_BT_ERR_RPMH;
+    }
+    doDsb(ops);
+    if (writeReg(ops, tcsBase + ctrlOff, TB376FC_BT_RPMH_TCS_CTRL_SYNC | TB376FC_BT_RPMH_TCS_CTRL_TRIGGER) != TB376FC_BT_OK) {
+        (void)writeReg(ops, tcsBase + cmdEnOff, 0u);
+        (void)writeReg(ops, tcsBase + waitOff, 0u);
+        restoreIrqBit();
+        doDsb(ops);
+        return TB376FC_BT_ERR_RPMH;
+    }
+    doDsb(ops);
+
+    // Mandatory 20 us post-TRIGGER delay (~384 XO cycles) before first TCS_STATUS poll so fast
+    // Oryon cores never read stale pre-trigger IDLE and abort an in-flight transaction.
+    doUdelay(ops, 20u);
+
+    const uint32_t pollLimit = 5000u;
+    const uint32_t fallbackTries = 50u;
     bool done = false;
-    for (uint32_t i = 0u; i < kDefaultPollLimit; ++i) {
+    for (uint32_t i = 0u; i < pollLimit; ++i) {
+        uint32_t irqSt = 0u;
+        (void)readReg(ops, irqBase + 0x04u, &irqSt);
         uint32_t st = 0u;
         if (readReg(ops, tcsBase + statOff, &st) == TB376FC_BT_OK && (st & 0x1u) != 0u) {
-            done = true;
-            break;
+            bool allSettled = true;
+            size_t complCnt = 0u;
+            for (size_t c = 0u; c < count; ++c) {
+                if (!waits[c]) {
+                    // Fire-and-forget (MSG_WRITE_FIRE, MSG_RESP_REQ=0): SM8735P RSC v3.0
+                    // sets ISSUED=1 on dispatch and never sets COMPL=1 because no ack is requested.
+                    continue;
+                }
+                uint32_t cst = 0u;
+                const uint64_t cBase = tcsBase + (static_cast<uint64_t>(c) * cmdStride);
+                if (readReg(ops, cBase + cmdStatOff, &cst) == TB376FC_BT_OK) {
+                    if ((cst & (kCmdStatIssued | kCmdStatCompl)) == kCmdStatIssued) {
+                        allSettled = false;
+                        break;
+                    }
+                    if ((cst & kCmdStatCompl) != 0u) {
+                        complCnt += 1u;
+                    }
+                }
+            }
+            const bool allWaitCompl = (waitExpected > 0u) && (complCnt == waitExpected);
+            const bool confirmed = ((irqSt & tcsMask) != 0u) || allWaitCompl || (i >= fallbackTries);
+            if (allSettled && confirmed) {
+                doUdelay(ops, 5u);
+                uint32_t st2 = 0u;
+                if (readReg(ops, tcsBase + statOff, &st2) == TB376FC_BT_OK && (st2 & 0x1u) != 0u) {
+                    done = true;
+                    break;
+                }
+            }
         }
-        doUdelay(ops, 1u);
+        doUdelay(ops, 10u);
+    }
+
+    // Verified qcom_rpmh.ko tcs_tx_done teardown: clear TRIGGER/SYNC, CMD_EN=0, WAIT=0, IRQ_CLR.
+    if (done) {
+        uint32_t curCtrl = 0u;
+        (void)readReg(ops, tcsBase + ctrlOff, &curCtrl);
+        const uint32_t tdTrig = curCtrl & ~TB376FC_BT_RPMH_TCS_CTRL_TRIGGER;
+        const uint32_t tdBoth = curCtrl & ~(TB376FC_BT_RPMH_TCS_CTRL_TRIGGER | TB376FC_BT_RPMH_TCS_CTRL_SYNC);
+        (void)writeReg(ops, tcsBase + ctrlOff, tdTrig);
+        (void)btRpmhWaitEq(ops, tcsBase + ctrlOff, tdTrig, kShortWait);
+        (void)writeReg(ops, tcsBase + ctrlOff, tdBoth);
+        (void)btRpmhWaitEq(ops, tcsBase + ctrlOff, tdBoth, kShortWait);
+        (void)writeReg(ops, tcsBase + cmdEnOff, 0u);
+        (void)btRpmhWaitEq(ops, tcsBase + cmdEnOff, 0u, kShortWait);
+        (void)writeReg(ops, tcsBase + waitOff, 0u);
+        (void)btRpmhWaitEq(ops, tcsBase + waitOff, 0u, kShortWait);
     }
     (void)writeReg(ops, irqBase + 0x08u, tcsMask);
-    if (done) {
-        (void)writeReg(ops, tcsBase + cmdEnOff, 0u);
-    }
-    (void)writeReg(ops, irqBase + 0x00u, origIrqEn);
+    restoreIrqBit();
+    doDsb(ops);
     return done ? TB376FC_BT_OK : TB376FC_BT_ERR_TIMEOUT;
+}
+
+static int rpmhSendActiveCmds(
+    const Tb376fcBtMmioOps *ops,
+    const uint32_t *addrs,
+    const uint32_t *datas,
+    const bool *waits,
+    size_t count) {
+    if (!ops || !ops->read32 || !addrs || !datas || !waits || count == 0u || count > 16u) {
+        return TB376FC_BT_ERR_ARG;
+    }
+    if (!ops->write32) {
+        return TB376FC_BT_ERR_READONLY_VIOLATION;
+    }
+    if (&tb376fc_rpmh_drv2_lock != nullptr) {
+        tb376fc_rpmh_drv2_lock();
+    }
+    const int rc = rpmhSendActiveCmdsLocked(ops, addrs, datas, waits, count);
+    if (&tb376fc_rpmh_drv2_unlock != nullptr) {
+        tb376fc_rpmh_drv2_unlock();
+    }
+    return rc;
 }
 
 }  // namespace
