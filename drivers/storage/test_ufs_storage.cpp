@@ -127,9 +127,10 @@ class IOMemoryDescriptor : public OSObject {
     uint32_t dir_ = kIODirectionIn;
     int failWriteAfterCalls_ = -1;
     int writeCalls_ = 0;
+    bool failReadShort_ = false;
 public:
-    IOMemoryDescriptor(uint8_t *buf, size_t len, uint32_t dir, int failWriteAfterCalls = -1)
-        : buf_(buf), len_(len), dir_(dir), failWriteAfterCalls_(failWriteAfterCalls) {}
+    IOMemoryDescriptor(uint8_t *buf, size_t len, uint32_t dir, int failWriteAfterCalls = -1, bool failReadShort = false)
+        : buf_(buf), len_(len), dir_(dir), failWriteAfterCalls_(failWriteAfterCalls), failReadShort_(failReadShort) {}
     UInt64 getLength() const { return len_; }
     uint32_t getDirection() const { return dir_; }
     IOByteCount writeBytes(IOByteCount offset, const void *bytes, IOByteCount length) {
@@ -146,6 +147,10 @@ public:
     IOByteCount readBytes(IOByteCount offset, void *bytes, IOByteCount length) {
         if (!buf_ || offset > len_ || length > len_ - offset) {
             return 0;
+        }
+        if (failReadShort_ && length > 64u) {
+            std::memcpy(bytes, buf_ + offset, 64u);
+            return 64u;
         }
         std::memcpy(bytes, buf_ + offset, static_cast<size_t>(length));
         return length;
@@ -322,6 +327,7 @@ struct SimUfsEnv {
     uint32_t pendingMask = 0u;
     uint32_t busyPollsRemaining[32] = {};
     bool slotIsSync[32] = {};
+    bool slotIsWrite[32] = {};
     uint8_t slotTaskTag[32] = {};
     uint32_t injectBusyPollsOnNextDbr = 0u;
     uint32_t injectBusyPollsOnAllReads = 0u;
@@ -329,12 +335,16 @@ struct SimUfsEnv {
     bool holdInFlightUntilPollsOrClr = false;
     bool holdSyncUntilReleased = false;
     bool syncCurrentlyHeld = false;
+    bool holdWriteUntilReleased = false;
+    bool writeCurrentlyHeld = false;
     bool sawUtrlClrWhileInFlight = false;
     bool forceNeverComplete = false;
+    bool sawDbrRingWhileNeverComplete = false;
     uint32_t injectIsBitsOnTimeout = 0u;
     uint8_t injectRspFlags = 0u;
     uint8_t injectScsiStatus = 0u;
     uint32_t injectScsiStatusCount = 0u;
+    bool injectScsiStatusOnSyncOnly = false;
     bool checkTaskTagEqualsHwSlot = false;
     uint32_t taskTagCollisionCount = 0u;
 
@@ -356,7 +366,9 @@ struct SimUfsEnv {
         pendingMask = 0u;
         std::memset(busyPollsRemaining, 0, sizeof(busyPollsRemaining));
         std::memset(slotIsSync, 0, sizeof(slotIsSync));
+        std::memset(slotIsWrite, 0, sizeof(slotIsWrite));
         syncCurrentlyHeld = false;
+        writeCurrentlyHeld = false;
         regs[SM8735_GCC_BASE + SM8735_GCC_UFS_PHY_GDSCR] = SM8735_GCC_GDSCR_PWR_ON;
         regs[SM8735_GCC_BASE + SM8735_GCC_UFS_MEM_PHY_GDSCR] = SM8735_GCC_GDSCR_PWR_ON;
         regs[SM8735_GCC_BASE + SM8735_GCC_UFS_PHY_AXI_CBCR] = 1u;
@@ -464,7 +476,7 @@ void execSimSlotLocked(SimUfsEnv *env, uint32_t hwSlot) {
     }
 
     if (env->injectScsiStatus != 0u && env->injectScsiStatusCount > 0u &&
-        (op == 0x28u || op == 0x2au || op == 0x35u)) {
+        (env->injectScsiStatusOnSyncOnly ? (op == 0x35u) : (op == 0x28u || op == 0x2au || op == 0x35u))) {
         env->injectScsiStatusCount--;
         rsp[6] = 0x00u;
         rsp[7] = env->injectScsiStatus;
@@ -580,6 +592,13 @@ int simRead32(void *rawCtx, uint64_t pa, uint32_t *outVal) {
                 }
                 continue;
             }
+            if (env->slotIsWrite[s] && env->holdWriteUntilReleased) {
+                if (!env->writeCurrentlyHeld) {
+                    env->writeCurrentlyHeld = true;
+                    env->envCv.notify_all();
+                }
+                continue;
+            }
             if (env->busyPollsRemaining[s] > 0u) {
                 env->busyPollsRemaining[s]--;
                 continue;
@@ -589,6 +608,11 @@ int simRead32(void *rawCtx, uint64_t pa, uint32_t *outVal) {
             if (env->slotIsSync[s]) {
                 env->slotIsSync[s] = false;
                 env->syncCurrentlyHeld = false;
+                env->envCv.notify_all();
+            }
+            if (env->slotIsWrite[s]) {
+                env->slotIsWrite[s] = false;
+                env->writeCurrentlyHeld = false;
                 env->envCv.notify_all();
             }
             anyDone = true;
@@ -630,6 +654,11 @@ int simWrite32(void *rawCtx, uint64_t pa, uint32_t val) {
                         env->syncCurrentlyHeld = false;
                         env->envCv.notify_all();
                     }
+                    if (env->slotIsWrite[s]) {
+                        env->slotIsWrite[s] = false;
+                        env->writeCurrentlyHeld = false;
+                        env->envCv.notify_all();
+                    }
                 }
             }
             env->pendingMask &= val;
@@ -665,15 +694,24 @@ int simWrite32(void *rawCtx, uint64_t pa, uint32_t val) {
                 env->maxConcurrentHwSlots = curActive;
             }
             const bool isSyncOp = (op == 0x35u);
+            const bool isWriteOp = (op == 0x2au);
             const bool isReadOp = (op == 0x28u);
             uint32_t deferPolls = 0u;
             bool defer = false;
             if (env->forceNeverComplete) {
+                if (othersActive > 0u) {
+                    env->sawDbrRingWhileNeverComplete = true;
+                }
                 defer = true;
             } else if (isSyncOp && env->holdSyncUntilReleased) {
                 defer = true;
                 env->slotIsSync[s] = true;
                 env->syncCurrentlyHeld = true;
+                env->envCv.notify_all();
+            } else if (isWriteOp && env->holdWriteUntilReleased) {
+                defer = true;
+                env->slotIsWrite[s] = true;
+                env->writeCurrentlyHeld = true;
                 env->envCv.notify_all();
             } else if (env->injectBusyPollsOnNextDbr > 0u) {
                 defer = true;
@@ -694,6 +732,7 @@ int simWrite32(void *rawCtx, uint64_t pa, uint32_t val) {
             if (defer) {
                 env->busyPollsRemaining[s] = deferPolls;
                 env->slotIsSync[s] = isSyncOp;
+                env->slotIsWrite[s] = isWriteOp;
             } else {
                 execSimSlotLocked(env, s);
                 env->pendingMask &= ~bit;
@@ -1091,13 +1130,14 @@ IOReturn runBlockIo(
     uint8_t *buf,
     size_t len,
     uint64_t *outActual = nullptr,
-    int failWriteAfterCalls = -1) {
+    int failWriteAfterCalls = -1,
+    bool failReadShort = false) {
     struct Ctx {
         IOReturn st = kIOReturnError;
         uint64_t actual = 0;
         bool called = false;
     } ctx;
-    IOMemoryDescriptor desc(buf, len, dir, failWriteAfterCalls);
+    IOMemoryDescriptor desc(buf, len, dir, failWriteAfterCalls, failReadShort);
     IOStorageCompletion comp{};
     comp.target = &ctx;
     comp.action = [](void *t, void *, IOReturn st, UInt64 act) {
@@ -1461,7 +1501,8 @@ void suite3ZeroPreZeroAndCacheOrder() {
     CHECK(env.trace[8].kind == TraceEvt::CACHE_FLUSH && env.trace[8].pa == ctrlPa + 0x480u && env.trace[8].bytes == 64u);
     CHECK(env.trace[9].kind == TraceEvt::CACHE_FLUSH && env.trace[9].pa == xferPa && env.trace[9].bytes == 4096u);
 
-    // 3. When bufNeedsPreFlush is set (e.g. shared fallback buffer dirtied by a write), pre-DMA dc civac runs ONCE and clears the flag!
+    // 3. When bufNeedsPreFlush is set (e.g. shared fallback buffer dirtied by a write), pre-DMA dc civac
+    //    flushes the ENTIRE slot buffer (sl.bufBytes) once so no dirty tail lines remain beyond dataBytes!
     gGlobalUfsOwner->slots[0].bufNeedsPreFlush = true;
     env.trace.clear();
     env.traceEnabled = true;
@@ -1469,7 +1510,8 @@ void suite3ZeroPreZeroAndCacheOrder() {
     env.traceEnabled = false;
     CHECK(!gGlobalUfsOwner->slots[0].bufNeedsPreFlush);
     CHECK(env.trace.size() == 11u);
-    CHECK(env.trace[0].kind == TraceEvt::CACHE_FLUSH && env.trace[0].pa == xferPa && env.trace[0].bytes == 4096u);
+    CHECK(env.trace[0].kind == TraceEvt::CACHE_FLUSH && env.trace[0].pa == xferPa &&
+          env.trace[0].bytes == gGlobalUfsOwner->slots[0].bufBytes);
     CHECK(env.trace[10].kind == TraceEvt::CACHE_FLUSH && env.trace[10].pa == xferPa && env.trace[10].bytes == 4096u);
 
     // Verify 128B cache-line-pair UTRD striding on NUTRS=32 (8 slots at hwSlot 0,4,8,12,16,20,24,28)
@@ -2275,6 +2317,268 @@ void suite9BusyRetryAndTaskTagInvariant() {
     }
 }
 
+void suite10FlushOrderingFallbackAndQuiesceGuards() {
+    // 10a. Concurrent doSynchronizeCache() while exclusive WRITE is in flight (writeSeq == syncedWriteSeq)
+    //      MUST wait for the writer and flush its write to NAND (never prematurely COALESCE_DONE!).
+    {
+        SimUfsEnv env;
+        ProvisionedFixture fx = provisionFixture(env);
+        IOService parent;
+        Tb376fcUfsRoPlatformOps ops = makeOps(&env);
+        Tb376fcUfsRoConfig cfg{};
+        cfg.trustedKey = gTrustedKey.data();
+        cfg.osManifestHeader = fx.osVr.header544.data();
+        cfg.systemOsManifestHeader = fx.sysOsVr.header544.data();
+        cfg.shngext1Blob = fx.shngext1.data();
+        cfg.shngext1Bytes = fx.shngext1.size();
+        cfg.windowMask = TB376FC_UFS_WINDOW_ALL;
+        cfg.minimumGeneration = 1ULL;
+
+        Tb376fcUfsWindowDevice *wins[2] = {};
+        uint32_t winCnt = 0u;
+        Tb376fcUfsDataWindowDevice *dataWin = nullptr;
+        int dataRc = -1, fwRc = -1;
+        CHECK(tb376fc_ufs_create_host(&parent, &ops, simCacheClean, &cfg, true,
+                                         fx.shngdat1.data(), fx.shngdat1.size(),
+                                         fx.shngfw01.data(), fx.shngfw01.size(),
+                                         wins, &winCnt, &dataWin, &dataRc, &fwRc) == TB376FC_UFS_OK);
+
+        // Start clean: writeSeq == syncedWriteSeq == 0
+        CHECK(gGlobalUfsOwner->writeSeq == gGlobalUfsOwner->syncedWriteSeq);
+        {
+            std::lock_guard<std::mutex> lk(env.envMtx);
+            env.holdWriteUntilReleased = true;
+            env.writeCurrentlyHeld = false;
+        }
+        std::vector<uint8_t> wblk(4096u, 0x5Au);
+        std::thread writerTh([&]() {
+            CHECK(runBlockIo(dataWin, kIODirectionOut, 30ULL * 8ULL, 8ULL, wblk.data(), wblk.size()) == kIOReturnSuccess);
+        });
+        {
+            std::unique_lock<std::mutex> lk(env.envMtx);
+            env.envCv.wait(lk, [&]() { return env.writeCurrentlyHeld; });
+        }
+        std::atomic<bool> syncDone{false};
+        std::thread syncTh([&]() {
+            CHECK(dataWin->doSynchronizeCache() == kIOReturnSuccess);
+            syncDone.store(true, std::memory_order_release);
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        // Sync MUST still be waiting on the active writer, NOT returned early as coalesced!
+        CHECK(!syncDone.load(std::memory_order_acquire));
+        {
+            std::lock_guard<std::mutex> lk(env.envMtx);
+            env.holdWriteUntilReleased = false;
+        }
+        writerTh.join();
+        syncTh.join();
+        CHECK(syncDone.load(std::memory_order_acquire));
+        CHECK(env.syncCmds == 1ULL);
+        CHECK(env.volatileCacheBlocks.empty());
+        CHECK(gGlobalUfsOwner->syncedWriteSeq == gGlobalUfsOwner->writeSeq);
+
+        // 10b. DataWindowDevice::stop() while a writer is in flight (with previously clean cache)
+        //      MUST reject new writers, wait for the in-flight writer, AND flush its dirty data!
+        {
+            std::lock_guard<std::mutex> lk(env.envMtx);
+            env.holdWriteUntilReleased = true;
+            env.writeCurrentlyHeld = false;
+        }
+        std::vector<uint8_t> wblk2(4096u, 0xA5u);
+        std::thread writerTh2([&]() {
+            CHECK(runBlockIo(dataWin, kIODirectionOut, 31ULL * 8ULL, 8ULL, wblk2.data(), wblk2.size()) == kIOReturnSuccess);
+        });
+        {
+            std::unique_lock<std::mutex> lk(env.envMtx);
+            env.envCv.wait(lk, [&]() { return env.writeCurrentlyHeld; });
+        }
+        std::thread stopTh([&]() {
+            dataWin->stop(&parent);
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        // Any new write arriving during stop() must be rejected immediately (online == false)
+        std::vector<uint8_t> wblk3(4096u, 0xCCu);
+        CHECK(runBlockIo(dataWin, kIODirectionOut, 32ULL * 8ULL, 8ULL, wblk3.data(), wblk3.size()) == kIOReturnNotReady);
+        {
+            std::lock_guard<std::mutex> lk(env.envMtx);
+            env.holdWriteUntilReleased = false;
+        }
+        writerTh2.join();
+        stopTh.join();
+        // Writer 2's dirty block MUST have been flushed to NAND before stop() completed!
+        CHECK(env.volatileCacheBlocks.empty());
+        CHECK(env.syncCmds == 2ULL);
+        CHECK(!gGlobalUfsOwner->dataWriteEnabled);
+
+        dataWin->detach(&parent);
+        dataWin->release();
+        for (uint32_t i = 0u; i < winCnt; ++i) {
+            wins[i]->stop(&parent);
+            wins[i]->detach(&parent);
+            wins[i]->release();
+        }
+    }
+
+    // 10c. Low-memory shared fallback write buffer: short readBytes marks bufNeedsPreFlush BEFORE
+    //      touching wVirt, and the next small 4K read flushes the ENTIRE sl.bufBytes (128 KiB)!
+    {
+        SimUfsEnv env;
+        ProvisionedFixture fx = provisionFixture(env);
+        env.failAllocBytesEq = 262144u;
+        env.failAllocAfterCount = 3; // Only ctrlVirt, transferVirt, and 128K slots[0].bufVirt -> p0WriteVirt == nullptr!
+        IOService parent;
+        Tb376fcUfsRoPlatformOps ops = makeOps(&env);
+        Tb376fcUfsRoConfig cfg{};
+        cfg.trustedKey = gTrustedKey.data();
+        cfg.osManifestHeader = fx.osVr.header544.data();
+        cfg.shngext1Blob = fx.shngext1.data();
+        cfg.shngext1Bytes = fx.shngext1.size();
+        cfg.windowMask = TB376FC_UFS_WINDOW_OS;
+        cfg.minimumGeneration = 1ULL;
+
+        Tb376fcUfsWindowDevice *wins[2] = {};
+        uint32_t winCnt = 0u;
+        Tb376fcUfsDataWindowDevice *dataWin = nullptr;
+        int dataRc = -1, fwRc = -1;
+        CHECK(tb376fc_ufs_create_host(&parent, &ops, simCacheClean, &cfg, true,
+                                         fx.shngdat1.data(), fx.shngdat1.size(),
+                                         nullptr, 0,
+                                         wins, &winCnt, &dataWin, &dataRc, &fwRc) == TB376FC_UFS_OK);
+        CHECK(gGlobalUfsOwner->p0WriteVirt == nullptr);
+        CHECK(gGlobalUfsOwner->slots[0].bufBytes == TB376FC_UFS_DATA_MAX_XFER_BYTES);
+        CHECK(!gGlobalUfsOwner->slots[0].bufNeedsPreFlush);
+
+        // Short readBytes dirties slots[0].bufVirt then fails -> bufNeedsPreFlush MUST be true!
+        std::vector<uint8_t> w128(TB376FC_UFS_DATA_MAX_XFER_BYTES, 0x3Cu);
+        CHECK(runBlockIo(dataWin, kIODirectionOut, 10ULL * 8ULL,
+                         TB376FC_UFS_DATA_MAX_XFER_BLOCKS * 8ULL, w128.data(), w128.size(),
+                         nullptr, -1, /*failReadShort=*/true) == kIOReturnIOError);
+        CHECK(gGlobalUfsOwner->slots[0].bufNeedsPreFlush);
+
+        // Next small 4 KiB read MUST clean-invalidate ALL 128 KiB (sl.bufBytes), not just 4 KiB!
+        uint8_t rd4k[4096] = {};
+        env.trace.clear();
+        env.traceEnabled = true;
+        CHECK(runBlockIo(wins[0], kIODirectionIn, 0ULL, 8ULL, rd4k, sizeof(rd4k)) == kIOReturnSuccess);
+        env.traceEnabled = false;
+        CHECK(!gGlobalUfsOwner->slots[0].bufNeedsPreFlush);
+        CHECK(!env.trace.empty());
+        CHECK(env.trace[0].kind == TraceEvt::CACHE_FLUSH &&
+              env.trace[0].pa == gGlobalUfsOwner->slots[0].bufPhys &&
+              env.trace[0].bytes == gGlobalUfsOwner->slots[0].bufBytes);
+        teardown(&parent, wins, winCnt, dataWin);
+    }
+
+    // 10d. Timeout on in-flight READ quiesces hardware BEFORE waking barrier waiter (WRITE never rings UTRLDBR)!
+    {
+        SimUfsEnv env;
+        ProvisionedFixture fx = provisionFixture(env);
+        IOService parent;
+        Tb376fcUfsRoPlatformOps ops = makeOps(&env);
+        ops.slotTimeoutPolls = 16u;
+        Tb376fcUfsRoConfig cfg{};
+        cfg.trustedKey = gTrustedKey.data();
+        cfg.osManifestHeader = fx.osVr.header544.data();
+        cfg.shngext1Blob = fx.shngext1.data();
+        cfg.shngext1Bytes = fx.shngext1.size();
+        cfg.windowMask = TB376FC_UFS_WINDOW_OS;
+        cfg.minimumGeneration = 1ULL;
+
+        Tb376fcUfsWindowDevice *wins[2] = {};
+        uint32_t winCnt = 0u;
+        Tb376fcUfsDataWindowDevice *dataWin = nullptr;
+        int dataRc = -1, fwRc = -1;
+        CHECK(tb376fc_ufs_create_host(&parent, &ops, simCacheClean, &cfg, true,
+                                         fx.shngdat1.data(), fx.shngdat1.size(),
+                                         nullptr, 0,
+                                         wins, &winCnt, &dataWin, &dataRc, &fwRc) == TB376FC_UFS_OK);
+
+        env.forceNeverComplete = true;
+        env.sleepInUdelayUs = 500u;
+        uint8_t rd4k[4096] = {};
+        std::vector<uint8_t> wblk(4096u, 0x7Eu);
+        std::thread rdTh([&]() {
+            CHECK(runBlockIo(wins[0], kIODirectionIn, 0ULL, 8ULL, rd4k, sizeof(rd4k)) == kIOReturnTimeout);
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        std::thread wrTh([&]() {
+            CHECK(runBlockIo(dataWin, kIODirectionOut, 25ULL * 8ULL, 8ULL, wblk.data(), wblk.size()) == kIOReturnNotReady);
+        });
+        rdTh.join();
+        wrTh.join();
+        CHECK(!env.sawDbrRingWhileNeverComplete);
+        CHECK(env.writeCmds == 0ULL);
+        CHECK(env.pendingMask == 0u);
+        CHECK(!gGlobalUfsOwner->ctrl.online);
+        CHECK(gGlobalUfsOwner->ctrl.readFailures == 1u);
+        teardown(&parent, wins, winCnt, dataWin);
+    }
+
+    // 10e. syncOptLevel == 2 (COALESCE_CONC) BUSY retry re-drains concurrent readers before re-ringing SYNC!
+    {
+        SimUfsEnv env;
+        ProvisionedFixture fx = provisionFixture(env);
+        IOService parent;
+        Tb376fcUfsRoPlatformOps ops = makeOps(&env);
+        Tb376fcUfsRoConfig cfg{};
+        cfg.trustedKey = gTrustedKey.data();
+        cfg.osManifestHeader = fx.osVr.header544.data();
+        cfg.shngext1Blob = fx.shngext1.data();
+        cfg.shngext1Bytes = fx.shngext1.size();
+        cfg.windowMask = TB376FC_UFS_WINDOW_OS;
+        cfg.minimumGeneration = 1ULL;
+
+        Tb376fcUfsWindowDevice *wins[2] = {};
+        uint32_t winCnt = 0u;
+        Tb376fcUfsDataWindowDevice *dataWin = nullptr;
+        int dataRc = -1, fwRc = -1;
+        CHECK(tb376fc_ufs_create_host(&parent, &ops, simCacheClean, &cfg, true,
+                                         fx.shngdat1.data(), fx.shngdat1.size(),
+                                         nullptr, 0,
+                                         wins, &winCnt, &dataWin, &dataRc, &fwRc) == TB376FC_UFS_OK);
+
+        gGlobalUfsOwner->syncOptLevel = TB376FC_UFS_SYNC_OPT_COALESCE_CONC;
+        std::vector<uint8_t> wblk(4096u, 0x66u);
+        CHECK(runBlockIo(dataWin, kIODirectionOut, 40ULL * 8ULL, 8ULL, wblk.data(), wblk.size()) == kIOReturnSuccess);
+
+        {
+            std::lock_guard<std::mutex> lk(env.envMtx);
+            env.holdSyncUntilReleased = true;
+            env.syncCurrentlyHeld = false;
+            env.injectScsiStatus = TB376FC_UFS_SCSI_STAT_BUSY;
+            env.injectScsiStatusCount = 1u;
+            env.injectScsiStatusOnSyncOnly = true;
+            env.injectBusyPollsOnAllReads = 3u;
+        }
+        std::atomic<bool> stopReaders{false};
+        std::thread syncTh([&]() {
+            CHECK(dataWin->doSynchronizeCache() == kIOReturnSuccess);
+            stopReaders.store(true, std::memory_order_release);
+        });
+        {
+            std::unique_lock<std::mutex> lk(env.envMtx);
+            env.envCv.wait(lk, [&]() { return env.syncCurrentlyHeld; });
+        }
+        std::thread readerTh([&]() {
+            uint8_t rbuf[4096] = {};
+            while (!stopReaders.load(std::memory_order_acquire)) {
+                CHECK(runBlockIo(wins[0], kIODirectionIn, 0ULL, 8ULL, rbuf, sizeof(rbuf)) == kIOReturnSuccess);
+            }
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        {
+            std::lock_guard<std::mutex> lk(env.envMtx);
+            env.holdSyncUntilReleased = false;
+        }
+        syncTh.join();
+        readerTh.join();
+        CHECK(env.syncPreDrainActiveCount == 0u);
+        CHECK(gGlobalUfsOwner->perfBusyRetries == 1ULL);
+        CHECK(env.volatileCacheBlocks.empty());
+        teardown(&parent, wins, winCnt, dataWin);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2288,8 +2592,9 @@ int main() {
     suite7MultiSlotCorruptionAndQuiesce();
     suite8EightThreadMixedStressAndAhitIdle();
     suite9BusyRetryAndTaskTagInvariant();
+    suite10FlushOrderingFallbackAndQuiesceGuards();
     EVP_PKEY_free(gPrivKey);
-    std::printf("[tb376fc-ufs-test] PASS: 9/9 suites (%u assertions) — QD=8 TaskTag==hwSlot, 128B UTRD isolation, unlocked SHA-256, sync-coalesce + BUSY retry, single dc civac & 8-thread stress!\n",
+    std::printf("[tb376fc-ufs-test] PASS: 10/10 suites (%u assertions) — QD=8 TaskTag==hwSlot, 128B UTRD isolation, unlocked SHA-256, sync-coalesce + BUSY retry, full-slot preflush, barrier-safe stop/timeout & 8-thread stress!\n",
                 gAsserts.load());
     return 0;
 }

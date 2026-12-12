@@ -146,6 +146,7 @@ extern "C" void tb376fc_keystore_start(void) {
         tb376fc_aks_status = -7;
         return;
     }
+    svc->release();
     tb376fc_aks_status = 0;
     IOLog("[tb376fc-aks] AppleKeyStore registered (sls=%u)\n", native_aks_lock_state());
 }

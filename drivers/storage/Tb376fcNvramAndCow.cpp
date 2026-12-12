@@ -868,6 +868,131 @@ void cowRemoveRangeInternal(Tb376fcBlockCowOverlay *ov, uint64_t lba, uint32_t b
     }
 }
 
+/*
+ * Check whether LBA is live right before record offset `beforePos` inside a single
+ * verified replay transaction `[txStart, beforePos)`, without mutating `ov`.
+ */
+bool cowReplayLbaLiveBefore(
+    const Tb376fcBlockCowOverlay *ov,
+    const uint8_t *logBuf,
+    size_t txStart,
+    size_t beforePos,
+    uint64_t lba) {
+    const size_t perWr = sizeof(Tb376fcCowLogWriteRecord) + TB376FC_COW_BLOCK_BYTES;
+    int lastState = -1; /* -1=untouched in tx, 0=discarded, 1=written */
+    size_t p = txStart;
+    while (p < beforePos) {
+        const uint8_t rtype = logBuf[p + 4U];
+        if (rtype == TB376FC_COW_REC_DISCARD) {
+            Tb376fcCowLogDiscardRecord dr{};
+            memcpy(&dr, logBuf + p, sizeof(dr));
+            if (lba >= dr.lba && (lba - dr.lba) < static_cast<uint64_t>(dr.blockCount)) {
+                lastState = 0;
+            }
+            p += sizeof(dr);
+        } else {
+            Tb376fcCowLogWriteRecord wr{};
+            memcpy(&wr, logBuf + p, sizeof(wr));
+            if (wr.lba == lba) {
+                lastState = 1;
+            }
+            p += perWr;
+        }
+    }
+    if (lastState >= 0) {
+        return lastState == 1;
+    }
+    return cowFindSlot(ov, lba) >= 0;
+}
+
+/*
+ * Exact zero-allocation capacity pre-check for a verified replay transaction `[txStart, commitEnd)`.
+ * Guarantees Pass 2 applies all records atomically or returns ERR_NO_SPACE before mutating `ov`.
+ */
+bool cowReplayTxFitsInCapacity(
+    const Tb376fcBlockCowOverlay *ov,
+    const uint8_t *logBuf,
+    size_t txStart,
+    size_t commitEnd) {
+    const size_t perWr = sizeof(Tb376fcCowLogWriteRecord) + TB376FC_COW_BLOCK_BYTES;
+    const size_t opsEnd = commitEnd - sizeof(Tb376fcCowLogCommitRecord);
+    uint32_t liveSlots = ov->usedSlots;
+    size_t cur = txStart;
+
+    while (cur < opsEnd) {
+        const uint8_t rtype = logBuf[cur + 4U];
+        if (rtype == TB376FC_COW_REC_DISCARD) {
+            Tb376fcCowLogDiscardRecord dr{};
+            memcpy(&dr, logBuf + cur, sizeof(dr));
+            uint32_t freed = 0U;
+
+            for (uint32_t s = 0U; s < ov->maxSlots; ++s) {
+                if (!ov->slotMeta[s].inUse) continue;
+                const uint64_t slba = ov->slotMeta[s].lba;
+                if (slba >= dr.lba && (slba - dr.lba) < static_cast<uint64_t>(dr.blockCount) &&
+                    cowReplayLbaLiveBefore(ov, logBuf, txStart, cur, slba)) {
+                    ++freed;
+                }
+            }
+
+            size_t p = txStart;
+            while (p < cur) {
+                const uint8_t prtype = logBuf[p + 4U];
+                if (prtype == TB376FC_COW_REC_DISCARD) {
+                    p += sizeof(Tb376fcCowLogDiscardRecord);
+                    continue;
+                }
+                Tb376fcCowLogWriteRecord pwr{};
+                memcpy(&pwr, logBuf + p, sizeof(pwr));
+                const uint64_t plba = pwr.lba;
+                if (plba >= dr.lba && (plba - dr.lba) < static_cast<uint64_t>(dr.blockCount) &&
+                    cowFindSlot(ov, plba) < 0) {
+                    bool superseded = false;
+                    size_t q = p + perWr;
+                    while (q < cur) {
+                        const uint8_t qrtype = logBuf[q + 4U];
+                        if (qrtype == TB376FC_COW_REC_DISCARD) {
+                            Tb376fcCowLogDiscardRecord qdr{};
+                            memcpy(&qdr, logBuf + q, sizeof(qdr));
+                            if (plba >= qdr.lba && (plba - qdr.lba) < static_cast<uint64_t>(qdr.blockCount)) {
+                                superseded = true;
+                                break;
+                            }
+                            q += sizeof(qdr);
+                        } else {
+                            Tb376fcCowLogWriteRecord qwr{};
+                            memcpy(&qwr, logBuf + q, sizeof(qwr));
+                            if (qwr.lba == plba) {
+                                superseded = true;
+                                break;
+                            }
+                            q += perWr;
+                        }
+                    }
+                    if (!superseded) {
+                        ++freed;
+                    }
+                }
+                p += perWr;
+            }
+
+            liveSlots = (freed <= liveSlots) ? (liveSlots - freed) : 0U;
+            cur += sizeof(dr);
+        } else {
+            Tb376fcCowLogWriteRecord wr{};
+            memcpy(&wr, logBuf + cur, sizeof(wr));
+            if (!cowReplayLbaLiveBefore(ov, logBuf, txStart, cur, wr.lba)) {
+                if (liveSlots >= ov->maxSlots) {
+                    return false;
+                }
+                liveSlots += 1U;
+            }
+            cur += perWr;
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 extern "C" {
@@ -1050,6 +1175,19 @@ int tb376fc_cow_write_bytes(Tb376fcBlockCowOverlay *ov, uint64_t byteOffset,
         return TB376FC_NVRAM_ERR_OUT_OF_RANGE;
     }
     if (byteLen == 0ULL) return TB376FC_NVRAM_OK;
+
+    // Pre-check available capacity so multi-block byte writes are atomic wrt slot exhaustion
+    const uint64_t firstLba = byteOffset >> TB376FC_COW_BLOCK_SHIFT;
+    const uint64_t lastLba  = (byteOffset + byteLen - 1ULL) >> TB376FC_COW_BLOCK_SHIFT;
+    uint32_t neededNew = 0U;
+    for (uint64_t chkLba = firstLba; chkLba <= lastLba; ++chkLba) {
+        if (cowFindSlot(ov, chkLba) < 0) {
+            ++neededNew;
+            if (neededNew > (ov->maxSlots - ov->usedSlots)) {
+                return TB376FC_NVRAM_ERR_NO_SPACE;
+            }
+        }
+    }
 
     uint64_t curOff = byteOffset;
     uint64_t rem = byteLen;
@@ -1394,7 +1532,12 @@ int tb376fc_cow_replay_log(Tb376fcBlockCowOverlay *ov,
             break;
         }
 
-        // Pass 2: transaction verified through COMMIT — apply atomically to overlay
+        if (!cowReplayTxFitsInCapacity(ov, logBuf, txStart, commitEnd)) {
+            if (outStats) *outStats = stats;
+            return TB376FC_NVRAM_ERR_NO_SPACE;
+        }
+
+        // Pass 2: transaction verified through COMMIT & capacity checked — apply atomically to overlay
         size_t apply = txStart;
         while (apply + sizeof(Tb376fcCowLogCommitRecord) < commitEnd) {
             const uint8_t rtype = logBuf[apply + 4U];

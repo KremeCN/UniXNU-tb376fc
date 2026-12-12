@@ -288,6 +288,18 @@ def _build_registry() -> list[SuiteSpec]:
             sources=("drivers/storage/test_ufs_storage.cpp",),
             libs=("-lcrypto", "-lpthread"),
         ),
+        SuiteSpec(
+            name="test_nvram_cow_persist",
+            subsystem="storage",
+            kind="test",
+            description="NVRAM/COW atomic capacity, persist worker backoff & Jetsam bounds (4 suites)",
+            defines=("TB376FC_NVRAM_HOST_TEST=1",),
+            includes=("drivers/storage", "drivers/common"),
+            sources=(
+                "drivers/storage/Tb376fcNvramAndCow.cpp",
+                "drivers/storage/tests/test_nvram_cow_persist.cpp",
+            ),
+        ),
 
         # --- Connectivity / Wi-Fi (6 suites) ---
         SuiteSpec(

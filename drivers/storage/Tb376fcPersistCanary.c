@@ -47,6 +47,7 @@ extern volatile uint32_t tb376fc_s2idle_current_state __attribute__((weak_import
 extern volatile uint32_t tb376fc_ufs_data_online;
 extern volatile uint64_t tb376fc_ufs_data_writes;
 extern volatile uint64_t tb376fc_ufs_data_syncs;
+extern volatile uint64_t tb376fc_ufs_data_dirty_epoch;
 extern int tb376fc_ufs_data_force_sync(void);
 extern uint64_t tb376fc_ufs_consume_dirty_epoch(void);
 
@@ -121,13 +122,20 @@ p0_sleep_ms(uint32_t ms)
 }
 
 static void
-p0_sleep_interruptible_ms(uint32_t ms)
+p0_sleep_interruptible_ms(uint32_t ms, int wake_on_reboot, int wake_on_dirty)
 {
-	uint64_t dl = 0ULL;
-	clock_interval_to_deadline(ms, (uint32_t)NSEC_PER_MSEC, &dl);
-	(void)assert_wait_deadline((event_t)&g_p0_worker_started, THREAD_UNINT, dl);
-	if (&tb376fc_usb_reboot_req != NULL &&
-	    __atomic_load_n(&tb376fc_usb_reboot_req, __ATOMIC_ACQUIRE) != 0u) {
+	if (ms == TB376FC_UFS_PERSIST_WAIT_INDEFINITE) {
+		(void)assert_wait((event_t)&g_p0_worker_started, THREAD_UNINT);
+	} else {
+		uint64_t dl = 0ULL;
+		clock_interval_to_deadline(ms, (uint32_t)NSEC_PER_MSEC, &dl);
+		(void)assert_wait_deadline((event_t)&g_p0_worker_started, THREAD_UNINT, dl);
+	}
+	if (__atomic_load_n(&tb376fc_ufs_data_online, __ATOMIC_ACQUIRE) == 0u ||
+	    (wake_on_reboot && &tb376fc_usb_reboot_req != NULL &&
+	     __atomic_load_n(&tb376fc_usb_reboot_req, __ATOMIC_ACQUIRE) != 0u) ||
+	    (wake_on_dirty &&
+	     __atomic_load_n(&tb376fc_ufs_data_dirty_epoch, __ATOMIC_ACQUIRE) != 0ULL)) {
 		(void)clear_wait(current_thread(), THREAD_AWAKENED);
 		return;
 	}
@@ -315,12 +323,12 @@ p0_persist_worker_main(void *parameter, wait_result_t wait_result)
 
 	/*
 	 * Background APFS checkpoint + UFS SYNCHRONIZE CACHE(10) daemon:
-	 *  - Awake (s2idle < 2): polls at 100 ms, flushes dirty APFS checkpoints every 5 s.
-	 *  - S2Idle (s2idle >= 2 && reboot_req == 0): sleeps 5000 ms via interruptible
-	 *    assert_wait_deadline (50x fewer AP wakeups!), waking in < 1 ms on tb376fc_ufs_persist_wake()
-	 *    whenever USB CMD_REBOOT (RBT1) or LOOP_TIMEOUT sets tb376fc_usb_reboot_req != 0.
+	 *  - Awake or dirty S2Idle: sleeps 5000 ms (0.2 Hz) to batch dirty writes, then flushes.
+	 *  - Clean S2Idle (s2idle >= 2 && dirty_epoch == 0): sleeps indefinitely (0 Hz, 0 AP wakeups!),
+	 *    waking in < 1 ms via tb376fc_ufs_persist_wake() on first dirty write, teardown,
+	 *    or USB CMD_REBOOT (RBT1) / LOOP_TIMEOUT.
+	 *  - Post-reboot sync: stops short-circuiting sleep once reboot_synced == 1 (0% CPU spin).
 	 */
-	uint32_t ticks_100ms = 0u;
 	int reboot_synced = 0;
 	for (;;) {
 		const uint32_t s2 = (&tb376fc_s2idle_current_state != NULL)
@@ -329,8 +337,12 @@ p0_persist_worker_main(void *parameter, wait_result_t wait_result)
 		const uint32_t rbt = (&tb376fc_usb_reboot_req != NULL)
 		    ? __atomic_load_n(&tb376fc_usb_reboot_req, __ATOMIC_ACQUIRE)
 		    : 0u;
-		const uint32_t step_ticks = tb376fc_ufs_persist_step_ticks(s2, rbt);
-		p0_sleep_interruptible_ms(step_ticks * 100u);
+		const uint64_t dirty = __atomic_load_n(&tb376fc_ufs_data_dirty_epoch, __ATOMIC_ACQUIRE);
+		const uint32_t wait_ms = tb376fc_ufs_persist_wait_ms(s2, rbt, (uint32_t)reboot_synced, dirty);
+		if (wait_ms > 0u) {
+			p0_sleep_interruptible_ms(wait_ms, !reboot_synced,
+			    wait_ms == TB376FC_UFS_PERSIST_WAIT_INDEFINITE);
+		}
 		if (__atomic_load_n(&tb376fc_ufs_data_online, __ATOMIC_ACQUIRE) == 0u || data_mount == NULL) {
 			break;
 		}
@@ -339,17 +351,16 @@ p0_persist_worker_main(void *parameter, wait_result_t wait_result)
 			reboot_synced = 1;
 			(void)VFS_SYNC(data_mount, MNT_WAIT, ctx);
 			(void)tb376fc_ufs_data_force_sync();
+			(void)tb376fc_ufs_consume_dirty_epoch();
 			IOLog("[tb376fc-p0-persist] pre-reboot APFS+UFS sync complete (writes=%llu syncs=%llu)\n",
 			    (unsigned long long)__atomic_load_n(&tb376fc_ufs_data_writes, __ATOMIC_RELAXED),
 			    (unsigned long long)__atomic_load_n(&tb376fc_ufs_data_syncs, __ATOMIC_RELAXED));
+			continue;
 		}
-		ticks_100ms += step_ticks;
-		if (ticks_100ms >= TB376FC_UFS_PERSIST_SYNC_PERIOD_TICKS) {
-			ticks_100ms = 0u;
-			if (tb376fc_ufs_consume_dirty_epoch() != 0ULL) {
-				(void)VFS_SYNC(data_mount, MNT_WAIT, ctx);
-				(void)tb376fc_ufs_data_force_sync();
-			}
+		if (wait_ms != TB376FC_UFS_PERSIST_WAIT_INDEFINITE &&
+		    tb376fc_ufs_consume_dirty_epoch() != 0ULL) {
+			(void)VFS_SYNC(data_mount, MNT_WAIT, ctx);
+			(void)tb376fc_ufs_data_force_sync();
 		}
 	}
 }
