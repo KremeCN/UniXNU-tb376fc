@@ -1,0 +1,120 @@
+--- a/bridge/NativeMetalHostMapping.rs
++++ b/bridge/NativeMetalHostMapping.rs
+@@ -346,26 +346,100 @@
+     if length == 0 {
+         return Ok(());
+     }
+-    if source.is_null()
+-        || (source as usize)
+-            .checked_add(usize::try_from(length).map_err(|_| "host copy length overflow")?)
+-            .is_none()
+-    {
++    let length_usize = usize::try_from(length).map_err(|_| "host copy length overflow")?;
++    let src_base = source as usize;
++    let dst_base = destination.as_ptr() as usize;
++    if source.is_null() || src_base.checked_add(length_usize).is_none() {
+         return Err("host copy source range overflows".into());
+     }
+-    let mut copied = 0;
+-    let status = unsafe {
+-        mach_vm_read_overwrite(
+-            mach_task_self_,
+-            source as u64,
+-            length,
+-            destination.as_ptr() as u64,
+-            &mut copied,
+-        )
+-    };
+-    if status != 0 || copied != length {
++    if dst_base.checked_add(length_usize).is_none() {
++        return Err("host copy destination range overflows".into());
++    }
++    const KERN_MEMORY_ERROR: i32 = 10;
++    const KERN_DENIED: i32 = 53;
++    // Keep each mach_vm_read_overwrite strictly <= XNU msg_ool_size_small (KHEAP_MAX_SIZE:
++    // 32 KiB on arm64, 16 KiB on x86_64) so XNU uses VM_MAP_COPY_KERNEL_BUFFER (copyinmap +
++    // copyout) instead of VM_MAP_COPY_ENTRY_LIST -> vm_fault_copy(), which rejects
++    // phys_contiguous GPU pool mappings (VM_FAULT_SUCCESS_NO_VM_PAGE) with KERN_MEMORY_ERROR.
++    const MAX_VM_READ_CHUNK: u64 = 16 * 1024;
++    const BOUNCE_CHUNK: usize = 4096;
++
++    let mut offset: u64 = 0;
++    while offset < length {
++        let remaining = length - offset;
++        let chunk = remaining.min(MAX_VM_READ_CHUNK);
++        let src_addr = (src_base as u64) + offset;
++        let dst_addr = (dst_base as u64) + offset;
++        let mut copied: u64 = 0;
++        let status = unsafe {
++            mach_vm_read_overwrite(
++                mach_task_self_,
++                src_addr,
++                chunk,
++                dst_addr,
++                &mut copied,
++            )
++        };
++        if status == 0 && copied == chunk {
++            offset += chunk;
++            continue;
++        }
++        if status == KERN_DENIED {
++            // Restricted system daemons may deny mach_vm_read_overwrite on mach_task_self_ via
++            // Seatbelt; fall back to direct copy for the remaining bytes while preserving hard
++            // errors for KERN_INVALID_ADDRESS / KERN_PROTECTION_FAILURE and other VM failures.
++            // SAFETY: source and destination ranges were checked above and caller owns
++            // [source, source + length) for the duration of this call.
++            unsafe {
++                std::ptr::copy_nonoverlapping(
++                    source.add(offset as usize),
++                    destination.as_ptr().add(offset as usize),
++                    remaining as usize,
++                );
++            }
++            return Ok(());
++        }
++        if status == KERN_MEMORY_ERROR {
++            // Defensive fallback if XNU still declined the kernel-buffer fast path for this
++            // direct GPU destination (for example, source ranges outside the kernel-buffer
++            // copy path such as commpage): bounce through anonymous stack pages with vm_page_t.
++            let mut bounce = [0u8; BOUNCE_CHUNK];
++            let mut sub: u64 = 0;
++            while sub < chunk {
++                let piece = (chunk - sub).min(BOUNCE_CHUNK as u64);
++                let mut sub_copied: u64 = 0;
++                let b_status = unsafe {
++                    mach_vm_read_overwrite(
++                        mach_task_self_,
++                        src_addr + sub,
++                        piece,
++                        bounce.as_mut_ptr() as u64,
++                        &mut sub_copied,
++                    )
++                };
++                if b_status != 0 || sub_copied != piece {
++                    let total_copied = offset.saturating_add(sub).saturating_add(sub_copied);
++                    return Err(format!(
++                        "host bytes unavailable: VM status {b_status}, copied {total_copied}/{length}"
++                    ));
++                }
++                // SAFETY: bounce holds `piece` initialized bytes, offset + sub + piece <= length,
++                // and destination range was overflow-checked above.
++                unsafe {
++                    std::ptr::copy_nonoverlapping(
++                        bounce.as_ptr(),
++                        destination.as_ptr().add((offset + sub) as usize),
++                        piece as usize,
++                    );
++                }
++                sub += piece;
++            }
++            offset += chunk;
++            continue;
++        }
++        let total_copied = offset.saturating_add(copied);
+         return Err(format!(
+-            "host bytes unavailable: VM status {status}, copied {copied}/{length}"
++            "host bytes unavailable: VM status {status}, copied {total_copied}/{length}"
+         ));
+     }
+     Ok(())

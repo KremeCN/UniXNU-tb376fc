@@ -12,7 +12,7 @@
 //   9. metal2vulkan SHARED_MEMORY coherent fallback (WC HOST_VISIBLE | HOST_COHERENT)
 //  10. Remapped host-import alias VA routing (0x7102 O(1) boHit) & post-GPU seed refresh
 //  11. Single-sample MSAA resolveTexture RenderTarget usage guard
-//  12. Host buffer copy_readable KERN_DENIED (53) Seatbelt fallback
+//  12. Host buffer copy_readable 16 KiB chunked VM copy, 4 KiB bounce, & KERN_DENIED (53) fallback
 //  13. Turnip rate-limited KMD NativeAdrenoParamsMemoryPressure (4) BO-cache drain
 //  14. Unlocked present-kick GPU wait, Turnip darwin_device_finish stats unpublish
 //      before close/VA reset, and single-sample MSAA direct-draw portrait rotTwin promotion
@@ -32,6 +32,7 @@
 #include <tuple>
 #include <unordered_map>
 #include <functional>
+#include <limits>
 #include <vector>
 
 namespace {
@@ -847,74 +848,336 @@ static void test_msaa_single_sample_resolve_usage_guard() {
 }
 
 // -----------------------------------------------------------------------------
-// 12. Host buffer copy_readable KERN_DENIED (53) Seatbelt fallback
-//     (matches patches/adreno-metal/0009-host-copy-kern-denied-fallback.patch)
+// 12. Host buffer copy_readable 16 KiB chunked VM copy, 4 KiB bounce, &
+//     KERN_DENIED (53) Seatbelt fallback
+//     (matches patches/adreno-metal/0009-host-copy-chunked-and-seatbelt-fallback.patch)
 // -----------------------------------------------------------------------------
 struct MockVmReadResult {
     int32_t status;
     uint64_t copied;
 };
 
-static bool copyReadableModel(const uint8_t *source, uint8_t *dst, uint64_t len,
-                              const std::function<MockVmReadResult(const uint8_t *, uint8_t *, uint64_t)> &vmRead,
-                              bool &usedFallback) {
-    usedFallback = false;
-    if (len == 0) return true;
-    if (!source || !dst) return false;
-    const MockVmReadResult r = vmRead(source, dst, len);
-    constexpr int32_t kKernDenied = 53;
-    if (r.status == kKernDenied) {
-        std::memcpy(dst, source, static_cast<size_t>(len));
-        usedFallback = true;
-        return true;
+struct CopyReadableOutcome {
+    bool ok = false;
+    int32_t errStatus = 0;       // -1 = src overflow/null, -2 = dst overflow/null, else VM status
+    uint64_t reportedCopied = 0; // cumulative copied on failure (or len on ok)
+    uint64_t vmReadCalls = 0;
+    uint64_t bounceReadCalls = 0;
+    bool usedSeatbeltFallback = false;
+    bool usedBounceFallback = false;
+};
+
+static CopyReadableOutcome copyReadableModel(
+    uintptr_t srcAddr, uintptr_t dstAddr, uint64_t len,
+    const std::function<MockVmReadResult(uintptr_t, uintptr_t, uint64_t)> &vmRead) {
+    CopyReadableOutcome out{};
+    if (len == 0) {
+        out.ok = true;
+        return out;
     }
-    return r.status == 0 && r.copied == len;
+    if (len > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+        out.errStatus = -1;
+        return out;
+    }
+    const size_t lenSz = static_cast<size_t>(len);
+    if (srcAddr == 0 || lenSz > (std::numeric_limits<uintptr_t>::max() - srcAddr)) {
+        out.errStatus = -1;
+        return out;
+    }
+    if (dstAddr == 0 || lenSz > (std::numeric_limits<uintptr_t>::max() - dstAddr)) {
+        out.errStatus = -2;
+        return out;
+    }
+
+    constexpr int32_t kKernMemoryError = 10;
+    constexpr int32_t kKernDenied = 53;
+    constexpr uint64_t kMaxVmReadChunk = 16u * 1024u;
+    constexpr size_t kBounceChunk = 4096u;
+
+    uint64_t offset = 0;
+    while (offset < len) {
+        const uint64_t remaining = len - offset;
+        const uint64_t chunk = std::min(remaining, kMaxVmReadChunk);
+        const uintptr_t curSrc = srcAddr + static_cast<uintptr_t>(offset);
+        const uintptr_t curDst = dstAddr + static_cast<uintptr_t>(offset);
+        ++out.vmReadCalls;
+        const MockVmReadResult r = vmRead(curSrc, curDst, chunk);
+        if (r.status == 0 && r.copied == chunk) {
+            offset += chunk;
+            continue;
+        }
+        if (r.status == kKernDenied) {
+            std::memcpy(reinterpret_cast<uint8_t *>(curDst),
+                        reinterpret_cast<const uint8_t *>(curSrc),
+                        static_cast<size_t>(remaining));
+            out.usedSeatbeltFallback = true;
+            out.ok = true;
+            out.reportedCopied = len;
+            return out;
+        }
+        if (r.status == kKernMemoryError) {
+            out.usedBounceFallback = true;
+            uint8_t bounce[kBounceChunk] = {};
+            uint64_t sub = 0;
+            while (sub < chunk) {
+                const uint64_t piece = std::min(chunk - sub, static_cast<uint64_t>(kBounceChunk));
+                ++out.bounceReadCalls;
+                const MockVmReadResult br =
+                    vmRead(curSrc + static_cast<uintptr_t>(sub),
+                           reinterpret_cast<uintptr_t>(bounce), piece);
+                if (br.status != 0 || br.copied != piece) {
+                    out.errStatus = br.status;
+                    out.reportedCopied = offset + sub + br.copied;
+                    return out;
+                }
+                std::memcpy(reinterpret_cast<uint8_t *>(curDst + static_cast<uintptr_t>(sub)),
+                            bounce, static_cast<size_t>(piece));
+                sub += piece;
+            }
+            offset += chunk;
+            continue;
+        }
+        out.errStatus = r.status;
+        out.reportedCopied = offset + r.copied;
+        return out;
+    }
+    out.ok = true;
+    out.reportedCopied = len;
+    return out;
 }
 
-static void test_host_copy_kern_denied_fallback() {
-    uint8_t src[32];
-    for (uint8_t i = 0; i < 32; ++i) src[i] = static_cast<uint8_t>(0xA0u + i);
-    uint8_t dst[32] = {};
-    bool fallback = false;
+static void test_host_copy_chunked_and_seatbelt_fallback() {
+    auto fillPattern = [](std::vector<uint8_t> &buf) {
+        for (size_t i = 0; i < buf.size(); ++i) {
+            buf[i] = static_cast<uint8_t>((i * 131u + 0x3Du) & 0xFFu);
+        }
+    };
 
-    // 1. Normal mach_vm_read_overwrite success -> uses VM copy, no fallback.
-    assert(copyReadableModel(src, dst, 32, [](const uint8_t *s, uint8_t *d, uint64_t n) {
-        std::memcpy(d, s, static_cast<size_t>(n));
-        return MockVmReadResult{0, n};
-    }, fallback));
-    assert(!fallback && std::memcmp(src, dst, 32) == 0);
+    // Mock XNU mach_vm_read_overwrite for phys_contiguous GPU destination:
+    // transfers <= 32 KiB take VM_MAP_COPY_KERNEL_BUFFER and succeed;
+    // transfers > 32 KiB take VM_MAP_COPY_ENTRY_LIST -> vm_fault_copy() -> KERN_MEMORY_ERROR (10).
+    auto makePhysContigXnu = [](uintptr_t gpuDstBase, uint64_t gpuDstLen) {
+        return [=](uintptr_t s, uintptr_t d, uint64_t n) -> MockVmReadResult {
+            const bool toGpuPool = (d >= gpuDstBase && (d - gpuDstBase) < gpuDstLen);
+            if (toGpuPool && n > 32768u) {
+                return MockVmReadResult{10, 0};
+            }
+            std::memcpy(reinterpret_cast<uint8_t *>(d),
+                        reinterpret_cast<const uint8_t *>(s),
+                        static_cast<size_t>(n));
+            return MockVmReadResult{0, n};
+        };
+    };
 
-    // 2. Seatbelt KERN_DENIED (53, copied=0/32) -> falls back to direct copy & succeeds.
-    std::memset(dst, 0, sizeof(dst));
-    assert(copyReadableModel(src, dst, 32, [](const uint8_t *, uint8_t *, uint64_t) {
-        return MockVmReadResult{53, 0};
-    }, fallback));
-    assert(fallback && std::memcmp(src, dst, 32) == 0);
+    // 1. Small <= 16 KiB single-chunk copy (32 B and exact 16 KiB).
+    {
+        std::vector<uint8_t> src(16384), dst(16384, 0);
+        fillPattern(src);
+        const uintptr_t sAddr = reinterpret_cast<uintptr_t>(src.data());
+        const uintptr_t dAddr = reinterpret_cast<uintptr_t>(dst.data());
+        auto xnu = makePhysContigXnu(dAddr, dst.size());
 
-    // 3. KERN_INVALID_ADDRESS (1) and KERN_PROTECTION_FAILURE (2) MUST fail closed
-    //    without dereferencing source!
-    const uint8_t *badPtr = reinterpret_cast<const uint8_t *>(static_cast<uintptr_t>(0x1000));
-    std::memset(dst, 0, sizeof(dst));
-    assert(!copyReadableModel(badPtr, dst, 32, [](const uint8_t *, uint8_t *, uint64_t) {
-        return MockVmReadResult{1, 0};
-    }, fallback));
-    assert(!fallback);
-    assert(!copyReadableModel(badPtr, dst, 32, [](const uint8_t *, uint8_t *, uint64_t) {
-        return MockVmReadResult{2, 0};
-    }, fallback));
-    assert(!fallback);
+        const CopyReadableOutcome rSmall = copyReadableModel(sAddr, dAddr, 32, xnu);
+        assert(rSmall.ok && rSmall.vmReadCalls == 1 && !rSmall.usedSeatbeltFallback &&
+               !rSmall.usedBounceFallback && std::memcmp(src.data(), dst.data(), 32) == 0);
 
-    // 4. Short copy (status=0, copied < len) fails closed; zero-length succeeds no-op.
-    assert(!copyReadableModel(src, dst, 32, [](const uint8_t *, uint8_t *, uint64_t) {
-        return MockVmReadResult{0, 16};
-    }, fallback));
-    assert(!fallback);
-    assert(copyReadableModel(nullptr, dst, 0, [](const uint8_t *, uint8_t *, uint64_t) {
-        return MockVmReadResult{1, 0};
-    }, fallback));
-    assert(!copyReadableModel(nullptr, dst, 32, [](const uint8_t *, uint8_t *, uint64_t) {
-        return MockVmReadResult{53, 0};
-    }, fallback));
+        std::fill(dst.begin(), dst.end(), 0);
+        const CopyReadableOutcome rExact = copyReadableModel(sAddr, dAddr, 16384, xnu);
+        assert(rExact.ok && rExact.vmReadCalls == 1 && !rExact.usedSeatbeltFallback &&
+               !rExact.usedBounceFallback && dst == src);
+    }
+
+    // 2. 196,608 B (192 KiB, exact multiple) & 196,645 B (non-multiple tail) into simulated
+    //    phys_contiguous GPU destination where single-shot > 32 KiB fails with KERN_MEMORY_ERROR (10).
+    {
+        for (const size_t sz : {size_t{196608}, size_t{196645}}) {
+            std::vector<uint8_t> src(sz), dst(sz, 0);
+            fillPattern(src);
+            const uintptr_t sAddr = reinterpret_cast<uintptr_t>(src.data());
+            const uintptr_t dAddr = reinterpret_cast<uintptr_t>(dst.data());
+            auto xnu = makePhysContigXnu(dAddr, dst.size());
+
+            // Prove unchunked single-shot call triggers KERN_MEMORY_ERROR (10) on this mock XNU.
+            const MockVmReadResult singleShot = xnu(sAddr, dAddr, sz);
+            assert(singleShot.status == 10 && singleShot.copied == 0);
+
+            const CopyReadableOutcome r = copyReadableModel(sAddr, dAddr, sz, xnu);
+            const uint64_t expectedChunks = (sz + 16383u) / 16384u; // 12 for 196608, 13 for 196645
+            assert(r.ok && r.vmReadCalls == expectedChunks && r.bounceReadCalls == 0 &&
+                   !r.usedSeatbeltFallback && !r.usedBounceFallback && dst == src);
+        }
+    }
+
+    // 3. Hole (KERN_INVALID_ADDRESS=1 / KERN_PROTECTION_FAILURE=2) in a middle chunk fails closed
+    //    without Seatbelt/bounce fallback and reports exact cumulative copied bytes.
+    {
+        constexpr size_t kLen = 65536; // 4 x 16 KiB
+        std::vector<uint8_t> src(kLen), dst(kLen, 0);
+        fillPattern(src);
+        const uintptr_t sAddr = reinterpret_cast<uintptr_t>(src.data());
+        const uintptr_t dAddr = reinterpret_cast<uintptr_t>(dst.data());
+
+        for (const int32_t errCode : {1, 2}) {
+            uint64_t calls = 0;
+            const CopyReadableOutcome r = copyReadableModel(
+                sAddr, dAddr, kLen,
+                [&](uintptr_t s, uintptr_t d, uint64_t n) -> MockVmReadResult {
+                    ++calls;
+                    if (calls == 3) return MockVmReadResult{errCode, 0}; // hole at offset 32768
+                    std::memcpy(reinterpret_cast<uint8_t *>(d),
+                                reinterpret_cast<const uint8_t *>(s),
+                                static_cast<size_t>(n));
+                    return MockVmReadResult{0, n};
+                });
+            assert(!r.ok && r.errStatus == errCode && r.reportedCopied == 32768u &&
+                   r.vmReadCalls == 3 && !r.usedSeatbeltFallback && !r.usedBounceFallback);
+        }
+
+        // Unmapped address on chunk 0 fails closed without ever dereferencing source!
+        const uintptr_t badPtr = 0x1000u;
+        const CopyReadableOutcome rBad = copyReadableModel(
+            badPtr, dAddr, 32,
+            [](uintptr_t, uintptr_t, uint64_t) { return MockVmReadResult{1, 0}; });
+        assert(!rBad.ok && rBad.errStatus == 1 && rBad.reportedCopied == 0 &&
+               !rBad.usedSeatbeltFallback && !rBad.usedBounceFallback);
+    }
+
+    // 4. Seatbelt KERN_DENIED (53) fallback on chunk 0 and mid-transfer (chunk 3 of 5).
+    {
+        constexpr size_t kLen = 70000;
+        std::vector<uint8_t> src(kLen), dst(kLen, 0);
+        fillPattern(src);
+        const uintptr_t sAddr = reinterpret_cast<uintptr_t>(src.data());
+        const uintptr_t dAddr = reinterpret_cast<uintptr_t>(dst.data());
+
+        // Chunk 0 denied -> direct-copies all 70,000 bytes in one shot.
+        const CopyReadableOutcome r0 = copyReadableModel(
+            sAddr, dAddr, kLen,
+            [](uintptr_t, uintptr_t, uint64_t) { return MockVmReadResult{53, 0}; });
+        assert(r0.ok && r0.vmReadCalls == 1 && r0.usedSeatbeltFallback &&
+               !r0.usedBounceFallback && dst == src);
+
+        // Chunks 0..1 succeed via VM copy, chunk 2 returns KERN_DENIED -> direct-copies remaining tail.
+        std::fill(dst.begin(), dst.end(), 0);
+        uint64_t calls = 0;
+        const CopyReadableOutcome rMid = copyReadableModel(
+            sAddr, dAddr, kLen,
+            [&](uintptr_t s, uintptr_t d, uint64_t n) -> MockVmReadResult {
+                ++calls;
+                if (calls == 3) return MockVmReadResult{53, 0};
+                std::memcpy(reinterpret_cast<uint8_t *>(d),
+                            reinterpret_cast<const uint8_t *>(s),
+                            static_cast<size_t>(n));
+                return MockVmReadResult{0, n};
+            });
+        assert(rMid.ok && rMid.vmReadCalls == 3 && rMid.usedSeatbeltFallback &&
+               !rMid.usedBounceFallback && dst == src);
+    }
+
+    // 5. KERN_MEMORY_ERROR (10) on <= 16 KiB direct GPU dst triggers 4096 B stack bounce path;
+    //    bounce failure fails closed with exact cumulative copied bytes.
+    {
+        constexpr size_t kLen = 42000; // chunks: 16384, 16384, 9232
+        std::vector<uint8_t> src(kLen), dst(kLen, 0);
+        fillPattern(src);
+        const uintptr_t sAddr = reinterpret_cast<uintptr_t>(src.data());
+        const uintptr_t dAddr = reinterpret_cast<uintptr_t>(dst.data());
+
+        // Direct writes to [dAddr, dAddr + kLen) return KERN_MEMORY_ERROR (10);
+        // reads into stack bounce buffer (outside GPU dst) succeed!
+        auto bounceOnlyXnu = [&](uintptr_t s, uintptr_t d, uint64_t n) -> MockVmReadResult {
+            const bool toGpuDst = (d >= dAddr && (d - dAddr) < kLen);
+            if (toGpuDst) return MockVmReadResult{10, 0};
+            assert(n <= 4096u);
+            std::memcpy(reinterpret_cast<uint8_t *>(d),
+                        reinterpret_cast<const uint8_t *>(s),
+                        static_cast<size_t>(n));
+            return MockVmReadResult{0, n};
+        };
+        const CopyReadableOutcome rBounce = copyReadableModel(sAddr, dAddr, kLen, bounceOnlyXnu);
+        // Bounce slices: 4 + 4 + 3 (4096 + 4096 + 1040) = 11 bounce calls across 3 chunks.
+        assert(rBounce.ok && rBounce.vmReadCalls == 3 && rBounce.bounceReadCalls == 11 &&
+               rBounce.usedBounceFallback && !rBounce.usedSeatbeltFallback && dst == src);
+
+        // Bounce failure on chunk 1 (offset 16384), slice 2 (sub 8192) -> fails closed with
+        // reportedCopied = 16384 + 8192 + 512 = 25088 (partial copy on failing slice).
+        std::fill(dst.begin(), dst.end(), 0);
+        uint64_t bounceCalls = 0;
+        const CopyReadableOutcome rBounceFail = copyReadableModel(
+            sAddr, dAddr, kLen,
+            [&](uintptr_t s, uintptr_t d, uint64_t n) -> MockVmReadResult {
+                const bool toGpuDst = (d >= dAddr && (d - dAddr) < kLen);
+                if (toGpuDst) {
+                    // Chunk 0 succeeds directly; chunk 1 hits KERN_MEMORY_ERROR.
+                    if (d == dAddr) {
+                        std::memcpy(reinterpret_cast<uint8_t *>(d),
+                                    reinterpret_cast<const uint8_t *>(s),
+                                    static_cast<size_t>(n));
+                        return MockVmReadResult{0, n};
+                    }
+                    return MockVmReadResult{10, 0};
+                }
+                ++bounceCalls;
+                if (bounceCalls == 3) {
+                    return MockVmReadResult{1, 512}; // hole mid-bounce
+                }
+                std::memcpy(reinterpret_cast<uint8_t *>(d),
+                            reinterpret_cast<const uint8_t *>(s),
+                            static_cast<size_t>(n));
+                return MockVmReadResult{0, n};
+            });
+        assert(!rBounceFail.ok && rBounceFail.errStatus == 1 &&
+               rBounceFail.reportedCopied == 16384u + 8192u + 512u &&
+               rBounceFail.usedBounceFallback && !rBounceFail.usedSeatbeltFallback);
+    }
+
+    // 6. Short copy (status=0, copied < chunk), zero-length, null source, & src/dst overflow.
+    {
+        std::vector<uint8_t> src(32768), dst(32768, 0);
+        fillPattern(src);
+        const uintptr_t sAddr = reinterpret_cast<uintptr_t>(src.data());
+        const uintptr_t dAddr = reinterpret_cast<uintptr_t>(dst.data());
+
+        // Short copy on chunk 1 (offset 16384, copied 1000/16384) -> fails closed with 17384.
+        uint64_t calls = 0;
+        const CopyReadableOutcome rShort = copyReadableModel(
+            sAddr, dAddr, 32768,
+            [&](uintptr_t s, uintptr_t d, uint64_t n) -> MockVmReadResult {
+                ++calls;
+                if (calls == 2) return MockVmReadResult{0, 1000};
+                std::memcpy(reinterpret_cast<uint8_t *>(d),
+                            reinterpret_cast<const uint8_t *>(s),
+                            static_cast<size_t>(n));
+                return MockVmReadResult{0, n};
+            });
+        assert(!rShort.ok && rShort.errStatus == 0 && rShort.reportedCopied == 17384u &&
+               !rShort.usedSeatbeltFallback && !rShort.usedBounceFallback);
+
+        // Zero-length succeeds no-op without calling vmRead (even with null source).
+        const CopyReadableOutcome rZero = copyReadableModel(
+            0, dAddr, 0,
+            [](uintptr_t, uintptr_t, uint64_t) { return MockVmReadResult{1, 0}; });
+        assert(rZero.ok && rZero.vmReadCalls == 0);
+
+        // Null source rejected before vmRead.
+        const CopyReadableOutcome rNull = copyReadableModel(
+            0, dAddr, 32,
+            [](uintptr_t, uintptr_t, uint64_t) { return MockVmReadResult{53, 0}; });
+        assert(!rNull.ok && rNull.errStatus == -1 && rNull.vmReadCalls == 0);
+
+        // Source range wraparound rejected before vmRead.
+        const uintptr_t nearMax = std::numeric_limits<uintptr_t>::max() - 15u;
+        const CopyReadableOutcome rSrcOvf = copyReadableModel(
+            nearMax, dAddr, 32,
+            [](uintptr_t, uintptr_t, uint64_t) { return MockVmReadResult{0, 32}; });
+        assert(!rSrcOvf.ok && rSrcOvf.errStatus == -1 && rSrcOvf.vmReadCalls == 0);
+
+        // Destination range wraparound rejected before vmRead.
+        const CopyReadableOutcome rDstOvf = copyReadableModel(
+            sAddr, nearMax, 32,
+            [](uintptr_t, uintptr_t, uint64_t) { return MockVmReadResult{0, 32}; });
+        assert(!rDstOvf.ok && rDstOvf.errStatus == -2 && rDstOvf.vmReadCalls == 0);
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -1283,7 +1546,7 @@ int main() {
     test_shared_memory_coherent_fallback();
     test_alias_va_routing_and_post_inv_seed_refresh();
     test_msaa_single_sample_resolve_usage_guard();
-    test_host_copy_kern_denied_fallback();
+    test_host_copy_chunked_and_seatbelt_fallback();
     test_turnip_kmd_memory_pressure_trim();
     test_present_kick_unlocked_turnip_teardown_and_msaa_rot_twin();
     std::printf("PASS: 14/14 upstream GPU addon host ASan+UBSan suites verified.\n");

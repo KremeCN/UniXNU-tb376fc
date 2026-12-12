@@ -75,7 +75,7 @@ Apply in `patches/adreno-metal/series` order (`patch -p1 --fuzz=0`) on top of `U
 | `patches/adreno-metal/0006-precision-import-flush-and-telemetry.patch` | Precision `0x7102` surface/wrapped-buffer import alias VA routing (`backingBuffer` + `nmb_buffer_imported_alias`), seed tracking, post-GPU seed refresh, and submit-manifest telemetry |
 | `patches/adreno-metal/0007-bridge-imported-alias-getter.patch` | Store `HostMapping::alias()` `(addr, len)` on imported Rust bridge `Buffer` and export `nmb_buffer_imported_alias()` for O(1) KMD import cache matching |
 | `patches/adreno-metal/0008-msaa-resolve-usage-guard.patch` | Gate single-sample MSAA direct-draw resolve shortcut on `RenderTarget` (or `Unknown`) resolve texture usage, falling back to blit copy otherwise |
-| `patches/adreno-metal/0009-host-copy-kern-denied-fallback.patch` | Fall back to direct copy in `NativeMetalHostMapping::copy_readable()` only when Seatbelt denies `mach_vm_read_overwrite` with `KERN_DENIED (53)` |
+| `patches/adreno-metal/0009-host-copy-chunked-and-seatbelt-fallback.patch` | Chunk `NativeMetalHostMapping::copy_readable()` `mach_vm_read_overwrite` to 16 KiB (`<= XNU msg_ool_size_small`) for `phys_contiguous` GPU pool destinations, with 4 KiB stack-bounce fallback on `KERN_MEMORY_ERROR (10)` and direct-copy fallback only on Seatbelt `KERN_DENIED (53)` |
 
 ---
 

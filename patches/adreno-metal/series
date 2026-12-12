@@ -6,4 +6,4 @@
 0006-precision-import-flush-and-telemetry.patch
 0007-bridge-imported-alias-getter.patch
 0008-msaa-resolve-usage-guard.patch
-0009-host-copy-kern-denied-fallback.patch
+0009-host-copy-chunked-and-seatbelt-fallback.patch
