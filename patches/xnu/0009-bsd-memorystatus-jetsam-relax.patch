@@ -244,7 +244,7 @@ new file mode 100644
 diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
 --- a/bsd/kern/kern_memorystatus.c
 +++ b/bsd/kern/kern_memorystatus.c
-@@ -184,6 +184,69 @@
+@@ -184,6 +184,70 @@
  
  static int memorystatus_highwater_enabled = 1;  /* Update the cached memlimit data. */
  
@@ -277,8 +277,9 @@ diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
 +		"DockFolderViewSe", "com.apple.WebKi",
 +	};
 +	for (size_t i = 0; i < sizeof(stock_apps) / sizeof(stock_apps[0]); i++) {
++		const size_t n = strlen(stock_apps[i]);
 +		if (strncmp(name, stock_apps[i], 15) == 0 &&
-+		    (name[strlen(stock_apps[i])] == '\0' || strlen(stock_apps[i]) >= 15)) {
++		    (n >= 15 || name[n] == '\0')) {
 +			return true;
 +		}
 +	}
@@ -314,7 +315,7 @@ diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
  /*
   * Cache this proc's active limit as its current limit before writing it to
   * the ledger. Returns whether the new limit should be written to the ledger.
-@@ -2046,6 +2109,14 @@
+@@ -2046,6 +2110,14 @@
  	assert(JETSAM_PRIORITY_ELEVATED_INACTIVE > system_procs_aging_band_stuck);
  	assert(JETSAM_PRIORITY_ELEVATED_INACTIVE > applications_aging_band);
  
@@ -329,7 +330,7 @@ diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
  	/* Take snapshots for idle-exit kills by default? First check the boot-arg... */
  	if (!PE_parse_boot_argn("jetsam_idle_snapshot", &memorystatus_idle_snapshot, sizeof(memorystatus_idle_snapshot))) {
  		/* ...no boot-arg, so check the device tree */
-@@ -3322,6 +3393,42 @@
+@@ -3322,6 +3394,42 @@
  		options |= MEMLIMIT_INACTIVE_FATAL;
  	}
  
@@ -372,7 +373,7 @@ diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
  	memorystatus_log_debug(
  		"memorystatus: setting memlimit for %s [%d], "
  		"Active(%dMB %s), Inactive(%dMB, %s)\n",
-@@ -5198,6 +5305,17 @@
+@@ -5198,6 +5306,17 @@
  	}
  #endif /* VM_PRESSURE_EVENTS */
  
@@ -390,7 +391,7 @@ diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
  	if (memlimit_is_fatal) {
  		/*
  		 * If this process has no high watermark or has a fatal task limit, then we have been invoked because the task
-@@ -6494,6 +6612,16 @@
+@@ -6494,6 +6613,16 @@
  
  	aPid = proc_getpid(p);
  	aPid_ep = p->p_memstat_effectivepriority;
@@ -407,7 +408,7 @@ diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
  
  	if (cause != kMemorystatusKilledVnodes && cause != kMemorystatusKilledZoneMapExhaustion) {
  		/*
-@@ -7255,6 +7383,9 @@
+@@ -7255,6 +7384,9 @@
  		if (p->p_memstat_memlimit <= 0) {
  			continue;
  		}

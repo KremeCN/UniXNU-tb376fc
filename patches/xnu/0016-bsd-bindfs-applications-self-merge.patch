@@ -219,7 +219,7 @@ diff --git a/bsd/miscfs/bindfs/bind_vnops.c b/bsd/miscfs/bindfs/bind_vnops.c
  	if ((error == 0 || error == EJUSTRETURN) && lvp != NULL) {
  		if (ldvp == lvp) {
  			vp    = dvp;
-@@ -309,6 +495,152 @@
+@@ -309,6 +495,153 @@
  #define DIRENT_END(dep) \
  	(((char *)(dep)) + (dep)->d_reclen - 1)
  
@@ -234,7 +234,9 @@ diff --git a/bsd/miscfs/bindfs/bind_vnops.c b/bsd/miscfs/bindfs/bind_vnops.c
 +
 +static char *tb376fc_apps_dir_buf = NULL;
 +static size_t tb376fc_apps_dir_len = 0;
-+static int tb376fc_apps_dir_state = 0; /* 0=unbuilt, 1=building, 2=ready */
++static int tb376fc_apps_dir_state = 0; /* 0=unbuilt, 2=ready */
++static LCK_GRP_DECLARE(tb376fc_apps_dir_lck_grp, "tb376fc.bindfs.apps_dir");
++static LCK_MTX_DECLARE(tb376fc_apps_dir_mtx, &tb376fc_apps_dir_lck_grp);
 +
 +static int
 +tb376fc_apps_dir_has_name(const char *buf, size_t len, const char *name, size_t namelen)
@@ -326,53 +328,52 @@ diff --git a/bsd/miscfs/bindfs/bind_vnops.c b/bsd/miscfs/bindfs/bind_vnops.c
 +	if (__atomic_load_n(&tb376fc_apps_dir_state, __ATOMIC_ACQUIRE) == 2) {
 +		return 0;
 +	}
-+	int expected = 0;
-+	if (__atomic_compare_exchange_n(&tb376fc_apps_dir_state, &expected, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-+		char *snap = kalloc_data(TB376FC_APPS_DIR_CAP, Z_WAITOK);
-+		char *tmpbuf = kalloc_data(4096, Z_WAITOK);
-+		uio_t auio = (snap != NULL && tmpbuf != NULL) ? uio_create(1, 0, UIO_SYSSPACE, UIO_READ) : NULL;
-+		if (snap == NULL || tmpbuf == NULL || auio == NULL) {
-+			if (auio != NULL) {
-+				uio_free(auio);
-+			}
-+			if (tmpbuf != NULL) {
-+				kfree_data(tmpbuf, 4096);
-+			}
-+			if (snap != NULL) {
-+				kfree_data(snap, TB376FC_APPS_DIR_CAP);
-+			}
-+			__atomic_store_n(&tb376fc_apps_dir_state, 0, __ATOMIC_RELEASE);
-+			return ENOMEM;
-+		}
-+		size_t snap_len = 0;
-+		uint32_t merged_cnt = 0;
-+		tb376fc_apps_dir_append(snap, &snap_len, BIND_ROOT_INO, DT_DIR, ".", 1);
-+		tb376fc_apps_dir_append(snap, &snap_len, BIND_ROOT_INO, DT_DIR, "..", 2);
-+		tb376fc_apps_dir_scan_layer(lvp, snap, &snap_len, &merged_cnt, tmpbuf, 4096, auio, ctx);
-+		struct mount *mp = vnode_mount(vp);
-+		struct vnode *cov = (mp != NULL) ? mp->mnt_vnodecovered : NULLVP;
-+		if (cov != NULLVP && vnode_getwithref(cov) == 0) {
-+			tb376fc_apps_dir_scan_layer(cov, snap, &snap_len, &merged_cnt, tmpbuf, 4096, auio, ctx);
-+			vnode_put(cov);
-+		}
-+		uio_free(auio);
-+		kfree_data(tmpbuf, 4096);
-+		tb376fc_apps_dir_buf = snap;
-+		tb376fc_apps_dir_len = snap_len;
-+		__atomic_store_n(&tb376fc_apps_dir_count, merged_cnt, __ATOMIC_RELEASE);
-+		__atomic_store_n(&tb376fc_apps_dir_state, 2, __ATOMIC_RELEASE);
++	lck_mtx_lock(&tb376fc_apps_dir_mtx);
++	if (__atomic_load_n(&tb376fc_apps_dir_state, __ATOMIC_ACQUIRE) == 2) {
++		lck_mtx_unlock(&tb376fc_apps_dir_mtx);
 +		return 0;
 +	}
-+	while (__atomic_load_n(&tb376fc_apps_dir_state, __ATOMIC_ACQUIRE) == 1) {
-+		__asm__ volatile("yield");
++	char *snap = kalloc_data(TB376FC_APPS_DIR_CAP, Z_WAITOK);
++	char *tmpbuf = kalloc_data(4096, Z_WAITOK);
++	uio_t auio = (snap != NULL && tmpbuf != NULL) ? uio_create(1, 0, UIO_SYSSPACE, UIO_READ) : NULL;
++	if (snap == NULL || tmpbuf == NULL || auio == NULL) {
++		if (auio != NULL) {
++			uio_free(auio);
++		}
++		if (tmpbuf != NULL) {
++			kfree_data(tmpbuf, 4096);
++		}
++		if (snap != NULL) {
++			kfree_data(snap, TB376FC_APPS_DIR_CAP);
++		}
++		lck_mtx_unlock(&tb376fc_apps_dir_mtx);
++		return ENOMEM;
 +	}
-+	return (__atomic_load_n(&tb376fc_apps_dir_state, __ATOMIC_ACQUIRE) == 2) ? 0 : ENOMEM;
++	size_t snap_len = 0;
++	uint32_t merged_cnt = 0;
++	tb376fc_apps_dir_append(snap, &snap_len, BIND_ROOT_INO, DT_DIR, ".", 1);
++	tb376fc_apps_dir_append(snap, &snap_len, BIND_ROOT_INO, DT_DIR, "..", 2);
++	tb376fc_apps_dir_scan_layer(lvp, snap, &snap_len, &merged_cnt, tmpbuf, 4096, auio, ctx);
++	struct mount *mp = vnode_mount(vp);
++	struct vnode *cov = (mp != NULL) ? mp->mnt_vnodecovered : NULLVP;
++	if (cov != NULLVP && vnode_getwithref(cov) == 0) {
++		tb376fc_apps_dir_scan_layer(cov, snap, &snap_len, &merged_cnt, tmpbuf, 4096, auio, ctx);
++		vnode_put(cov);
++	}
++	uio_free(auio);
++	kfree_data(tmpbuf, 4096);
++	tb376fc_apps_dir_buf = snap;
++	tb376fc_apps_dir_len = snap_len;
++	__atomic_store_n(&tb376fc_apps_dir_count, merged_cnt, __ATOMIC_RELEASE);
++	__atomic_store_n(&tb376fc_apps_dir_state, 2, __ATOMIC_RELEASE);
++	lck_mtx_unlock(&tb376fc_apps_dir_mtx);
++	return 0;
 +}
 +
  static int
  bindfs_readdir(struct vnop_readdir_args * ap)
  {
-@@ -332,31 +664,108 @@
+@@ -332,31 +665,108 @@
  		goto lb_end;
  	}
  
@@ -487,7 +488,7 @@ diff --git a/bsd/miscfs/bindfs/bind_vnops.c b/bsd/miscfs/bindfs/bind_vnops.c
  			    DIRENT_LEN(dep->d_namlen) > dep->d_reclen) {
  				printf("%s: %s: Bad dirent received from directory %s\n", __func__,
  				    vfs_statfs(vnode_mount(vp))->f_mntonname,
-@@ -373,7 +782,7 @@
+@@ -373,7 +783,7 @@
  					dep->d_ino = BIND_ROOT_INO;
  				}
  			}

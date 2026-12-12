@@ -1797,7 +1797,7 @@ diff --git a/bsd/vfs/vfs_vnops.c b/bsd/vfs/vfs_vnops.c
 +static void __attribute__((noinline, cold))
 +tb376fc_prefs_isdata_audit(proc_t p, struct vnode *vp, vfs_context_t ctx, int src)
 +{
-+	if (p == NULL || vp == NULLVP || ctx == NULL) {
++	if (tb376fc_icon_vfs_mode() <= 0 || p == NULL || vp == NULLVP || ctx == NULL) {
 +		return;
 +	}
 +	/* Fast bail only once BOTH large-icon and 28pt-sidebar buckets for this role are saturated */
@@ -2560,7 +2560,7 @@ diff --git a/bsd/vfs/vfs_vnops.c b/bsd/vfs/vfs_vnops.c
 +				int tb_dg_role = tb376fc_disk_guard_proc_role(tb_cp);
 +				if (tb_irole == 1) {
 +					tb376fc_icon_vfs_on_close_wr(tb_cp, vp, fg->fg_flag, ctx);
-+					if (__improbable(__atomic_load_n(&tb376fc_prefs_launched, __ATOMIC_RELAXED) != 0U)) {
++					if (__improbable(tb376fc_icon_vfs_mode() > 0 && __atomic_load_n(&tb376fc_prefs_launched, __ATOMIC_RELAXED) != 0U)) {
 +						tb376fc_prefs_isdata_audit(tb_cp, vp, ctx, 1);
 +					}
 +				} else if (tb_dg_role != 0) {
@@ -2571,7 +2571,7 @@ diff --git a/bsd/vfs/vfs_vnops.c b/bsd/vfs/vfs_vnops.c
 +					tb376fc_disk_diag_on_close_wr(tb_cp, vp);
 +				}
 +			} else if (tb_irole == 2 &&
-+			    __improbable(__atomic_load_n(&tb376fc_prefs_launched, __ATOMIC_RELAXED) != 0U)) {
++			    __improbable(tb376fc_icon_vfs_mode() > 0 && __atomic_load_n(&tb376fc_prefs_launched, __ATOMIC_RELAXED) != 0U)) {
 +				tb376fc_prefs_isdata_audit(tb_cp, vp, ctx, 2);
 +			}
 +		}
