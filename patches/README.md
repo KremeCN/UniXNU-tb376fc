@@ -62,20 +62,21 @@ Apply cumulatively in `patches/xnu/series` order (`patch -p1 --fuzz=0`) on top o
 
 ---
 
-## `patches/adreno-metal/` (9 patches)
-Apply in `patches/adreno-metal/series` order (`patch -p1 --fuzz=0`) on top of `UniXNU` `drivers/AdrenoMetal`, paired with `drivers/gpu/metal/{Tb376fcIos27MetalShim.mm,Tb376fcLockScreenClockFix.h}`. (Patches `0007` and `0009` modify `drivers/AdrenoMetal/bridge/` and must also be applied when building `libNativeMetalBridge_pac.a`.)
+## `patches/adreno-metal/` (10 patches)
+Apply in `patches/adreno-metal/series` order (`patch -p1 --fuzz=0`) on top of `UniXNU` `drivers/AdrenoMetal`, paired with `drivers/gpu/metal/{Tb376fcIos27MetalShim.mm,Tb376fcLockScreenClockFix.h}`. (Patches `0007`, `0009`, and `0010` modify `drivers/AdrenoMetal/bridge/` and `shaders/scanout_convert.ll` and must also be applied when building `libNativeMetalBridge_pac.a`.)
 
 | Patch | Description |
 |---|---|
 | `patches/adreno-metal/0001-ios27-metal-compat-and-spi.patch` | iPadOS 27 Metal SPI compatibility, `MTLResourceOptions` sanitization, and Lock Screen clock normalization hook |
 | `patches/adreno-metal/0002-camera-rb0-sync-and-import-lru.patch` | Camera RB0 synchronization and bounded `gHeldImports` LRU eviction cap |
 | `patches/adreno-metal/0003-freeform-atomic-present-and-sync.patch` | Dual-layer atomic `CATransaction` present batching and `waitUntilScheduled` external sync ordering |
-| `patches/adreno-metal/0004-rotated-iosurface-unrotated-twin.patch` | Rotated `IOSurface` unrotated-twin classifier and deferred queue ordering |
+| `patches/adreno-metal/0004-rotated-iosurface-unrotated-twin.patch` | Rotated `IOSurface` unrotated-twin classifier, deferred queue ordering, and `syncSurfaceSeed` twin seed synchronization |
 | `patches/adreno-metal/0005-barcode-scanner-preview-rotation-fix.patch` | BarcodeScanner preview pre-swizzle and orientation convergence state machine |
 | `patches/adreno-metal/0006-precision-import-flush-and-telemetry.patch` | Precision `0x7102` surface/wrapped-buffer import alias VA routing (`backingBuffer` + `nmb_buffer_imported_alias`), seed tracking, post-GPU seed refresh, and submit-manifest telemetry |
 | `patches/adreno-metal/0007-bridge-imported-alias-getter.patch` | Store `HostMapping::alias()` `(addr, len)` on imported Rust bridge `Buffer` and export `nmb_buffer_imported_alias()` for O(1) KMD import cache matching |
 | `patches/adreno-metal/0008-msaa-resolve-usage-guard.patch` | Gate single-sample MSAA direct-draw resolve shortcut on `RenderTarget` (or `Unknown`) resolve texture usage, falling back to blit copy otherwise |
 | `patches/adreno-metal/0009-host-copy-chunked-and-seatbelt-fallback.patch` | Chunk `NativeMetalHostMapping::copy_readable()` `mach_vm_read_overwrite` to 16 KiB (`<= XNU msg_ool_size_small`) for `phys_contiguous` GPU pool destinations, with 4 KiB stack-bounce fallback on `KERN_MEMORY_ERROR (10)` and direct-copy fallback only on Seatbelt `KERN_DENIED (53)` |
+| `patches/adreno-metal/0010-bridge-rotated-iosurface-support.patch` | Bridge-level rotated `IOSurface` texture support (`rotation` 1..4, 1/2/4/8/16 B uncompressed color formats) via atomic same-command-buffer pre-pass load and post-pass store/resolve compute kernels (`rotate_texels_words` / `rotate_texels_bytes`), deferred `StoreAction::Unknown`, pixel-format views, and unturned shader sampling / reach-checked CPU & blit plane access |
 
 ---
 

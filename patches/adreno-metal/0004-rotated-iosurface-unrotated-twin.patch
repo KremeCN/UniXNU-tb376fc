@@ -244,6 +244,17 @@
   if(!gEncodeThread || onEncodeQueue()){work();return;}
   if(__builtin_expect(diagOn(),0)) {
    __strong id strongOwner=owner;
+@@ -3425,8 +3603,8 @@
+   const uint32_t seed=IOSurfaceGetSeed(surf);
+   if(!nt.hasSurfaceSeed || nt.lastSurfaceSeed!=seed) {
+    nt.hasSurfaceSeed=YES;nt.lastSurfaceSeed=seed;
+-   NmbTexture *tHandle=nt.handle;
+-   encodeLaterPinned(enc,[tHandle,seed]{nmb_texture_set_surface_seed(tHandle,seed);},
++   NmbTexture *tHandle=nt.handle,*twinHandle=[nt peekUnrotatedTwinHandle];
++   encodeLaterPinned(enc,[tHandle,twinHandle,seed]{nmb_texture_set_surface_seed(tHandle,seed);if(twinHandle)nmb_texture_set_surface_seed(twinHandle,seed);},
+                      __func__,__LINE__,diagOn()?encodeCommandOf(enc):0);
+   }
+  }
 @@ -3442,7 +3620,12 @@
    {
     std::lock_guard<std::mutex> guard(gRuntimeHandleLock);

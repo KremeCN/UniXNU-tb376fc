@@ -1,0 +1,2025 @@
+--- a/bridge/NativeMetalObjects.rs
++++ b/bridge/NativeMetalObjects.rs
+@@ -132,7 +132,7 @@
+ }
+ 
+ /// The GPU scanout's half-float conversion kernel (shaders/scanout_convert.ll), assembled to AIR at build time.
+-static SCANOUT_CONVERT_AIR: &[u8] = include_bytes!(env!("NMB_SCANOUT_AIR"));
++pub(crate) static SCANOUT_CONVERT_AIR: &[u8] = include_bytes!(env!("NMB_SCANOUT_AIR"));
+ 
+ /// # Safety
+ /// `length` is writable.
+@@ -172,7 +172,14 @@
+ 
+ // ---- device ----
+ 
+-pub struct NmbDevice(Device, std::sync::Arc<crate::archive::Registry>, std::sync::Mutex<NoCopyPages>, std::sync::Arc<Purge>, std::sync::Arc<crate::ycbcr::YCbCrConverter>);
++pub struct NmbDevice(
++    Device,
++    std::sync::Arc<crate::archive::Registry>,
++    std::sync::Mutex<NoCopyPages>,
++    std::sync::Arc<Purge>,
++    std::sync::Arc<crate::ycbcr::YCbCrConverter>,
++    std::sync::Arc<crate::texture::rotated::RotatedConverter>,
++);
+ 
+ /// # Safety
+ /// `loader` and `cache` are C strings.
+@@ -205,7 +212,8 @@
+         write_runtime_policy(&device);
+         let purge = Purge::new(&device);
+         let ycbcr = Arc::new(crate::ycbcr::YCbCrConverter::new());
+-        Ok(boxed(NmbDevice(device, registry, std::sync::Mutex::default(), purge, ycbcr)))
++        let rotated = Arc::new(crate::texture::rotated::RotatedConverter::new());
++        Ok(boxed(NmbDevice(device, registry, std::sync::Mutex::default(), purge, ycbcr, rotated)))
+     })
+ }
+ 
+@@ -1509,7 +1517,7 @@
+         }
+         // SAFETY: the caller's contract.
+         let bytes = unsafe { metal2vulkan_runtime::HostBytes::from_raw(bytes.cast(), usize::try_from(length).map_err(e("texture byte count"))?) };
+-        get(texture)?.0.live()?.replace_region(region(region_words)?, narrow(level)?, narrow(slice)?, bytes, bytes_per_row, bytes_per_image)
++        get(texture)?.0.live()?.rows_raw()?.replace_region(region(region_words)?, narrow(level)?, narrow(slice)?, bytes, bytes_per_row, bytes_per_image)
+             .map_err(e("replace region"))?;
+         Ok(true)
+     })
+@@ -1528,7 +1536,7 @@
+         let bytes = unsafe { std::slice::from_raw_parts_mut(bytes as *mut u8, length as usize) };
+         let texture = get(texture)?.0.live()?;
+         texture.refresh_ycbcr_for_use(0)?;
+-        texture.get_bytes(bytes, bytes_per_row, bytes_per_image, region(region_words)?, narrow(level)?, narrow(slice)?)
++        texture.rows_raw()?.get_bytes(bytes, bytes_per_row, bytes_per_image, region(region_words)?, narrow(level)?, narrow(slice)?)
+             .map_err(e("get bytes"))?;
+         Ok(true)
+     })
+@@ -2542,13 +2550,24 @@
+ 
+ // ---- queues and command buffers ----
+ 
+-pub struct NmbQueue(CommandQueue);
+-pub struct NmbCommandBuffer(CommandBuffer, Device, u64, Arc<Mutex<Vec<Owner>>>, CommandQueue, Mutex<Option<Arc<crate::completion::Completion>>>);
++pub struct NmbQueue(CommandQueue, Arc<crate::texture::rotated::RotatedConverter>);
++pub struct NmbCommandBuffer(
++    CommandBuffer,
++    Device,
++    u64,
++    Arc<Mutex<Vec<Owner>>>,
++    CommandQueue,
++    Mutex<Option<Arc<crate::completion::Completion>>>,
++    Arc<crate::texture::rotated::RotatedConverter>,
++);
+ static COMMAND_BUFFER_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+ 
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nmb_queue_new(device: *mut NmbDevice) -> *mut NmbQueue {
+-    guard(std::ptr::null_mut(), || Ok(boxed(NmbQueue(get(device)?.0.new_command_queue(64).map_err(e("queue"))?))))
++    guard(std::ptr::null_mut(), || {
++        let dev = get(device)?;
++        Ok(boxed(NmbQueue(dev.0.new_command_queue(64).map_err(e("queue"))?, Arc::clone(&dev.5))))
++    })
+ }
+ 
+ #[unsafe(no_mangle)]
+@@ -2559,13 +2578,15 @@
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nmb_command_buffer_new(queue: *mut NmbQueue) -> *mut NmbCommandBuffer {
+     guard(std::ptr::null_mut(), || {
+-        let queue = &get(queue)?.0;
++        let q = get(queue)?;
++        let queue = &q.0;
+         let command = queue.command_buffer().map_err(e("command buffer"))?;
+         let owners = Arc::new(Mutex::new(Vec::<Owner>::new()));
+         let held = owners.clone();
+         command.add_completed_handler(move |_| held.lock().unwrap_or_else(|e| e.into_inner()).clear()).map_err(e("resource retirement"))?;
+         Ok(boxed(NmbCommandBuffer(command, queue.device().clone(),
+-            COMMAND_BUFFER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed), owners, queue.clone(), Mutex::new(None))))
++            COMMAND_BUFFER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed), owners, queue.clone(), Mutex::new(None),
++            Arc::clone(&q.1))))
+     })
+ }
+ 
+@@ -2890,9 +2911,28 @@
+ 
+ // ---- encoders ----
+ 
++struct RotatedPassTarget {
++    slot: usize,
++    is_resolve: bool,
++    load_action: LoadAction,
++    store_action: StoreAction,
++    backing: Arc<crate::texture::rotated::RotatedBacking>,
++    pass_raw: metal2vulkan_runtime::Texture,
++    pass_owner: Owner,
++}
++
++struct RotatedRenderPost {
++    cb: CommandBuffer,
++    owners: Arc<Mutex<Vec<Owner>>>,
++    converter: Arc<crate::texture::rotated::RotatedConverter>,
++    targets: Vec<RotatedPassTarget>,
++}
++
+ pub struct NmbEncoder {
+     command_buffer_id: u64,
+     kind: NmbEncoderKind,
++    has_draw: bool,
++    rotated_post: Option<Box<RotatedRenderPost>>,
+ }
+ 
+ enum NmbEncoderKind {
+@@ -2918,6 +2958,8 @@
+         Ok(boxed(NmbEncoder {
+             command_buffer_id: cb.2,
+             kind: NmbEncoderKind::Compute(cb.0.compute_command_encoder(dispatch).map_err(e("compute encoder"))?),
++            has_draw: false,
++            rotated_post: None,
+         }))
+     })
+ }
+@@ -2929,6 +2971,8 @@
+         Ok(boxed(NmbEncoder {
+             command_buffer_id: cb.2,
+             kind: NmbEncoderKind::Blit(cb.0.blit_command_encoder().map_err(e("blit encoder"))?),
++            has_draw: false,
++            rotated_post: None,
+         }))
+     })
+ }
+@@ -2967,7 +3011,7 @@
+ }
+ 
+ fn texture_of(a: &NmbPassAttachment) -> Result<Option<metal2vulkan_runtime::Texture>, String> {
+-    if a.texture.is_null() { Ok(None) } else { Ok(Some((**get(a.texture)?.0.live()?).clone())) }
++    if a.texture.is_null() { Ok(None) } else { Ok(Some(get(a.texture)?.0.live()?.render_target_raw().clone())) }
+ }
+ 
+ #[unsafe(no_mangle)]
+@@ -2976,22 +3020,53 @@
+     guard(std::ptr::null_mut(), || {
+         let d = get(descriptor)?;
+         let mut pass = RenderPassDescriptor::default();
+-        for (slot, a) in pass.color_attachments.iter_mut().zip(d.colors.iter()) {
+-            slot.texture = texture_of(a)?;
+-            slot.resolve_texture = optional(a.resolve_texture)?.map(|t| t.0.live().map(|t| (**t).clone())).transpose()?;
++        let mut rotated_targets: Vec<RotatedPassTarget> = Vec::new();
++        for (idx, (slot, a)) in pass.color_attachments.iter_mut().zip(d.colors.iter()).enumerate() {
++            let load_action = LoadAction::from_raw(a.load).map_err(e("load action"))?;
++            let store_action = StoreAction::from_raw(a.store).map_err(e("store action"))?;
++            if !a.texture.is_null() {
++                let tex = get(a.texture)?.0.live()?;
++                slot.texture = Some(tex.render_target_raw().clone());
++                if let Some((backing, pass_raw, pass_owner)) = tex.rotated_pass_target() {
++                    rotated_targets.push(RotatedPassTarget {
++                        slot: idx,
++                        is_resolve: false,
++                        load_action,
++                        store_action,
++                        backing,
++                        pass_raw,
++                        pass_owner,
++                    });
++                }
++            }
++            if let Some(res) = optional(a.resolve_texture)? {
++                let tex = res.0.live()?;
++                slot.resolve_texture = Some(tex.render_target_raw().clone());
++                if let Some((backing, pass_raw, pass_owner)) = tex.rotated_pass_target() {
++                    rotated_targets.push(RotatedPassTarget {
++                        slot: idx,
++                        is_resolve: true,
++                        load_action: LoadAction::DontCare,
++                        store_action,
++                        backing,
++                        pass_raw,
++                        pass_owner,
++                    });
++                }
++            }
+             slot.resolve_level = narrow(a.resolve_level)?;
+             slot.resolve_slice = narrow(a.resolve_slice)?;
+             slot.resolve_depth_plane = narrow(a.resolve_depth_plane)?;
+             slot.level = narrow(a.level)?;
+             slot.slice = narrow(a.slice)?;
+             slot.depth_plane = narrow(a.depth_plane)?;
+-            slot.load_action = LoadAction::from_raw(a.load).map_err(e("load action"))?;
+-            slot.store_action = StoreAction::from_raw(a.store).map_err(e("store action"))?;
++            slot.load_action = load_action;
++            slot.store_action = store_action;
+             slot.clear_color = ClearColor::new(a.clear[0], a.clear[1], a.clear[2], a.clear[3]);
+         }
+         let depth = &mut pass.depth_attachment;
+         depth.texture = texture_of(&d.depth)?;
+-        depth.resolve_texture = optional(d.depth.resolve_texture)?.map(|t| t.0.live().map(|t| (**t).clone())).transpose()?;
++        depth.resolve_texture = optional(d.depth.resolve_texture)?.map(|t| t.0.live().map(|t| t.render_target_raw().clone())).transpose()?;
+         depth.resolve_level = narrow(d.depth.resolve_level)?;
+         depth.resolve_slice = narrow(d.depth.resolve_slice)?;
+         depth.resolve_depth_plane = narrow(d.depth.resolve_depth_plane)?;
+@@ -3004,7 +3079,7 @@
+         depth.clear_depth = d.depth.clear[0];
+         let stencil = &mut pass.stencil_attachment;
+         stencil.texture = texture_of(&d.stencil)?;
+-        stencil.resolve_texture = optional(d.stencil.resolve_texture)?.map(|t| t.0.live().map(|t| (**t).clone())).transpose()?;
++        stencil.resolve_texture = optional(d.stencil.resolve_texture)?.map(|t| t.0.live().map(|t| t.render_target_raw().clone())).transpose()?;
+         stencil.resolve_level = narrow(d.stencil.resolve_level)?;
+         stencil.resolve_slice = narrow(d.stencil.resolve_slice)?;
+         stencil.resolve_depth_plane = narrow(d.stencil.resolve_depth_plane)?;
+@@ -3026,10 +3101,28 @@
+             pass.visibility_result_buffer = Some((**get(d.visibility)?.0.live()?).clone());
+         }
+         let cb = get(command_buffer)?;
++        for target in &rotated_targets {
++            if !target.is_resolve && target.load_action == LoadAction::Load {
++                target.backing.encode_load(&cb.0, &target.pass_raw, &cb.6, &cb.3)?;
++                cb.3.lock().unwrap_or_else(|e| e.into_inner()).push(target.pass_owner.clone());
++            }
++        }
+         let encoder = cb.0.render_command_encoder(&pass).map_err(e("render encoder"))?;
++        let rotated_post = if rotated_targets.is_empty() {
++            None
++        } else {
++            Some(Box::new(RotatedRenderPost {
++                cb: cb.0.clone(),
++                owners: Arc::clone(&cb.3),
++                converter: Arc::clone(&cb.6),
++                targets: rotated_targets,
++            }))
++        };
+         Ok(boxed(NmbEncoder {
+             command_buffer_id: cb.2,
+             kind: NmbEncoderKind::Render(encoder),
++            has_draw: false,
++            rotated_post,
+         }))
+     })
+ }
+@@ -3042,9 +3135,26 @@
+         }
+         // SAFETY: from `boxed`; ending releases it.
+         let encoder = unsafe { Box::from_raw(encoder) };
++        let has_draw = encoder.has_draw;
++        let rotated_post = encoder.rotated_post;
+         match encoder.kind {
+             NmbEncoderKind::Compute(c) => c.end_encoding(),
+-            NmbEncoderKind::Render(r) => r.end_encoding(),
++            NmbEncoderKind::Render(r) => {
++                r.end_encoding();
++                if let Some(post) = rotated_post {
++                    for target in post.targets {
++                        if crate::texture::rotated::should_store_rotated_target(
++                            target.is_resolve,
++                            target.load_action,
++                            target.store_action,
++                            has_draw,
++                        ) {
++                            target.backing.encode_store(&post.cb, &target.pass_raw, &post.converter, &post.owners)?;
++                            post.owners.lock().unwrap_or_else(|e| e.into_inner()).push(target.pass_owner);
++                        }
++                    }
++                }
++            }
+             NmbEncoderKind::Blit(b) => b.end_encoding(),
+         };
+         Ok(true)
+@@ -3070,6 +3180,15 @@
+     }
+ }
+ 
++fn render_draw<'a>(encoder: *mut NmbEncoder) -> Result<&'a mut RenderCommandEncoder, String> {
++    let enc = get_mut(encoder)?;
++    enc.has_draw = true;
++    match &mut enc.kind {
++        NmbEncoderKind::Render(r) => Ok(r),
++        _ => Err("not a render encoder".into()),
++    }
++}
++
+ fn blit<'a>(encoder: *mut NmbEncoder) -> Result<&'a mut BlitCommandEncoder, String> {
+     match &mut get_mut(encoder)?.kind {
+         NmbEncoderKind::Blit(b) => Ok(b),
+@@ -3115,7 +3234,8 @@
+         if let Some(ref tex) = texture {
+             tex.refresh_ycbcr_for_use(enc.command_buffer_id)?;
+         }
+-        let resource = match (buffer.as_deref(), texture.as_deref()) {
++        let sampled = texture.as_deref().map(|t| t.sampled_raw()).transpose()?;
++        let resource = match (buffer.as_deref(), sampled.as_ref()) {
+             (Some(b), None) => RuntimeResource::Buffer(b),
+             (None, Some(t)) => RuntimeResource::Texture(t),
+             _ => return Err("expected one indirect resource".into()),
+@@ -3243,7 +3363,8 @@
+         if let Some(ref tex) = texture {
+             tex.refresh_ycbcr_for_use(enc.command_buffer_id)?;
+         }
+-        let texture = texture.as_deref().map(|texture| &**texture);
++        let sampled = texture.as_deref().map(|t| t.sampled_raw()).transpose()?;
++        let texture = sampled.as_ref();
+         match (&mut enc.kind, stage) {
+             (NmbEncoderKind::Compute(c), COMPUTE) => c.set_texture(texture, index),
+             (NmbEncoderKind::Render(r), VERTEX) => r.set_vertex_texture(texture, index),
+@@ -3409,9 +3530,21 @@
+ pub extern "C" fn nmb_render_set_color_store_action(encoder: *mut NmbEncoder, action: u64, index: u32) -> bool {
+     guard(false, || {
+         let action = StoreAction::from_raw(action).map_err(e("store action"))?;
+-        render(encoder)?
+-            .set_color_store_action(action, index as usize)
+-            .map_err(e("color store action"))?;
++        let enc = get_mut(encoder)?;
++        match &mut enc.kind {
++            NmbEncoderKind::Render(r) => {
++                r.set_color_store_action(action, index as usize)
++                    .map_err(e("color store action"))?;
++            }
++            _ => return Err("not a render encoder".into()),
++        }
++        if let Some(ref mut post) = enc.rotated_post {
++            for target in &mut post.targets {
++                if target.slot == index as usize {
++                    target.store_action = action;
++                }
++            }
++        }
+         Ok(true)
+     })
+ }
+@@ -3455,7 +3588,7 @@
+ pub extern "C" fn nmb_render_draw(encoder: *mut NmbEncoder, primitive: u64, start: u32, count: u32, instances: u32, base_instance: u32)
+                                   -> bool {
+     guard(false, || {
+-        render(encoder)?.draw_primitives(raw::<PrimitiveType>(primitive, "primitive")?, start, count, instances, base_instance)
++        render_draw(encoder)?.draw_primitives(raw::<PrimitiveType>(primitive, "primitive")?, start, count, instances, base_instance)
+             .map_err(e("draw"))?;
+         Ok(true)
+     })
+@@ -3466,7 +3599,7 @@
+ pub extern "C" fn nmb_render_draw_indexed(encoder: *mut NmbEncoder, primitive: u64, count: u32, index_type: u64, indices: *mut NmbBuffer,
+                                           offset: u64, instances: u32, base_vertex: i32, base_instance: u32) -> bool {
+     guard(false, || {
+-        render(encoder)?.draw_indexed_primitives(raw::<PrimitiveType>(primitive, "primitive")?, count,
++        render_draw(encoder)?.draw_indexed_primitives(raw::<PrimitiveType>(primitive, "primitive")?, count,
+                                                  metal2vulkan_runtime::IndexBuffer { index_type: raw::<IndexType>(index_type, "index type")?, buffer: &*get(indices)?.0.live()?, offset }, instances,
+                                                  base_vertex, base_instance).map_err(e("indexed draw"))?;
+         Ok(true)
+@@ -3477,7 +3610,7 @@
+ pub extern "C" fn nmb_render_draw_indirect(encoder: *mut NmbEncoder, primitive: u64, indirect: *mut NmbBuffer, indirect_offset: u64)
+                                            -> bool {
+     guard(false, || {
+-        render(encoder)?.draw_primitives_indirect(raw::<PrimitiveType>(primitive, "primitive")?,
++        render_draw(encoder)?.draw_primitives_indirect(raw::<PrimitiveType>(primitive, "primitive")?,
+                                                   &*get(indirect)?.0.live()?, indirect_offset)
+             .map_err(e("indirect draw"))?;
+         Ok(true)
+@@ -3491,7 +3624,7 @@
+     guard(false, || {
+         let idx = get(indices)?.0.live()?;
+         let ind = get(indirect)?.0.live()?;
+-        render(encoder)?.draw_indexed_primitives_indirect(
++        render_draw(encoder)?.draw_indexed_primitives_indirect(
+             raw::<PrimitiveType>(primitive, "primitive")?,
+             metal2vulkan_runtime::IndexBuffer {
+                 index_type: raw::<IndexType>(index_type, "index type")?,
+@@ -3537,7 +3670,7 @@
+                                           _control_point_index_offset: u64, instances: u32, base_instance: u32, indirect: *mut NmbBuffer,
+                                           indirect_offset: u64) -> bool {
+     guard(false, || {
+-        let r = render(encoder)?;
++        let r = render_draw(encoder)?;
+         let (patch_index, points, indirect) = (optional_buffer(patch_index)?, optional_buffer(control_point_index)?, optional_buffer(indirect)?);
+         if points.is_some() {
+             return Err("upstream runtime does not implement indexed control-point patch draws".into());
+@@ -3588,9 +3721,11 @@
+         let src = get(source)?.0.live()?;
+         src.refresh_ycbcr_for_use(use_tag)?;
+         let dst = get(destination)?.0.live()?;
+-        blit(encoder)?.copy_from_texture(&*src,
++        let src_raw = src.rows_raw()?;
++        let dst_raw = dst.rows_raw()?;
++        blit(encoder)?.copy_from_texture(&src_raw,
+             metal2vulkan_runtime::TexturePlace { slice: narrow(source_slice)?, level: narrow(source_level)?, origin: origin(source_origin)? },
+-            size(extent)?, &*dst,
++            size(extent)?, &dst_raw,
+             metal2vulkan_runtime::TexturePlace { slice: narrow(destination_slice)?, level: narrow(destination_level)?, origin: origin(destination_origin)? })
+             .map_err(e("texture copy"))?;
+         Ok(true)
+@@ -3613,8 +3748,9 @@
+                                                      level: u64, destination_origin: *const u64, options: u64) -> bool {
+     guard(false, || {
+         let option = blit_option(options)?;
++        let dst_raw = get(destination)?.0.live()?.rows_raw()?;
+         blit(encoder)?.copy_from_buffer_with_options(&*get(source)?.0.live()?,
+-            metal2vulkan_runtime::BufferLayout { offset, bytes_per_row, bytes_per_image }, size(extent)?, &*get(destination)?.0.live()?,
++            metal2vulkan_runtime::BufferLayout { offset, bytes_per_row, bytes_per_image }, size(extent)?, &dst_raw,
+             metal2vulkan_runtime::TexturePlace { slice: narrow(slice)?, level: narrow(level)?, origin: origin(destination_origin)? },
+             option)
+             .map_err(e("buffer to texture"))?;
+@@ -3640,7 +3776,8 @@
+         let use_tag = get(encoder)?.command_buffer_id;
+         let src = get(source)?.0.live()?;
+         src.refresh_ycbcr_for_use(use_tag)?;
+-        blit(encoder)?.copy_from_texture_to_buffer_with_options(&*src,
++        let src_raw = src.rows_raw()?;
++        blit(encoder)?.copy_from_texture_to_buffer_with_options(&src_raw,
+             metal2vulkan_runtime::TexturePlace { slice: narrow(slice)?, level: narrow(level)?, origin: origin(source_origin)? },
+             size(extent)?, &*get(destination)?.0.live()?, metal2vulkan_runtime::BufferLayout { offset, bytes_per_row, bytes_per_image },
+             option)
+@@ -3660,7 +3797,8 @@
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nmb_blit_generate_mipmaps(encoder: *mut NmbEncoder, texture: *mut NmbTexture) -> bool {
+     guard(false, || {
+-        blit(encoder)?.generate_mipmaps(&*get(texture)?.0.live()?).map_err(e("mipmaps"))?;
++        let tex_raw = get(texture)?.0.live()?.rows_raw()?;
++        blit(encoder)?.generate_mipmaps(&tex_raw).map_err(e("mipmaps"))?;
+         Ok(true)
+     })
+ }
+@@ -3803,8 +3941,9 @@
+ pub extern "C" fn nmb_queue_new_with_max_command_buffer_count(device: *mut NmbDevice, count: usize) -> *mut NmbQueue {
+     guard(std::ptr::null_mut(), || {
+         let count = u32::try_from(count).map_err(e("command queue limit"))?;
+-        let queue = get(device)?.0.new_command_queue(count).map_err(e("command queue"))?;
+-        Ok(Box::into_raw(Box::new(NmbQueue(queue))))
++        let dev = get(device)?;
++        let queue = dev.0.new_command_queue(count).map_err(e("command queue"))?;
++        Ok(Box::into_raw(Box::new(NmbQueue(queue, Arc::clone(&dev.5)))))
+     })
+ }
+ 
+--- a/bridge/NativeMetalTexture.rs
++++ b/bridge/NativeMetalTexture.rs
+@@ -10,6 +10,708 @@
+     atomic::{AtomicU64, Ordering},
+ };
+ 
++pub(crate) mod rotated {
++    use super::{TextureDescriptor, texture_needs_index};
++    use crate::ownership::Owner;
++    use crate::pipelines::ComputePipelineState;
++    use crate::resources::{Buffer, ResourceOptions};
++    use metal2vulkan::metal::{PixelFormat, TextureSwizzleChannels, TextureUsage};
++    use metal2vulkan::pipeline::{ComputePipelineDescriptor, StageSource};
++    use metal2vulkan_runtime as rt;
++    use std::sync::{Arc, Mutex};
++
++    const GROUP_X: u32 = 16;
++    const GROUP_Y: u32 = 8;
++
++    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
++    pub enum Turn {
++        Load,
++        Store,
++    }
++
++    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
++    pub struct ValidatedRotatedLayout {
++        pub rotation: u8,
++        pub width: u32,
++        pub height: u32,
++        pub stored_width: u32,
++        pub stored_height: u32,
++        pub bpp: u32,
++        pub offset: u64,
++        pub bytes_per_row: u64,
++        pub tight_row_bytes: u64,
++        pub tight_size: u64,
++    }
++
++    pub fn should_store_rotated_target(
++        is_resolve: bool,
++        load: rt::LoadAction,
++        store: rt::StoreAction,
++        has_draw: bool,
++    ) -> bool {
++        if is_resolve {
++            matches!(
++                store,
++                rt::StoreAction::MultisampleResolve | rt::StoreAction::StoreAndMultisampleResolve
++            )
++        } else {
++            if !matches!(
++                store,
++                rt::StoreAction::Store | rt::StoreAction::StoreAndMultisampleResolve
++            ) {
++                return false;
++            }
++            !(load == rt::LoadAction::Load && !has_draw)
++        }
++    }
++
++    pub fn stored_extent(rotation: u8, extent: [u32; 2]) -> Result<[u32; 2], String> {
++        let [w, h] = extent;
++        match rotation {
++            1 | 3 | 4 => Ok([h, w]),
++            2 => Ok([w, h]),
++            _ => Err(format!("unsupported texture rotation {rotation}")),
++        }
++    }
++
++    /// Affine map `[ax, ay, ac, bx, by, bc]` sending destination `(dx, dy)` to source
++    /// `(ax*dx + ay*dy + ac, bx*dx + by*dy + bc)`. Matches Apple Metal's rotation rules
++    /// across rotations 1..=4 for both pass load and pass store/resolve.
++    pub fn source_map(rotation: u8, extent: [u32; 2], turn: Turn) -> Result<[i32; 6], String> {
++        let [width, height] = extent;
++        if width == 0 || height == 0 {
++            return Err("rotated texture dimension must be non-zero".into());
++        }
++        let w = i32::try_from(width - 1).map_err(|_| "rotated texture width exceeds i32")?;
++        let h = i32::try_from(height - 1).map_err(|_| "rotated texture height exceeds i32")?;
++        match (rotation, turn) {
++            (1, Turn::Store) | (4, Turn::Store) => Ok([0, 1, 0, -1, 0, h]),
++            (1, Turn::Load) => Ok([0, -1, h, 1, 0, 0]),
++            (2, _) => Ok([-1, 0, w, 0, -1, h]),
++            (3, Turn::Store) => Ok([0, -1, w, 1, 0, 0]),
++            (3, Turn::Load) => Ok([0, 1, 0, -1, 0, w]),
++            (4, Turn::Load) => Ok([0, 1, 0, 1, 0, 0]),
++            _ => Err(format!("unsupported texture rotation {rotation}")),
++        }
++    }
++
++    pub fn align_up(value: u64, align: u64) -> Result<u64, String> {
++        let mask = align - 1;
++        value
++            .checked_add(mask)
++            .map(|v| v & !mask)
++            .ok_or_else(|| "rotated texture byte pitch overflow".into())
++    }
++
++    pub fn validate_rotated_layout(
++        rotation: u64,
++        width: u64,
++        height: u64,
++        bpp: u32,
++        offset: u64,
++        bytes_per_row: u64,
++        buffer_len: u64,
++    ) -> Result<ValidatedRotatedLayout, String> {
++        if !(1..=4).contains(&rotation) {
++            return Err(format!("unsupported texture rotation {rotation}"));
++        }
++        if !matches!(bpp, 1 | 2 | 4 | 8 | 16) {
++            return Err(format!("rotated texture unsupported texel size {bpp} B"));
++        }
++        let width = u32::try_from(width).map_err(|_| "rotated texture width exceeds u32")?;
++        let height = u32::try_from(height).map_err(|_| "rotated texture height exceeds u32")?;
++        if width == 0 || height == 0 {
++            return Err("rotated texture dimension must be non-zero".into());
++        }
++        let rotation = rotation as u8;
++        let [stored_width, stored_height] = stored_extent(rotation, [width, height])?;
++        if offset % 4 != 0 {
++            return Err(format!("rotated texture plane offset {offset} is not 4-byte aligned"));
++        }
++        if bytes_per_row % 4 != 0 {
++            return Err(format!(
++                "rotated texture plane bytes_per_row {bytes_per_row} is not 4-byte aligned"
++            ));
++        }
++        let stored_row_bytes = u64::from(stored_width)
++            .checked_mul(u64::from(bpp))
++            .ok_or("rotated stored row bytes overflow")?;
++        if bytes_per_row < stored_row_bytes {
++            return Err(format!(
++                "rotated texture plane bytes_per_row {bytes_per_row} < stored row {stored_row_bytes}"
++            ));
++        }
++        let plane_span = u64::from(stored_height - 1)
++            .checked_mul(bytes_per_row)
++            .and_then(|v| v.checked_add(stored_row_bytes))
++            .ok_or("rotated plane byte span overflow")?;
++        let plane_end = offset
++            .checked_add(plane_span)
++            .ok_or("rotated plane end offset overflow")?;
++        if plane_end > buffer_len {
++            return Err(format!(
++                "rotated texture stored plane ({plane_end} B) exceeds backing buffer ({buffer_len} B)"
++            ));
++        }
++        let tight_min_row = u64::from(width)
++            .checked_mul(u64::from(bpp))
++            .ok_or("rotated tight row bytes overflow")?;
++        let tight_row_bytes = align_up(tight_min_row, 16)?;
++        let tight_size = tight_row_bytes
++            .checked_mul(u64::from(height))
++            .ok_or("rotated tight buffer size overflow")?;
++        if bpp >= 4 {
++            u32::try_from(offset / 4).map_err(|_| "rotated plane word offset exceeds u32")?;
++            u32::try_from(bytes_per_row / 4).map_err(|_| "rotated plane word stride exceeds u32")?;
++            u32::try_from(tight_row_bytes / 4).map_err(|_| "rotated tight word stride exceeds u32")?;
++        } else {
++            u32::try_from(offset).map_err(|_| "rotated plane byte offset exceeds u32")?;
++            u32::try_from(bytes_per_row).map_err(|_| "rotated plane byte stride exceeds u32")?;
++            u32::try_from(tight_row_bytes).map_err(|_| "rotated tight byte stride exceeds u32")?;
++        }
++        Ok(ValidatedRotatedLayout {
++            rotation,
++            width,
++            height,
++            stored_width,
++            stored_height,
++            bpp,
++            offset,
++            bytes_per_row,
++            tight_row_bytes,
++            tight_size,
++        })
++    }
++
++    pub fn uncompressed_color_bpp(device: &rt::Device, pf: PixelFormat) -> Result<u32, String> {
++        let info = device.pixel_format_info(pf.as_raw() as u64);
++        if !info.describes_a_format()
++            || (info.flags & 0x400) != 0
++            || metal2vulkan::metal::format::is_depth_stencil(pf)
++            || metal2vulkan::metal::format::ycbcr(pf)
++        {
++            return Err(format!(
++                "rotated texture requires an uncompressed color format, got {pf:?}"
++            ));
++        }
++        let bpp = u32::try_from(info.words[0]).map_err(|_| "invalid rotated texel size")?;
++        if !matches!(bpp, 1 | 2 | 4 | 8 | 16) {
++            return Err(format!("rotated texture unsupported texel size {bpp} B for {pf:?}"));
++        }
++        Ok(bpp)
++    }
++
++    #[allow(clippy::too_many_arguments)]
++    pub fn build_words_params(
++        dst_w: u32,
++        dst_h: u32,
++        src_offset: u64,
++        dst_offset: u64,
++        src_row_bytes: u64,
++        dst_row_bytes: u64,
++        map: [i32; 6],
++        bpp: u32,
++    ) -> Result<[u32; 16], String> {
++        if !matches!(bpp, 4 | 8 | 16) {
++            return Err(format!("words rotation kernel requires 4/8/16 B texels, got {bpp}"));
++        }
++        if src_offset % 4 != 0 || dst_offset % 4 != 0 || src_row_bytes % 4 != 0 || dst_row_bytes % 4 != 0 {
++            return Err("words rotation kernel requires 4-byte aligned offsets and row strides".into());
++        }
++        Ok([
++            dst_w,
++            dst_h,
++            u32::try_from(src_offset / 4).map_err(|_| "src word offset exceeds u32")?,
++            u32::try_from(dst_offset / 4).map_err(|_| "dst word offset exceeds u32")?,
++            u32::try_from(src_row_bytes / 4).map_err(|_| "src word stride exceeds u32")?,
++            u32::try_from(dst_row_bytes / 4).map_err(|_| "dst word stride exceeds u32")?,
++            map[0] as u32,
++            map[1] as u32,
++            map[2] as u32,
++            map[3] as u32,
++            map[4] as u32,
++            map[5] as u32,
++            bpp / 4,
++            0,
++            0,
++            0,
++        ])
++    }
++
++    #[allow(clippy::too_many_arguments)]
++    pub fn build_bytes_params(
++        dst_w: u32,
++        dst_h: u32,
++        src_offset: u64,
++        dst_offset: u64,
++        src_row_bytes: u64,
++        dst_row_bytes: u64,
++        map: [i32; 6],
++        bpp: u32,
++    ) -> Result<[u32; 16], String> {
++        let shift = match bpp {
++            1 => 0u32,
++            2 => 1u32,
++            _ => return Err(format!("bytes rotation kernel requires 1/2 B texels, got {bpp}")),
++        };
++        if src_offset % 4 != 0 || dst_offset % 4 != 0 || src_row_bytes % 4 != 0 || dst_row_bytes % 4 != 0 {
++            return Err("bytes rotation kernel requires 4-byte aligned offsets and row strides".into());
++        }
++        let valid_row_bytes = dst_w
++            .checked_mul(bpp)
++            .ok_or("bytes rotation row byte count overflow")?;
++        let dst_row_words = valid_row_bytes.div_ceil(4);
++        Ok([
++            dst_row_words,
++            dst_h,
++            u32::try_from(src_offset).map_err(|_| "src byte offset exceeds u32")?,
++            u32::try_from(dst_offset / 4).map_err(|_| "dst word offset exceeds u32")?,
++            u32::try_from(src_row_bytes).map_err(|_| "src byte stride exceeds u32")?,
++            u32::try_from(dst_row_bytes / 4).map_err(|_| "dst word stride exceeds u32")?,
++            map[0] as u32,
++            map[1] as u32,
++            map[2] as u32,
++            map[3] as u32,
++            map[4] as u32,
++            map[5] as u32,
++            shift,
++            valid_row_bytes,
++            0,
++            0,
++        ])
++    }
++
++    fn params_as_bytes(params: &[u32; 16]) -> [u8; 64] {
++        let mut out = [0u8; 64];
++        for (i, word) in params.iter().enumerate() {
++            out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_le_bytes());
++        }
++        out
++    }
++
++    #[derive(Clone)]
++    pub struct RotatedPipelines {
++        pub words: ComputePipelineState,
++        pub bytes: ComputePipelineState,
++    }
++
++    /// Per-device lazy compute pipeline cache for rotated IOSurface copy-and-turn kernels.
++    #[derive(Default)]
++    pub struct RotatedConverter {
++        state: Mutex<Option<RotatedPipelines>>,
++    }
++
++    impl RotatedConverter {
++        pub fn new() -> Self {
++            Self {
++                state: Mutex::new(None),
++            }
++        }
++
++        pub fn pipelines(&self, device: &rt::Device) -> Result<RotatedPipelines, String> {
++            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
++            if let Some(existing) = guard.as_ref() {
++                return Ok(existing.clone());
++            }
++            let library = crate::library::Library::from_air(crate::objects::SCANOUT_CONVERT_AIR)
++                .map_err(|e| format!("rotate library: {e:?}"))?;
++            let f_words = library
++                .new_function_with_name("rotate_texels_words")
++                .map_err(|e| format!("rotate_texels_words function: {e:?}"))?;
++            let f_bytes = library
++                .new_function_with_name("rotate_texels_bytes")
++                .map_err(|e| format!("rotate_texels_bytes function: {e:?}"))?;
++            let words = crate::pipelines::compute(
++                device,
++                &ComputePipelineDescriptor::new(StageSource::Function(f_words.function_descriptor())),
++            )
++            .map_err(|e| format!("rotate_texels_words pipeline: {e:?}"))?;
++            let bytes = crate::pipelines::compute(
++                device,
++                &ComputePipelineDescriptor::new(StageSource::Function(f_bytes.function_descriptor())),
++            )
++            .map_err(|e| format!("rotate_texels_bytes pipeline: {e:?}"))?;
++            let built = RotatedPipelines { words, bytes };
++            *guard = Some(built.clone());
++            Ok(built)
++        }
++    }
++
++    struct CachedPlaneTexture {
++        raw: rt::Texture,
++        _ownership: Arc<crate::ownership::Ownership>,
++    }
++
++    pub(crate) struct RotatedBacking {
++        pub plane_buffer: Buffer,
++        pub layout: ValidatedRotatedLayout,
++        tight_buffer: Mutex<Option<Buffer>>,
++        surface_seed: Mutex<Option<u32>>,
++    }
++
++    impl RotatedBacking {
++        pub fn new(plane_buffer: Buffer, layout: ValidatedRotatedLayout) -> Self {
++            Self {
++                plane_buffer,
++                layout,
++                tight_buffer: Mutex::new(None),
++                surface_seed: Mutex::new(None),
++            }
++        }
++
++        pub fn rows_fit_in_buffer(&self) -> Result<(), String> {
++            let row_bytes = u64::from(self.layout.width)
++                .checked_mul(u64::from(self.layout.bpp))
++                .ok_or("rotated logical row bytes overflow")?;
++            if self.layout.bytes_per_row < row_bytes {
++                return Err("rotated texture rows exceed backing buffer".into());
++            }
++            let span = u64::from(self.layout.height - 1)
++                .checked_mul(self.layout.bytes_per_row)
++                .and_then(|v| v.checked_add(row_bytes))
++                .ok_or("rotated logical span overflow")?;
++            let end = self
++                .layout
++                .offset
++                .checked_add(span)
++                .ok_or("rotated logical end overflow")?;
++            if end > self.plane_buffer.length() {
++                return Err("rotated texture rows exceed backing buffer".into());
++            }
++            Ok(())
++        }
++
++        fn ensure_tight_buffer(&self) -> Result<Buffer, String> {
++            let mut guard = self.tight_buffer.lock().unwrap_or_else(|e| e.into_inner());
++            if let Some(buf) = guard.as_ref() {
++                return Ok(buf.clone());
++            }
++            let buf = Buffer::allocate(
++                self.plane_buffer.device(),
++                self.layout.tight_size,
++                ResourceOptions::private(),
++                None,
++            )?;
++            *guard = Some(buf.clone());
++            Ok(buf)
++        }
++
++        #[allow(clippy::too_many_arguments)]
++        fn encode_rotate_compute(
++            &self,
++            cb: &rt::CommandBuffer,
++            pipelines: &RotatedPipelines,
++            src: &rt::Buffer,
++            dst: &rt::Buffer,
++            dst_w: u32,
++            dst_h: u32,
++            src_offset: u64,
++            dst_offset: u64,
++            src_row_bytes: u64,
++            dst_row_bytes: u64,
++            map: [i32; 6],
++            label: &str,
++        ) -> Result<(), String> {
++            let mut compute = cb
++                .compute_command_encoder(rt::DispatchType::Serial)
++                .map_err(|e| format!("{label} compute encoder: {e:?}"))?;
++            let (pipeline, params, grid_x) = if self.layout.bpp >= 4 {
++                let params = build_words_params(
++                    dst_w,
++                    dst_h,
++                    src_offset,
++                    dst_offset,
++                    src_row_bytes,
++                    dst_row_bytes,
++                    map,
++                    self.layout.bpp,
++                )?;
++                (&pipelines.words, params, dst_w)
++            } else {
++                let params = build_bytes_params(
++                    dst_w,
++                    dst_h,
++                    src_offset,
++                    dst_offset,
++                    src_row_bytes,
++                    dst_row_bytes,
++                    map,
++                    self.layout.bpp,
++                )?;
++                let dst_row_words = params[0];
++                (&pipelines.bytes, params, dst_row_words)
++            };
++            let bytes = params_as_bytes(&params);
++            compute
++                .set_compute_pipeline_state(pipeline)
++                .map_err(|e| format!("{label} pipeline: {e:?}"))?;
++            compute
++                .set_buffer(Some(src), 0, 0)
++                .map_err(|e| format!("{label} src buffer: {e:?}"))?;
++            compute
++                .set_buffer(Some(dst), 0, 1)
++                .map_err(|e| format!("{label} dst buffer: {e:?}"))?;
++            compute
++                .set_bytes(&bytes, 2)
++                .map_err(|e| format!("{label} params: {e:?}"))?;
++            compute
++                .dispatch_threadgroups(
++                    [grid_x.div_ceil(GROUP_X), dst_h.div_ceil(GROUP_Y), 1],
++                    [GROUP_X, GROUP_Y, 1],
++                )
++                .map_err(|e| format!("{label} dispatch: {e:?}"))?;
++            compute.end_encoding();
++            Ok(())
++        }
++
++        pub fn encode_load(
++            &self,
++            cb: &rt::CommandBuffer,
++            pass_raw: &rt::Texture,
++            converter: &RotatedConverter,
++            owners: &Mutex<Vec<Owner>>,
++        ) -> Result<(), String> {
++            let tight = self.ensure_tight_buffer()?;
++            let pipelines = converter.pipelines(self.plane_buffer.device())?;
++            let map = source_map(
++                self.layout.rotation,
++                [self.layout.width, self.layout.height],
++                Turn::Load,
++            )?;
++            self.encode_rotate_compute(
++                cb,
++                &pipelines,
++                &*self.plane_buffer,
++                &*tight,
++                self.layout.width,
++                self.layout.height,
++                self.layout.offset,
++                0,
++                self.layout.bytes_per_row,
++                self.layout.tight_row_bytes,
++                map,
++                "rotated load",
++            )?;
++            {
++                let mut blit = cb
++                    .blit_command_encoder()
++                    .map_err(|e| format!("rotated load blit encoder: {e:?}"))?;
++                blit.copy_from_buffer(
++                    &*tight,
++                    rt::BufferLayout {
++                        offset: 0,
++                        bytes_per_row: self.layout.tight_row_bytes,
++                        bytes_per_image: self.layout.tight_size,
++                    },
++                    [self.layout.width, self.layout.height, 1],
++                    pass_raw,
++                    rt::TexturePlace {
++                        slice: 0,
++                        level: 0,
++                        origin: [0, 0, 0],
++                    },
++                )
++                .map_err(|e| format!("rotated load copy_from_buffer: {e:?}"))?;
++                blit.end_encoding();
++            }
++            let mut held = owners.lock().unwrap_or_else(|e| e.into_inner());
++            held.push(self.plane_buffer.ownership.clone());
++            held.push(tight.ownership.clone());
++            held.push(pipelines.words.ownership.clone());
++            held.push(pipelines.bytes.ownership.clone());
++            Ok(())
++        }
++
++        pub fn encode_store(
++            &self,
++            cb: &rt::CommandBuffer,
++            pass_raw: &rt::Texture,
++            converter: &RotatedConverter,
++            owners: &Mutex<Vec<Owner>>,
++        ) -> Result<(), String> {
++            let tight = self.ensure_tight_buffer()?;
++            let pipelines = converter.pipelines(self.plane_buffer.device())?;
++            let map = source_map(
++                self.layout.rotation,
++                [self.layout.width, self.layout.height],
++                Turn::Store,
++            )?;
++            {
++                let mut blit = cb
++                    .blit_command_encoder()
++                    .map_err(|e| format!("rotated store blit encoder: {e:?}"))?;
++                blit.copy_from_texture_to_buffer(
++                    pass_raw,
++                    rt::TexturePlace {
++                        slice: 0,
++                        level: 0,
++                        origin: [0, 0, 0],
++                    },
++                    [self.layout.width, self.layout.height, 1],
++                    &*tight,
++                    rt::BufferLayout {
++                        offset: 0,
++                        bytes_per_row: self.layout.tight_row_bytes,
++                        bytes_per_image: self.layout.tight_size,
++                    },
++                )
++                .map_err(|e| format!("rotated store copy_from_texture_to_buffer: {e:?}"))?;
++                blit.end_encoding();
++            }
++            self.encode_rotate_compute(
++                cb,
++                &pipelines,
++                &*tight,
++                &*self.plane_buffer,
++                self.layout.stored_width,
++                self.layout.stored_height,
++                0,
++                self.layout.offset,
++                self.layout.tight_row_bytes,
++                self.layout.bytes_per_row,
++                map,
++                "rotated store",
++            )?;
++            let mut held = owners.lock().unwrap_or_else(|e| e.into_inner());
++            held.push(self.plane_buffer.ownership.clone());
++            held.push(tight.ownership.clone());
++            held.push(pipelines.words.ownership.clone());
++            held.push(pipelines.bytes.ownership.clone());
++            Ok(())
++        }
++    }
++
++    pub(crate) struct RotatedTextureState {
++        pub backing: Arc<RotatedBacking>,
++        sampled_raw: Mutex<Option<CachedPlaneTexture>>,
++        rows_raw: Mutex<Option<CachedPlaneTexture>>,
++    }
++
++    impl RotatedTextureState {
++        pub fn new(backing: Arc<RotatedBacking>) -> Self {
++            Self {
++                backing,
++                sampled_raw: Mutex::new(None),
++                rows_raw: Mutex::new(None),
++            }
++        }
++
++        fn make_plane_texture(
++            &self,
++            device: &rt::Device,
++            pixel_format: PixelFormat,
++            width: u32,
++            height: u32,
++            swizzle: TextureSwizzleChannels,
++        ) -> Result<CachedPlaneTexture, String> {
++            let mut desc = TextureDescriptor::texture_2d(
++                pixel_format,
++                u64::from(width),
++                u64::from(height),
++                false,
++            );
++            desc.usage = TextureUsage::SHADER_READ;
++            desc.swizzle = swizzle;
++            desc.resource_options = self.backing.plane_buffer.resource_options();
++            let runtime = desc.runtime()?;
++            let index = if texture_needs_index(runtime.pixel_format, runtime.usage) {
++                Some(crate::ownership::reserve(device, rt::IndexClass::Texture)?)
++            } else {
++                None
++            };
++            let raw = (*self.backing.plane_buffer)
++                .new_texture(
++                    &runtime,
++                    index.as_ref().map(|r| r.index()),
++                    self.backing.layout.offset,
++                    self.backing.layout.bytes_per_row,
++                )
++                .map_err(|e| format!("rotated plane texture: {e:?}"))?;
++            if let Some(seed) = *self.backing.surface_seed.lock().unwrap_or_else(|e| e.into_inner()) {
++                raw.set_surface_seed(seed);
++            }
++            let mut owners: Vec<Owner> = Vec::with_capacity(2);
++            if let Some(index) = index {
++                owners.push(index.owner());
++            }
++            owners.push(self.backing.plane_buffer.ownership.clone());
++            Ok(CachedPlaneTexture {
++                raw,
++                _ownership: crate::ownership::Ownership::new(owners),
++            })
++        }
++
++        pub fn sampled_raw(
++            &self,
++            device: &rt::Device,
++            pixel_format: PixelFormat,
++            swizzle: TextureSwizzleChannels,
++        ) -> Result<rt::Texture, String> {
++            let mut guard = self.sampled_raw.lock().unwrap_or_else(|e| e.into_inner());
++            if let Some(cached) = guard.as_ref() {
++                return Ok(cached.raw.clone());
++            }
++            let built = self.make_plane_texture(
++                device,
++                pixel_format,
++                self.backing.layout.stored_width,
++                self.backing.layout.stored_height,
++                swizzle,
++            )?;
++            let raw = built.raw.clone();
++            *guard = Some(built);
++            Ok(raw)
++        }
++
++        pub fn rows_raw(
++            &self,
++            device: &rt::Device,
++            pixel_format: PixelFormat,
++            swizzle: TextureSwizzleChannels,
++        ) -> Result<rt::Texture, String> {
++            self.backing.rows_fit_in_buffer()?;
++            let mut guard = self.rows_raw.lock().unwrap_or_else(|e| e.into_inner());
++            if let Some(cached) = guard.as_ref() {
++                return Ok(cached.raw.clone());
++            }
++            let built = self.make_plane_texture(
++                device,
++                pixel_format,
++                self.backing.layout.width,
++                self.backing.layout.height,
++                swizzle,
++            )?;
++            let raw = built.raw.clone();
++            *guard = Some(built);
++            Ok(raw)
++        }
++
++        pub fn set_surface_seed(&self, seed: u32) {
++            *self
++                .backing
++                .surface_seed
++                .lock()
++                .unwrap_or_else(|e| e.into_inner()) = Some(seed);
++            if let Some(cached) = self
++                .sampled_raw
++                .lock()
++                .unwrap_or_else(|e| e.into_inner())
++                .as_ref()
++            {
++                cached.raw.set_surface_seed(seed);
++            }
++            if let Some(cached) = self
++                .rows_raw
++                .lock()
++                .unwrap_or_else(|e| e.into_inner())
++                .as_ref()
++            {
++                cached.raw.set_surface_seed(seed);
++            }
++        }
++    }
++}
++
+ #[derive(Clone, Debug)]
+ pub struct TextureDescriptor {
+     pub texture_type: TextureType,
+@@ -110,6 +812,7 @@
+     backing_size: u64,
+     backing: Arc<crate::ownership::Ownership>,
+     ycbcr: Option<Arc<crate::ycbcr::YCbCrRefresh>>,
++    rotated: Option<Arc<rotated::RotatedTextureState>>,
+ }
+ impl Deref for Texture {
+     type Target = rt::Texture;
+@@ -141,6 +844,7 @@
+             backing_size,
+             lease: Some(lease),
+             ycbcr: None,
++            rotated: None,
+         }
+     }
+     pub fn make_aliasable(&self) -> Result<(), String> {
+@@ -175,6 +879,7 @@
+             backing_size: allocation_size(device, descriptor),
+             lease: None,
+             ycbcr: None,
++            rotated: None,
+         })
+     }
+     pub(crate) fn allocate_ycbcr_target(
+@@ -220,6 +925,7 @@
+             backing_size,
+             lease: None,
+             ycbcr: Some(ycbcr),
++            rotated: None,
+         }
+     }
+ 
+@@ -236,6 +942,9 @@
+         bytes_per_row: u64,
+     ) -> Result<Self, String> {
+         let device = buffer.device();
++        if descriptor.rotation != 0 {
++            return Self::over_buffer_rotated(buffer, descriptor, offset, bytes_per_row);
++        }
+         let runtime = descriptor.runtime()?;
+         let index = if texture_needs_index(runtime.pixel_format, runtime.usage) {
+             Some(crate::ownership::reserve(device, rt::IndexClass::Texture)?)
+@@ -265,6 +974,128 @@
+             backing: crate::ownership::Ownership::new(vec![buffer.ownership.clone()]),
+             lease: None,
+             ycbcr: None,
++            rotated: None,
++        })
++    }
++
++    fn over_buffer_rotated(
++        buffer: &Buffer,
++        descriptor: &TextureDescriptor,
++        offset: u64,
++        bytes_per_row: u64,
++    ) -> Result<Self, String> {
++        let device = buffer.device();
++        if descriptor.texture_type != TextureType::Type2D
++            || descriptor.depth != 1
++            || descriptor.mipmap_level_count != 1
++            || descriptor.sample_count != 1
++            || descriptor.array_length != 1
++        {
++            return Err("rotated texture requires single-level, single-sample 2D texture".into());
++        }
++        let bpp = rotated::uncompressed_color_bpp(device, descriptor.pixel_format)?;
++        let layout = rotated::validate_rotated_layout(
++            descriptor.rotation,
++            descriptor.width,
++            descriptor.height,
++            bpp,
++            offset,
++            bytes_per_row,
++            buffer.length(),
++        )?;
++        let mut pass_desc = descriptor.clone();
++        pass_desc.rotation = 0;
++        pass_desc.resource_options = ResourceOptions::private();
++        let mut pass_usage =
++            TextureUsage::RENDER_TARGET | (descriptor.usage & TextureUsage::PIXEL_FORMAT_VIEW);
++        if !descriptor.framebuffer_only
++            && (descriptor.usage.is_empty()
++                || metal2vulkan::metal::format::srgb_sibling(descriptor.pixel_format).is_some())
++        {
++            pass_usage |= TextureUsage::PIXEL_FORMAT_VIEW;
++        }
++        pass_desc.usage = pass_usage;
++        let pass_runtime = pass_desc.runtime()?;
++        let index = if texture_needs_index(pass_runtime.pixel_format, pass_runtime.usage) {
++            Some(crate::ownership::reserve(device, rt::IndexClass::Texture)?)
++        } else {
++            None
++        };
++        let raw = device
++            .new_texture(&pass_runtime, index.as_ref().map(|r| r.index()))
++            .map_err(|e| format!("rotated pass texture: {e:?}"))?;
++        let backing_state = Arc::new(rotated::RotatedBacking::new(buffer.clone(), layout));
++        let rot_state = Arc::new(rotated::RotatedTextureState::new(backing_state));
++        let mut owners: Vec<crate::ownership::Owner> = Vec::with_capacity(3);
++        if let Some(index) = index {
++            owners.push(index.owner());
++        }
++        owners.push(buffer.ownership.clone());
++        owners.push(rot_state.clone());
++        Ok(Self {
++            raw,
++            descriptor: descriptor.clone(),
++            device: device.clone(),
++            state: Arc::new(AtomicU64::new(2)),
++            ownership: crate::ownership::Ownership::new(owners),
++            backing_size: buffer.length(),
++            backing: crate::ownership::Ownership::new(vec![buffer.ownership.clone()]),
++            lease: None,
++            ycbcr: None,
++            rotated: Some(rot_state),
++        })
++    }
++
++    /// Underlying image for render-pass color/resolve attachments (`pass_raw` for rotated textures).
++    pub fn render_target_raw(&self) -> &rt::Texture {
++        &self.raw
++    }
++
++    /// Underlying image for shader sampling/reads (unturned stored plane for rotated textures).
++    pub fn sampled_raw(&self) -> Result<rt::Texture, String> {
++        match &self.rotated {
++            None => Ok(self.raw.clone()),
++            Some(rot) => rot.sampled_raw(
++                &self.device,
++                self.descriptor.pixel_format,
++                self.descriptor.swizzle,
++            ),
++        }
++    }
++
++    /// Underlying image for CPU `getBytes`/`replaceRegion` and blits (plane rows as logical extent
++    /// for rotated textures, refused when rows exceed the backing buffer).
++    pub fn rows_raw(&self) -> Result<rt::Texture, String> {
++        match &self.rotated {
++            None => Ok(self.raw.clone()),
++            Some(rot) => rot.rows_raw(
++                &self.device,
++                self.descriptor.pixel_format,
++                self.descriptor.swizzle,
++            ),
++        }
++    }
++
++    pub fn set_surface_seed(&self, seed: u32) {
++        self.raw.set_surface_seed(seed);
++        if let Some(ref rot) = self.rotated {
++            rot.set_surface_seed(seed);
++        }
++    }
++
++    pub(crate) fn rotated_pass_target(
++        &self,
++    ) -> Option<(
++        Arc<rotated::RotatedBacking>,
++        rt::Texture,
++        Arc<crate::ownership::Ownership>,
++    )> {
++        self.rotated.as_ref().map(|rot| {
++            (
++                Arc::clone(&rot.backing),
++                self.raw.clone(),
++                Arc::clone(&self.ownership),
++            )
+         })
+     }
+     pub fn new_texture_view(&self, format: PixelFormat) -> Result<Self, String> {
+@@ -300,6 +1131,61 @@
+         slices: Range<u64>,
+         swizzle: TextureSwizzleChannels,
+     ) -> Result<Self, String> {
++        if let Some(ref rot) = self.rotated {
++            if self.descriptor.framebuffer_only {
++                return Err("texture view creation not allowed from framebufferOnly textures".into());
++            }
++            if kind != TextureType::Type2D || levels != (0..1) || slices != (0..1) {
++                return Err("rotated texture view requires whole single-level 2D range".into());
++            }
++            let view_bpp = rotated::uncompressed_color_bpp(&self.device, format)?;
++            if view_bpp != rot.backing.layout.bpp {
++                return Err(format!(
++                    "rotated texture view format {format:?} ({view_bpp} B) differs from backing ({} B)",
++                    rot.backing.layout.bpp
++                ));
++            }
++            let index = if texture_needs_index(format, self.raw.descriptor().usage) {
++                Some(crate::ownership::reserve(&self.device, rt::IndexClass::Texture)?)
++            } else {
++                None
++            };
++            let raw = self
++                .raw
++                .new_texture_view_with_swizzle(
++                    format,
++                    TextureType::Type2D,
++                    0..1,
++                    0..1,
++                    swizzle,
++                    index.as_ref().map(|r| r.index()),
++                )
++                .map_err(|e| format!("rotated texture view: {e:?}"))?;
++            let runtime = raw.descriptor();
++            let mut descriptor = self.descriptor.clone();
++            descriptor.texture_type = runtime.texture_type;
++            descriptor.pixel_format = runtime.pixel_format;
++            descriptor.swizzle = runtime.swizzle;
++            let view_rot = Arc::new(rotated::RotatedTextureState::new(Arc::clone(&rot.backing)));
++            let mut owners: Vec<crate::ownership::Owner> = Vec::with_capacity(3);
++            if let Some(index) = index {
++                owners.push(index.owner());
++            }
++            owners.push(self.backing.clone());
++            owners.push(view_rot.clone());
++            return Ok(Self {
++                raw,
++                descriptor,
++                device: self.device.clone(),
++                state: self.state.clone(),
++                ownership: crate::ownership::Ownership::new(owners),
++                backing: self.backing.clone(),
++                backing_size: self.backing_size,
++                lease: self.lease.clone(),
++                ycbcr: None,
++                rotated: Some(view_rot),
++            });
++        }
+         if let Some(ref ycbcr) = self.ycbcr {
+             if format != self.descriptor.pixel_format && crate::ycbcr::is_ycbcr_pixel_format(format)
+             {
+@@ -364,6 +1250,7 @@
+             backing_size: self.backing_size,
+             lease: self.lease.clone(),
+             ycbcr: self.ycbcr.clone(),
++            rotated: None,
+         })
+     }
+     pub fn texture_type(&self) -> TextureType {
+@@ -509,4 +1396,278 @@
+             assert!(!texture_needs_index(pf, TextureUsage::PIXEL_FORMAT_VIEW), "{pf:?}");
+         }
+     }
++
++    fn sim_rotate_words(src: &[u32], dst: &mut [u32], params: &[u32; 16]) {
++        let dst_w = params[0];
++        let dst_h = params[1];
++        let sb = params[2] as usize;
++        let db = params[3] as usize;
++        let ss = params[4] as usize;
++        let ds = params[5] as usize;
++        let ax = params[6] as i32;
++        let ay = params[7] as i32;
++        let ac = params[8] as i32;
++        let bx = params[9] as i32;
++        let by = params[10] as i32;
++        let bc = params[11] as i32;
++        let tw = params[12] as usize;
++        for dy in 0..dst_h {
++            for dx in 0..dst_w {
++                let sx = (ax * dx as i32 + ay * dy as i32 + ac) as usize;
++                let sy = (bx * dx as i32 + by * dy as i32 + bc) as usize;
++                let si = sb + sy * ss + sx * tw;
++                let di = db + dy as usize * ds + dx as usize * tw;
++                for k in 0..tw {
++                    dst[di + k] = src[si + k];
++                }
++            }
++        }
++    }
++
++    fn sim_rotate_bytes(src: &[u32], dst: &mut [u32], params: &[u32; 16]) {
++        let rw = params[0];
++        let dst_h = params[1];
++        let sb = params[2] as usize;
++        let db = params[3] as usize;
++        let ss = params[4] as usize;
++        let ds = params[5] as usize;
++        let ax = params[6] as i32;
++        let ay = params[7] as i32;
++        let ac = params[8] as i32;
++        let bx = params[9] as i32;
++        let by = params[10] as i32;
++        let bc = params[11] as i32;
++        let sh = params[12];
++        let rb = params[13];
++        for dy in 0..dst_h {
++            for wx in 0..rw {
++                let di = db + dy as usize * ds + wx as usize;
++                let bbase = wx * 4;
++                let orig = if bbase + 4 > rb { dst[di] } else { 0 };
++                let mut acc = 0u32;
++                for lane in 0..4u32 {
++                    let byte_x = bbase + lane;
++                    let byte_val = if byte_x < rb {
++                        let dx = byte_x >> sh;
++                        let sub = (byte_x & sh) as usize;
++                        let sx = (ax * dx as i32 + ay * dy as i32 + ac) as usize;
++                        let sy = (bx * dx as i32 + by * dy as i32 + bc) as usize;
++                        let soff = sb + sy * ss + (sx << sh) + sub;
++                        (src[soff >> 2] >> ((soff & 3) * 8)) & 0xff
++                    } else {
++                        (orig >> (lane * 8)) & 0xff
++                    };
++                    acc |= byte_val << (lane * 8);
++                }
++                dst[di] = acc;
++            }
++        }
++    }
++
++    #[test]
++    fn rotated_source_map_and_stored_extent_match_metal() {
++        assert_eq!(rotated::stored_extent(1, [2190, 3504]).unwrap(), [3504, 2190]);
++        assert_eq!(rotated::stored_extent(2, [2190, 3504]).unwrap(), [2190, 3504]);
++        assert_eq!(rotated::stored_extent(3, [2190, 3504]).unwrap(), [3504, 2190]);
++        assert_eq!(rotated::stored_extent(4, [2190, 3504]).unwrap(), [3504, 2190]);
++        assert!(rotated::stored_extent(0, [16, 16]).is_err());
++        assert!(rotated::stored_extent(5, [16, 16]).is_err());
++
++        let [w, h] = [7u32, 5u32];
++        for rot in 1..=3u8 {
++            let sm = rotated::source_map(rot, [w, h], rotated::Turn::Store).unwrap();
++            let lm = rotated::source_map(rot, [w, h], rotated::Turn::Load).unwrap();
++            for y in 0..h as i32 {
++                for x in 0..w as i32 {
++                    let px = lm[0] * x + lm[1] * y + lm[2];
++                    let py = lm[3] * x + lm[4] * y + lm[5];
++                    let rx = sm[0] * px + sm[1] * py + sm[2];
++                    let ry = sm[3] * px + sm[4] * py + sm[5];
++                    assert_eq!((rx, ry), (x, y), "rot={rot} ({x},{y})");
++                }
++            }
++        }
++        let sm4 = rotated::source_map(4, [w, h], rotated::Turn::Store).unwrap();
++        let lm4 = rotated::source_map(4, [w, h], rotated::Turn::Load).unwrap();
++        assert_eq!(lm4, [0, 1, 0, 1, 0, 0]);
++        assert_eq!(sm4, [0, 1, 0, -1, 0, (h - 1) as i32]);
++    }
++
++    #[test]
++    fn rotated_words_kernel_roundtrip_and_padding_preserved() {
++        let (w, h) = (7u32, 5u32);
++        for bpp in [4u32, 8, 16] {
++            let tw = (bpp / 4) as usize;
++            let tight_row = rotated::align_up(u64::from(w * bpp), 16).unwrap();
++            let tight_stride_w = (tight_row / 4) as usize;
++            let mut pass_in = vec![0xA5A5_A5A5u32; tight_stride_w * h as usize];
++            for y in 0..h as usize {
++                for x in 0..w as usize {
++                    for k in 0..tw {
++                        pass_in[y * tight_stride_w + x * tw + k] =
++                            ((y as u32) << 16) | ((x as u32) << 8) | (k as u32 + 1);
++                    }
++                }
++            }
++            for rot in 1..=4u8 {
++                let [sw, sh] = rotated::stored_extent(rot, [w, h]).unwrap();
++                let plane_off = 16u64;
++                let plane_row = rotated::align_up(u64::from(sw * bpp) + 12, 16).unwrap();
++                let plane_stride_w = (plane_row / 4) as usize;
++                let plane_words = (plane_off / 4) as usize + plane_stride_w * sh as usize + 8;
++                let sentinel = 0xDEAD_BEEFu32;
++                let mut plane = vec![sentinel; plane_words];
++
++                let sm = rotated::source_map(rot, [w, h], rotated::Turn::Store).unwrap();
++                let sp = rotated::build_words_params(sw, sh, 0, plane_off, tight_row, plane_row, sm, bpp).unwrap();
++                sim_rotate_words(&pass_in, &mut plane, &sp);
++
++                for word in &plane[..(plane_off / 4) as usize] {
++                    assert_eq!(*word, sentinel);
++                }
++                for py in 0..sh as usize {
++                    let row_start = (plane_off / 4) as usize + py * plane_stride_w;
++                    for px in (sw as usize * tw)..plane_stride_w {
++                        assert_eq!(plane[row_start + px], sentinel, "padding clobbered bpp={bpp} rot={rot}");
++                    }
++                }
++
++                let mut pass_out = vec![0u32; tight_stride_w * h as usize];
++                let lm = rotated::source_map(rot, [w, h], rotated::Turn::Load).unwrap();
++                let lp = rotated::build_words_params(w, h, plane_off, 0, plane_row, tight_row, lm, bpp).unwrap();
++                sim_rotate_words(&plane, &mut pass_out, &lp);
++                for y in 0..h as usize {
++                    for x in 0..w as usize {
++                        let ey = if rot == 4 { (h as usize - 1) - y } else { y };
++                        for k in 0..tw {
++                            assert_eq!(
++                                pass_out[y * tight_stride_w + x * tw + k],
++                                pass_in[ey * tight_stride_w + x * tw + k],
++                                "mismatch bpp={bpp} rot={rot} ({x},{y},{k})"
++                            );
++                        }
++                    }
++                }
++            }
++        }
++    }
++
++    #[test]
++    fn rotated_bytes_kernel_odd_widths_preserve_tail_padding() {
++        for (w, h, bpp) in [(5u32, 3u32, 1u32), (1, 7, 1), (3, 5, 2), (7, 3, 2)] {
++            let tight_row = rotated::align_up(u64::from(w * bpp), 16).unwrap();
++            let tight_stride_w = (tight_row / 4) as usize;
++            let mut pass_bytes = vec![0u8; tight_row as usize * h as usize];
++            for y in 0..h as usize {
++                for x in 0..w as usize {
++                    for b in 0..bpp as usize {
++                        pass_bytes[y * tight_row as usize + x * bpp as usize + b] =
++                            ((y * 29 + x * 7 + b * 3 + 11) & 0xff) as u8;
++                    }
++                }
++            }
++            let pass_in: Vec<u32> = pass_bytes
++                .chunks_exact(4)
++                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
++                .collect();
++            for rot in 1..=3u8 {
++                let [sw, sh] = rotated::stored_extent(rot, [w, h]).unwrap();
++                let plane_off = 8u64;
++                let plane_row = rotated::align_up(u64::from(sw * bpp) + 4, 16).unwrap();
++                let plane_len = plane_off as usize + plane_row as usize * sh as usize;
++                let sentinel = 0x5Au8;
++                let mut plane_words = vec![u32::from_le_bytes([sentinel; 4]); plane_len / 4];
++
++                let sm = rotated::source_map(rot, [w, h], rotated::Turn::Store).unwrap();
++                let sp = rotated::build_bytes_params(sw, sh, 0, plane_off, tight_row, plane_row, sm, bpp).unwrap();
++                sim_rotate_bytes(&pass_in, &mut plane_words, &sp);
++
++                let plane_bytes: Vec<u8> = plane_words.iter().flat_map(|w| w.to_le_bytes()).collect();
++                for &b in &plane_bytes[..plane_off as usize] {
++                    assert_eq!(b, sentinel);
++                }
++                let valid_row = (sw * bpp) as usize;
++                for py in 0..sh as usize {
++                    let row_start = plane_off as usize + py * plane_row as usize;
++                    for bx in valid_row..plane_row as usize {
++                        assert_eq!(
++                            plane_bytes[row_start + bx], sentinel,
++                            "tail padding clobbered bpp={bpp} rot={rot} ({sw}x{sh}) py={py} bx={bx}"
++                        );
++                    }
++                }
++
++                let mut pass_out = vec![0u32; tight_stride_w * h as usize];
++                let lm = rotated::source_map(rot, [w, h], rotated::Turn::Load).unwrap();
++                let lp = rotated::build_bytes_params(w, h, plane_off, 0, plane_row, tight_row, lm, bpp).unwrap();
++                sim_rotate_bytes(&plane_words, &mut pass_out, &lp);
++                let out_bytes: Vec<u8> = pass_out.iter().flat_map(|w| w.to_le_bytes()).collect();
++                for y in 0..h as usize {
++                    let row = y * tight_row as usize;
++                    let valid = (w * bpp) as usize;
++                    assert_eq!(
++                        &out_bytes[row..row + valid],
++                        &pass_bytes[row..row + valid],
++                        "roundtrip mismatch bpp={bpp} rot={rot} ({w}x{h}) y={y}"
++                    );
++                }
++            }
++        }
++    }
++
++    #[test]
++    fn rotated_layout_validation_rejects_bad_geometry() {
++        let ok = rotated::validate_rotated_layout(3, 2190, 3504, 4, 0, 14080, 14080 * 2190).unwrap();
++        assert_eq!((ok.stored_width, ok.stored_height), (3504, 2190));
++        assert_eq!(ok.tight_row_bytes, 8768);
++        assert!(rotated::validate_rotated_layout(0, 64, 64, 4, 0, 256, 256 * 64).is_err());
++        assert!(rotated::validate_rotated_layout(5, 64, 64, 4, 0, 256, 256 * 64).is_err());
++        assert!(rotated::validate_rotated_layout(1, 64, 32, 4, 2, 128, 128 * 64 + 16).is_err());
++        assert!(rotated::validate_rotated_layout(1, 64, 32, 4, 0, 130, 130 * 64).is_err());
++        assert!(rotated::validate_rotated_layout(1, 64, 32, 4, 0, 124, 128 * 64).is_err());
++        assert!(rotated::validate_rotated_layout(1, 64, 32, 4, 0, 128, 128 * 64 - 4).is_err());
++        assert!(rotated::validate_rotated_layout(1, 64, 32, 3, 0, 256, 256 * 64).is_err());
++    }
++
++    #[test]
++    fn rotated_store_action_and_empty_load_keep_rules() {
++        use rt::{LoadAction, StoreAction};
++        // Color target: Store & StoreAndMultisampleResolve store when Clear, DontCare, or drew.
++        assert!(rotated::should_store_rotated_target(false, LoadAction::Clear, StoreAction::Store, false));
++        assert!(rotated::should_store_rotated_target(false, LoadAction::DontCare, StoreAction::Store, false));
++        assert!(rotated::should_store_rotated_target(false, LoadAction::Load, StoreAction::Store, true));
++        assert!(rotated::should_store_rotated_target(false, LoadAction::Clear, StoreAction::StoreAndMultisampleResolve, false));
++        // Empty Load+Store pass with no draw leaves plane untouched (matches rot=4 Turn::Keep).
++        assert!(!rotated::should_store_rotated_target(false, LoadAction::Load, StoreAction::Store, false));
++        // DontCare / Unknown / MultisampleResolve alone do not store the primary color attachment.
++        assert!(!rotated::should_store_rotated_target(false, LoadAction::Clear, StoreAction::DontCare, true));
++        assert!(!rotated::should_store_rotated_target(false, LoadAction::Clear, StoreAction::Unknown, true));
++        assert!(!rotated::should_store_rotated_target(false, LoadAction::Clear, StoreAction::MultisampleResolve, true));
++        // Resolve target: stores on MultisampleResolve / StoreAndMultisampleResolve even without draws.
++        assert!(rotated::should_store_rotated_target(true, LoadAction::DontCare, StoreAction::MultisampleResolve, false));
++        assert!(rotated::should_store_rotated_target(true, LoadAction::DontCare, StoreAction::StoreAndMultisampleResolve, false));
++        assert!(!rotated::should_store_rotated_target(true, LoadAction::DontCare, StoreAction::Store, true));
++        assert!(!rotated::should_store_rotated_target(true, LoadAction::DontCare, StoreAction::DontCare, true));
++        assert!(!rotated::should_store_rotated_target(true, LoadAction::DontCare, StoreAction::Unknown, true));
++    }
++
++    #[test]
++    fn rotated_air_kernels_parse_in_scanout_library() {
++        let lib = crate::library::Library::from_air(crate::objects::SCANOUT_CONVERT_AIR)
++            .expect("scanout AIR library parses");
++        let names = lib.function_names();
++        for expected in [
++            "scanout_convert",
++            "scanout_opaque",
++            "rotate_texels_words",
++            "rotate_texels_bytes",
++        ] {
++            assert!(
++                names.iter().any(|n| n == expected),
++                "missing kernel {expected} in {names:?}"
++            );
++            let func = lib.new_function_with_name(expected).expect(expected);
++            assert_eq!(func.function_descriptor().function.info().name, expected);
++        }
++    }
+ }
+--- a/shaders/scanout_convert.ll
++++ b/shaders/scanout_convert.ll
+@@ -106,10 +106,336 @@
+   ret void
+ }
+ 
++; rotate_texels_words: copy and rotate 4/8/16-byte texels between a tight linear buffer and a padded
++; plane buffer (or reverse), writing only valid texels so inter-row plane padding is never touched.
++;   kernel void rotate_texels_words(device const uint *src [[buffer(0)]], device uint *dst [[buffer(1)]],
++;                                   constant uint p[16] [[buffer(2)]], uint2 gid [[thread_position_in_grid]])
++; p: [0]=dst_w, [1]=dst_h, [2]=src_base_words, [3]=dst_base_words, [4]=src_stride_words,
++;    [5]=dst_stride_words, [6..11]=affine source_map (ax,ay,ac,bx,by,bc), [12]=texel_words (1,2,4).
++define void @rotate_texels_words(ptr addrspace(1) noundef readonly "air-buffer-no-alias" %src, ptr addrspace(1) noundef "air-buffer-no-alias" %dst, ptr addrspace(2) noundef readonly align 16 dereferenceable(64) "air-buffer-no-alias" %p, <2 x i32> noundef %gid) local_unnamed_addr #0 {
++entry:
++  %w = load i32, ptr addrspace(2) %p, align 16
++  %ph = getelementptr inbounds i32, ptr addrspace(2) %p, i64 1
++  %h = load i32, ptr addrspace(2) %ph, align 4
++  %dx = extractelement <2 x i32> %gid, i64 0
++  %dy = extractelement <2 x i32> %gid, i64 1
++  %inx = icmp ult i32 %dx, %w
++  %iny = icmp ult i32 %dy, %h
++  %in = and i1 %inx, %iny
++  br i1 %in, label %body, label %done
++
++body:
++  %psb = getelementptr inbounds i32, ptr addrspace(2) %p, i64 2
++  %sb = load i32, ptr addrspace(2) %psb, align 8
++  %pdb = getelementptr inbounds i32, ptr addrspace(2) %p, i64 3
++  %db = load i32, ptr addrspace(2) %pdb, align 4
++  %pss = getelementptr inbounds i32, ptr addrspace(2) %p, i64 4
++  %ss = load i32, ptr addrspace(2) %pss, align 16
++  %pds = getelementptr inbounds i32, ptr addrspace(2) %p, i64 5
++  %ds = load i32, ptr addrspace(2) %pds, align 4
++  %pax = getelementptr inbounds i32, ptr addrspace(2) %p, i64 6
++  %ax = load i32, ptr addrspace(2) %pax, align 8
++  %pay = getelementptr inbounds i32, ptr addrspace(2) %p, i64 7
++  %ay = load i32, ptr addrspace(2) %pay, align 4
++  %pac = getelementptr inbounds i32, ptr addrspace(2) %p, i64 8
++  %ac = load i32, ptr addrspace(2) %pac, align 16
++  %pbx = getelementptr inbounds i32, ptr addrspace(2) %p, i64 9
++  %bx = load i32, ptr addrspace(2) %pbx, align 4
++  %pby = getelementptr inbounds i32, ptr addrspace(2) %p, i64 10
++  %by = load i32, ptr addrspace(2) %pby, align 8
++  %pbc = getelementptr inbounds i32, ptr addrspace(2) %p, i64 11
++  %bc = load i32, ptr addrspace(2) %pbc, align 4
++  %ptw = getelementptr inbounds i32, ptr addrspace(2) %p, i64 12
++  %tw = load i32, ptr addrspace(2) %ptw, align 16
++  %sxa = mul i32 %ax, %dx
++  %sxb = mul i32 %ay, %dy
++  %sxc = add i32 %sxa, %sxb
++  %sx = add i32 %sxc, %ac
++  %sya = mul i32 %bx, %dx
++  %syb = mul i32 %by, %dy
++  %syc = add i32 %sya, %syb
++  %sy = add i32 %syc, %bc
++  %dx64 = zext i32 %dx to i64
++  %dy64 = zext i32 %dy to i64
++  %sx64 = zext i32 %sx to i64
++  %sy64 = zext i32 %sy to i64
++  %sb64 = zext i32 %sb to i64
++  %db64 = zext i32 %db to i64
++  %ss64 = zext i32 %ss to i64
++  %ds64 = zext i32 %ds to i64
++  %tw64 = zext i32 %tw to i64
++  %srow = mul i64 %sy64, %ss64
++  %scol = mul i64 %sx64, %tw64
++  %si_a = add i64 %sb64, %srow
++  %si0 = add i64 %si_a, %scol
++  %drow = mul i64 %dy64, %ds64
++  %dcol = mul i64 %dx64, %tw64
++  %di_a = add i64 %db64, %drow
++  %di0 = add i64 %di_a, %dcol
++  %sp0 = getelementptr inbounds i32, ptr addrspace(1) %src, i64 %si0
++  %v0 = load i32, ptr addrspace(1) %sp0, align 4
++  %dp0 = getelementptr inbounds i32, ptr addrspace(1) %dst, i64 %di0
++  store i32 %v0, ptr addrspace(1) %dp0, align 4
++  %has2 = icmp uge i32 %tw, 2
++  br i1 %has2, label %copy2, label %done
++
++copy2:
++  %si1 = add i64 %si0, 1
++  %sp1 = getelementptr inbounds i32, ptr addrspace(1) %src, i64 %si1
++  %v1 = load i32, ptr addrspace(1) %sp1, align 4
++  %di1 = add i64 %di0, 1
++  %dp1 = getelementptr inbounds i32, ptr addrspace(1) %dst, i64 %di1
++  store i32 %v1, ptr addrspace(1) %dp1, align 4
++  %has4 = icmp uge i32 %tw, 4
++  br i1 %has4, label %copy4, label %done
++
++copy4:
++  %si2 = add i64 %si0, 2
++  %sp2 = getelementptr inbounds i32, ptr addrspace(1) %src, i64 %si2
++  %v2 = load i32, ptr addrspace(1) %sp2, align 4
++  %di2 = add i64 %di0, 2
++  %dp2 = getelementptr inbounds i32, ptr addrspace(1) %dst, i64 %di2
++  store i32 %v2, ptr addrspace(1) %dp2, align 4
++  %si3 = add i64 %si0, 3
++  %sp3 = getelementptr inbounds i32, ptr addrspace(1) %src, i64 %si3
++  %v3 = load i32, ptr addrspace(1) %sp3, align 4
++  %di3 = add i64 %di0, 3
++  %dp3 = getelementptr inbounds i32, ptr addrspace(1) %dst, i64 %di3
++  store i32 %v3, ptr addrspace(1) %dp3, align 4
++  br label %done
++
++done:
++  ret void
++}
++
++; rotate_texels_bytes: copy and rotate 1-byte or 2-byte texels using 32-bit word stores alone
++; (one thread per destination 32-bit word, preserving tail row-padding bytes on partial end words).
++;   kernel void rotate_texels_bytes(device const uint *src [[buffer(0)]], device uint *dst [[buffer(1)]],
++;                                   constant uint p[16] [[buffer(2)]], uint2 gid [[thread_position_in_grid]])
++; p: [0]=dst_row_words, [1]=dst_h, [2]=src_base_bytes, [3]=dst_base_words, [4]=src_stride_bytes,
++;    [5]=dst_stride_words, [6..11]=affine source_map, [12]=bpp_shift (0 for 1B, 1 for 2B), [13]=dst_row_bytes.
++define void @rotate_texels_bytes(ptr addrspace(1) noundef readonly "air-buffer-no-alias" %src, ptr addrspace(1) noundef "air-buffer-no-alias" %dst, ptr addrspace(2) noundef readonly align 16 dereferenceable(64) "air-buffer-no-alias" %p, <2 x i32> noundef %gid) local_unnamed_addr #0 {
++entry:
++  %rw = load i32, ptr addrspace(2) %p, align 16
++  %ph = getelementptr inbounds i32, ptr addrspace(2) %p, i64 1
++  %h = load i32, ptr addrspace(2) %ph, align 4
++  %wx = extractelement <2 x i32> %gid, i64 0
++  %dy = extractelement <2 x i32> %gid, i64 1
++  %inx = icmp ult i32 %wx, %rw
++  %iny = icmp ult i32 %dy, %h
++  %in = and i1 %inx, %iny
++  br i1 %in, label %body, label %done
++
++body:
++  %psb = getelementptr inbounds i32, ptr addrspace(2) %p, i64 2
++  %sb = load i32, ptr addrspace(2) %psb, align 8
++  %pdb = getelementptr inbounds i32, ptr addrspace(2) %p, i64 3
++  %db = load i32, ptr addrspace(2) %pdb, align 4
++  %pss = getelementptr inbounds i32, ptr addrspace(2) %p, i64 4
++  %ss = load i32, ptr addrspace(2) %pss, align 16
++  %pds = getelementptr inbounds i32, ptr addrspace(2) %p, i64 5
++  %ds = load i32, ptr addrspace(2) %pds, align 4
++  %pax = getelementptr inbounds i32, ptr addrspace(2) %p, i64 6
++  %ax = load i32, ptr addrspace(2) %pax, align 8
++  %pay = getelementptr inbounds i32, ptr addrspace(2) %p, i64 7
++  %ay = load i32, ptr addrspace(2) %pay, align 4
++  %pac = getelementptr inbounds i32, ptr addrspace(2) %p, i64 8
++  %ac = load i32, ptr addrspace(2) %pac, align 16
++  %pbx = getelementptr inbounds i32, ptr addrspace(2) %p, i64 9
++  %bx = load i32, ptr addrspace(2) %pbx, align 4
++  %pby = getelementptr inbounds i32, ptr addrspace(2) %p, i64 10
++  %by = load i32, ptr addrspace(2) %pby, align 8
++  %pbc = getelementptr inbounds i32, ptr addrspace(2) %p, i64 11
++  %bc = load i32, ptr addrspace(2) %pbc, align 4
++  %psh = getelementptr inbounds i32, ptr addrspace(2) %p, i64 12
++  %sh = load i32, ptr addrspace(2) %psh, align 16
++  %prb = getelementptr inbounds i32, ptr addrspace(2) %p, i64 13
++  %rb = load i32, ptr addrspace(2) %prb, align 4
++  %wx64 = zext i32 %wx to i64
++  %dy64 = zext i32 %dy to i64
++  %sb64 = zext i32 %sb to i64
++  %db64 = zext i32 %db to i64
++  %ss64 = zext i32 %ss to i64
++  %ds64 = zext i32 %ds to i64
++  %sh64 = zext i32 %sh to i64
++  %drow = mul i64 %dy64, %ds64
++  %di_a = add i64 %db64, %drow
++  %di = add i64 %di_a, %wx64
++  %dp = getelementptr inbounds i32, ptr addrspace(1) %dst, i64 %di
++  %bbase = shl i32 %wx, 2
++  %bend = add i32 %bbase, 4
++  %partial = icmp ugt i32 %bend, %rb
++  br i1 %partial, label %load_orig, label %lane0
++
++load_orig:
++  %orig_loaded = load i32, ptr addrspace(1) %dp, align 4
++  br label %lane0
++
++lane0:
++  %orig = phi i32 [ 0, %body ], [ %orig_loaded, %load_orig ]
++  %dx0 = lshr i32 %bbase, %sh
++  %sub0 = and i32 %bbase, %sh
++  %sxa0 = mul i32 %ax, %dx0
++  %sxb0 = mul i32 %ay, %dy
++  %sxc0 = add i32 %sxa0, %sxb0
++  %sx0 = add i32 %sxc0, %ac
++  %sya0 = mul i32 %bx, %dx0
++  %syb0 = mul i32 %by, %dy
++  %syc0 = add i32 %sya0, %syb0
++  %sy0 = add i32 %syc0, %bc
++  %sx0_64 = zext i32 %sx0 to i64
++  %sy0_64 = zext i32 %sy0 to i64
++  %sub0_64 = zext i32 %sub0 to i64
++  %srow0 = mul i64 %sy0_64, %ss64
++  %scol0 = shl i64 %sx0_64, %sh64
++  %soff0_a = add i64 %sb64, %srow0
++  %soff0_b = add i64 %soff0_a, %scol0
++  %soff0 = add i64 %soff0_b, %sub0_64
++  %sw0 = lshr i64 %soff0, 2
++  %sp0 = getelementptr inbounds i32, ptr addrspace(1) %src, i64 %sw0
++  %sv0 = load i32, ptr addrspace(1) %sp0, align 4
++  %soff0_lo = trunc i64 %soff0 to i32
++  %sb0_i = and i32 %soff0_lo, 3
++  %sb0_s = shl i32 %sb0_i, 3
++  %sv0_s = lshr i32 %sv0, %sb0_s
++  %b0 = and i32 %sv0_s, 255
++  %bx1 = add i32 %bbase, 1
++  %in1 = icmp ult i32 %bx1, %rb
++  br i1 %in1, label %lane1_read, label %lane1_pad
++
++lane1_read:
++  %dx1 = lshr i32 %bx1, %sh
++  %sub1 = and i32 %bx1, %sh
++  %sxa1 = mul i32 %ax, %dx1
++  %sxb1 = mul i32 %ay, %dy
++  %sxc1 = add i32 %sxa1, %sxb1
++  %sx1 = add i32 %sxc1, %ac
++  %sya1 = mul i32 %bx, %dx1
++  %syb1 = mul i32 %by, %dy
++  %syc1 = add i32 %sya1, %syb1
++  %sy1 = add i32 %syc1, %bc
++  %sx1_64 = zext i32 %sx1 to i64
++  %sy1_64 = zext i32 %sy1 to i64
++  %sub1_64 = zext i32 %sub1 to i64
++  %srow1 = mul i64 %sy1_64, %ss64
++  %scol1 = shl i64 %sx1_64, %sh64
++  %soff1_a = add i64 %sb64, %srow1
++  %soff1_b = add i64 %soff1_a, %scol1
++  %soff1 = add i64 %soff1_b, %sub1_64
++  %sw1 = lshr i64 %soff1, 2
++  %sp1 = getelementptr inbounds i32, ptr addrspace(1) %src, i64 %sw1
++  %sv1 = load i32, ptr addrspace(1) %sp1, align 4
++  %soff1_lo = trunc i64 %soff1 to i32
++  %sb1_i = and i32 %soff1_lo, 3
++  %sb1_s = shl i32 %sb1_i, 3
++  %sv1_s = lshr i32 %sv1, %sb1_s
++  %b1_r = and i32 %sv1_s, 255
++  br label %lane1_merge
++
++lane1_pad:
++  %orig1_s = lshr i32 %orig, 8
++  %b1_p = and i32 %orig1_s, 255
++  br label %lane1_merge
++
++lane1_merge:
++  %b1 = phi i32 [ %b1_r, %lane1_read ], [ %b1_p, %lane1_pad ]
++  %b1_sh = shl i32 %b1, 8
++  %acc1 = or i32 %b0, %b1_sh
++  %bx2 = add i32 %bbase, 2
++  %in2 = icmp ult i32 %bx2, %rb
++  br i1 %in2, label %lane2_read, label %lane2_pad
++
++lane2_read:
++  %dx2 = lshr i32 %bx2, %sh
++  %sub2 = and i32 %bx2, %sh
++  %sxa2 = mul i32 %ax, %dx2
++  %sxb2 = mul i32 %ay, %dy
++  %sxc2 = add i32 %sxa2, %sxb2
++  %sx2 = add i32 %sxc2, %ac
++  %sya2 = mul i32 %bx, %dx2
++  %syb2 = mul i32 %by, %dy
++  %syc2 = add i32 %sya2, %syb2
++  %sy2 = add i32 %syc2, %bc
++  %sx2_64 = zext i32 %sx2 to i64
++  %sy2_64 = zext i32 %sy2 to i64
++  %sub2_64 = zext i32 %sub2 to i64
++  %srow2 = mul i64 %sy2_64, %ss64
++  %scol2 = shl i64 %sx2_64, %sh64
++  %soff2_a = add i64 %sb64, %srow2
++  %soff2_b = add i64 %soff2_a, %scol2
++  %soff2 = add i64 %soff2_b, %sub2_64
++  %sw2 = lshr i64 %soff2, 2
++  %sp2 = getelementptr inbounds i32, ptr addrspace(1) %src, i64 %sw2
++  %sv2 = load i32, ptr addrspace(1) %sp2, align 4
++  %soff2_lo = trunc i64 %soff2 to i32
++  %sb2_i = and i32 %soff2_lo, 3
++  %sb2_s = shl i32 %sb2_i, 3
++  %sv2_s = lshr i32 %sv2, %sb2_s
++  %b2_r = and i32 %sv2_s, 255
++  br label %lane2_merge
++
++lane2_pad:
++  %orig2_s = lshr i32 %orig, 16
++  %b2_p = and i32 %orig2_s, 255
++  br label %lane2_merge
++
++lane2_merge:
++  %b2 = phi i32 [ %b2_r, %lane2_read ], [ %b2_p, %lane2_pad ]
++  %b2_sh = shl i32 %b2, 16
++  %acc2 = or i32 %acc1, %b2_sh
++  %bx3 = add i32 %bbase, 3
++  %in3 = icmp ult i32 %bx3, %rb
++  br i1 %in3, label %lane3_read, label %lane3_pad
++
++lane3_read:
++  %dx3 = lshr i32 %bx3, %sh
++  %sub3 = and i32 %bx3, %sh
++  %sxa3 = mul i32 %ax, %dx3
++  %sxb3 = mul i32 %ay, %dy
++  %sxc3 = add i32 %sxa3, %sxb3
++  %sx3 = add i32 %sxc3, %ac
++  %sya3 = mul i32 %bx, %dx3
++  %syb3 = mul i32 %by, %dy
++  %syc3 = add i32 %sya3, %syb3
++  %sy3 = add i32 %syc3, %bc
++  %sx3_64 = zext i32 %sx3 to i64
++  %sy3_64 = zext i32 %sy3 to i64
++  %sub3_64 = zext i32 %sub3 to i64
++  %srow3 = mul i64 %sy3_64, %ss64
++  %scol3 = shl i64 %sx3_64, %sh64
++  %soff3_a = add i64 %sb64, %srow3
++  %soff3_b = add i64 %soff3_a, %scol3
++  %soff3 = add i64 %soff3_b, %sub3_64
++  %sw3 = lshr i64 %soff3, 2
++  %sp3 = getelementptr inbounds i32, ptr addrspace(1) %src, i64 %sw3
++  %sv3 = load i32, ptr addrspace(1) %sp3, align 4
++  %soff3_lo = trunc i64 %soff3 to i32
++  %sb3_i = and i32 %soff3_lo, 3
++  %sb3_s = shl i32 %sb3_i, 3
++  %sv3_s = lshr i32 %sv3, %sb3_s
++  %b3_r = and i32 %sv3_s, 255
++  br label %lane3_merge
++
++lane3_pad:
++  %orig3_s = lshr i32 %orig, 24
++  %b3_p = and i32 %orig3_s, 255
++  br label %lane3_merge
++
++lane3_merge:
++  %b3 = phi i32 [ %b3_r, %lane3_read ], [ %b3_p, %lane3_pad ]
++  %b3_sh = shl i32 %b3, 24
++  %acc3 = or i32 %acc2, %b3_sh
++  store i32 %acc3, ptr addrspace(1) %dp, align 4
++  br label %done
++
++done:
++  ret void
++}
++
+ attributes #0 = { mustprogress nofree norecurse nosync nounwind willreturn "frame-pointer"="all" "min-legal-vector-width"="0" "no-builtins" "no-trapping-math"="true" "stack-protector-buffer-size"="8" }
+ 
+ !llvm.module.flags = !{!0, !1, !2, !3, !4, !5, !6, !7, !8}
+-!air.kernel = !{!9, !22}
++!air.kernel = !{!9, !22, !26, !27}
+ !air.compile_options = !{!17, !18}
+ !llvm.ident = !{!19}
+ !air.version = !{!20}
+@@ -141,3 +467,7 @@
+ !23 = !{!12, !13, !25, !24}
+ !24 = !{i32 3, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint2", !"air.arg_name", !"gid"}
+ !25 = !{i32 2, !"air.buffer", !"air.buffer_size", i32 16, !"air.location_index", i32 3, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"uint4", !"air.arg_name", !"p"}
++!26 = !{ptr @rotate_texels_words, !10, !29}
++!27 = !{ptr @rotate_texels_bytes, !10, !29}
++!28 = !{i32 2, !"air.buffer", !"air.buffer_size", i32 64, !"air.location_index", i32 2, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 64, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"RotateParams", !"air.arg_name", !"p"}
++!29 = !{!12, !13, !28, !24}

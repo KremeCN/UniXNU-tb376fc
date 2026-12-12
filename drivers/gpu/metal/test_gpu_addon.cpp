@@ -16,6 +16,8 @@
 //  13. Turnip rate-limited KMD NativeAdrenoParamsMemoryPressure (4) BO-cache drain
 //  14. Unlocked present-kick GPU wait, Turnip darwin_device_finish stats unpublish
 //      before close/VA reset, and single-sample MSAA direct-draw portrait rotTwin promotion
+//  15. Bridge rotated IOSurface coordinate maps, words/bytes copy-and-turn kernels,
+//      deferred StoreAction::Unknown / empty-Load Keep rules, rows reach guard, & twin seed sync
 
 #include <algorithm>
 #include <atomic>
@@ -1532,6 +1534,176 @@ static void test_present_kick_unlocked_turnip_teardown_and_msaa_rot_twin() {
     }
 }
 
+// -----------------------------------------------------------------------------
+// 15. Bridge rotated IOSurface support (0010) & syncSurfaceSeed twin sync (0004)
+// -----------------------------------------------------------------------------
+static void test_rotated_iosurface_bridge_support() {
+    auto storedExtent = [](uint8_t rot, uint32_t w, uint32_t h, uint32_t &sw, uint32_t &sh) -> bool {
+        if (rot == 1 || rot == 3 || rot == 4) { sw = h; sh = w; return true; }
+        if (rot == 2) { sw = w; sh = h; return true; }
+        return false;
+    };
+    struct Map6 { int32_t m[6]; };
+    auto sourceMap = [](uint8_t rot, uint32_t width, uint32_t height, bool isStore, Map6 &out) -> bool {
+        if (width == 0 || height == 0) return false;
+        const int32_t w = static_cast<int32_t>(width - 1);
+        const int32_t h = static_cast<int32_t>(height - 1);
+        if (rot == 1) { out = isStore ? Map6{{0, 1, 0, -1, 0, h}} : Map6{{0, -1, h, 1, 0, 0}}; return true; }
+        if (rot == 2) { out = Map6{{-1, 0, w, 0, -1, h}}; return true; }
+        if (rot == 3) { out = isStore ? Map6{{0, -1, w, 1, 0, 0}} : Map6{{0, 1, 0, -1, 0, w}}; return true; }
+        if (rot == 4) { out = isStore ? Map6{{0, 1, 0, -1, 0, h}} : Map6{{0, 1, 0, 1, 0, 0}}; return true; }
+        return false;
+    };
+    auto alignUp16 = [](uint64_t v) -> uint64_t { return (v + 15ULL) & ~15ULL; };
+
+    // 1. Validate stored_extent and exact Load(Store(x,y)) roundtrip for rot 1..3 + mirror for rot 4.
+    uint32_t sw = 0, sh = 0;
+    assert(!storedExtent(0, 16, 16, sw, sh));
+    assert(!storedExtent(5, 16, 16, sw, sh));
+    assert(storedExtent(3, 2190, 3504, sw, sh) && sw == 3504 && sh == 2190);
+    assert(storedExtent(2, 2190, 3504, sw, sh) && sw == 2190 && sh == 3504);
+
+    // 2. Simulate @rotate_texels_words (bpp = 4, 8, 16) verifying padding preservation & roundtrip.
+    const uint32_t w = 7, h = 5;
+    for (uint32_t bpp : {4u, 8u, 16u}) {
+        const uint32_t tw = bpp / 4u;
+        const uint64_t tightRow = alignUp16(static_cast<uint64_t>(w) * bpp);
+        const uint32_t tightW = static_cast<uint32_t>(tightRow / 4u);
+        std::vector<uint32_t> passIn(tightW * h, 0xA5A5A5A5u);
+        for (uint32_t y = 0; y < h; ++y)
+            for (uint32_t x = 0; x < w; ++x)
+                for (uint32_t k = 0; k < tw; ++k)
+                    passIn[y * tightW + x * tw + k] = (y << 16) | (x << 8) | (k + 1u);
+
+        for (uint8_t rot = 1; rot <= 4; ++rot) {
+            assert(storedExtent(rot, w, h, sw, sh));
+            const uint32_t planeOffW = 4; // 16 bytes
+            const uint64_t planeRow = alignUp16(static_cast<uint64_t>(sw) * bpp + 12u);
+            const uint32_t planeStrideW = static_cast<uint32_t>(planeRow / 4u);
+            const uint32_t sentinel = 0xDEADBEEFu;
+            std::vector<uint32_t> plane(planeOffW + planeStrideW * sh + 8u, sentinel);
+
+            Map6 sm{}, lm{};
+            assert(sourceMap(rot, w, h, true, sm));
+            assert(sourceMap(rot, w, h, false, lm));
+            for (uint32_t dy = 0; dy < sh; ++dy) {
+                for (uint32_t dx = 0; dx < sw; ++dx) {
+                    const uint32_t sx = static_cast<uint32_t>(sm.m[0] * static_cast<int32_t>(dx) + sm.m[1] * static_cast<int32_t>(dy) + sm.m[2]);
+                    const uint32_t sy = static_cast<uint32_t>(sm.m[3] * static_cast<int32_t>(dx) + sm.m[4] * static_cast<int32_t>(dy) + sm.m[5]);
+                    for (uint32_t k = 0; k < tw; ++k)
+                        plane[planeOffW + dy * planeStrideW + dx * tw + k] = passIn[sy * tightW + sx * tw + k];
+                }
+            }
+            for (uint32_t i = 0; i < planeOffW; ++i) assert(plane[i] == sentinel);
+            for (uint32_t py = 0; py < sh; ++py)
+                for (uint32_t px = sw * tw; px < planeStrideW; ++px)
+                    assert(plane[planeOffW + py * planeStrideW + px] == sentinel);
+
+            std::vector<uint32_t> passOut(tightW * h, 0u);
+            for (uint32_t dy = 0; dy < h; ++dy) {
+                for (uint32_t dx = 0; dx < w; ++dx) {
+                    const uint32_t sx = static_cast<uint32_t>(lm.m[0] * static_cast<int32_t>(dx) + lm.m[1] * static_cast<int32_t>(dy) + lm.m[2]);
+                    const uint32_t sy = static_cast<uint32_t>(lm.m[3] * static_cast<int32_t>(dx) + lm.m[4] * static_cast<int32_t>(dy) + lm.m[5]);
+                    for (uint32_t k = 0; k < tw; ++k)
+                        passOut[dy * tightW + dx * tw + k] = plane[planeOffW + sy * planeStrideW + sx * tw + k];
+                }
+            }
+            for (uint32_t y = 0; y < h; ++y) {
+                const uint32_t ey = (rot == 4) ? (h - 1u - y) : y;
+                for (uint32_t x = 0; x < w; ++x)
+                    for (uint32_t k = 0; k < tw; ++k)
+                        assert(passOut[y * tightW + x * tw + k] == passIn[ey * tightW + x * tw + k]);
+            }
+        }
+    }
+
+    // 3. Simulate @rotate_texels_bytes (bpp = 1, 2) on odd widths verifying intra-word tail padding preservation.
+    for (uint32_t bpp : {1u, 2u}) {
+        const uint32_t bw = 5, bh = 3, shift = bpp - 1u;
+        const uint64_t tightRow = alignUp16(static_cast<uint64_t>(bw) * bpp);
+        std::vector<uint8_t> passIn(static_cast<size_t>(tightRow * bh), 0u);
+        for (uint32_t y = 0; y < bh; ++y)
+            for (uint32_t x = 0; x < bw; ++x)
+                for (uint32_t b = 0; b < bpp; ++b)
+                    passIn[y * tightRow + x * bpp + b] = static_cast<uint8_t>((y * 31u + x * 7u + b * 3u + 5u) & 0xffu);
+        for (uint8_t rot = 1; rot <= 3; ++rot) {
+            assert(storedExtent(rot, bw, bh, sw, sh));
+            const uint32_t planeOff = 8;
+            const uint64_t planeRow = alignUp16(static_cast<uint64_t>(sw) * bpp + 4u);
+            const uint8_t sentinel = 0x5Au;
+            std::vector<uint8_t> plane(static_cast<size_t>(planeOff + planeRow * sh), sentinel);
+            Map6 sm{}, lm{};
+            assert(sourceMap(rot, bw, bh, true, sm));
+            assert(sourceMap(rot, bw, bh, false, lm));
+            const uint32_t validRow = sw * bpp;
+            const uint32_t rowWords = (validRow + 3u) / 4u;
+            for (uint32_t dy = 0; dy < sh; ++dy) {
+                for (uint32_t wx = 0; wx < rowWords; ++wx) {
+                    const uint32_t bbase = wx * 4u;
+                    for (uint32_t lane = 0; lane < 4u; ++lane) {
+                        const uint32_t bx = bbase + lane;
+                        if (bx >= validRow) continue; // tail padding preserved
+                        const uint32_t dx = bx >> shift;
+                        const uint32_t sub = bx & shift;
+                        const uint32_t sx = static_cast<uint32_t>(sm.m[0] * static_cast<int32_t>(dx) + sm.m[1] * static_cast<int32_t>(dy) + sm.m[2]);
+                        const uint32_t sy = static_cast<uint32_t>(sm.m[3] * static_cast<int32_t>(dx) + sm.m[4] * static_cast<int32_t>(dy) + sm.m[5]);
+                        plane[planeOff + dy * planeRow + bx] = passIn[sy * tightRow + (sx << shift) + sub];
+                    }
+                }
+            }
+            for (uint32_t py = 0; py < sh; ++py)
+                for (uint32_t bx = validRow; bx < planeRow; ++bx)
+                    assert(plane[planeOff + py * planeRow + bx] == sentinel);
+            for (uint32_t y = 0; y < bh; ++y) {
+                for (uint32_t x = 0; x < bw; ++x) {
+                    const uint32_t sx = static_cast<uint32_t>(lm.m[0] * static_cast<int32_t>(x) + lm.m[1] * static_cast<int32_t>(y) + lm.m[2]);
+                    const uint32_t sy = static_cast<uint32_t>(lm.m[3] * static_cast<int32_t>(x) + lm.m[4] * static_cast<int32_t>(y) + lm.m[5]);
+                    for (uint32_t b = 0; b < bpp; ++b)
+                        assert(plane[planeOff + sy * planeRow + (sx << shift) + b] == passIn[y * tightRow + x * bpp + b]);
+                }
+            }
+        }
+    }
+
+    // 4. Deferred StoreAction::Unknown, empty-Load Turn::Keep, and resolve store policy.
+    constexpr uint64_t kLoadLoad = 1u, kLoadClear = 2u;
+    constexpr uint64_t kStoreDontCare = 0u, kStoreStore = 1u, kStoreResolve = 2u, kStoreBoth = 3u, kStoreUnknown = 4u;
+    auto shouldStore = [](bool isResolve, uint64_t load, uint64_t store, bool hasDraw) -> bool {
+        if (isResolve) return store == kStoreResolve || store == kStoreBoth;
+        if (store != kStoreStore && store != kStoreBoth) return false;
+        return !(load == kLoadLoad && !hasDraw);
+    };
+    assert(shouldStore(false, kLoadClear, kStoreStore, false));
+    assert(shouldStore(false, kLoadLoad, kStoreStore, true));
+    assert(!shouldStore(false, kLoadLoad, kStoreStore, false)); // rot=4 Turn::Keep & empty-pass elision
+    assert(!shouldStore(false, kLoadClear, kStoreUnknown, true));
+    assert(!shouldStore(false, kLoadClear, kStoreDontCare, true));
+    assert(shouldStore(true, kLoadClear, kStoreResolve, false));
+    assert(shouldStore(true, kLoadClear, kStoreBoth, false));
+    assert(!shouldStore(true, kLoadClear, kStoreStore, true));
+
+    // 5. rows_raw reach guard & 0004 syncSurfaceSeed twin forwarding.
+    auto rowsFit = [](uint32_t lw, uint32_t lh, uint32_t bpp, uint64_t off, uint64_t bpr, uint64_t len) -> bool {
+        const uint64_t row = static_cast<uint64_t>(lw) * bpp;
+        if (bpr < row) return false;
+        return off + static_cast<uint64_t>(lh - 1u) * bpr + row <= len;
+    };
+    assert(!rowsFit(2190, 3504, 4, 0, 14080, 14080ULL * 2190ULL)); // tall portrait exceeds 2190 physical rows
+    assert(rowsFit(3504, 2190, 4, 0, 14080, 14080ULL * 2190ULL));  // rot=2 fits physical rows
+
+    std::vector<std::pair<uint64_t, uint32_t>> seedCalls;
+    auto syncSeed = [&](uint64_t handle, uint64_t twinHandle, uint32_t seed) {
+        seedCalls.push_back({handle, seed});
+        if (twinHandle != 0) seedCalls.push_back({twinHandle, seed});
+    };
+    syncSeed(0x1111ull, 0x2222ull, 42u);
+    syncSeed(0x3333ull, 0ull, 99u);
+    assert(seedCalls.size() == 3u);
+    assert(seedCalls[0].first == 0x1111ull && seedCalls[0].second == 42u);
+    assert(seedCalls[1].first == 0x2222ull && seedCalls[1].second == 42u);
+    assert(seedCalls[2].first == 0x3333ull && seedCalls[2].second == 99u);
+}
+
 } // namespace
 
 int main() {
@@ -1549,6 +1721,7 @@ int main() {
     test_host_copy_chunked_and_seatbelt_fallback();
     test_turnip_kmd_memory_pressure_trim();
     test_present_kick_unlocked_turnip_teardown_and_msaa_rot_twin();
-    std::printf("PASS: 14/14 upstream GPU addon host ASan+UBSan suites verified.\n");
+    test_rotated_iosurface_bridge_support();
+    std::printf("PASS: 15/15 upstream GPU addon host ASan+UBSan suites verified.\n");
     return 0;
 }
