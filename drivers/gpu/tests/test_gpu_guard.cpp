@@ -72,17 +72,44 @@ int main() {
     assert(tb376fcA825ClampWaitTimeoutMs(UINT64_C(0x100000000) * UINT64_C(1000000)) == 5000u);
     assert(tb376fcA825ClampWaitTimeoutMs(UINT64_MAX) == 5000u);
 
-    // 6. Wrap-safe fence-needs-wait predicate & handle-verified busyClean decrement guard
+    // 6. Wrap-safe fence predicates & handle-verified busyClean decrement guard
     assert(!tb376fcA825FenceNeedsWait(10u, 0u));
     assert(!tb376fcA825FenceNeedsWait(10u, 10u));
     assert(!tb376fcA825FenceNeedsWait(11u, 10u));
     assert(tb376fcA825FenceNeedsWait(9u, 10u));
     assert(tb376fcA825FenceNeedsWait(0xFFFFFFFFu, 1u));
     assert(!tb376fcA825FenceNeedsWait(1u, 0xFFFFFFFFu));
+    assert(tb376fcA825FenceReached(10u, 0u));
+    assert(tb376fcA825FenceReached(10u, 10u));
+    assert(!tb376fcA825FenceReached(0xFFFFFFFFu, 1u));
+    assert(tb376fcA825FenceReached(1u, 0xFFFFFFFFu));
+    assert(!tb376fcA825FenceIsNewer(10u, 10u));
+    assert(tb376fcA825FenceIsNewer(11u, 10u));
+    assert(!tb376fcA825FenceIsNewer(9u, 10u));
+    assert(tb376fcA825FenceIsNewer(1u, 0xFFFFFFFFu));
+    assert(!tb376fcA825FenceIsNewer(0xFFFFFFFFu, 1u));
+    assert(tb376fcA825FenceUnretired(10u, 10u) == 0u);
+    assert(tb376fcA825FenceUnretired(11u, 10u) == 0u);
+    assert(tb376fcA825FenceUnretired(0xFFFFFFFEu, 2u) == 4u);
+    assert(tb376fcA825FenceUnretired(2u, 0xFFFFFFFEu) == 0u);
     assert(tb376fcA825CanDecrementBusyClean(true, 0x100000001ull, 0x100000001ull, 1u));
     assert(!tb376fcA825CanDecrementBusyClean(false, 0x100000001ull, 0x100000001ull, 1u));
     assert(!tb376fcA825CanDecrementBusyClean(true, 0x200000001ull, 0x100000001ull, 1u));
     assert(!tb376fcA825CanDecrementBusyClean(true, 0x100000001ull, 0x100000001ull, 0u));
+
+    // 6b. Dekker cache-export entry clears cacheReady BEFORE observing pullBusy
+    {
+        volatile uint32_t ready = 4096u;
+        volatile uint32_t busy = 0u;
+        assert(tb376fcA825CacheExportBegin(&ready, &busy));
+        assert(ready == 0u);
+        ready = 4096u;
+        busy = 1u;
+        assert(!tb376fcA825CacheExportBegin(&ready, &busy));
+        assert(ready == 0u);
+        assert(!tb376fcA825CacheExportBegin(nullptr, &busy));
+        assert(!tb376fcA825CacheExportBegin(&ready, nullptr));
+    }
 
     // 7. Scanout present request validator: reject 32-bit width*4 wrap, oversized dims, and unbounded reqBytes
     uint64_t srcBytes = 0ull;

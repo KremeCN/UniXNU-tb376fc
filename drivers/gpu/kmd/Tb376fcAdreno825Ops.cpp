@@ -72,7 +72,7 @@ static inline uint32_t readFenceFastUnlocked(void) {
     a825DcacheCleanInv(gA825.gfxBuf.virt + 0x40100u, 0x40u);
     const uint32_t f = gA825.scratch[0x40];
     uint32_t cur = __atomic_load_n(&gA825.observedFence, __ATOMIC_RELAXED);
-    if (f > cur) {
+    if (tb376fcA825FenceIsNewer(f, cur)) {
         __atomic_store_n(&gA825.observedFence, f, __ATOMIC_RELAXED);
         return f;
     }
@@ -284,7 +284,7 @@ static void a825MaintainClientImports(uint32_t cid, bool acquire) {
         if (!b.inUse || !b.cacheableDram || !b.desc || b.ownerClientId != cid) continue;
         if (b.bytes > (4u * 1024u * 1024u)) continue;  // skip large display surfaces
         if (gA825.ioCoherent && (b.perms & 2u) == 0u) continue;
-        if (acquire && (b.pendFence == 0u || obs < b.pendFence)) continue;
+        if (acquire && (b.pendFence == 0u || tb376fcA825FenceNeedsWait(obs, b.pendFence))) continue;
         if (!acquire && !b.mapped) continue;
         if (n >= 32u) { ++skipped; continue; }
         if (acquire) b.pendFence = 0u;
@@ -1146,13 +1146,13 @@ int a825BoMapForClient(uint64_t handle, uint32_t ownerClientId, uint64_t iova, u
 static bool a825SilentWaitFence(uint32_t targetFence, uint32_t timeoutMs) {
     if (!gA825.started || !gA825.gfxBuf.virt || !gA825.scratch) return false;
     for (uint32_t sp = 0u; sp < 100u; ++sp) {
-        if (readFenceFastUnlocked() >= targetFence) return true;
+        if (tb376fcA825FenceReached(readFenceFastUnlocked(), targetFence)) return true;
         IODelay(10);
     }
     for (uint32_t ms = 0u; ms < timeoutMs; ++ms) {
         IOSleep(1);
         if (!gA825.started) return false;
-        if (readFenceFastUnlocked() >= targetFence) return true;
+        if (tb376fcA825FenceReached(readFenceFastUnlocked(), targetFence)) return true;
     }
     return false;
 }
@@ -1175,7 +1175,7 @@ extern "C" void tb376fc_a825_mark_dpu_scanout_pa(uint64_t pa0) {
     }
     // Wait briefly for in-flight GPU work before downgrading PTEs for this scanout surface
     const uint32_t lastF = (gA825.nextFence > 1u) ? (gA825.nextFence - 1u) : 0u;
-    if (lastF != 0u && readObservedFenceLocked() < lastF) {
+    if (tb376fcA825FenceNeedsWait(readObservedFenceLocked(), lastF)) {
         IOLockUnlock(gA825.lock);
         (void)a825SilentWaitFence(lastF, 25u);
         IOLockLock(gA825.lock);
@@ -1282,8 +1282,9 @@ void a825ReapGraveyard(bool forceAll) {
     }
 }
 
-int a825BoDetachForClient(uint64_t handle, uint32_t ownerClientId, IOMemoryDescriptor **outDesc) {
+int a825BoDetachForClientEx(uint64_t handle, uint32_t ownerClientId, IOMemoryDescriptor **outDesc, A825BoDeferred *outDef) {
     if (outDesc) *outDesc = nullptr;
+    if (outDef) tb376fcA825ZeroBytes(outDef, sizeof(*outDef));
     if (!gA825.lock) return -1;
     if (gA825.grave && gA825.graveCount > 0u) a825ReapGraveyard(false);
     IOLockLock(gA825.lock);
@@ -1326,6 +1327,8 @@ int a825BoDetachForClient(uint64_t handle, uint32_t ownerClientId, IOMemoryDescr
                         gA825.bos[ix].busyClean == 0u && !gA825.bos[ix].cacheableDram) {
                         A825BoSlot &s = gA825.bos[ix];
                         IOMemoryDescriptor *d = s.desc;
+                        const uint64_t sIova = s.iova;
+                        const uint64_t sBytes = s.bytes;
                         if (s.ownerClientId <= kV8MaxClients) {
                             if (s.isPool) {
                                 if (gA825.clientPoolCount[s.ownerClientId] > 0u) gA825.clientPoolCount[s.ownerClientId]--;
@@ -1337,13 +1340,23 @@ int a825BoDetachForClient(uint64_t handle, uint32_t ownerClientId, IOMemoryDescr
                                 else gA825.clientImpBytes[s.ownerClientId] = 0ull;
                             }
                         }
-                        gA825.grave[gA825.graveCount++] = { d, s.iova, s.bytes, lastF };
-                        gA825.graveBytes += s.bytes;
-                        __atomic_fetch_add(&gA825.wGraveDef, 1u, __ATOMIC_RELAXED);
-                        if (outDesc && d) { d->retain(); *outDesc = d; }
                         a825MappedListRemoveLocked(static_cast<uint32_t>(ix));
                         a825ImpListRemoveLocked(static_cast<uint32_t>(ix));
                         tb376fcA825ZeroBytes(&s, sizeof(s));
+                        if (outDef && outDesc) {
+                            // Defer graveyard publication until caller finishes teardownDescriptorMappings(d)
+                            // so a825ReapGraveyard cannot complete() d while a client CPU mapping is still open.
+                            outDef->kind  = kA825BoDeferGraveyard;
+                            outDef->fence = lastF;
+                            outDef->iova  = sIova;
+                            outDef->bytes = sBytes;
+                            *outDesc = d;
+                        } else {
+                            gA825.grave[gA825.graveCount++] = { d, sIova, sBytes, lastF };
+                            gA825.graveBytes += sBytes;
+                            __atomic_fetch_add(&gA825.wGraveDef, 1u, __ATOMIC_RELAXED);
+                            if (outDesc && d) { d->retain(); *outDesc = d; }
+                        }
                         IOLockUnlock(gA825.lock);
                         return 1;
                     }
@@ -1379,6 +1392,7 @@ int a825BoDetachForClient(uint64_t handle, uint32_t ownerClientId, IOMemoryDescr
     const bool needAcq = gA825.bos[ix].cacheableDram && gA825.bos[ix].pendFence != 0u;
     const uint64_t acqBytes = gA825.bos[ix].bytes;
     bool parkedOvf = false;
+    bool deferOvf = false;
     {
         const A825BoSlot &s = gA825.bos[ix];
         if (s.ownerClientId <= kV8MaxClients) {
@@ -1392,27 +1406,37 @@ int a825BoDetachForClient(uint64_t handle, uint32_t ownerClientId, IOMemoryDescr
                 else gA825.clientImpBytes[s.ownerClientId] = 0ull;
             }
         }
-        // Track Bug 3: park [16 MiB, 128 MiB] pageable-wc BOs (<= 8 slots, <= 512 MiB total)
-        // as clean=false and wake bg scrubber!
+        // Park [16 MiB, 128 MiB] pageable-wc BOs (<= 8 slots, <= 512 MiB total) as clean=false
+        // and wake bg scrubber. When outDef is provided, defer publication to a825BoCommitDeferred()
+        // so caller tears down client CPU mappings BEFORE another thread can recycle or scrub d!
         if (d && s.isPageable && !s.isImport && !needAcq &&
             s.ownerClientId != 0u && s.ownerClientId <= kV8MaxClients &&
             tb376fcA825CanParkOverflow(s.bytes, gA825.ovfCount, gA825.ovfBytes)) {
             const uint32_t cPid = gA825.clientOwnerPid[s.ownerClientId];
             if (cPid != 0u) {
-                for (uint32_t oi = 0u; oi < kA825MaxOverflow; ++oi) {
-                    if (!gA825.ovf[oi].desc) {
-                        const uint64_t parkNs = a825NowNs();
-                        const uint16_t sp16 = (s.spanCount > 0xFFFFu) ? 0xFFFFu : static_cast<uint16_t>(s.spanCount);
-                        gA825.ovf[oi] = {
-                            d, parkNs, static_cast<uint32_t>(s.bytes), cPid,
-                            sp16, static_cast<uint16_t>(s.ownerClientId),
-                            false, false, false
-                        };
-                        gA825.ovfCount++;
-                        gA825.ovfBytes += s.bytes;
-                        parkedOvf = true;
-                        if (outDesc) { d->retain(); *outDesc = d; }
-                        break;
+                const uint16_t sp16 = (s.spanCount > 0xFFFFu) ? 0xFFFFu : static_cast<uint16_t>(s.spanCount);
+                if (outDef && outDesc) {
+                    outDef->kind          = kA825BoDeferOverflow;
+                    outDef->spanCount     = sp16;
+                    outDef->ownerClientId = static_cast<uint16_t>(s.ownerClientId);
+                    outDef->ownerPid      = cPid;
+                    outDef->bytes         = s.bytes;
+                    deferOvf = true;
+                } else {
+                    for (uint32_t oi = 0u; oi < kA825MaxOverflow; ++oi) {
+                        if (!gA825.ovf[oi].desc) {
+                            const uint64_t parkNs = a825NowNs();
+                            gA825.ovf[oi] = {
+                                d, parkNs, static_cast<uint32_t>(s.bytes), cPid,
+                                sp16, static_cast<uint16_t>(s.ownerClientId),
+                                false, false, false
+                            };
+                            gA825.ovfCount++;
+                            gA825.ovfBytes += s.bytes;
+                            parkedOvf = true;
+                            if (outDesc) { d->retain(); *outDesc = d; }
+                            break;
+                        }
                     }
                 }
             }
@@ -1422,6 +1446,10 @@ int a825BoDetachForClient(uint64_t handle, uint32_t ownerClientId, IOMemoryDescr
     a825ImpListRemoveLocked(static_cast<uint32_t>(ix));
     tb376fcA825ZeroBytes(&gA825.bos[ix], sizeof(gA825.bos[ix]));
     IOLockUnlock(gA825.lock);
+    if (deferOvf) {
+        *outDesc = d;
+        return 1;
+    }
     if (parkedOvf) {
         a825WakeScrubber();
         return 1;
@@ -1435,6 +1463,72 @@ int a825BoDetachForClient(uint64_t handle, uint32_t ownerClientId, IOMemoryDescr
     if (outDesc) *outDesc = d;
     else if (d) { (void)d->complete(); d->release(); }
     return 0;
+}
+
+void a825BoCommitDeferred(IOMemoryDescriptor *d, const A825BoDeferred *def) {
+    if (!d) return;
+    if (!def || def->kind == kA825BoDeferNone || !gA825.lock) {
+        (void)d->complete();
+        d->release();
+        return;
+    }
+    if (def->kind == kA825BoDeferGraveyard) {
+        IOLockLock(gA825.lock);
+        if (gA825.started && gA825.grave && gA825.graveCount < kA825MaxGrave &&
+            tb376fcA825FenceNeedsWait(readObservedFenceLocked(), def->fence)) {
+            gA825.grave[gA825.graveCount++] = { d, def->iova, def->bytes, def->fence };
+            gA825.graveBytes += def->bytes;
+            __atomic_fetch_add(&gA825.wGraveDef, 1u, __ATOMIC_RELAXED);
+            IOLockUnlock(gA825.lock);
+            return;
+        }
+        if (gA825.started && tb376fcA825FenceNeedsWait(readObservedFenceLocked(), def->fence)) {
+            IOLockUnlock(gA825.lock);
+            (void)a825SilentWaitFence(def->fence, 50u);
+            IOLockLock(gA825.lock);
+        }
+        if (gA825.started && gA825.ptBuf.virt) {
+            a825PtUnmapRange4k(gA825.gfxL0, def->iova, static_cast<size_t>(def->bytes));
+            a825SmmuTlbSyncCb0();
+        }
+        IOLockUnlock(gA825.lock);
+        (void)d->complete();
+        d->release();
+        return;
+    }
+    if (def->kind == kA825BoDeferOverflow) {
+        bool parked = false;
+        IOLockLock(gA825.lock);
+        if (gA825.started && def->ownerClientId != 0u && def->ownerClientId <= kV8MaxClients &&
+            gA825.clientOwnerPid[def->ownerClientId] == def->ownerPid &&
+            tb376fcA825CanParkOverflow(def->bytes, gA825.ovfCount, gA825.ovfBytes)) {
+            for (uint32_t oi = 0u; oi < kA825MaxOverflow; ++oi) {
+                if (!gA825.ovf[oi].desc) {
+                    const uint64_t parkNs = a825NowNs();
+                    gA825.ovf[oi] = {
+                        d, parkNs, static_cast<uint32_t>(def->bytes), def->ownerPid,
+                        def->spanCount, def->ownerClientId,
+                        false, false, false
+                    };
+                    gA825.ovfCount++;
+                    gA825.ovfBytes += def->bytes;
+                    parked = true;
+                    break;
+                }
+            }
+        }
+        IOLockUnlock(gA825.lock);
+        if (parked) {
+            a825WakeScrubber();
+            return;
+        }
+    }
+    (void)d->complete();
+    d->release();
+}
+
+int a825BoDetachForClient(uint64_t handle, uint32_t ownerClientId, IOMemoryDescriptor **outDesc) {
+    return a825BoDetachForClientEx(handle, ownerClientId, outDesc, nullptr);
 }
 
 void a825OverflowDrainForClient(uint32_t ownerClientId) {
@@ -2023,7 +2117,7 @@ int tb376fc_a825_wait_fence(uint32_t targetFence, uint32_t timeoutMs, uint32_t *
     for (uint32_t sp = 0u; sp < fastSpins; ++sp) {
         if (!__atomic_load_n(&gA825.started, __ATOMIC_ACQUIRE)) return -2;
         obs = readFenceFastUnlocked();
-        if (obs >= targetFence) { if (outObserved) *outObserved = obs; return 0; }
+        if (tb376fcA825FenceReached(obs, targetFence)) { if (outObserved) *outObserved = obs; return 0; }
         if (timeoutMs == 0u) break;
         IODelay(5);
     }
@@ -2038,7 +2132,7 @@ int tb376fc_a825_wait_fence(uint32_t targetFence, uint32_t timeoutMs, uint32_t *
                     return -2;
                 }
                 obs = readFenceFastUnlocked();
-                if (obs >= targetFence) {
+                if (tb376fcA825FenceReached(obs, targetFence)) {
                     IOLockUnlock(gA825.waitLock);
                     if (outObserved) *outObserved = obs;
                     return 0;
@@ -2057,7 +2151,7 @@ int tb376fc_a825_wait_fence(uint32_t targetFence, uint32_t timeoutMs, uint32_t *
             }
             if (!__atomic_load_n(&gA825.started, __ATOMIC_ACQUIRE)) return -2;
             obs = readFenceFastUnlocked();
-            if (obs >= targetFence) { if (outObserved) *outObserved = obs; return 0; }
+            if (tb376fcA825FenceReached(obs, targetFence)) { if (outObserved) *outObserved = obs; return 0; }
             if (mach_absolute_time() >= endDl) break;
         }
     }
@@ -2067,7 +2161,7 @@ int tb376fc_a825_wait_fence(uint32_t targetFence, uint32_t timeoutMs, uint32_t *
     }
     IOLockLock(gA825.lock);
     const uint32_t cb0 = (gA825.smmuBase && !gA825.ifpc.cxCollapsed) ? a825Rd32(gA825.smmuBase, gA825.cb0Off + 0x58u) : 0x400u;
-    const bool isRealFault = (timeoutMs >= 1000u) || ((cb0 & ~0x400u) != 0u);
+    const bool isRealFault = (timeoutMs >= 1000u) || ((cb0 & ~0x600u) != 0u);
     if (!isRealFault) {
         IOLockUnlock(gA825.lock);
         if (outObserved) *outObserved = obs;
@@ -2115,7 +2209,7 @@ int tb376fc_a825_wait_fence(uint32_t targetFence, uint32_t timeoutMs, uint32_t *
     }
     bool didRecover = false;
     const uint32_t obsNow = readFenceFastUnlocked();
-    if (obsNow < targetFence &&
+    if (tb376fcA825FenceNeedsWait(obsNow, targetFence) &&
         tb376fcA825ShouldRecoverFault(timeoutMs, rptr, wptrSnap, cpIntG, brInt, bvInt, cb0) &&
         !gA825.recovering && gA825.recoverCount < 8u) {
         didRecover = (a825RecoverGxLocked() == 0);

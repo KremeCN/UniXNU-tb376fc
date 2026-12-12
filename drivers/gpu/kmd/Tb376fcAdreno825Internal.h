@@ -544,6 +544,49 @@ static inline bool tb376fcA825FenceNeedsWait(uint32_t observedFence, uint32_t ta
     return (targetFence != 0u) && (static_cast<int32_t>(observedFence - targetFence) < 0);
 }
 
+static inline bool tb376fcA825FenceReached(uint32_t observedFence, uint32_t targetFence) {
+    return !tb376fcA825FenceNeedsWait(observedFence, targetFence);
+}
+
+static inline bool tb376fcA825FenceIsNewer(uint32_t candidateFence, uint32_t currentFence) {
+    return (candidateFence != currentFence) &&
+           (static_cast<int32_t>(candidateFence - currentFence) > 0);
+}
+
+static inline uint32_t tb376fcA825FenceUnretired(uint32_t observedFence, uint32_t lastFence) {
+    return tb376fcA825FenceNeedsWait(observedFence, lastFence)
+        ? (lastFence - observedFence)
+        : 0u;
+}
+
+// Dekker writer-side entry for 0x7100 cache export vs USB-DBG CMD_CACHE_PULL:
+// MUST clear cacheReady with SEQ_CST BEFORE checking pullBusy with SEQ_CST so
+// neither side can enter concurrently (prevents IOFree UAF while USB streams).
+static inline bool tb376fcA825CacheExportBegin(volatile uint32_t *cacheReady,
+                                               volatile uint32_t *pullBusy) {
+    if (!cacheReady || !pullBusy) return false;
+    __atomic_store_n(cacheReady, 0u, __ATOMIC_SEQ_CST);
+    return __atomic_load_n(pullBusy, __ATOMIC_SEQ_CST) == 0u;
+}
+
+enum A825BoDeferKind : uint8_t {
+    kA825BoDeferNone      = 0u,
+    kA825BoDeferGraveyard = 1u,
+    kA825BoDeferOverflow  = 2u,
+};
+
+struct A825BoDeferred {
+    uint8_t  kind;
+    uint8_t  pad0;
+    uint16_t spanCount;
+    uint16_t ownerClientId;
+    uint16_t pad1;
+    uint32_t ownerPid;
+    uint32_t fence;
+    uint64_t iova;
+    uint64_t bytes;
+};
+
 static inline bool tb376fcA825CanDecrementBusyClean(
     bool slotInUse,
     uint64_t slotHandle,
@@ -968,6 +1011,8 @@ int a825BoImportForClient(void *task, uint64_t address, uint64_t bytes, uint32_t
 int a825BoMapForClientEx(uint64_t handle, uint32_t ownerClientId, uint64_t iova, uint32_t permissions, uint32_t writeback, uint32_t shareability, uint32_t mapFlags);
 int a825BoMapForClient(uint64_t handle, uint32_t ownerClientId, uint64_t iova, uint32_t permissions, uint32_t writeback);
 bool a825QueryPoolPressure(void);
+int a825BoDetachForClientEx(uint64_t handle, uint32_t ownerClientId, IOMemoryDescriptor **outDesc, A825BoDeferred *outDef);
+void a825BoCommitDeferred(IOMemoryDescriptor *d, const A825BoDeferred *def);
 int a825BoDetachForClient(uint64_t handle, uint32_t ownerClientId, IOMemoryDescriptor **outDesc);
 bool a825BoDetachNextForClient(uint32_t ownerClientId, IOMemoryDescriptor **outDesc);
 void a825OverflowDrainForClient(uint32_t ownerClientId);
@@ -1124,7 +1169,7 @@ static inline Tb376fcA825IfpcIdleRc a825TryEnterGpuIdleLocked(bool isAsleep, uin
     }
     const uint32_t obsF = a825RefreshObservedFence();
     const uint32_t lastF = (gA825.nextFence > 1u) ? (gA825.nextFence - 1u) : 0u;
-    const uint32_t unretired = (lastF > obsF) ? (lastF - obsF) : 0u;
+    const uint32_t unretired = tb376fcA825FenceUnretired(obsF, lastF);
     const uint32_t inFlight = __atomic_load_n(&gA825.ifpc.inFlightSubmitOps, __ATOMIC_ACQUIRE);
     const uint32_t activeSubmits = unretired + inFlight;
     const uint32_t wptr = gA825.rbWptr & kA825RbMask;

@@ -300,7 +300,7 @@ static void a825InitHwPerfCounters(void) {
     gA825.prevTpBusy = snap.tp;
     gA825.prevSpBusy = snap.spBusy; gA825.prevSpAlu = snap.spAlu; gA825.prevSpStallTp = snap.spStallTp;
     gA825.prevRbBusy = snap.rb;
-    gA825.hwCtrReady = true;
+    __atomic_store_n(&gA825.hwCtrReady, true, __ATOMIC_RELEASE);
     const uint32_t rbbmSelRd = a825GpuRd(g, 0x00441u);
     const uint32_t spSelRd = a825GpuRd(g, 0x0ae80u);
     const uint32_t tpSelRd = a825GpuRd(g, 0x0b620u);
@@ -683,10 +683,10 @@ static void addonWatchEntry(void *, int) {
                       gA825.ifpc.cxEnterCount, gA825.ifpc.cxWakeCount, gA825.ifpc.slumberFallbackCount,
                       static_cast<unsigned long long>(gA825.ifpc.totalSleepMs));
             }
-            if (gA825.hwCtrReady && __atomic_load_n(&gA825.oobHeld, __ATOMIC_ACQUIRE)) {
+            if (__atomic_load_n(&gA825.hwCtrReady, __ATOMIC_ACQUIRE) && __atomic_load_n(&gA825.oobHeld, __ATOMIC_ACQUIRE)) {
                 A825HwCtrSnap snap;
                 IOLockLock(gA825.lock);
-                const bool oobNow = gA825.oobHeld;
+                const bool oobNow = gA825.oobHeld && gA825.hwCtrReady;
                 uint32_t ibSum = 0u;
                 uint64_t dwSum = 0ull;
                 if (oobNow) {
@@ -1131,7 +1131,12 @@ IOReturn AGXDeviceUserClient::dispatchAbi(uint32_t method, const void *inBuf, si
             return kIOReturnBusy;
         }
         if (off == 0u) {
-            __atomic_store_n(&tb376fc_cache_ready, 0u, __ATOMIC_RELEASE);
+            // Dekker ordering: clear cache_ready (SEQ_CST) BEFORE re-checking pull_busy (SEQ_CST)
+            // so USB-DBG CMD_CACHE_PULL cannot acquire gCacheExpBuf right before IOFree.
+            if (!tb376fcA825CacheExportBegin(&tb376fc_cache_ready, &tb376fc_cache_pull_busy)) {
+                if (gCacheExpLock) IOLockUnlock(gCacheExpLock);
+                return kIOReturnBusy;
+            }
             if (gCacheExpBuf && gCacheExpCap < tot) {
                 if (__atomic_load_n(&tb376fc_cache_buf, __ATOMIC_ACQUIRE) == gCacheExpBuf) {
                     __atomic_store_n(&tb376fc_cache_buf, static_cast<uint8_t *>(nullptr), __ATOMIC_RELEASE);
@@ -1289,17 +1294,15 @@ IOReturn AGXDeviceUserClient::dispatchAbi(uint32_t method, const void *inBuf, si
         case NativeAdrenoMethodBoFree: {
             if (!inBuf || inSz != sizeof(NativeAdrenoAbiBoFree)) return kIOReturnBadArgument;
             IOMemoryDescriptor *boDesc = nullptr;
-            const int dRc = a825BoDetachForClient(static_cast<const NativeAdrenoAbiBoFree *>(inBuf)->handle, clientId_, &boDesc);
+            A825BoDeferred boDef A825_UNINIT;
+            tb376fcA825ZeroBytes(&boDef, sizeof(boDef));
+            const int dRc = a825BoDetachForClientEx(
+                static_cast<const NativeAdrenoAbiBoFree *>(inBuf)->handle, clientId_, &boDesc, &boDef);
             if (dRc == -9) return kIOReturnBusy;
             if (dRc < 0) return kIOReturnNotFound;
             if (boDesc) {
                 teardownDescriptorMappings(boDesc);
-                if (dRc == 0) {
-                    (void)boDesc->complete();
-                    boDesc->release();
-                } else {
-                    boDesc->release();
-                }
+                a825BoCommitDeferred(boDesc, &boDef);
             }
             return kIOReturnSuccess;
         }
@@ -1543,7 +1546,12 @@ IOReturn AGXAccelerator::newUserClient(task_t t, void *sec, UInt32 type, OSDicti
     *handler = nullptr;
     auto *uc = OSTypeAlloc(AGXDeviceUserClient);
     if (!uc) return kIOReturnNoMemory;
-    if (!uc->initWithTask(t, sec, type, props) || !uc->attach(this) || !uc->start(this)) {
+    if (!uc->initWithTask(t, sec, type, props) || !uc->attach(this)) {
+        uc->release();
+        return kIOReturnError;
+    }
+    if (!uc->start(this)) {
+        uc->detach(this);
         uc->release();
         return kIOReturnError;
     }

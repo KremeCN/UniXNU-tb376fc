@@ -1576,6 +1576,7 @@ static int a825GmuWarmRebootLocked(void) {
         gA825.ifpc.oobHeld = 0u;
         return -10;
     }
+    __atomic_store_n(&gA825.hwCtrReady, false, __ATOMIC_RELEASE);
     wakeCp(94u, hwId, a825GpuRd(g, 0x00806u));
     return 0;
 }
@@ -2083,6 +2084,7 @@ int a825RecoverGxLocked(void) {
 
     // 5. Re-initialize GX pipeline + CP_ME_INIT + non-secure exit + RBBM IRQ
     const bool ok = a825InitGxPipelineLocked(true);
+    __atomic_store_n(&gA825.hwCtrReady, false, __ATOMIC_RELEASE);
     gA825.recoverCount++;
     if (ok) gA825.suspends++;
     gA825.recovering = false;
