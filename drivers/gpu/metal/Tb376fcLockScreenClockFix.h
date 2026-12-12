@@ -385,6 +385,12 @@ static inline int64_t tbLockResolvePdvcScopedOri(bool isPosterBoard, TbLockPrSal
     return 0;
 }
 
+static inline bool tbLockPbfEffectiveRackScrollEnabled(
+    bool isPosterBoard, int64_t layoutMode, bool requested) {
+    if (isPosterBoard && layoutMode == 0) return false;
+    return requested;
+}
+
 static inline bool tbLockShouldSkipSceneRole(bool isPosterBoard, bool isApplicationRole) {
     return isPosterBoard && isApplicationRole;
 }
@@ -739,6 +745,19 @@ static bool tbLockSwizzleOwnInstanceMethod(Class cls, SEL sel, IMP newImp, IMP *
     if (outOrig) __atomic_store_n(outOrig, orig, __ATOMIC_RELEASE);
     method_setImplementation(m, newImp);
     return true;
+}
+
+static bool tbLockInstallMethodOverride(Class cls, SEL sel, IMP newImp, IMP *outOrig) {
+    if (!cls || !sel || !newImp) return false;
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!m) return false;
+    IMP orig = method_getImplementation(m);
+    if (!orig || orig == newImp) return false;
+    if (outOrig) __atomic_store_n(outOrig, orig, __ATOMIC_RELEASE);
+    if (class_addMethod(cls, sel, newImp, method_getTypeEncoding(m))) {
+        return true;
+    }
+    return tbLockSwizzleOwnInstanceMethod(cls, sel, newImp, outOrig);
 }
 
 static id tbLockGetCoverSheetVC() {
@@ -1581,6 +1600,64 @@ static TbLockRect tbLockPbfSceneSalientRect(id self, SEL _cmd) {
     return tbLockPbfLogAndNormalizeSalient(r, TbLockSize{0.0, 0.0}, 0, 0, targetOri);
 }
 
+static void (*gTbLockOrigPbfRackSetScrollEnabled)(id, SEL, BOOL) = nullptr;
+static void tbLockPbfRackSetScrollEnabled(id self, SEL _cmd, BOOL enabled) {
+    BOOL eff = enabled;
+    @try {
+        if ([self respondsToSelector:sel_registerName("delegate")]) {
+            id del = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("delegate"));
+            if (del && [del respondsToSelector:sel_registerName("layoutMode")]) {
+                const int64_t mode = (int64_t)((unsigned long long (*)(id, SEL))objc_msgSend)(
+                    del, sel_registerName("layoutMode"));
+                eff = tbLockPbfEffectiveRackScrollEnabled(
+                          gTbLockIsPosterBoard.load(std::memory_order_relaxed),
+                          mode, enabled != NO)
+                          ? YES
+                          : NO;
+            }
+        }
+    } @catch (...) {
+    }
+    auto orig = __atomic_load_n(&gTbLockOrigPbfRackSetScrollEnabled, __ATOMIC_ACQUIRE);
+    if (orig) orig(self, _cmd, eff);
+}
+
+static void tbLockPbfSyncRackScrollForLayoutMode(id rackVc) {
+    if (!rackVc) return;
+    (void)tbLockQueryMainScreenSize();
+    (void)tbLockQueryConnectedSceneOrientation();
+    @try {
+        if (![rackVc respondsToSelector:sel_registerName("layoutMode")] ||
+            ![rackVc respondsToSelector:sel_registerName("collectionView")]) {
+            return;
+        }
+        const int64_t mode = (int64_t)((unsigned long long (*)(id, SEL))objc_msgSend)(
+            rackVc, sel_registerName("layoutMode"));
+        if (!tbLockPbfEffectiveRackScrollEnabled(
+                gTbLockIsPosterBoard.load(std::memory_order_relaxed), mode, true)) {
+            id cv = ((id (*)(id, SEL))objc_msgSend)(rackVc, sel_registerName("collectionView"));
+            if (cv && [cv respondsToSelector:sel_registerName("setScrollEnabled:")]) {
+                ((void (*)(id, SEL, BOOL))objc_msgSend)(cv, sel_registerName("setScrollEnabled:"), NO);
+            }
+        }
+    } @catch (...) {
+    }
+}
+
+static void (*gTbLockOrigPbfRackViewDidLoad)(id, SEL) = nullptr;
+static void tbLockPbfRackViewDidLoad(id self, SEL _cmd) {
+    auto orig = __atomic_load_n(&gTbLockOrigPbfRackViewDidLoad, __ATOMIC_ACQUIRE);
+    if (orig) orig(self, _cmd);
+    tbLockPbfSyncRackScrollForLayoutMode(self);
+}
+
+static void (*gTbLockOrigPbfRackViewWillAppear)(id, SEL, BOOL) = nullptr;
+static void tbLockPbfRackViewWillAppear(id self, SEL _cmd, BOOL animated) {
+    auto orig = __atomic_load_n(&gTbLockOrigPbfRackViewWillAppear, __ATOMIC_ACQUIRE);
+    if (orig) orig(self, _cmd, animated);
+    tbLockPbfSyncRackScrollForLayoutMode(self);
+}
+
 static void tbLockInstallPosterBoardFix(void) {
     static std::atomic<bool> installed{false};
     const char *pn = getprogname();
@@ -1637,6 +1714,21 @@ static void tbLockInstallPosterBoardFix(void) {
     if (Class sceneCls = objc_getClass("_PBFPosterSceneViewController")) {
         tbLockSwizzleOwnInstanceMethod(sceneCls, sel_registerName("salientContentRectangle"),
                                     (IMP)tbLockPbfSceneSalientRect, (IMP *)&gTbLockOrigPbfSceneSalient);
+    }
+    // Keep PosterRackCollectionView user scrolling disabled while in fullscreen layoutMode == 0
+    // so BackBoard HitTestTree 2x->1x touch transfer cannot slide the Add-New card across screen.
+    if (Class rackCvCls = objc_getClass("_TtC11PosterBoard24PosterRackCollectionView")) {
+        tbLockInstallMethodOverride(rackCvCls, sel_registerName("setScrollEnabled:"),
+                                    (IMP)tbLockPbfRackSetScrollEnabled,
+                                    (IMP *)&gTbLockOrigPbfRackSetScrollEnabled);
+    }
+    if (Class rackVcCls = objc_getClass("PBFPosterRackCollectionViewController")) {
+        tbLockInstallMethodOverride(rackVcCls, sel_registerName("viewDidLoad"),
+                                    (IMP)tbLockPbfRackViewDidLoad,
+                                    (IMP *)&gTbLockOrigPbfRackViewDidLoad);
+        tbLockInstallMethodOverride(rackVcCls, sel_registerName("viewWillAppear:"),
+                                    (IMP)tbLockPbfRackViewWillAppear,
+                                    (IMP *)&gTbLockOrigPbfRackViewWillAppear);
     }
 
     tbLockInstallTimeViewFontHooks();

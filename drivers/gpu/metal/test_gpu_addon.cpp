@@ -3036,7 +3036,7 @@ static void test_gpu_write_surface_seed_sync_and_pbf_thread_safety() {
     }
 
     // 4. Tb376fcLockScreenClockFix.h: PosterBoard PDVC scoping, detached clock geometry,
-    //    and off-main-thread UIKit cache.
+    //    fullscreen rack scroll guard, and off-main-thread UIKit cache.
     {
         // Attached PosterBoard PDVC outside scoped salient updates preserves Apple's window bounds.
         assert(!tbLockShouldOverridePdvcGeom(true, 0, true));
@@ -3078,6 +3078,20 @@ static void test_gpu_write_surface_seed_sync_and_pbf_thread_safety() {
         const TbLockPrSalientOriDecision invalidDec{0, 0};
         assert(tbLockResolvePdvcScopedOri(true, invalidDec) == 0);
         assert(tbLockResolvePdvcScopedOri(false, invalidDec) == 0);
+
+        // Fullscreen PosterRackCollectionView user scrolling is disabled only in PosterBoard layoutMode == 0.
+        assert(!tbLockPbfEffectiveRackScrollEnabled(true, 0, true));
+        assert(!tbLockPbfEffectiveRackScrollEnabled(true, 0, false));
+        for (int64_t mode = 1; mode <= 6; ++mode) {
+            assert(tbLockPbfEffectiveRackScrollEnabled(true, mode, true));
+            assert(!tbLockPbfEffectiveRackScrollEnabled(true, mode, false));
+        }
+        assert(tbLockPbfEffectiveRackScrollEnabled(true, -1, true));
+        assert(!tbLockPbfEffectiveRackScrollEnabled(true, -1, false));
+        // Non-PosterBoard callers pass requested scrollEnabled through untouched.
+        assert(tbLockPbfEffectiveRackScrollEnabled(false, 0, true));
+        assert(!tbLockPbfEffectiveRackScrollEnabled(false, 0, false));
+        assert(tbLockPbfEffectiveRackScrollEnabled(false, 1, true));
 
         // PosterBoard skips hidden portrait Application-role scenes in Pass 1 so the live
         // switcher scene always wins regardless of NSSet iteration order.
