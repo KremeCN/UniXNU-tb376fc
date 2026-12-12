@@ -1,0 +1,2587 @@
+--- a/bridge/NativeMetalHeap.rs
++++ b/bridge/NativeMetalHeap.rs
+@@ -99,7 +99,10 @@
+         Ok((id, start))
+     }
+ }
++static NEXT_HEAP_ID: AtomicU64 = AtomicU64::new(1);
++
+ struct Inner {
++    id: u64,
+     device: rt::Device,
+     block: rt::Block,
+     kind: HeapType,
+@@ -111,10 +114,14 @@
+ /// Does not keep the heap or device alive. Runtime resources retain this lease while GPU work refers to them.
+ pub struct Lease {
+     heap: Weak<Inner>,
++    heap_id: u64,
+     id: u64,
+     aliasable: AtomicBool,
+ }
+ impl Lease {
++    pub(crate) fn heap_id(&self) -> u64 {
++        self.heap_id
++    }
+     pub fn make_aliasable(&self) {
+         if !self.aliasable.swap(true, Ordering::AcqRel) {
+             self.release();
+@@ -143,6 +150,10 @@
+ #[derive(Clone)]
+ pub struct Heap(Arc<Inner>);
+ impl Heap {
++    pub(crate) fn heap_id(&self) -> u64 {
++        self.0.id
++    }
++
+     pub(crate) fn block_id_on(&self, device: &rt::Device) -> Result<rt::BlockId, String> {
+         if !std::ptr::eq(self.0.device.raw().device, device.raw().device) {
+             return Err("heap belongs to another runtime device".into());
+@@ -164,6 +175,7 @@
+             .take_block(class, descriptor.size)
+             .map_err(|e| format!("heap memory: {e:?}"))?;
+         Ok(Self(Arc::new(Inner {
++            id: NEXT_HEAP_ID.fetch_add(1, Ordering::Relaxed),
+             device: device.clone(),
+             block,
+             kind: descriptor.kind,
+@@ -227,6 +239,7 @@
+         Ok((
+             Arc::new(Lease {
+                 heap: Arc::downgrade(&self.0),
++                heap_id: self.0.id,
+                 id,
+                 aliasable: AtomicBool::new(false),
+             }),
+@@ -290,31 +303,49 @@
+         if descriptor.resource_options.storage_mode() != self.0.options.storage_mode() {
+             return Err("texture storage mode differs from its heap".into());
+         }
+-        let d = descriptor.runtime()?;
+-        let requirement = self
+-            .0
+-            .device
+-            .heap_texture_size_and_align(&d)
+-            .map_err(|e| format!("heap texture size: {e:?}"))?;
+-        let (lease, offset) = self.place(requirement, offset)?;
+-        let index = if crate::texture::texture_needs_index(d.pixel_format, d.usage) {
+-            Some(crate::ownership::reserve(&self.0.device, rt::IndexClass::Texture)?)
+-        } else {
+-            None
++        let try_place = |d: &rt::TextureDescriptor| -> Result<Texture, String> {
++            let requirement = self
++                .0
++                .device
++                .heap_texture_size_and_align(d)
++                .map_err(|e| format!("heap texture size: {e:?}"))?;
++            let (lease, placed_offset) = self.place(requirement, offset)?;
++            let index = if crate::texture::texture_needs_index(d.pixel_format, d.usage) {
++                Some(crate::ownership::reserve(
++                    &self.0.device,
++                    rt::IndexClass::Texture,
++                )?)
++            } else {
++                None
++            };
++            let raw = self
++                .0
++                .device
++                .new_heap_texture(
++                    d,
++                    index.as_ref().map(|r| r.index()),
++                    self.range(),
++                    placed_offset,
++                )
++                .map_err(|e| format!("heap texture: {e:?}"))?;
++            Ok(Texture::placed(
++                raw,
++                descriptor.clone(),
++                self.0.device.clone(),
++                lease,
++                index,
++                requirement.size,
++            ))
+         };
+-        let raw = self
+-            .0
+-            .device
+-            .new_heap_texture(&d, index.as_ref().map(|r| r.index()), self.range(), offset)
+-            .map_err(|e| format!("heap texture: {e:?}"))?;
+-        Ok(Texture::placed(
+-            raw,
+-            descriptor.clone(),
+-            self.0.device.clone(),
+-            lease,
+-            index,
+-            requirement.size,
+-        ))
++        let promoted = descriptor.runtime()?;
++        match try_place(&promoted) {
++            Ok(tex) => Ok(tex),
++            Err(err) if promoted.usage != descriptor.usage => {
++                let exact = descriptor.runtime_exact()?;
++                try_place(&exact).map_err(|_| err)
++            }
++            Err(err) => Err(err),
++        }
+     }
+     pub fn set_purgeable_state(&self, state: PurgeableState) -> Result<PurgeableState, String> {
+         let previous = self.0.state.load(Ordering::Relaxed);
+--- a/bridge/NativeMetalObjects.rs
++++ b/bridge/NativeMetalObjects.rs
+@@ -847,13 +847,21 @@
+
+ // ---- buffers ----
+
+-/// A buffer: the runtime's, behind what keeps its purgeable state (NativeMetalPurge.rs), and whether it has a CPU pointer.
+-pub struct NmbBuffer(Resource<Buffer>, bool);
++/// A buffer: the runtime's, behind what keeps its purgeable state (NativeMetalPurge.rs), whether it has a CPU pointer,
++/// and its immutable initial dependency key for `nmb_command_buffer_uses_buffer`.
++pub struct NmbBuffer(Resource<Buffer>, bool, crate::resources::ResourceDepKey);
+
+ impl NmbBuffer {
+     fn of(buffer: Resource<Buffer>) -> Result<NmbBuffer, String> {
+-        let cpu = buffer.live()?.contents().is_some();
+-        Ok(NmbBuffer(buffer, cpu))
++        let live = buffer.live()?;
++        let cpu = live.contents().is_some();
++        let dep_key = live.dep_key();
++        drop(live);
++        Ok(NmbBuffer(buffer, cpu, dep_key))
++    }
++
++    fn dep_keys(&self) -> (crate::resources::ResourceDepKey, Option<crate::resources::ResourceDepKey>) {
++        (self.2, self.0.peek().map(|b| b.dep_key()))
+     }
+ }
+
+@@ -1124,7 +1132,13 @@
+
+ // ---- heaps ----
+
+-pub struct NmbHeap(Resource<Heap>);
++pub struct NmbHeap(Resource<Heap>, u64);
++
++impl NmbHeap {
++    fn heap_ids(&self) -> (u64, Option<u64>) {
++        (self.1, self.0.peek().map(|h| h.heap_id()))
++    }
++}
+
+ /// `newHeapWithDescriptor:`: type (0 automatic, 1 placement), size, resource options. Sparse heaps are not made here.
+ #[unsafe(no_mangle)]
+@@ -1137,7 +1151,8 @@
+         }
+         let options = options(options_word)?;
+         let heap = Heap::new(&device.0, &HeapDescriptor::new(heap_type, size, options)).map_err(e("heap"))?;
+-        Ok(boxed(NmbHeap(Resource::kept(&device.3, heap, (heap_type, size, options)))))
++        let heap_id = heap.heap_id();
++        Ok(boxed(NmbHeap(Resource::kept(&device.3, heap, (heap_type, size, options)), heap_id)))
+     })
+ }
+
+@@ -1205,8 +1220,10 @@
+     guard(std::ptr::null_mut(), || {
+         let (tie, heap) = (get(heap)?.0.tie(), get(heap)?.0.live()?);
+         let descriptor = texture_descriptor(descriptor)?;
+-        let texture = if offset == u64::MAX { heap.new_texture(&descriptor) } else { heap.new_texture_at_offset(&descriptor, offset) };
+-        Ok(boxed(NmbTexture(Resource::tied(texture.map_err(e("heap texture"))?, tie))))
++        let texture = (if offset == u64::MAX { heap.new_texture(&descriptor) } else { heap.new_texture_at_offset(&descriptor, offset) })
++            .map_err(e("heap texture"))?;
++        let dep_key = texture.dep_key();
++        Ok(boxed(NmbTexture(Resource::tied(texture, tie), dep_key)))
+     })
+ }
+
+@@ -1215,7 +1232,17 @@
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nmb_device_heap_texture_size_and_align(device: *const NmbDevice, descriptor: *const NmbTextureDescriptor, out: *mut u64) -> bool {
+     guard(false, || {
+-        let answer = get(device)?.0.heap_texture_size_and_align(&texture_descriptor(descriptor)?.runtime()?).map_err(e("heap texture size"))?;
++        let device = &get(device)?.0;
++        let desc = texture_descriptor(descriptor)?;
++        let promoted = desc.runtime()?;
++        let answer = match device.heap_texture_size_and_align(&promoted) {
++            Ok(answer) => answer,
++            Err(err) if promoted.usage != desc.usage => {
++                let exact = desc.runtime_exact()?;
++                device.heap_texture_size_and_align(&exact).map_err(|_| e("heap texture size")(err))?
++            }
++            Err(err) => return Err(e("heap texture size")(err)),
++        };
+         let out = unsafe { std::slice::from_raw_parts_mut(out, 2) };
+         (out[0], out[1]) = (answer.size, answer.align);
+         Ok(true)
+@@ -1263,7 +1290,13 @@
+ fn swizzle_packed(s: TextureSwizzleChannels) -> u64 {
+     (1u64 << 32) | s.red.as_raw() as u64 | (s.green.as_raw() as u64) << 8 | (s.blue.as_raw() as u64) << 16 | (s.alpha.as_raw() as u64) << 24
+ }
+-pub struct NmbTexture(Resource<Texture>);
++pub struct NmbTexture(Resource<Texture>, crate::resources::ResourceDepKey);
++
++impl NmbTexture {
++    fn dep_keys(&self) -> (crate::resources::ResourceDepKey, Option<crate::resources::ResourceDepKey>) {
++        (self.1, self.0.peek().map(|t| t.dep_key()))
++    }
++}
+
+ fn texture_descriptor(d: *const NmbTextureDescriptor) -> Result<TextureDescriptor, String> {
+     let d = get(d)?;
+@@ -1313,11 +1346,12 @@
+         let descriptor = texture_descriptor(descriptor)?;
+         let device = get(device)?;
+         let texture = Texture::allocate(&device.0, &descriptor)?;
++        let dep_key = texture.dep_key();
+         // A drawable's texture is the display's: never discarded.
+         Ok(boxed(NmbTexture(match descriptor.is_drawable {
+             true => Resource::fixed(texture),
+             false => Resource::kept(&device.3, texture, descriptor),
+-        })))
++        }, dep_key)))
+     })
+ }
+
+@@ -1331,7 +1365,8 @@
+         // buffer texture handles the image-in-place or synchronized-copy form.
+         let _ = iosurface;
+         let texture = buffer.new_texture(&descriptor, offset, bytes_per_row)?;
+-        Ok(boxed(NmbTexture(Resource::tied(texture, tie))))
++        let dep_key = texture.dep_key();
++        Ok(boxed(NmbTexture(Resource::tied(texture, tie), dep_key)))
+     })
+ }
+
+@@ -1367,10 +1402,12 @@
+             let seed = surface_seed.and_then(|f| unsafe { crate::ycbcr::SurfaceSeed::new(f, surface_context) });
+             let source = crate::ycbcr::YCbCrSource::new(converter, (*buffer).clone(), layout, seed);
+             let texture = source.convert(&descriptor)?;
+-            return Ok(boxed(NmbTexture(Resource::tied(texture, tie))));
++            let dep_key = texture.dep_key();
++            return Ok(boxed(NmbTexture(Resource::tied(texture, tie), dep_key)));
+         }
+         let texture = buffer.new_texture(&descriptor, offset, bytes_per_row)?;
+-        Ok(boxed(NmbTexture(Resource::tied(texture, tie))))
++        let dep_key = texture.dep_key();
++        Ok(boxed(NmbTexture(Resource::tied(texture, tie), dep_key)))
+     })
+ }
+
+@@ -1403,7 +1440,8 @@
+         }
+         let (tie, buffer) = (get(buffer)?.0.tie(), get(buffer)?.0.live()?);
+         let texture = buffer.new_texture(&descriptor, offset, bytes_per_row)?;
+-        Ok(boxed(NmbTexture(Resource::tied(texture, tie))))
++        let dep_key = texture.dep_key();
++        Ok(boxed(NmbTexture(Resource::tied(texture, tie), dep_key)))
+     })
+ }
+
+@@ -1425,8 +1463,9 @@
+             let (l, s) = unsafe { (std::slice::from_raw_parts(levels, 2), std::slice::from_raw_parts(slices, 2)) };
+             let ranges = (l[0]..l[0].checked_add(l[1]).ok_or("levels overflow")?, s[0]..s[0].checked_add(s[1]).ok_or("slices overflow")?);
+             t.new_texture_view_with_levels_slices(format, raw::<TextureType>(kind, "texture type")?, ranges.0, ranges.1)
+-        };
+-        Ok(boxed(NmbTexture(Resource::tied(view.map_err(e("texture view"))?, tie))))
++        }.map_err(e("texture view"))?;
++        let dep_key = view.dep_key();
++        Ok(boxed(NmbTexture(Resource::tied(view, tie), dep_key)))
+     })
+ }
+
+@@ -2568,6 +2607,7 @@
+     crate::ycbcr::QueueSlotTracker,
+     Arc<Mutex<Vec<Arc<crate::ycbcr::YCbCrRefresh>>>>,
+     std::sync::atomic::AtomicBool,
++    Arc<Mutex<crate::resources::CommandBufferDeps>>,
+ );
+ static COMMAND_BUFFER_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+ static QUEUE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+@@ -2581,6 +2621,39 @@
+     }
+ }
+
++fn record_buffer_dep(deps: &Mutex<crate::resources::CommandBufferDeps>, buffer: &NmbBuffer) {
++    let (initial, live) = buffer.dep_keys();
++    let mut d = deps.lock().unwrap_or_else(|e| e.into_inner());
++    d.record_key(initial);
++    if let Some(live) = live {
++        if live != initial {
++            d.record_key(live);
++        }
++    }
++}
++
++fn record_texture_dep(deps: &Mutex<crate::resources::CommandBufferDeps>, texture: &NmbTexture) {
++    let (initial, live) = texture.dep_keys();
++    let mut d = deps.lock().unwrap_or_else(|e| e.into_inner());
++    d.record_key(initial);
++    if let Some(live) = live {
++        if live != initial {
++            d.record_key(live);
++        }
++    }
++}
++
++fn record_heap_dep(deps: &Mutex<crate::resources::CommandBufferDeps>, heap: &NmbHeap) {
++    let (initial, live) = heap.heap_ids();
++    let mut d = deps.lock().unwrap_or_else(|e| e.into_inner());
++    d.record_heap(initial);
++    if let Some(live) = live {
++        if live != initial {
++            d.record_heap(live);
++        }
++    }
++}
++
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nmb_queue_new(device: *mut NmbDevice) -> *mut NmbQueue {
+     guard(std::ptr::null_mut(), || {
+@@ -2626,6 +2699,7 @@
+             q.3.clone(),
+             Arc::new(Mutex::new(Vec::new())),
+             std::sync::atomic::AtomicBool::new(false),
++            Arc::new(Mutex::new(crate::resources::CommandBufferDeps::default())),
+         )))
+     })
+ }
+@@ -2637,18 +2711,32 @@
+
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nmb_command_buffer_uses_buffer(command_buffer: *const NmbCommandBuffer, buffer: *const NmbBuffer) -> i32 {
+-    guard(-1, || {
+-        get(command_buffer)?; get(buffer)?;
+-        Err("runtime-v2 exposes no resource-overlap query; dependency remains unknown".into())
+-    })
++    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
++        // SAFETY: handles come from `boxed` and live until their release call (the header's contract).
++        let (Some(cb), Some(buf)) = (unsafe { command_buffer.as_ref() }, unsafe { buffer.as_ref() }) else {
++            return -1;
++        };
++        let (initial, live) = buf.dep_keys();
++        let deps = cb.11.lock().unwrap_or_else(|e| e.into_inner());
++        let used = deps.uses(initial) || live.is_some_and(|k| deps.uses(k));
++        i32::from(used)
++    }))
++    .unwrap_or(-1)
+ }
+
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nmb_command_buffer_uses_texture(command_buffer: *const NmbCommandBuffer, texture: *const NmbTexture) -> i32 {
+-    guard(-1, || {
+-        get(command_buffer)?; get(texture)?;
+-        Err("runtime-v2 exposes no resource-overlap query; dependency remains unknown".into())
+-    })
++    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
++        // SAFETY: handles come from `boxed` and live until their release call (the header's contract).
++        let (Some(cb), Some(tex)) = (unsafe { command_buffer.as_ref() }, unsafe { texture.as_ref() }) else {
++            return -1;
++        };
++        let (initial, live) = tex.dep_keys();
++        let deps = cb.11.lock().unwrap_or_else(|e| e.into_inner());
++        let used = deps.uses(initial) || live.is_some_and(|k| deps.uses(k));
++        i32::from(used)
++    }))
++    .unwrap_or(-1)
+ }
+
+ struct Context(*mut c_void);
+@@ -2981,11 +3069,29 @@
+     targets: Vec<RotatedPassTarget>,
+ }
+
++struct UndeclaredPassTarget {
++    slot: usize,
++    load_action: LoadAction,
++    store_action: StoreAction,
++    plan: crate::texture::undeclared_rt::UndeclaredRtPlan,
++    orig_raw: metal2vulkan_runtime::Texture,
++    orig_owner: Owner,
++    scratch_raw: metal2vulkan_runtime::Texture,
++    scratch_owner: Owner,
++}
++
++struct UndeclaredRenderPost {
++    cb: CommandBuffer,
++    targets: Vec<UndeclaredPassTarget>,
++}
++
+ pub struct NmbEncoder {
+     kind: NmbEncoderKind,
+     has_draw: bool,
+     rotated_post: Option<Box<RotatedRenderPost>>,
++    undeclared_post: Option<Box<UndeclaredRenderPost>>,
+     ycbcr_reads: Arc<Mutex<Vec<Arc<crate::ycbcr::YCbCrRefresh>>>>,
++    deps: Arc<Mutex<crate::resources::CommandBufferDeps>>,
+ }
+
+ enum NmbEncoderKind {
+@@ -3012,7 +3118,9 @@
+             kind: NmbEncoderKind::Compute(cb.0.compute_command_encoder(dispatch).map_err(e("compute encoder"))?),
+             has_draw: false,
+             rotated_post: None,
++            undeclared_post: None,
+             ycbcr_reads: Arc::clone(&cb.9),
++            deps: Arc::clone(&cb.11),
+         }))
+     })
+ }
+@@ -3025,7 +3133,9 @@
+             kind: NmbEncoderKind::Blit(cb.0.blit_command_encoder().map_err(e("blit encoder"))?),
+             has_draw: false,
+             rotated_post: None,
++            undeclared_post: None,
+             ycbcr_reads: Arc::clone(&cb.9),
++            deps: Arc::clone(&cb.11),
+         }))
+     })
+ }
+@@ -3071,16 +3181,48 @@
+ pub extern "C" fn nmb_render_encoder_new(command_buffer: *mut NmbCommandBuffer, descriptor: *const NmbRenderPassDescriptor)
+                                          -> *mut NmbEncoder {
+     guard(std::ptr::null_mut(), || {
++        let cb = get(command_buffer)?;
+         let d = get(descriptor)?;
+         let mut pass = RenderPassDescriptor::default();
++        pass.render_target_width = narrow(d.width)?;
++        pass.render_target_height = narrow(d.height)?;
++        pass.render_target_array_length = narrow(d.array_length)?;
++        pass.default_raster_sample_count = narrow(d.samples)?;
++        #[derive(Clone, Copy)]
++        struct DeclinedRtDiag {
++            idx: usize,
++            ty: u32,
++            pf: u32,
++            usage: u32,
++            width: u32,
++            height: u32,
++            depth: u32,
++            mips: u32,
++            samples: u32,
++            array_len: u32,
++            level: u32,
++            slice: u32,
++            depth_plane: u32,
++            rt_array_len: u32,
++            is_ycbcr: bool,
++            is_rotated: bool,
++        }
+         let mut rotated_targets: Vec<RotatedPassTarget> = Vec::new();
++        let mut undeclared_targets: Vec<UndeclaredPassTarget> = Vec::new();
++        let mut declined_rt: [Option<DeclinedRtDiag>; 8] = [None; 8];
+         for (idx, (slot, a)) in pass.color_attachments.iter_mut().zip(d.colors.iter()).enumerate() {
+             let load_action = LoadAction::from_raw(a.load).map_err(e("load action"))?;
+             let store_action = StoreAction::from_raw(a.store).map_err(e("store action"))?;
++            let level = narrow(a.level)?;
++            let slice = narrow(a.slice)?;
++            let depth_plane = narrow(a.depth_plane)?;
++            let mut used_undeclared = false;
+             if !a.texture.is_null() {
+-                let tex = get(a.texture)?.0.live()?;
+-                slot.texture = Some(tex.render_target_raw().clone());
++                let nmb_tex = get(a.texture)?;
++                record_texture_dep(&cb.11, nmb_tex);
++                let tex = nmb_tex.0.live()?;
+                 if let Some((backing, pass_raw, pass_owner)) = tex.rotated_pass_target() {
++                    slot.texture = Some(pass_raw.clone());
+                     rotated_targets.push(RotatedPassTarget {
+                         slot: idx,
+                         is_resolve: false,
+@@ -3090,9 +3232,65 @@
+                         pass_raw,
+                         pass_owner,
+                     });
++                } else if let Some(plan) = crate::texture::undeclared_rt::plan_undeclared_rt_standin(
++                    &cb.1,
++                    tex.render_target_raw(),
++                    tex.ycbcr_refresh().is_some(),
++                    tex.is_rotated(),
++                    level,
++                    slice,
++                    depth_plane,
++                    pass.render_target_array_length,
++                ) {
++                    let (scratch_raw, scratch_owner) =
++                        crate::texture::undeclared_rt::create_scratch_target(&cb.1, &plan)?;
++                    slot.texture = Some(scratch_raw.clone());
++                    slot.level = 0;
++                    slot.slice = 0;
++                    slot.depth_plane = 0;
++                    used_undeclared = true;
++                    undeclared_targets.push(UndeclaredPassTarget {
++                        slot: idx,
++                        load_action,
++                        store_action,
++                        plan,
++                        orig_raw: tex.render_target_raw().clone(),
++                        orig_owner: tex.ownership.clone(),
++                        scratch_raw,
++                        scratch_owner,
++                    });
++                } else {
++                    let raw = tex.render_target_raw();
++                    let rd = raw.descriptor();
++                    let needs_undeclared_rt = !rd.usage.is_empty()
++                        && !rd.usage.contains(TextureUsage::RENDER_TARGET);
++                    let needs_layered_3d = rd.texture_type == TextureType::Type3D
++                        && pass.render_target_array_length > 1;
++                    if (needs_undeclared_rt || needs_layered_3d) && idx < declined_rt.len() {
++                        declined_rt[idx] = Some(DeclinedRtDiag {
++                            idx,
++                            ty: rd.texture_type.as_raw() as u32,
++                            pf: rd.pixel_format.as_raw() as u32,
++                            usage: rd.usage.as_raw() as u32,
++                            width: rd.width,
++                            height: rd.height,
++                            depth: rd.depth,
++                            mips: rd.mipmap_level_count,
++                            samples: rd.sample_count,
++                            array_len: rd.array_length,
++                            level,
++                            slice,
++                            depth_plane,
++                            rt_array_len: pass.render_target_array_length,
++                            is_ycbcr: tex.ycbcr_refresh().is_some(),
++                            is_rotated: tex.is_rotated(),
++                        });
++                    }
++                    slot.texture = Some(raw.clone());
+                 }
+             }
+             if let Some(res) = optional(a.resolve_texture)? {
++                record_texture_dep(&cb.11, res);
+                 let tex = res.0.live()?;
+                 slot.resolve_texture = Some(tex.render_target_raw().clone());
+                 if let Some((backing, pass_raw, pass_owner)) = tex.rotated_pass_target() {
+@@ -3110,16 +3308,24 @@
+             slot.resolve_level = narrow(a.resolve_level)?;
+             slot.resolve_slice = narrow(a.resolve_slice)?;
+             slot.resolve_depth_plane = narrow(a.resolve_depth_plane)?;
+-            slot.level = narrow(a.level)?;
+-            slot.slice = narrow(a.slice)?;
+-            slot.depth_plane = narrow(a.depth_plane)?;
++            if !used_undeclared {
++                slot.level = level;
++                slot.slice = slice;
++                slot.depth_plane = depth_plane;
++            }
+             slot.load_action = load_action;
+             slot.store_action = store_action;
+             slot.clear_color = ClearColor::new(a.clear[0], a.clear[1], a.clear[2], a.clear[3]);
+         }
+         let depth = &mut pass.depth_attachment;
++        if let Some(dt) = optional(d.depth.texture)? {
++            record_texture_dep(&cb.11, dt);
++        }
+         depth.texture = texture_of(&d.depth)?;
+-        depth.resolve_texture = optional(d.depth.resolve_texture)?.map(|t| t.0.live().map(|t| t.render_target_raw().clone())).transpose()?;
++        if let Some(dr) = optional(d.depth.resolve_texture)? {
++            record_texture_dep(&cb.11, dr);
++            depth.resolve_texture = Some(dr.0.live()?.render_target_raw().clone());
++        }
+         depth.resolve_level = narrow(d.depth.resolve_level)?;
+         depth.resolve_slice = narrow(d.depth.resolve_slice)?;
+         depth.resolve_depth_plane = narrow(d.depth.resolve_depth_plane)?;
+@@ -3131,8 +3337,14 @@
+         depth.store_action = StoreAction::from_raw(d.depth.store).map_err(e("store action"))?;
+         depth.clear_depth = d.depth.clear[0];
+         let stencil = &mut pass.stencil_attachment;
++        if let Some(st) = optional(d.stencil.texture)? {
++            record_texture_dep(&cb.11, st);
++        }
+         stencil.texture = texture_of(&d.stencil)?;
+-        stencil.resolve_texture = optional(d.stencil.resolve_texture)?.map(|t| t.0.live().map(|t| t.render_target_raw().clone())).transpose()?;
++        if let Some(sr) = optional(d.stencil.resolve_texture)? {
++            record_texture_dep(&cb.11, sr);
++            stencil.resolve_texture = Some(sr.0.live()?.render_target_raw().clone());
++        }
+         stencil.resolve_level = narrow(d.stencil.resolve_level)?;
+         stencil.resolve_slice = narrow(d.stencil.resolve_slice)?;
+         stencil.resolve_depth_plane = narrow(d.stencil.resolve_depth_plane)?;
+@@ -3143,24 +3355,80 @@
+         stencil.load_action = LoadAction::from_raw(d.stencil.load).map_err(e("load action"))?;
+         stencil.store_action = StoreAction::from_raw(d.stencil.store).map_err(e("store action"))?;
+         stencil.clear_stencil = d.stencil.clear[0] as u32;
+-        pass.render_target_width = narrow(d.width)?;
+-        pass.render_target_height = narrow(d.height)?;
+-        pass.render_target_array_length = narrow(d.array_length)?;
+-        pass.default_raster_sample_count = narrow(d.samples)?;
+         if d.tile_width != 0 || d.tile_height != 0 || d.imageblock_sample_length != 0 || d.threadgroup_memory_length != 0 {
+             return Err("upstream runtime does not implement tile/imageblock render-pass fields".into());
+         }
+         if !d.visibility.is_null() {
+-            pass.visibility_result_buffer = Some((**get(d.visibility)?.0.live()?).clone());
++            let vis = get(d.visibility)?;
++            record_buffer_dep(&cb.11, vis);
++            pass.visibility_result_buffer = Some((**vis.0.live()?).clone());
+         }
+-        let cb = get(command_buffer)?;
+         for target in &rotated_targets {
+             if !target.is_resolve && target.load_action == LoadAction::Load {
+                 target.backing.encode_load(&cb.0, &target.pass_raw, &cb.6, &cb.3)?;
+                 cb.3.lock().unwrap_or_else(|e| e.into_inner()).push(target.pass_owner.clone());
+             }
+         }
+-        let encoder = cb.0.render_command_encoder(&pass).map_err(e("render encoder"))?;
++        if undeclared_targets.iter().any(|t| t.load_action == LoadAction::Load) {
++            let mut blit = cb.0.blit_command_encoder().map_err(e("undeclared render target load blit"))?;
++            let mut load_res: Result<(), String> = Ok(());
++            for target in &undeclared_targets {
++                if target.load_action == LoadAction::Load {
++                    {
++                        let mut owners = cb.3.lock().unwrap_or_else(|e| e.into_inner());
++                        owners.push(target.orig_owner.clone());
++                        owners.push(target.scratch_owner.clone());
++                    }
++                    if let Err(err) = crate::texture::undeclared_rt::encode_load_into_blit(
++                        &mut blit,
++                        &target.orig_raw,
++                        &target.scratch_raw,
++                        &target.plan,
++                    ) {
++                        load_res = Err(err);
++                        break;
++                    }
++                }
++            }
++            blit.end_encoding();
++            load_res?;
++        }
++        let encoder = cb.0.render_command_encoder(&pass).map_err(|err| {
++            let mut msg = format!("render encoder: {err:?}");
++            for info in declined_rt.into_iter().flatten() {
++                use std::fmt::Write;
++                let _ = write!(
++                    msg,
++                    " [c{} t={} p={} u=0x{:x} {}x{}x{} m{}s{}a{} L{}/S{}/Z{}/A{} yr={}{}]",
++                    info.idx,
++                    info.ty,
++                    info.pf,
++                    info.usage,
++                    info.width,
++                    info.height,
++                    info.depth,
++                    info.mips,
++                    info.samples,
++                    info.array_len,
++                    info.level,
++                    info.slice,
++                    info.depth_plane,
++                    info.rt_array_len,
++                    u8::from(info.is_ycbcr),
++                    u8::from(info.is_rotated),
++                );
++            }
++            msg
++        })?;
++        if !undeclared_targets.is_empty() {
++            let mut owners = cb.3.lock().unwrap_or_else(|e| e.into_inner());
++            for target in &undeclared_targets {
++                if target.load_action != LoadAction::Load {
++                    owners.push(target.orig_owner.clone());
++                    owners.push(target.scratch_owner.clone());
++                }
++            }
++        }
+         let rotated_post = if rotated_targets.is_empty() {
+             None
+         } else {
+@@ -3171,11 +3439,21 @@
+                 targets: rotated_targets,
+             }))
+         };
++        let undeclared_post = if undeclared_targets.is_empty() {
++            None
++        } else {
++            Some(Box::new(UndeclaredRenderPost {
++                cb: cb.0.clone(),
++                targets: undeclared_targets,
++            }))
++        };
+         Ok(boxed(NmbEncoder {
+             kind: NmbEncoderKind::Render(encoder),
+             has_draw: false,
+             rotated_post,
++            undeclared_post,
+             ycbcr_reads: Arc::clone(&cb.9),
++            deps: Arc::clone(&cb.11),
+         }))
+     })
+ }
+@@ -3190,10 +3468,44 @@
+         let encoder = unsafe { Box::from_raw(encoder) };
+         let has_draw = encoder.has_draw;
+         let rotated_post = encoder.rotated_post;
++        let undeclared_post = encoder.undeclared_post;
+         match encoder.kind {
+             NmbEncoderKind::Compute(c) => c.end_encoding(),
+             NmbEncoderKind::Render(r) => {
+                 r.end_encoding();
++                if let Some(post) = undeclared_post {
++                    let stored: Vec<_> = post
++                        .targets
++                        .into_iter()
++                        .filter(|t| {
++                            crate::texture::undeclared_rt::should_store_undeclared_target(
++                                t.load_action,
++                                t.store_action,
++                                has_draw,
++                            )
++                        })
++                        .collect();
++                    if !stored.is_empty() {
++                        let mut blit = post
++                            .cb
++                            .blit_command_encoder()
++                            .map_err(e("undeclared render target store blit"))?;
++                        let mut store_res: Result<(), String> = Ok(());
++                        for target in &stored {
++                            if let Err(err) = crate::texture::undeclared_rt::encode_store_into_blit(
++                                &mut blit,
++                                &target.scratch_raw,
++                                &target.orig_raw,
++                                &target.plan,
++                            ) {
++                                store_res = Err(err);
++                                break;
++                            }
++                        }
++                        blit.end_encoding();
++                        store_res?;
++                    }
++                }
+                 if let Some(post) = rotated_post {
+                     for target in post.targets {
+                         if crate::texture::rotated::should_store_rotated_target(
+@@ -3282,8 +3594,16 @@
+                                            texture: *const NmbTexture, usage: u64, stages: u64) -> bool {
+     guard(false, || {
+         let enc = get_mut(encoder)?;
+-        let buffer = optional(buffer)?.map(|b| b.0.live()).transpose()?;
+-        let texture = optional(texture)?.map(|t| t.0.live()).transpose()?;
++        let nmb_buf = optional(buffer)?;
++        let nmb_tex = optional(texture)?;
++        if let Some(b) = nmb_buf {
++            record_buffer_dep(&enc.deps, b);
++        }
++        if let Some(t) = nmb_tex {
++            record_texture_dep(&enc.deps, t);
++        }
++        let buffer = nmb_buf.map(|b| b.0.live()).transpose()?;
++        let texture = nmb_tex.map(|t| t.0.live()).transpose()?;
+         if let Some(ref tex) = texture {
+             record_ycbcr_read(&enc.ycbcr_reads, tex);
+         }
+@@ -3312,9 +3632,14 @@
+ pub extern "C" fn nmb_encoder_use_heap(encoder: *mut NmbEncoder, command: *const NmbCommandBuffer,
+                                       heap: *const NmbHeap, stages: u64) -> bool {
+     guard(false, || {
+-        let heap = get(heap)?.0.live()?;
+-        let block = heap.block_id_on(&get(command)?.1)?;
+-        match &mut get_mut(encoder)?.kind {
++        let nmb_heap = get(heap)?;
++        let cb = get(command)?;
++        record_heap_dep(&cb.11, nmb_heap);
++        let enc = get_mut(encoder)?;
++        record_heap_dep(&enc.deps, nmb_heap);
++        let heap = nmb_heap.0.live()?;
++        let block = heap.block_id_on(&cb.1)?;
++        match &mut enc.kind {
+             NmbEncoderKind::Compute(c) => c.use_heap(block),
+             NmbEncoderKind::Render(r) => {
+                 raw::<RenderStages>(stages, "render stages")?;
+@@ -3356,9 +3681,14 @@
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nmb_encoder_set_buffer(encoder: *mut NmbEncoder, stage: u32, buffer: *mut NmbBuffer, offset: u64, index: u32) -> bool {
+     guard(false, || {
+-        let buffer = optional(buffer)?.map(|b| b.0.live()).transpose()?;
++        let enc = get_mut(encoder)?;
++        let nmb_buf = optional(buffer)?;
++        if let Some(b) = nmb_buf {
++            record_buffer_dep(&enc.deps, b);
++        }
++        let buffer = nmb_buf.map(|b| b.0.live()).transpose()?;
+         let buffer = buffer.as_deref().map(|buffer| &**buffer);
+-        match (&mut get_mut(encoder)?.kind, stage) {
++        match (&mut enc.kind, stage) {
+             (NmbEncoderKind::Compute(c), COMPUTE) => c.set_buffer(buffer, offset, index),
+             (NmbEncoderKind::Render(r), VERTEX) => r.set_vertex_buffer(buffer, offset, index),
+             (NmbEncoderKind::Render(r), FRAGMENT) => r.set_fragment_buffer(buffer, offset, index),
+@@ -3412,7 +3742,11 @@
+ pub extern "C" fn nmb_encoder_set_texture(encoder: *mut NmbEncoder, stage: u32, texture: *mut NmbTexture, index: u32) -> bool {
+     guard(false, || {
+         let enc = get_mut(encoder)?;
+-        let texture = optional(texture)?.map(|t| t.0.slot()).transpose()?;
++        let nmb_tex = optional(texture)?;
++        if let Some(t) = nmb_tex {
++            record_texture_dep(&enc.deps, t);
++        }
++        let texture = nmb_tex.map(|t| t.0.slot()).transpose()?;
+         if let Some(ref tex) = texture {
+             record_ycbcr_read(&enc.ycbcr_reads, tex);
+         }
+@@ -3476,7 +3810,9 @@
+ pub extern "C" fn nmb_compute_dispatch_indirect(encoder: *mut NmbEncoder, buffer: *mut NmbBuffer, offset: u64, per_group: *const u64) -> bool {
+     guard(false, || {
+         let g = triple(per_group)?;
+-        compute(encoder)?.dispatch_threadgroups_with_indirect_buffer(&*get(buffer)?.0.live()?, offset, g)
++        let nmb_buf = get(buffer)?;
++        record_buffer_dep(&get(encoder)?.deps, nmb_buf);
++        compute(encoder)?.dispatch_threadgroups_with_indirect_buffer(&*nmb_buf.0.live()?, offset, g)
+             .map_err(e("indirect dispatch"))?;
+         Ok(true)
+     })
+@@ -3598,6 +3934,13 @@
+                 }
+             }
+         }
++        if let Some(ref mut post) = enc.undeclared_post {
++            for target in &mut post.targets {
++                if target.slot == index as usize {
++                    target.store_action = action;
++                }
++            }
++        }
+         Ok(true)
+     })
+ }
+@@ -3652,8 +3995,10 @@
+ pub extern "C" fn nmb_render_draw_indexed(encoder: *mut NmbEncoder, primitive: u64, count: u32, index_type: u64, indices: *mut NmbBuffer,
+                                           offset: u64, instances: u32, base_vertex: i32, base_instance: u32) -> bool {
+     guard(false, || {
++        let nmb_idx = get(indices)?;
++        record_buffer_dep(&get(encoder)?.deps, nmb_idx);
+         render_draw(encoder)?.draw_indexed_primitives(raw::<PrimitiveType>(primitive, "primitive")?, count,
+-                                                 metal2vulkan_runtime::IndexBuffer { index_type: raw::<IndexType>(index_type, "index type")?, buffer: &*get(indices)?.0.live()?, offset }, instances,
++                                                 metal2vulkan_runtime::IndexBuffer { index_type: raw::<IndexType>(index_type, "index type")?, buffer: &*nmb_idx.0.live()?, offset }, instances,
+                                                  base_vertex, base_instance).map_err(e("indexed draw"))?;
+         Ok(true)
+     })
+@@ -3663,8 +4008,10 @@
+ pub extern "C" fn nmb_render_draw_indirect(encoder: *mut NmbEncoder, primitive: u64, indirect: *mut NmbBuffer, indirect_offset: u64)
+                                            -> bool {
+     guard(false, || {
++        let nmb_ind = get(indirect)?;
++        record_buffer_dep(&get(encoder)?.deps, nmb_ind);
+         render_draw(encoder)?.draw_primitives_indirect(raw::<PrimitiveType>(primitive, "primitive")?,
+-                                                  &*get(indirect)?.0.live()?, indirect_offset)
++                                                  &*nmb_ind.0.live()?, indirect_offset)
+             .map_err(e("indirect draw"))?;
+         Ok(true)
+     })
+@@ -3675,8 +4022,13 @@
+ pub extern "C" fn nmb_render_draw_indexed_indirect(encoder: *mut NmbEncoder, primitive: u64, index_type: u64, indices: *mut NmbBuffer,
+                                                    index_offset: u64, indirect: *mut NmbBuffer, indirect_offset: u64) -> bool {
+     guard(false, || {
+-        let idx = get(indices)?.0.live()?;
+-        let ind = get(indirect)?.0.live()?;
++        let nmb_idx = get(indices)?;
++        let nmb_ind = get(indirect)?;
++        let deps = &get(encoder)?.deps;
++        record_buffer_dep(deps, nmb_idx);
++        record_buffer_dep(deps, nmb_ind);
++        let idx = nmb_idx.0.live()?;
++        let ind = nmb_ind.0.live()?;
+         render_draw(encoder)?.draw_indexed_primitives_indirect(
+             raw::<PrimitiveType>(primitive, "primitive")?,
+             metal2vulkan_runtime::IndexBuffer {
+@@ -3696,6 +4048,9 @@
+ pub extern "C" fn nmb_render_set_tessellation_factor_buffer(encoder: *mut NmbEncoder, buffer: *mut NmbBuffer, offset: u64, instance_stride: u64)
+                                                             -> bool {
+     guard(false, || {
++        if let Some(b) = optional(buffer)? {
++            record_buffer_dep(&get(encoder)?.deps, b);
++        }
+         let buffer = optional_buffer(buffer)?;
+         render(encoder)?.set_tessellation_factor_buffer(buffer.as_deref().map(|buffer| &**buffer), offset, instance_stride).map_err(e("tessellation factor buffer"))?;
+         Ok(true)
+@@ -3723,6 +4078,10 @@
+                                           _control_point_index_offset: u64, instances: u32, base_instance: u32, indirect: *mut NmbBuffer,
+                                           indirect_offset: u64) -> bool {
+     guard(false, || {
++        let deps = &get(encoder)?.deps;
++        if let Some(b) = optional(patch_index)? { record_buffer_dep(deps, b); }
++        if let Some(b) = optional(control_point_index)? { record_buffer_dep(deps, b); }
++        if let Some(b) = optional(indirect)? { record_buffer_dep(deps, b); }
+         let r = render_draw(encoder)?;
+         let (patch_index, points, indirect) = (optional_buffer(patch_index)?, optional_buffer(control_point_index)?, optional_buffer(indirect)?);
+         if points.is_some() {
+@@ -3742,7 +4101,12 @@
+ pub extern "C" fn nmb_blit_copy_buffer(encoder: *mut NmbEncoder, source: *mut NmbBuffer, source_offset: u64, destination: *mut NmbBuffer,
+                                        destination_offset: u64, size: u64) -> bool {
+     guard(false, || {
+-        blit(encoder)?.copy_from_buffer_to_buffer(&*get(source)?.0.live()?, source_offset, &*get(destination)?.0.live()?, destination_offset, size)
++        let nmb_src = get(source)?;
++        let nmb_dst = get(destination)?;
++        let deps = &get(encoder)?.deps;
++        record_buffer_dep(deps, nmb_src);
++        record_buffer_dep(deps, nmb_dst);
++        blit(encoder)?.copy_from_buffer_to_buffer(&*nmb_src.0.live()?, source_offset, &*nmb_dst.0.live()?, destination_offset, size)
+             .map_err(e("buffer copy"))?;
+         Ok(true)
+     })
+@@ -3751,7 +4115,9 @@
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nmb_blit_fill_buffer(encoder: *mut NmbEncoder, buffer: *mut NmbBuffer, start: u64, end: u64, value: u8) -> bool {
+     guard(false, || {
+-        blit(encoder)?.fill_buffer(&*get(buffer)?.0.live()?, start..end, value).map_err(e("fill"))?;
++        let nmb_buf = get(buffer)?;
++        record_buffer_dep(&get(encoder)?.deps, nmb_buf);
++        blit(encoder)?.fill_buffer(&*nmb_buf.0.live()?, start..end, value).map_err(e("fill"))?;
+         Ok(true)
+     })
+ }
+@@ -3770,9 +4136,14 @@
+                                         source_origin: *const u64, extent: *const u64, destination: *mut NmbTexture,
+                                         destination_slice: u64, destination_level: u64, destination_origin: *const u64) -> bool {
+     guard(false, || {
+-        let src = get(source)?.0.live()?;
++        let nmb_src = get(source)?;
++        let nmb_dst = get(destination)?;
++        let deps = &get(encoder)?.deps;
++        record_texture_dep(deps, nmb_src);
++        record_texture_dep(deps, nmb_dst);
++        let src = nmb_src.0.live()?;
+         record_ycbcr_read(&get(encoder)?.ycbcr_reads, &src);
+-        let dst = get(destination)?.0.live()?;
++        let dst = nmb_dst.0.live()?;
+         let src_raw = src.rows_raw()?;
+         let dst_raw = dst.rows_raw()?;
+         blit(encoder)?.copy_from_texture(&src_raw,
+@@ -3800,8 +4171,13 @@
+                                                      level: u64, destination_origin: *const u64, options: u64) -> bool {
+     guard(false, || {
+         let option = blit_option(options)?;
+-        let dst_raw = get(destination)?.0.live()?.rows_raw()?;
+-        blit(encoder)?.copy_from_buffer_with_options(&*get(source)?.0.live()?,
++        let nmb_src = get(source)?;
++        let nmb_dst = get(destination)?;
++        let deps = &get(encoder)?.deps;
++        record_buffer_dep(deps, nmb_src);
++        record_texture_dep(deps, nmb_dst);
++        let dst_raw = nmb_dst.0.live()?.rows_raw()?;
++        blit(encoder)?.copy_from_buffer_with_options(&*nmb_src.0.live()?,
+             metal2vulkan_runtime::BufferLayout { offset, bytes_per_row, bytes_per_image }, size(extent)?, &dst_raw,
+             metal2vulkan_runtime::TexturePlace { slice: narrow(slice)?, level: narrow(level)?, origin: origin(destination_origin)? },
+             option)
+@@ -3825,12 +4201,17 @@
+                                                      bytes_per_row: u64, bytes_per_image: u64, options: u64) -> bool {
+     guard(false, || {
+         let option = blit_option(options)?;
+-        let src = get(source)?.0.live()?;
++        let nmb_src = get(source)?;
++        let nmb_dst = get(destination)?;
++        let deps = &get(encoder)?.deps;
++        record_texture_dep(deps, nmb_src);
++        record_buffer_dep(deps, nmb_dst);
++        let src = nmb_src.0.live()?;
+         record_ycbcr_read(&get(encoder)?.ycbcr_reads, &src);
+         let src_raw = src.rows_raw()?;
+         blit(encoder)?.copy_from_texture_to_buffer_with_options(&src_raw,
+             metal2vulkan_runtime::TexturePlace { slice: narrow(slice)?, level: narrow(level)?, origin: origin(source_origin)? },
+-            size(extent)?, &*get(destination)?.0.live()?, metal2vulkan_runtime::BufferLayout { offset, bytes_per_row, bytes_per_image },
++            size(extent)?, &*nmb_dst.0.live()?, metal2vulkan_runtime::BufferLayout { offset, bytes_per_row, bytes_per_image },
+             option)
+             .map_err(e("texture to buffer"))?;
+         Ok(true)
+@@ -3848,7 +4229,9 @@
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nmb_blit_generate_mipmaps(encoder: *mut NmbEncoder, texture: *mut NmbTexture) -> bool {
+     guard(false, || {
+-        let tex_raw = get(texture)?.0.live()?.rows_raw()?;
++        let nmb_tex = get(texture)?;
++        record_texture_dep(&get(encoder)?.deps, nmb_tex);
++        let tex_raw = nmb_tex.0.live()?.rows_raw()?;
+         blit(encoder)?.generate_mipmaps(&tex_raw).map_err(e("mipmaps"))?;
+         Ok(true)
+     })
+@@ -3867,8 +4250,9 @@
+         let ranges = (l[0]..l[0].checked_add(l[1]).ok_or("levels overflow")?, s[0]..s[0].checked_add(s[1]).ok_or("slices overflow")?);
+         let channels = swizzle_of(swizzle)?.unwrap_or(TextureSwizzleChannels::DEFAULT);
+         let view = t.new_texture_view_with_swizzle(raw::<PixelFormat>(format, "pixel format")?, raw::<TextureType>(kind, "texture type")?,
+-                                                   ranges.0, ranges.1, channels);
+-        Ok(boxed(NmbTexture(Resource::tied(view.map_err(e("texture view"))?, tie))))
++                                                   ranges.0, ranges.1, channels).map_err(e("texture view"))?;
++        let dep_key = view.dep_key();
++        Ok(boxed(NmbTexture(Resource::tied(view, tie), dep_key)))
+     })
+ }
+
+@@ -4372,20 +4756,31 @@
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nmb_command_buffer_keep(command: *const NmbCommandBuffer, resource: *const c_void, kind: u32) -> bool {
+     guard(false, || {
++        let cb = get(command)?;
+         let owner: Owner = match kind {
+-            0 => get(resource.cast::<NmbBuffer>())?.0.live()?.ownership.clone(),
++            0 => {
++                let buf = get(resource.cast::<NmbBuffer>())?;
++                record_buffer_dep(&cb.11, buf);
++                buf.0.live()?.ownership.clone()
++            },
+             1 => {
+-                let tex = get(resource.cast::<NmbTexture>())?.0.live()?;
+-                record_ycbcr_read(&get(command)?.9, &tex);
++                let nmb_tex = get(resource.cast::<NmbTexture>())?;
++                record_texture_dep(&cb.11, nmb_tex);
++                let tex = nmb_tex.0.live()?;
++                record_ycbcr_read(&cb.9, &tex);
+                 tex.ownership.clone()
+             },
+             2 => get(resource.cast::<NmbSampler>())?.1.clone(),
+             3 => get(resource.cast::<NmbComputePipeline>())?.0.ownership.clone(),
+             4 => get(resource.cast::<NmbRenderPipeline>())?.0.ownership.clone(),
+-            5 => Arc::new((*get(resource.cast::<NmbHeap>())?.0.live()?).clone()),
++            5 => {
++                let heap = get(resource.cast::<NmbHeap>())?;
++                record_heap_dep(&cb.11, heap);
++                Arc::new((*heap.0.live()?).clone())
++            },
+             _ => return Err("invalid consumer resource kind".into()),
+         };
+-        get(command)?.3.lock().unwrap_or_else(|e| e.into_inner()).push(owner);
++        cb.3.lock().unwrap_or_else(|e| e.into_inner()).push(owner);
+         Ok(true)
+     })
+ }
+@@ -4409,4 +4804,636 @@
+         nmb_device_release(device);
+         std::fs::remove_dir_all(root).unwrap();
+     }
++
++    fn make_2d_desc(format: u64, width: u64, height: u64, usage: u64, options: u64, rotation: u64) -> NmbTextureDescriptor {
++        NmbTextureDescriptor {
++            kind: 2, // Type2D
++            format,
++            width,
++            height,
++            depth: 1,
++            levels: 1,
++            samples: 1,
++            array_length: 1,
++            usage,
++            options,
++            rotation,
++            framebuffer_only: 0,
++            is_drawable: 0,
++            swizzle: 0,
++            allow_gpu_optimized_contents: 1,
++        }
++    }
++
++    fn empty_att() -> NmbPassAttachment {
++        NmbPassAttachment {
++            texture: std::ptr::null_mut(),
++            level: 0,
++            slice: 0,
++            depth_plane: 0,
++            load: 0,
++            store: 0,
++            clear: [0.0; 4],
++            resolve_texture: std::ptr::null_mut(),
++            resolve_level: 0,
++            resolve_slice: 0,
++            resolve_depth_plane: 0,
++            resolve_filter: 0,
++        }
++    }
++
++    fn empty_pass() -> NmbRenderPassDescriptor {
++        NmbRenderPassDescriptor {
++            colors: std::array::from_fn(|_| empty_att()),
++            depth: empty_att(),
++            stencil: empty_att(),
++            width: 0,
++            height: 0,
++            array_length: 0,
++            samples: 0,
++            visibility: std::ptr::null(),
++            tile_width: 0,
++            tile_height: 0,
++            imageblock_sample_length: 0,
++            threadgroup_memory_length: 0,
++        }
++    }
++
++    #[test]
++    fn live_undeclared_rt_block_writes_and_dep_tracking_on_vulkan() {
++        let root = std::env::temp_dir().join(format!(
++            "nmb-undeclared-rt-vulkan-{}-{}",
++            std::process::id(),
++            metal2vulkan_runtime::host_time()
++        ));
++        let cache = std::ffi::CString::new(root.to_str().unwrap()).unwrap();
++        let device = unsafe { nmb_device_open(c"libvulkan.so.1".as_ptr(), cache.as_ptr()) };
++        assert!(!device.is_null(), "{}", unsafe { std::ffi::CStr::from_ptr(nmb_last_error()) }.to_string_lossy());
++        let queue = nmb_queue_new(device);
++        assert!(!queue.is_null());
++
++        const RGBA8: u64 = 70; // MTLPixelFormatRGBA8Unorm
++        const BGRA8: u64 = 80; // MTLPixelFormatBGRA8Unorm
++        const USAGE_READ: u64 = 0x1;
++        const USAGE_PFV: u64 = 0x10;
++        const USAGE_BWO: u64 = 0x10000;
++        const OPT_SHARED: u64 = 0;
++
++        // 1. Tier 1: standalone RGBA8Unorm texture with SHADER_READ only (no RENDER_TARGET).
++        let td_tier1 = make_2d_desc(RGBA8, 8, 8, USAGE_READ, OPT_SHARED, 0);
++        let tex_t1 = nmb_texture_new(device, &td_tier1);
++        assert!(!tex_t1.is_null(), "tier1 alloc failed: {}", unsafe { std::ffi::CStr::from_ptr(nmb_last_error()) }.to_string_lossy());
++        let mut described = make_2d_desc(RGBA8, 8, 8, 0, OPT_SHARED, 0);
++        nmb_texture_describe(tex_t1, &mut described);
++        assert_eq!(described.usage, USAGE_READ, "Metal metadata must preserve caller usage");
++        {
++            let cb = nmb_command_buffer_new(queue);
++            let mut pass = empty_pass();
++            pass.colors[0].texture = tex_t1;
++            pass.colors[0].load = 2; // Clear
++            pass.colors[0].store = 1; // Store
++            pass.colors[0].clear = [1.0, 0.25, 0.5, 1.0];
++            let enc = nmb_render_encoder_new(cb, &pass);
++            assert!(!enc.is_null(), "tier1 render encoder failed: {}", unsafe { std::ffi::CStr::from_ptr(nmb_last_error()) }.to_string_lossy());
++            assert!(nmb_encoder_end(enc));
++            assert!(nmb_command_buffer_commit(cb));
++            assert_eq!(nmb_command_buffer_wait(cb, 5000), 0);
++            assert_eq!(nmb_command_buffer_status(cb), 4);
++            let mut px = vec![0u8; 8 * 8 * 4];
++            let region = [0u64, 0, 0, 8, 8, 1];
++            assert!(unsafe { nmb_texture_get_bytes(tex_t1, px.as_mut_ptr().cast(), 32, 256, px.len() as u64, region.as_ptr(), 0, 0) });
++            assert_eq!(px[0], 255);
++            assert!((63..=64).contains(&px[1]), "g={}", px[1]);
++            assert!((127..=128).contains(&px[2]), "b={}", px[2]);
++            assert_eq!(px[3], 255);
++            nmb_command_buffer_release(cb);
++        }
++
++        // 2. Tier 2: buffer-backed RGBA8Unorm (no RENDER_TARGET) + StoreAction::Unknown +
++        //    dynamic setColorStoreAction(DontCare) + multi-attachment coexistence with rotated IOSurface +
++        //    texture view over undeclared-RT buffer texture.
++        let bpr = 256u64;
++        let buf_t2 = unsafe { nmb_buffer_new(device, bpr * 8, OPT_SHARED, std::ptr::null()) };
++        assert!(!buf_t2.is_null());
++        let td_t2 = make_2d_desc(RGBA8, 8, 8, USAGE_READ | USAGE_PFV, OPT_SHARED, 0);
++        let tex_t2 = nmb_texture_new_on_buffer(buf_t2, &td_t2, 0, bpr, true);
++        assert!(!tex_t2.is_null(), "tier2 buf tex failed: {}", unsafe { std::ffi::CStr::from_ptr(nmb_last_error()) }.to_string_lossy());
++        let tex_t2_view = nmb_texture_new_view(tex_t2, RGBA8, 2, std::ptr::null(), std::ptr::null(), true);
++        assert!(!tex_t2_view.is_null());
++
++        // 2a. Clear + StoreAction::Unknown (never narrowed) -> must persist rendered pixels into backing buffer!
++        {
++            let cb = nmb_command_buffer_new(queue);
++            let mut pass = empty_pass();
++            pass.colors[0].texture = tex_t2;
++            pass.colors[0].load = 2; // Clear
++            pass.colors[0].store = 4; // Unknown
++            pass.colors[0].clear = [0.0, 1.0, 0.0, 1.0];
++            let enc = nmb_render_encoder_new(cb, &pass);
++            assert!(!enc.is_null(), "tier2 Unknown store encoder failed: {}", unsafe { std::ffi::CStr::from_ptr(nmb_last_error()) }.to_string_lossy());
++            assert!(nmb_encoder_end(enc));
++            assert!(nmb_command_buffer_commit(cb));
++            assert_eq!(nmb_command_buffer_wait(cb, 5000), 0);
++            let ptr = nmb_buffer_contents(buf_t2).cast::<u8>();
++            let px = unsafe { std::slice::from_raw_parts(ptr, 4) };
++            assert_eq!(px, &[0, 255, 0, 255]);
++            nmb_command_buffer_release(cb);
++        }
++
++        // 2b. Clear blue + StoreAction::Unknown narrowed to DontCare via setColorStoreAction -> must NOT overwrite green!
++        {
++            let cb = nmb_command_buffer_new(queue);
++            let mut pass = empty_pass();
++            pass.colors[0].texture = tex_t2;
++            pass.colors[0].load = 2; // Clear
++            pass.colors[0].store = 4; // Unknown
++            pass.colors[0].clear = [0.0, 0.0, 1.0, 1.0];
++            let enc = nmb_render_encoder_new(cb, &pass);
++            assert!(!enc.is_null());
++            assert!(nmb_render_set_color_store_action(enc, 0, 0)); // DontCare
++            assert!(nmb_encoder_end(enc));
++            assert!(nmb_command_buffer_commit(cb));
++            assert_eq!(nmb_command_buffer_wait(cb, 5000), 0);
++            let ptr = nmb_buffer_contents(buf_t2).cast::<u8>();
++            let px = unsafe { std::slice::from_raw_parts(ptr, 4) };
++            assert_eq!(px, &[0, 255, 0, 255], "DontCare store action must not clobber buffer");
++            nmb_command_buffer_release(cb);
++        }
++
++        // 2c. Multi-attachment coexistence: slot 0 = undeclared-RT buffer view (Tier 2),
++        //     slot 1 = rotated rotation=1 IOSurface texture, both Clear + Store.
++        let rot_buf = unsafe { nmb_buffer_new(device, bpr * 8, OPT_SHARED, std::ptr::null()) };
++        assert!(!rot_buf.is_null());
++        let td_rot = make_2d_desc(BGRA8, 8, 8, USAGE_READ | 0x4, OPT_SHARED, 1);
++        let tex_rot = nmb_texture_new_on_buffer(rot_buf, &td_rot, 0, bpr, true);
++        assert!(!tex_rot.is_null());
++        {
++            let cb = nmb_command_buffer_new(queue);
++            let mut pass = empty_pass();
++            pass.colors[0].texture = tex_t2_view;
++            pass.colors[0].load = 2;
++            pass.colors[0].store = 1;
++            pass.colors[0].clear = [1.0, 0.0, 0.0, 1.0];
++            pass.colors[1].texture = tex_rot;
++            pass.colors[1].load = 2;
++            pass.colors[1].store = 1;
++            pass.colors[1].clear = [0.0, 0.5, 1.0, 1.0];
++            let enc = nmb_render_encoder_new(cb, &pass);
++            assert!(!enc.is_null(), "multi-attachment Tier2+rotated failed: {}", unsafe { std::ffi::CStr::from_ptr(nmb_last_error()) }.to_string_lossy());
++            assert!(nmb_encoder_end(enc));
++            assert!(nmb_command_buffer_commit(cb));
++            assert_eq!(nmb_command_buffer_wait(cb, 5000), 0);
++            let px0 = unsafe { std::slice::from_raw_parts(nmb_buffer_contents(buf_t2).cast::<u8>(), 4) };
++            let px1 = unsafe { std::slice::from_raw_parts(nmb_buffer_contents(rot_buf).cast::<u8>(), 4) };
++            assert_eq!(px0, &[255, 0, 0, 255]);
++            assert_eq!(px1[0], 255);
++            assert!((127..=128).contains(&px1[1]), "rot g={}", px1[1]);
++            assert_eq!(px1[2], 0);
++            assert_eq!(px1[3], 255);
++            nmb_command_buffer_release(cb);
++        }
++
++        // 2d. LoadAction::Load on Tier 2 executes pre-pass blit cleanly and preserves pixels.
++        {
++            let ptr = nmb_buffer_contents(buf_t2).cast::<u8>();
++            unsafe { std::slice::from_raw_parts_mut(ptr, 4) }.copy_from_slice(&[11, 22, 33, 44]);
++            let cb = nmb_command_buffer_new(queue);
++            let mut pass = empty_pass();
++            pass.colors[0].texture = tex_t2;
++            pass.colors[0].load = 1; // Load
++            pass.colors[0].store = 1; // Store
++            let enc = nmb_render_encoder_new(cb, &pass);
++            assert!(!enc.is_null(), "tier2 LoadAction::Load failed: {}", unsafe { std::ffi::CStr::from_ptr(nmb_last_error()) }.to_string_lossy());
++            assert!(nmb_encoder_end(enc));
++            assert!(nmb_command_buffer_commit(cb));
++            assert_eq!(nmb_command_buffer_wait(cb, 5000), 0);
++            let px = unsafe { std::slice::from_raw_parts(nmb_buffer_contents(buf_t2).cast::<u8>(), 4) };
++            assert_eq!(px, &[11, 22, 33, 44]);
++            nmb_command_buffer_release(cb);
++        }
++
++        // 3. BLOCK_WRITES_ONLY (0x10000) -> promoted to SHADER_WRITE in runtime while preserving
++        //    original Metal usage metadata, including texture views and swizzle safety.
++        let td_bwo = make_2d_desc(RGBA8, 8, 8, USAGE_READ | USAGE_BWO, OPT_SHARED, 0);
++        let tex_bwo = nmb_texture_new(device, &td_bwo);
++        assert!(!tex_bwo.is_null());
++        let mut bwo_desc = make_2d_desc(RGBA8, 8, 8, 0, OPT_SHARED, 0);
++        nmb_texture_describe(tex_bwo, &mut bwo_desc);
++        assert_eq!(bwo_desc.usage, USAGE_READ | USAGE_BWO);
++        {
++            let live = unsafe { &*tex_bwo }.0.live().unwrap();
++            assert!(live.descriptor().usage.contains(TextureUsage::SHADER_WRITE));
++        }
++        let tex_bwo_view = nmb_texture_new_view(tex_bwo, RGBA8, 2, std::ptr::null(), std::ptr::null(), true);
++        assert!(!tex_bwo_view.is_null());
++        {
++            let live = unsafe { &*tex_bwo_view }.0.live().unwrap();
++            assert!(live.descriptor().usage.contains(TextureUsage::SHADER_WRITE));
++        }
++        let mut td_bwo_swiz = make_2d_desc(RGBA8, 8, 8, USAGE_READ | USAGE_BWO, OPT_SHARED, 0);
++        // Pack non-default swizzle (B, G, R, A) with valid bit 32 set.
++        td_bwo_swiz.swizzle = (1u64 << 32) | 4 | (3 << 8) | (2 << 16) | (5 << 24);
++        let tex_bwo_swiz = nmb_texture_new(device, &td_bwo_swiz);
++        assert!(!tex_bwo_swiz.is_null(), "swizzled BLOCK_WRITES_ONLY must not fail own_checks");
++
++        // Heap tests: Shared heap for buffer aliasing + Private heap for texture placement (works on both UMA and discrete GPUs).
++        let buf_unrelated = unsafe { nmb_buffer_new(device, 4096, OPT_SHARED, std::ptr::null()) };
++        let heap_a = nmb_heap_new(device, 0, 1 << 20, OPT_SHARED);
++        let heap_b = nmb_heap_new(device, 0, 1 << 20, OPT_SHARED);
++        let heap_priv = nmb_heap_new(device, 0, 1 << 20, 2 << 4); // StorageMode::Private
++        assert!(!heap_a.is_null() && !heap_b.is_null() && !heap_priv.is_null());
++        let heap_buf_1 = nmb_heap_new_buffer(heap_a, 4096, OPT_SHARED, u64::MAX);
++        let heap_buf_2 = nmb_heap_new_buffer(heap_a, 4096, OPT_SHARED, u64::MAX);
++        let td_heap_priv = make_2d_desc(RGBA8, 8, 8, USAGE_READ, 2 << 4, 0);
++        let heap_tex_a = nmb_heap_new_texture(heap_priv, &td_heap_priv, u64::MAX);
++        let heap_buf_priv = nmb_heap_new_buffer(heap_priv, 4096, 2 << 4, u64::MAX);
++        let heap_buf_b = nmb_heap_new_buffer(heap_b, 4096, OPT_SHARED, u64::MAX);
++        assert!(
++            !heap_buf_1.is_null() && !heap_buf_2.is_null() && !heap_tex_a.is_null()
++                && !heap_buf_priv.is_null() && !heap_buf_b.is_null(),
++            "heap resource alloc failed: {}",
++            unsafe { std::ffi::CStr::from_ptr(nmb_last_error()) }.to_string_lossy()
++        );
++
++        // Also test Tier 2 on heap_tex_a (Private heap texture without RENDER_TARGET), reading back via blit to Shared buffer.
++        let readback_buf = unsafe { nmb_buffer_new(device, 4096, OPT_SHARED, std::ptr::null()) };
++        assert!(!readback_buf.is_null());
++        {
++            let cb = nmb_command_buffer_new(queue);
++            let mut pass = empty_pass();
++            pass.colors[0].texture = heap_tex_a;
++            pass.colors[0].load = 2;
++            pass.colors[0].store = 1;
++            pass.colors[0].clear = [0.25, 0.5, 0.75, 1.0];
++            let enc = nmb_render_encoder_new(cb, &pass);
++            assert!(!enc.is_null(), "tier2 heap texture failed: {}", unsafe { std::ffi::CStr::from_ptr(nmb_last_error()) }.to_string_lossy());
++            assert!(nmb_encoder_end(enc));
++
++            // Set sentinel error; uses_* queries MUST NOT clobber nmb_last_error()!
++            set_error("sentinel-error-unchanged".into());
++            assert_eq!(nmb_command_buffer_uses_texture(cb, heap_tex_a), 1);
++            assert_eq!(nmb_command_buffer_uses_buffer(cb, heap_buf_priv), 1); // same heap_priv!
++            assert_eq!(nmb_command_buffer_uses_buffer(cb, heap_buf_1), 0); // different heap_a!
++            assert_eq!(nmb_command_buffer_uses_buffer(cb, heap_buf_b), 0); // different heap_b!
++            assert_eq!(nmb_command_buffer_uses_buffer(cb, buf_unrelated), 0);
++            assert_eq!(nmb_command_buffer_uses_texture(cb, tex_t1), 0);
++            assert_eq!(nmb_command_buffer_uses_buffer(cb, std::ptr::null()), -1);
++            assert_eq!(nmb_command_buffer_uses_texture(std::ptr::null(), tex_t1), -1);
++            let last = unsafe { std::ffi::CStr::from_ptr(nmb_last_error()) }.to_str().unwrap();
++            assert_eq!(last, "sentinel-error-unchanged");
++
++            let blit = nmb_blit_encoder_new(cb);
++            assert!(!blit.is_null());
++            let src_org = [0u64, 0, 0];
++            let ext = [8u64, 8, 1];
++            assert!(nmb_blit_texture_to_buffer(blit, heap_tex_a, 0, 0, src_org.as_ptr(), ext.as_ptr(), readback_buf, 0, 32, 256));
++            assert!(nmb_encoder_end(blit));
++            assert!(nmb_command_buffer_commit(cb));
++            assert_eq!(nmb_command_buffer_wait(cb, 5000), 0);
++            let px = unsafe { std::slice::from_raw_parts(nmb_buffer_contents(readback_buf).cast::<u8>(), 4) };
++            assert!((63..=64).contains(&px[0]), "heap r={}", px[0]);
++            assert!((127..=128).contains(&px[1]), "heap g={}", px[1]);
++            assert!((191..=192).contains(&px[2]), "heap b={}", px[2]);
++            assert_eq!(px[3], 255);
++            nmb_command_buffer_release(cb);
++        }
++
++        // Verify two distinct buffers on the same Shared heap alias via heap_id.
++        {
++            let cb = nmb_command_buffer_new(queue);
++            let blit = nmb_blit_encoder_new(cb);
++            assert!(!blit.is_null());
++            assert!(nmb_blit_fill_buffer(blit, heap_buf_1, 0, 256, 0x77));
++            assert!(nmb_encoder_end(blit));
++            assert_eq!(nmb_command_buffer_uses_buffer(cb, heap_buf_1), 1);
++            assert_eq!(nmb_command_buffer_uses_buffer(cb, heap_buf_2), 1); // same heap_a!
++            assert_eq!(nmb_command_buffer_uses_buffer(cb, heap_buf_b), 0); // different heap_b!
++            assert!(nmb_command_buffer_commit(cb));
++            assert_eq!(nmb_command_buffer_wait(cb, 5000), 0);
++            nmb_command_buffer_release(cb);
++        }
++
++        // Verify buffer <-> texture-over-buffer <-> view aliasing in uses_{buffer,texture}.
++        {
++            let cb = nmb_command_buffer_new(queue);
++            let blit = nmb_blit_encoder_new(cb);
++            assert!(!blit.is_null());
++            assert!(nmb_blit_fill_buffer(blit, buf_t2, 0, 256, 0x33));
++            assert!(nmb_encoder_end(blit));
++            assert_eq!(nmb_command_buffer_uses_buffer(cb, buf_t2), 1);
++            assert_eq!(nmb_command_buffer_uses_texture(cb, tex_t2), 1);
++            assert_eq!(nmb_command_buffer_uses_texture(cb, tex_t2_view), 1);
++            assert_eq!(nmb_command_buffer_uses_buffer(cb, buf_unrelated), 0);
++            assert_eq!(nmb_command_buffer_uses_texture(cb, tex_t1), 0);
++            assert!(nmb_command_buffer_commit(cb));
++            assert_eq!(nmb_command_buffer_wait(cb, 5000), 0);
++            nmb_command_buffer_release(cb);
++        }
++
++        // Verify use_heap marks all resources on that heap.
++        {
++            let cb = nmb_command_buffer_new(queue);
++            let enc = nmb_compute_encoder_new(cb);
++            assert!(!enc.is_null());
++            assert!(nmb_encoder_use_heap(enc, cb, heap_b, 0));
++            assert!(nmb_encoder_end(enc));
++            assert_eq!(nmb_command_buffer_uses_buffer(cb, heap_buf_b), 1);
++            assert_eq!(nmb_command_buffer_uses_buffer(cb, heap_buf_1), 0);
++            assert!(nmb_command_buffer_commit(cb));
++            assert_eq!(nmb_command_buffer_wait(cb, 5000), 0);
++            nmb_command_buffer_release(cb);
++        }
++
++        // Verify YCbCr texture shares dep key with its planar IOSurface backing buffer and sibling view.
++        {
++            let ycbcr_buf = unsafe { nmb_buffer_new(device, 4096, OPT_SHARED, std::ptr::null()) };
++            assert!(!ycbcr_buf.is_null());
++            let td_ycbcr = make_2d_desc(505, 8, 8, USAGE_READ, OPT_SHARED, 0); // MTLPixelFormatYCbCr420_8P_FullRange (505)
++            let ycbcr_tex = unsafe {
++                nmb_texture_new_on_surface(
++                    device, ycbcr_buf, &td_ycbcr,
++                    0, 64, 0x34323066, 0, 8, 8,
++                    512, 64, 0, None, std::ptr::null(),
++                )
++            };
++            assert!(!ycbcr_tex.is_null(), "ycbcr tex failed: {}", unsafe { std::ffi::CStr::from_ptr(nmb_last_error()) }.to_string_lossy());
++            let ycbcr_view = nmb_texture_new_view(ycbcr_tex, 500, 2, std::ptr::null(), std::ptr::null(), true);
++            assert!(!ycbcr_view.is_null(), "ycbcr sibling view failed: {}", unsafe { std::ffi::CStr::from_ptr(nmb_last_error()) }.to_string_lossy());
++            let cb = nmb_command_buffer_new(queue);
++            let enc = nmb_compute_encoder_new(cb);
++            assert!(!enc.is_null());
++            assert!(nmb_encoder_set_texture(enc, 0, ycbcr_tex, 0));
++            assert!(nmb_encoder_end(enc));
++            assert_eq!(nmb_command_buffer_uses_texture(cb, ycbcr_tex), 1);
++            assert_eq!(nmb_command_buffer_uses_texture(cb, ycbcr_view), 1);
++            assert_eq!(nmb_command_buffer_uses_buffer(cb, ycbcr_buf), 1);
++            assert_eq!(nmb_command_buffer_uses_buffer(cb, buf_unrelated), 0);
++            assert!(nmb_command_buffer_commit(cb));
++            assert_eq!(nmb_command_buffer_wait(cb, 5000), 0);
++            nmb_command_buffer_release(cb);
++            nmb_texture_release(ycbcr_view);
++            nmb_texture_release(ycbcr_tex);
++            nmb_buffer_release(ycbcr_buf);
++        }
++
++        nmb_buffer_release(readback_buf);
++        nmb_texture_release(heap_tex_a);
++        nmb_buffer_release(heap_buf_priv);
++        nmb_buffer_release(heap_buf_1);
++        nmb_buffer_release(heap_buf_2);
++        nmb_buffer_release(heap_buf_b);
++        nmb_heap_release(heap_priv);
++        nmb_heap_release(heap_a);
++        nmb_heap_release(heap_b);
++        nmb_buffer_release(buf_unrelated);
++        nmb_texture_release(tex_bwo_swiz);
++        nmb_texture_release(tex_bwo_view);
++        nmb_texture_release(tex_bwo);
++        nmb_texture_release(tex_rot);
++        nmb_buffer_release(rot_buf);
++        nmb_texture_release(tex_t2_view);
++        nmb_texture_release(tex_t2);
++        nmb_buffer_release(buf_t2);
++        nmb_texture_release(tex_t1);
++        nmb_queue_release(queue);
++        nmb_device_release(device);
++        let _ = std::fs::remove_dir_all(root);
++    }
++
++    #[test]
++    fn live_layered_3d_standin_and_refusal_diagnostics_on_vulkan() {
++        let root = std::env::temp_dir().join(format!(
++            "nmb-layered-3d-vulkan-{}-{}",
++            std::process::id(),
++            metal2vulkan_runtime::host_time()
++        ));
++        let cache = std::ffi::CString::new(root.to_str().unwrap()).unwrap();
++        let device = unsafe { nmb_device_open(c"libvulkan.so.1".as_ptr(), cache.as_ptr()) };
++        assert!(
++            !device.is_null(),
++            "{}",
++            unsafe { std::ffi::CStr::from_ptr(nmb_last_error()) }.to_string_lossy()
++        );
++        let queue = nmb_queue_new(device);
++        assert!(!queue.is_null());
++
++        const RGBA8: u64 = 70; // MTLPixelFormatRGBA8Unorm
++        const USAGE_READ: u64 = 0x1;
++        const USAGE_RT: u64 = 0x4;
++        const USAGE_PFV: u64 = 0x10;
++        const OPT_SHARED: u64 = 0;
++
++        let make_3d_desc = |usage: u64| NmbTextureDescriptor {
++            kind: 7, // Type3D
++            format: RGBA8,
++            width: 8,
++            height: 8,
++            depth: 6,
++            levels: 1,
++            samples: 1,
++            array_length: 1,
++            usage,
++            options: OPT_SHARED,
++            rotation: 0,
++            framebuffer_only: 0,
++            is_drawable: 0,
++            swizzle: 0,
++            allow_gpu_optimized_contents: 1,
++        };
++
++        // Helper: seed all 6 slices with `seed_px`, render Clear+Store into slices [1..5)
++        // (`depth_plane = 1, array_length = 4`), verify exact slice writeback + untouched neighbors,
++        // then run a Load+Store pass on [1..5) to verify multi-slice load blit.
++        let run_layered_3d_case = |label: &str, usage: u64, seed_px: [u8; 4], clear: [f64; 4], expect: [u8; 4]| {
++            let td = make_3d_desc(usage);
++            let tex = nmb_texture_new(device, &td);
++            assert!(
++                !tex.is_null(),
++                "{label} alloc failed: {}",
++                unsafe { std::ffi::CStr::from_ptr(nmb_last_error()) }.to_string_lossy()
++            );
++            let mut seed = vec![0u8; 8 * 8 * 6 * 4];
++            for chunk in seed.chunks_exact_mut(4) {
++                chunk.copy_from_slice(&seed_px);
++            }
++            let full_region = [0u64, 0, 0, 8, 8, 6];
++            assert!(
++                unsafe {
++                    nmb_texture_replace(
++                        tex,
++                        full_region.as_ptr(),
++                        0,
++                        0,
++                        seed.as_ptr().cast(),
++                        32,
++                        256,
++                        seed.len() as u64,
++                    )
++                },
++                "{label} replace failed: {}",
++                unsafe { std::ffi::CStr::from_ptr(nmb_last_error()) }.to_string_lossy()
++            );
++
++            // Clear + Store across 4 depth planes starting at depth_plane = 1.
++            {
++                let cb = nmb_command_buffer_new(queue);
++                let mut pass = empty_pass();
++                pass.array_length = 4;
++                pass.colors[0].texture = tex;
++                pass.colors[0].depth_plane = 1;
++                pass.colors[0].load = 2; // Clear
++                pass.colors[0].store = 1; // Store
++                pass.colors[0].clear = clear;
++                let enc = nmb_render_encoder_new(cb, &pass);
++                assert!(
++                    !enc.is_null(),
++                    "{label} layered 3D encoder failed: {}",
++                    unsafe { std::ffi::CStr::from_ptr(nmb_last_error()) }.to_string_lossy()
++                );
++                assert!(nmb_encoder_end(enc));
++                assert!(nmb_command_buffer_commit(cb));
++                assert_eq!(nmb_command_buffer_wait(cb, 5000), 0);
++                assert_eq!(nmb_command_buffer_status(cb), 4);
++                nmb_command_buffer_release(cb);
++            }
++
++            // Read back all 6 depth slices individually and verify exact slice targeting.
++            for z in 0u64..6 {
++                let mut px = vec![0u8; 8 * 8 * 4];
++                let slice_region = [0u64, 0, z, 8, 8, 1];
++                assert!(
++                    unsafe {
++                        nmb_texture_get_bytes(
++                            tex,
++                            px.as_mut_ptr().cast(),
++                            32,
++                            256,
++                            px.len() as u64,
++                            slice_region.as_ptr(),
++                            0,
++                            0,
++                        )
++                    },
++                    "{label} get_bytes z={z} failed"
++                );
++                let want = if (1..5).contains(&z) { expect } else { seed_px };
++                for c in 0..4 {
++                    assert!(
++                        (i16::from(px[c]) - i16::from(want[c])).abs() <= 1,
++                        "{label} z={z} ch={c}: got {:?}, want {:?}",
++                        &px[..4],
++                        want
++                    );
++                }
++            }
++
++            // Load + Store pass across the same 4 depth planes exercises encode_load_into_blit.
++            {
++                let cb = nmb_command_buffer_new(queue);
++                let mut pass = empty_pass();
++                pass.array_length = 4;
++                pass.colors[0].texture = tex;
++                pass.colors[0].depth_plane = 1;
++                pass.colors[0].load = 1; // Load
++                pass.colors[0].store = 1; // Store
++                let enc = nmb_render_encoder_new(cb, &pass);
++                assert!(
++                    !enc.is_null(),
++                    "{label} layered 3D Load encoder failed: {}",
++                    unsafe { std::ffi::CStr::from_ptr(nmb_last_error()) }.to_string_lossy()
++                );
++                assert!(nmb_encoder_end(enc));
++                assert!(nmb_command_buffer_commit(cb));
++                assert_eq!(nmb_command_buffer_wait(cb, 5000), 0);
++                nmb_command_buffer_release(cb);
++            }
++            nmb_texture_release(tex);
++        };
++
++        // Case 1: Undeclared-RT Type3D (USAGE_READ | USAGE_PFV bypasses Tier 1 -> pure Tier 2).
++        run_layered_3d_case(
++            "undeclared-3d-tier2",
++            USAGE_READ | USAGE_PFV,
++            [11, 22, 33, 44],
++            [0.25, 0.5, 0.75, 1.0],
++            [64, 128, 191, 255],
++        );
++        // Case 2: Declared-RT Type3D (USAGE_READ | USAGE_RT -> bypasses runtime Gap::RenderPass(TextureType)).
++        run_layered_3d_case(
++            "declared-3d-rt",
++            USAGE_READ | USAGE_RT,
++            [55, 66, 77, 88],
++            [1.0, 0.25, 0.0, 1.0],
++            [255, 64, 0, 255],
++        );
++        // Case 3: Tier-1 promoted standalone Type3D (USAGE_READ only).
++        run_layered_3d_case(
++            "tier1-promoted-3d",
++            USAGE_READ,
++            [9, 8, 7, 6],
++            [0.0, 1.0, 0.5, 1.0],
++            [0, 255, 128, 255],
++        );
++
++        // Case 4: Declined attachment refusal carries compact non-opaque descriptor diagnostics
++        // (sample_count=4 MSAA with USAGE_READ|USAGE_PFV -> declined by both Tier 1 & Tier 2).
++        {
++            let mut td_msaa = make_2d_desc(RGBA8, 8, 8, USAGE_READ | USAGE_PFV, 2 << 4, 0);
++            td_msaa.kind = 4; // Type2DMultisample
++            td_msaa.samples = 4;
++            let tex_msaa = nmb_texture_new(device, &td_msaa);
++            assert!(
++                !tex_msaa.is_null(),
++                "msaa alloc failed: {}",
++                unsafe { std::ffi::CStr::from_ptr(nmb_last_error()) }.to_string_lossy()
++            );
++            let cb = nmb_command_buffer_new(queue);
++            let mut pass = empty_pass();
++            pass.colors[0].texture = tex_msaa;
++            pass.colors[0].load = 2;
++            pass.colors[0].store = 1;
++            let enc = nmb_render_encoder_new(cb, &pass);
++            assert!(enc.is_null(), "undeclared-RT MSAA must be refused");
++            let err = unsafe { std::ffi::CStr::from_ptr(nmb_last_error()) }.to_string_lossy().into_owned();
++            assert!(
++                err.starts_with("render encoder: Refused(AttachmentUsage"),
++                "unexpected MSAA error prefix: {err}"
++            );
++            assert!(
++                err.contains("[c0 t=4 p=70 u=0x11 8x8x1 m1s4a1 L0/S0/Z0/A0 yr=00]"),
++                "missing compact descriptor diagnostics in error: {err}"
++            );
++            nmb_command_buffer_release(cb);
++            nmb_texture_release(tex_msaa);
++        }
++
++        // Case 5: Out-of-bounds layered Type3D (depth_plane=4, array_length=4 > depth=6) is declined
++        // cleanly with non-opaque descriptor diagnostics.
++        {
++            let td = make_3d_desc(USAGE_READ | USAGE_RT);
++            let tex = nmb_texture_new(device, &td);
++            assert!(!tex.is_null());
++            let cb = nmb_command_buffer_new(queue);
++            let mut pass = empty_pass();
++            pass.array_length = 4;
++            pass.colors[0].texture = tex;
++            pass.colors[0].depth_plane = 4;
++            pass.colors[0].load = 2;
++            pass.colors[0].store = 1;
++            let enc = nmb_render_encoder_new(cb, &pass);
++            assert!(enc.is_null(), "OOB layered 3D must be refused");
++            let err = unsafe { std::ffi::CStr::from_ptr(nmb_last_error()) }.to_string_lossy().into_owned();
++            assert!(err.starts_with("render encoder: "), "unexpected OOB 3D error prefix: {err}");
++            assert!(
++                err.contains("[c0 t=7 p=70 ") && err.contains("8x8x6 m1s1a1 L0/S0/Z4/A4 yr=00]"),
++                "missing compact 3D OOB diagnostics in error: {err}"
++            );
++            nmb_command_buffer_release(cb);
++            nmb_texture_release(tex);
++        }
++
++        nmb_queue_release(queue);
++        nmb_device_release(device);
++        let _ = std::fs::remove_dir_all(root);
++    }
+ }
+--- a/bridge/NativeMetalResources.rs
++++ b/bridge/NativeMetalResources.rs
+@@ -2,11 +2,129 @@
+ //! Consumer-owned Metal buffer options and allocation handles for runtime v2.
+
+ use metal2vulkan_runtime as rt;
++use std::collections::HashSet;
+ use std::ops::Deref;
+ use std::ptr::NonNull;
+ use std::sync::atomic::{AtomicU64, Ordering};
+ use std::sync::{Arc, Mutex};
+
++static NEXT_STORAGE_ID: AtomicU64 = AtomicU64::new(1);
++
++pub(crate) fn next_storage_id() -> u64 {
++    NEXT_STORAGE_ID.fetch_add(1, Ordering::Relaxed)
++}
++
++/// Storage identity key used by command-buffer resource-overlap queries (`nmb_command_buffer_uses_*`).
++/// Covers standalone allocations, buffer-backed/rotated/YCbCr textures, texture views, heap aliasing,
++/// and overlapping imported host/IOSurface virtual ranges without false negatives.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) struct ResourceDepKey {
++    pub storage_id: u64,
++    pub secondary_storage_id: Option<u64>,
++    pub heap_id: Option<u64>,
++    pub host_range: Option<(usize, usize)>,
++}
++
++impl ResourceDepKey {
++    pub(crate) fn standalone(storage_id: u64) -> Self {
++        Self {
++            storage_id,
++            secondary_storage_id: None,
++            heap_id: None,
++            host_range: None,
++        }
++    }
++
++    pub(crate) fn heap_placed(storage_id: u64, heap_id: u64) -> Self {
++        Self {
++            storage_id,
++            secondary_storage_id: None,
++            heap_id: Some(heap_id),
++            host_range: None,
++        }
++    }
++
++    pub(crate) fn imported(storage_id: u64, start: usize, length: u64) -> Self {
++        let len = usize::try_from(length).unwrap_or(usize::MAX);
++        let end = start.saturating_add(len);
++        let host_range = (end > start).then_some((start, end));
++        Self {
++            storage_id,
++            secondary_storage_id: None,
++            heap_id: None,
++            host_range,
++        }
++    }
++
++    pub(crate) fn with_secondary(mut self, secondary_storage_id: u64) -> Self {
++        self.secondary_storage_id = Some(secondary_storage_id);
++        self
++    }
++}
++
++/// Per-command-buffer resource dependency set answering `nmb_command_buffer_uses_{buffer,texture}`
++/// without false negatives.
++#[derive(Default)]
++pub(crate) struct CommandBufferDeps {
++    storage_ids: HashSet<u64>,
++    heap_ids: HashSet<u64>,
++    host_ranges: Vec<(usize, usize)>,
++    conservative_all: bool,
++}
++
++impl CommandBufferDeps {
++    pub(crate) fn record_key(&mut self, key: ResourceDepKey) {
++        self.storage_ids.insert(key.storage_id);
++        if let Some(secondary) = key.secondary_storage_id {
++            self.storage_ids.insert(secondary);
++        }
++        if let Some(heap_id) = key.heap_id {
++            self.heap_ids.insert(heap_id);
++        }
++        if let Some(range) = key.host_range {
++            if !self.host_ranges.contains(&range) {
++                self.host_ranges.push(range);
++            }
++        }
++    }
++
++    pub(crate) fn record_heap(&mut self, heap_id: u64) {
++        self.heap_ids.insert(heap_id);
++    }
++
++    #[allow(dead_code)]
++    pub(crate) fn mark_wildcard(&mut self) {
++        self.conservative_all = true;
++    }
++
++    pub(crate) fn uses(&self, key: ResourceDepKey) -> bool {
++        if self.conservative_all {
++            return true;
++        }
++        if self.storage_ids.contains(&key.storage_id) {
++            return true;
++        }
++        if key
++            .secondary_storage_id
++            .is_some_and(|id| self.storage_ids.contains(&id))
++        {
++            return true;
++        }
++        if key
++            .heap_id
++            .is_some_and(|id| self.heap_ids.contains(&id))
++        {
++            return true;
++        }
++        if let Some((start, end)) = key.host_range {
++            if self.host_ranges.iter().any(|&(s, e)| start < e && s < end) {
++                return true;
++            }
++        }
++        false
++    }
++}
++
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub enum StorageMode {
+     Shared,
+@@ -79,6 +197,7 @@
+     imported_alias: Option<(usize, u64)>,
+     lease: Option<Arc<crate::heap::Lease>>,
+     pub(crate) ownership: Arc<crate::ownership::Ownership>,
++    dep_key: ResourceDepKey,
+ }
+
+ impl Deref for Buffer {
+@@ -95,6 +214,7 @@
+         options: ResourceOptions,
+         lease: Arc<crate::heap::Lease>,
+     ) -> Self {
++        let heap_id = lease.heap_id();
+         Self {
+             raw,
+             device,
+@@ -105,6 +225,7 @@
+             imported_alias: None,
+             ownership: crate::ownership::Ownership::new(vec![lease.clone()]),
+             lease: Some(lease),
++            dep_key: ResourceDepKey::heap_placed(next_storage_id(), heap_id),
+         }
+     }
+     pub fn make_aliasable(&self) -> Result<(), String> {
+@@ -168,6 +289,7 @@
+             imported_alias: None,
+             ownership: crate::ownership::Ownership::new(placements.into_iter().map(|p| p as crate::ownership::Owner).collect()),
+             lease: None,
++            dep_key: ResourceDepKey::standalone(next_storage_id()),
+         };
+         if let Some(bytes) = bytes {
+             if options.storage_mode() == StorageMode::Private {
+@@ -356,6 +478,7 @@
+             imported_alias: Some(imported_alias),
+             ownership: crate::ownership::Ownership::new(vec![]),
+             lease: None,
++            dep_key: ResourceDepKey::imported(next_storage_id(), pointer.as_ptr() as usize, length),
+         })
+     }
+
+@@ -384,6 +507,10 @@
+         unsafe { self.raw.set_surface_seed_source(seed_fn, context) }
+     }
+
++    pub(crate) fn dep_key(&self) -> ResourceDepKey {
++        self.dep_key
++    }
++
+     pub fn resource_options(&self) -> ResourceOptions {
+         self.options
+     }
+@@ -398,3 +525,45 @@
+         PurgeableState::from_raw(previous)
+     }
+ }
++
++#[cfg(test)]
++mod dep_tests {
++    use super::*;
++
++    #[test]
++    fn command_buffer_deps_tracks_direct_secondary_heap_host_and_wildcard() {
++        let mut deps = CommandBufferDeps::default();
++        let buf_a = ResourceDepKey::standalone(10);
++        let buf_b = ResourceDepKey::standalone(11);
++        let ycbcr = ResourceDepKey::imported(20, 0x10000, 0x4000).with_secondary(21);
++        let ycbcr_sibling = ResourceDepKey::imported(20, 0x10000, 0x4000).with_secondary(22);
++        let alias_overlap = ResourceDepKey::imported(23, 0x12000, 0x4000);
++        let alias_disjoint = ResourceDepKey::imported(24, 0x14000, 0x1000);
++        let heap_r1 = ResourceDepKey::heap_placed(30, 500);
++        let heap_r2 = ResourceDepKey::heap_placed(31, 500);
++        let heap_other = ResourceDepKey::heap_placed(32, 501);
++
++        deps.record_key(buf_a);
++        assert!(deps.uses(buf_a));
++        assert!(!deps.uses(buf_b));
++
++        deps.record_key(ycbcr);
++        assert!(deps.uses(ycbcr));
++        assert!(deps.uses(ycbcr_sibling));
++        assert!(deps.uses(alias_overlap));
++        assert!(!deps.uses(alias_disjoint));
++
++        deps.record_key(heap_r1);
++        assert!(deps.uses(heap_r1));
++        assert!(deps.uses(heap_r2));
++        assert!(!deps.uses(heap_other));
++
++        deps.record_heap(501);
++        assert!(deps.uses(heap_other));
++
++        assert!(!deps.uses(buf_b));
++        deps.mark_wildcard();
++        assert!(deps.uses(buf_b));
++        assert!(deps.uses(alias_disjoint));
++    }
++}
+--- a/bridge/NativeMetalTexture.rs
++++ b/bridge/NativeMetalTexture.rs
+@@ -1,7 +1,7 @@
+ // SPDX-License-Identifier: MIT
+ //! Metal texture metadata and ownership over runtime-v2 images and buffer views.
+
+-use crate::resources::{Buffer, PurgeableState, ResourceOptions, StorageMode};
++use crate::resources::{Buffer, PurgeableState, ResourceDepKey, ResourceOptions, StorageMode, next_storage_id};
+ use metal2vulkan::metal::{PixelFormat, TextureSwizzleChannels, TextureType, TextureUsage};
+ use metal2vulkan_runtime as rt;
+ use std::ops::{Deref, Range};
+@@ -712,6 +712,296 @@
+     }
+ }
+
++pub(crate) mod undeclared_rt {
++    use super::{TextureDescriptor, texture_needs_index};
++    use crate::resources::ResourceOptions;
++    use metal2vulkan::metal::{PixelFormat, TextureSwizzleChannels, TextureType, TextureUsage};
++    use metal2vulkan_runtime as rt;
++    use std::sync::Arc;
++
++    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
++    pub(crate) struct UndeclaredRtPlan {
++        pub width: u32,
++        pub height: u32,
++        pub layers: u32,
++        pub scratch_type: TextureType,
++        pub sample_count: u32,
++        pub pixel_format: PixelFormat,
++        pub orig_level: u32,
++        pub orig_slice: u32,
++        pub orig_depth_plane: u32,
++        pub orig_is_3d: bool,
++    }
++
++    /// Whether an undeclared-RT color scratch target must be copied back to its original texture on
++    /// `end_encoding`. Honors `StoreAction::Unknown` as a write so deferred store actions that are
++    /// never narrowed to `DontCare` still persist rendered pixels.
++    pub(crate) fn should_store_undeclared_target(
++        load: rt::LoadAction,
++        store: rt::StoreAction,
++        has_draw: bool,
++    ) -> bool {
++        if !matches!(
++            store,
++            rt::StoreAction::Store
++                | rt::StoreAction::StoreAndMultisampleResolve
++                | rt::StoreAction::Unknown
++        ) {
++            return false;
++        }
++        !(load == rt::LoadAction::Load && !has_draw)
++    }
++
++    pub(crate) fn validate_plan(
++        rd: &rt::TextureDescriptor,
++        is_compressed_or_unknown: bool,
++        is_ycbcr: bool,
++        is_rotated: bool,
++        level: u32,
++        slice: u32,
++        depth_plane: u32,
++        render_target_array_length: u32,
++    ) -> Option<UndeclaredRtPlan> {
++        if is_ycbcr || is_rotated || is_compressed_or_unknown || rd.sample_count != 1 {
++            return None;
++        }
++        if metal2vulkan::metal::format::is_depth_stencil(rd.pixel_format)
++            || metal2vulkan::metal::format::ycbcr(rd.pixel_format)
++        {
++            return None;
++        }
++        if level >= rd.mipmap_level_count {
++            return None;
++        }
++        let layers = if render_target_array_length == 0 {
++            1
++        } else {
++            render_target_array_length
++        };
++        let is_3d = rd.texture_type == TextureType::Type3D;
++        // Stand-in is needed when either (1) a non-Unknown texture lacks declared RENDER_TARGET
++        // (runtime refuses AttachmentUsage), or (2) a Type3D texture is rendered with layers > 1
++        // (runtime refuses Gap::RenderPass(TextureType) for layered 3D even when RENDER_TARGET is
++        // declared or usage is Unknown).
++        let needs_undeclared_rt =
++            !rd.usage.is_empty() && !rd.usage.contains(TextureUsage::RENDER_TARGET);
++        let needs_layered_3d = is_3d && layers > 1;
++        if !needs_undeclared_rt && !needs_layered_3d {
++            return None;
++        }
++        if is_3d {
++            if slice != 0 {
++                return None;
++            }
++            let level_depth = (rd.depth >> level).max(1);
++            if depth_plane
++                .checked_add(layers)
++                .is_none_or(|end| end > level_depth)
++            {
++                return None;
++            }
++        } else {
++            let total_slices = match rd.texture_type {
++                TextureType::Type2D => 1u32,
++                TextureType::Type2DArray => rd.array_length,
++                TextureType::Cube | TextureType::CubeArray => rd.array_length.checked_mul(6)?,
++                _ => return None,
++            };
++            if slice.checked_add(layers).is_none_or(|end| end > total_slices) {
++                return None;
++            }
++        }
++        let width = (rd.width >> level).max(1);
++        let height = (rd.height >> level).max(1);
++        let scratch_type = if layers > 1 {
++            TextureType::Type2DArray
++        } else {
++            TextureType::Type2D
++        };
++        let orig_depth_plane = if is_3d { depth_plane } else { 0 };
++        Some(UndeclaredRtPlan {
++            width,
++            height,
++            layers,
++            scratch_type,
++            sample_count: rd.sample_count,
++            pixel_format: rd.pixel_format,
++            orig_level: level,
++            orig_slice: slice,
++            orig_depth_plane,
++            orig_is_3d: is_3d,
++        })
++    }
++
++    pub(crate) fn plan_undeclared_rt_standin(
++        device: &rt::Device,
++        raw: &rt::Texture,
++        is_ycbcr: bool,
++        is_rotated: bool,
++        level: u32,
++        slice: u32,
++        depth_plane: u32,
++        render_target_array_length: u32,
++    ) -> Option<UndeclaredRtPlan> {
++        let rd = raw.descriptor();
++        let info = device.pixel_format_info(rd.pixel_format.as_raw() as u64);
++        let is_compressed_or_unknown = !info.describes_a_format() || (info.flags & 0x400) != 0;
++        validate_plan(
++            rd,
++            is_compressed_or_unknown,
++            is_ycbcr,
++            is_rotated,
++            level,
++            slice,
++            depth_plane,
++            render_target_array_length,
++        )
++    }
++
++    pub(crate) fn create_scratch_target(
++        device: &rt::Device,
++        plan: &UndeclaredRtPlan,
++    ) -> Result<(rt::Texture, Arc<crate::ownership::Ownership>), String> {
++        let mut desc = TextureDescriptor::texture_2d(
++            plan.pixel_format,
++            u64::from(plan.width),
++            u64::from(plan.height),
++            false,
++        );
++        desc.texture_type = plan.scratch_type;
++        desc.sample_count = u64::from(plan.sample_count);
++        desc.array_length = u64::from(plan.layers);
++        desc.usage = TextureUsage::RENDER_TARGET;
++        desc.resource_options = ResourceOptions::private();
++        desc.swizzle = TextureSwizzleChannels::DEFAULT;
++        let runtime = desc.runtime_exact()?;
++        let index = if texture_needs_index(runtime.pixel_format, runtime.usage) {
++            Some(crate::ownership::reserve(device, rt::IndexClass::Texture)?)
++        } else {
++            None
++        };
++        let raw = device
++            .new_texture(&runtime, index.as_ref().map(|r| r.index()))
++            .map_err(|e| format!("undeclared render target scratch: {e:?}"))?;
++        let owners = index.into_iter().map(|r| r.owner()).collect();
++        Ok((raw, crate::ownership::Ownership::new(owners)))
++    }
++
++    pub(crate) fn encode_load_into_blit(
++        blit: &mut rt::BlitCommandEncoder,
++        orig: &rt::Texture,
++        scratch: &rt::Texture,
++        plan: &UndeclaredRtPlan,
++    ) -> Result<(), String> {
++        for layer in 0..plan.layers {
++            let (orig_slice, orig_z) = if plan.orig_is_3d {
++                (0, plan.orig_depth_plane + layer)
++            } else {
++                (plan.orig_slice + layer, 0)
++            };
++            blit.copy_from_texture(
++                orig,
++                rt::TexturePlace {
++                    slice: orig_slice,
++                    level: plan.orig_level,
++                    origin: [0, 0, orig_z],
++                },
++                [plan.width, plan.height, 1],
++                scratch,
++                rt::TexturePlace {
++                    slice: layer,
++                    level: 0,
++                    origin: [0, 0, 0],
++                },
++            )
++            .map_err(|e| format!("undeclared render target load copy: {e:?}"))?;
++        }
++        Ok(())
++    }
++
++    pub(crate) fn encode_store_into_blit(
++        blit: &mut rt::BlitCommandEncoder,
++        scratch: &rt::Texture,
++        orig: &rt::Texture,
++        plan: &UndeclaredRtPlan,
++    ) -> Result<(), String> {
++        for layer in 0..plan.layers {
++            let (orig_slice, orig_z) = if plan.orig_is_3d {
++                (0, plan.orig_depth_plane + layer)
++            } else {
++                (plan.orig_slice + layer, 0)
++            };
++            blit.copy_from_texture(
++                scratch,
++                rt::TexturePlace {
++                    slice: layer,
++                    level: 0,
++                    origin: [0, 0, 0],
++                },
++                [plan.width, plan.height, 1],
++                orig,
++                rt::TexturePlace {
++                    slice: orig_slice,
++                    level: plan.orig_level,
++                    origin: [0, 0, orig_z],
++                },
++            )
++            .map_err(|e| format!("undeclared render target store copy: {e:?}"))?;
++        }
++        Ok(())
++    }
++}
++
++/// Promotes Apple's private `MTLTextureUsageBlockWritesOnly` (0x10000) to `SHADER_WRITE` when
++/// swizzle-compatible, so upstream runtime-v2 builds storage image views for compute writes while
++/// Metal metadata continues to report the caller's exact `usage`.
++pub(crate) fn runtime_usage_for_descriptor(descriptor: &TextureDescriptor) -> TextureUsage {
++    let mut usage = descriptor.usage;
++    if usage.contains(TextureUsage::BLOCK_WRITES_ONLY)
++        && descriptor.swizzle == TextureSwizzleChannels::DEFAULT
++    {
++        usage |= TextureUsage::SHADER_WRITE;
++    }
++    usage
++}
++
++/// Eligibility check for Tier-1 opportunistic `RENDER_TARGET` promotion on standalone optimal
++/// textures (zero-copy support for Metal clients that render into uncompressed color textures
++/// without declaring `MTLTextureUsageRenderTarget`).
++pub(crate) fn eligible_for_opportunistic_render_target(
++    device: &rt::Device,
++    descriptor: &TextureDescriptor,
++) -> bool {
++    if descriptor.rotation != 0
++        || descriptor.framebuffer_only
++        || descriptor.usage.is_empty()
++        || descriptor.usage.contains(TextureUsage::RENDER_TARGET)
++        || descriptor.usage.contains(TextureUsage::PIXEL_FORMAT_VIEW)
++        || descriptor.swizzle != TextureSwizzleChannels::DEFAULT
++    {
++        return false;
++    }
++    if !matches!(
++        descriptor.texture_type,
++        TextureType::Type2D
++            | TextureType::Type2DArray
++            | TextureType::Cube
++            | TextureType::CubeArray
++            | TextureType::Type2DMultisample
++            | TextureType::Type2DMultisampleArray
++            | TextureType::Type3D
++    ) {
++        return false;
++    }
++    if metal2vulkan::metal::format::is_depth_stencil(descriptor.pixel_format)
++        || metal2vulkan::metal::format::ycbcr(descriptor.pixel_format)
++    {
++        return false;
++    }
++    let info = device.pixel_format_info(descriptor.pixel_format.as_raw() as u64);
++    info.describes_a_format() && (info.flags & 0x400) == 0
++}
++
+ #[derive(Clone, Debug)]
+ pub struct TextureDescriptor {
+     pub texture_type: TextureType,
+@@ -772,6 +1062,11 @@
+         }
+     }
+     pub fn runtime(&self) -> Result<rt::TextureDescriptor, String> {
++        let mut d = self.runtime_exact()?;
++        d.usage = runtime_usage_for_descriptor(self);
++        Ok(d)
++    }
++    pub(crate) fn runtime_exact(&self) -> Result<rt::TextureDescriptor, String> {
+         if self.rotation != 0 {
+             return Err("texture rotation needs the consumer's coordinate transform".into());
+         }
+@@ -813,6 +1108,7 @@
+     backing: Arc<crate::ownership::Ownership>,
+     ycbcr: Option<Arc<crate::ycbcr::YCbCrRefresh>>,
+     rotated: Option<Arc<rotated::RotatedTextureState>>,
++    dep_key: ResourceDepKey,
+ }
+ impl Deref for Texture {
+     type Target = rt::Texture;
+@@ -829,6 +1125,7 @@
+         index: Option<crate::ownership::Reservation>,
+         backing_size: u64,
+     ) -> Self {
++        let heap_id = lease.heap_id();
+         let backing = crate::ownership::Ownership::new(vec![lease.clone()]);
+         let mut owners: Vec<crate::ownership::Owner> = vec![backing.clone()];
+         if let Some(index) = index {
+@@ -845,6 +1142,7 @@
+             lease: Some(lease),
+             ycbcr: None,
+             rotated: None,
++            dep_key: ResourceDepKey::heap_placed(next_storage_id(), heap_id),
+         }
+     }
+     pub fn make_aliasable(&self) -> Result<(), String> {
+@@ -859,15 +1157,42 @@
+             .is_some_and(|lease| lease.is_aliasable())
+     }
+     pub fn allocate(device: &rt::Device, descriptor: &TextureDescriptor) -> Result<Self, String> {
+-        let runtime = descriptor.runtime()?;
+-        let index = if texture_needs_index(runtime.pixel_format, runtime.usage) {
+-            Some(crate::ownership::reserve(device, rt::IndexClass::Texture)?)
++        let try_alloc = |rt_desc: &rt::TextureDescriptor| -> Result<(rt::Texture, Option<crate::ownership::Reservation>), String> {
++            let index = if texture_needs_index(rt_desc.pixel_format, rt_desc.usage) {
++                Some(crate::ownership::reserve(device, rt::IndexClass::Texture)?)
++            } else {
++                None
++            };
++            let raw = device
++                .new_texture(rt_desc, index.as_ref().map(|r| r.index()))
++                .map_err(|e| format!("texture: {e:?}"))?;
++            Ok((raw, index))
++        };
++        let base_runtime = descriptor.runtime()?;
++        let (raw, index) = if eligible_for_opportunistic_render_target(device, descriptor) {
++            let mut rt_promoted = base_runtime;
++            rt_promoted.usage |= TextureUsage::RENDER_TARGET;
++            match try_alloc(&rt_promoted) {
++                Ok(made) => made,
++                Err(_) => match try_alloc(&base_runtime) {
++                    Ok(made) => made,
++                    Err(err) if base_runtime.usage != descriptor.usage => {
++                        let exact = descriptor.runtime_exact()?;
++                        try_alloc(&exact).map_err(|_| err)?
++                    }
++                    Err(err) => return Err(err),
++                },
++            }
+         } else {
+-            None
++            match try_alloc(&base_runtime) {
++                Ok(made) => made,
++                Err(err) if base_runtime.usage != descriptor.usage => {
++                    let exact = descriptor.runtime_exact()?;
++                    try_alloc(&exact).map_err(|_| err)?
++                }
++                Err(err) => return Err(err),
++            }
+         };
+-        let raw = device
+-            .new_texture(&runtime, index.as_ref().map(|r| r.index()))
+-            .map_err(|e| format!("texture: {e:?}"))?;
+         let owners = index.into_iter().map(|r| r.owner()).collect();
+         Ok(Self {
+             raw,
+@@ -880,6 +1205,7 @@
+             lease: None,
+             ycbcr: None,
+             rotated: None,
++            dep_key: ResourceDepKey::standalone(next_storage_id()),
+         })
+     }
+     pub(crate) fn allocate_ycbcr_target(
+@@ -915,6 +1241,11 @@
+     ) -> Self {
+         let mut reported = descriptor.clone();
+         reported.swizzle = TextureSwizzleChannels::DEFAULT;
++        let dep_key = ycbcr
++            .source()
++            .buffer()
++            .dep_key()
++            .with_secondary(ycbcr.backing_storage_id());
+         Self {
+             raw,
+             descriptor: reported,
+@@ -926,6 +1257,7 @@
+             lease: None,
+             ycbcr: Some(ycbcr),
+             rotated: None,
++            dep_key,
+         }
+     }
+
+@@ -949,20 +1281,31 @@
+         if descriptor.rotation != 0 {
+             return Self::over_buffer_rotated(buffer, descriptor, offset, bytes_per_row);
+         }
++        let try_make = |rt_desc: &rt::TextureDescriptor| -> Result<(rt::Texture, Option<crate::ownership::Reservation>), String> {
++            let index = if texture_needs_index(rt_desc.pixel_format, rt_desc.usage) {
++                Some(crate::ownership::reserve(device, rt::IndexClass::Texture)?)
++            } else {
++                None
++            };
++            let raw = (**buffer)
++                .new_texture(
++                    rt_desc,
++                    index.as_ref().map(|r| r.index()),
++                    offset,
++                    bytes_per_row,
++                )
++                .map_err(|e| format!("texture over buffer: {e:?}"))?;
++            Ok((raw, index))
++        };
+         let runtime = descriptor.runtime()?;
+-        let index = if texture_needs_index(runtime.pixel_format, runtime.usage) {
+-            Some(crate::ownership::reserve(device, rt::IndexClass::Texture)?)
+-        } else {
+-            None
++        let (raw, index) = match try_make(&runtime) {
++            Ok(made) => made,
++            Err(err) if runtime.usage != descriptor.usage => {
++                let exact = descriptor.runtime_exact()?;
++                try_make(&exact).map_err(|_| err)?
++            }
++            Err(err) => return Err(err),
+         };
+-        let raw = (**buffer)
+-            .new_texture(
+-                &runtime,
+-                index.as_ref().map(|r| r.index()),
+-                offset,
+-                bytes_per_row,
+-            )
+-            .map_err(|e| format!("texture over buffer: {e:?}"))?;
+         let mut owners: Vec<crate::ownership::Owner> = Vec::with_capacity(2);
+         if let Some(index) = index {
+             owners.push(index.owner());
+@@ -979,6 +1322,7 @@
+             lease: None,
+             ycbcr: None,
+             rotated: None,
++            dep_key: buffer.dep_key(),
+         })
+     }
+
+@@ -1047,9 +1391,18 @@
+             lease: None,
+             ycbcr: None,
+             rotated: Some(rot_state),
++            dep_key: buffer.dep_key(),
+         })
+     }
+
++    pub(crate) fn dep_key(&self) -> ResourceDepKey {
++        self.dep_key
++    }
++
++    pub(crate) fn is_rotated(&self) -> bool {
++        self.rotated.is_some()
++    }
++
+     /// Underlying image for render-pass color/resolve attachments (`pass_raw` for rotated textures).
+     pub fn render_target_raw(&self) -> &rt::Texture {
+         &self.raw
+@@ -1188,6 +1541,7 @@
+                 lease: self.lease.clone(),
+                 ycbcr: None,
+                 rotated: Some(view_rot),
++                dep_key: self.dep_key,
+             });
+         }
+         if let Some(ref ycbcr) = self.ycbcr {
+@@ -1255,6 +1609,7 @@
+             lease: self.lease.clone(),
+             ycbcr: self.ycbcr.clone(),
+             rotated: None,
++            dep_key: self.dep_key,
+         })
+     }
+     pub fn texture_type(&self) -> TextureType {
+@@ -1674,4 +2029,126 @@
+             assert_eq!(func.function_descriptor().function.info().name, expected);
+         }
+     }
++
++    #[test]
++    fn block_writes_only_promotes_to_shader_write_unless_swizzled() {
++        let mut desc = TextureDescriptor::texture_2d(PixelFormat::RGBA8Unorm, 64, 64, false);
++        desc.usage = TextureUsage::SHADER_READ | TextureUsage::BLOCK_WRITES_ONLY;
++        let promoted = desc.runtime().unwrap();
++        assert!(promoted.usage.contains(TextureUsage::SHADER_WRITE));
++        assert!(promoted.usage.contains(TextureUsage::BLOCK_WRITES_ONLY));
++        let exact = desc.runtime_exact().unwrap();
++        assert!(!exact.usage.contains(TextureUsage::SHADER_WRITE));
++        assert!(exact.usage.contains(TextureUsage::BLOCK_WRITES_ONLY));
++
++        // Non-default swizzle must not promote SHADER_WRITE (upstream own_checks refuses it).
++        desc.swizzle = TextureSwizzleChannels {
++            red: metal2vulkan::metal::TextureSwizzle::Blue,
++            green: metal2vulkan::metal::TextureSwizzle::Green,
++            blue: metal2vulkan::metal::TextureSwizzle::Red,
++            alpha: metal2vulkan::metal::TextureSwizzle::Alpha,
++        };
++        let swizzled = desc.runtime().unwrap();
++        assert!(!swizzled.usage.contains(TextureUsage::SHADER_WRITE));
++        assert!(swizzled.usage.contains(TextureUsage::BLOCK_WRITES_ONLY));
++    }
++
++    #[test]
++    fn undeclared_rt_store_action_and_plan_validation_rules() {
++        use rt::{LoadAction, StoreAction};
++        assert!(undeclared_rt::should_store_undeclared_target(LoadAction::Clear, StoreAction::Store, false));
++        assert!(undeclared_rt::should_store_undeclared_target(LoadAction::DontCare, StoreAction::Store, false));
++        assert!(undeclared_rt::should_store_undeclared_target(LoadAction::Load, StoreAction::Store, true));
++        assert!(undeclared_rt::should_store_undeclared_target(LoadAction::Clear, StoreAction::StoreAndMultisampleResolve, false));
++        assert!(undeclared_rt::should_store_undeclared_target(LoadAction::Clear, StoreAction::Unknown, false));
++        assert!(undeclared_rt::should_store_undeclared_target(LoadAction::Load, StoreAction::Unknown, true));
++        assert!(!undeclared_rt::should_store_undeclared_target(LoadAction::Load, StoreAction::Store, false));
++        assert!(!undeclared_rt::should_store_undeclared_target(LoadAction::Load, StoreAction::Unknown, false));
++        assert!(!undeclared_rt::should_store_undeclared_target(LoadAction::Clear, StoreAction::DontCare, true));
++        assert!(!undeclared_rt::should_store_undeclared_target(LoadAction::Clear, StoreAction::MultisampleResolve, true));
++
++        // 2D RGBA8Unorm with SHADER_READ only (cameracaptured colorCubeFragment2D path).
++        let mut rd = rt::TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, 128, 64);
++        rd.mipmap_level_count = 3;
++        rd.usage = TextureUsage::SHADER_READ;
++        let plan = undeclared_rt::validate_plan(&rd, false, false, false, 1, 0, 0, 0).unwrap();
++        assert_eq!((plan.width, plan.height, plan.layers, plan.scratch_type), (64, 32, 1, TextureType::Type2D));
++        // Out-of-bounds mip or slice returns None so runtime refuses cleanly.
++        assert!(undeclared_rt::validate_plan(&rd, false, false, false, 3, 0, 0, 0).is_none());
++        assert!(undeclared_rt::validate_plan(&rd, false, false, false, 0, 1, 0, 0).is_none());
++        // Already RENDER_TARGET, empty/Unknown, YCbCr, rotated, compressed, or depth/stencil -> None.
++        assert!(undeclared_rt::validate_plan(&rd, true, false, false, 0, 0, 0, 0).is_none());
++        assert!(undeclared_rt::validate_plan(&rd, false, true, false, 0, 0, 0, 0).is_none());
++        assert!(undeclared_rt::validate_plan(&rd, false, false, true, 0, 0, 0, 0).is_none());
++        let mut rd_rt = rd;
++        rd_rt.usage = TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET;
++        assert!(undeclared_rt::validate_plan(&rd_rt, false, false, false, 0, 0, 0, 0).is_none());
++        let mut rd_empty = rd;
++        rd_empty.usage = TextureUsage::empty();
++        assert!(undeclared_rt::validate_plan(&rd_empty, false, false, false, 0, 0, 0, 0).is_none());
++        let mut rd_depth = rd;
++        rd_depth.pixel_format = PixelFormat::Depth32Float;
++        assert!(undeclared_rt::validate_plan(&rd_depth, false, false, false, 0, 0, 0, 0).is_none());
++
++        // Multisample textures cannot use blit copy_from_texture in runtime-v2 -> Tier 2 excludes sample_count > 1.
++        let mut rd_msaa = rt::TextureDescriptor::new(TextureType::Type2DMultisample, PixelFormat::RGBA8Unorm, 32, 32);
++        rd_msaa.sample_count = 4;
++        rd_msaa.usage = TextureUsage::SHADER_READ;
++        assert!(undeclared_rt::validate_plan(&rd_msaa, false, false, false, 0, 0, 0, 0).is_none());
++        let mut rd_msaa_arr = rt::TextureDescriptor::new(TextureType::Type2DMultisampleArray, PixelFormat::RGBA8Unorm, 32, 32);
++        rd_msaa_arr.sample_count = 4;
++        rd_msaa_arr.array_length = 2;
++        rd_msaa_arr.usage = TextureUsage::SHADER_READ;
++        assert!(undeclared_rt::validate_plan(&rd_msaa_arr, false, false, false, 0, 0, 0, 1).is_none());
++
++        // 2D array layered render target & 3D depth plane.
++        let mut rd_arr = rt::TextureDescriptor::new(TextureType::Type2DArray, PixelFormat::RGBA8Unorm, 32, 16);
++        rd_arr.array_length = 4;
++        rd_arr.usage = TextureUsage::SHADER_READ | TextureUsage::SHADER_WRITE;
++        let arr_plan = undeclared_rt::validate_plan(&rd_arr, false, false, false, 0, 1, 0, 2).unwrap();
++        assert_eq!((arr_plan.layers, arr_plan.scratch_type, arr_plan.orig_slice), (2, TextureType::Type2DArray, 1));
++        assert!(undeclared_rt::validate_plan(&rd_arr, false, false, false, 0, 3, 0, 2).is_none());
++
++        let mut rd_3d = rt::TextureDescriptor::new(TextureType::Type3D, PixelFormat::RGBA8Unorm, 16, 16);
++        rd_3d.depth = 8;
++        rd_3d.mipmap_level_count = 2;
++        rd_3d.usage = TextureUsage::SHADER_READ;
++        // Single-plane undeclared-RT 3D -> Type2D scratch.
++        let d3_plan = undeclared_rt::validate_plan(&rd_3d, false, false, false, 0, 0, 5, 0).unwrap();
++        assert_eq!(
++            (d3_plan.orig_depth_plane, d3_plan.layers, d3_plan.scratch_type, d3_plan.orig_is_3d),
++            (5, 1, TextureType::Type2D, true)
++        );
++        // Layered undeclared-RT 3D -> Type2DArray scratch (cameracaptured 3D LUT path).
++        let d3_layered = undeclared_rt::validate_plan(&rd_3d, false, false, false, 0, 0, 2, 4).unwrap();
++        assert_eq!(
++            (d3_layered.orig_depth_plane, d3_layered.layers, d3_layered.scratch_type, d3_layered.orig_is_3d),
++            (2, 4, TextureType::Type2DArray, true)
++        );
++        // Out-of-bounds depth_plane / depth_plane + layers / mip level / non-zero slice -> None.
++        assert!(undeclared_rt::validate_plan(&rd_3d, false, false, false, 0, 0, 8, 0).is_none());
++        assert!(undeclared_rt::validate_plan(&rd_3d, false, false, false, 0, 0, 5, 4).is_none());
++        assert!(undeclared_rt::validate_plan(&rd_3d, false, false, false, 1, 0, 2, 3).is_none()); // mip 1 depth=4
++        assert!(undeclared_rt::validate_plan(&rd_3d, false, false, false, 0, 1, 0, 2).is_none());
++        assert!(undeclared_rt::validate_plan(&rd_3d, false, false, false, 0, 0, u32::MAX, 2).is_none());
++        // Layered declared-RT (and Unknown-usage) 3D ALSO routes through Type2DArray stand-in
++        // (bypasses runtime Gap::RenderPass(TextureType)), while single-plane declared-RT 3D does not.
++        let mut rd_3d_rt = rd_3d;
++        rd_3d_rt.usage = TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET;
++        assert!(undeclared_rt::validate_plan(&rd_3d_rt, false, false, false, 0, 0, 5, 0).is_none());
++        assert!(undeclared_rt::validate_plan(&rd_3d_rt, false, false, false, 0, 0, 5, 1).is_none());
++        let d3_rt_layered = undeclared_rt::validate_plan(&rd_3d_rt, false, false, false, 0, 0, 1, 6).unwrap();
++        assert_eq!(
++            (d3_rt_layered.orig_depth_plane, d3_rt_layered.layers, d3_rt_layered.scratch_type, d3_rt_layered.orig_is_3d),
++            (1, 6, TextureType::Type2DArray, true)
++        );
++        let mut rd_3d_unknown = rd_3d;
++        rd_3d_unknown.usage = TextureUsage::empty();
++        assert!(undeclared_rt::validate_plan(&rd_3d_unknown, false, false, false, 0, 0, 0, 1).is_none());
++        let d3_unk_layered = undeclared_rt::validate_plan(&rd_3d_unknown, false, false, false, 0, 0, 0, 4).unwrap();
++        assert_eq!(
++            (d3_unk_layered.orig_depth_plane, d3_unk_layered.layers, d3_unk_layered.scratch_type, d3_unk_layered.orig_is_3d),
++            (0, 4, TextureType::Type2DArray, true)
++        );
++    }
+ }
+--- a/bridge/NativeMetalYCbCr.rs
++++ b/bridge/NativeMetalYCbCr.rs
+@@ -451,6 +451,7 @@
+     source: Arc<YCbCrSource>,
+     backing_raw: rt::Texture,
+     backing_ownership: Arc<crate::ownership::Ownership>,
++    backing_storage_id: u64,
+     backing_size: u64,
+     params: YCbCrParams,
+     state: Mutex<RefreshSync>,
+@@ -461,6 +462,10 @@
+         &self.source
+     }
+
++    pub(crate) fn backing_storage_id(&self) -> u64 {
++        self.backing_storage_id
++    }
++
+     /// Synchronously ensures `backing_raw` holds the latest converted IOSurface contents before
+     /// a CPU `getBytes:` readback (which executes via the runtime upload stream outside any
+     /// consumer `MTLCommandQueue`).
+@@ -780,6 +785,10 @@
+ }
+
+ impl YCbCrSource {
++    pub(crate) fn buffer(&self) -> &Buffer {
++        &self.buffer
++    }
++
+     pub fn new(
+         converter: Arc<YCbCrConverter>,
+         buffer: Buffer,
+@@ -817,6 +826,7 @@
+                 source: Arc::clone(self),
+                 backing_raw: raw.clone(),
+                 backing_ownership: ownership.clone(),
++                backing_storage_id: crate::resources::next_storage_id(),
+                 backing_size,
+                 params,
+                 state: Mutex::new(RefreshSync {

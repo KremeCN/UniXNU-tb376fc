@@ -22,11 +22,18 @@
 extern "C" id native_bridge_metal_open_raw(const char *loader, const char *cache, uint64_t registryID,
                                            void (*missing)(const char *, const char *));
 
+@interface Tb376fcMetalWeakBox : NSObject
+@property (atomic, weak) id target;
+@end
+
+@implementation Tb376fcMetalWeakBox
+@end
+
 namespace {
 
 static unsigned gAccelPort = 0;
-static id gAccelService = nil;
-static __weak id gWrapper = nil;
+static const void *const kAccelServiceKey = &kAccelServiceKey;
+static const void *const kDeviceWrapperKey = &kDeviceWrapperKey;
 
 static unsigned lookupAcceleratorPort() {
     static std::once_flag once;
@@ -43,10 +50,21 @@ static unsigned lookupAcceleratorPort() {
 }
 
 static unsigned shimAcceleratorPort(id, SEL) { return lookupAcceleratorPort(); }
-static void shimSetAcceleratorService(id, SEL, id service) { gAccelService = service; }
-static void shimSetDeviceWrapper(id, SEL, id wrapper) { gWrapper = wrapper; }
+static void shimSetAcceleratorService(id self, SEL, id service) {
+    objc_setAssociatedObject(self, kAccelServiceKey, service, OBJC_ASSOCIATION_RETAIN);
+}
+static void shimSetDeviceWrapper(id self, SEL, id wrapper) {
+    if (!wrapper) {
+        objc_setAssociatedObject(self, kDeviceWrapperKey, nil, OBJC_ASSOCIATION_RETAIN);
+        return;
+    }
+    Tb376fcMetalWeakBox *box = [Tb376fcMetalWeakBox new];
+    box.target = wrapper;
+    objc_setAssociatedObject(self, kDeviceWrapperKey, box, OBJC_ASSOCIATION_RETAIN);
+}
 static id shimDeviceWrapper(id self, SEL) {
-    id w = gWrapper;
+    Tb376fcMetalWeakBox *box = objc_getAssociatedObject(self, kDeviceWrapperKey);
+    id w = box.target;
     return w ? w : self;
 }
 
@@ -54,7 +72,6 @@ static BOOL shimYes(id, SEL) { return YES; }
 static BOOL shimNo(id, SEL) { return NO; }
 static uint64_t shimZero64(id, SEL) { return 0; }
 static uint32_t shimZero32(id, SEL) { return 0; }
-static uint32_t shimOne32(id, SEL) { return 1; }
 static uint64_t shimCmdBufArgsSize(id, SEL) { return 4096; }
 static uint64_t shimTimestampFreq(id, SEL) { return 19200000ULL; }
 static void shimNoop(id, SEL) {}
@@ -110,7 +127,7 @@ static void installIos27Adaptations(id device) {
             {"locationNumber", reinterpret_cast<IMP>(shimZero64), "Q16@0:8", false},
             {"peerGroupID", reinterpret_cast<IMP>(shimZero64), "Q16@0:8", false},
             {"peerIndex", reinterpret_cast<IMP>(shimZero32), "I16@0:8", false},
-            {"peerCount", reinterpret_cast<IMP>(shimOne32), "I16@0:8", false},
+            {"peerCount", reinterpret_cast<IMP>(shimZero32), "I16@0:8", false},
             {"hwResourcePoolCount", reinterpret_cast<IMP>(shimZero32), "I16@0:8", false},
             {"cmdBufArgsSize", reinterpret_cast<IMP>(shimCmdBufArgsSize), "Q16@0:8", false},
             {"featureProfile", reinterpret_cast<IMP>(shimZero64), "Q16@0:8", false},
@@ -138,7 +155,9 @@ static void installIos27Adaptations(id device) {
         };
         for (const auto &m : kMethods) {
             SEL sel = sel_registerName(m.name);
-            if (m.overrideBase || ![cls instancesRespondToSelector:sel]) {
+            if (m.overrideBase) {
+                class_replaceMethod(cls, sel, m.imp, m.types);
+            } else if (![cls instancesRespondToSelector:sel]) {
                 class_addMethod(cls, sel, m.imp, m.types);
             }
         }

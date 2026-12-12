@@ -1,0 +1,81 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -681,6 +681,7 @@
+  for(NSString *prefix in @[@"native-metal: no device answer",@"native-metal: setGPUPriority",@"native-metal: setBackgroundGPUPriority",
+                            @"native-metal: binary archive refused",@"native-metal: texture layouts are"])
+   if([what hasPrefix:prefix])return true;
++ if([what containsString:@"binary archive miss"])return true;
+  return false;
+ }
+ static void noteProblem(NSString *what) {
+@@ -7364,6 +7365,10 @@
+ - (id<MTLComputePipelineState>)newComputePipelineStateWithFunction:(id<MTLFunction>)function error:(NSError **)error {
+  return [(id<MTLDevice>)self newComputePipelineStateWithFunction:function options:MTLPipelineOptionNone reflection:nil error:error];
+ }
++// MTLPipelineOptionFailOnBinaryArchiveMiss (bit 2 = 4): expected probe miss before fallback compile.
++static bool isExpectedBinaryArchiveMiss(MTLPipelineOption options,NSString *err) {
++ return (((uint64_t)options & 4ull)!=0) && [err containsString:@"binary archive miss"];
++}
+ - (id<MTLComputePipelineState>)newComputePipelineStateWithFunction:(id<MTLFunction>)function options:(MTLPipelineOption)options
+                                                          reflection:(MTLAutoreleasedComputePipelineReflection *)reflection error:(NSError **)error {
+  if(reflection)*reflection=nil;
+@@ -7373,7 +7378,8 @@
+  uint64_t cacheBefore[32]={};const bool haveCacheBefore=!gJournalPath.empty() && nmb_device_runtime_metrics(gDevice,cacheBefore);
+  NmbComputePipeline *handle=nmb_compute_pipeline_new_with_options(gDevice,[(NBFunction *)function handle],&creation);
+  NBFunction *built=(NBFunction *)function;
+- if(!handle)if(NBFunction *rebuilt=zeroRestFunction((NBFunction *)function)) {
++ const bool archiveMiss=!handle && isExpectedBinaryArchiveMiss(options,lastError());
++ if(!handle && !archiveMiss)if(NBFunction *rebuilt=zeroRestFunction((NBFunction *)function)) {
+   handle=nmb_compute_pipeline_new_with_options(gDevice,rebuilt.handle,&creation);if(handle)built=rebuilt;
+  }
+  gTimePipeline.add(pipelineBegan);
+@@ -7391,6 +7397,10 @@
+   journalComputePipeline(built,nil,pipelineBegan,handle?nullptr:nmb_last_error(),cost);
+  }
+  if(!handle) {
++  if(archiveMiss) {
++   if(error)*error=nbError([NSString stringWithFormat:@"compute pipeline: %@",lastError()]);
++   return nil;
++  }
+   NBFunction *f=(NBFunction *)function;
+   noteProblem([NSString stringWithFormat:@"compute %@ k=%s: %@",f.name,f.constantsText.c_str(),lastError()]);
+   return failWith<id<MTLComputePipelineState>>(error,@"compute pipeline",nil);
+@@ -7413,8 +7423,9 @@
+  uint64_t cacheBefore[32]={};const bool haveCacheBefore=!gJournalPath.empty() && nmb_device_runtime_metrics(gDevice,cacheBefore);
+  NmbComputePipeline *handle=nmb_compute_pipeline_new_with_descriptor(gDevice,&p,&creation);
+  NBFunction *built=(NBFunction *)d.computeFunction;
++ const bool archiveMiss=!handle && isExpectedBinaryArchiveMiss(options,lastError());
+  // Metal builds a kernel that reads a constant nobody set; the runtime refuses it: once more with those constants zero.
+- if(!handle) {
++ if(!handle && !archiveMiss) {
+   NBFunction *rebuilt=zeroRestFunction((NBFunction *)d.computeFunction);
+   if(rebuilt){p.function=rebuilt.handle;handle=nmb_compute_pipeline_new_with_descriptor(gDevice,&p,&creation);if(handle)built=rebuilt;}
+  }
+@@ -7433,6 +7444,10 @@
+   journalComputePipeline(built,d.label,pipelineBegan,handle?nullptr:nmb_last_error(),cost);
+  }
+  if(!handle) {
++  if(archiveMiss) {
++   if(error)*error=nbError([NSString stringWithFormat:@"compute pipeline: %@",lastError()]);
++   return nil;
++  }
+   NBFunction *f=(NBFunction *)d.computeFunction;
+   noteProblem([NSString stringWithFormat:@"compute %@ k=%s: %@",f.name,f.constantsText.c_str(),lastError()]);
+   return failWith<id<MTLComputePipelineState>>(error,@"compute pipeline",nil);
+@@ -7509,10 +7524,13 @@
+  if(!handle) {
+   // The tail of the text (what a client's problem row keeps) names the fragment function, the linked functions given and the compiler's
+   // state: a missing linked function there is RenderBox's stitched custom_blend, which needs the compiler.
+-  NSString *why=[NSString stringWithFormat:@"%@ | frag %@ linked %lu stitched %u/%u compiler %s",lastError(),d.fragmentFunction.name,
++  NSString *errText=lastError();
++  NSString *why=[NSString stringWithFormat:@"%@ | frag %@ linked %lu stitched %u/%u compiler %s",errText,d.fragmentFunction.name,
+       (unsigned long)d.fragmentLinkedFunctions.functions.count,gStitchMade.load(),gStitchMade.load()+gStitchFailed.load(),gCompilerLoaded];
+-  static std::atomic<int> told{0};
+-  if(told.fetch_add(1)<64)NBLOG(@"native-metal: render pipeline refused: %@",why);else noteProblem([@"render pipeline: " stringByAppendingString:why]);
++  if(!isExpectedBinaryArchiveMiss(options,errText)) {
++   static std::atomic<int> told{0};
++   if(told.fetch_add(1)<64)NBLOG(@"native-metal: render pipeline refused: %@",why);else noteProblem([@"render pipeline: " stringByAppendingString:why]);
++  }
+   if(error)*error=nbError([@"render pipeline: " stringByAppendingString:why]);
+   return nil;
+  }

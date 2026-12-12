@@ -10,3 +10,5 @@
 0010-bridge-rotated-iosurface-support.patch
 0011-bridge-ycbcr-queue-and-cache-sync.patch
 0012-frontend-getbytes-surface-clean.patch
+0013-bridge-undeclared-usage-and-dep-tracking.patch
+0014-frontend-archive-miss-filter.patch

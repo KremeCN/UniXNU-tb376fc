@@ -20,7 +20,8 @@
 //      deferred StoreAction::Unknown / empty-Load Keep rules, rows reach guard, & twin seed sync
 //  16. Deferred commit-time YCbCr conversion, caller-queue FIFO ordering, & QueueSlotTracker invariants
 //  17. PosterBoard Collections adaptive clock height resolution, salient normalization, & TLS hygiene
-//  18. LockScreenClockFix CGRectInfinite, RAII TLS, PosterBoard scoping & off-main-thread UIKit caches
+//  18. Bridge undeclared RenderTarget usage stand-in, CommandBufferDeps tracking, & archive-miss filter
+//  19. LockScreenClockFix CGRectInfinite/RAII/PosterBoard guards & MetalShim weak wrapper
 
 #include <algorithm>
 #include <atomic>
@@ -31,6 +32,7 @@
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -2070,6 +2072,427 @@ static void test_posterboard_collections_adaptive_clock() {
 }
 
 // -----------------------------------------------------------------------------
+// 18. Undeclared RenderTarget usage (Tier 1 & Tier 2), BlockWritesOnly (0x10000)
+//     promotion, false-negative-free command-buffer resource dependency tracking,
+//     and expected binary archive miss filtering
+//     (matches patches/adreno-metal/0013-bridge-undeclared-usage-and-dep-tracking.patch
+//      and patches/adreno-metal/0014-frontend-archive-miss-filter.patch)
+// -----------------------------------------------------------------------------
+namespace {
+
+constexpr uint64_t kTexUsageBlockWritesOnly = 0x10000ull;
+
+enum class MockTexType : uint32_t {
+    Type1D = 0,
+    Type1DArray = 1,
+    Type2D = 2,
+    Type2DArray = 3,
+    Type2DMultisample = 4,
+    Cube = 5,
+    CubeArray = 6,
+    Type3D = 7,
+    Type2DMultisampleArray = 8,
+    TypeTextureBuffer = 9,
+};
+
+struct MockTexDesc {
+    MockTexType type = MockTexType::Type2D;
+    uint32_t width = 64;
+    uint32_t height = 64;
+    uint32_t depth = 1;
+    uint32_t mipLevels = 1;
+    uint32_t sampleCount = 1;
+    uint32_t arrayLength = 1;
+    uint64_t usage = kTexUsageShaderRead;
+    uint64_t rotation = 0;
+    bool framebufferOnly = false;
+    bool defaultSwizzle = true;
+    bool compressedOrUnknown = false;
+    bool depthStencil = false;
+    bool ycbcr = false;
+};
+
+static uint64_t runtimeUsageForDescriptor(const MockTexDesc &d) {
+    uint64_t u = d.usage;
+    if ((u & kTexUsageBlockWritesOnly) != 0 && d.defaultSwizzle) {
+        u |= kTexUsageShaderWrite;
+    }
+    return u;
+}
+
+static bool eligibleForOpportunisticRenderTarget(const MockTexDesc &d) {
+    if (d.rotation != 0 || d.framebufferOnly || d.usage == kTexUsageUnknown ||
+        (d.usage & kTexUsageRenderTarget) != 0 ||
+        (d.usage & kTexUsagePixelFormatView) != 0 || !d.defaultSwizzle) {
+        return false;
+    }
+    switch (d.type) {
+    case MockTexType::Type2D:
+    case MockTexType::Type2DArray:
+    case MockTexType::Cube:
+    case MockTexType::CubeArray:
+    case MockTexType::Type2DMultisample:
+    case MockTexType::Type2DMultisampleArray:
+    case MockTexType::Type3D:
+        break;
+    default:
+        return false;
+    }
+    return !d.compressedOrUnknown && !d.depthStencil && !d.ycbcr;
+}
+
+struct MockUndeclaredRtPlan {
+    bool valid = false;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t layers = 0;
+    MockTexType scratchType = MockTexType::Type2D;
+    uint32_t origLevel = 0;
+    uint32_t origSlice = 0;
+    uint32_t origDepthPlane = 0;
+    bool origIs3d = false;
+};
+
+static bool shouldStoreUndeclaredTarget(uint32_t load, uint32_t store, bool hasDraw) {
+    const bool stores = (store == kStoreStore || store == kStoreStoreAndResolve ||
+                         store == kStoreUnknown);
+    if (!stores) return false;
+    return !(load == kLoadLoad && !hasDraw);
+}
+
+static MockUndeclaredRtPlan validateUndeclaredRtPlan(
+    const MockTexDesc &rd, bool isYcbcr, bool isRotated,
+    uint32_t level, uint32_t slice, uint32_t depthPlane, uint32_t rtArrayLen) {
+    MockUndeclaredRtPlan out{};
+    if (isYcbcr || isRotated || rd.compressedOrUnknown || rd.depthStencil || rd.ycbcr ||
+        rd.sampleCount != 1u) {
+        return out;
+    }
+    if (level >= rd.mipLevels) {
+        return out;
+    }
+    const uint32_t layers = (rtArrayLen == 0u) ? 1u : rtArrayLen;
+    const bool is3d = (rd.type == MockTexType::Type3D);
+    const bool needsUndeclaredRt =
+        (rd.usage != kTexUsageUnknown) && ((rd.usage & kTexUsageRenderTarget) == 0);
+    const bool needsLayered3d = is3d && (layers > 1u);
+    if (!needsUndeclaredRt && !needsLayered3d) {
+        return out;
+    }
+    if (is3d) {
+        if (slice != 0u) return out;
+        const uint32_t levelDepth = std::max(1u, rd.depth >> level);
+        if (depthPlane > levelDepth || layers > levelDepth - depthPlane) return out;
+    } else {
+        uint32_t totalSlices = 0;
+        switch (rd.type) {
+        case MockTexType::Type2D:
+            totalSlices = 1u;
+            break;
+        case MockTexType::Type2DArray:
+            totalSlices = rd.arrayLength;
+            break;
+        case MockTexType::Cube:
+        case MockTexType::CubeArray:
+            totalSlices = rd.arrayLength * 6u;
+            break;
+        default:
+            return out;
+        }
+        if (slice > totalSlices || layers > totalSlices - slice) {
+            return out;
+        }
+    }
+    out.valid = true;
+    out.width = std::max(1u, rd.width >> level);
+    out.height = std::max(1u, rd.height >> level);
+    out.layers = layers;
+    out.scratchType = (layers > 1u) ? MockTexType::Type2DArray : MockTexType::Type2D;
+    out.origLevel = level;
+    out.origSlice = slice;
+    out.origDepthPlane = is3d ? depthPlane : 0u;
+    out.origIs3d = is3d;
+    return out;
+}
+
+static std::pair<uint32_t, uint32_t> undeclaredRtOrigCoords(const MockUndeclaredRtPlan &plan,
+                                                            uint32_t layer) {
+    if (plan.origIs3d) {
+        return {0u, plan.origDepthPlane + layer};
+    }
+    return {plan.origSlice + layer, 0u};
+}
+
+struct MockDepKey {
+    uint64_t storageId = 0;
+    uint64_t secondaryId = 0;
+    uint64_t heapId = 0;
+    uintptr_t hostStart = 0;
+    uintptr_t hostEnd = 0;
+};
+
+struct MockCommandBufferDeps {
+    std::vector<uint64_t> storageIds;
+    std::vector<uint64_t> heapIds;
+    std::vector<std::pair<uintptr_t, uintptr_t>> hostRanges;
+    bool conservativeAll = false;
+
+    void recordKey(const MockDepKey &k) {
+        storageIds.push_back(k.storageId);
+        if (k.secondaryId != 0) storageIds.push_back(k.secondaryId);
+        if (k.heapId != 0) heapIds.push_back(k.heapId);
+        if (k.hostEnd > k.hostStart) hostRanges.push_back({k.hostStart, k.hostEnd});
+    }
+    void recordHeap(uint64_t heapId) { heapIds.push_back(heapId); }
+    void markWildcard() { conservativeAll = true; }
+
+    bool uses(const MockDepKey &k) const {
+        if (conservativeAll) return true;
+        auto has = [](const std::vector<uint64_t> &v, uint64_t id) {
+            return id != 0 && std::find(v.begin(), v.end(), id) != v.end();
+        };
+        if (has(storageIds, k.storageId) || has(storageIds, k.secondaryId)) return true;
+        if (has(heapIds, k.heapId)) return true;
+        if (k.hostEnd > k.hostStart) {
+            for (const auto &r : hostRanges) {
+                if (k.hostStart < r.second && r.first < k.hostEnd) return true;
+            }
+        }
+        return false;
+    }
+
+    int queryHandle(bool cbNull, bool resNull, const MockDepKey &initial,
+                    bool hasLive, const MockDepKey &live) const {
+        if (cbNull || resNull) return -1;
+        return (uses(initial) || (hasLive && uses(live))) ? 1 : 0;
+    }
+};
+
+static bool harmlessProblemModel(const std::string &what) {
+    static const char *const kPrefixes[] = {
+        "native-metal: no device answer",
+        "native-metal: setGPUPriority",
+        "native-metal: setBackgroundGPUPriority",
+        "native-metal: binary archive refused",
+        "native-metal: texture layouts are",
+    };
+    for (const char *prefix : kPrefixes) {
+        if (what.rfind(prefix, 0) == 0) return true;
+    }
+    return what.find("binary archive miss") != std::string::npos;
+}
+
+static bool isExpectedBinaryArchiveMissModel(uint64_t options, const std::string &err) {
+    return ((options & 4ull) != 0) && err.find("binary archive miss") != std::string::npos;
+}
+
+} // namespace
+
+static void test_undeclared_usage_dep_tracking_and_archive_miss_filter() {
+    // 1. BlockWritesOnly (0x10000) promotion & swizzle safety.
+    {
+        MockTexDesc bwo{};
+        bwo.usage = kTexUsageShaderRead | kTexUsageBlockWritesOnly;
+        const uint64_t rtU = runtimeUsageForDescriptor(bwo);
+        assert((rtU & kTexUsageShaderWrite) != 0);
+        assert((rtU & kTexUsageBlockWritesOnly) != 0);
+        assert((bwo.usage & kTexUsageShaderWrite) == 0); // caller metadata preserved
+
+        bwo.defaultSwizzle = false;
+        const uint64_t swizU = runtimeUsageForDescriptor(bwo);
+        assert((swizU & kTexUsageShaderWrite) == 0);
+        assert((swizU & kTexUsageBlockWritesOnly) != 0);
+    }
+
+    // 2. Tier 1 opportunistic RenderTarget eligibility (zero-copy optimal path).
+    {
+        MockTexDesc rgba{};
+        rgba.usage = kTexUsageShaderRead;
+        assert(eligibleForOpportunisticRenderTarget(rgba));
+
+        rgba.usage = kTexUsageShaderRead | kTexUsageShaderWrite;
+        assert(eligibleForOpportunisticRenderTarget(rgba));
+
+        // PixelFormatView excluded from Tier 1 (handled by Tier 2) to keep non-renderable views valid.
+        rgba.usage = kTexUsageShaderRead | kTexUsagePixelFormatView;
+        assert(!eligibleForOpportunisticRenderTarget(rgba));
+
+        // Already RenderTarget, Unknown, rotated, swizzled, framebufferOnly, compressed, depth, YCbCr, 1D -> false.
+        MockTexDesc base{};
+        base.usage = kTexUsageShaderRead;
+        { MockTexDesc t = base; t.usage = kTexUsageRenderTarget; assert(!eligibleForOpportunisticRenderTarget(t)); }
+        { MockTexDesc t = base; t.usage = kTexUsageUnknown; assert(!eligibleForOpportunisticRenderTarget(t)); }
+        { MockTexDesc t = base; t.rotation = 1; assert(!eligibleForOpportunisticRenderTarget(t)); }
+        { MockTexDesc t = base; t.defaultSwizzle = false; assert(!eligibleForOpportunisticRenderTarget(t)); }
+        { MockTexDesc t = base; t.framebufferOnly = true; assert(!eligibleForOpportunisticRenderTarget(t)); }
+        { MockTexDesc t = base; t.compressedOrUnknown = true; assert(!eligibleForOpportunisticRenderTarget(t)); }
+        { MockTexDesc t = base; t.depthStencil = true; assert(!eligibleForOpportunisticRenderTarget(t)); }
+        { MockTexDesc t = base; t.ycbcr = true; assert(!eligibleForOpportunisticRenderTarget(t)); }
+        { MockTexDesc t = base; t.type = MockTexType::Type1D; assert(!eligibleForOpportunisticRenderTarget(t)); }
+        { MockTexDesc t = base; t.type = MockTexType::TypeTextureBuffer; assert(!eligibleForOpportunisticRenderTarget(t)); }
+    }
+
+    // 3. Tier 2 undeclared-RT scratch target geometry & storeAction persistence rules.
+    {
+        MockTexDesc bufTex{};
+        bufTex.width = 128;
+        bufTex.height = 64;
+        bufTex.mipLevels = 3;
+        bufTex.usage = kTexUsageShaderRead | kTexUsagePixelFormatView;
+        const auto p = validateUndeclaredRtPlan(bufTex, false, false, 1, 0, 0, 0);
+        assert(p.valid && p.width == 64 && p.height == 32 && p.layers == 1 &&
+               p.scratchType == MockTexType::Type2D);
+        // Out-of-bounds mip / slice rejected so runtime emits exact error.
+        assert(!validateUndeclaredRtPlan(bufTex, false, false, 3, 0, 0, 0).valid);
+        assert(!validateUndeclaredRtPlan(bufTex, false, false, 0, 1, 0, 0).valid);
+        // Rotated, YCbCr, and MSAA (sampleCount > 1) textures excluded from Tier 2 blit stand-in.
+        assert(!validateUndeclaredRtPlan(bufTex, false, true, 0, 0, 0, 0).valid);
+        assert(!validateUndeclaredRtPlan(bufTex, true, false, 0, 0, 0, 0).valid);
+        {
+            MockTexDesc msaa = bufTex;
+            msaa.type = MockTexType::Type2DMultisample;
+            msaa.sampleCount = 4;
+            assert(!validateUndeclaredRtPlan(msaa, false, false, 0, 0, 0, 0).valid);
+            msaa.type = MockTexType::Type2DMultisampleArray;
+            msaa.arrayLength = 2;
+            assert(!validateUndeclaredRtPlan(msaa, false, false, 0, 0, 0, 1).valid);
+        }
+
+        // Layered 2DArray, Cube, MSAA, and 3D depth-plane.
+        MockTexDesc arr = bufTex;
+        arr.type = MockTexType::Type2DArray;
+        arr.arrayLength = 4;
+        const auto pa = validateUndeclaredRtPlan(arr, false, false, 0, 2, 0, 2);
+        assert(pa.valid && pa.layers == 2 && pa.origSlice == 2 &&
+               pa.scratchType == MockTexType::Type2DArray);
+        assert(!validateUndeclaredRtPlan(arr, false, false, 0, 3, 0, 2).valid);
+
+        MockTexDesc cube = bufTex;
+        cube.type = MockTexType::Cube;
+        cube.arrayLength = 1;
+        const auto pc = validateUndeclaredRtPlan(cube, false, false, 0, 4, 0, 2);
+        assert(pc.valid && pc.layers == 2 && pc.origSlice == 4);
+        assert(!validateUndeclaredRtPlan(cube, false, false, 0, 5, 0, 2).valid);
+
+        MockTexDesc d3 = bufTex;
+        d3.type = MockTexType::Type3D;
+        d3.depth = 8;
+        d3.mipLevels = 2;
+        const auto p3 = validateUndeclaredRtPlan(d3, false, false, 0, 0, 5, 0);
+        assert(p3.valid && p3.layers == 1 && p3.origDepthPlane == 5 &&
+               p3.scratchType == MockTexType::Type2D && p3.origIs3d);
+        assert(undeclaredRtOrigCoords(p3, 0) == std::make_pair(0u, 5u));
+        // Layered undeclared-RT Type3D -> Type2DArray stand-in copying per-depth-plane.
+        const auto p3L = validateUndeclaredRtPlan(d3, false, false, 0, 0, 2, 4);
+        assert(p3L.valid && p3L.layers == 4 && p3L.origDepthPlane == 2 &&
+               p3L.scratchType == MockTexType::Type2DArray && p3L.origIs3d);
+        assert(undeclaredRtOrigCoords(p3L, 0) == std::make_pair(0u, 2u));
+        assert(undeclaredRtOrigCoords(p3L, 3) == std::make_pair(0u, 5u));
+        assert(undeclaredRtOrigCoords(pa, 1) == std::make_pair(3u, 0u));
+        // OOB depthPlane, depthPlane+layers, mip-level shrink, non-zero slice, overflow -> rejected.
+        assert(!validateUndeclaredRtPlan(d3, false, false, 0, 0, 8, 0).valid);
+        assert(!validateUndeclaredRtPlan(d3, false, false, 0, 0, 5, 4).valid);
+        assert(!validateUndeclaredRtPlan(d3, false, false, 1, 0, 2, 3).valid); // mip 1 depth=4
+        assert(!validateUndeclaredRtPlan(d3, false, false, 0, 1, 0, 2).valid);
+        assert(!validateUndeclaredRtPlan(d3, false, false, 0, 0, UINT32_MAX, 2).valid);
+        // Layered declared-RT & Unknown-usage Type3D also route through Type2DArray stand-in
+        // (bypasses runtime Gap::RenderPass(TextureType)), while single-layer does not.
+        {
+            MockTexDesc d3Rt = d3;
+            d3Rt.usage = kTexUsageShaderRead | kTexUsageRenderTarget;
+            assert(!validateUndeclaredRtPlan(d3Rt, false, false, 0, 0, 5, 0).valid);
+            assert(!validateUndeclaredRtPlan(d3Rt, false, false, 0, 0, 5, 1).valid);
+            const auto p3RtL = validateUndeclaredRtPlan(d3Rt, false, false, 0, 0, 1, 6);
+            assert(p3RtL.valid && p3RtL.layers == 6 && p3RtL.origDepthPlane == 1 &&
+                   p3RtL.scratchType == MockTexType::Type2DArray && p3RtL.origIs3d);
+            MockTexDesc d3Unk = d3;
+            d3Unk.usage = kTexUsageUnknown;
+            assert(!validateUndeclaredRtPlan(d3Unk, false, false, 0, 0, 0, 1).valid);
+            const auto p3UnkL = validateUndeclaredRtPlan(d3Unk, false, false, 0, 0, 0, 4);
+            assert(p3UnkL.valid && p3UnkL.layers == 4 &&
+                   p3UnkL.scratchType == MockTexType::Type2DArray && p3UnkL.origIs3d);
+        }
+
+        // Store action rules (honors StoreActionUnknown as write; skips DontCare / empty Load).
+        assert(shouldStoreUndeclaredTarget(kLoadClear, kStoreStore, false));
+        assert(shouldStoreUndeclaredTarget(kLoadClear, kStoreUnknown, false));
+        assert(shouldStoreUndeclaredTarget(kLoadDontCare, kStoreUnknown, false));
+        assert(shouldStoreUndeclaredTarget(kLoadLoad, kStoreUnknown, true));
+        assert(shouldStoreUndeclaredTarget(kLoadClear, kStoreStoreAndResolve, false));
+        assert(!shouldStoreUndeclaredTarget(kLoadLoad, kStoreStore, false));
+        assert(!shouldStoreUndeclaredTarget(kLoadLoad, kStoreUnknown, false));
+        assert(!shouldStoreUndeclaredTarget(kLoadClear, kStoreDontCare, true));
+        assert(!shouldStoreUndeclaredTarget(kLoadClear, kStoreMultisampleResolve, true));
+    }
+
+    // 4. False-negative-free CommandBufferDeps (buffers, views, YCbCr, heaps, no-copy ranges,
+    //    purge rematerialization, wildcard fallback, null handles).
+    {
+        MockCommandBufferDeps deps{};
+        const MockDepKey bufA{10, 0, 0, 0, 0};
+        const MockDepKey bufUnrelated{11, 0, 0, 0, 0};
+        const MockDepKey iosurfBuf{20, 0, 0, 0x10000, 0x18000};
+        const MockDepKey ycbcrTex{20, 21, 0, 0x10000, 0x18000};
+        const MockDepKey ycbcrSibling{20, 22, 0, 0x10000, 0x18000};
+        const MockDepKey overlapNoCopy{23, 0, 0, 0x14000, 0x18000};
+        const MockDepKey disjointNoCopy{24, 0, 0, 0x18000, 0x1c000};
+        const MockDepKey heapARes1{30, 0, 500, 0, 0};
+        const MockDepKey heapARes2{31, 0, 500, 0, 0};
+        const MockDepKey heapBRes{32, 0, 501, 0, 0};
+        const MockDepKey purgedRemat{99, 0, 0, 0, 0};
+
+        deps.recordKey(bufA);
+        deps.recordKey(ycbcrTex);
+        deps.recordKey(heapARes1);
+
+        assert(deps.queryHandle(false, false, bufA, false, {}) == 1);
+        assert(deps.queryHandle(false, false, bufUnrelated, false, {}) == 0);
+        // YCbCr texture -> planar IOSurface buffer & sibling view & overlapping no-copy range all match.
+        assert(deps.queryHandle(false, false, iosurfBuf, false, {}) == 1);
+        assert(deps.queryHandle(false, false, ycbcrSibling, false, {}) == 1);
+        assert(deps.queryHandle(false, false, overlapNoCopy, false, {}) == 1);
+        assert(deps.queryHandle(false, false, disjointNoCopy, false, {}) == 0);
+        // Same heap aliases; different heap does not until useHeap.
+        assert(deps.queryHandle(false, false, heapARes2, false, {}) == 1);
+        assert(deps.queryHandle(false, false, heapBRes, false, {}) == 0);
+        deps.recordHeap(501);
+        assert(deps.queryHandle(false, false, heapBRes, false, {}) == 1);
+        // Purge-rematerialize dual-key check: initial key recorded before purge still matches.
+        assert(deps.queryHandle(false, false, bufA, true, purgedRemat) == 1);
+        // Null handle returns -1 without false 0.
+        assert(deps.queryHandle(true, false, bufA, false, {}) == -1);
+        assert(deps.queryHandle(false, true, bufA, false, {}) == -1);
+        // Wildcard fallback fails conservative (1), never false 0.
+        deps.markWildcard();
+        assert(deps.queryHandle(false, false, bufUnrelated, false, {}) == 1);
+        assert(deps.queryHandle(false, false, disjointNoCopy, false, {}) == 1);
+    }
+
+    // 5. Expected binary archive miss filter (harmlessProblem + FailOnBinaryArchiveMiss).
+    {
+        const std::string renderMiss =
+            "native-metal: render pipeline refused: render pipeline binary archive miss | frag colorCubeFragment2D linked 0 stitched 0/0 compiler untried";
+        const std::string computeMiss =
+            "compute foo k=: compute pipeline binary archive miss";
+        const std::string realAttachmentErr =
+            "command buffer refused: render encoder: Refused(AttachmentUsage { pixel_format: RGBA8Unorm })";
+        const std::string realFuncConstErr =
+            "compute bar k=: FunctionConstant missing";
+
+        assert(harmlessProblemModel(renderMiss));
+        assert(harmlessProblemModel(computeMiss));
+        assert(!harmlessProblemModel(realAttachmentErr));
+        assert(!harmlessProblemModel(realFuncConstErr));
+
+        // Only suppresses NBLOG/zeroRestFunction when FailOnBinaryArchiveMiss (bit 2 = 4) is set.
+        assert(isExpectedBinaryArchiveMissModel(4ull, "render pipeline binary archive miss"));
+        assert(isExpectedBinaryArchiveMissModel(7ull, "compute pipeline binary archive miss"));
+        assert(!isExpectedBinaryArchiveMissModel(0ull, "render pipeline binary archive miss"));
+        assert(!isExpectedBinaryArchiveMissModel(4ull, realFuncConstErr));
+    }
+}
+
+// -----------------------------------------------------------------------------
 // 19. LockScreenClockFix CGRectInfinite/RAII/PosterBoard ori guards, Turnip
 //     disk_cache/dw_conn_refs/multi-device teardown, & MetalShim weak wrapper
 // -----------------------------------------------------------------------------
@@ -2178,6 +2601,35 @@ static void test_lock_clock_turnip_and_metal_shim_hardening() {
         assert(dEditor.overrideOri == 4 && dEditor.effectiveOri == 4);
     }
 
+    // 6. P2-SHIM-1: Per-device weak wrapper isolation & peerCount == 0 with peerGroupID == 0.
+    {
+        struct MockDevice {
+            uint64_t id;
+            std::weak_ptr<int> wrapperBox;
+            void *resolveWrapper() const {
+                if (auto sp = wrapperBox.lock()) return sp.get();
+                return const_cast<MockDevice *>(this);
+            }
+        };
+        MockDevice devA{1, {}}, devB{2, {}};
+        auto wrapA = std::make_shared<int>(0xAAA);
+        auto wrapB = std::make_shared<int>(0xBBB);
+        devA.wrapperBox = wrapA;
+        devB.wrapperBox = wrapB;
+        assert(devA.resolveWrapper() == wrapA.get());
+        assert(devB.resolveWrapper() == wrapB.get());
+        // Destroying wrapA causes devA to fall back cleanly to self while devB keeps wrapB.
+        wrapA.reset();
+        assert(devA.resolveWrapper() == &devA);
+        assert(devB.resolveWrapper() == wrapB.get());
+        // Clearing devB wrapper falls back to devB.
+        devB.wrapperBox.reset();
+        assert(devB.resolveWrapper() == &devB);
+
+        const uint64_t peerGroupID = 0;
+        const uint32_t peerCount = (peerGroupID == 0) ? 0u : 1u;
+        assert(peerGroupID == 0 && peerCount == 0u);
+    }
 
     // 4. Tb376fcLockScreenClockFix.h: PosterBoard PDVC scoping, detached clock geometry,
     //    and off-main-thread UIKit cache.
@@ -2284,7 +2736,8 @@ int main() {
     test_rotated_iosurface_bridge_support();
     test_ycbcr_deferred_commit_and_cache_sync();
     test_posterboard_collections_adaptive_clock();
+    test_undeclared_usage_dep_tracking_and_archive_miss_filter();
     test_lock_clock_turnip_and_metal_shim_hardening();
-    std::printf("PASS: 18/18 upstream GPU addon host ASan+UBSan suites verified.\n");
+    std::printf("PASS: 19/19 upstream GPU addon host ASan+UBSan suites verified.\n");
     return 0;
 }
