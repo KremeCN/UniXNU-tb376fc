@@ -22,7 +22,7 @@ new file mode 100644
 +
 +#define TB376FC_CS4K_PAR_DEFAULT        4U
 +#define TB376FC_CS4K_PAR_MIN            1U
-+#define TB376FC_CS4K_PAR_MAX            6U
++#define TB376FC_CS4K_PAR_MAX            8U
 +#define TB376FC_CS4K_PAR_MIN_BYTES      (4ULL * 1024ULL * 1024ULL)
 +#define TB376FC_CS4K_PAR_CHUNK_BYTES    (1024ULL * 1024ULL)
 +#define TB376FC_CS4K_PAR_BLOCK_BYTES    16384U
@@ -32,7 +32,7 @@ new file mode 100644
 +#define TB376FC_CS4K_PAR_LOG_MAX_BYTES  160U
 +
 +/*
-+ * Clamp a caller/boot-arg worker count to `[1..6]`.
++ * Clamp a caller/boot-arg worker count to `[1..8]`.
 + * Values `<= 1` (including `0`) force the exact single-threaded path (`1`).
 + */
 +static inline uint32_t
