@@ -699,6 +699,10 @@ BRIDGE_PATCH_MARKERS: dict[str, tuple[tuple[str, ...], tuple[bytes, ...]]] = {
             b"undeclared render target scratch",
         ),
     ),
+    "0016": (
+        (),
+        (b"ycbcr backing texture (no-rt fallback)",),
+    ),
 }
 
 

@@ -13,3 +13,4 @@
 0013-bridge-undeclared-usage-and-dep-tracking.patch
 0014-frontend-archive-miss-filter.patch
 0015-bridge-gpu-write-surface-seed-sync.patch
+0016-bridge-ycbcr-render-target-attachment.patch

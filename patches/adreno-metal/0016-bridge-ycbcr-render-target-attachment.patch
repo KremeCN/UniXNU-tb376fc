@@ -1,0 +1,117 @@
+--- a/bridge/NativeMetalObjects.rs
++++ b/bridge/NativeMetalObjects.rs
+@@ -3221,6 +3221,9 @@
+                 let nmb_tex = get(a.texture)?;
+                 record_texture_dep(&cb.11, nmb_tex);
+                 let tex = nmb_tex.0.live()?;
++                if load_action == LoadAction::Load {
++                    record_ycbcr_read(&cb.9, &tex);
++                }
+                 if let Some((backing, pass_raw, pass_owner)) = tex.rotated_pass_target() {
+                     slot.texture = Some(pass_raw.clone());
+                     rotated_targets.push(RotatedPassTarget {
+--- a/bridge/NativeMetalTexture.rs
++++ b/bridge/NativeMetalTexture.rs
+@@ -755,14 +755,17 @@
+     pub(crate) fn validate_plan(
+         rd: &rt::TextureDescriptor,
+         is_compressed_or_unknown: bool,
+-        is_ycbcr: bool,
++        _is_ycbcr: bool,
+         is_rotated: bool,
+         level: u32,
+         slice: u32,
+         depth_plane: u32,
+         render_target_array_length: u32,
+     ) -> Option<UndeclaredRtPlan> {
+-        if is_ycbcr || is_rotated || is_compressed_or_unknown || rd.sample_count != 1 {
++        // Converted YCbCr textures are backed by an uncompressed RGBA8/RGB10A2/RGBA16F image;
++        // `!ycbcr(rd.pixel_format)` below still rejects raw native YCbCr images while letting
++        // uncompressed YCbCr backings use Tier-2 scratch stand-ins if Tier-1 promotion declines.
++        if is_rotated || is_compressed_or_unknown || rd.sample_count != 1 {
+             return None;
+         }
+         if metal2vulkan::metal::format::is_depth_stencil(rd.pixel_format)
+@@ -1208,6 +1211,19 @@
+             dep_key: ResourceDepKey::standalone(next_storage_id()),
+         })
+     }
++    pub(crate) fn ycbcr_backing_usage(
++        descriptor_usage: TextureUsage,
++        include_render_target: bool,
++    ) -> TextureUsage {
++        let mut usage = TextureUsage::SHADER_READ
++            | TextureUsage::SHADER_WRITE
++            | (descriptor_usage & TextureUsage::PIXEL_FORMAT_VIEW);
++        if include_render_target {
++            usage |= TextureUsage::RENDER_TARGET;
++        }
++        usage
++    }
++
+     pub(crate) fn allocate_ycbcr_target(
+         device: &rt::Device,
+         descriptor: &TextureDescriptor,
+@@ -1219,13 +1235,26 @@
+             false,
+         );
+         backing_desc.resource_options = ResourceOptions::private();
+-        backing_desc.usage = TextureUsage::SHADER_READ
+-            | TextureUsage::SHADER_WRITE
+-            | (descriptor.usage & TextureUsage::PIXEL_FORMAT_VIEW);
+-        let index = crate::ownership::reserve(device, rt::IndexClass::Texture)?;
+-        let raw = device
+-            .new_texture(&backing_desc.runtime()?, Some(index.index()))
+-            .map_err(|e| format!("ycbcr backing texture: {e:?}"))?;
++        let try_alloc = |desc: &TextureDescriptor,
++                         label: &str|
++         -> Result<(rt::Texture, crate::ownership::Reservation), String> {
++            let index = crate::ownership::reserve(device, rt::IndexClass::Texture)?;
++            let raw = device
++                .new_texture(&desc.runtime()?, Some(index.index()))
++                .map_err(|e| format!("{label}: {e:?}"))?;
++            Ok((raw, index))
++        };
++        // Tier-1 opportunistic RENDER_TARGET on the uncompressed YCbCr backing (RGBA8/RGB10A2/
++        // RGBA16F) so clients like cameracaptured shader preloading can attach a YCbCr texture as
++        // a render pass color attachment zero-copy; fall back cleanly if runtime rejects it.
++        backing_desc.usage = Self::ycbcr_backing_usage(descriptor.usage, true);
++        let (raw, index) = match try_alloc(&backing_desc, "ycbcr backing texture") {
++            Ok(made) => made,
++            Err(_) => {
++                backing_desc.usage = Self::ycbcr_backing_usage(descriptor.usage, false);
++                try_alloc(&backing_desc, "ycbcr backing texture (no-rt fallback)")?
++            }
++        };
+         let backing_size = allocation_size(device, &backing_desc);
+         let ownership = crate::ownership::Ownership::new(vec![index.owner()]);
+         Ok((raw, ownership, backing_size))
+@@ -2076,10 +2105,26 @@
+         // Out-of-bounds mip or slice returns None so runtime refuses cleanly.
+         assert!(undeclared_rt::validate_plan(&rd, false, false, false, 3, 0, 0, 0).is_none());
+         assert!(undeclared_rt::validate_plan(&rd, false, false, false, 0, 1, 0, 0).is_none());
+-        // Already RENDER_TARGET, empty/Unknown, YCbCr, rotated, compressed, or depth/stencil -> None.
++        // Already RENDER_TARGET, empty/Unknown, rotated, compressed, depth/stencil, or native
++        // YCbCr pixel format -> None; uncompressed YCbCr backing (is_ycbcr=true, RGBA8Unorm u=0x3)
++        // succeeds via Tier-2 stand-in (cameracaptured 2x2 shader preload fallback).
+         assert!(undeclared_rt::validate_plan(&rd, true, false, false, 0, 0, 0, 0).is_none());
+-        assert!(undeclared_rt::validate_plan(&rd, false, true, false, 0, 0, 0, 0).is_none());
++        let mut rd_ycbcr_backing = rt::TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, 2, 2);
++        rd_ycbcr_backing.usage = TextureUsage::SHADER_READ | TextureUsage::SHADER_WRITE;
++        let yb_plan = undeclared_rt::validate_plan(&rd_ycbcr_backing, false, true, false, 0, 0, 0, 0).unwrap();
++        assert_eq!((yb_plan.width, yb_plan.height, yb_plan.layers, yb_plan.scratch_type), (2, 2, 1, TextureType::Type2D));
++        let mut rd_raw_ycbcr = rd_ycbcr_backing;
++        rd_raw_ycbcr.pixel_format = PixelFormat::YCBCR84202P;
++        assert!(undeclared_rt::validate_plan(&rd_raw_ycbcr, false, true, false, 0, 0, 0, 0).is_none());
+         assert!(undeclared_rt::validate_plan(&rd, false, false, true, 0, 0, 0, 0).is_none());
++        assert_eq!(
++            Texture::ycbcr_backing_usage(TextureUsage::SHADER_READ, true),
++            TextureUsage::SHADER_READ | TextureUsage::SHADER_WRITE | TextureUsage::RENDER_TARGET
++        );
++        assert_eq!(
++            Texture::ycbcr_backing_usage(TextureUsage::SHADER_READ | TextureUsage::PIXEL_FORMAT_VIEW, false),
++            TextureUsage::SHADER_READ | TextureUsage::SHADER_WRITE | TextureUsage::PIXEL_FORMAT_VIEW
++        );
+         let mut rd_rt = rd;
+         rd_rt.usage = TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET;
+         assert!(undeclared_rt::validate_plan(&rd_rt, false, false, false, 0, 0, 0, 0).is_none());

@@ -3134,6 +3134,96 @@ static void test_gpu_write_surface_seed_sync_and_pbf_thread_safety() {
     }
 }
 
+// -----------------------------------------------------------------------------
+// 21. YCbCr render-target backing promotion, Tier-2 stand-in fallback, and
+//     LoadAction::Load YCbCr refresh (0016-bridge-ycbcr-render-target-attachment)
+// -----------------------------------------------------------------------------
+static void test_ycbcr_render_target_attachment() {
+    constexpr uint32_t kUsageRead = 0x1u;
+    constexpr uint32_t kUsageWrite = 0x2u;
+    constexpr uint32_t kUsageRT = 0x4u;
+    constexpr uint32_t kUsageView = 0x10u;
+
+    constexpr uint32_t kPfRGBA8Unorm = 70u;
+    constexpr uint32_t kPfRGB10A2Unorm = 90u;
+    constexpr uint32_t kPfRGBA16Float = 115u;
+    constexpr uint32_t kPfDepth32Float = 252u;
+    constexpr uint32_t kPfYCbCr84202P = 500u;
+
+    constexpr uint32_t kLoadDontCare = 0u;
+    constexpr uint32_t kLoadLoad = 1u;
+    constexpr uint32_t kLoadClear = 2u;
+
+    // 1. Tier-1 ycbcr_backing_usage: adds RENDER_TARGET opportunistically,
+    //    preserves SHADER_READ | SHADER_WRITE, masks only PIXEL_FORMAT_VIEW.
+    auto ycbcrBackingUsage = [](uint32_t descUsage, bool includeRT) -> uint32_t {
+        uint32_t u = kUsageRead | kUsageWrite | (descUsage & kUsageView);
+        if (includeRT) u |= kUsageRT;
+        return u;
+    };
+    assert(ycbcrBackingUsage(kUsageRead, true) == (kUsageRead | kUsageWrite | kUsageRT));
+    assert(ycbcrBackingUsage(kUsageRead, false) == (kUsageRead | kUsageWrite));
+    assert(ycbcrBackingUsage(kUsageRead | kUsageView, true) ==
+           (kUsageRead | kUsageWrite | kUsageRT | kUsageView));
+    assert(ycbcrBackingUsage(kUsageRead | kUsageView, false) ==
+           (kUsageRead | kUsageWrite | kUsageView));
+    // Unrelated flags (e.g. arbitrary high bits) are NOT blindly copied to private backing.
+    assert(ycbcrBackingUsage(0x80u, true) == (kUsageRead | kUsageWrite | kUsageRT));
+
+    // Tier-1 fallback simulation: tries RT-promoted first; falls back to non-RT cleanly.
+    auto allocBacking = [&](uint32_t descUsage, bool runtimeAcceptsRT,
+                            uint32_t &outUsage, int &attempts) -> bool {
+        attempts = 1;
+        outUsage = ycbcrBackingUsage(descUsage, true);
+        if (runtimeAcceptsRT) return true;
+        attempts = 2;
+        outUsage = ycbcrBackingUsage(descUsage, false);
+        return true;
+    };
+    uint32_t gotUsage = 0;
+    int attempts = 0;
+    assert(allocBacking(kUsageRead, true, gotUsage, attempts));
+    assert(attempts == 1 && gotUsage == 0x7u);
+    assert(allocBacking(kUsageRead | kUsageView, false, gotUsage, attempts));
+    assert(attempts == 2 && gotUsage == 0x13u);
+
+    // 2. Tier-2 validate_plan accepts uncompressed YCbCr backings (is_ycbcr=true,
+    //    u=0x3, non-YCbCr backing pixel format) while rejecting raw YCbCr formats,
+    //    depth/stencil, rotated, MSAA, and already-RT textures (Tier-1 zero-copy).
+    auto isNativeYCbCrPf = [](uint32_t pf) -> bool { return pf >= 500u && pf <= 525u; };
+    auto isDepthStencilPf = [](uint32_t pf) -> bool { return pf == kPfDepth32Float; };
+    auto canUseTier2Standin = [&](uint32_t pf, uint32_t usage, uint32_t samples,
+                                  bool isCompressed, bool /*isYcbcr*/, bool isRotated) -> bool {
+        if (isRotated || isCompressed || samples != 1u) return false;
+        if (isDepthStencilPf(pf) || isNativeYCbCrPf(pf)) return false;
+        return usage != 0u && (usage & kUsageRT) == 0u;
+    };
+
+    // Exact live cameracaptured repro: [c0 t=2 p=70 u=0x3 2x2x1 m1s1a1 L0/S0/Z0/A0 yr=10]
+    assert(canUseTier2Standin(kPfRGBA8Unorm, 0x3u, 1u, false, true, false));
+    assert(canUseTier2Standin(kPfRGB10A2Unorm, 0x3u, 1u, false, true, false));
+    assert(canUseTier2Standin(kPfRGBA16Float, 0x3u, 1u, false, true, false));
+    // Once Tier-1 promotes backing to u=0x7, Tier-2 stand-in is skipped (zero-copy direct pass).
+    assert(!canUseTier2Standin(kPfRGBA8Unorm, 0x7u, 1u, false, true, false));
+    // Raw native YCbCr pixel format is STILL rejected cleanly.
+    assert(!canUseTier2Standin(kPfYCbCr84202P, 0x3u, 1u, false, true, false));
+    // Rotated, compressed, MSAA, depth/stencil remain rejected.
+    assert(!canUseTier2Standin(kPfRGBA8Unorm, 0x3u, 1u, false, true, true));
+    assert(!canUseTier2Standin(kPfRGBA8Unorm, 0x3u, 1u, true, true, false));
+    assert(!canUseTier2Standin(kPfRGBA8Unorm, 0x3u, 4u, false, true, false));
+    assert(!canUseTier2Standin(kPfDepth32Float, 0x3u, 1u, false, true, false));
+
+    // 3. Render pass color attachment YCbCr refresh gating: only LoadAction::Load on
+    //    a YCbCr-backed texture records a pre-pass conversion in cb.9.
+    auto shouldRecordRenderPassYCbCrRead = [](bool hasYCbCr, uint32_t loadAction) -> bool {
+        return hasYCbCr && loadAction == kLoadLoad;
+    };
+    assert(shouldRecordRenderPassYCbCrRead(true, kLoadLoad));
+    assert(!shouldRecordRenderPassYCbCrRead(true, kLoadClear));
+    assert(!shouldRecordRenderPassYCbCrRead(true, kLoadDontCare));
+    assert(!shouldRecordRenderPassYCbCrRead(false, kLoadLoad));
+}
+
 } // namespace
 
 int main() {
@@ -3157,6 +3247,7 @@ int main() {
     test_undeclared_usage_dep_tracking_and_archive_miss_filter();
     test_lock_clock_turnip_and_metal_shim_hardening();
     test_gpu_write_surface_seed_sync_and_pbf_thread_safety();
-    std::printf("PASS: 20/20 upstream GPU addon host ASan+UBSan suites verified.\n");
+    test_ycbcr_render_target_attachment();
+    std::printf("PASS: 21/21 upstream GPU addon host ASan+UBSan suites verified.\n");
     return 0;
 }

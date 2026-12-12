@@ -668,7 +668,7 @@ def _build_registry() -> list[SuiteSpec]:
             name="test_gpu_metal_addon",
             subsystem="gpu",
             kind="test",
-            description="AdrenoMetal, Turnip, metal2vulkan & Lock Screen clock 20-suite host verifier",
+            description="AdrenoMetal, Turnip, metal2vulkan & Lock Screen clock 21-suite host verifier",
             extra_flags=("-O2", "-pthread"),
             includes=("drivers/gpu/metal",),
             sources=("drivers/gpu/metal/test_gpu_addon.cpp",),
