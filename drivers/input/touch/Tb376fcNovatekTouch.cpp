@@ -253,12 +253,12 @@ inline uint64_t touchNowNs() {
 }
 
 inline void publishSeqlockSnapshot(const Tb376fcTouchMappedFrame &frame) {
-    uint32_t seq = native_touch_seq;
+    uint32_t seq = __atomic_load_n(&native_touch_seq, __ATOMIC_RELAXED);
     if ((seq & 1U) != 0U) {
         seq++;
     }
-    native_touch_seq = seq + 1U;
-    __atomic_thread_fence(__ATOMIC_RELEASE);
+    __atomic_store_n(&native_touch_seq, seq + 1U, __ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_ACQ_REL);
 
     const uint32_t count = (frame.contactCount <= TB376FC_TOUCH_MAX_FINGERS)
                                ? frame.contactCount
@@ -278,8 +278,7 @@ inline void publishSeqlockSnapshot(const Tb376fcTouchMappedFrame &frame) {
         }
     }
 
-    __atomic_thread_fence(__ATOMIC_RELEASE);
-    native_touch_seq = seq + 2U;
+    __atomic_store_n(&native_touch_seq, seq + 2U, __ATOMIC_RELEASE);
 }
 
 inline void recordProbeTelemetry(const Tb376fcTouchProbeResult &res) {
@@ -1332,6 +1331,10 @@ void logGate4aProbeBanner(uint32_t probeMode, uint32_t holdSec, const Tb376fcTou
 
 }  // namespace
 
+#if !defined(TB376FC_TOUCH_HOST_TEST) && defined(TB376FC_WITH_ORIGINAL_HID_ABI)
+static void wakeTouchPollIfActive();
+#endif
+
 // Strong cross-archive C ABI exports (consumed by Track A2 ProMotion & Track A3 BLE HOGP).
 extern "C" {
 
@@ -1357,6 +1360,9 @@ void tb376fc_stylus_inject_ble_gesture(uint8_t gesture_mask) {
         __atomic_store_n(&tb376fc_stylus_last_activity_ns, nowNs, __ATOMIC_RELEASE);
     }
     __atomic_store_n(&tb376fc_promo_boost_req, 1U, __ATOMIC_RELEASE);
+#if !defined(TB376FC_TOUCH_HOST_TEST) && defined(TB376FC_WITH_ORIGINAL_HID_ABI)
+    wakeTouchPollIfActive();
+#endif
 }
 
 }  // extern "C"
@@ -1492,7 +1498,6 @@ class Tb376fcNovatekTouchService : public TB376FC_TOUCH_BASE_CLASS {
     void enterTddiLpwgSleep(const char *reason);
     void exitTddiLpwgSleepLocked(const char *reason);
     void sleepInterruptibleMs(uint32_t ms);
-    void wakePollWaiter();
     int reloadFirmwareSpiOnlyLocked(uint8_t *outResetState = nullptr);
     IOReturn emitConsumerReport(uint8_t buttonMask);
     bool quiesceSeDma();
@@ -1524,6 +1529,7 @@ public:
     void onDisplayPreResetHook();
     void onDisplayPostResetFwLoadHook();
     void onDisplayWakeHook();
+    void wakePollWaiter();
     int tddiSpiWriteCbImpl(uint32_t addr, const uint8_t *data, size_t len);
     int tddiSpiRead8CbImpl(uint32_t addr, uint8_t *outVal);
     int tddiSpiReadEventCbImpl(uint8_t *buf, size_t len);
@@ -1803,7 +1809,8 @@ volatile uint32_t gTb376fcEdgeSwipeActive = 0U;
 volatile uint32_t gTb376fcPalmCancelActive = 0U;
 void *gTb376fcOrigDispatchEvent = nullptr;
 void *gTb376fcCopiedEventDriverVtable[kTb376fcEventDriverVtableSlots + 3U]{};
-void *gTb376fcWrappedDrvObj = nullptr;
+IOService *gTb376fcWrappedDrvObj = nullptr;
+void *gTb376fcOrigSignedVtable = nullptr;
 
 static inline uint64_t blendPacDisc(const void *addr, uint16_t disc) {
     return (reinterpret_cast<uint64_t>(addr) & 0x0000ffffffffffffULL) |
@@ -1978,7 +1985,7 @@ static void tb376fcEdgeDispatchEvent(IOService *self, void *event, uint32_t opti
 static uint32_t sEdgeWrapInstalling = 0U;
 
 static void installEventDriverEdgeWrapper(IOService *drv) {
-    if (!drv || __atomic_load_n(&gTb376fcWrappedDrvObj, __ATOMIC_ACQUIRE) == drv) {
+    if (!drv || __atomic_load_n(&gTb376fcWrappedDrvObj, __ATOMIC_ACQUIRE) != nullptr) {
         return;
     }
     uint32_t expected = 0U;
@@ -1986,7 +1993,7 @@ static void installEventDriverEdgeWrapper(IOService *drv) {
             &sEdgeWrapInstalling, &expected, 1U, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         return;
     }
-    if (__atomic_load_n(&gTb376fcWrappedDrvObj, __ATOMIC_ACQUIRE) == drv) {
+    if (__atomic_load_n(&gTb376fcWrappedDrvObj, __ATOMIC_ACQUIRE) != nullptr) {
         __atomic_store_n(&sEdgeWrapInstalling, 0U, __ATOMIC_RELEASE);
         return;
     }
@@ -1999,6 +2006,7 @@ static void installEventDriverEdgeWrapper(IOService *drv) {
         __atomic_store_n(&sEdgeWrapInstalling, 0U, __ATOMIC_RELEASE);
         return;
     }
+    void *origSignedVt = *reinterpret_cast<void *volatile *>(drv);
     void **origVt = authObjVtable(drv);
     if (!origVt) {
         __atomic_store_n(&sEdgeWrapInstalling, 0U, __ATOMIC_RELEASE);
@@ -2031,12 +2039,36 @@ static void installEventDriverEdgeWrapper(IOService *drv) {
         newVt[i] = signCodePtr(rawFn, &newVt[i], kTb376fcEventDriverVtableDivs[i]);
     }
     newVt[kTb376fcEventDriverVtableSlots] = nullptr;
+    drv->retain();
+    __atomic_store_n(&gTb376fcOrigSignedVtable, origSignedVt, __ATOMIC_RELEASE);
     __atomic_store_n(&gTb376fcOrigDispatchEvent, reinterpret_cast<void *>(origDispatch), __ATOMIC_RELEASE);
     // Ensure newVt entries and gTb376fcOrigDispatchEvent are visible across all cores before publishing the vtable pointer.
     __atomic_thread_fence(__ATOMIC_RELEASE);
     __atomic_store_n(reinterpret_cast<void **>(drv), signObjVtable(newVt, drv), __ATOMIC_RELEASE);
     __atomic_store_n(&gTb376fcWrappedDrvObj, drv, __ATOMIC_RELEASE);
     __atomic_store_n(&tb376fc_edge_wrapper_installed, 1U, __ATOMIC_RELEASE);
+    __atomic_store_n(&sEdgeWrapInstalling, 0U, __ATOMIC_RELEASE);
+}
+
+static void teardownEventDriverEdgeWrapper() {
+    uint32_t expected = 0U;
+    while (!__atomic_compare_exchange_n(
+               &sEdgeWrapInstalling, &expected, 1U, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        expected = 0U;
+        IOSleep(1U);
+    }
+    IOService *drv = __atomic_exchange_n(&gTb376fcWrappedDrvObj, nullptr, __ATOMIC_ACQ_REL);
+    void *origSignedVt = __atomic_exchange_n(&gTb376fcOrigSignedVtable, nullptr, __ATOMIC_ACQ_REL);
+    __atomic_store_n(&gTb376fcEdgeSwipeActive, 0U, __ATOMIC_RELEASE);
+    __atomic_store_n(&gTb376fcPalmCancelActive, 0U, __ATOMIC_RELEASE);
+    __atomic_store_n(&tb376fc_edge_wrapper_installed, 0U, __ATOMIC_RELEASE);
+    if (drv != nullptr) {
+        if (origSignedVt != nullptr) {
+            __atomic_store_n(reinterpret_cast<void **>(drv), origSignedVt, __ATOMIC_RELEASE);
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        }
+        drv->release();
+    }
     __atomic_store_n(&sEdgeWrapInstalling, 0U, __ATOMIC_RELEASE);
 }
 
@@ -3153,7 +3185,9 @@ void Tb376fcNovatekTouchService::drainStylusBleAndTimers(
     if (stylusCfg_.enabled == 0U || !stylusDev_) {
         return;
     }
-    const uint32_t bleMask = __atomic_exchange_n(&gTb376fcStylusBlePendingMask, 0U, __ATOMIC_ACQ_REL);
+    const uint32_t bleMask = stylusDev_->isDriverReady()
+        ? __atomic_exchange_n(&gTb376fcStylusBlePendingMask, 0U, __ATOMIC_ACQ_REL)
+        : 0U;
     if (bleMask != 0U) {
         Tb376fcStylusGestureAction act{};
         tb376fcStylusBtnStepBle(&stylusBtn_, &stylusCfg_, static_cast<uint8_t>(bleMask), nowMs, &act);
@@ -3831,12 +3865,10 @@ void Tb376fcNovatekTouchService::cleanupHardware() {
     unmapMmioWindow(&hw_.gpi);
     unmapMmioWindow(&hw_.smmu);
     unmapMmioWindow(&hw_.gcc);
-    if (hwMapped_) {
-        unmapMmioWindow(&hw_.tlmm);
-        unmapMmioWindow(&hw_.se);
-        unmapMmioWindow(&hw_.wrapper);
-        hwMapped_ = false;
-    }
+    unmapMmioWindow(&hw_.tlmm);
+    unmapMmioWindow(&hw_.se);
+    unmapMmioWindow(&hw_.wrapper);
+    hwMapped_ = false;
     if (lock_) {
         IOLockFree(lock_);
         lock_ = nullptr;
@@ -7210,10 +7242,27 @@ void Tb376fcNovatekTouchService::pollLoop() {
         }
         stylusWasPanelPowered_ = (dispLiveAwake && !dispSleepPending);
 
-        // TDDI LPWG/DeepSleep pre-sleep check: enter LPWG/DeepSleep immediately before sleeping.
+        // TDDI LPWG/DeepSleep pre-sleep check: snapshot tddiLpwg_ under pollActiveLock_.
+        uint8_t tddiStateSnap = TB376FC_TDDI_STATE_ACTIVE;
+        bool tddiSpiSilencedSnap = false;
+        uint32_t tddiSleepPollMsSnap = TB376FC_TDDI_DEEP_SLEEP_POLL_MS;
+        if (lpwgEnabled && !simMode_) {
+            if (pollActiveLock_) IOLockLock(pollActiveLock_);
+            tddiStateSnap = tddiLpwg_.state;
+            tddiSpiSilencedSnap = tb376fcTddiIsSpiSilenced(&tddiLpwg_);
+            tddiSleepPollMsSnap = tb376fcTddiSleepPollMs(
+                &tddiLpwg_, coverClosed, tapWake_.mode != TB376FC_TAP_WAKE_OFF);
+            if (pollActiveLock_) IOLockUnlock(pollActiveLock_);
+        }
         if (lpwgEnabled && !simMode_ && !dispLiveAwake &&
-            tddiLpwg_.state == TB376FC_TDDI_STATE_ACTIVE) {
+            tddiStateSnap == TB376FC_TDDI_STATE_ACTIVE) {
             enterTddiLpwgSleep("poll");
+            if (pollActiveLock_) IOLockLock(pollActiveLock_);
+            tddiStateSnap = tddiLpwg_.state;
+            tddiSpiSilencedSnap = tb376fcTddiIsSpiSilenced(&tddiLpwg_);
+            tddiSleepPollMsSnap = tb376fcTddiSleepPollMs(
+                &tddiLpwg_, coverClosed, tapWake_.mode != TB376FC_TAP_WAKE_OFF);
+            if (pollActiveLock_) IOLockUnlock(pollActiveLock_);
         }
 
         const bool stylusFast =
@@ -7226,9 +7275,8 @@ void Tb376fcNovatekTouchService::pollLoop() {
         bool useInterruptibleSleep = false;
         if (simMode_) {
             sleepMs = 20U;
-        } else if (lpwgEnabled && (!dispLiveAwake || dispSleepPending || tb376fcTddiIsSpiSilenced(&tddiLpwg_))) {
-            sleepMs = tb376fcTddiSleepPollMs(
-                &tddiLpwg_, coverClosed, tapWake_.mode != TB376FC_TAP_WAKE_OFF);
+        } else if (lpwgEnabled && (!dispLiveAwake || dispSleepPending || tddiSpiSilencedSnap)) {
+            sleepMs = tddiSleepPollMsSnap;
             useInterruptibleSleep = true;
         } else if (!dispLiveAwake) {
             if (tapWake_.mode != TB376FC_TAP_WAKE_OFF && !coverClosed) {
@@ -7337,8 +7385,12 @@ void Tb376fcNovatekTouchService::pollLoop() {
             const bool nowLiveAwake = tb376fcTddiIsDisplayLiveAwake(nowPowered, nowDcsAsleep, nowDsiUlps);
             const bool nowDispSleepPending =
                 (__atomic_load_n(&tddiDispSleepPending_, __ATOMIC_ACQUIRE) != 0U);
+            uint8_t curTddiState = TB376FC_TDDI_STATE_ACTIVE;
+            if (pollActiveLock_) IOLockLock(pollActiveLock_);
+            curTddiState = tddiLpwg_.state;
+            if (pollActiveLock_) IOLockUnlock(pollActiveLock_);
             if (!nowLiveAwake || nowDispSleepPending) {
-                if (!nowLiveAwake && tddiLpwg_.state == TB376FC_TDDI_STATE_ACTIVE) {
+                if (!nowLiveAwake && curTddiState == TB376FC_TDDI_STATE_ACTIVE) {
                     enterTddiLpwgSleep("poll");
                 }
                 tb376fc_touch_sleep_suppressed = tb376fc_touch_sleep_suppressed + 1U;
@@ -7371,7 +7423,7 @@ void Tb376fcNovatekTouchService::pollLoop() {
                 if (pollActiveLock_) IOLockUnlock(pollActiveLock_);
                 continue;
             }
-            if (__atomic_load_n(&tddiLpwg_.state, __ATOMIC_ACQUIRE) != TB376FC_TDDI_STATE_ACTIVE) {
+            if (curTddiState != TB376FC_TDDI_STATE_ACTIVE) {
                 bool didWake = false;
                 if (pollActiveLock_) IOLockLock(pollActiveLock_);
                 const bool lockedPowered = isDisplayPanelPowered();
@@ -7735,8 +7787,15 @@ bool Tb376fcNovatekTouchService::start(IOService *provider) {
         return false;
     }
     publishHidProperties();
-    IOLog("[tb376fc-touch] step=32 registerService + kernel_thread_start\n");
-    registerService();
+    IOLog("[tb376fc-touch] step=32 alloc locks + stylus + kernel_thread_start\n");
+
+    pollActiveLock_ = IOLockAlloc();
+    lpwgWaitLock_ = IOLockAlloc();
+    if (!pollActiveLock_ || !lpwgWaitLock_) {
+        IOLog("[tb376fc-touch] ERROR: failed to allocate pollActiveLock_/lpwgWaitLock_\n");
+        stop(provider);
+        return false;
+    }
 
     // Path A-Dual: instantiate sibling 0x0D/0x20 Tb376fcStylusHidDevice alongside 0x0D/0x04 Touch.
     if (stylusCfg_.enabled != 0U) {
@@ -7752,9 +7811,8 @@ bool Tb376fcNovatekTouchService::start(IOService *provider) {
             const bool sAttached = sdev->attach(provider);
             if (sAttached && sdev->start(provider)) {
                 sdev->publishStylusProperties(nullptr, effRot);
-                sdev->registerService();
                 stylusDev_ = sdev;
-                IOLog("[tb376fc-stylus] Tb376fcStylusHidDevice (0x0D/0x20) registered\n");
+                IOLog("[tb376fc-stylus] Tb376fcStylusHidDevice (0x0D/0x20) started\n");
             } else {
                 IOLog("[tb376fc-stylus] WARN: Tb376fcStylusHidDevice start failed (att=%u)\n",
                       sAttached ? 1U : 0U);
@@ -7768,8 +7826,6 @@ bool Tb376fcNovatekTouchService::start(IOService *provider) {
         }
     }
 
-    pollActiveLock_ = IOLockAlloc();
-    lpwgWaitLock_ = IOLockAlloc();
     __atomic_store_n(&lpwgWaitPending_, 0U, __ATOMIC_RELEASE);
     __atomic_store_n(&tddiWakeRequested_, 0U, __ATOMIC_RELEASE);
     __atomic_store_n(&tddiDispSleepPending_, 0U, __ATOMIC_RELEASE);
@@ -7791,6 +7847,11 @@ bool Tb376fcNovatekTouchService::start(IOService *provider) {
         IOLockUnlock(lk);
     } else {
         __atomic_store_n(&gTouchService, this, __ATOMIC_RELEASE);
+    }
+    registerService();
+    if (stylusDev_) {
+        stylusDev_->registerService();
+        IOLog("[tb376fc-stylus] Tb376fcStylusHidDevice (0x0D/0x20) registered\n");
     }
     IOLog("[tb376fc-touch] step=33 poll thread running\n");
     return true;
@@ -7868,10 +7929,20 @@ void Tb376fcNovatekTouchService::stop(IOService *provider) {
         stylusDev_->detach(provider);
         OSSafeReleaseNULL(stylusDev_);
     }
+    teardownEventDriverEdgeWrapper();
 #endif
     cleanupHardware();
     TB376FC_TOUCH_BASE_CLASS::stop(provider);
 }
+
+#ifdef TB376FC_WITH_ORIGINAL_HID_ABI
+static void wakeTouchPollIfActive() {
+    if (Tb376fcNovatekTouchService *svc = acquireTouchService()) {
+        svc->wakePollWaiter();
+        releaseTouchService(svc);
+    }
+}
+#endif
 
 void Tb376fcNovatekTouchService::free() {
     TB376FC_TOUCH_BASE_CLASS::free();
@@ -8094,6 +8165,9 @@ extern "C" void tb376fc_novatek_touch_start(void) {
             // ~IOHIDDevice() panics if IOHIDDevice::start() never completed.
             break;
         }
+        // Release creator's OSTypeAlloc reference now that attach(root)+start(root) succeeded;
+        // the IORegistry parent retains svc until detach/stop.
+        svc->release();
     } while (false);
     holdAfterTouchStartIfRequested();
 #else

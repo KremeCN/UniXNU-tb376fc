@@ -690,7 +690,11 @@ void Tb376fcSpmiKeysService::pollLoop() {
             injectRemNow = inject_.remainingMs;
             IOLockUnlock(lock_);
         }
-        const uint32_t effInjectActive = (lastInjectActive != 0U || injectRemNow > 0U) ? 1U : 0U;
+        const uint32_t usbReqNow =
+            (&tb376fc_usb_pwrkey_req != nullptr &&
+             __atomic_load_n(&tb376fc_usb_pwrkey_req, __ATOMIC_ACQUIRE) != 0U) ? 1U : 0U;
+        const uint32_t effInjectActive =
+            (lastInjectActive != 0U || injectRemNow > 0U || usbReqNow != 0U) ? 1U : 0U;
         const uint32_t pendingDeb =
             (state_.pendingMs[0] != 0U || state_.pendingMs[1] != 0U || state_.pendingMs[2] != 0U ||
              state_.stableMask != 0U || state_.chordHoldMs != 0U || lastHallPending != 0U) ? 1U : 0U;
@@ -702,8 +706,12 @@ void Tb376fcSpmiKeysService::pollLoop() {
             uint64_t dl = 0ULL;
             clock_interval_to_deadline(pollMs, kMillisecondScale, &dl);
             IOLockLock(lock_);
+            const bool usbReqLocked =
+                (&tb376fc_usb_pwrkey_req != nullptr &&
+                 __atomic_load_n(&tb376fc_usb_pwrkey_req, __ATOMIC_ACQUIRE) != 0U);
             if (__atomic_exchange_n(&gKeysWakePending, 0U, __ATOMIC_ACQ_REL) == 0U &&
                 inject_.remainingMs == 0U &&
+                !usbReqLocked &&
                 __atomic_load_n(&stopping_, __ATOMIC_ACQUIRE) == 0U) {
                 const wait_result_t wr = IOLockSleepDeadline(lock_, &gKeysWakePending, dl, THREAD_UNINT);
                 wokeEarly = (wr != THREAD_TIMED_OUT);
@@ -723,13 +731,15 @@ void Tb376fcSpmiKeysService::pollLoop() {
         uint8_t volUpSts = 0U;
         uint8_t rawMask = 0U;
         const int rc = tb376fcSpmiKeysSampleRaw(&spmiOps_, &arb_, &ponSts, &volUpSts, &rawMask);
-        if (rc != TB376FC_KEYS_OK) {
+        const bool spmiOk = (rc == TB376FC_KEYS_OK);
+        if (!spmiOk) {
             tb376fcKeysStateOnReadError(&state_);
             __atomic_fetch_add(&tb376fc_keys_read_errors, 1U, __ATOMIC_RELAXED);
+            rawMask = 0U;
             lastRawMask = 0U;
-            continue;
+        } else {
+            lastRawMask = rawMask;
         }
-        lastRawMask = rawMask;
 
         bool usbPwrKeyReq = false;
         if (&tb376fc_usb_pwrkey_req != nullptr &&
@@ -774,10 +784,15 @@ void Tb376fcSpmiKeysService::pollLoop() {
             lastInjectActive = (inject_.remainingMs > 0U || injectMask != 0U) ? 1U : 0U;
             IOLockUnlock(lock_);
         }
+        if (!spmiOk && injectMask == 0U) {
+            continue;
+        }
         const uint8_t effectiveMask = static_cast<uint8_t>((rawMask | injectMask) & TB376FC_KEYS_MASK_ALL);
 
-        __atomic_store_n(&tb376fc_keys_last_pon_sts, ponSts, __ATOMIC_RELAXED);
-        __atomic_store_n(&tb376fc_keys_last_volup_sts, volUpSts, __ATOMIC_RELAXED);
+        if (spmiOk) {
+            __atomic_store_n(&tb376fc_keys_last_pon_sts, ponSts, __ATOMIC_RELAXED);
+            __atomic_store_n(&tb376fc_keys_last_volup_sts, volUpSts, __ATOMIC_RELAXED);
+        }
         __atomic_store_n(&tb376fc_keys_pressed_mask, effectiveMask, __ATOMIC_RELAXED);
 
         /* RC2: Preserve 2-sample debounce on first press arriving during sleep backoff
@@ -900,7 +915,6 @@ bool Tb376fcSpmiKeysService::start(IOService *provider) {
         return false;
     }
     publishHidProperties();
-    registerService();
 
     __atomic_store_n(&stopping_, 0U, __ATOMIC_RELEASE);
     __atomic_store_n(&pollThreadExited_, 0U, __ATOMIC_RELEASE);
@@ -921,6 +935,7 @@ bool Tb376fcSpmiKeysService::start(IOService *provider) {
     } else {
         __atomic_store_n(&gKeysService, this, __ATOMIC_RELEASE);
     }
+    registerService();
     IOLog("[tb376fc-keys] active Consumer Control (0x0C/0x01) HID service running\n");
     return true;
 }
@@ -1055,6 +1070,9 @@ extern "C" void tb376fc_spmi_keys_start(void) {
             // ~IOHIDDevice() panics if IOHIDDevice::start() never completed.
             break;
         }
+        // Release creator's OSTypeAlloc reference now that attach(root)+start(root) succeeded;
+        // the IORegistry parent retains svc until detach/stop.
+        svc->release();
     } while (false);
 #else
     IOLog("[tb376fc-keys] ERROR: active start requires IOHIDDevice ABI build\n");
