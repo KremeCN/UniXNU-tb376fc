@@ -800,6 +800,53 @@ extern "C" bool tb376fc_wcn_parse_hal_rx_desc(
     return true;
 }
 
+extern "C" bool tb376fc_wcn_rx_frame_allowed(
+    bool ok_meta,
+    const Tb376fcWcnHalRxMeta *meta,
+    uint16_t eth_type,
+    bool is_auth,
+    bool is_wpa2,
+    bool fourway_complete) {
+    const bool isEapol = (eth_type == 0x888eu);
+    if (!ok_meta) {
+        /* Fallback without valid HAL_RX_DESC is strictly forbidden once authorized or 4-way completed */
+        return (!is_auth && !fourway_complete && isEapol);
+    }
+    if (!meta || meta->fcs_err || meta->null_data) {
+        return false;
+    }
+    if (is_auth) {
+        if (meta->decrypt_err) {
+            return false;
+        }
+        /* Reject any unencrypted frame (data OR EAPOL) once session is authorized */
+        if (meta->unencrypted_err) {
+            return false;
+        }
+        (void)is_wpa2;
+        return true;
+    }
+    /* Pre-auth: ONLY plaintext EAPOL during active 4-way handshake is permitted */
+    return (isEapol && !fourway_complete);
+}
+
+extern "C" bool tb376fc_wcn_pmf_mgmt_deauth_allowed(
+    const uint8_t *frame,
+    size_t frame_len,
+    uint32_t rx_status,
+    bool pmf_en,
+    bool is_auth) {
+    if (!frame || frame_len < 26u) return false;
+    if (!pmf_en || !is_auth) return true;
+    const bool isBcast = (frame[4] & 0x01u) != 0u;
+    const bool isProtected = (frame[1] & 0x40u) != 0u;
+    /* Under PMF (802.11w), drop unprotected unicast, decrypt-failed, or unverified broadcast deauth/disassoc */
+    if (isBcast || !isProtected || rx_status != 0u) {
+        return false;
+    }
+    return true;
+}
+
 extern "C" size_t tb376fc_wcn_normalize_rx_to_eth2(
     const uint8_t *raw_payload, size_t raw_len, uint8_t decap_format,
     uint8_t *out_eth, size_t out_cap) {

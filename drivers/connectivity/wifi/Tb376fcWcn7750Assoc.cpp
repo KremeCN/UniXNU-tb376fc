@@ -299,6 +299,7 @@ extern "C" int tb376fc_wifi_wpa_derive_ptk(
     p7Copy(out_kck, ptk + 0u, 16u);
     p7Copy(out_kek, ptk + 16u, 16u);
     p7Copy(out_tk, ptk + 32u, 16u);
+    p7Zero(ptk, sizeof(ptk));
     return TB376FC_WIFI_OK;
 }
 
@@ -463,16 +464,22 @@ extern "C" int tb376fc_wifi_aes_key_unwrap(
             aes128DecryptBlock(rk, blk, dec);
             p7Copy(a, dec, 8u);
             p7Copy(r + (i - 1u) * 8u, dec + 8u, 8u);
+            p7Zero(blk, sizeof(blk));
+            p7Zero(dec, sizeof(dec));
         }
     }
     uint8_t diff = 0u;
     for (size_t i = 0u; i < 8u; ++i) {
         diff |= static_cast<uint8_t>(a[i] ^ 0xa6u);
     }
+    p7Zero(rk, sizeof(rk));
+    p7Zero(a, sizeof(a));
     if (diff != 0u) {
+        p7Zero(r, sizeof(r));
         return TB376FC_WIFI_ERR_AUTH;
     }
     p7Copy(out_plain, r, n * 8u);
+    p7Zero(r, sizeof(r));
     *out_plain_len = n * 8u;
     return TB376FC_WIFI_OK;
 }
@@ -934,6 +941,9 @@ extern "C" int tb376fc_wifi_sae_p256_process_peer_commit(
     }
     p7Copy(out_kck, kckPmk + 0u, 32u);
     p7Copy(out_pmk, kckPmk + 32u, 32u);
+    p7Zero(kBe, sizeof(kBe));
+    p7Zero(keyseed, sizeof(keyseed));
+    p7Zero(kckPmk, sizeof(kckPmk));
 
     /* CN(KCK, send_confirm=1, own_scalar, own_element, peer_scalar, peer_element) */
     uint8_t cnMsg[2u + 32u + 64u + 32u + 64u];
@@ -943,6 +953,7 @@ extern "C" int tb376fc_wifi_sae_p256_process_peer_commit(
     p7Copy(cnMsg + 98u, peer_scalar, 32u);
     p7Copy(cnMsg + 130u, peer_element_xy, 64u);
     tb376fc_wifi_hmac_sha256(out_kck, 32u, cnMsg, sizeof(cnMsg), out_confirm_token);
+    p7Zero(cnMsg, sizeof(cnMsg));
     return TB376FC_WIFI_OK;
 }
 

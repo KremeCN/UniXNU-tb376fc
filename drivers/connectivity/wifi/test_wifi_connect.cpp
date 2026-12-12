@@ -753,6 +753,202 @@ static void testV7HostCapAndSocWakeCodecs(void) {
     assert(qmi[7] == 0x10u && rdLe16(qmi + 8u) == 4u && rdLe32(qmi + 10u) == 0u);
 }
 
+static void testWifiSecurityRxFilterPmfAndKrack(void) {
+    /* 1) P0-WIFI-1: RX security filter blocks cleartext data & forged/unencrypted EAPOL post-auth */
+    Tb376fcWcnHalRxMeta meta{};
+    meta.msdu_done = true;
+    /* Post-auth encrypted data & encrypted Group Key EAPOL: ALLOWED */
+    assert(tb376fc_wcn_rx_frame_allowed(true, &meta, 0x0800u, true, true, true));
+    assert(tb376fc_wcn_rx_frame_allowed(true, &meta, 0x888eu, true, true, true));
+    /* Post-auth cleartext data (unencrypted_err=1): DROPPED */
+    meta.unencrypted_err = true;
+    assert(!tb376fc_wcn_rx_frame_allowed(true, &meta, 0x0800u, true, true, true));
+    /* Post-auth cleartext EAPOL (unencrypted_err=1): DROPPED */
+    assert(!tb376fc_wcn_rx_frame_allowed(true, &meta, 0x888eu, true, true, true));
+    /* Pre-auth 4-way EAPOL (is_auth=false, fourway_complete=false) with unencrypted_err=1: ALLOWED */
+    assert(tb376fc_wcn_rx_frame_allowed(true, &meta, 0x888eu, false, true, false));
+    /* Pre-auth regular IPv4 data: DROPPED */
+    assert(!tb376fc_wcn_rx_frame_allowed(true, &meta, 0x0800u, false, true, false));
+    /* Post-auth decrypt_err=1 EAPOL: DROPPED */
+    meta.unencrypted_err = false;
+    meta.decrypt_err = true;
+    assert(!tb376fc_wcn_rx_frame_allowed(true, &meta, 0x888eu, true, true, true));
+    assert(!tb376fc_wcn_rx_frame_allowed(true, &meta, 0x0800u, true, true, true));
+    /* Post-auth !ok_meta fallback: DROPPED for both data & EAPOL */
+    assert(!tb376fc_wcn_rx_frame_allowed(false, nullptr, 0x0800u, true, true, true));
+    assert(!tb376fc_wcn_rx_frame_allowed(false, nullptr, 0x888eu, true, true, true));
+    /* Pre-auth !ok_meta fallback EAPOL only while !fourway_complete */
+    assert(tb376fc_wcn_rx_frame_allowed(false, nullptr, 0x888eu, false, true, false));
+    assert(!tb376fc_wcn_rx_frame_allowed(false, nullptr, 0x888eu, false, true, true));
+    /* FCS / null_data always dropped */
+    meta.decrypt_err = false;
+    meta.fcs_err = true;
+    assert(!tb376fc_wcn_rx_frame_allowed(true, &meta, 0x888eu, false, true, false));
+    meta.fcs_err = false;
+    meta.null_data = true;
+    assert(!tb376fc_wcn_rx_frame_allowed(true, &meta, 0x0800u, true, true, true));
+
+    /* 2) P2-WIFI-1: PMF (802.11w) drops spoofed unprotected unicast & broadcast Deauth/Disassoc */
+    uint8_t deauth[26];
+    std::memset(deauth, 0, sizeof(deauth));
+    deauth[0] = 0xc0u; /* Deauth */
+    deauth[1] = 0x00u; /* Protected=0 */
+    deauth[4] = 0x02u; /* Unicast DA */
+    assert(!tb376fc_wcn_pmf_mgmt_deauth_allowed(deauth, sizeof(deauth), 0u, true, true));
+    assert(tb376fc_wcn_pmf_mgmt_deauth_allowed(deauth, sizeof(deauth), 0u, false, true));
+    deauth[1] = 0x40u; /* Protected=1 */
+    assert(tb376fc_wcn_pmf_mgmt_deauth_allowed(deauth, sizeof(deauth), 0u, true, true));
+    assert(!tb376fc_wcn_pmf_mgmt_deauth_allowed(deauth, sizeof(deauth), 1u, true, true)); /* rx_status err */
+    deauth[4] = 0xffu; /* Broadcast DA */
+    assert(!tb376fc_wcn_pmf_mgmt_deauth_allowed(deauth, sizeof(deauth), 0u, true, true));
+
+    /* 3) P1-WIFI-1: KRACK PTK/GTK reinstallation + replay counter + post-complete M1 + SNonce + zeroing */
+    const uint8_t sta[6]   = { 0x02, 0x37, 0x6f, 0xc0, 0x11, 0x22 };
+    const uint8_t bssid[6] = { 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff };
+    const uint8_t ssid[7]  = { 'T', 'e', 's', 't', 'N', 'e', 't' };
+    const char pass[]      = "supersecretwpa2pass";
+    uint8_t pmk[32];
+    assert(tb376fc_wifi_wpa2_derive_pmk(pass, sizeof(pass) - 1u, ssid, sizeof(ssid), pmk) == TB376FC_WIFI_OK);
+    uint8_t rsn[128];
+    const size_t rsnLen = tb376fc_wifi_build_wpa2_rsn_ie(nullptr, 0u, rsn);
+
+    Tb376fcWifi4WayCtx ctx;
+    tb376fc_wifi_4way_init(&ctx, sta, bssid, pmk, rsn, static_cast<uint8_t>(rsnLen), 0x1111ull);
+    uint8_t customSnonce[32];
+    for (uint8_t i = 0u; i < 32u; ++i) customSnonce[i] = static_cast<uint8_t>(0xa0u + i);
+    tb376fc_wifi_4way_set_snonce(&ctx, customSnonce);
+    assert(std::memcmp(ctx.snonce, customSnonce, 32u) == 0);
+
+    uint8_t anonce[32];
+    for (uint8_t i = 0u; i < 32u; ++i) anonce[i] = static_cast<uint8_t>(0x50u + i);
+    uint8_t apKck[16], apKek[16], apTk[16];
+    assert(tb376fc_wifi_wpa_derive_ptk(pmk, bssid, sta, anonce, customSnonce, false, apKck, apKek, apTk) == TB376FC_WIFI_OK);
+
+    auto makeM1 = [&](uint8_t replayLo, const uint8_t an[32], uint8_t out[113]) {
+        std::memset(out, 0, 113u);
+        std::memcpy(out + 0u, sta, 6u);
+        std::memcpy(out + 6u, bssid, 6u);
+        out[12] = 0x88u; out[13] = 0x8eu;
+        out[14] = 2u; out[15] = 3u; wrBe16(out + 16u, 95u);
+        out[18] = 2u; wrBe16(out + 19u, 0x008au);
+        wrBe16(out + 21u, 16u);
+        out[30] = replayLo;
+        std::memcpy(out + 31u, an, 32u);
+    };
+
+    uint8_t m1[113], txBuf[256];
+    size_t txLen = 0u;
+    makeM1(10u, anonce, m1);
+    assert(tb376fc_wifi_eapol_handle_rx(&ctx, m1, sizeof(m1), txBuf, sizeof(txBuf), &txLen) == TB376FC_EAPOL_ACT_SEND_FRAME);
+    assert(std::memcmp(txBuf + 31u, customSnonce, 32u) == 0);
+
+    /* Stale/replayed M1 (replay=10 <= 10) must be dropped */
+    assert(tb376fc_wifi_eapol_handle_rx(&ctx, m1, sizeof(m1), txBuf, sizeof(txBuf), &txLen) == TB376FC_EAPOL_ACT_NONE);
+
+    /* Build signed M3 helper */
+    const uint8_t gtk1[16] = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};
+    uint8_t plainKd[56];
+    std::memset(plainKd, 0, sizeof(plainKd));
+    std::memcpy(plainKd, rsn, rsnLen);
+    plainKd[22] = 0xddu; plainKd[23] = 22u;
+    plainKd[24] = 0x00u; plainKd[25] = 0x0fu; plainKd[26] = 0xacu; plainKd[27] = 0x01u;
+    plainKd[28] = 1u;
+    std::memcpy(plainKd + 30u, gtk1, 16u);
+    uint8_t wrappedKd[64];
+    assert(testAesKeyWrap(apKek, plainKd, sizeof(plainKd), wrappedKd) == 64u);
+
+    auto makeM3 = [&](uint8_t replayLo, const uint8_t an[32], uint8_t out[177]) {
+        std::memset(out, 0, 177u);
+        std::memcpy(out + 0u, sta, 6u);
+        std::memcpy(out + 6u, bssid, 6u);
+        out[12] = 0x88u; out[13] = 0x8eu;
+        out[14] = 2u; out[15] = 3u; wrBe16(out + 16u, static_cast<uint16_t>(95u + 64u));
+        out[18] = 2u; wrBe16(out + 19u, 0x13cau);
+        wrBe16(out + 21u, 16u);
+        out[30] = replayLo;
+        std::memcpy(out + 31u, an, 32u);
+        wrBe16(out + 14u + 4u + 93u, 64u);
+        std::memcpy(out + 14u + 4u + 95u, wrappedKd, 64u);
+        uint8_t mac[20];
+        tb376fc_wifi_hmac_sha1(apKck, 16u, out + 14u, 4u + 95u + 64u, mac);
+        std::memcpy(out + 14u + 4u + 77u, mac, 16u);
+    };
+
+    uint8_t m3[177];
+    /* Replayed M3 (replay=10 == last_replay) MUST be dropped */
+    makeM3(10u, anonce, m3);
+    assert(tb376fc_wifi_eapol_handle_rx(&ctx, m3, sizeof(m3), txBuf, sizeof(txBuf), &txLen) == TB376FC_EAPOL_ACT_NONE);
+
+    /* Valid M3 (replay=11) installs PTK + GTK once */
+    makeM3(11u, anonce, m3);
+    const uint32_t actM3 = tb376fc_wifi_eapol_handle_rx(&ctx, m3, sizeof(m3), txBuf, sizeof(txBuf), &txLen);
+    assert((actM3 & (TB376FC_EAPOL_ACT_INSTALL_PTK | TB376FC_EAPOL_ACT_INSTALL_GTK |
+                     TB376FC_EAPOL_ACT_COMPLETE | TB376FC_EAPOL_ACT_SEND_FRAME)) ==
+           (TB376FC_EAPOL_ACT_INSTALL_PTK | TB376FC_EAPOL_ACT_INSTALL_GTK |
+            TB376FC_EAPOL_ACT_COMPLETE | TB376FC_EAPOL_ACT_SEND_FRAME));
+
+    /* KRACK CVE-2017-13077 #1: exact replay of M3 (replay=11) dropped */
+    assert(tb376fc_wifi_eapol_handle_rx(&ctx, m3, sizeof(m3), txBuf, sizeof(txBuf), &txLen) == TB376FC_EAPOL_ACT_NONE);
+
+    /* KRACK CVE-2017-13077 #2: retransmitted M3 with higher replay=12 sends M4 ONLY (NO PTK/GTK reinstall!) */
+    makeM3(12u, anonce, m3);
+    const uint32_t actM3Retx = tb376fc_wifi_eapol_handle_rx(&ctx, m3, sizeof(m3), txBuf, sizeof(txBuf), &txLen);
+    assert(actM3Retx == TB376FC_EAPOL_ACT_SEND_FRAME);
+    assert((actM3Retx & (TB376FC_EAPOL_ACT_INSTALL_PTK | TB376FC_EAPOL_ACT_INSTALL_GTK)) == 0u);
+
+    /* Post-complete unauthenticated M1 with attacker ANonce MUST be dropped without mutating TK/KCK */
+    uint8_t evilAnonce[32];
+    std::memset(evilAnonce, 0xEE, sizeof(evilAnonce));
+    makeM1(13u, evilAnonce, m1);
+    assert(tb376fc_wifi_eapol_handle_rx(&ctx, m1, sizeof(m1), txBuf, sizeof(txBuf), &txLen) == TB376FC_EAPOL_ACT_NONE);
+    assert(std::memcmp(ctx.tk, apTk, 16u) == 0 && std::memcmp(ctx.anonce, anonce, 32u) == 0);
+
+    /* KRACK CVE-2017-13078: Group Key M1 replay & same-GTK reinstallation protection */
+    const uint8_t gtk2[16] = {0xde,0xad,0xbe,0xef,1,2,3,4,5,6,7,8,9,10,11,12};
+    auto makeGm1 = [&](uint8_t replayLo, uint8_t keyIdx, const uint8_t key[16], uint8_t out[145]) {
+        uint8_t gp[24];
+        gp[0] = 0xddu; gp[1] = 22u; gp[2] = 0x00u; gp[3] = 0x0fu; gp[4] = 0xacu; gp[5] = 0x01u;
+        gp[6] = keyIdx; gp[7] = 0u;
+        std::memcpy(gp + 8u, key, 16u);
+        uint8_t gw[32];
+        assert(testAesKeyWrap(apKek, gp, sizeof(gp), gw) == 32u);
+        std::memset(out, 0, 145u);
+        std::memcpy(out + 0u, sta, 6u);
+        std::memcpy(out + 6u, bssid, 6u);
+        out[12] = 0x88u; out[13] = 0x8eu;
+        out[14] = 2u; out[15] = 3u; wrBe16(out + 16u, static_cast<uint16_t>(95u + 32u));
+        out[18] = 2u; wrBe16(out + 19u, 0x1382u);
+        out[30] = replayLo;
+        wrBe16(out + 14u + 4u + 93u, 32u);
+        std::memcpy(out + 14u + 4u + 95u, gw, 32u);
+        uint8_t mac[20];
+        tb376fc_wifi_hmac_sha1(apKck, 16u, out + 14u, 4u + 95u + 32u, mac);
+        std::memcpy(out + 14u + 4u + 77u, mac, 16u);
+    };
+
+    uint8_t gm1[145];
+    /* Replay <= 12 dropped */
+    makeGm1(12u, 2u, gtk2, gm1);
+    assert(tb376fc_wifi_eapol_handle_rx(&ctx, gm1, sizeof(gm1), txBuf, sizeof(txBuf), &txLen) == TB376FC_EAPOL_ACT_NONE);
+    /* New GTK (idx=2, replay=14) installed */
+    makeGm1(14u, 2u, gtk2, gm1);
+    const uint32_t actG1 = tb376fc_wifi_eapol_handle_rx(&ctx, gm1, sizeof(gm1), txBuf, sizeof(txBuf), &txLen);
+    assert(actG1 == (TB376FC_EAPOL_ACT_INSTALL_GTK | TB376FC_EAPOL_ACT_SEND_FRAME));
+    /* Exact replay (replay=14) dropped */
+    assert(tb376fc_wifi_eapol_handle_rx(&ctx, gm1, sizeof(gm1), txBuf, sizeof(txBuf), &txLen) == TB376FC_EAPOL_ACT_NONE);
+    /* Higher replay=15 with IDENTICAL GTK (idx=2) sends Group M2 ONLY (NO GTK reinstall!) */
+    makeGm1(15u, 2u, gtk2, gm1);
+    const uint32_t actG2 = tb376fc_wifi_eapol_handle_rx(&ctx, gm1, sizeof(gm1), txBuf, sizeof(txBuf), &txLen);
+    assert(actG2 == TB376FC_EAPOL_ACT_SEND_FRAME);
+
+    /* Volatile zeroing on disconnect */
+    tb376fc_wifi_4way_zero(&ctx);
+    uint8_t acc = 0u;
+    for (size_t i = 0u; i < 32u; ++i) acc |= ctx.pmk[i] | ctx.gtk[i] | ctx.snonce[i];
+    for (size_t i = 0u; i < 16u; ++i) acc |= ctx.kck[i] | ctx.kek[i] | ctx.tk[i];
+    assert(acc == 0u);
+}
+
 int main(void) {
     testMgmtFrames();
     testWpa2FourWayAndGroupRekey();
@@ -762,6 +958,7 @@ int main(void) {
     testWbmIdleLinkAndCapCpr();
     testV6WmiInitPeerSchemeAndNwifiDecap();
     testV7HostCapAndSocWakeCodecs();
+    testWifiSecurityRxFilterPmfAndKrack();
     std::printf("PASS [test_wifi_connect]: WIFI CONNECT UNIT TESTS PASSED\n");
     return 0;
 }

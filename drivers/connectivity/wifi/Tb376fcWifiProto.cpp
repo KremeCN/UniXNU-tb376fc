@@ -352,8 +352,37 @@ extern "C" void tb376fc_wifi_4way_init(
     static const char kTag[] = "TB376FC-WIFI-SNONCE";
     p7Copy(seedBuf + 20u, kTag, sizeof(kTag) - 1u);
     tb376fc_wifi_sha256(seedBuf, 38u, ctx->snonce);
+    p7Zero(seedBuf, sizeof(seedBuf));
     ctx->desc_ver = 2u;
 }
+
+extern "C" void tb376fc_wifi_4way_set_snonce(
+    Tb376fcWifi4WayCtx *ctx,
+    const uint8_t snonce[32]) {
+    if (!ctx || !snonce) return;
+    p7Copy(ctx->snonce, snonce, 32u);
+}
+
+extern "C" void tb376fc_wifi_4way_zero(Tb376fcWifi4WayCtx *ctx) {
+    if (!ctx) return;
+    p7Zero(ctx, sizeof(*ctx));
+}
+
+namespace {
+
+static bool replayGt(const uint8_t a[8], const uint8_t b[8]) {
+    return rdBe64(a) > rdBe64(b);
+}
+
+static bool ctBytesEqual(const uint8_t *a, const uint8_t *b, size_t n) {
+    uint8_t diff = 0u;
+    for (size_t i = 0u; i < n; ++i) {
+        diff |= static_cast<uint8_t>(a[i] ^ b[i]);
+    }
+    return diff == 0u;
+}
+
+}  // namespace
 
 extern "C" uint32_t tb376fc_wifi_eapol_handle_rx(
     Tb376fcWifi4WayCtx *ctx,
@@ -403,6 +432,14 @@ extern "C" uint32_t tb376fc_wifi_eapol_handle_rx(
 
     /* 1) Message 1 (AP -> STA): Pairwise=1, ACK=1, MIC=0, Install=0 */
     if (isPairwise && isAck && !isMic && !isInstall) {
+        /* Reject post-completion unauthenticated M1 (prevents PTK overwrite & SNonce reuse) */
+        if (ctx->state == TB376FC_4WAY_COMPLETE || ctx->ptk_installed) {
+            return TB376FC_EAPOL_ACT_NONE;
+        }
+        /* Reject stale/replayed M1 when a replay counter has already been observed */
+        if (ctx->has_last_replay && !replayGt(replay, ctx->last_replay)) {
+            return TB376FC_EAPOL_ACT_NONE;
+        }
         ctx->desc_ver = (descVer == 3u) ? 3u : 2u;
         p7Copy(ctx->anonce, nonce, 32u);
         p7Copy(ctx->last_replay, replay, 8u);
@@ -450,34 +487,51 @@ extern "C" uint32_t tb376fc_wifi_eapol_handle_rx(
 
     /* 2) Message 3 (AP -> STA): Pairwise=1, ACK=1, MIC=1, Install=1 */
     if (isPairwise && isAck && isMic) {
-        if (!ctx->ptk_valid) {
+        if (!ctx->ptk_valid || !ctx->has_last_replay) {
             return TB376FC_EAPOL_ACT_NONE;
+        }
+        /* Strictly monotonic replay counter (checked BEFORE MIC; updated ONLY AFTER MIC passes) */
+        if (!replayGt(replay, ctx->last_replay)) {
+            return TB376FC_EAPOL_ACT_NONE;
+        }
+        /* IEEE 802.11i: M3 ANonce MUST match M1 ANonce */
+        if (!ctBytesEqual(nonce, ctx->anonce, 32u)) {
+            return TB376FC_EAPOL_ACT_MIC_FAIL;
         }
         const uint8_t effVer = (descVer == 3u) ? 3u : 2u;
         if (!verifyEapolMic(effVer, ctx->kck, eapol, eapolTotal)) {
-            ctx->state = TB376FC_4WAY_FAILED;
+            if (!ctx->ptk_installed) {
+                ctx->state = TB376FC_4WAY_FAILED;
+            }
             return TB376FC_EAPOL_ACT_MIC_FAIL;
         }
         p7Copy(ctx->last_replay, replay, 8u);
         ctx->has_last_replay = 1u;
         ctx->m3_count += 1u;
-        p7Copy(ctx->gtk_rsc, rsc, 8u);
 
-        if (isEncData && kdLen >= 24u) {
-            uint8_t plain[256];
-            size_t plainLen = 0u;
-            if (tb376fc_wifi_aes_key_unwrap(ctx->kek, kdPtr, kdLen, plain, &plainLen) == TB376FC_WIFI_OK) {
-                parseGtkKdes(plain, plainLen, ctx);
+        /* KRACK (CVE-2017-13077): NEVER reinstall already-installed PTK/GTK on retransmitted M3! */
+        uint32_t actions = TB376FC_EAPOL_ACT_NONE;
+        if (!ctx->ptk_installed) {
+            p7Copy(ctx->gtk_rsc, rsc, 8u);
+            if (isEncData && kdLen >= 24u) {
+                uint8_t plain[256];
+                size_t plainLen = 0u;
+                if (tb376fc_wifi_aes_key_unwrap(ctx->kek, kdPtr, kdLen, plain, &plainLen) == TB376FC_WIFI_OK) {
+                    parseGtkKdes(plain, plainLen, ctx);
+                }
+                p7Zero(plain, sizeof(plain));
+            }
+            ctx->ptk_installed = true;
+            actions |= TB376FC_EAPOL_ACT_INSTALL_PTK | TB376FC_EAPOL_ACT_COMPLETE;
+            if (ctx->gtk_valid) {
+                ctx->gtk_installed = true;
+                actions |= TB376FC_EAPOL_ACT_INSTALL_GTK;
             }
         }
 
         /* Build Message 4 (STA -> AP): Pairwise|MIC|Secure|ver, zero nonce, zero key_data */
         const size_t m4BodyLen = 95u;
         const size_t m4Total = 14u + 4u + m4BodyLen;
-        uint32_t actions = TB376FC_EAPOL_ACT_INSTALL_PTK | TB376FC_EAPOL_ACT_COMPLETE;
-        if (ctx->gtk_valid) {
-            actions |= TB376FC_EAPOL_ACT_INSTALL_GTK;
-        }
         if (out_tx_eth && m4Total <= out_tx_cap) {
             p7Zero(out_tx_eth, m4Total);
             p7Copy(out_tx_eth + 0u, ctx->bssid, 6u);
@@ -504,25 +558,49 @@ extern "C" uint32_t tb376fc_wifi_eapol_handle_rx(
 
     /* 3) Group Key Handshake M1 (AP -> STA): Pairwise=0, ACK=1, MIC=1, Secure=1 */
     if (!isPairwise && isAck && isMic && isSecure) {
-        if (!ctx->ptk_valid) {
+        if (!ctx->ptk_valid || !ctx->ptk_installed || ctx->state != TB376FC_4WAY_COMPLETE ||
+            !ctx->has_last_replay) {
+            return TB376FC_EAPOL_ACT_NONE;
+        }
+        /* Strictly monotonic replay counter (checked BEFORE MIC; updated ONLY AFTER MIC passes) */
+        if (!replayGt(replay, ctx->last_replay)) {
             return TB376FC_EAPOL_ACT_NONE;
         }
         const uint8_t effVer = (descVer == 3u) ? 3u : 2u;
         if (!verifyEapolMic(effVer, ctx->kck, eapol, eapolTotal)) {
             return TB376FC_EAPOL_ACT_MIC_FAIL;
         }
-        p7Copy(ctx->gtk_rsc, rsc, 8u);
+        p7Copy(ctx->last_replay, replay, 8u);
+        ctx->has_last_replay = 1u;
+
         uint32_t actions = TB376FC_EAPOL_ACT_NONE;
         if (isEncData && kdLen >= 24u) {
             uint8_t plain[256];
             size_t plainLen = 0u;
             if (tb376fc_wifi_aes_key_unwrap(ctx->kek, kdPtr, kdLen, plain, &plainLen) == TB376FC_WIFI_OK) {
-                ctx->gtk_valid = false;
-                parseGtkKdes(plain, plainLen, ctx);
-                if (ctx->gtk_valid) {
-                    actions |= TB376FC_EAPOL_ACT_INSTALL_GTK;
+                Tb376fcWifi4WayCtx tmpGtk;
+                p7Zero(&tmpGtk, sizeof(tmpGtk));
+                parseGtkKdes(plain, plainLen, &tmpGtk);
+                if (tmpGtk.gtk_valid) {
+                    /* KRACK (CVE-2017-13078): NEVER reinstall an identical already-installed GTK! */
+                    const bool sameGtk = ctx->gtk_installed &&
+                                         ctx->gtk_valid &&
+                                         (tmpGtk.gtk_key_idx == ctx->gtk_key_idx) &&
+                                         (tmpGtk.gtk_len == ctx->gtk_len) &&
+                                         ctBytesEqual(tmpGtk.gtk, ctx->gtk, tmpGtk.gtk_len);
+                    if (!sameGtk) {
+                        p7Copy(ctx->gtk, tmpGtk.gtk, sizeof(ctx->gtk));
+                        ctx->gtk_len = tmpGtk.gtk_len;
+                        ctx->gtk_key_idx = tmpGtk.gtk_key_idx;
+                        ctx->gtk_valid = true;
+                        ctx->gtk_installed = true;
+                        p7Copy(ctx->gtk_rsc, rsc, 8u);
+                        actions |= TB376FC_EAPOL_ACT_INSTALL_GTK;
+                    }
                 }
+                p7Zero(&tmpGtk, sizeof(tmpGtk));
             }
+            p7Zero(plain, sizeof(plain));
         }
         ctx->group_rekey_count += 1u;
         const size_t gm2Total = 14u + 4u + 95u;

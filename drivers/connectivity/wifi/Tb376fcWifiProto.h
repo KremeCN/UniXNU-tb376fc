@@ -57,6 +57,8 @@ typedef struct Tb376fcWifi4WayCtx {
     uint32_t group_rekey_count;
     bool     ptk_valid;
     bool     gtk_valid;
+    bool     ptk_installed;
+    bool     gtk_installed;
 } Tb376fcWifi4WayCtx;
 
 /* Build canonical WPA2-PSK CCMP RSN IE matching AP's group cipher (CCMP=4 or TKIP=2) */
@@ -122,6 +124,14 @@ void tb376fc_wifi_4way_init(
     const uint8_t *rsn_ie,
     uint8_t rsn_ie_len,
     uint64_t entropy_seed);
+
+/* Override 32B SNonce with CSPRNG bytes (called on XNU with read_random()) before M1 */
+void tb376fc_wifi_4way_set_snonce(
+    Tb376fcWifi4WayCtx *ctx,
+    const uint8_t snonce[32]);
+
+/* Volatile-wipe all key material inside 4-way handshake context (on disconnect / teardown) */
+void tb376fc_wifi_4way_zero(Tb376fcWifi4WayCtx *ctx);
 
 /* Process an incoming 802.3 Ethernet frame carrying EtherType 0x888E (EAPOL-Key).
  * Returns TB376FC_EAPOL_ACT_* bitmask. When SEND_FRAME is set, caller MUST transmit

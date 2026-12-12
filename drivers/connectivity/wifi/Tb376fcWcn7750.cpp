@@ -39,6 +39,7 @@ extern "C" {
 #include <sys/kpi_mbuf.h>
 #include <sys/socket.h>
 #include <sys/sockio.h>
+#include <sys/random.h>
 #include <sys/systm.h>
 #include <net/bpf.h>
 #include <net/ethernet.h>
@@ -2774,10 +2775,17 @@ static void handleWifiWmiEvent(
     } else if ((fsub == 12u || fsub == 10u) && mrx.frame_len >= 26u && gWifiAssoc.connected) {
         if (p7Cmp(mrx.frame + 16u, gWifiAssoc.bssid, 6u) == 0 &&
             (p7Cmp(mrx.frame + 4u, gWmi.sta_mac, 6u) == 0 || mrx.frame[4] == 0xffu)) {
-            gWifiAssoc.deauth_rx_seen = true;
-            gWifiAssoc.deauth_rx_reason = rdLe16(mrx.frame + 24u);
-            IOLog("[tb376fc-wifi] 802.11 Deauth/Disassoc RX sub=%u reason=%u\n",
-                  fsub, gWifiAssoc.deauth_rx_reason);
+            const bool isAuth = (__atomic_load_n(&gWifiAssoc.authorized, __ATOMIC_ACQUIRE) != 0u);
+            if (!tb376fc_wcn_pmf_mgmt_deauth_allowed(
+                    mrx.frame, mrx.frame_len, mrx.rx_status, gWifiAssoc.pmf_en, isAuth)) {
+                IOLog("[tb376fc-wifi] PMF DROP unprotected/bcast Deauth/Disassoc sub=%u fc1=0x%02x st=0x%x\n",
+                      fsub, mrx.frame[1], mrx.rx_status);
+            } else {
+                gWifiAssoc.deauth_rx_seen = true;
+                gWifiAssoc.deauth_rx_reason = rdLe16(mrx.frame + 24u);
+                IOLog("[tb376fc-wifi] 802.11 Deauth/Disassoc RX sub=%u reason=%u\n",
+                      fsub, gWifiAssoc.deauth_rx_reason);
+            }
         }
     }
 }
@@ -2823,6 +2831,7 @@ static void handleRxEapolFrame(
         if (klen > 0u && send_wmi(wmiKeyBuf, klen)) {
             drain_wmi(20u);
         }
+        p7Zero(wmiKeyBuf, sizeof(wmiKeyBuf));
         IOLog("[tb376fc-wifi] WMI_VDEV_INSTALL_KEY PTK ix=0 CCMP-128 ptk installed\n");
     }
     if ((act & TB376FC_EAPOL_ACT_INSTALL_GTK) != 0u && gWifiAssoc.fourway.gtk_valid) {
@@ -2837,6 +2846,7 @@ static void handleRxEapolFrame(
         if (klen > 0u && send_wmi(wmiKeyBuf, klen)) {
             drain_wmi(20u);
         }
+        p7Zero(wmiKeyBuf, sizeof(wmiKeyBuf));
         IOLog("[tb376fc-wifi] WMI_VDEV_INSTALL_KEY GTK ix=%u len=%u cipher=%u\n",
               gWifiAssoc.fourway.gtk_key_idx, gWifiAssoc.fourway.gtk_len, gtkCipher);
     }
@@ -2863,23 +2873,23 @@ static void dpProcessOneRxBuf(
         okMeta = tb376fc_wcn_parse_hal_rx_desc(rxBuf, TB376FC_WCN_RX_BUF_ADVERTISED_SIZE, &meta);
     }
     const bool isAuth = (__atomic_load_n(&gWifiAssoc.authorized, __ATOMIC_ACQUIRE) != 0u);
-    /* Pre-PTK (4-way handshake): allow unencrypted EAPOL even if decrypt_err flag is asserted */
-    const bool metaUsable = okMeta && !meta.fcs_err && !meta.null_data && (!meta.decrypt_err || !isAuth);
+    const bool fourwayDone = (gWifiAssoc.fourway.state == TB376FC_4WAY_COMPLETE);
     size_t ethLen = 0u;
-    if (metaUsable) {
+    if (okMeta && !meta.fcs_err && !meta.null_data) {
         ethLen = tb376fc_wcn_normalize_rx_to_eth2(
             rxBuf + meta.payload_offset, meta.msdu_length, meta.decap_format,
             ethNormBuf, ethNormCap);
-    } else if (!okMeta && desc_msdu_len >= ETHER_HDR_LEN &&
+    } else if (!okMeta && !isAuth && !fourwayDone && desc_msdu_len >= ETHER_HDR_LEN &&
                TB376FC_WCN_HAL_RX_DESC_BYTES + desc_msdu_len <= TB376FC_WCN_RX_BUF_ADVERTISED_SIZE) {
-        /* Fallback using REO desc.w4[16:3] msdu_length if HAL_RX_DESC msdu_done not set */
+        /* Pre-auth 4-way fallback using REO desc.w4[16:3] msdu_length if HAL_RX_DESC msdu_done not set */
         ethLen = tb376fc_wcn_normalize_rx_to_eth2(
             rxBuf + TB376FC_WCN_HAL_RX_DESC_BYTES, desc_msdu_len, TB376FC_WCN_PKT_TYPE_ETHERNET,
             ethNormBuf, ethNormCap);
     }
     if (ethLen >= ETHER_HDR_LEN) {
         const uint16_t ethType = rdBe16(ethNormBuf + 12u);
-        if (!metaUsable && ethType != 0x888eu && isAuth) {
+        if (!tb376fc_wcn_rx_frame_allowed(
+                okMeta, &meta, ethType, isAuth, gWifiAssoc.is_wpa2, fourwayDone)) {
             ethLen = 0u;
         } else {
             __atomic_fetch_add(&gDp.rx_frames, 1ull, __ATOMIC_RELAXED);
@@ -4267,6 +4277,7 @@ static int runStageW2ScanOnBar(
          *      -> await WMI_PEER_DELETE_RESP (0x6007) [prevents wal_monitor.c:1234 assert!]
          *   6) WMI_VDEV_DOWN (0x5007) LAST */
         __atomic_store_n(&gWifiAssoc.authorized, 0u, __ATOMIC_RELEASE);
+        tb376fc_wifi_4way_zero(&gWifiAssoc.fourway);
         const bool wasConnected = gWifiAssoc.connected;
         const bool vdevWasStarted = gWifiAssoc.vdev_started;
         const bool apInitiatedDeauth = gWifiAssoc.deauth_rx_seen;
@@ -4644,6 +4655,7 @@ static int runStageW2ScanOnBar(
          *    wma_pre_vdev_start_setup STA sequence!) */
         cl = tb376fc_wcn_wmi_peer_create(gWmi.htc_wmi_ep, 0u, ap.bssid, 0u, txPkt, sizeof(txPkt));
         if (cl == 0u || !htcSendWmi(txPkt, cl)) {
+            p7Zero(pmk, sizeof(pmk));
             assocVerbose = false;
             commitAssocFailToA11(TB376FC_A11_ASSOC_RES_UNSPEC_FAIL, 1u);
             return false;
@@ -4681,6 +4693,7 @@ static int runStageW2ScanOnBar(
             gWmi.htc_wmi_ep, 0u, ap.freq_mhz, ap.beacon_int_tu, 1u, gWifiAssoc.pmf_en,
             ap.ssid_raw, ap.ssid_len, txPkt, sizeof(txPkt));
         if (cl == 0u || !htcSendWmi(txPkt, cl)) {
+            p7Zero(pmk, sizeof(pmk));
             teardownLiveAssoc(false);
             assocVerbose = false;
             commitAssocFailToA11(TB376FC_A11_ASSOC_RES_UNSPEC_FAIL, 1u);
@@ -4692,6 +4705,7 @@ static int runStageW2ScanOnBar(
                   gWifiAssoc.vdev_start_resp_seen ? 1u : 0u, gWifiAssoc.vdev_start_status,
                   wmiTxCredits, ap.freq_mhz);
             dumpCeState("VDEV_START timeout");
+            p7Zero(pmk, sizeof(pmk));
             teardownLiveAssoc(false);
             assocVerbose = false;
             commitAssocFailToA11(TB376FC_A11_ASSOC_RES_TIMEOUT, 1u);
@@ -4725,6 +4739,7 @@ static int runStageW2ScanOnBar(
             IOLog("[tb376fc-wifi] 802.11 Auth failed seen=%u st=%u cred=%u\n",
                   gWifiAssoc.auth_resp_seen ? 1u : 0u, gWifiAssoc.auth_resp_status, wmiTxCredits);
             dumpCeState("Auth timeout");
+            p7Zero(pmk, sizeof(pmk));
             teardownLiveAssoc(false);
             assocVerbose = false;
             commitAssocFailToA11(TB376FC_A11_ASSOC_RES_TIMEOUT, gWifiAssoc.auth_resp_status);
@@ -4747,6 +4762,7 @@ static int runStageW2ScanOnBar(
             IOLog("[tb376fc-wifi] 802.11 Assoc failed seen=%u st=%u cred=%u\n",
                   gWifiAssoc.assoc_resp_seen ? 1u : 0u, gWifiAssoc.assoc_resp_status, wmiTxCredits);
             dumpCeState("Assoc timeout");
+            p7Zero(pmk, sizeof(pmk));
             teardownLiveAssoc(false);
             assocVerbose = false;
             commitAssocFailToA11(TB376FC_A11_ASSOC_RES_UNSPEC_FAIL, gWifiAssoc.assoc_resp_status);
@@ -4768,9 +4784,15 @@ static int runStageW2ScanOnBar(
 
         /* 8) WPA2-PSK 4-Way Handshake over hardware Data Plane (SW2TCL1 / REO2SW1 + WBM2SW3) */
         if (isWpa2) {
+            uint8_t snonceRand[32];
+            uint64_t seedRand = wifiNowMs() ^ UINT64_C(0x7750a5a51337c0de);
+            read_random(snonceRand, static_cast<u_int>(sizeof(snonceRand)));
+            read_random(&seedRand, static_cast<u_int>(sizeof(seedRand)));
             tb376fc_wifi_4way_init(
-                &gWifiAssoc.fourway, gWmi.sta_mac, ap.bssid, pmk, staRsnIe, staRsnLen,
-                wifiNowMs() ^ UINT64_C(0x7750a5a51337c0de));
+                &gWifiAssoc.fourway, gWmi.sta_mac, ap.bssid, pmk, staRsnIe, staRsnLen, seedRand);
+            tb376fc_wifi_4way_set_snonce(&gWifiAssoc.fourway, snonceRand);
+            p7Zero(snonceRand, sizeof(snonceRand));
+            p7Zero(pmk, sizeof(pmk));
             uint32_t eapolAct = 0u;
             gWifiAssoc.deauth_rx_seen = false;
             gWifiAssoc.bmiss_disconnect_seen = false;
@@ -5129,16 +5151,44 @@ static int runStageW2ScanOnBar(
                     lastLinkOnPokeMs = wifiNowMs();
                     linkOnPokes = 0u;
                 }
-            } else if (__atomic_exchange_n(&gPendingKctlConnect, 0u, __ATOMIC_ACQ_REL) != 0u) {
-                if (!wpssFatalSeen) {
-                    (void)tb376fc_wifi_ps_exit_sleep(&gWifiPsRt.ps, &psOps);
+                p7Zero(reqPmk, sizeof(reqPmk));
+                p7Zero(reqPass, sizeof(reqPass));
+            } else if (__atomic_load_n(&gPendingKctlConnect, __ATOMIC_ACQUIRE) != 0u) {
+                uint8_t kctlSsidLocal[33];
+                uint8_t kctlPskLocal[65];
+                uint8_t kctlSsidLenLocal = 0u;
+                uint8_t kctlPskLenLocal = 0u;
+                bool hasKctlConnect = false;
+                p7Zero(kctlSsidLocal, sizeof(kctlSsidLocal));
+                p7Zero(kctlPskLocal, sizeof(kctlPskLocal));
+                lockStateSpin();
+                if (__atomic_load_n(&gPendingKctlConnect, __ATOMIC_RELAXED) != 0u) {
+                    hasKctlConnect = true;
+                    kctlSsidLenLocal = gKctlSsidLen;
+                    kctlPskLenLocal = gKctlPskLen;
+                    if (kctlSsidLenLocal > 0u && kctlSsidLenLocal <= 32u) {
+                        p7Copy(kctlSsidLocal, gKctlSsid, kctlSsidLenLocal);
+                    }
+                    if (kctlPskLenLocal > 0u && kctlPskLenLocal <= 64u) {
+                        p7Copy(kctlPskLocal, gKctlPsk, kctlPskLenLocal);
+                    }
+                    p7Zero(gKctlPsk, sizeof(gKctlPsk));
+                    gKctlPskLen = 0u;
+                    __atomic_store_n(&gPendingKctlConnect, 0u, __ATOMIC_RELEASE);
                 }
-                autoConnectPending = false;
-                if (executeLiveAssoc(
-                        gKctlSsid, gKctlSsidLen, nullptr, nullptr, 0u,
-                        reinterpret_cast<const char *>(gKctlPsk), gKctlPskLen)) {
-                    lastLinkOnPokeMs = wifiNowMs();
-                    linkOnPokes = 0u;
+                unlockStateSpin();
+                if (hasKctlConnect) {
+                    if (!wpssFatalSeen) {
+                        (void)tb376fc_wifi_ps_exit_sleep(&gWifiPsRt.ps, &psOps);
+                    }
+                    autoConnectPending = false;
+                    if (executeLiveAssoc(
+                            kctlSsidLocal, kctlSsidLenLocal, nullptr, nullptr, 0u,
+                            reinterpret_cast<const char *>(kctlPskLocal), kctlPskLenLocal)) {
+                        lastLinkOnPokeMs = wifiNowMs();
+                        linkOnPokes = 0u;
+                    }
+                    p7Zero(kctlPskLocal, sizeof(kctlPskLocal));
                 }
             }
 
@@ -5399,8 +5449,10 @@ static errno_t p7KctlGetOpt(kern_ctl_ref, u_int32_t, void *, int opt, void *data
     }
     if (opt == TB376FC_WIFI_KCTL_OPT_SCANTEXT) {
         if (!data) { *len = sizeof(gFormattedScanBuf); return 0; }
-        const size_t copied = tb376fc_wifi_copy_scan_text(static_cast<char *>(data), *len);
-        *len = copied + 1u;
+        const size_t cap = *len;
+        if (cap == 0u) { *len = 0u; return EMSGSIZE; }
+        const size_t copied = tb376fc_wifi_copy_scan_text(static_cast<char *>(data), cap);
+        *len = (copied < cap) ? (copied + 1u) : cap;
         return 0;
     }
     if (opt == TB376FC_WIFI_KCTL_OPT_SCANTBL) {
@@ -5433,6 +5485,7 @@ static errno_t p7KctlSetOpt(kern_ctl_ref, u_int32_t, void *, int opt, void *data
         const uint8_t sl = b[0];
         const uint8_t pl = b[1];
         if (sl == 0u || sl > 32u || pl > 64u) return EINVAL;
+        lockStateSpin();
         p7Zero(gKctlSsid, sizeof(gKctlSsid));
         p7Zero(gKctlPsk, sizeof(gKctlPsk));
         p7Copy(gKctlSsid, b + 2u, sl);
@@ -5440,6 +5493,7 @@ static errno_t p7KctlSetOpt(kern_ctl_ref, u_int32_t, void *, int opt, void *data
         if (pl > 0u) p7Copy(gKctlPsk, b + 34u, pl);
         gKctlPskLen = pl;
         __atomic_store_n(&gPendingKctlConnect, 1u, __ATOMIC_RELEASE);
+        unlockStateSpin();
         wifiSvcWakeLoop();
         return 0;
     }
@@ -5456,7 +5510,7 @@ static void registerWifiKctl(void) {
     struct kern_ctl_reg reg;
     p7Zero(&reg, sizeof(reg));
     strlcpy(reg.ctl_name, TB376FC_WIFI_KCTL_NAME, sizeof(reg.ctl_name));
-    reg.ctl_flags = 0u;
+    reg.ctl_flags = CTL_FLAG_PRIVILEGED;
     reg.ctl_sendsize = 65536u;
     reg.ctl_recvsize = 65536u;
     reg.ctl_connect = p7KctlConnect;

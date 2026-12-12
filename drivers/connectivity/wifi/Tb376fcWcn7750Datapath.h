@@ -344,6 +344,23 @@ bool tb376fc_wcn_unpack_wbm_rx_err_desc(
 bool tb376fc_wcn_parse_hal_rx_desc(
     const uint8_t *rx_buf, size_t rx_buf_cap, Tb376fcWcnHalRxMeta *out_meta);
 
+/* Security filter for RX Ethernet-II frames (blocks cleartext data & forged/unencrypted EAPOL post-auth) */
+bool tb376fc_wcn_rx_frame_allowed(
+    bool ok_meta,
+    const Tb376fcWcnHalRxMeta *meta,
+    uint16_t eth_type,
+    bool is_auth,
+    bool is_wpa2,
+    bool fourway_complete);
+
+/* Security filter for 802.11 Deauth/Disassoc frames under PMF (802.11w) */
+bool tb376fc_wcn_pmf_mgmt_deauth_allowed(
+    const uint8_t *frame,
+    size_t frame_len,
+    uint32_t rx_status,
+    bool pmf_en,
+    bool is_auth);
+
 /* Normalize decapsulated payload (Eth-II / 802.3 SNAP / NativeWiFi) into Ethernet-II frame */
 size_t tb376fc_wcn_normalize_rx_to_eth2(
     const uint8_t *raw_payload, size_t raw_len, uint8_t decap_format,
