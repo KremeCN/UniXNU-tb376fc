@@ -1819,7 +1819,7 @@ static void test_rear_contrast_af_and_focus_metric() {
         CHECK(std::abs(static_cast<int>(afEdge.cur_dac) - static_cast<int>(edgeTgt)) <= 12);
     }
 
-    // 3f. P1-CAM-1 + P1-CAM-2: AE sync latency gating, AF FOCUS_UPDATED sync, flat-scene anti-hunting,
+    // 3f. Optical AE/AF sync: AE sync latency gating, AF FOCUS_UPDATED sync, flat-scene anti-hunting,
     //     textured wakeup from flat park, and transient AF IPC error backoff!
     {
         // AE sync gates on AE_UPDATED + 2 CMOS latency frames, with 6-frame fallback if flag dropped.

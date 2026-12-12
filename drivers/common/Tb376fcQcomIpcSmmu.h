@@ -555,7 +555,7 @@ typedef struct Tb376fcIpc2GlinkTransport {
 #define TB376FC_IPC2_SMMU_BANK_LOCKED_USB    UINT32_C(3)
 #define TB376FC_IPC2_SMMU_BANK_LOCKED_TOUCH  UINT32_C(82)
 
-/* Reserved P3 32-bit Stage-1 Context Banks & Verified Stream IDs */
+/* Reserved 32-bit Stage-1 Context Banks & Verified Stream IDs */
 #define TB376FC_IPC2_SMMU_BANK_PCIE_QTB      UINT32_C(10) /* WCN7750 ICNSS2 */
 #define TB376FC_IPC2_SMMU_BANK_LPASS_PRIMARY UINT32_C(11) /* ADSP Audio DMA 0 */
 #define TB376FC_IPC2_SMMU_BANK_LPASS_SECOND  UINT32_C(12) /* ADSP Audio DMA 1 */

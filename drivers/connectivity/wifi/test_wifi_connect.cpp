@@ -315,7 +315,7 @@ static void testWcn7750WmiCodecs(void) {
     assert(tb376fc_wcn_wmi_stop_scan(2u, 0u, 1u, pkt, sizeof(pkt)) == 36u);
     assert(rdLe32(pkt + 24u) == 0x00000000u);
 
-    /* 1b) HTC_RECORD_CREDITS trailer parser (exact Boot #8 CE2 RX#14 wire bytes!) */
+    /* 1b) HTC_RECORD_CREDITS trailer parser (captured hardware CE2 RX wire bytes!) */
     uint8_t credOnly[16];
     wrLe32(credOnly + 0u,  0x00080200u); /* ep=0, flags=0x02 (TRAILER), payLen=8 */
     wrLe32(credOnly + 4u,  0x00000d08u); /* trailerLen=8, seq=0x0d */
@@ -579,7 +579,7 @@ static void testWbmIdleLinkAndCapCpr(void) {
     assert((tb376fc_wifi_wlfw_last_cap_tlvs() & ((1u << 0) | (1u << 5) | (1u << 6))) ==
            ((1u << 0) | (1u << 5) | (1u << 6)));
 
-    /* 3) V9: HTT_T2H PEER_MAP (0x03 exact Boot #44 CE1 RX#43 wire bytes) + PEER_MAP_V2 (0x1e) +
+    /* 3) V9: HTT_T2H PEER_MAP (0x03 captured CE1 RX wire bytes) + PEER_MAP_V2 (0x1e) +
      *    TCL_DATA_CMD_EX w6 + WBM2SW0 transmit_cnt + WMI_VDEV_INSTALL_KEY_COMP (0x5003) */
     uint8_t httPm[28];
     std::memset(httPm, 0, sizeof(httPm));
@@ -754,7 +754,7 @@ static void testV7HostCapAndSocWakeCodecs(void) {
 }
 
 static void testWifiSecurityRxFilterPmfAndKrack(void) {
-    /* 1) P0-WIFI-1: RX security filter blocks cleartext data & forged/unencrypted EAPOL post-auth */
+    /* 1) RX security filter blocks cleartext data & forged/unencrypted EAPOL post-auth */
     Tb376fcWcnHalRxMeta meta{};
     meta.msdu_done = true;
     /* Post-auth encrypted data & encrypted Group Key EAPOL: ALLOWED */
@@ -788,7 +788,7 @@ static void testWifiSecurityRxFilterPmfAndKrack(void) {
     meta.null_data = true;
     assert(!tb376fc_wcn_rx_frame_allowed(true, &meta, 0x0800u, true, true, true));
 
-    /* 2) P2-WIFI-1: PMF (802.11w) drops spoofed unprotected unicast & broadcast Deauth/Disassoc */
+    /* 2) PMF (802.11w) drops spoofed unprotected unicast & broadcast Deauth/Disassoc */
     uint8_t deauth[26];
     std::memset(deauth, 0, sizeof(deauth));
     deauth[0] = 0xc0u; /* Deauth */
@@ -802,7 +802,7 @@ static void testWifiSecurityRxFilterPmfAndKrack(void) {
     deauth[4] = 0xffu; /* Broadcast DA */
     assert(!tb376fc_wcn_pmf_mgmt_deauth_allowed(deauth, sizeof(deauth), 0u, true, true));
 
-    /* 3) P1-WIFI-1: KRACK PTK/GTK reinstallation + replay counter + post-complete M1 + SNonce + zeroing */
+    /* 3) KRACK PTK/GTK reinstallation + replay counter + post-complete M1 + SNonce + zeroing */
     const uint8_t sta[6]   = { 0x02, 0x37, 0x6f, 0xc0, 0x11, 0x22 };
     const uint8_t bssid[6] = { 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff };
     const uint8_t ssid[7]  = { 'T', 'e', 's', 't', 'N', 'e', 't' };

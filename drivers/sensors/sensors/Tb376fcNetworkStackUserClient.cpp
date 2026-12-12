@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // TB376FC IONetworkStackUserClient for stock configd InterfaceNamer.
 //
-// Root cause proven by Boot #4 Preferences 8-frame backtrace + 24A446 configd
+// Root cause verified by Preferences 8-frame backtrace + 24A446 configd
 // disassembly:
 //   Tb376fcUsbNcmIoKit publishes a synthetic IONetworkStack : public IOService
 //   without newUserClient()/IOUserClientClass. configd's InterfaceNamer calls

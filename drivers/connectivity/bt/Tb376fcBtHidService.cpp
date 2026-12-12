@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Lenovo Xiaoxin Pad Pro 13 (Lenovo TB376FC) — Track P1-BT
+// Lenovo Xiaoxin Pad Pro 13 (Lenovo TB376FC) — Bluetooth HID Service
 // 24A446 IOHIDDevice Subclass (207 PAC vtable slots) Injecting Bluetooth Keyboard,
 // Consumer Media Keys (strictly 0 Menu 0x0C/0x40), and Relative Mouse/Pointer/Scroll
 // Directly Into IOHIDEventDriver -> backboardd / SpringBoard.

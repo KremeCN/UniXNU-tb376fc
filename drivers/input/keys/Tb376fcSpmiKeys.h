@@ -61,7 +61,7 @@ extern "C" {
 #define TB376FC_PMIC_ARB_STATUS_ERR_MASK     0x0eU  // FAILURE(0x02) | DENIED(0x04) | DROPPED(0x08)
 #define TB376FC_SPMI_POLL_MAX_ITER           2000U
 
-// Hardware-verified TB376FC SPMI PPIDs & status bits (running.dts + Stage-4 hardware report)
+// Hardware-verified TB376FC SPMI PPIDs & status bits (running.dts + hardware bringup report)
 #define TB376FC_SPMI_PPID_PON                0x0013U  // PMK8550 SID 0, pon_hlos@1300 -> APID 0x0003
 #define TB376FC_SPMI_PPID_VOL_UP             0x018dU  // PMXR2230 SID 1, GPIO6 @8D00  -> APID 0x0023
 #define TB376FC_SPMI_REG_RT_STS              0x10U

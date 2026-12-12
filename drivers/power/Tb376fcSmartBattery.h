@@ -932,7 +932,7 @@ int tb376fc_pwr_run_probe_ro(
     const Tb376fcPwrTsensOps *tsensOps,
     Tb376fcPwrProbeReport *outReport);
 
-/* PWR-P2-1: Determine whether the bounded 40 ms GLINK reply drain loop may exit early on an
+/* GLINK drain early-stop policy: determine whether the bounded 40 ms GLINK reply drain loop may exit early on an
  * empty 5 ms slice. Keep draining across the full 40 ms window on the initial GLINK burst
  * (glinkPollCycles <= 1) or while USB is online before kFastUsbProps (USB_VOLT_NOW and
  * USB_CURR_MAX/ICL) arrive, eliminating the transient 0W/1W initial adapter publish while

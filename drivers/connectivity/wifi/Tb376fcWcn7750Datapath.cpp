@@ -34,7 +34,7 @@ static uint8_t *beginWmiCmd(
         if (out_total) *out_total = 0u;
         return nullptr;
     }
-    p7Zero(out_pkt, total);
+    wcnZero(out_pkt, total);
     out_pkt[0] = htc_ep;
     out_pkt[1] = TB376FC_WIFI_HTC_FLAG_NEED_CRED_UPD;
     wrLe16(out_pkt + 2u, static_cast<uint16_t>(wmiPay));
@@ -129,7 +129,7 @@ extern "C" size_t tb376fc_wcn_wmi_vdev_start(
     wrLe32(wmi + 0x10u, (dtim_period != 0u) ? dtim_period : 1u);
     wrLe32(wmi + 0x14u, 0x00000008u | (pmf_en ? 0x00000002u : 0u)); /* bit 3 ALWAYS set */
     wrLe32(wmi + 0x18u, ssid_len);
-    if (ssid_len > 0u) p7Copy(wmi + 0x1cu, ssid, ssid_len);
+    if (ssid_len > 0u) wcnCopy(wmi + 0x1cu, ssid, ssid_len);
     wrLe32(wmi + 0x4cu, 2u);          /* preferred_tx_streams (2x2 WCN7750) */
     wrLe32(wmi + 0x50u, 2u);          /* preferred_rx_streams (2x2 WCN7750) */
     wrLe32(wmi + 0x70u, 0xffffffffu); /* ~puncture_bitmap */
@@ -294,12 +294,12 @@ extern "C" size_t tb376fc_wcn_wmi_peer_assoc(
     size_t off = 0x104u;
     /* 2) Legacy rates TAG 0x0011 */
     wrLe32(wmi + off, wmiTlvHdr(0x0011u, static_cast<uint16_t>(legPad)));
-    p7Copy(wmi + off + 4u, legRates, nLeg);
+    wcnCopy(wmi + off + 4u, legRates, nLeg);
     off += 4u + legPad;
 
     /* 3) HT MCS rates TAG 0x0011 */
     wrLe32(wmi + off, wmiTlvHdr(0x0011u, static_cast<uint16_t>(htPad)));
-    p7Copy(wmi + off + 4u, kHtMcs, nHt);
+    wcnCopy(wmi + off + 4u, kHtMcs, nHt);
     off += 4u + htPad;
 
     /* 4) VHT rate set TAG 0x0066 pay 0x14 (24B, zeros) */
@@ -340,13 +340,13 @@ extern "C" size_t tb376fc_wcn_wmi_vdev_install_key(
     wrLe32(wmi + 0x10u, key_ix);
     wrLe32(wmi + 0x14u, key_flags);
     wrLe32(wmi + 0x18u, key_cipher);
-    if (key_rsc8) p7Copy(wmi + 0x1cu, key_rsc8, 8u);
+    if (key_rsc8) wcnCopy(wmi + 0x1cu, key_rsc8, 8u);
     wrLe32(wmi + 0x54u, key_len);
     wrLe32(wmi + 0x58u, 0u); /* txmic_len */
     wrLe32(wmi + 0x5cu, 0u); /* rxmic_len */
 
     wrLe32(wmi + 0x68u, wmiTlvHdr(0x0011u, static_cast<uint16_t>(keyPad)));
-    if (key_len > 0u) p7Copy(wmi + 0x6cu, key_data, key_len);
+    if (key_len > 0u) wcnCopy(wmi + 0x6cu, key_data, key_len);
     return total;
 }
 
@@ -375,7 +375,7 @@ extern "C" size_t tb376fc_wcn_wmi_mgmt_tx_send(
 
     /* 2) TAG 0x0011 inline prefix */
     wrLe32(wmi + 0x2cu, wmiTlvHdr(0x0011u, static_cast<uint16_t>(bufPad)));
-    p7Copy(wmi + 0x30u, frame, bufLen);
+    wcnCopy(wmi + 0x30u, frame, bufLen);
 
     /* 3) Mandatory trailing TAG 0x0284 pay 0x08 */
     wrLe32(wmi + 0x30u + bufPad, wmiTlvHdr(0x0284u, 0x08u));
@@ -456,7 +456,7 @@ extern "C" bool tb376fc_wcn_parse_vdev_start_resp(
     const uint16_t tag = static_cast<uint16_t>((hdr >> 16) & 0xffffu);
     const uint16_t len = static_cast<uint16_t>(hdr & 0xffffu);
     if (tag != 0x0028u || len < 0x10u || 4u + static_cast<size_t>(len) > tlvLen) return false;
-    p7Zero(out_resp, sizeof(*out_resp));
+    wcnZero(out_resp, sizeof(*out_resp));
     out_resp->vdev_id = rdLe32(tlvs + 0x04u);
     out_resp->req_id = rdLe32(tlvs + 0x08u);
     out_resp->resp_type = rdLe32(tlvs + 0x0cu);
@@ -491,7 +491,7 @@ extern "C" bool tb376fc_wcn_parse_install_key_comp(
     const uint16_t len = static_cast<uint16_t>(hdr & 0xffffu);
     if (len < 0x18u || 4u + static_cast<size_t>(len) > tlvLen) return false;
     /* Exact qca_cld3_wcn7750.ko extract_install_key_comp_event_tlv @ 0x14a19c */
-    p7Zero(out_comp, sizeof(*out_comp));
+    wcnZero(out_comp, sizeof(*out_comp));
     out_comp->vdev_id = rdLe32(tlvs + 0x04u);
     const uint32_t m0 = rdLe32(tlvs + 0x08u);
     const uint32_t m1 = rdLe32(tlvs + 0x0cu);
@@ -526,10 +526,10 @@ extern "C" bool tb376fc_wcn_parse_htt_peer_map(
      *   0x03 (PEER_MAP @ 0x61ac): [0..3]=hdr, [4..9]=mac, [10..11]=hw_peer_id
      *   0x1e (PEER_MAP_V2 @ 0x6438): [0..3]=hdr, [4..9]=mac, [12..15]=hw_peer_id|(ast_hash<<16) */
     if (msgType != 0x03u && msgType != 0x1eu) return false;
-    p7Zero(out_map, sizeof(*out_map));
+    wcnZero(out_map, sizeof(*out_map));
     out_map->vdev_id = static_cast<uint8_t>((w0 >> 8) & 0xffu);
     out_map->peer_id = static_cast<uint16_t>((w0 >> 16) & 0xffffu);
-    p7Copy(out_map->mac, p + 4u, 6u);
+    wcnCopy(out_map->mac, p + 4u, 6u);
     if (msgType == 0x03u) {
         out_map->hw_peer_id = rdLe16(p + 10u);
         out_map->ast_hash = 0u;
@@ -611,7 +611,7 @@ extern "C" bool tb376fc_wcn_parse_mgmt_rx(
     if (!out_frame || !stripHtcWmiEvt(htc_pkt, htc_len, &evtId, &tlvs, &tlvLen)) return false;
     if (evtId != TB376FC_WCN_WMI_MGMT_RX_EVENTID) return false;
 
-    p7Zero(out_frame, sizeof(*out_frame));
+    wcnZero(out_frame, sizeof(*out_frame));
     bool gotHdr = false;
     uint32_t bufLen = 0u;
     out_frame->rssi_dbm = -95;
@@ -685,7 +685,7 @@ extern "C" void tb376fc_wcn_pack_tcl_data_cmd_ex(
     uint8_t vdev_id, uint8_t tid, uint8_t bank_id, uint32_t hlm_meta,
     uint8_t out_desc32[32]) {
     if (!out_desc32) return;
-    p7Zero(out_desc32, 32u);
+    wcnZero(out_desc32, 32u);
     wrLe32(out_desc32 + 0x00u, static_cast<uint32_t>(pkt_iova & 0xffffffffu));
     wrLe32(out_desc32 + 0x04u,
              static_cast<uint32_t>((pkt_iova >> 32) & 0xffu) |
@@ -712,7 +712,7 @@ extern "C" void tb376fc_wcn_pack_tcl_data_cmd(
 extern "C" bool tb376fc_wcn_unpack_wbm_tx_comp(
     const uint8_t desc32[32], Tb376fcWcnWbmTxComp *out_comp) {
     if (!desc32 || !out_comp) return false;
-    p7Zero(out_comp, sizeof(*out_comp));
+    wcnZero(out_comp, sizeof(*out_comp));
     const uint32_t w1 = rdLe32(desc32 + 0x04u);
     const uint32_t w2 = rdLe32(desc32 + 0x08u);
     const uint32_t w3 = rdLe32(desc32 + 0x0cu);
@@ -731,7 +731,7 @@ extern "C" bool tb376fc_wcn_unpack_wbm_tx_comp(
 extern "C" bool tb376fc_wcn_unpack_reo_rx_desc(
     const uint8_t desc32[32], Tb376fcWcnRxRingDesc *out_desc) {
     if (!desc32 || !out_desc) return false;
-    p7Zero(out_desc, sizeof(*out_desc));
+    wcnZero(out_desc, sizeof(*out_desc));
     const uint32_t w0 = rdLe32(desc32 + 0x00u);
     const uint32_t w1 = rdLe32(desc32 + 0x04u);
     const uint32_t w7 = rdLe32(desc32 + 0x1cu);
@@ -748,7 +748,7 @@ extern "C" bool tb376fc_wcn_unpack_reo_rx_desc(
 extern "C" bool tb376fc_wcn_unpack_wbm_rx_err_desc(
     const uint8_t desc32[32], Tb376fcWcnRxRingDesc *out_desc) {
     if (!desc32 || !out_desc) return false;
-    p7Zero(out_desc, sizeof(*out_desc));
+    wcnZero(out_desc, sizeof(*out_desc));
     const uint32_t w0 = rdLe32(desc32 + 0x00u);
     const uint32_t w1 = rdLe32(desc32 + 0x04u);
     const uint32_t w2 = rdLe32(desc32 + 0x08u);
@@ -770,7 +770,7 @@ extern "C" bool tb376fc_wcn_unpack_wbm_rx_err_desc(
 extern "C" bool tb376fc_wcn_parse_hal_rx_desc(
     const uint8_t *rx_buf, size_t rx_buf_cap, Tb376fcWcnHalRxMeta *out_meta) {
     if (!rx_buf || !out_meta || rx_buf_cap < TB376FC_WCN_HAL_RX_DESC_BYTES) return false;
-    p7Zero(out_meta, sizeof(*out_meta));
+    wcnZero(out_meta, sizeof(*out_meta));
     const uint32_t w4  = rdLe32(rx_buf + 0x10u);
     const uint32_t w10 = rdLe32(rx_buf + 0x28u);
     const uint32_t w11 = rdLe32(rx_buf + 0x2cu);
@@ -853,7 +853,7 @@ extern "C" size_t tb376fc_wcn_normalize_rx_to_eth2(
     if (!raw_payload || !out_eth || raw_len < 14u) return 0u;
     if (decap_format == TB376FC_WCN_PKT_TYPE_ETHERNET) {
         if (raw_len > out_cap) return 0u;
-        p7Copy(out_eth, raw_payload, raw_len);
+        wcnCopy(out_eth, raw_payload, raw_len);
         return raw_len;
     }
     if (decap_format == TB376FC_WCN_PKT_TYPE_802_3) {
@@ -863,12 +863,12 @@ extern "C" size_t tb376fc_wcn_normalize_rx_to_eth2(
             raw_payload[17] == 0x00u && raw_payload[18] == 0x00u && raw_payload[19] == 0x00u) {
             const size_t ethLen = raw_len - 8u;
             if (ethLen > out_cap) return 0u;
-            p7Copy(out_eth, raw_payload, 12u);
-            p7Copy(out_eth + 12u, raw_payload + 20u, raw_len - 20u);
+            wcnCopy(out_eth, raw_payload, 12u);
+            wcnCopy(out_eth + 12u, raw_payload + 20u, raw_len - 20u);
             return ethLen;
         }
         if (raw_len > out_cap) return 0u;
-        p7Copy(out_eth, raw_payload, raw_len);
+        wcnCopy(out_eth, raw_payload, raw_len);
         return raw_len;
     }
     if (decap_format == TB376FC_WCN_PKT_TYPE_NATIVE_WIFI) {
@@ -906,9 +906,9 @@ extern "C" size_t tb376fc_wcn_normalize_rx_to_eth2(
         const size_t bodyLen = raw_len - (llcOff + 6u); /* EtherType[2] + payload */
         const size_t ethLen = 12u + bodyLen;
         if (ethLen > out_cap) return 0u;
-        p7Copy(out_eth + 0u, da, 6u);
-        p7Copy(out_eth + 6u, sa, 6u);
-        p7Copy(out_eth + 12u, llc + 6u, bodyLen);
+        wcnCopy(out_eth + 0u, da, 6u);
+        wcnCopy(out_eth + 6u, sa, 6u);
+        wcnCopy(out_eth + 12u, llc + 6u, bodyLen);
         return ethLen;
     }
     return 0u;
@@ -918,7 +918,7 @@ extern "C" void tb376fc_wcn_init_reo_qdesc(
     uint8_t *qdesc_buf, size_t qdesc_cap, bool is_qos, uint16_t ba_win_size) {
     const size_t need = is_qos ? 512u : 128u;
     if (!qdesc_buf || qdesc_cap < need) return;
-    p7Zero(qdesc_buf, need);
+    wcnZero(qdesc_buf, need);
     const uint32_t win = (ba_win_size >= 1u && ba_win_size <= 256u) ? ba_win_size : 1u;
     /* Exact hal_reo_qdesc_setup_be */
     wrLe32(qdesc_buf + 0x00u, 0xddbeef84u);

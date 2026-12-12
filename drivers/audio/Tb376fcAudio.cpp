@@ -1048,7 +1048,7 @@ static Tb376fcIpc2MmioOps wrapSafeIpcMmio(const Tb376fcIpc2MmioOps *rawIpc) {
 static void clearWarmBootSlaveSmp2p(void *smemVirt, size_t smemBytes) {
     Tb376fcIpc2SmemSlice inSlice{};
     if (!smemVirt || smemBytes < 16384u) return;
-    if (p7SmemGetPrivateItem(
+    if (audioSmemGetPrivateItem(
             smemVirt, smemBytes, TB376FC_IPC2_SMEM_HOST_ADSP,
             TB376FC_AUDIO_SMP2P_IN_SMEM_ID, &inSlice) != TB376FC_IPC2_OK ||
         inSlice.size < 40u) {
@@ -1207,9 +1207,9 @@ static int runStageA1AndA2Bringup(AudioRuntime *rt) {
 
             Tb376fcIpc2SmemSlice s478{}, s479{}, s480{};
             const bool glinkExisted =
-                (p7SmemGetPrivateItem(smemVirt, smemBytes, TB376FC_IPC2_SMEM_HOST_ADSP,
+                (audioSmemGetPrivateItem(smemVirt, smemBytes, TB376FC_IPC2_SMEM_HOST_ADSP,
                                       TB376FC_IPC2_SMEM_ITEM_GLINK_DESC, &s478) == TB376FC_IPC2_OK) &&
-                (p7SmemGetPrivateItem(smemVirt, smemBytes, TB376FC_IPC2_SMEM_HOST_ADSP,
+                (audioSmemGetPrivateItem(smemVirt, smemBytes, TB376FC_IPC2_SMEM_HOST_ADSP,
                                       TB376FC_IPC2_SMEM_ITEM_GLINK_FIFO_0, &s479) == TB376FC_IPC2_OK);
             if (!hasAdspPart) {
                 /* SMEM safety rule: NEVER fall back to XBL/TZ XPU-locked HOST_GLOBAL SMEM heap! */
@@ -1227,7 +1227,7 @@ static int runStageA1AndA2Bringup(AudioRuntime *rt) {
                     TB376FC_IPC2_IPCC_SIG_GLINK, TB376FC_IPC2_GLINK_DEFAULT_FIFO_SIZE, true));
                 rt->glink.ipcc_ops = ipcMmio;
                 /* Unbind rx_fifo if private item 480 does not exist yet! */
-                if (p7SmemGetPrivateItem(smemVirt, smemBytes, TB376FC_IPC2_SMEM_HOST_ADSP,
+                if (audioSmemGetPrivateItem(smemVirt, smemBytes, TB376FC_IPC2_SMEM_HOST_ADSP,
                                          TB376FC_IPC2_SMEM_ITEM_GLINK_FIFO_1, &s480) != TB376FC_IPC2_OK) {
                     zeroMem(&rt->glink.rx_fifo, sizeof(rt->glink.rx_fifo));
                 }
@@ -1371,7 +1371,7 @@ static int runStageA1AndA2Bringup(AudioRuntime *rt) {
         IOSleep(80u);
     }
 
-    /* Stage A2.3: Mux LPI_TLMM ONLY if ADSP SPF PRM is running or apss-direct=1! */
+    /* LPI_TLMM mux: enable ONLY if ADSP SPF PRM is running or apss-direct=1! */
     __atomic_store_n(&rt->allowWrites, true, __ATOMIC_RELEASE);
     rt->hwOps.ctx = rt;
     rt->hwOps.read32 = xnuAudioRead32;
@@ -1441,7 +1441,7 @@ static int runStageA1AndA2Bringup(AudioRuntime *rt) {
         rt->noPasFallback ? TB376FC_AUDIO_STAGE_A2_NOPAS_OK : TB376FC_AUDIO_STAGE_A2_AW_INIT);
     rt->stageA2Done = true;
 
-    /* Stage A2.4: Register & publish 24A446 Tb376fcAudio2Device for coreaudiod BEFORE first DMA prime */
+    /* IOAudio2 publish: register 24A446 Tb376fcAudio2Device for coreaudiod BEFORE first DMA prime */
     if (!rtStepLog(rt, 18u, "ioaudio2_register_attach", 0u, 0u)) {
         rt->a1Res.stopped_by_max_step = true;
         return TB376FC_AUDIO_OK;

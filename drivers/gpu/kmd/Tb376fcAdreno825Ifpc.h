@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Lenovo Xiaoxin Pad Pro 13 (Lenovo TB376FC, Qualcomm SM8735P / Adreno 825 Gen8.6.0)
-// Track A1 Tier-2C: Adreno 825 GMU GX IFPC + Guarded OOB_GPU Release + HFI opp=0/bw=0 Slumber
+// Standby Tier-2C: Adreno 825 GMU GX IFPC + Guarded OOB_GPU Release + HFI opp=0/bw=0 Slumber
 //
 // Strictly freestanding C++17 dual-mode (XNU arm64e kernel + Host ASan+UBSan):
 //   - 0 floating-point / SIMD instructions

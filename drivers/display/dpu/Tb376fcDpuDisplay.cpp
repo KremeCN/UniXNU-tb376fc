@@ -1020,7 +1020,7 @@ extern "C" int tb376fcDisplayRelocateScanout(
     const uint64_t ttbr64 = cfg->ptBuf.phys & UINT64_C(0x0000ffffffffffff);
 
     if (probe->smmu.stage1Enabled) {
-        // P9 UEFI Stage6 Live Stage-1 Handoff:
+        // UEFI Stage6 Live Stage-1 Handoff:
         // APPS_SMMU CB2 is ALREADY translating active 60/120 Hz video-mode DPU DMA!
         // 1. Skip writing already-matching CB config regs (avoids CONSTRAINED UNPREDICTABLE).
         // 2. Wait briefly for vertical blanking on INTF1 (if live counter is advancing) so

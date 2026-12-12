@@ -1389,7 +1389,7 @@ static inline void tb376fc_wifi_ps_init(
                    : mode;
     st->fsm_state = (uint32_t)TB376FC_WIFI_PS_STATE_ACTIVE;
     st->smp2p_seq = (initial_smp2p_seq == 0u) ? UINT16_C(1) : initial_smp2p_seq;
-    st->soc_awake = 1u; /* Stage W2 starts after assertWcnSocWake() */
+    st->soc_awake = 1u; /* Datapath starts after assertWcnSocWake() */
 }
 
 /*

@@ -293,7 +293,7 @@ void tb376fcA825EvalGovernor(A825GovState *st, const A825GovInput *in, A825GovOu
     st->lastTickNs = in->nowNs;
 
     // decoupled SM8735P 3nm on-die TSENS junction thermal protection
-    // (calibrated from Boots 157-160: eliminates 93-97 C boot junction spike & t3<->t1 bang-bang):
+    // (calibrated on SM8735P silicon: eliminates 93-97 C boot junction spike & t3<->t1 bang-bang):
     //   - Proactive turbo yield: engage >= 68.0 C (680), clear <= 60.0 C (600) -> t3 steps cleanly to t2 (N3E knee)
     //   - CPU soft cap (backup): engage >= 78.0 C (780), clear <= 70.0 C (700) -> CPU <= ThermalCap (t1)
     //   - GPU soft cap (backup): engage >= 78.0 C (780), clear <= 70.0 C (700) -> GPU <= OPP 5 (688 MHz, BW 7)
@@ -446,7 +446,7 @@ uint32_t tb376fcA825CalcImportAttrIdx(
     if (writeback != 0u) return 0u;
     // 3. GPU-pool / pageable-wc / KMD BOs: attrIdx=2 (MAIR 0xF4, LLCC SCID=9 Outer-WBWA) when active.
     if (!isImport) return mairLlccPool ? 2u : 1u;
-    // 4. P9: ALL non-scanout imports (BOTH hc=0 WC and hc=1 cacheable DRAM, BOTH ro=1 and ro=0!)
+    // 4. ALL non-scanout imports (BOTH hc=0 WC and hc=1 cacheable DRAM, BOTH ro=1 and ro=0!)
     //    use attrIdx=2 (LLCC Outer-WBWA) when LLCC imports are enabled — NEVER false CPU-DSU attrIdx=0!
     return (llccImports && mairLlccPool) ? 2u : 1u;
 }
@@ -798,7 +798,7 @@ static void smmuQuiesceBank(uint64_t cbOff, uint32_t smrSlot) {
 
 // (Dynamic CPU EPSS + RO TSENS v2.8.0 implemented below with external linkage)
 
-// P3 Stage 3b (Boot 70): SM8735 (tuna) 4-bank LLCC v6 slice configuration + activation
+// LLCC v6 Slice Configuration: SM8735 (tuna) 4-bank LLCC v6 slice configuration + activation
 // Verified directly from stock vendor_boot_b llcc-qcom.ko (tuna_data + llcc_v6_reg_offset +
 // qcom_llcc_cfg_program + llcc_update_act_ctrl) and msm_kgsl.ko gen8_start (0x52250..0x522c0).
 //   LLCC_GPU    (usecase 12) -> SCID  9: max_cap=4736 KiB (0x1280), prio=1, fixed=0, bonus=0x00ffffff, wrsc=1, wrsc_cache=1

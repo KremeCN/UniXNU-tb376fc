@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /*
- * Internal pure-integer general-regs-only helpers shared across Track P1-WiFi units.
+ * Internal pure-integer general-regs-only helpers shared across WCN7750 Wi-Fi units.
  * Zero FP/SIMD, zero _bzero/_memcpy/dc zva on Normal-NC SMEM/WC, zero __mod_init_func.
  */
 #ifndef TB376FC_WCN7750_INTERNAL_H
@@ -10,14 +10,14 @@
 
 namespace tb376fc_wifi_priv {
 
-static inline void p7Zero(volatile void *dst, size_t n) {
+static inline void wcnZero(volatile void *dst, size_t n) {
     volatile uint8_t *p = static_cast<volatile uint8_t *>(dst);
     for (size_t i = 0u; i < n; ++i) {
         p[i] = 0u;
     }
 }
 
-static inline void p7Copy(volatile void *dst, const volatile void *src, size_t n) {
+static inline void wcnCopy(volatile void *dst, const volatile void *src, size_t n) {
     volatile uint8_t *d = static_cast<volatile uint8_t *>(dst);
     const volatile uint8_t *s = static_cast<const volatile uint8_t *>(src);
     for (size_t i = 0u; i < n; ++i) {
@@ -25,7 +25,7 @@ static inline void p7Copy(volatile void *dst, const volatile void *src, size_t n
     }
 }
 
-static inline int p7Cmp(const volatile void *a, const volatile void *b, size_t n) {
+static inline int wcnCmp(const volatile void *a, const volatile void *b, size_t n) {
     const volatile uint8_t *pa = static_cast<const volatile uint8_t *>(a);
     const volatile uint8_t *pb = static_cast<const volatile uint8_t *>(b);
     for (size_t i = 0u; i < n; ++i) {
@@ -38,7 +38,7 @@ static inline int p7Cmp(const volatile void *a, const volatile void *b, size_t n
     return 0;
 }
 
-static inline size_t p7StrLen(const char *s) {
+static inline size_t wcnStrLen(const char *s) {
     if (!s) {
         return 0u;
     }

@@ -3157,7 +3157,7 @@ extern "C" int tb376fc_orne_bt_start(void) {
             __atomic_store_n(&gBatch3BtThreadRunning, 1u, __ATOMIC_RELEASE);
             if (kernel_thread_start(batch3BtPumpThreadEntry, &gXnuCtrl, &bth) == KERN_SUCCESS) {
                 thread_deallocate(bth);
-                IOLog("[tb376fc-bt][batch3] spawned persistent 3.2Mbps + RX pump thread\n");
+                IOLog("[tb376fc-bt][fw] spawned persistent 3.2Mbps + RX pump thread\n");
             } else {
                 __atomic_store_n(&gBatch3BtThreadRunning, 0u, __ATOMIC_RELEASE);
                 __atomic_store_n(&gBatch3BtThreadStarted, 0u, __ATOMIC_RELEASE);

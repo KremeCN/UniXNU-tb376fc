@@ -95,7 +95,7 @@ int main() {
     stepEx(8, true, true, 4800, false, true, 730, 730, 660);
     assert(out.tgtOpp == 11u && out.tgtBw == 11u);
 
-    // Avoid Camping at OPP 11 on Light 3.77 ms Frames (Boot 158 #15):
+    // Avoid Camping at OPP 11 on Light 3.77 ms Frames (light-frame boost floor):
     // After 1.2s of 3800 us (<= 4500 us) frames, steps smoothly OPP 11 -> OPP 8 (0x180) and holds OPP 8 on 4600 us!
     for (int i = 0; i < 61; ++i) stepEx(20, true, true, 3800, false, true, 700, 700, 660); // 1220 ms
     assert(out.tgtOpp == 8u && out.tgtBw == 9u);
@@ -159,6 +159,6 @@ int main() {
     for (int i = 0; i < 31; ++i) step(20, false, false, 0, false, true, 500); // 1240 ms idle
     assert(out.tgtOpp == 1u && out.tgtBw == 3u && out.cpuTier == kA825CpuTierIdle);
 
-    std::printf("PASS: Governor W4 + EPSS LUT + TSENS v2.8.0 ASan+UBSan (68C t3->t2 yield, opp11->8 4.5ms, 1200ms hold, 500ms gap, 78C/86C rails, idle=opp1/t0)\n");
+    std::printf("PASS: EPSS Thermal Governor + EPSS LUT + TSENS v2.8.0 ASan+UBSan (68C t3->t2 yield, opp11->8 4.5ms, 1200ms hold, 500ms gap, 78C/86C rails, idle=opp1/t0)\n");
     return 0;
 }

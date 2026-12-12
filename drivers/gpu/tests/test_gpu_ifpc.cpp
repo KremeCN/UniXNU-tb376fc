@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Slice W2A-GPU (Track A1 Tier-2C): Host ASan+UBSan Unit Test Suite
+// Adreno 825 GMU IFPC & Standby Tier-2C: Host ASan+UBSan Unit Test Suite
 // Tests:
 //   1. Boot-arg resolver (tb376fc-gpu-ifpc=0/1/2 + tb376fc-a1-tier=0..4/31/32 + kill-switch override)
 //   2. HFI_H2F_MSG_FEATURE_CTRL (msg 11, feature 9 IFPC) encoding
@@ -1368,7 +1368,7 @@ void testDispPacing01SmoothGovP14() {
         Tb376fcA825SmoothGovState st{};
         Tb376fcA825SmoothGovOutput out{};
 
-        // 7a. Boot active (bootTurboActive=1, launchTurboActive=1), cpu=67C, gpu=76C, pkg=76C (R5-C scenario):
+        // 7a. Boot active (bootTurboActive=1, launchTurboActive=1), cpu=67C, gpu=76C, pkg=76C (hot boot-turbo scenario):
         //     MUST stay on t3 (turboThermalBlocked == false) instead of prematurely dropping to t2!
         auto inBoot76 = mkIn(45000u, false, true, 4000u, true, 670, 760, 760);
         inBoot76.bootTurboActive = true;
@@ -2948,7 +2948,7 @@ void testF202ColdBootEpssLift() {
     sim.apply(kA825CpuTierLaunchTurbo, true, true, 680);
     assert(sim.bootLiftActive == 0u && sim.curRow[0] == 4u && sim.curRow[1] == 4u &&
            sim.curRow[2] == 4u && sim.curRow[3] == 4u && sim.switches == 2u);
-    // Step D: Fluctuate across 65..67.9 C (R5-A/B/C thrash band!) -> MUST NOT ping-pong! (0 extra switches!)
+    // Step D: Fluctuate across 65..67.9 C (thermal hysteresis band!) -> MUST NOT ping-pong! (0 extra switches!)
     const int32_t deadbandTemps[] = { 679, 670, 660, 650, 641, 665, 675, 655, 645, 670 };
     for (int32_t t : deadbandTemps) {
         sim.apply(kA825CpuTierLaunchTurbo, true, true, t);

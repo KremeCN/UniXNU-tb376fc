@@ -295,7 +295,7 @@ bool a825RunGmuHfiBringup(A825GmuHfiDiag *d) {
         }
     }
 
-    // Track A1 Tier-2C:
+    // Standby Tier-2C (GMU IFPC):
     //   - Mode 1 & Mode 2A: keep 100% byte-identical to live-proven (send HFI_FEATURE_IFPC data=0).
     //   - Mode 2B (tb376fc-gpu-ifpc=3): exact stock msm_kgsl.ko Non-IFPC CX Slumber (idle_level=0)!
     //     gen8_hfi_send_ifpc_feature_ctrl (0x5d0a8..0x5d0b0) skips HFI_FEATURE_IFPC when idle_level!=3,
@@ -324,7 +324,7 @@ bool a825RunGmuHfiBringup(A825GmuHfiDiag *d) {
     uint32_t fwStart[2] = { 0u, 0u };
     if (d->rcPerf == 0 && d->rcBw == 0) d->rcFw = hfiSendWait(14u, fwStart, 2u, &d->fwErr);
 
-    // P2-Stage2 CRITICAL FIX: struct a6xx_hfi_gx_bw_perf_vote_cmd = {hdr, ack_type=1, freq, bw}!
+    // GMU HFI CRITICAL FIX: struct a6xx_hfi_gx_bw_perf_vote_cmd = {hdr, ack_type=1, freq, bw}!
     // On cold boot: OPP 9 (1050 MHz) + DDR BW 11 (18.6 GB/s). On Mode 2B warm reboot: restore active OPP/BW!
     uint32_t initOpp = 9u;
     uint32_t initBw  = 11u;
@@ -379,7 +379,7 @@ bool a825RunGmuHfiBringup(A825GmuHfiDiag *d) {
 
 
 // ============================================================================
-// P2 Stage 2 (Boot 64) + Tier-2C Runtime GMU HFI msg_id=30 (GX_BW_PERF_VOTE)
+// Runtime GMU HFI msg_id=30 (GX_BW_PERF_VOTE) + Standby Tier-2C
 // Exact struct a6xx_hfi_gx_bw_perf_vote_cmd layout: {hdr, ack_type=1, freq, bw}
 // NEVER sends oppIdx=0 on msg_id=30 (clamped >=1); Mode >= 2 allows bwIdx=0 DDR drop!
 // ============================================================================

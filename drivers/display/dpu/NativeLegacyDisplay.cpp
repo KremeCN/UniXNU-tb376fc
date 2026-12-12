@@ -108,7 +108,7 @@ static uint32_t gFbCapArmFlip2 = 0u;
 static volatile uint32_t gFbCapInitBusy = 0u;
 static uint32_t gDirectPendingStride = 0u;
 static bool gDirectDeferredBootFlip = false;
-// P9 respring / sleep-wake reconciliation state (file-scope: 0 impact on NativeLegacyDisplay C2 size!)
+// Respring / sleep-wake reconciliation state (file-scope: 0 impact on NativeLegacyDisplay C2 size!)
 static uint64_t gTb376fcLastPowerOffNs = 0ull;
 static uint32_t gTb376fcClientOpenedSinceSleep = 0u;
 static uint32_t gTb376fcBootLogoFixMode = 1u;
@@ -516,7 +516,7 @@ extern "C" uint32_t native_ufs_dpu_map(unsigned slot,const uint64_t *pages,unsig
 extern "C" volatile uint32_t native_ufs_dpu_state __attribute__((weak_import));
 
 // ============================================================================
-// P1 Stage 2 (Boot 61): TB376FC APPS_SMMU Bank-2 4x32 MiB Direct Scanout Mapper
+// TB376FC APPS_SMMU Bank-2 4x32 MiB Direct Scanout Mapper
 // Uses silicon-verified CB2 (0x15082000), existing L1[2] L2 table,
 // and 64 contiguous 4 KiB L3 pages for slots 0..3 @ [0x82000000..0x89ffffff].
 // Strictly preserves L2[0..15] (boot scanout 0x80000000) & L1[3] (splash).
@@ -920,7 +920,7 @@ extern "C" int tb376fc_dpu_cb2_map_ext(uint32_t slot, const uint64_t *pages, uin
 
 
 // ============================================================================
-// P8 Display Pillar 1: TB376FC SM8735 Physical 120 Hz Zero-Underrun Parity
+// Display 120 Hz Engine: TB376FC SM8735 Physical 120 Hz Zero-Underrun Parity
 // Ground-truth verified on live Stock Android 16 (hw-facts/android16-120hz-dpu.json,
 // clk-qcom.ko, dispcc-tuna.ko, msm_drm.ko, cmd-db.txt):
 //   1. Active-Only RPMh display floor on apps_rsc-drv-2 (0x17a20000, independent of GPU GMU):
@@ -2694,7 +2694,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         }
     }
     void addValidated(const OriginalLegacySwapRequest *request) {
-        // P8 Pillar 2: record validate-time fence ONLY as a monotonic minimum floor (never a target ceiling).
+        // Fence monotonicity: record validate-time fence ONLY as a monotonic minimum floor (never a target ceiling).
         if(isValidated(request))return;
         for(unsigned i=0;i<8;++i)if(!validated[i]){validated[i]=request;validatedAt[i]=nowUs();captureSlotFence(i);return;}
         validated[0]=request;validatedAt[0]=nowUs();captureSlotFence(0);
@@ -2740,7 +2740,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     bool fenceCaptured=false,fenceSlow=false;
     IOTimerEventSource *fenceTimer=nullptr;
     bool directOn=false,directBoot=true;
-    // P6 Track A state (zero-initialized by IOKit IOMallocZero; no in-class initializers to keep C2 binding window intact)
+    // Scanout & pacing state (zero-initialized by IOKit IOMallocZero; no in-class initializers to keep C2 binding window intact)
     IOInterruptEventSource *fenceWakeSource;
     uint64_t vsyncTicksPerSec,hwPeriodTicks,hwLastSampleTime;
     uint32_t hwVtotal,hwLatchLine,hwLastFrame,hwLastLine;
@@ -3098,7 +3098,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(phaseArg<-4000)phaseArg=-4000;
         if(phaseArg>4000)phaseArg=4000;
         vsyncPhaseUs=phaseArg;
-        // P7 default: Mode 1 (strictly post-GPU-fence 3-buffer early-retire; Mode 2 pre-fence retire disabled unless explicitly requested).
+        // Default: Mode 1 (strictly post-GPU-fence 3-buffer early-retire; Mode 2 pre-fence retire disabled unless explicitly requested).
         unsigned earlyArg=1u;PE_parse_boot_argn("tb376fc-dpu-early",&earlyArg,sizeof(earlyArg));
         dpuEarlyMode=(earlyArg<=3u)?earlyArg:1u;
         tb376fc_disp_dpu_early_mode=dpuEarlyMode;
@@ -3113,7 +3113,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         }
         tb376fc_vsync_pll_active=(vsyncLockOn && hwVtotal)?1u:0u;
         directOn=true;gDirectDisplay=this;
-        IOLog("[tb376fc-disp-p6a] INIT direct=1 vtotal=%u vsync_lock=%u phase_us=%d dpu_early=%u fence_wake=%u\n",
+        IOLog("[tb376fc-disp-direct] INIT direct=1 vtotal=%u vsync_lock=%u phase_us=%d dpu_early=%u fence_wake=%u\n",
               hwVtotal,tb376fc_vsync_pll_active,vsyncPhaseUs,dpuEarlyMode,fenceWakeSource?1u:0u);
     }
     // The diagnostic screenshot reads the boot memory, which the display no longer scans: draw the surface on screen into it (rows of the
@@ -3185,7 +3185,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         for(uint32_t y=0;y<height && uint64_t(y+1)*video.v_rowBytes<=bootMapping->getLength();++y)
             if(source->readBytes(uint64_t(y)*shownStride,out+uint64_t(y)*video.v_rowBytes,uint64_t(width)*4)!=uint64_t(width)*4)return;
     }
-    // P8 Pillar 2 + DISP-PACING-03: VBlank danger-window guard (curLine >= hwVtotal - 24 = 82 us,
+    // VBlank pacing guard (curLine >= hwVtotal - 24 = 82 us,
     // strictly inside <= 100 us spin cap with IRQs enabled) + IRQ-masked atomic VIG0/VIG1/CTL_FLUSH.
     static bool flipReadCounters(void *ctx,uint32_t *outFrame,uint32_t *outLine) {
         return static_cast<NativeLegacyDisplay *>(ctx)->readHwDpuCounters(outFrame,outLine);
@@ -3290,7 +3290,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         }
         const bool known=queryGpuFences(&submitted,&retired,detail);
         if(known && !fenceCaptured) {
-            // P8 Pillar 2: NEVER lock fenceTarget to an older validateSwap snapshot!
+            // Fence monotonicity: NEVER lock fenceTarget to an older validateSwap snapshot!
             // RenderServer may submit final CABackdropLayer Dock / Control Center blur CBs
             // AFTER validateSwap and BEFORE kickOnce evaluates this swap. Capture latest
             // compositor `submitted` fence monotonically >= any validate-time floor.
@@ -4707,7 +4707,7 @@ public:
         unsigned enabled=0;
         PE_parse_boot_argn("offline-legacy-gop",&enabled,sizeof(enabled));
         if(enabled!=1)return false;
-        // P8 Pillar 3: ensure early DPU scanout relocation (0x9e0000000, 3504x2190) has already
+        // Early boot handoff: ensure early DPU scanout relocation (0x9e0000000, 3504x2190) has already
         // run before mapping bootMapping when tb376fc-dpu-relocate=1 is set.
         unsigned doReloc=0u;
         if(PE_parse_boot_argn("tb376fc-dpu-relocate",&doReloc,sizeof(doReloc)) && doReloc==1u &&
@@ -4735,7 +4735,7 @@ public:
                 PE_parse_boot_argn("offline-legacy-force-primary",&forcePrimary,sizeof(forcePrimary));
                 OSSafeReleaseNULL(bootMapping);bootMapping=mapping;mapping=nullptr;primary=(video.v_display==1) || (forcePrimary==1);
                 if(primary) {
-                    // P8 Pillar 3: immediately silence XNU framebuffer text console (preserving
+                    // Early boot handoff: immediately silence XNU framebuffer text console (preserving
                     // 100% of USB debuglog in tb376fc_usb_dbg_write) and zero relocated 0x9e0000000
                     // (3504x2190) to opaque black 0xff000000 before ProgressUI renders Apple Logo.
                     initialize_screen(nullptr,kPEDisableScreen);

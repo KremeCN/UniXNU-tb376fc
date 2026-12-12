@@ -34,7 +34,7 @@ static void fillCapsLocked(Tb376fcIoGpuKmdCaps *out) {
 
 static int findBoIdxLocked(uint64_t handle) {
     if (handle == 0ull) return -1;
-    const uint32_t rawSlot = static_cast<uint32_t>(handle & 0x3fffull);  // Track C: compact low-32 slotIdx+1 (1..kV8MaxBos)
+    const uint32_t rawSlot = static_cast<uint32_t>(handle & 0x3fffull);  // Compact low-32 slotIdx+1 (1..kV8MaxBos)
     if (rawSlot == 0u || rawSlot > kV8MaxBos) return -1;
     const uint32_t i = rawSlot - 1u;
     if (!gA825.bos[i].inUse || gA825.bos[i].handle != handle) return -1;
@@ -100,7 +100,7 @@ static bool validateDescPhys36(IOMemoryDescriptor *desc, uint64_t bytes, uint32_
     return spans > 0u;
 }
 
-// P9: Range cache maintenance on physical DRAM pages through the kernel direct map (phystokv).
+// Range cache maintenance on physical DRAM pages through the kernel direct map (phystokv).
 // - invalidate=false: clean-only `dc cvac` to PoC (pushes Cortex-X4/A720 L1/L2/L3 dirty lines
 //   to PoC/LLCC so Adreno 825 TPL1/UCHE sees 100% of CPU writes WITHOUT evicting read-hot lines).
 // - invalidate=true:  clean+invalidate `dc civac` (for pageable-wc zero-fill purge, RW BoImport,
@@ -533,7 +533,7 @@ uint32_t a825RefreshObservedFence(void) {
 }
 
 // ============================================================================
-// P2 Stage 1 (Boot 62): NativeAdrenoPool kernel hooks (0 FP/SIMD, bounded KVA)
+// NativeAdrenoPool kernel hooks (0 FP/SIMD, bounded KVA)
 // ============================================================================
 extern "C" {
 volatile uint64_t native_adreno_pool_scrubbing[16][2];
@@ -681,7 +681,7 @@ int a825BoAllocForClient(uint64_t bytes, uint32_t alignLog2, uint32_t ownerClien
     const bool preferPool = poolEligible && tb376fc_a825_ovf_should_prefer_pool(poolFreeBytes, bytes);
     static uint32_t gPoolBoLogged = 0u;
 
-    // Track ZERO-GHOSTING: 6-slot same-PID pageable-wc overflow cache — prefers pre-zeroed `clean==1` slots,
+    // Zero-ghosting overflow cache: 6-slot same-PID pageable-wc overflow cache — prefers pre-zeroed `clean==1` slots,
     // and synchronously WC-zeroes any `!clean` slot before returning so 0 dirty pixels can ever leak!
     auto tryAllocOvf = [&]() {
         if (d || !ovfEligible) return;
@@ -925,7 +925,7 @@ int a825BoImportForClient(void *task, uint64_t address, uint64_t bytes, uint32_t
         if (NativeAdrenoPoolContains(static_cast<uint64_t>(pa), take)) { (void)d->complete(); d->release(); return -6; }
         off += take;
     }
-    // P2-Stage2: SM8735 bidirectional HW IO coherence (g2c=0x5a5a8251, c2g=0x5a5a8252) proven!
+    // HW IO coherence: SM8735 bidirectional HW IO coherence (g2c=0x5a5a8251, c2g=0x5a5a8252) proven!
     // Map ALL <= 4 MiB cacheable DRAM imports WB-ISH (attrIdx=0, SH=3) -> 0 cache maintenance!
     // Keep > 4 MiB display IOSurfaces NC (attrIdx=1) for DPU APPS_SMMU CB2 NC direct scanout!
     IOByteCount seg0Len = 0u;
@@ -936,7 +936,7 @@ int a825BoImportForClient(void *task, uint64_t address, uint64_t bytes, uint32_t
     IOLockUnlock(gA825.lock);
 
     const bool hasCacheable = a825DescHasCacheableDram(d, bytes);
-    // P9: SM8735P Adreno 825 TPL1/UCHE only snoops LLCC (SCID=9), NEVER Cortex-X4/A720 DSU L1/L2/L3!
+    // LLCC snoop rule: SM8735P Adreno 825 TPL1/UCHE only snoops LLCC (SCID=9), NEVER Cortex-X4/A720 DSU L1/L2/L3!
     // ALWAYS clean cacheable DRAM imports at BoImport (RO non-scanout: clean-only dc cvac;
     // RW or DPU scanout: clean+inv dc civac) and map via LLCC Outer-WBWA (attrIdx=2).
     const bool coherentImport = false;

@@ -55,7 +55,7 @@ int tb376fc_bt_skywalk_init(const uint8_t local_bd_addr_lsb[6], uint32_t vsc_mod
 /* Register immediate TX wakeup callback (invoked from bt_kpipe_sync_tx outside lock). */
 void tb376fc_bt_skywalk_set_tx_wake_cb(Tb376fcBtTxWakeCb cb, void *ctx);
 
-/* Configure (HFP SCO-over-HCI) & Track S1 (AP501U BLE HOGP snoop) kill-switches. */
+/* Configure HFP SCO-over-HCI & AP501U BLE HOGP snoop kill-switches. */
 void tb376fc_bt_skywalk_set_config(uint32_t sco_hci_enabled, uint32_t pen_snoop_enabled);
 
 /* Query active SCO handle count, pending UART TX bytes, and CTS-wedge SCO abort/recovery helpers. */

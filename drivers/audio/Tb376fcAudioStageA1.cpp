@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Audio Stage A1: Dual-PAS Boot (dtb_pas=36 -> adsp_pas=1) + SMP2P (in=443, out=429) + GLINK ("adsp_apps")
+// Audio ADSP Bringup: Dual-PAS Boot (dtb_pas=36 -> adsp_pas=1) + SMP2P (in=443, out=429) + GLINK ("adsp_apps")
 #include "Tb376fcAudioInternal.h"
 
 extern "C" {
@@ -647,9 +647,9 @@ extern "C" int tb376fc_audio_smp2p_init_out(
 
     Tb376fcIpc2SmemSlice outSlice{};
     /* SM8735P silicon safety rules:
-     * 1) Query ONLY private APPS<->ADSP $PRT via p7SmemGetPrivateItem (0 HOST_GLOBAL / <512 TOC!).
+     * 1) Query ONLY private APPS<->ADSP $PRT via audioSmemGetPrivateItem (0 HOST_GLOBAL / <512 TOC!).
      * 2) Pass nullptr for hwlock_ops (0x01f43000 TCSR_MUTEX traps at EL2 Stage-2). */
-    int rc = p7SmemGetPrivateItem(
+    int rc = audioSmemGetPrivateItem(
         smem_virt, smem_bytes, TB376FC_IPC2_SMEM_HOST_ADSP,
         TB376FC_AUDIO_SMP2P_OUT_SMEM_ID, &outSlice);
     if (rc == TB376FC_IPC2_ERR_NOT_FOUND) {
@@ -707,7 +707,7 @@ extern "C" int tb376fc_audio_smp2p_set_master_bits(
     if (ipc_mmio && !ipc_mmio->write32) return TB376FC_AUDIO_ERR_READONLY;
 
     Tb376fcIpc2SmemSlice outSlice{};
-    rc = mapIpc2Rc(p7SmemGetPrivateItem(
+    rc = mapIpc2Rc(audioSmemGetPrivateItem(
         smem_virt, smem_bytes, TB376FC_IPC2_SMEM_HOST_ADSP,
         TB376FC_AUDIO_SMP2P_OUT_SMEM_ID, &outSlice));
     if (rc != TB376FC_AUDIO_OK) return rc;
@@ -736,7 +736,7 @@ extern "C" int tb376fc_audio_smp2p_poll_slave(
     zeroMem(out_state, sizeof(*out_state));
 
     Tb376fcIpc2SmemSlice inSlice{};
-    const int rc = p7SmemGetPrivateItem(
+    const int rc = audioSmemGetPrivateItem(
         smem_virt, smem_bytes, TB376FC_IPC2_SMEM_HOST_ADSP,
         TB376FC_AUDIO_SMP2P_IN_SMEM_ID, &inSlice);
     if (rc != TB376FC_IPC2_OK) return mapIpc2Rc(rc);
@@ -765,7 +765,7 @@ extern "C" int tb376fc_audio_smp2p_poll_slave(
 
     if (out_state->fatal) {
         Tb376fcIpc2SmemSlice crashSlice{};
-        if (p7SmemGetPrivateItem(
+        if (audioSmemGetPrivateItem(
                 smem_virt, smem_bytes, TB376FC_IPC2_SMEM_HOST_ADSP,
                 TB376FC_AUDIO_SMEM_ADSP_CRASH, &crashSlice) == TB376FC_IPC2_OK &&
             crashSlice.size > 0u) {
@@ -777,7 +777,7 @@ extern "C" int tb376fc_audio_smp2p_poll_slave(
 
     if (ack_ssr_restart) {
         Tb376fcIpc2SmemSlice outSlice{};
-        if (p7SmemGetPrivateItem(
+        if (audioSmemGetPrivateItem(
                 smem_virt, smem_bytes, TB376FC_IPC2_SMEM_HOST_ADSP,
                 TB376FC_AUDIO_SMP2P_OUT_SMEM_ID, &outSlice) == TB376FC_IPC2_OK &&
             outSlice.size >= 20u) {
@@ -977,7 +977,7 @@ extern "C" int tb376fc_audio_stage_a1_bringup(
 
     // 5. Open GLINK "adsp_apps" (GPR) channel ONLY (rebind private item 480 + handle RX_INTENT_REQ!)
     if (params->glink) {
-        p7BindPrivateGlinkRxFifo(params->glink);
+        audioBindPrivateGlinkRxFifo(params->glink);
         if (!params->glink->version_sent) {
             rc = mapIpc2Rc(tb376fc_ipc2_glink_send_version(
                 params->glink, TB376FC_IPC2_GLINK_FEAT_INTENTLESS));
@@ -1023,7 +1023,7 @@ extern "C" int tb376fc_audio_stage_a1_bringup(
         const uint32_t gDelay = (params->glink_poll_delay_us == 0u) ? 2000u : params->glink_poll_delay_us;
         uint8_t scratch[256];
         for (uint32_t step = 0u; step < gPolls; ++step) {
-            p7BindPrivateGlinkRxFifo(params->glink);
+            audioBindPrivateGlinkRxFifo(params->glink);
             Tb376fcIpc2GlinkEvent ev{};
             const int prc = tb376fc_ipc2_glink_poll_rx(params->glink, scratch, sizeof(scratch), &ev);
             if (prc != TB376FC_IPC2_OK && prc != TB376FC_IPC2_ERR_NOT_FOUND) {
@@ -1031,7 +1031,7 @@ extern "C" int tb376fc_audio_stage_a1_bringup(
                 return out_res->status;
             }
             if (prc == TB376FC_IPC2_OK) {
-                p7HandleGlinkRxIntentReq(params->glink, &ev);
+                audioHandleGlinkRxIntentReq(params->glink, &ev);
             }
             for (uint32_t c = 0u; c < TB376FC_IPC2_GLINK_MAX_CHANNELS; ++c) {
                 const Tb376fcIpc2GlinkChannel *ch = &params->glink->channels[c];
@@ -1058,12 +1058,12 @@ extern "C" int tb376fc_audio_stage_a1_bringup(
         }
         /* Absorb any immediately queued ADSP CMD_RX_INTENT (<512 20>) or CMD_RX_INTENT_REQ frames */
         for (uint32_t d = 0u; d < 32u; ++d) {
-            p7BindPrivateGlinkRxFifo(params->glink);
+            audioBindPrivateGlinkRxFifo(params->glink);
             Tb376fcIpc2GlinkEvent ev;
             zeroMem(&ev, sizeof(ev));
             const int drc = tb376fc_ipc2_glink_poll_rx(params->glink, scratch, sizeof(scratch), &ev);
             if (drc != TB376FC_IPC2_OK) break;
-            p7HandleGlinkRxIntentReq(params->glink, &ev);
+            audioHandleGlinkRxIntentReq(params->glink, &ev);
         }
         tb376fc_audio_stage = static_cast<uint32_t>(TB376FC_AUDIO_STAGE_A1_GLINK_OPEN);
     }

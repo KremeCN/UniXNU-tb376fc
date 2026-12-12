@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /*
  * Lenovo Xiaoxin Pad Pro 13 (Lenovo TB376FC, Qualcomm SM8735 / TUNAP)
- * Track 11 (t11-sensors-and-hid-peripherals) — iPadOS 27.0.1 (24A446) XNU Kernel Driver:
+ * Sensors & HID Peripherals — iPadOS 27.0.1 (24A446) XNU Kernel Driver:
  *   1. Read-Only Folio Smart-Cover & Magnetic Pen-Dock Hall Sensor IOHIDDevice (0 HW writes)
  *   2. Novatek NT36536 Active Stylus Digitizer (0x0D/0x02 Pen) Frame Decoder & IOHIDDevice
  *   3. Pluggable QSH/GLINK 3D Accel + 3D Gyro + Orientation + ALS IOHIDDevice (HW_ABSENT fail-closed)
@@ -1186,7 +1186,7 @@ static inline uint32_t tb376fc_hid2_hall_wake_hint_consume_state(
     return 0U;
 }
 
-/* SENS-P2-1: Awake housekeeping cadence & redundant-IMU suppression thresholds */
+/* Awake housekeeping cadence & redundant-IMU suppression thresholds */
 #define TB376FC_HID2_AWAKE_POLL_BASE_MS          20U
 #define TB376FC_HID2_AWAKE_POLL_QSH_GPIO_HALL_MS 50U
 #define TB376FC_HID2_AWAKE_POLL_QSH_LIVE_MS      100U

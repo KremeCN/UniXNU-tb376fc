@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Host ASan+UBSan Verification Suite for Track P1-BT (Tb376fcBtEngine)
+// Host ASan+UBSan Verification Suite for Bluetooth HID Engine (Tb376fcBtEngine)
 #include "Tb376fcBtEngine.h"
 #include "Tb376fcBtHidService.h"
 

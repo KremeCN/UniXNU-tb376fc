@@ -6,7 +6,7 @@
  * SM8735P ADSP Remoteproc + Quad AW882xx + IOAudio2Device Audio Driver
  *
  * Silicon-Verified SM8735P Audio Driver Architecture:
- *   1. Stage A1 Dual-PAS Remoteproc from SHNGFW01 UFS container (0 bytes added to 48 MiB FAT32):
+ *   1. ADSP Dual-PAS Remoteproc from SHNGFW01 UFS container (0 bytes added to 48 MiB FAT32):
  *      - Authenticates & relocates adsp_dtb.mdt+.b00..b02 (pas_id=36 -> [0x99d80000, 512 KiB],
  *        retrying full carveout size 0x80000 if mem_span_aligned=0x25000 is rejected by TZ)
  *        BEFORE adsp.mdt+.b00..b51 (pas_id=1 -> [0x99e00000, 50 MiB], handling p_filesz=0 ph[25]/ph[50]),
@@ -82,7 +82,7 @@ typedef enum Tb376fcAudioStatus {
 typedef enum Tb376fcAudioMode {
     TB376FC_AUDIO_MODE_OFF         = 0,
     TB376FC_AUDIO_MODE_PROBE       = 1, /* tb376fc-audio-probe=1 (0 writes, strict override) */
-    TB376FC_AUDIO_MODE_ACTIVE      = 2, /* tb376fc-audio=1 (Stage A1 + Stage A2 + IOAudio2)  */
+    TB376FC_AUDIO_MODE_ACTIVE      = 2, /* tb376fc-audio=1 (ADSP PAS + AudioReach + IOAudio2) */
     TB376FC_AUDIO_MODE_CHIME       = 3  /* tb376fc-audio=2 or tb376fc-audio-chime=1          */
 } Tb376fcAudioMode;
 
@@ -781,7 +781,7 @@ extern const uint32_t tb376fc_audio_acf_bin_len;
 extern const uint8_t tb376fc_audio_acf_bin[];
 
 /* ========================================================================== */
-/* 6. Pure-Core Testable API (Stage A1 + Stage A2 + DSP + Tone + Ring)        */
+/* 6. Pure-Core Testable API (ADSP PAS + Codec/SPF + DSP + Tone + Ring)       */
 /* ========================================================================== */
 
 bool tb376fc_audio_is_forbidden_pa(uint64_t pa, uint64_t size);
@@ -790,7 +790,7 @@ Tb376fcAudioMode tb376fc_audio_resolve_boot_mode(const char *boot_args);
 bool tb376fc_audio_resolve_hw_mute(const char *boot_args);
 bool tb376fc_audio_parse_u32_boot_arg(const char *boot_args, const char *key, uint32_t *out_val);
 
-/* --- Stage A1: Dual-PAS Boot (dtb_pas=36 -> adsp_pas=1) + SMP2P + GLINK --- */
+/* --- ADSP Dual-PAS Boot (dtb_pas=36 -> adsp_pas=1) + SMP2P + GLINK --- */
 int tb376fc_audio_pas_load_segments_sparse(
     const Tb376fcIpc2PasImage *img,
     const void *mdt_buf,
@@ -845,7 +845,7 @@ int tb376fc_audio_stage_a1_bringup(
     const Tb376fcAudioStageA1Params *params,
     Tb376fcAudioStageA1Result *out_res);
 
-/* --- Stage A2: LPI_TLMM + Quad AW882xx + ACF --- */
+/* --- LPI_TLMM + Quad AW882xx + ACF --- */
 const Tb376fcAudioAwChannelSpec *tb376fc_audio_aw_channel_spec(uint32_t ch_idx);
 uint8_t tb376fc_audio_aw_crc8(const uint8_t *data, size_t len);
 uint16_t tb376fc_audio_aw_pct_to_vol_raw(uint32_t pct, uint16_t init_vol_raw);
@@ -902,7 +902,7 @@ int tb376fc_audio_aw_read_sysst(
     uint32_t ch_idx,
     uint16_t *out_sysst);
 
-/* --- Stage A2: AudioReach GPR v0 & Real TLV SPF Graph Builders / Session --- */
+/* --- AudioReach GPR v0 & Real TLV SPF Graph Builders / Session --- */
 int tb376fc_audio_gpr_encode(
     const Tb376fcAudioGprHdr *hdr,
     const void *payload,

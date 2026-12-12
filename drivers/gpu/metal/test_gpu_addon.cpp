@@ -2500,7 +2500,7 @@ static void test_undeclared_usage_dep_tracking_and_archive_miss_filter() {
 //     disk_cache/dw_conn_refs/multi-device teardown, & MetalShim weak wrapper
 // -----------------------------------------------------------------------------
 static void test_lock_clock_turnip_and_metal_shim_hardening() {
-    // 1. P1-CLK-1: CGRectInfinite sentinel untouched & telemetry int clamp avoids UB.
+    // 1. Lock Screen clock sentinel: CGRectInfinite untouched & telemetry int clamp avoids UB.
     {
         constexpr double kDblMax = std::numeric_limits<double>::max();
         const TbLockRect cgRectInfinite{-kDblMax / 2.0, -kDblMax / 2.0, kDblMax, kDblMax};
@@ -2544,7 +2544,7 @@ static void test_lock_clock_turnip_and_metal_shim_hardening() {
         assert(tbLockClampTelemetryInt(-42.3, 9999, -1) == -42);
     }
 
-    // 2. P1-CLK-2: RAII TLS scopes restore on normal exit, nested scope, and thrown exception.
+    // 2. Lock Screen TLS guard: RAII TLS scopes restore on normal exit, nested scope, and thrown exception.
     {
         bool flag = false;
         int64_t oriSlot = 0;
@@ -2604,7 +2604,7 @@ static void test_lock_clock_turnip_and_metal_shim_hardening() {
         assert(dEditor.overrideOri == 4 && dEditor.effectiveOri == 4);
     }
 
-    // 4. P1-TU-1: disk_cache_destroy clears tb_dc_live under lock before freeing mmap/object.
+    // 4. Turnip disk cache teardown: disk_cache_destroy clears tb_dc_live under lock before freeing mmap/object.
     {
         struct MockDiskCache {
             std::atomic<uint64_t> *mmapSize;
@@ -2645,7 +2645,7 @@ static void test_lock_clock_turnip_and_metal_shim_hardening() {
         assert(stAfter.first == 0u && stAfter.second == 0u);
     }
 
-    // 5. P1-TU-2 & P2-TU-1: dw_conn_refs refcounting, multi-device retire drain, clean pin,
+    // 5. Turnip connection lifecycle: dw_conn_refs refcounting, multi-device retire drain, clean pin,
     //    BO cache MB shift-overflow guard, and clock-skew TTL underflow guard.
     {
         struct MockBo {
@@ -2757,7 +2757,7 @@ static void test_lock_clock_turnip_and_metal_shim_hardening() {
         kc.releaseConn(); // clean_import_range exits -> drops connRefs 1->0 -> closes dw.conn
         assert(!kc.open && kc.connRefs == 0 && kc.closeCount == 2);
 
-        // Scenario D: P2-TU-1 MB shift-overflow guard & monotonic TTL underflow guard.
+        // Scenario D: Turnip MB shift-overflow guard & monotonic TTL underflow guard.
         auto parseMbLimit = [](const char *env) -> uint64_t {
             char *end = nullptr;
             unsigned long long mb = std::strtoull(env, &end, 0);
@@ -2777,7 +2777,7 @@ static void test_lock_clock_turnip_and_metal_shim_hardening() {
         assert(shouldEvictTtl(102, 100, 1));
     }
 
-    // 6. P2-SHIM-1: Per-device weak wrapper isolation & peerCount == 0 with peerGroupID == 0.
+    // 6. Metal shim isolation: Per-device weak wrapper isolation & peerCount == 0 with peerGroupID == 0.
     {
         struct MockDevice {
             uint64_t id;

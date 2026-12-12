@@ -3,7 +3,7 @@
  * Lenovo Xiaoxin Pad Pro 13 (Lenovo TB376FC)
  * SoC: Qualcomm SM8735P / qcom,tuna (TUNAP) | Target OS: iPadOS 27.0.1 (24A446, xnu-12377.121.6)
  *
- * Track P1-WiFi (P7 Live Hardware Sprint):
+ * WCN7750 Wi-Fi Driver (Live Hardware Architecture):
  *   Qualcomm WCN7750 ("Orne") Integrated SNOC ICNSS2 + WPSS PAS + CB10 SMMU +
  *   QRTR/GLINK QMI WLFW (0x45) + CE/SRNG/HTC/WMI Live 2.4G/5G Wi-Fi AP Scan +
  *   BSD en1 / WPA2-PSK / WPA3-SAE Association Readiness.
@@ -50,7 +50,7 @@ extern "C" {
 #define TB376FC_WIFI_GPIO_SW_CTRL             UINT32_C(80)
 #define TB376FC_WIFI_GPIO_HOST_SOL            UINT32_C(132)
 
-/* Carveouts & MMIO apertures verified in running.dtb + debugfs-p3-extra.txt */
+/* Carveouts & MMIO apertures verified against stock running.dtb & debugfs dump */
 #define TB376FC_WIFI_WPSS_PAS_ID              UINT32_C(6)
 #define TB376FC_WIFI_WPSS_CARVEOUT_PA         UINT64_C(0x0000000097000000)
 #define TB376FC_WIFI_WPSS_CARVEOUT_SIZE       UINT64_C(0x0000000001900000) /* 25 MiB */
@@ -415,7 +415,7 @@ typedef struct Tb376fcWifiDeviceInfo {
     char fw_build_id[132];
 } Tb376fcWifiDeviceInfo;
 
-/* CAP_RESP OL-CPR voltage (TLV 0x15) & returned TLV mask accessors (preserves P7 ABI size!) */
+/* CAP_RESP OL-CPR voltage (TLV 0x15) & returned TLV mask accessors (preserves ABI size!) */
 uint32_t tb376fc_wifi_wlfw_last_cpr_mv(void);
 uint32_t tb376fc_wifi_wlfw_last_cap_tlvs(void);
 
@@ -517,7 +517,7 @@ typedef struct Tb376fcWifiWmiCtx {
     Tb376fcWifiHostMemReq mem_reqs[TB376FC_WIFI_MAX_HOST_MEM_CHUNKS];
 } Tb376fcWifiWmiCtx;
 
-/* Stage W3 Association & Security Context */
+/* Association & Security Context */
 typedef enum Tb376fcWifiAssocState {
     TB376FC_WIFI_ASSOC_IDLE         = 0,
     TB376FC_WIFI_ASSOC_SCAN_MATCHED = 1,
@@ -582,7 +582,7 @@ typedef struct Tb376fcWifiStatusSnapshot {
 /* 5. Public C APIs (Kernel Entrypoints + Pure Host-Testable Protocol APIs)   */
 /* ========================================================================== */
 
-/* Kernel entrypoints (wired into pack_unified_p7.py --with-p1-wifi) */
+/* Kernel entrypoints (wired into tools/pack.py Wi-Fi archive integration) */
 int tb376fc_wifi_probe(void);
 int tb376fc_wifi_start(void);
 uint32_t tb376fc_wifi_get_scan_count(void);
@@ -920,7 +920,7 @@ int tb376fc_wifi_wmi_handle_rx_pkt(
     const uint8_t *htc_pkt,
     size_t htc_len);
 
-/* Stage W3 WPA2-PSK & WPA3-SAE pure-integer association helpers */
+/* WPA2-PSK & WPA3-SAE pure-integer association helpers */
 int tb376fc_wifi_wpa2_derive_pmk(
     const char *passphrase,
     size_t passphrase_len,

@@ -232,7 +232,7 @@ static inline void tb376fc_audio_matrix_apply_tdm32(
         const uint32_t base = f * 4u;
         int32_t in4[4];
         if (is_pre_expanded_stereo != 0) {
-            /* Pre-expanded STEREO_* format from P7Dsp has [L, L, R, R] */
+            /* Pre-expanded STEREO_* format from AudioDsp has [L, L, R, R] */
             in4[0] = tdm32[base + 0u];
             in4[1] = tdm32[base + 2u];
             in4[2] = 0;

@@ -560,7 +560,7 @@ static inline uint32_t tb376fc_bt_should_bump_stream_on_rx(
 }
 
 /* Standby Guard: Mirror 2000 ms (0.5 Hz) S2Idle backoff on
- * the bt-settings=0 P7 engine path (-19.5 Hz vs 50 ms awake idle). */
+ * the bt-settings=0 standalone engine path (-19.5 Hz vs 50 ms awake idle). */
 static inline uint32_t tb376fc_bt_eng_idle_sleep_ms(
     uint32_t panel_asleep,
     uint32_t raw_passthrough,
@@ -682,7 +682,7 @@ static inline uint32_t tb376fc_bt_should_log_bridge_line(
     return 0u;
 }
 
-/* Cross-archive lock-free C ABI hook into Tb376fcHidTouch (Track S1 AP501U BLE HOGP).
+/* Cross-archive lock-free C ABI hook into Tb376fcHidTouch (AP501U Active Stylus BLE HOGP).
  * Strong definition lives in Tb376fcNovatekTouch.cpp; weak no-op fallback in Tb376fcBtHciBridge.c. */
 void tb376fc_stylus_inject_ble_gesture(uint8_t gesture_mask);
 

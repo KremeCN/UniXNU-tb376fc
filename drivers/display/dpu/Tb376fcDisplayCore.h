@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Track P9 Display, Backlight Resilience & Early Boot Core for Lenovo Xiaoxin Pad Pro 13 (TB376FC / SM8735P).
+// Display, Backlight Resilience & Early Boot Core for Lenovo Xiaoxin Pad Pro 13 (TB376FC / SM8735P).
 // Dual-mode header (arm64e XNU kernel -mgeneral-regs-only -fno-builtin AND host C++17 ASan+UBSan).
 //
-// Builds on proven P8 120 Hz DPU/DFPS/RPMh/Boot-Clean core and adds P9 Issue #6b fixes:
+// 120 Hz DPU/DFPS/RPMh/Boot-Clean core with backlight resilience and auto-dim fixes:
 //   - Eliminates inBootAutoDimRamp downward-drag deadlock + tracks DisplayBrightnessSliderPosition
 //   - Enforces non-zero IODisplayParameters["brightness"]["value"] across sleep/respring
 //   - Self-heals panelPowered desync & handles backboardd/SpringBoard respring client reopen
@@ -115,7 +115,7 @@ static inline bool tb376fcDispDispIsSafeFbRange(uint64_t physAddr, uint64_t byte
 
 // Verified SM8735 cmd-db.txt ARC voltage corners:
 //   mmcx.lvl (0x30080): hlvl 6 = 0x0140 (320 = NOM_L1, required for 600 MHz MDP_CLK)
-//   mx.lvl   (0x30010): hlvl 9 = 0x0180 (384 = TURBO >= 320, also matches Audio P7 MX_LVL=9)
+//   mx.lvl   (0x30010): hlvl 9 = 0x0180 (384 = TURBO >= 320, matching Audio ADSP MX_LVL=9)
 #define TB376FC_DISP_CMDDB_ARC_MX_LVL         UINT32_C(0x00030010)
 #define TB376FC_DISP_CMDDB_ARC_MMCX_LVL       UINT32_C(0x00030080)
 #define TB376FC_DISP_RPMH_ARC_MMCX_NOM_L1     UINT32_C(6)
@@ -1169,7 +1169,7 @@ static inline bool tb376fcDispFillOpaqueBlack(
 //    Eliminates:
 //      (a) CoreBrightness sleep fade-to-10 clobbering user restore brightness
 //      (b) Trailing CoreBrightness ticks re-lighting a sleeping panel
-//      (c) Redundant identical-level AW99706 dual-I2C writes (Boot 153 L1208-1209)
+//      (c) Redundant identical-level AW99706 dual-I2C writes
 //      (d) Per-8ms IORegistry IODisplayParameters allocation churn during drags
 // ============================================================================
 #define TB376FC_DISP_BL_DEFAULT_LEVEL         UINT32_C(1372)
@@ -1186,7 +1186,7 @@ static inline bool tb376fcDispFillOpaqueBlack(
 #define TB376FC_DISP_BL_BOOT_RAMP_GAP_NS      UINT64_C(350000000)   // 350 ms
 #define TB376FC_DISP_BL_TOUCH_ACTIVE_WIN_NS   UINT64_C(2500000000)  // 2.5 s
 
-// P9 Issue #6b hardening constants
+// Backlight resilience hardening constants
 #define TB376FC_DISP_BL_MIN_PUBLISH_LEVEL     UINT32_C(14)          // >= 2.05 nits -> non-zero slider
 #define TB376FC_DISP_BL_RAMP_BREAK_JUMP_DELTA UINT32_C(32)          // sudden touch-drag jump breaks boot ramp
 #define TB376FC_DISP_BL_SLIDER_GRACE_NS       UINT64_C(3000000000)  // 3.0 s post-init before touchless sliderPos unlock
@@ -1241,7 +1241,7 @@ static inline uint32_t tb376fcDispBlLevelToSlider(uint32_t level) {
     return TB376FC_DISP_BL_MAX_LEVEL;
 }
 
-// P9: CoreBrightness _DisplayCreateWithCapabilitiesAndID reads
+// CoreBrightness _DisplayCreateWithCapabilitiesAndID reads
 // IODisplayParameters["brightness"]["value"] ONCE on backboardd boot/respring;
 // if it ever reads 0, CoreBrightness latches displayOn=0 & backlightPowered=0
 // and stalls brightness factor fades. Clamp published slider to >= 1.
@@ -1574,7 +1574,7 @@ static inline void tb376fcDispBlOnSetRequestEx(
         }
     }
 
-    // P9 Hardened Boot/Wake Auto-Dim Guard:
+    // Hardened Boot/Wake Auto-Dim Guard:
     // - Keeps untouched boot/wake stale-pref ramps (386->40 or 22->40) crisp at ~201 nits
     //   EVEN if user swipes the Lock Screen during the smooth ramp (small delta, sliderPos unchanged).
     // - Immediately unlocks full 1..4095 control on:
@@ -1818,7 +1818,7 @@ static inline void tb376fcDispBlOnPowerChangeWithTouch(
         }
         c->inDownwardFade = false;
         act.hwTargetLevel = 0U;
-        // P9: Keep IODisplayParameters["brightness"]["value"] NON-ZERO (savedRestoreLevel)
+        // Keep IODisplayParameters["brightness"]["value"] NON-ZERO (savedRestoreLevel)
         // during sleep so a backboardd respring never reads 0 and latches displayOn=0!
         act.publishLevel = tb376fcDispBlSafePublishLevel(c, c->savedRestoreLevel);
         if (c->hwLevel != 0U || c->i2cDirty) {
@@ -1909,7 +1909,7 @@ static inline void tb376fcDispBlOnPowerChange(
         outAct);
 }
 
-// P9 Respring / Display Client Reopen Handler:
+// Respring / Display Client Reopen Handler:
 // Invoked when backboardd opens a fresh IOMobileFramebufferUserClient (boot or respring).
 // Clears transient fade/ramp latches, guarantees non-zero IODisplayParameters, heals
 // panelPowered desync if panel is live, and signals kIOMessageDeviceHasPoweredOn.
@@ -2072,7 +2072,7 @@ static inline void tb376fcDispBlCommit(
 }
 
 // ============================================================================
-// 8. P9 Respring Panel-Power Auto-Heal & GENI I2C Bus Recovery / Retry Engine
+// 8. Respring Panel-Power Auto-Heal & GENI I2C Bus Recovery / Retry Engine
 // ============================================================================
 static inline bool tb376fcDispShouldAutoHealPowerOnSwap(
     bool isNonBlankSurface,
@@ -2244,7 +2244,7 @@ static inline int tb376fcDispBacklightWriteWithRetry(
 }
 
 // ============================================================================
-// 11. P9 Boot Logo Rotation & Aspect-Ratio Guard
+// 11. Boot Logo Rotation & Aspect-Ratio Guard
 //     Prevents double-squashing the Apple boot logo into a tall/skinny ("瘦长")
 //     proportion when /chosen/display-rotation is 90 or 270 (landscape native
 //     rendering where ProgressUI already draws a 1:1 aspect Apple Logo), AND

@@ -293,12 +293,12 @@ static void test_caps_chans_state_and_assoc(void) {
     tb376fc_wifi_a11_encode_supplicant_event(0, 0, 1u, 48u, spev);
     assert(rd32(spev + 0) == 0u && rd32(spev + 0x20) == 48u && spev[0x24] == 1u);
 
-    /* Boot #10 live 24A446 wifid IOCs: GET 423/115/97 + SET 512/564/481/365/etc. */
+    /* Live 24A446 wifid IOCs: GET 423/115/97 + SET 512/564/481/365/etc. */
     uint32_t zero_len = 0u;
     val = 0;
     assert(tb376fc_wifi_a11_handle_ioctl(&st, 0, TB376FC_A11_IOC_COUNTRY_BAND_SUPPORT, &val, NULL, &zero_len, 0u, 300u, &act) == 0);
     assert(val == 3 && (act & TB376FC_A11_ACT_SCALAR_OUT) != 0u);
-    /* Boot #11 sole remaining unsup: SET IOC_482 INTERFACE_SETTING */
+    /* Remaining SET ioctl: SET IOC_482 INTERFACE_SETTING */
     uint8_t iset = 1u;
     uint32_t ilen = 1u;
     assert(tb376fc_wifi_a11_handle_ioctl(&st, 1, TB376FC_A11_IOC_INTERFACE_SETTING, &val, &iset, &ilen, 1u, 300u, &act) == 0);
@@ -320,7 +320,7 @@ static void test_caps_chans_state_and_assoc(void) {
         assert(tb376fc_wifi_a11_handle_ioctl(&st, 1, kAdvSetIocs[i], &val, NULL, &zero_len, 0u, 300u, &act) == 0);
     }
 
-    /* Boot #13 sole remaining unsup: GET IOC_207 CHANNELS_INFO (10016 B) */
+    /* Remaining GET ioctl: GET IOC_207 CHANNELS_INFO (10016 B) */
     uint8_t cinfo[TB376FC_A11_CHANNELS_INFO_BYTES];
     uint32_t cilen = sizeof(cinfo);
     assert(tb376fc_wifi_a11_handle_ioctl(&st, 0, TB376FC_A11_IOC_CHANNELS_INFO, &val, cinfo, &cilen, sizeof(cinfo), 300u, &act) == 0);

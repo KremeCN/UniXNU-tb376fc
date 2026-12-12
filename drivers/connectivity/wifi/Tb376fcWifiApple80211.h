@@ -289,7 +289,7 @@ typedef struct Tb376fcWifiA11State {
     uint32_t initialized;
     uint32_t power_on;          /* 1 = radio on, 0 = radio off */
     uint32_t state;             /* TB376FC_A11_S_* */
-    uint32_t hw_ready;          /* 1 once WCN7750 Stage W2 is live */
+    uint32_t hw_ready;          /* 1 once WCN7750 CE/HTC datapath is live */
     uint32_t scan_in_progress;
     uint32_t scan_cursor;
     uint32_t beacon_scan_cursor;

@@ -816,7 +816,7 @@ extern "C" int tb376fc_audio_spf_parse_basic_rsp(
 
 namespace {
 
-static bool p7HasRemoteIntent(Tb376fcIpc2GlinkTransport *glink, uint16_t lcid, uint32_t needBytes) {
+static bool spfHasRemoteIntent(Tb376fcIpc2GlinkTransport *glink, uint16_t lcid, uint32_t needBytes) {
     if (!glink) return false;
     /* Match Tb376fcQcomIpcSmmu: SMEM transport is ALWAYS intentful. */
     const bool intentless = (glink->smem_virt == nullptr) &&
@@ -835,7 +835,7 @@ static bool p7HasRemoteIntent(Tb376fcIpc2GlinkTransport *glink, uint16_t lcid, u
     return false;
 }
 
-static Tb376fcIpc2GlinkChannel *p7FindGlinkChByRxCid(Tb376fcIpc2GlinkTransport *glink, uint16_t rxCid) {
+static Tb376fcIpc2GlinkChannel *spfFindGlinkChByRxCid(Tb376fcIpc2GlinkTransport *glink, uint16_t rxCid) {
     if (!glink || rxCid == 0u) return nullptr;
     for (uint32_t i = 0u; i < TB376FC_IPC2_GLINK_MAX_CHANNELS; ++i) {
         if (glink->channels[i].allocated && glink->channels[i].rcid == rxCid) {
@@ -850,7 +850,7 @@ static Tb376fcIpc2GlinkChannel *p7FindGlinkChByRxCid(Tb376fcIpc2GlinkTransport *
     return nullptr;
 }
 
-static void p7SendRxDoneAndRefillForCh(Tb376fcIpc2GlinkTransport *glink, uint16_t lcid, uint32_t iid) {
+static void spfSendRxDoneAndRefillForCh(Tb376fcIpc2GlinkTransport *glink, uint16_t lcid, uint32_t iid) {
     if (!glink || lcid == 0u || iid == 0u) return;
     /* BIT(0) == GLINK_FEATURE_INTENT_REUSE on SMEM. */
     const bool reuse = (glink->negotiated_features & TB376FC_IPC2_GLINK_FEAT_INTENTLESS) != 0u;
@@ -864,16 +864,16 @@ static void p7SendRxDoneAndRefillForCh(Tb376fcIpc2GlinkTransport *glink, uint16_
 /* Returns true iff the completed RX packet belongs to Audio's GPR channel (sess->gpr_lcid).
  * Side-channel packets (e.g. "PMIC_RTR_ADSP_APPS") are properly RX_DONE'd on their own lcid
  * and forwarded to sess->other_rx_fn so zero BATTMGR packets are ever dropped! */
-static bool p7RouteGlinkRxData(
+static bool spfRouteGlinkRxData(
     Tb376fcAudioSpfSession *sess,
     const Tb376fcIpc2GlinkEvent *ev,
     const uint8_t *buf,
     uint32_t len) {
     if (!sess || !sess->glink || !ev) return false;
-    Tb376fcIpc2GlinkChannel *ch = p7FindGlinkChByRxCid(sess->glink, ev->cid);
+    Tb376fcIpc2GlinkChannel *ch = spfFindGlinkChByRxCid(sess->glink, ev->cid);
     const uint16_t ackLcid = (ch && ch->lcid != 0u) ? ch->lcid : sess->gpr_lcid;
     if (ev->param2 != 0u) {
-        p7SendRxDoneAndRefillForCh(sess->glink, ackLcid, ev->param2);
+        spfSendRxDoneAndRefillForCh(sess->glink, ackLcid, ev->param2);
     }
     if (ch && ch->lcid != 0u && ch->lcid != sess->gpr_lcid) {
         sess->other_rx_packets += 1u;
@@ -885,7 +885,7 @@ static bool p7RouteGlinkRxData(
     return true;
 }
 
-static void p7TrackGprRxPacket(
+static void spfTrackGprRxPacket(
     Tb376fcAudioSpfSession *sess,
     const uint8_t *buf,
     uint32_t len,
@@ -936,33 +936,33 @@ static void p7TrackGprRxPacket(
     }
 }
 
-static int p7EnsureGlinkRemoteIntent(
+static int spfEnsureGlinkRemoteIntent(
     Tb376fcAudioSpfSession *sess,
     uint32_t need_bytes,
     uint32_t max_polls,
     uint32_t poll_delay_us) {
     if (!sess || !sess->glink) return TB376FC_AUDIO_ERR_ARG;
-    if (p7HasRemoteIntent(sess->glink, sess->gpr_lcid, need_bytes)) return TB376FC_AUDIO_OK;
+    if (spfHasRemoteIntent(sess->glink, sess->gpr_lcid, need_bytes)) return TB376FC_AUDIO_OK;
 
     uint8_t drainBuf[512];
     bool reqSent = false;
     const uint32_t lim = (max_polls == 0u) ? 64u : max_polls;
     for (uint32_t i = 0u; i < lim; ++i) {
-        tb376fc_audio_detail::p7BindPrivateGlinkRxFifo(sess->glink);
+        tb376fc_audio_detail::audioBindPrivateGlinkRxFifo(sess->glink);
         Tb376fcIpc2GlinkEvent ev;
         tb376fc_audio_detail::zeroMem(&ev, sizeof(ev));
         const int prc = tb376fc_ipc2_glink_poll_rx(sess->glink, drainBuf, sizeof(drainBuf), &ev);
         if (prc == TB376FC_IPC2_OK) {
             sess->rx_events += 1u;
-            tb376fc_audio_detail::p7HandleGlinkRxIntentReq(sess->glink, &ev);
+            tb376fc_audio_detail::audioHandleGlinkRxIntentReq(sess->glink, &ev);
             if ((ev.cmd == TB376FC_IPC2_GLINK_CMD_TX_DATA || ev.cmd == TB376FC_IPC2_GLINK_CMD_TX_DATA_CONT) &&
                 ev.message_complete) {
                 /* Demux side-channels & NEVER drop DONE_V2 while waiting for RX_DONE! */
-                if (p7RouteGlinkRxData(sess, &ev, drainBuf, ev.payload_copied)) {
-                    p7TrackGprRxPacket(sess, drainBuf, ev.payload_copied, nullptr);
+                if (spfRouteGlinkRxData(sess, &ev, drainBuf, ev.payload_copied)) {
+                    spfTrackGprRxPacket(sess, drainBuf, ev.payload_copied, nullptr);
                 }
             }
-            if (p7HasRemoteIntent(sess->glink, sess->gpr_lcid, need_bytes)) {
+            if (spfHasRemoteIntent(sess->glink, sess->gpr_lcid, need_bytes)) {
                 return TB376FC_AUDIO_OK;
             }
             continue;
@@ -1015,7 +1015,7 @@ static int runSpfCmdSync(
     uint32_t max_polls,
     uint32_t poll_delay_us) {
     if (!sess || !sess->glink || !cmd_pkt || cmd_len == 0u) return TB376FC_AUDIO_ERR_ARG;
-    int rc = p7EnsureGlinkRemoteIntent(sess, cmd_len, (max_polls > 256u) ? 256u : max_polls, poll_delay_us);
+    int rc = spfEnsureGlinkRemoteIntent(sess, cmd_len, (max_polls > 256u) ? 256u : max_polls, poll_delay_us);
     if (rc != TB376FC_AUDIO_OK) {
         sess->last_tx_rc = rc;
         return rc;
@@ -1029,7 +1029,7 @@ static int runSpfCmdSync(
     const uint32_t lim = (max_polls == 0u) ? 128u : max_polls;
     uint8_t rxBuf[512];
     for (uint32_t i = 0u; i < lim; ++i) {
-        tb376fc_audio_detail::p7BindPrivateGlinkRxFifo(sess->glink);
+        tb376fc_audio_detail::audioBindPrivateGlinkRxFifo(sess->glink);
         Tb376fcIpc2GlinkEvent ev;
         tb376fc_audio_detail::zeroMem(&ev, sizeof(ev));
         const int prc = tb376fc_ipc2_glink_poll_rx(sess->glink, rxBuf, sizeof(rxBuf), &ev);
@@ -1041,10 +1041,10 @@ static int runSpfCmdSync(
         }
         if (prc != TB376FC_IPC2_OK) return tb376fc_audio_detail::mapIpc2Rc(prc);
         sess->rx_events += 1u;
-        tb376fc_audio_detail::p7HandleGlinkRxIntentReq(sess->glink, &ev);
+        tb376fc_audio_detail::audioHandleGlinkRxIntentReq(sess->glink, &ev);
         if ((ev.cmd == TB376FC_IPC2_GLINK_CMD_TX_DATA || ev.cmd == TB376FC_IPC2_GLINK_CMD_TX_DATA_CONT) &&
             ev.message_complete) {
-            if (!p7RouteGlinkRxData(sess, &ev, rxBuf, ev.payload_copied)) {
+            if (!spfRouteGlinkRxData(sess, &ev, rxBuf, ev.payload_copied)) {
                 continue;
             }
             if (ev.payload_copied < TB376FC_AUDIO_GPR_HDR_BYTES) {
@@ -1422,7 +1422,7 @@ extern "C" int tb376fc_audio_spf_session_submit_period(
         sess->src_port, TB376FC_AUDIO_IID_WR_EP, tok, sess->mem_map_handle,
         bufAddrLsw, bufAddrMsw, period_bytes, ts_us, pkt, sizeof(pkt), &len);
     if (rc != TB376FC_AUDIO_OK) return rc;
-    rc = p7EnsureGlinkRemoteIntent(sess, len, 32u, 200u);
+    rc = spfEnsureGlinkRemoteIntent(sess, len, 32u, 200u);
     if (rc != TB376FC_AUDIO_OK) {
         sess->last_tx_rc = rc;
         return rc;
@@ -1451,18 +1451,18 @@ extern "C" int tb376fc_audio_spf_session_poll_done(
     uint32_t delta = 0u;
     uint8_t rxBuf[512];
     for (uint32_t step = 0u; step < 64u; ++step) {
-        tb376fc_audio_detail::p7BindPrivateGlinkRxFifo(sess->glink);
+        tb376fc_audio_detail::audioBindPrivateGlinkRxFifo(sess->glink);
         Tb376fcIpc2GlinkEvent ev;
         tb376fc_audio_detail::zeroMem(&ev, sizeof(ev));
         const int prc = tb376fc_ipc2_glink_poll_rx(sess->glink, rxBuf, sizeof(rxBuf), &ev);
         if (prc == TB376FC_IPC2_ERR_NOT_FOUND) break;
         if (prc != TB376FC_IPC2_OK) return tb376fc_audio_detail::mapIpc2Rc(prc);
         sess->rx_events += 1u;
-        tb376fc_audio_detail::p7HandleGlinkRxIntentReq(sess->glink, &ev);
+        tb376fc_audio_detail::audioHandleGlinkRxIntentReq(sess->glink, &ev);
         if ((ev.cmd == TB376FC_IPC2_GLINK_CMD_TX_DATA || ev.cmd == TB376FC_IPC2_GLINK_CMD_TX_DATA_CONT) &&
             ev.message_complete) {
-            if (p7RouteGlinkRxData(sess, &ev, rxBuf, ev.payload_copied)) {
-                p7TrackGprRxPacket(sess, rxBuf, ev.payload_copied, &delta);
+            if (spfRouteGlinkRxData(sess, &ev, rxBuf, ev.payload_copied)) {
+                spfTrackGprRxPacket(sess, rxBuf, ev.payload_copied, &delta);
             }
         }
     }
@@ -1694,7 +1694,7 @@ extern "C" int tb376fc_audio_spf_stream_quiesce(
         sess->src_port, TB376FC_AUDIO_IID_WR_EP, sess->next_token++,
         TB376FC_AUDIO_WR_EOS_POLICY_LAST, pkt, sizeof(pkt), &len);
     if (eosRc == TB376FC_AUDIO_OK) {
-        eosRc = p7EnsureGlinkRemoteIntent(sess, len, 32u, poll_delay_us);
+        eosRc = spfEnsureGlinkRemoteIntent(sess, len, 32u, poll_delay_us);
         if (eosRc == TB376FC_AUDIO_OK) {
             eosRc = tb376fc_audio_detail::mapIpc2Rc(
                 tb376fc_ipc2_glink_send_tx_data(sess->glink, sess->gpr_lcid, pkt, len, 0u));

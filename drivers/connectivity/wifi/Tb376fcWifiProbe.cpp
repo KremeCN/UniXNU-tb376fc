@@ -42,7 +42,7 @@ extern "C" bool tb376fc_wifi_is_valid_dhcp_ipv4(const uint8_t ip[4]) {
 extern "C" size_t tb376fc_wifi_build_dns_query(
     uint16_t txid, const char *hostname, uint8_t *out_buf, size_t out_cap) {
     if (!hostname || !out_buf || out_cap < 32u) return 0u;
-    p7Zero(out_buf, 12u);
+    wcnZero(out_buf, 12u);
     wrBe16(out_buf + 0u, txid);
     wrBe16(out_buf + 2u, 0x0100u); /* Standard query, RD=1 */
     wrBe16(out_buf + 4u, 1u);      /* QDCOUNT = 1 */
@@ -112,7 +112,7 @@ extern "C" bool tb376fc_wifi_parse_dns_a_resp(
         p += 10u;
         if (p + rdlen > resp_len) return false;
         if (rtype == 1u && rclass == 1u && rdlen == 4u) {
-            p7Copy(out_ipv4, resp + p, 4u);
+            wcnCopy(out_ipv4, resp + p, 4u);
             return true;
         }
         p += rdlen;
@@ -184,17 +184,17 @@ static bool probeDnsOnce(
     }
 
     struct sockaddr_in dst;
-    p7Zero(&dst, sizeof(dst));
+    wcnZero(&dst, sizeof(dst));
     dst.sin_len = sizeof(dst);
     dst.sin_family = AF_INET;
     dst.sin_port = htons(53u);
-    p7Copy(&dst.sin_addr, dnsServer, 4u);
+    wcnCopy(&dst.sin_addr, dnsServer, 4u);
 
     struct iovec iov;
     iov.iov_base = qbuf;
     iov.iov_len = qlen;
     struct msghdr msg;
-    p7Zero(&msg, sizeof(msg));
+    wcnZero(&msg, sizeof(msg));
     msg.msg_name = &dst;
     msg.msg_namelen = sizeof(dst);
     msg.msg_iov = &iov;
@@ -206,10 +206,10 @@ static bool probeDnsOnce(
     if (outSendErr) *outSendErr = static_cast<int>(sErr);
     if (sErr == 0 && sent == qlen) {
         uint8_t rbuf[512];
-        p7Zero(rbuf, sizeof(rbuf));
+        wcnZero(rbuf, sizeof(rbuf));
         iov.iov_base = rbuf;
         iov.iov_len = sizeof(rbuf);
-        p7Zero(&msg, sizeof(msg));
+        wcnZero(&msg, sizeof(msg));
         msg.msg_iov = &iov;
         msg.msg_iovlen = 1;
         size_t got = 0u;
@@ -236,11 +236,11 @@ static uint16_t probeHttpGet(uint32_t ifIdx, const uint8_t targetIp[4]) {
     (void)sock_setsockopt(so, SOL_SOCKET, SO_SNDTIMEO, &tv, static_cast<int>(sizeof(tv)));
 
     struct sockaddr_in dst;
-    p7Zero(&dst, sizeof(dst));
+    wcnZero(&dst, sizeof(dst));
     dst.sin_len = sizeof(dst);
     dst.sin_family = AF_INET;
     dst.sin_port = htons(80u);
-    p7Copy(&dst.sin_addr, targetIp, 4u);
+    wcnCopy(&dst.sin_addr, targetIp, 4u);
 
     uint16_t status = 0u;
     if (sock_connect(so, reinterpret_cast<const struct sockaddr *>(&dst), 0) == 0) {
@@ -253,16 +253,16 @@ static uint16_t probeHttpGet(uint32_t ifIdx, const uint8_t targetIp[4]) {
         iov.iov_base = const_cast<char *>(kReq);
         iov.iov_len = sizeof(kReq) - 1u;
         struct msghdr msg;
-        p7Zero(&msg, sizeof(msg));
+        wcnZero(&msg, sizeof(msg));
         msg.msg_iov = &iov;
         msg.msg_iovlen = 1;
         size_t sent = 0u;
         if (sock_send(so, &msg, 0, &sent) == 0 && sent > 0u) {
             uint8_t rbuf[256];
-            p7Zero(rbuf, sizeof(rbuf));
+            wcnZero(rbuf, sizeof(rbuf));
             iov.iov_base = rbuf;
             iov.iov_len = sizeof(rbuf);
-            p7Zero(&msg, sizeof(msg));
+            wcnZero(&msg, sizeof(msg));
             msg.msg_iov = &iov;
             msg.msg_iovlen = 1;
             size_t got = 0u;
@@ -288,11 +288,11 @@ static bool probeTcpPort443(uint32_t ifIdx, const uint8_t targetIp[4]) {
     (void)sock_setsockopt(so, SOL_SOCKET, SO_SNDTIMEO, &tv, static_cast<int>(sizeof(tv)));
 
     struct sockaddr_in dst;
-    p7Zero(&dst, sizeof(dst));
+    wcnZero(&dst, sizeof(dst));
     dst.sin_len = sizeof(dst);
     dst.sin_family = AF_INET;
     dst.sin_port = htons(443u);
-    p7Copy(&dst.sin_addr, targetIp, 4u);
+    wcnCopy(&dst.sin_addr, targetIp, 4u);
     const bool ok = (sock_connect(so, reinterpret_cast<const struct sockaddr *>(&dst), 0) == 0);
     sock_close(so);
     return ok;
@@ -364,14 +364,14 @@ static void runEn1TxStress(uint32_t ifIdx, const uint8_t en1Ip[4], uint32_t targ
     gwIp[3] = 1u;
 
     struct sockaddr_in dst;
-    p7Zero(&dst, sizeof(dst));
+    wcnZero(&dst, sizeof(dst));
     dst.sin_len = sizeof(dst);
     dst.sin_family = AF_INET;
     dst.sin_port = htons(TB376FC_WIFI_TXSTRESS_UDP_PORT);
-    p7Copy(&dst.sin_addr, gwIp, 4u);
+    wcnCopy(&dst.sin_addr, gwIp, 4u);
 
     uint8_t pkt[64];
-    p7Zero(pkt, sizeof(pkt));
+    wcnZero(pkt, sizeof(pkt));
     pkt[0] = 'T'; pkt[1] = 'B'; pkt[2] = '3'; pkt[3] = '7';
     pkt[4] = '6'; pkt[5] = 'F'; pkt[6] = 'T'; pkt[7] = 'X';
 
@@ -392,7 +392,7 @@ static void runEn1TxStress(uint32_t ifIdx, const uint8_t en1Ip[4], uint32_t targ
             iov.iov_base = pkt;
             iov.iov_len = sizeof(pkt);
             struct msghdr msg;
-            p7Zero(&msg, sizeof(msg));
+            wcnZero(&msg, sizeof(msg));
             msg.msg_name = &dst;
             msg.msg_namelen = sizeof(dst);
             msg.msg_iov = &iov;
@@ -525,13 +525,13 @@ extern "C" bool tb376fc_wifi_get_en1_ipv4(void *ifp_opaque, uint8_t out_ip[4]) {
     bool found = false;
     for (size_t i = 0u; addrs[i] != nullptr; ++i) {
         struct sockaddr_in sin;
-        p7Zero(&sin, sizeof(sin));
+        wcnZero(&sin, sizeof(sin));
         if (ifaddr_address(addrs[i], reinterpret_cast<struct sockaddr *>(&sin), sizeof(sin)) == 0 &&
             sin.sin_family == AF_INET) {
             uint8_t cand[4];
-            p7Copy(cand, &sin.sin_addr, 4u);
+            wcnCopy(cand, &sin.sin_addr, 4u);
             if (tb376fc_wifi_is_valid_dhcp_ipv4(cand)) {
-                p7Copy(out_ip, cand, 4u);
+                wcnCopy(out_ip, cand, 4u);
                 found = true;
                 break;
             }
@@ -551,7 +551,7 @@ extern "C" void tb376fc_wifi_launch_en1_probe(
     if (__atomic_exchange_n(&gProbeRunning, 1u, __ATOMIC_ACQ_REL) != 0u) return;
 
     gProbeArgs.ifp = static_cast<ifnet_t>(ifp_opaque);
-    p7Copy(gProbeArgs.en1_ip, en1_ip, 4u);
+    wcnCopy(gProbeArgs.en1_ip, en1_ip, 4u);
     gProbeArgs.tx_counter = tx_counter;
     gProbeArgs.rx_counter = rx_counter;
 

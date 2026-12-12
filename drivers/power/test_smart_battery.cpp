@@ -1538,7 +1538,7 @@ int testSuite10BatteryHealthDataLifetimeAndAdapterEnrichment() {
     CHECK(m.designCycleCount9C == 1000U && m.batteryDataDesignCapacityMah == 10200U && m.lifetime.initialized,
           "Unplugged retains BatteryData, LifetimeData, DesignCycleCount9C");
 
-    // 7. PWR-P2-1: GLINK 40ms drain early-stop policy (eliminates 0W/1W initial adapter blip)
+    // 7. GLINK 40ms drain early-stop policy (eliminates 0W/1W initial adapter blip)
     CHECK(!tb376fc_pwr_glink_drain_can_stop_early(1U, 36U, 10U, 0U, true, false, false),
           "Cycle 1 keeps draining full 40ms after 10 batt props so kFastUsbProps arrive");
     CHECK(!tb376fc_pwr_glink_drain_can_stop_early(1U, 36U, 18U, 0U, false, false, false),

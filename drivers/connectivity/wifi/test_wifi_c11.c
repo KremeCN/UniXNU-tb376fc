@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /*
  * Pure C11 (-std=c11 -pedantic -Wall -Wextra -Werror) ABI & Functional Smoke Test
- * for Track P1-WiFi (Tb376fcWcn7750.h).
+ * for WCN7750 Wi-Fi (Tb376fcWcn7750.h).
  */
 
 #include <stdio.h>

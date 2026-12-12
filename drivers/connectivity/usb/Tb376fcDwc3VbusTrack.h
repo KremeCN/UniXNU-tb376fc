@@ -94,7 +94,7 @@ extern "C" {
 #define TB376FC_USB_S2IDLE_POLL_MS              UINT32_C(200)   /* 5 Hz tethered S2Idle (<200ms RBT1/KEY1, >>10ms L3-off) */
 #define TB376FC_USB_S2IDLE_DBG_BURST_QUIET_MS   UINT32_C(10)    /* <=10 ms 1ms-burst after sleep entry or host DBG RX cmd */
 
-/* Track A1 tier constants (consistent with Tb376fcStandbyTier1.h) */
+/* Standby tier constants (consistent with Tb376fcStandbyTier1.h) */
 #define TB376FC_USB_VBUS_A1_TIER_T2             UINT32_C(2)
 #define TB376FC_USB_VBUS_A1_TIER_T3             UINT32_C(3)
 #define TB376FC_USB_VBUS_A1_TIER_T4             UINT32_C(4)

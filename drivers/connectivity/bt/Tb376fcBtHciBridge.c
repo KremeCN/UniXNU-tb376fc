@@ -4306,7 +4306,7 @@ static uint32_t handle_uart_rx_packet(Tb376fcBtHciBridge *br, uint8_t *pkt, uint
     }
     if (len >= 5u && pkt[0] == TB376FC_BT_BRIDGE_H4_ACL) {
         if ((br_rd_le16(pkt + 1u) & 0x0FFFu) == QCA_DIAG_ACL_HANDLE) {
-            /* Drop Qualcomm WCN7750 controller diag-over-ACL frames (handle 0x0EDC, observed in Boot #19)
+            /* Drop Qualcomm WCN7750 controller diag-over-ACL frames (handle 0x0EDC, observed on hardware)
              * so bluetoothd never receives unsolicited Qualcomm debug ACL packets. */
             br->qca_vse_dropped++;
             if ((tb376fc_bt_diag_flags & 0x10u) != 0u) {

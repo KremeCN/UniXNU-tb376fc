@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Lenovo Xiaoxin Pad Pro 13 (Lenovo TB376FC, Qualcomm SM8735 / TUNAP, WCN7750 Orne BT 6.0)
-// Track P1-BT: Freestanding HCI Scanner (BLE Legacy/Extended + Classic GIAC Inquiry),
+// Freestanding HCI Scanner (BLE Legacy/Extended + Classic GIAC Inquiry),
 // Just-Works SMP + ATT/GATT BLE HOGP (0x1812) + Classic HID (0x0011/0x0013) Host Engine,
 // Universal HID Report Translator, and Userspace Transport / Shadow HCI Bridge.
 #ifndef TB376FC_BT_ENG_ENGINE_H

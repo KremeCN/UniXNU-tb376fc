@@ -56,7 +56,7 @@ volatile uint32_t tb376fc_usb_otg_altmode_events     = 0U;
 volatile uint32_t tb376fc_usb_otg_host_role_enabled  = 0U;
 
 #if !defined(TB376FC_OTG_HOST_TEST)
-// Weak hooks to Track A5 DP Alt-Mode extra archive (Tb376fcDpAltMode)
+// Weak hooks to DP Alt-Mode extra archive (Tb376fcDpAltMode)
 __attribute__((weak)) int tb376fc_dp_altmode_start(void) { return 0; }
 __attribute__((weak)) void tb376fc_dp_altmode_stop(void) {}
 __attribute__((weak)) void tb376fc_dp_altmode_trace_0x16(
@@ -2449,7 +2449,7 @@ extern "C" void tb376fc_usb_otg_eval_drd_policy(
              * spmiHasTypec conflict branch and caused spurious OTG_HOST_EXIT flaps).
              * Keep conservative Sink conflict protection if SPMI explicitly reports SINK_UFP while
              * UCSI claims non-Sink.
-             * OTG-P1-3: On initial ucsi_pan_ready, ADSP may return a transient 1-poll conn=0 before
+             * UCSI conn=0 debounce: on initial ucsi_pan_ready, ADSP may return a transient 1-poll conn=0 before
              * ConnectorStatus settles while DWC3 Device controller is still actively running. Require
              * 2 consecutive conn=0 polls (or !deviceCtrlRunning) before dropping an active SINK_UFP
              * or latching sawPcUnplugAfterLatch. */
@@ -2472,7 +2472,7 @@ extern "C" void tb376fc_usb_otg_eval_drd_policy(
                 }
             } else {
                 // Fast PC -> Dock swap detection: if the immediately preceding poll saw UCSI conn=0
-                // (held by OTG-P1-3 debounce) and this poll settled directly to SOURCE_DFP — OR to a
+                // (held by UCSI conn=0 debounce) and this poll settled directly to SOURCE_DFP — OR to a
                 // transient pre-DR_SWAP USB-PD/AltMode SINK_UFP (without DWC3 Device enumeration) —
                 // track the detach cleanly so DR_SWAP to SOURCE_DFP unlocks Host mode!
                 if (ctrl->ucsiDetachStreak >= 1U) {
@@ -3861,7 +3861,7 @@ extern "C" int tb376fc_usb_otg_enter_host_mode(
             __atomic_store_n(&tb376fc_usb_otg_host_active, 1U, __ATOMIC_RELEASE);
             __atomic_store_n(&tb376fc_usb_otg_device_locked, 0U, __ATOMIC_RELEASE);
 
-            // OTG-P0-1: Ensure Root Hub Port Power (PORTSC.PP BIT 9) is asserted (never writing W1C bits)
+            // Root hub port power: ensure PORTSC.PP (BIT 9) is asserted (never writing W1C bits)
             //           and wait up to 250 ms for 5V VBUS ramp & USB T_SIGATT attach (CCS=1), exiting early on attach!
             for (uint32_t p = 0U; p < ctrl->maxPorts; ++p) {
                 const uint32_t pOff = op + TB376FC_XHCI_OP_PORTSC(p);
@@ -4567,7 +4567,7 @@ int xhciEnumerateDeviceOnSlot(
         if (setCfgRc != TB376FC_OTG_OK) {
             logEnumStepErr(ctrl, 0x0416U, cfg, setCfgRc);
         }
-        // P1-3 (B3): Fetch HID Report Descriptor (GET_DESCRIPTOR 0x22) for Mouse / Non-Boot HID
+        // HID descriptor fetch: GET_DESCRIPTOR 0x22 for Mouse / Non-Boot HID
         // interfaces BEFORE endpoint config so Non-Boot mice (bInterfaceSubClass==0) are promoted to
         // HID_MOUSE, non-mouse secondary HID_OTHER candidates are pruned, and gaming/wireless mice
         // run in native Report Protocol (preserving 12/16-bit X/Y + wheel + Report IDs)!
@@ -5453,7 +5453,7 @@ extern "C" int tb376fc_usb_otg_xhci_enumerate_ports(
     uint32_t enumerated = 0U;
 
     for (uint32_t p = 0U; p < ctrl->maxPorts && ctrl->enumDeviceCount < ctrl->maxSlots; ++p) {
-        // OTG-P0-1: Skip any root port already enumerated in ctrl->devices[] so incremental
+        // Incremental enum: skip any root port already enumerated in ctrl->devices[] so incremental
         // hot-plug on another port NEVER resets (PORTSC_PR) or double-enumerates an active device!
         bool alreadyEnumerated = false;
         for (uint32_t d = 0U; d < TB376FC_XHCI_MAX_SLOTS; ++d) {
@@ -7288,7 +7288,7 @@ struct XnuOtgRuntime {
     uint32_t                  pendingHostTraceA0;
     uint32_t                  pendingHostTraceA1;
     uint32_t                  pendingHostTraceA2;
-    // P1-3 (B1): Dedicated HID poll thread state & unlocked UCSI/SPMI scratch (+0 B __DATA!)
+    // Dedicated HID poll thread state & unlocked UCSI/SPMI scratch (+0 B __DATA!)
     uint32_t                  hidThreadExited;
     uint32_t                  hidWakeToken;
     uint32_t                  hidWakePending;
@@ -8319,7 +8319,7 @@ void sampleAndStepLocked(
     glinkOps.glinkSend  = xnuGlinkSend;
     glinkOps.glinkRecv  = xnuGlinkRecv;
 
-    // P1-3 (B1): Release gOtgLock around blocking SPMI Observer & UCSI GLINK sleeps (30-160 ms)
+    // Release gOtgLock around blocking SPMI Observer & UCSI GLINK sleeps (30-160 ms)
     // so dedicated otgHidPollThread NEVER stalls at 1.0 s boundaries!
     if (lkForUnlock != nullptr) {
         if (!gOtgRt->ucsiBusy) {
@@ -8441,7 +8441,7 @@ void sampleAndStepLocked(
                 tb376fc_dwc3_usb_host_enter_quiesce();
                 uint32_t vbusSrcArg = 0U;
                 const bool wantVbusSrc = (PE_parse_boot_argn("tb376fc-usb-otg-vbus-src", &vbusSrcArg, sizeof(vbusSrcArg)) && vbusSrcArg == 1U);
-                // OTG-P1-1 / If ADSP UCSI is ALREADY in SOURCE_DFP and caller didn't
+                // Existing SOURCE_DFP role: if ADSP UCSI is ALREADY in SOURCE_DFP and caller didn't
                 // request explicit VBUS source override, skip redundant SET_UOR so DP AltMode
                 // Type-C docks never experience a PD DR_SWAP / HPD glitch!
                 const bool ucsiAlreadyDfp = gOtgRt->ucsi.hasConnectorStatus && gOtgRt->ucsi.connected &&
@@ -8505,7 +8505,7 @@ void sampleAndStepLocked(
                 detachMaskedPeripheralsLocked(hubRemovedMask, outDetached);
             }
 
-            // OTG-P0-1: Periodic Root Hub re-enumeration while hostActive so delayed VBUS wake / hot-plugged devices enumerate!
+            // Periodic Root Hub re-enumeration while hostActive so delayed VBUS wake / hot-plugged devices enumerate!
             bool needReenum = (gOtgRt->ctrl.enumDeviceCount == 0U) || gOtgRt->ctrl.rootPortChangePending;
             if (!needReenum && gOtgRt->ctrl.enumDeviceCount < gOtgRt->ctrl.maxSlots) {
                 for (uint32_t p = 0U; p < gOtgRt->ctrl.maxPorts; ++p) {
@@ -8778,7 +8778,7 @@ void otgPollThread(void *, wait_result_t) {
     uint32_t ucsiChgTraceCount = 0U;
 
     if (lk && __atomic_load_n(&gOtgStopping, __ATOMIC_ACQUIRE) == 0U) {
-        // Launch Track A5 DP Alt-Mode extra archive (inert no-op when tb376fc-dp=0 or unlinked)
+        // Launch DP Alt-Mode extra archive (inert no-op when tb376fc-dp=0 or unlinked)
         // BEFORE initial 0x800c PAN_EN/poll so DP callback receives the very first HPD event!
         (void)tb376fc_dp_altmode_start();
 
@@ -8848,7 +8848,7 @@ void otgPollThread(void *, wait_result_t) {
             }
             IOLockUnlock(lk);
         }
-        // SLEEP-01 / P1-3 (B1): Dedicated otgHidPollThread owns HID polling when running;
+        // S2Idle backoff / HID thread: dedicated otgHidPollThread owns HID polling when running;
         // otgPollThread sleeps the full housekeeping interval (1000 ms awake, 2000 ms S2Idle host,
         // 10000 ms S2Idle idle) via single interruptible IOLockSleepDeadline!
         const bool panelPowered = (&tb376fc_display_panel_powered != nullptr)
@@ -9426,7 +9426,7 @@ bool Tb376fcUsbHidDevice::start(IOService *provider) {
     if (!TB376FC_OTGHID_BASE::start(provider)) {
         return false;
     }
-    // P1-3 (B4): Pre-allocate reusable IOBufferMemoryDescriptor once at start() (0 alloc/free per packet!)
+    // Pre-allocate reusable IOBufferMemoryDescriptor once at start() (0 alloc/free per packet!)
     uint8_t zeroInit[TB376FC_OTG_HID_KBD_REPORT_BYTES];
     otgZeroMem(zeroInit, sizeof(zeroInit));
     IOBufferMemoryDescriptor *preBuf = IOBufferMemoryDescriptor::withBytes(zeroInit, reportCap, kIODirectionIn);
@@ -9638,7 +9638,7 @@ extern "C" int tb376fc_usb_otg_start(void) {
     }
     thread_deallocate(thr);
 
-    // P1-3 (B1): Spawn dedicated lightweight otgHidPollThread ONLY when Host OTG is opted in
+    // Spawn dedicated lightweight otgHidPollThread ONLY when Host OTG is opted in
     // (0 extra threads in default Device-safe mode; sleeps indefinitely via IOLockSleep when idle!)
     if (gOtgAllowWritableMap) {
         __atomic_store_n(&rt->hidThreadExited, 0U, __ATOMIC_RELEASE);

@@ -101,7 +101,7 @@ static const Tb376fcAudioAwChannelSpec kAwSpecs[TB376FC_AUDIO_AW_CHANNELS] = {
 /* Private-partition-only SMEM item lookup:
  * 1) NEVER falls back to HOST_GLOBAL or legacy <512 TOC.
  * 2) Includes exact smem.ko cached walk `- padHdr` (`hdrPos = dataOff - padHdr - stride`). */
-static inline int p7SmemGetPrivateItem(
+static inline int audioSmemGetPrivateItem(
     void *smem_virt,
     size_t smem_bytes,
     uint16_t remote_host,
@@ -178,10 +178,10 @@ static inline int p7SmemGetPrivateItem(
     return TB376FC_IPC2_ERR_NOT_FOUND;
 }
 
-static inline void p7BindPrivateGlinkRxFifo(Tb376fcIpc2GlinkTransport *xprt) {
+static inline void audioBindPrivateGlinkRxFifo(Tb376fcIpc2GlinkTransport *xprt) {
     if (!xprt || !xprt->smem_virt || !xprt->smem_desc) return;
     Tb376fcIpc2SmemSlice rxSlice;
-    if (p7SmemGetPrivateItem(
+    if (audioSmemGetPrivateItem(
             xprt->smem_virt, xprt->smem_bytes, xprt->remote_host,
             TB376FC_IPC2_SMEM_ITEM_GLINK_FIFO_1, &rxSlice) == TB376FC_IPC2_OK &&
         rxSlice.size >= 64u) {
@@ -195,7 +195,7 @@ static inline void p7BindPrivateGlinkRxFifo(Tb376fcIpc2GlinkTransport *xprt) {
     }
 }
 
-static inline void p7HandleGlinkRxIntentReq(
+static inline void audioHandleGlinkRxIntentReq(
     Tb376fcIpc2GlinkTransport *xprt,
     const Tb376fcIpc2GlinkEvent *ev) {
 #if defined(TB376FC_AUDIO_HOST_TEST) && TB376FC_AUDIO_HOST_TEST

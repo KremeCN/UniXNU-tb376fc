@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Track P1-BT: Persistent WCN7750 Orne @ 3.2 Mbps + Non-Blocking BLE/Classic Scanner,
+// Persistent WCN7750 Orne @ 3.2 Mbps + Non-Blocking BLE/Classic Scanner,
 // HOGP/Classic HID Host -> 24A446 IOHIDDevice, Live Control (com.tb376fc.bt + UDP :37670),
 // and Userspace bluetoothd Safe IORegistry / Shadow HCI Bridge.
 
@@ -437,7 +437,7 @@ static bool loadOrnePersistent3200k(Tb376fcBtController *ctrl) {
     for (size_t i = 0u; i + 15u <= n; ++i) {
         if (rxBuf[i] == 0x04u && rxBuf[i + 1u] == 0x0eu && rxBuf[i + 4u] == 0x01u &&
             rxBuf[i + 5u] == 0x10u && rxBuf[i + 6u] == 0x00u) {
-            IOLog("[tb376fc-bt][batch3] PERSISTENT 3.2Mbps RAM FW READY hci_ver=0x%02x mfg=0x%04x lmp_sub=0x%04x\n",
+            IOLog("[tb376fc-bt][fw] PERSISTENT 3.2Mbps RAM FW READY hci_ver=0x%02x mfg=0x%04x lmp_sub=0x%04x\n",
                   static_cast<unsigned>(rxBuf[i + 7u]),
                   static_cast<unsigned>(readLe16(rxBuf + i + 11u)),
                   static_cast<unsigned>(readLe16(rxBuf + i + 13u)));
@@ -462,7 +462,7 @@ static bool loadOrnePersistent3200k(Tb376fcBtController *ctrl) {
             rxBuf[i + 5u] == 0x10u && rxBuf[i + 6u] == 0x00u) {
             copyBytes(gLiveOrneBdAddrLsb, rxBuf + i + 7u, 6u);
             tb376fc_bt_bdaddr_valid = 1u;
-            IOLog("[tb376fc-bt][batch3] LIVE BD_ADDR=%02x:%02x:%02x:%02x:%02x:%02x (staying powered ON for P7 scanner+HID)\n",
+            IOLog("[tb376fc-bt][fw] LIVE BD_ADDR=%02x:%02x:%02x:%02x:%02x:%02x (staying powered ON for HCI scanner+HID)\n",
                   rxBuf[i + 12u], rxBuf[i + 11u], rxBuf[i + 10u], rxBuf[i + 9u], rxBuf[i + 8u], rxBuf[i + 7u]);
             break;
         }
@@ -884,7 +884,7 @@ static void registerDualBtKernControls(void) {
 
 static void batch3BtPumpThreadEntry(void *param, wait_result_t /*wr*/) {
     Tb376fcBtController *ctrl = static_cast<Tb376fcBtController *>(param);
-    IOLog("[tb376fc-bt][p7] worker thread started; loading Orne 3.2Mbps FW persistently...\n");
+    IOLog("[tb376fc-bt][engine] worker thread started; loading Orne 3.2Mbps FW persistently...\n");
 
     if (__atomic_load_n(&gBtStopRequested, __ATOMIC_ACQUIRE) != 0u) {
         __atomic_store_n(&gBatch3BtThreadRunning, 0u, __ATOMIC_RELEASE);
@@ -898,7 +898,7 @@ static void batch3BtPumpThreadEntry(void *param, wait_result_t /*wr*/) {
 
     if (!ok || __atomic_load_n(&gBtStopRequested, __ATOMIC_ACQUIRE) != 0u) {
         if (!ok) {
-            IOLog("[tb376fc-bt][p7] ERROR: persistent Orne 3.2Mbps FW load failed\n");
+            IOLog("[tb376fc-bt][engine] ERROR: persistent Orne 3.2Mbps FW load failed\n");
         }
         __atomic_store_n(&gBatch3BtThreadRunning, 0u, __ATOMIC_RELEASE);
         thread_terminate(current_thread());
@@ -913,7 +913,7 @@ static void batch3BtPumpThreadEntry(void *param, wait_result_t /*wr*/) {
     (void)gBtCtrlConnected;
     (void)gBtRxLogCount;
 
-    // Parse P7 Scanner + HID Host + Idle-Sleep boot-args (tb376fc-bt-scan defaults ON=1 in P7!)
+    // Parse BT Scanner + HID Host + Idle-Sleep boot-args (tb376fc-bt-scan defaults ON=1)
     uint32_t btScanArg       = (gBtSettingsMode != 0u) ? 0u : 1u;
     uint32_t btScanMsArg     = 2400u;
     uint32_t btAutoHidArg    = 0u;
@@ -970,7 +970,7 @@ static void batch3BtPumpThreadEntry(void *param, wait_result_t /*wr*/) {
         __atomic_store_n(&gPendingSelftestMode, btSelftestArg, __ATOMIC_RELEASE);
     }
 
-    IOLog("[tb376fc-bt][p7] scan=%u scan_ms=%u autoconn=%u selftest=%u idle_sleep_ms=%u bridge=%u hid_svc=%d\n",
+    IOLog("[tb376fc-bt][engine] scan=%u scan_ms=%u autoconn=%u selftest=%u idle_sleep_ms=%u bridge=%u hid_svc=%d\n",
           static_cast<unsigned>(btScanArg), static_cast<unsigned>(btScanMsArg),
           static_cast<unsigned>(btAutoHidArg), static_cast<unsigned>(btSelftestArg),
           static_cast<unsigned>(btIdleSleepMs), static_cast<unsigned>(gBtUserBridgeMode),
@@ -1394,7 +1394,7 @@ static void batch3BtPumpThreadEntry(void *param, wait_result_t /*wr*/) {
         if (idleMs >= 10000u) {
             idleMs = 0u;
             if (btHbArg != 0u && !btAsleepP7) {
-                IOLog("[tb376fc-bt][p7] hb fw=%u devs=%u conn=%u kbd=%u mouse=%u rx=%llu\n",
+                IOLog("[tb376fc-bt][engine] hb fw=%u devs=%u conn=%u kbd=%u mouse=%u rx=%llu\n",
                       static_cast<unsigned>(tb376fc_bt_fw_ready),
                       static_cast<unsigned>(gBtEngine.devCount),
                       static_cast<unsigned>(gBtEngine.connState),

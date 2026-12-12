@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Lenovo Xiaoxin Pad Pro 13 (Lenovo TB376FC, Qualcomm SM8735P / TUNAP)
-// Stage 2 — Pure-Integer CIE 1931 Chromaticity & IEEE-754 Binary64 XYZ Encoder for True Tone
+// Pure-Integer CIE 1931 Chromaticity & IEEE-754 Binary64 XYZ Encoder for True Tone
 //
 // Zero floating-point / SIMD instructions (-mgeneral-regs-only safe for XNU arm64e kernel!).
 // Feeds CoreBrightness CBALSEvent (kIOHIDEventColorSpaceXYZ = 1, IEEE-754 double X, Y, Z at

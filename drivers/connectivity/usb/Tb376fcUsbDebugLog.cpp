@@ -34,14 +34,14 @@ extern uint8_t * volatile tb376fc_cache_buf __attribute__((weak_import));
 extern volatile uint32_t tb376fc_cache_ready __attribute__((weak_import));
 extern volatile uint32_t tb376fc_cache_arm __attribute__((weak_import));
 extern volatile uint32_t tb376fc_cache_pull_busy __attribute__((weak_import));
-/* Weak stub for Track A6/A1 24 KiB standby telemetry ring pull (strongly overridden by
+/* Weak stub for 24 KiB standby telemetry ring pull (strongly overridden by
  * Tb376fcSmartBattery when linked; guarantees clean standalone archive links). */
 __attribute__((weak)) uint32_t tb376fc_pwr_ring_pull(uint8_t *outBuf, uint32_t outCap) {
     (void)outBuf;
     (void)outCap;
     return 0u;
 }
-/* Weak stub for Track A5 unified OTG + DP Alt-Mode 6 KiB diagnostic ring pull (strongly
+/* Weak stub for unified OTG + DP Alt-Mode 6 KiB diagnostic ring pull (strongly
  * overridden by Tb376fcUsbOtg when linked; keeps standalone archive links clean). */
 __attribute__((weak)) uint32_t tb376fc_otg_ring_pull(uint8_t *outBuf, uint32_t outCap) {
     (void)outBuf;

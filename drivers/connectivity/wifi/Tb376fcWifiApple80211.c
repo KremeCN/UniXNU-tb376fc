@@ -1293,7 +1293,7 @@ int tb376fc_wifi_a11_handle_ioctl(
     case TB376FC_A11_IOC_DEVICE_ORIENTATION:
     case TB376FC_A11_IOC_ACCESSORY_STATE:
     case TB376FC_A11_IOC_RT_3PARTY_APP:
-        /* Accepted cleanly by 24A446 wifid state machine (observed live in Boot #10) */
+        /* Accepted cleanly by 24A446 wifid state machine (verified on live hardware) */
         return TB376FC_A11_ERR_OK;
 
     default:

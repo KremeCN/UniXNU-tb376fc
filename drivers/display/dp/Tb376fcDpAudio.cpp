@@ -323,7 +323,7 @@ int dpAudRunCmdSync(
                     }
                     if (expectRspOpcode == TB376FC_DP_AUD_PRM_RSP_REQ_HW_RSC ||
                         expectRspOpcode == TB376FC_DP_AUD_PRM_RSP_REL_HW_RSC) {
-                        // Boot 124 silicon + Linux q6prm.c: param_id at +0, status at +4 (0 = OK)
+                        // SM8735P silicon + Linux q6prm.c: param_id at +0, status at +4 (0 = OK)
                         const uint32_t prmSt = (plen >= 8U)
                             ? dpAudRdLe32(pl + 4U)
                             : ((plen >= 4U) ? dpAudRdLe32(pl + 0U) : 0U);
@@ -1184,7 +1184,7 @@ extern "C" int tb376fc_dp_audio_spf_start(
     int rc = TB376FC_DP_OK;
 
     // 2. Request PRM LPASS core resources: 0x0800102b (fallback hw_core_id=1) +
-    //    best-effort hw_core_id=2 (LPASS_AUDIO_HW_CORE) + best-effort 0x08001a6e (matching Speaker P7)
+    //    best-effort hw_core_id=2 (LPASS_AUDIO_HW_CORE) + best-effort 0x08001a6e (matching Speaker ADSP)
     if (!sess->prmCoreHeld) {
         rc = tb376fc_dp_audio_build_prm_core(
             TB376FC_DP_AUD_PRM_RSC_LPASS_CORE, sess->nextToken++, true, pkt, sizeof(pkt), &len);
@@ -1207,7 +1207,7 @@ extern "C" int tb376fc_dp_audio_spf_start(
             dpAudRollbackStartFail(sess, 2U, maxPolls, pollDelayUs);
             return rc;
         }
-        // Best-effort PRM LPASS_AUDIO HW core vote (hw_core_id=2, exact Speaker P7 parity)
+        // Best-effort PRM LPASS_AUDIO HW core vote (hw_core_id=2, exact Speaker ADSP parity)
         sess->prmHwCore2Held = false;
         if (tb376fc_dp_audio_build_prm_hw_core(
                 2U, sess->nextToken++, true, pkt, sizeof(pkt), &len) == TB376FC_DP_OK) {
@@ -1216,7 +1216,7 @@ extern "C" int tb376fc_dp_audio_spf_start(
                 sess->prmHwCore2Held = true;
             }
         }
-        // Best-effort v2 core vote (matching P7/SM8735P PRM sequence)
+        // Best-effort v2 core vote (matching SM8735P PRM sequence)
         if (tb376fc_dp_audio_build_prm_core(
                 TB376FC_DP_AUD_PRM_RSC_HW_CORE_V2, sess->nextToken++, true, pkt, sizeof(pkt), &len) == TB376FC_DP_OK) {
             (void)dpAudRunCmdSync(sess, pkt, len, TB376FC_DP_AUD_PRM_CMD_REQ_HW_RSC,
@@ -1281,7 +1281,7 @@ extern "C" int tb376fc_dp_audio_spf_start(
         return rc;
     }
 
-    // 6b. Best-effort WR_SH_MEM_EP (0x4792) PARAM_ID_MEDIA_FORMAT (0x0800100c), matching Speaker P7!
+    // 6b. Best-effort WR_SH_MEM_EP (0x4792) PARAM_ID_MEDIA_FORMAT (0x0800100c), matching Speaker ADSP!
     if (tb376fc_dp_audio_build_wr_ep_set_cfg(sess->nextToken++, pkt, sizeof(pkt), &len) == TB376FC_DP_OK) {
         (void)dpAudRunCmdSync(sess, pkt, len, TB376FC_DP_AUD_APM_CMD_SET_CFG, 0U, maxPolls, pollDelayUs, nullptr);
     }
@@ -1324,7 +1324,7 @@ extern "C" int tb376fc_dp_audio_spf_start(
         return rc;
     }
 
-    // 10. DATA_CMD_WR_SH_MEM_EP_MEDIA_FMT to 0x4792 (best-effort sync, matching Speaker P7 L1392-1396)
+    // 10. DATA_CMD_WR_SH_MEM_EP_MEDIA_FMT to 0x4792 (best-effort sync, matching Speaker ADSP sequence)
     if (tb376fc_dp_audio_build_wr_media_fmt(sess->nextToken++, pkt, sizeof(pkt), &len) == TB376FC_DP_OK) {
         (void)dpAudRunCmdSync(
             sess, pkt, len, TB376FC_DP_AUD_DATA_CMD_WR_MEDIA_FMT, 0U,

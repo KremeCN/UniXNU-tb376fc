@@ -4,7 +4,7 @@
 #define TB376FC_MULTI_SLOT_HOST_SHIM 1
 
 // Atomic-refcount + condition-variable + fault-injectable host shim for multi-slot & barrier tests.
-#define TB376FC_P0_HOST_SHIM_H
+#define TB376FC_UFS_HOST_SHIM_H
 #include <atomic>
 #include <cassert>
 #include <chrono>
@@ -1335,7 +1335,7 @@ void suite2FastReadAndPipelining() {
                                      fx.shngfw01.data(), fx.shngfw01.size(),
                                      wins, &winCnt, &dataWin, &dataRc, &fwRc) == TB376FC_UFS_OK);
     CHECK(winCnt == 2u && dataWin != nullptr && dataRc == TB376FC_UFS_OK && fwRc == TB376FC_UFS_OK);
-    CHECK(gGlobalUfsOwner->p0XferBytes == 262144u && gGlobalUfsOwner->p0Xfer2Virt != nullptr);
+    CHECK(gGlobalUfsOwner->ufsXferBytes == 262144u && gGlobalUfsOwner->ufsXfer2Virt != nullptr);
 
     // 2a. 64 KiB aligned read inside ext2 -> STRICTLY 1 UFS command (was 2 before!)
     {
@@ -1376,9 +1376,9 @@ void suite2FastReadAndPipelining() {
         // 3 blks (ext0) + 64 + 64 (ext1) + 64 + 64 + 64 + 61 (ext2) = 7 UFS commands (was 26+!)
         CHECK(env.readCmds - rBefore == 7ULL);
         CHECK(env.readPrdtPAs.size() == 7u);
-        // Verify ping-pong alternation between p0XferPhys and p0Xfer2Phys!
-        const uint64_t pa0 = gGlobalUfsOwner->p0XferPhys;
-        const uint64_t pa1 = gGlobalUfsOwner->p0Xfer2Phys;
+        // Verify ping-pong alternation between ufsXferPhys and ufsXfer2Phys!
+        const uint64_t pa0 = gGlobalUfsOwner->ufsXferPhys;
+        const uint64_t pa1 = gGlobalUfsOwner->ufsXfer2Phys;
         CHECK(pa0 != pa1);
         for (size_t i = 0; i < env.readPrdtPAs.size(); ++i) {
             CHECK(env.readPrdtPAs[i] == ((i % 2u == 0u) ? pa0 : pa1));
@@ -1460,8 +1460,8 @@ void suite3ZeroPreZeroAndCacheOrder() {
                                      nullptr, 0, nullptr, 0,
                                      wins, &winCnt, &dataWin, nullptr, nullptr) == TB376FC_UFS_OK);
 
-    // Poison p0XferVirt with 0xA5 and trace a single 4 KiB read!
-    std::memset(gGlobalUfsOwner->p0XferVirt, 0xA5u, 4096u);
+    // Poison ufsXferVirt with 0xA5 and trace a single 4 KiB read!
+    std::memset(gGlobalUfsOwner->ufsXferVirt, 0xA5u, 4096u);
     env.checkSentinelOnRead = true;
     env.expectedSentinel = 0xA5u;
     env.sentinelIntact = false;
@@ -1488,7 +1488,7 @@ void suite3ZeroPreZeroAndCacheOrder() {
     //    8: CACHE_FLUSH(ctrlPa + 0x480, 64)  -- Slot 0 RSP header post-DMA
     //    9: CACHE_FLUSH(xferPa, 4096)        -- Single post-DMA dc civac on read data!
     const uint64_t ctrlPa = gGlobalUfsOwner->ctrl.ctrlPhys;
-    const uint64_t xferPa = gGlobalUfsOwner->p0XferPhys;
+    const uint64_t xferPa = gGlobalUfsOwner->ufsXferPhys;
     CHECK(env.trace.size() == 10u);
     CHECK(env.trace[0].kind == TraceEvt::CACHE_FLUSH && env.trace[0].pa == ctrlPa && env.trace[0].bytes == 32u);
     CHECK(env.trace[1].kind == TraceEvt::CACHE_FLUSH && env.trace[1].pa == ctrlPa + 0x400u && env.trace[1].bytes == 656u);
@@ -1672,9 +1672,9 @@ void suite4AdaptivePollAndErrorQuiesce() {
     {
         SimUfsEnv env;
         ProvisionedFixture fx = provisionFixture(env);
-        // alloc 0 = ctrlVirt (4K), alloc 1 = transferVirt (64K), alloc 2 = p0XferVirt (try 256K -> fail, fallback 128K -> ok), alloc 3 = p0Xfer2Virt -> fail!
+        // alloc 0 = ctrlVirt (4K), alloc 1 = transferVirt (64K), alloc 2 = ufsXferVirt (try 256K -> fail, fallback 128K -> ok), alloc 3 = ufsXfer2Virt -> fail!
         env.failAllocBytesEq = 262144u;
-        env.failAllocAfterCount = 3; // Allow ctrlVirt, transferVirt, and 128K primary p0XferVirt; fail p0Xfer2Virt!
+        env.failAllocAfterCount = 3; // Allow ctrlVirt, transferVirt, and 128K primary ufsXferVirt; fail ufsXfer2Virt!
         IOService parent;
         Tb376fcUfsRoPlatformOps ops = makeOps(&env);
         Tb376fcUfsRoConfig cfg{};
@@ -1691,8 +1691,8 @@ void suite4AdaptivePollAndErrorQuiesce() {
         CHECK(tb376fc_ufs_create_host(&parent, &ops, simCacheClean, &cfg, false,
                                          nullptr, 0, nullptr, 0,
                                          wins, &winCnt, &dataWin, nullptr, nullptr) == TB376FC_UFS_OK);
-        CHECK(gGlobalUfsOwner->p0XferBytes == TB376FC_UFS_DATA_MAX_XFER_BYTES);
-        CHECK(gGlobalUfsOwner->p0Xfer2Virt == nullptr);
+        CHECK(gGlobalUfsOwner->ufsXferBytes == TB376FC_UFS_DATA_MAX_XFER_BYTES);
+        CHECK(gGlobalUfsOwner->ufsXfer2Virt == nullptr);
 
         std::vector<uint8_t> got(fx.osImg.size(), 0u);
         CHECK(runBlockIo(wins[0], kIODirectionIn, 0ULL, fx.osImg.size() / 512ULL, got.data(), got.size()) == kIOReturnSuccess);
@@ -2425,7 +2425,7 @@ void suite10FlushOrderingFallbackAndQuiesceGuards() {
         SimUfsEnv env;
         ProvisionedFixture fx = provisionFixture(env);
         env.failAllocBytesEq = 262144u;
-        env.failAllocAfterCount = 3; // Only ctrlVirt, transferVirt, and 128K slots[0].bufVirt -> p0WriteVirt == nullptr!
+        env.failAllocAfterCount = 3; // Only ctrlVirt, transferVirt, and 128K slots[0].bufVirt -> ufsWriteVirt == nullptr!
         IOService parent;
         Tb376fcUfsRoPlatformOps ops = makeOps(&env);
         Tb376fcUfsRoConfig cfg{};
@@ -2444,7 +2444,7 @@ void suite10FlushOrderingFallbackAndQuiesceGuards() {
                                          fx.shngdat1.data(), fx.shngdat1.size(),
                                          nullptr, 0,
                                          wins, &winCnt, &dataWin, &dataRc, &fwRc) == TB376FC_UFS_OK);
-        CHECK(gGlobalUfsOwner->p0WriteVirt == nullptr);
+        CHECK(gGlobalUfsOwner->ufsWriteVirt == nullptr);
         CHECK(gGlobalUfsOwner->slots[0].bufBytes == TB376FC_UFS_DATA_MAX_XFER_BYTES);
         CHECK(!gGlobalUfsOwner->slots[0].bufNeedsPreFlush);
 

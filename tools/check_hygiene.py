@@ -175,7 +175,72 @@ HYGIENE_RULES: tuple[tuple[str, str, re.Pattern[str]], ...] = (
         "internal phase suffix/prefix in identifier",
         re.compile(
             r"(?:(?<=[a-z0-9])(?<![A-Z])P(?:[5-9]|[1-3][0-9])(?=[A-Z_.\-/]|$))"
-            r"|(?:(?<![A-Za-z0-9])[Pp][1-3][0-9](?=[A-Z]))"
+            r"|(?:(?<![A-Za-z0-9_])[Pp](?:[5-9]|[1-3][0-9])(?=[A-Z]))"
+        ),
+    ),
+    (
+        "sprint-track-tag",
+        "internal development track tag",
+        re.compile(
+            r"(?<![A-Za-z0-9_])Track\s+"
+            r"(?:P\d+(?:-[A-Za-z0-9]+)?|\d+|Stage\s+[0-9A-Za-z]+|Bug\s+\d+|ZERO-GHOSTING)"
+            r"(?![A-Za-z0-9_])"
+        ),
+    ),
+    (
+        "phase-stage-tag",
+        "internal phase-stage or pillar tag",
+        re.compile(
+            r"(?<![A-Za-z0-9_])P\d+"
+            r"(?:[- ]Stage[- ]?\d+[a-z]?|\s+(?:Display\s+)?Pillar\s+\d+)"
+            r"(?![A-Za-z0-9_])"
+        ),
+    ),
+    (
+        "subsystem-phase-item",
+        "internal subsystem phase audit tag",
+        re.compile(
+            r"(?<![A-Za-z0-9_])"
+            r"(?:OTG|PWR|SENS|USB|BT|WIFI|AUD|CAM|GPU|UFS|VPU|IMU|HID|DISP|DPU|SD|CLK|TU|SHIM|TOUCH|KEYS|BL)"
+            r"-P\d+-\d+(?![A-Za-z0-9_])"
+        ),
+    ),
+    (
+        "phase-audit-item",
+        "internal phase audit item tag",
+        re.compile(
+            r"(?<![A-Za-z0-9_])P\d+-"
+            r"(?:CLK|TU|SHIM|CAM|BT|SD|WIFI|IMU|SNS|VPU|UFS|GPU|AUD|OTG|PWR|SENS|HID|TOUCH|KEYS|BL|DPU)"
+            r"-\d+(?![A-Za-z0-9_])"
+        ),
+    ),
+    (
+        "stage-letter-tag",
+        "internal bringup stage letter tag",
+        re.compile(r"(?<![A-Za-z0-9_])Stage\s+[AW]\d+(?:\.\d+)?(?![A-Za-z0-9_])"),
+    ),
+    (
+        "sprint-slice-log-tag",
+        "internal slice, batch, or legacy pack tag",
+        re.compile(
+            r"(?:(?<![A-Za-z0-9_])Slice\s+W\d+[A-Z]?-[A-Z0-9]+(?![A-Za-z0-9_]))"
+            r"|(?:\[tb376fc-[a-z0-9-]+\]\[(?:p[5-9]|batch\d+)\])"
+            r"|(?:\[tb376fc-(?:disp-p[5-9][a-z]?|p0-persist)\])"
+            r"|(?i:(?<![a-z0-9_])pack_unified_p\d+\.py(?![a-z0-9_]))"
+            r"|(?i:(?<![a-z0-9_])--with-p\d+-[a-z0-9-]+(?![a-z0-9_]))"
+        ),
+    ),
+    (
+        "internal-boot-seq",
+        "internal bringup boot-counter reference",
+        re.compile(r"(?<![A-Za-z0-9_])Boots?\s+(?:[5-9]\d|1\d\d)(?:\.\.\d+)?(?![A-Za-z0-9_])"),
+    ),
+    (
+        "phase-storage-macro",
+        "internal phase-prefixed storage macro",
+        re.compile(
+            r"(?<![A-Za-z0-9_])TB376FC_P[0-9]+_"
+            r"(?:ERR|FORMATS|HOST_SHIM|CANARY)[A-Z0-9_]*(?![A-Za-z0-9_])"
         ),
     ),
     (
@@ -199,6 +264,8 @@ HYGIENE_RULES: tuple[tuple[str, str, re.Pattern[str]], ...] = (
         "internal hardware run tag",
         re.compile(
             r"(?:(?<![A-Za-z0-9])[Rr](?:1[7-9]|2[0-9]|3[01])(?:[-_]?[A-Fa-f])?(?![A-Za-z0-9]))"
+            r"|(?:(?<![A-Za-z0-9])R[5-9]-[A-C](?![A-Za-z0-9]))"
+            r"|(?:(?<![A-Za-z0-9])Governor\s+W\d+(?![A-Za-z0-9]))"
             r"|(?:(?<![A-Za-z0-9])r\d+[a-f][-_](?:rot|cam|dp|e2e|sim|fast|live|prod|boot)(?![A-Za-z0-9]))"
             r"|(?i:(?<![A-Za-z0-9])r-oss\d+[a-z]?(?![A-Za-z0-9]))"
         ),

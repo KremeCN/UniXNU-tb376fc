@@ -798,7 +798,7 @@ static void testSuite11StandbyGlinkGateAndSubLuxAls() {
 }
 
 static void testSuite12AuditRegressionGuards() {
-    /* 1. P1-IMU-1: FastRPC handshake timeout guard (prevents S2Idle standby-pause wedge) */
+    /* 1. FastRPC handshake timeout guard (prevents S2Idle standby-pause wedge) */
     assert(tb376fc_imu_frpc_handshake_timed_out(0u, 1000ull, 20000ull, 10000ull) == 0); /* Idle */
     assert(tb376fc_imu_frpc_handshake_timed_out(5u, 1000ull, 20000ull, 10000ull) == 0); /* Running */
     assert(tb376fc_imu_frpc_handshake_timed_out(6u, 1000ull, 20000ull, 10000ull) == 0); /* Failed */
@@ -808,7 +808,7 @@ static void testSuite12AuditRegressionGuards() {
     assert(tb376fc_imu_frpc_handshake_timed_out(1u, 1000ull, 11000ull, 10000ull) == 1);
     assert(tb376fc_imu_frpc_handshake_timed_out(4u, 1000ull, 15000ull, 10000ull) == 1);
 
-    /* 2. P2-IMU-1: VFS scratch slot open-fd protection, unlink-while-open, accurate fwrite, & undersized outLens */
+    /* 2. VFS scratch slot open-fd protection, unlink-while-open, accurate fwrite, & undersized outLens */
     tb376fc_imu_apps_std::Server srv;
     srv.init();
     const char *p0 = "/mnt/vendor/persist/sensors/registry/registry/tmp0";
@@ -884,7 +884,7 @@ static void testSuite12AuditRegressionGuards() {
                         ibFtellBad.data(), static_cast<uint32_t>(ibFtellBad.size()),
                         outBuf.data(), static_cast<uint32_t>(outBuf.size()), &outLen) == tb376fc_imu_apps_std::kAeeEbadparm);
 
-    /* 3. P2-IMU-3: Defensive NULL / uint32 wrap / size_t overflow checks */
+    /* 3. Defensive NULL / uint32 wrap / size_t overflow checks */
     tb376fc_imu_frpc::UnpackedCall uc{};
     assert(!tb376fc_imu_frpc::unpackListenerInBufs((1u << 16), nullptr, 16u, &uc));
     const uint32_t oneLen = 4u;

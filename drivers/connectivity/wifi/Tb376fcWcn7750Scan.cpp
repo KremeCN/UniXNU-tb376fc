@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /*
  * Lenovo Xiaoxin Pad Pro 13 (Lenovo TB376FC, Qualcomm SM8735P / TUNAP)
- * Track P1-WiFi — Stage W2 CE SRNG, HTC, WMI Unified TLV & IEEE 802.11 2.4G/5G AP Scan Parser.
+ * WCN7750 Wi-Fi — CE SRNG, HTC, WMI Unified TLV & IEEE 802.11 2.4G/5G AP Scan Parser.
  *
  * Verified against stock qca_cld3_wcn7750.ko:
  *   - CE SRNG descriptors (ce_send_nolock_srng, ce_recv_buf_enqueue_srng, ce_completed_recv_next_nolock_srng)
@@ -98,7 +98,7 @@ static void formatSsidDisplay(
     char out_str[TB376FC_WIFI_MAX_SSID_DISPLAY]) {
     if (hidden || len == 0u) {
         static const char kHidden[] = "<hidden>";
-        p7Copy(out_str, kHidden, sizeof(kHidden));
+        wcnCopy(out_str, kHidden, sizeof(kHidden));
         return;
     }
     size_t outPos = 0u;
@@ -330,7 +330,7 @@ extern "C" size_t tb376fc_wifi_htc_build_connect_service_ex(
     if (!out_pkt || out_cap < 16u) {
         return 0u;
     }
-    p7Zero(out_pkt, 16u);
+    wcnZero(out_pkt, 16u);
     out_pkt[0] = TB376FC_WIFI_HTC_EP_CTRL;
     out_pkt[1] = 0u;
     wrLe16(out_pkt + 2u, 8u);
@@ -365,7 +365,7 @@ extern "C" size_t tb376fc_wifi_htc_build_setup_complete_ex(
     if (!out_pkt || out_cap < 20u) {
         return 0u;
     }
-    p7Zero(out_pkt, 20u);
+    wcnZero(out_pkt, 20u);
     out_pkt[0] = TB376FC_WIFI_HTC_EP_CTRL;
     out_pkt[1] = 0u;
     wrLe16(out_pkt + 2u, 12u);
@@ -468,7 +468,7 @@ extern "C" size_t tb376fc_wifi_htt_build_ver_req(
     if (!out_htc_htt || out_cap < 12u) {
         return 0u;
     }
-    p7Zero(out_htc_htt, 12u);
+    wcnZero(out_htc_htt, 12u);
     out_htc_htt[0] = htt_ep;
     out_htc_htt[1] = 0u;
     wrLe16(out_htc_htt + 2u, 4u);
@@ -493,7 +493,7 @@ extern "C" size_t tb376fc_wifi_htt_build_sring_setup(
     if (!out_htc_htt || out_cap < 64u) {
         return 0u;
     }
-    p7Zero(out_htc_htt, 64u);
+    wcnZero(out_htc_htt, 64u);
     out_htc_htt[0] = htt_ep;
     out_htc_htt[1] = 0u;
     wrLe16(out_htc_htt + 2u, 56u);
@@ -528,7 +528,7 @@ extern "C" size_t tb376fc_wifi_htt_build_rx_ring_cfg(
     if (!out_htc_htt || out_cap < 120u) {
         return 0u;
     }
-    p7Zero(out_htc_htt, 120u);
+    wcnZero(out_htc_htt, 120u);
     out_htc_htt[0] = htt_ep;
     out_htc_htt[1] = 0u;
     wrLe16(out_htc_htt + 2u, 112u);
@@ -573,7 +573,7 @@ extern "C" size_t tb376fc_wifi_wmi_build_init_cmd(
     if (totalBytes > out_cap) {
         return 0u;
     }
-    p7Zero(out_htc_wmi, totalBytes);
+    wcnZero(out_htc_wmi, totalBytes);
     out_htc_wmi[0] = ctx->htc_wmi_ep;
     out_htc_wmi[1] = TB376FC_WIFI_HTC_FLAG_NEED_CRED_UPD;
     wrLe16(out_htc_wmi + 2u, static_cast<uint16_t>(wmiPayloadBytes));
@@ -664,7 +664,7 @@ extern "C" size_t tb376fc_wifi_wmi_build_pdev_set_param_cmd(
     if (!out_htc_wmi || totalBytes > out_cap) {
         return 0u;
     }
-    p7Zero(out_htc_wmi, totalBytes);
+    wcnZero(out_htc_wmi, totalBytes);
     out_htc_wmi[0] = htc_ep;
     out_htc_wmi[1] = TB376FC_WIFI_HTC_FLAG_NEED_CRED_UPD;
     wrLe16(out_htc_wmi + 2u, 20u); /* 4B cmd_id + 16B TLV */
@@ -690,7 +690,7 @@ extern "C" size_t tb376fc_wifi_wmi_build_set_country_cmd(
     if (!country_code || !out_htc_wmi || totalBytes > out_cap) {
         return 0u;
     }
-    p7Zero(out_htc_wmi, totalBytes);
+    wcnZero(out_htc_wmi, totalBytes);
     out_htc_wmi[0] = htc_ep;
     out_htc_wmi[1] = TB376FC_WIFI_HTC_FLAG_NEED_CRED_UPD;
     wrLe16(out_htc_wmi + 2u, 16u); /* 4B cmd_id + 12B TLV */
@@ -717,7 +717,7 @@ extern "C" size_t tb376fc_wifi_wmi_build_vdev_set_param_cmd(
     if (!out_htc_wmi || totalBytes > out_cap) {
         return 0u;
     }
-    p7Zero(out_htc_wmi, totalBytes);
+    wcnZero(out_htc_wmi, totalBytes);
     out_htc_wmi[0] = htc_ep;
     out_htc_wmi[1] = TB376FC_WIFI_HTC_FLAG_NEED_CRED_UPD;
     wrLe16(out_htc_wmi + 2u, 20u); /* 4B cmd_id + 16B TLV */
@@ -744,7 +744,7 @@ extern "C" size_t tb376fc_wifi_wmi_build_vdev_create_cmd(
     if (!mac_addr || !out_htc_wmi || totalBytes > out_cap) {
         return 0u;
     }
-    p7Zero(out_htc_wmi, totalBytes);
+    wcnZero(out_htc_wmi, totalBytes);
     out_htc_wmi[0] = htc_ep;
     out_htc_wmi[1] = TB376FC_WIFI_HTC_FLAG_NEED_CRED_UPD;
     wrLe16(out_htc_wmi + 2u, static_cast<uint16_t>(wmiPayloadBytes));
@@ -795,7 +795,7 @@ extern "C" size_t tb376fc_wifi_wmi_build_scan_chan_list_cmd(
     if (totalBytes > out_cap) {
         return 0u;
     }
-    p7Zero(out_htc_wmi, totalBytes);
+    wcnZero(out_htc_wmi, totalBytes);
     out_htc_wmi[0] = htc_ep;
     out_htc_wmi[1] = TB376FC_WIFI_HTC_FLAG_NEED_CRED_UPD;
     wrLe16(out_htc_wmi + 2u, static_cast<uint16_t>(wmiPayloadBytes));
@@ -846,7 +846,7 @@ extern "C" size_t tb376fc_wifi_wmi_build_start_scan_cmd(
     /* Pure Passive Beacon Scan when no explicit SSID probe is requested:
      *   send_scan_start_cmd_tlv @ 0x137b2c..0x137b34 confirms scan_ctrl_flags bit 0 (0x1) = WMI_SCAN_FLAG_PASSIVE,
      *   bit 1 (0x2) = WMI_SCAN_ADD_BCAST_PROBE_REQ (cleared!). 130ms passive dwell > 102.4ms AP Beacon interval,
-     *   num_ssids=0, n_probes=0 -> skips wal_tx_send_hwq (Boot 148 line) and delivers Beacons inline via
+     *   num_ssids=0, n_probes=0 -> skips wal_tx_send_hwq (firmware TX path) and delivers Beacons inline via
      *   WMI_MGMT_RX_EVENTID (0x7001, TAG 0x002c) over CE2! */
     const bool passiveScan = (!opt_ssid || opt_ssid_len == 0u);
     const uint32_t numSsids = passiveScan ? 0u : 1u;
@@ -859,7 +859,7 @@ extern "C" size_t tb376fc_wifi_wmi_build_start_scan_cmd(
     if (totalBytes > out_cap) {
         return 0u;
     }
-    p7Zero(out_htc_wmi, totalBytes);
+    wcnZero(out_htc_wmi, totalBytes);
     out_htc_wmi[0] = htc_ep;
     out_htc_wmi[1] = TB376FC_WIFI_HTC_FLAG_NEED_CRED_UPD;
     wrLe16(out_htc_wmi + 2u, static_cast<uint16_t>(wmiPayloadBytes));
@@ -905,7 +905,7 @@ extern "C" size_t tb376fc_wifi_wmi_build_start_scan_cmd(
     off += 4u;
     if (numSsids > 0u && opt_ssid && opt_ssid_len > 0u) {
         wrLe32(wmi + off, opt_ssid_len);
-        p7Copy(wmi + off + 4u, opt_ssid, opt_ssid_len);
+        wcnCopy(wmi + off + 4u, opt_ssid, opt_ssid_len);
     }
     off += ssidArrBytes;
 
@@ -987,7 +987,7 @@ extern "C" void tb376fc_wifi_scan_table_init(Tb376fcWifiScanTable *tbl) {
     if (!tbl) {
         return;
     }
-    p7Zero(tbl, sizeof(*tbl));
+    wcnZero(tbl, sizeof(*tbl));
 }
 
 extern "C" int tb376fc_wifi_parse_80211_mgmt_bss(
@@ -1030,7 +1030,7 @@ extern "C" int tb376fc_wifi_parse_80211_mgmt_bss(
     bool sawSsid = false;
     bool hiddenSsid = true;
     uint8_t ssidRaw[TB376FC_WIFI_MAX_SSID_BYTES];
-    p7Zero(ssidRaw, sizeof(ssidRaw));
+    wcnZero(ssidRaw, sizeof(ssidRaw));
     uint8_t ssidLen = 0u;
     uint8_t dsChan = 0u;
     uint8_t htChan = 0u;
@@ -1083,7 +1083,7 @@ extern "C" int tb376fc_wifi_parse_80211_mgmt_bss(
             const uint8_t totalRsn = static_cast<uint8_t>(
                 (static_cast<size_t>(ieLen) + 2u <= sizeof(rsnCopy)) ? (ieLen + 2u) : 0u);
             if (totalRsn > 0u) {
-                p7Copy(rsnCopy, frame + pos, totalRsn);
+                wcnCopy(rsnCopy, frame + pos, totalRsn);
                 rsnCopyLen = totalRsn;
             }
         } else if (ieId == 221u && ieLen >= 4u) {
@@ -1120,7 +1120,7 @@ extern "C" int tb376fc_wifi_parse_80211_mgmt_bss(
     /* Deduplicate by BSSID (or replace weakest entry when table is full) */
     Tb376fcWifiApEntry *ent = nullptr;
     for (uint32_t i = 0u; i < tbl->count; ++i) {
-        if (p7Cmp(tbl->aps[i].bssid, bssid, 6u) == 0) {
+        if (wcnCmp(tbl->aps[i].bssid, bssid, 6u) == 0) {
             ent = &tbl->aps[i];
             break;
         }
@@ -1146,8 +1146,8 @@ extern "C" int tb376fc_wifi_parse_80211_mgmt_bss(
     }
 
     if (isNew) {
-        p7Zero(ent, sizeof(*ent));
-        p7Copy(ent->bssid, bssid, 6u);
+        wcnZero(ent, sizeof(*ent));
+        wcnCopy(ent->bssid, bssid, 6u);
         ent->rssi_dbm = rx_rssi_dbm;
         ent->hidden_ssid = true;
         formatSsidDisplay(nullptr, 0u, true, ent->ssid_utf8);
@@ -1156,9 +1156,9 @@ extern "C" int tb376fc_wifi_parse_80211_mgmt_bss(
     }
 
     if (isNew || (ent->hidden_ssid && !hiddenSsid)) {
-        p7Zero(ent->ssid_raw, sizeof(ent->ssid_raw));
+        wcnZero(ent->ssid_raw, sizeof(ent->ssid_raw));
         if (ssidLen > 0u) {
-            p7Copy(ent->ssid_raw, ssidRaw, ssidLen);
+            wcnCopy(ent->ssid_raw, ssidRaw, ssidLen);
         }
         ent->ssid_len = ssidLen;
         ent->hidden_ssid = hiddenSsid;
@@ -1179,7 +1179,7 @@ extern "C" int tb376fc_wifi_parse_80211_mgmt_bss(
         ent->pmf_capable = pmfCap;
         ent->pmf_required = pmfReq;
         if (rsnCopyLen > 0u) {
-            p7Copy(ent->rsn_ie, rsnCopy, rsnCopyLen);
+            wcnCopy(ent->rsn_ie, rsnCopy, rsnCopyLen);
             ent->rsn_ie_len = rsnCopyLen;
         }
     }
@@ -1193,13 +1193,13 @@ extern "C" void tb376fc_wifi_scan_table_sort(Tb376fcWifiScanTable *tbl) {
     }
     for (uint32_t i = 1u; i < tbl->count; ++i) {
         Tb376fcWifiApEntry key;
-        p7Copy(&key, &tbl->aps[i], sizeof(key));
+        wcnCopy(&key, &tbl->aps[i], sizeof(key));
         uint32_t j = i;
         while (j > 0u && tbl->aps[j - 1u].rssi_dbm < key.rssi_dbm) {
-            p7Copy(&tbl->aps[j], &tbl->aps[j - 1u], sizeof(key));
+            wcnCopy(&tbl->aps[j], &tbl->aps[j - 1u], sizeof(key));
             --j;
         }
-        p7Copy(&tbl->aps[j], &key, sizeof(key));
+        wcnCopy(&tbl->aps[j], &key, sizeof(key));
     }
 }
 
@@ -1315,7 +1315,7 @@ extern "C" int tb376fc_wifi_wmi_handle_rx_pkt(
                         break;
                     }
                     Tb376fcWifiHostMemReq *req = &ctx->mem_reqs[ctx->num_mem_reqs++];
-                    p7Zero(req, sizeof(*req));
+                    wcnZero(req, sizeof(*req));
                     req->req_id = rdLe32(body + ip + 4u);
                     req->unit_size = rdLe32(body + ip + 8u);
                     req->mem_caps = rdLe32(body + ip + 12u);
@@ -1360,7 +1360,7 @@ extern "C" int tb376fc_wifi_wmi_handle_rx_pkt(
                     if (fwMac[i] != 0u) any = true;
                 }
                 if (any && (fwMac[0] & 0x01u) == 0u) {
-                    p7Copy(ctx->sta_mac, fwMac, 6u);
+                    wcnCopy(ctx->sta_mac, fwMac, 6u);
                 }
             }
         }

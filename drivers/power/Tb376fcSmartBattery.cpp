@@ -798,7 +798,7 @@ extern "C" int tb376fc_pwr_decode_qbg_ibat_ma(uint8_t loByte, uint8_t hiByte, in
     if (u16 == 0x7fffU || u16 == 0x8000U) {
         return TB376FC_PWR_ERR_HW_ABSENT;
     }
-    // Live silicon verified (Boots 153 & 154 + qpnp-qbg.c hardware sense polarity):
+    // Live silicon verified (SM8735P + qpnp-qbg.c hardware sense polarity):
     // PM7550BA QBG_MAIN 0x4f94..0x4f95 reports NEGATIVE signed 16-bit codes while CHARGING
     // (e.g. -812 at 4019 mV charge lift, -775 at 4014 mV charge lift, -47 at 3986 mV trickle)
     // and POSITIVE codes while DISCHARGING. Negate to normalize to Apple/ADSP convention:
@@ -3939,7 +3939,7 @@ void Tb376fcSmartBattery::pollAdspBattmgrGlink(uint32_t elapsedMs) {
     }
 
     // Drain replies from shared side-channel ring across bounded short slices (<= 40 ms total).
-    // PWR-P2-1: On the initial burst (glinkPollCycles_ == 1) or while USB is online before
+    // GLINK drain early-stop policy: on the initial burst (glinkPollCycles_ == 1) or while USB is online before
     // kFastUsbProps (USB_VOLT_NOW + USB_CURR_MAX/ICL) arrive, drain the full 40 ms window
     // instead of breaking early at gotOk >= 8 (eliminates transient 0W/1W initial publish).
     uint8_t rxBuf[256];

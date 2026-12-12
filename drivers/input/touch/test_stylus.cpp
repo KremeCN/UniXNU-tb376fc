@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Host C++17 ASan+UBSan Unit Test Suite (12 Suites) for Track S1 Active Stylus (Lenovo AP501U / NT36536).
+// Host C++17 ASan+UBSan Unit Test Suite (15 Suites) for Active Stylus (Lenovo AP501U / NT36536).
 #include "Tb376fcStylus.h"
 #include "Tb376fcTouchFilter.h"
 
@@ -826,6 +826,6 @@ int main() {
     testSuite13ZeroOffsetFullGridParity();
     testSuite14Rev4PalmAreaDeferAndMultiCancel();
     testSuite15DockSpiLockAndOrderingGate();
-    std::printf("PASS [test_stylus]: all 15 Track S1 AP501U stylus suites passed (ASan+UBSan)!\n");
+    std::printf("PASS [test_stylus]: all 15 AP501U stylus suites passed (ASan+UBSan)!\n");
     return 0;
 }

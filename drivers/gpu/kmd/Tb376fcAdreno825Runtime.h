@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Lenovo Xiaoxin Pad Pro 13 (Lenovo TB376FC, Qualcomm SM8735 / Adreno 825 Gen8.6.0)
-// Track 1 (v8): Production Adreno 825 KMD + TZ PAS Zap Loader (pas_id=13) +
+// Production Adreno 825 KMD + TZ PAS Zap Loader (pas_id=13) +
 // Upgraded CCU/UCHE RB0 Epilogue + Multi-Client NativeAdrenoABI + GpuScanoutClient Bridge
 #ifndef TB376FC_ADRENO825_RUNTIME_H
 #define TB376FC_ADRENO825_RUNTIME_H

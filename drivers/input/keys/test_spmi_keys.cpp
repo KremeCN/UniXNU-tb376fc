@@ -64,7 +64,7 @@ struct MockSpmiBus {
         std::memset(lastRdata, 0, sizeof(lastRdata));
         std::memset(lastStatus, 0, sizeof(lastStatus));
         hwVersion = 0x70020000U;
-        // Hardware-verified Stage-4 TB376FC mappings:
+        // Hardware-verified TB376FC SPMI mappings:
         // PMK8550 PON_HLOS: PPID 0x0013 -> APID 0x0003, idle RT_STS = 0x10
         // PMXR2230 GPIO6:   PPID 0x018D -> APID 0x0023, idle RT_STS = 0x01 (active-low)
         apidMap[0x0003U] = (static_cast<uint32_t>(TB376FC_SPMI_PPID_PON) << 8) | 0x01U;

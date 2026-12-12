@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Lenovo Xiaoxin Pad Pro 13 (Lenovo TB376FC, Qualcomm SM8735 / TUNAP)
-// Track 11: Sensors & HID Peripherals (Hall SmartCover, NT36536 Stylus, QSH Accel/Gyro/ALS, Pogo Kbd)
+// Sensors & HID Peripherals (Hall SmartCover, NT36536 Stylus, QSH Accel/Gyro/ALS, Pogo Kbd)
 // Target: iPadOS 27.0.1 (24A446, xnu-12377.121.6, arm64e), -mgeneral-regs-only (0 FP/SIMD).
 
 #ifndef TB376FC_HID2_HOST_TEST
@@ -3895,7 +3895,7 @@ void hid2PollThreadMain(void *arg, wait_result_t) {
                         doSbOrientSync = true;
                     }
                 }
-                // SENS-P2-1: Skip redundant 16.7 Hz dithered accel+gyro emission whenever live 20 Hz QSH
+                // Redundant-IMU suppression: skip 16.7 Hz dithered accel+gyro emission whenever live 20 Hz QSH
                 // is actively delivering real samples (<= 250 ms fresh). Automatically falls back to
                 // keepalive emission if QSH ever goes silent > 250 ms while awake.
                 if (!doLiveRearm && !doSbOrientSync &&
@@ -4091,7 +4091,7 @@ void hid2PollThreadMain(void *arg, wait_result_t) {
             if (oaRef) oaRef->release();
         }
 
-        // Standby Power (IMU-SENS-SLEEP-01) + SENS-P2-1:
+        // Standby power & awake cadence policy:
         // Single interruptible IOLockSleepDeadline for BOTH standby (15000 ms, 0.067 Hz) AND awake
         // (20 ms pre-QSH / 50 ms GPIO-Hall / 100 ms QSH-live -> eliminates 100 Hz 10 ms slicing!).
         const bool panelOnSleep = (&tb376fc_display_panel_powered != nullptr)
@@ -4186,7 +4186,7 @@ int tb376fc_hid2_apply_display_rotation_dt(void) {
 
     IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
     if (!chosen) {
-        IOLog("[tb376fc-hid2] P9 display-rotation: /chosen missing (want=%u)\n", targetRot);
+        IOLog("[tb376fc-hid2] display-rotation: /chosen missing (want=%u)\n", targetRot);
         return TB376FC_HID2_ERR_IO;
     }
     uint32_t oldRot = 0U;

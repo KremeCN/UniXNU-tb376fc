@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Lenovo Xiaoxin Pad Pro 13 (Lenovo TB376FC, Qualcomm SM8735):
-// P9 Hardened AppleARMBacklight-compatible IOService exposing dual-I2C AW99706 (0x76)
+// Hardened AppleARMBacklight-compatible IOService exposing dual-I2C AW99706 (0x76)
 // backlight control to iPadOS 27 (24A446) CoreBrightness / Control Center / Settings.
 //
-// P9 Issue #6b Root-Cause Fixes (on top of P8 + ):
+// Backlight Resilience & Auto-Dim Root-Cause Fixes:
 //   1. Non-zero IODisplayParameters["brightness"]["value"] invariant across sleep,
 //      minimum brightness, and respring — prevents CoreBrightness
 //      _DisplayCreateWithCapabilitiesAndID from latching displayOn=0/backlightPowered=0
@@ -64,7 +64,7 @@ volatile uint32_t tb376fc_bl_svc_boot_clamped = 0u;
 volatile uint32_t tb376fc_bl_svc_user_ctrl = 0u;
 volatile uint32_t tb376fc_bl_svc_boot_floor = TB376FC_DISP_BL_DEFAULT_LEVEL;
 
-// P9 telemetry counters
+// Backlight resilience telemetry counters
 volatile uint32_t tb376fc_bl_svc_slider_changes = 0u;
 volatile uint32_t tb376fc_bl_svc_client_reopens = 0u;
 volatile uint32_t tb376fc_bl_svc_pwr_heals = 0u;
@@ -556,7 +556,7 @@ bool Tb376fcBacklightBase::init(OSDictionary *properties) {
 }
 
 void Tb376fcBacklightBase::publishDisplayParameters(uint32_t publishLevel, uint32_t hwLevel) {
-    // P9 invariant: NEVER publish 0 into IODisplayParameters["brightness"]["value"]!
+    // Brightness invariant: NEVER publish 0 into IODisplayParameters["brightness"]["value"]!
     const uint32_t safeLevel = (publishLevel >= TB376FC_DISP_BL_MIN_PUBLISH_LEVEL)
         ? publishLevel
         : ((publishLevel == 0u) ? TB376FC_DISP_BL_DEFAULT_LEVEL : TB376FC_DISP_BL_MIN_PUBLISH_LEVEL);
@@ -1125,7 +1125,7 @@ extern "C" int tb376fc_backlight_service_start(void) {
     __atomic_store_n(&gBlSvc, svc, __ATOMIC_RELEASE);
     tb376fc_bl_svc_registered = 1u;
     const uint32_t regLvl = tb376fc_bl_level ? static_cast<uint32_t>(tb376fc_bl_level) : TB376FC_DISP_BL_DEFAULT_LEVEL;
-    IOLog("[tb376fc-bl-svc] registered AppleARMBacklight (p9 spoof=%u meta=%p lvl=%u sld=%u flr=%u)\n",
+    IOLog("[tb376fc-bl-svc] registered AppleARMBacklight (spoof=%u meta=%p lvl=%u sld=%u flr=%u)\n",
           static_cast<unsigned>(tb376fc_bl_svc_meta_spoofed),
           reinterpret_cast<const void *>(appleMeta),
           static_cast<unsigned>(regLvl),

@@ -306,7 +306,7 @@ int main(void) {
             assert(retries == 0u);
         }
 
-        /* P1-1: WMI_ROAM_EVENTID (0xb001) wire parser, BMISS debounce, teardown plan & scan eviction */
+        /* Roam & BMISS: WMI_ROAM_EVENTID (0xb001) wire parser, BMISS debounce, teardown plan & scan eviction */
         {
             uint8_t roam_pkt[40];
             uint32_t vdev = 99u, reason = 0u, notif = 0u;

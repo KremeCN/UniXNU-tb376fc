@@ -42,6 +42,9 @@ class TestCheckHygiene(unittest.TestCase):
             "/* Placeholder command: fastboot -s <serial> boot boot.img_template */",
             "/* Placeholder command: adb -s $DEVICE_SERIAL shell uname -a */",
             "/* Waveforms and wavetables for audio DSP, phase-locked loop (PLL) */",
+            "/* Qualcomm DP P0 hardware registers: p0Ctrl, p0IntfCfg, p0DtoCtrl, p0Stream */",
+            "/* Hardware macros & SoC terms: TB376FC_DP_P0_STREAM_CTRL, TB376FC_DP_P0_INTF_CONFIG, M31, NIST P-256 */",
+            "/* Architecture terms: SMMU Stage-1, Gunyah EL2 Stage-2, USB Tier-1/Tier-2 Hub, 2-stage latch */",
         ]
         joined = "\n".join(clean_samples)
         violations = check_hygiene.scan_text(joined, "drivers/gpu/adreno_rbbm.cpp")
@@ -81,6 +84,32 @@ class TestCheckHygiene(unittest.TestCase):
             ("checked " + "r" + "3b-rot capture", "run-tag"),
             ("verified " + "R" + "-OSS10 image", "run-tag"),
             ("checked " + "r" + "-oss7b smoke", "run-tag"),
+            ("scenario " + "R" + "5-C active", "run-tag"),
+            ("PASS: " + "Governor " + "W4 ok", "run-tag"),
+            ("// " + "Track " + "P7: pool accounting", "sprint-track-tag"),
+            ("// " + "Track " + "P1-BT: scanner", "sprint-track-tag"),
+            ("// " + "Track " + "11: sensors", "sprint-track-tag"),
+            ("// " + "P2-" + "Stage2 fix", "phase-stage-tag"),
+            ("// " + "P3 " + "Stage 3b llcc", "phase-stage-tag"),
+            ("// " + "P8 " + "Pillar 2 guard", "phase-stage-tag"),
+            ("inline bool " + "p" + "7StartsWithCaseInsensitive(const char *a);", "phase-tag-symbol"),
+            ("struct " + "P" + "7MmioWin {};", "phase-tag-symbol"),
+            ("// " + "OTG-" + "P0-1 port power", "subsystem-phase-item"),
+            ("// " + "OTG-" + "P1-2 trace bridge", "subsystem-phase-item"),
+            ("// " + "PWR-" + "P2-1 drain policy", "subsystem-phase-item"),
+            ("// " + "P1-" + "CLK-1 sentinel", "phase-audit-item"),
+            ("// " + "P1-" + "TU-1 teardown", "phase-audit-item"),
+            ("// " + "P2-" + "SHIM-1 wrapper", "phase-audit-item"),
+            ("/* " + "Stage " + "W2 BAR mapped */", "stage-letter-tag"),
+            ("/* " + "Stage " + "A1 Dual-PAS */", "stage-letter-tag"),
+            ("// " + "Slice " + "W2A-GPU suite", "sprint-slice-log-tag"),
+            ('IOLog("[tb376fc-' + 'bt][' + 'p7] ok");', "sprint-slice-log-tag"),
+            ('IOLog("[tb376fc-' + 'bt][' + 'batch3] ok");', "sprint-slice-log-tag"),
+            ("wired into pack_" + "unified_p7.py", "sprint-slice-log-tag"),
+            ("flag --with-" + "p1-wifi enabled", "sprint-slice-log-tag"),
+            ("// calibrated from " + "Boot " + "64", "internal-boot-seq"),
+            ("// verified in " + "Boots " + "141..146", "internal-boot-seq"),
+            ("return TB376FC_" + "P0_ERR_SHNGDAT_FORMAT;", "phase-storage-macro"),
         ]
         for sample, expected_rule in cases:
             with self.subTest(sample=sample):

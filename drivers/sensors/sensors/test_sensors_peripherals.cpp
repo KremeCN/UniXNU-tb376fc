@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Host C++17 ASan+UBSan test suite for Track 11 (Tb376fcSensorsAndPeripherals).
+// Host C++17 ASan+UBSan test suite for Sensors & HID Peripherals (Tb376fcSensorsAndPeripherals).
 
 #include "Tb376fcSensorsAndPeripherals.h"
 
@@ -532,7 +532,7 @@ void testStandbySleepAndSubLuxAlsMlux() {
     CHECK(st.illuminanceMlux == TB376FC_HID2_QSH_ALS_MAX_MLUX);
     CHECK(st.illuminanceLux == 200000U);
 
-    // 4. SENS-P2-1: Extended awake cadence & redundant live-QSH accel+gyro suppression
+    // 4. Extended awake cadence & redundant live-QSH accel+gyro suppression
     //    Standby OFF path preserves exact 15000 ms regardless of QSH/Hall state
     CHECK(tb376fc_hid2_poll_sleep_ms_ex(0U, 1U, 20U, 1U, 1U, 1U, 0U) == TB376FC_HID2_STANDBY_SLEEP_MS);
     CHECK(tb376fc_hid2_poll_sleep_ms_ex(0U, 1U, 20U, 0U, 0U, 0U, 1U) == TB376FC_HID2_STANDBY_SLEEP_MS);
@@ -1471,7 +1471,7 @@ void testPogoHotUnplugAdoptGuard() {
 }
 
 void testCombinedQshAtomicReject() {
-    // P2-SNS-3: MSG_COMBINED with valid IMU payload + sentinel ALS (0xFFFFFFFF) must fail
+    // Sentinel ALS rejection: MSG_COMBINED with valid IMU payload + sentinel ALS (0xFFFFFFFF) must fail
     // atomically without partially mutating prior accel/gyro/orientation fields.
     Tb376fcHid2QshState st{};
     tb376fc_hid2_qsh_init(&st);

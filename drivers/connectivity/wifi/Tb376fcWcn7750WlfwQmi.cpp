@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /*
  * Lenovo Xiaoxin Pad Pro 13 (Lenovo TB376FC, Qualcomm SM8735P / TUNAP)
- * Track P1-WiFi — Stage W1 Guard, Boot-Arg Parser, QRTR v1/v2(ver=3) Codec & Exact QMI WLFW (0x45).
+ * WCN7750 Wi-Fi — Guard, Boot-Arg Parser, QRTR v1/v2(ver=3) Codec & Exact QMI WLFW (0x45).
  *
  * Verified byte-for-byte against stock Lenovo TB376FC Android 15 (6.6.56) modules:
  *   - qrtr.ko (qrtr_endpoint_post: ver=1 32B hdr, ver=3 16B hdr, 4B padded frame, 20B ctrl_pkt)
@@ -192,7 +192,7 @@ extern "C" bool tb376fc_wifi_extract_boot_arg_str(
     if (!boot_args || !key || !out_buf || out_cap == 0u) {
         return false;
     }
-    const size_t klen = p7StrLen(key);
+    const size_t klen = wcnStrLen(key);
     if (klen == 0u) {
         return false;
     }
@@ -300,7 +300,7 @@ extern "C" Tb376fcWifiBootMode tb376fc_wifi_resolve_boot_mode(const char *boot_a
     if (stageMode != TB376FC_WIFI_MODE_OFF) {
         return stageMode;
     }
-    /* Legacy tb376fc-wifi-probe=1 (present in P5 base args) triggers harmless RO probe only when no active stage is requested */
+    /* Legacy tb376fc-wifi-probe=1 (legacy base args) triggers harmless RO probe only when no active stage is requested */
     if (tb376fc_wifi_extract_boot_arg_str(boot_args, "tb376fc-wifi-probe", val, sizeof(val)) &&
         val[0] != '\0' && !(val[0] == '0' && val[1] == '\0')) {
         return TB376FC_WIFI_MODE_PROBE;
@@ -356,7 +356,7 @@ extern "C" int tb376fc_wifi_parse_persist_mac(
                 }
             }
             if (nonZero && (parsed[0] & 0x01u) == 0u) {
-                p7Copy(out_mac, parsed, 6u);
+                wcnCopy(out_mac, parsed, 6u);
                 return TB376FC_WIFI_OK;
             }
         }
@@ -374,7 +374,7 @@ extern "C" int tb376fc_wifi_parse_persist_mac(
             }
         }
         if (nonZero && !allFf && (buf[0] & 0x01u) == 0u) {
-            p7Copy(out_mac, buf, 6u);
+            wcnCopy(out_mac, buf, 6u);
             return TB376FC_WIFI_OK;
         }
     }
@@ -421,8 +421,8 @@ extern "C" size_t tb376fc_wifi_qrtr_pack_dual(
         wrLe16(out_buf + 10u, sp16);
         wrLe16(out_buf + 12u, static_cast<uint16_t>(dst_node & 0xffffu));
         wrLe16(out_buf + 14u, dp16);
-        p7Zero(out_buf + 16u, alignedPayload);
-        p7Copy(out_buf + 16u, payload, payload_len);
+        wcnZero(out_buf + 16u, alignedPayload);
+        wcnCopy(out_buf + 16u, payload, payload_len);
         return total;
     }
     /* QRTR_PROTO_VER_1 (ver == 1): 32-byte header + 4B-padded payload */
@@ -438,8 +438,8 @@ extern "C" size_t tb376fc_wifi_qrtr_pack_dual(
     wrLe32(out_buf + 20u, static_cast<uint32_t>(payload_len));
     wrLe32(out_buf + 24u, dst_node);
     wrLe32(out_buf + 28u, dst_port);
-    p7Zero(out_buf + 32u, alignedPayload);
-    p7Copy(out_buf + 32u, payload, payload_len);
+    wcnZero(out_buf + 32u, alignedPayload);
+    wcnCopy(out_buf + 32u, payload, payload_len);
     return total;
 }
 
@@ -548,7 +548,7 @@ extern "C" void tb376fc_wifi_wlfw_init(Tb376fcWifiWlfwSession *sess) {
     if (!sess) {
         return;
     }
-    p7Zero(sess, sizeof(*sess));
+    wcnZero(sess, sizeof(*sess));
     sess->state = TB376FC_WIFI_WLFW_IDLE;
     sess->qrtr_local_node = 1u;
     sess->qrtr_local_port = 0x4001u;
@@ -617,7 +617,7 @@ extern "C" int tb376fc_wifi_wlfw_encode_host_cap(
     qmiPutU8(&w, 0x25u, 1u);  /* mlo_num_chips */
     uint8_t *chipInfo = qmiAllocTlv(&w, 0x26u, 18u); /* 3 * 6B static array (icnss2.ko:0x160b4..0x160cc for 0x7750) */
     if (chipInfo) {
-        p7Zero(chipInfo, 18u);
+        wcnZero(chipInfo, 18u);
         chipInfo[0] = 0u; /* chip_id */
         chipInfo[1] = 1u; /* num_local_links */
         chipInfo[2] = 0u; /* hw_link_id[0] */
@@ -625,7 +625,7 @@ extern "C" int tb376fc_wifi_wlfw_encode_host_cap(
         chipInfo[4] = 1u; /* valid_mlo_link_id[0] (icnss2.ko:0x160cc strb w9=1 at +0x14b) */
         chipInfo[5] = 0u; /* valid_mlo_link_id[1] */
     }
-    /* Exact stock Android TB376FC icnss2.ko (debugfs-p3-extra.txt L322..327, icnss2.ko:0x5f54..0x6040 + 0x161b4..0x165a4,
+    /* Exact stock Android TB376FC icnss2.ko (stock debugfs dump, icnss2.ko:0x5f54..0x6040 + 0x161b4..0x165a4,
      * wlan_firmware_service.ko:wlfw_host_cap_req_msg_v01_ei .data+0x34c0, wpss.b06:0xc05b183c..0xc05b1850):
      * - TLV 0x27 feature_list = 0x40 (bit 6 ONLY; bit 0=1 causes wpss.b06:0xc0597aa4 to clobber TLMM GPIOs 44/45/60/61!)
      * - TLV 0x2c ddr_type     = 8 (LPDDR5, stored by wpss.b06:0xc05b1a08 into memb(reg25+0x378)).
@@ -703,7 +703,7 @@ extern "C" int tb376fc_wifi_wlfw_encode_bdf_chunk_ex(
     uint8_t *dataTlv = qmiAllocTlv(&w, 0x13u, static_cast<uint16_t>(2u + chunk_len));
     if (dataTlv) {
         wrLe16(dataTlv, chunk_len);
-        p7Copy(dataTlv + 2u, chunk, chunk_len);
+        wcnCopy(dataTlv + 2u, chunk, chunk_len);
     }
     qmiPutU8(&w, 0x14u, is_end ? 1u : 0u);
     qmiPutU8(&w, 0x15u, bdf_type);
@@ -769,7 +769,7 @@ extern "C" int tb376fc_wifi_wlfw_encode_qdss_cfg_chunk(
     uint8_t *dataTlv = qmiAllocTlv(&w, 0x12u, static_cast<uint16_t>(2u + chunk_len));
     if (dataTlv) {
         wrLe16(dataTlv, chunk_len);
-        p7Copy(dataTlv + 2u, chunk, chunk_len);
+        wcnCopy(dataTlv + 2u, chunk, chunk_len);
     }
     qmiPutU8(&w, 0x13u, is_end ? 1u : 0u);
     return qmiFinish(&w, out_len);
@@ -801,7 +801,7 @@ extern "C" int tb376fc_wifi_wlfw_encode_wlan_cfg_7750(
     static const char kHostVer[] = "QCA_CLD3";
     uint8_t *hv = qmiAllocTlv(&w, 0x10u, 8u);
     if (hv) {
-        p7Copy(hv, kHostVer, 8u);
+        wcnCopy(hv, kHostVer, 8u);
     }
 
     /* TLV 0x11: tgt_cfg (u8 len=9 + 9 * 20B wlfw_ce_tgt_pipe_cfg_s_v01) */
@@ -950,7 +950,7 @@ extern "C" int tb376fc_wifi_wlfw_handle_rx_qmi(
                 const size_t copyN = (tlen < sizeof(sess->dev_info.fw_build_id) - 1u)
                                          ? static_cast<size_t>(tlen)
                                          : (sizeof(sess->dev_info.fw_build_id) - 1u);
-                p7Copy(sess->dev_info.fw_build_id, val, copyN);
+                wcnCopy(sess->dev_info.fw_build_id, val, copyN);
                 sess->dev_info.fw_build_id[copyN] = '\0';
             } else if (tag == 0x16u && tlen >= 4u) {
                 /* Exact wlan_firmware_service.ko wlfw_cap_resp_msg_v01_ei (.data+0x1aa0, off=0xd0/0xd4)

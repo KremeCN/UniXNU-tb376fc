@@ -49,7 +49,7 @@
 extern "C" {
 #endif
 
-/* Track A1 Tier-3A stage decoding (tb376fc-a1-tier) */
+/* Standby Tier-3A display ULPS stage decoding (tb376fc-a1-tier) */
 enum {
     TB376FC_DISP_A1_STAGE_OFF = 0U,   /* tier <= 2: s2park=1 fallback */
     TB376FC_DISP_A1_STAGE_3A1 = 31U,  /* a1-tier == 31: DCS 0x28/0x10 + INTF_1/2 stop (no ULPS/RPMh drop) */

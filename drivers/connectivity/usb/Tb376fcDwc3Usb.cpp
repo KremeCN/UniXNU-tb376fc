@@ -3095,7 +3095,7 @@ static void usbPollThreadEntry(void * /*param*/, wait_result_t /*wr*/) {
             break;
         }
         bool stopOnFault = false;
-        // Track A1 Tier-2A: QSCRATCH VBUS-tracking & DWC3 PHY suspend/resume (when enabled).
+        // Standby Tier-2A: QSCRATCH VBUS-tracking & DWC3 PHY suspend/resume (when enabled).
         if (gUsbVbusFsm.enabled != 0u) {
             Tb376fcUsbVbusSample vbusSample;
             sampleUsbVbusTelemetry(&vbusSample);

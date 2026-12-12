@@ -127,25 +127,25 @@ struct ControllerOwner {
     uint32_t utrdStride;
     uint32_t configuredQd;
     uint32_t syncOptLevel;
-    uint8_t *p0ExtraUcdVirt;
-    uint64_t p0ExtraUcdPhys;
-    void *p0ExtraUcdHandle;
-    size_t p0ExtraUcdBytes;
-    uint8_t *p0WriteVirt;
-    uint64_t p0WritePhys;
-    void *p0WriteHandle;
-    size_t p0WriteBytes;
+    uint8_t *ufsExtraUcdVirt;
+    uint64_t ufsExtraUcdPhys;
+    void *ufsExtraUcdHandle;
+    size_t ufsExtraUcdBytes;
+    uint8_t *ufsWriteVirt;
+    uint64_t ufsWritePhys;
+    void *ufsWriteHandle;
+    size_t ufsWriteBytes;
 
     /* Backward-compatible aliases pointing to slots[0] and slots[1] */
-    uint8_t *p0XferVirt;
-    uint64_t p0XferPhys;
-    void *p0XferHandle;
-    size_t p0XferBytes;
-    uint8_t *p0Xfer2Virt;
-    uint64_t p0Xfer2Phys;
-    void *p0Xfer2Handle;
-    size_t p0Xfer2Bytes;
-    uint32_t p0MaxReadBlocks;
+    uint8_t *ufsXferVirt;
+    uint64_t ufsXferPhys;
+    void *ufsXferHandle;
+    size_t ufsXferBytes;
+    uint8_t *ufsXfer2Virt;
+    uint64_t ufsXfer2Phys;
+    void *ufsXfer2Handle;
+    size_t ufsXfer2Bytes;
+    uint32_t ufsMaxReadBlocks;
     uint8_t rmwBuf[TB376FC_UFS_BLOCK_BYTES];
     void (*cacheClean)(void *ctx, void *va, uint64_t pa, size_t bytes);
 
@@ -199,27 +199,27 @@ struct ControllerOwner {
 ControllerOwner *gGlobalUfsOwner = nullptr;
 
 #ifndef TB376FC_UFS_HOST_TEST
-void p0LockSleep(IOLock *lock, void *event) {
+void ufsLockSleep(IOLock *lock, void *event) {
     (void)IOLockSleep(lock, event, THREAD_UNINT);
 }
 
-void p0LockSleepDeadlineUs(IOLock *lock, void *event, uint32_t usec) {
+void ufsLockSleepDeadlineUs(IOLock *lock, void *event, uint32_t usec) {
     uint64_t dl = 0ULL;
     clock_interval_to_deadline(usec, kMicrosecondScale, &dl);
     (void)IOLockSleepDeadline(lock, event, dl, THREAD_UNINT);
 }
 
-void p0LockWakeupAll(IOLock *lock, void *event) {
+void ufsLockWakeupAll(IOLock *lock, void *event) {
     IOLockWakeup(lock, event, false);
 }
 
-uint64_t p0NowUs() {
+uint64_t ufsNowUs() {
     uint64_t ns = 0ULL;
     absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
     return ns / 1000ULL;
 }
 
-uint32_t p0DetectDcacheLineBytes() {
+uint32_t ufsDetectDcacheLineBytes() {
 #if defined(__arm64__) || defined(__aarch64__)
     uint64_t ctr = 0ULL;
     __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
@@ -231,50 +231,50 @@ uint32_t p0DetectDcacheLineBytes() {
     return 64u;
 }
 #elif defined(TB376FC_MULTI_SLOT_HOST_SHIM)
-void p0LockSleep(IOLock *lock, void *event) {
+void ufsLockSleep(IOLock *lock, void *event) {
     hostIOLockSleep(lock, event);
 }
 
-void p0LockSleepDeadlineUs(IOLock *lock, void *event, uint32_t usec) {
+void ufsLockSleepDeadlineUs(IOLock *lock, void *event, uint32_t usec) {
     hostIOLockSleepDeadlineUs(lock, event, usec);
 }
 
-void p0LockWakeupAll(IOLock *lock, void *event) {
+void ufsLockWakeupAll(IOLock *lock, void *event) {
     hostIOLockWakeupAll(lock, event);
 }
 
-uint64_t p0NowUs() {
+uint64_t ufsNowUs() {
     return hostNowUs();
 }
 
-uint32_t p0DetectDcacheLineBytes() {
+uint32_t ufsDetectDcacheLineBytes() {
     return hostDcacheLineBytes();
 }
 #else
-void p0LockSleep(IOLock *lock, void *) {
+void ufsLockSleep(IOLock *lock, void *) {
     IOLockUnlock(lock);
     IOLockLock(lock);
 }
 
-void p0LockSleepDeadlineUs(IOLock *lock, void *, uint32_t) {
+void ufsLockSleepDeadlineUs(IOLock *lock, void *, uint32_t) {
     IOLockUnlock(lock);
     IOLockLock(lock);
 }
 
-void p0LockWakeupAll(IOLock *, void *) {}
+void ufsLockWakeupAll(IOLock *, void *) {}
 
-uint64_t p0NowUs() {
+uint64_t ufsNowUs() {
     return 0ULL;
 }
 
-uint32_t p0DetectDcacheLineBytes() {
+uint32_t ufsDetectDcacheLineBytes() {
     return 64u;
 }
 #endif
 
 constexpr int TB376FC_UFS_ERR_RETRY_BUSY = -99;
 
-void p0LogSlotError(
+void ufsLogSlotError(
     ControllerOwner *owner,
     uint32_t op,
     uint32_t slotIdx,
@@ -311,12 +311,12 @@ void p0LogSlotError(
 #endif
 }
 
-void p0RetryBackoffWait(ControllerOwner *owner, uint32_t delayUs, bool lockGate) {
+void ufsRetryBackoffWait(ControllerOwner *owner, uint32_t delayUs, bool lockGate) {
     if (!owner) return;
     if (lockGate && owner->gate) {
         IOLockLock(owner->gate);
         if (!owner->quiescing) {
-            p0LockSleepDeadlineUs(owner->gate, &owner->slotWaitEvent, delayUs);
+            ufsLockSleepDeadlineUs(owner->gate, &owner->slotWaitEvent, delayUs);
         }
         IOLockUnlock(owner->gate);
     } else {
@@ -345,7 +345,7 @@ IOReturn mapControllerError(int rc) {
         case TB376FC_UFS_ERR_ARG:
             return kIOReturnBadArgument;
         case TB376FC_UFS_ERR_RO_REJECTED:
-        case TB376FC_P0_ERR_FIREWALL_DENIED:
+        case TB376FC_UFS_ERR_FIREWALL_DENIED:
             return kIOReturnNotWritable;
         default:
             return kIOReturnIOError;
@@ -604,7 +604,7 @@ bool loadBlobFromChosen(const char *prop1, const char *prop2, uint8_t **outCopy,
 }
 #endif
 
-bool p0DmaRangeValid(
+bool ufsDmaRangeValid(
     const Tb376fcUfsController *ctrl,
     const uint8_t *virt,
     uint64_t phys,
@@ -620,27 +620,27 @@ bool p0DmaRangeValid(
     return true;
 }
 
-bool p0RangesDisjoint(uint64_t aBase, size_t aBytes, uint64_t bBase, size_t bBytes) {
+bool ufsRangesDisjoint(uint64_t aBase, size_t aBytes, uint64_t bBase, size_t bBytes) {
     if (aBytes == 0u || bBytes == 0u) return true;
     return (aBase + aBytes <= bBase) || (bBase + bBytes <= aBase);
 }
 
-bool p0DmaDisjointFromOwner(const ControllerOwner *owner, uint64_t phys, size_t bytes, uint32_t allocatedSlots) {
-    if (owner->p0ExtraUcdVirt && !p0RangesDisjoint(owner->p0ExtraUcdPhys, owner->p0ExtraUcdBytes, phys, bytes)) {
+bool ufsDmaDisjointFromOwner(const ControllerOwner *owner, uint64_t phys, size_t bytes, uint32_t allocatedSlots) {
+    if (owner->ufsExtraUcdVirt && !ufsRangesDisjoint(owner->ufsExtraUcdPhys, owner->ufsExtraUcdBytes, phys, bytes)) {
         return false;
     }
-    if (owner->p0WriteVirt && !p0RangesDisjoint(owner->p0WritePhys, owner->p0WriteBytes, phys, bytes)) {
+    if (owner->ufsWriteVirt && !ufsRangesDisjoint(owner->ufsWritePhys, owner->ufsWriteBytes, phys, bytes)) {
         return false;
     }
     for (uint32_t i = 0u; i < allocatedSlots; ++i) {
-        if (owner->slots[i].bufVirt && !p0RangesDisjoint(owner->slots[i].bufPhys, owner->slots[i].bufBytes, phys, bytes)) {
+        if (owner->slots[i].bufVirt && !ufsRangesDisjoint(owner->slots[i].bufPhys, owner->slots[i].bufBytes, phys, bytes)) {
             return false;
         }
     }
     return true;
 }
 
-int p0AllocOwnerDma(ControllerOwner *owner) {
+int ufsAllocOwnerDma(ControllerOwner *owner) {
     Tb376fcUfsController *ctrl = &owner->ctrl;
     const Sm8735UfsRoOps *mmio = &ctrl->ops.mmio;
     uint32_t minAddrBits = sm8735UfsMin3U32(ctrl->u0.smmu.oasBits, ctrl->u0.smmu.iasBits, ctrl->u0.smmu.ubsBits);
@@ -660,7 +660,7 @@ int p0AllocOwnerDma(ControllerOwner *owner) {
     uint32_t stride = 1u;
     uint32_t targetSlots = 1u;
     tb376fc_ufs_calc_slot_geometry(
-        ctrl->u0.hc.nutrs, p0DetectDcacheLineBytes(), owner->configuredQd, &stride, &targetSlots);
+        ctrl->u0.hc.nutrs, ufsDetectDcacheLineBytes(), owner->configuredQd, &stride, &targetSlots);
 
     /* Slot 0 DMA buffer: try 256 KiB (64 x 4K, max single UFSHCI PRDT), fallback 128 KiB (32 x 4K). */
     size_t wantBytes = TB376FC_UFS_FAST_READ_MAX_BYTES;
@@ -673,7 +673,7 @@ int p0AllocOwnerDma(ControllerOwner *owner) {
             return TB376FC_UFS_ERR_NOMEM;
         }
     }
-    if (!p0DmaRangeValid(ctrl, v0, p0, wantBytes, dmaLimit)) {
+    if (!ufsDmaRangeValid(ctrl, v0, p0, wantBytes, dmaLimit)) {
         ctrl->ops.freeDma(ctrl->ops.ctx, h0, v0, wantBytes);
         return TB376FC_UFS_ERR_DMA;
     }
@@ -694,13 +694,13 @@ int p0AllocOwnerDma(ControllerOwner *owner) {
     owner->slots[0].inUse = false;
     owner->slots[0].hwSubmitted = false;
 
-    owner->p0XferVirt = v0;
-    owner->p0XferPhys = p0;
-    owner->p0XferHandle = h0;
-    owner->p0XferBytes = wantBytes;
-    owner->p0MaxReadBlocks = static_cast<uint32_t>(wantBytes / TB376FC_UFS_BLOCK_BYTES);
-    if (owner->p0MaxReadBlocks > TB376FC_UFS_FAST_READ_MAX_BLOCKS) {
-        owner->p0MaxReadBlocks = TB376FC_UFS_FAST_READ_MAX_BLOCKS;
+    owner->ufsXferVirt = v0;
+    owner->ufsXferPhys = p0;
+    owner->ufsXferHandle = h0;
+    owner->ufsXferBytes = wantBytes;
+    owner->ufsMaxReadBlocks = static_cast<uint32_t>(wantBytes / TB376FC_UFS_BLOCK_BYTES);
+    if (owner->ufsMaxReadBlocks > TB376FC_UFS_FAST_READ_MAX_BLOCKS) {
+        owner->ufsMaxReadBlocks = TB376FC_UFS_FAST_READ_MAX_BLOCKS;
     }
     owner->slotCount = 1u;
     owner->utrdStride = 1u;
@@ -710,8 +710,8 @@ int p0AllocOwnerDma(ControllerOwner *owner) {
     uint64_t p1 = 0ULL;
     void *h1 = nullptr;
     if (ctrl->ops.allocDma(ctrl->ops.ctx, wantBytes, physMask, &v1, &p1, &h1) == 0) {
-        if (p0DmaRangeValid(ctrl, v1, p1, wantBytes, dmaLimit) &&
-            p0DmaDisjointFromOwner(owner, p1, wantBytes, 1u)) {
+        if (ufsDmaRangeValid(ctrl, v1, p1, wantBytes, dmaLimit) &&
+            ufsDmaDisjointFromOwner(owner, p1, wantBytes, 1u)) {
             sm8735UfsCacheFlush(mmio, v1, p1, wantBytes);
             sm8735UfsDsb(mmio);
             owner->slots[1].bufVirt = v1;
@@ -719,10 +719,10 @@ int p0AllocOwnerDma(ControllerOwner *owner) {
             owner->slots[1].bufHandle = h1;
             owner->slots[1].bufBytes = wantBytes;
             owner->slots[1].bufNeedsPreFlush = false;
-            owner->p0Xfer2Virt = v1;
-            owner->p0Xfer2Phys = p1;
-            owner->p0Xfer2Handle = h1;
-            owner->p0Xfer2Bytes = wantBytes;
+            owner->ufsXfer2Virt = v1;
+            owner->ufsXfer2Phys = p1;
+            owner->ufsXfer2Handle = h1;
+            owner->ufsXfer2Bytes = wantBytes;
         } else {
             ctrl->ops.freeDma(ctrl->ops.ctx, h1, v1, wantBytes);
         }
@@ -734,15 +734,15 @@ int p0AllocOwnerDma(ControllerOwner *owner) {
         uint64_t ucdP = 0ULL;
         void *ucdH = nullptr;
         if (ctrl->ops.allocDma(ctrl->ops.ctx, TB376FC_UFS_EXTRA_UCD_POOL_BYTES, physMask, &ucdV, &ucdP, &ucdH) == 0) {
-            if (p0DmaRangeValid(ctrl, ucdV, ucdP, TB376FC_UFS_EXTRA_UCD_POOL_BYTES, dmaLimit) &&
-                p0DmaDisjointFromOwner(owner, ucdP, TB376FC_UFS_EXTRA_UCD_POOL_BYTES, 2u)) {
+            if (ufsDmaRangeValid(ctrl, ucdV, ucdP, TB376FC_UFS_EXTRA_UCD_POOL_BYTES, dmaLimit) &&
+                ufsDmaDisjointFromOwner(owner, ucdP, TB376FC_UFS_EXTRA_UCD_POOL_BYTES, 2u)) {
                 tb376fc_ufs_fast_zero(ucdV, TB376FC_UFS_EXTRA_UCD_POOL_BYTES);
                 sm8735UfsCacheFlush(mmio, ucdV, ucdP, TB376FC_UFS_EXTRA_UCD_POOL_BYTES);
                 sm8735UfsDsb(mmio);
-                owner->p0ExtraUcdVirt = ucdV;
-                owner->p0ExtraUcdPhys = ucdP;
-                owner->p0ExtraUcdHandle = ucdH;
-                owner->p0ExtraUcdBytes = TB376FC_UFS_EXTRA_UCD_POOL_BYTES;
+                owner->ufsExtraUcdVirt = ucdV;
+                owner->ufsExtraUcdPhys = ucdP;
+                owner->ufsExtraUcdHandle = ucdH;
+                owner->ufsExtraUcdBytes = TB376FC_UFS_EXTRA_UCD_POOL_BYTES;
                 owner->utrdStride = stride;
 
                 owner->slots[1].hwSlot = tb376fc_ufs_slot_hw_index(1u, stride);
@@ -757,8 +757,8 @@ int p0AllocOwnerDma(ControllerOwner *owner) {
                     if (ctrl->ops.allocDma(ctrl->ops.ctx, wantBytes, physMask, &vs, &ps, &hs) != 0) {
                         break;
                     }
-                    if (!p0DmaRangeValid(ctrl, vs, ps, wantBytes, dmaLimit) ||
-                        !p0DmaDisjointFromOwner(owner, ps, wantBytes, s)) {
+                    if (!ufsDmaRangeValid(ctrl, vs, ps, wantBytes, dmaLimit) ||
+                        !ufsDmaDisjointFromOwner(owner, ps, wantBytes, s)) {
                         ctrl->ops.freeDma(ctrl->ops.ctx, hs, vs, wantBytes);
                         break;
                     }
@@ -786,12 +786,12 @@ int p0AllocOwnerDma(ControllerOwner *owner) {
         uint64_t wp = 0ULL;
         void *wh = nullptr;
         if (ctrl->ops.allocDma(ctrl->ops.ctx, TB376FC_UFS_DATA_MAX_XFER_BYTES, physMask, &wv, &wp, &wh) == 0) {
-            if (p0DmaRangeValid(ctrl, wv, wp, TB376FC_UFS_DATA_MAX_XFER_BYTES, dmaLimit) &&
-                p0DmaDisjointFromOwner(owner, wp, TB376FC_UFS_DATA_MAX_XFER_BYTES, owner->slotCount)) {
-                owner->p0WriteVirt = wv;
-                owner->p0WritePhys = wp;
-                owner->p0WriteHandle = wh;
-                owner->p0WriteBytes = TB376FC_UFS_DATA_MAX_XFER_BYTES;
+            if (ufsDmaRangeValid(ctrl, wv, wp, TB376FC_UFS_DATA_MAX_XFER_BYTES, dmaLimit) &&
+                ufsDmaDisjointFromOwner(owner, wp, TB376FC_UFS_DATA_MAX_XFER_BYTES, owner->slotCount)) {
+                owner->ufsWriteVirt = wv;
+                owner->ufsWritePhys = wp;
+                owner->ufsWriteHandle = wh;
+                owner->ufsWriteBytes = TB376FC_UFS_DATA_MAX_XFER_BYTES;
             } else {
                 ctrl->ops.freeDma(ctrl->ops.ctx, wh, wv, TB376FC_UFS_DATA_MAX_XFER_BYTES);
             }
@@ -801,7 +801,7 @@ int p0AllocOwnerDma(ControllerOwner *owner) {
     return TB376FC_UFS_OK;
 }
 
-void p0FreeOwnerResources(ControllerOwner *owner) {
+void ufsFreeOwnerResources(ControllerOwner *owner) {
     if (!owner) return;
     owner->dataWriteEnabled = false;
     __atomic_store_n(&tb376fc_ufs_data_online, 0u, __ATOMIC_RELEASE);
@@ -816,19 +816,19 @@ void p0FreeOwnerResources(ControllerOwner *owner) {
     }
     owner->fwState.ready = false;
     if (owner->ctrl.ops.freeDma) {
-        if (owner->p0WriteVirt) {
-            owner->ctrl.ops.freeDma(owner->ctrl.ops.ctx, owner->p0WriteHandle, owner->p0WriteVirt, owner->p0WriteBytes);
-            owner->p0WriteVirt = nullptr;
-            owner->p0WriteHandle = nullptr;
-            owner->p0WritePhys = 0ULL;
-            owner->p0WriteBytes = 0u;
+        if (owner->ufsWriteVirt) {
+            owner->ctrl.ops.freeDma(owner->ctrl.ops.ctx, owner->ufsWriteHandle, owner->ufsWriteVirt, owner->ufsWriteBytes);
+            owner->ufsWriteVirt = nullptr;
+            owner->ufsWriteHandle = nullptr;
+            owner->ufsWritePhys = 0ULL;
+            owner->ufsWriteBytes = 0u;
         }
-        if (owner->p0ExtraUcdVirt) {
-            owner->ctrl.ops.freeDma(owner->ctrl.ops.ctx, owner->p0ExtraUcdHandle, owner->p0ExtraUcdVirt, owner->p0ExtraUcdBytes);
-            owner->p0ExtraUcdVirt = nullptr;
-            owner->p0ExtraUcdHandle = nullptr;
-            owner->p0ExtraUcdPhys = 0ULL;
-            owner->p0ExtraUcdBytes = 0u;
+        if (owner->ufsExtraUcdVirt) {
+            owner->ctrl.ops.freeDma(owner->ctrl.ops.ctx, owner->ufsExtraUcdHandle, owner->ufsExtraUcdVirt, owner->ufsExtraUcdBytes);
+            owner->ufsExtraUcdVirt = nullptr;
+            owner->ufsExtraUcdHandle = nullptr;
+            owner->ufsExtraUcdPhys = 0ULL;
+            owner->ufsExtraUcdBytes = 0u;
         }
         for (uint32_t s = TB376FC_UFS_MAX_HW_SLOTS; s > 0u; --s) {
             UfsSlot &sl = owner->slots[s - 1u];
@@ -845,41 +845,41 @@ void p0FreeOwnerResources(ControllerOwner *owner) {
             sl.hwSubmitted = false;
         }
     }
-    owner->p0Xfer2Virt = nullptr;
-    owner->p0Xfer2Handle = nullptr;
-    owner->p0Xfer2Phys = 0ULL;
-    owner->p0Xfer2Bytes = 0u;
-    owner->p0XferVirt = nullptr;
-    owner->p0XferHandle = nullptr;
-    owner->p0XferPhys = 0ULL;
-    owner->p0XferBytes = 0u;
-    owner->p0MaxReadBlocks = 0u;
+    owner->ufsXfer2Virt = nullptr;
+    owner->ufsXfer2Handle = nullptr;
+    owner->ufsXfer2Phys = 0ULL;
+    owner->ufsXfer2Bytes = 0u;
+    owner->ufsXferVirt = nullptr;
+    owner->ufsXferHandle = nullptr;
+    owner->ufsXferPhys = 0ULL;
+    owner->ufsXferBytes = 0u;
+    owner->ufsMaxReadBlocks = 0u;
     owner->slotCount = 0u;
 }
 
-uint32_t p0EffectiveMaxReadBlocks(const ControllerOwner *owner) {
-    if (!owner || owner->p0MaxReadBlocks == 0u) {
+uint32_t ufsEffectiveMaxReadBlocks(const ControllerOwner *owner) {
+    if (!owner || owner->ufsMaxReadBlocks == 0u) {
         return TB376FC_UFS_DATA_MAX_XFER_BLOCKS;
     }
-    return (owner->p0MaxReadBlocks > TB376FC_UFS_FAST_READ_MAX_BLOCKS)
+    return (owner->ufsMaxReadBlocks > TB376FC_UFS_FAST_READ_MAX_BLOCKS)
                ? TB376FC_UFS_FAST_READ_MAX_BLOCKS
-               : owner->p0MaxReadBlocks;
+               : owner->ufsMaxReadBlocks;
 }
 
-void p0ZeroUcdSlot(uint8_t *ucd) {
+void ufsZeroUcdSlot(uint8_t *ucd) {
     tb376fc_ufs_fast_zero(ucd, TB376FC_UFS_SLOT0_CMD_BYTES);
     tb376fc_ufs_fast_zero(ucd + SM8735_UFS_RSP_OFFSET, TB376FC_UFS_SLOT0_RSP_FLUSH_LEN);
     tb376fc_ufs_fast_zero(ucd + SM8735_UFS_PRDT_OFFSET, TB376FC_UFS_SLOT0_PRDT_BYTES);
 }
 
-void p0WakeAllWaitersLocked(ControllerOwner *owner) {
-    p0LockWakeupAll(owner->gate, &owner->slotWaitEvent);
-    p0LockWakeupAll(owner->gate, &owner->barrierWaitEvent);
-    p0LockWakeupAll(owner->gate, &owner->syncWaitEvent);
-    p0LockWakeupAll(owner->gate, &owner->syncDoneEvent);
+void ufsWakeAllWaitersLocked(ControllerOwner *owner) {
+    ufsLockWakeupAll(owner->gate, &owner->slotWaitEvent);
+    ufsLockWakeupAll(owner->gate, &owner->barrierWaitEvent);
+    ufsLockWakeupAll(owner->gate, &owner->syncWaitEvent);
+    ufsLockWakeupAll(owner->gate, &owner->syncDoneEvent);
 }
 
-bool p0QuiesceAllSlotsLocked(ControllerOwner *owner) {
+bool ufsQuiesceAllSlotsLocked(ControllerOwner *owner) {
     if (!owner) return true;
     owner->quiescing = true;
     __atomic_store_n(&owner->quiescingAtomic, 1u, __ATOMIC_RELEASE);
@@ -917,11 +917,11 @@ bool p0QuiesceAllSlotsLocked(ControllerOwner *owner) {
     for (uint32_t s = 0u; s < TB376FC_UFS_MAX_HW_SLOTS; ++s) {
         owner->slots[s].hwSubmitted = false;
     }
-    p0WakeAllWaitersLocked(owner);
+    ufsWakeAllWaitersLocked(owner);
     return ok;
 }
 
-int p0AcquireReadSlot(ControllerOwner *owner, bool requireDataWrite, uint32_t *outSlot) {
+int ufsAcquireReadSlot(ControllerOwner *owner, bool requireDataWrite, uint32_t *outSlot) {
     if (!owner || !owner->gate || !outSlot) return TB376FC_UFS_ERR_ARG;
     IOLockLock(owner->gate);
     for (;;) {
@@ -950,11 +950,11 @@ int p0AcquireReadSlot(ControllerOwner *owner, bool requireDataWrite, uint32_t *o
                 return TB376FC_UFS_OK;
             }
         }
-        p0LockSleep(owner->gate, &owner->slotWaitEvent);
+        ufsLockSleep(owner->gate, &owner->slotWaitEvent);
     }
 }
 
-bool p0TryAcquireReadSlot(ControllerOwner *owner, uint32_t *outSlot) {
+bool ufsTryAcquireReadSlot(ControllerOwner *owner, uint32_t *outSlot) {
     if (!owner || !owner->gate || !outSlot || owner->slotCount < 2u) return false;
     IOLockLock(owner->gate);
     const bool syncBlocksRead =
@@ -979,14 +979,14 @@ bool p0TryAcquireReadSlot(ControllerOwner *owner, uint32_t *outSlot) {
     return got;
 }
 
-void p0ReleaseReadSlot(ControllerOwner *owner, uint32_t slotIdx) {
+void ufsReleaseReadSlot(ControllerOwner *owner, uint32_t slotIdx) {
     if (!owner || !owner->gate || slotIdx >= TB376FC_UFS_MAX_HW_SLOTS) return;
     IOLockLock(owner->gate);
     owner->leasedMask &= ~(UINT32_C(1) << slotIdx);
     owner->slots[slotIdx].inUse = false;
-    p0LockWakeupAll(owner->gate, &owner->slotWaitEvent);
+    ufsLockWakeupAll(owner->gate, &owner->slotWaitEvent);
     if (owner->barrierWaiters > 0u && owner->hwInFlightMask == 0u) {
-        p0LockWakeupAll(owner->gate, &owner->barrierWaitEvent);
+        ufsLockWakeupAll(owner->gate, &owner->barrierWaitEvent);
     }
     IOLockUnlock(owner->gate);
 }
@@ -994,10 +994,10 @@ void p0ReleaseReadSlot(ControllerOwner *owner, uint32_t slotIdx) {
 /*
  * Strict barrier drain before WRITE(10), AHIT setup, init container load, or stop():
  *   - If outSlot != nullptr: drains hwInFlightMask == 0 & !syncInFlight & !exclusiveActive
- *     and leases a free slot (Slot 0 if dedicated p0WriteVirt is absent, else lowest free).
+ *     and leases a free slot (Slot 0 if dedicated ufsWriteVirt is absent, else lowest free).
  *   - If outSlot == nullptr: drains BOTH hwInFlightMask == 0 AND leasedMask == 0 (total quiesce!).
  */
-int p0AcquireExclusiveBarrier(ControllerOwner *owner, bool requireDataWrite, uint32_t *outSlot) {
+int ufsAcquireExclusiveBarrier(ControllerOwner *owner, bool requireDataWrite, uint32_t *outSlot) {
     if (!owner || !owner->gate) return TB376FC_UFS_ERR_ARG;
     IOLockLock(owner->gate);
     owner->barrierWaiters++;
@@ -1006,7 +1006,7 @@ int p0AcquireExclusiveBarrier(ControllerOwner *owner, bool requireDataWrite, uin
         if (!owner->ctrl.online || owner->quiescing || (requireDataWrite && !owner->dataWriteEnabled)) {
             owner->barrierWaiters--;
             __atomic_fetch_sub(&owner->barrierWaitersAtomic, 1u, __ATOMIC_RELEASE);
-            p0WakeAllWaitersLocked(owner);
+            ufsWakeAllWaitersLocked(owner);
             IOLockUnlock(owner->gate);
             return TB376FC_UFS_ERR_OFFLINE;
         }
@@ -1020,7 +1020,7 @@ int p0AcquireExclusiveBarrier(ControllerOwner *owner, bool requireDataWrite, uin
                     return TB376FC_UFS_OK;
                 }
             } else {
-                const int32_t s = (owner->p0WriteVirt != nullptr)
+                const int32_t s = (owner->ufsWriteVirt != nullptr)
                                       ? tb376fc_ufs_find_free_slot(owner->leasedMask, owner->slotCount)
                                       : (((owner->leasedMask & UINT32_C(1)) == 0u) ? 0 : -1);
                 if (s >= 0) {
@@ -1036,11 +1036,11 @@ int p0AcquireExclusiveBarrier(ControllerOwner *owner, bool requireDataWrite, uin
                 }
             }
         }
-        p0LockSleep(owner->gate, &owner->barrierWaitEvent);
+        ufsLockSleep(owner->gate, &owner->barrierWaitEvent);
     }
 }
 
-void p0ReleaseExclusiveBarrier(ControllerOwner *owner, bool hasSlot, uint32_t slotIdx) {
+void ufsReleaseExclusiveBarrier(ControllerOwner *owner, bool hasSlot, uint32_t slotIdx) {
     if (!owner || !owner->gate) return;
     IOLockLock(owner->gate);
     if (hasSlot && slotIdx < TB376FC_UFS_MAX_HW_SLOTS) {
@@ -1048,11 +1048,11 @@ void p0ReleaseExclusiveBarrier(ControllerOwner *owner, bool hasSlot, uint32_t sl
         owner->slots[slotIdx].inUse = false;
     }
     owner->exclusiveActive = false;
-    p0WakeAllWaitersLocked(owner);
+    ufsWakeAllWaitersLocked(owner);
     IOLockUnlock(owner->gate);
 }
 
-bool p0ValidateReadCommand(const ControllerOwner *owner, const uint32_t utrdWords[8], const uint8_t *upiu32) {
+bool ufsValidateReadCommand(const ControllerOwner *owner, const uint32_t utrdWords[8], const uint8_t *upiu32) {
     const uint32_t dw0 = utrdWords[0];
     const uint32_t ct = (dw0 >> 28) & 0xfu;
     const uint32_t dd = (dw0 >> 25) & 0x3u;
@@ -1066,7 +1066,7 @@ bool p0ValidateReadCommand(const ControllerOwner *owner, const uint32_t utrdWord
     if (cdb[0] != 0x28u) return false;
     const uint64_t lba = (uint64_t)sm8735UfsReadBe32(cdb + 2u);
     const uint16_t blocks = sm8735UfsReadBe16(cdb + 7u);
-    const uint32_t maxReadBlocks = p0EffectiveMaxReadBlocks(owner);
+    const uint32_t maxReadBlocks = ufsEffectiveMaxReadBlocks(owner);
     if (blocks == 0u || blocks > maxReadBlocks ||
         expDataLen != (uint32_t)blocks * TB376FC_UFS_BLOCK_BYTES) return false;
 
@@ -1087,7 +1087,7 @@ bool p0ValidateReadCommand(const ControllerOwner *owner, const uint32_t utrdWord
     return false;
 }
 
-int p0StartSlot(
+int ufsStartSlot(
     ControllerOwner *owner,
     uint32_t slotIdx,
     uint32_t dataDir,
@@ -1123,7 +1123,7 @@ int p0StartSlot(
         sm8735UfsWriteLe32(prdt + 8u, 0u);
         sm8735UfsWriteLe32(prdt + 12u, dataBytes - 1u);
     } else if (dataDir != 0u || dataBytes != 0u) {
-        return TB376FC_P0_ERR_FIREWALL_DENIED;
+        return TB376FC_UFS_ERR_FIREWALL_DENIED;
     }
 
     uint32_t utrdWords[8];
@@ -1137,11 +1137,11 @@ int p0StartSlot(
     utrdWords[7] = ((SM8735_UFS_PRDT_OFFSET / 4u) << 16) | ((dataDir != 0u) ? 1u : 0u);
 
     /* HARD PER-REQUEST LBA & CDB FIREWALL BEFORE ANY UTRD WRITE OR UTRLDBR RING */
-    int fwRc = TB376FC_P0_ERR_FIREWALL_DENIED;
+    int fwRc = TB376FC_UFS_ERR_FIREWALL_DENIED;
     if (dataDir == 2u) {
-        fwRc = p0ValidateReadCommand(owner, utrdWords, ucd)
+        fwRc = ufsValidateReadCommand(owner, utrdWords, ucd)
                    ? static_cast<int>(TB376FC_UFS_OK)
-                   : static_cast<int>(TB376FC_P0_ERR_FIREWALL_DENIED);
+                   : static_cast<int>(TB376FC_UFS_ERR_FIREWALL_DENIED);
     } else {
         fwRc = tb376fcP0ValidateWriteOrSyncCommand(
             owner->dataWriteEnabled,
@@ -1158,7 +1158,7 @@ int p0StartSlot(
         __atomic_fetch_add(&tb376fc_ufs_data_firewall_rejects, 1ULL, __ATOMIC_RELAXED);
         sm8735UfsZero(utrd, 32u);
         sm8735UfsZero(ucd, 1024u);
-        return TB376FC_P0_ERR_FIREWALL_DENIED;
+        return TB376FC_UFS_ERR_FIREWALL_DENIED;
     }
 
     for (uint32_t i = 0u; i < 8u; ++i) {
@@ -1199,7 +1199,7 @@ int p0StartSlot(
         while (ctrl->online && !owner->quiescing &&
                (owner->exclusiveActive ||
                 (owner->syncInFlight && owner->syncOptLevel < TB376FC_UFS_SYNC_OPT_COALESCE_CONC))) {
-            p0LockSleep(owner->gate, &owner->slotWaitEvent);
+            ufsLockSleep(owner->gate, &owner->slotWaitEvent);
         }
     }
     if (!ctrl->online || owner->quiescing) {
@@ -1211,12 +1211,12 @@ int p0StartSlot(
         const uint32_t sg = ctrl->lastQuiesceSgfsr;
         const uint32_t cb = ctrl->lastQuiesceCbFsr;
         if (lockGate) IOLockUnlock(owner->gate);
-        p0LogSlotError(owner, dataDir, slotIdx, sl.hwSlot, rc, 0x0fu, 0u, 0u, 0u, 0u, 0u, 0u, dbrBit, 0u, sg, cb);
+        ufsLogSlotError(owner, dataDir, slotIdx, sl.hwSlot, rc, 0x0fu, 0u, 0u, 0u, 0u, 0u, 0u, dbrBit, 0u, sg, cb);
         return rc;
     }
     if (mmio->write32(mmio->ctx, SM8735_UFS_HC_BASE + SM8735_UFS_REG_UTRLDBR, dbrBit) != 0) {
         if (lockGate) IOLockUnlock(owner->gate);
-        p0LogSlotError(owner, dataDir, slotIdx, sl.hwSlot, TB376FC_UFS_ERR_MMIO, 0x0fu, 0u, 0u, 0u, 0u, 0u, 0u, dbrBit, 0u, 0u, 0u);
+        ufsLogSlotError(owner, dataDir, slotIdx, sl.hwSlot, TB376FC_UFS_ERR_MMIO, 0x0fu, 0u, 0u, 0u, 0u, 0u, 0u, dbrBit, 0u, 0u, 0u);
         return TB376FC_UFS_ERR_MMIO;
     }
     sm8735UfsDsb(mmio);
@@ -1234,16 +1234,16 @@ int p0StartSlot(
     return TB376FC_UFS_OK;
 }
 
-void p0NudgeSyncWaiter(ControllerOwner *owner) {
+void ufsNudgeSyncWaiter(ControllerOwner *owner) {
     if (!owner || !owner->gate) return;
     IOLockLock(owner->gate);
     if (owner->syncInFlight) {
-        p0LockWakeupAll(owner->gate, &owner->syncDoneEvent);
+        ufsLockWakeupAll(owner->gate, &owner->syncDoneEvent);
     }
     IOLockUnlock(owner->gate);
 }
 
-int p0WaitSlot(
+int ufsWaitSlot(
     ControllerOwner *owner,
     uint32_t slotIdx,
     uint32_t dataDir,
@@ -1280,7 +1280,7 @@ int p0WaitSlot(
                 if (dataDir == 2u) {
                     ctrl->readFailures++;
                 }
-                if (!p0QuiesceAllSlotsLocked(owner)) {
+                if (!ufsQuiesceAllSlotsLocked(owner)) {
                     tb376fcInvokeQuiescePanic(ctrl);
                     errRc = TB376FC_UFS_ERR_QUIESCE_FAILED;
                 }
@@ -1289,7 +1289,7 @@ int p0WaitSlot(
                 owner->hwInFlightMask &= ~(UINT32_C(1) << slotIdx);
                 owner->activeHwDbrMask &= ~dbrBit;
                 if (owner->barrierWaiters > 0u && owner->hwInFlightMask == 0u) {
-                    p0LockWakeupAll(owner->gate, &owner->barrierWaitEvent);
+                    ufsLockWakeupAll(owner->gate, &owner->barrierWaitEvent);
                 }
             }
             if (lockGate) IOLockUnlock(owner->gate);
@@ -1299,7 +1299,7 @@ int p0WaitSlot(
         if (!isSync && lockGate) {
             const uint32_t syncBit = __atomic_load_n(&owner->syncHwDbrBitAtomic, __ATOMIC_RELAXED);
             if (syncBit != 0u && (dbr & syncBit) == 0u) {
-                p0NudgeSyncWaiter(owner);
+                ufsNudgeSyncWaiter(owner);
             }
         }
         if (__atomic_load_n(&owner->quiescingAtomic, __ATOMIC_ACQUIRE) != 0u) {
@@ -1327,7 +1327,7 @@ int p0WaitSlot(
                 if (isSync) {
                     owner->perfSyncSleepSteps++;
                 }
-                p0LockSleepDeadlineUs(owner->gate, isSync ? &owner->syncDoneEvent : &owner->slotWaitEvent, delayUs);
+                ufsLockSleepDeadlineUs(owner->gate, isSync ? &owner->syncDoneEvent : &owner->slotWaitEvent, delayUs);
                 if (owner->quiescing) {
                     abortedByQuiesce = true;
                     IOLockUnlock(owner->gate);
@@ -1348,7 +1348,7 @@ int p0WaitSlot(
         owner->hwInFlightMask &= ~(UINT32_C(1) << slotIdx);
         owner->activeHwDbrMask &= ~dbrBit;
         if (owner->barrierWaiters > 0u && owner->hwInFlightMask == 0u) {
-            p0LockWakeupAll(owner->gate, &owner->barrierWaitEvent);
+            ufsLockWakeupAll(owner->gate, &owner->barrierWaitEvent);
         }
         if (lockGate) IOLockUnlock(owner->gate);
         return TB376FC_UFS_ERR_OFFLINE;
@@ -1371,7 +1371,7 @@ int p0WaitSlot(
             if (dataDir == 2u) {
                 ctrl->readFailures++;
             }
-            if (!p0QuiesceAllSlotsLocked(owner)) {
+            if (!ufsQuiesceAllSlotsLocked(owner)) {
                 tb376fcInvokeQuiescePanic(ctrl);
                 errRc = TB376FC_UFS_ERR_QUIESCE_FAILED;
             }
@@ -1380,13 +1380,13 @@ int p0WaitSlot(
             owner->hwInFlightMask &= ~(UINT32_C(1) << slotIdx);
             owner->activeHwDbrMask &= ~dbrBit;
             if (owner->barrierWaiters > 0u && owner->hwInFlightMask == 0u) {
-                p0LockWakeupAll(owner->gate, &owner->barrierWaitEvent);
+                ufsLockWakeupAll(owner->gate, &owner->barrierWaitEvent);
             }
         }
         const uint32_t sg = ctrl->lastQuiesceSgfsr;
         const uint32_t cb = ctrl->lastQuiesceCbFsr;
         if (lockGate) IOLockUnlock(owner->gate);
-        p0LogSlotError(owner, dataDir, slotIdx, sl.hwSlot, errRc, 0x0fu,
+        ufsLogSlotError(owner, dataDir, slotIdx, sl.hwSlot, errRc, 0x0fu,
                        0u, 0u, 0u, 0u, 0u, 0u, dbr, isVal, sg, cb);
         return errRc;
     }
@@ -1413,7 +1413,7 @@ int p0WaitSlot(
     owner->hwInFlightMask &= ~(UINT32_C(1) << slotIdx);
     owner->activeHwDbrMask &= ~dbrBit;
     if (owner->barrierWaiters > 0u && owner->hwInFlightMask == 0u) {
-        p0LockWakeupAll(owner->gate, &owner->barrierWaitEvent);
+        ufsLockWakeupAll(owner->gate, &owner->barrierWaitEvent);
     }
     int rc = TB376FC_UFS_OK;
     uint32_t sg = ctrl->lastQuiesceSgfsr;
@@ -1438,30 +1438,30 @@ int p0WaitSlot(
         (void)mmio->read32(mmio->ctx, SM8735_UFS_HC_BASE + SM8735_UFS_REG_IS, &isVal);
         const uint8_t sk = (rsp[7] == 0x02u) ? static_cast<uint8_t>(rsp[36] & 0x0fu) : 0u;
         const uint8_t asc = (rsp[7] == 0x02u) ? rsp[46] : 0u;
-        p0LogSlotError(owner, dataDir, slotIdx, sl.hwSlot, rc, ocs,
+        ufsLogSlotError(owner, dataDir, slotIdx, sl.hwSlot, rc, ocs,
                        rsp[0], rsp[1], rsp[6], rsp[7], sk, asc, dbr, isVal, sg, cb);
     }
     return rc;
 }
 
 #ifdef TB376FC_UFS_HOST_TEST
-int p0SubmitSlot0Locked(ControllerOwner *owner, uint32_t dataDir, uint32_t dataBytes) {
+int ufsSubmitSlot0Locked(ControllerOwner *owner, uint32_t dataDir, uint32_t dataBytes) {
     if (!owner) return TB376FC_UFS_ERR_ARG;
     uint8_t *bufV = owner->slots[0].bufVirt;
     const uint64_t bufP = owner->slots[0].bufPhys;
     const size_t bufC = owner->slots[0].bufBytes;
-    const int rc = p0StartSlot(owner, 0u, dataDir, dataBytes, bufV, bufP, bufC, /*lockGate=*/false);
+    const int rc = ufsStartSlot(owner, 0u, dataDir, dataBytes, bufV, bufP, bufC, /*lockGate=*/false);
     if (rc != TB376FC_UFS_OK) return rc;
-    return p0WaitSlot(owner, 0u, dataDir, dataBytes, bufV, bufP, /*isSync=*/(dataDir == 0u), /*lockGate=*/false);
+    return ufsWaitSlot(owner, 0u, dataDir, dataBytes, bufV, bufP, /*isSync=*/(dataDir == 0u), /*lockGate=*/false);
 }
 #endif
 
-int p0HandleReadFailure(ControllerOwner *owner, int rc, bool lockGate) {
-    if (rc != TB376FC_UFS_OK && rc != TB376FC_P0_ERR_FIREWALL_DENIED) {
+int ufsHandleReadFailure(ControllerOwner *owner, int rc, bool lockGate) {
+    if (rc != TB376FC_UFS_OK && rc != TB376FC_UFS_ERR_FIREWALL_DENIED) {
         if (lockGate) IOLockLock(owner->gate);
         if (!owner->quiescing) {
             owner->ctrl.readFailures++;
-            if (!p0QuiesceAllSlotsLocked(owner)) {
+            if (!ufsQuiesceAllSlotsLocked(owner)) {
                 tb376fcInvokeQuiescePanic(&owner->ctrl);
                 if (lockGate) IOLockUnlock(owner->gate);
                 return TB376FC_UFS_ERR_QUIESCE_FAILED;
@@ -1472,7 +1472,7 @@ int p0HandleReadFailure(ControllerOwner *owner, int rc, bool lockGate) {
     return rc;
 }
 
-void p0CopyChunkPlan(Tb376fcUfsWindowChunkPlan *dst, const Tb376fcUfsWindowChunkPlan *src) {
+void ufsCopyChunkPlan(Tb376fcUfsWindowChunkPlan *dst, const Tb376fcUfsWindowChunkPlan *src) {
     dst->physLba = src->physLba;
     dst->physBlocks = src->physBlocks;
     dst->alignedBegin = src->alignedBegin;
@@ -1481,21 +1481,21 @@ void p0CopyChunkPlan(Tb376fcUfsWindowChunkPlan *dst, const Tb376fcUfsWindowChunk
     dst->span = src->span;
 }
 
-int p0StartRead10OnSlot(
+int ufsStartRead10OnSlot(
     ControllerOwner *owner,
     uint32_t slotIdx,
     uint64_t physLba,
     uint32_t blocks,
     bool lockGate,
     bool isExclusiveCaller = false) {
-    const uint32_t maxReadBlocks = p0EffectiveMaxReadBlocks(owner);
+    const uint32_t maxReadBlocks = ufsEffectiveMaxReadBlocks(owner);
     if (!owner || slotIdx >= owner->slotCount || blocks == 0u || blocks > maxReadBlocks || physLba > UINT32_MAX) {
         return TB376FC_UFS_ERR_ARG;
     }
     UfsSlot &sl = owner->slots[slotIdx];
     uint8_t *ucd = sl.ucdVirt;
     const uint32_t byteLen = blocks * TB376FC_UFS_BLOCK_BYTES;
-    p0ZeroUcdSlot(ucd);
+    ufsZeroUcdSlot(ucd);
     ucd[0] = 0x01u;
     ucd[1] = 0x40u;
     ucd[2] = 0x00u;
@@ -1506,11 +1506,11 @@ int p0StartRead10OnSlot(
     sm8735UfsWriteBe32(ucd + 18u, static_cast<uint32_t>(physLba));
     sm8735UfsWriteBe16(ucd + 23u, static_cast<uint16_t>(blocks));
 
-    const int rc = p0StartSlot(owner, slotIdx, 2u, byteLen, sl.bufVirt, sl.bufPhys, sl.bufBytes, lockGate, isExclusiveCaller);
-    return p0HandleReadFailure(owner, rc, lockGate);
+    const int rc = ufsStartSlot(owner, slotIdx, 2u, byteLen, sl.bufVirt, sl.bufPhys, sl.bufBytes, lockGate, isExclusiveCaller);
+    return ufsHandleReadFailure(owner, rc, lockGate);
 }
 
-int p0WaitRead10OnSlot(
+int ufsWaitRead10OnSlot(
     ControllerOwner *owner,
     uint32_t slotIdx,
     uint64_t physLba,
@@ -1521,7 +1521,7 @@ int p0WaitRead10OnSlot(
     if (!owner || slotIdx >= owner->slotCount) return TB376FC_UFS_ERR_ARG;
     UfsSlot &sl = owner->slots[slotIdx];
     const uint32_t byteLen = blocks * TB376FC_UFS_BLOCK_BYTES;
-    int rc = p0WaitSlot(owner, slotIdx, 2u, byteLen, sl.bufVirt, sl.bufPhys, /*isSync=*/false, lockGate);
+    int rc = ufsWaitSlot(owner, slotIdx, 2u, byteLen, sl.bufVirt, sl.bufPhys, /*isSync=*/false, lockGate);
     for (uint32_t retry = 0u; rc == TB376FC_UFS_ERR_RETRY_BUSY && retry < TB376FC_UFS_BUSY_RETRY_MAX; ++retry) {
         if (lockGate) {
             IOLockLock(owner->gate);
@@ -1530,20 +1530,20 @@ int p0WaitRead10OnSlot(
         } else {
             owner->perfBusyRetries++;
         }
-        p0RetryBackoffWait(owner, tb376fc_ufs_busy_retry_delay_us(retry), lockGate);
-        rc = p0StartRead10OnSlot(owner, slotIdx, physLba, blocks, lockGate, isExclusiveCaller);
+        ufsRetryBackoffWait(owner, tb376fc_ufs_busy_retry_delay_us(retry), lockGate);
+        rc = ufsStartRead10OnSlot(owner, slotIdx, physLba, blocks, lockGate, isExclusiveCaller);
         if (rc != TB376FC_UFS_OK) {
             return rc;
         }
-        rc = p0WaitSlot(owner, slotIdx, 2u, byteLen, sl.bufVirt, sl.bufPhys, /*isSync=*/false, lockGate);
+        rc = ufsWaitSlot(owner, slotIdx, 2u, byteLen, sl.bufVirt, sl.bufPhys, /*isSync=*/false, lockGate);
     }
     if (rc == TB376FC_UFS_ERR_RETRY_BUSY) {
         rc = TB376FC_UFS_ERR_HW;
     }
     if (rc != TB376FC_UFS_OK) {
-        return p0HandleReadFailure(owner, rc, lockGate);
+        return ufsHandleReadFailure(owner, rc, lockGate);
     }
-    const uint64_t nowUs = p0NowUs();
+    const uint64_t nowUs = ufsNowUs();
     const uint64_t durUs = (nowUs >= startUs) ? (nowUs - startUs) : 0ULL;
     if (lockGate) IOLockLock(owner->gate);
     owner->ctrl.rawBlockReads += blocks;
@@ -1553,7 +1553,7 @@ int p0WaitRead10OnSlot(
     return TB376FC_UFS_OK;
 }
 
-int p0ExecRead10OnSlot(
+int ufsExecRead10OnSlot(
     ControllerOwner *owner,
     uint32_t slotIdx,
     uint64_t physLba,
@@ -1561,13 +1561,13 @@ int p0ExecRead10OnSlot(
     bool lockGate,
     bool isExclusiveCaller = false) {
     if (!owner) return TB376FC_UFS_ERR_ARG;
-    const uint64_t t0 = p0NowUs();
-    const int rc = p0StartRead10OnSlot(owner, slotIdx, physLba, blocks, lockGate, isExclusiveCaller);
+    const uint64_t t0 = ufsNowUs();
+    const int rc = ufsStartRead10OnSlot(owner, slotIdx, physLba, blocks, lockGate, isExclusiveCaller);
     if (rc != TB376FC_UFS_OK) return rc;
-    return p0WaitRead10OnSlot(owner, slotIdx, physLba, blocks, t0, lockGate, isExclusiveCaller);
+    return ufsWaitRead10OnSlot(owner, slotIdx, physLba, blocks, t0, lockGate, isExclusiveCaller);
 }
 
-int p0ExecWrite10OnSlot(
+int ufsExecWrite10OnSlot(
     ControllerOwner *owner,
     uint32_t slotIdx,
     uint64_t physLba,
@@ -1589,9 +1589,9 @@ int p0ExecWrite10OnSlot(
             IOLockLock(owner->gate);
             owner->perfBusyRetries++;
             IOLockUnlock(owner->gate);
-            p0RetryBackoffWait(owner, tb376fc_ufs_busy_retry_delay_us(attempt - 1u), /*lockGate=*/true);
+            ufsRetryBackoffWait(owner, tb376fc_ufs_busy_retry_delay_us(attempt - 1u), /*lockGate=*/true);
         }
-        p0ZeroUcdSlot(ucd);
+        ufsZeroUcdSlot(ucd);
         ucd[0] = 0x01u;
         ucd[1] = 0x20u;
         ucd[2] = 0x00u;
@@ -1602,9 +1602,9 @@ int p0ExecWrite10OnSlot(
         sm8735UfsWriteBe32(ucd + 18u, static_cast<uint32_t>(physLba));
         sm8735UfsWriteBe16(ucd + 23u, static_cast<uint16_t>(blocks));
 
-        rc = p0StartSlot(owner, slotIdx, 1u, byteLen, wVirt, wPhys, wCapBytes, /*lockGate=*/true);
+        rc = ufsStartSlot(owner, slotIdx, 1u, byteLen, wVirt, wPhys, wCapBytes, /*lockGate=*/true);
         if (rc == TB376FC_UFS_OK) {
-            rc = p0WaitSlot(owner, slotIdx, 1u, byteLen, wVirt, wPhys, /*isSync=*/false, /*lockGate=*/true);
+            rc = ufsWaitSlot(owner, slotIdx, 1u, byteLen, wVirt, wPhys, /*isSync=*/false, /*lockGate=*/true);
         }
         if (rc != TB376FC_UFS_ERR_RETRY_BUSY) {
             break;
@@ -1617,9 +1617,9 @@ int p0ExecWrite10OnSlot(
         IOLockLock(owner->gate);
         owner->perfWriteCmds++;
         IOLockUnlock(owner->gate);
-    } else if (rc != TB376FC_P0_ERR_FIREWALL_DENIED) {
+    } else if (rc != TB376FC_UFS_ERR_FIREWALL_DENIED) {
         IOLockLock(owner->gate);
-        if (!owner->quiescing && !p0QuiesceAllSlotsLocked(owner)) {
+        if (!owner->quiescing && !ufsQuiesceAllSlotsLocked(owner)) {
             tb376fcInvokeQuiescePanic(&owner->ctrl);
             IOLockUnlock(owner->gate);
             return TB376FC_UFS_ERR_QUIESCE_FAILED;
@@ -1637,7 +1637,7 @@ int p0ExecWrite10OnSlot(
  *   3. Releases owner->gate & wakes READ slots during the 11-43 ms NAND flush (syncOptLevel == 2)
  *      and waits non-spinning via IOLockSleepDeadline + cooperative reader completion nudge!
  */
-int p0ExecSyncCache10Opt(ControllerOwner *owner, bool forceHw) {
+int ufsExecSyncCache10Opt(ControllerOwner *owner, bool forceHw) {
     if (!owner || !owner->gate) return TB376FC_UFS_ERR_ARG;
 
     IOLockLock(owner->gate);
@@ -1655,7 +1655,7 @@ int p0ExecSyncCache10Opt(ControllerOwner *owner, bool forceHw) {
         /* Never coalesce while an exclusive writer is actively executing WRITE(10), because
          * writeSeq is incremented on write completion! Wait for exclusiveActive to drain first. */
         if (owner->exclusiveActive && !owner->syncInFlight) {
-            p0LockSleep(owner->gate, &owner->barrierWaitEvent);
+            ufsLockSleep(owner->gate, &owner->barrierWaitEvent);
             continue;
         }
         wantSeq = owner->writeSeq;
@@ -1670,7 +1670,7 @@ int p0ExecSyncCache10Opt(ControllerOwner *owner, bool forceHw) {
         }
         if (act == TB376FC_UFS_SYNC_ACT_WAIT_INFLIGHT) {
             while (owner->syncInFlight && owner->ctrl.online && !owner->quiescing) {
-                p0LockSleep(owner->gate, &owner->syncWaitEvent);
+                ufsLockSleep(owner->gate, &owner->syncWaitEvent);
             }
             if (!owner->ctrl.online || owner->quiescing) {
                 const int failRc = (owner->lastSyncRc != TB376FC_UFS_OK)
@@ -1697,7 +1697,7 @@ int p0ExecSyncCache10Opt(ControllerOwner *owner, bool forceHw) {
         if (!owner->ctrl.online || !owner->dataWriteEnabled || owner->quiescing) {
             owner->barrierWaiters--;
             __atomic_fetch_sub(&owner->barrierWaitersAtomic, 1u, __ATOMIC_RELEASE);
-            p0WakeAllWaitersLocked(owner);
+            ufsWakeAllWaitersLocked(owner);
             IOLockUnlock(owner->gate);
             return TB376FC_UFS_ERR_OFFLINE;
         }
@@ -1706,7 +1706,7 @@ int p0ExecSyncCache10Opt(ControllerOwner *owner, bool forceHw) {
             owner->barrierWaiters--;
             __atomic_fetch_sub(&owner->barrierWaitersAtomic, 1u, __ATOMIC_RELEASE);
             owner->perfSyncCoalesced++;
-            p0WakeAllWaitersLocked(owner);
+            ufsWakeAllWaitersLocked(owner);
             IOLockUnlock(owner->gate);
             return TB376FC_UFS_OK;
         }
@@ -1716,7 +1716,7 @@ int p0ExecSyncCache10Opt(ControllerOwner *owner, bool forceHw) {
                 break;
             }
         }
-        p0LockSleep(owner->gate, &owner->barrierWaitEvent);
+        ufsLockSleep(owner->gate, &owner->barrierWaitEvent);
     }
 
     owner->barrierWaiters--;
@@ -1738,14 +1738,14 @@ int p0ExecSyncCache10Opt(ControllerOwner *owner, bool forceHw) {
 
     UfsSlot &sl = owner->slots[syncSlot];
     uint8_t *ucd = sl.ucdVirt;
-    const uint64_t t0 = p0NowUs();
+    const uint64_t t0 = ufsNowUs();
     int rc = TB376FC_UFS_ERR_HW;
     for (uint32_t attempt = 0u; attempt <= TB376FC_UFS_BUSY_RETRY_MAX; ++attempt) {
         if (attempt > 0u) {
             IOLockLock(owner->gate);
             owner->perfBusyRetries++;
             IOLockUnlock(owner->gate);
-            p0RetryBackoffWait(owner, tb376fc_ufs_busy_retry_delay_us(attempt - 1u), /*lockGate=*/true);
+            ufsRetryBackoffWait(owner, tb376fc_ufs_busy_retry_delay_us(attempt - 1u), /*lockGate=*/true);
             if (!holdsExclusive) {
                 /* Re-drain any concurrent readers spawned during attempt 0 before re-ringing SYNC! */
                 IOLockLock(owner->gate);
@@ -1753,12 +1753,12 @@ int p0ExecSyncCache10Opt(ControllerOwner *owner, bool forceHw) {
                 __atomic_fetch_add(&owner->barrierWaitersAtomic, 1u, __ATOMIC_RELEASE);
                 while (owner->ctrl.online && !owner->quiescing &&
                        (owner->exclusiveActive || owner->hwInFlightMask != 0u)) {
-                    p0LockSleep(owner->gate, &owner->barrierWaitEvent);
+                    ufsLockSleep(owner->gate, &owner->barrierWaitEvent);
                 }
                 owner->barrierWaiters--;
                 __atomic_fetch_sub(&owner->barrierWaitersAtomic, 1u, __ATOMIC_RELEASE);
                 if (!owner->ctrl.online || owner->quiescing) {
-                    p0WakeAllWaitersLocked(owner);
+                    ufsWakeAllWaitersLocked(owner);
                     IOLockUnlock(owner->gate);
                     rc = TB376FC_UFS_ERR_OFFLINE;
                     break;
@@ -1768,14 +1768,14 @@ int p0ExecSyncCache10Opt(ControllerOwner *owner, bool forceHw) {
                 IOLockUnlock(owner->gate);
             }
         }
-        p0ZeroUcdSlot(ucd);
+        ufsZeroUcdSlot(ucd);
         ucd[0] = 0x01u;
         ucd[1] = 0x00u;
         ucd[2] = 0x00u;
         ucd[3] = static_cast<uint8_t>(sl.hwSlot);
         ucd[16] = 0x35u;
 
-        rc = p0StartSlot(owner, syncSlot, 0u, 0u, nullptr, 0ULL, 0u, /*lockGate=*/true);
+        rc = ufsStartSlot(owner, syncSlot, 0u, 0u, nullptr, 0ULL, 0u, /*lockGate=*/true);
         if (rc == TB376FC_UFS_OK) {
             const uint32_t syncDbrBit = UINT32_C(1) << sl.hwSlot;
             __atomic_store_n(&owner->syncHwDbrBitAtomic, syncDbrBit, __ATOMIC_RELEASE);
@@ -1785,10 +1785,10 @@ int p0ExecSyncCache10Opt(ControllerOwner *owner, bool forceHw) {
                 IOLockLock(owner->gate);
                 owner->exclusiveActive = false;
                 holdsExclusive = false;
-                p0LockWakeupAll(owner->gate, &owner->slotWaitEvent);
+                ufsLockWakeupAll(owner->gate, &owner->slotWaitEvent);
                 IOLockUnlock(owner->gate);
             }
-            rc = p0WaitSlot(owner, syncSlot, 0u, 0u, nullptr, 0ULL, /*isSync=*/true, /*lockGate=*/true);
+            rc = ufsWaitSlot(owner, syncSlot, 0u, 0u, nullptr, 0ULL, /*isSync=*/true, /*lockGate=*/true);
             __atomic_store_n(&owner->syncHwDbrBitAtomic, 0u, __ATOMIC_RELEASE);
         }
         if (rc != TB376FC_UFS_ERR_RETRY_BUSY) {
@@ -1798,7 +1798,7 @@ int p0ExecSyncCache10Opt(ControllerOwner *owner, bool forceHw) {
     if (rc == TB376FC_UFS_ERR_RETRY_BUSY) {
         rc = TB376FC_UFS_ERR_HW;
     }
-    const uint64_t nowUs = p0NowUs();
+    const uint64_t nowUs = ufsNowUs();
     const uint64_t durUs = (nowUs >= t0) ? (nowUs - t0) : 0ULL;
 
     IOLockLock(owner->gate);
@@ -1818,13 +1818,13 @@ int p0ExecSyncCache10Opt(ControllerOwner *owner, bool forceHw) {
         owner->perfSyncHwCmds++;
         owner->perfSyncTotalUs += durUs;
         __atomic_fetch_add(&tb376fc_ufs_data_syncs, 1ULL, __ATOMIC_RELAXED);
-    } else if (rc != TB376FC_P0_ERR_FIREWALL_DENIED) {
-        if (!owner->quiescing && !p0QuiesceAllSlotsLocked(owner)) {
+    } else if (rc != TB376FC_UFS_ERR_FIREWALL_DENIED) {
+        if (!owner->quiescing && !ufsQuiesceAllSlotsLocked(owner)) {
             tb376fcInvokeQuiescePanic(&owner->ctrl);
             rc = TB376FC_UFS_ERR_QUIESCE_FAILED;
         }
     }
-    p0WakeAllWaitersLocked(owner);
+    ufsWakeAllWaitersLocked(owner);
     IOLockUnlock(owner->gate);
     return rc;
 }
@@ -1838,7 +1838,7 @@ int p0ExecSyncCache10Opt(ControllerOwner *owner, bool forceHw) {
  *     pipelining even for a single thread!) using non-blocking secondary slot lease (0 deadlock!).
  *   - Preserves 100% per-4K SHA-256 verification, 0 unverified bytes leaked, and fail-closed quiesce!
  */
-int p0WindowReadSectorsFast(
+int ufsWindowReadSectorsFast(
     ControllerOwner *owner,
     uint32_t windowIndex,
     uint64_t startSector,
@@ -1865,15 +1865,15 @@ int p0WindowReadSectorsFast(
 
     const uint64_t totalBytes = sectorCount * TB376FC_UFS_SECTOR_BYTES;
     const uint64_t baseOff = startSector * TB376FC_UFS_SECTOR_BYTES;
-    const uint32_t maxBlocks = p0EffectiveMaxReadBlocks(owner);
+    const uint32_t maxBlocks = ufsEffectiveMaxReadBlocks(owner);
 
     uint32_t sCur = 0u;
-    int rc = p0AcquireReadSlot(owner, /*requireDataWrite=*/false, &sCur);
+    int rc = ufsAcquireReadSlot(owner, /*requireDataWrite=*/false, &sCur);
     if (rc != TB376FC_UFS_OK) {
         return rc;
     }
     if (!win->online) {
-        p0ReleaseReadSlot(owner, sCur);
+        ufsReleaseReadSlot(owner, sCur);
         return TB376FC_UFS_ERR_OFFLINE;
     }
 
@@ -1890,14 +1890,14 @@ int p0WindowReadSectorsFast(
         ctrl->extents.extents, ctrl->extents.extentCount, ctrl->extents.totalBlocks,
         &extHint, &cur);
     if (rc != TB376FC_UFS_OK) {
-        p0ReleaseReadSlot(owner, sCur);
+        ufsReleaseReadSlot(owner, sCur);
         return rc;
     }
 
-    uint64_t tCurStart = p0NowUs();
-    rc = p0StartRead10OnSlot(owner, sCur, cur.physLba, cur.physBlocks, /*lockGate=*/true);
+    uint64_t tCurStart = ufsNowUs();
+    rc = ufsStartRead10OnSlot(owner, sCur, cur.physLba, cur.physBlocks, /*lockGate=*/true);
     if (rc != TB376FC_UFS_OK) {
-        p0ReleaseReadSlot(owner, sCur);
+        ufsReleaseReadSlot(owner, sCur);
         return rc;
     }
 
@@ -1907,44 +1907,44 @@ int p0WindowReadSectorsFast(
     uint64_t tNextStart = 0ULL;
 
     /* Immediately pipeline Chunk 1 into a 2nd HW slot before Chunk 0 even finishes (true HW QD=2)! */
-    if (cur.chunkBytes < totalBytes && p0TryAcquireReadSlot(owner, &sNext)) {
+    if (cur.chunkBytes < totalBytes && ufsTryAcquireReadSlot(owner, &sNext)) {
         hasNextSlot = true;
         rc = tb376fc_ufs_plan_window_chunk(
             win->offset, win->size, baseOff + cur.chunkBytes, totalBytes - cur.chunkBytes, maxBlocks,
             ctrl->extents.extents, ctrl->extents.extentCount, ctrl->extents.totalBlocks,
             &extHint, &next);
         if (rc != TB376FC_UFS_OK) {
-            (void)p0WaitRead10OnSlot(owner, sCur, cur.physLba, cur.physBlocks, tCurStart, /*lockGate=*/true);
-            p0ReleaseReadSlot(owner, sNext);
-            p0ReleaseReadSlot(owner, sCur);
+            (void)ufsWaitRead10OnSlot(owner, sCur, cur.physLba, cur.physBlocks, tCurStart, /*lockGate=*/true);
+            ufsReleaseReadSlot(owner, sNext);
+            ufsReleaseReadSlot(owner, sCur);
             return rc;
         }
-        tNextStart = p0NowUs();
-        rc = p0StartRead10OnSlot(owner, sNext, next.physLba, next.physBlocks, /*lockGate=*/true);
+        tNextStart = ufsNowUs();
+        rc = ufsStartRead10OnSlot(owner, sNext, next.physLba, next.physBlocks, /*lockGate=*/true);
         if (rc != TB376FC_UFS_OK) {
             if (owner->ctrl.online && !owner->quiescing) {
-                (void)p0WaitRead10OnSlot(owner, sCur, cur.physLba, cur.physBlocks, tCurStart, /*lockGate=*/true);
+                (void)ufsWaitRead10OnSlot(owner, sCur, cur.physLba, cur.physBlocks, tCurStart, /*lockGate=*/true);
             }
-            p0ReleaseReadSlot(owner, sNext);
-            p0ReleaseReadSlot(owner, sCur);
+            ufsReleaseReadSlot(owner, sNext);
+            ufsReleaseReadSlot(owner, sCur);
             return rc;
         }
         nextInFlight = true;
     }
 
     for (;;) {
-        rc = p0WaitRead10OnSlot(owner, sCur, cur.physLba, cur.physBlocks, tCurStart, /*lockGate=*/true);
+        rc = ufsWaitRead10OnSlot(owner, sCur, cur.physLba, cur.physBlocks, tCurStart, /*lockGate=*/true);
         if (rc != TB376FC_UFS_OK) {
             if (nextInFlight) {
                 IOLockLock(owner->gate);
                 const bool needDrainNext = owner->ctrl.online && !owner->quiescing;
                 IOLockUnlock(owner->gate);
                 if (needDrainNext) {
-                    (void)p0WaitRead10OnSlot(owner, sNext, next.physLba, next.physBlocks, tNextStart, /*lockGate=*/true);
+                    (void)ufsWaitRead10OnSlot(owner, sNext, next.physLba, next.physBlocks, tNextStart, /*lockGate=*/true);
                 }
             }
-            if (hasNextSlot) p0ReleaseReadSlot(owner, sNext);
-            p0ReleaseReadSlot(owner, sCur);
+            if (hasNextSlot) ufsReleaseReadSlot(owner, sNext);
+            ufsReleaseReadSlot(owner, sCur);
             if (localVerified > 0ULL) {
                 IOLockLock(owner->gate);
                 ctrl->verifiedBlocks += localVerified;
@@ -1961,7 +1961,7 @@ int p0WindowReadSectorsFast(
         /* If more chunks remain and we don't have nextInFlight yet, try non-blocking 2nd slot now! */
         if (hasMore && !nextInFlight &&
             __atomic_load_n(&owner->barrierWaitersAtomic, __ATOMIC_ACQUIRE) == 0u) {
-            if (!hasNextSlot && p0TryAcquireReadSlot(owner, &sNext)) {
+            if (!hasNextSlot && ufsTryAcquireReadSlot(owner, &sNext)) {
                 hasNextSlot = true;
             }
             if (hasNextSlot) {
@@ -1970,8 +1970,8 @@ int p0WindowReadSectorsFast(
                     ctrl->extents.extents, ctrl->extents.extentCount, ctrl->extents.totalBlocks,
                     &extHint, &next);
                 if (rc != TB376FC_UFS_OK) {
-                    p0ReleaseReadSlot(owner, sNext);
-                    p0ReleaseReadSlot(owner, sCur);
+                    ufsReleaseReadSlot(owner, sNext);
+                    ufsReleaseReadSlot(owner, sCur);
                     if (localVerified > 0ULL) {
                         IOLockLock(owner->gate);
                         ctrl->verifiedBlocks += localVerified;
@@ -1981,11 +1981,11 @@ int p0WindowReadSectorsFast(
                     if (outBytesDelivered) *outBytesDelivered = delivered;
                     return rc;
                 }
-                tNextStart = p0NowUs();
-                rc = p0StartRead10OnSlot(owner, sNext, next.physLba, next.physBlocks, /*lockGate=*/true);
+                tNextStart = ufsNowUs();
+                rc = ufsStartRead10OnSlot(owner, sNext, next.physLba, next.physBlocks, /*lockGate=*/true);
                 if (rc != TB376FC_UFS_OK) {
-                    p0ReleaseReadSlot(owner, sNext);
-                    p0ReleaseReadSlot(owner, sCur);
+                    ufsReleaseReadSlot(owner, sNext);
+                    ufsReleaseReadSlot(owner, sCur);
                     if (localVerified > 0ULL) {
                         IOLockLock(owner->gate);
                         ctrl->verifiedBlocks += localVerified;
@@ -2008,13 +2008,13 @@ int p0WindowReadSectorsFast(
             const uint64_t blockIdx = (cur.alignedBegin / TB376FC_UFS_BLOCK_BYTES) +
                                       (off / TB376FC_UFS_BLOCK_BYTES);
             if (vr_verify_block(&win->vrView, blockIdx, curBuf + off, blockLen, ctrl->ops.crypto) != VR_OK) {
-                p0LogSlotError(owner, 9u, sCur, owner->slots[sCur].hwSlot, TB376FC_UFS_ERR_BLOCK_INTEGRITY,
+                ufsLogSlotError(owner, 9u, sCur, owner->slots[sCur].hwSlot, TB376FC_UFS_ERR_BLOCK_INTEGRITY,
                                0u, 0u, 0u, 0u, 0u, 0u, 0u, static_cast<uint32_t>(blockIdx), windowIndex, 0u, 0u);
                 IOLockLock(owner->gate);
                 ctrl->integrityFailures++;
                 ctrl->verifiedBlocks += localVerified;
                 win->online = false;
-                if (!p0QuiesceAllSlotsLocked(owner)) {
+                if (!ufsQuiesceAllSlotsLocked(owner)) {
                     tb376fcInvokeQuiescePanic(ctrl);
                 }
                 IOLockUnlock(owner->gate);
@@ -2022,8 +2022,8 @@ int p0WindowReadSectorsFast(
                     __atomic_fetch_add(&tb376fc_ufs_ro_verified_blocks, localVerified, __ATOMIC_RELAXED);
                 }
                 __atomic_fetch_add(&tb376fc_ufs_ro_integrity_failures, 1u, __ATOMIC_RELAXED);
-                if (hasNextSlot) p0ReleaseReadSlot(owner, sNext);
-                p0ReleaseReadSlot(owner, sCur);
+                if (hasNextSlot) ufsReleaseReadSlot(owner, sNext);
+                ufsReleaseReadSlot(owner, sCur);
                 if (outBytesDelivered) *outBytesDelivered = delivered;
                 return TB376FC_UFS_ERR_BLOCK_INTEGRITY;
             }
@@ -2034,10 +2034,10 @@ int p0WindowReadSectorsFast(
         if (writeCaller(callerCtx, delivered, curBuf + cur.headPad, cur.chunkBytes) != 0) {
             if (nextInFlight) {
                 /* Always drain in-flight secondary slot DMA before releasing or returning! */
-                (void)p0WaitRead10OnSlot(owner, sNext, next.physLba, next.physBlocks, tNextStart, /*lockGate=*/true);
+                (void)ufsWaitRead10OnSlot(owner, sNext, next.physLba, next.physBlocks, tNextStart, /*lockGate=*/true);
             }
-            if (hasNextSlot) p0ReleaseReadSlot(owner, sNext);
-            p0ReleaseReadSlot(owner, sCur);
+            if (hasNextSlot) ufsReleaseReadSlot(owner, sNext);
+            ufsReleaseReadSlot(owner, sCur);
             if (localVerified > 0ULL) {
                 IOLockLock(owner->gate);
                 ctrl->verifiedBlocks += localVerified;
@@ -2050,8 +2050,8 @@ int p0WindowReadSectorsFast(
         delivered = nextDelivered;
 
         if (!hasMore) {
-            if (hasNextSlot) p0ReleaseReadSlot(owner, sNext);
-            p0ReleaseReadSlot(owner, sCur);
+            if (hasNextSlot) ufsReleaseReadSlot(owner, sNext);
+            ufsReleaseReadSlot(owner, sCur);
             break;
         }
 
@@ -2068,9 +2068,9 @@ int p0WindowReadSectorsFast(
                     ctrl->extents.extents, ctrl->extents.extentCount, ctrl->extents.totalBlocks,
                     &extHint, &afterNext);
                 if (rc != TB376FC_UFS_OK) {
-                    (void)p0WaitRead10OnSlot(owner, sNext, next.physLba, next.physBlocks, tNextStart, /*lockGate=*/true);
-                    p0ReleaseReadSlot(owner, sNext);
-                    p0ReleaseReadSlot(owner, sCur);
+                    (void)ufsWaitRead10OnSlot(owner, sNext, next.physLba, next.physBlocks, tNextStart, /*lockGate=*/true);
+                    ufsReleaseReadSlot(owner, sNext);
+                    ufsReleaseReadSlot(owner, sCur);
                     if (localVerified > 0ULL) {
                         IOLockLock(owner->gate);
                         ctrl->verifiedBlocks += localVerified;
@@ -2080,14 +2080,14 @@ int p0WindowReadSectorsFast(
                     if (outBytesDelivered) *outBytesDelivered = delivered;
                     return rc;
                 }
-                const uint64_t tAfterStart = p0NowUs();
-                rc = p0StartRead10OnSlot(owner, sCur, afterNext.physLba, afterNext.physBlocks, /*lockGate=*/true);
+                const uint64_t tAfterStart = ufsNowUs();
+                rc = ufsStartRead10OnSlot(owner, sCur, afterNext.physLba, afterNext.physBlocks, /*lockGate=*/true);
                 if (rc != TB376FC_UFS_OK) {
                     if (owner->ctrl.online && !owner->quiescing) {
-                        (void)p0WaitRead10OnSlot(owner, sNext, next.physLba, next.physBlocks, tNextStart, /*lockGate=*/true);
+                        (void)ufsWaitRead10OnSlot(owner, sNext, next.physLba, next.physBlocks, tNextStart, /*lockGate=*/true);
                     }
-                    p0ReleaseReadSlot(owner, sNext);
-                    p0ReleaseReadSlot(owner, sCur);
+                    ufsReleaseReadSlot(owner, sNext);
+                    ufsReleaseReadSlot(owner, sCur);
                     if (localVerified > 0ULL) {
                         IOLockLock(owner->gate);
                         ctrl->verifiedBlocks += localVerified;
@@ -2099,29 +2099,29 @@ int p0WindowReadSectorsFast(
                 }
                 const uint32_t oldCurSlot = sCur;
                 sCur = sNext;
-                p0CopyChunkPlan(&cur, &next);
+                ufsCopyChunkPlan(&cur, &next);
                 tCurStart = tNextStart;
                 sNext = oldCurSlot;
-                p0CopyChunkPlan(&next, &afterNext);
+                ufsCopyChunkPlan(&next, &afterNext);
                 tNextStart = tAfterStart;
                 hasNextSlot = true;
                 nextInFlight = true;
             } else {
-                p0ReleaseReadSlot(owner, sCur);
+                ufsReleaseReadSlot(owner, sCur);
                 sCur = sNext;
-                p0CopyChunkPlan(&cur, &next);
+                ufsCopyChunkPlan(&cur, &next);
                 tCurStart = tNextStart;
                 hasNextSlot = false;
                 nextInFlight = false;
             }
         } else {
             if (hasNextSlot) {
-                p0ReleaseReadSlot(owner, sNext);
+                ufsReleaseReadSlot(owner, sNext);
                 hasNextSlot = false;
             }
             if (__atomic_load_n(&owner->barrierWaitersAtomic, __ATOMIC_ACQUIRE) != 0u) {
-                p0ReleaseReadSlot(owner, sCur);
-                rc = p0AcquireReadSlot(owner, /*requireDataWrite=*/false, &sCur);
+                ufsReleaseReadSlot(owner, sCur);
+                rc = ufsAcquireReadSlot(owner, /*requireDataWrite=*/false, &sCur);
                 if (rc != TB376FC_UFS_OK) {
                     if (localVerified > 0ULL) {
                         IOLockLock(owner->gate);
@@ -2138,7 +2138,7 @@ int p0WindowReadSectorsFast(
                 ctrl->extents.extents, ctrl->extents.extentCount, ctrl->extents.totalBlocks,
                 &extHint, &cur);
             if (rc != TB376FC_UFS_OK) {
-                p0ReleaseReadSlot(owner, sCur);
+                ufsReleaseReadSlot(owner, sCur);
                 if (localVerified > 0ULL) {
                     IOLockLock(owner->gate);
                     ctrl->verifiedBlocks += localVerified;
@@ -2148,10 +2148,10 @@ int p0WindowReadSectorsFast(
                 if (outBytesDelivered) *outBytesDelivered = delivered;
                 return rc;
             }
-            tCurStart = p0NowUs();
-            rc = p0StartRead10OnSlot(owner, sCur, cur.physLba, cur.physBlocks, /*lockGate=*/true);
+            tCurStart = ufsNowUs();
+            rc = ufsStartRead10OnSlot(owner, sCur, cur.physLba, cur.physBlocks, /*lockGate=*/true);
             if (rc != TB376FC_UFS_OK) {
-                p0ReleaseReadSlot(owner, sCur);
+                ufsReleaseReadSlot(owner, sCur);
                 if (localVerified > 0ULL) {
                     IOLockLock(owner->gate);
                     ctrl->verifiedBlocks += localVerified;
@@ -2176,7 +2176,7 @@ int p0WindowReadSectorsFast(
     return TB376FC_UFS_OK;
 }
 
-int p0ReadLogicalFromExtentsOnSlot(
+int ufsReadLogicalFromExtentsOnSlot(
     ControllerOwner *owner,
     uint32_t slotIdx,
     bool lockGate,
@@ -2193,7 +2193,7 @@ int p0ReadLogicalFromExtentsOnSlot(
     if (logicalStart >= totalBlocks || blockCount > totalBlocks - logicalStart) {
         return TB376FC_UFS_ERR_SHNGEXT_BOUNDS;
     }
-    const uint32_t maxReadBlocks = p0EffectiveMaxReadBlocks(owner);
+    const uint32_t maxReadBlocks = ufsEffectiveMaxReadBlocks(owner);
     uint64_t rem = blockCount;
     uint64_t cur = logicalStart;
     size_t dstOff = 0u;
@@ -2205,7 +2205,7 @@ int p0ReadLogicalFromExtentsOnSlot(
         const uint64_t avail = ext->blockCount - offInExt;
         uint32_t chunk = static_cast<uint32_t>((rem < avail) ? rem : avail);
         if (chunk > maxReadBlocks) chunk = maxReadBlocks;
-        const int rc = p0ExecRead10OnSlot(owner, slotIdx, ext->lbaStart + offInExt, chunk, lockGate, isExclusiveCaller);
+        const int rc = ufsExecRead10OnSlot(owner, slotIdx, ext->lbaStart + offInExt, chunk, lockGate, isExclusiveCaller);
         if (rc != TB376FC_UFS_OK) return rc;
         const size_t chunkBytes = static_cast<size_t>(chunk) * TB376FC_UFS_BLOCK_BYTES;
         tb376fc_ufs_fast_copy(dst + dstOff, owner->slots[slotIdx].bufVirt, chunkBytes);
@@ -2216,7 +2216,7 @@ int p0ReadLogicalFromExtentsOnSlot(
     return TB376FC_UFS_OK;
 }
 
-int p0ReadLogicalFromExtents(
+int ufsReadLogicalFromExtents(
     ControllerOwner *owner,
     const Tb376fcShngextExtent *exts,
     uint32_t extCount,
@@ -2224,18 +2224,18 @@ int p0ReadLogicalFromExtents(
     uint64_t logicalStart,
     uint32_t blockCount,
     uint8_t *dst) {
-    return p0ReadLogicalFromExtentsOnSlot(
+    return ufsReadLogicalFromExtentsOnSlot(
         owner, 0u, /*lockGate=*/true, exts, extCount, totalBlocks, logicalStart, blockCount, dst, /*isExclusiveCaller=*/true);
 }
 
-int p0InitFirmwareContainer(ControllerOwner *owner, const uint8_t *fwBlob, size_t fwLen, const uint8_t *trustedKey) {
-    if (!owner || !fwBlob || fwLen == 0u) return TB376FC_P0_ERR_SHNGFW_FORMAT;
+int ufsInitFirmwareContainer(ControllerOwner *owner, const uint8_t *fwBlob, size_t fwLen, const uint8_t *trustedKey) {
+    if (!owner || !fwBlob || fwLen == 0u) return TB376FC_UFS_ERR_SHNGFW_FORMAT;
     int rc = tb376fcP0ParseAndVerifyShngfw01(fwBlob, fwLen, trustedKey, owner->ctrl.ops.crypto, &owner->fwState.extents);
     if (rc != TB376FC_UFS_OK) return rc;
     if (!tb376fcP0ExtentArrayDisjoint(owner->ctrl.extents.extents, owner->ctrl.extents.extentCount,
                                       owner->fwState.extents.extents, owner->fwState.extents.extentCount)) {
         sm8735UfsZero(&owner->fwState, sizeof(owner->fwState));
-        return TB376FC_P0_ERR_SHNGFW_OVERLAP;
+        return TB376FC_UFS_ERR_SHNGFW_OVERLAP;
     }
 
     uint8_t *superBuf = static_cast<uint8_t *>(owner->ctrl.ops.allocZero(owner->ctrl.ops.ctx, TB376FC_SHNGFW01_SUPER_BYTES));
@@ -2250,10 +2250,10 @@ int p0InitFirmwareContainer(ControllerOwner *owner, const uint8_t *fwBlob, size_
         return TB376FC_UFS_ERR_NOMEM;
     }
 
-    rc = p0ReadLogicalFromExtents(owner, owner->fwState.extents.extents, owner->fwState.extents.extentCount,
+    rc = ufsReadLogicalFromExtents(owner, owner->fwState.extents.extents, owner->fwState.extents.extentCount,
                                   owner->fwState.extents.totalBlocks, 0ULL, 1u, superBuf);
     if (rc == TB376FC_UFS_OK) {
-        rc = p0ReadLogicalFromExtents(owner, owner->fwState.extents.extents, owner->fwState.extents.extentCount,
+        rc = ufsReadLogicalFromExtents(owner, owner->fwState.extents.extents, owner->fwState.extents.extentCount,
                                       owner->fwState.extents.totalBlocks, 1ULL, TB376FC_SHNGFW01_INDEX_BLOCKS, indexBuf);
     }
     uint32_t count = 0u;
@@ -2268,7 +2268,7 @@ int p0InitFirmwareContainer(ControllerOwner *owner, const uint8_t *fwBlob, size_
     if (rc != TB376FC_UFS_OK || count == 0u) {
         owner->ctrl.ops.freeMem(owner->ctrl.ops.ctx, tmpEnts, maxEntBytes);
         sm8735UfsZero(&owner->fwState, sizeof(owner->fwState));
-        return (rc != TB376FC_UFS_OK) ? rc : TB376FC_P0_ERR_SHNGFW_FORMAT;
+        return (rc != TB376FC_UFS_OK) ? rc : TB376FC_UFS_ERR_SHNGFW_FORMAT;
     }
 
     const size_t compactBytes = static_cast<size_t>(count) * sizeof(Tb376fcShngfw01Entry);
@@ -2289,8 +2289,8 @@ int p0InitFirmwareContainer(ControllerOwner *owner, const uint8_t *fwBlob, size_
     return TB376FC_UFS_OK;
 }
 
-int p0ValidateDataContainer(ControllerOwner *owner, const uint8_t *datBlob, size_t datLen, const uint8_t *trustedKey) {
-    if (!owner || !datBlob || datLen == 0u) return TB376FC_P0_ERR_SHNGDAT_FORMAT;
+int ufsValidateDataContainer(ControllerOwner *owner, const uint8_t *datBlob, size_t datLen, const uint8_t *trustedKey) {
+    if (!owner || !datBlob || datLen == 0u) return TB376FC_UFS_ERR_SHNGDAT_FORMAT;
     owner->dataWriteEnabled = false;
     int rc = tb376fcP0ParseAndVerifyShngdat1(datBlob, datLen, trustedKey, owner->ctrl.ops.crypto, &owner->dataTbl);
     if (rc != TB376FC_UFS_OK) return rc;
@@ -2298,17 +2298,17 @@ int p0ValidateDataContainer(ControllerOwner *owner, const uint8_t *datBlob, size
     if (!tb376fcP0ExtentArrayDisjoint(owner->ctrl.extents.extents, owner->ctrl.extents.extentCount,
                                       owner->dataTbl.extents, owner->dataTbl.extentCount)) {
         sm8735UfsZero(&owner->dataTbl, sizeof(owner->dataTbl));
-        return TB376FC_P0_ERR_SHNGDAT_OVERLAP;
+        return TB376FC_UFS_ERR_SHNGDAT_OVERLAP;
     }
     if (owner->fwState.extents.verified &&
         !tb376fcP0ExtentArrayDisjoint(owner->fwState.extents.extents, owner->fwState.extents.extentCount,
                                       owner->dataTbl.extents, owner->dataTbl.extentCount)) {
         sm8735UfsZero(&owner->dataTbl, sizeof(owner->dataTbl));
-        return TB376FC_P0_ERR_SHNGDAT_OVERLAP;
+        return TB376FC_UFS_ERR_SHNGDAT_OVERLAP;
     }
 
     uint8_t blockBuf[TB376FC_UFS_BLOCK_BYTES];
-    rc = p0ReadLogicalFromExtents(owner, owner->dataTbl.extents, owner->dataTbl.extentCount,
+    rc = ufsReadLogicalFromExtents(owner, owner->dataTbl.extents, owner->dataTbl.extentCount,
                                   owner->dataTbl.totalBlocks, 0ULL, 1u, blockBuf);
     if (rc != TB376FC_UFS_OK) {
         sm8735UfsZero(&owner->dataTbl, sizeof(owner->dataTbl));
@@ -2320,7 +2320,7 @@ int p0ValidateDataContainer(ControllerOwner *owner, const uint8_t *datBlob, size
         return rc;
     }
 
-    rc = p0ReadLogicalFromExtents(owner, owner->dataTbl.extents, owner->dataTbl.extentCount,
+    rc = ufsReadLogicalFromExtents(owner, owner->dataTbl.extents, owner->dataTbl.extentCount,
                                   owner->dataTbl.totalBlocks, 1ULL, 1u, blockBuf);
     if (rc != TB376FC_UFS_OK) {
         sm8735UfsZero(&owner->dataTbl, sizeof(owner->dataTbl));
@@ -2337,7 +2337,7 @@ int p0ValidateDataContainer(ControllerOwner *owner, const uint8_t *datBlob, size
 void releaseOwnerRef(ControllerOwner *cur) {
     const bool lastRef = (cur->refCount > 0u) && (--cur->refCount == 0u);
     if (lastRef) {
-        const bool quiesced = p0QuiesceAllSlotsLocked(cur);
+        const bool quiesced = ufsQuiesceAllSlotsLocked(cur);
         if (!quiesced) {
             tb376fcInvokeQuiescePanic(&cur->ctrl);
             IOLockUnlock(cur->gate);
@@ -2347,7 +2347,7 @@ void releaseOwnerRef(ControllerOwner *cur) {
         void (*freeMemFn)(void *, void *, size_t) = cur->ctrl.ops.freeMem;
         void *opsCtx = cur->ctrl.ops.ctx;
 #endif
-        p0FreeOwnerResources(cur);
+        ufsFreeOwnerResources(cur);
         tb376fcControllerDestroy(&cur->ctrl);
         IOLockUnlock(cur->gate);
         IOLockFree(cur->gate);
@@ -2526,7 +2526,7 @@ IOReturn Tb376fcUfsWindowDevice::doAsyncReadWrite(
     retain();
     uint64_t actual = 0;
     /* Runs multi-slot hardware I/O + vr_verify_block() SHA-256 + writeBytes() OUTSIDE owner->gate! */
-    const int rc = p0WindowReadSectorsFast(
+    const int rc = ufsWindowReadSectorsFast(
         owner, windowIndex, block, count, writeToIoMemoryDescriptor, buffer, &actual);
 
     completion->action(completion->target, completion->parameter, mapControllerError(rc), actual);
@@ -2687,7 +2687,7 @@ bool Tb376fcUfsDataWindowDevice::start(IOService *provider) {
 
 IOReturn Tb376fcUfsDataWindowDevice::doSynchronizeCache() {
     if (!__atomic_load_n(&online, __ATOMIC_ACQUIRE) || !owner || !owner->gate) return kIOReturnNotReady;
-    const int rc = p0ExecSyncCache10Opt(owner, /*forceHw=*/false);
+    const int rc = ufsExecSyncCache10Opt(owner, /*forceHw=*/false);
     return mapControllerError(rc);
 }
 
@@ -2715,17 +2715,17 @@ IOReturn Tb376fcUfsDataWindowDevice::doAsyncReadWrite(
     if (!isWrite) {
         /* Multi-slot concurrent READ path on APFS Data (unlocked DMA wait + copy, runs concurrently with SYNC!). */
         uint32_t slotIdx = 0u;
-        rc = p0AcquireReadSlot(owner, /*requireDataWrite=*/true, &slotIdx);
+        rc = ufsAcquireReadSlot(owner, /*requireDataWrite=*/true, &slotIdx);
         if (rc != TB376FC_UFS_OK) {
             release();
             return mapControllerError(rc);
         }
         if (!__atomic_load_n(&online, __ATOMIC_ACQUIRE)) {
-            p0ReleaseReadSlot(owner, slotIdx);
+            ufsReleaseReadSlot(owner, slotIdx);
             release();
             return kIOReturnNotReady;
         }
-        const uint32_t maxChunkBlocks = p0EffectiveMaxReadBlocks(owner);
+        const uint32_t maxChunkBlocks = ufsEffectiveMaxReadBlocks(owner);
         while (remSectors > 0ULL) {
             if ((curSector & 7ULL) == 0ULL && remSectors >= 8ULL) {
                 const uint64_t apfsBlock = curSector >> 3;
@@ -2741,7 +2741,7 @@ IOReturn Tb376fcUfsDataWindowDevice::doAsyncReadWrite(
                 if (rc != TB376FC_UFS_OK) break;
 
                 const size_t chunkBytes = static_cast<size_t>(chunkBlocks) * TB376FC_UFS_BLOCK_BYTES;
-                rc = p0ExecRead10OnSlot(owner, slotIdx, physLba, chunkBlocks, /*lockGate=*/true);
+                rc = ufsExecRead10OnSlot(owner, slotIdx, physLba, chunkBlocks, /*lockGate=*/true);
                 if (rc != TB376FC_UFS_OK) break;
                 if (buffer->writeBytes(bufOffset, owner->slots[slotIdx].bufVirt, chunkBytes) != chunkBytes) {
                     rc = TB376FC_UFS_ERR_IO;
@@ -2765,7 +2765,7 @@ IOReturn Tb376fcUfsDataWindowDevice::doAsyncReadWrite(
                 rc = tb376fcP0MapDataLogicalToPhysRun(&owner->dataTbl, apfsBlock, 1u, 1u, &physLba, &chunkBlocks);
                 if (rc != TB376FC_UFS_OK) break;
 
-                rc = p0ExecRead10OnSlot(owner, slotIdx, physLba, 1u, /*lockGate=*/true);
+                rc = ufsExecRead10OnSlot(owner, slotIdx, physLba, 1u, /*lockGate=*/true);
                 if (rc != TB376FC_UFS_OK) break;
                 if (buffer->writeBytes(bufOffset, owner->slots[slotIdx].bufVirt + sliceOff, sliceBytes) != sliceBytes) {
                     rc = TB376FC_UFS_ERR_IO;
@@ -2778,8 +2778,8 @@ IOReturn Tb376fcUfsDataWindowDevice::doAsyncReadWrite(
             }
             if (remSectors > 0ULL &&
                 __atomic_load_n(&owner->barrierWaitersAtomic, __ATOMIC_ACQUIRE) != 0u) {
-                p0ReleaseReadSlot(owner, slotIdx);
-                rc = p0AcquireReadSlot(owner, /*requireDataWrite=*/true, &slotIdx);
+                ufsReleaseReadSlot(owner, slotIdx);
+                rc = ufsAcquireReadSlot(owner, /*requireDataWrite=*/true, &slotIdx);
                 if (rc != TB376FC_UFS_OK) {
                     completion->action(completion->target, completion->parameter, mapControllerError(rc), bufOffset);
                     release();
@@ -2787,25 +2787,25 @@ IOReturn Tb376fcUfsDataWindowDevice::doAsyncReadWrite(
                 }
             }
         }
-        p0ReleaseReadSlot(owner, slotIdx);
+        ufsReleaseReadSlot(owner, slotIdx);
     } else {
         /* Strict barrier WRITE path: drains all active slots & waits for any in-flight SYNC first! */
         uint32_t wSlot = 0u;
-        rc = p0AcquireExclusiveBarrier(owner, /*requireDataWrite=*/true, &wSlot);
+        rc = ufsAcquireExclusiveBarrier(owner, /*requireDataWrite=*/true, &wSlot);
         if (rc != TB376FC_UFS_OK) {
             release();
             return mapControllerError(rc);
         }
         if (!__atomic_load_n(&online, __ATOMIC_ACQUIRE)) {
-            p0ReleaseExclusiveBarrier(owner, /*hasSlot=*/true, wSlot);
+            ufsReleaseExclusiveBarrier(owner, /*hasSlot=*/true, wSlot);
             release();
             return kIOReturnNotReady;
         }
         const bool fua = owner->dataFua || !writeCacheEnabled;
-        const bool useDedicatedWriteBuf = (owner->p0WriteVirt != nullptr);
-        uint8_t *wVirt = useDedicatedWriteBuf ? owner->p0WriteVirt : owner->slots[wSlot].bufVirt;
-        const uint64_t wPhys = useDedicatedWriteBuf ? owner->p0WritePhys : owner->slots[wSlot].bufPhys;
-        const size_t wCap = useDedicatedWriteBuf ? owner->p0WriteBytes : owner->slots[wSlot].bufBytes;
+        const bool useDedicatedWriteBuf = (owner->ufsWriteVirt != nullptr);
+        uint8_t *wVirt = useDedicatedWriteBuf ? owner->ufsWriteVirt : owner->slots[wSlot].bufVirt;
+        const uint64_t wPhys = useDedicatedWriteBuf ? owner->ufsWritePhys : owner->slots[wSlot].bufPhys;
+        const size_t wCap = useDedicatedWriteBuf ? owner->ufsWriteBytes : owner->slots[wSlot].bufBytes;
         const uint32_t maxChunkBlocks = TB376FC_UFS_DATA_MAX_XFER_BLOCKS;
 
         while (remSectors > 0ULL) {
@@ -2830,7 +2830,7 @@ IOReturn Tb376fcUfsDataWindowDevice::doAsyncReadWrite(
                     rc = TB376FC_UFS_ERR_IO;
                     break;
                 }
-                rc = p0ExecWrite10OnSlot(owner, wSlot, physLba, chunkBlocks, fua, wVirt, wPhys, wCap);
+                rc = ufsExecWrite10OnSlot(owner, wSlot, physLba, chunkBlocks, fua, wVirt, wPhys, wCap);
                 if (rc != TB376FC_UFS_OK) break;
                 IOLockLock(owner->gate);
                 owner->writeSeq++;
@@ -2861,7 +2861,7 @@ IOReturn Tb376fcUfsDataWindowDevice::doAsyncReadWrite(
                 rc = tb376fcP0MapDataLogicalToPhysRun(&owner->dataTbl, apfsBlock, 1u, 1u, &physLba, &chunkBlocks);
                 if (rc != TB376FC_UFS_OK) break;
 
-                rc = p0ExecRead10OnSlot(owner, wSlot, physLba, 1u, /*lockGate=*/true, /*isExclusiveCaller=*/true);
+                rc = ufsExecRead10OnSlot(owner, wSlot, physLba, 1u, /*lockGate=*/true, /*isExclusiveCaller=*/true);
                 if (rc != TB376FC_UFS_OK) break;
                 tb376fc_ufs_fast_copy(owner->rmwBuf, owner->slots[wSlot].bufVirt, TB376FC_UFS_BLOCK_BYTES);
 
@@ -2873,7 +2873,7 @@ IOReturn Tb376fcUfsDataWindowDevice::doAsyncReadWrite(
                     owner->slots[wSlot].bufNeedsPreFlush = true;
                 }
                 tb376fc_ufs_fast_copy(wVirt, owner->rmwBuf, TB376FC_UFS_BLOCK_BYTES);
-                rc = p0ExecWrite10OnSlot(owner, wSlot, physLba, 1u, fua, wVirt, wPhys, wCap);
+                rc = ufsExecWrite10OnSlot(owner, wSlot, physLba, 1u, fua, wVirt, wPhys, wCap);
                 if (rc != TB376FC_UFS_OK) break;
                 IOLockLock(owner->gate);
                 owner->writeSeq++;
@@ -2891,7 +2891,7 @@ IOReturn Tb376fcUfsDataWindowDevice::doAsyncReadWrite(
                 bufOffset += sliceBytes;
             }
         }
-        p0ReleaseExclusiveBarrier(owner, /*hasSlot=*/true, wSlot);
+        ufsReleaseExclusiveBarrier(owner, /*hasSlot=*/true, wSlot);
     }
 
     completion->action(completion->target, completion->parameter, mapControllerError(rc), bufOffset);
@@ -2907,7 +2907,7 @@ void Tb376fcUfsDataWindowDevice::stop(IOService *provider) {
         IOLockUnlock(owner->gate);
 
         /* 2. Drain ALL in-flight reads, writes, and syncs to completion. */
-        int barRc = p0AcquireExclusiveBarrier(owner, /*requireDataWrite=*/false, nullptr);
+        int barRc = ufsAcquireExclusiveBarrier(owner, /*requireDataWrite=*/false, nullptr);
 
         /* 3. Now that no writer can start or be in flight, force-flush if any dirty write remains. */
         bool needSync = false;
@@ -2916,13 +2916,13 @@ void Tb376fcUfsDataWindowDevice::stop(IOService *provider) {
                    (owner->dataDirtySinceSync || owner->writeSeq > owner->syncedWriteSeq);
         if (needSync) {
             owner->exclusiveActive = false;
-            p0WakeAllWaitersLocked(owner);
+            ufsWakeAllWaitersLocked(owner);
         }
         IOLockUnlock(owner->gate);
 
         if (needSync) {
-            (void)p0ExecSyncCache10Opt(owner, /*forceHw=*/true);
-            barRc = p0AcquireExclusiveBarrier(owner, /*requireDataWrite=*/false, nullptr);
+            (void)ufsExecSyncCache10Opt(owner, /*forceHw=*/true);
+            barRc = ufsAcquireExclusiveBarrier(owner, /*requireDataWrite=*/false, nullptr);
         }
 
         IOLockLock(owner->gate);
@@ -2931,7 +2931,7 @@ void Tb376fcUfsDataWindowDevice::stop(IOService *provider) {
         if (barRc == TB376FC_UFS_OK) {
             owner->exclusiveActive = false;
         }
-        p0WakeAllWaitersLocked(owner);
+        ufsWakeAllWaitersLocked(owner);
         IOLockUnlock(owner->gate);
 #ifndef TB376FC_UFS_HOST_TEST
         tb376fc_ufs_persist_wake();
@@ -2971,7 +2971,7 @@ extern "C" int tb376fc_ufs_data_force_sync(void) {
     ControllerOwner *owner = gGlobalUfsOwner;
     if (!owner || !owner->gate) return TB376FC_UFS_ERR_OFFLINE;
     /* Forced hardware SYNCHRONIZE CACHE(10) — never coalesced so pre-reboot APFS+UFS sync is 100% atomic! */
-    const int rc = p0ExecSyncCache10Opt(owner, /*forceHw=*/true);
+    const int rc = ufsExecSyncCache10Opt(owner, /*forceHw=*/true);
 
     /* Post-boot / pre-reboot live UFS Auto-Hibern8 & perf observability (pure RO reads, <=220 B, max 6x/boot). */
 #ifndef TB376FC_UFS_HOST_TEST
@@ -3078,12 +3078,12 @@ extern "C" int tb376fc_ufs_fw_read(const char *relpath, void *dst, size_t dst_ca
     }
 
     uint32_t slotIdx = 0u;
-    int rc = p0AcquireReadSlot(owner, /*requireDataWrite=*/false, &slotIdx);
+    int rc = ufsAcquireReadSlot(owner, /*requireDataWrite=*/false, &slotIdx);
     if (rc != TB376FC_UFS_OK) {
         return TB376FC_UFS_FW_ERR_NODEV;
     }
     if (!owner->fwState.ready) {
-        p0ReleaseReadSlot(owner, slotIdx);
+        ufsReleaseReadSlot(owner, slotIdx);
         return TB376FC_UFS_FW_ERR_NODEV;
     }
 
@@ -3093,14 +3093,14 @@ extern "C" int tb376fc_ufs_fw_read(const char *relpath, void *dst, size_t dst_ca
     const size_t tailBytes = static_cast<size_t>(ent->dataSize % TB376FC_UFS_BLOCK_BYTES);
 
     if (fullBlocks > 0ULL) {
-        rc = p0ReadLogicalFromExtentsOnSlot(
+        rc = ufsReadLogicalFromExtentsOnSlot(
             owner, slotIdx, /*lockGate=*/true,
             owner->fwState.extents.extents, owner->fwState.extents.extentCount,
             owner->fwState.extents.totalBlocks, startBlock, static_cast<uint32_t>(fullBlocks), outBytes);
     }
     if (rc == TB376FC_UFS_OK && tailBytes > 0u) {
         uint8_t tailBlock[TB376FC_UFS_BLOCK_BYTES];
-        rc = p0ReadLogicalFromExtentsOnSlot(
+        rc = ufsReadLogicalFromExtentsOnSlot(
             owner, slotIdx, /*lockGate=*/true,
             owner->fwState.extents.extents, owner->fwState.extents.extentCount,
             owner->fwState.extents.totalBlocks, startBlock + fullBlocks, 1u, tailBlock);
@@ -3109,7 +3109,7 @@ extern "C" int tb376fc_ufs_fw_read(const char *relpath, void *dst, size_t dst_ca
                                   tailBlock, tailBytes);
         }
     }
-    p0ReleaseReadSlot(owner, slotIdx);
+    ufsReleaseReadSlot(owner, slotIdx);
 
     if (rc != TB376FC_UFS_OK) {
         tb376fc_ufs_fast_zero(outBytes, fileSize);
@@ -3171,10 +3171,10 @@ extern "C" int tb376fc_ufs_create_host(
 
     int rc = tb376fcControllerInit(&owner->ctrl, ops, &resolved);
     if (rc == TB376FC_UFS_OK) {
-        rc = p0AllocOwnerDma(owner);
+        rc = ufsAllocOwnerDma(owner);
     }
     if (rc != TB376FC_UFS_OK) {
-        p0FreeOwnerResources(owner);
+        ufsFreeOwnerResources(owner);
         tb376fcControllerDestroy(&owner->ctrl);
         IOLockFree(owner->gate);
         ops->freeMem(ops->ctx, owner, sizeof(ControllerOwner));
@@ -3209,7 +3209,7 @@ extern "C" int tb376fc_ufs_create_host(
     }
 
     if (shngfw01Blob && shngfw01Bytes > 0u) {
-        const int fwRc = p0InitFirmwareContainer(owner, shngfw01Blob, shngfw01Bytes, resolved.trustedKey);
+        const int fwRc = ufsInitFirmwareContainer(owner, shngfw01Blob, shngfw01Bytes, resolved.trustedKey);
         if (outFwRc) *outFwRc = fwRc;
         tb376fc_ufs_fw_status = fwRc;
         if (fwRc == TB376FC_UFS_OK) {
@@ -3221,7 +3221,7 @@ extern "C" int tb376fc_ufs_create_host(
         if (outDataRc) *outDataRc = TB376FC_UFS_ERR_OFFLINE;
         __atomic_store_n(&tb376fc_ufs_data_decision, -1, __ATOMIC_RELEASE);
     } else {
-        const int datRc = p0ValidateDataContainer(owner, shngdat1Blob, shngdat1Bytes, resolved.trustedKey);
+        const int datRc = ufsValidateDataContainer(owner, shngdat1Blob, shngdat1Bytes, resolved.trustedKey);
         if (outDataRc) *outDataRc = datRc;
         tb376fc_ufs_data_status = datRc;
         if (datRc == TB376FC_UFS_OK) {
@@ -3252,7 +3252,7 @@ extern "C" int tb376fc_ufs_submit_raw_command_host(
     const void *writePayloadOrNull) {
     ControllerOwner *owner = gGlobalUfsOwner;
     if (!owner || !owner->gate || !upiu32) return TB376FC_UFS_ERR_ARG;
-    const int barRc = p0AcquireExclusiveBarrier(owner, /*requireDataWrite=*/false, nullptr);
+    const int barRc = ufsAcquireExclusiveBarrier(owner, /*requireDataWrite=*/false, nullptr);
     if (barRc != TB376FC_UFS_OK) return barRc;
     IOLockLock(owner->gate);
     uint8_t *ucd = owner->slots[0].ucdVirt;
@@ -3262,9 +3262,9 @@ extern "C" int tb376fc_ufs_submit_raw_command_host(
         sm8735UfsCopy(owner->slots[0].bufVirt, writePayloadOrNull, dataBytes);
         owner->slots[0].bufNeedsPreFlush = true;
     }
-    const int rc = p0SubmitSlot0Locked(owner, dataDir, dataBytes);
+    const int rc = ufsSubmitSlot0Locked(owner, dataDir, dataBytes);
     IOLockUnlock(owner->gate);
-    p0ReleaseExclusiveBarrier(owner, /*hasSlot=*/false, 0u);
+    ufsReleaseExclusiveBarrier(owner, /*hasSlot=*/false, 0u);
     return rc;
 }
 #else
@@ -3272,7 +3272,7 @@ extern "C" int tb376fc_ufs_submit_raw_command_host(
 #define TB376FC_UFS_DEFAULT_WINDOW_MASK TB376FC_UFS_WINDOW_ALL
 #endif
 
-static void p0FailClosedToRamBlock(const char *reason, int rc) {
+static void ufsFailClosedToRamBlock(const char *reason, int rc) {
     tb376fc_ufs_data_status = rc;
     __atomic_store_n(&tb376fc_ufs_data_online, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&tb376fc_ufs_data_decision, -1, __ATOMIC_RELEASE);
@@ -3285,7 +3285,7 @@ extern "C" int tb376fc_ufs_ro_block_start(IOService *parent) {
     if (!parent) parent = IOService::getResourceService();
     if (!parent) {
         tb376fc_ufs_ro_status = TB376FC_UFS_ERR_ARG;
-        p0FailClosedToRamBlock("no-parent", TB376FC_UFS_ERR_ARG);
+        ufsFailClosedToRamBlock("no-parent", TB376FC_UFS_ERR_ARG);
         return TB376FC_UFS_ERR_ARG;
     }
 
@@ -3296,7 +3296,7 @@ extern "C" int tb376fc_ufs_ro_block_start(IOService *parent) {
     }
     if (windowMask == 0u) {
         tb376fc_ufs_ro_status = TB376FC_UFS_ERR_ARG;
-        p0FailClosedToRamBlock("no-windows", TB376FC_UFS_ERR_ARG);
+        ufsFailClosedToRamBlock("no-windows", TB376FC_UFS_ERR_ARG);
         return TB376FC_UFS_ERR_ARG;
     }
 
@@ -3313,7 +3313,7 @@ extern "C" int tb376fc_ufs_ro_block_start(IOService *parent) {
         extLen = static_cast<size_t>(tb376fc_shngext1_bytes);
     } else {
         tb376fc_ufs_ro_status = TB376FC_UFS_ERR_SHNGEXT_FORMAT;
-        p0FailClosedToRamBlock("no-shngext1", TB376FC_UFS_ERR_SHNGEXT_FORMAT);
+        ufsFailClosedToRamBlock("no-shngext1", TB376FC_UFS_ERR_SHNGEXT_FORMAT);
         return TB376FC_UFS_ERR_SHNGEXT_FORMAT;
     }
 
@@ -3321,7 +3321,7 @@ extern "C" int tb376fc_ufs_ro_block_start(IOService *parent) {
     if (!owner) {
         if (chosenExt) IOFree(chosenExt, chosenExtLen);
         tb376fc_ufs_ro_status = TB376FC_UFS_ERR_NOMEM;
-        p0FailClosedToRamBlock("nomem-owner", TB376FC_UFS_ERR_NOMEM);
+        ufsFailClosedToRamBlock("nomem-owner", TB376FC_UFS_ERR_NOMEM);
         return TB376FC_UFS_ERR_NOMEM;
     }
     tb376fc_ufs_fast_zero(owner, sizeof(*owner));
@@ -3354,7 +3354,7 @@ extern "C" int tb376fc_ufs_ro_block_start(IOService *parent) {
         delete owner;
         if (chosenExt) IOFree(chosenExt, chosenExtLen);
         tb376fc_ufs_ro_status = TB376FC_UFS_ERR_MMIO;
-        p0FailClosedToRamBlock("mmio-map", TB376FC_UFS_ERR_MMIO);
+        ufsFailClosedToRamBlock("mmio-map", TB376FC_UFS_ERR_MMIO);
         return TB376FC_UFS_ERR_MMIO;
     }
 
@@ -3390,14 +3390,14 @@ extern "C" int tb376fc_ufs_ro_block_start(IOService *parent) {
     int rc = tb376fcControllerInit(&owner->ctrl, &ops, &cfg);
     if (chosenExt) IOFree(chosenExt, chosenExtLen);
     if (rc == TB376FC_UFS_OK) {
-        rc = p0AllocOwnerDma(owner);
+        rc = ufsAllocOwnerDma(owner);
     }
     if (rc != TB376FC_UFS_OK) {
         IOLog("[tb376fc-ufs-ro] init failed: rc=%d step=%u u0=%d slot=%d bank=%d sgfsr=0x%x cbfsr=0x%x\n",
               rc, owner->ctrl.initFailStep, owner->ctrl.u0.status,
               owner->ctrl.u0.smmu.targetSmrSlot, owner->ctrl.u0.smmu.targetBank,
               owner->ctrl.lastQuiesceSgfsr, owner->ctrl.lastQuiesceCbFsr);
-        p0FreeOwnerResources(owner);
+        ufsFreeOwnerResources(owner);
         tb376fcControllerDestroy(&owner->ctrl);
         unmapMmioWindow(&owner->hc);
         unmapMmioWindow(&owner->smmu);
@@ -3405,7 +3405,7 @@ extern "C" int tb376fc_ufs_ro_block_start(IOService *parent) {
         IOLockFree(owner->gate);
         delete owner;
         tb376fc_ufs_ro_status = rc;
-        p0FailClosedToRamBlock("ctrl-init", rc);
+        ufsFailClosedToRamBlock("ctrl-init", rc);
         return rc;
     }
 
@@ -3416,7 +3416,7 @@ extern "C" int tb376fc_ufs_ro_block_start(IOService *parent) {
     if (owner->ctrl.windowCount == 0u) {
         dropOwnerSetupRef(owner);
         tb376fc_ufs_ro_status = TB376FC_UFS_ERR_NOMEM;
-        p0FailClosedToRamBlock("ro-publish", TB376FC_UFS_ERR_NOMEM);
+        ufsFailClosedToRamBlock("ro-publish", TB376FC_UFS_ERR_NOMEM);
         return TB376FC_UFS_ERR_NOMEM;
     }
 
@@ -3434,7 +3434,7 @@ extern "C" int tb376fc_ufs_ro_block_start(IOService *parent) {
             }
             dropOwnerSetupRef(owner);
             tb376fc_ufs_ro_status = TB376FC_UFS_ERR_NOMEM;
-            p0FailClosedToRamBlock("ro-publish", TB376FC_UFS_ERR_NOMEM);
+            ufsFailClosedToRamBlock("ro-publish", TB376FC_UFS_ERR_NOMEM);
             return TB376FC_UFS_ERR_NOMEM;
         }
         dev->registerService();
@@ -3447,7 +3447,7 @@ extern "C" int tb376fc_ufs_ro_block_start(IOService *parent) {
           pubCount, owner->ctrl.extents.extentCount,
           owner->ctrl.u0.smmu.targetSmrSlot, owner->ctrl.u0.smmu.targetBank,
           owner->ctrl.initialCbFsr,
-          static_cast<unsigned>(owner->p0XferBytes >> 10),
+          static_cast<unsigned>(owner->ufsXferBytes >> 10),
           static_cast<unsigned>(owner->slotCount),
           static_cast<unsigned>(owner->utrdStride),
           static_cast<unsigned>(owner->syncOptLevel));
@@ -3468,7 +3468,7 @@ extern "C" int tb376fc_ufs_ro_block_start(IOService *parent) {
         sm8735UfsZero(&h8Diag, sizeof(h8Diag));
         int h8Rc = 0;
         const uint32_t targetAhit = tb376fc_ufs_ahit_target_value(1u, TB376FC_UFS_AHIT_DEFAULT_MS);
-        const int barRc = p0AcquireExclusiveBarrier(owner, /*requireDataWrite=*/false, nullptr);
+        const int barRc = ufsAcquireExclusiveBarrier(owner, /*requireDataWrite=*/false, nullptr);
         if (barRc == TB376FC_UFS_OK) {
             IOLockLock(owner->gate);
             if (ahitEn != 0u) {
@@ -3486,7 +3486,7 @@ extern "C" int tb376fc_ufs_ro_block_start(IOService *parent) {
             tb376fc_ufs_h8_copy_diag(&owner->h8Diag, &h8Diag);
             owner->h8Rc = h8Rc;
             IOLockUnlock(owner->gate);
-            p0ReleaseExclusiveBarrier(owner, /*hasSlot=*/false, 0u);
+            ufsReleaseExclusiveBarrier(owner, /*hasSlot=*/false, 0u);
         } else {
             h8Rc = barRc;
         }
@@ -3519,10 +3519,10 @@ extern "C" int tb376fc_ufs_ro_block_start(IOService *parent) {
         fwLen = static_cast<size_t>(tb376fc_shngfw01_bytes);
     }
     if (fwBlob && fwLen > 0u) {
-        int fwRc = p0AcquireExclusiveBarrier(owner, /*requireDataWrite=*/false, nullptr);
+        int fwRc = ufsAcquireExclusiveBarrier(owner, /*requireDataWrite=*/false, nullptr);
         if (fwRc == TB376FC_UFS_OK) {
-            fwRc = p0InitFirmwareContainer(owner, fwBlob, fwLen, kBuiltinTrustedKey);
-            p0ReleaseExclusiveBarrier(owner, /*hasSlot=*/false, 0u);
+            fwRc = ufsInitFirmwareContainer(owner, fwBlob, fwLen, kBuiltinTrustedKey);
+            ufsReleaseExclusiveBarrier(owner, /*hasSlot=*/false, 0u);
         }
         tb376fc_ufs_fw_status = fwRc;
         if (fwRc == TB376FC_UFS_OK) {
@@ -3539,7 +3539,7 @@ extern "C" int tb376fc_ufs_ro_block_start(IOService *parent) {
 
     /* Optional P0 SHNGDAT1 32 GiB Persistent APFS Data RW Window (Fail-Closed!) */
     if (!tb376fc_ufs_data_boot_arg_enabled()) {
-        p0FailClosedToRamBlock("boot-arg-off", TB376FC_UFS_ERR_OFFLINE);
+        ufsFailClosedToRamBlock("boot-arg-off", TB376FC_UFS_ERR_OFFLINE);
         dropOwnerSetupRef(owner);
         return TB376FC_UFS_OK;
     }
@@ -3557,20 +3557,20 @@ extern "C" int tb376fc_ufs_ro_block_start(IOService *parent) {
     }
     if (!datBlob || datLen == 0u) {
         if (chosenDat) IOFree(chosenDat, chosenDatLen);
-        p0FailClosedToRamBlock("missing-shngdat1", TB376FC_P0_ERR_SHNGDAT_FORMAT);
+        ufsFailClosedToRamBlock("missing-shngdat1", TB376FC_UFS_ERR_SHNGDAT_FORMAT);
         dropOwnerSetupRef(owner);
         return TB376FC_UFS_OK;
     }
 
-    int datRc = p0AcquireExclusiveBarrier(owner, /*requireDataWrite=*/false, nullptr);
+    int datRc = ufsAcquireExclusiveBarrier(owner, /*requireDataWrite=*/false, nullptr);
     if (datRc == TB376FC_UFS_OK) {
-        datRc = p0ValidateDataContainer(owner, datBlob, datLen, kBuiltinTrustedKey);
-        p0ReleaseExclusiveBarrier(owner, /*hasSlot=*/false, 0u);
+        datRc = ufsValidateDataContainer(owner, datBlob, datLen, kBuiltinTrustedKey);
+        ufsReleaseExclusiveBarrier(owner, /*hasSlot=*/false, 0u);
     }
     if (chosenDat) IOFree(chosenDat, chosenDatLen);
 
     if (datRc != TB376FC_UFS_OK) {
-        p0FailClosedToRamBlock("shngdat1-canary-or-nxsb", datRc);
+        ufsFailClosedToRamBlock("shngdat1-canary-or-nxsb", datRc);
         dropOwnerSetupRef(owner);
         return TB376FC_UFS_OK;
     }
@@ -3578,7 +3578,7 @@ extern "C" int tb376fc_ufs_ro_block_start(IOService *parent) {
     Tb376fcUfsDataWindowDevice *dataDev = new Tb376fcUfsDataWindowDevice();
     if (!dataDev || !dataDev->initWithOwner(owner) || !dataDev->attach(parent) || !dataDev->start(parent)) {
         if (dataDev) dataDev->release();
-        p0FailClosedToRamBlock("iokit-attach", TB376FC_UFS_ERR_NOMEM);
+        ufsFailClosedToRamBlock("iokit-attach", TB376FC_UFS_ERR_NOMEM);
         dropOwnerSetupRef(owner);
         return TB376FC_UFS_OK;
     }

@@ -4280,7 +4280,7 @@ void testSuite9VcmHysteresisAndRecovery() {
         CHECK((hw.regs[ib + TB376FC_CAM_CSID_BUF_DONE_IRQ_STATUS] & TB376FC_CAM_VFE_WM0_BUF_DONE_BIT) == 0U);
         hw.delayedDrainSetBd = true;
 
-        /* 9G-4 (P1-CAM-3): Worst-case never-draining stall caps strictly at 10 x 100 us = 1.0 ms
+        /* Bounded CCI drain stall: worst-case never-draining stall caps strictly at 10 x 100 us = 1.0 ms
          * (< GC08A8 1.3 ms VBI) AND drops the unfinished slot WITHOUT running dc ivac or publishing
          * torn bottom rows! */
         hw.regs[ib + TB376FC_CAM_CSID_RDI0_IRQ_STATUS] = TB376FC_CAM_CSID_RDI0_IRQ_CAMIF_SOF;

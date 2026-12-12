@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Lenovo Xiaoxin Pad Pro 13 (Lenovo TB376FC, Qualcomm SM8735P / TUNAP)
-// Stage 3 — ST LSM6DSV IMU Auto-Rotation Driver (ADSP QSH QRTR/QMI +
+// ST LSM6DSV IMU Auto-Rotation Driver (ADSP QSH QRTR/QMI +
 // LSM6DSV SPI Codec + Pure-Integer IEEE-754 1g Gravity & 4-Way Orientation
 // Hysteresis + IOHID/CoreMotion Bridge + Stationary Automated Test Injection).
 #include "Tb376fcImu.h"

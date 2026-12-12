@@ -17,7 +17,7 @@ static bool appendIeBuf(uint8_t *buf, size_t cap, size_t *pos, uint8_t id, const
     buf[(*pos)++] = id;
     buf[(*pos)++] = len;
     if (len > 0u && val) {
-        p7Copy(buf + *pos, val, len);
+        wcnCopy(buf + *pos, val, len);
         *pos += len;
     }
     return true;
@@ -34,7 +34,7 @@ static void computeEapolMic(
     } else {
         uint8_t sha1_mac[20];
         tb376fc_wifi_hmac_sha1(kck, 16u, eapol_frame, eapol_len, sha1_mac);
-        p7Copy(out_mic, sha1_mac, 16u);
+        wcnCopy(out_mic, sha1_mac, 16u);
     }
 }
 
@@ -47,9 +47,9 @@ static bool verifyEapolMic(
         return false;
     }
     uint8_t copy[512];
-    p7Copy(copy, eapol_frame, eapol_len);
+    wcnCopy(copy, eapol_frame, eapol_len);
     const uint8_t *rxMic = eapol_frame + 4u + 77u;
-    p7Zero(copy + 4u + 77u, 16u);
+    wcnZero(copy + 4u + 77u, 16u);
     uint8_t calcMic[16];
     computeEapolMic(desc_ver, kck, copy, eapol_len, calcMic);
     uint8_t diff = 0u;
@@ -83,8 +83,8 @@ static void parseGtkKdes(
                 if (gtkBytes >= 16u && gtkBytes <= 32u) {
                     ctx->gtk_key_idx = keyIdx;
                     ctx->gtk_len = static_cast<uint8_t>(gtkBytes);
-                    p7Zero(ctx->gtk, sizeof(ctx->gtk));
-                    p7Copy(ctx->gtk, body + 6u, gtkBytes);
+                    wcnZero(ctx->gtk, sizeof(ctx->gtk));
+                    wcnCopy(ctx->gtk, body + 6u, gtkBytes);
                     ctx->gtk_valid = true;
                 }
             }
@@ -114,8 +114,8 @@ extern "C" size_t tb376fc_wifi_build_wpa2_rsn_ie(
         0x00u, 0x0fu, 0xacu, 0x02u,     /* AKM: PSK (HMAC-SHA1) */
         0x00u, 0x00u                    /* RSN capabilities */
     };
-    p7Zero(out_rsn_ie, 128u);
-    p7Copy(out_rsn_ie, kBaseRsn, sizeof(kBaseRsn));
+    wcnZero(out_rsn_ie, 128u);
+    wcnCopy(out_rsn_ie, kBaseRsn, sizeof(kBaseRsn));
 
     /* Mirror AP's advertised Group Cipher Suite (e.g. TKIP=0x02 on mixed WPA/WPA2 APs) */
     if (ap_rsn_ie && ap_rsn_ie_len >= 8u && ap_rsn_ie[0] == 0x30u && ap_rsn_ie[1] >= 6u) {
@@ -167,12 +167,12 @@ extern "C" size_t tb376fc_wifi_build_auth_req(
     if (!sta_mac || !bssid || !out_frame || out_cap < 30u) {
         return 0u;
     }
-    p7Zero(out_frame, 30u);
+    wcnZero(out_frame, 30u);
     wrLe16(out_frame + 0u, 0x00b0u); /* Type=Mgmt(0), Subtype=Auth(11) */
     wrLe16(out_frame + 2u, 0x013au); /* Duration */
-    p7Copy(out_frame + 4u, bssid, 6u);
-    p7Copy(out_frame + 10u, sta_mac, 6u);
-    p7Copy(out_frame + 16u, bssid, 6u);
+    wcnCopy(out_frame + 4u, bssid, 6u);
+    wcnCopy(out_frame + 10u, sta_mac, 6u);
+    wcnCopy(out_frame + 16u, bssid, 6u);
     wrLe16(out_frame + 22u, static_cast<uint16_t>((seq_num & 0x0fffu) << 4));
     wrLe16(out_frame + 24u, 0x0000u); /* Auth Algorithm: Open System */
     wrLe16(out_frame + 26u, 0x0001u); /* Auth Seq: 1 */
@@ -193,8 +193,8 @@ extern "C" bool tb376fc_wifi_parse_auth_resp(
     if ((fc & 0x00fcu) != 0x00b0u) { /* Mgmt Auth */
         return false;
     }
-    if (p7Cmp(frame + 4u, exp_sta_mac, 6u) != 0 ||
-        p7Cmp(frame + 16u, exp_bssid, 6u) != 0) {
+    if (wcnCmp(frame + 4u, exp_sta_mac, 6u) != 0 ||
+        wcnCmp(frame + 16u, exp_bssid, 6u) != 0) {
         return false;
     }
     const uint16_t algo = rdLe16(frame + 24u);
@@ -222,12 +222,12 @@ extern "C" size_t tb376fc_wifi_build_assoc_req(
     if (!sta_mac || !bssid || !out_frame || out_cap < 128u || ssid_len > 32u || (ssid_len > 0u && !ssid)) {
         return 0u;
     }
-    p7Zero(out_frame, (out_cap < 256u) ? out_cap : 256u);
+    wcnZero(out_frame, (out_cap < 256u) ? out_cap : 256u);
     wrLe16(out_frame + 0u, 0x0000u); /* Type=Mgmt(0), Subtype=AssocReq(0) */
     wrLe16(out_frame + 2u, 0x013au); /* Duration */
-    p7Copy(out_frame + 4u, bssid, 6u);
-    p7Copy(out_frame + 10u, sta_mac, 6u);
-    p7Copy(out_frame + 16u, bssid, 6u);
+    wcnCopy(out_frame + 4u, bssid, 6u);
+    wcnCopy(out_frame + 10u, sta_mac, 6u);
+    wcnCopy(out_frame + 16u, bssid, 6u);
     wrLe16(out_frame + 22u, static_cast<uint16_t>((seq_num & 0x0fffu) << 4));
 
     uint16_t cap = 0x0001u; /* ESS */
@@ -269,7 +269,7 @@ extern "C" size_t tb376fc_wifi_build_assoc_req(
     /* IE 0x30: Exact RSN IE (MUST match EAPOL M2 RSN IE byte-for-byte!) */
     if (rsn_ie && rsn_ie_len >= 4u) {
         if (pos + static_cast<size_t>(rsn_ie_len) > out_cap) return 0u;
-        p7Copy(out_frame + pos, rsn_ie, rsn_ie_len);
+        wcnCopy(out_frame + pos, rsn_ie, rsn_ie_len);
         pos += rsn_ie_len;
     }
 
@@ -294,8 +294,8 @@ extern "C" bool tb376fc_wifi_parse_assoc_resp(
     if (typeSub != 0x0010u && typeSub != 0x0030u) { /* AssocResp(1) or ReassocResp(3) */
         return false;
     }
-    if (p7Cmp(frame + 4u, exp_sta_mac, 6u) != 0 ||
-        p7Cmp(frame + 16u, exp_bssid, 6u) != 0) {
+    if (wcnCmp(frame + 4u, exp_sta_mac, 6u) != 0 ||
+        wcnCmp(frame + 16u, exp_bssid, 6u) != 0) {
         return false;
     }
     if (out_status) *out_status = rdLe16(frame + 26u);
@@ -313,12 +313,12 @@ extern "C" size_t tb376fc_wifi_build_deauth(
     if (!sta_mac || !bssid || !out_frame || out_cap < 26u) {
         return 0u;
     }
-    p7Zero(out_frame, 26u);
+    wcnZero(out_frame, 26u);
     wrLe16(out_frame + 0u, 0x00c0u); /* Type=Mgmt(0), Subtype=Deauth(12) */
     wrLe16(out_frame + 2u, 0x013au);
-    p7Copy(out_frame + 4u, bssid, 6u);
-    p7Copy(out_frame + 10u, sta_mac, 6u);
-    p7Copy(out_frame + 16u, bssid, 6u);
+    wcnCopy(out_frame + 4u, bssid, 6u);
+    wcnCopy(out_frame + 10u, sta_mac, 6u);
+    wcnCopy(out_frame + 16u, bssid, 6u);
     wrLe16(out_frame + 22u, static_cast<uint16_t>((seq_num & 0x0fffu) << 4));
     wrLe16(out_frame + 24u, reason_code ? reason_code : 3u);
     return 26u;
@@ -333,26 +333,26 @@ extern "C" void tb376fc_wifi_4way_init(
     uint8_t rsn_ie_len,
     uint64_t entropy_seed) {
     if (!ctx) return;
-    p7Zero(ctx, sizeof(*ctx));
+    wcnZero(ctx, sizeof(*ctx));
     ctx->state = TB376FC_4WAY_WAIT_M1;
-    if (sta_mac) p7Copy(ctx->sta_mac, sta_mac, 6u);
-    if (bssid) p7Copy(ctx->bssid, bssid, 6u);
-    if (pmk) p7Copy(ctx->pmk, pmk, 32u);
+    if (sta_mac) wcnCopy(ctx->sta_mac, sta_mac, 6u);
+    if (bssid) wcnCopy(ctx->bssid, bssid, 6u);
+    if (pmk) wcnCopy(ctx->pmk, pmk, 32u);
     if (rsn_ie && rsn_ie_len > 0u) {
         const uint8_t n = (rsn_ie_len <= sizeof(ctx->rsn_ie)) ? rsn_ie_len : static_cast<uint8_t>(sizeof(ctx->rsn_ie));
-        p7Copy(ctx->rsn_ie, rsn_ie, n);
+        wcnCopy(ctx->rsn_ie, rsn_ie, n);
         ctx->rsn_ie_len = n;
     }
     /* Derive 32B SNonce via SHA-256(seed || sta_mac || bssid || "TB376FC-") */
     uint8_t seedBuf[64];
-    p7Zero(seedBuf, sizeof(seedBuf));
+    wcnZero(seedBuf, sizeof(seedBuf));
     wrLe64(seedBuf + 0u, entropy_seed);
-    if (sta_mac) p7Copy(seedBuf + 8u, sta_mac, 6u);
-    if (bssid) p7Copy(seedBuf + 14u, bssid, 6u);
+    if (sta_mac) wcnCopy(seedBuf + 8u, sta_mac, 6u);
+    if (bssid) wcnCopy(seedBuf + 14u, bssid, 6u);
     static const char kTag[] = "TB376FC-WIFI-SNONCE";
-    p7Copy(seedBuf + 20u, kTag, sizeof(kTag) - 1u);
+    wcnCopy(seedBuf + 20u, kTag, sizeof(kTag) - 1u);
     tb376fc_wifi_sha256(seedBuf, 38u, ctx->snonce);
-    p7Zero(seedBuf, sizeof(seedBuf));
+    wcnZero(seedBuf, sizeof(seedBuf));
     ctx->desc_ver = 2u;
 }
 
@@ -360,12 +360,12 @@ extern "C" void tb376fc_wifi_4way_set_snonce(
     Tb376fcWifi4WayCtx *ctx,
     const uint8_t snonce[32]) {
     if (!ctx || !snonce) return;
-    p7Copy(ctx->snonce, snonce, 32u);
+    wcnCopy(ctx->snonce, snonce, 32u);
 }
 
 extern "C" void tb376fc_wifi_4way_zero(Tb376fcWifi4WayCtx *ctx) {
     if (!ctx) return;
-    p7Zero(ctx, sizeof(*ctx));
+    wcnZero(ctx, sizeof(*ctx));
 }
 
 namespace {
@@ -441,8 +441,8 @@ extern "C" uint32_t tb376fc_wifi_eapol_handle_rx(
             return TB376FC_EAPOL_ACT_NONE;
         }
         ctx->desc_ver = (descVer == 3u) ? 3u : 2u;
-        p7Copy(ctx->anonce, nonce, 32u);
-        p7Copy(ctx->last_replay, replay, 8u);
+        wcnCopy(ctx->anonce, nonce, 32u);
+        wcnCopy(ctx->last_replay, replay, 8u);
         ctx->has_last_replay = 1u;
         ctx->m1_count += 1u;
         if (tb376fc_wifi_wpa_derive_ptk(
@@ -460,9 +460,9 @@ extern "C" uint32_t tb376fc_wifi_eapol_handle_rx(
         if (!out_tx_eth || m2Total > out_tx_cap) {
             return TB376FC_EAPOL_ACT_NONE;
         }
-        p7Zero(out_tx_eth, m2Total);
-        p7Copy(out_tx_eth + 0u, ctx->bssid, 6u);
-        p7Copy(out_tx_eth + 6u, ctx->sta_mac, 6u);
+        wcnZero(out_tx_eth, m2Total);
+        wcnCopy(out_tx_eth + 0u, ctx->bssid, 6u);
+        wcnCopy(out_tx_eth + 6u, ctx->sta_mac, 6u);
         out_tx_eth[12] = 0x88u;
         out_tx_eth[13] = 0x8eu;
 
@@ -474,11 +474,11 @@ extern "C" uint32_t tb376fc_wifi_eapol_handle_rx(
         oKey[0] = descType;
         wrBe16(oKey + 1u, static_cast<uint16_t>(0x0108u | ctx->desc_ver)); /* Pairwise|MIC|ver */
         wrBe16(oKey + 3u, 0u);
-        p7Copy(oKey + 5u, replay, 8u);
-        p7Copy(oKey + 13u, ctx->snonce, 32u);
+        wcnCopy(oKey + 5u, replay, 8u);
+        wcnCopy(oKey + 13u, ctx->snonce, 32u);
         wrBe16(oKey + 93u, ctx->rsn_ie_len);
         if (ctx->rsn_ie_len > 0u) {
-            p7Copy(oKey + 95u, ctx->rsn_ie, ctx->rsn_ie_len);
+            wcnCopy(oKey + 95u, ctx->rsn_ie, ctx->rsn_ie_len);
         }
         computeEapolMic(ctx->desc_ver, ctx->kck, oEapol, 4u + m2BodyLen, oKey + 77u);
         if (out_tx_len) *out_tx_len = m2Total;
@@ -505,21 +505,21 @@ extern "C" uint32_t tb376fc_wifi_eapol_handle_rx(
             }
             return TB376FC_EAPOL_ACT_MIC_FAIL;
         }
-        p7Copy(ctx->last_replay, replay, 8u);
+        wcnCopy(ctx->last_replay, replay, 8u);
         ctx->has_last_replay = 1u;
         ctx->m3_count += 1u;
 
         /* KRACK (CVE-2017-13077): NEVER reinstall already-installed PTK/GTK on retransmitted M3! */
         uint32_t actions = TB376FC_EAPOL_ACT_NONE;
         if (!ctx->ptk_installed) {
-            p7Copy(ctx->gtk_rsc, rsc, 8u);
+            wcnCopy(ctx->gtk_rsc, rsc, 8u);
             if (isEncData && kdLen >= 24u) {
                 uint8_t plain[256];
                 size_t plainLen = 0u;
                 if (tb376fc_wifi_aes_key_unwrap(ctx->kek, kdPtr, kdLen, plain, &plainLen) == TB376FC_WIFI_OK) {
                     parseGtkKdes(plain, plainLen, ctx);
                 }
-                p7Zero(plain, sizeof(plain));
+                wcnZero(plain, sizeof(plain));
             }
             ctx->ptk_installed = true;
             actions |= TB376FC_EAPOL_ACT_INSTALL_PTK | TB376FC_EAPOL_ACT_COMPLETE;
@@ -533,9 +533,9 @@ extern "C" uint32_t tb376fc_wifi_eapol_handle_rx(
         const size_t m4BodyLen = 95u;
         const size_t m4Total = 14u + 4u + m4BodyLen;
         if (out_tx_eth && m4Total <= out_tx_cap) {
-            p7Zero(out_tx_eth, m4Total);
-            p7Copy(out_tx_eth + 0u, ctx->bssid, 6u);
-            p7Copy(out_tx_eth + 6u, ctx->sta_mac, 6u);
+            wcnZero(out_tx_eth, m4Total);
+            wcnCopy(out_tx_eth + 0u, ctx->bssid, 6u);
+            wcnCopy(out_tx_eth + 6u, ctx->sta_mac, 6u);
             out_tx_eth[12] = 0x88u;
             out_tx_eth[13] = 0x8eu;
 
@@ -547,7 +547,7 @@ extern "C" uint32_t tb376fc_wifi_eapol_handle_rx(
             oKey[0] = descType;
             wrBe16(oKey + 1u, static_cast<uint16_t>(0x0308u | effVer)); /* Pairwise|MIC|Secure|ver */
             wrBe16(oKey + 3u, 0u);
-            p7Copy(oKey + 5u, replay, 8u);
+            wcnCopy(oKey + 5u, replay, 8u);
             computeEapolMic(effVer, ctx->kck, oEapol, 4u + m4BodyLen, oKey + 77u);
             if (out_tx_len) *out_tx_len = m4Total;
             actions |= TB376FC_EAPOL_ACT_SEND_FRAME;
@@ -570,7 +570,7 @@ extern "C" uint32_t tb376fc_wifi_eapol_handle_rx(
         if (!verifyEapolMic(effVer, ctx->kck, eapol, eapolTotal)) {
             return TB376FC_EAPOL_ACT_MIC_FAIL;
         }
-        p7Copy(ctx->last_replay, replay, 8u);
+        wcnCopy(ctx->last_replay, replay, 8u);
         ctx->has_last_replay = 1u;
 
         uint32_t actions = TB376FC_EAPOL_ACT_NONE;
@@ -579,7 +579,7 @@ extern "C" uint32_t tb376fc_wifi_eapol_handle_rx(
             size_t plainLen = 0u;
             if (tb376fc_wifi_aes_key_unwrap(ctx->kek, kdPtr, kdLen, plain, &plainLen) == TB376FC_WIFI_OK) {
                 Tb376fcWifi4WayCtx tmpGtk;
-                p7Zero(&tmpGtk, sizeof(tmpGtk));
+                wcnZero(&tmpGtk, sizeof(tmpGtk));
                 parseGtkKdes(plain, plainLen, &tmpGtk);
                 if (tmpGtk.gtk_valid) {
                     /* KRACK (CVE-2017-13078): NEVER reinstall an identical already-installed GTK! */
@@ -589,25 +589,25 @@ extern "C" uint32_t tb376fc_wifi_eapol_handle_rx(
                                          (tmpGtk.gtk_len == ctx->gtk_len) &&
                                          ctBytesEqual(tmpGtk.gtk, ctx->gtk, tmpGtk.gtk_len);
                     if (!sameGtk) {
-                        p7Copy(ctx->gtk, tmpGtk.gtk, sizeof(ctx->gtk));
+                        wcnCopy(ctx->gtk, tmpGtk.gtk, sizeof(ctx->gtk));
                         ctx->gtk_len = tmpGtk.gtk_len;
                         ctx->gtk_key_idx = tmpGtk.gtk_key_idx;
                         ctx->gtk_valid = true;
                         ctx->gtk_installed = true;
-                        p7Copy(ctx->gtk_rsc, rsc, 8u);
+                        wcnCopy(ctx->gtk_rsc, rsc, 8u);
                         actions |= TB376FC_EAPOL_ACT_INSTALL_GTK;
                     }
                 }
-                p7Zero(&tmpGtk, sizeof(tmpGtk));
+                wcnZero(&tmpGtk, sizeof(tmpGtk));
             }
-            p7Zero(plain, sizeof(plain));
+            wcnZero(plain, sizeof(plain));
         }
         ctx->group_rekey_count += 1u;
         const size_t gm2Total = 14u + 4u + 95u;
         if (out_tx_eth && gm2Total <= out_tx_cap) {
-            p7Zero(out_tx_eth, gm2Total);
-            p7Copy(out_tx_eth + 0u, ctx->bssid, 6u);
-            p7Copy(out_tx_eth + 6u, ctx->sta_mac, 6u);
+            wcnZero(out_tx_eth, gm2Total);
+            wcnCopy(out_tx_eth + 0u, ctx->bssid, 6u);
+            wcnCopy(out_tx_eth + 6u, ctx->sta_mac, 6u);
             out_tx_eth[12] = 0x88u;
             out_tx_eth[13] = 0x8eu;
             uint8_t *oEapol = out_tx_eth + 14u;
@@ -617,7 +617,7 @@ extern "C" uint32_t tb376fc_wifi_eapol_handle_rx(
             uint8_t *oKey = oEapol + 4u;
             oKey[0] = descType;
             wrBe16(oKey + 1u, static_cast<uint16_t>(0x0300u | effVer)); /* Group|MIC|Secure|ver */
-            p7Copy(oKey + 5u, replay, 8u);
+            wcnCopy(oKey + 5u, replay, 8u);
             computeEapolMic(effVer, ctx->kck, oEapol, 99u, oKey + 77u);
             if (out_tx_len) *out_tx_len = gm2Total;
             actions |= TB376FC_EAPOL_ACT_SEND_FRAME;

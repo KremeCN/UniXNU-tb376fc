@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Lenovo Xiaoxin Pad Pro 13 (Lenovo TB376FC, Qualcomm SM8735 / TUNAP, WCN7750 Orne BT 6.0)
-// Track P1-BT: Freestanding HCI Scanner, BLE HOGP (0x1812) + Classic HID (0x0011/0x0013)
+// Freestanding HCI Scanner, BLE HOGP (0x1812) + Classic HID (0x0011/0x0013)
 // Host Engine, SMP Just-Works AES-128 Crypto, HID Translator & Shadow HCI Bridge.
 
 #include "Tb376fcBtEngine.h"
@@ -10,14 +10,14 @@ namespace {
 // ===========================================================================
 // Zero-FP/SIMD Byte, Endian & String Primitives
 // ===========================================================================
-inline void p7Zero(void *dst, size_t n) {
+inline void btZero(void *dst, size_t n) {
     volatile uint8_t *p = static_cast<volatile uint8_t *>(dst);
     for (size_t i = 0U; i < n; ++i) {
         p[i] = 0U;
     }
 }
 
-inline void p7Copy(void *dst, const void *src, size_t n) {
+inline void btCopy(void *dst, const void *src, size_t n) {
     uint8_t *d = static_cast<uint8_t *>(dst);
     const uint8_t *s = static_cast<const uint8_t *>(src);
     for (size_t i = 0U; i < n; ++i) {
@@ -25,30 +25,30 @@ inline void p7Copy(void *dst, const void *src, size_t n) {
     }
 }
 
-inline bool p7Eq(const uint8_t *a, const uint8_t *b, size_t n) {
+inline bool btEq(const uint8_t *a, const uint8_t *b, size_t n) {
     for (size_t i = 0U; i < n; ++i) {
         if (a[i] != b[i]) return false;
     }
     return true;
 }
 
-inline size_t p7StrLen(const char *s) {
+inline size_t btStrLen(const char *s) {
     if (!s) return 0U;
     size_t n = 0U;
     while (s[n] != '\0') ++n;
     return n;
 }
 
-inline char p7ToLower(char c) {
+inline char btToLower(char c) {
     return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c;
 }
 
-inline bool p7StartsWithCaseInsensitive(const char *str, const char *prefix) {
+inline bool btStartsWithCaseInsensitive(const char *str, const char *prefix) {
     if (!str || !prefix) return false;
     size_t i = 0U;
     while (prefix[i] != '\0') {
         if (str[i] == '\0') return false;
-        if (p7ToLower(str[i]) != p7ToLower(prefix[i])) return false;
+        if (btToLower(str[i]) != btToLower(prefix[i])) return false;
         ++i;
     }
     return true;
@@ -476,7 +476,7 @@ int tb376fc_bt_eng_validate_hid_descriptor(const uint8_t *desc, size_t len) {
 void tb376fc_bt_eng_aes128_be(const uint8_t keyBe[16], const uint8_t plainBe[16], uint8_t outBe[16]) {
     if (!keyBe || !plainBe || !outBe) return;
     uint8_t rk[176];
-    p7Copy(rk, keyBe, 16U);
+    btCopy(rk, keyBe, 16U);
     for (unsigned w = 4U; w < 44U; ++w) {
         uint8_t t0 = rk[(w - 1U) * 4U + 0U];
         uint8_t t1 = rk[(w - 1U) * 4U + 1U];
@@ -519,14 +519,14 @@ void tb376fc_bt_eng_aes128_be(const uint8_t keyBe[16], const uint8_t plainBe[16]
                 st[4U * c + 3U] = static_cast<uint8_t>(s3 ^ x ^ aesXtime(static_cast<uint8_t>(s3 ^ s0)));
             }
         } else {
-            p7Copy(st, sr, 16U);
+            btCopy(st, sr, 16U);
         }
         const unsigned rkOff = rnd * 16U;
         for (unsigned i = 0U; i < 16U; ++i) {
             st[i] = static_cast<uint8_t>(st[i] ^ rk[rkOff + i]);
         }
     }
-    p7Copy(outBe, st, 16U);
+    btCopy(outBe, st, 16U);
 }
 
 void tb376fc_bt_eng_smp_e_le(const uint8_t keyLe[16], const uint8_t plainLe[16], uint8_t outLe[16]) {
@@ -556,11 +556,11 @@ void tb376fc_bt_eng_smp_c1_le(
     uint8_t p1[16], p2[16], t1[16], e1[16], t2[16];
     p1[0] = static_cast<uint8_t>(iat & 1U);
     p1[1] = static_cast<uint8_t>(rat & 1U);
-    p7Copy(p1 + 2U, preqWire, 7U);
-    p7Copy(p1 + 9U, presWire, 7U);
+    btCopy(p1 + 2U, preqWire, 7U);
+    btCopy(p1 + 9U, presWire, 7U);
 
-    p7Copy(p2 + 0U, raLe, 6U);
-    p7Copy(p2 + 6U, iaLe, 6U);
+    btCopy(p2 + 0U, raLe, 6U);
+    btCopy(p2 + 6U, iaLe, 6U);
     p2[12] = 0U; p2[13] = 0U; p2[14] = 0U; p2[15] = 0U;
 
     for (unsigned i = 0U; i < 16U; ++i) t1[i] = static_cast<uint8_t>(rLe[i] ^ p1[i]);
@@ -576,8 +576,8 @@ void tb376fc_bt_eng_smp_s1_le(
     uint8_t outStkLe[16]) {
     if (!kLe || !r1SrandLe || !r2MrandLe || !outStkLe) return;
     uint8_t rPrime[16];
-    p7Copy(rPrime + 0U, r2MrandLe, 8U);
-    p7Copy(rPrime + 8U, r1SrandLe, 8U);
+    btCopy(rPrime + 0U, r2MrandLe, 8U);
+    btCopy(rPrime + 8U, r1SrandLe, 8U);
     tb376fc_bt_eng_smp_e_le(kLe, rPrime, outStkLe);
 }
 
@@ -586,7 +586,7 @@ void tb376fc_bt_eng_smp_s1_le(
 // ===========================================================================
 void tb376fc_bt_eng_h4_init(struct Tb376fcBtH4Stream *st) {
     if (!st) return;
-    p7Zero(st, sizeof(*st));
+    btZero(st, sizeof(*st));
 }
 
 int tb376fc_bt_eng_h4_feed_byte(struct Tb376fcBtH4Stream *st, uint8_t byte, struct Tb376fcBtEngH4Packet *outPkt) {
@@ -633,7 +633,7 @@ int tb376fc_bt_eng_h4_feed_byte(struct Tb376fcBtH4Stream *st, uint8_t byte, stru
             outPkt->hdrLen     = static_cast<uint8_t>(st->hdrTarget - 1U);
             outPkt->payloadLen = 0U;
             outPkt->wireLen    = st->wireTarget;
-            p7Copy(outPkt->wire, st->wireBuf, st->wireTarget);
+            btCopy(outPkt->wire, st->wireBuf, st->wireTarget);
             st->packetsOk++;
             st->state = 0U;
             return 1;
@@ -648,7 +648,7 @@ int tb376fc_bt_eng_h4_feed_byte(struct Tb376fcBtH4Stream *st, uint8_t byte, stru
     outPkt->hdrLen     = static_cast<uint8_t>(st->hdrTarget - 1U);
     outPkt->payloadLen = static_cast<uint16_t>(st->wireTarget - st->hdrTarget);
     outPkt->wireLen    = st->wireTarget;
-    p7Copy(outPkt->wire, st->wireBuf, st->wireTarget);
+    btCopy(outPkt->wire, st->wireBuf, st->wireTarget);
     st->packetsOk++;
     st->state = 0U;
     return 1;
@@ -662,7 +662,7 @@ int tb376fc_bt_eng_pack_cmd(uint16_t opcode, const uint8_t *params, uint8_t para
     outWire[0] = kH4Cmd;
     wrLe16(outWire + 1U, opcode);
     outWire[3] = paramLen;
-    if (paramLen > 0U) p7Copy(outWire + 4U, params, paramLen);
+    if (paramLen > 0U) btCopy(outWire + 4U, params, paramLen);
     *outLen = total;
     return TB376FC_BT_ENG_OK;
 }
@@ -684,7 +684,7 @@ int tb376fc_bt_eng_pack_acl(uint16_t handle, uint8_t pbFlag, uint16_t l2capCid,
     wrLe16(outWire + 3U, aclLen);
     wrLe16(outWire + 5U, pduLen);
     wrLe16(outWire + 7U, l2capCid);
-    if (pduLen > 0U) p7Copy(outWire + 9U, pdu, pduLen);
+    if (pduLen > 0U) btCopy(outWire + 9U, pdu, pduLen);
     *outLen = total;
     return TB376FC_BT_ENG_OK;
 }
@@ -736,7 +736,7 @@ bool pushRawTx(Tb376fcBtEngine *eng, const uint8_t *wire, uint16_t len) {
     if (eng->txCount >= TB376FC_BT_ENG_MAX_TX_QUEUE) return false;
     Tb376fcBtTxFrame &slot = eng->txQueue[eng->txTail];
     slot.len = len;
-    p7Copy(slot.wire, wire, len);
+    btCopy(slot.wire, wire, len);
     eng->txTail = static_cast<uint8_t>((eng->txTail + 1U) % TB376FC_BT_ENG_MAX_TX_QUEUE);
     eng->txCount++;
     return true;
@@ -766,7 +766,7 @@ bool queueL2capPdu(Tb376fcBtEngine *eng, uint16_t cid, const uint8_t *pdu, uint1
     if (totalL2 > sizeof(sdu)) return false;
     wrLe16(sdu + 0U, pduLen);
     wrLe16(sdu + 2U, cid);
-    if (pduLen > 0U) p7Copy(sdu + 4U, pdu, pduLen);
+    if (pduLen > 0U) btCopy(sdu + 4U, pdu, pduLen);
 
     uint32_t off = 0U;
     bool first = true;
@@ -778,7 +778,7 @@ bool queueL2capPdu(Tb376fcBtEngine *eng, uint16_t cid, const uint8_t *pdu, uint1
         const uint16_t hf = static_cast<uint16_t>((eng->connHandle & 0x0FFFU) | (static_cast<uint16_t>(pb) << 12U));
         wrLe16(wire + 1U, hf);
         wrLe16(wire + 3U, chunk);
-        p7Copy(wire + 5U, sdu + off, chunk);
+        btCopy(wire + 5U, sdu + off, chunk);
         if (!pushRawTx(eng, wire, static_cast<uint16_t>(5U + chunk))) return false;
         eng->aclInFlight++;
         off += chunk;
@@ -792,7 +792,7 @@ bool queueL2capPdu(Tb376fcBtEngine *eng, uint16_t cid, const uint8_t *pdu, uint1
 // ===========================================================================
 Tb376fcBtBondEntry *findBond(Tb376fcBtEngine *eng, const uint8_t addrLsb[6], uint8_t isBle) {
     for (unsigned i = 0U; i < TB376FC_BT_ENG_MAX_BONDS; ++i) {
-        if (eng->bonds[i].valid && eng->bonds[i].isBle == isBle && p7Eq(eng->bonds[i].bdAddr, addrLsb, 6U)) {
+        if (eng->bonds[i].valid && eng->bonds[i].isBle == isBle && btEq(eng->bonds[i].bdAddr, addrLsb, 6U)) {
             return &eng->bonds[i];
         }
     }
@@ -804,19 +804,19 @@ Tb376fcBtBondEntry *allocBond(Tb376fcBtEngine *eng, const uint8_t addrLsb[6], ui
     if (existing) return existing;
     for (unsigned i = 0U; i < TB376FC_BT_ENG_MAX_BONDS; ++i) {
         if (!eng->bonds[i].valid) {
-            p7Zero(&eng->bonds[i], sizeof(eng->bonds[i]));
+            btZero(&eng->bonds[i], sizeof(eng->bonds[i]));
             eng->bonds[i].valid    = 1U;
             eng->bonds[i].isBle    = isBle;
             eng->bonds[i].addrType = addrType;
-            p7Copy(eng->bonds[i].bdAddr, addrLsb, 6U);
+            btCopy(eng->bonds[i].bdAddr, addrLsb, 6U);
             return &eng->bonds[i];
         }
     }
-    p7Zero(&eng->bonds[0], sizeof(eng->bonds[0]));
+    btZero(&eng->bonds[0], sizeof(eng->bonds[0]));
     eng->bonds[0].valid    = 1U;
     eng->bonds[0].isBle    = isBle;
     eng->bonds[0].addrType = addrType;
-    p7Copy(eng->bonds[0].bdAddr, addrLsb, 6U);
+    btCopy(eng->bonds[0].bdAddr, addrLsb, 6U);
     return &eng->bonds[0];
 }
 
@@ -852,7 +852,7 @@ bool extractBtSigUuid16(const uint8_t *u128, uint16_t *outUuid16) {
         0xFBU, 0x34U, 0x9BU, 0x5FU, 0x80U, 0x00U,
         0x00U, 0x80U, 0x00U, 0x10U, 0x00U, 0x00U
     };
-    if (!p7Eq(u128, kBtBaseTail, 12U)) return false;
+    if (!btEq(u128, kBtBaseTail, 12U)) return false;
     if (u128[14] != 0x00U || u128[15] != 0x00U) return false;
     *outUuid16 = rdLe16(u128 + 12U);
     return true;
@@ -876,8 +876,8 @@ void updateDevName(Tb376fcBtDiscoveredDev *dev, const uint8_t *raw, size_t rawLe
     clean[outPos] = '\0';
     if (outPos == 0U) return;
 
-    if (isComplete || dev->name[0] == '\0' || outPos > p7StrLen(dev->name)) {
-        p7Copy(dev->name, clean, outPos + 1U);
+    if (isComplete || dev->name[0] == '\0' || outPos > btStrLen(dev->name)) {
+        btCopy(dev->name, clean, outPos + 1U);
         if (isComplete) dev->nameIsComplete = 1U;
     }
 }
@@ -924,7 +924,7 @@ Tb376fcBtDiscoveredDev *upsertDevice(Tb376fcBtEngine *eng, const uint8_t addrLsb
     if (!eng || !addrLsb || isZeroMac(addrLsb)) return nullptr;
     for (uint32_t i = 0U; i < eng->devCount; ++i) {
         Tb376fcBtDiscoveredDev &d = eng->devs[i];
-        if (d.valid && p7Eq(d.bdAddr, addrLsb, 6U)) {
+        if (d.valid && btEq(d.bdAddr, addrLsb, 6U)) {
             d.transportMask = static_cast<uint8_t>(d.transportMask | transportBit);
             if (transportBit == TB376FC_BT_ENG_DEV_TYPE_BLE) d.addrType = addrType;
             d.seenCount++;
@@ -934,10 +934,10 @@ Tb376fcBtDiscoveredDev *upsertDevice(Tb376fcBtEngine *eng, const uint8_t addrLsb
     }
     if (eng->devCount >= TB376FC_BT_ENG_MAX_DEVICES) return nullptr;
     Tb376fcBtDiscoveredDev &nd = eng->devs[eng->devCount];
-    p7Zero(&nd, sizeof(nd));
+    btZero(&nd, sizeof(nd));
     nd.valid         = 1U;
     nd.devIndex      = static_cast<uint8_t>(eng->devCount + 1U);
-    p7Copy(nd.bdAddr, addrLsb, 6U);
+    btCopy(nd.bdAddr, addrLsb, 6U);
     nd.addrType      = addrType;
     nd.transportMask = transportBit;
     nd.rssiDbm       = -127;
@@ -1088,7 +1088,7 @@ bool maybeRequestNextClassicRnr(Tb376fcBtEngine *eng, uint64_t nowMs) {
         if (!d.isHid && eng->devCount > 4U) continue; // prioritize unnamed Classic HID or top nearby
         d.rnrRequested = 1U;
         uint8_t p[10];
-        p7Copy(p, d.bdAddr, 6U);
+        btCopy(p, d.bdAddr, 6U);
         p[6] = 0x01U; // Page_Scan_Repetition_Mode R1
         p[7] = 0x00U; // Reserved
         p[8] = 0x00U; // Clock_Offset lo
@@ -1212,7 +1212,7 @@ void issueActiveConnectCmd(Tb376fcBtEngine *eng, uint64_t nowMs) {
             p[0] = 0x00U; // Initiator_Filter_Policy
             p[1] = ownType;
             p[2] = peerType;
-            p7Copy(p + 3U, eng->connPeerAddr, 6U);
+            btCopy(p + 3U, eng->connPeerAddr, 6U);
             p[9] = 0x01U; // LE 1M PHY
             wrLe16(p + 10U, 0x0060U); // Scan_Interval 60ms
             wrLe16(p + 12U, 0x0030U); // Scan_Window 30ms
@@ -1229,7 +1229,7 @@ void issueActiveConnectCmd(Tb376fcBtEngine *eng, uint64_t nowMs) {
             wrLe16(p + 2U, 0x0030U);
             p[4] = 0x00U;
             p[5] = peerType;
-            p7Copy(p + 6U, eng->connPeerAddr, 6U);
+            btCopy(p + 6U, eng->connPeerAddr, 6U);
             p[12] = ownType;
             wrLe16(p + 13U, 0x000CU);
             wrLe16(p + 15U, 0x0018U);
@@ -1244,7 +1244,7 @@ void issueActiveConnectCmd(Tb376fcBtEngine *eng, uint64_t nowMs) {
     } else {
         // Classic HCI_Create_Connection (0x0405)
         uint8_t p[13];
-        p7Copy(p + 0U, eng->connPeerAddr, 6U);
+        btCopy(p + 0U, eng->connPeerAddr, 6U);
         wrLe16(p + 6U, 0xCC18U); // Packet_Type DM1|DH1|DM3|DH3|DM5|DH5
         p[8]  = 0x01U;           // Page_Scan_Repetition_Mode R1
         p[9]  = 0x00U;           // Reserved
@@ -1259,11 +1259,11 @@ void issueActiveConnectCmd(Tb376fcBtEngine *eng, uint64_t nowMs) {
 void beginConnectTarget(Tb376fcBtEngine *eng, const uint8_t addrLsb[6], uint8_t isBle, uint8_t addrType, const char *name, uint64_t nowMs) {
     eng->connIsBle        = isBle ? 1U : 0U;
     eng->connPeerAddrType = addrType;
-    p7Copy(eng->connPeerAddr, addrLsb, 6U);
-    p7Zero(eng->connPeerName, sizeof(eng->connPeerName));
+    btCopy(eng->connPeerAddr, addrLsb, 6U);
+    btZero(eng->connPeerName, sizeof(eng->connPeerName));
     if (name && name[0] != '\0') {
-        const size_t n = p7StrLen(name);
-        p7Copy(eng->connPeerName, name, (n < sizeof(eng->connPeerName) - 1U) ? n : (sizeof(eng->connPeerName) - 1U));
+        const size_t n = btStrLen(name);
+        btCopy(eng->connPeerName, name, (n < sizeof(eng->connPeerName) - 1U) ? n : (sizeof(eng->connPeerName) - 1U));
     }
 
     // Stop active BLE scan or Classic Inquiry cleanly before creating connection
@@ -1289,10 +1289,10 @@ void beginConnectTarget(Tb376fcBtEngine *eng, const uint8_t addrLsb[6], uint8_t 
 void maybeAutoConnectDev(Tb376fcBtEngine *eng, Tb376fcBtDiscoveredDev *dev, uint64_t nowMs) {
     if (!eng || !dev || eng->connState != TB376FC_BT_ENG_CONN_IDLE) return;
     bool match = false;
-    if (eng->hasTargetMac && p7Eq(dev->bdAddr, eng->targetMac, 6U)) {
+    if (eng->hasTargetMac && btEq(dev->bdAddr, eng->targetMac, 6U)) {
         match = true;
     } else if (eng->targetNamePrefix[0] != '\0' && dev->name[0] != '\0' &&
-               p7StartsWithCaseInsensitive(dev->name, eng->targetNamePrefix)) {
+               btStartsWithCaseInsensitive(dev->name, eng->targetNamePrefix)) {
         match = true;
     } else if (eng->autoConnectHid && dev->isHid) {
         if ((dev->transportMask & TB376FC_BT_ENG_DEV_TYPE_BLE) != 0U && dev->connectable) match = true;
@@ -1334,8 +1334,8 @@ void startBleGattDiscovery(Tb376fcBtEngine *eng, uint64_t nowMs) {
     eng->reportMapLen        = 0U;
     eng->inputCharCount      = 0U;
     eng->curCharIdx          = 0U;
-    p7Zero(eng->inputChars, sizeof(eng->inputChars));
-    p7Zero(&eng->hidLayout, sizeof(eng->hidLayout));
+    btZero(eng->inputChars, sizeof(eng->inputChars));
+    btZero(&eng->hidLayout, sizeof(eng->hidLayout));
 
     const uint8_t mtuReq[3] = { kAttExchangeMtuReq, 0xF7U, 0x00U }; // Client Rx MTU = 247
     eng->connState   = TB376FC_BT_ENG_CONN_GATT_MTU;
@@ -1472,30 +1472,30 @@ void handleSmpPdu(Tb376fcBtEngine *eng, const uint8_t *pdu, uint16_t len, uint64
         return;
     }
     if (code == kSmpPairingRsp && len >= 7U) {
-        p7Copy(eng->smpPres, pdu, 7U);
+        btCopy(eng->smpPres, pdu, 7U);
         fillRandBytes(eng, eng->smpMrand, 16U);
         uint8_t mConfirm[16];
         tb376fc_bt_eng_smp_c1_le(kZeroTk, eng->smpMrand, eng->smpPreq, eng->smpPres, iat, ia, rat, ra, mConfirm);
         uint8_t out[17];
         out[0] = kSmpPairingConfirm;
-        p7Copy(out + 1U, mConfirm, 16U);
+        btCopy(out + 1U, mConfirm, 16U);
         queueL2capPdu(eng, kL2capCidSmp, out, sizeof(out));
         return;
     }
     if (code == kSmpPairingConfirm && len >= 17U) {
-        p7Copy(eng->smpSconfirm, pdu + 1U, 16U);
+        btCopy(eng->smpSconfirm, pdu + 1U, 16U);
         eng->smpHaveSconfirm = 1U;
         uint8_t out[17];
         out[0] = kSmpPairingRandom;
-        p7Copy(out + 1U, eng->smpMrand, 16U);
+        btCopy(out + 1U, eng->smpMrand, 16U);
         queueL2capPdu(eng, kL2capCidSmp, out, sizeof(out));
         return;
     }
     if (code == kSmpPairingRandom && len >= 17U && eng->smpHaveSconfirm) {
-        p7Copy(eng->smpSrand, pdu + 1U, 16U);
+        btCopy(eng->smpSrand, pdu + 1U, 16U);
         uint8_t expectedConfirm[16];
         tb376fc_bt_eng_smp_c1_le(kZeroTk, eng->smpSrand, eng->smpPreq, eng->smpPres, iat, ia, rat, ra, expectedConfirm);
-        if (!p7Eq(expectedConfirm, eng->smpSconfirm, 16U)) {
+        if (!btEq(expectedConfirm, eng->smpSconfirm, 16U)) {
             const uint8_t fail[2] = { kSmpPairingFailed, 0x04U }; // Confirm Value Failed
             queueL2capPdu(eng, kL2capCidSmp, fail, sizeof(fail));
             emitLog(eng, "[tb376fc-bt-hid] SMP confirm mismatch -> aborting");
@@ -1508,8 +1508,8 @@ void handleSmpPdu(Tb376fcBtEngine *eng, const uint8_t *pdu, uint16_t len, uint64
         }
         uint8_t encCmd[28];
         wrLe16(encCmd + 0U, eng->connHandle);
-        p7Zero(encCmd + 2U, 10U); // Rand[8]=0, EDIV[2]=0 for STK
-        p7Copy(encCmd + 12U, eng->smpStk, 16U);
+        btZero(encCmd + 2U, 10U); // Rand[8]=0, EDIV[2]=0 for STK
+        btCopy(encCmd + 12U, eng->smpStk, 16U);
         eng->connState   = TB376FC_BT_ENG_CONN_BLE_WAIT_ENCRYPT;
         eng->connStateMs = nowMs;
         queueHciCmd(eng, kHciOpLeEnableEncryption, encCmd, sizeof(encCmd), nowMs);
@@ -1523,17 +1523,17 @@ void handleSmpPdu(Tb376fcBtEngine *eng, const uint8_t *pdu, uint16_t len, uint64
         return;
     }
     if (code == kSmpEncryptInfo && len >= 17U) {
-        p7Copy(eng->smpPeerLtk, pdu + 1U, 16U);
+        btCopy(eng->smpPeerLtk, pdu + 1U, 16U);
         eng->smpHavePeerLtk = 1U;
         Tb376fcBtBondEntry *b = allocBond(eng, eng->connPeerAddr, 1U, eng->connPeerAddrType);
-        p7Copy(b->key, eng->smpPeerLtk, 16U);
+        btCopy(b->key, eng->smpPeerLtk, 16U);
         return;
     }
     if (code == kSmpMasterIdent && len >= 11U) {
         Tb376fcBtBondEntry *b = allocBond(eng, eng->connPeerAddr, 1U, eng->connPeerAddrType);
         b->ediv = rdLe16(pdu + 1U);
-        p7Copy(b->rand8, pdu + 3U, 8U);
-        if (eng->smpHavePeerLtk) p7Copy(b->key, eng->smpPeerLtk, 16U);
+        btCopy(b->rand8, pdu + 3U, 8U);
+        if (eng->smpHavePeerLtk) btCopy(b->key, eng->smpPeerLtk, 16U);
         // Distribute initiator LTK if requested by responder
         if ((eng->smpPres[5] & 0x01U) != 0U) {
             uint8_t localLtk[17];
@@ -1700,7 +1700,7 @@ void handleAttPdu(Tb376fcBtEngine *eng, const uint8_t *pdu, uint16_t len, uint64
             } else if ((u16 == kUuidReportChar || u16 == kUuidBootKbdInput || u16 == kUuidBootMouseInput) &&
                        (prop & 0x30U) != 0U && eng->inputCharCount < TB376FC_BT_ENG_MAX_INPUT_CHARS) {
                 Tb376fcBtGattInputChar &ch = eng->inputChars[eng->inputCharCount++];
-                p7Zero(&ch, sizeof(ch));
+                btZero(&ch, sizeof(ch));
                 ch.declHandle    = declH;
                 ch.valueHandle   = valH;
                 ch.endScanHandle = svcEnd;
@@ -1725,7 +1725,7 @@ void handleAttPdu(Tb376fcBtEngine *eng, const uint8_t *pdu, uint16_t len, uint64
             const uint16_t copyN = (eng->reportMapLen + chunkLen <= TB376FC_BT_ENG_REPORT_MAP_MAX)
                                    ? chunkLen
                                    : static_cast<uint16_t>(TB376FC_BT_ENG_REPORT_MAP_MAX - eng->reportMapLen);
-            p7Copy(eng->reportMap + eng->reportMapLen, pdu + 1U, copyN);
+            btCopy(eng->reportMap + eng->reportMapLen, pdu + 1U, copyN);
             eng->reportMapLen = static_cast<uint16_t>(eng->reportMapLen + copyN);
         }
         if (chunkLen >= static_cast<uint16_t>(eng->attMtu - 1U) &&
@@ -2030,11 +2030,11 @@ void handleAclPacket(Tb376fcBtEngine *eng, const uint8_t *wire, uint16_t wireLen
         }
         eng->aclReasmLen  = static_cast<uint16_t>(total);
         eng->aclReasmHave = aclLen;
-        p7Copy(eng->aclReasmBuf, aclBody, aclLen);
+        btCopy(eng->aclReasmBuf, aclBody, aclLen);
     } else if (pb == 0x01U && eng->aclReasmLen > 0U) {
         const uint16_t need = static_cast<uint16_t>(eng->aclReasmLen - eng->aclReasmHave);
         const uint16_t take = (aclLen < need) ? aclLen : need;
-        p7Copy(eng->aclReasmBuf + eng->aclReasmHave, aclBody, take);
+        btCopy(eng->aclReasmBuf + eng->aclReasmHave, aclBody, take);
         eng->aclReasmHave = static_cast<uint16_t>(eng->aclReasmHave + take);
         if (eng->aclReasmHave >= eng->aclReasmLen) {
             const uint16_t l2Len = rdLe16(eng->aclReasmBuf + 0U);
@@ -2064,7 +2064,7 @@ void handleHciEvent(Tb376fcBtEngine *eng, const uint8_t *wire, uint16_t wireLen,
         eng->pendingCmdSentMs = 0ULL;
 
         if (op == kHciOpReadBdAddr && status == 0x00U && plen >= 10U) {
-            p7Copy(eng->localBdAddr, p + 4U, 6U);
+            btCopy(eng->localBdAddr, p + 4U, 6U);
         } else if (op == kHciOpLeReadBufferSize && status == 0x00U && plen >= 7U) {
             const uint16_t mlen = rdLe16(p + 4U);
             if (mlen > 0U) {
@@ -2273,13 +2273,13 @@ void handleHciEvent(Tb376fcBtEngine *eng, const uint8_t *wire, uint16_t wireLen,
         const uint32_t cod = rdLe24(p + 6U);
         const uint8_t linkType = p[9];
         if (linkType == 0x01U && eng->connState == TB376FC_BT_ENG_CONN_IDLE &&
-            (((cod >> 8U) & 0x1FU) == 0x05U || (eng->hasTargetMac && p7Eq(p, eng->targetMac, 6U)))) {
-            p7Copy(eng->connPeerAddr, p, 6U);
+            (((cod >> 8U) & 0x1FU) == 0x05U || (eng->hasTargetMac && btEq(p, eng->targetMac, 6U)))) {
+            btCopy(eng->connPeerAddr, p, 6U);
             eng->connIsBle    = 0U;
             eng->connState    = TB376FC_BT_ENG_CONN_WAIT_CLASSIC;
             eng->connStateMs  = nowMs;
             uint8_t acc[7];
-            p7Copy(acc, p, 6U);
+            btCopy(acc, p, 6U);
             acc[6] = 0x00U; // Become Master
             queueHciCmd(eng, kHciOpAcceptConnReq, acc, sizeof(acc), nowMs);
         }
@@ -2299,8 +2299,8 @@ void handleHciEvent(Tb376fcBtEngine *eng, const uint8_t *wire, uint16_t wireLen,
         }
         eng->connHandle            = handle;
         eng->connIsBle             = 0U;
-        p7Zero(&eng->hidLayout, sizeof(eng->hidLayout));
-        p7Copy(eng->connPeerAddr, p + 3U, 6U);
+        btZero(&eng->hidLayout, sizeof(eng->hidLayout));
+        btCopy(eng->connPeerAddr, p + 3U, 6U);
         eng->hidCtrlLocalCid       = kLocalCidHidCtrl;
         eng->hidCtrlRemoteCid      = 0U;
         eng->hidCtrlCfgLocalDone   = 0U;
@@ -2321,8 +2321,8 @@ void handleHciEvent(Tb376fcBtEngine *eng, const uint8_t *wire, uint16_t wireLen,
         Tb376fcBtBondEntry *b = findBond(eng, p, 0U);
         if (b) {
             uint8_t rep[22];
-            p7Copy(rep, p, 6U);
-            p7Copy(rep + 6U, b->key, 16U);
+            btCopy(rep, p, 6U);
+            btCopy(rep + 6U, b->key, 16U);
             queueHciCmd(eng, kHciOpLinkKeyReqReply, rep, sizeof(rep), nowMs);
         } else {
             queueHciCmd(eng, kHciOpLinkKeyReqNegReply, p, 6U, nowMs);
@@ -2332,8 +2332,8 @@ void handleHciEvent(Tb376fcBtEngine *eng, const uint8_t *wire, uint16_t wireLen,
 
     if (evtCode == kHciEvtPinCodeReq && plen >= 6U) {
         uint8_t rep[23];
-        p7Zero(rep, sizeof(rep));
-        p7Copy(rep, p, 6U);
+        btZero(rep, sizeof(rep));
+        btCopy(rep, p, 6U);
         rep[6] = 4U;
         rep[7] = '0'; rep[8] = '0'; rep[9] = '0'; rep[10] = '0';
         queueHciCmd(eng, kHciOpPinCodeReqReply, rep, sizeof(rep), nowMs);
@@ -2342,7 +2342,7 @@ void handleHciEvent(Tb376fcBtEngine *eng, const uint8_t *wire, uint16_t wireLen,
 
     if (evtCode == kHciEvtIoCapReq && plen >= 6U) {
         uint8_t rep[9];
-        p7Copy(rep, p, 6U);
+        btCopy(rep, p, 6U);
         rep[6] = 0x03U; // NoInputNoOutput
         rep[7] = 0x00U; // OOB not present
         rep[8] = 0x04U; // Dedicated Bonding - MITM not required (Just-Works)
@@ -2357,7 +2357,7 @@ void handleHciEvent(Tb376fcBtEngine *eng, const uint8_t *wire, uint16_t wireLen,
 
     if (evtCode == kHciEvtLinkKeyNotif && plen >= 22U) {
         Tb376fcBtBondEntry *b = allocBond(eng, p, 0U, 0U);
-        p7Copy(b->key, p + 6U, 16U);
+        btCopy(b->key, p + 6U, 16U);
         eng->classicPairingsOk++;
         return;
     }
@@ -2423,7 +2423,7 @@ void handleHciEvent(Tb376fcBtEngine *eng, const uint8_t *wire, uint16_t wireLen,
             eng->connState     = TB376FC_BT_ENG_CONN_IDLE;
             eng->aclReasmLen   = 0U;
             eng->aclReasmHave  = 0U;
-            p7Zero(&eng->hidLayout, sizeof(eng->hidLayout));
+            btZero(&eng->hidLayout, sizeof(eng->hidLayout));
         }
         return;
     }
@@ -2497,16 +2497,16 @@ void handleHciEvent(Tb376fcBtEngine *eng, const uint8_t *wire, uint16_t wireLen,
             eng->connHandle        = static_cast<uint16_t>(rdLe16(sp + 1U) & 0x0FFFU);
             eng->connIsBle         = 1U;
             eng->connPeerAddrType  = sp[4];
-            p7Copy(eng->connPeerAddr, sp + 5U, 6U);
+            btCopy(eng->connPeerAddr, sp + 5U, 6U);
             eng->bleScanActiveOnCtrl = 0U;
 
             Tb376fcBtBondEntry *bond = findBond(eng, eng->connPeerAddr, 1U);
             if (bond) {
                 uint8_t encCmd[28];
                 wrLe16(encCmd + 0U, eng->connHandle);
-                p7Copy(encCmd + 2U, bond->rand8, 8U);
+                btCopy(encCmd + 2U, bond->rand8, 8U);
                 wrLe16(encCmd + 10U, bond->ediv);
-                p7Copy(encCmd + 12U, bond->key, 16U);
+                btCopy(encCmd + 12U, bond->key, 16U);
                 eng->connState   = TB376FC_BT_ENG_CONN_BLE_WAIT_ENCRYPT;
                 eng->connStateMs = nowMs;
                 queueHciCmd(eng, kHciOpLeEnableEncryption, encCmd, sizeof(encCmd), nowMs);
@@ -2518,7 +2518,7 @@ void handleHciEvent(Tb376fcBtEngine *eng, const uint8_t *wire, uint16_t wireLen,
 
         if (sub == kLeSubRemoteConnParamReq && subLen >= 10U) {
             uint8_t rep[14];
-            p7Copy(rep, sp, 10U); // Handle[2], IntMin[2], IntMax[2], Latency[2], Timeout[2]
+            btCopy(rep, sp, 10U); // Handle[2], IntMin[2], IntMax[2], Latency[2], Timeout[2]
             wrLe16(rep + 10U, 0x0000U);
             wrLe16(rep + 12U, 0x0000U);
             queueHciCmd(eng, kHciOpLeConnParamReqReply, rep, sizeof(rep), nowMs);
@@ -2683,7 +2683,7 @@ bool appendH4Evt(uint8_t *out, size_t cap, size_t *ioPos, uint8_t evtCode, const
     out[*ioPos + 0U] = kH4Evt;
     out[*ioPos + 1U] = evtCode;
     out[*ioPos + 2U] = plen;
-    if (plen > 0U && params) p7Copy(out + *ioPos + 3U, params, plen);
+    if (plen > 0U && params) btCopy(out + *ioPos + 3U, params, plen);
     *ioPos += 3U + plen;
     return true;
 }
@@ -2694,7 +2694,7 @@ bool appendCmdComplete(uint8_t *out, size_t cap, size_t *ioPos, uint16_t opcode,
     p[0] = 0x01U; // Num_HCI_Command_Packets
     wrLe16(p + 1U, opcode);
     p[3] = status;
-    if (extraLen > 0U && retExtra) p7Copy(p + 4U, retExtra, extraLen);
+    if (extraLen > 0U && retExtra) btCopy(p + 4U, retExtra, extraLen);
     return appendH4Evt(out, cap, ioPos, kHciEvtCmdComplete, p, static_cast<uint8_t>(4U + extraLen));
 }
 
@@ -2711,13 +2711,13 @@ void tb376fc_bt_eng_engine_init(
     uint64_t seed,
     const struct Tb376fcBtCallbacks *cb) {
     if (!eng) return;
-    p7Zero(eng, sizeof(*eng));
+    btZero(eng, sizeof(*eng));
     if (cb) eng->cb = *cb;
     tb376fc_bt_eng_h4_init(&eng->rxH4);
 
     static const uint8_t kDefaultBdLsb[6] = { 0xC0U, 0x6FU, 0x37U, 0x00U, 0x00U, 0x02U };
-    p7Copy(eng->localBdAddr, localBdAddrLsb ? localBdAddrLsb : kDefaultBdLsb, 6U);
-    p7Copy(eng->localRandAddr, eng->localBdAddr, 6U);
+    btCopy(eng->localBdAddr, localBdAddrLsb ? localBdAddrLsb : kDefaultBdLsb, 6U);
+    btCopy(eng->localRandAddr, eng->localBdAddr, 6U);
     // Static random address requires two MSBs of MSB byte ([5]) = 0b11 (>= 0xC0)
     eng->localRandAddr[5] = static_cast<uint8_t>((eng->localRandAddr[5] ^ 0x1FU) | 0xC0U);
 
@@ -2726,7 +2726,7 @@ void tb376fc_bt_eng_engine_init(
     eng->leAclMaxLen          = 251U;
     eng->classicAclMaxLen     = 339U;
     eng->attMtu               = 23U;
-    eng->scanEnabledCfg       = 1U;   // Default ON in P7!
+    eng->scanEnabledCfg       = 1U;   // Default ON for persistent HCI scanner
     eng->bleScanWindowMs      = 2400U;// 2.4s active BLE window + 3.84s GIAC Classic Inquiry
     eng->classicInquiryLen128 = 3U;
     eng->scanState            = TB376FC_BT_ENG_SCAN_UNINIT;
@@ -2767,7 +2767,7 @@ int tb376fc_bt_eng_connect_addr(struct Tb376fcBtEngine *eng, const uint8_t addrL
 
     const char *knownName = nullptr;
     for (uint32_t i = 0U; i < eng->devCount; ++i) {
-        if (eng->devs[i].valid && p7Eq(eng->devs[i].bdAddr, addrLsb, 6U)) {
+        if (eng->devs[i].valid && btEq(eng->devs[i].bdAddr, addrLsb, 6U)) {
             knownName = eng->devs[i].name;
             break;
         }
@@ -2778,13 +2778,13 @@ int tb376fc_bt_eng_connect_addr(struct Tb376fcBtEngine *eng, const uint8_t addrL
 
 int tb376fc_bt_eng_connect_by_name(struct Tb376fcBtEngine *eng, const char *prefix, uint64_t nowMs) {
     if (!eng || !prefix || prefix[0] == '\0') return TB376FC_BT_ENG_ERR_ARG;
-    const size_t plen = p7StrLen(prefix);
-    p7Zero(eng->targetNamePrefix, sizeof(eng->targetNamePrefix));
-    p7Copy(eng->targetNamePrefix, prefix, (plen < sizeof(eng->targetNamePrefix) - 1U) ? plen : (sizeof(eng->targetNamePrefix) - 1U));
+    const size_t plen = btStrLen(prefix);
+    btZero(eng->targetNamePrefix, sizeof(eng->targetNamePrefix));
+    btCopy(eng->targetNamePrefix, prefix, (plen < sizeof(eng->targetNamePrefix) - 1U) ? plen : (sizeof(eng->targetNamePrefix) - 1U));
 
     for (uint32_t i = 0U; i < eng->devCount; ++i) {
         Tb376fcBtDiscoveredDev &d = eng->devs[i];
-        if (d.valid && d.name[0] != '\0' && p7StartsWithCaseInsensitive(d.name, eng->targetNamePrefix)) {
+        if (d.valid && d.name[0] != '\0' && btStartsWithCaseInsensitive(d.name, eng->targetNamePrefix)) {
             if (eng->connState != TB376FC_BT_ENG_CONN_IDLE) return TB376FC_BT_ENG_ERR_BUSY;
             const uint8_t useBle = ((d.transportMask & TB376FC_BT_ENG_DEV_TYPE_BLE) != 0U) ? 1U : 0U;
             beginConnectTarget(eng, d.bdAddr, useBle, d.addrType, d.name, nowMs);
@@ -2886,7 +2886,7 @@ bool tb376fc_bt_eng_pop_tx(struct Tb376fcBtEngine *eng, uint8_t *outWire, size_t
         eng->pendingCmdOpcode = rdLe16(front.wire + 1U);
     }
     *outLen = front.len;
-    p7Copy(outWire, front.wire, front.len);
+    btCopy(outWire, front.wire, front.len);
     eng->txHead = static_cast<uint8_t>((eng->txHead + 1U) % TB376FC_BT_ENG_MAX_TX_QUEUE);
     eng->txCount--;
     return true;
@@ -2905,11 +2905,11 @@ bool tb376fc_bt_eng_is_busy(const struct Tb376fcBtEngine *eng) {
 // ===========================================================================
 void tb376fc_bt_eng_parse_report_map(const uint8_t *mapBytes, size_t mapLen, struct Tb376fcBtHidLayout *outLayout) {
     if (!outLayout) return;
-    p7Zero(outLayout, sizeof(*outLayout));
+    btZero(outLayout, sizeof(*outLayout));
     if (!mapBytes || mapLen < 6U) return;
 
     RptBitCursor cursors[12];
-    p7Zero(cursors, sizeof(cursors));
+    btZero(cursors, sizeof(cursors));
 
     uint32_t usagePage   = 0U;
     uint32_t reportSize  = 0U;
@@ -3256,14 +3256,14 @@ int tb376fc_bt_eng_handle_control_cmd(
     if (outSelftestReq) *outSelftestReq = 0U;
     const char *s = skipSpaces(cmdLine);
 
-    if (p7StartsWithCaseInsensitive(s, "STATUS") || p7StartsWithCaseInsensitive(s, "SCAN_JSON")) {
+    if (btStartsWithCaseInsensitive(s, "STATUS") || btStartsWithCaseInsensitive(s, "SCAN_JSON")) {
         return tb376fc_bt_eng_format_status_json(eng, replyBuf, replyCap);
     }
 
     StrBuilder sb{};
     sb.init(replyBuf, replyCap);
 
-    if (p7StartsWithCaseInsensitive(s, "SCAN")) {
+    if (btStartsWithCaseInsensitive(s, "SCAN")) {
         const char *rest = s + 4U;
         int32_t winMs = 0;
         (void)parseSignedIntToken(&rest, &winMs);
@@ -3272,7 +3272,7 @@ int tb376fc_bt_eng_handle_control_cmd(
         return static_cast<int>(sb.pos);
     }
 
-    if (p7StartsWithCaseInsensitive(s, "CONNECT_NAME")) {
+    if (btStartsWithCaseInsensitive(s, "CONNECT_NAME")) {
         const char *arg = skipSpaces(s + 12U);
         char prefix[32];
         size_t k = 0U;
@@ -3286,7 +3286,7 @@ int tb376fc_bt_eng_handle_control_cmd(
         return static_cast<int>(sb.pos);
     }
 
-    if (p7StartsWithCaseInsensitive(s, "CONNECT")) {
+    if (btStartsWithCaseInsensitive(s, "CONNECT")) {
         const char *arg = skipSpaces(s + 7U);
         uint8_t macLsb[6];
         if (!tb376fc_bt_eng_parse_mac_str(arg, macLsb)) {
@@ -3297,15 +3297,15 @@ int tb376fc_bt_eng_handle_control_cmd(
         arg = skipSpaces(arg);
         uint8_t isBle = 1U;
         uint8_t addrType = 0U;
-        if (p7StartsWithCaseInsensitive(arg, "CLASSIC")) {
+        if (btStartsWithCaseInsensitive(arg, "CLASSIC")) {
             isBle = 0U;
             arg = skipSpaces(arg + 7U);
-        } else if (p7StartsWithCaseInsensitive(arg, "BLE")) {
+        } else if (btStartsWithCaseInsensitive(arg, "BLE")) {
             isBle = 1U;
             arg = skipSpaces(arg + 3U);
         } else {
             for (uint32_t i = 0U; i < eng->devCount; ++i) {
-                if (eng->devs[i].valid && p7Eq(eng->devs[i].bdAddr, macLsb, 6U)) {
+                if (eng->devs[i].valid && btEq(eng->devs[i].bdAddr, macLsb, 6U)) {
                     isBle = ((eng->devs[i].transportMask & TB376FC_BT_ENG_DEV_TYPE_BLE) != 0U) ? 1U : 0U;
                     addrType = eng->devs[i].addrType;
                     break;
@@ -3317,19 +3317,19 @@ int tb376fc_bt_eng_handle_control_cmd(
             addrType = static_cast<uint8_t>(explicitType);
         }
         eng->hasTargetMac = 1U;
-        p7Copy(eng->targetMac, macLsb, 6U);
+        btCopy(eng->targetMac, macLsb, 6U);
         const int rc = tb376fc_bt_eng_connect_addr(eng, macLsb, isBle, addrType, nowMs);
         sb.puts(rc == TB376FC_BT_ENG_OK ? "OK CONNECTING\n" : "ERR CONNECT_BUSY\n");
         return static_cast<int>(sb.pos);
     }
 
-    if (p7StartsWithCaseInsensitive(s, "DISCONNECT")) {
+    if (btStartsWithCaseInsensitive(s, "DISCONNECT")) {
         tb376fc_bt_eng_disconnect(eng, nowMs);
         sb.puts("OK DISCONNECTING\n");
         return static_cast<int>(sb.pos);
     }
 
-    if (p7StartsWithCaseInsensitive(s, "AUTOCONNECT")) {
+    if (btStartsWithCaseInsensitive(s, "AUTOCONNECT")) {
         const char *arg = s + 11U;
         int32_t v = 1;
         (void)parseSignedIntToken(&arg, &v);
@@ -3338,13 +3338,13 @@ int tb376fc_bt_eng_handle_control_cmd(
         return static_cast<int>(sb.pos);
     }
 
-    if (p7StartsWithCaseInsensitive(s, "SELFTEST")) {
+    if (btStartsWithCaseInsensitive(s, "SELFTEST")) {
         if (outSelftestReq) *outSelftestReq = 1U;
         sb.puts("OK SELFTEST_QUEUED\n");
         return static_cast<int>(sb.pos);
     }
 
-    if (p7StartsWithCaseInsensitive(s, "INJECT_KEY")) {
+    if (btStartsWithCaseInsensitive(s, "INJECT_KEY")) {
         const char *arg = s + 10U;
         int32_t mod = 0, key = 0;
         if (!parseSignedIntToken(&arg, &mod) || !parseSignedIntToken(&arg, &key)) {
@@ -3359,7 +3359,7 @@ int tb376fc_bt_eng_handle_control_cmd(
         return static_cast<int>(sb.pos);
     }
 
-    if (p7StartsWithCaseInsensitive(s, "INJECT_MOUSE")) {
+    if (btStartsWithCaseInsensitive(s, "INJECT_MOUSE")) {
         const char *arg = s + 12U;
         int32_t btn = 0, dx = 0, dy = 0, wheel = 0, pan = 0;
         if (!parseSignedIntToken(&arg, &btn) || !parseSignedIntToken(&arg, &dx) || !parseSignedIntToken(&arg, &dy)) {
@@ -3418,16 +3418,16 @@ size_t tb376fc_bt_eng_shadow_hci_handle_cmd(
     }
     case kHciOpReadLocalCommands: {
         uint8_t cmds[64];
-        p7Zero(cmds, sizeof(cmds));
+        btZero(cmds, sizeof(cmds));
         for (unsigned i = 0U; i < 42U; ++i) cmds[i] = 0xFFU;
         appendCmdComplete(outH4Evts, outCap, &pos, op, 0x00U, cmds, sizeof(cmds));
         break;
     }
     case kHciOpReadLocalName: {
         uint8_t nameBuf[248];
-        p7Zero(nameBuf, sizeof(nameBuf));
+        btZero(nameBuf, sizeof(nameBuf));
         const char *nm = "iPad (TB376FC Orne)";
-        p7Copy(nameBuf, nm, p7StrLen(nm));
+        btCopy(nameBuf, nm, btStrLen(nm));
         appendCmdComplete(outH4Evts, outCap, &pos, op, 0x00U, nameBuf, sizeof(nameBuf));
         break;
     }
@@ -3466,11 +3466,11 @@ size_t tb376fc_bt_eng_shadow_hci_handle_cmd(
                 if (d.hasHogp1812) {
                     ad[adLen++] = 0x03U; ad[adLen++] = 0x03U; ad[adLen++] = 0x12U; ad[adLen++] = 0x18U;
                 }
-                const size_t nlen = p7StrLen(d.name);
+                const size_t nlen = btStrLen(d.name);
                 if (nlen > 0U && adLen + 2U + nlen <= sizeof(ad)) {
                     ad[adLen++] = static_cast<uint8_t>(1U + nlen);
                     ad[adLen++] = 0x09U;
-                    p7Copy(ad + adLen, d.name, nlen);
+                    btCopy(ad + adLen, d.name, nlen);
                     adLen = static_cast<uint8_t>(adLen + nlen);
                 }
                 uint8_t meta[64];
@@ -3478,9 +3478,9 @@ size_t tb376fc_bt_eng_shadow_hci_handle_cmd(
                 meta[1] = 0x01U; // Num_Reports
                 meta[2] = d.connectable ? 0x00U : 0x03U;
                 meta[3] = static_cast<uint8_t>(d.addrType & 0x01U);
-                p7Copy(meta + 4U, d.bdAddr, 6U);
+                btCopy(meta + 4U, d.bdAddr, 6U);
                 meta[10] = adLen;
-                p7Copy(meta + 11U, ad, adLen);
+                btCopy(meta + 11U, ad, adLen);
                 meta[11U + adLen] = static_cast<uint8_t>(d.rssiDbm);
                 if (!appendH4Evt(outH4Evts, outCap, &pos, kHciEvtLeMeta, meta, static_cast<uint8_t>(12U + adLen))) break;
             }
@@ -3495,7 +3495,7 @@ size_t tb376fc_bt_eng_shadow_hci_handle_cmd(
             if (!d.valid || (d.transportMask & TB376FC_BT_ENG_DEV_TYPE_CLASSIC) == 0U) continue;
             uint8_t rssiRec[15];
             rssiRec[0] = 0x01U;
-            p7Copy(rssiRec + 1U, d.bdAddr, 6U);
+            btCopy(rssiRec + 1U, d.bdAddr, 6U);
             rssiRec[7] = 0x01U;
             rssiRec[8] = 0x00U;
             rssiRec[9]  = static_cast<uint8_t>(d.classOfDevice & 0xFFU);

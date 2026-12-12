@@ -732,7 +732,7 @@ static void sleepMicIdleMs(uint32_t sleepMs, bool parkIndefinite) {
 }
 
 static void micWorkerThread(void *, wait_result_t) {
-    /* Stagger behind speaker Audio Stage A1/A2 ADSP boot (interruptible on stopRequested) */
+    /* Stagger behind speaker ADSP PAS/AudioReach boot (interruptible on stopRequested) */
     for (uint32_t s = 0u; s < 70u && !__atomic_load_n(&gMicRt.stopRequested, __ATOMIC_ACQUIRE); ++s) {
         IOSleep(50u);
     }

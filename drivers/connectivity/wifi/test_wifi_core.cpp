@@ -110,7 +110,7 @@ static void testStageW1QmiAndLiveFw() {
               qv1, qv1Len, &uver, &utype, &unode, &uport, &udNode, &udPort, &uConfirm, &upay, &upayLen) == TB376FC_WIFI_OK);
     T_REQ(uver == 1u && unode == 13u && uport == 8u && udNode == 1u && udPort == 0x4001u && uConfirm);
 
-    /* Complete Stage W1 WLFW handshake */
+    /* Complete WLFW handshake */
     Tb376fcWifiWlfwSession s;
     tb376fc_wifi_wlfw_init(&s);
     uint8_t buf[4096];
@@ -617,7 +617,7 @@ static void testStageW3CryptoAndAssoc() {
     T_REQ(tb376fc_wifi_sae_p256_process_peer_commit(
               staPriv, staScalar, staElem, staPwe, staScalar, staElem, staKck, staPmk, staConf) == TB376FC_WIFI_ERR_AUTH);
 
-    /* 5. Stage W3 WMI builders */
+    /* 5. Association WMI builders */
     uint8_t wbuf[256] = {};
     T_REQ(tb376fc_wifi_wmi_build_vdev_start_cmd(
               2u, 0u, 5745u, reinterpret_cast<const uint8_t *>("Test5G"), 6u, wbuf, sizeof(wbuf)) > 64u);
@@ -751,6 +751,6 @@ int main() {
     testStageW3CryptoAndAssoc();
     testWpssSparseHoleExclusion();
     testWmiTlvWrapBounds();
-    std::printf("PASS [test_wifi_core]: Stage W1 QMI/PAS + Stage W2 CE/HTC/WMI/802.11 Scan + Stage W3 WPA2/WPA3-SAE + PAS hole exclusion + WMI TLV wrap bounds verified\n");
+    std::printf("PASS [test_wifi_core]: QMI/PAS + CE/HTC/WMI/802.11 Scan + WPA2/WPA3-SAE + PAS hole exclusion + WMI TLV wrap bounds verified\n");
     return 0;
 }

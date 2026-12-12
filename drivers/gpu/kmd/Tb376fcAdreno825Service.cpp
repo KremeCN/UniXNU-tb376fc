@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Track 1 (v8): AGXAccelerator (: IOAcceleratorES) + AGXDeviceUserClient (: IOUserClient)
+// AGXAccelerator (: IOAcceleratorES) + AGXDeviceUserClient (: IOUserClient)
 // Silicon-verified IOAcceleratorES service + GpuScanoutClient direct-scanout bridge
 // (openType 0x4148, NTNL 0x7000..0x7003, clientMemoryForType 0x5343) + 16-slot multi-client VA windows.
 #include "Tb376fcAdreno825Internal.h"
@@ -217,7 +217,7 @@ static uint64_t gAgxPublishNs = 0ull;
 static bool gClientSlots[kV8MaxClients] = {};
 static uint32_t gClientSlotCursor = 0u;
 
-// P3 Stage 3c (Boot 71): Gen8.6.0 hardware perf counters (exact msm_kgsl.ko gen8_counter_read/gbif)
+// Gen8.6.0 hardware perf counters (exact msm_kgsl.ko gen8_counter_read/gbif)
 static bool a825FlushHostPerfCounters(uintptr_t g) {
     a825GpuWr(g, 0x0044cu, 1u);  // RBBM_PERFCTR_FLUSH_HOST_CMD
     a825GpuWr(g, 0x005ebu, 1u);  // RBBM_SLICE_PERFCTR_FLUSH_HOST_CMD
@@ -382,7 +382,7 @@ static void a825ProbeLlccCoherence(void) {
     gA825.mairLlccPool = (wantLlccMair != 0u && coh);
     uint32_t wantLlccImp = 0u;
     (void)PE_parse_boot_argn("tb376fc-llcc-imports", &wantLlccImp, sizeof(wantLlccImp));
-    // P9: LLCC SCID=9 Outer-WBWA (MAIR 0xF4, attrIdx=2) for non-scanout imports depends ONLY
+    // LLCC SCID=9 Outer-WBWA (MAIR 0xF4, attrIdx=2) for non-scanout imports depends ONLY
     // on LLCC coherence (`coh`), NOT on CPU-DSU `ioCoherent`!
     gA825.llccImports = (wantLlccImp != 0u && coh);
     uint32_t wantAsyncFree = 0u;
@@ -807,7 +807,7 @@ static const OSMetaClass *findMeta(const char *name) {
 }  // namespace
 
 // ============================================================================
-// P2 Stage 1 (Boot 62): Tb376fcPoolView (IOGeneralMemoryDescriptor owning a
+// NativeAdrenoPool view: Tb376fcPoolView (IOGeneralMemoryDescriptor owning a
 // NativeAdrenoPoolGrant so pages return only after BoFree + every IOMemoryMap).
 // ============================================================================
 class Tb376fcPoolView : public IOGeneralMemoryDescriptor {
@@ -1593,7 +1593,7 @@ IOReturn AGXAccelerator::newUserClient(task_t t, void *sec, UInt32 type, OSDicti
 
 
 // ============================================================================
-// P2 Stage 1 (Boot 62):
+// NativeAdrenoPool & HW IO coherence probes:
 //   1. High-DRAM GPU BO Pool registration with per-range 1-page GPU+CPU verify
 //   2. Zero-hang bidirectional Hardware IO Coherence silicon self-test
 //   3. Strictly Read-Only DSI0/1 + INTF1/2 + CTL0 + Gen8 RBBM/GMU IRQ dump
@@ -1873,7 +1873,7 @@ static void a825ProbeIoCoherence(void) {
     }
     if (hIb) (void)tb376fc_a825_bo_free(hIb);
     if (hDst) (void)tb376fc_a825_bo_free(hDst);
-    // P9: FBCAP001 lossless PNG capture proved SM8735P Adreno 825 TPL1/UCHE only snoops LLCC (SCID=9),
+    // FBCAP001 lossless PNG capture proved SM8735P Adreno 825 TPL1/UCHE only snoops LLCC (SCID=9),
     // NOT Cortex-X4/A720 CPU DSU L1/L2/L3 caches (16B CP probe is insufficient for TPL1 texture coherence).
     const bool cpSnoop = (g2cRaw == UINT32_C(0x5a5a8251) && c2gVal == UINT32_C(0x5a5a8252));
     gA825.ioCoherent = false;
@@ -1954,7 +1954,7 @@ static void a825ProbeDfpsAndIrqRo(void) {
 
 
 // ============================================================================
-// P2 Stage 2 (Boot 64):
+// Hardware GPU IRQ Fence Wake & Dynamic GMU DCVS Governor:
 //   1. Hardware GPU IRQ Fence Wake (GICv3 SPI 300 / INTID 332, Gen8 RBBM_INT_0)
 //   2. Dynamic GMU DCVS Governor (OPP 3..11 = 510..1150 MHz, BW 6..11 = 8.2..18.6 GB/s)
 // ============================================================================
@@ -1977,7 +1977,7 @@ static void a825FenceWakeCall(thread_call_param_t, thread_call_param_t) {
     __atomic_fetch_add(&gA825.perfIrqWakes, 1u, __ATOMIC_RELAXED);
     IOLockWakeup(gA825.waitLock, &gA825.waitLock, false);
     IOLockUnlock(gA825.waitLock);
-    // Track C + Track A direct <10us GPU->DPU fence completion wake (thread_call context, lock-free!)
+    // Direct <10us GPU->DPU fence completion wake (thread_call context, lock-free!)
     __atomic_fetch_add(&gA825.perfDispKicks, 1u, __ATOMIC_RELAXED);
     tb376fc_display_gpu_fence_signal(obs);
     // Lock-free once-per-fence compositor HW GPU-time sample so DCVS sees slow frames in <20us
@@ -2298,7 +2298,7 @@ static void a825DcvsEntry(void *, wait_result_t) {
         const uint32_t effGpuUs = (inFlightUs > recentUs) ? inFlightUs : recentUs;
         wasActive = touchActive || gpuBusy || (effGpuUs > 0u) || heavyCompHint;
 
-        // Track A1 Tier-2C + GMU GX IFPC OOB_GPU, Mode 2A BW=0, Mode 2B CX Slumber
+        // Standby Tier-2C + GMU GX IFPC OOB_GPU, Mode 2A BW=0, Mode 2B CX Slumber
         const bool wakingFromSleep = (!isAsleep && prevAsleep);
         const bool enteringSleep = (isAsleep && !prevAsleep);
         if (gA825.ifpc.mode >= kA825IfpcModeGxOob && gA825.lock) {
@@ -2349,7 +2349,7 @@ static void a825DcvsEntry(void *, wait_result_t) {
         if (gpuThmHi != 0u) {
             // DISP-PACING-01 / keep standby Stage 2B S2Idle EPSS row0 sync & real peak telemetry active
             // via tb376fc_epss_eval_governor_v2(), then apply decoupled cpuSevere/gpuSevere thermal ladder (<85C safety!).
-            // When tb376fc-smooth=0, tb376fc_epss_eval_governor_v2 returns 0 -> P8/fallback intact.
+            // When tb376fc-smooth=0, tb376fc_epss_eval_governor_v2 returns 0 -> baseline fallback intact.
             A825GovOutput epssShadowOut;
             tb376fcA825ZeroBytes(&epssShadowOut, sizeof(epssShadowOut));
             if (tb376fc_epss_eval_governor_v2(&epssShadowSt, &govIn, &epssShadowOut) != 0) {
@@ -2495,7 +2495,7 @@ static void a825InitGpuDcvs(void) {
 
 
 // ============================================================================
-// P3 Stage 1 (Boot 65):
+// Boot-time GPU MHz calibration & preemption register probe:
 //   1. Boot-time true hardware GPU MHz calibration via CP_REG_TO_MEM on
 //      A8XX RBBM_PERFCTR_CP[0] (0x01b0, PERF_CP_ALWAYS_COUNT) &
 //      A8XX CP_ALWAYS_ON_COUNTER (0x08e7, 19.2 MHz) inside a busy IB1!
@@ -2626,7 +2626,7 @@ extern "C" int tb376fc_a825_publish_service_and_selftest(void) {
     }
     if (hIb) (void)tb376fc_a825_bo_free(hIb);
     if (hDst) (void)tb376fc_a825_bo_free(hDst);
-    IOLog("[tb376fc-gpu] Stage2 FramedBR+BV Sanity rc=%d fence=%u val=0x%08x(exp=0x70248250)\n", sRc, fId, gotVal);
+    IOLog("[tb376fc-gpu] FramedBR+BV Sanity rc=%d fence=%u val=0x%08x(exp=0x70248250)\n", sRc, fId, gotVal);
     a825InitGpuPool();
     a825ProbeIoCoherence();
     a825ProbeLlccCoherence();
@@ -2676,7 +2676,7 @@ extern "C" int tb376fc_a825_publish_service_and_selftest(void) {
     if (kernel_thread_start(autoloopControlEntry, nullptr, &loopThr) == KERN_SUCCESS && loopThr) {
         thread_deallocate(loopThr);
     }
-    IOLog("[tb376fc-gpu] Stage3 PUBLISHED AGXAccelerator(:IOAcceleratorES)=%u (v8 zap+scanout ready for Turnip A825!)\n", pubOk ? 1u : 0u);
+    IOLog("[tb376fc-gpu] PUBLISHED AGXAccelerator(:IOAcceleratorES)=%u (v8 zap+scanout ready for Turnip A825!)\n", pubOk ? 1u : 0u);
     return (sRc == 0 && gotVal == UINT32_C(0x70248250) && pubOk) ? 0 : -4;
 }
 

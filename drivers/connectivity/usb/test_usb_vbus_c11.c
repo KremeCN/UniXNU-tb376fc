@@ -112,7 +112,7 @@ int main(void) {
     quiet_ms = 50U;
     CHECK_C11(tb376fc_usb_vbus_compute_poll_sleep_ms_s2idle(
                   0U, 0U, 1U, 1U, TB376FC_USB_S2IDLE_STATE_QUIESCED, 0U, 0U, &quiet_ms, 5U) == 5U,
-              "vbus_track=0 rollback keeps exact P6D 5 ms during S2Idle");
+              "vbus_track=0 rollback keeps exact legacy 5 ms during S2Idle");
     quiet_ms = 50U;
     CHECK_C11(tb376fc_usb_vbus_compute_poll_sleep_ms_s2idle(
                   1U, 0U, 1U, 1U, TB376FC_USB_S2IDLE_STATE_QUIESCED, 1U, 0U, &quiet_ms, 5U) == 200U,

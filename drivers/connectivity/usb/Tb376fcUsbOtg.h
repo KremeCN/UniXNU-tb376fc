@@ -6,7 +6,7 @@
 //       * Sends ALTMODE_PAN_EN (0x10) once upon GLINK mux link-up
 //       * Decodes 32-byte USBC_NOTIFY_IND (0xFF010016) with Pin F multi-func fix
 //       * Immediately sends ALTMODE_PAN_ACK (0x11) after every 0xFF010016 indication
-//       * Dispatches decoded DP Alt-Mode events to registered Track A5 DP callback
+//       * Dispatches decoded DP Alt-Mode events to registered DP Alt-Mode callback
 //   - Hardened USB-C OTG Host role switching strictly gated behind tb376fc-usb-otg-host=1
 //     (default 0 = passive Device-safe, 100% preserving PC USB 2.0 debug/NCM mode!)
 //   - Exports tb376fc_usbc_vbus_online + CC role/polarity/host telemetry globals
@@ -516,7 +516,7 @@ typedef struct {
     uint8_t eusb2PerphSubtype;
 } Tb376fcOtgSpmiSnapshot;
 
-// Decoded DP Alt-Mode event dispatched by sole 0x800c owner -> Track A5 DP driver
+// Decoded DP Alt-Mode event dispatched by sole 0x800c owner -> DP Alt-Mode driver
 typedef struct {
     uint8_t portIndex;
     Tb376fcOtgCcPolarity polarity;
@@ -729,7 +729,7 @@ typedef struct {
     bool hid2Offline;
     bool hid2LastRawValid;
     uint8_t hid2LastRaw[8];
-    // P1-3: HID Protocol status, Non-Boot/Gaming Mouse descriptor layout & 4-TRB burst FIFO (appended)
+    // HID Protocol status, Non-Boot/Gaming Mouse descriptor layout & 4-TRB burst FIFO (appended)
     bool hidBootProtoOk;
     bool hid2BootProtoOk;
     uint16_t hid2ReportDescLen;
@@ -814,7 +814,7 @@ typedef struct {
     uint32_t savedSsPhyCtrl;
     uint32_t mscCbwTag;
     uint32_t hubEnumCount;
-    // OTG-P1-3: consecutive UCSI conn=0 poll streak while DWC3 Device controller is still running
+    // Consecutive UCSI conn=0 poll streak while DWC3 Device controller is still running
     uint32_t ucsiDetachStreak;
     // Dynamic Root/Hub Hot-Plug + Recovery telemetry (appended)
     bool rootPortChangePending;
@@ -976,7 +976,7 @@ bool tb376fc_usb_otg_resolve_allow_swap(
     uint32_t allowSwapVal,
     bool hasOtgHostArg,
     uint32_t otgHostVal);
-// SLEEP-01 / / P1-3: Adaptive OTG poll interval
+// Adaptive OTG poll interval (S2Idle backoff & HID polling cadence)
 //   Awake HID active: 4 ms (250 Hz dedicated otgHidPollThread); S2Idle HID active: 100 ms (10 Hz);
 //   S2Idle Host active without HID: 2000 ms (0.5 Hz); S2Idle unattached/Device: 10000 ms.
 #define TB376FC_OTG_SLEEP_BACKOFF_MS       UINT32_C(10000)
@@ -1220,7 +1220,7 @@ extern volatile uint32_t tb376fc_usb_otg_host_active;
 extern volatile uint32_t tb376fc_usb_otg_blocked_host_swaps;
 extern volatile uint32_t tb376fc_usb_otg_enum_devices;
 
-// / Cross-Track USB-C Telemetry Globals
+// Cross-Subsystem USB-C Telemetry Globals
 extern volatile uint32_t tb376fc_usbc_vbus_online;
 extern volatile uint32_t tb376fc_usb_otg_altmode_pan_en_sent;
 extern volatile uint32_t tb376fc_usb_otg_altmode_pan_acks;

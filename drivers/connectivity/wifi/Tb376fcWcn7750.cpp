@@ -1,13 +1,13 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /*
  * Lenovo Xiaoxin Pad Pro 13 (Lenovo TB376FC, Qualcomm SM8735P / TUNAP)
- * Track P1-WiFi — Live Hardware XNU 24A446 Runtime:
+ * WCN7750 Wi-Fi — Live Hardware XNU 24A446 Runtime:
  *   - Fail-closed boot-arg gated tb376fc_wifi_probe() & tb376fc_wifi_start()
- *   - Stage W1: UFS SHNGFW01 firmware load + CB10 SMMU + RPMh/QMP + WPSS PAS (pas_id=6)
+ *   - WLFW/PAS Bringup: UFS SHNGFW01 firmware load + CB10 SMMU + RPMh/QMP + WPSS PAS (pas_id=6)
  *               + SMP2P (in=617,out=616) + GLINK "IPCRTR" + QMI WLFW (0x45) -> MISSION_MODE
- *   - Stage W2: SMP2P wlan_soc_wake + 0x41e00000 CE0..CE7 SRNG + HTC + WMI 2.4G/5G AP Scan
+ *   - CE/HTC/WMI Datapath: SMP2P wlan_soc_wake + 0x41e00000 CE0..CE7 SRNG + HTC + WMI 2.4G/5G AP Scan
  *               -> deduplicated RSSI-sorted [tb376fc-wifi-scan] table in boot.log + kern.ctl
- *   - Stage W3: IOService("wlan") + BSD en1 + WPA2-PSK/WPA3-SAE association readiness
+ *   - Association & Interface: IOService("wlan") + BSD en1 + WPA2-PSK/WPA3-SAE association readiness
  *
  * Strictly general-regs-only: 0 FP/SIMD, 0 __mod_init_func, 0 ';' in inline asm.
  */
@@ -84,7 +84,7 @@ extern int dlil_post_msg(
     u_int32_t event_datalen,
     boolean_t raw);
 
-/* Weak fallbacks so --with-p1-wifi links cleanly even if --with-p0-ufs-data is omitted */
+/* Weak fallbacks so Wi-Fi links cleanly even if the UFS data driver is omitted */
 __attribute__((weak)) int tb376fc_ufs_fw_ready(void) {
     return 0;
 }
@@ -179,7 +179,7 @@ static bool smp2pWriteOrAllocEntry(
     volatile uint8_t *p = static_cast<volatile uint8_t *>(smem_item);
     if (rdLe32(p + 0u) != 0x504d5324u) {
         /* Initialize outbound APPS->WPSS "$SMP" v1 header (20B) via volatile stores (0 _bzero / 0 dc zva!) */
-        p7Zero(p, bytes);
+        wcnZero(p, bytes);
         wrLe32(p + 0u, 0x504d5324u);
         p[4] = 1u;
         p[5] = 1u; /* SMP2P_FEATURE_SSR_ACK */
@@ -205,9 +205,9 @@ static bool smp2pWriteOrAllocEntry(
     }
     if (cnt < 16u && kSmp2pHdrBytes + static_cast<size_t>(cnt + 1u) * 20u <= bytes) {
         volatile uint8_t *ent = p + kSmp2pHdrBytes + static_cast<size_t>(cnt) * 20u;
-        p7Zero(ent, 20u);
-        const size_t nlen = p7StrLen(name);
-        p7Copy(ent, name, (nlen < 15u) ? nlen : 15u);
+        wcnZero(ent, 20u);
+        const size_t nlen = wcnStrLen(name);
+        wcnCopy(ent, name, (nlen < 15u) ? nlen : 15u);
         wrLe32(ent + 16u, val);
         __atomic_thread_fence(__ATOMIC_RELEASE);
         wrLe16(p + 14u, static_cast<uint16_t>(cnt + 1u));
@@ -237,7 +237,7 @@ extern "C" int tb376fc_wifi_get_status(Tb376fcWifiStatusSnapshot *out_status) {
         return TB376FC_WIFI_ERR_ARG;
     }
     lockStateSpin();
-    p7Zero(out_status, sizeof(*out_status));
+    wcnZero(out_status, sizeof(*out_status));
     out_status->magic = 0x57373735u; /* 'W775' */
     out_status->boot_mode = tb376fc_wifi_boot_mode;
     out_status->last_rc = tb376fc_wifi_last_rc;
@@ -247,14 +247,14 @@ extern "C" int tb376fc_wifi_get_status(Tb376fcWifiStatusSnapshot *out_status) {
     out_status->mgmt_rx_frames = gScanTbl.mgmt_rx_frames;
     out_status->smmu_cb10_fsr = tb376fc_wifi_smmu_cb10_fsr;
     out_status->smmu_sgfsr = tb376fc_wifi_smmu_sgfsr;
-    p7Copy(out_status->sta_mac, gWmi.sta_mac, 6u);
-    p7Copy(out_status->assoc_bssid, gAssoc.bssid, 6u);
-    const size_t bidLen = p7StrLen(gWlfw.dev_info.fw_build_id);
+    wcnCopy(out_status->sta_mac, gWmi.sta_mac, 6u);
+    wcnCopy(out_status->assoc_bssid, gAssoc.bssid, 6u);
+    const size_t bidLen = wcnStrLen(gWlfw.dev_info.fw_build_id);
     const size_t copyN = (bidLen < sizeof(out_status->fw_build_id) - 1u)
                              ? bidLen
                              : (sizeof(out_status->fw_build_id) - 1u);
     if (copyN > 0u) {
-        p7Copy(out_status->fw_build_id, gWlfw.dev_info.fw_build_id, copyN);
+        wcnCopy(out_status->fw_build_id, gWlfw.dev_info.fw_build_id, copyN);
     }
     unlockStateSpin();
     return TB376FC_WIFI_OK;
@@ -271,7 +271,7 @@ extern "C" size_t tb376fc_wifi_copy_scan_text(char *dst, size_t dst_cap) {
     }
     const size_t copyN = (gFormattedScanLen < dst_cap - 1u) ? gFormattedScanLen : (dst_cap - 1u);
     if (copyN > 0u) {
-        p7Copy(dst, gFormattedScanBuf, copyN);
+        wcnCopy(dst, gFormattedScanBuf, copyN);
     }
     dst[copyN] = '\0';
     unlockStateSpin();
@@ -296,7 +296,7 @@ extern "C" int tb376fc_wifi_start(void) {
 
 namespace {
 
-struct P7MmioWin {
+struct WcnMmioWin {
     IODeviceMemory *mem;
     IOMemoryMap *map;
     uintptr_t va;
@@ -304,7 +304,7 @@ struct P7MmioWin {
     uint64_t bytes;
 };
 
-struct P7DmaBuf {
+struct WcnDmaBuf {
     IOBufferMemoryDescriptor *desc;
     uint8_t *va;
     uint64_t pa;
@@ -312,13 +312,13 @@ struct P7DmaBuf {
     size_t bytes;
 };
 
-static inline void p7DsbSy(void) {
+static inline void wcnDsbSy(void) {
 #if defined(__arm64__) || defined(__aarch64__)
     __asm__ volatile("dsb sy\n\tisb" ::: "memory");
 #endif
 }
 
-static void p7CacheCleanInv(const void *va, size_t bytes) {
+static void wcnCacheCleanInv(const void *va, size_t bytes) {
     if (!va || bytes == 0u) return;
 #if defined(__arm64__) || defined(__aarch64__)
     const uintptr_t start = reinterpret_cast<uintptr_t>(va) & ~static_cast<uintptr_t>(63u);
@@ -330,8 +330,8 @@ static void p7CacheCleanInv(const void *va, size_t bytes) {
 #endif
 }
 
-static bool mapMmio(uint64_t pa, uint64_t bytes, IOOptionBits cache_mode, P7MmioWin *out) {
-    p7Zero(out, sizeof(*out));
+static bool mapMmio(uint64_t pa, uint64_t bytes, IOOptionBits cache_mode, WcnMmioWin *out) {
+    wcnZero(out, sizeof(*out));
     if (bytes == 0ull || tb376fc_wifi_is_forbidden_pa(pa, bytes)) {
         return false;
     }
@@ -355,15 +355,15 @@ static bool mapMmio(uint64_t pa, uint64_t bytes, IOOptionBits cache_mode, P7Mmio
     return true;
 }
 
-static void unmapMmio(P7MmioWin *w) {
+static void unmapMmio(WcnMmioWin *w) {
     if (!w) return;
     w->va = 0u;
     OSSafeReleaseNULL(w->map);
     OSSafeReleaseNULL(w->mem);
 }
 
-static bool allocDma36(size_t bytes, P7DmaBuf *out) {
-    p7Zero(out, sizeof(*out));
+static bool allocDma36(size_t bytes, WcnDmaBuf *out) {
+    wcnZero(out, sizeof(*out));
     const size_t aligned = (bytes + 0xfffu) & ~static_cast<size_t>(0xfffu);
     const mach_vm_address_t mask36 = (UINT64_C(1) << 36) - UINT64_C(0x1000);
     const IOOptionBits opts = static_cast<IOOptionBits>(kIODirectionInOut) |
@@ -385,8 +385,8 @@ static bool allocDma36(size_t bytes, P7DmaBuf *out) {
         d->release();
         return false;
     }
-    p7Zero(va, aligned);
-    p7CacheCleanInv(va, aligned);
+    wcnZero(va, aligned);
+    wcnCacheCleanInv(va, aligned);
     out->desc = d;
     out->va = va;
     out->pa = static_cast<uint64_t>(pa);
@@ -394,16 +394,16 @@ static bool allocDma36(size_t bytes, P7DmaBuf *out) {
     return true;
 }
 
-static void freeDma36(P7DmaBuf *b) {
+static void freeDma36(WcnDmaBuf *b) {
     if (b && b->desc) {
         (void)b->desc->complete();
         b->desc->release();
-        p7Zero(b, sizeof(*b));
+        wcnZero(b, sizeof(*b));
     }
 }
 
 /* Apps RSC v3.0 / v2.7 Active TCS helper (@ 0x17a20000) */
-struct P7RscCmd {
+struct WcnRscCmd {
     uint32_t addr;
     uint32_t data;
     bool wait;
@@ -415,14 +415,14 @@ static uint32_t wifiRscRdCb(void *ctx, uint32_t off) {
 
 static void wifiRscWrCb(void *ctx, uint32_t off, uint32_t val) {
     *reinterpret_cast<volatile uint32_t *>(reinterpret_cast<uintptr_t>(ctx) + off) = val;
-    p7DsbSy();
+    wcnDsbSy();
 }
 
 static void wifiRscDelayCb(void *, uint32_t us) {
     IODelay(us);
 }
 
-static bool rscSendActive(uintptr_t rsc_va, const P7RscCmd *cmds, uint32_t count) {
+static bool rscSendActive(uintptr_t rsc_va, const WcnRscCmd *cmds, uint32_t count) {
     if (!rsc_va || !cmds || count == 0u || count > 6u) return false;
     Tb376fcIpc2RpmhIoOps io{};
     io.ctx = reinterpret_cast<void *>(rsc_va);
@@ -447,7 +447,7 @@ static uint32_t queryMaxStepGate(void) {
     return 0u;
 }
 
-static bool p7StepGateAndFlush(uint32_t step, uint32_t max_step, const char *desc) {
+static bool wcnStepGateAndFlush(uint32_t step, uint32_t max_step, const char *desc) {
     if (max_step != 0u && step > max_step) {
         IOLog("[tb376fc-wifi] max-step=%u reached before step=%u (%s) — clean stop\n",
               max_step, step, desc ? desc : "");
@@ -462,7 +462,7 @@ static bool p7StepGateAndFlush(uint32_t step, uint32_t max_step, const char *des
 /* Exact qcom_aoss.ko qmp_probe/qmp_send over MSGRAM 0x0c300000 (size=0x400, IPCC AOP=0 sig=0 MBOX) */
 static bool aossQmpSend(uintptr_t qmp_va, const Tb376fcIpc2MmioOps *ipcc_ops, const char *json_msg) {
     if (!qmp_va || !ipcc_ops || !json_msg) return false;
-    const size_t jlen = p7StrLen(json_msg);
+    const size_t jlen = wcnStrLen(json_msg);
     if (jlen == 0u || jlen >= 96u) return false;
 
     const uint32_t magic = *reinterpret_cast<volatile uint32_t *>(qmp_va + 0x00u);
@@ -479,7 +479,7 @@ static bool aossQmpSend(uintptr_t qmp_va, const Tb376fcIpc2MmioOps *ipcc_ops, co
         const uint32_t feat = *reinterpret_cast<volatile uint32_t *>(qmp_va + 0x0cu);
         *reinterpret_cast<volatile uint32_t *>(qmp_va + 0x10u) = feat;
         *reinterpret_cast<volatile uint32_t *>(qmp_va + 0x24u) = 0xffffu;
-        p7DsbSy();
+        wcnDsbSy();
         (void)tb376fc_ipc2_ipcc_trigger_tx(ipcc_ops, TB376FC_IPC2_IPCC_CLIENT_AOP, 0u);
         for (uint32_t i = 0u; i < 1000u; ++i) {
             if ((*reinterpret_cast<volatile uint32_t *>(qmp_va + 0x28u) & 0xffffu) == 0xffffu) break;
@@ -488,7 +488,7 @@ static bool aossQmpSend(uintptr_t qmp_va, const Tb376fcIpc2MmioOps *ipcc_ops, co
     }
     if ((*reinterpret_cast<volatile uint32_t *>(qmp_va + 0x30u) & 0xffffu) != 0xffffu) {
         *reinterpret_cast<volatile uint32_t *>(qmp_va + 0x2cu) = 0xffffu;
-        p7DsbSy();
+        wcnDsbSy();
         (void)tb376fc_ipc2_ipcc_trigger_tx(ipcc_ops, TB376FC_IPC2_IPCC_CLIENT_AOP, 0u);
         for (uint32_t i = 0u; i < 1000u; ++i) {
             if ((*reinterpret_cast<volatile uint32_t *>(qmp_va + 0x30u) & 0xffffu) == 0xffffu) break;
@@ -501,14 +501,14 @@ static bool aossQmpSend(uintptr_t qmp_va, const Tb376fcIpc2MmioOps *ipcc_ops, co
     }
 
     uint8_t msgBuf[100];
-    p7Zero(msgBuf, sizeof(msgBuf));
-    p7Copy(msgBuf, json_msg, jlen);
+    wcnZero(msgBuf, sizeof(msgBuf));
+    wcnCopy(msgBuf, json_msg, jlen);
     for (uint32_t off = 0u; off < 100u; off += 4u) {
         *reinterpret_cast<volatile uint32_t *>(qmp_va + mbOff + 4u + off) = rdLe32(msgBuf + off);
     }
-    p7DsbSy();
+    wcnDsbSy();
     *reinterpret_cast<volatile uint32_t *>(qmp_va + mbOff) = 0x64u;
-    p7DsbSy();
+    wcnDsbSy();
     (void)tb376fc_ipc2_ipcc_trigger_tx(ipcc_ops, TB376FC_IPC2_IPCC_CLIENT_AOP, 0u);
 
     for (uint32_t i = 0u; i < 4000u; ++i) {
@@ -518,14 +518,14 @@ static bool aossQmpSend(uintptr_t qmp_va, const Tb376fcIpc2MmioOps *ipcc_ops, co
         IODelay(5u);
     }
     *reinterpret_cast<volatile uint32_t *>(qmp_va + mbOff) = 0u;
-    p7DsbSy();
+    wcnDsbSy();
     return false;
 }
 
 static void voteWcnRpmhPowerAndBus(uintptr_t rsc_va) {
     if (!rsc_va) return;
     /* 1) CX + MX TURBO (hlvl=9) */
-    const P7RscCmd rails[2] = { { 0x00030000u, 9u, true }, { 0x00030010u, 9u, true } };
+    const WcnRscCmd rails[2] = { { 0x00030000u, 9u, true }, { 0x00030010u, 9u, true } };
     (void)rscSendActive(rsc_va, rails, 2u);
 
     /* 2) 5 WCN7750 VRM regulators: smpb3, smpb1, smpb2, ldog3, ldog2 (exact running.dts init values!) */
@@ -537,7 +537,7 @@ static void voteWcnRpmhPowerAndBus(uintptr_t rsc_va) {
         { 0x00041300u, 1200u, 6u }  /* ldog2 vdd-1.2-io (running.dts 1200 mV) */
     };
     for (size_t i = 0u; i < 5u; ++i) {
-        const P7RscCmd vcmds[3] = {
+        const WcnRscCmd vcmds[3] = {
             { kVrm[i].addr + 0x00u, kVrm[i].mv,   false },
             { kVrm[i].addr + 0x08u, kVrm[i].mode, false },
             { kVrm[i].addr + 0x04u, 1u,           true  }
@@ -548,7 +548,7 @@ static void voteWcnRpmhPowerAndBus(uintptr_t rsc_va) {
     /* 3) SNOC/CNOC/MEMNOC/DDR BCM bandwidth vote (level 5: 800 MB/s SNOC, 6.2 GB/s DDR) */
     const uint32_t snBcm = (1u << 30) | (1u << 29) | (20u << 14) | 5u;
     const uint32_t mcBcm = (1u << 30) | (1u << 29) | (156u << 14) | 5u;
-    const P7RscCmd bcmds[4] = {
+    const WcnRscCmd bcmds[4] = {
         { 0x00050010u, snBcm, false }, /* SN0 */
         { 0x00050030u, snBcm, false }, /* CN0 */
         { 0x00050004u, mcBcm, false }, /* SH0 */
@@ -568,7 +568,7 @@ static const char *selectLenovoBdfPath(uintptr_t tlmm_va, uint32_t qmi_board_id,
         static const char kPfx[] = "wcn7750/bdwlan.e";
         const size_t plen = sizeof(kPfx) - 1u;
         if (plen + 3u <= custom_cap) {
-            p7Copy(custom_buf, kPfx, plen);
+            wcnCopy(custom_buf, kPfx, plen);
             custom_buf[plen + 0u] = kHex[(qmi_board_id >> 4) & 0x0fu];
             custom_buf[plen + 1u] = kHex[qmi_board_id & 0x0fu];
             custom_buf[plen + 2u] = '\0';
@@ -623,7 +623,7 @@ static void assertTlmmWlanEn(uintptr_t tlmm_va) {
         touched = true;
     }
     if (touched) {
-        p7DsbSy();
+        wcnDsbSy();
         IOSleep(20);
     }
     IOLog("[tb376fc-wifi] TLMM pre g32=(0x%x,0x%x) g35=(0x%x,0x%x) g80=(0x%x,0x%x->0x%x) g132=(0x%x,0x%x)\n",
@@ -669,8 +669,8 @@ static bool createTzShmBridge(const Tb376fcIpc2SmcOps *smc, uint64_t pa, size_t 
     if (!smc || !smc->call || !out_handle || (pa & 0xfffull) != 0ull || (bytes_4k & 0xfffu) != 0u) return false;
     Tb376fcIpc2SmcReq req;
     Tb376fcIpc2SmcResp resp;
-    p7Zero(&req, sizeof(req));
-    p7Zero(&resp, sizeof(resp));
+    wcnZero(&req, sizeof(req));
+    wcnZero(&resp, sizeof(resp));
     req.fid = 0x42000c1eull; /* QCOM_SCM_SVC_MP(0x0c), SHM_BRIDGE_CREATE(0x1e), SMC64 yielding */
     req.arginfo = 4ull;      /* 4 VAL args: pfn|perm, ipfn|perm, size|(1<<9), vmid=3(HLOS) */
     req.args[0] = pa | 6ull; /* PERM_READ(4) | PERM_WRITE(2) */
@@ -695,8 +695,8 @@ static void deleteTzShmBridge(const Tb376fcIpc2SmcOps *smc, uint64_t handle) {
     if (!smc || !smc->call) return;
     Tb376fcIpc2SmcReq req;
     Tb376fcIpc2SmcResp resp;
-    p7Zero(&req, sizeof(req));
-    p7Zero(&resp, sizeof(resp));
+    wcnZero(&req, sizeof(req));
+    wcnZero(&resp, sizeof(resp));
     req.fid = 0x42000c1dull; /* SHM_BRIDGE_DELETE(0x1d) */
     req.arginfo = 1ull;
     req.args[0] = handle;
@@ -718,7 +718,7 @@ static int readWpssSegFromUfs(
     char path[32];
     static const char kPfx[] = "wcn7750/wpss.b";
     const size_t plen = sizeof(kPfx) - 1u;
-    p7Copy(path, kPfx, plen);
+    wcnCopy(path, kPfx, plen);
     path[plen + 0u] = static_cast<char>('0' + ((seg_index / 10u) % 10u));
     path[plen + 1u] = static_cast<char>('0' + (seg_index % 10u));
     path[plen + 2u] = '\0';
@@ -736,7 +736,7 @@ static int readWpssSegFromUfs(
 /* Gunyah/TZ Stage-2 safe WPSS PAS (pas_id=6) loader: maps ONLY 4K-aligned PT_LOAD windows (0 sparse holes!) */
 static int bootWpssPasPerSegment(
     const Tb376fcIpc2SmcOps *ipcSmc,
-    P7DmaBuf *metaDma,
+    WcnDmaBuf *metaDma,
     size_t mdtSz,
     uint32_t *ioStep,
     uint32_t maxStep,
@@ -768,23 +768,23 @@ static int bootWpssPasPerSegment(
         IOLog("[tb376fc-wifi] wpss.mdt parse/meta failed prc=%d mrc=%d\n", prc, mrc);
         return TB376FC_WIFI_ERR_PAS;
     }
-    p7CacheCleanInv(metaDma->va, metaDma->bytes);
+    wcnCacheCleanInv(metaDma->va, metaDma->bytes);
 
     uint32_t forceReset = 0u;
     if (PE_parse_boot_argn("tb376fc-wifi-pas-reset", &forceReset, sizeof(forceReset)) && forceReset != 0u) {
-        if (!p7StepGateAndFlush(++(*ioStep), maxStep, "SMC pas_shutdown(pas=6) pre-reset")) {
+        if (!wcnStepGateAndFlush(++(*ioStep), maxStep, "SMC pas_shutdown(pas=6) pre-reset")) {
             return TB376FC_WIFI_OK;
         }
         (void)tb376fc_ipc2_pas_shutdown(ipcSmc, TB376FC_WIFI_WPSS_PAS_ID);
         IOSleep(25);
     }
 
-    if (!p7StepGateAndFlush(++(*ioStep), maxStep, "SMC pas_init_image(pas=6)")) {
+    if (!wcnStepGateAndFlush(++(*ioStep), maxStep, "SMC pas_init_image(pas=6)")) {
         return TB376FC_WIFI_OK;
     }
     int irc = tb376fc_ipc2_pas_init_image(ipcSmc, TB376FC_WIFI_WPSS_PAS_ID, metaDma->pa, metaLen);
     if (irc != TB376FC_IPC2_OK && outBridgeActive && outBridgeHandle) {
-        if (!p7StepGateAndFlush(++(*ioStep), maxStep, "SMC create_shm_bridge + retry pas_init_image(pas=6)")) {
+        if (!wcnStepGateAndFlush(++(*ioStep), maxStep, "SMC create_shm_bridge + retry pas_init_image(pas=6)")) {
             return TB376FC_WIFI_OK;
         }
         if (createTzShmBridge(ipcSmc, metaDma->pa, metaDma->bytes, outBridgeHandle)) {
@@ -793,7 +793,7 @@ static int bootWpssPasPerSegment(
         }
     }
     if (irc != TB376FC_IPC2_OK) {
-        if (!p7StepGateAndFlush(++(*ioStep), maxStep, "SMC pas_shutdown(pas=6) warm-retry + pas_init_image")) {
+        if (!wcnStepGateAndFlush(++(*ioStep), maxStep, "SMC pas_shutdown(pas=6) warm-retry + pas_init_image")) {
             return TB376FC_WIFI_OK;
         }
         (void)tb376fc_ipc2_pas_shutdown(ipcSmc, TB376FC_WIFI_WPSS_PAS_ID);
@@ -805,7 +805,7 @@ static int bootWpssPasPerSegment(
         return TB376FC_WIFI_ERR_PAS;
     }
 
-    if (!p7StepGateAndFlush(++(*ioStep), maxStep, "SMC pas_mem_setup(pas=6, pa=0x97000000)")) {
+    if (!wcnStepGateAndFlush(++(*ioStep), maxStep, "SMC pas_mem_setup(pas=6, pa=0x97000000)")) {
         return TB376FC_WIFI_OK;
     }
     const uint64_t setupSz = (img.mem_span_aligned > 0ull && img.mem_span_aligned <= TB376FC_WIFI_WPSS_CARVEOUT_SIZE)
@@ -821,7 +821,7 @@ static int bootWpssPasPerSegment(
         return TB376FC_WIFI_ERR_PAS;
     }
 
-    if (!p7StepGateAndFlush(++(*ioStep), maxStep, "WPSS per-segment PT_LOAD WC load (0 sparse holes, 0 dc cvac)")) {
+    if (!wcnStepGateAndFlush(++(*ioStep), maxStep, "WPSS per-segment PT_LOAD WC load (0 sparse holes, 0 dc cvac)")) {
         return TB376FC_WIFI_OK;
     }
     uint64_t maxFileSz = 4096ull;
@@ -865,7 +865,7 @@ static int bootWpssPasPerSegment(
         const uint64_t winPa = segPa & ~0xfffull;
         const uint64_t winEnd = (segPa + seg.p_memsz + 0xfffull) & ~0xfffull;
         const size_t segOff = static_cast<size_t>(segPa - winPa);
-        P7MmioWin segWin;
+        WcnMmioWin segWin;
         if (!mapMmio(winPa, winEnd - winPa, kIOMapWriteCombineCache, &segWin)) {
             bounceDesc->complete(kIODirectionInOut);
             bounceDesc->release();
@@ -878,14 +878,14 @@ static int bootWpssPasPerSegment(
             volatileZeroWc(segWin.va + segOff + static_cast<size_t>(seg.p_filesz),
                            static_cast<size_t>(seg.p_memsz - seg.p_filesz));
         }
-        p7DsbSy();
+        wcnDsbSy();
         unmapMmio(&segWin);
         ++loadedSegs;
     }
     bounceDesc->complete(kIODirectionInOut);
     bounceDesc->release();
 
-    if (!p7StepGateAndFlush(++(*ioStep), maxStep, "SMC pas_auth_and_reset(pas=6)")) {
+    if (!wcnStepGateAndFlush(++(*ioStep), maxStep, "SMC pas_auth_and_reset(pas=6)")) {
         return TB376FC_WIFI_OK;
     }
     const int arc = tb376fc_ipc2_pas_auth_and_reset(ipcSmc, TB376FC_WIFI_WPSS_PAS_ID);
@@ -898,10 +898,10 @@ static int bootWpssPasPerSegment(
 }
 
 /* ========================================================================== */
-/* 2. Stage W1: GLINK "IPCRTR" + QRTR + QMI WLFW (0x45) Synchronous Engine    */
+/* 2. WLFW Control: GLINK "IPCRTR" + QRTR + QMI WLFW (0x45) Synchronous Engine */
 /* ========================================================================== */
 
-struct P7GlinkQrtrCtx {
+struct WcnGlinkQrtrCtx {
     Tb376fcIpc2GlinkTransport xprt;
     uint16_t ipcrtr_lcid;
     uint16_t ipcrtr_rcid;
@@ -918,13 +918,13 @@ struct P7GlinkQrtrCtx {
 };
 
 /* Bind WPSS GLINK RX FIFO (item 480) STRICTLY from APPS<->WPSS private $PRT (never HOST_GLOBAL <512!) */
-static bool bindPrivateWpssRxFifo(P7GlinkQrtrCtx *gq) {
+static bool bindPrivateWpssRxFifo(WcnGlinkQrtrCtx *gq) {
     Tb376fcIpc2GlinkTransport *xprt = &gq->xprt;
     if (xprt->rx_fifo.buf != nullptr) return true;
     if (!xprt->smem_virt || !xprt->smem_desc) return false;
 
     Tb376fcIpc2SmemSlice rxSlice;
-    p7Zero(&rxSlice, sizeof(rxSlice));
+    wcnZero(&rxSlice, sizeof(rxSlice));
     bool ok = (tb376fc_ipc2_smem_get_item(
                    xprt->smem_virt, xprt->smem_bytes, TB376FC_IPC2_SMEM_HOST_WPSS,
                    TB376FC_IPC2_SMEM_ITEM_GLINK_FIFO_1, &rxSlice) == TB376FC_IPC2_OK &&
@@ -933,7 +933,7 @@ static bool bindPrivateWpssRxFifo(P7GlinkQrtrCtx *gq) {
     /* Fallback cached walk using Linux smem.c phdr_to_next_cached_entry (subtracts padding_hdr too) */
     if (!ok) {
         Tb376fcIpc2SmemPart wp;
-        p7Zero(&wp, sizeof(wp));
+        wcnZero(&wp, sizeof(wp));
         if (tb376fc_ipc2_smem_find_partition(
                 xprt->smem_virt, xprt->smem_bytes,
                 TB376FC_IPC2_SMEM_HOST_APPS, TB376FC_IPC2_SMEM_HOST_WPSS, &wp) == TB376FC_IPC2_OK &&
@@ -985,9 +985,9 @@ static bool bindPrivateWpssRxFifo(P7GlinkQrtrCtx *gq) {
     return true;
 }
 
-static void sendQrtrHello(P7GlinkQrtrCtx *gq, Tb376fcWifiWlfwSession *sess) {
+static void sendQrtrHello(WcnGlinkQrtrCtx *gq, Tb376fcWifiWlfwSession *sess) {
     uint8_t ctrl[20];
-    p7Zero(ctrl, sizeof(ctrl));
+    wcnZero(ctrl, sizeof(ctrl));
     wrLe32(ctrl + 0u, TB376FC_WIFI_QRTR_CMD_HELLO);
     const size_t flen = tb376fc_wifi_qrtr_pack_dual(
         sess->qrtr_hdr_ver,
@@ -1012,7 +1012,7 @@ static void sendQrtrHello(P7GlinkQrtrCtx *gq, Tb376fcWifiWlfwSession *sess) {
 
 /* Exact Linux net/qrtr/af_qrtr.c:qrtr_resume_tx() — unblock peer TX flow control after confirm_rx=1 */
 static void sendQrtrResumeTx(
-    P7GlinkQrtrCtx *gq,
+    WcnGlinkQrtrCtx *gq,
     uint8_t ver,
     uint32_t remote_node,
     uint32_t remote_port,
@@ -1020,7 +1020,7 @@ static void sendQrtrResumeTx(
     uint32_t local_port) {
     uint8_t ctrl[20];
     uint8_t frame[64];
-    p7Zero(ctrl, sizeof(ctrl));
+    wcnZero(ctrl, sizeof(ctrl));
     wrLe32(ctrl + 0u, TB376FC_WIFI_QRTR_CMD_RESUME_TX);
     wrLe32(ctrl + 4u, local_node);
     wrLe32(ctrl + 8u, local_port);
@@ -1049,7 +1049,7 @@ static void sendQrtrResumeTx(
 
 /* Poll GLINK RX FIFO once, handling VERSION, OPEN, RX_INTENT_REQ, QRTR HELLO/NEW_SERVER/RESUME_TX, and QMI WLFW */
 static int pumpGlinkQrtrOnce(
-    P7GlinkQrtrCtx *gq,
+    WcnGlinkQrtrCtx *gq,
     Tb376fcWifiWlfwSession *sess,
     uint16_t *out_saw_resp_msg_id) {
     if (out_saw_resp_msg_id) *out_saw_resp_msg_id = 0u;
@@ -1058,7 +1058,7 @@ static int pumpGlinkQrtrOnce(
     }
     for (uint32_t budget = 0u; budget < 32u; ++budget) {
         Tb376fcIpc2GlinkEvent ev;
-        p7Zero(&ev, sizeof(ev));
+        wcnZero(&ev, sizeof(ev));
         const int prc = tb376fc_ipc2_glink_poll_rx(
             &gq->xprt, gq->rx_scratch, sizeof(gq->rx_scratch), &ev);
         if (prc != TB376FC_IPC2_OK || ev.cmd == 0xffffu) {
@@ -1195,7 +1195,7 @@ static int pumpGlinkQrtrOnce(
 }
 
 static int sendQmiReqWaitResp(
-    P7GlinkQrtrCtx *gq,
+    WcnGlinkQrtrCtx *gq,
     Tb376fcWifiWlfwSession *sess,
     uint16_t expected_msg_id,
     size_t qmi_len,
@@ -1289,7 +1289,7 @@ static int sendQmiReqWaitResp(
 }
 
 static int uploadUfsFileQmiChunks(
-    P7GlinkQrtrCtx *gq,
+    WcnGlinkQrtrCtx *gq,
     Tb376fcWifiWlfwSession *sess,
     const char *ufs_relpath,
     bool is_qdss_cfg,
@@ -1376,9 +1376,9 @@ static void applyWcnCprVoltage(
     if (qmp_va && ipc_mmio) {
         static const char kPfx[] = "{class: wlan_pdc, res: s3b.v, upval: ";
         char msg[64];
-        p7Zero(msg, sizeof(msg));
+        wcnZero(msg, sizeof(msg));
         size_t p = sizeof(kPfx) - 1u;
-        p7Copy(msg, kPfx, p);
+        wcnCopy(msg, kPfx, p);
         char digs[12];
         size_t nd = 0u;
         uint32_t v = mv;
@@ -1394,7 +1394,7 @@ static void applyWcnCprVoltage(
         qmpOk = aossQmpSend(qmp_va, ipc_mmio, msg);
     }
     if (rsc_va && mv > 952u) {
-        const P7RscCmd vcmds[3] = {
+        const WcnRscCmd vcmds[3] = {
             { 0x00040200u, mv, false },
             { 0x00040208u, 7u, false },
             { 0x00040204u, 1u, true  }
@@ -1406,7 +1406,7 @@ static void applyWcnCprVoltage(
 }
 
 static int runStageW1WlfwSequence(
-    P7GlinkQrtrCtx *gq,
+    WcnGlinkQrtrCtx *gq,
     Tb376fcWifiWlfwSession *sess,
     uintptr_t tlmm_va,
     uintptr_t qmp_va,
@@ -1480,7 +1480,7 @@ static int runStageW1WlfwSequence(
         return rc;
     }
     char bdfCustom[64];
-    p7Zero(bdfCustom, sizeof(bdfCustom));
+    wcnZero(bdfCustom, sizeof(bdfCustom));
     const char *bdfPath = selectLenovoBdfPath(tlmm_va, sess->dev_info.board_id, bdfCustom, sizeof(bdfCustom));
     if ((rc = uploadUfsFileQmiChunks(gq, sess, bdfPath, false, TB376FC_WIFI_BDF_TYPE_ELF)) != TB376FC_WIFI_OK) {
         return rc;
@@ -1563,13 +1563,13 @@ static int runStageW1WlfwSequence(
     }
     sess->state = TB376FC_WIFI_WLFW_MISSION_MODE;
     tb376fc_wifi_wlfw_state = static_cast<uint32_t>(sess->state);
-    IOLog("[tb376fc-wifi] Stage W1 MISSION_MODE active! fw_ready=%u cal_done=%u\n",
+    IOLog("[tb376fc-wifi] WLFW MISSION_MODE active! fw_ready=%u cal_done=%u\n",
           sess->fw_ready_seen ? 1u : 0u, sess->cal_done_seen ? 1u : 0u);
     return TB376FC_WIFI_OK;
 }
 
 /* ========================================================================== */
-/* 3. Stage W2: SMP2P SOC Wake + 0x41e00000 CE SRNG + HTC + WMI Live AP Scan  */
+/* 3. Datapath Bringup: SMP2P SOC Wake + 0x41e00000 CE SRNG + HTC + WMI Scan  */
 /* ========================================================================== */
 
 /* Tier-2B: Guarded SMP2P + QMI 0x0050 + Mandatory ensureSocAwake() State
@@ -1582,7 +1582,7 @@ struct WifiPsRuntimeCtx {
     void *smp2p_out;
     size_t smp2p_out_sz;
     const Tb376fcIpc2MmioOps *ipcc_ops;
-    P7GlinkQrtrCtx *gq;
+    WcnGlinkQrtrCtx *gq;
     Tb376fcWifiWlfwSession *wlfw_sess;
     uintptr_t bar_va;
     uint32_t blocked_log_budget;
@@ -1648,7 +1648,7 @@ static bool wifiPsQmiSocWakeFallback(void) {
 }
 
 static int32_t wifiPsSendQmiPowerSave(int32_t ps_mode) {
-    P7GlinkQrtrCtx *gq = gWifiPsRt.gq;
+    WcnGlinkQrtrCtx *gq = gWifiPsRt.gq;
     Tb376fcWifiWlfwSession *sess = gWifiPsRt.wlfw_sess;
     if (!gq || !sess) {
         return TB376FC_WIFI_PS_QMI_RC_ERR;
@@ -1728,7 +1728,7 @@ static bool ensureSocAwake(void) {
         return true;
     }
     Tb376fcWifiPsOps wakeOps;
-    p7Zero(&wakeOps, sizeof(wakeOps));
+    wcnZero(&wakeOps, sizeof(wakeOps));
     wakeOps.smp2p_soc_wake = wifiPsTrampolineSmp2pWake;
     wakeOps.qmi_soc_wake_fallback = wifiPsTrampolineQmiWakeFb;
     const bool ok = tb376fc_wifi_ps_ensure_soc_awake(&gWifiPsRt.ps, &wakeOps);
@@ -1745,7 +1745,7 @@ static void assertWcnSocWake(
     void *smp2p_in, size_t smp2p_in_sz,
     void *smp2p_out, size_t smp2p_out_sz,
     const Tb376fcIpc2MmioOps *ipcc_ops,
-    P7GlinkQrtrCtx *gq,
+    WcnGlinkQrtrCtx *gq,
     Tb376fcWifiWlfwSession *sess) {
     /* 1) SMP2P outbound "wlan_soc_wake" = (seq=1 << 16) | 4 (CMD_WAKE):
      *    wpss.b06:0xc059cffc(1) -> 0xc02db210(0,1) [pcie_force_wake ON] + 0xc02e7904(0xb) [soc_wake_acquire refcnt++]. */
@@ -1777,14 +1777,14 @@ static void assertWcnSocWake(
             qmiWakeRc = sendQmiReqWaitResp(gq, sess, TB376FC_WIFI_WLFW_SOC_WAKE_REQ, qlen, 500u);
         }
     }
-    /* Arm Track A1 Tier-2B power-save guard state before any 0x41e00000 BAR access */
+    /* Arm Standby Tier-2B power-save guard state before any 0x41e00000 BAR access */
     uint32_t explicitPs = 0u;
     uint32_t a1Tier = 0u;
     const int hasExplicitPs =
         PE_parse_boot_argn("tb376fc-wifi-ps", &explicitPs, sizeof(explicitPs)) ? 1 : 0;
     (void)PE_parse_boot_argn("tb376fc-a1-tier", &a1Tier, sizeof(a1Tier));
     const uint32_t psMode = tb376fc_wifi_ps_resolve_mode(hasExplicitPs, explicitPs, a1Tier);
-    p7Zero(&gWifiPsRt, sizeof(gWifiPsRt));
+    wcnZero(&gWifiPsRt, sizeof(gWifiPsRt));
     tb376fc_wifi_ps_init(&gWifiPsRt.ps, psMode, 1u);
     __atomic_store_n(&gWifiPsRt.ps.mode, psMode, __ATOMIC_RELEASE);
     gWifiPsRt.smp2p_in = smp2p_in;
@@ -1806,7 +1806,7 @@ static void assertWcnSocWake(
     IOSleep(25);
 }
 
-struct P7CeTxPipe {
+struct WcnCeTxPipe {
     uint32_t ce_id;
     uint32_t nentries;
     uint32_t buf_stride;
@@ -1819,7 +1819,7 @@ struct P7CeTxPipe {
     volatile uint32_t *shadow_tp_va;
 };
 
-struct P7CeRxPipe {
+struct WcnCeRxPipe {
     uint32_t ce_id;
     uint32_t nentries;
     uint32_t buf_stride;
@@ -1886,7 +1886,7 @@ static inline uint32_t barRd32(uintptr_t bar_va, uint32_t off) {
     return barRawRd32(bar_va, barMapOff(off));
 }
 
-static void hwInitCeSrc(uintptr_t bar_va, P7CeTxPipe *p) {
+static void hwInitCeSrc(uintptr_t bar_va, WcnCeTxPipe *p) {
     /* Exact qca_cld3_wcn7750.ko: hal_srng_src_hw_init_generic @ 0x40316c..0x403674 */
     const uint32_t base = TB376FC_WIFI_CE0_SRC_BASE_OFF + p->ce_id * TB376FC_WIFI_CE_REG_STRIDE;
     const uint32_t hpBase = TB376FC_WIFI_CE0_SRC_HP_OFF + p->ce_id * TB376FC_WIFI_CE_REG_STRIDE;
@@ -1908,10 +1908,10 @@ static void hwInitCeSrc(uintptr_t bar_va, P7CeTxPipe *p) {
     barWr32(bar_va, hpBase + TB376FC_WIFI_SRNG_PTR_HP, 0u);
     barWr32(bar_va, hpBase + TB376FC_WIFI_SRNG_PTR_TP, 0u);
     barWr32(bar_va, base + TB376FC_WIFI_SRNG_REG_MISC, 0x42u);
-    p7DsbSy();
+    wcnDsbSy();
 }
 
-static void hwInitCeRx(uintptr_t bar_va, P7CeRxPipe *p) {
+static void hwInitCeRx(uintptr_t bar_va, WcnCeRxPipe *p) {
     const uint32_t dBase = TB376FC_WIFI_CE0_DST_BASE_OFF + p->ce_id * TB376FC_WIFI_CE_REG_STRIDE;
     const uint32_t dHp   = TB376FC_WIFI_CE0_DST_HP_OFF + p->ce_id * TB376FC_WIFI_CE_REG_STRIDE;
     const uint32_t sBase = TB376FC_WIFI_CE0_DST_STATUS_BASE_OFF + p->ce_id * TB376FC_WIFI_CE_REG_STRIDE;
@@ -1960,7 +1960,7 @@ static void hwInitCeRx(uintptr_t bar_va, P7CeRxPipe *p) {
     barWr32(bar_va, sHp + TB376FC_WIFI_SRNG_PTR_HP, 0u);
     barWr32(bar_va, sHp + TB376FC_WIFI_SRNG_PTR_TP, 0u);
     barWr32(bar_va, sBase + TB376FC_WIFI_SRNG_REG_MISC, 0x40u);
-    p7DsbSy();
+    wcnDsbSy();
 
     /* Post nentries - 1 RX buffers into NC DST ring and track exact FIFO buffer mapping */
     p->dst_tp_idx = 0u;
@@ -1972,35 +1972,35 @@ static void hwInitCeRx(uintptr_t bar_va, P7CeRxPipe *p) {
             p->posted_buf_idx[i] = static_cast<uint16_t>(i);
         }
     }
-    p7DsbSy();
+    wcnDsbSy();
     p->dst_hp_idx = p->nentries - 1u;
     barWr32(bar_va, dHp + TB376FC_WIFI_SRNG_PTR_HP, p->dst_hp_idx * 2u);
-    p7DsbSy();
+    wcnDsbSy();
 }
 
-static bool ceSendFrame(uintptr_t bar_va, P7CeTxPipe *p, const uint8_t *pkt, size_t len) {
+static bool ceSendFrame(uintptr_t bar_va, WcnCeTxPipe *p, const uint8_t *pkt, size_t len) {
     if (!p || !pkt || len == 0u || len > p->buf_stride) return false;
     const uint32_t slot = p->hp_idx;
     uint8_t *dstBuf = p->buf_pool_va + static_cast<size_t>(slot) * p->buf_stride;
     const uint64_t biova = p->buf_pool_iova + static_cast<uint64_t>(slot) * p->buf_stride;
-    p7Copy(dstBuf, pkt, len);
-    p7CacheCleanInv(dstBuf, len);
+    wcnCopy(dstBuf, pkt, len);
+    wcnCacheCleanInv(dstBuf, len);
 
     /* ring_va is Normal Non-Cacheable (dma_alloc_coherent): write 16B desc + dsb sy */
     uint8_t *desc = p->ring_va + static_cast<size_t>(slot) * 16u;
     tb376fc_wifi_ce_pack_src_desc(biova, static_cast<uint16_t>(len), static_cast<uint16_t>(slot), desc);
-    p7DsbSy();
+    wcnDsbSy();
 
     p->hp_idx = (slot + 1u) % p->nentries;
     const uint32_t hpBase = TB376FC_WIFI_CE0_SRC_HP_OFF + p->ce_id * TB376FC_WIFI_CE_REG_STRIDE;
     barWr32(bar_va, hpBase + TB376FC_WIFI_SRNG_PTR_HP, p->hp_idx * 4u);
-    p7DsbSy();
+    wcnDsbSy();
     return true;
 }
 
 static bool ceReapRxSeg(
     uintptr_t bar_va,
-    P7CeRxPipe *p,
+    WcnCeRxPipe *p,
     uint8_t *out_buf,
     size_t out_cap,
     size_t *out_len,
@@ -2009,7 +2009,7 @@ static bool ceReapRxSeg(
     const uint32_t dHp = TB376FC_WIFI_CE0_DST_HP_OFF + p->ce_id * TB376FC_WIFI_CE_REG_STRIDE;
     const uint32_t curTpDwords = p->status_tp_idx * 4u;
     const uint32_t ringDwords = p->nentries * 4u;
-    p7DsbSy();
+    wcnDsbSy();
     uint32_t hwHpDwords = curTpDwords;
     const uint32_t shHp = p->shadow_stat_hp_va ? *p->shadow_stat_hp_va : curTpDwords;
     if (shHp < ringDwords && shHp != curTpDwords) {
@@ -2033,7 +2033,7 @@ static bool ceReapRxSeg(
     }
     /* Clear ONLY w0[31:16] nbytes in NC status descriptor (exact @ 0x3fcbe4: and x8, #0xffffffff0000ffff) */
     wrLe32(sdesc, rdLe32(sdesc) & 0x0000ffffu);
-    p7DsbSy();
+    wcnDsbSy();
 
     p->status_tp_idx = (slot + 1u) % p->nentries;
     barWr32(bar_va, sHp + TB376FC_WIFI_SRNG_PTR_TP, p->status_tp_idx * 4u);
@@ -2044,8 +2044,8 @@ static bool ceReapRxSeg(
     p->dst_tp_idx = (dstSlot + 1u) % p->nentries;
     uint8_t *rxBuf = p->buf_pool_va + static_cast<size_t>(bufIdx) * p->buf_stride;
     if (nbytes <= p->buf_stride && nbytes <= out_cap) {
-        p7CacheCleanInv(rxBuf, nbytes);
-        p7Copy(out_buf, rxBuf, nbytes);
+        wcnCacheCleanInv(rxBuf, nbytes);
+        wcnCopy(out_buf, rxBuf, nbytes);
         *out_len = nbytes;
     } else {
         p->rx_drops += 1u;
@@ -2058,21 +2058,21 @@ static bool ceReapRxSeg(
         p->rx_gathers += 1u;
     }
     /* Clean/invalidate buffer before returning it to hardware DMA */
-    p7CacheCleanInv(rxBuf, p->buf_stride);
+    wcnCacheCleanInv(rxBuf, p->buf_stride);
     const uint64_t biova = p->buf_pool_iova + static_cast<uint64_t>(bufIdx) * p->buf_stride;
     uint8_t *ddesc = p->dst_ring_va + static_cast<size_t>(p->dst_hp_idx) * 8u;
     tb376fc_wifi_ce_pack_dst_desc(biova, ddesc);
     if (p->dst_hp_idx < 128u) {
         p->posted_buf_idx[p->dst_hp_idx] = static_cast<uint16_t>(bufIdx);
     }
-    p7DsbSy();
+    wcnDsbSy();
     p->dst_hp_idx = (p->dst_hp_idx + 1u) % p->nentries;
     barWr32(bar_va, dHp + TB376FC_WIFI_SRNG_PTR_HP, p->dst_hp_idx * 2u);
-    p7DsbSy();
+    wcnDsbSy();
     return (*out_len > 0u);
 }
 
-static bool ceReapRxOne(uintptr_t bar_va, P7CeRxPipe *p, uint8_t *out_buf, size_t out_cap, size_t *out_len) {
+static bool ceReapRxOne(uintptr_t bar_va, WcnCeRxPipe *p, uint8_t *out_buf, size_t out_cap, size_t *out_len) {
     size_t total = 0u;
     bool gather = false;
     if (!ceReapRxSeg(bar_va, p, out_buf, out_cap, &total, &gather)) {
@@ -2261,7 +2261,7 @@ struct WifiLiveAssocCtx {
 
 static WifiDpCtx gDp;
 static WifiLiveAssocCtx gWifiAssoc;
-static P7DmaBuf gDpPoolDma;
+static WcnDmaBuf gDpPoolDma;
 
 static uint8_t  gEn1TxSlots[kWifiEn1TxQSize][kWifiEn1MaxFrame];
 static uint16_t gEn1TxLens[kWifiEn1TxQSize];
@@ -2294,7 +2294,7 @@ static bool en1TxQueuePush(const uint8_t *frame, size_t len) {
     const uint32_t next = (gEn1TxHead + 1u) % kWifiEn1TxQSize;
     bool ok = false;
     if (next != gEn1TxTail) {
-        p7Copy(gEn1TxSlots[gEn1TxHead], frame, len);
+        wcnCopy(gEn1TxSlots[gEn1TxHead], frame, len);
         gEn1TxLens[gEn1TxHead] = static_cast<uint16_t>(len);
         __atomic_store_n(&gEn1TxHead, next, __ATOMIC_RELEASE);
         ok = true;
@@ -2314,7 +2314,7 @@ static bool en1TxQueuePop(uint8_t *out_frame, size_t out_cap, size_t *out_len) {
     if (gEn1TxTail != gEn1TxHead) {
         const uint16_t len = gEn1TxLens[gEn1TxTail];
         if (len <= out_cap) {
-            p7Copy(out_frame, gEn1TxSlots[gEn1TxTail], len);
+            wcnCopy(out_frame, gEn1TxSlots[gEn1TxTail], len);
             *out_len = len;
             ok = true;
         }
@@ -2356,7 +2356,7 @@ static void deliverRxEthToEn1(const uint8_t *frame, size_t frame_len) {
     mbuf_pkthdr_setrcvif(m, ifp);
 
     struct ifnet_stat_increment_param inc;
-    p7Zero(&inc, sizeof(inc));
+    wcnZero(&inc, sizeof(inc));
     inc.packets_in = 1;
     inc.bytes_in = static_cast<uint32_t>(frame_len);
     if (ifnet_input(ifp, m, &inc) != 0) {
@@ -2385,12 +2385,12 @@ static void hwInitUmacSrc(uintptr_t bar_va, UmacSrng *r, uint32_t prefill_hp_ent
     barWr32(bar_va, h + TB376FC_WIFI_SRNG_PTR_HP, 0u);
     barWr32(bar_va, h + TB376FC_WIFI_SRNG_PTR_TP, 0u);
     barWr32(bar_va, b + TB376FC_WIFI_SRNG_REG_MISC, r->misc_val);
-    p7DsbSy();
+    wcnDsbSy();
     r->hp_idx = prefill_hp_entries;
     r->tp_idx = 0u;
     if (prefill_hp_entries > 0u) {
         barWr32(bar_va, h + TB376FC_WIFI_SRNG_PTR_HP, prefill_hp_entries * r->entry_words);
-        p7DsbSy();
+        wcnDsbSy();
     }
 }
 
@@ -2413,7 +2413,7 @@ static void hwInitUmacDst(uintptr_t bar_va, UmacSrng *r) {
     r->tp_idx = 0u;
     r->poll_cnt = 0u;
     barWr32(bar_va, b + TB376FC_WIFI_SRNG_REG_MISC, r->misc_val);
-    p7DsbSy();
+    wcnDsbSy();
 }
 
 static uint32_t gDpTxDiagBudget = 12u;
@@ -2436,17 +2436,17 @@ static void dpReplenishRxCookie(uint32_t cookie) {
     }
     if (!rr->ring_va || !rr->hp_va || !rr->pool_va || rr->nentries == 0u) return;
     uint8_t *buf = rr->pool_va + static_cast<size_t>(idx) * kWifiBufStride;
-    p7Zero(buf, TB376FC_WCN_HAL_RX_DESC_BYTES);
-    p7CacheCleanInv(buf, TB376FC_WCN_RX_BUF_ADVERTISED_SIZE);
+    wcnZero(buf, TB376FC_WCN_HAL_RX_DESC_BYTES);
+    wcnCacheCleanInv(buf, TB376FC_WCN_RX_BUF_ADVERTISED_SIZE);
     const uint64_t biova = rr->pool_iova + static_cast<uint64_t>(idx) * kWifiBufStride;
     const uint32_t wireCookie = rr->cookie_base + idx;
     tb376fc_wifi_rxdma_pack_buf_desc(
         biova, wireCookie, rr->rbm,
         rr->ring_va + static_cast<size_t>(rr->hp_idx) * 8u);
-    p7DsbSy();
+    wcnDsbSy();
     rr->hp_idx = (rr->hp_idx + 1u) % rr->nentries;
     *rr->hp_va = rr->hp_idx * 2u;
-    p7DsbSy();
+    wcnDsbSy();
 }
 
 static uint8_t *dpResolveRxBuf(uint64_t paddr, uint32_t cookie, uint32_t *out_rep_cookie) {
@@ -2502,7 +2502,7 @@ static void dpRecycleLinkDesc(uintptr_t bar_va, uint64_t link_iova) {
     }
     UmacSrng *rel = &gDp.sw2wbm_rel;
     const uint32_t ringDwords = rel->nentries * rel->entry_words;
-    p7DsbSy();
+    wcnDsbSy();
     uint32_t tpDw = rel->shadow_va ? *rel->shadow_va : 0u;
     if (tpDw >= ringDwords ||
         !tb376fc_wifi_dp_src_ring_has_space(rel->hp_idx, tpDw, rel->nentries, rel->entry_words)) {
@@ -2519,10 +2519,10 @@ static void dpRecycleLinkDesc(uintptr_t bar_va, uint64_t link_iova) {
         (link_iova - gDp.link_descs_iova) / TB376FC_WIFI_DP_LINK_DESC_BYTES);
     uint8_t *slot = rel->ring_va + static_cast<size_t>(rel->hp_idx) * 32u;
     if (!tb376fc_wifi_dp_pack_sw2wbm_link_rel(link_iova, lck, slot)) return;
-    p7DsbSy();
+    wcnDsbSy();
     rel->hp_idx = (rel->hp_idx + 1u) % rel->nentries;
     barWr32(bar_va, rel->reg1_chip + TB376FC_WIFI_SRNG_PTR_HP, rel->hp_idx * rel->entry_words);
-    p7DsbSy();
+    wcnDsbSy();
     __atomic_fetch_add(&gDp.link_recycled, 1u, __ATOMIC_RELAXED);
 }
 
@@ -2567,20 +2567,20 @@ static bool dpSendEthFrame(uintptr_t bar_va, const uint8_t *eth, size_t len, uin
 
     uint8_t *dstBuf = gDp.tx_pool_va + static_cast<size_t>(slot) * kWifiBufStride;
     const uint64_t biova = gDp.tx_pool_iova + static_cast<uint64_t>(slot) * kWifiBufStride;
-    p7Copy(dstBuf, eth, len);
+    wcnCopy(dstBuf, eth, len);
     /* Belt-and-suspenders: guarantee Ethernet SA (802.11 Addr2 TA) matches hardware STA MAC! */
     const bool staMacOk = (gWmi.sta_mac[0] | gWmi.sta_mac[1] | gWmi.sta_mac[2] |
                            gWmi.sta_mac[3] | gWmi.sta_mac[4] | gWmi.sta_mac[5]) != 0u;
-    if (staMacOk && p7Cmp(dstBuf + 6u, gWmi.sta_mac, 6u) != 0) {
+    if (staMacOk && wcnCmp(dstBuf + 6u, gWmi.sta_mac, 6u) != 0) {
         if (gDpTxDiagBudget > 0u) {
             IOLog("[tb376fc-wifi-dp] TX rewrite SA %02x:%02x:%02x:%02x:%02x:%02x -> %02x:%02x:%02x:%02x:%02x:%02x\n",
                   dstBuf[6], dstBuf[7], dstBuf[8], dstBuf[9], dstBuf[10], dstBuf[11],
                   gWmi.sta_mac[0], gWmi.sta_mac[1], gWmi.sta_mac[2],
                   gWmi.sta_mac[3], gWmi.sta_mac[4], gWmi.sta_mac[5]);
         }
-        p7Copy(dstBuf + 6u, gWmi.sta_mac, 6u);
+        wcnCopy(dstBuf + 6u, gWmi.sta_mac, 6u);
     }
-    p7CacheCleanInv(dstBuf, len);
+    wcnCacheCleanInv(dstBuf, len);
 
     const uint32_t cookie = slot + 1u;
     gDp.tx_in_flight[slot] = 1u;
@@ -2590,11 +2590,11 @@ static bool dpSendEthFrame(uintptr_t bar_va, const uint8_t *eth, size_t len, uin
                              (static_cast<uint32_t>(gWifiAssoc.bss_ast_hash & 0x0fu) << 20);
     tb376fc_wcn_pack_tcl_data_cmd_ex(
         biova, static_cast<uint16_t>(len), cookie, 0u, tid, 0u, hlmMeta, desc);
-    p7DsbSy();
+    wcnDsbSy();
 
     tcl->hp_idx = (tcl->hp_idx + 1u) % tcl->nentries;
     barWr32(bar_va, tcl->reg1_chip + TB376FC_WIFI_SRNG_PTR_HP, tcl->hp_idx * 8u);
-    p7DsbSy();
+    wcnDsbSy();
     __atomic_fetch_add(&gDp.tx_submitted, 1ull, __ATOMIC_RELAXED);
     if (gDpTxDiagBudget > 0u) {
         --gDpTxDiagBudget;
@@ -2613,7 +2613,7 @@ static uint32_t dpReapTxComp(uintptr_t bar_va) {
     for (uint32_t budget = 0u; budget < 64u; ++budget) {
         const uint32_t curTpDwords = wbm->tp_idx * 8u;
         const bool hasShadow = (wbm->shadow_va != nullptr);
-        p7DsbSy();
+        wcnDsbSy();
         const uint32_t shHp = hasShadow ? *wbm->shadow_va : curTpDwords;
         const uint32_t mmioHp = (!hasShadow && (!gWifiPsRt.armed || gWifiPsRt.ps.soc_awake != 0u))
                                     ? barRd32(bar_va, wbm->reg1_chip + TB376FC_WIFI_SRNG_PTR_HP)
@@ -2622,7 +2622,7 @@ static uint32_t dpReapTxComp(uintptr_t bar_va) {
             hasShadow ? 1 : 0, shHp, mmioHp, curTpDwords, ringDwords);
         if (hwHp == curTpDwords) break;
         /* Explicit ARM64 load barrier AFTER *shadow_va and BEFORE desc[0..31] */
-        p7DsbSy();
+        wcnDsbSy();
 
         uint8_t *desc = wbm->ring_va + static_cast<size_t>(wbm->tp_idx) * 32u;
         Tb376fcWcnWbmTxComp comp;
@@ -2656,11 +2656,11 @@ static uint32_t dpReapTxComp(uintptr_t bar_va) {
             IOLog("[tb376fc-wifi-dp] TXC-SKIP tp=%u hp=%u w0=0x%x w1=0x%x w2=0x%x\n",
                   curTpDwords, hwHp, rdLe32(desc + 0x00u), rdLe32(desc + 0x04u), rdLe32(desc + 0x08u));
         }
-        p7Zero(desc, 32u);
-        p7DsbSy();
+        wcnZero(desc, 32u);
+        wcnDsbSy();
         wbm->tp_idx = (wbm->tp_idx + 1u) % wbm->nentries;
         barWr32(bar_va, wbm->reg1_chip + TB376FC_WIFI_SRNG_PTR_TP, wbm->tp_idx * 8u);
-        p7DsbSy();
+        wcnDsbSy();
         ++reaped;
     }
     return reaped;
@@ -2773,8 +2773,8 @@ static void handleWifiWmiEvent(
             IOLog("[tb376fc-wifi] 802.11 AssocResp status=%u aid=%u rssi=%d\n", st, aid, mrx.rssi_dbm);
         }
     } else if ((fsub == 12u || fsub == 10u) && mrx.frame_len >= 26u && gWifiAssoc.connected) {
-        if (p7Cmp(mrx.frame + 16u, gWifiAssoc.bssid, 6u) == 0 &&
-            (p7Cmp(mrx.frame + 4u, gWmi.sta_mac, 6u) == 0 || mrx.frame[4] == 0xffu)) {
+        if (wcnCmp(mrx.frame + 16u, gWifiAssoc.bssid, 6u) == 0 &&
+            (wcnCmp(mrx.frame + 4u, gWmi.sta_mac, 6u) == 0 || mrx.frame[4] == 0xffu)) {
             const bool isAuth = (__atomic_load_n(&gWifiAssoc.authorized, __ATOMIC_ACQUIRE) != 0u);
             if (!tb376fc_wcn_pmf_mgmt_deauth_allowed(
                     mrx.frame, mrx.frame_len, mrx.rx_status, gWifiAssoc.pmf_en, isAuth)) {
@@ -2831,7 +2831,7 @@ static void handleRxEapolFrame(
         if (klen > 0u && send_wmi(wmiKeyBuf, klen)) {
             drain_wmi(20u);
         }
-        p7Zero(wmiKeyBuf, sizeof(wmiKeyBuf));
+        wcnZero(wmiKeyBuf, sizeof(wmiKeyBuf));
         IOLog("[tb376fc-wifi] WMI_VDEV_INSTALL_KEY PTK ix=0 CCMP-128 ptk installed\n");
     }
     if ((act & TB376FC_EAPOL_ACT_INSTALL_GTK) != 0u && gWifiAssoc.fourway.gtk_valid) {
@@ -2846,7 +2846,7 @@ static void handleRxEapolFrame(
         if (klen > 0u && send_wmi(wmiKeyBuf, klen)) {
             drain_wmi(20u);
         }
-        p7Zero(wmiKeyBuf, sizeof(wmiKeyBuf));
+        wcnZero(wmiKeyBuf, sizeof(wmiKeyBuf));
         IOLog("[tb376fc-wifi] WMI_VDEV_INSTALL_KEY GTK ix=%u len=%u cipher=%u\n",
               gWifiAssoc.fourway.gtk_key_idx, gWifiAssoc.fourway.gtk_len, gtkCipher);
     }
@@ -2864,12 +2864,12 @@ static void dpProcessOneRxBuf(
     SendWmiFn &&send_wmi,
     DrainWmiFn &&drain_wmi,
     uint32_t *out_eapol_actions) {
-    p7CacheCleanInv(rxBuf, TB376FC_WCN_RX_BUF_ADVERTISED_SIZE);
+    wcnCacheCleanInv(rxBuf, TB376FC_WCN_RX_BUF_ADVERTISED_SIZE);
     Tb376fcWcnHalRxMeta meta;
     bool okMeta = tb376fc_wcn_parse_hal_rx_desc(rxBuf, TB376FC_WCN_RX_BUF_ADVERTISED_SIZE, &meta);
     if (!okMeta) {
         IODelay(5u);
-        p7CacheCleanInv(rxBuf, TB376FC_WCN_RX_BUF_ADVERTISED_SIZE);
+        wcnCacheCleanInv(rxBuf, TB376FC_WCN_RX_BUF_ADVERTISED_SIZE);
         okMeta = tb376fc_wcn_parse_hal_rx_desc(rxBuf, TB376FC_WCN_RX_BUF_ADVERTISED_SIZE, &meta);
     }
     const bool isAuth = (__atomic_load_n(&gWifiAssoc.authorized, __ATOMIC_ACQUIRE) != 0u);
@@ -2937,7 +2937,7 @@ static uint32_t dpReapRxRing(
     for (uint32_t budget = 0u; budget < 64u; ++budget) {
         const uint32_t curTpDwords = ring->tp_idx * 8u;
         const bool hasShadow = (ring->shadow_va != nullptr);
-        p7DsbSy();
+        wcnDsbSy();
         const uint32_t shHp = hasShadow ? *ring->shadow_va : curTpDwords;
         const uint32_t mmioHp = (!hasShadow && (!gWifiPsRt.armed || gWifiPsRt.ps.soc_awake != 0u))
                                     ? barRd32(bar_va, ring->reg1_chip + TB376FC_WIFI_SRNG_PTR_HP)
@@ -2946,7 +2946,7 @@ static uint32_t dpReapRxRing(
             hasShadow ? 1 : 0, shHp, mmioHp, curTpDwords, ringDwords);
         if (hwHp == curTpDwords) break;
         /* Explicit ARM64 load barrier AFTER *shadow_va and BEFORE desc[0..31] */
-        p7DsbSy();
+        wcnDsbSy();
 
         uint8_t *desc = ring->ring_va + static_cast<size_t>(ring->tp_idx) * 32u;
         const uint32_t rawW0 = rdLe32(desc + 0x00u);
@@ -2965,11 +2965,11 @@ static uint32_t dpReapRxRing(
         const bool unpacked = is_wbm_err
                                   ? tb376fc_wcn_unpack_wbm_rx_err_desc(desc, &rd)
                                   : tb376fc_wcn_unpack_reo_rx_desc(desc, &rd);
-        p7Zero(desc, 32u);
-        p7DsbSy();
+        wcnZero(desc, 32u);
+        wcnDsbSy();
         ring->tp_idx = (ring->tp_idx + 1u) % ring->nentries;
         barWr32(bar_va, ring->reg1_chip + TB376FC_WIFI_SRNG_PTR_TP, ring->tp_idx * 8u);
-        p7DsbSy();
+        wcnDsbSy();
         ++reaped;
         if (rxAct == static_cast<uint32_t>(TB376FC_WIFI_DP_TXC_SKIP_INVALID)) {
             if (gDpRxDiagBudget > 0u) {
@@ -3005,7 +3005,7 @@ static uint32_t dpReapRxRing(
                 }
                 visited[visitedCnt++] = curLinkIova;
                 uint8_t *ld = gDp.link_descs_va + static_cast<size_t>(curLinkIova - gDp.link_descs_iova);
-                p7DsbSy();
+                wcnDsbSy();
                 if (hop == 0u) {
                     firstM0W0 = rdLe32(ld + TB376FC_WIFI_DP_LINK_DESC_MSDU0_OFF);
                     firstM0W1 = rdLe32(ld + TB376FC_WIFI_DP_LINK_DESC_MSDU0_OFF + 4u);
@@ -3031,8 +3031,8 @@ static uint32_t dpReapRxRing(
                     if (repCk != 0u) dpReplenishRxCookie(repCk);
                 }
                 /* Zero next_msdu_link_desc (ld+0x04, 8B) per stock dp_rx_msdus_drop @ 0x3efd20 before return */
-                p7Zero(ld + TB376FC_WIFI_DP_LINK_DESC_NEXT_OFF, 8u);
-                p7DsbSy();
+                wcnZero(ld + TB376FC_WIFI_DP_LINK_DESC_NEXT_OFF, 8u);
+                wcnDsbSy();
                 dpRecycleLinkDesc(bar_va, curLinkIova);
                 if (nextLinkIova == 0ull) break;
                 bool seen = false;
@@ -3081,13 +3081,13 @@ static int runStageW2ScanOnBar(
     Tb376fcIpc2SmmuDomain *cb10_dom,
     void *smem_virt,
     size_t smem_bytes,
-    P7GlinkQrtrCtx *gq,
+    WcnGlinkQrtrCtx *gq,
     Tb376fcWifiWlfwSession *wlfw_sess,
     uint8_t *ring_nc_va,
     uint64_t ring_nc_iova,
     size_t ring_nc_bytes,
-    P7DmaBuf *ce_dma,
-    P7DmaBuf *host_chunks_out,
+    WcnDmaBuf *ce_dma,
+    WcnDmaBuf *host_chunks_out,
     uint32_t *host_chunks_cnt_out) {
     /* Probe static BAR window 0x37 (+0x100000); fallback to dynamic 0x3278=0x40000037 (+0x80000) only if 0xffffffff */
     gBarUseDynWin37 = false;
@@ -3097,7 +3097,7 @@ static int runStageW2ScanOnBar(
     uint32_t winCe2Sm = barRawRd32(bar_va, TB376FC_WIFI_BAR_WIN_CE_OFF + 0x5068u);
     if (winCe0M == 0xffffffffu && winCe2Sm == 0xffffffffu) {
         barRawWr32(bar_va, TB376FC_WIFI_BAR_REMAP_REG, 0x40000037u);
-        p7DsbSy();
+        wcnDsbSy();
         (void)barRawRd32(bar_va, TB376FC_WIFI_BAR_REMAP_REG);
         const uint32_t dynCe0M = barRawRd32(bar_va, TB376FC_WIFI_BAR_WIN_UMAC_OFF + 0x10u);
         const uint32_t dynCe2Sm = barRawRd32(bar_va, TB376FC_WIFI_BAR_WIN_UMAC_OFF + 0x5068u);
@@ -3107,7 +3107,7 @@ static int runStageW2ScanOnBar(
             winCe2Sm = dynCe2Sm;
         }
     }
-    IOLog("[tb376fc-wifi] Stage W2 BAR probe bar0=0x%x remap=0x%x ce0m=0x%x ce2sm=0x%x dyn=%u\n",
+    IOLog("[tb376fc-wifi] CE/HTC BAR probe bar0=0x%x remap=0x%x ce0m=0x%x ce2sm=0x%x dyn=%u\n",
           rawBar0, rawRemap, winCe0M, winCe2Sm, gBarUseDynWin37 ? 1u : 0u);
     IOSleep(25);
 
@@ -3130,21 +3130,21 @@ static int runStageW2ScanOnBar(
         bufCur += sz;
     };
 
-    p7Zero(ring_nc_va, ring_nc_bytes);
-    p7DsbSy();
-    p7Zero(ce_dma->va, ce_dma->bytes);
-    p7CacheCleanInv(ce_dma->va, ce_dma->bytes);
+    wcnZero(ring_nc_va, ring_nc_bytes);
+    wcnDsbSy();
+    wcnZero(ce_dma->va, ce_dma->bytes);
+    wcnCacheCleanInv(ce_dma->va, ce_dma->bytes);
 
     uint8_t *shadowVa = nullptr;
     uint64_t shadowIova = 0ull;
     subAllocRing(4096u, &shadowVa, &shadowIova);
 
-    P7CeTxPipe ce0, ce3, ce4;
-    P7CeRxPipe ce1, ce2, ce7;
-    p7Zero(&ce0, sizeof(ce0)); p7Zero(&ce3, sizeof(ce3)); p7Zero(&ce4, sizeof(ce4));
-    p7Zero(&ce1, sizeof(ce1)); p7Zero(&ce2, sizeof(ce2)); p7Zero(&ce7, sizeof(ce7));
+    WcnCeTxPipe ce0, ce3, ce4;
+    WcnCeRxPipe ce1, ce2, ce7;
+    wcnZero(&ce0, sizeof(ce0)); wcnZero(&ce3, sizeof(ce3)); wcnZero(&ce4, sizeof(ce4));
+    wcnZero(&ce1, sizeof(ce1)); wcnZero(&ce2, sizeof(ce2)); wcnZero(&ce7, sizeof(ce7));
 
-    auto setupTx = [&](P7CeTxPipe *p, uint32_t id, uint32_t nent, uint32_t stride, uint32_t shOff) {
+    auto setupTx = [&](WcnCeTxPipe *p, uint32_t id, uint32_t nent, uint32_t stride, uint32_t shOff) {
         p->ce_id = id; p->nentries = nent; p->buf_stride = stride;
         subAllocRing(static_cast<size_t>(nent) * 16u, &p->ring_va, &p->ring_iova);
         subAllocBuf(static_cast<size_t>(nent) * stride, &p->buf_pool_va, &p->buf_pool_iova);
@@ -3152,7 +3152,7 @@ static int runStageW2ScanOnBar(
         p->shadow_tp_va = reinterpret_cast<volatile uint32_t *>(shadowVa + shOff);
         hwInitCeSrc(bar_va, p);
     };
-    auto setupRx = [&](P7CeRxPipe *p, uint32_t id, uint32_t nent, uint32_t stride, uint32_t shOff) {
+    auto setupRx = [&](WcnCeRxPipe *p, uint32_t id, uint32_t nent, uint32_t stride, uint32_t shOff) {
         p->ce_id = id; p->nentries = nent; p->buf_stride = stride;
         subAllocRing(static_cast<size_t>(nent) * 8u, &p->dst_ring_va, &p->dst_ring_iova);
         subAllocRing(static_cast<size_t>(nent) * 16u, &p->status_ring_va, &p->status_ring_iova);
@@ -3232,8 +3232,8 @@ static int runStageW2ScanOnBar(
         }
     };
     uint8_t htcTxSeq[16];
-    p7Zero(htcTxSeq, sizeof(htcTxSeq));
-    auto htcSendFrame = [&](P7CeTxPipe *pipe, uint8_t *pkt, size_t len) -> bool {
+    wcnZero(htcTxSeq, sizeof(htcTxSeq));
+    auto htcSendFrame = [&](WcnCeTxPipe *pipe, uint8_t *pkt, size_t len) -> bool {
         if (len >= 8u) {
             const uint8_t ep = pkt[0];
             if (ep < sizeof(htcTxSeq)) {
@@ -3262,10 +3262,10 @@ static int runStageW2ScanOnBar(
               gWmi.wmi_service_ext_ready ? 1u : 0u, gWmi.wmi_service_ext2_ready ? 1u : 0u);
         /* Decisive X-ray: SMP2P in=617 (SLAVE_FATAL?), SMEM 626 crash string, next CE2 sdesc/buf, CE2 MISC */
         uint32_t sKern = 0u, sWlan = 0u, sWake = 0u;
-        char crStr[96]; p7Zero(crStr, sizeof(crStr));
+        char crStr[96]; wcnZero(crStr, sizeof(crStr));
         if (smem_virt && smem_bytes > 0u) {
             Tb376fcIpc2SmemSlice sIn, sCr;
-            p7Zero(&sIn, sizeof(sIn)); p7Zero(&sCr, sizeof(sCr));
+            wcnZero(&sIn, sizeof(sIn)); wcnZero(&sCr, sizeof(sCr));
             if (tb376fc_ipc2_smem_get_item(smem_virt, smem_bytes, TB376FC_IPC2_SMEM_HOST_WPSS,
                                            TB376FC_WIFI_SMP2P_WPSS_IN_ITEM, &sIn) == TB376FC_IPC2_OK) {
                 (void)smp2pReadEntry(sIn.virt, sIn.size, "slave-kernel", &sKern);
@@ -3275,14 +3275,14 @@ static int runStageW2ScanOnBar(
             if (tb376fc_ipc2_smem_get_item(smem_virt, smem_bytes, TB376FC_IPC2_SMEM_HOST_WPSS, 626u, &sCr) == TB376FC_IPC2_OK ||
                 tb376fc_ipc2_smem_get_item(smem_virt, smem_bytes, 0xfffeu, 626u, &sCr) == TB376FC_IPC2_OK) {
                 const size_t clen = (sCr.size < sizeof(crStr) - 1u) ? sCr.size : (sizeof(crStr) - 1u);
-                p7Copy(crStr, sCr.virt, clen);
+                wcnCopy(crStr, sCr.virt, clen);
             }
         }
         const uint32_t slot = ce2.status_tp_idx;
         const uint32_t dbgBufIdx = (ce2.dst_tp_idx < 128u) ? static_cast<uint32_t>(ce2.posted_buf_idx[ce2.dst_tp_idx]) : slot;
         const uint8_t *sd = ce2.status_ring_va + static_cast<size_t>(slot) * 16u;
         uint8_t *rb = ce2.buf_pool_va + static_cast<size_t>(dbgBufIdx) * ce2.buf_stride;
-        p7CacheCleanInv(rb, 64u);
+        wcnCacheCleanInv(rb, 64u);
         const uint32_t dMisc = barRd32(bar_va, TB376FC_WIFI_CE0_DST_BASE_OFF + 2u * TB376FC_WIFI_CE_REG_STRIDE + TB376FC_WIFI_SRNG_REG_MISC);
         const uint32_t sMisc = barRd32(bar_va, TB376FC_WIFI_CE0_DST_STATUS_BASE_OFF + 2u * TB376FC_WIFI_CE_REG_STRIDE + TB376FC_WIFI_SRNG_REG_MISC);
         IOLog("[tb376fc-wifi] xray smp2p=(sk=0x%x,wl=0x%x,wk=0x%x) ce2_misc=(0x%x,0x%x) smem626=\"%s\"\n",
@@ -3301,8 +3301,8 @@ static int runStageW2ScanOnBar(
         }
         const uint64_t pagePa = mpa & ~UINT64_C(0xfff);
         const uint64_t pageOff = mpa & UINT64_C(0xfff);
-        P7MmioWin mw;
-        p7Zero(&mw, sizeof(mw));
+        WcnMmioWin mw;
+        wcnZero(&mw, sizeof(mw));
         if (!mapMmio(pagePa, 0x1000ull, kIOMapInhibitCache, &mw)) return 0u;
         const uint32_t v = *reinterpret_cast<volatile uint32_t *>(mw.va + static_cast<uintptr_t>(pageOff));
         unmapMmio(&mw);
@@ -3325,7 +3325,7 @@ static int runStageW2ScanOnBar(
         uint32_t sWk = 0u, sPs = 0u;
         if (smem_virt && smem_bytes > 0u) {
             Tb376fcIpc2SmemSlice sOut;
-            p7Zero(&sOut, sizeof(sOut));
+            wcnZero(&sOut, sizeof(sOut));
             if (tb376fc_ipc2_smem_get_item(smem_virt, smem_bytes, TB376FC_IPC2_SMEM_HOST_WPSS,
                                            TB376FC_WIFI_SMP2P_WPSS_OUT_ITEM, &sOut) == TB376FC_IPC2_OK) {
                 (void)smp2pReadEntry(sOut.virt, sOut.size, "wlan_soc_wake", &sWk);
@@ -3363,7 +3363,7 @@ static int runStageW2ScanOnBar(
     auto readSlaveKernelRo = [&]() -> uint32_t {
         if (!smem_virt || smem_bytes == 0u) return 0u;
         Tb376fcIpc2SmemSlice sIn;
-        p7Zero(&sIn, sizeof(sIn));
+        wcnZero(&sIn, sizeof(sIn));
         uint32_t sKern = 0u;
         if (tb376fc_ipc2_smem_get_item(smem_virt, smem_bytes, TB376FC_IPC2_SMEM_HOST_WPSS,
                                        TB376FC_WIFI_SMP2P_WPSS_IN_ITEM, &sIn) == TB376FC_IPC2_OK) {
@@ -3376,19 +3376,19 @@ static int runStageW2ScanOnBar(
         dst[0] = '\0';
         if (!smem_virt || smem_bytes == 0u) return;
         char raw[96];
-        p7Zero(raw, sizeof(raw));
+        wcnZero(raw, sizeof(raw));
         Tb376fcIpc2SmemSlice sCr;
-        p7Zero(&sCr, sizeof(sCr));
+        wcnZero(&sCr, sizeof(sCr));
         if (tb376fc_ipc2_smem_get_item(smem_virt, smem_bytes, TB376FC_IPC2_SMEM_HOST_WPSS, 626u, &sCr) == TB376FC_IPC2_OK ||
             tb376fc_ipc2_smem_get_item(smem_virt, smem_bytes, 0xfffeu, 626u, &sCr) == TB376FC_IPC2_OK) {
             const size_t clen = (sCr.size < sizeof(raw) - 1u) ? sCr.size : (sizeof(raw) - 1u);
-            p7Copy(raw, sCr.virt, clen);
+            wcnCopy(raw, sCr.virt, clen);
             (void)tb376fc_wifi_diag_sanitize_str(raw, dst, cap);
         }
     };
     auto buildDiagRec = [&](uint8_t evt, uint8_t prevSt, uint8_t newSt, uint32_t skBits,
                             uint32_t aux0, uint32_t aux1, Tb376fcWifiDiagRec *outRec) {
-        p7Zero(outRec, sizeof(*outRec));
+        wcnZero(outRec, sizeof(*outRec));
         outRec->now_ms = wifiNowMs();
         outRec->evt = evt;
         outRec->prev_st = prevSt;
@@ -3489,7 +3489,7 @@ static int runStageW2ScanOnBar(
             /* Honest UI on WPSS fatal: clear connected/authorized and post KEV_DL_LINK_OFF (0 WMI/BAR) */
             if (gWifiAssoc.connected || __atomic_load_n(&gWifiAssoc.authorized, __ATOMIC_ACQUIRE) != 0u) {
                 uint8_t prevBssid[6];
-                p7Copy(prevBssid, gWifiAssoc.bssid, 6u);
+                wcnCopy(prevBssid, gWifiAssoc.bssid, 6u);
                 __atomic_store_n(&gWifiAssoc.authorized, 0u, __ATOMIC_RELEASE);
                 gWifiAssoc.connected = false;
                 gWifiAssoc.deauth_rx_seen = false;
@@ -3562,7 +3562,7 @@ static int runStageW2ScanOnBar(
                         if (pmap.peer_id != 0u &&
                             ((gWifiAssoc.bssid[0] | gWifiAssoc.bssid[1] | gWifiAssoc.bssid[2] |
                               gWifiAssoc.bssid[3] | gWifiAssoc.bssid[4] | gWifiAssoc.bssid[5]) == 0u ||
-                             p7Cmp(pmap.mac, gWifiAssoc.bssid, 6u) == 0)) {
+                             wcnCmp(pmap.mac, gWifiAssoc.bssid, 6u) == 0)) {
                             gWifiAssoc.bss_ast_idx = pmap.hw_peer_id;
                             gWifiAssoc.bss_ast_hash = pmap.ast_hash;
                             IOLog("[tb376fc-wifi-dp] HTT PEER_MAP peer=%u ast=0x%x hash=%u\n",
@@ -3693,7 +3693,7 @@ static int runStageW2ScanOnBar(
         }
         size_t need = static_cast<size_t>(req->unit_size) * static_cast<size_t>(effUnits);
         if (need == 0u || need > (4u << 20)) need = 65536u;
-        P7DmaBuf *hb = &host_chunks_out[*host_chunks_cnt_out];
+        WcnDmaBuf *hb = &host_chunks_out[*host_chunks_cnt_out];
         if (!allocDma36(need, hb)) {
             return TB376FC_WIFI_ERR_NO_SPACE;
         }
@@ -3719,8 +3719,8 @@ static int runStageW2ScanOnBar(
      * cds_enable -> WMI_INIT_CMDID): during WMI_INIT_CMDID, wpss.b06 @ 0xc0137d9c scans WBM BASE_MSB
      * RING_SIZE and writes active ring enable bitmasks to 0x00a34014 (SW2WBM_REL), 0x00a34020, and
      * 0x00a34030 (WBM2SW0 bit 1, WBM2SW3 bit 4). Optional A/B toggle: tb376fc-wifi-dp=0 skips (default=1). */
-    p7Zero(&gDp, sizeof(gDp));
-    p7Zero(&gWifiAssoc, sizeof(gWifiAssoc));
+    wcnZero(&gDp, sizeof(gDp));
+    wcnZero(&gWifiAssoc, sizeof(gWifiAssoc));
     uint32_t dpEnableArg = 1u;
     (void)PE_parse_boot_argn("tb376fc-wifi-dp", &dpEnableArg, sizeof(dpEnableArg));
     if (dpEnableArg != 0u && gDpPoolDma.va && gDpPoolDma.bytes >= (1088u * 1024u) && ring_nc_bytes >= (224u * 1024u)) {
@@ -3774,7 +3774,7 @@ static int runStageW2ScanOnBar(
                 linkDescsIova + static_cast<uint64_t>(i) * 128u, i + 1u,
                 gDp.wbm_idle_link.ring_va + static_cast<size_t>(i) * 8u);
         }
-        p7DsbSy();
+        wcnDsbSy();
         hwInitUmacSrc(bar_va, &gDp.wbm_idle_link, 511u);
 
         /* 2) SW2WBM_RELEASE (256x32B), SW2TCL1 (128x32B TX), WBM2SW0 (256x32B TX Comp), WBM2SW3 (RX Err/NullQ), REO2SW1/EXC/REINJ/CMD/STATUS */
@@ -3812,11 +3812,11 @@ static int runStageW2ScanOnBar(
         barWr32(bar_va, TB376FC_WCN_REO_AGING_TH_IX0_REG + 0xcu, 0x00009c40u);
         barWr32(bar_va, TB376FC_WCN_REO_DST_RING_IX0_REG, 0x11111111u);
         barWr32(bar_va, TB376FC_WCN_REO_DST_RING_IX1_REG, 0x11111111u);
-        p7DsbSy();
+        wcnDsbSy();
 
         /* 5) Partition gDpPoolDma (1.5 MiB WB @ 0xb0500000): rx0(512K), rx1(256K), tx(256K), mgmt_tx(32K) */
-        p7Zero(gDpPoolDma.va, gDpPoolDma.bytes);
-        p7CacheCleanInv(gDpPoolDma.va, gDpPoolDma.bytes);
+        wcnZero(gDpPoolDma.va, gDpPoolDma.bytes);
+        wcnCacheCleanInv(gDpPoolDma.va, gDpPoolDma.bytes);
         gDp.rxdma0.pool_va   = gDpPoolDma.va + 0x000000u;
         gDp.rxdma0.pool_iova = gDpPoolDma.iova + 0x000000u;
         gDp.rxdma0.rbm       = TB376FC_WCN_RBM_SW1_RX_DATA;
@@ -3857,7 +3857,7 @@ static int runStageW2ScanOnBar(
     }
     if (!macAny) {
         static const uint8_t kFallbackMac[6] = {0x02u, 0x77u, 0x50u, 0x37u, 0x6fu, 0xc1u};
-        p7Copy(gWmi.sta_mac, kFallbackMac, 6u);
+        wcnCopy(gWmi.sta_mac, kFallbackMac, 6u);
     }
     IOLog("[tb376fc-wifi] WMI_READY OK mac=%02x:%02x:%02x:%02x:%02x:%02x\n",
           gWmi.sta_mac[0], gWmi.sta_mac[1], gWmi.sta_mac[2],
@@ -3896,7 +3896,7 @@ static int runStageW2ScanOnBar(
             barWr32(bar_va, TB376FC_WCN_REO_DST_RING_IX0_REG, 0x11111111u);
             barWr32(bar_va, TB376FC_WCN_REO_DST_RING_IX1_REG, 0x11111111u);
         }
-        p7DsbSy();
+        wcnDsbSy();
         IOLog("[tb376fc-wifi-dp] post-INIT wbm_en=(0x%x,0x%x,0x%x) w0msb=0x%x bank0=0x%x reo=0x%x\n",
               wbmEn0, wbmEn1, wbmEn2, w0Msb, bank0Post, reoPost);
     }
@@ -3980,10 +3980,10 @@ static int runStageW2ScanOnBar(
                             bIova, cookieBase + k, managedRx->rbm,
                             rVa + static_cast<size_t>(k) * 8u);
                     }
-                    p7DsbSy();
+                    wcnDsbSy();
                     managedRx->hp_idx = fillN;
                     *hpPtr = fillN * 2u;
-                    p7DsbSy();
+                    wcnDsbSy();
                 } else {
                     for (uint32_t k = 0u; k < prefillCnt && nextRxBufIdx < 384u; ++k) {
                         const uint64_t bIova = rxBufPoolIova + static_cast<uint64_t>(nextRxBufIdx) * 2048u;
@@ -3991,9 +3991,9 @@ static int runStageW2ScanOnBar(
                         /* Keep exact 8-bit wire cookies (1..63 for 0x0f, 192..255 for 0x0d) */
                         tb376fc_wifi_rxdma_pack_buf_desc(bIova, nextRxBufIdx, 0u, rVa + static_cast<size_t>(k) * 8u);
                     }
-                    p7DsbSy();
+                    wcnDsbSy();
                     *hpPtr = prefillCnt * 2u;
-                    p7DsbSy();
+                    wcnDsbSy();
                 }
             }
             const uint32_t w3 = (nEntries * entWords) | (entWords << 16) | w3Flags;
@@ -4223,7 +4223,7 @@ static int runStageW2ScanOnBar(
         size_t le = ls;
         while (le < gFormattedScanLen && gFormattedScanBuf[le] != '\n') ++le;
         const size_t llen = (le - ls < sizeof(lineBuf) - 2u) ? (le - ls) : (sizeof(lineBuf) - 2u);
-        p7Copy(lineBuf, gFormattedScanBuf + ls, llen);
+        wcnCopy(lineBuf, gFormattedScanBuf + ls, llen);
         lineBuf[llen] = '\n';
         lineBuf[llen + 1u] = '\0';
         IOLog("%s", lineBuf);
@@ -4233,7 +4233,7 @@ static int runStageW2ScanOnBar(
     /* Live Hardware Association, WPA2-PSK 4-Way Handshake & Data Plane Helpers */
     auto sendWmiBuf = [&](const uint8_t *pkt, size_t len) -> bool {
         if (!pkt || len == 0u || len > sizeof(txPkt)) return false;
-        p7Copy(txPkt, pkt, len);
+        wcnCopy(txPkt, pkt, len);
         return htcSendWmi(txPkt, len);
     };
     auto sendMgmtFrame = [&](const uint8_t *frame, size_t len, uint32_t freq_mhz) -> uint32_t {
@@ -4241,8 +4241,8 @@ static int runStageW2ScanOnBar(
         const uint32_t slot = (gDp.mgmt_next_slot++) % kWifiMgmtTxBufCount;
         uint8_t *dstVa = gDp.mgmt_tx_va + static_cast<size_t>(slot) * kWifiBufStride;
         const uint64_t dstIova = gDp.mgmt_tx_iova + static_cast<uint64_t>(slot) * kWifiBufStride;
-        p7Copy(dstVa, frame, len);
-        p7CacheCleanInv(dstVa, len);
+        wcnCopy(dstVa, frame, len);
+        wcnCacheCleanInv(dstVa, len);
         const uint32_t descId = ++gWifiAssoc.mgmt_desc_seq;
         const size_t ml = tb376fc_wcn_wmi_mgmt_tx_send(
             gWmi.htc_wmi_ep, 0u, descId, freq_mhz, dstIova, frame, len, txPkt, sizeof(txPkt));
@@ -4285,7 +4285,7 @@ static int runStageW2ScanOnBar(
         const uint16_t rxDeauthReason = gWifiAssoc.deauth_rx_reason;
         const bool psWasActive = (gWifiPsRt.ps.wmi_ps_active != 0u);
         uint8_t prevBssid[6];
-        p7Copy(prevBssid, gWifiAssoc.bssid, 6u);
+        wcnCopy(prevBssid, gWifiAssoc.bssid, 6u);
         gWifiAssoc.connected = false;
         gWifiAssoc.deauth_rx_seen = false;
         gWifiAssoc.bmiss_disconnect_seen = false;
@@ -4513,9 +4513,9 @@ static int runStageW2ScanOnBar(
                                 const uint8_t *req_pmk, uint32_t req_pmk_len,
                                 const char *req_pass, uint32_t req_pass_len) -> bool {
         char ssidLog[36];
-        p7Zero(ssidLog, sizeof(ssidLog));
+        wcnZero(ssidLog, sizeof(ssidLog));
         const uint8_t logLen = (req_ssid_len <= 32u) ? req_ssid_len : 32u;
-        if (req_ssid && logLen > 0u) p7Copy(ssidLog, req_ssid, logLen);
+        if (req_ssid && logLen > 0u) wcnCopy(ssidLog, req_ssid, logLen);
         const bool fatalNow = checkWpssFatal("assoc_start");
         if (!fatalNow || tb376fc_wifi_ps_allow_fatal_log(wifiNowMs(), &lastFatalAssocLogMs)) {
             IOLog("[tb376fc-wifi] ASSOCIATE start ssid=\"%s\" pmk_len=%u pass_len=%u dp=%u\n",
@@ -4550,8 +4550,8 @@ static int runStageW2ScanOnBar(
             if (hasReqBssid) {
                 for (uint32_t i = 0u; i < gScanTbl.count; ++i) {
                     const Tb376fcWifiApEntry *c = &gScanTbl.aps[i];
-                    if (p7Cmp(c->bssid, req_bssid, 6u) == 0) {
-                        p7Copy(&ap, c, sizeof(ap));
+                    if (wcnCmp(c->bssid, req_bssid, 6u) == 0) {
+                        wcnCopy(&ap, c, sizeof(ap));
                         foundAp = true;
                         break;
                     }
@@ -4563,7 +4563,7 @@ static int runStageW2ScanOnBar(
                 for (uint32_t i = 0u; i < gScanTbl.count; ++i) {
                     const Tb376fcWifiApEntry *c = &gScanTbl.aps[i];
                     if (c->ssid_len == req_ssid_len &&
-                        p7Cmp(c->ssid_raw, req_ssid, req_ssid_len) == 0) {
+                        wcnCmp(c->ssid_raw, req_ssid, req_ssid_len) == 0) {
                         tb376fc_wifi_band_picker_consider(&picker, i, c->freq_mhz, c->rssi_dbm);
                     }
                 }
@@ -4573,7 +4573,7 @@ static int runStageW2ScanOnBar(
                 if (!deferForBandLock) {
                     const uint32_t bestIdx = tb376fc_wifi_band_picker_finish(&picker, wifiBandMode);
                     if (bestIdx < gScanTbl.count) {
-                        p7Copy(&ap, &gScanTbl.aps[bestIdx], sizeof(ap));
+                        wcnCopy(&ap, &gScanTbl.aps[bestIdx], sizeof(ap));
                         foundAp = true;
                     }
                 }
@@ -4613,10 +4613,10 @@ static int runStageW2ScanOnBar(
                              ap.security == TB376FC_WIFI_SEC_WPA2_WPA3 ||
                              ap.rsn_ie_len >= 20u);
         uint8_t pmk[32];
-        p7Zero(pmk, sizeof(pmk));
+        wcnZero(pmk, sizeof(pmk));
         if (isWpa2) {
             if (req_pmk && req_pmk_len == 32u) {
-                p7Copy(pmk, req_pmk, 32u);
+                wcnCopy(pmk, req_pmk, 32u);
             } else if (req_pass && req_pass_len >= 8u && req_pass_len <= 63u) {
                 (void)tb376fc_wifi_wpa2_derive_pmk(
                     req_pass, req_pass_len, ap.ssid_raw, ap.ssid_len, pmk);
@@ -4634,9 +4634,9 @@ static int runStageW2ScanOnBar(
                 tb376fc_wifi_build_wpa2_rsn_ie(ap.rsn_ie, ap.rsn_ie_len, staRsnIe));
         }
 
-        p7Copy(gWifiAssoc.bssid, ap.bssid, 6u);
-        p7Zero(gWifiAssoc.ssid, sizeof(gWifiAssoc.ssid));
-        if (ap.ssid_len > 0u) p7Copy(gWifiAssoc.ssid, ap.ssid_raw, ap.ssid_len);
+        wcnCopy(gWifiAssoc.bssid, ap.bssid, 6u);
+        wcnZero(gWifiAssoc.ssid, sizeof(gWifiAssoc.ssid));
+        if (ap.ssid_len > 0u) wcnCopy(gWifiAssoc.ssid, ap.ssid_raw, ap.ssid_len);
         gWifiAssoc.ssid_len = ap.ssid_len;
         gWifiAssoc.freq_mhz = ap.freq_mhz;
         gWifiAssoc.channel = ap.channel;
@@ -4645,7 +4645,7 @@ static int runStageW2ScanOnBar(
         gWifiAssoc.ap_capab = ap.capab_info;
         gWifiAssoc.is_wpa2 = isWpa2;
         gWifiAssoc.pmf_en = ap.pmf_required;
-        p7Copy(gWifiAssoc.rsn_ie, staRsnIe, staRsnLen);
+        wcnCopy(gWifiAssoc.rsn_ie, staRsnIe, staRsnLen);
         gWifiAssoc.rsn_ie_len = staRsnLen;
         gDpRxDiagBudget = 16u;
         gDpTxDiagBudget = 12u;
@@ -4655,7 +4655,7 @@ static int runStageW2ScanOnBar(
          *    wma_pre_vdev_start_setup STA sequence!) */
         cl = tb376fc_wcn_wmi_peer_create(gWmi.htc_wmi_ep, 0u, ap.bssid, 0u, txPkt, sizeof(txPkt));
         if (cl == 0u || !htcSendWmi(txPkt, cl)) {
-            p7Zero(pmk, sizeof(pmk));
+            wcnZero(pmk, sizeof(pmk));
             assocVerbose = false;
             commitAssocFailToA11(TB376FC_A11_ASSOC_RES_UNSPEC_FAIL, 1u);
             return false;
@@ -4693,7 +4693,7 @@ static int runStageW2ScanOnBar(
             gWmi.htc_wmi_ep, 0u, ap.freq_mhz, ap.beacon_int_tu, 1u, gWifiAssoc.pmf_en,
             ap.ssid_raw, ap.ssid_len, txPkt, sizeof(txPkt));
         if (cl == 0u || !htcSendWmi(txPkt, cl)) {
-            p7Zero(pmk, sizeof(pmk));
+            wcnZero(pmk, sizeof(pmk));
             teardownLiveAssoc(false);
             assocVerbose = false;
             commitAssocFailToA11(TB376FC_A11_ASSOC_RES_UNSPEC_FAIL, 1u);
@@ -4705,7 +4705,7 @@ static int runStageW2ScanOnBar(
                   gWifiAssoc.vdev_start_resp_seen ? 1u : 0u, gWifiAssoc.vdev_start_status,
                   wmiTxCredits, ap.freq_mhz);
             dumpCeState("VDEV_START timeout");
-            p7Zero(pmk, sizeof(pmk));
+            wcnZero(pmk, sizeof(pmk));
             teardownLiveAssoc(false);
             assocVerbose = false;
             commitAssocFailToA11(TB376FC_A11_ASSOC_RES_TIMEOUT, 1u);
@@ -4739,7 +4739,7 @@ static int runStageW2ScanOnBar(
             IOLog("[tb376fc-wifi] 802.11 Auth failed seen=%u st=%u cred=%u\n",
                   gWifiAssoc.auth_resp_seen ? 1u : 0u, gWifiAssoc.auth_resp_status, wmiTxCredits);
             dumpCeState("Auth timeout");
-            p7Zero(pmk, sizeof(pmk));
+            wcnZero(pmk, sizeof(pmk));
             teardownLiveAssoc(false);
             assocVerbose = false;
             commitAssocFailToA11(TB376FC_A11_ASSOC_RES_TIMEOUT, gWifiAssoc.auth_resp_status);
@@ -4762,7 +4762,7 @@ static int runStageW2ScanOnBar(
             IOLog("[tb376fc-wifi] 802.11 Assoc failed seen=%u st=%u cred=%u\n",
                   gWifiAssoc.assoc_resp_seen ? 1u : 0u, gWifiAssoc.assoc_resp_status, wmiTxCredits);
             dumpCeState("Assoc timeout");
-            p7Zero(pmk, sizeof(pmk));
+            wcnZero(pmk, sizeof(pmk));
             teardownLiveAssoc(false);
             assocVerbose = false;
             commitAssocFailToA11(TB376FC_A11_ASSOC_RES_UNSPEC_FAIL, gWifiAssoc.assoc_resp_status);
@@ -4791,8 +4791,8 @@ static int runStageW2ScanOnBar(
             tb376fc_wifi_4way_init(
                 &gWifiAssoc.fourway, gWmi.sta_mac, ap.bssid, pmk, staRsnIe, staRsnLen, seedRand);
             tb376fc_wifi_4way_set_snonce(&gWifiAssoc.fourway, snonceRand);
-            p7Zero(snonceRand, sizeof(snonceRand));
-            p7Zero(pmk, sizeof(pmk));
+            wcnZero(snonceRand, sizeof(snonceRand));
+            wcnZero(pmk, sizeof(pmk));
             uint32_t eapolAct = 0u;
             gWifiAssoc.deauth_rx_seen = false;
             gWifiAssoc.bmiss_disconnect_seen = false;
@@ -4859,7 +4859,7 @@ static int runStageW2ScanOnBar(
         gDpTxDiagBudget = 12u;
         gDpTxcDiagBudget = 12u;
         gAssoc.state = TB376FC_WIFI_ASSOC_LINK_UP;
-        p7Copy(gAssoc.bssid, ap.bssid, 6u);
+        wcnCopy(gAssoc.bssid, ap.bssid, 6u);
         gAssoc.freq_mhz = ap.freq_mhz;
         gAssoc.channel = ap.channel;
 
@@ -4875,15 +4875,15 @@ static int runStageW2ScanOnBar(
         /* Immediate post-key CCMP TX self-check (42B RFC 5227 ARP Probe with real STA MAC) */
         {
             uint8_t arpProbe[42];
-            p7Zero(arpProbe, sizeof(arpProbe));
+            wcnZero(arpProbe, sizeof(arpProbe));
             for (size_t i = 0u; i < 6u; ++i) arpProbe[i] = 0xffu;
-            p7Copy(arpProbe + 6u, gWmi.sta_mac, 6u);
+            wcnCopy(arpProbe + 6u, gWmi.sta_mac, 6u);
             arpProbe[12] = 0x08u; arpProbe[13] = 0x06u; /* EtherType ARP */
             arpProbe[15] = 0x01u;                       /* HTYPE Ethernet */
             arpProbe[16] = 0x08u; arpProbe[17] = 0x00u; /* PTYPE IPv4 */
             arpProbe[18] = 0x06u; arpProbe[19] = 0x04u; /* HLEN=6, PLEN=4 */
             arpProbe[21] = 0x01u;                       /* OPER Request */
-            p7Copy(arpProbe + 22u, gWmi.sta_mac, 6u);   /* SHA = STA MAC */
+            wcnCopy(arpProbe + 22u, gWmi.sta_mac, 6u);   /* SHA = STA MAC */
             (void)dpSendEthFrame(bar_va, arpProbe, sizeof(arpProbe), 0u);
         }
         return true;
@@ -4918,7 +4918,7 @@ static int runStageW2ScanOnBar(
               gWmi.sta_mac[0], gWmi.sta_mac[1], gWmi.sta_mac[2],
               gWmi.sta_mac[3], gWmi.sta_mac[4], gWmi.sta_mac[5]);
 
-        /* Track A1 Tier-2B power-save callbacks bound to this service loop's WMI/HTC context */
+        /* Standby Tier-2B power-save callbacks bound to this service loop's WMI/HTC context */
         struct WifiPsLoopGlue {
             decltype(&htcSendWmi) send_wmi_fn;
             decltype(&drainWmiMs) drain_wmi_fn;
@@ -4929,7 +4929,7 @@ static int runStageW2ScanOnBar(
         } psGlue = { &htcSendWmi, &drainWmiMs, &recordWifiDiag, &idlePsDisabled, txPkt, sizeof(txPkt) };
 
         Tb376fcWifiPsOps psOps;
-        p7Zero(&psOps, sizeof(psOps));
+        wcnZero(&psOps, sizeof(psOps));
         psOps.ctx = &psGlue;
         psOps.send_wmi_ps_param = [](void *ctx, uint32_t vdev_id, uint32_t param_id, uint32_t param_val) -> bool {
             WifiPsLoopGlue *gl = static_cast<WifiPsLoopGlue *>(ctx);
@@ -4981,8 +4981,8 @@ static int runStageW2ScanOnBar(
                 __atomic_load_n(&gDp.tx_completed, __ATOMIC_RELAXED)) {
                 return false;
             }
-            p7DsbSy();
-            auto ceRxHasWork = [](const P7CeRxPipe *p) -> bool {
+            wcnDsbSy();
+            auto ceRxHasWork = [](const WcnCeRxPipe *p) -> bool {
                 if (!p || !p->shadow_stat_hp_va) return false;
                 const uint32_t sh = *p->shadow_stat_hp_va;
                 const uint32_t rd = p->nentries * 4u;
@@ -5066,7 +5066,7 @@ static int runStageW2ScanOnBar(
             if (gWifiPsRt.ps.mode != TB376FC_WIFI_PS_MODE_OFF) {
                 const uint32_t prevPsState = gWifiPsRt.ps.fsm_state;
                 Tb376fcWifiPsInput psIn;
-                p7Zero(&psIn, sizeof(psIn));
+                wcnZero(&psIn, sizeof(psIn));
                 psIn.now_ms = loopNowMs;
                 psIn.panel_powered = panelOn;
                 psIn.s2idle_state = s2State;
@@ -5151,28 +5151,28 @@ static int runStageW2ScanOnBar(
                     lastLinkOnPokeMs = wifiNowMs();
                     linkOnPokes = 0u;
                 }
-                p7Zero(reqPmk, sizeof(reqPmk));
-                p7Zero(reqPass, sizeof(reqPass));
+                wcnZero(reqPmk, sizeof(reqPmk));
+                wcnZero(reqPass, sizeof(reqPass));
             } else if (__atomic_load_n(&gPendingKctlConnect, __ATOMIC_ACQUIRE) != 0u) {
                 uint8_t kctlSsidLocal[33];
                 uint8_t kctlPskLocal[65];
                 uint8_t kctlSsidLenLocal = 0u;
                 uint8_t kctlPskLenLocal = 0u;
                 bool hasKctlConnect = false;
-                p7Zero(kctlSsidLocal, sizeof(kctlSsidLocal));
-                p7Zero(kctlPskLocal, sizeof(kctlPskLocal));
+                wcnZero(kctlSsidLocal, sizeof(kctlSsidLocal));
+                wcnZero(kctlPskLocal, sizeof(kctlPskLocal));
                 lockStateSpin();
                 if (__atomic_load_n(&gPendingKctlConnect, __ATOMIC_RELAXED) != 0u) {
                     hasKctlConnect = true;
                     kctlSsidLenLocal = gKctlSsidLen;
                     kctlPskLenLocal = gKctlPskLen;
                     if (kctlSsidLenLocal > 0u && kctlSsidLenLocal <= 32u) {
-                        p7Copy(kctlSsidLocal, gKctlSsid, kctlSsidLenLocal);
+                        wcnCopy(kctlSsidLocal, gKctlSsid, kctlSsidLenLocal);
                     }
                     if (kctlPskLenLocal > 0u && kctlPskLenLocal <= 64u) {
-                        p7Copy(kctlPskLocal, gKctlPsk, kctlPskLenLocal);
+                        wcnCopy(kctlPskLocal, gKctlPsk, kctlPskLenLocal);
                     }
-                    p7Zero(gKctlPsk, sizeof(gKctlPsk));
+                    wcnZero(gKctlPsk, sizeof(gKctlPsk));
                     gKctlPskLen = 0u;
                     __atomic_store_n(&gPendingKctlConnect, 0u, __ATOMIC_RELEASE);
                 }
@@ -5188,7 +5188,7 @@ static int runStageW2ScanOnBar(
                         lastLinkOnPokeMs = wifiNowMs();
                         linkOnPokes = 0u;
                     }
-                    p7Zero(kctlPskLocal, sizeof(kctlPskLocal));
+                    wcnZero(kctlPskLocal, sizeof(kctlPskLocal));
                 }
             }
 
@@ -5259,8 +5259,8 @@ static int runStageW2ScanOnBar(
                     lastDhcpPollMs = nowMs;
                     uint8_t curIp[4] = { 0u, 0u, 0u, 0u };
                     if (tb376fc_wifi_get_en1_ipv4(getWifiEn1Ifp(), curIp)) {
-                        if (!gWifiAssoc.dhcp_ip_logged || p7Cmp(curIp, gWifiAssoc.en1_ip, 4u) != 0) {
-                            p7Copy(gWifiAssoc.en1_ip, curIp, 4u);
+                        if (!gWifiAssoc.dhcp_ip_logged || wcnCmp(curIp, gWifiAssoc.en1_ip, 4u) != 0) {
+                            wcnCopy(gWifiAssoc.en1_ip, curIp, 4u);
                             gWifiAssoc.dhcp_ip_logged = true;
                             const uint32_t ipPacked =
                                 (static_cast<uint32_t>(curIp[0]) << 24) |
@@ -5421,21 +5421,21 @@ static kern_ctl_ref gWifiKctlRef = nullptr;
 static ifnet_t gWifiEn1Ifp = nullptr;
 static uint32_t gStartOnce = 0u;
 
-static errno_t p7KctlConnect(kern_ctl_ref, struct sockaddr_ctl *, void **unitinfo) {
+static errno_t wcnKctlConnect(kern_ctl_ref, struct sockaddr_ctl *, void **unitinfo) {
     if (unitinfo) *unitinfo = nullptr;
     return 0;
 }
 
-static errno_t p7KctlDisconnect(kern_ctl_ref, u_int32_t, void *) {
+static errno_t wcnKctlDisconnect(kern_ctl_ref, u_int32_t, void *) {
     return 0;
 }
 
-static errno_t p7KctlSend(kern_ctl_ref, u_int32_t, void *, mbuf_t m, int) {
+static errno_t wcnKctlSend(kern_ctl_ref, u_int32_t, void *, mbuf_t m, int) {
     if (m) mbuf_freem(m);
     return 0;
 }
 
-static errno_t p7KctlGetOpt(kern_ctl_ref, u_int32_t, void *, int opt, void *data, size_t *len) {
+static errno_t wcnKctlGetOpt(kern_ctl_ref, u_int32_t, void *, int opt, void *data, size_t *len) {
     if (!len) return EINVAL;
     if (opt == TB376FC_WIFI_KCTL_OPT_STATUS) {
         const size_t need = sizeof(Tb376fcWifiStatusSnapshot);
@@ -5443,7 +5443,7 @@ static errno_t p7KctlGetOpt(kern_ctl_ref, u_int32_t, void *, int opt, void *data
         if (*len < need) return EMSGSIZE;
         Tb376fcWifiStatusSnapshot snap;
         (void)tb376fc_wifi_get_status(&snap);
-        p7Copy(data, &snap, need);
+        wcnCopy(data, &snap, need);
         *len = need;
         return 0;
     }
@@ -5460,7 +5460,7 @@ static errno_t p7KctlGetOpt(kern_ctl_ref, u_int32_t, void *, int opt, void *data
         const size_t need = static_cast<size_t>(gScanTbl.count) * sizeof(Tb376fcWifiApEntry);
         if (!data) { unlockStateSpin(); *len = need; return 0; }
         if (*len < need) { unlockStateSpin(); return EMSGSIZE; }
-        if (need > 0u) p7Copy(data, gScanTbl.aps, need);
+        if (need > 0u) wcnCopy(data, gScanTbl.aps, need);
         unlockStateSpin();
         *len = need;
         return 0;
@@ -5471,14 +5471,14 @@ static errno_t p7KctlGetOpt(kern_ctl_ref, u_int32_t, void *, int opt, void *data
         const size_t need = sizeof(Tb376fcWifiDiagRing);
         if (!data) { *len = need; return 0; }
         if (*len < need) return EMSGSIZE;
-        p7Copy(data, r, need);
+        wcnCopy(data, r, need);
         *len = need;
         return 0;
     }
     return ENOPROTOOPT;
 }
 
-static errno_t p7KctlSetOpt(kern_ctl_ref, u_int32_t, void *, int opt, void *data, size_t len) {
+static errno_t wcnKctlSetOpt(kern_ctl_ref, u_int32_t, void *, int opt, void *data, size_t len) {
     if (opt == 4) { /* TB376FC_WIFI_KCTL_OPT_CONNECT: [0]=ssid_len [1]=psk_len [2..33]=ssid [34..97]=psk */
         if (!data || len < 98u) return EINVAL;
         const uint8_t *b = static_cast<const uint8_t *>(data);
@@ -5486,11 +5486,11 @@ static errno_t p7KctlSetOpt(kern_ctl_ref, u_int32_t, void *, int opt, void *data
         const uint8_t pl = b[1];
         if (sl == 0u || sl > 32u || pl > 64u) return EINVAL;
         lockStateSpin();
-        p7Zero(gKctlSsid, sizeof(gKctlSsid));
-        p7Zero(gKctlPsk, sizeof(gKctlPsk));
-        p7Copy(gKctlSsid, b + 2u, sl);
+        wcnZero(gKctlSsid, sizeof(gKctlSsid));
+        wcnZero(gKctlPsk, sizeof(gKctlPsk));
+        wcnCopy(gKctlSsid, b + 2u, sl);
         gKctlSsidLen = sl;
-        if (pl > 0u) p7Copy(gKctlPsk, b + 34u, pl);
+        if (pl > 0u) wcnCopy(gKctlPsk, b + 34u, pl);
         gKctlPskLen = pl;
         __atomic_store_n(&gPendingKctlConnect, 1u, __ATOMIC_RELEASE);
         unlockStateSpin();
@@ -5508,22 +5508,22 @@ static errno_t p7KctlSetOpt(kern_ctl_ref, u_int32_t, void *, int opt, void *data
 static void registerWifiKctl(void) {
     if (gWifiKctlRef != nullptr) return;
     struct kern_ctl_reg reg;
-    p7Zero(&reg, sizeof(reg));
+    wcnZero(&reg, sizeof(reg));
     strlcpy(reg.ctl_name, TB376FC_WIFI_KCTL_NAME, sizeof(reg.ctl_name));
     reg.ctl_flags = CTL_FLAG_PRIVILEGED;
     reg.ctl_sendsize = 65536u;
     reg.ctl_recvsize = 65536u;
-    reg.ctl_connect = p7KctlConnect;
-    reg.ctl_disconnect = p7KctlDisconnect;
-    reg.ctl_send = p7KctlSend;
-    reg.ctl_getopt = p7KctlGetOpt;
-    reg.ctl_setopt = p7KctlSetOpt;
+    reg.ctl_connect = wcnKctlConnect;
+    reg.ctl_disconnect = wcnKctlDisconnect;
+    reg.ctl_send = wcnKctlSend;
+    reg.ctl_getopt = wcnKctlGetOpt;
+    reg.ctl_setopt = wcnKctlSetOpt;
     (void)ctl_register(&reg, &gWifiKctlRef);
 }
 
 /* ========================================================================== */
 /* Native Settings -> Wi-Fi (Apple80211 + KEV_IEEE80211 + en1) State   */
-/* Gated strictly on tb376fc-wifi-settings=1 (default 0 = identical P7)       */
+/* Gated strictly on tb376fc-wifi-settings=1 (default 0 = legacy behavior)    */
 /* ========================================================================== */
 static uint32_t gWifiSettingsEnabled = 0u;
 static Tb376fcWifiA11State *gA11 = nullptr;
@@ -5783,27 +5783,27 @@ static bool consumePendingAssocReq(
     if (__atomic_exchange_n(&gPendingAssocEv, 0u, __ATOMIC_ACQ_REL) == 0u) {
         return false;
     }
-    p7Zero(out_ssid, 32u);
-    p7Zero(out_bssid, 6u);
-    p7Zero(out_pmk, 32u);
-    p7Zero(out_pass, 65u);
+    wcnZero(out_ssid, 32u);
+    wcnZero(out_bssid, 6u);
+    wcnZero(out_pmk, 32u);
+    wcnZero(out_pass, 65u);
     *out_ssid_len = 0u;
     *out_pmk_len = 0u;
     *out_pass_len = 0u;
     if (!gA11 || !gA11StateLock) return false;
     IOLockLock(gA11StateLock);
     const uint8_t sl = (gA11->pending_assoc.ssid_len <= 32u) ? gA11->pending_assoc.ssid_len : 32u;
-    if (sl > 0u) p7Copy(out_ssid, gA11->pending_assoc.ssid, sl);
+    if (sl > 0u) wcnCopy(out_ssid, gA11->pending_assoc.ssid, sl);
     *out_ssid_len = sl;
     if (gA11->pending_assoc.has_bssid) {
-        p7Copy(out_bssid, gA11->pending_assoc.bssid, 6u);
+        wcnCopy(out_bssid, gA11->pending_assoc.bssid, 6u);
     }
     if (gA11->pending_assoc.has_pmk) {
-        p7Copy(out_pmk, gA11->pending_assoc.pmk, 32u);
+        wcnCopy(out_pmk, gA11->pending_assoc.pmk, 32u);
         *out_pmk_len = 32u;
     }
     const uint32_t pl = (gA11->pending_assoc.passphrase_len <= 64u) ? gA11->pending_assoc.passphrase_len : 64u;
-    if (pl > 0u) p7Copy(out_pass, gA11->pending_assoc.passphrase, pl);
+    if (pl > 0u) wcnCopy(out_pass, gA11->pending_assoc.passphrase, pl);
     *out_pass_len = pl;
     IOLockUnlock(gA11StateLock);
     return (sl > 0u || (out_bssid[0] | out_bssid[1] | out_bssid[2] | out_bssid[3] | out_bssid[4] | out_bssid[5]) != 0u);
@@ -5840,10 +5840,10 @@ static void commitAssocSuccessToA11(
     const uint8_t *rsn_ie, uint8_t rsn_ie_len, uint32_t cipher) {
     if (!gWifiSettingsEnabled || !gA11 || !gA11StateLock) return;
     Tb376fcWifiA11Ap a11Ap;
-    p7Zero(&a11Ap, sizeof(a11Ap));
-    if (bssid) p7Copy(a11Ap.bssid, bssid, 6u);
+    wcnZero(&a11Ap, sizeof(a11Ap));
+    if (bssid) wcnCopy(a11Ap.bssid, bssid, 6u);
     a11Ap.ssid_len = (ssid_len <= 32u) ? ssid_len : 32u;
-    if (ssid && a11Ap.ssid_len > 0u) p7Copy(a11Ap.ssid, ssid, a11Ap.ssid_len);
+    if (ssid && a11Ap.ssid_len > 0u) wcnCopy(a11Ap.ssid, ssid, a11Ap.ssid_len);
     a11Ap.channel = channel;
     a11Ap.band_5ghz = band_5ghz;
     a11Ap.security = (cipher != 0u) ? 3u : 0u; /* WPA2-PSK or OPEN */
@@ -5851,7 +5851,7 @@ static void commitAssocSuccessToA11(
     a11Ap.beacon_int_tu = 100u;
     a11Ap.capab_info = (cipher != 0u) ? 0x0431u : 0x0421u;
     a11Ap.rsn_ie_len = (rsn_ie && rsn_ie_len <= sizeof(a11Ap.rsn_ie)) ? rsn_ie_len : 0u;
-    if (a11Ap.rsn_ie_len > 0u) p7Copy(a11Ap.rsn_ie, rsn_ie, a11Ap.rsn_ie_len);
+    if (a11Ap.rsn_ie_len > 0u) wcnCopy(a11Ap.rsn_ie, rsn_ie, a11Ap.rsn_ie_len);
 
     uint8_t linkUp[TB376FC_A11_LINK_CHANGED_BYTES];
     uint8_t suppEv[TB376FC_A11_SUPPLICANT_BYTES];
@@ -5906,9 +5906,9 @@ static void markDisconnectedToA11(bool ap_initiated, uint32_t reason, const uint
     if (ap_initiated || gA11->last_deauth_valid == 0u) {
         gA11->last_deauth_reason = static_cast<int32_t>(reason);
         if (bssid) {
-            p7Copy(gA11->last_deauth_bssid, bssid, 6u);
+            wcnCopy(gA11->last_deauth_bssid, bssid, 6u);
         } else {
-            p7Zero(gA11->last_deauth_bssid, 6u);
+            wcnZero(gA11->last_deauth_bssid, 6u);
         }
         gA11->last_deauth_valid = 1u;
     }
@@ -5946,9 +5946,9 @@ static void postWifiKevEvent(uint32_t event_code, const void *payload, uint32_t 
      *    treats 4-byte M_ASSOC_DONE payload as raw errno (1=EPERM!), whereas 0-byte
      *    M_ASSOC_DONE triggers clean GET IOC_21 lookup -> convert_ioc21_result(1)=0. */
     struct kev_msg msg;
-    p7Zero(&msg, sizeof(msg));
+    wcnZero(&msg, sizeof(msg));
     char ifname[16];
-    p7Zero(ifname, sizeof(ifname));
+    wcnZero(ifname, sizeof(ifname));
     ifname[0] = 'e';
     ifname[1] = 'n';
     ifname[2] = '1';
@@ -6020,7 +6020,7 @@ static void syncScanTblToA11(const uint8_t *live_mac) {
     Tb376fcWifiA11Ap *tmpAps = static_cast<Tb376fcWifiA11Ap *>(
         IOMallocData(sizeof(Tb376fcWifiA11Ap) * TB376FC_A11_MAX_APS));
     if (!tmpAps) return;
-    p7Zero(tmpAps, sizeof(Tb376fcWifiA11Ap) * TB376FC_A11_MAX_APS);
+    wcnZero(tmpAps, sizeof(Tb376fcWifiA11Ap) * TB376FC_A11_MAX_APS);
 
     uint32_t cnt = 0u;
     lockStateSpin();
@@ -6028,9 +6028,9 @@ static void syncScanTblToA11(const uint8_t *live_mac) {
     for (uint32_t i = 0u; i < n; ++i) {
         const Tb376fcWifiApEntry *s = &gScanTbl.aps[i];
         Tb376fcWifiA11Ap *d = &tmpAps[cnt];
-        p7Copy(d->bssid, s->bssid, 6u);
+        wcnCopy(d->bssid, s->bssid, 6u);
         d->ssid_len = (s->ssid_len <= 32u) ? s->ssid_len : 32u;
-        if (d->ssid_len > 0u) p7Copy(d->ssid, s->ssid_raw, d->ssid_len);
+        if (d->ssid_len > 0u) wcnCopy(d->ssid, s->ssid_raw, d->ssid_len);
         d->channel = s->channel;
         d->band_5ghz = s->band_5ghz;
         d->security = static_cast<uint8_t>(s->security);
@@ -6038,7 +6038,7 @@ static void syncScanTblToA11(const uint8_t *live_mac) {
         d->beacon_int_tu = s->beacon_int_tu;
         d->capab_info = s->capab_info;
         d->rsn_ie_len = (s->rsn_ie_len <= sizeof(d->rsn_ie)) ? s->rsn_ie_len : static_cast<uint8_t>(sizeof(d->rsn_ie));
-        if (d->rsn_ie_len > 0u) p7Copy(d->rsn_ie, s->rsn_ie, d->rsn_ie_len);
+        if (d->rsn_ie_len > 0u) wcnCopy(d->rsn_ie, s->rsn_ie, d->rsn_ie_len);
         ++cnt;
     }
     unlockStateSpin();
@@ -6151,7 +6151,7 @@ static errno_t wifiSetBpfTap(ifnet_t /*ifp*/, bpf_tap_mode mode, bpf_packet_func
     return 0;
 }
 
-static errno_t p7En1Output(ifnet_t ifp, mbuf_t m) {
+static errno_t wcnEn1Output(ifnet_t ifp, mbuf_t m) {
     if (m) {
         const size_t n = mbuf_pkthdr_len(m);
         bpf_packet_func tap = gA80211BpfTapFn;
@@ -6218,7 +6218,7 @@ static errno_t handleApple80211Ioctl(bool is_set, void *data) {
                     return crc;
                 }
             } else {
-                p7Zero(kbuf, req_len);
+                wcnZero(kbuf, req_len);
             }
         } else if (is_set && req_type == TB376FC_A11_IOC_SET_PROPERTY) {
             /* Binary property plists > 6 KiB accepted without copyin */
@@ -6383,7 +6383,7 @@ extern "C" int tb376fc_wifi_iouc_ioctl(
 #define IFM_IEEE80211 0x00000080
 #endif
 
-static errno_t p7En1Ioctl(ifnet_t ifp, unsigned long cmd, void *data) {
+static errno_t wcnEn1Ioctl(ifnet_t ifp, unsigned long cmd, void *data) {
     if (cmd == TB376FC_SIOCGA80211) {
         return handleApple80211Ioctl(false, data);
     }
@@ -6437,7 +6437,7 @@ static errno_t p7En1Ioctl(ifnet_t ifp, unsigned long cmd, void *data) {
         if (!ifr || ifr->ifr_addr.sa_len != 6u) return EINVAL;
         const bool hwMacValid = (gWmi.sta_mac[0] | gWmi.sta_mac[1] | gWmi.sta_mac[2] |
                                  gWmi.sta_mac[3] | gWmi.sta_mac[4] | gWmi.sta_mac[5]) != 0u;
-        if (hwMacValid && p7Cmp(ifr->ifr_addr.sa_data, gWmi.sta_mac, 6u) != 0) {
+        if (hwMacValid && wcnCmp(ifr->ifr_addr.sa_data, gWmi.sta_mac, 6u) != 0) {
             static volatile uint32_t gLladdrRejLog = 4u;
             if (__atomic_load_n(&gLladdrRejLog, __ATOMIC_RELAXED) > 0u) {
                 __atomic_fetch_sub(&gLladdrRejLog, 1u, __ATOMIC_RELAXED);
@@ -6477,7 +6477,7 @@ static void attachWifiEn1Interface(const uint8_t mac[6]) {
         }
     }
     struct ifnet_init_eparams ep;
-    p7Zero(&ep, sizeof(ep));
+    wcnZero(&ep, sizeof(ep));
     ep.ver = IFNET_INIT_CURRENT_VERSION;
     ep.len = sizeof(ep);
     ep.flags = gWifiSettingsEnabled ? (IFNET_INIT_LEGACY | IFNET_INIT_NX_NOAUTO) : IFNET_INIT_LEGACY;
@@ -6488,8 +6488,8 @@ static void attachWifiEn1Interface(const uint8_t mac[6]) {
     if (gWifiSettingsEnabled) {
         ep.subfamily = IFNET_SUBFAMILY_WIFI;
     }
-    ep.output = p7En1Output;
-    ep.ioctl = p7En1Ioctl;
+    ep.output = wcnEn1Output;
+    ep.ioctl = wcnEn1Ioctl;
     ep.demux = ether_demux;
     ep.add_proto = ether_add_proto;
     ep.del_proto = ether_del_proto;
@@ -6559,7 +6559,7 @@ static Tb376fcWifiBootMode queryLiveBootMode(void) {
     }
     (void)tb376fc_wifi_extract_boot_arg_str(
         cmdline, "tb376fc-wifi-psk", gAssoc.passphrase, sizeof(gAssoc.passphrase));
-    gAssoc.passphrase_len = static_cast<uint8_t>(p7StrLen(gAssoc.passphrase));
+    gAssoc.passphrase_len = static_cast<uint8_t>(wcnStrLen(gAssoc.passphrase));
     Tb376fcWifiBootMode mode = tb376fc_wifi_resolve_boot_mode(cmdline);
     if (gWifiSettingsEnabled && mode < TB376FC_WIFI_MODE_STAGE3) {
         mode = TB376FC_WIFI_MODE_STAGE3;
@@ -6567,18 +6567,18 @@ static Tb376fcWifiBootMode queryLiveBootMode(void) {
     return mode;
 }
 
-static P7DmaBuf gPtPoolDma;
-static P7DmaBuf gPhyUcodeDma;
-static P7DmaBuf gAuxUcodeDma;
-static P7DmaBuf gMetaDma;
-static P7DmaBuf gCePoolDma;
-static P7DmaBuf gHostMemDmas[TB376FC_WIFI_MAX_HOST_MEM_CHUNKS];
+static WcnDmaBuf gPtPoolDma;
+static WcnDmaBuf gPhyUcodeDma;
+static WcnDmaBuf gAuxUcodeDma;
+static WcnDmaBuf gMetaDma;
+static WcnDmaBuf gCePoolDma;
+static WcnDmaBuf gHostMemDmas[TB376FC_WIFI_MAX_HOST_MEM_CHUNKS];
 static uint32_t gHostMemDmaCnt = 0u;
-static P7DmaBuf gCeRingDma;
-static P7MmioWin gCeRingNcWin;
+static WcnDmaBuf gCeRingDma;
+static WcnMmioWin gCeRingNcWin;
 static Tb376fcIpc2SmmuDomain gCb10Dom;
-static P7GlinkQrtrCtx gGlinkQrtr;
-static P7MmioWin gBarWin;
+static WcnGlinkQrtrCtx gGlinkQrtr;
+static WcnMmioWin gBarWin;
 
 /* Strip Gunyah EL2-trapped TCSR_MUTEX [0x01f40000, 0x01f60000) while forwarding IPCC/SMMU MMIO cleanly */
 static int safeMmioRead32(void *ctx, uint64_t pa, uint32_t *out_val) {
@@ -6619,7 +6619,7 @@ static void safeMmioCacheInval(void *ctx, void *va, uint64_t pa, size_t bytes) {
 }
 
 static void wrapNoTcsrMmioOps(const Tb376fcIpc2MmioOps *raw, Tb376fcIpc2MmioOps *out) {
-    p7Zero(out, sizeof(*out));
+    wcnZero(out, sizeof(*out));
     out->ctx = const_cast<Tb376fcIpc2MmioOps *>(raw);
     out->read32 = safeMmioRead32;
     out->write32 = safeMmioWrite32;
@@ -6631,7 +6631,7 @@ static void wrapNoTcsrMmioOps(const Tb376fcIpc2MmioOps *raw, Tb376fcIpc2MmioOps 
 
 static void wifiDrvWorkerBody(void) {
     /* Wait 2.5s for 05ac:12a8 USB console, then ALWAYS start Wi-Fi first (overridable via
-     * tb376fc-wifi-delay-ms=N). Boots 141..146 proved 100% clean WPSS PAS + Stage W1/W2 before
+     * tb376fc-wifi-delay-ms=N). Silicon bringup proved clean WPSS PAS + WLFW/CE init before
      * Audio touches APPS_RSC/AOP_QMP/CB11; Audio staggers behind Wi-Fi when both are active. */
     uint32_t delayMs = 2500u;
     uint32_t overrideDelay = 0u;
@@ -6646,7 +6646,7 @@ static void wifiDrvWorkerBody(void) {
           static_cast<uint32_t>(mode), maxStep, delayMs);
     IOSleep(80);
 
-    /* 1) Wait up to 8s for Track P0 UFS SHNGFW01 container + Track 3 IPC2 foundation */
+    /* 1) Wait up to 8s for UFS SHNGFW01 container + QCOM IPC2 foundation */
     for (uint32_t i = 0u; i < 160u && tb376fc_ufs_fw_ready() == 0; ++i) {
         IOSleep(50);
     }
@@ -6656,7 +6656,7 @@ static void wifiDrvWorkerBody(void) {
         tb376fc_wifi_last_rc = TB376FC_WIFI_ERR_FW_MISSING;
         return;
     }
-    if (!p7StepGateAndFlush(++step, maxStep, "tb376fc_ipc2_start + SHNGFW01 fw check")) {
+    if (!wcnStepGateAndFlush(++step, maxStep, "tb376fc_ipc2_start + SHNGFW01 fw check")) {
         tb376fc_wifi_last_rc = TB376FC_WIFI_OK;
         return;
     }
@@ -6676,14 +6676,14 @@ static void wifiDrvWorkerBody(void) {
     const Tb376fcIpc2MmioOps *ipcMmio = &safeMmioBuf;
 
     /* 2) Load persist Wi-Fi MAC if present, else LAA fallback MAC */
-    p7Copy(gWmi.sta_mac, kDefaultStaMac, 6u);
+    wcnCopy(gWmi.sta_mac, kDefaultStaMac, 6u);
     uint8_t macTmp[256];
     size_t macSz = 0u;
     if (tb376fc_ufs_fw_read("wcn7750/mnt/vendor/persist/wcn7750/wlan_mac.bin", macTmp, sizeof(macTmp), &macSz) == TB376FC_UFS_FW_OK ||
         tb376fc_ufs_fw_read("wcn7750/wlan_mac.bin", macTmp, sizeof(macTmp), &macSz) == TB376FC_UFS_FW_OK) {
         (void)tb376fc_wifi_parse_persist_mac(macTmp, macSz, gWmi.sta_mac);
     }
-    p7Copy(gAssoc.sta_mac, gWmi.sta_mac, 6u);
+    wcnCopy(gAssoc.sta_mac, gWmi.sta_mac, 6u);
 
     /* 3) Stage raw phy_ucode.elf & aux_ucode.elf into 36-bit DMA buffers + program CB10 SMMU */
     size_t phySz = 0u, auxSz = 0u, mdtSz = 0u;
@@ -6707,11 +6707,11 @@ static void wifiDrvWorkerBody(void) {
     }
     size_t got = 0u;
     (void)tb376fc_ufs_fw_read("wcn7750/phy_ucode.elf", gPhyUcodeDma.va, gPhyUcodeDma.bytes, &got);
-    p7CacheCleanInv(gPhyUcodeDma.va, got);
+    wcnCacheCleanInv(gPhyUcodeDma.va, got);
     (void)tb376fc_ufs_fw_read("wcn7750/aux_ucode.elf", gAuxUcodeDma.va, gAuxUcodeDma.bytes, &got);
-    p7CacheCleanInv(gAuxUcodeDma.va, got);
+    wcnCacheCleanInv(gAuxUcodeDma.va, got);
 
-    if (!p7StepGateAndFlush(++step, maxStep, "APPS_SMMU CB10 Stage-1 map + program_bank")) {
+    if (!wcnStepGateAndFlush(++step, maxStep, "APPS_SMMU CB10 Stage-1 map + program_bank")) {
         tb376fc_wifi_last_rc = TB376FC_WIFI_OK;
         return;
     }
@@ -6761,22 +6761,22 @@ static void wifiDrvWorkerBody(void) {
     tb376fc_wifi_smmu_cb10_fsr = cbFsr;
 
     /* 4) Vote RPMh CX/MX + 5 VRM rails + BCM + AOP QMP CPR/load_state + assert TLMM GPIO 35 (wlan-en) */
-    P7MmioWin rscWin, qmpWin, tlmmWin;
-    p7Zero(&rscWin, sizeof(rscWin)); p7Zero(&qmpWin, sizeof(qmpWin)); p7Zero(&tlmmWin, sizeof(tlmmWin));
+    WcnMmioWin rscWin, qmpWin, tlmmWin;
+    wcnZero(&rscWin, sizeof(rscWin)); wcnZero(&qmpWin, sizeof(qmpWin)); wcnZero(&tlmmWin, sizeof(tlmmWin));
     auto cleanupWins = [&]() {
         unmapMmio(&tlmmWin);
         unmapMmio(&qmpWin);
         unmapMmio(&rscWin);
     };
 
-    if (!p7StepGateAndFlush(++step, maxStep, "APPS_RSC 0x17a20000 CX/MX + 5 VRM rails + BCM")) {
+    if (!wcnStepGateAndFlush(++step, maxStep, "APPS_RSC 0x17a20000 CX/MX + 5 VRM rails + BCM")) {
         tb376fc_wifi_last_rc = TB376FC_WIFI_OK; return;
     }
     if (mapMmio(0x17a20000ull, 0x10000ull, kIOMapInhibitCache, &rscWin)) {
         voteWcnRpmhPowerAndBus(rscWin.va);
     }
 
-    if (!p7StepGateAndFlush(++step, maxStep, "AOP_QMP 0x0c300000 wlan_pdc s3b.v=952 + load_state wpss=on")) {
+    if (!wcnStepGateAndFlush(++step, maxStep, "AOP_QMP 0x0c300000 wlan_pdc s3b.v=952 + load_state wpss=on")) {
         cleanupWins(); tb376fc_wifi_last_rc = TB376FC_WIFI_OK; return;
     }
     if (mapMmio(TB376FC_WIFI_AOP_QMP_PA, 0x1000ull, kIOMapInhibitCache, &qmpWin)) {
@@ -6786,7 +6786,7 @@ static void wifiDrvWorkerBody(void) {
         IOLog("[tb376fc-wifi] AOP_QMP cpr=%u load_state_wpss=%u\n", cprOk ? 1u : 0u, lsOk ? 1u : 0u);
     }
 
-    if (!p7StepGateAndFlush(++step, maxStep, "TLMM 0x0f123000 GPIO 35 (wlan-en) assert")) {
+    if (!wcnStepGateAndFlush(++step, maxStep, "TLMM 0x0f123000 GPIO 35 (wlan-en) assert")) {
         cleanupWins(); tb376fc_wifi_last_rc = TB376FC_WIFI_OK; return;
     }
     if (mapMmio(TB376FC_WIFI_TLMM_GPIO_BASE, TB376FC_WIFI_TLMM_GPIO_SIZE, kIOMapInhibitCache, &tlmmWin)) {
@@ -6795,7 +6795,7 @@ static void wifiDrvWorkerBody(void) {
 
     /* 5) Inspect APPS<->WPSS private SMEM partition + pre-allocate SMP2P 616 (340B) + GLINK 478/479 */
     Tb376fcIpc2SmemPart wpssPart;
-    p7Zero(&wpssPart, sizeof(wpssPart));
+    wcnZero(&wpssPart, sizeof(wpssPart));
     const int wpPartRc = tb376fc_ipc2_smem_find_partition(
         smemVirt, smemBytes, TB376FC_IPC2_SMEM_HOST_APPS, TB376FC_IPC2_SMEM_HOST_WPSS, &wpssPart);
     IOLog("[tb376fc-wifi] smem_wpss_part rc=%d valid=%u off=0x%x sz=0x%x unc=0x%x cac=0x%x\n",
@@ -6808,11 +6808,11 @@ static void wifiDrvWorkerBody(void) {
         cleanupWins(); tb376fc_wifi_last_rc = TB376FC_WIFI_ERR_SMP2P; return;
     }
 
-    if (!p7StepGateAndFlush(++step, maxStep, "SMEM alloc/init SMP2P 616 (340B, no TCSR)")) {
+    if (!wcnStepGateAndFlush(++step, maxStep, "SMEM alloc/init SMP2P 616 (340B, no TCSR)")) {
         cleanupWins(); tb376fc_wifi_last_rc = TB376FC_WIFI_OK; return;
     }
     Tb376fcIpc2SmemSlice smpIn, smpOut;
-    p7Zero(&smpIn, sizeof(smpIn)); p7Zero(&smpOut, sizeof(smpOut));
+    wcnZero(&smpIn, sizeof(smpIn)); wcnZero(&smpOut, sizeof(smpOut));
     if (tb376fc_ipc2_smem_alloc_item(
             smemVirt, smemBytes, ipcMmio, TB376FC_IPC2_SMEM_HOST_WPSS,
             TB376FC_WIFI_SMP2P_WPSS_OUT_ITEM, kSmp2pItemAllocBytes, false, &smpOut) != TB376FC_IPC2_OK) {
@@ -6831,10 +6831,10 @@ static void wifiDrvWorkerBody(void) {
         (void)smp2pWriteOrAllocEntry(smpIn.virt, smpIn.size, "slave-kernel", 0u, nullptr);
     }
 
-    if (!p7StepGateAndFlush(++step, maxStep, "SMEM pre-alloc GLINK 478/479 (16416B, no TCSR)")) {
+    if (!wcnStepGateAndFlush(++step, maxStep, "SMEM pre-alloc GLINK 478/479 (16416B, no TCSR)")) {
         cleanupWins(); tb376fc_wifi_last_rc = TB376FC_WIFI_OK; return;
     }
-    p7Zero(&gGlinkQrtr, sizeof(gGlinkQrtr));
+    wcnZero(&gGlinkQrtr, sizeof(gGlinkQrtr));
     tb376fc_wifi_wlfw_init(&gWlfw);
     if (tb376fc_ipc2_glink_init_from_smem(
             &gGlinkQrtr.xprt, smemVirt, smemBytes, ipcMmio,
@@ -6867,7 +6867,7 @@ static void wifiDrvWorkerBody(void) {
     IOSleep(80);
 
     /* 7) Poll inbound (617) "slave-kernel" ready (bit 1) — NEVER set master-kernel bit 0 (STOP)! */
-    if (!p7StepGateAndFlush(++step, maxStep, "SMP2P wait WPSS slave-kernel READY (in=617)")) {
+    if (!wcnStepGateAndFlush(++step, maxStep, "SMP2P wait WPSS slave-kernel READY (in=617)")) {
         if (shmBridgeActive) deleteTzShmBridge(ipcSmc, shmBridgeHandle);
         cleanupWins(); tb376fc_wifi_last_rc = TB376FC_WIFI_OK; return;
     }
@@ -6882,11 +6882,11 @@ static void wifiDrvWorkerBody(void) {
                 lastSlaveBits = sBits;
                 if ((sBits & (1u << TB376FC_WIFI_SMP2P_SLAVE_FATAL_BIT)) != 0u) {
                     Tb376fcIpc2SmemSlice crSlice;
-                    char crStr[128]; p7Zero(crStr, sizeof(crStr));
+                    char crStr[128]; wcnZero(crStr, sizeof(crStr));
                     if (tb376fc_ipc2_smem_get_item(smemVirt, smemBytes, TB376FC_IPC2_SMEM_HOST_WPSS, 626u, &crSlice) == TB376FC_IPC2_OK ||
                         tb376fc_ipc2_smem_get_item(smemVirt, smemBytes, 0xfffeu, 626u, &crSlice) == TB376FC_IPC2_OK) {
                         const size_t clen = (crSlice.size < sizeof(crStr) - 1u) ? crSlice.size : (sizeof(crStr) - 1u);
-                        p7Copy(crStr, crSlice.virt, clen);
+                        wcnCopy(crStr, crSlice.virt, clen);
                     }
                     IOLog("[tb376fc-wifi] WPSS SMP2P slave-kernel FATAL (0x%x) smem626=\"%s\"\n", sBits, crStr);
                     IOSleep(80);
@@ -6908,8 +6908,8 @@ static void wifiDrvWorkerBody(void) {
     IOLog("[tb376fc-wifi] WPSS SMP2P slave_ready=%u bits=0x%x\n", slaveReady ? 1u : 0u, lastSlaveBits);
     IOSleep(80);
 
-    /* 8) Open GLINK "IPCRTR" (remote=13, ipcc_client=0x18) + run Stage W1 QMI WLFW -> MISSION */
-    if (!p7StepGateAndFlush(++step, maxStep, "GLINK IPCRTR + QRTR + QMI WLFW (0x45) -> MISSION")) {
+    /* 8) Open GLINK "IPCRTR" (remote=13, ipcc_client=0x18) + run QMI WLFW -> MISSION */
+    if (!wcnStepGateAndFlush(++step, maxStep, "GLINK IPCRTR + QRTR + QMI WLFW (0x45) -> MISSION")) {
         cleanupWins(); tb376fc_wifi_last_rc = TB376FC_WIFI_OK; return;
     }
     /* Negotiate BIT(0) = GLINK_FEATURE_INTENT_REUSE (qcom_glink_smem.ko:0x27c) so WPSS recycles IPCRTR intents */
@@ -6931,7 +6931,7 @@ static void wifiDrvWorkerBody(void) {
     }
     if (!gWlfw.fw_server_seen) {
         Tb376fcIpc2SmemPart wpPost;
-        p7Zero(&wpPost, sizeof(wpPost));
+        wcnZero(&wpPost, sizeof(wpPost));
         (void)tb376fc_ipc2_smem_find_partition(
             smemVirt, smemBytes, TB376FC_IPC2_SMEM_HOST_APPS, TB376FC_IPC2_SMEM_HOST_WPSS, &wpPost);
         const Tb376fcIpc2GlinkDesc *gd = gGlinkQrtr.xprt.smem_desc;
@@ -6955,9 +6955,9 @@ static void wifiDrvWorkerBody(void) {
         cleanupWins(); tb376fc_wifi_last_rc = rc; return;
     }
 
-    /* 9) Stage W2+: SMP2P SOC wake + map 0x41e00000 (2 MiB+) + CE/HTC/WMI 2.4G & 5G AP Scan */
+    /* 9) Datapath init: SMP2P SOC wake + map 0x41e00000 (2 MiB+) + CE/HTC/WMI 2.4G & 5G AP Scan */
     if (mode >= TB376FC_WIFI_MODE_STAGE2) {
-        if (!p7StepGateAndFlush(++step, maxStep, "Stage W2 SMP2P wlan_soc_wake")) {
+        if (!wcnStepGateAndFlush(++step, maxStep, "SMP2P wlan_soc_wake")) {
             cleanupWins(); tb376fc_wifi_last_rc = TB376FC_WIFI_OK; return;
         }
         assertWcnSocWake(smpIn.virt, smpIn.size, smpOut.virt, smpOut.size, ipcMmio, &gGlinkQrtr, &gWlfw);
@@ -6965,17 +6965,17 @@ static void wifiDrvWorkerBody(void) {
         const uint64_t barSz = (gWlfw.dev_info.bar_size >= TB376FC_WIFI_NON_SEC_BAR_SIZE)
                                    ? gWlfw.dev_info.bar_size
                                    : TB376FC_WIFI_NON_SEC_BAR_SIZE;
-        if (!p7StepGateAndFlush(++step, maxStep, "Stage W2 map BAR 0x41e00000 + CE/HTC/WMI 2.4G/5G scan")) {
+        if (!wcnStepGateAndFlush(++step, maxStep, "map BAR 0x41e00000 + CE/HTC/WMI 2.4G/5G scan")) {
             cleanupWins(); tb376fc_wifi_last_rc = TB376FC_WIFI_OK; return;
         }
         if (!mapMmio(barPa, barSz, kIOMapInhibitCache, &gBarWin)) {
-            IOLog("[tb376fc-wifi] Stage W2 mapMmio failed pa=0x%llx sz=0x%llx\n",
+            IOLog("[tb376fc-wifi] CE/HTC mapMmio failed pa=0x%llx sz=0x%llx\n",
                   static_cast<unsigned long long>(barPa), static_cast<unsigned long long>(barSz));
             gWifiPsRt.armed = false;
             cleanupWins(); tb376fc_wifi_last_rc = TB376FC_WIFI_ERR_CE; return;
         }
         gWifiPsRt.bar_va = gBarWin.va;
-        IOLog("[tb376fc-wifi] Stage W2 BAR mapped pa=0x%llx sz=0x%llx — init CE0..7 + HTC + WMI\n",
+        IOLog("[tb376fc-wifi] CE/HTC BAR mapped pa=0x%llx sz=0x%llx — init CE0..7 + HTC + WMI\n",
               static_cast<unsigned long long>(barPa), static_cast<unsigned long long>(barSz));
         IOSleep(25);
         tb376fc_wifi_scan_table_init(&gScanTbl);
@@ -7033,7 +7033,7 @@ extern "C" int tb376fc_wifi_probe(void) {
         tb376fc_wifi_last_rc = TB376FC_WIFI_ERR_DISABLED;
         return TB376FC_WIFI_ERR_DISABLED;
     }
-    p7Zero(&gRoProbe, sizeof(gRoProbe));
+    wcnZero(&gRoProbe, sizeof(gRoProbe));
     (void)tb376fc_ipc2_probe();
     Tb376fcIpc2ProbeReport ipcRep;
     if (tb376fc_ipc2_get_last_probe(&ipcRep) == TB376FC_IPC2_OK) {
@@ -7046,7 +7046,7 @@ extern "C" int tb376fc_wifi_probe(void) {
         gRoProbe.smmu_clean = ipcRep.smmu_pcie_b10.fsr_fault_clean && ipcRep.smmu_pcie_b10.sgfsr_clean;
         gRoProbe.smem_wpss_part_ok = ipcRep.smem.has_wpss_part;
     }
-    P7MmioWin tlmm;
+    WcnMmioWin tlmm;
     if (mapMmio(TB376FC_WIFI_TLMM_GPIO_BASE, TB376FC_WIFI_TLMM_GPIO_SIZE, kIOMapInhibitCache, &tlmm)) {
         gRoProbe.tlmm_wlan_en_cfg = *reinterpret_cast<volatile uint32_t *>(tlmm.va + 35u * 0x1000u + 0x00u);
         gRoProbe.tlmm_wlan_en_io  = *reinterpret_cast<volatile uint32_t *>(tlmm.va + 35u * 0x1000u + 0x04u);

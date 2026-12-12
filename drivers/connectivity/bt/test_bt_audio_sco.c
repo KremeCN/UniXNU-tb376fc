@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /*
- * (BT Audio A2DP+AVRCP + HFP SCO-over-HCI) & Track S1 (AP501U BLE HOGP Snoop)
+ * (BT Audio A2DP+AVRCP + HFP SCO-over-HCI) & Active Stylus (AP501U BLE HOGP Snoop)
  * Comprehensive Host ASan+UBSan Unit Test Suite (-std=c11 -pedantic -Wall -Wextra -Werror).
  */
 #include "Tb376fcBtHciBridge.h"
@@ -2277,7 +2277,7 @@ static void test_bt_batch4_boot_wait_policy(void) {
 
     /* 13f. Standby Guards: S2Idle passive BLE adv RX must NOT
      * bump skLastStreamMs (0), while awake or ACL/SCO delta/active SCO still do (1);
-     * bt-settings=0 P7 path backs off 50 ms -> 2000 ms during S2Idle (-19.5 Hz). */
+     * bt-settings=0 standalone engine path backs off 50 ms -> 2000 ms during S2Idle (-19.5 Hz). */
     assert(tb376fc_bt_should_bump_stream_on_rx(0u, 0u, 0u) == 1u); /* awake RX */
     assert(tb376fc_bt_should_bump_stream_on_rx(1u, 0u, 0u) == 0u); /* S2Idle passive BLE adv -> NO 1 kHz spin */
     assert(tb376fc_bt_should_bump_stream_on_rx(1u, 1u, 0u) == 1u); /* S2Idle ACL/HID/Pen data */
@@ -2287,7 +2287,7 @@ static void test_bt_batch4_boot_wait_policy(void) {
     assert(tb376fc_bt_eng_idle_sleep_ms(0u, 0u, 0u, 0u) == 50u);
     assert(tb376fc_bt_eng_idle_sleep_ms(1u, 0u, 0u, 50u) == 2000u); /* S2Idle 0.5 Hz backoff */
     assert(tb376fc_bt_eng_idle_sleep_ms(1u, 1u, 0u, 50u) == 1u);    /* raw passthrough active */
-    assert(tb376fc_bt_eng_idle_sleep_ms(1u, 0u, 1u, 50u) == 1u);    /* P7 engine busy */
+    assert(tb376fc_bt_eng_idle_sleep_ms(1u, 0u, 1u, 50u) == 1u);    /* standalone engine busy */
 }
 
 /* ============================================================================
@@ -2487,7 +2487,7 @@ static void test_bt_s2_01_bt_s2idle_1khz_storm_quiesce(void) {
     assert(tb376fc_bt_sleep_ctrl_hold_step(1u, 0u, 0u, 0ull, 1ull, 1u, &guard_p) == 0u && guard_p == 0u); /* TX busy/queued */
 }
 
-/* P0-BT-2 regression: SCO handle length shrink & sco_reseg_len >= target_len underflow/loop guard */
+/* SCO regression: handle length shrink & sco_reseg_len >= target_len underflow/loop guard */
 static void test_sco_reseg_shrink_underflow_and_equal_guard(void) {
     static Tb376fcBtHciBridge br;
     const uint8_t bd[6] = { 0xC0u, 0x6Fu, 0x37u, 0x00u, 0x00u, 0x02u };

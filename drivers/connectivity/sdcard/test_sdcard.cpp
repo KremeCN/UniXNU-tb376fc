@@ -1511,10 +1511,10 @@ static void testHighSpeed50MhzFallbackAndFastFifo() {
 }
 
 /* ============================================================================
- * Suite 9: P1-SD-1 Card-Swap Isolation & P1-SD-2 S2Idle Hotplug Insert Rollback
+ * Suite 9: Card-Swap Isolation & S2Idle Hotplug Insert Rollback
  * ============================================================================ */
 static void testCardSwapIsolationAndHotplugSleepRollback() {
-    /* 1. P1-SD-1: Suspend Card 1 -> swap PSN -> resume reports WAKE_CARD_SWAPPED & suspended I/O fails closed */
+    /* 1. Card-swap isolation: Suspend Card 1 -> swap PSN -> resume reports WAKE_CARD_SWAPPED & suspended I/O fails closed */
     MockSdHw hw;
     hw.setupMockCardBlocks();
     hw.regs[TB376FC_SD_GPIO39_IO_PA] = 1U;
@@ -1542,7 +1542,7 @@ static void testCardSwapIsolationAndHotplugSleepRollback() {
     CHK(wact == TB376FC_SD_WAKE_CARD_SWAPPED, "swapped card reported TB376FC_SD_WAKE_CARD_SWAPPED");
     CHK(bdev.card.cid.psn != origPsn, "swapped card CID PSN updated");
 
-    /* 2. P1-SD-2: Hotplug insert interrupted by S2Idle during 150ms settle rolls back cleanly */
+    /* 2. S2Idle hotplug rollback: Hotplug insert interrupted by S2Idle during 150ms settle rolls back cleanly */
     Tb376fcSdHotplugState hp;
     tb376fc_sd_hotplug_init(&hp, 0U);
     CHK(tb376fc_sd_hotplug_step(&hp, 1U) == TB376FC_SD_HP_NONE, "insert tick 1 debouncing");

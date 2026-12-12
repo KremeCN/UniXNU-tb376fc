@@ -72,7 +72,7 @@ int main() {
     assert(std::fabs(Y - 400.0) < 1e-9);
     assert(std::fabs(X / S - 0.3135) < 0.001 && std::fabs(Y / S - 0.3237) < 0.001);
 
-    // 6. P2-SNS-4: Bit-63 u64 inputs must never trigger negative-shift UB and keep <1e-12 accuracy
+    // 6. Bit-63 u64 inputs must never trigger negative-shift UB and keep <1e-12 accuracy
     const struct { uint64_t n, d; } bit63Cases[] = {
         { UINT64_MAX, 1ULL },
         { 1ULL, UINT64_MAX },

@@ -821,7 +821,7 @@ struct SimDpHw {
             regs[TB376FC_DP_AHB_PA + TB376FC_DP_AHB_INTR_STATUS] = TB376FC_DP_AUX_INTR_NACK_DEFER;
             return;
         }
-        // P0-1: FIFO byte 0 bits [7:5] MUST be 0; HW synthesizes Native/I2C/MOT from TRANS_CTRL!
+        // AUX FIFO framing: byte 0 bits [7:5] MUST be 0; HW synthesizes Native/I2C/MOT from TRANS_CTRL!
         REQUIRE((auxTx[0] & 0xe0U) == 0U);
         const bool isRead = ((auxTx[0] & 0x10U) != 0U);
         const bool isI2c  = ((lastAuxTransCtrl & TB376FC_DP_AUX_TRANS_I2C) != 0U);
@@ -1993,10 +1993,10 @@ void testSuite6OtgRingHubMscHidAndSwitch() {
 }
 
 // ============================================================================
-// Suite 7: SLEEP-01 S2Idle Poll Backoff + OTG-P0-1 PORTSC.PP / VBUS Settle
+// Suite 7: S2Idle Poll Backoff + Root Hub PORTSC.PP / VBUS Settle
 // ============================================================================
 void testSuite7SleepBackoffAndOtgSettle() {
-    // 1. SLEEP-01 + + P1-3 (B2): tb376fc_usb_otg_compute_poll_interval_ms(basePollMs, panelPowered, hostActive, hidPollActive)
+    // 1. Adaptive OTG poll interval: tb376fc_usb_otg_compute_poll_interval_ms(basePollMs, panelPowered, hostActive, hidPollActive)
     REQUIRE(tb376fc_usb_otg_compute_poll_interval_ms(1000U, true,  true,  true)  == TB376FC_OTG_HID_AWAKE_POLL_MS);   // 4 ms (250 Hz) awake HID
     REQUIRE(tb376fc_usb_otg_compute_poll_interval_ms(1000U, false, true,  true)  == TB376FC_OTG_HID_S2IDLE_POLL_MS);  // 100 ms S2Idle HID
     REQUIRE(tb376fc_usb_otg_compute_poll_interval_ms(1000U, false, false, false) == TB376FC_OTG_SLEEP_BACKOFF_MS);    // 10000 ms S2Idle idle
@@ -2006,7 +2006,7 @@ void testSuite7SleepBackoffAndOtgSettle() {
     REQUIRE(tb376fc_usb_otg_compute_poll_interval_ms(10U,    true,  false, false) == 1000U);  // <200ms defaults to 1000ms
     REQUIRE(tb376fc_usb_otg_compute_poll_interval_ms(40000U, true,  false, false) == 30000U); // Clamped max 30000 ms
 
-    // 2. OTG-P0-1: Root port starts PP=0, CCS=0; asserts CCS=1 ONLY AFTER PORTSC.PP is set + >=100 ms VBUS settle!
+    // 2. Root hub port power: port starts PP=0, CCS=0; asserts CCS=1 ONLY AFTER PORTSC.PP is set + >=100 ms VBUS settle!
     //    Also verify incremental 2-port hotplug: attaching port 1 NEVER resets or double-enumerates active port 0!
     struct DelayedAttachHw {
         SimDispXhciHubHw base;
@@ -2100,10 +2100,10 @@ void testSuite7SleepBackoffAndOtgSettle() {
     REQUIRE(tb376fc_usb_otg_xhci_enumerate_ports(&ctrl, &dops) == TB376FC_OTG_ERR_NO_DEVICE);
     REQUIRE(dhw.port0ResetCount == 1U && dhw.port1ResetCount == 1U && ctrl.enumDeviceCount == 5U);
 
-    // 3. OTG-P1-2: Persistent OTG host trace bridge is callable & safe in host test mode
+    // 3. Persistent OTG host trace bridge is callable & safe in host test mode
     tb376fc_dp_altmode_trace_otg_host("HOST_TEST", 1U, 2U, 3U);
 
-    // 4. OTG-P1-3: Transient 1-poll ucsi_pan_ready conn=0 while DWC3 Device controller is running
+    // 4. UCSI conn=0 debounce: transient 1-poll ucsi_pan_ready conn=0 while DWC3 Device controller is running
     //    MUST NOT drop an active SINK_UFP session or falsely latch sawPcUnplugAfterLatch!
     {
         Tb376fcOtgBootConfig pcCfg = { true, true, true, true, 1000U };
@@ -2199,7 +2199,7 @@ void testSuite7SleepBackoffAndOtgSettle() {
         REQUIRE(!pcCtrl.deviceModeLocked && pcCtrl.hostSwapAuthorized);
 
         // Replugging PC cable immediately re-locks & clears sawPcUnplugAfterLatch;
-        // fast 1-poll conn=0 -> PD Dock swap unlocks cleanly without hanging on OTG-P1-3!
+        // fast 1-poll conn=0 -> PD Dock swap unlocks cleanly without hanging on UCSI conn=0 debounce!
         tb376fc_usb_otg_eval_drd_policy(&pcCtrl, &sdamSink, &ucsiConn1, &dwcAlive);
         REQUIRE(pcCtrl.deviceModeLocked && !pcCtrl.hostSwapAuthorized && !pcCtrl.sawPcUnplugAfterLatch);
         tb376fc_usb_otg_eval_drd_policy(&pcCtrl, &sdamSink, &ucsiConn0, &dwcAlive);
@@ -3655,7 +3655,7 @@ void testSuite8TransientSpmiAndEscalationLadder() {
 }
 
 // ============================================================================
-// Suite 9: P1-3 USB-OTG HID Mouse Smoothness, Non-Boot Descriptor Parser & Burst Coalescing (B1-B4)
+// Suite 9: USB-OTG HID Mouse Smoothness, Non-Boot Descriptor Parser & Burst Coalescing
 // ============================================================================
 void testSuite9HidMouseSmoothnessAndReportParser() {
     // 9A. Self-consistency of 16-bit signed X/Y Mouse Report Descriptor (66 B, 7 B report)
@@ -4385,7 +4385,7 @@ void testSuite10HubDockFixes() {
             tb376fc_usb_otg_controller_init(&c, &prodCfg);
             tb376fc_usb_otg_eval_drd_policy(&c, &sdamVbus, &ucsiNonPdPc, &dwcEnum);
             REQUIRE(c.everSawSinkUfp && !c.sawPcUnplugAfterLatch && c.deviceModeLocked);
-            // 1-poll detach held by OTG-P1-3 debounce
+            // 1-poll detach held by UCSI conn=0 debounce
             tb376fc_usb_otg_eval_drd_policy(&c, &sdamVbus, &ucsiDetach, &dwcUnenum);
             REQUIRE(c.ucsiDetachStreak == 1U && !c.sawPcUnplugAfterLatch);
             // Next poll: PD dock pre-DR_SWAP SINK_UFP (records pdPreSwapAfterDetach, stays locked!)

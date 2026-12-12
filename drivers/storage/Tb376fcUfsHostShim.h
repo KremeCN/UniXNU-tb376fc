@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Minimal host-test IOKit/XNU shim for Tb376fcUfsStorage.cpp (ASan + UBSan).
-#ifndef TB376FC_P0_HOST_SHIM_H
-#define TB376FC_P0_HOST_SHIM_H
+#ifndef TB376FC_UFS_HOST_SHIM_H
+#define TB376FC_UFS_HOST_SHIM_H
 
 #include <cstddef>
 #include <cstdint>
@@ -148,4 +148,4 @@ public: \
 
 #define OSDynamicCast(cls, obj) dynamic_cast<cls *>(obj)
 
-#endif  // TB376FC_P0_HOST_SHIM_H
+#endif  // TB376FC_UFS_HOST_SHIM_H

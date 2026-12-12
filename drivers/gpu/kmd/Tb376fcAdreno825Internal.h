@@ -698,7 +698,7 @@ struct A825GraveEntry {
     uint32_t retireFence;
 };
 
-// Track Bug 3 + Area 2B: Overflow slot state (repacked to exact 32 B -> +0 B __DATA!)
+// Overflow slot state (repacked to exact 32 B -> +0 B __DATA!)
 struct A825OverflowSlot {
     IOMemoryDescriptor *desc;
     uint64_t parkedNs;
@@ -782,7 +782,7 @@ struct A825CoreState {
     uint64_t perfCleanBytes, perfCleanNs;
     uint16_t *cacheIdx;  // heap, kV8MaxBos entries
     uint32_t cacheCount;
-    uint16_t *impIdx;    // heap, kV8MaxBos entries (P9: O(1) dense live-import lookup for 0x7102)
+    uint16_t *impIdx;    // heap, kV8MaxBos entries (O(1) dense live-import lookup for 0x7102)
     uint32_t impCount;
     bool clientPrecisionFlush[kV8MaxClients + 1u];
     uint32_t perfImpCleans;
@@ -809,7 +809,7 @@ struct A825CoreState {
     IOLock *dcvsLock;
     bool dcvsEnabled;
     uint32_t dcvsOpp, dcvsBw, dcvsUps, dcvsDowns, dcvsErrs;
-    // P3 Stage 1: context reset tracking + per-submit GPU exec/queue X-ray
+    // Context reset tracking + per-submit GPU exec/queue diagnostics
     uint32_t lastSubmitClient;
     uint32_t lastSubmitFence;
     uint32_t perfCtxResets;
@@ -831,7 +831,7 @@ struct A825CoreState {
     uint64_t xrayBgTotUs;
     uint32_t xrayBgTotMaxUs;
     uint32_t xrayStampValid;
-    // P3 Stage 3a: touch DCVS + windowed high-load X-ray
+    // Touch DCVS boost + windowed high-load telemetry
     uint32_t dcvsTouchBoosts;
     uint32_t wBbN, wBbSlow8, wBbSlow16, wBbMaxUs, wBbMaxOpp;
     uint64_t wBbUs;
@@ -841,7 +841,7 @@ struct A825CoreState {
     uint32_t wTlbi, wTlbiMaxUs;
     uint64_t wTlbiNs;
     uint32_t mvUs, mvFlips, mvHitch50, mvHitch100, mvMaxGapMs;
-    // P3 Stage 3c: LLCC MAIR 0xF4 toggle + Gen8.6.0 hardware perf counters + IB/dword tracking
+    // LLCC MAIR 0xF4 toggle + Gen8.6.0 hardware perf counters + IB/dword tracking
     bool mairLlccPool;
     bool llccImports;
     uint64_t dpuScanPa0[8];
@@ -858,14 +858,14 @@ struct A825CoreState {
     uint64_t prevTpBusy, prevSpBusy, prevSpAlu, prevSpStallTp, prevRbBusy;
     uint32_t wBbIbs;
     uint64_t wBbDwords;
-    // Track C: multi-client fast-sub + direct GPU->Display fence signal + off-hot-path graveyard reap + compact BO handles
+    // Multi-client fast-sub + direct GPU->Display fence signal + off-hot-path graveyard reap + compact BO handles
     uint32_t fastSubMode;
     uint32_t perfDispKicks;
     uint32_t perfCtxResetSkipNop;
     uint32_t perfCtxResetSkipWait;
     uint32_t perfGraveIrqReap;
     uint32_t boSlotCursor;
-    // Track P7: per-client PID ownership for Same-PID Pool Zero-Skip + eager graveyard reap + per-client pool/import accounting
+    // Per-client PID ownership for Same-PID Pool Zero-Skip + eager graveyard reap + per-client pool/import accounting
     uint32_t clientOwnerPid[kV8MaxClients + 1u];
     char clientProcName[kV8MaxClients + 1u][16];
     uint32_t clientPoolCount[kV8MaxClients + 1u];
@@ -879,7 +879,7 @@ struct A825CoreState {
     uint64_t ovfBytes;
     uint32_t perfOvfHits;
     uint64_t perfOvfHitKiB;
-    // Track P8: Zero-ghosting background scrubber + overflow clean accounting + Dynamic EPSS + Cool DCVS + RO TSENS
+    // Zero-ghosting background scrubber + overflow clean accounting + Dynamic EPSS + Cool DCVS + RO TSENS
     IOLock *scrubberLock;
     volatile uint32_t scrubberRunning;
     volatile uint32_t scrubberStop;
@@ -909,7 +909,7 @@ struct A825CoreState {
     int32_t tsensMaxDeciC;
     int32_t tsensPeakDeciC;
     uint32_t thermalCapped;
-    // Track Stage 0C: live-BO overlap table, submit diagnostics, bounded GX/CP recovery
+    // Live-BO overlap table, submit diagnostics, bounded GX/CP recovery
     A825MappedRange *mappedRanges;
     uint32_t mappedCount;
     uint64_t lastSubmitIb0Iova;
@@ -921,7 +921,7 @@ struct A825CoreState {
     uint8_t camPaceEnabled;      // packed in pad after recovering (tb376fc-gpu-cam-pace=0 kill-switch, default 1)
     volatile uint8_t dcvsRunning; // packed in existing pad before lastBgSubmitNs (+0 B __DATA)
     uint64_t lastBgSubmitNs;     // monotonic ns of last non-compositor GPU client submit (atomic relaxed)
-    // Track A1 Tier-2C + GMU GX IFPC + OOB_GPU + Mode 2A BW=0 + Mode 2B CX Slumber
+    // Standby Tier-2C + GMU GX IFPC + OOB_GPU + Mode 2A BW=0 + Mode 2B CX Slumber
     Tb376fcA825IfpcState ifpc;
     int (*gmuPrepSlumberFn)(uint32_t bwIdx, uint32_t perfLvl, uint32_t *outFwErr);
     bool (*gmuCxClksGdscOffFn)(uint32_t *outCxGdsc, uint32_t *outHwCtrl);
@@ -1050,7 +1050,7 @@ int a825CleanImportRangeForClient(
 extern "C" int tb376fc_a825_bo_import(void *task, uint64_t address, uint64_t bytes, uint64_t *outHandle, uint32_t *outSpanCount);
 
 // ============================================================================
-// Track A1 Tier-2C: Static-Inline Kernel IFPC/OOB/Slumber Wrappers
+// Standby Tier-2C: Static-Inline Kernel IFPC/OOB/Slumber Wrappers
 // (Zero extra exported symbols -> 100% exact symbol parity with KMD!)
 // ============================================================================
 static inline uint32_t a825IfpcCbReadReg(void *, uint32_t reg) {
