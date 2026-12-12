@@ -844,6 +844,10 @@ int tb376fc_mic_ring_init(
     uint8_t *buf,
     uint32_t capacity_frames,
     uint32_t frame_bytes);
+int tb376fc_mic_ring_reconfig(
+    Tb376fcMicPcmRing *ring,
+    uint32_t new_frame_bytes,
+    size_t backing_bytes);
 uint32_t tb376fc_mic_ioa2_produce_period(
     Tb376fcMicPcmRing *ring,
     volatile Tb376fcMicIoAudio2EngineStatus *opt_status,

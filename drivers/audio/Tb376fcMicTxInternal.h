@@ -104,6 +104,11 @@ extern "C" {
 void tb376fc_mic_runtime_attach_ring(
     Tb376fcMicPcmRing *ring,
     Tb376fcMicPcmFormat stream_fmt);
+void tb376fc_mic_runtime_reconfig_ring(
+    Tb376fcMicPcmRing *ring,
+    uint32_t new_frame_bytes,
+    Tb376fcMicPcmFormat stream_fmt,
+    size_t backing_bytes);
 void tb376fc_mic_runtime_attach_status(
     volatile Tb376fcMicIoAudio2EngineStatus *status_buf,
     uint64_t *io_nonzero_frames);

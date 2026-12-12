@@ -736,10 +736,11 @@ IOReturn Tb376fcMicAudio2Device::_ioa2PerformConfigChange_04617(const void *noti
     fStreamFmt = nextFmt;
     fPendingStreamFmt = nextFmt;
     const uint32_t bpf = fmtFrameBytes(nextFmt);
-    if (fPcmMem && fPcmMem->getBytesNoCopy()) {
-        fPcmRing.frame_bytes = bpf;
-        fPcmRing.hw_write_cursor = 0ull;
-        tb376fc_mic_volatile_zero(fPcmMem->getBytesNoCopy(), TB376FC_MIC_IO_BUFFER_BYTES_4CH);
+    const bool hasPcm = (fPcmMem && fPcmMem->getBytesNoCopy());
+    if (hasPcm) {
+        /* Atomically update frame_bytes, cursor, backing zeroing, and devFmt under runtime ringLock
+         * so micWorkerThread cannot concurrently convert/produce with a mismatched stride! */
+        tb376fc_mic_runtime_reconfig_ring(&fPcmRing, bpf, nextFmt, TB376FC_MIC_IO_BUFFER_BYTES_4CH);
     }
     publishInputPropertiesLocked();
     const bool eng = fEngineStarted;
@@ -747,7 +748,9 @@ IOReturn Tb376fcMicAudio2Device::_ioa2PerformConfigChange_04617(const void *noti
     const bool mut = fInputMuted;
     IOLockUnlock(fStateLock);
 
-    tb376fc_mic_runtime_attach_ring(&fPcmRing, nextFmt);
+    if (!hasPcm) {
+        tb376fc_mic_runtime_attach_ring(&fPcmRing, nextFmt);
+    }
     (void)tb376fc_mic_runtime_notify_engine(eng, gain, mut, nextFmt);
     IOLog("[tb376fc-mic] perfCfg fmt=%u ch=%u bpc=%u bpf=%u\n",
           static_cast<unsigned>(nextFmt),

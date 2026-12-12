@@ -930,6 +930,43 @@ static void testMicVrmSingleCmdRpmhSequence() {
     assert(rsc.addrs[8] == 0x40304u && rsc.datas[8] == 1u);
 }
 
+static void testMicRingConfigChangeAndBounds() {
+    std::vector<uint8_t> backing(TB376FC_MIC_IO_BUFFER_BYTES_4CH, 0xAAu);
+    Tb376fcMicPcmRing ring{};
+    assert(tb376fc_mic_ring_init(&ring, backing.data(), TB376FC_MIC_IO_BUFFER_FRAMES,
+                                 TB376FC_MIC_FRAME_BYTES_S16_4CH) == TB376FC_MIC_OK);
+    std::vector<uint8_t> periodSrc(TB376FC_MIC_PERIOD_BYTES_S32_4CH, 0x55u);
+    volatile Tb376fcMicIoAudio2EngineStatus st{};
+    uint64_t nz = 0ull;
+
+    /* Produce at S16_4CH (8 B/frame), then reconfig across all supported formats cleanly */
+    assert(tb376fc_mic_ioa2_produce_period(&ring, &st, periodSrc.data(),
+                                           TB376FC_MIC_PERIOD_FRAMES, &nz) == TB376FC_MIC_PERIOD_FRAMES);
+    assert(ring.hw_write_cursor == TB376FC_MIC_PERIOD_FRAMES);
+
+    const uint32_t strides[] = { 16u, 8u, 4u, 2u, 16u };
+    for (uint32_t bpf : strides) {
+        assert(tb376fc_mic_ring_reconfig(&ring, bpf, backing.size()) == TB376FC_MIC_OK);
+        assert(ring.frame_bytes == bpf && ring.hw_write_cursor == 0ull);
+        /* Verify stale ring data was wiped to zero */
+        uint8_t any = 0u;
+        for (size_t i = 0u; i < 256u; ++i) any |= backing[i];
+        assert(any == 0u);
+        assert(tb376fc_mic_ioa2_produce_period(&ring, &st, periodSrc.data(),
+                                               TB376FC_MIC_PERIOD_FRAMES, &nz) == TB376FC_MIC_PERIOD_FRAMES);
+        assert(ring.hw_write_cursor == TB376FC_MIC_PERIOD_FRAMES);
+    }
+
+    /* Negative guards: invalid frame_bytes, undersized backing, oversized period_frames */
+    assert(tb376fc_mic_ring_reconfig(&ring, 0u, backing.size()) == TB376FC_MIC_ERR_ARG);
+    assert(tb376fc_mic_ring_reconfig(&ring, 3u, backing.size()) == TB376FC_MIC_ERR_ARG);
+    assert(tb376fc_mic_ring_reconfig(&ring, 32u, backing.size()) == TB376FC_MIC_ERR_ARG);
+    assert(tb376fc_mic_ring_reconfig(&ring, 16u, backing.size() - 1u) == TB376FC_MIC_ERR_BOUNDS);
+    assert(ring.frame_bytes == 16u); /* failed reconfig left state intact */
+    assert(tb376fc_mic_ioa2_produce_period(&ring, &st, periodSrc.data(),
+                                           TB376FC_MIC_IO_BUFFER_FRAMES + 1u, &nz) == 0u);
+}
+
 }  // namespace
 
 extern "C" void tb376fc_rpmh_drv2_lock(void) {
@@ -948,9 +985,11 @@ int main() {
     testDmaCaptureToIoAudio2RingAndPll();
     testAdversarialAndSafetyGuards();
     testMicVrmSingleCmdRpmhSequence();
+    testMicRingConfigChangeAndBounds();
     std::printf(
-        "PASS [test_mic_tx]: 5/5 suites PASS (WCD939x/SWR2/VA-TX + 0 speaker touches, "
+        "PASS [test_mic_tx]: 6/6 suites PASS (WCD939x/SWR2/VA-TX + 0 speaker touches, "
         "GPR/SPF TX CODEC_DMA_SOURCE->RD_SH_MEM_EP, DMA->IOAudio2 ring/stats/24MHz-PLL, "
-        "forbidden-PA & adversarial corrupted GPR/DMA, 3x1-cmd VOLT->MODE->ENABLE VRM)\n");
+        "forbidden-PA & adversarial corrupted GPR/DMA, 3x1-cmd VOLT->MODE->ENABLE VRM, "
+        "ring PerformConfigChange & bounds)\n");
     return 0;
 }

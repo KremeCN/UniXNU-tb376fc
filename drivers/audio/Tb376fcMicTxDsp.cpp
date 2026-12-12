@@ -339,6 +339,25 @@ extern "C" int tb376fc_mic_ring_init(
     return TB376FC_MIC_OK;
 }
 
+extern "C" int tb376fc_mic_ring_reconfig(
+    Tb376fcMicPcmRing *ring,
+    uint32_t new_frame_bytes,
+    size_t backing_bytes) {
+    if (!ring || !ring->buf || ring->capacity_frames == 0u ||
+        new_frame_bytes == 0u || new_frame_bytes > 16u ||
+        (new_frame_bytes & 1u) != 0u) {
+        return TB376FC_MIC_ERR_ARG;
+    }
+    const size_t need = static_cast<size_t>(ring->capacity_frames) * static_cast<size_t>(new_frame_bytes);
+    if (need > backing_bytes) {
+        return TB376FC_MIC_ERR_BOUNDS;
+    }
+    ring->frame_bytes = new_frame_bytes;
+    ring->hw_write_cursor = 0ull;
+    tb376fc_mic_volatile_zero(ring->buf, backing_bytes);
+    return TB376FC_MIC_OK;
+}
+
 extern "C" uint32_t tb376fc_mic_ioa2_produce_period(
     Tb376fcMicPcmRing *ring,
     volatile Tb376fcMicIoAudio2EngineStatus *opt_status,
@@ -346,7 +365,8 @@ extern "C" uint32_t tb376fc_mic_ioa2_produce_period(
     uint32_t period_frames,
     uint64_t *io_nonzero_frames) {
     if (!ring || !ring->buf || !src_pcm || ring->capacity_frames == 0u ||
-        ring->frame_bytes == 0u || period_frames == 0u) {
+        ring->frame_bytes == 0u || ring->frame_bytes > 16u ||
+        period_frames == 0u || period_frames > ring->capacity_frames) {
         return 0u;
     }
     const uint8_t *src = static_cast<const uint8_t *>(src_pcm);

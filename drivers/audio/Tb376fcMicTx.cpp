@@ -92,6 +92,8 @@ struct MicContigBuf {
 struct MicRuntime {
     IOLock *hwLock;
     IOLock *wakeLock;
+    IOLock *ringLock;
+    volatile uint32_t workerRunning;
     uint32_t wakePending;
     uint32_t a1Tier;
     MicMmioWin tlmm;
@@ -256,6 +258,20 @@ static void freeContig36(MicContigBuf *b) {
     OSSafeReleaseNULL(b->desc);
 }
 
+static IOLock *ensureMicRingLock(MicRuntime *rt) {
+    if (!rt) return nullptr;
+    IOLock *lk = __atomic_load_n(&rt->ringLock, __ATOMIC_ACQUIRE);
+    if (lk) return lk;
+    IOLock *fresh = IOLockAlloc();
+    if (!fresh) return nullptr;
+    IOLock *exp = nullptr;
+    if (!__atomic_compare_exchange_n(&rt->ringLock, &exp, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        IOLockFree(fresh);
+        return exp;
+    }
+    return fresh;
+}
+
 static bool ensureBaseWindows(MicRuntime *rt) {
     if (__atomic_load_n(&rt->coreMapped, __ATOMIC_ACQUIRE)) return true;
     if (!rt->hwLock) {
@@ -265,6 +281,7 @@ static bool ensureBaseWindows(MicRuntime *rt) {
     if (!rt->wakeLock) {
         rt->wakeLock = IOLockAlloc();
     }
+    (void)ensureMicRingLock(rt);
     if (!mapMmioWin(TB376FC_MIC_TLMM_GPIO_BASE, TB376FC_MIC_TLMM_GPIO_SIZE, &rt->tlmm)) {
         return false;
     }
@@ -541,6 +558,8 @@ static void processCompletedRxBuffer(
             __atomic_load_n(&rt->engineSeed, __ATOMIC_ACQUIRE) != expectedSeed) {
             return;
         }
+        IOLock *ringLk = ensureMicRingLock(rt);
+        if (ringLk) IOLockLock(ringLk);
         Tb376fcMicPcmRing *ring = __atomic_load_n(&rt->devRing, __ATOMIC_ACQUIRE);
         volatile Tb376fcMicIoAudio2EngineStatus *st = __atomic_load_n(&rt->devStatus, __ATOMIC_ACQUIRE);
         uint64_t *nzCtr = __atomic_load_n(&rt->devNonZeroFrames, __ATOMIC_ACQUIRE);
@@ -549,8 +568,10 @@ static void processCompletedRxBuffer(
         rt->gainState.target_gain_q15 = rt->gainState.muted
             ? 0u
             : tb376fc_mic_gain_pct_to_q15(__atomic_load_n(&rt->targetGainPct, __ATOMIC_ACQUIRE));
-        if (tb376fc_mic_convert_pcm(&rt->gainState, slotVa, rt->spf.dma_fmt,
-                                        rt->convBuf, dstFmt, frames) == TB376FC_MIC_OK && ring) {
+        const uint32_t expBpf = fmtFrameBytes(dstFmt);
+        if (ring && expBpf > 0u && ring->frame_bytes == expBpf &&
+            tb376fc_mic_convert_pcm(&rt->gainState, slotVa, rt->spf.dma_fmt,
+                                    rt->convBuf, dstFmt, frames) == TB376FC_MIC_OK) {
             Tb376fcMicPcmStats outSt;
             if (tb376fc_mic_analyze_pcm(rt->convBuf, dstFmt, frames, &outSt) == TB376FC_MIC_OK) {
                 rt->lastOutPeak = outSt.peak_abs;
@@ -581,12 +602,14 @@ static void processCompletedRxBuffer(
             }
             if (!__atomic_load_n(&rt->engineWanted, __ATOMIC_ACQUIRE) ||
                 __atomic_load_n(&rt->engineSeed, __ATOMIC_ACQUIRE) != expectedSeed) {
+                if (ringLk) IOLockUnlock(ringLk);
                 return;
             }
             (void)tb376fc_mic_ioa2_produce_period(ring, st, rt->convBuf, frames, nzCtr);
         }
         if (!__atomic_load_n(&rt->engineWanted, __ATOMIC_ACQUIRE) ||
             __atomic_load_n(&rt->engineSeed, __ATOMIC_ACQUIRE) != expectedSeed) {
+            if (ringLk) IOLockUnlock(ringLk);
             return;
         }
         rt->sessionFrames += static_cast<uint64_t>(frames);
@@ -596,6 +619,7 @@ static void processCompletedRxBuffer(
             expectedSeed,
             &rt->anchorTicks, &rt->lastHostTime, &rt->lastWrapIdx,
             &rt->pendingWrapObs, rt->ticksPerFrame48k);
+        if (ringLk) IOLockUnlock(ringLk);
     }
 }
 
@@ -622,7 +646,12 @@ static int micPostClkCodecSetupHook(void *raw) {
 }
 
 static int switchSpfToVaTx0(MicRuntime *rt) {
-    if (!rt || rt->route == TB376FC_MIC_ROUTE_VA_TX0_STEREO) return TB376FC_MIC_ERR_SPF_STATE;
+    if (!rt || !rt->hwLock || rt->route == TB376FC_MIC_ROUTE_VA_TX0_STEREO) return TB376FC_MIC_ERR_SPF_STATE;
+    IOLockLock(rt->hwLock);
+    if (__atomic_load_n(&rt->stopRequested, __ATOMIC_ACQUIRE)) {
+        IOLockUnlock(rt->hwLock);
+        return TB376FC_MIC_ERR_NOT_READY;
+    }
     rt->vaFallbackTried = true;
     Tb376fcMicGprOps gops2;
     zeroMem(&gops2, sizeof(gops2));
@@ -637,6 +666,7 @@ static int switchSpfToVaTx0(MicRuntime *rt) {
     postClk2.bobRc = 0;
     postClk2.cdcRc = TB376FC_MIC_ERR_NOT_READY;
     (void)tb376fc_mic_spf_session_stop_and_close(&rt->spf, 40u, 1000u);
+    rt->spfActive = false;
     rt->inFlightSlots = 0u;
     rt->nextPostSlot = 0u;
     rt->route = TB376FC_MIC_ROUTE_VA_TX0_STEREO;
@@ -649,6 +679,9 @@ static int switchSpfToVaTx0(MicRuntime *rt) {
     }
     if (r2 == TB376FC_MIC_OK) {
         rt->spfActive = true;
+    }
+    IOLockUnlock(rt->hwLock);
+    if (r2 == TB376FC_MIC_OK) {
         IOLog("[tb376fc-mic] va_tx0 cdc=%d bk=%u->%u d0=0x%x c0=0x%x v94=0x%x\n",
               postClk2.cdcRc,
               static_cast<unsigned>(rt->codecState.swr_bank_before),
@@ -699,7 +732,15 @@ static void sleepMicIdleMs(uint32_t sleepMs, bool parkIndefinite) {
 }
 
 static void micWorkerThread(void *, wait_result_t) {
-    IOSleep(3500u); /* Stagger behind speaker Audio Stage A1/A2 ADSP boot */
+    /* Stagger behind speaker Audio Stage A1/A2 ADSP boot (interruptible on stopRequested) */
+    for (uint32_t s = 0u; s < 70u && !__atomic_load_n(&gMicRt.stopRequested, __ATOMIC_ACQUIRE); ++s) {
+        IOSleep(50u);
+    }
+    if (__atomic_load_n(&gMicRt.stopRequested, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&gMicRt.workerRunning, 0u, __ATOMIC_RELEASE);
+        thread_terminate(current_thread());
+        return;
+    }
     gMicRt.a1Tier = tb376fc_a1_parse_tier_from_bootargs(PE_boot_args());
     gMicRt.ticksPerFrame48k = detectTicksPerFrame48k();
     tb376fc_mic_gain_init(&gMicRt.gainState, TB376FC_MIC_DEFAULT_GAIN_PCT, false);
@@ -734,6 +775,13 @@ static void micWorkerThread(void *, wait_result_t) {
               gMicRt.lastProbe.tlmm_wcd_rst_ok ? 1u : 0u,
               static_cast<unsigned>(tb376fc_mic_swr_enumerated),
               static_cast<unsigned>(tb376fc_mic_speaker_writes_must_be_zero));
+        __atomic_store_n(&gMicRt.workerRunning, 0u, __ATOMIC_RELEASE);
+        thread_terminate(current_thread());
+        return;
+    }
+
+    if (__atomic_load_n(&gMicRt.stopRequested, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&gMicRt.workerRunning, 0u, __ATOMIC_RELEASE);
         thread_terminate(current_thread());
         return;
     }
@@ -746,6 +794,7 @@ static void micWorkerThread(void *, wait_result_t) {
         uint32_t iova = 0u;
         rc = mapAudioMuxRc(tb376fc_audio_lpass_smmu_map_dma(gMicRt.dmaBuf.pa, TB376FC_MIC_DMA_RING_BYTES, &iova));
         if (rc == TB376FC_MIC_OK && iova != 0u) {
+            IOLockLock(gMicRt.hwLock);
             gMicRt.dmaIova32 = iova;
             gMicRt.dmaMapped = true;
             Tb376fcMicGprOps gops;
@@ -790,6 +839,9 @@ static void micWorkerThread(void *, wait_result_t) {
                 gMicRt.stage = (postClk.cdcRc == TB376FC_MIC_OK)
                     ? TB376FC_MIC_STAGE_CODEC_READY
                     : TB376FC_MIC_STAGE_SPF_OPEN;
+            }
+            IOLockUnlock(gMicRt.hwLock);
+            if (rc == TB376FC_MIC_OK) {
                 IOLog("[tb376fc-mic] bringup spf=0 cdc=%d swr=%u dev=%u cid=0x%x pwr=%d hwv=0x%x s64=0x%x spk_wr=%u\n",
                       postClk.cdcRc,
                       static_cast<unsigned>(tb376fc_mic_swr_enumerated),
@@ -846,6 +898,7 @@ static void micWorkerThread(void *, wait_result_t) {
               static_cast<unsigned>(gMicRt.spf.last_rx_opcode),
               static_cast<unsigned>(gMicRt.spf.last_rx_status),
               static_cast<unsigned>(tb376fc_mic_speaker_writes_must_be_zero));
+        __atomic_store_n(&gMicRt.workerRunning, 0u, __ATOMIC_RELEASE);
         thread_terminate(current_thread());
         return;
     }
@@ -949,12 +1002,15 @@ static void micWorkerThread(void *, wait_result_t) {
             if (liveActive) {
                 liveActive = false;
                 if (!__atomic_load_n(&gMicRt.engineWanted, __ATOMIC_ACQUIRE)) {
+                    IOLock *ringLk = ensureMicRingLock(&gMicRt);
+                    if (ringLk) IOLockLock(ringLk);
                     Tb376fcMicPcmRing *stopRing = __atomic_load_n(&gMicRt.devRing, __ATOMIC_ACQUIRE);
                     if (stopRing && stopRing->buf && stopRing->capacity_frames > 0u && stopRing->frame_bytes > 0u) {
                         zeroMem(stopRing->buf,
                                 static_cast<size_t>(stopRing->capacity_frames) * stopRing->frame_bytes);
                         stopRing->hw_write_cursor = 0ull;
                     }
+                    if (ringLk) IOLockUnlock(ringLk);
                 }
                 gMicRt.stage = TB376FC_MIC_STAGE_IOAUDIO2;
                 IOLog("[tb376fc-mic-tx] frames=%llu nz=%llu dma_err=%u\n",
@@ -1007,6 +1063,8 @@ static void micWorkerThread(void *, wait_result_t) {
             gMicRt.gainState.dc_block_enable = true;
             gMicRt.gainState.dc_seeded = false;
             gMicRt.gainState.current_gain_q15 = 0u;
+            IOLock *ringLk = ensureMicRingLock(&gMicRt);
+            if (ringLk) IOLockLock(ringLk);
             Tb376fcMicPcmRing *ring = __atomic_load_n(&gMicRt.devRing, __ATOMIC_ACQUIRE);
             volatile Tb376fcMicIoAudio2EngineStatus *st0 = __atomic_load_n(&gMicRt.devStatus, __ATOMIC_ACQUIRE);
             if (ring) {
@@ -1021,6 +1079,7 @@ static void micWorkerThread(void *, wait_result_t) {
                 (void)tb376fc_mic_ioa2_produce_period(ring, st0, gMicRt.convBuf, TB376FC_MIC_PERIOD_FRAMES, nullptr);
                 gMicRt.sessionFrames = TB376FC_MIC_PERIOD_FRAMES;
             }
+            if (ringLk) IOLockUnlock(ringLk);
             IOLockLock(gMicRt.hwLock);
             /* Drain any stale completed packets from a prior stop before pre-posting */
             for (uint32_t d = 0u; d < TB376FC_MIC_DMA_SLOTS; ++d) {
@@ -1099,6 +1158,7 @@ static void micWorkerThread(void *, wait_result_t) {
         IOSleep(2u);
     }
 
+    __atomic_store_n(&gMicRt.workerRunning, 0u, __ATOMIC_RELEASE);
     thread_terminate(current_thread());
 }
 
@@ -1157,15 +1217,36 @@ extern "C" bool tb376fc_mic_ensure_ioaudio2_registered(void) {
 extern "C" void tb376fc_mic_runtime_attach_ring(
     Tb376fcMicPcmRing *ring,
     Tb376fcMicPcmFormat stream_fmt) {
+    IOLock *lk = ensureMicRingLock(&gMicRt);
+    if (lk) IOLockLock(lk);
     __atomic_store_n(&gMicRt.devFmt, stream_fmt, __ATOMIC_RELEASE);
     __atomic_store_n(&gMicRt.devRing, ring, __ATOMIC_RELEASE);
+    if (lk) IOLockUnlock(lk);
+}
+
+extern "C" void tb376fc_mic_runtime_reconfig_ring(
+    Tb376fcMicPcmRing *ring,
+    uint32_t new_frame_bytes,
+    Tb376fcMicPcmFormat stream_fmt,
+    size_t backing_bytes) {
+    IOLock *lk = ensureMicRingLock(&gMicRt);
+    if (lk) IOLockLock(lk);
+    if (ring) {
+        (void)tb376fc_mic_ring_reconfig(ring, new_frame_bytes, backing_bytes);
+    }
+    __atomic_store_n(&gMicRt.devFmt, stream_fmt, __ATOMIC_RELEASE);
+    __atomic_store_n(&gMicRt.devRing, ring, __ATOMIC_RELEASE);
+    if (lk) IOLockUnlock(lk);
 }
 
 extern "C" void tb376fc_mic_runtime_attach_status(
     volatile Tb376fcMicIoAudio2EngineStatus *status_buf,
     uint64_t *io_nonzero_frames) {
+    IOLock *lk = ensureMicRingLock(&gMicRt);
+    if (lk) IOLockLock(lk);
     __atomic_store_n(&gMicRt.devNonZeroFrames, io_nonzero_frames, __ATOMIC_RELEASE);
     __atomic_store_n(&gMicRt.devStatus, status_buf, __ATOMIC_RELEASE);
+    if (lk) IOLockUnlock(lk);
 }
 
 extern "C" void tb376fc_mic_runtime_set_anchor(uint64_t seed, uint64_t anchor_host_time) {
@@ -1179,10 +1260,13 @@ extern "C" int tb376fc_mic_runtime_notify_engine(
     bool muted,
     Tb376fcMicPcmFormat stream_fmt) {
     const uint32_t clamped = (gain_pct > 100u) ? 100u : gain_pct;
+    IOLock *lk = ensureMicRingLock(&gMicRt);
+    if (lk) IOLockLock(lk);
     __atomic_store_n(&gMicRt.targetGainPct, clamped, __ATOMIC_RELEASE);
     __atomic_store_n(&gMicRt.targetMuted, muted, __ATOMIC_RELEASE);
     __atomic_store_n(&gMicRt.devFmt, stream_fmt, __ATOMIC_RELEASE);
     __atomic_store_n(&gMicRt.engineWanted, running, __ATOMIC_RELEASE);
+    if (lk) IOLockUnlock(lk);
     wakeMicWorker();
     return TB376FC_MIC_OK;
 }
@@ -1230,7 +1314,11 @@ extern "C" int tb376fc_mic_start(void) {
         return TB376FC_MIC_ERR_MMIO;
     }
     thread_t th = THREAD_NULL;
+    __atomic_store_n(&gMicRt.stopRequested, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&gMicRt.workerRunning, 1u, __ATOMIC_RELEASE);
     if (kernel_thread_start(micWorkerThread, nullptr, &th) != KERN_SUCCESS) {
+        __atomic_store_n(&gMicRt.workerRunning, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gMicStartOnce, 0u, __ATOMIC_RELEASE);
         tb376fc_mic_status = TB376FC_MIC_ERR_NOT_READY;
         return TB376FC_MIC_ERR_NOT_READY;
     }
@@ -1243,6 +1331,18 @@ extern "C" int tb376fc_mic_stop(void) {
     __atomic_store_n(&gMicRt.stopRequested, true, __ATOMIC_RELEASE);
     __atomic_store_n(&gMicRt.engineWanted, false, __ATOMIC_RELEASE);
     wakeMicWorker();
+    /* Join micWorkerThread BEFORE tearing down SPF/codec/SMMU/DMA buffers */
+    for (uint32_t wait = 0u; wait < 500u; ++wait) {
+        if (__atomic_load_n(&gMicRt.workerRunning, __ATOMIC_ACQUIRE) == 0u) break;
+        wakeMicWorker();
+        IOSleep(10u);
+    }
+    const bool workerStopped = (__atomic_load_n(&gMicRt.workerRunning, __ATOMIC_ACQUIRE) == 0u);
+    IOService *dev = __atomic_exchange_n(&gMicRt.publishedDev, nullptr, __ATOMIC_ACQ_REL);
+    if (dev) {
+        (void)dev->terminate(kIOServiceRequired | kIOServiceSynchronous);
+        dev->release();
+    }
     if (gMicRt.hwLock) {
         IOLockLock(gMicRt.hwLock);
         if (gMicRt.codecState.initialized) {
@@ -1252,18 +1352,18 @@ extern "C" int tb376fc_mic_stop(void) {
             (void)tb376fc_mic_spf_session_stop_and_close(&gMicRt.spf, 64u, 1000u);
             gMicRt.spfActive = false;
         }
-        if (gMicRt.dmaMapped && gMicRt.dmaIova32 != 0u) {
-            (void)tb376fc_audio_lpass_smmu_unmap_dma(gMicRt.dmaIova32, TB376FC_MIC_DMA_RING_BYTES);
-            gMicRt.dmaMapped = false;
-            gMicRt.dmaIova32 = 0u;
+        if (workerStopped) {
+            if (gMicRt.dmaMapped && gMicRt.dmaIova32 != 0u) {
+                (void)tb376fc_audio_lpass_smmu_unmap_dma(gMicRt.dmaIova32, TB376FC_MIC_DMA_RING_BYTES);
+                gMicRt.dmaMapped = false;
+                gMicRt.dmaIova32 = 0u;
+            }
+            freeContig36(&gMicRt.dmaBuf);
         }
-        freeContig36(&gMicRt.dmaBuf);
         IOLockUnlock(gMicRt.hwLock);
     }
-    IOService *dev = __atomic_exchange_n(&gMicRt.publishedDev, nullptr, __ATOMIC_ACQ_REL);
-    if (dev) {
-        (void)dev->terminate(kIOServiceRequired | kIOServiceSynchronous);
-        dev->release();
+    if (workerStopped) {
+        gMicRt.workerStarted = false;
     }
     gMicRt.stage = TB376FC_MIC_STAGE_STOPPED;
     return TB376FC_MIC_OK;
@@ -1281,6 +1381,7 @@ extern "C" int tb376fc_mic_stop(void) { return TB376FC_MIC_ERR_DISABLED; }
 extern "C" bool tb376fc_mic_is_active(void) { return false; }
 extern "C" bool tb376fc_mic_ensure_ioaudio2_registered(void) { return false; }
 extern "C" void tb376fc_mic_runtime_attach_ring(Tb376fcMicPcmRing *, Tb376fcMicPcmFormat) {}
+extern "C" void tb376fc_mic_runtime_reconfig_ring(Tb376fcMicPcmRing *, uint32_t, Tb376fcMicPcmFormat, size_t) {}
 extern "C" void tb376fc_mic_runtime_attach_status(volatile Tb376fcMicIoAudio2EngineStatus *, uint64_t *) {}
 extern "C" void tb376fc_mic_runtime_set_anchor(uint64_t, uint64_t) {}
 extern "C" int tb376fc_mic_runtime_notify_engine(bool, uint32_t, bool, Tb376fcMicPcmFormat) {
