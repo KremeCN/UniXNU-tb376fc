@@ -53,7 +53,7 @@ static int hfiSendWait(uint32_t msgId, uint32_t *words, uint32_t dwords, uint32_
     volatile uint32_t *msgData = hfiW + (0x1350u >> 2);
     const uintptr_t g = gA825.gpuSubsys.virt;
 
-    a825DcacheCleanInv(hfiBase, 0x4000u);
+    a825DcacheCleanInv(hfiBase, 0x100u);
     uint32_t wr = cmdHdr[11];
     const uint32_t rd = cmdHdr[10];
     const uint32_t qSz = 0x400u;
@@ -73,22 +73,26 @@ static int hfiSendWait(uint32_t msgId, uint32_t *words, uint32_t dwords, uint32_
         cmdData[wr] = UINT32_C(0xfafafafa);
         wr = (wr + 1u) & (qSz - 1u);
     }
-    a825DcacheCleanInv(hfiBase, 0x4000u);
+    a825DcacheCleanInv(hfiBase + 0x0340u, 0x1040u);
     cmdHdr[11] = wr;
-    a825DcacheCleanInv(hfiBase, 0x4000u);
+    a825DcacheCleanInv(hfiBase, 0x100u);
 
     a825GpuWr(g, 0x1f994u, 1u);
 
-    for (uint32_t ms = 0u; ms < 500u; ++ms) {
+    const uint32_t maxPolls = kA825HfiFastPollCount + kA825HfiSlowPollCount;
+    for (uint32_t poll = 0u; poll < maxPolls; ++poll) {
         const uint32_t intr = a825GpuRd(g, 0x1f992u);
         if ((intr & 1u) != 0u) a825GpuWr(g, 0x1f991u, 1u);
-        a825DcacheCleanInv(hfiBase, 0x4000u);
+        a825DcacheCleanInv(hfiBase, 0x100u);
         uint32_t mrd = msgHdr[10];
         const uint32_t mwr = msgHdr[11];
         if (mrd == mwr) {
-            IOSleep(1);
+            const uint32_t dUs = tb376fcA825HfiPollDelayUs(poll);
+            if (dUs >= 1000u) IOSleep(dUs / 1000u);
+            else if (dUs > 0u) IODelay(dUs);
             continue;
         }
+        a825DcacheCleanInv(hfiBase + 0x1340u, 0x1040u);
         while (mrd != mwr) {
             if (mrd >= qSz) return -3;
             const uint32_t rHdr = msgData[mrd];
@@ -100,7 +104,7 @@ static int hfiSendWait(uint32_t msgId, uint32_t *words, uint32_t dwords, uint32_
             }
             mrd = (mrd + ((rCnt + 3u) & ~3u)) & (qSz - 1u);
             msgHdr[10] = mrd;
-            a825DcacheCleanInv(hfiBase, 0x4000u);
+            a825DcacheCleanInv(hfiBase, 0x100u);
 
             const uint32_t rId = rHdr & 0xffu;
             const uint32_t rType = (rHdr >> 16) & 0xfu;

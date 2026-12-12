@@ -2000,9 +2000,9 @@ static void a825FenceWakeCall(thread_call_param_t, thread_call_param_t) {
                 &gA825.recentBbGpuMaxUs, &prev, gUs, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
             if (gA825.dcvsEnabled) {
                 const uint32_t curOpp = __atomic_load_n(&gA825.dcvsOpp, __ATOMIC_RELAXED);
-                if ((gUs > 7000u && curOpp < 11u) ||
-                    (gUs > 5200u && curOpp < 10u) ||
-                    (gUs > 3600u && curOpp < 8u)) {
+                if ((gUs > 5600u && curOpp < 11u) ||
+                    (gUs > 4400u && curOpp < 10u) ||
+                    (gUs > 3000u && curOpp < 8u)) {
                     a825WakeDcvs();
                 }
             }

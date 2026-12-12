@@ -1283,9 +1283,9 @@ void testDispPacing01SmoothGovP14() {
     //    unconditional >=500ms idle cool & immediate S2Idle park, plus hwctr multi-window carryover!
     {
         assert(!tb376fcA825IsHeavyCompSubmit(false, 32u, 65536ull));
-        assert(!tb376fcA825IsHeavyCompSubmit(true, 7u, 16383ull));
-        assert(tb376fcA825IsHeavyCompSubmit(true, 8u, 100ull));
-        assert(tb376fcA825IsHeavyCompSubmit(true, 1u, 16384ull));
+        assert(!tb376fcA825IsHeavyCompSubmit(true, 3u, 4095ull));
+        assert(tb376fcA825IsHeavyCompSubmit(true, 4u, 100ull));
+        assert(tb376fcA825IsHeavyCompSubmit(true, 1u, 4096ull));
 
         // 6a. Cold start from OPP 1 (recentGpuUs==0) with heavyCompHint -> instant OPP 10 / BW 11, heavyHoldMs=800!
         Tb376fcA825SmoothGovState st{};
@@ -3586,6 +3586,170 @@ void testAppExecCpuLaunchBoost() {
     assert(st.appExecBoostMs == 0u && out.cpuTier == 0u && out.tgtOpp == 1u);
 }
 
+void testMetal120HzTuning() {
+    static constexpr uint64_t kMs = UINT64_C(1000000);
+
+    // 1. Live-calibrated heavy compositor & bg Metal pre-boost predicates (boot2-audit.ts.log)
+    static_assert(kA825GovHeavyCompMinIbs == 4u, "heavy comp IB threshold must be 4");
+    static_assert(kA825GovHeavyCompMinDwords == 4096u, "heavy comp dword threshold must be 4096");
+    static_assert(kA825GovHeavyBgMinIbs == 4u, "heavy bg IB threshold must be 4");
+    static_assert(kA825GovHeavyBgMinDwords == 8192u, "heavy bg dword threshold must be 8192");
+    static_assert(kA825GovBgPreboostSeedUs == 3200u, "bg pre-boost seed must be 3200 us");
+    static_assert(kA825GovBgFeedMinUs == 3500u, "bg DCVS feed floor must be 3500 us");
+
+    // Live Maps (#11: ib=3 dw=4379), Freeform (#12: ib=4 dw=4811), Photos (#13: ib=4 dw=7487)
+    assert(tb376fcA825IsHeavyCompSubmit(true, 3u, 4379ull));
+    assert(tb376fcA825IsHeavyCompSubmit(true, 4u, 4811ull));
+    assert(tb376fcA825IsHeavyCompSubmit(true, 4u, 7487ull));
+    // Light idle / gentle SpringBoard frames stay below pre-boost threshold
+    assert(!tb376fcA825IsHeavyCompSubmit(true, 2u, 2334ull));
+    assert(!tb376fcA825IsHeavyCompSubmit(true, 3u, 2754ull));
+    assert(!tb376fcA825IsHeavyCompSubmit(false, 4u, 7487ull));
+
+    // Heavy bg submit detection & retired bg DCVS feed gating
+    assert(!tb376fcA825IsHeavyBgSubmit(3u, 8191ull));
+    assert(tb376fcA825IsHeavyBgSubmit(4u, 1ull));
+    assert(tb376fcA825IsHeavyBgSubmit(1u, 8192ull));
+    assert(!tb376fcA825BgRetireFeedsDcvs(0u));
+    assert(!tb376fcA825BgRetireFeedsDcvs(2000u));
+    assert(!tb376fcA825BgRetireFeedsDcvs(3499u));
+    assert(tb376fcA825BgRetireFeedsDcvs(3500u));
+    assert(tb376fcA825BgRetireFeedsDcvs(15779u));
+    assert(tb376fcA825BgRetireFeedsDcvs(204677u));
+
+    // Submit-time DCVS wake predicate
+    assert(tb376fcA825ShouldWakeDcvsOnSubmit(1u, 2u, 0u, false, false));
+    assert(tb376fcA825ShouldWakeDcvsOnSubmit(5u, 0u, 0u, false, false));
+    assert(tb376fcA825ShouldWakeDcvsOnSubmit(5u, 2u, 0u, true, false));
+    assert(tb376fcA825ShouldWakeDcvsOnSubmit(8u, 2u, 0u, true, false));
+    assert(!tb376fcA825ShouldWakeDcvsOnSubmit(10u, 2u, 0u, true, false));
+    assert(tb376fcA825ShouldWakeDcvsOnSubmit(5u, 2u, 0u, false, true));
+    assert(!tb376fcA825ShouldWakeDcvsOnSubmit(8u, 2u, 0u, false, true));
+    assert(tb376fcA825ShouldWakeDcvsOnSubmit(5u, 2u, 3001u, false, false));
+    assert(!tb376fcA825ShouldWakeDcvsOnSubmit(5u, 2u, 3000u, false, false));
+    assert(tb376fcA825ShouldWakeDcvsOnSubmit(8u, 2u, 4401u, false, false));
+    assert(tb376fcA825ShouldWakeDcvsOnSubmit(10u, 2u, 5601u, false, false));
+    assert(!tb376fcA825ShouldWakeDcvsOnSubmit(11u, 2u, 9000u, true, true));
+
+    // 2. Anti-oscillation holdRefreshUs & OPP 8 + BW 11 pairing for 120 Hz Metal workloads
+    {
+        auto mkIn = [](uint64_t ms, bool touch, bool busy, uint32_t gpuUs, bool heavy,
+                       int32_t cD, int32_t gD, int32_t pD) {
+            Tb376fcA825SmoothGovInput in{};
+            in.nowNs = ms * kMs;
+            in.touchActive = touch;
+            in.gpuBusy = busy;
+            in.recentGpuUs = gpuUs;
+            in.heavyCompHint = heavy;
+            in.tsensValid = true;
+            in.tsensCpuDeciC = cD;
+            in.tsensGpuDeciC = gD;
+            in.tsensMaxDeciC = pD;
+            in.idleOppFloor = 1u;
+            in.idleBwFloor = 3u;
+            return in;
+        };
+
+        // 2a. Mid-tier active frame (>3000 us) jumps to OPP 8 / BW 11 (LPDDR5X-8533), NOT BW 9!
+        Tb376fcA825SmoothGovState st{};
+        st.curOpp = 5u;
+        st.curBw = 7u;
+        st.lastTickNs = 10000ull * kMs;
+        Tb376fcA825SmoothGovOutput out{};
+        auto inMid = mkIn(10020u, false, true, 3200u, false, 680, 640, 690);
+        tb376fcA825EvalSmoothGovP14(&st, &inMid, 0u, 200u, &out);
+        assert(out.tgtOpp == 8u && out.tgtBw == 11u);
+
+        // 2b. Ramp to OPP 11 on >5600 us frame, then sustain 2.4 s of 3.6 ms frames at OPP 11:
+        //     ZERO bang-bang step-downs to OPP 5/BW 7!
+        auto inPeak = mkIn(10040u, true, true, 6000u, true, 700, 660, 710);
+        tb376fcA825EvalSmoothGovP14(&st, &inPeak, 0u, 200u, &out);
+        assert(out.tgtOpp == 11u && out.tgtBw == 11u);
+        uint64_t tMs = 10040u;
+        for (uint32_t i = 0u; i < 120u; ++i) {
+            tMs += 20u;
+            auto inSust = mkIn(tMs, false, true, 3600u, false, 700, 660, 710);
+            tb376fcA825EvalSmoothGovP14(&st, &inSust, 0u, 200u, &out);
+            assert(out.tgtOpp == 11u && out.tgtBw == 11u);
+            assert(st.heavyHoldMs == kA825GovHeavyHoldMs);
+        }
+
+        // 2c. Load drops to light 2.0 ms frames: holds OPP 11 for 800 ms, steps to OPP 8 / BW 11
+        //     for 400 ms, then steps cleanly to OPP 5 / BW 7.
+        bool sawStepToOpp8Bw11 = false;
+        bool sawStepToOpp5Bw7 = false;
+        for (uint32_t i = 0u; i < 80u; ++i) {
+            tMs += 20u;
+            auto inLight = mkIn(tMs, false, true, 2000u, false, 660, 620, 670);
+            tb376fcA825EvalSmoothGovP14(&st, &inLight, 0u, 200u, &out);
+            if (out.tgtOpp == 8u) {
+                assert(out.tgtBw == 11u);
+                sawStepToOpp8Bw11 = true;
+            }
+            if (out.tgtOpp == 5u) {
+                assert(out.tgtBw == 7u);
+                sawStepToOpp5Bw7 = true;
+            }
+        }
+        assert(sawStepToOpp8Bw11 && sawStepToOpp5Bw7 && out.tgtOpp == 5u && out.tgtBw == 7u);
+
+        // 2d. >= 500 ms idle still drops unconditionally to OPP 1 / BW 3 / CPU t0!
+        tMs += 500u;
+        auto inIdle = mkIn(tMs, false, false, 0u, false, 600, 560, 600);
+        tb376fcA825EvalSmoothGovP14(&st, &inIdle, 0u, 200u, &out);
+        assert(out.tgtOpp == 1u && out.tgtBw == 3u && out.cpuTier == 0u && st.heavyHoldMs == 0u);
+
+        // 2e. Thermal safety invariant (<85 C hard envelope) holds even under sustained heavy Metal!
+        tMs += 20u;
+        auto inHot83 = mkIn(tMs, true, true, 15000u, true, 800, 830, 830);
+        tb376fcA825EvalSmoothGovP14(&st, &inHot83, 0u, 200u, &out);
+        assert(out.severeThermal && out.tgtOpp == 3u && out.tgtBw == 6u && out.cpuTier == 1u);
+    }
+
+    // 3. Scoped camPace client matcher (camera/video clients ONLY in default mode=1)
+    assert(tb376fcA825IsCamPaceClient("cameracaptured"));
+    assert(tb376fcA825IsCamPaceClient("avconferenced"));
+    assert(tb376fcA825IsCamPaceClient("UVCAssistant"));
+    assert(tb376fcA825IsCamPaceClient("FaceTime"));
+    assert(tb376fcA825IsCamPaceClient("Camera"));
+    assert(tb376fcA825IsCamPaceClient("BarcodeScanner"));
+    assert(tb376fcA825IsCamPaceClient("PhotoBooth"));
+    assert(tb376fcA825IsCamPaceClient("Magnifier"));
+    assert(tb376fcA825IsCamPaceClient("VTDecoderXPCService"));
+    assert(tb376fcA825IsCamPaceClient("VTEncoderXPCService"));
+    assert(tb376fcA825IsCamPaceClient("mediaserverd"));
+
+    assert(!tb376fcA825IsCamPaceClient("Maps"));
+    assert(!tb376fcA825IsCamPaceClient("Freeform"));
+    assert(!tb376fcA825IsCamPaceClient("MobileNotes"));
+    assert(!tb376fcA825IsCamPaceClient("Photos"));
+    assert(!tb376fcA825IsCamPaceClient("MobileSafari"));
+    assert(!tb376fcA825IsCamPaceClient("com.apple.WebKit.WebContent"));
+    assert(!tb376fcA825IsCamPaceClient("iconservicesagent"));
+    assert(!tb376fcA825IsCamPaceClient("SpringBoard"));
+    assert(!tb376fcA825IsCamPaceClient("backboardd"));
+    assert(!tb376fcA825IsCamPaceClient(""));
+    assert(!tb376fcA825IsCamPaceClient(nullptr));
+
+    // 4. GMU HFI fast-poll schedule: 25 x 20 us = 500 us micro-poll, then 500 x 1 ms fallback, then timeout
+    uint64_t fastTotalUs = 0ull;
+    uint64_t slowTotalUs = 0ull;
+    for (uint32_t i = 0u; i < kA825HfiFastPollCount; ++i) {
+        const uint32_t d = tb376fcA825HfiPollDelayUs(i);
+        assert(d == 20u);
+        fastTotalUs += d;
+    }
+    assert(fastTotalUs == 500ull);
+    for (uint32_t i = kA825HfiFastPollCount; i < kA825HfiFastPollCount + kA825HfiSlowPollCount; ++i) {
+        const uint32_t d = tb376fcA825HfiPollDelayUs(i);
+        assert(d == 1000u);
+        slowTotalUs += d;
+    }
+    assert(slowTotalUs == 500000ull);
+    assert(tb376fcA825HfiPollDelayUs(kA825HfiFastPollCount + kA825HfiSlowPollCount) == 0u);
+    assert(tb376fcA825HfiPollDelayUs(UINT32_MAX) == 0u);
+}
+
 }  // namespace
 
 int main() {
@@ -3611,6 +3775,7 @@ int main() {
     testCamPaceAndTier2Bw11();
     testTouchActiveIdGuard();
     testAppExecCpuLaunchBoost();
-    std::printf("PASS: Adreno 825 GPU IFPC (modes 0/1/2A/2B Non-IFPC CX Slumber + Warm-Wake No-SECVID-TSB/HFI-Check/gmuBuf-Zero/cx_st=930..936, GPU-WAKE-BOOST-01, AppExecCpuLaunchBoost, BOOT-02 512M-BootScrub, Multi-Tier 74/78/81/83C + Decoupled cpuSevere/gpuSevere + Tier2-BW11 + CamPace 250ms/45ms + TouchActiveIdGuard + CPU80/75C + BootPkg78C + PackedCap, OVF-TRIM-30s/512M/S2Idle+Concurrent, F2-02 Cold-Boot EPSS<68C/64C-Hyst + S2-03 Autoloop 5s + MultiRun-PMAP-WCOMB + PoolBeforeOvf + SecondaryOpenWait, 100x+50x soak) ASan+UBSan\n");
+    testMetal120HzTuning();
+    std::printf("PASS: Adreno 825 GPU IFPC (modes 0/1/2A/2B Non-IFPC CX Slumber + Warm-Wake No-SECVID-TSB/HFI-Check/gmuBuf-Zero/cx_st=930..936, GPU-WAKE-BOOST-01, AppExecCpuLaunchBoost, Metal120HzTuning, BOOT-02 512M-BootScrub, Multi-Tier 74/78/81/83C + Decoupled cpuSevere/gpuSevere + Tier2-BW11 + CamPace 250ms/45ms + TouchActiveIdGuard + CPU80/75C + BootPkg78C + PackedCap, OVF-TRIM-30s/512M/S2Idle+Concurrent, F2-02 Cold-Boot EPSS<68C/64C-Hyst + S2-03 Autoloop 5s + MultiRun-PMAP-WCOMB + PoolBeforeOvf + SecondaryOpenWait, 100x+50x soak) ASan+UBSan\n");
     return 0;
 }

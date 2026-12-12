@@ -1532,11 +1532,15 @@ static constexpr uint32_t kA825GovIdleTransMs          = 250u;
 static constexpr uint32_t kA825GovIdleCoolMs           = 500u;
 static constexpr uint32_t kA825GovWakeBoostMs          = 600u;  // GPU-WAKE-BOOST-01: 600 ms opp10 burst on S2Idle wake
 static constexpr uint32_t kA825GovAppExecBoostMs       = 4500u; // Hold CPU turbo across pre-AGX cold app startup (Settings/Safari/Freeform)
-static constexpr uint32_t kA825GovHeavyCompMinIbs      = 8u;    // Heavy compositor submit IB1 count pre-boost threshold
-static constexpr uint32_t kA825GovHeavyCompMinDwords   = 16384u; // Heavy compositor submit total dwords pre-boost threshold
+static constexpr uint32_t kA825GovHeavyCompMinIbs      = 4u;    // Heavy compositor submit IB1 count pre-boost (hwctr Maps/Freeform/Photos avg=3-4)
+static constexpr uint32_t kA825GovHeavyCompMinDwords   = 4096u; // Heavy compositor submit dwords pre-boost (hwctr Maps/Freeform/Photos 4.3-7.5K vs light <=2.8K)
+static constexpr uint32_t kA825GovHeavyBgMinIbs        = 4u;    // Heavy app Metal (bg) submit IB1 count pre-boost threshold
+static constexpr uint32_t kA825GovHeavyBgMinDwords     = 8192u; // Heavy app Metal (bg) submit total dwords pre-boost threshold
+static constexpr uint32_t kA825GovBgPreboostSeedUs     = 3200u; // Seed (>thOpp8 3000, <thOpp10 4000) to pre-lift heavy bg to OPP 8 / BW 11
+static constexpr uint32_t kA825GovBgFeedMinUs          = 3500u; // Retired bg Metal >=3.5ms feeds DCVS (ignores <2ms camera/icon blits)
 
-// Phase 3: Detect heavy compositor (backboardd) frame at submit time so DCVS jumps directly
-// to OPP 10 (1100 MHz) / BW 11 instead of stalling 8-29 ms at OPP 1/5 before reacting to inFlightUs.
+// 120 Hz Metal tuning: Detect heavy compositor (backboardd) frame at submit time so DCVS jumps directly
+// to OPP 10 (1100 MHz) / BW 11 instead of stalling 8-17 ms at OPP 1/5 before reacting to inFlightUs.
 static inline bool tb376fcA825IsHeavyCompSubmit(
     bool isCompSlot,
     uint32_t ibCount,
@@ -1544,6 +1548,48 @@ static inline bool tb376fcA825IsHeavyCompSubmit(
     return isCompSlot &&
            (ibCount >= kA825GovHeavyCompMinIbs ||
             totalDwords >= static_cast<uint64_t>(kA825GovHeavyCompMinDwords));
+}
+
+// Detect heavy non-compositor app Metal submits (Maps, Freeform, Notes, Photos, WebKit)
+// so DCVS boosts before 100-200 ms bg passes stall the single RB0 FIFO at OPP 5 / BW 7.
+static inline bool tb376fcA825IsHeavyBgSubmit(
+    uint32_t ibCount,
+    uint64_t totalDwords) {
+    return (ibCount >= kA825GovHeavyBgMinIbs) ||
+           (totalDwords >= static_cast<uint64_t>(kA825GovHeavyBgMinDwords));
+}
+
+static inline bool tb376fcA825BgRetireFeedsDcvs(uint32_t gpuUs) {
+    return gpuUs >= kA825GovBgFeedMinUs;
+}
+
+static inline bool tb376fcA825ShouldWakeDcvsOnSubmit(
+    uint32_t curOpp,
+    uint32_t curCpuTier,
+    uint32_t recentUs,
+    bool heavyHint,
+    bool heavyBgHint) {
+    return (curOpp < 5u) ||
+           (curCpuTier == 0u) ||
+           (heavyHint && curOpp < 10u) ||
+           (heavyBgHint && curOpp < 8u) ||
+           (recentUs > 5600u && curOpp < 11u) ||
+           (recentUs > 4400u && curOpp < 10u) ||
+           (recentUs > 3000u && curOpp < 8u);
+}
+
+// Fast GMU HFI ACK polling schedule (25 x 20 us = 500 us micro-poll before 1 ms sleep fallback).
+// GMU CM3 @ 500 MHz answers msg_id=30 (GX_BW_PERF_VOTE) in ~30-150 us; avoids 1-2 ms IOSleep(1) ramp lag
+// and cuts gA825.lock hold duration on IFPC slumber wake.
+static constexpr uint32_t kA825HfiFastPollCount        = 25u;
+static constexpr uint32_t kA825HfiFastPollUs           = 20u;
+static constexpr uint32_t kA825HfiSlowPollCount        = 500u;
+static constexpr uint32_t kA825HfiSlowPollUs           = 1000u;
+
+static inline uint32_t tb376fcA825HfiPollDelayUs(uint32_t pollIdx) {
+    if (pollIdx < kA825HfiFastPollCount) return kA825HfiFastPollUs;
+    if (pollIdx < (kA825HfiFastPollCount + kA825HfiSlowPollCount)) return kA825HfiSlowPollUs;
+    return 0u;
 }
 
 // Phase 3: Carry hwctr active-time & compositor-submit denominators across oobHeld==0 windows
@@ -1805,9 +1851,9 @@ static inline void tb376fcA825EvalSmoothGovP14(
         st->idleMs = 0u;
         cpuTier = (in->touchActive || cpuLaunchBoost) ? turboTier : 2u;
 
-        const uint32_t thOpp8  = in->touchActive ? 3000u : 3400u;
-        const uint32_t thOpp10 = in->touchActive ? 4800u : 5000u;
-        const uint32_t thOpp11 = 6500u;
+        const uint32_t thOpp8  = in->touchActive ? 2600u : 3000u;
+        const uint32_t thOpp10 = in->touchActive ? 4000u : 4400u;
+        const uint32_t thOpp11 = 5600u;
 
         const bool allowOpp11 = !in->tsensValid ||
             (gpuD < kA825ThmGpuOpp11GpuDc && pkgD < kA825ThmGpuOpp11PkgDc && !st->gpuThermalMid && !st->gpuThermalCapped);
@@ -1829,10 +1875,13 @@ static inline void tb376fcA825EvalSmoothGovP14(
             // so backboardd (~957 MB/frame) avoids dropping from 24 ms -> 40 ms while GX runs cool 688 MHz!
             reqOpp = 5u; reqBw = 11u;
         } else if (in->recentGpuUs > thOpp8 && allowOpp8) {
-            reqOpp = 8u; reqBw = 9u;
+            // 120 Hz active compositor/Metal workloads pull 24-34 GB/s DDR (hwctr); pair OPP 8 with full BW 11!
+            reqOpp = 8u; reqBw = 11u;
         }
 
-        const uint32_t holdRefreshUs = (st->curOpp >= 10u) ? 4400u : 3200u;
+        // 120 Hz anti-oscillation hold: a 3.0-4.3 ms frame at OPP 10/11 (1100-1150 MHz, BW 11)
+        // would spike past 8.33 ms if dropped to OPP 5 (688 MHz, BW 7); keep refreshing heavyHoldMs!
+        const uint32_t holdRefreshUs = (st->curOpp >= 10u) ? 2800u : 2400u;
         if (reqOpp > 5u && reqOpp >= st->curOpp) {
             st->heavyHoldMs = kA825GovHeavyHoldMs;
             tgtOpp = reqOpp;
@@ -1848,7 +1897,7 @@ static inline void tb376fcA825EvalSmoothGovP14(
                 st->heavyHoldMs = (st->heavyHoldMs > dtMs) ? (st->heavyHoldMs - dtMs) : 0u;
             } else if (st->curOpp > 8u) {
                 tgtOpp = 8u;
-                tgtBw  = 9u;
+                tgtBw  = 11u;
                 st->heavyHoldMs = kA825GovStepdownHoldMs;
             } else {
                 tgtOpp = 5u;
@@ -2442,6 +2491,32 @@ static inline Tb376fcA825SecondaryWaitResult tb376fcA825WaitForTurnipSmokeLocked
 // ============================================================================
 static constexpr uint64_t kA825CamPaceActiveWindowNs = UINT64_C(250000000);  // 250 ms recent bg-client window
 static constexpr uint32_t kA825CamPaceWaitTimeoutMs  = 45u;                  // bounded wait (never fail submit)
+
+static inline bool tb376fcA825StrHasPrefix(const char *s, const char *pfx) {
+    if (!s || !pfx) return false;
+    for (size_t i = 0u; pfx[i] != '\0'; ++i) {
+        if (s[i] != pfx[i]) return false;
+    }
+    return true;
+}
+
+// Scope default camPace (tb376fc-gpu-cam-pace=1) strictly to real-time camera/video-call
+// clients so 120 Hz backboardd compositing is NOT serialized behind heavy Maps/Freeform/Notes/Photos
+// app Metal submits. Passing tb376fc-gpu-cam-pace=2 restores legacy all-bg pacing; =0 disables.
+static inline bool tb376fcA825IsCamPaceClient(const char *procName) {
+    if (!procName || procName[0] == '\0') return false;
+    return tb376fcA825StrHasPrefix(procName, "cameracaptured") ||
+           tb376fcA825StrHasPrefix(procName, "avconferenced") ||
+           tb376fcA825StrHasPrefix(procName, "UVCAssistant") ||
+           tb376fcA825StrHasPrefix(procName, "FaceTime") ||
+           tb376fcA825StrHasPrefix(procName, "Camera") ||
+           tb376fcA825StrHasPrefix(procName, "BarcodeScanner") ||
+           tb376fcA825StrHasPrefix(procName, "PhotoBooth") ||
+           tb376fcA825StrHasPrefix(procName, "Magnifier") ||
+           tb376fcA825StrHasPrefix(procName, "VTDecoder") ||
+           tb376fcA825StrHasPrefix(procName, "VTEncoder") ||
+           tb376fcA825StrHasPrefix(procName, "mediaserverd");
+}
 
 static inline bool tb376fcA825ShouldPaceCompSubmit(
     bool camPaceEnabled,

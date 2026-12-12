@@ -1863,7 +1863,7 @@ int a825CoreStartLocked(void) {
     gA825.ifpc.mode = tb376fcA825ResolveIfpcMode(hasExplicitIfpc, explicitIfpc, a1Tier);
     uint32_t camPace = 1u;
     (void)PE_parse_boot_argn("tb376fc-gpu-cam-pace", &camPace, sizeof(camPace));
-    __atomic_store_n(&gA825.camPaceEnabled, (camPace != 0u) ? 1u : 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gA825.camPaceEnabled, (camPace > 2u) ? 2u : static_cast<uint8_t>(camPace), __ATOMIC_RELEASE);
     __atomic_store_n(&gA825.lastBgSubmitNs, 0ull, __ATOMIC_RELEASE);
     const bool isMode2B = (gA825.ifpc.mode >= kA825IfpcModeCxSlumber);
 

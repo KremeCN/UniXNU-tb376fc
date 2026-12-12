@@ -362,6 +362,11 @@ static void a825RetireStampsLocked(uint32_t obsFence) {
             gA825.wBgN++;
             gA825.wBgUs += gpuUs;
             if (gpuU32 > gA825.wBgMaxUs) gA825.wBgMaxUs = gpuU32;
+            if (tb376fcA825BgRetireFeedsDcvs(gpuU32)) {
+                uint32_t prev = __atomic_load_n(&gA825.recentBbGpuMaxUs, __ATOMIC_RELAXED);
+                while (gpuU32 > prev && !__atomic_compare_exchange_n(
+                    &gA825.recentBbGpuMaxUs, &prev, gpuU32, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+            }
             gA825.xrayBgSub++;
             gA825.xrayBgGpuUs += gpuUs;
             if (gpuU32 > gA825.xrayBgGpuMaxUs) gA825.xrayBgGpuMaxUs = gpuU32;
@@ -1936,15 +1941,46 @@ int a825SubmitIb1ForClient(uint32_t ownerClientId, const Tb376fcA825IbDesc *ibs,
     }
     const bool isCompSub = (ownerClientId != 0u &&
                             ownerClientId == __atomic_load_n(&gA825.compositorClientId, __ATOMIC_ACQUIRE));
+    // Pre-compute submit IB complexity lock-free so heavy compositor/app Metal submits can wake
+    // DCVS BEFORE taking gA825.lock and writing rbWptr (GMU ramps in parallel with RB0 encoding!).
+    uint64_t preDwords = 0ull;
+    if (count > 0u && ibs) {
+        const uint32_t lim = (count > 128u) ? 128u : count;
+        for (uint32_t ii = 0u; ii < lim; ++ii) preDwords += static_cast<uint64_t>(ibs[ii].dwords);
+    }
+    const bool preHeavyComp = isCompSub && count > 0u && tb376fcA825IsHeavyCompSubmit(true, count, preDwords);
+    const bool preHeavyBg = (!isCompSub && ownerClientId != 0u && count > 0u) &&
+                            tb376fcA825IsHeavyBgSubmit(count, preDwords);
+    if (preHeavyComp && gA825.dcvsEnabled) {
+        __atomic_store_n(&gA825.compHeavyHint, 1u, __ATOMIC_RELEASE);
+        if (__atomic_load_n(&gA825.dcvsOpp, __ATOMIC_RELAXED) < 10u) {
+            a825WakeDcvs();
+        }
+    } else if (preHeavyBg && gA825.dcvsEnabled) {
+        uint32_t prev = __atomic_load_n(&gA825.recentBbGpuMaxUs, __ATOMIC_RELAXED);
+        while (kA825GovBgPreboostSeedUs > prev && !__atomic_compare_exchange_n(
+            &gA825.recentBbGpuMaxUs, &prev, kA825GovBgPreboostSeedUs, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+        if (__atomic_load_n(&gA825.dcvsOpp, __ATOMIC_RELAXED) < 8u) {
+            a825WakeDcvs();
+        }
+    }
     // Camera-Active Compositor Submit Pacing (lock-free, BEFORE gA825.lock):
-    // Track recent non-compositor submits; while a bg GPU client (e.g. cameracaptured) is active
-    // within 250 ms, pace backboardd to <= 1 in-flight frame in RB0 (bounded 45 ms wait, never
-    // fails submit on timeout) so 1.5 ms camera submits slip right between compositor frames.
-    // Zero overhead (>250 ms fast-path skip) when camera is idle! Kill-switch: tb376fc-gpu-cam-pace=0.
-    if (ownerClientId != 0u && !isCompSub) {
-        __atomic_store_n(&gA825.lastBgSubmitNs, a825NowNs(), __ATOMIC_RELAXED);
+    // Track recent real-time camera/video submits (camPace==1 default, or any bg client when camPace==2);
+    // while active within 250 ms, pace backboardd to <= 1 in-flight frame in RB0 (bounded 45 ms wait,
+    // never fails submit on timeout) so 1.5 ms camera submits slip right between compositor frames
+    // without needlessly serializing backboardd behind heavy Maps/Freeform/Notes/Photos app submits.
+    // Kill-switch: tb376fc-gpu-cam-pace=0 (off), =1 (camera-scoped default), =2 (legacy all-bg).
+    const uint8_t camPaceMode = __atomic_load_n(&gA825.camPaceEnabled, __ATOMIC_RELAXED);
+    if (ownerClientId != 0u && !isCompSub && camPaceMode != 0u) {
+        bool markCamActive = (camPaceMode >= 2u);
+        if (!markCamActive && ownerClientId <= kV8MaxClients) {
+            markCamActive = tb376fcA825IsCamPaceClient(gA825.clientProcName[ownerClientId]);
+        }
+        if (markCamActive) {
+            __atomic_store_n(&gA825.lastBgSubmitNs, a825NowNs(), __ATOMIC_RELAXED);
+        }
     } else if (isCompSub && count > 0u &&
-               __atomic_load_n(&gA825.camPaceEnabled, __ATOMIC_RELAXED) != 0u &&
+               camPaceMode != 0u &&
                gA825.started && gA825.gfxBuf.virt && gA825.scratch) {
         const uint64_t lastBgNs = __atomic_load_n(&gA825.lastBgSubmitNs, __ATOMIC_RELAXED);
         if (lastBgNs != 0ull) {
@@ -1992,11 +2028,7 @@ int a825SubmitIb1ForClient(uint32_t ownerClientId, const Tb376fcA825IbDesc *ibs,
         const uint32_t recentUs = __atomic_load_n(&gA825.recentBbGpuMaxUs, __ATOMIC_RELAXED);
         const uint32_t curCpuTier = __atomic_load_n(&gA825.cpuTier, __ATOMIC_RELAXED);
         const uint8_t heavyHint = __atomic_load_n(&gA825.compHeavyHint, __ATOMIC_ACQUIRE);
-        if (curOpp < 5u || curCpuTier == kA825CpuTierIdle ||
-            (heavyHint != 0u && curOpp < 10u) ||
-            (recentUs > 7000u && curOpp < 11u) ||
-            (recentUs > 5200u && curOpp < 10u) ||
-            (recentUs > 3600u && curOpp < 8u)) {
+        if (tb376fcA825ShouldWakeDcvsOnSubmit(curOpp, curCpuTier, recentUs, heavyHint != 0u, preHeavyBg)) {
             a825WakeDcvs();
         }
     }
