@@ -1018,6 +1018,7 @@ struct XnuCamServiceRt {
     uint32_t                 openSleepEpoch;
     bool                     registered;
     bool                     streamActive;
+    bool                     streamOpenCalled;
     bool                     captureRunning;
     bool                     stopRequested;
     bool                     pendingAeValid;
@@ -1150,7 +1151,7 @@ void teardownStreamLocked(XnuCamServiceRt *rt, DetachedRingCleanup *outCln, Tb37
     }
     tb376fc_cam_stream_mark_teardown_origin(
         &rt->stream, rt->ringBuf.virt, origin, &rt->streamError);
-    if (rt->streamActive || rt->mmioCtx.winCount > 0U) {
+    if (rt->streamActive || rt->streamOpenCalled) {
         const uint64_t closeNowNs = xnuNowNs(nullptr);
         const uint64_t stallMs = (rt->stream.last_frame_ns != 0ULL && closeNowNs >= rt->stream.last_frame_ns)
             ? ((closeNowNs - rt->stream.last_frame_ns) / UINT64_C(1000000))
@@ -1193,6 +1194,9 @@ void teardownStreamLocked(XnuCamServiceRt *rt, DetachedRingCleanup *outCln, Tb37
                   static_cast<unsigned>(rt->stream.soft_rec_total));
         }
         unmapAllWins(&rt->mmioCtx);
+    } else if (rt->mmioCtx.winCount > 0U) {
+        /* Partial mapStreamWindowsForSlot failure before stream_open: unmap only. */
+        unmapAllWins(&rt->mmioCtx);
     }
     if (rt->ringPagePas) {
         IOFreeData(rt->ringPagePas, rt->ringNumPages * sizeof(uint64_t));
@@ -1223,6 +1227,7 @@ void teardownStreamLocked(XnuCamServiceRt *rt, DetachedRingCleanup *outCln, Tb37
         rt->ownerClient = nullptr;
     }
     rt->streamActive      = false;
+    rt->streamOpenCalled  = false;
     rt->stopRequested     = false;
     rt->pendingAeValid    = false;
     rt->pendingFocusValid = false;
@@ -1359,12 +1364,12 @@ void camStreamWorkerEntry(void *param, wait_result_t /*wr*/) {
     thread_terminate(current_thread());
 }
 
-void stopOwnerStreamLocked(XnuCamServiceRt *rt, DetachedRingCleanup *outCln, Tb376fcCamTeardownOrigin origin) {
+bool stopOwnerStreamLocked(XnuCamServiceRt *rt, DetachedRingCleanup *outCln, Tb376fcCamTeardownOrigin origin) {
     if (!rt) {
-        return;
+        return true;
     }
     rt->teardownOrigin = origin;
-    rt->stopRequested  = true;
+    __atomic_store_n(&rt->stopRequested, true, __ATOMIC_RELEASE);
     tb376fc_cam_stream_mark_teardown_origin(
         &rt->stream, rt->ringBuf.virt, origin, &rt->streamError);
     rt->frameEventGen += 1U;
@@ -1381,9 +1386,11 @@ void stopOwnerStreamLocked(XnuCamServiceRt *rt, DetachedRingCleanup *outCln, Tb3
     }
     /* Never unmap MMIO or free ring while worker thread is still live (prevents UAF). */
     if (!rt->captureRunning &&
-        (rt->streamActive || rt->ringBuf.desc != nullptr || rt->mmioCtx.winCount > 0U || rt->ownerClient != nullptr)) {
+        (rt->streamActive || rt->streamOpenCalled || rt->ringBuf.desc != nullptr ||
+         rt->mmioCtx.winCount > 0U || rt->ownerClient != nullptr)) {
         teardownStreamLocked(rt, outCln, origin);
     }
+    return !rt->captureRunning;
 }
 
 int ensureCameraServiceRegistered(void) {
@@ -1752,12 +1759,14 @@ IOReturn Tb376fcCameraUserClient::externalMethod(
             tb376fc_cam_zero_volatile(rt->ptPool.virt, ptPoolBytes);
             xnuCacheCleanInval(nullptr, rt->ptPool.virt, ptPoolBytes);
         }
+        rt->streamOpenCalled = false;
         if (!ptPoolOk ||
             !allocScatterGatherDma(mresp.ring_total_bytes, &rt->ringBuf, &rt->ringPagePas, &rt->ringNumPages)) {
             rc = TB376FC_CAM_ERR_NOMEM;
         } else if (!mapStreamWindowsForSlot(&rt->mmioCtx, mreq.sensor_slot)) {
             rc = TB376FC_CAM_ERR_MMIO;
         } else {
+            rt->streamOpenCalled = true;
             rc = tb376fc_cam_stream_open(
                 &rt->hwOps, &rt->mmioCtx.rails, &req,
                 rt->ptPool.virt, rt->ptPool.phys, rt->ptPool.bytes,
@@ -1857,8 +1866,10 @@ IOReturn Tb376fcCameraUserClient::externalMethod(
         resp.status          = TB376FC_CAM_OK;
         resp.audit_all_off   = (rt->powerRefcount == 0U) ? rt->lastAuditAllOff : 0U;
         resp.power_refcount  = rt->powerRefcount;
-        resp.frames_captured = (rt->powerRefcount == 0U) ? rt->lastFramesCaptured : rt->stream.frames_captured;
-        resp.frames_dropped  = (rt->powerRefcount == 0U) ? rt->lastFramesDropped : rt->stream.frames_dropped;
+        resp.frames_captured = (rt->powerRefcount == 0U)
+            ? rt->lastFramesCaptured : __atomic_load_n(&rt->stream.frames_captured, __ATOMIC_ACQUIRE);
+        resp.frames_dropped  = (rt->powerRefcount == 0U)
+            ? rt->lastFramesDropped : __atomic_load_n(&rt->stream.frames_dropped, __ATOMIC_ACQUIRE);
         IOLockUnlock(rt->lock);
 
         finishDetachedRingCleanup(&cln);
@@ -1973,8 +1984,12 @@ IOReturn Tb376fcCameraUserClient::externalMethod(
             return kIOReturnBusy;
         }
         const uint32_t slot = rt->streamActive ? rt->stream.mode.sensor_slot : rt->stagedMode.sensor_slot;
-        const uint32_t curExp = rt->streamActive ? rt->stream.cur_exposure_lines : TB376FC_CAM_GC08A8_DEFAULT_EXP;
-        const uint32_t curGain = rt->streamActive ? rt->stream.cur_gain_x256 : TB376FC_CAM_GC08A8_DEFAULT_GAIN;
+        const uint32_t curExp = rt->streamActive
+            ? __atomic_load_n(&rt->stream.cur_exposure_lines, __ATOMIC_ACQUIRE)
+            : TB376FC_CAM_GC08A8_DEFAULT_EXP;
+        const uint32_t curGain = rt->streamActive
+            ? __atomic_load_n(&rt->stream.cur_gain_x256, __ATOMIC_ACQUIRE)
+            : TB376FC_CAM_GC08A8_DEFAULT_GAIN;
         const uint32_t vts = rt->streamActive ? rt->stream.vts_lines : 0U;
         const int crc = tb376fc_cam_ipc_clamp_ae_gain(slot, curExp, curGain, vts, &req, &resp);
         if (crc == TB376FC_CAM_OK && rt->streamActive && rt->ownerClientId == clientId_) {
@@ -2030,7 +2045,7 @@ IOReturn Tb376fcCameraUserClient::externalMethod(
         if ((req.flags & TB376FC_CAM_IPC_FOCUS_FLAG_QUERY_ONLY) != 0U) {
             resp.applied_dac = rt->pendingFocusValid
                 ? static_cast<uint32_t>(rt->pendingFocusDac)
-                : static_cast<uint32_t>(rt->stream.vcm_dac);
+                : static_cast<uint32_t>(__atomic_load_n(&rt->stream.vcm_dac, __ATOMIC_ACQUIRE));
             resp.status = TB376FC_CAM_OK;
         } else {
             const uint32_t lo = ((req.flags & TB376FC_CAM_IPC_FOCUS_FLAG_RAW_RANGE) != 0U)
@@ -2263,14 +2278,20 @@ extern "C" void tb376fc_camera_will_sleep(void) {
     __atomic_store_n(&gCamSleepRequested, 1U, __ATOMIC_RELEASE);
     /* Abort any active IOUserClient continuous stream immediately before S2Idle! */
     XnuCamServiceRt *rt = __atomic_load_n(&gCamRt, __ATOMIC_ACQUIRE);
+    bool workerStopped = true;
     if (rt && rt->lock) {
         DetachedRingCleanup cln = { nullptr, nullptr, TB376FC_CAM_TEARDOWN_ASYNC_SLEEP };
         IOLockLock(rt->lock);
         if (rt->streamActive || rt->captureRunning || rt->ringBuf.desc != nullptr || rt->ownerClient != nullptr) {
-            stopOwnerStreamLocked(rt, &cln, TB376FC_CAM_TEARDOWN_ASYNC_SLEEP);
+            workerStopped = stopOwnerStreamLocked(rt, &cln, TB376FC_CAM_TEARDOWN_ASYNC_SLEEP);
         }
         IOLockUnlock(rt->lock);
         finishDetachedRingCleanup(&cln);
+    }
+    if (!workerStopped) {
+        /* Fail-closed: never collapse GDSC/clocks/rails underneath a still-running worker thread! */
+        IOLog("[tb376fc-cam] sleep shutdown skipped: capture worker active after timeout\n");
+        return;
     }
     /* When tb376fc-cam=0 (default) or no hardware was ever powered on, stay 100% INERT! */
     if (__atomic_load_n(&gCamEverActivated, __ATOMIC_ACQUIRE) == 0U) {

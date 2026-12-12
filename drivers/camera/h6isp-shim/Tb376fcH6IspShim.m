@@ -142,6 +142,8 @@ _Static_assert(sizeof(Tb376fcH6E2eLogReq) == 160U, "Tb376fcH6E2eLogReq must be 1
 
 static void *g_io_syms[6];
 static dispatch_once_t g_iokit_once = 0;
+static os_unfair_lock g_iokit_log_lock = OS_UNFAIR_LOCK_INIT;
+static mach_port_t g_iokit_log_conn = MACH_PORT_NULL;
 
 static void tb376fc_h6isp_resolve_iokit(void *ctx) {
     (void)ctx;
@@ -190,26 +192,45 @@ static void tb376fc_h6isp_iokit_e2e_log(const char *msg) {
     req.text[w] = '\0';
     req.length = (uint32_t)w;
 
-    void *match = ((Tb376fcIOServiceMatchingFn)g_io_syms[0])("Tb376fcCameraService");
-    if (!match) return;
-    mach_port_t svc = ((Tb376fcIOServiceGetMatchingFn)g_io_syms[1])(0u, match);
-    if (svc == MACH_PORT_NULL) {
-        if (__atomic_fetch_add(&g_iokit_open_fails, 1U, __ATOMIC_RELAXED) + 1U >= 2U) {
-            __atomic_store_n(&g_e2e_log_mode, 2, __ATOMIC_RELAXED);
-        }
+    os_unfair_lock_lock(&g_iokit_log_lock);
+    if (__atomic_load_n(&g_e2e_log_mode, __ATOMIC_RELAXED) == 2) {
+        os_unfair_lock_unlock(&g_iokit_log_lock);
         return;
     }
-    mach_port_t conn = MACH_PORT_NULL;
-    kern_return_t kr = ((Tb376fcIOServiceOpenFn)g_io_syms[3])(svc, mach_task_self(), 0u, &conn);
-    (void)((Tb376fcIOObjectReleaseFn)g_io_syms[2])(svc);
-    if (kr != KERN_SUCCESS || conn == MACH_PORT_NULL) {
-        if (__atomic_fetch_add(&g_iokit_open_fails, 1U, __ATOMIC_RELAXED) + 1U >= 2U) {
-            __atomic_store_n(&g_e2e_log_mode, 2, __ATOMIC_RELAXED);
+    if (g_iokit_log_conn == MACH_PORT_NULL) {
+        void *match = ((Tb376fcIOServiceMatchingFn)g_io_syms[0])("Tb376fcCameraService");
+        if (!match) {
+            os_unfair_lock_unlock(&g_iokit_log_lock);
+            return;
         }
-        return;
+        mach_port_t svc = ((Tb376fcIOServiceGetMatchingFn)g_io_syms[1])(0u, match);
+        if (svc == MACH_PORT_NULL) {
+            if (__atomic_fetch_add(&g_iokit_open_fails, 1U, __ATOMIC_RELAXED) + 1U >= 2U) {
+                __atomic_store_n(&g_e2e_log_mode, 2, __ATOMIC_RELAXED);
+            }
+            os_unfair_lock_unlock(&g_iokit_log_lock);
+            return;
+        }
+        mach_port_t conn = MACH_PORT_NULL;
+        kern_return_t kr = ((Tb376fcIOServiceOpenFn)g_io_syms[3])(svc, mach_task_self(), 0u, &conn);
+        (void)((Tb376fcIOObjectReleaseFn)g_io_syms[2])(svc);
+        if (kr != KERN_SUCCESS || conn == MACH_PORT_NULL) {
+            if (__atomic_fetch_add(&g_iokit_open_fails, 1U, __ATOMIC_RELAXED) + 1U >= 2U) {
+                __atomic_store_n(&g_e2e_log_mode, 2, __ATOMIC_RELAXED);
+            }
+            os_unfair_lock_unlock(&g_iokit_log_lock);
+            return;
+        }
+        g_iokit_log_conn = conn;
+        __atomic_store_n(&g_iokit_open_fails, 0U, __ATOMIC_RELAXED);
     }
-    (void)((Tb376fcIOConnectCallStructFn)g_io_syms[5])(conn, 6U /* TB376FC_CAM_SEL_E2E_LOG */, &req, sizeof(req), NULL, NULL);
-    (void)((Tb376fcIOServiceCloseFn)g_io_syms[4])(conn);
+    kern_return_t callKr = ((Tb376fcIOConnectCallStructFn)g_io_syms[5])(
+        g_iokit_log_conn, 6U /* TB376FC_CAM_SEL_E2E_LOG */, &req, sizeof(req), NULL, NULL);
+    if (callKr != KERN_SUCCESS) {
+        (void)((Tb376fcIOServiceCloseFn)g_io_syms[4])(g_iokit_log_conn);
+        g_iokit_log_conn = MACH_PORT_NULL;
+    }
+    os_unfair_lock_unlock(&g_iokit_log_lock);
 }
 
 static void tb376fc_h6isp_log(const char *msg) {
@@ -1504,20 +1525,39 @@ static void tb376fc_h6isp_ctor(void) {
     (void)method_setImplementation(m, (IMP)tb376fc_vendor_init_hook);
     g_hook_installed = 1;
 
-    /* Read kern.bootargs once up front:
+    /* Read kern.bootargs once up front (size-query + 4096 B stack fast path + dynamic fallback
+     * so long boot-args >= 1024 B never fail with ENOMEM and silently drop flags):
      *   - tb376fc-e2e-probe=1      -> enables graph/sink/ptx logs (0 ns in prod)
      *   - tb376fc-cam-vfx=1        -> opt-in kill-switch to re-enable VideoEffects (default OFF)
      *   - tb376fc-cam-drop-stale=0 -> opt-out kill-switch to disable BWPixelTransferNode stale drop */
     {
-        char bootargs[1024];
-        size_t baLen = sizeof(bootargs) - 1U;
-        memset(bootargs, 0, sizeof(bootargs));
-        if (sysctlbyname("kern.bootargs", bootargs, &baLen, NULL, 0) == 0) {
-            bootargs[sizeof(bootargs) - 1U] = '\0';
+        char stackBuf[4096];
+        char *heapBuf = NULL;
+        const char *src = stackBuf;
+        size_t needLen = 0U;
+        memset(stackBuf, 0, sizeof(stackBuf));
+        if (sysctlbyname("kern.bootargs", NULL, &needLen, NULL, 0) == 0 &&
+            needLen >= sizeof(stackBuf) && needLen < (64U * 1024U)) {
+            heapBuf = (char *)calloc(1U, needLen + 1U);
+            if (heapBuf) {
+                size_t readLen = needLen;
+                if (sysctlbyname("kern.bootargs", heapBuf, &readLen, NULL, 0) == 0) {
+                    heapBuf[needLen] = '\0';
+                    src = heapBuf;
+                }
+            }
+        } else {
+            size_t readLen = sizeof(stackBuf) - 1U;
+            if (sysctlbyname("kern.bootargs", stackBuf, &readLen, NULL, 0) == 0) {
+                stackBuf[sizeof(stackBuf) - 1U] = '\0';
+            }
         }
-        g_e2e_diag_enabled   = tb376fc_bootargs_has_flag(bootargs, "tb376fc-e2e-probe=1");
-        g_vfx_disabled       = tb376fc_cam_vfx_disabled_for_bootargs(bootargs);
-        g_drop_stale_enabled = tb376fc_cam_drop_stale_enabled_for_bootargs(bootargs);
+        g_e2e_diag_enabled   = tb376fc_bootargs_has_flag(src, "tb376fc-e2e-probe=1");
+        g_vfx_disabled       = tb376fc_cam_vfx_disabled_for_bootargs(src);
+        g_drop_stale_enabled = tb376fc_cam_drop_stale_enabled_for_bootargs(src);
+        if (heapBuf) {
+            free(heapBuf);
+        }
     }
 
     char line[144];

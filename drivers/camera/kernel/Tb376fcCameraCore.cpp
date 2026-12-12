@@ -10,6 +10,16 @@
  */
 #include "Tb376fcCamera.h"
 
+extern "C" {
+#if defined(__APPLE__)
+extern void tb376fc_rpmh_drv2_lock(void) __attribute__((weak_import));
+extern void tb376fc_rpmh_drv2_unlock(void) __attribute__((weak_import));
+#else
+extern void tb376fc_rpmh_drv2_lock(void) __attribute__((weak));
+extern void tb376fc_rpmh_drv2_unlock(void) __attribute__((weak));
+#endif
+}
+
 namespace {
 
 constexpr uint32_t kPollLimitShort  = 2000U;
@@ -186,6 +196,18 @@ extern "C" uint32_t tb376fc_cam_last_rpmh_diag(void) { return gCamRpmhDiag; }
  *   - Requires BOTH STAT[0]==1 AND no command stuck in (ISSUED && !COMPL) AND positive completion
  *     ((DRV_IRQ_STATUS & tcsMask) != 0 || complCnt == count, or >= 500 us continuous idle fallback),
  *     re-confirms idle 5 us later, then executes full tcs_tx_done teardown. */
+static void rpmhRestoreIrqBit(
+    const Tb376fcCamHwOps *ops,
+    uint64_t irqBase,
+    uint32_t tcsMask,
+    uint32_t origIrqBit) {
+    uint32_t cur = 0U;
+    if (safeRead32(ops, irqBase + 0x00ULL, &cur) == TB376FC_CAM_OK) {
+        const uint32_t next = (origIrqBit != 0U) ? (cur | tcsMask) : (cur & ~tcsMask);
+        (void)safeWrite32(ops, irqBase + 0x00ULL, next);
+    }
+}
+
 static int rpmhSendActiveBatch(
     const Tb376fcCamHwOps *ops,
     const uint32_t *addrs,
@@ -203,173 +225,187 @@ static int rpmhSendActiveBatch(
         }
     }
 
+    if (tb376fc_rpmh_drv2_lock) {
+        tb376fc_rpmh_drv2_lock();
+    }
+
+    int rc = TB376FC_CAM_ERR_RPMH;
     uint32_t rscId = 0U;
     if (safeRead32(ops, TB376FC_CAM_RPMH_RSC_BASE, &rscId) != TB376FC_CAM_OK ||
         rscId == 0U || rscId == 0xffffffffU) {
-        return TB376FC_CAM_ERR_RPMH;
+        goto unlock_out;
     }
-    const uint32_t major      = (rscId >> 16) & 0xffU;
-    const uint32_t cmdStride  = (major > 2U) ? 0x18U : 0x14U;
-    const uint32_t waitOff    = (major > 2U) ? 0x20U : 0x10U;
-    const uint32_t ctrlOff    = (major > 2U) ? 0x24U : 0x14U;
-    const uint32_t statOff    = (major > 2U) ? 0x28U : 0x18U;
-    const uint32_t cmdEnOff   = (major > 2U) ? 0x2cU : 0x1cU;
-    const uint32_t msgIdOff   = (major > 2U) ? 0x34U : 0x30U;
-    const uint32_t addrOff    = (major > 2U) ? 0x38U : 0x34U;
-    const uint32_t dataOff    = (major > 2U) ? 0x3cU : 0x38U;
-    const uint32_t cmdStatOff = (major > 2U) ? TB376FC_CAM_RPMH_V3_CMD_STAT_OFF : TB376FC_CAM_RPMH_V27_CMD_STAT_OFF;
+    {
+        const uint32_t major      = (rscId >> 16) & 0xffU;
+        const uint32_t cmdStride  = (major > 2U) ? 0x18U : 0x14U;
+        const uint32_t waitOff    = (major > 2U) ? 0x20U : 0x10U;
+        const uint32_t ctrlOff    = (major > 2U) ? 0x24U : 0x14U;
+        const uint32_t statOff    = (major > 2U) ? 0x28U : 0x18U;
+        const uint32_t cmdEnOff   = (major > 2U) ? 0x2cU : 0x1cU;
+        const uint32_t msgIdOff   = (major > 2U) ? 0x34U : 0x30U;
+        const uint32_t addrOff    = (major > 2U) ? 0x38U : 0x34U;
+        const uint32_t dataOff    = (major > 2U) ? 0x3cU : 0x38U;
+        const uint32_t cmdStatOff = (major > 2U) ? TB376FC_CAM_RPMH_V3_CMD_STAT_OFF : TB376FC_CAM_RPMH_V27_CMD_STAT_OFF;
 
-    uint32_t chosen = 0xffffffffU;
-    for (uint32_t tries = 0U; tries < 200U && chosen == 0xffffffffU; ++tries) {
-        const bool requireTriggerClear = (tries < 100U);
-        for (uint32_t t = 0U; t < TB376FC_CAM_RPMH_ACTIVE_TCS_COUNT; ++t) {
-            const uint64_t slotBase = TB376FC_CAM_RPMH_RSC_BASE + TB376FC_CAM_RPMH_TCS_OFFSET +
-                                      (static_cast<uint64_t>(t) * TB376FC_CAM_RPMH_TCS_DISTANCE);
-            uint32_t st = 0U;
-            uint32_t ct = 0U;
-            if (safeRead32(ops, slotBase + statOff, &st) == TB376FC_CAM_OK && (st & 0x1U) != 0U) {
-                if (!requireTriggerClear ||
-                    (safeRead32(ops, slotBase + ctrlOff, &ct) == TB376FC_CAM_OK &&
-                     (ct & TB376FC_CAM_RPMH_TCS_CTRL_TRIGGER) == 0U)) {
-                    chosen = t;
-                    break;
+        uint32_t chosen = 0xffffffffU;
+        for (uint32_t tries = 0U; tries < 200U && chosen == 0xffffffffU; ++tries) {
+            const bool requireTriggerClear = (tries < 100U);
+            for (uint32_t t = 0U; t < TB376FC_CAM_RPMH_ACTIVE_TCS_COUNT; ++t) {
+                const uint64_t slotBase = TB376FC_CAM_RPMH_RSC_BASE + TB376FC_CAM_RPMH_TCS_OFFSET +
+                                          (static_cast<uint64_t>(t) * TB376FC_CAM_RPMH_TCS_DISTANCE);
+                uint32_t st = 0U;
+                uint32_t ct = 0U;
+                if (safeRead32(ops, slotBase + statOff, &st) == TB376FC_CAM_OK && (st & 0x1U) != 0U) {
+                    if (!requireTriggerClear ||
+                        (safeRead32(ops, slotBase + ctrlOff, &ct) == TB376FC_CAM_OK &&
+                         (ct & TB376FC_CAM_RPMH_TCS_CTRL_TRIGGER) == 0U)) {
+                        chosen = t;
+                        break;
+                    }
                 }
+            }
+            if (chosen == 0xffffffffU) {
+                doUdelay(ops, 10U);
             }
         }
         if (chosen == 0xffffffffU) {
-            doUdelay(ops, 10U);
+            goto unlock_out;
         }
-    }
-    if (chosen == 0xffffffffU) {
-        return TB376FC_CAM_ERR_RPMH;
-    }
 
-    const uint64_t tcsBase = TB376FC_CAM_RPMH_RSC_BASE + TB376FC_CAM_RPMH_TCS_OFFSET +
-                             (static_cast<uint64_t>(chosen) * TB376FC_CAM_RPMH_TCS_DISTANCE);
-    const uint64_t irqBase = TB376FC_CAM_RPMH_RSC_BASE + TB376FC_CAM_RPMH_TCS_OFFSET;
-    const uint32_t tcsMask = 1U << chosen;
+        const uint64_t tcsBase = TB376FC_CAM_RPMH_RSC_BASE + TB376FC_CAM_RPMH_TCS_OFFSET +
+                                 (static_cast<uint64_t>(chosen) * TB376FC_CAM_RPMH_TCS_DISTANCE);
+        const uint64_t irqBase = TB376FC_CAM_RPMH_RSC_BASE + TB376FC_CAM_RPMH_TCS_OFFSET;
+        const uint32_t tcsMask = 1U << chosen;
 
-    if (safeWrite32(ops, tcsBase + cmdEnOff, 0U) != TB376FC_CAM_OK ||
-        !rpmhWaitEq(ops, tcsBase + cmdEnOff, 0U, 2000U) ||
-        safeWrite32(ops, tcsBase + waitOff, 0U) != TB376FC_CAM_OK ||
-        !rpmhWaitEq(ops, tcsBase + waitOff, 0U, 2000U)) {
-        return TB376FC_CAM_ERR_RPMH;
-    }
-
-    uint32_t origIrqEn = 0U;
-    (void)safeRead32(ops, irqBase + 0x00ULL, &origIrqEn);
-    (void)safeWrite32(ops, irqBase + 0x00ULL, origIrqEn & ~tcsMask);
-    (void)safeWrite32(ops, irqBase + 0x08ULL, tcsMask);
-
-    uint32_t enMask = 0U;
-    uint32_t wtMask = 0U;
-    for (size_t i = 0U; i < count; ++i) {
-        const uint64_t cBase = tcsBase + (static_cast<uint64_t>(i) * cmdStride);
-        const uint32_t msgId = waits[i] ? TB376FC_CAM_RPMH_MSGID_WRITE_WAIT : TB376FC_CAM_RPMH_MSGID_WRITE_FIRE;
-        if (safeWrite32(ops, cBase + msgIdOff, msgId) != TB376FC_CAM_OK ||
-            safeWrite32(ops, cBase + addrOff, addrs[i]) != TB376FC_CAM_OK ||
-            safeWrite32(ops, cBase + dataOff, datas[i]) != TB376FC_CAM_OK) {
-            (void)safeWrite32(ops, irqBase + 0x00ULL, origIrqEn);
-            return TB376FC_CAM_ERR_RPMH;
+        if (safeWrite32(ops, tcsBase + cmdEnOff, 0U) != TB376FC_CAM_OK ||
+            !rpmhWaitEq(ops, tcsBase + cmdEnOff, 0U, 2000U) ||
+            safeWrite32(ops, tcsBase + waitOff, 0U) != TB376FC_CAM_OK ||
+            !rpmhWaitEq(ops, tcsBase + waitOff, 0U, 2000U)) {
+            goto unlock_out;
         }
-        enMask |= (1U << i);
-        if (waits[i]) {
-            wtMask |= (1U << i);
+
+        uint32_t origIrqEn = 0U;
+        (void)safeRead32(ops, irqBase + 0x00ULL, &origIrqEn);
+        const uint32_t origIrqBit = origIrqEn & tcsMask;
+        (void)safeWrite32(ops, irqBase + 0x00ULL, origIrqEn & ~tcsMask);
+        (void)safeWrite32(ops, irqBase + 0x08ULL, tcsMask);
+
+        uint32_t enMask = 0U;
+        uint32_t wtMask = 0U;
+        for (size_t i = 0U; i < count; ++i) {
+            const uint64_t cBase = tcsBase + (static_cast<uint64_t>(i) * cmdStride);
+            const uint32_t msgId = waits[i] ? TB376FC_CAM_RPMH_MSGID_WRITE_WAIT : TB376FC_CAM_RPMH_MSGID_WRITE_FIRE;
+            if (safeWrite32(ops, cBase + msgIdOff, msgId) != TB376FC_CAM_OK ||
+                safeWrite32(ops, cBase + addrOff, addrs[i]) != TB376FC_CAM_OK ||
+                safeWrite32(ops, cBase + dataOff, datas[i]) != TB376FC_CAM_OK) {
+                rpmhRestoreIrqBit(ops, irqBase, tcsMask, origIrqBit);
+                goto unlock_out;
+            }
+            enMask |= (1U << i);
+            if (waits[i]) {
+                wtMask |= (1U << i);
+            }
         }
-    }
-    if (safeWrite32(ops, tcsBase + waitOff, wtMask) != TB376FC_CAM_OK ||
-        safeWrite32(ops, tcsBase + cmdEnOff, enMask) != TB376FC_CAM_OK) {
-        (void)safeWrite32(ops, irqBase + 0x00ULL, origIrqEn);
-        return TB376FC_CAM_ERR_RPMH;
-    }
-    doBarrier(ops);
+        if (safeWrite32(ops, tcsBase + waitOff, wtMask) != TB376FC_CAM_OK ||
+            safeWrite32(ops, tcsBase + cmdEnOff, enMask) != TB376FC_CAM_OK) {
+            rpmhRestoreIrqBit(ops, irqBase, tcsMask, origIrqBit);
+            goto unlock_out;
+        }
+        doBarrier(ops);
 
-    /* Exact qcom_rpmh.ko __tcs_set_trigger(true) sequence */
-    uint32_t ctrlOrig = 0U;
-    (void)safeRead32(ops, tcsBase + ctrlOff, &ctrlOrig);
-    const uint32_t clrTrig = ctrlOrig & ~TB376FC_CAM_RPMH_TCS_CTRL_TRIGGER;
-    const uint32_t clrBoth = ctrlOrig & ~(TB376FC_CAM_RPMH_TCS_CTRL_TRIGGER | TB376FC_CAM_RPMH_TCS_CTRL_SYNC);
-    (void)safeWrite32(ops, tcsBase + ctrlOff, clrTrig);
-    (void)rpmhWaitEq(ops, tcsBase + ctrlOff, clrTrig, 2000U);
-    (void)safeWrite32(ops, tcsBase + ctrlOff, clrBoth);
-    (void)rpmhWaitEq(ops, tcsBase + ctrlOff, clrBoth, 2000U);
-    (void)safeWrite32(ops, tcsBase + ctrlOff, TB376FC_CAM_RPMH_TCS_CTRL_SYNC);
-    (void)rpmhWaitEq(ops, tcsBase + ctrlOff, TB376FC_CAM_RPMH_TCS_CTRL_SYNC, 2000U);
-    doBarrier(ops);
-    if (safeWrite32(ops, tcsBase + ctrlOff,
-                    TB376FC_CAM_RPMH_TCS_CTRL_SYNC | TB376FC_CAM_RPMH_TCS_CTRL_TRIGGER) != TB376FC_CAM_OK) {
-        (void)safeWrite32(ops, irqBase + 0x00ULL, origIrqEn);
-        return TB376FC_CAM_ERR_RPMH;
-    }
-    doBarrier(ops);
+        /* Exact qcom_rpmh.ko __tcs_set_trigger(true) sequence */
+        uint32_t ctrlOrig = 0U;
+        (void)safeRead32(ops, tcsBase + ctrlOff, &ctrlOrig);
+        const uint32_t clrTrig = ctrlOrig & ~TB376FC_CAM_RPMH_TCS_CTRL_TRIGGER;
+        const uint32_t clrBoth = ctrlOrig & ~(TB376FC_CAM_RPMH_TCS_CTRL_TRIGGER | TB376FC_CAM_RPMH_TCS_CTRL_SYNC);
+        (void)safeWrite32(ops, tcsBase + ctrlOff, clrTrig);
+        (void)rpmhWaitEq(ops, tcsBase + ctrlOff, clrTrig, 2000U);
+        (void)safeWrite32(ops, tcsBase + ctrlOff, clrBoth);
+        (void)rpmhWaitEq(ops, tcsBase + ctrlOff, clrBoth, 2000U);
+        (void)safeWrite32(ops, tcsBase + ctrlOff, TB376FC_CAM_RPMH_TCS_CTRL_SYNC);
+        (void)rpmhWaitEq(ops, tcsBase + ctrlOff, TB376FC_CAM_RPMH_TCS_CTRL_SYNC, 2000U);
+        doBarrier(ops);
+        if (safeWrite32(ops, tcsBase + ctrlOff,
+                        TB376FC_CAM_RPMH_TCS_CTRL_SYNC | TB376FC_CAM_RPMH_TCS_CTRL_TRIGGER) != TB376FC_CAM_OK) {
+            rpmhRestoreIrqBit(ops, irqBase, tcsMask, origIrqBit);
+            goto unlock_out;
+        }
+        doBarrier(ops);
 
-    /* Wait 20 us (~384 XO cycles) before first status read to avoid stale-IDLE abort race! */
-    doUdelay(ops, 20U);
+        /* Wait 20 us (~384 XO cycles) before first status read to avoid stale-IDLE abort race! */
+        doUdelay(ops, 20U);
 
-    bool done = false;
-    uint32_t lastIrqSt = 0U;
-    uint32_t lastComplCnt = 0U;
-    for (uint32_t i = 0U; i < 2000U; ++i) {
-        uint32_t st = 0U;
-        if (safeRead32(ops, tcsBase + statOff, &st) == TB376FC_CAM_OK && (st & 0x1U) != 0U) {
-            uint32_t irqSt = 0U;
-            (void)safeRead32(ops, irqBase + 0x04ULL, &irqSt);
-            lastIrqSt = irqSt;
-            bool anyPending = false;
-            uint32_t complCnt = 0U;
-            for (size_t c = 0U; c < count; ++c) {
-                uint32_t cst = 0U;
-                const uint64_t cBase = tcsBase + (static_cast<uint64_t>(c) * cmdStride);
-                if (safeRead32(ops, cBase + cmdStatOff, &cst) == TB376FC_CAM_OK) {
-                    if ((cst & (TB376FC_CAM_RPMH_CMD_STAT_ISSUED | TB376FC_CAM_RPMH_CMD_STAT_COMPL)) ==
-                        TB376FC_CAM_RPMH_CMD_STAT_ISSUED) {
-                        anyPending = true;
+        bool done = false;
+        uint32_t lastIrqSt = 0U;
+        uint32_t lastComplCnt = 0U;
+        for (uint32_t i = 0U; i < 2000U; ++i) {
+            uint32_t st = 0U;
+            if (safeRead32(ops, tcsBase + statOff, &st) == TB376FC_CAM_OK && (st & 0x1U) != 0U) {
+                uint32_t irqSt = 0U;
+                (void)safeRead32(ops, irqBase + 0x04ULL, &irqSt);
+                lastIrqSt = irqSt;
+                bool anyPending = false;
+                uint32_t complCnt = 0U;
+                for (size_t c = 0U; c < count; ++c) {
+                    uint32_t cst = 0U;
+                    const uint64_t cBase = tcsBase + (static_cast<uint64_t>(c) * cmdStride);
+                    if (safeRead32(ops, cBase + cmdStatOff, &cst) == TB376FC_CAM_OK) {
+                        if ((cst & (TB376FC_CAM_RPMH_CMD_STAT_ISSUED | TB376FC_CAM_RPMH_CMD_STAT_COMPL)) ==
+                            TB376FC_CAM_RPMH_CMD_STAT_ISSUED) {
+                            anyPending = true;
+                            break;
+                        }
+                        if ((cst & TB376FC_CAM_RPMH_CMD_STAT_COMPL) != 0U) {
+                            complCnt += 1U;
+                        }
+                    }
+                }
+                lastComplCnt = complCnt;
+                const bool positiveDone = ((irqSt & tcsMask) != 0U) || (complCnt == static_cast<uint32_t>(count));
+                if (!anyPending && (positiveDone || i >= 50U)) {
+                    doUdelay(ops, 5U);
+                    uint32_t st2 = 0U;
+                    if (safeRead32(ops, tcsBase + statOff, &st2) == TB376FC_CAM_OK && (st2 & 0x1U) != 0U) {
+                        done = true;
                         break;
                     }
-                    if ((cst & TB376FC_CAM_RPMH_CMD_STAT_COMPL) != 0U) {
-                        complCnt += 1U;
-                    }
                 }
             }
-            lastComplCnt = complCnt;
-            const bool positiveDone = ((irqSt & tcsMask) != 0U) || (complCnt == static_cast<uint32_t>(count));
-            if (!anyPending && (positiveDone || i >= 50U)) {
-                doUdelay(ops, 5U);
-                uint32_t st2 = 0U;
-                if (safeRead32(ops, tcsBase + statOff, &st2) == TB376FC_CAM_OK && (st2 & 0x1U) != 0U) {
-                    done = true;
-                    break;
-                }
-            }
+            doUdelay(ops, 10U);
         }
-        doUdelay(ops, 10U);
+
+        gCamRpmhDiag =
+            ((chosen & 0xfU) << 28) |
+            (((lastIrqSt & tcsMask) != 0U) ? (1U << 27) : 0U) |
+            ((lastComplCnt & 0x7U) << 24) |
+            (addrs[count - 1U] & UINT32_C(0x00ffffff));
+
+        /* Exact qcom_rpmh.ko tcs_tx_done teardown: clear TRIGGER/SYNC, CMD_EN=0, WAIT=0, IRQ_CLR */
+        if (done) {
+            uint32_t curCtrl = 0U;
+            (void)safeRead32(ops, tcsBase + ctrlOff, &curCtrl);
+            const uint32_t tdTrig = curCtrl & ~TB376FC_CAM_RPMH_TCS_CTRL_TRIGGER;
+            const uint32_t tdBoth = curCtrl & ~(TB376FC_CAM_RPMH_TCS_CTRL_TRIGGER | TB376FC_CAM_RPMH_TCS_CTRL_SYNC);
+            (void)safeWrite32(ops, tcsBase + ctrlOff, tdTrig);
+            (void)rpmhWaitEq(ops, tcsBase + ctrlOff, tdTrig, 2000U);
+            (void)safeWrite32(ops, tcsBase + ctrlOff, tdBoth);
+            (void)rpmhWaitEq(ops, tcsBase + ctrlOff, tdBoth, 2000U);
+            (void)safeWrite32(ops, tcsBase + cmdEnOff, 0U);
+            (void)rpmhWaitEq(ops, tcsBase + cmdEnOff, 0U, 2000U);
+            (void)safeWrite32(ops, tcsBase + waitOff, 0U);
+            (void)rpmhWaitEq(ops, tcsBase + waitOff, 0U, 2000U);
+        }
+        (void)safeWrite32(ops, irqBase + 0x08ULL, tcsMask);
+        rpmhRestoreIrqBit(ops, irqBase, tcsMask, origIrqBit);
+        doBarrier(ops);
+        rc = done ? TB376FC_CAM_OK : TB376FC_CAM_ERR_RPMH;
     }
 
-    gCamRpmhDiag =
-        ((chosen & 0xfU) << 28) |
-        (((lastIrqSt & tcsMask) != 0U) ? (1U << 27) : 0U) |
-        ((lastComplCnt & 0x7U) << 24) |
-        (addrs[count - 1U] & UINT32_C(0x00ffffff));
-
-    /* Exact qcom_rpmh.ko tcs_tx_done teardown: clear TRIGGER/SYNC, CMD_EN=0, WAIT=0, IRQ_CLR */
-    if (done) {
-        uint32_t curCtrl = 0U;
-        (void)safeRead32(ops, tcsBase + ctrlOff, &curCtrl);
-        const uint32_t tdTrig = curCtrl & ~TB376FC_CAM_RPMH_TCS_CTRL_TRIGGER;
-        const uint32_t tdBoth = curCtrl & ~(TB376FC_CAM_RPMH_TCS_CTRL_TRIGGER | TB376FC_CAM_RPMH_TCS_CTRL_SYNC);
-        (void)safeWrite32(ops, tcsBase + ctrlOff, tdTrig);
-        (void)rpmhWaitEq(ops, tcsBase + ctrlOff, tdTrig, 2000U);
-        (void)safeWrite32(ops, tcsBase + ctrlOff, tdBoth);
-        (void)rpmhWaitEq(ops, tcsBase + ctrlOff, tdBoth, 2000U);
-        (void)safeWrite32(ops, tcsBase + cmdEnOff, 0U);
-        (void)rpmhWaitEq(ops, tcsBase + cmdEnOff, 0U, 2000U);
-        (void)safeWrite32(ops, tcsBase + waitOff, 0U);
-        (void)rpmhWaitEq(ops, tcsBase + waitOff, 0U, 2000U);
+unlock_out:
+    if (tb376fc_rpmh_drv2_unlock) {
+        tb376fc_rpmh_drv2_unlock();
     }
-    (void)safeWrite32(ops, irqBase + 0x08ULL, tcsMask);
-    (void)safeWrite32(ops, irqBase + 0x00ULL, origIrqEn);
-    doBarrier(ops);
-    return done ? TB376FC_CAM_OK : TB376FC_CAM_ERR_RPMH;
+    return rc;
 }
 
 static int voteActiveMmcxCorner(const Tb376fcCamHwOps *ops, Tb376fcCamRailState *rails) {
@@ -5046,6 +5082,16 @@ static void streamMarkSlotBusy(const Tb376fcCamHwOps *ops, const Tb376fcCamStrea
     }
 }
 
+static uint64_t streamIncFramesDropped(Tb376fcCamStreamCtx *ctx) {
+    const uint64_t nextDrop = __atomic_load_n(&ctx->frames_dropped, __ATOMIC_RELAXED) + 1ULL;
+    __atomic_store_n(&ctx->frames_dropped, nextDrop, __ATOMIC_RELEASE);
+    if (ctx->ring_va != nullptr) {
+        Tb376fcCamIpcRingHeader *hdr = reinterpret_cast<Tb376fcCamIpcRingHeader *>(ctx->ring_va);
+        hdr->frames_dropped = nextDrop;
+    }
+    return nextDrop;
+}
+
 static int streamArmWm0Slot(
     const Tb376fcCamHwOps *ops,
     const Tb376fcCamStreamCtx *ctx,
@@ -6195,7 +6241,7 @@ static int streamSoftRecoverCsidWm0(
     ctx->next_armed_slot     = s;
     ctx->vbi_eof_consumed    = false;
     ctx->dropped_before_next = true;
-    ctx->frames_dropped     += 1ULL;
+    (void)streamIncFramesDropped(ctx);
     ctx->rdi0_sticky_cleared = false;
     return TB376FC_CAM_OK;
 }
@@ -6413,7 +6459,7 @@ extern "C" int tb376fc_cam_stream_poll_step(
                 return arc;
             }
             ctx->next_armed_slot     = nextSlot;
-            ctx->frames_dropped     += 1ULL;
+            (void)streamIncFramesDropped(ctx);
             ctx->dropped_before_next = true;
             streamClearCsidBits(ops, TB376FC_CAM_CSID_RDI0_IRQ_CAMIF_EOF | TB376FC_CAM_CSID_RDI0_IRQ_CAMIF_SOF,
                                 bdSt, rxSt);
@@ -6449,14 +6495,41 @@ extern "C" int tb376fc_cam_stream_poll_step(
                 return arc;
             }
             ctx->next_armed_slot = nextSlot;
-            /* Verify SOF did not beat our RUP during the tiny VBI window! */
+            /* Verify SOF did not race our RUP during the tiny VBI window! */
             uint32_t postRdi0 = 0U;
             if (safeRead32(ops, b + TB376FC_CAM_CSID_RDI0_IRQ_STATUS, &postRdi0) == TB376FC_CAM_OK &&
                 (postRdi0 & TB376FC_CAM_CSID_RDI0_IRQ_CAMIF_SOF) != 0U) {
-                /* Conservative self-healing drop: SOF raced our RUP; HW may be overwriting s. */
-                ctx->frames_dropped     += 1ULL;
+                /* Inspect WM0 active/current addresses to see whether HW already latched
+                 * nextSlot (our RUP beat SOF -> advance write_slot=nextSlot and immediately
+                 * pre-arm next2 so HW/SW never desync or stall RDI0) or re-latched slot[s]
+                 * (SOF beat our RUP -> keep write_slot=s with pending nextSlot RUP). */
+                uint32_t postWma0 = 0U, postWma3 = 0U;
+                (void)safeRead32(ops, b + TB376FC_CAM_VFE_WM0_ADDR_STATUS0, &postWma0);
+                (void)safeRead32(ops, b + TB376FC_CAM_VFE_WM0_ADDR_STATUS3, &postWma3);
+                const uint32_t nextStart = ctx->slot_iovas[nextSlot] >> TB376FC_CAM_VFE_WM0_ADDR_SHIFT;
+                const uint32_t nextEnd =
+                    (ctx->slot_iovas[nextSlot] + ctx->mode.raw_frame_bytes) >> TB376FC_CAM_VFE_WM0_ADDR_SHIFT;
+                const bool hwLatchedNext =
+                    (nextStart != 0U) &&
+                    ((postWma0 == nextStart) ||
+                     (postWma3 >= nextStart && postWma3 <= nextEnd));
+                if (hwLatchedNext) {
+                    const uint32_t next2 = (nextSlot + 1U) % TB376FC_CAM_IPC_RING_SLOTS;
+                    streamMarkSlotBusy(ops, ctx, nextSlot);
+                    const int arc2 = streamArmWm0Slot(ops, ctx, next2, true);
+                    if (arc2 != TB376FC_CAM_OK) {
+                        ctx->last_error = arc2;
+                        return arc2;
+                    }
+                    ctx->write_slot      = nextSlot;
+                    ctx->next_armed_slot = next2;
+                    ctx->last_wma0       = postWma0;
+                    ctx->last_wma3       = postWma3;
+                }
+                (void)streamIncFramesDropped(ctx);
                 ctx->dropped_before_next = true;
                 ctx->last_sof_ns         = nowNs;
+                ctx->vbi_eof_consumed    = false;
                 streamClearCsidBits(ops, TB376FC_CAM_CSID_RDI0_IRQ_CAMIF_SOF, deferBdClear ? bdSt : 0U, 0U);
                 return TB376FC_CAM_OK;
             }
@@ -6539,6 +6612,16 @@ extern "C" int tb376fc_cam_stream_poll_step(
         }
         if (drained) {
             wmFrameEnd = true;
+        } else if (postWma3 > slotStartAddr && postWma3 < slotEndAddr) {
+            /* Unfinished AXI drain after 1.0 ms cap: WM0 is strictly mid-slot
+             * (slotStartAddr < postWma3 < slotEndAddr), so drop without dc ivac or
+             * publishing torn bottom rows to userspace. Note: on real SM8735P VFE-Lite0,
+             * WM0_ADDR_STATUS3 holds slotStartAddr throughout VBI until next CAMIF_SOF
+             * (critical for Rear OV13B10 8.54 ms VBI), so postWma3 == slotStartAddr is
+             * a normal completed frame after the 1.0 ms AXI drain cushion! */
+            (void)streamIncFramesDropped(ctx);
+            ctx->dropped_before_next = true;
+            return TB376FC_CAM_OK;
         }
     }
 
@@ -6566,7 +6649,7 @@ extern "C" int tb376fc_cam_stream_poll_step(
         }
         if (!sawPx) {
             ctx->startup_empty_eof += 1U;
-            ctx->frames_dropped += 1ULL;
+            (void)streamIncFramesDropped(ctx);
             return TB376FC_CAM_OK;
         }
     }
@@ -6575,13 +6658,14 @@ extern "C" int tb376fc_cam_stream_poll_step(
     const int postSmmuRc = streamReadSmmuFsr(ops, ctx, &curFsr);
     ctx->last_smmu_fsr = curFsr;
     if (postSmmuRc != TB376FC_CAM_OK) {
-        ctx->last_error = postSmmuRc;
+        __atomic_store_n(&ctx->last_error, postSmmuRc, __ATOMIC_RELEASE);
         return postSmmuRc;
     }
 
     /* Build & publish FrameMeta into shared RingHeader with odd/even slot_gen fence */
     ctx->seq += 1ULL;
-    ctx->frames_captured += 1ULL;
+    const uint64_t nextCaptured = __atomic_load_n(&ctx->frames_captured, __ATOMIC_RELAXED) + 1ULL;
+    __atomic_store_n(&ctx->frames_captured, nextCaptured, __ATOMIC_RELEASE);
     ctx->slots_written_mask |= (1U << s);
     /* Clear non-SOF/EOF sticky upper RDI0 IRQ bits ONCE after Frame 0/1 (or post soft-rec)
      * so any subsequent uc err-hw / uc soft-rec isolates the exact stalled-frame error bits! */
@@ -6601,6 +6685,10 @@ extern "C" int tb376fc_cam_stream_poll_step(
         frameFlags |= TB376FC_CAM_IPC_FLAG_AE_UPDATED;
         ctx->ae_applied_flag = 0U;
     }
+    if (ctx->focus_applied_flag != 0U) {
+        frameFlags |= TB376FC_CAM_IPC_FLAG_FOCUS_UPDATED;
+        ctx->focus_applied_flag = 0U;
+    }
     if (ctx->dropped_before_next) {
         frameFlags |= TB376FC_CAM_IPC_FLAG_DROPPED_BEFORE;
         ctx->dropped_before_next = false;
@@ -6608,6 +6696,10 @@ extern "C" int tb376fc_cam_stream_poll_step(
     if (ctx->thermal_warn_active) {
         frameFlags |= TB376FC_CAM_IPC_FLAG_THERMAL_WARN;
     }
+
+    const uint32_t curExp = __atomic_load_n(&ctx->cur_exposure_lines, __ATOMIC_ACQUIRE);
+    const uint32_t curGain = __atomic_load_n(&ctx->cur_gain_x256, __ATOMIC_ACQUIRE);
+    const uint64_t curDropped = __atomic_load_n(&ctx->frames_dropped, __ATOMIC_ACQUIRE);
 
     Tb376fcCamIpcFrameMeta meta;
     tb376fc_cam_zero_volatile(&meta, sizeof(meta));
@@ -6621,14 +6713,14 @@ extern "C" int tb376fc_cam_stream_poll_step(
     meta.raw_stride     = ctx->mode.raw_stride;
     meta.raw_width      = ctx->mode.raw_width;
     meta.raw_height     = ctx->mode.raw_height;
-    meta.exposure_lines = ctx->cur_exposure_lines;
-    meta.exposure_us    = streamExpLinesToUs(ctx->cur_exposure_lines, ctx->line_time_ns);
-    meta.gain_x256      = ctx->cur_gain_x256;
+    meta.exposure_lines = curExp;
+    meta.exposure_us    = streamExpLinesToUs(curExp, ctx->line_time_ns);
+    meta.gain_x256      = curGain;
     meta.sensor_id      = ctx->sensor_chip_id;
     meta.sensor_slot    = static_cast<uint16_t>(ctx->mode.sensor_slot);
     meta.bayer_order    = ctx->mode.bayer_order;
     meta.flags          = frameFlags;
-    meta.dropped_frames = static_cast<uint32_t>(ctx->frames_dropped);
+    meta.dropped_frames = static_cast<uint32_t>(curDropped);
     meta.temp_deci_c    = (ctx->cur_temp_dc != 0) ? ctx->cur_temp_dc : ctx->peak_temp_dc;
     meta.smmu_fsr       = ctx->last_smmu_fsr;
     meta.line_time_ns   = ctx->line_time_ns;
@@ -6641,8 +6733,8 @@ extern "C" int tb376fc_cam_stream_poll_step(
     }
     camCopyVolatile(&hdr->slots[s], &meta, sizeof(meta));
     hdr->latest_slot     = s;
-    hdr->frames_captured = ctx->frames_captured;
-    hdr->frames_dropped  = ctx->frames_dropped;
+    hdr->frames_captured = nextCaptured;
+    hdr->frames_dropped  = curDropped;
     hdr->latest_seq      = ctx->seq;
     doBarrier(ops);
     hdr->slot_gen[s] += 1U; /* even = stable */
@@ -6743,9 +6835,9 @@ extern "C" int tb376fc_cam_stream_apply_ae_gain(
         return wrc;
     }
 
-    ctx->cur_exposure_lines = exp;
-    ctx->cur_gain_x256      = gain;
-    ctx->ae_applied_flag    = 1U;
+    __atomic_store_n(&ctx->cur_exposure_lines, exp, __ATOMIC_RELEASE);
+    __atomic_store_n(&ctx->cur_gain_x256, gain, __ATOMIC_RELEASE);
+    ctx->ae_applied_flag = 1U;
     tb376fc_cam_stream_touch_activity(ops, ctx);
     out_resp->status = TB376FC_CAM_OK;
     return TB376FC_CAM_OK;
@@ -6770,7 +6862,8 @@ extern "C" int tb376fc_cam_stream_set_focus_dac(
         ops, 0U, ctx->active_cci_freq, TB376FC_CAM_VCM_GT9772_SID7,
         wDac, 1U, doNowNs(ops), false, 160U);
     if (rc == TB376FC_CAM_OK) {
-        ctx->vcm_dac = clamped;
+        __atomic_store_n(&ctx->vcm_dac, clamped, __ATOMIC_RELEASE);
+        ctx->focus_applied_flag = 1U;
         ctx->i2c_writes_sent += 1U;
         tb376fc_cam_stream_touch_activity(ops, ctx);
     }
@@ -6801,8 +6894,11 @@ extern "C" void tb376fc_cam_stream_mark_teardown_origin(
     if (inout_stream_error && *inout_stream_error == TB376FC_CAM_OK) {
         *inout_stream_error = TB376FC_CAM_ERR_SLEEP_ABORT;
     }
-    if (ctx && ctx->last_error == TB376FC_CAM_OK) {
-        ctx->last_error = TB376FC_CAM_ERR_SLEEP_ABORT;
+    if (ctx) {
+        int expErr = TB376FC_CAM_OK;
+        (void)__atomic_compare_exchange_n(
+            &ctx->last_error, &expErr, TB376FC_CAM_ERR_SLEEP_ABORT,
+            false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
     }
     void *hdrPtr = ring_va ? ring_va : (ctx ? static_cast<void *>(ctx->ring_va) : nullptr);
     if (hdrPtr != nullptr) {

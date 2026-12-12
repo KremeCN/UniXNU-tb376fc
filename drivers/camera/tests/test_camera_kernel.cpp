@@ -67,6 +67,9 @@ struct MockCamHw {
     bool injectStickyPhantomBufDone = false;
     bool injectEmptyFrame0Eof = false;
     bool simulateStickyCsidClear = false;
+    bool injectVbiSofOnRup = false;
+    uint32_t injectVbiSofWma0 = 0U;
+    uint32_t injectVbiSofWma3 = 0U;
     uint32_t ov13DelayedFrameMs = 0U;
     uint32_t ov13StreamElapsedMs = 0U;
     uint32_t ov13RupAupCount = 0U;
@@ -1440,6 +1443,13 @@ struct MockCamHw {
             ov13RupAupCount += 1U;
             if (continuousRingMode) {
                 ringShadowSlotIova = readArmedWm0Iova();
+            }
+            if (injectVbiSofOnRup) {
+                injectVbiSofOnRup = false;
+                const uint64_t ib = TB376FC_CAM_IFELITE0_BASE;
+                regs[ib + TB376FC_CAM_CSID_RDI0_IRQ_STATUS] |= TB376FC_CAM_CSID_RDI0_IRQ_CAMIF_SOF;
+                regs[ib + TB376FC_CAM_VFE_WM0_ADDR_STATUS0]  = injectVbiSofWma0;
+                regs[ib + TB376FC_CAM_VFE_WM0_ADDR_STATUS3]  = injectVbiSofWma3;
             }
             if (injectStickyPhantomBufDone) {
                 const uint32_t baseAddr = TB376FC_CAM_SMMU_IOVA_BASE >> TB376FC_CAM_VFE_WM0_ADDR_SHIFT;
@@ -4270,7 +4280,9 @@ void testSuite9VcmHysteresisAndRecovery() {
         CHECK((hw.regs[ib + TB376FC_CAM_CSID_BUF_DONE_IRQ_STATUS] & TB376FC_CAM_VFE_WM0_BUF_DONE_BIT) == 0U);
         hw.delayedDrainSetBd = true;
 
-        /* 9G-4 (): Worst-case never-draining stall caps strictly at 10 x 100 us = 1.0 ms (< GC08A8 1.3 ms VBI). */
+        /* 9G-4 (P1-CAM-3): Worst-case never-draining stall caps strictly at 10 x 100 us = 1.0 ms
+         * (< GC08A8 1.3 ms VBI) AND drops the unfinished slot WITHOUT running dc ivac or publishing
+         * torn bottom rows! */
         hw.regs[ib + TB376FC_CAM_CSID_RDI0_IRQ_STATUS] = TB376FC_CAM_CSID_RDI0_IRQ_CAMIF_SOF;
         bool rdySof2 = true;
         CHECK(tb376fc_cam_stream_poll_step(&ops, &sctx, &rdySof2, nullptr) == TB376FC_CAM_OK);
@@ -4284,13 +4296,20 @@ void testSuite9VcmHysteresisAndRecovery() {
         hw.regs[ib + TB376FC_CAM_VFE_WM0_ADDR_STATUS3]     = end2 - 0x20U;
         hw.delayedDrainSteps = 0U;
         const uint32_t udelay4 = hw.udelayCalls;
-        bool rdyEof2 = false;
+        const uint32_t inval4  = hw.cacheInvalCalls;
+        const uint64_t drops4  = sctx.frames_dropped;
+        bool rdyEof2 = true;
         Tb376fcCamIpcFrameMeta meta2{};
         CHECK(tb376fc_cam_stream_poll_step(&ops, &sctx, &rdyEof2, &meta2) == TB376FC_CAM_OK);
-        CHECK(rdyEof2 && meta2.seq == 3ULL && meta2.slot_index == 2U);
+        CHECK(!rdyEof2);
         CHECK((hw.udelayCalls - udelay4) == 10U);
+        CHECK(hw.cacheInvalCalls == inval4);
+        CHECK(sctx.frames_dropped == drops4 + 1ULL);
+        CHECK(hdr->frames_dropped == sctx.frames_dropped);
+        CHECK(sctx.dropped_before_next);
 
-        /* 9G-5 (): Slot wrap where wma3 < slotStartAddr exits drain loop in 0 udelay! */
+        /* 9G-5 (): Slot wrap where wma3 < slotStartAddr exits drain loop in 0 udelay and
+         * carries TB376FC_CAM_IPC_FLAG_DROPPED_BEFORE from the dropped unfinished slot! */
         hw.regs[ib + TB376FC_CAM_CSID_RDI0_IRQ_STATUS] = TB376FC_CAM_CSID_RDI0_IRQ_CAMIF_SOF;
         bool rdySof3 = true;
         CHECK(tb376fc_cam_stream_poll_step(&ops, &sctx, &rdySof3, nullptr) == TB376FC_CAM_OK);
@@ -4305,7 +4324,8 @@ void testSuite9VcmHysteresisAndRecovery() {
         bool rdyEof3 = false;
         Tb376fcCamIpcFrameMeta meta3{};
         CHECK(tb376fc_cam_stream_poll_step(&ops, &sctx, &rdyEof3, &meta3) == TB376FC_CAM_OK);
-        CHECK(rdyEof3 && meta3.seq == 4ULL && meta3.slot_index == 3U);
+        CHECK(rdyEof3 && meta3.seq == 3ULL && meta3.slot_index == 3U);
+        CHECK((meta3.flags & TB376FC_CAM_IPC_FLAG_DROPPED_BEFORE) != 0U);
         CHECK((hw.udelayCalls - udelay5) == 0U);
 
         Tb376fcCamShutdownAudit aud9g{};
@@ -4362,6 +4382,162 @@ void testSuite9VcmHysteresisAndRecovery() {
         CHECK(rsctx.startup_empty_eof == 1U);
         CHECK(rsctx.frames_dropped == 1ULL);
         CHECK((rhw.udelayCalls - rudelay0) == 0U);
+
+        /* 9G-7: Rear VCM focus DAC write emits one-shot TB376FC_CAM_IPC_FLAG_FOCUS_UPDATED
+         * on the next completed frame and clears on the following frame. */
+        CHECK(tb376fc_cam_stream_set_focus_dac(&rops, &rsctx, 320U) == TB376FC_CAM_OK);
+        CHECK(rsctx.vcm_dac == 320U);
+        CHECK(rsctx.focus_applied_flag == 1U);
+        const uint32_t rSlot1 = rsctx.write_slot;
+        const uint32_t rEnd1 =
+            (rsctx.slot_iovas[rSlot1] + rsctx.mode.raw_frame_bytes) >> TB376FC_CAM_VFE_WM0_ADDR_SHIFT;
+        std::memset(rring.backing.data() + rsctx.slot_offsets[rSlot1], 0x66U, rsctx.mode.raw_frame_bytes);
+        rhw.regs[rib + TB376FC_CAM_CSID_RDI0_IRQ_STATUS]     = TB376FC_CAM_CSID_RDI0_IRQ_CAMIF_EOF;
+        rhw.regs[rib + TB376FC_CAM_CSID_BUF_DONE_IRQ_STATUS] = TB376FC_CAM_VFE_WM0_BUF_DONE_BIT;
+        rhw.regs[rib + TB376FC_CAM_VFE_WM0_ADDR_STATUS3]     = rEnd1;
+        bool rdyFoc1 = false;
+        Tb376fcCamIpcFrameMeta rmetaFoc1{};
+        CHECK(tb376fc_cam_stream_poll_step(&rops, &rsctx, &rdyFoc1, &rmetaFoc1) == TB376FC_CAM_OK);
+        CHECK(rdyFoc1);
+        CHECK((rmetaFoc1.flags & TB376FC_CAM_IPC_FLAG_FOCUS_UPDATED) != 0U);
+        CHECK(rsctx.focus_applied_flag == 0U);
+
+        const uint32_t rSlot2 = rsctx.write_slot;
+        const uint32_t rEnd2 =
+            (rsctx.slot_iovas[rSlot2] + rsctx.mode.raw_frame_bytes) >> TB376FC_CAM_VFE_WM0_ADDR_SHIFT;
+        std::memset(rring.backing.data() + rsctx.slot_offsets[rSlot2], 0x77U, rsctx.mode.raw_frame_bytes);
+        rhw.regs[rib + TB376FC_CAM_CSID_RDI0_IRQ_STATUS]     = TB376FC_CAM_CSID_RDI0_IRQ_CAMIF_EOF;
+        rhw.regs[rib + TB376FC_CAM_CSID_BUF_DONE_IRQ_STATUS] = TB376FC_CAM_VFE_WM0_BUF_DONE_BIT;
+        rhw.regs[rib + TB376FC_CAM_VFE_WM0_ADDR_STATUS3]     = rEnd2;
+        bool rdyFoc2 = false;
+        Tb376fcCamIpcFrameMeta rmetaFoc2{};
+        CHECK(tb376fc_cam_stream_poll_step(&rops, &rsctx, &rdyFoc2, &rmetaFoc2) == TB376FC_CAM_OK);
+        CHECK(rdyFoc2);
+        CHECK((rmetaFoc2.flags & TB376FC_CAM_IPC_FLAG_FOCUS_UPDATED) == 0U);
+
+        /* 9G-8: Missed-SOF VBI RUP race regression (both RUP-won & SOF-won outcomes +
+         * atomic frames_dropped sync into RingHeader):
+         *  - Case A (RUP beat SOF): HW already latched nextSlot into WM0_ADDR_STATUS0 ->
+         *    must advance write_slot=nextSlot, immediately pre-arm next2=(nextSlot+1)%6,
+         *    and publish nextSlot cleanly on Frame N+1 EOF without stalling RDI0!
+         *  - Case B (SOF beat RUP): HW re-latched slot[s] -> must keep write_slot=s with
+         *    pending next_armed_slot=nextSlot and recover cleanly on Frame N+1 EOF. */
+        {
+            const Tb376fcCamIpcRingHeader *rhdr =
+                reinterpret_cast<const Tb376fcCamIpcRingHeader *>(rring.backing.data());
+
+            /* Case A: RUP beat SOF (WM0_ADDR_STATUS0 == nextSlot) */
+            const uint32_t sA = rsctx.write_slot % TB376FC_CAM_IPC_RING_SLOTS;
+            const uint32_t nextA = (sA + 1U) % TB376FC_CAM_IPC_RING_SLOTS;
+            const uint32_t next2A = (sA + 2U) % TB376FC_CAM_IPC_RING_SLOTS;
+            const uint32_t nextAStart = rsctx.slot_iovas[nextA] >> TB376FC_CAM_VFE_WM0_ADDR_SHIFT;
+            const uint32_t next2AStart = rsctx.slot_iovas[next2A] >> TB376FC_CAM_VFE_WM0_ADDR_SHIFT;
+            const uint32_t sAEnd =
+                (rsctx.slot_iovas[sA] + rsctx.mode.raw_frame_bytes) >> TB376FC_CAM_VFE_WM0_ADDR_SHIFT;
+            const uint64_t drpA0 = rsctx.frames_dropped;
+
+            rsctx.next_armed_slot = sA; /* simulate missed Frame N SOF */
+            rhw.injectVbiSofOnRup = true;
+            rhw.injectVbiSofWma0  = nextAStart;
+            rhw.injectVbiSofWma3  = nextAStart;
+            rhw.regs[rib + TB376FC_CAM_CSID_RDI0_IRQ_STATUS]     = TB376FC_CAM_CSID_RDI0_IRQ_CAMIF_EOF;
+            rhw.regs[rib + TB376FC_CAM_CSID_BUF_DONE_IRQ_STATUS] = TB376FC_CAM_VFE_WM0_BUF_DONE_BIT;
+            rhw.regs[rib + TB376FC_CAM_VFE_WM0_ADDR_STATUS3]     = sAEnd;
+            bool rdyRaceA = true;
+            Tb376fcCamIpcFrameMeta metaRaceA{};
+            CHECK(tb376fc_cam_stream_poll_step(&rops, &rsctx, &rdyRaceA, &metaRaceA) == TB376FC_CAM_OK);
+            CHECK(!rdyRaceA);
+            CHECK(rsctx.frames_dropped == drpA0 + 1ULL);
+            CHECK(rhdr->frames_dropped == rsctx.frames_dropped);
+            CHECK(rsctx.dropped_before_next && !rsctx.vbi_eof_consumed);
+            CHECK(rsctx.write_slot == nextA && rsctx.next_armed_slot == next2A);
+            CHECK(rhw.regs[rib + TB376FC_CAM_VFE_WM0_IMAGE_ADDR] == next2AStart);
+            CHECK((rhdr->slot_gen[nextA] & 1U) == 1U && (rhdr->slot_gen[next2A] & 1U) == 1U);
+            CHECK((rhw.regs[rib + TB376FC_CAM_CSID_RDI0_IRQ_STATUS] & TB376FC_CAM_CSID_RDI0_IRQ_CAMIF_SOF) == 0U);
+
+            /* Next Frame N+1 EOF completes nextA cleanly with DROPPED_BEFORE flag and advances to next2A */
+            const uint32_t nextAEnd =
+                (rsctx.slot_iovas[nextA] + rsctx.mode.raw_frame_bytes) >> TB376FC_CAM_VFE_WM0_ADDR_SHIFT;
+            std::memset(rring.backing.data() + rsctx.slot_offsets[nextA], 0x88U, rsctx.mode.raw_frame_bytes);
+            rhw.regs[rib + TB376FC_CAM_CSID_RDI0_IRQ_STATUS]     = TB376FC_CAM_CSID_RDI0_IRQ_CAMIF_EOF;
+            rhw.regs[rib + TB376FC_CAM_CSID_BUF_DONE_IRQ_STATUS] = TB376FC_CAM_VFE_WM0_BUF_DONE_BIT;
+            rhw.regs[rib + TB376FC_CAM_VFE_WM0_ADDR_STATUS3]     = nextAEnd;
+            bool rdyPostA = false;
+            Tb376fcCamIpcFrameMeta metaPostA{};
+            CHECK(tb376fc_cam_stream_poll_step(&rops, &rsctx, &rdyPostA, &metaPostA) == TB376FC_CAM_OK);
+            CHECK(rdyPostA && metaPostA.slot_index == nextA);
+            CHECK((metaPostA.flags & TB376FC_CAM_IPC_FLAG_DROPPED_BEFORE) != 0U);
+            CHECK(rsctx.write_slot == next2A);
+
+            /* Case B: SOF beat RUP (WM0_ADDR_STATUS0 == sB, HW re-latched sB) */
+            const uint32_t sB = rsctx.write_slot % TB376FC_CAM_IPC_RING_SLOTS;
+            const uint32_t nextB = (sB + 1U) % TB376FC_CAM_IPC_RING_SLOTS;
+            const uint32_t sBStart = rsctx.slot_iovas[sB] >> TB376FC_CAM_VFE_WM0_ADDR_SHIFT;
+            const uint32_t nextBStart = rsctx.slot_iovas[nextB] >> TB376FC_CAM_VFE_WM0_ADDR_SHIFT;
+            const uint32_t sBEnd =
+                (rsctx.slot_iovas[sB] + rsctx.mode.raw_frame_bytes) >> TB376FC_CAM_VFE_WM0_ADDR_SHIFT;
+            const uint64_t drpB0 = rsctx.frames_dropped;
+
+            rsctx.next_armed_slot = sB;
+            rhw.injectVbiSofOnRup = true;
+            rhw.injectVbiSofWma0  = sBStart;
+            rhw.injectVbiSofWma3  = sBStart;
+            rhw.regs[rib + TB376FC_CAM_CSID_RDI0_IRQ_STATUS]     = TB376FC_CAM_CSID_RDI0_IRQ_CAMIF_EOF;
+            rhw.regs[rib + TB376FC_CAM_CSID_BUF_DONE_IRQ_STATUS] = TB376FC_CAM_VFE_WM0_BUF_DONE_BIT;
+            rhw.regs[rib + TB376FC_CAM_VFE_WM0_ADDR_STATUS3]     = sBEnd;
+            bool rdyRaceB = true;
+            Tb376fcCamIpcFrameMeta metaRaceB{};
+            CHECK(tb376fc_cam_stream_poll_step(&rops, &rsctx, &rdyRaceB, &metaRaceB) == TB376FC_CAM_OK);
+            CHECK(!rdyRaceB);
+            CHECK(rsctx.frames_dropped == drpB0 + 1ULL);
+            CHECK(rhdr->frames_dropped == rsctx.frames_dropped);
+            CHECK(rsctx.write_slot == sB && rsctx.next_armed_slot == nextB);
+            CHECK(rhw.regs[rib + TB376FC_CAM_VFE_WM0_IMAGE_ADDR] == nextBStart);
+
+            /* Next Frame N+1 EOF completes sB cleanly and advances to nextB */
+            std::memset(rring.backing.data() + rsctx.slot_offsets[sB], 0x99U, rsctx.mode.raw_frame_bytes);
+            rhw.regs[rib + TB376FC_CAM_CSID_RDI0_IRQ_STATUS]     = TB376FC_CAM_CSID_RDI0_IRQ_CAMIF_EOF;
+            rhw.regs[rib + TB376FC_CAM_CSID_BUF_DONE_IRQ_STATUS] = TB376FC_CAM_VFE_WM0_BUF_DONE_BIT;
+            rhw.regs[rib + TB376FC_CAM_VFE_WM0_ADDR_STATUS3]     = sBEnd;
+            bool rdyPostB = false;
+            Tb376fcCamIpcFrameMeta metaPostB{};
+            CHECK(tb376fc_cam_stream_poll_step(&rops, &rsctx, &rdyPostB, &metaPostB) == TB376FC_CAM_OK);
+            CHECK(rdyPostB && metaPostB.slot_index == sB);
+            CHECK(rsctx.write_slot == nextB);
+        }
+
+        /* 9G-9: Real-silicon SM8735P VFE-Lite0 Rear OV13B10 16:9 VBI regression:
+         * During Rear's 8.54 ms VBI (long before next CAMIF_SOF), WM0_ADDR_STATUS3
+         * holds exact slotStartAddr (slot[s]) rather than incrementing to slotEndAddr.
+         * All 6 consecutive frames (both bdSt=0x2 and bdSt=0x0) MUST publish with 0 drops! */
+        {
+            const uint64_t cap0 = rsctx.frames_captured;
+            const uint64_t drp0 = rsctx.frames_dropped;
+            for (uint32_t k = 0U; k < TB376FC_CAM_IPC_RING_SLOTS; ++k) {
+                const uint32_t curSlot = rsctx.write_slot % TB376FC_CAM_IPC_RING_SLOTS;
+                const uint32_t curStart = rsctx.slot_iovas[curSlot] >> TB376FC_CAM_VFE_WM0_ADDR_SHIFT;
+                rhw.regs[rib + TB376FC_CAM_CSID_RDI0_IRQ_STATUS] = TB376FC_CAM_CSID_RDI0_IRQ_CAMIF_SOF;
+                rhw.regs[rib + TB376FC_CAM_VFE_WM0_ADDR_STATUS3] = curStart;
+                bool rdyS = true;
+                CHECK(tb376fc_cam_stream_poll_step(&rops, &rsctx, &rdyS, nullptr) == TB376FC_CAM_OK);
+                CHECK(!rdyS);
+
+                std::memset(rring.backing.data() + rsctx.slot_offsets[curSlot],
+                            static_cast<int>(0x41U + k), rsctx.mode.raw_frame_bytes);
+                rhw.regs[rib + TB376FC_CAM_CSID_RDI0_IRQ_STATUS] = TB376FC_CAM_CSID_RDI0_IRQ_CAMIF_EOF;
+                rhw.regs[rib + TB376FC_CAM_CSID_BUF_DONE_IRQ_STATUS] =
+                    (k < 3U) ? TB376FC_CAM_VFE_WM0_BUF_DONE_BIT : 0U;
+                rhw.regs[rib + TB376FC_CAM_VFE_WM0_ADDR_STATUS3] = curStart; /* exact slotStartAddr */
+                bool rdyE = false;
+                Tb376fcCamIpcFrameMeta metaE{};
+                const uint32_t invBefore = rhw.cacheInvalCalls;
+                CHECK(tb376fc_cam_stream_poll_step(&rops, &rsctx, &rdyE, &metaE) == TB376FC_CAM_OK);
+                CHECK(rdyE && metaE.slot_index == curSlot);
+                CHECK(rhw.cacheInvalCalls == invBefore + 1U);
+            }
+            CHECK(rsctx.frames_captured == cap0 + TB376FC_CAM_IPC_RING_SLOTS);
+            CHECK(rsctx.frames_dropped == drp0);
+        }
 
         Tb376fcCamShutdownAudit raud{};
         CHECK(tb376fc_cam_stream_close(&rops, &rrails, &rsctx, &raud) == TB376FC_CAM_OK);

@@ -1819,7 +1819,84 @@ static void test_rear_contrast_af_and_focus_metric() {
         CHECK(std::abs(static_cast<int>(afEdge.cur_dac) - static_cast<int>(edgeTgt)) <= 12);
     }
 
-    std::printf("  [PASS] Suite 12: Rear Contrast-AF (Focus IPC, Brenner+V sharpness, 2x luma invariance, lock/park/retrigger)\n");
+    // 3f. P1-CAM-1 + P1-CAM-2: AE sync latency gating, AF FOCUS_UPDATED sync, flat-scene anti-hunting,
+    //     textured wakeup from flat park, and transient AF IPC error backoff!
+    {
+        // AE sync gates on AE_UPDATED + 2 CMOS latency frames, with 6-frame fallback if flag dropped.
+        Tb376fcAeSyncState sync{};
+        tb376fc_ae_sync_init(&sync);
+        CHECK(tb376fc_ae_sync_can_update(&sync, false));
+        tb376fc_ae_sync_on_write(&sync);
+        CHECK(!tb376fc_ae_sync_can_update(&sync, false)); // waiting for kernel I2C apply
+        CHECK(!tb376fc_ae_sync_can_update(&sync, false));
+        CHECK(!tb376fc_ae_sync_can_update(&sync, true));  // AE_UPDATED arrives -> start 2-frame settle
+        CHECK(!tb376fc_ae_sync_can_update(&sync, false)); // settle frame 1
+        CHECK(!tb376fc_ae_sync_can_update(&sync, false)); // settle frame 2
+        CHECK(tb376fc_ae_sync_can_update(&sync, false));  // ready for next AE measurement!
+        // Dropped AE_UPDATED fallback recovers cleanly on frame 6.
+        tb376fc_ae_sync_on_write(&sync);
+        for (int i = 0; i < 5; ++i) {
+            CHECK(!tb376fc_ae_sync_can_update(&sync, false));
+        }
+        CHECK(tb376fc_ae_sync_can_update(&sync, false));
+
+        // AF FOCUS_UPDATED sync: does NOT advance step_idx until FOCUS_UPDATED + settle completes.
+        Tb376fcAfState afSync{};
+        tb376fc_af_init(&afSync, TB376FC_AF_DAC_DEFAULT);
+        CHECK(tb376fc_af_update_synced(&afSync, 118u, 118u, 20u, false, &outDac));
+        CHECK(afSync.phase == TB376FC_AF_COARSE_SWEEP && afSync.step_idx == 0u);
+        // 3 frames without FOCUS_UPDATED must stay on step 0 without sampling.
+        for (int i = 0; i < 3; ++i) {
+            CHECK(!tb376fc_af_update_synced(&afSync, 118u, 118u, 999u, false, &outDac));
+            CHECK(afSync.step_idx == 0u);
+        }
+        // FOCUS_UPDATED arrives -> 2 settle frames (applied + 1 more) -> samples on next frame!
+        CHECK(!tb376fc_af_update_synced(&afSync, 118u, 118u, 50u, true, &outDac));
+        CHECK(afSync.step_idx == 0u);
+        CHECK(!tb376fc_af_update_synced(&afSync, 118u, 118u, 50u, false, &outDac));
+        CHECK(afSync.step_idx == 0u);
+        CHECK(tb376fc_af_update_synced(&afSync, 118u, 118u, 120u, false, &outDac));
+        CHECK(afSync.step_idx == 1u && afSync.best_score == 120u);
+
+        // Flat dim scene (score oscillating 5 <-> 3) MUST stay locked at HYPERFOCAL without hunting!
+        Tb376fcAfState afFlatNoHunt{};
+        tb376fc_af_init(&afFlatNoHunt, TB376FC_AF_DAC_DEFAULT);
+        for (int f = 0; f < 50 && afFlatNoHunt.phase != TB376FC_AF_LOCKED; ++f) {
+            tb376fc_af_update_synced(&afFlatNoHunt, 118u, 118u, 5u, true, &outDac);
+        }
+        CHECK(afFlatNoHunt.phase == TB376FC_AF_LOCKED);
+        CHECK(afFlatNoHunt.cur_dac == TB376FC_AF_DAC_HYPERFOCAL);
+        CHECK((afFlatNoHunt.af_flags & TB376FC_AF_FLAG_LOCKED_FLAT) != 0u);
+        for (int f = 0; f < 150; ++f) {
+            const uint32_t noisyDim = (f & 1) ? 3u : 5u;
+            CHECK(!tb376fc_af_update_synced(&afFlatNoHunt, 118u, 118u, noisyDim, false, &outDac));
+            CHECK(afFlatNoHunt.phase == TB376FC_AF_LOCKED);
+        }
+        // Textured QR target entering view (score=80 for 8 frames) MUST wake AF cleanly!
+        for (int f = 0; f < 7; ++f) {
+            CHECK(!tb376fc_af_update_synced(&afFlatNoHunt, 118u, 118u, 80u, false, &outDac));
+            CHECK(afFlatNoHunt.phase == TB376FC_AF_LOCKED);
+        }
+        CHECK(tb376fc_af_update_synced(&afFlatNoHunt, 118u, 118u, 80u, false, &outDac));
+        CHECK(afFlatNoHunt.phase == TB376FC_AF_COARSE_SWEEP);
+
+        // Transient AF IPC errors: tolerate 4 transient errors, reset on success, disable on 5th or vcm_ready==0.
+        uint32_t afErrs = 0u;
+        for (int i = 0; i < 4; ++i) {
+            CHECK(!tb376fc_af_should_disable_on_error(-5, 1u, &afErrs));
+        }
+        CHECK(afErrs == 4u);
+        CHECK(!tb376fc_af_should_disable_on_error(0, 1u, &afErrs));
+        CHECK(afErrs == 0u);
+        for (int i = 0; i < 4; ++i) {
+            CHECK(!tb376fc_af_should_disable_on_error(-5, 1u, &afErrs));
+        }
+        CHECK(tb376fc_af_should_disable_on_error(-5, 1u, &afErrs));
+        afErrs = 0u;
+        CHECK(tb376fc_af_should_disable_on_error(0, 0u, &afErrs));
+    }
+
+    std::printf("  [PASS] Suite 12: Rear Contrast-AF (Focus IPC, Brenner+V sharpness, 2x luma invariance, AE/AF sync, flat anti-hunt, error backoff)\n");
 }
 
 static void test_flip_y_rotate180_and_h6isp_shim_logic() {

@@ -1638,6 +1638,42 @@ static inline uint16_t af_clamp_dac(uint32_t dac) {
     return static_cast<uint16_t>(dac);
 }
 
+void tb376fc_ae_sync_init(Tb376fcAeSyncState *sync) {
+    if (!sync) return;
+    std::memset(sync, 0, sizeof(*sync));
+}
+
+void tb376fc_ae_sync_on_write(Tb376fcAeSyncState *sync) {
+    if (!sync) return;
+    sync->awaiting_apply = 1u;
+    sync->wait_frames = 0u;
+    sync->settle_left = TB376FC_AE_SYNC_SETTLE_FRAMES;
+}
+
+bool tb376fc_ae_sync_can_update(Tb376fcAeSyncState *sync, bool ae_applied_flag) {
+    if (!sync) return true;
+    if (sync->awaiting_apply != 0u) {
+        if (ae_applied_flag) {
+            sync->awaiting_apply = 0u;
+            sync->wait_frames = 0u;
+            return false;
+        }
+        sync->wait_frames = static_cast<uint8_t>(sync->wait_frames + 1u);
+        if (sync->wait_frames >= TB376FC_AE_SYNC_MAX_WAIT) {
+            sync->awaiting_apply = 0u;
+            sync->wait_frames = 0u;
+            sync->settle_left = 0u;
+            return true;
+        }
+        return false;
+    }
+    if (sync->settle_left > 0u) {
+        sync->settle_left = static_cast<uint8_t>(sync->settle_left - 1u);
+        return false;
+    }
+    return true;
+}
+
 static bool af_begin_coarse(Tb376fcAfState *af, uint32_t *out_dac) {
     af->phase = TB376FC_AF_COARSE_SWEEP;
     af->step_idx = 0u;
@@ -1647,8 +1683,40 @@ static bool af_begin_coarse(Tb376fcAfState *af, uint32_t *out_dac) {
     af->min_score = UINT32_MAX;
     af->best_dac = static_cast<uint16_t>(TB376FC_AF_DAC_HYPERFOCAL);
     af->cur_dac = kAfCoarseDacs[0];
+    af->af_flags = TB376FC_AF_FLAG_AWAITING_APPLY;
+    af->apply_wait = 0u;
     if (out_dac) *out_dac = af->cur_dac;
     return true;
+}
+
+static bool af_wait_apply_and_settle(Tb376fcAfState *af, bool focus_applied) {
+    if ((af->af_flags & TB376FC_AF_FLAG_AWAITING_APPLY) != 0u) {
+        if (focus_applied) {
+            af->af_flags = static_cast<uint8_t>(af->af_flags & ~TB376FC_AF_FLAG_AWAITING_APPLY);
+            af->apply_wait = 0u;
+            if (af->settle_left > 0u) {
+                af->settle_left = static_cast<uint8_t>(af->settle_left - 1u);
+                return true;
+            }
+            return false;
+        }
+        af->apply_wait = static_cast<uint8_t>(af->apply_wait + 1u);
+        if (af->apply_wait < TB376FC_AF_MAX_APPLY_WAIT) {
+            return true;
+        }
+        af->af_flags = static_cast<uint8_t>(af->af_flags & ~TB376FC_AF_FLAG_AWAITING_APPLY);
+        af->apply_wait = 0u;
+        if (af->settle_left > 0u) {
+            af->settle_left = static_cast<uint8_t>(af->settle_left - 1u);
+            return true;
+        }
+        return false;
+    }
+    if (af->settle_left > 0u) {
+        af->settle_left = static_cast<uint8_t>(af->settle_left - 1u);
+        return true;
+    }
+    return false;
 }
 
 void tb376fc_af_init(Tb376fcAfState *af, uint32_t initial_dac) {
@@ -1660,11 +1728,12 @@ void tb376fc_af_init(Tb376fcAfState *af, uint32_t initial_dac) {
     af->min_score = UINT32_MAX;
 }
 
-bool tb376fc_af_update(Tb376fcAfState *af,
-                       uint8_t mean_luma,
-                       uint8_t target_luma,
-                       uint32_t focus_score,
-                       uint32_t *out_dac) {
+bool tb376fc_af_update_synced(Tb376fcAfState *af,
+                              uint8_t mean_luma,
+                              uint8_t target_luma,
+                              uint32_t focus_score,
+                              bool focus_applied,
+                              uint32_t *out_dac) {
     if (!af) return false;
     if (out_dac) *out_dac = af->cur_dac;
 
@@ -1679,8 +1748,7 @@ bool tb376fc_af_update(Tb376fcAfState *af,
         }
 
         case TB376FC_AF_COARSE_SWEEP: {
-            if (af->settle_left > 0u) {
-                af->settle_left -= 1u;
+            if (af_wait_apply_and_settle(af, focus_applied)) {
                 return false;
             }
             const uint8_t idx = af->step_idx;
@@ -1695,6 +1763,8 @@ bool tb376fc_af_update(Tb376fcAfState *af,
             if (af->step_idx < 8u) {
                 af->cur_dac = kAfCoarseDacs[af->step_idx];
                 af->settle_left = 2u;
+                af->af_flags = TB376FC_AF_FLAG_AWAITING_APPLY;
+                af->apply_wait = 0u;
                 if (out_dac) *out_dac = af->cur_dac;
                 return true;
             }
@@ -1710,6 +1780,8 @@ bool tb376fc_af_update(Tb376fcAfState *af,
                 af->lock_luma = mean_luma;
                 af->cooldown_left = 45u;
                 af->defocus_streak = 0u;
+                af->af_flags = TB376FC_AF_FLAG_LOCKED_FLAT;
+                af->apply_wait = 0u;
                 const bool changed = (af->cur_dac != af->best_dac);
                 af->cur_dac = af->best_dac;
                 if (out_dac) *out_dac = af->cur_dac;
@@ -1732,13 +1804,14 @@ bool tb376fc_af_update(Tb376fcAfState *af,
             af->step_idx = 0u;
             af->cur_dac = af->fine_dacs[0];
             af->settle_left = 2u;
+            af->af_flags = TB376FC_AF_FLAG_AWAITING_APPLY;
+            af->apply_wait = 0u;
             if (out_dac) *out_dac = af->cur_dac;
             return true;
         }
 
         case TB376FC_AF_FINE_SWEEP: {
-            if (af->settle_left > 0u) {
-                af->settle_left -= 1u;
+            if (af_wait_apply_and_settle(af, focus_applied)) {
                 return false;
             }
             const uint8_t idx = af->step_idx;
@@ -1747,6 +1820,8 @@ bool tb376fc_af_update(Tb376fcAfState *af,
             if (af->step_idx < af->fine_count) {
                 af->cur_dac = af->fine_dacs[af->step_idx];
                 af->settle_left = 2u;
+                af->af_flags = TB376FC_AF_FLAG_AWAITING_APPLY;
+                af->apply_wait = 0u;
                 if (out_dac) *out_dac = af->cur_dac;
                 return true;
             }
@@ -1779,6 +1854,8 @@ bool tb376fc_af_update(Tb376fcAfState *af,
             af->lock_luma = mean_luma;
             af->cooldown_left = 45u;
             af->defocus_streak = 0u;
+            af->af_flags = 0u;
+            af->apply_wait = 0u;
             const bool changed = (af->cur_dac != locked_dac);
             af->cur_dac = locked_dac;
             if (out_dac) *out_dac = af->cur_dac;
@@ -1792,12 +1869,17 @@ bool tb376fc_af_update(Tb376fcAfState *af,
                 af->defocus_streak = 0u;
                 return false;
             }
+            const bool lockedFlat = ((af->af_flags & TB376FC_AF_FLAG_LOCKED_FLAT) != 0u);
             const int32_t luma_delta = std::abs(static_cast<int32_t>(mean_luma) - static_cast<int32_t>(af->lock_luma));
-            const bool score_drop = (af->lock_score > 0u) &&
+            const bool score_drop = !lockedFlat && (af->lock_score >= 8u) &&
                 (static_cast<uint64_t>(focus_score) * 100ULL <
                  static_cast<uint64_t>(af->lock_score) * 78ULL);
+            const bool texture_appeared = lockedFlat &&
+                (focus_score >= 16u) &&
+                (static_cast<uint64_t>(focus_score) * 100ULL >=
+                 static_cast<uint64_t>(af->lock_score) * 150ULL);
             const bool luma_jump = (luma_delta >= 22);
-            if (score_drop || luma_jump) {
+            if (score_drop || texture_appeared || luma_jump) {
                 af->defocus_streak += 1u;
                 if (af->defocus_streak >= 8u) {
                     return af_begin_coarse(af, out_dac);
@@ -1808,6 +1890,33 @@ bool tb376fc_af_update(Tb376fcAfState *af,
             return false;
         }
     }
+}
+
+bool tb376fc_af_update(Tb376fcAfState *af,
+                       uint8_t mean_luma,
+                       uint8_t target_luma,
+                       uint32_t focus_score,
+                       uint32_t *out_dac) {
+    return tb376fc_af_update_synced(af, mean_luma, target_luma, focus_score, true, out_dac);
+}
+
+bool tb376fc_af_should_disable_on_error(int ipc_rc,
+                                        uint32_t vcm_ready,
+                                        uint32_t *io_consec_errs) {
+    if (ipc_rc == 0) {
+        if (vcm_ready == 0u) {
+            return true;
+        }
+        if (io_consec_errs) {
+            *io_consec_errs = 0u;
+        }
+        return false;
+    }
+    if (!io_consec_errs) {
+        return true;
+    }
+    *io_consec_errs += 1u;
+    return (*io_consec_errs >= TB376FC_AF_MAX_CONSEC_ERRS);
 }
 
 int tb376fc_isp_generate_raw10_pattern(uint8_t *raw_buf,

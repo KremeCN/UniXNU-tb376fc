@@ -1135,6 +1135,7 @@ typedef struct Tb376fcCamStreamCtx {
     uint32_t                last_smmu_fsr;
     uint32_t                slots_written_mask;
     uint32_t                ae_applied_flag;
+    uint32_t                focus_applied_flag;
     uint64_t                last_sof_ns;
     uint32_t                last_rdi0_st;
     uint32_t                last_rx_st;

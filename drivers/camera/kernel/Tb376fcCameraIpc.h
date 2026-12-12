@@ -154,6 +154,7 @@ typedef enum Tb376fcCamIpcRingState {
 #define TB376FC_CAM_IPC_FLAG_AE_UPDATED       (UINT32_C(1) << 2)  /* Pending AE/gain applied before frame */
 #define TB376FC_CAM_IPC_FLAG_THERMAL_WARN     (UINT32_C(1) << 3)  /* SoC temp >= 50.0 degC (cutoff 55.0 degC) */
 #define TB376FC_CAM_IPC_FLAG_NONBLOCK         (UINT32_C(1) << 4)  /* DequeueFrame: return immediately if no new frame */
+#define TB376FC_CAM_IPC_FLAG_FOCUS_UPDATED    (UINT32_C(1) << 5)  /* Pending VCM focus DAC applied before frame */
 
 /* ============================================================================
  * Shared Mode Descriptor & Frame Metadata Header

@@ -100,6 +100,16 @@ typedef struct Tb376fcAeState {
     uint32_t frames;
 } Tb376fcAeState;
 
+#define TB376FC_AE_SYNC_SETTLE_FRAMES UINT8_C(2)
+#define TB376FC_AE_SYNC_MAX_WAIT      UINT8_C(6)
+
+typedef struct Tb376fcAeSyncState {
+    uint8_t awaiting_apply;       // 1 while waiting for TB376FC_CAM_IPC_FLAG_AE_UPDATED
+    uint8_t wait_frames;          // Bounded timeout counter while awaiting_apply
+    uint8_t settle_left;          // Sensor exposure pipeline settle frames after apply
+    uint8_t reserved;
+} Tb376fcAeSyncState;
+
 #define TB376FC_AF_DAC_INF        180u
 #define TB376FC_AF_DAC_HYPERFOCAL 216u
 #define TB376FC_AF_DAC_DEFAULT    243u
@@ -118,6 +128,11 @@ typedef enum Tb376fcAfPhase {
     TB376FC_AF_LOCKED         = 3,
 } Tb376fcAfPhase;
 
+#define TB376FC_AF_FLAG_AWAITING_APPLY UINT8_C(1u << 0)
+#define TB376FC_AF_FLAG_LOCKED_FLAT    UINT8_C(1u << 1)
+#define TB376FC_AF_MAX_APPLY_WAIT      UINT8_C(6)
+#define TB376FC_AF_MAX_CONSEC_ERRS     UINT32_C(5)
+
 typedef struct Tb376fcAfState {
     uint8_t  phase;          // Tb376fcAfPhase
     uint8_t  step_idx;       // Current step index within COARSE (0..7) or FINE (0..fine_count-1)
@@ -130,7 +145,8 @@ typedef struct Tb376fcAfState {
     uint16_t cur_dac;        // Currently commanded DAC [180..579]
     uint16_t best_dac;       // Best DAC found in current sweep
     uint16_t fine_dacs[7];   // Fine sweep DAC positions
-    uint16_t reserved16;
+    uint8_t  af_flags;       // TB376FC_AF_FLAG_*
+    uint8_t  apply_wait;     // Bounded frame wait for TB376FC_CAM_IPC_FLAG_FOCUS_UPDATED
     uint32_t fine_scores[7]; // Fine sweep measured focus_score per step
     uint32_t best_score;     // Best focus_score in current sweep
     uint32_t min_score;      // Minimum focus_score in coarse sweep
@@ -240,6 +256,9 @@ void tb376fc_isp_default_ccm(uint32_t sensor_slot,
 void tb376fc_ae_default_config(Tb376fcAeConfig *cfg, uint32_t max_exposure_lines);
 void tb376fc_ae_init(Tb376fcAeState *ae, uint32_t initial_exposure, uint16_t initial_gain_q8);
 bool tb376fc_ae_update(Tb376fcAeState *ae, const Tb376fcAeConfig *cfg, uint8_t mean_luma);
+void tb376fc_ae_sync_init(Tb376fcAeSyncState *sync);
+void tb376fc_ae_sync_on_write(Tb376fcAeSyncState *sync);
+bool tb376fc_ae_sync_can_update(Tb376fcAeSyncState *sync, bool ae_applied_flag);
 
 // Compute center-25% ROI step-2 Brenner + vertical sharpness stats on an NV12 Y plane
 // (used by Metal GPU path for bit-exact parity with the L1d-hot CPU/NEON stripe path).
@@ -252,11 +271,20 @@ void tb376fc_isp_compute_focus_stats(const uint8_t *y_plane,
 // Initialize / update Rear OV13B10 Contrast-AF state machine (GT9772 VCM).
 // Returns true when a new DAC has been selected in *out_dac and should be sent via SetFocus.
 void tb376fc_af_init(Tb376fcAfState *af, uint32_t initial_dac);
+bool tb376fc_af_update_synced(Tb376fcAfState *af,
+                              uint8_t mean_luma,
+                              uint8_t target_luma,
+                              uint32_t focus_score,
+                              bool focus_applied,
+                              uint32_t *out_dac);
 bool tb376fc_af_update(Tb376fcAfState *af,
                        uint8_t mean_luma,
                        uint8_t target_luma,
                        uint32_t focus_score,
                        uint32_t *out_dac);
+bool tb376fc_af_should_disable_on_error(int ipc_rc,
+                                        uint32_t vcm_ready,
+                                        uint32_t *io_consec_errs);
 
 // Generate a synthetic MIPI RAW10 Bayer frame (8 SMPTE color bars + animated sweep bar)
 // for host testing and on-device self-test before switching to live sensor frames.

@@ -771,6 +771,9 @@ static void *tb376fc_stream_worker_trampoline(void *arg);
     };
     Tb376fcCamBpState bpState{};
     tb376fc_cam_bp_init(&bpState);
+    Tb376fcAeSyncState aeSync{};
+    tb376fc_ae_sync_init(&aeSync);
+    uint32_t afConsecErrs = 0u;
     Tb376fcCamHbWindow hbWin{};
     tb376fc_cam_hb_reset(&hbWin, monotonic_time_ns());
 
@@ -828,6 +831,8 @@ static void *tb376fc_stream_worker_trampoline(void *arg);
         consecutiveErrs = 0u;
         if (resetRec) recoveryAttempts = 0u;
         needAeSync = true;
+        tb376fc_ae_sync_init(&aeSync);
+        afConsecErrs = 0u;
         forceTimeDisc = true;
         droppedSinceLastSend = true;
         prevMetaSeq = 0u;
@@ -1035,12 +1040,8 @@ static void *tb376fc_stream_worker_trampoline(void *arg);
                                     break;
                                 }
                             } else {
-                                prepareSafeRawCopyForMode(oresp.mode, newSpec.mode_id);
+                                resetPostOpenState(oresp, false);
                             }
-                            needAeSync = true;
-                            prevMetaSeq = 0u;
-                            tb376fc_af_init(&_af, TB376FC_AF_DAC_DEFAULT);
-                            _afSupported = (_sensorSlot == TB376FC_CAM_SLOT_REAR);
                         }
                         forceTimeDisc = true;
                         uvc_e2e_emitf(false, "uvc fmt_sw slot=%u idx=%lu %ux%u %s",
@@ -1305,16 +1306,22 @@ static void *tb376fc_stream_worker_trampoline(void *arg);
                     const uint16_t syncGain = static_cast<uint16_t>(std::clamp<uint32_t>(
                         meta.gain_x256, _aeCfg.min_gain_q8, _aeCfg.max_gain_q8));
                     tb376fc_ae_init(&_ae, syncExp, syncGain);
+                    tb376fc_ae_sync_init(&aeSync);
                     needAeSync = false;
                 }
-                // Run 3A update every 2nd frame (skip AWB on ColorBar / TPG so neutral test bars stay 1.0x)
-                if ((_frameSeq & 1u) == 0u) {
-                    if (!isColorBar) {
-                        tb376fc_awb_update(&_awb, &stats);
-                    }
-                    if (!_usingSyntheticRuntime && !isColorBar && tb376fc_ae_update(&_ae, &_aeCfg, stats.mean_luma)) {
+                // Run Gray-World AWB every 2nd frame (skip on ColorBar / TPG so neutral test bars stay 1.0x).
+                if ((_frameSeq & 1u) == 0u && !isColorBar) {
+                    tb376fc_awb_update(&_awb, &stats);
+                }
+                // Optical AE gated on kernel AE_UPDATED + 2-frame CMOS pipeline settle (evaluated every frame
+                // so the one-shot AE_UPDATED flag is never missed).
+                if (!_usingSyntheticRuntime && !isColorBar) {
+                    const bool aeApplied = ((meta.flags & TB376FC_CAM_IPC_FLAG_AE_UPDATED) != 0u);
+                    if (tb376fc_ae_sync_can_update(&aeSync, aeApplied) &&
+                        tb376fc_ae_update(&_ae, &_aeCfg, stats.mean_luma)) {
                         Tb376fcCamIpcAeGainResp aeResp{};
                         if (tb376fc_cam_ipc_set_ae_gain(&_ipc, _ae.exposure_lines, _ae.gain_q8, &aeResp) == 0) {
+                            tb376fc_ae_sync_on_write(&aeSync);
                             if (aeResp.min_exposure_lines > 0u && aeResp.max_exposure_lines >= aeResp.min_exposure_lines) {
                                 _aeCfg.min_exposure_lines = aeResp.min_exposure_lines;
                                 _aeCfg.max_exposure_lines = aeResp.max_exposure_lines;
@@ -1326,14 +1333,16 @@ static void *tb376fc_stream_worker_trampoline(void *arg);
                         }
                     }
                 }
-                // Rear OV13B10 Contrast-AF (GT9772 VCM): runs every frame on live Rear stream only.
+                // Rear OV13B10 Contrast-AF (GT9772 VCM): synchronized to kernel FOCUS_UPDATED + settle.
                 if (_sensorSlot == TB376FC_CAM_SLOT_REAR && !_usingSyntheticRuntime && !isColorBar && _afSupported) {
                     const uint8_t prevPhase = _af.phase;
+                    const bool focusApplied = ((meta.flags & TB376FC_CAM_IPC_FLAG_FOCUS_UPDATED) != 0u);
                     uint32_t nextDac = _af.cur_dac;
-                    if (tb376fc_af_update(&_af, stats.mean_luma, _aeCfg.target_luma, stats.focus_score, &nextDac)) {
+                    if (tb376fc_af_update_synced(&_af, stats.mean_luma, _aeCfg.target_luma,
+                                                 stats.focus_score, focusApplied, &nextDac)) {
                         Tb376fcCamIpcFocusResp fResp{};
                         const int frc = tb376fc_cam_ipc_set_focus(&_ipc, nextDac, 0u, &fResp);
-                        if (frc != 0 || fResp.vcm_ready == 0u) {
+                        if (tb376fc_af_should_disable_on_error(frc, fResp.vcm_ready, &afConsecErrs)) {
                             _afSupported = false;
                         }
                     }
