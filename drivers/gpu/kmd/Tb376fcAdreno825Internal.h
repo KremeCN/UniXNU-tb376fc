@@ -531,6 +531,58 @@ static inline int tb376fcA825CheckBoMapRequireUncached(
     return boOwnerUncached ? kA825BoMapProbeOk : kA825BoMapProbeUnsupported;
 }
 
+static inline uint32_t tb376fcA825ClampWaitTimeoutMs(uint64_t timeoutNs) {
+    static constexpr uint64_t kMaxWaitMs = 5000ull;
+    static constexpr uint64_t kMaxWaitNs = kMaxWaitMs * UINT64_C(1000000);
+    if (timeoutNs >= kMaxWaitNs) {
+        return static_cast<uint32_t>(kMaxWaitMs);
+    }
+    return static_cast<uint32_t>((timeoutNs + UINT64_C(999999)) / UINT64_C(1000000));
+}
+
+static inline bool tb376fcA825FenceNeedsWait(uint32_t observedFence, uint32_t targetFence) {
+    return (targetFence != 0u) && (static_cast<int32_t>(observedFence - targetFence) < 0);
+}
+
+static inline bool tb376fcA825CanDecrementBusyClean(
+    bool slotInUse,
+    uint64_t slotHandle,
+    uint64_t savedHandle,
+    uint32_t busyClean) {
+    return slotInUse && (slotHandle == savedHandle) && (busyClean > 0u);
+}
+
+static inline int tb376fcA825ValidatePresentRequest(
+    uint64_t address,
+    uint32_t width,
+    uint32_t height,
+    uint32_t stride,
+    uint64_t reqBytes,
+    uint32_t maxWidth,
+    uint32_t maxHeight,
+    uint64_t maxSrcBytes,
+    uint64_t *outSrcBytes) {
+    if (outSrcBytes) *outSrcBytes = 0ull;
+    if (!address || width == 0u || height == 0u || width > maxWidth || height > maxHeight) {
+        return TB376FC_A825_ERR_ARG;
+    }
+    const uint64_t rowBytes = static_cast<uint64_t>(width) * 4ull;
+    if (static_cast<uint64_t>(stride) < rowBytes) {
+        return TB376FC_A825_ERR_ARG;
+    }
+    const uint64_t minSrcBytes =
+        static_cast<uint64_t>(height - 1u) * static_cast<uint64_t>(stride) + rowBytes;
+    if (minSrcBytes == 0ull || minSrcBytes > maxSrcBytes) {
+        return TB376FC_A825_ERR_BOUNDS;
+    }
+    if (reqBytes > maxSrcBytes) {
+        return TB376FC_A825_ERR_BOUNDS;
+    }
+    const uint64_t srcBytes = (reqBytes >= minSrcBytes) ? reqBytes : minSrcBytes;
+    if (outSrcBytes) *outSrcBytes = srcBytes;
+    return TB376FC_A825_OK;
+}
+
 // ============================================================================
 // XNU Kernel State & Hardware Helpers (Verbatim V7 + v8 Extensions)
 // ============================================================================
@@ -824,6 +876,7 @@ struct A825CoreState {
     uint32_t recoverCount;
     bool recovering;
     uint8_t camPaceEnabled;      // packed in pad after recovering (tb376fc-gpu-cam-pace=0 kill-switch, default 1)
+    volatile uint8_t dcvsRunning; // packed in existing pad before lastBgSubmitNs (+0 B __DATA)
     uint64_t lastBgSubmitNs;     // monotonic ns of last non-compositor GPU client submit (atomic relaxed)
     // Track A1 Tier-2C + GMU GX IFPC + OOB_GPU + Mode 2A BW=0 + Mode 2B CX Slumber
     Tb376fcA825IfpcState ifpc;

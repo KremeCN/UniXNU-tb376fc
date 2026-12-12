@@ -102,6 +102,8 @@ static uint32_t gTblLen = 0u;
 static uint32_t gTblRow = 0u;
 static uint32_t gOpenCount = 0u;
 static IOLock *gCacheExpLock = nullptr;
+static uint8_t *gCacheExpBuf = nullptr;
+static uint32_t gCacheExpCap = 0u;
 static uint32_t gCacheExpGen = 0u;
 static uint32_t gCacheExpTotal = 0u;
 static uint32_t gCacheExpNext = 0u;
@@ -864,6 +866,7 @@ private:
     uint32_t prioFg_ = 0u;
     uint32_t prioBg_ = 0u;
     void teardownDescriptorMappings(IOMemoryDescriptor *desc);
+    void releaseClientSlot(void);
     bool enterClientOp(void) {
         __atomic_add_fetch(&activeOps_, 1u, __ATOMIC_ACQ_REL);
         if (!__atomic_load_n(&live_, __ATOMIC_ACQUIRE)) {
@@ -884,6 +887,7 @@ private:
 public:
     bool initWithTask(task_t owningTask, void *securityToken, UInt32 type, OSDictionary *properties) override;
     IOReturn clientClose(void) override;
+    void free(void) override;
     IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) override;
     IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
                             IOExternalMethodDispatch *dispatch, OSObject *target, void *reference) override;
@@ -946,6 +950,46 @@ bool AGXDeviceUserClient::initWithTask(task_t t, void *sec, UInt32 type, OSDicti
     return gotSlot;
 }
 
+void AGXDeviceUserClient::releaseClientSlot(void) {
+    if (!gA825.lock) return;
+    uint32_t closingPid = 0u;
+    bool samePidAlive = false;
+    IOLockLock(gA825.lock);
+    const uint32_t cid = clientId_;
+    const uint32_t sl = slot_;
+    if (cid != 0u && cid <= kV8MaxClients) {
+        closingPid = gA825.clientOwnerPid[cid];
+        __atomic_store_n(&gA825.clientOwnerPid[cid], 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gA825.clientLastFence[cid], 0u, __ATOMIC_RELEASE);
+        gA825.clientProcName[cid][0] = '\0';
+        gA825.clientPoolCount[cid] = 0u;
+        gA825.clientPoolBytes[cid] = 0ull;
+        gA825.clientImpCount[cid] = 0u;
+        gA825.clientImpBytes[cid] = 0ull;
+        __atomic_store_n(&gA825.clientPrecisionFlush[cid], false, __ATOMIC_RELEASE);
+    }
+    if (cid != 0u && gA825.compositorClientId == cid) {
+        __atomic_store_n(&gA825.compositorClientId, 0u, __ATOMIC_RELEASE);
+    }
+    if (sl < kV8MaxClients) {
+        gClientSlots[sl] = false;
+    }
+    slot_ = 0xFFFFFFFFu;
+    clientId_ = 0u;
+    if (closingPid != 0u) {
+        for (uint32_t i = 0u; i < kV8MaxClients; ++i) {
+            if (gClientSlots[i] && gA825.clientOwnerPid[i + 1u] == closingPid) {
+                samePidAlive = true;
+                break;
+            }
+        }
+    }
+    IOLockUnlock(gA825.lock);
+    if (closingPid != 0u && !samePidAlive) {
+        NativeAdrenoPoolInvalidateOwner(closingPid);
+    }
+}
+
 IOReturn AGXDeviceUserClient::clientClose(void) {
     IOMemoryDescriptor *oldSc = nullptr;
     if (gA825.lock) IOLockLock(gA825.lock);
@@ -955,15 +999,15 @@ IOReturn AGXDeviceUserClient::clientClose(void) {
         teardownDescriptorMappings(oldSc);
         oldSc->release();
     }
-    // Stage 0C: atomically close client BEFORE draining in-flight ops & unmapping BOs so no
-    // concurrent thread can submit or map new BOs during clientClose() teardown!
+    // Atomically close client BEFORE draining in-flight ops & unmapping BOs so no
+    // concurrent thread can submit or map new BOs during clientClose() teardown.
     if (__atomic_exchange_n(&live_, false, __ATOMIC_ACQ_REL)) {
-        for (uint32_t ms = 0u; ms < 500u && __atomic_load_n(&activeOps_, __ATOMIC_ACQUIRE) > 0u; ++ms) {
+        for (uint32_t ms = 0u; ms < 8500u && __atomic_load_n(&activeOps_, __ATOMIC_ACQUIRE) > 0u; ++ms) {
             IOSleep(1);
         }
         Tb376fcA825Stats st{};
         tb376fc_a825_get_stats(&st);
-        if (st.started && st.lastFence > st.observedFence) {
+        if (st.started && tb376fcA825FenceNeedsWait(st.observedFence, st.lastFence)) {
             (void)tb376fc_a825_wait_fence(st.lastFence, 1000u, nullptr);
         }
         a825ReapGraveyard(true);
@@ -978,33 +1022,10 @@ IOReturn AGXDeviceUserClient::clientClose(void) {
         }
         a825ReapGraveyard(true);
         a825OverflowDrainForClient(clientId_);
-        uint32_t closingPid = 0u;
-        bool samePidAlive = false;
-        IOLockLock(gA825.lock);
-        if (clientId_ <= kV8MaxClients) {
-            closingPid = gA825.clientOwnerPid[clientId_];
-            __atomic_store_n(&gA825.clientOwnerPid[clientId_], 0u, __ATOMIC_RELEASE);
-            __atomic_store_n(&gA825.clientLastFence[clientId_], 0u, __ATOMIC_RELEASE);
-            gA825.clientProcName[clientId_][0] = '\0';
-            gA825.clientPoolCount[clientId_] = 0u;
-            gA825.clientPoolBytes[clientId_] = 0ull;
-            gA825.clientImpCount[clientId_] = 0u;
-            gA825.clientImpBytes[clientId_] = 0ull;
-            __atomic_store_n(&gA825.clientPrecisionFlush[clientId_], false, __ATOMIC_RELEASE);
-        }
-        if (gA825.compositorClientId == clientId_) __atomic_store_n(&gA825.compositorClientId, 0u, __ATOMIC_RELEASE);
-        if (slot_ < kV8MaxClients) gClientSlots[slot_] = false;
-        if (closingPid != 0u) {
-            for (uint32_t i = 0u; i < kV8MaxClients; ++i) {
-                if (gClientSlots[i] && gA825.clientOwnerPid[i + 1u] == closingPid) {
-                    samePidAlive = true;
-                    break;
-                }
-            }
-        }
-        IOLockUnlock(gA825.lock);
-        if (closingPid != 0u && !samePidAlive) {
-            NativeAdrenoPoolInvalidateOwner(closingPid);
+        // Never recycle clientId_/slot_ while an externalMethod/clientMemoryForType is still active;
+        // if activeOps_ > 0 after bounded drain, defer slot release to free() after all callers exit.
+        if (__atomic_load_n(&activeOps_, __ATOMIC_ACQUIRE) == 0u) {
+            releaseClientSlot();
         }
     }
     if (gMarkerLock) {
@@ -1014,6 +1035,29 @@ IOReturn AGXDeviceUserClient::clientClose(void) {
     }
     if (!isInactive()) terminate();
     return kIOReturnSuccess;
+}
+
+void AGXDeviceUserClient::free(void) {
+    IOMemoryDescriptor *oldSc = nullptr;
+    if (gA825.lock) IOLockLock(gA825.lock);
+    oldSc = scanoutDesc_;
+    scanoutDesc_ = nullptr;
+    if (gA825.lock) IOLockUnlock(gA825.lock);
+    if (oldSc) {
+        oldSc->release();
+    }
+    __atomic_store_n(&live_, false, __ATOMIC_RELEASE);
+    if (slot_ < kV8MaxClients) {
+        const uint32_t cid = clientId_;
+        if (cid != 0u) {
+            a825ReapGraveyard(true);
+            a825BoReleaseAllForClient(cid);
+            a825ReapGraveyard(true);
+            a825OverflowDrainForClient(cid);
+        }
+        releaseClientSlot();
+    }
+    IOUserClient::free();
 }
 
 IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) {
@@ -1087,35 +1131,41 @@ IOReturn AGXDeviceUserClient::dispatchAbi(uint32_t method, const void *inBuf, si
         }
         if (off == 0u) {
             __atomic_store_n(&tb376fc_cache_ready, 0u, __ATOMIC_RELEASE);
-            if (tb376fc_cache_buf && tb376fc_cache_cap < tot) {
-                IOFree(tb376fc_cache_buf, tb376fc_cache_cap);
-                tb376fc_cache_buf = nullptr;
-                tb376fc_cache_cap = 0u;
+            if (gCacheExpBuf && gCacheExpCap < tot) {
+                if (__atomic_load_n(&tb376fc_cache_buf, __ATOMIC_ACQUIRE) == gCacheExpBuf) {
+                    __atomic_store_n(&tb376fc_cache_buf, static_cast<uint8_t *>(nullptr), __ATOMIC_RELEASE);
+                    __atomic_store_n(&tb376fc_cache_cap, 0u, __ATOMIC_RELEASE);
+                }
+                IOFree(gCacheExpBuf, gCacheExpCap);
+                gCacheExpBuf = nullptr;
+                gCacheExpCap = 0u;
             }
-            if (!tb376fc_cache_buf) {
+            if (!gCacheExpBuf) {
                 const uint32_t allocSz = (tot + 0xFFFFu) & ~0xFFFFu;
                 uint8_t *nb = static_cast<uint8_t *>(IOMalloc(allocSz));
                 if (!nb) {
                     if (gCacheExpLock) IOLockUnlock(gCacheExpLock);
                     return kIOReturnNoMemory;
                 }
-                tb376fc_cache_buf = nb;
-                tb376fc_cache_cap = allocSz;
+                gCacheExpBuf = nb;
+                gCacheExpCap = allocSz;
             }
             gCacheExpGen = gen;
             gCacheExpTotal = tot;
             gCacheExpNext = 0u;
         }
-        if (!tb376fc_cache_buf || gen != gCacheExpGen || tot != gCacheExpTotal || off != gCacheExpNext) {
+        if (!gCacheExpBuf || gen != gCacheExpGen || tot != gCacheExpTotal || off != gCacheExpNext) {
             if (gCacheExpLock) IOLockUnlock(gCacheExpLock);
             return kIOReturnBadArgument;
         }
         if (fl > 0u) {
-            tb376fcA825CopyBytes(tb376fc_cache_buf + off, static_cast<const uint8_t *>(inBuf) + 16u, fl);
+            tb376fcA825CopyBytes(gCacheExpBuf + off, static_cast<const uint8_t *>(inBuf) + 16u, fl);
             gCacheExpNext += fl;
         }
         const bool done = (gCacheExpNext == gCacheExpTotal);
         if (done) {
+            __atomic_store_n(&tb376fc_cache_cap, gCacheExpCap, __ATOMIC_RELEASE);
+            __atomic_store_n(&tb376fc_cache_buf, gCacheExpBuf, __ATOMIC_RELEASE);
             __atomic_store_n(&tb376fc_cache_ready, gCacheExpTotal, __ATOMIC_RELEASE);
             __atomic_store_n(&tb376fc_cache_arm, 0u, __ATOMIC_RELEASE);
         }
@@ -1273,9 +1323,9 @@ IOReturn AGXDeviceUserClient::dispatchAbi(uint32_t method, const void *inBuf, si
             auto *r = static_cast<NativeAdrenoAbiSubmitReply *>(outBuf);
             if (q->buffer_count == 0u || q->buffer_count > NativeAdrenoAbiMaxBuffers) return kIOReturnBadArgument;
             if (q->wait_fence != 0ull) {
-                uint32_t wms = static_cast<uint32_t>((q->wait_timeout_ns + 999999ull) / 1000000ull);
-                if (wms > 5000u) wms = 5000u;
+                const uint32_t wms = tb376fcA825ClampWaitTimeoutMs(q->wait_timeout_ns);
                 if (tb376fc_a825_wait_fence(static_cast<uint32_t>(q->wait_fence), wms, nullptr) != 0) return kIOReturnTimeout;
+                if (!__atomic_load_n(&live_, __ATOMIC_ACQUIRE)) return kIOReturnNotReady;
                 a825AcquireClientImports(clientId_);
             }
             Tb376fcA825IbDesc ibs[NativeAdrenoAbiMaxBuffers] A825_UNINIT;
@@ -1308,9 +1358,9 @@ IOReturn AGXDeviceUserClient::dispatchAbi(uint32_t method, const void *inBuf, si
         case NativeAdrenoMethodWaitFence: {
             if (!inBuf || inSz != sizeof(NativeAdrenoAbiWaitFence)) return kIOReturnBadArgument;
             const auto *q = static_cast<const NativeAdrenoAbiWaitFence *>(inBuf);
-            uint32_t ms = static_cast<uint32_t>((q->timeout_ns + 999999ull) / 1000000ull);
-            if (ms > 5000u) ms = 5000u;
+            const uint32_t ms = tb376fcA825ClampWaitTimeoutMs(q->timeout_ns);
             if (tb376fc_a825_wait_fence(static_cast<uint32_t>(q->fence), ms, nullptr) != 0) return kIOReturnTimeout;
+            if (!__atomic_load_n(&live_, __ATOMIC_ACQUIRE)) return kIOReturnNotReady;
             a825AcquireClientImports(clientId_);
             return kIOReturnSuccess;
         }
@@ -1912,7 +1962,7 @@ void a825WakeDcvs(void) {
 }
 
 static void a825FenceWakeCall(thread_call_param_t, thread_call_param_t) {
-    if (!gA825.waitLock || !gA825.started) return;
+    if (!gA825.waitLock || !__atomic_load_n(&gA825.started, __ATOMIC_ACQUIRE)) return;
     const uint32_t obs = a825RefreshObservedFence();
     IOLockLock(gA825.waitLock);
     __atomic_fetch_add(&gA825.perfIrqWakes, 1u, __ATOMIC_RELAXED);
@@ -1963,7 +2013,7 @@ static void a825FenceWakeCall(thread_call_param_t, thread_call_param_t) {
 
 // Primary IRQ context (GICv3 SPI 300 / INTID 332, LEVEL_HIGH): NO locks, NO allocs, NO IOLog!
 static void a825GpuIrqHandler(void *) {
-    if (!gA825.started || !gA825.gxOn || !__atomic_load_n(&gA825.oobHeld, __ATOMIC_ACQUIRE) || !gA825.gpuSubsys.virt) return;
+    if (!__atomic_load_n(&gA825.started, __ATOMIC_ACQUIRE) || !gA825.gxOn || !__atomic_load_n(&gA825.oobHeld, __ATOMIC_ACQUIRE) || !gA825.gpuSubsys.virt) return;
     const uintptr_t g = gA825.gpuSubsys.virt;
     const uint32_t st = a825GpuRd(g, 0x0006au);  // A8XX_RBBM_INT_0_STATUS (masked)
     if (st != 0u) {
@@ -2047,7 +2097,8 @@ static void a825DcvsEntry(void *, wait_result_t) {
     tb376fcA825ZeroBytes(&smoothSt, sizeof(smoothSt));
     smoothSt.curOpp = govSt.curOpp;
     smoothSt.curBw = govSt.curBw;
-    while (gA825.started && gA825.dcvsEnabled) {
+    while (__atomic_load_n(&gA825.started, __ATOMIC_ACQUIRE) &&
+           __atomic_load_n(&gA825.dcvsEnabled, __ATOMIC_ACQUIRE)) {
         // 8 ms (120 Hz aligned) during active touch/GPU; 20 ms awake idle;
         // 100 ms during 500 ms S2Idle IFPC grace; 2000 ms parked once IFPC/slumber latched!
         const uint32_t panelPre = (&tb376fc_display_panel_powered)
@@ -2072,7 +2123,8 @@ static void a825DcvsEntry(void *, wait_result_t) {
         } else {
             IOSleep(sleepMs);
         }
-        if (!gA825.started || !gA825.gxOn || !gA825.dcvsEnabled) break;
+        if (!__atomic_load_n(&gA825.started, __ATOMIC_ACQUIRE) || !gA825.gxOn ||
+            !__atomic_load_n(&gA825.dcvsEnabled, __ATOMIC_ACQUIRE)) break;
 
         uint64_t nowNs = 0ull;
         absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
@@ -2335,6 +2387,7 @@ static void a825DcvsEntry(void *, wait_result_t) {
             }
         }
     }
+    __atomic_store_n(&gA825.dcvsRunning, 0u, __ATOMIC_RELEASE);
     (void)thread_terminate(current_thread());
 }
 
@@ -2366,9 +2419,11 @@ static void a825InitGpuDcvs(void) {
           gA825.dcvsBw, gA825.idleOppFloor, gA825.idleBwFloor);
     if (ok) {
         thread_t dcvsThr = nullptr;
+        __atomic_store_n(&gA825.dcvsRunning, 1u, __ATOMIC_RELEASE);
         if (kernel_thread_start(a825DcvsEntry, nullptr, &dcvsThr) == KERN_SUCCESS && dcvsThr) {
             thread_deallocate(dcvsThr);
         } else {
+            __atomic_store_n(&gA825.dcvsRunning, 0u, __ATOMIC_RELEASE);
             gA825.dcvsEnabled = false;
         }
     }

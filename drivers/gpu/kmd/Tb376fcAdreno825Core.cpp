@@ -1795,7 +1795,7 @@ void a825InitTsensRo(void) {
 }
 
 bool a825SampleTsensRo(int32_t *outCpuDeciC, int32_t *outGpuDeciC, int32_t *outMaxDeciC) {
-    if (!gA825.tsensReady) return false;
+    if (!__atomic_load_n(&gA825.tsensReady, __ATOMIC_ACQUIRE)) return false;
     bool hasCpu = false, hasGpu = false;
     int32_t cpuMax = -1000, gpuMax = -1000;
     auto pollRange = [](const A825TsensCtl &t, uint32_t sLo, uint32_t sHi, bool &has, int32_t &best) {
@@ -1830,7 +1830,7 @@ bool a825SampleTsensRo(int32_t *outCpuDeciC, int32_t *outGpuDeciC, int32_t *outM
 }
 
 void a825TeardownEpssAndTsens(void) {
-    gA825.tsensReady = false;
+    __atomic_store_n(&gA825.tsensReady, false, __ATOMIC_RELEASE);
     __atomic_store_n(&gA825.tsensValid, false, __ATOMIC_RELEASE);
     __atomic_store_n(&gA825.epssBootLiftActive, 0u, __ATOMIC_RELEASE);
     for (uint32_t c = 0u; c < 3u; ++c) {
@@ -2095,9 +2095,57 @@ int a825RecoverGxLocked(void) {
 }
 
 int a825CoreStopLocked(void) {
-    if (__atomic_load_n(&gA825.scrubberRunning, __ATOMIC_ACQUIRE) != 0u) {
+    // Publish stopped state and quiesce RBBM IRQs BEFORE draining background threads,
+    // thread calls, or freeing DMA/MMIO windows so lock-free readers cannot UAF.
+    const bool wasStarted = __atomic_load_n(&gA825.started, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&gA825.started, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&gA825.dcvsEnabled, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&gA825.tsensReady, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&gA825.tsensValid, false, __ATOMIC_RELEASE);
+    if (gA825.gpuSubsys.virt && !gA825.ifpc.cxCollapsed) {
+        if (gA825.gxOn && __atomic_load_n(&gA825.oobHeld, __ATOMIC_ACQUIRE)) {
+            a825GpuWr(gA825.gpuSubsys.virt, 0x00062u, 0u);
+            a825GpuWr(gA825.gpuSubsys.virt, 0x00061u, 0xffffffffu);
+            a825GpuWr(gA825.gpuSubsys.virt, 0x00815u, 0u);
+            __asm__ volatile("dsb sy" ::: "memory");
+        }
+        if (__atomic_load_n(&gA825.oobHeld, __ATOMIC_ACQUIRE)) {
+            __atomic_store_n(&gA825.oobHeld, false, __ATOMIC_RELEASE);
+            gA825.ifpc.oobHeld = 0u;
+            a825GpuWr(gA825.gpuSubsys.virt, 0x1f994u, UINT32_C(1) << 31);
+            IOSleep(5);
+        }
+    }
+    thread_call_t wakeCall = gA825.fenceWakeCall;
+    IOLock *dcvsLk = gA825.dcvsLock;
+    IOLock *waitLk = gA825.waitLock;
+    const bool needDrain =
+        (__atomic_load_n(&gA825.scrubberRunning, __ATOMIC_ACQUIRE) != 0u) ||
+        (__atomic_load_n(&gA825.dcvsRunning, __ATOMIC_ACQUIRE) != 0u) ||
+        (wakeCall != nullptr) ||
+        (wasStarted && waitLk != nullptr);
+    if (needDrain) {
         if (gA825.lock) IOLockUnlock(gA825.lock);
-        a825StopScrubber();
+        if (waitLk) {
+            IOLockLock(waitLk);
+            IOLockWakeup(waitLk, &gA825.waitLock, false);
+            IOLockUnlock(waitLk);
+        }
+        if (dcvsLk) {
+            __atomic_store_n(&gA825.dcvsWakePending, 1u, __ATOMIC_RELEASE);
+            IOLockLock(dcvsLk);
+            IOLockWakeup(dcvsLk, &gA825.dcvsLock, false);
+            IOLockUnlock(dcvsLk);
+        }
+        for (uint32_t ms = 0u; ms < 500u && __atomic_load_n(&gA825.dcvsRunning, __ATOMIC_ACQUIRE) != 0u; ++ms) {
+            IOSleep(1);
+        }
+        if (__atomic_load_n(&gA825.scrubberRunning, __ATOMIC_ACQUIRE) != 0u) {
+            a825StopScrubber();
+        }
+        if (wakeCall) {
+            (void)thread_call_cancel_wait(wakeCall);
+        }
         if (gA825.lock) IOLockLock(gA825.lock);
     }
     for (uint32_t oi = 0u; oi < kA825MaxOverflow; ++oi) {
@@ -2112,7 +2160,7 @@ int a825CoreStopLocked(void) {
     if (gA825.grave) {
         for (uint32_t i = 0u; i < gA825.graveCount; ++i) {
             if (gA825.grave[i].desc) {
-                if (gA825.started && gA825.cb0Ok) {
+                if (wasStarted && gA825.cb0Ok) {
                     a825PtUnmapRange4k(gA825.gfxL0, gA825.grave[i].iova, static_cast<size_t>(gA825.grave[i].bytes));
                 }
                 (void)gA825.grave[i].desc->complete();
@@ -2130,19 +2178,7 @@ int a825CoreStopLocked(void) {
         }
     }
     if (gA825.gpuSubsys.virt) {
-        gA825.dcvsEnabled = false;
         if (!gA825.ifpc.cxCollapsed) {
-            if (gA825.gxOn && gA825.oobHeld) {
-                a825GpuWr(gA825.gpuSubsys.virt, 0x00062u, 0u);
-                a825GpuWr(gA825.gpuSubsys.virt, 0x00061u, 0xffffffffu);
-                a825GpuWr(gA825.gpuSubsys.virt, 0x00815u, 0u);
-            }
-            if (gA825.oobHeld) {
-                __atomic_store_n(&gA825.oobHeld, false, __ATOMIC_RELEASE);
-                gA825.ifpc.oobHeld = 0u;
-                a825GpuWr(gA825.gpuSubsys.virt, 0x1f994u, UINT32_C(1) << 31);
-                IOSleep(5);
-            }
             a825GpuWr(gA825.gpuSubsys.virt, 0x1f800u, 1u);
             if (gA825.smmuBase) {
                 if (gA825.cb0Ok) smmuQuiesceBank(gA825.cb0Off, 0u);

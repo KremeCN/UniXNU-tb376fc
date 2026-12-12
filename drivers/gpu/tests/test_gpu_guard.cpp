@@ -62,6 +62,50 @@ int main() {
     assert(tb376fcA825ShouldRecoverFault(16u, 100u, 120u, 0u, 0u, 0u, 0x402u));
     assert(tb376fcA825ShouldRecoverFault(1000u, 100u, 120u, 0u, 0u, 0u, 0x400u));
 
-    std::printf("PASS: Stage 0C KMD Guard (64 disjoint VA windows, UCHE_TRAP skip, cross-slot/iova0 reject, fault-recovery gate) ASan+UBSan\n");
+    // 5. Fence wait timeout clamp: UINT64_MAX & 32-bit-multiple huge ns MUST clamp to 5000 ms (never wrap to 0 ms!)
+    assert(tb376fcA825ClampWaitTimeoutMs(0ull) == 0u);
+    assert(tb376fcA825ClampWaitTimeoutMs(1ull) == 1u);
+    assert(tb376fcA825ClampWaitTimeoutMs(1000000ull) == 1u);
+    assert(tb376fcA825ClampWaitTimeoutMs(1000001ull) == 2u);
+    assert(tb376fcA825ClampWaitTimeoutMs(UINT64_C(4999999999)) == 5000u);
+    assert(tb376fcA825ClampWaitTimeoutMs(UINT64_C(5000000000)) == 5000u);
+    assert(tb376fcA825ClampWaitTimeoutMs(UINT64_C(0x100000000) * UINT64_C(1000000)) == 5000u);
+    assert(tb376fcA825ClampWaitTimeoutMs(UINT64_MAX) == 5000u);
+
+    // 6. Wrap-safe fence-needs-wait predicate & handle-verified busyClean decrement guard
+    assert(!tb376fcA825FenceNeedsWait(10u, 0u));
+    assert(!tb376fcA825FenceNeedsWait(10u, 10u));
+    assert(!tb376fcA825FenceNeedsWait(11u, 10u));
+    assert(tb376fcA825FenceNeedsWait(9u, 10u));
+    assert(tb376fcA825FenceNeedsWait(0xFFFFFFFFu, 1u));
+    assert(!tb376fcA825FenceNeedsWait(1u, 0xFFFFFFFFu));
+    assert(tb376fcA825CanDecrementBusyClean(true, 0x100000001ull, 0x100000001ull, 1u));
+    assert(!tb376fcA825CanDecrementBusyClean(false, 0x100000001ull, 0x100000001ull, 1u));
+    assert(!tb376fcA825CanDecrementBusyClean(true, 0x200000001ull, 0x100000001ull, 1u));
+    assert(!tb376fcA825CanDecrementBusyClean(true, 0x100000001ull, 0x100000001ull, 0u));
+
+    // 7. Scanout present request validator: reject 32-bit width*4 wrap, oversized dims, and unbounded reqBytes
+    uint64_t srcBytes = 0ull;
+    assert(tb376fcA825ValidatePresentRequest(
+               0x100000ull, 3504u, 2190u, 3504u * 4u, 0ull,
+               3504u, 2190u, TB376FC_A825_MAX_BO_BYTES, &srcBytes) == TB376FC_A825_OK);
+    assert(srcBytes == static_cast<uint64_t>(3504u) * 2190u * 4ull);
+    // 32-bit width*4 wrap: 0x40000001 * 4 wraps to 4 in uint32_t -> MUST be rejected!
+    assert(tb376fcA825ValidatePresentRequest(
+               0x100000ull, 0x40000001u, 1u, 16u, 0ull,
+               0xFFFFFFFFu, 2190u, TB376FC_A825_MAX_BO_BYTES, &srcBytes) == TB376FC_A825_ERR_ARG);
+    // Oversized dimensions beyond scanout bounds MUST be rejected!
+    assert(tb376fcA825ValidatePresentRequest(
+               0x100000ull, 3505u, 2190u, 3505u * 4u, 0ull,
+               3504u, 2190u, TB376FC_A825_MAX_BO_BYTES, &srcBytes) == TB376FC_A825_ERR_ARG);
+    // Unbounded reqBytes (> maxSrcBytes) MUST be rejected!
+    assert(tb376fcA825ValidatePresentRequest(
+               0x100000ull, 64u, 64u, 256u, TB376FC_A825_MAX_BO_BYTES + 4096ull,
+               3504u, 2190u, TB376FC_A825_MAX_BO_BYTES, &srcBytes) == TB376FC_A825_ERR_BOUNDS);
+    assert(tb376fcA825ValidatePresentRequest(
+               0ull, 64u, 64u, 256u, 0ull,
+               3504u, 2190u, TB376FC_A825_MAX_BO_BYTES, &srcBytes) == TB376FC_A825_ERR_ARG);
+
+    std::printf("PASS: KMD Guard (64 disjoint VA windows, UCHE_TRAP skip, cross-slot/iova0 reject, fault-recovery gate, timeout clamp, busyClean/fence/present guards) ASan+UBSan\n");
     return 0;
 }

@@ -201,7 +201,9 @@ size_t tb376fcA825EncodeSubmitIb1(
 
 int tb376fcA825ValidateScanoutWindow(
     uint64_t physAddr, uint64_t mapBytes, uint32_t width, uint32_t height, uint32_t stride) {
-    if (width == 0u || height == 0u || stride < width * 4u || (stride & 3u) != 0u) {
+    if (width == 0u || height == 0u ||
+        static_cast<uint64_t>(stride) < static_cast<uint64_t>(width) * 4ull ||
+        (stride & 3u) != 0u) {
         return TB376FC_A825_ERR_ARG;
     }
     const uint64_t rawBytes = static_cast<uint64_t>(stride) * static_cast<uint64_t>(height);
@@ -252,7 +254,7 @@ int tb376fcA825BlitScanoutRect(
         return TB376FC_A825_ERR_ARG;
     }
     const size_t rowBytes = static_cast<size_t>(rectW) * 4u;
-    if (dstStride < dstWidth * 4u || srcStride < rowBytes) {
+    if (static_cast<size_t>(dstStride) < static_cast<size_t>(dstWidth) * 4u || srcStride < rowBytes) {
         return TB376FC_A825_ERR_ARG;
     }
     const size_t dstNeeded = static_cast<size_t>(rectY + rectH - 1u) * dstStride + static_cast<size_t>(rectX) * 4u + rowBytes;
@@ -554,11 +556,14 @@ IOReturn a825ScanoutHandoffCall(uint32_t op, task_t task, const void *in, size_t
         }
         NGPPresent req{};
         tb376fcA825CopyBytes(&req, in, sizeof(req));
-        if (!req.address || req.width == 0u || req.height == 0u || req.stride < req.width * 4u) {
+        uint64_t srcBytes64 = 0ull;
+        if (tb376fcA825ValidatePresentRequest(
+                req.address, req.width, req.height, req.stride, req.bytes,
+                TB376FC_A825_SCANOUT_WIDTH, TB376FC_A825_SCANOUT_HEIGHT,
+                kV8MaxBoBytes, &srcBytes64) != TB376FC_A825_OK) {
             return kIOReturnBadArgument;
         }
-        const size_t minSrcBytes = static_cast<size_t>(req.height - 1u) * req.stride + static_cast<size_t>(req.width) * 4u;
-        const size_t srcBytes = (req.bytes >= minSrcBytes) ? static_cast<size_t>(req.bytes) : minSrcBytes;
+        const size_t srcBytes = static_cast<size_t>(srcBytes64);
         IOMemoryDescriptor *srcDesc = IOMemoryDescriptor::withAddressRange(req.address, srcBytes, kIODirectionOut, task);
         if (!srcDesc) return kIOReturnVMError;
         if (srcDesc->prepare(kIODirectionOut) != kIOReturnSuccess) {
@@ -572,14 +577,27 @@ IOReturn a825ScanoutHandoffCall(uint32_t op, task_t task, const void *in, size_t
         IOReturn st = kIOReturnNoMemory;
         if (srcMap && dstMap) {
             uint8_t *dstVa = reinterpret_cast<uint8_t *>(dstMap->getVirtualAddress());
-            const int brc = tb376fcA825BlitScanoutRect(
-                dstVa,
-                static_cast<size_t>(TB376FC_A825_SCANOUT_MAP_LEN),
-                TB376FC_A825_SCANOUT_WIDTH, TB376FC_A825_SCANOUT_HEIGHT, TB376FC_A825_SCANOUT_STRIDE,
-                reinterpret_cast<const uint8_t *>(srcMap->getVirtualAddress()),
-                srcBytes, req.stride, 0u, 0u, req.width, req.height);
-            a825DcacheCleanInv(dstVa, static_cast<size_t>(TB376FC_A825_SCANOUT_MAP_LEN));
-            st = (brc == TB376FC_A825_OK) ? kIOReturnSuccess : kIOReturnBadArgument;
+            const uint8_t *srcVa = reinterpret_cast<const uint8_t *>(srcMap->getVirtualAddress());
+            const size_t dstLen = static_cast<size_t>(dstMap->getLength());
+            const size_t srcLen = static_cast<size_t>(srcMap->getLength());
+            if (dstVa && srcVa &&
+                dstLen >= static_cast<size_t>(TB376FC_A825_SCANOUT_MAP_LEN) &&
+                srcLen >= srcBytes) {
+                const int brc = tb376fcA825BlitScanoutRect(
+                    dstVa,
+                    static_cast<size_t>(TB376FC_A825_SCANOUT_MAP_LEN),
+                    TB376FC_A825_SCANOUT_WIDTH, TB376FC_A825_SCANOUT_HEIGHT, TB376FC_A825_SCANOUT_STRIDE,
+                    srcVa,
+                    srcLen, req.stride, 0u, 0u, req.width, req.height);
+                if (brc == TB376FC_A825_OK) {
+                    a825DcacheCleanInv(dstVa, static_cast<size_t>(TB376FC_A825_SCANOUT_MAP_LEN));
+                    st = kIOReturnSuccess;
+                } else {
+                    st = kIOReturnBadArgument;
+                }
+            } else {
+                st = kIOReturnVMError;
+            }
         }
         if (dstMap) dstMap->release();
         if (dstDesc) dstDesc->release();
