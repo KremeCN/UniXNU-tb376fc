@@ -34,10 +34,11 @@ across all TB376FC XNU drivers (`libtb376fc_common.a`).
 
 ## Verification
 
-Header syntax compatibility (both strict ISO C11 and C++17) and kernel archive
-safety gates are tested automatically via:
+The standalone QCOM IPC/SMMU ASan+UBSan suite (`tests/test_qcom_ipc_smmu.cpp`,
+6 tests), strict ISO C11/C++17 header syntax checks, and kernel archive safety
+gates are tested automatically via:
 
 ```bash
-python3 -B tools/test.py --suite headers --suite power --suite audio --suite storage
+python3 -B tools/test.py --suite common --suite headers --suite power --suite audio --suite storage
 python3 -B tools/build.py --unixnu-root /path/to/UniXNU --only common --out-dir /tmp/tb376fc-common
 ```

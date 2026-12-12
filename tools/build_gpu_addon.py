@@ -315,7 +315,7 @@ def _read_patch_series(patch_dir: Path) -> list[Path]:
 
 
 def run_host_asan_suite(work_dir: Path) -> str:
-    host_cxx = resolve_tool("g++", [Path("/usr/bin")]) or resolve_tool("clang++", [Path("/usr/bin")])
+    host_cxx = resolve_tool("g++", [Path("/usr/bin")], required=False) or resolve_tool("clang++", [Path("/usr/bin")])
     assert host_cxx is not None
     test_cpp = REPO_ROOT / "drivers/gpu/metal/test_gpu_addon.cpp"
     if not test_cpp.is_file():

@@ -34,9 +34,10 @@ UniXNU checkout, Mesa checkout, iOS SDK, and user-supplied stock/device assets.
   - `tools/test.py` runs **55 host verification targets** (46 ASan+UBSan C/C++
     driver test suites, 7 strict C11/C++17 header syntax checks, and 2
     repository hygiene checks).
-  - `tools/build.py` cross-compiles all 14 kernel archives + `camera-ext` and
-    enforces 0 FP/SIMD, 0 `dc zva`, 0 stack-protector imports, and 0
-    `__mod_init_func` sections.
+  - `tools/build.py` cross-compiles all 16 components (14 kernel archives +
+    `camera-ext` + `gpu-metal-shim`, 17 artifacts, 91 TUs) and enforces 0
+    FP/SIMD, 0 `dc zva`, 0 stack-protector imports, and 0 `__mod_init_func`
+    sections.
   - `tools/pack.py` applies all 22 XNU patches, generates 5-family `24A446`
     arm64e PAC ABI bindings, links and prelinks the kernel fileset, and packs a
     deterministic Android v4 `boot.img` with strict `--mode prod` vs
@@ -51,7 +52,7 @@ python3 -B tools/test.py
 # 2. Run repository hygiene & binary-blob check standalone
 python3 -B tools/check_hygiene.py
 
-# 3. Cross-compile all 14 kernel driver archives + userspace camera-ext
+# 3. Cross-compile all 16 components (14 kernel archives + camera-ext + gpu-metal-shim)
 python3 -B tools/build.py \
   --unixnu-root /path/to/UniXNU \
   --sdk-root /path/to/sdks/iphoneos-26.2 \

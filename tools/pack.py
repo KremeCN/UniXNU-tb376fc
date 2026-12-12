@@ -367,6 +367,10 @@ def build_and_validate_boot_args(
         require(user_ov.get("tb376fc-audio-hw-mute", "1") == "1", "verify mode forbids disabling tb376fc-audio-hw-mute")
         require(user_ov.get("tb376fc-audio-chime") in (None, "0"), "verify mode forbids tb376fc-audio-chime")
         require(user_ov.get("tb376fc-audio", "1") != "2", "verify mode forbids tb376fc-audio=2")
+        require(
+            "tb376fc-loop-timeout" not in user_ov,
+            "verify mode forbids overriding tb376fc-loop-timeout via --extra (use --watchdog instead)",
+        )
     overrides.update(user_ov)
 
     args = update_boot_args(base, overrides)
@@ -2345,7 +2349,12 @@ def main(argv: list[str] | None = None) -> int:
                 "fileset_sha256": fs_sha,
                 "missing": missing_c,
                 "stubbed": stubbed_c,
-                "crypto_owner": normal_rec.get("retained_crypto_seal_owner"),
+                "crypto_owner": (
+                    normal_rec.get("statistics", {}).get("retained_crypto_seal_owner")
+                    if isinstance(normal_rec.get("statistics"), dict)
+                    else None
+                )
+                or normal_rec.get("retained_crypto_seal_owner"),
             },
             "payloads": {
                 "zboot_bytes": len(zboot_bytes),

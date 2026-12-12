@@ -57,11 +57,9 @@ def _der_tlv(tag: int, body: bytes) -> bytes:
 
 
 def _der_int(v: int) -> bytes:
-    if v == 0:
-        b = b"\x00"
-    else:
-        nbytes = (v.bit_length() + 8) // 8
-        b = v.to_bytes(nbytes, "big", signed=True)
+    mag = ~v if v < 0 else v
+    nbytes = (mag.bit_length() + 8) // 8
+    b = v.to_bytes(nbytes, "big", signed=True)
     return _der_tlv(0x02, b)
 
 

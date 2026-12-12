@@ -57,7 +57,8 @@ During early XNU bring-up:
        `__DATA_CONST,__const`.
    - Hard link-time gates verify `0` undefined symbols, `__DATA < 0x1e8000`
      (actual `0x1e0000`), and `__TEXT_EXEC + __KLD <= 0xb90000` (actual
-     `0xb24000`, leaving `432 KiB` margin).
+     `__TEXT_EXEC = 0xb24000` + `__KLD = 0x4000` = `0xb28000`, leaving
+     `416 KiB` / `0x68000` margin).
 
 3. **Late `OSMetaClass` Registration (`drivers/common/Tb376fcLateRegistration.cpp`)**:
    - All TB376FC C++ kernel drivers are stripped of `__DATA,__mod_init_func`
@@ -77,8 +78,9 @@ During early XNU bring-up:
      `UVCAssistant` + `H6ISP.mediacapture`, VPU VideoToolbox bridge, Bluetooth
      userspace helper, and app cryptex overlays.
    - Every Mach-O binary carries a deterministic 4 KiB-page ad-hoc signature
-     (`tools/codesign4k.py`) whose SHA-1 CDHash is sorted and merged into module 0
-     of the 3-module v2 TrustCache (`own` + stock `static` + stock `system`).
+     (`tools/codesign4k.py`) whose 20-byte truncated SHA-256 CDHash
+     (`hash_type = 2`) is sorted and merged into module 0 of the 3-module v2
+     TrustCache (`own` + stock `static` + stock `system`).
 
 ## 2. 24A446 arm64e PAC ABI Bridge (`tools/abi_gen.py`)
 

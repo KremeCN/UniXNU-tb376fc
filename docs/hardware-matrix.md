@@ -23,6 +23,7 @@ LPDDR5X, UFS 4.0 storage, running **UniXNU** + iPadOS 27.0.1 (`24A446`, `arm64e`
 | **Touch & Active Stylus** | Novatek NT36536 SPI TDDI + AP501U active pen | `drivers/input/touch/` | Multi-touch `IOHIDDevice`, 120 Hz ProMotion boost, active stylus tilt/pressure/hover/barrel buttons, LPWG tap-to-wake, smart-cover interlock | `tb376fc-touch=1`, `tb376fc-touch-lpwg=1`, `tb376fc-stylus=1` | 3 suites (`test_tap_wake`, `test_stylus`, `test_tddi_lpwg`) | **Verified** |
 | **Physical Keys, Battery, RTC & Power** | PMK8550 SPMI (PON/keys, QBG battery, RTC), EPSS, PSCI | `drivers/input/keys/`, `drivers/power/`, `patches/xnu/0002` | Power/Volume `IOHIDDevice`, read-only smart battery telemetry (`IOBattery`), ripple-safe RTC, EPSS smooth frequency governor, PSCI deep idle + OSI memory timer | `tb376fc-epss=1`, `tb376fc-chg-ctrl=0`, `tb376fc-a1-tier=4`, `tb376fc-psci-idle=4` | 3 suites (`test_smart_battery`, `test_backlight`, `test_spmi_keys`) | **Verified** |
 | **Sensors (IMU, ALS, Hall)** | Qualcomm Sensor Hub (QSH) + GPIO 135 Hall | `drivers/sensors/` | Accelerometer & gyroscope (1g gravity orientation + speaker matrix), ALS/color ambient light, Hall magnetic smart-cover sleep/wake (`QSH` on-change + GPIO) | *(enabled via platform bootstrap)* | 3 suites (`test_imu`, `test_als_color`, `test_sensors_peripherals`) | **Verified** |
+| **Common IPC & SMMU** | SMEM/GLINK/SMP2P/QMI, TZ PAS, `apps_smmu`/`lpass_smmu`, late `OSMetaClass` | `drivers/common/` | Shared SoC IPC/SMMU page-table mapping & TLB-flush invalidation, fail-closed `sync` / rollback, verified-root envelope, standby coordination | *(shared platform core)* | 1 suite (`test_qcom_ipc_smmu`) | **Verified** |
 
 ## Verified Standalone Runtime Metrics
 
@@ -51,10 +52,11 @@ exclusively from this repository (`tools/build_gpu_addon.py` + `tools/pack.py`):
     Wi-Fi `90 s` unassociated wake TTL with **0 sleep-aborted scans**.
 - **Image & Link Margins**:
   - Boot image: **110,071,808 B** (2x bit-exact SHA-256 deterministic),
-    **13.13 MiB** free space in the 48 MiB FAT32 ESP (`--mode prod`),
-    **133.2 MiB** trailing Android boot margin.
+    **13.12 MiB** (`13,755,392 B`) free space in the 48 MiB FAT32 ESP (`--mode prod`),
+    **127.03 MiB** (`133,201,920 B`) trailing Android boot margin.
   - Kernel: **0** unresolved symbols, `__DATA = 0x1e0000` (`< 0x1e8000` limit),
-    `__TEXT_EXEC = 0xb20000` (`432 KiB` headroom below `0xb90000` limit),
+    `__TEXT_EXEC = 0xb24000` + `__KLD = 0x4000` (`0xb28000` total,
+    **416 KiB** / `0x68000` headroom below `0xb90000` limit),
     prelink `1` missing / `11` stubbed (0 regressions).
 - **Host Verification**:
   - `python3 -B tools/test.py`: **55/55 targets PASS** (46/46 ASan+UBSan suites,
