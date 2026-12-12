@@ -21,8 +21,10 @@
 //  16. Deferred commit-time YCbCr conversion, caller-queue FIFO ordering, & QueueSlotTracker invariants
 //  17. PosterBoard Collections adaptive clock height resolution, salient normalization, & TLS hygiene
 //  18. Bridge undeclared RenderTarget usage stand-in, CommandBufferDeps tracking, & archive-miss filter
-//  19. LockScreenClockFix CGRectInfinite/RAII/PosterBoard guards & MetalShim weak wrapper
-//  20. GPU-write IOSurface seed sync & consumer seed-0 guard
+//  19. LockScreenClockFix CGRectInfinite/RAII/PosterBoard ori guards, Turnip conn/multi-device/cache
+//      lifecycle, & MetalShim per-device weak wrapper invariants
+//  20. Cross-process GPU-write IOSurface seed sync (0015), zero-seed YCbCr/flush guard, &
+//      PosterBoard PDVC hook scoping + off-main-thread cached UIKit geometry fallback
 
 #include <algorithm>
 #include <atomic>
@@ -2602,6 +2604,179 @@ static void test_lock_clock_turnip_and_metal_shim_hardening() {
         assert(dEditor.overrideOri == 4 && dEditor.effectiveOri == 4);
     }
 
+    // 4. P1-TU-1: disk_cache_destroy clears tb_dc_live under lock before freeing mmap/object.
+    {
+        struct MockDiskCache {
+            std::atomic<uint64_t> *mmapSize;
+            uint64_t maxSize;
+            bool pathInitFailed;
+        };
+        std::mutex liveMtx;
+        MockDiskCache *livePtr = nullptr;
+
+        auto *sz = new std::atomic<uint64_t>(4096u);
+        auto *cache = new MockDiskCache{sz, 64ull << 20, false};
+        {
+            std::lock_guard<std::mutex> lk(liveMtx);
+            livePtr = cache;
+        }
+
+        auto readStats = [&]() -> std::pair<uint64_t, uint64_t> {
+            std::lock_guard<std::mutex> lk(liveMtx);
+            if (livePtr && !livePtr->pathInitFailed) {
+                return {livePtr->mmapSize ? livePtr->mmapSize->load(std::memory_order_relaxed) : 0u,
+                        livePtr->maxSize};
+            }
+            return {0u, 0u};
+        };
+
+        const auto stBefore = readStats();
+        assert(stBefore.first == 4096u && stBefore.second == (64ull << 20));
+
+        // Destroy clears livePtr under liveMtx BEFORE unmapping/freeing mmapSize & cache.
+        {
+            std::lock_guard<std::mutex> lk(liveMtx);
+            if (livePtr == cache) livePtr = nullptr;
+        }
+        delete cache->mmapSize;
+        delete cache;
+
+        const auto stAfter = readStats();
+        assert(stAfter.first == 0u && stAfter.second == 0u);
+    }
+
+    // 5. P1-TU-2 & P2-TU-1: dw_conn_refs refcounting, multi-device retire drain, clean pin,
+    //    BO cache MB shift-overflow guard, and clock-skew TTL underflow guard.
+    {
+        struct MockBo {
+            uint64_t handle;
+            uint64_t iova;
+            uint32_t fence;
+        };
+        struct MockRetire {
+            std::vector<MockBo> entries;
+            std::vector<MockBo> cache;
+        };
+        struct MockKernelConn {
+            bool open = false;
+            uint32_t connRefs = 0;
+            uint32_t deviceRefs = 0;
+            uint32_t openCount = 0;
+            uint32_t closeCount = 0;
+            uint32_t vaResetCount = 0;
+            std::vector<uint64_t> liveHandles;
+            std::vector<uint64_t> liveIovas;
+
+            void acquireConn() {
+                if (!open) {
+                    open = true;
+                    ++openCount;
+                }
+                ++connRefs;
+            }
+            void releaseConn() {
+                if (connRefs > 0 && --connRefs == 0) {
+                    open = false;
+                    ++closeCount;
+                    liveHandles.clear();
+                    liveIovas.clear();
+                    ++vaResetCount;
+                }
+            }
+            void allocBo(uint64_t handle, uint64_t iova) {
+                assert(open);
+                liveHandles.push_back(handle);
+                liveIovas.push_back(iova);
+            }
+            void freeBo(uint64_t handle, uint64_t iova) {
+                assert(open);
+                auto hi = std::find(liveHandles.begin(), liveHandles.end(), handle);
+                assert(hi != liveHandles.end());
+                liveHandles.erase(hi);
+                auto ii = std::find(liveIovas.begin(), liveIovas.end(), iova);
+                assert(ii != liveIovas.end());
+                liveIovas.erase(ii);
+            }
+            void deviceInit() {
+                acquireConn();
+                if (deviceRefs == 0) ++vaResetCount;
+                ++deviceRefs;
+            }
+            void deviceFinish(MockRetire &retire) {
+                bool drained = false;
+                for (;;) {
+                    if (!drained && open && connRefs > 1) {
+                        drained = true;
+                        for (const auto &bo : retire.entries) freeBo(bo.handle, bo.iova);
+                        retire.entries.clear();
+                        for (const auto &bo : retire.cache) freeBo(bo.handle, bo.iova);
+                        retire.cache.clear();
+                        continue;
+                    }
+                    if (deviceRefs > 0) --deviceRefs;
+                    releaseConn();
+                    break;
+                }
+            }
+        };
+
+        // Scenario A: Two concurrent enumeration probes do not close dw.conn under each other.
+        MockKernelConn kc{};
+        kc.acquireConn(); // Probe 1
+        kc.acquireConn(); // Probe 2
+        assert(kc.open && kc.connRefs == 2 && kc.openCount == 1 && kc.closeCount == 0);
+        kc.releaseConn(); // Probe 1 exits -> must stay open for Probe 2!
+        assert(kc.open && kc.connRefs == 1 && kc.closeCount == 0);
+        kc.releaseConn(); // Probe 2 exits -> closes cleanly.
+        assert(!kc.open && kc.connRefs == 0 && kc.closeCount == 1);
+
+        // Scenario B: Multi-device teardown drains Device 1's retired & cached BOs + IOVAs.
+        MockRetire r1{}, r2{};
+        kc.deviceInit(); // Dev 1
+        kc.deviceInit(); // Dev 2
+        assert(kc.open && kc.connRefs == 2 && kc.deviceRefs == 2);
+        kc.allocBo(101, 0x100000);
+        kc.allocBo(102, 0x200000);
+        kc.allocBo(201, 0x300000);
+        r1.entries.push_back({101, 0x100000, 7});
+        r1.cache.push_back({102, 0x200000, 0});
+        r2.cache.push_back({201, 0x300000, 0});
+
+        kc.deviceFinish(r1);
+        assert(kc.open && kc.connRefs == 1 && kc.deviceRefs == 1);
+        assert(r1.entries.empty() && r1.cache.empty());
+        // Only Dev 2's BO & IOVA remain live (zero leak from Dev 1!).
+        assert(kc.liveHandles.size() == 1 && kc.liveHandles[0] == 201);
+        assert(kc.liveIovas.size() == 1 && kc.liveIovas[0] == 0x300000);
+
+        // Scenario C: tu_darwin_clean_import_range pins dw_conn_refs across Dev 2 teardown.
+        kc.acquireConn(); // clean_import_range enters -> connRefs == 2
+        kc.deviceFinish(r2); // Dev 2 sees connRefs > 1 -> drains BO 201, drops connRefs 2->1
+        assert(kc.open && kc.connRefs == 1 && kc.deviceRefs == 0);
+        assert(kc.liveHandles.empty() && kc.liveIovas.empty());
+        kc.releaseConn(); // clean_import_range exits -> drops connRefs 1->0 -> closes dw.conn
+        assert(!kc.open && kc.connRefs == 0 && kc.closeCount == 2);
+
+        // Scenario D: P2-TU-1 MB shift-overflow guard & monotonic TTL underflow guard.
+        auto parseMbLimit = [](const char *env) -> uint64_t {
+            char *end = nullptr;
+            unsigned long long mb = std::strtoull(env, &end, 0);
+            if (end == env || mb > (UINT64_MAX >> 20)) return 0;
+            return static_cast<uint64_t>(mb) << 20;
+        };
+        assert(parseMbLimit("0") == 0u);
+        assert(parseMbLimit("96") == (96ull << 20));
+        assert(parseMbLimit("notanumber") == 0u);
+        assert(parseMbLimit("18446744073709551615") == 0u); // UINT64_MAX -> overflow rejected
+
+        auto shouldEvictTtl = [](uint64_t now, uint64_t freedS, uint64_t ttlS) -> bool {
+            return now >= freedS && (now - freedS) > ttlS;
+        };
+        assert(!shouldEvictTtl(100, 105, 1)); // clock skew: must NOT underflow-evict!
+        assert(!shouldEvictTtl(101, 100, 1));
+        assert(shouldEvictTtl(102, 100, 1));
+    }
+
     // 6. P2-SHIM-1: Per-device weak wrapper isolation & peerCount == 0 with peerGroupID == 0.
     {
         struct MockDevice {
@@ -2630,90 +2805,6 @@ static void test_lock_clock_turnip_and_metal_shim_hardening() {
         const uint64_t peerGroupID = 0;
         const uint32_t peerCount = (peerGroupID == 0) ? 0u : 1u;
         assert(peerGroupID == 0 && peerCount == 0u);
-    }
-
-    // 4. Tb376fcLockScreenClockFix.h: PosterBoard PDVC scoping, detached clock geometry,
-    //    and off-main-thread UIKit cache.
-    {
-        // Attached PosterBoard PDVC outside scoped salient updates preserves Apple's window bounds.
-        assert(!tbLockShouldOverridePdvcGeom(true, 0, true));
-        assert(!tbLockShouldOverridePdvcGeom(true, -1, true));
-        assert(!tbLockShouldOverridePdvcGeom(true, 5, true));
-        // Detached PosterBoard PDVC (view.window == nil) overrides portrait pui_screen fallback.
-        assert(tbLockShouldOverridePdvcGeom(true, 0, false));
-        assert(tbLockShouldOverridePdvcGeom(true, -1, false));
-        assert(tbLockShouldOverridePdvcGeom(true, 5, false));
-        // Explicit scoped orientation override (1..4) applies regardless of window attachment.
-        assert(tbLockShouldOverridePdvcGeom(true, 1, true));
-        assert(tbLockShouldOverridePdvcGeom(true, 3, true));
-        assert(tbLockShouldOverridePdvcGeom(true, 4, true));
-        assert(tbLockShouldOverridePdvcGeom(true, 1, false));
-        assert(tbLockShouldOverridePdvcGeom(true, 4, false));
-        // PosterKit editor extensions retain unconditional resolution.
-        assert(tbLockShouldOverridePdvcGeom(false, 0, true));
-        assert(tbLockShouldOverridePdvcGeom(false, 0, false));
-        assert(tbLockShouldOverridePdvcGeom(false, 4, true));
-        assert(tbLockShouldOverridePdvcGeom(false, 4, false));
-
-        // Scoped orientation helper preserves PosterBoard's effective orientation when
-        // curOri already matches ownOri (overrideOri == 0, effectiveOri in 1..4).
-        const TbLockPrSalientOriDecision pbfLandMatch = tbLockResolvePrSalientOri(true, 3, 3, 3);
-        assert(pbfLandMatch.overrideOri == 0 && pbfLandMatch.effectiveOri == 3);
-        assert(tbLockResolvePdvcScopedOri(true, pbfLandMatch) == 3);
-        assert(tbLockResolvePdvcScopedOri(false, pbfLandMatch) == 0);
-
-        const TbLockPrSalientOriDecision pbfPortMatch = tbLockResolvePrSalientOri(true, 1, 1, 1);
-        assert(pbfPortMatch.overrideOri == 0 && pbfPortMatch.effectiveOri == 1);
-        assert(tbLockResolvePdvcScopedOri(true, pbfPortMatch) == 1);
-        assert(tbLockResolvePdvcScopedOri(false, pbfPortMatch) == 0);
-
-        const TbLockPrSalientOriDecision pbfMismatch = tbLockResolvePrSalientOri(true, 0, 0, 4);
-        assert(pbfMismatch.overrideOri == 4 && pbfMismatch.effectiveOri == 4);
-        assert(tbLockResolvePdvcScopedOri(true, pbfMismatch) == 4);
-        assert(tbLockResolvePdvcScopedOri(false, pbfMismatch) == 4);
-
-        const TbLockPrSalientOriDecision invalidDec{0, 0};
-        assert(tbLockResolvePdvcScopedOri(true, invalidDec) == 0);
-        assert(tbLockResolvePdvcScopedOri(false, invalidDec) == 0);
-
-        // PosterBoard skips hidden portrait Application-role scenes in Pass 1 so the live
-        // switcher scene always wins regardless of NSSet iteration order.
-        assert(tbLockShouldSkipSceneRole(true, true));
-        assert(!tbLockShouldSkipSceneRole(true, false));
-        assert(!tbLockShouldSkipSceneRole(false, true));
-        assert(!tbLockShouldSkipSceneRole(false, false));
-
-        std::atomic<double> cachedW{0.0};
-        std::atomic<double> cachedH{0.0};
-        std::atomic<int64_t> cachedOri{0};
-
-        // Off-main-thread before main-thread prime: returns {0,0}/0 and NEVER caches live values.
-        const TbLockSize bgCold = tbLockResolveCachedMainScreenSize(false, TbLockSize{1752.0, 1095.0}, cachedW, cachedH);
-        assert(bgCold.w == 0.0 && bgCold.h == 0.0 && cachedW.load() == 0.0 && cachedH.load() == 0.0);
-        assert(tbLockResolveCachedSceneOri(false, 4, cachedOri) == 0 && cachedOri.load() == 0);
-
-        // Main-thread primes cache atomically.
-        const TbLockSize mainLand = tbLockResolveCachedMainScreenSize(true, TbLockSize{1752.0, 1095.0}, cachedW, cachedH);
-        assert(mainLand.w == 1752.0 && mainLand.h == 1095.0);
-        assert(tbLockResolveCachedSceneOri(true, 4, cachedOri) == 4);
-
-        // Off-main-thread snapshot reader gets cached landscape geometry without touching UIKit.
-        const TbLockSize bgWarm = tbLockResolveCachedMainScreenSize(false, TbLockSize{0.0, 0.0}, cachedW, cachedH);
-        assert(bgWarm.w == 1752.0 && bgWarm.h == 1095.0);
-        assert(tbLockResolveCachedSceneOri(false, 1, cachedOri) == 4);
-
-        // Main-thread invalid query falls back cleanly without clobbering valid cache.
-        const TbLockSize mainFallback = tbLockResolveCachedMainScreenSize(true, TbLockSize{0.0, 0.0}, cachedW, cachedH);
-        assert(mainFallback.w == 1752.0 && mainFallback.h == 1095.0);
-        assert(tbLockResolveCachedSceneOri(true, 0, cachedOri) == 4);
-
-        // Main-thread rotation to portrait updates cache cleanly.
-        const TbLockSize mainPort = tbLockResolveCachedMainScreenSize(true, TbLockSize{1095.0, 1752.0}, cachedW, cachedH);
-        assert(mainPort.w == 1095.0 && mainPort.h == 1752.0);
-        assert(tbLockResolveCachedSceneOri(true, 1, cachedOri) == 1);
-        const TbLockSize bgPort = tbLockResolveCachedMainScreenSize(false, TbLockSize{9999.0, 9999.0}, cachedW, cachedH);
-        assert(bgPort.w == 1095.0 && bgPort.h == 1752.0);
-        assert(tbLockResolveCachedSceneOri(false, 4, cachedOri) == 1);
     }
 }
 
@@ -2944,6 +3035,89 @@ static void test_gpu_write_surface_seed_sync_and_pbf_thread_safety() {
         assert(!shouldSkipSeed(false, true, 5u, 5u, 42ull, 3ull << 20)); // <=4 MiB always cleans
     }
 
+    // 4. Tb376fcLockScreenClockFix.h: PosterBoard PDVC scoping, detached clock geometry,
+    //    and off-main-thread UIKit cache.
+    {
+        // Attached PosterBoard PDVC outside scoped salient updates preserves Apple's window bounds.
+        assert(!tbLockShouldOverridePdvcGeom(true, 0, true));
+        assert(!tbLockShouldOverridePdvcGeom(true, -1, true));
+        assert(!tbLockShouldOverridePdvcGeom(true, 5, true));
+        // Detached PosterBoard PDVC (view.window == nil) overrides portrait pui_screen fallback.
+        assert(tbLockShouldOverridePdvcGeom(true, 0, false));
+        assert(tbLockShouldOverridePdvcGeom(true, -1, false));
+        assert(tbLockShouldOverridePdvcGeom(true, 5, false));
+        // Explicit scoped orientation override (1..4) applies regardless of window attachment.
+        assert(tbLockShouldOverridePdvcGeom(true, 1, true));
+        assert(tbLockShouldOverridePdvcGeom(true, 3, true));
+        assert(tbLockShouldOverridePdvcGeom(true, 4, true));
+        assert(tbLockShouldOverridePdvcGeom(true, 1, false));
+        assert(tbLockShouldOverridePdvcGeom(true, 4, false));
+        // PosterKit editor extensions retain unconditional resolution.
+        assert(tbLockShouldOverridePdvcGeom(false, 0, true));
+        assert(tbLockShouldOverridePdvcGeom(false, 0, false));
+        assert(tbLockShouldOverridePdvcGeom(false, 4, true));
+        assert(tbLockShouldOverridePdvcGeom(false, 4, false));
+
+        // Scoped orientation helper preserves PosterBoard's effective orientation when
+        // curOri already matches ownOri (overrideOri == 0, effectiveOri in 1..4).
+        const TbLockPrSalientOriDecision pbfLandMatch = tbLockResolvePrSalientOri(true, 3, 3, 3);
+        assert(pbfLandMatch.overrideOri == 0 && pbfLandMatch.effectiveOri == 3);
+        assert(tbLockResolvePdvcScopedOri(true, pbfLandMatch) == 3);
+        assert(tbLockResolvePdvcScopedOri(false, pbfLandMatch) == 0);
+
+        const TbLockPrSalientOriDecision pbfPortMatch = tbLockResolvePrSalientOri(true, 1, 1, 1);
+        assert(pbfPortMatch.overrideOri == 0 && pbfPortMatch.effectiveOri == 1);
+        assert(tbLockResolvePdvcScopedOri(true, pbfPortMatch) == 1);
+        assert(tbLockResolvePdvcScopedOri(false, pbfPortMatch) == 0);
+
+        const TbLockPrSalientOriDecision pbfMismatch = tbLockResolvePrSalientOri(true, 0, 0, 4);
+        assert(pbfMismatch.overrideOri == 4 && pbfMismatch.effectiveOri == 4);
+        assert(tbLockResolvePdvcScopedOri(true, pbfMismatch) == 4);
+        assert(tbLockResolvePdvcScopedOri(false, pbfMismatch) == 4);
+
+        const TbLockPrSalientOriDecision invalidDec{0, 0};
+        assert(tbLockResolvePdvcScopedOri(true, invalidDec) == 0);
+        assert(tbLockResolvePdvcScopedOri(false, invalidDec) == 0);
+
+        // PosterBoard skips hidden portrait Application-role scenes in Pass 1 so the live
+        // switcher scene always wins regardless of NSSet iteration order.
+        assert(tbLockShouldSkipSceneRole(true, true));
+        assert(!tbLockShouldSkipSceneRole(true, false));
+        assert(!tbLockShouldSkipSceneRole(false, true));
+        assert(!tbLockShouldSkipSceneRole(false, false));
+
+        std::atomic<double> cachedW{0.0};
+        std::atomic<double> cachedH{0.0};
+        std::atomic<int64_t> cachedOri{0};
+
+        // Off-main-thread before main-thread prime: returns {0,0}/0 and NEVER caches live values.
+        const TbLockSize bgCold = tbLockResolveCachedMainScreenSize(false, TbLockSize{1752.0, 1095.0}, cachedW, cachedH);
+        assert(bgCold.w == 0.0 && bgCold.h == 0.0 && cachedW.load() == 0.0 && cachedH.load() == 0.0);
+        assert(tbLockResolveCachedSceneOri(false, 4, cachedOri) == 0 && cachedOri.load() == 0);
+
+        // Main-thread primes cache atomically.
+        const TbLockSize mainLand = tbLockResolveCachedMainScreenSize(true, TbLockSize{1752.0, 1095.0}, cachedW, cachedH);
+        assert(mainLand.w == 1752.0 && mainLand.h == 1095.0);
+        assert(tbLockResolveCachedSceneOri(true, 4, cachedOri) == 4);
+
+        // Off-main-thread snapshot reader gets cached landscape geometry without touching UIKit.
+        const TbLockSize bgWarm = tbLockResolveCachedMainScreenSize(false, TbLockSize{0.0, 0.0}, cachedW, cachedH);
+        assert(bgWarm.w == 1752.0 && bgWarm.h == 1095.0);
+        assert(tbLockResolveCachedSceneOri(false, 1, cachedOri) == 4);
+
+        // Main-thread invalid query falls back cleanly without clobbering valid cache.
+        const TbLockSize mainFallback = tbLockResolveCachedMainScreenSize(true, TbLockSize{0.0, 0.0}, cachedW, cachedH);
+        assert(mainFallback.w == 1752.0 && mainFallback.h == 1095.0);
+        assert(tbLockResolveCachedSceneOri(true, 0, cachedOri) == 4);
+
+        // Main-thread rotation to portrait updates cache cleanly.
+        const TbLockSize mainPort = tbLockResolveCachedMainScreenSize(true, TbLockSize{1095.0, 1752.0}, cachedW, cachedH);
+        assert(mainPort.w == 1095.0 && mainPort.h == 1752.0);
+        assert(tbLockResolveCachedSceneOri(true, 1, cachedOri) == 1);
+        const TbLockSize bgPort = tbLockResolveCachedMainScreenSize(false, TbLockSize{9999.0, 9999.0}, cachedW, cachedH);
+        assert(bgPort.w == 1095.0 && bgPort.h == 1752.0);
+        assert(tbLockResolveCachedSceneOri(false, 4, cachedOri) == 1);
+    }
 }
 
 } // namespace

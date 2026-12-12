@@ -8,7 +8,7 @@
 +#if HAVE_SYSCONF && !DETECT_OS_APPLE
     const long phys_pages = sysconf(_SC_PHYS_PAGES);
     const long page_size = sysconf(_SC_PAGESIZE);
- 
+
 @@ -484,7 +484,7 @@
  bool
  os_get_page_size(uint64_t *size)
@@ -16,11 +16,11 @@
 -#if HAVE_SYSCONF
 +#if HAVE_SYSCONF && !DETECT_OS_APPLE
     const long page_size = sysconf(_SC_PAGESIZE);
- 
+
     if (page_size <= 0)
 --- a/src/freedreno/vulkan/tu_knl_darwin.cc
 +++ b/src/freedreno/vulkan/tu_knl_darwin.cc
-@@ -128,17 +128,49 @@
+@@ -128,17 +128,42 @@
     uint64_t cache_bytes, cache_stamp, cache_cleaned_s;
     uint32_t pressure_seen;
     struct darwin_bo_cache_stats cache_stats;
@@ -49,13 +49,6 @@
 +   static const uint64_t limit = darwin_env_mb_to_bytes("TU_DARWIN_BO_CACHE_MAX_BO_MB");
 +   return limit;
 +}
-+
-+static uint64_t
-+darwin_bo_cache_max_bytes_env(void)
-+{
-+   static const uint64_t limit = darwin_env_mb_to_bytes("TU_DARWIN_BO_CACHE_MAX_MB");
-+   return limit;
-+}
 
  extern "C" __attribute__((visibility("default"))) void tu_darwin_bo_cache_stats(uint64_t out[8]);
  extern "C" __attribute__((visibility("default"))) void
@@ -73,7 +66,7 @@
     pthread_mutex_lock(&retire->lock);
     out[0] = retire->cache_stats.lookups;
     out[1] = retire->cache_stats.hits;
-@@ -149,6 +181,7 @@
+@@ -149,6 +174,7 @@
     out[6] = retire->cache_stats.bytes_peak;
     out[7] = darwin_va_holes();
     pthread_mutex_unlock(&retire->lock);
@@ -81,7 +74,7 @@
  }
 
  /* The priority the driver was last given for this process (NativeAdrenoMethodSetPriority). */
-@@ -714,6 +747,18 @@
+@@ -714,6 +740,18 @@
   * within a second of entering it, as freedreno's own BO cache keeps a freed BO (freedreno_bo_cache.c, fd_bo_cache_cleanup: "keep things
   * in cache for at least 1 second", at most once a second). Without the second rule the cache held every BO the render server ever freed
   * once the kernel stopped refusing allocations (untagged-7c2c611f: backboardd held 3099 MiB, the system's memory ran out). */
@@ -100,7 +93,7 @@
  static void
  darwin_cache_trim(struct tu_device *dev, struct darwin_retire_state *retire)
  {
-@@ -727,6 +772,10 @@
+@@ -727,6 +765,10 @@
     if (now == retire->cache_cleaned_s)
        return;
     retire->cache_cleaned_s = now;
@@ -111,7 +104,7 @@
     for (unsigned i = retire->cache_count; i-- > 0;)
        if (now - retire->cache[i].freed_s > 1)
           darwin_cache_evict(dev, retire, i);
-@@ -803,6 +852,38 @@
+@@ -803,6 +845,38 @@
     return VK_SUCCESS;
  }
 
@@ -150,7 +143,7 @@
  static VkResult
  darwin_collect_retired(struct tu_device *dev, bool opportunistic)
  {
-@@ -855,7 +936,9 @@
+@@ -855,7 +929,9 @@
     /* TU_DARWIN_BO_CACHE=0 turns the cache off (the host checks of the release paths need every free to reach the kernel). */
     static const bool cache_enabled = debug_get_bool_option("TU_DARWIN_BO_CACHE", true);
     /* A lazy BO lies at its sparse VMA's range (darwin_sparse_vma_init) and goes back with that range, never to the cache. */
@@ -161,7 +154,7 @@
     const bool read_only = !!(flags & TU_BO_ALLOC_GPU_READ_ONLY);
     uint64_t alloc_size = cacheable ? darwin_size_class(size) : size;
 
-@@ -1150,6 +1233,14 @@
+@@ -1150,6 +1226,14 @@
 
     struct darwin_retire_state *retire = (struct darwin_retire_state *)dev->darwin_retire;
     pthread_mutex_lock(&retire->lock);
@@ -176,7 +169,7 @@
     darwin_reap_locked(dev, retire);
     if (retire->count == retire->capacity && retire->failure == VK_SUCCESS) {
        /* The ring grows, its records in order from the head. */
-@@ -1169,8 +1260,8 @@
+@@ -1169,8 +1253,8 @@
        uint32_t fence = dw.last_fence;
        pthread_mutex_unlock(&dw.lock);
        unsigned slot = (retire->head + retire->count) % retire->capacity;
@@ -187,7 +180,7 @@
        ++retire->count;
        ++retire->enqueued;
        darwin_reap_locked(dev, retire);
-@@ -1181,9 +1272,6 @@
+@@ -1181,9 +1265,6 @@
     }
     pthread_mutex_unlock(&retire->lock);
 
@@ -197,7 +190,7 @@
     u_rwlock_rdunlock(&dev->dma_bo_lock);
  }
 
-@@ -1637,8 +1725,11 @@
+@@ -1637,8 +1718,11 @@
        dw_close_connection();
        return vk_error(dev, VK_ERROR_INITIALIZATION_FAILED);
     }
@@ -209,7 +202,7 @@
     darwin_watch_memory_pressure();
     retire->pressure_seen = p_atomic_read(&darwin_memory_pressure);
     return VK_SUCCESS;
-@@ -1647,9 +1738,17 @@
+@@ -1647,9 +1731,17 @@
  static void
  darwin_device_finish(struct tu_device *dev)
  {
@@ -228,7 +221,7 @@
     if (retire) {
        /* Some CreateDevice failure paths already destroyed the VMA heap/mutex.
         * Never return ranges here: they are either gone or about to be destroyed. */
-@@ -1659,7 +1758,6 @@
+@@ -1659,7 +1751,6 @@
                     retire->count, (unsigned long long)retire->pressure_waits);
        if (retire->cache_stats.lookups)
           darwin_cache_log(retire);
@@ -241,7 +234,7 @@
 @@ -3124,6 +3124,16 @@
     BITSET_SET(cmd->vk.dynamic_graphics_state.dirty,
                MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_ENABLE);
- 
+
 +   /* OPT-B1: tu_cmd_render clears cmd->state.rp (including disable_gmem) at
 +    * renderpass end, while dynamic feedback_loops persists across renderpasses
 +    * in the same command buffer. Re-dirty the dynamic feedback bit so
@@ -253,5 +246,5 @@
 +   }
 +
     cmd->state.fdm_enabled = cmd->state.pass->has_fdm;
- 
+
     cmd->state.fdm_subsampled = false;
