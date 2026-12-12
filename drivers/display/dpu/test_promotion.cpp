@@ -1183,6 +1183,132 @@ static void test_hw_scanline_2stage_latch_timer() {
     ++gPassed;
 }
 
+// Test 18: Apps RSC DRV2 Active TCS sender hardening (20 us post-TRIGGER delay,
+// positive completion check against stale IDLE, full teardown, and RMW IRQ enable).
+struct MockDispRpmhHw {
+    uint32_t rscId;
+    uint32_t irqEn;
+    uint32_t irqSt;
+    uint32_t irqClrWrites;
+    uint32_t ctrl[2];
+    uint32_t status[2];
+    uint32_t cmdEn[2];
+    uint32_t waitCmpl[2];
+    uint32_t cmdStat[2][4];
+    bool     triggered;
+    bool     sawPostTriggerDelayBeforeFirstStatusPoll;
+    bool     prematureCmdEnClear;
+    bool     peerSetBit2WhileInFlight;
+    uint32_t delayUsAfterTrigger;
+    uint32_t pollsAfterTrigger;
+    uint32_t chosenSlot;
+
+    static uint32_t rd32(void *ctx, uint32_t off) {
+        auto *m = static_cast<MockDispRpmhHw *>(ctx);
+        if (off == 0x0U) return m->rscId;
+        const uint32_t base = TB376FC_DISP_APPS_RSC_TCS_OFFSET;
+        if (off == base + 0x000U) return m->irqEn;
+        if (off == base + 0x004U) return m->irqSt;
+        for (uint32_t t = 0U; t < 2U; ++t) {
+            const uint32_t tb = base + (t * TB376FC_DISP_APPS_RSC_TCS_DISTANCE);
+            if (off == tb + 0x020U) return m->waitCmpl[t];
+            if (off == tb + 0x024U) return m->ctrl[t];
+            if (off == tb + 0x028U) {
+                if (m->triggered && t == m->chosenSlot) {
+                    if (m->pollsAfterTrigger == 0U && m->delayUsAfterTrigger >= 20U) {
+                        m->sawPostTriggerDelayBeforeFirstStatusPoll = true;
+                    }
+                    m->pollsAfterTrigger += 1U;
+                    // Simulate stale IDLE=1 on poll #1 with CMD_STAT=ISSUED, then COMPL+IRQ on poll #3!
+                    if (m->pollsAfterTrigger >= 3U) {
+                        m->cmdStat[t][0] = TB376FC_DISP_RPMH_CMD_STAT_ISSUED | TB376FC_DISP_RPMH_CMD_STAT_COMPL;
+                        m->cmdStat[t][1] = TB376FC_DISP_RPMH_CMD_STAT_ISSUED | TB376FC_DISP_RPMH_CMD_STAT_COMPL;
+                        m->irqSt |= (UINT32_C(1) << t);
+                    }
+                }
+                return m->status[t];
+            }
+            if (off == tb + 0x02cU) return m->cmdEn[t];
+            for (uint32_t c = 0U; c < 4U; ++c) {
+                if (off == tb + 0x040U + (c * 0x018U)) return m->cmdStat[t][c];
+            }
+        }
+        return 0U;
+    }
+
+    static void wr32(void *ctx, uint32_t off, uint32_t val) {
+        auto *m = static_cast<MockDispRpmhHw *>(ctx);
+        const uint32_t base = TB376FC_DISP_APPS_RSC_TCS_OFFSET;
+        if (off == base + 0x000U) { m->irqEn = val; return; }
+        if (off == base + 0x008U) { m->irqSt &= ~val; m->irqClrWrites += 1U; return; }
+        for (uint32_t t = 0U; t < 2U; ++t) {
+            const uint32_t tb = base + (t * TB376FC_DISP_APPS_RSC_TCS_DISTANCE);
+            if (off == tb + 0x020U) { m->waitCmpl[t] = val; return; }
+            if (off == tb + 0x024U) {
+                m->ctrl[t] = val;
+                if ((val & TB376FC_DISP_RPMH_TCS_CTRL_TRIGGER) != 0U) {
+                    m->triggered = true;
+                    m->chosenSlot = t;
+                    m->status[t] = 0x1U; // Stale IDLE=1 immediately after TRIGGER!
+                    m->cmdStat[t][0] = TB376FC_DISP_RPMH_CMD_STAT_ISSUED;
+                    m->cmdStat[t][1] = TB376FC_DISP_RPMH_CMD_STAT_ISSUED;
+                    // Simulate a concurrent peer driver enabling TCS 2 IRQ bit mid-transaction
+                    if (!m->peerSetBit2WhileInFlight) {
+                        m->irqEn |= UINT32_C(0x4);
+                        m->peerSetBit2WhileInFlight = true;
+                    }
+                }
+                return;
+            }
+            if (off == tb + 0x02cU) {
+                if (m->triggered && t == m->chosenSlot && val == 0U && m->pollsAfterTrigger < 3U) {
+                    m->prematureCmdEnClear = true;
+                }
+                m->cmdEn[t] = val;
+                return;
+            }
+        }
+    }
+
+    static void delayUs(void *ctx, uint32_t us) {
+        auto *m = static_cast<MockDispRpmhHw *>(ctx);
+        if (m->triggered) {
+            m->delayUsAfterTrigger += us;
+        }
+    }
+};
+
+static void test_display_rpmh_active_tcs_hardening() {
+    MockDispRpmhHw hw = {};
+    hw.rscId = UINT32_C(0x00030000); // SM8735P RSC v3.0
+    hw.irqEn = UINT32_C(0x3);        // TCS 0 & 1 IRQs enabled initially
+    // Slot 0 has stale TRIGGER=1 while Slot 1 is cleanly IDLE && TRIGGER==0 -> MUST pick Slot 1!
+    hw.status[0] = 0x1U;
+    hw.ctrl[0]   = TB376FC_DISP_RPMH_TCS_CTRL_TRIGGER;
+    hw.status[1] = 0x1U;
+    hw.ctrl[1]   = 0U;
+
+    const Tb376fcDispMmioOps io = { &hw, MockDispRpmhHw::rd32, MockDispRpmhHw::wr32, MockDispRpmhHw::delayUs };
+    const Tb376fcDispRpmhCmd cmds[2] = {
+        { TB376FC_DISP_CMDDB_ARC_MMCX_LVL, TB376FC_DISP_RPMH_ARC_MMCX_NOM_L1, true },
+        { TB376FC_DISP_CMDDB_ARC_MX_LVL,   TB376FC_DISP_RPMH_ARC_MX_TURBO,    true },
+    };
+    uint32_t chosen = 0xffffffffU, rscId = 0U;
+    CHECK(tb376fcDispRpmhSendActiveTcs(&io, cmds, 2U, 200U, &chosen, &rscId));
+    CHECK(chosen == 1U && rscId == UINT32_C(0x00030000));
+    CHECK(hw.sawPostTriggerDelayBeforeFirstStatusPoll);
+    CHECK(!hw.prematureCmdEnClear);
+    CHECK(hw.pollsAfterTrigger >= 3U);
+    // Full teardown: TRIGGER, SYNC_MODE, CMD_EN, and WAIT_FOR_CMPL all cleared cleanly!
+    CHECK((hw.ctrl[1] & (TB376FC_DISP_RPMH_TCS_CTRL_TRIGGER | TB376FC_DISP_RPMH_TCS_CTRL_SYNC_MODE)) == 0U);
+    CHECK(hw.cmdEn[1] == 0U && hw.waitCmpl[1] == 0U);
+    // RMW IRQ restore MUST preserve peer bit 2 while restoring slot 1 bit!
+    CHECK(hw.irqEn == UINT32_C(0x7));
+    CHECK(hw.irqSt == 0U && hw.irqClrWrites >= 2U);
+
+    ++gPassed;
+}
+
 } // namespace
 
 int main() {
@@ -1203,6 +1329,7 @@ int main() {
     test_dp_ext_mirror_60hz_clamp();
     test_dp_disp0_swap_transform_parity();
     test_hw_scanline_2stage_latch_timer();
-    std::printf("PASS [test_promotion]: %d/17 Adaptive ProMotion + VBlank Guard + 2-Stage Latch host tests PASSED!\n", gPassed);
+    test_display_rpmh_active_tcs_hardening();
+    std::printf("PASS [test_promotion]: %d/18 Adaptive ProMotion + VBlank Guard + 2-Stage Latch + RPMh host tests PASSED!\n", gPassed);
     return 0;
 }

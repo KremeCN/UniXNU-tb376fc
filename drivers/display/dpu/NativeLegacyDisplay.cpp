@@ -1731,7 +1731,9 @@ static IOReturn tb376fcDpuPccSetSlot(uint32_t slot, const void *inMat, const cha
         gDpuLastHw = combHw;
         gDpuHasLastHw = 1u;
         __atomic_store_n(&tb376fc_dpu_pcc_active, combHw.enable, __ATOMIC_RELEASE);
-        if (hwReady && __atomic_load_n(&tb376fc_display_dsi_ulps, __ATOMIC_ACQUIRE) == 0u) {
+        if (hwReady &&
+            __atomic_load_n(&tb376fc_display_dcs_asleep, __ATOMIC_ACQUIRE) == 0u &&
+            __atomic_load_n(&tb376fc_display_dsi_ulps, __ATOMIC_ACQUIRE) == 0u) {
             Tb376fcPccMmioOps ops = { &gDpuPccCtx, tb376fcDpuPccRd32, tb376fcDpuPccWr32, tb376fcDpuPccBarrier };
             (void)tb376fc_pcc_apply_linear_hw(&ops, &combHw, gDpuPccLinear, &gDpuGcLutLoaded, &diag);
         }
@@ -2268,6 +2270,12 @@ static void tb376fcDispDispUlpsTouchWake(void *) {
 }
 static void tb376fcDispDispUlpsSetDcsAsleep(void *, uint32_t val) {
     __atomic_store_n(&tb376fc_display_dcs_asleep, val ? 1u : 0u, __ATOMIC_RELEASE);
+    if (val != 0u && gDpuPccLock) {
+        // Drain any in-flight VIG/DSPP/CTL_0 PCC MMIO before INTF_1/2 stop or ULPS/MDP_CLK park
+        // (preserves wake lock order gDispDispUlpsLock -> gDpuPccLock).
+        IOLockLock(gDpuPccLock);
+        IOLockUnlock(gDpuPccLock);
+    }
 }
 static void tb376fcDispDispUlpsSetDsiUlps(void *, uint32_t val) {
     __atomic_store_n(&tb376fc_display_dsi_ulps, val ? 1u : 0u, __ATOMIC_RELEASE);
@@ -3333,15 +3341,23 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         fenceTimer->setTimeoutUS(fencePollUs());
         return false;
     }
+    bool isPanelHardwareAwake() const {
+        return !vsyncPausedByPower &&
+               (__atomic_load_n(&tb376fc_display_panel_powered, __ATOMIC_ACQUIRE) != 0u) &&
+               (__atomic_load_n(&tb376fc_display_dcs_asleep, __ATOMIC_ACQUIRE) == 0u) &&
+               (__atomic_load_n(&tb376fc_display_dsi_ulps, __ATOMIC_ACQUIRE) == 0u);
+    }
     static void fenceWakeFired(OSObject *owner,IOInterruptEventSource *,int) {
         static_cast<NativeLegacyDisplay *>(owner)->fenceWakeTick();
     }
     void fenceWakeTick() {
         if(fenceTimer)fenceTimer->cancelTimeout();
+        if(!isPanelHardwareAwake())return;
         if(earlyFenceActive || fenceFor!=nullptr)fenceTick();
     }
     static void fenceFired(OSObject *owner,IOTimerEventSource *) {static_cast<NativeLegacyDisplay *>(owner)->fenceTick();}
     void fenceTick() {
+        if(!isPanelHardwareAwake())return;
         if(earlyFenceActive) {
             uint32_t sub=0,ret=0,det[3]={0,0,4};
             const bool known=queryGpuFences(&sub,&ret,det);
@@ -3404,6 +3420,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     static void latchFired(OSObject *owner,IOTimerEventSource *) {static_cast<NativeLegacyDisplay *>(owner)->latchTick();}
     void latchTick() {
         if(!latchPending && !latchRequest)return;
+        if(!isPanelHardwareAwake())return;
         uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time()-latchStart,&ns);
         if(latchRequest)gpuTraceEvent(GpuTraceDisplayLatch,0,traceId(latchRequest),mdp[kCtlFlush/4],ns,shownSlot,pendingSlot);
         const bool flushBusy=((mdp[kCtlFlush/4]&0x3u)!=0u);
@@ -3487,7 +3504,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     // Tear-free transition to off-screen kBootIova AFTER bootMapping pixels have finished rendering:
     // keeps scanoutShownSurf pinned until latchTick() confirms VSYNC latch.
     void scheduleBootLatch(const OriginalLegacySwapRequest *request) {
-        if(!directOn || !latchTimer) {
+        if(!directOn || !latchTimer || !isPanelHardwareAwake()) {
             finishTransfer(request,true);
             return;
         }
@@ -3815,6 +3832,10 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             if(self->latchTimer && (self->latchPending || self->latchRequest!=nullptr)) {
                 gTb376fcLatchCoarseUsed=true;
                 self->latchTimer->setTimeoutUS(kLatchPollUs);
+            }
+            if(!self->transferred && !self->earlyFenceActive && !self->latchPending &&
+               self->pendingSwapRequest()!=nullptr) {
+                self->kickSwapQueue();
             }
             return kIOReturnSuccess;
         };
@@ -4185,6 +4206,7 @@ public:
             }
         }
 #endif
+        if(!isPanelHardwareAwake()){stat(3);return;}
         IOMemoryDescriptor *memory=native_legacy_surface_descriptor(surface);
         PE_Video video={};
         uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
@@ -4418,7 +4440,7 @@ public:
         if(fenceTimer)fenceTimer->cancelTimeout();
         if(latchTimer)latchTimer->cancelTimeout();
         if(scanoutShownSurf || scanoutPendingSurf) {
-            if(directOn && !directBoot)directToBoot();
+            if(directOn && !directBoot && isPanelHardwareAwake())directToBoot();
             releasePendingScanoutSurface();
             releaseShownScanoutSurface();
         }

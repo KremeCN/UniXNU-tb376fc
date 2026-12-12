@@ -99,6 +99,8 @@ static inline bool tb376fcDispDispIsSafeFbRange(uint64_t physAddr, uint64_t byte
 #define TB376FC_DISP_RPMH_MSGID_WRITE_FIRE    UINT32_C(0x00010008)
 #define TB376FC_DISP_RPMH_TCS_CTRL_SYNC_MODE  (UINT32_C(1) << 16)
 #define TB376FC_DISP_RPMH_TCS_CTRL_TRIGGER    (UINT32_C(1) << 24)
+#define TB376FC_DISP_RPMH_CMD_STAT_ISSUED     (UINT32_C(1) << 8)
+#define TB376FC_DISP_RPMH_CMD_STAT_COMPL      (UINT32_C(1) << 16)
 
 // Verified SM8735 cmd-db.txt ARC voltage corners:
 //   mmcx.lvl (0x30080): hlvl 6 = 0x0140 (320 = NOM_L1, required for 600 MHz MDP_CLK)
@@ -293,19 +295,24 @@ static inline bool tb376fcDispRpmhSendActiveTcs(
     struct Tb376fcDispRpmhRegs r;
     tb376fcDispRpmhSelectLayout(rscId, TB376FC_DISP_APPS_RSC_TCS_OFFSET, TB376FC_DISP_APPS_RSC_TCS_DISTANCE, &r);
 
-    // Bounded retry to find an idle active-only TCS (coexists cleanly with Wi-Fi / Audio / Touch!)
+    // Bounded retry to find an idle active-only TCS (coexists cleanly with Wi-Fi / Audio / Touch):
+    // require IDLE && TRIGGER==0 initially, then allow reclaiming an IDLE slot with stale TRIGGER=1.
     uint32_t chosen = 0xffffffffU;
     const uint32_t findLimit = (limit < 500U) ? limit : 500U;
+    const uint32_t requireClearLimit = ((findLimit / 2U) < 100U) ? (findLimit / 2U) : 100U;
     for (uint32_t attempt = 0U; attempt < findLimit && chosen == 0xffffffffU; ++attempt) {
+        const bool requireTriggerClear = (attempt < requireClearLimit);
         for (uint32_t t = 0U; t < TB376FC_DISP_APPS_RSC_ACTIVE_COUNT; ++t) {
             const uint32_t st = io->rd32(io->ctx, tb376fcDispRpmhTcsReg(&r, t, r.status));
-            if ((st & 0x1U) != 0U) {
+            const uint32_t ct = io->rd32(io->ctx, tb376fcDispRpmhTcsReg(&r, t, r.control));
+            if ((st & 0x1U) != 0U &&
+                (!requireTriggerClear || (ct & TB376FC_DISP_RPMH_TCS_CTRL_TRIGGER) == 0U)) {
                 chosen = t;
                 break;
             }
         }
         if (chosen == 0xffffffffU && io->delayUs != NULL) {
-            io->delayUs(io->ctx, 1U);
+            io->delayUs(io->ctx, 10U);
         }
     }
     if (chosen == 0xffffffffU) {
@@ -323,6 +330,20 @@ static inline bool tb376fcDispRpmhSendActiveTcs(
     const uint32_t irqStReg = r.tcsBase + r.irqStatus;
     const uint32_t irqClrReg = r.tcsBase + r.irqClear;
     const uint32_t tcsMask = UINT32_C(1) << chosen;
+    const uint32_t shortLimit = (limit < 1000U) ? limit : 1000U;
+
+    // Clear stale bootloader TRIGGER/SYNC_MODE if reclaiming an IDLE slot.
+    {
+        const uint32_t preCtrl = io->rd32(io->ctx, ctrlReg);
+        if ((preCtrl & (TB376FC_DISP_RPMH_TCS_CTRL_TRIGGER | TB376FC_DISP_RPMH_TCS_CTRL_SYNC_MODE)) != 0U) {
+            const uint32_t preClrTrig = preCtrl & ~TB376FC_DISP_RPMH_TCS_CTRL_TRIGGER;
+            const uint32_t preClrBoth = preCtrl & ~(TB376FC_DISP_RPMH_TCS_CTRL_TRIGGER | TB376FC_DISP_RPMH_TCS_CTRL_SYNC_MODE);
+            io->wr32(io->ctx, ctrlReg, preClrTrig);
+            (void)tb376fcDispWaitRegEq(io, ctrlReg, preClrTrig, shortLimit);
+            io->wr32(io->ctx, ctrlReg, preClrBoth);
+            (void)tb376fcDispWaitRegEq(io, ctrlReg, preClrBoth, shortLimit);
+        }
+    }
 
     io->wr32(io->ctx, cmdEnReg, 0U);
     if (!tb376fcDispWaitRegEq(io, cmdEnReg, 0U, limit)) {
@@ -351,48 +372,94 @@ static inline bool tb376fcDispRpmhSendActiveTcs(
     }
     io->wr32(io->ctx, waitReg, waitMask);
     io->wr32(io->ctx, cmdEnReg, enableMask);
+    tb376fcDispDsbSy();
 
     const uint32_t ctrlOrig = io->rd32(io->ctx, ctrlReg);
     const uint32_t ctrlNoTrig = ctrlOrig & ~TB376FC_DISP_RPMH_TCS_CTRL_TRIGGER;
     io->wr32(io->ctx, ctrlReg, ctrlNoTrig);
     if (!tb376fcDispWaitRegEq(io, ctrlReg, ctrlNoTrig, limit)) {
-        io->wr32(io->ctx, irqEnReg, origIrqEn);
+        const uint32_t curIrq = io->rd32(io->ctx, irqEnReg);
+        io->wr32(io->ctx, irqEnReg, (curIrq & ~tcsMask) | (origIrqEn & tcsMask));
         return false;
     }
     const uint32_t ctrlClean = ctrlOrig & ~(TB376FC_DISP_RPMH_TCS_CTRL_TRIGGER | TB376FC_DISP_RPMH_TCS_CTRL_SYNC_MODE);
     io->wr32(io->ctx, ctrlReg, ctrlClean);
     if (!tb376fcDispWaitRegEq(io, ctrlReg, ctrlClean, limit)) {
-        io->wr32(io->ctx, irqEnReg, origIrqEn);
+        const uint32_t curIrq = io->rd32(io->ctx, irqEnReg);
+        io->wr32(io->ctx, irqEnReg, (curIrq & ~tcsMask) | (origIrqEn & tcsMask));
         return false;
     }
     io->wr32(io->ctx, ctrlReg, TB376FC_DISP_RPMH_TCS_CTRL_SYNC_MODE);
     if (!tb376fcDispWaitRegEq(io, ctrlReg, TB376FC_DISP_RPMH_TCS_CTRL_SYNC_MODE, limit)) {
-        io->wr32(io->ctx, irqEnReg, origIrqEn);
+        const uint32_t curIrq = io->rd32(io->ctx, irqEnReg);
+        io->wr32(io->ctx, irqEnReg, (curIrq & ~tcsMask) | (origIrqEn & tcsMask));
         return false;
     }
+    tb376fcDispDsbSy();
     io->wr32(io->ctx, ctrlReg, TB376FC_DISP_RPMH_TCS_CTRL_SYNC_MODE | TB376FC_DISP_RPMH_TCS_CTRL_TRIGGER);
+    tb376fcDispDsbSy();
 
+    // Mandatory 20 us post-TRIGGER delay (~384 XO cycles) before first TCS_STATUS poll so fast
+    // Oryon cores never read stale TCS_STATUS[0]==1 IDLE and abort an in-flight transaction.
+    if (io->delayUs != NULL) {
+        io->delayUs(io->ctx, 20U);
+    }
+
+    const uint32_t fallbackTries = (limit > 50U) ? 50U : (limit / 2U);
     bool done = false;
-    uint32_t irqSt = 0U;
     for (uint32_t i = 0U; i < limit; ++i) {
+        const uint32_t irqSt = io->rd32(io->ctx, irqStReg);
         const uint32_t stAfter = io->rd32(io->ctx, statReg);
-        irqSt = io->rd32(io->ctx, irqStReg);
-        if (((irqSt & tcsMask) != 0U || (stAfter & 0x1U) != 0U) && (stAfter & 0x1U) != 0U) {
-            done = true;
-            break;
+        if ((stAfter & 0x1U) != 0U) {
+            bool allSettled = true;
+            size_t complCnt = 0U;
+            for (size_t c = 0U; c < cmdCount; ++c) {
+                const uint32_t cst = io->rd32(io->ctx, tb376fcDispRpmhCmdReg(&r, chosen, (uint32_t)c, r.cmdStatus));
+                if ((cst & (TB376FC_DISP_RPMH_CMD_STAT_ISSUED | TB376FC_DISP_RPMH_CMD_STAT_COMPL)) ==
+                    TB376FC_DISP_RPMH_CMD_STAT_ISSUED) {
+                    allSettled = false;
+                    break;
+                }
+                if ((cst & TB376FC_DISP_RPMH_CMD_STAT_COMPL) != 0U) {
+                    complCnt += 1U;
+                }
+            }
+            // Require positive completion evidence (DRV_IRQ_STATUS[tcs] != 0 OR all slots COMPL=1,
+            // with bounded fallback after >= 500 us / 50 polls) plus double-read IDLE confirmation.
+            const bool confirmed = ((irqSt & tcsMask) != 0U) || (complCnt == cmdCount) || (i >= fallbackTries);
+            if (allSettled && confirmed) {
+                if (io->delayUs != NULL) {
+                    io->delayUs(io->ctx, 5U);
+                }
+                if ((io->rd32(io->ctx, statReg) & 0x1U) != 0U) {
+                    done = true;
+                    break;
+                }
+            }
         }
         if (io->delayUs != NULL) {
-            io->delayUs(io->ctx, 1U);
+            io->delayUs(io->ctx, 10U);
         }
     }
-    if ((irqSt & tcsMask) != 0U) {
-        io->wr32(io->ctx, irqClrReg, tcsMask);
-    }
     if (done) {
+        const uint32_t curCtrl = io->rd32(io->ctx, ctrlReg);
+        const uint32_t tdTrig = curCtrl & ~TB376FC_DISP_RPMH_TCS_CTRL_TRIGGER;
+        const uint32_t tdBoth = curCtrl & ~(TB376FC_DISP_RPMH_TCS_CTRL_TRIGGER | TB376FC_DISP_RPMH_TCS_CTRL_SYNC_MODE);
+        io->wr32(io->ctx, ctrlReg, tdTrig);
+        (void)tb376fcDispWaitRegEq(io, ctrlReg, tdTrig, shortLimit);
+        io->wr32(io->ctx, ctrlReg, tdBoth);
+        (void)tb376fcDispWaitRegEq(io, ctrlReg, tdBoth, shortLimit);
         io->wr32(io->ctx, cmdEnReg, 0U);
-        (void)tb376fcDispWaitRegEq(io, cmdEnReg, 0U, 1000U);
+        (void)tb376fcDispWaitRegEq(io, cmdEnReg, 0U, shortLimit);
+        io->wr32(io->ctx, waitReg, 0U);
+        (void)tb376fcDispWaitRegEq(io, waitReg, 0U, shortLimit);
     }
-    io->wr32(io->ctx, irqEnReg, origIrqEn);
+    io->wr32(io->ctx, irqClrReg, tcsMask);
+    {
+        const uint32_t curIrqEn = io->rd32(io->ctx, irqEnReg);
+        io->wr32(io->ctx, irqEnReg, (curIrqEn & ~tcsMask) | (origIrqEn & tcsMask));
+    }
+    tb376fcDispDsbSy();
     return done;
 }
 

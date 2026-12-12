@@ -121,6 +121,7 @@ static uint32_t g_ptx_logs = 0;
 static int g_e2e_log_mode = 0; /* 0=sysctl, 1=IOKit SEL_E2E_LOG, 2=disabled */
 static uint32_t g_iokit_open_fails = 0;
 static char g_patched_attrs_assoc_key = 0;
+static os_unfair_lock g_patched_attrs_lock = OS_UNFAIR_LOCK_INIT;
 
 /* Runtime-loaded IOKit symbols for strict 0 mW TB376FC_CAM_SEL_E2E_LOG (selector 6)
  * fallback when cameracaptured Seatbelt blocks sysctlbyname("kern.tb376fc_e2e_log").
@@ -702,7 +703,9 @@ static id tb376fc_ext_attrs_dict_hook(id self, SEL _cmd) {
         return origDict;
     }
 
+    os_unfair_lock_lock(&g_patched_attrs_lock);
     id cached = objc_getAssociatedObject(self, &g_patched_attrs_assoc_key);
+    os_unfair_lock_unlock(&g_patched_attrs_lock);
     if (cached != nil) {
         return cached;
     }
@@ -726,7 +729,18 @@ static id tb376fc_ext_attrs_dict_hook(id self, SEL _cmd) {
     if (immCopy == nil) {
         return origDict;
     }
-    objc_setAssociatedObject(self, &g_patched_attrs_assoc_key, immCopy, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+
+    /* Atomic write-once cache install: once associated on self, never overwrite so
+     * concurrent cameracaptured XPC queries can never drop another thread's return value. */
+    os_unfair_lock_lock(&g_patched_attrs_lock);
+    id existing = objc_getAssociatedObject(self, &g_patched_attrs_assoc_key);
+    if (existing != nil) {
+        os_unfair_lock_unlock(&g_patched_attrs_lock);
+        tb376fc_objc_release(immCopy);
+        return existing;
+    }
+    objc_setAssociatedObject(self, &g_patched_attrs_assoc_key, immCopy, OBJC_ASSOCIATION_RETAIN);
+    os_unfair_lock_unlock(&g_patched_attrs_lock);
     tb376fc_objc_release(immCopy);
 
     const uint32_t logIdx = __atomic_fetch_add(&g_devtype_logs, 1U, __ATOMIC_RELAXED);
