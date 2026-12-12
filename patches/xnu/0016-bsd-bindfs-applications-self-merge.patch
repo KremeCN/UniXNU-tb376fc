@@ -1,7 +1,7 @@
 diff --git a/bsd/miscfs/bindfs/bind_vnops.c b/bsd/miscfs/bindfs/bind_vnops.c
 --- a/bsd/miscfs/bindfs/bind_vnops.c
 +++ b/bsd/miscfs/bindfs/bind_vnops.c
-@@ -83,6 +83,161 @@
+@@ -83,6 +83,188 @@
  
  #define BIND_ROOT_INO 2
  
@@ -19,10 +19,11 @@ diff --git a/bsd/miscfs/bindfs/bind_vnops.c b/bsd/miscfs/bindfs/bind_vnops.c
 + *       apps + 213 built-in apps visible across EVERY syscall (`getattrlistbulk`,
 + *       `getdirentries64`, `stat`/`open`/`execve`), with a unique `f_fsid`
 + *       (0 `coreservicesd` `FileIDTree` duplicate-device aborts!) AND cleanly
-+ *       hides the 8 Poster apps + 7 HW-absent apps + `DockFolderViewService.app`
-+ *       with ZERO nested bindfs mounts!
++ *       hides the 8 Poster apps + 4 HW-absent apps (+ 3 camera apps when
++ *       `tb376fc-cam=0`) + `DockFolderViewService.app` with ZERO nested bindfs mounts!
 + *   Boot-args:
-+ *     - `tb376fc-sysapps-filter=<0|1>` (default 1: hides 8 Poster + 7 HW-absent)
++ *     - `tb376fc-sysapps-filter=<0|1>` (default 1: hides 8 Poster + 4 HW-absent;
++ *       camera apps are exposed whenever `tb376fc-cam != 0`)
 + *     - `tb376fc-hide-dockfolder=<0|1>` (default 1: hides `DockFolderViewService.app`)
 + * ========================================================================= */
 +extern boolean_t PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_len);
@@ -30,6 +31,7 @@ diff --git a/bsd/miscfs/bindfs/bind_vnops.c b/bsd/miscfs/bindfs/bind_vnops.c
 +static int tb376fc_bindfs_filter_cached = -1;
 +static int tb376fc_bindfs_hide_dfvs_cached = -1;
 +static int tb376fc_bindfs_wp_unhide_cached = -1;
++static int tb376fc_bindfs_camera_cached = -1;
 +static uint32_t tb376fc_apps_dir_count = 0;
 +
 +static inline int
@@ -74,6 +76,21 @@ diff --git a/bsd/miscfs/bindfs/bind_vnops.c b/bsd/miscfs/bindfs/bind_vnops.c
 +		if (m != 0) {
 +			printf("[tb376fc-wp-unhide] bindfs: exposing 8 /Applications Poster bundles (unhide=%u diag=%u)\n", v, d);
 +		}
++	}
++	return m;
++}
++
++/* Camera hardware gate: expose Camera.app, Photo Booth.app, and Magnifier.app
++ * whenever camera hardware is enabled via `tb376fc-cam` (e.g. `tb376fc-cam=7`). */
++static inline int
++tb376fc_bindfs_camera_enabled(void)
++{
++	int m = tb376fc_bindfs_camera_cached;
++	if (__improbable(m < 0)) {
++		uint32_t v = 0U;
++		(void)PE_parse_boot_argn("tb376fc-cam", &v, sizeof(v));
++		m = (v != 0U) ? 1 : 0;
++		tb376fc_bindfs_camera_cached = m;
 +	}
 +	return m;
 +}
@@ -125,11 +142,14 @@ diff --git a/bsd/miscfs/bindfs/bind_vnops.c b/bsd/miscfs/bindfs/bind_vnops.c
 +		"HelloPoster.app",
 +		"WeatherPosterApp.app",
 +	};
-+	static const char * const excluded_hw[] = {
-+		/* 7 hardware-absent / incompatible apps (no ISP/ARKit/ANE/VisionPro) */
++	static const char * const excluded_camera[] = {
++		/* 3 camera apps (exposed whenever tb376fc-cam != 0) */
 +		"Camera.app",
 +		"Photo Booth.app",
 +		"Magnifier.app",
++	};
++	static const char * const excluded_hw[] = {
++		/* 4 hardware-absent / incompatible apps (no ARKit/ANE/VisionPro) */
 +		"Measure.app",
 +		"Image Playground.app",
 +		"SiriApp.app",
@@ -150,6 +170,13 @@ diff --git a/bsd/miscfs/bindfs/bind_vnops.c b/bsd/miscfs/bindfs/bind_vnops.c
 +			return 1;
 +		}
 +	}
++	if (!tb376fc_bindfs_camera_enabled()) {
++		for (size_t i = 0; i < sizeof(excluded_camera) / sizeof(excluded_camera[0]); i++) {
++			if (tb376fc_bindfs_streq_ci_n(name, namelen, excluded_camera[i])) {
++				return 1;
++			}
++		}
++	}
 +	if (!tb376fc_bindfs_wp_unhide_enabled()) {
 +		for (size_t i = 0; i < sizeof(excluded_posters) / sizeof(excluded_posters[0]); i++) {
 +			if (tb376fc_bindfs_streq_ci_n(name, namelen, excluded_posters[i])) {
@@ -163,7 +190,7 @@ diff --git a/bsd/miscfs/bindfs/bind_vnops.c b/bsd/miscfs/bindfs/bind_vnops.c
  vop_t * bindfs_vnodeop_p = NULL;
  
  static int
-@@ -134,6 +289,17 @@
+@@ -134,6 +316,17 @@
  					// The parent of the root is itself
  					VATTR_RETURN(args->a_vap, va_parentid, BIND_ROOT_INO);
  				}
@@ -181,7 +208,7 @@ diff --git a/bsd/miscfs/bindfs/bind_vnops.c b/bsd/miscfs/bindfs/bind_vnops.c
  			} else if (parent != NULL && vnode_isvroot(parent)) {
  				if (VATTR_IS_ACTIVE(args->a_vap, va_parentid)) {
  					// This vnode's parent is the root.
-@@ -228,6 +394,12 @@
+@@ -228,6 +421,12 @@
  	}
  
  notdot:
@@ -194,7 +221,7 @@ diff --git a/bsd/miscfs/bindfs/bind_vnops.c b/bsd/miscfs/bindfs/bind_vnops.c
  	ldvp = BINDVPTOLOWERVP(dvp);
  	vp = lvp = NULL;
  
-@@ -240,10 +412,24 @@
+@@ -240,10 +439,24 @@
  		return error;
  	}
  
@@ -219,7 +246,7 @@ diff --git a/bsd/miscfs/bindfs/bind_vnops.c b/bsd/miscfs/bindfs/bind_vnops.c
  	if ((error == 0 || error == EJUSTRETURN) && lvp != NULL) {
  		if (ldvp == lvp) {
  			vp    = dvp;
-@@ -309,6 +495,153 @@
+@@ -309,6 +522,153 @@
  #define DIRENT_END(dep) \
  	(((char *)(dep)) + (dep)->d_reclen - 1)
  
@@ -373,7 +400,7 @@ diff --git a/bsd/miscfs/bindfs/bind_vnops.c b/bsd/miscfs/bindfs/bind_vnops.c
  static int
  bindfs_readdir(struct vnop_readdir_args * ap)
  {
-@@ -332,31 +665,108 @@
+@@ -332,31 +692,108 @@
  		goto lb_end;
  	}
  
@@ -488,7 +515,7 @@ diff --git a/bsd/miscfs/bindfs/bind_vnops.c b/bsd/miscfs/bindfs/bind_vnops.c
  			    DIRENT_LEN(dep->d_namlen) > dep->d_reclen) {
  				printf("%s: %s: Bad dirent received from directory %s\n", __func__,
  				    vfs_statfs(vnode_mount(vp))->f_mntonname,
-@@ -373,7 +783,7 @@
+@@ -373,7 +810,7 @@
  					dep->d_ino = BIND_ROOT_INO;
  				}
  			}
