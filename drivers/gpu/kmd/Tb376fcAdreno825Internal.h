@@ -198,6 +198,64 @@ size_t tb376fcA825EncodeSubmitIb1V2(
     uint64_t stampIova);
 
 int tb376fcA825ValidateScanoutWindow(uint64_t physAddr, uint64_t mapBytes, uint32_t width, uint32_t height, uint32_t stride);
+
+// Comma-separated AGXAccelerator NativeSandboxGrantProcess allowlist read by XNU
+// IOUserClient.cpp::native_sandbox_grant() (matched against 16-char proc_selfname).
+static constexpr const char kTb376fcA825NativeSandboxGrantProcesses[] =
+    "backboardd,SpringBoard,Spotlight,iconservicesagent,iconservicesd,Preferences,Settings,SettingsServices,"
+    "WidgetRenderer_D,PosterBoard,AegirPoster,KaleidoscopePost,ChronoCore,mediaanalysisd,MTLCompilerService,"
+    "adrenoprobed,CoreServicesUIAg,QuickLookSatelli,MobileSafari,Photos,MobileSlideShow,MobileNotes,Files,"
+    "DocumentsApp,AppStore,Preview,Calculator,MobileCal,MobileTimer,Weather,Maps,Tips,Freeform,Contacts,"
+    "MobileAddressBoo,Reminders,Music,TV,Books,iBooks,Shortcuts,Camera,VoiceMemos,FindMy,Passwords,Journal,"
+    "searchd,duetexpertd,com.apple.WebKit,RenderBox,com.apple.IconSe,AppleTV,Podcasts,Stocks,News,Health,"
+    "Fitness,Home,Games,MobileMail,MobileSMS,MobileStore,FaceTime,Translate,SequoiaTranslato,TVRemote,"
+    "TVRemoteApp,MobilePhone,DockFolderViewSe,SafariViewServic,PhotosUIService,PhotosViewServic,"
+    "BrowserKitViewSe,PreviewShell,com.apple.Safari,com.apple.mobile,CalendarWidgetEx,WorldClockWidget,"
+    "CalculatorWidget,RemindersWidgetE,WeatherWidget,SharingUIService,LocalAuthenticat,MediaRemoteUI,"
+    "com.apple.MapKit,FitnessWidget,mediaplaybackd,MercuryPosterExt,CollectionsPoste,PhotosPosterProv,"
+    "ImagePlaygroundP,LegacyPoster,LoadingPoster,NullPoster,AmbientPhotoFram,AvatarPosterExte,"
+    "ClockPosterExten,DynamicBackgroun,GradientBackgrou,EmojiPoster,EmojiPosterExten,GradientPoster,"
+    "GradientPosterEx,HelloPoster,HelloPosterExten,PridePosterApp,PridePosterExten,ExtragalacticPos,"
+    "RhizomePoster,Unity2025Poster,UnityPoster,UnityPosterApp,WeatherPoster,WeatherPosterApp,"
+    "InfographPoster,MonogramPosterEx,WallpaperDiagnos,WallpaperSetting,TVWidgetExtensio,BatteriesWidgetE,"
+    "BatteriesAvocado,ScreenTimeWidget,SleepWidgetExten,PeopleWidget_iOS,GCWidgets,BarcodeScanner,"
+    "avconferenced,VTDecoderXPCServ,VTEncoderXPCServ,cameracaptured,UVCAssistant,mediaserverd,Magnifier,"
+    "Measure,PhotoBooth,Photo Booth";
+
+// Exact model of XNU IOUserClient.cpp::native_sandbox_grant() 16-char proc_selfname matching.
+static inline bool tb376fcA825SandboxGrantAllowsProc(const char *grantList, const char *procName) {
+    if (!grantList || !procName || procName[0] == '\0') {
+        return false;
+    }
+    char name16[17];
+    size_t nlen = 0u;
+    while (nlen < 16u && procName[nlen] != '\0') {
+        name16[nlen] = procName[nlen];
+        ++nlen;
+    }
+    name16[nlen] = '\0';
+    for (const char *at = grantList; *at != '\0';) {
+        size_t len = 0u;
+        while (at[len] != '\0' && at[len] != ',') {
+            ++len;
+        }
+        const size_t cmpLen = (len < 16u) ? len : 16u;
+        if (cmpLen > 0u) {
+            bool eq = true;
+            for (size_t i = 0u; i < cmpLen; ++i) {
+                if (name16[i] != at[i]) {
+                    eq = false;
+                    break;
+                }
+            }
+            if (eq && (len >= 16u || name16[len] == '\0')) {
+                return true;
+            }
+        }
+        at += len + (at[len] == ',' ? 1u : 0u);
+    }
+    return false;
+}
 int tb376fcA825BlitScanoutRect(
     uint8_t *dstScanout, size_t dstBytes, uint32_t dstWidth, uint32_t dstHeight, uint32_t dstStride,
     const uint8_t *srcPixels, size_t srcBytes, uint32_t srcStride,

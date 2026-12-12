@@ -133,6 +133,28 @@ int main() {
                0ull, 64u, 64u, 256u, 0ull,
                3504u, 2190u, TB376FC_A825_MAX_BO_BYTES, &srcBytes) == TB376FC_A825_ERR_ARG);
 
-    std::printf("PASS: KMD Guard (64 disjoint VA windows, UCHE_TRAP skip, cross-slot/iova0 reject, fault-recovery gate, timeout clamp, busyClean/fence/present guards) ASan+UBSan\n");
+    // 8. AGXAccelerator NativeSandboxGrantProcess allowlist (16-char proc_selfname parity)
+    assert(tb376fcA825SandboxGrantAllowsProc(kTb376fcA825NativeSandboxGrantProcesses, "UVCAssistant"));
+    assert(tb376fcA825SandboxGrantAllowsProc(kTb376fcA825NativeSandboxGrantProcesses, "cameracaptured"));
+    assert(tb376fcA825SandboxGrantAllowsProc(kTb376fcA825NativeSandboxGrantProcesses, "Camera"));
+    assert(tb376fcA825SandboxGrantAllowsProc(kTb376fcA825NativeSandboxGrantProcesses, "Photo Booth"));
+    assert(tb376fcA825SandboxGrantAllowsProc(kTb376fcA825NativeSandboxGrantProcesses, "PhotoBooth"));
+    assert(tb376fcA825SandboxGrantAllowsProc(kTb376fcA825NativeSandboxGrantProcesses, "Magnifier"));
+    assert(tb376fcA825SandboxGrantAllowsProc(kTb376fcA825NativeSandboxGrantProcesses, "BarcodeScanner"));
+    assert(tb376fcA825SandboxGrantAllowsProc(kTb376fcA825NativeSandboxGrantProcesses, "VTEncoderXPCService"));
+    assert(tb376fcA825SandboxGrantAllowsProc(kTb376fcA825NativeSandboxGrantProcesses, "VTDecoderXPCService"));
+    assert(tb376fcA825SandboxGrantAllowsProc(kTb376fcA825NativeSandboxGrantProcesses, "mediaserverd"));
+    assert(tb376fcA825SandboxGrantAllowsProc(kTb376fcA825NativeSandboxGrantProcesses, "avconferenced"));
+    assert(tb376fcA825SandboxGrantAllowsProc(kTb376fcA825NativeSandboxGrantProcesses, "backboardd"));
+    assert(tb376fcA825SandboxGrantAllowsProc(kTb376fcA825NativeSandboxGrantProcesses, "SpringBoard"));
+    assert(!tb376fcA825SandboxGrantAllowsProc(kTb376fcA825NativeSandboxGrantProcesses, "UVC"));
+    assert(!tb376fcA825SandboxGrantAllowsProc(kTb376fcA825NativeSandboxGrantProcesses, "UVCAssistant2"));
+    assert(!tb376fcA825SandboxGrantAllowsProc(kTb376fcA825NativeSandboxGrantProcesses, "Camera2"));
+    assert(!tb376fcA825SandboxGrantAllowsProc(kTb376fcA825NativeSandboxGrantProcesses, "UnknownDaemon"));
+    assert(!tb376fcA825SandboxGrantAllowsProc(kTb376fcA825NativeSandboxGrantProcesses, ""));
+    assert(!tb376fcA825SandboxGrantAllowsProc(kTb376fcA825NativeSandboxGrantProcesses, nullptr));
+    assert(!tb376fcA825SandboxGrantAllowsProc(nullptr, "UVCAssistant"));
+
+    std::printf("PASS: KMD Guard (64 disjoint VA windows, UCHE_TRAP skip, cross-slot/iova0 reject, fault-recovery gate, timeout clamp, busyClean/fence/present/sandbox-grant guards) ASan+UBSan\n");
     return 0;
 }
