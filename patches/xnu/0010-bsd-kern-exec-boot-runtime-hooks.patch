@@ -1144,13 +1144,13 @@ new file mode 100644
 +}
 +
 +/*
-+ * TB376FC: Restore `icon_env_mode = 2` (`CI_ENABLE_METAL_GPU=0 FORCE_SOFTWARE_RENDERER=0`)
-+ * as the default when neither `tb376fc-icon-mode` nor `tb376fc-icon-env` is specified
-+ * in boot-args, eliminating 151 MiB GPU bloat & ExcUserFault crashes in `iconservicesagent`
-+ * while preserving explicit `tb376fc-icon-mode=0|1|2|3|4|5` (and legacy `tb376fc-icon-env`)
-+ * boot-arg overrides. Injection applies strictly to `/iconservicesagent` (never SpringBoard).
++ * TB376FC: Default `icon_env_mode = 0` (unmodified environment, keeping CoreImage Metal GPU
++ * active in `iconservicesagent`) when neither `tb376fc-icon-mode` nor `tb376fc-icon-env` is
++ * specified in boot-args. Injecting `CI_ENABLE_METAL_GPU=0` (`mode=1|2`) renders ~half of
++ * Settings 28pt icons as all-zero transparent `.isdata` (`7A8FDA33-...`), while preserving
++ * explicit `tb376fc-icon-mode=0|1|2|3|4|5` (and legacy `tb376fc-icon-env`) overrides.
 + */
-+#define TB376FC_ICON_ENV_MODE_DEFAULT        2U
++#define TB376FC_ICON_ENV_MODE_DEFAULT        0U
 +
 +static inline int
 +tb376fc_select_icon_env_mode(
@@ -1464,14 +1464,14 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	}
  
 +#if defined(XNU_OWNER_DATA_MOUNT) && XNU_OWNER_DATA_MOUNT
-+	/* TB376FC (restoring P9 stage): Default `icon_env_mode = 2`
-+	 * (`CI_ENABLE_METAL_GPU=0 FORCE_SOFTWARE_RENDERER=0`) for `/iconservicesagent` only
-+	 * (0 B boot-arg delta, 0 B __DATA delta) while preserving explicit
-+	 * `tb376fc-icon-mode=0|1|2|3|4|5` (and legacy `tb376fc-icon-env`) overrides.
-+	 * TB376FC omitted `tb376fc-icon-mode=2` from boot-args, silently falling back to mode=0
-+	 * (151 MiB GPU bloat + 6x ExcUserFault crashes in iconservicesagent). Mode=2 disables
-+	 * CoreImage Metal GPU in iconservicesagent while keeping FORCE_SOFTWARE_RENDERER=0 for
-+	 * 100% crisp colored icons immediately across Home, Dock, and Preferences! */
++	/* TB376FC: Default `icon_env_mode = 0` (unmodified environment, keeping CoreImage Metal
++	 * GPU active in `/iconservicesagent`, 0 B boot-arg delta, 0 B __DATA delta) while
++	 * preserving explicit `tb376fc-icon-mode=0|1|2|3|4|5` (and legacy `tb376fc-icon-env`)
++	 * overrides. Injecting `CI_ENABLE_METAL_GPU=0` (`mode=1` or `mode=2`) caused CoreImage /
++	 * IconRendering to emit all-zero transparent `28pt` Settings `.isdata` units
++	 * (`7A8FDA33-98CB-37D0-AC1B-C98CAECCF08E.isdata`, ~half of Settings icons blank), whereas
++	 * stock `mode=0` (`env=unmodified`) renders crisp Settings, Home, and Dock icons with
++	 * zero blank `28pt` units. */
 +	{
 +		static int icon_env_mode = -1;
 +		static int icon_bootarg_mode = -1;
@@ -3815,15 +3815,15 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +}
 +
 +/* =========================================================================
-+ * icon-store stage (`iconcache-v3`): Surgical Zero-Pixel `.isdata` Scrubber
-+ *   Unlinks ONLY the all-zero transparent `28pt` Settings `.isdata` unit(s)
-+ *   (notably `7A8FDA33-98CB-37D0-AC1B-C98CAECCF08E.isdata` produced by Metal
-+ *   `IR_TransparentRender` under `FORCE_SOFTWARE_RENDERER=0`) while keeping
-+ *   `store.index` and ALL 140+ warm Home/Dock `.isdata` units 100% intact!
-+ *   Paired with `tb376fc-icon-mode=1` (`CI_GPU=0, FORCE_SOFTWARE_RENDERER=1`):
-+ *   - Home & Dock (20/20 + 7/7) stay instant 0 ms warm cache hits,
-+ *   - The 8+ blank Settings icons miss & regenerate on Apple's CPU renderer,
-+ *   - `iconservicesagent` drops GPU pool usage from ~150 MiB -> 0 MiB!
++ * Surgical Zero-Pixel `.isdata` Scrubber (`iconcache-v5`)
++ *   Unlinks poisoned all-zero transparent `.isdata` units up to 128 KiB
++ *   (notably `7A8FDA33-98CB-37D0-AC1B-C98CAECCF08E.isdata` produced when
++ *   `CI_ENABLE_METAL_GPU=0` was injected) plus stale `Preferences` SplashBoard
++ *   snapshots ONCE while keeping `store.index` and healthy Home/Dock units intact.
++ *   Paired with default `icon_env_mode = 0` (unmodified Metal `iconservicesagent`):
++ *   - Healthy Home & Dock icons remain instant warm cache hits,
++ *   - Poisoned blank Settings icons miss & regenerate cleanly via Metal,
++ *   - Boot #2+ hits `v5 status=already-done` with zero scan overhead.
 + * ========================================================================= */
 +static int __attribute__((noinline, cold))
 +tb376fc_isdata_is_all_zero(const char *fpath, vfs_context_t ctx)
@@ -3835,7 +3835,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +	int is_zero = 0;
 +	if (vnode_isreg(vp)) {
 +		off_t fsz = 0;
-+		if (vnode_size(vp, &fsz, ctx) == 0 && fsz >= 64 && fsz <= 24000) {
++		if (vnode_size(vp, &fsz, ctx) == 0 && fsz >= 64 && fsz <= 131072) {
 +			uint8_t mid[256];
 +			off_t moff = (fsz > 512) ? ((fsz / 2) & ~3LL) : 16;
 +			int mreq = ((fsz - moff) > (off_t)sizeof(mid)) ? (int)sizeof(mid) : (int)(fsz - moff);
@@ -3865,13 +3865,13 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +static void __attribute__((noinline, cold))
 +tb376fc_cache_iconcache_scrub_zeros(proc_t p, user_addr_t scratch)
 +{
-+	static const char marker[] = "/private/var/ngpu/iconcache-v4";
++	static const char marker[] = "/private/var/ngpu/iconcache-v5";
 +	static const char sg_root[] = "/private/var/containers/Shared/SystemGroup";
 +	vfs_context_t ctx = vfs_context_current();
 +	uint32_t force_reset = 0U;
 +	(void)PE_parse_boot_argn("tb376fc-iconcache-reset", &force_reset, sizeof(force_reset));
 +	if (force_reset == 0U && tb376fc_sysapps_probe(marker, ctx) == 0) {
-+		printf("[tb376fc-cache-iconcache] v4 status=already-done\n");
++		printf("[tb376fc-cache-iconcache] v5 status=already-done\n");
 +		return;
 +	}
 +	int cont_hits = 0;
@@ -3937,8 +3937,8 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +	    "/private/var/mobile/Library/SplashBoard/Snapshots/com.apple.Preferences", 0, 4, ctx);
 +
 +	(void)native_gpu_addon_parents(p, scratch, marker);
-+	int werr = native_gpu_addon_write(marker, (const uint8_t *)"4\n", 2, 0644, ctx);
-+	printf("[tb376fc-cache-iconcache] v4 status=%d cont=%d scanned=%d zero_rm=%d splash_rm=%d\n",
++	int werr = native_gpu_addon_write(marker, (const uint8_t *)"5\n", 2, 0644, ctx);
++	printf("[tb376fc-cache-iconcache] v5 status=%d cont=%d scanned=%d zero_rm=%d splash_rm=%d\n",
 +	    werr, cont_hits, scanned, zero_rm, splash_rm);
 +}
 +
