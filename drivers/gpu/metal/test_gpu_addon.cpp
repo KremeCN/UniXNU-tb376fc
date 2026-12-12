@@ -19,6 +19,8 @@
 //  15. Bridge rotated IOSurface coordinate maps, words/bytes copy-and-turn kernels,
 //      deferred StoreAction::Unknown / empty-Load Keep rules, rows reach guard, & twin seed sync
 //  16. Deferred commit-time YCbCr conversion, caller-queue FIFO ordering, & QueueSlotTracker invariants
+//  17. PosterBoard Collections adaptive clock height resolution, salient normalization, & TLS hygiene
+//  18. LockScreenClockFix CGRectInfinite, RAII TLS, PosterBoard scoping & off-main-thread UIKit caches
 
 #include <algorithm>
 #include <atomic>
@@ -37,6 +39,8 @@
 #include <functional>
 #include <limits>
 #include <vector>
+
+#include "Tb376fcLockScreenClockFix.h"
 
 namespace {
 
@@ -1855,6 +1859,411 @@ static void test_ycbcr_deferred_commit_and_cache_sync() {
     assert(!forceEnqueuedFallback(true, 2ull, 1ull, true));
 }
 
+// -----------------------------------------------------------------------------
+// 17. PosterBoard Collections adaptive clock height resolution, salient rect
+//     normalization, portrait symmetry, & leak-proof TLS bridge
+//     (directly exercises Tb376fcLockScreenClockFix.h production C++ helpers)
+// -----------------------------------------------------------------------------
+static void test_posterboard_collections_adaptive_clock() {
+    const TbLockSize landScreen{1752.0, 1095.0};
+    const TbLockSize portScreen{1095.0, 1752.0};
+    const TbLockSize landAsset{1752.0, 1095.0};
+    const TbLockSize portAsset{1095.0, 1752.0};
+    const TbLockSize noAsset{0.0, 0.0};
+
+    // 1. Live landscape wallpaper scenario: pr=452 (0.4128*1095), timeMinY=73, minH=171, maxH=481,
+    //    salient y=657 -> buggy _PBFCalculateAdaptiveTimeHeight produces rawH=584 (clamped to 481).
+    //    Both userConfigured=true and stock persisted prefMaxY (userConfigured=false) MUST resolve
+    //    to 379pt so Collections matches Lock Screen & Customize 1:1.
+    const double pref452 = 452.0 / 1095.0;
+    {
+        const TbLockPbfHeightResult rUser = tbLockResolvePosterBoardAdaptiveHeight(
+            584.0, 1095.0, 73.0, 171.0, 481.0, pref452, true);
+        assert(rUser.overridden && !rUser.clamped);
+        assert(std::fabs(rUser.height - 379.0) < 0.01);
+
+        const TbLockPbfHeightResult rStock = tbLockResolvePosterBoardAdaptiveHeight(
+            584.0, 1095.0, 73.0, 171.0, 481.0, pref452, false);
+        assert(rStock.overridden && !rStock.clamped);
+        assert(std::fabs(rStock.height - 379.0) < 0.01);
+    }
+
+    // 2. User dragged clock TALLER than salient (userConfigured=true): persisted height wins!
+    {
+        const TbLockPbfHeightResult rTall = tbLockResolvePosterBoardAdaptiveHeight(
+            327.0, 1095.0, 73.0, 171.0, 481.0, 0.48, true);
+        assert(rTall.overridden && !rTall.clamped);
+        assert(std::fabs(rTall.height - (1095.0 * 0.48 - 73.0)) < 0.01);
+    }
+
+    // 3. Auto-salient wallpaper (hs=1, userConfigured=false):
+    //    - prefMaxY=0 honors salient (327pt untouched; 584pt clamped to landscape 481pt).
+    //    - Higher salient subject (rawH=327 < persistedH=584) still shrinks clock so subject isn't covered.
+    {
+        const TbLockPbfHeightResult rLowSal = tbLockResolvePosterBoardAdaptiveHeight(
+            327.0, 1095.0, 73.0, 171.0, 481.0, 0.0, false);
+        assert(!rLowSal.overridden && !rLowSal.clamped);
+        assert(std::fabs(rLowSal.height - 327.0) < 0.01);
+
+        const TbLockPbfHeightResult rDeepSal = tbLockResolvePosterBoardAdaptiveHeight(
+            584.0, 1095.0, 73.0, 171.0, 481.0, 0.0, false);
+        assert(!rDeepSal.overridden && rDeepSal.clamped);
+        assert(std::fabs(rDeepSal.height - 481.0) < 0.01);
+
+        const TbLockPbfHeightResult rHigherSubject = tbLockResolvePosterBoardAdaptiveHeight(
+            327.0, 1095.0, 73.0, 171.0, 481.0, 0.60, false);
+        assert(!rHigherSubject.overridden && !rHigherSubject.clamped);
+        assert(std::fabs(rHigherSubject.height - 327.0) < 0.01);
+    }
+
+    // 4. Salient rect normalization (portrait-captured 1051 -> landscape 656.875) + idempotency
+    //    + portrait cache & portrait orientation protection.
+    {
+        const TbLockRect portraitLeak{0.0, 1051.0, 1095.0, 701.0};
+        // Portrait-scene on landscape device (snapOri=1, devOri=4, targetOri=4) -> normalized.
+        const TbLockRect n1 = tbLockNormalizePosterBoardSalient(
+            portraitLeak, landScreen, noAsset, 1, 4, 4);
+        assert(std::fabs(n1.y - (1051.0 * 1095.0 / 1752.0)) < 0.01);
+        assert(std::fabs(n1.h - (701.0 * 1095.0 / 1752.0)) < 0.01);
+        assert(std::fabs(n1.w - 1752.0) < 0.01);
+
+        // Landscape snapshot with leaked portrait rect -> normalized, and 2nd call is idempotent!
+        const TbLockRect n2 = tbLockNormalizePosterBoardSalient(
+            portraitLeak, landScreen, landAsset, 4, 4, 4);
+        assert(std::fabs(n2.y - n1.y) < 0.01 && std::fabs(n2.h - n1.h) < 0.01);
+        const TbLockRect n2Again = tbLockNormalizePosterBoardSalient(
+            n2, landScreen, landAsset, 4, 4, 4);
+        assert(std::fabs(n2Again.y - n2.y) < 1e-9 && std::fabs(n2Again.h - n2.h) < 1e-9);
+
+        // Landscape asset even if extension misreported snapOri=1, devOri=1 -> normalized.
+        const TbLockRect n3 = tbLockNormalizePosterBoardSalient(
+            portraitLeak, landScreen, landAsset, 1, 1, 4);
+        assert(std::fabs(n3.y - n1.y) < 0.01);
+
+        // Genuine portrait snapshot read while tablet is landscape -> MUST stay untouched!
+        const TbLockRect keepPortSnap = tbLockNormalizePosterBoardSalient(
+            portraitLeak, landScreen, portAsset, 1, 1, 4);
+        assert(std::fabs(keepPortSnap.y - 1051.0) < 1e-9 &&
+               std::fabs(keepPortSnap.h - 701.0) < 1e-9);
+
+        // Portrait target display -> MUST stay untouched (full portrait symmetry)!
+        const TbLockRect keepPortDisp = tbLockNormalizePosterBoardSalient(
+            portraitLeak, portScreen, noAsset, 1, 1, 1);
+        assert(std::fabs(keepPortDisp.y - 1051.0) < 1e-9 &&
+               std::fabs(keepPortDisp.h - 701.0) < 1e-9);
+
+        // Null / empty rects stay untouched.
+        const TbLockRect nullR{INFINITY, INFINITY, 0.0, 0.0};
+        assert(tbLockRectIsNull(tbLockNormalizePosterBoardSalient(nullR, landScreen, landAsset, 4, 4, 4)));
+    }
+
+    // 5. Portrait height resolution symmetry (never clamped to landscape 481pt!).
+    {
+        const TbLockPbfHeightResult rPortAuto = tbLockResolvePosterBoardAdaptiveHeight(
+            600.0, 1752.0, 100.0, 200.0, 660.0, 0.0, false);
+        assert(!rPortAuto.overridden && !rPortAuto.clamped);
+        assert(std::fabs(rPortAuto.height - 600.0) < 0.01);
+
+        const TbLockPbfHeightResult rPortUser = tbLockResolvePosterBoardAdaptiveHeight(
+            700.0, 1752.0, 100.0, 200.0, 660.0, 0.35, true);
+        assert(rPortUser.overridden && !rPortUser.clamped);
+        assert(std::fabs(rPortUser.height - (1752.0 * 0.35 - 100.0)) < 0.01);
+    }
+
+    // 6. Leak-proof TbLockPbfCalcTls state machine (target binding, generation check,
+    //    immediate consume/clear, h<=0 disarm, re-entrancy guard, & partial-sequence rejection).
+    {
+        TbLockPbfCalcTls tls{};
+        const uintptr_t lc1 = 0x10001ull;
+        const uintptr_t lc2 = 0x10002ull;
+        const uintptr_t vcA = 0x20001ull;
+        const uintptr_t vcB = 0x20002ull;
+        const TbLockRect landBounds{0.0, 0.0, 1752.0, 1095.0};
+        const TbLockRect var0Rect{0.0, 73.0, 1752.0, 300.0};
+        const TbLockRect var1Rect{0.0, 73.0, 1752.0, 171.0}; // maxY = 244 -> minH = 171
+
+        // (a) Happy path for vcA -> matches and consumes immediately; 2nd consume fails!
+        tls.onLayoutFrame(lc1, 1, 0, landBounds, var0Rect);
+        tls.onLayoutFrame(lc1, 1, 1, landBounds, var1Rect);
+        tls.onPreferredTimeMaxY(4, pref452, true);
+        tls.onSetAdaptsTimeTextHeight(vcA, true);
+        double fH = 0, tMinY = 0, mH = 0, pY = 0;
+        int64_t o = 0;
+        bool u = false;
+        assert(tls.consumeForSetHeight(vcA, &fH, &tMinY, &mH, &o, &pY, &u));
+        assert(std::fabs(fH - 1095.0) < 0.01 && std::fabs(tMinY - 73.0) < 0.01 &&
+               std::fabs(mH - 171.0) < 0.01 && o == 4 && std::fabs(pY - pref452) < 1e-6 && u);
+        assert(!tls.consumeForSetHeight(vcA, &fH, &tMinY, &mH, &o, &pY, &u));
+
+        // (b) Stale TLS from post-editor calc (no setAdaptsTimeTextHeight:YES) cannot leak into vcB!
+        tls.onLayoutFrame(lc1, 1, 0, landBounds, var0Rect);
+        tls.onLayoutFrame(lc1, 1, 1, landBounds, var1Rect);
+        tls.onPreferredTimeMaxY(4, pref452, true);
+        assert(!tls.consumeForSetHeight(vcB, &fH, &tMinY, &mH, &o, &pY, &u));
+        assert(tls.stage == 0);
+
+        // (c) Wrong-target guard: armed for vcA, called on vcB -> rejected & cleared!
+        tls.onLayoutFrame(lc1, 1, 0, landBounds, var0Rect);
+        tls.onLayoutFrame(lc1, 1, 1, landBounds, var1Rect);
+        tls.onPreferredTimeMaxY(4, pref452, true);
+        tls.onSetAdaptsTimeTextHeight(vcA, true);
+        assert(!tls.consumeForSetHeight(vcB, &fH, &tMinY, &mH, &o, &pY, &u));
+        assert(!tls.consumeForSetHeight(vcA, &fH, &tMinY, &mH, &o, &pY, &u));
+
+        // (d) h <= 0 path: setAdaptsTimeTextHeight(NO) disarms TLS immediately!
+        tls.onLayoutFrame(lc1, 1, 0, landBounds, var0Rect);
+        tls.onLayoutFrame(lc1, 1, 1, landBounds, var1Rect);
+        tls.onPreferredTimeMaxY(4, pref452, true);
+        tls.onSetAdaptsTimeTextHeight(vcA, false);
+        assert(tls.stage == 0);
+        assert(!tls.consumeForSetHeight(vcA, &fH, &tMinY, &mH, &o, &pY, &u));
+
+        // (e) Partial sequence (var0 only, or mismatched lc2 for var1) never arms!
+        tls.onLayoutFrame(lc1, 1, 0, landBounds, var0Rect);
+        tls.onLayoutFrame(lc2, 1, 1, landBounds, var1Rect);
+        tls.onPreferredTimeMaxY(4, pref452, true);
+        tls.onSetAdaptsTimeTextHeight(vcA, true);
+        assert(!tls.consumeForSetHeight(vcA, &fH, &tMinY, &mH, &o, &pY, &u));
+
+        // (f) Re-entrancy guard (hookDepth > 0) ignores nested calls without clobbering state!
+        tls.onLayoutFrame(lc1, 1, 0, landBounds, var0Rect);
+        tls.onLayoutFrame(lc1, 1, 1, landBounds, var1Rect);
+        tls.onPreferredTimeMaxY(4, pref452, true);
+        tls.onSetAdaptsTimeTextHeight(vcA, true);
+        {
+            TbLockPbfHookDepthGuard g(tls.hookDepth);
+            tls.onLayoutFrame(lc2, 1, 0, landBounds, var0Rect);
+            tls.onSetAdaptsTimeTextHeight(vcB, false);
+        }
+        assert(tls.consumeForSetHeight(vcA, &fH, &tMinY, &mH, &o, &pY, &u));
+
+        // (g) pr_updateSalientContentRect probe isolation: leftover stage==2 cannot be promoted to
+        //     stage==3 while TbLockPbfHookDepthGuard is active, and reset() clears before orig!
+        tls.onLayoutFrame(lc1, 1, 0, landBounds, var0Rect);
+        tls.onLayoutFrame(lc1, 1, 1, landBounds, var1Rect);
+        assert(tls.stage == 2);
+        {
+            TbLockPbfHookDepthGuard g(tls.hookDepth);
+            tls.onPreferredTimeMaxY(4, pref452, true);
+        }
+        assert(tls.stage == 2);
+        tls.reset();
+        tls.onSetAdaptsTimeTextHeight(vcA, true);
+        assert(!tls.consumeForSetHeight(vcA, &fH, &tMinY, &mH, &o, &pY, &u));
+    }
+
+    // 7. PosterBoard font-orientation resolution never suffers global gTbLockCsOri portrait
+    //    poisoning from background portrait snapshots while preserving SpringBoard/PosterKit paths.
+    {
+        // Active TbTlsPortraitScope always wins (e.g. background portrait snapshot cell -> 0).
+        assert(tbLockResolveFontOrientation(0, true, false, true, 1, 4) == 0);
+        // Outside scope in PosterBoard: even if cachedCsOri were 0 (portrait), connected landscape
+        // scene (4) resolves to 1 (landscape), and portrait scene (1) resolves to 0 (portrait).
+        assert(tbLockResolveFontOrientation(-1, true, false, true, 0, 4) == 1);
+        assert(tbLockResolveFontOrientation(-1, true, false, true, 1, 1) == 0);
+        assert(tbLockResolveFontOrientation(-1, true, false, false, 0, 0) == -1);
+        // SpringBoard / PosterKit editor paths retain cached gTbLockCsOri behavior unchanged.
+        assert(tbLockResolveFontOrientation(-1, false, true, true, 1, 0) == 1);
+        assert(tbLockResolveFontOrientation(-1, false, false, false, 0, 4) == 0);
+        assert(tbLockResolveFontOrientation(-1, false, false, false, -1, 4) == 1);
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 19. LockScreenClockFix CGRectInfinite/RAII/PosterBoard ori guards, Turnip
+//     disk_cache/dw_conn_refs/multi-device teardown, & MetalShim weak wrapper
+// -----------------------------------------------------------------------------
+static void test_lock_clock_turnip_and_metal_shim_hardening() {
+    // 1. P1-CLK-1: CGRectInfinite sentinel untouched & telemetry int clamp avoids UB.
+    {
+        constexpr double kDblMax = std::numeric_limits<double>::max();
+        const TbLockRect cgRectInfinite{-kDblMax / 2.0, -kDblMax / 2.0, kDblMax, kDblMax};
+        const TbLockRect cgRectNull{INFINITY, INFINITY, 0.0, 0.0};
+        const TbLockRect nanRect{NAN, 100.0, 200.0, 300.0};
+        const TbLockRect hugeWidthRect{0.0, 100.0, kDblMax, 300.0};
+
+        assert(tbLockRectIsNull(cgRectInfinite));
+        assert(tbLockRectIsCGRectInfinite(cgRectInfinite));
+        assert(tbLockShouldOverrideSalientForPersisted(cgRectInfinite));
+        assert(tbLockRectIsEmpty(cgRectInfinite));
+        assert(tbLockRectIsNull(cgRectNull));
+        assert(!tbLockRectIsCGRectInfinite(cgRectNull));
+        assert(!tbLockShouldOverrideSalientForPersisted(cgRectNull));
+        assert(tbLockRectIsNull(nanRect));
+        assert(!tbLockShouldOverrideSalientForPersisted(nanRect));
+        assert(tbLockRectIsNull(hugeWidthRect));
+        assert(tbLockShouldOverrideSalientForPersisted(TbLockRect{0.0, 200.0, 1752.0, 400.0}));
+
+        const TbLockRect normPb = tbLockNormalizePosterBoardSalient(
+            cgRectInfinite, TbLockSize{1752.0, 1095.0}, TbLockSize{0.0, 0.0}, 0, 4, 4);
+        assert(normPb.x == cgRectInfinite.x && normPb.y == cgRectInfinite.y &&
+               normPb.w == cgRectInfinite.w && normPb.h == cgRectInfinite.h);
+
+        const TbLockRect normScene = tbLockNormalizeSalientForScene(
+            cgRectInfinite, TbLockRect{0.0, 0.0, 1095.0, 1752.0}, 1, 4);
+        assert(normScene.x == cgRectInfinite.x && normScene.y == cgRectInfinite.y &&
+               normScene.w == cgRectInfinite.w && normScene.h == cgRectInfinite.h);
+
+        // Must fall back to ifaceOri instead of misclassifying CGRectInfinite as portrait bounds.
+        assert(tbLockResolveOrientationFromBounds(cgRectInfinite, 4) == 1);
+        assert(tbLockResolveOrientationFromBounds(cgRectInfinite, 1) == 0);
+
+        // Safe finite clamp before (int) cast (zero float-to-int UB).
+        assert(tbLockClampTelemetryInt(NAN, 9999, -1) == -1);
+        assert(tbLockClampTelemetryInt(INFINITY, 9999, -1) == 9999);
+        assert(tbLockClampTelemetryInt(-INFINITY, 9999, -1) == -9999);
+        assert(tbLockClampTelemetryInt(kDblMax, 9999, -1) == 9999);
+        assert(tbLockClampTelemetryInt(-kDblMax / 2.0, 9999, -1) == -9999);
+        assert(tbLockClampTelemetryInt(481.7, 9999, -1) == 481);
+        assert(tbLockClampTelemetryInt(-42.3, 9999, -1) == -42);
+    }
+
+    // 2. P1-CLK-2: RAII TLS scopes restore on normal exit, nested scope, and thrown exception.
+    {
+        bool flag = false;
+        int64_t oriSlot = 0;
+        {
+            TbLockBoolScope outer(flag, true);
+            assert(flag);
+            {
+                TbLockBoolScope inner(flag, false);
+                assert(!flag);
+            }
+            assert(flag);
+        }
+        assert(!flag);
+
+        bool caught = false;
+        try {
+            TbLockBoolScope bScope(flag, true);
+            TbLockInt64Scope iScope(oriSlot, 4);
+            assert(flag && oriSlot == 4);
+            throw 1;
+        } catch (int) {
+            caught = true;
+        }
+        assert(caught && !flag && oriSlot == 0);
+    }
+
+    // 3. PosterBoard / PosterKit salient orientation resolution:
+    //    unlaid-out landscape gallery VCs (vcOwnBoundsOri == 0, curOri == 1) override to
+    //    fallbackOri, while laid-out portrait VCs (vcOwnBoundsOri == 1/2) stay portrait.
+    {
+        // PosterBoard unlaid-out landscape gallery card (curOri == 1, vcOwnBoundsOri == 0):
+        const auto dGallery = tbLockResolvePrSalientOri(true, 1, 0, 4);
+        assert(dGallery.overrideOri == 4 && dGallery.effectiveOri == 4);
+        const auto dGallery2 = tbLockResolvePrSalientOri(true, 2, 0, 3);
+        assert(dGallery2.overrideOri == 3 && dGallery2.effectiveOri == 3);
+
+        // PosterBoard unlaid-out VC with curOri == 0 still receives landscape orientation fix.
+        const auto dZero = tbLockResolvePrSalientOri(true, 0, 0, 4);
+        assert(dZero.overrideOri == 4 && dZero.effectiveOri == 4);
+
+        // PosterBoard laid-out landscape VC (vcOwnBoundsOri == 4) with stale portrait curOri == 1 still overrides.
+        const auto dLaidOut = tbLockResolvePrSalientOri(true, 1, 4, 4);
+        assert(dLaidOut.overrideOri == 4 && dLaidOut.effectiveOri == 4);
+
+        // PosterBoard laid-out portrait VC (vcOwnBoundsOri == 1/2) stays portrait.
+        const auto dLaidPort = tbLockResolvePrSalientOri(true, 1, 1, 4);
+        assert(dLaidPort.overrideOri == 0 && dLaidPort.effectiveOri == 1);
+        const auto dLaidPort2 = tbLockResolvePrSalientOri(true, 2, 2, 4);
+        assert(dLaidPort2.overrideOri == 0 && dLaidPort2.effectiveOri == 2);
+
+        // Portrait device (fallbackOri == 1) keeps portrait symmetry.
+        const auto dPortSym = tbLockResolvePrSalientOri(true, 1, 0, 1);
+        assert(dPortSym.overrideOri == 0 && dPortSym.effectiveOri == 1);
+
+        // PosterKit editor extension (isPosterBoard == false) keeps PUIDynamicRotationIsActive override.
+        const auto dEditor = tbLockResolvePrSalientOri(false, 1, 0, 4);
+        assert(dEditor.overrideOri == 4 && dEditor.effectiveOri == 4);
+    }
+
+
+    // 4. Tb376fcLockScreenClockFix.h: PosterBoard PDVC scoping, detached clock geometry,
+    //    and off-main-thread UIKit cache.
+    {
+        // Attached PosterBoard PDVC outside scoped salient updates preserves Apple's window bounds.
+        assert(!tbLockShouldOverridePdvcGeom(true, 0, true));
+        assert(!tbLockShouldOverridePdvcGeom(true, -1, true));
+        assert(!tbLockShouldOverridePdvcGeom(true, 5, true));
+        // Detached PosterBoard PDVC (view.window == nil) overrides portrait pui_screen fallback.
+        assert(tbLockShouldOverridePdvcGeom(true, 0, false));
+        assert(tbLockShouldOverridePdvcGeom(true, -1, false));
+        assert(tbLockShouldOverridePdvcGeom(true, 5, false));
+        // Explicit scoped orientation override (1..4) applies regardless of window attachment.
+        assert(tbLockShouldOverridePdvcGeom(true, 1, true));
+        assert(tbLockShouldOverridePdvcGeom(true, 3, true));
+        assert(tbLockShouldOverridePdvcGeom(true, 4, true));
+        assert(tbLockShouldOverridePdvcGeom(true, 1, false));
+        assert(tbLockShouldOverridePdvcGeom(true, 4, false));
+        // PosterKit editor extensions retain unconditional resolution.
+        assert(tbLockShouldOverridePdvcGeom(false, 0, true));
+        assert(tbLockShouldOverridePdvcGeom(false, 0, false));
+        assert(tbLockShouldOverridePdvcGeom(false, 4, true));
+        assert(tbLockShouldOverridePdvcGeom(false, 4, false));
+
+        // Scoped orientation helper preserves PosterBoard's effective orientation when
+        // curOri already matches ownOri (overrideOri == 0, effectiveOri in 1..4).
+        const TbLockPrSalientOriDecision pbfLandMatch = tbLockResolvePrSalientOri(true, 3, 3, 3);
+        assert(pbfLandMatch.overrideOri == 0 && pbfLandMatch.effectiveOri == 3);
+        assert(tbLockResolvePdvcScopedOri(true, pbfLandMatch) == 3);
+        assert(tbLockResolvePdvcScopedOri(false, pbfLandMatch) == 0);
+
+        const TbLockPrSalientOriDecision pbfPortMatch = tbLockResolvePrSalientOri(true, 1, 1, 1);
+        assert(pbfPortMatch.overrideOri == 0 && pbfPortMatch.effectiveOri == 1);
+        assert(tbLockResolvePdvcScopedOri(true, pbfPortMatch) == 1);
+        assert(tbLockResolvePdvcScopedOri(false, pbfPortMatch) == 0);
+
+        const TbLockPrSalientOriDecision pbfMismatch = tbLockResolvePrSalientOri(true, 0, 0, 4);
+        assert(pbfMismatch.overrideOri == 4 && pbfMismatch.effectiveOri == 4);
+        assert(tbLockResolvePdvcScopedOri(true, pbfMismatch) == 4);
+        assert(tbLockResolvePdvcScopedOri(false, pbfMismatch) == 4);
+
+        const TbLockPrSalientOriDecision invalidDec{0, 0};
+        assert(tbLockResolvePdvcScopedOri(true, invalidDec) == 0);
+        assert(tbLockResolvePdvcScopedOri(false, invalidDec) == 0);
+
+        // PosterBoard skips hidden portrait Application-role scenes in Pass 1 so the live
+        // switcher scene always wins regardless of NSSet iteration order.
+        assert(tbLockShouldSkipSceneRole(true, true));
+        assert(!tbLockShouldSkipSceneRole(true, false));
+        assert(!tbLockShouldSkipSceneRole(false, true));
+        assert(!tbLockShouldSkipSceneRole(false, false));
+
+        std::atomic<double> cachedW{0.0};
+        std::atomic<double> cachedH{0.0};
+        std::atomic<int64_t> cachedOri{0};
+
+        // Off-main-thread before main-thread prime: returns {0,0}/0 and NEVER caches live values.
+        const TbLockSize bgCold = tbLockResolveCachedMainScreenSize(false, TbLockSize{1752.0, 1095.0}, cachedW, cachedH);
+        assert(bgCold.w == 0.0 && bgCold.h == 0.0 && cachedW.load() == 0.0 && cachedH.load() == 0.0);
+        assert(tbLockResolveCachedSceneOri(false, 4, cachedOri) == 0 && cachedOri.load() == 0);
+
+        // Main-thread primes cache atomically.
+        const TbLockSize mainLand = tbLockResolveCachedMainScreenSize(true, TbLockSize{1752.0, 1095.0}, cachedW, cachedH);
+        assert(mainLand.w == 1752.0 && mainLand.h == 1095.0);
+        assert(tbLockResolveCachedSceneOri(true, 4, cachedOri) == 4);
+
+        // Off-main-thread snapshot reader gets cached landscape geometry without touching UIKit.
+        const TbLockSize bgWarm = tbLockResolveCachedMainScreenSize(false, TbLockSize{0.0, 0.0}, cachedW, cachedH);
+        assert(bgWarm.w == 1752.0 && bgWarm.h == 1095.0);
+        assert(tbLockResolveCachedSceneOri(false, 1, cachedOri) == 4);
+
+        // Main-thread invalid query falls back cleanly without clobbering valid cache.
+        const TbLockSize mainFallback = tbLockResolveCachedMainScreenSize(true, TbLockSize{0.0, 0.0}, cachedW, cachedH);
+        assert(mainFallback.w == 1752.0 && mainFallback.h == 1095.0);
+        assert(tbLockResolveCachedSceneOri(true, 0, cachedOri) == 4);
+
+        // Main-thread rotation to portrait updates cache cleanly.
+        const TbLockSize mainPort = tbLockResolveCachedMainScreenSize(true, TbLockSize{1095.0, 1752.0}, cachedW, cachedH);
+        assert(mainPort.w == 1095.0 && mainPort.h == 1752.0);
+        assert(tbLockResolveCachedSceneOri(true, 1, cachedOri) == 1);
+        const TbLockSize bgPort = tbLockResolveCachedMainScreenSize(false, TbLockSize{9999.0, 9999.0}, cachedW, cachedH);
+        assert(bgPort.w == 1095.0 && bgPort.h == 1752.0);
+        assert(tbLockResolveCachedSceneOri(false, 4, cachedOri) == 1);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1874,6 +2283,8 @@ int main() {
     test_present_kick_unlocked_turnip_teardown_and_msaa_rot_twin();
     test_rotated_iosurface_bridge_support();
     test_ycbcr_deferred_commit_and_cache_sync();
-    std::printf("PASS: 16/16 upstream GPU addon host ASan+UBSan suites verified.\n");
+    test_posterboard_collections_adaptive_clock();
+    test_lock_clock_turnip_and_metal_shim_hardening();
+    std::printf("PASS: 18/18 upstream GPU addon host ASan+UBSan suites verified.\n");
     return 0;
 }
