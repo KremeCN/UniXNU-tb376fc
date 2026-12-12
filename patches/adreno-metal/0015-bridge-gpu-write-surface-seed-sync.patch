@@ -1,0 +1,181 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -2173,7 +2173,8 @@
+      found->second.touchGen=++gSurfaceSeedGen;
+      if(found->second.cacheKind==2u) {
+       skipWc=true;
+-     } else if(!afterGpu && found->second.hasFlushed && found->second.lastFlushedSeed==it->seed &&
++     } else if(!afterGpu && found->second.hasFlushed && it->seed!=0u &&
++               found->second.lastFlushedSeed==it->seed &&
+                it->id!=0ull && it->bytes>(4ull<<20)) {
+       skipSeed=true;
+      }
+@@ -5280,6 +5281,9 @@
+ @implementation NBCommandBuffer {
+  std::vector<IOSurfaceRef> _countedSurfaces;
+  std::vector<IOSurfaceRef> _pinnedSurfaces;
++ std::mutex _writtenSeedLock;
++ bool _writtenSeedsBumped;
++ std::vector<IOSurfaceRef> _writtenSeedSurfaces;
+  m47_sync::OwnMemo _ownMemo;
+  CpuProfFront _cpuProf;
+ }
+@@ -5370,15 +5374,31 @@
+   _cpuProf.objcOwnCalls+=1;
+  }
+ }
++- (void)tbBumpWrittenSurfaceSeedsOnce {
++ std::lock_guard<std::mutex> lock(_writtenSeedLock);
++ if(_writtenSeedsBumped)return;
++ _writtenSeedsBumped=true;
++ std::vector<IOSurfaceRef> surfaces;
++ surfaces.swap(_writtenSeedSurfaces);
++ for(IOSurfaceRef s : surfaces) {
++  if(IOSurfaceLock(s,0,nullptr)==KERN_SUCCESS) {
++   IOSurfaceUnlock(s,0,nullptr);
++  }
++  tbMarkSurfaceDirty(s);
++  CFRelease(s);
++ }
++}
+ // The resources go: the command buffer completed, was refused, or was released without a commit.
+ - (void)disown {
+  _ownMemo.clear();
+  for(NBObject *resource in _resourceOwners)[resource purgeHold:NO];
+  [_resourceOwners removeAllObjects];
+- std::vector<IOSurfaceRef> releaseSurfaces,unpinSurfaces;
++ std::vector<IOSurfaceRef> releaseSurfaces,unpinSurfaces,seedSurfaces;
+  {std::lock_guard<std::mutex> lock(_surfaceUseLock);releaseSurfaces.swap(_countedSurfaces);unpinSurfaces.swap(_pinnedSurfaces);}
++ {std::lock_guard<std::mutex> lock(_writtenSeedLock);_writtenSeedsBumped=true;seedSurfaces.swap(_writtenSeedSurfaces);}
+  for(IOSurfaceRef s : releaseSurfaces){IOSurfaceDecrementUseCount(s);CFRelease(s);}
+  for(IOSurfaceRef s : unpinSurfaces){IOSurfaceDecrementUseCount(s);CFRelease(s);}
++ for(IOSurfaceRef s : seedSurfaces){CFRelease(s);}
+ }
+ - (void)watchTexture:(NBTexture *)texture {
+  const uint8_t *bytes=texture.surface?(const uint8_t *)IOSurfaceGetBaseAddress(texture.surface):(const uint8_t *)texture.buffer.wrapped;
+@@ -5866,6 +5886,9 @@
+  traceThread(3);
+  frontStage(traceNumber,self.commitIndex,8);
+  const uint64_t flushed=self.failedLocally?0:flushSurfacesTb(_writtenSurfaces,_writtenWrappedBuffers,true);
++ if(!self.failedLocally && self.status==MTLCommandBufferStatusCompleted) {
++  [self tbBumpWrittenSurfaceSeedsOnce];
++ }
+  frontStage(traceNumber,self.commitIndex,9,flushed,(uint32_t)_writtenSurfaces.count);
+  if(_dumpAppIndex) {
+   if(self.status==MTLCommandBufferStatusCompleted)for(NSDictionary *read in _dumpPassReads)dumpPrint(_dumpAppIndex,read);
+@@ -6018,6 +6041,26 @@
+    _pinnedSurfaces.insert(_pinnedSurfaces.end(),toPin.begin(),toPin.end());
+   }
+  }
++ if(_writtenSurfaces.count) {
++  std::vector<IOSurfaceRef> seedSurfaces;
++  seedSurfaces.reserve(_writtenSurfaces.count);
++  for(NBTexture *t in _writtenSurfaces) {
++   t.hasSurfaceSeed=NO;
++   IOSurfaceRef s=t.surface;
++   if(!s)continue;
++   const uint32_t sid=IOSurfaceGetID(s);
++   bool dup=false;
++   for(IOSurfaceRef e : seedSurfaces) {
++    if(e==s || (sid!=0u && IOSurfaceGetID(e)==sid)){dup=true;break;}
++   }
++   if(!dup){CFRetain(s);seedSurfaces.push_back(s);}
++  }
++  if(!seedSurfaces.empty()) {
++   std::lock_guard<std::mutex> lock(_writtenSeedLock);
++   _writtenSeedSurfaces.swap(seedSurfaces);
++  }
++  for(IOSurfaceRef old : seedSurfaces){CFRelease(old);}
++ }
+  ENCODE([self submit]);
+  encodeFlush();
+  // Bounded 2 ms GPU wait on camera client IOSurface writers so Ring-1 camera frames finish
+@@ -6026,8 +6069,11 @@
+   encodeDrain();
+   if(!self.failedLocally && _handle) {
+    gTbCamGpuFlushes.fetch_add(1,std::memory_order_relaxed);
+-   if(nmb_command_buffer_wait(_handle,2ULL)!=0)
++   if(nmb_command_buffer_wait(_handle,2ULL)!=0) {
+     gTbCamGpuFlushTimeouts.fetch_add(1,std::memory_order_relaxed);
++   } else if(!self.failedLocally && nmb_command_buffer_status(_handle)==4) {
++    [self tbBumpWrittenSurfaceSeedsOnce];
++   }
+   }
+  }
+ }
+--- a/bridge/NativeMetalYCbCr.rs
++++ b/bridge/NativeMetalYCbCr.rs
+@@ -416,19 +416,21 @@
+ /// runs strictly at command-buffer commit (after the frontend flushes dirty ARM64 D-cache lines
+ /// to DRAM) or synchronous CPU `getBytes:` readback.
+ ///
+-/// - When an IOSurface seed is tracked (`current_seed == Some(curr)`): converts on first use
+-///   (`!has_converted`) or whenever `converted_seed != Some(curr)`, avoiding redundant full-frame
+-///   compute dispatches across repeated draws of an unchanged frame.
+-/// - When no seed callback is available (`current_seed == None`): converts on first use, on every
+-///   CPU readback (`commit_cb_id == 0`), or whenever a new command buffer commits, deduplicating
+-///   multiple references within the same command buffer.
++/// - When a non-zero IOSurface seed is tracked (`current_seed == Some(curr)` with `curr != 0`):
++///   converts on first use (`!has_converted`) or whenever `converted_seed != Some(curr)`, avoiding
++///   redundant full-frame compute dispatches across repeated draws of an unchanged frame.
++/// - When no seed callback is available (`None`) or the seed is `Some(0)` (matching runtime
++///   `OverSeedState`'s nonzero-seed invariant so cross-process GPU/VPU writers that never called
++///   `IOSurfaceLock(0)` cannot freeze recycled ring backings on frames 0..N): converts on first
++///   use, on every CPU readback (`commit_cb_id == 0`), or whenever a new command buffer commits,
++///   deduplicating multiple references within the same command buffer.
+ fn decide_commit_refresh(
+     state: &RefreshState,
+     current_seed: Option<u32>,
+     commit_cb_id: u64,
+ ) -> (bool, RefreshState) {
+     let mut next = *state;
+-    if let Some(curr) = current_seed {
++    if let Some(curr) = current_seed.filter(|&s| s != 0) {
+         let needs = !state.has_converted || state.converted_seed != Some(curr);
+         if needs {
+             next.has_converted = true;
+@@ -619,7 +621,7 @@
+                     // blocking on our own queue's FIFO.
+                     needs = true;
+                     next_policy.has_converted = true;
+-                    next_policy.converted_seed = curr_seed;
++                    next_policy.converted_seed = curr_seed.filter(|&s| s != 0);
+                     next_policy.last_commit_cb_id = commit_cb_id;
+                 }
+                 if needs {
+@@ -1214,6 +1216,35 @@
+         assert!(!go);
+         let (go, _) = decide_commit_refresh(&u3, None, 0);
+         assert!(go);
++
++        // Zero seed (`Some(0)`) is treated as unseeded (prevents period-3 CAImageQueue freeze
++        // when a cross-process GPU/VPU writer never called IOSurfaceLock(0)), deduplicating within
++        // the same CB and reconverting on every new CB or CPU readback, while seamlessly adopting
++        // nonzero producer-bumped seeds (1, 2, 3) and handling u32::MAX -> 0 wraparound.
++        let mut ring = [u0; 3];
++        for frame in 0u64..9 {
++            let slot = (frame % 3) as usize;
++            let cb_id = frame + 1;
++            let (go, next) = decide_commit_refresh(&ring[slot], Some(0), cb_id);
++            assert!(go, "seed=0 ring frame {frame} slot {slot} must reconvert");
++            assert_eq!(next.converted_seed, None);
++            let (dup, _) = decide_commit_refresh(&next, Some(0), cb_id);
++            assert!(!dup, "same-CB duplicate bind must deduplicate");
++            ring[slot] = next;
++        }
++        let (go_cpu, _) = decide_commit_refresh(&ring[0], Some(0), 0);
++        assert!(go_cpu);
++        let (go_s1, st1) = decide_commit_refresh(&ring[0], Some(1), 10);
++        assert!(go_s1);
++        assert_eq!(st1.converted_seed, Some(1));
++        let (go_static, st_static) = decide_commit_refresh(&st1, Some(1), 11);
++        assert!(!go_static, "paused/static nonzero seed must skip");
++        let (go_wrap, st_wrap) = decide_commit_refresh(&st_static, Some(u32::MAX), 12);
++        assert!(go_wrap);
++        assert_eq!(st_wrap.converted_seed, Some(u32::MAX));
++        let (go_zero_after_wrap, st_zero) = decide_commit_refresh(&st_wrap, Some(0), 13);
++        assert!(go_zero_after_wrap);
++        assert_eq!(st_zero.converted_seed, None);
+     }
+
+     #[test]

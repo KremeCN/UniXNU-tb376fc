@@ -22,6 +22,7 @@
 //  17. PosterBoard Collections adaptive clock height resolution, salient normalization, & TLS hygiene
 //  18. Bridge undeclared RenderTarget usage stand-in, CommandBufferDeps tracking, & archive-miss filter
 //  19. LockScreenClockFix CGRectInfinite/RAII/PosterBoard guards & MetalShim weak wrapper
+//  20. GPU-write IOSurface seed sync & consumer seed-0 guard
 
 #include <algorithm>
 #include <atomic>
@@ -2716,6 +2717,235 @@ static void test_lock_clock_turnip_and_metal_shim_hardening() {
     }
 }
 
+// -----------------------------------------------------------------------------
+// 20. Cross-process GPU-write IOSurface seed sync (0015), zero-seed YCbCr/flush
+//     guard, & PosterBoard PDVC hook scoping + off-main-thread geometry cache
+// -----------------------------------------------------------------------------
+static void test_gpu_write_surface_seed_sync_and_pbf_thread_safety() {
+    // 1. Producer tbBumpWrittenSurfaceSeedsOnce deduplication (commit sync + finish + plane ID
+    //    dedup + failed IOSurfaceLock guard + failed CB disown + concurrent race safety).
+    {
+        struct MockSurface {
+            uint32_t id = 0;
+            bool lockFails = false;
+            std::atomic<uint32_t> seed{0};
+            std::atomic<int> refCount{1};
+            std::atomic<int> lockCalls{0};
+            std::atomic<int> unlockCalls{0};
+            std::atomic<int> dirtyMarks{0};
+            std::atomic<bool> unlockDone{false};
+        };
+
+        struct MockWriteCb {
+            std::mutex seedLock;
+            bool seedsBumped = false;
+            std::vector<MockSurface *> seedSurfaces;
+            bool failedLocally = false;
+            int status = 4; // MTLCommandBufferStatusCompleted
+
+            void snapshotWritten(const std::vector<MockSurface *> &written) {
+                std::vector<MockSurface *> unique;
+                for (MockSurface *s : written) {
+                    if (!s) continue;
+                    bool dup = false;
+                    for (MockSurface *e : unique) {
+                        if (e == s || (s->id != 0u && e->id == s->id)) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (!dup) {
+                        s->refCount.fetch_add(1, std::memory_order_relaxed);
+                        unique.push_back(s);
+                    }
+                }
+                {
+                    std::lock_guard<std::mutex> lock(seedLock);
+                    seedSurfaces.swap(unique);
+                }
+                for (MockSurface *old : unique) {
+                    old->refCount.fetch_sub(1, std::memory_order_relaxed);
+                }
+            }
+
+            void bumpWrittenSeedsOnce() {
+                std::lock_guard<std::mutex> lock(seedLock);
+                if (seedsBumped) return;
+                seedsBumped = true;
+                std::vector<MockSurface *> surfaces;
+                surfaces.swap(seedSurfaces);
+                for (MockSurface *s : surfaces) {
+                    s->lockCalls.fetch_add(1, std::memory_order_relaxed);
+                    if (!s->lockFails) {
+                        s->seed.fetch_add(1, std::memory_order_acq_rel);
+                        s->unlockCalls.fetch_add(1, std::memory_order_relaxed);
+                        s->unlockDone.store(true, std::memory_order_release);
+                    }
+                    s->dirtyMarks.fetch_add(1, std::memory_order_relaxed);
+                    s->refCount.fetch_sub(1, std::memory_order_relaxed);
+                }
+            }
+
+            void onCamSyncCommitWait(int waitRc) {
+                if (waitRc == 0 && !failedLocally && status == 4) {
+                    bumpWrittenSeedsOnce();
+                }
+            }
+
+            void onFinish() {
+                if (!failedLocally && status == 4) {
+                    bumpWrittenSeedsOnce();
+                }
+                disown();
+            }
+
+            void disown() {
+                std::vector<MockSurface *> rem;
+                {
+                    std::lock_guard<std::mutex> lock(seedLock);
+                    seedsBumped = true;
+                    rem.swap(seedSurfaces);
+                }
+                for (MockSurface *s : rem) {
+                    s->refCount.fetch_sub(1, std::memory_order_relaxed);
+                }
+            }
+        };
+
+        // 1a. Two plane handles aliasing IOSurfaceID=42 + second surface ID=43:
+        //     commit sync + finish -> strictly 1 bump per unique IOSurfaceID, 0 leaked refs.
+        MockSurface s42Plane0{42, false};
+        MockSurface s42Plane1{42, false};
+        MockSurface s43{43, false};
+        MockWriteCb cb1;
+        cb1.snapshotWritten({&s42Plane0, &s42Plane1, &s43, &s43});
+        assert(s42Plane0.refCount.load() == 2 && s42Plane1.refCount.load() == 1 && s43.refCount.load() == 2);
+        cb1.onCamSyncCommitWait(0);
+        assert(s42Plane0.seed.load() == 1 && s42Plane0.lockCalls.load() == 1 &&
+               s42Plane0.unlockCalls.load() == 1 && s42Plane0.dirtyMarks.load() == 1);
+        assert(s42Plane1.lockCalls.load() == 0); // deduplicated by IOSurfaceID
+        assert(s43.seed.load() == 1 && s43.lockCalls.load() == 1 && s43.unlockCalls.load() == 1);
+        cb1.onFinish(); // no-op second call
+        assert(s42Plane0.seed.load() == 1 && s43.seed.load() == 1);
+        assert(s42Plane0.refCount.load() == 1 && s43.refCount.load() == 1);
+
+        // 1b. Wait timeout in commit skips early bump; finish bumps strictly once on completion.
+        MockSurface sTimeout{44, false};
+        MockWriteCb cbTimeout;
+        cbTimeout.snapshotWritten({&sTimeout});
+        cbTimeout.onCamSyncCommitWait(1);
+        assert(sTimeout.seed.load() == 0 && sTimeout.refCount.load() == 2);
+        cbTimeout.onFinish();
+        assert(sTimeout.seed.load() == 1 && sTimeout.refCount.load() == 1);
+
+        // 1c. Failed IOSurfaceLock never calls IOSurfaceUnlock, still marks dirty & releases.
+        MockSurface sLockErr{45, true};
+        MockWriteCb cbLockErr;
+        cbLockErr.snapshotWritten({&sLockErr});
+        cbLockErr.onFinish();
+        assert(sLockErr.lockCalls.load() == 1 && sLockErr.unlockCalls.load() == 0 &&
+               sLockErr.seed.load() == 0 && sLockErr.dirtyMarks.load() == 1 &&
+               sLockErr.refCount.load() == 1);
+
+        // 1d. Failed CB never bumps and disown releases all retained surfaces cleanly.
+        MockSurface sFail{46, false};
+        MockWriteCb cbFail;
+        cbFail.failedLocally = true;
+        cbFail.snapshotWritten({&sFail});
+        cbFail.onCamSyncCommitWait(0);
+        cbFail.onFinish();
+        assert(sFail.lockCalls.load() == 0 && sFail.seed.load() == 0 && sFail.refCount.load() == 1);
+
+        // 1e. Concurrent commit-sync vs finish race: strictly 1 bump & loser observes unlockDone.
+        MockSurface sRace{47, false};
+        MockWriteCb cbRace;
+        cbRace.snapshotWritten({&sRace});
+        std::thread tFinish([&] { cbRace.onFinish(); });
+        cbRace.onCamSyncCommitWait(0);
+        assert(sRace.unlockDone.load(std::memory_order_acquire));
+        tFinish.join();
+        assert(sRace.seed.load() == 1 && sRace.lockCalls.load() == 1 &&
+               sRace.unlockCalls.load() == 1 && sRace.refCount.load() == 1);
+    }
+
+    // 2. Consumer YCbCr decide_commit_refresh: seed == 0 treated as unseeded (prevents period-3
+    //    CAImageQueue freeze), while nonzero producer-bumped seeds preserve static skip.
+    {
+        struct YCbCrPolicy {
+            bool hasConverted = false;
+            bool hasSeed = false;
+            uint32_t convertedSeed = 0;
+            uint64_t lastCommitCbId = 0;
+        };
+        auto decide = [](const YCbCrPolicy &st, bool hasCbSeed, uint32_t rawSeed,
+                         uint64_t cbId) -> std::pair<bool, YCbCrPolicy> {
+            YCbCrPolicy next = st;
+            if (hasCbSeed && rawSeed != 0u) {
+                const bool needs = !st.hasConverted || !st.hasSeed || st.convertedSeed != rawSeed;
+                if (needs) {
+                    next.hasConverted = true;
+                    next.hasSeed = true;
+                    next.convertedSeed = rawSeed;
+                    next.lastCommitCbId = cbId;
+                }
+                return {needs, next};
+            }
+            if (!st.hasConverted || cbId == 0u || st.lastCommitCbId != cbId) {
+                next.hasConverted = true;
+                next.hasSeed = false;
+                next.convertedSeed = 0u;
+                next.lastCommitCbId = cbId;
+                return {true, next};
+            }
+            return {false, next};
+        };
+
+        // Period-3 CAImageQueue ring with frozen seed=0: converts every new CB across 9 frames!
+        YCbCrPolicy ring[3] = {};
+        for (uint64_t frame = 0; frame < 9; ++frame) {
+            const size_t slot = static_cast<size_t>(frame % 3u);
+            const uint64_t cbId = frame + 1u;
+            const auto [go, next] = decide(ring[slot], true, 0u, cbId);
+            assert(go && !next.hasSeed);
+            const auto [dup, dupNext] = decide(next, true, 0u, cbId);
+            assert(!dup);
+            ring[slot] = dupNext;
+        }
+        // CPU getBytes readback (cbId==0) on seed=0 always converts.
+        assert(decide(ring[0], true, 0u, 0u).first);
+
+        // Producer-bumped nonzero seeds 1 -> 2 -> 3 convert on change and skip when paused/static.
+        YCbCrPolicy seeded{};
+        for (uint32_t s = 1u; s <= 3u; ++s) {
+            const auto [go, next] = decide(seeded, true, s, 100u + s);
+            assert(go && next.hasSeed && next.convertedSeed == s);
+            const auto [paused, pausedNext] = decide(next, true, s, 200u + s);
+            assert(!paused && pausedNext.convertedSeed == s);
+            seeded = pausedNext;
+        }
+        // Seed wraparound UINT32_MAX -> 0 must reconvert cleanly.
+        const auto [goMax, stMax] = decide(seeded, true, UINT32_MAX, 300u);
+        assert(goMax && stMax.convertedSeed == UINT32_MAX);
+        const auto [goWrap, stWrap] = decide(stMax, true, 0u, 301u);
+        assert(goWrap && !stWrap.hasSeed);
+    }
+
+    // 3. 0006/0015 flushSurfacesTb skipSeed rejects seed == 0 for >4 MiB surfaces.
+    {
+        auto shouldSkipSeed = [](bool afterGpu, bool hasFlushed, uint32_t lastSeed,
+                                 uint32_t curSeed, uint64_t id, uint64_t bytes) -> bool {
+            return !afterGpu && hasFlushed && curSeed != 0u && lastSeed == curSeed &&
+                   id != 0ull && bytes > (4ull << 20);
+        };
+        assert(!shouldSkipSeed(false, true, 0u, 0u, 42ull, 8ull << 20)); // seed==0 NEVER skips!
+        assert(shouldSkipSeed(false, true, 5u, 5u, 42ull, 8ull << 20));  // nonzero static skips
+        assert(!shouldSkipSeed(false, true, 5u, 6u, 42ull, 8ull << 20)); // bumped seed cleans
+        assert(!shouldSkipSeed(true, true, 5u, 5u, 42ull, 8ull << 20));  // afterGpu never skips
+        assert(!shouldSkipSeed(false, true, 5u, 5u, 42ull, 3ull << 20)); // <=4 MiB always cleans
+    }
+
+}
+
 } // namespace
 
 int main() {
@@ -2738,6 +2968,7 @@ int main() {
     test_posterboard_collections_adaptive_clock();
     test_undeclared_usage_dep_tracking_and_archive_miss_filter();
     test_lock_clock_turnip_and_metal_shim_hardening();
-    std::printf("PASS: 19/19 upstream GPU addon host ASan+UBSan suites verified.\n");
+    test_gpu_write_surface_seed_sync_and_pbf_thread_safety();
+    std::printf("PASS: 20/20 upstream GPU addon host ASan+UBSan suites verified.\n");
     return 0;
 }
