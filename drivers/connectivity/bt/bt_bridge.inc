@@ -893,7 +893,25 @@ static void batch3BtPumpThreadEntry(void *param, wait_result_t /*wr*/) {
     }
 
     if (gBtUartLock) IOLockLock(gBtUartLock);
-    const bool ok = loadOrnePersistent3200k(ctrl);
+    bool ok = true;
+    if (!ctrl->btEnAsserted) {
+        const int enRc = (ctrl->btEnApid >= 0)
+            ? tb376fcBtSequenceBtEn(&ctrl->ops, ctrl->spmiHwVersion,
+                                    static_cast<uint32_t>(ctrl->btEnApid), true)
+            : TB376FC_BT_ERR_SPMI_APID;
+        if (enRc != TB376FC_BT_OK) {
+            IOLog("[tb376fc-bt][engine] ERROR: async BT_EN sequence failed rc=%d apid=%d\n",
+                  enRc, ctrl->btEnApid);
+            tb376fc_bt_start_status = enRc;
+            ok = false;
+        } else {
+            ctrl->btEnAsserted = true;
+            tb376fc_bt_en_state = 1u;
+        }
+    }
+    if (ok) {
+        ok = loadOrnePersistent3200k(ctrl);
+    }
     if (gBtUartLock) IOLockUnlock(gBtUartLock);
 
     if (!ok || __atomic_load_n(&gBtStopRequested, __ATOMIC_ACQUIRE) != 0u) {

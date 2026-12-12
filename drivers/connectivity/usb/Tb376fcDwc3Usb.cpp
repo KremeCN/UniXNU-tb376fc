@@ -3494,7 +3494,7 @@ extern "C" int tb376fc_dwc3_usb_start(void) {
             (void)writeReg(&rwOps, TB376FC_USB_QSCRATCH_BASE + TB376FC_QSCRATCH_SS_PHY_CTRL,
                            ssCtrl & ~TB376FC_QSCRATCH_SS_LANE0_PWR_PRESENT);
             doDsb(&rwOps);
-            IODelay(20000u);
+            IOSleep(20u);
             const uint32_t newHs = hsCtrl | TB376FC_QSCRATCH_HS_SW_SESSVLD_SEL | TB376FC_QSCRATCH_HS_UTMI_VBUS_VALID;
             const uint32_t newSs = ssCtrl | TB376FC_QSCRATCH_SS_LANE0_PWR_PRESENT;
             (void)writeReg(&rwOps, TB376FC_USB_QSCRATCH_BASE + TB376FC_QSCRATCH_HS_PHY_CTRL, newHs);

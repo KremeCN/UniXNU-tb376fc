@@ -152,7 +152,6 @@ extern "C" void tb376fc_track_d_peripherals_start(void) {
     }
 
     if (rtcBlProbe == 1u) {
-        IOSleep(25u);
         __atomic_store_n(&tb376fc_track_d_rtc_rc, tb376fc_rtc_bl_probe(), __ATOMIC_RELEASE);
         mask |= kMaskRtcProbe;
     } else if (rtcActive == 1u || s2idleActive == 1u || (hasDsiBl && dsiBlVal == 1u)) {
@@ -160,18 +159,15 @@ extern "C" void tb376fc_track_d_peripherals_start(void) {
             __atomic_store_n(&tb376fc_track_d_rtc_rc, -16, __ATOMIC_RELEASE);
             mask |= kMaskRtcGuardedSkip;
         } else {
-            IOSleep(25u);
             __atomic_store_n(&tb376fc_track_d_rtc_rc, tb376fc_rtc_bl_start(), __ATOMIC_RELEASE);
             mask |= kMaskRtcActive;
         }
     }
 
     if (battProbe == 1u) {
-        IOSleep(25u);
         (void)tb376fc_pwr_probe();
         mask |= kMaskBatteryProbe;
     } else if (battActive == 1u) {
-        IOSleep(25u);
         (void)tb376fc_pwr_start();
         mask |= kMaskBatteryActive;
     }

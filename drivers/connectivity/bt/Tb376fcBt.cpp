@@ -3192,12 +3192,18 @@ extern "C" int tb376fc_orne_bt_start(void) {
 
     Tb376fcBtConfig cfg{};
     tb376fcBtDefaultConfig(&cfg);
+    // Defer the 160 ms SPMI BT_EN power-cycle to batch3BtPumpThreadEntry so IOKitBSDInit
+    // does not stall synchronously; preserve the fail-closed btEnApid discovery check here.
+    cfg.skipSpmiReset = true;
     uint32_t baudArg = 0u;
     if (PE_parse_boot_argn("tb376fc-bt-baud", &baudArg, sizeof(baudArg)) && baudArg != 0u) {
         cfg.operatingBaud = baudArg;
     }
 
-    const int rc = tb376fcBtStart(&gXnuCtrl, &ops, &cfg);
+    int rc = tb376fcBtStart(&gXnuCtrl, &ops, &cfg);
+    if (rc == TB376FC_BT_OK && gXnuCtrl.btEnApid < 0) {
+        rc = TB376FC_BT_ERR_SPMI_APID;
+    }
     publishProbeTelemetry(gXnuCtrl.lastProbe);
     tb376fc_bt_start_status = rc;
     tb376fc_bt_baud_rate = gXnuCtrl.currentBaud;
