@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Unified host test, header syntax, and repository hygiene runner for UniXNU-tb376fc.
 
-Compiles and executes all 48 standalone driver ASan+UBSan suites, strict ISO C11/C++17
+Compiles and executes all 49 standalone driver/XNU ASan+UBSan suites, strict ISO C11/C++17
 header checks, and repository hygiene gates strictly inside a temporary directory
 (leaving zero build artifacts in the working tree).
 """
@@ -41,6 +41,7 @@ class SuiteSpec:
     sources: tuple[str, ...] = ()
     libs: tuple[str, ...] = ()
     env: tuple[tuple[str, str], ...] = ()
+    patch_headers: tuple[tuple[str, str], ...] = ()
     # For "header" syntax checks:
     header_code: str = ""
     header_source: str = ""
@@ -190,7 +191,7 @@ def _build_registry() -> list[SuiteSpec]:
             ),
         ),
 
-        # --- Common (1 suite) ---
+        # --- Common (2 suites) ---
         SuiteSpec(
             name="test_qcom_ipc_smmu",
             subsystem="common",
@@ -200,6 +201,19 @@ def _build_registry() -> list[SuiteSpec]:
             defines=("TB376FC_IPC2_HOST_TEST=1",),
             includes=("drivers/common",),
             sources=("drivers/common/tests/test_qcom_ipc_smmu.cpp",),
+        ),
+        SuiteSpec(
+            name="test_warm_ls_stamp",
+            subsystem="common",
+            kind="test",
+            description="XNU 0010 warm_ls manifest stamp, .csstore validator & FSM ISO C11 -pedantic",
+            lang="c",
+            std="c11",
+            pedantic=True,
+            sources=("tests/test_warm_ls_stamp.c",),
+            patch_headers=(
+                ("patches/xnu/0010-bsd-kern-exec-boot-runtime-hooks.patch", "bsd/kern/tb376fc_ngpu_stamp.h"),
+            ),
         ),
 
         # --- Audio (2 suites) ---
@@ -867,6 +881,36 @@ def _build_shared_objects(
     return result
 
 
+def _extract_patch_new_file(patch_path: Path, rel_path: str) -> str:
+    """Extract a newly added file verbatim from a unified git diff patch."""
+    target_hdr = f"diff --git a/{rel_path} b/{rel_path}"
+    lines = patch_path.read_text(encoding="utf-8").splitlines(keepends=True)
+    in_file = False
+    in_body = False
+    out: list[str] = []
+    for ln in lines:
+        if ln.startswith("diff --git "):
+            if in_file:
+                break
+            in_file = (ln.rstrip("\n") == target_hdr)
+            continue
+        if not in_file:
+            continue
+        if not in_body:
+            if ln.startswith("@@ -0,0 "):
+                in_body = True
+            continue
+        if ln.startswith("+"):
+            out.append(ln[1:])
+        elif ln.startswith("\\"):
+            continue
+        else:
+            break
+    if not out:
+        raise RuntimeError(f"Failed to extract {rel_path!r} from {patch_path}")
+    return "".join(out)
+
+
 def _summarize_line(output: str, fallback: str) -> str:
     lines = [ln.strip() for ln in output.splitlines() if ln.strip()]
     if not lines:
@@ -933,6 +977,15 @@ def _run_suite(
     suite_dir.mkdir(parents=True, exist_ok=True)
     bin_path = suite_dir / spec.name
 
+    extra_includes: list[str] = []
+    if spec.patch_headers:
+        hdr_dir = suite_dir / "patch_headers"
+        hdr_dir.mkdir(parents=True, exist_ok=True)
+        for patch_rel, file_rel in spec.patch_headers:
+            content = _extract_patch_new_file(REPO_ROOT / patch_rel, file_rel)
+            (hdr_dir / Path(file_rel).name).write_text(content, encoding="utf-8")
+        extra_includes.append(str(hdr_dir))
+
     compiler = cc if spec.lang == "c" else cxx
     cmd = [compiler, f"-std={spec.std}"]
     has_opt = any(f.startswith("-O") for f in spec.extra_flags)
@@ -945,7 +998,7 @@ def _run_suite(
     cmd.extend(spec.extra_flags)
     for d in spec.defines:
         cmd.append(f"-D{d}")
-    for inc in spec.includes:
+    for inc in (*spec.includes, *extra_includes):
         cmd.append(f"-I{inc}")
     cmd.extend(spec.sources)
     for grp in spec.needs_shared:

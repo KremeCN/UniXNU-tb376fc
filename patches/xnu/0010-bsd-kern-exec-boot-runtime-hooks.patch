@@ -2,7 +2,7 @@ diff --git a/bsd/kern/tb376fc_ngpu_stamp.h b/bsd/kern/tb376fc_ngpu_stamp.h
 new file mode 100644
 --- /dev/null
 +++ b/bsd/kern/tb376fc_ngpu_stamp.h
-@@ -0,0 +1,1245 @@
+@@ -0,0 +1,1618 @@
 +/*
 + * ngpu-stamp: Freestanding ISO C11 helpers for:
 + *   1. NGPUADD2 O(1) SHA-256 stamp formatting, strict bounded parsing,
@@ -1201,16 +1201,32 @@ new file mode 100644
 +
 +/*
 + * TB376FC warm-boot LaunchServices `.csstore` refresh policy:
-+ *   - Default (`has_warm_ls_arg == false`): ALWAYS `refresh_ls = true` (`warm_ls=2`),
++ *   - Default (`has_warm_ls_arg == false`): ALWAYS `refresh_ls = true` (`default-safe`),
 + *     preserving 100% stock SpringBoard/LaunchServices Home Screen system-app icons
-+ *     across boots (reverted TB376FC experimental `warm_ls=0` after visual FBCAP001
-+ *     verification caught empty Home Screen icons when `/Applications` was remapped
-+ *     or `.csstore` skipped).
-+ *   - Opt-in override: explicit `tb376fc-warm-ls-refresh=0` skips refresh (`refresh_ls = false`),
-+ *     while explicit `tb376fc-warm-ls-refresh=1` (or any non-zero) forces `refresh_ls = true`.
++ *     across boots while `/Applications` remains mounted on a separate non-root `bindfs`
++ *     volume (`f_fsid` minor `0x00376f`, `BIND_ROOT_INO=2`). Unconditional `warm_ls=0`
++ *     previously caused empty Home Screen icons on visual FBCAP001 verification when
++ *     `lsd` evicted non-root volume records without triggering a rebuild.
++ *   - Guarded opt-in (`tb376fc-warm-ls-refresh=0`): skips `.csstore` unlink (`hit`) ONLY
++ *     when ALL integrity guards pass: `onevol_enabled`, `!ngpu_stamp_mismatch`, a valid
++ *     `/Applications` + `tb376fc-cam`/filter/`fsid` SHA-256 manifest stamp matches disk,
++ *     AND every existing `LaunchServices*.csstore` file is non-empty (>= 64 KiB) with a
++ *     non-zero header. Otherwise automatically self-heals (`refresh_ls = true`).
++ *   - Explicit `tb376fc-warm-ls-refresh=1` (or any non-zero) forces `refresh_ls = true`.
 + *   - Never writes the retired `apps-onevol-ls-v1` migration marker.
 + */
-+#define TB376FC_ONEVOL_LS_MARKER_PATH "/private/var/ngpu/apps-onevol-ls-v1"
++#define TB376FC_ONEVOL_LS_MARKER_PATH       "/private/var/ngpu/apps-onevol-ls-v1"
++#define TB376FC_WARM_LS_MANIFEST_PATH       "/private/var/ngpu/apps-ls-manifest.stamp"
++#define TB376FC_WARM_LS_MANIFEST_MAX_BYTES  192U
++#define TB376FC_WARM_LS_MIN_CSSTORE_BYTES   65536ULL
++#define TB376FC_WARM_LS_HEADER_PROBE_BYTES  16U
++
++#define TB376FC_WARM_LS_FLAG_SYSAPPS_FILTER (1U << 0)
++#define TB376FC_WARM_LS_FLAG_WP_UNHIDE      (1U << 1)
++#define TB376FC_WARM_LS_FLAG_WP_DIAG        (1U << 2)
++#define TB376FC_WARM_LS_FLAG_HIDE_DOCK      (1U << 3)
++#define TB376FC_WARM_LS_FLAG_HIDE_PH        (1U << 4)
++#define TB376FC_WARM_LS_FLAG_ONEVOL         (1U << 5)
 +
 +typedef struct Tb376fcWarmLsDecision {
 +	bool refresh_ls;
@@ -1236,6 +1252,363 @@ new file mode 100644
 +		d.refresh_ls = true;
 +	}
 +	d.write_onevol_marker = false;
++	return d;
++}
++
++typedef enum Tb376fcWarmLsReason {
++	TB376FC_WARM_LS_REASON_DEFAULT_SAFE      = 0,
++	TB376FC_WARM_LS_REASON_FORCE             = 1,
++	TB376FC_WARM_LS_REASON_NO_ONEVOL         = 2,
++	TB376FC_WARM_LS_REASON_NGPU_MISMATCH     = 3,
++	TB376FC_WARM_LS_REASON_MANIFEST_MISSING  = 4,
++	TB376FC_WARM_LS_REASON_MANIFEST_MISMATCH = 5,
++	TB376FC_WARM_LS_REASON_CSSTORE_INVALID   = 6,
++	TB376FC_WARM_LS_REASON_HIT               = 7
++} Tb376fcWarmLsReason;
++
++static inline const char *
++tb376fc_warm_ls_reason_str(Tb376fcWarmLsReason reason)
++{
++	switch (reason) {
++	case TB376FC_WARM_LS_REASON_DEFAULT_SAFE:
++		return "default-safe";
++	case TB376FC_WARM_LS_REASON_FORCE:
++		return "force";
++	case TB376FC_WARM_LS_REASON_NO_ONEVOL:
++		return "no-onevol";
++	case TB376FC_WARM_LS_REASON_NGPU_MISMATCH:
++		return "ngpu-mm";
++	case TB376FC_WARM_LS_REASON_MANIFEST_MISSING:
++		return "manifest-miss";
++	case TB376FC_WARM_LS_REASON_MANIFEST_MISMATCH:
++		return "manifest-mm";
++	case TB376FC_WARM_LS_REASON_CSSTORE_INVALID:
++		return "csstore-invalid";
++	case TB376FC_WARM_LS_REASON_HIT:
++		return "hit";
++	default:
++		return "unknown";
++	}
++}
++
++typedef struct Tb376fcWarmLsManifestParsed {
++	uint32_t app_count;
++	uint32_t cam_mode;
++	uint32_t flags_mask;
++	uint32_t apps_fsid0;
++	uint8_t  sha256[TB376FC_NGPU_SHA256_BYTES];
++} Tb376fcWarmLsManifestParsed;
++
++/*
++ * Format deterministic `/Applications` + `tb376fc-cam` LaunchServices manifest stamp:
++ *   "appsls v1 count=<u32> cam=<u32> flags=<u32> fsid=<u32> sha256=<64 lowercase hex>\n"
++ * Rejects `app_count == 0` so an empty/unmounted `/Applications` can never be stamped.
++ */
++static inline size_t
++tb376fc_warm_ls_manifest_format(
++    uint32_t app_count,
++    uint32_t cam_mode,
++    uint32_t flags_mask,
++    uint32_t apps_fsid0,
++    const uint8_t sha256[TB376FC_NGPU_SHA256_BYTES],
++    char *out_buf,
++    size_t out_cap)
++{
++	static const char k_hex[] = "0123456789abcdef";
++	size_t pos = 0U;
++	size_t i;
++
++	if (sha256 == NULL || out_buf == NULL || out_cap == 0U || app_count == 0U) {
++		return 0U;
++	}
++
++	pos = tb376fc_ngpu_append_lit(out_buf, out_cap, pos, "appsls v1 count=");
++	if (pos == 0U) {
++		return 0U;
++	}
++	pos = tb376fc_ngpu_append_u64(out_buf, out_cap, pos, (uint64_t)app_count);
++	if (pos == 0U) {
++		return 0U;
++	}
++	pos = tb376fc_ngpu_append_lit(out_buf, out_cap, pos, " cam=");
++	if (pos == 0U) {
++		return 0U;
++	}
++	pos = tb376fc_ngpu_append_u64(out_buf, out_cap, pos, (uint64_t)cam_mode);
++	if (pos == 0U) {
++		return 0U;
++	}
++	pos = tb376fc_ngpu_append_lit(out_buf, out_cap, pos, " flags=");
++	if (pos == 0U) {
++		return 0U;
++	}
++	pos = tb376fc_ngpu_append_u64(out_buf, out_cap, pos, (uint64_t)flags_mask);
++	if (pos == 0U) {
++		return 0U;
++	}
++	pos = tb376fc_ngpu_append_lit(out_buf, out_cap, pos, " fsid=");
++	if (pos == 0U) {
++		return 0U;
++	}
++	pos = tb376fc_ngpu_append_u64(out_buf, out_cap, pos, (uint64_t)apps_fsid0);
++	if (pos == 0U) {
++		return 0U;
++	}
++	pos = tb376fc_ngpu_append_lit(out_buf, out_cap, pos, " sha256=");
++	if (pos == 0U) {
++		return 0U;
++	}
++	for (i = 0U; i < TB376FC_NGPU_SHA256_BYTES; i++) {
++		if (pos + 2U > out_cap) {
++			return 0U;
++		}
++		out_buf[pos++] = k_hex[(sha256[i] >> 4) & 0x0FU];
++		out_buf[pos++] = k_hex[sha256[i] & 0x0FU];
++	}
++	if (pos >= out_cap) {
++		return 0U;
++	}
++	out_buf[pos++] = '\n';
++	if (pos > TB376FC_WARM_LS_MANIFEST_MAX_BYTES) {
++		return 0U;
++	}
++	if (pos < out_cap) {
++		out_buf[pos] = '\0';
++	}
++	return pos;
++}
++
++static inline bool
++tb376fc_warm_ls_manifest_parse(
++    const uint8_t *buf,
++    size_t len,
++    Tb376fcWarmLsManifestParsed *out)
++{
++	size_t pos = 0U;
++	uint64_t cnt64 = 0ULL;
++	uint64_t cam64 = 0ULL;
++	uint64_t flg64 = 0ULL;
++	uint64_t fsid64 = 0ULL;
++	size_t i;
++
++	if (buf == NULL || out == NULL || len == 0U || len > TB376FC_WARM_LS_MANIFEST_MAX_BYTES) {
++		return false;
++	}
++	if (!tb376fc_ngpu_consume_lit(buf, len, &pos, "appsls v1 count=")) {
++		return false;
++	}
++	if (!tb376fc_ngpu_consume_u64(buf, len, &pos, &cnt64) || cnt64 == 0ULL || cnt64 > UINT32_MAX) {
++		return false;
++	}
++	if (!tb376fc_ngpu_consume_lit(buf, len, &pos, " cam=")) {
++		return false;
++	}
++	if (!tb376fc_ngpu_consume_u64(buf, len, &pos, &cam64) || cam64 > UINT32_MAX) {
++		return false;
++	}
++	if (!tb376fc_ngpu_consume_lit(buf, len, &pos, " flags=")) {
++		return false;
++	}
++	if (!tb376fc_ngpu_consume_u64(buf, len, &pos, &flg64) || flg64 > UINT32_MAX) {
++		return false;
++	}
++	if (!tb376fc_ngpu_consume_lit(buf, len, &pos, " fsid=")) {
++		return false;
++	}
++	if (!tb376fc_ngpu_consume_u64(buf, len, &pos, &fsid64) || fsid64 > UINT32_MAX) {
++		return false;
++	}
++	if (!tb376fc_ngpu_consume_lit(buf, len, &pos, " sha256=")) {
++		return false;
++	}
++	if (pos + (TB376FC_NGPU_SHA256_BYTES * 2U) + 1U != len) {
++		return false;
++	}
++	for (i = 0U; i < TB376FC_NGPU_SHA256_BYTES; i++) {
++		int hi = tb376fc_ngpu_hex_nibble(buf[pos++]);
++		int lo = tb376fc_ngpu_hex_nibble(buf[pos++]);
++		if (hi < 0 || lo < 0) {
++			return false;
++		}
++		out->sha256[i] = (uint8_t)((hi << 4) | lo);
++	}
++	if (buf[pos++] != (uint8_t)'\n' || pos != len) {
++		return false;
++	}
++	out->app_count = (uint32_t)cnt64;
++	out->cam_mode = (uint32_t)cam64;
++	out->flags_mask = (uint32_t)flg64;
++	out->apps_fsid0 = (uint32_t)fsid64;
++	return true;
++}
++
++static inline bool
++tb376fc_warm_ls_manifest_matches(
++    const uint8_t *disk_buf,
++    size_t disk_len,
++    uint32_t expected_app_count,
++    uint32_t expected_cam_mode,
++    uint32_t expected_flags_mask,
++    uint32_t expected_apps_fsid0,
++    const uint8_t expected_sha256[TB376FC_NGPU_SHA256_BYTES])
++{
++	char exp_buf[TB376FC_WARM_LS_MANIFEST_MAX_BYTES];
++	size_t exp_len;
++	Tb376fcWarmLsManifestParsed parsed;
++	uint8_t diff = 0U;
++	size_t i;
++
++	if (disk_buf == NULL || expected_sha256 == NULL) {
++		return false;
++	}
++	exp_len = tb376fc_warm_ls_manifest_format(
++	    expected_app_count, expected_cam_mode, expected_flags_mask,
++	    expected_apps_fsid0, expected_sha256, exp_buf, sizeof(exp_buf));
++	if (exp_len == 0U || disk_len != exp_len) {
++		return false;
++	}
++	if (!tb376fc_warm_ls_manifest_parse(disk_buf, disk_len, &parsed)) {
++		return false;
++	}
++	if (parsed.app_count != expected_app_count ||
++	    parsed.cam_mode != expected_cam_mode ||
++	    parsed.flags_mask != expected_flags_mask ||
++	    parsed.apps_fsid0 != expected_apps_fsid0) {
++		return false;
++	}
++	for (i = 0U; i < exp_len; i++) {
++		diff |= (uint8_t)(disk_buf[i] ^ (uint8_t)exp_buf[i]);
++	}
++	for (i = 0U; i < TB376FC_NGPU_SHA256_BYTES; i++) {
++		diff |= (uint8_t)(parsed.sha256[i] ^ expected_sha256[i]);
++	}
++	return diff == 0U;
++}
++
++static inline int
++tb376fc_warm_ls_name_cmp(const char *a, const char *b, size_t stride)
++{
++	size_t i;
++	for (i = 0U; i < stride; i++) {
++		uint8_t ca = (uint8_t)a[i];
++		uint8_t cb = (uint8_t)b[i];
++		if (ca != cb) {
++			return (ca < cb) ? -1 : 1;
++		}
++		if (ca == 0U) {
++			return 0;
++		}
++	}
++	return 0;
++}
++
++/* Freestanding in-place lexicographical sort over fixed-stride NUL-terminated names. */
++static inline void
++tb376fc_warm_ls_sort_names(char *names, size_t count, size_t stride)
++{
++	size_t i;
++	if (names == NULL || count < 2U || stride < 2U) {
++		return;
++	}
++	for (i = 1U; i < count; i++) {
++		size_t j = i;
++		while (j > 0U) {
++			char *prev = names + (j - 1U) * stride;
++			char *curr = names + j * stride;
++			size_t k;
++			if (tb376fc_warm_ls_name_cmp(prev, curr, stride) <= 0) {
++				break;
++			}
++			for (k = 0U; k < stride; k++) {
++				char tmp = prev[k];
++				prev[k] = curr[k];
++				curr[k] = tmp;
++			}
++			j--;
++		}
++	}
++}
++
++/*
++ * Validate that a LaunchServices `.csstore` database file is non-empty (>= 64 KiB)
++ * and has a non-degenerate (neither all-0x00 nor all-0xFF) 16-byte header.
++ */
++static inline bool
++tb376fc_warm_ls_csstore_header_ok(const uint8_t *hdr, size_t hdr_len, uint64_t file_size)
++{
++	uint8_t or_acc = 0x00U;
++	uint8_t and_acc = 0xFFU;
++	size_t i;
++
++	if (hdr == NULL || hdr_len < TB376FC_WARM_LS_HEADER_PROBE_BYTES ||
++	    file_size < TB376FC_WARM_LS_MIN_CSSTORE_BYTES) {
++		return false;
++	}
++	for (i = 0U; i < TB376FC_WARM_LS_HEADER_PROBE_BYTES; i++) {
++		or_acc |= hdr[i];
++		and_acc &= hdr[i];
++	}
++	return (or_acc != 0x00U) && (and_acc != 0xFFU);
++}
++
++static inline bool
++tb376fc_warm_ls_csstore_set_valid(uint32_t valid_count, uint32_t total_count)
++{
++	return (total_count > 0U) && (valid_count == total_count);
++}
++
++typedef struct Tb376fcWarmLsDecisionV2 {
++	bool                refresh_ls;
++	bool                write_manifest;
++	Tb376fcWarmLsReason reason;
++} Tb376fcWarmLsDecisionV2;
++
++static inline Tb376fcWarmLsDecisionV2
++tb376fc_decide_warm_ls_refresh_v2(
++    bool onevol_enabled,
++    bool ngpu_stamp_mismatch,
++    bool manifest_computed,
++    bool manifest_read_ok,
++    bool manifest_matches,
++    bool csstore_valid,
++    bool has_warm_ls_arg,
++    uint32_t warm_ls_arg)
++{
++	Tb376fcWarmLsDecisionV2 d;
++	d.refresh_ls = true;
++	d.write_manifest = manifest_computed && (!manifest_read_ok || !manifest_matches);
++	d.reason = TB376FC_WARM_LS_REASON_DEFAULT_SAFE;
++
++	if (!has_warm_ls_arg) {
++		return d;
++	}
++	if (warm_ls_arg != 0U) {
++		d.reason = TB376FC_WARM_LS_REASON_FORCE;
++		return d;
++	}
++	if (!onevol_enabled) {
++		d.reason = TB376FC_WARM_LS_REASON_NO_ONEVOL;
++		return d;
++	}
++	if (ngpu_stamp_mismatch) {
++		d.reason = TB376FC_WARM_LS_REASON_NGPU_MISMATCH;
++		return d;
++	}
++	if (!manifest_computed || !manifest_read_ok) {
++		d.reason = TB376FC_WARM_LS_REASON_MANIFEST_MISSING;
++		return d;
++	}
++	if (!manifest_matches) {
++		d.reason = TB376FC_WARM_LS_REASON_MANIFEST_MISMATCH;
++		return d;
++	}
++	if (!csstore_valid) {
++		d.reason = TB376FC_WARM_LS_REASON_CSSTORE_INVALID;
++		return d;
++	}
++	d.refresh_ls = false;
++	d.write_manifest = false;
++	d.reason = TB376FC_WARM_LS_REASON_HIT;
 +	return d;
 +}
 +
@@ -2220,7 +2593,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  }
  
  /* The deletable system apps (Weather, Notes, Calendar, ...) ship in the OS volume's /private/var/staged_system_apps. A restore copies
-@@ -8908,6 +9664,1984 @@
+@@ -8908,6 +9664,2257 @@
  	vnode_put(vp);
  }
  
@@ -2956,6 +3329,227 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +	kfree_data(subs, max_subs * sub_stride);
 +}
 +
++static bool __attribute__((noinline, cold))
++tb376fc_sysapps_read_manifest(
++    vfs_context_t ctx,
++    uint8_t *out_buf,
++    size_t out_cap,
++    size_t *out_len)
++{
++	vnode_t vp = NULLVP;
++	struct vnode_attr va;
++	int resid = 0;
++	bool ok = false;
++
++	if (out_buf == NULL || out_len == NULL || out_cap < TB376FC_WARM_LS_MANIFEST_MAX_BYTES) {
++		return false;
++	}
++	*out_len = 0U;
++	if (vnode_open(TB376FC_WARM_LS_MANIFEST_PATH, FREAD | O_NOFOLLOW, 0, 0, &vp, ctx) != 0 ||
++	    vp == NULLVP) {
++		return false;
++	}
++	if (vnode_isreg(vp)) {
++		VATTR_INIT(&va);
++		VATTR_WANTED(&va, va_data_size);
++		if (vnode_getattr(vp, &va, ctx) == 0 &&
++		    va.va_data_size > 0 && va.va_data_size <= TB376FC_WARM_LS_MANIFEST_MAX_BYTES) {
++			int rlen = (int)va.va_data_size;
++			if (vn_rdwr(UIO_READ, vp, (caddr_t)out_buf, rlen, 0, UIO_SYSSPACE, IO_NOAUTH,
++			    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx)) == 0 && resid == 0) {
++				*out_len = (size_t)rlen;
++				ok = true;
++			}
++		}
++	}
++	(void)vnode_close(vp, FREAD, ctx);
++	return ok;
++}
++
++static bool __attribute__((noinline, cold))
++tb376fc_sysapps_compute_ls_manifest(
++    vfs_context_t ctx,
++    uint32_t onevol_arg,
++    uint32_t *out_app_count,
++    uint32_t *out_cam_mode,
++    uint32_t *out_flags_mask,
++    uint32_t *out_apps_fsid0,
++    uint8_t out_sha256[TB376FC_NGPU_SHA256_BYTES],
++    char *out_buf,
++    size_t out_cap,
++    size_t *out_len)
++{
++	const size_t max_apps = 512U;
++	const size_t name_stride = 96U;
++	uint32_t cam_mode = 0U;
++	uint32_t sysapps_filter = 1U;
++	uint32_t wp_unhide = 0U;
++	uint32_t wp_diag = 0U;
++	uint32_t hide_dock = 1U;
++	uint32_t hide_ph = 1U;
++	uint32_t flags_mask = 0U;
++	uint32_t apps_fsid0 = 0U;
++
++	if (out_app_count != NULL) *out_app_count = 0U;
++	if (out_cam_mode != NULL) *out_cam_mode = 0U;
++	if (out_flags_mask != NULL) *out_flags_mask = 0U;
++	if (out_apps_fsid0 != NULL) *out_apps_fsid0 = 0U;
++	if (out_len != NULL) *out_len = 0U;
++	if (out_sha256 == NULL || out_buf == NULL || out_cap < TB376FC_WARM_LS_MANIFEST_MAX_BYTES) {
++		return false;
++	}
++
++	(void)PE_parse_boot_argn("tb376fc-cam", &cam_mode, sizeof(cam_mode));
++	(void)PE_parse_boot_argn("tb376fc-sysapps-filter", &sysapps_filter, sizeof(sysapps_filter));
++	(void)PE_parse_boot_argn("tb376fc-wp-unhide", &wp_unhide, sizeof(wp_unhide));
++	(void)PE_parse_boot_argn("tb376fc-wp-diag", &wp_diag, sizeof(wp_diag));
++	(void)PE_parse_boot_argn("tb376fc-hide-dockfolder", &hide_dock, sizeof(hide_dock));
++	(void)PE_parse_boot_argn("tb376fc-hide-placeholders", &hide_ph, sizeof(hide_ph));
++
++	if (sysapps_filter != 0U) flags_mask |= TB376FC_WARM_LS_FLAG_SYSAPPS_FILTER;
++	if (wp_unhide != 0U) flags_mask |= TB376FC_WARM_LS_FLAG_WP_UNHIDE;
++	if (wp_diag != 0U) flags_mask |= TB376FC_WARM_LS_FLAG_WP_DIAG;
++	if (hide_dock != 0U) flags_mask |= TB376FC_WARM_LS_FLAG_HIDE_DOCK;
++	if (hide_ph != 0U) flags_mask |= TB376FC_WARM_LS_FLAG_HIDE_PH;
++	if (onevol_arg != 0U) flags_mask |= TB376FC_WARM_LS_FLAG_ONEVOL;
++
++	vnode_t avp = NULLVP;
++	if (vnode_lookup("/Applications", 0, &avp, ctx) == 0 && avp != NULLVP) {
++		struct mount *amp = vnode_mount(avp);
++		if (amp != NULL) {
++			apps_fsid0 = (uint32_t)amp->mnt_vfsstat.f_fsid.val[0];
++		}
++		vnode_put(avp);
++	}
++
++	char *names = kalloc_data(max_apps * name_stride, Z_WAITOK);
++	if (names == NULL) {
++		return false;
++	}
++	int found = tb376fc_sysapps_list_dir("/Applications", 0, names, max_apps, name_stride,
++	    NULL, NULL, 0, ctx);
++	if (found <= 0) {
++		kfree_data(names, max_apps * name_stride);
++		return false;
++	}
++	tb376fc_warm_ls_sort_names(names, (size_t)found, name_stride);
++
++	uint32_t hdr_words[4];
++	hdr_words[0] = (uint32_t)found;
++	hdr_words[1] = cam_mode;
++	hdr_words[2] = flags_mask;
++	hdr_words[3] = apps_fsid0;
++	uint8_t hdr_le[16];
++	for (size_t w = 0U; w < 4U; w++) {
++		hdr_le[w * 4U + 0U] = (uint8_t)(hdr_words[w] & 0xFFU);
++		hdr_le[w * 4U + 1U] = (uint8_t)((hdr_words[w] >> 8) & 0xFFU);
++		hdr_le[w * 4U + 2U] = (uint8_t)((hdr_words[w] >> 16) & 0xFFU);
++		hdr_le[w * 4U + 3U] = (uint8_t)((hdr_words[w] >> 24) & 0xFFU);
++	}
++
++	SHA256_CTX sha_ctx;
++	SHA256_Init(&sha_ctx);
++	SHA256_Update(&sha_ctx, "appsls-v1\0", 10U);
++	SHA256_Update(&sha_ctx, hdr_le, sizeof(hdr_le));
++	for (int i = 0; i < found; i++) {
++		const char *nm = names + (size_t)i * name_stride;
++		size_t nl = strnlen(nm, name_stride);
++		static const uint8_t nul = 0U;
++		SHA256_Update(&sha_ctx, nm, nl);
++		SHA256_Update(&sha_ctx, &nul, 1U);
++	}
++	SHA256_Final(out_sha256, &sha_ctx);
++	kfree_data(names, max_apps * name_stride);
++
++	size_t flen = tb376fc_warm_ls_manifest_format(
++	    (uint32_t)found, cam_mode, flags_mask, apps_fsid0, out_sha256, out_buf, out_cap);
++	if (flen == 0U) {
++		return false;
++	}
++	if (out_app_count != NULL) *out_app_count = (uint32_t)found;
++	if (out_cam_mode != NULL) *out_cam_mode = cam_mode;
++	if (out_flags_mask != NULL) *out_flags_mask = flags_mask;
++	if (out_apps_fsid0 != NULL) *out_apps_fsid0 = apps_fsid0;
++	if (out_len != NULL) *out_len = flen;
++	return true;
++}
++
++static void __attribute__((noinline, cold))
++tb376fc_sysapps_probe_csstore_in_dir(
++    const char *dir_path,
++    uint32_t *out_valid,
++    uint32_t *out_total,
++    vfs_context_t ctx)
++{
++	const size_t max_names = 16U;
++	const size_t name_stride = 96U;
++	char *names = kalloc_data(max_names * name_stride, Z_WAITOK);
++	char *fullpath = kalloc_data(384U, Z_WAITOK);
++	if (names == NULL || fullpath == NULL) {
++		if (fullpath != NULL) kfree_data(fullpath, 384U);
++		if (names != NULL) kfree_data(names, max_names * name_stride);
++		return;
++	}
++	int found = tb376fc_sysapps_list_dir(dir_path, 0, names, max_names, name_stride,
++	    "LaunchServices", ".csstore", 0, ctx);
++	for (int i = 0; i < found; i++) {
++		int n = snprintf(fullpath, 384U, "%s/%s", dir_path, names + (size_t)i * name_stride);
++		if (n <= 0 || (size_t)n >= 384U) {
++			continue;
++		}
++		(*out_total)++;
++		vnode_t vp = NULLVP;
++		if (vnode_open(fullpath, FREAD | O_NOFOLLOW, 0, 0, &vp, ctx) != 0 || vp == NULLVP) {
++			continue;
++		}
++		if (vnode_isreg(vp)) {
++			off_t sz = 0;
++			if (vnode_size(vp, &sz, ctx) == 0 && sz >= (off_t)TB376FC_WARM_LS_MIN_CSSTORE_BYTES) {
++				uint8_t hdr[TB376FC_WARM_LS_HEADER_PROBE_BYTES];
++				int resid = 0;
++				if (vn_rdwr(UIO_READ, vp, (caddr_t)hdr, (int)sizeof(hdr), 0, UIO_SYSSPACE,
++				    IO_NOAUTH | IO_UNIT, vfs_context_ucred(ctx), &resid,
++				    vfs_context_proc(ctx)) == 0 &&
++				    resid == 0 &&
++				    tb376fc_warm_ls_csstore_header_ok(hdr, sizeof(hdr), (uint64_t)sz)) {
++					(*out_valid)++;
++				}
++			}
++		}
++		(void)vnode_close(vp, FREAD, ctx);
++	}
++	kfree_data(fullpath, 384U);
++	kfree_data(names, max_names * name_stride);
++}
++
++static void __attribute__((noinline, cold))
++tb376fc_sysapps_probe_csstore_root(
++    const char *parent_dir,
++    uint32_t *out_valid,
++    uint32_t *out_total,
++    vfs_context_t ctx)
++{
++	const size_t max_subs = 128U;
++	const size_t sub_stride = 64U;
++	char *subs = kalloc_data(max_subs * sub_stride, Z_WAITOK);
++	char *sub_path = kalloc_data(384U, Z_WAITOK);
++	if (subs == NULL || sub_path == NULL) {
++		if (sub_path != NULL) kfree_data(sub_path, 384U);
++		if (subs != NULL) kfree_data(subs, max_subs * sub_stride);
++		return;
++	}
++	int found = tb376fc_sysapps_list_dir(parent_dir, 0, subs, max_subs, sub_stride, NULL, NULL, 1, ctx);
++	for (int i = 0; i < found; i++) {
++		int n = snprintf(sub_path, 384U, "%s/%s/Library/Caches",
++		    parent_dir, subs + (size_t)i * sub_stride);
++		if (n > 0 && (size_t)n < 384U) {
++			tb376fc_sysapps_probe_csstore_in_dir(sub_path, out_valid, out_total, ctx);
++		}
++	}
++	kfree_data(sub_path, 384U);
++	kfree_data(subs, max_subs * sub_stride);
++}
++
 +static void __attribute__((noinline, cold))
 +tb376fc_sysapps_refresh_caches(proc_t p, user_addr_t scratch, int ngpu_stamp_mismatch)
 +{
@@ -2969,31 +3563,74 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +
 +	static const char p9_fsid_marker[] = "/private/var/ngpu/p9-apps-fsid-ls-1";
 +	static const char onevol_marker[] = TB376FC_ONEVOL_LS_MARKER_PATH;
++	static const char manifest_path[] = TB376FC_WARM_LS_MANIFEST_PATH;
 +	uint32_t onevol_arg = 1U;
 +	(void)PE_parse_boot_argn("tb376fc-union-onevol", &onevol_arg, sizeof(onevol_arg));
 +	uint32_t force_rebuild = 0U;
 +	(void)PE_parse_boot_argn("tb376fc-sysapps-rebuild", &force_rebuild, sizeof(force_rebuild));
++
++	uint32_t app_count = 0U;
++	uint32_t cam_mode = 0U;
++	uint32_t flags_mask = 0U;
++	uint32_t apps_fsid0 = 0U;
++	uint8_t exp_sha[TB376FC_NGPU_SHA256_BYTES];
++	char exp_manifest[TB376FC_WARM_LS_MANIFEST_MAX_BYTES];
++	size_t exp_manifest_len = 0U;
++	bool manifest_computed = tb376fc_sysapps_compute_ls_manifest(
++	    ctx, onevol_arg, &app_count, &cam_mode, &flags_mask, &apps_fsid0,
++	    exp_sha, exp_manifest, sizeof(exp_manifest), &exp_manifest_len);
++
 +	if (force_rebuild == 0U && tb376fc_sysapps_probe(marker, ctx) == 0) {
 +		/*
-+		 * unified-apps-fsid: `/Applications` bindfs (`0x00376f`) is now unified onto
-+		 * `rootvnode->v_mount` (`FSID_SYS`, `isVolume == NO`, `BIND_ROOT_INO != 2`)
-+		 * via `files-fix` (`native_union_identity`), so `lsd` registers all 251
-+		 * system apps on `rootVolumeNode` (`flags=0x12, aliasUnit=0,
-+		 * LSIsSecuredSystemContent=YES`), exempt from first-boot ephemeral purge!
-+		 *   - First TB376FC boot (`apps-onevol-ls-v1` absent): rebuild `.csstore`
-+		 *     once and write the marker.
-+		 *   - Subsequent boots (marker present & `ngpu_stamp_mismatch == 0`):
-+		 *     default `warm_ls_refresh = 0` (-24-29 s boot time!).
-+		 *   - Auto-refresh whenever `ngpu_stamp_mismatch != 0` or explicit
-+		 *     kill-switch `tb376fc-warm-ls-refresh=1`.
++		 * Warm-boot LaunchServices `.csstore` policy:
++		 *   - `/Applications` is currently mounted as a separate non-root `bindfs` volume
++		 *     (`f_fsid` minor `0x00376f`, `BIND_ROOT_INO=2`). Unconditional `warm_ls=0`
++		 *     previously triggered empty Home Screen icons on visual verification when
++		 *     `lsd` purged non-root volume entries without rebuilding `.csstore`.
++		 *   - Default (`tb376fc-warm-ls-refresh` omitted): keeps `refresh_ls = true`
++		 *     (`reason=default-safe`, zero risk of empty icons) while maintaining
++		 *     `/private/var/ngpu/apps-ls-manifest.stamp` for the current `/Applications`
++		 *     + `tb376fc-cam` + filter + `fsid` set.
++		 *   - Opt-in guarded skip (`tb376fc-warm-ls-refresh=0`): skips `.csstore` unlink
++		 *     (`reason=hit`) ONLY if `onevol != 0`, `ngpu_stamp_mismatch == 0`, the on-disk
++		 *     `/Applications` + `tb376fc-cam` manifest SHA-256 matches, AND every existing
++		 *     `LaunchServices*.csstore` file is non-empty (>= 64 KiB) with a valid header.
++		 *     Any app-set change (including `Camera.app` un-hide) or missing/corrupt DB
++		 *     automatically self-heals by refreshing `.csstore`.
 +		 */
 +		int need_p9_mig = (tb376fc_sysapps_probe(p9_fsid_marker, ctx) != 0) ? 1 : 0;
-+		bool has_onevol_marker = (tb376fc_sysapps_probe(onevol_marker, ctx) == 0);
 +		uint32_t warm_ls_arg = 0U;
 +		bool has_warm_ls_arg =
 +		    (PE_parse_boot_argn("tb376fc-warm-ls-refresh", &warm_ls_arg, sizeof(warm_ls_arg)) != 0);
-+		Tb376fcWarmLsDecision wdec = tb376fc_decide_warm_ls_refresh(
-+		    onevol_arg != 0U, has_onevol_marker, ngpu_stamp_mismatch != 0, has_warm_ls_arg, warm_ls_arg);
++
++		uint8_t disk_manifest[TB376FC_WARM_LS_MANIFEST_MAX_BYTES];
++		size_t disk_manifest_len = 0U;
++		bool manifest_read_ok = tb376fc_sysapps_read_manifest(
++		    ctx, disk_manifest, sizeof(disk_manifest), &disk_manifest_len);
++		bool manifest_matches = manifest_computed && manifest_read_ok &&
++		    tb376fc_warm_ls_manifest_matches(
++		        disk_manifest, disk_manifest_len,
++		        app_count, cam_mode, flags_mask, apps_fsid0, exp_sha);
++
++		uint32_t cs_valid = 0U;
++		uint32_t cs_total = 0U;
++		bool csstore_valid = false;
++		if (has_warm_ls_arg && warm_ls_arg == 0U &&
++		    onevol_arg != 0U && ngpu_stamp_mismatch == 0 && manifest_matches) {
++			tb376fc_sysapps_probe_csstore_root(
++			    "/private/var/mobile/Containers/Data/InternalDaemon", &cs_valid, &cs_total, ctx);
++			tb376fc_sysapps_probe_csstore_root(
++			    "/private/var/containers/Data/System", &cs_valid, &cs_total, ctx);
++			tb376fc_sysapps_probe_csstore_root(
++			    "/private/var/containers/Shared/SystemGroup", &cs_valid, &cs_total, ctx);
++			csstore_valid = tb376fc_warm_ls_csstore_set_valid(cs_valid, cs_total);
++		}
++
++		Tb376fcWarmLsDecisionV2 wdec = tb376fc_decide_warm_ls_refresh_v2(
++		    onevol_arg != 0U, ngpu_stamp_mismatch != 0,
++		    manifest_computed, manifest_read_ok, manifest_matches, csstore_valid,
++		    has_warm_ls_arg, warm_ls_arg);
++
 +		int warm_ls = 0;
 +		if (wdec.refresh_ls) {
 +			tb376fc_sysapps_scan_containers(p, scratch, "/private/var/mobile/Containers/Data/InternalDaemon",
@@ -3007,13 +3644,17 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +			(void)native_gpu_addon_parents(p, scratch, p9_fsid_marker);
 +			(void)native_gpu_addon_write(p9_fsid_marker, (const uint8_t *)"1\n", 2, 0644, ctx);
 +		}
-+		if (wdec.write_onevol_marker) {
-+			(void)native_gpu_addon_parents(p, scratch, onevol_marker);
-+			(void)native_gpu_addon_write(onevol_marker, (const uint8_t *)"1\n", 2, 0644, ctx);
++		int mf_werr = 0;
++		if (wdec.write_manifest && exp_manifest_len > 0U) {
++			(void)native_gpu_addon_parents(p, scratch, manifest_path);
++			mf_werr = native_gpu_addon_write(
++			    manifest_path, (const uint8_t *)exp_manifest, exp_manifest_len, 0644, ctx);
 +		}
 +		tb376fc_sysapps_cache_status = -2;
-+		printf("[tb376fc-sysapps] cache-refresh status=already-done warm_ls=%d TB376FC_mig=%d ngpu_mm=%d onevol=%u\n",
-+		    warm_ls, wdec.write_onevol_marker ? 1 : 0, ngpu_stamp_mismatch != 0 ? 1 : 0, onevol_arg);
++		printf("[tb376fc-sysapps] cache-refresh status=already-done warm_ls=%d reason=%s ngpu_mm=%d onevol=%u apps=%u cam=%u mf=%d/%d(w=%d) cs=%u/%u\n",
++		    warm_ls, tb376fc_warm_ls_reason_str(wdec.reason), ngpu_stamp_mismatch != 0 ? 1 : 0,
++		    onevol_arg, app_count, cam_mode, manifest_read_ok ? 1 : 0, manifest_matches ? 1 : 0,
++		    wdec.write_manifest ? (mf_werr == 0 ? 1 : -mf_werr) : 0, cs_valid, cs_total);
 +		return;
 +	}
 +	int ls_removed = 0;
@@ -3049,9 +3690,14 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +	if (onevol_arg != 0U) {
 +		(void)native_gpu_addon_write(onevol_marker, (const uint8_t *)"1\n", 2, 0644, ctx);
 +	}
++	if (manifest_computed && exp_manifest_len > 0U) {
++		(void)native_gpu_addon_write(
++		    manifest_path, (const uint8_t *)exp_manifest, exp_manifest_len, 0644, ctx);
++	}
 +	tb376fc_sysapps_cache_status = (werr == 0) ? (ls_removed + mi_removed + bundle_ph_removed) : -werr;
-+	printf("[tb376fc-sysapps] cache-refresh status=%d ls=%d mi=%d bundle_ph=%d ix=%d asd=%d icon_reset=%d force=%u\n",
-+	    werr, ls_removed, mi_removed, bundle_ph_removed, ix_removed, asd_removed, icon_reset, force_rebuild);
++	printf("[tb376fc-sysapps] cache-refresh status=%d ls=%d mi=%d bundle_ph=%d ix=%d asd=%d icon_reset=%d force=%u apps=%u cam=%u\n",
++	    werr, ls_removed, mi_removed, bundle_ph_removed, ix_removed, asd_removed, icon_reset, force_rebuild,
++	    app_count, cam_mode);
 +}
 +
 +/* =========================================================================
@@ -4205,7 +4851,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  static int
  native_owner_data_prepare(proc_t p, user_addr_t scratch)
  {
-@@ -8936,6 +11670,8 @@
+@@ -8936,6 +11943,8 @@
  	native_owner_data_seed_size = size;
  	native_owner_data_stage = 1;
  	strlcpy(native_owner_data_device_path, device_path, sizeof(native_owner_data_device_path));
@@ -4214,7 +4860,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	uint8_t payload[0x150] = {0};
  	user64_addr_t spec = scratch + 0x160;
  	uint16_t mode = 1;
-@@ -8966,8 +11702,21 @@
+@@ -8966,8 +11975,21 @@
  	if (actual != device || (vfs_flags(data_mount) & MNT_RDONLY) ||
  	    strcmp(vfs_statfs(data_mount)->f_fstypename, "apfs")) error = EINVAL;
  	if (!error) native_owner_data_stage = 4;
@@ -4237,7 +4883,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  done:
  	if (data_root) vnode_put(data_root);
  	native_owner_data_status = error;
-@@ -8975,6 +11724,417 @@
+@@ -8975,6 +11997,417 @@
  }
  #endif
  
@@ -4655,7 +5301,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  static int
  load_init_program_at_path(proc_t p, user_addr_t scratch_addr, const char* path, user_addr_t envp)
  {
-@@ -9129,6 +12289,17 @@
+@@ -9129,6 +12562,17 @@
  	int data_error = native_owner_data_prepare(p, (user_addr_t)scratch_addr);
  	boot_progress_stage("Data mount returned");
  	if (data_error) panic("offline scratch Data mount failed: %d", data_error);
@@ -4673,7 +5319,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  #if defined(XNU_BOOT_PROGRESS) && XNU_BOOT_PROGRESS
  	extern int sheng_boot_watchdog_policy(void *, uint64_t);
  	boot_progress_stage("temporary watchdog launch policy enter");
-@@ -9663,7 +12834,10 @@
+@@ -9663,7 +13107,10 @@
  	 * which is unexpected but security framework does not
  	 * approve of exec, kill and return immediately.
  	 */
@@ -4684,7 +5330,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  		boot_progress_process_stage(proc_getpid(p),p->p_name,"exec MAC policy REFUSED");
  		KERNEL_DEBUG_CONSTANT(BSDDBG_CODE(DBG_BSD_PROC, BSD_PROC_EXITREASON_CREATE) | DBG_FUNC_NONE,
  		    proc_getpid(p), OS_REASON_EXEC, EXEC_EXIT_REASON_SECURITY_POLICY, 0, 0);
-@@ -9674,6 +12848,10 @@
+@@ -9674,6 +13121,10 @@
  	}
  
  	if (imgp->ip_cs_error != OS_REASON_NULL) {
@@ -4695,7 +5341,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  		signature_failure_reason = imgp->ip_cs_error;
  		imgp->ip_cs_error = OS_REASON_NULL;
  		error = EACCES;
-@@ -9683,6 +12861,8 @@
+@@ -9683,6 +13134,8 @@
  	/* call the launch constraints hook */
  	os_reason_t launch_constraint_reason;
  	if ((error = mac_proc_check_launch_constraints(p, imgp, &launch_constraint_reason)) != 0) {
@@ -4704,7 +5350,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  		signature_failure_reason = launch_constraint_reason;
  		goto done;
  	}
-@@ -10146,3 +13326,145 @@
+@@ -10146,3 +13599,145 @@
      CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
      0, 0, sysctl_is_mte_enabled, "I", "Return whether MTE is enabled");
  #endif /* HAS_MTE && (DEBUG || DEVELOPMENT) */
