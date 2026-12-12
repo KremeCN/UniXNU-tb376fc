@@ -475,10 +475,16 @@ extern "C" int tb376fc_usb_ncm_net_start(void) {
         return TB376FC_USBNCM_OK;
     }
     Tb376fcUsbNcmEngine *ncm = tb376fc_usb_ncm_get_engine();
-    if (!ncm || !ncm->initialized) return TB376FC_USBNCM_ERR_STATE;
+    if (!ncm || !ncm->initialized) {
+        __atomic_store_n(&gEn0Started, 0u, __ATOMIC_RELEASE);
+        return TB376FC_USBNCM_ERR_STATE;
+    }
 
     gEn0TxLock = IOLockAlloc();
-    if (!gEn0TxLock) return TB376FC_USBNCM_ERR_NOMEM;
+    if (!gEn0TxLock) {
+        __atomic_store_n(&gEn0Started, 0u, __ATOMIC_RELEASE);
+        return TB376FC_USBNCM_ERR_NOMEM;
+    }
 
     const bool wifiYield = queryWifiYieldMode();
     gWifiYieldMode = wifiYield ? 1u : 0u;
@@ -506,7 +512,12 @@ extern "C" int tb376fc_usb_ncm_net_start(void) {
     init.broadcast_len = ETHER_ADDR_LEN;
 
     ifnet_t ifp = nullptr;
-    if (ifnet_allocate_extended(&init, &ifp) != 0 || !ifp) return TB376FC_USBNCM_ERR_NOMEM;
+    if (ifnet_allocate_extended(&init, &ifp) != 0 || !ifp) {
+        IOLockFree(gEn0TxLock);
+        gEn0TxLock = nullptr;
+        __atomic_store_n(&gEn0Started, 0u, __ATOMIC_RELEASE);
+        return TB376FC_USBNCM_ERR_NOMEM;
+    }
     (void)ifnet_set_mtu(ifp, 1500u);
     (void)ifnet_set_hdrlen(ifp, ETHER_HDR_LEN);
     (void)ifnet_set_addrlen(ifp, ETHER_ADDR_LEN);
@@ -514,6 +525,9 @@ extern "C" int tb376fc_usb_ncm_net_start(void) {
     (void)ifnet_set_flags(ifp, IFF_BROADCAST | IFF_SIMPLEX | IFF_MULTICAST | IFF_RUNNING, 0xffffu);
     if (ifnet_attach(ifp, nullptr) != 0) {
         ifnet_release(ifp);
+        IOLockFree(gEn0TxLock);
+        gEn0TxLock = nullptr;
+        __atomic_store_n(&gEn0Started, 0u, __ATOMIC_RELEASE);
         return TB376FC_USBNCM_ERR_STATE;
     }
     (void)ifnet_set_lladdr(ifp, ncm->deviceMac, ETHER_ADDR_LEN);

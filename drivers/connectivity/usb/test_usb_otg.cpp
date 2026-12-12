@@ -1124,6 +1124,66 @@ void testMscBlockSizeAndDualMouseCompositeGuards() {
     std::printf("[PASS] Test 6: MSC blockSize validation & dual-mouse composite hid2 pruning guards\n");
 }
 
+void testXhciScratchpadCacheFlush() {
+    struct FlushSpan {
+        uint64_t pa;
+        size_t bytes;
+        bool beforeDcbaap;
+    };
+    struct FlushCtx {
+        SimXhciHw hw;
+        std::vector<FlushSpan> flushes;
+    };
+
+    auto trackRead32 = [](void *raw, uint64_t pa, uint32_t *outVal) -> int {
+        return simXhciRead32(&static_cast<FlushCtx *>(raw)->hw, pa, outVal);
+    };
+    auto trackWrite32 = [](void *raw, uint64_t pa, uint32_t val) -> int {
+        return simXhciWrite32(&static_cast<FlushCtx *>(raw)->hw, pa, val);
+    };
+    auto trackFlush = [](void *raw, void * /*va*/, uint64_t pa, size_t bytes) {
+        auto *fc = static_cast<FlushCtx *>(raw);
+        fc->flushes.push_back({pa, bytes, fc->hw.dcbaap == 0ULL});
+    };
+
+    for (uint32_t spCount : {2U, 4U}) {
+        FlushCtx fc;
+        fc.hw.maxScratchpads = spCount;
+        std::vector<uint8_t> arena(TB376FC_XHCI_DMA_ARENA_BYTES, 0x5AU);
+        fc.hw.dmaVirt = arena.data();
+        fc.hw.dmaPhys = 0x84000000ULL;
+        fc.hw.dmaSize = TB376FC_XHCI_DMA_ARENA_BYTES;
+
+        Tb376fcOtgMmioOps ops = {&fc, trackRead32, trackWrite32, nullptr, nullptr, trackFlush};
+        Tb376fcOtgDmaArena dma = {fc.hw.dmaVirt, fc.hw.dmaPhys, fc.hw.dmaSize};
+        Tb376fcOtgBootConfig cfg = {false, false, true, false, 1000U};
+        Tb376fcOtgController ctrl;
+        tb376fc_usb_otg_controller_init(&ctrl, &cfg);
+
+        Tb376fcOtgSpmiSnapshot rdSnap;
+        std::memset(&rdSnap, 0, sizeof(rdSnap));
+        rdSnap.valid = true; rdSnap.attached = true;
+        rdSnap.polarity = TB376FC_OTG_CC_CC1; rdSnap.role = TB376FC_OTG_ROLE_SOURCE_DFP;
+        Tb376fcOtgDwc3RoSnapshot dwc3Snap;
+        REQUIRE(tb376fc_usb_otg_dwc3_probe_ro(&ops, &dwc3Snap) == TB376FC_OTG_OK);
+        tb376fc_usb_otg_eval_drd_policy(&ctrl, &rdSnap, nullptr, &dwc3Snap);
+        REQUIRE(tb376fc_usb_otg_enter_host_mode(&ctrl, &ops, &dma) == TB376FC_OTG_OK);
+
+        const uint64_t spBase = dma.physBase + 0xc000ULL;
+        const size_t spBytes = static_cast<size_t>(spCount) * 4096U;
+        bool flushedScratchBeforeDcbaap = false;
+        for (const auto &fl : fc.flushes) {
+            if (fl.beforeDcbaap && fl.pa <= spBase && (fl.pa + fl.bytes) >= (spBase + spBytes)) {
+                flushedScratchBeforeDcbaap = true;
+                break;
+            }
+        }
+        REQUIRE(flushedScratchBeforeDcbaap);
+        REQUIRE(tb376fc_usb_otg_exit_host_mode(&ctrl, &ops) == TB376FC_OTG_OK);
+    }
+    std::printf("[PASS] Test 7: xHCI scratchpad DMA pages cache-flushed before DCBAAP\n");
+}
+
 } // namespace
 
 int main() {
@@ -1133,6 +1193,7 @@ int main() {
     testPcCableHardLatchSafety();
     testXhciHostAndMalformedDescs();
     testMscBlockSizeAndDualMouseCompositeGuards();
+    testXhciScratchpadCacheFlush();
     std::printf("[ALL PASS] test_usb_otg complete (%d assertions, 0 failures)\n", gAssertions);
     return 0;
 }

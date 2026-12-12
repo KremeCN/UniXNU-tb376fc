@@ -1117,6 +1117,7 @@ static int ncmIntKickIfPending(Tb376fcDwc3Engine *engine) {
         static_cast<uint32_t>(engine->ncmIntTrbPhys & 0xffffffffull), 0u, &cmdOut);
     if (rc != TB376FC_USB_OK) {
         trb->ctrl &= ~TB376FC_DWC3_TRB_HWO;
+        doCacheFlush(&engine->ops, trb, engine->ncmIntTrbPhys, sizeof(Tb376fcDwc3Trb));
         return rc;
     }
     engine->ncmIntRscIdx = static_cast<uint8_t>((cmdOut >> TB376FC_DWC3_DEPCMD_PARAM_SHIFT) & TB376FC_DWC3_DEPCMD_PARAM_MASK);
@@ -1327,6 +1328,7 @@ static int bulkKickIfIdle(Tb376fcDwc3Engine *engine, uint32_t phyEp) {
         &cmdOut);
     if (rc != TB376FC_USB_OK) {
         trb->ctrl &= ~TB376FC_DWC3_TRB_HWO;
+        doCacheFlush(&engine->ops, trb, trbPhys, sizeof(Tb376fcDwc3Trb));
         return rc;
     }
 
@@ -1415,6 +1417,9 @@ static int handleEp0Setup(Tb376fcDwc3Engine *engine) {
     // CDC-NCM Class Interface requests on IF 2
     if (reqType == 0x20u && recipient == 0x01u && (s->wIndex & 0xffu) == 2u) {
         if (dirIn) {
+            if (s->wLength == 0u) {
+                return ep0StallAndRearm(engine);
+            }
             uint32_t outLen = 0u;
             zeroBytes(engine->ep0DataVirt, TB376FC_USB_EP0_MAX_DATA_BYTES);
             if (tb376fc_usb_ncm_handle_ep0(s, nullptr, 0u, engine->ep0DataVirt, TB376FC_USB_EP0_MAX_DATA_BYTES, &outLen) != 0) {
@@ -1517,6 +1522,9 @@ static int handleEp0Setup(Tb376fcDwc3Engine *engine) {
             if (cfgVal == 0u) {
                 (void)disableBulkEndpoints(engine);
             } else if (cfgVal == 1u) {
+                if (engine->configured) {
+                    (void)disableBulkEndpoints(engine);
+                }
                 int rc = configureBulkEndpoints(engine);
                 if (rc != TB376FC_USB_OK) {
                     return rc;
@@ -2033,6 +2041,7 @@ static int submitBulkInternal(
         return TB376FC_USB_ERR_BUSY;
     }
 
+    const bool wasActive = ep->xferActive;
     const uint32_t slot = ep->queuedTail;
     ep->pending[slot].inUse = true;
     ep->pending[slot].bufVirt = bufVirt;
@@ -2042,7 +2051,17 @@ static int submitBulkInternal(
     ep->queuedTail = (slot + 1u) % TB376FC_USB_BULK_RING_SLOTS;
     ep->queuedCount += 1u;
 
-    return bulkKickIfIdle(engine, phyEp);
+    rc = bulkKickIfIdle(engine, phyEp);
+    if (rc != TB376FC_USB_OK && !wasActive) {
+        ep->pending[slot].inUse = false;
+        ep->pending[slot].bufVirt = nullptr;
+        ep->pending[slot].bufPhys = 0ull;
+        ep->pending[slot].requestedBytes = 0u;
+        ep->pending[slot].tag = 0u;
+        ep->queuedTail = slot;
+        ep->queuedCount -= 1u;
+    }
+    return rc;
 }
 
 }  // namespace
@@ -2852,12 +2871,15 @@ extern "C" Tb376fcDwc3Engine *tb376fc_dwc3_get_engine(void) {
 }
 
 static volatile uint32_t gUsbPollThreadRunning = 0u;
+static volatile uint32_t gUsbPollThreadAlive = 0u;
 static volatile uint32_t gUsbVbusSuspendedFlag = 0u;
+static volatile uint32_t gUsbHostOwned = 0u;
 static Tb376fcUsbVbusFsm gUsbVbusFsm;
 
 extern "C" uint32_t tb376fc_usb_is_suspended(void) {
     return __atomic_load_n(&gUsbVbusSuspendedFlag, __ATOMIC_ACQUIRE) ? 1u : 0u;
 }
+static IOLock *gUsbEngineLock = nullptr;
 static IOLock *gUsbPollSleepLock = nullptr;
 static volatile uint32_t gUsbPollWakePending = 0u;
 static uint32_t gUsbPollWakeToken = 0u;
@@ -2876,6 +2898,9 @@ __attribute__((weak)) void tb376fc_ufs_persist_wake(void) {}
 }
 
 static uint32_t sampleUsbOtgHostActive(void) {
+    if (__atomic_load_n(&gUsbHostOwned, __ATOMIC_ACQUIRE) != 0u) {
+        return 1u;
+    }
     if (&tb376fc_usb_otg_host_active == nullptr) {
         return 0u;
     }
@@ -2934,10 +2959,7 @@ static uint64_t usbElapsedNs(uint64_t nowTicks, uint64_t startTicks) {
 
 static void sampleUsbVbusTelemetry(Tb376fcUsbVbusSample *outSample) {
     zeroBytes(outSample, sizeof(*outSample));
-    const uint32_t otgHost = (&tb376fc_usb_otg_host_active != nullptr)
-                                 ? __atomic_load_n(&tb376fc_usb_otg_host_active, __ATOMIC_ACQUIRE)
-                                 : 0u;
-    outSample->otg_host_active = (otgHost != 0u) ? 1u : 0u;
+    outSample->otg_host_active = sampleUsbOtgHostActive();
     if (&tb376fc_pwr_last_source == nullptr ||
         &tb376fc_pwr_last_usb_online == nullptr ||
         &tb376fc_pwr_update_count == nullptr) {
@@ -2953,6 +2975,57 @@ static void sampleUsbVbusTelemetry(Tb376fcUsbVbusSample *outSample) {
         outSample->has_vbus_mv = 0u;
         outSample->usb_vbus_mv = (online != 0u) ? 5000u : 0u;
     }
+}
+
+static int dwc3UsbPollLocked(void) {
+    if (!gUsbEngine.initialized || !gUsbEngine.running) {
+        return TB376FC_USB_ERR_DISABLED;
+    }
+    if (__atomic_load_n(&gUsbVbusSuspendedFlag, __ATOMIC_ACQUIRE) != 0u ||
+        sampleUsbOtgHostActive() != 0u) {
+        return TB376FC_USB_OK;
+    }
+    uint32_t processed = 0u;
+    const int rc = tb376fcDwc3PollEvents(&gUsbEngine, &processed);
+    syncEngineTelemetry(gUsbEngine);
+    if (rc == TB376FC_USB_ERR_SMMU_FAULT) {
+        gUsbCtx.allowWrites = false;
+    }
+    return rc;
+}
+
+extern "C" void tb376fc_dwc3_usb_host_enter_quiesce(void) {
+    __atomic_store_n(&gUsbHostOwned, 1u, __ATOMIC_SEQ_CST);
+    IOLock *engLk = __atomic_load_n(&gUsbEngineLock, __ATOMIC_ACQUIRE);
+    if (engLk != nullptr) {
+        IOLockLock(engLk);
+        IOLockUnlock(engLk);
+    }
+}
+
+extern "C" int tb376fc_dwc3_usb_host_exit_recover(bool doSoftReset) {
+    IOLock *engLk = __atomic_load_n(&gUsbEngineLock, __ATOMIC_ACQUIRE);
+    if (engLk != nullptr) {
+        IOLockLock(engLk);
+    }
+    int rc = 0;
+    if (doSoftReset) {
+        if (gUsbEngine.initialized && !gUsbEngine.faulted) {
+            rc = tb376fcDwc3SoftReset(&gUsbEngine);
+            syncEngineTelemetry(gUsbEngine);
+            if (rc == TB376FC_USB_ERR_SMMU_FAULT) {
+                gUsbCtx.allowWrites = false;
+            }
+        } else {
+            rc = -1;
+        }
+    }
+    __atomic_store_n(&gUsbHostOwned, 0u, __ATOMIC_RELEASE);
+    if (engLk != nullptr) {
+        IOLockUnlock(engLk);
+    }
+    usbPollWake();
+    return rc;
 }
 
 static void usbPollThreadEntry(void * /*param*/, wait_result_t /*wr*/) {
@@ -3001,8 +3074,18 @@ static void usbPollThreadEntry(void * /*param*/, wait_result_t /*wr*/) {
     uint32_t s2LogCount = 0u;
     static char hbLine[240];
 
-    while (__atomic_load_n(&gUsbPollThreadRunning, __ATOMIC_ACQUIRE) != 0u &&
-           gUsbEngine.initialized && gUsbEngine.running && !gUsbEngine.faulted) {
+    while (__atomic_load_n(&gUsbPollThreadRunning, __ATOMIC_ACQUIRE) != 0u) {
+        IOLock *engLk = __atomic_load_n(&gUsbEngineLock, __ATOMIC_ACQUIRE);
+        if (engLk != nullptr) {
+            IOLockLock(engLk);
+        }
+        if (!gUsbEngine.initialized || !gUsbEngine.running || gUsbEngine.faulted) {
+            if (engLk != nullptr) {
+                IOLockUnlock(engLk);
+            }
+            break;
+        }
+        bool stopOnFault = false;
         // Track A1 Tier-2A: QSCRATCH VBUS-tracking & DWC3 PHY suspend/resume (when enabled).
         if (gUsbVbusFsm.enabled != 0u) {
             Tb376fcUsbVbusSample vbusSample;
@@ -3041,7 +3124,7 @@ static void usbPollThreadEntry(void * /*param*/, wait_result_t /*wr*/) {
                     IOLog("[tb376fc-usb][vbus] suspend stopped on SMMU fault sgfsr=0x%x cbfsr=0x%x\n",
                           static_cast<unsigned>(gUsbEngine.lastSgfsr),
                           static_cast<unsigned>(gUsbEngine.lastCbFsr));
-                    break;
+                    stopOnFault = true;
                 } else {
                     IOLog("[tb376fc-usb][vbus] WARN suspend failed rc=%d errs=%u\n",
                           sRc, static_cast<unsigned>(gUsbVbusFsm.suspend_err_count));
@@ -3074,12 +3157,18 @@ static void usbPollThreadEntry(void * /*param*/, wait_result_t /*wr*/) {
                     IOLog("[tb376fc-usb][vbus] resume stopped on SMMU fault sgfsr=0x%x cbfsr=0x%x\n",
                           static_cast<unsigned>(gUsbEngine.lastSgfsr),
                           static_cast<unsigned>(gUsbEngine.lastCbFsr));
-                    break;
+                    stopOnFault = true;
                 } else {
                     IOLog("[tb376fc-usb][vbus] WARN resume failed rc=%d errs=%u\n",
                           rRc, static_cast<unsigned>(gUsbVbusFsm.resume_err_count));
                 }
             }
+        }
+        if (stopOnFault) {
+            if (engLk != nullptr) {
+                IOLockUnlock(engLk);
+            }
+            break;
         }
 
         const bool usbSuspended = (gUsbVbusFsm.enabled != 0u &&
@@ -3130,7 +3219,7 @@ static void usbPollThreadEntry(void * /*param*/, wait_result_t /*wr*/) {
             }
         }
         if (devicePollAllowed) {
-            const int rc = tb376fc_dwc3_usb_poll();
+            const int rc = dwc3UsbPollLocked();
             if (tb376fc_usb_connected != lastConn || tb376fc_usb_configured != lastCfg ||
                 tb376fc_usb_speed != lastSpd || gUsbEngine.ncmDataAlt != lastAlt ||
                 gUsbEngine.ncmCtrlCount != lastCtrl || gUsbEngine.ncmIntSentCount != lastInt) {
@@ -3158,10 +3247,10 @@ static void usbPollThreadEntry(void * /*param*/, wait_result_t /*wr*/) {
                 IOLog("[tb376fc-usb] poll stopped on SMMU fault sgfsr=0x%x cbfsr=0x%x\n",
                       static_cast<unsigned>(gUsbEngine.lastSgfsr),
                       static_cast<unsigned>(gUsbEngine.lastCbFsr));
-                break;
+                stopOnFault = true;
             }
 
-            if (__atomic_load_n(&tb376fc_p3_usb_bind_ready, __ATOMIC_ACQUIRE) != 0u) {
+            if (!stopOnFault && __atomic_load_n(&tb376fc_p3_usb_bind_ready, __ATOMIC_ACQUIRE) != 0u) {
                 if (!routerInit) {
                     tb376fcUsbBulkRouterInit(&gUsbBulkRouter);
                     routerInit = true;
@@ -3182,7 +3271,7 @@ static void usbPollThreadEntry(void * /*param*/, wait_result_t /*wr*/) {
                 }
             }
 
-            if (dbgBound) {
+            if (!stopOnFault && dbgBound) {
                 const uint64_t hbNowTicks = mach_absolute_time();
                 if (gUsbEngine.configured && usbHbMs != 0u) {
                     const uint64_t hbElapsedMs = tb376fc_usb_ns_to_ms(usbElapsedNs(hbNowTicks, lastHbTicks));
@@ -3222,9 +3311,18 @@ static void usbPollThreadEntry(void * /*param*/, wait_result_t /*wr*/) {
                 }
                 (void)tb376fc_usb_dbg_poll();
             }
-            if (ncmBound && !ncmGated) {
+            if (!stopOnFault && ncmBound && !ncmGated) {
                 tb376fc_usb_ncm_net_poll();
             }
+        }
+        const uint32_t curEvts = gUsbEngine.eventsProcessed;
+        const bool engConfigured = gUsbEngine.configured;
+        const uint32_t vbusEnabled = gUsbVbusFsm.enabled;
+        if (engLk != nullptr) {
+            IOLockUnlock(engLk);
+        }
+        if (stopOnFault) {
+            break;
         }
         // Unconditional USB CMD_REBOOT (0x85 "RBT1") + tb376fc-loop-timeout failsafe:
         // Works even if BT and GPU/autoloop never start or USB is VBUS-suspended!
@@ -3243,13 +3341,18 @@ static void usbPollThreadEntry(void * /*param*/, wait_result_t /*wr*/) {
                       static_cast<unsigned long long>(elapsedSec));
                 if (devicePollAllowed) {
                     for (uint32_t drain = 0u; drain < 40u; ++drain) {
-                        if (sampleUsbOtgHostActive() != 0u) {
-                            IOSleep(10);
-                            continue;
+                        if (engLk != nullptr) {
+                            IOLockLock(engLk);
                         }
-                        (void)tb376fc_dwc3_usb_poll();
-                        if (dbgBound) {
-                            (void)tb376fc_usb_dbg_poll();
+                        if (sampleUsbOtgHostActive() == 0u &&
+                            gUsbEngine.initialized && gUsbEngine.running && !gUsbEngine.faulted) {
+                            (void)dwc3UsbPollLocked();
+                            if (dbgBound) {
+                                (void)tb376fc_usb_dbg_poll();
+                            }
+                        }
+                        if (engLk != nullptr) {
+                            IOLockUnlock(engLk);
                         }
                         IOSleep(10);
                     }
@@ -3268,7 +3371,6 @@ static void usbPollThreadEntry(void * /*param*/, wait_result_t /*wr*/) {
         bool active = false;
         bool dbgRxActive = false;
         if (devicePollAllowed) {
-            const uint32_t curEvts = gUsbEngine.eventsProcessed;
             const uint64_t curDbgTx = tb376fc_usb_dbg_tx_frames;
             const uint64_t curDbgRx = tb376fc_usb_dbg_rx_cmds;
             const uint64_t curNcmRx = tb376fc_ncm_en0_rx_pkts;
@@ -3294,19 +3396,20 @@ static void usbPollThreadEntry(void * /*param*/, wait_result_t /*wr*/) {
         const uint32_t sleepMs = otgHostActive
             ? TB376FC_USB_VBUS_SUSPENDED_POLL_MS
             : tb376fc_usb_vbus_compute_poll_sleep_ms_s2idle(
-                  gUsbVbusFsm.enabled,
+                  vbusEnabled,
                   usbSuspended ? 1u : 0u,
                   usbAdaptive,
-                  gUsbEngine.configured ? 1u : 0u,
+                  engConfigured ? 1u : 0u,
                   s2StatePost,
                   active ? 1u : 0u,
                   dbgRxActive ? 1u : 0u,
                   &quietMs,
                   lastSleepMs);
         lastSleepMs = sleepMs;
-        usbPollSleepMs(sleepMs, s2AsleepPost && devicePollAllowed && (gUsbVbusFsm.enabled != 0u));
+        usbPollSleepMs(sleepMs, s2AsleepPost && devicePollAllowed && (vbusEnabled != 0u));
     }
     __atomic_store_n(&gUsbPollThreadRunning, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gUsbPollThreadAlive, 0u, __ATOMIC_RELEASE);
     thread_terminate(current_thread());
 }
 
@@ -3314,6 +3417,9 @@ extern "C" int tb376fc_dwc3_usb_start(void) {
     uint32_t enable = 0u;
     if (!PE_parse_boot_argn("tb376fc-usb", &enable, sizeof(enable)) || enable != 1u) {
         return TB376FC_USB_ERR_DISABLED;
+    }
+    if (__atomic_load_n(&gUsbPollThreadAlive, __ATOMIC_ACQUIRE) != 0u) {
+        return TB376FC_USB_ERR_BUSY;
     }
     tb376fc_usb_mode = 2u;
     if (!ensureUsbMapped(&gUsbCtx)) {
@@ -3408,19 +3514,35 @@ extern "C" int tb376fc_dwc3_usb_start(void) {
           static_cast<unsigned>(cfg.maxSpeed));
     tb376fc_usb_vbus_fsm_init(&gUsbVbusFsm, 0u);
     __atomic_store_n(&gUsbVbusSuspendedFlag, 0u, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&gUsbEngineLock, __ATOMIC_ACQUIRE) == nullptr) {
+        IOLock *elk = IOLockAlloc();
+        if (elk != nullptr) {
+            IOLock *expected = nullptr;
+            if (!__atomic_compare_exchange_n(&gUsbEngineLock, &expected, elk, false,
+                                             __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                IOLockFree(elk);
+            }
+        }
+    }
     if (__atomic_load_n(&gUsbPollSleepLock, __ATOMIC_ACQUIRE) == nullptr) {
         IOLock *lk = IOLockAlloc();
         if (lk != nullptr) {
-            __atomic_store_n(&gUsbPollSleepLock, lk, __ATOMIC_RELEASE);
+            IOLock *expected = nullptr;
+            if (!__atomic_compare_exchange_n(&gUsbPollSleepLock, &expected, lk, false,
+                                             __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                IOLockFree(lk);
+            }
         }
     }
     __atomic_store_n(&gUsbPollWakePending, 0u, __ATOMIC_RELEASE);
     if (__atomic_exchange_n(&gUsbPollThreadRunning, 1u, __ATOMIC_ACQ_REL) == 0u) {
+        __atomic_store_n(&gUsbPollThreadAlive, 1u, __ATOMIC_RELEASE);
         thread_t thr = nullptr;
         if (kernel_thread_start(usbPollThreadEntry, nullptr, &thr) == KERN_SUCCESS) {
             thread_deallocate(thr);
             IOLog("[tb376fc-usb] poll thread running\n");
         } else {
+            __atomic_store_n(&gUsbPollThreadAlive, 0u, __ATOMIC_RELEASE);
             __atomic_store_n(&gUsbPollThreadRunning, 0u, __ATOMIC_RELEASE);
             IOLog("[tb376fc-usb] WARN: failed to spawn poll thread\n");
         }
@@ -3429,18 +3551,13 @@ extern "C" int tb376fc_dwc3_usb_start(void) {
 }
 
 extern "C" int tb376fc_dwc3_usb_poll(void) {
-    if (!gUsbEngine.initialized || !gUsbEngine.running) {
-        return TB376FC_USB_ERR_DISABLED;
+    IOLock *engLk = __atomic_load_n(&gUsbEngineLock, __ATOMIC_ACQUIRE);
+    if (engLk != nullptr && !IOLockTryLock(engLk)) {
+        return TB376FC_USB_ERR_BUSY;
     }
-    if (__atomic_load_n(&gUsbVbusSuspendedFlag, __ATOMIC_ACQUIRE) != 0u ||
-        sampleUsbOtgHostActive() != 0u) {
-        return TB376FC_USB_OK;
-    }
-    uint32_t processed = 0u;
-    const int rc = tb376fcDwc3PollEvents(&gUsbEngine, &processed);
-    syncEngineTelemetry(gUsbEngine);
-    if (rc == TB376FC_USB_ERR_SMMU_FAULT) {
-        gUsbCtx.allowWrites = false;
+    const int rc = dwc3UsbPollLocked();
+    if (engLk != nullptr) {
+        IOLockUnlock(engLk);
     }
     return rc;
 }
@@ -3448,15 +3565,29 @@ extern "C" int tb376fc_dwc3_usb_poll(void) {
 extern "C" int tb376fc_dwc3_usb_stop(void) {
     __atomic_store_n(&gUsbPollThreadRunning, 0u, __ATOMIC_RELEASE);
     usbPollWake();
+    while (__atomic_load_n(&gUsbPollThreadAlive, __ATOMIC_ACQUIRE) != 0u) {
+        IOSleep(2u);
+    }
+    IOLock *engLk = __atomic_load_n(&gUsbEngineLock, __ATOMIC_ACQUIRE);
+    if (engLk != nullptr) {
+        IOLockLock(engLk);
+    }
     __atomic_store_n(&gUsbVbusSuspendedFlag, 0u, __ATOMIC_RELEASE);
     tb376fc_usb_vbus_fsm_init(&gUsbVbusFsm, 0u);
     if (!gUsbEngine.initialized) {
+        if (engLk != nullptr) {
+            IOLockUnlock(engLk);
+        }
         return TB376FC_USB_ERR_DISABLED;
     }
     const int rc = tb376fcDwc3Disconnect(&gUsbEngine);
+    gUsbEngine.initialized = false;
     gUsbCtx.allowWrites = false;
     syncEngineTelemetry(gUsbEngine);
     releaseUsbDma();
+    if (engLk != nullptr) {
+        IOLockUnlock(engLk);
+    }
     return rc;
 }
 

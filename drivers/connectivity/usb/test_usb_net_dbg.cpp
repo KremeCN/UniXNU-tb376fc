@@ -5,12 +5,20 @@
 #include "Tb376fcUsbDebugLog.h"
 #include "Tb376fcUsbNcm.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <map>
 #include <string>
 #include <vector>
+
+extern "C" {
+uint8_t * volatile tb376fc_cache_buf = nullptr;
+volatile uint32_t tb376fc_cache_ready = 0u;
+volatile uint32_t tb376fc_cache_arm = 0u;
+volatile uint32_t tb376fc_cache_pull_busy = 0u;
+}
 
 namespace {
 
@@ -72,6 +80,8 @@ struct MockSm8735UsbHw {
     uint32_t cacheFlushCount = 0u;
     uint32_t evtWriteOff = 0u;
     uint32_t nextRscIdx = 2u;
+    uint32_t endTransferCount = 0u;
+    bool failNextBulkStartTransfer = false;
 
     static constexpr uint32_t kSmmuNumCb = 83u;
     static constexpr uint32_t kSmmuNumSmrg = 64u;
@@ -257,7 +267,21 @@ struct MockSm8735UsbHw {
             const uint32_t phyEp = static_cast<uint32_t>((pa - (TB376FC_USB_DWC3_BASE + TB376FC_DWC3_DEPCMD(0u))) / 0x10u);
             const uint32_t op = val & 0xfu;
             uint32_t result = val & ~TB376FC_DWC3_DEPCMD_CMDACT;
+            if (op == TB376FC_DWC3_DEPCMD_ENDTRANSFER) {
+                hw->endTransferCount += 1u;
+                hw->activeBulk.erase(
+                    std::remove_if(hw->activeBulk.begin(), hw->activeBulk.end(),
+                                   [phyEp](const MockBulkXfer &x) { return x.phyEp == phyEp; }),
+                    hw->activeBulk.end());
+            }
             if (op == TB376FC_DWC3_DEPCMD_STARTTRANSFER) {
+                if (hw->failNextBulkStartTransfer &&
+                    phyEp >= TB376FC_USB_PHY_EP_MUX_OUT && phyEp <= TB376FC_USB_PHY_EP_DBG_IN) {
+                    hw->failNextBulkStartTransfer = false;
+                    result |= (1u << TB376FC_DWC3_DEPCMD_STATUS_SHIFT);
+                    hw->regs[pa] = result;
+                    return 0;
+                }
                 const uint32_t rsc = (hw->nextRscIdx++ & 0x3fu) | 1u;
                 result = (result & ~(TB376FC_DWC3_DEPCMD_PARAM_MASK << TB376FC_DWC3_DEPCMD_PARAM_SHIFT)) |
                          (rsc << TB376FC_DWC3_DEPCMD_PARAM_SHIFT);
@@ -1138,6 +1162,227 @@ static bool testCoexistenceAndSmmuFaultQuiesce() {
     return true;
 }
 
+// ============================================================================
+// Test 11: DWC3 Bulk STARTTRANSFER Rollback, Duplicate SET_CONFIG & 0-Len Class IN
+// ============================================================================
+static bool testDwc3ErrorRecoveryAndEp0Guards() {
+    ActiveDwc3Fixture f;
+    CHECK(f.bringUpConfigured());
+
+    alignas(64) uint8_t bulkBufA[256] = {};
+    alignas(64) uint8_t bulkBufB[256] = {};
+    const uint64_t kBufAPa = UINT64_C(0x8c5000000);
+    const uint64_t kBufBPa = UINT64_C(0x8c5001000);
+    std::memset(bulkBufA, 0xAA, sizeof(bulkBufA));
+    std::memset(bulkBufB, 0x55, sizeof(bulkBufB));
+    f.hw.addDma(kBufAPa, bulkBufA, sizeof(bulkBufA));
+    f.hw.addDma(kBufBPa, bulkBufB, sizeof(bulkBufB));
+
+    // 1. Failed STARTTRANSFER must roll back queued bulk slot and clear TRB HWO
+    Tb376fcDwc3BulkEpState *epIn = &f.engine.bulkEps[TB376FC_USB_PHY_EP_DBG_IN - TB376FC_USB_PHY_EP_MUX_OUT];
+    f.hw.failNextBulkStartTransfer = true;
+    CHECK(tb376fcDwc3SubmitBulkIn(&f.engine, TB376FC_USB_PHY_EP_DBG_IN, bulkBufA, kBufAPa, 64u, 0x111u) ==
+          TB376FC_USB_ERR_CMD_FAIL);
+    CHECK(epIn->queuedCount == 0u);
+    CHECK(epIn->queuedTail == epIn->queuedHead);
+    CHECK(!epIn->pending[0].inUse);
+    CHECK(!epIn->xferActive);
+    CHECK((epIn->trbRingVirt[0].ctrl & TB376FC_DWC3_TRB_HWO) == 0u);
+
+    // Subsequent submit must use clean slot 0 with the new request/tag (no stale duplicate)
+    CHECK(tb376fcDwc3SubmitBulkIn(&f.engine, TB376FC_USB_PHY_EP_DBG_IN, bulkBufB, kBufBPa, 64u, 0x222u) ==
+          TB376FC_USB_OK);
+    CHECK(epIn->queuedCount == 1u && epIn->xferActive);
+    std::vector<uint8_t> cap;
+    CHECK(f.hw.completeBulkIn(TB376FC_USB_PHY_EP_DBG_IN, &cap));
+    uint32_t proc = 0u;
+    CHECK(tb376fcDwc3PollEvents(&f.engine, &proc) == TB376FC_USB_OK);
+    CHECK(f.engine.hasLastCompletion && f.engine.lastCompletion.tag == 0x222u);
+    CHECK(cap.size() == 64u && cap[0] == 0x55u);
+
+    // 2. Duplicate SET_CONFIGURATION(1) while configured must ENDTRANSFER active bulk transfers first
+    CHECK(tb376fcDwc3SubmitBulkIn(&f.engine, TB376FC_USB_PHY_EP_DBG_IN, bulkBufA, kBufAPa, 64u, 0x333u) ==
+          TB376FC_USB_OK);
+    CHECK(epIn->xferActive);
+    const uint32_t endBefore = f.hw.endTransferCount;
+    const uint8_t reCfgSetup[8] = { 0x00u, TB376FC_USB_REQ_SET_CONFIGURATION, 1u, 0u, 0u, 0u, 0u, 0u };
+    std::memcpy(f.engine.ep0SetupVirt, reCfgSetup, 8u);
+    f.hw.pushEpEvent(TB376FC_USB_PHY_EP0_OUT, TB376FC_DWC3_DEPEVT_XFERCOMPLETE);
+    f.hw.pushEpEvent(TB376FC_USB_PHY_EP0_IN, TB376FC_DWC3_DEPEVT_XFERNOTREADY,
+                     TB376FC_DWC3_DEPEVT_STATUS_CTRL_STATUS);
+    f.hw.pushEpEvent(TB376FC_USB_PHY_EP0_IN, TB376FC_DWC3_DEPEVT_XFERCOMPLETE);
+    CHECK(tb376fcDwc3PollEvents(&f.engine, &proc) == TB376FC_USB_OK);
+    CHECK(f.hw.endTransferCount > endBefore);
+    CHECK(f.engine.configured && !epIn->xferActive && epIn->queuedCount == 0u);
+
+    // 3. 0-length CDC-NCM class IN SETUP on IF 2 must STALL and re-arm SETUP (never wedge in DATA_IN)
+    const uint32_t stallsBefore = f.engine.ep0StallCount;
+    const uint8_t zeroLenClassIn[8] = { 0xa1u, 0x80u, 0u, 0u, 2u, 0u, 0u, 0u };
+    std::memcpy(f.engine.ep0SetupVirt, zeroLenClassIn, 8u);
+    f.hw.pushEpEvent(TB376FC_USB_PHY_EP0_OUT, TB376FC_DWC3_DEPEVT_XFERCOMPLETE);
+    CHECK(tb376fcDwc3PollEvents(&f.engine, &proc) == TB376FC_USB_OK);
+    CHECK(f.engine.ep0StallCount == stallsBefore + 1u);
+    CHECK(f.engine.ep0State == TB376FC_EP0_SETUP);
+    return true;
+}
+
+// ============================================================================
+// Test 12: Cache Pull Safety (Clamp / Disconnect / Swap) & NCM BUSY Retry
+// ============================================================================
+static bool testCachePullSafetyAndNcmBusyRetry() {
+    ActiveDwc3Fixture f;
+    CHECK(f.bringUpConfigured());
+    f.engine.ncmDataAlt = 1u;
+
+    alignas(64) uint8_t ncmTx[4096] = {};
+    alignas(64) uint8_t ncmRx[4096] = {};
+    alignas(64) uint8_t dbgTx[256] = {};  // Intentionally small TX buffer (maxPayloadBytes = 224 < 3520)
+    alignas(64) uint8_t dbgRx[256] = {};
+    uint8_t dbgRing[512] = {};
+    const uint64_t kNcmTxPa = UINT64_C(0x8c6000000);
+    const uint64_t kNcmRxPa = UINT64_C(0x8c6002000);
+    const uint64_t kDbgTxPa = UINT64_C(0x8c6004000);
+    const uint64_t kDbgRxPa = UINT64_C(0x8c6005000);
+    f.hw.addDma(kNcmTxPa, ncmTx, sizeof(ncmTx));
+    f.hw.addDma(kNcmRxPa, ncmRx, sizeof(ncmRx));
+    f.hw.addDma(kDbgTxPa, dbgTx, sizeof(dbgTx));
+    f.hw.addDma(kDbgRxPa, dbgRx, sizeof(dbgRx));
+
+    Tb376fcUsbBulkRouter router;
+    tb376fcUsbBulkRouterInit(&router);
+
+    Tb376fcUsbDbgSession dbg;
+    CHECK(tb376fcUsbDbgInit(&dbg, dbgRing, sizeof(dbgRing), dbgTx, kDbgTxPa, sizeof(dbgTx),
+                            dbgRx, kDbgRxPa, sizeof(dbgRx)) == TB376FC_USBDBG_OK);
+    CHECK(tb376fcUsbDbgAttachEngine(&dbg, &f.engine, &router) == TB376FC_USBDBG_OK);
+    CHECK(tb376fcUsbDbgPoll(&dbg) == TB376FC_USBDBG_OK);
+    CHECK(dbg.rxArmed);
+
+    // 1a. Cache pull with small txBufBytes clamps chunks cleanly and clears pull_busy on disconnect
+    std::vector<uint8_t> cacheA(600u, 0x42u);
+    tb376fc_cache_buf = cacheA.data();
+    tb376fc_cache_ready = static_cast<uint32_t>(cacheA.size());
+    tb376fc_cache_pull_busy = 0u;
+
+    uint8_t cmdFrame[64] = {};
+    uint32_t cmdFrameLen = 0u;
+    const uint8_t pulMagic[4] = { 'P', 'U', 'L', '1' };
+    Tb376fcUsbDbgFrameHeader cmdHdr = {};
+    cmdHdr.type = 0x88u;
+    cmdHdr.level = TB376FC_USBDBG_LVL_INFO;
+    cmdHdr.seq = 1u;
+    cmdHdr.payloadLen = 4u;
+    CHECK(tb376fcUsbDbgEncodeFrame(&cmdHdr, pulMagic, cmdFrame, sizeof(cmdFrame), &cmdFrameLen) == TB376FC_USBDBG_OK);
+    CHECK(f.hw.completeBulkOut(TB376FC_USB_PHY_EP_DBG_OUT, cmdFrame, cmdFrameLen));
+    uint32_t proc = 0u;
+    CHECK(tb376fcDwc3PollEvents(&f.engine, &proc) == TB376FC_USB_OK);
+    CHECK(tb376fc_cache_pull_busy == 1u);
+
+    // Complete OKPL reply -> triggers chunk 1 with clamped size <= maxPayloadBytes - 4u
+    std::vector<uint8_t> cap;
+    CHECK(f.hw.completeBulkIn(TB376FC_USB_PHY_EP_DBG_IN, &cap));
+    CHECK(tb376fcDwc3PollEvents(&f.engine, &proc) == TB376FC_USB_OK);
+    CHECK(dbg.txInFlight && tb376fc_cache_pull_busy == 1u);
+    CHECK(f.hw.completeBulkIn(TB376FC_USB_PHY_EP_DBG_IN, &cap));
+    Tb376fcUsbDbgFrameHeader chunkHdr = {};
+    const uint8_t *chunkPay = nullptr;
+    CHECK(tb376fcUsbDbgDecodeFrame(cap.data(), static_cast<uint32_t>(cap.size()), &chunkHdr, &chunkPay, nullptr) ==
+          TB376FC_USBDBG_OK);
+    CHECK(chunkHdr.type == 0x06u && chunkHdr.payloadLen <= dbg.maxPayloadBytes && chunkHdr.payloadLen > 4u);
+
+    // Simulate disconnect mid-pull -> pull_busy must reset to 0 immediately
+    f.engine.configured = false;
+    CHECK(tb376fcUsbDbgPoll(&dbg) == TB376FC_USBDBG_ERR_NOT_CONFIGURED);
+    CHECK(tb376fc_cache_pull_busy == 0u);
+
+    // 1b. Buffer replacement mid-pull must abort safely without OOB read and clear pull_busy
+    f.engine.configured = true;
+    CHECK(tb376fcUsbDbgPoll(&dbg) == TB376FC_USBDBG_OK);
+    CHECK(f.hw.completeBulkOut(TB376FC_USB_PHY_EP_DBG_OUT, cmdFrame, cmdFrameLen));
+    CHECK(tb376fcDwc3PollEvents(&f.engine, &proc) == TB376FC_USB_OK);
+    CHECK(tb376fc_cache_pull_busy == 1u);
+    std::vector<uint8_t> smallerCache(16u, 0x11u);
+    tb376fc_cache_buf = smallerCache.data();
+    tb376fc_cache_ready = static_cast<uint32_t>(smallerCache.size());
+    CHECK(f.hw.completeBulkIn(TB376FC_USB_PHY_EP_DBG_IN, &cap));  // completes OKPL -> tries chunk 1 -> detects swap
+    CHECK(tb376fcDwc3PollEvents(&f.engine, &proc) == TB376FC_USB_OK);
+    CHECK(tb376fc_cache_pull_busy == 0u);
+
+    // 1c. Detach mid-pull must also clear pull_busy
+    tb376fc_cache_buf = cacheA.data();
+    tb376fc_cache_ready = static_cast<uint32_t>(cacheA.size());
+    CHECK(f.hw.completeBulkOut(TB376FC_USB_PHY_EP_DBG_OUT, cmdFrame, cmdFrameLen));
+    CHECK(tb376fcDwc3PollEvents(&f.engine, &proc) == TB376FC_USB_OK);
+    CHECK(tb376fc_cache_pull_busy == 1u);
+    tb376fcUsbDbgDetach(&dbg);
+    CHECK(tb376fc_cache_pull_busy == 0u);
+
+    // 1d. 4096 B TX buffer uses full 3520 B cache-pull chunks (not capped by console maxPayloadBytes)
+    {
+        ActiveDwc3Fixture fBig;
+        CHECK(fBig.bringUpConfigured());
+        alignas(64) uint8_t bigTx[4096] = {};
+        alignas(64) uint8_t bigRx[1024] = {};
+        const uint64_t kBigTxPa = UINT64_C(0x8c5500000);
+        const uint64_t kBigRxPa = UINT64_C(0x8c5502000);
+        fBig.hw.addDma(kBigTxPa, bigTx, sizeof(bigTx));
+        fBig.hw.addDma(kBigRxPa, bigRx, sizeof(bigRx));
+        Tb376fcUsbBulkRouter bigRouter;
+        tb376fcUsbBulkRouterInit(&bigRouter);
+        Tb376fcUsbDbgSession bigDbg;
+        CHECK(tb376fcUsbDbgInit(&bigDbg, dbgRing, sizeof(dbgRing), bigTx, kBigTxPa, sizeof(bigTx),
+                                bigRx, kBigRxPa, sizeof(bigRx)) == TB376FC_USBDBG_OK);
+        CHECK(tb376fcUsbDbgAttachEngine(&bigDbg, &fBig.engine, &bigRouter) == TB376FC_USBDBG_OK);
+        CHECK(tb376fcUsbDbgPoll(&bigDbg) == TB376FC_USBDBG_OK);
+        std::vector<uint8_t> cacheBig(8192u, 0x5Au);
+        tb376fc_cache_buf = cacheBig.data();
+        tb376fc_cache_ready = static_cast<uint32_t>(cacheBig.size());
+        CHECK(fBig.hw.completeBulkOut(TB376FC_USB_PHY_EP_DBG_OUT, cmdFrame, cmdFrameLen));
+        CHECK(tb376fcDwc3PollEvents(&fBig.engine, &proc) == TB376FC_USB_OK);
+        CHECK(fBig.hw.completeBulkIn(TB376FC_USB_PHY_EP_DBG_IN, &cap));  // OKPL reply
+        CHECK(tb376fcDwc3PollEvents(&fBig.engine, &proc) == TB376FC_USB_OK);
+        CHECK(fBig.hw.completeBulkIn(TB376FC_USB_PHY_EP_DBG_IN, &cap));  // first 3520 B data chunk
+        CHECK(tb376fcUsbDbgDecodeFrame(cap.data(), static_cast<uint32_t>(cap.size()), &chunkHdr, &chunkPay, nullptr) ==
+              TB376FC_USBDBG_OK);
+        CHECK(chunkHdr.type == 0x06u && chunkHdr.payloadLen == 4u + 3520u);
+        tb376fcUsbDbgDetach(&bigDbg);
+        CHECK(tb376fc_cache_pull_busy == 0u);
+    }
+    tb376fc_cache_buf = nullptr;
+    tb376fc_cache_ready = 0u;
+
+    // 2. NCM tb376fcUsbNcmFlushTx preserves finalized NTB when Bulk IN returns BUSY and retries cleanly
+    Tb376fcUsbNcmEngine ncm;
+    CHECK(tb376fcUsbNcmInit(&ncm, ncmTx, kNcmTxPa, sizeof(ncmTx), ncmRx, kNcmRxPa, sizeof(ncmRx)) == TB376FC_USBNCM_OK);
+    CHECK(tb376fcUsbNcmAttachEngine(&ncm, &f.engine, &router) == TB376FC_USBNCM_OK);
+    uint8_t devMac[6], hostMac[6];
+    tb376fcUsbNcmDefaultMacs(devMac, hostMac);
+    uint8_t eth[64] = {};
+    uint32_t ethLen = 0u;
+    const uint8_t payload[8] = { 'R', 'E', 'T', 'R', 'Y', 'N', 'T', 'B' };
+    CHECK(tb376fcUsbNcmEthBuildFrame(hostMac, devMac, TB376FC_ETH_TYPE_IPV4, payload, 8u, true, eth, sizeof(eth), &ethLen) ==
+          TB376FC_USBNCM_OK);
+    CHECK(tb376fcUsbNcmEnqueueTxFrame(&ncm, eth, ethLen) == TB376FC_USBNCM_OK);
+    CHECK(ncm.txBuilder.active && ncm.txBuilder.datagramCount == 1u);
+
+    f.hw.failNextBulkStartTransfer = true;
+    CHECK(tb376fcUsbNcmFlushTx(&ncm) == TB376FC_USBNCM_ERR_BUSY);
+    CHECK(ncm.txBuilder.active && ncm.txBuilder.datagramCount == 1u);
+    CHECK(!ncm.txInFlight && ncm.txFramesSent == 0ull);
+
+    CHECK(tb376fcUsbNcmFlushTx(&ncm) == TB376FC_USBNCM_OK);
+    CHECK(ncm.txInFlight && ncm.txFramesSent == 1ull);
+    std::vector<uint8_t> capturedNtb;
+    CHECK(f.hw.completeBulkIn(TB376FC_USB_PHY_EP_MUX_IN, &capturedNtb));
+    CHECK(tb376fcDwc3PollEvents(&f.engine, &proc) == TB376FC_USB_OK);
+    CollectedFrames unpacked;
+    CHECK(tb376fcUsbNcmUnpackNtb16(capturedNtb.data(), static_cast<uint32_t>(capturedNtb.size()),
+                                   1514u, CollectedFrames::cb, &unpacked, nullptr) == TB376FC_USBNCM_OK);
+    CHECK(unpacked.frames.size() == 1u && unpacked.frames[0].size() == ethLen);
+    CHECK(std::memcmp(unpacked.frames[0].data(), eth, ethLen) == 0);
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -1156,6 +1401,8 @@ int main() {
         { "malformed_ntb16_rejection", testMalformedNtb16Rejection },
         { "ncm_control_requests_and_24A446_abi", testNcmControlRequestsAndAbi },
         { "coexistence_and_smmu_fault_quiesce", testCoexistenceAndSmmuFaultQuiesce },
+        { "dwc3_error_recovery_and_ep0_guards", testDwc3ErrorRecoveryAndEp0Guards },
+        { "cache_pull_safety_and_ncm_busy_retry", testCachePullSafetyAndNcmBusyRetry },
     };
 
     int passed = 0;

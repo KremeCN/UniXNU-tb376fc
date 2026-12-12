@@ -1334,8 +1334,10 @@ extern "C" int tb376fcUsbNcmFlushTx(Tb376fcUsbNcmEngine *ncm) {
         return TB376FC_USBNCM_ERR_SMMU_FAULT;
     }
     if (rc == TB376FC_USB_ERR_NOT_CONFIGURED) {
+        ncm->txBuilder.active = true;
         return TB376FC_USBNCM_ERR_NOT_CONFIGURED;
     }
+    ncm->txBuilder.active = true;
     return TB376FC_USBNCM_ERR_BUSY;
 }
 

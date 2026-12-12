@@ -113,6 +113,14 @@ __attribute__((weak)) int tb376fcDwc3SoftReset(void *engine) {
     (void)engine;
     return -1;
 }
+__attribute__((weak)) void tb376fc_dwc3_usb_host_enter_quiesce(void) {}
+__attribute__((weak)) int tb376fc_dwc3_usb_host_exit_recover(bool doSoftReset) {
+    if (!doSoftReset) {
+        return 0;
+    }
+    void *eng = tb376fc_dwc3_get_engine();
+    return (eng != nullptr) ? tb376fcDwc3SoftReset(eng) : -1;
+}
 #endif
 
 #if !defined(TB376FC_OTG_HOST_TEST)
@@ -3773,6 +3781,9 @@ extern "C" int tb376fc_usb_otg_enter_host_mode(
             writeLe64(spArrVirt + (static_cast<size_t>(i) * 8U), pgPhys);
         }
         writeLe64(ctrl->dma.virtBase + kDmaOffDcbaa, spArrPhys);
+        doCacheFlush(ops, ctrl->dma.virtBase + kDmaOffScratchPages,
+                     ctrl->dma.physBase + kDmaOffScratchPages,
+                     static_cast<size_t>(ctrl->maxScratchpads) * 4096U);
         doCacheFlush(ops, spArrVirt, spArrPhys, static_cast<size_t>(ctrl->maxScratchpads) * 8U);
     }
     doCacheFlush(ops, ctrl->dma.virtBase + kDmaOffDcbaa, ctrl->dma.physBase + kDmaOffDcbaa, 256U);
@@ -8246,16 +8257,10 @@ void recoverDeviceUsbAfterHostExitLocked(const Tb376fcOtgMmioOps *mmioOps) {
     // avoid running DCTL.CSFTRST on a suspended PHY clock; Tb376fcDwc3Usb's VBUS FSM will
     // execute dwc3VbusResumeEngine (clear SUSPHY -> 20ms VBUS edge -> initPeripheralRegisters)
     // automatically within <= 250ms when the Linux PC cable is reconnected!
-    int recRc = -1;
+    // Always complete handoff via tb376fc_dwc3_usb_host_exit_recover() so Device polling stays
+    // quiesced across DCTL.CSFTRST and serializes against usbPollThreadEntry under gUsbEngineLock.
     const bool phySuspended = (gusb2 & TB376FC_OTG_DWC3_GUSB2PHY_SUSPHY) != 0U;
-    if (phySuspended) {
-        recRc = 0;
-    } else {
-        void *dwc3Eng = tb376fc_dwc3_get_engine();
-        if (dwc3Eng != nullptr) {
-            recRc = tb376fcDwc3SoftReset(dwc3Eng);
-        }
-    }
+    const int recRc = tb376fc_dwc3_usb_host_exit_recover(!phySuspended);
     tb376fc_otg_ring_log(TB376FC_OTGR_SRC_OTG, TB376FC_OTGR_EVT_OTG_DEV_RECOVER,
                          static_cast<uint32_t>(recRc), gctl, gsts, hsPhy);
     IOLog("[tb376fc-otg] dev_recover rc=%d sus=%u gctl=0x%x gsts=0x%x hs=0x%x\n",
@@ -8431,6 +8436,7 @@ void sampleAndStepLocked(
             if (allocOtgDma32Locked()) {
                 gOtgRt->dmaAllocErrLogged = false;
                 __atomic_store_n(&tb376fc_usb_otg_host_active, 1U, __ATOMIC_RELEASE);
+                tb376fc_dwc3_usb_host_enter_quiesce();
                 uint32_t vbusSrcArg = 0U;
                 const bool wantVbusSrc = (PE_parse_boot_argn("tb376fc-usb-otg-vbus-src", &vbusSrcArg, sizeof(vbusSrcArg)) && vbusSrcArg == 1U);
                 // OTG-P1-1 / If ADSP UCSI is ALREADY in SOURCE_DFP and caller didn't
@@ -8474,6 +8480,7 @@ void sampleAndStepLocked(
                     hostTrace.a2    = gOtgRt->ctrl.enumDeviceCount;
                 } else {
                     __atomic_store_n(&tb376fc_usb_otg_host_active, 0U, __ATOMIC_RELEASE);
+                    (void)tb376fc_dwc3_usb_host_exit_recover(false);
                     hostTrace.valid = true;
                     hostTrace.tag   = "ENTER_ERR";
                     hostTrace.a0    = static_cast<uint32_t>(entRc);

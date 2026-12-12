@@ -66,7 +66,18 @@ __attribute__((weak)) uint32_t tb376fc_e2e_ring_pull(uint8_t *outBuf, uint32_t o
 static uint32_t gUsbCachePullActive = 0u;
 static uint32_t gUsbCachePullOff = 0u;
 static uint32_t gUsbCachePullTotal = 0u;
+static uint8_t *gUsbCachePullBuf = nullptr;
 static uint8_t gUsbCacheChunkBuf[3544];
+
+static void resetCachePullState(void) {
+    gUsbCachePullActive = 0u;
+    gUsbCachePullOff = 0u;
+    gUsbCachePullTotal = 0u;
+    gUsbCachePullBuf = nullptr;
+    if (&tb376fc_cache_pull_busy != nullptr) {
+        __atomic_store_n(&tb376fc_cache_pull_busy, 0u, __ATOMIC_RELEASE);
+    }
+}
 static constexpr uint32_t kUsbPwrChunkBufBytes = 3544u;
 static Tb376fcPwrRingPullCursor gUsbPwrPullCur = { 0u, 0u, 0u, 0u };
 static uint8_t *gUsbPwrRingBuf = nullptr;
@@ -414,14 +425,17 @@ static void handleIncomingCommand(
         case 0x88u: {  // CMD_CACHE_PULL (magic PUL1)
             if (hdr->payloadLen == 4u && payload &&
                 payload[0] == 'P' && payload[1] == 'U' && payload[2] == 'L' && payload[3] == '1') {
+                // Publish pull_busy BEFORE sampling tb376fc_cache_ready / tb376fc_cache_buf so
+                // concurrent producers cannot free or replace the cache buffer mid-capture.
+                if (&tb376fc_cache_pull_busy != nullptr) {
+                    __atomic_store_n(&tb376fc_cache_pull_busy, 1u, __ATOMIC_SEQ_CST);
+                }
                 const uint32_t rdy = (&tb376fc_cache_ready != nullptr)
                     ? __atomic_load_n(&tb376fc_cache_ready, __ATOMIC_ACQUIRE) : 0u;
                 uint8_t *buf = (&tb376fc_cache_buf != nullptr)
                     ? __atomic_load_n(&tb376fc_cache_buf, __ATOMIC_ACQUIRE) : nullptr;
                 if (rdy > 0u && buf != nullptr) {
-                    if (&tb376fc_cache_pull_busy != nullptr) {
-                        __atomic_store_n(&tb376fc_cache_pull_busy, 1u, __ATOMIC_RELEASE);
-                    }
+                    gUsbCachePullBuf = buf;
                     gUsbCachePullOff = 0u;
                     gUsbCachePullTotal = rdy;
                     gUsbCachePullActive = 1u;
@@ -429,6 +443,7 @@ static void handleIncomingCommand(
                     writeLe32(rep + 4u, rdy);
                     queueCmdReply(session, 0u, rep, 8u);
                 } else {
+                    resetCachePullState();
                     uint8_t rep[8] = { 'N', 'O', 'P', 'L', 0, 0, 0, 0 };
                     queueCmdReply(session, TB376FC_USBDBG_FLAG_REPLY_ERROR, rep, 8u);
                 }
@@ -658,14 +673,18 @@ static int submitNextTxIfIdle(Tb376fcUsbDbgSession *session) {
     if (!havePacket && gUsbCachePullActive != 0u) {
         uint8_t *cbuf = (&tb376fc_cache_buf != nullptr)
             ? __atomic_load_n(&tb376fc_cache_buf, __ATOMIC_ACQUIRE) : nullptr;
-        if (!cbuf || gUsbCachePullOff >= gUsbCachePullTotal) {
-            gUsbCachePullActive = 0u;
-            if (&tb376fc_cache_pull_busy != nullptr) {
-                __atomic_store_n(&tb376fc_cache_pull_busy, 0u, __ATOMIC_RELEASE);
-            }
+        const uint32_t curRdy = (&tb376fc_cache_ready != nullptr)
+            ? __atomic_load_n(&tb376fc_cache_ready, __ATOMIC_ACQUIRE) : 0u;
+        const uint32_t txAvail = (session->txBufBytes > TB376FC_USBDBG_HEADER_BYTES + 4u)
+            ? (session->txBufBytes - TB376FC_USBDBG_HEADER_BYTES - 4u)
+            : 0u;
+        if (!cbuf || cbuf != gUsbCachePullBuf || curRdy < gUsbCachePullTotal ||
+            gUsbCachePullOff >= gUsbCachePullTotal || txAvail == 0u) {
+            resetCachePullState();
         } else {
             const uint32_t rem = gUsbCachePullTotal - gUsbCachePullOff;
-            uint32_t take = (rem > 3520u) ? 3520u : rem;
+            const uint32_t maxChunk = (txAvail > 3520u) ? 3520u : txAvail;
+            uint32_t take = (rem > maxChunk) ? maxChunk : rem;
             if (((TB376FC_USBDBG_HEADER_BYTES + 4u + take) & 511u) == 0u && take > 1u) {
                 take -= 1u;  // never emit an exact 512B multiple (avoids USB ZLP)
             }
@@ -680,10 +699,7 @@ static int submitNextTxIfIdle(Tb376fcUsbDbgSession *session) {
             payloadLen = 4u + take;
             havePacket = true;
             if (isLast) {
-                gUsbCachePullActive = 0u;
-                if (&tb376fc_cache_pull_busy != nullptr) {
-                    __atomic_store_n(&tb376fc_cache_pull_busy, 0u, __ATOMIC_RELEASE);
-                }
+                resetCachePullState();
             }
         }
     }
@@ -1329,11 +1345,13 @@ extern "C" int tb376fcUsbDbgPoll(Tb376fcUsbDbgSession *session) {
         return TB376FC_USBDBG_OK;
     }
     if (isEngineSmmuFaulted(session->engine)) {
+        resetCachePullState();
         session->faulted = true;
         session->smmuFaultCount += 1u;
         return TB376FC_USBDBG_ERR_SMMU_FAULT;
     }
     if (!session->engine->configured) {
+        resetCachePullState();
         session->txInFlight = false;
         session->rxArmed = false;
         return TB376FC_USBDBG_ERR_NOT_CONFIGURED;
@@ -1347,6 +1365,7 @@ extern "C" int tb376fcUsbDbgPoll(Tb376fcUsbDbgSession *session) {
 }
 
 extern "C" void tb376fcUsbDbgDetach(Tb376fcUsbDbgSession *session) {
+    resetCachePullState();
     if (!session) {
         return;
     }
