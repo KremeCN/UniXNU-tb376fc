@@ -1225,7 +1225,7 @@ extern "C" int tb376fcUsbNcmAttachEngine(
     ncm->attached = true;
     ncm->txInFlight = false;
     ncm->rxArmed = false;
-    ncm->linkUp = engine->configured;
+    ncm->linkUp = engine->configured && (engine->ncmDataAlt == 1u);
 
     if (router) {
         (void)tb376fcUsbBulkRouterSetHandler(router, TB376FC_USB_PHY_EP_MUX_OUT, tb376fcUsbNcmOnBulkComplete, ncm);

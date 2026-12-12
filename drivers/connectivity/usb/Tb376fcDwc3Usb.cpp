@@ -2965,15 +2965,24 @@ static void sampleUsbVbusTelemetry(Tb376fcUsbVbusSample *outSample) {
         &tb376fc_pwr_update_count == nullptr) {
         return;
     }
-    const uint32_t src = __atomic_load_n(&tb376fc_pwr_last_source, __ATOMIC_ACQUIRE);
-    const uint32_t upd = __atomic_load_n(&tb376fc_pwr_update_count, __ATOMIC_ACQUIRE);
-    const uint32_t online = __atomic_load_n(&tb376fc_pwr_last_usb_online, __ATOMIC_ACQUIRE);
-    if (src == TB376FC_USB_VBUS_PWR_SRC_ADSP_BATTMGR && upd > 0u) {
-        outSample->telemetry_valid = 1u;
-        outSample->sample_seq = upd;
-        outSample->usb_online = (online != 0u) ? 1u : 0u;
-        outSample->has_vbus_mv = 0u;
-        outSample->usb_vbus_mv = (online != 0u) ? 5000u : 0u;
+    // Pair with Tb376fcSmartBattery::applyResolvedStatus() release-publish order:
+    // read update_count first (acquire), then telemetry, then confirm update_count
+    // unchanged so a newer sample_seq is never paired with stale usb_online/source.
+    for (uint32_t attempt = 0u; attempt < 3u; ++attempt) {
+        const uint32_t upd1 = __atomic_load_n(&tb376fc_pwr_update_count, __ATOMIC_ACQUIRE);
+        const uint32_t src = __atomic_load_n(&tb376fc_pwr_last_source, __ATOMIC_ACQUIRE);
+        const uint32_t online = __atomic_load_n(&tb376fc_pwr_last_usb_online, __ATOMIC_ACQUIRE);
+        const uint32_t upd2 = __atomic_load_n(&tb376fc_pwr_update_count, __ATOMIC_ACQUIRE);
+        if (upd1 == upd2) {
+            if (src == TB376FC_USB_VBUS_PWR_SRC_ADSP_BATTMGR && upd1 > 0u) {
+                outSample->telemetry_valid = 1u;
+                outSample->sample_seq = upd1;
+                outSample->usb_online = (online != 0u) ? 1u : 0u;
+                outSample->has_vbus_mv = 0u;
+                outSample->usb_vbus_mv = (online != 0u) ? 5000u : 0u;
+            }
+            return;
+        }
     }
 }
 
@@ -3580,6 +3589,7 @@ extern "C" int tb376fc_dwc3_usb_stop(void) {
         }
         return TB376FC_USB_ERR_DISABLED;
     }
+    tb376fcDwc3SetBulkCallback(&gUsbEngine, nullptr, nullptr);
     const int rc = tb376fcDwc3Disconnect(&gUsbEngine);
     gUsbEngine.initialized = false;
     gUsbCtx.allowWrites = false;

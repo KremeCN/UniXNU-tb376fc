@@ -163,7 +163,8 @@ static void traceEthFrame(const char *dir, const uint8_t *frame, uint32_t len, b
 static errno_t ncmEn0Output(ifnet_t ifp, mbuf_t m) {
     if (!m) return 0;
     const size_t rawLen = mbuf_pkthdr_len(m);
-    if (rawLen < ETHER_HDR_LEN || rawLen > kMaxEthFrameBytes || !gEn0TxLock) {
+    IOLock *txLk = __atomic_load_n(&gEn0TxLock, __ATOMIC_ACQUIRE);
+    if (rawLen < ETHER_HDR_LEN || rawLen > kMaxEthFrameBytes || !txLk) {
         __atomic_fetch_add(&tb376fc_ncm_en0_tx_drops, 1ull, __ATOMIC_RELAXED);
         ifnet_stat_increment_out(ifp, 0, 0, 1);
         mbuf_freem(m);
@@ -192,7 +193,7 @@ static errno_t ncmEn0Output(ifnet_t ifp, mbuf_t m) {
     traceEthFrame("TX", tmp, wireLen, false);
 
     bool queued = false;
-    IOLockLock(gEn0TxLock);
+    IOLockLock(txLk);
     if (gEn0TxCount < kTxRingSlots) {
         NcmTxSlot *slot = &gEn0TxRing[gEn0TxTail];
         slot->len = static_cast<uint16_t>(wireLen);
@@ -201,7 +202,7 @@ static errno_t ncmEn0Output(ifnet_t ifp, mbuf_t m) {
         gEn0TxCount += 1u;
         queued = true;
     }
-    IOLockUnlock(gEn0TxLock);
+    IOLockUnlock(txLk);
 
     if (queued) {
         __atomic_fetch_add(&tb376fc_ncm_en0_tx_pkts, 1ull, __ATOMIC_RELAXED);
@@ -271,7 +272,7 @@ static errno_t ncmEn0Ioctl(ifnet_t ifp, unsigned long cmd, void *data) {
 static void ncmEn0RxFrameCallback(void *ctx, const uint8_t *frame, uint32_t frameLen, uint16_t ntbSequence) {
     (void)ctx;
     (void)ntbSequence;
-    ifnet_t ifp = gEn0Ifp;
+    ifnet_t ifp = __atomic_load_n(&gEn0Ifp, __ATOMIC_ACQUIRE);
     if (!ifp || !frame || frameLen < ETHER_HDR_LEN || frameLen > kMaxEthFrameBytes) return;
     if (gWifiYieldMode != 0u && isIpv4DhcpFrame(frame, frameLen)) return;
     traceEthFrame("RX", frame, frameLen, true);
@@ -480,11 +481,12 @@ extern "C" int tb376fc_usb_ncm_net_start(void) {
         return TB376FC_USBNCM_ERR_STATE;
     }
 
-    gEn0TxLock = IOLockAlloc();
-    if (!gEn0TxLock) {
+    IOLock *txLk = IOLockAlloc();
+    if (!txLk) {
         __atomic_store_n(&gEn0Started, 0u, __ATOMIC_RELEASE);
         return TB376FC_USBNCM_ERR_NOMEM;
     }
+    __atomic_store_n(&gEn0TxLock, txLk, __ATOMIC_RELEASE);
 
     const bool wifiYield = queryWifiYieldMode();
     gWifiYieldMode = wifiYield ? 1u : 0u;
@@ -513,8 +515,8 @@ extern "C" int tb376fc_usb_ncm_net_start(void) {
 
     ifnet_t ifp = nullptr;
     if (ifnet_allocate_extended(&init, &ifp) != 0 || !ifp) {
-        IOLockFree(gEn0TxLock);
-        gEn0TxLock = nullptr;
+        __atomic_store_n(&gEn0TxLock, nullptr, __ATOMIC_RELEASE);
+        IOLockFree(txLk);
         __atomic_store_n(&gEn0Started, 0u, __ATOMIC_RELEASE);
         return TB376FC_USBNCM_ERR_NOMEM;
     }
@@ -525,8 +527,8 @@ extern "C" int tb376fc_usb_ncm_net_start(void) {
     (void)ifnet_set_flags(ifp, IFF_BROADCAST | IFF_SIMPLEX | IFF_MULTICAST | IFF_RUNNING, 0xffffu);
     if (ifnet_attach(ifp, nullptr) != 0) {
         ifnet_release(ifp);
-        IOLockFree(gEn0TxLock);
-        gEn0TxLock = nullptr;
+        __atomic_store_n(&gEn0TxLock, nullptr, __ATOMIC_RELEASE);
+        IOLockFree(txLk);
         __atomic_store_n(&gEn0Started, 0u, __ATOMIC_RELEASE);
         return TB376FC_USBNCM_ERR_STATE;
     }
@@ -535,7 +537,7 @@ extern "C" int tb376fc_usb_ncm_net_start(void) {
     const errno_t inet6Err = ether_attach_inet6(ifp, PF_INET6);
     const errno_t bpfErr = bpf_attach(ifp, DLT_EN10MB, ETHER_HDR_LEN, nullptr, nullptr);
 
-    gEn0Ifp = ifp;
+    __atomic_store_n(&gEn0Ifp, ifp, __ATOMIC_RELEASE);
     tb376fcUsbNcmSetRxCallback(ncm, ncmEn0RxFrameCallback, ifp);
     tb376fc_ncm_en0_attached = 1u;
 
@@ -561,7 +563,8 @@ extern "C" int tb376fc_usb_ncm_net_start(void) {
 }
 
 extern "C" void tb376fc_usb_ncm_net_poll(void) {
-    if (!gEn0TxLock || tb376fc_usb_ncm_mode != 2u) return;
+    IOLock *txLk = __atomic_load_n(&gEn0TxLock, __ATOMIC_ACQUIRE);
+    if (!txLk || tb376fc_usb_ncm_mode != 2u) return;
     Tb376fcUsbNcmEngine *ncm = tb376fc_usb_ncm_get_engine();
     if (!ncm || !ncm->initialized || !ncm->attached || !ncm->engine) return;
 
@@ -570,21 +573,21 @@ extern "C" void tb376fc_usb_ncm_net_poll(void) {
             uint16_t frameLen = 0u;
             uint8_t frameBuf[kMaxEthFrameBytes];
             bool haveFrame = false;
-            IOLockLock(gEn0TxLock);
+            IOLockLock(txLk);
             if (gEn0TxCount > 0u) {
                 frameLen = gEn0TxRing[gEn0TxHead].len;
                 memcpy(frameBuf, gEn0TxRing[gEn0TxHead].data, frameLen);
                 haveFrame = true;
             }
-            IOLockUnlock(gEn0TxLock);
+            IOLockUnlock(txLk);
             if (!haveFrame) break;
             if (tb376fcUsbNcmEnqueueTxFrame(ncm, frameBuf, frameLen) == TB376FC_USBNCM_OK) {
-                IOLockLock(gEn0TxLock);
+                IOLockLock(txLk);
                 if (gEn0TxCount > 0u) {
                     gEn0TxHead = (gEn0TxHead + 1u) % kTxRingSlots;
                     gEn0TxCount -= 1u;
                 }
-                IOLockUnlock(gEn0TxLock);
+                IOLockUnlock(txLk);
             } else {
                 break;
             }

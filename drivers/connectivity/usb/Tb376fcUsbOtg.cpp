@@ -8127,6 +8127,8 @@ void publishPeripheralsUnlocked(IOLock *lk, const PendingPeripheralPlan *plan) {
                     } else {
                         hid->detach(parent);
                     }
+                } else {
+                    hid->release();
                 }
             }
         }
@@ -8666,6 +8668,7 @@ void otgPollThread(void *, wait_result_t) {
 
     if (lk && __atomic_load_n(&gOtgStopping, __ATOMIC_ACQUIRE) == 0U) {
         const bool regOk = tb376fc_usb_otg_ensure_registered();
+        Tb376fcUsbOtgService *svcToReg = nullptr;
         IOLockLock(lk);
         if (!gOtgService && regOk) {
             Tb376fcUsbOtgService *svc = OSTypeAlloc(Tb376fcUsbOtgService);
@@ -8673,15 +8676,25 @@ void otgPollThread(void *, wait_result_t) {
                 IOService *parent = IOService::getResourceService();
                 if (!parent) parent = IOService::getPlatform();
                 if (!parent) parent = IOService::getServiceRoot();
-                if (svc->init() && parent && svc->attach(parent) && svc->start(parent)) {
-                    gOtgService = svc;
-                    svc->registerService();
+                if (svc->init() && parent && svc->attach(parent)) {
+                    if (svc->start(parent)) {
+                        gOtgService = svc;
+                        svcToReg = svc;
+                        svcToReg->retain();
+                    } else {
+                        svc->detach(parent);
+                        svc->release();
+                    }
                 } else {
                     svc->release();
                 }
             }
         }
         IOLockUnlock(lk);
+        if (svcToReg) {
+            svcToReg->registerService();
+            svcToReg->release();
+        }
     }
 
     IOLog("[tb376fc-otg] init step=mmio_map wr=%u spmi=%u\n",
@@ -9147,9 +9160,11 @@ IOReturn Tb376fcUsbMscBlockDevice::doSynchronizeCache(void) {
     if (readOnly_) {
         return kIOReturnSuccess;
     }
+    retain();
     IOLockLock(gOtgLock);
     int rc = TB376FC_OTG_ERR_NOT_READY;
-    if (gOtgRt && gOtgRt->ctrl.hostActive && gOtgRt->mmio.dwc3Mapped && gOtgRt->mmio.dwc3Writable &&
+    if (__atomic_load_n(&online_, __ATOMIC_ACQUIRE) &&
+        gOtgRt && gOtgRt->ctrl.hostActive && gOtgRt->mmio.dwc3Mapped && gOtgRt->mmio.dwc3Writable &&
         devIndex_ < TB376FC_XHCI_MAX_SLOTS && gOtgRt->ctrl.devices[devIndex_].valid &&
         gOtgRt->ctrl.devices[devIndex_].slotId == slotId_) {
         Tb376fcOtgMmioOps mmioOps;
@@ -9157,7 +9172,11 @@ IOReturn Tb376fcUsbMscBlockDevice::doSynchronizeCache(void) {
         rc = tb376fc_usb_otg_xhci_msc_sync10(&gOtgRt->ctrl, &mmioOps, devIndex_);
     }
     IOLockUnlock(gOtgLock);
-    return (rc == TB376FC_OTG_OK) ? kIOReturnSuccess : kIOReturnIOError;
+    release();
+    if (rc == TB376FC_OTG_OK) {
+        return kIOReturnSuccess;
+    }
+    return (rc == TB376FC_OTG_ERR_NOT_READY) ? kIOReturnNotReady : kIOReturnIOError;
 }
 
 IOReturn Tb376fcUsbMscBlockDevice::doSynchronize(UInt64, UInt64, IOOptionBits) {
@@ -9678,6 +9697,11 @@ extern "C" void tb376fc_usb_otg_stop(void) {
         otgZeroMem(&stopDet, sizeof(stopDet));
         IOLockLock(lk);
         detachPeripheralsLocked(&stopDet);
+        IOLockUnlock(lk);
+        terminatePeripheralsUnlocked(&stopDet);
+
+        Tb376fcUsbOtgService *svcToStop = nullptr;
+        IOLockLock(lk);
         if (gOtgRt && gOtgRt->ctrl.hostActive && gOtgRt->mmio.dwc3Mapped && gOtgRt->mmio.dwc3Writable) {
             Tb376fcOtgMmioOps mmioOps;
             buildXnuMmioOps(&gOtgRt->mmio, &mmioOps);
@@ -9685,23 +9709,25 @@ extern "C" void tb376fc_usb_otg_stop(void) {
             recoverDeviceUsbAfterHostExitLocked(&mmioOps);
         }
         releaseOtgDma32Locked();
-        if (gOtgService) {
-            IOService *parent = gOtgService->getProvider();
-            gOtgService->stop(parent);
-            if (parent) {
-                gOtgService->detach(parent);
-            }
-            OSSafeReleaseNULL(gOtgService);
-        }
+        svcToStop = gOtgService;
+        gOtgService = nullptr;
         if (gOtgRt) {
             unmapOtgMmioLocked(&gOtgRt->mmio);
             IOFreeData(gOtgRt, sizeof(XnuOtgRuntime));
             gOtgRt = nullptr;
         }
         gOtgGlinkLcid = 0U;
-        __atomic_store_n(&gOtgStopping, 0U, __ATOMIC_RELEASE);
         IOLockUnlock(lk);
-        terminatePeripheralsUnlocked(&stopDet);
+
+        if (svcToStop) {
+            IOService *parent = svcToStop->getProvider();
+            svcToStop->stop(parent);
+            if (parent) {
+                svcToStop->detach(parent);
+            }
+            svcToStop->release();
+        }
+        __atomic_store_n(&gOtgStopping, 0U, __ATOMIC_RELEASE);
     } else {
         __atomic_store_n(&gOtgStopping, 0U, __ATOMIC_RELEASE);
     }

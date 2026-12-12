@@ -170,6 +170,7 @@ typedef struct {
     uint64_t txBufPhys;
     uint32_t txBufBytes;
     uint32_t maxPayloadBytes;
+    uint32_t txPendingFrameBytes;
 
     uint8_t *rxBufVirt;
     uint64_t rxBufPhys;

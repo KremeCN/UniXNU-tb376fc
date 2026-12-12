@@ -1383,6 +1383,131 @@ static bool testCachePullSafetyAndNcmBusyRetry() {
     return true;
 }
 
+static bool testDbgTxBusyRetryAndNcmInitLinkUp() {
+    ActiveDwc3Fixture f;
+    CHECK(f.bringUpConfigured());
+
+    alignas(64) uint8_t ncmTx[4096] = {};
+    alignas(64) uint8_t ncmRx[4096] = {};
+    alignas(64) uint8_t dbgTx[1024] = {};
+    alignas(64) uint8_t dbgRx[256] = {};
+    uint8_t dbgRing[512] = {};
+    const uint64_t kNcmTxPa = UINT64_C(0x8c7000000);
+    const uint64_t kNcmRxPa = UINT64_C(0x8c7002000);
+    const uint64_t kDbgTxPa = UINT64_C(0x8c7004000);
+    const uint64_t kDbgRxPa = UINT64_C(0x8c7005000);
+    f.hw.addDma(kNcmTxPa, ncmTx, sizeof(ncmTx));
+    f.hw.addDma(kNcmRxPa, ncmRx, sizeof(ncmRx));
+    f.hw.addDma(kDbgTxPa, dbgTx, sizeof(dbgTx));
+    f.hw.addDma(kDbgRxPa, dbgRx, sizeof(dbgRx));
+
+    Tb376fcUsbBulkRouter router;
+    tb376fcUsbBulkRouterInit(&router);
+
+    // 1. NCM attach requires ncmDataAlt == 1 before reporting linkUp
+    f.engine.ncmDataAlt = 0u;
+    Tb376fcUsbNcmEngine ncm;
+    CHECK(tb376fcUsbNcmInit(&ncm, ncmTx, kNcmTxPa, sizeof(ncmTx), ncmRx, kNcmRxPa, sizeof(ncmRx)) == TB376FC_USBNCM_OK);
+    CHECK(tb376fcUsbNcmAttachEngine(&ncm, &f.engine, &router) == TB376FC_USBNCM_OK);
+    CHECK(!ncm.linkUp);
+    f.engine.ncmDataAlt = 1u;
+    CHECK(tb376fcUsbNcmAttachEngine(&ncm, &f.engine, &router) == TB376FC_USBNCM_OK);
+    CHECK(ncm.linkUp);
+
+    // 2. Debuglog TX stages encoded frame so transient Bulk IN BUSY retries losslessly (log data)
+    Tb376fcUsbDbgSession dbg;
+    CHECK(tb376fcUsbDbgInit(&dbg, dbgRing, sizeof(dbgRing), dbgTx, kDbgTxPa, sizeof(dbgTx),
+                            dbgRx, kDbgRxPa, sizeof(dbgRx)) == TB376FC_USBDBG_OK);
+    CHECK(tb376fcUsbDbgAttachEngine(&dbg, &f.engine, &router) == TB376FC_USBDBG_OK);
+    CHECK(tb376fcUsbDbgPoll(&dbg) == TB376FC_USBDBG_OK);
+    CHECK(dbg.rxArmed);
+
+    const char kMsg[] = "RETRY-LOG-PAYLOAD-NO-LOSS";
+    CHECK(tb376fcUsbDbgWrite(&dbg, TB376FC_USBDBG_LVL_INFO, kMsg, static_cast<uint32_t>(sizeof(kMsg) - 1u)) ==
+          TB376FC_USBDBG_OK);
+    f.hw.failNextBulkStartTransfer = true;
+    CHECK(tb376fcUsbDbgPoll(&dbg) == TB376FC_USBDBG_ERR_BUSY);
+    CHECK(!dbg.txInFlight && dbg.txPendingFrameBytes > TB376FC_USBDBG_HEADER_BYTES);
+    CHECK(tb376fcUsbDbgPoll(&dbg) == TB376FC_USBDBG_OK);
+    CHECK(dbg.txInFlight && dbg.txPendingFrameBytes == 0u);
+
+    std::vector<uint8_t> cap;
+    uint32_t proc = 0u;
+    CHECK(f.hw.completeBulkIn(TB376FC_USB_PHY_EP_DBG_IN, &cap));
+    CHECK(tb376fcDwc3PollEvents(&f.engine, &proc) == TB376FC_USB_OK);
+    Tb376fcUsbDbgFrameHeader hdr = {};
+    const uint8_t *pay = nullptr;
+    CHECK(tb376fcUsbDbgDecodeFrame(cap.data(), static_cast<uint32_t>(cap.size()), &hdr, &pay, nullptr) ==
+          TB376FC_USBDBG_OK);
+    CHECK(hdr.type == TB376FC_USBDBG_PKT_LOG_DATA && hdr.payloadLen == sizeof(kMsg) - 1u);
+    CHECK(std::memcmp(pay, kMsg, sizeof(kMsg) - 1u) == 0);
+
+    // 3. Command reply (OKPL) AND final 0x80 EOF cache-pull chunk both survive transient Bulk IN BUSY
+    // Keep a prior log TX in-flight so OKPL stays queued in pendingReplyValid until completion.
+    const char kFiller[] = "FILL";
+    CHECK(tb376fcUsbDbgWrite(&dbg, TB376FC_USBDBG_LVL_INFO, kFiller, 4u) == TB376FC_USBDBG_OK);
+    CHECK(tb376fcUsbDbgPoll(&dbg) == TB376FC_USBDBG_OK);
+    CHECK(dbg.txInFlight);
+
+    std::vector<uint8_t> smallCache(128u);
+    for (size_t i = 0; i < smallCache.size(); ++i) {
+        smallCache[i] = static_cast<uint8_t>((i * 7u + 3u) & 0xffu);
+    }
+    tb376fc_cache_buf = smallCache.data();
+    tb376fc_cache_ready = static_cast<uint32_t>(smallCache.size());
+    tb376fc_cache_pull_busy = 0u;
+
+    uint8_t cmdFrame[64] = {};
+    uint32_t cmdFrameLen = 0u;
+    const uint8_t pulMagic[4] = { 'P', 'U', 'L', '1' };
+    Tb376fcUsbDbgFrameHeader cmdHdr = {};
+    cmdHdr.type = 0x88u;
+    cmdHdr.level = TB376FC_USBDBG_LVL_INFO;
+    cmdHdr.seq = 2u;
+    cmdHdr.payloadLen = 4u;
+    CHECK(tb376fcUsbDbgEncodeFrame(&cmdHdr, pulMagic, cmdFrame, sizeof(cmdFrame), &cmdFrameLen) == TB376FC_USBDBG_OK);
+
+    CHECK(f.hw.completeBulkOut(TB376FC_USB_PHY_EP_DBG_OUT, cmdFrame, cmdFrameLen));
+    CHECK(tb376fcDwc3PollEvents(&f.engine, &proc) == TB376FC_USB_OK);
+    CHECK(tb376fc_cache_pull_busy == 1u && dbg.pendingReplyValid);
+
+    // Complete filler TX while forcing Bulk IN BUSY -> OKPL reply must remain staged and retry on Poll
+    f.hw.failNextBulkStartTransfer = true;
+    CHECK(f.hw.completeBulkIn(TB376FC_USB_PHY_EP_DBG_IN, &cap));
+    CHECK(tb376fcDwc3PollEvents(&f.engine, &proc) == TB376FC_USB_OK);
+    CHECK(!dbg.txInFlight && !dbg.pendingReplyValid && dbg.txPendingFrameBytes > TB376FC_USBDBG_HEADER_BYTES);
+    CHECK(tb376fcUsbDbgPoll(&dbg) == TB376FC_USBDBG_OK);
+    CHECK(dbg.txInFlight && dbg.txPendingFrameBytes == 0u);
+
+    // Complete OKPL reply while forcing Bulk IN BUSY -> final 0x80 EOF chunk must stay staged and retry cleanly
+    f.hw.failNextBulkStartTransfer = true;
+    CHECK(f.hw.completeBulkIn(TB376FC_USB_PHY_EP_DBG_IN, &cap));
+    CHECK(tb376fcDwc3PollEvents(&f.engine, &proc) == TB376FC_USB_OK);
+    CHECK(tb376fcUsbDbgDecodeFrame(cap.data(), static_cast<uint32_t>(cap.size()), &hdr, &pay, nullptr) ==
+          TB376FC_USBDBG_OK);
+    CHECK(hdr.type == TB376FC_USBDBG_PKT_CMD_REPLY && hdr.payloadLen == 8u);
+    CHECK(std::memcmp(pay, "OKPL", 4u) == 0);
+    CHECK(readLe32(pay + 4u) == smallCache.size());
+    CHECK(!dbg.txInFlight && dbg.txPendingFrameBytes > TB376FC_USBDBG_HEADER_BYTES);
+    CHECK(tb376fcUsbDbgPoll(&dbg) == TB376FC_USBDBG_OK);
+    CHECK(dbg.txInFlight && dbg.txPendingFrameBytes == 0u);
+
+    CHECK(f.hw.completeBulkIn(TB376FC_USB_PHY_EP_DBG_IN, &cap));
+    CHECK(tb376fcDwc3PollEvents(&f.engine, &proc) == TB376FC_USB_OK);
+    CHECK(tb376fcUsbDbgDecodeFrame(cap.data(), static_cast<uint32_t>(cap.size()), &hdr, &pay, nullptr) ==
+          TB376FC_USBDBG_OK);
+    CHECK(hdr.type == 0x06u && (hdr.flags & 0x80u) != 0u);
+    CHECK(hdr.payloadLen == 4u + smallCache.size());
+    CHECK(readLe32(pay) == 0u);
+    CHECK(std::memcmp(pay + 4u, smallCache.data(), smallCache.size()) == 0);
+    CHECK(tb376fc_cache_pull_busy == 0u);
+
+    tb376fcUsbDbgDetach(&dbg);
+    tb376fc_cache_buf = nullptr;
+    tb376fc_cache_ready = 0u;
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -1403,6 +1528,7 @@ int main() {
         { "coexistence_and_smmu_fault_quiesce", testCoexistenceAndSmmuFaultQuiesce },
         { "dwc3_error_recovery_and_ep0_guards", testDwc3ErrorRecoveryAndEp0Guards },
         { "cache_pull_safety_and_ncm_busy_retry", testCachePullSafetyAndNcmBusyRetry },
+        { "dbg_tx_busy_retry_and_ncm_init_linkup", testDbgTxBusyRetryAndNcmInitLinkUp },
     };
 
     int passed = 0;

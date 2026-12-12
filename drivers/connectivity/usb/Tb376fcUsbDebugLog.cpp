@@ -619,6 +619,36 @@ static int submitNextTxIfIdle(Tb376fcUsbDbgSession *session) {
         return TB376FC_USBDBG_ERR_DMA_BOUNDS;
     }
 
+    if (session->txPendingFrameBytes > 0u) {
+        if (session->txPendingFrameBytes > session->txBufBytes) {
+            session->txPendingFrameBytes = 0u;
+            return TB376FC_USBDBG_ERR_STATE;
+        }
+        const uint32_t retryTag = ++session->nextTxTag;
+        const int retryRc = tb376fcDwc3SubmitBulkIn(
+            session->engine,
+            TB376FC_USB_PHY_EP_DBG_IN,
+            session->txBufVirt,
+            session->txBufPhys,
+            session->txPendingFrameBytes,
+            retryTag);
+        if (retryRc == TB376FC_USB_OK) {
+            session->txPendingFrameBytes = 0u;
+            session->txInFlight = true;
+            return TB376FC_USBDBG_OK;
+        }
+        if (retryRc == TB376FC_USB_ERR_SMMU_FAULT) {
+            session->txPendingFrameBytes = 0u;
+            session->faulted = true;
+            session->smmuFaultCount += 1u;
+            return TB376FC_USBDBG_ERR_SMMU_FAULT;
+        }
+        if (retryRc == TB376FC_USB_ERR_NOT_CONFIGURED) {
+            return TB376FC_USBDBG_ERR_NOT_CONFIGURED;
+        }
+        return TB376FC_USBDBG_ERR_BUSY;
+    }
+
     Tb376fcUsbDbgFrameHeader hdr;
     zeroBytes(&hdr, sizeof(hdr));
     hdr.magic = TB376FC_USBDBG_MAGIC;
@@ -791,6 +821,9 @@ static int submitNextTxIfIdle(Tb376fcUsbDbgSession *session) {
     if (encRc != TB376FC_USBDBG_OK) {
         return encRc;
     }
+    // Stage encoded frame before Bulk IN submission so ERR_BUSY / transient errors
+    // retry the exact frame instead of silently dropping replies or pull EOF chunks.
+    session->txPendingFrameBytes = frameBytes;
 
     const uint32_t tag = ++session->nextTxTag;
     const int rc = tb376fcDwc3SubmitBulkIn(
@@ -801,10 +834,12 @@ static int submitNextTxIfIdle(Tb376fcUsbDbgSession *session) {
         frameBytes,
         tag);
     if (rc == TB376FC_USB_OK) {
+        session->txPendingFrameBytes = 0u;
         session->txInFlight = true;
         return TB376FC_USBDBG_OK;
     }
     if (rc == TB376FC_USB_ERR_SMMU_FAULT) {
+        session->txPendingFrameBytes = 0u;
         session->faulted = true;
         session->smmuFaultCount += 1u;
         return TB376FC_USBDBG_ERR_SMMU_FAULT;
@@ -1219,7 +1254,7 @@ extern "C" int tb376fcUsbDbgInit(
     session->rxBufPhys = rxBufPhys;
     session->rxBufBytes = rxBufBytes;
     session->minLogLevel = TB376FC_USBDBG_LVL_DEBUG;
-    session->initialized = true;
+    __atomic_store_n(&session->initialized, true, __ATOMIC_RELEASE);
     return TB376FC_USBDBG_OK;
 }
 
@@ -1255,6 +1290,7 @@ extern "C" int tb376fcUsbDbgAttachEngine(
     session->attached = true;
     session->txInFlight = false;
     session->rxArmed = false;
+    session->txPendingFrameBytes = 0u;
 
     if (router) {
         (void)tb376fcUsbBulkRouterSetHandler(router, TB376FC_USB_PHY_EP_DBG_OUT, tb376fcUsbDbgOnBulkComplete, session);
@@ -1271,7 +1307,7 @@ extern "C" int tb376fcUsbDbgWrite(
     uint8_t level,
     const char *data,
     uint32_t len) {
-    if (!session || !session->initialized) {
+    if (!session || !__atomic_load_n(&session->initialized, __ATOMIC_ACQUIRE)) {
         return TB376FC_USBDBG_ERR_STATE;
     }
     if (len == 0u) {
@@ -1332,7 +1368,7 @@ extern "C" void tb376fcUsbDbgOnBulkComplete(void *sessionCtx, const Tb376fcDwc3B
 }
 
 extern "C" int tb376fcUsbDbgPoll(Tb376fcUsbDbgSession *session) {
-    if (!session || !session->initialized) {
+    if (!session || !__atomic_load_n(&session->initialized, __ATOMIC_ACQUIRE)) {
         return TB376FC_USBDBG_ERR_STATE;
     }
     if (session->readOnlyMode) {
@@ -1346,12 +1382,14 @@ extern "C" int tb376fcUsbDbgPoll(Tb376fcUsbDbgSession *session) {
     }
     if (isEngineSmmuFaulted(session->engine)) {
         resetCachePullState();
+        session->txPendingFrameBytes = 0u;
         session->faulted = true;
         session->smmuFaultCount += 1u;
         return TB376FC_USBDBG_ERR_SMMU_FAULT;
     }
     if (!session->engine->configured) {
         resetCachePullState();
+        session->txPendingFrameBytes = 0u;
         session->txInFlight = false;
         session->rxArmed = false;
         return TB376FC_USBDBG_ERR_NOT_CONFIGURED;
@@ -1378,6 +1416,7 @@ extern "C" void tb376fcUsbDbgDetach(Tb376fcUsbDbgSession *session) {
     session->attached = false;
     session->txInFlight = false;
     session->rxArmed = false;
+    session->txPendingFrameBytes = 0u;
 }
 
 // ============================================================================
@@ -1591,6 +1630,7 @@ extern "C" int tb376fc_usb_dbg_start(void) {
     }
 
     tb376fcUsbDbgSetTimestampHook(&gDbgSession, xnuTimestampHook, nullptr);
+    __atomic_store_n(&tb376fc_usb_dbg_mode, 2u, __ATOMIC_RELEASE);
     tb376fc_usb_dbg_status = TB376FC_USBDBG_OK;
     syncDbgTelemetry();
     IOLog("[tb376fc-usb-dbg] active ring=%uB dma_pa=0x%llx ep=0x02/0x82\n",
@@ -1600,7 +1640,8 @@ extern "C" int tb376fc_usb_dbg_start(void) {
 }
 
 extern "C" int tb376fc_usb_dbg_bind_engine(Tb376fcDwc3Engine *engine, Tb376fcUsbBulkRouter *router) {
-    if (tb376fc_usb_dbg_mode != 2u || !gDbgSession.initialized) {
+    if (__atomic_load_n(&tb376fc_usb_dbg_mode, __ATOMIC_ACQUIRE) != 2u ||
+        !__atomic_load_n(&gDbgSession.initialized, __ATOMIC_ACQUIRE)) {
         return TB376FC_USBDBG_ERR_DISABLED;
     }
     const int rc = tb376fcUsbDbgAttachEngine(&gDbgSession, engine, router);
@@ -1609,7 +1650,8 @@ extern "C" int tb376fc_usb_dbg_bind_engine(Tb376fcDwc3Engine *engine, Tb376fcUsb
 }
 
 extern "C" int tb376fc_usb_dbg_write(uint8_t level, const char *data, uint32_t len) {
-    if (tb376fc_usb_dbg_mode != 2u || !gDbgSession.initialized) {
+    if (__atomic_load_n(&tb376fc_usb_dbg_mode, __ATOMIC_ACQUIRE) != 2u ||
+        !__atomic_load_n(&gDbgSession.initialized, __ATOMIC_ACQUIRE)) {
         return TB376FC_USBDBG_ERR_DISABLED;
     }
     const int rc = tb376fcUsbDbgWrite(&gDbgSession, level, data, len);
@@ -1618,7 +1660,8 @@ extern "C" int tb376fc_usb_dbg_write(uint8_t level, const char *data, uint32_t l
 }
 
 extern "C" int tb376fc_usb_dbg_poll(void) {
-    if (tb376fc_usb_dbg_mode != 2u || !gDbgSession.initialized) {
+    if (__atomic_load_n(&tb376fc_usb_dbg_mode, __ATOMIC_ACQUIRE) != 2u ||
+        !__atomic_load_n(&gDbgSession.initialized, __ATOMIC_ACQUIRE)) {
         return TB376FC_USBDBG_ERR_DISABLED;
     }
     const int rc = tb376fcUsbDbgPoll(&gDbgSession);
@@ -1627,10 +1670,10 @@ extern "C" int tb376fc_usb_dbg_poll(void) {
 }
 
 extern "C" int tb376fc_usb_dbg_stop(void) {
+    __atomic_store_n(&tb376fc_usb_dbg_mode, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gDbgSession.initialized, false, __ATOMIC_RELEASE);
     tb376fcUsbDbgDetach(&gDbgSession);
-    gDbgSession.initialized = false;
     releaseDbgDma();
-    tb376fc_usb_dbg_mode = 0u;
     tb376fc_usb_dbg_status = TB376FC_USBDBG_ERR_DISABLED;
     syncDbgTelemetry();
     return TB376FC_USBDBG_OK;
