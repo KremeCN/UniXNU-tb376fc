@@ -360,6 +360,28 @@ int main(void) {
                        slots, &slot_cnt, 3u, sizeof(MockScanSlot), offsetof(MockScanSlot, bssid), target_mac) == 1u);
             assert(slot_cnt == 2u && slots[0].tag == 1u && slots[1].tag == 3u && slots[2].tag == 0u);
         }
+        /* TXC-SKIP/teardown accounting, EAPOL per-cookie gate, 4-way deauth gate & CE gather drop */
+        {
+            uint8_t in_flight[8] = { 0u, 1u, 0u, 1u, 0u, 0u, 0u, 0u };
+            uint64_t tx_comp = 10u, tx_ack = 10u, tx_err = 0u;
+            tb376fc_wifi_dp_txc_account(
+                TB376FC_WIFI_DP_TXC_SKIP_INVALID, 0u, 0u, 0u,
+                in_flight, 8u, 12u, &tx_comp, &tx_ack, &tx_err);
+            assert(tx_comp == 11u && tx_ack == 10u && tx_err == 1u);
+            assert(!tb376fc_wifi_dp_tx_cookie_completed(in_flight, 8u, 4u));
+            assert(tb376fc_wifi_eapol_tx_should_install_keys(true, 4u));
+            assert(!tb376fc_wifi_eapol_tx_should_install_keys(true, 0u));
+            assert(tb376fc_wifi_dp_tx_reconcile_teardown(in_flight, 8u, 12u, &tx_comp) == 2u);
+            assert(tx_comp == 12u && tb376fc_wifi_dp_tx_cookie_completed(in_flight, 8u, 4u));
+            assert(tb376fc_wifi_mgmt_deauth_rx_active(false, true));
+            assert(!tb376fc_wifi_mgmt_deauth_rx_active(false, false));
+            {
+                uint8_t dummy[16];
+                size_t out_len = 7u;
+                assert(!tb376fc_wifi_ce_reassemble_one(NULL, NULL, NULL, dummy, sizeof(dummy), &out_len, 4u));
+                assert(out_len == 0u);
+            }
+        }
     }
 
     printf("[test_wifi_ps_c11] PASS: freestanding ISO C11 -pedantic verified\n");

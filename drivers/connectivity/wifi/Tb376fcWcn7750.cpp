@@ -2001,13 +2001,15 @@ static bool ceSendFrame(uintptr_t bar_va, WcnCeTxPipe *p, const uint8_t *pkt, si
     return true;
 }
 
-static bool ceReapRxSeg(
+static Tb376fcWifiCeSegStatus ceReapRxSeg(
     uintptr_t bar_va,
     WcnCeRxPipe *p,
     uint8_t *out_buf,
     size_t out_cap,
     size_t *out_len,
     bool *out_gather) {
+    if (out_len) *out_len = 0u;
+    if (out_gather) *out_gather = false;
     const uint32_t sHp = TB376FC_WIFI_CE0_DST_STATUS_HP_OFF + p->ce_id * TB376FC_WIFI_CE_REG_STRIDE;
     const uint32_t dHp = TB376FC_WIFI_CE0_DST_HP_OFF + p->ce_id * TB376FC_WIFI_CE_REG_STRIDE;
     const uint32_t curTpDwords = p->status_tp_idx * 4u;
@@ -2022,7 +2024,7 @@ static bool ceReapRxSeg(
         hwHpDwords = barRd32(bar_va, sHp + TB376FC_WIFI_SRNG_PTR_HP);
     }
     if (hwHpDwords == 0xffffffffu || hwHpDwords >= ringDwords || hwHpDwords == curTpDwords) {
-        return false;
+        return TB376FC_WIFI_CE_SEG_EMPTY;
     }
     const uint32_t slot = p->status_tp_idx;
     uint8_t *sdesc = p->status_ring_va + static_cast<size_t>(slot) * 16u;
@@ -2032,7 +2034,7 @@ static bool ceReapRxSeg(
         /* Exact qca_cld3_wcn7750.ko ce_completed_recv_next_nolock_srng @ 0x3fcac8:
          * NEVER advance TP when nbytes==0 (DMA descriptor still in flight); retry next poll! */
         p->zero_len_retries += 1u;
-        return false;
+        return TB376FC_WIFI_CE_SEG_EMPTY;
     }
     /* Clear ONLY w0[31:16] nbytes in NC status descriptor (exact @ 0x3fcbe4: and x8, #0xffffffff0000ffff) */
     wrLe32(sdesc, rdLe32(sdesc) & 0x0000ffffu);
@@ -2046,13 +2048,16 @@ static bool ceReapRxSeg(
     const uint32_t bufIdx = (dstSlot < 128u) ? static_cast<uint32_t>(p->posted_buf_idx[dstSlot]) : slot;
     p->dst_tp_idx = (dstSlot + 1u) % p->nentries;
     uint8_t *rxBuf = p->buf_pool_va + static_cast<size_t>(bufIdx) * p->buf_stride;
-    if (nbytes <= p->buf_stride && nbytes <= out_cap) {
+    size_t copied = 0u;
+    if (out_buf != nullptr && nbytes <= p->buf_stride && nbytes <= out_cap) {
         wcnCacheCleanInv(rxBuf, nbytes);
         wcnCopy(out_buf, rxBuf, nbytes);
-        *out_len = nbytes;
+        copied = nbytes;
     } else {
         p->rx_drops += 1u;
-        *out_len = 0u;
+    }
+    if (out_len) {
+        *out_len = copied;
     }
     if (out_gather) {
         *out_gather = gather;
@@ -2072,33 +2077,28 @@ static bool ceReapRxSeg(
     p->dst_hp_idx = (p->dst_hp_idx + 1u) % p->nentries;
     barWr32(bar_va, dHp + TB376FC_WIFI_SRNG_PTR_HP, p->dst_hp_idx * 2u);
     wcnDsbSy();
-    return (*out_len > 0u);
+    return (copied > 0u) ? TB376FC_WIFI_CE_SEG_OK : TB376FC_WIFI_CE_SEG_DROPPED;
+}
+
+struct WcnCeReapCtx {
+    uintptr_t    bar_va;
+    WcnCeRxPipe *pipe;
+};
+
+static Tb376fcWifiCeSegStatus ceReapRxSegTrampoline(
+    void *ctx, uint8_t *out_buf, size_t out_cap, size_t *out_len, bool *out_gather) {
+    WcnCeReapCtx *c = static_cast<WcnCeReapCtx *>(ctx);
+    return ceReapRxSeg(c->bar_va, c->pipe, out_buf, out_cap, out_len, out_gather);
+}
+
+static void ceReapRxDelay10Us(void * /*ctx*/) {
+    IODelay(10u);
 }
 
 static bool ceReapRxOne(uintptr_t bar_va, WcnCeRxPipe *p, uint8_t *out_buf, size_t out_cap, size_t *out_len) {
-    size_t total = 0u;
-    bool gather = false;
-    if (!ceReapRxSeg(bar_va, p, out_buf, out_cap, &total, &gather)) {
-        *out_len = 0u;
-        return false;
-    }
-    while (gather && total < out_cap) {
-        size_t segLen = 0u;
-        bool gotNext = false;
-        for (uint32_t spin = 0u; spin < 200u; ++spin) {
-            if (ceReapRxSeg(bar_va, p, out_buf + total, out_cap - total, &segLen, &gather)) {
-                total += segLen;
-                gotNext = true;
-                break;
-            }
-            IODelay(10u);
-        }
-        if (!gotNext) {
-            break;
-        }
-    }
-    *out_len = total;
-    return (total > 0u);
+    WcnCeReapCtx ctx = { bar_va, p };
+    return tb376fc_wifi_ce_reassemble_one(
+        ceReapRxSegTrampoline, ceReapRxDelay10Us, &ctx, out_buf, out_cap, out_len, 200u);
 }
 
 static uint32_t getWifiSettingsEnabled(void);
@@ -2552,10 +2552,10 @@ static bool dpHasFreeTxSlot(void) {
     return false;
 }
 
-static bool dpSendEthFrame(uintptr_t bar_va, const uint8_t *eth, size_t len, uint8_t tid) {
-    if (!gDp.initialized || !eth || len < ETHER_HDR_LEN || len > kWifiBufStride) return false;
+static uint32_t dpSendEthFrame(uintptr_t bar_va, const uint8_t *eth, size_t len, uint8_t tid) {
+    if (!gDp.initialized || !eth || len < ETHER_HDR_LEN || len > kWifiBufStride) return 0u;
     if (!tb376fc_wifi_ps_tx_ring_has_slot(dpCountTxInFlight(), kWifiTxBufCount, gDp.sw2tcl1.nentries)) {
-        return false;
+        return 0u;
     }
     uint32_t slot = kWifiTxBufCount;
     for (uint32_t i = 0u; i < kWifiTxBufCount; ++i) {
@@ -2566,7 +2566,7 @@ static bool dpSendEthFrame(uintptr_t bar_va, const uint8_t *eth, size_t len, uin
             break;
         }
     }
-    if (slot >= kWifiTxBufCount) return false;
+    if (slot >= kWifiTxBufCount) return 0u;
 
     uint8_t *dstBuf = gDp.tx_pool_va + static_cast<size_t>(slot) * kWifiBufStride;
     const uint64_t biova = gDp.tx_pool_iova + static_cast<uint64_t>(slot) * kWifiBufStride;
@@ -2598,14 +2598,14 @@ static bool dpSendEthFrame(uintptr_t bar_va, const uint8_t *eth, size_t len, uin
     tcl->hp_idx = (tcl->hp_idx + 1u) % tcl->nentries;
     barWr32(bar_va, tcl->reg1_chip + TB376FC_WIFI_SRNG_PTR_HP, tcl->hp_idx * 8u);
     wcnDsbSy();
-    __atomic_fetch_add(&gDp.tx_submitted, 1ull, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&gDp.tx_submitted, 1ull, __ATOMIC_RELEASE);
     if (gDpTxDiagBudget > 0u) {
         --gDpTxDiagBudget;
         IOLog("[tb376fc-wifi-dp] TX ck=%u len=%lu tid=%u etype=0x%04x da=%02x:%02x sa=%02x:%02x ast=0x%x\n",
               cookie, static_cast<unsigned long>(len), static_cast<uint32_t>(tid),
               rdBe16(dstBuf + 12u), dstBuf[4], dstBuf[5], dstBuf[10], dstBuf[11], hlmMeta);
     }
-    return true;
+    return cookie;
 }
 
 static uint32_t dpReapTxComp(uintptr_t bar_va) {
@@ -2635,16 +2635,18 @@ static uint32_t dpReapTxComp(uintptr_t bar_va) {
         if (act == static_cast<uint32_t>(TB376FC_WIFI_DP_TXC_RETRY_HOLD)) {
             break;
         }
+        const uint64_t txSubNow = __atomic_load_n(&gDp.tx_submitted, __ATOMIC_ACQUIRE);
+        uint64_t txCompNow = __atomic_load_n(&gDp.tx_completed, __ATOMIC_RELAXED);
+        uint64_t txAckNow  = __atomic_load_n(&gDp.tx_acked, __ATOMIC_RELAXED);
+        uint64_t txErrNow  = __atomic_load_n(&gDp.tx_err, __ATOMIC_RELAXED);
+        tb376fc_wifi_dp_txc_account(
+            act, comp.cookie, comp.tqm_release_reason, comp.wbm_internal_err,
+            gDp.tx_in_flight, kWifiTxBufCount, txSubNow,
+            &txCompNow, &txAckNow, &txErrNow);
+        __atomic_store_n(&gDp.tx_completed, txCompNow, __ATOMIC_RELEASE);
+        __atomic_store_n(&gDp.tx_acked, txAckNow, __ATOMIC_RELAXED);
+        __atomic_store_n(&gDp.tx_err, txErrNow, __ATOMIC_RELAXED);
         if (act == static_cast<uint32_t>(TB376FC_WIFI_DP_TXC_CONSUME_OK)) {
-            if (comp.cookie >= 1u && comp.cookie <= kWifiTxBufCount) {
-                gDp.tx_in_flight[comp.cookie - 1u] = 0u;
-            }
-            __atomic_fetch_add(&gDp.tx_completed, 1ull, __ATOMIC_RELAXED);
-            if (comp.tqm_release_reason == 0u && comp.wbm_internal_err == 0u) {
-                __atomic_fetch_add(&gDp.tx_acked, 1ull, __ATOMIC_RELAXED);
-            } else {
-                __atomic_fetch_add(&gDp.tx_err, 1ull, __ATOMIC_RELAXED);
-            }
             if (gDpTxcDiagBudget > 0u) {
                 --gDpTxcDiagBudget;
                 IOLog("[tb376fc-wifi-dp] TXC ck=%u src=%u rsn=%u ierr=%u peer=%u txc=%u\n",
@@ -2656,8 +2658,9 @@ static uint32_t dpReapTxComp(uintptr_t bar_va) {
             }
         } else if (gDpTxcDiagBudget > 0u) {
             --gDpTxcDiagBudget;
-            IOLog("[tb376fc-wifi-dp] TXC-SKIP tp=%u hp=%u w0=0x%x w1=0x%x w2=0x%x\n",
-                  curTpDwords, hwHp, rdLe32(desc + 0x00u), rdLe32(desc + 0x04u), rdLe32(desc + 0x08u));
+            IOLog("[tb376fc-wifi-dp] TXC-SKIP tp=%u hp=%u ck=%u w0=0x%x w1=0x%x w2=0x%x\n",
+                  curTpDwords, hwHp, comp.cookie,
+                  rdLe32(desc + 0x00u), rdLe32(desc + 0x04u), rdLe32(desc + 0x08u));
         }
         wcnZero(desc, 32u);
         wcnDsbSy();
@@ -2775,7 +2778,8 @@ static void handleWifiWmiEvent(
             gWifiAssoc.assoc_aid = aid;
             IOLog("[tb376fc-wifi] 802.11 AssocResp status=%u aid=%u rssi=%d\n", st, aid, mrx.rssi_dbm);
         }
-    } else if ((fsub == 12u || fsub == 10u) && mrx.frame_len >= 26u && gWifiAssoc.connected) {
+    } else if ((fsub == 12u || fsub == 10u) && mrx.frame_len >= 26u &&
+               tb376fc_wifi_mgmt_deauth_rx_active(gWifiAssoc.connected, gWifiAssoc.vdev_started)) {
         if (wcnCmp(mrx.frame + 16u, gWifiAssoc.bssid, 6u) == 0 &&
             (wcnCmp(mrx.frame + 4u, gWmi.sta_mac, 6u) == 0 || mrx.frame[4] == 0xffu)) {
             const bool isAuth = (__atomic_load_n(&gWifiAssoc.authorized, __ATOMIC_ACQUIRE) != 0u);
@@ -2802,28 +2806,79 @@ static void handleRxEapolFrame(
     DrainWmiFn &&drain_wmi,
     uint32_t *out_actions) {
     static uint8_t eapolTxBuf[512];
+    /* Snapshot key-install state before parsing so a ring-full EAPOL TX failure
+     * cleanly rolls back install flags (keeping last_replay monotonic) for AP retry. */
+    const Tb376fcWifi4WayState prevState = gWifiAssoc.fourway.state;
+    const bool prevPtkInstalled = gWifiAssoc.fourway.ptk_installed;
+    const bool prevGtkInstalled = gWifiAssoc.fourway.gtk_installed;
+    const bool prevGtkValid = gWifiAssoc.fourway.gtk_valid;
+    const uint8_t prevGtkIdx = gWifiAssoc.fourway.gtk_key_idx;
+    const uint8_t prevGtkLen = gWifiAssoc.fourway.gtk_len;
+    uint8_t prevGtk[32];
+    uint8_t prevGtkRsc[8];
+    wcnCopy(prevGtk, gWifiAssoc.fourway.gtk, sizeof(prevGtk));
+    wcnCopy(prevGtkRsc, gWifiAssoc.fourway.gtk_rsc, sizeof(prevGtkRsc));
+
     size_t txLen = 0u;
     const uint32_t act = tb376fc_wifi_eapol_handle_rx(
         &gWifiAssoc.fourway, eth, eth_len, eapolTxBuf, sizeof(eapolTxBuf), &txLen);
-    if (out_actions) *out_actions |= act;
     IOLog("[tb376fc-wifi] EAPOL RX len=%lu act=0x%x st=%u m1=%u m3=%u grp=%u tx=%lu\n",
           static_cast<unsigned long>(eth_len), act, static_cast<uint32_t>(gWifiAssoc.fourway.state),
           gWifiAssoc.fourway.m1_count, gWifiAssoc.fourway.m3_count,
           gWifiAssoc.fourway.group_rekey_count, static_cast<unsigned long>(txLen));
 
-    if ((act & TB376FC_EAPOL_ACT_SEND_FRAME) != 0u && txLen > 0u) {
-        const uint64_t compBefore = __atomic_load_n(&gDp.tx_completed, __ATOMIC_RELAXED);
-        (void)dpSendEthFrame(bar_va, eapolTxBuf, txLen, 6u);
-        /* Wait for unencrypted M4 / Group M2 TX completion BEFORE installing hardware keys! */
+    const bool sendRequired = ((act & TB376FC_EAPOL_ACT_SEND_FRAME) != 0u && txLen > 0u);
+    uint32_t eapolCookie = 0u;
+    if (sendRequired) {
+        eapolCookie = dpSendEthFrame(bar_va, eapolTxBuf, txLen, 6u);
+        for (uint32_t retry = 0u; eapolCookie == 0u && retry < 25u; ++retry) {
+            (void)dpReapTxComp(bar_va);
+            eapolCookie = dpSendEthFrame(bar_va, eapolTxBuf, txLen, 6u);
+            if (eapolCookie != 0u) break;
+            IOSleep(1);
+        }
+        if (!tb376fc_wifi_eapol_tx_should_install_keys(sendRequired, eapolCookie)) {
+            IOLog("[tb376fc-wifi] EAPOL TX FAIL ring full act=0x%x tx=%lu — aborting key install\n",
+                  act, static_cast<unsigned long>(txLen));
+            gWifiAssoc.fourway.state = prevState;
+            gWifiAssoc.fourway.ptk_installed = prevPtkInstalled;
+            gWifiAssoc.fourway.gtk_installed = prevGtkInstalled;
+            gWifiAssoc.fourway.gtk_valid = prevGtkValid;
+            gWifiAssoc.fourway.gtk_key_idx = prevGtkIdx;
+            gWifiAssoc.fourway.gtk_len = prevGtkLen;
+            wcnCopy(gWifiAssoc.fourway.gtk, prevGtk, sizeof(prevGtk));
+            wcnCopy(gWifiAssoc.fourway.gtk_rsc, prevGtkRsc, sizeof(prevGtkRsc));
+            wcnZero(prevGtk, sizeof(prevGtk));
+            wcnZero(prevGtkRsc, sizeof(prevGtkRsc));
+            wcnZero(eapolTxBuf, sizeof(eapolTxBuf));
+            if (out_actions) {
+                *out_actions |= (act & ~(TB376FC_EAPOL_ACT_COMPLETE |
+                                         TB376FC_EAPOL_ACT_INSTALL_PTK |
+                                         TB376FC_EAPOL_ACT_INSTALL_GTK));
+            }
+            return;
+        }
+        /* Wait specifically for THIS EAPOL M4 / Group M2 cookie completion BEFORE installing hardware keys! */
         if ((act & (TB376FC_EAPOL_ACT_INSTALL_PTK | TB376FC_EAPOL_ACT_INSTALL_GTK)) != 0u) {
+            bool cookieDone = false;
             for (uint32_t ms = 0u; ms < 60u; ++ms) {
                 (void)dpReapTxComp(bar_va);
-                if (__atomic_load_n(&gDp.tx_completed, __ATOMIC_RELAXED) > compBefore) break;
+                if (tb376fc_wifi_dp_tx_cookie_completed(
+                        gDp.tx_in_flight, kWifiTxBufCount, eapolCookie)) {
+                    cookieDone = true;
+                    break;
+                }
                 IOSleep(1);
+            }
+            if (!cookieDone) {
+                IOLog("[tb376fc-wifi] EAPOL TX ck=%u completion wait timeout (60ms)\n", eapolCookie);
             }
             IOSleep(15);
         }
     }
+    wcnZero(prevGtk, sizeof(prevGtk));
+    wcnZero(prevGtkRsc, sizeof(prevGtkRsc));
+    if (out_actions) *out_actions |= act;
 
     static uint8_t wmiKeyBuf[256];
     if ((act & TB376FC_EAPOL_ACT_INSTALL_PTK) != 0u && gWifiAssoc.fourway.ptk_valid) {
@@ -4263,7 +4318,7 @@ static int runStageW2ScanOnBar(
             size_t flen = 0u;
             for (uint32_t b = 0u; b < 32u && dpHasFreeTxSlot() &&
                                   en1TxQueuePop(en1TxTmp, sizeof(en1TxTmp), &flen); ++b) {
-                if (dpSendEthFrame(bar_va, en1TxTmp, flen, 0u)) ++work;
+                if (dpSendEthFrame(bar_va, en1TxTmp, flen, 0u) != 0u) ++work;
             }
         }
         return work;
@@ -4406,6 +4461,32 @@ static int runStageW2ScanOnBar(
             const size_t wl = tb376fc_wcn_wmi_vdev_down(gWmi.htc_wmi_ep, 0u, txPkt, sizeof(txPkt));
             if (wl > 0u && htcSendWmi(txPkt, wl)) {
                 drainWmiMs(20u);
+            }
+        }
+        if (gDp.initialized) {
+            if (!wpssFatalSeen) {
+                for (uint32_t ms = 0u; ms < 20u; ++ms) {
+                    const uint32_t reaped = dpReapTxComp(bar_va);
+                    if (__atomic_load_n(&gDp.tx_completed, __ATOMIC_ACQUIRE) >=
+                        __atomic_load_n(&gDp.tx_submitted, __ATOMIC_ACQUIRE) &&
+                        reaped == 0u) {
+                        break;
+                    }
+                    IOSleep(1);
+                }
+            }
+            const uint64_t txSubNow = __atomic_load_n(&gDp.tx_submitted, __ATOMIC_ACQUIRE);
+            const uint64_t txCompBefore = __atomic_load_n(&gDp.tx_completed, __ATOMIC_ACQUIRE);
+            uint64_t txCompNow = txCompBefore;
+            const uint32_t clearedSlots = tb376fc_wifi_dp_tx_reconcile_teardown(
+                gDp.tx_in_flight, kWifiTxBufCount, txSubNow, &txCompNow);
+            __atomic_store_n(&gDp.tx_completed, txCompNow, __ATOMIC_RELEASE);
+            if (clearedSlots > 0u || txCompNow > txCompBefore) {
+                IOLog("[tb376fc-wifi-dp] teardown reconciled slots=%u comp=%llu->%llu sub=%llu\n",
+                      clearedSlots,
+                      static_cast<unsigned long long>(txCompBefore),
+                      static_cast<unsigned long long>(txCompNow),
+                      static_cast<unsigned long long>(txSubNow));
             }
         }
         gAssoc.state = TB376FC_WIFI_ASSOC_IDLE;
@@ -4809,10 +4890,12 @@ static int runStageW2ScanOnBar(
                 IOSleep(1);
             }
             if ((eapolAct & TB376FC_EAPOL_ACT_COMPLETE) == 0u) {
-                IOLog("[tb376fc-wifi] WPA2 4-way failed act=0x%x st=%u m1=%u m3=%u deauth=%u reo=%llu wbm=%llu tx=%llu ack=%llu\n",
+                const bool deauthSeen = gWifiAssoc.deauth_rx_seen;
+                const uint16_t deauthReason = gWifiAssoc.deauth_rx_reason;
+                IOLog("[tb376fc-wifi] WPA2 4-way failed act=0x%x st=%u m1=%u m3=%u deauth=%u rsn=%u reo=%llu wbm=%llu tx=%llu ack=%llu\n",
                       eapolAct, static_cast<uint32_t>(gWifiAssoc.fourway.state),
                       gWifiAssoc.fourway.m1_count, gWifiAssoc.fourway.m3_count,
-                      gWifiAssoc.deauth_rx_seen ? 1u : 0u,
+                      deauthSeen ? 1u : 0u, static_cast<uint32_t>(deauthReason),
                       static_cast<unsigned long long>(gDp.rx_reo_pkts),
                       static_cast<unsigned long long>(gDp.rx_wbm_pkts),
                       static_cast<unsigned long long>(gDp.tx_submitted),
@@ -4820,9 +4903,14 @@ static int runStageW2ScanOnBar(
                 dumpCeState("4-way timeout");
                 teardownLiveAssoc(false);
                 assocVerbose = false;
-                commitAssocFailToA11(
-                    (eapolAct & TB376FC_EAPOL_ACT_MIC_FAIL) ? TB376FC_A11_ASSOC_RES_UNSPEC_FAIL
-                                                            : TB376FC_A11_ASSOC_RES_TIMEOUT, 1u);
+                const uint32_t a11FailRes =
+                    ((eapolAct & TB376FC_EAPOL_ACT_MIC_FAIL) != 0u || deauthSeen)
+                        ? TB376FC_A11_ASSOC_RES_UNSPEC_FAIL
+                        : TB376FC_A11_ASSOC_RES_TIMEOUT;
+                const uint32_t ieeeFailSt = (deauthSeen && deauthReason != 0u)
+                                                ? static_cast<uint32_t>(deauthReason)
+                                                : 1u;
+                commitAssocFailToA11(a11FailRes, ieeeFailSt);
                 return false;
             }
             cl = tb376fc_wifi_wmi_build_vdev_set_param_cmd(
@@ -5025,6 +5113,12 @@ static int runStageW2ScanOnBar(
         uint32_t diagHbSeq = 0u;
         uint32_t stallXrayLogged = 0u;
         bool prevSleepScanSuppressed = false;
+        uint32_t standbyLogArg = 0u;
+        const bool wifiStandbyLog =
+            (PE_parse_boot_argn("tb376fc-standby-log", &standbyLogArg, sizeof(standbyLogArg)) && standbyLogArg != 0u) ||
+            (PE_parse_boot_argn("standby-log", &standbyLogArg, sizeof(standbyLogArg)) && standbyLogArg != 0u);
+        Tb376fcWifiHbFilter hbFilter;
+        tb376fc_wifi_hb_filter_init(&hbFilter);
         Tb376fcWifiPsDataTracker psDataTr;
         tb376fc_wifi_ps_data_tracker_init(&psDataTr);
         for (;;) {
@@ -5333,34 +5427,58 @@ static int runStageW2ScanOnBar(
                     tb376fc_wifi_smmu_sgfsr = curSgfsr;
                     tb376fc_wifi_smmu_cb10_fsr = curCbFsr;
                 }
-                /* Unconditional 10 s forensic heartbeat (never capped, fires asleep or after fatal, 0 BAR) */
+                /* Forensic heartbeat: always log awake / on fault / on state change; during clean
+                 * steady S2Idle (ps=2 fat=0), throttle to 60 s when standby-log=1 and stay silent
+                 * in production (0 USB-DBG TX wakeups), while still checking WPSS fatal every 10 s. */
                 ++diagHbSeq;
                 const uint32_t hbSk = readSlaveKernelRo();
                 const uint32_t hbCe2Sh = ce2.shadow_stat_hp_va ? *ce2.shadow_stat_hp_va : 0u;
-                char hbSm[73];
-                hbSm[0] = '\0';
-                if (wpssFatalSeen || (hbSk & (1u << TB376FC_WIFI_SMP2P_SLAVE_FATAL_BIT)) != 0u) {
-                    Tb376fcWifiDiagRing *r = __atomic_load_n(&gWifiDiagRing, __ATOMIC_ACQUIRE);
-                    if (r && r->fatal_seen != 0u && r->fatal_smem_len > 0u) {
-                        (void)tb376fc_wifi_diag_sanitize_str(r->fatal_smem626, hbSm, sizeof(hbSm));
-                    } else {
-                        readSmem626Sanitized(hbSm, sizeof(hbSm));
-                    }
-                }
                 const uint32_t hbInFlight = dpCountTxInFlight();
-                IOLog("[tb376fc-wifi-hb] sk=0x%x fat=%u dp=%u ps=%u/%u/%u/%u c=%u/%u tx=%llu/%llu/%llu rx=%llu q=%u f=%u ce2=%x sm=\"%s\"\n",
-                      hbSk, wpssFatalSeen ? 1u : 0u, gDp.initialized ? 1u : 0u,
-                      gWifiPsRt.ps.fsm_state,
-                      static_cast<unsigned>(gWifiPsRt.ps.soc_awake),
-                      static_cast<unsigned>(gWifiPsRt.ps.wmi_ps_active),
-                      static_cast<unsigned>(gWifiPsRt.ps.qmi_ps_active),
-                      gWifiAssoc.connected ? 1u : 0u,
-                      (__atomic_load_n(&gWifiAssoc.authorized, __ATOMIC_ACQUIRE) != 0u) ? 1u : 0u,
-                      static_cast<unsigned long long>(__atomic_load_n(&gDp.tx_submitted, __ATOMIC_RELAXED)),
-                      static_cast<unsigned long long>(__atomic_load_n(&gDp.tx_completed, __ATOMIC_RELAXED)),
-                      static_cast<unsigned long long>(__atomic_load_n(&gDp.tx_err, __ATOMIC_RELAXED)),
-                      static_cast<unsigned long long>(__atomic_load_n(&gDp.rx_frames, __ATOMIC_RELAXED)),
-                      en1TxQueueDepth(), hbInFlight, hbCe2Sh, hbSm);
+                const uint32_t hbAuth = (__atomic_load_n(&gWifiAssoc.authorized, __ATOMIC_ACQUIRE) != 0u) ? 1u : 0u;
+                const uint64_t hbTxSub = __atomic_load_n(&gDp.tx_submitted, __ATOMIC_RELAXED);
+                const uint64_t hbTxCmp = __atomic_load_n(&gDp.tx_completed, __ATOMIC_RELAXED);
+                const uint64_t hbTxErr = __atomic_load_n(&gDp.tx_err, __ATOMIC_RELAXED);
+                const uint64_t hbRxFrm = __atomic_load_n(&gDp.rx_frames, __ATOMIC_RELAXED);
+                const bool hbFault = wpssFatalSeen ||
+                    ((hbSk & (1u << TB376FC_WIFI_SMP2P_SLAVE_FATAL_BIT)) != 0u) ||
+                    (hbInFlight >= 64u);
+                const bool asleepForHb = tb376fc_wifi_ps_is_asleep(panelOn, s2State);
+                Tb376fcWifiHbSnapshot hbSnap;
+                hbSnap.sk_bits       = hbSk;
+                hbSnap.fatal_seen    = wpssFatalSeen ? 1u : 0u;
+                hbSnap.fsm_state     = gWifiPsRt.ps.fsm_state;
+                hbSnap.soc_awake     = gWifiPsRt.ps.soc_awake;
+                hbSnap.wmi_ps_active = gWifiPsRt.ps.wmi_ps_active;
+                hbSnap.qmi_ps_active = gWifiPsRt.ps.qmi_ps_active;
+                hbSnap.connected     = gWifiAssoc.connected ? 1u : 0u;
+                hbSnap.authorized    = hbAuth;
+                hbSnap.in_flight     = hbInFlight;
+                hbSnap.tx_err        = hbTxErr;
+                if (tb376fc_wifi_hb_should_log(&hbFilter, &hbSnap, asleepForHb, hbFault, wifiStandbyLog, nowMs)) {
+                    char hbSm[73];
+                    hbSm[0] = '\0';
+                    if (wpssFatalSeen || (hbSk & (1u << TB376FC_WIFI_SMP2P_SLAVE_FATAL_BIT)) != 0u) {
+                        Tb376fcWifiDiagRing *r = __atomic_load_n(&gWifiDiagRing, __ATOMIC_ACQUIRE);
+                        if (r && r->fatal_seen != 0u && r->fatal_smem_len > 0u) {
+                            (void)tb376fc_wifi_diag_sanitize_str(r->fatal_smem626, hbSm, sizeof(hbSm));
+                        } else {
+                            readSmem626Sanitized(hbSm, sizeof(hbSm));
+                        }
+                    }
+                    IOLog("[tb376fc-wifi-hb] sk=0x%x fat=%u dp=%u ps=%u/%u/%u/%u c=%u/%u tx=%llu/%llu/%llu rx=%llu q=%u f=%u ce2=%x sm=\"%s\"\n",
+                          hbSk, wpssFatalSeen ? 1u : 0u, gDp.initialized ? 1u : 0u,
+                          gWifiPsRt.ps.fsm_state,
+                          static_cast<unsigned>(gWifiPsRt.ps.soc_awake),
+                          static_cast<unsigned>(gWifiPsRt.ps.wmi_ps_active),
+                          static_cast<unsigned>(gWifiPsRt.ps.qmi_ps_active),
+                          gWifiAssoc.connected ? 1u : 0u,
+                          hbAuth,
+                          static_cast<unsigned long long>(hbTxSub),
+                          static_cast<unsigned long long>(hbTxCmp),
+                          static_cast<unsigned long long>(hbTxErr),
+                          static_cast<unsigned long long>(hbRxFrm),
+                          en1TxQueueDepth(), hbInFlight, hbCe2Sh, hbSm);
+                }
                 if (gDp.initialized && !wpssFatalSeen && gWifiPsRt.ps.soc_awake != 0u &&
                     hbInFlight >= 64u && stallXrayLogged < 2u) {
                     ++stallXrayLogged;
@@ -6469,12 +6587,14 @@ static void attachWifiEn1Interface(const uint8_t mac[6]) {
         }
         if (IOService *provider = IOService::getResourceService()) {
             IOService *svc = OSTypeAlloc(IOService);
-            if (svc && svc->init()) {
-                svc->setName("wlan");
-                svc->setProperty("compatible", "qcom,wcn7750");
-                svc->setProperty("BSD Name", "en1");
-                svc->setProperty("IOMACAddress", const_cast<uint8_t *>(mac), 6u);
-                if (svc->attach(provider)) svc->registerService();
+            if (svc) {
+                if (svc->init()) {
+                    svc->setName("wlan");
+                    svc->setProperty("compatible", "qcom,wcn7750");
+                    svc->setProperty("BSD Name", "en1");
+                    svc->setProperty("IOMACAddress", const_cast<uint8_t *>(mac), 6u);
+                    if (svc->attach(provider)) svc->registerService();
+                }
                 svc->release();
             }
         }

@@ -2031,6 +2031,295 @@ static void testWmiRoamEvent0xb001BmissSilentDisconnect() {
     }
 }
 
+void testS2IdleHeartbeatLogFilter() {
+    Tb376fcWifiHbFilter flt;
+    tb376fc_wifi_hb_filter_init(&flt);
+
+    Tb376fcWifiHbSnapshot awakeSnap{};
+    awakeSnap.sk_bits = 0x2u;
+    awakeSnap.fsm_state = 0u;
+    awakeSnap.soc_awake = 1u;
+
+    /* Awake always logs on every 10 s tick */
+    assert(tb376fc_wifi_hb_should_log(&flt, &awakeSnap, false, false, false, 10000ull));
+    assert(tb376fc_wifi_hb_should_log(&flt, &awakeSnap, false, false, false, 20000ull));
+
+    /* Entering S2Idle (state change 0 -> 2) logs ONCE to confirm sleep entry */
+    Tb376fcWifiHbSnapshot sleepSnap = awakeSnap;
+    sleepSnap.fsm_state = 2u;
+    sleepSnap.soc_awake = 0u;
+    sleepSnap.qmi_ps_active = 1u;
+    assert(tb376fc_wifi_hb_should_log(&flt, &sleepSnap, true, false, false, 30000ull));
+
+    /* Clean prod S2Idle (standby-log=0): 0 heartbeat chatter even across hours */
+    assert(!tb376fc_wifi_hb_should_log(&flt, &sleepSnap, true, false, false, 40000ull));
+    assert(!tb376fc_wifi_hb_should_log(&flt, &sleepSnap, true, false, false, 90000ull));
+    assert(!tb376fc_wifi_hb_should_log(&flt, &sleepSnap, true, false, false, 3600000ull));
+
+    /* Clean S2Idle with standby-log=1: throttled to >= 60 s */
+    tb376fc_wifi_hb_filter_init(&flt);
+    assert(tb376fc_wifi_hb_should_log(&flt, &sleepSnap, true, false, true, 30000ull));
+    assert(!tb376fc_wifi_hb_should_log(&flt, &sleepSnap, true, false, true, 40000ull));
+    assert(!tb376fc_wifi_hb_should_log(&flt, &sleepSnap, true, false, true, 80000ull));
+    assert(tb376fc_wifi_hb_should_log(&flt, &sleepSnap, true, false, true, 90000ull));
+    assert(!tb376fc_wifi_hb_should_log(&flt, &sleepSnap, true, false, true, 100000ull));
+    assert(tb376fc_wifi_hb_should_log(&flt, &sleepSnap, true, false, true, 150000ull));
+
+    /* Fault / fatal or state transition in S2Idle ALWAYS logs immediately */
+    Tb376fcWifiHbSnapshot fatalSnap = sleepSnap;
+    fatalSnap.fatal_seen = 1u;
+    assert(tb376fc_wifi_hb_should_log(&flt, &fatalSnap, true, true, false, 160000ull));
+    assert(tb376fc_wifi_hb_should_log(&flt, &fatalSnap, true, true, false, 170000ull));
+
+    /* State transition back to awake / tx_err change logs immediately */
+    Tb376fcWifiHbSnapshot txErrSnap = sleepSnap;
+    txErrSnap.tx_err = 1ull;
+    tb376fc_wifi_hb_filter_init(&flt);
+    assert(tb376fc_wifi_hb_should_log(&flt, &sleepSnap, true, false, false, 30000ull));
+    assert(tb376fc_wifi_hb_should_log(&flt, &txErrSnap, true, false, false, 40000ull));
+    assert(!tb376fc_wifi_hb_should_log(&flt, &txErrSnap, true, false, false, 50000ull));
+
+    /* Null arguments fail closed */
+    assert(!tb376fc_wifi_hb_should_log(nullptr, &sleepSnap, false, false, true, 10000ull));
+    assert(!tb376fc_wifi_hb_should_log(&flt, nullptr, false, false, true, 10000ull));
+}
+
+struct MockCeSeg {
+    bool    present;
+    bool    gather;
+    size_t  len;
+    uint8_t fill;
+};
+
+struct MockCeStream {
+    const MockCeSeg *segs;
+    size_t           count;
+    size_t           idx;
+    uint32_t         delays;
+    uint32_t         drops;
+};
+
+Tb376fcWifiCeSegStatus mockCeReapSeg(
+    void *ctx, uint8_t *out_buf, size_t out_cap, size_t *out_len, bool *out_gather) {
+    MockCeStream *s = static_cast<MockCeStream *>(ctx);
+    if (out_len) *out_len = 0u;
+    if (out_gather) *out_gather = false;
+    if (s->idx >= s->count) {
+        return TB376FC_WIFI_CE_SEG_EMPTY;
+    }
+    const MockCeSeg &seg = s->segs[s->idx++];
+    if (!seg.present) {
+        return TB376FC_WIFI_CE_SEG_EMPTY;
+    }
+    if (out_gather) *out_gather = seg.gather;
+    if (out_buf != nullptr && seg.len > 0u && seg.len <= out_cap) {
+        std::memset(out_buf, seg.fill, seg.len);
+        if (out_len) *out_len = seg.len;
+        return TB376FC_WIFI_CE_SEG_OK;
+    }
+    ++s->drops;
+    return TB376FC_WIFI_CE_SEG_DROPPED;
+}
+
+void mockCeDelay(void *ctx) {
+    MockCeStream *s = static_cast<MockCeStream *>(ctx);
+    ++s->delays;
+}
+
+void testTxcSkipTeardownEapolDeauthAndCeGather() {
+    /* 1) WBM2SW0 TXC-SKIP accounting & anti-underflow + PS unblock */
+    {
+        uint8_t inFlight[128];
+        std::memset(inFlight, 0, sizeof(inFlight));
+        uint64_t txSub = 5ull, txComp = 4ull, txAck = 4ull, txErr = 0ull;
+
+        /* 1a) TXC-SKIP with cookie==0 while 1 TX in flight increments tx_err & unblocks PS */
+        inFlight[9] = 1u;
+        tb376fc_wifi_dp_txc_account(
+            TB376FC_WIFI_DP_TXC_SKIP_INVALID, 0u, 0u, 0u,
+            inFlight, 128u, txSub, &txComp, &txAck, &txErr);
+        assert(txComp == 5ull && txAck == 4ull && txErr == 1ull);
+
+        /* 1b) Extra TXC-SKIP when already idle (comp == sub) NEVER exceeds tx_submitted (no underflow!) */
+        tb376fc_wifi_dp_txc_account(
+            TB376FC_WIFI_DP_TXC_SKIP_INVALID, 0u, 0u, 0u,
+            inFlight, 128u, txSub, &txComp, &txAck, &txErr);
+        assert(txComp == 5ull && txErr == 2ull);
+
+        /* 1c) Out-of-range cookie (> 128) on TXC-SKIP never touches OOB and never exceeds tx_submitted */
+        tb376fc_wifi_dp_txc_account(
+            TB376FC_WIFI_DP_TXC_SKIP_INVALID, 999u, 0u, 0u,
+            inFlight, 128u, txSub, &txComp, &txAck, &txErr);
+        assert(txComp == 5ull && txErr == 3ull);
+
+        /* 1d) Valid in-flight cookie on TXC-SKIP clears that exact slot, bumps tx_err & tx_completed */
+        txSub = 6ull;
+        inFlight[11] = 1u;
+        tb376fc_wifi_dp_txc_account(
+            TB376FC_WIFI_DP_TXC_SKIP_INVALID, 12u, 0u, 0u,
+            inFlight, 128u, txSub, &txComp, &txAck, &txErr);
+        assert(inFlight[11] == 0u && txComp == 6ull && txErr == 4ull);
+
+        /* 1e) Valid non-in-flight cookie on TXC-SKIP does NOT steal completion from another in-flight slot */
+        txSub = 7ull;
+        inFlight[14] = 1u;
+        tb376fc_wifi_dp_txc_account(
+            TB376FC_WIFI_DP_TXC_SKIP_INVALID, 12u, 0u, 0u,
+            inFlight, 128u, txSub, &txComp, &txAck, &txErr);
+        assert(inFlight[14] == 1u && txComp == 6ull && txErr == 5ull);
+
+        /* 1f) Duplicate CONSUME_OK on an already-cleared slot does NOT over-increment tx_completed */
+        tb376fc_wifi_dp_txc_account(
+            TB376FC_WIFI_DP_TXC_CONSUME_OK, 12u, 0u, 0u,
+            inFlight, 128u, txSub, &txComp, &txAck, &txErr);
+        assert(txComp == 6ull && inFlight[14] == 1u);
+
+        /* Completing the real in-flight slot 14 (cookie 15) finishes cleanly */
+        tb376fc_wifi_dp_txc_account(
+            TB376FC_WIFI_DP_TXC_CONSUME_OK, 15u, 0u, 0u,
+            inFlight, 128u, txSub, &txComp, &txAck, &txErr);
+        assert(inFlight[14] == 0u && txComp == 7ull);
+    }
+
+    /* 2) Teardown reconciliation unblocks S2Idle Wi-Fi PS data tracker */
+    {
+        uint8_t inFlight[128];
+        std::memset(inFlight, 0, sizeof(inFlight));
+        inFlight[3] = 1u;
+        inFlight[42] = 1u;
+        inFlight[127] = 1u;
+        uint64_t txSub = 50ull, txComp = 47ull;
+
+        Tb376fcWifiPsDataTracker tr;
+        tb376fc_wifi_ps_data_tracker_init(&tr);
+        /* Before teardown reconciliation: txSub > txComp permanently blocks PS idle! */
+        assert(!tb376fc_wifi_ps_data_tracker_step(&tr, 1000ull, true, false, txSub, txComp, false, 0ull));
+        assert(!tb376fc_wifi_ps_data_tracker_step(&tr, 10000ull, true, false, txSub, txComp, false, 0ull));
+
+        /* After teardown reconciliation: stale slots cleared & txComp == txSub -> PS idle unlocks! */
+        const uint32_t cleared = tb376fc_wifi_dp_tx_reconcile_teardown(inFlight, 128u, txSub, &txComp);
+        assert(cleared == 3u && txComp == 50ull);
+        assert(inFlight[3] == 0u && inFlight[42] == 0u && inFlight[127] == 0u);
+        assert(!tb376fc_wifi_ps_data_tracker_step(&tr, 10100ull, true, false, txSub, txComp, false, 0ull));
+        assert(tb376fc_wifi_ps_data_tracker_step(
+            &tr, 10000ull + TB376FC_WIFI_PS_DATA_QUIESCE_MS, true, false, txSub, txComp, false, 0ull));
+    }
+
+    /* 3) GTK rekey / EAPOL M4 per-cookie completion wait & send-failure install abort */
+    {
+        uint8_t inFlight[128];
+        std::memset(inFlight, 0, sizeof(inFlight));
+        uint64_t txSub = 20ull, txComp = 18ull, txAck = 18ull, txErr = 0ull;
+
+        /* Unrelated data TX (cookie 4) + EAPOL Group M2 (cookie 7) both in flight */
+        inFlight[3] = 1u;
+        inFlight[6] = 1u;
+        const uint32_t eapolCookie = 7u;
+        assert(tb376fc_wifi_eapol_tx_should_install_keys(true, eapolCookie));
+        assert(!tb376fc_wifi_eapol_tx_should_install_keys(true, 0u));   /* ring-full -> MUST abort key install! */
+        assert(tb376fc_wifi_eapol_tx_should_install_keys(false, 0u));   /* no TX required -> ok */
+        assert(!tb376fc_wifi_dp_tx_cookie_completed(inFlight, 128u, 0u));
+        assert(!tb376fc_wifi_dp_tx_cookie_completed(inFlight, 128u, 129u));
+        assert(!tb376fc_wifi_dp_tx_cookie_completed(inFlight, 128u, eapolCookie));
+
+        /* Unrelated data packet (cookie 4) completes first: global txComp advances, but eapolCookie is STILL in flight! */
+        tb376fc_wifi_dp_txc_account(
+            TB376FC_WIFI_DP_TXC_CONSUME_OK, 4u, 0u, 0u,
+            inFlight, 128u, txSub, &txComp, &txAck, &txErr);
+        assert(txComp == 19ull);
+        assert(!tb376fc_wifi_dp_tx_cookie_completed(inFlight, 128u, eapolCookie));
+
+        /* EAPOL Group M2 (cookie 7) completes -> now cookie_completed returns true! */
+        tb376fc_wifi_dp_txc_account(
+            TB376FC_WIFI_DP_TXC_CONSUME_OK, eapolCookie, 0u, 0u,
+            inFlight, 128u, txSub, &txComp, &txAck, &txErr);
+        assert(txComp == 20ull);
+        assert(tb376fc_wifi_dp_tx_cookie_completed(inFlight, 128u, eapolCookie));
+    }
+
+    /* 4) WPA2 4-way Deauth/Disassoc RX gate before connected==true + PMF interaction */
+    {
+        assert(!tb376fc_wifi_mgmt_deauth_rx_active(false, false));
+        assert(tb376fc_wifi_mgmt_deauth_rx_active(false, true));  /* active 4-way handshake */
+        assert(tb376fc_wifi_mgmt_deauth_rx_active(true, false));
+        assert(tb376fc_wifi_mgmt_deauth_rx_active(true, true));
+
+        uint8_t deauth[26];
+        std::memset(deauth, 0, sizeof(deauth));
+        deauth[0] = 0xc0u; /* Deauth */
+        deauth[1] = 0x00u; /* Unprotected */
+        deauth[4] = 0x02u; /* Unicast STA MAC */
+        /* Pre-auth (during 4-way): allowed even when pmf_en=true */
+        assert(tb376fc_wcn_pmf_mgmt_deauth_allowed(deauth, sizeof(deauth), 0u, true, false));
+        /* Post-auth (PTK installed): unprotected deauth still strictly dropped under PMF */
+        assert(!tb376fc_wcn_pmf_mgmt_deauth_allowed(deauth, sizeof(deauth), 0u, true, true));
+    }
+
+    /* 5) CE gather RX reassembly: oversized continuation drains tail & preserves next event */
+    {
+        /* 5a) Valid 2-seg gather (100B + 50B) into 200B buffer */
+        const MockCeSeg validSegs[] = {
+            { true, true,  100u, 0x11u },
+            { true, false,  50u, 0x22u },
+        };
+        MockCeStream st{ validSegs, 2u, 0u, 0u, 0u };
+        uint8_t buf[200];
+        size_t len = 999u;
+        assert(tb376fc_wifi_ce_reassemble_one(mockCeReapSeg, mockCeDelay, &st, buf, sizeof(buf), &len, 10u));
+        assert(len == 150u && buf[0] == 0x11u && buf[99] == 0x11u && buf[100] == 0x22u && buf[149] == 0x22u);
+        assert(st.idx == 2u && st.drops == 0u);
+
+        /* 5b) Oversized continuation (120B + 100B[gather] + 40B[end] into 200B), followed by valid 60B WMI event */
+        const MockCeSeg overflowSegs[] = {
+            { true, true,  120u, 0xAAu },
+            { true, true,  100u, 0xBBu }, /* > remaining 80B -> DROPPED, gather still true */
+            { true, false,  40u, 0xCCu }, /* tail drained & dropped */
+            { true, false,  60u, 0x55u }, /* next unrelated WMI event MUST stay intact! */
+        };
+        MockCeStream st2{ overflowSegs, 4u, 0u, 0u, 0u };
+        len = 999u;
+        assert(!tb376fc_wifi_ce_reassemble_one(mockCeReapSeg, mockCeDelay, &st2, buf, sizeof(buf), &len, 10u));
+        assert(len == 0u && st2.idx == 3u && st2.drops == 2u);
+        /* Next call cleanly receives the 60B WMI event untouched */
+        assert(tb376fc_wifi_ce_reassemble_one(mockCeReapSeg, mockCeDelay, &st2, buf, sizeof(buf), &len, 10u));
+        assert(len == 60u && buf[0] == 0x55u && buf[59] == 0x55u && st2.idx == 4u);
+
+        /* 5c) First segment oversized with gather=true drains tail and preserves next event */
+        const MockCeSeg firstDropSegs[] = {
+            { true, true,  250u, 0xDDu }, /* > 200B cap */
+            { true, false,  30u, 0xEEu }, /* tail drained */
+            { true, false,  44u, 0x77u }, /* next event intact */
+        };
+        MockCeStream st3{ firstDropSegs, 3u, 0u, 0u, 0u };
+        assert(!tb376fc_wifi_ce_reassemble_one(mockCeReapSeg, mockCeDelay, &st3, buf, sizeof(buf), &len, 10u));
+        assert(len == 0u && st3.idx == 2u && st3.drops == 2u);
+        assert(tb376fc_wifi_ce_reassemble_one(mockCeReapSeg, mockCeDelay, &st3, buf, sizeof(buf), &len, 10u));
+        assert(len == 44u && buf[0] == 0x77u && buf[43] == 0x77u);
+
+        /* 5d) First segment fills out_cap exactly with gather=true -> continuation drops whole frame */
+        const MockCeSeg exactFillSegs[] = {
+            { true, true,  200u, 0x33u },
+            { true, false,  16u, 0x44u },
+            { true, false,  28u, 0x88u },
+        };
+        MockCeStream st4{ exactFillSegs, 3u, 0u, 0u, 0u };
+        assert(!tb376fc_wifi_ce_reassemble_one(mockCeReapSeg, mockCeDelay, &st4, buf, sizeof(buf), &len, 10u));
+        assert(len == 0u && st4.idx == 2u);
+        assert(tb376fc_wifi_ce_reassemble_one(mockCeReapSeg, mockCeDelay, &st4, buf, sizeof(buf), &len, 10u));
+        assert(len == 28u && buf[0] == 0x88u);
+
+        /* 5e) Missing continuation times out -> discards truncated half-frame instead of returning true */
+        const MockCeSeg truncSegs[] = {
+            { true, true,   80u, 0x99u },
+            { false, false,  0u, 0x00u },
+            { false, false,  0u, 0x00u },
+        };
+        MockCeStream st5{ truncSegs, 3u, 0u, 0u, 0u };
+        assert(!tb376fc_wifi_ce_reassemble_one(mockCeReapSeg, mockCeDelay, &st5, buf, sizeof(buf), &len, 3u));
+        assert(len == 0u && st5.delays == 3u);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2049,6 +2338,8 @@ int main() {
     testCoexModesPwr1AndMode3ConnWmi();
     testDstSrngShadowHpAndCookieZeroGuard();
     testWmiRoamEvent0xb001BmissSilentDisconnect();
-    std::printf("[test_wifi_ps] PASS: all 15 suites (bootargs, isAsleep, WMI 0x9001/0x9002/0x29003/0x5021/0xb001, QMI 0x0050, ensureSocAwake guard, =0/=1/=2/=3 S2Idle FSM, PWR1 hook, IOC 29/47/103, assoc WMI retry & deauth/BMISS recovery, SLEEP-02 scan pacer, wake/scan-abort polish, Step1 SW2TCL1 N-1 cap + 30s probe limiter + CRC-32 WFR1 ring, WBM2SW0 shadow-HP & bounded cookie==0 guard)\n");
+    testS2IdleHeartbeatLogFilter();
+    testTxcSkipTeardownEapolDeauthAndCeGather();
+    std::printf("[test_wifi_ps] PASS: all 17 suites (bootargs, isAsleep, WMI 0x9001/0x9002/0x29003/0x5021/0xb001, QMI 0x0050, ensureSocAwake guard, =0/=1/=2/=3 S2Idle FSM, PWR1 hook, IOC 29/47/103, assoc WMI retry & deauth/BMISS recovery, SLEEP-02 scan pacer, wake/scan-abort polish, Step1 SW2TCL1 N-1 cap + 30s probe limiter + CRC-32 WFR1 ring, WBM2SW0 shadow-HP & bounded cookie==0 guard, S2Idle HB log filter, TXC-SKIP/teardown reconcile + EAPOL cookie wait + 4-way deauth gate + CE gather drop)\n");
     return 0;
 }

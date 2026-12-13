@@ -2602,6 +2602,295 @@ static inline uint32_t tb376fc_wifi_dp_txc_decide(
     return (uint32_t)TB376FC_WIFI_DP_TXC_SKIP_INVALID;
 }
 
+/*
+ * Reconcile one WBM2SW0 TX completion descriptor (CONSUME_OK or SKIP_INVALID)
+ * against tx_in_flight[], tx_submitted, tx_completed, tx_acked, and tx_err:
+ *   - Never writes out of bounds on tx_in_flight[] (requires 1 <= cookie <= tx_buf_count).
+ *   - Never lets *tx_completed exceed tx_submitted (zero uint64 underflow risk).
+ *   - On SKIP_INVALID, clears any matching in-flight slot, increments *tx_err, and
+ *     credits *tx_completed when matching an in-flight slot (or cookie==0/OOR while
+ *     *tx_completed < tx_submitted) so a corrupt WBM entry cannot permanently lock out
+ *     S2Idle Wi-Fi power-save.
+ */
+static inline void tb376fc_wifi_dp_txc_account(
+    uint32_t txc_action,
+    uint32_t cookie,
+    uint8_t tqm_release_reason,
+    uint8_t wbm_internal_err,
+    uint8_t *tx_in_flight,
+    uint32_t tx_buf_count,
+    uint64_t tx_submitted,
+    uint64_t *tx_completed,
+    uint64_t *tx_acked,
+    uint64_t *tx_err) {
+    bool valid_cookie;
+    bool was_in_flight = false;
+    if (!tx_completed || !tx_acked || !tx_err) {
+        return;
+    }
+    valid_cookie = (tx_in_flight != NULL && cookie >= 1u && cookie <= tx_buf_count);
+    if (valid_cookie) {
+        was_in_flight = (tx_in_flight[cookie - 1u] != 0u);
+        tx_in_flight[cookie - 1u] = 0u;
+    }
+    if (txc_action == (uint32_t)TB376FC_WIFI_DP_TXC_CONSUME_OK) {
+        if (*tx_completed < tx_submitted && (!valid_cookie || was_in_flight)) {
+            *tx_completed += UINT64_C(1);
+        }
+        if (tqm_release_reason == 0u && wbm_internal_err == 0u) {
+            *tx_acked += UINT64_C(1);
+        } else {
+            *tx_err += UINT64_C(1);
+        }
+    } else if (txc_action == (uint32_t)TB376FC_WIFI_DP_TXC_SKIP_INVALID) {
+        *tx_err += UINT64_C(1);
+        if (*tx_completed < tx_submitted && (!valid_cookie || was_in_flight)) {
+            *tx_completed += UINT64_C(1);
+        }
+    }
+}
+
+/*
+ * Post-VDEV_STOP / PEER_DELETE / VDEV_DOWN teardown reconciliation:
+ * clears any remaining flushed TX slots in tx_in_flight[] and brings *tx_completed
+ * up to tx_submitted so S2Idle Wi-Fi power-save idleness checks are never wedged.
+ * Returns the number of stale in-flight slots cleared.
+ */
+static inline uint32_t tb376fc_wifi_dp_tx_reconcile_teardown(
+    uint8_t *tx_in_flight,
+    uint32_t tx_buf_count,
+    uint64_t tx_submitted,
+    uint64_t *tx_completed) {
+    uint32_t cleared = 0u;
+    if (tx_in_flight) {
+        for (uint32_t i = 0u; i < tx_buf_count; ++i) {
+            if (tx_in_flight[i] != 0u) {
+                tx_in_flight[i] = 0u;
+                ++cleared;
+            }
+        }
+    }
+    if (tx_completed && *tx_completed < tx_submitted) {
+        *tx_completed = tx_submitted;
+    }
+    return cleared;
+}
+
+/*
+ * Check whether a specific TX cookie (1..tx_buf_count) has completed on WBM2SW0.
+ * Used by EAPOL M4 / Group Key M2 to wait on its own frame instead of global tx_completed.
+ */
+static inline bool tb376fc_wifi_dp_tx_cookie_completed(
+    const uint8_t *tx_in_flight,
+    uint32_t tx_buf_count,
+    uint32_t cookie) {
+    if (!tx_in_flight || cookie == 0u || cookie > tx_buf_count) {
+        return false;
+    }
+    return (tx_in_flight[cookie - 1u] == 0u);
+}
+
+/*
+ * Gate WMI_VDEV_INSTALL_KEY after EAPOL TX: never install PTK/GTK when a required
+ * EAPOL response (M4 / Group M2) failed to enqueue onto SW2TCL1 (cookie == 0).
+ */
+static inline bool tb376fc_wifi_eapol_tx_should_install_keys(
+    bool send_required,
+    uint32_t eapol_cookie) {
+    return (!send_required || eapol_cookie != 0u);
+}
+
+/*
+ * Accept 802.11 Deauth/Disassoc RX frames while either associated or running an
+ * active VDEV handshake (e.g. WPA2 4-way prior to connected=true).
+ */
+static inline bool tb376fc_wifi_mgmt_deauth_rx_active(
+    bool connected,
+    bool vdev_started) {
+    return (connected || vdev_started);
+}
+
+/*
+ * Copy-Engine (CE) RX gather reassembly with 3-state segment status:
+ * distinguishes empty ring (EMPTY) from oversized/dropped segment (DROPPED).
+ * On any dropped segment (first or continuation), drains remaining gather tail
+ * segments until !gather and discards the entire truncated frame.
+ */
+#define TB376FC_WIFI_CE_GATHER_MAX_SEGS UINT32_C(64)
+
+typedef enum Tb376fcWifiCeSegStatus {
+    TB376FC_WIFI_CE_SEG_EMPTY   = 0u,
+    TB376FC_WIFI_CE_SEG_OK      = 1u,
+    TB376FC_WIFI_CE_SEG_DROPPED = 2u
+} Tb376fcWifiCeSegStatus;
+
+typedef Tb376fcWifiCeSegStatus (*Tb376fcWifiCeReapSegFn)(
+    void *ctx,
+    uint8_t *out_buf,
+    size_t out_cap,
+    size_t *out_len,
+    bool *out_gather);
+
+typedef void (*Tb376fcWifiCeDelayFn)(void *ctx);
+
+static inline bool tb376fc_wifi_ce_reassemble_one(
+    Tb376fcWifiCeReapSegFn reap_seg,
+    Tb376fcWifiCeDelayFn delay_fn,
+    void *ctx,
+    uint8_t *out_buf,
+    size_t out_cap,
+    size_t *out_len,
+    uint32_t spin_max) {
+    size_t total = 0u;
+    bool gather = false;
+    bool dropped = false;
+    uint32_t segs = 0u;
+    Tb376fcWifiCeSegStatus st;
+    if (!reap_seg || !out_buf || !out_len || out_cap == 0u) {
+        if (out_len) {
+            *out_len = 0u;
+        }
+        return false;
+    }
+    st = reap_seg(ctx, out_buf, out_cap, &total, &gather);
+    if (st == TB376FC_WIFI_CE_SEG_EMPTY) {
+        *out_len = 0u;
+        return false;
+    }
+    if (st == TB376FC_WIFI_CE_SEG_DROPPED) {
+        dropped = true;
+        total = 0u;
+    }
+    while (gather && segs < TB376FC_WIFI_CE_GATHER_MAX_SEGS) {
+        bool got_next = false;
+        ++segs;
+        for (uint32_t spin = 0u; spin < spin_max; ++spin) {
+            size_t seg_len = 0u;
+            bool next_gather = false;
+            uint8_t *dst = dropped ? NULL : (out_buf + total);
+            size_t cap = dropped ? 0u : (out_cap - total);
+            st = reap_seg(ctx, dst, cap, &seg_len, &next_gather);
+            if (st == TB376FC_WIFI_CE_SEG_OK) {
+                if (!dropped && seg_len <= (out_cap - total)) {
+                    total += seg_len;
+                } else {
+                    dropped = true;
+                }
+                gather = next_gather;
+                got_next = true;
+                break;
+            }
+            if (st == TB376FC_WIFI_CE_SEG_DROPPED) {
+                dropped = true;
+                gather = next_gather;
+                got_next = true;
+                break;
+            }
+            if (delay_fn) {
+                delay_fn(ctx);
+            }
+        }
+        if (!got_next) {
+            dropped = true;
+            break;
+        }
+    }
+    if (gather || dropped || total == 0u) {
+        *out_len = 0u;
+        return false;
+    }
+    *out_len = total;
+    return true;
+}
+
+/*
+ * S2Idle heartbeat log filter ([tb376fc-wifi-hb]):
+ *   - Awake: always log (10 s cadence from caller).
+ *   - Any fault (WPSS fatal, SMP2P FATAL bit, or >= 64 TX in-flight) or state transition
+ *     (sk, fat, ps fsm/soc/wmi/qmi, conn/auth, tx_err): always log immediately.
+ *   - Clean steady S2Idle (ps=2 fat=0, unchanged state):
+ *       * standby_log_enabled == true:  throttle to >= 60 s diagnostic breadcrumb.
+ *       * standby_log_enabled == false: 0 log chatter (avoids waking USB-DBG TX every 10 s).
+ */
+#define TB376FC_WIFI_HB_AWAKE_PERIOD_MS      UINT64_C(10000)
+#define TB376FC_WIFI_HB_SLEEP_STANDBY_LOG_MS UINT64_C(60000)
+
+typedef struct Tb376fcWifiHbSnapshot {
+    uint32_t sk_bits;
+    uint32_t fatal_seen;
+    uint32_t fsm_state;
+    uint32_t soc_awake;
+    uint32_t wmi_ps_active;
+    uint32_t qmi_ps_active;
+    uint32_t connected;
+    uint32_t authorized;
+    uint32_t in_flight;
+    uint64_t tx_err;
+} Tb376fcWifiHbSnapshot;
+
+typedef struct Tb376fcWifiHbFilter {
+    bool                  has_prev;
+    uint64_t              last_log_ms;
+    Tb376fcWifiHbSnapshot prev;
+} Tb376fcWifiHbFilter;
+
+static inline void tb376fc_wifi_hb_filter_init(Tb376fcWifiHbFilter *flt) {
+    if (!flt) return;
+    flt->has_prev = false;
+    flt->last_log_ms = UINT64_C(0);
+    flt->prev.sk_bits = 0u;
+    flt->prev.fatal_seen = 0u;
+    flt->prev.fsm_state = 0u;
+    flt->prev.soc_awake = 0u;
+    flt->prev.wmi_ps_active = 0u;
+    flt->prev.qmi_ps_active = 0u;
+    flt->prev.connected = 0u;
+    flt->prev.authorized = 0u;
+    flt->prev.in_flight = 0u;
+    flt->prev.tx_err = UINT64_C(0);
+}
+
+static inline bool tb376fc_wifi_hb_should_log(
+    Tb376fcWifiHbFilter *flt,
+    const Tb376fcWifiHbSnapshot *cur,
+    bool is_asleep,
+    bool fault_active,
+    bool standby_log_enabled,
+    uint64_t now_ms) {
+    bool fault;
+    bool state_changed;
+    bool should_log = false;
+    if (!flt || !cur) {
+        return false;
+    }
+    fault = fault_active || (cur->fatal_seen != 0u) || (cur->in_flight >= 64u);
+    state_changed =
+        !flt->has_prev ||
+        cur->sk_bits       != flt->prev.sk_bits ||
+        cur->fatal_seen    != flt->prev.fatal_seen ||
+        cur->fsm_state     != flt->prev.fsm_state ||
+        cur->soc_awake     != flt->prev.soc_awake ||
+        cur->wmi_ps_active != flt->prev.wmi_ps_active ||
+        cur->qmi_ps_active != flt->prev.qmi_ps_active ||
+        cur->connected     != flt->prev.connected ||
+        cur->authorized    != flt->prev.authorized ||
+        cur->tx_err        != flt->prev.tx_err;
+
+    if (!is_asleep || fault || state_changed) {
+        should_log = true;
+    } else if (standby_log_enabled) {
+        should_log = (now_ms >= flt->last_log_ms) &&
+                     ((now_ms - flt->last_log_ms) >= TB376FC_WIFI_HB_SLEEP_STANDBY_LOG_MS);
+    }
+
+    if (should_log) {
+        flt->prev = *cur;
+        flt->has_prev = true;
+        flt->last_log_ms = now_ms;
+    }
+    return should_log;
+}
+
 #ifdef __cplusplus
 }
 #endif
