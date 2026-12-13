@@ -1766,6 +1766,145 @@ static void test_smp_init_forced_public_deferred_2043_and_le_est_guards(void) {
     assert(br.init_own_forced_public == 0u);
 }
 
+static void test_smp_sc_capability_pairing_response_legacy_bridge(void) {
+    /* BLE 4.2/5.x mouse (e.g. Logitech/Nordic/PixArt/Realtek) that advertises its own local
+     * SC=1/CT2=1/LinkKey=1 capability in RX 0x02 Pairing Response even after receiving our
+     * SC=0 preq_air. Per BT Core Spec Vol 3 Part H 2.3.5.1, the mouse runs Legacy Pairing
+     * (preq_air.SC==0). The bridge MUST strip SC/CT2/LinkKey in pres_bt delivered to
+     * bluetoothd (preventing bluetoothd from sending 0x0C Public Key into a Legacy mouse!)
+     * while preserving raw pres_air for air-side c1() verification. */
+    Tb376fcBtHciBridge br;
+    uint8_t tx[256], rx[256];
+    const uint8_t k0[16] = {0};
+
+    const uint8_t pub_bd[6]   = {0xC0, 0x6F, 0x37, 0x00, 0x00, 0x02};
+    const uint8_t bt_rpa[6]   = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66};
+    const uint8_t mouse_bd[6] = {0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xF1};
+    tb376fc_bt_hci_bridge_init(&br, pub_bd, 0u, test_log_cb, NULL);
+
+    uint8_t cc_bd[13] = {0x04, 0x0E, 10u, 1u, 0x09, 0x10, 0x00};
+    memcpy(cc_bd + 7u, pub_bd, 6u);
+    assert(tb376fc_bt_hci_bridge_feed_uart_rx(&br, cc_bd, sizeof(cc_bd)) == sizeof(cc_bd));
+    (void)tb376fc_bt_hci_bridge_pop_host_rx(&br, rx, sizeof(rx));
+
+    uint8_t c2005[10] = {0x01, 0x05, 0x20, 0x06};
+    memcpy(c2005 + 4u, bt_rpa, 6u);
+    assert(tb376fc_bt_hci_bridge_feed_host_tx(&br, c2005, sizeof(c2005)) == 0u);
+    (void)tb376fc_bt_hci_bridge_pop_uart_tx(&br, tx, sizeof(tx));
+
+    uint8_t own_sent = 0xFFu;
+    helper_send_2043_direct(&br, mouse_bd, &own_sent);
+    assert(own_sent == 0u);
+
+    uint8_t enh_cc[34];
+    memset(enh_cc, 0, sizeof(enh_cc));
+    enh_cc[0] = 0x04u; enh_cc[1] = 0x3Eu; enh_cc[2] = 31u; enh_cc[3] = 0x0Au;
+    enh_cc[4] = 0x00u; enh_cc[5] = 0x1Au; enh_cc[6] = 0x00u; /* hdl=0x001A */
+    enh_cc[7] = 0x00u; enh_cc[8] = 0x01u; /* role=central, pat=random */
+    memcpy(enh_cc + 9u, mouse_bd, 6u);
+    assert(tb376fc_bt_hci_bridge_feed_uart_rx(&br, enh_cc, sizeof(enh_cc)) == sizeof(enh_cc));
+    (void)tb376fc_bt_hci_bridge_pop_host_rx(&br, rx, sizeof(rx));
+
+    /* TX 0x01 Pairing Request (bluetoothd SC=1, CT2=1, MITM=1, Bonding=1) -> air gets SC=0 */
+    const uint8_t preq_bt[7]  = {0x01, 0x04, 0x00, 0x2D, 0x10, 0x0B, 0x0B};
+    const uint8_t preq_air[7] = {0x01, 0x04, 0x00, 0x05, 0x10, 0x03, 0x03};
+    uint8_t acl_preq[16] = {0x02, 0x1A, 0x00, 11, 0, 7, 0, 6, 0};
+    memcpy(acl_preq + 9u, preq_bt, 7u);
+    assert(tb376fc_bt_hci_bridge_feed_host_tx(&br, acl_preq, sizeof(acl_preq)) == 0u);
+    assert(tb376fc_bt_hci_bridge_pop_uart_tx(&br, tx, sizeof(tx)) == 16u);
+    assert(memcmp(tx + 9u, preq_air, 7u) == 0);
+
+    /* RX 0x02 Pairing Response: mouse advertises SC=1, CT2=1, LinkKey=1 in pres_air! */
+    const uint8_t pres_air[7] = {0x02, 0x03, 0x00, 0x29, 0x10, 0x0B, 0x0B};
+    const uint8_t pres_bt[7]  = {0x02, 0x03, 0x00, 0x01, 0x10, 0x03, 0x03};
+    uint8_t acl_pres[16] = {0x02, 0x1A, 0x20, 11, 0, 7, 0, 6, 0};
+    memcpy(acl_pres + 9u, pres_air, 7u);
+    assert(tb376fc_bt_hci_bridge_feed_uart_rx(&br, acl_pres, sizeof(acl_pres)) == 16u);
+    assert(tb376fc_bt_hci_bridge_pop_host_rx(&br, rx, sizeof(rx)) == 16u);
+    /* bluetoothd MUST receive SC=0/CT2=0/LinkKey=0 so it enters Legacy Pairing! */
+    assert(memcmp(rx + 9u, pres_bt, 7u) == 0);
+
+    /* TX 0x03 Mconfirm_bt -> bridge computes Mconfirm_air using raw pres_air (SC=1)! */
+    const uint8_t mrand_bt[16] = {
+        0x10,0x21,0x32,0x43,0x54,0x65,0x76,0x87,0x98,0xA9,0xBA,0xCB,0xDC,0xED,0xFE,0x0F
+    };
+    uint8_t mconfirm_bt[16];
+    tb376fc_bt_smp_c1(k0, mrand_bt, preq_bt, pres_bt, 1u, bt_rpa, 1u, mouse_bd, mconfirm_bt);
+    uint8_t acl_mc[26] = {0x02, 0x1A, 0x00, 21, 0, 17, 0, 6, 0, 0x03};
+    memcpy(acl_mc + 10u, mconfirm_bt, 16u);
+    assert(tb376fc_bt_hci_bridge_feed_host_tx(&br, acl_mc, sizeof(acl_mc)) == 0u);
+    assert(tb376fc_bt_hci_bridge_pop_uart_tx(&br, tx, sizeof(tx)) == 26u);
+    assert(tx[9] == 0x03u);
+    uint8_t mconfirm_air[16];
+    memcpy(mconfirm_air, tx + 10u, 16u);
+
+    /* Mouse computes Sconfirm_air with raw pres_air (SC=1) & sends 0x03 -> bridge injects Mrand_air */
+    const uint8_t srand_mouse[16] = {
+        0xFE,0xDC,0xBA,0x98,0x76,0x54,0x32,0x10,0x01,0x12,0x23,0x34,0x45,0x56,0x67,0x78
+    };
+    uint8_t sconfirm_air[16];
+    tb376fc_bt_smp_c1(k0, srand_mouse, preq_air, pres_air, 0u, pub_bd, 1u, mouse_bd, sconfirm_air);
+    uint8_t acl_sc[26] = {0x02, 0x1A, 0x20, 21, 0, 17, 0, 6, 0, 0x03};
+    memcpy(acl_sc + 10u, sconfirm_air, 16u);
+    assert(tb376fc_bt_hci_bridge_feed_uart_rx(&br, acl_sc, sizeof(acl_sc)) == 0u);
+    assert(tb376fc_bt_hci_bridge_pop_uart_tx(&br, tx, sizeof(tx)) == 26u);
+    assert(tx[9] == 0x04u);
+    uint8_t mrand_air[16];
+    memcpy(mrand_air, tx + 10u, 16u);
+
+    /* Mouse verifies Mconfirm_air == c1(0, Mrand_air, preq_air, pres_air, 0, pub_bd, 1, mouse_bd)! */
+    uint8_t mouse_check_mc[16];
+    tb376fc_bt_smp_c1(k0, mrand_air, preq_air, pres_air, 0u, pub_bd, 1u, mouse_bd, mouse_check_mc);
+    assert(memcmp(mouse_check_mc, mconfirm_air, 16u) == 0);
+
+    /* Mouse sends 0x04 Srand -> bridge verifies Sconfirm_air (with pres_air) & sends Sconfirm_bt (with pres_bt)! */
+    uint8_t acl_sr[26] = {0x02, 0x1A, 0x20, 21, 0, 17, 0, 6, 0, 0x04};
+    memcpy(acl_sr + 10u, srand_mouse, 16u);
+    assert(tb376fc_bt_hci_bridge_feed_uart_rx(&br, acl_sr, sizeof(acl_sr)) == 26u);
+    assert(tb376fc_bt_hci_bridge_pop_host_rx(&br, rx, sizeof(rx)) == 26u);
+    assert(rx[9] == 0x03u);
+    uint8_t bt_check_sc[16];
+    tb376fc_bt_smp_c1(k0, srand_mouse, preq_bt, pres_bt, 1u, bt_rpa, 1u, mouse_bd, bt_check_sc);
+    assert(memcmp(bt_check_sc, rx + 10u, 16u) == 0);
+
+    /* bluetoothd sends 0x04 Mrand_bt -> bridge delivers NOCP(1) + Srand, then 0x2019 swaps STK! */
+    uint8_t acl_mr[26] = {0x02, 0x1A, 0x00, 21, 0, 17, 0, 6, 0, 0x04};
+    memcpy(acl_mr + 10u, mrand_bt, 16u);
+    assert(tb376fc_bt_hci_bridge_feed_host_tx(&br, acl_mr, sizeof(acl_mr)) == 34u);
+    assert(tb376fc_bt_hci_bridge_pop_host_rx(&br, rx, sizeof(rx)) == 34u);
+    assert(rx[8] == 0x02u && rx[17] == 0x04u && memcmp(rx + 18u, srand_mouse, 16u) == 0);
+
+    uint8_t stk_bt[16], stk_air_exp[16];
+    tb376fc_bt_smp_s1(k0, srand_mouse, mrand_bt, stk_bt);
+    tb376fc_bt_smp_s1(k0, srand_mouse, mrand_air, stk_air_exp);
+    uint8_t c2019[32];
+    memset(c2019, 0, sizeof(c2019));
+    c2019[0] = 0x01u; c2019[1] = 0x19u; c2019[2] = 0x20u; c2019[3] = 28u;
+    c2019[4] = 0x1Au; c2019[5] = 0x00u;
+    memcpy(c2019 + 16u, stk_bt, 16u);
+    assert(tb376fc_bt_hci_bridge_feed_host_tx(&br, c2019, sizeof(c2019)) == 0u);
+    assert(tb376fc_bt_hci_bridge_pop_uart_tx(&br, tx, sizeof(tx)) == 32u);
+    assert(memcmp(tx + 16u, stk_air_exp, 16u) == 0);
+
+    /* Also verify RX 0x05 Pairing Failed (0x07 Command Not Supported) triggers RPA fallback cache */
+    const uint8_t sc_only_bd[6] = {0x91, 0x82, 0x73, 0x64, 0x55, 0xF2};
+    helper_send_2043_direct(&br, sc_only_bd, &own_sent);
+    assert(own_sent == 0u);
+    enh_cc[5] = 0x1Bu;
+    memcpy(enh_cc + 9u, sc_only_bd, 6u);
+    assert(tb376fc_bt_hci_bridge_feed_uart_rx(&br, enh_cc, sizeof(enh_cc)) == sizeof(enh_cc));
+    (void)tb376fc_bt_hci_bridge_pop_host_rx(&br, rx, sizeof(rx));
+    acl_preq[1] = 0x1Bu;
+    assert(tb376fc_bt_hci_bridge_feed_host_tx(&br, acl_preq, sizeof(acl_preq)) == 0u);
+    (void)tb376fc_bt_hci_bridge_pop_uart_tx(&br, tx, sizeof(tx));
+    const uint8_t acl_fail_07[11] = {0x02, 0x1B, 0x20, 6, 0, 2, 0, 6, 0, 0x05, 0x07};
+    assert(tb376fc_bt_hci_bridge_feed_uart_rx(&br, acl_fail_07, sizeof(acl_fail_07)) == sizeof(acl_fail_07));
+    (void)tb376fc_bt_hci_bridge_pop_host_rx(&br, rx, sizeof(rx));
+    /* Next reconnect to sc_only_bd MUST use native own=1 (RPA) */
+    helper_send_2043_direct(&br, sc_only_bd, &own_sent);
+    assert(own_sent == 1u);
+}
+
 int main(void) {
     test_vsc_interception();
     test_standard_hci_and_acl_passthrough_fragmented();
@@ -1785,6 +1924,7 @@ int main(void) {
     test_bt_a3_passkey_keyboard_rpa_fallback_and_lru();
     test_bt_pen_snoop_read_by_type_bounds_and_battery();
     test_smp_init_forced_public_deferred_2043_and_le_est_guards();
+    test_smp_sc_capability_pairing_response_legacy_bridge();
     assert(g_log_lines > 0u);
     printf("PASS [test_bt_hci_bridge]: BT HCI BRIDGE UNIT TESTS PASSED (logs=%u diag=%u)\n", g_log_lines, g_diag_hits);
     return 0;

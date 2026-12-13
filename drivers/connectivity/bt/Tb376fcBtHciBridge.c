@@ -2370,9 +2370,12 @@ static void smp_note_pairing_failed(
      *  - Auth Requirements (0x03) immediately after Pairing Request when bridge stripped SC (0x08) */
     const int confirm_fail = (reason == 0x04u);
     const int non_jw_fail =
-        (slot->smp_non_jw != 0u && (reason == 0x04u || reason == 0x08u || reason == 0x03u));
+        (slot->smp_non_jw != 0u &&
+         (reason == 0x04u || reason == 0x08u || reason == 0x03u ||
+          reason == 0x07u || reason == 0x0Au || reason == 0x0Bu));
     const int sc_stripped_rej =
-        (is_rx && reason == 0x03u && slot->smp_state == 1u && (slot->preq_bt[3] & 0x08u) != 0u);
+        (is_rx && (reason == 0x03u || reason == 0x07u || reason == 0x0Au) &&
+         slot->smp_state >= 1u && (slot->preq_bt[3] & 0x08u) != 0u);
     if (confirm_fail || non_jw_fail || sc_stripped_rej) {
         rpa_peer_cache_record(br, slot->peer_addr);
         if (br->diag_log_budget > 0u) {
@@ -2536,7 +2539,7 @@ static uint32_t handle_host_tx_packet(Tb376fcBtHciBridge *br, const uint8_t *pkt
                         static const uint8_t kZero16[16] = {0};
                         uint8_t mconfirm_air[16];
                         smp_aes128_e_msb(kZero16, pkt + 10u, slot->mrand_air);
-                        tb376fc_bt_smp_c1(kZero16, slot->mrand_air, slot->preq_air, slot->pres,
+                        tb376fc_bt_smp_c1(kZero16, slot->mrand_air, slot->preq_air, slot->pres_air,
                                           0u, br->local_bd_addr, slot->peer_addr_type, slot->peer_addr,
                                           mconfirm_air);
                         slot->smp_state = 3u;
@@ -4493,12 +4496,22 @@ static uint32_t handle_uart_rx_packet(Tb376fcBtHciBridge *br, uint8_t *pkt, uint
                 const uint16_t l2len = br_rd_le16(pkt + 5u);
                 const uint8_t code = pkt[9];
                 if (code == 0x02u && l2len == 7u && len >= 16u && slot->smp_state == 1u) {
-                    /* Pairing Response: confirm Legacy Just Works (TK=0) */
-                    br_copy(slot->pres, pkt + 9u, 7u);
-                    const int sc = (slot->pres[3] & 0x08u) != 0u;
-                    const int oob = (slot->preq_air[2] != 0u && slot->pres[2] != 0u);
-                    const int mitm = (((slot->preq_air[3] & 0x04u) != 0u) || ((slot->pres[3] & 0x04u) != 0u));
-                    const int jw = (!sc && !oob && (!mitm || slot->pres[1] == 0x03u || slot->preq_air[1] == 0x03u));
+                    /* Pairing Response: per BT Core Spec Vol 3 Part H 2.3.5.1, SC is used only
+                     * when BOTH preq and pres set SC=1. Because we stripped SC/CT2/LinkKey from
+                     * preq_air, a BLE 4.2/5.x mouse advertising its local SC=1 capability in
+                     * pres_air runs Legacy Pairing on air; strip SC/CT2/LinkKey in pres_bt
+                     * delivered to bluetoothd so bluetoothd also runs Legacy Pairing instead of
+                     * sending 0x0C Public Key. Keep pres_air intact for air-side c1(). */
+                    br_copy(slot->pres_air, pkt + 9u, 7u);
+                    br_copy(slot->pres_bt, pkt + 9u, 7u);
+                    slot->pres_bt[3] &= (uint8_t)(~0x28u);
+                    slot->pres_bt[5] &= (uint8_t)(~0x08u);
+                    slot->pres_bt[6] &= (uint8_t)(~0x08u);
+                    br_copy(pkt + 9u, slot->pres_bt, 7u);
+                    const int sc = (((slot->preq_air[3] & 0x08u) != 0u) && ((slot->pres_air[3] & 0x08u) != 0u));
+                    const int oob = (slot->preq_air[2] != 0u && slot->pres_air[2] != 0u);
+                    const int mitm = (((slot->preq_air[3] & 0x04u) != 0u) || ((slot->pres_air[3] & 0x04u) != 0u));
+                    const int jw = (!sc && !oob && (!mitm || slot->pres_air[1] == 0x03u || slot->preq_air[1] == 0x03u));
                     slot->smp_non_jw = jw ? 0u : 1u;
                     slot->smp_state = jw ? 2u : 0u;
                     if (br->diag_log_budget > 0u) {
@@ -4508,9 +4521,11 @@ static uint32_t handle_uart_rx_packet(Tb376fcBtHciBridge *br, uint8_t *pkt, uint
                         sb_puts(&sb, "[tb376fc-bt][smp-br] rx 0x02 hdl=0x");
                         sb_puthex(&sb, rhdl, 4u);
                         sb_puts(&sb, " io=");
-                        sb_putu32(&sb, slot->pres[1]);
+                        sb_putu32(&sb, slot->pres_air[1]);
                         sb_puts(&sb, " auth=0x");
-                        sb_puthex(&sb, slot->pres[3], 2u);
+                        sb_puthex(&sb, slot->pres_air[3], 2u);
+                        sb_puts(&sb, "->0x");
+                        sb_puthex(&sb, slot->pres_bt[3], 2u);
                         sb_puts(&sb, " jw=");
                         sb_putu32(&sb, (uint32_t)jw);
                         br_emit_log(br, sb.buf);
@@ -4537,7 +4552,7 @@ static uint32_t handle_uart_rx_packet(Tb376fcBtHciBridge *br, uint8_t *pkt, uint
                     static const uint8_t kZero16[16] = {0};
                     uint8_t expect_air[16], sconfirm_bt[16];
                     br_copy(slot->srand_air, pkt + 10u, 16u);
-                    tb376fc_bt_smp_c1(kZero16, slot->srand_air, slot->preq_air, slot->pres,
+                    tb376fc_bt_smp_c1(kZero16, slot->srand_air, slot->preq_air, slot->pres_air,
                                       0u, br->local_bd_addr, slot->peer_addr_type, slot->peer_addr,
                                       expect_air);
                     int match = 1;
@@ -4545,7 +4560,7 @@ static uint32_t handle_uart_rx_packet(Tb376fcBtHciBridge *br, uint8_t *pkt, uint
                         if (expect_air[j] != slot->sconfirm_air[j]) { match = 0; break; }
                     }
                     if (match) {
-                        tb376fc_bt_smp_c1(kZero16, slot->srand_air, slot->preq_bt, slot->pres,
+                        tb376fc_bt_smp_c1(kZero16, slot->srand_air, slot->preq_bt, slot->pres_bt,
                                           slot->bt_iat, slot->bt_ia, slot->peer_addr_type, slot->peer_addr,
                                           sconfirm_bt);
                     } else {

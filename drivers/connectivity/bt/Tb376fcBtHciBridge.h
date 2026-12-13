@@ -93,7 +93,8 @@ typedef struct Tb376fcBtSmpSlot {
     uint8_t  smp_non_jw;
     uint8_t  preq_bt[7];
     uint8_t  preq_air[7];
-    uint8_t  pres[7];
+    uint8_t  pres_air[7];
+    uint8_t  pres_bt[7];
     uint8_t  mrand_air[16];
     uint8_t  sconfirm_air[16];
     uint8_t  srand_air[16];
