@@ -372,6 +372,14 @@ int tb376fc_cam_ipc_dequeue_frame(Tb376fcCamIpcClient *client,
         // Odd generation means DMA/header update is currently in progress
         return -EAGAIN;
     }
+    // Guard against >= 6-frame ring wraparound during userspace preemption: verify the slot's
+    // published sequence still matches `meta.seq` and `slot_gen` did not change around the read.
+    const uint64_t slot_seq = __atomic_load_n(&hdr->slots[meta.slot_index].seq, __ATOMIC_ACQUIRE);
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    const uint32_t gen_check = __atomic_load_n(&hdr->slot_gen[meta.slot_index], __ATOMIC_ACQUIRE);
+    if (gen_check != gen || slot_seq != meta.seq) {
+        return -EAGAIN;
+    }
 
     client->last_seq = meta.seq;
     if (out_meta) *out_meta = meta;

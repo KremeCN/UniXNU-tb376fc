@@ -3,6 +3,7 @@
 // Center-Weighted Luma AE, and Synthetic RAW10 Test Pattern Generator
 // for Lenovo TB376FC (SM8735P, iPadOS 27.0.1 / 24A446) .
 #include "Tb376fcCameraIsp.h"
+#include "Tb376fcCameraMetalIsp.h"
 
 #include <algorithm>
 #include <cmath>
@@ -1995,6 +1996,189 @@ int tb376fc_isp_generate_raw10_pattern(uint8_t *raw_buf,
         }
     }
     return 0;
+}
+
+static_assert(sizeof(Tb376fcMetalIspUniforms) == 128u, "Tb376fcMetalIspUniforms must be 128 bytes");
+
+bool tb376fc_metal_isp_can_use_gpu(const Tb376fcIspParams *params,
+                                   size_t raw_buf_bytes,
+                                   size_t y_plane_bytes,
+                                   size_t uv_plane_bytes) {
+    if (!params) return false;
+    const Tb376fcIspParams &p = *params;
+    const bool wants_quad = (p.demosaic_mode == TB376FC_DEMOSAIC_QUAD_2X2) ||
+        (p.demosaic_mode == TB376FC_DEMOSAIC_AUTO &&
+         p.out_width <= (p.raw_width / 2u) && p.out_height <= (p.raw_height / 2u));
+    if (!wants_quad) return false;
+    if (p.raw_packing != TB376FC_ISP_RAW_MIPI10) return false;
+    if (p.raw_width < 4u || p.raw_height < 4u ||
+        (p.raw_width & 3u) != 0u || (p.raw_height & 1u) != 0u) {
+        return false;
+    }
+    if (p.out_width < 4u || p.out_height < 2u ||
+        (p.out_width & 3u) != 0u || (p.out_height & 1u) != 0u) {
+        return false;
+    }
+    const size_t min_raw_row = (static_cast<size_t>(p.raw_width) / 4u) * 5u;
+    if (p.raw_stride < min_raw_row) return false;
+    if (p.y_stride < p.out_width || p.uv_stride < p.out_width) return false;
+    if ((p.y_stride & 3u) != 0u || (p.uv_stride & 3u) != 0u) return false;
+    if (static_cast<uint64_t>(p.raw_stride) * static_cast<uint64_t>(p.raw_height) >
+        static_cast<uint64_t>(raw_buf_bytes)) {
+        return false;
+    }
+    if (static_cast<uint64_t>(p.y_stride) * static_cast<uint64_t>(p.out_height) >
+        static_cast<uint64_t>(y_plane_bytes)) {
+        return false;
+    }
+    if (static_cast<uint64_t>(p.uv_stride) * static_cast<uint64_t>(p.out_height / 2u) >
+        static_cast<uint64_t>(uv_plane_bytes)) {
+        return false;
+    }
+    return true;
+}
+
+void tb376fc_metal_isp_fill_uniforms(const Tb376fcIspParams *params,
+                                     Tb376fcMetalIspUniforms *out_uniforms) {
+    if (!out_uniforms) return;
+    std::memset(out_uniforms, 0, sizeof(*out_uniforms));
+    if (!params) return;
+
+    const Tb376fcIspParams &p = *params;
+    const uint32_t bl = (p.black_level < 1000u) ? p.black_level : 0u;
+    const ChannelScaleQ12 sc = compute_channel_scales(p);
+    const Tb376fcIspQuadCrop crop = tb376fc_isp_compute_quad_crop(
+        p.raw_width, p.raw_height, p.out_width, p.out_height);
+
+    Tb376fcMetalIspUniforms &u = *out_uniforms;
+    u.raw_cfg[0] = crop.qw << 1u;
+    u.raw_cfg[1] = crop.qh << 1u;
+    u.raw_cfg[2] = p.raw_stride;
+    u.raw_cfg[3] = static_cast<uint32_t>(p.bayer_order);
+    u.out_cfg[0] = p.out_width;
+    u.out_cfg[1] = p.out_height;
+    u.out_cfg[2] = p.y_stride >> 2u;
+    u.out_cfg[3] = p.uv_stride >> 2u;
+    u.isp_cfg[0] = bl;
+    u.isp_cfg[1] = sc.r;
+    u.isp_cfg[2] = sc.g;
+    u.isp_cfg[3] = sc.b;
+    u.flags[0]   = p.mirror_x ? 1u : 0u;
+    u.flags[1]   = 0u;
+    u.flags[2]   = crop.qx;
+    u.flags[3]   = crop.qy;
+    static constexpr float kInv1024 = 1.0f / 1024.0f;
+    if (p.ccm_enable) {
+        u.ccm_row0[0] = static_cast<float>(p.ccm_q10[0]) * kInv1024;
+        u.ccm_row0[1] = static_cast<float>(p.ccm_q10[1]) * kInv1024;
+        u.ccm_row0[2] = static_cast<float>(p.ccm_q10[2]) * kInv1024;
+        u.ccm_row1[0] = static_cast<float>(p.ccm_q10[3]) * kInv1024;
+        u.ccm_row1[1] = static_cast<float>(p.ccm_q10[4]) * kInv1024;
+        u.ccm_row1[2] = static_cast<float>(p.ccm_q10[5]) * kInv1024;
+        u.ccm_row2[0] = static_cast<float>(p.ccm_q10[6]) * kInv1024;
+        u.ccm_row2[1] = static_cast<float>(p.ccm_q10[7]) * kInv1024;
+        u.ccm_row2[2] = static_cast<float>(p.ccm_q10[8]) * kInv1024;
+        u.ccm_cfg[0]  = 1u;
+    } else {
+        u.ccm_row0[0] = 1.0f;
+        u.ccm_row1[1] = 1.0f;
+        u.ccm_row2[2] = 1.0f;
+        u.ccm_cfg[0]  = 0u;
+    }
+    u.ccm_cfg[1] = p.flip_y ? 1u : 0u;
+    u.ccm_cfg[2] = p.full_range ? 1u : 0u;
+    u.ccm_cfg[3] = 0u;
+}
+
+uint8_t tb376fc_isp_luma_full_to_video(uint8_t y_full) {
+    return static_cast<uint8_t>(16u + ((static_cast<uint32_t>(y_full) * 219u + 127u) / 255u));
+}
+
+void tb376fc_metal_isp_compute_3a_stats(const Tb376fcIspParams *params,
+                                        const uint8_t *raw_buf,
+                                        const uint8_t *y_plane,
+                                        Tb376fcIspStats *out_stats) {
+    if (!out_stats) return;
+    std::memset(out_stats, 0, sizeof(*out_stats));
+    if (!params || !raw_buf || !y_plane ||
+        params->out_width == 0u || params->out_height == 0u ||
+        params->raw_width < 4u || params->raw_height < 4u) {
+        out_stats->mean_luma = 16u;
+        return;
+    }
+
+    const Tb376fcIspParams &p = *params;
+    Tb376fcIspStats &stats = *out_stats;
+    const ChannelScaleQ12 sc = compute_channel_scales(p);
+    const uint32_t neutral_q12 = sc.neutral;
+    const Tb376fcIspQuadCrop crop = tb376fc_isp_compute_quad_crop(
+        p.raw_width, p.raw_height, p.out_width, p.out_height);
+
+    auto read_mipi10_px = [&](uint32_t rx, uint32_t ry) -> uint16_t {
+        const size_t base = static_cast<size_t>(ry) * p.raw_stride + static_cast<size_t>(rx >> 2u) * 5u;
+        const uint32_t lane = rx & 3u;
+        const uint16_t hi = raw_buf[base + lane];
+        const uint16_t lsb = raw_buf[base + 4u];
+        const uint16_t v = static_cast<uint16_t>((hi << 2u) | ((lsb >> (lane << 1u)) & 3u));
+        return sub_bl(v, p.black_level);
+    };
+
+    const uint32_t grid_x = 32u;
+    const uint32_t grid_y = 24u;
+    for (uint32_t gy = 0u; gy < grid_y; ++gy) {
+        const uint32_t oy = ((gy * 2u + 1u) * p.out_height) / (grid_y * 2u);
+        const uint32_t eff_oy = p.flip_y ? (p.out_height - 1u - oy) : oy;
+        const uint32_t qy = crop.qy + static_cast<uint32_t>((static_cast<uint64_t>(eff_oy) * crop.qh) / p.out_height);
+        const uint32_t ry = qy << 1u;
+        const bool cy = (oy >= (p.out_height >> 2u)) && (oy < (p.out_height - (p.out_height >> 2u)));
+
+        for (uint32_t gx = 0u; gx < grid_x; ++gx) {
+            const uint32_t ox = ((gx * 2u + 1u) * p.out_width) / (grid_x * 2u);
+            const uint32_t eff_ox = p.mirror_x ? (p.out_width - 1u - ox) : ox;
+            const uint32_t qx = crop.qx + static_cast<uint32_t>((static_cast<uint64_t>(eff_ox) * crop.qw) / p.out_width);
+            const uint32_t rx = qx << 1u;
+
+            const uint16_t px00 = read_mipi10_px(rx,      ry);
+            const uint16_t px10 = read_mipi10_px(rx + 1u, ry);
+            const uint16_t px01 = read_mipi10_px(rx,      ry + 1u);
+            const uint16_t px11 = read_mipi10_px(rx + 1u, ry + 1u);
+
+            uint16_t rl = 0u, gl = 0u, blc = 0u;
+            quad_to_rgb10(p.bayer_order, px00, px10, px01, px11, rl, gl, blc);
+
+            const uint32_t rn = apply_scale_q12(rl, neutral_q12);
+            const uint32_t gn = apply_scale_q12(gl, neutral_q12);
+            const uint32_t bn = apply_scale_q12(blc, neutral_q12);
+            if (gn > 6u && (rn > 3u || bn > 3u) && rn < 900u && gn < 900u && bn < 900u) {
+                stats.sum_r += rn;
+                stats.sum_g += gn;
+                stats.sum_b += bn;
+                stats.awb_samples += 1u;
+            }
+
+            const uint8_t y_raw = y_plane[static_cast<size_t>(oy) * p.y_stride + ox];
+            const uint8_t yv = p.full_range ? tb376fc_isp_luma_full_to_video(y_raw) : y_raw;
+            const bool cx = (ox >= (p.out_width >> 2u)) && (ox < (p.out_width - (p.out_width >> 2u)));
+            if (cx && cy) {
+                stats.sum_y_center += yv;
+                stats.center_samples += 1u;
+            } else {
+                stats.sum_y_outer += yv;
+                stats.outer_samples += 1u;
+            }
+        }
+    }
+
+    const uint64_t num = stats.sum_y_center * 3ULL + stats.sum_y_outer;
+    const uint64_t den = static_cast<uint64_t>(stats.center_samples) * 3ULL +
+                         static_cast<uint64_t>(stats.outer_samples);
+    if (den > 0ULL) {
+        const uint32_t m = static_cast<uint32_t>((num + den / 2ULL) / den);
+        stats.mean_luma = static_cast<uint8_t>(std::clamp<uint32_t>(m, 16u, 235u));
+    } else {
+        stats.mean_luma = 16u;
+    }
+    tb376fc_isp_compute_focus_stats(y_plane, p.out_width, p.out_height, p.y_stride, &stats);
 }
 
 } // extern "C"

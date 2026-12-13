@@ -180,6 +180,68 @@ static inline Tb376fcCamSleepParkAction tb376fc_cam_sleep_park_step(int open_rc,
     return TB376FC_CAM_SLEEP_PARK_RETRY_ERR;
 }
 
+// Stream recovery retry state machine (progressive 150..750 ms backoff, up to 5 attempts).
+#define TB376FC_CAM_RECOVERY_MAX_ATTEMPTS   5u
+#define TB376FC_CAM_RECOVERY_BASE_DELAY_MS  150u
+
+typedef enum Tb376fcCamRecoveryAction {
+    TB376FC_CAM_RECOVERY_OK         = 0, // open_stream succeeded
+    TB376FC_CAM_RECOVERY_SLEEP_PARK = 1, // open_stream hit S2Idle sleep abort
+    TB376FC_CAM_RECOVERY_RETRY      = 2, // transient failure; continue retrying up to max_attempts
+    TB376FC_CAM_RECOVERY_ABORT      = 3  // exhausted max_attempts; tear down to 0 mW
+} Tb376fcCamRecoveryAction;
+
+static inline uint32_t tb376fc_cam_recovery_backoff_ms(uint32_t attempt_1based) {
+    return TB376FC_CAM_RECOVERY_BASE_DELAY_MS * (attempt_1based > 0u ? attempt_1based : 1u);
+}
+
+static inline Tb376fcCamRecoveryAction tb376fc_cam_recovery_step(
+    int open_rc, uint32_t completed_attempts, uint32_t max_attempts) {
+    if (open_rc == 0) {
+        return TB376FC_CAM_RECOVERY_OK;
+    }
+    if (tb376fc_cam_ipc_is_sleep_abort_open(open_rc)) {
+        return TB376FC_CAM_RECOVERY_SLEEP_PARK;
+    }
+    return (completed_attempts < max_attempts)
+        ? TB376FC_CAM_RECOVERY_RETRY
+        : TB376FC_CAM_RECOVERY_ABORT;
+}
+
+// One-shot kernel AE_UPDATED / FOCUS_UPDATED flag latch across pre-ISP frame skips/drops.
+typedef struct Tb376fcCamAppliedLatch {
+    bool ae_applied;
+    bool focus_applied;
+} Tb376fcCamAppliedLatch;
+
+static inline void tb376fc_cam_applied_latch_reset(Tb376fcCamAppliedLatch *latch) {
+    if (!latch) return;
+    latch->ae_applied = false;
+    latch->focus_applied = false;
+}
+
+static inline void tb376fc_cam_applied_latch_observe(Tb376fcCamAppliedLatch *latch, uint32_t meta_flags) {
+    if (!latch) return;
+    if ((meta_flags & TB376FC_CAM_IPC_FLAG_AE_UPDATED) != 0u) {
+        latch->ae_applied = true;
+    }
+    if ((meta_flags & TB376FC_CAM_IPC_FLAG_FOCUS_UPDATED) != 0u) {
+        latch->focus_applied = true;
+    }
+}
+
+static inline bool tb376fc_cam_applied_latch_take_ae(Tb376fcCamAppliedLatch *latch, uint32_t meta_flags) {
+    const bool applied = (latch && latch->ae_applied) || ((meta_flags & TB376FC_CAM_IPC_FLAG_AE_UPDATED) != 0u);
+    if (latch) latch->ae_applied = false;
+    return applied;
+}
+
+static inline bool tb376fc_cam_applied_latch_take_focus(Tb376fcCamAppliedLatch *latch, uint32_t meta_flags) {
+    const bool applied = (latch && latch->focus_applied) || ((meta_flags & TB376FC_CAM_IPC_FLAG_FOCUS_UPDATED) != 0u);
+    if (latch) latch->focus_applied = false;
+    return applied;
+}
+
 // Push updated AE exposure lines and analog gain (Q8.8) to kernel driver over CCI0.
 int tb376fc_cam_ipc_set_ae_gain(Tb376fcCamIpcClient *client,
                                 uint32_t exposure_lines,

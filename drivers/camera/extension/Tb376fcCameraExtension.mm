@@ -3,7 +3,7 @@
 // Native CMIOExtension Daemon (`Tb376fcCameraExtension`)
 //
 // Exposes two native virtual external cameras via CoreMediaIO.framework:
-//   - Front Camera: GC08A8 (1632x1224 @ 30fps, 1280x720 @ 30fps, '420v' NV12)
+//   - Front Camera: GC08A8 (1632x1224 @ 30fps, 1280x720 @ 30fps, '420v'/'420f' NV12)
 //   - Rear Camera:  OV13B10 (1920x1080 @ 30fps, 1440x1080 @ 30fps, '420v'/'420f' NV12)
 //
 // Power & Safety Invariants:
@@ -756,7 +756,7 @@ static void *tb376fc_stream_worker_trampoline(void *arg);
 
     uint32_t consecutiveErrs = 0u;
     uint32_t recoveryAttempts = 0u;
-    static constexpr uint32_t kMaxRecoveryAttempts = 5u;
+    static constexpr uint32_t kMaxRecoveryAttempts = TB376FC_CAM_RECOVERY_MAX_ATTEMPTS;
     bool abnormalExit = false;
     bool needAeSync = true;
     bool forceTimeDisc = true;
@@ -773,6 +773,8 @@ static void *tb376fc_stream_worker_trampoline(void *arg);
     tb376fc_cam_bp_init(&bpState);
     Tb376fcAeSyncState aeSync{};
     tb376fc_ae_sync_init(&aeSync);
+    Tb376fcCamAppliedLatch appliedLatch{};
+    tb376fc_cam_applied_latch_reset(&appliedLatch);
     uint32_t afConsecErrs = 0u;
     Tb376fcCamHbWindow hbWin{};
     tb376fc_cam_hb_reset(&hbWin, monotonic_time_ns());
@@ -832,6 +834,7 @@ static void *tb376fc_stream_worker_trampoline(void *arg);
         if (resetRec) recoveryAttempts = 0u;
         needAeSync = true;
         tb376fc_ae_sync_init(&aeSync);
+        tb376fc_cam_applied_latch_reset(&appliedLatch);
         afConsecErrs = 0u;
         forceTimeDisc = true;
         droppedSinceLastSend = true;
@@ -917,44 +920,51 @@ static void *tb376fc_stream_worker_trampoline(void *arg);
             tb376fc_cam_ipc_is_sleep_abort_open(triggerRc)) {
             return parkForSleepAndResume(triggerRc, kernErr);
         }
-        if (recoveryAttempts >= kMaxRecoveryAttempts) {
-            uvc_e2e_emitf(false, "uvc abort_stm slot=%u rc=%d kerr=%d rec=%u",
-                          static_cast<unsigned>(_sensorSlot), triggerRc, kernErr, recoveryAttempts);
-            return false;
-        }
-        recoveryAttempts += 1u;
-        _recoveries += 1u;
-        uvc_e2e_emitf(false, "uvc recover slot=%u try=%u rc=%d kerr=%d",
-                      static_cast<unsigned>(_sensorSlot), recoveryAttempts, triggerRc, kernErr);
-        {
-            std::lock_guard<std::mutex> hwLk(g_hwMutex);
-            Tb376fcCamIpcCloseResp cresp{};
-            tb376fc_cam_ipc_close_stream(&_ipc, &cresp);
-        }
-        sleepInterruptibleMs(150u * recoveryAttempts);
-        if (!_streaming.load()) {
-            return false;
-        }
-        Tb376fcCamIpcOpenResp oresp{};
-        int orc = -EIO;
-        {
-            std::lock_guard<std::mutex> hwLk(g_hwMutex);
+        while (recoveryAttempts < kMaxRecoveryAttempts && _streaming.load()) {
+            recoveryAttempts += 1u;
+            _recoveries += 1u;
+            uvc_e2e_emitf(false, "uvc recover slot=%u try=%u rc=%d kerr=%d",
+                          static_cast<unsigned>(_sensorSlot), recoveryAttempts, triggerRc, kernErr);
+            {
+                std::lock_guard<std::mutex> hwLk(g_hwMutex);
+                Tb376fcCamIpcCloseResp cresp{};
+                tb376fc_cam_ipc_close_stream(&_ipc, &cresp);
+            }
+            sleepInterruptibleMs(tb376fc_cam_recovery_backoff_ms(recoveryAttempts));
             if (!_streaming.load()) {
                 return false;
             }
-            orc = tb376fc_cam_ipc_open_stream(&_ipc, _sensorSlot, spec.mode_id, spec.fps, 0u, &oresp);
+            Tb376fcCamIpcOpenResp oresp{};
+            int orc = -EIO;
+            {
+                std::lock_guard<std::mutex> hwLk(g_hwMutex);
+                if (!_streaming.load()) {
+                    return false;
+                }
+                orc = tb376fc_cam_ipc_open_stream(&_ipc, _sensorSlot, spec.mode_id, spec.fps, 0u, &oresp);
+            }
+            const Tb376fcCamRecoveryAction act =
+                tb376fc_cam_recovery_step(orc, recoveryAttempts, kMaxRecoveryAttempts);
+            if (act == TB376FC_CAM_RECOVERY_OK) {
+                resetPostOpenState(oresp, false);
+                uvc_e2e_emitf(false, "uvc recover_ok slot=%u try=%u",
+                              static_cast<unsigned>(_sensorSlot), recoveryAttempts);
+                return true;
+            }
+            if (act == TB376FC_CAM_RECOVERY_SLEEP_PARK) {
+                return parkForSleepAndResume(orc, kernErr);
+            }
+            uvc_e2e_emitf(false, "uvc recover_fail slot=%u try=%u rc=%d",
+                          static_cast<unsigned>(_sensorSlot), recoveryAttempts, orc);
+            triggerRc = orc;
+            if (act == TB376FC_CAM_RECOVERY_ABORT) {
+                break;
+            }
         }
-        if (orc == 0) {
-            resetPostOpenState(oresp, false);
-            uvc_e2e_emitf(false, "uvc recover_ok slot=%u try=%u",
-                          static_cast<unsigned>(_sensorSlot), recoveryAttempts);
-            return true;
+        if (_streaming.load()) {
+            uvc_e2e_emitf(false, "uvc abort_stm slot=%u rc=%d kerr=%d rec=%u",
+                          static_cast<unsigned>(_sensorSlot), triggerRc, kernErr, recoveryAttempts);
         }
-        if (tb376fc_cam_ipc_is_sleep_abort_open(orc)) {
-            return parkForSleepAndResume(orc, kernErr);
-        }
-        uvc_e2e_emitf(false, "uvc recover_fail slot=%u try=%u rc=%d",
-                      static_cast<unsigned>(_sensorSlot), recoveryAttempts, orc);
         return false;
     };
 
@@ -1124,6 +1134,7 @@ static void *tb376fc_stream_worker_trampoline(void *arg);
                 }
                 consecutiveErrs = 0u;
                 thermalThrottle = ((meta.flags & TB376FC_CAM_IPC_FLAG_THERMAL_WARN) != 0u);
+                tb376fc_cam_applied_latch_observe(&appliedLatch, meta.flags);
             }
 
             // Single-clock monotonic host timestamp sampled right when RAW frame arrives.
@@ -1307,6 +1318,7 @@ static void *tb376fc_stream_worker_trampoline(void *arg);
                         meta.gain_x256, _aeCfg.min_gain_q8, _aeCfg.max_gain_q8));
                     tb376fc_ae_init(&_ae, syncExp, syncGain);
                     tb376fc_ae_sync_init(&aeSync);
+                    appliedLatch.ae_applied = false;
                     needAeSync = false;
                 }
                 // Run Gray-World AWB every 2nd frame (skip on ColorBar / TPG so neutral test bars stay 1.0x).
@@ -1314,14 +1326,15 @@ static void *tb376fc_stream_worker_trampoline(void *arg);
                     tb376fc_awb_update(&_awb, &stats);
                 }
                 // Optical AE gated on kernel AE_UPDATED + 2-frame CMOS pipeline settle (evaluated every frame
-                // so the one-shot AE_UPDATED flag is never missed).
+                // so the one-shot AE_UPDATED flag is never missed, even across pre-ISP skips/drops).
                 if (!_usingSyntheticRuntime && !isColorBar) {
-                    const bool aeApplied = ((meta.flags & TB376FC_CAM_IPC_FLAG_AE_UPDATED) != 0u);
+                    const bool aeApplied = tb376fc_cam_applied_latch_take_ae(&appliedLatch, meta.flags);
                     if (tb376fc_ae_sync_can_update(&aeSync, aeApplied) &&
                         tb376fc_ae_update(&_ae, &_aeCfg, stats.mean_luma)) {
                         Tb376fcCamIpcAeGainResp aeResp{};
                         if (tb376fc_cam_ipc_set_ae_gain(&_ipc, _ae.exposure_lines, _ae.gain_q8, &aeResp) == 0) {
                             tb376fc_ae_sync_on_write(&aeSync);
+                            appliedLatch.ae_applied = false;
                             if (aeResp.min_exposure_lines > 0u && aeResp.max_exposure_lines >= aeResp.min_exposure_lines) {
                                 _aeCfg.min_exposure_lines = aeResp.min_exposure_lines;
                                 _aeCfg.max_exposure_lines = aeResp.max_exposure_lines;
@@ -1336,7 +1349,7 @@ static void *tb376fc_stream_worker_trampoline(void *arg);
                 // Rear OV13B10 Contrast-AF (GT9772 VCM): synchronized to kernel FOCUS_UPDATED + settle.
                 if (_sensorSlot == TB376FC_CAM_SLOT_REAR && !_usingSyntheticRuntime && !isColorBar && _afSupported) {
                     const uint8_t prevPhase = _af.phase;
-                    const bool focusApplied = ((meta.flags & TB376FC_CAM_IPC_FLAG_FOCUS_UPDATED) != 0u);
+                    const bool focusApplied = tb376fc_cam_applied_latch_take_focus(&appliedLatch, meta.flags);
                     uint32_t nextDac = _af.cur_dac;
                     if (tb376fc_af_update_synced(&_af, stats.mean_luma, _aeCfg.target_luma,
                                                  stats.focus_score, focusApplied, &nextDac)) {
@@ -1703,7 +1716,7 @@ static void tb376fc_atexit_poweroff(void) {
     }
 }
 
-static int run_on_device_selftest(const char *mode, uint32_t numFrames, bool preferMetal) {
+static int run_on_device_selftest(const char *mode, uint32_t numFrames, bool preferMetal, bool fullRange) {
     @autoreleasepool {
         const bool isSynth = (std::strcmp(mode, "synthetic") == 0);
         Tb376fcCamIpcSensorSlot slot = TB376FC_CAM_SLOT_TPG;
@@ -1729,9 +1742,12 @@ static int run_on_device_selftest(const char *mode, uint32_t numFrames, bool pre
             outH = 720u;
         }
 
+        const OSType pixFmt = fullRange
+            ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+            : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
         Tb376fcMetalIspContext *isp = tb376fc_metal_isp_create(preferMetal);
-        CVPixelBufferPoolRef pool = create_nv12_iosurface_pool(outW, outH, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
-        CMVideoFormatDescriptionRef fdesc = create_nv12_format_desc(outW, outH, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+        CVPixelBufferPoolRef pool = create_nv12_iosurface_pool(outW, outH, pixFmt);
+        CMVideoFormatDescriptionRef fdesc = create_nv12_format_desc(outW, outH, pixFmt);
         if (!pool || !fdesc) {
             std::fprintf(stderr, "[tb376fc-cam-ext] SELFTEST FAIL: CVPixelBufferPool/FormatDesc init failed\n");
             if (pool) CVPixelBufferPoolRelease(pool);
@@ -1827,6 +1843,7 @@ static int run_on_device_selftest(const char *mode, uint32_t numFrames, bool pre
             ip.awb_gain_g_q8 = awb.gain_g_q8;
             ip.awb_gain_b_q8 = awb.gain_b_q8;
             ip.digital_gain_q8 = 256u;
+            ip.full_range = fullRange;
             tb376fc_isp_default_ccm(static_cast<uint32_t>(slot), frameCb, ip.ccm_q10, &ip.ccm_enable);
 
             Tb376fcIspStats stats{};
@@ -1914,6 +1931,7 @@ int main(int argc, const char *argv[]) {
     bool synthetic = false;
     bool allowFallback = false;
     bool preferMetal = true;
+    bool selfFullRange = false;
     const char *selfMode = "synthetic";
     uint32_t selfFrames = 8u;
 
@@ -1940,6 +1958,8 @@ int main(int argc, const char *argv[]) {
             selfMode = "rear";
         } else if (std::strcmp(argv[i], "--cpu") == 0) {
             preferMetal = false;
+        } else if (std::strcmp(argv[i], "--420f") == 0) {
+            selfFullRange = true;
         } else if (std::strcmp(argv[i], "--fallback-synthetic") == 0) {
             allowFallback = true;
         } else if (std::strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
@@ -1949,7 +1969,7 @@ int main(int argc, const char *argv[]) {
     }
 
     if (selftest) {
-        return run_on_device_selftest(selfMode, selfFrames, preferMetal);
+        return run_on_device_selftest(selfMode, selfFrames, preferMetal, selfFullRange);
     }
 
     @autoreleasepool {

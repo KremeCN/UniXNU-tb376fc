@@ -1129,13 +1129,16 @@ typedef Tb376fcCMTime (*Tb376fcClkGetTimeFn)(void *);
 typedef void *(*Tb376fcGetImgBufFn)(void *);
 typedef uint32_t (*Tb376fcCvGetFmtFn)(void *);
 typedef size_t (*Tb376fcCvGetDimFn)(void *);
+typedef const void *(*Tb376fcCmGetAttachFn)(void *, const void *, uint32_t *);
 
-static void *g_cm_syms[7];
+#define TB376FC_STILL_ATTACH_KEY_COUNT 4U
+static void *g_cm_syms[8];
+static const void *g_still_attach_keys[TB376FC_STILL_ATTACH_KEY_COUNT];
 static dispatch_once_t g_cm_syms_once = 0;
 
 static void tb376fc_resolve_cm_syms(void *ctx) {
     (void)ctx;
-    static const char *const kNames[7] = {
+    static const char *const kNames[8] = {
         "CMSampleBufferGetPresentationTimeStamp",
         "CMClockGetHostTimeClock",
         "CMClockGetTime",
@@ -1143,10 +1146,45 @@ static void tb376fc_resolve_cm_syms(void *ctx) {
         "CVPixelBufferGetPixelFormatType",
         "CVPixelBufferGetWidth",
         "CVPixelBufferGetHeight",
+        "CMGetAttachment",
     };
-    for (unsigned i = 0U; i < 7U; ++i) {
+    for (unsigned i = 0U; i < 8U; ++i) {
         g_cm_syms[i] = dlsym(RTLD_DEFAULT, kNames[i]);
     }
+    static const char *const kStillSymNames[TB376FC_STILL_ATTACH_KEY_COUNT] = {
+        "kFigCaptureSampleBufferAttachmentKey_StillSettings",
+        "kFigCaptureSampleBufferAttachmentKey_StillImageSettings",
+        "kFigCaptureSampleBufferAttachmentKey_StillImageCaptureSettings",
+        "kFigCaptureSampleBufferAttachmentKey_CaptureStillImageNow",
+    };
+    static const char *const kStillKeyLiterals[TB376FC_STILL_ATTACH_KEY_COUNT] = {
+        "StillSettings",
+        "StillImageSettings",
+        "StillImageCaptureSettings",
+        "CaptureStillImageNow",
+    };
+    for (unsigned i = 0U; i < TB376FC_STILL_ATTACH_KEY_COUNT; ++i) {
+        const void *const *symPtr = (const void *const *)dlsym(RTLD_DEFAULT, kStillSymNames[i]);
+        if (symPtr != NULL && *symPtr != NULL) {
+            g_still_attach_keys[i] = *symPtr;
+        } else {
+            g_still_attach_keys[i] = (const void *)tb376fc_make_nsstr(kStillKeyLiterals[i]);
+        }
+    }
+}
+
+static int tb376fc_sbuf_is_still_capture(void *sbuf) {
+    if (sbuf == NULL || g_cm_syms[7] == NULL) {
+        return 0;
+    }
+    Tb376fcCmGetAttachFn getAttach = (Tb376fcCmGetAttachFn)g_cm_syms[7];
+    for (unsigned i = 0U; i < TB376FC_STILL_ATTACH_KEY_COUNT; ++i) {
+        if (g_still_attach_keys[i] != NULL &&
+            getAttach(sbuf, g_still_attach_keys[i], NULL) != NULL) {
+            return 1;
+        }
+    }
+    return 0;
 }
 
 __attribute__((noinline))
@@ -1345,7 +1383,8 @@ static void tb376fc_ptn_render_hook(id self, SEL _cmd, void *sbuf, id input) {
     if (self != nil && sbuf != NULL && g_drop_stale_enabled) {
         dispatch_once_f(&g_cm_syms_once, NULL, tb376fc_resolve_cm_syms);
         void *pb = g_cm_syms[3] ? ((Tb376fcGetImgBufFn)g_cm_syms[3])(sbuf) : NULL;
-        if (pb != NULL && g_cm_syms[0] != NULL) {
+        const int isStill = (pb != NULL) ? tb376fc_sbuf_is_still_capture(sbuf) : 0;
+        if (pb != NULL && !isStill && g_cm_syms[0] != NULL) {
             int ptsOk = 0, nowOk = 0;
             const int64_t ptsNs = tb376fc_cmtime_to_ns(((Tb376fcGetPtsFn)g_cm_syms[0])(sbuf), &ptsOk);
             int64_t nowNs = 0;
@@ -1375,7 +1414,7 @@ static void tb376fc_ptn_render_hook(id self, SEL _cmd, void *sbuf, id input) {
                 g_ptx_slots[idx].ptr = key;
             }
             Tb376fcPtxDropState *st = &g_ptx_slots[idx].st;
-            doDrop = tb376fc_ptx_should_drop_stale(st, 1, 1, ptsOk, nowNs, ptsNs);
+            doDrop = tb376fc_ptx_should_drop_stale_ex(st, 1, 1, isStill, ptsOk, nowNs, ptsNs);
             if (doDrop && g_e2e_diag_enabled) {
                 const uint32_t d = st->total_drops;
                 if ((d == 1U || d == 5U || (d % 15U) == 0U) &&

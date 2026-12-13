@@ -12,6 +12,8 @@
 #include "Tb376fcCameraIpc.h"
 #include "Tb376fcCameraIpcClient.h"
 #include "Tb376fcCameraIsp.h"
+#include "Tb376fcCameraMetalIsp.h"
+#include "Tb376fcCameraIspMetallibData.h"
 #include "Tb376fcCameraDiagCore.h"
 #include "Tb376fcH6IspShimLogic.h"
 
@@ -56,17 +58,20 @@ static void simulate_metal_cs_raw10_to_nv12(const Tb376fcIspParams &p,
     uint32_t srgb_lut[1024];
     for (uint32_t i = 0; i < 1024u; ++i) srgb_lut[i] = lut8[i];
 
-    const uint32_t bl = (p.black_level < 1000u) ? p.black_level : 0u;
-    const uint32_t range = 1023u - bl;
-    const uint32_t dig = (p.digital_gain_q8 > 0u) ? p.digital_gain_q8 : 256u;
-    const uint32_t awb_r = (p.awb_gain_r_q8 > 0u) ? p.awb_gain_r_q8 : 256u;
-    const uint32_t awb_g = (p.awb_gain_g_q8 > 0u) ? p.awb_gain_g_q8 : 256u;
-    const uint32_t awb_b = (p.awb_gain_b_q8 > 0u) ? p.awb_gain_b_q8 : 256u;
-    const uint64_t base_q12 = (1023ULL * 4096ULL + (range / 2ULL)) / range;
-    const uint64_t neutral_q12 = (base_q12 * dig + 128ULL) >> 8;
-    const uint32_t sc_r = static_cast<uint32_t>(std::min<uint64_t>((neutral_q12 * awb_r + 128ULL) >> 8, 262143ULL));
-    const uint32_t sc_g = static_cast<uint32_t>(std::min<uint64_t>((neutral_q12 * awb_g + 128ULL) >> 8, 262143ULL));
-    const uint32_t sc_b = static_cast<uint32_t>(std::min<uint64_t>((neutral_q12 * awb_b + 128ULL) >> 8, 262143ULL));
+    Tb376fcMetalIspUniforms u{};
+    tb376fc_metal_isp_fill_uniforms(&p, &u);
+    const uint32_t bl = u.isp_cfg[0];
+    const uint32_t sc_r = u.isp_cfg[1];
+    const uint32_t sc_g = u.isp_cfg[2];
+    const uint32_t sc_b = u.isp_cfg[3];
+    const uint32_t crop_qx = u.flags[2];
+    const uint32_t crop_qy = u.flags[3];
+    const uint32_t crop_qw = u.raw_cfg[0] >> 1u;
+    const uint32_t crop_qh = u.raw_cfg[1] >> 1u;
+    const bool use_mirror = (u.flags[0] != 0u);
+    const bool use_ccm = (u.ccm_cfg[0] != 0u);
+    const bool use_flip_y = (u.ccm_cfg[1] != 0u);
+    const bool use_full_range = (u.ccm_cfg[2] != 0u);
 
     auto load_u8 = [&](uint32_t off) -> uint32_t {
         uint32_t w = raw_u32[off >> 2u];
@@ -75,44 +80,41 @@ static void simulate_metal_cs_raw10_to_nv12(const Tb376fcIspParams &p,
     auto read_px = [&](uint32_t rx, uint32_t ry) -> uint32_t {
         uint32_t grp = rx >> 2u;
         uint32_t lane = rx & 3u;
-        uint32_t base = ry * p.raw_stride + grp * 5u;
+        uint32_t base = ry * u.raw_cfg[2] + grp * 5u;
         uint32_t hi = load_u8(base + lane);
         uint32_t lb = load_u8(base + 4u);
         uint32_t v = (hi << 2u) | ((lb >> (lane << 1u)) & 3u);
         return (v > bl) ? (v - bl) : 0u;
     };
-    const Tb376fcIspQuadCrop crop = tb376fc_isp_compute_quad_crop(
-        p.raw_width, p.raw_height, p.out_width, p.out_height);
     auto sample = [&](uint32_t ox, uint32_t oy, uint32_t &r8, uint32_t &g8, uint32_t &b8) {
-        uint32_t eff_x = p.mirror_x ? (p.out_width - 1u - ox) : ox;
-        uint32_t eff_y = p.flip_y ? (p.out_height - 1u - oy) : oy;
-        uint32_t qx = crop.qx + (eff_x * crop.qw) / p.out_width;
-        uint32_t qy = crop.qy + (eff_y * crop.qh) / p.out_height;
+        uint32_t eff_x = use_mirror ? (u.out_cfg[0] - 1u - ox) : ox;
+        uint32_t eff_y = use_flip_y ? (u.out_cfg[1] - 1u - oy) : oy;
+        uint32_t qx = crop_qx + (eff_x * crop_qw) / u.out_cfg[0];
+        uint32_t qy = crop_qy + (eff_y * crop_qh) / u.out_cfg[1];
         uint32_t rx = qx << 1u, ry = qy << 1u;
         uint32_t px00 = read_px(rx, ry);
         uint32_t px10 = read_px(rx + 1u, ry);
         uint32_t px01 = read_px(rx, ry + 1u);
         uint32_t px11 = read_px(rx + 1u, ry + 1u);
         uint32_t rl = px00, gl = (px10 + px01 + 1u) >> 1u, blc = px11;
-        if (p.bayer_order == TB376FC_BAYER_GRBG) { rl = px10; gl = (px00 + px11 + 1u) >> 1u; blc = px01; }
-        else if (p.bayer_order == TB376FC_BAYER_GBRG) { rl = px01; gl = (px00 + px11 + 1u) >> 1u; blc = px10; }
-        else if (p.bayer_order == TB376FC_BAYER_BGGR) { rl = px11; gl = (px10 + px01 + 1u) >> 1u; blc = px00; }
+        if (u.raw_cfg[3] == TB376FC_BAYER_GRBG) { rl = px10; gl = (px00 + px11 + 1u) >> 1u; blc = px01; }
+        else if (u.raw_cfg[3] == TB376FC_BAYER_GBRG) { rl = px01; gl = (px00 + px11 + 1u) >> 1u; blc = px10; }
+        else if (u.raw_cfg[3] == TB376FC_BAYER_BGGR) { rl = px11; gl = (px10 + px01 + 1u) >> 1u; blc = px00; }
         uint32_t ri = std::min<uint32_t>((rl * sc_r + 2048u) >> 12u, 1023u);
         uint32_t gi = std::min<uint32_t>((gl * sc_g + 2048u) >> 12u, 1023u);
         uint32_t bi = std::min<uint32_t>((blc * sc_b + 2048u) >> 12u, 1023u);
-        if (p.ccm_enable) {
-            static constexpr float kInv1024 = 1.0f / 1024.0f;
+        if (use_ccm) {
             const float rf = static_cast<float>(ri);
             const float gf = static_cast<float>(gi);
             const float bf = static_cast<float>(bi);
             const float rr = std::clamp(
-                rf * (p.ccm_q10[0] * kInv1024) + gf * (p.ccm_q10[1] * kInv1024) + bf * (p.ccm_q10[2] * kInv1024) + 0.5f,
+                rf * u.ccm_row0[0] + gf * u.ccm_row0[1] + bf * u.ccm_row0[2] + 0.5f,
                 0.0f, 1023.0f);
             const float gg = std::clamp(
-                rf * (p.ccm_q10[3] * kInv1024) + gf * (p.ccm_q10[4] * kInv1024) + bf * (p.ccm_q10[5] * kInv1024) + 0.5f,
+                rf * u.ccm_row1[0] + gf * u.ccm_row1[1] + bf * u.ccm_row1[2] + 0.5f,
                 0.0f, 1023.0f);
             const float bb = std::clamp(
-                rf * (p.ccm_q10[6] * kInv1024) + gf * (p.ccm_q10[7] * kInv1024) + bf * (p.ccm_q10[8] * kInv1024) + 0.5f,
+                rf * u.ccm_row2[0] + gf * u.ccm_row2[1] + bf * u.ccm_row2[2] + 0.5f,
                 0.0f, 1023.0f);
             ri = static_cast<uint32_t>(rr);
             gi = static_cast<uint32_t>(gg);
@@ -122,24 +124,41 @@ static void simulate_metal_cs_raw10_to_nv12(const Tb376fcIspParams &p,
         g8 = srgb_lut[gi];
         b8 = srgb_lut[bi];
     };
-    auto to_y = [](uint32_t r, uint32_t g, uint32_t b) -> uint32_t {
-        int32_t y = 16 + ((47 * static_cast<int32_t>(r) + 157 * static_cast<int32_t>(g) + 16 * static_cast<int32_t>(b) + 128) >> 8);
-        return static_cast<uint32_t>(std::clamp(y, 16, 235));
+    const int32_t c_yr    = use_full_range ? 54   : 47;
+    const int32_t c_yg    = use_full_range ? 183  : 157;
+    const int32_t c_yb    = use_full_range ? 19   : 16;
+    const int32_t c_yoff  = use_full_range ? 0    : 16;
+    const int32_t c_ymin  = use_full_range ? 0    : 16;
+    const int32_t c_ymax  = use_full_range ? 255  : 235;
+    const int32_t c_cbr   = use_full_range ? -29  : -26;
+    const int32_t c_cbg   = use_full_range ? -99  : -86;
+    const int32_t c_cbb   = use_full_range ? 128  : 112;
+    const int32_t c_crr   = use_full_range ? 128  : 112;
+    const int32_t c_crg   = use_full_range ? -116 : -102;
+    const int32_t c_crb   = use_full_range ? -12  : -10;
+    const int32_t c_uvmin = use_full_range ? 0    : 16;
+    const int32_t c_uvmax = use_full_range ? 255  : 240;
+
+    auto to_y = [&](uint32_t r, uint32_t g, uint32_t b) -> uint32_t {
+        int32_t y = c_yoff + ((c_yr * static_cast<int32_t>(r) +
+                               c_yg * static_cast<int32_t>(g) +
+                               c_yb * static_cast<int32_t>(b) + 128) >> 8);
+        return static_cast<uint32_t>(std::clamp(y, c_ymin, c_ymax));
     };
-    auto to_uv = [](uint32_t r0, uint32_t g0, uint32_t b0,
-                    uint32_t r1, uint32_t g1, uint32_t b1,
-                    uint32_t r2, uint32_t g2, uint32_t b2,
-                    uint32_t r3, uint32_t g3, uint32_t b3) -> uint32_t {
+    auto to_uv = [&](uint32_t r0, uint32_t g0, uint32_t b0,
+                     uint32_t r1, uint32_t g1, uint32_t b1,
+                     uint32_t r2, uint32_t g2, uint32_t b2,
+                     uint32_t r3, uint32_t g3, uint32_t b3) -> uint32_t {
         int32_t ra = static_cast<int32_t>((r0 + r1 + r2 + r3 + 2u) >> 2u);
         int32_t ga = static_cast<int32_t>((g0 + g1 + g2 + g3 + 2u) >> 2u);
         int32_t ba = static_cast<int32_t>((b0 + b1 + b2 + b3 + 2u) >> 2u);
-        int32_t cb = std::clamp(128 + ((-26 * ra - 86 * ga + 112 * ba + 128) >> 8), 16, 240);
-        int32_t cr = std::clamp(128 + ((112 * ra - 102 * ga - 10 * ba + 128) >> 8), 16, 240);
+        int32_t cb = std::clamp(128 + ((c_cbr * ra + c_cbg * ga + c_cbb * ba + 128) >> 8), c_uvmin, c_uvmax);
+        int32_t cr = std::clamp(128 + ((c_crr * ra + c_crg * ga + c_crb * ba + 128) >> 8), c_uvmin, c_uvmax);
         return static_cast<uint32_t>(cb) | (static_cast<uint32_t>(cr) << 8u);
     };
 
-    const uint32_t y_su32 = p.y_stride >> 2u;
-    const uint32_t uv_su32 = p.uv_stride >> 2u;
+    const uint32_t y_su32 = u.out_cfg[2];
+    const uint32_t uv_su32 = u.out_cfg[3];
     auto *y32 = reinterpret_cast<uint32_t *>(y_out);
     auto *uv32 = reinterpret_cast<uint32_t *>(uv_out);
 
@@ -727,6 +746,7 @@ struct MockCamService {
     bool corrupt_mode_abi = false;
     bool inject_oob_slot = false;
     bool inject_odd_gen = false;
+    uint64_t inject_wrap_seq_offset = 0u;
     int inject_dequeue_rc = 0;
     int dequeue_calls = 0;
     uint32_t inject_post_dequeue_state = TB376FC_CAM_RING_STATE_STREAMING;
@@ -875,6 +895,10 @@ static int mock_call(void *vctx, uintptr_t conn, uint32_t sel,
         meta.bayer_order = TB376FC_CAM_BAYER_RGGB;
         meta.black_level = 64u;
         meta.sensor_id = TB376FC_CAM_IPC_SENSOR_ID_GC08A8;
+        hdr->slots[slot] = meta;
+        if (m->inject_wrap_seq_offset != 0u) {
+            hdr->slots[slot].seq = m->seq + m->inject_wrap_seq_offset;
+        }
         std::memcpy(out_buf, &meta, sizeof(meta));
         *out_sz = sizeof(meta);
         return 0;
@@ -3306,6 +3330,445 @@ static void test_movie_sw_h264_codec_fallback() {
     std::printf("  [PASS] Suite 23: Non-Apple-AVE Movie Video Codec fallback (HEVC/ProRes -> SW H.264) policy & matchers\n");
 }
 
+// ============================================================================
+// Suite 24: Metal GPU ISP '420f' Full-Range Dispatch Eligibility, Uniform ABI,
+//           Embedded MTLB v2.8 Integrity, BT.709 420f vs 420v Numeric Accuracy
+//           & GPU-Path 3A Stats Parity
+// ============================================================================
+static void test_metal_420f_gpu_dispatch_and_accuracy() {
+    // 1. Embedded MTLB v2.8 AIR64 container integrity (cs_raw10_to_nv12, 0 calls)
+    {
+        CHECK(sizeof(kTb376fcCameraIspMetallib) == kTb376fcCameraIspMetallibSize);
+        CHECK(kTb376fcCameraIspMetallibSize > 0x58u + 64u);
+        CHECK(std::memcmp(kTb376fcCameraIspMetallib, "MTLB", 4u) == 0);
+        uint16_t plat = 0u, verMaj = 0u, verMin = 0u, osMaj = 0u, osMin = 0u;
+        std::memcpy(&plat,   kTb376fcCameraIspMetallib + 4u, 2u);
+        std::memcpy(&verMaj, kTb376fcCameraIspMetallib + 6u, 2u);
+        std::memcpy(&verMin, kTb376fcCameraIspMetallib + 8u, 2u);
+        std::memcpy(&osMaj,  kTb376fcCameraIspMetallib + 12u, 2u);
+        std::memcpy(&osMin,  kTb376fcCameraIspMetallib + 14u, 2u);
+        CHECK(plat == 2u && verMaj == 2u && verMin == 8u);
+        CHECK(kTb376fcCameraIspMetallib[11] == 2u && osMaj == 27u && osMin == 0u);
+        uint64_t totalSz = 0u, bcBase = 0u, bcSz = 0u;
+        std::memcpy(&totalSz, kTb376fcCameraIspMetallib + 0x10u, 8u);
+        std::memcpy(&bcBase,  kTb376fcCameraIspMetallib + 0x48u, 8u);
+        std::memcpy(&bcSz,    kTb376fcCameraIspMetallib + 0x50u, 8u);
+        CHECK(totalSz == kTb376fcCameraIspMetallibSize);
+        CHECK(bcBase + bcSz == totalSz && bcSz > 24u);
+        uint32_t wrapMagic = 0u, wrapOff = 0u, wrapSz = 0u, wrapCpu = 0u;
+        std::memcpy(&wrapMagic, kTb376fcCameraIspMetallib + bcBase + 0u, 4u);
+        std::memcpy(&wrapOff,   kTb376fcCameraIspMetallib + bcBase + 8u, 4u);
+        std::memcpy(&wrapSz,    kTb376fcCameraIspMetallib + bcBase + 12u, 4u);
+        std::memcpy(&wrapCpu,   kTb376fcCameraIspMetallib + bcBase + 16u, 4u);
+        CHECK(wrapMagic == 0x0B17C0DEu && wrapOff == 20u && wrapOff + wrapSz == bcSz && wrapCpu == 0x01000017u);
+        CHECK(kTb376fcCameraIspMetallib[bcBase + wrapOff + 0u] == 0x42u); // 'B'
+        CHECK(kTb376fcCameraIspMetallib[bcBase + wrapOff + 1u] == 0x43u); // 'C'
+        CHECK(kTb376fcCameraIspMetallib[bcBase + wrapOff + 2u] == 0xc0u);
+        CHECK(kTb376fcCameraIspMetallib[bcBase + wrapOff + 3u] == 0xdeu);
+    }
+
+    // 2. GPU dispatch eligibility gate across ALL live TB376FC camera geometries in BOTH '420v' AND '420f'
+    struct LiveMetalCase {
+        uint32_t rw, rh, rs, ow, oh;
+        bool flipY;
+    };
+    const LiveMetalCase liveCases[] = {
+        { TB376FC_CAM_IPC_FRONT_RAW_W, TB376FC_CAM_IPC_FRONT_RAW_H, TB376FC_CAM_IPC_FRONT_RAW_STRIDE,
+          TB376FC_CAM_IPC_FRONT_OUT_W, TB376FC_CAM_IPC_FRONT_OUT_H, true  }, // Front 4:3 (Camera.app 420f & FaceTime 420v)
+        { TB376FC_CAM_IPC_FRONT_RAW_W, TB376FC_CAM_IPC_FRONT_RAW_H, TB376FC_CAM_IPC_FRONT_RAW_STRIDE,
+          1280u, 720u, true  },                                              // Front 720p
+        { TB376FC_CAM_IPC_REAR_RAW_W,  TB376FC_CAM_IPC_REAR_16X9_RAW_H, TB376FC_CAM_IPC_REAR_RAW_STRIDE,
+          TB376FC_CAM_IPC_REAR_16X9_OUT_W, TB376FC_CAM_IPC_REAR_16X9_OUT_H, false }, // Rear 1080p
+        { TB376FC_CAM_IPC_REAR_RAW_W,  TB376FC_CAM_IPC_REAR_4X3_RAW_H, TB376FC_CAM_IPC_REAR_RAW_STRIDE,
+          TB376FC_CAM_EXT_REAR_4X3_OUT_W, TB376FC_CAM_EXT_REAR_4X3_OUT_H, false },   // Rear 1440x1080 4:3
+        { TB376FC_CAM_IPC_REAR_RAW_W,  TB376FC_CAM_IPC_REAR_16X9_RAW_H, TB376FC_CAM_IPC_REAR_RAW_STRIDE,
+          1280u, 720u, false },                                              // Rear 720p
+        { TB376FC_CAM_IPC_TPG_RAW_W,   TB376FC_CAM_IPC_TPG_RAW_H, TB376FC_CAM_IPC_TPG_RAW_STRIDE,
+          320u, 240u, false },                                               // TPG half-res
+    };
+    CHECK(sizeof(Tb376fcMetalIspUniforms) == 128u);
+    for (const auto &lc : liveCases) {
+        const uint32_t yStr = (lc.ow + 63u) & ~63u;
+        const size_t rawSz = static_cast<size_t>(lc.rs) * lc.rh;
+        const size_t ySz = static_cast<size_t>(yStr) * lc.oh;
+        const size_t uvSz = static_cast<size_t>(yStr) * (lc.oh / 2u);
+
+        Tb376fcIspParams p{};
+        p.raw_width = lc.rw; p.raw_height = lc.rh; p.raw_stride = lc.rs;
+        p.raw_packing = TB376FC_ISP_RAW_MIPI10;
+        p.bayer_order = TB376FC_BAYER_RGGB;
+        p.demosaic_mode = TB376FC_DEMOSAIC_AUTO;
+        p.out_width = lc.ow; p.out_height = lc.oh;
+        p.y_stride = yStr; p.uv_stride = yStr;
+        p.black_level = 64u;
+        p.awb_gain_r_q8 = 432u; p.awb_gain_g_q8 = 256u; p.awb_gain_b_q8 = 502u;
+        p.digital_gain_q8 = 256u;
+        p.flip_y = lc.flipY;
+        tb376fc_isp_default_ccm(lc.flipY ? 0u : 1u, false, p.ccm_q10, &p.ccm_enable);
+
+        p.full_range = false;
+        CHECK(tb376fc_metal_isp_can_use_gpu(&p, rawSz, ySz, uvSz));
+        Tb376fcMetalIspUniforms uv{};
+        tb376fc_metal_isp_fill_uniforms(&p, &uv);
+        CHECK(uv.ccm_cfg[0] == 1u);
+        CHECK(uv.ccm_cfg[1] == (lc.flipY ? 1u : 0u));
+        CHECK(uv.ccm_cfg[2] == 0u);
+        CHECK(uv.ccm_cfg[3] == 0u);
+
+        p.full_range = true;
+        CHECK(tb376fc_metal_isp_can_use_gpu(&p, rawSz, ySz, uvSz));
+        Tb376fcMetalIspUniforms uf{};
+        tb376fc_metal_isp_fill_uniforms(&p, &uf);
+        CHECK(uf.ccm_cfg[0] == 1u);
+        CHECK(uf.ccm_cfg[1] == (lc.flipY ? 1u : 0u));
+        CHECK(uf.ccm_cfg[2] == 1u);
+        CHECK(uf.ccm_cfg[3] == 0u);
+        // Every uniform word other than ccm_cfg[2] MUST be bit-identical between 420v and 420f
+        CHECK(std::memcmp(uv.raw_cfg, uf.raw_cfg, sizeof(uv.raw_cfg)) == 0);
+        CHECK(std::memcmp(uv.out_cfg, uf.out_cfg, sizeof(uv.out_cfg)) == 0);
+        CHECK(std::memcmp(uv.isp_cfg, uf.isp_cfg, sizeof(uv.isp_cfg)) == 0);
+        CHECK(std::memcmp(uv.flags,   uf.flags,   sizeof(uv.flags))   == 0);
+        CHECK(std::memcmp(uv.ccm_row0, uf.ccm_row0, sizeof(uv.ccm_row0)) == 0);
+        CHECK(std::memcmp(uv.ccm_row1, uf.ccm_row1, sizeof(uv.ccm_row1)) == 0);
+        CHECK(std::memcmp(uv.ccm_row2, uf.ccm_row2, sizeof(uv.ccm_row2)) == 0);
+    }
+
+    // 3. Fail-closed GPU dispatch rejection cases (Malvar 5x5, full-res Auto, PLAIN16, misaligned, OOB)
+    {
+        Tb376fcIspParams base{};
+        base.raw_width = 320u; base.raw_height = 240u; base.raw_stride = 400u;
+        base.raw_packing = TB376FC_ISP_RAW_MIPI10;
+        base.bayer_order = TB376FC_BAYER_RGGB;
+        base.demosaic_mode = TB376FC_DEMOSAIC_AUTO;
+        base.out_width = 160u; base.out_height = 120u;
+        base.y_stride = 192u; base.uv_stride = 192u;
+        base.full_range = true;
+        const size_t rawSz = 400u * 240u, ySz = 192u * 120u, uvSz = 192u * 60u;
+        CHECK(tb376fc_metal_isp_can_use_gpu(&base, rawSz, ySz, uvSz));
+        CHECK(!tb376fc_metal_isp_can_use_gpu(nullptr, rawSz, ySz, uvSz));
+
+        Tb376fcIspParams bad = base;
+        bad.demosaic_mode = TB376FC_DEMOSAIC_MALVAR_5X5;
+        CHECK(!tb376fc_metal_isp_can_use_gpu(&bad, rawSz, ySz, uvSz));
+
+        bad = base; bad.out_width = 320u; bad.y_stride = 320u; bad.uv_stride = 320u;
+        CHECK(!tb376fc_metal_isp_can_use_gpu(&bad, rawSz, 320u * 120u, 320u * 60u));
+
+        bad = base; bad.raw_packing = TB376FC_ISP_RAW_PLAIN16;
+        CHECK(!tb376fc_metal_isp_can_use_gpu(&bad, rawSz * 2u, ySz, uvSz));
+
+        bad = base; bad.out_width = 158u; // Not multiple of 4 (4x2 tile store)
+        CHECK(!tb376fc_metal_isp_can_use_gpu(&bad, rawSz, ySz, uvSz));
+
+        bad = base; bad.out_height = 119u; // Odd height
+        CHECK(!tb376fc_metal_isp_can_use_gpu(&bad, rawSz, ySz, uvSz));
+
+        bad = base; bad.y_stride = 162u; // Not 4-byte aligned
+        CHECK(!tb376fc_metal_isp_can_use_gpu(&bad, rawSz, ySz, uvSz));
+
+        bad = base; bad.uv_stride = 162u; // Not 4-byte aligned
+        CHECK(!tb376fc_metal_isp_can_use_gpu(&bad, rawSz, ySz, uvSz));
+
+        CHECK(!tb376fc_metal_isp_can_use_gpu(&base, rawSz - 1u, ySz, uvSz));
+        CHECK(!tb376fc_metal_isp_can_use_gpu(&base, rawSz, ySz - 1u, uvSz));
+        CHECK(!tb376fc_metal_isp_can_use_gpu(&base, rawSz, ySz, uvSz - 1u));
+    }
+
+    // 4. 0-LSB bit-exact Metal vs CPU parity for '420f' across all 4 Bayer orders, mirror_x & flip_y
+    {
+        const uint32_t rw = 208u, rh = 156u, rs = (rw / 4u) * 5u;
+        const uint32_t ow = 72u, oh = 54u, ys = 128u, uvs = 128u;
+        std::vector<uint8_t> raw(static_cast<size_t>(rs) * rh);
+        std::vector<uint8_t> yCpu(static_cast<size_t>(ys) * oh), uvCpu(static_cast<size_t>(uvs) * (oh / 2u));
+        std::vector<uint8_t> yGpu(static_cast<size_t>(ys) * oh), uvGpu(static_cast<size_t>(uvs) * (oh / 2u));
+
+        for (int ord = 0; ord < 4; ++ord) {
+            for (int mir = 0; mir < 2; ++mir) {
+                for (int fy = 0; fy < 2; ++fy) {
+                    CHECK(tb376fc_isp_generate_raw10_pattern(
+                        raw.data(), raw.size(), rw, rh, rs,
+                        static_cast<Tb376fcBayerOrder>(ord), 64u, 7u, 256u, 310u, 215u) == 0);
+                    Tb376fcIspParams p{};
+                    p.raw_width = rw; p.raw_height = rh; p.raw_stride = rs;
+                    p.raw_packing = TB376FC_ISP_RAW_MIPI10;
+                    p.bayer_order = static_cast<Tb376fcBayerOrder>(ord);
+                    p.demosaic_mode = TB376FC_DEMOSAIC_QUAD_2X2;
+                    p.out_width = ow; p.out_height = oh;
+                    p.y_stride = ys; p.uv_stride = uvs;
+                    p.black_level = 64u;
+                    p.awb_gain_r_q8 = 320u; p.awb_gain_g_q8 = 256u; p.awb_gain_b_q8 = 340u;
+                    p.digital_gain_q8 = 256u;
+                    p.mirror_x = (mir != 0);
+                    p.flip_y = (fy != 0);
+                    p.full_range = true;
+
+                    std::fill(yCpu.begin(), yCpu.end(), 0u);
+                    std::fill(uvCpu.begin(), uvCpu.end(), 0u);
+                    std::fill(yGpu.begin(), yGpu.end(), 0u);
+                    std::fill(uvGpu.begin(), uvGpu.end(), 0u);
+
+                    CHECK(tb376fc_metal_isp_can_use_gpu(&p, raw.size(), yGpu.size(), uvGpu.size()));
+                    CHECK(tb376fc_isp_raw10_to_nv12(
+                        &p, raw.data(), raw.size(),
+                        yCpu.data(), yCpu.size(), uvCpu.data(), uvCpu.size(), nullptr) == 0);
+                    simulate_metal_cs_raw10_to_nv12(p, raw.data(), raw.size(), yGpu.data(), uvGpu.data());
+                    CHECK(yCpu == yGpu);
+                    CHECK(uvCpu == uvGpu);
+                }
+            }
+        }
+    }
+
+    // 5. BT.709 Full-Range ('420f') vs Video-Range ('420v') numeric accuracy:
+    //    exact primaries, neutral gray chroma invariance, and <=2 LSB inverse-RGB color parity!
+    {
+        struct PrimExpect {
+            uint16_t r, g, b;
+            uint8_t yv, cbv, crv;
+            uint8_t yf, cbf, crf;
+        };
+        const PrimExpect prims[] = {
+            {   64u,   64u,   64u,  16u, 128u, 128u,   0u, 128u, 128u }, // Pure Black
+            { 1023u, 1023u, 1023u, 235u, 128u, 128u, 255u, 128u, 128u }, // Pure White
+            { 1023u,   64u,   64u,  63u, 102u, 240u,  54u,  99u, 255u }, // Pure Red
+            {   64u, 1023u,   64u, 172u,  42u,  26u, 182u,  29u,  12u }, // Pure Green
+            {   64u,   64u, 1023u,  32u, 240u, 118u,  19u, 255u, 116u }, // Pure Blue
+            {  544u,  544u,  544u, 178u, 128u, 128u, 188u, 128u, 128u }, // Mid-gray (~50% linear -> sRGB 188)
+        };
+        const uint32_t rw = 32u, rh = 16u, rs = 40u, ow = 16u, oh = 8u;
+        std::vector<uint8_t> raw;
+        std::vector<uint8_t> yv(ow * oh), uvv(ow * (oh / 2u));
+        std::vector<uint8_t> yf(ow * oh), uvf(ow * (oh / 2u));
+
+        // BT.709 inverse YCbCr -> sRGB decoder to verify ZERO color shift or gamma mismatch!
+        auto decode_bt709_rgb = [](uint8_t y8, uint8_t cb8, uint8_t cr8, bool fullRange,
+                                   double &rOut, double &gOut, double &bOut) {
+            const double yn = fullRange ? (static_cast<double>(y8) / 255.0)
+                                        : ((static_cast<double>(y8) - 16.0) / 219.0);
+            const double cb = fullRange ? ((static_cast<double>(cb8) - 128.0) / 255.0)
+                                        : ((static_cast<double>(cb8) - 128.0) / 224.0);
+            const double cr = fullRange ? ((static_cast<double>(cr8) - 128.0) / 255.0)
+                                        : ((static_cast<double>(cr8) - 128.0) / 224.0);
+            rOut = std::clamp((yn + 1.5748 * cr) * 255.0, 0.0, 255.0);
+            gOut = std::clamp((yn - 0.187324 * cb - 0.468124 * cr) * 255.0, 0.0, 255.0);
+            bOut = std::clamp((yn + 1.8556 * cb) * 255.0, 0.0, 255.0);
+        };
+
+        for (const auto &pr : prims) {
+            fill_solid_raw10(raw, rw, rh, rs, TB376FC_BAYER_RGGB, pr.r, pr.g, pr.b);
+            Tb376fcIspParams p{};
+            p.raw_width = rw; p.raw_height = rh; p.raw_stride = rs;
+            p.raw_packing = TB376FC_ISP_RAW_MIPI10; p.bayer_order = TB376FC_BAYER_RGGB;
+            p.demosaic_mode = TB376FC_DEMOSAIC_QUAD_2X2;
+            p.out_width = ow; p.out_height = oh; p.y_stride = ow; p.uv_stride = ow;
+            p.black_level = 64u; p.awb_gain_r_q8 = 256u; p.awb_gain_g_q8 = 256u; p.awb_gain_b_q8 = 256u;
+            p.digital_gain_q8 = 256u;
+
+            p.full_range = false;
+            simulate_metal_cs_raw10_to_nv12(p, raw.data(), raw.size(), yv.data(), uvv.data());
+            CHECK(yv[0] == pr.yv && uvv[0] == pr.cbv && uvv[1] == pr.crv);
+
+            p.full_range = true;
+            simulate_metal_cs_raw10_to_nv12(p, raw.data(), raw.size(), yf.data(), uvf.data());
+            CHECK(yf[0] == pr.yf && uvf[0] == pr.cbf && uvf[1] == pr.crf);
+
+            // Reconstructed sRGB from '420f' GPU output MUST match '420v' GPU output within <= 2 LSB!
+            double rv, gv, bv, rf, gf, bf;
+            decode_bt709_rgb(yv[0], uvv[0], uvv[1], false, rv, gv, bv);
+            decode_bt709_rgb(yf[0], uvf[0], uvf[1], true,  rf, gf, bf);
+            CHECK(std::fabs(rf - rv) <= 2.0);
+            CHECK(std::fabs(gf - gv) <= 2.0);
+            CHECK(std::fabs(bf - bv) <= 2.0);
+        }
+
+        // Full 0..255 luma_full_to_video monotonicity, exact endpoints, and <=1 LSB match vs 420v
+        CHECK(tb376fc_isp_luma_full_to_video(0u) == 16u);
+        CHECK(tb376fc_isp_luma_full_to_video(255u) == 235u);
+        uint8_t prevLv = 0u;
+        for (uint32_t y8 = 0u; y8 <= 255u; ++y8) {
+            const uint8_t lv = tb376fc_isp_luma_full_to_video(static_cast<uint8_t>(y8));
+            CHECK(lv >= 16u && lv <= 235u);
+            if (y8 > 0u) CHECK(lv >= prevLv);
+            const uint8_t directV = static_cast<uint8_t>(std::clamp<int32_t>(
+                16 + ((47 * static_cast<int32_t>(y8) + 157 * static_cast<int32_t>(y8) +
+                       16 * static_cast<int32_t>(y8) + 128) >> 8), 16, 235));
+            CHECK(std::abs(static_cast<int>(lv) - static_cast<int>(directV)) <= 1);
+            prevLv = lv;
+        }
+    }
+
+    // 6. GPU-path 3A stats parity between '420v' and '420f' (AE luma stays in video range [16..235],
+    //    AWB sums bit-identical, and focus score valid so AE/AF never drift on Camera.app 420f!)
+    {
+        const uint32_t rw = 320u, rh = 240u, rs = 400u;
+        const uint32_t ow = 160u, oh = 120u, ys = 192u, uvs = 192u;
+        std::vector<uint8_t> raw(static_cast<size_t>(rs) * rh);
+        std::vector<uint8_t> yv(static_cast<size_t>(ys) * oh), uvv(static_cast<size_t>(uvs) * (oh / 2u));
+        std::vector<uint8_t> yf(static_cast<size_t>(ys) * oh), uvf(static_cast<size_t>(uvs) * (oh / 2u));
+
+        for (uint16_t scaleQ8 : { uint16_t(64u), uint16_t(160u), uint16_t(256u), uint16_t(420u) }) {
+            CHECK(tb376fc_isp_generate_raw10_pattern(
+                raw.data(), raw.size(), rw, rh, rs, TB376FC_BAYER_RGGB, 64u, 2u, scaleQ8, 280u, 240u) == 0);
+
+            Tb376fcIspParams p{};
+            p.raw_width = rw; p.raw_height = rh; p.raw_stride = rs;
+            p.raw_packing = TB376FC_ISP_RAW_MIPI10; p.bayer_order = TB376FC_BAYER_RGGB;
+            p.demosaic_mode = TB376FC_DEMOSAIC_QUAD_2X2;
+            p.out_width = ow; p.out_height = oh; p.y_stride = ys; p.uv_stride = uvs;
+            p.black_level = 64u; p.awb_gain_r_q8 = 256u; p.awb_gain_g_q8 = 256u; p.awb_gain_b_q8 = 256u;
+            p.digital_gain_q8 = 256u;
+            p.flip_y = (scaleQ8 == 160u);
+
+            p.full_range = false;
+            simulate_metal_cs_raw10_to_nv12(p, raw.data(), raw.size(), yv.data(), uvv.data());
+            Tb376fcIspStats stV{};
+            tb376fc_metal_isp_compute_3a_stats(&p, raw.data(), yv.data(), &stV);
+
+            p.full_range = true;
+            simulate_metal_cs_raw10_to_nv12(p, raw.data(), raw.size(), yf.data(), uvf.data());
+            Tb376fcIspStats stF{};
+            tb376fc_metal_isp_compute_3a_stats(&p, raw.data(), yf.data(), &stF);
+
+            // Pre-AWB raw sums MUST be bit-identical between 420v and 420f
+            CHECK(stF.awb_samples == stV.awb_samples);
+            CHECK(stF.sum_r == stV.sum_r && stF.sum_g == stV.sum_g && stF.sum_b == stV.sum_b);
+            // AE luma MUST stay in BT.709 video range [16..235] and match 420v within <= 1 LSB!
+            CHECK(stF.mean_luma >= 16u && stF.mean_luma <= 235u);
+            CHECK(std::abs(static_cast<int>(stF.mean_luma) - static_cast<int>(stV.mean_luma)) <= 1);
+            CHECK(stF.focus_samples == stV.focus_samples && stF.focus_score > 0u);
+        }
+    }
+
+    std::printf("  [PASS] Suite 24: Metal GPU '420f' dispatch eligibility, MTLB v2.8, 0-LSB BT.709 accuracy & 3A stats parity\n");
+}
+
+static void test_ring_wraparound_recovery_latch_and_metal_guards() {
+    // 1. Ring wraparound race: slot_gen is even, but producer wrapped >= 6 frames ahead so
+    //    hdr->slots[s].seq == meta.seq + 6 -> dequeue_frame MUST reject with -EAGAIN without advancing last_seq.
+    {
+        MockCamService svc{};
+        Tb376fcCamIpcOps ops{&svc, mock_open, mock_close, mock_call, mock_map, mock_unmap};
+        Tb376fcCamIpcClient cli{};
+        tb376fc_cam_ipc_init(&cli, &ops);
+        Tb376fcCamIpcOpenResp oresp{};
+        CHECK(tb376fc_cam_ipc_open_stream(&cli, TB376FC_CAM_SLOT_TPG, TB376FC_CAM_MODE_CROP_16X9, 30u, 0u, &oresp) == 0);
+
+        Tb376fcCamIpcFrameMeta meta{};
+        const uint8_t *slotPtr = nullptr;
+        size_t slotBytes = 0u;
+        uint32_t gen = 0u;
+        CHECK(tb376fc_cam_ipc_dequeue_frame(&cli, 100u, 0u, &meta, &slotPtr, &slotBytes, &gen) == 0);
+        CHECK(cli.last_seq == 1u && meta.seq == 1u);
+
+        // Simulate >= 1 full 6-slot ring revolution during userspace preemption (slot_gen even, slot_seq = meta.seq + 6)
+        svc.inject_wrap_seq_offset = TB376FC_CAM_IPC_RING_SLOTS;
+        CHECK(tb376fc_cam_ipc_dequeue_frame(&cli, 100u, 0u, &meta, &slotPtr, &slotBytes, &gen) == -EAGAIN);
+        CHECK(cli.last_seq == 1u);
+
+        // Normal next frame succeeds once wraparound clears
+        svc.inject_wrap_seq_offset = 0u;
+        CHECK(tb376fc_cam_ipc_dequeue_frame(&cli, 100u, 0u, &meta, &slotPtr, &slotBytes, &gen) == 0);
+        CHECK(cli.last_seq == 3u && meta.seq == 3u);
+        CHECK(tb376fc_cam_ipc_close_stream(&cli, nullptr) == 0);
+    }
+
+    // 2. Recovery retry state machine: attempts 1..4 retry with progressive 150..750 ms backoff,
+    //    attempt 5 aborts on failure, sleep-abort hands off to sleep-park, rc==0 succeeds.
+    {
+        CHECK(tb376fc_cam_recovery_backoff_ms(1u) == 150u);
+        CHECK(tb376fc_cam_recovery_backoff_ms(2u) == 300u);
+        CHECK(tb376fc_cam_recovery_backoff_ms(3u) == 450u);
+        CHECK(tb376fc_cam_recovery_backoff_ms(4u) == 600u);
+        CHECK(tb376fc_cam_recovery_backoff_ms(5u) == 750u);
+
+        for (uint32_t att = 1u; att < TB376FC_CAM_RECOVERY_MAX_ATTEMPTS; ++att) {
+            CHECK(tb376fc_cam_recovery_step(-EBUSY, att, TB376FC_CAM_RECOVERY_MAX_ATTEMPTS) == TB376FC_CAM_RECOVERY_RETRY);
+            CHECK(tb376fc_cam_recovery_step(-EIO, att, TB376FC_CAM_RECOVERY_MAX_ATTEMPTS) == TB376FC_CAM_RECOVERY_RETRY);
+            CHECK(tb376fc_cam_recovery_step(-ETIMEDOUT, att, TB376FC_CAM_RECOVERY_MAX_ATTEMPTS) == TB376FC_CAM_RECOVERY_RETRY);
+        }
+        CHECK(tb376fc_cam_recovery_step(-EBUSY, TB376FC_CAM_RECOVERY_MAX_ATTEMPTS, TB376FC_CAM_RECOVERY_MAX_ATTEMPTS) ==
+              TB376FC_CAM_RECOVERY_ABORT);
+        CHECK(tb376fc_cam_recovery_step(0, 3u, TB376FC_CAM_RECOVERY_MAX_ATTEMPTS) == TB376FC_CAM_RECOVERY_OK);
+        CHECK(tb376fc_cam_recovery_step(-89, 2u, TB376FC_CAM_RECOVERY_MAX_ATTEMPTS) == TB376FC_CAM_RECOVERY_SLEEP_PARK);
+        CHECK(tb376fc_cam_recovery_step(TB376FC_CAM_IPC_ERR_SLEEP_ABORT, 5u, TB376FC_CAM_RECOVERY_MAX_ATTEMPTS) ==
+              TB376FC_CAM_RECOVERY_SLEEP_PARK);
+    }
+
+    // 3. One-shot AE_UPDATED / FOCUS_UPDATED latch survives pre-ISP bp_skips / torn_drops / busy_drops.
+    {
+        Tb376fcCamAppliedLatch latch{};
+        tb376fc_cam_applied_latch_reset(&latch);
+        Tb376fcAeSyncState aeSync{};
+        tb376fc_ae_sync_init(&aeSync);
+        tb376fc_ae_sync_on_write(&aeSync);
+
+        // Frame carrying one-shot AE_UPDATED + FOCUS_UPDATED is skipped pre-ISP -> latch preserves both
+        tb376fc_cam_applied_latch_observe(&latch, TB376FC_CAM_IPC_FLAG_AE_UPDATED | TB376FC_CAM_IPC_FLAG_FOCUS_UPDATED);
+        CHECK(latch.ae_applied && latch.focus_applied);
+
+        // Next frame has flags == 0 and reaches ISP -> AE and AF both receive the latched applied event
+        CHECK(tb376fc_cam_applied_latch_take_ae(&latch, 0u));
+        CHECK(!latch.ae_applied);
+        CHECK(!tb376fc_cam_applied_latch_take_ae(&latch, 0u));
+        // Feeding applied=true transitions aeSync into settle immediately (no 6-frame stall)
+        CHECK(!tb376fc_ae_sync_can_update(&aeSync, true));
+        CHECK(aeSync.awaiting_apply == 0u);
+        CHECK(aeSync.settle_left == TB376FC_AE_SYNC_SETTLE_FRAMES);
+
+        CHECK(tb376fc_cam_applied_latch_take_focus(&latch, 0u));
+        CHECK(!latch.focus_applied);
+        CHECK(!tb376fc_cam_applied_latch_take_focus(&latch, 0u));
+
+        // Reset clears pending latches cleanly (e.g., on stream reopen/recovery)
+        tb376fc_cam_applied_latch_observe(&latch, TB376FC_CAM_IPC_FLAG_AE_UPDATED | TB376FC_CAM_IPC_FLAG_FOCUS_UPDATED);
+        tb376fc_cam_applied_latch_reset(&latch);
+        CHECK(!latch.ae_applied && !latch.focus_applied);
+    }
+
+    // 4. Metal ISP consecutive failure counter resets on GPU success & 16 KiB arm64e no-copy alignment.
+    {
+        uint32_t gpuFailures = 0u;
+        bool gpuReady = true;
+        // 2 transient failures followed by a completed dispatch MUST reset streak (no permanent CPU fallback)
+        CHECK(!tb376fc_metal_isp_note_gpu_failure(&gpuFailures, &gpuReady) && gpuReady && gpuFailures == 1u);
+        CHECK(!tb376fc_metal_isp_note_gpu_failure(&gpuFailures, &gpuReady) && gpuReady && gpuFailures == 2u);
+        tb376fc_metal_isp_note_gpu_success(&gpuFailures);
+        CHECK(gpuFailures == 0u && gpuReady);
+        CHECK(!tb376fc_metal_isp_note_gpu_failure(&gpuFailures, &gpuReady) && gpuReady && gpuFailures == 1u);
+        CHECK(!tb376fc_metal_isp_note_gpu_failure(&gpuFailures, &gpuReady) && gpuReady && gpuFailures == 2u);
+        // 3 consecutive failures latch fallback and signal staging-buffer release
+        CHECK(tb376fc_metal_isp_note_gpu_failure(&gpuFailures, &gpuReady) && !gpuReady && gpuFailures == 3u);
+
+        // 2560x1440 selftest buffer = 4,608,000 B (4 KiB multiple, NOT 16 KiB multiple): rejected on 16 KiB page size
+        constexpr size_t kQhdRawBytes = 4608000u;
+        CHECK((kQhdRawBytes & 4095u) == 0u && (kQhdRawBytes & 16383u) != 0u);
+        CHECK(!tb376fc_metal_isp_nocopy_aligned(0x100000000ULL, kQhdRawBytes, kQhdRawBytes, 16384u));
+        // 16 KiB-aligned base & size accepted; 4 KiB-only base rejected
+        CHECK(tb376fc_metal_isp_nocopy_aligned(0x100000000ULL, 16384u * 282u, kQhdRawBytes, 16384u));
+        CHECK(!tb376fc_metal_isp_nocopy_aligned(0x100001000ULL, 16384u * 282u, kQhdRawBytes, 16384u));
+        CHECK(!tb376fc_metal_isp_nocopy_aligned(0x100000000ULL, 16384u * 282u, kQhdRawBytes, 0u));
+        CHECK(!tb376fc_metal_isp_nocopy_aligned(0x100000000ULL, 16384u * 282u, kQhdRawBytes, 12000u));
+    }
+
+    // 5. H6ISP BWPixelTransferNode stale-frame drop guard excludes still-image capture buffers.
+    {
+        Tb376fcPtxDropState st{};
+        const int64_t t0 = INT64_C(10000000000);
+        // Prime active video stream at t0
+        CHECK(tb376fc_ptx_should_drop_stale_ex(&st, 1, 1, 0, 1, t0, t0 - INT64_C(10000000)) == 0);
+        // Rapid burst still capture 33 ms later with 120 ms age MUST NOT be dropped and MUST NOT pollute drop stats
+        const int64_t t1 = t0 + INT64_C(33000000);
+        CHECK(tb376fc_ptx_should_drop_stale_ex(&st, 1, 1, 1, 1, t1, t1 - INT64_C(120000000)) == 0);
+        CHECK(st.total_drops == 0u && st.consec_drops == 0u && st.last_now_ns == t0);
+        // Regular stale video frame 66 ms after t0 with 120 ms age IS still dropped normally
+        const int64_t t2 = t0 + INT64_C(66000000);
+        CHECK(tb376fc_ptx_should_drop_stale_ex(&st, 1, 1, 0, 1, t2, t2 - INT64_C(120000000)) == 1);
+        CHECK(st.total_drops == 1u && st.consec_drops == 1u);
+    }
+
+    std::printf("  [PASS] Suite 25: Ring wraparound seq check, recovery retries, AE/AF latch, Metal guards & H6ISP still exclusion\n");
+}
+
 } // namespace
 
 int main() {
@@ -3332,6 +3795,8 @@ int main() {
     test_safe_raw_copy_prealloc_and_prefault();
     test_corerepair_xpc_suppression();
     test_movie_sw_h264_codec_fallback();
-    std::printf("PASS [test_camera_ext] checks=%d all 23 suites green (ASan+UBSan)\n", g_checks);
+    test_metal_420f_gpu_dispatch_and_accuracy();
+    test_ring_wraparound_recovery_latch_and_metal_guards();
+    std::printf("PASS [test_camera_ext] checks=%d all 25 suites green (ASan+UBSan)\n", g_checks);
     return 0;
 }

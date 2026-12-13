@@ -298,18 +298,19 @@ typedef struct Tb376fcPtxDropState {
  * GPU/VTPixelTransfer submission to bound standing FIFO lag during GPU contention.
  * Drops ONLY when ALL hold:
  *   1) enabled != 0
- *   2) has_image_buf != 0 (never drop metadata / EOF / control buffers)
+ *   2) has_image_buf != 0 && is_still_capture == 0 (never drop metadata / EOF / still captures)
  *   3) pts_valid != 0 && 75 ms < age_ms < 5000 ms
  *   4) active video stream: last_now_ns > 0 && now_ns >= last_now_ns && dt_ms < 200 ms
  *   5) anti-starvation floor: consec_drops < 2 (>= 10 FPS hard floor, zero blackout risk)
  * Returns 1 to drop, 0 to pass through. */
-static inline int tb376fc_ptx_should_drop_stale(Tb376fcPtxDropState *st,
-                                                int enabled,
-                                                int has_image_buf,
-                                                int pts_valid,
-                                                int64_t now_ns,
-                                                int64_t pts_ns) {
-    if (!st || !has_image_buf) {
+static inline int tb376fc_ptx_should_drop_stale_ex(Tb376fcPtxDropState *st,
+                                                   int enabled,
+                                                   int has_image_buf,
+                                                   int is_still_capture,
+                                                   int pts_valid,
+                                                   int64_t now_ns,
+                                                   int64_t pts_ns) {
+    if (!st || !has_image_buf || is_still_capture) {
         return 0;
     }
     const int64_t prev_ns = st->last_now_ns;
@@ -340,6 +341,15 @@ static inline int tb376fc_ptx_should_drop_stale(Tb376fcPtxDropState *st,
     st->consec_drops = 0U;
     st->total_passes += 1U;
     return 0;
+}
+
+static inline int tb376fc_ptx_should_drop_stale(Tb376fcPtxDropState *st,
+                                                int enabled,
+                                                int has_image_buf,
+                                                int pts_valid,
+                                                int64_t now_ns,
+                                                int64_t pts_ns) {
+    return tb376fc_ptx_should_drop_stale_ex(st, enabled, has_image_buf, 0, pts_valid, now_ns, pts_ns);
 }
 
 /* Non-Apple-FDR CoreRepairCore XPC suppression for TB376FC:
