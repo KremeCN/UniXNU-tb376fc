@@ -749,12 +749,14 @@ bool queueHciCmd(Tb376fcBtEngine *eng, uint16_t opcode, const uint8_t *params, u
         return false;
     }
     if (!pushRawTx(eng, wire, wlen)) return false;
-    if (eng->pendingCmdSentMs == 0ULL) eng->pendingCmdSentMs = nowMs;
+    if (eng->pendingCmdSentMs == 0ULL) {
+        eng->pendingCmdSentMs = (nowMs != 0ULL) ? nowMs : 1ULL;
+    }
     return true;
 }
 
 bool queueL2capPdu(Tb376fcBtEngine *eng, uint16_t cid, const uint8_t *pdu, uint16_t pduLen) {
-    if (!eng || eng->connHandle == 0U || (pduLen > 0U && !pdu)) return false;
+    if (!eng || eng->connHandle == TB376FC_BT_ENG_CONN_HANDLE_NONE || (pduLen > 0U && !pdu)) return false;
     uint16_t maxPayload = eng->connIsBle ? eng->leAclMaxLen : eng->classicAclMaxLen;
     if (maxPayload < 27U) maxPayload = 27U;
     if (maxPayload > (TB376FC_BT_ENG_MAX_TX_WIRE - 5U)) {
@@ -764,6 +766,9 @@ bool queueL2capPdu(Tb376fcBtEngine *eng, uint16_t cid, const uint8_t *pdu, uint1
     uint8_t sdu[TB376FC_BT_ENG_L2CAP_MAX_SDU + 4U];
     const uint32_t totalL2 = 4U + static_cast<uint32_t>(pduLen);
     if (totalL2 > sizeof(sdu)) return false;
+    if (!tb376fc_bt_eng_l2cap_tx_fits(eng->txCount, pduLen, maxPayload)) {
+        return false;
+    }
     wrLe16(sdu + 0U, pduLen);
     wrLe16(sdu + 2U, cid);
     if (pduLen > 0U) btCopy(sdu + 4U, pdu, pduLen);
@@ -2009,7 +2014,7 @@ void handleAclPacket(Tb376fcBtEngine *eng, const uint8_t *wire, uint16_t wireLen
     const uint8_t  pb     = static_cast<uint8_t>((hf >> 12U) & 0x03U);
     const uint16_t aclLen = rdLe16(wire + 3U);
     if (5U + aclLen > wireLen || aclLen == 0U) return;
-    if (eng->connHandle != 0U && handle != eng->connHandle) return;
+    if (eng->connHandle == TB376FC_BT_ENG_CONN_HANDLE_NONE || handle != eng->connHandle) return;
     const uint8_t *aclBody = wire + 5U;
 
     if (pb == 0x02U || pb == 0x00U) {
@@ -2172,7 +2177,8 @@ void handleHciEvent(Tb376fcBtEngine *eng, const uint8_t *wire, uint16_t wireLen,
             }
         } else if ((op == kHciOpLeExtCreateConn || op == kHciOpLeCreateConn || op == kHciOpCreateConnection) &&
                    status != 0x00U) {
-            eng->connState = TB376FC_BT_ENG_CONN_IDLE;
+            eng->connState  = TB376FC_BT_ENG_CONN_IDLE;
+            eng->connHandle = TB376FC_BT_ENG_CONN_HANDLE_NONE;
         } else if (op == kHciOpRemoteNameReq && status != 0x00U &&
                    eng->scanState == TB376FC_BT_ENG_SCAN_CLASSIC_RNR) {
             if (!maybeRequestNextClassicRnr(eng, nowMs)) finishScanCycle(eng, nowMs);
@@ -2294,7 +2300,7 @@ void handleHciEvent(Tb376fcBtEngine *eng, const uint8_t *wire, uint16_t wireLen,
         if (linkType != 0x01U) return; // ACL only
         if (status != 0x00U) {
             eng->connState  = TB376FC_BT_ENG_CONN_IDLE;
-            eng->connHandle = 0U;
+            eng->connHandle = TB376FC_BT_ENG_CONN_HANDLE_NONE;
             return;
         }
         eng->connHandle            = handle;
@@ -2418,7 +2424,7 @@ void handleHciEvent(Tb376fcBtEngine *eng, const uint8_t *wire, uint16_t wireLen,
             sb.puts(" reason=0x");
             sb.putHexByte(p[3], false);
             emitLog(eng, line);
-            eng->connHandle    = 0U;
+            eng->connHandle    = TB376FC_BT_ENG_CONN_HANDLE_NONE;
             eng->connEncrypted = 0U;
             eng->connState     = TB376FC_BT_ENG_CONN_IDLE;
             eng->aclReasmLen   = 0U;
@@ -2491,7 +2497,7 @@ void handleHciEvent(Tb376fcBtEngine *eng, const uint8_t *wire, uint16_t wireLen,
             const uint8_t status = sp[0];
             if (status != 0x00U) {
                 eng->connState  = TB376FC_BT_ENG_CONN_IDLE;
-                eng->connHandle = 0U;
+                eng->connHandle = TB376FC_BT_ENG_CONN_HANDLE_NONE;
                 return;
             }
             eng->connHandle        = static_cast<uint16_t>(rdLe16(sp + 1U) & 0x0FFFU);
@@ -2731,6 +2737,7 @@ void tb376fc_bt_eng_engine_init(
     eng->classicInquiryLen128 = 3U;
     eng->scanState            = TB376FC_BT_ENG_SCAN_UNINIT;
     eng->connState            = TB376FC_BT_ENG_CONN_IDLE;
+    eng->connHandle           = TB376FC_BT_ENG_CONN_HANDLE_NONE;
     syncExportCounters(eng);
 }
 
@@ -2800,7 +2807,7 @@ int tb376fc_bt_eng_connect_by_name(struct Tb376fcBtEngine *eng, const char *pref
 
 int tb376fc_bt_eng_disconnect(struct Tb376fcBtEngine *eng, uint64_t nowMs) {
     if (!eng) return TB376FC_BT_ENG_ERR_ARG;
-    if (eng->connHandle == 0U) {
+    if (eng->connHandle == TB376FC_BT_ENG_CONN_HANDLE_NONE) {
         eng->connState = TB376FC_BT_ENG_CONN_IDLE;
         syncExportCounters(eng);
         return TB376FC_BT_ENG_OK;
@@ -2834,11 +2841,16 @@ void tb376fc_bt_eng_feed_uart_rx(struct Tb376fcBtEngine *eng, const uint8_t *byt
 void tb376fc_bt_eng_tick(struct Tb376fcBtEngine *eng, uint64_t nowMs) {
     if (!eng) return;
 
-    // Failsafe HCI command credit recovery if controller swallowed a command >1500 ms
-    if (eng->cmdCredits == 0U && eng->pendingCmdSentMs != 0ULL &&
-        nowMs > eng->pendingCmdSentMs && (nowMs - eng->pendingCmdSentMs) >= 1500ULL) {
-        eng->cmdCredits       = 1U;
-        eng->pendingCmdSentMs = 0ULL;
+    // Failsafe HCI command credit recovery if controller swallowed a command >1500 ms.
+    // Re-arm pendingCmdSentMs whenever cmdCredits == 0 && pendingCmdSentMs == 0
+    // (e.g. when a pipelined command was popped after an earlier command's CC cleared it).
+    if (eng->cmdCredits == 0U) {
+        if (eng->pendingCmdSentMs == 0ULL) {
+            eng->pendingCmdSentMs = (nowMs != 0ULL) ? nowMs : 1ULL;
+        } else if (nowMs > eng->pendingCmdSentMs && (nowMs - eng->pendingCmdSentMs) >= 1500ULL) {
+            eng->cmdCredits       = 1U;
+            eng->pendingCmdSentMs = 0ULL;
+        }
     }
 
     // BLE Active Scan window completion -> disable BLE scan & transition to Classic GIAC Inquiry
@@ -2995,9 +3007,11 @@ void tb376fc_bt_eng_parse_report_map(const uint8_t *mapBytes, size_t mapLen, str
             if (!isConst && totalBits64 > 0ULL && fieldSane) {
                 const uint32_t totalBits = static_cast<uint32_t>(totalBits64);
                 if (usagePage == 0x07U || (appUsagePage == 0x01U && appUsage == 0x06U && usagePage == 0x07U)) {
-                    outLayout->kbdReportId = reportId;
+                    outLayout->kbdPresent    = 1U;
+                    outLayout->kbdReportId   = reportId;
                     outLayout->parsedFromMap = 1U;
                 } else if (appUsagePage == 0x0CU && appUsage == 0x01U) {
+                    outLayout->consPresent   = 1U;
                     outLayout->consReportId  = reportId;
                     outLayout->consIsArray16 = (!isVar && reportSize >= 12U) ? 1U : 0U;
                     outLayout->parsedFromMap = 1U;
@@ -3106,9 +3120,9 @@ int tb376fc_bt_eng_translate_hid_input(
         }
     } else if (rptId == 0U && charUuid16 == kUuidReportChar && eng->hidLayout.usesReportIds && len >= 2U) {
         // Defensive strip if a peripheral redundantly prefixed Report ID inside 0x2A4D
-        if (data[0] == eng->hidLayout.kbdReportId ||
-            data[0] == eng->hidLayout.mouse.reportId ||
-            data[0] == eng->hidLayout.consReportId) {
+        if ((eng->hidLayout.kbdPresent && eng->hidLayout.kbdReportId != 0U && data[0] == eng->hidLayout.kbdReportId) ||
+            (eng->hidLayout.mouse.present && eng->hidLayout.mouse.reportId != 0U && data[0] == eng->hidLayout.mouse.reportId) ||
+            (eng->hidLayout.consPresent && eng->hidLayout.consReportId != 0U && data[0] == eng->hidLayout.consReportId)) {
             rptId  = data[0];
             pay    = data + 1U;
             payLen = len - 1U;
@@ -3133,8 +3147,8 @@ int tb376fc_bt_eng_translate_hid_input(
         return TB376FC_BT_ENG_OK;
     }
 
-    // 4. Parsed Report Map Keyboard (6KRO standard or 7-byte compact [mod, k0..k5])
-    if (eng->hidLayout.parsedFromMap && eng->hidLayout.kbdReportId != 0U && rptId == eng->hidLayout.kbdReportId) {
+    // 4. Parsed Report Map Keyboard (6KRO standard or 7-byte compact [mod, k0..k5], with or without Report ID)
+    if (eng->hidLayout.parsedFromMap && eng->hidLayout.kbdPresent && rptId == eng->hidLayout.kbdReportId) {
         if (payLen >= 8U) {
             emitCanonicalKbd(eng, pay[0], pay + 2U);
             return TB376FC_BT_ENG_OK;
@@ -3146,7 +3160,7 @@ int tb376fc_bt_eng_translate_hid_input(
     }
 
     // 5. Parsed Report Map Consumer Control (16-bit usage code array or bitmap; 0x0C/0x40 rejected!)
-    if ((eng->hidLayout.parsedFromMap && eng->hidLayout.consReportId != 0U && rptId == eng->hidLayout.consReportId) ||
+    if ((eng->hidLayout.parsedFromMap && eng->hidLayout.consPresent && rptId == eng->hidLayout.consReportId) ||
         rptId == TB376FC_BT_ENG_REPORT_ID_CONSUMER) {
         uint8_t mask = 0U;
         if ((eng->hidLayout.parsedFromMap && eng->hidLayout.consIsArray16 && payLen >= 2U) ||

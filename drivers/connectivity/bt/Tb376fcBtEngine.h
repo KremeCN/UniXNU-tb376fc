@@ -40,6 +40,7 @@ enum {
 #define TB376FC_BT_ENG_REPORT_MAP_MAX     384U
 #define TB376FC_BT_ENG_MAX_INPUT_CHARS    8U
 #define TB376FC_BT_ENG_MAX_BONDS          8U
+#define TB376FC_BT_ENG_CONN_HANDLE_NONE   0xFFFFU
 
 // Control socket & UDP port constants
 #define TB376FC_BT_ENG_KCTL_CTRL_NAME     "com.tb376fc.bt"
@@ -191,7 +192,9 @@ struct Tb376fcBtMouseFieldSpec {
 struct Tb376fcBtHidLayout {
     uint8_t  parsedFromMap;
     uint8_t  usesReportIds;
+    uint8_t  kbdPresent;
     uint8_t  kbdReportId;
+    uint8_t  consPresent;
     uint8_t  consReportId;
     uint8_t  consIsArray16;     // 1 if Consumer report carries 16-bit Usage codes; 0 if bitmap
     struct Tb376fcBtMouseFieldSpec mouse;
@@ -385,6 +388,22 @@ void tb376fc_bt_eng_h4_init(struct Tb376fcBtH4Stream *st);
 int  tb376fc_bt_eng_h4_feed_byte(struct Tb376fcBtH4Stream *st, uint8_t byte, struct Tb376fcBtEngH4Packet *outPkt);
 int  tb376fc_bt_eng_pack_cmd(uint16_t opcode, const uint8_t *params, uint8_t paramLen, uint8_t *outWire, size_t cap, uint16_t *outLen);
 int  tb376fc_bt_eng_pack_acl(uint16_t handle, uint8_t pbFlag, uint16_t l2capCid, const uint8_t *pdu, uint16_t pduLen, uint8_t *outWire, size_t cap, uint16_t *outLen);
+
+/* Pre-check L2CAP ACL fragment count against remaining TX queue capacity so
+ * multi-fragment PDUs never leak truncated fragments when txQueue is nearly full. */
+static inline bool tb376fc_bt_eng_l2cap_tx_fits(
+    uint8_t txCount,
+    uint16_t pduLen,
+    uint16_t maxPayload) {
+    if (maxPayload < 27U) maxPayload = 27U;
+    if (maxPayload > (TB376FC_BT_ENG_MAX_TX_WIRE - 5U)) {
+        maxPayload = (uint16_t)(TB376FC_BT_ENG_MAX_TX_WIRE - 5U);
+    }
+    const uint32_t totalL2 = 4U + (uint32_t)pduLen;
+    if (totalL2 > (TB376FC_BT_ENG_L2CAP_MAX_SDU + 4U)) return false;
+    const uint32_t neededFrags = (totalL2 + (uint32_t)maxPayload - 1U) / (uint32_t)maxPayload;
+    return ((uint32_t)txCount + neededFrags) <= TB376FC_BT_ENG_MAX_TX_QUEUE;
+}
 
 // MAC String Helpers ("XX:XX:XX:XX:XX:XX" <-> 6-byte LSB wire order)
 bool tb376fc_bt_eng_parse_mac_str(const char *str, uint8_t outLsb[6]);

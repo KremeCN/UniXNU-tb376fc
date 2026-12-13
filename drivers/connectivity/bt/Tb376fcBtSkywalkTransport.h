@@ -98,6 +98,9 @@ size_t tb376fc_bt_skywalk_pop_uart_tx(uint8_t *out, size_t max_len);
 /* Re-notify bluetoothd Skywalk RX ring if bytes remain buffered in bridge host_rx_q (prevents lost wakeups). */
 uint32_t tb376fc_bt_skywalk_kick_rx(void);
 
+/* Advance periodic HCI bridge timers (e.g. auto-expire stale LE establishment after ~5 s). */
+uint32_t tb376fc_bt_skywalk_tick(uint64_t now_ms);
+
 /* Snapshot counters for heartbeat/diagnostics. */
 void tb376fc_bt_skywalk_get_stats(Tb376fcBtSkywalkStats *out);
 

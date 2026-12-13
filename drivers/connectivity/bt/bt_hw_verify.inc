@@ -190,9 +190,12 @@ static void runBatch4PhaseA_QuadAw882xxAcf(uintptr_t tlmm) {
                 reg == 0x20u || reg == 0x21u || reg == 0x22u || reg == 0x23u || reg == 0x60u) {
                 continue;
             }
-            if (reg == 0x04u) {
-                // Keep PWDN(0) | AMPPD(1) | HMUTE(8) | ULS_HMUTE(9) strictly asserted (silent safe state)
-                val |= 0x0303u;
+            if (reg == TB376FC_AW882XX_REG_SYSCTRL) {
+                // Keep PWDN(0) | AMPPD(1) | HMUTE(8) | ULS_HMUTE(15) strictly asserted (0x8103, silent safe state)
+                val |= static_cast<uint16_t>(TB376FC_AW882XX_SYSCTRL_PWDN |
+                                             TB376FC_AW882XX_SYSCTRL_AMPPD |
+                                             TB376FC_AW882XX_SYSCTRL_HMUTE |
+                                             TB376FC_AW882XX_SYSCTRL_ULS_HMUTE);
             }
             if (b4I2cWr16(&bus, addrs[i], static_cast<uint8_t>(reg), val)) wrOk++; else wrFail++;
         }
@@ -355,7 +358,9 @@ static void batch4HwVerifyThreadEntry(void *param, wait_result_t /*wr*/) {
     runBatch4PhaseB_IoAudio2();
     if (w.pre_gpu_ms > 0u && !btVerifySleepInterruptibleMs(w.pre_gpu_ms)) goto done;
     if (__atomic_load_n(&gBtStopRequested, __ATOMIC_ACQUIRE) != 0u) goto done;
-    runBatch5PhaseC_PersistentAdreno825();
+    if (__atomic_load_n(&gGpuBridgeRegistered, __ATOMIC_ACQUIRE) == 0u) {
+        runBatch5PhaseC_PersistentAdreno825();
+    }
     IOLog("[tb376fc-bt] === ALL HARDWARE & 24A446 KEXT ABI PHASES COMPLETE ===\n");
     for (uint32_t tick = 0u; tick < 6u; ++tick) {
         if (!btVerifySleepInterruptibleMs(10000u)) goto done;

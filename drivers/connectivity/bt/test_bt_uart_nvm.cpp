@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "Tb376fcBt.h"
+#include "Tb376fcAw882xx.h"
 
 namespace {
 
@@ -15,11 +16,26 @@ struct MockGeniSe {
     uint32_t sIrqStatus = 0u;
     uint32_t txFifoStatus = 0u;
     uint32_t rxFifoStatus = 0u;
-    uint32_t rxWords[8] = {0};
+    uint32_t rxWords[64] = {0};
     uint32_t rxWordIdx = 0u;
     uint32_t rxWordCount = 0u;
     uint32_t mCancelWrites = 0u;
     uint32_t sCancelWrites = 0u;
+    uint32_t mAbortWrites = 0u;
+    uint32_t sAbortWrites = 0u;
+    uint32_t mAbortPollsBeforeDone = 0u;
+    uint32_t sAbortPollsBeforeDone = 0u;
+    uint32_t mAbortPollCount = 0u;
+    uint32_t sAbortPollCount = 0u;
+    bool mCancelNeverDone = false;
+    bool sCancelNeverDone = false;
+    bool mAbortClearedBeforeDone = false;
+    bool sAbortClearedBeforeDone = false;
+    uint32_t manualRfrVal = 0u;
+    uint32_t manualRfrWrites = 0u;
+    uint32_t failWriteOff = 0xFFFFFFFFu;
+    uint32_t failWriteAfterCount = 0u;
+    uint32_t txFifoWrites = 0u;
     uint32_t sCmd0Writes = 0u;
     uint32_t lastSCmd0 = 0u;
     uint32_t lastSIrqClear = 0u;
@@ -40,9 +56,21 @@ int mockRead32(void *ctx, uint64_t physAddr, uint32_t *outVal) {
         *outVal = m->geniStatus;
         return TB376FC_BT_OK;
     case TB376FC_SE_GENI_M_IRQ_STATUS:
+        if (m->mAbortWrites > 0u && (m->mIrqStatus & TB376FC_GENI_M_CMD_ABORT_DONE) == 0u) {
+            m->mAbortPollCount++;
+            if (m->mAbortPollCount >= m->mAbortPollsBeforeDone) {
+                m->mIrqStatus |= TB376FC_GENI_M_CMD_ABORT_DONE;
+            }
+        }
         *outVal = m->mIrqStatus;
         return TB376FC_BT_OK;
     case TB376FC_SE_GENI_S_IRQ_STATUS:
+        if (m->sAbortWrites > 0u && (m->sIrqStatus & TB376FC_GENI_S_CMD_ABORT_DONE) == 0u) {
+            m->sAbortPollCount++;
+            if (m->sAbortPollCount >= m->sAbortPollsBeforeDone) {
+                m->sIrqStatus |= TB376FC_GENI_S_CMD_ABORT_DONE;
+            }
+        }
         *outVal = m->sIrqStatus;
         return TB376FC_BT_OK;
     case TB376FC_SE_GENI_TX_FIFO_STATUS:
@@ -72,12 +100,26 @@ int mockRead32(void *ctx, uint64_t physAddr, uint32_t *outVal) {
 
 int mockWrite32(void *ctx, uint64_t physAddr, uint32_t val) {
     auto *m = static_cast<MockGeniSe *>(ctx);
+    if (physAddr < TB376FC_BT_QUP2_SE6_BASE || physAddr >= TB376FC_BT_QUP2_SE6_BASE + TB376FC_BT_QUP2_SE6_SIZE) {
+        if (m->failWriteOff == 0xFFFFFFFEu) {
+            return TB376FC_BT_ERR_MMIO;
+        }
+        return TB376FC_BT_OK;
+    }
     const uint32_t off = static_cast<uint32_t>(physAddr - TB376FC_BT_QUP2_SE6_BASE);
+    if (off == m->failWriteOff && (m->failWriteAfterCount == 0u || m->txFifoWrites >= m->failWriteAfterCount)) {
+        return TB376FC_BT_ERR_MMIO;
+    }
     switch (off) {
+    case TB376FC_SE_UART_MANUAL_RFR:
+        m->manualRfrVal = val;
+        m->manualRfrWrites++;
+        return TB376FC_BT_OK;
     case TB376FC_SE_UART_TX_TRANS_LEN:
         m->txTransLen = val;
         return TB376FC_BT_OK;
     case TB376FC_SE_GENI_TX_FIFOn:
+        m->txFifoWrites++;
         if (m->txWordCount < 128u) {
             m->txWords[m->txWordCount++] = val;
         }
@@ -97,11 +139,20 @@ int mockWrite32(void *ctx, uint64_t physAddr, uint32_t val) {
     case TB376FC_SE_GENI_M_CMD_CTRL_REG:
         if (val == TB376FC_GENI_CMD_CANCEL) {
             m->mCancelWrites++;
-            m->mIrqStatus |= TB376FC_GENI_M_CMD_CANCEL_DONE;
+            if (!m->mCancelNeverDone) {
+                m->mIrqStatus |= TB376FC_GENI_M_CMD_CANCEL_DONE;
+                m->geniStatus &= ~TB376FC_GENI_STATUS_M_ACTIVE;
+            }
+        } else if (val == TB376FC_GENI_CMD_ABORT) {
+            m->mAbortWrites++;
             m->geniStatus &= ~TB376FC_GENI_STATUS_M_ACTIVE;
         }
         return TB376FC_BT_OK;
     case TB376FC_SE_GENI_M_IRQ_CLEAR:
+        if ((val & TB376FC_GENI_M_CMD_ABORT_DONE) != 0u &&
+            (m->mIrqStatus & TB376FC_GENI_M_CMD_ABORT_DONE) == 0u) {
+            m->mAbortClearedBeforeDone = true;
+        }
         m->mIrqStatus &= ~val;
         return TB376FC_BT_OK;
     case TB376FC_SE_GENI_S_CMD0:
@@ -112,10 +163,22 @@ int mockWrite32(void *ctx, uint64_t physAddr, uint32_t val) {
         }
         return TB376FC_BT_OK;
     case TB376FC_SE_GENI_S_CMD_CTRL_REG:
-        m->sCancelWrites++;
-        m->geniStatus &= ~TB376FC_GENI_STATUS_S_ACTIVE;
+        if (val == TB376FC_GENI_CMD_CANCEL) {
+            m->sCancelWrites++;
+            if (!m->sCancelNeverDone) {
+                m->sIrqStatus |= TB376FC_GENI_S_CMD_CANCEL_DONE;
+                m->geniStatus &= ~TB376FC_GENI_STATUS_S_ACTIVE;
+            }
+        } else if (val == TB376FC_GENI_CMD_ABORT) {
+            m->sAbortWrites++;
+            m->geniStatus &= ~TB376FC_GENI_STATUS_S_ACTIVE;
+        }
         return TB376FC_BT_OK;
     case TB376FC_SE_GENI_S_IRQ_CLEAR:
+        if ((val & TB376FC_GENI_S_CMD_ABORT_DONE) != 0u &&
+            (m->sIrqStatus & TB376FC_GENI_S_CMD_ABORT_DONE) == 0u) {
+            m->sAbortClearedBeforeDone = true;
+        }
         m->lastSIrqClear = val;
         m->sIrqStatus &= ~val;
         return TB376FC_BT_OK;
@@ -519,6 +582,229 @@ void test_bt_rpmh_reclaims_stale_bootloader_trigger(void) {
     assert(gBtDrv2LockCalls == 2u && gBtDrv2UnlockCalls == 2u && gBtDrv2LockDepth == 0);
 }
 
+void test_async_tx_mid_packet_error_drops_partial_frame(void) {
+    MockGeniSe m;
+    m.txAsyncMode = true;
+
+    Tb376fcBtController ctrl{};
+    ctrl.ops.ctx = &m;
+    ctrl.ops.read32 = mockRead32;
+    ctrl.ops.write32 = mockWrite32;
+    ctrl.ops.udelay = mockUdelay;
+    ctrl.ops.dsb = mockDsb;
+    ctrl.txFifoDepth = 16u;
+    ctrl.rxFifoDepth = 16u;
+    ctrl.uartInitialized = true;
+
+    uint8_t h4[128];
+    for (size_t i = 0u; i < sizeof(h4); ++i) {
+        h4[i] = static_cast<uint8_t>((i + 1u) & 0xFFu);
+    }
+
+    /* 1. Start pushes first 64 B, then Step hits MMIO error -> MUST drop partial (pendingLen = 0)! */
+    Tb376fcBtUartTxAsync tx{};
+    bool done = false, prog = false;
+    size_t pendingLen = sizeof(h4);
+    assert(tb376fcBtUartTxAsyncStart(&ctrl, &tx, h4, pendingLen, &done) == TB376FC_BT_OK);
+    assert(!done && tx.active == 1u && tx.sent == 64u);
+
+    m.txFifoStatus = 0u;
+    m.failWriteOff = TB376FC_SE_GENI_TX_FIFOn;
+    m.failWriteAfterCount = 16u;
+    assert(tb376fcBtUartTxAsyncStep(&ctrl, &tx, &done, &prog) == TB376FC_BT_ERR_MMIO);
+    assert(tx.sent == 64u);
+    assert(tb376fcBtUartTxAsyncOnError(&tx, &pendingLen) == 1u);
+    assert(tx.active == 0u && tx.sent == 0u && pendingLen == 0u);
+
+    /* 2. Start fails BEFORE pushing any bytes (sent == 0) -> MUST preserve pendingLen for retry! */
+    m.geniStatus &= ~TB376FC_GENI_STATUS_M_ACTIVE;
+    m.failWriteOff = TB376FC_SE_UART_TX_TRANS_LEN;
+    m.failWriteAfterCount = 0u;
+    pendingLen = sizeof(h4);
+    tx.sent = 99u; /* stale sent from earlier txn must be reset on Start */
+    assert(tb376fcBtUartTxAsyncStart(&ctrl, &tx, h4, pendingLen, &done) == TB376FC_BT_ERR_MMIO);
+    assert(tx.sent == 0u);
+    assert(tb376fcBtUartTxAsyncOnError(&tx, &pendingLen) == 0u);
+    assert(pendingLen == sizeof(h4));
+
+    /* 3. Start pushes 4 B then hits MMIO write error -> MUST drop partial (pendingLen = 0)! */
+    m.txFifoWrites = 0u;
+    m.failWriteOff = TB376FC_SE_GENI_TX_FIFOn;
+    m.failWriteAfterCount = 1u;
+    assert(tb376fcBtUartTxAsyncStart(&ctrl, &tx, h4, pendingLen, &done) == TB376FC_BT_ERR_MMIO);
+    assert(tx.sent == 4u);
+    assert(tb376fcBtUartTxAsyncOnError(&tx, &pendingLen) == 1u);
+    assert(tx.active == 0u && tx.sent == 0u && pendingLen == 0u);
+}
+
+void test_coalesced_hci_events_preserved_in_fw_loader(void) {
+    /* Pack 7 back-to-back HCI events into ONE contiguous RX FIFO burst across 4-byte word boundaries:
+     *   1) EDL_PATCH_VER_RES_EVT (16 B)
+     *   2) EDL_CMD_EXE_STATUS_EVT VSE (5 B)  -- coalesced directly with #3!
+     *   3) CC(0xFC00 EDL_PATCH_CMD) (7 B)
+     *   4) CC(0x0C03 HCI_Reset) (7 B)
+     *   5) CC(0xFC14 Set_BDADDR) (7 B)
+     *   6) CC(0x1001 Read_Local_Version) (15 B)
+     *   7) CC(0x1009 Read_BD_ADDR) (13 B)
+     * Total = 70 bytes (>64B stack chunk!). Without 1-byte rxSpill reads in waitForHciEvent(),
+     * trailing coalesced events are discarded and tb376fcBtLoadFirmware() times out. */
+    uint8_t stream[80];
+    size_t slen = 0u;
+    auto pushBytes = [&](const uint8_t *src, size_t n) {
+        memcpy(stream + slen, src, n);
+        slen += n;
+    };
+    const uint8_t verEvt[16] = {
+        0x04, 0xFF, 13u, TB376FC_QCA_EDL_PATCH_VER_RES_EVT,
+        0x01, 0x02, 0x03, 0x04, /* socId */
+        0x10, 0x02, 0x00, 0x00, /* romVersion */
+        0x00, 0x00, 0x00, 0x00
+    };
+    const uint8_t vseEvt[5]  = { 0x04, 0xFF, 2u, TB376FC_QCA_EDL_CMD_EXE_STATUS_EVT, 0x00 };
+    const uint8_t edlCc[7]   = { 0x04, 0x0E, 4u, 1u, 0x00, 0xFC, 0x00 };
+    const uint8_t rstCc[7]   = { 0x04, 0x0E, 4u, 1u, 0x03, 0x0C, 0x00 };
+    const uint8_t bdaCc[7]   = { 0x04, 0x0E, 4u, 1u, 0x14, 0xFC, 0x00 };
+    const uint8_t lvrCc[15]  = { 0x04, 0x0E, 12u, 1u, 0x01, 0x10, 0x00, 0x0E, 0x00, 0x00, 0x0E, 0x1D, 0x00, 0x34, 0x12 };
+    const uint8_t rbdCc[13]  = { 0x04, 0x0E, 10u, 1u, 0x09, 0x10, 0x00, 0xC0, 0x6F, 0x37, 0x00, 0x00, 0x02 };
+    pushBytes(verEvt, sizeof(verEvt));
+    pushBytes(vseEvt, sizeof(vseEvt));
+    pushBytes(edlCc, sizeof(edlCc));
+    pushBytes(rstCc, sizeof(rstCc));
+    pushBytes(bdaCc, sizeof(bdaCc));
+    pushBytes(lvrCc, sizeof(lvrCc));
+    pushBytes(rbdCc, sizeof(rbdCc));
+    assert(slen == 70u);
+
+    MockGeniSe m;
+    const uint32_t words = static_cast<uint32_t>((slen + 3u) / 4u);
+    for (uint32_t w = 0u; w < words; ++w) {
+        uint32_t word = 0u;
+        for (uint32_t b = 0u; b < 4u && (w * 4u + b) < slen; ++b) {
+            word |= static_cast<uint32_t>(stream[w * 4u + b]) << (8u * b);
+        }
+        m.rxWords[w] = word;
+    }
+    m.rxWordCount = words;
+    const uint32_t lastValid = static_cast<uint32_t>(slen % 4u);
+    m.rxFifoStatus = TB376FC_GENI_RX_LAST_BIT | (lastValid << TB376FC_GENI_RX_LAST_VALID_SHIFT) | words;
+
+    /* Minimal valid Orne TLV (downloadMode = 0 -> waits for BOTH VSE and CC!) + valid SHA-256 */
+    uint8_t tlv[4u + TB376FC_BT_ORNE_PATCH_HDR_LEN + 8u + TB376FC_BT_ORNE_SHA256_LEN];
+    memset(tlv, 0, sizeof(tlv));
+    const uint32_t totalSize = TB376FC_BT_ORNE_PATCH_HDR_LEN + 8u;
+    const uint32_t tlvLen = totalSize + TB376FC_BT_ORNE_SHA256_LEN;
+    tlv[0] = TB376FC_BT_TLV_TYPE_PATCH;
+    tlv[1] = static_cast<uint8_t>(tlvLen & 0xFFu);
+    tlv[2] = static_cast<uint8_t>((tlvLen >> 8) & 0xFFu);
+    tlv[3] = static_cast<uint8_t>((tlvLen >> 16) & 0xFFu);
+    tlv[4] = static_cast<uint8_t>(totalSize & 0xFFu); /* totalSize */
+    tlv[8] = 8u;                                      /* dataLength = 4B payload + 4B footer */
+    tlv[4 + 10] = TB376FC_BT_DL_MODE_NONE;
+    tb376fcBtSha256(tlv + 4u, totalSize, tlv + 4u + totalSize);
+
+    /* Minimal valid NVM TLV with Tag 27 */
+    uint8_t nvm[4 + 12 + 4];
+    memset(nvm, 0, sizeof(nvm));
+    nvm[0] = TB376FC_BT_TLV_TYPE_NVM;
+    nvm[1] = 16u;
+    nvm[4] = 27u; nvm[6] = 4u;
+    nvm[16] = 0x01u; nvm[17] = 0x01u;
+
+    Tb376fcBtController ctrl{};
+    ctrl.ops.ctx = &m;
+    ctrl.ops.read32 = mockRead32;
+    ctrl.ops.write32 = mockWrite32;
+    ctrl.ops.udelay = mockUdelay;
+    ctrl.ops.dsb = mockDsb;
+    ctrl.txFifoDepth = 16u;
+    ctrl.rxFifoDepth = 16u;
+    ctrl.uartInitialized = true;
+    tb376fcBtDefaultConfig(&ctrl.cfg);
+    ctrl.cfg.pollLimit = 16u;
+    ctrl.currentBaud = ctrl.cfg.operatingBaud; /* skip baud ramp */
+    tb376fcBtH4ReassemblerInit(&ctrl.rxReasm);
+
+    Tb376fcBtFirmwareBundle bundle{};
+    bundle.tlvData = tlv;
+    bundle.tlvLen = sizeof(tlv);
+    bundle.nvmData = nvm;
+    bundle.nvmLen = sizeof(nvm);
+
+    Tb376fcBtLoadReport rep{};
+    const int rc = tb376fcBtLoadFirmware(&ctrl, &bundle, &rep);
+    assert(rc == TB376FC_BT_OK);
+    assert(rep.tlvVerified && rep.hciResetDone && rep.bdAddrProgrammed);
+    assert(rep.romVersion == 0x00000210u && rep.socId == 0x04030201u);
+    assert(rep.localHciVersion == 0x0Eu && rep.localManufacturer == 0x001Du && rep.localLmpSubversion == 0x1234u);
+    assert(rep.programmedBdAddr[0] == 0xC0u && rep.programmedBdAddr[5] == 0x02u);
+}
+
+void test_setbaud_rfr_release_cancel_abort_wait_and_aw88461_mask(void) {
+    /* 1. tb376fcBtUartSetBaud MUST release MANUAL_RFR on clock-config & SE clock-write errors */
+    {
+        MockGeniSe m;
+        m.failWriteOff = TB376FC_GENI_SER_M_CLK_CFG;
+        Tb376fcBtController ctrl{};
+        ctrl.ops.ctx = &m;
+        ctrl.ops.read32 = mockRead32;
+        ctrl.ops.write32 = mockWrite32;
+        ctrl.ops.udelay = mockUdelay;
+        ctrl.ops.dsb = mockDsb;
+        ctrl.uartInitialized = true;
+
+        assert(tb376fcBtUartSetBaud(&ctrl, TB376FC_BT_BAUD_OPER) == TB376FC_BT_ERR_MMIO);
+        assert(m.manualRfrWrites >= 2u);
+        assert((m.manualRfrVal & (TB376FC_UART_RFR_HIGH | TB376FC_UART_RFR_READY)) == 0u);
+    }
+    {
+        MockGeniSe m;
+        m.failWriteOff = 0xFFFFFFFEu; /* fail GCC RCG write */
+        Tb376fcBtController ctrl{};
+        ctrl.ops.ctx = &m;
+        ctrl.ops.read32 = mockRead32;
+        ctrl.ops.write32 = mockWrite32;
+        ctrl.ops.udelay = mockUdelay;
+        ctrl.ops.dsb = mockDsb;
+        ctrl.uartInitialized = true;
+
+        assert(tb376fcBtUartSetBaud(&ctrl, TB376FC_BT_BAUD_OPER) != TB376FC_BT_OK);
+        assert(m.manualRfrWrites >= 2u);
+        assert((m.manualRfrVal & (TB376FC_UART_RFR_HIGH | TB376FC_UART_RFR_READY)) == 0u);
+    }
+
+    /* 2. tb376fcBtUartCancelRxTx MUST poll M_CMD_ABORT_DONE & S_CMD_ABORT_DONE before clearing */
+    {
+        MockGeniSe m;
+        m.geniStatus = TB376FC_GENI_STATUS_M_ACTIVE | TB376FC_GENI_STATUS_S_ACTIVE;
+        m.mCancelNeverDone = true;
+        m.sCancelNeverDone = true;
+        m.mAbortPollsBeforeDone = 3u;
+        m.sAbortPollsBeforeDone = 4u;
+
+        Tb376fcBtController ctrl{};
+        ctrl.ops.ctx = &m;
+        ctrl.ops.read32 = mockRead32;
+        ctrl.ops.write32 = mockWrite32;
+        ctrl.ops.udelay = mockUdelay;
+        ctrl.ops.dsb = mockDsb;
+        ctrl.cfg.pollLimit = 10u;
+        ctrl.uartInitialized = true;
+
+        assert(tb376fcBtUartCancelRxTx(&ctrl) == TB376FC_BT_OK);
+        assert(m.mAbortWrites == 1u && m.sAbortWrites == 1u);
+        assert(m.mAbortPollCount == 3u && m.sAbortPollCount == 4u);
+        assert(!m.mAbortClearedBeforeDone && !m.sAbortClearedBeforeDone);
+    }
+
+    /* 3. Verify AW88461 hardware safe-mute bitmask equals exact 0x8103 (bit 15 ULS_HMUTE) */
+    const uint16_t safeMute = static_cast<uint16_t>(
+        TB376FC_AW882XX_SYSCTRL_PWDN |
+        TB376FC_AW882XX_SYSCTRL_AMPPD |
+        TB376FC_AW882XX_SYSCTRL_HMUTE |
+        TB376FC_AW882XX_SYSCTRL_ULS_HMUTE);
+    assert(safeMute == 0x8103u);
+}
+
 }  // namespace
 
 extern "C" void tb376fc_rpmh_drv2_lock(void) {
@@ -541,6 +827,9 @@ int main(void) {
     test_bt_rpmh_oryon_hardening_and_lock_balance();
     test_bt_rpmh_early_write_error_restores_irq_and_unlocks();
     test_bt_rpmh_reclaims_stale_bootloader_trigger();
-    printf("PASS [test_bt_uart_nvm]: ASYNC BT UART/NVM + DRV2 RPMH UNIT TESTS PASSED (9/9)\n");
+    test_async_tx_mid_packet_error_drops_partial_frame();
+    test_coalesced_hci_events_preserved_in_fw_loader();
+    test_setbaud_rfr_release_cancel_abort_wait_and_aw88461_mask();
+    printf("PASS [test_bt_uart_nvm]: ASYNC BT UART/NVM + DRV2 RPMH UNIT TESTS PASSED (12/12)\n");
     return 0;
 }

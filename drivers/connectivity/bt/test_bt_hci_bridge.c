@@ -1581,6 +1581,191 @@ static void test_bt_pen_snoop_read_by_type_bounds_and_battery(void) {
     assert(br.pen_last_batt_pct == 87u);
 }
 
+static void test_smp_init_forced_public_deferred_2043_and_le_est_guards(void) {
+    static Tb376fcBtHciBridge br;
+    const uint8_t pub_bd[6]   = {0xC0, 0x6F, 0x37, 0x00, 0x00, 0x02};
+    const uint8_t rpa1[6]     = {0x11, 0x22, 0x33, 0x44, 0x55, 0x6C};
+    const uint8_t rpa2[6]     = {0x99, 0x88, 0x77, 0x66, 0x55, 0x7C};
+    const uint8_t peer1[6]    = {0xA1, 0xB1, 0xC1, 0xD1, 0xE1, 0xF1};
+    const uint8_t peer2[6]    = {0xA2, 0xB2, 0xC2, 0xD2, 0xE2, 0xF2};
+    const uint8_t peer3[6]    = {0xA3, 0xB3, 0xC3, 0xD3, 0xE3, 0xF3};
+    uint8_t tx[128], rx[128];
+
+    tb376fc_bt_diag_flags = 0u;
+    tb376fc_bt_hci_bridge_init(&br, pub_bd, TB376FC_BT_VSC_MODE_SMART, bt_diag_log_cb, NULL);
+
+    /* Seed 0x2005 RPA1 and enable extended scan so pause_scan_for_le_est engages */
+    uint8_t c2005[10] = {0x01, 0x05, 0x20, 6u};
+    memcpy(c2005 + 4u, rpa1, 6u);
+    assert(tb376fc_bt_hci_bridge_feed_host_tx(&br, c2005, sizeof(c2005)) == 0u);
+    assert(tb376fc_bt_hci_bridge_pop_uart_tx(&br, tx, sizeof(tx)) == 10u);
+
+    const uint8_t c2042_on[10] = {0x01, 0x42, 0x20, 6u, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00};
+    assert(tb376fc_bt_hci_bridge_feed_host_tx(&br, c2042_on, sizeof(c2042_on)) == 0u);
+    assert(tb376fc_bt_hci_bridge_pop_uart_tx(&br, tx, sizeof(tx)) == 10u);
+    assert(br.le_scan_active == 1u);
+
+    /* 1. First 0x2043 (own=1 -> forced public 0) arms init_own_forced_public, then
+     *    LE_Enhanced_Connection_Complete consumes AND clears init_own_forced_public! */
+    uint8_t own_sent = 0xFFu;
+    helper_send_2043_direct(&br, peer1, &own_sent);
+    assert(own_sent == 0x00u && br.init_own_forced_public == 1u);
+
+    assert(tb376fc_bt_hci_bridge_tick(&br, 1000ull) == 0u);
+    uint8_t enh_cc1[34];
+    memset(enh_cc1, 0, sizeof(enh_cc1));
+    enh_cc1[0] = 0x04u; enh_cc1[1] = 0x3Eu; enh_cc1[2] = 31u; enh_cc1[3] = 0x0Au;
+    enh_cc1[4] = 0x00u; test_wr_le16(enh_cc1 + 5u, 0x0040u);
+    enh_cc1[7] = 0x00u; enh_cc1[8] = 0x01u;
+    memcpy(enh_cc1 + 9u, peer1, 6u);
+    assert(tb376fc_bt_hci_bridge_feed_uart_rx(&br, enh_cc1, sizeof(enh_cc1)) == sizeof(enh_cc1));
+    (void)tb376fc_bt_hci_bridge_pop_host_rx(&br, rx, sizeof(rx));
+    /* Consumed into slot 0x0040 AND cleared so later own=1 connections are never mis-bridged! */
+    assert(br.init_own_forced_public == 0u);
+    assert(br.le_establishing_hdl == 0x0040u);
+    assert(br.le_scan_paused_for_est == 1u);
+    assert(tb376fc_bt_hci_bridge_pop_uart_tx(&br, tx, sizeof(tx)) == 10u); /* paused 0x2042(0) */
+
+    /* 2. Legacy 0x200C while le_scan_paused_for_est == 1 MUST mirror 0x2042 guard:
+     *    synthetic CC(0x200C, 0x00), 0 bytes forwarded to UART, updates saved_fdup! */
+    const uint8_t c200c_on[6] = {0x01, 0x0C, 0x20, 2u, 0x01, 0x01};
+    assert(tb376fc_bt_hci_bridge_feed_host_tx(&br, c200c_on, sizeof(c200c_on)) == 7u);
+    assert(tb376fc_bt_hci_bridge_uart_tx_avail(&br) == 0u);
+    assert(tb376fc_bt_hci_bridge_pop_host_rx(&br, rx, sizeof(rx)) == 7u);
+    assert(rx[0] == 0x04u && rx[1] == 0x0Eu && rx[4] == 0x0Cu && rx[5] == 0x20u && rx[6] == 0x00u);
+    assert(br.le_scan_paused_for_est == 1u && br.le_scan_active == 1u && br.le_scan_saved_fdup == 1u);
+
+    /* 3. Concurrent 2nd LE connection (hdl=0x0041) MUST NOT clobber active le_establishing_hdl=0x0040! */
+    uint8_t enh_cc_concur[34];
+    memcpy(enh_cc_concur, enh_cc1, sizeof(enh_cc_concur));
+    test_wr_le16(enh_cc_concur + 5u, 0x0041u);
+    enh_cc_concur[7] = 0x01u; /* peripheral role */
+    assert(tb376fc_bt_hci_bridge_feed_uart_rx(&br, enh_cc_concur, sizeof(enh_cc_concur)) == sizeof(enh_cc_concur));
+    (void)tb376fc_bt_hci_bridge_pop_host_rx(&br, rx, sizeof(rx));
+    assert(br.le_establishing_hdl == 0x0040u);
+
+    /* 4. Defer 0x2043 for peer2 while 0x0040 is establishing; overlapping 0x2043 for peer3 MUST
+     *    fail with CS(0x0C Command Disallowed) and preserve peer2's deferred packet! */
+    uint8_t c2043_p2[30];
+    memset(c2043_p2, 0, sizeof(c2043_p2));
+    c2043_p2[0] = 0x01u; test_wr_le16(c2043_p2 + 1u, 0x2043u); c2043_p2[3] = 26u;
+    c2043_p2[4] = 0x00u; c2043_p2[5] = 0x01u; c2043_p2[6] = 0x01u;
+    memcpy(c2043_p2 + 7u, peer2, 6u);
+    c2043_p2[13] = 0x01u;
+    assert(tb376fc_bt_hci_bridge_feed_host_tx(&br, c2043_p2, sizeof(c2043_p2)) == 7u);
+    assert(tb376fc_bt_hci_bridge_pop_host_rx(&br, rx, sizeof(rx)) == 7u);
+    assert(rx[1] == 0x0Fu && rx[3] == 0x00u && rx[5] == 0x43u && rx[6] == 0x20u);
+    assert(br.deferred_2043_valid == 1u && br.deferred_2043_own_forced_public == 1u);
+    assert(br.init_own_forced_public == 0u); /* Must NOT prematurely arm before flush! */
+
+    uint8_t c2043_p3[30];
+    memcpy(c2043_p3, c2043_p2, sizeof(c2043_p3));
+    memcpy(c2043_p3 + 7u, peer3, 6u);
+    assert(tb376fc_bt_hci_bridge_feed_host_tx(&br, c2043_p3, sizeof(c2043_p3)) == 7u);
+    assert(tb376fc_bt_hci_bridge_pop_host_rx(&br, rx, sizeof(rx)) == 7u);
+    assert(rx[0] == 0x04u && rx[1] == 0x0Fu && rx[3] == 0x0Cu && rx[5] == 0x43u && rx[6] == 0x20u);
+    assert(br.deferred_2043_valid == 1u);
+    assert(memcmp(br.deferred_2043_pkt + 7u, peer2, 6u) == 0); /* peer2 intact! */
+
+    /* 5. Rotate RPA via 0x2005(rpa2) while 0x2043(peer2) is deferred -> flush MUST snapshot rpa2! */
+    memcpy(c2005 + 4u, rpa2, 6u);
+    assert(tb376fc_bt_hci_bridge_feed_host_tx(&br, c2005, sizeof(c2005)) == 0u);
+    assert(tb376fc_bt_hci_bridge_pop_uart_tx(&br, tx, sizeof(tx)) == 10u);
+
+    /* 6. Auto-expire stale le_establishing_hdl=0x0040 at 5000 ms (not at 4999 ms!) */
+    assert(tb376fc_bt_hci_bridge_tick(&br, 5999ull) == 0u);
+    assert(br.le_establishing_hdl == 0x0040u && br.deferred_2043_valid == 1u);
+    assert(tb376fc_bt_hci_bridge_tick(&br, 6000ull) == 1u);
+    assert(br.le_establishing_hdl == 0xFFFFu);
+    assert(br.le_scan_paused_for_est == 0u);
+    assert(br.deferred_2043_valid == 0u && br.deferred_2043_own_forced_public == 0u);
+    assert(br.init_own_forced_public == 1u);
+    assert(memcmp(br.init_rand_addr, rpa2, 6u) == 0); /* Freshly snapshotted rpa2! */
+
+    /* Drain flushed scan-resume 0x2042(1) + deferred 0x2043(peer2) */
+    const size_t flushed = tb376fc_bt_hci_bridge_pop_uart_tx(&br, tx, sizeof(tx));
+    assert(flushed == 40u); /* 10B 0x2042(1) + 30B 0x2043(peer2) */
+    assert(tx[1] == 0x42u && tx[2] == 0x20u && tx[4] == 0x01u && tx[5] == 0x01u); /* saved_fdup=1 */
+    assert(tx[11] == 0x43u && tx[12] == 0x20u && tx[15] == 0x00u);
+    assert(memcmp(tx + 17u, peer2, 6u) == 0);
+    /* Controller's CS(0x2043) for the flushed deferred command MUST be swallowed (0B to host). */
+    const uint8_t cs_2043[7] = {0x04u, 0x0Fu, 4u, 0x00u, 1u, 0x43u, 0x20u};
+    assert(tb376fc_bt_hci_bridge_feed_uart_rx(&br, cs_2043, sizeof(cs_2043)) == 0u);
+
+    /* Complete peer2 connection -> slot 0x0042 gets rpa2 & init_own_forced_public clears to 0 */
+    uint8_t enh_cc2[34];
+    memcpy(enh_cc2, enh_cc1, sizeof(enh_cc2));
+    test_wr_le16(enh_cc2 + 5u, 0x0042u);
+    memcpy(enh_cc2 + 9u, peer2, 6u);
+    assert(tb376fc_bt_hci_bridge_feed_uart_rx(&br, enh_cc2, sizeof(enh_cc2)) == sizeof(enh_cc2));
+    (void)tb376fc_bt_hci_bridge_pop_host_rx(&br, rx, sizeof(rx));
+    assert(tb376fc_bt_hci_bridge_pop_uart_tx(&br, tx, sizeof(tx)) == 10u); /* paused 0x2042(0) for 0x0042 */
+    assert(br.init_own_forced_public == 0u);
+    int found_p2 = 0;
+    for (unsigned i = 0u; i < TB376FC_BT_BRIDGE_MAX_LE_CONNS; ++i) {
+        if (br.smp_slots[i].active && br.smp_slots[i].hdl == 0x0042u) {
+            found_p2 = 1;
+            assert(br.smp_slots[i].own_bridged == 1u);
+            assert(memcmp(br.smp_slots[i].bt_ia, rpa2, 6u) == 0);
+        }
+    }
+    assert(found_p2 == 1);
+
+    /* Finish 0x0042 est cleanly via 0x200C(en=0) pause-clear + evt 0x0C */
+    const uint8_t c200c_off[6] = {0x01, 0x0C, 0x20, 2u, 0x00, 0x00};
+    assert(tb376fc_bt_hci_bridge_feed_host_tx(&br, c200c_off, sizeof(c200c_off)) == 7u);
+    assert(tb376fc_bt_hci_bridge_pop_host_rx(&br, rx, sizeof(rx)) == 7u);
+    assert(br.le_scan_active == 0u && br.le_scan_paused_for_est == 0u);
+    const uint8_t evt0c_42[11] = {0x04, 0x0C, 8u, 0x00, 0x42, 0x00, 0x0A, 0x59, 0x00, 0x01, 0x00};
+    assert(tb376fc_bt_hci_bridge_feed_uart_rx(&br, evt0c_42, sizeof(evt0c_42)) == sizeof(evt0c_42));
+    (void)tb376fc_bt_hci_bridge_pop_host_rx(&br, rx, sizeof(rx));
+    assert(br.le_establishing_hdl == 0xFFFFu);
+
+    /* 7. Legacy 0x200D and 0x200E MUST clear stale init_own_forced_public! */
+    helper_send_2043_direct(&br, peer1, &own_sent);
+    assert(br.init_own_forced_public == 1u);
+    const uint8_t c200e[4] = {0x01, 0x0E, 0x20, 0x00};
+    assert(tb376fc_bt_hci_bridge_feed_host_tx(&br, c200e, sizeof(c200e)) == 0u);
+    (void)tb376fc_bt_hci_bridge_pop_uart_tx(&br, tx, sizeof(tx));
+    assert(br.init_own_forced_public == 0u);
+
+    helper_send_2043_direct(&br, peer1, &own_sent);
+    assert(br.init_own_forced_public == 1u);
+    uint8_t c200d[29];
+    memset(c200d, 0, sizeof(c200d));
+    c200d[0] = 0x01u; test_wr_le16(c200d + 1u, 0x200Du); c200d[3] = 25u;
+    c200d[16] = 0x01u; /* own=1 */
+    assert(tb376fc_bt_hci_bridge_feed_host_tx(&br, c200d, sizeof(c200d)) == 0u);
+    (void)tb376fc_bt_hci_bridge_pop_uart_tx(&br, tx, sizeof(tx));
+    assert(br.init_own_forced_public == 0u);
+
+    /* Connect hdl=0x0043 after 0x200D -> MUST NOT falsely arm own_bridged! */
+    uint8_t enh_cc3[34];
+    memcpy(enh_cc3, enh_cc1, sizeof(enh_cc3));
+    test_wr_le16(enh_cc3 + 5u, 0x0043u);
+    memcpy(enh_cc3 + 9u, peer3, 6u);
+    assert(tb376fc_bt_hci_bridge_feed_uart_rx(&br, enh_cc3, sizeof(enh_cc3)) == sizeof(enh_cc3));
+    (void)tb376fc_bt_hci_bridge_pop_host_rx(&br, rx, sizeof(rx));
+    for (unsigned i = 0u; i < TB376FC_BT_BRIDGE_MAX_LE_CONNS; ++i) {
+        if (br.smp_slots[i].active && br.smp_slots[i].hdl == 0x0043u) {
+            assert(br.smp_slots[i].own_bridged == 0u);
+        }
+    }
+
+    /* 8. Failed LE_Enhanced_Connection_Complete (status=0x3E) MUST clear init_own_forced_public! */
+    const uint8_t evt0c_43[11] = {0x04, 0x0C, 8u, 0x00, 0x43, 0x00, 0x0A, 0x59, 0x00, 0x01, 0x00};
+    assert(tb376fc_bt_hci_bridge_feed_uart_rx(&br, evt0c_43, sizeof(evt0c_43)) == sizeof(evt0c_43));
+    (void)tb376fc_bt_hci_bridge_pop_host_rx(&br, rx, sizeof(rx));
+    helper_send_2043_direct(&br, peer1, &own_sent);
+    assert(br.init_own_forced_public == 1u);
+    uint8_t enh_fail[34];
+    memcpy(enh_fail, enh_cc1, sizeof(enh_fail));
+    enh_fail[4] = 0x3Eu; /* Connection Failed to be Established */
+    assert(tb376fc_bt_hci_bridge_feed_uart_rx(&br, enh_fail, sizeof(enh_fail)) == sizeof(enh_fail));
+    (void)tb376fc_bt_hci_bridge_pop_host_rx(&br, rx, sizeof(rx));
+    assert(br.init_own_forced_public == 0u);
+}
+
 int main(void) {
     test_vsc_interception();
     test_standard_hci_and_acl_passthrough_fragmented();
@@ -1599,6 +1784,7 @@ int main(void) {
     test_bt_a2_foreground_active_scan_and_fe29_live_reapply();
     test_bt_a3_passkey_keyboard_rpa_fallback_and_lru();
     test_bt_pen_snoop_read_by_type_bounds_and_battery();
+    test_smp_init_forced_public_deferred_2043_and_le_est_guards();
     assert(g_log_lines > 0u);
     printf("PASS [test_bt_hci_bridge]: BT HCI BRIDGE UNIT TESTS PASSED (logs=%u diag=%u)\n", g_log_lines, g_diag_hits);
     return 0;

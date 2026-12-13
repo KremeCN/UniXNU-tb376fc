@@ -2581,6 +2581,300 @@ static void test_sco_reseg_shrink_underflow_and_equal_guard(void) {
     tb376fc_bt_diag_flags = 0u;
 }
 
+static void test_sco_cvsd_pipelined_nocp_sync_changed_and_acl_orphan_cleanup(void) {
+    Tb376fcBtHciBridge br;
+    const uint8_t local_bd[6] = { 0x11, 0x22, 0x33, 0x44, 0x55, 0x66 };
+    const uint8_t peer_a[6]   = { 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x01 };
+    const uint8_t peer_b[6]   = { 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x02 };
+    uint8_t uout[4096], hout[4096];
+    size_t ulen = 0u, hlen = 0u;
+
+    /* 1) CVSD pipelined aligned (120B) -> unaligned (96B + 24B) NOCP credit preservation */
+    tb376fc_bt_diag_flags = 0u;
+    tb376fc_bt_hci_bridge_init(&br, local_bd, TB376FC_BT_VSC_MODE_SMART, on_log, NULL);
+    /* Enable 0x0C2F SCO flow control + 0x1005 4x240B SCO buffers + 0x0428 vs=0x0060 (CVSD) */
+    const uint8_t cmd_0c2f[5] = { 0x01, 0x2F, 0x0C, 0x01, 0x01 };
+    assert(tb376fc_bt_hci_bridge_feed_host_tx(&br, cmd_0c2f, sizeof(cmd_0c2f)) == 0u);
+    drain_all_uart(&br, uout, sizeof(uout), &ulen);
+    assert(br.sco_fc_enabled == 1u);
+
+    const uint8_t evt_1005[14] = { 0x04, 0x0E, 0x0B, 0x01, 0x05, 0x10, 0x00,
+                                   0x00, 0x04, 0xF0, 0x08, 0x00, 0x04, 0x00 };
+    assert(tb376fc_bt_hci_bridge_feed_uart_rx(&br, evt_1005, sizeof(evt_1005)) > 0u);
+    drain_all_host(&br, hout, sizeof(hout), &hlen);
+
+    uint8_t cmd_0428[21];
+    memset(cmd_0428, 0, sizeof(cmd_0428));
+    cmd_0428[0] = 0x01; wr_le16(cmd_0428 + 1u, 0x0428u); cmd_0428[3] = 17u;
+    wr_le16(cmd_0428 + 4u, 0x000Bu);
+    wr_le16(cmd_0428 + 16u, 0x0060u); /* CVSD 16-bit linear PCM */
+    assert(tb376fc_bt_hci_bridge_feed_host_tx(&br, cmd_0428, sizeof(cmd_0428)) == 0u);
+    drain_all_uart(&br, uout, sizeof(uout), &ulen);
+
+    uint8_t evt_2c_a[20];
+    memset(evt_2c_a, 0, sizeof(evt_2c_a));
+    evt_2c_a[0] = 0x04; evt_2c_a[1] = 0x2C; evt_2c_a[2] = 17u; evt_2c_a[3] = 0x00;
+    wr_le16(evt_2c_a + 4u, 0x0101u);
+    memcpy(evt_2c_a + 6u, peer_a, 6u);
+    evt_2c_a[12] = 0x02u; /* eSCO */
+    wr_le16(evt_2c_a + 15u, 60u); /* rx_air = 60 -> 120B host PCM */
+    wr_le16(evt_2c_a + 17u, 60u); /* tx_air = 60 -> 120B host PCM */
+    evt_2c_a[19] = 0x02u; /* CVSD */
+    assert(tb376fc_bt_hci_bridge_feed_uart_rx(&br, evt_2c_a, sizeof(evt_2c_a)) > 0u);
+    drain_all_host(&br, hout, sizeof(hout), &hlen);
+    assert(br.sco_active_count == 1u && br.sco_cvsd_pcm[0] == 1u && br.sco_tx_host_len[0] == 120u);
+
+    uint8_t pkt120[124], pkt96[100], pkt24[28];
+    pkt120[0] = 0x03; wr_le16(pkt120 + 1u, 0x0101u); pkt120[3] = 120u; memset(pkt120 + 4u, 0x11, 120u);
+    pkt96[0]  = 0x03; wr_le16(pkt96  + 1u, 0x0101u); pkt96[3]  = 96u;  memset(pkt96  + 4u, 0x22, 96u);
+    pkt24[0]  = 0x03; wr_le16(pkt24  + 1u, 0x0101u); pkt24[3]  = 24u;  memset(pkt24  + 4u, 0x33, 24u);
+
+    for (uint32_t round = 0u; round < 16u; ++round) {
+        /* Pipeline aligned 120B + unaligned 96B + 24B before NOCP returns */
+        assert(tb376fc_bt_hci_bridge_feed_host_tx(&br, pkt120, sizeof(pkt120)) == 0u);
+        assert(tb376fc_bt_hci_bridge_feed_host_tx(&br, pkt96, sizeof(pkt96)) == 0u);
+        assert(tb376fc_bt_hci_bridge_feed_host_tx(&br, pkt24, sizeof(pkt24)) == 0u);
+        drain_all_uart(&br, uout, sizeof(uout), &ulen);
+        assert(ulen == 2u * 124u);
+        assert(br.sco_air_in_flight == 2u);
+        assert(br.sco_host_in_flight == 3u);
+        assert(br.sco_host_plen_count == 3u);
+
+        const uint8_t nocp2[8] = { 0x04, 0x13, 0x05, 0x01, 0x01, 0x01, 0x02, 0x00 };
+        assert(tb376fc_bt_hci_bridge_feed_uart_rx(&br, nocp2, sizeof(nocp2)) == 8u);
+        drain_all_host(&br, hout, sizeof(hout), &hlen);
+        assert(hlen == 8u && hout[1] == 0x13u && rd_le16(hout + 4u) == 0x0101u && rd_le16(hout + 6u) == 3u);
+        assert(br.sco_air_in_flight == 0u);
+        assert(br.sco_host_in_flight == 0u);
+        assert(br.sco_host_plen_count == 0u);
+        assert(br.sco_reseg_host_bytes == 0u);
+    }
+
+    /* Interleaved partial-buffer case: 120B + 96B -> NOCP(1) -> 24B -> NOCP(1) */
+    assert(tb376fc_bt_hci_bridge_feed_host_tx(&br, pkt120, sizeof(pkt120)) == 0u);
+    assert(tb376fc_bt_hci_bridge_feed_host_tx(&br, pkt96, sizeof(pkt96)) == 0u);
+    drain_all_uart(&br, uout, sizeof(uout), &ulen);
+    assert(ulen == 124u && br.sco_air_in_flight == 1u && br.sco_host_in_flight == 2u);
+    const uint8_t nocp1[8] = { 0x04, 0x13, 0x05, 0x01, 0x01, 0x01, 0x01, 0x00 };
+    assert(tb376fc_bt_hci_bridge_feed_uart_rx(&br, nocp1, sizeof(nocp1)) == 8u);
+    drain_all_host(&br, hout, sizeof(hout), &hlen);
+    assert(hlen == 8u && rd_le16(hout + 6u) == 1u && br.sco_host_in_flight == 1u && br.sco_reseg_host_bytes == 0u);
+    assert(tb376fc_bt_hci_bridge_feed_host_tx(&br, pkt24, sizeof(pkt24)) == 0u);
+    drain_all_uart(&br, uout, sizeof(uout), &ulen);
+    assert(ulen == 124u && br.sco_air_in_flight == 1u && br.sco_host_in_flight == 2u);
+    assert(tb376fc_bt_hci_bridge_feed_uart_rx(&br, nocp1, sizeof(nocp1)) == 8u);
+    drain_all_host(&br, hout, sizeof(hout), &hlen);
+    assert(hlen == 8u && rd_le16(hout + 6u) == 2u && br.sco_host_in_flight == 0u && br.sco_reseg_host_bytes == 0u);
+
+    /* Multi-handle NOCP rewrite (>16 handles) must not truncate handles 16..19 */
+    assert(tb376fc_bt_hci_bridge_feed_host_tx(&br, pkt120, sizeof(pkt120)) == 0u);
+    drain_all_uart(&br, uout, sizeof(uout), &ulen);
+    uint8_t nocp20[4u + 20u * 4u];
+    nocp20[0] = 0x04; nocp20[1] = 0x13; nocp20[2] = (uint8_t)(1u + 20u * 4u); nocp20[3] = 20u;
+    for (uint8_t k = 0u; k < 20u; ++k) {
+        const uint16_t h = (k == 19u) ? 0x0101u : (uint16_t)(0x0020u + k);
+        wr_le16(nocp20 + 4u + (uint32_t)k * 2u, h);
+        wr_le16(nocp20 + 4u + 40u + (uint32_t)k * 2u, 1u);
+    }
+    assert(tb376fc_bt_hci_bridge_feed_uart_rx(&br, nocp20, sizeof(nocp20)) == sizeof(nocp20));
+    drain_all_host(&br, hout, sizeof(hout), &hlen);
+    assert(hlen == sizeof(nocp20) && hout[3] == 20u && rd_le16(hout + 4u + 38u) == 0x0101u);
+    assert(br.sco_host_in_flight == 0u && br.sco_air_in_flight == 0u);
+
+    /* 2) HCI_Synchronous_Connection_Changed (0x2D) for CVSD (60B -> 30B EV3) & error status ignore */
+    assert(tb376fc_bt_hci_bridge_feed_host_tx(&br, pkt96, sizeof(pkt96)) == 0u); /* leaves 96B in reseg */
+    assert(br.sco_reseg_len == 96u);
+    const uint8_t evt_2d_err[12] = { 0x04, 0x2D, 0x09, 0x1A, 0x01, 0x01, 0x06, 0x02, 30u, 0u, 30u, 0u };
+    assert(tb376fc_bt_hci_bridge_feed_uart_rx(&br, evt_2d_err, sizeof(evt_2d_err)) == sizeof(evt_2d_err));
+    drain_all_host(&br, hout, sizeof(hout), &hlen);
+    assert(br.sco_tx_air_len[0] == 60u && br.sco_tx_host_len[0] == 120u && br.sco_reseg_len == 96u);
+
+    const uint8_t evt_2d_ev3[12] = { 0x04, 0x2D, 0x09, 0x00, 0x01, 0x01, 0x06, 0x02, 30u, 0u, 30u, 0u };
+    assert(tb376fc_bt_hci_bridge_feed_uart_rx(&br, evt_2d_ev3, sizeof(evt_2d_ev3)) == sizeof(evt_2d_ev3));
+    drain_all_host(&br, hout, sizeof(hout), &hlen);
+    assert(br.sco_tx_air_len[0] == 30u && br.sco_rx_air_len[0] == 30u);
+    assert(br.sco_tx_host_len[0] == 60u && br.sco_rx_host_len[0] == 60u && br.sco_reseg_len == 0u);
+    /* Reset fc state cleanly to verify 120B host PCM splits into 2 x 60B EV3 CVSD frames */
+    br.sco_fc_enabled = 0u;
+    assert(tb376fc_bt_hci_bridge_feed_host_tx(&br, pkt120, sizeof(pkt120)) == 0u);
+    drain_all_uart(&br, uout, sizeof(uout), &ulen);
+    assert(ulen == 2u * (4u + 60u) && uout[3] == 60u && uout[64u + 3u] == 60u);
+
+    /* 3) HCI_Synchronous_Connection_Changed (0x2D) for mSBC WBS (60B 2-EV3 <-> 30B EV3) */
+    tb376fc_bt_hci_bridge_init(&br, local_bd, TB376FC_BT_VSC_MODE_SMART, on_log, NULL);
+    uint8_t cmd_0428_wbs[21];
+    memset(cmd_0428_wbs, 0, sizeof(cmd_0428_wbs));
+    cmd_0428_wbs[0] = 0x01; wr_le16(cmd_0428_wbs + 1u, 0x0428u); cmd_0428_wbs[3] = 17u;
+    wr_le16(cmd_0428_wbs + 4u, 0x000Bu);
+    wr_le16(cmd_0428_wbs + 16u, 0x0063u); /* WBS transparent -> SW mSBC */
+    assert(tb376fc_bt_hci_bridge_feed_host_tx(&br, cmd_0428_wbs, sizeof(cmd_0428_wbs)) == 0u);
+    drain_all_uart(&br, uout, sizeof(uout), &ulen);
+    evt_2c_a[19] = 0x03u; /* Transparent mSBC */
+    assert(tb376fc_bt_hci_bridge_feed_uart_rx(&br, evt_2c_a, sizeof(evt_2c_a)) > 0u);
+    drain_all_host(&br, hout, sizeof(hout), &hlen);
+    assert(br.sco_sw_msbc[0] == 1u && br.sco_msbc.rx_slot_bytes == 60u);
+
+    uint8_t pcm240[244];
+    pcm240[0] = 0x03; wr_le16(pcm240 + 1u, 0x0101u); pcm240[3] = 240u;
+    memset(pcm240 + 4u, 0x00, 240u);
+    assert(tb376fc_bt_hci_bridge_feed_host_tx(&br, pcm240, sizeof(pcm240)) == 0u);
+    drain_all_uart(&br, uout, sizeof(uout), &ulen);
+    assert(ulen == 4u + 60u && br.sco_msbc.enc_frames == 1u);
+
+    /* Renegotiate 60B -> 30B EV3 via 0x2D: rx_slot_bytes updates, enc_frames preserved! */
+    assert(tb376fc_bt_hci_bridge_feed_uart_rx(&br, evt_2d_ev3, sizeof(evt_2d_ev3)) == sizeof(evt_2d_ev3));
+    drain_all_host(&br, hout, sizeof(hout), &hlen);
+    assert(br.sco_tx_air_len[0] == 30u && br.sco_rx_air_len[0] == 30u && br.sco_msbc.rx_slot_bytes == 30u);
+    assert(br.sco_msbc.enc_frames == 1u);
+    assert(tb376fc_bt_hci_bridge_feed_host_tx(&br, pcm240, sizeof(pcm240)) == 0u);
+    drain_all_uart(&br, uout, sizeof(uout), &ulen);
+    assert(ulen == 2u * (4u + 30u) && uout[3] == 30u && uout[34u + 3u] == 30u && br.sco_msbc.enc_frames == 2u);
+
+    /* Renegotiate 30B -> 60B 2-EV3 via 0x2D */
+    const uint8_t evt_2d_2ev3[12] = { 0x04, 0x2D, 0x09, 0x00, 0x01, 0x01, 0x0C, 0x02, 60u, 0u, 60u, 0u };
+    assert(tb376fc_bt_hci_bridge_feed_uart_rx(&br, evt_2d_2ev3, sizeof(evt_2d_2ev3)) == sizeof(evt_2d_2ev3));
+    drain_all_host(&br, hout, sizeof(hout), &hlen);
+    assert(br.sco_tx_air_len[0] == 60u && br.sco_msbc.rx_slot_bytes == 60u);
+    assert(tb376fc_bt_hci_bridge_feed_host_tx(&br, pcm240, sizeof(pcm240)) == 0u);
+    drain_all_uart(&br, uout, sizeof(uout), &ulen);
+    assert(ulen == 4u + 60u && uout[3] == 60u);
+
+    /* 4) Orphaned SCO cleanup on abrupt Classic ACL disconnect (BD_ADDR match + 0-ACL guard) */
+    tb376fc_bt_hci_bridge_init(&br, local_bd, TB376FC_BT_VSC_MODE_SMART, on_log, NULL);
+    uint8_t acl_a[14] = { 0x04, 0x03, 11u, 0x00, 0x0B, 0x00, 0,0,0,0,0,0, 0x01, 0x00 };
+    uint8_t acl_b[14] = { 0x04, 0x03, 11u, 0x00, 0x0C, 0x00, 0,0,0,0,0,0, 0x01, 0x00 };
+    memcpy(acl_a + 6u, peer_a, 6u);
+    memcpy(acl_b + 6u, peer_b, 6u);
+    assert(tb376fc_bt_hci_bridge_feed_uart_rx(&br, acl_a, sizeof(acl_a)) > 0u);
+    assert(tb376fc_bt_hci_bridge_feed_uart_rx(&br, acl_b, sizeof(acl_b)) > 0u);
+    drain_all_host(&br, hout, sizeof(hout), &hlen);
+    assert(br.classic_conn_count == 2u);
+
+    uint8_t evt_2c_b[20];
+    memcpy(evt_2c_b, evt_2c_a, sizeof(evt_2c_b));
+    wr_le16(evt_2c_b + 4u, 0x0102u);
+    memcpy(evt_2c_b + 6u, peer_b, 6u);
+    assert(tb376fc_bt_hci_bridge_feed_uart_rx(&br, evt_2c_a, sizeof(evt_2c_a)) > 0u);
+    assert(tb376fc_bt_hci_bridge_feed_uart_rx(&br, evt_2c_b, sizeof(evt_2c_b)) > 0u);
+    drain_all_host(&br, hout, sizeof(hout), &hlen);
+    assert(tb376fc_bt_hci_bridge_sco_active_count(&br) == 2u);
+
+    /* Peer A ACL drops abruptly (reason 0x08 timeout) with no separate SCO 0x05 -> only peer A SCO removed */
+    const uint8_t disc_acl_a[7] = { 0x04, 0x05, 0x04, 0x00, 0x0B, 0x00, 0x08 };
+    assert(tb376fc_bt_hci_bridge_feed_uart_rx(&br, disc_acl_a, sizeof(disc_acl_a)) > 0u);
+    drain_all_host(&br, hout, sizeof(hout), &hlen);
+    assert(br.classic_conn_count == 1u);
+    assert(tb376fc_bt_hci_bridge_sco_active_count(&br) == 1u);
+    assert(br.sco_active_hdls[0] == 0x0102u);
+
+    /* Peer B ACL drops abruptly -> peer B SCO cleaned up, sco_active_count == 0, S2Idle returns to 2s (0.5 Hz)! */
+    const uint8_t disc_acl_b[7] = { 0x04, 0x05, 0x04, 0x00, 0x0C, 0x00, 0x08 };
+    assert(tb376fc_bt_hci_bridge_feed_uart_rx(&br, disc_acl_b, sizeof(disc_acl_b)) > 0u);
+    drain_all_host(&br, hout, sizeof(hout), &hlen);
+    assert(br.classic_conn_count == 0u);
+    assert(tb376fc_bt_hci_bridge_sco_active_count(&br) == 0u);
+    assert(tb376fc_bt_worker_idle_wait_us_v2(
+               1u, 0u, 0u, 0u,
+               tb376fc_bt_hci_bridge_sco_active_count(&br),
+               0u, 0u, 0u,
+               tb376fc_bt_hci_bridge_active_conn_count(&br)) == TB376FC_BT_IDLE_WAIT_SLEEP_DEEP_US);
+
+    /* 5) Classic/LE handle-reuse mutual exclusion: LE handle 0x000D reused by Classic A2DP preserves PB=2 */
+    uint8_t le_cc[22];
+    memset(le_cc, 0, sizeof(le_cc));
+    le_cc[0] = 0x04; le_cc[1] = 0x3E; le_cc[2] = 19u; le_cc[3] = 0x01; le_cc[4] = 0x00;
+    wr_le16(le_cc + 5u, 0x000Du);
+    assert(tb376fc_bt_hci_bridge_feed_uart_rx(&br, le_cc, sizeof(le_cc)) > 0u);
+    drain_all_host(&br, hout, sizeof(hout), &hlen);
+    assert(br.le_conn_count == 1u);
+
+    /* Without LE disconnect, Classic ACL reuses handle 0x000D -> LE entry must be evicted */
+    uint8_t acl_d[14] = { 0x04, 0x03, 11u, 0x00, 0x0D, 0x00, 0,0,0,0,0,0, 0x01, 0x00 };
+    memcpy(acl_d + 6u, peer_a, 6u);
+    assert(tb376fc_bt_hci_bridge_feed_uart_rx(&br, acl_d, sizeof(acl_d)) > 0u);
+    drain_all_host(&br, hout, sizeof(hout), &hlen);
+    assert(br.le_conn_count == 0u && br.classic_conn_count == 1u);
+
+    /* Classic A2DP ACL packet with PB=2 (0x200D) must NOT be mangled to PB=0 */
+    const uint8_t a2dp_pb2[11] = { 0x02, 0x0D, 0x20, 0x06, 0x00, 0x02, 0x00, 0x40, 0x00, 0xAA, 0xBB };
+    assert(tb376fc_bt_hci_bridge_feed_host_tx(&br, a2dp_pb2, sizeof(a2dp_pb2)) == 0u);
+    drain_all_uart(&br, uout, sizeof(uout), &ulen);
+    assert(ulen == sizeof(a2dp_pb2) && uout[2] == 0x20u);
+}
+
+static void test_s2idle_disconnected_rx_gate_le_est_expiry_and_msbc_clamp(void) {
+    static Tb376fcBtHciBridge br;
+    const uint8_t bd[6] = { 0xC0, 0x6F, 0x37, 0x00, 0x00, 0x02 };
+    uint8_t uout[256], hout[256];
+    size_t ulen = 0u, hlen = 0u;
+
+    /* 1. S2Idle 1 kHz storm guard: host_rx_avail > 0 when sk_active == 0 MUST NOT return 1000 us! */
+    assert(tb376fc_bt_worker_idle_wait_us_v2(1u, 0u, 0u, 0u, 0u, 0u, 32u, 0u, 0u) == TB376FC_BT_IDLE_WAIT_SLEEP_DEEP_US);
+    assert(tb376fc_bt_worker_idle_wait_us_v2(1u, 0u, 0u, 0u, 0u, 0u, 32u, 0u, 1u) == TB376FC_BT_IDLE_WAIT_SLEEP_CONN_US);
+    assert(tb376fc_bt_worker_idle_wait_us_v2(0u, 0u, 0u, 0u, 0u, 0u, 32u, 0u, 0u) == TB376FC_BT_IDLE_WAIT_AWAKE_IDLE_US);
+    /* Active Skywalk channel (sk_active == 1) with queued host RX still wakes promptly at 1000 us. */
+    assert(tb376fc_bt_worker_idle_wait_us_v2(1u, 0u, 0u, 1u, 0u, 0u, 32u, 0u, 0u) == TB376FC_BT_IDLE_WAIT_STREAMING_US);
+
+    /* 2. tb376fc_bt_hci_bridge_drain_host_rx empties host_rx_q cleanly without touching uart_tx_q or drops */
+    tb376fc_bt_diag_flags = 0u;
+    tb376fc_bt_hci_bridge_init(&br, bd, TB376FC_BT_VSC_MODE_SMART, NULL, NULL);
+    const uint8_t nop_cmd[4] = { 0x01, 0x01, 0x10, 0x00 };
+    assert(tb376fc_bt_hci_bridge_feed_host_tx(&br, nop_cmd, sizeof(nop_cmd)) == 0u);
+    assert(tb376fc_bt_hci_bridge_uart_tx_avail(&br) == 4u);
+    const uint8_t evt_cc[7] = { 0x04, 0x0E, 0x04, 0x01, 0x01, 0x10, 0x00 };
+    assert(tb376fc_bt_hci_bridge_feed_uart_rx(&br, evt_cc, sizeof(evt_cc)) == 7u);
+    assert(tb376fc_bt_hci_bridge_host_rx_avail(&br) == 7u);
+    const uint32_t drops_before = br.host_rx_q.drops;
+    tb376fc_bt_hci_bridge_drain_host_rx(&br);
+    assert(tb376fc_bt_hci_bridge_host_rx_avail(&br) == 0u);
+    assert(br.host_rx_q.drops == drops_before);
+    assert(tb376fc_bt_hci_bridge_uart_tx_avail(&br) == 4u);
+    drain_all_uart(&br, uout, sizeof(uout), &ulen);
+
+    /* 3. Stale le_establishing_hdl auto-expiry drops S2Idle poll from 25 Hz (40 ms) back to 200 ms */
+    assert(tb376fc_bt_hci_bridge_tick(&br, 10000ull) == 0u);
+    uint8_t le_cc[34];
+    memset(le_cc, 0, sizeof(le_cc));
+    le_cc[0] = 0x04u; le_cc[1] = 0x3Eu; le_cc[2] = 31u; le_cc[3] = 0x0Au;
+    le_cc[4] = 0x00u; wr_le16(le_cc + 5u, 0x0060u);
+    assert(tb376fc_bt_hci_bridge_feed_uart_rx(&br, le_cc, sizeof(le_cc)) == sizeof(le_cc));
+    drain_all_host(&br, hout, sizeof(hout), &hlen);
+    assert(tb376fc_bt_hci_bridge_is_le_pending(&br) == 1u);
+    assert(tb376fc_bt_worker_idle_wait_us_v2(1u, 0u, 0u, 1u, 0u, 0u, 0u,
+                                             tb376fc_bt_hci_bridge_is_le_pending(&br),
+                                             tb376fc_bt_hci_bridge_active_conn_count(&br))
+           == TB376FC_BT_IDLE_WAIT_SLEEP_BUSY_US);
+    assert(tb376fc_bt_hci_bridge_tick(&br, 15000ull) == 1u);
+    assert(tb376fc_bt_hci_bridge_is_le_pending(&br) == 0u);
+    assert(tb376fc_bt_worker_idle_wait_us_v2(1u, 0u, 0u, 1u, 0u, 0u, 0u,
+                                             tb376fc_bt_hci_bridge_is_le_pending(&br),
+                                             tb376fc_bt_hci_bridge_active_conn_count(&br))
+           == TB376FC_BT_IDLE_WAIT_SLEEP_CONN_US);
+
+    /* 4. mSBC decoder dec_v[k] saturation on extreme corrupted high-sf frames (0 int32 wrap / UB) */
+    Tb376fcBtMsbcState msbc;
+    tb376fc_bt_msbc_reset(&msbc);
+    uint8_t extreme_frame[TB376FC_BT_MSBC_FRAME_BYTES];
+    memset(extreme_frame, 0xFFu, sizeof(extreme_frame));
+    extreme_frame[0] = 0xADu; /* mSBC syncword */
+    extreme_frame[1] = 0x00u;
+    extreme_frame[2] = 0x00u;
+    /* All 8 scale factors = 0xF (15) and all quantized sample bits = 1 -> maximal positive sb[i],
+     * driving |acc >> 15| above INT32_MAX unless clamped before storing into dec_v[k]! */
+    extreme_frame[3] = tb376fc_bt_msbc_crc8(extreme_frame);
+    uint8_t pcm_out[TB376FC_BT_MSBC_PCM_BYTES];
+    memset(pcm_out, 0, sizeof(pcm_out));
+    assert(tb376fc_bt_msbc_decode_frame(&msbc, extreme_frame, pcm_out) == 1);
+    /* Verify dec_v[0..15] saturated cleanly (no wraparound to huge negative when all positive/clamped) */
+    int saw_clamped_extremum = 0;
+    for (uint32_t k = 0u; k < 16u; ++k) {
+        if (msbc.dec_v[k] == INT32_MAX || msbc.dec_v[k] == INT32_MIN) {
+            saw_clamped_extremum = 1;
+        }
+    }
+    assert(saw_clamped_extremum == 1);
+}
+
 int main(void) {
     test_a2dp_split_acl_and_vscs();
     test_sco_enhanced_translation_tables();
@@ -2597,6 +2891,8 @@ int main(void) {
     test_bt_batch4_boot_wait_policy();
     test_bt_s2_01_bt_s2idle_1khz_storm_quiesce();
     test_sco_reseg_shrink_underflow_and_equal_guard();
+    test_sco_cvsd_pipelined_nocp_sync_changed_and_acl_orphan_cleanup();
+    test_s2idle_disconnected_rx_gate_le_est_expiry_and_msbc_clamp();
     puts("PASS [test_bt_audio_sco]: BT AUDIO + SCO + BLE HOGP UNIT TESTS PASSED");
     return 0;
 }

@@ -1391,7 +1391,16 @@ extern "C" int tb376fcBtUartCancelRxTx(Tb376fcBtController *ctrl) {
             doUdelay(&ctrl->ops, 1u);
         }
         if (!done) {
+            const uint32_t abortLimit = (limit < 1000u) ? limit : 1000u;
             (void)writeSe(&ctrl->ops, TB376FC_SE_GENI_M_CMD_CTRL_REG, TB376FC_GENI_CMD_ABORT);
+            for (uint32_t i = 0u; i < abortLimit; ++i) {
+                uint32_t mirq = 0u;
+                if (readSe(&ctrl->ops, TB376FC_SE_GENI_M_IRQ_STATUS, &mirq) == TB376FC_BT_OK &&
+                    (mirq & TB376FC_GENI_M_CMD_ABORT_DONE) != 0u) {
+                    break;
+                }
+                doUdelay(&ctrl->ops, 1u);
+            }
             (void)writeSe(&ctrl->ops, TB376FC_SE_GENI_M_IRQ_CLEAR, TB376FC_GENI_M_CMD_ABORT_DONE);
         }
     }
@@ -1410,7 +1419,16 @@ extern "C" int tb376fcBtUartCancelRxTx(Tb376fcBtController *ctrl) {
             doUdelay(&ctrl->ops, 1u);
         }
         if (!done) {
+            const uint32_t abortLimit = (limit < 1000u) ? limit : 1000u;
             (void)writeSe(&ctrl->ops, TB376FC_SE_GENI_S_CMD_CTRL_REG, TB376FC_GENI_CMD_ABORT);
+            for (uint32_t i = 0u; i < abortLimit; ++i) {
+                uint32_t sirq = 0u;
+                if (readSe(&ctrl->ops, TB376FC_SE_GENI_S_IRQ_STATUS, &sirq) == TB376FC_BT_OK &&
+                    (sirq & TB376FC_GENI_S_CMD_ABORT_DONE) != 0u) {
+                    break;
+                }
+                doUdelay(&ctrl->ops, 1u);
+            }
             (void)writeSe(&ctrl->ops, TB376FC_SE_GENI_S_IRQ_CLEAR, TB376FC_GENI_S_CMD_ABORT_DONE);
         }
     }
@@ -1493,6 +1511,7 @@ extern "C" int tb376fcBtUartSetBaud(Tb376fcBtController *ctrl, uint32_t baudRate
     uint32_t actualRateHz = 0u;
     rc = tb376fcBtConfigureSe6Clock(&ctrl->ops, baudRate, &actualRateHz);
     if (rc != TB376FC_BT_OK) {
+        (void)tb376fcBtUartSetManualRfr(ctrl, false);
         return rc;
     }
 
@@ -1501,6 +1520,7 @@ extern "C" int tb376fcBtUartSetBaud(Tb376fcBtController *ctrl, uint32_t baudRate
     if (writeSe(&ctrl->ops, TB376FC_SE_GENI_CLK_SEL, 0u) != TB376FC_BT_OK ||
         writeSe(&ctrl->ops, TB376FC_GENI_SER_M_CLK_CFG, clkCfg) != TB376FC_BT_OK ||
         writeSe(&ctrl->ops, TB376FC_GENI_SER_S_CLK_CFG, clkCfg) != TB376FC_BT_OK) {
+        (void)tb376fcBtUartSetManualRfr(ctrl, false);
         return TB376FC_BT_ERR_MMIO;
     }
     doDsb(&ctrl->ops);
@@ -1725,6 +1745,10 @@ extern "C" int tb376fcBtUartTxAsyncStart(
     }
     if (!ctrl->uartInitialized) {
         return TB376FC_BT_ERR_STATE;
+    }
+
+    if (!tx->active) {
+        tx->sent = 0u;
     }
 
     uint32_t st = 0u;
@@ -2378,15 +2402,23 @@ static int waitForHciEvent(
     Tb376fcBtController *ctrl,
     Tb376fcBtH4Packet *outEvt,
     uint32_t maxPolls) {
-    uint8_t chunk[64];
+    /* Read 1 byte per tb376fcBtUartRx() call so coalesced trailing HCI events
+     * remain preserved inside ctrl->rxSpill[4] and the GENI RX FIFO instead of
+     * being discarded in a stack-local buffer when event #1 finishes. */
     for (uint32_t iter = 0u; iter < maxPolls; ++iter) {
-        size_t got = 0u;
-        const int rc = tb376fcBtUartRx(ctrl, chunk, sizeof(chunk), &got, 1u);
-        if (rc != TB376FC_BT_OK) {
-            return rc;
-        }
-        for (size_t i = 0u; i < got; ++i) {
-            const int feed = tb376fcBtH4ReassemblerFeedByte(&ctrl->rxReasm, chunk[i], outEvt);
+        bool anyByte = false;
+        for (uint32_t b = 0u; b < TB376FC_BT_H4_MAX_PACKET; ++b) {
+            uint8_t byte = 0u;
+            size_t got = 0u;
+            const int rc = tb376fcBtUartRx(ctrl, &byte, 1u, &got, 1u);
+            if (rc != TB376FC_BT_OK) {
+                return rc;
+            }
+            if (got == 0u) {
+                break;
+            }
+            anyByte = true;
+            const int feed = tb376fcBtH4ReassemblerFeedByte(&ctrl->rxReasm, byte, outEvt);
             if (feed == 1) {
                 return TB376FC_BT_OK;
             }
@@ -2394,7 +2426,7 @@ static int waitForHciEvent(
                 return feed;
             }
         }
-        if (got == 0u) {
+        if (!anyByte) {
             doUdelay(&ctrl->ops, 10u);
         }
     }
@@ -2883,6 +2915,8 @@ struct XnuBtHwContext {
 
 static XnuBtHwContext gXnuHw{};
 static Tb376fcBtController gXnuCtrl{};
+static Tb376fcBtMmioOps gGpuRpmhOps{};
+static volatile uint32_t gGpuBridgeRegistered = 0u;
 static kern_ctl_ref gBtKctlRef = nullptr;
 static uint32_t gBtKctlClientUnit = 0u;
 static bool gBtKctlConnected = false;
@@ -2928,8 +2962,8 @@ static uintptr_t resolveVirt(const XnuBtHwContext *hw, uint64_t pa, bool forWrit
         return 0u;
     }
     const MappedMmioWindow *wins[9] = {
-        &hw->gcc, &hw->qupWrap, &hw->qupSe6, &hw->smmu, &hw->tlmm,
-        &hw->spmiCore, &hw->spmiObsrvr, &hw->spmiChnls, &hw->rpmh
+        &hw->gcc, &hw->rpmh, &hw->qupWrap, &hw->qupSe6, &hw->smmu, &hw->tlmm,
+        &hw->spmiCore, &hw->spmiObsrvr, &hw->spmiChnls
     };
     for (size_t i = 0u; i < 9u; ++i) {
         const MappedMmioWindow *w = wins[i];
@@ -2999,8 +3033,7 @@ static void xnuDsb(void *rawCtx) {
 #endif
 }
 
-static void unmapAllWindows(XnuBtHwContext *hw) {
-    unmapWindow(&hw->rpmh);
+static void unmapBtOnlyWindows(XnuBtHwContext *hw) {
     unmapWindow(&hw->spmiChnls);
     unmapWindow(&hw->spmiObsrvr);
     unmapWindow(&hw->spmiCore);
@@ -3008,31 +3041,51 @@ static void unmapAllWindows(XnuBtHwContext *hw) {
     unmapWindow(&hw->smmu);
     unmapWindow(&hw->qupSe6);
     unmapWindow(&hw->qupWrap);
-    unmapWindow(&hw->gcc);
-    hw->allowWrites = false;
     hw->allowSpmiObsReadCmd = false;
 }
 
+static void unmapAllWindows(XnuBtHwContext *hw) {
+    unmapBtOnlyWindows(hw);
+    unmapWindow(&hw->rpmh);
+    unmapWindow(&hw->gcc);
+    hw->allowWrites = false;
+}
+
 static bool mapCommonWindows(XnuBtHwContext *hw, bool activeMode) {
-    unmapAllWindows(hw);
-    if (!mapWindow(TB376FC_BT_GCC_BASE, TB376FC_BT_GCC_SIZE, &hw->gcc) ||
+    const bool keepGpuShared = (__atomic_load_n(&gGpuBridgeRegistered, __ATOMIC_ACQUIRE) != 0u);
+    if (keepGpuShared) {
+        unmapBtOnlyWindows(hw);
+    } else {
+        unmapAllWindows(hw);
+    }
+    if ((!hw->gcc.virt && !mapWindow(TB376FC_BT_GCC_BASE, TB376FC_BT_GCC_SIZE, &hw->gcc)) ||
         !mapWindow(TB376FC_BT_QUP2_WRAPPER_BASE, TB376FC_BT_QUP2_WRAPPER_SIZE, &hw->qupWrap) ||
         !mapWindow(TB376FC_BT_QUP2_SE6_BASE, TB376FC_BT_QUP2_SE6_SIZE, &hw->qupSe6) ||
         !mapWindow(TB376FC_BT_APPS_SMMU_BASE, TB376FC_BT_APPS_SMMU_SIZE, &hw->smmu) ||
         !mapWindow(TB376FC_BT_TLMM_GPIO_BASE, TB376FC_BT_TLMM_GPIO_WINDOW_SIZE, &hw->tlmm) ||
         !mapWindow(TB376FC_BT_SPMI_CORE_BASE, TB376FC_BT_SPMI_CORE_SIZE, &hw->spmiCore) ||
         !mapWindow(TB376FC_BT_SPMI_OBSRVR_BASE, TB376FC_BT_SPMI_OBSRVR_SIZE, &hw->spmiObsrvr)) {
-        unmapAllWindows(hw);
+        if (keepGpuShared) {
+            unmapBtOnlyWindows(hw);
+        } else {
+            unmapAllWindows(hw);
+        }
         return false;
     }
     if (activeMode) {
         if (!mapWindow(TB376FC_BT_SPMI_CHNLS_BASE, TB376FC_BT_SPMI_CHNLS_SIZE, &hw->spmiChnls) ||
-            !mapWindow(TB376FC_BT_RPMH_RSC_BASE, TB376FC_BT_RPMH_RSC_SIZE, &hw->rpmh)) {
-            unmapAllWindows(hw);
+            (!hw->rpmh.virt && !mapWindow(TB376FC_BT_RPMH_RSC_BASE, TB376FC_BT_RPMH_RSC_SIZE, &hw->rpmh))) {
+            if (keepGpuShared) {
+                unmapBtOnlyWindows(hw);
+            } else {
+                unmapAllWindows(hw);
+            }
             return false;
         }
     }
-    hw->allowWrites = activeMode;
+    if (activeMode || !keepGpuShared) {
+        hw->allowWrites = activeMode;
+    }
     return true;
 }
 
@@ -3091,7 +3144,11 @@ extern "C" int tb376fc_orne_bt_probe(void) {
           rc, res.geni.qupHwVersion, res.geni.fwRevision, res.geni.protocol,
           res.geni.dmaModeEn, res.smmu.qup2Bank, res.smmu.qup2CbFsrMasked,
           res.spmi.spmiHwVersion, res.spmi.btEnApid, res.spmi.btEnHigh ? 1u : 0u);
-    unmapAllWindows(&gXnuHw);
+    if (__atomic_load_n(&gGpuBridgeRegistered, __ATOMIC_ACQUIRE) != 0u) {
+        unmapBtOnlyWindows(&gXnuHw);
+    } else {
+        unmapAllWindows(&gXnuHw);
+    }
     return rc;
 }
 
@@ -3179,14 +3236,7 @@ extern "C" int tb376fc_orne_bt_start(void) {
         (void)tb376fcBtShutdown(&gXnuCtrl);
         // Unmap BT-only MMIO windows, but KEEP gcc + rpmh + allowWrites + gXnuCtrl.ops mapped
         // so the decoupled Persistent Adreno 825 GPU KMD bridge (Phase C) still brings up GPU!
-        unmapWindow(&gXnuHw.spmiChnls);
-        unmapWindow(&gXnuHw.spmiObsrvr);
-        unmapWindow(&gXnuHw.spmiCore);
-        unmapWindow(&gXnuHw.tlmm);
-        unmapWindow(&gXnuHw.smmu);
-        unmapWindow(&gXnuHw.qupSe6);
-        unmapWindow(&gXnuHw.qupWrap);
-        gXnuHw.allowSpmiObsReadCmd = false;
+        unmapBtOnlyWindows(&gXnuHw);
         gXnuCtrl.ops = ops;
         __atomic_store_n(&gBtStopRequested, 0u, __ATOMIC_RELEASE);
         if (__atomic_exchange_n(&gBatch4VerifyStarted, 1u, __ATOMIC_ACQ_REL) == 0u) {
@@ -3205,6 +3255,10 @@ extern "C" int tb376fc_orne_bt_start(void) {
 }
 
 extern "C" void tb376fc_orne_bt_stop(void) {
+    /* Quiesce Skywalk firmware-ready status & TX wakeup callback before stopping workers. */
+    __atomic_store_n(&tb376fc_bt_fw_ready, 0u, __ATOMIC_RELEASE);
+    tb376fc_bt_skywalk_set_fw_ready(0u, nullptr);
+    tb376fc_bt_skywalk_set_tx_wake_cb(nullptr, nullptr);
     __atomic_store_n(&gBtStopRequested, 1u, __ATOMIC_RELEASE);
     tb376fc_bt_notify_wake();
 
@@ -3247,9 +3301,16 @@ extern "C" void tb376fc_orne_bt_stop(void) {
     if (gBtUartLock) IOLockUnlock(gBtUartLock);
 
     if (bothStopped) {
-        unmapAllWindows(&gXnuHw);
+        const bool gpuActive = (__atomic_load_n(&gGpuBridgeRegistered, __ATOMIC_ACQUIRE) != 0u);
+        if (gpuActive) {
+            /* Persistent Adreno 825 GPU KMD holds live GCC + RPMh bridge references.
+             * Preserve gcc + rpmh + allowWrites; unmap BT-only windows safely. */
+            unmapBtOnlyWindows(&gXnuHw);
+        } else {
+            unmapAllWindows(&gXnuHw);
+            __atomic_store_n(&gBatch4VerifyStarted, 0u, __ATOMIC_RELEASE);
+        }
         __atomic_store_n(&gBatch3BtThreadStarted, 0u, __ATOMIC_RELEASE);
-        __atomic_store_n(&gBatch4VerifyStarted, 0u, __ATOMIC_RELEASE);
     } else {
         IOLog("[tb376fc-bt] WARN: stop timeout waiting for worker join (keeping MMIO mapped)\n");
     }

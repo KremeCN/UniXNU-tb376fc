@@ -554,6 +554,123 @@ static void testAclWrapAndReportMapBounds() {
     std::printf("[PASS] BT ACL 16-bit wrap rejection & HID Report Map reportCount/reportSize bounds\n");
 }
 
+static void testReportIdLessHogpCmdCreditsHandleZeroAndTxQueueCap() {
+    TestHarness th{};
+    Tb376fcBtEngine eng{};
+    const uint8_t localBd[6] = { 0xC0, 0x6F, 0x37, 0x00, 0x00, 0x02 };
+    const Tb376fcBtCallbacks cb = th.callbacks();
+    tb376fc_bt_eng_engine_init(&eng, localBd, 0x99887766ULL, &cb);
+    assert(eng.connHandle == TB376FC_BT_ENG_CONN_HANDLE_NONE);
+
+    /* 1. BLE HOGP Report-ID-less 7B Keyboard MUST route to Keyboard (NOT 16-bit Mouse)! */
+    const uint8_t kbdNoIdMap[] = {
+        0x05U,0x01U, 0x09U,0x06U, 0xA1U,0x01U,
+        0x05U,0x07U, 0x19U,0xE0U, 0x29U,0xE7U, 0x75U,0x01U, 0x95U,0x08U, 0x81U,0x02U,
+        0x75U,0x08U, 0x95U,0x06U, 0x15U,0x00U, 0x25U,0x65U, 0x19U,0x00U, 0x29U,0x65U, 0x81U,0x00U,
+        0xC0U
+    };
+    tb376fc_bt_eng_parse_report_map(kbdNoIdMap, sizeof(kbdNoIdMap), &eng.hidLayout);
+    assert(eng.hidLayout.parsedFromMap == 1U && eng.hidLayout.usesReportIds == 0U);
+    assert(eng.hidLayout.kbdPresent == 1U && eng.hidLayout.kbdReportId == 0U);
+    assert(eng.hidLayout.consPresent == 0U && eng.hidLayout.mouse.present == 0U);
+
+    const uint8_t kbd7b[7] = { 0x02U, 0x04U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U }; /* LShift + 'a' */
+    assert(tb376fc_bt_eng_translate_hid_input(&eng, 0x2A4DU, 0U, kbd7b, sizeof(kbd7b)) == TB376FC_BT_ENG_OK);
+    assert(th.kbdReports.size() == 1U && th.mouseReports.empty());
+    assert(th.kbdReports[0][1] == 0x02U && th.kbdReports[0][3] == 0x04U);
+
+    /* 2. BLE HOGP Report-ID-less Consumer Control (16-bit array + 1B bitmap) MUST NOT drop! */
+    const uint8_t consNoIdArrMap[] = {
+        0x05U,0x0CU, 0x09U,0x01U, 0xA1U,0x01U,
+        0x19U,0x00U, 0x2AU,0x3CU,0x02U, 0x15U,0x00U, 0x26U,0x3CU,0x02U,
+        0x75U,0x10U, 0x95U,0x01U, 0x81U,0x00U, 0xC0U
+    };
+    tb376fc_bt_eng_parse_report_map(consNoIdArrMap, sizeof(consNoIdArrMap), &eng.hidLayout);
+    assert(eng.hidLayout.parsedFromMap == 1U && eng.hidLayout.usesReportIds == 0U);
+    assert(eng.hidLayout.consPresent == 1U && eng.hidLayout.consReportId == 0U && eng.hidLayout.consIsArray16 == 1U);
+
+    const uint8_t volUp16[2] = { 0xE9U, 0x00U };
+    assert(tb376fc_bt_eng_translate_hid_input(&eng, 0x2A4DU, 0U, volUp16, sizeof(volUp16)) == TB376FC_BT_ENG_OK);
+    assert(th.consReports.size() == 1U && th.consReports[0][1] == TB376FC_BT_ENG_MEDIA_VOL_UP);
+    const uint8_t menu16[2] = { 0x40U, 0x00U }; /* Forbidden Menu 0x0C/0x40 -> 0x00 */
+    assert(tb376fc_bt_eng_translate_hid_input(&eng, 0x2A4DU, 0U, menu16, sizeof(menu16)) == TB376FC_BT_ENG_OK);
+    assert(th.consReports.size() == 2U && th.consReports[1][1] == 0x00U);
+
+    /* 3. HCI command credit timeout failsafe MUST re-arm when pipelined cmd #2 exhausts credits */
+    tb376fc_bt_eng_engine_init(&eng, localBd, 0x11223344ULL, &cb);
+    uint64_t t = 1000ULL;
+    const uint8_t peerMac[6] = { 0x11, 0x22, 0x33, 0x44, 0x55, 0xC6 };
+    eng.initDone = 1U;
+    eng.scanState = TB376FC_BT_ENG_SCAN_IDLE;
+    /* Queue two commands while cmdCredits == 1 */
+    assert(tb376fc_bt_eng_trigger_scan(&eng, 500U, t) == TB376FC_BT_ENG_OK);
+    eng.connHandle = 0x0000U; /* temporarily queue a second command (disconnect) */
+    assert(tb376fc_bt_eng_disconnect(&eng, t + 1ULL) == TB376FC_BT_ENG_OK);
+    assert(eng.txCount == 2U);
+    /* Pop cmd #1 -> cmdCredits == 0, then CC for cmd #1 clears pendingCmdSentMs = 0 and restores credits = 1 */
+    assert(drainNextCmd(&eng) != 0U);
+    assert(eng.cmdCredits == 0U);
+    feedCmdComplete(&eng, 0x0000U, 0U, {}, t + 5ULL);
+    assert(eng.cmdCredits == 1U && eng.pendingCmdSentMs == 0ULL);
+    /* Pop cmd #2 -> cmdCredits == 0 while pendingCmdSentMs == 0! */
+    assert(drainNextCmd(&eng) == 0x0406U);
+    assert(eng.cmdCredits == 0U && eng.pendingCmdSentMs == 0ULL);
+    /* tick() MUST arm pendingCmdSentMs and recover cmdCredits after 1500 ms! */
+    tb376fc_bt_eng_tick(&eng, 2000ULL);
+    assert(eng.cmdCredits == 0U && eng.pendingCmdSentMs == 2000ULL);
+    tb376fc_bt_eng_tick(&eng, 3499ULL);
+    assert(eng.cmdCredits == 0U);
+    tb376fc_bt_eng_tick(&eng, 3500ULL);
+    assert(eng.cmdCredits == 1U && eng.pendingCmdSentMs == 0ULL);
+
+    /* 4. Valid Bluetooth spec HCI connection handle 0x0000 MUST work for TX, RX, and Disconnect! */
+    tb376fc_bt_eng_engine_init(&eng, localBd, 0x55667788ULL, &cb);
+    eng.initDone = 1U;
+    eng.scanState = TB376FC_BT_ENG_SCAN_IDLE;
+    assert(eng.connHandle == TB376FC_BT_ENG_CONN_HANDLE_NONE);
+    /* Stray ACL when disconnected (connHandle == 0xFFFF) MUST be ignored */
+    feedAclL2cap(&eng, 0x0000U, 0x0004U, {0x02U, 0xF7U, 0x00U}, t);
+    assert(eng.txCount == 0U);
+
+    /* LE Enhanced Connection Complete with valid handle 0x0000 */
+    std::vector<uint8_t> enhConn0(30U, 0U);
+    enhConn0[0] = 0x0AU; enhConn0[1] = 0x00U; enhConn0[2] = 0x00U; enhConn0[3] = 0x00U; enhConn0[5] = 0x01U;
+    std::memcpy(enhConn0.data() + 6U, peerMac, 6U);
+    feedEvt(&eng, 0x3EU, enhConn0, t += 10ULL);
+    assert(eng.connHandle == 0x0000U && eng.connState == TB376FC_BT_ENG_CONN_BLE_SMP_PAIRING);
+
+    /* SMP Pairing Request ACL MUST have been queued on handle 0x0000 (not rejected as handle==0!) */
+    uint16_t cid = 0U;
+    auto preq = drainNextAclL2cap(&eng, &cid);
+    assert(cid == 0x0006U && preq.size() == 7U && preq[0] == 0x01U);
+
+    /* Incoming ATT MTU Req on handle 0x0000 MUST be accepted (while handle 0x0001 is rejected!) */
+    feedAclL2cap(&eng, 0x0001U, 0x0004U, {0x02U, 0xF7U, 0x00U}, t += 5ULL);
+    assert(eng.txCount == 0U);
+    feedAclL2cap(&eng, 0x0000U, 0x0004U, {0x02U, 0xF7U, 0x00U}, t += 5ULL);
+    auto mtuRsp = drainNextAclL2cap(&eng, &cid);
+    assert(cid == 0x0004U && mtuRsp.size() == 3U && mtuRsp[0] == 0x03U);
+
+    /* Disconnect on handle 0x0000 MUST queue HCI_Disconnect(0x0406) instead of returning early! */
+    assert(tb376fc_bt_eng_disconnect(&eng, t += 5ULL) == TB376FC_BT_ENG_OK);
+    uint8_t discWire[32] = {};
+    uint16_t discLen = 0U;
+    assert(tb376fc_bt_eng_pop_tx(&eng, discWire, sizeof(discWire), &discLen));
+    assert(discLen == 7U && discWire[0] == 0x01U && discWire[1] == 0x06U && discWire[2] == 0x04U);
+    assert(discWire[4] == 0x00U && discWire[5] == 0x00U); /* handle 0x0000 */
+    feedEvt(&eng, 0x05U, {0x00U, 0x00U, 0x00U, 0x13U}, t += 5ULL);
+    assert(eng.connHandle == TB376FC_BT_ENG_CONN_HANDLE_NONE && eng.connState == TB376FC_BT_ENG_CONN_IDLE);
+
+    /* 5. L2CAP txQueue multi-fragment capacity pre-check MUST reject without pushing partial frags */
+    assert(tb376fc_bt_eng_l2cap_tx_fits(14U, 30U, 27U));   /* ceil(34/27)=2 frags, 14+2=16 <= 16 -> fits */
+    assert(!tb376fc_bt_eng_l2cap_tx_fits(15U, 30U, 27U));  /* 15+2=17 > 16 -> reject atomically! */
+    assert(!tb376fc_bt_eng_l2cap_tx_fits(0U, 512U, 27U));  /* ceil(516/27)=20 > 16 -> reject! */
+    assert(tb376fc_bt_eng_l2cap_tx_fits(15U, 23U, 27U));   /* ceil(27/27)=1 frag, 15+1=16 <= 16 -> fits */
+    assert(!tb376fc_bt_eng_l2cap_tx_fits(16U, 1U, 27U));   /* full queue -> reject */
+
+    std::printf("[PASS] Report-ID-less HOGP Kbd/Consumer, HCI credit failsafe, handle 0x0000 & L2CAP txQueue cap\n");
+}
+
 } // namespace
 
 int main() {
@@ -561,6 +678,7 @@ int main() {
     testScanBleHogpAndClassicHid();
     testBtHidServiceTeardownLifecycleGuard();
     testAclWrapAndReportMapBounds();
+    testReportIdLessHogpCmdCreditsHandleZeroAndTxQueueCap();
     std::printf("PASS [test_bt_hid]: BT HID UNIT TESTS PASSED (ASan+UBSan clean)\n");
     return 0;
 }

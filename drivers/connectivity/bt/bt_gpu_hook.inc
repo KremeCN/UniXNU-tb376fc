@@ -15,11 +15,13 @@ static int b5RpmhVoteCallback(
 
 static void runBatch5PhaseC_PersistentAdreno825(void) {
     IOLog("[tb376fc-gpu] === PHASE C: Persistent Adreno 825 (Gen8.6.0) KMD + 24A446 IOGPUFamily + UserClient ===\n");
-    const int regRc = tb376fc_a825_register_bridge(gXnuHw.gcc.virt, &gXnuCtrl.ops, b5RpmhVoteCallback);
+    gGpuRpmhOps = gXnuCtrl.ops;
+    const int regRc = tb376fc_a825_register_bridge(gXnuHw.gcc.virt, &gGpuRpmhOps, b5RpmhVoteCallback);
     if (regRc != 0) {
         IOLog("[tb376fc-gpu] ERROR: tb376fc_a825_register_bridge rc=%d\n", regRc);
         return;
     }
+    __atomic_store_n(&gGpuBridgeRegistered, 1u, __ATOMIC_RELEASE);
     const int rc = tb376fc_a825_publish_service_and_selftest();
     IOLog("[tb376fc-gpu] tb376fc_a825_publish_service_and_selftest rc=%d\n", rc);
 }

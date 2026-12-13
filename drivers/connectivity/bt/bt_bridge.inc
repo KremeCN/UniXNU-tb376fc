@@ -1039,6 +1039,7 @@ static void batch3BtPumpThreadEntry(void *param, wait_result_t /*wr*/) {
              *    HW clocks out TX FIFO at 3.2 Mbps (64 B / 200 us).
              *  - 40 ms SCO CTS watchdog trips cleanly on sustained CTS hold, disconnecting SCO (0x0406)
              *    so A2DP/HID/ACL stay 100% intact. */
+            (void)tb376fc_bt_skywalk_tick(loopNowMs);
             bool skDidIo = false;
             bool txMadeProgress = false;
             for (unsigned round = 0u; round < 16u; ++round) {
@@ -1104,11 +1105,22 @@ static void batch3BtPumpThreadEntry(void *param, wait_result_t /*wr*/) {
                             rearmRc = tb376fcBtUartEnsureRxActive(ctrl);
                             if (gBtUartLock) IOLockUnlock(gBtUartLock);
                             if (rearmRc == 1) skRxRearmCount++;
+                            const size_t prevPendingLen = skPendingTxLen;
+                            const size_t sentBeforeErr = skTxAsync.sent;
+                            const uint32_t droppedPartial =
+                                tb376fcBtUartTxAsyncOnError(&skTxAsync, &skPendingTxLen);
                             if (skTxErrCount <= 16u) {
-                                IOLog("[tb376fc-bt][uart] async-tx-start rc=%d len=%u err=%u rearm=%u\n",
-                                      trc, static_cast<unsigned>(skPendingTxLen), skTxErrCount, skRxRearmCount);
+                                IOLog("[tb376fc-bt][uart] async-tx-start rc=%d sent=%u/%u drop=%u err=%u rearm=%u\n",
+                                      trc, static_cast<unsigned>(sentBeforeErr),
+                                      static_cast<unsigned>(prevPendingLen),
+                                      static_cast<unsigned>(droppedPartial),
+                                      skTxErrCount, skRxRearmCount);
                             }
-                            if (skTxStallStartMs == 0ull) {
+                            if (droppedPartial != 0u) {
+                                skCtrlPendingCmds = 0u;
+                                skTxStallStartMs = 0ull;
+                                skTxStallWarned = false;
+                            } else if (skTxStallStartMs == 0ull) {
                                 skTxStallStartMs = loopNowMs;
                                 skTxStallWarned = false;
                             }
@@ -1149,9 +1161,22 @@ static void batch3BtPumpThreadEntry(void *param, wait_result_t /*wr*/) {
                         (void)tb376fcBtUartCancelTxOnly(ctrl);
                         rearmRc = tb376fcBtUartEnsureRxActive(ctrl);
                         if (gBtUartLock) IOLockUnlock(gBtUartLock);
-                        skTxAsync.active = 0u;
                         if (rearmRc == 1) skRxRearmCount++;
-                        if (skTxStallStartMs == 0ull) {
+                        const size_t prevPendingLen = skPendingTxLen;
+                        const size_t sentBeforeErr = skTxAsync.sent;
+                        const uint32_t droppedPartial =
+                            tb376fcBtUartTxAsyncOnError(&skTxAsync, &skPendingTxLen);
+                        if (droppedPartial != 0u) {
+                            skCtrlPendingCmds = 0u;
+                            skTxStallStartMs = 0ull;
+                            skTxStallWarned = false;
+                            if (skTxErrCount <= 16u) {
+                                IOLog("[tb376fc-bt][uart] async-tx-step drop-partial rc=%d sent=%u/%u err=%u rearm=%u\n",
+                                      trc, static_cast<unsigned>(sentBeforeErr),
+                                      static_cast<unsigned>(prevPendingLen),
+                                      skTxErrCount, skRxRearmCount);
+                            }
+                        } else if (skTxStallStartMs == 0ull) {
                             skTxStallStartMs = loopNowMs;
                             skTxStallWarned = false;
                         }
@@ -1220,6 +1245,7 @@ static void batch3BtPumpThreadEntry(void *param, wait_result_t /*wr*/) {
                           static_cast<unsigned>(skPendingTxLen), static_cast<unsigned>(scoCnt),
                           skTxErrCount, static_cast<unsigned>(geniSt), static_cast<unsigned>(txFs));
                     skTxAsync.active = 0u;
+                    skTxAsync.sent = 0u;
                     skPendingTxLen = 0u;
                     skCtrlPendingCmds = 0u;
                     skTxStallStartMs = 0ull;
@@ -1235,7 +1261,7 @@ static void batch3BtPumpThreadEntry(void *param, wait_result_t /*wr*/) {
             Tb376fcBtWorkerPollState ws;
             zeroBytes(&ws, sizeof(ws));
             tb376fc_bt_skywalk_get_worker_state(&ws);
-            if (ws.host_rx_avail > 0u) {
+            if (ws.sk_active != 0u && ws.host_rx_avail > 0u) {
                 (void)tb376fc_bt_skywalk_kick_rx();
             }
 

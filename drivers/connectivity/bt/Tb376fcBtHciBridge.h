@@ -210,20 +210,27 @@ typedef struct Tb376fcBtHciBridge {
     uint16_t         le_conn_hdls[TB376FC_BT_BRIDGE_MAX_LE_CONNS]; /* Full 12-bit LE handle table (0x0000..0x0EFF) */
     uint8_t          le_conn_count;
     uint16_t         classic_conn_hdls[TB376FC_BT_BRIDGE_MAX_CLASSIC_CONNS]; /* Active Classic BR/EDR ACL handles */
+    uint8_t          classic_conn_bd[TB376FC_BT_BRIDGE_MAX_CLASSIC_CONNS][6]; /* Peer BD_ADDR per Classic ACL handle */
     uint8_t          classic_conn_count;
     Tb376fcBtSmpSlot smp_slots[TB376FC_BT_BRIDGE_MAX_LE_CONNS];
 
     /* LE link establishment radio-starvation guard (prevents rsn=0x3e on real BLE mice):
      * pauses active 0x2042 scan and defers concurrent 2nd 0x2043 until the newly connected
-     * handle finishes its initial 6-event establishment window (evt=0x0C/0x05/le_sub=0x04/ACL RX). */
+     * handle finishes its initial 6-event establishment window (evt=0x0C/0x05/le_sub=0x04/ACL RX)
+     * or auto-expires after TB376FC_BT_LE_EST_TIMEOUT_MS (~5 s). */
     uint16_t         le_establishing_hdl; /* 0xFFFFu when none */
     uint8_t          le_scan_paused_for_est;
     uint8_t          le_scan_saved_fdup;
     uint8_t          deferred_2043_valid;
+    uint8_t          deferred_2043_own_forced_public;
     uint8_t          suppressed_2043_active;
     uint8_t          deferred_2043_len;
     uint16_t         deferred_2043_orig_op;
     uint8_t          deferred_2043_pkt[32];
+    uint8_t          le_est_timer_armed;
+    uint8_t          has_tick_ms;
+    uint64_t         le_est_start_ms;
+    uint64_t         last_tick_ms;
 
     /* Pending translations (Controller -> Host response fixups, FIFO order) */
     uint32_t         swallow_random_addr_cc;
@@ -261,6 +268,7 @@ typedef struct Tb376fcBtHciBridge {
     uint32_t         sco_healthy_pkts;
     uint8_t          sco_active_count;
     uint16_t         sco_active_hdls[TB376FC_BT_BRIDGE_MAX_SCO_HDLS];
+    uint8_t          sco_peer_bd[TB376FC_BT_BRIDGE_MAX_SCO_HDLS][6];
     uint16_t         sco_tx_air_len[TB376FC_BT_BRIDGE_MAX_SCO_HDLS];
     uint16_t         sco_rx_air_len[TB376FC_BT_BRIDGE_MAX_SCO_HDLS];
     uint16_t         sco_tx_host_len[TB376FC_BT_BRIDGE_MAX_SCO_HDLS];
@@ -457,6 +465,14 @@ size_t tb376fc_bt_hci_bridge_pop_host_rx(
     uint8_t *out,
     size_t max_len);
 
+/* Drain all unread Host RX bytes (e.g. when Skywalk channel disconnects). */
+void tb376fc_bt_hci_bridge_drain_host_rx(Tb376fcBtHciBridge *br);
+
+/* Advance periodic timers (auto-expires stale LE link establishment guard after ~5 s).
+ * Returns 1 if a stale establishment window expired and queued recovery TX, else 0. */
+#define TB376FC_BT_LE_EST_TIMEOUT_MS 5000ull
+uint32_t tb376fc_bt_hci_bridge_tick(Tb376fcBtHciBridge *br, uint64_t now_ms);
+
 /* Peek available / free byte counts. */
 uint32_t tb376fc_bt_hci_bridge_uart_tx_avail(const Tb376fcBtHciBridge *br);
 uint32_t tb376fc_bt_hci_bridge_host_rx_avail(const Tb376fcBtHciBridge *br);
@@ -585,7 +601,8 @@ static inline uint32_t tb376fc_bt_worker_idle_wait_us_v2(
     uint32_t host_rx_avail,
     uint32_t le_pending,
     uint32_t active_conn_count) {
-    if (sco_active_count != 0u || uart_tx_avail != 0u || host_rx_avail != 0u) {
+    if (sco_active_count != 0u || uart_tx_avail != 0u ||
+        (sk_active != 0u && host_rx_avail != 0u)) {
         return TB376FC_BT_IDLE_WAIT_STREAMING_US;
     }
     if (streaming != 0u) {

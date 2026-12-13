@@ -321,6 +321,12 @@ static void bt_kpipe_pre_disconnect(
     sk_wait_notify_drain(inst);
 }
 
+static int sk_has_connected_channel_locked(void) {
+    const int32_t idx = gBtSk.active_idx;
+    return (idx >= 0 && idx < (int32_t)BT_SK_MAX_INSTANCES &&
+            gBtSk.insts[idx].in_use && gBtSk.insts[idx].ch_connected) ? 1 : 0;
+}
+
 static void bt_kpipe_disconnected(
     kern_nexus_provider_t nxprov,
     kern_nexus_t nexus,
@@ -348,6 +354,10 @@ static void bt_kpipe_disconnected(
     gBtSk.disconnects++;
     if (gBtSk.active_idx == idx) {
         gBtSk.active_idx = -1;
+    }
+    if (!sk_has_connected_channel_locked() && gBtSk.bridge) {
+        /* Drain unread Host RX bytes so S2Idle never pins at 1 kHz on a disconnected channel. */
+        tb376fc_bt_hci_bridge_drain_host_rx(gBtSk.bridge);
     }
     uint64_t tx_pkts = 0u, rx_pkts = 0u, vsc_cnt = 0u;
     if (gBtSk.bridge) {
@@ -1150,6 +1160,11 @@ void tb376fc_bt_skywalk_on_uart_rx(const uint8_t *data, size_t len) {
     uint32_t added = 0u;
 
     lck_mtx_lock(gBtSk.lock);
+    if (!sk_has_connected_channel_locked()) {
+        /* Drop unsolicited UART RX when no Skywalk channel is connected. */
+        lck_mtx_unlock(gBtSk.lock);
+        return;
+    }
     added = gBtSk.bridge ? tb376fc_bt_hci_bridge_feed_uart_rx(gBtSk.bridge, data, len) : 0u;
     const int32_t idx = gBtSk.active_idx;
     if (added > 0u && idx >= 0 && idx < (int32_t)BT_SK_MAX_INSTANCES) {
@@ -1212,6 +1227,14 @@ uint32_t tb376fc_bt_skywalk_kick_rx(void) {
         return 1u;
     }
     return 0u;
+}
+
+uint32_t tb376fc_bt_skywalk_tick(uint64_t now_ms) {
+    if (!gBtSk.initialized || !gBtSk.lock || !gBtSk.bridge) return 0u;
+    lck_mtx_lock(gBtSk.lock);
+    const uint32_t expired = tb376fc_bt_hci_bridge_tick(gBtSk.bridge, now_ms);
+    lck_mtx_unlock(gBtSk.lock);
+    return expired;
 }
 
 void tb376fc_bt_skywalk_get_stats(Tb376fcBtSkywalkStats *out) {

@@ -326,7 +326,10 @@ int tb376fc_bt_msbc_decode_frame(
             for (uint32_t i = 0u; i < 8u; ++i) {
                 acc += (int64_t)kMsbcNSyn[k][i] * sb[i];
             }
-            st->dec_v[k] = (int32_t)msbc_asr64(acc, 15u);
+            int64_t v = msbc_asr64(acc, 15u);
+            if (v > (int64_t)INT32_MAX) v = (int64_t)INT32_MAX;
+            else if (v < (int64_t)INT32_MIN) v = (int64_t)INT32_MIN;
+            st->dec_v[k] = (int32_t)v;
         }
 
         int32_t u[80];

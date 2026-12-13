@@ -847,6 +847,27 @@ int tb376fcBtUartTxAsyncStep(
     struct Tb376fcBtUartTxAsync *tx,
     bool *outDone,
     bool *outProgressed);
+/* Async H4 TX error recovery policy:
+ * If >=1 byte of the active H4 packet was already pushed into GENI TX_FIFO,
+ * drop the partial packet (*ioPendingTxLen = 0) instead of restarting from
+ * byte 0 mid-frame (which permanently desynchronizes WCN7750 H4 framing).
+ * Returns 1 if a partial packet was dropped, 0 if safe to retry from byte 0. */
+static inline uint32_t tb376fcBtUartTxAsyncOnError(
+    struct Tb376fcBtUartTxAsync *tx,
+    size_t *ioPendingTxLen) {
+    const size_t sent = tx ? tx->sent : 0u;
+    if (tx) {
+        tx->active = 0u;
+        tx->sent = 0u;
+    }
+    if (sent > 0u) {
+        if (ioPendingTxLen) {
+            *ioPendingTxLen = 0u;
+        }
+        return 1u;
+    }
+    return 0u;
+}
 int tb376fcBtUartRx(struct Tb376fcBtController *ctrl, uint8_t *buf, size_t cap, size_t *outLen, uint32_t maxPolls);
 int tb376fcBtUartCancelRxTx(struct Tb376fcBtController *ctrl);
 // Cancel ONLY GENI M_CMD (TX) without ever disturbing continuous S_CMD_START_READ (RX) or rxSpill.

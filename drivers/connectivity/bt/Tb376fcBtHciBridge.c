@@ -154,6 +154,7 @@ volatile uint32_t tb376fc_bt_diag_flags = 0u;
 #define HCI_EVT_INQUIRY_RESULT_RSSI       0x22u
 #define HCI_EVT_READ_REMOTE_EXT_FEAT      0x23u
 #define HCI_EVT_SYNC_CONN_COMPLETE        0x2Cu
+#define HCI_EVT_SYNC_CONN_CHANGED         0x2Du
 #define HCI_EVT_EXT_INQUIRY_RESULT        0x2Fu
 #define HCI_EVT_ENC_KEY_REFRESH           0x30u
 #define HCI_EVT_IO_CAP_REQ                0x31u
@@ -875,7 +876,18 @@ static void log_diag_tx_cmd(
 
 static void pause_scan_for_le_est(Tb376fcBtHciBridge *br, uint16_t hdl) {
     if ((tb376fc_bt_diag_flags & 0x08u) != 0u) return;
+    if (br->le_establishing_hdl != 0xFFFFu) {
+        /* Never clobber an active establishing handle (e.g. 2nd LE conn arriving concurrently). */
+        return;
+    }
     br->le_establishing_hdl = hdl & 0x0FFFu;
+    if (br->has_tick_ms != 0u) {
+        br->le_est_start_ms = br->last_tick_ms;
+        br->le_est_timer_armed = 1u;
+    } else {
+        br->le_est_start_ms = 0ull;
+        br->le_est_timer_armed = 0u;
+    }
     if (br->le_scan_active != 0u && br->le_scan_paused_for_est == 0u) {
         uint8_t scmd[10];
         scmd[0] = TB376FC_BT_BRIDGE_H4_CMD;
@@ -900,6 +912,8 @@ static void finish_le_establishing(Tb376fcBtHciBridge *br, uint16_t hdl) {
     if (br->le_establishing_hdl == 0xFFFFu) return;
     if (br->le_establishing_hdl != (hdl & 0x0FFFu)) return;
     br->le_establishing_hdl = 0xFFFFu;
+    br->le_est_timer_armed = 0u;
+    br->le_est_start_ms = 0ull;
 
     if (br->le_scan_paused_for_est != 0u) {
         br->le_scan_paused_for_est = 0u;
@@ -941,9 +955,15 @@ static void finish_le_establishing(Tb376fcBtHciBridge *br, uint16_t hdl) {
         }
     }
     if (br->deferred_2043_valid != 0u) {
+        const uint8_t def_forced_pub = br->deferred_2043_own_forced_public;
         br->deferred_2043_valid = 0u;
+        br->deferred_2043_own_forced_public = 0u;
         if (br->deferred_2043_len >= 10u && br->deferred_2043_len <= sizeof(br->deferred_2043_pkt)) {
             if (rb_push_all(&br->uart_tx_q, br->deferred_2043_pkt, br->deferred_2043_len) == br->deferred_2043_len) {
+                br->init_own_forced_public = def_forced_pub;
+                if (def_forced_pub != 0u && br->bt_rand_addr_valid != 0u) {
+                    br_copy(br->init_rand_addr, br->bt_rand_addr, 6u);
+                }
                 br->uart_tx_pkts++;
                 cc_map_push(br->map_le_create_conn_q,
                             &br->map_le_create_conn_head,
@@ -963,8 +983,25 @@ static void finish_le_establishing(Tb376fcBtHciBridge *br, uint16_t hdl) {
     }
 }
 
+static int bd_addr_is_nonzero(const uint8_t bd[6]) {
+    for (uint32_t i = 0u; i < 6u; ++i) {
+        if (bd[i] != 0u) return 1;
+    }
+    return 0;
+}
+
+static int bd_addr_equal(const uint8_t a[6], const uint8_t b[6]) {
+    for (uint32_t i = 0u; i < 6u; ++i) {
+        if (a[i] != b[i]) return 0;
+    }
+    return 1;
+}
+
+static int classic_conn_remove(Tb376fcBtHciBridge *br, uint16_t hdl, uint8_t *out_bd);
+
 static void le_conn_add(Tb376fcBtHciBridge *br, uint16_t hdl) {
     hdl &= 0x0FFFu;
+    (void)classic_conn_remove(br, hdl, NULL);
     if (hdl < 64u) {
         br->le_conn_mask |= (1ull << hdl);
     }
@@ -990,21 +1027,40 @@ static void le_conn_remove(Tb376fcBtHciBridge *br, uint16_t hdl) {
     }
 }
 
-static void classic_conn_add(Tb376fcBtHciBridge *br, uint16_t hdl) {
+static void classic_conn_add(Tb376fcBtHciBridge *br, uint16_t hdl, const uint8_t *bd_addr) {
     hdl &= 0x0FFFu;
+    le_conn_remove(br, hdl);
     for (uint8_t i = 0u; i < br->classic_conn_count; ++i) {
-        if (br->classic_conn_hdls[i] == hdl) return;
+        if (br->classic_conn_hdls[i] == hdl) {
+            if (bd_addr) {
+                br_copy(br->classic_conn_bd[i], bd_addr, 6u);
+            }
+            return;
+        }
     }
     if (br->classic_conn_count < TB376FC_BT_BRIDGE_MAX_CLASSIC_CONNS) {
-        br->classic_conn_hdls[br->classic_conn_count++] = hdl;
+        const uint8_t idx = br->classic_conn_count++;
+        br->classic_conn_hdls[idx] = hdl;
+        if (bd_addr) {
+            br_copy(br->classic_conn_bd[idx], bd_addr, 6u);
+        } else {
+            br_zero(br->classic_conn_bd[idx], 6u);
+        }
     }
 }
 
-static int classic_conn_remove(Tb376fcBtHciBridge *br, uint16_t hdl) {
+static int classic_conn_remove(Tb376fcBtHciBridge *br, uint16_t hdl, uint8_t *out_bd) {
     hdl &= 0x0FFFu;
     for (uint8_t i = 0u; i < br->classic_conn_count; ++i) {
         if (br->classic_conn_hdls[i] == hdl) {
-            br->classic_conn_hdls[i] = br->classic_conn_hdls[br->classic_conn_count - 1u];
+            const uint8_t last = (uint8_t)(br->classic_conn_count - 1u);
+            if (out_bd) {
+                br_copy(out_bd, br->classic_conn_bd[i], 6u);
+            }
+            br->classic_conn_hdls[i] = br->classic_conn_hdls[last];
+            br_copy(br->classic_conn_bd[i], br->classic_conn_bd[last], 6u);
+            br->classic_conn_hdls[last] = 0u;
+            br_zero(br->classic_conn_bd[last], 6u);
             br->classic_conn_count--;
             return 1;
         }
@@ -1165,7 +1221,8 @@ static void sco_hdl_add(
     uint16_t tx_air_len,
     uint16_t rx_air_len,
     uint8_t sw_msbc,
-    uint8_t cvsd_pcm) {
+    uint8_t cvsd_pcm,
+    const uint8_t *peer_bd) {
     hdl &= 0x0FFFu;
     if (tx_air_len == 0u || tx_air_len > 240u) tx_air_len = 60u;
     if (rx_air_len == 0u || rx_air_len > 240u) rx_air_len = tx_air_len;
@@ -1184,6 +1241,9 @@ static void sco_hdl_add(
             br->sco_rx_host_len[i] = rx_host_len;
             br->sco_sw_msbc[i] = sw_msbc;
             br->sco_cvsd_pcm[i] = cvsd_pcm;
+            if (peer_bd) {
+                br_copy(br->sco_peer_bd[i], peer_bd, 6u);
+            }
             if (br->sco_reseg_hdl == hdl) {
                 br->sco_reseg_len = 0u;
             }
@@ -1193,6 +1253,11 @@ static void sco_hdl_add(
     if (br->sco_active_count < TB376FC_BT_BRIDGE_MAX_SCO_HDLS) {
         const uint8_t idx = br->sco_active_count++;
         br->sco_active_hdls[idx] = hdl;
+        if (peer_bd) {
+            br_copy(br->sco_peer_bd[idx], peer_bd, 6u);
+        } else {
+            br_zero(br->sco_peer_bd[idx], 6u);
+        }
         br->sco_tx_air_len[idx] = tx_air_len;
         br->sco_rx_air_len[idx] = rx_air_len;
         br->sco_tx_host_len[idx] = tx_host_len;
@@ -1208,6 +1273,7 @@ static void sco_hdl_remove(Tb376fcBtHciBridge *br, uint16_t hdl) {
         if (br->sco_active_hdls[i] == hdl) {
             const uint8_t last = (uint8_t)(br->sco_active_count - 1u);
             br->sco_active_hdls[i] = br->sco_active_hdls[last];
+            br_copy(br->sco_peer_bd[i], br->sco_peer_bd[last], 6u);
             br->sco_tx_air_len[i] = br->sco_tx_air_len[last];
             br->sco_rx_air_len[i] = br->sco_rx_air_len[last];
             br->sco_tx_host_len[i] = br->sco_tx_host_len[last];
@@ -1215,6 +1281,7 @@ static void sco_hdl_remove(Tb376fcBtHciBridge *br, uint16_t hdl) {
             br->sco_sw_msbc[i] = br->sco_sw_msbc[last];
             br->sco_cvsd_pcm[i] = br->sco_cvsd_pcm[last];
             br->sco_active_hdls[last] = 0u;
+            br_zero(br->sco_peer_bd[last], 6u);
             br->sco_tx_air_len[last] = 0u;
             br->sco_rx_air_len[last] = 0u;
             br->sco_tx_host_len[last] = 0u;
@@ -2519,6 +2586,8 @@ static uint32_t handle_host_tx_packet(Tb376fcBtHciBridge *br, const uint8_t *pkt
                         (len == 5u || rb_push_all(&br->uart_tx_q, pkt + 5u, len - 5u) == (len - 5u))) {
                         br->uart_tx_pkts++;
                     }
+                } else {
+                    br->uart_tx_q.drops++;
                 }
                 return 0u;
             }
@@ -2660,9 +2729,15 @@ static uint32_t handle_host_tx_packet(Tb376fcBtHciBridge *br, const uint8_t *pkt
                             }
                             br_emit_log(br, sb.buf);
                         }
-                        if ((uint16_t)plen == frame_len && br->sco_reseg_len == 0u &&
-                            br->sco_host_plen_count == 0u) {
-                            br->sco_last_host_plen = 0u;
+                        if ((uint16_t)plen == frame_len && br->sco_reseg_len == 0u) {
+                            /* Track host packet length in FIFO whenever SCO flow control is enabled
+                             * so pipelined aligned -> unaligned bursts never leak NOCP credits. */
+                            if (br->sco_fc_enabled) {
+                                br->sco_last_host_plen = plen;
+                                sco_host_plen_push(br, plen);
+                            } else {
+                                br->sco_last_host_plen = 0u;
+                            }
                             if ((tb376fc_bt_diag_flags & 0x2000u) != 0u && len > 4u && len <= 244u) {
                                 uint8_t swp[244];
                                 br_copy(swp, pkt, len);
@@ -2764,7 +2839,13 @@ static uint32_t handle_host_tx_packet(Tb376fcBtHciBridge *br, const uint8_t *pkt
                                 }
                             }
                         } else {
-                            br->sco_last_host_plen = 0u;
+                            if (br->sco_fc_enabled &&
+                                (br->sco_host_plen_count > 0u || br->sco_last_host_plen > 0u)) {
+                                br->sco_last_host_plen = plen;
+                                sco_host_plen_push(br, plen);
+                            } else {
+                                br->sco_last_host_plen = 0u;
+                            }
                             if ((tb376fc_bt_diag_flags & 0x2000u) != 0u && len > 4u && len <= 244u) {
                                 uint8_t swp[244];
                                 br_copy(swp, pkt, len);
@@ -3342,6 +3423,7 @@ static uint32_t handle_host_tx_packet(Tb376fcBtHciBridge *br, const uint8_t *pkt
         br->le_conn_count = 0u;
         br->classic_conn_count = 0u;
         br_zero(br->classic_conn_hdls, sizeof(br->classic_conn_hdls));
+        br_zero(br->classic_conn_bd, sizeof(br->classic_conn_bd));
         br_zero(br->smp_slots, sizeof(br->smp_slots));
         br_zero(br->pen_slots, sizeof(br->pen_slots));
         br->sco_cts_tripped = 0u;
@@ -3350,6 +3432,7 @@ static uint32_t handle_host_tx_packet(Tb376fcBtHciBridge *br, const uint8_t *pkt
         br_zero(br->sco_cts_aborted_hdls, sizeof(br->sco_cts_aborted_hdls));
         br->sco_active_count = 0u;
         br_zero(br->sco_active_hdls, sizeof(br->sco_active_hdls));
+        br_zero(br->sco_peer_bd, sizeof(br->sco_peer_bd));
         br_zero(br->sco_tx_air_len, sizeof(br->sco_tx_air_len));
         br_zero(br->sco_rx_air_len, sizeof(br->sco_rx_air_len));
         br_zero(br->sco_tx_host_len, sizeof(br->sco_tx_host_len));
@@ -3376,9 +3459,12 @@ static uint32_t handle_host_tx_packet(Tb376fcBtHciBridge *br, const uint8_t *pkt
         br->le_scan_paused_for_est = 0u;
         br->le_scan_saved_fdup = 0u;
         br->deferred_2043_valid = 0u;
+        br->deferred_2043_own_forced_public = 0u;
         br->suppressed_2043_active = 0u;
         br->deferred_2043_len = 0u;
         br->deferred_2043_orig_op = 0u;
+        br->le_est_timer_armed = 0u;
+        br->le_est_start_ms = 0ull;
         br->map_ext_scan_params_head = 0u;
         br->map_ext_scan_params_count = 0u;
         br->map_ext_scan_enable_head = 0u;
@@ -3546,6 +3632,11 @@ static uint32_t handle_host_tx_packet(Tb376fcBtHciBridge *br, const uint8_t *pkt
                 }
                 return push_cmd_status(br, HCI_OP_LE_EXT_CREATE_CONNECTION, 0x00u);
             }
+            if (br->deferred_2043_valid != 0u) {
+                /* Reject overlapping 2nd 0x2043 with Command Disallowed (0x0C) instead of
+                 * silently overwriting the already-deferred packet after CS(0x00). */
+                return push_cmd_status(br, HCI_OP_LE_EXT_CREATE_CONNECTION, 0x0Cu);
+            }
             /* QCA WCN7750 Orne real-BLE-mouse quirk:
              *   0x2043 with Own_Address_Type=1 (RPA) hits ~99% rsn=0x3e against real BLE mice
              *   (MCHOSE K7 ULTRA, ROG HARPE MINI), while Own_Address_Type=0 (Public BD_ADDR)
@@ -3589,12 +3680,10 @@ static uint32_t handle_host_tx_packet(Tb376fcBtHciBridge *br, const uint8_t *pkt
                 uint8_t fix[260];
                 uint32_t out_len = len;
                 int modified = 0;
+                const uint8_t local_forced_public = want_pub_bridge ? 1u : 0u;
                 br_copy(fix, pkt, len);
-                br->init_own_forced_public = 0u;
                 if (want_pub_bridge) {
                     fix[5] = 0x00u; /* Public BD_ADDR on air + SMP c1/s1 bridge */
-                    br_copy(br->init_rand_addr, br->bt_rand_addr, 6u);
-                    br->init_own_forced_public = 1u;
                     modified = 1;
                 } else if ((dflags & 0x20u) != 0u && fix[4] == 0x01u && br->last_fal_valid != 0u) {
                     /* Live A/B (bflags=0x21): test own=1 with fp=0 direct peer from last 0x2011 */
@@ -3705,6 +3794,7 @@ static uint32_t handle_host_tx_packet(Tb376fcBtHciBridge *br, const uint8_t *pkt
                     br_copy(br->deferred_2043_pkt, fix, out_len);
                     br->deferred_2043_len = (uint8_t)out_len;
                     br->deferred_2043_orig_op = HCI_OP_LE_EXT_CREATE_CONNECTION;
+                    br->deferred_2043_own_forced_public = local_forced_public;
                     br->deferred_2043_valid = 1u;
                     if (br->diag_log_budget > 0u) {
                         br->diag_log_budget--;
@@ -3717,6 +3807,10 @@ static uint32_t handle_host_tx_packet(Tb376fcBtHciBridge *br, const uint8_t *pkt
                     }
                     return push_cmd_status(br, HCI_OP_LE_EXT_CREATE_CONNECTION, 0x00u);
                 }
+                br->init_own_forced_public = local_forced_public;
+                if (local_forced_public != 0u && br->bt_rand_addr_valid != 0u) {
+                    br_copy(br->init_rand_addr, br->bt_rand_addr, 6u);
+                }
                 cc_map_push(br->map_le_create_conn_q,
                             &br->map_le_create_conn_head,
                             &br->map_le_create_conn_count,
@@ -3728,6 +3822,7 @@ static uint32_t handle_host_tx_packet(Tb376fcBtHciBridge *br, const uint8_t *pkt
                     return 0u;
                 }
             } else {
+                br->init_own_forced_public = 0u;
                 cc_map_push(br->map_le_create_conn_q,
                             &br->map_le_create_conn_head,
                             &br->map_le_create_conn_count,
@@ -3894,8 +3989,10 @@ static uint32_t handle_host_tx_packet(Tb376fcBtHciBridge *br, const uint8_t *pkt
                     &br->map_classic_create_conn_count,
                     0u);
     } else if (op == HCI_OP_LE_CREATE_CONN_CANCEL) {
+        br->init_own_forced_public = 0u;
         if (br->deferred_2043_valid != 0u || br->suppressed_2043_active != 0u) {
             br->deferred_2043_valid = 0u;
+            br->deferred_2043_own_forced_public = 0u;
             br->suppressed_2043_active = 0u;
             uint32_t pushed = push_cmd_complete(br, HCI_OP_LE_CREATE_CONN_CANCEL, 0x00u, NULL, 0u);
             if ((br->le_event_mask & (1ull << 9u)) != 0ull) {
@@ -3970,6 +4067,7 @@ static uint32_t handle_host_tx_packet(Tb376fcBtHciBridge *br, const uint8_t *pkt
         }
     } else if (op == HCI_OP_LE_CREATE_CONNECTION && p && plen == 25u) {
         const uint8_t own_addr_type = p[12];
+        br->init_own_forced_public = 0u;
         if (own_addr_type == 1u || own_addr_type == 3u) {
             inject_static_random_addr_if_needed(br);
         }
@@ -4052,6 +4150,17 @@ static uint32_t handle_host_tx_packet(Tb376fcBtHciBridge *br, const uint8_t *pkt
         br->le_scan_params_set = 1u;
     } else if (op == HCI_OP_LE_SET_SCAN_ENABLE && p && plen >= 2u) {
         const uint8_t en = (p[0] != 0u) ? 1u : 0u;
+        const uint8_t fdup = p[1];
+        if (br->le_scan_paused_for_est != 0u) {
+            br->le_scan_active = en;
+            if (en == 0u) {
+                br->le_scan_paused_for_est = 0u;
+                br->le_scan_params_set = 0u;
+            } else {
+                br->le_scan_saved_fdup = fdup;
+            }
+            return push_cmd_complete(br, op, 0x00u, NULL, 0u);
+        }
         if (br->ext_le_active) {
             /* Translate legacy 0x200C -> extended 0x2042 for QCA WCN7750 */
             uint8_t xcmd[10];
@@ -4059,7 +4168,7 @@ static uint32_t handle_host_tx_packet(Tb376fcBtHciBridge *br, const uint8_t *pkt
             br_wr_le16(xcmd + 1u, HCI_OP_LE_SET_EXT_SCAN_ENABLE);
             xcmd[3] = 6u;
             xcmd[4] = en;   /* Enable */
-            xcmd[5] = p[1]; /* Filter_Duplicates */
+            xcmd[5] = fdup; /* Filter_Duplicates */
             xcmd[6] = 0u;   /* Duration = continuous */
             xcmd[7] = 0u;
             xcmd[8] = 0u;   /* Period = 0 */
@@ -4067,6 +4176,7 @@ static uint32_t handle_host_tx_packet(Tb376fcBtHciBridge *br, const uint8_t *pkt
             if (rb_push_all(&br->uart_tx_q, xcmd, sizeof(xcmd)) == sizeof(xcmd)) {
                 br->uart_tx_pkts++;
                 br->le_scan_active = en;
+                if (en != 0u) br->le_scan_saved_fdup = fdup;
                 if (en == 0u) br->le_scan_params_set = 0u;
                 cc_map_push(br->map_ext_scan_enable_q,
                             &br->map_ext_scan_enable_head,
@@ -4077,6 +4187,7 @@ static uint32_t handle_host_tx_packet(Tb376fcBtHciBridge *br, const uint8_t *pkt
             return 0u;
         }
         br->le_scan_active = en;
+        if (en != 0u) br->le_scan_saved_fdup = fdup;
         if (en == 0u) br->le_scan_params_set = 0u;
     } else if (op == HCI_OP_WRITE_SCAN_ENABLE && p && plen >= 1u) {
         if ((tb376fc_bt_diag_flags & 0x10000u) != 0u) {
@@ -4199,6 +4310,7 @@ static uint32_t handle_uart_rx_packet(Tb376fcBtHciBridge *br, uint8_t *pkt, uint
                 }
                 if (br->sco_sw_msbc[sidx]) {
                     uint8_t out_pkt[4u + TB376FC_BT_MSBC_PCM_BYTES];
+                    br_zero(out_pkt, sizeof(out_pkt));
                     out_pkt[0] = TB376FC_BT_BRIDGE_H4_SCO;
                     out_pkt[1] = (uint8_t)(shdl & 0xFFu);
                     out_pkt[2] = (uint8_t)((shdl >> 8u) & 0x0Fu); /* psf=0: clean decoded/PLC PCM */
@@ -4206,8 +4318,8 @@ static uint32_t handle_uart_rx_packet(Tb376fcBtHciBridge *br, uint8_t *pkt, uint
                     const uint32_t rx_plen = (len > 4u) ? (len - 4u) : 0u;
                     const int dec_rc = tb376fc_bt_msbc_rx_push_and_decode(
                         &br->sco_msbc, pkt + 4u, rx_plen, psf, out_pkt + 4u);
-                    if (dec_rc == TB376FC_BT_MSBC_RX_NEED_MORE) {
-                        /* BT-HFP-01: EV3 partial fragment buffered; wait for full 60 B mSBC window */
+                    if (dec_rc < 0) {
+                        /* BT-HFP-01: EV3 partial fragment buffered (NEED_MORE) or decode error */
                         return 0u;
                     }
                     if ((tb376fc_bt_diag_flags & 0x4000u) == 0u) {
@@ -4250,6 +4362,7 @@ static uint32_t handle_uart_rx_packet(Tb376fcBtHciBridge *br, uint8_t *pkt, uint
                      *  - psf!=0 (e.g. psf=2 lost slot with plen=0) or malformed odd/empty payload: emit clean
                      *    smooth-decay PLC silence frame of exact rx_host_len bytes with psf=0 (zero pops). */
                     uint8_t out_pkt[4u + 240u];
+                    br_zero(out_pkt, sizeof(out_pkt));
                     const uint8_t rx_plen = pkt[3];
                     out_pkt[0] = TB376FC_BT_BRIDGE_H4_SCO;
                     out_pkt[1] = (uint8_t)(shdl & 0xFFu);
@@ -4619,6 +4732,9 @@ static uint32_t handle_uart_rx_packet(Tb376fcBtHciBridge *br, uint8_t *pkt, uint
                 br_wr_le16(pkt + 4u, op);
             }
         } else if (op == HCI_OP_LE_EXT_CREATE_CONNECTION) {
+            if (st != 0x00u) {
+                br->init_own_forced_public = 0u;
+            }
             const uint16_t mapped = cc_map_pop(br->map_le_create_conn_q,
                                                &br->map_le_create_conn_head,
                                                &br->map_le_create_conn_count);
@@ -4764,6 +4880,9 @@ static uint32_t handle_uart_rx_packet(Tb376fcBtHciBridge *br, uint8_t *pkt, uint
                 br_wr_le16(pkt + 5u, op);
             }
         } else if (op == HCI_OP_LE_EXT_CREATE_CONNECTION) {
+            if (st != 0x00u) {
+                br->init_own_forced_public = 0u;
+            }
             const uint16_t mapped = cc_map_pop(br->map_le_create_conn_q,
                                                &br->map_le_create_conn_head,
                                                &br->map_le_create_conn_count);
@@ -4905,9 +5024,9 @@ static uint32_t handle_uart_rx_packet(Tb376fcBtHciBridge *br, uint8_t *pkt, uint
                 }
             }
             if (need_rewrite) {
-                uint16_t out_h[16], out_c[16];
+                uint16_t out_h[64], out_c[64];
                 uint8_t out_n = 0u;
-                for (uint8_t k = 0u; k < nh && k < 16u; ++k) {
+                for (uint8_t k = 0u; k < nh && k < 64u; ++k) {
                     const uint16_t h = br_rd_le16(pkt + 4u + ((uint32_t)k * 2u));
                     uint16_t c = br_rd_le16(pkt + 4u + ((uint32_t)nh * 2u) + ((uint32_t)k * 2u));
                     const uint16_t h12 = h & 0x0FFFu;
@@ -4951,6 +5070,10 @@ static uint32_t handle_uart_rx_packet(Tb376fcBtHciBridge *br, uint8_t *pkt, uint
                         }
                         if (hc > br->sco_host_in_flight) hc = br->sco_host_in_flight;
                         br->sco_host_in_flight = (uint16_t)(br->sco_host_in_flight - hc);
+                        if (br->sco_air_in_flight == 0u && br->sco_stage_q.count == 0u &&
+                            br->sco_host_in_flight == 0u && br->sco_host_plen_count == 0u) {
+                            br->sco_reseg_host_bytes = 0u;
+                        }
                         c = hc;
                     }
                     if (c > 0u) {
@@ -4995,12 +5118,13 @@ static uint32_t handle_uart_rx_packet(Tb376fcBtHciBridge *br, uint8_t *pkt, uint
                 pkt[1] == HCI_EVT_LINK_KEY_NOTIFY ||
                 pkt[1] == HCI_EVT_READ_REMOTE_EXT_FEAT ||
                 pkt[1] == HCI_EVT_SYNC_CONN_COMPLETE ||
+                pkt[1] == HCI_EVT_SYNC_CONN_CHANGED ||
                 pkt[1] == HCI_EVT_ENC_KEY_REFRESH ||
                 (pkt[1] >= HCI_EVT_IO_CAP_REQ && pkt[1] <= HCI_EVT_SIMPLE_PAIRING_COMPLETE))) {
         br->pair_evts++;
         if (pkt[1] == HCI_EVT_CONN_COMPLETE && len >= 14u && pkt[3] == 0x00u) {
             if (pkt[12] == 0x01u) {
-                classic_conn_add(br, br_rd_le16(pkt + 4u));
+                classic_conn_add(br, br_rd_le16(pkt + 4u), pkt + 6u);
             }
             br->acl_tx_diag_cnt = 0u;
             br->acl_rx_diag_cnt = 0u;
@@ -5021,7 +5145,7 @@ static uint32_t handle_uart_rx_packet(Tb376fcBtHciBridge *br, uint8_t *pkt, uint
                     (void)sco_cts_try_recover_internal(br, "sco-up");
                 }
                 sco_reset_runtime(br);
-                sco_hdl_add(br, shdl, tx_len, rx_len, sw_msbc, cvsd_pcm);
+                sco_hdl_add(br, shdl, tx_len, rx_len, sw_msbc, cvsd_pcm, pkt + 6u);
                 const int sidx = sco_hdl_find(br, shdl);
                 const uint16_t htx = (sidx >= 0) ? br->sco_tx_host_len[sidx] : tx_len;
                 if (br->diag_log_budget > 0u) {
@@ -5050,12 +5174,57 @@ static uint32_t handle_uart_rx_packet(Tb376fcBtHciBridge *br, uint8_t *pkt, uint
                 }
             }
         }
+        if (pkt[1] == HCI_EVT_SYNC_CONN_CHANGED && len >= 12u && pkt[3] == 0x00u) {
+            const uint16_t shdl = br_rd_le16(pkt + 4u) & 0x0FFFu;
+            const int sidx = sco_hdl_find(br, shdl);
+            if (sidx >= 0) {
+                const uint16_t rx_len = br_rd_le16(pkt + 8u);
+                const uint16_t tx_len = br_rd_le16(pkt + 10u);
+                sco_hdl_add(br, shdl, tx_len, rx_len, br->sco_sw_msbc[sidx], br->sco_cvsd_pcm[sidx], NULL);
+                if (br->diag_log_budget > 0u) {
+                    br->diag_log_budget--;
+                    BrStrBuf sb;
+                    sb_init(&sb);
+                    sb_puts(&sb, "[tb376fc-bt] sco-chg hdl=0x");
+                    sb_puthex(&sb, shdl, 4u);
+                    sb_puts(&sb, " rx=");
+                    sb_putu32(&sb, rx_len);
+                    sb_puts(&sb, " tx=");
+                    sb_putu32(&sb, tx_len);
+                    sb_puts(&sb, " htx=");
+                    sb_putu32(&sb, br->sco_tx_host_len[sidx]);
+                    br_emit_log(br, sb.buf);
+                }
+            }
+        }
         if (pkt[1] == HCI_EVT_DISCONN_COMPLETE && len >= 7u && pkt[3] == 0x00u) {
             const uint16_t dhdl = br_rd_le16(pkt + 4u) & 0x0FFFu;
+            uint8_t disc_bd[6];
+            br_zero(disc_bd, sizeof(disc_bd));
             le_conn_remove(br, dhdl);
-            const int was_classic_acl = classic_conn_remove(br, dhdl);
+            const int was_classic_acl = classic_conn_remove(br, dhdl, disc_bd);
             smp_slot_clear(br, dhdl);
             sco_hdl_remove(br, dhdl);
+            if (was_classic_acl && br->sco_active_count > 0u) {
+                /* Tear down any orphaned SCO/eSCO handle bound to the dropped Classic ACL link
+                 * (or all remaining SCO handles once zero Classic ACL links remain) so S2Idle
+                 * never pins at 1 kHz after an abrupt link supervision timeout. */
+                if (bd_addr_is_nonzero(disc_bd)) {
+                    uint8_t i = 0u;
+                    while (i < br->sco_active_count) {
+                        if (bd_addr_equal(br->sco_peer_bd[i], disc_bd)) {
+                            sco_hdl_remove(br, br->sco_active_hdls[i]);
+                        } else {
+                            ++i;
+                        }
+                    }
+                }
+                if (br->classic_conn_count == 0u && br->sco_active_count > 0u) {
+                    while (br->sco_active_count > 0u) {
+                        sco_hdl_remove(br, br->sco_active_hdls[0]);
+                    }
+                }
+            }
             const int was_aborted_sco = sco_cts_aborted_remove(br, dhdl);
             if (br->sco_cts_tripped != 0u && br->sco_active_count == 0u &&
                 ((was_aborted_sco && br->sco_cts_aborted_count == 0u) || was_classic_acl)) {
@@ -5121,6 +5290,7 @@ static uint32_t handle_uart_rx_packet(Tb376fcBtHciBridge *br, uint8_t *pkt, uint
                         pkt[1] == HCI_EVT_READ_REMOTE_VER_COMP ||
                         pkt[1] == HCI_EVT_READ_REMOTE_EXT_FEAT ||
                         pkt[1] == HCI_EVT_SYNC_CONN_COMPLETE ||
+                        pkt[1] == HCI_EVT_SYNC_CONN_CHANGED ||
                         pkt[1] == HCI_EVT_ENC_KEY_REFRESH) && len >= 6u) {
                 sb_puts(&sb, " st=0x");
                 sb_puthex(&sb, pkt[3], 2u);
@@ -5189,11 +5359,19 @@ static uint32_t handle_uart_rx_packet(Tb376fcBtHciBridge *br, uint8_t *pkt, uint
                     slot->bt_iat = 1u;
                     br_copy(slot->bt_ia, br->init_rand_addr, 6u);
                 }
+                if (role == 0u) {
+                    br->init_own_forced_public = 0u;
+                }
                 pen_slot_on_le_conn(br, lhdl, slot->peer_addr);
             }
             pause_scan_for_le_est(br, lhdl);
             br->acl_tx_diag_cnt = 0u;
             br->acl_rx_diag_cnt = 0u;
+        } else if ((pkt[3] == HCI_LE_SUBEVT_CONN_COMPLETE ||
+                    pkt[3] == HCI_LE_SUBEVT_ENH_CONN_COMPLETE ||
+                    pkt[3] == HCI_LE_SUBEVT_ENH_CONN_COMPLETE_V2) &&
+                   len >= 5u && pkt[4] != 0x00u) {
+            br->init_own_forced_public = 0u;
         } else if (pkt[3] == 0x0Cu && len >= 7u) {
             /* LE PHY Update Complete: record that bluetoothd's readyState=4 gate is satisfied */
             Tb376fcBtSmpSlot *slot = smp_slot_find(br, br_rd_le16(pkt + 5u));
@@ -5577,6 +5755,7 @@ void tb376fc_bt_hci_bridge_reset_session(Tb376fcBtHciBridge *br) {
     br_zero(br->sco_cts_aborted_hdls, sizeof(br->sco_cts_aborted_hdls));
     br->sco_active_count = 0u;
     br_zero(br->sco_active_hdls, sizeof(br->sco_active_hdls));
+    br_zero(br->sco_peer_bd, sizeof(br->sco_peer_bd));
     br_zero(br->sco_tx_air_len, sizeof(br->sco_tx_air_len));
     br_zero(br->sco_rx_air_len, sizeof(br->sco_rx_air_len));
     br_zero(br->sco_tx_host_len, sizeof(br->sco_tx_host_len));
@@ -5606,6 +5785,7 @@ void tb376fc_bt_hci_bridge_reset_session(Tb376fcBtHciBridge *br) {
     br->le_conn_count = 0u;
     br->classic_conn_count = 0u;
     br_zero(br->classic_conn_hdls, sizeof(br->classic_conn_hdls));
+    br_zero(br->classic_conn_bd, sizeof(br->classic_conn_bd));
     br_zero(br->smp_slots, sizeof(br->smp_slots));
     br->bt_rand_addr_valid = 0u;
     br->init_own_forced_public = 0u;
@@ -5615,9 +5795,12 @@ void tb376fc_bt_hci_bridge_reset_session(Tb376fcBtHciBridge *br) {
     br->le_scan_paused_for_est = 0u;
     br->le_scan_saved_fdup = 0u;
     br->deferred_2043_valid = 0u;
+    br->deferred_2043_own_forced_public = 0u;
     br->suppressed_2043_active = 0u;
     br->deferred_2043_len = 0u;
     br->deferred_2043_orig_op = 0u;
+    br->le_est_timer_armed = 0u;
+    br->le_est_start_ms = 0ull;
     br->cmd_log_budget = 32u;
     br->evt_log_budget = 32u;
     br->pair_log_budget = 96u;
@@ -5680,7 +5863,7 @@ size_t tb376fc_bt_hci_bridge_pop_uart_tx(
         } else {
             const uint32_t hlen = h4_header_len(b0);
             if (hlen > 0u && br->uart_tx_q.count >= hlen) {
-                uint8_t hdr[5];
+                uint8_t hdr[5] = { 0u, 0u, 0u, 0u, 0u };
                 for (uint32_t i = 0u; i < hlen; ++i) {
                     hdr[i] = rb_peek_at(&br->uart_tx_q, i);
                 }
@@ -5723,6 +5906,42 @@ size_t tb376fc_bt_hci_bridge_pop_host_rx(
     size_t max_len) {
     if (!br) return 0u;
     return rb_pop(&br->host_rx_q, out, max_len);
+}
+
+void tb376fc_bt_hci_bridge_drain_host_rx(Tb376fcBtHciBridge *br) {
+    if (!br) return;
+    rb_reset(&br->host_rx_q);
+}
+
+uint32_t tb376fc_bt_hci_bridge_tick(Tb376fcBtHciBridge *br, uint64_t now_ms) {
+    if (!br) return 0u;
+    br->last_tick_ms = now_ms;
+    br->has_tick_ms = 1u;
+    if (br->le_establishing_hdl == 0xFFFFu) {
+        br->le_est_timer_armed = 0u;
+        br->le_est_start_ms = 0ull;
+        return 0u;
+    }
+    if (br->le_est_timer_armed == 0u) {
+        br->le_est_start_ms = now_ms;
+        br->le_est_timer_armed = 1u;
+        return 0u;
+    }
+    if (now_ms >= br->le_est_start_ms &&
+        (now_ms - br->le_est_start_ms) >= TB376FC_BT_LE_EST_TIMEOUT_MS) {
+        const uint16_t expired_hdl = br->le_establishing_hdl;
+        if (br->diag_log_budget > 0u) {
+            br->diag_log_budget--;
+            BrStrBuf sb;
+            sb_init(&sb);
+            sb_puts(&sb, "[tb376fc-bt][diag] expire stale le_est hdl=0x");
+            sb_puthex(&sb, expired_hdl, 4u);
+            br_emit_log(br, sb.buf);
+        }
+        finish_le_establishing(br, expired_hdl);
+        return 1u;
+    }
+    return 0u;
 }
 
 uint32_t tb376fc_bt_hci_bridge_uart_tx_avail(const Tb376fcBtHciBridge *br) {
@@ -5782,6 +6001,7 @@ uint32_t tb376fc_bt_hci_bridge_sco_cts_abort(Tb376fcBtHciBridge *br) {
     br->sco_cts_aborted_count = saved;
     br->sco_active_count = 0u;
     br_zero(br->sco_active_hdls, sizeof(br->sco_active_hdls));
+    br_zero(br->sco_peer_bd, sizeof(br->sco_peer_bd));
     br_zero(br->sco_tx_air_len, sizeof(br->sco_tx_air_len));
     br_zero(br->sco_rx_air_len, sizeof(br->sco_rx_air_len));
     br_zero(br->sco_tx_host_len, sizeof(br->sco_tx_host_len));
