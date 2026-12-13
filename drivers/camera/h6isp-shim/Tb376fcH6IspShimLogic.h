@@ -342,6 +342,89 @@ static inline int tb376fc_ptx_should_drop_stale(Tb376fcPtxDropState *st,
     return 0;
 }
 
+/* Non-Apple-FDR CoreRepairCore XPC suppression for TB376FC:
+ * On SM8735P (no Apple FDR/SEP/Savage camera calibration), CMCapture's
+ * _FigCaptureDeviceCoreRepairStatusesByKeys() calls _CRGetComponentState() ->
+ * synchronous NSXPCConnection("com.apple.CoreRepairCoreXPCService"), which stalls
+ * for ~46.8s while holding dispatch_once(&sOnceToken), deadlocking the first cold
+ * Rear AVCaptureSession start (-11819 / -11803 / -16409).
+ * Default ON (block) in BOTH verify & prod; opt-in kill-switch `tb376fc-cam-corerepair=1`. */
+static inline int tb376fc_cam_corerepair_disabled_for_bootargs(const char *bootargs) {
+    return tb376fc_bootargs_has_flag(bootargs, "tb376fc-cam-corerepair=1") ? 0 : 1;
+}
+
+/* Matches CoreRepairCore XPC service names (e.g. "com.apple.CoreRepairCoreXPCService"). */
+static inline int tb376fc_is_corerepair_xpc_service(const char *service_name) {
+    return tb376fc_contains_ci(service_name, "corerepaircore");
+}
+
+/* Non-Apple-AVE Movie Video Codec Policy for TB376FC:
+ * On SM8735P (no Apple AVE HW video encoder), VideoToolbox has ZERO 'hvc1'/ProRes
+ * encoders (VCPHEVCRegisterEncoder is a stub), so BWVideoCompressorNode fails
+ * VTCompressionSessionCreate('hvc1') with -12908 and drops every movie frame
+ * (0-track 2980 B .mov). H264SW.videocodec provides a real in-process software
+ * 'avc1' encoder inside cameracaptured.
+ * Default ON (disable HW-only HEVC/ProRes & route to 'avc1') in BOTH verify & prod;
+ * opt-in kill-switch `tb376fc-cam-hevc=1` restores stock HEVC/ProRes advertisement. */
+static inline int tb376fc_cam_hevc_disabled_for_bootargs(const char *bootargs) {
+    return tb376fc_bootargs_has_flag(bootargs, "tb376fc-cam-hevc=1") ? 0 : 1;
+}
+
+/* Matches HW-only video recording capability keys in FigCaptureSourceExtendedAttributes.
+ * Explicitly excludes "HEIF" (still photos) and "AVH264Settings". */
+static inline int tb376fc_is_hw_only_video_codec_attr_key(const char *key) {
+    if (!key || key[0] == '\0') {
+        return 0;
+    }
+    return (tb376fc_eq_ci(key, "HEVC") ||
+            tb376fc_eq_ci(key, "PrefersHEVC") ||
+            tb376fc_eq_ci(key, "HEVCPreferred") ||
+            tb376fc_eq_ci(key, "ProResSupported")) ? 1 : 0;
+}
+
+/* Matches AVVideoCodecKey strings that require missing Apple AVE hardware encoders. */
+static inline int tb376fc_is_unsupported_hw_video_codec(const char *codec) {
+    if (!codec || codec[0] == '\0') {
+        return 0;
+    }
+    return (tb376fc_eq_ci(codec, "hvc1") ||
+            tb376fc_eq_ci(codec, "hev1") ||
+            tb376fc_eq_ci(codec, "hevc") ||
+            tb376fc_eq_ci(codec, "muxa") ||
+            tb376fc_eq_ci(codec, "apch") ||
+            tb376fc_eq_ci(codec, "apcn") ||
+            tb376fc_eq_ci(codec, "apcs") ||
+            tb376fc_eq_ci(codec, "apco") ||
+            tb376fc_eq_ci(codec, "ap4h") ||
+            tb376fc_eq_ci(codec, "ap4x") ||
+            tb376fc_eq_ci(codec, "aprn") ||
+            tb376fc_eq_ci(codec, "aprh")) ? 1 : 0;
+}
+
+/* Matches HEVC ProfileLevel strings (e.g. "HEVC_Main_AutoLevel") incompatible with H264SW. */
+static inline int tb376fc_is_hevc_profile_level(const char *profile) {
+    return tb376fc_contains_ci(profile, "hevc");
+}
+
+/* Matches VideoToolbox encoderSpecification keys that forbid software H264SW encoding. */
+static inline int tb376fc_is_hw_only_encoder_spec_key(const char *key) {
+    if (!key || key[0] == '\0') {
+        return 0;
+    }
+    return (tb376fc_eq_ci(key, "RequireHardwareAcceleratedVideoEncoder") ||
+            tb376fc_eq_ci(key, "EncoderID") ||
+            tb376fc_eq_ci(key, "RequireParavirtualizedEncoder")) ? 1 : 0;
+}
+
+/* Matches HEVC-only video settings keys dropped when rewriting codec to "avc1". */
+static inline int tb376fc_is_hevc_only_video_setting_key(const char *key) {
+    if (!key || key[0] == '\0') {
+        return 0;
+    }
+    return (tb376fc_eq_ci(key, "AVVideoHEVCLookaheadFrames") ||
+            tb376fc_eq_ci(key, "AVVideoHEVCExtraRetainedBufferCount")) ? 1 : 0;
+}
+
 #ifdef __cplusplus
 }
 #endif

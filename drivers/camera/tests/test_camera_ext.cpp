@@ -3218,6 +3218,94 @@ static void test_safe_raw_copy_prealloc_and_prefault() {
     std::printf("  [PASS] Suite 21: safeRawCopy pre-allocation sizing & page pre-fault helper (aligned/unaligned/overflow/12.5MB)\n");
 }
 
+// ============================================================================
+// Suite 22: CoreRepairCore XPC cold-start deadlock suppression policy & matcher
+// ============================================================================
+static void test_corerepair_xpc_suppression() {
+    // 1. Default ON (disabled=1) in BOTH verify & prod; ONLY exact `tb376fc-cam-corerepair=1` re-enables.
+    CHECK(tb376fc_cam_corerepair_disabled_for_bootargs(nullptr) == 1);
+    CHECK(tb376fc_cam_corerepair_disabled_for_bootargs("") == 1);
+    CHECK(tb376fc_cam_corerepair_disabled_for_bootargs("serial=0 tb376fc-cam=7") == 1);
+    CHECK(tb376fc_cam_corerepair_disabled_for_bootargs("tb376fc-cam-corerepair=0") == 1);
+    CHECK(tb376fc_cam_corerepair_disabled_for_bootargs("tb376fc-cam-corerepair=10") == 1);
+    CHECK(tb376fc_cam_corerepair_disabled_for_bootargs("no-tb376fc-cam-corerepair=1") == 1);
+    CHECK(tb376fc_cam_corerepair_disabled_for_bootargs("tb376fc-cam-corerepair=1") == 0);
+    CHECK(tb376fc_cam_corerepair_disabled_for_bootargs("serial=0 tb376fc-cam-corerepair=1 tum=n") == 0);
+
+    // 2. Service name matcher catches CoreRepairCoreXPCService case-insensitively without false positives.
+    CHECK(tb376fc_is_corerepair_xpc_service("com.apple.CoreRepairCoreXPCService") == 1);
+    CHECK(tb376fc_is_corerepair_xpc_service("com.apple.corerepaircore.helper") == 1);
+    CHECK(tb376fc_is_corerepair_xpc_service("COREREPAIRCORE") == 1);
+    CHECK(tb376fc_is_corerepair_xpc_service(nullptr) == 0);
+    CHECK(tb376fc_is_corerepair_xpc_service("") == 0);
+    CHECK(tb376fc_is_corerepair_xpc_service("com.apple.cmio.registerassistantservice") == 0);
+    CHECK(tb376fc_is_corerepair_xpc_service("com.apple.coremedia.videocompressor") == 0);
+    CHECK(tb376fc_is_corerepair_xpc_service("com.apple.CoreRepairKit") == 0);
+
+    std::printf("  [PASS] Suite 22: CoreRepairCore XPC cold-start deadlock suppression policy & service matcher\n");
+}
+
+// ============================================================================
+// Suite 23: Non-Apple-AVE Movie Video Codec Fallback (HEVC/ProRes -> SW H.264)
+// ============================================================================
+static void test_movie_sw_h264_codec_fallback() {
+    // 1. Default ON (hevc_disabled=1) in BOTH verify & prod; ONLY exact `tb376fc-cam-hevc=1` re-enables.
+    CHECK(tb376fc_cam_hevc_disabled_for_bootargs(nullptr) == 1);
+    CHECK(tb376fc_cam_hevc_disabled_for_bootargs("") == 1);
+    CHECK(tb376fc_cam_hevc_disabled_for_bootargs("serial=0 tb376fc-cam=7") == 1);
+    CHECK(tb376fc_cam_hevc_disabled_for_bootargs("tb376fc-cam-hevc=0") == 1);
+    CHECK(tb376fc_cam_hevc_disabled_for_bootargs("tb376fc-cam-hevc=10") == 1);
+    CHECK(tb376fc_cam_hevc_disabled_for_bootargs("no-tb376fc-cam-hevc=1") == 1);
+    CHECK(tb376fc_cam_hevc_disabled_for_bootargs("tb376fc-cam-hevc=1") == 0);
+    CHECK(tb376fc_cam_hevc_disabled_for_bootargs("serial=0 tb376fc-cam-hevc=1 tum=n") == 0);
+
+    // 2. HW-only capability attribute keys: scrubs HEVC/PrefersHEVC/ProResSupported, preserves HEIF & AVH264Settings.
+    CHECK(tb376fc_is_hw_only_video_codec_attr_key("HEVC") == 1);
+    CHECK(tb376fc_is_hw_only_video_codec_attr_key("PrefersHEVC") == 1);
+    CHECK(tb376fc_is_hw_only_video_codec_attr_key("HEVCPreferred") == 1);
+    CHECK(tb376fc_is_hw_only_video_codec_attr_key("ProResSupported") == 1);
+    CHECK(tb376fc_is_hw_only_video_codec_attr_key("prefershevc") == 1);
+    CHECK(tb376fc_is_hw_only_video_codec_attr_key("HEIF") == 0);
+    CHECK(tb376fc_is_hw_only_video_codec_attr_key("AVH264Settings") == 0);
+    CHECK(tb376fc_is_hw_only_video_codec_attr_key("AVHEVCSettings") == 0);
+    CHECK(tb376fc_is_hw_only_video_codec_attr_key("DeviceType") == 0);
+    CHECK(tb376fc_is_hw_only_video_codec_attr_key(nullptr) == 0);
+    CHECK(tb376fc_is_hw_only_video_codec_attr_key("") == 0);
+
+    // 3. Unsupported HW-only AVVideoCodecKey strings -> rewritten to "avc1"; H.264/JPEG preserved.
+    for (const char *c : {"hvc1", "HVC1", "hev1", "hevc", "muxa",
+                          "apch", "apcn", "apcs", "apco", "ap4h", "ap4x", "aprn", "aprh"}) {
+        CHECK(tb376fc_is_unsupported_hw_video_codec(c) == 1);
+    }
+    for (const char *ok : {"avc1", "AVC1", "jpeg", "mp4v", "mjp2", "", static_cast<const char *>(nullptr)}) {
+        CHECK(tb376fc_is_unsupported_hw_video_codec(ok) == 0);
+    }
+
+    // 4. HEVC ProfileLevel detection (strips HEVC_*, preserves H264_*).
+    CHECK(tb376fc_is_hevc_profile_level("HEVC_Main_AutoLevel") == 1);
+    CHECK(tb376fc_is_hevc_profile_level("HEVC_Main10_AutoLevel") == 1);
+    CHECK(tb376fc_is_hevc_profile_level("hevc_main_3_1") == 1);
+    CHECK(tb376fc_is_hevc_profile_level("H264_High_AutoLevel") == 0);
+    CHECK(tb376fc_is_hevc_profile_level("H264_Main_AutoLevel") == 0);
+    CHECK(tb376fc_is_hevc_profile_level("H264_Baseline_AutoLevel") == 0);
+    CHECK(tb376fc_is_hevc_profile_level(nullptr) == 0);
+
+    // 5. HW-only VideoToolbox encoderSpecification keys & HEVC-only video settings keys.
+    CHECK(tb376fc_is_hw_only_encoder_spec_key("RequireHardwareAcceleratedVideoEncoder") == 1);
+    CHECK(tb376fc_is_hw_only_encoder_spec_key("EncoderID") == 1);
+    CHECK(tb376fc_is_hw_only_encoder_spec_key("RequireParavirtualizedEncoder") == 1);
+    CHECK(tb376fc_is_hw_only_encoder_spec_key("EnableHardwareAcceleratedVideoEncoder") == 0);
+    CHECK(tb376fc_is_hw_only_encoder_spec_key(nullptr) == 0);
+
+    CHECK(tb376fc_is_hevc_only_video_setting_key("AVVideoHEVCLookaheadFrames") == 1);
+    CHECK(tb376fc_is_hevc_only_video_setting_key("AVVideoHEVCExtraRetainedBufferCount") == 1);
+    CHECK(tb376fc_is_hevc_only_video_setting_key("AVVideoWidthKey") == 0);
+    CHECK(tb376fc_is_hevc_only_video_setting_key("AVVideoCodecKey") == 0);
+    CHECK(tb376fc_is_hevc_only_video_setting_key(nullptr) == 0);
+
+    std::printf("  [PASS] Suite 23: Non-Apple-AVE Movie Video Codec fallback (HEVC/ProRes -> SW H.264) policy & matchers\n");
+}
+
 } // namespace
 
 int main() {
@@ -3242,6 +3330,8 @@ int main() {
     test_zero_ane_vfx_disable_policy_and_matchers();
     test_ptx_stale_frame_drop_guard();
     test_safe_raw_copy_prealloc_and_prefault();
-    std::printf("PASS [test_camera_ext] checks=%d all 21 suites green (ASan+UBSan)\n", g_checks);
+    test_corerepair_xpc_suppression();
+    test_movie_sw_h264_codec_fallback();
+    std::printf("PASS [test_camera_ext] checks=%d all 23 suites green (ASan+UBSan)\n", g_checks);
     return 0;
 }

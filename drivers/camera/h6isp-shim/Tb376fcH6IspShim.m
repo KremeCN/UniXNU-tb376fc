@@ -63,6 +63,10 @@ typedef void (*Tb376fcIqLiveFn)(id, SEL, long long, id, id);
 typedef BOOL (*Tb376fcGraphStartFn)(id, SEL, id *);
 typedef void (*Tb376fcRenderSbufFn)(id, SEL, void *, id);
 typedef void (*Tb376fcSetBoolFn)(id, SEL, BOOL);
+typedef id (*Tb376fcXpcInitSvcFn)(id, SEL, id);
+typedef void (*Tb376fcSetObjFn)(id, SEL, id);
+typedef id (*Tb376fcGetObjFn)(id, SEL);
+typedef id (*Tb376fcVcompInitFn)(id, SEL, id, BOOL, BOOL, float, BOOL, int, id);
 
 typedef struct Tb376fcCMTime {
     int64_t  value;
@@ -99,6 +103,10 @@ static Tb376fcGraphStartFn g_orig_graph_start = NULL;
 static Tb376fcRenderSbufFn g_orig_iq_render = NULL;
 static Tb376fcRenderSbufFn g_orig_rq_render = NULL;
 static Tb376fcRenderSbufFn g_orig_ptn_render = NULL;
+static Tb376fcXpcInitSvcFn g_orig_xpc_init_svc = NULL;
+static Tb376fcSetObjFn g_orig_movie_set_vid_settings = NULL;
+static Tb376fcGetObjFn g_orig_movie_get_vid_settings = NULL;
+static Tb376fcVcompInitFn g_orig_vcomp_init = NULL;
 static ptrdiff_t g_default_fn_ivar_offset = -1;
 static ptrdiff_t g_conn_udt_ivar_offset = -1;
 static ptrdiff_t g_conn_src_ivar_offset = -1;
@@ -108,6 +116,8 @@ static int g_hook_installed = 0;
 static int g_e2e_diag_enabled = 0;
 static int g_vfx_disabled = 1;
 static int g_drop_stale_enabled = 1;
+static int g_corerepair_disabled = 1;
+static int g_hevc_disabled = 1;
 static uint32_t g_strip_comp_logs = 0;
 static uint32_t g_remap_fmt_logs = 0;
 static uint32_t g_ptn_lossy_logs = 0;
@@ -118,10 +128,14 @@ static uint32_t g_fmt_union_logs = 0;
 static uint32_t g_graph_logs = 0;
 static uint32_t g_sink_logs = 0;
 static uint32_t g_ptx_logs = 0;
+static uint32_t g_corerepair_skip_logs = 0;
+static uint32_t g_hevc_rewrite_logs = 0;
 static int g_e2e_log_mode = 0; /* 0=sysctl, 1=IOKit SEL_E2E_LOG, 2=disabled */
 static uint32_t g_iokit_open_fails = 0;
 static char g_patched_attrs_assoc_key = 0;
 static os_unfair_lock g_patched_attrs_lock = OS_UNFAIR_LOCK_INIT;
+static char g_movie_vidsettings_assoc_key = 0;
+static os_unfair_lock g_movie_vidsettings_lock = OS_UNFAIR_LOCK_INIT;
 
 /* Runtime-loaded IOKit symbols for strict 0 mW TB376FC_CAM_SEL_E2E_LOG (selector 6)
  * fallback when cameracaptured Seatbelt blocks sysctlbyname("kern.tb376fc_e2e_log").
@@ -684,6 +698,61 @@ static unsigned long tb376fc_scrub_vfx_dict(id mutDict) {
     return scrubbed;
 }
 
+/* Scrub HW-only HEVC/ProRes capability flags ("HEVC", "PrefersHEVC", "HEVCPreferred",
+ * "ProResSupported") to @NO in a mutable attributesDictionary so AVCaptureMovieFileOutput
+ * and Camera.app advertise and default to software-backed H.264 ("avc1"). */
+static unsigned long tb376fc_scrub_hw_video_codec_attrs(id mutDict) {
+    if (!g_hevc_disabled || mutDict == nil) {
+        return 0UL;
+    }
+    Class numCls = objc_getClass("NSNumber");
+    if (!numCls) {
+        return 0UL;
+    }
+    id keys = ((id (*)(id, SEL))objc_msgSend)(mutDict, sel_registerName("allKeys"));
+    if (keys == nil) {
+        return 0UL;
+    }
+    SEL selCount  = sel_registerName("count");
+    SEL selObjAt  = sel_registerName("objectAtIndex:");
+    SEL selResp   = sel_registerName("respondsToSelector:");
+    SEL selUtf8   = sel_registerName("UTF8String");
+    SEL selObjKey = sel_registerName("objectForKey:");
+    SEL selIsKind = sel_registerName("isKindOfClass:");
+    SEL selIntVal = sel_registerName("intValue");
+    SEL selSetObj = sel_registerName("setObject:forKey:");
+    const unsigned long n = ((unsigned long (*)(id, SEL))objc_msgSend)(keys, selCount);
+    id numNo = nil;
+    unsigned long scrubbed = 0UL;
+    for (unsigned long i = 0UL; i < n; ++i) {
+        id k = ((id (*)(id, SEL, unsigned long))objc_msgSend)(keys, selObjAt, i);
+        if (k == nil || !((BOOL (*)(id, SEL, SEL))objc_msgSend)(k, selResp, selUtf8)) {
+            continue;
+        }
+        const char *ks = ((const char *(*)(id, SEL))objc_msgSend)(k, selUtf8);
+        if (!tb376fc_is_hw_only_video_codec_attr_key(ks)) {
+            continue;
+        }
+        id v = ((id (*)(id, SEL, id))objc_msgSend)(mutDict, selObjKey, k);
+        if (v != nil &&
+            ((BOOL (*)(id, SEL, Class))objc_msgSend)(v, selIsKind, numCls) &&
+            ((int (*)(id, SEL))objc_msgSend)(v, selIntVal) != 0) {
+            if (numNo == nil) {
+                id a = ((id (*)(id, SEL))objc_msgSend)((id)numCls, sel_registerName("alloc"));
+                if (a != nil) {
+                    numNo = ((id (*)(id, SEL, BOOL))objc_msgSend)(a, sel_registerName("initWithBool:"), NO);
+                }
+            }
+            if (numNo != nil) {
+                ((void (*)(id, SEL, id, id))objc_msgSend)(mutDict, selSetObj, numNo, k);
+                scrubbed += 1UL;
+            }
+        }
+    }
+    tb376fc_objc_release(numNo);
+    return scrubbed;
+}
+
 static int tb376fc_uid_is_tb376fc(id uidObj) {
     if (uidObj == nil) {
         return 0;
@@ -744,6 +813,7 @@ static id tb376fc_ext_attrs_dict_hook(id self, SEL _cmd) {
     tb376fc_objc_release(kDevType);
     tb376fc_objc_release(vBuiltIn);
     const unsigned long vfxScrub = tb376fc_scrub_vfx_dict(mut);
+    const unsigned long hevcScrub = tb376fc_scrub_hw_video_codec_attrs(mut);
 
     id immCopy = ((id (*)(id, SEL))objc_msgSend)(mut, sel_registerName("copy"));
     tb376fc_objc_release(mut);
@@ -767,8 +837,8 @@ static id tb376fc_ext_attrs_dict_hook(id self, SEL _cmd) {
     const uint32_t logIdx = __atomic_fetch_add(&g_devtype_logs, 1U, __ATOMIC_RELAXED);
     if (logIdx < 8U) {
         char line[96];
-        snprintf(line, sizeof(line), "h6isp devtype #%u pos=%d 15->%d vfx=%lu",
-                 logIdx + 1U, pos, targetDevType, vfxScrub);
+        snprintf(line, sizeof(line), "h6isp devtype #%u pos=%d 15->%d vfx=%lu hevc=%lu",
+                 logIdx + 1U, pos, targetDevType, vfxScrub, hevcScrub);
         tb376fc_h6isp_log(line);
     }
     return immCopy;
@@ -1425,6 +1495,333 @@ static void tb376fc_hook_vfx_class(Class cls, int is_config, unsigned *out_get, 
     free(mlist);
 }
 
+/* ============================================================================
+ * CoreRepairCore XPC Deadlock Suppression (default ON in verify & prod;
+ * opt-in kill-switch `tb376fc-cam-corerepair=1`):
+ *   Blocks synchronous NSXPCConnection("com.apple.CoreRepairCoreXPCService")
+ *   from _FigCaptureDeviceCoreRepairStatusesByKeys -> _CRGetComponentState,
+ *   which otherwise stalls for ~46.8s under dispatch_once on non-Apple-FDR
+ *   hardware and deadlocks the first cold Rear AVCaptureSession (-11819/-11803).
+ *   -[NSXPCConnection dealloc] is verified nil-safe for freshly alloc'd objects,
+ *   and _CRGetComponentState handles nil NSXPCConnection cleanly (returns 0).
+ * ============================================================================ */
+static id tb376fc_xpc_init_svc_hook(id self, SEL _cmd, id serviceName) {
+    if (g_corerepair_disabled && serviceName != nil) {
+        SEL selUtf8 = sel_registerName("UTF8String");
+        if (tb376fc_responds(serviceName, selUtf8)) {
+            const char *name = ((const char *(*)(id, SEL))objc_msgSend)(serviceName, selUtf8);
+            if (tb376fc_is_corerepair_xpc_service(name)) {
+                const uint32_t logIdx = __atomic_fetch_add(&g_corerepair_skip_logs, 1U, __ATOMIC_RELAXED);
+                if (logIdx < 4U) {
+                    char line[128];
+                    snprintf(line, sizeof(line), "h6isp xpc_skip #%u svc=%.64s", logIdx + 1U, name);
+                    tb376fc_h6isp_log(line);
+                }
+                tb376fc_objc_release(self);
+                return nil;
+            }
+        }
+    }
+    return g_orig_xpc_init_svc ? g_orig_xpc_init_svc(self, _cmd, serviceName) : nil;
+}
+
+/* ============================================================================
+ * Movie Recording SW H.264 Fallback Sanitizer (default ON in verify & prod;
+ * opt-in kill-switch `tb376fc-cam-hevc=1`):
+ *   Layer 1 (above + FigCaptureSourceAttributes getters): disables HEVC/ProRes
+ *   capability advertisement so AVCaptureMovieFileOutput & Camera.app choose
+ *   "avc1" + Apple's AVH264Settings natively.
+ *   Layer 2 (below): sanitizes FigCaptureMovieFileRecordingSettings and
+ *   BWVideoCompressorNode compressionSettings if any caller explicitly requests
+ *   an AVE-only codec ("hvc1"/"hev1"/ProRes), an HEVC ProfileLevel, or a
+ *   hardware-only encoderSpecification key, routing cleanly to H264SW ("avc1").
+ *   Returns +1 retained immutable NSDictionary when modified, or nil when clean.
+ * ============================================================================ */
+static id tb376fc_copy_sanitized_video_settings_depth(id dict, int depth, int *outChanged) {
+    if (outChanged) {
+        *outChanged = 0;
+    }
+    if (!g_hevc_disabled || dict == nil || depth > 1) {
+        return nil;
+    }
+    Class dictCls = objc_getClass("NSDictionary");
+    if (!dictCls) {
+        return nil;
+    }
+    SEL selIsKind = sel_registerName("isKindOfClass:");
+    if (!((BOOL (*)(id, SEL, Class))objc_msgSend)(dict, selIsKind, dictCls)) {
+        return nil;
+    }
+
+    SEL selObjKey  = sel_registerName("objectForKey:");
+    SEL selUtf8    = sel_registerName("UTF8String");
+    SEL selCount   = sel_registerName("count");
+    SEL selObjAt   = sel_registerName("objectAtIndex:");
+    SEL selAllKeys = sel_registerName("allKeys");
+    SEL selSetObj  = sel_registerName("setObject:forKey:");
+    SEL selRemKey  = sel_registerName("removeObjectForKey:");
+
+    id kCodec = tb376fc_make_nsstr("AVVideoCodecKey");
+    id kComp  = tb376fc_make_nsstr("AVVideoCompressionPropertiesKey");
+    id kEnc   = tb376fc_make_nsstr("AVVideoEncoderSpecificationKey");
+    id kProf  = tb376fc_make_nsstr("ProfileLevel");
+
+    int rewriteCodec = 0;
+    if (kCodec != nil) {
+        id codecVal = ((id (*)(id, SEL, id))objc_msgSend)(dict, selObjKey, kCodec);
+        if (codecVal != nil && tb376fc_responds(codecVal, selUtf8)) {
+            const char *cs = ((const char *(*)(id, SEL))objc_msgSend)(codecVal, selUtf8);
+            if (tb376fc_is_unsupported_hw_video_codec(cs)) {
+                rewriteCodec = 1;
+            }
+        }
+    }
+
+    int stripProfile = 0;
+    id compProps = (kComp != nil) ? ((id (*)(id, SEL, id))objc_msgSend)(dict, selObjKey, kComp) : nil;
+    if (compProps != nil && ((BOOL (*)(id, SEL, Class))objc_msgSend)(compProps, selIsKind, dictCls) &&
+        kProf != nil) {
+        id profVal = ((id (*)(id, SEL, id))objc_msgSend)(compProps, selObjKey, kProf);
+        if (profVal != nil && tb376fc_responds(profVal, selUtf8)) {
+            const char *ps = ((const char *(*)(id, SEL))objc_msgSend)(profVal, selUtf8);
+            if (tb376fc_is_hevc_profile_level(ps)) {
+                stripProfile = 1;
+            }
+        }
+    }
+
+    int stripEncSpec = 0;
+    id encSpec = (kEnc != nil) ? ((id (*)(id, SEL, id))objc_msgSend)(dict, selObjKey, kEnc) : nil;
+    if (encSpec != nil && ((BOOL (*)(id, SEL, Class))objc_msgSend)(encSpec, selIsKind, dictCls)) {
+        id specKeys = ((id (*)(id, SEL))objc_msgSend)(encSpec, selAllKeys);
+        const unsigned long sn = specKeys ? ((unsigned long (*)(id, SEL))objc_msgSend)(specKeys, selCount) : 0UL;
+        for (unsigned long i = 0UL; i < sn; ++i) {
+            id sk = ((id (*)(id, SEL, unsigned long))objc_msgSend)(specKeys, selObjAt, i);
+            if (sk != nil && tb376fc_responds(sk, selUtf8)) {
+                const char *ks = ((const char *(*)(id, SEL))objc_msgSend)(sk, selUtf8);
+                if (tb376fc_is_hw_only_encoder_spec_key(ks)) {
+                    stripEncSpec = 1;
+                    break;
+                }
+            }
+        }
+    }
+
+    id mut = nil;
+    int anyChanged = (rewriteCodec || stripProfile || stripEncSpec) ? 1 : 0;
+
+    if (depth == 0) {
+        id topKeys = ((id (*)(id, SEL))objc_msgSend)(dict, selAllKeys);
+        const unsigned long tn = topKeys ? ((unsigned long (*)(id, SEL))objc_msgSend)(topKeys, selCount) : 0UL;
+        for (unsigned long i = 0UL; i < tn; ++i) {
+            id tk = ((id (*)(id, SEL, unsigned long))objc_msgSend)(topKeys, selObjAt, i);
+            if (tk == nil) continue;
+            if (tb376fc_responds(tk, selUtf8)) {
+                const char *tks = ((const char *(*)(id, SEL))objc_msgSend)(tk, selUtf8);
+                if (tb376fc_eq_ci(tks, "AVVideoCompressionPropertiesKey") ||
+                    tb376fc_eq_ci(tks, "AVVideoEncoderSpecificationKey")) {
+                    continue;
+                }
+            }
+            id tv = ((id (*)(id, SEL, id))objc_msgSend)(dict, selObjKey, tk);
+            if (tv != nil && ((BOOL (*)(id, SEL, Class))objc_msgSend)(tv, selIsKind, dictCls)) {
+                int subChanged = 0;
+                id subSan = tb376fc_copy_sanitized_video_settings_depth(tv, 1, &subChanged);
+                if (subChanged && subSan != nil) {
+                    if (mut == nil) {
+                        mut = ((id (*)(id, SEL))objc_msgSend)(dict, sel_registerName("mutableCopy"));
+                    }
+                    if (mut != nil) {
+                        ((void (*)(id, SEL, id, id))objc_msgSend)(mut, selSetObj, subSan, tk);
+                        anyChanged = 1;
+                    }
+                }
+                tb376fc_objc_release(subSan);
+            }
+        }
+    }
+
+    if (!anyChanged) {
+        tb376fc_objc_release(kCodec);
+        tb376fc_objc_release(kComp);
+        tb376fc_objc_release(kEnc);
+        tb376fc_objc_release(kProf);
+        tb376fc_objc_release(mut);
+        return nil;
+    }
+
+    if (mut == nil) {
+        mut = ((id (*)(id, SEL))objc_msgSend)(dict, sel_registerName("mutableCopy"));
+    }
+    if (mut == nil) {
+        tb376fc_objc_release(kCodec);
+        tb376fc_objc_release(kComp);
+        tb376fc_objc_release(kEnc);
+        tb376fc_objc_release(kProf);
+        return nil;
+    }
+
+    if (rewriteCodec && kCodec != nil) {
+        id avcStr = tb376fc_make_nsstr("avc1");
+        if (avcStr != nil) {
+            ((void (*)(id, SEL, id, id))objc_msgSend)(mut, selSetObj, avcStr, kCodec);
+            tb376fc_objc_release(avcStr);
+        }
+        id mutKeys = ((id (*)(id, SEL))objc_msgSend)(mut, selAllKeys);
+        const unsigned long mn = mutKeys ? ((unsigned long (*)(id, SEL))objc_msgSend)(mutKeys, selCount) : 0UL;
+        for (unsigned long i = 0UL; i < mn; ++i) {
+            id mk = ((id (*)(id, SEL, unsigned long))objc_msgSend)(mutKeys, selObjAt, i);
+            if (mk != nil && tb376fc_responds(mk, selUtf8)) {
+                const char *mks = ((const char *(*)(id, SEL))objc_msgSend)(mk, selUtf8);
+                if (tb376fc_is_hevc_only_video_setting_key(mks)) {
+                    ((void (*)(id, SEL, id))objc_msgSend)(mut, selRemKey, mk);
+                }
+            }
+        }
+    }
+
+    if (stripProfile && compProps != nil && kComp != nil && kProf != nil) {
+        id mutComp = ((id (*)(id, SEL))objc_msgSend)(compProps, sel_registerName("mutableCopy"));
+        if (mutComp != nil) {
+            ((void (*)(id, SEL, id))objc_msgSend)(mutComp, selRemKey, kProf);
+            id immComp = ((id (*)(id, SEL))objc_msgSend)(mutComp, sel_registerName("copy"));
+            tb376fc_objc_release(mutComp);
+            if (immComp != nil) {
+                ((void (*)(id, SEL, id, id))objc_msgSend)(mut, selSetObj, immComp, kComp);
+                tb376fc_objc_release(immComp);
+            }
+        }
+    }
+
+    if (stripEncSpec && encSpec != nil && kEnc != nil) {
+        id mutSpec = ((id (*)(id, SEL))objc_msgSend)(encSpec, sel_registerName("mutableCopy"));
+        if (mutSpec != nil) {
+            id specKeys = ((id (*)(id, SEL))objc_msgSend)(encSpec, selAllKeys);
+            const unsigned long sn = specKeys ? ((unsigned long (*)(id, SEL))objc_msgSend)(specKeys, selCount) : 0UL;
+            for (unsigned long i = 0UL; i < sn; ++i) {
+                id sk = ((id (*)(id, SEL, unsigned long))objc_msgSend)(specKeys, selObjAt, i);
+                if (sk != nil && tb376fc_responds(sk, selUtf8)) {
+                    const char *ks = ((const char *(*)(id, SEL))objc_msgSend)(sk, selUtf8);
+                    if (tb376fc_is_hw_only_encoder_spec_key(ks)) {
+                        ((void (*)(id, SEL, id))objc_msgSend)(mutSpec, selRemKey, sk);
+                    }
+                }
+            }
+            id immSpec = ((id (*)(id, SEL))objc_msgSend)(mutSpec, sel_registerName("copy"));
+            tb376fc_objc_release(mutSpec);
+            if (immSpec != nil) {
+                ((void (*)(id, SEL, id, id))objc_msgSend)(mut, selSetObj, immSpec, kEnc);
+                tb376fc_objc_release(immSpec);
+            }
+        }
+    }
+
+    id imm = ((id (*)(id, SEL))objc_msgSend)(mut, sel_registerName("copy"));
+    tb376fc_objc_release(mut);
+    tb376fc_objc_release(kCodec);
+    tb376fc_objc_release(kComp);
+    tb376fc_objc_release(kEnc);
+    tb376fc_objc_release(kProf);
+    if (imm != nil && outChanged) {
+        *outChanged = 1;
+    }
+    return imm; /* +1 */
+}
+
+static id tb376fc_copy_sanitized_video_settings(id dict, int *outChanged) {
+    return tb376fc_copy_sanitized_video_settings_depth(dict, 0, outChanged);
+}
+
+static void tb376fc_movie_set_video_settings_hook(id self, SEL _cmd, id settings) {
+    int changed = 0;
+    id sanitized = tb376fc_copy_sanitized_video_settings(settings, &changed);
+    if (changed && sanitized != nil) {
+        const uint32_t logIdx = __atomic_fetch_add(&g_hevc_rewrite_logs, 1U, __ATOMIC_RELAXED);
+        if (logIdx < 8U) {
+            char line[96];
+            snprintf(line, sizeof(line), "h6isp movie_set_vid #%u -> avc1", logIdx + 1U);
+            tb376fc_h6isp_log(line);
+        }
+        if (g_orig_movie_set_vid_settings) {
+            g_orig_movie_set_vid_settings(self, _cmd, sanitized);
+        }
+        tb376fc_objc_release(sanitized);
+        return;
+    }
+    tb376fc_objc_release(sanitized);
+    if (g_orig_movie_set_vid_settings) {
+        g_orig_movie_set_vid_settings(self, _cmd, settings);
+    }
+}
+
+static id tb376fc_movie_get_video_settings_hook(id self, SEL _cmd) {
+    id origDict = g_orig_movie_get_vid_settings ? g_orig_movie_get_vid_settings(self, _cmd) : nil;
+    if (origDict == nil || !g_hevc_disabled) {
+        return origDict;
+    }
+    int changed = 0;
+    id sanitized = tb376fc_copy_sanitized_video_settings(origDict, &changed);
+    if (!changed || sanitized == nil) {
+        tb376fc_objc_release(sanitized);
+        return origDict;
+    }
+    /* Write-once associated cache for XPC-decoded settings that bypassed setVideoSettings:. */
+    os_unfair_lock_lock(&g_movie_vidsettings_lock);
+    id existing = objc_getAssociatedObject(self, &g_movie_vidsettings_assoc_key);
+    if (existing != nil) {
+        os_unfair_lock_unlock(&g_movie_vidsettings_lock);
+        tb376fc_objc_release(sanitized);
+        return existing;
+    }
+    objc_setAssociatedObject(self, &g_movie_vidsettings_assoc_key, sanitized, OBJC_ASSOCIATION_RETAIN);
+    os_unfair_lock_unlock(&g_movie_vidsettings_lock);
+    tb376fc_objc_release(sanitized);
+    const uint32_t logIdx = __atomic_fetch_add(&g_hevc_rewrite_logs, 1U, __ATOMIC_RELAXED);
+    if (logIdx < 8U) {
+        char line[96];
+        snprintf(line, sizeof(line), "h6isp movie_get_vid #%u -> avc1", logIdx + 1U);
+        tb376fc_h6isp_log(line);
+    }
+    return sanitized;
+}
+
+static id tb376fc_vcomp_init_hook(id self,
+                                  SEL _cmd,
+                                  id compressionSettings,
+                                  BOOL overCaptureEnabled,
+                                  BOOL stereoVideoCompressionEnabled,
+                                  float maxVideoFrameRate,
+                                  BOOL delayedCompressorCleanupEnabled,
+                                  int maxLossyCompressionLevel,
+                                  id cameraInfoByPortType) {
+    if (!g_orig_vcomp_init) {
+        tb376fc_objc_release(self);
+        return nil;
+    }
+    int changed = 0;
+    id sanitized = tb376fc_copy_sanitized_video_settings(compressionSettings, &changed);
+    id useSettings = (changed && sanitized != nil) ? sanitized : compressionSettings;
+    if (changed && sanitized != nil) {
+        const uint32_t logIdx = __atomic_fetch_add(&g_hevc_rewrite_logs, 1U, __ATOMIC_RELAXED);
+        if (logIdx < 8U) {
+            char line[96];
+            snprintf(line, sizeof(line), "h6isp vcomp_init #%u -> avc1", logIdx + 1U);
+            tb376fc_h6isp_log(line);
+        }
+    }
+    id result = g_orig_vcomp_init(self,
+                                  _cmd,
+                                  useSettings,
+                                  overCaptureEnabled,
+                                  stereoVideoCompressionEnabled,
+                                  maxVideoFrameRate,
+                                  delayedCompressorCleanupEnabled,
+                                  maxLossyCompressionLevel,
+                                  cameraInfoByPortType);
+    tb376fc_objc_release(sanitized);
+    return result;
+}
+
 static int tb376fc_swizzle_class_own_inst(Class cls, const char *selName, IMP repl, IMP *outOrig) {
     if (!cls || !selName || !repl || !outOrig) {
         return 0;
@@ -1552,15 +1949,23 @@ static void tb376fc_h6isp_ctor(void) {
                 stackBuf[sizeof(stackBuf) - 1U] = '\0';
             }
         }
-        g_e2e_diag_enabled   = tb376fc_bootargs_has_flag(src, "tb376fc-e2e-probe=1");
-        g_vfx_disabled       = tb376fc_cam_vfx_disabled_for_bootargs(src);
-        g_drop_stale_enabled = tb376fc_cam_drop_stale_enabled_for_bootargs(src);
+        g_e2e_diag_enabled    = tb376fc_bootargs_has_flag(src, "tb376fc-e2e-probe=1");
+        g_vfx_disabled        = tb376fc_cam_vfx_disabled_for_bootargs(src);
+        g_drop_stale_enabled  = tb376fc_cam_drop_stale_enabled_for_bootargs(src);
+        g_corerepair_disabled = tb376fc_cam_corerepair_disabled_for_bootargs(src);
+        g_hevc_disabled       = tb376fc_cam_hevc_disabled_for_bootargs(src);
         if (heapBuf) {
             free(heapBuf);
         }
     }
 
-    char line[144];
+    char line[152];
+    int crHooked = 0;
+    if (g_corerepair_disabled) {
+        Class xpcCls = objc_getClass("NSXPCConnection");
+        crHooked = tb376fc_swizzle_class_own_inst(
+            xpcCls, "initWithServiceName:", (IMP)tb376fc_xpc_init_svc_hook, (IMP *)&g_orig_xpc_init_svc);
+    }
     Class reqCls = objc_getClass("BWVideoFormatRequirements");
     const int hookedFmt  = tb376fc_swizzle_inst(reqCls, "setSupportedPixelFormats:",
                                                 (IMP)tb376fc_set_supported_pixel_formats_hook, &g_orig_set_supported_fmts);
@@ -1687,6 +2092,48 @@ static void tb376fc_h6isp_ctor(void) {
         }
     }
 
+    /* Non-Apple-AVE Movie Video Codec Fallback (active in BOTH verify & prod unless
+     * opt-in kill-switch `tb376fc-cam-hevc=1`):
+     *   Layer 1: FigCaptureSourceAttributes.{hevcSupported,hevcPreferred,proResSupported} -> NO
+     *            (+ attributesDictionary scrubbing in tb376fc_ext_attrs_dict_hook).
+     *   Layer 2: FigCaptureMovieFileRecordingSettings.{setVideoSettings:,videoSettings} &
+     *            BWVideoCompressorNode.initWithCompressionSettings:... -> rewrite AVE-only codecs
+     *            to software H264SW ("avc1"). */
+    unsigned hevcAttrHooks = 0U, hevcPipeHooks = 0U;
+    if (g_hevc_disabled) {
+        Class srcAttrCls = objc_getClass("FigCaptureSourceAttributes");
+        static const char *const kHevcAttrSels[3] = {
+            "hevcSupported",
+            "hevcPreferred",
+            "proResSupported",
+        };
+        for (unsigned i = 0U; i < 3U; ++i) {
+            if (tb376fc_swizzle_inst(srcAttrCls, kHevcAttrSels[i], (IMP)tb376fc_vfx_ret_no, NULL)) {
+                hevcAttrHooks += 1U;
+            }
+        }
+        Class movieRecCls = objc_getClass("FigCaptureMovieFileRecordingSettings");
+        if (tb376fc_swizzle_class_own_inst(
+                movieRecCls, "setVideoSettings:",
+                (IMP)tb376fc_movie_set_video_settings_hook, (IMP *)&g_orig_movie_set_vid_settings)) {
+            hevcPipeHooks += 1U;
+        }
+        if (tb376fc_swizzle_class_own_inst(
+                movieRecCls, "videoSettings",
+                (IMP)tb376fc_movie_get_video_settings_hook, (IMP *)&g_orig_movie_get_vid_settings)) {
+            hevcPipeHooks += 1U;
+        }
+        Class vcompCls = objc_getClass("BWVideoCompressorNode");
+        if (tb376fc_swizzle_class_own_inst(
+                vcompCls,
+                "initWithCompressionSettings:overCaptureEnabled:stereoVideoCompressionEnabled:"
+                "maxVideoFrameRate:delayedCompressorCleanupEnabled:maxLossyCompressionLevel:"
+                "cameraInfoByPortType:",
+                (IMP)tb376fc_vcomp_init_hook, (IMP *)&g_orig_vcomp_init)) {
+            hevcPipeHooks += 1U;
+        }
+    }
+
     /* Stale-Frame Drop Guard on BWPixelTransferNode ONLY (never hooks base BWNode).
      * Active in BOTH verify & prod unless opt-out `tb376fc-cam-drop-stale=0`. */
     int ptxHooked = 0;
@@ -1719,9 +2166,10 @@ static void tb376fc_h6isp_ctor(void) {
     }
 
     snprintf(line, sizeof(line),
-             "h6isp ctor hooked off=%td fmt=%d/%d/%d lossy=0x%x remap=0x%x rot=%d/%d/%d diag=%d/%d/%d vfx=%d:%u/%u ptx=%d:%d",
+             "h6isp ctor hooked off=%td fmt=%d/%d/%d lossy=0x%x remap=0x%x rot=%d/%d/%d diag=%d/%d/%d vfx=%d:%u/%u ptx=%d:%d cr=%d:%d hevc=%d:%u/%u",
              off, hookedFmt, hookedPref, hookedAttr, hookedLossyMask, hookedRemapMask,
              hookedConn, hookedBacking, hookedAttrs, r25Graph, r25Iq, r25Rq,
-             g_vfx_disabled, vfxGet, vfxSet, g_drop_stale_enabled, ptxHooked);
+             g_vfx_disabled, vfxGet, vfxSet, g_drop_stale_enabled, ptxHooked,
+             g_corerepair_disabled, crHooked, g_hevc_disabled, hevcAttrHooks, hevcPipeHooks);
     tb376fc_h6isp_log(line);
 }
