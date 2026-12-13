@@ -1,7 +1,222 @@
+diff --git a/osfmk/vm/tb376fc_swap_guard.h b/osfmk/vm/tb376fc_swap_guard.h
+new file mode 100644
+index 0000000..9ebf359
+--- /dev/null
++++ b/osfmk/vm/tb376fc_swap_guard.h
+@@ -0,0 +1,200 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent */
++/*
++ * tb376fc_swap_guard.h — Native swap failed-creation & Jetsam/spin guard logic
++ *
++ * Pure freestanding ISO C11 (-pedantic) helpers shared directly between
++ * XNU (`osfmk/vm/vm_compressor.c`, `osfmk/vm/vm_compressor_backing_store.c`)
++ * and host ASan+UBSan tests (`tests/test_native_swap_guard.c`).
++ *
++ * Handles all three native-swap backing-store lifecycle states:
++ *   (a) Initial lazy creation before swapfile0 exists (`num_swap_files == 0`,
++ *       no creation failure recorded): allows normal lazy swapfile0 creation
++ *       without premature Jetsam kills on a healthy APFS Data volume.
++ *   (b) Failed creation cooldown (`num_swap_files == 0` after `vm_swap_create_file`
++ *       failed due to < 4 GiB APFS headroom or non-writable/RAM fallback, while
++ *       `vm_swapfile_can_be_created` is still false): reports low/out-of-space,
++ *       prevents Jetsam suppression, suppresses further swapout enqueueing, and
++ *       forces a bounded breather sleep in `vm_swap_put` so `vm_swapout_thread`
++ *       never tight-spins during the 15 s creation cooldown.
++ *   (c) Recovery once free space returns and `vm_swap_create_file` succeeds:
++ *       clears failure state and seamlessly resumes normal native swap.
++ */
++#ifndef TB376FC_SWAP_GUARD_H
++#define TB376FC_SWAP_GUARD_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#if defined(__clang__) && defined(KERNEL)
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wunsafe-buffer-usage"
++#endif
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define TB376FC_SWAP_CREATE_WAIT_MS      UINT32_C(1000)
++#define TB376FC_SWAP_COOLDOWN_BREATHER_MS UINT32_C(250)
++
++static inline bool
++tb376fc_swap_create_failed_active(
++	uint64_t last_failed_ts,
++	uint64_t last_success_ts)
++{
++	return (last_failed_ts != UINT64_C(0) && last_failed_ts >= last_success_ts);
++}
++
++static inline bool
++tb376fc_vm_swap_low_on_space(
++	int num_swap_files,
++	int num_swap_files_config,
++	bool can_be_created,
++	bool swapper_needs_unthrottle,
++	uint32_t total_segs_alloced,
++	uint32_t total_segs_used,
++	uint32_t hiwater_segs,
++	uint64_t last_failed_ts,
++	uint64_t last_success_ts)
++{
++	const bool create_failed = tb376fc_swap_create_failed_active(
++		last_failed_ts, last_success_ts);
++	const uint32_t free_segs = (total_segs_alloced >= total_segs_used)
++	    ? (total_segs_alloced - total_segs_used)
++	    : UINT32_C(0);
++
++	/*
++	 * State (b): First swapfile0 creation failed before vm_swapfile_can_be_created
++	 * was ever latched true. Report low-on-space immediately instead of falling into
++	 * the "haven't started creating swap files yet" short-circuit.
++	 */
++	if (num_swap_files <= 0 && create_failed) {
++		return true;
++	}
++
++	/* State (a): Normal pre-creation lazy state (no creation failure recorded yet). */
++	if (num_swap_files <= 0 && (!can_be_created || !swapper_needs_unthrottle)) {
++		return false;
++	}
++
++	if (free_segs < (hiwater_segs / UINT32_C(8))) {
++		if (create_failed) {
++			return true;
++		}
++		if (num_swap_files_config > 0 && num_swap_files >= num_swap_files_config) {
++			return true;
++		}
++	}
++	return false;
++}
++
++static inline bool
++tb376fc_vm_swap_out_of_space(
++	int num_swap_files,
++	int num_swap_files_config,
++	bool can_be_created,
++	bool swapper_needs_unthrottle,
++	uint32_t total_segs_alloced,
++	uint32_t total_segs_used,
++	uint32_t swapout_limit_max,
++	uint64_t last_failed_ts,
++	uint64_t last_success_ts)
++{
++	const bool create_failed = tb376fc_swap_create_failed_active(
++		last_failed_ts, last_success_ts);
++	const uint32_t free_segs = (total_segs_alloced >= total_segs_used)
++	    ? (total_segs_alloced - total_segs_used)
++	    : UINT32_C(0);
++
++	if (num_swap_files <= 0 && create_failed) {
++		return true;
++	}
++
++	if (num_swap_files <= 0 && (!can_be_created || !swapper_needs_unthrottle)) {
++		return false;
++	}
++
++	if (free_segs < swapout_limit_max) {
++		if (num_swap_files_config > 0 && num_swap_files >= num_swap_files_config) {
++			return true;
++		}
++	}
++	return false;
++}
++
++static inline bool
++tb376fc_swap_should_suppress_jetsam(
++	bool swap_is_active,
++	bool stop_compaction,
++	bool swap_low_on_space,
++	bool swap_out_of_space,
++	bool compressor_low_on_space)
++{
++	return swap_is_active &&
++	       !stop_compaction &&
++	       !swap_low_on_space &&
++	       !swap_out_of_space &&
++	       !compressor_low_on_space;
++}
++
++static inline uint32_t
++tb376fc_vm_swap_put_breather_ms(
++	bool should_create,
++	bool is_hibernating,
++	bool stop_compaction)
++{
++	if (should_create) {
++		return TB376FC_SWAP_CREATE_WAIT_MS;
++	}
++	if (!is_hibernating && !stop_compaction) {
++		return TB376FC_SWAP_COOLDOWN_BREATHER_MS;
++	}
++	return UINT32_C(0);
++}
++
++static inline bool
++tb376fc_vm_swap_should_enqueue_reg(
++	bool swap_is_active,
++	bool swap_out_of_space,
++	bool swapout_conditions_met,
++	bool flush_all)
++{
++	return swap_is_active && ((!swap_out_of_space && swapout_conditions_met) || flush_all);
++}
++
++/*
++ * Underflow-safe swapfile creation cooldown tick helper:
++ *   - Returns true (delay already satisfied) when last_failed_ts == 0.
++ *   - Returns false when last_failed_ts != 0 and writes safe elapsed ticks
++ *     (0 whenever now_ticks <= last_failed_ts due to a concurrent failure write)
++ *     to *out_elapsed_ticks so callers never subtract into uint64_t underflow.
++ */
++static inline bool
++tb376fc_vm_swap_cooldown_check_ticks(
++	uint64_t now_ticks,
++	uint64_t last_failed_ts,
++	uint64_t *out_elapsed_ticks)
++{
++	if (last_failed_ts == UINT64_C(0)) {
++		if (out_elapsed_ticks != (uint64_t *)0) {
++			*out_elapsed_ticks = UINT64_C(0);
++		}
++		return true;
++	}
++	if (out_elapsed_ticks != (uint64_t *)0) {
++		*out_elapsed_ticks = (now_ticks > last_failed_ts)
++		    ? (now_ticks - last_failed_ts)
++		    : UINT64_C(0);
++	}
++	return false;
++}
++
++#ifdef __cplusplus
++}
++#endif
++
++#if defined(__clang__) && defined(KERNEL)
++#pragma clang diagnostic pop
++#endif
++
++#endif /* TB376FC_SWAP_GUARD_H */
 diff --git a/osfmk/vm/vm_compressor.c b/osfmk/vm/vm_compressor.c
+index 147488f..e6d82c4 100644
 --- a/osfmk/vm/vm_compressor.c
 +++ b/osfmk/vm/vm_compressor.c
-@@ -338,6 +338,15 @@
+@@ -59,6 +59,7 @@
+ #include <os/atomic_private.h>
+ #include <os/overflow.h>
+ #include <vm/vm_log.h>
++#include "tb376fc_swap_guard.h"
+ #include <pexpert/pexpert.h>
+ #include <pexpert/device_tree.h>
+ 
+@@ -338,6 +339,15 @@ LCK_MTX_DECLARE(c_list_lock_storage, &vm_compressor_lck_grp);
  boolean_t       decompressions_blocked = FALSE;
  
  zone_t          compressor_segment_zone;
@@ -17,11 +232,12 @@ diff --git a/osfmk/vm/vm_compressor.c b/osfmk/vm/vm_compressor.c
  int             c_compressor_swap_trigger = 0;
  
  uint32_t        compressor_cpus;
-@@ -2840,10 +2849,13 @@
+@@ -2840,10 +2850,14 @@ vm_compressor_swapout_conditions_met(void)
  	return should_swap;
  }
  
 +extern boolean_t compressor_store_stop_compaction;
++extern void tb376fc_vm_swap_retry_create_if_due(void);
 +
  static bool
  compressor_needs_to_swap()
@@ -31,7 +247,7 @@ diff --git a/osfmk/vm/vm_compressor.c b/osfmk/vm/vm_compressor.c
  	if (vm_compressor_swapout_is_ripe()) {
  		should_swap = true;
  		goto check_if_low_space;
-@@ -2862,7 +2874,7 @@
+@@ -2862,7 +2876,7 @@ compressor_needs_to_swap()
  	 */
  #else /* (XNU_TARGET_OS_OSX && __arm64__) */
  
@@ -40,7 +256,7 @@ diff --git a/osfmk/vm/vm_compressor.c b/osfmk/vm/vm_compressor.c
  	if (compressor_is_thrashing) {
  		should_swap = true;
  		vmcs_stats.thrashing_detected++;
-@@ -2883,33 +2895,47 @@
+@@ -2883,33 +2897,57 @@ check_if_low_space:
  
  #if CONFIG_JETSAM
  	if (compressor_is_thrashing || vm_compressor_low_on_space()) {
@@ -50,15 +266,25 @@ diff --git a/osfmk/vm/vm_compressor.c b/osfmk/vm/vm_compressor.c
 +		 * TB376FC native swap: When native swap (vm_compressor=4 / tb376fc-swap=1)
 +		 * is active and healthy swap space remains on disk5s3, let compressed segments
 +		 * swap out to relieve RAM pressure instead of immediately cancelling swap and
-+		 * triggering premature Jetsam kills.
++		 * triggering premature Jetsam kills. If swapfile creation has failed (e.g.
++		 * < 4 GiB APFS headroom), fall through to Jetsam and retry creation once the
++		 * 15 s cooldown expires.
 +		 */
-+		if (VM_CONFIG_SWAP_IS_ACTIVE &&
-+		    !compressor_store_stop_compaction &&
-+		    !vm_swap_low_on_space() &&
-+		    !vm_swap_out_of_space() &&
-+		    !vm_compressor_low_on_space()) {
++		const bool swap_low = vm_swap_low_on_space();
++		const bool swap_oos = vm_swap_out_of_space();
++		if (tb376fc_swap_should_suppress_jetsam(
++		    (VM_CONFIG_SWAP_IS_ACTIVE != 0),
++		    (compressor_store_stop_compaction != FALSE),
++		    swap_low,
++		    swap_oos,
++		    vm_compressor_low_on_space())) {
 +			should_swap = true;
 +		} else {
++			if (VM_CONFIG_SWAP_IS_ACTIVE &&
++			    !compressor_store_stop_compaction &&
++			    (swap_low || swap_oos)) {
++				tb376fc_vm_swap_retry_create_if_due();
++			}
 +			if (vm_compressor_thrashing_detected == FALSE) {
 +				vm_compressor_thrashing_detected = TRUE;
  
@@ -111,7 +337,33 @@ diff --git a/osfmk/vm/vm_compressor.c b/osfmk/vm/vm_compressor.c
  		}
  	}
  #else /* CONFIG_JETSAM */
-@@ -7138,3 +7164,320 @@
+@@ -2918,6 +2956,11 @@ check_if_low_space:
+ 	}
+ #endif /* CONFIG_JETSAM */
+ 
++	if (VM_CONFIG_SWAP_IS_ACTIVE && should_swap && vm_swap_out_of_space()) {
++		tb376fc_vm_swap_retry_create_if_due();
++		should_swap = false;
++	}
++
+ 	if (should_swap == false) {
+ 		/*
+ 		 * vm_compressor_needs_to_major_compact returns true only if we're
+@@ -4300,8 +4343,11 @@ c_do_major_compactions(queue_head_t *c_seg_queue, bool flush_all, bool ripe_only
+ 			clock_nsec_t lnsec;
+ 			clock_get_system_nanotime(&lnow, &lnsec);
+ #if __arm64__
+-			if (VM_CONFIG_SWAP_IS_ACTIVE &&
+-			    (vm_compressor_swapout_conditions_met() || flush_all)) {
++			if (tb376fc_vm_swap_should_enqueue_reg(
++			    (VM_CONFIG_SWAP_IS_ACTIVE != 0),
++			    vm_swap_out_of_space(),
++			    vm_compressor_swapout_conditions_met(),
++			    (flush_all != FALSE))) {
+ #else /* !__arm64__ */
+ 			if (VM_CONFIG_SWAP_IS_ACTIVE) {
+ #endif /* __arm64__ */
+@@ -7138,3 +7184,320 @@ vm_uncompressed_free(int *slot, __unused vm_compressor_options_t flags)
  }
  
  #endif /*CONFIG_TRACK_UNMODIFIED_ANON_PAGES*/
@@ -433,9 +685,18 @@ diff --git a/osfmk/vm/vm_compressor.c b/osfmk/vm/vm_compressor.c
 +	}
 +}
 diff --git a/osfmk/vm/vm_compressor_backing_store.c b/osfmk/vm/vm_compressor_backing_store.c
+index 96f36cc..33a056a 100644
 --- a/osfmk/vm/vm_compressor_backing_store.c
 +++ b/osfmk/vm/vm_compressor_backing_store.c
-@@ -45,14 +45,12 @@
+@@ -35,6 +35,7 @@
+ #include <vm/vm_iokit.h>
+ #include <vm/vm_map_internal.h>
+ #include <vm/vm_log.h>
++#include "tb376fc_swap_guard.h"
+ #include <vm/vm_page_internal.h>
+ 
+ #include <IOKit/IOHibernatePrivate.h>
+@@ -45,14 +46,12 @@
  LCK_GRP_DECLARE(vm_swap_data_lock_grp, "vm_swap_data");
  LCK_MTX_DECLARE(vm_swap_data_lock, &vm_swap_data_lock_grp);
  
@@ -453,7 +714,7 @@ diff --git a/osfmk/vm/vm_compressor_backing_store.c b/osfmk/vm/vm_compressor_bac
  
  boolean_t       vm_swapfile_create_needed = FALSE;
  boolean_t       vm_swapfile_gc_needed = FALSE;
-@@ -480,6 +478,38 @@
+@@ -480,6 +479,38 @@ vm_compressor_swap_init_swap_file_limit(void)
  		}
  	}
  #endif
@@ -492,16 +753,18 @@ diff --git a/osfmk/vm/vm_compressor_backing_store.c b/osfmk/vm/vm_compressor_bac
  	printf("Maximum number of VM swap files: %d\n", vm_num_swap_files_config);
  }
  
-@@ -806,12 +836,33 @@
+@@ -806,12 +837,59 @@ TUNABLE(uint64_t, vm_swapfile_creation_delay_ns, "vm_swapfile_creation_delay_ns"
  static inline bool
  vm_swapfile_should_create(uint64_t now)
  {
 -	uint64_t delta_failed_creation_ns;
 -	absolutetime_to_nanoseconds(now - vm_swapfile_last_failed_to_create_ts, &delta_failed_creation_ns);
-+	uint64_t delta_failed_creation_ns = 0;
-+	bool delay_ok = true;
-+	if (vm_swapfile_last_failed_to_create_ts != 0ULL) {
-+		absolutetime_to_nanoseconds(now - vm_swapfile_last_failed_to_create_ts, &delta_failed_creation_ns);
++	const uint64_t fail_ts = os_atomic_load(&vm_swapfile_last_failed_to_create_ts, relaxed);
++	uint64_t elapsed_ticks = 0;
++	bool delay_ok = tb376fc_vm_swap_cooldown_check_ticks(now, fail_ts, &elapsed_ticks);
++	if (!delay_ok && elapsed_ticks > 0ULL) {
++		uint64_t delta_failed_creation_ns = 0;
++		absolutetime_to_nanoseconds(elapsed_ticks, &delta_failed_creation_ns);
 +		delay_ok = (delta_failed_creation_ns > vm_swapfile_creation_delay_ns);
 +	}
  
@@ -521,15 +784,53 @@ diff --git a/osfmk/vm/vm_compressor_backing_store.c b/osfmk/vm/vm_compressor_bac
 +	}
 +	lck_mtx_lock(&vm_swap_data_lock);
 +	compaction_swapper_inited = 0;
-+	vm_swapfile_last_failed_to_create_ts = 0ULL;
++	os_atomic_store(&vm_swapfile_last_failed_to_create_ts, 0ULL, relaxed);
 +	compressor_store_stop_compaction = FALSE;
 +	thread_wakeup((event_t)&vm_swapfile_create_needed);
 +	lck_mtx_unlock(&vm_swap_data_lock);
 +	tb376fc_swap_selftest_maybe_start();
++}
++
++void tb376fc_vm_swap_retry_create_if_due(void);
++
++void
++tb376fc_vm_swap_retry_create_if_due(void)
++{
++	if (!VM_CONFIG_SWAP_IS_ACTIVE || !vm_swap_enabled || compressor_store_stop_compaction) {
++		return;
++	}
++	if (vm_num_swap_files > 0 || vm_swapfile_create_thread_running) {
++		return;
++	}
++	if (vm_swapfile_should_create(mach_absolute_time())) {
++		if (lck_mtx_try_lock(&vm_swap_data_lock)) {
++			if (!compressor_store_stop_compaction &&
++			    !vm_swapfile_create_thread_running &&
++			    vm_num_swap_files == 0 &&
++			    vm_swapfile_should_create(mach_absolute_time())) {
++				thread_wakeup((event_t)&vm_swapfile_create_needed);
++			}
++			lck_mtx_unlock(&vm_swap_data_lock);
++		}
++	}
  }
  
  bool vm_swapfile_create_thread_inited = false;
-@@ -1678,6 +1729,13 @@
+@@ -862,10 +940,11 @@ vm_swapfile_create_thread_continue(__unused void *arg, __unused wait_result_t wr
+ 		lck_mtx_unlock(&vm_swap_data_lock);
+ 
+ 		if (vm_swap_create_file() == FALSE) {
+-			vm_swapfile_last_failed_to_create_ts = now;
++			os_atomic_store(&vm_swapfile_last_failed_to_create_ts, (now != 0ULL) ? now : 1ULL, relaxed);
+ 			HIBLOG("low swap: failed to create swapfile\n");
+ 		} else {
+-			vm_swapfile_last_successful_create_ts = now;
++			vm_swapfile_last_successful_create_ts = (now != 0ULL) ? now : 1ULL;
++			os_atomic_store(&vm_swapfile_last_failed_to_create_ts, 0ULL, relaxed);
+ 		}
+ 	}
+ 	vm_swapfile_create_thread_running = 0;
+@@ -1678,6 +1757,13 @@ vm_swap_create_file()
  
  			lck_mtx_unlock(&vm_swap_data_lock);
  
@@ -543,7 +844,119 @@ diff --git a/osfmk/vm/vm_compressor_backing_store.c b/osfmk/vm/vm_compressor_bac
  			thread_wakeup((event_t) &vm_num_swap_files);
  			break;
  		} else {
+@@ -1847,17 +1933,26 @@ retry:
+ 	 * will cause "vm_compressor_compact_and_swap" to immediately abort
+ 	 */
+ 	now = mach_absolute_time();
+-
+-	if (vm_swapfile_should_create(now)) {
+-		if (!vm_swapfile_create_thread_running) {
+-			thread_wakeup((event_t) &vm_swapfile_create_needed);
+-		}
+-		waiting = TRUE;
+-		assert_wait_timeout((event_t) &vm_num_swap_files, THREAD_INTERRUPTIBLE, 1000, 1000 * NSEC_PER_USEC);
+-	} else {
+-		if (hibernate_flushing) {
++	{
++		const bool should_create = vm_swapfile_should_create(now);
++		const uint32_t breather_ms = tb376fc_vm_swap_put_breather_ms(
++			should_create,
++			(hibernate_flushing != FALSE),
++			(compressor_store_stop_compaction != FALSE));
++
++		if (should_create) {
++			if (!vm_swapfile_create_thread_running) {
++				thread_wakeup((event_t) &vm_swapfile_create_needed);
++			}
++		} else if (hibernate_flushing) {
+ 			hibernate_no_swapspace = TRUE;
+ 		}
++
++		if (breather_ms > 0U) {
++			waiting = TRUE;
++			assert_wait_timeout((event_t) &vm_num_swap_files, THREAD_INTERRUPTIBLE,
++			    breather_ms, 1000 * NSEC_PER_USEC);
++		}
+ 	}
+ 
+ 	lck_mtx_unlock(&vm_swap_data_lock);
+@@ -2457,54 +2552,31 @@ vm_swap_get_max_configured_space(void)
+ bool
+ vm_swap_low_on_space(void)
+ {
+-	if (vm_num_swap_files == 0 &&
+-	    (!vm_swapfile_can_be_created || !SWAPPER_NEEDS_TO_UNTHROTTLE())) {
+-		/* We haven't started creating swap files yet */
+-		return false;
+-	}
+-
+-	if (vm_swapfile_total_segs_alloced - vm_swapfile_total_segs_used <
+-	    (unsigned int)vm_swapfile_hiwater_segs / 8) {
+-		/*
+-		 * We're running low on swapfile segments
+-		 */
+-		if (vm_swapfile_last_failed_to_create_ts >= vm_swapfile_last_successful_create_ts) {
+-			/*
+-			 * We've recently failed to create a new swapfile, likely due to disk
+-			 * space exhaustion
+-			 */
+-			return true;
+-		}
+-
+-		if (vm_num_swap_files == vm_num_swap_files_config) {
+-			/* We've reached the swapfile limit */
+-			return true;
+-		}
+-	}
+-	return false;
++	return tb376fc_vm_swap_low_on_space(
++		vm_num_swap_files,
++		vm_num_swap_files_config,
++		vm_swapfile_can_be_created,
++		(SWAPPER_NEEDS_TO_UNTHROTTLE() != 0),
++		vm_swapfile_total_segs_alloced,
++		vm_swapfile_total_segs_used,
++		(vm_swapfile_hiwater_segs > 0) ? (uint32_t)vm_swapfile_hiwater_segs : 0U,
++		vm_swapfile_last_failed_to_create_ts,
++		vm_swapfile_last_successful_create_ts);
+ }
+ 
+ bool
+ vm_swap_out_of_space(void)
+ {
+-	if (vm_num_swap_files == 0 &&
+-	    (!vm_swapfile_can_be_created || !SWAPPER_NEEDS_TO_UNTHROTTLE())) {
+-		/* We haven't started creating swap files yet */
+-		return false;
+-	}
+-
+-	if (vm_swapfile_total_segs_alloced - vm_swapfile_total_segs_used <
+-	    VM_SWAPOUT_LIMIT_MAX) {
+-		/*
+-		 * We have run out of swapfile segments
+-		 */
+-		if (vm_num_swap_files == vm_num_swap_files_config) {
+-			/* And we can't create any more swapfiles */
+-			return true;
+-		}
+-	}
+-
+-	return false;
++	return tb376fc_vm_swap_out_of_space(
++		vm_num_swap_files,
++		vm_num_swap_files_config,
++		vm_swapfile_can_be_created,
++		(SWAPPER_NEEDS_TO_UNTHROTTLE() != 0),
++		vm_swapfile_total_segs_alloced,
++		vm_swapfile_total_segs_used,
++		(uint32_t)VM_SWAPOUT_LIMIT_MAX,
++		vm_swapfile_last_failed_to_create_ts,
++		vm_swapfile_last_successful_create_ts);
+ }
+ 
+ boolean_t
 diff --git a/bsd/vm/vm_compressor_backing_file.c b/bsd/vm/vm_compressor_backing_file.c
+index c936022..212a176 100644
 --- a/bsd/vm/vm_compressor_backing_file.c
 +++ b/bsd/vm/vm_compressor_backing_file.c
 @@ -43,12 +43,58 @@
@@ -605,7 +1018,7 @@ diff --git a/bsd/vm/vm_compressor_backing_file.c b/bsd/vm/vm_compressor_backing_
  	error = vnode_open(
  		path,
  		(O_CREAT | O_TRUNC | O_NOFOLLOW_ANY | FREAD | FWRITE),
-@@ -63,15 +109,23 @@
+@@ -63,15 +109,23 @@ vm_swapfile_open(const char *path, vnode_t *vp)
  	}
  
  	/*
@@ -637,7 +1050,7 @@ diff --git a/bsd/vm/vm_compressor_backing_file.c b/bsd/vm/vm_compressor_backing_
  	}
  
  	vnode_put(*vp);
-@@ -158,7 +212,10 @@
+@@ -158,7 +212,10 @@ vm_swapfile_preallocate(vnode_t vp, uint64_t *size, boolean_t *pin)
  	VATTR_SET(&va, va_dataprotect_class, PROTECTION_CLASS_C);
  	error = VNOP_SETATTR(vp, &va, ctx);
  
@@ -650,9 +1063,10 @@ diff --git a/bsd/vm/vm_compressor_backing_file.c b/bsd/vm/vm_compressor_backing_
  		goto done;
  	}
 diff --git a/osfmk/vm/vm_pageout.c b/osfmk/vm/vm_pageout.c
+index c082d1a..f95168a 100644
 --- a/osfmk/vm/vm_pageout.c
 +++ b/osfmk/vm/vm_pageout.c
-@@ -5666,6 +5666,23 @@
+@@ -5666,6 +5666,23 @@ vm_config_init(void)
  {
  	bzero(&vm_config, sizeof(vm_config));
  

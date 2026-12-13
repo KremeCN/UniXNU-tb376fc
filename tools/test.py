@@ -230,6 +230,19 @@ def _build_registry() -> list[SuiteSpec]:
                 ("patches/xnu/0002-arm64-psci-deep-idle-and-osi-memtimer.patch", "osfmk/arm64/tb376fc_psci_deep_idle.h"),
             ),
         ),
+        SuiteSpec(
+            name="test_native_swap_guard",
+            subsystem="common",
+            kind="test",
+            description="XNU 0017 native swap lazy-create, failed-create Jetsam/breather & recovery ISO C11 -pedantic",
+            lang="c",
+            std="c11",
+            pedantic=True,
+            sources=("tests/test_native_swap_guard.c",),
+            patch_headers=(
+                ("patches/xnu/0017-vm-native-swap-compressor-and-backing-store.patch", "osfmk/vm/tb376fc_swap_guard.h"),
+            ),
+        ),
 
         # --- Audio (2 suites) ---
         SuiteSpec(
