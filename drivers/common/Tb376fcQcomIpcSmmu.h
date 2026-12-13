@@ -405,6 +405,7 @@ typedef struct Tb376fcIpc2SmemSlice {
 typedef void (*Tb376fcIpc2IpccRxFn)(void *user_ctx, uint16_t client_id, uint16_t signal_id);
 
 typedef struct Tb376fcIpc2IpccRoute {
+    uint32_t seq;
     bool active;
     uint16_t client_id;
     uint16_t signal_id;
@@ -415,6 +416,7 @@ typedef struct Tb376fcIpc2IpccRoute {
 
 typedef struct Tb376fcIpc2IpccDispatcher {
     Tb376fcIpc2IpccRoute routes[TB376FC_IPC2_IPCC_MAX_ROUTES];
+    uint32_t reg_lock;
     uint32_t handled_irqs;
     uint32_t unhandled_irqs;
     uint16_t last_client_id;
@@ -658,12 +660,15 @@ typedef struct Tb376fcIpc2SmmuDomain {
     uint32_t total_pages;
     uint32_t active_table_pages;
     uint64_t page_alloc_bitmap[TB376FC_IPC2_SMMU_MAX_POOL_PAGES / 64];
+    uint64_t quarantine_bitmap[TB376FC_IPC2_SMMU_MAX_POOL_PAGES / 64];
+    uint32_t quarantined_pages;
     uint32_t mapped_4k_pages;
     uint32_t mapped_2m_blocks;
     uint32_t tlb_sync_count;
     uint32_t global_pages_cached;
     uint64_t hw_page_size_cached;
     bool hw_programmed;
+    bool pt_cache_dirty;
     bool initialized;
 } Tb376fcIpc2SmmuDomain;
 
@@ -830,6 +835,9 @@ int tb376fc_ipc2_ipcc_register_route(
     uint16_t signal_id,
     Tb376fcIpc2IpccRxFn handler,
     void *user_ctx);
+/* Polled / non-IRQ context only: ipcc_register_route does not mask local IRQs
+ * around its per-slot seqlock writer, so dispatch_rx must not preempt register_route
+ * on the same CPU from an interrupt handler. */
 int tb376fc_ipc2_ipcc_dispatch_rx(
     Tb376fcIpc2IpccDispatcher *disp,
     const Tb376fcIpc2MmioOps *ops,
@@ -1227,7 +1235,10 @@ static inline bool tb376fc_ipc2_rpmh_send_active_tcs_locked(
         ops->udelay(ops->ctx, 20U);
     }
 
-    const uint32_t fallback_tries = (limit > UINT32_C(50)) ? UINT32_C(50) : (limit / 2U);
+    uint32_t fallback_tries = (limit > UINT32_C(50)) ? UINT32_C(50) : (limit / 2U);
+    if (fallback_tries == 0U) {
+        fallback_tries = 1U;
+    }
     bool done = false;
     for (tries = 0U; tries < limit; ++tries) {
         const uint32_t irq_st = ops->rd32(ops->ctx, TB376FC_IPC2_RPMH_IRQ_STAT_OFF);
@@ -1235,26 +1246,34 @@ static inline bool tb376fc_ipc2_rpmh_send_active_tcs_locked(
         if ((st & UINT32_C(1)) != 0U) {
             bool all_settled = true;
             uint32_t compl_cnt = 0U;
+            uint32_t issued_cnt = 0U;
             for (i = 0U; i < cmd_count; ++i) {
+                const uint32_t cb = tb + (i * cmd_stride);
+                const uint32_t cst = ops->rd32(ops->ctx, cb + cmd_stat_off);
+                if ((cst & TB376FC_IPC2_RPMH_CMD_STAT_ISSUED) != 0U) {
+                    issued_cnt += 1U;
+                }
                 if (!cmds[i].wait) {
                     /* Fire-and-forget (MSG_WRITE_FIRE, MSG_RESP_REQ=0): SM8735P RSC v3.0
                      * sets ISSUED=1 on dispatch and never sets COMPL=1 because no ack is requested. */
                     continue;
                 }
-                const uint32_t cb = tb + (i * cmd_stride);
-                const uint32_t cst = ops->rd32(ops->ctx, cb + cmd_stat_off);
-                if ((cst & (TB376FC_IPC2_RPMH_CMD_STAT_ISSUED | TB376FC_IPC2_RPMH_CMD_STAT_COMPL)) ==
-                    TB376FC_IPC2_RPMH_CMD_STAT_ISSUED) {
-                    all_settled = false;
-                    break;
-                }
                 if ((cst & TB376FC_IPC2_RPMH_CMD_STAT_COMPL) != 0U) {
                     compl_cnt += 1U;
+                } else {
+                    all_settled = false;
                 }
             }
-            const bool all_wait_compl = (wait_expected > 0U) && (compl_cnt == wait_expected);
-            const bool confirmed =
-                ((irq_st & tmask) != 0U) || all_wait_compl || (tries >= fallback_tries);
+            bool confirmed = false;
+            if (wait_expected > 0U) {
+                /* Wait-flagged commands MUST observe explicit COMPL on every wait slot;
+                 * never let fallback_tries bypass unexecuted (ISSUED=0, COMPL=0) commands. */
+                confirmed = (compl_cnt == wait_expected);
+            } else {
+                const bool irq_fired = ((irq_st & tmask) != 0U);
+                const bool all_issued = (issued_cnt == cmd_count);
+                confirmed = irq_fired || (all_issued && (tries >= fallback_tries));
+            }
             if (all_settled && confirmed) {
                 if (ops->udelay != NULL) {
                     ops->udelay(ops->ctx, 5U);
