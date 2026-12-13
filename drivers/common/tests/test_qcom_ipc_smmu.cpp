@@ -22,14 +22,18 @@
  *  19. GLINK rcid/lcid aliasing, partial-failure state leaks & poll_rx FIFO-size off-by-8 guard.
  *  20. PAS ELF64 metadata_bytes overflow, WAITQ EBUSY curReq preservation & pre-TZ boot_image validation.
  *  21. SMEM legacy TOC uint32 overflow & $TOC ceiling protection.
+ *  22. Shared ABI C signatures (void pwr_probe/start, orne_bt_start) & EPSS Row-0 cpu_valid_mask reset.
  */
 #include "Tb376fcQcomIpcSmmu.h"
+#include "Tb376fcSharedAbi.h"
+#include "Tb376fcStandbyTier1.h"
 
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 namespace {
@@ -1774,6 +1778,46 @@ static void testSmemLegacyTocOverflowAndCeiling() {
     CHECK(sl.offset_in_smem == 0x2200u && sl.size == 32u);
 }
 
+static void testEpssRow0MaskResetAndSharedAbiSignatures() {
+    /* Compile-time C ABI verification matching Tb376fcSmartBattery.h & Tb376fcBt.h */
+    static_assert(std::is_same<decltype(&tb376fc_pwr_probe), void (*)(void)>::value,
+                  "tb376fc_pwr_probe must return void");
+    static_assert(std::is_same<decltype(&tb376fc_pwr_start), void (*)(void)>::value,
+                  "tb376fc_pwr_start must return void");
+    static_assert(std::is_same<decltype(&tb376fc_orne_bt_start), int (*)(void)>::value,
+                  "tb376fc_orne_bt_start must return int");
+
+    /* EPSS Row-0 planner: cpu_valid_mask must reset cleanly across sleep cycles. */
+    Tb376fcEpssRow0State st{};
+    tb376fc_epss_row0_init(&st, 1U);
+
+    const uint32_t enCycle1[4] = { 1U, 1U, 1U, 1U };
+    const uint32_t lut0[4] = { 0x10U, 0x10U, 0x10U, 0x10U };
+    const uint32_t curRow1[4] = { 5U, 6U, 7U, 8U };
+    uint32_t cpuWriteMask = 0U;
+    uint32_t l3Write = 0U;
+    CHECK(tb376fc_epss_row0_plan_drop(&st, enCycle1, lut0, curRow1, 1U, 0x10U, 3U, &cpuWriteMask, &l3Write) == 1);
+    CHECK(cpuWriteMask == 0xfU);
+    CHECK(st.cpu_valid_mask == 0xfU);
+    CHECK(l3Write == 1U);
+
+    uint32_t outRows[4] = {};
+    uint32_t outL3Row = 0U;
+    CHECK(tb376fc_epss_row0_plan_restore(&st, outRows, &cpuWriteMask, &outL3Row, &l3Write) == 1);
+    CHECK(cpuWriteMask == 0xfU && l3Write == 1U && outL3Row == 3U);
+
+    /* Cycle 2: domains 2 & 3 disabled -> cpu_valid_mask MUST be 0x3 (never retain stale bits 2/3)! */
+    const uint32_t enCycle2[4] = { 1U, 1U, 0U, 0U };
+    const uint32_t curRow2[4] = { 4U, 5U, 0U, 0U };
+    CHECK(tb376fc_epss_row0_plan_drop(&st, enCycle2, lut0, curRow2, 0U, 0x10U, 0U, &cpuWriteMask, &l3Write) == 1);
+    CHECK(cpuWriteMask == 0x3U);
+    CHECK(st.cpu_valid_mask == 0x3U);
+    CHECK(l3Write == 0U);
+    CHECK(tb376fc_epss_row0_plan_restore(&st, outRows, &cpuWriteMask, &outL3Row, &l3Write) == 1);
+    CHECK(cpuWriteMask == 0x3U && l3Write == 0U);
+    CHECK(outRows[0] == 4U && outRows[1] == 5U);
+}
+
 static void testGlinkOpenKickFailCommitsLcidAndSmmuTlbSyncCleansDirtyPt() {
     /* Part A: GLINK open_channel preserves lcid, next_lcid, and local_open if tx_kick fails after FIFO commit. */
     {
@@ -1938,12 +1982,13 @@ int main() {
     testGlinkRcidAliasingPartialFailuresAndPollRxBounds();
     testPasOverflowWaitqEbusyAndPreTzValidation();
     testSmemLegacyTocOverflowAndCeiling();
+    testEpssRow0MaskResetAndSharedAbiSignatures();
     testGlinkOpenKickFailCommitsLcidAndSmmuTlbSyncCleansDirtyPt();
 
     if (gFailures != 0) {
         std::fprintf(stderr, "FAILED: %d check(s)\n", gFailures);
         return 1;
     }
-    std::printf("PASS: 22/22 Tb376fcQcomIpcSmmu SMMU, IPCC, GLINK, SMEM, PAS & DRV2 RPMh tests\n");
+    std::printf("PASS: 23/23 Tb376fcQcomIpcSmmu SMMU, IPCC, GLINK, SMEM, PAS, RPMh, ABI & EPSS tests\n");
     return 0;
 }

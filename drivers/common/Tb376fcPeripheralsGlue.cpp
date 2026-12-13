@@ -29,8 +29,8 @@ int tb376fc_nvram_probe(void);
 int tb376fc_nvram_start(void);
 int tb376fc_rtc_bl_probe(void);
 int tb376fc_rtc_bl_start(void);
-int tb376fc_pwr_probe(void);
-int tb376fc_pwr_start(void);
+void tb376fc_pwr_probe(void);
+void tb376fc_pwr_start(void);
 int tb376fc_hid2_probe(void);
 int tb376fc_hid2_start(void);
 
@@ -165,10 +165,10 @@ extern "C" void tb376fc_track_d_peripherals_start(void) {
     }
 
     if (battProbe == 1u) {
-        (void)tb376fc_pwr_probe();
+        tb376fc_pwr_probe();
         mask |= kMaskBatteryProbe;
     } else if (battActive == 1u) {
-        (void)tb376fc_pwr_start();
+        tb376fc_pwr_start();
         mask |= kMaskBatteryActive;
     }
 

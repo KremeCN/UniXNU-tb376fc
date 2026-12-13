@@ -565,6 +565,7 @@ static inline int tb376fc_epss_row0_plan_drop(
     if (st->tier1_enabled == 0U || st->dropped != 0U) {
         return 0;
     }
+    st->cpu_valid_mask = 0U;
     for (d = 0U; d < 4U; ++d) {
         if (tb376fc_epss_domain_is_valid(cpu_en[d], cpu_lut0[d], cpu_cur_row[d])) {
             st->saved_cpu_row[d] = cpu_cur_row[d];

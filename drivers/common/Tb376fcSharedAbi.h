@@ -118,9 +118,8 @@ extern volatile uint32_t tb376fc_pwr_update_count;
 extern volatile uint32_t tb376fc_pwr_adapter_watts;
 extern volatile uint32_t tb376fc_pwr_standby_active;
 
-int      tb376fc_pwr_probe(void);
-int      tb376fc_pwr_start(void);
-void     tb376fc_pwr_stop(void);
+void     tb376fc_pwr_probe(void);
+void     tb376fc_pwr_start(void);
 uint32_t tb376fc_pwr_ring_pull(uint8_t *out_buf, uint32_t out_cap);
 void     tb376fc_pwr_ring_set_active(uint32_t active);
 void     tb376fc_pwr_ring_note_wake(uint32_t wake_reason);
@@ -165,7 +164,7 @@ extern volatile uint32_t tb376fc_usb_otg_host_active;
 
 int      tb376fc_wifi_start(void);
 uint32_t tb376fc_wifi_get_ps_active(void);
-int      tb376fc_bt_start(void);
+int      tb376fc_orne_bt_start(void);
 void     tb376fc_bt_notify_wake(void);
 int      tb376fc_dwc3_usb_start(void);
 int      tb376fc_dwc3_usb_poll(void);
