@@ -1425,13 +1425,15 @@ uint32_t tb376fc_dp_ext_is_active(void);
 #define TB376FC_DP_EXT_DISP_TEST_OFF    UINT32_C(0)
 #define TB376FC_DP_EXT_DISP_TEST_ON     UINT32_C(1)
 // Fine-grained UI/External-Display identity bitmask (`tb376fc-ui-identity=<bitmask>`):
-//   Default (omitted): 0x01 (dt-caps; prod-safe). Explicit 0 = instant kill-switch (0x00).
+//   Default (omitted): 0x21 (dt-caps | ext-scale-limits; prod-safe).
+//   Explicit 0 = instant kill-switch (0x00); explicit 1 = dt-caps only with narrow {1,1} scaling.
 //   bit 0 (0x01): publish native 24A446 J820AP /product display/multitasking DT keys before launchd (default ON)
 //   bit 1 (0x02): synthesize native 24A446 J820AP /product/product-id for SpringBoard & Preferences (0014; opt-in)
 //   bit 2 (0x04): hide com.apple.MobileGestalt.plist for SpringBoard & Preferences (0005; opt-in)
 //   bit 3 (0x08): mask kern.hv_vmm_present=0 for SpringBoard & Preferences (0011; opt-in only)
 //   bit 4 (0x10): switch backboardd /product/product-id to native J820AP (0014; opt-in)
-//   bit 5 (0x20): widen dispext0 IOMFBScalingLimits {1,1} -> {4,4} for CADisplay [0.25,4.0] logicalScale (opt-in)
+//   bit 5 (0x20): widen dispext0 IOMFBScalingLimits {1,1} -> {4,4} for CADisplay [0.25,4.0] logicalScale (default ON;
+//                 safe on DPU DMA_0/1 via QuartzCore use_assembly_surface -> Adreno Metal blit -> 1:1 scanout)
 //   bit 6 (0x40): publish /arm-io/soc-generation="H17" before launchd (opt-in A/B alongside bit 3)
 #define TB376FC_DP_UI_IDENTITY_OFF            UINT32_C(0x00)
 #define TB376FC_DP_UI_ID_BIT_DT_CAPS          UINT32_C(0x01)
@@ -1442,7 +1444,16 @@ uint32_t tb376fc_dp_ext_is_active(void);
 #define TB376FC_DP_UI_ID_BIT_EXT_SCALE_LIMITS UINT32_C(0x20)
 #define TB376FC_DP_UI_ID_BIT_SOC_GEN          UINT32_C(0x40)
 #define TB376FC_DP_UI_ID_VALID_MASK           UINT32_C(0x7f)
-#define TB376FC_DP_UI_IDENTITY_DEFAULT        TB376FC_DP_UI_ID_BIT_DT_CAPS
+#define TB376FC_DP_UI_IDENTITY_DEFAULT \
+    (TB376FC_DP_UI_ID_BIT_DT_CAPS | TB376FC_DP_UI_ID_BIT_EXT_SCALE_LIMITS)
+// Binary-verified 24A446 QuartzCore IOMFBMaxSrcPixels (0x1845fb9a8 & 0x1845fbd90..0x1845fbdd8):
+//   QuartzCore initializes max_src_rect_height[0] to 1200 and only updates it via
+//   max_src_rect_height[0] = (uint32_t)MaxSrcRectTotal / MaxSrcRectWidth when MaxSrcRectTotal >= 1
+//   (signed 32-bit comparison: cmp w0, #1; b.lt). Leaving MaxSrcRectTotal=0 kept maxH=1200 and
+//   clamped CADisplay.maximumLogicalScale to 1200/curH (0.556 at 2160p, 0.833 at 1440p), causing
+//   SBDisplayScaleMapping/SBDDisplayScaleMapping to reject all presets (supportedScales=0).
+#define TB376FC_DP_EXT_MAX_SRC_DIM        UINT32_C(8192)
+#define TB376FC_DP_EXT_MAX_SRC_RECT_TOTAL UINT32_C(67108864)
 #define TB376FC_DP_SIM_OFF              UINT32_C(0)
 #define TB376FC_DP_SIM_ON           UINT32_C(1)
 #define TB376FC_DP_SIM_ROT_AUTO     UINT32_C(2)

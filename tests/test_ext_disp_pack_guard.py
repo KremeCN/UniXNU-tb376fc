@@ -72,13 +72,35 @@ class TestExtDispPackGuard(unittest.TestCase):
         self.assertIn("0xfcu, 0xafu, 0xc1u, 0xefu", iouc_patch)
         self.assertIn("0x4eu, 0x9bu, 0xbfu, 0x98u", iouc_patch)
 
-        # 24A446 QuartzCore Transport["Downstream"]="DP" and LegacyManufacturerID invariants
+        # 24A446 QuartzCore Transport["Downstream"]="DP", LegacyManufacturerID,
+        # 8192x8192 IOMFBMaxSrcPixels with non-zero MaxSrcRectTotal=67108864
+        # (prevents 1200px default clamp on CADisplay.maximumLogicalScale),
+        # and default-ON ext-scale-limits (0x21) invariants
+        dp_h = (REPO_ROOT / "drivers/display/dp/Tb376fcDpAltMode.h").read_text(encoding="utf-8")
         self.assertIn('(void)extPutString(transport, "Downstream", "DP");', dp_cpp)
         self.assertNotIn('"Downstream", "DisplayPort"', dp_cpp)
         self.assertIn('"LegacyManufacturerID"', dp_cpp)
+        self.assertIn("TB376FC_DP_EXT_MAX_SRC_DIM        UINT32_C(8192)", dp_h)
+        self.assertIn("TB376FC_DP_EXT_MAX_SRC_RECT_TOTAL UINT32_C(67108864)", dp_h)
+        self.assertIn('"MaxSrcBufferWidth", static_cast<uint64_t>(TB376FC_DP_EXT_MAX_SRC_DIM)', dp_cpp)
+        self.assertIn('"MaxSrcBufferHeight", static_cast<uint64_t>(TB376FC_DP_EXT_MAX_SRC_DIM)', dp_cpp)
+        self.assertIn('"MaxSrcRectWidth", static_cast<uint64_t>(TB376FC_DP_EXT_MAX_SRC_DIM)', dp_cpp)
+        self.assertIn('"MaxSrcRectTotal", static_cast<uint64_t>(TB376FC_DP_EXT_MAX_SRC_RECT_TOTAL)', dp_cpp)
+        self.assertNotIn('"MaxSrcRectTotal", 0ULL', dp_cpp)
+        self.assertIn('(void)extPutNumber(layers, "FullFrameRequired", 1ULL, 32U);', dp_cpp)
+        self.assertIn("(TB376FC_DP_UI_ID_BIT_DT_CAPS | TB376FC_DP_UI_ID_BIT_EXT_SCALE_LIMITS)", dp_h)
+        self.assertIn("(TB376FC_UI_ID_BIT_DT_CAPS | TB376FC_UI_ID_BIT_EXT_SCALE_LIMITS)", exec_patch)
         self.assertIn("TB376FC_DP_UI_ID_BIT_DT_CAPS", dp_cpp)
         self.assertIn("TB376FC_DP_UI_ID_BIT_EXT_SCALE_LIMITS", dp_cpp)
         self.assertIn("TB376FC_DP_UI_ID_BIT_SOC_GEN", dp_cpp)
+
+        # Userspace backboardd Metal shim enables CA_DISABLE_DISPLAY_SCALING dynamically (zero QuartzCore link)
+        metal_shim = (REPO_ROOT / "drivers/gpu/metal/Tb376fcIos27MetalShim.mm").read_text(encoding="utf-8")
+        self.assertIn('"backboardd"', metal_shim)
+        self.assertIn('"CAGetDebugOptionEnvVariableName"', metal_shim)
+        self.assertIn('"CASetDebugOption"', metal_shim)
+        self.assertIn('"CA_DISABLE_DISPLAY_SCALING"', metal_shim)
+        self.assertNotIn("QuartzCore/QuartzCore.h", metal_shim)
 
 
 if __name__ == "__main__":

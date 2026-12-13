@@ -9085,6 +9085,7 @@ private:
     IOMemoryDescriptor               *extSlotMem[TB376FC_DP_CB2_EXT_SLOTS];
     uint64_t                          extSlotFirstPa[TB376FC_DP_CB2_EXT_SLOTS];
     uint32_t                          extDiagAcceptCount;
+    uint32_t                          extDiagBlankCount;
     uint32_t                          extDiagRejectCount;
     uint32_t                          extDiagErrCount;
     uint32_t                          extDiagPlug2Count;
@@ -9759,27 +9760,48 @@ private:
             }
         }
 
-        OSDictionary *layers = OSDictionary::withCapacity(1U);
+        // Binary-verified 24A446 QuartzCore:
+        //   - MaxNumLayers=1 clears supports_detaching (AppleDisplay::reset_supports_detaching@0x1845fee08),
+        //     preventing scaled client layers from bypassing the compositor onto DPU DMA_0/1.
+        //   - FullFrameRequired=1 sets [x28] bit 11 (0x800, 0x1845fc028..0x1845fc058), unlocking
+        //     IOMFBDisplay::vt[+0x58] (0x1844371a0) so IOMFBDisplay::use_assembly_surface()@0x184456f2c
+        //     can allocate a logical assembly_surface and GPU-blit it 1:1 into the physical scanout_surface
+        //     when CA_DISABLE_DISPLAY_SCALING is enabled (0 TB376FC_DP_EXT_REJECT_SCALE on scaled Extended Display).
+        OSDictionary *layers = OSDictionary::withCapacity(2U);
         if (layers) {
             (void)extPutNumber(layers, "MaxNumLayers", 1ULL, 32U);
+            (void)extPutNumber(layers, "FullFrameRequired", 1ULL, 32U);
             setProperty("IOMFBNumLayers", layers);
             layers->release();
         }
 
-        // IOMFBMaxSrcPixels & IOMFBScalingLimits (matches NativeLegacyDisplay.cpp + DMA_0/1 limits)
+        // IOMFBMaxSrcPixels & IOMFBScalingLimits (binary-verified 24A446 QuartzCore):
+        //   - QuartzCore initializes max_src_rect_height[0] = 1200 (0x1845fb9a8) and updates it via
+        //     max_src_rect_height[0] = MaxSrcRectTotal / MaxSrcRectWidth ONLY when MaxSrcRectTotal >= 1
+        //     (0x1845fbd90..0x1845fbdd8, signed 32-bit check).
+        //   - Server::get_display_info (0x1844ee280..0x1844ee354) clamps CADisplay.maximumLogicalScale to
+        //     min(maxW/curW, maxH/curH). With MaxSrcRectTotal=67108864 (8192*8192, <= INT32_MAX),
+        //     maxH = 67108864 / 8192 = 8192 so 1080p/1440p/4K all reach SBDDisplayScaleMapping's
+        //     6016x3384 ("More Space") canvas cleanly before Adreno GPU downscaling into scanout_surface.
         OSDictionary *maxSrc = OSDictionary::withCapacity(5U);
         if (maxSrc) {
-            (void)extPutNumber(maxSrc, "MaxSrcBufferWidth", 5120ULL, 32U);
-            (void)extPutNumber(maxSrc, "MaxSrcBufferHeight", 4320ULL, 32U);
-            (void)extPutNumber(maxSrc, "MaxSrcRectWidth", 5120ULL, 32U);
-            (void)extPutNumber(maxSrc, "MaxSrcRectTotal", 0ULL, 32U);
+            (void)extPutNumber(maxSrc, "MaxSrcBufferWidth", static_cast<uint64_t>(TB376FC_DP_EXT_MAX_SRC_DIM), 32U);
+            (void)extPutNumber(maxSrc, "MaxSrcBufferHeight", static_cast<uint64_t>(TB376FC_DP_EXT_MAX_SRC_DIM), 32U);
+            (void)extPutNumber(maxSrc, "MaxSrcRectWidth", static_cast<uint64_t>(TB376FC_DP_EXT_MAX_SRC_DIM), 32U);
+            (void)extPutNumber(maxSrc, "MaxSrcRectTotal", static_cast<uint64_t>(TB376FC_DP_EXT_MAX_SRC_RECT_TOTAL), 32U);
             (void)extPutNumber(maxSrc, "IOMFBMaxCompressedSizeInBytes", 0ULL, 32U);
             setProperty("IOMFBMaxSrcPixels", maxSrc);
             maxSrc->release();
         }
-        // DPU DMA_0 / DMA_1 have no QSEED scaler; default {1,1} keeps CADisplay logicalScale=[1.0,1.0].
-        // Opt-in tb376fc-ui-identity bit 5 (0x20) widens to {4,4} (matching disp0 NativeLegacyDisplay)
-        // so CADisplay logicalScale=[0.25,4.0] passes SBDDisplayScaleMapping presets (3840/5120/6016).
+        // Binary-verified 24A446 QuartzCore:
+        //   - MaxNumLayers=1 clears supports_detaching (AppleDisplay::reset_supports_detaching@0x1845fee08),
+        //     preventing scaled client layers from bypassing the compositor onto DPU DMA_0/1.
+        //   - When logicalScale != 1.0 (e.g. 1440p/1080p/4K scaled Extended Display), Display::update_actual_bounds
+        //     sets flags_952 |= 0x10 -> IOMFBDisplay::use_assembly_surface()@0x184456f2c returns true ->
+        //     IOMFBDisplay::finish_update()@0x1844733c0 runs an Adreno Metal GPU scaled blit from the logical
+        //     assembly_surface into the 1:1 physical scanout_surface (src==dst -> zero TB376FC_DP_EXT_REJECT_SCALE).
+        // Default tb376fc-ui-identity (0x21) sets bit 5 (0x20) -> {4,4} (CADisplay logicalScale=[0.25,4.0])
+        // so SBDDisplayScaleMapping accepts 1440p/1080p/4K presets; tb376fc-ui-identity=1 or =0 narrows to {1,1}.
         uint32_t rawUiMask = 0U;
         const bool hasUiMask = PE_parse_boot_argn("tb376fc-ui-identity", &rawUiMask, sizeof(rawUiMask));
         const uint32_t uiMask = tb376fc_dp_resolve_ui_identity_mask(hasUiMask, rawUiMask);
@@ -9793,6 +9815,10 @@ private:
             setProperty("IOMFBScalingLimits", scaling);
             scaling->release();
         }
+        IOLog("[tb376fc-dp-ext] publish %ux%u@%uHz scale=%u/%u ui_mask=0x%x\n",
+              static_cast<unsigned>(w), static_cast<unsigned>(h), static_cast<unsigned>(hz),
+              static_cast<unsigned>(minScaleFrac), static_cast<unsigned>(maxScale),
+              static_cast<unsigned>(uiMask));
         setProperty("IOMFBYUVSupportKey", kOSBooleanFalse);
         setProperty("IOMFBYUVPackedUnSupported", kOSBooleanTrue);
         setProperty("IOMFBYUV420UnSupported", kOSBooleanTrue);
@@ -10306,12 +10332,12 @@ private:
             blankReq.bgColor = decoded.bgColor;
             uint64_t flipIova = 0ULL;
             const int bRc = tb376fc_dp_ext_disp_submit_swap(extState, &blankReq, &mmio, &cb2, &flipIova);
-            if (extDiagAcceptCount < 3U) {
-                extDiagAcceptCount += 1U;
-                dpRingLog(TB376FC_OTGR_EVT_DP_EXT_DISP, 11U, extDiagAcceptCount, decoded.bgColor,
+            if (extDiagBlankCount < 3U) {
+                extDiagBlankCount += 1U;
+                dpRingLog(TB376FC_OTGR_EVT_DP_EXT_DISP, 11U, extDiagBlankCount, decoded.bgColor,
                           static_cast<uint32_t>(bRc));
-                IOLog("[tb376fc-dp-ext] swp#%u BLANK bg=%08x rc=%d dpu=%u\n",
-                      extDiagAcceptCount, decoded.bgColor, bRc, extState->dpuConfigured ? 1U : 0U);
+                IOLog("[tb376fc-dp-ext] blank#%u bg=%08x rc=%d dpu=%u\n",
+                      extDiagBlankCount, decoded.bgColor, bRc, extState->dpuConfigured ? 1U : 0U);
             }
             if (!useVsyncRetireLocked()) {
                 extLatchPreFrame    = preFrame;
@@ -11112,6 +11138,7 @@ public:
                 __atomic_store_n(&self->extPmSuspended, 0U, __ATOMIC_RELEASE);
                 self->syncExtActiveFlagLocked();
                 self->extDiagAcceptCount = 0U;
+                self->extDiagBlankCount  = 0U;
                 self->extDiagRejectCount = 0U;
                 self->extDiagErrCount    = 0U;
                 __atomic_store_n(&self->extDiagPlug2Count, 0U, __ATOMIC_RELEASE);

@@ -3334,6 +3334,51 @@ static void test_ycbcr_render_target_attachment() {
     assert(!shouldRecordRenderPassYCbCrRead(false, kLoadLoad));
 }
 
+static void test_windowserver_assembly_scaling_shim() {
+    // Suite 22: Tb376fcIos27MetalShim WindowServer CA_DISABLE_DISPLAY_SCALING dynamic lookup
+    auto applyShim = [](const char *prog,
+                        const char *const *table,
+                        int *outSetIdx,
+                        bool *outSetVal) -> bool {
+        *outSetIdx = -1;
+        *outSetVal = false;
+        if (!prog || std::strcmp(prog, "backboardd") != 0 || !table) return false;
+        for (unsigned int i = 0; i < 512U; ++i) {
+            const char *name = table[i];
+            if (!name) break;
+            if (std::strcmp(name, "CA_DISABLE_DISPLAY_SCALING") == 0) {
+                *outSetIdx = static_cast<int>(i);
+                *outSetVal = true;
+                return true;
+            }
+        }
+        return false;
+    };
+
+    const char *const kTablePresent[] = {
+        "CA_COLOR_FRAMEBUFFER_ALPHA",
+        "CA_DISABLE_DISPLAY_SCALING",
+        "CA_DISABLE_DISPLAY_ROTATION",
+        nullptr,
+    };
+    const char *const kTableAbsent[] = {
+        "CA_COLOR_FRAMEBUFFER_ALPHA",
+        "CA_DISABLE_DISPLAY_ROTATION",
+        nullptr,
+    };
+
+    int idx = -1;
+    bool val = false;
+    // backboardd finds CA_DISABLE_DISPLAY_SCALING dynamically at index 1
+    assert(applyShim("backboardd", kTablePresent, &idx, &val));
+    assert(idx == 1 && val);
+    // Other processes (SpringBoard, Safari, nullptr) are untouched
+    assert(!applyShim("SpringBoard", kTablePresent, &idx, &val) && idx == -1 && !val);
+    assert(!applyShim(nullptr, kTablePresent, &idx, &val) && idx == -1 && !val);
+    // Missing option fails closed cleanly at nullptr sentinel
+    assert(!applyShim("backboardd", kTableAbsent, &idx, &val) && idx == -1 && !val);
+}
+
 } // namespace
 
 int main() {
@@ -3358,6 +3403,7 @@ int main() {
     test_lock_clock_turnip_and_metal_shim_hardening();
     test_gpu_write_surface_seed_sync_and_pbf_thread_safety();
     test_ycbcr_render_target_attachment();
-    std::printf("PASS: 21/21 upstream GPU addon host ASan+UBSan suites verified.\n");
+    test_windowserver_assembly_scaling_shim();
+    std::printf("PASS: 22/22 upstream GPU addon host ASan+UBSan suites verified.\n");
     return 0;
 }

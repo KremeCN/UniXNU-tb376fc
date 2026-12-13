@@ -14,15 +14,16 @@
 static void
 test_ui_identity_bitmask_resolver(void)
 {
-	/* Prod-safe default: omitted boot-arg -> 0x01 (dt-caps ON, all other bits OFF) */
-	assert(TB376FC_UI_IDENTITY_DEFAULT == TB376FC_UI_ID_BIT_DT_CAPS);
+	/* Prod-safe default: omitted boot-arg -> 0x21 (dt-caps | ext-scale-limits ON, opt-in bits OFF) */
+	assert(TB376FC_UI_IDENTITY_DEFAULT ==
+	    (TB376FC_UI_ID_BIT_DT_CAPS | TB376FC_UI_ID_BIT_EXT_SCALE_LIMITS));
 	assert(tb376fc_ui_identity_resolve_mask(false, 0U) == TB376FC_UI_IDENTITY_DEFAULT);
 	assert(tb376fc_ui_identity_resolve_mask(false, 0x7FU) == TB376FC_UI_IDENTITY_DEFAULT);
 	assert(tb376fc_ui_identity_resolve_mask(false, UINT32_MAX) == TB376FC_UI_IDENTITY_DEFAULT);
 	assert((TB376FC_UI_IDENTITY_DEFAULT &
 	    (TB376FC_UI_ID_BIT_PRODID | TB376FC_UI_ID_BIT_MG_HIDE |
 	    TB376FC_UI_ID_BIT_VMM_MASK | TB376FC_UI_ID_BIT_BB_J820_PRODID |
-	    TB376FC_UI_ID_BIT_EXT_SCALE_LIMITS | TB376FC_UI_ID_BIT_SOC_GEN)) == 0U);
+	    TB376FC_UI_ID_BIT_SOC_GEN)) == 0U);
 
 	/* Explicit 0 -> 0x00 instant kill-switch (disables dt-caps too) */
 	assert(tb376fc_ui_identity_resolve_mask(true, 0U) == TB376FC_UI_IDENTITY_OFF);

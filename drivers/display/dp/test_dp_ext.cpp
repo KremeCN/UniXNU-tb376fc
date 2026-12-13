@@ -3383,8 +3383,9 @@ void testSuite8V9VerifySwapAndDpu12Scanout() {
         REQUIRE(tb376fc_dp_resolve_ext_disp_test(true, UINT32_MAX) == TB376FC_DP_EXT_DISP_TEST_OFF);
         REQUIRE(tb376fc_dp_resolve_ext_disp_test(true, 1U) == TB376FC_DP_EXT_DISP_TEST_ON);
 
-        // Fine-grained tb376fc-ui-identity bitmask resolver (default 0x01 = dt-caps; explicit 0 = kill-switch)
-        REQUIRE(TB376FC_DP_UI_IDENTITY_DEFAULT == TB376FC_DP_UI_ID_BIT_DT_CAPS);
+        // Fine-grained tb376fc-ui-identity bitmask resolver (default 0x21 = dt-caps | ext-scale-limits; explicit 0 = kill-switch)
+        REQUIRE(TB376FC_DP_UI_IDENTITY_DEFAULT ==
+                (TB376FC_DP_UI_ID_BIT_DT_CAPS | TB376FC_DP_UI_ID_BIT_EXT_SCALE_LIMITS));
         REQUIRE(tb376fc_dp_resolve_ui_identity_mask(false, 0U) == TB376FC_DP_UI_IDENTITY_DEFAULT);
         REQUIRE(tb376fc_dp_resolve_ui_identity_mask(false, 0x7FU) == TB376FC_DP_UI_IDENTITY_DEFAULT);
         REQUIRE(tb376fc_dp_resolve_ui_identity_mask(true, 0U) == TB376FC_DP_UI_IDENTITY_OFF);
@@ -3394,11 +3395,13 @@ void testSuite8V9VerifySwapAndDpu12Scanout() {
         REQUIRE(tb376fc_dp_resolve_ui_identity_mask(true, 0x40U) == TB376FC_DP_UI_ID_BIT_SOC_GEN);
         REQUIRE(tb376fc_dp_resolve_ui_identity_mask(true, UINT32_MAX) == TB376FC_DP_UI_ID_VALID_MASK);
 
-        // Scaling limits resolver: default (0x01) & kill-switch (0x00) keep {1,1}; bit 5 (0x20) -> {4,4}
+        // Scaling limits resolver: default (0x21) & bit 5 (0x20) -> {4,4}; kill-switch (0x00) / explicit 0x01 / 0x1F -> {1,1}
         uint32_t minF = 0U, maxS = 0U;
         tb376fc_dp_ext_resolve_scaling_limits(TB376FC_DP_UI_IDENTITY_DEFAULT, &minF, &maxS);
-        REQUIRE(minF == 1U && maxS == 1U);
+        REQUIRE(minF == 4U && maxS == 4U);
         tb376fc_dp_ext_resolve_scaling_limits(0x00U, &minF, &maxS);
+        REQUIRE(minF == 1U && maxS == 1U);
+        tb376fc_dp_ext_resolve_scaling_limits(0x01U, &minF, &maxS);
         REQUIRE(minF == 1U && maxS == 1U);
         tb376fc_dp_ext_resolve_scaling_limits(0x1FU, &minF, &maxS);
         REQUIRE(minF == 1U && maxS == 1U);
@@ -3406,6 +3409,25 @@ void testSuite8V9VerifySwapAndDpu12Scanout() {
         REQUIRE(minF == 4U && maxS == 4U);
         tb376fc_dp_ext_resolve_scaling_limits(0x21U, &minF, &maxS);
         REQUIRE(minF == 4U && maxS == 4U);
+
+        // IOMFBMaxSrcPixels MaxSrcRectTotal invariant (24A446 QuartzCore 0x1845fbd90..0x1845fbdd8):
+        // Must be >= 1 and <= INT32_MAX (signed cmp w0, #1), yield maxH = total / width >= 6144,
+        // and keep Server::get_display_info clamp min(maxW/w, maxH/h) >= More Space (6016x3384) on 1080p/1440p/4K.
+        REQUIRE(TB376FC_DP_EXT_MAX_SRC_DIM == 8192U);
+        REQUIRE(TB376FC_DP_EXT_MAX_SRC_RECT_TOTAL == 67108864U);
+        REQUIRE(TB376FC_DP_EXT_MAX_SRC_RECT_TOTAL >= 1U && TB376FC_DP_EXT_MAX_SRC_RECT_TOTAL <= 0x7FFFFFFFU);
+        const uint32_t derivedMaxH = TB376FC_DP_EXT_MAX_SRC_RECT_TOTAL / TB376FC_DP_EXT_MAX_SRC_DIM;
+        REQUIRE(derivedMaxH == 8192U);
+        const uint32_t testRes[3][2] = { { 1920U, 1080U }, { 2560U, 1440U }, { 3840U, 2160U } };
+        for (unsigned ri = 0U; ri < 3U; ++ri) {
+            const uint32_t rw = testRes[ri][0];
+            const uint32_t rh = testRes[ri][1];
+            // Check exact integer cross-multiplication: maxW/rw >= 6016/rw and maxH/rh >= 3384/rh
+            REQUIRE(TB376FC_DP_EXT_MAX_SRC_DIM >= 6144U);
+            REQUIRE(derivedMaxH >= 3456U);
+            REQUIRE(TB376FC_DP_EXT_MAX_SRC_DIM * rh >= 6016U * rh);
+            REQUIRE(derivedMaxH * rw >= 3384U * rw);
+        }
 
         // LegacyManufacturerID (16-bit big-endian EDID PNP ID for QuartzCore@0x1847b5298)
         REQUIRE(tb376fc_dp_ext_legacy_mfg_id(nullptr) == UINT32_C(0x1218));

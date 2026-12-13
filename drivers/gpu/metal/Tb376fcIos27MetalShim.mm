@@ -12,12 +12,17 @@
 //   2. Installs fail-closed Metal 4 (MTL4) factory selectors so callers invoking Metal 4 APIs
 //      receive a valid non-nil NSError* instead of trapping, and `queryTimestampFrequency` reports
 //      Adreno 825's 19.2 MHz counter frequency.
+//   3. In `backboardd` (WindowServer), dynamically enables QuartzCore's `CA_DISABLE_DISPLAY_SCALING`
+//      via `dlsym(RTLD_DEFAULT, ...)` (zero QuartzCore linkage) so scaled Extended Display canvases
+//      are downscaled on Adreno Metal into 1:1 physical scanout surfaces for DPU DMA pipes.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <objc/runtime.h>
 #include <dlfcn.h>
 #include <mutex>
 #include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
 
 extern "C" id native_bridge_metal_open_raw(const char *loader, const char *cache, uint64_t registryID,
                                            void (*missing)(const char *, const char *));
@@ -96,6 +101,24 @@ static id shimRefuseMtl4Error(id, SEL cmd, id, NSError **error) {
     return nil;
 }
 
+static void enableWindowServerAssemblyScaling() {
+    const char *prog = getprogname();
+    if (!prog || strcmp(prog, "backboardd") != 0) return;
+    auto getName = reinterpret_cast<const char *(*)(unsigned int)>(
+        dlsym(RTLD_DEFAULT, "CAGetDebugOptionEnvVariableName"));
+    auto setOpt = reinterpret_cast<void (*)(unsigned int, bool)>(
+        dlsym(RTLD_DEFAULT, "CASetDebugOption"));
+    if (!getName || !setOpt) return;
+    for (unsigned int i = 0; i < 512U; ++i) {
+        const char *name = getName(i);
+        if (!name) break;
+        if (strcmp(name, "CA_DISABLE_DISPLAY_SCALING") == 0) {
+            setOpt(i, true);
+            break;
+        }
+    }
+}
+
 static void installIos27Adaptations(id device) {
     struct ShimMethod {
         const char *name;
@@ -108,6 +131,7 @@ static void installIos27Adaptations(id device) {
     static std::once_flag once;
     std::call_once(once, [device] {
         (void)lookupAcceleratorPort();
+        enableWindowServerAssemblyScaling();
         Class cls = object_getClass(device);
         if (!cls) return;
         static const ShimMethod kMethods[] = {

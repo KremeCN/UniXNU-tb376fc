@@ -1097,14 +1097,14 @@ index 0000000..ac5cda6
 +
 +/*
 + * Fine-grained UI/External-Display identity bitmask (`tb376fc-ui-identity=<bitmask>`):
-+ *   Default (omitted): 0x01 (dt-caps; prod-safe; backboardd keeps unconditional vmm=0).
-+ *   Explicit 0: instant kill-switch (0x00, disables dt-caps too).
++ *   Default (omitted): 0x21 (dt-caps | ext-scale-limits; prod-safe; backboardd keeps vmm=0).
++ *   Explicit 0: instant kill-switch (0x00, disables dt-caps and narrows scaling to {1,1}).
 + *   bit 0 (0x01): publish native 24A446 J820AP /product display/multitasking DT keys (default ON)
 + *   bit 1 (0x02): supply native 24A446 J820AP /product/product-id to SpringBoard & Preferences (0014; opt-in)
 + *   bit 2 (0x04): hide com.apple.MobileGestalt.plist from SpringBoard & Preferences (0005; opt-in)
 + *   bit 3 (0x08): mask kern.hv_vmm_present=0 for SpringBoard & Preferences (0011; opt-in only)
 + *   bit 4 (0x10): switch backboardd /product/product-id to native J820AP (0014; opt-in)
-+ *   bit 5 (0x20): widen dispext0 IOMFBScalingLimits {1,1} -> {4,4} for CADisplay [0.25,4.0] (opt-in)
++ *   bit 5 (0x20): widen dispext0 IOMFBScalingLimits {1,1} -> {4,4} for CADisplay [0.25,4.0] (default ON)
 + *   bit 6 (0x40): publish /arm-io/soc-generation="H17" before launchd (opt-in A/B)
 + */
 +#define TB376FC_UI_IDENTITY_OFF              0x00U
@@ -1116,7 +1116,7 @@ index 0000000..ac5cda6
 +#define TB376FC_UI_ID_BIT_EXT_SCALE_LIMITS   0x20U
 +#define TB376FC_UI_ID_BIT_SOC_GEN            0x40U
 +#define TB376FC_UI_ID_VALID_MASK             0x7FU
-+#define TB376FC_UI_IDENTITY_DEFAULT          TB376FC_UI_ID_BIT_DT_CAPS
++#define TB376FC_UI_IDENTITY_DEFAULT          (TB376FC_UI_ID_BIT_DT_CAPS | TB376FC_UI_ID_BIT_EXT_SCALE_LIMITS)
 +
 +#define TB376FC_PRODID_KIND_NONE             0U
 +#define TB376FC_PRODID_KIND_IPADPRO_BCM4378  1U
