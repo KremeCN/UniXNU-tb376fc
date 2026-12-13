@@ -6668,7 +6668,7 @@ static Tb376fcWifiBootMode queryLiveBootMode(void) {
     gWifiSettingsEnabled = queryWifiSettingsBootArg();
     (void)tb376fc_wifi_extract_boot_arg_str(
         cmdline, "tb376fc-wifi-ssid", gAssoc.target_ssid, sizeof(gAssoc.target_ssid));
-    /* Decode %20 / '+' spaces in boot-arg SSID (e.g. tb376fc-wifi-ssid=Xiaomi%2013 -> "Xiaomi 13") */
+    /* Decode %20 / '+' spaces in boot-arg SSID (e.g. tb376fc-wifi-ssid=TestAP%205G -> "TestAP 5G") */
     {
         size_t r = 0u, w = 0u;
         while (gAssoc.target_ssid[r] != '\0' && w + 1u < sizeof(gAssoc.target_ssid)) {

@@ -27,7 +27,7 @@ This directory contains the freestanding XNU audio drivers for the **Lenovo Xiao
 From the repository root:
 
 ```bash
-# Speaker audio & 3-way GPR demux suite (15 suites)
+# Speaker audio & 3-way GPR demux suite (18 suites)
 clang -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined \
   -c drivers/audio/Tb376fcAudioAcfBlob.c -o /tmp/acf.o
 clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
@@ -42,7 +42,7 @@ clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
   /tmp/acf.o \
   -o /tmp/test_audio && /tmp/test_audio
 
-# Microphone TX codec, SPF & DSP suite (6 suites)
+# Microphone TX codec, SPF & DSP suite (8 suites)
 clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
   -DTB376FC_MIC_HOST_TEST=1 \
   -Idrivers/audio -Idrivers/common \

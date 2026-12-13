@@ -148,10 +148,12 @@ Enforced automatically by `tools/build.py` and `tools/pack.py` on every build:
     `tb376fc-a1-tier=4`) governs PSCI `CPU_SUSPEND` deep idle (unclamped CPU
     timer deadlines + S2Idle `timer_set_user_idle_level(128)`), GMU HFI Mode 2
     (`opp=0 / bw=0`) CX slumber + 0 Hz parked GPU DCVS/addonWatch/autoloop,
-    Dual-DSI ULPS, 0 Hz parked DP PM/microSD/MicTx/idle BT workers, 500 ms
-    tethered USB S2Idle poll, Novatek LPWG tap-to-wake, Hall smart-cover wake
-    (`QSH` on-change + GPIO), UFS AHIT, VPU idle, SmartBattery poll throttling,
-    SPMI keys sleep intervals, and ADSP/RPMh stream release.
+    Dual-DSI ULPS, 0 Hz parked DP PM/microSD/MicTx/idle BT/IMU/Sensors/Audio/
+    Touch `DEEP_SLEEP`/idle USB-OTG workers, 500 ms tethered USB S2Idle poll,
+    Novatek LPWG tap-to-wake, Hall smart-cover wake (`QSH` on-change + GPIO),
+    UFS AHIT, VPU idle, SmartBattery S2Idle poll backoff (`5 s` plugged / `15 s`
+    unplugged with instant USB-edge wake), quiet Wi-Fi S2Idle `M_SCAN_DONE`
+    event-pipe logging, SPMI keys sleep intervals, and ADSP/RPMh stream release.
   - Decoupled CPU/GPU thermal ladder (`Tb376fcAdreno825GmuHfi.cpp` +
     `Tb376fcEpssSmooth.cpp`) keeps steady-state thermals strictly below 85 C
     while sustaining full 120 Hz UI responsiveness (`OPP 5`, `688 MHz` steady

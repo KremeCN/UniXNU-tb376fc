@@ -5040,7 +5040,7 @@ void Tb376fcNovatekTouchService::runAutoloopSwipeSuite(uint32_t profile) {
         //   Selected via `tb376fc-periph-gate=<mode>` (default 1):
         //     mode=1: Gate 0A (Clock 4-State Sync + Flash Detector, Tags 0, 30..36)
         //             + Gate 0B (5x Customize Churn GPU Stress, Tag 37)
-        //     mode=2: Gate 1A (Wi-Fi Connect Xiaomi 13, Tags 40..42)
+        //     mode=2: Gate 1A (Wi-Fi Connect, Tags 40..42)
         //             + Gate 1B (BT Active Pair + Transfer 25s window, Tags 43..44)
         //             + Gate 1C (Live Swap telemetry window)
         //     mode=3: Gates 2 & 3 (Shader Cache Cold/Warm, EPSS/UBWC Tag 45,
@@ -5287,13 +5287,18 @@ void Tb376fcNovatekTouchService::runAutoloopSwipeSuite(uint32_t profile) {
                 if (haveFbCap) (void)tb376fc_fbcap_capture_now(40U);
                 sleepInterruptible(200U);
 
-                // Optional tap on scanned SSID row + password entry if tb376fc--tap-y set
+                // Optional tap on scanned SSID row + password entry if tb376fc-bench-wifi-tap-y set
                 uint32_t wifiTapY = 0U;
                 (void)PE_parse_boot_argn("tb376fc-bench-wifi-tap-y", &wifiTapY, sizeof(wifiTapY));
                 if (wifiTapY >= 600U && wifiTapY <= 1800U) {
                     emitTap(1800, static_cast<int32_t>(wifiTapY));
                     sleepInterruptible(2400U);
-                    typeAsciiP11("vmzmzbsrms9bhm3\n");
+                    char uiPsk[64];
+                    for (uint32_t pi = 0U; pi < 64U; ++pi) uiPsk[pi] = '\0';
+                    if (PE_parse_boot_argn("tb376fc-bench-ui-psk", uiPsk, sizeof(uiPsk) - 2U) && uiPsk[0] != '\0') {
+                        typeAsciiP11(uiPsk);
+                        typeAsciiP11("\n");
+                    }
                 }
                 sleepInterruptible(12000U);  // Wait for WPA2 4-way + DHCP IPv4 on en1
                 if (haveFbCap) (void)tb376fc_fbcap_capture_now(41U);

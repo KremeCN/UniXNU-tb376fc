@@ -3,10 +3,10 @@
 This directory contains the freestanding XNU sensor hub, IMU, Hall folio, ambient-light color, and orientation synchronization drivers for the **Lenovo Xiaoxin Pad Pro 13 (TB376FC / Qualcomm SM8735P)**:
 
 - **ADSP QSH IMU & Sensor Hub (`imu/`)**:
-  - Pure-integer (`-mgeneral-regs-only`, 0 FP/SIMD) Qualcomm Sensor Hub (QSH) client over QRTR/QMI (`SNS_CLIENT_SVC 0x190`), FastRPC `sensorspd` SMQ/Meta codec + `apps_std` virtual sensor registry FS (`135` calibration files), ST LSM6DSV accelerometer/gyroscope (`-x,-y,+z` TB376FC axes), STK6B9x ambient-light sensor, BU52053NVX Hall sensor, 4-way orientation hysteresis filter, and S2Idle `15,000 ms` GLINK pause/resume (`Tb376fcImu.{h,cpp}`, `Tb376fcImu*.h`).
+  - Pure-integer (`-mgeneral-regs-only`, 0 FP/SIMD) Qualcomm Sensor Hub (QSH) client over QRTR/QMI (`SNS_CLIENT_SVC 0x190`), FastRPC `sensorspd` SMQ/Meta codec + `apps_std` virtual sensor registry FS (`135` calibration files), ST LSM6DSV accelerometer/gyroscope (`-x,-y,+z` TB376FC axes), STK6B9x ambient-light sensor, BU52053NVX Hall sensor, 4-way orientation hysteresis filter, and S2Idle `0 Hz` indefinite park with GLINK pause/resume (`Tb376fcImu.{h,cpp}`, `Tb376fcImu*.h`).
 
 - **IOHID Sensors, Hall Folio, ALS Color & Orientation Sync (`sensors/`)**:
-  - `Tb376fcSensorsAndPeripherals.{h,cpp}`: Read-only GPIO 135 Hall folio state machine with cover-open wake reliability, boot-flat orientation resolution, post-SpringBoard `0x69 -> targetOrient` orientation sync, Apple vendor accelerometer (`0xFF0C`), and pogo keyboard/trackpad bridge.
+  - `Tb376fcSensorsAndPeripherals.{h,cpp}`: Read-only GPIO 135 Hall folio state machine with cover-open wake reliability, `0 Hz` indefinite S2Idle park, boot-flat orientation resolution, post-SpringBoard `0x69 -> targetOrient` orientation sync, Apple vendor accelerometer (`0xFF0C`), and pogo keyboard/trackpad bridge.
   - `Tb376fcAlsColor.h`: Pure-integer CIE XYZ (`mLux -> f64` bit encoding) ambient-light color bridge for True Tone / auto-brightness.
   - `Tb376fcNetworkStackUserClient.cpp`: Companion network-stack user client bridge.
 

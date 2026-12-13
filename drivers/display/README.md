@@ -47,7 +47,7 @@ clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
 clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
   -I$DPU $DPU/test_dpu_llcc.cpp -o /tmp/test_dpu_llcc && /tmp/test_dpu_llcc
 
-# 6. DP Alt-Mode external display & DP Audio (12 suites)
+# 6. DP Alt-Mode external display & DP Audio (14 suites)
 clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
   -DTB376FC_DP_HOST_TEST=1 -I$DP -I$USB -Idrivers/common \
   $DP/Tb376fcDpAltMode.cpp $DP/Tb376fcDpAudio.cpp $DP/test_dp_ext.cpp \

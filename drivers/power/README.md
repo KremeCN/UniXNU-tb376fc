@@ -4,8 +4,8 @@ This directory contains the freestanding XNU power management, display backlight
 
 - **Smart Battery & USB-PD Charging Telemetry (`Tb376fcSmartBattery.{h,cpp}`)**:
   - Read-only SPMI observer telemetry for PM7550BA QBG/BCL/VADC and dual SMB1500 chargers, plus TSENS die-temperature monitoring.
-  - Structural ADSP GLINK `"PMIC_RTR_ADSP_APPS"` firewall (default strictly read-only with opt-in thermal/limit guardrails), 4.50 V HV cell OCV + IR-compensated SoC filtering, 45 W USB-PD adapter reporting, and `IOPMPowerSource` publication.
-  - 24 KiB static-BSS CRC-32 standby telemetry ring (`"PWR1"`, `drivers/common/Tb376fcStandbyRing.h`).
+  - Structural ADSP GLINK `"PMIC_RTR_ADSP_APPS"` firewall (default strictly read-only with opt-in thermal/limit guardrails), 4.50 V HV cell OCV + IR-compensated SoC filtering, 45 W USB-PD adapter reporting, S2Idle poll backoff (`5000 ms` plugged / `15000 ms` unplugged with instant USB-edge wake), and `IOPMPowerSource` publication.
+  - 24 KiB lazy-allocated (`IOMallocData`) CRC-32 standby telemetry ring (`"PWR1"`, `drivers/common/Tb376fcStandbyRing.h`).
 
 - **PMK8550 RTC, Dual-DSI Backlight & S2Idle Coordinator (`Tb376fcBacklight.{h,cpp}`)**:
   - Ripple-safe PMK8550 SPMI RTC reader with UFS wall-clock offset persistence (`tb376fc-utc`).

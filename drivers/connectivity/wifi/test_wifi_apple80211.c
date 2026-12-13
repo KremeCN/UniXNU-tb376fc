@@ -219,8 +219,8 @@ static void test_caps_chans_state_and_assoc(void) {
     areq[0x004] = 2u; /* ad_mode = INFRASTRUCTURE */
     areq[0x008] = TB376FC_A11_AUTH_LOWER_OPEN;
     areq[0x00c] = TB376FC_A11_AUTH_UPPER_WPA2_PSK;
-    areq[0x010] = 9u; /* ssid_len = 9 ("Xiaomi 13") */
-    memcpy(areq + 0x014, "Xiaomi 13", 9);
+    areq[0x010] = 9u; /* ssid_len = 9 ("TestAP 5G") */
+    memcpy(areq + 0x014, "TestAP 5G", 9);
     const uint8_t test_bssid[6] = {0xaa, 0xbb, 0xcc, 0x11, 0x22, 0x33};
     memcpy(areq + 0x034, test_bssid, 6);
     areq[0x03c] = 1u;  /* ad_key.version = 1 */
@@ -234,7 +234,7 @@ static void test_caps_chans_state_and_assoc(void) {
     assert(tb376fc_wifi_a11_handle_ioctl(&st, 1, TB376FC_A11_IOC_ASSOCIATE, &val, areq, &alen, sizeof(areq), 200u, &act) == 0);
     assert((act & TB376FC_A11_ACT_ASSOC_REQ) != 0u);
     assert(st.pending_assoc.ssid_len == 9u);
-    assert(memcmp(st.pending_assoc.ssid, "Xiaomi 13", 9) == 0);
+    assert(memcmp(st.pending_assoc.ssid, "TestAP 5G", 9) == 0);
     assert(st.pending_assoc.has_bssid == 1u && memcmp(st.pending_assoc.bssid, test_bssid, 6) == 0);
     assert(st.pending_assoc.has_pmk == 1u && st.pending_assoc.pmk[0] == 0xa0u && st.pending_assoc.pmk[31] == 0xbfu);
     assert(st.pending_assoc.rsn_ie_len == 22u && st.pending_assoc.rsn_ie[0] == 0x30u);
@@ -243,7 +243,7 @@ static void test_caps_chans_state_and_assoc(void) {
     Tb376fcWifiA11Ap joined;
     memset(&joined, 0, sizeof(joined));
     memcpy(joined.bssid, test_bssid, 6);
-    memcpy(joined.ssid, "Xiaomi 13", 9);
+    memcpy(joined.ssid, "TestAP 5G", 9);
     joined.ssid_len = 9u;
     joined.channel = 6u;
     joined.security = 3u;

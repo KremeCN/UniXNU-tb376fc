@@ -4,7 +4,7 @@
  *   - Exact 24A446 Apple80211 association flow (IOC_20, IOC_2, IOC_21, IOC_50, IOC_96, IOC_552, IOC_563)
  *   - IEEE 802.11 Open Auth + AssocReq/Resp + Deauth frame wire tests
  *   - End-to-end WPA2-PSK CCMP-128 4-Way Handshake (M1->M2->M3->M4) + RFC 3394 GTK wrap/unwrap
- *     + wrong-passphrase MIC reject + Group Key Rekey (GTK rotation) using target "Xiaomi 13"
+ *     + wrong-passphrase MIC reject + Group Key Rekey (GTK rotation) using target "TestAP 5G"
  */
 #include <cassert>
 #include <cstdio>
@@ -128,11 +128,11 @@ static void testMgmtFrames(void) {
     uint16_t st = 99u;
     assert(tb376fc_wifi_parse_auth_resp(aresp, sizeof(aresp), bssid, sta, &st) && st == 0u);
 
-    /* Build RSN IE + AssocReq for "Xiaomi 13" */
+    /* Build RSN IE + AssocReq for "TestAP 5G" */
     uint8_t rsn[128];
     const size_t rsnLen = tb376fc_wifi_build_wpa2_rsn_ie(nullptr, 0u, rsn);
     assert(rsnLen == 22u && rsn[0] == 0x30u && rsn[1] == 20u);
-    const uint8_t ssid[] = "Xiaomi 13";
+    const uint8_t ssid[] = "TestAP 5G";
     const size_t qlen = tb376fc_wifi_build_assoc_req(
         sta, bssid, ssid, 9u, 0x0431u, false, rsn, static_cast<uint8_t>(rsnLen), 2u, buf, sizeof(buf));
     assert(qlen > 80u && buf[0] == 0x00u && buf[1] == 0x00u);
@@ -156,8 +156,8 @@ static void testMgmtFrames(void) {
 static void testWpa2FourWayAndGroupRekey(void) {
     const uint8_t sta[6] = {0x00, 0x03, 0x7f, 0x12, 0x84, 0x84};
     const uint8_t bssid[6] = {0x22, 0x33, 0x44, 0x55, 0x66, 0x77};
-    const uint8_t ssid[] = "Xiaomi 13";
-    const char pass[] = "vmzmzbsrms9bhm3";
+    const uint8_t ssid[] = "TestAP 5G";
+    const char pass[] = "testwpa2passkey";
 
     uint8_t pmk[32];
     assert(tb376fc_wifi_wpa2_derive_pmk(pass, sizeof(pass) - 1u, ssid, 9u, pmk) == TB376FC_WIFI_OK);

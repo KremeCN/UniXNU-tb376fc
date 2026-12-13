@@ -34,14 +34,15 @@ UniXNU checkout, Mesa checkout, iOS SDK, and user-supplied stock/device assets.
     generation) and `H6ISP.mediacapture` (photo + H.264 `.mov` video capture for
     rear and front sensors) built from `drivers/camera/`.
 - **Zero-legacy standalone build, CI & packaging**:
-  - `tools/test.py` runs **62 host verification targets** (51 ASan+UBSan C/C++
-    driver & XNU helper test suites, 7 strict C11/C++17 header syntax checks, 2
-    repository hygiene checks, 1 pack/codesign verifier, and 1 camera metallib
-    reproducibility check), enforced continuously by `.github/workflows/ci.yml`.
-  - `tools/build.py` cross-compiles all 16 components (14 kernel archives +
-    `camera-ext` + `gpu-metal-shim`, 17 artifacts, 91 TUs) and enforces 0
-    FP/SIMD, 0 `dc zva`, 0 stack-protector imports, and 0 `__mod_init_func`
-    sections.
+  - `tools/test.py` runs **66 host verification targets** (53 ASan+UBSan C/C++
+    driver & XNU helper test suites, 8 strict C11/C++17 header syntax checks, 2
+    repository hygiene checks, 2 pack/codesign/guard verifiers, and 1 camera
+    metallib reproducibility check), enforced continuously by
+    `.github/workflows/ci.yml`.
+  - `tools/build.py` cross-compiles all 17 components (14 kernel archives +
+    `camera-ext` + `gpu-metal-shim` + `vpu-vt`, 19 artifacts, 96 TUs) and
+    enforces 0 FP/SIMD, 0 `dc zva`, 0 stack-protector imports, and 0
+    `__mod_init_func` sections.
   - `tools/pack.py` applies all 22 XNU patches, generates 5-family `24A446`
     arm64e PAC ABI bindings, links and prelinks the kernel fileset, and packs a
     deterministic Android v4 `boot.img` with strict `--mode prod` vs
@@ -50,13 +51,13 @@ UniXNU checkout, Mesa checkout, iOS SDK, and user-supplied stock/device assets.
 ## Quick Start
 
 ```bash
-# 1. Run all 62 host verification targets (51 ASan+UBSan suites + headers + tools + hygiene)
+# 1. Run all 66 host verification targets (53 ASan+UBSan suites + headers + tools + hygiene)
 python3 -B tools/test.py
 
 # 2. Run repository hygiene & binary-blob check standalone
 python3 -B tools/check_hygiene.py
 
-# 3. Cross-compile all 16 components (14 kernel archives + camera-ext + gpu-metal-shim)
+# 3. Cross-compile all 17 components (14 kernel archives + camera-ext + gpu-metal-shim + vpu-vt)
 python3 -B tools/build.py \
   --unixnu-root /path/to/UniXNU \
   --sdk-root /path/to/sdks/iphoneos-26.2 \
@@ -102,6 +103,10 @@ external asset contracts, and `--mode verify` usage.
   layout, reproducible build/pack workflow, and verification gates.
 - [patches/README.md](patches/README.md) — Unified upstream patch series index
   (`xnu`, `unixnu`, `adreno-metal`, `turnip`, `metal2vulkan`).
+- [CONTRIBUTING.md](CONTRIBUTING.md) — Contributor guidelines, kernel safety
+  invariants, and local CI verification commands.
+- [SECURITY.md](SECURITY.md) — Security boundaries and vulnerability reporting
+  policy.
 
 ## Repository Layout
 
@@ -131,6 +136,13 @@ CLI arguments documented in [docs/build-guide.md](docs/build-guide.md).
 
 ## License
 
-All original source code, scripts, patches, and documentation in this
-repository are licensed under the **BSD-2-Clause-Patent** license. See
-[LICENSE](LICENSE) for full terms.
+All original source code, scripts, and documentation in this repository are
+licensed under the **BSD-2-Clause-Patent** license (see [LICENSE](LICENSE)),
+except:
+
+- Files explicitly marked `SPDX-License-Identifier: MIT` under `drivers/gpu/`
+  (derived from or integrated with MIT-licensed upstream UniXNU `Adreno740` /
+  `AdrenoMetal` components), which retain the **MIT** license.
+- Upstream patch series under `patches/`, which follow their respective
+  upstream project licenses (`APSL-2.0` for XNU in [LICENSES/APSL-2.0.txt](LICENSES/APSL-2.0.txt), `MIT` for AdrenoMetal /
+  Turnip / Metal2Vulkan, and `BSD-2-Clause-Patent` for UniXNU).

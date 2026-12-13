@@ -17,25 +17,29 @@ This directory contains the freestanding XNU touchscreen, active stylus, and phy
 
 ## Host ASan + UBSan Unit Tests
 
-From the repository root (all 4 standalone suites compile with `-Wall -Wextra -Werror -fsanitize=address,undefined`):
+From the repository root (all 5 standalone suites compile with `-Wall -Wextra -Werror -fsanitize=address,undefined`):
 
 ```bash
 TCH=drivers/input/touch
 KEY=drivers/input/keys
 
-# 1. Tap-to-Wake & SmartCover interlock (9 assertions)
+# 1. 10-finger Multi-Touch HID, Palm Rejection & Stylus Concurrency (8 suites)
+clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
+  -I$TCH $TCH/test_multitouch.cpp -o /tmp/test_multitouch && /tmp/test_multitouch
+
+# 2. Tap-to-Wake & SmartCover interlock (9 assertions)
 clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
   -I$TCH $TCH/test_tap_wake.cpp -o /tmp/test_tap_wake && /tmp/test_tap_wake
 
-# 2. Active Stylus tilt/pressure/palm rejection & dock SPI guard (15 suites)
+# 3. Active Stylus tilt/pressure/palm rejection & dock SPI guard (15 suites)
 clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
   -I$TCH $TCH/test_stylus.cpp -o /tmp/test_stylus && /tmp/test_stylus
 
-# 3. NT36536 TDDI LPWG & sleep-teardown guard (11 suites)
+# 4. NT36536 TDDI LPWG & sleep-teardown guard (11 suites)
 clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
   -I$TCH $TCH/test_tddi_lpwg.cpp -o /tmp/test_tddi_lpwg && /tmp/test_tddi_lpwg
 
-# 4. SPMI v7.0.2 Physical Keys & PSCI Shutdown/Restart (8 tests)
+# 5. SPMI v7.0.2 Physical Keys & PSCI Shutdown/Restart (8 tests)
 clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
   -DTB376FC_KEYS_HOST_TEST=1 -I$KEY -Idrivers/common \
   $KEY/Tb376fcSpmiKeys.cpp $KEY/test_spmi_keys.cpp -o /tmp/test_spmi_keys && /tmp/test_spmi_keys

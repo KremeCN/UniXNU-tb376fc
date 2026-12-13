@@ -55,7 +55,7 @@ clang++ -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined \
 clang++ -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined \
   -DTB376FC_A825_HOST_TEST=1 -I$KMD $TST/test_gpu_guard.cpp $KMD/Tb376fcAdreno825ZapScanout.cpp -o /tmp/test_gpu_guard && /tmp/test_gpu_guard
 
-# 7. AdrenoMetal, Turnip, metal2vulkan & Lock Screen Clock Addon Verifier (19 suites)
+# 7. AdrenoMetal, Turnip, metal2vulkan & Lock Screen Clock Addon Verifier (21 suites)
 clang++ -std=c++17 -O2 -pthread -Wall -Wextra -Werror -fsanitize=address,undefined \
   -Idrivers/gpu/metal drivers/gpu/metal/test_gpu_addon.cpp -o /tmp/test_gpu_addon && /tmp/test_gpu_addon
 ```
