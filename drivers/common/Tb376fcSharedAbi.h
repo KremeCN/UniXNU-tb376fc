@@ -170,6 +170,7 @@ int      tb376fc_dwc3_usb_start(void);
 int      tb376fc_dwc3_usb_poll(void);
 uint32_t tb376fc_usb_is_suspended(void);
 int      tb376fc_usb_otg_start(void);
+void     tb376fc_usb_otg_notify_wake(void);
 uint32_t tb376fc_otg_ring_pull(uint8_t *out_buf, uint32_t out_cap);
 int      tb376fc_sdcard_start(void);
 void     tb376fc_ufs_persist_wake(void);
@@ -236,8 +237,10 @@ extern volatile uint32_t tb376fc_keys_hid_reports_sent;
 extern volatile uint32_t native_touch_seq;
 
 int      tb376fc_imu_start(void);
+void     tb376fc_imu_notify_wake(void);
 int      tb376fc_imu_inject_orientation(uint8_t orient);
 void     tb376fc_imu_clear_injection(void);
+void     tb376fc_hid2_notify_wake(void);
 uint32_t tb376fc_hid2_smart_cover_open_holdoff_active(void);
 int      tb376fc_spmi_keys_inject_power(uint32_t hold_ms);
 

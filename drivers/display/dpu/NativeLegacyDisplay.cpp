@@ -51,6 +51,9 @@ extern void tb376fc_a1_s2idle_sync_power_state(uint32_t s2idle_state, uint32_t w
 __attribute__((weak)) int tb376fc_sdcard_notify_sleep(bool sleeping) { (void)sleeping; return 0; }
 __attribute__((weak, noinline)) uint32_t tb376fc_dp_ext_is_active(void) { return 0u; }
 __attribute__((weak, noinline)) void tb376fc_dp_pm_notify_display_power(void) {}
+__attribute__((weak)) void tb376fc_imu_notify_wake(void) {}
+__attribute__((weak)) void tb376fc_hid2_notify_wake(void) {}
+__attribute__((weak)) void tb376fc_usb_otg_notify_wake(void) {}
 volatile uint32_t tb376fc_display_dsi_ulps = 0u;
 volatile uint32_t tb376fc_display_dcs_asleep = 0u;
 volatile uint32_t tb376fc_display_a1_stage = 0u;
@@ -563,6 +566,19 @@ static inline void tb376fcDpuCleanDcache(const void *va, size_t len) {
     __asm__ volatile("dsb sy" ::: "memory");
 }
 
+static IOLock *tb376fcDpuEnsureLock(IOLock **slot) {
+    if (!slot) return nullptr;
+    if (IOLock *cur = __atomic_load_n(slot, __ATOMIC_ACQUIRE)) return cur;
+    IOLock *fresh = IOLockAlloc();
+    if (!fresh) return nullptr;
+    IOLock *expected = nullptr;
+    if (__atomic_compare_exchange_n(slot, &expected, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        return fresh;
+    }
+    IOLockFree(fresh);
+    return expected;
+}
+
 static bool tb376fcDpuCbTlbSync(void) {
     if (!gTb376fcDpuCb) return false;
     gTb376fcDpuCb[0x618u / 4u] = 0u;  // S1_TLBIALL
@@ -783,9 +799,7 @@ static bool tb376fcDpuDirectInit(void) {
     gTb376fcDpuL2 = l2;
     gTb376fcDpuL3 = reinterpret_cast<uint64_t *>(l3Virt);
     gTb376fcDpuL3Phys = static_cast<uint64_t>(l3Pa);
-    if (!gTb376fcDpuCbLock) {
-        gTb376fcDpuCbLock = IOLockAlloc();
-    }
+    (void)tb376fcDpuEnsureLock(&gTb376fcDpuCbLock);
     tb376fcDpuLlccInitAndConfigure();
     gTb376fcDpuDirectOk = true;
     tb376fc_dpu_direct_state = 0x80000000u | static_cast<uint32_t>(dispBank);
@@ -1651,10 +1665,8 @@ static bool tb376fcDpuPccEnsureInit(void) {
     if (__atomic_load_n(&gDpuPccInitDone, __ATOMIC_ACQUIRE) != 0u) {
         return gDpuPccEnabled != 0u && gDpuPccCtx.dspp0Pcc != nullptr;
     }
-    if (!gDpuPccLock) {
-        gDpuPccLock = IOLockAlloc();
-    }
-    if (gDpuPccLock) IOLockLock(gDpuPccLock);
+    IOLock *pccLk = tb376fcDpuEnsureLock(&gDpuPccLock);
+    if (pccLk) IOLockLock(pccLk);
     if (__atomic_load_n(&gDpuPccInitDone, __ATOMIC_ACQUIRE) == 0u) {
         unsigned pccArg = 1u;
         (void)PE_parse_boot_argn("tb376fc-pcc", &pccArg, sizeof(pccArg));
@@ -3398,7 +3410,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                 fenceFor=nullptr;return true;
             }
         }
-        fenceTimer->setTimeoutUS(fencePollUs());
+        if(fenceTimer)fenceTimer->setTimeoutUS(fencePollUs());
         return false;
     }
     bool isPanelHardwareAwake() const {
@@ -3448,10 +3460,14 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                 }
                 return;
             }
-            __atomic_store_n(&gTb376fcFenceWaitTarget,earlyFenceTarget,__ATOMIC_RELAXED);
-            __atomic_store_n(&gTb376fcFenceWaitArmed,1u,__ATOMIC_RELEASE);
-            fenceTimer->setTimeoutUS(fencePollUs());
-            return;
+            if(fenceTimer) {
+                __atomic_store_n(&gTb376fcFenceWaitTarget,earlyFenceTarget,__ATOMIC_RELAXED);
+                __atomic_store_n(&gTb376fcFenceWaitArmed,1u,__ATOMIC_RELEASE);
+                fenceTimer->setTimeoutUS(fencePollUs());
+                return;
+            }
+            earlyFenceActive=false;earlyFenceSlot=-1;earlyFenceSince=0;
+            releasePendingScanoutSurface();
         }
         transferred=false;kickSwapQueue();
     }
@@ -4044,6 +4060,9 @@ public:
                 tb376fc_bt_notify_wake();
                 tb376fc_a825_notify_wake();
                 tb376fc_dp_pm_notify_display_power();
+                tb376fc_imu_notify_wake();
+                tb376fc_hid2_notify_wake();
+                tb376fc_usb_otg_notify_wake();
                 tb376fc_display_power_wakes=tb376fc_display_power_wakes+1u;
                 IOLog("[tb376fc-disp-pwr] wake (0->1) stg=%u dcs=%u ulps=%u rpmh=%u hz=%u rc=%d wakes=%u\n",
                       static_cast<unsigned>(a1Stage),
@@ -4087,6 +4106,9 @@ public:
                     tb376fc_bt_notify_wake();
                     tb376fc_a825_notify_wake();
                     tb376fc_dp_pm_notify_display_power();
+                    tb376fc_imu_notify_wake();
+                    tb376fc_hid2_notify_wake();
+                    tb376fc_usb_otg_notify_wake();
                     tb376fc_display_power_wakes=tb376fc_display_power_wakes+1u;
                     IOLog("[tb376fc-disp-pwr] wake (0->1) rpmh_reassert=%u hz=%u vsync_resumed=1 wakes=%u\n",
                           static_cast<unsigned>(tb376fc_dfps_rpmh_reasserts),

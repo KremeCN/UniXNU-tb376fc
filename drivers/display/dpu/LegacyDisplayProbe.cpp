@@ -741,6 +741,7 @@ void native_legacy_display_late_probe(void) {
                             }
                         }
                         finishUnitScalePolicy(true);
+                        OSSafeReleaseNULL(ranges);OSSafeReleaseNULL(memory);
                         OSSafeReleaseNULL(displayTreeParent);
                         native_legacy_display_checkpoint();return;
                     }
