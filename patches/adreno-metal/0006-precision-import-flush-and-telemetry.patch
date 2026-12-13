@@ -210,7 +210,7 @@
   }
  }
  - (void)replaceRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level withBytes:(const void *)bytes bytesPerRow:(NSUInteger)row {
-@@ -2007,28 +2105,143 @@
+@@ -2007,28 +2105,146 @@
  // (IOSurfaceGetBaseAddress maps it into the task the first time) and sorting the ranges cost CPU on every commit and completion. The
  // kernel keeps imports right without it: read-only ones are mapped coherent, GPU-written ones are cleaned and invalidated when mapped and
  // unmapped, and write-combined surfaces hold no line at all.
@@ -336,7 +336,6 @@
 +   if(!afterGpu && !buf.tbImportDirty){gSurfaceSeedSkips++;continue;}
 +   const size_t len=(size_t)[buf length];
 +   if(!len)continue;
-+   if(!afterGpu)buf.tbImportDirty=0u;
 +   uintptr_t cleanAddr=(uintptr_t)buf.wrapped;
 +   size_t cleanLen=len;
 +   if(buf.handle) {
@@ -355,16 +354,20 @@
 +    if(a.base!=b.base)return a.base<b.base;
 +    return a.len<b.len;
 +   });
-+   const auto last=std::unique(bufs.begin(),bufs.end(),[](const WrapItem &a,const WrapItem &b){
-+    return a.base==b.base && a.len==b.len;
-+   });
 +   const uint32_t wFlags=kTbCleanFlagWrapped | (afterGpu?kTbCleanFlagInvalidate:0u);
-+   for(auto it=bufs.begin();it!=last;++it) {
++   for(size_t i=0,j=0;i<bufs.size();i=j) {
++    for(j=i+1;j<bufs.size() && bufs[j].base==bufs[i].base && bufs[j].len==bufs[i].len;++j){}
 +    const uint64_t began=nowUs();
-+    const int rc=cleanFn((uint64_t)it->base,(uint64_t)it->len,wFlags);
-+    if(rc>=0)it->buf.tbImportCacheKind=(rc==0)?2u:1u;
++    const int rc=cleanFn((uint64_t)bufs[i].base,(uint64_t)bufs[i].len,wFlags);
++    if(rc>=0) {
++     const uint8_t kind=(rc==0)?2u:1u;
++     for(size_t k=i;k<j;++k) {
++      bufs[k].buf.tbImportCacheKind=kind;
++      if(!afterGpu)bufs[k].buf.tbImportDirty=0u;
++     }
++    }
 +    if(rc>0) {
-+     gSurfaceFlushBytes+=it->len;gTimeSurfaceFlush.add(began);flushed+=it->len;
++     gSurfaceFlushBytes+=bufs[i].len;gTimeSurfaceFlush.add(began);flushed+=bufs[i].len;
 +     if(afterGpu)gSurfaceInvCleans++;
 +    } else if(rc==0) {
 +     gSurfaceWcSkips++;
@@ -374,7 +377,7 @@
   }
   return flushed;
  }
-@@ -2107,10 +2320,31 @@
+@@ -2107,10 +2323,31 @@
    strlcpy(gUnalignedImage,name?name+1:(info.dli_fname?info.dli_fname:"?"),sizeof gUnalignedImage);
   } else {gUnalignedCaller=(uint64_t)caller;gUnalignedImage[0]=0;}
  }
@@ -406,7 +409,7 @@
   if(gLogTextures && self.wrapped)logTexture("no-copy",d,nullptr,0,self.wrapped,offset,row,texture!=nil);
   return (id<MTLTexture>)texture;
  }
-@@ -2119,7 +2353,9 @@
+@@ -2119,7 +2356,9 @@
   NmbTexture *handle=nmb_texture_new_linear(self.handle,&descriptor,offset,row,image);
   if(!handle){NBLOG(@"native-metal: linear texture refused: %@",lastError());return nil;}
   NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);texture.descriptor=descriptor;
@@ -416,8 +419,8 @@
 + return (id<MTLTexture>)texture;
  }
  @end
-
-@@ -2766,7 +3002,8 @@
+ 
+@@ -2766,7 +3005,8 @@
  @property(nonatomic) uint64_t committedUs;
  @property(nonatomic) uint32_t commitIndex;
  @property(nonatomic,strong) NSMutableArray *scheduledHandlers,*completedHandlers;
@@ -427,7 +430,7 @@
  // Runtime handles retain GPU storage, but only the Objective-C owner retains
  // a no-copy deallocator, its memory owner and texture/heap ancestry.
  @property(nonatomic,strong) NSMutableSet *resourceOwners;
-@@ -3863,7 +4100,7 @@
+@@ -3863,7 +4103,7 @@
  - (void)buffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset index:(NSUInteger)index stage:(uint32_t)stage {
   MetalTimeScope mtlScope;
   if(buffer && ![(id)buffer isKindOfClass:[NBBuffer class]]){[_commandBuffer refuse:@"foreign buffer"];return;}
@@ -436,7 +439,7 @@
   if(drawStatsOn())[self noteState:kDSBuffer key:stage<<8|(uint32_t)index object:(__bridge const void *)buffer value:offset];
   if(dumpMaybe(_commandBuffer))[self dumpBind:buffer?@[buffer,@(offset)]:nil index:index stage:stage];
   __unsafe_unretained NBEncoder *enc=self;
-@@ -4609,10 +4846,12 @@
+@@ -4609,10 +4849,12 @@
  }
  - (void)copyFromBuffer:(id<MTLBuffer>)s sourceOffset:(NSUInteger)so toBuffer:(id<MTLBuffer>)d destinationOffset:(NSUInteger)dO size:(NSUInteger)n {
   if(![self buffers:NB_OBJECTS(s,d) count:2])return;
@@ -449,7 +452,7 @@
   ENCODE([self check:nmb_blit_fill_buffer(self.handle,[(NBBuffer *)b handle],r.location,r.location+r.length,v) what:"fillBuffer"]);
  }
  - (void)copyFromTexture:(id<MTLTexture>)s sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl sourceOrigin:(MTLOrigin)so sourceSize:(MTLSize)z
-@@ -4683,6 +4922,7 @@
+@@ -4683,6 +4925,7 @@
                 toBuffer:(id<MTLBuffer>)d destinationOffset:(NSUInteger)o destinationBytesPerRow:(NSUInteger)row destinationBytesPerImage:(NSUInteger)image
                  options:(MTLBlitOption)options {
   if(![self textures:NB_OBJECTS(s) count:1] || ![self buffers:NB_OBJECTS(d) count:1])return;
@@ -457,7 +460,7 @@
   const std::array<uint64_t,3> a={so.x,so.y,so.z},size={z.width,z.height,z.depth};
   const uint64_t opt=(uint64_t)options;
   ENCODE([self check:nmb_blit_texture_to_buffer_options(self.handle,[(NBTexture *)s handle],slice,level,a.data(),size.data(),[(NBBuffer *)d handle],o,row,image,opt)
-@@ -4695,6 +4935,7 @@
+@@ -4695,6 +4938,7 @@
  }
  - (void)generateMipmapsForTexture:(id<MTLTexture>)t {
   if(![self textures:NB_OBJECTS(t) count:1])return;
@@ -465,7 +468,7 @@
   // A refusal names the texture's pixel format, type and levels: what decides whether the runtime can filter it.
   const std::string what=[NSString stringWithFormat:@"generateMipmapsForTexture: (pixel format %lu, type %lu, %lu levels)",
                           (unsigned long)t.pixelFormat,(unsigned long)t.textureType,(unsigned long)t.mipmapLevelCount].UTF8String;
-@@ -5045,7 +5286,15 @@
+@@ -5045,7 +5289,15 @@
   }
  }
  - (void)noteSurfaceWrite:(NBTexture *)texture {
@@ -482,7 +485,7 @@
  }
  // IOGPUMetalCommandBuffer's userDictionary: a mutable dictionary per command buffer, which MPS keeps its per-buffer state in (nil lost it).
  static char kUserDictionaryKey;
-@@ -5058,7 +5307,7 @@
+@@ -5058,7 +5310,7 @@
  // iPadOS 27: QuartzCore names the tasks a command buffer works for (GPU time attribution), on every buffer; there is no such accounting here.
  - (void)setResponsibleTaskIDs:(const void *)ids count:(NSUInteger)count {(void)ids;(void)count;}
  - (instancetype)init {
@@ -491,7 +494,7 @@
   if(self){traceNumber=++gFrameNumber;createdUs=nowUs();createCpu=threadCpuUs();createTid=threadIdLow();earlyEligible=onRenderServerThread();if(earlyEligible){pthread_t none=nullptr;gEncodeReference.compare_exchange_strong(none,pthread_self());traceThread(1);}frontStage(traceNumber,0,1);}
   if(self && cpuProfOn()) {
    _cpuProf.active=true;
-@@ -5096,6 +5345,18 @@
+@@ -5096,6 +5348,18 @@
    }
    if([(NBObject *)resource purgeHold:YES])noteLateUse();
    if(![(NBObject *)resource keepForCommand:_handle])[self refuse:lastError()];
@@ -510,7 +513,7 @@
   }
   if(prof) {
    _cpuProf.objcOwnNs+=(cpuProfNowNs()-t0);
-@@ -5264,7 +5525,7 @@
+@@ -5264,7 +5528,7 @@
      else encodeLater([tHandle,seed]{nmb_texture_set_surface_seed(tHandle,seed);},__func__,__LINE__,0);
     }
    }
@@ -519,7 +522,7 @@
    const size_t copiesBefore=resolveCopies.size();
    out.texture=texture.handle;out.level=a.level;out.slice=a.slice;out.depth_plane=a.depthPlane;out.load=a.loadAction;out.store=a.storeAction;
    if(a.resolveTexture) {
-@@ -5593,8 +5854,8 @@
+@@ -5593,8 +5857,8 @@
   DetailCommandScope commandScope(traceNumber);
   traceThread(3);
   frontStage(traceNumber,self.commitIndex,8);
@@ -530,7 +533,7 @@
   if(_dumpAppIndex) {
    if(self.status==MTLCommandBufferStatusCompleted)for(NSDictionary *read in _dumpPassReads)dumpPrint(_dumpAppIndex,read);
    else dumpWrite("native-metal dump cb %llu: pass snapshots failed: %s\n",(unsigned long long)_dumpAppIndex,self.error.localizedDescription.UTF8String?:"command refused");
-@@ -5642,7 +5903,7 @@
+@@ -5642,7 +5906,7 @@
    }
   }
   presents.clear();
@@ -539,7 +542,7 @@
   dispatch_group_leave(_externalSyncGroup);
   self.wallpaperOutput=nil;
   @synchronized(gInFlight){[gInFlight removeObject:self];}
-@@ -5779,7 +6040,7 @@
+@@ -5779,7 +6043,7 @@
   if(!self.encodeFailure) {
    frontStage(traceNumber,self.commitIndex,4);
    const uint64_t fsT0=_cpuProf.active?cpuProfNowNs():0;
@@ -548,7 +551,7 @@
    if(_cpuProf.active) {
     _cpuProf.flushSurfacesNs+=(cpuProfNowNs()-fsT0);
     if(onEncodeQueue()) {
-@@ -6896,7 +7157,7 @@
+@@ -6896,7 +7160,7 @@
    NBLOG(@"native-metal: no-copy buffer refused: %@",lastError());return nil;
   }
   gNoCopyAll++;if(context)gNoCopyMade++;
@@ -557,7 +560,7 @@
   return (id<MTLBuffer>)buffer;
  }
  - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d {
-@@ -7601,7 +7862,9 @@
+@@ -7601,7 +7865,9 @@
   if(loader) {
    if(void *h=dlopen(loader,RTLD_NOW|RTLD_NOLOAD)) {
     auto supportsManifest=(uint32_t (*)(void))dlsym(h,"tu_darwin_supports_submit_manifest");
@@ -568,7 +571,7 @@
     auto setDontCare=(void (*)(void *,uint32_t,bool,bool))dlsym(h,"tu_darwin_set_renderpass_store_dontcare");
     if(setDontCare) nmb_device_set_turnip_store_dontcare_hook(gDevice,setDontCare);
     auto querySurfaceGen=(uint64_t (*)(uint64_t))dlsym(h,"tu_darwin_query_surface_gen");
-@@ -7614,6 +7877,7 @@
+@@ -7614,6 +7880,7 @@
     dlclose(h);
    }
   }
@@ -576,7 +579,7 @@
   watchImportPressure();
   logFlowCounts();
   logClientWork();
-@@ -8209,10 +8473,14 @@
+@@ -8209,10 +8476,14 @@
   // Turnip's own counters, once the runtime has loaded it.
   static void *turnip;
   static void (*cacheStats)(uint64_t *),(*modeStats)(uint64_t *),(*sideStats)(uint64_t *);
@@ -591,7 +594,7 @@
   }
   // ---- where this process's GPU memory is ----
   if(diagOn() && gDevice) {
-@@ -8332,6 +8600,33 @@
+@@ -8332,6 +8603,33 @@
      row("RM gmem %llu %lluM | sys auto %llu %lluM other %llu %lluM | exact %llu",(ull)rm[0],(ull)(rm[1]/1000),(ull)rm[2],
       (ull)(rm[3]/1000),(ull)rm[4],(ull)(rm[5]/1000),(ull)rm[6]);
     }
@@ -625,7 +628,7 @@
    }
    // Where passes cost more than one pass in tile memory: passes begun as instances, split inline; instance splits for a barrier, tile
    // memory, a memoryless write, a pending pipeline; stand-ins made and MiB; stand-in copies, of them at draws.
-@@ -8498,9 +8793,13 @@
+@@ -8498,9 +8796,13 @@
   row("J completed wait n=%llu total=%llums max=%llums t=%llu",(ull)gTimeWaitCompleted.count.load(),ms(gTimeWaitCompleted.total.load()),ms(gTimeWaitCompleted.slowest.load()),(ull)gWaitTimeouts.load());
   row("J resource wait n=%llu total=%llums max=%llums",(ull)gTimeResourceWait.count.load(),ms(gTimeResourceWait.total.load()),ms(gTimeResourceWait.slowest.load()));
   row("J resource checks=%llu skipped=%llu",(ull)gResourceChecks.load(),(ull)gResourceSkipped.load());

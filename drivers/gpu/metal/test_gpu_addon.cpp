@@ -794,6 +794,116 @@ static void test_alias_va_routing_and_post_inv_seed_refresh() {
     const uint64_t hitsBefore = boHits;
     flushSurfaces({{704, 0x150000000ull, 29ULL << 20, iosurfTex.backingBuffer(), iosurfTex.backingAliasLen, 1}}, false);
     assert(boHits == hitsBefore + 1 && boMisses == 1);
+
+    // 9. Wrapped shared buffers (patch 0006):
+    //    - Clean on CB #1 (dirty==1), skip on CB #2 when dirty==0 (avoids 35x dc cvac storm on
+    //      multi-MiB immutable MTLStorageModeShared assets), re-clean when contents/didModifyRange
+    //      sets dirty=1, and always run post-GPU invalidate on writtenWrappedBuffers.
+    //    - WC (rc==0 -> cacheKind==2) wrapped buffers still probe once and skip via wcSkips forever.
+    //    - Transient cleanFn failure (rc < 0) must NOT clobber tbImportCacheKind or tbImportDirty.
+    //    - Duplicate NBBuffer wrappers aliasing the same (cleanAddr, cleanLen) deduplicate to one
+    //      cleanFn call while updating cacheKind & tbImportDirty on EVERY aliased buffer.
+    struct MockWrappedBuf {
+        uint64_t wrapped;
+        uint64_t len;
+        uint64_t aliasPtr;
+        uint64_t aliasLen;
+        uint8_t tbImportDirty;
+        uint8_t tbImportCacheKind; // 0 == unknown, 1 == cacheable, 2 == WC
+        void contents() { if (wrapped) tbImportDirty = 1u; }
+        void didModifyRange() { if (wrapped) tbImportDirty = 1u; }
+    };
+    uint64_t wrapCleanCalls = 0, wrapWcSkips = 0, wrapSeedSkips = 0;
+    auto flushWrapped = [&](std::vector<MockWrappedBuf *> list, bool afterGpu,
+                            const std::function<int(uint64_t, uint64_t, bool)> &cleanFn) {
+        struct WrapItem { uint64_t base; uint64_t len; MockWrappedBuf *buf; };
+        std::vector<WrapItem> bufs;
+        for (MockWrappedBuf *buf : list) {
+            if (!buf || !buf->wrapped) continue;
+            if (buf->tbImportCacheKind == 2u) { ++wrapWcSkips; continue; }
+            if (!afterGpu && !buf->tbImportDirty) { ++wrapSeedSkips; continue; }
+            if (!buf->len) continue;
+            uint64_t cAddr = buf->wrapped;
+            uint64_t cLen = buf->len;
+            if (buf->aliasPtr && buf->aliasLen >= buf->len) {
+                cAddr = buf->aliasPtr;
+                cLen = buf->aliasLen;
+            }
+            bufs.push_back({cAddr, cLen, buf});
+        }
+        std::sort(bufs.begin(), bufs.end(), [](const WrapItem &a, const WrapItem &b) {
+            if (a.base != b.base) return a.base < b.base;
+            return a.len < b.len;
+        });
+        for (size_t i = 0, j = 0; i < bufs.size(); i = j) {
+            for (j = i + 1; j < bufs.size() && bufs[j].base == bufs[i].base && bufs[j].len == bufs[i].len; ++j) {}
+            ++wrapCleanCalls;
+            const int rc = cleanFn(bufs[i].base, bufs[i].len, afterGpu);
+            if (rc >= 0) {
+                const uint8_t kind = (rc == 0) ? 2u : 1u;
+                for (size_t k = i; k < j; ++k) {
+                    bufs[k].buf->tbImportCacheKind = kind;
+                    if (!afterGpu) bufs[k].buf->tbImportDirty = 0u;
+                }
+            }
+            if (rc == 0) ++wrapWcSkips;
+        }
+    };
+
+    // 9a. Cacheable wrapped buffer: CB #1 cleans & clears dirty; CB #2 (dirty==0) skips;
+    //     contents()/didModifyRange() re-arms dirty=1 and triggers re-clean; post-GPU always cleans.
+    MockWrappedBuf sharedWb{0x120000100ull, 4096ull, 0x220000000ull, 16384ull, 1u, 0u};
+    flushWrapped({&sharedWb}, false, [](uint64_t, uint64_t, bool) { return 1; });
+    assert(wrapCleanCalls == 1 && wrapSeedSkips == 0 && sharedWb.tbImportCacheKind == 1u && sharedWb.tbImportDirty == 0u);
+    flushWrapped({&sharedWb}, false, [](uint64_t, uint64_t, bool) { return 1; });
+    assert(wrapCleanCalls == 1 && wrapSeedSkips == 1 && sharedWb.tbImportCacheKind == 1u);
+    sharedWb.contents();
+    assert(sharedWb.tbImportDirty == 1u);
+    flushWrapped({&sharedWb}, false, [](uint64_t, uint64_t, bool) { return 1; });
+    assert(wrapCleanCalls == 2 && wrapSeedSkips == 1 && sharedWb.tbImportDirty == 0u);
+    sharedWb.didModifyRange();
+    assert(sharedWb.tbImportDirty == 1u);
+    flushWrapped({&sharedWb}, false, [](uint64_t, uint64_t, bool) { return 1; });
+    assert(wrapCleanCalls == 3 && wrapSeedSkips == 1 && sharedWb.tbImportDirty == 0u);
+    flushWrapped({&sharedWb}, true, [](uint64_t, uint64_t, bool) { return 1; });
+    assert(wrapCleanCalls == 4 && wrapSeedSkips == 1);
+
+    // 9b. WC wrapped buffer: probes once (rc==0 -> kind==2), then skips forever on CB #2+ & post-GPU.
+    MockWrappedBuf sharedWc{0x130000000ull, 8192ull, 0x230000000ull, 16384ull, 1u, 0u};
+    flushWrapped({&sharedWc}, false, [](uint64_t, uint64_t, bool) { return 0; });
+    assert(wrapCleanCalls == 5 && wrapWcSkips == 1 && sharedWc.tbImportCacheKind == 2u && sharedWc.tbImportDirty == 0u);
+    sharedWc.contents();
+    flushWrapped({&sharedWc}, false, [](uint64_t, uint64_t, bool) { return 0; });
+    flushWrapped({&sharedWc}, true, [](uint64_t, uint64_t, bool) { return 0; });
+    assert(wrapCleanCalls == 5 && wrapWcSkips == 3);
+
+    // 9c. Transient cleanFn failure (rc < 0) preserves dirty=1 and cacheKind=0 until a subsequent call succeeds.
+    MockWrappedBuf transientFail{0x140000000ull, 4096ull, 0x240000000ull, 16384ull, 1u, 0u};
+    flushWrapped({&transientFail}, false, [](uint64_t, uint64_t, bool) { return -1; });
+    assert(wrapCleanCalls == 6 && transientFail.tbImportDirty == 1u && transientFail.tbImportCacheKind == 0u);
+    flushWrapped({&transientFail}, false, [](uint64_t, uint64_t, bool) { return 1; });
+    assert(wrapCleanCalls == 7 && transientFail.tbImportDirty == 0u && transientFail.tbImportCacheKind == 1u);
+    flushWrapped({&transientFail}, false, [](uint64_t, uint64_t, bool) { return 1; });
+    assert(wrapCleanCalls == 7 && wrapSeedSkips == 2);
+
+    // 9d. Two sub-page wrapped buffers sharing one 16 KiB alias deduplicate to 1 cleanFn call
+    //     and propagate cacheKind + dirty==0 to BOTH buffers.
+    MockWrappedBuf aliasA{0x150000000ull, 256ull, 0x250000000ull, 16384ull, 1u, 0u};
+    MockWrappedBuf aliasB{0x150000400ull, 512ull, 0x250000000ull, 16384ull, 1u, 0u};
+    flushWrapped({&aliasA, &aliasB}, false, [](uint64_t, uint64_t, bool) { return 0; });
+    assert(wrapCleanCalls == 8 && aliasA.tbImportCacheKind == 2u && aliasB.tbImportCacheKind == 2u);
+    assert(aliasA.tbImportDirty == 0u && aliasB.tbImportDirty == 0u);
+    flushWrapped({&aliasB}, false, [](uint64_t, uint64_t, bool) { return 0; });
+    assert(wrapCleanCalls == 8);
+
+    // 9e. Same deduplicated alias propagation for cacheable (rc > 0) buffers.
+    MockWrappedBuf aliasC{0x160000000ull, 256ull, 0x260000000ull, 16384ull, 1u, 0u};
+    MockWrappedBuf aliasD{0x160000400ull, 512ull, 0x260000000ull, 16384ull, 1u, 0u};
+    flushWrapped({&aliasC, &aliasD}, false, [](uint64_t, uint64_t, bool) { return 1; });
+    assert(wrapCleanCalls == 9 && aliasC.tbImportCacheKind == 1u && aliasD.tbImportCacheKind == 1u);
+    assert(aliasC.tbImportDirty == 0u && aliasD.tbImportDirty == 0u);
+    flushWrapped({&aliasD}, false, [](uint64_t, uint64_t, bool) { return 1; });
+    assert(wrapCleanCalls == 9 && wrapSeedSkips == 3);
 }
 
 // -----------------------------------------------------------------------------
