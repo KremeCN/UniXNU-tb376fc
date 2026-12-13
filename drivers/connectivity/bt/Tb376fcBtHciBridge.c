@@ -2317,6 +2317,7 @@ static void fal_note_add(Tb376fcBtHciBridge *br, uint8_t atype, const uint8_t bd
     br->last_fal_at = atype;
     br_copy(br->last_fal_bd, bd, 6u);
     br->last_fal_valid = 1u;
+    br->fal_adv_log_rem = 4u;
 }
 
 /* 4-entry LRU cache of peers that require own=1 (RPA) for native SC/Passkey SMP pairing. */
@@ -3458,6 +3459,7 @@ static uint32_t handle_host_tx_packet(Tb376fcBtHciBridge *br, const uint8_t *pkt
         br->init_own_forced_public = 0u;
         br->last_fal_valid = 0u;
         br->fal_entry_count = 0u;
+        br->fal_adv_log_rem = 0u;
         br->le_establishing_hdl = 0xFFFFu;
         br->le_scan_paused_for_est = 0u;
         br->le_scan_saved_fdup = 0u;
@@ -3713,6 +3715,8 @@ static uint32_t handle_host_tx_packet(Tb376fcBtHciBridge *br, const uint8_t *pkt
                             if (poff + 16u <= out_len) {
                                 uint16_t siv = br_rd_le16(fix + poff);
                                 uint16_t swin = br_rd_le16(fix + poff + 2u);
+                                const uint16_t orig_siv = siv;
+                                const uint16_t orig_swin = swin;
                                 uint16_t ivmin = br_rd_le16(fix + poff + 4u);
                                 uint16_t ivmax = br_rd_le16(fix + poff + 6u);
                                 uint16_t lat = br_rd_le16(fix + poff + 8u);
@@ -3723,13 +3727,33 @@ static uint32_t handle_host_tx_packet(Tb376fcBtHciBridge *br, const uint8_t *pkt
                                 if (swin < 0x0004u) { swin = 0x0010u; modified = 1; }
                                 if (swin > siv) { swin = siv; modified = 1; }
                                 if ((dflags & 0x4000u) == 0u) {
-                                    /* 2.4 GHz Wi-Fi/BT coex guard: cap continuous 0x2043
-                                     * BT RX window <= 10 ms (0x0010) at siv >= 0x0140 (200 ms -> <= 5.0%). */
-                                    if (siv < 0x0140u) { siv = 0x0140u; modified = 1; }
-                                    uint16_t max_win = (uint16_t)(((uint32_t)siv * 3u) / 20u);
-                                    if (max_win > 0x0010u) max_win = 0x0010u;
-                                    if (max_win < 0x0004u) max_win = 0x0004u;
-                                    if (swin > max_win) { swin = max_win; modified = 1; }
+                                    /* 2.4 GHz Wi-Fi/BT coex guard:
+                                     * - Short user-tapped foreground connect bursts (e.g. bluetoothd's ~6 s
+                                     *   si=0030/0030 before auto-downgrading to 01e0/0030): preserve a 20 ms
+                                     *   contiguous RX window (40ms/20ms = 50% idle, 80ms/20ms = 25% when an
+                                     *   active 15 ms BLE mouse is connected) so the initiating window is not
+                                     *   starved by concurrent HID polling.
+                                     * - Continuous background reconnects (orig_siv > 0x0060 or low duty,
+                                     *   e.g. si=01e0/0030): cap <= 10 ms at siv >= 0x0140 (200 ms -> <= 5.0%). */
+                                    const int fg_burst = (orig_siv >= 0x0004u &&
+                                                          orig_siv <= 0x0060u &&
+                                                          orig_swin >= (uint16_t)(orig_siv / 2u));
+                                    if (fg_burst) {
+                                        const uint16_t min_siv = (br->le_conn_count > 0u) ? 0x0080u : 0x0040u;
+                                        if (siv < min_siv) { siv = min_siv; modified = 1; }
+                                        uint16_t max_win = (br->le_conn_count > 0u)
+                                            ? (uint16_t)(siv / 4u)
+                                            : (uint16_t)(siv / 2u);
+                                        if (max_win > 0x0020u) max_win = 0x0020u;
+                                        if (max_win < 0x0010u) max_win = 0x0010u;
+                                        if (swin > max_win) { swin = max_win; modified = 1; }
+                                    } else {
+                                        if (siv < 0x0140u) { siv = 0x0140u; modified = 1; }
+                                        uint16_t max_win = (uint16_t)(((uint32_t)siv * 3u) / 20u);
+                                        if (max_win > 0x0010u) max_win = 0x0010u;
+                                        if (max_win < 0x0004u) max_win = 0x0004u;
+                                        if (swin > max_win) { swin = max_win; modified = 1; }
+                                    }
                                 } else if (br->le_conn_count > 0u) {
                                     if (siv < 0x00C0u) { siv = 0x00C0u; modified = 1; }
                                     if (swin > 0x0020u) { swin = 0x0020u; modified = 1; }
@@ -3775,10 +3799,17 @@ static uint32_t handle_host_tx_packet(Tb376fcBtHciBridge *br, const uint8_t *pkt
                         }
                     }
                 }
-                if ((!br->logged_2043_wire_done || br->logged_2043_wire_flags != dflags) &&
+                const uint16_t wire_siv = (out_len >= 18u) ? br_rd_le16(fix + 14u) : 0u;
+                const uint16_t wire_swin = (out_len >= 18u) ? br_rd_le16(fix + 16u) : 0u;
+                if ((!br->logged_2043_wire_done ||
+                     br->logged_2043_wire_flags != dflags ||
+                     br->logged_2043_wire_siv != wire_siv ||
+                     br->logged_2043_wire_swin != wire_swin) &&
                     br->diag_log_budget > 0u) {
                     br->logged_2043_wire_done = 1u;
                     br->logged_2043_wire_flags = dflags;
+                    br->logged_2043_wire_siv = wire_siv;
+                    br->logged_2043_wire_swin = wire_swin;
                     br->diag_log_budget--;
                     BrStrBuf sb;
                     sb_init(&sb);
@@ -4026,6 +4057,7 @@ static uint32_t handle_host_tx_packet(Tb376fcBtHciBridge *br, const uint8_t *pkt
     } else if (op == HCI_OP_LE_CLEAR_FAL) {
         br->fal_entry_count = 0u;
         br->last_fal_valid = 0u;
+        br->fal_adv_log_rem = 0u;
     } else if (op == HCI_OP_LE_ADD_DEV_TO_FAL) {
         if (p && plen >= 7u) {
             fal_note_add(br, p[0], p + 1u);
@@ -4038,6 +4070,7 @@ static uint32_t handle_host_tx_packet(Tb376fcBtHciBridge *br, const uint8_t *pkt
         if (br->fal_entry_count == 0u ||
             (p && plen >= 7u && br->last_fal_valid != 0u && br_bd_eq(br->last_fal_bd, p + 1u))) {
             br->last_fal_valid = 0u;
+            br->fal_adv_log_rem = 0u;
         }
     } else if (op == HCI_OP_LE_START_ENCRYPTION && p && plen == 28u && len == 32u) {
         const uint16_t ehdl = br_rd_le16(p) & 0x0FFFu;
@@ -5525,6 +5558,45 @@ static uint32_t handle_uart_rx_packet(Tb376fcBtHciBridge *br, uint8_t *pkt, uint
                 }
             }
         }
+        if (pkt[3] == HCI_LE_SUBEVT_EXT_ADV_REPORT && len >= 29u &&
+            br->last_fal_valid != 0u && br->fal_adv_log_rem > 0u && br->diag_log_budget > 0u) {
+            const uint8_t num_rep = pkt[4];
+            uint32_t off = 5u;
+            for (uint8_t r = 0u; r < num_rep && off + 24u <= len && br->fal_adv_log_rem > 0u && br->diag_log_budget > 0u; ++r) {
+                const uint8_t rdlen = pkt[off + 23u];
+                if (off + 24u + (uint32_t)rdlen > len) break;
+                if (br_bd_eq(pkt + off + 3u, br->last_fal_bd)) {
+                    br->fal_adv_log_rem--;
+                    br->diag_log_budget--;
+                    BrStrBuf sb;
+                    sb_init(&sb);
+                    sb_puts(&sb, "[tb376fc-bt][diag] fal-adv et=0x");
+                    sb_puthex(&sb, br_rd_le16(pkt + off), 4u);
+                    sb_puts(&sb, " at=");
+                    sb_putu32(&sb, pkt[off + 2u]);
+                    sb_puts(&sb, " bd=");
+                    sb_puthex(&sb, pkt[off + 8u], 2u);
+                    sb_puts(&sb, ":");
+                    sb_puthex(&sb, pkt[off + 7u], 2u);
+                    sb_puts(&sb, "..");
+                    sb_puthex(&sb, pkt[off + 3u], 2u);
+                    {
+                        const int8_t rssi = (int8_t)pkt[off + 13u];
+                        sb_puts(&sb, " rssi=");
+                        if (rssi < 0) {
+                            sb_puts(&sb, "-");
+                            sb_putu32(&sb, (uint32_t)(-(int32_t)rssi));
+                        } else {
+                            sb_putu32(&sb, (uint32_t)rssi);
+                        }
+                    }
+                    sb_puts(&sb, " dlen=");
+                    sb_putu32(&sb, rdlen);
+                    br_emit_log(br, sb.buf);
+                }
+                off += 24u + (uint32_t)rdlen;
+            }
+        }
         if (pkt[3] == HCI_LE_SUBEVT_EXT_ADV_REPORT && len >= 29u && br->pair_log_budget > 0u) {
             const uint8_t dlen = pkt[28];
             int match_hid = 0;
@@ -5806,6 +5878,7 @@ void tb376fc_bt_hci_bridge_reset_session(Tb376fcBtHciBridge *br) {
     br->init_own_forced_public = 0u;
     br->last_fal_valid = 0u;
     br->fal_entry_count = 0u;
+    br->fal_adv_log_rem = 0u;
     br->le_establishing_hdl = 0xFFFFu;
     br->le_scan_paused_for_est = 0u;
     br->le_scan_saved_fdup = 0u;
@@ -5827,6 +5900,8 @@ void tb376fc_bt_hci_bridge_reset_session(Tb376fcBtHciBridge *br) {
     br->qca_diag_dump_triggers = 0u;
     br->logged_2043_wire_done = 0u;
     br->logged_2043_wire_flags = 0u;
+    br->logged_2043_wire_siv = 0u;
+    br->logged_2043_wire_swin = 0u;
     br->err_track_count = 0u;
 }
 

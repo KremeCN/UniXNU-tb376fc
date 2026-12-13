@@ -771,7 +771,7 @@ static void test_bt_ble_hogp_orne_acl_fixes(void) {
     assert(tb376fc_bt_hci_bridge_feed_host_tx(&br, c2043, sizeof(c2043)) == 0u);
     assert(tb376fc_bt_hci_bridge_pop_uart_tx(&br, tx, sizeof(tx)) == 30u);
     assert(tx[3] == 26u && tx[13] == 0x01u); /* trimmed to 1M PHY */
-    assert(tx[14] == 0x40u && tx[15] == 0x01u && tx[16] == 0x10u && tx[17] == 0x00u); /* coex <=10ms: 200ms/10ms */
+    assert(tx[14] == 0x60u && tx[15] == 0x00u && tx[16] == 0x20u && tx[17] == 0x00u); /* foreground burst (idle): 60ms/20ms */
     assert(tx[18] == 0x08u && tx[19] == 0x00u && tx[20] == 0x0Cu && tx[21] == 0x00u); /* mouse-friendly 10..15ms (>=67 Hz) */
     assert(tx[24] == 0x90u && tx[25] == 0x01u); /* widened timeout 4000ms */
     assert(tx[26] == 0x00u && tx[27] == 0x00u && tx[28] == 0x00u && tx[29] == 0x00u); /* ce=0 */
@@ -817,7 +817,7 @@ static void test_bt_ble_hogp_orne_acl_fixes(void) {
     assert(tb376fc_bt_hci_bridge_feed_uart_rx(&br, evt0c, sizeof(evt0c)) == sizeof(evt0c));
     (void)tb376fc_bt_hci_bridge_pop_host_rx(&br, rx, sizeof(rx));
     assert(tb376fc_bt_hci_bridge_pop_uart_tx(&br, tx, sizeof(tx)) == 30u);
-    assert(tx[1] == 0x43u && tx[2] == 0x20u && tx[14] == 0x40u && tx[15] == 0x01u && tx[16] == 0x10u); /* coex <=10ms 0x0140/0x0010 */
+    assert(tx[1] == 0x43u && tx[2] == 0x20u && tx[14] == 0x80u && tx[15] == 0x00u && tx[16] == 0x20u); /* foreground burst w/ active LE conn: 80ms/20ms */
     const uint8_t cs2043[] = {0x04, 0x0F, 0x04, 0x00, 0x01, 0x43, 0x20};
     assert(tb376fc_bt_hci_bridge_feed_uart_rx(&br, cs2043, sizeof(cs2043)) == 0u); /* swallowed! */
 
@@ -1054,7 +1054,7 @@ static void test_bt_a1_ble_hid_mouse_interval_and_conn_update_diag(void) {
     tb376fc_bt_hci_bridge_init(&br, bd, TB376FC_BT_VSC_MODE_SMART, bt_diag_log_cb, NULL);
 
     /* 1. 0x2043 mouse-class 7.5 ms (0x0006..0x0006) preserved; sto=0x0100 raised to >=0x0190 (4s);
-     *    coex initiating scan guard (0x0140/0x0010 <= 5%) untouched. */
+     *    foreground connect burst (0x0030/0x0030) gets responsive 0x0040/0x0020 (40ms/20ms) when idle. */
     uint8_t c2043[46];
     memset(c2043, 0, sizeof(c2043));
     c2043[0] = 0x01u; test_wr_le16(c2043 + 1u, 0x2043u); c2043[3] = 42u;
@@ -1064,7 +1064,7 @@ static void test_bt_a1_ble_hid_mouse_interval_and_conn_update_diag(void) {
     test_wr_le16(c2043 + 22u, 0x0000u); test_wr_le16(c2043 + 24u, 0x0100u); /* lat=0, sto=2.56s */
     assert(tb376fc_bt_hci_bridge_feed_host_tx(&br, c2043, sizeof(c2043)) == 0u);
     assert(tb376fc_bt_hci_bridge_pop_uart_tx(&br, tx, sizeof(tx)) == 30u);
-    assert(test_rd_le16(tx + 14u) == 0x0140u && test_rd_le16(tx + 16u) == 0x0010u); /* <=5% scan */
+    assert(test_rd_le16(tx + 14u) == 0x0040u && test_rd_le16(tx + 16u) == 0x0020u); /* fg burst 50% */
     assert(test_rd_le16(tx + 18u) == 0x0006u && test_rd_le16(tx + 20u) == 0x0006u); /* 7.5ms preserved */
     assert(test_rd_le16(tx + 22u) == 0x0000u && test_rd_le16(tx + 24u) == 0x0190u); /* sto >= 4s */
 
@@ -1905,6 +1905,101 @@ static void test_smp_sc_capability_pairing_response_legacy_bridge(void) {
     assert(own_sent == 1u);
 }
 
+static uint32_t g_fal_adv_hits = 0u;
+static void fal_adv_log_cb(void *ctx, const char *line) {
+    (void)ctx;
+    g_log_lines++;
+    if (line && strstr(line, "[tb376fc-bt][diag] fal-adv et=0x0013") != NULL) {
+        g_fal_adv_hits++;
+    }
+}
+
+static void test_2043_foreground_burst_vs_background_coex_and_fal_adv(void) {
+    Tb376fcBtHciBridge br;
+    const uint8_t bd[6] = {0xC0u, 0x6Fu, 0x37u, 0x00u, 0x00u, 0x02u};
+    const uint8_t peer_bd[6] = {0xD2u, 0x01u, 0x02u, 0x03u, 0xF4u, 0xD0u};
+    uint8_t tx[128], rx[128];
+    tb376fc_bt_diag_flags = 0u;
+    g_fal_adv_hits = 0u;
+    tb376fc_bt_hci_bridge_init(&br, bd, TB376FC_BT_VSC_MODE_SMART, fal_adv_log_cb, NULL);
+
+    /* Enable LE event mask bit 12 so EXT_ADV_REPORT is forwarded cleanly */
+    const uint8_t mask_cmd[12] = {0x01, 0x01, 0x20, 8, 0xFF, 0x1F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+    assert(tb376fc_bt_hci_bridge_feed_host_tx(&br, mask_cmd, sizeof(mask_cmd)) == 0u);
+    (void)tb376fc_bt_hci_bridge_pop_uart_tx(&br, tx, sizeof(tx));
+
+    uint8_t c2043[46];
+    memset(c2043, 0, sizeof(c2043));
+    c2043[0] = 0x01u; test_wr_le16(c2043 + 1u, 0x2043u); c2043[3] = 42u;
+    c2043[4] = 0x01u; c2043[5] = 0x00u; c2043[13] = 0x03u;
+    test_wr_le16(c2043 + 18u, 0x0008u); test_wr_le16(c2043 + 20u, 0x0018u);
+    test_wr_le16(c2043 + 24u, 72u);
+
+    /* 1. Continuous background reconnect (0x01E0/0x0030) stays strictly <= 5.0% (0x01E0/0x0010) */
+    test_wr_le16(c2043 + 14u, 0x01E0u); test_wr_le16(c2043 + 16u, 0x0030u);
+    assert(tb376fc_bt_hci_bridge_feed_host_tx(&br, c2043, sizeof(c2043)) == 0u);
+    assert(tb376fc_bt_hci_bridge_pop_uart_tx(&br, tx, sizeof(tx)) == 30u);
+    assert(test_rd_le16(tx + 14u) == 0x01E0u && test_rd_le16(tx + 16u) == 0x0010u);
+
+    /* 2. Moderate background (0x00C0/0x0030) and low-duty (0x0060/0x0010) stay capped at 0x0140/0x0010 */
+    test_wr_le16(c2043 + 14u, 0x00C0u); test_wr_le16(c2043 + 16u, 0x0030u);
+    assert(tb376fc_bt_hci_bridge_feed_host_tx(&br, c2043, sizeof(c2043)) == 0u);
+    assert(tb376fc_bt_hci_bridge_pop_uart_tx(&br, tx, sizeof(tx)) == 30u);
+    assert(test_rd_le16(tx + 14u) == 0x0140u && test_rd_le16(tx + 16u) == 0x0010u);
+
+    test_wr_le16(c2043 + 14u, 0x0060u); test_wr_le16(c2043 + 16u, 0x0010u);
+    assert(tb376fc_bt_hci_bridge_feed_host_tx(&br, c2043, sizeof(c2043)) == 0u);
+    assert(tb376fc_bt_hci_bridge_pop_uart_tx(&br, tx, sizeof(tx)) == 30u);
+    assert(test_rd_le16(tx + 14u) == 0x0140u && test_rd_le16(tx + 16u) == 0x0010u);
+
+    /* 3. Foreground user-tap burst (0x0030/0x0030) gets 0x0040/0x0020 (50%) when idle */
+    test_wr_le16(c2043 + 14u, 0x0030u); test_wr_le16(c2043 + 16u, 0x0030u);
+    assert(tb376fc_bt_hci_bridge_feed_host_tx(&br, c2043, sizeof(c2043)) == 0u);
+    assert(tb376fc_bt_hci_bridge_pop_uart_tx(&br, tx, sizeof(tx)) == 30u);
+    assert(test_rd_le16(tx + 14u) == 0x0040u && test_rd_le16(tx + 16u) == 0x0020u);
+
+    /* 4. With an established LE connection (e.g. active 15ms mouse), foreground burst gets 0x0080/0x0020 (25%) */
+    uint8_t enh_cc[34];
+    memset(enh_cc, 0, sizeof(enh_cc));
+    enh_cc[0] = 0x04u; enh_cc[1] = 0x3Eu; enh_cc[2] = 31u; enh_cc[3] = 0x0Au;
+    enh_cc[4] = 0x00u; enh_cc[5] = 0x0Cu; enh_cc[6] = 0x00u;
+    assert(tb376fc_bt_hci_bridge_feed_uart_rx(&br, enh_cc, sizeof(enh_cc)) == sizeof(enh_cc));
+    (void)tb376fc_bt_hci_bridge_pop_host_rx(&br, rx, sizeof(rx));
+    const uint8_t evt0c[] = {0x04, 0x0C, 0x08, 0x00, 0x0C, 0x00, 0x0A, 0x59, 0x00, 0x01, 0x00};
+    assert(tb376fc_bt_hci_bridge_feed_uart_rx(&br, evt0c, sizeof(evt0c)) == sizeof(evt0c));
+    (void)tb376fc_bt_hci_bridge_pop_host_rx(&br, rx, sizeof(rx));
+
+    assert(tb376fc_bt_hci_bridge_feed_host_tx(&br, c2043, sizeof(c2043)) == 0u);
+    assert(tb376fc_bt_hci_bridge_pop_uart_tx(&br, tx, sizeof(tx)) == 30u);
+    assert(test_rd_le16(tx + 14u) == 0x0080u && test_rd_le16(tx + 16u) == 0x0020u);
+
+    /* Background reconnect (0x01E0/0x0030) with active LE conn still stays strictly <= 5.0% */
+    test_wr_le16(c2043 + 14u, 0x01E0u); test_wr_le16(c2043 + 16u, 0x0030u);
+    assert(tb376fc_bt_hci_bridge_feed_host_tx(&br, c2043, sizeof(c2043)) == 0u);
+    assert(tb376fc_bt_hci_bridge_pop_uart_tx(&br, tx, sizeof(tx)) == 30u);
+    assert(test_rd_le16(tx + 14u) == 0x01E0u && test_rd_le16(tx + 16u) == 0x0010u);
+
+    /* 5. 0x2011 FAL add arms bounded (<=4) fal-adv diagnostic logging for matching EXT_ADV_REPORT */
+    uint8_t add_fal[11] = {0x01, 0x11, 0x20, 7, 0x01};
+    memcpy(add_fal + 5u, peer_bd, 6u);
+    assert(tb376fc_bt_hci_bridge_feed_host_tx(&br, add_fal, sizeof(add_fal)) == 0u);
+    (void)tb376fc_bt_hci_bridge_pop_uart_tx(&br, tx, sizeof(tx));
+
+    uint8_t adv[33];
+    memset(adv, 0, sizeof(adv));
+    adv[0] = 0x04u; adv[1] = 0x3Eu; adv[2] = 30u; adv[3] = 0x0Du; adv[4] = 1u;
+    adv[5] = 0x13u; adv[6] = 0x00u; /* ADV_IND */
+    adv[7] = 0x01u;                 /* Random */
+    memcpy(adv + 8u, peer_bd, 6u);
+    adv[18] = (uint8_t)(int8_t)-48;
+    adv[28] = 4u;
+    for (unsigned k = 0u; k < 6u; ++k) {
+        assert(tb376fc_bt_hci_bridge_feed_uart_rx(&br, adv, sizeof(adv)) == sizeof(adv));
+        (void)tb376fc_bt_hci_bridge_pop_host_rx(&br, rx, sizeof(rx));
+    }
+    assert(g_fal_adv_hits == 4u); /* strictly bounded to 4 logs per 0x2011 tap */
+}
+
 int main(void) {
     test_vsc_interception();
     test_standard_hci_and_acl_passthrough_fragmented();
@@ -1925,6 +2020,7 @@ int main(void) {
     test_bt_pen_snoop_read_by_type_bounds_and_battery();
     test_smp_init_forced_public_deferred_2043_and_le_est_guards();
     test_smp_sc_capability_pairing_response_legacy_bridge();
+    test_2043_foreground_burst_vs_background_coex_and_fal_adv();
     assert(g_log_lines > 0u);
     printf("PASS [test_bt_hci_bridge]: BT HCI BRIDGE UNIT TESTS PASSED (logs=%u diag=%u)\n", g_log_lines, g_diag_hits);
     return 0;

@@ -2179,13 +2179,19 @@ static void test_bt_bt_wifi_coex_throttle_and_scan_reconf(void) {
     drain_all_host(&br, hout, sizeof(hout), &hlen);
     assert(hlen == 7u && rd_le16(hout + 4u) == 0xFE37u && hout[6] == 0x00u);
 
-    /* 12d. 0x2043 initiating <= 10ms clamp: si=0030/0030 -> 0140/0010 (5%); si=01e0/0030 -> 01e0/0010 (3.3%) */
+    /* 12d. 0x2043 coex split: foreground burst si=0030/0030 -> 0040/0020 (50% idle);
+     *      continuous background si=00c0/0030 -> 0140/0010 (5.0%); si=01e0/0030 -> 01e0/0010 (3.3%) */
     uint8_t c2043[46];
     memset(c2043, 0, sizeof(c2043));
     c2043[0] = 0x01u; wr_le16(c2043 + 1u, 0x2043u); c2043[3] = 42u;
     c2043[4] = 0x01u; c2043[5] = 0x01u; c2043[13] = 0x03u;
     wr_le16(c2043 + 14u, 0x0030u); wr_le16(c2043 + 16u, 0x0030u);
     wr_le16(c2043 + 18u, 0x0008u); wr_le16(c2043 + 20u, 0x0018u); wr_le16(c2043 + 24u, 72u);
+    assert(tb376fc_bt_hci_bridge_feed_host_tx(&br, c2043, sizeof(c2043)) == 0u);
+    drain_all_uart(&br, uout, sizeof(uout), &ulen);
+    assert(ulen == 30u && rd_le16(uout + 14u) == 0x0040u && rd_le16(uout + 16u) == 0x0020u);
+
+    wr_le16(c2043 + 14u, 0x00C0u); wr_le16(c2043 + 16u, 0x0030u);
     assert(tb376fc_bt_hci_bridge_feed_host_tx(&br, c2043, sizeof(c2043)) == 0u);
     drain_all_uart(&br, uout, sizeof(uout), &ulen);
     assert(ulen == 30u && rd_le16(uout + 14u) == 0x0140u && rd_le16(uout + 16u) == 0x0010u);

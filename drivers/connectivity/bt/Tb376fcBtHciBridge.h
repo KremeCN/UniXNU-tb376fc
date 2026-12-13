@@ -379,8 +379,11 @@ typedef struct Tb376fcBtHciBridge {
     uint32_t         num_comp_diag_cnt;
     uint8_t          qca_diag_dump_rem;
     uint8_t          qca_diag_dump_triggers;
+    uint8_t          fal_adv_log_rem;
     uint8_t          logged_2043_wire_done;
     uint32_t         logged_2043_wire_flags;
+    uint16_t         logged_2043_wire_siv;
+    uint16_t         logged_2043_wire_swin;
 
     Tb376fcBtVscRecord vsc_log[TB376FC_BT_BRIDGE_MAX_VSC_TRACK];
     uint32_t         vsc_log_count;
