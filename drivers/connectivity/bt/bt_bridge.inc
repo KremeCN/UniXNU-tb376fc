@@ -201,7 +201,11 @@ static void publishBtIoRegistry(void) {
     }
 
     static const uint8_t kBtMacMsb[6] = { 0x02u, 0x00u, 0x00u, 0x37u, 0x6fu, 0xc0u };
-    static const uint8_t kEncLe[4] = { 0x01u, 0x00u, 0x00u, 0x00u }; // 1 = H4 over POSIX/Skywalk uart.sk.bluetooth
+    // 3 = H4BC over POSIX/Skywalk uart.sk.bluetooth (same standard H4 framing and
+    // Skywalk transport as 1 = H4, while providing a non-NULL transport stop-notify
+    // callback at vtable +0x60 so bluetoothd power-off / Airplane Mode does not hit
+    // OS_REASON_PAC_EXCEPTION on an unguarded NULL branch).
+    static const uint8_t kEncLe[4] = { 0x03u, 0x00u, 0x00u, 0x00u };
     static const uint8_t kSpdLe[4] = { 0x00u, 0xd4u, 0x30u, 0x00u }; // 3200000 LE
     bool chosenOk = false;
     if (IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane)) {
