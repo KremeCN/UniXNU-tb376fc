@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleExecutable</key>
+	<string>Tb376fcVpuVT</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.tb376fc.vpu.videotoolbox</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>Tb376fcVpuVT</string>
+	<key>CFBundlePackageType</key>
+	<string>BNDL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>1.0</string>
+	<key>CFBundleVersion</key>
+	<string>1</string>
+	<key>CFPlugInDynamicRegistration</key>
+	<string>NO</string>
+	<key>CFPlugInFactories</key>
+	<dict>
+		<key>7A8E62D4-93F1-4E50-A428-7B376FC00001</key>
+		<string>Tb376fcVpuVTDecoderFactory</string>
+	</dict>
+	<key>VTVideoDecoderInfo</key>
+	<dict>
+		<key>IsHardwareAccelerated</key>
+		<true/>
+		<key>AllowSandboxedDecode</key>
+		<true/>
+		<key>Rating</key>
+		<integer>100</integer>
+		<key>SupportedCodecs</key>
+		<array>
+			<string>avc1</string>
+			<string>hvc1</string>
+		</array>
+	</dict>
+</dict>
+</plist>

@@ -1337,6 +1337,227 @@ static void testSuite9VideoToolboxBridgeHelpers() {
     assert((caps.caps_mask & TB376FC_VPU_CAPS_FMT_NV12_LINEAR) != 0u);
 }
 
+static void testSuite10MultiSessionScratchAndHevcProfile() {
+    /* 1. Codec profile / level / tier HFI v4 resolver */
+    uint32_t prof = 0u, lvl = 0u, tier = 0u;
+    bool sendTier = false;
+    assert(tb376fc_iris_vpu_resolve_hfi_profile_level(
+               TB376FC_VPU_CODEC_H264, 0u, &prof, &lvl, &tier, &sendTier) == TB376FC_VPU_OK);
+    assert(prof == TB376FC_VPU_HFI_H264_PROFILE_HIGH && lvl == TB376FC_VPU_HFI_H264_LEVEL_6 && !sendTier);
+
+    assert(tb376fc_iris_vpu_resolve_hfi_profile_level(
+               TB376FC_VPU_CODEC_HEVC, 0u, &prof, &lvl, &tier, &sendTier) == TB376FC_VPU_OK);
+    assert(prof == TB376FC_VPU_HFI_HEVC_PROFILE_MAIN && lvl == TB376FC_VPU_HFI_HEVC_LEVEL_6 &&
+           tier == TB376FC_VPU_HFI_HEVC_TIER_HIGH && sendTier);
+
+    assert(tb376fc_iris_vpu_resolve_hfi_profile_level(
+               TB376FC_VPU_CODEC_HEVC, TB376FC_VPU_SESS_FLAG_HEVC_MAIN10, &prof, &lvl, &tier, &sendTier) == TB376FC_VPU_OK);
+    assert(prof == TB376FC_VPU_HFI_HEVC_PROFILE_MAIN10 && lvl == TB376FC_VPU_HFI_HEVC_LEVEL_6 &&
+           tier == TB376FC_VPU_HFI_HEVC_TIER_HIGH && sendTier);
+
+    assert(tb376fc_iris_vpu_resolve_hfi_profile_level(
+               TB376FC_VPU_CODEC_VP9, 0u, &prof, &lvl, &tier, &sendTier) == TB376FC_VPU_OK);
+    assert(prof == TB376FC_VPU_HFI_VP9_PROFILE_P0 && lvl == TB376FC_VPU_HFI_VP9_LEVEL_6 && !sendTier);
+
+    assert(tb376fc_iris_vpu_resolve_hfi_profile_level(
+               TB376FC_VPU_CODEC_AV1, 0u, &prof, &lvl, &tier, &sendTier) == TB376FC_VPU_OK);
+    assert(prof == TB376FC_VPU_HFI_AV1_PROFILE_MAIN && lvl == TB376FC_VPU_HFI_AV1_LEVEL_6_0 &&
+           tier == TB376FC_VPU_HFI_AV1_TIER_HIGH && sendTier);
+
+    assert(tb376fc_iris_vpu_resolve_hfi_profile_level(
+               TB376FC_VPU_CODEC_NONE, 0u, &prof, &lvl, &tier, &sendTier) == TB376FC_VPU_ERR_FORMAT);
+    assert(tb376fc_iris_vpu_resolve_hfi_profile_level(
+               TB376FC_VPU_CODEC_H264, 0u, nullptr, &lvl, &tier, &sendTier) == TB376FC_VPU_ERR_ARG);
+
+    /* 2. Per-session scratch ops -> up to TB376FC_VPU_MAX_SESSIONS (4) concurrent sessions */
+    std::vector<uint8_t> fw(8192u, 0u);
+    auto wr16 = [&](size_t off, uint16_t v) {
+        fw[off] = static_cast<uint8_t>(v & 0xffu);
+        fw[off + 1u] = static_cast<uint8_t>((v >> 8u) & 0xffu);
+    };
+    auto wr32 = [&](size_t off, uint32_t v) {
+        for (size_t i = 0u; i < 4u; ++i) fw[off + i] = static_cast<uint8_t>((v >> (i * 8u)) & 0xffu);
+    };
+    fw[0] = 0x7fu; fw[1] = 'E'; fw[2] = 'L'; fw[3] = 'F';
+    fw[4] = 1u; fw[5] = 1u; fw[6] = 1u;
+    wr16(16u, 2u); wr16(18u, 40u); wr32(20u, 1u); wr32(24u, 0x00100000u);
+    wr32(28u, 52u); wr16(40u, 52u); wr16(42u, 32u); wr16(44u, 2u);
+    wr32(52u + 4u, 0x1000u); wr32(52u + 8u, 0x000ff000u); wr32(52u + 12u, 0x000ff000u);
+    wr32(52u + 16u, 0x100u); wr32(52u + 20u, 0x100u); wr32(52u + 24u, 0x02000000u); wr32(52u + 28u, 0x1000u);
+    const size_t ph1 = 84u;
+    wr32(ph1 + 0u, 1u); wr32(ph1 + 4u, 0x1100u); wr32(ph1 + 8u, 0x00100000u); wr32(ph1 + 12u, 0x00100000u);
+    wr32(ph1 + 16u, 0x0800u); wr32(ph1 + 20u, 0x1000u); wr32(ph1 + 24u, 0x08000005u); wr32(ph1 + 28u, 0x1000u);
+    fw[0x1000u] = 0xa5u; fw[0x1100u] = 0x5au;
+
+    struct SimScratchMgr {
+        struct Entry { bool inUse = false; uint32_t sid = 0u; uint64_t iova = 0ull; };
+        Entry entries[TB376FC_VPU_MAX_SESSIONS]{};
+        uint32_t live = 0u;
+        uint32_t totalAcquired = 0u;
+        uint64_t nextIova = UINT64_C(0x38000000);
+
+        static int acquireFn(void *raw, uint32_t sid, uint32_t bytes, uint64_t *outIova) {
+            auto *m = static_cast<SimScratchMgr *>(raw);
+            if (!m || !outIova || bytes != TB376FC_VPU_SCRATCH_MIN_BYTES) return TB376FC_VPU_ERR_ARG;
+            for (uint32_t i = 0u; i < TB376FC_VPU_MAX_SESSIONS; ++i) {
+                if (!m->entries[i].inUse) {
+                    m->entries[i].inUse = true;
+                    m->entries[i].sid = sid;
+                    m->entries[i].iova = m->nextIova;
+                    m->nextIova += UINT64_C(0x01000000);
+                    m->live += 1u;
+                    m->totalAcquired += 1u;
+                    *outIova = m->entries[i].iova;
+                    return TB376FC_VPU_OK;
+                }
+            }
+            return TB376FC_VPU_ERR_NOMEM;
+        }
+        static void releaseFn(void *raw, uint32_t sid) {
+            auto *m = static_cast<SimScratchMgr *>(raw);
+            if (!m) return;
+            for (uint32_t i = 0u; i < TB376FC_VPU_MAX_SESSIONS; ++i) {
+                if (m->entries[i].inUse && m->entries[i].sid == sid) {
+                    m->entries[i] = Entry{};
+                    m->live -= 1u;
+                }
+            }
+        }
+    };
+
+    struct SimDpbMgr {
+        struct Pool { bool inUse = false; uint32_t sid = 0u; };
+        Pool pools[TB376FC_VPU_MAX_SESSIONS * 2u]{};
+        uint32_t live = 0u;
+        uint64_t nextIova = UINT64_C(0x50000000);
+
+        static int acquireFn(void *raw, uint32_t sid, uint32_t cnt, uint32_t bytes, Tb376fcVpuDpbSlot *out) {
+            auto *m = static_cast<SimDpbMgr *>(raw);
+            for (uint32_t i = 0u; i < TB376FC_VPU_MAX_SESSIONS * 2u; ++i) {
+                if (!m->pools[i].inUse) {
+                    m->pools[i].inUse = true;
+                    m->pools[i].sid = sid;
+                    m->live += 1u;
+                    for (uint32_t d = 0u; d < cnt; ++d) {
+                        out[d].iova = m->nextIova;
+                        out[d].bytes = bytes;
+                        out[d].reserved = 0u;
+                        m->nextIova += (static_cast<uint64_t>(bytes) + 0xffffull) & ~0xffffull;
+                    }
+                    return TB376FC_VPU_OK;
+                }
+            }
+            return TB376FC_VPU_ERR_NOMEM;
+        }
+        static void releaseFn(void *raw, uint32_t sid) {
+            auto *m = static_cast<SimDpbMgr *>(raw);
+            for (uint32_t i = 0u; i < TB376FC_VPU_MAX_SESSIONS * 2u; ++i) {
+                if (m->pools[i].inUse && m->pools[i].sid == sid) {
+                    m->pools[i] = Pool{};
+                    m->live -= 1u;
+                }
+            }
+        }
+    };
+
+    FakeVpuHw hw;
+    hw.injectPscOnDecode = false;
+    Tb376fcVpuMmioOps mmio{};
+    mmio.ctx = &hw; mmio.read32 = simRead32; mmio.write32 = simWrite32; mmio.allow_writes = true;
+    mmio.smmu_hw_map = simSmmuHwMap; mmio.smmu_hw_unmap = simSmmuHwUnmap;
+    Tb376fcVpuSmcOps smc{};
+    smc.ctx = &hw; smc.pas_is_supported = simPasSup; smc.pas_init_image = simPasInit;
+    smc.pas_mem_setup = simPasMem; smc.pas_auth_and_reset = simPasAuth; smc.pas_shutdown = simPasShut;
+    smc.mem_protect_video_var = simMemProtectVideoVar; smc.allow_mutating = true;
+
+    SimScratchMgr scratchMgr;
+    SimDpbMgr dpbMgr;
+    Tb376fcVpuScratchOps scratchOps = {&scratchMgr, &SimScratchMgr::acquireFn, &SimScratchMgr::releaseFn};
+    Tb376fcVpuDpbOps dpbOps = {&dpbMgr, &SimDpbMgr::acquireFn, &SimDpbMgr::releaseFn, nullptr};
+    tb376fc_iris_vpu_ctrl_set_scratch_ops(&scratchOps);
+    tb376fc_iris_vpu_ctrl_set_dpb_ops(&dpbOps);
+
+    Tb376fcVpuController ctrl{};
+    assert(tb376fc_iris_vpu_ctrl_init(&ctrl, TB376FC_VPU_BOOT_ACTIVE, &mmio, &smc) == TB376FC_VPU_OK);
+    hw.simRings = &ctrl.rings;
+    hw.simMmio = &ctrl.mmio;
+
+    std::vector<uint8_t> meta(65536u, 0u);
+    std::vector<uint8_t> carveout(TB376FC_VPU_CARVEOUT_SIZE, 0u);
+    std::vector<uint8_t> uc(TB376FC_VPU_HFI_UC_REGION_BYTES, 0u);
+    assert(tb376fc_iris_vpu_ctrl_boot_fw(
+               &ctrl, fw.data(), fw.size(),
+               meta.data(), 0xa1000000ull, meta.size(),
+               carveout.data(), TB376FC_VPU_CARVEOUT_BASE, carveout.size(),
+               uc.data(), 0xa2000000ull, uc.size()) == TB376FC_VPU_OK);
+
+    Tb376fcVpuCapsStatus caps{};
+    assert(tb376fc_iris_vpu_ctrl_get_caps(&ctrl, 0u, false, &caps) == TB376FC_VPU_OK);
+    assert((caps.caps_mask & TB376FC_VPU_CAPS_MULTI_SESSION) != 0u);
+
+    const Tb376fcVpuSessionConfig cfgs[TB376FC_VPU_MAX_SESSIONS] = {
+        {TB376FC_VPU_CODEC_H264, 1920u, 1080u, TB376FC_VPU_COLOR_NV12_LINEAR, TB376FC_VPU_WORK_MODE_2STAGE, 0u},
+        {TB376FC_VPU_CODEC_HEVC, 1280u, 720u,  TB376FC_VPU_COLOR_NV12_LINEAR, TB376FC_VPU_WORK_MODE_2STAGE, 0u},
+        {TB376FC_VPU_CODEC_HEVC, 3840u, 2160u, TB376FC_VPU_COLOR_NV12_LINEAR, TB376FC_VPU_WORK_MODE_2STAGE, TB376FC_VPU_SESS_FLAG_HEVC_MAIN10},
+        {TB376FC_VPU_CODEC_H264, 640u,  480u,  TB376FC_VPU_COLOR_NV12_LINEAR, TB376FC_VPU_WORK_MODE_2STAGE, 0u},
+    };
+    Tb376fcVpuSessionInfo infos[TB376FC_VPU_MAX_SESSIONS]{};
+    for (uint32_t i = 0u; i < TB376FC_VPU_MAX_SESSIONS; ++i) {
+        assert(tb376fc_iris_vpu_ctrl_create_session(&ctrl, 100u + i, &cfgs[i], &infos[i]) == TB376FC_VPU_OK);
+        assert(ctrl.sessions[i].scratch_iova != 0ull);
+        for (uint32_t j = 0u; j < i; ++j) {
+            assert(ctrl.sessions[i].scratch_iova != ctrl.sessions[j].scratch_iova);
+        }
+    }
+    assert(scratchMgr.live == TB376FC_VPU_MAX_SESSIONS && dpbMgr.live == TB376FC_VPU_MAX_SESSIONS);
+    assert(ctrl.sessions[2].profile_flags == TB376FC_VPU_SESS_FLAG_HEVC_MAIN10);
+
+    /* 5th concurrent session rejected cleanly with BUSY without sending HFI_CMD_OPEN */
+    const uint32_t opensBefore = hw.openCmds;
+    Tb376fcVpuSessionInfo extra{};
+    assert(tb376fc_iris_vpu_ctrl_create_session(&ctrl, 200u, &cfgs[0], &extra) == TB376FC_VPU_ERR_BUSY);
+    assert(hw.openCmds == opensBefore);
+
+    /* Independent decode on H.264 session 0 and HEVC session 1 */
+    const uint8_t h264Idr[] = {0, 0, 0, 1, 0x67, 0x42, 0xc0, 0x1f, 0, 0, 0, 1, 0x65, 0x88, 0x84, 0x00};
+    const uint8_t hevcIdr[] = {0, 0, 0, 1, 0x40, 0x01, 0x0c, 0x01, 0, 0, 0, 1, 0x26, 0x01, 0xaf, 0x08};
+    std::vector<uint8_t> outBuf(4u * 1024u * 1024u, 0u);
+    Tb376fcVpuDecodeResult res0{}, res1{};
+    assert(tb376fc_iris_vpu_ctrl_decode_frame(
+               &ctrl, infos[0].session_id, h264Idr, 0xa3000000ull, sizeof(h264Idr),
+               outBuf.data(), 0xa4000000ull, static_cast<uint32_t>(outBuf.size()),
+               1000ull, TB376FC_VPU_HFI_BUF_FLAG_KEYFRAME, &res0) == TB376FC_VPU_OK);
+    assert(res0.width == 1920u && res0.height == 1080u);
+    assert(tb376fc_iris_vpu_ctrl_decode_frame(
+               &ctrl, infos[1].session_id, hevcIdr, 0xa3000000ull, sizeof(hevcIdr),
+               outBuf.data(), 0xa4000000ull, static_cast<uint32_t>(outBuf.size()),
+               2000ull, TB376FC_VPU_HFI_BUF_FLAG_KEYFRAME, &res1) == TB376FC_VPU_OK);
+    assert(res1.width == 1280u && res1.height == 720u);
+
+    /* Destroy session 1 -> frees ONLY session 1's scratch & DPB; sessions 0/2/3 remain live */
+    assert(tb376fc_iris_vpu_ctrl_drain_destroy_session(&ctrl, infos[1].session_id) == TB376FC_VPU_OK);
+    assert(scratchMgr.live == 3u && dpbMgr.live == 3u);
+
+    /* Failed clientClose on client 100 while clients 102/103 are live MUST NOT force-reset VPU! */
+    hw.failCloseAck = true;
+    uint32_t closedCnt = 0u;
+    bool didForceReset = false;
+    assert(tb376fc_iris_vpu_ctrl_close_client_sessions(&ctrl, 100u, &closedCnt, &didForceReset) == TB376FC_VPU_ERR_TIMEOUT);
+    assert(!didForceReset && ctrl.powered_on && ctrl.sys_inited && scratchMgr.live == 3u);
+
+    /* Recover & close all remaining sessions cleanly */
+    hw.failCloseAck = false;
+    assert(tb376fc_iris_vpu_ctrl_close_client_sessions(&ctrl, 100u, &closedCnt, &didForceReset) == TB376FC_VPU_OK);
+    assert(closedCnt == 1u && !didForceReset && scratchMgr.live == 2u && dpbMgr.live == 2u);
+    assert(tb376fc_iris_vpu_ctrl_close_client_sessions(&ctrl, 102u, &closedCnt, &didForceReset) == TB376FC_VPU_OK);
+    assert(tb376fc_iris_vpu_ctrl_close_client_sessions(&ctrl, 103u, &closedCnt, &didForceReset) == TB376FC_VPU_OK);
+    assert(scratchMgr.live == 0u && dpbMgr.live == 0u);
+
+    assert(tb376fc_iris_vpu_ctrl_shutdown(&ctrl) == TB376FC_VPU_OK);
+    tb376fc_iris_vpu_ctrl_set_scratch_ops(nullptr);
+    tb376fc_iris_vpu_ctrl_set_dpb_ops(nullptr);
+}
+
 int main(int argc, char **argv) {
     const char *fwPath = (argc > 1) ? argv[1] : "";
     testSuite1SafetyAndUnclockedBarrier();
@@ -1348,6 +1569,7 @@ int main(int argc, char **argv) {
     testSuite7BootRollbackTimeoutAndFwUpload();
     testSuite8ConcurrencyCloseRecoveryAndMultiPsc();
     testSuite9VideoToolboxBridgeHelpers();
-    std::printf("PASS [test_vpu]: 9/9 suites PASS (unclocked barrier, real vpu30_2v.mbn PAS ELF, SMMU 0x1940/0x1947, 420v+UBWC roundtrip, HFI v4 H.264 decode+PSC+shutdown, standby-tier/a1-tier boot-arg compat, session abort & PSC SMMU safety, boot rollback & timeout force-reset & contiguous FW upload, single-session scratch guard & failed clientClose recovery & multi-PSC DPB pool growth, VideoToolbox AVCC/HVCC->Annex-B & 420v bridge & sandbox grant parity)\n");
+    testSuite10MultiSessionScratchAndHevcProfile();
+    std::printf("PASS [test_vpu]: 10/10 suites PASS (unclocked barrier, real vpu30_2v.mbn PAS ELF, SMMU 0x1940/0x1947, 420v+UBWC roundtrip, HFI v4 H.264 decode+PSC+shutdown, standby-tier/a1-tier boot-arg compat, session abort & PSC SMMU safety, boot rollback & timeout force-reset & contiguous FW upload, single-session scratch guard & failed clientClose recovery & multi-PSC DPB pool growth, VideoToolbox AVCC/HVCC->Annex-B & 420v bridge & sandbox grant parity, 4-session per-session scratch & HEVC Main/Main10 HFI profile/level/tier)\n");
     return 0;
 }

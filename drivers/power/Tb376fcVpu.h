@@ -321,6 +321,22 @@ typedef enum Tb376fcVpuWorkMode {
 #define TB376FC_VPU_HFI_PROP_SEQ_CHG_AT_SYNC   UINT32_C(0x03000177) /* CAP 0xa2: default 1 */
 #define TB376FC_VPU_HFI_PROP_COMV_BUF_COUNT    UINT32_C(0x03000193) /* verified msm_vdec_set_num_comv 0x216a8 */
 
+/* Qualcomm Iris 3.3 HFI v4 Codec Profile / Level / Tier Enums */
+#define TB376FC_VPU_HFI_H264_PROFILE_HIGH      UINT32_C(4)
+#define TB376FC_VPU_HFI_H264_LEVEL_6           UINT32_C(0x11)
+#define TB376FC_VPU_HFI_HEVC_PROFILE_MAIN      UINT32_C(1)
+#define TB376FC_VPU_HFI_HEVC_PROFILE_MAIN10    UINT32_C(2)
+#define TB376FC_VPU_HFI_HEVC_LEVEL_6           UINT32_C(11)
+#define TB376FC_VPU_HFI_HEVC_TIER_HIGH         UINT32_C(1)
+#define TB376FC_VPU_HFI_VP9_PROFILE_P0         UINT32_C(1)
+#define TB376FC_VPU_HFI_VP9_LEVEL_6            UINT32_C(11)
+#define TB376FC_VPU_HFI_AV1_PROFILE_MAIN       UINT32_C(1)
+#define TB376FC_VPU_HFI_AV1_LEVEL_6_0          UINT32_C(16)
+#define TB376FC_VPU_HFI_AV1_TIER_HIGH          UINT32_C(1)
+
+/* SessionConfig.reserved bitflags (zero-defaulted for backward compatibility) */
+#define TB376FC_VPU_SESS_FLAG_HEVC_MAIN10      (UINT32_C(1) << 0)
+
 /* HFI v4 Response / Event / Error Packet Types */
 #define TB376FC_VPU_HFI_SYS_ERROR_WD_TIMEOUT   UINT32_C(0x04000001)
 #define TB376FC_VPU_HFI_ERR_SESSION_INVALID    UINT32_C(0x05000001)
@@ -655,9 +671,17 @@ typedef struct Tb376fcVpuSession {
     uint32_t buf_index_seq;
     uint32_t dpb_next_base_index;
     uint32_t dpb_slot_bytes;
+    uint32_t profile_flags;
+    uint64_t scratch_iova;
     bool started;
     Tb376fcVpu420vLayout layout;
 } Tb376fcVpuSession;
+
+typedef struct Tb376fcVpuScratchOps {
+    void *ctx;
+    int (*acquire_scratch)(void *ctx, uint32_t session_id, uint32_t scratch_bytes, uint64_t *out_iova);
+    void (*release_scratch)(void *ctx, uint32_t session_id);
+} Tb376fcVpuScratchOps;
 
 /* Master Iris 3.3 Controller Context */
 typedef struct Tb376fcVpuController {
@@ -746,6 +770,7 @@ typedef enum Tb376fcVpuUcSelector {
 #define TB376FC_VPU_CAPS_STAGED_FW_READY       (UINT32_C(1) << 17)
 #define TB376FC_VPU_CAPS_MAPPED_OUTPUT         (UINT32_C(1) << 18)
 #define TB376FC_VPU_CAPS_OOB_INPUT             (UINT32_C(1) << 19)
+#define TB376FC_VPU_CAPS_MULTI_SESSION         (UINT32_C(1) << 20)
 
 typedef struct Tb376fcVpuCapsStatus {
     uint32_t abi_version;
@@ -1080,6 +1105,14 @@ bool tb376fc_iris_vpu_sandbox_grant_allows_proc(
     const char *proc_name);
 
 /* Master Iris 3.3 controller lifecycle */
+void tb376fc_iris_vpu_ctrl_set_scratch_ops(const Tb376fcVpuScratchOps *ops);
+int tb376fc_iris_vpu_resolve_hfi_profile_level(
+    uint32_t codec,
+    uint32_t profile_flags,
+    uint32_t *out_profile,
+    uint32_t *out_level,
+    uint32_t *out_tier,
+    bool *out_send_tier);
 int tb376fc_iris_vpu_ctrl_init(
     Tb376fcVpuController *ctrl,
     Tb376fcVpuBootMode boot_mode,

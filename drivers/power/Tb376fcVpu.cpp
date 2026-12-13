@@ -99,6 +99,14 @@ struct VpuDpbPool {
     uint64_t iovas[TB376FC_VPU_DPB_SLOT_COUNT];
 };
 
+struct VpuScratchPool {
+    bool inUse;
+    uint32_t sessionId;
+    IOBufferMemoryDescriptor *desc;
+    uint64_t iova;
+    uint32_t bytes;
+};
+
 struct VpuXnuRuntime {
     IOLock *lock;
     IOLock *wakeLock;
@@ -117,10 +125,8 @@ struct VpuXnuRuntime {
     IOBufferMemoryDescriptor *fwBufDesc;
     IOBufferMemoryDescriptor *metaBufDesc;
     IOBufferMemoryDescriptor *ucBufDesc;
-    IOBufferMemoryDescriptor *scratchBufDesc;
     IOBufferMemoryDescriptor *cmdqPtDesc;
     IOBufferMemoryDescriptor *pixelPtDesc;
-    uint64_t scratchPa0;
     IOBufferMemoryDescriptor *activeOutDesc;
     uint64_t activeOutPa0;
     uint32_t activeOutBytes;
@@ -128,6 +134,7 @@ struct VpuXnuRuntime {
     uint64_t activeNalPa0;
     uint32_t activeNalBytes;
     VpuDpbPool dpbPools[TB376FC_VPU_MAX_SESSIONS * 2u];
+    VpuScratchPool scratchPools[TB376FC_VPU_MAX_SESSIONS];
     uint32_t nextDpbGen;
     Tb376fcIpc2SmmuDomain cmdqDom;
     Tb376fcIpc2SmmuDomain pixelDom;
@@ -431,10 +438,7 @@ static int xnuSmmuHwMap(void *, uint32_t bank, uint64_t iova, uint64_t pa, uint6
     }
     const Tb376fcIpc2SmmuPerm p = (perm == 3u) ? TB376FC_IPC2_SMMU_PERM_RO : TB376FC_IPC2_SMMU_PERM_RW;
     int rc = TB376FC_IPC2_OK;
-    if (gVpuRt->scratchBufDesc && pa == gVpuRt->scratchPa0 && bytes == TB376FC_VPU_SCRATCH_MIN_BYTES) {
-        rc = (mapDescSgToCmdqDomLocked(gVpuRt->scratchBufDesc, iova, TB376FC_VPU_SCRATCH_MIN_BYTES, p) == TB376FC_VPU_OK)
-            ? TB376FC_IPC2_OK : TB376FC_IPC2_ERR_NO_SPACE;
-    } else if (gVpuRt->activeOutDesc && pa == gVpuRt->activeOutPa0 && bytes <= gVpuRt->activeOutBytes) {
+    if (gVpuRt->activeOutDesc && pa == gVpuRt->activeOutPa0 && bytes <= gVpuRt->activeOutBytes) {
         rc = (mapDescSgToCmdqDomLocked(gVpuRt->activeOutDesc, iova, static_cast<uint32_t>(bytes), p) == TB376FC_VPU_OK)
             ? TB376FC_IPC2_OK : TB376FC_IPC2_ERR_NO_SPACE;
     } else if (gVpuRt->activeNalDesc && pa == gVpuRt->activeNalPa0 && bytes <= gVpuRt->activeNalBytes) {
@@ -847,19 +851,56 @@ static void xnuVpuReleaseSupersededDpb(void *, uint32_t sessionId) {
     }
 }
 
-static int ensureScratchBufLocked(void) {
-    if (!gVpuRt) return TB376FC_VPU_ERR_STATE;
-    if (gVpuRt->scratchBufDesc) {
-        gVpuRt->ctrl.scratch_pa = gVpuRt->scratchPa0;
-        gVpuRt->ctrl.scratch_bytes = TB376FC_VPU_SCRATCH_MIN_BYTES;
-        return TB376FC_VPU_OK;
+static void releaseScratchPoolEntryLocked(VpuScratchPool *pool) {
+    if (!gVpuRt || !pool || !pool->inUse) return;
+    const Tb376fcIpc2MmioOps *ipcMmio = tb376fc_ipc2_get_mmio_ops();
+    if (pool->iova != 0ull) {
+        if (gVpuRt->smmuProgrammed && ipcMmio && gVpuRt->cmdqDom.hw_programmed) {
+            (void)tb376fc_ipc2_smmu_unmap_range(&gVpuRt->cmdqDom, ipcMmio, pool->iova, pool->bytes);
+        }
+        (void)tb376fc_iris_vpu_smmu_unmap(&gVpuRt->ctrl.smmu_cmdq, pool->iova, pool->bytes);
+        pool->iova = 0ull;
     }
+    if (pool->desc) {
+        (void)pool->desc->complete();
+        pool->desc->release();
+        pool->desc = nullptr;
+    }
+    vpuZero(pool, sizeof(*pool));
+}
+
+static void releaseAllScratchLocked(void) {
+    if (!gVpuRt) return;
+    for (uint32_t i = 0u; i < TB376FC_VPU_MAX_SESSIONS; ++i) {
+        releaseScratchPoolEntryLocked(&gVpuRt->scratchPools[i]);
+    }
+    tb376fc_iris_vpu_ctrl_unmap_scratch(&gVpuRt->ctrl);
+}
+
+static int xnuVpuAcquireScratch(void *, uint32_t sessionId, uint32_t scratchBytes, uint64_t *outIova) {
+    if (!gVpuRt || !gVpuRt->smmuProgrammed || !outIova || scratchBytes == 0u || (scratchBytes & 0xfffu) != 0u) {
+        return TB376FC_VPU_ERR_ARG;
+    }
+    *outIova = 0ull;
+    const Tb376fcIpc2MmioOps *ipcMmio = tb376fc_ipc2_get_mmio_ops();
+    if (!ipcMmio || !gVpuRt->cmdqDom.hw_programmed) return TB376FC_VPU_ERR_SMMU;
+
+    VpuScratchPool *pool = nullptr;
+    for (uint32_t i = 0u; i < TB376FC_VPU_MAX_SESSIONS; ++i) {
+        if (!gVpuRt->scratchPools[i].inUse) {
+            pool = &gVpuRt->scratchPools[i];
+            break;
+        }
+    }
+    if (!pool) return TB376FC_VPU_ERR_NOMEM;
+
     const IOOptionBits sgOpts =
         static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryMapperNone);
     IOBufferMemoryDescriptor *desc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
-        kernel_task, sgOpts, static_cast<mach_vm_size_t>(TB376FC_VPU_SCRATCH_MIN_BYTES), 0x0000000fffff0000ULL);
+        kernel_task, sgOpts, static_cast<mach_vm_size_t>(scratchBytes), 0x0000000fffff0000ULL);
     if (!desc) {
-        IOLog("[tb376fc-vpu] scratch_alloc(%u) FAILED\n", static_cast<unsigned>(TB376FC_VPU_SCRATCH_MIN_BYTES));
+        IOLog("[tb376fc-vpu] scratch_alloc(%u) sid=%u FAILED\n",
+              static_cast<unsigned>(scratchBytes), static_cast<unsigned>(sessionId));
         return TB376FC_VPU_ERR_NOMEM;
     }
     if (desc->prepare() != kIOReturnSuccess) {
@@ -874,27 +915,64 @@ static int ensureScratchBufLocked(void) {
         desc->release();
         return TB376FC_VPU_ERR_NOMEM;
     }
-    vpuZero(va, TB376FC_VPU_SCRATCH_MIN_BYTES);
-    xnuCacheClean(nullptr, va, 0ull, TB376FC_VPU_SCRATCH_MIN_BYTES);
-    gVpuRt->scratchBufDesc = desc;
-    gVpuRt->scratchPa0 = static_cast<uint64_t>(seg0Pa);
-    gVpuRt->ctrl.scratch_pa = gVpuRt->scratchPa0;
-    gVpuRt->ctrl.scratch_bytes = TB376FC_VPU_SCRATCH_MIN_BYTES;
+    vpuZero(va, scratchBytes);
+    xnuCacheClean(nullptr, va, 0ull, scratchBytes);
+
+    uint64_t iova = 0ull;
+    if (tb376fc_iris_vpu_smmu_map(
+            &gVpuRt->ctrl.smmu_cmdq, static_cast<uint64_t>(seg0Pa), scratchBytes, 1u, &iova) != TB376FC_VPU_OK) {
+        (void)desc->complete();
+        desc->release();
+        return TB376FC_VPU_ERR_SMMU;
+    }
+    if (mapDescSgToCmdqDomLocked(desc, iova, scratchBytes, TB376FC_IPC2_SMMU_PERM_RW) != TB376FC_VPU_OK) {
+        (void)tb376fc_iris_vpu_smmu_unmap(&gVpuRt->ctrl.smmu_cmdq, iova, scratchBytes);
+        (void)desc->complete();
+        desc->release();
+        return TB376FC_VPU_ERR_SMMU;
+    }
+    xnuCacheClean(nullptr, gVpuRt->cmdqDom.pool_virt, gVpuRt->cmdqDom.pool_phys, gVpuRt->cmdqDom.pool_bytes);
+    if (tb376fc_ipc2_smmu_tlb_sync(ipcMmio, &gVpuRt->cmdqDom) != TB376FC_IPC2_OK) {
+        (void)tb376fc_ipc2_smmu_unmap_range(&gVpuRt->cmdqDom, ipcMmio, iova, scratchBytes);
+        (void)tb376fc_iris_vpu_smmu_unmap(&gVpuRt->ctrl.smmu_cmdq, iova, scratchBytes);
+        (void)desc->complete();
+        desc->release();
+        return TB376FC_VPU_ERR_SMMU;
+    }
+    pool->inUse = true;
+    pool->sessionId = sessionId;
+    pool->desc = desc;
+    pool->iova = iova;
+    pool->bytes = scratchBytes;
+    *outIova = iova;
     return TB376FC_VPU_OK;
+}
+
+static void xnuVpuReleaseScratch(void *, uint32_t sessionId) {
+    if (!gVpuRt) return;
+    bool releasedAny = false;
+    for (uint32_t i = 0u; i < TB376FC_VPU_MAX_SESSIONS; ++i) {
+        if (gVpuRt->scratchPools[i].inUse && gVpuRt->scratchPools[i].sessionId == sessionId) {
+            releaseScratchPoolEntryLocked(&gVpuRt->scratchPools[i]);
+            releasedAny = true;
+        }
+    }
+    if (releasedAny) {
+        const Tb376fcIpc2MmioOps *ipcMmio = tb376fc_ipc2_get_mmio_ops();
+        if (gVpuRt->smmuProgrammed && ipcMmio && gVpuRt->cmdqDom.hw_programmed) {
+            xnuCacheClean(nullptr, gVpuRt->cmdqDom.pool_virt, gVpuRt->cmdqDom.pool_phys, gVpuRt->cmdqDom.pool_bytes);
+            (void)tb376fc_ipc2_smmu_tlb_sync(ipcMmio, &gVpuRt->cmdqDom);
+        }
+    }
 }
 
 __attribute__((noinline))
 static void releaseIdleScratchLocked(void) {
     if (!gVpuRt) return;
-    if (tb376fc_vpu_should_reclaim_idle_scratch(
-            countActiveSessionsLocked(), gVpuRt->scratchBufDesc ? 1u : 0u) == 0) {
+    if (countActiveSessionsLocked() != 0u) {
         return;
     }
-    tb376fc_iris_vpu_ctrl_unmap_scratch(&gVpuRt->ctrl);
-    (void)gVpuRt->scratchBufDesc->complete();
-    gVpuRt->scratchBufDesc->release();
-    gVpuRt->scratchBufDesc = nullptr;
-    gVpuRt->scratchPa0 = 0ull;
+    releaseAllScratchLocked();
 }
 
 static void retryStaleSelftestSessionLocked(void) {
@@ -967,8 +1045,7 @@ static int bootStagedFwLocked(bool waitNgpu) {
     /* Release any stale DPB/scratch mappings from a prior boot/collapse before resetting SW IOVA cursors,
      * so re-wake never hits ALREADY_MAPPED in hardware CB12! */
     releaseAllDpbLocked();
-    releaseIdleScratchLocked();
-    tb376fc_iris_vpu_ctrl_unmap_scratch(&gVpuRt->ctrl);
+    releaseAllScratchLocked();
     (void)tb376fc_iris_vpu_smmu_init(
         &gVpuRt->ctrl.smmu_cmdq, TB376FC_VPU_SID_NS_CMDQ, TB376FC_VPU_SMMU_BANK_NS_CMDQ,
         TB376FC_VPU_IOVA_START, TB376FC_VPU_IOVA_START + 0x20000000ull);
@@ -1051,7 +1128,6 @@ static int bootStagedFwLocked(bool waitNgpu) {
 static void runSelfTestDecodeLocked(void) {
     if (!gVpuRt || !gVpuRt->ctrl.sys_inited) return;
     const IOOptionBits opts = static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous);
-    (void)ensureScratchBufLocked();
     Tb376fcVpuSessionConfig cfg;
     vpuZero(&cfg, sizeof(cfg));
     cfg.codec = TB376FC_VPU_CODEC_H264;
@@ -1405,11 +1481,20 @@ IOReturn Tb376fcIrisVpuUserClient::externalMethod(
         ret = (rc == TB376FC_VPU_OK) ? kIOReturnSuccess : kIOReturnIOError;
     } else if (selector == TB376FC_VPU_UC_CREATE_SESSION) {
         const uint32_t cfgBytes = vpuInputTotalBytes(args);
+        bool clientOwnsSession = false;
+        for (uint32_t i = 0u; i < TB376FC_VPU_MAX_SESSIONS; ++i) {
+            if (gVpuRt->ctrl.sessions[i].active &&
+                gVpuRt->ctrl.sessions[i].owner_client_id == clientId_) {
+                clientOwnsSession = true;
+                break;
+            }
+        }
         if (cfgBytes < sizeof(Tb376fcVpuSessionConfig) ||
             !args->structureOutput || args->structureOutputSize < sizeof(Tb376fcVpuSessionInfo)) {
             ret = kIOReturnBadArgument;
-        } else if (countActiveSessionsLocked() != 0u) {
-            /* Single active HW session guard: prevent concurrent scratch_iova corruption. */
+        } else if (clientOwnsSession || countActiveSessionsLocked() >= TB376FC_VPU_MAX_SESSIONS) {
+            /* Each UserClient connection owns at most one active session (1:1 with outDma_ mapping),
+             * while up to TB376FC_VPU_MAX_SESSIONS separate connections may decode concurrently. */
             ret = kIOReturnBusy;
         } else {
             /* Transparent re-wake if VPU was idle-collapsed */
@@ -1419,8 +1504,6 @@ IOReturn Tb376fcIrisVpuUserClient::externalMethod(
             }
             if (bootRc != TB376FC_VPU_OK) {
                 ret = kIOReturnIOError;
-            } else if (ensureScratchBufLocked() != TB376FC_VPU_OK) {
-                ret = kIOReturnNoMemory;
             } else {
                 Tb376fcVpuSessionConfig cfg;
                 Tb376fcVpuSessionInfo info;
@@ -1744,6 +1827,11 @@ static void vpuWorkerThread(void *, wait_result_t) {
     dpbOps.release_dpb = xnuVpuReleaseDpb;
     dpbOps.release_superseded_dpb = xnuVpuReleaseSupersededDpb;
     tb376fc_iris_vpu_ctrl_set_dpb_ops(&dpbOps);
+    Tb376fcVpuScratchOps scratchOps;
+    scratchOps.ctx = rt;
+    scratchOps.acquire_scratch = xnuVpuAcquireScratch;
+    scratchOps.release_scratch = xnuVpuReleaseScratch;
+    tb376fc_iris_vpu_ctrl_set_scratch_ops(&scratchOps);
     int rc = tb376fc_iris_vpu_ctrl_init(&rt->ctrl, mode, &mmio, &smc);
     if (rc == TB376FC_VPU_OK && mode == TB376FC_VPU_BOOT_ACTIVE) {
         int brc = bootStagedFwLocked(true);

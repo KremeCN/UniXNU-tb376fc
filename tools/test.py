@@ -204,6 +204,25 @@ def _build_registry() -> list[SuiteSpec]:
                 "int sens_in_c11_ok(void) { return TB376FC_IMU_OK; }\n"
             ),
         ),
+        SuiteSpec(
+            name="headers_vpu_vt_c11",
+            subsystem="headers",
+            kind="header",
+            description="Iris 3.3 VPU + VideoToolbox bridge ISO C11 -pedantic",
+            lang="c",
+            std="c11",
+            pedantic=True,
+            includes=("drivers/power", "drivers/video/vt"),
+            header_code=(
+                '#include "Tb376fcVpu.h"\n'
+                '#include "Tb376fcVpuIpcClient.h"\n'
+                '#include "Tb376fcVpuVtCore.h"\n'
+                '#include "Tb376fcVpuVtPlugin.h"\n'
+                "uint32_t vpu_vt_c11_ok(void) {\n"
+                "    return TB376FC_VPU_ABI_VERSION | TB376FC_VT_CODEC_AVC1 | TB376FC_VT_CODEC_HVC1;\n"
+                "}\n"
+            ),
+        ),
 
         # --- Common (2 suites) ---
         SuiteSpec(
@@ -320,7 +339,7 @@ def _build_registry() -> list[SuiteSpec]:
             name="test_vpu",
             subsystem="power",
             kind="test",
-            description="Iris 3.3 VPU unclocked barrier, PAS ELF, HFI v4 & PC prep (7 suites)",
+            description="Iris 3.3 VPU unclocked barrier, PAS ELF, HFI v4, multi-session & VT helpers (10 suites)",
             defines=("TB376FC_VPU_HOST_TEST=1",),
             includes=("drivers/power", "drivers/common"),
             sources=(
@@ -329,6 +348,22 @@ def _build_registry() -> list[SuiteSpec]:
                 "drivers/power/Tb376fcVpuCtrl.cpp",
                 "drivers/power/Tb376fcVpuHfi.cpp",
                 "drivers/power/Tb376fcVpuPas.cpp",
+                "drivers/power/Tb376fcVpuFmt.cpp",
+            ),
+        ),
+
+        # --- Video / VideoToolbox Bridge (1 suite) ---
+        SuiteSpec(
+            name="test_vpu_vt",
+            subsystem="video",
+            kind="test",
+            description="Userspace VideoToolbox H.264/HEVC decoder bridge, OOB IPC & PSC remap (8 suites)",
+            defines=("TB376FC_VPU_HOST_TEST=1",),
+            includes=("drivers/video/vt", "drivers/power", "drivers/common"),
+            sources=(
+                "drivers/video/vt/test_vpu_vt.cpp",
+                "drivers/video/vt/Tb376fcVpuIpcClient.cpp",
+                "drivers/video/vt/Tb376fcVpuVtCore.cpp",
                 "drivers/power/Tb376fcVpuFmt.cpp",
             ),
         ),

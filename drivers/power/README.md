@@ -38,7 +38,7 @@ clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
   drivers/power/Tb376fcBacklight.cpp \
   -o /tmp/test_backlight && /tmp/test_backlight
 
-# Iris 3.3 VPU unclocked barrier, PAS ELF, HFI v4 & power-collapse suite (7 suites)
+# Iris 3.3 VPU unclocked barrier, PAS ELF, HFI v4, multi-session & VideoToolbox bridge suite (10 suites)
 clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
   -DTB376FC_VPU_HOST_TEST=1 \
   -Idrivers/power -Idrivers/common \

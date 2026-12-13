@@ -395,6 +395,19 @@ COMPONENTS: tuple[ComponentSpec, ...] = (
         output_name="libtb376fc_gpu_metal_shim.a",
         sources=("drivers/gpu/metal/Tb376fcIos27MetalShim.mm",),
     ),
+    ComponentSpec(
+        name="vpu-vt",
+        kind="userspace",
+        description="Userspace VideoToolbox H.264/HEVC hardware decoder plugin and vpu_vt_probe CLI",
+        output_name="vpu-vt",
+        sources=(
+            "drivers/power/Tb376fcVpuFmt.cpp",
+            "drivers/video/vt/Tb376fcVpuIpcClient.cpp",
+            "drivers/video/vt/Tb376fcVpuVtCore.cpp",
+            "drivers/video/vt/Tb376fcVpuVtPlugin.mm",
+            "drivers/video/vt/vpu_vt_probe.mm",
+        ),
+    ),
 )
 
 COMPONENT_MAP: dict[str, ComponentSpec] = {c.name: c for c in COMPONENTS}
@@ -412,6 +425,7 @@ GROUP_ALIASES: dict[str, tuple[str, ...]] = {
     "display": ("display-dpu", "display-dp"),
     "camera": ("camera-kernel", "camera-ext"),
     "gpu": ("gpu-kmd", "gpu-metal-shim"),
+    "video": ("power", "vpu-vt"),
 }
 
 
@@ -1385,6 +1399,262 @@ def build_camera_ext_component(
     )
 
 
+def _materialize_videotoolbox_stub(
+    stage_dir: Path,
+    tc: Toolchain,
+    sdk: SdkContext,
+    env: dict[str, str],
+    verbose: bool,
+) -> Path:
+    tbd_path = sdk.sdk_src / "System/Library/Frameworks/VideoToolbox.framework/VideoToolbox.tbd"
+    if not tbd_path.is_file():
+        raise BuildError(f"Missing VideoToolbox.tbd in SDK: {tbd_path}")
+
+    install_name, cur_ver, compat_ver, syms, weak_syms = _parse_tbd_v4(tbd_path)
+    fw_root = stage_dir / "frameworks"
+    out_dylib = fw_root / "VideoToolbox.framework/VideoToolbox"
+    out_dylib.parent.mkdir(parents=True, exist_ok=True)
+
+    data_prefixes = ("_OBJC_", "_kVT", "_kCM")
+    text_lines = [".section __TEXT,__text,regular,pure_instructions", ".p2align 2"]
+    data_lines = [".section __DATA,__data", ".p2align 3"]
+    for s in syms:
+        esc = s.replace("\\", "\\\\").replace('"', '\\"')
+        if s.startswith(data_prefixes):
+            data_lines.append(f'.globl "{esc}"')
+            data_lines.append(f'"{esc}": .quad 0')
+        else:
+            text_lines.append(f'.globl "{esc}"')
+            text_lines.append(f'"{esc}": nop')
+    for s in weak_syms:
+        esc = s.replace("\\", "\\\\").replace('"', '\\"')
+        text_lines.append(f'.globl "{esc}"')
+        text_lines.append(f'.weak_definition "{esc}"')
+        text_lines.append(f'"{esc}": nop')
+    text_lines.extend(data_lines)
+    text_lines.append("")
+
+    asm_path = stage_dir / "VideoToolbox_stub.s"
+    obj_path = stage_dir / "VideoToolbox_stub.o"
+    asm_path.write_text("\n".join(text_lines), encoding="utf-8")
+
+    run_cmd([tc.clang, "-target", TARGET_TRIPLE, "-c", asm_path, "-o", obj_path], env=env, verbose=verbose)
+    linker = tc.ld64_lld if tc.ld64_lld is not None else tc.ld64
+    run_cmd(
+        [
+            linker,
+            "-dylib",
+            "-arch",
+            "arm64e",
+            "-platform_version",
+            "ios",
+            "27.0",
+            "26.2",
+            "-syslibroot",
+            sdk.sdk_ld64,
+            "-install_name",
+            install_name,
+            "-current_version",
+            cur_ver,
+            "-compatibility_version",
+            compat_ver,
+            "-o",
+            out_dylib,
+            obj_path,
+        ],
+        env=env,
+        verbose=verbose,
+    )
+    if tc.ld64_lld is not None:
+        raw = bytearray(out_dylib.read_bytes())
+        if raw[0:4] != b"\xcf\xfa\xed\xfe":
+            raise BuildError("VideoToolbox stub is not a 64-bit Mach-O binary")
+        raw[8:12] = (0x80000002).to_bytes(4, "little")
+        out_dylib.write_bytes(bytes(raw))
+
+    return fw_root
+
+
+def build_vpu_vt_component(
+    comp: ComponentSpec,
+    out_dir: Path,
+    stage_dir: Path,
+    tc: Toolchain,
+    sdk: SdkContext,
+    verbose: bool,
+) -> ComponentResult:
+    t0 = time.monotonic()
+    env = deterministic_env(tc.clt_bin)
+
+    vt_dir = REPO_ROOT / "drivers/video/vt"
+    power_dir = REPO_ROOT / "drivers/power"
+    info_plist = vt_dir / "Info.plist"
+    if not info_plist.is_file():
+        raise BuildError(f"Missing Info.plist for vpu-vt: {info_plist}")
+
+    comp_stage = stage_dir / comp.name
+    comp_stage.mkdir(parents=True, exist_ok=True)
+    fw_root = _materialize_videotoolbox_stub(comp_stage, tc, sdk, env, verbose)
+
+    common_flags = [
+        "-target",
+        TARGET_TRIPLE,
+        "-fptrauth-calls",
+        "-fptrauth-intrinsics",
+        "-isysroot",
+        str(sdk.sdk_ld64),
+        "-iframework",
+        str(sdk.sdk_src / "System/Library/Frameworks"),
+        "-Os",
+        "-g0",
+        "-fvisibility=hidden",
+        "-fno-rtti",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-Wno-unused-command-line-argument",
+        "-fstack-protector-strong",
+        f"-ffile-prefix-map={REPO_ROOT}=.",
+        f"-fdebug-prefix-map={REPO_ROOT}=.",
+        "-fdebug-compilation-dir=.",
+        "-I",
+        str(power_dir),
+        "-I",
+        str(vt_dir),
+    ]
+
+    obj_fmt = comp_stage / "Tb376fcVpuFmt.o"
+    obj_ipc = comp_stage / "Tb376fcVpuIpcClient.o"
+    obj_core = comp_stage / "Tb376fcVpuVtCore.o"
+    obj_plugin = comp_stage / "Tb376fcVpuVtPlugin.o"
+    obj_probe = comp_stage / "vpu_vt_probe.o"
+
+    for src_p, out_o in (
+        (power_dir / "Tb376fcVpuFmt.cpp", obj_fmt),
+        (vt_dir / "Tb376fcVpuIpcClient.cpp", obj_ipc),
+        (vt_dir / "Tb376fcVpuVtCore.cpp", obj_core),
+    ):
+        run_cmd(
+            [tc.clangxx, *common_flags, "-std=c++17", "-fno-exceptions", "-c", src_p, "-o", out_o],
+            env=env,
+            verbose=verbose,
+        )
+
+    for src_p, out_o in (
+        (vt_dir / "Tb376fcVpuVtPlugin.mm", obj_plugin),
+        (vt_dir / "vpu_vt_probe.mm", obj_probe),
+    ):
+        run_cmd(
+            [tc.clangxx, *common_flags, "-ObjC++", "-std=c++17", "-fobjc-arc", "-c", src_p, "-o", out_o],
+            env=env,
+            verbose=verbose,
+        )
+
+    vt_out_dir = out_dir / comp.output_name
+    vt_out_dir.mkdir(parents=True, exist_ok=True)
+
+    link_fws = [
+        "-framework",
+        "VideoToolbox",
+        "-framework",
+        "CoreMedia",
+        "-framework",
+        "CoreVideo",
+        "-framework",
+        "IOSurface",
+        "-framework",
+        "IOKit",
+        "-framework",
+        "CoreFoundation",
+    ]
+
+    plugin_bin = vt_out_dir / "Tb376fcVpuVT"
+    run_cmd(
+        [
+            tc.clangxx,
+            "-target",
+            TARGET_TRIPLE,
+            "-isysroot",
+            str(sdk.sdk_ld64),
+            f"-F{fw_root}",
+            obj_fmt,
+            obj_ipc,
+            obj_core,
+            obj_plugin,
+            f"--ld-path={tc.ld64}",
+            "-dynamiclib",
+            "-Wl,-install_name,/System/Library/VideoCodecs/Tb376fcVpuVT.bundle/Tb376fcVpuVT",
+            "-Wl,-dead_strip",
+            "-Wl,-platform_version,ios,27.0,26.2",
+            "-Wl,-fixup_chains",
+            "-Wl,-headerpad,0x400",
+            "-Wl,-sectcreate,__TEXT,__info_plist," + str(info_plist),
+            f"-L{sdk.darwin_rt}",
+            "-lclang_rt.ios",
+            *link_fws,
+            "-o",
+            plugin_bin,
+        ],
+        env=env,
+        verbose=verbose,
+    )
+    run_cmd([tc.strip, "-x", plugin_bin], env=env, verbose=verbose)
+    plugin_bin.chmod(0o755)
+
+    probe_bin = vt_out_dir / "vpu_vt_probe"
+    run_cmd(
+        [
+            tc.clangxx,
+            "-target",
+            TARGET_TRIPLE,
+            "-isysroot",
+            str(sdk.sdk_ld64),
+            f"-F{fw_root}",
+            obj_fmt,
+            obj_ipc,
+            obj_core,
+            obj_plugin,
+            obj_probe,
+            f"--ld-path={tc.ld64}",
+            "-Wl,-pie",
+            "-Wl,-dead_strip",
+            "-Wl,-platform_version,ios,27.0,26.2",
+            "-Wl,-fixup_chains",
+            "-Wl,-headerpad,0x400",
+            f"-L{sdk.darwin_rt}",
+            "-lclang_rt.ios",
+            *link_fws,
+            "-o",
+            probe_bin,
+        ],
+        env=env,
+        verbose=verbose,
+    )
+    run_cmd([tc.strip, "-x", probe_bin], env=env, verbose=verbose)
+    probe_bin.chmod(0o755)
+
+    artifacts: list[ArtifactRecord] = []
+    for bin_path in (plugin_bin, probe_bin):
+        hdr = bin_path.read_bytes()[:12]
+        if len(hdr) < 12 or hdr[:4] != b"\xcf\xfa\xed\xfe":
+            raise BuildError(f"Output binary is not 64-bit Mach-O: {bin_path.name}")
+        artifacts.append(
+            ArtifactRecord(
+                rel_path=str(bin_path.relative_to(out_dir)),
+                size_bytes=bin_path.stat().st_size,
+                sha256=sha256_file(bin_path),
+            )
+        )
+
+    return ComponentResult(
+        name=comp.name,
+        kind=comp.kind,
+        elapsed_s=time.monotonic() - t0,
+        artifacts=artifacts,
+        tu_count=len(comp.sources),
+    )
+
+
 def build_gpu_metal_shim_component(
     comp: ComponentSpec,
     out_dir: Path,
@@ -1552,6 +1822,16 @@ def run_build_pass(
             elif comp.name == "gpu-metal-shim":
                 assert sdk is not None
                 res = build_gpu_metal_shim_component(
+                    comp=comp,
+                    out_dir=out_dir,
+                    stage_dir=stage_dir,
+                    tc=tc,
+                    sdk=sdk,
+                    verbose=verbose,
+                )
+            elif comp.name == "vpu-vt":
+                assert sdk is not None
+                res = build_vpu_vt_component(
                     comp=comp,
                     out_dir=out_dir,
                     stage_dir=stage_dir,

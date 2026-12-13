@@ -13,6 +13,7 @@ namespace {
 static uint8_t gVpuTxPkt[2048];
 static uint8_t gVpuRxPkt[2048];
 static Tb376fcVpuDpbOps gVpuDpbOps = { nullptr, nullptr, nullptr, nullptr };
+static Tb376fcVpuScratchOps gVpuScratchOps = { nullptr, nullptr, nullptr };
 
 static void ringDoorbell(Tb376fcVpuController *ctrl) {
     if (!ctrl || !ctrl->mmio.allow_writes) return;
@@ -160,6 +161,54 @@ void tb376fc_iris_vpu_ctrl_unmap_scratch(Tb376fcVpuController *ctrl) {
     }
     ctrl->scratch_pa = 0ull;
     ctrl->scratch_bytes = 0u;
+}
+
+void tb376fc_iris_vpu_ctrl_set_scratch_ops(const Tb376fcVpuScratchOps *ops) {
+    if (ops) {
+        gVpuScratchOps = *ops;
+    } else {
+        vpuZero(&gVpuScratchOps, sizeof(gVpuScratchOps));
+    }
+}
+
+int tb376fc_iris_vpu_resolve_hfi_profile_level(
+    uint32_t codec,
+    uint32_t profile_flags,
+    uint32_t *out_profile,
+    uint32_t *out_level,
+    uint32_t *out_tier,
+    bool *out_send_tier) {
+    if (!out_profile || !out_level || !out_tier || !out_send_tier) {
+        return TB376FC_VPU_ERR_ARG;
+    }
+    *out_tier = 0u;
+    *out_send_tier = false;
+    switch (codec) {
+        case TB376FC_VPU_CODEC_H264:
+            *out_profile = TB376FC_VPU_HFI_H264_PROFILE_HIGH;
+            *out_level = TB376FC_VPU_HFI_H264_LEVEL_6;
+            return TB376FC_VPU_OK;
+        case TB376FC_VPU_CODEC_HEVC:
+            *out_profile = ((profile_flags & TB376FC_VPU_SESS_FLAG_HEVC_MAIN10) != 0u)
+                ? TB376FC_VPU_HFI_HEVC_PROFILE_MAIN10
+                : TB376FC_VPU_HFI_HEVC_PROFILE_MAIN;
+            *out_level = TB376FC_VPU_HFI_HEVC_LEVEL_6;
+            *out_tier = TB376FC_VPU_HFI_HEVC_TIER_HIGH;
+            *out_send_tier = true;
+            return TB376FC_VPU_OK;
+        case TB376FC_VPU_CODEC_VP9:
+            *out_profile = TB376FC_VPU_HFI_VP9_PROFILE_P0;
+            *out_level = TB376FC_VPU_HFI_VP9_LEVEL_6;
+            return TB376FC_VPU_OK;
+        case TB376FC_VPU_CODEC_AV1:
+            *out_profile = TB376FC_VPU_HFI_AV1_PROFILE_MAIN;
+            *out_level = TB376FC_VPU_HFI_AV1_LEVEL_6_0;
+            *out_tier = TB376FC_VPU_HFI_AV1_TIER_HIGH;
+            *out_send_tier = true;
+            return TB376FC_VPU_OK;
+        default:
+            return TB376FC_VPU_ERR_FORMAT;
+    }
 }
 
 int tb376fc_iris_vpu_ctrl_init(
@@ -392,16 +441,28 @@ int tb376fc_iris_vpu_ctrl_create_session(
     int rc = tb376fc_iris_vpu_calc_420v_layout(cfg->width, cfg->height, cfg->color_format, &lay);
     if (rc != TB376FC_VPU_OK) return rc;
 
-    /* Single active HW session guard: all Iris 3.3 internal scratch buffers (BIN/COMV/NON_COMV/
-     * LINE/PERSIST, 10 MiB) share global ctrl->scratch_iova, so reject concurrent HW sessions
-     * cleanly with TB376FC_VPU_ERR_BUSY before sending HFI_CMD_OPEN. */
-    for (uint32_t i = 0u; i < TB376FC_VPU_MAX_SESSIONS; ++i) {
-        if (ctrl->sessions[i].active) {
+    /* When per-session scratch callbacks are registered, allow up to TB376FC_VPU_MAX_SESSIONS
+     * concurrent hardware sessions (each owning an isolated 10 MiB scratch IOVA). Otherwise keep
+     * the single-active-session guard protecting the shared legacy ctrl->scratch_iova window. */
+    Tb376fcVpuSession *slot = nullptr;
+    if (gVpuScratchOps.acquire_scratch == nullptr) {
+        for (uint32_t i = 0u; i < TB376FC_VPU_MAX_SESSIONS; ++i) {
+            if (ctrl->sessions[i].active) {
+                return TB376FC_VPU_ERR_BUSY;
+            }
+        }
+        slot = &ctrl->sessions[0];
+    } else {
+        for (uint32_t i = 0u; i < TB376FC_VPU_MAX_SESSIONS; ++i) {
+            if (!ctrl->sessions[i].active) {
+                slot = &ctrl->sessions[i];
+                break;
+            }
+        }
+        if (!slot) {
             return TB376FC_VPU_ERR_BUSY;
         }
     }
-
-    Tb376fcVpuSession *slot = &ctrl->sessions[0];
 
     const uint32_t sid = ctrl->next_session_id++;
     if (ctrl->next_session_id == 0u) ctrl->next_session_id = 1u;
@@ -463,7 +524,15 @@ int tb376fc_iris_vpu_ctrl_create_session(
      *    BIN, COMV (+ COMV_BUF_COUNT right before), NON_COMV, LINE, PERSIST — ALL 5 on PORT_BITSTREAM (1)!
      *    (Verified get_hfi_port_from_buffer_type .rodata+0x1d250[14] == 1 for PERSIST!) */
     ctrl->last_fail_step = 3u;
-    if (ctrl->scratch_pa != 0ull && ctrl->scratch_bytes >= TB376FC_VPU_SCRATCH_MIN_BYTES) {
+    uint64_t sessScratchIova = 0ull;
+    if (gVpuScratchOps.acquire_scratch != nullptr) {
+        rc = gVpuScratchOps.acquire_scratch(
+            gVpuScratchOps.ctx, sid, TB376FC_VPU_SCRATCH_MIN_BYTES, &sessScratchIova);
+        if (rc != TB376FC_VPU_OK || sessScratchIova == 0ull) {
+            return abortOpenSession((rc != TB376FC_VPU_OK) ? rc : TB376FC_VPU_ERR_NOMEM);
+        }
+        slot->scratch_iova = sessScratchIova;
+    } else if (ctrl->scratch_pa != 0ull && ctrl->scratch_bytes >= TB376FC_VPU_SCRATCH_MIN_BYTES) {
         if (ctrl->scratch_iova == 0ull) {
             uint64_t scIova = 0ull;
             rc = tb376fc_iris_vpu_smmu_map(
@@ -477,6 +546,10 @@ int tb376fc_iris_vpu_ctrl_create_session(
             }
             ctrl->scratch_iova = scIova;
         }
+        sessScratchIova = ctrl->scratch_iova;
+        slot->scratch_iova = sessScratchIova;
+    }
+    if (sessScratchIova != 0ull) {
         struct IntBufSpec { uint32_t type; uint32_t port; uint32_t off; uint32_t sz; };
         const IntBufSpec ibufs[5] = {
             {TB376FC_VPU_HFI_BUF_BIN,      TB376FC_VPU_HFI_PORT_BITSTREAM, UINT32_C(0x200000), UINT32_C(0x600000)}, /* 6 MiB */
@@ -499,7 +572,7 @@ int tb376fc_iris_vpu_ctrl_create_session(
             vpuZero(&ib, sizeof(ib));
             ib.type = ibufs[i].type;
             ib.index = 0u;
-            ib.base_address = ctrl->scratch_iova + ibufs[i].off;
+            ib.base_address = sessScratchIova + ibufs[i].off;
             ib.buffer_size = ibufs[i].sz;
             ib.flags = TB376FC_VPU_HFI_BUF_FLAG_CB_NON_SECURE;
             rc = tb376fc_iris_vpu_hfi_build_buffer(
@@ -540,12 +613,20 @@ int tb376fc_iris_vpu_ctrl_create_session(
     rc = pushAndDoorbell(ctrl, gVpuTxPkt);
     if (rc != TB376FC_VPU_OK) return abortOpenSession(rc);
 
+    uint32_t hfiProfile = TB376FC_VPU_HFI_H264_PROFILE_HIGH;
+    uint32_t hfiLevel = TB376FC_VPU_HFI_H264_LEVEL_6;
+    uint32_t hfiTier = 0u;
+    bool sendTier = false;
+    rc = tb376fc_iris_vpu_resolve_hfi_profile_level(
+        cfg->codec, cfg->reserved, &hfiProfile, &hfiLevel, &hfiTier, &sendTier);
+    if (rc != TB376FC_VPU_OK) return abortOpenSession(rc);
+
     const SessProp pscInitProps[7] = {
         {TB376FC_VPU_HFI_PROP_FW_MIN_COUNT,     TB376FC_VPU_HFI_PAYLOAD_U32,       TB376FC_VPU_HFI_PORT_BITSTREAM, 1u},
         {TB376FC_VPU_HFI_PROP_BUF_COUNT_ACTUAL, TB376FC_VPU_HFI_PAYLOAD_U32,       TB376FC_VPU_HFI_PORT_BITSTREAM, 4u},
         {TB376FC_VPU_HFI_PROP_PSC_128,          TB376FC_VPU_HFI_PAYLOAD_U32,       TB376FC_VPU_HFI_PORT_BITSTREAM, 1u},
-        {TB376FC_VPU_HFI_PROP_PROFILE,          TB376FC_VPU_HFI_PAYLOAD_U32_ENUM,  TB376FC_VPU_HFI_PORT_BITSTREAM, 4u},
-        {TB376FC_VPU_HFI_PROP_LEVEL,            TB376FC_VPU_HFI_PAYLOAD_U32_ENUM,  TB376FC_VPU_HFI_PORT_BITSTREAM, 0x11u},
+        {TB376FC_VPU_HFI_PROP_PROFILE,          TB376FC_VPU_HFI_PAYLOAD_U32_ENUM,  TB376FC_VPU_HFI_PORT_BITSTREAM, hfiProfile},
+        {TB376FC_VPU_HFI_PROP_LEVEL,            TB376FC_VPU_HFI_PAYLOAD_U32_ENUM,  TB376FC_VPU_HFI_PORT_BITSTREAM, hfiLevel},
         {TB376FC_VPU_HFI_PROP_PSC_155,          TB376FC_VPU_HFI_PAYLOAD_32_PACKED, TB376FC_VPU_HFI_PORT_BITSTREAM, UINT32_C(0x35020202)},
         {TB376FC_VPU_HFI_PROP_PSC_127,          TB376FC_VPU_HFI_PAYLOAD_U32,       TB376FC_VPU_HFI_PORT_BITSTREAM, 0u},
     };
@@ -553,6 +634,15 @@ int tb376fc_iris_vpu_ctrl_create_session(
         rc = tb376fc_iris_vpu_hfi_build_session_prop_u32(
             gVpuTxPkt, sizeof(gVpuTxPkt), sid, ctrl->rings.next_header_id++, ctrl->rings.next_packet_id++,
             pscInitProps[i].prop, pscInitProps[i].pinfo, pscInitProps[i].port, pscInitProps[i].val);
+        if (rc != TB376FC_VPU_OK) return abortOpenSession(rc);
+        rc = pushAndDoorbell(ctrl, gVpuTxPkt);
+        if (rc != TB376FC_VPU_OK) return abortOpenSession(rc);
+    }
+    if (sendTier) {
+        rc = tb376fc_iris_vpu_hfi_build_session_prop_u32(
+            gVpuTxPkt, sizeof(gVpuTxPkt), sid, ctrl->rings.next_header_id++, ctrl->rings.next_packet_id++,
+            TB376FC_VPU_HFI_PROP_TIER, TB376FC_VPU_HFI_PAYLOAD_U32_ENUM,
+            TB376FC_VPU_HFI_PORT_BITSTREAM, hfiTier);
         if (rc != TB376FC_VPU_OK) return abortOpenSession(rc);
         rc = pushAndDoorbell(ctrl, gVpuTxPkt);
         if (rc != TB376FC_VPU_OK) return abortOpenSession(rc);
@@ -714,6 +804,8 @@ int tb376fc_iris_vpu_ctrl_create_session(
     slot->min_out_bufs = 4u;
     slot->dpb_next_base_index = createdDpbNextBase;
     slot->dpb_slot_bytes = createdDpbBytes;
+    slot->profile_flags = cfg->reserved;
+    slot->scratch_iova = sessScratchIova;
     slot->started = true;
     vpuCopy(&slot->layout, &lay, sizeof(lay));
 
@@ -1230,6 +1322,9 @@ int tb376fc_iris_vpu_ctrl_drain_destroy_session(
     if (gVpuDpbOps.release_dpb) {
         gVpuDpbOps.release_dpb(gVpuDpbOps.ctx, session_id);
     }
+    if (gVpuScratchOps.release_scratch) {
+        gVpuScratchOps.release_scratch(gVpuScratchOps.ctx, session_id);
+    }
     vpuZero(sess, sizeof(*sess));
     return TB376FC_VPU_OK;
 }
@@ -1455,6 +1550,9 @@ int tb376fc_iris_vpu_ctrl_force_reset(Tb376fcVpuController *ctrl) {
             if (gVpuDpbOps.release_dpb) {
                 gVpuDpbOps.release_dpb(gVpuDpbOps.ctx, ctrl->sessions[i].session_id);
             }
+            if (gVpuScratchOps.release_scratch) {
+                gVpuScratchOps.release_scratch(gVpuScratchOps.ctx, ctrl->sessions[i].session_id);
+            }
             vpuZero(&ctrl->sessions[i], sizeof(ctrl->sessions[i]));
         }
     }
@@ -1521,6 +1619,7 @@ int tb376fc_iris_vpu_ctrl_get_caps(
         TB376FC_VPU_CAPS_CODEC_VP9 | TB376FC_VPU_CAPS_CODEC_AV1 |
         TB376FC_VPU_CAPS_FMT_NV12_LINEAR | TB376FC_VPU_CAPS_FMT_NV12_UBWC |
         TB376FC_VPU_CAPS_MAPPED_OUTPUT | TB376FC_VPU_CAPS_OOB_INPUT |
+        ((gVpuScratchOps.acquire_scratch != nullptr) ? TB376FC_VPU_CAPS_MULTI_SESSION : 0u) |
         (ufs_fw_avail ? TB376FC_VPU_CAPS_UFS_FW_AVAILABLE : 0u) |
         ((staged_fw_bytes > 0u) ? TB376FC_VPU_CAPS_STAGED_FW_READY : 0u);
     out_caps->max_width = TB376FC_VPU_MAX_DIM;
