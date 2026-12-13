@@ -594,6 +594,10 @@ typedef struct Tb376fcMicSpfSession {
     bool tx_clk_voted;
     bool rx_tx_clk_voted;
     bool hw_core_a6e_voted;
+    bool lpass_core_voted;
+    bool hw_core1_voted;
+    bool hw_core2_voted;
+    bool graph_dev_opened;
     int (*post_clk_hook)(void *ctx);
     void *post_clk_ctx;
 } Tb376fcMicSpfSession;

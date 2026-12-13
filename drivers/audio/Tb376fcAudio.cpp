@@ -813,8 +813,8 @@ static void audioRpmhReleaseLocked(AudioRuntime *rt) {
     syncAudioT4Telemetry(rt);
 }
 
-static void audioRpmhPollSleepLocked(AudioRuntime *rt, uint32_t audioWanted, uint32_t hwBusy) {
-    if (!rt) return;
+static bool audioRpmhPollSleepLocked(AudioRuntime *rt, uint32_t audioWanted, uint32_t hwBusy) {
+    if (!rt) return false;
     Tb376fcAudioRpmhEnv env;
     env.a1_tier = rt->a1Tier;
     env.panel_on = audioReadPanelOn();
@@ -826,6 +826,7 @@ static void audioRpmhPollSleepLocked(AudioRuntime *rt, uint32_t audioWanted, uin
 
     Tb376fcT4RpmhCmd cmds[TB376FC_T4_AUDIO_RPMH_BATCH_LEN];
     uint32_t cmdCount = 0u;
+    bool revoteFailed = false;
     const uint32_t act = tb376fc_t4_audio_rpmh_poll_sleep(&rt->rpmhRef, &env, cmds, &cmdCount);
     if (act == TB376FC_T4_RPMH_ACTION_DROP && cmdCount > 0u) {
         const bool ok = sendAudioT4RpmhBatchLocked(rt, cmds, cmdCount);
@@ -835,11 +836,13 @@ static void audioRpmhPollSleepLocked(AudioRuntime *rt, uint32_t audioWanted, uin
     } else if (act == TB376FC_T4_RPMH_ACTION_REVOTE && cmdCount > 0u) {
         const bool ok = sendAudioT4RpmhBatchLocked(rt, cmds, cmdCount);
         tb376fc_t4_audio_rpmh_commit_revote(&rt->rpmhRef, ok ? 1 : 0);
+        revoteFailed = !ok;
         IOLog("[tb376fc-audio-t4] rpmh wake revote ok=%u cx=%u usb=%u pan=%u\n",
               ok ? 1u : 0u, static_cast<unsigned>(rt->rpmhRef.active_cx_lvl),
               static_cast<unsigned>(env.usb_online), static_cast<unsigned>(env.panel_on));
     }
     syncAudioT4Telemetry(rt);
+    return revoteFailed;
 }
 
 struct AudioHwAndRpmhGuard {
@@ -2542,17 +2545,19 @@ static void audioWorkerThread(void *, wait_result_t) {
             const uint32_t hwBusy = (gAudioRt.streamHwOn || gAudioRt.awState.powered_on) ? 1u : 0u;
             uint32_t rpmhVotedActive = 1u;
             uint32_t cxCollapseAllowed = 0u;
+            bool revoteFailed = false;
             if (!gAudioRt.noPasFallback && gAudioRt.hwLock != nullptr &&
                 (tb376fc_t4_effective_major_tier(gAudioRt.a1Tier) >= TB376FC_T4_TIER_MIN_AUDIO_RPMH ||
                  __atomic_load_n(&tb376fc_audio_t4_rpmh_active, __ATOMIC_ACQUIRE) == 0u)) {
                 IOLockLock(gAudioRt.hwLock);
-                audioRpmhPollSleepLocked(&gAudioRt, 0u, hwBusy);
+                revoteFailed = audioRpmhPollSleepLocked(&gAudioRt, 0u, hwBusy);
                 rpmhVotedActive = gAudioRt.rpmhRef.voted_active;
                 cxCollapseAllowed = gAudioRt.rpmhRef.cx_collapse_allowed;
                 IOLockUnlock(gAudioRt.hwLock);
             }
-            const uint32_t idleMs = tb376fc_t4_audio_idle_poll_ms(
-                gAudioRt.a1Tier, 0u, audioReadPanelOn(), hwBusy, rpmhVotedActive, cxCollapseAllowed);
+            const uint32_t idleMs = tb376fc_t4_audio_idle_poll_ms_ex(
+                gAudioRt.a1Tier, 0u, audioReadPanelOn(), hwBusy,
+                rpmhVotedActive, cxCollapseAllowed, revoteFailed ? 1u : 0u);
             sleepAudioIdleMs(idleMs);
             continue;
         }
@@ -2685,14 +2690,35 @@ static void audioWorkerThread(void *, wait_result_t) {
                     gAudioRt.rpmhStreamHeld = audioRpmhAcquireLocked(&gAudioRt);
                 }
                 tb376fc_audio_spf_diag_reset_stream(&gAudioRt.spfDiag);
-                if (gAudioRt.spfDiag.graph_quiesced != 0u) {
-                    (void)tb376fc_audio_spf_stream_resume(&gAudioRt.spf, &gAudioRt.spfDiag, 500u, 200u);
+                int resumeRc = TB376FC_AUDIO_OK;
+                if (gAudioRt.spfDiag.graph_quiesced != 0u ||
+                    gAudioRt.spf.state != TB376FC_AUDIO_SPF_STARTED) {
+                    for (uint32_t attempt = 0u;
+                         attempt < TB376FC_AUDIO_SPF_RESUME_MAX_RETRIES;
+                         ++attempt) {
+                        resumeRc = tb376fc_audio_spf_stream_resume(
+                            &gAudioRt.spf, &gAudioRt.spfDiag, 500u, 200u);
+                        if (resumeRc == TB376FC_AUDIO_OK &&
+                            gAudioRt.spf.state == TB376FC_AUDIO_SPF_STARTED) {
+                            break;
+                        }
+                    }
                 }
+                const bool spfRunning =
+                    (resumeRc == TB376FC_AUDIO_OK && gAudioRt.spf.state == TB376FC_AUDIO_SPF_STARTED);
                 uint32_t doneDrain = 0u;
                 (void)tb376fc_audio_spf_session_poll_done(&gAudioRt.spf, &doneDrain);
-                (void)tb376fc_audio_pump_step(
-                    &workerPump, &gAudioRt.spf, gAudioRt.dmaBuf.va, gAudioRt.dmaBuf.pa,
-                    workerPrimeSilentRenderCb, &gAudioRt, gAudioRt.tdmOutBuf, &preSub);
+                if (spfRunning) {
+                    (void)tb376fc_audio_pump_step(
+                        &workerPump, &gAudioRt.spf, gAudioRt.dmaBuf.va, gAudioRt.dmaBuf.pa,
+                        workerPrimeSilentRenderCb, &gAudioRt, gAudioRt.tdmOutBuf, &preSub);
+                } else {
+                    if (!hwMuted && (gAudioRt.streamHwOn || gAudioRt.awState.powered_on)) {
+                        (void)tb376fc_audio_aw_set_stream_active(&gAudioRt.hwOps, &gAudioRt.awState, false, 0u);
+                        gAudioRt.streamHwOn = false;
+                    }
+                    __atomic_store_n(&gAudioRt.dspRampReady, false, __ATOMIC_RELEASE);
+                }
                 const uint64_t preDoneTicks = mach_absolute_time();
                 tb376fc_audio_st_note_wake(&gAudioRt.stTrace, preStartTicks, preDoneTicks);
                 const uint64_t compNow = static_cast<uint64_t>(gAudioRt.spf.completed_buffers);
@@ -2727,6 +2753,16 @@ static void audioWorkerThread(void *, wait_result_t) {
                     IOLog("[tb376fc-audio] stream on aw_hw=0 aw_vol=0 pre=%u cap_db=%u hw_mute=1\n",
                           static_cast<unsigned>(preSub),
                           static_cast<unsigned>(__atomic_load_n(&gAudioRt.daytimeCapDb, __ATOMIC_RELAXED)));
+                } else if (!tb376fc_audio_spf_can_unmute_amps(
+                               resumeRc, gAudioRt.spf.state, gAudioRt.spfDiag.graph_quiesced, hwMuted)) {
+                    /* SPF stayed STOPPED after resume retries: hold AW88461 muted! */
+                    awUnmutePhase = TB376FC_AUDIO_AW_UNMUTE_DONE;
+                    awUnmuteTries = 0u;
+                    awUnmuteSubstep = 0u;
+                    IOLog("[tb376fc-audio] stream resume fail rc=%d spf_st=%u q=%u -> holding aw_hw=0\n",
+                          resumeRc,
+                          static_cast<unsigned>(gAudioRt.spf.state),
+                          static_cast<unsigned>(gAudioRt.spfDiag.graph_quiesced));
                 } else if (gAudioRt.streamHwOn) {
                     /* Already powered & unmuted across rapid restart */
                     const uint16_t r04 = static_cast<uint16_t>(
@@ -2878,7 +2914,9 @@ static void audioWorkerThread(void *, wait_result_t) {
             }
         }
         const bool allAbsorbedNow = (newComps > 0ull && absorbNow == newComps && gAudioRt.primeSilentQuota == 0u);
-        if (gAudioRt.zt.phase_aligned == 0u || allAbsorbedNow) {
+        if (gAudioRt.spf.state != TB376FC_AUDIO_SPF_STARTED) {
+            /* SPF stayed STOPPED after failed stream_resume; hold off pumping until recovery. */
+        } else if (gAudioRt.zt.phase_aligned == 0u || allAbsorbedNow) {
             if (!underrunChecked && workerPump.prefilled &&
                 tb376fc_audio_pump_in_flight(&gAudioRt.spf) == 0u) {
                 workerPump.underruns += 1u;
@@ -2952,6 +2990,8 @@ static void audioWorkerThread(void *, wait_result_t) {
         /* 3. Advance per-chip paced AW88461 unmute state machine (1 chip/step, ZERO 40 ms stall!) */
         bool awImmediateNext = false;
         if (!hwMuted && awUnmutePhase < TB376FC_AUDIO_AW_UNMUTE_DONE &&
+            tb376fc_audio_spf_can_unmute_amps(
+                TB376FC_AUDIO_OK, gAudioRt.spf.state, gAudioRt.spfDiag.graph_quiesced, hwMuted) &&
             mach_absolute_time() >= awUnmuteNextTicks) {
             uint32_t waitUs = 0u;
             IOLockLock(gAudioRt.hwLock);

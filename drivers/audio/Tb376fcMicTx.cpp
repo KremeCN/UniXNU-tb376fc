@@ -412,7 +412,8 @@ static void registerAndPublishMicDevice(MicRuntime *rt) {
     const OSMetaClass *meta = findMeta("Tb376fcMicAudio2Device");
     IOService *res = IOService::getResourceService();
     if (!meta || !res) return;
-    if (IOService *dev = OSDynamicCast(IOService, meta->alloc())) {
+    OSObject *raw = meta->alloc();
+    if (IOService *dev = OSDynamicCast(IOService, raw)) {
         if (dev->init()) {
             dev->setName("Tb376fcMicAudio2Device");
             if (dev->attach(res) && dev->start(res)) {
@@ -425,6 +426,8 @@ static void registerAndPublishMicDevice(MicRuntime *rt) {
         } else {
             dev->release();
         }
+    } else if (raw) {
+        raw->release();
     }
 }
 
@@ -513,6 +516,10 @@ static void processCompletedRxBuffer(
     uint64_t expectedSeed,
     Tb376fcMicPcmStats *optStats) {
     if (!rt || !done || !rt->dmaBuf.va) return;
+    if (done->status != 0u) {
+        (void)__atomic_fetch_add(&tb376fc_mic_dma_errors, 1u, __ATOMIC_RELAXED);
+        return;
+    }
     const uint32_t relBase = (rt->dmaIova32 != 0u &&
                               done->buf_addr_lsw >= rt->dmaIova32 &&
                               done->buf_addr_lsw - rt->dmaIova32 < rt->dmaBuf.bytes)
@@ -679,6 +686,8 @@ static int switchSpfToVaTx0(MicRuntime *rt) {
     }
     if (r2 == TB376FC_MIC_OK) {
         rt->spfActive = true;
+    } else {
+        (void)tb376fc_mic_spf_session_stop_and_close(&rt->spf, 40u, 1000u);
     }
     IOLockUnlock(rt->hwLock);
     if (r2 == TB376FC_MIC_OK) {
@@ -898,6 +907,16 @@ static void micWorkerThread(void *, wait_result_t) {
               static_cast<unsigned>(gMicRt.spf.last_rx_opcode),
               static_cast<unsigned>(gMicRt.spf.last_rx_status),
               static_cast<unsigned>(tb376fc_mic_speaker_writes_must_be_zero));
+        if (gMicRt.hwLock) {
+            IOLockLock(gMicRt.hwLock);
+            if (gMicRt.codecState.initialized) {
+                (void)tb376fc_mic_codec_teardown(&gMicRt.hwOps, &gMicRt.codecState);
+            }
+            if (gMicRt.spf.ops.send != nullptr) {
+                (void)tb376fc_mic_spf_session_stop_and_close(&gMicRt.spf, 40u, 1000u);
+            }
+            IOLockUnlock(gMicRt.hwLock);
+        }
         __atomic_store_n(&gMicRt.workerRunning, 0u, __ATOMIC_RELEASE);
         thread_terminate(current_thread());
         return;
@@ -918,12 +937,17 @@ static void micWorkerThread(void *, wait_result_t) {
             Tb376fcMicRdDoneInfo done;
             bool got = false;
             IOLockLock(gMicRt.hwLock);
-            (void)tb376fc_mic_spf_session_poll_rx_done(&gMicRt.spf, &done, &got);
+            const int pRc = tb376fc_mic_spf_session_poll_rx_done(&gMicRt.spf, &done, &got);
             if (got) {
                 if (gMicRt.inFlightSlots > 0u) gMicRt.inFlightSlots -= 1u;
-                processCompletedRxBuffer(&gMicRt, &done, false, 0ull, &lastSt);
-                gotPeriods += 1u;
-                if (gotPeriods + TB376FC_MIC_PREPOST_SLOTS <= 10u) {
+                if (pRc == TB376FC_MIC_OK && done.status == 0u) {
+                    processCompletedRxBuffer(&gMicRt, &done, false, 0ull, &lastSt);
+                    gotPeriods += 1u;
+                } else {
+                    (void)__atomic_fetch_add(&tb376fc_mic_dma_errors, 1u, __ATOMIC_RELAXED);
+                }
+                if (gotPeriods + gMicRt.inFlightSlots < 10u &&
+                    gMicRt.inFlightSlots < TB376FC_MIC_PREPOST_SLOTS) {
                     postNextRxSlotLocked(&gMicRt);
                 }
             }
@@ -952,12 +976,17 @@ static void micWorkerThread(void *, wait_result_t) {
                     Tb376fcMicRdDoneInfo done;
                     bool got = false;
                     IOLockLock(gMicRt.hwLock);
-                    (void)tb376fc_mic_spf_session_poll_rx_done(&gMicRt.spf, &done, &got);
+                    const int pRc2 = tb376fc_mic_spf_session_poll_rx_done(&gMicRt.spf, &done, &got);
                     if (got) {
                         if (gMicRt.inFlightSlots > 0u) gMicRt.inFlightSlots -= 1u;
-                        processCompletedRxBuffer(&gMicRt, &done, false, 0ull, &lastSt);
-                        gotPeriods += 1u;
-                        if (gotPeriods + TB376FC_MIC_PREPOST_SLOTS <= 10u) {
+                        if (pRc2 == TB376FC_MIC_OK && done.status == 0u) {
+                            processCompletedRxBuffer(&gMicRt, &done, false, 0ull, &lastSt);
+                            gotPeriods += 1u;
+                        } else {
+                            (void)__atomic_fetch_add(&tb376fc_mic_dma_errors, 1u, __ATOMIC_RELAXED);
+                        }
+                        if (gotPeriods + gMicRt.inFlightSlots < 10u &&
+                            gMicRt.inFlightSlots < TB376FC_MIC_PREPOST_SLOTS) {
                             postNextRxSlotLocked(&gMicRt);
                         }
                     }
@@ -1024,8 +1053,11 @@ static void micWorkerThread(void *, wait_result_t) {
                 for (uint32_t d = 0u; d < 4u && gMicRt.inFlightSlots > 0u; ++d) {
                     Tb376fcMicRdDoneInfo done;
                     bool got = false;
-                    (void)tb376fc_mic_spf_session_poll_rx_done(&gMicRt.spf, &done, &got);
+                    const int pRc = tb376fc_mic_spf_session_poll_rx_done(&gMicRt.spf, &done, &got);
                     if (!got) break;
+                    if (pRc != TB376FC_MIC_OK || done.status != 0u) {
+                        (void)__atomic_fetch_add(&tb376fc_mic_dma_errors, 1u, __ATOMIC_RELAXED);
+                    }
                     gMicRt.inFlightSlots -= 1u;
                 }
                 IOLockUnlock(gMicRt.hwLock);
@@ -1085,8 +1117,11 @@ static void micWorkerThread(void *, wait_result_t) {
             for (uint32_t d = 0u; d < TB376FC_MIC_DMA_SLOTS; ++d) {
                 Tb376fcMicRdDoneInfo stale;
                 bool got = false;
-                (void)tb376fc_mic_spf_session_poll_rx_done(&gMicRt.spf, &stale, &got);
+                const int pRc = tb376fc_mic_spf_session_poll_rx_done(&gMicRt.spf, &stale, &got);
                 if (!got) break;
+                if (pRc != TB376FC_MIC_OK || stale.status != 0u) {
+                    (void)__atomic_fetch_add(&tb376fc_mic_dma_errors, 1u, __ATOMIC_RELAXED);
+                }
                 if (gMicRt.inFlightSlots > 0u) gMicRt.inFlightSlots -= 1u;
             }
             while (gMicRt.inFlightSlots < TB376FC_MIC_PREPOST_SLOTS) {
@@ -1108,9 +1143,17 @@ static void micWorkerThread(void *, wait_result_t) {
             }
             Tb376fcMicRdDoneInfo done;
             bool got = false;
-            (void)tb376fc_mic_spf_session_poll_rx_done(&gMicRt.spf, &done, &got);
+            const int pRc = tb376fc_mic_spf_session_poll_rx_done(&gMicRt.spf, &done, &got);
             if (!got) break;
             if (gMicRt.inFlightSlots > 0u) gMicRt.inFlightSlots -= 1u;
+            if (pRc != TB376FC_MIC_OK || done.status != 0u) {
+                (void)__atomic_fetch_add(&tb376fc_mic_dma_errors, 1u, __ATOMIC_RELAXED);
+                if (__atomic_load_n(&gMicRt.engineWanted, __ATOMIC_ACQUIRE) &&
+                    gMicRt.inFlightSlots < TB376FC_MIC_PREPOST_SLOTS) {
+                    postNextRxSlotLocked(&gMicRt);
+                }
+                continue;
+            }
             Tb376fcMicPcmStats st;
             zeroMem(&st, sizeof(st));
             processCompletedRxBuffer(&gMicRt, &done, true, activeSeed, &st);

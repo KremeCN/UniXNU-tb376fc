@@ -719,6 +719,7 @@ typedef struct Tb376fcAudioSpfSession {
     uint32_t other_rx_packets;
     uint32_t underrun_events;
     uint32_t max_in_flight;
+    uint32_t done_token_floor;
 } Tb376fcAudioSpfSession;
 
 typedef struct Tb376fcAudioDspLimiter {
@@ -1341,6 +1342,28 @@ static inline bool tb376fc_audio_spf_get_state_should_retry(
         return true;
     }
     return false;
+}
+
+#define TB376FC_AUDIO_SPF_RESUME_MAX_RETRIES     UINT32_C(2)
+
+static inline bool tb376fc_audio_spf_can_unmute_amps(
+    int resume_rc,
+    Tb376fcAudioSpfState spf_state,
+    uint32_t graph_quiesced,
+    bool hw_muted) {
+    if (hw_muted) {
+        return false;
+    }
+    if (resume_rc != TB376FC_AUDIO_OK) {
+        return false;
+    }
+    if (spf_state != TB376FC_AUDIO_SPF_STARTED) {
+        return false;
+    }
+    if (graph_quiesced != 0u) {
+        return false;
+    }
+    return true;
 }
 
 #ifdef __cplusplus

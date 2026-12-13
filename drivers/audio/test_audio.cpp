@@ -200,15 +200,25 @@ static void suite1_aud_sleep_01_backoff_and_wake(void) {
     CHECK(st.voted_active == 0u);
     CHECK(tb376fc_t4_audio_idle_poll_ms(4u, 0u, 0u, 0u, st.voted_active, st.cx_collapse_allowed) == 5000u);
 
-    // 3) Screen wakes while rails dropped -> idle poll returns 0 ms, next poll revotes immediately!
+    // 3) Screen wakes while rails dropped -> idle poll returns 0 ms (immediate revote),
+    //    unless revote just failed -> backs off 50 ms so transient RPMh TCS errors never tight-spin!
     CHECK(tb376fc_t4_audio_idle_poll_ms(4u, 0u, 1u, 0u, st.voted_active, st.cx_collapse_allowed) == 0u);
+    CHECK(tb376fc_t4_audio_idle_poll_ms_ex(4u, 0u, 1u, 0u, st.voted_active, st.cx_collapse_allowed, 0u) == 0u);
+    CHECK(tb376fc_t4_audio_idle_poll_ms_ex(4u, 0u, 1u, 0u, st.voted_active, st.cx_collapse_allowed, 1u) ==
+          TB376FC_T4_AUDIO_IDLE_POLL_MS);
     Tb376fcAudioRpmhEnv wakeEnv{ 4u, 1u, 0u, 0u, 0u, 0u, 3300ull };
     CHECK(tb376fc_t4_audio_rpmh_poll_sleep(&st, &wakeEnv, cmds, &cnt) == TB376FC_T4_RPMH_ACTION_REVOTE);
     CHECK(tb376fc_t4_audio_rpmh_validate_batch(cmds, cnt) == 1);
     CHECK(cmds[0].addr == 0x30000u && cmds[0].data == 9u);
+    // Transient revote failure keeps voted_active == 0 and idle_poll_ms_ex backs off to 50 ms
+    tb376fc_t4_audio_rpmh_commit_revote(&st, 0);
+    CHECK(st.voted_active == 0u);
+    CHECK(tb376fc_t4_audio_idle_poll_ms_ex(4u, 0u, 1u, 0u, st.voted_active, st.cx_collapse_allowed, 1u) == 50u);
+    // Subsequent retry succeeds -> voted_active == 1 and normal 50 ms awake idle
+    CHECK(tb376fc_t4_audio_rpmh_poll_sleep(&st, &wakeEnv, cmds, &cnt) == TB376FC_T4_RPMH_ACTION_REVOTE);
     tb376fc_t4_audio_rpmh_commit_revote(&st, 1);
     CHECK(st.voted_active == 1u);
-    CHECK(tb376fc_t4_audio_idle_poll_ms(4u, 0u, 1u, 0u, st.voted_active, st.cx_collapse_allowed) == 50u);
+    CHECK(tb376fc_t4_audio_idle_poll_ms_ex(4u, 0u, 1u, 0u, st.voted_active, st.cx_collapse_allowed, 0u) == 50u);
 }
 
 // ============================================================================
@@ -1963,6 +1973,10 @@ struct MockAdspGlinkLoop {
     std::vector<uint32_t> rxSgCounts;
     bool failStop2Sg{false};
     bool failStopAll{false};
+    bool failFlush{false};
+    bool failStart2Sg{false};
+    bool failStartPlaybackSg{false};
+    bool failStartTdmSg{false};
     uint32_t nextDoneStatus{0u};
     bool deferDataDone{false};
     std::vector<uint32_t> pendingDataTokens;
@@ -2104,16 +2118,72 @@ struct MockAdspGlinkLoop {
                     /* Fire-and-forget EOS -> async EOS_RENDERED event (no IBASIC_RSP_RESULT!) */
                     CHECK(plen == 4u && tb376fc_audio_detail::rdLe32(pl) == TB376FC_AUDIO_WR_EOS_POLICY_LAST);
                     sendEosRendered(h.src_port, h.token);
+                } else if (h.opcode == TB376FC_AUDIO_APM_CMD_GET_SPF_STATE) {
+                    uint8_t stPl[4];
+                    tb376fc_audio_detail::wrLe32(stPl, 1u);
+                    Tb376fcAudioGprHdr rh{};
+                    rh.hdr_words = TB376FC_AUDIO_GPR_HDR_WORDS;
+                    rh.dst_domain = TB376FC_AUDIO_GPR_DOMAIN_APPS;
+                    rh.src_domain = TB376FC_AUDIO_GPR_DOMAIN_ADSP;
+                    rh.dst_port = h.src_port;
+                    rh.src_port = h.dst_port;
+                    rh.token = h.token;
+                    rh.opcode = TB376FC_AUDIO_APM_RSP_GET_SPF_STATE;
+                    uint8_t rpkt[64];
+                    uint32_t rlen = 0u;
+                    CHECK(tb376fc_audio_gpr_encode(&rh, stPl, sizeof(stPl), rpkt, sizeof(rpkt), &rlen) == TB376FC_AUDIO_OK);
+                    CHECK(tb376fc_ipc2_glink_send_tx_data(&dsp, dspLcid, rpkt, rlen, 0u) == TB376FC_IPC2_OK);
+                } else if (h.opcode == TB376FC_AUDIO_PRM_CMD_REQUEST_HW_RSC ||
+                           h.opcode == TB376FC_AUDIO_PRM_CMD_RELEASE_HW_RSC) {
+                    uint8_t pPl[8] = {};
+                    Tb376fcAudioGprHdr rh{};
+                    rh.hdr_words = TB376FC_AUDIO_GPR_HDR_WORDS;
+                    rh.dst_domain = TB376FC_AUDIO_GPR_DOMAIN_APPS;
+                    rh.src_domain = TB376FC_AUDIO_GPR_DOMAIN_ADSP;
+                    rh.dst_port = h.src_port;
+                    rh.src_port = h.dst_port;
+                    rh.token = h.token;
+                    rh.opcode = (h.opcode == TB376FC_AUDIO_PRM_CMD_REQUEST_HW_RSC)
+                        ? TB376FC_AUDIO_PRM_RSP_REQUEST_HW_RSC
+                        : TB376FC_AUDIO_PRM_RSP_RELEASE_HW_RSC;
+                    uint8_t rpkt[64];
+                    uint32_t rlen = 0u;
+                    CHECK(tb376fc_audio_gpr_encode(&rh, pPl, sizeof(pPl), rpkt, sizeof(rpkt), &rlen) == TB376FC_AUDIO_OK);
+                    CHECK(tb376fc_ipc2_glink_send_tx_data(&dsp, dspLcid, rpkt, rlen, 0u) == TB376FC_IPC2_OK);
+                } else if (h.opcode == TB376FC_AUDIO_APM_CMD_SHMEM_MAP_REGIONS) {
+                    uint8_t mPl[4];
+                    tb376fc_audio_detail::wrLe32(mPl, 0x1001u);
+                    Tb376fcAudioGprHdr rh{};
+                    rh.hdr_words = TB376FC_AUDIO_GPR_HDR_WORDS;
+                    rh.dst_domain = TB376FC_AUDIO_GPR_DOMAIN_APPS;
+                    rh.src_domain = TB376FC_AUDIO_GPR_DOMAIN_ADSP;
+                    rh.dst_port = h.src_port;
+                    rh.src_port = h.dst_port;
+                    rh.token = h.token;
+                    rh.opcode = TB376FC_AUDIO_APM_RSP_SHMEM_MAP_REGIONS;
+                    uint8_t rpkt[64];
+                    uint32_t rlen = 0u;
+                    CHECK(tb376fc_audio_gpr_encode(&rh, mPl, sizeof(mPl), rpkt, sizeof(rpkt), &rlen) == TB376FC_AUDIO_OK);
+                    CHECK(tb376fc_ipc2_glink_send_tx_data(&dsp, dspLcid, rpkt, rlen, 0u) == TB376FC_IPC2_OK);
                 } else if (h.opcode == TB376FC_AUDIO_APM_CMD_GRAPH_STOP) {
                     const uint32_t sgCnt = (plen >= 36u) ? tb376fc_audio_detail::rdLe32(pl + 32u) : 0u;
                     rxSgCounts.push_back(sgCnt);
                     uint32_t st = 0u;
                     if (failStopAll || (failStop2Sg && sgCnt == 2u)) st = 5u;
                     sendBasicRsp(h.src_port, h.dst_port, h.token, h.opcode, st);
-                } else if (h.opcode == TB376FC_AUDIO_APM_CMD_GRAPH_FLUSH ||
+                } else if (h.opcode == TB376FC_AUDIO_APM_CMD_GRAPH_FLUSH) {
+                    sendBasicRsp(h.src_port, h.dst_port, h.token, h.opcode, failFlush ? 5u : 0u);
+                } else if (h.opcode == TB376FC_AUDIO_APM_CMD_GRAPH_START) {
+                    const uint32_t sgCnt = (plen >= 36u) ? tb376fc_audio_detail::rdLe32(pl + 32u) : 0u;
+                    const uint32_t sg0 = (plen >= 40u) ? tb376fc_audio_detail::rdLe32(pl + 36u) : 0u;
+                    uint32_t st = 0u;
+                    if (sgCnt == 2u && failStart2Sg) st = 5u;
+                    else if (sgCnt == 1u && sg0 == TB376FC_AUDIO_SG_ID_PLAYBACK && failStartPlaybackSg) st = 6u;
+                    else if (sgCnt == 1u && sg0 == TB376FC_AUDIO_SG_ID_TDM_DEV && failStartTdmSg) st = 7u;
+                    sendBasicRsp(h.src_port, h.dst_port, h.token, h.opcode, st);
+                } else if (h.opcode == TB376FC_AUDIO_APM_CMD_GRAPH_OPEN ||
                            h.opcode == TB376FC_AUDIO_APM_CMD_SET_CFG ||
                            h.opcode == TB376FC_AUDIO_APM_CMD_GRAPH_PREPARE ||
-                           h.opcode == TB376FC_AUDIO_APM_CMD_GRAPH_START ||
                            h.opcode == TB376FC_AUDIO_DATA_CMD_WR_SH_MEM_EP_MEDIA_FMT) {
                     sendBasicRsp(h.src_port, h.dst_port, h.token, h.opcode, 0u);
                 } else if (h.opcode == TB376FC_AUDIO_DATA_CMD_WR_SH_MEM_EP_DATA_BUFFER_V2) {
@@ -2533,6 +2603,186 @@ static void suite17_spf_get_state_timeout_retry(void) {
     CHECK(!tb376fc_audio_spf_get_state_should_retry(TB376FC_AUDIO_OK, 1u, 0u, 8u));
 }
 
+// ============================================================================
+// Suite 18: Speaker SPF Resume Mute Guard, Failed Flush Late DONE_V2 & Single-SG Fallback
+// ============================================================================
+static bool suite18SilentRenderCb(void *, int32_t *dst, uint32_t period_frames) {
+    if (dst && period_frames > 0u) {
+        std::memset(dst, 0, static_cast<size_t>(period_frames) * TB376FC_AUDIO_FRAME_BYTES_TDM32);
+    }
+    return true;
+}
+
+static void suite18_spf_resume_flush_and_fallback_sg_guards(void) {
+    // 18A. Failed stream_resume keeps SPF STOPPED & tb376fc_audio_spf_can_unmute_amps() == false
+    {
+        auto loop = std::make_unique<MockAdspGlinkLoop>();
+        loop->init();
+        Tb376fcAudioSpfSession sess{};
+        CHECK(tb376fc_audio_spf_session_init(&sess, &loop->host, &loop->hostOps, loop->hostLcid) == TB376FC_AUDIO_OK);
+        sess.state = TB376FC_AUDIO_SPF_STARTED;
+        sess.mem_map_handle = 0x1001u;
+        sess.dma_iova32 = 0x00100000ull;
+        sess.dma_bytes = 65536u;
+        sess.shm_offset_mode = true;
+
+        Tb376fcAudioSpfDiag diag{};
+        tb376fc_audio_spf_diag_init(&diag);
+        tb376fc_audio_spf_set_diag(&sess, &diag);
+
+        CHECK(tb376fc_audio_spf_stream_quiesce(&sess, &diag, 64u, 10u) == TB376FC_AUDIO_OK);
+        CHECK(sess.state == TB376FC_AUDIO_SPF_STOPPED && diag.graph_quiesced == 1u);
+
+        /* Reject both 2-SG and single-SG GRAPH_START during stream_resume */
+        loop->failStart2Sg = true;
+        loop->failStartPlaybackSg = true;
+        const int rRc = tb376fc_audio_spf_stream_resume(&sess, &diag, 64u, 10u);
+        CHECK(rRc == TB376FC_AUDIO_ERR_SPF_STATE);
+        CHECK(sess.state == TB376FC_AUDIO_SPF_STOPPED && diag.graph_quiesced == 1u);
+        CHECK(!tb376fc_audio_spf_can_unmute_amps(rRc, sess.state, diag.graph_quiesced, false));
+        CHECK(!tb376fc_audio_spf_can_unmute_amps(TB376FC_AUDIO_OK, sess.state, diag.graph_quiesced, false));
+        /* submit_period on STOPPED session must fail cleanly without unmuting */
+        CHECK(tb376fc_audio_spf_session_submit_period(
+                  &sess, 0u, TB376FC_AUDIO_PERIOD_BYTES, 0ull, nullptr) == TB376FC_AUDIO_ERR_BOUNDS);
+
+        /* Once GRAPH_START recovers, stream_resume succeeds and unmute guard allows amps (unless hw_muted) */
+        loop->failStart2Sg = false;
+        loop->failStartPlaybackSg = false;
+        const int rRc2 = tb376fc_audio_spf_stream_resume(&sess, &diag, 64u, 10u);
+        CHECK(rRc2 == TB376FC_AUDIO_OK && sess.state == TB376FC_AUDIO_SPF_STARTED && diag.graph_quiesced == 0u);
+        CHECK(tb376fc_audio_spf_can_unmute_amps(rRc2, sess.state, diag.graph_quiesced, false));
+        CHECK(!tb376fc_audio_spf_can_unmute_amps(rRc2, sess.state, diag.graph_quiesced, true));
+        tb376fc_audio_spf_set_diag(nullptr, nullptr);
+    }
+
+    // 18B. Failed GRAPH_FLUSH in stream_quiesce + late DONE_V2 NEVER wraps unsigned in_flight or overflows 8-slot ring
+    {
+        auto loop = std::make_unique<MockAdspGlinkLoop>();
+        loop->init();
+        loop->deferDataDone = true;
+        Tb376fcAudioSpfSession sess{};
+        CHECK(tb376fc_audio_spf_session_init(&sess, &loop->host, &loop->hostOps, loop->hostLcid) == TB376FC_AUDIO_OK);
+        sess.state = TB376FC_AUDIO_SPF_STARTED;
+        sess.mem_map_handle = 0x1001u;
+        sess.dma_iova32 = 0x00100000ull;
+        sess.dma_bytes = TB376FC_AUDIO_DEFAULT_DMA_BYTES;
+        sess.shm_offset_mode = true;
+
+        Tb376fcAudioSpfDiag diag{};
+        tb376fc_audio_spf_diag_init(&diag);
+        tb376fc_audio_spf_set_diag(&sess, &diag);
+
+        uint32_t preToks[4] = {};
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            CHECK(tb376fc_audio_spf_session_submit_period(
+                      &sess, i * TB376FC_AUDIO_PERIOD_BYTES, TB376FC_AUDIO_PERIOD_BYTES,
+                      0ull, &preToks[i]) == TB376FC_AUDIO_OK);
+        }
+        CHECK(sess.submitted_buffers == 4u && sess.completed_buffers == 0u);
+        CHECK(tb376fc_audio_pump_in_flight(&sess) == 4u);
+
+        /* Fail GRAPH_FLUSH during quiesce: must NOT snap completed_buffers = submitted_buffers! */
+        loop->failFlush = true;
+        CHECK(tb376fc_audio_spf_stream_quiesce(&sess, &diag, 64u, 10u) == TB376FC_AUDIO_OK);
+        CHECK(diag.flush_rc == TB376FC_AUDIO_ERR_SPF_STATE);
+        CHECK(sess.state == TB376FC_AUDIO_SPF_STOPPED);
+        CHECK(sess.completed_buffers == 0u && tb376fc_audio_pump_in_flight(&sess) == 4u);
+
+        CHECK(tb376fc_audio_spf_stream_resume(&sess, &diag, 64u, 10u) == TB376FC_AUDIO_OK);
+        CHECK(sess.state == TB376FC_AUDIO_SPF_STARTED);
+
+        /* Pump before late DONE_V2 arrive: target_in_flight=6 on 8-slot ring submits only 2 (total 6 <= 8)! */
+        Tb376fcAudioPumpState pump{};
+        CHECK(tb376fc_audio_pump_init(&pump, 6u, TB376FC_AUDIO_DMA_PERIOD_SLOTS, TB376FC_AUDIO_PERIOD_FRAMES) ==
+              TB376FC_AUDIO_OK);
+        std::vector<uint8_t> dmaMem(TB376FC_AUDIO_DEFAULT_DMA_BYTES, 0u);
+        std::vector<int32_t> scratch(TB376FC_AUDIO_PERIOD_FRAMES * 4u, 0);
+        uint32_t subNow = 0u;
+        CHECK(tb376fc_audio_pump_step(&pump, &sess, dmaMem.data(), 0x80000000ull,
+                                      suite18SilentRenderCb, nullptr, scratch.data(), &subNow) == TB376FC_AUDIO_OK);
+        CHECK(subNow == 2u && sess.submitted_buffers == 6u && tb376fc_audio_pump_in_flight(&sess) == 6u);
+        CHECK(sess.max_in_flight <= TB376FC_AUDIO_DMA_PERIOD_SLOTS);
+
+        /* Now deliver all 4 late pre-quiesce DONE_V2 completions: completed stays <= submitted, 0 underflow! */
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            loop->sendDoneV2(sess.src_port, preToks[i], 0u);
+        }
+        uint32_t delta = 0u;
+        CHECK(tb376fc_audio_spf_session_poll_done(&sess, &delta) == TB376FC_AUDIO_OK);
+        CHECK(delta == 4u && sess.completed_buffers == 4u && sess.submitted_buffers == 6u);
+        CHECK(tb376fc_audio_pump_in_flight(&sess) == 2u);
+        CHECK(sess.max_in_flight <= TB376FC_AUDIO_DMA_PERIOD_SLOTS);
+
+        // 18C. Succeeded GRAPH_FLUSH filters any late pre-flush DONE_V2 still in transit via done_token_floor
+        loop->failFlush = false;
+        CHECK(tb376fc_audio_spf_stream_quiesce(&sess, &diag, 64u, 10u) == TB376FC_AUDIO_OK);
+        CHECK(diag.flush_rc == TB376FC_AUDIO_OK);
+        CHECK(sess.completed_buffers == sess.submitted_buffers && tb376fc_audio_pump_in_flight(&sess) == 0u);
+        CHECK(tb376fc_audio_spf_stream_resume(&sess, &diag, 64u, 10u) == TB376FC_AUDIO_OK);
+        /* Inject duplicate/late pre-flush DONE_V2 with old token preToks[0] */
+        loop->sendDoneV2(sess.src_port, preToks[0], 0u);
+        delta = 0u;
+        CHECK(tb376fc_audio_spf_session_poll_done(&sess, &delta) == TB376FC_AUDIO_OK);
+        CHECK(delta == 0u && sess.completed_buffers == sess.submitted_buffers);
+        /* Fresh post-resume period token is accepted normally */
+        uint32_t freshTok = 0u;
+        CHECK(tb376fc_audio_spf_session_submit_period(
+                  &sess, 0u, TB376FC_AUDIO_PERIOD_BYTES, 0ull, &freshTok) == TB376FC_AUDIO_OK);
+        loop->sendDoneV2(sess.src_port, freshTok, 0u);
+        delta = 0u;
+        CHECK(tb376fc_audio_spf_session_poll_done(&sess, &delta) == TB376FC_AUDIO_OK);
+        CHECK(delta == 1u && sess.completed_buffers == sess.submitted_buffers);
+        CHECK(sess.max_in_flight <= TB376FC_AUDIO_DMA_PERIOD_SLOTS);
+
+        tb376fc_audio_spf_set_diag(nullptr, nullptr);
+    }
+
+    // 18D. Single-SG fallback GRAPH_START in open_and_start requires BOTH SG_ID_PLAYBACK and SG_ID_TDM_DEV
+    {
+        /* Case 1: 2-SG fails, SG_ID_PLAYBACK fails, SG_ID_TDM_DEV succeeds -> MUST FAIL (never mask PLAYBACK err!) */
+        auto loop1 = std::make_unique<MockAdspGlinkLoop>();
+        loop1->init();
+        loop1->failStart2Sg = true;
+        loop1->failStartPlaybackSg = true;
+        loop1->failStartTdmSg = false;
+        Tb376fcAudioSpfSession s1{};
+        CHECK(tb376fc_audio_spf_session_init(&s1, &loop1->host, &loop1->hostOps, loop1->hostLcid) == TB376FC_AUDIO_OK);
+        s1.dma_iova32 = 0x00100000ull;
+        s1.dma_bytes = TB376FC_AUDIO_DEFAULT_DMA_BYTES;
+        CHECK(tb376fc_audio_spf_session_open_and_start(&s1, 64u, 10u) == TB376FC_AUDIO_ERR_SPF_STATE);
+        CHECK(s1.state == TB376FC_AUDIO_SPF_PREPARED);
+        CHECK(s1.start_probe_bits == 0x11u);
+
+        /* Case 2: 2-SG fails, SG_ID_PLAYBACK succeeds, SG_ID_TDM_DEV fails -> MUST FAIL */
+        auto loop2 = std::make_unique<MockAdspGlinkLoop>();
+        loop2->init();
+        loop2->failStart2Sg = true;
+        loop2->failStartPlaybackSg = false;
+        loop2->failStartTdmSg = true;
+        Tb376fcAudioSpfSession s2{};
+        CHECK(tb376fc_audio_spf_session_init(&s2, &loop2->host, &loop2->hostOps, loop2->hostLcid) == TB376FC_AUDIO_OK);
+        s2.dma_iova32 = 0x00100000ull;
+        s2.dma_bytes = TB376FC_AUDIO_DEFAULT_DMA_BYTES;
+        CHECK(tb376fc_audio_spf_session_open_and_start(&s2, 64u, 10u) == TB376FC_AUDIO_ERR_SPF_STATE);
+        CHECK(s2.state == TB376FC_AUDIO_SPF_PREPARED);
+        CHECK(s2.start_probe_bits == 0x02u);
+
+        /* Case 3: 2-SG fails, BOTH single-SG starts succeed -> PASS */
+        auto loop3 = std::make_unique<MockAdspGlinkLoop>();
+        loop3->init();
+        loop3->failStart2Sg = true;
+        loop3->failStartPlaybackSg = false;
+        loop3->failStartTdmSg = false;
+        Tb376fcAudioSpfSession s3{};
+        CHECK(tb376fc_audio_spf_session_init(&s3, &loop3->host, &loop3->hostOps, loop3->hostLcid) == TB376FC_AUDIO_OK);
+        s3.dma_iova32 = 0x00100000ull;
+        s3.dma_bytes = TB376FC_AUDIO_DEFAULT_DMA_BYTES;
+        CHECK(tb376fc_audio_spf_session_open_and_start(&s3, 64u, 10u) == TB376FC_AUDIO_OK);
+        CHECK(s3.state == TB376FC_AUDIO_SPF_STARTED);
+        CHECK(s3.start_probe_bits == 0x13u);
+    }
+}
+
 int main(void) {
     suite1_aud_sleep_01_backoff_and_wake();
     suite2_aud_ramp_01_all4_sysst_and_hw_mute();
@@ -2551,11 +2801,13 @@ int main(void) {
     suite15_dp_audio_gpr_3way_demux();
     suite16_wifi_stage1_event_stagger();
     suite17_spf_get_state_timeout_retry();
+    suite18_spf_resume_flush_and_fallback_sg_guards();
     std::printf(
-        "[tb376fc-audio-test] PASS: 17/17 suites (%u assertions) — AUD-SLEEP-01, AUD-RAMP-01, "
+        "[tb376fc-audio-test] PASS: 18/18 suites (%u assertions) — AUD-SLEEP-01, AUD-RAMP-01, "
         "AUD-POP-01, ch_nz[4]/tdm_nz[4], AUD-ORIENT-01, AUD-ZT-01, v8 trace, "
         "v9 paced AW88461/AUDT tap, v10 SPF EOS/STOP/FLUSH/RESUME + DONE_V2 + AW88461 diag, "
-        "3-way DP GPR demux + RPMh hold, Wi-Fi WLFW event stagger, SPF timeout retry\n",
+        "3-way DP GPR demux + RPMh hold, Wi-Fi WLFW event stagger, SPF timeout retry, "
+        "SPF resume mute/flush/single-SG fallback guards\n",
         static_cast<unsigned>(gChecks));
     return 0;
 }

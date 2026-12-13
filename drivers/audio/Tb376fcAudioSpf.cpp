@@ -885,6 +885,26 @@ static bool spfRouteGlinkRxData(
     return true;
 }
 
+static void spfRecordWrDoneV2(
+    Tb376fcAudioSpfSession *sess,
+    uint32_t tok,
+    uint32_t st,
+    uint32_t *outDoneDelta) {
+    if (!sess) return;
+    if (sess->done_token_floor != 0u &&
+        static_cast<int32_t>(tok - sess->done_token_floor) < 0) {
+        /* Late pre-flush DONE_V2 already retired by GRAPH_FLUSH; ignore without skewing in_flight. */
+        return;
+    }
+    sess->completed_buffers += 1u;
+    sess->last_done_token = tok;
+    sess->last_done_status = st;
+    if (Tb376fcAudioSpfDiag *d = getSpfDiag(sess)) {
+        tb376fc_audio_spf_diag_note_done(d, tok, st);
+    }
+    if (outDoneDelta) *outDoneDelta += 1u;
+}
+
 static void spfTrackGprRxPacket(
     Tb376fcAudioSpfSession *sess,
     const uint8_t *buf,
@@ -926,13 +946,7 @@ static void spfTrackGprRxPacket(
     }
     uint32_t tok = 0u, st = 0u;
     if (tb376fc_audio_spf_parse_wr_done_v2(buf, len, &tok, &st) == TB376FC_AUDIO_OK) {
-        sess->completed_buffers += 1u;
-        sess->last_done_token = tok;
-        sess->last_done_status = st;
-        if (Tb376fcAudioSpfDiag *d = getSpfDiag(sess)) {
-            tb376fc_audio_spf_diag_note_done(d, tok, st);
-        }
-        if (outDoneDelta) *outDoneDelta += 1u;
+        spfRecordWrDoneV2(sess, tok, st, outDoneDelta);
     }
 }
 
@@ -1083,12 +1097,7 @@ static int runSpfCmdSync(
             }
             uint32_t asyncTok = 0u, asyncSt = 0u;
             if (tb376fc_audio_spf_parse_wr_done_v2(rxBuf, ev.payload_copied, &asyncTok, &asyncSt) == TB376FC_AUDIO_OK) {
-                sess->completed_buffers += 1u;
-                sess->last_done_token = asyncTok;
-                sess->last_done_status = asyncSt;
-                if (Tb376fcAudioSpfDiag *d = getSpfDiag(sess)) {
-                    tb376fc_audio_spf_diag_note_done(d, asyncTok, asyncSt);
-                }
+                spfRecordWrDoneV2(sess, asyncTok, asyncSt, nullptr);
                 continue;
             }
             if (expected_opcode == TB376FC_AUDIO_APM_RSP_GET_SPF_STATE && h.opcode == expected_opcode) {
@@ -1363,22 +1372,30 @@ extern "C" int tb376fc_audio_spf_session_open_and_start(
         sess->sg_start_err0_rc = rc;
         sess->sg_start_err0_status = sess->last_rx_status;
         sess->last_step = 11u;
-        if (tb376fc_audio_spf_build_graph_cmd(
-                sess->apm_port, sess->src_port, sess->next_token++,
-                TB376FC_AUDIO_APM_CMD_GRAPH_START, TB376FC_AUDIO_SG_ID_PLAYBACK,
-                pkt, sizeof(pkt), &len) == TB376FC_AUDIO_OK &&
-            runSpfCmdSync(sess, pkt, len, TB376FC_AUDIO_APM_CMD_GRAPH_START, max_polls, poll_delay_us) == TB376FC_AUDIO_OK) {
+        int s1 = tb376fc_audio_spf_build_graph_cmd(
+            sess->apm_port, sess->src_port, sess->next_token++,
+            TB376FC_AUDIO_APM_CMD_GRAPH_START, TB376FC_AUDIO_SG_ID_PLAYBACK,
+            pkt, sizeof(pkt), &len);
+        if (s1 == TB376FC_AUDIO_OK) {
+            s1 = runSpfCmdSync(sess, pkt, len, TB376FC_AUDIO_APM_CMD_GRAPH_START, max_polls, poll_delay_us);
+        }
+        if (s1 == TB376FC_AUDIO_OK) {
             sess->start_probe_bits |= 0x02u;
         }
-        if (tb376fc_audio_spf_build_graph_cmd(
-                sess->apm_port, sess->src_port, sess->next_token++,
-                TB376FC_AUDIO_APM_CMD_GRAPH_START, TB376FC_AUDIO_SG_ID_TDM_DEV,
-                pkt, sizeof(pkt), &len) == TB376FC_AUDIO_OK &&
-            runSpfCmdSync(sess, pkt, len, TB376FC_AUDIO_APM_CMD_GRAPH_START, max_polls, poll_delay_us) == TB376FC_AUDIO_OK) {
+        int s2 = tb376fc_audio_spf_build_graph_cmd(
+            sess->apm_port, sess->src_port, sess->next_token++,
+            TB376FC_AUDIO_APM_CMD_GRAPH_START, TB376FC_AUDIO_SG_ID_TDM_DEV,
+            pkt, sizeof(pkt), &len);
+        if (s2 == TB376FC_AUDIO_OK) {
+            s2 = runSpfCmdSync(sess, pkt, len, TB376FC_AUDIO_APM_CMD_GRAPH_START, max_polls, poll_delay_us);
+        }
+        if (s2 == TB376FC_AUDIO_OK) {
             sess->start_probe_bits |= 0x11u;
+        }
+        if (s1 == TB376FC_AUDIO_OK && s2 == TB376FC_AUDIO_OK) {
             rc = TB376FC_AUDIO_OK;
         } else {
-            return rc;
+            return (s1 != TB376FC_AUDIO_OK) ? s1 : s2;
         }
     } else {
         return rc;
@@ -1439,7 +1456,7 @@ extern "C" int tb376fc_audio_spf_session_submit_period(
         if (Tb376fcAudioSpfDiag *d = getSpfDiag(sess)) {
             tb376fc_audio_spf_diag_note_submit(d, tok);
         }
-        const uint32_t inFlight = sess->submitted_buffers - sess->completed_buffers;
+        const uint32_t inFlight = tb376fc_audio_pump_in_flight(sess);
         if (inFlight > sess->max_in_flight) sess->max_in_flight = inFlight;
         if (out_token) *out_token = tok;
     }
@@ -1761,16 +1778,22 @@ extern "C" int tb376fc_audio_spf_stream_quiesce(
         diag->flush_status = sess->last_rx_status;
     }
 
-    /* Drain any flushed DONE_V2 completions & synchronize in-flight to 0 cleanly */
+    /* Drain any flushed DONE_V2 completions */
     {
         uint32_t doneDelta = 0u;
         (void)tb376fc_audio_spf_session_poll_done(sess, &doneDelta);
     }
-    if (sess->submitted_buffers > sess->completed_buffers) {
-        sess->completed_buffers = sess->submitted_buffers;
+    if (flushRc == TB376FC_AUDIO_OK) {
+        /* Only snap in-flight to 0 and advance stale DONE_V2 token floor when GRAPH_FLUSH succeeded! */
+        if (sess->submitted_buffers > sess->completed_buffers) {
+            sess->completed_buffers = sess->submitted_buffers;
+        }
+        sess->done_token_floor = sess->next_token;
+        if (diag) {
+            tb376fc_audio_spf_diag_clear_fifo(diag);
+        }
     }
     if (diag) {
-        tb376fc_audio_spf_diag_clear_fifo(diag);
         diag->graph_quiesced = qMode;
     }
     sess->state = TB376FC_AUDIO_SPF_STOPPED;

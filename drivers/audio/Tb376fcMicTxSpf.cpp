@@ -110,6 +110,16 @@ static int sendAndWaitRsp(
                     copyMem(optRxBuf, rx, gotLen);
                     if (optRxLen) *optRxLen = gotLen;
                 }
+                if (h.opcode == TB376FC_MIC_PRM_RSP_REQUEST_HW_RSC ||
+                    h.opcode == TB376FC_MIC_PRM_RSP_RELEASE_HW_RSC) {
+                    /* Silicon + Linux q6prm.c prm_callback: param_id at +0, status at +4 (0 = OK) */
+                    if (plen < 4u) {
+                        return TB376FC_MIC_ERR_GPR;
+                    }
+                    const uint32_t prmSt = (plen >= 8u) ? rdLe32(pl + 4u) : rdLe32(pl + 0u);
+                    sess->last_rx_status = prmSt;
+                    return (prmSt == 0u) ? TB376FC_MIC_OK : TB376FC_MIC_ERR_SPF_STATE;
+                }
                 return TB376FC_MIC_OK;
             }
             uint32_t cmdOp = 0u, st = 0u;
@@ -734,6 +744,27 @@ extern "C" int tb376fc_mic_spf_session_init(
     return TB376FC_MIC_OK;
 }
 
+static void rollbackPartialOpen(
+    Tb376fcMicSpfSession *sess,
+    uint32_t poll_iters,
+    uint32_t poll_delay_us) {
+    if (!sess) return;
+    const bool hasResources =
+        sess->lpass_core_voted || sess->hw_core1_voted || sess->hw_core2_voted ||
+        sess->hw_core_a6e_voted || sess->va_clk_voted || sess->tx_clk_voted ||
+        sess->rx_tx_clk_voted || sess->mem_map_handle != 0u ||
+        sess->graph_dev_opened ||
+        (sess->state >= TB376FC_MIC_SPF_OPENED && sess->state <= TB376FC_MIC_SPF_STARTED);
+    if (!hasResources) return;
+    const uint32_t failOp = sess->last_rx_opcode;
+    const uint32_t failSt = sess->last_rx_status;
+    const uint32_t rbIters = (poll_iters > 40u) ? 40u : poll_iters;
+    const uint32_t rbDelay = (poll_delay_us > 1000u) ? 1000u : poll_delay_us;
+    (void)tb376fc_mic_spf_session_stop_and_close(sess, rbIters, rbDelay);
+    sess->last_rx_opcode = failOp;
+    sess->last_rx_status = failSt;
+}
+
 extern "C" int tb376fc_mic_spf_session_open_and_start(
     Tb376fcMicSpfSession *sess,
     uint32_t dma_iova32,
@@ -763,31 +794,44 @@ extern "C" int tb376fc_mic_spf_session_open_and_start(
 
     /* 2. PRM LPASS_CORE (0x0800102b) + HW_CORE 1 & 2 (0x08001032: lpass_core_hw_vote & lpass_audio_hw_vote,
      *    exact wcd9xxx_dlkm.ko lpass_hw_vote_prepare!) + VA_CORE_CLK (0x307) + TX_CORE_CLK (0x30c) */
-    rc = tb376fc_mic_spf_build_prm_lpass_core(
-        sess->prm_port, sess->client_port, sess->next_token++, true, pkt, sizeof(pkt), &pktLen);
-    if (rc != TB376FC_MIC_OK) return rc;
-    rc = sendAndWaitRsp(sess, pkt, pktLen, TB376FC_MIC_PRM_CMD_REQUEST_HW_RSC,
-                        TB376FC_MIC_PRM_RSP_REQUEST_HW_RSC, poll_iters, poll_delay_us,
-                        nullptr, 0u, nullptr);
-    if (rc != TB376FC_MIC_OK) return rc;
-
-    const uint32_t hwCores[2] = {
-        TB376FC_MIC_PRM_HW_CORE_LPASS_CORE,
-        TB376FC_MIC_PRM_HW_CORE_LPASS_AUDIO
-    };
-    for (uint32_t ci = 0u; ci < 2u; ++ci) {
-        rc = buildPrmHwCoreReq(
-            sess->prm_port, sess->client_port, sess->next_token++,
-            hwCores[ci], true, pkt, sizeof(pkt), &pktLen);
-        if (rc != TB376FC_MIC_OK) return rc;
+    if (!sess->lpass_core_voted) {
+        rc = tb376fc_mic_spf_build_prm_lpass_core(
+            sess->prm_port, sess->client_port, sess->next_token++, true, pkt, sizeof(pkt), &pktLen);
+        if (rc != TB376FC_MIC_OK) goto fail;
         rc = sendAndWaitRsp(sess, pkt, pktLen, TB376FC_MIC_PRM_CMD_REQUEST_HW_RSC,
                             TB376FC_MIC_PRM_RSP_REQUEST_HW_RSC, poll_iters, poll_delay_us,
                             nullptr, 0u, nullptr);
-        if (rc != TB376FC_MIC_OK) return rc;
+        if (rc != TB376FC_MIC_OK) goto fail;
+        sess->lpass_core_voted = true;
+    }
+
+    if (!sess->hw_core1_voted) {
+        rc = buildPrmHwCoreReq(
+            sess->prm_port, sess->client_port, sess->next_token++,
+            TB376FC_MIC_PRM_HW_CORE_LPASS_CORE, true, pkt, sizeof(pkt), &pktLen);
+        if (rc != TB376FC_MIC_OK) goto fail;
+        rc = sendAndWaitRsp(sess, pkt, pktLen, TB376FC_MIC_PRM_CMD_REQUEST_HW_RSC,
+                            TB376FC_MIC_PRM_RSP_REQUEST_HW_RSC, poll_iters, poll_delay_us,
+                            nullptr, 0u, nullptr);
+        if (rc != TB376FC_MIC_OK) goto fail;
+        sess->hw_core1_voted = true;
+    }
+
+    if (!sess->hw_core2_voted) {
+        rc = buildPrmHwCoreReq(
+            sess->prm_port, sess->client_port, sess->next_token++,
+            TB376FC_MIC_PRM_HW_CORE_LPASS_AUDIO, true, pkt, sizeof(pkt), &pktLen);
+        if (rc != TB376FC_MIC_OK) goto fail;
+        rc = sendAndWaitRsp(sess, pkt, pktLen, TB376FC_MIC_PRM_CMD_REQUEST_HW_RSC,
+                            TB376FC_MIC_PRM_RSP_REQUEST_HW_RSC, poll_iters, poll_delay_us,
+                            nullptr, 0u, nullptr);
+        if (rc != TB376FC_MIC_OK) goto fail;
+        sess->hw_core2_voted = true;
     }
 
     /* Best-effort PRM 0x08001a6e (val=1) HW core vote */
-    if (buildPrmHwCoreV2Req(
+    if (!sess->hw_core_a6e_voted &&
+        buildPrmHwCoreV2Req(
             sess->prm_port, sess->client_port, sess->next_token++,
             true, pkt, sizeof(pkt), &pktLen) == TB376FC_MIC_OK &&
         sendAndWaitRsp(sess, pkt, pktLen, TB376FC_MIC_PRM_CMD_REQUEST_HW_RSC,
@@ -796,28 +840,33 @@ extern "C" int tb376fc_mic_spf_session_open_and_start(
         sess->hw_core_a6e_voted = true;
     }
 
-    rc = tb376fc_mic_spf_build_prm_clk_req(
-        sess->prm_port, sess->client_port, sess->next_token++,
-        TB376FC_MIC_CLK_ID_VA_CORE, TB376FC_MIC_CORE_CLK_HZ, true, pkt, sizeof(pkt), &pktLen);
-    if (rc != TB376FC_MIC_OK) return rc;
-    rc = sendAndWaitRsp(sess, pkt, pktLen, TB376FC_MIC_PRM_CMD_REQUEST_HW_RSC,
-                        TB376FC_MIC_PRM_RSP_REQUEST_HW_RSC, poll_iters, poll_delay_us,
-                        nullptr, 0u, nullptr);
-    if (rc != TB376FC_MIC_OK) return rc;
-    sess->va_clk_voted = true;
+    if (!sess->va_clk_voted) {
+        rc = tb376fc_mic_spf_build_prm_clk_req(
+            sess->prm_port, sess->client_port, sess->next_token++,
+            TB376FC_MIC_CLK_ID_VA_CORE, TB376FC_MIC_CORE_CLK_HZ, true, pkt, sizeof(pkt), &pktLen);
+        if (rc != TB376FC_MIC_OK) goto fail;
+        rc = sendAndWaitRsp(sess, pkt, pktLen, TB376FC_MIC_PRM_CMD_REQUEST_HW_RSC,
+                            TB376FC_MIC_PRM_RSP_REQUEST_HW_RSC, poll_iters, poll_delay_us,
+                            nullptr, 0u, nullptr);
+        if (rc != TB376FC_MIC_OK) goto fail;
+        sess->va_clk_voted = true;
+    }
 
-    rc = tb376fc_mic_spf_build_prm_clk_req(
-        sess->prm_port, sess->client_port, sess->next_token++,
-        TB376FC_MIC_CLK_ID_TX_CORE, TB376FC_MIC_CORE_CLK_HZ, true, pkt, sizeof(pkt), &pktLen);
-    if (rc != TB376FC_MIC_OK) return rc;
-    rc = sendAndWaitRsp(sess, pkt, pktLen, TB376FC_MIC_PRM_CMD_REQUEST_HW_RSC,
-                        TB376FC_MIC_PRM_RSP_REQUEST_HW_RSC, poll_iters, poll_delay_us,
-                        nullptr, 0u, nullptr);
-    if (rc != TB376FC_MIC_OK) return rc;
-    sess->tx_clk_voted = true;
+    if (!sess->tx_clk_voted) {
+        rc = tb376fc_mic_spf_build_prm_clk_req(
+            sess->prm_port, sess->client_port, sess->next_token++,
+            TB376FC_MIC_CLK_ID_TX_CORE, TB376FC_MIC_CORE_CLK_HZ, true, pkt, sizeof(pkt), &pktLen);
+        if (rc != TB376FC_MIC_OK) goto fail;
+        rc = sendAndWaitRsp(sess, pkt, pktLen, TB376FC_MIC_PRM_CMD_REQUEST_HW_RSC,
+                            TB376FC_MIC_PRM_RSP_REQUEST_HW_RSC, poll_iters, poll_delay_us,
+                            nullptr, 0u, nullptr);
+        if (rc != TB376FC_MIC_OK) goto fail;
+        sess->tx_clk_voted = true;
+    }
 
     /* Best-effort running.dts rx_tx_core_clk (0x00000312, 19.2 MHz) for RXTX-TX-3 CODEC_DMA */
-    if (tb376fc_mic_spf_build_prm_clk_req(
+    if (!sess->rx_tx_clk_voted &&
+        tb376fc_mic_spf_build_prm_clk_req(
             sess->prm_port, sess->client_port, sess->next_token++,
             TB376FC_MIC_CLK_ID_RX_TX_CORE, TB376FC_MIC_CORE_CLK_HZ, true,
             pkt, sizeof(pkt), &pktLen) == TB376FC_MIC_OK &&
@@ -837,16 +886,18 @@ extern "C" int tb376fc_mic_spf_session_open_and_start(
     rc = tb376fc_mic_spf_build_shmem_map(
         sess->apm_port, sess->client_port, sess->next_token++,
         static_cast<uint64_t>(dma_iova32), sess->shm_addr_msw, dma_bytes, pkt, sizeof(pkt), &pktLen);
-    if (rc != TB376FC_MIC_OK) return rc;
+    if (rc != TB376FC_MIC_OK) goto fail;
     rspLen = 0u;
     rc = sendAndWaitRsp(sess, pkt, pktLen, TB376FC_MIC_APM_CMD_SHMEM_MAP_REGIONS,
                         TB376FC_MIC_APM_RSP_SHMEM_MAP_REGIONS, poll_iters, poll_delay_us,
                         rsp, sizeof(rsp), &rspLen);
-    if (rc != TB376FC_MIC_OK) return rc;
-    uint32_t handle = 0u;
-    rc = tb376fc_mic_spf_parse_shmem_map_rsp(rsp, rspLen, &handle);
-    if (rc != TB376FC_MIC_OK) return rc;
-    sess->mem_map_handle = handle;
+    if (rc != TB376FC_MIC_OK) goto fail;
+    {
+        uint32_t handle = 0u;
+        rc = tb376fc_mic_spf_parse_shmem_map_rsp(rsp, rspLen, &handle);
+        if (rc != TB376FC_MIC_OK) goto fail;
+        sess->mem_map_handle = handle;
+    }
     sess->dma_iova32 = dma_iova32;
     sess->dma_bytes = dma_bytes;
     sess->state = TB376FC_MIC_SPF_SHMEM_MAPPED;
@@ -854,48 +905,53 @@ extern "C" int tb376fc_mic_spf_session_open_and_start(
     /* 4. APM_CMD_GRAPH_OPEN (Device TX SG + Stream TX SG) */
     rc = tb376fc_mic_spf_build_graph_open_dev(
         sess->apm_port, sess->client_port, sess->next_token++, pkt, sizeof(pkt), &pktLen);
-    if (rc != TB376FC_MIC_OK) return rc;
+    if (rc != TB376FC_MIC_OK) goto fail;
     rc = sendAndWaitRsp(sess, pkt, pktLen, TB376FC_MIC_APM_CMD_GRAPH_OPEN,
                         0u, poll_iters, poll_delay_us, nullptr, 0u, nullptr);
-    if (rc != TB376FC_MIC_OK) return rc;
+    if (rc != TB376FC_MIC_OK) goto fail;
+    sess->graph_dev_opened = true;
 
     rc = tb376fc_mic_spf_build_graph_open_stream(
         sess->apm_port, sess->client_port, sess->next_token++, pkt, sizeof(pkt), &pktLen);
-    if (rc != TB376FC_MIC_OK) return rc;
+    if (rc != TB376FC_MIC_OK) goto fail;
     rc = sendAndWaitRsp(sess, pkt, pktLen, TB376FC_MIC_APM_CMD_GRAPH_OPEN,
                         0u, poll_iters, poll_delay_us, nullptr, 0u, nullptr);
-    if (rc != TB376FC_MIC_OK) return rc;
+    if (rc != TB376FC_MIC_OK) goto fail;
     sess->state = TB376FC_MIC_SPF_OPENED;
 
     /* 5. APM_CMD_SET_CFG */
     rc = tb376fc_mic_spf_build_set_cfg(
         sess->apm_port, sess->client_port, sess->next_token++,
         sess->route, sess->dma_fmt, pkt, sizeof(pkt), &pktLen);
-    if (rc != TB376FC_MIC_OK) return rc;
+    if (rc != TB376FC_MIC_OK) goto fail;
     rc = sendAndWaitRsp(sess, pkt, pktLen, TB376FC_MIC_APM_CMD_SET_CFG,
                         0u, poll_iters, poll_delay_us, nullptr, 0u, nullptr);
-    if (rc != TB376FC_MIC_OK) return rc;
+    if (rc != TB376FC_MIC_OK) goto fail;
     sess->state = TB376FC_MIC_SPF_CONFIGURED;
 
     /* 6. APM_CMD_GRAPH_PREPARE + APM_CMD_GRAPH_START */
     rc = tb376fc_mic_spf_build_graph_cmd(
         sess->apm_port, sess->client_port, sess->next_token++,
         TB376FC_MIC_APM_CMD_GRAPH_PREPARE, pkt, sizeof(pkt), &pktLen);
-    if (rc != TB376FC_MIC_OK) return rc;
+    if (rc != TB376FC_MIC_OK) goto fail;
     rc = sendAndWaitRsp(sess, pkt, pktLen, TB376FC_MIC_APM_CMD_GRAPH_PREPARE,
                         0u, poll_iters, poll_delay_us, nullptr, 0u, nullptr);
-    if (rc != TB376FC_MIC_OK) return rc;
+    if (rc != TB376FC_MIC_OK) goto fail;
     sess->state = TB376FC_MIC_SPF_PREPARED;
 
     rc = tb376fc_mic_spf_build_graph_cmd(
         sess->apm_port, sess->client_port, sess->next_token++,
         TB376FC_MIC_APM_CMD_GRAPH_START, pkt, sizeof(pkt), &pktLen);
-    if (rc != TB376FC_MIC_OK) return rc;
+    if (rc != TB376FC_MIC_OK) goto fail;
     rc = sendAndWaitRsp(sess, pkt, pktLen, TB376FC_MIC_APM_CMD_GRAPH_START,
                         0u, poll_iters, poll_delay_us, nullptr, 0u, nullptr);
-    if (rc != TB376FC_MIC_OK) return rc;
+    if (rc != TB376FC_MIC_OK) goto fail;
     sess->state = TB376FC_MIC_SPF_STARTED;
     return TB376FC_MIC_OK;
+
+fail:
+    rollbackPartialOpen(sess, poll_iters, poll_delay_us);
+    return rc;
 }
 
 extern "C" int tb376fc_mic_spf_session_post_rx_buf(
@@ -968,9 +1024,17 @@ extern "C" int tb376fc_mic_spf_session_poll_rx_done(
         return TB376FC_MIC_OK;
     }
     if (hdr.opcode == TB376FC_MIC_GPR_IBASIC_RSP_RESULT && plen >= 8u) {
+        const uint32_t cmdOp = rdLe32(pl + 0u);
         sess->last_rx_status = rdLe32(pl + 4u);
         if (sess->last_rx_status != 0u) {
             sess->dma_errors += 1u;
+            if (cmdOp == TB376FC_MIC_DATA_CMD_RD_SH_MEM_DATA_V2) {
+                /* ADSP rejected the posted RD buffer immediately: retire slot cleanly! */
+                out_done->token = hdr.token;
+                out_done->status = sess->last_rx_status;
+                sess->completed_buffers += 1u;
+                *out_got_done = true;
+            }
             return TB376FC_MIC_ERR_DMA;
         }
         return TB376FC_MIC_OK;
@@ -980,11 +1044,21 @@ extern "C" int tb376fc_mic_spf_session_poll_rx_done(
         rx, gotLen, sess->mem_map_handle, sess->dma_bytes, out_done);
     if (pRc != TB376FC_MIC_OK) {
         sess->dma_errors += 1u;
+        if (pRc == TB376FC_MIC_ERR_BOUNDS) {
+            /* Valid RD_DONE_V2 for our handle with oversized data_size: still retire in-flight slot! */
+            sess->completed_buffers += 1u;
+            sess->last_rx_status = out_done->status;
+            *out_got_done = true;
+        }
         return pRc;
     }
     if (out_done->status != 0u) {
+        /* ADSP returned RD_SH_MEM_DONE_V2 with non-zero DMA status: retire the slot (*out_got_done = true)
+         * so caller decrements inFlightSlots without copying corrupt PCM or wedging S2Idle park! */
         sess->dma_errors += 1u;
+        sess->completed_buffers += 1u;
         sess->last_rx_status = out_done->status;
+        *out_got_done = true;
         return TB376FC_MIC_ERR_DMA;
     }
     sess->completed_buffers += 1u;
@@ -999,7 +1073,7 @@ extern "C" int tb376fc_mic_spf_session_stop_and_close(
     if (!sess) return TB376FC_MIC_ERR_ARG;
     uint8_t pkt[256];
     uint32_t pktLen = 0u;
-    if (sess->state >= TB376FC_MIC_SPF_STARTED) {
+    if (sess->state == TB376FC_MIC_SPF_STARTED) {
         if (tb376fc_mic_spf_build_graph_cmd(
                 sess->apm_port, sess->client_port, sess->next_token++,
                 TB376FC_MIC_APM_CMD_GRAPH_STOP, pkt, sizeof(pkt), &pktLen) == TB376FC_MIC_OK) {
@@ -1007,13 +1081,15 @@ extern "C" int tb376fc_mic_spf_session_stop_and_close(
                                  0u, poll_iters, poll_delay_us, nullptr, 0u, nullptr);
         }
     }
-    if (sess->state >= TB376FC_MIC_SPF_OPENED) {
+    if ((sess->state >= TB376FC_MIC_SPF_OPENED && sess->state <= TB376FC_MIC_SPF_STARTED) ||
+        sess->graph_dev_opened) {
         if (tb376fc_mic_spf_build_graph_cmd(
                 sess->apm_port, sess->client_port, sess->next_token++,
                 TB376FC_MIC_APM_CMD_GRAPH_CLOSE, pkt, sizeof(pkt), &pktLen) == TB376FC_MIC_OK) {
             (void)sendAndWaitRsp(sess, pkt, pktLen, TB376FC_MIC_APM_CMD_GRAPH_CLOSE,
                                  0u, poll_iters, poll_delay_us, nullptr, 0u, nullptr);
         }
+        sess->graph_dev_opened = false;
     }
     if (sess->mem_map_handle != 0u) {
         if (tb376fc_mic_spf_build_shmem_unmap(
@@ -1063,6 +1139,36 @@ extern "C" int tb376fc_mic_spf_session_stop_and_close(
                                  nullptr, 0u, nullptr);
         }
         sess->hw_core_a6e_voted = false;
+    }
+    if (sess->hw_core2_voted) {
+        if (buildPrmHwCoreReq(
+                sess->prm_port, sess->client_port, sess->next_token++,
+                TB376FC_MIC_PRM_HW_CORE_LPASS_AUDIO, false, pkt, sizeof(pkt), &pktLen) == TB376FC_MIC_OK) {
+            (void)sendAndWaitRsp(sess, pkt, pktLen, TB376FC_MIC_PRM_CMD_RELEASE_HW_RSC,
+                                 TB376FC_MIC_PRM_RSP_RELEASE_HW_RSC, poll_iters, poll_delay_us,
+                                 nullptr, 0u, nullptr);
+        }
+        sess->hw_core2_voted = false;
+    }
+    if (sess->hw_core1_voted) {
+        if (buildPrmHwCoreReq(
+                sess->prm_port, sess->client_port, sess->next_token++,
+                TB376FC_MIC_PRM_HW_CORE_LPASS_CORE, false, pkt, sizeof(pkt), &pktLen) == TB376FC_MIC_OK) {
+            (void)sendAndWaitRsp(sess, pkt, pktLen, TB376FC_MIC_PRM_CMD_RELEASE_HW_RSC,
+                                 TB376FC_MIC_PRM_RSP_RELEASE_HW_RSC, poll_iters, poll_delay_us,
+                                 nullptr, 0u, nullptr);
+        }
+        sess->hw_core1_voted = false;
+    }
+    if (sess->lpass_core_voted) {
+        if (tb376fc_mic_spf_build_prm_lpass_core(
+                sess->prm_port, sess->client_port, sess->next_token++,
+                false, pkt, sizeof(pkt), &pktLen) == TB376FC_MIC_OK) {
+            (void)sendAndWaitRsp(sess, pkt, pktLen, TB376FC_MIC_PRM_CMD_RELEASE_HW_RSC,
+                                 TB376FC_MIC_PRM_RSP_RELEASE_HW_RSC, poll_iters, poll_delay_us,
+                                 nullptr, 0u, nullptr);
+        }
+        sess->lpass_core_voted = false;
     }
     sess->state = TB376FC_MIC_SPF_STOPPED;
     return TB376FC_MIC_OK;

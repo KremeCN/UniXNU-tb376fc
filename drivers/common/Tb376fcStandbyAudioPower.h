@@ -560,6 +560,28 @@ static inline uint32_t tb376fc_t4_audio_idle_poll_ms(
 }
 
 /*
+ * Guarded variant for the Audio worker loop: keeps immediate 0 ms re-check when
+ * panel_on flipped 0->1 after poll_sleep, but backs off to TB376FC_T4_AUDIO_IDLE_POLL_MS
+ * (50 ms) if an RPMh wake revote was just attempted and failed so a transient RPMh TCS
+ * error never causes a 0 ms CPU tight-spin and IOLog storm.
+ */
+static inline uint32_t tb376fc_t4_audio_idle_poll_ms_ex(
+    uint32_t a1_tier,
+    uint32_t audio_wanted,
+    uint32_t panel_on,
+    uint32_t hw_busy,
+    uint32_t rpmh_voted_active,
+    uint32_t cx_collapse_allowed,
+    uint32_t revote_failed) {
+    const uint32_t ms = tb376fc_t4_audio_idle_poll_ms(
+        a1_tier, audio_wanted, panel_on, hw_busy, rpmh_voted_active, cx_collapse_allowed);
+    if (ms == 0U && revote_failed != 0U) {
+        return TB376FC_T4_AUDIO_IDLE_POLL_MS;
+    }
+    return ms;
+}
+
+/*
  * AUD-RAMP-01 + AUD-ZT-01: Constant stream prefill target (60 ms = 6 periods within
  * the 8-slot DMA ring). Keeping target_in_flight strictly constant from startIO through
  * stopIO eliminates the old 7->4 mid-stream step-down at aw_on (which froze hwReadCursor
