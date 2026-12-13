@@ -25,8 +25,11 @@
 #include <mach/kmod.h>
 
 #include "Tb376fcWifiApple80211.h"
+#include "Tb376fcWifiPs.h"
 
 extern "C" {
+extern volatile uint32_t tb376fc_display_panel_powered __attribute__((weak_import));
+extern volatile uint32_t tb376fc_s2idle_current_state __attribute__((weak_import));
 extern kmod_info_t g_kernel_kmod_info;
 extern void proc_selfname(char *buf, int size);
 extern int  proc_selfpid(void);
@@ -1041,7 +1044,15 @@ extern "C" uint32_t tb376fc_wifi_iouc_broadcast_event(
     const bool key_ev = (event_code == TB376FC_A11_M_ASSOC_DONE ||
                          event_code == TB376FC_A11_M_POWER_CHANGED ||
                          event_code == TB376FC_A11_M_SCAN_DONE);
-    if ((delivered > 0u || key_ev) && __atomic_load_n(&gEvPipeLogBudget, __ATOMIC_RELAXED) > 0u) {
+    const uint32_t panel_on = (&tb376fc_display_panel_powered != nullptr)
+        ? ((__atomic_load_n(&tb376fc_display_panel_powered, __ATOMIC_ACQUIRE) != 0u) ? 1u : 0u)
+        : 1u;
+    const uint32_t s2_state = (&tb376fc_s2idle_current_state != nullptr)
+        ? __atomic_load_n(&tb376fc_s2idle_current_state, __ATOMIC_ACQUIRE)
+        : 0u;
+    const bool is_asleep = tb376fc_wifi_ps_is_asleep(panel_on, s2_state);
+    if (tb376fc_wifi_ps_should_log_evpipe_tx(event_code, delivered, key_ev, is_asleep) &&
+        __atomic_load_n(&gEvPipeLogBudget, __ATOMIC_RELAXED) > 0u) {
         __atomic_fetch_sub(&gEvPipeLogBudget, 1u, __ATOMIC_RELAXED);
         IOLog("[tb376fc-wifi-iouc] evpipe tx ev=%u len=%u clients=%u\n",
               event_code, payload_len, delivered);

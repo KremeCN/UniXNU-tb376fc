@@ -582,6 +582,42 @@ static inline uint32_t tb376fc_t4_audio_idle_poll_ms_ex(
 }
 
 /*
+ * AUD-SLEEP-02: True 0 Hz indefinite S2Idle park predicate for audioWorkerThread.
+ * Eligible ONLY when:
+ *   - tier >= 1, audio_wanted == 0, hw_busy == 0, has_panel_sym != 0, panel_on == 0
+ *   - AND EITHER:
+ *       (a) post-T4 RPMh drop (rpmh_voted_active == 0), OR
+ *       (b) USB-blocked / pre-T4 sleep (cx_collapse_allowed == 0 && rpmh_refcount == 0).
+ * Pre-drop 200 ms hold (rpmh_voted_active != 0 && cx_collapse_allowed != 0) or an
+ * in-flight GLINK/DP hold (rpmh_refcount > 0) stays finite so cx/mx/xo drops promptly
+ * once idle_hold_ms elapses. Woken instantaneously via wakeAudioWorker() on display
+ * wake, SmartBattery USB online edge, startIO, GLINK/DP RPMh revote/release, or stop.
+ */
+static inline int tb376fc_t4_audio_should_sleep_indefinitely(
+    uint32_t a1_tier,
+    uint32_t audio_wanted,
+    uint32_t has_panel_sym,
+    uint32_t panel_on,
+    uint32_t hw_busy,
+    uint32_t rpmh_voted_active,
+    uint32_t cx_collapse_allowed,
+    uint32_t rpmh_refcount) {
+    if (tb376fc_t4_effective_major_tier(a1_tier) < 1U) {
+        return 0;
+    }
+    if (audio_wanted != 0U || hw_busy != 0U || has_panel_sym == 0U || panel_on != 0U) {
+        return 0;
+    }
+    if (rpmh_voted_active == 0U) {
+        return 1;
+    }
+    if (cx_collapse_allowed == 0U && rpmh_refcount == 0U) {
+        return 1;
+    }
+    return 0;
+}
+
+/*
  * AUD-RAMP-01 + AUD-ZT-01: Constant stream prefill target (60 ms = 6 periods within
  * the 8-slot DMA ring). Keeping target_in_flight strictly constant from startIO through
  * stopIO eliminates the old 7->4 mid-stream step-down at aw_on (which froze hwReadCursor

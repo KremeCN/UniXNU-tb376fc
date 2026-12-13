@@ -919,6 +919,23 @@ void testSuite7SleepPollCadence() {
     offSt.state = TB376FC_TDDI_STATE_SLEEP_ENTERING;
     assert(tb376fcTddiSleepPollMs(&offSt, false, true) == 5000U);
 
+    // TOUCH-SLEEP-02: True 0 Hz indefinite S2Idle park predicate
+    //   - LPWG enabled: ONLY hardware DEEP_SLEEP ({0x50,0x11}) parks indefinitely;
+    //     active LPWG / SLEEP_ENTERING / WAKING / ACTIVE stay finite!
+    assert(tb376fcTddiShouldSleepIndefinitely(true, TB376FC_TDDI_STATE_DEEP_SLEEP, true,  true, false, false));
+    assert(tb376fcTddiShouldSleepIndefinitely(true, TB376FC_TDDI_STATE_DEEP_SLEEP, false, true, false, false));
+    assert(!tb376fcTddiShouldSleepIndefinitely(true, TB376FC_TDDI_STATE_LPWG, true, true, false, false));
+    assert(!tb376fcTddiShouldSleepIndefinitely(true, TB376FC_TDDI_STATE_SLEEP_ENTERING, true, true, false, false));
+    assert(!tb376fcTddiShouldSleepIndefinitely(true, TB376FC_TDDI_STATE_WAKING, true, true, false, false));
+    assert(!tb376fcTddiShouldSleepIndefinitely(true, TB376FC_TDDI_STATE_ACTIVE, true, true, false, false));
+    //   - LPWG disabled: indefinite ONLY when tap-to-wake is disabled
+    assert(tb376fcTddiShouldSleepIndefinitely(false, TB376FC_TDDI_STATE_ACTIVE, false, true, false, false));
+    assert(!tb376fcTddiShouldSleepIndefinitely(false, TB376FC_TDDI_STATE_ACTIVE, true, true, false, false));
+    //   - Safety gates: unlinked display sym, display awake, or boot HID/stylus sync pending -> NEVER indefinite
+    assert(!tb376fcTddiShouldSleepIndefinitely(true, TB376FC_TDDI_STATE_DEEP_SLEEP, true, false, false, false));
+    assert(!tb376fcTddiShouldSleepIndefinitely(true, TB376FC_TDDI_STATE_DEEP_SLEEP, true, true, true, false));
+    assert(!tb376fcTddiShouldSleepIndefinitely(true, TB376FC_TDDI_STATE_DEEP_SLEEP, true, true, false, true));
+
     // Transient WAKING -> 10 ms defensive fallback
     st.state = TB376FC_TDDI_STATE_WAKING;
     assert(tb376fcTddiSleepPollMs(&st, false, true) == TB376FC_TDDI_RESUME_POLL_MS);

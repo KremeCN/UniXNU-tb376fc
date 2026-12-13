@@ -1190,7 +1190,9 @@ int testSuite8S2IdleUnpluggedGlinkBackoffAndUsbEdge() {
               "Null state returns 2000ms");
     }
 
-    // 2. Unplugged S2Idle backoff: standby-log=0 && usb_online=0 -> >= 10000 ms (10000 ms)
+    // 2. Unplugged & plugged S2Idle backoff (standby-log=0):
+    //    unplugged -> 15000 ms (exact 2x margin under BATTMGR_STALE_MS=30s),
+    //    plugged   -> 5000 ms (0.2 Hz, matching standby-log=1; instant wake on USB edge / screen-on)
     {
         Tb376fcPwrPollPolicyState pol{};
         tb376fc_pwr_poll_policy_init(&pol, 2000U, false);
@@ -1202,10 +1204,10 @@ int testSuite8S2IdleUnpluggedGlinkBackoffAndUsbEdge() {
         CHECK(!tb376fc_pwr_poll_policy_set_s2idle(&pol, true), "Repeated SLEEP is no-op");
         const uint32_t sleepMs1 = tb376fc_pwr_poll_policy_next_interval_ms(&pol);
         const uint32_t sleepMs2 = tb376fc_pwr_poll_policy_next_interval_ms(&pol);
-        CHECK(sleepMs1 == TB376FC_PWR_POLL_SLEEP_UNPLUGGED_MS && sleepMs1 >= 10000U,
-              "Unplugged S2Idle with standby-log=0 backs off to >=10000ms");
+        CHECK(sleepMs1 == TB376FC_PWR_POLL_SLEEP_UNPLUGGED_MS && sleepMs1 == 15000U,
+              "Unplugged S2Idle with standby-log=0 backs off to 15000ms");
         CHECK(sleepMs2 == TB376FC_PWR_POLL_SLEEP_UNPLUGGED_MS && pol.backoffCount == 2U,
-              "Repeated unplugged S2Idle stays backed off at 10000ms");
+              "Repeated unplugged S2Idle stays backed off at 15000ms");
 
         // Instant wake/reset on s2idle -> AWAKE
         CHECK(tb376fc_pwr_poll_policy_set_s2idle(&pol, false), "SLEEP -> AWAKE signals instant wake");
@@ -1215,36 +1217,37 @@ int testSuite8S2IdleUnpluggedGlinkBackoffAndUsbEdge() {
               "Post-wake poll runs at normal 2000ms cadence");
         CHECK(!tb376fc_pwr_poll_policy_set_s2idle(&pol, false), "Repeated AWAKE is no-op");
 
-        // Re-enter unplugged sleep -> backs off to 10000ms again
+        // Re-enter unplugged sleep -> backs off to 15000ms again
         CHECK(tb376fc_pwr_poll_policy_set_s2idle(&pol, true), "Re-enter SLEEP");
-        CHECK(tb376fc_pwr_poll_policy_next_interval_ms(&pol) == 10000U, "Re-entered unplugged SLEEP backs off to 10s");
+        CHECK(tb376fc_pwr_poll_policy_next_interval_ms(&pol) == 15000U, "Re-entered unplugged SLEEP backs off to 15s");
 
-        // Instant wake/reset on USB plug edge (0 -> 1) while in S2Idle SLEEP
+        // Instant wake/reset on USB plug edge (0 -> 1) while in S2Idle SLEEP -> 2000ms confirm, then 5000ms plugged backoff
         CHECK(tb376fc_pwr_poll_policy_note_usb(&pol, true), "USB 0->1 during SLEEP triggers instant wake/reset");
         CHECK(pol.wakeResetCount == 2U && pol.lastIntervalMs == 2000U,
               "USB plug edge resets cadence immediately to 2000ms");
         CHECK(tb376fc_pwr_poll_policy_next_interval_ms(&pol) == 2000U,
-              "Immediate post-plug poll runs at 2000ms");
-        CHECK(tb376fc_pwr_poll_policy_next_interval_ms(&pol) == 2000U,
-              "Plugged-in S2Idle (usb_online=1, standby-log=0) stays at normal 2000ms cadence");
+              "Immediate post-plug confirmation poll runs at 2000ms");
+        CHECK(tb376fc_pwr_poll_policy_next_interval_ms(&pol) == TB376FC_PWR_POLL_SLEEP_PLUGGED_MS &&
+              pol.lastIntervalMs == 5000U,
+              "Plugged-in S2Idle (usb_online=1, standby-log=0) backs off to 5000ms");
 
-        // Instant wake/reset on USB unplug edge (1 -> 0) while in S2Idle SLEEP -> 1 fast confirm, then 10s backoff
+        // Instant wake/reset on USB unplug edge (1 -> 0) while in S2Idle SLEEP -> 1 fast confirm, then 15s backoff
         CHECK(tb376fc_pwr_poll_policy_note_usb(&pol, false), "USB 1->0 during SLEEP triggers edge reset");
         CHECK(pol.wakeResetCount == 3U && pol.lastIntervalMs == 2000U,
               "USB unplug edge resets cadence to 2000ms for immediate confirmation");
         CHECK(tb376fc_pwr_poll_policy_next_interval_ms(&pol) == 2000U,
               "First post-unplug confirmation poll runs at 2000ms");
-        CHECK(tb376fc_pwr_poll_policy_next_interval_ms(&pol) == 10000U,
-              "Settled unplugged S2Idle resumes >=10000ms backoff");
+        CHECK(tb376fc_pwr_poll_policy_next_interval_ms(&pol) == 15000U,
+              "Settled unplugged S2Idle resumes 15000ms backoff");
 
-        // Async USB notify edge (0x0007 USB_PLUGIN / WAKE_REASON_USB_PLUGIN) resets 10s backoff immediately
+        // Async USB notify edge (0x0007 USB_PLUGIN / WAKE_REASON_USB_PLUGIN) resets 15s backoff immediately
         tb376fc_pwr_poll_policy_note_usb_edge(&pol);
         CHECK(pol.wakeResetCount == 4U && pol.lastIntervalMs == 2000U,
               "Async USB_PLUGIN notify immediately resets cadence to 2000ms");
         CHECK(tb376fc_pwr_poll_policy_next_interval_ms(&pol) == 2000U,
               "Post-async-notify poll runs at 2000ms");
-        CHECK(tb376fc_pwr_poll_policy_next_interval_ms(&pol) == 10000U,
-              "Returns to 10000ms backoff if still unplugged in S2Idle");
+        CHECK(tb376fc_pwr_poll_policy_next_interval_ms(&pol) == 15000U,
+              "Returns to 15000ms backoff if still unplugged in S2Idle");
     }
 
     // 3. PWR1 standby telemetry active (standby-log=1): keep 5000 ms in S2Idle (unplugged & plugged)
@@ -1256,7 +1259,7 @@ int testSuite8S2IdleUnpluggedGlinkBackoffAndUsbEdge() {
         CHECK(tb376fc_pwr_poll_policy_set_s2idle(&pol, true), "Enter SLEEP with standby-log=1");
         CHECK(tb376fc_pwr_poll_policy_next_interval_ms(&pol) == TB376FC_PWR_POLL_SLEEP_LOG_MS,
               "Unplugged SLEEP with standby-log=1 keeps 5000ms PWR1 cadence");
-        CHECK(pol.backoffCount == 0U, "No 10s backoff counted when standby-log=1");
+        CHECK(pol.backoffCount == 0U, "No backoff counted when standby-log=1");
         CHECK(tb376fc_pwr_poll_policy_note_usb(&pol, true), "USB plug edge with standby-log=1");
         CHECK(tb376fc_pwr_poll_policy_next_interval_ms(&pol) == 2000U,
               "Immediate post-USB-edge cycle runs at 2000ms even with standby-log=1");
@@ -1266,14 +1269,19 @@ int testSuite8S2IdleUnpluggedGlinkBackoffAndUsbEdge() {
         CHECK(tb376fc_pwr_poll_policy_next_interval_ms(&pol) == 2000U, "Awake returns to 2000ms");
     }
 
-    // 4. Custom basePollMs > 10000 ms is respected without shortening
+    // 4. Custom basePollMs > 15000 ms (and > 5000 ms plugged) is respected without shortening
     {
         Tb376fcPwrPollPolicyState pol{};
-        tb376fc_pwr_poll_policy_init(&pol, 15000U, false);
+        tb376fc_pwr_poll_policy_init(&pol, 20000U, false);
         (void)tb376fc_pwr_poll_policy_note_usb(&pol, false);
         (void)tb376fc_pwr_poll_policy_set_s2idle(&pol, true);
-        CHECK(tb376fc_pwr_poll_policy_next_interval_ms(&pol) == 15000U,
-              "Custom 15s basePollMs stays 15000ms (>=10000ms) in unplugged S2Idle");
+        CHECK(tb376fc_pwr_poll_policy_next_interval_ms(&pol) == 20000U,
+              "Custom 20s basePollMs stays 20000ms (>=15000ms) in unplugged S2Idle");
+        tb376fc_pwr_poll_policy_init(&pol, 8000U, false);
+        (void)tb376fc_pwr_poll_policy_note_usb(&pol, true);
+        (void)tb376fc_pwr_poll_policy_set_s2idle(&pol, true);
+        CHECK(tb376fc_pwr_poll_policy_next_interval_ms(&pol) == 8000U,
+              "Custom 8s basePollMs stays 8000ms (>=5000ms) in plugged S2Idle");
     }
     return 0;
 }

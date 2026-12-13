@@ -118,6 +118,9 @@ int main(void) {
         assert(tb376fc_wifi_ps_allow_fatal_log(31000ull, &last_ms));
     }
     assert(!tb376fc_wifi_ps_should_ignore_bootarg_disassoc(true, 22, 0u));
+    assert(!tb376fc_wifi_ps_should_log_evpipe_tx(TB376FC_WIFI_PS_EV_SCAN_DONE, 1u, true, true));
+    assert(tb376fc_wifi_ps_should_log_evpipe_tx(TB376FC_WIFI_PS_EV_SCAN_DONE, 1u, true, false));
+    assert(tb376fc_wifi_ps_should_log_evpipe_tx(2u, 1u, true, true));
     assert(!tb376fc_wifi_ps_should_ignore_bootarg_disassoc(true, 29, 0u));
     assert(tb376fc_wifi_ps_should_ignore_bootarg_disassoc(true, 22, 16u));
     assert(tb376fc_wifi_ps_should_ignore_bootarg_disassoc(true, 29, 16u));

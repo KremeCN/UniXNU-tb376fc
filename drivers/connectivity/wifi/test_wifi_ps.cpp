@@ -2318,6 +2318,16 @@ void testTxcSkipTeardownEapolDeauthAndCeGather() {
         assert(!tb376fc_wifi_ce_reassemble_one(mockCeReapSeg, mockCeDelay, &st5, buf, sizeof(buf), &len, 3u));
         assert(len == 0u && st5.delays == 3u);
     }
+
+    /* 6) S2Idle evpipe tx ev=10 (M_SCAN_DONE) log suppressor */
+    assert(!tb376fc_wifi_ps_should_log_evpipe_tx(TB376FC_WIFI_PS_EV_SCAN_DONE, 1u, true, true));
+    assert(!tb376fc_wifi_ps_should_log_evpipe_tx(TB376FC_WIFI_PS_EV_SCAN_DONE, 0u, true, true));
+    assert(tb376fc_wifi_ps_should_log_evpipe_tx(TB376FC_WIFI_PS_EV_SCAN_DONE, 1u, true, false));
+    assert(tb376fc_wifi_ps_should_log_evpipe_tx(TB376FC_WIFI_PS_EV_SCAN_DONE, 0u, true, false));
+    assert(tb376fc_wifi_ps_should_log_evpipe_tx(2u /* M_ASSOC_DONE */, 1u, true, true));
+    assert(tb376fc_wifi_ps_should_log_evpipe_tx(1u /* M_POWER_CHANGED */, 0u, true, true));
+    assert(!tb376fc_wifi_ps_should_log_evpipe_tx(5u, 0u, false, false));
+    assert(tb376fc_wifi_ps_should_log_evpipe_tx(5u, 1u, false, true));
 }
 
 }  // namespace

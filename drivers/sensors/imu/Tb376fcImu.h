@@ -244,6 +244,22 @@ static inline uint32_t tb376fc_imu_worker_poll_plan(
     return (accel_subscribed != 0U) ? UINT32_C(20) : UINT32_C(50);
 }
 
+/* S2Idle 0 Hz park predicate: once standby_paused == 1, display panel is off,
+ * display symbol is linked (NativeLegacyDisplay calls tb376fc_imu_notify_wake()
+ * on every wake path), and no boot-test timer is pending, imuWorkerMain() can
+ * safely enter indefinite IOLockSleep (0 Hz, 0 kernel timers) until display wake
+ * or tb376fc_imu_stop(). */
+static inline int tb376fc_imu_should_sleep_indefinitely(
+    uint32_t standby_paused,
+    uint32_t has_panel_sym,
+    uint32_t panel_powered,
+    uint32_t boot_timer_pending) {
+    return (standby_paused != 0U &&
+            has_panel_sym != 0U &&
+            panel_powered == 0U &&
+            boot_timer_pending == 0U) ? 1 : 0;
+}
+
 /* FastRPC control handshake timeout guard: prevents a wedged kFrpcWait* state
  * from blocking S2Idle standby-pause forever (state 1..4 = WaitAttach..WaitRegDl). */
 #define TB376FC_IMU_FRPC_HANDSHAKE_TIMEOUT_MS UINT64_C(10000)

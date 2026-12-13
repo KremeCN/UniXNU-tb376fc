@@ -219,6 +219,24 @@ static void suite1_aud_sleep_01_backoff_and_wake(void) {
     tb376fc_t4_audio_rpmh_commit_revote(&st, 1);
     CHECK(st.voted_active == 1u);
     CHECK(tb376fc_t4_audio_idle_poll_ms_ex(4u, 0u, 1u, 0u, st.voted_active, st.cx_collapse_allowed, 0u) == 50u);
+
+    // 4) AUD-SLEEP-02: True 0 Hz indefinite S2Idle park predicate
+    //    - Post-T4 drop (panel=0, voted_active=0) -> indefinite (1)
+    CHECK(tb376fc_t4_audio_should_sleep_indefinitely(4u, 0u, 1u, 0u, 0u, 0u, 1u, 0u) == 1);
+    CHECK(tb376fc_t4_audio_should_sleep_indefinitely(4u, 0u, 1u, 0u, 0u, 0u, 0u, 0u) == 1);
+    //    - USB-blocked / pre-T4 sleep (panel=0, voted_active=1, cx_collapse_allowed=0, refcount=0) -> indefinite (1)
+    CHECK(tb376fc_t4_audio_should_sleep_indefinitely(4u, 0u, 1u, 0u, 0u, 1u, 0u, 0u) == 1);
+    CHECK(tb376fc_t4_audio_should_sleep_indefinitely(3u, 0u, 1u, 0u, 0u, 1u, 0u, 0u) == 1);
+    //    - Pre-drop 200 ms hold (voted_active=1, cx_collapse_allowed=1) -> MUST stay finite (0)!
+    CHECK(tb376fc_t4_audio_should_sleep_indefinitely(4u, 0u, 1u, 0u, 0u, 1u, 1u, 0u) == 0);
+    //    - Transient GLINK/DP refcount > 0 -> MUST stay finite (0)!
+    CHECK(tb376fc_t4_audio_should_sleep_indefinitely(4u, 0u, 1u, 0u, 0u, 1u, 0u, 1u) == 0);
+    //    - Tier 0, audio wanted, hw busy, panel ON, or unlinked display sym -> MUST NOT park indefinitely (0)!
+    CHECK(tb376fc_t4_audio_should_sleep_indefinitely(0u, 0u, 1u, 0u, 0u, 0u, 1u, 0u) == 0);
+    CHECK(tb376fc_t4_audio_should_sleep_indefinitely(4u, 1u, 1u, 0u, 0u, 0u, 1u, 0u) == 0);
+    CHECK(tb376fc_t4_audio_should_sleep_indefinitely(4u, 0u, 1u, 0u, 1u, 0u, 1u, 0u) == 0);
+    CHECK(tb376fc_t4_audio_should_sleep_indefinitely(4u, 0u, 1u, 1u, 0u, 0u, 0u, 0u) == 0);
+    CHECK(tb376fc_t4_audio_should_sleep_indefinitely(4u, 0u, 0u, 0u, 0u, 0u, 1u, 0u) == 0);
 }
 
 // ============================================================================

@@ -639,6 +639,13 @@ static void testSuite11StandbyGlinkGateAndSubLuxAls() {
     assert(tb376fc_imu_worker_poll_plan(0u, 1u, 1u, nullptr) == 15000u);
     tb376fc_imu_notify_wake();
 
+    // True 0 Hz indefinite S2Idle park predicate (requires standbyPaused + linked display sym + panel OFF + no boot timer)
+    assert(tb376fc_imu_should_sleep_indefinitely(1u, 1u, 0u, 0u) == 1);
+    assert(tb376fc_imu_should_sleep_indefinitely(0u, 1u, 0u, 0u) == 0);
+    assert(tb376fc_imu_should_sleep_indefinitely(1u, 0u, 0u, 0u) == 0);
+    assert(tb376fc_imu_should_sleep_indefinitely(1u, 1u, 1u, 0u) == 0);
+    assert(tb376fc_imu_should_sleep_indefinitely(1u, 1u, 0u, 1u) == 0);
+
     // Awake: poll_glink MUST be 1, cadence 2 ms (frpc_busy), 20 ms (accel_subscribed), 50 ms (idle init)
     assert(tb376fc_imu_worker_poll_plan(1u, 0u, 1u, &pollGlink) == 2u && pollGlink == 1u);
     assert(tb376fc_imu_worker_poll_plan(1u, 0u, 0u, &pollGlink) == 2u && pollGlink == 1u);

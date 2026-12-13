@@ -550,6 +550,13 @@ void testStandbySleepAndSubLuxAlsMlux() {
     CHECK(tb376fc_hid2_should_emit_synth_live_imu(1U, 1000ULL, 1050ULL) == 0);
     CHECK(tb376fc_hid2_should_emit_synth_live_imu(1U, 1000ULL, 1250ULL) == 0);
     CHECK(tb376fc_hid2_should_emit_synth_live_imu(1U, 1000ULL, 1251ULL) == 1);
+
+    // 5. True 0 Hz indefinite S2Idle park predicate (requires linked display sym + panel OFF + standby enabled + no openWake)
+    CHECK(tb376fc_hid2_should_sleep_indefinitely(1U, 0U, 1U, 0U) == 1);
+    CHECK(tb376fc_hid2_should_sleep_indefinitely(0U, 0U, 1U, 0U) == 0);
+    CHECK(tb376fc_hid2_should_sleep_indefinitely(1U, 1U, 1U, 0U) == 0);
+    CHECK(tb376fc_hid2_should_sleep_indefinitely(1U, 0U, 0U, 0U) == 0);
+    CHECK(tb376fc_hid2_should_sleep_indefinitely(1U, 0U, 1U, 1U) == 0);
 }
 
 void testLidWakeReplayAndWakeHint() {

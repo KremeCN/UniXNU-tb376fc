@@ -1500,7 +1500,7 @@ class Tb376fcNovatekTouchService : public TB376FC_TOUCH_BASE_CLASS {
     Tb376fcTddiHwOps buildTddiHwOps();
     void enterTddiLpwgSleep(const char *reason);
     void exitTddiLpwgSleepLocked(const char *reason);
-    void sleepInterruptibleMs(uint32_t ms);
+    void sleepInterruptibleMs(uint32_t ms, bool indefinite = false);
     int reloadFirmwareSpiOnlyLocked(uint8_t *outResetState = nullptr);
     IOReturn emitConsumerReport(uint8_t buttonMask);
     bool quiesceSeDma();
@@ -3612,23 +3612,30 @@ void Tb376fcNovatekTouchService::wakePollWaiter() {
     IOLockUnlock(lpwgWaitLock_);
 }
 
-void Tb376fcNovatekTouchService::sleepInterruptibleMs(uint32_t ms) {
-    if (ms == 0U) {
+void Tb376fcNovatekTouchService::sleepInterruptibleMs(uint32_t ms, bool indefinite) {
+    if (ms == 0U && !indefinite) {
         return;
     }
     if (!lpwgWaitLock_) {
-        IOSleep(ms);
+        IOSleep(ms > 0U ? ms : TB376FC_TDDI_DEEP_SLEEP_POLL_MS);
         return;
     }
-    uint64_t dl = 0ULL;
-    clock_interval_to_deadline(ms, kMillisecondScale, &dl);
     IOLockLock(lpwgWaitLock_);
-    const bool stillAsleep = !touchIsDisplayLiveAwake() ||
+    const bool liveAwakeLocked = touchIsDisplayLiveAwake();
+    const bool stillAsleep = !liveAwakeLocked ||
                              (__atomic_load_n(&tddiDispSleepPending_, __ATOMIC_ACQUIRE) != 0U);
+    const bool swipePending = (__atomic_load_n(&tb376fc_usb_swipe_req, __ATOMIC_ACQUIRE) != 0U);
     if (__atomic_load_n(&lpwgWaitPending_, __ATOMIC_ACQUIRE) == 0U &&
         __atomic_load_n(&stopping_, __ATOMIC_ACQUIRE) == 0U &&
+        !swipePending &&
         stillAsleep) {
-        (void)IOLockSleepDeadline(lpwgWaitLock_, &lpwgWaitPending_, dl, THREAD_UNINT);
+        if (indefinite && !liveAwakeLocked) {
+            (void)IOLockSleep(lpwgWaitLock_, &lpwgWaitPending_, THREAD_UNINT);
+        } else {
+            uint64_t dl = 0ULL;
+            clock_interval_to_deadline(ms, kMillisecondScale, &dl);
+            (void)IOLockSleepDeadline(lpwgWaitLock_, &lpwgWaitPending_, dl, THREAD_UNINT);
+        }
     }
     __atomic_store_n(&lpwgWaitPending_, 0U, __ATOMIC_RELEASE);
     IOLockUnlock(lpwgWaitLock_);
@@ -7490,8 +7497,16 @@ void Tb376fcNovatekTouchService::pollLoop() {
         }
         uint32_t dt = sleepMs;
         if (useInterruptibleSleep) {
+            const bool needBootSync =
+                ((!hidStackLogged_ || (!sdimSynced_ && sdimSwapArg_ != 0U) || !displayUuidSet_) &&
+                 totalMs <= 45000U) ||
+                (stylusDev_ != nullptr && !stylusDev_->isFullyReady());
+            const bool hasPanelSym = (&tb376fc_display_panel_powered != nullptr);
+            const bool sleepIndef = tb376fcTddiShouldSleepIndefinitely(
+                lpwgEnabled, tddiStateSnap, tapWake_.mode != TB376FC_TAP_WAKE_OFF,
+                hasPanelSym, dispLiveAwake, needBootSync);
             const uint64_t sleepStartMs = touchNowMs();
-            sleepInterruptibleMs(sleepMs);
+            sleepInterruptibleMs(sleepMs, sleepIndef);
             const uint64_t sleepEndMs = touchNowMs();
             const uint64_t actualMs = (sleepEndMs >= sleepStartMs) ? (sleepEndMs - sleepStartMs) : 0ULL;
             dt = (actualMs == 0ULL) ? 1U : ((actualMs > sleepMs) ? sleepMs : static_cast<uint32_t>(actualMs));

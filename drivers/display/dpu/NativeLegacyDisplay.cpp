@@ -4102,6 +4102,7 @@ public:
                 resumeVsyncForPower();
                 tb376fcApplyPanelPowerBacklight(1U);
                 if(prev==0U) {
+                    tb376fc_touch_on_display_wake();
                     tb376fc_audio_notify_wake();
                     tb376fc_bt_notify_wake();
                     tb376fc_a825_notify_wake();

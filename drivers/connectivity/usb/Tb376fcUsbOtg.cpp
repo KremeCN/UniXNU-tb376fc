@@ -59,6 +59,7 @@ volatile uint32_t tb376fc_usb_otg_host_role_enabled  = 0U;
 // Weak hooks to DP Alt-Mode extra archive (Tb376fcDpAltMode)
 __attribute__((weak)) int tb376fc_dp_altmode_start(void) { return 0; }
 __attribute__((weak)) void tb376fc_dp_altmode_stop(void) {}
+__attribute__((weak, noinline)) uint32_t tb376fc_dp_ext_is_active(void) { return 0U; }
 __attribute__((weak)) void tb376fc_dp_altmode_trace_0x16(
     uint32_t rxLen,
     uint32_t rxType,
@@ -1895,6 +1896,15 @@ extern "C" uint32_t tb376fc_usb_otg_compute_poll_interval_ms(
         return 30000U;
     }
     return basePollMs;
+}
+
+extern "C" bool tb376fc_usb_otg_should_sleep_indefinitely(
+    bool hasPanelSym,
+    bool panelPowered,
+    bool hostActive,
+    bool hidPollActive,
+    bool dpExtActive) {
+    return hasPanelSym && !panelPowered && !hostActive && !hidPollActive && !dpExtActive;
 }
 
 extern "C" int tb376fc_usb_otg_altmode_build_pan_en(
@@ -8951,9 +8961,11 @@ void otgPollThread(void *, wait_result_t) {
             }
             IOLockUnlock(lk);
         }
-        // S2Idle backoff / HID thread: dedicated otgHidPollThread owns HID polling when running;
-        // otgPollThread sleeps the full housekeeping interval (1000 ms awake, 2000 ms S2Idle host,
-        // 10000 ms S2Idle idle) via single interruptible IOLockSleepDeadline!
+        // S2Idle 0 Hz park / HID thread: dedicated otgHidPollThread owns HID polling when running;
+        // when idle in S2Idle (panel off, no active OTG host/HID, no external DP active),
+        // otgPollThread parks indefinitely via IOLockSleep (0 Hz, 0 ADSP GLINK/RPMh bounces),
+        // waking immediately via tb376fc_usb_otg_notify_wake() on display wake, SmartBattery
+        // USB plug/unplug edge, or stop!
         const bool panelPowered = (&tb376fc_display_panel_powered != nullptr)
             ? (__atomic_load_n(&tb376fc_display_panel_powered, __ATOMIC_ACQUIRE) != 0U)
             : true;
@@ -8979,12 +8991,27 @@ void otgPollThread(void *, wait_result_t) {
                 }
             }
         } else if (lk) {
-            AbsoluteTime dl = 0ULL;
-            clock_interval_to_deadline(periodMs, kMillisecondScale, &dl);
             IOLockLock(lk);
+            const bool hasPanelSym = (&tb376fc_display_panel_powered != nullptr);
+            const bool panelOnLocked = hasPanelSym
+                ? (__atomic_load_n(&tb376fc_display_panel_powered, __ATOMIC_ACQUIRE) != 0U)
+                : true;
+            const bool hostActLocked = (gOtgRt != nullptr) && gOtgRt->ctrl.hostActive;
+            const bool hidActLocked  = hostActLocked && (gOtgRt->activeHidCount > 0U);
+            const bool dpExtLocked   = (tb376fc_dp_ext_is_active() != 0U);
+            const bool indefSleep = tb376fc_usb_otg_should_sleep_indefinitely(
+                hasPanelSym, panelOnLocked, hostActLocked, hidActLocked, dpExtLocked);
+            const bool skipBecauseWoke = (!panelPowered && panelOnLocked);
             if (__atomic_load_n(&gOtgStopping, __ATOMIC_ACQUIRE) == 0U &&
-                __atomic_exchange_n(&gOtgWakePending, 0U, __ATOMIC_ACQ_REL) == 0U) {
-                (void)IOLockSleepDeadline(lk, &gOtgWakeToken, dl, THREAD_UNINT);
+                __atomic_exchange_n(&gOtgWakePending, 0U, __ATOMIC_ACQ_REL) == 0U &&
+                !skipBecauseWoke) {
+                if (indefSleep) {
+                    (void)IOLockSleep(lk, &gOtgWakeToken, THREAD_UNINT);
+                } else {
+                    AbsoluteTime dl = 0ULL;
+                    clock_interval_to_deadline(periodMs, kMillisecondScale, &dl);
+                    (void)IOLockSleepDeadline(lk, &gOtgWakeToken, dl, THREAD_UNINT);
+                }
                 __atomic_store_n(&gOtgWakePending, 0U, __ATOMIC_RELEASE);
             }
             IOLockUnlock(lk);

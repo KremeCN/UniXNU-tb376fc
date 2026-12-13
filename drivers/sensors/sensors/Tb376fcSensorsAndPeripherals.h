@@ -1241,6 +1241,21 @@ static inline uint32_t tb376fc_hid2_poll_sleep_ms_open_wake(
     return sleep_ms;
 }
 
+/* S2Idle 0 Hz park predicate: during S2Idle (panel_on == 0, standby_enabled != 0) with
+ * no open-wake fallback active and display symbol linked (NativeLegacyDisplay calls
+ * tb376fc_hid2_notify_wake() on every wake path, while SpmiKeys owns standby Hall GPIO135),
+ * hid2PollThreadMain() can safely park in indefinite IOLockSleep (0 Hz, 0 kernel timers). */
+static inline int tb376fc_hid2_should_sleep_indefinitely(
+    uint32_t has_panel_sym,
+    uint32_t panel_on,
+    uint32_t standby_enabled,
+    uint32_t open_wake_active) {
+    return (has_panel_sym != 0U &&
+            panel_on == 0U &&
+            standby_enabled != 0U &&
+            open_wake_active == 0U) ? 1 : 0;
+}
+
 static inline int tb376fc_hid2_should_emit_synth_live_imu(
     uint32_t qsh_live,
     uint64_t last_qsh_imu_ms,

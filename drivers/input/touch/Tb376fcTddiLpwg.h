@@ -500,6 +500,29 @@ static inline uint32_t tb376fcTddiSleepPollMs(
     return TB376FC_TDDI_DEEP_SLEEP_POLL_MS;
 }
 
+/* TOUCH-SLEEP-02: True 0 Hz indefinite S2Idle park predicate for Novatek touch.
+ * Eligible ONLY when display is confirmed asleep (hasPanelSym && !dispLiveAwake),
+ * no boot HID/stylus sync is pending, and EITHER:
+ *   - TDDI LPWG is enabled and hardware is in TB376FC_TDDI_STATE_DEEP_SLEEP ({0x50,0x11},
+ *     where digitizer is powered down and cannot tap-wake until display wakes), OR
+ *   - TDDI LPWG is disabled and tap-to-wake is disabled.
+ * Active LPWG (250 ms GPIO 176 W0C latch poll) and cover-closed-mid-LPWG stay finite. */
+static inline bool tb376fcTddiShouldSleepIndefinitely(
+    bool lpwgEnabled,
+    uint8_t tddiState,
+    bool tapWakeEnabled,
+    bool hasPanelSym,
+    bool dispLiveAwake,
+    bool bootSyncPending) {
+    if (!hasPanelSym || dispLiveAwake || bootSyncPending) {
+        return false;
+    }
+    if (lpwgEnabled) {
+        return (tddiState == TB376FC_TDDI_STATE_DEEP_SLEEP);
+    }
+    return !tapWakeEnabled;
+}
+
 /* TOUCH-POLISH-01: Arm GPIO 176 TLMM dual-edge RAW_STATUS latch for active screen-ON touch/stylus.
  * Uses the exact silicon-proven 0x35e config (INTR_ENABLE=0 -> 0 GIC IRQ, TARGET=APPS, DUAL_EDGE,
  * RAW_STATUS_EN=1, W0C INTR_STATUS clear) routed through the structural TLMM safety firewall. */

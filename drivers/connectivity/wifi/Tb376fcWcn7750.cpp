@@ -6095,7 +6095,12 @@ static void postWifiKevEvent(uint32_t event_code, const void *payload, uint32_t 
         __atomic_fetch_add(&gA11KevCount, 1ull, __ATOMIC_RELAXED);
     }
     const bool fatalKev = (__atomic_load_n(&gWifiPsRt.ps.wpss_fatal, __ATOMIC_ACQUIRE) != 0u);
-    if (krc != 0 || (!fatalKev && __atomic_load_n(&gA11KevLogBudget, __ATOMIC_RELAXED) > 0u)) {
+    const bool quietSleepScanKev =
+        (krc == 0) &&
+        (event_code == TB376FC_A11_M_SCAN_DONE) &&
+        isWifiSleepScanSuppressedNow();
+    if (krc != 0 || (!fatalKev && !quietSleepScanKev &&
+                     __atomic_load_n(&gA11KevLogBudget, __ATOMIC_RELAXED) > 0u)) {
         if (krc == 0) {
             __atomic_fetch_sub(&gA11KevLogBudget, 1u, __ATOMIC_RELAXED);
         }

@@ -1419,6 +1419,19 @@ void testMscPerChunkLockAndSurpriseUnplug() {
     std::printf("[PASS] Test 8: MSC per-chunk lock/unlock, HID interleave yield & surprise-unplug abort\n");
 }
 
+void testS2IdleIndefiniteSleepPredicate() {
+    // True 0 Hz indefinite S2Idle park: requires linked display sym, panel OFF,
+    // no active host, no active HID poll, and no active external DP Alt-Mode!
+    REQUIRE(tb376fc_usb_otg_should_sleep_indefinitely(true, false, false, false, false));
+    REQUIRE(!tb376fc_usb_otg_should_sleep_indefinitely(false, false, false, false, false));
+    REQUIRE(!tb376fc_usb_otg_should_sleep_indefinitely(true, true, false, false, false));
+    REQUIRE(!tb376fc_usb_otg_should_sleep_indefinitely(true, false, true, false, false));
+    REQUIRE(!tb376fc_usb_otg_should_sleep_indefinitely(true, false, true, true, false));
+    REQUIRE(!tb376fc_usb_otg_should_sleep_indefinitely(true, false, false, true, false));
+    REQUIRE(!tb376fc_usb_otg_should_sleep_indefinitely(true, false, false, false, true));
+    std::printf("[PASS] Test 9: S2Idle 0 Hz indefinite park predicate\n");
+}
+
 } // namespace
 
 int main() {
@@ -1430,6 +1443,7 @@ int main() {
     testMscBlockSizeAndDualMouseCompositeGuards();
     testXhciScratchpadCacheFlush();
     testMscPerChunkLockAndSurpriseUnplug();
+    testS2IdleIndefiniteSleepPredicate();
     std::printf("[ALL PASS] test_usb_otg complete (%d assertions, 0 failures)\n", gAssertions);
     return 0;
 }

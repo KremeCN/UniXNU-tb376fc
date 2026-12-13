@@ -1353,7 +1353,8 @@ extern "C" uint32_t tb376fc_pwr_poll_policy_next_interval_ms(
         return ms;
     }
     if (!st->usbOnline) {
-        // Unplugged S2Idle with standby-log=0: back off GLINK polling to >= 10000 ms
+        // Unplugged S2Idle with standby-log=0: back off GLINK polling to >= 15000 ms
+        // (exact 2x margin under BATTMGR_STALE_MS=30s; instant wake on screen-on / USB edge)
         const uint32_t ms = (base > TB376FC_PWR_POLL_SLEEP_UNPLUGGED_MS)
                                 ? base
                                 : TB376FC_PWR_POLL_SLEEP_UNPLUGGED_MS;
@@ -1361,9 +1362,14 @@ extern "C" uint32_t tb376fc_pwr_poll_policy_next_interval_ms(
         st->backoffCount++;
         return ms;
     }
-    // Plugged-in S2Idle with standby-log=0: normal cadence for live charging/thermal tracking
-    st->lastIntervalMs = base;
-    return base;
+    // Plugged-in S2Idle with standby-log=0: back off to >= 5000 ms (0.2 Hz, matching
+    // standby-log=1; instant wake via notifyUsbEdgeWake() / wakePollThread() on unplug or wake)
+    const uint32_t ms = (base > TB376FC_PWR_POLL_SLEEP_PLUGGED_MS)
+                            ? base
+                            : TB376FC_PWR_POLL_SLEEP_PLUGGED_MS;
+    st->lastIntervalMs = ms;
+    st->backoffCount++;
+    return ms;
 }
 
 extern "C" void tb376fc_pwr_chg_ctrl_init_ro(Tb376fcPwrChgCtrlState *ctrl) {
@@ -3246,6 +3252,8 @@ __attribute__((weak)) void tb376fc_camera_will_sleep(void) {}
 __attribute__((weak)) int tb376fc_sdcard_start(void) {
     return -19;
 }
+__attribute__((weak, noinline)) void tb376fc_audio_notify_wake(void) {}
+__attribute__((weak, noinline)) void tb376fc_usb_otg_notify_wake(void) {}
 
 // Weak-imported subsystem telemetry globals (strong exports across sibling drivers;
 // guarded by (&sym != nullptr) so standalone links resolve cleanly with +0 B __DATA).
@@ -4914,11 +4922,19 @@ void Tb376fcSmartBattery::pollLoop() {
         }
 
         if (resRc == TB376FC_PWR_OK && resolved.hardwarePresent) {
-            if (tb376fc_pwr_poll_policy_note_usb(&pollPolicy_, resolved.externalConnected)) {
+            const bool usbChanged =
+                tb376fc_pwr_poll_policy_note_usb(&pollPolicy_, resolved.externalConnected);
+            if (usbChanged) {
                 __atomic_store_n(&forceSlowRefresh_, 1U, __ATOMIC_RELEASE);
             }
             __atomic_fetch_add(&pendingLifetimeElapsedMs_, sleptMs, __ATOMIC_RELAXED);
             applyResolvedStatus(resolved, seq);
+            if (usbChanged) {
+                // Notify 0 Hz S2Idle workers (Audio Tier-4 & USB OTG) AFTER publishing
+                // tb376fc_pwr_last_usb_online + update_count with release semantics.
+                tb376fc_audio_notify_wake();
+                tb376fc_usb_otg_notify_wake();
+            }
             recordStandbyTelemetry(resolved, tsensSnap);
             if (fwPolicy_.chgCtrlEnabled) {
                 applyChargeControlStep(standbyRingIsActive() != 0U);
@@ -5003,6 +5019,8 @@ int Tb376fcSmartBattery::feedGlinkPacket(const void *pkt, size_t pktBytes) {
         applyResolvedStatus(resolved, seq);
     }
     if (usbEdgeNow) {
+        tb376fc_audio_notify_wake();
+        tb376fc_usb_otg_notify_wake();
         notifyUsbEdgeWake();
     } else if (wakeNow) {
         wakePollThread();

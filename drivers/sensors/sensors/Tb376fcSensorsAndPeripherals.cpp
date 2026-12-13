@@ -4092,8 +4092,10 @@ void hid2PollThreadMain(void *arg, wait_result_t) {
         }
 
         // Standby power & awake cadence policy:
-        // Single interruptible IOLockSleepDeadline for BOTH standby (15000 ms, 0.067 Hz) AND awake
-        // (20 ms pre-QSH / 50 ms GPIO-Hall / 100 ms QSH-live -> eliminates 100 Hz 10 ms slicing!).
+        // True 0 Hz indefinite IOLockSleep during S2Idle (woken immediately by
+        // NativeLegacyDisplay -> tb376fc_hid2_notify_wake() on every display wake path,
+        // Hall edge, or tb376fc_hid2_stop()), and single interruptible IOLockSleepDeadline
+        // while awake (20 ms pre-QSH / 50 ms GPIO-Hall / 100 ms QSH-live).
         const bool panelOnSleep = (&tb376fc_display_panel_powered != nullptr)
             ? (__atomic_load_n(&tb376fc_display_panel_powered, __ATOMIC_ACQUIRE) != 0U)
             : true;
@@ -4117,19 +4119,28 @@ void hid2PollThreadMain(void *arg, wait_result_t) {
             rt->drvPropsSynced ? 1U : 0U,
             rearmNow,
             openWakeActive);
+        const uint32_t hasPanelSym = (&tb376fc_display_panel_powered != nullptr) ? 1U : 0U;
+        const uint32_t panelOnLocked = hasPanelSym
+            ? ((__atomic_load_n(&tb376fc_display_panel_powered, __ATOMIC_ACQUIRE) != 0U) ? 1U : 0U)
+            : 1U;
         const bool isStandbySleep = (!panelOnSleep && standbyEn && openWakeActive == 0U);
-        const bool panelStillOff = (&tb376fc_display_panel_powered != nullptr)
-            ? (__atomic_load_n(&tb376fc_display_panel_powered, __ATOMIC_ACQUIRE) == 0U)
-            : false;
+        const bool isStandbyIndef = (tb376fc_hid2_should_sleep_indefinitely(
+            hasPanelSym, panelOnLocked, standbyEn ? 1U : 0U, openWakeActive) != 0);
         const bool canSleep = (__atomic_load_n(&rt->stopping, __ATOMIC_ACQUIRE) == 0U) &&
                               (__atomic_exchange_n(&rt->wakePending, 0U, __ATOMIC_ACQ_REL) == 0U) &&
-                              (!isStandbySleep || panelStillOff);
+                              (!isStandbySleep || (hasPanelSym != 0U && panelOnLocked == 0U));
         if (canSleep) {
-            uint64_t deadline = 0ULL;
-            clock_interval_to_deadline(sleepMs, kMillisecondScale, &deadline);
-            rt->inStandbySleep = isStandbySleep ? 1U : 0U;
-            (void)IOLockSleepDeadline(rt->stateLock, const_cast<uint32_t *>(&rt->stopping), deadline, THREAD_UNINT);
-            rt->inStandbySleep = 0U;
+            if (isStandbyIndef) {
+                rt->inStandbySleep = 1U;
+                (void)IOLockSleep(rt->stateLock, const_cast<uint32_t *>(&rt->stopping), THREAD_UNINT);
+                rt->inStandbySleep = 0U;
+            } else {
+                uint64_t deadline = 0ULL;
+                clock_interval_to_deadline(sleepMs, kMillisecondScale, &deadline);
+                rt->inStandbySleep = isStandbySleep ? 1U : 0U;
+                (void)IOLockSleepDeadline(rt->stateLock, const_cast<uint32_t *>(&rt->stopping), deadline, THREAD_UNINT);
+                rt->inStandbySleep = 0U;
+            }
         }
         __atomic_store_n(&rt->wakePending, 0U, __ATOMIC_RELEASE);
         IOLockUnlock(rt->stateLock);
@@ -4483,6 +4494,7 @@ void tb376fc_hid2_stop(void) {
 
     if (rt->stateLock) {
         IOLockLock(rt->stateLock);
+        __atomic_store_n(&rt->wakePending, 1U, __ATOMIC_RELEASE);
         IOLockWakeup(rt->stateLock, const_cast<uint32_t *>(&rt->stopping), false);
         IOLockUnlock(rt->stateLock);
     }

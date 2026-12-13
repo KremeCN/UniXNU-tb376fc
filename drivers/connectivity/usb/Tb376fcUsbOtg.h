@@ -988,6 +988,12 @@ uint32_t tb376fc_usb_otg_compute_poll_interval_ms(
     bool panelPowered,
     bool hostActive,
     bool hidPollActive);
+bool tb376fc_usb_otg_should_sleep_indefinitely(
+    bool hasPanelSym,
+    bool panelPowered,
+    bool hostActive,
+    bool hidPollActive,
+    bool dpExtActive);
 void tb376fc_usb_otg_notify_wake(void);
 int tb376fc_usb_otg_altmode_build_pan_en(uint8_t *outBuf, size_t bufCap, size_t *outLen);
 int tb376fc_usb_otg_altmode_build_pan_ack(uint8_t portIndex, uint8_t *outBuf, size_t bufCap, size_t *outLen);

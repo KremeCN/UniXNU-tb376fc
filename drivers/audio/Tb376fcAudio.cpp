@@ -857,11 +857,15 @@ struct AudioHwAndRpmhGuard {
     }
     ~AudioHwAndRpmhGuard() {
         if (rt && rt->hwLock) {
+            bool wakeAfter = revoted;
             if (held) {
                 audioRpmhReleaseLocked(rt);
+                if (rt->rpmhRef.refcount == 0u && audioReadPanelOn() == 0u) {
+                    wakeAfter = true;
+                }
             }
             IOLockUnlock(rt->hwLock);
-            if (revoted) {
+            if (wakeAfter) {
                 wakeAudioWorker();
             }
         }
@@ -2201,33 +2205,44 @@ static uint64_t detectTicksPerFrame48k(void) {
 static void wakeAudioWorker(void) {
     AudioRuntime *rt = __atomic_load_n(&gAudioRtPtr, __ATOMIC_ACQUIRE);
     if (!rt) return;
-    __atomic_store_n(&rt->wakePending, 1u, __ATOMIC_RELEASE);
     IOLock *wk = rt->wakeLock;
     if (wk) {
         IOLockLock(wk);
+        __atomic_store_n(&rt->wakePending, 1u, __ATOMIC_RELEASE);
         IOLockWakeup(wk, &rt->wakePending, false);
         IOLockUnlock(wk);
+    } else {
+        __atomic_store_n(&rt->wakePending, 1u, __ATOMIC_RELEASE);
     }
 }
 
-static void sleepAudioIdleMs(uint32_t sleepMs) {
-    if (sleepMs == 0u) return;
+static void sleepAudioIdleMs(uint32_t sleepMs, bool indefinite, uint32_t usbOnlineSnap) {
+    if (sleepMs == 0u && !indefinite) return;
     AudioRuntime *rt = __atomic_load_n(&gAudioRtPtr, __ATOMIC_ACQUIRE);
-    if (sleepMs >= TB376FC_T4_AUDIO_PRE_DROP_POLL_MS && audioReadPanelOn() != 0u) {
+    const bool isSleepMode = indefinite || (sleepMs >= TB376FC_T4_AUDIO_PRE_DROP_POLL_MS);
+    if (isSleepMode && audioReadPanelOn() != 0u) {
         return; /* Screen woke before entering S2Idle sleep -> immediate revote pass! */
     }
-    if (sleepMs <= TB376FC_A1_AUDIO_ACTIVE_POLL_MS || !rt || !rt->wakeLock) {
-        IOSleep(sleepMs);
+    if ((!indefinite && sleepMs <= TB376FC_A1_AUDIO_ACTIVE_POLL_MS) || !rt || !rt->wakeLock) {
+        IOSleep(sleepMs > 0u ? sleepMs : TB376FC_T4_AUDIO_DEEP_SLEEP_POLL_MS);
         return;
     }
-    uint64_t dl = 0ull;
-    clock_interval_to_deadline(sleepMs, kMillisecondScale, &dl);
     IOLockLock(rt->wakeLock);
+    const bool panelOnLocked = (audioReadPanelOn() != 0u);
+    const bool usbChangedLocked = indefinite && (audioReadUsbOnline() != usbOnlineSnap);
     if (__atomic_exchange_n(&rt->wakePending, 0u, __ATOMIC_ACQ_REL) == 0u &&
         !__atomic_load_n(&rt->engineWanted, __ATOMIC_ACQUIRE) &&
         !__atomic_load_n(&rt->stopRequested, __ATOMIC_ACQUIRE) &&
-        !(sleepMs >= TB376FC_T4_AUDIO_PRE_DROP_POLL_MS && audioReadPanelOn() != 0u)) {
-        (void)IOLockSleepDeadline(rt->wakeLock, &rt->wakePending, dl, THREAD_UNINT);
+        !(isSleepMode && panelOnLocked) &&
+        !usbChangedLocked) {
+        if (indefinite) {
+            (void)IOLockSleep(rt->wakeLock, &rt->wakePending, THREAD_UNINT);
+        } else {
+            uint64_t dl = 0ull;
+            clock_interval_to_deadline(sleepMs, kMillisecondScale, &dl);
+            (void)IOLockSleepDeadline(rt->wakeLock, &rt->wakePending, dl, THREAD_UNINT);
+        }
+        __atomic_store_n(&rt->wakePending, 0u, __ATOMIC_RELEASE);
     }
     IOLockUnlock(rt->wakeLock);
 }
@@ -2545,7 +2560,9 @@ static void audioWorkerThread(void *, wait_result_t) {
             const uint32_t hwBusy = (gAudioRt.streamHwOn || gAudioRt.awState.powered_on) ? 1u : 0u;
             uint32_t rpmhVotedActive = 1u;
             uint32_t cxCollapseAllowed = 0u;
+            uint32_t rpmhRefcount = 0u;
             bool revoteFailed = false;
+            const uint32_t usbOnlineSnap = audioReadUsbOnline();
             if (!gAudioRt.noPasFallback && gAudioRt.hwLock != nullptr &&
                 (tb376fc_t4_effective_major_tier(gAudioRt.a1Tier) >= TB376FC_T4_TIER_MIN_AUDIO_RPMH ||
                  __atomic_load_n(&tb376fc_audio_t4_rpmh_active, __ATOMIC_ACQUIRE) == 0u)) {
@@ -2553,12 +2570,18 @@ static void audioWorkerThread(void *, wait_result_t) {
                 revoteFailed = audioRpmhPollSleepLocked(&gAudioRt, 0u, hwBusy);
                 rpmhVotedActive = gAudioRt.rpmhRef.voted_active;
                 cxCollapseAllowed = gAudioRt.rpmhRef.cx_collapse_allowed;
+                rpmhRefcount = gAudioRt.rpmhRef.refcount;
                 IOLockUnlock(gAudioRt.hwLock);
             }
+            const uint32_t hasPanelSym = (&tb376fc_display_panel_powered != nullptr) ? 1u : 0u;
+            const uint32_t panelOnSnap = audioReadPanelOn();
             const uint32_t idleMs = tb376fc_t4_audio_idle_poll_ms_ex(
-                gAudioRt.a1Tier, 0u, audioReadPanelOn(), hwBusy,
+                gAudioRt.a1Tier, 0u, panelOnSnap, hwBusy,
                 rpmhVotedActive, cxCollapseAllowed, revoteFailed ? 1u : 0u);
-            sleepAudioIdleMs(idleMs);
+            const bool indefSleep = (tb376fc_t4_audio_should_sleep_indefinitely(
+                gAudioRt.a1Tier, 0u, hasPanelSym, panelOnSnap, hwBusy,
+                rpmhVotedActive, cxCollapseAllowed, rpmhRefcount) != 0);
+            sleepAudioIdleMs(idleMs, indefSleep, usbOnlineSnap);
             continue;
         }
 
@@ -3259,18 +3282,25 @@ extern "C" int tb376fc_audio_rpmh_stream_hold(bool hold) {
         return hold ? TB376FC_AUDIO_ERR_NOT_READY : TB376FC_AUDIO_OK;
     }
     bool revoted = false;
+    bool wakeAfter = false;
     IOLockLock(gAudioRt.hwLock);
     if (hold) {
         if (!gAudioRt.dpRpmhHeld) {
             gAudioRt.dpRpmhHeld = audioRpmhAcquireLocked(&gAudioRt, &revoted);
+            if (revoted) {
+                wakeAfter = true;
+            }
         }
     } else if (gAudioRt.dpRpmhHeld) {
         audioRpmhReleaseLocked(&gAudioRt);
         gAudioRt.dpRpmhHeld = false;
+        if (gAudioRt.rpmhRef.refcount == 0u && audioReadPanelOn() == 0u) {
+            wakeAfter = true;
+        }
     }
     const bool nowHeld = gAudioRt.dpRpmhHeld;
     IOLockUnlock(gAudioRt.hwLock);
-    if (revoted) {
+    if (wakeAfter) {
         wakeAudioWorker();
     }
     return (hold && !nowHeld) ? TB376FC_AUDIO_ERR_NOT_READY : TB376FC_AUDIO_OK;

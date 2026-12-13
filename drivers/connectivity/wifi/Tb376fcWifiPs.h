@@ -2891,6 +2891,25 @@ static inline bool tb376fc_wifi_hb_should_log(
     return should_log;
 }
 
+/*
+ * Suppress routine S2Idle M_SCAN_DONE (ev=10) event-pipe/KEV IOLog chatter so the
+ * 20 s wifid watchdog completion neither burns diagnostic log budgets nor wakes
+ * USB-DBG TX during standby, while preserving all awake logs and critical sleep-time
+ * link/assoc/power events.
+ */
+#define TB376FC_WIFI_PS_EV_SCAN_DONE         UINT32_C(10)
+
+static inline bool tb376fc_wifi_ps_should_log_evpipe_tx(
+    uint32_t event_code,
+    uint32_t delivered,
+    bool is_key_ev,
+    bool is_asleep) {
+    if (is_asleep && event_code == TB376FC_WIFI_PS_EV_SCAN_DONE) {
+        return false;
+    }
+    return (delivered > 0u) || is_key_ev;
+}
+
 #ifdef __cplusplus
 }
 #endif

@@ -1540,7 +1540,7 @@ static void imuSyncStandbyQshStreams(uint64_t nowMs) {
                 if (gImuRt.qrtr.rgb_subscribed)   imuSendDisableSuid(gImuRt.qrtr.rgb_suid);
             }
             gImuRt.standbyPaused = 1u;
-            IOLog("[tb376fc-imu] standby-pause (accel/gyro/als paused, glink=0, sleep=15000ms)\n");
+            IOLog("[tb376fc-imu] standby-pause (accel/gyro/als paused, glink=0, sleep=indef)\n");
         }
     } else {
         gImuRt.panelOffSinceMs = 0ull;
@@ -2890,16 +2890,26 @@ static void imuWorkerMain(void *, wait_result_t) {
             gImuRt.qrtr.accel_subscribed,
             &pollGlink);
         if (gImuRt.sleepLock && sleepMs >= 200u) {
-            uint64_t deadline = 0ull;
-            clock_interval_to_deadline(sleepMs, kMillisecondScale, &deadline);
+            const uint32_t bootTimerPending =
+                ((!bootInjectDone && (gImuRt.testRotBootArg != 0u || periphGate == 3u)) ||
+                 (bootInjectDone && !gate3RestoreDone && periphGate == 3u && gImuRt.testRotBootArg == 0u))
+                    ? 1u : 0u;
             IOLockLock(gImuRt.sleepLock);
-            const bool panelStillOff = (&tb376fc_display_panel_powered != nullptr)
-                ? (__atomic_load_n(&tb376fc_display_panel_powered, __ATOMIC_ACQUIRE) == 0u)
-                : false;
+            const uint32_t hasPanelSym = (&tb376fc_display_panel_powered != nullptr) ? 1u : 0u;
+            const uint32_t panelOnLocked = hasPanelSym
+                ? ((__atomic_load_n(&tb376fc_display_panel_powered, __ATOMIC_ACQUIRE) != 0u) ? 1u : 0u)
+                : 1u;
             if (__atomic_load_n(&gImuRt.stopping, __ATOMIC_ACQUIRE) == 0u &&
                 __atomic_exchange_n(&gImuRt.wakePending, 0u, __ATOMIC_ACQ_REL) == 0u &&
-                panelStillOff) {
-                (void)IOLockSleepDeadline(gImuRt.sleepLock, const_cast<uint32_t *>(&gImuRt.stopping), deadline, THREAD_UNINT);
+                hasPanelSym != 0u && panelOnLocked == 0u) {
+                if (tb376fc_imu_should_sleep_indefinitely(
+                        gImuRt.standbyPaused, hasPanelSym, panelOnLocked, bootTimerPending) != 0) {
+                    (void)IOLockSleep(gImuRt.sleepLock, const_cast<uint32_t *>(&gImuRt.stopping), THREAD_UNINT);
+                } else {
+                    uint64_t deadline = 0ull;
+                    clock_interval_to_deadline(sleepMs, kMillisecondScale, &deadline);
+                    (void)IOLockSleepDeadline(gImuRt.sleepLock, const_cast<uint32_t *>(&gImuRt.stopping), deadline, THREAD_UNINT);
+                }
             }
             __atomic_store_n(&gImuRt.wakePending, 0u, __ATOMIC_RELEASE);
             IOLockUnlock(gImuRt.sleepLock);
