@@ -38,7 +38,7 @@ Apply cumulatively in `patches/xnu/series` order (`patch -p1 --fuzz=0`) on top o
 | Patch | Files | +/- | Description |
 |---|---|---|---|
 | `patches/xnu/0001-pmap-adreno-gpu-pool-wc-and-dcache-flush.patch` | `osfmk/arm/pmap/pmap.c` | `+52/-5` | Map Adreno GPU DRAM pool intervals as `VM_WIMG_WCOMB` and clean+invalidate cacheable-to-NC transitions (`dc civac`) |
-| `patches/xnu/0002-arm64-psci-deep-idle-and-osi-memtimer.patch` | `osfmk/arm64/tb376fc_{standby_core,psci_stage4b,psci_deep_idle}.h`, `osfmk/arm64/machine_routines.c` | `+4916/-10` | Staged PSCI `CPU_SUSPEND` idle states and OSI memory-timer support in `machine_routines.c` |
+| `patches/xnu/0002-arm64-psci-deep-idle-and-osi-memtimer.patch` | `osfmk/arm64/tb376fc_{standby_core,psci_stage4b,psci_deep_idle}.h`, `osfmk/arm64/machine_routines.c` | `+4975/-10` | Staged PSCI `CPU_SUSPEND` idle states, OSI memory-timer with unclamped per-CPU deadline resolution, opt-in S2Idle deferred-IPI coalescing (`tb376fc-psci-def-ipi-us`, default 0), and S2Idle `timer_set_user_idle_level(128/0)` slop in `machine_routines.c` |
 | `patches/xnu/0003-bsd-ubc-parallel-4k-codesign.patch` | `bsd/kern/tb376fc_cs4k_par.h`, `bsd/kern/ubc_subr.c` | `+458/-47` | Parallel 4K uncached code-signature page hashing (`tb376fc-cs4k-par`) |
 | `patches/xnu/0004-osfmk-host-vm-info64-ext-abi.patch` | `osfmk/kern/tb376fc_host_abi.h`, `osfmk/kern/host.c` | `+113/-5` | `HOST_VM_INFO64_EXT_COUNT` ABI compatibility in `host_statistics64` |
 | `patches/xnu/0005-vfs-apfs-unencrypted-cprot-and-root-union.patch` | `bsd/vfs/kpi_vfs.c`, `bsd/kern/proc_info.c`, `bsd/vfs/vfs_{attrlist,subr,syscalls,vnops}.c` | `+2051/-29` | Unified SystemOS root-union `fsid` identity and unencrypted APFS content-protection handling |

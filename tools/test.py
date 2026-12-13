@@ -215,6 +215,21 @@ def _build_registry() -> list[SuiteSpec]:
                 ("patches/xnu/0010-bsd-kern-exec-boot-runtime-hooks.patch", "bsd/kern/tb376fc_ngpu_stamp.h"),
             ),
         ),
+        SuiteSpec(
+            name="test_psci_deep_idle",
+            subsystem="common",
+            kind="test",
+            description="XNU 0002 PSCI deep-idle opt-in def-IPI resolver, S2Idle user-idle slop & FSM ISO C11 -pedantic",
+            lang="c",
+            std="c11",
+            pedantic=True,
+            sources=("tests/test_psci_deep_idle.c",),
+            patch_headers=(
+                ("patches/xnu/0002-arm64-psci-deep-idle-and-osi-memtimer.patch", "osfmk/arm64/tb376fc_standby_core.h"),
+                ("patches/xnu/0002-arm64-psci-deep-idle-and-osi-memtimer.patch", "osfmk/arm64/tb376fc_psci_stage4b.h"),
+                ("patches/xnu/0002-arm64-psci-deep-idle-and-osi-memtimer.patch", "osfmk/arm64/tb376fc_psci_deep_idle.h"),
+            ),
+        ),
 
         # --- Audio (2 suites) ---
         SuiteSpec(

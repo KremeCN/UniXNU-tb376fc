@@ -1370,7 +1370,7 @@ diff --git a/osfmk/arm64/tb376fc_psci_deep_idle.h b/osfmk/arm64/tb376fc_psci_dee
 new file mode 100644
 --- /dev/null
 +++ b/osfmk/arm64/tb376fc_psci_deep_idle.h
-@@ -0,0 +1,1457 @@
+@@ -0,0 +1,1504 @@
 +/*
 + * tb376fc_psci_deep_idle.h — TB376FC SLEEP-03A Stage 4B-2A/2B Deep Idle Logic
 + *
@@ -1500,16 +1500,22 @@ new file mode 100644
 +#define TB376FC_MEMTIMER_MAX_ARM_MACH_TICKS    UINT64_C(0x7fffffff) /* ~89.4 s @ 24 MHz */
 +#define TB376FC_MEMTIMER_CNTPCT_MAX_RETRIES    16U
 +
-+/* Opt-in S2Idle software deferred-IPI bounds (tb376fc-psci-def-ipi-us, default 0 = off):
-+ * Min 100 us (>> 25 us memtimer floor), max 5000 us (bounded worst-case dispatch latency). */
++/* Opt-in S2Idle software deferred-IPI bounds (tb376fc-psci-def-ipi-us):
++ * Default 0 (disabled — live silicon showed broadcast memtimer expiry breaks
++ * 8-core cluster collapse); explicit opt-in clamps to [100..5000] us. */
 +#define TB376FC_PSCI_DEF_IPI_MIN_US            100U
 +#define TB376FC_PSCI_DEF_IPI_MAX_US            5000U
++#define TB376FC_PSCI_DEF_IPI_DEFAULT_US        0U
 +
-+/* XNU rtclock.o:_setPop(EndOfAllTime) clamps delta to 0x7fffffff (~89.47 s @ 24 MHz)
-+ * and stores cdp->rtcPop = now + 0x7fffffff (never EndOfAllTime / UINT64_MAX).
-+ * Treat any deadline >= 0x50000000 ticks (~55.92 s @ 24 MHz / ~69.9 s @ 19.2 MHz)
-+ * as timerless so idle cores do not spam memtimer MMIO re-arms. */
-+#define TB376FC_PSCI_4B2_TIMERLESS_DELTA_TICKS UINT64_C(0x50000000)
++/* S2Idle XNU timer coalescing user-idle level (stock timer_set_user_idle_level API):
++ * 128 doubles timer_call_slop() during S2Idle SLEEP; 0 restores active slop on wake. */
++#define TB376FC_PSCI_S2IDLE_USER_IDLE_LEVEL    128
++#define TB376FC_PSCI_AWAKE_USER_IDLE_LEVEL     0
++
++/* XNU rtclock.o:_setPop() clamps cdp->rtcPop to now + 0x7fffffff (~89.48 s @ 24 MHz),
++ * so cdp->rtcPop cannot distinguish a truly timerless core from a real long timer.
++ * Resolve the core's true unclamped deadline from XNU's rtclock_timer, idle_timer_deadline,
++ * and running_timers_deadline via tb376fc_psci_4b2_resolve_cpu_deadline() instead. */
 +
 +/* Self-test / probe result codes (0 = PASS, negative = fail-closed fallback to 4B-1) */
 +#define TB376FC_PSCI_MT_OK                     0
@@ -1634,7 +1640,7 @@ new file mode 100644
 +    uint64_t s2_sgi_src_mnt_snap;
 +    uint64_t s2_mt_sgi_snap;
 +    /* Opt-in S2Idle software deferred-IPI state & telemetry (+0 B __DATA!) */
-+    uint32_t def_ipi_us;         /* 0 = disabled (default); else clamped [100..5000] us */
++    uint32_t def_ipi_us;         /* 0 = disabled (default); else opt-in clamped [100..5000] us */
 +    uint32_t def_ipi_ticks;      /* mach_absolute_time ticks for def_ipi_us */
 +    uint32_t def_ipi_s2idle_active; /* 1 only inside S2Idle SLEEP (guarded under rt->lock!) */
 +    uint32_t def_ipi_pending_mask;  /* bitmask of CPUs with pending software deferred IPI */
@@ -1992,19 +1998,35 @@ new file mode 100644
 +    return (1U << ncpus) - 1U;
 +}
 +
++static inline uint64_t
++tb376fc_psci_4b2_resolve_cpu_deadline(
++    int rt_has_expired,
++    uint64_t rt_deadline,
++    uint64_t idle_deadline,
++    uint64_t run_deadline,
++    uint64_t end_of_all_time)
++{
++    uint64_t deadline = end_of_all_time;
++    if (rt_has_expired == 0 && rt_deadline > UINT64_C(0) && rt_deadline < deadline) {
++        deadline = rt_deadline;
++    }
++    if (idle_deadline > UINT64_C(0) && idle_deadline < deadline) {
++        deadline = idle_deadline;
++    }
++    if (run_deadline > UINT64_C(0) && run_deadline < deadline) {
++        deadline = run_deadline;
++    }
++    return deadline;
++}
++
 +static inline int
 +tb376fc_psci_4b2_is_timerless_pop(
 +    uint64_t now_mach,
 +    uint64_t cpu_pop,
 +    uint64_t end_of_all_time)
 +{
-+    if (cpu_pop == end_of_all_time) {
-+        return 1;
-+    }
-+    if (cpu_pop > now_mach && (cpu_pop - now_mach) >= TB376FC_PSCI_4B2_TIMERLESS_DELTA_TICKS) {
-+        return 1;
-+    }
-+    return 0;
++    (void)now_mach;
++    return (cpu_pop == end_of_all_time) ? 1 : 0;
 +}
 +
 +static inline uint32_t
@@ -2077,6 +2099,31 @@ new file mode 100644
 +        return TB376FC_PSCI_DEF_IPI_MAX_US;
 +    }
 +    return req_us;
++}
++
++static inline uint32_t
++tb376fc_psci_4b2_resolve_def_ipi_us(
++    uint32_t eff_mode,
++    int has_boot_arg,
++    uint32_t req_us)
++{
++    if (eff_mode < TB376FC_PSCI_IDLE_MODE_CPU0_PC) {
++        return 0U;
++    }
++    if (has_boot_arg != 0) {
++        return tb376fc_psci_4b2_clamp_def_ipi_us(req_us);
++    }
++    return (eff_mode >= TB376FC_PSCI_IDLE_MODE_CLUSTER_PD)
++        ? TB376FC_PSCI_DEF_IPI_DEFAULT_US
++        : 0U;
++}
++
++static inline int
++tb376fc_psci_4b2_s2idle_user_idle_level(uint32_t s2idle_sleep)
++{
++    return (s2idle_sleep != 0U)
++        ? TB376FC_PSCI_S2IDLE_USER_IDLE_LEVEL
++        : TB376FC_PSCI_AWAKE_USER_IDLE_LEVEL;
 +}
 +
 +/* Shared earliest-deadline recompute across BOTH collapsed CPUs and pending
@@ -2841,7 +2888,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  
  /**
   * On supported hardware, debuggable builds make the HID bits read-only
-@@ -372,6 +375,1986 @@
+@@ -372,6 +375,1998 @@ wfe_process_recommendation(void)
  	return ipending;
  }
  
@@ -2909,6 +2956,8 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
 +extern volatile uint32_t armcpu_core_sgi[TB376FC_PSCI_4B1_MAX_CPUS] __attribute__((weak_import));
 +extern uint32_t ml_timebase_scale_num;
 +extern uint32_t ml_timebase_scale_den;
++extern kern_return_t timer_set_user_idle_level(int ilevel);
++extern uint64_t running_timers_deadline(processor_t processor);
 +
 +/* Exported Stage 4B-1 telemetry counters (88 B total) */
 +volatile uint64_t tb376fc_psci_pc_ok = 0ULL;
@@ -4343,8 +4392,10 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
 +			if (cur_sleep != 0U) {
 +				tb376fc_psci_wake_attr_on_sleep();
 +				tb376fc_psci_def_ipi_on_s2idle_change(1U);
++				(void)timer_set_user_idle_level(tb376fc_psci_4b2_s2idle_user_idle_level(1U));
 +				tb376fc_psci_emit_status_log("sleep");
 +			} else {
++				(void)timer_set_user_idle_level(tb376fc_psci_4b2_s2idle_user_idle_level(0U));
 +				tb376fc_psci_def_ipi_on_s2idle_change(0U);
 +				tb376fc_psci_emit_status_log("wake");
 +				tb376fc_psci_wake_attr_on_wake();
@@ -4499,10 +4550,11 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
 +		nanoseconds_to_absolutetime(TB376FC_PSCI_4B2_L3OFF_MIN_RES_US * 1000ULL, &min_l3off_ticks);
 +		rt->min_l3off_ticks = (uint32_t)min_l3off_ticks;
 +
-+		if (PE_parse_boot_argn("tb376fc-psci-def-ipi-us", &req_def_us, sizeof(req_def_us)) &&
-+		    req_def_us != 0U) {
++		const int has_def_arg = PE_parse_boot_argn(
++		    "tb376fc-psci-def-ipi-us", &req_def_us, sizeof(req_def_us)) ? 1 : 0;
++		eff_def_ipi_us = tb376fc_psci_4b2_resolve_def_ipi_us(eff_mode, has_def_arg, req_def_us);
++		if (eff_def_ipi_us != 0U) {
 +			uint64_t def_ticks = 0ULL;
-+			eff_def_ipi_us = tb376fc_psci_4b2_clamp_def_ipi_us(req_def_us);
 +			nanoseconds_to_absolutetime((uint64_t)eff_def_ipi_us * 1000ULL, &def_ticks);
 +			rt->def_ipi_us = eff_def_ipi_us;
 +			rt->def_ipi_ticks = (uint32_t)def_ticks;
@@ -4572,7 +4624,14 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
 +	const int sigp_disabled = ((cdp->cpu_signal & SIGPdisabled) != 0) ? 1 : 0;
 +	const int irq_pending = (__builtin_arm_rsr64("ISR_EL1") != 0ULL) ? 1 : 0;
 +	const uint64_t now = mach_absolute_time();
-+	const uint64_t pop = cdp->rtcPop;
++	const uint64_t run_dl = running_timers_deadline(
++		PERCPU_GET_RELATIVE(processor, cpu_data, cdp));
++	const uint64_t pop = tb376fc_psci_4b2_resolve_cpu_deadline(
++		(int)cdp->rtclock_timer.has_expired,
++		cdp->rtclock_timer.deadline,
++		cdp->idle_timer_deadline,
++		run_dl,
++		EndOfAllTime);
 +	const uint64_t rem_ticks = (pop > now) ? (pop - now) : 0ULL;
 +
 +	uint64_t rem_us = 0ULL;
@@ -4828,7 +4887,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  void
  machine_idle(void)
  {
-@@ -384,13 +2367,29 @@
+@@ -384,13 +2379,29 @@ machine_idle(void)
  	 * May unmask and restore IRQ+FIQ mask.
  	 */
  	if (wfe_process_recommendation() == false) {
@@ -4863,7 +4922,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  }
  
  void
-@@ -496,9 +2495,15 @@
+@@ -496,9 +2507,15 @@ user_cont_hwclock_allowed(void)
   *
   */
  
@@ -4879,7 +4938,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  #if HAS_ACNTVCT
  	return USER_TIMEBASE_NOSPEC_APPLE;
  #elif HAS_APPLE_GENERIC_TIMER
-@@ -938,6 +2943,7 @@
+@@ -938,6 +2955,7 @@ void
  machine_signal_idle(
  	processor_t processor)
  {
@@ -4887,7 +4946,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  	cpu_signal(processor_to_cpu_datap(processor), SIGPnop, (void *)NULL, (void *)NULL);
  	KDBG_RELEASE(MACHDBG_CODE(DBG_MACH_SCHED, MACH_REMOTE_AST), processor->cpu_id, 0 /* nop */);
  }
-@@ -946,6 +2952,11 @@
+@@ -946,6 +2964,11 @@ void
  machine_signal_idle_deferred(
  	processor_t processor)
  {
@@ -4899,7 +4958,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  	cpu_signal_deferred(processor_to_cpu_datap(processor), SIGPdeferred);
  	KERNEL_DEBUG_CONSTANT_IST(KDEBUG_TRACE, MACHDBG_CODE(DBG_MACH_SCHED, MACH_REMOTE_DEFERRED_AST), processor->cpu_id, 0 /* nop */, 0, 0, 0);
  }
-@@ -954,6 +2965,11 @@
+@@ -954,6 +2977,11 @@ void
  machine_signal_idle_cancel(
  	processor_t processor)
  {
@@ -4911,7 +4970,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  	cpu_signal_cancel(processor_to_cpu_datap(processor), SIGPdeferred);
  	KERNEL_DEBUG_CONSTANT_IST(KDEBUG_TRACE, MACHDBG_CODE(DBG_MACH_SCHED, MACH_REMOTE_CANCEL_AST), processor->cpu_id, 0 /* nop */, 0, 0, 0);
  }
-@@ -1769,6 +3785,10 @@
+@@ -1769,6 +3797,10 @@ ml_processor_register(ml_processor_info_t *in_processor_info,
  	processor_boot(processor);
  #endif /* !USE_APPLEARMSMP */
  
@@ -4922,7 +4981,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  	return KERN_SUCCESS;
  }
  
-@@ -1802,6 +3822,7 @@
+@@ -1802,6 +3834,7 @@ cause_ast_check(
  	assert(processor != PROCESSOR_NULL);
  
  	if (current_processor() != processor) {
@@ -4930,7 +4989,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  		cpu_signal(processor_to_cpu_datap(processor), SIGPast, (void *)NULL, (void *)NULL);
  		KDBG_RELEASE(MACHDBG_CODE(DBG_MACH_SCHED, MACH_REMOTE_AST), processor->cpu_id, 1 /* ast */);
  	}
-@@ -1815,6 +3836,7 @@
+@@ -1815,6 +3848,7 @@ void
  cause_maintenance_ipi(int cpu)
  {
  	if (cpu != cpu_number()) {
@@ -4938,10 +4997,11 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  		cpu_signal(CpuDataEntries[cpu].cpu_data_vaddr, SIGPMaintenance, NULL, NULL);
  	}
  }
-@@ -2466,20 +4488,83 @@
+@@ -2465,6 +4499,61 @@ ml_interrupt_prewarm(__unused uint64_t deadline)
+ #define KERNEL_CNTKCTL_EL1   "CNTKCTL_EL1"
  #endif
  
- /*
++/*
 + * The timebase is the architected counter scaled by num/den (pe_identify_machine.c, timebase-hz): 24 MHz over a
 + * 19.2 MHz counter is 5/4. Every kernel read of the counter goes through timebase_from_counter, a decrementer value is converted
 + * back to counter ticks, and userspace takes the timebase through the mach_absolute_time trap (user_timebase_type).
@@ -4996,10 +5056,10 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
 +	return ticks / num;
 +}
 +
-+/*
+ /*
   * Assumes fiq, irq disabled.
   */
- void
+@@ -2472,14 +4561,22 @@ void
  ml_set_decrementer(uint32_t dec_value)
  {
  	cpu_data_t      *cdp = getCpuDatap();
@@ -5024,7 +5084,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  	}
  }
  
-@@ -2490,7 +4575,7 @@
+@@ -2490,7 +4587,7 @@ ml_set_decrementer(uint32_t dec_value)
  static inline uint64_t
  speculative_timebase(void)
  {
@@ -5033,7 +5093,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  }
  
  /**
-@@ -2502,7 +4587,7 @@
+@@ -2502,7 +4599,7 @@ static inline uint64_t
  nonspeculative_timebase(void)
  {
  #if   __ARM_ARCH_8_6__
@@ -5042,7 +5102,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  #else
  	// ISB required by ARMV7C.b section B8.1.2 & ARMv8 section D6.1.2
  	// "Reads of CNT[PV]CT[_EL0] can occur speculatively and out of order relative
-@@ -2619,6 +4704,11 @@
+@@ -2619,6 +4716,11 @@ ml_get_decrementer(void)
  		assert(wide_val == (uint64_t)dec);
  	}
  
@@ -5054,7 +5114,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  	return dec;
  }
  
-@@ -2685,7 +4775,8 @@
+@@ -2685,7 +4787,8 @@ _enable_timebase_event_stream(uint32_t bit_index)
  	 * If the SOC supports it (and it isn't broken), enable
  	 * EL0 access to the timebase registers.
  	 */
