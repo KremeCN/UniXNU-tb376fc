@@ -1250,6 +1250,99 @@ int tb376fc_audio_gpr_tx_recv(void *out_buf, uint32_t out_cap, uint32_t *out_len
 int tb376fc_audio_lpass_smmu_map_dma(uint64_t pa, uint32_t bytes, uint32_t *out_iova);
 int tb376fc_audio_lpass_smmu_unmap_dma(uint32_t iova, uint32_t bytes);
 
+/* Event-driven Wi-Fi WLFW bringup stagger helper (bounded by delayMs cap + safe post-Wi-Fi settle) */
+#define TB376FC_AUDIO_WIFI_STAGGER_POLL_MS   UINT32_C(50)
+#define TB376FC_AUDIO_WIFI_STAGGER_SETTLE_MS UINT32_C(250)
+
+typedef struct Tb376fcAudioWifiStaggerState {
+    uint32_t rem_delay_ms;
+    uint32_t settle_rem_ms;
+    uint32_t slept_ms;
+    bool     wifi_coex;
+    bool     settle_armed;
+} Tb376fcAudioWifiStaggerState;
+
+static inline void tb376fc_audio_wifi_stagger_init(
+    Tb376fcAudioWifiStaggerState *st,
+    bool wifi_coex,
+    uint32_t rem_delay_ms) {
+    if (!st) return;
+    st->rem_delay_ms = rem_delay_ms;
+    st->settle_rem_ms = 0u;
+    st->slept_ms = 0u;
+    st->wifi_coex = wifi_coex;
+    st->settle_armed = false;
+}
+
+static inline uint32_t tb376fc_audio_wifi_stagger_next_sleep_ms(
+    Tb376fcAudioWifiStaggerState *st,
+    bool wifi_stage1_done) {
+    if (!st || st->rem_delay_ms == 0u) {
+        return 0u;
+    }
+    if (st->wifi_coex && wifi_stage1_done && !st->settle_armed) {
+        st->settle_armed = true;
+        st->settle_rem_ms = (st->rem_delay_ms < TB376FC_AUDIO_WIFI_STAGGER_SETTLE_MS)
+            ? st->rem_delay_ms
+            : TB376FC_AUDIO_WIFI_STAGGER_SETTLE_MS;
+    }
+    uint32_t step = 0u;
+    if (st->settle_armed) {
+        if (st->settle_rem_ms == 0u) {
+            return 0u;
+        }
+        step = (st->settle_rem_ms < TB376FC_AUDIO_WIFI_STAGGER_POLL_MS)
+            ? st->settle_rem_ms
+            : TB376FC_AUDIO_WIFI_STAGGER_POLL_MS;
+        st->settle_rem_ms -= step;
+    } else {
+        step = (st->rem_delay_ms < TB376FC_AUDIO_WIFI_STAGGER_POLL_MS)
+            ? st->rem_delay_ms
+            : TB376FC_AUDIO_WIFI_STAGGER_POLL_MS;
+    }
+    st->rem_delay_ms = (st->rem_delay_ms > step) ? (st->rem_delay_ms - step) : 0u;
+    st->slept_ms += step;
+    return step;
+}
+
+/*
+ * Explicit hardware settle after Stage-A1 ADSP GLINK open (before firing the
+ * first APM_CMD_GET_SPF_STATE packet) plus bounded retry policy so an early
+ * pre-registration GPR drop (-7 timeout) retries cleanly instead of falling
+ * back permanently to no-PAS mode.
+ */
+#define TB376FC_AUDIO_ADSP_GPR_SETTLE_MS         UINT32_C(250)
+#define TB376FC_AUDIO_SPF_GET_STATE_MAX_RETRIES  UINT32_C(8)
+#define TB376FC_AUDIO_SPF_GET_STATE_EARLY_POLLS  UINT32_C(250)
+
+static inline uint32_t tb376fc_audio_spf_get_state_probe_polls(
+    uint32_t max_polls,
+    uint32_t retry,
+    uint32_t max_retries) {
+    if (max_polls == 0u) return 0u;
+    if (retry + 1u < max_retries && max_polls > TB376FC_AUDIO_SPF_GET_STATE_EARLY_POLLS) {
+        return TB376FC_AUDIO_SPF_GET_STATE_EARLY_POLLS;
+    }
+    return max_polls;
+}
+
+static inline bool tb376fc_audio_spf_get_state_should_retry(
+    int rc,
+    uint32_t spf_state_val,
+    uint32_t retry,
+    uint32_t max_retries) {
+    if (retry + 1u >= max_retries) {
+        return false;
+    }
+    if (rc == TB376FC_AUDIO_ERR_SPF_STATE && spf_state_val == 0u) {
+        return true;
+    }
+    if (rc == TB376FC_AUDIO_ERR_TIMEOUT) {
+        return true;
+    }
+    return false;
+}
+
 #ifdef __cplusplus
 }
 #endif

@@ -50,6 +50,7 @@ extern volatile uint32_t tb376fc_pwr_update_count __attribute__((weak_import));
 extern volatile uint32_t tb376fc_usb_connected __attribute__((weak_import));
 extern volatile uint32_t tb376fc_usb_configured __attribute__((weak_import));
 extern volatile uint32_t tb376fc_imu_last_orient __attribute__((weak_import));
+extern volatile uint32_t tb376fc_wifi_stage1_done __attribute__((weak_import));
 
 extern int tb376fc_audio_aw_power_on_step_paced(
     const Tb376fcAudioHwOps *ops,
@@ -422,7 +423,9 @@ static bool rtStepLog(AudioRuntime *rt, uint32_t stepId, const char *desc, uint6
     IOLog("[tb376fc-audio] step=%u %s a0=0x%llx a1=0x%llx\n",
           static_cast<unsigned>(stepId), desc ? desc : "?",
           static_cast<unsigned long long>(a0), static_cast<unsigned long long>(a1));
-    IOSleep(80u);
+    if (rt && rt->maxStep != 0u) {
+        IOSleep(80u);
+    }
     return true;
 }
 
@@ -915,7 +918,9 @@ static bool voteAdspRpmhRails(AudioRuntime *rt) {
     }
     IOLog("[tb376fc-audio] step=8a rpmh_vote arc=%u bcm=%u cx=%u\n",
           okArc ? 1u : 0u, okBcm ? 1u : 0u, static_cast<unsigned>(cxLvl));
-    IOSleep(80u);
+    if (rt && rt->maxStep != 0u) {
+        IOSleep(80u);
+    }
     return okArc && okBcm;
 }
 
@@ -962,7 +967,9 @@ static void sendAossQmpAdspOn(const Tb376fcIpc2MmioOps *ipcMmio) {
     IOLog("[tb376fc-audio] step=8b aoss_qmp magic=0x%x sz=0x%x off=0x%x ack=%u\n",
           static_cast<unsigned>(magic), static_cast<unsigned>(mboxSize),
           static_cast<unsigned>(mboxOff), ackOk ? 1u : 0u);
-    IOSleep(80u);
+    if (gAudioRt.maxStep != 0u) {
+        IOSleep(80u);
+    }
 }
 
 static int xnuAdspPowerAndQmpVoteCb(void *raw) {
@@ -993,7 +1000,9 @@ static int xnuEarlyLpiMuxCb(void *raw) {
     IOLog("[tb376fc-audio] step=15c early_lpi_mux rc=%d tlmm144=(0x%x->0x%x) lpi_gpio6=(0x%x->0x%x)\n",
           rc, static_cast<unsigned>(t144Pre), static_cast<unsigned>(t144Post),
           static_cast<unsigned>(g6Pre), static_cast<unsigned>(g6Post));
-    IOSleep(40u);
+    if (rt->maxStep != 0u) {
+        IOSleep(40u);
+    }
     return rc;
 }
 
@@ -1157,7 +1166,9 @@ static __attribute__((noinline)) int initAndProgramAudioSmmuCb11(
           static_cast<unsigned long long>(rt->spf.dma_iova32),
           static_cast<unsigned long long>(rt->dmaBuf.pa),
           static_cast<unsigned>(sgfsr), static_cast<unsigned>(cbFsr));
-    IOSleep(80u);
+    if (rt->maxStep != 0u) {
+        IOSleep(80u);
+    }
     return rc;
 }
 
@@ -1203,7 +1214,9 @@ static int runStageA1AndA2Bringup(AudioRuntime *rt) {
                   static_cast<unsigned>(adspPart.size),
                   static_cast<unsigned>(adspPart.offset_free_uncached),
                   static_cast<unsigned>(adspPart.offset_free_cached));
-            IOSleep(80u);
+            if (rt->maxStep != 0u) {
+                IOSleep(80u);
+            }
 
             Tb376fcIpc2SmemSlice s478{}, s479{}, s480{};
             const bool glinkExisted =
@@ -1305,7 +1318,8 @@ static int runStageA1AndA2Bringup(AudioRuntime *rt) {
                       static_cast<unsigned>(rt->a1Res.adsp_holes_skipped),
                       static_cast<unsigned>(rt->a1Res.smp2p.slave_bits),
                       static_cast<unsigned>(rt->a1Res.glink_gpr_lcid));
-                IOSleep(80u);
+                /* Allow ADSP GPR/APM to finish registering its RX callback after GLINK open. */
+                IOSleep(TB376FC_AUDIO_ADSP_GPR_SETTLE_MS);
 
                 if (!rtStepLog(rt, 15u, "smmu_cb11_and_spf_start", 0u, 0u)) {
                     rt->a1Res.stopped_by_max_step = true;
@@ -1357,7 +1371,9 @@ static int runStageA1AndA2Bringup(AudioRuntime *rt) {
                           static_cast<int>(rt->spf.wr_mf_cfg_rc), static_cast<int>(rt->spf.wr_mf_cmd_rc),
                           static_cast<unsigned>(txTail), static_cast<unsigned>(txHead),
                           static_cast<unsigned>(rxTail), static_cast<unsigned>(rxHead));
-                    IOSleep(80u);
+                    if (rt->maxStep != 0u) {
+                        IOSleep(80u);
+                    }
                 }
             }
         }
@@ -1403,7 +1419,9 @@ static int runStageA1AndA2Bringup(AudioRuntime *rt) {
             IOLog("[tb376fc-audio] step=16a tlmm144=(0x%x->0x%x) lpi_gpio6=(0x%x->0x%x)\n",
                   static_cast<unsigned>(t144Pre), static_cast<unsigned>(t144Post),
                   static_cast<unsigned>(g6Pre), static_cast<unsigned>(g6Post));
-            IOSleep(80u);
+            if (rt->maxStep != 0u) {
+                IOSleep(80u);
+            }
         }
     }
 
@@ -1436,7 +1454,9 @@ static int runStageA1AndA2Bringup(AudioRuntime *rt) {
     IOLog("[tb376fc-audio] step=17a aw88461_ok mask=0x%x ufs_acf=%u aw_ctrl=0x%04x\n",
           static_cast<unsigned>(rt->awState.verified_mask), usedUfsAcf ? 1u : 0u,
           static_cast<unsigned>(rt->awInitSysctrl));
-    IOSleep(80u);
+    if (rt->maxStep != 0u) {
+        IOSleep(80u);
+    }
     tb376fc_audio_stage = static_cast<uint32_t>(
         rt->noPasFallback ? TB376FC_AUDIO_STAGE_A2_NOPAS_OK : TB376FC_AUDIO_STAGE_A2_AW_INIT);
     rt->stageA2Done = true;
@@ -1501,7 +1521,9 @@ static int runStageA1AndA2Bringup(AudioRuntime *rt) {
               static_cast<unsigned>(rt->spf.last_rx_word1),
               static_cast<unsigned>(sgfsr), static_cast<unsigned>(cbFsr),
               static_cast<unsigned long long>(cbFar));
-        IOSleep(80u);
+        if (rt->maxStep != 0u) {
+            IOSleep(80u);
+        }
         if (sgfsr != 0u || tb376fc_ipc2_smmu_fsr_has_fault(cbFsr)) {
             (void)__atomic_fetch_add(&tb376fc_audio_smmu_faults, 1u, __ATOMIC_RELAXED);
             rt->noPasFallback = true;
@@ -1531,7 +1553,9 @@ static int runStageA1AndA2Bringup(AudioRuntime *rt) {
                   static_cast<unsigned>(rt->spfDiag.done_count),
                   static_cast<unsigned>(rt->spfDiag.done_err_count),
                   static_cast<unsigned>(rt->spfDiag.done_ooo_count));
-            IOSleep(40u);
+            if (rt->maxStep != 0u) {
+                IOSleep(40u);
+            }
         }
     }
 
@@ -1543,7 +1567,9 @@ static int runStageA1AndA2Bringup(AudioRuntime *rt) {
           static_cast<unsigned>(rt->spf.apm_port), static_cast<unsigned>(rt->spf.prm_port),
           static_cast<unsigned long long>(rt->spf.dma_iova32),
           static_cast<unsigned>(tb376fc_audio_ioaudio2_registered));
-    IOSleep(80u);
+    if (rt->maxStep != 0u) {
+        IOSleep(80u);
+    }
     return TB376FC_AUDIO_OK;
 }
 
@@ -2248,14 +2274,25 @@ static void audioWorkerThread(void *, wait_result_t) {
           gAudioRt.spk4Enabled ? 1u : 0u,
           static_cast<unsigned>(delayMs), static_cast<unsigned>(wifiArg),
           static_cast<unsigned>(gAudioRt.ticksPerFrame48k));
-    IOSleep(80u);
+    if (gAudioRt.maxStep != 0u) {
+        IOSleep(80u);
+    }
     if (delayMs > 2500u) {
-        uint32_t remDelay = delayMs - 2500u;
-        while (remDelay > 0u && !__atomic_load_n(&gAudioRt.stopRequested, __ATOMIC_ACQUIRE)) {
-            const uint32_t step = (remDelay < 50u) ? remDelay : 50u;
+        Tb376fcAudioWifiStaggerState stag;
+        tb376fc_audio_wifi_stagger_init(&stag, wifiArg != 0u, delayMs - 2500u);
+        while (!__atomic_load_n(&gAudioRt.stopRequested, __ATOMIC_ACQUIRE)) {
+            const bool wifiDone = (&tb376fc_wifi_stage1_done != nullptr) &&
+                (__atomic_load_n(&tb376fc_wifi_stage1_done, __ATOMIC_ACQUIRE) != 0u);
+            const uint32_t step = tb376fc_audio_wifi_stagger_next_sleep_ms(&stag, wifiDone);
+            if (step == 0u) {
+                break;
+            }
             IOSleep(step);
-            remDelay -= step;
         }
+        IOLog("[tb376fc-audio] stagger done slept=%ums cap=%ums wifi_done=%u\n",
+              static_cast<unsigned>(stag.slept_ms),
+              static_cast<unsigned>(delayMs - 2500u),
+              stag.settle_armed ? 1u : 0u);
     }
     if (__atomic_load_n(&gAudioRt.stopRequested, __ATOMIC_ACQUIRE)) {
         __atomic_store_n(&gAudioRt.workerRunning, 0u, __ATOMIC_RELEASE);

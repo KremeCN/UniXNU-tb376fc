@@ -112,6 +112,7 @@ volatile uint32_t tb376fc_wifi_wlfw_state = 0u;
 volatile uint32_t tb376fc_wifi_scan_ap_count = 0u;
 volatile uint32_t tb376fc_wifi_smmu_cb10_fsr = 0u;
 volatile uint32_t tb376fc_wifi_smmu_sgfsr = 0u;
+volatile uint32_t tb376fc_wifi_stage1_done = 0u;
 }
 
 namespace {
@@ -455,7 +456,9 @@ static bool wcnStepGateAndFlush(uint32_t step, uint32_t max_step, const char *de
         return false;
     }
     IOLog("[tb376fc-wifi] step=%u %s\n", step, desc ? desc : "");
-    IOSleep(80);
+    if (max_step != 0u) {
+        IOSleep(80);
+    }
     return true;
 }
 
@@ -6630,6 +6633,20 @@ static void wrapNoTcsrMmioOps(const Tb376fcIpc2MmioOps *raw, Tb376fcIpc2MmioOps 
 }
 
 static void wifiDrvWorkerBody(void) {
+    /* Signal tb376fc_wifi_stage1_done once WLFW RPMh/QMP/PAS bringup completes (or on any
+     * early exit) so Audio's event-driven stagger never waits beyond Wi-Fi WLFW init. */
+    struct WifiStage1DoneGuard {
+        bool signaled;
+        WifiStage1DoneGuard() : signaled(false) {}
+        void signal() {
+            if (!signaled) {
+                signaled = true;
+                __atomic_store_n(&tb376fc_wifi_stage1_done, 1u, __ATOMIC_RELEASE);
+            }
+        }
+        ~WifiStage1DoneGuard() { signal(); }
+    } stage1DoneGuard;
+
     /* Wait 2.5s for 05ac:12a8 USB console, then ALWAYS start Wi-Fi first (overridable via
      * tb376fc-wifi-delay-ms=N). Silicon bringup proved clean WPSS PAS + WLFW/CE init before
      * Audio touches APPS_RSC/AOP_QMP/CB11; Audio staggers behind Wi-Fi when both are active. */
@@ -6644,7 +6661,9 @@ static void wifiDrvWorkerBody(void) {
     uint32_t step = 0u;
     IOLog("[tb376fc-wifi] worker starting mode=%u max_step=%u delay_ms=%u\n",
           static_cast<uint32_t>(mode), maxStep, delayMs);
-    IOSleep(80);
+    if (maxStep != 0u) {
+        IOSleep(80);
+    }
 
     /* 1) Wait up to 8s for UFS SHNGFW01 container + QCOM IPC2 foundation */
     for (uint32_t i = 0u; i < 160u && tb376fc_ufs_fw_ready() == 0; ++i) {
@@ -6801,7 +6820,9 @@ static void wifiDrvWorkerBody(void) {
     IOLog("[tb376fc-wifi] smem_wpss_part rc=%d valid=%u off=0x%x sz=0x%x unc=0x%x cac=0x%x\n",
           wpPartRc, wpssPart.valid ? 1u : 0u, wpssPart.offset, wpssPart.size,
           wpssPart.offset_free_uncached, wpssPart.offset_free_cached);
-    IOSleep(80);
+    if (maxStep != 0u) {
+        IOSleep(80);
+    }
     if (wpPartRc != TB376FC_IPC2_OK || !wpssPart.valid) {
         IOLog("[tb376fc-wifi] WPSS private SMEM partition missing — refusing global heap write\n");
         IOSleep(80);
@@ -6864,7 +6885,9 @@ static void wifiDrvWorkerBody(void) {
     }
     IOLog("[tb376fc-wifi] WPSS PAS (pas_id=6) auth_and_reset OK! loaded_segs=%u bridge=%u up=%llums\n",
           loadedSegs, shmBridgeActive ? 1u : 0u, static_cast<unsigned long long>(wifiNowMs()));
-    IOSleep(80);
+    if (maxStep != 0u) {
+        IOSleep(80);
+    }
 
     /* 7) Poll inbound (617) "slave-kernel" ready (bit 1) — NEVER set master-kernel bit 0 (STOP)! */
     if (!wcnStepGateAndFlush(++step, maxStep, "SMP2P wait WPSS slave-kernel READY (in=617)")) {
@@ -6906,7 +6929,9 @@ static void wifiDrvWorkerBody(void) {
         shmBridgeActive = false;
     }
     IOLog("[tb376fc-wifi] WPSS SMP2P slave_ready=%u bits=0x%x\n", slaveReady ? 1u : 0u, lastSlaveBits);
-    IOSleep(80);
+    if (maxStep != 0u) {
+        IOSleep(80);
+    }
 
     /* 8) Open GLINK "IPCRTR" (remote=13, ipcc_client=0x18) + run QMI WLFW -> MISSION */
     if (!wcnStepGateAndFlush(++step, maxStep, "GLINK IPCRTR + QRTR + QMI WLFW (0x45) -> MISSION")) {
@@ -6961,6 +6986,8 @@ static void wifiDrvWorkerBody(void) {
             cleanupWins(); tb376fc_wifi_last_rc = TB376FC_WIFI_OK; return;
         }
         assertWcnSocWake(smpIn.virt, smpIn.size, smpOut.virt, smpOut.size, ipcMmio, &gGlinkQrtr, &gWlfw);
+        /* WLFW RPMh/AOP_QMP/PAS/QMI bringup + wlan_soc_wake complete: safe for Audio ADSP bringup! */
+        stage1DoneGuard.signal();
         const uint64_t barPa = (gWlfw.dev_info.bar_pa != 0ull) ? gWlfw.dev_info.bar_pa : TB376FC_WIFI_NON_SEC_BAR_PA;
         const uint64_t barSz = (gWlfw.dev_info.bar_size >= TB376FC_WIFI_NON_SEC_BAR_SIZE)
                                    ? gWlfw.dev_info.bar_size
@@ -6990,6 +7017,7 @@ static void wifiDrvWorkerBody(void) {
         tb376fc_wifi_smmu_cb10_fsr = cbFsr;
     }
 
+    stage1DoneGuard.signal();
     if (mode >= TB376FC_WIFI_MODE_STAGE3) {
         attachWifiEn1Interface(gWmi.sta_mac);
     }
@@ -7000,7 +7028,9 @@ static void wifiDrvWorkerBody(void) {
     tb376fc_wifi_last_rc = rc;
     IOLog("[tb376fc-wifi] complete rc=%d scan_aps=%u cb10_fsr=0x%x sgfsr=0x%x\n",
           rc, gScanTbl.count, cbFsr, sgfsr);
-    IOSleep(80);
+    if (maxStep != 0u) {
+        IOSleep(80);
+    }
 }
 
 static void wifiDrvWorkerThread(void * /*arg*/, int /*wait_res*/) {
@@ -7067,10 +7097,12 @@ extern "C" int tb376fc_wifi_start(void) {
     const Tb376fcWifiBootMode mode = queryLiveBootMode();
     tb376fc_wifi_boot_mode = static_cast<uint32_t>(mode);
     if (mode == TB376FC_WIFI_MODE_OFF) {
+        __atomic_store_n(&tb376fc_wifi_stage1_done, 1u, __ATOMIC_RELEASE);
         tb376fc_wifi_last_rc = TB376FC_WIFI_ERR_DISABLED;
         return TB376FC_WIFI_ERR_DISABLED;
     }
     if (mode == TB376FC_WIFI_MODE_PROBE) {
+        __atomic_store_n(&tb376fc_wifi_stage1_done, 1u, __ATOMIC_RELEASE);
         return tb376fc_wifi_probe();
     }
     if (__atomic_exchange_n(&gStartOnce, 1u, __ATOMIC_ACQ_REL) != 0u) {
@@ -7088,6 +7120,7 @@ extern "C" int tb376fc_wifi_start(void) {
     }
     thread_t thr = nullptr;
     if (kernel_thread_start(wifiDrvWorkerThread, nullptr, &thr) != KERN_SUCCESS) {
+        __atomic_store_n(&tb376fc_wifi_stage1_done, 1u, __ATOMIC_RELEASE);
         tb376fc_wifi_last_rc = TB376FC_WIFI_ERR_NOT_READY;
         return TB376FC_WIFI_ERR_NOT_READY;
     }

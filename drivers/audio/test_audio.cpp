@@ -2440,6 +2440,99 @@ static void suite15_dp_audio_gpr_3way_demux(void) {
     }
 }
 
+static void suite16_wifi_stage1_event_stagger(void) {
+    /* 1) Early Wi-Fi WLFW bringup completion triggers 250 ms settle and avoids full 6000 ms wait */
+    {
+        Tb376fcAudioWifiStaggerState st;
+        tb376fc_audio_wifi_stagger_init(&st, true, 6000u);
+        uint32_t total = 0u;
+        uint32_t iters = 0u;
+        while (iters < 400u) {
+            const bool wifiDone = (total >= 1400u);
+            const uint32_t step = tb376fc_audio_wifi_stagger_next_sleep_ms(&st, wifiDone);
+            if (step == 0u) break;
+            CHECK(step <= TB376FC_AUDIO_WIFI_STAGGER_POLL_MS);
+            total += step;
+            ++iters;
+        }
+        CHECK(st.settle_armed);
+        CHECK(total == 1400u + TB376FC_AUDIO_WIFI_STAGGER_SETTLE_MS);
+        CHECK(st.slept_ms == total);
+    }
+    /* 2) Settle window is strictly bounded by remaining delay cap */
+    {
+        Tb376fcAudioWifiStaggerState st;
+        tb376fc_audio_wifi_stagger_init(&st, true, 6000u);
+        uint32_t total = 0u;
+        while (true) {
+            const bool wifiDone = (total >= 5900u);
+            const uint32_t step = tb376fc_audio_wifi_stagger_next_sleep_ms(&st, wifiDone);
+            if (step == 0u) break;
+            total += step;
+        }
+        CHECK(st.settle_armed);
+        CHECK(total == 6000u);
+        CHECK(st.rem_delay_ms == 0u);
+    }
+    /* 3) Timeout cap fallback when Wi-Fi never completes */
+    {
+        Tb376fcAudioWifiStaggerState st;
+        tb376fc_audio_wifi_stagger_init(&st, true, 6000u);
+        uint32_t total = 0u;
+        while (true) {
+            const uint32_t step = tb376fc_audio_wifi_stagger_next_sleep_ms(&st, false);
+            if (step == 0u) break;
+            total += step;
+        }
+        CHECK(!st.settle_armed);
+        CHECK(total == 6000u);
+    }
+    /* 4) Non-Wi-Fi explicit delay honors full rem_delay_ms even if wifi_stage1_done is true */
+    {
+        Tb376fcAudioWifiStaggerState st;
+        tb376fc_audio_wifi_stagger_init(&st, false, 1500u);
+        uint32_t total = 0u;
+        while (true) {
+            const uint32_t step = tb376fc_audio_wifi_stagger_next_sleep_ms(&st, true);
+            if (step == 0u) break;
+            total += step;
+        }
+        CHECK(!st.settle_armed);
+        CHECK(total == 1500u);
+    }
+    /* 5) Zero delay and null safety */
+    {
+        Tb376fcAudioWifiStaggerState st;
+        tb376fc_audio_wifi_stagger_init(&st, true, 0u);
+        CHECK(tb376fc_audio_wifi_stagger_next_sleep_ms(&st, false) == 0u);
+        CHECK(tb376fc_audio_wifi_stagger_next_sleep_ms(nullptr, true) == 0u);
+    }
+}
+
+// ============================================================================
+// Suite 17: SPF GET_SPF_STATE Timeout Retry & Probe Budget
+// ============================================================================
+static void suite17_spf_get_state_timeout_retry(void) {
+    CHECK(TB376FC_AUDIO_ADSP_GPR_SETTLE_MS >= 200u);
+    CHECK(TB376FC_AUDIO_SPF_GET_STATE_MAX_RETRIES == 8u);
+    /* Early probes cap wait at 250 polls (500 ms @ 2 ms) so an early dropped GPR packet recovers fast. */
+    CHECK(tb376fc_audio_spf_get_state_probe_polls(1000u, 0u, 8u) == 250u);
+    CHECK(tb376fc_audio_spf_get_state_probe_polls(1000u, 6u, 8u) == 250u);
+    /* Final attempt receives the full caller poll budget. */
+    CHECK(tb376fc_audio_spf_get_state_probe_polls(1000u, 7u, 8u) == 1000u);
+    CHECK(tb376fc_audio_spf_get_state_probe_polls(100u, 0u, 8u) == 100u);
+    CHECK(tb376fc_audio_spf_get_state_probe_polls(0u, 0u, 8u) == 0u);
+
+    /* Retries on both early GPR timeout (-7) and APM state==0, stops at max_retries or fatal error. */
+    CHECK(tb376fc_audio_spf_get_state_should_retry(TB376FC_AUDIO_ERR_TIMEOUT, 0u, 0u, 8u));
+    CHECK(tb376fc_audio_spf_get_state_should_retry(TB376FC_AUDIO_ERR_TIMEOUT, 0u, 6u, 8u));
+    CHECK(!tb376fc_audio_spf_get_state_should_retry(TB376FC_AUDIO_ERR_TIMEOUT, 0u, 7u, 8u));
+    CHECK(tb376fc_audio_spf_get_state_should_retry(TB376FC_AUDIO_ERR_SPF_STATE, 0u, 0u, 8u));
+    CHECK(!tb376fc_audio_spf_get_state_should_retry(TB376FC_AUDIO_ERR_SPF_STATE, 1u, 0u, 8u));
+    CHECK(!tb376fc_audio_spf_get_state_should_retry(TB376FC_AUDIO_ERR_MMIO, 0u, 0u, 8u));
+    CHECK(!tb376fc_audio_spf_get_state_should_retry(TB376FC_AUDIO_OK, 1u, 0u, 8u));
+}
+
 int main(void) {
     suite1_aud_sleep_01_backoff_and_wake();
     suite2_aud_ramp_01_all4_sysst_and_hw_mute();
@@ -2456,11 +2549,13 @@ int main(void) {
     suite13_v9_paced_aw_unmute_and_audt_tap();
     suite14_v10_downstream_spf_lifecycle_and_diag();
     suite15_dp_audio_gpr_3way_demux();
+    suite16_wifi_stage1_event_stagger();
+    suite17_spf_get_state_timeout_retry();
     std::printf(
-        "[tb376fc-audio-test] PASS: 15/15 suites (%u assertions) — AUD-SLEEP-01, AUD-RAMP-01, "
+        "[tb376fc-audio-test] PASS: 17/17 suites (%u assertions) — AUD-SLEEP-01, AUD-RAMP-01, "
         "AUD-POP-01, ch_nz[4]/tdm_nz[4], AUD-ORIENT-01, AUD-ZT-01, v8 trace, "
         "v9 paced AW88461/AUDT tap, v10 SPF EOS/STOP/FLUSH/RESUME + DONE_V2 + AW88461 diag, "
-        "3-way DP GPR demux + RPMh hold\n",
+        "3-way DP GPR demux + RPMh hold, Wi-Fi WLFW event stagger, SPF timeout retry\n",
         static_cast<unsigned>(gChecks));
     return 0;
 }

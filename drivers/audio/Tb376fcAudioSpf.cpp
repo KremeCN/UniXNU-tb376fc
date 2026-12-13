@@ -1185,15 +1185,18 @@ extern "C" int tb376fc_audio_spf_session_open_and_start(
     /* 1. APM_CMD_GET_SPF_STATE: exact spf_core_dlkm.ko wire packet (src=0x3 spf_core, dst=0x1 APM)! */
     sess->last_step = 1u;
     sess->apm_port = TB376FC_AUDIO_GPR_PORT_APM_PRIMARY;
-    for (uint32_t retry = 0u; retry < 8u; ++retry) {
+    for (uint32_t retry = 0u; retry < TB376FC_AUDIO_SPF_GET_STATE_MAX_RETRIES; ++retry) {
         rc = tb376fc_audio_spf_build_get_state(
             TB376FC_AUDIO_GPR_PORT_APM_PRIMARY, TB376FC_AUDIO_GPR_PORT_SPF_CORE,
             sess->next_token++, pkt, sizeof(pkt), &len);
         if (rc != TB376FC_AUDIO_OK) return rc;
-        rc = runSpfCmdSync(sess, pkt, len, TB376FC_AUDIO_APM_RSP_GET_SPF_STATE, max_polls, poll_delay_us);
+        const uint32_t probe_polls = tb376fc_audio_spf_get_state_probe_polls(
+            max_polls, retry, TB376FC_AUDIO_SPF_GET_STATE_MAX_RETRIES);
+        rc = runSpfCmdSync(sess, pkt, len, TB376FC_AUDIO_APM_RSP_GET_SPF_STATE, probe_polls, poll_delay_us);
         if (rc == TB376FC_AUDIO_OK) break;
-        if (rc == TB376FC_AUDIO_ERR_SPF_STATE && sess->spf_state_val == 0u) {
-            /* Match spf_core_is_apm_ready:0xf0: sleep 50ms while SPF finishes internal boot */
+        if (tb376fc_audio_spf_get_state_should_retry(
+                rc, sess->spf_state_val, retry, TB376FC_AUDIO_SPF_GET_STATE_MAX_RETRIES)) {
+            /* Match spf_core_is_apm_ready:0xf0: sleep 50ms while SPF/APM finishes GPR registration */
             if (sess->ipc_mmio && sess->ipc_mmio->udelay) {
                 sess->ipc_mmio->udelay(sess->ipc_mmio->ctx, 50000u);
             }
