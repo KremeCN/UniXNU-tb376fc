@@ -155,6 +155,7 @@ PROD_FORBIDDEN_TEST_KEYS: tuple[str, ...] = (
     "tb376fc-imu-test-rot",
     "tb376fc-touch-sim",
     "tb376fc-touch-bench",
+    "tb376fc-touch-mt-selftest",
     "tb376fc-settings-bench",
     "tb376fc-s2idle-test",
     "tb376fc-swap-test",

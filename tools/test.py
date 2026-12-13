@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Unified host test, header syntax, and repository hygiene runner for UniXNU-tb376fc.
 
-Compiles and executes all 47 standalone driver ASan+UBSan suites, strict ISO C11/C++17
+Compiles and executes all 48 standalone driver ASan+UBSan suites, strict ISO C11/C++17
 header checks, and repository hygiene gates strictly inside a temporary directory
 (leaving zero build artifacts in the working tree).
 """
@@ -184,6 +184,8 @@ def _build_registry() -> list[SuiteSpec]:
                 '#include "Tb376fcTapWake.h"\n'
                 '#include "Tb376fcStylus.h"\n'
                 '#include "Tb376fcTddiLpwg.h"\n'
+                '#include "Tb376fcTouchFilter.h"\n'
+                '#include "Tb376fcNt36536Protocol.h"\n'
                 "int sens_in_c11_ok(void) { return TB376FC_IMU_OK; }\n"
             ),
         ),
@@ -704,7 +706,15 @@ def _build_registry() -> list[SuiteSpec]:
             ),
         ),
 
-        # --- Input (4 suites) ---
+        # --- Input (5 suites) ---
+        SuiteSpec(
+            name="test_multitouch",
+            subsystem="input",
+            kind="test",
+            description="10-finger Parallel Mode multi-touch HID & palm-rejection concurrency (8 suites)",
+            includes=("drivers/input/touch",),
+            sources=("drivers/input/touch/test_multitouch.cpp",),
+        ),
         SuiteSpec(
             name="test_tap_wake",
             subsystem="input",

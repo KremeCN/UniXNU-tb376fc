@@ -20,14 +20,23 @@ extern "C" {
 #endif
 
 // Symmetric high-precision HID logical range (0..10000 -> ~0.35px X, ~0.22px Y)
-#define TB376FC_TOUCH_FILTER_HID_LOG_MAX      10000U
+#define TB376FC_TOUCH_FILTER_HID_LOG_MAX        10000U
+// 10-finger Parallel Mode Touch Screen (0x0D/0x04) HID report layout constants
+#define TB376FC_TOUCH_FILTER_MAX_CONTACTS       10U
+#define TB376FC_TOUCH_FILTER_HID_REPORT_ID      1U
+#define TB376FC_TOUCH_FILTER_HID_FINGER_BYTES   6U
+#define TB376FC_TOUCH_FILTER_HID_REPORT_BYTES \
+    (1U + (TB376FC_TOUCH_FILTER_MAX_CONTACTS * TB376FC_TOUCH_FILTER_HID_FINGER_BYTES) + 1U)
+#define TB376FC_TOUCH_FILTER_HID_FLAG_TIP       0x01U
+#define TB376FC_TOUCH_FILTER_HID_FLAG_RANGE     0x02U
+#define TB376FC_TOUCH_FILTER_HID_FLAG_CONF      0x04U
 // Measured CSOT NT36536 panel physical dimensions (3504x2190 @ 320 DPI -> 278.0 x 174.0 mm)
 // Encoded in 0.01 cm (Unit=0x11 cm, UnitExponent=-2=0x0e).
-#define TB376FC_TOUCH_FILTER_PHYS_LONG_01MM   2780U
-#define TB376FC_TOUCH_FILTER_PHYS_SHORT_01MM  1740U
+#define TB376FC_TOUCH_FILTER_PHYS_LONG_01MM     2780U
+#define TB376FC_TOUCH_FILTER_PHYS_SHORT_01MM    1740U
 // IOFixed (16.16 mm) values for IOHIDEventDriver SurfaceDimensions property
-#define TB376FC_TOUCH_FILTER_SDIM_LONG_FIXED  (278U << 16)
-#define TB376FC_TOUCH_FILTER_SDIM_SHORT_FIXED (174U << 16)
+#define TB376FC_TOUCH_FILTER_SDIM_LONG_FIXED    (278U << 16)
+#define TB376FC_TOUCH_FILTER_SDIM_SHORT_FIXED   (174U << 16)
 
 // Fullscreen edge-swipe bezel trigger bands (in 3504x2190 upright screen pixels):
 // - Bottom: bottom 115 px (57.5 pt = 9.1 mm), covering Home Indicator (y=2166..2178)
@@ -40,25 +49,41 @@ static inline int tb376fcTouchFilterIsEdgeStart(uint32_t startY, uint32_t vpH) {
     return (startY >= botZone || startY <= topZone) ? 1 : 0;
 }
 
-// Build single-finger Touch Screen (0x0D/0x04, Report ID 1, 8-byte report) descriptor
-// with accurate fullscreen physical dimensions and symmetric logical range.
-static inline int tb376fcTouchFilterBuildHidReportDescriptor(
+// Build Parallel Mode Multi-Touch Screen (0x0D/0x04, Report ID 1) HID descriptor with
+// `fingerSlots` (1..10) Finger (0x22) Physical collections, accurate fullscreen physical
+// dimensions, symmetric logical range, Confidence (0x47), Contact Identifier (0x51), and
+// Contact Count (0x54).
+// Verified against 24A446 IOHIDEventDriver:
+//   - parseDigitizerElement (0xfffffe000a2135a8) + parseDigitizerTransducerElement (0xfffffe000a215538):
+//     each distinct Finger (0x22) Physical/Logical collection with X(0x30) yields one
+//     DigitizerTransducer in _digitizer.transducers (tr=fingerSlots).
+//   - setDigitizerProperties (0xfffffe000a216190): DigitizerCollectionDispatch=true enables
+//     handleDigitizerCollectionReport (0xfffffe000a21d230), emitting 1 atomic Collection
+//     IOHIDEvent with N child transducer events per report.
+//   - createDigitizerTransducerEventForReport (0xfffffe000a21e158): Confidence(0x47)==0
+//     natively maps that specific child to TransducerType=3 (Hand/Palm) while leaving
+//     Confidence==1 siblings as TransducerType=2 (Finger).
+static inline int tb376fcTouchFilterBuildMultiTouchHidReportDescriptor(
     uint16_t logMaxX,
     uint16_t logMaxY,
     uint16_t physMaxX01Mm,
     uint16_t physMaxY01Mm,
+    uint32_t fingerSlots,
     uint8_t *buf,
     size_t bufCap,
     size_t *outLen) {
     if (!buf || !outLen || logMaxX == 0U || logMaxY == 0U ||
-        physMaxX01Mm == 0U || physMaxY01Mm == 0U) {
+        physMaxX01Mm == 0U || physMaxY01Mm == 0U ||
+        fingerSlots == 0U || fingerSlots > TB376FC_TOUCH_FILTER_MAX_CONTACTS) {
         return -1;
     }
-    const uint8_t desc[] = {
+    const uint8_t header[] = {
         0x05U, 0x0dU,                                          // Usage Page (Digitizers)
         0x09U, 0x04U,                                          // Usage (Touch Screen)
         0xa1U, 0x01U,                                          // Collection (Application)
-        0x85U, 0x01U,                                          //   Report ID (1)
+        0x85U, TB376FC_TOUCH_FILTER_HID_REPORT_ID              //   Report ID (1)
+    };
+    const uint8_t finger[] = {
         0x05U, 0x0dU,                                          //   Usage Page (Digitizers)
         0x09U, 0x22U,                                          //   Usage (Finger)
         0xa1U, 0x00U,                                          //   Collection (Physical)
@@ -74,6 +99,7 @@ static inline int tb376fcTouchFilterBuildHidReportDescriptor(
         0x95U, 0x01U,                                          //     Report Count (1)
         0x81U, 0x03U,                                          //     Input (Const, Var, Abs)
         0x09U, 0x51U,                                          //     Usage (Contact Identifier)
+        0x15U, 0x00U,                                          //     Logical Minimum (0)
         0x25U, 0x7fU,                                          //     Logical Maximum (127)
         0x75U, 0x08U,                                          //     Report Size (8)
         0x95U, 0x01U,                                          //     Report Count (1)
@@ -98,24 +124,51 @@ static inline int tb376fcTouchFilterBuildHidReportDescriptor(
         0x65U, 0x00U,                                          //     Unit (None)
         0x35U, 0x00U,                                          //     Physical Minimum (0)
         0x45U, 0x00U,                                          //     Physical Maximum (0)
-        0xc0U,                                                 //   End Collection (Physical)
+        0xc0U                                                  //   End Collection (Physical)
+    };
+    const uint8_t footer[] = {
         0x05U, 0x0dU,                                          //   Usage Page (Digitizers)
         0x09U, 0x54U,                                          //   Usage (Contact Count)
         0x15U, 0x00U,                                          //   Logical Minimum (0)
-        0x25U, 0x0aU,                                          //   Logical Maximum (10)
+        0x25U, (uint8_t)fingerSlots,                           //   Logical Maximum (fingerSlots)
         0x75U, 0x08U,                                          //   Report Size (8)
         0x95U, 0x01U,                                          //   Report Count (1)
         0x81U, 0x02U,                                          //   Input (Data, Var, Abs)
         0xc0U                                                  // End Collection (Application)
     };
-    if (bufCap < sizeof(desc)) {
+    const size_t total = sizeof(header) +
+                         ((size_t)fingerSlots * sizeof(finger)) +
+                         sizeof(footer);
+    if (bufCap < total) {
         return -8;
     }
-    for (size_t i = 0U; i < sizeof(desc); ++i) {
-        buf[i] = desc[i];
+    size_t pos = 0U;
+    for (size_t i = 0U; i < sizeof(header); ++i) {
+        buf[pos++] = header[i];
     }
-    *outLen = sizeof(desc);
+    for (uint32_t s = 0U; s < fingerSlots; ++s) {
+        for (size_t i = 0U; i < sizeof(finger); ++i) {
+            buf[pos++] = finger[i];
+        }
+    }
+    for (size_t i = 0U; i < sizeof(footer); ++i) {
+        buf[pos++] = footer[i];
+    }
+    *outLen = pos;
     return 0;
+}
+
+// Single-finger Touch Screen descriptor helper (delegates to the shared Parallel Mode builder).
+static inline int tb376fcTouchFilterBuildHidReportDescriptor(
+    uint16_t logMaxX,
+    uint16_t logMaxY,
+    uint16_t physMaxX01Mm,
+    uint16_t physMaxY01Mm,
+    uint8_t *buf,
+    size_t bufCap,
+    size_t *outLen) {
+    return tb376fcTouchFilterBuildMultiTouchHidReportDescriptor(
+        logMaxX, logMaxY, physMaxX01Mm, physMaxY01Mm, 1U, buf, bufCap, outLen);
 }
 
 // Map upright screen coordinates (sx in [0..vpW-1], sy in [0..vpH-1]) into HID logical
@@ -160,7 +213,7 @@ static inline void tb376fcTouchFilterMapScreenToHid(
 
 // Pure-integer adaptive stationary-hold deadband + keepalive dither + release roll-off guard.
 // Zero FP/SIMD instructions, zero dynamic allocation, O(1) per HID frame.
-// Key insight proven on live SM8735 iPadOS 26 (24A446):
+// Key insight proven on live SM8735 iPadOS 27 (24A446):
 //   - Suppressing ALL HID reports during a bottom drag-and-hold starves IOHIDEventDriver /
 //     SpringBoard of low-velocity touchesMoved events, so SBFluidSwitcherGestureManager never
 //     fires its pause-to-App-Switcher recognizer and sends the app to Home on lift!
@@ -379,6 +432,182 @@ static inline int tb376fcTouchFilterFilterStep(
     int32_t *outX,
     int32_t *outY) {
     return tb376fcTouchFilterFilterStepEx(st, trackingId, tipDown, rawX, rawY, outX, outY, (uint8_t *)0);
+}
+
+typedef struct Tb376fcTouchFilterHidContact {
+    uint8_t  trackingId;  // 1..10 (permanently bound to HID slot trackingId - 1)
+    uint8_t  tipDown;     // 1 = active contact, 0 = lifted/cancelled contact
+    uint8_t  palmCancel;  // 1 = emit Confidence=0 (24A446 TransducerType=3 Hand/Palm)
+    uint8_t  reserved;
+    uint16_t x;           // screen px before mapping; HID logical [0..logMaxX] after mapping
+    uint16_t y;           // screen px before mapping; HID logical [0..logMaxY] after mapping
+} Tb376fcTouchFilterHidContact;
+
+// Isolate single-finger stationary-hold filtering from multi-touch & palm-cancel frames.
+// When contactCount == 1 and not palm-cancelled, applies adaptive hold deadband + 24ms keepalive
+// dither + release roll-off guard so Lock Screen long-press and App Switcher pause behave identically.
+// For 2+ simultaneous contacts or any palm-cancel frame, resets holdFilter and passes all contacts
+// through with zero suppression and zero dither (preventing pinch/zoom jitter or dropped fingers).
+// Returns 1 if caller should emit the HID report, 0 if suppressed during single-finger steady hold.
+static inline int tb376fcTouchFilterStepMultiTouchHold(
+    Tb376fcTouchFilterHoldFilter *holdFilter,
+    uint32_t holdFilterEnabled,
+    uint32_t vpW,
+    uint32_t vpH,
+    Tb376fcTouchFilterHidContact *contacts,
+    uint8_t contactCount,
+    uint8_t *outKeepaliveDither) {
+    if (outKeepaliveDither) {
+        *outKeepaliveDither = 0U;
+    }
+    if (!contacts || contactCount == 0U) {
+        return 1;
+    }
+    if (holdFilterEnabled == 0U || !holdFilter) {
+        return 1;
+    }
+    uint8_t anyPalmCancel = 0U;
+    const uint8_t n = (contactCount <= TB376FC_TOUCH_FILTER_MAX_CONTACTS)
+                          ? contactCount
+                          : (uint8_t)TB376FC_TOUCH_FILTER_MAX_CONTACTS;
+    for (uint8_t i = 0U; i < n; ++i) {
+        if (contacts[i].palmCancel != 0U) {
+            anyPalmCancel = 1U;
+            break;
+        }
+    }
+    if (n != 1U || anyPalmCancel != 0U) {
+        tb376fcTouchFilterFilterReset(holdFilter);
+        return 1;
+    }
+
+    int32_t fx = (int32_t)contacts[0].x;
+    int32_t fy = (int32_t)contacts[0].y;
+    const uint8_t tid = (contacts[0].trackingId != 0U) ? contacts[0].trackingId : 1U;
+    const int shouldEmit = tb376fcTouchFilterFilterStepEx(
+        holdFilter,
+        tid,
+        contacts[0].tipDown,
+        (int32_t)contacts[0].x,
+        (int32_t)contacts[0].y,
+        &fx,
+        &fy,
+        outKeepaliveDither);
+    if (fx < 0) fx = 0;
+    if (fy < 0) fy = 0;
+    const uint32_t maxXClamp = (vpW > 1U) ? (vpW - 1U) : 3503U;
+    const uint32_t maxYClamp = (vpH > 1U) ? (vpH - 1U) : 2189U;
+    if ((uint32_t)fx > maxXClamp) fx = (int32_t)maxXClamp;
+    if ((uint32_t)fy > maxYClamp) fy = (int32_t)maxYClamp;
+    contacts[0].x = (uint16_t)fx;
+    contacts[0].y = (uint16_t)fy;
+    return shouldEmit;
+}
+
+// Map all contacts from upright screen space into HID logical space for dispRot, applying
+// sub-pixel +-1 HID-unit keepalive dither strictly to a single active non-palm contact.
+static inline void tb376fcTouchFilterMapContactsToHid(
+    Tb376fcTouchFilterHidContact *contacts,
+    uint8_t contactCount,
+    uint32_t vpW,
+    uint32_t vpH,
+    uint32_t dispRot,
+    uint32_t logMaxX,
+    uint32_t logMaxY,
+    uint8_t keepaliveDither) {
+    if (!contacts || contactCount == 0U) {
+        return;
+    }
+    const uint8_t n = (contactCount <= TB376FC_TOUCH_FILTER_MAX_CONTACTS)
+                          ? contactCount
+                          : (uint8_t)TB376FC_TOUCH_FILTER_MAX_CONTACTS;
+    for (uint8_t i = 0U; i < n; ++i) {
+        uint16_t hx = 0U;
+        uint16_t hy = 0U;
+        tb376fcTouchFilterMapScreenToHid(
+            contacts[i].x,
+            contacts[i].y,
+            vpW, vpH, dispRot,
+            logMaxX, logMaxY,
+            &hx, &hy);
+        if (n == 1U && i == 0U && keepaliveDither != 0U &&
+            contacts[0].palmCancel == 0U && contacts[0].tipDown != 0U) {
+            hx = (hx > 0U) ? (uint16_t)(hx - 1U) : (uint16_t)(hx + 1U);
+        }
+        contacts[i].x = hx;
+        contacts[i].y = hy;
+    }
+}
+
+// Pack up to 10 simultaneous active/lifted/palm-cancelled contacts into a 62-byte Parallel Mode
+// HID Input Report (Report ID 1 + 10 fixed 6-byte Finger slots + 1-byte Contact Count).
+// Fixed slot binding (slot = trackingId - 1) keeps Contact Identifier permanent per transducer
+// and keeps idle slots at Confidence=1 (0x04), matching 24A446 IOHIDEventDriver's
+// createDigitizerTransducerEventForReport (0xfffffe000a21e158):
+//   - Zero TransducerState overload or phantom id=0 allocations
+//   - Zero spurious child events on idle slots (lastTouch==0 && newTouch==0 && newRange==0 -> drop)
+//   - Per-contact Confidence=0 (flags=0x00) cleanly sets TransducerType=3 (Hand/Palm) ONLY on
+//     palm-cancelled contacts without disturbing concurrent active fingers in the same report.
+static inline int tb376fcTouchFilterBuildMultiTouchInputReport(
+    const Tb376fcTouchFilterHidContact *contacts,
+    uint8_t contactCount,
+    uint8_t *buf,
+    size_t bufCap,
+    size_t *outLen) {
+    if (!buf || !outLen || contactCount > TB376FC_TOUCH_FILTER_MAX_CONTACTS ||
+        (contactCount > 0U && !contacts)) {
+        return -1;
+    }
+    if (bufCap < TB376FC_TOUCH_FILTER_HID_REPORT_BYTES) {
+        return -8;
+    }
+
+    buf[0] = TB376FC_TOUCH_FILTER_HID_REPORT_ID;
+    for (uint8_t s = 0U; s < TB376FC_TOUCH_FILTER_MAX_CONTACTS; ++s) {
+        const size_t off = 1U + ((size_t)s * TB376FC_TOUCH_FILTER_HID_FINGER_BYTES);
+        buf[off + 0U] = TB376FC_TOUCH_FILTER_HID_FLAG_CONF;  // Idle: Tip=0, InRange=0, Confidence=1
+        buf[off + 1U] = (uint8_t)(s + 1U);                   // Fixed Contact Identifier (1..10)
+        buf[off + 2U] = 0U;
+        buf[off + 3U] = 0U;
+        buf[off + 4U] = 0U;
+        buf[off + 5U] = 0U;
+    }
+
+    uint32_t seenMask = 0U;
+    uint8_t reportedCount = 0U;
+    for (uint8_t i = 0U; i < contactCount; ++i) {
+        const Tb376fcTouchFilterHidContact *c = &contacts[i];
+        if (c->trackingId < 1U || c->trackingId > TB376FC_TOUCH_FILTER_MAX_CONTACTS) {
+            continue;
+        }
+        const uint8_t slot = (uint8_t)(c->trackingId - 1U);
+        const uint32_t bit = (UINT32_C(1) << slot);
+        if ((seenMask & bit) != 0U) {
+            continue;
+        }
+        seenMask |= bit;
+
+        const size_t off = 1U + ((size_t)slot * TB376FC_TOUCH_FILTER_HID_FINGER_BYTES);
+        uint8_t flags = TB376FC_TOUCH_FILTER_HID_FLAG_CONF;  // Normal lift: Tip=0, InRange=0, Conf=1
+        if (c->palmCancel != 0U) {
+            flags = 0x00U;  // Palm cancel: Tip=0, InRange=0, Confidence=0 -> TransducerType=3 (Hand)
+        } else if (c->tipDown != 0U) {
+            flags = (uint8_t)(TB376FC_TOUCH_FILTER_HID_FLAG_TIP |
+                              TB376FC_TOUCH_FILTER_HID_FLAG_RANGE |
+                              TB376FC_TOUCH_FILTER_HID_FLAG_CONF);  // Active: 0x07
+        }
+        buf[off + 0U] = flags;
+        buf[off + 1U] = c->trackingId;
+        buf[off + 2U] = (uint8_t)(c->x & 0xffU);
+        buf[off + 3U] = (uint8_t)(c->x >> 8U);
+        buf[off + 4U] = (uint8_t)(c->y & 0xffU);
+        buf[off + 5U] = (uint8_t)(c->y >> 8U);
+        reportedCount++;
+    }
+
+    buf[TB376FC_TOUCH_FILTER_HID_REPORT_BYTES - 1U] = reportedCount;
+    *outLen = TB376FC_TOUCH_FILTER_HID_REPORT_BYTES;
+    return 0;
 }
 
 #ifdef __cplusplus

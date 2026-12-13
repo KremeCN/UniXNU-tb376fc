@@ -796,6 +796,7 @@ static inline int tb376fcTouchBuildHidReportDescriptorForSlots(
         0x95U, 0x01U,                                    //     Report Count (1)
         0x81U, 0x03U,                                    //     Input (Const, Var, Abs)
         0x09U, 0x51U,                                    //     Usage (Contact Identifier)
+        0x15U, 0x00U,                                    //     Logical Minimum (0)
         0x25U, 0x7fU,                                    //     Logical Maximum (127)
         0x75U, 0x08U,                                    //     Report Size (8)
         0x95U, 0x01U,                                    //     Report Count (1)
@@ -804,14 +805,14 @@ static inline int tb376fcTouchBuildHidReportDescriptorForSlots(
         0x55U, 0x0eU,                                    //     Unit Exponent (-2: 0.01 cm)
         0x65U, 0x11U,                                    //     Unit (cm, SI Linear)
         0x35U, 0x00U,                                    //     Physical Minimum (0)
-        0x46U, 0xe6U, 0x0aU,                             //     Physical Maximum (2790 = 27.90 cm)
+        0x46U, 0xdcU, 0x0aU,                             //     Physical Maximum (2780 = 27.80 cm)
         0x09U, 0x30U,                                    //     Usage (X)
         0x15U, 0x00U,                                    //     Logical Minimum (0)
         0x26U, (uint8_t)(maxX & 0xffU), (uint8_t)(maxX >> 8),  // Logical Maximum (maxX)
         0x75U, 0x10U,                                    //     Report Size (16)
         0x95U, 0x01U,                                    //     Report Count (1)
         0x81U, 0x02U,                                    //     Input (Data, Var, Abs)
-        0x46U, 0xf2U, 0x04U,                             //     Physical Maximum (1266 = 12.66 cm)
+        0x46U, 0xccU, 0x06U,                             //     Physical Maximum (1740 = 17.40 cm)
         0x09U, 0x31U,                                    //     Usage (Y)
         0x15U, 0x00U,                                    //     Logical Minimum (0)
         0x26U, (uint8_t)(maxY & 0xffU), (uint8_t)(maxY >> 8),  // Logical Maximum (maxY)
@@ -826,7 +827,7 @@ static inline int tb376fcTouchBuildHidReportDescriptorForSlots(
         0x05U, 0x0dU,                                    //   Usage Page (Digitizers)
         0x09U, 0x54U,                                    //   Usage (Contact Count)
         0x15U, 0x00U,                                    //   Logical Minimum (0)
-        0x25U, (uint8_t)TB376FC_TOUCH_MAX_FINGERS,       //   Logical Maximum (10)
+        0x25U, (uint8_t)fingerSlots,                     //   Logical Maximum (fingerSlots)
         0x75U, 0x08U,                                    //   Report Size (8)
         0x95U, 0x01U,                                    //   Report Count (1)
         0x81U, 0x02U,                                    //   Input (Data, Var, Abs)
@@ -900,8 +901,9 @@ static inline int tb376fcTouchBuildSingleFingerHidInputReport(
     return TB376FC_TOUCH_OK;
 }
 
-static inline int tb376fcTouchBuildHidInputReport(
+static inline int tb376fcTouchBuildHidInputReportEx(
     const struct Tb376fcTouchMappedFrame *frame,
+    uint32_t palmCancelIdMask,
     uint8_t *buf,
     size_t bufCap,
     size_t *outLen) {
@@ -914,24 +916,53 @@ static inline int tb376fcTouchBuildHidInputReport(
     if (bufCap < TB376FC_TOUCH_HID_REPORT_BYTES) {
         return TB376FC_TOUCH_ERR_OVERFLOW;
     }
-    for (size_t i = 0; i < TB376FC_TOUCH_HID_REPORT_BYTES; ++i) {
-        buf[i] = 0U;
-    }
 
     buf[0] = TB376FC_TOUCH_HID_REPORT_ID;
+    for (uint8_t s = 0U; s < TB376FC_TOUCH_MAX_FINGERS; ++s) {
+        const size_t off = 1U + ((size_t)s * TB376FC_TOUCH_HID_FINGER_BYTES);
+        buf[off + 0U] = 0x04U;               // Idle: Tip=0, InRange=0, Confidence=1
+        buf[off + 1U] = (uint8_t)(s + 1U);   // Fixed Contact Identifier (1..10)
+        buf[off + 2U] = 0U;
+        buf[off + 3U] = 0U;
+        buf[off + 4U] = 0U;
+        buf[off + 5U] = 0U;
+    }
+
+    uint32_t seenMask = 0U;
+    uint8_t reportedCount = 0U;
     for (uint8_t i = 0; i < frame->contactCount; ++i) {
         const struct Tb376fcTouchMappedContact *c = &frame->contacts[i];
-        const size_t off = 1U + ((size_t)i * TB376FC_TOUCH_HID_FINGER_BYTES);
-        buf[off + 0U] = c->tipDown ? 0x07U : 0x04U;  // Tip Switch | In Range | Confidence (Confidence=1 on lift)
+        if (c->trackingId < 1U || c->trackingId > TB376FC_TOUCH_MAX_FINGERS) {
+            continue;
+        }
+        const uint8_t slot = (uint8_t)(c->trackingId - 1U);
+        const uint32_t bit = (1U << slot);
+        if ((seenMask & bit) != 0U) {
+            continue;
+        }
+        seenMask |= bit;
+
+        const size_t off = 1U + ((size_t)slot * TB376FC_TOUCH_HID_FINGER_BYTES);
+        const uint8_t isPalmCancel = ((palmCancelIdMask & bit) != 0U) ? 1U : 0U;
+        buf[off + 0U] = isPalmCancel ? 0x00U : (c->tipDown ? 0x07U : 0x04U);
         buf[off + 1U] = c->trackingId;
         buf[off + 2U] = (uint8_t)(c->x & 0xffU);
         buf[off + 3U] = (uint8_t)(c->x >> 8);
         buf[off + 4U] = (uint8_t)(c->y & 0xffU);
         buf[off + 5U] = (uint8_t)(c->y >> 8);
+        reportedCount++;
     }
-    buf[TB376FC_TOUCH_HID_REPORT_BYTES - 1U] = frame->contactCount;
+    buf[TB376FC_TOUCH_HID_REPORT_BYTES - 1U] = reportedCount;
     *outLen = TB376FC_TOUCH_HID_REPORT_BYTES;
     return TB376FC_TOUCH_OK;
+}
+
+static inline int tb376fcTouchBuildHidInputReport(
+    const struct Tb376fcTouchMappedFrame *frame,
+    uint8_t *buf,
+    size_t bufCap,
+    size_t *outLen) {
+    return tb376fcTouchBuildHidInputReportEx(frame, 0U, buf, bufCap, outLen);
 }
 
 #ifdef __cplusplus

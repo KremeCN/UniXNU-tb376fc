@@ -99,7 +99,7 @@ volatile uint32_t tb376fc_touch_stuck_guards = 0U;
 volatile uint32_t tb376fc_touch_fast_mode = 1U;
 volatile uint32_t tb376fc_touch_sleep_suppressed = 0U;
 volatile uint32_t tb376fc_touch_tap_wakes = 0U;
-// Tier-3B: NT36536 TDDI LPWG/DeepSleep + GPIO 176 wake telemetry.
+// NT36536 TDDI LPWG/DeepSleep + GPIO 176 wake telemetry.
 volatile uint32_t tb376fc_touch_lpwg_mode = 0U;
 volatile uint32_t tb376fc_touch_lpwg_state = 0U;
 volatile uint32_t tb376fc_touch_lpwg_sleeps = 0U;
@@ -119,7 +119,7 @@ volatile uint32_t tb376fc_stylus_docked = 0U;
 volatile uint32_t tb376fc_stylus_palm_suppressed = 0U;
 volatile uint32_t tb376fc_stylus_battery_pct = 0xFFFFFFFFU;
 volatile uint64_t tb376fc_stylus_last_activity_ns = 0ULL;
-// Weak fallback for Track A2 ProMotion 120Hz boost flag (overridden when NativeLegacyDisplay is linked).
+// Weak fallback for ProMotion 120Hz boost flag (overridden when NativeLegacyDisplay is linked).
 __attribute__((weak)) volatile uint32_t tb376fc_promo_boost_req = 0U;
 extern volatile uint32_t tb376fc_hid2_hall_mask __attribute__((weak_import));
 extern uint32_t tb376fc_hid2_smart_cover_open_holdoff_active(void) __attribute__((weak_import));
@@ -1335,7 +1335,7 @@ void logGate4aProbeBanner(uint32_t probeMode, uint32_t holdSec, const Tb376fcTou
 static void wakeTouchPollIfActive();
 #endif
 
-// Strong cross-archive C ABI exports (consumed by Track A2 ProMotion & Track A3 BLE HOGP).
+// Strong cross-archive C ABI exports (consumed by ProMotion & BLE HOGP).
 extern "C" {
 
 uint32_t tb376fc_touch_stylus_active(void) {
@@ -1439,6 +1439,8 @@ class Tb376fcNovatekTouchService : public TB376FC_TOUCH_BASE_CLASS {
     bool sdimSynced_{false};
     uint32_t sdimSwapArg_{1U};
     uint32_t holdFilterEnabled_{1U};
+    uint32_t mtSelfTestArg_{0U};
+    bool mtSelfTestRan_{false};
 
     // Active Stylus (Lenovo AP501U) state & sibling 0x0D/0x20 device
     Tb376fcStylusHidDevice *stylusDev_{nullptr};
@@ -1456,7 +1458,7 @@ class Tb376fcNovatekTouchService : public TB376FC_TOUCH_BASE_CLASS {
     uint32_t msSinceDockPoll_{0U};
     uint64_t lastStylusInitMs_{0ULL};
 
-    // Tier-3B: NT36536 TDDI LPWG/DeepSleep + GPIO 176 wake state
+    // NT36536 TDDI LPWG/DeepSleep + GPIO 176 wake state
     IOLock *pollActiveLock_{nullptr};
     IOLock *lpwgWaitLock_{nullptr};
     uint32_t lpwgWaitPending_{0U};
@@ -1482,6 +1484,7 @@ class Tb376fcNovatekTouchService : public TB376FC_TOUCH_BASE_CLASS {
     void simLoop();
     bool pollActiveEventOnce();
     void runQemuSyntheticTouchSuite();
+    void runMultiTouchLiveSelfTest();
     void runAutoloopSwipeSuite(uint32_t profile);
     void trySyncDisplayUuid();
     void syncDisplayUuidAndHidStack(bool forceLog, uint32_t elapsedSec);
@@ -1547,7 +1550,7 @@ public:
 #endif
 
     IOReturn emitHidReport(const Tb376fcTouchMappedFrame &mapped);
-    IOReturn emitHidReportEx(const Tb376fcTouchMappedFrame &mapped, bool palmCancel);
+    IOReturn emitHidReportEx(const Tb376fcTouchMappedFrame &mapped, uint32_t palmCancelIdMask);
 };
 
 #ifdef TB376FC_WITH_ORIGINAL_HID_ABI
@@ -1633,6 +1636,8 @@ bool Tb376fcNovatekTouchService::init(OSDictionary *properties) {
     sdimSynced_ = false;
     sdimSwapArg_ = 1U;
     holdFilterEnabled_ = 1U;
+    mtSelfTestArg_ = 0U;
+    mtSelfTestRan_ = false;
     stylusDev_ = nullptr;
     stylusCfg_ = tb376fcStylusDefaultConfig();
     tb376fcStylusStateInit(&stylusState_);
@@ -1684,12 +1689,13 @@ IOReturn Tb376fcNovatekTouchService::newReportDescriptor(IOMemoryDescriptor **de
     uint8_t desc[TB376FC_TOUCH_HID_DESC_MAX_BYTES];
     size_t descLen = 0U;
     (void)viewport_;
-    // Single-finger Touch Screen (0x0D/0x04, tr=1, cd=0) with native pre-rotation
-    // portrait panel dimensions 174.0x278.0mm (matching display-rotation=270: HID X = screen Y
-    // = 174mm, HID Y = screen X = 278mm) and symmetric 0..10000 logical range.
-    if (tb376fcTouchFilterBuildHidReportDescriptor(
+    // 10-finger Parallel Mode Touch Screen (0x0D/0x04, tr=10, cd=1 via DigitizerCollectionDispatch)
+    // with native pre-rotation portrait panel dimensions 174.0x278.0mm (matching display-rotation=270:
+    // HID X = screen Y = 174mm, HID Y = screen X = 278mm) and symmetric 0..10000 logical range.
+    if (tb376fcTouchFilterBuildMultiTouchHidReportDescriptor(
             TB376FC_TOUCH_FILTER_HID_LOG_MAX, TB376FC_TOUCH_FILTER_HID_LOG_MAX,
             TB376FC_TOUCH_FILTER_PHYS_SHORT_01MM, TB376FC_TOUCH_FILTER_PHYS_LONG_01MM,
+            TB376FC_TOUCH_MAX_FINGERS,
             desc, sizeof(desc), &descLen) != 0) {
         return kIOReturnBadArgument;
     }
@@ -1760,15 +1766,19 @@ void Tb376fcNovatekTouchService::publishHidProperties() {
     setProperty("ProductID", static_cast<uint64_t>(0x3653U), 32U);
     setProperty("Built-In", kOSBooleanTrue);
     setProperty("DisplayIntegrated", kOSBooleanTrue);
+    // Verified 24A446 IOHIDEventDriver (0xfffffe000a21620c): Touch Screen (0x0D/0x04) defaults to
+    // collectionDispatch=0 unless DigitizerCollectionDispatch=true is visible in parent plane.
+    setProperty("DigitizerCollectionDispatch", kOSBooleanTrue);
     setProperty("PrimaryUsagePage", static_cast<uint64_t>(0x0dU), 32U);
     setProperty("PrimaryUsage", static_cast<uint64_t>(0x04U), 32U);
-    setProperty("MaxInputReportSize", static_cast<uint64_t>(TB376FC_TOUCH_HID_SINGLE_REPORT_BYTES), 32U);
+    setProperty("MaxInputReportSize", static_cast<uint64_t>(TB376FC_TOUCH_HID_REPORT_BYTES), 32U);
 
     uint8_t desc[TB376FC_TOUCH_HID_DESC_MAX_BYTES];
     size_t descLen = 0U;
-    if (tb376fcTouchFilterBuildHidReportDescriptor(
+    if (tb376fcTouchFilterBuildMultiTouchHidReportDescriptor(
             TB376FC_TOUCH_FILTER_HID_LOG_MAX, TB376FC_TOUCH_FILTER_HID_LOG_MAX,
             TB376FC_TOUCH_FILTER_PHYS_SHORT_01MM, TB376FC_TOUCH_FILTER_PHYS_LONG_01MM,
+            TB376FC_TOUCH_MAX_FINGERS,
             desc, sizeof(desc), &descLen) == 0) {
         OSData *descData = OSData::withBytes(desc, static_cast<unsigned int>(descLen));
         if (descData) {
@@ -1795,6 +1805,10 @@ extern "C" {
 volatile uint32_t tb376fc_edge_wrapper_installed = 0U;
 volatile uint32_t tb376fc_edge_events_seen = 0U;
 volatile uint32_t tb376fc_edge_marked_count = 0U;
+volatile uint32_t tb376fc_mt_events_2f = 0U;
+volatile uint32_t tb376fc_mt_events_4f = 0U;
+volatile uint32_t tb376fc_mt_max_children = 0U;
+volatile uint32_t tb376fc_mt_palm_cancels = 0U;
 volatile uint32_t tb376fc_uc_count = 0U;
 volatile uint32_t tb376fc_uc_enqueued = 0U;
 volatile uint32_t tb376fc_uc_dropped = 0U;
@@ -1806,7 +1820,7 @@ volatile uint32_t tb376fc_sim_phase = 0U;
 namespace {
 
 volatile uint32_t gTb376fcEdgeSwipeActive = 0U;
-volatile uint32_t gTb376fcPalmCancelActive = 0U;
+volatile uint32_t gTb376fcPalmCancelIdMask = 0U;
 void *gTb376fcOrigDispatchEvent = nullptr;
 void *gTb376fcCopiedEventDriverVtable[kTb376fcEventDriverVtableSlots + 3U]{};
 IOService *gTb376fcWrappedDrvObj = nullptr;
@@ -1920,14 +1934,18 @@ static void markEventFromEdge(void *ev) {
     hidEventSetInt(ev, kFieldIsDisplayIntegrated, 1);
 }
 
-static void markEventPalmCancelParent(void *ev) {
+static void markEventPalmCancelParent(void *ev, bool setParentEventCancel) {
     // 24A446 IOHIDEvent::setIntegerValue (0xfffffe000a1ecc6c):
     // 0xb0007 = EventMask (+0x34), 0xb0018 = ChildEventMask (+0x38), 0x80 = kIOHIDDigitizerEventCancel.
+    // Only set parent EventMask |= 0x80 when no active non-palm contacts remain; always propagate
+    // ChildEventMask |= 0x80 so UIKit/PencilKit cancels the specific palm child(ren) cleanly.
     constexpr uint32_t kFieldEventMask = TB376FC_HID_FIELD_DIG_EVENT_MASK;
     constexpr uint32_t kFieldChildEventMask = TB376FC_HID_FIELD_DIG_CHILD_EVT_MASK;
     constexpr int32_t kCancelBit = static_cast<int32_t>(TB376FC_HID_DIG_EVT_CANCEL);
-    const int32_t mask = hidEventGetInt(ev, kFieldEventMask);
-    hidEventSetInt(ev, kFieldEventMask, mask | kCancelBit);
+    if (setParentEventCancel) {
+        const int32_t mask = hidEventGetInt(ev, kFieldEventMask);
+        hidEventSetInt(ev, kFieldEventMask, mask | kCancelBit);
+    }
     const int32_t cmask = hidEventGetInt(ev, kFieldChildEventMask);
     hidEventSetInt(ev, kFieldChildEventMask, cmask | kCancelBit);
 }
@@ -1948,23 +1966,52 @@ static void tb376fcEdgeDispatchEvent(IOService *self, void *event, uint32_t opti
         __atomic_fetch_add(&tb376fc_edge_events_seen, 1U, __ATOMIC_RELAXED);
         constexpr uint32_t kFieldIsDisplayIntegrated = (11U << 16) | 22U;
         hidEventSetInt(event, kFieldIsDisplayIntegrated, 1);
-        if (__atomic_load_n(&gTb376fcPalmCancelActive, __ATOMIC_ACQUIRE) != 0U) {
-            markEventPalmCancelParent(event);
-            if (OSArray *children = hidEventGetChildren(event)) {
-                const unsigned int n = children->getCount();
-                for (unsigned int i = 0U; i < n; ++i) {
-                    if (OSObject *ch = children->getObject(i)) {
+
+        OSArray *children = hidEventGetChildren(event);
+        const unsigned int nChildren = children ? children->getCount() : 0U;
+        if (nChildren >= 2U) {
+            __atomic_fetch_add(&tb376fc_mt_events_2f, 1U, __ATOMIC_RELAXED);
+            if (nChildren >= 4U) {
+                __atomic_fetch_add(&tb376fc_mt_events_4f, 1U, __ATOMIC_RELAXED);
+            }
+        }
+        uint32_t prevMax = __atomic_load_n(&tb376fc_mt_max_children, __ATOMIC_RELAXED);
+        while (nChildren > prevMax &&
+               !__atomic_compare_exchange_n(&tb376fc_mt_max_children, &prevMax,
+                                            static_cast<uint32_t>(nChildren), false,
+                                            __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+        }
+
+        const uint32_t cancelMask = __atomic_load_n(&gTb376fcPalmCancelIdMask, __ATOMIC_ACQUIRE);
+        if (cancelMask != 0U) {
+            unsigned int cancelledChildren = 0U;
+            for (unsigned int i = 0U; i < nChildren; ++i) {
+                if (OSObject *ch = children->getObject(i)) {
+                    const int32_t cid = hidEventGetInt(ch, TB376FC_HID_FIELD_DIG_INDEX);
+                    const bool idMatch =
+                        (cid >= 1 && cid <= static_cast<int32_t>(TB376FC_TOUCH_MAX_FINGERS) &&
+                         ((cancelMask & (1U << static_cast<uint32_t>(cid - 1))) != 0U));
+                    const bool typeIsHand =
+                        (hidEventGetInt(ch, TB376FC_HID_FIELD_DIG_TRANSDUCER_TYPE) ==
+                         TB376FC_HID_DIG_TRANSDUCER_HAND);
+                    if (idMatch || typeIsHand) {
                         markEventPalmCancelChild(ch);
+                        cancelledChildren++;
+                        __atomic_fetch_add(&tb376fc_mt_palm_cancels, 1U, __ATOMIC_RELAXED);
                     }
                 }
+            }
+            if (cancelledChildren > 0U || nChildren == 0U) {
+                const bool anyActiveTouch = (hidEventGetInt(event, TB376FC_HID_FIELD_DIG_TOUCH) != 0);
+                markEventPalmCancelParent(event, !anyActiveTouch);
             }
         }
         if (__atomic_load_n(&gTb376fcEdgeSwipeActive, __ATOMIC_ACQUIRE) != 0U) {
             markEventFromEdge(event);
-            if (OSArray *children = hidEventGetChildren(event)) {
-                const unsigned int n = children->getCount();
-                for (unsigned int i = 0U; i < n; ++i) {
-                    if (OSObject *ch = children->getObject(i)) {
+            for (unsigned int i = 0U; i < nChildren; ++i) {
+                if (OSObject *ch = children->getObject(i)) {
+                    if (hidEventGetInt(ch, TB376FC_HID_FIELD_DIG_TRANSDUCER_TYPE) !=
+                        TB376FC_HID_DIG_TRANSDUCER_HAND) {
                         markEventFromEdge(ch);
                     }
                 }
@@ -2060,7 +2107,7 @@ static void teardownEventDriverEdgeWrapper() {
     IOService *drv = __atomic_exchange_n(&gTb376fcWrappedDrvObj, nullptr, __ATOMIC_ACQ_REL);
     void *origSignedVt = __atomic_exchange_n(&gTb376fcOrigSignedVtable, nullptr, __ATOMIC_ACQ_REL);
     __atomic_store_n(&gTb376fcEdgeSwipeActive, 0U, __ATOMIC_RELEASE);
-    __atomic_store_n(&gTb376fcPalmCancelActive, 0U, __ATOMIC_RELEASE);
+    __atomic_store_n(&gTb376fcPalmCancelIdMask, 0U, __ATOMIC_RELEASE);
     __atomic_store_n(&tb376fc_edge_wrapper_installed, 0U, __ATOMIC_RELEASE);
     if (drv != nullptr) {
         if (origSignedVt != nullptr) {
@@ -2987,7 +3034,7 @@ void Tb376fcNovatekTouchService::syncDisplayUuidAndHidStack(bool forceLog, uint3
         const uint32_t fbPm = (&native_legacy_pm_stage != nullptr) ? native_legacy_pm_stage : 0U;
         const uint32_t fbSw = (&native_legacy_swap_validation_calls != nullptr) ? native_legacy_swap_validation_calls : 0U;
         const uint32_t fbTx = (&native_legacy_transfer_calls != nullptr) ? native_legacy_transfer_calls : 0U;
-        IOLog("[tb376fc-touch] hid t=%us drv=%u cd=%u uuid=%u ew=%u uc=%u(%s) pup=%x/%x tr=%u eq=%u/%u/t%u ee=%u/%u fb=(%u,%u,%u,%u) rpt=%u\n",
+        IOLog("[tb376fc-touch] hid t=%us drv=%u cd=%u uuid=%u ew=%u uc=%u(%s) pup=%x/%x tr=%u eq=%u/%u/t%u ee=%u/%u mt=(%u,%u,%u,%u) fb=(%u,%u,%u,%u) rpt=%u\n",
               static_cast<unsigned>(elapsedSec),
               static_cast<unsigned>(drvCount),
               static_cast<unsigned>(collDisp),
@@ -3003,6 +3050,10 @@ void Tb376fcNovatekTouchService::syncDisplayUuidAndHidStack(bool forceLog, uint3
               static_cast<unsigned>(lastEvType),
               static_cast<unsigned>(tb376fc_edge_events_seen),
               static_cast<unsigned>(tb376fc_edge_marked_count),
+              static_cast<unsigned>(__atomic_load_n(&tb376fc_mt_max_children, __ATOMIC_RELAXED)),
+              static_cast<unsigned>(__atomic_load_n(&tb376fc_mt_events_2f, __ATOMIC_RELAXED)),
+              static_cast<unsigned>(__atomic_load_n(&tb376fc_mt_events_4f, __ATOMIC_RELAXED)),
+              static_cast<unsigned>(__atomic_load_n(&tb376fc_mt_palm_cancels, __ATOMIC_RELAXED)),
               static_cast<unsigned>(fbC),
               static_cast<unsigned>(fbPm),
               static_cast<unsigned>(fbSw),
@@ -3370,18 +3421,24 @@ int Tb376fcNovatekTouchService::tddiReloadFwCbImpl() {
 }
 
 void Tb376fcNovatekTouchService::cancelContactsForSleepLocked(bool useHidCancelBit) {
+    // Snapshot delivered finger mask BEFORE cancelActiveStylusIfNeeded() resets stylusPalm_,
+    // so every delivered multi-touch contact is lifted/cancelled atomically on display sleep.
+    const uint32_t deliveredMask = stylusPalm_.deliveredDownMask;
     if (stylusCfg_.enabled != 0U) {
         cancelActiveStylusIfNeeded("sleep");
     }
     if (lastContactCount_ > 0U || lastActiveFingerCount_ > 0U) {
         Tb376fcTouchMappedFrame lift;
         tb376fcTddiZeroBytes(&lift, sizeof(lift));
+        uint32_t cancelMask = 0U;
         for (uint8_t p = 0U; p < lastContactCount_ && lift.contactCount < TB376FC_TOUCH_MAX_FINGERS; ++p) {
             const Tb376fcTouchMappedContact &prev = lastContacts_[p];
-            if (stylusCfg_.enabled != 0U && stylusCfg_.palmMode != 0U &&
-                prev.trackingId >= 1U && prev.trackingId <= TB376FC_TOUCH_MAX_FINGERS) {
-                const uint32_t bit = (1U << (prev.trackingId - 1U));
-                if ((stylusPalm_.deliveredDownMask & bit) == 0U) {
+            if (prev.trackingId < 1U || prev.trackingId > TB376FC_TOUCH_MAX_FINGERS) {
+                continue;
+            }
+            const uint32_t bit = (1U << (prev.trackingId - 1U));
+            if (stylusCfg_.enabled != 0U && stylusCfg_.palmMode != 0U) {
+                if ((deliveredMask & bit) == 0U) {
                     continue;
                 }
             }
@@ -3398,10 +3455,13 @@ void Tb376fcNovatekTouchService::cancelContactsForSleepLocked(bool useHidCancelB
             c.y = prev.y;
             c.area = prev.area;
             c.pressure = 0U;
+            if (useHidCancelBit) {
+                cancelMask |= bit;
+            }
         }
         __atomic_store_n(&gTb376fcEdgeSwipeActive, 0U, __ATOMIC_RELEASE);
         if (lift.contactCount > 0U) {
-            (void)emitHidReportEx(lift, useHidCancelBit);
+            (void)emitHidReportEx(lift, cancelMask);
         }
         tb376fcStylusPalmReset(&stylusPalm_);
         tb376fcTouchFilterFilterReset(&holdFilter_);
@@ -3628,92 +3688,87 @@ void Tb376fcNovatekTouchService::onDisplayWakeHook() {
 #endif
 
 IOReturn Tb376fcNovatekTouchService::emitHidReport(const Tb376fcTouchMappedFrame &mapped) {
-    return emitHidReportEx(mapped, false);
+    return emitHidReportEx(mapped, 0U);
 }
 
-IOReturn Tb376fcNovatekTouchService::emitHidReportEx(const Tb376fcTouchMappedFrame &mapped, bool palmCancel) {
+IOReturn Tb376fcNovatekTouchService::emitHidReportEx(
+    const Tb376fcTouchMappedFrame &mapped,
+    uint32_t palmCancelIdMask) {
     Tb376fcTouchMappedFrame hidFrame = mapped;
+    const uint8_t n = (hidFrame.contactCount <= TB376FC_TOUCH_MAX_FINGERS)
+                          ? hidFrame.contactCount
+                          : static_cast<uint8_t>(TB376FC_TOUCH_MAX_FINGERS);
+    Tb376fcTouchFilterHidContact hidContacts[TB376FC_TOUCH_MAX_FINGERS]{};
+    uint32_t effectiveCancelMask = 0U;
+    uint8_t outCount = 0U;
+    uint32_t seenMask = 0U;
+    for (uint8_t i = 0U; i < n; ++i) {
+        const uint8_t tid = hidFrame.contacts[i].trackingId;
+        if (tid < 1U || tid > TB376FC_TOUCH_MAX_FINGERS) {
+            continue;
+        }
+        const uint32_t bit = (1U << (tid - 1U));
+        if ((seenMask & bit) != 0U) {
+            continue;
+        }
+        seenMask |= bit;
+        const uint8_t isPalmCancel = ((palmCancelIdMask & bit) != 0U) ? 1U : 0U;
+        hidContacts[outCount].trackingId = tid;
+        hidContacts[outCount].tipDown = isPalmCancel ? 0U : (hidFrame.contacts[i].tipDown ? 1U : 0U);
+        hidContacts[outCount].palmCancel = isPalmCancel;
+        hidContacts[outCount].reserved = 0U;
+        hidContacts[outCount].x = hidFrame.contacts[i].x;
+        hidContacts[outCount].y = hidFrame.contacts[i].y;
+        if (isPalmCancel != 0U) {
+            effectiveCancelMask |= bit;
+        }
+        outCount++;
+    }
+    if (outCount == 0U) {
+        return kIOReturnSuccess;
+    }
+
 #ifdef TB376FC_WITH_ORIGINAL_HID_ABI
     // Apply adaptive stationary-hold deadband + 24ms keepalive dither + release roll-off guard
-    // in screen space to the primary contact (shared identically by real Novatek SPI fingers & profile=3).
-    // Never let holdFilter_ swallow or alter a synthetic palm-cancel report!
-    uint8_t primaryIdx = 0U;
+    // strictly for single-finger non-palm frames; 2+ finger gestures and palm cancels reset
+    // holdFilter_ and pass through with zero dither and zero frame suppression.
     uint8_t keepaliveDither = 0U;
-    if (palmCancel) {
-        if (holdFilterEnabled_ != 0U) {
-            tb376fcTouchFilterFilterReset(&holdFilter_);
-        }
-    } else if (holdFilterEnabled_ != 0U && hidFrame.contactCount > 0U) {
-        for (uint8_t i = 0U; i < hidFrame.contactCount && i < TB376FC_TOUCH_MAX_FINGERS; ++i) {
-            if (hidFrame.contacts[i].tipDown != 0U) {
-                primaryIdx = i;
-                break;
-            }
-        }
-        Tb376fcTouchMappedContact &pc = hidFrame.contacts[primaryIdx];
-        int32_t fx = static_cast<int32_t>(pc.x);
-        int32_t fy = static_cast<int32_t>(pc.y);
-        const int shouldEmit = tb376fcTouchFilterFilterStepEx(
-            &holdFilter_,
-            pc.trackingId ? pc.trackingId : 1U,
-            pc.tipDown,
-            static_cast<int32_t>(pc.x),
-            static_cast<int32_t>(pc.y),
-            &fx,
-            &fy,
-            &keepaliveDither);
-        if (fx < 0) fx = 0;
-        if (fy < 0) fy = 0;
-        const uint32_t maxXClamp = (viewport_.viewportWidth > 1U) ? (viewport_.viewportWidth - 1U) : 3503U;
-        const uint32_t maxYClamp = (viewport_.viewportHeight > 1U) ? (viewport_.viewportHeight - 1U) : 2189U;
-        if (static_cast<uint32_t>(fx) > maxXClamp) fx = static_cast<int32_t>(maxXClamp);
-        if (static_cast<uint32_t>(fy) > maxYClamp) fy = static_cast<int32_t>(maxYClamp);
-        pc.x = static_cast<uint16_t>(fx);
-        pc.y = static_cast<uint16_t>(fy);
-        if (shouldEmit == 0) {
-            publishSeqlockSnapshot(hidFrame);
-            return kIOReturnSuccess;
-        }
+    const int shouldEmit = tb376fcTouchFilterStepMultiTouchHold(
+        &holdFilter_,
+        holdFilterEnabled_,
+        viewport_.viewportWidth,
+        viewport_.viewportHeight,
+        hidContacts,
+        outCount,
+        &keepaliveDither);
+    if (outCount == 1U && hidFrame.contactCount >= 1U) {
+        hidFrame.contacts[0].x = hidContacts[0].x;
+        hidFrame.contacts[0].y = hidContacts[0].y;
     }
     publishSeqlockSnapshot(hidFrame);
+    if (shouldEmit == 0) {
+        return kIOReturnSuccess;
+    }
 
     const uint32_t dispRot = queryDisplayRotationCached();
     const uint32_t vpW = (viewport_.viewportWidth >= 1000U) ? viewport_.viewportWidth : TB376FC_PANEL_WIDTH;
     const uint32_t vpH = (viewport_.viewportHeight >= 1000U) ? viewport_.viewportHeight : TB376FC_PANEL_HEIGHT;
-    const uint8_t n = (hidFrame.contactCount <= TB376FC_TOUCH_MAX_FINGERS)
-                        ? hidFrame.contactCount
-                        : static_cast<uint8_t>(TB376FC_TOUCH_MAX_FINGERS);
-    for (uint8_t i = 0U; i < n; ++i) {
-        uint16_t hx = 0U;
-        uint16_t hy = 0U;
-        tb376fcTouchFilterMapScreenToHid(
-            hidFrame.contacts[i].x,
-            hidFrame.contacts[i].y,
-            vpW, vpH, dispRot,
-            TB376FC_TOUCH_FILTER_HID_LOG_MAX,
-            TB376FC_TOUCH_FILTER_HID_LOG_MAX,
-            &hx, &hy);
-        if (!palmCancel && keepaliveDither != 0U && i == primaryIdx) {
-            // Sub-pixel +-1 HID unit (0.22px = 0.11pt = 0.017mm): ensures IOHIDElementPrivate
-            // dispatches continuous ~0 pt/s timestamped hold events to SpringBoard!
-            hx = (hx > 0U) ? static_cast<uint16_t>(hx - 1U) : static_cast<uint16_t>(hx + 1U);
-        }
-        hidFrame.contacts[i].x = hx;
-        hidFrame.contacts[i].y = hy;
-    }
+    tb376fcTouchFilterMapContactsToHid(
+        hidContacts,
+        outCount,
+        vpW, vpH, dispRot,
+        TB376FC_TOUCH_FILTER_HID_LOG_MAX,
+        TB376FC_TOUCH_FILTER_HID_LOG_MAX,
+        keepaliveDither);
 #else
+    (void)effectiveCancelMask;
     publishSeqlockSnapshot(hidFrame);
 #endif
 
     size_t reportLen = 0U;
-    if (tb376fcTouchBuildSingleFingerHidInputReport(
-            &hidFrame, lastHidReport_, sizeof(lastHidReport_), &reportLen) != TB376FC_TOUCH_OK) {
+    if (tb376fcTouchFilterBuildMultiTouchInputReport(
+            hidContacts, outCount, lastHidReport_, sizeof(lastHidReport_), &reportLen) != 0) {
         return kIOReturnBadArgument;
-    }
-    if (palmCancel && reportLen >= 2U) {
-        // Verified 24A446 IOHIDEventDriver (0xfffffe000a21e820): Confidence (0x47, bit 2) == 0
-        // natively sets TransducerType = 3 (Hand / Palm) instead of 2 (Finger).
-        lastHidReport_[1] = 0x00U;
     }
     tb376fc_touch_hid_reports_sent = tb376fc_touch_hid_reports_sent + 1U;
 
@@ -3723,12 +3778,12 @@ IOReturn Tb376fcNovatekTouchService::emitHidReportEx(const Tb376fcTouchMappedFra
     if (!reportDesc) {
         return kIOReturnNoMemory;
     }
-    if (palmCancel) {
-        __atomic_store_n(&gTb376fcPalmCancelActive, 1U, __ATOMIC_RELEASE);
+    if (effectiveCancelMask != 0U) {
+        __atomic_store_n(&gTb376fcPalmCancelIdMask, effectiveCancelMask, __ATOMIC_RELEASE);
     }
     const IOReturn rc = handleReport(reportDesc, 0U /* kIOHIDReportTypeInput */, 0U);
-    if (palmCancel) {
-        __atomic_store_n(&gTb376fcPalmCancelActive, 0U, __ATOMIC_RELEASE);
+    if (effectiveCancelMask != 0U) {
+        __atomic_store_n(&gTb376fcPalmCancelIdMask, 0U, __ATOMIC_RELEASE);
     }
     reportDesc->release();
     if (rc != kIOReturnSuccess && errLogCount_ < 8U) {
@@ -4277,7 +4332,9 @@ bool Tb376fcNovatekTouchService::pollActiveEventOnce() {
 
     tb376fc_touch_frames_ok = tb376fc_touch_frames_ok + 1U;
     if (!touchIsDisplayLiveAwake()) {
-        if (stylusCfg_.enabled != 0U) {
+        if (lastContactCount_ > 0U || lastActiveFingerCount_ > 0U) {
+            cancelContactsForSleepLocked(true);
+        } else if (stylusCfg_.enabled != 0U) {
             cancelActiveStylusIfNeeded("sleep-pkt");
         }
         tb376fc_touch_sleep_suppressed = tb376fc_touch_sleep_suppressed + 1U;
@@ -4411,6 +4468,14 @@ bool Tb376fcNovatekTouchService::pollActiveEventOnce() {
                                  : static_cast<uint8_t>(TB376FC_TOUCH_MAX_FINGERS);
     for (uint8_t i = 0U; i < curCount; ++i) {
         const Tb376fcNt36536Finger &src = evt.fingers[i];
+        if (src.id < 1U || src.id > TB376FC_TOUCH_MAX_FINGERS) {
+            continue;
+        }
+        const uint32_t bit = (1U << (src.id - 1U));
+        if ((currentIdMask & bit) != 0U) {
+            continue;
+        }
+        currentIdMask |= bit;
         Tb376fcTouchMappedContact &dst = mapped.contacts[mapped.contactCount++];
         dst.slot = src.slot;
         dst.trackingId = src.id;
@@ -4435,9 +4500,6 @@ bool Tb376fcNovatekTouchService::pollActiveEventOnce() {
         if (dst.tipDown != 0U) {
             mapped.activeCount++;
         }
-        if (dst.trackingId > 0U && dst.trackingId <= TB376FC_TOUCH_MAX_FINGERS) {
-            currentIdMask |= (1U << (dst.trackingId - 1U));
-        }
     }
 
     // Explicitly include lifted fingers (present in previous frame, absent now) with tipDown=0
@@ -4456,12 +4518,14 @@ bool Tb376fcNovatekTouchService::pollActiveEventOnce() {
         }
     }
 
-    // Rev4 Layer-1 Palm Rejection (zero stuck touches, binary-verified 24A446 + NT36536):
+    // Deterministic Layer-1 Palm Rejection (zero stuck touches, binary-verified 24A446 + NT36536):
     // - Hover/tip + 200ms Apple liftOff/hover grace + NT36536 touchMajor BigPalm (>=28 always, >=18 in 10s session)
     // - 36ms pre-hover roll-in holdback during active 10s stylus session
-    // - Per-contact palm cancel via Confidence=0 + Hand(3) + EventMask(0x80) + ChildEventMask(0xb0018 |= 0x80)
+    // - Unified atomic multi-touch + per-contact palm cancel (Confidence=0 + Hand(3) + Cancel 0x80)
+    //   so cancelling a palm never lifts or disrupts concurrent genuine fingertip contacts!
     Tb376fcTouchMappedFrame hidOut{};
-    Tb376fcTouchMappedContact cancelContacts[TB376FC_TOUCH_MAX_FINGERS]{};
+    const uint32_t preStepDeliveredMask = stylusPalm_.deliveredDownMask;
+    uint32_t palmCancelMask = 0U;
     uint8_t cancelCount = 0U;
     uint32_t palmSupDelta = 0U;
     uint8_t palmDiagId = 0U;
@@ -4493,22 +4557,19 @@ bool Tb376fcNovatekTouchService::pollActiveEventOnce() {
         if (palmSupDelta != 0U) {
             __atomic_fetch_add(&tb376fc_stylus_palm_suppressed, palmSupDelta, __ATOMIC_RELAXED);
         }
-        for (uint8_t i = 0U; i < pOutCount; ++i) {
+        for (uint8_t i = 0U; i < pOutCount && hidOut.contactCount < TB376FC_TOUCH_MAX_FINGERS; ++i) {
             Tb376fcTouchMappedContact c = mapped.contacts[pOut[i].origIdx];
             if (pOut[i].cancelled != 0U) {
                 c.status = TB376FC_NVT_EVT_RELEASE;
                 c.tipDown = 0U;
-                if (cancelCount < TB376FC_TOUCH_MAX_FINGERS) {
-                    cancelContacts[cancelCount++] = c;
+                if (c.trackingId >= 1U && c.trackingId <= TB376FC_TOUCH_MAX_FINGERS) {
+                    palmCancelMask |= (1U << (c.trackingId - 1U));
                 }
-                continue;
+                cancelCount++;
+            } else if (c.tipDown != 0U) {
+                hidOut.activeCount++;
             }
-            if (hidOut.contactCount < TB376FC_TOUCH_MAX_FINGERS) {
-                if (c.tipDown != 0U) {
-                    hidOut.activeCount++;
-                }
-                hidOut.contacts[hidOut.contactCount++] = c;
-            }
+            hidOut.contacts[hidOut.contactCount++] = c;
         }
     } else {
         hidOut = mapped;
@@ -4516,19 +4577,34 @@ bool Tb376fcNovatekTouchService::pollActiveEventOnce() {
 
     const uint8_t prevActive = lastActiveFingerCount_;
 
-    // Track bottom-edge start BEFORE emitting the HID report so the IOHIDEventDriver
+    // Track single-finger edge-swipe start BEFORE emitting the HID report so the IOHIDEventDriver
     // dispatchEvent wrapper marks kIOHIDDigitizerEventFromEdgeTip (0x800) synchronously.
+    // Multi-finger gestures (activeCount >= 2) never assert FromEdgeTip.
     if (hidOut.activeCount == 0U) {
         if (prevActive == 0U) {
             __atomic_store_n(&gTb376fcEdgeSwipeActive, 0U, __ATOMIC_RELEASE);
         }
-    } else if (prevActive == 0U && hidOut.contactCount > 0U) {
-        const uint16_t startY = hidOut.contacts[0].y;
-        const uint32_t isEdge = tb376fcTouchFilterIsEdgeStart(startY, viewport_.viewportHeight) ? 1U : 0U;
+    } else if (hidOut.activeCount >= 2U) {
+        __atomic_store_n(&gTb376fcEdgeSwipeActive, 0U, __ATOMIC_RELEASE);
+    } else if (prevActive == 0U) {
+        uint32_t isEdge = 0U;
+        for (uint8_t i = 0U; i < hidOut.contactCount && i < TB376FC_TOUCH_MAX_FINGERS; ++i) {
+            if (hidOut.contacts[i].tipDown != 0U) {
+                isEdge = tb376fcTouchFilterIsEdgeStart(hidOut.contacts[i].y, viewport_.viewportHeight) ? 1U : 0U;
+                break;
+            }
+        }
         __atomic_store_n(&gTb376fcEdgeSwipeActive, isEdge, __ATOMIC_RELEASE);
     }
 
     if (!touchIsDisplayLiveAwake()) {
+        if (lastContactCount_ > 0U || lastActiveFingerCount_ > 0U) {
+            // Restore pre-step deliveredDownMask: hidOut for this frame was not emitted, so
+            // any finger lifted/palm-cancelled by tb376fcStylusPalmFilterStep() above is still
+            // down in IOHIDEventDriver and must be cancelled atomically on sleep.
+            stylusPalm_.deliveredDownMask = preStepDeliveredMask;
+            cancelContactsForSleepLocked(true);
+        }
         tb376fc_touch_sleep_suppressed = tb376fc_touch_sleep_suppressed + 1U;
         __atomic_store_n(&gTb376fcEdgeSwipeActive, 0U, __ATOMIC_RELEASE);
         tb376fcTouchFilterFilterReset(&holdFilter_);
@@ -4539,15 +4615,8 @@ bool Tb376fcNovatekTouchService::pollActiveEventOnce() {
     }
 
     IOReturn hidRc = kIOReturnSuccess;
-    for (uint8_t ci = 0U; ci < cancelCount; ++ci) {
-        Tb376fcTouchMappedFrame cancelFrame{};
-        cancelFrame.contactCount = 1U;
-        cancelFrame.activeCount = 0U;
-        cancelFrame.contacts[0] = cancelContacts[ci];
-        hidRc = emitHidReportEx(cancelFrame, true);
-    }
     if (hidOut.contactCount > 0U) {
-        hidRc = emitHidReport(hidOut);
+        hidRc = emitHidReportEx(hidOut, palmCancelMask);
     }
     if ((palmSupDelta != 0U || cancelCount != 0U) && palmLogCount_ < 16U) {
         palmLogCount_++;
@@ -4675,6 +4744,131 @@ void Tb376fcNovatekTouchService::runQemuSyntheticTouchSuite() {
         (void)emitHidReport(frame);
         IOSleep(32U);
     }
+    syncDisplayUuidAndHidStack(true, 999U);
+}
+
+void Tb376fcNovatekTouchService::runMultiTouchLiveSelfTest() {
+    // Boot-arg-gated verify-only self-test (tb376fc-touch-mt-selftest=1, fail-closed 0 in prod):
+    // Exercises 2-finger pinch + out-of-order lift (2->1->0), 4-finger simultaneous + all-lift (4->0),
+    // and mixed per-contact palm cancel (id=1 stays Finger while id=2 cancels as Hand+Cancel) through
+    // real 24A446 IOHIDEventDriver::handleDigitizerCollectionReport.
+    if (!sdimSynced_ && sdimSwapArg_ != 0U) {
+        syncDisplayUuidAndHidStack(false, 999U);
+    }
+    tb376fcTouchFilterFilterReset(&holdFilter_);
+    const uint32_t vpW = (viewport_.viewportWidth >= 1000U) ? viewport_.viewportWidth : TB376FC_PANEL_WIDTH;
+    const uint32_t vpH = (viewport_.viewportHeight >= 1000U) ? viewport_.viewportHeight : TB376FC_PANEL_HEIGHT;
+    const uint16_t cx = static_cast<uint16_t>(vpW / 2U);
+    const uint16_t cy = static_cast<uint16_t>(vpH / 2U);
+    auto makeContact = [](uint8_t tid, uint16_t x, uint16_t y, uint8_t evt, bool down) {
+        Tb376fcTouchMappedContact c{};
+        c.slot = static_cast<uint8_t>(tid - 1U);
+        c.trackingId = tid;
+        c.status = evt;
+        c.tipDown = down ? 1U : 0U;
+        c.inSafeViewport = 1U;
+        c.x = x;
+        c.y = y;
+        c.area = 12U;
+        c.pressure = down ? 1U : 0U;
+        return c;
+    };
+
+    const uint32_t ev2Before = __atomic_load_n(&tb376fc_mt_events_2f, __ATOMIC_ACQUIRE);
+    const uint32_t ev4Before = __atomic_load_n(&tb376fc_mt_events_4f, __ATOMIC_ACQUIRE);
+    const uint32_t canBefore = __atomic_load_n(&tb376fc_mt_palm_cancels, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&gTb376fcEdgeSwipeActive, 0U, __ATOMIC_RELEASE);
+
+    // 1. 2-finger spread + out-of-order lift (2 -> 1 -> 0)
+    for (uint32_t s = 0U; s <= 5U; ++s) {
+        Tb376fcTouchMappedFrame f{};
+        const uint16_t dx = static_cast<uint16_t>(120U + (s * 20U));
+        const uint8_t ev = (s == 0U) ? TB376FC_NVT_EVT_ENTER : TB376FC_NVT_EVT_MOVE;
+        f.contacts[0] = makeContact(1U, static_cast<uint16_t>(cx - dx), cy, ev, true);
+        f.contacts[1] = makeContact(2U, static_cast<uint16_t>(cx + dx), cy, ev, true);
+        f.contactCount = 2U;
+        f.activeCount = 2U;
+        (void)emitHidReportEx(f, 0U);
+        IOSleep(8U);
+    }
+    {
+        // Lift id=1 while id=2 remains active
+        Tb376fcTouchMappedFrame f{};
+        f.contacts[0] = makeContact(1U, static_cast<uint16_t>(cx - 220U), cy, TB376FC_NVT_EVT_RELEASE, false);
+        f.contacts[1] = makeContact(2U, static_cast<uint16_t>(cx + 230U), cy, TB376FC_NVT_EVT_MOVE, true);
+        f.contactCount = 2U;
+        f.activeCount = 1U;
+        (void)emitHidReportEx(f, 0U);
+        IOSleep(8U);
+    }
+    {
+        // Continue id=2 alone, then lift id=2 cleanly
+        Tb376fcTouchMappedFrame f{};
+        f.contacts[0] = makeContact(2U, static_cast<uint16_t>(cx + 240U), cy, TB376FC_NVT_EVT_MOVE, true);
+        f.contactCount = 1U;
+        f.activeCount = 1U;
+        (void)emitHidReportEx(f, 0U);
+        IOSleep(8U);
+        f.contacts[0] = makeContact(2U, static_cast<uint16_t>(cx + 240U), cy, TB376FC_NVT_EVT_RELEASE, false);
+        f.activeCount = 0U;
+        (void)emitHidReportEx(f, 0U);
+        IOSleep(16U);
+    }
+
+    // 2. 4-finger simultaneous down + move + atomic 4->0 lift
+    for (uint32_t s = 0U; s <= 4U; ++s) {
+        Tb376fcTouchMappedFrame f{};
+        const bool down = (s < 4U);
+        const uint8_t ev = (s == 0U) ? TB376FC_NVT_EVT_ENTER : (down ? TB376FC_NVT_EVT_MOVE : TB376FC_NVT_EVT_RELEASE);
+        const uint16_t dy = static_cast<uint16_t>(s * 12U);
+        f.contacts[0] = makeContact(1U, static_cast<uint16_t>(cx - 300U), static_cast<uint16_t>(cy - dy), ev, down);
+        f.contacts[1] = makeContact(2U, static_cast<uint16_t>(cx - 100U), static_cast<uint16_t>(cy - dy), ev, down);
+        f.contacts[2] = makeContact(3U, static_cast<uint16_t>(cx + 100U), static_cast<uint16_t>(cy - dy), ev, down);
+        f.contacts[3] = makeContact(4U, static_cast<uint16_t>(cx + 300U), static_cast<uint16_t>(cy - dy), ev, down);
+        f.contactCount = 4U;
+        f.activeCount = down ? 4U : 0U;
+        (void)emitHidReportEx(f, 0U);
+        IOSleep(8U);
+    }
+    IOSleep(16U);
+
+    // 3. Mixed per-contact palm cancel: id=1 stays active Finger while id=2 cancels as Hand+Cancel
+    {
+        Tb376fcTouchMappedFrame f{};
+        f.contacts[0] = makeContact(1U, static_cast<uint16_t>(cx - 160U), cy, TB376FC_NVT_EVT_ENTER, true);
+        f.contacts[1] = makeContact(2U, static_cast<uint16_t>(cx + 160U), cy, TB376FC_NVT_EVT_ENTER, true);
+        f.contactCount = 2U;
+        f.activeCount = 2U;
+        (void)emitHidReportEx(f, 0U);
+        IOSleep(8U);
+
+        f.contacts[0] = makeContact(1U, static_cast<uint16_t>(cx - 170U), cy, TB376FC_NVT_EVT_MOVE, true);
+        f.contacts[1] = makeContact(2U, static_cast<uint16_t>(cx + 160U), cy, TB376FC_NVT_EVT_RELEASE, false);
+        f.contactCount = 2U;
+        f.activeCount = 1U;
+        (void)emitHidReportEx(f, (1U << 1U));  // Cancel ONLY id=2
+        IOSleep(8U);
+
+        f.contacts[0] = makeContact(1U, static_cast<uint16_t>(cx - 180U), cy, TB376FC_NVT_EVT_RELEASE, false);
+        f.contactCount = 1U;
+        f.activeCount = 0U;
+        (void)emitHidReportEx(f, 0U);
+        IOSleep(8U);
+    }
+
+    const uint32_t ev2Delta = __atomic_load_n(&tb376fc_mt_events_2f, __ATOMIC_ACQUIRE) - ev2Before;
+    const uint32_t ev4Delta = __atomic_load_n(&tb376fc_mt_events_4f, __ATOMIC_ACQUIRE) - ev4Before;
+    const uint32_t canDelta = __atomic_load_n(&tb376fc_mt_palm_cancels, __ATOMIC_ACQUIRE) - canBefore;
+    const uint32_t maxCh = __atomic_load_n(&tb376fc_mt_max_children, __ATOMIC_ACQUIRE);
+    const bool ok = (maxCh >= 4U && ev2Delta >= 8U && ev4Delta >= 4U && canDelta >= 1U);
+    tb376fcTouchFilterFilterReset(&holdFilter_);
+    IOLog("[tb376fc-touch] mt_selftest max_ch=%u ev2=%u ev4=%u palm_can=%u rpt=%u result=%s\n",
+          static_cast<unsigned>(maxCh),
+          static_cast<unsigned>(ev2Delta),
+          static_cast<unsigned>(ev4Delta),
+          static_cast<unsigned>(canDelta),
+          static_cast<unsigned>(tb376fc_touch_hid_reports_sent),
+          ok ? "PASS" : "FAIL");
     syncDisplayUuidAndHidStack(true, 999U);
 }
 
@@ -7369,6 +7563,16 @@ void Tb376fcNovatekTouchService::pollLoop() {
             lastReadTicks = mach_absolute_time();
             continue;
         }
+        if (mtSelfTestArg_ != 0U && !mtSelfTestRan_ && touchIsDisplayLiveAwake() &&
+            tb376fc_edge_wrapper_installed != 0U && tb376fc_uc_count > 0U && totalMs >= 5000U) {
+            mtSelfTestRan_ = true;
+            if (pollActiveLock_) IOLockLock(pollActiveLock_);
+            runMultiTouchLiveSelfTest();
+            if (pollActiveLock_) IOLockUnlock(pollActiveLock_);
+            msSinceRead = 0U;
+            lastReadTicks = mach_absolute_time();
+            continue;
+        }
 
         // Read-only 3-Hall magnetic pen-dock check (GPIO 157/78/129 active-LOW, 50 ms debounce).
         if (stylusCfg_.enabled != 0U && msSinceDockPoll_ >= 24U) {
@@ -7376,8 +7580,8 @@ void Tb376fcNovatekTouchService::pollLoop() {
             pollStylusDockHalls(touchNowMs());
         }
 
-        // Track A1 Tier-3B: NT36536 TDDI LPWG ({0x50,0x13}) / Deep Sleep ({0x50,0x11}) + GPIO 176 wake.
-        // Strictly silences periodic SPI polling while asleep; when tb376fc-touch-lpwg=0, falls through to S1-Rev6.
+        // NT36536 TDDI LPWG ({0x50,0x13}) / Deep Sleep ({0x50,0x11}) + GPIO 176 wake.
+        // Strictly silences periodic SPI polling while asleep; when tb376fc-touch-lpwg=0, falls through to legacy polling.
         if (lpwgEnabled) {
             const bool nowPowered = isDisplayPanelPowered();
             const bool nowDcsAsleep = isDisplayDcsAsleep();
@@ -7466,7 +7670,7 @@ void Tb376fcNovatekTouchService::pollLoop() {
                 }
             }
         } else if (!touchIsDisplayLiveAwake()) {
-            // S1-Rev6 exact fallback (tb376fc-touch-lpwg=0)
+            // Non-LPWG reset-to-sleep fallback (tb376fc-touch-lpwg=0)
             cancelContactsForSleepLocked(false);
             tb376fc_touch_sleep_suppressed = tb376fc_touch_sleep_suppressed + 1U;
             msSinceRead = 0U;
@@ -7692,7 +7896,7 @@ bool Tb376fcNovatekTouchService::start(IOService *provider) {
     tb376fcTapWakeInit(&tapWake_, tapWakeArg);
     IOLog("[tb376fc-touch] tap-to-wake mode=%u (1=single 2=double 0=off)\n",
           static_cast<unsigned>(tapWake_.mode));
-    // Tier-3B: NT36536 TDDI LPWG ({0x50,0x13}) / Deep Sleep ({0x50,0x11}) boot-args.
+    // NT36536 TDDI LPWG ({0x50,0x13}) / Deep Sleep ({0x50,0x11}) boot-args.
     uint32_t lpwgArg = 0U;
     const bool hasLpwgArg = PE_parse_boot_argn("tb376fc-touch-lpwg", &lpwgArg, sizeof(lpwgArg));
     uint32_t a1TierArg = 0U;
@@ -7714,11 +7918,15 @@ bool Tb376fcNovatekTouchService::start(IOService *provider) {
     uint32_t hfEn = 1U;
     (void)PE_parse_boot_argn("tb376fc-touch-hold-filter", &hfEn, sizeof(hfEn));
     holdFilterEnabled_ = (hfEn != 0U) ? 1U : 0U;
-    IOLog("[tb376fc-touch] fast=%u irq_pol=%u act_ms=%u irq_gate=%u sdim_swap=%u hold_flt=%u log_max=%u\n",
+    uint32_t mtTestArg = 0U;
+    (void)PE_parse_boot_argn("tb376fc-touch-mt-selftest", &mtTestArg, sizeof(mtTestArg));
+    mtSelfTestArg_ = (mtTestArg != 0U) ? 1U : 0U;
+    IOLog("[tb376fc-touch] fast=%u irq_pol=%u act_ms=%u irq_gate=%u sdim_swap=%u hold_flt=%u log_max=%u mt_test=%u\n",
           touchFast_ ? 1U : 0U, static_cast<unsigned>(touchIrqPol_), static_cast<unsigned>(touchActiveMs_),
           static_cast<unsigned>(touchIrqGate_),
           static_cast<unsigned>(sdimSwapArg_), static_cast<unsigned>(holdFilterEnabled_),
-          static_cast<unsigned>(TB376FC_TOUCH_FILTER_HID_LOG_MAX));
+          static_cast<unsigned>(TB376FC_TOUCH_FILTER_HID_LOG_MAX),
+          static_cast<unsigned>(mtSelfTestArg_));
 
     // Active Stylus (Lenovo AP501U) boot-args (tb376fc-stylus=0 = instant kill-switch).
     stylusCfg_ = tb376fcStylusDefaultConfig();
@@ -7776,7 +7984,8 @@ bool Tb376fcNovatekTouchService::start(IOService *provider) {
     } else {
         IOLog("[tb376fc-touch] sim=1: skipping SM8735 MMIO/SPI bringup for QEMU HID E2E test\n");
     }
-    IOLog("[tb376fc-touch] step=30 registerCatalogue(13/4, score=60000) + publishHidProperties(tr=1, ew=%u)\n",
+    IOLog("[tb376fc-touch] step=30 registerCatalogue(13/4, score=60000) + publishHidProperties(tr=%u, cd=1, ew=%u)\n",
+          static_cast<unsigned>(TB376FC_TOUCH_MAX_FINGERS),
           edgeWrapEnabled_ ? 1U : 0U);
     registerNativeTouchScreenEventDriverPersonality();
     publishHidProperties();

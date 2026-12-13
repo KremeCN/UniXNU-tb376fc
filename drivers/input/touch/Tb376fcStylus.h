@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /*
  * Lenovo Xiaoxin Pad Pro 13 (Lenovo TB376FC, Qualcomm SM8735P / Novatek NT36536)
- * Track S1 () — Active Stylus Core (Lenovo AP501U / Native iPadOS 27 Apple Pencil).
+ * Active Stylus Core (Lenovo AP501U / Native iPadOS 27 Apple Pencil).
  *
  * Pure-integer freestanding C11 -pedantic & C++17 header:
  *   - 0 FP/SIMD instructions, 0 dynamic allocation, 0 STL
@@ -1279,6 +1279,7 @@ static inline void tb376fcStylusPalmFilterStep(
 
     uint8_t nOut = 0U;
     uint32_t supDelta = 0U;
+    uint32_t seenMask = 0U;
     const uint8_t nIn = (inCount <= TB376FC_STYLUS_PALM_MAX_FINGERS)
                             ? inCount
                             : (uint8_t)TB376FC_STYLUS_PALM_MAX_FINGERS;
@@ -1290,6 +1291,10 @@ static inline void tb376fcStylusPalmFilterStep(
         }
         const uint32_t idx = (uint32_t)(c.trackingId - 1U);
         const uint32_t bit = (UINT32_C(1) << idx);
+        if ((seenMask & bit) != 0U) {
+            continue;
+        }
+        seenMask |= bit;
 
         if (palmEnabled == 0U) {
             st->suppressedMask &= ~bit;

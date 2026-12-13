@@ -1,0 +1,1194 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Host C++17 ASan+UBSan Unit Test Suite (8 Suites) for 10-Finger Parallel Mode Multi-Touch HID
+// Reporting and Stylus/Palm-Rejection Concurrency (verified against 24A446 IOHIDEventDriver).
+#include "Tb376fcNt36536Protocol.h"
+#include "Tb376fcStylus.h"
+#include "Tb376fcTouchFilter.h"
+
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+
+namespace {
+
+static uint16_t readLe16(const uint8_t *p) {
+    return static_cast<uint16_t>(static_cast<uint16_t>(p[0]) |
+                                 (static_cast<uint16_t>(p[1]) << 8U));
+}
+
+static void putBe16(uint8_t *dst, uint16_t v) {
+    dst[0] = static_cast<uint8_t>((v >> 8U) & 0xFFU);
+    dst[1] = static_cast<uint8_t>(v & 0xFFU);
+}
+
+// ============================================================================
+// Minimal USB HID Short-Item Descriptor Parser (verifies descriptor contract)
+// ============================================================================
+struct ParsedHidField {
+    uint8_t reportId;
+    uint16_t usagePage;
+    uint16_t usage;
+    uint8_t collectionDepth;
+    uint8_t collectionType;
+    uint16_t collectionUsage;
+    int32_t logicalMin;
+    int32_t logicalMax;
+    int32_t physicalMin;
+    int32_t physicalMax;
+    uint32_t unit;
+    uint8_t unitExponent;
+    uint32_t reportSize;
+    uint32_t reportCount;
+    uint8_t inputFlags;
+    uint8_t isFeature;
+};
+
+struct ParsedHidDescriptor {
+    uint32_t appCollections;
+    uint32_t fingerCollections;
+    uint32_t featureCount;
+    uint32_t totalInputBits;
+    uint32_t fieldCount;
+    ParsedHidField fields[128];
+};
+
+static ParsedHidDescriptor parseHidDescriptor(const uint8_t *desc, size_t len) {
+    ParsedHidDescriptor out{};
+    uint16_t usagePage = 0U;
+    int32_t logMin = 0;
+    int32_t logMax = 0;
+    int32_t physMin = 0;
+    int32_t physMax = 0;
+    uint32_t unit = 0U;
+    uint8_t unitExp = 0U;
+    uint32_t repSize = 0U;
+    uint32_t repCount = 0U;
+    uint8_t repId = 0U;
+
+    uint16_t localUsages[16]{};
+    uint32_t localUsageCount = 0U;
+
+    uint8_t collTypeStack[8]{};
+    uint16_t collUsageStack[8]{};
+    uint8_t collDepth = 0U;
+
+    size_t pos = 0U;
+    while (pos < len) {
+        const uint8_t prefix = desc[pos++];
+        assert(prefix != 0xFEU);  // No long items expected
+        const uint8_t sizeCode = prefix & 0x03U;
+        const size_t dataLen = (sizeCode == 3U) ? 4U : sizeCode;
+        assert(pos + dataLen <= len);
+
+        uint32_t uval = 0U;
+        for (size_t i = 0U; i < dataLen; ++i) {
+            uval |= (static_cast<uint32_t>(desc[pos + i]) << (8U * i));
+        }
+        int32_t sval = static_cast<int32_t>(uval);
+        if (dataLen == 1U && (uval & 0x80U) != 0U) {
+            sval = static_cast<int32_t>(uval | 0xFFFFFF00U);
+        } else if (dataLen == 2U && (uval & 0x8000U) != 0U) {
+            sval = static_cast<int32_t>(uval | 0xFFFF0000U);
+        }
+        pos += dataLen;
+
+        const uint8_t type = (prefix >> 2U) & 0x03U;
+        const uint8_t tag = (prefix >> 4U) & 0x0FU;
+
+        if (type == 1U) {  // Global
+            switch (tag) {
+                case 0x0U: usagePage = static_cast<uint16_t>(uval); break;
+                case 0x1U: logMin = sval; break;
+                case 0x2U: logMax = sval; break;
+                case 0x3U: physMin = sval; break;
+                case 0x4U: physMax = sval; break;
+                case 0x5U: unitExp = static_cast<uint8_t>(uval & 0x0FU); break;
+                case 0x6U: unit = uval; break;
+                case 0x7U: repSize = uval; break;
+                case 0x8U: repId = static_cast<uint8_t>(uval); break;
+                case 0x9U: repCount = uval; break;
+                default: assert(false && "Unexpected HID global tag"); break;
+            }
+        } else if (type == 2U) {  // Local
+            if (tag == 0x0U) {
+                assert(localUsageCount < 16U);
+                localUsages[localUsageCount++] = static_cast<uint16_t>(uval);
+            } else {
+                assert(false && "Unexpected HID local tag");
+            }
+        } else if (type == 0U) {  // Main
+            if (tag == 0xAU) {  // Collection
+                assert(collDepth < 8U);
+                const uint16_t cu = (localUsageCount > 0U) ? localUsages[0] : 0U;
+                collTypeStack[collDepth] = static_cast<uint8_t>(uval);
+                collUsageStack[collDepth] = cu;
+                collDepth++;
+                if (uval == 0x01U && usagePage == 0x0DU && cu == 0x04U) {
+                    out.appCollections++;
+                }
+                if (uval == 0x00U && usagePage == 0x0DU && cu == 0x22U) {
+                    out.fingerCollections++;
+                }
+            } else if (tag == 0xCU) {  // End Collection
+                assert(collDepth > 0U);
+                collDepth--;
+            } else if (tag == 0x8U || tag == 0xBU) {  // Input or Feature
+                const bool isFeature = (tag == 0xBU);
+                if (isFeature) {
+                    out.featureCount++;
+                } else {
+                    out.totalInputBits += repSize * repCount;
+                }
+                const bool isConst = ((uval & 0x01U) != 0U);
+                const uint32_t emitCount = isConst ? 1U : repCount;
+                for (uint32_t k = 0U; k < emitCount; ++k) {
+                    assert(out.fieldCount < 128U);
+                    ParsedHidField &f = out.fields[out.fieldCount++];
+                    f.reportId = repId;
+                    f.usagePage = usagePage;
+                    f.usage = isConst ? 0U
+                                      : ((k < localUsageCount) ? localUsages[k]
+                                                               : (localUsageCount > 0U ? localUsages[localUsageCount - 1U] : 0U));
+                    f.collectionDepth = collDepth;
+                    f.collectionType = (collDepth > 0U) ? collTypeStack[collDepth - 1U] : 0xFFU;
+                    f.collectionUsage = (collDepth > 0U) ? collUsageStack[collDepth - 1U] : 0U;
+                    f.logicalMin = logMin;
+                    f.logicalMax = logMax;
+                    f.physicalMin = physMin;
+                    f.physicalMax = physMax;
+                    f.unit = unit;
+                    f.unitExponent = unitExp;
+                    f.reportSize = repSize;
+                    f.reportCount = isConst ? repCount : 1U;
+                    f.inputFlags = static_cast<uint8_t>(uval);
+                    f.isFeature = isFeature ? 1U : 0U;
+                }
+            } else {
+                assert(false && "Unexpected HID main tag");
+            }
+            localUsageCount = 0U;
+        }
+    }
+    assert(collDepth == 0U);
+    return out;
+}
+
+// ============================================================================
+// Faithful 24A446 IOHIDEventDriver Multi-Touch Collection Behavioral Model
+// Mirrors:
+//   - handleDigitizerCollectionReport (0xfffffe000a21d230)
+//   - createDigitizerTransducerEventForReport (0xfffffe000a21e158)
+//   - tb376fcEdgeDispatchEvent per-contact palm-cancel wrapper
+// ============================================================================
+struct Sim24A446ChildEvent {
+    uint8_t contactId;
+    uint8_t transducerType;  // 2 = Finger, 3 = Hand/Palm
+    uint8_t touch;
+    uint8_t range;
+    uint16_t x;
+    uint16_t y;
+    uint32_t eventMask;
+};
+
+struct Sim24A446CollectionEvent {
+    bool emitted;
+    uint8_t touch;
+    uint8_t range;
+    uint32_t eventMask;
+    uint32_t childEventMask;
+    uint8_t childCount;
+    Sim24A446ChildEvent children[TB376FC_TOUCH_FILTER_MAX_CONTACTS];
+};
+
+struct Sim24A446EventDriver {
+    struct ElementCache {
+        uint8_t flags;
+        uint8_t contactId;
+        uint16_t x;
+        uint16_t y;
+        bool initialized;
+    };
+    struct TransducerState {
+        bool used;
+        uint8_t contactId;
+        uint8_t lastTouch;
+        uint8_t lastRange;
+        uint16_t lastX;
+        uint16_t lastY;
+    };
+
+    ElementCache elem[TB376FC_TOUCH_FILTER_MAX_CONTACTS]{};
+    TransducerState states[TB376FC_TOUCH_FILTER_MAX_CONTACTS]{};
+    uint32_t stateOverloads{0U};
+    uint32_t zeroIdLookups{0U};
+
+    TransducerState *findOrAllocState(uint8_t cid) {
+        if (cid == 0U) {
+            zeroIdLookups++;
+        }
+        for (uint32_t i = 0U; i < TB376FC_TOUCH_FILTER_MAX_CONTACTS; ++i) {
+            if (states[i].used && states[i].contactId == cid) {
+                return &states[i];
+            }
+        }
+        for (uint32_t i = 0U; i < TB376FC_TOUCH_FILTER_MAX_CONTACTS; ++i) {
+            if (!states[i].used) {
+                states[i].used = true;
+                states[i].contactId = cid;
+                states[i].lastTouch = 0U;
+                states[i].lastRange = 0U;
+                states[i].lastX = 0U;
+                states[i].lastY = 0U;
+                return &states[i];
+            }
+        }
+        stateOverloads++;
+        return nullptr;
+    }
+
+    uint32_t activeTouchCount() const {
+        uint32_t cnt = 0U;
+        for (uint32_t i = 0U; i < TB376FC_TOUCH_FILTER_MAX_CONTACTS; ++i) {
+            if (states[i].used && states[i].lastTouch != 0U) {
+                cnt++;
+            }
+        }
+        return cnt;
+    }
+
+    Sim24A446CollectionEvent handleReport(const uint8_t *report, size_t len, uint32_t palmCancelIdMask) {
+        assert(len == TB376FC_TOUCH_FILTER_HID_REPORT_BYTES);
+        assert(report[0] == TB376FC_TOUCH_FILTER_HID_REPORT_ID);
+
+        Sim24A446CollectionEvent out{};
+        for (uint32_t s = 0U; s < TB376FC_TOUCH_FILTER_MAX_CONTACTS; ++s) {
+            const size_t off = 1U + (s * TB376FC_TOUCH_FILTER_HID_FINGER_BYTES);
+            const uint8_t flags = report[off + 0U];
+            const uint8_t cid = report[off + 1U];
+            const uint16_t x = readLe16(report + off + 2U);
+            const uint16_t y = readLe16(report + off + 4U);
+
+            const uint8_t tip = flags & 0x01U;
+            const uint8_t inRange = (flags >> 1U) & 0x01U;
+            const uint8_t conf = (flags >> 2U) & 0x01U;
+
+            // IOHIDElementPrivate change tracking + 0a21e5ac (TipSwitch==1 forces changed=1)
+            bool changed = !elem[s].initialized ||
+                           elem[s].flags != flags ||
+                           elem[s].contactId != cid ||
+                           elem[s].x != x ||
+                           elem[s].y != y ||
+                           (tip != 0U);
+            elem[s].flags = flags;
+            elem[s].contactId = cid;
+            elem[s].x = x;
+            elem[s].y = y;
+            elem[s].initialized = true;
+
+            if (!changed) {
+                continue;
+            }
+
+            // 0a21e820 -> 0a21e9fc: Confidence==1 -> Finger(2), Confidence==0 -> Hand(3)
+            const uint8_t trType = (conf != 0U) ? 2U : 3U;
+
+            TransducerState *st = findOrAllocState(cid);
+            assert(st != nullptr);
+
+            // 0a21ed30..0a21ed48: drop idle slot iff lastTouch==0 && newTouch==0 && newRange==0
+            const bool touchChanged = (st->lastTouch != tip);
+            if (!touchChanged && tip == 0U && inRange == 0U) {
+                st->lastRange = 0U;
+                continue;
+            }
+
+            uint32_t evMask = 0U;
+            if (st->lastRange != inRange) {
+                evMask |= 0x01U;  // Range
+            }
+            if (touchChanged) {
+                evMask |= 0x02U;  // Touch
+            }
+            if (inRange != 0U && (st->lastX != x || st->lastY != y)) {
+                evMask |= 0x04U;  // Position
+            }
+
+            st->lastTouch = tip;
+            st->lastRange = inRange;
+            st->lastX = x;
+            st->lastY = y;
+
+            Sim24A446ChildEvent &ch = out.children[out.childCount++];
+            ch.contactId = cid;
+            ch.transducerType = trType;
+            ch.touch = tip;
+            ch.range = inRange;
+            ch.x = x;
+            ch.y = y;
+            ch.eventMask = evMask;
+
+            out.touch |= tip;
+            out.range |= inRange;
+            out.eventMask |= evMask;
+            out.childEventMask |= evMask;
+        }
+
+        if (out.childCount > 0U) {
+            out.emitted = true;
+            // Apply tb376fcEdgeDispatchEvent per-contact palm-cancel semantics
+            if (palmCancelIdMask != 0U) {
+                uint32_t cancelledChildren = 0U;
+                for (uint8_t i = 0U; i < out.childCount; ++i) {
+                    Sim24A446ChildEvent &ch = out.children[i];
+                    const bool idMatch =
+                        (ch.contactId >= 1U && ch.contactId <= TB376FC_TOUCH_FILTER_MAX_CONTACTS &&
+                         ((palmCancelIdMask & (1U << (ch.contactId - 1U))) != 0U));
+                    if (idMatch || ch.transducerType == 3U) {
+                        ch.transducerType = 3U;
+                        ch.touch = 0U;
+                        ch.range = 0U;
+                        ch.eventMask |= TB376FC_HID_DIG_EVT_CANCEL;
+                        cancelledChildren++;
+                    }
+                }
+                if (cancelledChildren > 0U) {
+                    if (out.touch == 0U) {
+                        out.eventMask |= TB376FC_HID_DIG_EVT_CANCEL;
+                    }
+                    out.childEventMask |= TB376FC_HID_DIG_EVT_CANCEL;
+                }
+            }
+        }
+        return out;
+    }
+};
+
+// ============================================================================
+// Suite 1: Parallel Mode HID Descriptor Structure, Physical Units & Bounds
+// ============================================================================
+static void testSuite1DescriptorParsing() {
+    uint8_t desc[1024]{};
+    size_t descLen = 0U;
+
+    // Invalid parameter rejection
+    assert(tb376fcTouchFilterBuildMultiTouchHidReportDescriptor(
+               10000U, 10000U, 1740U, 2780U, 10U, nullptr, sizeof(desc), &descLen) != 0);
+    assert(tb376fcTouchFilterBuildMultiTouchHidReportDescriptor(
+               10000U, 10000U, 1740U, 2780U, 10U, desc, sizeof(desc), nullptr) != 0);
+    assert(tb376fcTouchFilterBuildMultiTouchHidReportDescriptor(
+               0U, 10000U, 1740U, 2780U, 10U, desc, sizeof(desc), &descLen) != 0);
+    assert(tb376fcTouchFilterBuildMultiTouchHidReportDescriptor(
+               10000U, 0U, 1740U, 2780U, 10U, desc, sizeof(desc), &descLen) != 0);
+    assert(tb376fcTouchFilterBuildMultiTouchHidReportDescriptor(
+               10000U, 10000U, 0U, 2780U, 10U, desc, sizeof(desc), &descLen) != 0);
+    assert(tb376fcTouchFilterBuildMultiTouchHidReportDescriptor(
+               10000U, 10000U, 1740U, 2780U, 0U, desc, sizeof(desc), &descLen) != 0);
+    assert(tb376fcTouchFilterBuildMultiTouchHidReportDescriptor(
+               10000U, 10000U, 1740U, 2780U, 11U, desc, sizeof(desc), &descLen) != 0);
+
+    // Build full 10-finger Parallel Mode descriptor
+    assert(tb376fcTouchFilterBuildMultiTouchHidReportDescriptor(
+               TB376FC_TOUCH_FILTER_HID_LOG_MAX, TB376FC_TOUCH_FILTER_HID_LOG_MAX,
+               TB376FC_TOUCH_FILTER_PHYS_SHORT_01MM, TB376FC_TOUCH_FILTER_PHYS_LONG_01MM,
+               TB376FC_TOUCH_FILTER_MAX_CONTACTS, desc, sizeof(desc), &descLen) == 0);
+    assert(descLen > 100U && descLen <= sizeof(desc));
+
+    // Exact overflow boundary (descLen - 1 must fail with -8)
+    size_t badLen = 0U;
+    assert(tb376fcTouchFilterBuildMultiTouchHidReportDescriptor(
+               TB376FC_TOUCH_FILTER_HID_LOG_MAX, TB376FC_TOUCH_FILTER_HID_LOG_MAX,
+               TB376FC_TOUCH_FILTER_PHYS_SHORT_01MM, TB376FC_TOUCH_FILTER_PHYS_LONG_01MM,
+               TB376FC_TOUCH_FILTER_MAX_CONTACTS, desc, descLen - 1U, &badLen) == -8);
+
+    const ParsedHidDescriptor p = parseHidDescriptor(desc, descLen);
+    assert(p.appCollections == 1U);
+    assert(p.fingerCollections == 10U);
+    assert(p.featureCount == 0U);  // No Feature 0x55 (no getReport override needed)
+    // 10 * 48 bits + 8-bit Contact Count = 488 bits = 61 payload bytes (+ 1 Report ID = 62 bytes)
+    assert(p.totalInputBits == 488U);
+    assert((1U + (p.totalInputBits / 8U)) == TB376FC_TOUCH_FILTER_HID_REPORT_BYTES);
+    // 7 emitted items per finger (Tip, Range, Conf, Pad5, ContactID, X, Y) * 10 + 1 ContactCount = 71
+    assert(p.fieldCount == 71U);
+
+    for (uint32_t s = 0U; s < 10U; ++s) {
+        const uint32_t base = s * 7U;
+        assert(p.fields[base + 0U].reportId == 1U);
+        assert(p.fields[base + 0U].collectionUsage == 0x22U);
+        assert(p.fields[base + 0U].usagePage == 0x0DU && p.fields[base + 0U].usage == 0x42U);  // Tip
+        assert(p.fields[base + 1U].usagePage == 0x0DU && p.fields[base + 1U].usage == 0x32U);  // In Range
+        assert(p.fields[base + 2U].usagePage == 0x0DU && p.fields[base + 2U].usage == 0x47U);  // Confidence
+        assert((p.fields[base + 3U].inputFlags & 0x01U) != 0U && p.fields[base + 3U].reportSize == 5U);
+        assert(p.fields[base + 4U].usagePage == 0x0DU && p.fields[base + 4U].usage == 0x51U &&
+               p.fields[base + 4U].logicalMin == 0 && p.fields[base + 4U].logicalMax == 127 &&
+               p.fields[base + 4U].reportSize == 8U);
+        assert(p.fields[base + 5U].usagePage == 0x01U && p.fields[base + 5U].usage == 0x30U &&
+               p.fields[base + 5U].logicalMax == 10000 && p.fields[base + 5U].physicalMax == 1740 &&
+               p.fields[base + 5U].unit == 0x11U && p.fields[base + 5U].unitExponent == 0x0EU);
+        assert(p.fields[base + 6U].usagePage == 0x01U && p.fields[base + 6U].usage == 0x31U &&
+               p.fields[base + 6U].logicalMax == 10000 && p.fields[base + 6U].physicalMax == 2780);
+    }
+    const ParsedHidField &cc = p.fields[70];
+    assert(cc.reportId == 1U && cc.usagePage == 0x0DU && cc.usage == 0x54U);
+    assert(cc.logicalMin == 0 && cc.logicalMax == 10 && cc.reportSize == 8U);
+
+    // Single-finger compatibility wrapper
+    size_t singleLen = 0U;
+    assert(tb376fcTouchFilterBuildHidReportDescriptor(
+               10000U, 10000U, 1740U, 2780U, desc, sizeof(desc), &singleLen) == 0);
+    const ParsedHidDescriptor p1 = parseHidDescriptor(desc, singleLen);
+    assert(p1.appCollections == 1U && p1.fingerCollections == 1U);
+    assert(p1.totalInputBits == 56U);  // 48 + 8 = 56 bits = 7 payload + 1 ID = 8 bytes
+    assert(p1.fields[7].usage == 0x54U && p1.fields[7].logicalMax == 1);
+
+    std::printf("[PASS] Suite 1: 10-finger Parallel Mode HID descriptor parser & bounds (len=%zu)\n", descLen);
+}
+
+// ============================================================================
+// Suite 2: 1/2/4/10-Finger Parallel Report Packing & Fixed Slot Binding
+// ============================================================================
+static void testSuite2ParallelReportPacking() {
+    uint8_t rpt[TB376FC_TOUCH_FILTER_HID_REPORT_BYTES]{};
+    size_t rptLen = 0U;
+
+    // Buffer bounds & null checks
+    Tb376fcTouchFilterHidContact dummy{};
+    assert(tb376fcTouchFilterBuildMultiTouchInputReport(&dummy, 1U, rpt, 61U, &rptLen) == -8);
+    assert(tb376fcTouchFilterBuildMultiTouchInputReport(&dummy, 11U, rpt, sizeof(rpt), &rptLen) == -1);
+    assert(tb376fcTouchFilterBuildMultiTouchInputReport(nullptr, 1U, rpt, sizeof(rpt), &rptLen) == -1);
+    assert(tb376fcTouchFilterBuildMultiTouchInputReport(&dummy, 1U, nullptr, sizeof(rpt), &rptLen) == -1);
+
+    // 0 contacts -> all 10 idle slots with fixed Contact ID 1..10 & Confidence=1 (0x04)
+    assert(tb376fcTouchFilterBuildMultiTouchInputReport(nullptr, 0U, rpt, sizeof(rpt), &rptLen) == 0);
+    assert(rptLen == 62U && rpt[0] == 1U && rpt[61] == 0U);
+    for (uint8_t s = 0U; s < 10U; ++s) {
+        const size_t off = 1U + (s * 6U);
+        assert(rpt[off + 0U] == 0x04U);
+        assert(rpt[off + 1U] == static_cast<uint8_t>(s + 1U));
+        assert(readLe16(rpt + off + 2U) == 0U && readLe16(rpt + off + 4U) == 0U);
+    }
+
+    // 10 simultaneous fingers in arbitrary order
+    Tb376fcTouchFilterHidContact ten[10]{};
+    const uint8_t order[10] = {10U, 3U, 7U, 1U, 9U, 2U, 8U, 4U, 6U, 5U};
+    for (uint8_t i = 0U; i < 10U; ++i) {
+        const uint8_t id = order[i];
+        ten[i].trackingId = id;
+        ten[i].tipDown = (id == 7U) ? 0U : 1U;
+        ten[i].palmCancel = (id == 9U) ? 1U : 0U;
+        ten[i].x = static_cast<uint16_t>(id * 900U);
+        ten[i].y = static_cast<uint16_t>(id * 800U);
+    }
+    assert(tb376fcTouchFilterBuildMultiTouchInputReport(ten, 10U, rpt, sizeof(rpt), &rptLen) == 0);
+    assert(rptLen == 62U && rpt[0] == 1U && rpt[61] == 10U);
+    for (uint8_t id = 1U; id <= 10U; ++id) {
+        const size_t off = 1U + ((id - 1U) * 6U);
+        const uint8_t expectedFlags = (id == 9U) ? 0x00U : ((id == 7U) ? 0x04U : 0x07U);
+        assert(rpt[off + 0U] == expectedFlags);
+        assert(rpt[off + 1U] == id);
+        assert(readLe16(rpt + off + 2U) == static_cast<uint16_t>(id * 900U));
+        assert(readLe16(rpt + off + 4U) == static_cast<uint16_t>(id * 800U));
+    }
+
+    // Duplicate & invalid trackingIds are safely filtered/deduplicated (first occurrence wins)
+    Tb376fcTouchFilterHidContact messy[5]{};
+    messy[0] = {0U, 1U, 0U, 0U, 111U, 222U};    // invalid ID 0
+    messy[1] = {4U, 1U, 0U, 0U, 4000U, 5000U};  // valid ID 4
+    messy[2] = {4U, 0U, 1U, 0U, 9999U, 9999U};  // duplicate ID 4 (ignored)
+    messy[3] = {11U, 1U, 0U, 0U, 333U, 444U};   // invalid ID 11
+    messy[4] = {2U, 0U, 0U, 0U, 2000U, 3000U};  // valid lift ID 2
+    assert(tb376fcTouchFilterBuildMultiTouchInputReport(messy, 5U, rpt, sizeof(rpt), &rptLen) == 0);
+    assert(rpt[61] == 2U);
+    assert(rpt[1U + 3U * 6U + 0U] == 0x07U && readLe16(rpt + 1U + 3U * 6U + 2U) == 4000U);
+    assert(rpt[1U + 1U * 6U + 0U] == 0x04U && readLe16(rpt + 1U + 1U * 6U + 2U) == 2000U);
+
+    std::printf("[PASS] Suite 2: 1/2/4/10-finger parallel report packing & fixed slot binding\n");
+}
+
+// ============================================================================
+// Suite 3: 24A446 IOHIDEventDriver Simulator — Out-of-Order Lifts & Rapid Transitions
+// ============================================================================
+static void testSuite3OutOfOrderLiftsAndTransitions() {
+    Sim24A446EventDriver drv{};
+    uint8_t rpt[TB376FC_TOUCH_FILTER_HID_REPORT_BYTES]{};
+    size_t len = 0U;
+
+    // Frame 1: 3 fingers land ({1, 2, 3})
+    Tb376fcTouchFilterHidContact f1[3] = {
+        {1U, 1U, 0U, 0U, 2000U, 3000U},
+        {2U, 1U, 0U, 0U, 5000U, 5000U},
+        {3U, 1U, 0U, 0U, 8000U, 7000U},
+    };
+    assert(tb376fcTouchFilterBuildMultiTouchInputReport(f1, 3U, rpt, sizeof(rpt), &len) == 0);
+    auto ev = drv.handleReport(rpt, len, 0U);
+    assert(ev.emitted && ev.touch == 1U && ev.childCount == 3U);
+    assert(ev.children[0].contactId == 1U && ev.children[0].touch == 1U && ev.children[0].transducerType == 2U);
+    assert(ev.children[1].contactId == 2U && ev.children[1].touch == 1U && ev.children[1].transducerType == 2U);
+    assert(ev.children[2].contactId == 3U && ev.children[2].touch == 1U && ev.children[2].transducerType == 2U);
+    assert(drv.activeTouchCount() == 3U);
+
+    // Frame 2: Finger 1 stationary, Finger 3 moves, Finger 2 lifts (out-of-order middle lift!)
+    Tb376fcTouchFilterHidContact f2[3] = {
+        {1U, 1U, 0U, 0U, 2000U, 3000U},  // stationary active contact MUST still be emitted!
+        {2U, 0U, 0U, 0U, 5000U, 5000U},  // lifted
+        {3U, 1U, 0U, 0U, 8200U, 7100U},  // moving
+    };
+    assert(tb376fcTouchFilterBuildMultiTouchInputReport(f2, 3U, rpt, sizeof(rpt), &len) == 0);
+    ev = drv.handleReport(rpt, len, 0U);
+    assert(ev.emitted && ev.touch == 1U && ev.childCount == 3U);
+    assert(ev.children[0].contactId == 1U && ev.children[0].touch == 1U);
+    assert(ev.children[1].contactId == 2U && ev.children[1].touch == 0U && ev.children[1].range == 0U);
+    assert(ev.children[2].contactId == 3U && ev.children[2].touch == 1U && ev.children[2].x == 8200U);
+    assert(drv.activeTouchCount() == 2U);
+
+    // Frame 3: Only {1, 3} active (slot 2 is now idle -> MUST NOT emit spurious child for id=2!)
+    Tb376fcTouchFilterHidContact f3[2] = {
+        {1U, 1U, 0U, 0U, 2100U, 3000U},
+        {3U, 1U, 0U, 0U, 8400U, 7200U},
+    };
+    assert(tb376fcTouchFilterBuildMultiTouchInputReport(f3, 2U, rpt, sizeof(rpt), &len) == 0);
+    ev = drv.handleReport(rpt, len, 0U);
+    assert(ev.emitted && ev.touch == 1U && ev.childCount == 2U);
+    assert(ev.children[0].contactId == 1U && ev.children[1].contactId == 3U);
+
+    // Frame 4: Rapid 2 -> 1 (lift id=1 while id=3 stays)
+    Tb376fcTouchFilterHidContact f4[2] = {
+        {1U, 0U, 0U, 0U, 2100U, 3000U},
+        {3U, 1U, 0U, 0U, 8500U, 7300U},
+    };
+    assert(tb376fcTouchFilterBuildMultiTouchInputReport(f4, 2U, rpt, sizeof(rpt), &len) == 0);
+    ev = drv.handleReport(rpt, len, 0U);
+    assert(ev.emitted && ev.touch == 1U && ev.childCount == 2U);
+    assert(ev.children[0].contactId == 1U && ev.children[0].touch == 0U);
+    assert(ev.children[1].contactId == 3U && ev.children[1].touch == 1U);
+    assert(drv.activeTouchCount() == 1U);
+
+    // Frame 5: Rapid 1 -> 0 (lift id=3)
+    Tb376fcTouchFilterHidContact f5[1] = {{3U, 0U, 0U, 0U, 8500U, 7300U}};
+    assert(tb376fcTouchFilterBuildMultiTouchInputReport(f5, 1U, rpt, sizeof(rpt), &len) == 0);
+    ev = drv.handleReport(rpt, len, 0U);
+    assert(ev.emitted && ev.touch == 0U && ev.range == 0U && ev.childCount == 1U);
+    assert(ev.children[0].contactId == 3U && ev.children[0].touch == 0U);
+    assert(drv.activeTouchCount() == 0U);
+
+    // Frame 6..7: Simultaneous 4 -> 0 transition
+    Tb376fcTouchFilterHidContact f4Down[4] = {
+        {1U, 1U, 0U, 0U, 1000U, 5000U},
+        {4U, 1U, 0U, 0U, 3000U, 5000U},
+        {7U, 1U, 0U, 0U, 6000U, 5000U},
+        {10U, 1U, 0U, 0U, 9000U, 5000U},
+    };
+    assert(tb376fcTouchFilterBuildMultiTouchInputReport(f4Down, 4U, rpt, sizeof(rpt), &len) == 0);
+    ev = drv.handleReport(rpt, len, 0U);
+    assert(ev.emitted && ev.touch == 1U && ev.childCount == 4U && drv.activeTouchCount() == 4U);
+
+    Tb376fcTouchFilterHidContact f4Up[4]{};
+    std::memcpy(f4Up, f4Down, sizeof(f4Up));
+    for (int i = 0; i < 4; ++i) f4Up[i].tipDown = 0U;
+    assert(tb376fcTouchFilterBuildMultiTouchInputReport(f4Up, 4U, rpt, sizeof(rpt), &len) == 0);
+    ev = drv.handleReport(rpt, len, 0U);
+    assert(ev.emitted && ev.touch == 0U && ev.range == 0U && ev.childCount == 4U && drv.activeTouchCount() == 0U);
+
+    // Full 10 -> 0 transition (verifies all 10 transducers work with ZERO state overloads or id=0 lookups!)
+    Tb376fcTouchFilterHidContact f10[10]{};
+    for (uint8_t i = 0U; i < 10U; ++i) {
+        f10[i] = {static_cast<uint8_t>(i + 1U), 1U, 0U, 0U, static_cast<uint16_t>(500U + i * 900U), 4000U};
+    }
+    assert(tb376fcTouchFilterBuildMultiTouchInputReport(f10, 10U, rpt, sizeof(rpt), &len) == 0);
+    ev = drv.handleReport(rpt, len, 0U);
+    assert(ev.emitted && ev.touch == 1U && ev.childCount == 10U && drv.activeTouchCount() == 10U);
+    for (uint8_t i = 0U; i < 10U; ++i) f10[i].tipDown = 0U;
+    assert(tb376fcTouchFilterBuildMultiTouchInputReport(f10, 10U, rpt, sizeof(rpt), &len) == 0);
+    ev = drv.handleReport(rpt, len, 0U);
+    assert(ev.emitted && ev.touch == 0U && ev.childCount == 10U && drv.activeTouchCount() == 0U);
+
+    assert(drv.stateOverloads == 0U);
+    assert(drv.zeroIdLookups == 0U);
+    std::printf("[PASS] Suite 3: 24A446 IOHIDEventDriver out-of-order lifts & 2->1->0 / 4->0 / 10->0 cleanup\n");
+}
+
+// ============================================================================
+// Suite 4: Per-Contact Palm Cancel Without Disrupting Surviving Fingers
+// ============================================================================
+static void testSuite4PerContactPalmCancel() {
+    Sim24A446EventDriver drv{};
+    uint8_t rpt[TB376FC_TOUCH_FILTER_HID_REPORT_BYTES]{};
+    size_t len = 0U;
+
+    // 2 fingers land: id=1 (genuine fingertip) + id=2 (resting palm edge)
+    Tb376fcTouchFilterHidContact down[2] = {
+        {1U, 1U, 0U, 0U, 2500U, 4000U},
+        {2U, 1U, 0U, 0U, 7500U, 6000U},
+    };
+    assert(tb376fcTouchFilterBuildMultiTouchInputReport(down, 2U, rpt, sizeof(rpt), &len) == 0);
+    auto ev = drv.handleReport(rpt, len, 0U);
+    assert(ev.emitted && ev.childCount == 2U && drv.activeTouchCount() == 2U);
+
+    // Mixed atomic frame: id=1 stays active Finger while id=2 is palm-cancelled (Confidence=0)
+    Tb376fcTouchFilterHidContact mixed[2] = {
+        {1U, 1U, 0U, 0U, 2600U, 4100U},
+        {2U, 0U, 1U, 0U, 7500U, 6000U},
+    };
+    assert(tb376fcTouchFilterBuildMultiTouchInputReport(mixed, 2U, rpt, sizeof(rpt), &len) == 0);
+    assert(rpt[1U + 0U * 6U] == 0x07U);  // id=1 active + Conf=1
+    assert(rpt[1U + 1U * 6U] == 0x00U);  // id=2 Tip=0, Range=0, Conf=0
+    ev = drv.handleReport(rpt, len, (1U << 1U));
+    assert(ev.emitted && ev.touch == 1U && ev.childCount == 2U);
+    // id=1 MUST remain Finger(2), Touch=1, NO Cancel bit!
+    assert(ev.children[0].contactId == 1U && ev.children[0].transducerType == 2U &&
+           ev.children[0].touch == 1U && (ev.children[0].eventMask & TB376FC_HID_DIG_EVT_CANCEL) == 0U);
+    // id=2 MUST become Hand(3), Touch=0, WITH Cancel bit!
+    assert(ev.children[1].contactId == 2U && ev.children[1].transducerType == 3U &&
+           ev.children[1].touch == 0U && (ev.children[1].eventMask & TB376FC_HID_DIG_EVT_CANCEL) != 0U);
+    // Parent MUST have ChildEventMask |= Cancel, MUST NOT set parent EventMask |= Cancel while id=1 is active!
+    assert((ev.childEventMask & TB376FC_HID_DIG_EVT_CANCEL) != 0U);
+    assert((ev.eventMask & TB376FC_HID_DIG_EVT_CANCEL) == 0U);
+    assert(drv.activeTouchCount() == 1U);
+
+    // Next frame: id=1 continues alone (slot 1 reverts to idle 0x04 -> MUST be dropped by 24A446!)
+    Tb376fcTouchFilterHidContact cont[1] = {{1U, 1U, 0U, 0U, 2700U, 4200U}};
+    assert(tb376fcTouchFilterBuildMultiTouchInputReport(cont, 1U, rpt, sizeof(rpt), &len) == 0);
+    ev = drv.handleReport(rpt, len, 0U);
+    assert(ev.emitted && ev.touch == 1U && ev.childCount == 1U);
+    assert(ev.children[0].contactId == 1U && ev.children[0].transducerType == 2U && ev.children[0].touch == 1U);
+
+    // Stylus enters hover while 3 contacts (id=1, id=5, id=8) are down -> ALL 3 cancel atomically!
+    Tb376fcTouchFilterHidContact three[3] = {
+        {1U, 1U, 0U, 0U, 2700U, 4200U},
+        {5U, 1U, 0U, 0U, 5000U, 5000U},
+        {8U, 1U, 0U, 0U, 8000U, 6000U},
+    };
+    assert(tb376fcTouchFilterBuildMultiTouchInputReport(three, 3U, rpt, sizeof(rpt), &len) == 0);
+    ev = drv.handleReport(rpt, len, 0U);
+    assert(ev.emitted && ev.childCount == 3U && drv.activeTouchCount() == 3U);
+
+    for (int i = 0; i < 3; ++i) {
+        three[i].tipDown = 0U;
+        three[i].palmCancel = 1U;
+    }
+    const uint32_t mask3 = (1U << 0U) | (1U << 4U) | (1U << 7U);
+    assert(tb376fcTouchFilterBuildMultiTouchInputReport(three, 3U, rpt, sizeof(rpt), &len) == 0);
+    ev = drv.handleReport(rpt, len, mask3);
+    assert(ev.emitted && ev.touch == 0U && ev.range == 0U && ev.childCount == 3U);
+    assert((ev.eventMask & TB376FC_HID_DIG_EVT_CANCEL) != 0U);
+    assert((ev.childEventMask & TB376FC_HID_DIG_EVT_CANCEL) != 0U);
+    for (uint8_t i = 0U; i < 3U; ++i) {
+        assert(ev.children[i].transducerType == 3U && ev.children[i].touch == 0U &&
+               (ev.children[i].eventMask & TB376FC_HID_DIG_EVT_CANCEL) != 0U);
+    }
+    assert(drv.activeTouchCount() == 0U);
+    assert(drv.stateOverloads == 0U && drv.zeroIdLookups == 0U);
+
+    std::printf("[PASS] Suite 4: per-contact palm cancel preserves active sibling fingers & cancels multi-palm\n");
+}
+
+// ============================================================================
+// Suite 5: Single-Finger Keepalive/Hold Isolation vs 2+ Finger Gestures
+// ============================================================================
+static void testSuite5SingleFingerHoldIsolation() {
+    Tb376fcTouchFilterHoldFilter hf{};
+    tb376fcTouchFilterFilterReset(&hf);
+
+    // 1. Single-finger steady hold: enters holdLocked, suppresses intermediate ticks, dithers keepalive
+    uint8_t dither = 0U;
+    uint32_t suppressed = 0U;
+    uint32_t ditherCount = 0U;
+    for (int tick = 0; tick < 15; ++tick) {
+        Tb376fcTouchFilterHidContact c[1] = {
+            {1U, 1U, 0U, 0U, static_cast<uint16_t>(1750 + (tick % 3) - 1), 1095U}
+        };
+        const int emit = tb376fcTouchFilterStepMultiTouchHold(&hf, 1U, 3504U, 2190U, c, 1U, &dither);
+        if (emit == 0) {
+            suppressed++;
+        } else {
+            if (dither != 0U) {
+                ditherCount++;
+            }
+            if (hf.holdLocked != 0U) {
+                assert(c[0].x == 1750U && c[0].y == 1095U);  // Wobble clamped onto anchor!
+            }
+        }
+    }
+    assert(hf.holdLocked == 1U);
+    assert(suppressed >= 4U);
+    assert(ditherCount >= 2U);
+
+    // Single-finger lift emits rock-solid anchor (1750, 1095) despite thumb roll-off (+9px)
+    {
+        Tb376fcTouchFilterHidContact lift[1] = {{1U, 0U, 0U, 0U, 1759U, 1104U}};
+        const int emit = tb376fcTouchFilterStepMultiTouchHold(&hf, 1U, 3504U, 2190U, lift, 1U, &dither);
+        assert(emit == 1 && dither == 0U);
+        assert(lift[0].x == 1750U && lift[0].y == 1095U);
+        assert(hf.active == 0U && hf.holdLocked == 0U);
+    }
+
+    // 2. 2-finger pinch/zoom (1 stationary anchor finger + 1 moving finger, then 2 stationary fingers):
+    // MUST NEVER suppress frames, MUST NEVER apply keepaliveDither, MUST NOT alter coordinates!
+    for (int tick = 0; tick < 20; ++tick) {
+        const uint16_t x2 = (tick < 10) ? static_cast<uint16_t>(2200 + tick * 2) : 2220U;
+        Tb376fcTouchFilterHidContact c2[2] = {
+            {1U, 1U, 0U, 0U, 1200U, 1000U},
+            {2U, 1U, 0U, 0U, x2, 1000U},
+        };
+        const int emit = tb376fcTouchFilterStepMultiTouchHold(&hf, 1U, 3504U, 2190U, c2, 2U, &dither);
+        assert(emit == 1 && dither == 0U);
+        assert(hf.active == 0U && hf.holdLocked == 0U);
+        assert(c2[0].x == 1200U && c2[0].y == 1000U);
+        assert(c2[1].x == x2 && c2[1].y == 1000U);
+    }
+
+    // 3. Single-finger palm cancel while holdLocked == 1 MUST NOT be swallowed or anchored!
+    for (int tick = 0; tick < 6; ++tick) {
+        Tb376fcTouchFilterHidContact c1[1] = {{3U, 1U, 0U, 0U, 800U, 900U}};
+        (void)tb376fcTouchFilterStepMultiTouchHold(&hf, 1U, 3504U, 2190U, c1, 1U, &dither);
+    }
+    assert(hf.holdLocked == 1U);
+    {
+        Tb376fcTouchFilterHidContact pc[1] = {{3U, 0U, 1U, 0U, 815U, 912U}};
+        const int emit = tb376fcTouchFilterStepMultiTouchHold(&hf, 1U, 3504U, 2190U, pc, 1U, &dither);
+        assert(emit == 1 && dither == 0U);
+        assert(hf.active == 0U && hf.holdLocked == 0U);
+        assert(pc[0].x == 815U && pc[0].y == 912U);
+    }
+
+    // 4. Transition 1-finger holdLocked -> 2nd finger lands -> 1st finger lifts -> 2nd finger alone:
+    // Verify ZERO stale anchor from finger 1 bleeds onto finger 2!
+    for (int tick = 0; tick < 5; ++tick) {
+        Tb376fcTouchFilterHidContact c1[1] = {{1U, 1U, 0U, 0U, 400U, 400U}};
+        (void)tb376fcTouchFilterStepMultiTouchHold(&hf, 1U, 3504U, 2190U, c1, 1U, &dither);
+    }
+    assert(hf.holdLocked == 1U);
+    {
+        Tb376fcTouchFilterHidContact both[2] = {
+            {1U, 0U, 0U, 0U, 400U, 400U},
+            {2U, 1U, 0U, 0U, 3000U, 1800U},
+        };
+        assert(tb376fcTouchFilterStepMultiTouchHold(&hf, 1U, 3504U, 2190U, both, 2U, &dither) == 1);
+        assert(dither == 0U && hf.active == 0U);
+    }
+    {
+        Tb376fcTouchFilterHidContact only2[1] = {{2U, 1U, 0U, 0U, 3000U, 1800U}};
+        assert(tb376fcTouchFilterStepMultiTouchHold(&hf, 1U, 3504U, 2190U, only2, 1U, &dither) == 1);
+        assert(only2[0].x == 3000U && only2[0].y == 1800U);
+        assert(hf.active == 1U && hf.trackingId == 2U && hf.anchorX == 3000 && hf.anchorY == 1800);
+    }
+
+    std::printf("[PASS] Suite 5: single-finger hold/keepalive isolation & multi-touch zero-jitter bypass\n");
+}
+
+// ============================================================================
+// Suite 6: Multi-Touch Rotation Coordinate Mapping (dispRot = 0/90/180/270)
+// ============================================================================
+static void testSuite6RotationMapping() {
+    const uint32_t vpW = 3504U;
+    const uint32_t vpH = 2190U;
+    const uint32_t logMax = TB376FC_TOUCH_FILTER_HID_LOG_MAX;
+
+    // 4 corners mapped simultaneously for each display rotation
+    const Tb376fcTouchFilterHidContact corners[4] = {
+        {1U, 1U, 0U, 0U, 0U, 0U},         // Top-Left
+        {2U, 1U, 0U, 0U, 3503U, 0U},      // Top-Right
+        {3U, 1U, 0U, 0U, 0U, 2189U},      // Bottom-Left
+        {4U, 1U, 0U, 0U, 3503U, 2189U},   // Bottom-Right
+    };
+
+    // dispRot = 270 (TB376FC landscape default): hx = 10000 - y_norm, hy = x_norm
+    {
+        Tb376fcTouchFilterHidContact c[4];
+        std::memcpy(c, corners, sizeof(c));
+        // Even if caller passed keepaliveDither=1, multi-touch MUST NOT dither!
+        tb376fcTouchFilterMapContactsToHid(c, 4U, vpW, vpH, 270U, logMax, logMax, 1U);
+        assert(c[0].x == 10000U && c[0].y == 0U);
+        assert(c[1].x == 10000U && c[1].y == 10000U);
+        assert(c[2].x == 0U && c[2].y == 0U);
+        assert(c[3].x == 0U && c[3].y == 10000U);
+    }
+
+    // dispRot = 90: hx = y_norm, hy = 10000 - x_norm
+    {
+        Tb376fcTouchFilterHidContact c[4];
+        std::memcpy(c, corners, sizeof(c));
+        tb376fcTouchFilterMapContactsToHid(c, 4U, vpW, vpH, 90U, logMax, logMax, 0U);
+        assert(c[0].x == 0U && c[0].y == 10000U);
+        assert(c[1].x == 0U && c[1].y == 0U);
+        assert(c[2].x == 10000U && c[2].y == 10000U);
+        assert(c[3].x == 10000U && c[3].y == 0U);
+    }
+
+    // dispRot = 180: hx = 10000 - x_norm, hy = 10000 - y_norm
+    {
+        Tb376fcTouchFilterHidContact c[4];
+        std::memcpy(c, corners, sizeof(c));
+        tb376fcTouchFilterMapContactsToHid(c, 4U, vpW, vpH, 180U, logMax, logMax, 0U);
+        assert(c[0].x == 10000U && c[0].y == 10000U);
+        assert(c[1].x == 0U && c[1].y == 10000U);
+        assert(c[2].x == 10000U && c[2].y == 0U);
+        assert(c[3].x == 0U && c[3].y == 0U);
+    }
+
+    // dispRot = 0: hx = x_norm, hy = y_norm
+    {
+        Tb376fcTouchFilterHidContact c[4];
+        std::memcpy(c, corners, sizeof(c));
+        tb376fcTouchFilterMapContactsToHid(c, 4U, vpW, vpH, 0U, logMax, logMax, 0U);
+        assert(c[0].x == 0U && c[0].y == 0U);
+        assert(c[1].x == 10000U && c[1].y == 0U);
+        assert(c[2].x == 0U && c[2].y == 10000U);
+        assert(c[3].x == 10000U && c[3].y == 10000U);
+    }
+
+    // Single active non-palm contact WITH keepaliveDither=1 shifts hx by -1 (or +1 at 0)
+    {
+        Tb376fcTouchFilterHidContact s1[1] = {{1U, 1U, 0U, 0U, 1752U, 1095U}};
+        tb376fcTouchFilterMapContactsToHid(s1, 1U, vpW, vpH, 270U, logMax, logMax, 0U);
+        const uint16_t baseHx = s1[0].x;
+        const uint16_t baseHy = s1[0].y;
+
+        Tb376fcTouchFilterHidContact s2[1] = {{1U, 1U, 0U, 0U, 1752U, 1095U}};
+        tb376fcTouchFilterMapContactsToHid(s2, 1U, vpW, vpH, 270U, logMax, logMax, 1U);
+        assert(s2[0].x == static_cast<uint16_t>(baseHx - 1U) && s2[0].y == baseHy);
+
+        // Single palmCancel contact MUST NOT be dithered
+        Tb376fcTouchFilterHidContact s3[1] = {{1U, 0U, 1U, 0U, 1752U, 1095U}};
+        tb376fcTouchFilterMapContactsToHid(s3, 1U, vpW, vpH, 270U, logMax, logMax, 1U);
+        assert(s3[0].x == baseHx && s3[0].y == baseHy);
+    }
+
+    std::printf("[PASS] Suite 6: multi-touch dispRot=(0,90,180,270) mapping & single-finger dither guard\n");
+}
+
+// ============================================================================
+// Suite 7: Stylus Palm-Rejection Multi-Touch Concurrency & Edge Cases
+// ============================================================================
+static void testSuite7StylusPalmConcurrency() {
+    Tb376fcStylusConfig cfg = tb376fcStylusDefaultConfig();
+    Tb376fcStylusPalmState palm{};
+    tb376fcStylusPalmReset(&palm);
+
+    Tb376fcStylusPalmContact in[6]{};
+    Tb376fcStylusPalmContact out[10]{};
+    uint8_t outCount = 0U;
+    uint32_t supDelta = 0U;
+
+    // 1. Duplicate trackingId in one frame MUST be deduplicated without corrupting masks/counts
+    in[0] = {1U, 1U, 0U, 0U, 10U, 0U, {0U, 0U}};
+    in[1] = {1U, 1U, 1U, 0U, 40U, 0U, {0U, 0U}};  // duplicate id=1 (ignored)
+    in[2] = {2U, 1U, 2U, 0U, 12U, 0U, {0U, 0U}};
+    in[3] = {3U, 1U, 3U, 0U, 11U, 0U, {0U, 0U}};
+    tb376fcStylusPalmFilterStep(&palm, &cfg, 0U, 0U, 1000ULL, in, 4U, out, &outCount, &supDelta);
+    assert(outCount == 3U && supDelta == 0U);
+    assert(palm.deliveredDownMask == 0x07U);
+
+    // 2. Contact 2 expands into BigPalm (area=32 >= 28) while contacts 1 & 3 stay genuine fingertips:
+    // ONLY contact 2 cancels; contacts 1 & 3 continue undisturbed in the same frame!
+    in[0] = {1U, 1U, 0U, 0U, 10U, 0U, {0U, 0U}};
+    in[1] = {2U, 1U, 1U, 0U, 32U, 0U, {0U, 0U}};
+    in[2] = {3U, 1U, 2U, 0U, 11U, 0U, {0U, 0U}};
+    tb376fcStylusPalmFilterStep(&palm, &cfg, 0U, 0U, 1008ULL, in, 3U, out, &outCount, &supDelta);
+    assert(outCount == 3U && supDelta == 1U);
+    assert(out[0].trackingId == 1U && out[0].tipDown == 1U && out[0].cancelled == 0U);
+    assert(out[1].trackingId == 2U && out[1].tipDown == 0U && out[1].cancelled == 1U &&
+           out[1].reason == TB376FC_STYLUS_PALM_RSN_BIG_AREA);
+    assert(out[2].trackingId == 3U && out[2].tipDown == 1U && out[2].cancelled == 0U);
+    assert(palm.deliveredDownMask == ((1U << 0U) | (1U << 2U)));
+    assert(palm.suppressedMask == (1U << 1U));
+
+    // 3. Sleep cancellation snapshot invariant: snapshotting deliveredDownMask BEFORE reset
+    // preserves contacts 1 & 3 (and skips already-cancelled contact 2) so zero contacts stay stuck!
+    const uint32_t deliveredSnap = palm.deliveredDownMask;
+    tb376fcStylusPalmReset(&palm);
+    assert(palm.deliveredDownMask == 0U);
+    assert((deliveredSnap & (1U << 0U)) != 0U);
+    assert((deliveredSnap & (1U << 1U)) == 0U);
+    assert((deliveredSnap & (1U << 2U)) != 0U);
+
+    // 4. 2-finger pinch inside active 10s stylus session (post-200ms hover grace):
+    // Both small fingers defer for 36ms, then emerge together cleanly!
+    tb376fcStylusPalmSyncStylus(&palm, 1U, 1U, 2000ULL);
+    tb376fcStylusPalmSyncStylus(&palm, 0U, 0U, 2050ULL);  // Hover exit at 2050ms; grace ends at 2250ms
+    in[0] = {4U, 1U, 0U, 0U, 9U, 0U, {0U, 0U}};
+    in[1] = {5U, 1U, 1U, 0U, 9U, 0U, {0U, 0U}};
+    tb376fcStylusPalmFilterStep(&palm, &cfg, 0U, 0U, 2300ULL, in, 2U, out, &outCount, &supDelta);
+    assert(outCount == 0U && palm.pendingMask == ((1U << 3U) | (1U << 4U)));
+    tb376fcStylusPalmFilterStep(&palm, &cfg, 0U, 0U, 2324ULL, in, 2U, out, &outCount, &supDelta);
+    assert(outCount == 0U);  // 24ms < 36ms
+    tb376fcStylusPalmFilterStep(&palm, &cfg, 0U, 0U, 2336ULL, in, 2U, out, &outCount, &supDelta);
+    assert(outCount == 2U && out[0].trackingId == 4U && out[1].trackingId == 5U);
+    assert(out[0].tipDown == 1U && out[1].tipDown == 1U && out[0].cancelled == 0U && out[1].cancelled == 0U);
+    assert(palm.deliveredDownMask == ((1U << 3U) | (1U << 4U)));
+
+    std::printf("[PASS] Suite 7: stylus palm FSM multi-touch dedup, partial BigPalm cancel & 2-finger pinch defer\n");
+}
+
+// ============================================================================
+// Suite 8: End-to-End NT36536 109-Byte SPI Packet + Concurrent AP501U Stylus
+// ============================================================================
+struct SpiFingerSpec {
+    uint8_t id;
+    uint8_t status;  // 1=enter, 2=move
+    uint16_t rawX;
+    uint16_t rawY;
+    uint8_t touchMajor;
+};
+
+static void buildNt36536SpiPacket(
+    uint8_t pkt[TB376FC_NT36536_EVENT_BUF_BYTES],
+    const SpiFingerSpec *fingers,
+    uint8_t fingerCount,
+    bool withStylus,
+    uint16_t penRawX,
+    uint16_t penRawY,
+    uint16_t penPressure,
+    uint16_t penDist) {
+    std::memset(pkt, 0, TB376FC_NT36536_EVENT_BUF_BYTES);
+    for (uint8_t i = 0U; i < fingerCount && i < TB376FC_NT36536_MAX_FINGERS; ++i) {
+        const size_t off = 1U + (static_cast<size_t>(i) * 6U);
+        pkt[off + 0U] = static_cast<uint8_t>((fingers[i].id << 3U) | (fingers[i].status & 0x07U));
+        putBe16(pkt + off + 1U, fingers[i].rawX);
+        putBe16(pkt + off + 3U, fingers[i].rawY);
+        pkt[off + 5U] = fingers[i].touchMajor;
+    }
+    pkt[65] = tb376fcNt36536EventChecksum(pkt);
+
+    if (withStylus) {
+        pkt[66] = TB376FC_STYLUS_FMT_PEN;
+        putBe16(pkt + 67U, penRawX);
+        putBe16(pkt + 69U, penRawY);
+        putBe16(pkt + 71U, penPressure);
+        pkt[73] = static_cast<uint8_t>(static_cast<int8_t>(12));
+        pkt[74] = static_cast<uint8_t>(static_cast<int8_t>(-8));
+        putBe16(pkt + 75U, penDist);
+        pkt[77] = 0x00U;
+        pkt[78] = 92U;
+    }
+}
+
+static void testSuite8EndToEndSpiToHidAndStylus() {
+    Tb376fcNt36536ViewportConfig vpCfg = tb376fcNt36536DefaultViewportConfig();
+    vpCfg.topOffset = 0U;
+    vpCfg.viewportWidth = 3504U;
+    vpCfg.viewportHeight = 2190U;
+
+    Tb376fcStylusConfig penCfg = tb376fcStylusDefaultConfig();
+    Tb376fcStylusState penState{};
+    tb376fcStylusStateInit(&penState);
+    Tb376fcStylusPalmState palm{};
+    tb376fcStylusPalmReset(&palm);
+    Tb376fcTouchFilterHoldFilter hf{};
+    tb376fcTouchFilterFilterReset(&hf);
+    Sim24A446EventDriver drv{};
+
+    Tb376fcTouchFilterHidContact prevDown[TB376FC_TOUCH_FILTER_MAX_CONTACTS]{};
+    uint8_t prevDownCount = 0U;
+
+    auto runSpiStep = [&](const uint8_t pkt[TB376FC_NT36536_EVENT_BUF_BYTES],
+                          uint64_t nowMs,
+                          Tb376fcStylusHidEvent *outPenEv) -> Sim24A446CollectionEvent {
+        Tb376fcNt36536EventFrame evt{};
+        assert(tb376fcNt36536ParseEventPacketWithConfig(pkt, TB376FC_NT36536_EVENT_BUF_BYTES, &vpCfg, &evt) ==
+               TB376FC_NT36536_OK);
+        assert(evt.packetType == TB376FC_NT36536_PKT_NORMAL);
+
+        // 1. Stylus decode (runs before finger pipeline, matching pollActiveEventOnce)
+        std::memset(outPenEv, 0, sizeof(*outPenEv));
+        Tb376fcStylusParsedPacket penPkt{};
+        const Tb376fcStylusPktKind pk = tb376fcStylusParsePacket(pkt, TB376FC_NT36536_EVENT_BUF_BYTES, &penPkt);
+        if (pk == TB376FC_STYLUS_PKT_COORD || pk == TB376FC_STYLUS_PKT_EXIT) {
+            tb376fcStylusStepPacket(&penState, &penCfg, &penPkt, 270U, true, 3504U, 2190U, 0U,
+                                    nowMs, nowMs * 1000000ULL, outPenEv);
+            tb376fcStylusPalmSyncStylus(&palm, penState.inRange, penState.tipDown, nowMs);
+        }
+
+        // 2. Build active + lifted contact list
+        Tb376fcTouchFilterHidContact rawContacts[TB376FC_TOUCH_FILTER_MAX_CONTACTS]{};
+        uint8_t rawAreas[TB376FC_TOUCH_FILTER_MAX_CONTACTS]{};
+        uint8_t rawCount = 0U;
+        uint32_t curMask = 0U;
+        for (uint8_t i = 0U; i < evt.fingerCount; ++i) {
+            const uint8_t id = evt.fingers[i].id;
+            const uint32_t bit = (1U << (id - 1U));
+            if ((curMask & bit) != 0U) continue;
+            curMask |= bit;
+            rawContacts[rawCount] = {id, 1U, 0U, 0U, evt.fingers[i].dispX, evt.fingers[i].dispY};
+            rawAreas[rawCount] = evt.fingers[i].touchMajor;
+            rawCount++;
+        }
+        for (uint8_t p = 0U; p < prevDownCount; ++p) {
+            const uint32_t bit = (1U << (prevDown[p].trackingId - 1U));
+            if ((curMask & bit) == 0U && rawCount < TB376FC_TOUCH_FILTER_MAX_CONTACTS) {
+                rawContacts[rawCount] = prevDown[p];
+                rawContacts[rawCount].tipDown = 0U;
+                rawAreas[rawCount] = 0U;
+                rawCount++;
+            }
+        }
+
+        // 3. Palm filter -> unified atomic multi-touch contact list
+        Tb376fcStylusPalmContact pIn[TB376FC_TOUCH_FILTER_MAX_CONTACTS]{};
+        Tb376fcStylusPalmContact pOut[TB376FC_TOUCH_FILTER_MAX_CONTACTS]{};
+        uint8_t pOutCount = 0U;
+        for (uint8_t i = 0U; i < rawCount; ++i) {
+            pIn[i] = {rawContacts[i].trackingId, rawContacts[i].tipDown, i, 0U, rawAreas[i], 0U, {0U, 0U}};
+        }
+        tb376fcStylusPalmFilterStep(&palm, &penCfg, penState.inRange, penState.tipDown, nowMs,
+                                    pIn, rawCount, pOut, &pOutCount, nullptr);
+
+        Tb376fcTouchFilterHidContact hidContacts[TB376FC_TOUCH_FILTER_MAX_CONTACTS]{};
+        uint32_t cancelMask = 0U;
+        for (uint8_t i = 0U; i < pOutCount; ++i) {
+            hidContacts[i] = rawContacts[pOut[i].origIdx];
+            if (pOut[i].cancelled != 0U) {
+                hidContacts[i].tipDown = 0U;
+                hidContacts[i].palmCancel = 1U;
+                cancelMask |= (1U << (hidContacts[i].trackingId - 1U));
+            }
+        }
+
+        // Update prevDown from physically down contacts
+        prevDownCount = 0U;
+        for (uint8_t i = 0U; i < rawCount; ++i) {
+            if (rawContacts[i].tipDown != 0U) {
+                prevDown[prevDownCount++] = rawContacts[i];
+            }
+        }
+
+        Sim24A446CollectionEvent res{};
+        if (pOutCount > 0U) {
+            uint8_t dither = 0U;
+            const int shouldEmit = tb376fcTouchFilterStepMultiTouchHold(
+                &hf, 1U, 3504U, 2190U, hidContacts, pOutCount, &dither);
+            if (shouldEmit != 0) {
+                tb376fcTouchFilterMapContactsToHid(hidContacts, pOutCount, 3504U, 2190U, 270U,
+                                                   TB376FC_TOUCH_FILTER_HID_LOG_MAX,
+                                                   TB376FC_TOUCH_FILTER_HID_LOG_MAX, dither);
+                uint8_t rpt[TB376FC_TOUCH_FILTER_HID_REPORT_BYTES]{};
+                size_t rptLen = 0U;
+                assert(tb376fcTouchFilterBuildMultiTouchInputReport(hidContacts, pOutCount, rpt, sizeof(rpt), &rptLen) == 0);
+                res = drv.handleReport(rpt, rptLen, cancelMask);
+            }
+        }
+        return res;
+    };
+
+    uint8_t pkt[TB376FC_NT36536_EVENT_BUF_BYTES]{};
+    Tb376fcStylusHidEvent penEv{};
+
+    // Step 1: 4 fingers touch down via real NT36536 SPI packet
+    const SpiFingerSpec f4[4] = {
+        {1U, 1U, 5000U, 8000U, 10U},
+        {2U, 1U, 9000U, 12000U, 10U},
+        {3U, 1U, 13000U, 20000U, 10U},
+        {4U, 1U, 17000U, 28000U, 10U},
+    };
+    buildNt36536SpiPacket(pkt, f4, 4U, false, 0U, 0U, 0U, 0U);
+    auto ev = runSpiStep(pkt, 1000ULL, &penEv);
+    assert(penEv.emit == 0U);
+    assert(ev.emitted && ev.touch == 1U && ev.childCount == 4U && drv.activeTouchCount() == 4U);
+
+    // Step 2: Fingers 2 and 4 lift in SPI packet while fingers 1 and 3 move
+    const SpiFingerSpec f2[2] = {
+        {1U, 2U, 5200U, 8200U, 10U},
+        {3U, 2U, 13200U, 20400U, 10U},
+    };
+    buildNt36536SpiPacket(pkt, f2, 2U, false, 0U, 0U, 0U, 0U);
+    ev = runSpiStep(pkt, 1008ULL, &penEv);
+    assert(ev.emitted && ev.touch == 1U && ev.childCount == 4U && drv.activeTouchCount() == 2U);
+
+    // Step 3: AP501U Stylus enters hover & tip-down in the SAME SPI packet while fingers 1 & 3 are still resting!
+    buildNt36536SpiPacket(pkt, f2, 2U, true, 10950U, 17520U, 420U, 0U);
+    ev = runSpiStep(pkt, 1016ULL, &penEv);
+    // Stylus MUST emit clean tip-down event!
+    assert(penEv.emit == 1U && penEv.range == 1U && penEv.touch == 1U);
+    // Both resting fingers MUST cancel atomically in ONE touch report with Hand(3) + Cancel(0x80)!
+    assert(ev.emitted && ev.touch == 0U && ev.childCount == 2U);
+    assert((ev.eventMask & TB376FC_HID_DIG_EVT_CANCEL) != 0U);
+    assert(ev.children[0].transducerType == 3U && ev.children[1].transducerType == 3U);
+    assert(drv.activeTouchCount() == 0U);
+
+    // Step 4: Resting fingers remain while stylus draws -> suppressed silently (zero touch reports!)
+    buildNt36536SpiPacket(pkt, f2, 2U, true, 11100U, 17800U, 510U, 0U);
+    ev = runSpiStep(pkt, 1024ULL, &penEv);
+    assert(penEv.emit == 1U && penEv.touch == 1U);
+    assert(!ev.emitted && drv.activeTouchCount() == 0U);
+
+    // Step 5: Resting fingers lift + stylus exits hover (pkt[66]=0x00, no stylus coord -> use EXIT 0x05)
+    buildNt36536SpiPacket(pkt, nullptr, 0U, false, 0U, 0U, 0U, 0U);
+    pkt[66] = TB376FC_STYLUS_FMT_EXIT;
+    ev = runSpiStep(pkt, 1040ULL, &penEv);
+    assert(penEv.emit == 1U && penEv.range == 0U && penEv.touch == 0U);
+    assert(!ev.emitted && drv.activeTouchCount() == 0U);
+
+    // Step 6: After 200ms hover grace (t=1300ms), 2-finger pinch survives 36ms session defer and emits!
+    buildNt36536SpiPacket(pkt, f2, 2U, false, 0U, 0U, 0U, 0U);
+    ev = runSpiStep(pkt, 1300ULL, &penEv);
+    assert(!ev.emitted);  // Deferred inside 10s stylus session
+    ev = runSpiStep(pkt, 1340ULL, &penEv);
+    assert(ev.emitted && ev.touch == 1U && ev.childCount == 2U && drv.activeTouchCount() == 2U);
+
+    // Clean lift of both pinch fingers
+    buildNt36536SpiPacket(pkt, nullptr, 0U, false, 0U, 0U, 0U, 0U);
+    ev = runSpiStep(pkt, 1350ULL, &penEv);
+    assert(ev.emitted && ev.touch == 0U && ev.childCount == 2U && drv.activeTouchCount() == 0U);
+
+    // Step 7: Mid-frame display sleep right after tb376fcStylusPalmFilterStep() processes a lift:
+    // restoring preStepDeliveredMask before sleep-cancel ensures the un-emitted lift's finger is
+    // cancelled cleanly instead of remaining stuck down in IOHIDEventDriver!
+    {
+        const uint64_t tDown = 12000ULL;  // Outside 10s stylus session -> immediate delivery
+        buildNt36536SpiPacket(pkt, f2, 2U, false, 0U, 0U, 0U, 0U);
+        ev = runSpiStep(pkt, tDown, &penEv);
+        assert(ev.emitted && ev.touch == 1U && ev.childCount == 2U && drv.activeTouchCount() == 2U);
+        const uint32_t preStepDeliveredMask = palm.deliveredDownMask;
+        assert(preStepDeliveredMask == ((1U << 0U) | (1U << 2U)));  // ids 1 & 3 delivered down
+
+        // Next frame lifts id=1 while id=3 stays down -> palm step clears bit 0 from deliveredDownMask.
+        Tb376fcStylusPalmContact pIn[2]{};
+        pIn[0].trackingId = 1U; pIn[0].tipDown = 0U; pIn[0].origIdx = 0U; pIn[0].area = 10U;
+        pIn[1].trackingId = 3U; pIn[1].tipDown = 1U; pIn[1].origIdx = 1U; pIn[1].area = 10U;
+        Tb376fcStylusPalmContact pOut[2]{};
+        uint8_t pOutCount = 0U;
+        uint32_t supDelta = 0U;
+        tb376fcStylusPalmFilterStep(&palm, &penCfg, 0U, 0U, tDown + 8ULL,
+                                    pIn, 2U, pOut, &pOutCount, &supDelta);
+        assert((palm.deliveredDownMask & (1U << 0U)) == 0U);  // Post-step mask already dropped id=1
+
+        // Display sleeps before hidOut is emitted: restore preStepDeliveredMask and emit sleep cancel.
+        palm.deliveredDownMask = preStepDeliveredMask;
+        Tb376fcTouchFilterHidContact sleepCancel[2]{};
+        uint8_t scCount = 0U;
+        uint32_t scMask = 0U;
+        const uint8_t prevIds[2] = {1U, 3U};
+        for (uint8_t i = 0U; i < 2U; ++i) {
+            const uint32_t bit = (1U << (prevIds[i] - 1U));
+            if ((palm.deliveredDownMask & bit) == 0U) continue;
+            sleepCancel[scCount++] = {prevIds[i], 0U, 1U, 0U, 1000U, 1000U};
+            scMask |= bit;
+        }
+        assert(scCount == 2U && scMask == preStepDeliveredMask);
+        uint8_t rpt[TB376FC_TOUCH_FILTER_HID_REPORT_BYTES]{};
+        size_t rptLen = 0U;
+        assert(tb376fcTouchFilterBuildMultiTouchInputReport(sleepCancel, scCount, rpt, sizeof(rpt), &rptLen) == 0);
+        ev = drv.handleReport(rpt, rptLen, scMask);
+        assert(ev.emitted && ev.touch == 0U && ev.childCount == 2U && drv.activeTouchCount() == 0U);
+        tb376fcStylusPalmReset(&palm);
+    }
+
+    assert(drv.stateOverloads == 0U && drv.zeroIdLookups == 0U);
+
+    std::printf("[PASS] Suite 8: end-to-end NT36536 109B SPI -> multi-touch HID + concurrent AP501U stylus\n");
+}
+
+}  // namespace
+
+int main() {
+    testSuite1DescriptorParsing();
+    testSuite2ParallelReportPacking();
+    testSuite3OutOfOrderLiftsAndTransitions();
+    testSuite4PerContactPalmCancel();
+    testSuite5SingleFingerHoldIsolation();
+    testSuite6RotationMapping();
+    testSuite7StylusPalmConcurrency();
+    testSuite8EndToEndSpiToHidAndStylus();
+    std::printf("ALL 8 MULTI-TOUCH SUITES PASSED!\n");
+    return 0;
+}
