@@ -173,6 +173,17 @@ __attribute__((weak)) void tb376fc_disp0_rot_diag_snapshot(uint32_t out[8]) {
     }
 }
 
+__attribute__((weak)) void tb376fc_disp0_surface_snapshot(uint64_t *outSurfKey, uint32_t outMeta[8]) {
+    if (outSurfKey) {
+        *outSurfKey = 0ULL;
+    }
+    if (outMeta) {
+        for (uint32_t i = 0U; i < 8U; ++i) {
+            outMeta[i] = 0U;
+        }
+    }
+}
+
 __attribute__((weak)) int tb376fc_imu_inject_orientation(uint8_t orient) {
     (void)orient;
     return -1;
@@ -2302,7 +2313,7 @@ extern "C" int tb376fc_dp_pixel_mnd_calc(
                     num >>= 1U;
                     den >>= 1U;
                 }
-                // P2-1: Enforce Qualcomm RCG2 dual-edge MND hardware invariant 2*M <= N (M/N <= 0.5)
+                // Enforce Qualcomm RCG2 dual-edge MND hardware invariant 2*M <= N (M/N <= 0.5)
                 if (num > 0ULL && (num * 2ULL) <= den && den <= 65535ULL) {
                     const uint64_t actual = (static_cast<uint64_t>(srcClkKhz) * 2ULL * num) / (divNum * den);
                     const uint32_t err = (actual >= targetPixelClkKhz)
@@ -2805,7 +2816,7 @@ extern "C" int tb376fc_dp_pll_4nm_configure(
         dpSafeWrite32(mmio, pll + TB376FC_DP_PLL_BIN_VCOCAL_CMP2, t[16], true) != TB376FC_DP_OK) {
         return TB376FC_DP_ERR_MMIO;
     }
-    // P1-1: Gate SSC on sink DPCD 0x0003[0] (verified msm_drm.ko dp_config_vco_rate_4nm@0x529d4)
+    // Gate SSC on sink DPCD 0x0003[0] (verified msm_drm.ko dp_config_vco_rate_4nm@0x529d4)
     if (cfg->sscEnabled) {
         if (dpSafeWrite32(mmio, pll + TB376FC_DP_PLL_SSC_EN_CENTER, UINT32_C(0x01), true) != TB376FC_DP_OK ||
             dpSafeWrite32(mmio, pll + TB376FC_DP_PLL_SSC_ADJ_PER1, UINT32_C(0x00), true) != TB376FC_DP_OK ||
@@ -2946,7 +2957,7 @@ extern "C" int tb376fc_dp_aux_transfer(
     const bool isI2c   = ((cmd & 0x08U) == 0U);
     const bool hasMot  = isI2c && ((cmd & TB376FC_DP_AUX_CMD_I2C_MOT) != 0U);
 
-    // P0-1: Binary-verified msm_drm.ko dp_aux_cmd_fifo_tx@0x1c7b8..0x1c7f8:
+    // Binary-verified msm_drm.ko dp_aux_cmd_fifo_tx@0x1c7b8..0x1c7f8:
     //   FIFO byte 0 carries ONLY bit 4 (isRead ? 0x10 : 0x00) | addr[19:16]; bits [7:5] MUST be 0!
     //   Qualcomm DP AUX HW synthesizes Native/I2C/MOT wire bits [7:5] from DP_AUX_TRANS_CTRL (0x100/0x400).
     uint8_t txBytes[20];
@@ -2969,7 +2980,7 @@ extern "C" int tb376fc_dp_aux_transfer(
     const uint32_t ackAll = TB376FC_DP_AUX_INTR_ALL_MASK << TB376FC_DP_AUX_INTR_ACK_SHIFT;
     int lastErr = TB376FC_DP_ERR_AUX_TIMEOUT;
     for (uint32_t attempt = 0U; attempt < kAuxMaxRetries; ++attempt) {
-        // P1-2: dp_catalog_aux_clear_hw_int_v420 — clear latched QMP PHY AUX interrupts before GO
+        // dp_catalog_aux_clear_hw_int_v420 — clear latched QMP PHY AUX interrupts before GO
         uint32_t phyAuxSts = 0U;
         (void)dpSafeRead32(mmio, phy + TB376FC_DP_PHY_AUX_INTR_STATUS, &phyAuxSts, true);
         (void)dpSafeWrite32(mmio, phy + TB376FC_DP_PHY_AUX_INTR_CLEAR, UINT32_C(0x1f), true);
@@ -3016,7 +3027,7 @@ extern "C" int tb376fc_dp_aux_transfer(
         }
         if (!gotStatus) {
             lastErr = TB376FC_DP_ERR_AUX_TIMEOUT;
-            // P1-2: dp_catalog_aux_reset on timeout before retry
+            // dp_catalog_aux_reset on timeout before retry
             uint32_t auxCtl = TB376FC_DP_AUX_CTRL_ENABLE;
             (void)dpSafeRead32(mmio, aux + TB376FC_DP_AUX_CTRL, &auxCtl, true);
             (void)dpSafeWrite32(mmio, aux + TB376FC_DP_AUX_CTRL, auxCtl | TB376FC_DP_AUX_CTRL_RESET, true);
@@ -3047,7 +3058,7 @@ extern "C" int tb376fc_dp_aux_transfer(
         if ((status & (TB376FC_DP_AUX_INTR_TIMEOUT | TB376FC_DP_AUX_INTR_PHY_ERR |
                        TB376FC_DP_AUX_INTR_WRONG_DATA_CNT)) != 0U) {
             lastErr = TB376FC_DP_ERR_AUX_TIMEOUT;
-            // P1-2: dp_catalog_aux_reset on PHY/timeout/wrong-data-cnt before retry
+            // dp_catalog_aux_reset on PHY/timeout/wrong-data-cnt before retry
             uint32_t auxCtl = TB376FC_DP_AUX_CTRL_ENABLE;
             (void)dpSafeRead32(mmio, aux + TB376FC_DP_AUX_CTRL, &auxCtl, true);
             (void)dpSafeWrite32(mmio, aux + TB376FC_DP_AUX_CTRL, auxCtl | TB376FC_DP_AUX_CTRL_RESET, true);
@@ -3060,7 +3071,7 @@ extern "C" int tb376fc_dp_aux_transfer(
             continue;
         }
         if ((status & TB376FC_DP_AUX_INTR_DONE) != 0U) {
-            // P1-2: dp_catalog_aux_clear_trans(read=true) — clear GO BEFORE RX FIFO read
+            // dp_catalog_aux_clear_trans(read=true) — clear GO BEFORE RX FIFO read
             uint32_t curTc = 0U;
             (void)dpSafeRead32(mmio, aux + TB376FC_DP_AUX_TRANS_CTRL, &curTc, true);
             if (dpSafeWrite32(mmio, aux + TB376FC_DP_AUX_TRANS_CTRL,
@@ -3189,7 +3200,7 @@ extern "C" int tb376fc_dp_aux_read_edid(
         }
         for (uint32_t pos = 0U; pos < 128U; pos += 16U) {
             const bool isLastChunk = (pos + 16U >= 128U);
-            // P2-2: Final 16-byte chunk sends MOT=0 (NO_SEND_STOP=0), so HW emits I2C STOP automatically.
+            // Final 16-byte chunk sends MOT=0 (NO_SEND_STOP=0), so HW emits I2C STOP automatically.
             const uint8_t rdCmd = isLastChunk
                 ? TB376FC_DP_AUX_CMD_I2C_READ
                 : static_cast<uint8_t>(TB376FC_DP_AUX_CMD_I2C_READ | TB376FC_DP_AUX_CMD_I2C_MOT);
@@ -3546,6 +3557,27 @@ extern "C" bool tb376fc_dp_mode_fits_link(
     return reqKbps <= availKbps;
 }
 
+extern "C" bool tb376fc_dp_mode_is_scanout_capable(
+    const Tb376fcDpTimingMode *mode,
+    uint32_t maxWidthCap) {
+    if (!mode || mode->hActive < 320U || mode->vActive < 200U ||
+        mode->vActive > 4320U || mode->pixelClkKhz == 0U ||
+        mode->pixelClkKhz > TB376FC_DP_MAX_PCLK_KHZ) {
+        return false;
+    }
+    const uint32_t widthCap = (maxWidthCap > 0U && maxWidthCap <= 5120U) ? maxWidthCap : UINT32_C(5120);
+    if (mode->hActive > widthCap) {
+        return false;
+    }
+    Tb376fcDpDpuTopology topo;
+    if (tb376fc_dp_dpu_plan_topology(mode->hActive, mode->vActive, &topo) != TB376FC_DP_OK) {
+        return false;
+    }
+    const uint64_t minFrameBytes =
+        static_cast<uint64_t>(mode->hActive) * 4ULL * static_cast<uint64_t>(mode->vActive);
+    return (minFrameBytes > 0ULL) && (minFrameBytes <= TB376FC_DP_CB2_EXT_SLOT_BYTES);
+}
+
 extern "C" int tb376fc_dp_select_best_mode(
     const Tb376fcDpEdidInfo *edid,
     uint32_t linkRateKhz,
@@ -3561,7 +3593,8 @@ extern "C" int tb376fc_dp_select_best_mode(
 
     for (uint32_t i = 0U; i < edid->modeCount; ++i) {
         const Tb376fcDpTimingMode *m = &edid->modes[i];
-        if (m->hActive > widthCap || !tb376fc_dp_mode_fits_link(m, linkRateKhz, laneCount, 8U)) {
+        if (!tb376fc_dp_mode_is_scanout_capable(m, widthCap) ||
+            !tb376fc_dp_mode_fits_link(m, linkRateKhz, laneCount, 8U)) {
             continue;
         }
         if (m->preferred) {
@@ -3733,7 +3766,7 @@ int trainSingleRateLanes(
     if (rc != TB376FC_DP_OK) {
         return rc;
     }
-    // P1-1: Gate SSC on sink DPCD 0x0003[0] MAX_DOWNSPREAD (default OFF when caps absent)
+    // Gate SSC on sink DPCD 0x0003[0] MAX_DOWNSPREAD (default OFF when caps absent)
     pllCfg.sscEnabled = (dpcdCaps != nullptr) && ((dpcdCaps[TB376FC_DPCD_MAX_DOWNSPREAD] & 0x01U) != 0U);
     const bool tps3Supported = (dpcdCaps != nullptr) && ((dpcdCaps[TB376FC_DPCD_MAX_LANE_COUNT] & 0x40U) != 0U);
     const bool tps4Supported = (dpcdCaps != nullptr) && ((dpcdCaps[TB376FC_DPCD_MAX_DOWNSPREAD] & 0x80U) != 0U);
@@ -3868,7 +3901,7 @@ int trainSingleRateLanes(
         cleanupFailedAttempt();
         return rc;
     }
-    // P1-1: Program sink DPCD 0x0107 (DOWNSPREAD_CTRL) matching PLL SSC state +
+    // Program sink DPCD 0x0107 (DOWNSPREAD_CTRL) matching PLL SSC state +
     // DPCD 0x0108 (MAIN_LINK_CHANNEL_CODING_SET = 0x01 ANSI 8b/10b, matching golden drm_dp_aux.log L46)
     const uint8_t downspread = pllCfg.sscEnabled ? 0x10U : 0x00U;
     (void)tb376fc_dp_aux_write_dpcd(mmio, TB376FC_DPCD_DOWNSPREAD_CTRL, &downspread, 1U);
@@ -3922,7 +3955,7 @@ int trainSingleRateLanes(
         return rc;
     }
 
-    // Phase 1: Clock Recovery (CR) — P1-3: DP 1.4 spec 5 retries PER voltage swing level (bounded max 20)
+    // Phase 1: Clock Recovery (CR) — DP 1.4 spec 5 retries PER voltage swing level (bounded max 20)
     bool crOk = false;
     uint32_t sameSwingCnt = 0U;
     uint8_t prevSwing0 = 0xffU;
@@ -4002,7 +4035,7 @@ int trainSingleRateLanes(
         return TB376FC_DP_ERR_LINK_TRAIN;
     }
 
-    // Phase 2: Channel Equalization (P1-3: select TPS4/TPS3/TPS2 strictly from sink DPCD caps + honor 0x000e EQ delay)
+    // Phase 2: Channel Equalization (select TPS4/TPS3/TPS2 strictly from sink DPCD caps + honor 0x000e EQ delay)
     uint32_t eqCtrl = TB376FC_DP_LINK_STATE_TP2;
     uint8_t eqDpcd  = 0x22U; // Scrambling disable + TP2
     if (rateKhz >= TB376FC_DP_RATE_HBR3_KHZ && tps4Supported) {
@@ -4058,7 +4091,7 @@ int trainSingleRateLanes(
 
     uint8_t tpEnd = 0x00U;
     (void)tb376fc_dp_aux_write_dpcd(mmio, TB376FC_DPCD_TRAINING_PATTERN_SET, &tpEnd, 1U);
-    // P0-3: Verified msm_drm.ko dp_ctrl_stream_on@0x29c34..0x29f00:
+    // Verified msm_drm.ko dp_ctrl_stream_on@0x29c34..0x29f00:
     //   Clear DP_LINK_STATE_CTRL = 0x00 (idle, TPS off) at end of link training;
     //   SEND_VIDEO (0x80) MUST be written ONLY AFTER pixel clk + MSA + TU + TPG/DPU INTF_0!
     if (dpSafeWrite32(mmio, link + TB376FC_DP_LINK_STATE_CTRL, UINT32_C(0x00), true) != TB376FC_DP_OK) {
@@ -4520,8 +4553,10 @@ extern "C" int tb376fc_dp_handle_irq_hpd(
         return TB376FC_DP_OK;
     }
 
-    // Link lost lock on short-pulse IRQ_HPD -> retrain without tearing down external framebuffer,
-    // then restore pixel clock, MSA/TU, DP_LINK_CONFIG_CTRL, SEND_VIDEO, and DP audio!
+    // Link lost lock on short-pulse IRQ_HPD -> mark untrained before retraining so a failed
+    // retrain never leaves ctrl->linkTrained stale-true, then restore pixel clock, MSA/TU,
+    // DP_LINK_CONFIG_CTRL, SEND_VIDEO, and DP audio!
+    ctrl->linkTrained = false;
     rc = tb376fc_dp_link_train_with_dpcd(
         mmio,
         ctrl->dpcd,
@@ -4535,8 +4570,12 @@ extern "C" int tb376fc_dp_handle_irq_hpd(
                 ctrl->edid.modeCount > 0U) {
                 const uint32_t widthCap =
                     (ctrl->stage == TB376FC_DP_STAGE_TPG_DPU && ctrl->activeIova == 0ULL) ? 1920U : 5120U;
-                (void)tb376fc_dp_select_best_mode(&ctrl->edid, ctrl->trainRes.trainedRateKhz,
-                                                  ctrl->trainRes.trainedLanes, widthCap, &ctrl->activeMode);
+                if (tb376fc_dp_select_best_mode(&ctrl->edid, ctrl->trainRes.trainedRateKhz,
+                                                ctrl->trainRes.trainedLanes, widthCap,
+                                                &ctrl->activeMode) == TB376FC_DP_OK) {
+                    (void)tb376fc_dp_dpu_plan_topology(
+                        ctrl->activeMode.hActive, ctrl->activeMode.vActive, &ctrl->dpuTopo);
+                }
             }
             Tb376fcDpPixelMnd mnd;
             dpZeroMem(&mnd, sizeof(mnd));
@@ -4655,10 +4694,15 @@ extern "C" int tb376fc_dp_switch_active_mode(
 
     if (keepIdleForDpu) {
         ctrl->tpgActive = false;
-    } else if (ctrl->tpgActive) {
-        (void)tb376fc_dp_tpg_enable(mmio, &ctrl->activeMode);
-        (void)tb376fc_dp_send_video(mmio);
     } else if (ctrl->dpuActive) {
+        (void)tb376fc_dp_send_video(mmio);
+    } else {
+        // Immediate video output requested (!keepIdleForDpu) without an active DPU12 stream
+        // (including rollback after failed mode switch): bring up TPG + SEND_VIDEO so sink
+        // is never left dark in PUSH_IDLE.
+        if (tb376fc_dp_tpg_enable(mmio, &ctrl->activeMode) == TB376FC_DP_OK) {
+            ctrl->tpgActive = true;
+        }
         (void)tb376fc_dp_send_video(mmio);
     }
 
@@ -4998,8 +5042,15 @@ int dpuProgramSsppRect(
     uint32_t cropH,
     uint32_t outX,
     uint32_t outY,
-    bool initFull) {
+    uint32_t pixelFormat,
+    bool initFull,
+    bool updateFormat) {
     if (cropW == 0U || cropH == 0U) {
+        return TB376FC_DP_ERR_ARG;
+    }
+    uint32_t srcFmtReg = 0U;
+    uint32_t unpackReg = 0U;
+    if (!tb376fc_dp_dpu_format_regs(pixelFormat, &srcFmtReg, &unpackReg)) {
         return TB376FC_DP_ERR_ARG;
     }
     const uint64_t byteOff = (static_cast<uint64_t>(srcY) * static_cast<uint64_t>(strideBytes)) +
@@ -5031,13 +5082,15 @@ int dpuProgramSsppRect(
         dpuSafeWrite32(mmio, ssppPa + TB376FC_DP_SSPP_SRC_YSTRIDE0, strideBytes) != TB376FC_DP_OK) {
         return TB376FC_DP_ERR_MMIO;
     }
+    if (initFull || updateFormat) {
+        if (dpuSafeWrite32(mmio, ssppPa + TB376FC_DP_SSPP_SRC_FORMAT, srcFmtReg) != TB376FC_DP_OK ||
+            dpuSafeWrite32(mmio, ssppPa + TB376FC_DP_SSPP_SRC_UNPACK_PAT, unpackReg) != TB376FC_DP_OK) {
+            return TB376FC_DP_ERR_MMIO;
+        }
+    }
     if (initFull) {
-        // BGRA8888 (4 Bpp, 8-8-8-8 linear RGB) + DPU 9.2/12 QoS LUTs & CDP (UEFI only init'd VIG_0/1!)
-        constexpr uint32_t kBgRaFormat = UINT32_C(0x000237ff);
-        constexpr uint32_t kBgRaUnpack = UINT32_C(0x03020001);
-        if (dpuSafeWrite32(mmio, ssppPa + TB376FC_DP_SSPP_SRC_FORMAT, kBgRaFormat) != TB376FC_DP_OK ||
-            dpuSafeWrite32(mmio, ssppPa + TB376FC_DP_SSPP_SRC_UNPACK_PAT, kBgRaUnpack) != TB376FC_DP_OK ||
-            dpuSafeWrite32(mmio, ssppPa + TB376FC_DP_SSPP_SRC_OP_MODE, 0U) != TB376FC_DP_OK ||
+        // DPU 9.2/12 QoS LUTs & CDP on DMA_0/DMA_1 (UEFI only init'd VIG_0/1!)
+        if (dpuSafeWrite32(mmio, ssppPa + TB376FC_DP_SSPP_SRC_OP_MODE, 0U) != TB376FC_DP_OK ||
             dpuSafeWrite32(mmio, ssppPa + TB376FC_DP_SSPP_DANGER_LUT, TB376FC_DP_SSPP_DANGER_LUT_VAL) != TB376FC_DP_OK ||
             dpuSafeWrite32(mmio, ssppPa + TB376FC_DP_SSPP_SAFE_LUT, TB376FC_DP_SSPP_SAFE_LUT_VAL) != TB376FC_DP_OK ||
             dpuSafeWrite32(mmio, ssppPa + TB376FC_DP_SSPP_CREQ_LUT_0, TB376FC_DP_SSPP_CREQ_LUT_0_VAL) != TB376FC_DP_OK ||
@@ -5074,6 +5127,7 @@ int dpuProgramActiveRect(
         r.dstW = topo->width;
         r.dstH = topo->height;
     }
+    const bool updateFmt = (r.format != 0U);
     if (r.srcW < 16U || r.srcH < 16U || r.dstW != r.srcW || r.dstH != r.srcH ||
         r.dstX > topo->width || r.dstW > (topo->width - r.dstX) ||
         r.dstY > topo->height || r.dstH > (topo->height - r.dstY) ||
@@ -5095,7 +5149,7 @@ int dpuProgramActiveRect(
     if (!topo->dualLm) {
         const int rc = dpuProgramSsppRect(
             mmio, TB376FC_DP_DPU_DMA0_PA, fbIova, strideBytes,
-            r.srcX, r.srcY, r.dstW, r.dstH, r.dstX, r.dstY, initFull);
+            r.srcX, r.srcY, r.dstW, r.dstH, r.dstX, r.dstY, r.format, initFull, updateFmt);
         if (rc != TB376FC_DP_OK) {
             return rc;
         }
@@ -5123,17 +5177,17 @@ int dpuProgramActiveRect(
             const uint32_t leftW = leftX1 - leftX0;
             const int rc = dpuProgramSsppRect(
                 mmio, TB376FC_DP_DPU_DMA0_PA, fbIova, strideBytes,
-                r.srcX, r.srcY, leftW, r.dstH, leftX0, r.dstY, initFull);
+                r.srcX, r.srcY, leftW, r.dstH, leftX0, r.dstY, r.format, initFull, updateFmt);
             if (rc != TB376FC_DP_OK) {
                 return rc;
             }
             activePipes |= TB376FC_DP_CTL_FETCH_DMA0_BIT;
             ctlLayer2 = TB376FC_DP_CTL_LAYER2_DMA0_STAGE0;
-        } else if (initFull) {
-            // Still initialize DMA_0 QoS/format when dual-LM starts with a right-half-only rect
+        } else if (initFull || updateFmt) {
+            // Keep DMA_0 QoS/format synchronized when dual-LM starts or switches format on a right-half-only rect
             (void)dpuProgramSsppRect(
                 mmio, TB376FC_DP_DPU_DMA0_PA, fbIova, strideBytes,
-                r.srcX, r.srcY, 16U, 16U, 0U, 0U, true);
+                r.srcX, r.srcY, 16U, 16U, 0U, 0U, r.format, initFull, updateFmt);
         }
 
         if (hasRight) {
@@ -5142,16 +5196,16 @@ int dpuProgramActiveRect(
             const uint32_t rightOutX = rightX0 - splitX;
             const int rc = dpuProgramSsppRect(
                 mmio, TB376FC_DP_DPU_DMA1_PA, fbIova, strideBytes,
-                rightSrcX, r.srcY, rightW, r.dstH, rightOutX, r.dstY, initFull);
+                rightSrcX, r.srcY, rightW, r.dstH, rightOutX, r.dstY, r.format, initFull, updateFmt);
             if (rc != TB376FC_DP_OK) {
                 return rc;
             }
             activePipes |= TB376FC_DP_CTL_FETCH_DMA1_BIT;
             ctlLayer3 = TB376FC_DP_CTL_LAYER3_DMA1_STAGE0;
-        } else if (initFull) {
+        } else if (initFull || updateFmt) {
             (void)dpuProgramSsppRect(
                 mmio, TB376FC_DP_DPU_DMA1_PA, fbIova, strideBytes,
-                r.srcX, r.srcY, 16U, 16U, 0U, 0U, true);
+                r.srcX, r.srcY, 16U, 16U, 0U, 0U, r.format, initFull, updateFmt);
         }
 
         if (dpuWriteLmBorderColor(mmio, TB376FC_DP_DPU_LM2_PA, r.bgColor) != TB376FC_DP_OK ||
@@ -5175,6 +5229,38 @@ int dpuProgramActiveRect(
 }
 
 } // namespace
+
+extern "C" bool tb376fc_dp_dpu_format_regs(
+    uint32_t fourcc,
+    uint32_t *outSrcFormat,
+    uint32_t *outUnpackPat) {
+    // SM8735P DPU 12.0.3 SSPP SRC_FORMAT (+0x030) & SRC_UNPACK_PAT (+0x034):
+    //   C0=G, C1=B, C2=R, C3=A; 8-8-8-8 4 Bpp tight (0x000237ff ALPHA_EN=1, 0x000236ff ALPHA_EN=0)
+    uint32_t srcFmt = 0U;
+    uint32_t unpack = 0U;
+    if (fourcc == 0U || fourcc == TB376FC_DP_EXT_FMT_BGRA8888 || fourcc == TB376FC_DP_EXT_FMT_BGRX8888) {
+        srcFmt = UINT32_C(0x000237ff);
+        unpack = UINT32_C(0x03020001); // [B, G, R, A]
+    } else if (fourcc == TB376FC_DP_EXT_FMT_BGRX_LIN) {
+        srcFmt = UINT32_C(0x000236ff); // ALPHA_EN=0
+        unpack = UINT32_C(0x03020001); // [B, G, R, X]
+    } else if (fourcc == TB376FC_DP_EXT_FMT_RGBA8888 || fourcc == TB376FC_DP_EXT_FMT_RGBA_SHIM) {
+        srcFmt = UINT32_C(0x000237ff);
+        unpack = UINT32_C(0x03010002); // [R, G, B, A]
+    } else if (fourcc == TB376FC_DP_EXT_FMT_RGBX8888) {
+        srcFmt = UINT32_C(0x000236ff); // ALPHA_EN=0
+        unpack = UINT32_C(0x03010002); // [R, G, B, X]
+    } else {
+        return false;
+    }
+    if (outSrcFormat) {
+        *outSrcFormat = srcFmt;
+    }
+    if (outUnpackPat) {
+        *outUnpackPat = unpack;
+    }
+    return true;
+}
 
 extern "C" int tb376fc_dp_dpu_plan_topology(
     uint32_t width,
@@ -5250,6 +5336,11 @@ extern "C" int tb376fc_dp_dpu_configure_pipeline_rect(
             dpuSafeWrite32(mmio, TB376FC_DP_DPU_LM3_PA + TB376FC_DP_LM_BLEND0_CONST_ALPHA, TB376FC_DP_LM_CONST_ALPHA_OPAQUE) != TB376FC_DP_OK ||
             dpuSafeWrite32(mmio, TB376FC_DP_DPU_LM3_PA + TB376FC_DP_LM_BLEND0_OP, UINT32_C(0x00000100)) != TB376FC_DP_OK ||
             dpuSafeWrite32(mmio, TB376FC_DP_DPU_MERGE3D1_PA + TB376FC_DP_MERGE3D_MODE, TB376FC_DP_MERGE3D_MODE_H_ROW) != TB376FC_DP_OK) {
+            return TB376FC_DP_ERR_MMIO;
+        }
+    } else {
+        // Ensure MERGE_3D_1 is cleanly disabled when transitioning from dual-LM (4K) -> single-LM (QHD/1080p)
+        if (dpuSafeWrite32(mmio, TB376FC_DP_DPU_MERGE3D1_PA + TB376FC_DP_MERGE3D_MODE, 0U) != TB376FC_DP_OK) {
             return TB376FC_DP_ERR_MMIO;
         }
     }
@@ -5513,7 +5604,7 @@ extern "C" int tb376fc_dp_dpu_quiesce(
         return TB376FC_DP_ERR_MMIO;
     }
     doDsb(mmio);
-    // P1-5: Drain active DMA_0/DMA_1 AXI fetches (1+ frame ~25 ms) BEFORE caller unmaps shared SMMU CB2 PTEs!
+    // Drain active DMA_0/DMA_1 AXI fetches (1+ frame ~25 ms) BEFORE caller unmaps shared SMMU CB2 PTEs!
     if (mmio->read32) {
         for (uint32_t i = 0U; i < 25U; ++i) {
             uint32_t pending = 0U;
@@ -6056,11 +6147,16 @@ bool extPagesValid(const uint64_t *pages, uint32_t pageCount, uint64_t allocByte
 }
 
 bool extFormatValid(uint32_t fmt, uint32_t planes) {
-    // Matches live-proven NativeLegacyDisplay.cpp:2427:
-    //   'BGRA' (0x42475241) is non-planar (planes == 0);
-    //   '&BGA' (0x26424741) linear BGRA shim may report planes == 0 or planes == 1.
-    return (fmt == TB376FC_DP_EXT_FMT_BGRA8888 && planes == 0U) ||
-           (fmt == TB376FC_DP_EXT_FMT_BGRX8888 && planes <= 1U);
+    // Uncompressed 32-bit RGB(A/X) formats require planes == 0;
+    // Apple linear-shim compressed FourCC spellings ('&BGA', '&RGA') report planes == 0 or 1.
+    if (fmt == TB376FC_DP_EXT_FMT_BGRA8888 || fmt == TB376FC_DP_EXT_FMT_BGRX_LIN ||
+        fmt == TB376FC_DP_EXT_FMT_RGBA8888 || fmt == TB376FC_DP_EXT_FMT_RGBX8888) {
+        return planes == 0U;
+    }
+    if (fmt == TB376FC_DP_EXT_FMT_BGRX8888 || fmt == TB376FC_DP_EXT_FMT_RGBA_SHIM) {
+        return planes <= 1U;
+    }
+    return false;
 }
 
 bool extBoundsValid(uint32_t w, uint32_t h, uint32_t stride, uint64_t allocBytes, uint64_t memLength) {
@@ -6224,6 +6320,7 @@ extern "C" int tb376fc_dp_ext_disp_connect(
     st->activeDstW       = 0U;
     st->activeDstH       = 0U;
     st->activeBgColor    = 0U;
+    st->activeFormat     = 0U;
     dpCopyMem(&st->activeMode, mode, sizeof(st->activeMode));
     dpCopyMem(&st->dpuTopo, &planned, sizeof(st->dpuTopo));
     if (uuid) {
@@ -6485,12 +6582,13 @@ extern "C" int tb376fc_dp_ext_disp_submit_swap(
 
     // 3. Program DPU 12.0.3 secondary pipeline (CTL_1 / DMA_0[+DMA_1] / LM_2[+LM_3] / INTF_0 — NEVER CTL_0 / VIG_0..1!)
     //    First frame after hotplug/mode-change switches cleanly from TPG -> DPU12 scanout!
-    //    In test-only tb376fc-dp-sim=1 (st->simMode == true), skip ALL DPU12/DP-Link MMIO and keep dpuConfigured=false.
+    //    In test-only tb376fc-dp-sim=1..3 (st->simMode == true), skip ALL DPU12/DP-Link MMIO and keep dpuConfigured=false.
     int dpuRc = TB376FC_DP_OK;
     if (st->simMode) {
         st->dpuConfigured = false;
         __atomic_fetch_add(&tb376fc_dp_ext_flips, 1U, __ATOMIC_RELAXED);
     } else if (!st->dpuConfigured) {
+        rect.format = req->format;
         (void)tb376fc_dp_tpg_disable(mmio);
         dpuRc = tb376fc_dp_dpu_configure_pipeline_rect(
             mmio, &st->activeMode, slotIova, req->strideBytes, &rect, &st->dpuTopo);
@@ -6500,6 +6598,7 @@ extern "C" int tb376fc_dp_ext_disp_submit_swap(
             __atomic_fetch_add(&tb376fc_dp_ext_flips, 1U, __ATOMIC_RELAXED);
         }
     } else {
+        rect.format = (req->format != st->activeFormat) ? req->format : 0U;
         dpuRc = tb376fc_dp_dpu_flip_rect(mmio, &st->dpuTopo, slotIova, req->strideBytes, &rect);
     }
     if (dpuRc != TB376FC_DP_OK) {
@@ -6542,6 +6641,7 @@ extern "C" int tb376fc_dp_ext_disp_submit_swap(
     st->activeDstW    = rect.dstW;
     st->activeDstH    = rect.dstH;
     st->activeBgColor = rect.bgColor;
+    st->activeFormat  = req->format;
     st->swapsSubmitted += 1U;
     if (outFlipIova) {
         *outFlipIova = slotIova;
@@ -6600,7 +6700,8 @@ extern "C" int tb376fc_dp_ext_disp_set_digital_out_mode(
     }
     if (matched) {
         Tb376fcDpDpuTopology planned;
-        if (tb376fc_dp_dpu_plan_topology(matched->hActive, matched->vActive, &planned) != TB376FC_DP_OK) {
+        if (!tb376fc_dp_mode_is_scanout_capable(matched, 5120U) ||
+            tb376fc_dp_dpu_plan_topology(matched->hActive, matched->vActive, &planned) != TB376FC_DP_OK) {
             return TB376FC_DP_ERR_MODE;
         }
         const uint32_t newHz = (matched->refreshHz >= 24U && matched->refreshHz <= 240U) ? matched->refreshHz : 60U;
@@ -6616,6 +6717,15 @@ extern "C" int tb376fc_dp_ext_disp_set_digital_out_mode(
         if (modeChanged) {
             st->dpuConfigured = false;
             st->blankActive   = false;
+            st->activeSrcX    = 0U;
+            st->activeSrcY    = 0U;
+            st->activeSrcW    = 0U;
+            st->activeSrcH    = 0U;
+            st->activeDstX    = 0U;
+            st->activeDstY    = 0U;
+            st->activeDstW    = 0U;
+            st->activeDstH    = 0U;
+            st->activeFormat  = 0U;
         }
     } else if (timingId != 0U) {
         st->timingId = timingId;
@@ -6623,6 +6733,120 @@ extern "C" int tb376fc_dp_ext_disp_set_digital_out_mode(
     dpRingLog(TB376FC_OTGR_EVT_DP_EXT_DISP, 9U, st->colorId, st->timingId,
               (st->width << 16U) | (st->height & 0xffffU));
     return TB376FC_DP_OK;
+}
+
+extern "C" int tb376fc_dp_ext_disp_prepare_mode_switch(
+    Tb376fcDpExtDisplayState *st,
+    const Tb376fcDpDpuTopology *prevTopo,
+    const Tb376fcDpMmioOps *mmio,
+    const Tb376fcDpExtCb2Ops *cb2) {
+    if (!st) {
+        return TB376FC_DP_ERR_ARG;
+    }
+    // 1. Quiesce DPU CTL_1 + DMA_0/1 + LM_2/3 + INTF_0 (using prevTopo so dual-LM -> single-LM
+    //    drains DMA_1/LM_3/MERGE_3D_1 cleanly) STRICTLY BEFORE unmapping old-resolution CB2 slots!
+    if (!st->simMode && mmio && mmio->write32 && (st->dpuConfigured || st->shownSlot >= 0)) {
+        (void)tb376fc_dp_dpu_quiesce(mmio, prevTopo ? prevTopo : &st->dpuTopo);
+    }
+    // 2. Unmap every occupied external CB2 slot so the new mode starts with all 4 slots clean.
+    for (uint32_t s = 0U; s < TB376FC_DP_CB2_EXT_SLOTS; ++s) {
+        if (st->slots[s].surfaceKey != 0ULL || st->slots[s].pageCount > 0U) {
+            if (cb2 && cb2->mapSlot) {
+                (void)cb2->mapSlot(cb2->ctx, s, nullptr, 0U);
+            }
+            st->slots[s].surfaceKey  = 0ULL;
+            st->slots[s].pageCount   = 0U;
+            st->slots[s].strideBytes = 0U;
+            st->slots[s].lastUsedSeq = 0ULL;
+            st->cb2Unmaps += 1U;
+        }
+    }
+    st->dpuConfigured = false;
+    st->blankActive   = false;
+    st->shownSlot     = -1;
+    st->prevShownSlot = -1;
+    st->activeSrcX    = 0U;
+    st->activeSrcY    = 0U;
+    st->activeSrcW    = 0U;
+    st->activeSrcH    = 0U;
+    st->activeDstX    = 0U;
+    st->activeDstY    = 0U;
+    st->activeDstW    = 0U;
+    st->activeDstH    = 0U;
+    st->activeFormat  = 0U;
+    return TB376FC_DP_OK;
+}
+
+extern "C" uint32_t tb376fc_dp_ext_mode_score(const Tb376fcDpTimingMode *mode, uint32_t index) {
+    if (!mode || mode->hActive == 0U || mode->vActive == 0U) {
+        return 1U;
+    }
+    const uint64_t area = static_cast<uint64_t>(mode->hActive) * static_cast<uint64_t>(mode->vActive);
+    uint32_t areaPts = static_cast<uint32_t>(area / UINT64_C(16384));
+    if (areaPts > 800U) {
+        areaPts = 800U;
+    }
+    const uint32_t hz = (mode->refreshHz >= 24U && mode->refreshHz <= 240U) ? mode->refreshHz : 60U;
+    const uint32_t hzPts = (hz >= 50U && hz <= 65U) ? 40U : ((hz > 65U) ? 30U : 10U);
+    const uint32_t base  = mode->preferred ? 2000U : 100U;
+    const uint32_t tie   = (index < 31U) ? index : 31U;
+    const uint32_t raw   = base + areaPts + hzPts;
+    return (raw > tie) ? (raw - tie) : 1U;
+}
+
+extern "C" uint32_t tb376fc_dp_ext_filter_publishable_modes(
+    const Tb376fcDpEdidInfo *edid,
+    uint32_t linkRateKhz,
+    uint8_t laneCount,
+    bool filterLink,
+    Tb376fcDpTimingMode *outModes,
+    uint32_t maxOut,
+    uint32_t *outNativeW,
+    uint32_t *outNativeH) {
+    if (outNativeW) *outNativeW = 0U;
+    if (outNativeH) *outNativeH = 0U;
+    if (!edid || edid->modeCount == 0U || !outModes || maxOut == 0U) {
+        return 0U;
+    }
+    const uint32_t srcCnt = (edid->modeCount <= TB376FC_DP_MAX_MODES) ? edid->modeCount : TB376FC_DP_MAX_MODES;
+    uint32_t outCnt = 0U;
+    int32_t prefIdx = -1;
+    uint32_t bestIdx = 0U;
+    uint32_t bestScore = 0U;
+
+    for (uint32_t i = 0U; i < srcCnt && outCnt < maxOut; ++i) {
+        const Tb376fcDpTimingMode *m = &edid->modes[i];
+        if (!tb376fc_dp_mode_is_scanout_capable(m, 5120U)) {
+            continue;
+        }
+        if (filterLink && linkRateKhz > 0U && laneCount > 0U &&
+            !tb376fc_dp_mode_fits_link(m, linkRateKhz, laneCount, 8U)) {
+            continue;
+        }
+        dpCopyMem(&outModes[outCnt], m, sizeof(outModes[outCnt]));
+        if (outModes[outCnt].timingId < TB376FC_DP_EXT_TIMING_ID_BASE) {
+            outModes[outCnt].timingId = TB376FC_DP_EXT_TIMING_ID_BASE + i;
+        }
+        if (outModes[outCnt].preferred && prefIdx < 0) {
+            prefIdx = static_cast<int32_t>(outCnt);
+        }
+        const uint32_t sc = tb376fc_dp_ext_mode_score(&outModes[outCnt], outCnt);
+        if (sc > bestScore) {
+            bestScore = sc;
+            bestIdx = outCnt;
+        }
+        outCnt += 1U;
+    }
+
+    if (outCnt > 0U) {
+        if (prefIdx < 0) {
+            outModes[bestIdx].preferred = true;
+            prefIdx = static_cast<int32_t>(bestIdx);
+        }
+        if (outNativeW) *outNativeW = outModes[prefIdx].hActive;
+        if (outNativeH) *outNativeH = outModes[prefIdx].vActive;
+    }
+    return outCnt;
 }
 
 extern "C" int tb376fc_dp_ext_disp_get_digital_out_block(
@@ -6680,6 +6904,7 @@ extern "C" int tb376fc_dp_ext_disp_suspend_quiesce(
     st->blankActive   = false;
     st->shownSlot     = -1;
     st->prevShownSlot = -1;
+    st->activeFormat  = 0U;
     return TB376FC_DP_OK;
 }
 
@@ -6714,6 +6939,7 @@ extern "C" int tb376fc_dp_ext_disp_disconnect(
     st->simMode            = false;
     st->shownSlot          = -1;
     st->prevShownSlot      = -1;
+    st->activeFormat       = 0U;
     st->hotplugDisconnects += 1U;
 
     dpRingLog(TB376FC_OTGR_EVT_DP_EXT_DISP, 6U, st->hotplugDisconnects, st->cb2Unmaps, st->swapsSubmitted);
@@ -6888,6 +7114,9 @@ extern "C" uint32_t tb376fc_dp_resolve_sim_mode(
     if (bootArgVal == TB376FC_DP_SIM_ROT_AUTO) {
         return TB376FC_DP_SIM_ROT_AUTO;
     }
+    if (bootArgVal == TB376FC_DP_SIM_EXT_DESKTOP) {
+        return TB376FC_DP_SIM_EXT_DESKTOP;
+    }
     return TB376FC_DP_SIM_OFF;
 }
 
@@ -6938,6 +7167,158 @@ extern "C" void tb376fc_dp_fill_sim_2560x1440_mode(
     }
     if (outTopo) {
         (void)tb376fc_dp_dpu_plan_topology(m.hActive, m.vActive, outTopo);
+    }
+}
+
+extern "C" void tb376fc_dp_fill_sim_ext_desktop_edid(
+    Tb376fcDpEdidInfo *outEdid,
+    Tb376fcDpTimingMode *outMode,
+    Tb376fcDpDpuTopology *outTopo) {
+    // Synthesize a genuine checksum-valid 256-byte EDID 1.4 + CTA-861 multi-mode DP monitor
+    // (27" 60x34 cm, preferred 2560x1440@60, plus 1920x1080@60, 3840x2160@60, 1280x720@60 + LPCM audio)
+    // so test-only tb376fc-dp-sim=3 exercises the real EDID parser, IODisplayEDID, chromaticity,
+    // TimingElements scoring, and setDigitalOutMode switching without touching DP PHY/DPU MMIO.
+    uint8_t raw[256];
+    dpZeroMem(raw, sizeof(raw));
+    static const uint8_t kHdr[8] = { 0x00U, 0xffU, 0xffU, 0xffU, 0xffU, 0xffU, 0xffU, 0x00U };
+    dpCopyMem(raw, kHdr, 8U);
+    raw[8]  = 0x4dU; // PNP ID "SIM" = ('S'-64)<<10 | ('I'-64)<<5 | ('M'-64) = 0x4d2d
+    raw[9]  = 0x2dU;
+    raw[10] = 0x6fU; // Product ID 0x376f
+    raw[11] = 0x37U;
+    raw[12] = 0x03U; // Serial 0x376fc003
+    raw[13] = 0xc0U;
+    raw[14] = 0x6fU;
+    raw[15] = 0x37U;
+    raw[16] = 12U;   // Week 12
+    raw[17] = 36U;   // Year 2026
+    raw[18] = 1U;    // EDID 1.4
+    raw[19] = 4U;
+    raw[20] = 0xa5U; // Digital, 8-bit, DisplayPort
+    raw[21] = 60U;   // 60 cm wide (27" 16:9)
+    raw[22] = 34U;   // 34 cm tall
+    raw[23] = 120U;  // Gamma 2.2
+    raw[24] = 0x02U; // RGB 4:4:4 + preferred timing in DTD 0
+    static const uint8_t kSrgb[10] = { 0xeeU, 0x91U, 0xa3U, 0x54U, 0x4cU, 0x99U, 0x26U, 0x0fU, 0x50U, 0x54U };
+    dpCopyMem(raw + 25U, kSrgb, 10U);
+    for (uint32_t i = 38U; i < 54U; ++i) {
+        raw[i] = 0x01U;
+    }
+
+    auto writeDtd = [](uint8_t *d, uint32_t pclk10, uint32_t ha, uint32_t hb, uint32_t hfp, uint32_t hsw,
+                       uint32_t va, uint32_t vb, uint32_t vfp, uint32_t vsw, uint32_t wMm, uint32_t hMm, uint8_t flags) {
+        d[0]  = static_cast<uint8_t>(pclk10 & 0xffU);
+        d[1]  = static_cast<uint8_t>((pclk10 >> 8U) & 0xffU);
+        d[2]  = static_cast<uint8_t>(ha & 0xffU);
+        d[3]  = static_cast<uint8_t>(hb & 0xffU);
+        d[4]  = static_cast<uint8_t>((((ha >> 8U) & 0x0fU) << 4U) | ((hb >> 8U) & 0x0fU));
+        d[5]  = static_cast<uint8_t>(va & 0xffU);
+        d[6]  = static_cast<uint8_t>(vb & 0xffU);
+        d[7]  = static_cast<uint8_t>((((va >> 8U) & 0x0fU) << 4U) | ((vb >> 8U) & 0x0fU));
+        d[8]  = static_cast<uint8_t>(hfp & 0xffU);
+        d[9]  = static_cast<uint8_t>(hsw & 0xffU);
+        d[10] = static_cast<uint8_t>(((vfp & 0x0fU) << 4U) | (vsw & 0x0fU));
+        d[11] = static_cast<uint8_t>((((hfp >> 8U) & 0x03U) << 6U) | (((hsw >> 8U) & 0x03U) << 4U) |
+                                     (((vfp >> 4U) & 0x03U) << 2U) | ((vsw >> 4U) & 0x03U));
+        d[12] = static_cast<uint8_t>(wMm & 0xffU);
+        d[13] = static_cast<uint8_t>(hMm & 0xffU);
+        d[14] = static_cast<uint8_t>((((wMm >> 8U) & 0x0fU) << 4U) | ((hMm >> 8U) & 0x0fU));
+        d[17] = flags;
+    };
+    // DTD 0 (preferred): 2560x1440@60Hz CVT-RB (241.50 MHz)
+    writeDtd(raw + 54U, 24150U, 2560U, 160U, 48U, 32U, 1440U, 41U, 3U, 5U, 600U, 340U, 0x1aU);
+    // DTD 1: 1920x1080@60Hz CEA-861 (148.50 MHz)
+    writeDtd(raw + 72U, 14850U, 1920U, 280U, 88U, 44U, 1080U, 45U, 4U, 5U, 600U, 340U, 0x1eU);
+    // Descriptor 2: Monitor Name "SimDPExt"
+    static const uint8_t kNameDesc[18] = {
+        0x00U, 0x00U, 0x00U, 0xfcU, 0x00U,
+        'S', 'i', 'm', 'D', 'P', 'E', 'x', 't', 0x0aU, ' ', ' ', ' ', ' '
+    };
+    dpCopyMem(raw + 90U, kNameDesc, 18U);
+    raw[108 + 3] = 0x10U; // Dummy descriptor
+    raw[126] = 1U;        // 1 CTA-861 extension block
+
+    // CTA-861 Extension block (Block 1): VIC 97 (3840x2160@60), VIC 16 (1920x1080@60), VIC 4 (1280x720@60), LPCM 48kHz
+    uint8_t *ext = raw + 128U;
+    ext[0] = 0x02U; // CTA-861 tag
+    ext[1] = 0x03U; // Rev 3
+    ext[2] = 16U;   // DTD offset
+    ext[3] = 0x40U; // Basic audio supported
+    // Video Data Block (tag 2, len 3): VIC 97, VIC 16, VIC 4
+    ext[4] = static_cast<uint8_t>((2U << 5U) | 3U);
+    ext[5] = 97U;
+    ext[6] = 16U;
+    ext[7] = 4U;
+    // Audio Data Block (tag 1, len 3): LPCM 2ch 48kHz 16/24-bit
+    ext[8]  = static_cast<uint8_t>((1U << 5U) | 3U);
+    ext[9]  = 0x09U; // fmt=1 (LPCM), 2ch (1+1)
+    ext[10] = 0x07U; // 32/44.1/48 kHz
+    ext[11] = 0x05U; // 16/24-bit
+    // Speaker Allocation Data Block (tag 4, len 3): FL/FR
+    ext[12] = static_cast<uint8_t>((4U << 5U) | 3U);
+    ext[13] = 0x01U;
+    ext[14] = 0x00U;
+    ext[15] = 0x00U;
+
+    for (uint32_t blk = 0U; blk < 2U; ++blk) {
+        uint32_t sum = 0U;
+        for (uint32_t i = 0U; i < 127U; ++i) {
+            sum += raw[(blk * 128U) + i];
+        }
+        raw[(blk * 128U) + 127U] = static_cast<uint8_t>((0x100U - (sum & 0xffU)) & 0xffU);
+    }
+
+    if (outEdid) {
+        if (tb376fc_dp_edid_parse(raw, sizeof(raw), outEdid) != TB376FC_DP_OK || outEdid->modeCount == 0U) {
+            tb376fc_dp_fill_sim_2560x1440_mode(outEdid, outMode, outTopo);
+            return;
+        }
+        if (outMode) {
+            dpCopyMem(outMode, &outEdid->modes[0], sizeof(outEdid->modes[0]));
+        }
+        if (outTopo) {
+            (void)tb376fc_dp_dpu_plan_topology(outEdid->modes[0].hActive, outEdid->modes[0].vActive, outTopo);
+        }
+        return;
+    }
+    tb376fc_dp_fill_sim_2560x1440_mode(nullptr, outMode, outTopo);
+}
+
+extern "C" void tb376fc_dp_ext_classify_composition(
+    const Tb376fcDpSurfaceSnapshot *extSnap,
+    const Tb376fcDpSurfaceSnapshot *fb0Snap,
+    Tb376fcDpExtCompVerdict *outVerdict) {
+    if (!outVerdict) {
+        return;
+    }
+    dpZeroMem(outVerdict, sizeof(*outVerdict));
+    if (!extSnap || extSnap->surfaceKey == 0ULL || extSnap->width == 0U || extSnap->height == 0U) {
+        outVerdict->modeKind = TB376FC_DP_EXT_COMP_NONE;
+        return;
+    }
+    const uint64_t fb0Key = fb0Snap ? fb0Snap->surfaceKey : 0ULL;
+    const uint32_t fb0W   = fb0Snap ? fb0Snap->width : 0U;
+    const uint32_t fb0H   = fb0Snap ? fb0Snap->height : 0U;
+    const uint32_t fb0Crc = fb0Snap ? fb0Snap->crc32 : 0U;
+
+    const bool distinctSurf = (extSnap->surfaceKey != fb0Key);
+    const bool distinctGeom = (fb0W > 0U && fb0H > 0U) &&
+                              ((extSnap->width != fb0W) || (extSnap->height != fb0H));
+    const bool fullCanvas   = (extSnap->dispW > 0U && extSnap->dispH > 0U) &&
+                              (extSnap->dstX == 0U && extSnap->dstY == 0U &&
+                               extSnap->dstW == extSnap->dispW && extSnap->dstH == extSnap->dispH);
+    const bool distinctPx   = (extSnap->crc32 != 0U && fb0Crc != 0U && extSnap->crc32 != fb0Crc);
+
+    outVerdict->distinctSurface  = distinctSurf;
+    outVerdict->distinctGeometry = distinctGeom;
+    outVerdict->fullCanvasExt    = fullCanvas;
+    outVerdict->distinctPixels   = distinctPx;
+    if (!distinctSurf) {
+        outVerdict->modeKind = TB376FC_DP_EXT_COMP_NONE;
+    } else if (fullCanvas && (distinctGeom || distinctPx || extSnap->nonBlack > 0U)) {
+        outVerdict->modeKind = TB376FC_DP_EXT_COMP_EXTENDED_FULL;
+    } else {
+        outVerdict->modeKind = TB376FC_DP_EXT_COMP_MIRROR_PILLARBOX;
     }
 }
 
@@ -7090,6 +7471,93 @@ extern "C" void tb376fc_dp_pm_set_ext_power(Tb376fcDpPmContext *pm, bool wantOn)
     pm->extPowerWanted = wantOn;
 }
 
+extern "C" bool tb376fc_dp_modes_equal(
+    const Tb376fcDpTimingMode *a,
+    const Tb376fcDpTimingMode *b) {
+    if (!a || !b) {
+        return a == b;
+    }
+    return (a->hActive == b->hActive) &&
+           (a->hFrontPorch == b->hFrontPorch) &&
+           (a->hSyncWidth == b->hSyncWidth) &&
+           (a->hBackPorch == b->hBackPorch) &&
+           (a->hTotal == b->hTotal) &&
+           (a->vActive == b->vActive) &&
+           (a->vFrontPorch == b->vFrontPorch) &&
+           (a->vSyncWidth == b->vSyncWidth) &&
+           (a->vBackPorch == b->vBackPorch) &&
+           (a->vTotal == b->vTotal) &&
+           (a->pixelClkKhz == b->pixelClkKhz) &&
+           (a->refreshHz == b->refreshHz) &&
+           (a->hSyncPos == b->hSyncPos) &&
+           (a->vSyncPos == b->vSyncPos);
+}
+
+extern "C" Tb376fcDpLinkRecfgDecision tb376fc_dp_plan_link_reconfig(
+    bool simModeEnabled,
+    bool ctrlActive,
+    bool evtBusy,
+    bool linkTrained,
+    bool pmEnabled,
+    Tb376fcDpPmState pmState,
+    bool hasLinkLock) {
+    if (simModeEnabled) {
+        return TB376FC_DP_LINK_RECFG_SIM_OK;
+    }
+    if (!ctrlActive || evtBusy || !linkTrained || !hasLinkLock) {
+        return TB376FC_DP_LINK_RECFG_NOT_READY;
+    }
+    if (pmEnabled && pmState != TB376FC_DP_PM_ACTIVE) {
+        return TB376FC_DP_LINK_RECFG_NOT_READY;
+    }
+    return TB376FC_DP_LINK_RECFG_RUN_HW;
+}
+
+extern "C" void tb376fc_dp_plan_irq_hpd_post(
+    int hpdRc,
+    bool ctrlActive,
+    bool linkTrained,
+    bool modeChanged,
+    uint32_t dpAudioMode,
+    Tb376fcDpIrqHpdPostPlan *outPlan) {
+    if (!outPlan) {
+        return;
+    }
+    dpZeroMem(outPlan, sizeof(*outPlan));
+    const bool audioEnabled = (dpAudioMode >= TB376FC_DP_AUD_MODE_EDID);
+    if (hpdRc == TB376FC_DP_OK && ctrlActive && linkTrained) {
+        // Skip disruptive onHotplugConnect() DPU12/CB2 teardown unless activeMode actually changed!
+        outPlan->needExtReconnect = modeChanged;
+        outPlan->resumeDpAudio    = audioEnabled;
+        return;
+    }
+    // On IRQ_HPD error, NEVER leave DP audio stranded suspended: resume if link remained trained,
+    // otherwise disconnect DP audio cleanly.
+    if (ctrlActive && linkTrained) {
+        outPlan->resumeDpAudio = audioEnabled;
+    } else if (audioEnabled) {
+        outPlan->disconnectDpAudio = true;
+    }
+}
+
+extern "C" bool tb376fc_dp_pm_resume_needs_mode_resync(
+    const Tb376fcDpTimingMode *preSleepMode,
+    const Tb376fcDpTimingMode *postResumeMode) {
+    if (!preSleepMode || !postResumeMode) {
+        return false;
+    }
+    if (postResumeMode->hActive == 0U || postResumeMode->vActive == 0U) {
+        return false;
+    }
+    return !tb376fc_dp_modes_equal(preSleepMode, postResumeMode);
+}
+
+extern "C" bool tb376fc_dp_pm_should_read_mdp_clk(
+    bool panelPowered,
+    uint32_t s2idleState) {
+    return panelPowered && (s2idleState == 0U);
+}
+
 extern "C" bool tb376fc_dp_pm_is_mdp_clk_awake(const Tb376fcDpMmioOps *mmio) {
     if (!mmio || !mmio->read32) {
         return false;
@@ -7125,6 +7593,31 @@ extern "C" Tb376fcDpPmAction tb376fc_dp_pm_plan_next(
         return TB376FC_DP_PM_ACT_RESUME;
     }
     return TB376FC_DP_PM_ACT_NONE;
+}
+
+extern "C" uint32_t tb376fc_dp_pm_worker_wait_ms(
+    Tb376fcDpPmState state,
+    bool panelPowered,
+    bool deferredPlugPending) {
+    if (state == TB376FC_DP_PM_ACTIVE) {
+        return 50U;
+    }
+    // True 0 Hz S2Idle park whenever internal panel is off in DISCONNECTED or SUSPENDED_ATTACHED
+    // (including deferredPlugPending): woken immediately by tb376fc_dp_pm_notify_display_power()
+    // or hotplug plug/unplug events via dpWakePmWorker().
+    if (!panelPowered &&
+        (state == TB376FC_DP_PM_DISCONNECTED ||
+         state == TB376FC_DP_PM_SUSPENDED_ATTACHED)) {
+        return TB376FC_DP_PM_WAIT_INDEFINITE;
+    }
+    if (state == TB376FC_DP_PM_SUSPENDED_ATTACHED ||
+        state == TB376FC_DP_PM_SUSPENDED_UNPLUGGED) {
+        return 500U;
+    }
+    if (state == TB376FC_DP_PM_DISCONNECTED && deferredPlugPending) {
+        return 500U;
+    }
+    return 2000U;
 }
 
 extern "C" int tb376fc_dp_pm_probe_sink_fast(
@@ -7415,6 +7908,8 @@ extern "C" int tb376fc_dp_pm_resume_hardware(
             dpStepLog(TB376FC_DP_STEP_PM_RESUME, true, rc, 4U, 0U);
             return rc;
         }
+        (void)tb376fc_dp_dpu_plan_topology(
+            ctrl->activeMode.hActive, ctrl->activeMode.vActive, &ctrl->dpuTopo);
     }
 
     Tb376fcDpPixelMnd mnd;
@@ -7509,7 +8004,8 @@ struct XnuDpRuntime {
     XnuDpMmioWin              wins[kDpMaxMmioWindows];
     uint32_t                  winCount;
     bool                      dtAttached;
-    bool                      evtBusy;
+    bool                      evtBusy;        // Hardware-link MMIO busy (cleared BEFORE extNotifyHotplug!)
+    bool                      postNotifyBusy; // Post-notify extSync/DP-audio/VFS serialization & stop fence
     bool                      linkRetraining;
     Tb376fcDpController       ctrl;
     Tb376fcDpPmContext        pm;
@@ -7527,6 +8023,7 @@ struct XnuDpRuntime {
     uint32_t                  fbStride;
     bool                      simModeEnabled;
     bool                      simRotAuto;
+    uint32_t                  simModeVal;
     bool                      rotDiagEnabled;
     uint32_t                  simThreadActive;
     uint32_t                  simThreadExited;
@@ -8204,8 +8701,50 @@ bool dpCanFitModeOnLink(void *rtRaw, const Tb376fcDpTimingMode *mode) {
     return fits;
 }
 
+void dpReadLinkCaps(void *rtRaw, uint32_t *outRateKhz, uint8_t *outLanes, bool *outFilterLink) {
+    if (outRateKhz)    *outRateKhz    = 0U;
+    if (outLanes)      *outLanes      = 0U;
+    if (outFilterLink) *outFilterLink = false;
+    XnuDpRuntime *rt = static_cast<XnuDpRuntime *>(rtRaw);
+    IOLock *lk = gDpLock;
+    if (!rt || !lk) {
+        return;
+    }
+    IOLockLock(lk);
+    if (gDpRt == rt && !rt->simModeEnabled && rt->ctrl.linkTrained &&
+        rt->ctrl.trainRes.trainedRateKhz > 0U && rt->ctrl.trainRes.trainedLanes > 0U) {
+        if (outRateKhz)    *outRateKhz    = rt->ctrl.trainRes.trainedRateKhz;
+        if (outLanes)      *outLanes      = rt->ctrl.trainRes.trainedLanes;
+        if (outFilterLink) *outFilterLink = true;
+    }
+    IOLockUnlock(lk);
+}
+
+void dpUpdateExtNubMode(void *rtRaw, uint32_t w, uint32_t h, uint32_t hz, uint32_t dpi) {
+    XnuDpRuntime *rt = static_cast<XnuDpRuntime *>(rtRaw);
+    IOLock *lk = gDpLock;
+    if (!rt || !lk) {
+        return;
+    }
+    IOLockLock(lk);
+    if (gDpRt == rt && rt->extNub) {
+        if (dpi > 0U) {
+            OSData *dpiData = OSData::withBytes(&dpi, sizeof(dpi));
+            if (dpiData) {
+                rt->extNub->setProperty("dot-pitch", dpiData);
+                dpiData->release();
+            }
+        }
+        rt->extNub->setProperty("DPActiveWidth", static_cast<uint64_t>(w), 32U);
+        rt->extNub->setProperty("DPActiveHeight", static_cast<uint64_t>(h), 32U);
+        rt->extNub->setProperty("DPActiveHz", static_cast<uint64_t>(hz), 32U);
+    }
+    IOLockUnlock(lk);
+}
+
 // Synchronize DP pixel clocks, DP_LINK MSA/TU, DP audio, and cached ctrl.activeMode on mode switch.
 // Strict lock hierarchy: IOWorkLoop -> gDpLock -> linkMmioLock (never waits on evtBusy!).
+// Never returns OK or overwrites activeMode when hardware link reconfig is skipped!
 int dpReconfigureLinkForMode(void *rtRaw, const Tb376fcDpTimingMode *newMode, bool keepIdleForDpu) {
     if (!newMode) {
         return TB376FC_DP_ERR_ARG;
@@ -8213,31 +8752,36 @@ int dpReconfigureLinkForMode(void *rtRaw, const Tb376fcDpTimingMode *newMode, bo
     XnuDpRuntime *rt = static_cast<XnuDpRuntime *>(rtRaw);
     IOLock *lk = gDpLock;
     if (!rt || !lk) {
-        return TB376FC_DP_OK;
+        return TB376FC_DP_ERR_NOT_READY;
     }
-    int rc = TB376FC_DP_OK;
+    int rc = TB376FC_DP_ERR_NOT_READY;
     IOLockLock(lk);
-    if (gDpRt == rt && !rt->simModeEnabled && rt->ctrl.active) {
-        const bool linkLive = !rt->evtBusy && rt->ctrl.linkTrained &&
-                              (!rt->pm.pmEnabled || rt->pm.state == TB376FC_DP_PM_ACTIVE);
-        if (linkLive && rt->linkMmioLock) {
+    if (gDpRt == rt) {
+        const Tb376fcDpLinkRecfgDecision dec = tb376fc_dp_plan_link_reconfig(
+            rt->simModeEnabled,
+            rt->ctrl.active,
+            rt->evtBusy,
+            rt->ctrl.linkTrained,
+            rt->pm.pmEnabled,
+            rt->pm.state,
+            rt->linkMmioLock != nullptr);
+        if (dec == TB376FC_DP_LINK_RECFG_SIM_OK) {
+            rc = TB376FC_DP_OK;
+        } else if (dec == TB376FC_DP_LINK_RECFG_RUN_HW) {
             IOLockLock(rt->linkMmioLock);
             Tb376fcDpMmioOps mmio;
             dpFillMmioOps(rt, &mmio);
             rc = tb376fc_dp_switch_active_mode(&rt->ctrl, newMode, &mmio, keepIdleForDpu);
             IOLockUnlock(rt->linkMmioLock);
-        } else {
-            dpCopyMem(&rt->ctrl.activeMode, newMode, sizeof(rt->ctrl.activeMode));
-            (void)tb376fc_dp_dpu_plan_topology(newMode->hActive, newMode->vActive, &rt->ctrl.dpuTopo);
-        }
-        if (rc == TB376FC_DP_OK) {
-            __atomic_store_n(&tb376fc_dp_active_width, rt->ctrl.activeMode.hActive, __ATOMIC_RELEASE);
-            __atomic_store_n(&tb376fc_dp_active_height, rt->ctrl.activeMode.vActive, __ATOMIC_RELEASE);
-            __atomic_store_n(&tb376fc_dp_active_hz, rt->ctrl.activeMode.refreshHz, __ATOMIC_RELEASE);
-            if (rt->extNub) {
-                rt->extNub->setProperty("DPActiveWidth", static_cast<uint64_t>(rt->ctrl.activeMode.hActive), 32U);
-                rt->extNub->setProperty("DPActiveHeight", static_cast<uint64_t>(rt->ctrl.activeMode.vActive), 32U);
-                rt->extNub->setProperty("DPActiveHz", static_cast<uint64_t>(rt->ctrl.activeMode.refreshHz), 32U);
+            if (rc == TB376FC_DP_OK) {
+                __atomic_store_n(&tb376fc_dp_active_width, rt->ctrl.activeMode.hActive, __ATOMIC_RELEASE);
+                __atomic_store_n(&tb376fc_dp_active_height, rt->ctrl.activeMode.vActive, __ATOMIC_RELEASE);
+                __atomic_store_n(&tb376fc_dp_active_hz, rt->ctrl.activeMode.refreshHz, __ATOMIC_RELEASE);
+                if (rt->extNub) {
+                    rt->extNub->setProperty("DPActiveWidth", static_cast<uint64_t>(rt->ctrl.activeMode.hActive), 32U);
+                    rt->extNub->setProperty("DPActiveHeight", static_cast<uint64_t>(rt->ctrl.activeMode.vActive), 32U);
+                    rt->extNub->setProperty("DPActiveHz", static_cast<uint64_t>(rt->ctrl.activeMode.refreshHz), 32U);
+                }
             }
         }
     }
@@ -8509,6 +9053,9 @@ private:
     uint32_t                          extRotLatchTimeouts;
     uint32_t                          extRotFenceWaits;
     uint32_t                          extRotLastCtlFlush;
+    uint32_t                          extSimModeVal;
+    uint32_t                          extCompLastKind;
+    uint32_t                          extCompBurstLeft;
 
     // Zero-memcpy ABI helpers (strict replacement for OriginalLegacyFramebufferABI inline memcpy helpers)
     void extInstallBootDimensions(uint32_t w, uint32_t h) {
@@ -8714,7 +9261,7 @@ private:
         nanoseconds_to_absolutetime(UINT64_C(1000000000) / static_cast<uint64_t>(hz), &extVsyncInterval);
     }
 
-    // P0-7: Binary-verified 24A446 IOMobileFramebufferLegacy::hotPlug_notify(uint64_t) (slot 278)
+    // Binary-verified 24A446 IOMobileFramebufferLegacy::hotPlug_notify(uint64_t) (slot 278)
     void extNotifyHotplug(uint64_t state) {
         unsigned char *self = reinterpret_cast<unsigned char *>(this);
         void *gate = nullptr;
@@ -8826,6 +9373,89 @@ private:
         }
         out->crc32    = ~crc;
         out->nonBlack = nonBlack;
+    }
+
+    bool isExtCompDiagOn() {
+        return isExtRotDiagOn() || (extSimModeVal == TB376FC_DP_SIM_EXT_DESKTOP);
+    }
+
+    void logExtCompDiagLocked(
+        IOMemoryDescriptor *memory,
+        const Tb376fcDpExtSwapReq *swapReq,
+        bool preparedHere) {
+        if (!isExtCompDiagOn() || !extState || !swapReq) {
+            return;
+        }
+        const bool periodic = (extState->swapsSubmitted <= 8U) || ((extState->swapsSubmitted & 63U) == 0U);
+        if (!preparedHere && extCompBurstLeft == 0U && !periodic) {
+            return;
+        }
+        Tb376fcDpSampleHash extH;
+        sampleExtMemHash(memory, swapReq->strideBytes, swapReq->width, swapReq->height, &extH);
+
+        uint64_t fb0Key = 0ULL;
+        uint32_t fb0Meta[8];
+        dpZeroMem(fb0Meta, sizeof(fb0Meta));
+        tb376fc_disp0_surface_snapshot(&fb0Key, fb0Meta);
+
+        Tb376fcDpSurfaceSnapshot extSnap;
+        dpZeroMem(&extSnap, sizeof(extSnap));
+        extSnap.surfaceKey  = swapReq->surfaceKey;
+        extSnap.width       = swapReq->width;
+        extSnap.height      = swapReq->height;
+        extSnap.strideBytes = swapReq->strideBytes;
+        extSnap.format      = swapReq->format;
+        extSnap.dispW       = extState->width;
+        extSnap.dispH       = extState->height;
+        extSnap.dstX        = extState->activeDstX;
+        extSnap.dstY        = extState->activeDstY;
+        extSnap.dstW        = extState->activeDstW;
+        extSnap.dstH        = extState->activeDstH;
+        extSnap.crc32       = extH.crc32;
+        extSnap.nonBlack    = extH.nonBlack;
+        extSnap.flips       = extState->swapsSubmitted;
+
+        Tb376fcDpSurfaceSnapshot fb0Snap;
+        dpZeroMem(&fb0Snap, sizeof(fb0Snap));
+        fb0Snap.surfaceKey  = fb0Key;
+        fb0Snap.width       = fb0Meta[0];
+        fb0Snap.height      = fb0Meta[1];
+        fb0Snap.strideBytes = fb0Meta[2];
+        fb0Snap.format      = fb0Meta[3];
+        fb0Snap.crc32       = fb0Meta[4];
+        fb0Snap.nonBlack    = fb0Meta[5];
+        fb0Snap.flips       = fb0Meta[6];
+
+        Tb376fcDpExtCompVerdict verdict;
+        tb376fc_dp_ext_classify_composition(&extSnap, &fb0Snap, &verdict);
+        if (verdict.modeKind != extCompLastKind) {
+            extCompLastKind  = verdict.modeKind;
+            extCompBurstLeft = 4U;
+        }
+        if (extCompBurstLeft > 0U) {
+            extCompBurstLeft -= 1U;
+        }
+        IOLog("[tb376fc-ext-cmp] kind=%u ext=(id=%llx %ux%u f=%08x st=%u dst=%u,%u+%ux%u/%ux%u crc=%08x nz=%u fl=%u) fb0=(id=%llx %ux%u f=%08x st=%u crc=%08x fl=%u fsr=%x) diff=(s=%u g=%u full=%u px=%u)\n",
+              verdict.modeKind,
+              static_cast<unsigned long long>(extSnap.surfaceKey),
+              extSnap.width, extSnap.height, extSnap.format, extSnap.strideBytes,
+              extSnap.dstX, extSnap.dstY, extSnap.dstW, extSnap.dstH, extSnap.dispW, extSnap.dispH,
+              extSnap.crc32, extSnap.nonBlack, extSnap.flips,
+              static_cast<unsigned long long>(fb0Snap.surfaceKey),
+              fb0Snap.width, fb0Snap.height, fb0Snap.format, fb0Snap.strideBytes,
+              fb0Snap.crc32, fb0Snap.flips, fb0Meta[7],
+              verdict.distinctSurface ? 1U : 0U,
+              verdict.distinctGeometry ? 1U : 0U,
+              verdict.fullCanvasExt ? 1U : 0U,
+              verdict.distinctPixels ? 1U : 0U);
+        dpRingLog(TB376FC_OTGR_EVT_DP_EXT_DISP, 18U,
+                  (verdict.modeKind << 24U) |
+                      ((verdict.distinctSurface ? 1U : 0U) << 16U) |
+                      ((verdict.distinctGeometry ? 1U : 0U) << 12U) |
+                      ((verdict.fullCanvasExt ? 1U : 0U) << 8U) |
+                      (verdict.distinctPixels ? 1U : 0U),
+                  extSnap.crc32,
+                  fb0Snap.crc32);
     }
 
     void logRotDiagExtLocked(
@@ -9059,7 +9689,7 @@ private:
             }
         }
 
-        // P0-8: Publish raw EDID bytes ("IODisplayEDID" / "EDID") + optional IODisplay child
+        // Publish raw EDID bytes ("IODisplayEDID" / "EDID") + optional IODisplay child
         if (extEdid && extEdid->rawByteCount >= 128U && extEdid->rawByteCount <= TB376FC_DP_MAX_EDID_BYTES) {
             OSData *edidData = OSData::withBytes(extEdid->rawBytes, extEdid->rawByteCount);
             if (edidData) {
@@ -9077,7 +9707,7 @@ private:
             layers->release();
         }
 
-        // P0-8: IOMFBMaxSrcPixels & IOMFBScalingLimits (matches NativeLegacyDisplay.cpp + DMA_0/1 limits)
+        // IOMFBMaxSrcPixels & IOMFBScalingLimits (matches NativeLegacyDisplay.cpp + DMA_0/1 limits)
         OSDictionary *maxSrc = OSDictionary::withCapacity(5U);
         if (maxSrc) {
             (void)extPutNumber(maxSrc, "MaxSrcBufferWidth", 5120ULL, 32U);
@@ -9110,7 +9740,33 @@ private:
             transport->release();
         }
 
-        // P0-8: Complete DisplayAttributes matching 24A446 CoreDisplay / NativeLegacyDisplay.cpp
+        // Filter publishable EDID modes by DPU/CB2 scanout capability & trained DP link bandwidth
+        // BEFORE building DisplayAttributes / TimingElements so NativeFormat* and TimingElements
+        // stay 100% consistent and QuartzCore never selects an impossible mode!
+        uint32_t linkRateKhz = 0U;
+        uint8_t  linkLanes   = 0U;
+        bool     filterLink  = false;
+        dpReadLinkCaps(dpRtCtx, &linkRateKhz, &linkLanes, &filterLink);
+        if (extState && extState->simMode) {
+            filterLink = false;
+        }
+        Tb376fcDpTimingMode *pubModes = static_cast<Tb376fcDpTimingMode *>(
+            IOMallocData(sizeof(Tb376fcDpTimingMode) * TB376FC_DP_MAX_MODES));
+        uint32_t pubModeCnt = 0U;
+        uint32_t natW = w;
+        uint32_t natH = h;
+        if (pubModes && extEdid && extEdid->modeCount > 0U) {
+            uint32_t filtNatW = 0U, filtNatH = 0U;
+            pubModeCnt = tb376fc_dp_ext_filter_publishable_modes(
+                extEdid, linkRateKhz, linkLanes, filterLink,
+                pubModes, TB376FC_DP_MAX_MODES, &filtNatW, &filtNatH);
+            if (filtNatW > 0U && filtNatH > 0U) {
+                natW = filtNatW;
+                natH = filtNatH;
+            }
+        }
+
+        // Complete DisplayAttributes matching 24A446 CoreDisplay / NativeLegacyDisplay.cpp
         uint32_t rx = 41943U, ry = 21627U, gx = 19661U, gy = 39322U, bx = 9830U, by = 3932U, wx = 20493U, wy = 21561U;
         if (extEdid && extEdid->rawByteCount >= 35U) {
             const uint8_t *eb = extEdid->rawBytes;
@@ -9154,15 +9810,15 @@ private:
             // Fixed-rate external DP monitor (not VRR/ProMotion): report ContinuousFrequencySupport=0.
             (void)extPutNumber(attrs, "ContinuousFrequencySupport",
                                static_cast<uint64_t>(TB376FC_DP_EXT_CONT_FREQ_SUPPORT), 32U);
-            (void)extPutNumber(attrs, "NativeFormatHorizontalPixels", w, 32U);
-            (void)extPutNumber(attrs, "NativeFormatVerticalPixels", h, 32U);
-            if (h > 0U) {
-                (void)extPutNumber(attrs, "PreciseAspectRatio", (static_cast<uint64_t>(w) << 16U) / h, 64U);
+            (void)extPutNumber(attrs, "NativeFormatHorizontalPixels", natW, 32U);
+            (void)extPutNumber(attrs, "NativeFormatVerticalPixels", natH, 32U);
+            if (natH > 0U) {
+                (void)extPutNumber(attrs, "PreciseAspectRatio", (static_cast<uint64_t>(natW) << 16U) / natH, 64U);
             }
             const uint32_t wCm = (extEdid && extEdid->widthCm > 0U)
-                ? extEdid->widthCm : static_cast<uint32_t>(((static_cast<uint64_t>(w) * 254ULL) / dpi + 50ULL) / 100ULL);
+                ? extEdid->widthCm : static_cast<uint32_t>(((static_cast<uint64_t>(natW) * 254ULL) / dpi + 50ULL) / 100ULL);
             const uint32_t hCm = (extEdid && extEdid->heightCm > 0U)
-                ? extEdid->heightCm : static_cast<uint32_t>(((static_cast<uint64_t>(h) * 254ULL) / dpi + 50ULL) / 100ULL);
+                ? extEdid->heightCm : static_cast<uint32_t>(((static_cast<uint64_t>(natH) * 254ULL) / dpi + 50ULL) / 100ULL);
             (void)extPutNumber(attrs, "MaxHorizontalImageSize", wCm, 32U);
             (void)extPutNumber(attrs, "MaxVerticalImageSize", hCm, 32U);
             setProperty("DisplayAttributes", attrs);
@@ -9177,7 +9833,7 @@ private:
         //     ID (u64), PixelEncoding (0=RGB, u32), Depth (8, u32 — NOT "BitDepth"!),
         //     Colorimetry (16=sRGB, u32), EOTF (0=SDR, u32), DynamicRange (0=SDR, u32), IsVirtual (false).
         //   TimingElements[i] MUST have:
-        //     ID (u64), Score (non-zero u32), IsVirtual (false), IsOverscanned (false),
+        //     ID (u64), Score (non-zero u32, preferred native mode highest!), IsVirtual (false), IsOverscanned (false),
         //     HorizontalAttributes { Active (u32), PixelRepetition (0, u32), Total (u32) },
         //     VerticalAttributes   { Active (u32), PixelRepetition (0, u32), Total (u32),
         //                            PreciseSyncRate (hz<<16, u32), SyncRate (hz, u32) },
@@ -9211,18 +9867,17 @@ private:
             setProperty("ColorElements", colorElems);
         }
 
-        const uint32_t modeCnt = (extEdid && extEdid->modeCount > 0U)
-            ? ((extEdid->modeCount <= TB376FC_DP_MAX_MODES) ? extEdid->modeCount : TB376FC_DP_MAX_MODES)
-            : 1U;
+        const uint32_t modeCnt = (pubModeCnt > 0U) ? pubModeCnt : 1U;
         OSArray *timingElems = OSArray::withCapacity(modeCnt);
         OSArray *modesArr    = OSArray::withCapacity(modeCnt);
         if (timingElems && modesArr) {
             for (uint32_t i = 0U; i < modeCnt; ++i) {
                 Tb376fcDpTimingMode m;
-                if (extEdid && i < extEdid->modeCount) {
-                    dpCopyMem(&m, &extEdid->modes[i], sizeof(m));
+                if (pubModes && i < pubModeCnt) {
+                    dpCopyMem(&m, &pubModes[i], sizeof(m));
                 } else if (extState && extState->activeMode.hActive > 0U) {
                     dpCopyMem(&m, &extState->activeMode, sizeof(m));
+                    m.preferred = true;
                 } else {
                     dpZeroMem(&m, sizeof(m));
                     m.timingId = TB376FC_DP_EXT_TIMING_ID_BASE;
@@ -9232,8 +9887,9 @@ private:
                     m.pixelClkKhz = static_cast<uint32_t>((static_cast<uint64_t>(m.hTotal) * m.vTotal * hz) / 1000ULL);
                     m.preferred = true;
                 }
-                const uint32_t mTid = (m.timingId >= TB376FC_DP_EXT_TIMING_ID_BASE)
+                const uint32_t mTid   = (m.timingId >= TB376FC_DP_EXT_TIMING_ID_BASE)
                     ? m.timingId : (TB376FC_DP_EXT_TIMING_ID_BASE + i);
+                const uint32_t mScore = tb376fc_dp_ext_mode_score(&m, i);
                 uint8_t tData[80];
                 dpZeroMem(tData, sizeof(tData));
                 auto putW = [&](unsigned off, uint32_t val) { dpCopyMem(tData + off, &val, 4U); };
@@ -9253,7 +9909,7 @@ private:
                 OSObject *ioavTiming = native_legacy_ioav_timing(tData, 2U, 4U);
                 if (ioavTiming) {
                     uint64_t tid64 = mTid;
-                    uint32_t tscore = mTid;
+                    uint32_t tscore = mScore;
                     unsigned char *tb = reinterpret_cast<unsigned char *>(ioavTiming);
                     dpCopyMem(tb + kIoavElemId, &tid64, 8U);
                     dpCopyMem(tb + kIoavElemScore, &tscore, 4U);
@@ -9268,9 +9924,8 @@ private:
                     OSDictionary *vAttr = OSDictionary::withCapacity(6U);
                     OSArray *cModes     = OSArray::withCapacity(1U);
                     if (td && hAttr && vAttr && cModes) {
-                        const uint32_t score = m.preferred ? 1000U : (500U - ((i < 499U) ? i : 499U));
                         (void)extPutNumber(td, "ID", mTid, 64U);
-                        (void)extPutNumber(td, "Score", score, 32U);
+                        (void)extPutNumber(td, "Score", mScore, 32U);
                         td->setObject("IsVirtual", kOSBooleanFalse);
                         td->setObject("IsOverscanned", kOSBooleanFalse);
                         (void)extPutNumber(hAttr, "Active", m.hActive, 32U);
@@ -9310,6 +9965,9 @@ private:
             }
             setProperty("TimingElements", timingElems);
             setProperty("TimingModes", modesArr);
+        }
+        if (pubModes) {
+            IOFreeData(pubModes, sizeof(Tb376fcDpTimingMode) * TB376FC_DP_MAX_MODES);
         }
         OSSafeReleaseNULL(modesArr);
         OSSafeReleaseNULL(timingElems);
@@ -9525,7 +10183,7 @@ private:
             }
         }
 
-        // P1-6: Wait for Adreno GPU fence completion before flipping DMA_0/DMA_1!
+        // Wait for Adreno GPU fence completion before flipping DMA_0/DMA_1!
         bool gpuKnown = false;
         if (!extGpuFenceReadyLocked(req, &gpuKnown)) {
             return;
@@ -9713,7 +10371,7 @@ private:
             swapReq.pageCount = pageCnt;
         }
 
-        // P1-6 / Match disp0 (NativeLegacyDisplay.cpp:3154): ONLY downgrade GPU BO
+        // Match disp0 (NativeLegacyDisplay.cpp:3154): ONLY downgrade GPU BO
         // to NC when mapping a NEW CB2 slot AND DPU CB2 LLCC WBWA/ISH is NOT active!
         if (tb376fc_dp_ext_should_mark_scanout_pa(preparedHere, firstPa, tb376fc_dpu_llcc_is_active())) {
             tb376fc_a825_mark_dpu_scanout_pa(firstPa);
@@ -9792,8 +10450,9 @@ private:
         }
 
         logRotDiagExtLocked(memory, &swapReq, &mmio, preparedHere);
+        logExtCompDiagLocked(memory, &swapReq, preparedHere);
 
-        // P1-6 / Defer completeCurrentSwap() until HW CTL_1_FLUSH clears + INTF_0 VSync latches!
+        // Defer completeCurrentSwap() until HW CTL_1_FLUSH clears + INTF_0 VSync latches!
         // In test-only simMode (dpuConfigured=false), retire cleanly on 60 Hz extVsyncTimer with 0 MMIO.
         if (!useVsyncRetireLocked()) {
             extLatchPreFrame    = preFrame;
@@ -9891,12 +10550,17 @@ public:
             const int32_t prevShownSlot = self->extState->shownSlot;
             Tb376fcDpDpuTopology prevTopo;
             dpCopyMem(&prevTopo, &self->extState->dpuTopo, sizeof(prevTopo));
+            Tb376fcDpTimingMode prevMode;
+            dpCopyMem(&prevMode, &self->extState->activeMode, sizeof(prevMode));
             const uint32_t prevW = self->extState->width;
             const uint32_t prevH = self->extState->height;
             const uint32_t prevHz = self->extState->refreshHz;
+            const uint32_t prevDpi = self->extState->dpi;
+            const uint32_t prevTid = self->extState->timingId;
+            const uint32_t prevCid = self->extState->colorId;
             const uint32_t prevPclk = self->extState->activeMode.pixelClkKhz;
 
-            // Validate candidate timing fits trained DP link bandwidth BEFORE mutating state or quiescing DPU.
+            // Validate candidate timing is scanout-capable & fits trained DP link BEFORE mutating state or quiescing DPU.
             const Tb376fcDpTimingMode *candMode = nullptr;
             if (self->extEdid && self->extEdid->modeCount > 0U && a->timingID != 0U) {
                 const uint32_t cnt = (self->extEdid->modeCount <= TB376FC_DP_MAX_MODES)
@@ -9910,13 +10574,18 @@ public:
                     }
                 }
             }
-            if (candMode && !self->extState->simMode) {
-                const uint32_t candHz = (candMode->refreshHz >= 24U && candMode->refreshHz <= 240U)
-                    ? candMode->refreshHz : 60U;
-                const bool willChange = (candMode->hActive != prevW) || (candMode->vActive != prevH) ||
-                                        (candHz != prevHz) || (candMode->pixelClkKhz != prevPclk);
-                if (willChange && !dpCanFitModeOnLink(self->dpRtCtx, candMode)) {
+            if (candMode) {
+                if (!tb376fc_dp_mode_is_scanout_capable(candMode, 5120U)) {
                     return kIOReturnBadArgument;
+                }
+                if (!self->extState->simMode) {
+                    const uint32_t candHz = (candMode->refreshHz >= 24U && candMode->refreshHz <= 240U)
+                        ? candMode->refreshHz : 60U;
+                    const bool willChange = (candMode->hActive != prevW) || (candMode->vActive != prevH) ||
+                                            (candHz != prevHz) || (candMode->pixelClkKhz != prevPclk);
+                    if (willChange && !dpCanFitModeOnLink(self->dpRtCtx, candMode)) {
+                        return kIOReturnBadArgument;
+                    }
                 }
             }
 
@@ -9930,36 +10599,63 @@ public:
                                      (self->extState->refreshHz != prevHz) ||
                                      (self->extState->activeMode.pixelClkKhz != prevPclk);
             if (modeChanged) {
-                if (self->extFenceTimer) {
-                    self->extFenceTimer->cancelTimeout();
-                }
-                if (self->extLatchTimer) {
-                    self->extLatchTimer->cancelTimeout();
-                }
-                const OriginalLegacySwapRequest *pendingLatchReq = self->extPendingRetireReq;
-                self->extPendingRetireReq = nullptr;
-                self->extLatchPending     = false;
-                self->extLatchHaveFrame   = false;
-                self->extFenceFor         = nullptr;
-                self->extFenceCaptured    = false;
+                // 1. Restore pre-switch dpuConfigured/shownSlot transiently so prepare_mode_switch
+                //    quiesces DPU with prevTopo + 25 ms AXI drain BEFORE unmapping old CB2 slots!
+                self->extState->dpuConfigured = wasDpuCfg;
+                self->extState->shownSlot     = prevShownSlot;
+                Tb376fcDpMmioOps mmio;
+                dpFillMmioOps(self->dpRtCtx, &mmio);
+                Tb376fcDpExtCb2Ops cb2;
+                cb2.ctx     = nullptr;
+                cb2.mapSlot = xnuDpExtCb2MapSlot;
+                (void)tb376fc_dp_ext_disp_prepare_mode_switch(self->extState, &prevTopo, &mmio, &cb2);
+                self->releaseAllSlotSurfacesLocked();
+
+                // 2. Drain pending latch AND any stale pre-mode-switch swaps in fPendingSwaps cleanly
+                //    AFTER DPU quiesce + CB2 unmap so WindowServer immediately submits new-mode frames!
+                (void)self->drainAllExtSwapsLocked(5U);
+                self->extTransferred = false;
+                self->extCompBurstLeft = 8U;
 
                 if (!self->extState->simMode) {
-                    if (wasDpuCfg || prevShownSlot >= 0) {
-                        Tb376fcDpMmioOps mmio;
-                        dpFillMmioOps(self->dpRtCtx, &mmio);
-                        (void)tb376fc_dp_dpu_quiesce(&mmio, &prevTopo);
-                    }
-                    (void)dpReconfigureLinkForMode(
+                    const int linkRc = dpReconfigureLinkForMode(
                         self->dpRtCtx, &self->extState->activeMode, wasDpuCfg);
+                    if (linkRc != TB376FC_DP_OK) {
+                        IOLog("[tb376fc-dp-ext] mode switch %ux%u@%u link reconfig failed rc=%d; rolling back to %ux%u@%u\n",
+                              self->extState->width, self->extState->height, self->extState->refreshHz,
+                              linkRc, prevW, prevH, prevHz);
+                        self->extState->width     = prevW;
+                        self->extState->height    = prevH;
+                        self->extState->refreshHz = prevHz;
+                        self->extState->dpi       = prevDpi;
+                        self->extState->timingId  = prevTid;
+                        self->extState->colorId   = prevCid;
+                        dpCopyMem(&self->extState->activeMode, &prevMode, sizeof(self->extState->activeMode));
+                        dpCopyMem(&self->extState->dpuTopo, &prevTopo, sizeof(self->extState->dpuTopo));
+                        if (prevMode.hActive > 0U && prevMode.pixelClkKhz > 0U) {
+                            (void)dpReconfigureLinkForMode(self->dpRtCtx, &prevMode, false);
+                        }
+                        if (prevW > 0U && prevH > 0U) {
+                            self->extInstallBootDimensions(prevW, prevH);
+                            dpUpdateExtNubMode(self->dpRtCtx, prevW, prevH, prevHz, prevDpi);
+                        }
+                        self->updateVsyncRateLocked(prevHz > 0U ? prevHz : 60U);
+                        self->publishExternalPropertiesLocked();
+                        (void)native_legacy_set_refresh_properties(self);
+                        if (self->extState->connected && self->extState->powered &&
+                            __atomic_load_n(&self->extPmSuspended, __ATOMIC_ACQUIRE) == 0U) {
+                            self->extVsyncPaused = false;
+                            self->armExtVsyncLocked();
+                            self->kickSwapQueue();
+                        }
+                        return kIOReturnIOError;
+                    }
                 }
-                if (pendingLatchReq) {
-                    self->extTransferred = true;
-                    (void)self->retireExtSwapLocked(pendingLatchReq);
-                }
-                self->extTransferred = false;
             }
             if (self->extState->width > 0U && self->extState->height > 0U) {
                 self->extInstallBootDimensions(self->extState->width, self->extState->height);
+                dpUpdateExtNubMode(self->dpRtCtx, self->extState->width, self->extState->height,
+                                   self->extState->refreshHz, self->extState->dpi);
             }
             self->updateVsyncRateLocked(self->extState->refreshHz > 0U ? self->extState->refreshHz : 60U);
             self->publishExternalPropertiesLocked();
@@ -10282,13 +10978,15 @@ public:
         const Tb376fcDpTimingMode *mode,
         const Tb376fcDpDpuTopology *topo,
         const uint8_t uuid[16],
-        bool simMode = false) {
+        bool simMode = false,
+        uint32_t simModeVal = TB376FC_DP_SIM_OFF) {
         struct ConnectArgs {
             const Tb376fcDpEdidInfo *edid;
             const Tb376fcDpTimingMode *mode;
             const Tb376fcDpDpuTopology *topo;
             const uint8_t *uuid;
             bool simMode;
+            uint32_t simModeVal;
         };
         ConnectArgs args;
         args.edid = edid;
@@ -10296,12 +10994,31 @@ public:
         args.topo = topo;
         args.uuid = uuid;
         args.simMode = simMode;
+        args.simModeVal = simModeVal;
 
         auto action = [](OSObject *owner, void *a0, void *, void *, void *) -> IOReturn {
             Tb376fcExternalDisplay *self = static_cast<Tb376fcExternalDisplay *>(owner);
             const ConnectArgs *a = static_cast<const ConnectArgs *>(a0);
             if (!self->extState || !a || !a->mode) {
                 return kIOReturnBadArgument;
+            }
+            // If a rapid reconnect arrives while any previous DPU/CB2 slots are still occupied,
+            // quiesce DPU + unmap CB2 + release IOSurfaces cleanly BEFORE installing the new mode!
+            bool hadSlots = self->extState->dpuConfigured || (self->extState->shownSlot >= 0);
+            for (uint32_t s = 0U; !hadSlots && s < TB376FC_DP_CB2_EXT_SLOTS; ++s) {
+                if (self->extSlotSurf[s] != nullptr || self->extSlotMem[s] != nullptr ||
+                    self->extState->slots[s].surfaceKey != 0ULL || self->extState->slots[s].pageCount > 0U) {
+                    hadSlots = true;
+                }
+            }
+            if (hadSlots) {
+                Tb376fcDpMmioOps mmio;
+                dpFillMmioOps(self->dpRtCtx, &mmio);
+                Tb376fcDpExtCb2Ops cb2;
+                cb2.ctx     = nullptr;
+                cb2.mapSlot = xnuDpExtCb2MapSlot;
+                (void)tb376fc_dp_ext_disp_prepare_mode_switch(self->extState, &self->extState->dpuTopo, &mmio, &cb2);
+                self->releaseAllSlotSurfacesLocked();
             }
             // Drain any stale/racing swap left in fCurrentSwap/fPendingSwaps BEFORE re-enabling
             // connected/powered so Plug #2/#3+ always starts with a 100% empty swap queue!
@@ -10312,6 +11029,9 @@ public:
             }
             if (tb376fc_dp_ext_disp_connect(self->extState, self->extEdid, a->mode, a->topo, a->uuid) == TB376FC_DP_OK) {
                 self->extState->simMode  = a->simMode;
+                self->extSimModeVal      = a->simMode ? a->simModeVal : TB376FC_DP_SIM_OFF;
+                self->extCompLastKind    = TB376FC_DP_EXT_COMP_NONE;
+                self->extCompBurstLeft   = 8U;
                 __atomic_store_n(&self->extPmSuspended, 0U, __ATOMIC_RELEASE);
                 self->syncExtActiveFlagLocked();
                 self->extDiagAcceptCount = 0U;
@@ -10366,6 +11086,7 @@ public:
             self->extLatchHaveFrame   = false;
             self->extFenceFor         = nullptr;
             self->extFenceCaptured    = false;
+            self->extCompLastKind     = TB376FC_DP_EXT_COMP_NONE;
             if (self->extState) {
                 // Quiesce DPU CTL_1/DMA_0/1/INTF_0 + 25 ms AXI drain STRICTLY BEFORE unmapping
                 // CB2 PTEs, completing IOMemoryDescriptors, or retiring swaps to WindowServer!
@@ -10439,6 +11160,8 @@ public:
             self->extLatchHaveFrame   = false;
             self->extFenceFor         = nullptr;
             self->extFenceCaptured    = false;
+            self->extSimModeVal       = TB376FC_DP_SIM_OFF;
+            self->extCompLastKind     = TB376FC_DP_EXT_COMP_NONE;
 
             if (self->extState) {
                 Tb376fcDpMmioOps mmio;
@@ -10551,6 +11274,21 @@ void dpEnsureExtNubLocked(XnuDpRuntime *rt) {
                     if (dtData) {
                         nub->setProperty("device_type", dtData);
                         dtData->release();
+                    }
+                    // Binary-verified 24A446 IOMobileFramebufferLegacy@0xfffffe000a2903a8..0x3e0:
+                    //   Reads 4-byte LE "framebuffer-width" / "framebuffer-height" from dispext0 nub
+                    //   (defaulting to 1920x1080 when absent). Publish 3840x2160 matching our 32 MiB CB2 ceiling!
+                    const uint32_t fbMaxW = UINT32_C(3840);
+                    const uint32_t fbMaxH = UINT32_C(2160);
+                    OSData *fbWData = OSData::withBytes(&fbMaxW, sizeof(fbMaxW));
+                    OSData *fbHData = OSData::withBytes(&fbMaxH, sizeof(fbMaxH));
+                    if (fbWData) {
+                        nub->setProperty("framebuffer-width", fbWData);
+                        fbWData->release();
+                    }
+                    if (fbHData) {
+                        nub->setProperty("framebuffer-height", fbHData);
+                        fbHData->release();
                     }
                 } else {
                     static const char kDiagType[] = "dp-bringup-diag";
@@ -10763,10 +11501,13 @@ void dpPmWorkerThread(void *arg, wait_result_t) {
 
         Tb376fcDpMmioOps mmio;
         dpFillMmioOps(rt, &mmio);
-        const bool mdpAwake = tb376fc_dp_pm_is_mdp_clk_awake(&mmio);
+        const bool mdpAwake = tb376fc_dp_pm_should_read_mdp_clk(panelOn, s2State)
+            ? tb376fc_dp_pm_is_mdp_clk_awake(&mmio)
+            : false;
 
         Tb376fcDpPmAction act = TB376FC_DP_PM_ACT_NONE;
         Tb376fcDpPmState stSnap = TB376FC_DP_PM_DISCONNECTED;
+        bool deferredSnap = false;
         Tb376fcDpAltModeEvent deferredEvt;
         dpZeroMem(&deferredEvt, sizeof(deferredEvt));
         Tb376fcExternalDisplay *dispRef = nullptr;
@@ -10778,7 +11519,8 @@ void dpPmWorkerThread(void *arg, wait_result_t) {
             break;
         }
         stSnap = rt->pm.state;
-        if (!rt->evtBusy) {
+        deferredSnap = rt->pm.deferredPlugPending;
+        if (!rt->evtBusy && !rt->postNotifyBusy) {
             act = tb376fc_dp_pm_plan_next(&rt->pm, panelOn, s2State, mdpAwake);
             if (act != TB376FC_DP_PM_ACT_NONE) {
                 if (act == TB376FC_DP_PM_ACT_DEFERRED_CONNECT) {
@@ -10786,6 +11528,7 @@ void dpPmWorkerThread(void *arg, wait_result_t) {
                     rt->pm.deferredPlugPending = false;
                 } else {
                     rt->evtBusy = true;
+                    rt->postNotifyBusy = true;
                     if (rt->extDisp) {
                         dispRef = rt->extDisp;
                         dispRef->retain();
@@ -10838,6 +11581,7 @@ void dpPmWorkerThread(void *arg, wait_result_t) {
             dpSyncPmGlobalsLocked(&rt->pm);
             sCnt = rt->pm.suspendCount;
             rt->evtBusy = false;
+            rt->postNotifyBusy = false;
             IOLockUnlock(lk);
             OSSafeReleaseNULL(dispRef);
 
@@ -10847,10 +11591,11 @@ void dpPmWorkerThread(void *arg, wait_result_t) {
         }
 
         if (act == TB376FC_DP_PM_ACT_RESUME) {
-            // Release evtBusy briefly while prodding OTG worker out of 10s sleep backoff so any
+            // Release evtBusy/postNotifyBusy briefly while prodding OTG worker out of 10s sleep backoff so any
             // queued hpd=0 callback can run immediately without blocking behind our wait!
             IOLockLock(lk);
             rt->evtBusy = false;
+            rt->postNotifyBusy = false;
             IOLockUnlock(lk);
 
             tb376fc_usb_otg_notify_wake();
@@ -10870,20 +11615,28 @@ void dpPmWorkerThread(void *arg, wait_result_t) {
 
             bool proceedResume = false;
             bool needSleepUnplugCleanup = false;
+            Tb376fcDpTimingMode preResumeMode;
+            dpZeroMem(&preResumeMode, sizeof(preResumeMode));
             IOLockLock(lk);
-            while (gDpRt == rt && rt->evtBusy && __atomic_load_n(&gDpStopping, __ATOMIC_ACQUIRE) == 0U) {
+            while (gDpRt == rt && (rt->evtBusy || rt->postNotifyBusy) &&
+                   __atomic_load_n(&gDpStopping, __ATOMIC_ACQUIRE) == 0U) {
                 IOLockUnlock(lk);
                 IOSleep(2U);
                 IOLockLock(lk);
             }
             if (gDpRt == rt && __atomic_load_n(&gDpStopping, __ATOMIC_ACQUIRE) == 0U) {
+                const bool resumePanelOn = dpReadPanelPowered();
+                const uint32_t resumeS2  = dpReadS2IdleState();
                 if (rt->pm.state == TB376FC_DP_PM_SUSPENDED_UNPLUGGED) {
                     rt->evtBusy = true;
+                    rt->postNotifyBusy = true;
                     needSleepUnplugCleanup = true;
                 } else if (rt->pm.state == TB376FC_DP_PM_SUSPENDED_ATTACHED &&
-                           dpReadPanelPowered() &&
+                           tb376fc_dp_pm_should_read_mdp_clk(resumePanelOn, resumeS2) &&
                            tb376fc_dp_pm_is_mdp_clk_awake(&mmio)) {
                     rt->evtBusy = true;
+                    rt->postNotifyBusy = true;
+                    dpCopyMem(&preResumeMode, &rt->ctrl.activeMode, sizeof(preResumeMode));
                     proceedResume = true;
                 }
             }
@@ -10903,6 +11656,7 @@ void dpPmWorkerThread(void *arg, wait_result_t) {
                 syncDpGlobalsLocked(&rt->ctrl, TB376FC_DP_OK);
                 dpSyncPmGlobalsLocked(&rt->pm);
                 rt->evtBusy = false;
+                rt->postNotifyBusy = false;
                 IOLockUnlock(lk);
                 OSSafeReleaseNULL(dispRef);
                 IOLog("[tb376fc-dp-pm] wake early-unplug cleanup done\n");
@@ -10943,6 +11697,7 @@ void dpPmWorkerThread(void *arg, wait_result_t) {
                 syncDpGlobalsLocked(&rt->ctrl, rRc);
                 dpSyncPmGlobalsLocked(&rt->pm);
                 rt->evtBusy = false;
+                rt->postNotifyBusy = false;
                 IOLockUnlock(lk);
                 OSSafeReleaseNULL(dispRef);
                 IOLog("[tb376fc-dp-pm] resume rc=%d sleep_unplug=%u -> disconnected\n",
@@ -10950,22 +11705,57 @@ void dpPmWorkerThread(void *arg, wait_result_t) {
                 continue;
             }
 
+            const bool resumeModeChanged =
+                tb376fc_dp_pm_resume_needs_mode_resync(&preResumeMode, &rt->ctrl.activeMode);
+            DpExtSyncPlan *resumePlan = nullptr;
+            if (resumeModeChanged && dispRef) {
+                resumePlan = static_cast<DpExtSyncPlan *>(IOMallocData(sizeof(DpExtSyncPlan)));
+                if (resumePlan) {
+                    dpZeroMem(resumePlan, sizeof(*resumePlan));
+                }
+            }
+
             uint32_t rCnt = 0U;
             IOLockLock(lk);
             syncDpGlobalsLocked(&rt->ctrl, TB376FC_DP_OK);
             dpSyncPmGlobalsLocked(&rt->pm);
+            dpEnsureExtNubLocked(rt);
+            if (resumePlan) {
+                dpCopyMem(&resumePlan->edid, &rt->ctrl.edid, sizeof(resumePlan->edid));
+                dpCopyMem(&resumePlan->mode, &rt->ctrl.activeMode, sizeof(resumePlan->mode));
+                dpCopyMem(&resumePlan->topo, &rt->ctrl.dpuTopo, sizeof(resumePlan->topo));
+                dpCopyMem(resumePlan->uuid, rt->ctrl.extUuid, sizeof(resumePlan->uuid));
+            }
             rCnt = rt->pm.resumeCount;
+            // Clear hardware-link evtBusy BEFORE notifying ExternalDisplay / backboardd so an
+            // immediate setDigitalOutMode() after wake mode-resync never races with evtBusy!
+            rt->evtBusy = false;
             IOLockUnlock(lk);
 
             if (dispRef) {
-                dispRef->onPmResumeReady();
+                if (resumePlan) {
+                    IOLog("[tb376fc-dp-pm] resume mode downgrade %ux%u@%u -> %ux%u@%u; resyncing ext display\n",
+                          static_cast<unsigned>(preResumeMode.hActive),
+                          static_cast<unsigned>(preResumeMode.vActive),
+                          static_cast<unsigned>(preResumeMode.refreshHz),
+                          static_cast<unsigned>(resumePlan->mode.hActive),
+                          static_cast<unsigned>(resumePlan->mode.vActive),
+                          static_cast<unsigned>(resumePlan->mode.refreshHz));
+                    dispRef->onHotplugConnect(
+                        &resumePlan->edid, &resumePlan->mode, &resumePlan->topo, resumePlan->uuid);
+                } else {
+                    dispRef->onPmResumeReady();
+                }
                 OSSafeReleaseNULL(dispRef);
+            }
+            if (resumePlan) {
+                IOFreeData(resumePlan, sizeof(DpExtSyncPlan));
             }
             if (__atomic_load_n(&gDpStopping, __ATOMIC_ACQUIRE) == 0U) {
                 tb376fc_dp_audio_on_dp_resume(xnuDpLinkAudioCallback, rt);
             }
             IOLockLock(lk);
-            rt->evtBusy = false;
+            rt->postNotifyBusy = false;
             IOLockUnlock(lk);
             IOLog("[tb376fc-dp-pm] resume OK count=%u rate=%u lanes=%u\n",
                   static_cast<unsigned>(rCnt),
@@ -10988,25 +11778,33 @@ void dpPmWorkerThread(void *arg, wait_result_t) {
             syncDpGlobalsLocked(&rt->ctrl, TB376FC_DP_OK);
             dpSyncPmGlobalsLocked(&rt->pm);
             rt->evtBusy = false;
+            rt->postNotifyBusy = false;
             IOLockUnlock(lk);
             OSSafeReleaseNULL(dispRef);
             IOLog("[tb376fc-dp-pm] sleep-unplug cleanup complete\n");
             continue;
         }
 
-        // Idle wait on pmWakeLock (event-driven wake on requestPowerChange / altmode / stop,
-        // with bounded adaptive poll cadence: 50 ms ACTIVE, 500 ms SUSPENDED, 2000 ms DISCONNECTED).
-        const uint32_t sleepMs =
-            (stSnap == TB376FC_DP_PM_ACTIVE) ? 50U :
-            ((stSnap == TB376FC_DP_PM_SUSPENDED_ATTACHED ||
-              stSnap == TB376FC_DP_PM_SUSPENDED_UNPLUGGED) ? 500U : 2000U);
-        AbsoluteTime deadline = 0ULL;
-        clock_interval_to_deadline(sleepMs, kMillisecondScale, &deadline);
-        IOLockLock(rt->pmWakeLock);
-        if (rt->pmWakeToken == tokSnap && __atomic_load_n(&gDpStopping, __ATOMIC_ACQUIRE) == 0U) {
-            (void)IOLockSleepDeadline(rt->pmWakeLock, &rt->pmWakeToken, deadline, THREAD_UNINT);
+        // Idle wait on pmWakeLock (event-driven wake on display power / requestPowerChange /
+        // altmode / stop, parking at 0 Hz during disconnected S2Idle with 0 timer wakeups).
+        const uint32_t sleepMs = tb376fc_dp_pm_worker_wait_ms(stSnap, panelOn, deferredSnap);
+        if (sleepMs == TB376FC_DP_PM_WAIT_INDEFINITE) {
+            IOLockLock(rt->pmWakeLock);
+            if (rt->pmWakeToken == tokSnap &&
+                __atomic_load_n(&gDpStopping, __ATOMIC_ACQUIRE) == 0U &&
+                !dpReadPanelPowered()) {
+                (void)IOLockSleep(rt->pmWakeLock, &rt->pmWakeToken, THREAD_UNINT);
+            }
+            IOLockUnlock(rt->pmWakeLock);
+        } else {
+            AbsoluteTime deadline = 0ULL;
+            clock_interval_to_deadline(sleepMs, kMillisecondScale, &deadline);
+            IOLockLock(rt->pmWakeLock);
+            if (rt->pmWakeToken == tokSnap && __atomic_load_n(&gDpStopping, __ATOMIC_ACQUIRE) == 0U) {
+                (void)IOLockSleepDeadline(rt->pmWakeLock, &rt->pmWakeToken, deadline, THREAD_UNINT);
+            }
+            IOLockUnlock(rt->pmWakeLock);
         }
-        IOLockUnlock(rt->pmWakeLock);
     }
 
     __atomic_store_n(&rt->pmThreadExited, 1U, __ATOMIC_RELEASE);
@@ -11034,8 +11832,10 @@ void xnuDpAltModeCallback(void *, const Tb376fcDpAltModeEvent *evt) {
     Tb376fcExternalDisplay *preDiscDisp = nullptr;
     bool wasSuspendedDisconnect = false;
     bool deferredWhileSleeping  = false;
+    Tb376fcDpTimingMode preIrqMode;
+    dpZeroMem(&preIrqMode, sizeof(preIrqMode));
     IOLockLock(lk);
-    while (gDpRt && gDpRt->evtBusy) {
+    while (gDpRt && (gDpRt->evtBusy || gDpRt->postNotifyBusy)) {
         IOLockUnlock(lk);
         IOSleep(2U);
         IOLockLock(lk);
@@ -11049,6 +11849,9 @@ void xnuDpAltModeCallback(void *, const Tb376fcDpAltModeEvent *evt) {
     if (isDisconnect) {
         (void)tb376fc_dp_pm_note_disconnect(&rt->pm, &wasSuspendedDisconnect);
         dpSyncPmGlobalsLocked(&rt->pm);
+        if (rt->pm.pmEnabled) {
+            dpWakePmWorker(rt);
+        }
     } else if (rt->pm.pmEnabled && !panelOnNow) {
         // Hot-plug while tablet is in S2Idle sleep: cache event and defer until panel & MDP_CLK wake!
         tb376fc_dp_pm_note_attach(&rt->pm, evt, false);
@@ -11063,8 +11866,12 @@ void xnuDpAltModeCallback(void *, const Tb376fcDpAltModeEvent *evt) {
         return;
     }
     rt->evtBusy = true;
+    rt->postNotifyBusy = true;
     const bool isIrqHpd = !isDisconnect && evt->hpdIrq && rt->ctrl.linkTrained &&
                           (rt->ctrl.stage >= TB376FC_DP_STAGE_TPG_DPU);
+    if (isIrqHpd) {
+        dpCopyMem(&preIrqMode, &rt->ctrl.activeMode, sizeof(preIrqMode));
+    }
     if (isDisconnect && rt->extDisp) {
         preDiscDisp = rt->extDisp;
         preDiscDisp->retain();
@@ -11086,7 +11893,11 @@ void xnuDpAltModeCallback(void *, const Tb376fcDpAltModeEvent *evt) {
         rt->pm.state                  = TB376FC_DP_PM_DISCONNECTED;
         syncDpGlobalsLocked(&rt->ctrl, TB376FC_DP_OK);
         dpSyncPmGlobalsLocked(&rt->pm);
+        if (rt->pm.pmEnabled) {
+            dpWakePmWorker(rt);
+        }
         rt->evtBusy = false;
+        rt->postNotifyBusy = false;
         IOLockUnlock(lk);
         dpPersistEvtDoneBreadcrumb(evt->seq, TB376FC_DP_OK, 0U, 0U);
         IOLog("[tb376fc-dp-pm] disconnect while suspended seq=%u (0 MMIO)\n",
@@ -11151,32 +11962,42 @@ void xnuDpAltModeCallback(void *, const Tb376fcDpAltModeEvent *evt) {
     IOService *audNubRef = nullptr;
     Tb376fcDpEdidInfo audEdidCopy;
     dpZeroMem(&audEdidCopy, sizeof(audEdidCopy));
-    bool notifyDpAudioConnect  = false;
-    bool resumeDpAudioAfterIrq = false;
+    bool notifyDpAudioConnect     = false;
+    bool resumeDpAudioAfterIrq    = false;
+    bool disconnectDpAudioAfterIrq = false;
+    bool allowExtConnect          = false;
     IOLockLock(lk);
-    if (!isDisconnect && rc == TB376FC_DP_OK && rt->ctrl.active) {
-        if (isIrqHpd) {
-            resumeDpAudioAfterIrq = (rt->dpAudioMode >= TB376FC_DP_AUD_MODE_EDID) && rt->ctrl.linkTrained;
-        } else {
-            tb376fc_dp_pm_note_attach(&rt->pm, evt, true);
-            dpSyncPmGlobalsLocked(&rt->pm);
-            dpWakePmWorker(rt);
-            if (rt->dpAudioMode >= TB376FC_DP_AUD_MODE_EDID) {
-                if (rt->extNub) {
-                    audNubRef = rt->extNub;
-                    audNubRef->retain();
-                }
-                dpCopyMem(&audEdidCopy, &rt->ctrl.edid, sizeof(audEdidCopy));
-                notifyDpAudioConnect = true;
+    if (isIrqHpd) {
+        const bool irqModeChanged = !tb376fc_dp_modes_equal(&preIrqMode, &rt->ctrl.activeMode);
+        Tb376fcDpIrqHpdPostPlan irqPost;
+        tb376fc_dp_plan_irq_hpd_post(
+            rc, rt->ctrl.active, rt->ctrl.linkTrained, irqModeChanged, rt->dpAudioMode, &irqPost);
+        allowExtConnect           = irqPost.needExtReconnect;
+        resumeDpAudioAfterIrq     = irqPost.resumeDpAudio;
+        disconnectDpAudioAfterIrq = irqPost.disconnectDpAudio;
+    } else if (!isDisconnect && rc == TB376FC_DP_OK && rt->ctrl.active) {
+        allowExtConnect = true;
+        tb376fc_dp_pm_note_attach(&rt->pm, evt, true);
+        dpSyncPmGlobalsLocked(&rt->pm);
+        dpWakePmWorker(rt);
+        if (rt->dpAudioMode >= TB376FC_DP_AUD_MODE_EDID) {
+            if (rt->extNub) {
+                audNubRef = rt->extNub;
+                audNubRef->retain();
             }
+            dpCopyMem(&audEdidCopy, &rt->ctrl.edid, sizeof(audEdidCopy));
+            notifyDpAudioConnect = true;
         }
     } else if (isDisconnect) {
         rt->pm.state = TB376FC_DP_PM_DISCONNECTED;
         dpSyncPmGlobalsLocked(&rt->pm);
+        if (rt->pm.pmEnabled) {
+            dpWakePmWorker(rt);
+        }
     }
     syncDpGlobalsLocked(&rt->ctrl, rc);
     if (syncPlan) {
-        dpPrepareExtSyncLocked(rt, (rc == TB376FC_DP_OK), syncPlan);
+        dpPrepareExtSyncLocked(rt, allowExtConnect, syncPlan);
     } else {
         dpEnsureExtNubLocked(rt);
     }
@@ -11186,6 +12007,10 @@ void xnuDpAltModeCallback(void *, const Tb376fcDpAltModeEvent *evt) {
     h       = rt->ctrl.activeMode.vActive;
     hz      = rt->ctrl.activeMode.refreshHz;
     aud     = rt->ctrl.audioActive ? 1U : 0U;
+    // Clear hardware-link evtBusy BEFORE firing extNotifyHotplug(1ULL) / DP audio / VFS sync
+    // so backboardd's immediate setDigitalOutMode() NEVER races with evtBusy!
+    // postNotifyBusy stays true to serialize concurrent Alt-Mode events & tb376fc_dp_altmode_stop().
+    rt->evtBusy = false;
     IOLockUnlock(lk);
 
     if (syncPlan) {
@@ -11197,13 +12022,15 @@ void xnuDpAltModeCallback(void *, const Tb376fcDpAltModeEvent *evt) {
         tb376fc_dp_audio_on_dp_connect(audNubRef, &audEdidCopy, xnuDpLinkAudioCallback, rt);
     } else if (resumeDpAudioAfterIrq && __atomic_load_n(&gDpStopping, __ATOMIC_ACQUIRE) == 0U) {
         tb376fc_dp_audio_on_dp_resume(xnuDpLinkAudioCallback, rt);
+    } else if (disconnectDpAudioAfterIrq) {
+        tb376fc_dp_audio_on_dp_disconnect();
     }
     OSSafeReleaseNULL(audNubRef);
 
     dpPersistEvtDoneBreadcrumb(evt->seq, rc, rateKhz, lanes);
 
     IOLockLock(lk);
-    rt->evtBusy = false;
+    rt->postNotifyBusy = false;
     IOLockUnlock(lk);
 
     IOLog("[tb376fc-dp] evt seq=%u hpd=%u pin=%u rc=%d rate=%u lanes=%u mode=%ux%u@%u aud=%u\n",
@@ -11332,7 +12159,7 @@ extern "C" bool tb376fc_dp_altmode_ensure_registered(void) {
         dpZeroMem(syncPlan, sizeof(*syncPlan));
     }
     IOLockLock(lk);
-    if (gDpRt && !gDpRt->evtBusy) {
+    if (gDpRt && !gDpRt->evtBusy && !gDpRt->postNotifyBusy) {
         if (syncPlan) {
             dpPrepareExtSyncLocked(gDpRt, gDpRt->ctrl.extDisplayHotplugged, syncPlan);
         } else {
@@ -11372,30 +12199,48 @@ void dpSimHotplugThread(void *arg, wait_result_t) {
 
     bool attached = false;
     bool wantRotAuto = false;
+    uint32_t simModeVal = TB376FC_DP_SIM_OFF;
     IOLock *lk = gDpLock;
     if (sleepInterruptible(TB376FC_DP_SIM_DELAY_MS) && rt && lk) {
         DpExtSyncPlan *plan = static_cast<DpExtSyncPlan *>(IOMallocData(sizeof(DpExtSyncPlan)));
         if (plan) {
             dpZeroMem(plan, sizeof(*plan));
-            tb376fc_dp_fill_sim_2560x1440_mode(&plan->edid, &plan->mode, &plan->topo);
-            tb376fc_dp_build_ext_uuid(&plan->edid, UINT64_C(0x376fc00000000a5), plan->uuid);
             Tb376fcExternalDisplay *disp = nullptr;
             IOLockLock(lk);
-            if (gDpRt == rt && rt->simModeEnabled && rt->extDisp && !rt->ctrl.active && !rt->evtBusy) {
+            if (gDpRt == rt && rt->simModeEnabled && rt->extDisp && !rt->ctrl.active &&
+                !rt->evtBusy && !rt->postNotifyBusy) {
                 disp = rt->extDisp;
                 disp->retain();
                 wantRotAuto = rt->simRotAuto;
-                __atomic_store_n(&tb376fc_dp_connected, 1U, __ATOMIC_RELEASE);
-                __atomic_store_n(&tb376fc_dp_active_width, plan->mode.hActive, __ATOMIC_RELEASE);
-                __atomic_store_n(&tb376fc_dp_active_height, plan->mode.vActive, __ATOMIC_RELEASE);
-                __atomic_store_n(&tb376fc_dp_active_hz, plan->mode.refreshHz, __ATOMIC_RELEASE);
+                simModeVal  = rt->simModeVal;
             }
             IOLockUnlock(lk);
             if (disp) {
-                disp->onHotplugConnect(&plan->edid, &plan->mode, &plan->topo, plan->uuid, true);
-                dpRingLog(TB376FC_OTGR_EVT_DP_EXT_DISP, 14U, plan->mode.hActive, plan->mode.vActive, plan->mode.refreshHz);
-                IOLog("[tb376fc-dp-sim] attached virtual dispext0 %ux%u@%u rot_auto=%u (no PHY/DPU MMIO)\n",
-                      plan->mode.hActive, plan->mode.vActive, plan->mode.refreshHz, wantRotAuto ? 1U : 0U);
+                if (simModeVal == TB376FC_DP_SIM_EXT_DESKTOP) {
+                    tb376fc_dp_fill_sim_ext_desktop_edid(&plan->edid, &plan->mode, &plan->topo);
+                } else {
+                    tb376fc_dp_fill_sim_2560x1440_mode(&plan->edid, &plan->mode, &plan->topo);
+                }
+                tb376fc_dp_build_ext_uuid(&plan->edid, UINT64_C(0x376fc00000000a5), plan->uuid);
+                IOLockLock(lk);
+                if (gDpRt == rt && rt->simModeEnabled && !rt->ctrl.active &&
+                    !rt->evtBusy && !rt->postNotifyBusy) {
+                    __atomic_store_n(&tb376fc_dp_connected, 1U, __ATOMIC_RELEASE);
+                    __atomic_store_n(&tb376fc_dp_active_width, plan->mode.hActive, __ATOMIC_RELEASE);
+                    __atomic_store_n(&tb376fc_dp_active_height, plan->mode.vActive, __ATOMIC_RELEASE);
+                    __atomic_store_n(&tb376fc_dp_active_hz, plan->mode.refreshHz, __ATOMIC_RELEASE);
+                } else {
+                    OSSafeReleaseNULL(disp);
+                }
+                IOLockUnlock(lk);
+            }
+            if (disp) {
+                disp->onHotplugConnect(&plan->edid, &plan->mode, &plan->topo, plan->uuid, true, simModeVal);
+                dpRingLog(TB376FC_OTGR_EVT_DP_EXT_DISP, 14U, plan->mode.hActive, plan->mode.vActive,
+                          (simModeVal << 16U) | (plan->mode.refreshHz & 0xffffU));
+                IOLog("[tb376fc-dp-sim] attached virtual dispext0 %ux%u@%u modes=%u sim=%u rot_auto=%u (no PHY/DPU MMIO)\n",
+                      plan->mode.hActive, plan->mode.vActive, plan->mode.refreshHz,
+                      plan->edid.modeCount, simModeVal, wantRotAuto ? 1U : 0U);
                 disp->release();
                 attached = true;
             }
@@ -11521,6 +12366,7 @@ extern "C" int tb376fc_dp_altmode_start(void) {
     rt->dpAudioMode           = dpAudioMode;
     rt->simModeEnabled        = simEnabled;
     rt->simRotAuto            = simRotAuto;
+    rt->simModeVal            = simMode;
     rt->rotDiagEnabled        = rotDiagEnabled;
     tb376fc_dp_pm_init(&rt->pm, pmEnabled && !simEnabled);
     dpSyncPmGlobalsLocked(&rt->pm);
@@ -11718,7 +12564,7 @@ extern "C" void tb376fc_dp_altmode_stop(void) {
     }
 
     IOLockLock(lk);
-    while (gDpRt && gDpRt->evtBusy) {
+    while (gDpRt && (gDpRt->evtBusy || gDpRt->postNotifyBusy)) {
         IOLockUnlock(lk);
         IOSleep(5U);
         IOLockLock(lk);
@@ -11805,6 +12651,19 @@ extern "C" uint32_t tb376fc_dp_ext_is_active(void) {
     return (__atomic_load_n(&gDpExtActive, __ATOMIC_ACQUIRE) != 0U) ? 1U : 0U;
 }
 
+extern "C" void tb376fc_dp_pm_notify_display_power(void) {
+    IOLock *lk = gDpLock;
+    if (!lk) {
+        return;
+    }
+    IOLockLock(lk);
+    XnuDpRuntime *rt = gDpRt;
+    if (rt && rt->pm.pmEnabled) {
+        dpWakePmWorker(rt);
+    }
+    IOLockUnlock(lk);
+}
+
 #else // TB376FC_DP_HOST_TEST
 
 extern "C" void tb376fc_dp_altmode_trace_0x16(
@@ -11857,6 +12716,9 @@ extern "C" bool tb376fc_dp_altmode_ensure_registered(void) {
 
 extern "C" uint32_t tb376fc_dp_ext_is_active(void) {
     return 0U;
+}
+
+extern "C" void tb376fc_dp_pm_notify_display_power(void) {
 }
 
 #endif // !TB376FC_DP_HOST_TEST

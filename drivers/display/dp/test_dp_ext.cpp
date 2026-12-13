@@ -146,6 +146,8 @@ struct AuditHw {
     uint8_t edidSeg = 0U;
     uint8_t edidOff = 0U;
     bool failAux = false;
+    bool failLinkTraining = false;
+    uint32_t dispccMdpClkReads = 0U;
     uint32_t auxDummyWord = UINT32_C(0x00002000); // Non-zero dummy first read (would false-DEFER before Defect #1 fix!)
 
     // RPMh
@@ -186,7 +188,7 @@ struct AuditHw {
             regs[TB376FC_DP_AHB_PA + TB376FC_DP_AHB_INTR_STATUS] = TB376FC_DP_AUX_INTR_TIMEOUT;
             return;
         }
-        // P0-1: Binary-verified msm_drm.ko dp_aux_cmd_fifo_tx: FIFO byte 0 bits [7:5] MUST be 0!
+        // Binary-verified msm_drm.ko dp_aux_cmd_fifo_tx: FIFO byte 0 bits [7:5] MUST be 0!
         REQUIRE((auxTx[0] & 0xe0U) == 0U);
         const bool isRead = ((auxTx[0] & 0x10U) != 0U);
         const bool isI2c  = ((lastAuxTransCtrl & TB376FC_DP_AUX_TRANS_I2C) != 0U);
@@ -205,7 +207,11 @@ struct AuditHw {
                 dpcd[addr + i] = auxTx[4U + i];
             }
             const uint8_t tp = static_cast<uint8_t>(dpcd[TB376FC_DPCD_TRAINING_PATTERN_SET] & 0x0fU);
-            if (tp == 1U) {
+            if (failLinkTraining) {
+                dpcd[TB376FC_DPCD_LANE0_1_STATUS] = 0x00U;
+                dpcd[TB376FC_DPCD_LANE2_3_STATUS] = 0x00U;
+                dpcd[TB376FC_DPCD_LANE_ALIGN_STATUS] = 0x00U;
+            } else if (tp == 1U) {
                 dpcd[TB376FC_DPCD_LANE0_1_STATUS] = 0x11U;
                 dpcd[TB376FC_DPCD_LANE2_3_STATUS] = 0x11U;
             } else if (tp == 2U || tp == 3U || tp == 7U) {
@@ -267,6 +273,9 @@ int auditRd32(void *raw, uint64_t pa, uint32_t *outVal) {
     if (pa == TB376FC_DP_LINK_PA + TB376FC_DP_LINK_MAINLINK_READY) {
         hw->sawSendVideoLinkReadyPolls += 1U;
     }
+    if (pa == TB376FC_DP_DISPCC_BASE_PA + TB376FC_DP_DISPCC_MDP_CLK_SRC_OFF) {
+        hw->dispccMdpClkReads += 1U;
+    }
     auto it = hw->regs.find(pa);
     *outVal = (it != hw->regs.end()) ? it->second : 0U;
     return 0;
@@ -308,7 +317,7 @@ int auditWr32(void *raw, uint64_t pa, uint32_t val) {
     }
     if (pa == TB376FC_DP_AUX_PA + TB376FC_DP_AUX_DATA) {
         if ((val & TB376FC_DP_AUX_DATA_READ) != 0U) {
-            // P1-2: GO MUST already be cleared before popping RX FIFO!
+            // GO MUST already be cleared before popping RX FIFO!
             REQUIRE((hw->regs[TB376FC_DP_AUX_PA + TB376FC_DP_AUX_TRANS_CTRL] & TB376FC_DP_AUX_TRANS_GO) == 0U);
             hw->auxRxPos = 0U;
         } else {
@@ -1207,7 +1216,7 @@ void testSuite2SiliconAuxLinkAudioTpg() {
     REQUIRE(sawGo);
     REQUIRE(!hw.auxIntrAckTrace.empty());
     REQUIRE(hw.auxIntrAckTrace.back() == (TB376FC_DP_AUX_INTR_DONE << TB376FC_DP_AUX_INTR_ACK_SHIFT));
-    // P1-2: Verify PHY AUX_INTR_CLEAR (+0x58) sequence 0x1f -> 0x9f -> 0x00 and RX FIFO index mismatch reset/retry!
+    // Verify PHY AUX_INTR_CLEAR (+0x58) sequence 0x1f -> 0x9f -> 0x00 and RX FIFO index mismatch reset/retry!
     REQUIRE(hw.auxPhyClrTrace.size() >= 3U);
     REQUIRE(hw.auxPhyClrTrace[hw.auxPhyClrTrace.size() - 3U] == 0x1fU &&
             hw.auxPhyClrTrace[hw.auxPhyClrTrace.size() - 2U] == 0x9fU &&
@@ -1216,7 +1225,7 @@ void testSuite2SiliconAuxLinkAudioTpg() {
     hw.injectBadFifoIdx = true;
     REQUIRE(tb376fc_dp_aux_read_dpcd(&mmio, TB376FC_DPCD_REV, dpcd, 4U) == TB376FC_DP_OK);
     REQUIRE(hw.auxCtrlResetCount == resetsBefore + 1U);
-    // P2-2: EDID read MUST NOT emit a non-standard len=0 trailing I2C STOP!
+    // EDID read MUST NOT emit a non-standard len=0 trailing I2C STOP!
     uint8_t edidRawCheck[256] = {};
     size_t edidReadLen = 0U;
     hw.sawZeroLenI2c = false;
@@ -1226,7 +1235,7 @@ void testSuite2SiliconAuxLinkAudioTpg() {
     // Verify DP Link Training follows exact msm_drm.ko dp_ctrl_on order:
     //   PLL -> DISPCC link_clk + link_intf_clk (0 writes to RO 0x0af08200!) -> late_phy_init ->
     //   DP_LINK_LANE_MAP (0x38=0xe4) + MAINLINK_CTRL (BIT(25) FB_SEL + EN) + MAINLINK_LEVELS (+0x44=5)
-    //   + P0-3: DP_STATE_CTRL (+0x04) == 0x00 (idle, TPS off) at end of link train (NOT premature SEND_VIDEO!)
+    //   + DP_STATE_CTRL (+0x04) == 0x00 (idle, TPS off) at end of link train (NOT premature SEND_VIDEO!)
     hw.trace.clear();
     Tb376fcDpPll4nmConfig pll;
     Tb376fcDpLinkTrainResult tr;
@@ -1318,7 +1327,7 @@ void testSuite2SiliconAuxLinkAudioTpg() {
     REQUIRE(hw.regs[TB376FC_DP_LINK_PA + 0x2a8U] == UINT32_C(0x84840000)); // INFOFRAME H1 HB1=0x84, PB1=0x84
     REQUIRE(hw.regs[TB376FC_DP_LINK_PA + 0x2acU] == UINT32_C(0x3344d71b)); // INFOFRAME H2/H3 HB2=0x1b/PB2=0xd7, HB3=0x44/PB3=0x33
 
-    // P0-2 + v8 widebus: Verify DP P0 TPG verified stock msm_drm.ko dp_panel_tpg_config@0x1f438:
+    // Verify DP P0 TPG verified stock msm_drm.ko dp_panel_tpg_config@0x1f438 (widebus):
     //   ONLY hActive is shifted right by 1 (`lsr w8, w8, w9`), porches/hsync stay un-shifted!
     const auto &m0 = edid.modes[0];
     const uint32_t expHActiveTpg = m0.hActive >> 1U;
@@ -1343,7 +1352,7 @@ void testSuite2SiliconAuxLinkAudioTpg() {
     REQUIRE(hw.regs[TB376FC_DP_P0_PA + 0x64U] == 0x5U);
     REQUIRE(hw.regs[TB376FC_DP_P0_PA + 0x00U] == 1U);
     REQUIRE((hw.regs[TB376FC_DP_P0_PA + 0x10U] & 1U) == 1U);
-    // P0-3 + v8: SEND_VIDEO MUST return real TB376FC_DP_ERR_TIMEOUT if MAINLINK_READY[0] never asserts!
+    // SEND_VIDEO MUST return real TB376FC_DP_ERR_TIMEOUT if MAINLINK_READY[0] never asserts!
     hw.failMainlinkReady = true;
     REQUIRE(tb376fc_dp_send_video(&mmio) == TB376FC_DP_ERR_TIMEOUT);
     hw.failMainlinkReady = false;
@@ -1370,8 +1379,8 @@ void testSuite3SiliconDpu11Isolation() {
     REQUIRE(tb376fc_dp_edid_parse(hw.edidRom.data(), hw.edidRom.size(), &edid) == TB376FC_DP_OK);
     REQUIRE(edid.rawByteCount == 256U && std::memcmp(edid.rawBytes, hw.edidRom.data(), 256U) == 0);
 
-    // 1. 1080p60 Single-LM: DMA_0=BIT(0) + P1-4 QoS/CDP, P0-5 LM_2 CONST_ALPHA=0x03ff0000,
-    //    P0-4 INTF_CONFIG2=0x10 (DSC BIT 23 MUST be 0!) + all 5+3 stock INTF timing regs!
+    // 1. 1080p60 Single-LM: DMA_0=BIT(0) + QoS/CDP, LM_2 CONST_ALPHA=0x03ff0000,
+    //    INTF_CONFIG2=0x10 (DSC BIT 23 MUST be 0!) + all 5+3 stock INTF timing regs!
     Tb376fcDpDpuTopology t1080;
     REQUIRE(tb376fc_dp_dpu_configure_pipeline(&mmio, &edid.modes[0], UINT64_C(0x90000000), 1920U * 4U, &t1080) == TB376FC_DP_OK);
     REQUIRE(!t1080.dualLm);
@@ -1381,7 +1390,7 @@ void testSuite3SiliconDpu11Isolation() {
     REQUIRE(hw.regs[TB376FC_DP_DPU_CTL1_PA + TB376FC_DP_CTL_FETCH_PIPE_ACTIVE] == UINT32_C(0x1));
     REQUIRE(hw.regs[TB376FC_DP_DPU_CTL1_PA + TB376FC_DP_CTL_INTF_MASTER] == TB376FC_DP_CTL_INTF0_BIT);
     REQUIRE(hw.regs[TB376FC_DP_DPU_DMA0_PA + TB376FC_DP_SSPP_SRC_IMG_SIZE] == ((1080U << 16U) | 1920U));
-    // P1-4: DMA_0 QoS LUTs & CDP
+    // DMA_0 QoS LUTs & CDP
     REQUIRE(hw.regs[TB376FC_DP_DPU_DMA0_PA + TB376FC_DP_SSPP_DANGER_LUT] == TB376FC_DP_SSPP_DANGER_LUT_VAL);
     REQUIRE(hw.regs[TB376FC_DP_DPU_DMA0_PA + TB376FC_DP_SSPP_SAFE_LUT] == TB376FC_DP_SSPP_SAFE_LUT_VAL);
     REQUIRE(hw.regs[TB376FC_DP_DPU_DMA0_PA + TB376FC_DP_SSPP_QOS_CTRL] == TB376FC_DP_SSPP_QOS_CTRL_VAL);
@@ -1389,11 +1398,11 @@ void testSuite3SiliconDpu11Isolation() {
     REQUIRE(hw.regs[TB376FC_DP_DPU_DMA0_PA + TB376FC_DP_SSPP_CREQ_LUT_1] == TB376FC_DP_SSPP_CREQ_LUT_1_VAL);
     REQUIRE(hw.regs[TB376FC_DP_DPU_DMA0_PA + TB376FC_DP_SSPP_CDP_CNTL_REC0] == TB376FC_DP_SSPP_CDP_CNTL_VAL);
     REQUIRE(hw.regs[TB376FC_DP_DPU_DMA0_PA + TB376FC_DP_SSPP_CDP_CNTL_REC1] == TB376FC_DP_SSPP_CDP_CNTL_VAL);
-    // P0-5: LM_2 CONST_ALPHA = 0x03ff0000 (opaque FG!) & BORDER_COLOR_0 = 0
+    // LM_2 CONST_ALPHA = 0x03ff0000 (opaque FG!) & BORDER_COLOR_0 = 0
     REQUIRE(hw.regs[TB376FC_DP_DPU_LM2_PA + TB376FC_DP_LM_BLEND0_CONST_ALPHA] == TB376FC_DP_LM_CONST_ALPHA_OPAQUE);
     REQUIRE(hw.regs[TB376FC_DP_DPU_LM2_PA + TB376FC_DP_LM_BORDER_COLOR_0] == 0U);
     REQUIRE(hw.regs[TB376FC_DP_DPU_LM2_PA + 0x40U] == 0x100U);
-    // P0-4 + v8 widebus: INTF_0 uncompressed RGB888 widebus (CONFIG2=0x11 = DATA_HCTL_EN|DATABUS_WIDEN, DSC BIT 23=0!)
+    // INTF_0 uncompressed RGB888 widebus (CONFIG2=0x11 = DATA_HCTL_EN|DATABUS_WIDEN, DSC BIT 23=0!)
     // + folded front porches + halved horizontal timings (sde_encoder_phys_vid_setup_timing_engine@0x89488)!
     const uint32_t hBpFold1080   = edid.modes[0].hBackPorch + edid.modes[0].hFrontPorch;
     const uint32_t vBpFold1080   = edid.modes[0].vBackPorch + edid.modes[0].vFrontPorch;
@@ -1426,7 +1435,7 @@ void testSuite3SiliconDpu11Isolation() {
     REQUIRE(hw.regs[TB376FC_DP_DPU_INTF0_PA + 0xa8U] == 3U);
 
     // 2. 4K60 Dual-LM: DMA_0|DMA_1 = 0x3 + QoS/CDP, LM_3 CONST_ALPHA = 0x03ff0000,
-    //    P0-6 MERGE_3D_1 = 0x03 (ENABLE|H_ROW_INTLEAVE!), INTF_CONFIG2 = 0x00000011 (uncompressed widebus!)
+    //    MERGE_3D_1 = 0x03 (ENABLE|H_ROW_INTLEAVE!), INTF_CONFIG2 = 0x00000011 (uncompressed widebus!)
     Tb376fcDpDpuTopology t4k;
     REQUIRE(tb376fc_dp_dpu_configure_pipeline(&mmio, &edid.modes[1], UINT64_C(0x92000000), 3840U * 4U, &t4k) == TB376FC_DP_OK);
     REQUIRE(t4k.dualLm);
@@ -1815,7 +1824,7 @@ void testSuite5OtgrRingAndInertGate() {
         for (uint32_t stId : wantSteps) {
             REQUIRE(stepEnters[stId] >= 1U && stepExits[stId] == stepEnters[stId]);
         }
-        // P0-3 + v8 RC1: SEND_VIDEO runs strictly AFTER TPG_DPU, and AUDIO runs strictly AFTER SEND_VIDEO!
+        // SEND_VIDEO runs strictly AFTER TPG_DPU, and AUDIO runs strictly AFTER SEND_VIDEO!
         REQUIRE(idxTpgDpuExit >= 0 && idxSendVideoEnter > idxTpgDpuExit);
         REQUIRE(idxSendVideoExit >= 0 && idxAudioEnter > idxSendVideoExit);
         REQUIRE(hw.regs[TB376FC_DP_LINK_PA + TB376FC_DP_LINK_STATE_CTRL] == TB376FC_DP_LINK_STATE_SEND_VIDEO);
@@ -2210,10 +2219,10 @@ void testSuite6DiagFixAndPersistTrace() {
 }
 
 // ============================================================================
-// Suite 7: v5 Downstream Audit Fixes (P1-1 SSC, P1-3 EQ/TPS/CR, P2-1 MND 2*M<=N)
+// Suite 7: Downstream Audit Fixes (SSC gating, EQ/TPS/CR, MND 2*M<=N)
 // ============================================================================
 void testSuite7V5DownstreamAuditFixes() {
-    // 1. P1-1: SSC OFF by default (SSC_EN_CENTER=0, DPCD 0x0107=0x00) vs ON when DPCD[3] & 1 (SSC_EN_CENTER=1, DPCD 0x0107=0x10)
+    // 1. SSC OFF by default (SSC_EN_CENTER=0, DPCD 0x0107=0x00) vs ON when DPCD[3] & 1 (SSC_EN_CENTER=1, DPCD 0x0107=0x10)
     {
         AuditHw hw;
         Tb376fcDpMmioOps mmio = { &hw, auditRd32, auditWr32, nullptr, auditUdelay };
@@ -2229,7 +2238,7 @@ void testSuite7V5DownstreamAuditFixes() {
         REQUIRE(!pll.sscEnabled);
         REQUIRE(hw.regs[TB376FC_DP_PLL_PA + TB376FC_DP_PLL_SSC_EN_CENTER] == 0x00U);
         REQUIRE(hw.dpcd[TB376FC_DPCD_DOWNSPREAD_CTRL] == 0x00U);
-        // P1-3: Without TPS3/TPS4 cap bits, MUST select TPS2 (DP_LINK_STATE_TP2 = 0x02)!
+        // Without TPS3/TPS4 cap bits, MUST select TPS2 (DP_LINK_STATE_TP2 = 0x02)!
         bool sawTp2 = false, sawTp3 = false, sawTp4 = false;
         for (const auto &kv : hw.trace) {
             if (kv.first == TB376FC_DP_LINK_PA + TB376FC_DP_LINK_STATE_CTRL) {
@@ -2281,7 +2290,7 @@ void testSuite7V5DownstreamAuditFixes() {
         REQUIRE(sawTp3);
     }
 
-    // 2. P1-3: Per-swing CR retry counter (>5 total CR attempts across swing ramp 0->1->2 succeeds!)
+    // 2. Per-swing CR retry counter (>5 total CR attempts across swing ramp 0->1->2 succeeds!)
     {
         struct SwingRampCtx {
             AuditHw base;
@@ -2330,7 +2339,7 @@ void testSuite7V5DownstreamAuditFixes() {
         REQUIRE(tr.crLocked && tr.eqLocked && tr.crAttempts == 7U && tr.swingLevel[0] == 2U);
     }
 
-    // 3. P2-1: RCG2 Dual-Edge MND enforces 2 * M <= N across CEA/CVT fractional targets!
+    // 3. RCG2 Dual-Edge MND enforces 2 * M <= N across CEA/CVT fractional targets!
     {
         struct MndCase { uint32_t vco; uint32_t tgt; };
         const MndCase cases[] = {
@@ -3369,17 +3378,22 @@ void testSuite8V9VerifySwapAndDpu12Scanout() {
 
         REQUIRE(tb376fc_dp_resolve_sim_mode(false, 1U, TB376FC_DP_STAGE_EXT_DISPLAY) == TB376FC_DP_SIM_OFF);
         REQUIRE(tb376fc_dp_resolve_sim_mode(false, 2U, TB376FC_DP_STAGE_EXT_DISPLAY) == TB376FC_DP_SIM_OFF);
+        REQUIRE(tb376fc_dp_resolve_sim_mode(false, 3U, TB376FC_DP_STAGE_EXT_DISPLAY) == TB376FC_DP_SIM_OFF);
         REQUIRE(tb376fc_dp_resolve_sim_mode(true, 0U, TB376FC_DP_STAGE_EXT_DISPLAY) == TB376FC_DP_SIM_OFF);
-        REQUIRE(tb376fc_dp_resolve_sim_mode(true, 3U, TB376FC_DP_STAGE_EXT_DISPLAY) == TB376FC_DP_SIM_OFF);
+        REQUIRE(tb376fc_dp_resolve_sim_mode(true, 4U, TB376FC_DP_STAGE_EXT_DISPLAY) == TB376FC_DP_SIM_OFF);
         REQUIRE(tb376fc_dp_resolve_sim_mode(true, UINT32_MAX, TB376FC_DP_STAGE_EXT_DISPLAY) == TB376FC_DP_SIM_OFF);
         REQUIRE(tb376fc_dp_resolve_sim_mode(true, 1U, TB376FC_DP_STAGE_OFF) == TB376FC_DP_SIM_OFF);
         REQUIRE(tb376fc_dp_resolve_sim_mode(true, 2U, TB376FC_DP_STAGE_OFF) == TB376FC_DP_SIM_OFF);
+        REQUIRE(tb376fc_dp_resolve_sim_mode(true, 3U, TB376FC_DP_STAGE_OFF) == TB376FC_DP_SIM_OFF);
         REQUIRE(tb376fc_dp_resolve_sim_mode(true, 1U, TB376FC_DP_STAGE_AUX_EDID) == TB376FC_DP_SIM_OFF);
         REQUIRE(tb376fc_dp_resolve_sim_mode(true, 2U, TB376FC_DP_STAGE_AUX_EDID) == TB376FC_DP_SIM_OFF);
+        REQUIRE(tb376fc_dp_resolve_sim_mode(true, 3U, TB376FC_DP_STAGE_AUX_EDID) == TB376FC_DP_SIM_OFF);
         REQUIRE(tb376fc_dp_resolve_sim_mode(true, 1U, TB376FC_DP_STAGE_TPG_DPU) == TB376FC_DP_SIM_OFF);
         REQUIRE(tb376fc_dp_resolve_sim_mode(true, 2U, TB376FC_DP_STAGE_TPG_DPU) == TB376FC_DP_SIM_OFF);
+        REQUIRE(tb376fc_dp_resolve_sim_mode(true, 3U, TB376FC_DP_STAGE_TPG_DPU) == TB376FC_DP_SIM_OFF);
         REQUIRE(tb376fc_dp_resolve_sim_mode(true, 1U, TB376FC_DP_STAGE_EXT_DISPLAY) == TB376FC_DP_SIM_ON);
         REQUIRE(tb376fc_dp_resolve_sim_mode(true, 2U, TB376FC_DP_STAGE_EXT_DISPLAY) == TB376FC_DP_SIM_ROT_AUTO);
+        REQUIRE(tb376fc_dp_resolve_sim_mode(true, 3U, TB376FC_DP_STAGE_EXT_DISPLAY) == TB376FC_DP_SIM_EXT_DESKTOP);
 
         // 8b. Synthetic 2560x1440@60Hz mode + null-safety
         Tb376fcDpEdidInfo simEdid = {};
@@ -3615,7 +3629,21 @@ void testSuite9DpS2IdleSleepWake() {
     REQUIRE(tb376fc_dp_pm_plan_next(&pm, false, 0U, true) == TB376FC_DP_PM_ACT_NONE);
     REQUIRE(tb376fc_dp_pm_plan_next(&pm, true,  0U, true) == TB376FC_DP_PM_ACT_RESUME);
 
-    std::printf("  [PASS] Suite 9: DP S2Idle sleep/wake, MDP_CLK gate, sleep-unplug (GLINK+DPCD), deferred plug\n");
+    // 9. Adaptive worker wait policy: 0 Hz indefinite park whenever panel is asleep in
+    //    DISCONNECTED (incl. deferredPlugPending) OR SUSPENDED_ATTACHED, waking immediately on
+    //    display power or hotplug plug/unplug events!
+    REQUIRE(tb376fc_dp_pm_worker_wait_ms(TB376FC_DP_PM_DISCONNECTED, false, false) == TB376FC_DP_PM_WAIT_INDEFINITE);
+    REQUIRE(tb376fc_dp_pm_worker_wait_ms(TB376FC_DP_PM_DISCONNECTED, true,  false) == 2000U);
+    REQUIRE(tb376fc_dp_pm_worker_wait_ms(TB376FC_DP_PM_DISCONNECTED, false, true)  == TB376FC_DP_PM_WAIT_INDEFINITE);
+    REQUIRE(tb376fc_dp_pm_worker_wait_ms(TB376FC_DP_PM_DISCONNECTED, true,  true)  == 500U);
+    REQUIRE(tb376fc_dp_pm_worker_wait_ms(TB376FC_DP_PM_ACTIVE,       true,  false) == 50U);
+    REQUIRE(tb376fc_dp_pm_worker_wait_ms(TB376FC_DP_PM_ACTIVE,       false, false) == 50U);
+    REQUIRE(tb376fc_dp_pm_worker_wait_ms(TB376FC_DP_PM_SUSPENDED_ATTACHED,  false, false) == TB376FC_DP_PM_WAIT_INDEFINITE);
+    REQUIRE(tb376fc_dp_pm_worker_wait_ms(TB376FC_DP_PM_SUSPENDED_ATTACHED,  true,  false) == 500U);
+    REQUIRE(tb376fc_dp_pm_worker_wait_ms(TB376FC_DP_PM_SUSPENDED_UNPLUGGED, false, false) == 500U);
+    tb376fc_dp_pm_notify_display_power();
+
+    std::printf("  [PASS] Suite 9: DP S2Idle sleep/wake, 0 Hz disconnected park, MDP_CLK gate, sleep-unplug, deferred plug\n");
 }
 
 // ============================================================================
@@ -4512,14 +4540,14 @@ void testSuite11DpAudioSpfAndMixer() {
 
 // ============================================================================
 // Suite 12: Display/DP/DP-Audio Deep-Audit Regression Tests
-//   - P1-DP-1: CB2 rollback on DPU configure/flip failure (no stale unwired PTEs)
-//   - P1-DP-2: prevShownSlot eviction protection across unlatched swap/timeout
-//   - P1-DP-3: trainSingleRateLanes() AUX failure tears down MAINLINK/clocks/PLL
-//   - P2-DPA-3: spf_start() reconciles over-completed WR_DONE_V2 counter drift
-//   - P2-DPA-4: dpAudRunCmdSync() skips stale mismatched-token GPR responses
+//   - CB2 rollback on DPU configure/flip failure (no stale unwired PTEs)
+//   - prevShownSlot eviction protection across unlatched swap/timeout
+//   - trainSingleRateLanes() AUX failure tears down MAINLINK/clocks/PLL
+//   - spf_start() reconciles over-completed WR_DONE_V2 counter drift
+//   - dpAudRunCmdSync() skips stale mismatched-token GPR responses
 // ============================================================================
 void testSuite12DisplayDpAuditFixes() {
-    // 1. P1-DP-1: CB2 slot rollback on DPU flip failure
+    // 1. CB2 slot rollback on DPU flip failure
     {
         struct FailDpuCtx {
             AuditHw *hw;
@@ -4585,7 +4613,7 @@ void testSuite12DisplayDpAuditFixes() {
         REQUIRE(tb376fc_dp_ext_disp_disconnect(&st, &mmio, &cb2) == TB376FC_DP_OK);
     }
 
-    // 2. P1-DP-2: prevShownSlot protects live-scanning slot from eviction until VSYNC latch
+    // 2. prevShownSlot protects live-scanning slot from eviction until VSYNC latch
     {
         AuditHw hw;
         Tb376fcDpMmioOps mmio = { &hw, auditRd32, auditWr32, nullptr, auditUdelay };
@@ -4652,7 +4680,7 @@ void testSuite12DisplayDpAuditFixes() {
         REQUIRE(tb376fc_dp_ext_disp_disconnect(&st, &mmio, &cb2) == TB376FC_DP_OK);
     }
 
-    // 3. P1-DP-3: trainSingleRateLanes() AUX failure calls cleanupFailedAttempt()
+    // 3. trainSingleRateLanes() AUX failure calls cleanupFailedAttempt()
     {
         struct AuxDropHw {
             AuditHw hw;
@@ -4687,7 +4715,7 @@ void testSuite12DisplayDpAuditFixes() {
         REQUIRE((dhw.hw.regs[TB376FC_DP_DISPCC_BASE_PA + TB376FC_DP_DISPCC_LINK_CBCR_OFF] & UINT32_C(0x1)) == 0U);
     }
 
-    // 4. P2-DPA-3 & P2-DPA-4: over-completion reconciliation & stale-token rejection in dpAudRunCmdSync()
+    // 4. Over-completion reconciliation & stale-token rejection in dpAudRunCmdSync()
     {
         MockDpAdsp adsp;
         Tb376fcDpAudSpfOps ops = {
@@ -4724,6 +4752,699 @@ void testSuite12DisplayDpAuditFixes() {
     std::printf("  [PASS] Suite 12: Display/DP/DP-Audio audit fixes (CB2 rollback, prevShownSlot, AUX cleanup, token/drift)\n");
 }
 
+// ============================================================================
+// Suite 13: External DP Extended Desktop (Stage Manager / Non-Mirror Dual Display)
+//   - Mode scoring monotonicity & link-bandwidth / CB2 scanout filtering
+//   - Independent surface geometry, padded stride & dynamic pixel-format switching
+//   - Mirror <-> Extended transitions & dual-LM <-> single-LM mode switching
+//   - 4K@60 (CEA 594 MHz + CVT-RB2 533.25 MHz) MND/TU/CB2 invariants
+//   - Repeated hotplug attach/swap/mode-switch/detach/re-attach teardown safety
+//   - Test-only tb376fc-dp-sim=3 multi-mode EDID & FB0-vs-dispext0 composition proof
+// ============================================================================
+void testSuite13ExtendedDesktopAndRobustness() {
+    auto mkMode = [](uint32_t tid, uint32_t w, uint32_t h, uint32_t hz, uint32_t pclk, bool pref) {
+        Tb376fcDpTimingMode m = {};
+        m.timingId    = tid;
+        m.hActive     = w;
+        m.hFrontPorch = 48U;
+        m.hSyncWidth  = 32U;
+        m.hBackPorch  = 80U;
+        m.hTotal      = w + 160U;
+        m.vActive     = h;
+        m.vFrontPorch = 3U;
+        m.vSyncWidth  = 5U;
+        m.vBackPorch  = 33U;
+        m.vTotal      = h + 41U;
+        m.pixelClkKhz = pclk;
+        m.refreshHz   = hz;
+        m.hSyncPos    = true;
+        m.vSyncPos    = true;
+        m.preferred   = pref;
+        return m;
+    };
+
+    // 1. Mode scoring monotonicity (preferred native DTD ALWAYS scores highest; NEVER inverted!)
+    {
+        const auto mPrefQhd = mkMode(100U, 2560U, 1440U, 60U, 241500U, true);
+        const auto m4k60    = mkMode(101U, 3840U, 2160U, 60U, 594000U, false);
+        const auto m4k30    = mkMode(102U, 3840U, 2160U, 30U, 297000U, false);
+        const auto mQhd60   = mkMode(103U, 2560U, 1440U, 60U, 241500U, false);
+        const auto m1080p   = mkMode(104U, 1920U, 1080U, 60U, 148500U, false);
+        const auto m720p    = mkMode(105U, 1280U,  720U, 60U,  74250U, false);
+        const auto m480p    = mkMode(106U,  640U,  480U, 60U,  25175U, false);
+
+        const uint32_t sPref  = tb376fc_dp_ext_mode_score(&mPrefQhd, 0U);
+        const uint32_t s4k60  = tb376fc_dp_ext_mode_score(&m4k60, 1U);
+        const uint32_t s4k30  = tb376fc_dp_ext_mode_score(&m4k30, 2U);
+        const uint32_t sQhd60 = tb376fc_dp_ext_mode_score(&mQhd60, 3U);
+        const uint32_t s1080  = tb376fc_dp_ext_mode_score(&m1080p, 4U);
+        const uint32_t s720   = tb376fc_dp_ext_mode_score(&m720p, 5U);
+        const uint32_t s480   = tb376fc_dp_ext_mode_score(&m480p, 6U);
+
+        REQUIRE(sPref > s4k60 && s4k60 > s4k30 && s4k30 > sQhd60 && sQhd60 > s1080 && s1080 > s720 && s720 > s480 && s480 > 0U);
+        REQUIRE(tb376fc_dp_ext_mode_score(nullptr, 0U) == 1U);
+    }
+
+    // 2. Scanout capability & link-bandwidth filtering for TimingElements + select_best_mode
+    {
+        const auto mC4k  = mkMode(100U, 4096U, 2160U, 60U, 594000U, true);  // 33.75 MiB > 32 MiB CB2 -> reject!
+        const auto m5k   = mkMode(101U, 5120U, 2880U, 60U, 885000U, false); // 56.25 MiB > 32 MiB CB2 -> reject!
+        const auto mOdd  = mkMode(102U, 3841U, 2160U, 60U, 594000U, false); // odd dual-LM width -> reject!
+        const auto m4k   = mkMode(103U, 3840U, 2160U, 60U, 594000U, false); // 31.64 MiB <= 32 MiB -> OK on 4L HBR3!
+        const auto mDqhd = mkMode(104U, 5120U, 1440U, 60U, 483000U, false); // 28.13 MiB <= 32 MiB -> OK on 4L HBR2+!
+        const auto mQhd  = mkMode(105U, 2560U, 1440U, 60U, 241500U, false); // 14.06 MiB -> OK on 2L HBR2!
+        const auto mFhd  = mkMode(106U, 1920U, 1080U, 60U, 148500U, false); // 7.91 MiB -> OK on 2L HBR!
+
+        REQUIRE(!tb376fc_dp_mode_is_scanout_capable(&mC4k, 5120U));
+        REQUIRE(!tb376fc_dp_mode_is_scanout_capable(&m5k, 5120U));
+        REQUIRE(!tb376fc_dp_mode_is_scanout_capable(&mOdd, 5120U));
+        REQUIRE(tb376fc_dp_mode_is_scanout_capable(&m4k, 5120U));
+        REQUIRE(tb376fc_dp_mode_is_scanout_capable(&mDqhd, 5120U));
+        REQUIRE(tb376fc_dp_mode_is_scanout_capable(&mQhd, 5120U));
+
+        Tb376fcDpEdidInfo edid = {};
+        edid.valid     = true;
+        edid.widthCm   = 60U;
+        edid.heightCm  = 34U;
+        edid.modeCount = 7U;
+        edid.modes[0]  = mC4k;
+        edid.modes[1]  = m5k;
+        edid.modes[2]  = mOdd;
+        edid.modes[3]  = m4k;
+        edid.modes[4]  = mDqhd;
+        edid.modes[5]  = mQhd;
+        edid.modes[6]  = mFhd;
+
+        // On 4-lane HBR3: select_best_mode skips unmappable preferred 4096x2160 and selects 3840x2160@60!
+        Tb376fcDpTimingMode chosen = {};
+        REQUIRE(tb376fc_dp_select_best_mode(&edid, TB376FC_DP_RATE_HBR3_KHZ, 4U, 5120U, &chosen) == TB376FC_DP_OK);
+        REQUIRE(chosen.hActive == 3840U && chosen.vActive == 2160U && chosen.refreshHz == 60U);
+
+        // On 2-lane HBR2 (max 360 MHz @ 8 bpc): filter drops 4K60 & DQHD, keeps QHD & FHD, promotes QHD to preferred!
+        Tb376fcDpTimingMode pub[TB376FC_DP_MAX_MODES] = {};
+        uint32_t natW = 0U, natH = 0U;
+        const uint32_t cnt2l = tb376fc_dp_ext_filter_publishable_modes(
+            &edid, TB376FC_DP_RATE_HBR2_KHZ, 2U, true, pub, TB376FC_DP_MAX_MODES, &natW, &natH);
+        REQUIRE(cnt2l == 2U && natW == 2560U && natH == 1440U);
+        REQUIRE(pub[0].hActive == 2560U && pub[0].preferred);
+        REQUIRE(pub[1].hActive == 1920U && !pub[1].preferred);
+
+        // On 4-lane HBR3: all 4 scanout-capable modes survive (4K60, DQHD, QHD, FHD), 4K60 promoted to preferred!
+        const uint32_t cnt4l = tb376fc_dp_ext_filter_publishable_modes(
+            &edid, TB376FC_DP_RATE_HBR3_KHZ, 4U, true, pub, TB376FC_DP_MAX_MODES, &natW, &natH);
+        REQUIRE(cnt4l == 4U && natW == 3840U && natH == 2160U);
+        REQUIRE(pub[0].hActive == 3840U && pub[0].preferred);
+    }
+
+    // 3. Independent pixel formats (BGRA/&BGA/BGRX/RGBA/&RGA/RGBX), padded stride, & dynamic SSPP reprogram
+    {
+        uint32_t sf = 0U, up = 0U;
+        REQUIRE(tb376fc_dp_dpu_format_regs(TB376FC_DP_EXT_FMT_BGRA8888, &sf, &up) && sf == UINT32_C(0x000237ff) && up == UINT32_C(0x03020001));
+        REQUIRE(tb376fc_dp_dpu_format_regs(TB376FC_DP_EXT_FMT_BGRX_LIN, &sf, &up) && sf == UINT32_C(0x000236ff) && up == UINT32_C(0x03020001));
+        REQUIRE(tb376fc_dp_dpu_format_regs(TB376FC_DP_EXT_FMT_RGBA8888, &sf, &up) && sf == UINT32_C(0x000237ff) && up == UINT32_C(0x03010002));
+        REQUIRE(tb376fc_dp_dpu_format_regs(TB376FC_DP_EXT_FMT_RGBA_SHIM, &sf, &up) && sf == UINT32_C(0x000237ff) && up == UINT32_C(0x03010002));
+        REQUIRE(tb376fc_dp_dpu_format_regs(TB376FC_DP_EXT_FMT_RGBX8888, &sf, &up) && sf == UINT32_C(0x000236ff) && up == UINT32_C(0x03010002));
+        REQUIRE(!tb376fc_dp_dpu_format_regs(UINT32_C(0x52476841), &sf, &up)); // 'RGhA' rejected!
+
+        AuditHw hw;
+        Tb376fcDpMmioOps mmio = { &hw, auditRd32, auditWr32, nullptr, auditUdelay };
+        Tb376fcDpExtCb2Ops cb2 = { &hw, auditCb2Map };
+        Tb376fcDpEdidInfo edid = {};
+        Tb376fcDpTimingMode qhd = {};
+        Tb376fcDpDpuTopology topo = {};
+        tb376fc_dp_fill_sim_ext_desktop_edid(&edid, &qhd, &topo);
+        REQUIRE(edid.valid && edid.rawByteCount == 256U && edid.modeCount == 4U);
+        REQUIRE(qhd.hActive == 2560U && qhd.vActive == 1440U && qhd.preferred);
+
+        Tb376fcDpExtDisplayState st = {};
+        tb376fc_dp_ext_disp_init(&st);
+        uint8_t uuid[16] = {};
+        tb376fc_dp_build_ext_uuid(&edid, UINT64_C(0x376fc000000013a), uuid);
+        REQUIRE(tb376fc_dp_ext_disp_connect(&st, &edid, &qhd, &topo, uuid) == TB376FC_DP_OK);
+
+        // Padded 256-byte-aligned stride: 2560*4 = 10240 -> test 10496 B/row!
+        constexpr uint32_t kPadStride = 10496U;
+        constexpr uint64_t kPadAlloc  = static_cast<uint64_t>(kPadStride) * 1440ULL;
+        constexpr uint32_t kPadPages  = static_cast<uint32_t>((kPadAlloc + 4095ULL) / 4096ULL);
+        std::vector<uint64_t> pgA(kPadPages), pgB(kPadPages);
+        for (uint32_t i = 0U; i < kPadPages; ++i) {
+            pgA[i] = UINT64_C(0x880000000) + static_cast<uint64_t>(i) * 4096ULL;
+            pgB[i] = UINT64_C(0x884000000) + static_cast<uint64_t>(i) * 4096ULL;
+        }
+
+        // Flip 1: Pillarboxed Mirror Mode BGRA (2304x1440 at dstX=128)
+        Tb376fcDpExtSwapReq rMirror = {};
+        rMirror.surfaceKey = UINT64_C(0x13001); rMirror.width = 2304U; rMirror.height = 1440U;
+        rMirror.strideBytes = 2304U * 4U; rMirror.format = TB376FC_DP_EXT_FMT_BGRA8888;
+        rMirror.allocBytes = static_cast<uint64_t>(rMirror.strideBytes) * 1440ULL;
+        const uint32_t mirPages = static_cast<uint32_t>((rMirror.allocBytes + 4095ULL) / 4096ULL);
+        rMirror.memLength = static_cast<uint64_t>(mirPages) * 4096ULL;
+        rMirror.pages = pgA.data(); rMirror.pageCount = mirPages;
+        rMirror.srcW = 2304U; rMirror.srcH = 1440U;
+        rMirror.dstX = 128U; rMirror.dstY = 0U; rMirror.dstW = 2304U; rMirror.dstH = 1440U;
+        REQUIRE(tb376fc_dp_ext_disp_validate_swap(&st, &rMirror));
+        REQUIRE(tb376fc_dp_ext_disp_submit_swap(&st, &rMirror, &mmio, &cb2, nullptr) == TB376FC_DP_OK);
+        REQUIRE(st.activeFormat == TB376FC_DP_EXT_FMT_BGRA8888);
+        REQUIRE(hw.regs[TB376FC_DP_DPU_DMA0_PA + TB376FC_DP_SSPP_SRC_FORMAT] == UINT32_C(0x000237ff));
+        REQUIRE(hw.regs[TB376FC_DP_DPU_DMA0_PA + TB376FC_DP_SSPP_SRC_UNPACK_PAT] == UINT32_C(0x03020001));
+        REQUIRE(hw.regs[TB376FC_DP_DPU_MERGE3D1_PA + TB376FC_DP_MERGE3D_MODE] == 0U);
+        tb376fc_dp_ext_disp_mark_latched(&st);
+
+        // Flip 2: Transition Mirror -> Full-Canvas Extended Desktop RGBA with padded stride 10496!
+        Tb376fcDpExtSwapReq rExtRgba = {};
+        rExtRgba.surfaceKey = UINT64_C(0x13002); rExtRgba.width = 2560U; rExtRgba.height = 1440U;
+        rExtRgba.strideBytes = kPadStride; rExtRgba.format = TB376FC_DP_EXT_FMT_RGBA8888;
+        rExtRgba.allocBytes = kPadAlloc; rExtRgba.memLength = static_cast<uint64_t>(kPadPages) * 4096ULL;
+        rExtRgba.pages = pgB.data(); rExtRgba.pageCount = kPadPages;
+        rExtRgba.srcW = 2560U; rExtRgba.srcH = 1440U;
+        rExtRgba.dstX = 0U; rExtRgba.dstY = 0U; rExtRgba.dstW = 2560U; rExtRgba.dstH = 1440U;
+        REQUIRE(tb376fc_dp_ext_disp_validate_swap(&st, &rExtRgba));
+        REQUIRE(tb376fc_dp_ext_disp_submit_swap(&st, &rExtRgba, &mmio, &cb2, nullptr) == TB376FC_DP_OK);
+        REQUIRE(st.activeFormat == TB376FC_DP_EXT_FMT_RGBA8888);
+        REQUIRE(st.activeDstX == 0U && st.activeDstW == 2560U && st.activeDstH == 1440U);
+        REQUIRE(hw.regs[TB376FC_DP_DPU_DMA0_PA + TB376FC_DP_SSPP_SRC_YSTRIDE0] == kPadStride);
+        REQUIRE(hw.regs[TB376FC_DP_DPU_DMA0_PA + TB376FC_DP_SSPP_SRC_UNPACK_PAT] == UINT32_C(0x03010002));
+        tb376fc_dp_ext_disp_mark_latched(&st);
+
+        // Flip 3: Steady-state RGBA flip MUST NOT rewrite SRC_FORMAT/SRC_UNPACK_PAT redundantly!
+        hw.trace.clear();
+        REQUIRE(tb376fc_dp_ext_disp_submit_swap(&st, &rExtRgba, &mmio, &cb2, nullptr) == TB376FC_DP_OK);
+        for (const auto &kv : hw.trace) {
+            REQUIRE(kv.first != TB376FC_DP_DPU_DMA0_PA + TB376FC_DP_SSPP_SRC_FORMAT);
+            REQUIRE(kv.first != TB376FC_DP_DPU_DMA0_PA + TB376FC_DP_SSPP_SRC_UNPACK_PAT);
+        }
+        tb376fc_dp_ext_disp_mark_latched(&st);
+
+        // Flip 4: Switch format to RGBX8888 (ALPHA_EN=0) -> MUST reprogram SRC_FORMAT=0x000236ff!
+        Tb376fcDpExtSwapReq rRgbx = rExtRgba;
+        rRgbx.format = TB376FC_DP_EXT_FMT_RGBX8888;
+        REQUIRE(tb376fc_dp_ext_disp_validate_swap(&st, &rRgbx));
+        REQUIRE(tb376fc_dp_ext_disp_submit_swap(&st, &rRgbx, &mmio, &cb2, nullptr) == TB376FC_DP_OK);
+        REQUIRE(st.activeFormat == TB376FC_DP_EXT_FMT_RGBX8888);
+        REQUIRE(hw.regs[TB376FC_DP_DPU_DMA0_PA + TB376FC_DP_SSPP_SRC_FORMAT] == UINT32_C(0x000236ff));
+        REQUIRE(hw.regs[TB376FC_DP_DPU_DMA0_PA + TB376FC_DP_SSPP_SRC_UNPACK_PAT] == UINT32_C(0x03010002));
+        tb376fc_dp_ext_disp_mark_latched(&st);
+
+        // 4. Mode switch Single-LM (2560x1440) -> Dual-LM 4K60 (3840x2160) -> Single-LM (1920x1080)!
+        const Tb376fcDpDpuTopology prevQhdTopo = st.dpuTopo;
+        const uint32_t tid4k  = edid.modes[2].timingId; // 3840x2160@60 (VIC 97)
+        const uint32_t tidFhd = edid.modes[1].timingId; // 1920x1080@60 (DTD 1)
+        REQUIRE(edid.modes[2].hActive == 3840U && edid.modes[2].vActive == 2160U);
+        REQUIRE(edid.modes[1].hActive == 1920U && edid.modes[1].vActive == 1080U);
+
+        // Prepare mode switch quiesces DPU + drains >=25ms BEFORE unmapping old CB2 slots!
+        hw.totalDelayUs = 0U;
+        hw.delayAtFirstUnmap = 0U;
+        hw.sawQuiesceBeforeUnmap = false;
+        REQUIRE(tb376fc_dp_ext_disp_prepare_mode_switch(&st, &prevQhdTopo, &mmio, &cb2) == TB376FC_DP_OK);
+        REQUIRE(hw.sawQuiesceBeforeUnmap && hw.delayAtFirstUnmap >= 25000U);
+        REQUIRE(!st.dpuConfigured && st.shownSlot == -1 && st.prevShownSlot == -1 && st.activeFormat == 0U);
+        REQUIRE(st.cb2Maps == st.cb2Unmaps); // All old-mode CB2 slots cleanly unmapped!
+
+        REQUIRE(tb376fc_dp_ext_disp_set_digital_out_mode(&st, &edid, TB376FC_DP_EXT_COLOR_ID, tid4k) == TB376FC_DP_OK);
+        REQUIRE(st.width == 3840U && st.height == 2160U && st.dpuTopo.dualLm && st.dpuTopo.lmWidth == 1920U);
+
+        // Submit 4K60 dual-LM RGBA frame -> BOTH DMA_0 and DMA_1 get RGBA unpack pattern + MERGE_3D_1 enabled!
+        constexpr uint32_t k4kStride = 3840U * 4U;
+        constexpr uint64_t k4kAlloc  = static_cast<uint64_t>(k4kStride) * 2160ULL;
+        constexpr uint32_t k4kPages  = static_cast<uint32_t>((k4kAlloc + 4095ULL) / 4096ULL);
+        std::vector<uint64_t> pg4k(k4kPages);
+        for (uint32_t i = 0U; i < k4kPages; ++i) {
+            pg4k[i] = UINT64_C(0x890000000) + static_cast<uint64_t>(i) * 4096ULL;
+        }
+        Tb376fcDpExtSwapReq r4k = {};
+        r4k.surfaceKey = UINT64_C(0x13040); r4k.width = 3840U; r4k.height = 2160U;
+        r4k.strideBytes = k4kStride; r4k.format = TB376FC_DP_EXT_FMT_RGBA8888;
+        r4k.allocBytes = k4kAlloc; r4k.memLength = static_cast<uint64_t>(k4kPages) * 4096ULL;
+        r4k.pages = pg4k.data(); r4k.pageCount = k4kPages;
+        r4k.srcW = 3840U; r4k.srcH = 2160U; r4k.dstW = 3840U; r4k.dstH = 2160U;
+        REQUIRE(tb376fc_dp_ext_disp_validate_swap(&st, &r4k));
+        REQUIRE(tb376fc_dp_ext_disp_submit_swap(&st, &r4k, &mmio, &cb2, nullptr) == TB376FC_DP_OK);
+        REQUIRE(hw.regs[TB376FC_DP_DPU_DMA0_PA + TB376FC_DP_SSPP_SRC_UNPACK_PAT] == UINT32_C(0x03010002));
+        REQUIRE(hw.regs[TB376FC_DP_DPU_DMA1_PA + TB376FC_DP_SSPP_SRC_UNPACK_PAT] == UINT32_C(0x03010002));
+        REQUIRE(hw.regs[TB376FC_DP_DPU_MERGE3D1_PA + TB376FC_DP_MERGE3D_MODE] == TB376FC_DP_MERGE3D_MODE_H_ROW);
+        tb376fc_dp_ext_disp_mark_latched(&st);
+
+        // Switch Dual-LM 4K60 -> Single-LM 1080p60: MERGE_3D_1 MUST be cleared to 0 & DMA_1 inactive!
+        const Tb376fcDpDpuTopology prev4kTopo = st.dpuTopo;
+        REQUIRE(tb376fc_dp_ext_disp_prepare_mode_switch(&st, &prev4kTopo, &mmio, &cb2) == TB376FC_DP_OK);
+        REQUIRE(st.cb2Maps == st.cb2Unmaps);
+        REQUIRE(tb376fc_dp_ext_disp_set_digital_out_mode(&st, &edid, TB376FC_DP_EXT_COLOR_ID, tidFhd) == TB376FC_DP_OK);
+        REQUIRE(st.width == 1920U && st.height == 1080U && !st.dpuTopo.dualLm);
+
+        Tb376fcDpExtSwapReq rFhd = {};
+        rFhd.surfaceKey = UINT64_C(0x13010); rFhd.width = 1920U; rFhd.height = 1080U;
+        rFhd.strideBytes = 1920U * 4U; rFhd.format = TB376FC_DP_EXT_FMT_BGRA8888;
+        rFhd.allocBytes = static_cast<uint64_t>(rFhd.strideBytes) * 1080ULL;
+        const uint32_t fhdPages = static_cast<uint32_t>((rFhd.allocBytes + 4095ULL) / 4096ULL);
+        rFhd.memLength = static_cast<uint64_t>(fhdPages) * 4096ULL;
+        rFhd.pages = pgA.data(); rFhd.pageCount = fhdPages;
+        REQUIRE(tb376fc_dp_ext_disp_submit_swap(&st, &rFhd, &mmio, &cb2, nullptr) == TB376FC_DP_OK);
+        REQUIRE(hw.regs[TB376FC_DP_DPU_MERGE3D1_PA + TB376FC_DP_MERGE3D_MODE] == 0U);
+        REQUIRE(hw.regs[TB376FC_DP_DPU_CTL1_PA + TB376FC_DP_CTL_LAYER_ACTIVE] == TB376FC_DP_CTL_LM2_ACTIVE_BIT);
+        REQUIRE(hw.regs[TB376FC_DP_DPU_CTL1_PA + TB376FC_DP_CTL_FETCH_PIPE_ACTIVE] == TB376FC_DP_CTL_FETCH_DMA0_BIT);
+
+        REQUIRE(tb376fc_dp_ext_disp_disconnect(&st, &mmio, &cb2) == TB376FC_DP_OK);
+        REQUIRE(st.cb2Maps == st.cb2Unmaps);
+        for (const auto &kv : hw.trace) {
+            REQUIRE(!tb376fc_dp_is_forbidden_pa(kv.first, 4ULL, true));
+        }
+    }
+
+    // 5. 4K@60 (CEA 594 MHz + CVT-RB2 533.25 MHz) MND (2*M <= N) & TU non-underflow invariants
+    {
+        Tb376fcDpPll4nmConfig pllHbr3 = {};
+        REQUIRE(tb376fc_dp_pll_4nm_calc(TB376FC_DP_RATE_HBR3_KHZ, &pllHbr3) == TB376FC_DP_OK);
+        const uint32_t pclkTargets[2] = { 594000U, 533250U };
+        for (uint32_t pclk : pclkTargets) {
+            // Widebus streams 2 pixels/clk -> pixel clock RCG2 runs at pclk / 2!
+            Tb376fcDpPixelMnd mnd = {};
+            REQUIRE(tb376fc_dp_pixel_mnd_calc(pllHbr3.vcoDivClkKhz, pclk / 2U, &mnd) == TB376FC_DP_OK);
+            REQUIRE(mnd.n == 0U || (static_cast<uint32_t>(mnd.m) * 2U <= static_cast<uint32_t>(mnd.n)));
+            const uint32_t errKhz = (mnd.actualClkKhz > (pclk / 2U))
+                ? (mnd.actualClkKhz - (pclk / 2U)) : ((pclk / 2U) - mnd.actualClkKhz);
+            REQUIRE(errKhz <= 250U);
+
+            const auto mode4k = mkMode(200U, 3840U, 2160U, 60U, pclk, true);
+            REQUIRE(tb376fc_dp_mode_fits_link(&mode4k, TB376FC_DP_RATE_HBR3_KHZ, 4U, 8U));
+            REQUIRE(!tb376fc_dp_mode_fits_link(&mode4k, TB376FC_DP_RATE_HBR2_KHZ, 2U, 8U));
+            Tb376fcDpTuConfig tu = {};
+            REQUIRE(tb376fc_dp_calc_tu(&mode4k, TB376FC_DP_RATE_HBR3_KHZ, 4U, 8U, &tu) == TB376FC_DP_OK);
+            REQUIRE(tu.tuSize >= 32U && tu.tuSize <= 64U);
+            REQUIRE(tu.validBoundary >= 1U && tu.validBoundary <= tu.tuSize);
+            REQUIRE(tu.delayStart >= 1U && tu.delayStart < 1024U);
+        }
+    }
+
+    // 6. Repeated hotplug stress cycle (4 full cycles: 1080p -> 4K60 -> 1440p -> 4K60) with 0 CB2 leaks
+    {
+        AuditHw hw;
+        Tb376fcDpMmioOps mmio = { &hw, auditRd32, auditWr32, nullptr, auditUdelay };
+        Tb376fcDpExtCb2Ops cb2 = { &hw, auditCb2Map };
+        Tb376fcDpEdidInfo edid = {};
+        tb376fc_dp_fill_sim_ext_desktop_edid(&edid, nullptr, nullptr);
+        const Tb376fcDpTimingMode cycleModes[4] = {
+            edid.modes[1], // 1920x1080@60
+            edid.modes[2], // 3840x2160@60
+            edid.modes[0], // 2560x1440@60
+            edid.modes[2]  // 3840x2160@60
+        };
+        Tb376fcDpExtDisplayState st = {};
+        tb376fc_dp_ext_disp_init(&st);
+        std::vector<uint64_t> pg(8100U);
+        for (uint32_t i = 0U; i < 8100U; ++i) {
+            pg[i] = UINT64_C(0x880000000) + static_cast<uint64_t>(i) * 4096ULL;
+        }
+        for (uint32_t c = 0U; c < 4U; ++c) {
+            uint8_t uuid[16] = {};
+            tb376fc_dp_build_ext_uuid(&edid, UINT64_C(0x376fc0000000200) + c, uuid);
+            REQUIRE(tb376fc_dp_ext_disp_connect(&st, &edid, &cycleModes[c], nullptr, uuid) == TB376FC_DP_OK);
+            REQUIRE(st.hotplugConnects == c + 1U);
+            const uint32_t stride = cycleModes[c].hActive * 4U;
+            const uint64_t alloc  = static_cast<uint64_t>(stride) * static_cast<uint64_t>(cycleModes[c].vActive);
+            const uint32_t pcnt   = static_cast<uint32_t>((alloc + 4095ULL) / 4096ULL);
+            for (uint32_t f = 0U; f < 3U; ++f) {
+                Tb376fcDpExtSwapReq rq = {};
+                rq.surfaceKey  = UINT64_C(0x50000) + (static_cast<uint64_t>(c) << 8U) + f;
+                rq.width       = cycleModes[c].hActive;
+                rq.height      = cycleModes[c].vActive;
+                rq.strideBytes = stride;
+                rq.format      = (f & 1U) ? TB376FC_DP_EXT_FMT_RGBA8888 : TB376FC_DP_EXT_FMT_BGRA8888;
+                rq.allocBytes  = alloc;
+                rq.memLength   = static_cast<uint64_t>(pcnt) * 4096ULL;
+                rq.pages       = pg.data();
+                rq.pageCount   = pcnt;
+                REQUIRE(tb376fc_dp_ext_disp_submit_swap(&st, &rq, &mmio, &cb2, nullptr) == TB376FC_DP_OK);
+                tb376fc_dp_ext_disp_mark_latched(&st);
+            }
+            hw.totalDelayUs = 0U;
+            hw.delayAtFirstUnmap = 0U;
+            hw.cb2UnmapCalls = 0U;
+            hw.sawQuiesceBeforeUnmap = false;
+            REQUIRE(tb376fc_dp_ext_disp_disconnect(&st, &mmio, &cb2) == TB376FC_DP_OK);
+            REQUIRE(hw.sawQuiesceBeforeUnmap && hw.delayAtFirstUnmap >= 25000U);
+            REQUIRE(st.cb2Maps == st.cb2Unmaps && st.shownSlot == -1 && st.prevShownSlot == -1);
+            for (uint32_t s = 0U; s < TB376FC_DP_CB2_EXT_SLOTS; ++s) {
+                REQUIRE(!hw.cb2Slots[s].mapped && st.slots[s].surfaceKey == 0ULL);
+            }
+        }
+        REQUIRE(st.hotplugDisconnects == 4U);
+        for (const auto &kv : hw.trace) {
+            REQUIRE(!tb376fc_dp_is_forbidden_pa(kv.first, 4ULL, true));
+        }
+    }
+
+    // 7. Test-only tb376fc-dp-sim=3 EDID & independent-surface vs FB0 composition classifier
+    {
+        Tb376fcDpEdidInfo sim3Edid = {};
+        Tb376fcDpTimingMode sim3Mode = {};
+        Tb376fcDpDpuTopology sim3Topo = {};
+        tb376fc_dp_fill_sim_ext_desktop_edid(nullptr, nullptr, nullptr);
+        tb376fc_dp_fill_sim_ext_desktop_edid(&sim3Edid, &sim3Mode, &sim3Topo);
+        REQUIRE(sim3Edid.valid && sim3Edid.rawByteCount == 256U && sim3Edid.blockCount == 2U);
+        REQUIRE(tb376fc_dp_edid_verify_checksum(sim3Edid.rawBytes));
+        REQUIRE(tb376fc_dp_edid_verify_checksum(sim3Edid.rawBytes + 128U));
+        REQUIRE(sim3Edid.widthCm == 60U && sim3Edid.heightCm == 34U && sim3Edid.modeCount == 4U);
+        REQUIRE(sim3Edid.basicAudioSupported && sim3Edid.lpcmSupported);
+        REQUIRE(sim3Mode.hActive == 2560U && sim3Mode.vActive == 1440U && sim3Mode.refreshHz == 60U && sim3Mode.preferred);
+        REQUIRE(!sim3Topo.dualLm && sim3Topo.width == 2560U && sim3Topo.height == 1440U);
+
+        Tb376fcDpSurfaceSnapshot fb0 = {};
+        fb0.surfaceKey = UINT64_C(0xfffffff080001000);
+        fb0.width = 3504U; fb0.height = 2190U; fb0.strideBytes = 3504U * 4U;
+        fb0.format = TB376FC_DP_EXT_FMT_BGRA8888; fb0.crc32 = UINT32_C(0x11223344); fb0.nonBlack = 64U;
+
+        // 7a. Same surfaceKey as FB0 -> NONE
+        Tb376fcDpSurfaceSnapshot extSame = fb0;
+        extSame.dispW = 2560U; extSame.dispH = 1440U; extSame.dstW = 2560U; extSame.dstH = 1440U;
+        Tb376fcDpExtCompVerdict v = {};
+        tb376fc_dp_ext_classify_composition(&extSame, &fb0, &v);
+        REQUIRE(!v.distinctSurface && v.modeKind == TB376FC_DP_EXT_COMP_NONE);
+
+        // 7b. Distinct IOSurface with pillarboxed mirror rect (2304x1440 at dstX=128) -> MIRROR_PILLARBOX
+        Tb376fcDpSurfaceSnapshot extMirror = {};
+        extMirror.surfaceKey = UINT64_C(0xfffffff090002000);
+        extMirror.width = 2304U; extMirror.height = 1440U; extMirror.strideBytes = 2304U * 4U;
+        extMirror.format = TB376FC_DP_EXT_FMT_BGRA8888;
+        extMirror.dispW = 2560U; extMirror.dispH = 1440U;
+        extMirror.dstX = 128U; extMirror.dstY = 0U; extMirror.dstW = 2304U; extMirror.dstH = 1440U;
+        extMirror.crc32 = UINT32_C(0x55667788); extMirror.nonBlack = 50U;
+        tb376fc_dp_ext_classify_composition(&extMirror, &fb0, &v);
+        REQUIRE(v.distinctSurface && v.distinctGeometry && !v.fullCanvasExt && v.distinctPixels);
+        REQUIRE(v.modeKind == TB376FC_DP_EXT_COMP_MIRROR_PILLARBOX);
+
+        // 7c. Distinct IOSurface filling full 2560x1440 canvas with distinct geometry & CRC -> EXTENDED_FULL!
+        Tb376fcDpSurfaceSnapshot extFull = extMirror;
+        extFull.width = 2560U; extFull.height = 1440U; extFull.strideBytes = 2560U * 4U;
+        extFull.dstX = 0U; extFull.dstY = 0U; extFull.dstW = 2560U; extFull.dstH = 1440U;
+        extFull.crc32 = UINT32_C(0xaabbccdd); extFull.nonBlack = 64U;
+        tb376fc_dp_ext_classify_composition(&extFull, &fb0, &v);
+        REQUIRE(v.distinctSurface && v.distinctGeometry && v.fullCanvasExt && v.distinctPixels);
+        REQUIRE(v.modeKind == TB376FC_DP_EXT_COMP_EXTENDED_FULL);
+    }
+
+    std::printf("  [PASS] Suite 13: External DP Extended Desktop (scoring, filtering, formats, 4K60, mode-switch, hotplug, sim=3)\n");
+}
+
+// ============================================================================
+// Suite 14: DP Link Reconfig evtBusy Race & Rollback, IRQ_HPD No-Churn/Audio,
+//           Wake Retrain Mode Downgrade Sync, and 0 Hz S2Idle Attached Park
+// ============================================================================
+void testSuite14DpReliabilityFixes() {
+    // 14A. dpReconfigureLinkForMode decision (never OK when evtBusy/untrained/suspended)
+    //      + switch_active_mode(!keepIdleForDpu) restores TPG + SEND_VIDEO on rollback even when
+    //      both tpgActive and dpuActive were false!
+    {
+        // Sim mode -> SIM_OK regardless of link flags
+        REQUIRE(tb376fc_dp_plan_link_reconfig(
+                    true, false, true, false, true, TB376FC_DP_PM_DISCONNECTED, false) ==
+                TB376FC_DP_LINK_RECFG_SIM_OK);
+        // Hardware busy (evtBusy==true) MUST return NOT_READY (never silently skip and return OK!)
+        REQUIRE(tb376fc_dp_plan_link_reconfig(
+                    false, true, true, true, true, TB376FC_DP_PM_ACTIVE, true) ==
+                TB376FC_DP_LINK_RECFG_NOT_READY);
+        // Once evtBusy cleared BEFORE extNotifyHotplug(1ULL), immediate mode switch runs HW cleanly!
+        REQUIRE(tb376fc_dp_plan_link_reconfig(
+                    false, true, false, true, true, TB376FC_DP_PM_ACTIVE, true) ==
+                TB376FC_DP_LINK_RECFG_RUN_HW);
+        // Untrained / inactive / suspended / missing lock -> NOT_READY
+        REQUIRE(tb376fc_dp_plan_link_reconfig(
+                    false, true, false, false, true, TB376FC_DP_PM_ACTIVE, true) ==
+                TB376FC_DP_LINK_RECFG_NOT_READY);
+        REQUIRE(tb376fc_dp_plan_link_reconfig(
+                    false, false, false, true, true, TB376FC_DP_PM_ACTIVE, true) ==
+                TB376FC_DP_LINK_RECFG_NOT_READY);
+        REQUIRE(tb376fc_dp_plan_link_reconfig(
+                    false, true, false, true, true, TB376FC_DP_PM_SUSPENDED_ATTACHED, true) ==
+                TB376FC_DP_LINK_RECFG_NOT_READY);
+        REQUIRE(tb376fc_dp_plan_link_reconfig(
+                    false, true, false, true, false, TB376FC_DP_PM_DISCONNECTED, false) ==
+                TB376FC_DP_LINK_RECFG_NOT_READY);
+
+        // Rollback test: Stage 3 controller with tpgActive==false && dpuActive==false (post-DPU quiesce)
+        AuditHw hw;
+        Tb376fcDpMmioOps mmio = { &hw, auditRd32, auditWr32, nullptr, auditUdelay };
+        Tb376fcDpI2cOps  i2c  = { &hw, auditWcdRd, auditWcdWr };
+        Tb376fcDpRpmhOps rpmh = { &hw, auditRpmhVote };
+
+        Tb376fcDpController ctrl;
+        tb376fc_dp_controller_init(&ctrl, TB376FC_DP_STAGE_EXT_DISPLAY);
+        Tb376fcDpAltModeEvent attachEvt = {};
+        attachEvt.seq           = 1U;
+        attachEvt.polarity      = TB376FC_OTG_CC_CC1;
+        attachEvt.pinAssignment = 3U;
+        attachEvt.laneCount     = 4U;
+        attachEvt.hpdHigh       = true;
+        REQUIRE(tb376fc_dp_process_altmode_event(&ctrl, &attachEvt, &mmio, &i2c, &rpmh, 0ULL, 0U) == TB376FC_DP_OK);
+        REQUIRE(ctrl.active && ctrl.linkTrained);
+        REQUIRE(ctrl.edid.modeCount >= 2U);
+
+        // Simulate active WindowServer DPU12 scanout (tpgActive=false, dpuActive=false) -> mode switch with keepIdleForDpu=true
+        ctrl.tpgActive = false;
+        ctrl.dpuActive = false;
+        const Tb376fcDpTimingMode prevMode = ctrl.activeMode;
+        const Tb376fcDpTimingMode *otherMode = &ctrl.edid.modes[0];
+        for (uint32_t i = 0U; i < ctrl.edid.modeCount; ++i) {
+            if (!tb376fc_dp_modes_equal(&ctrl.edid.modes[i], &prevMode)) {
+                otherMode = &ctrl.edid.modes[i];
+                break;
+            }
+        }
+        REQUIRE(!tb376fc_dp_modes_equal(otherMode, &prevMode));
+
+        // keepIdleForDpu=true stays in PUSH_IDLE waiting for DPU12 first frame
+        REQUIRE(tb376fc_dp_switch_active_mode(&ctrl, otherMode, &mmio, true) == TB376FC_DP_OK);
+        REQUIRE(!ctrl.tpgActive);
+        REQUIRE(hw.regs[TB376FC_DP_LINK_PA + TB376FC_DP_LINK_STATE_CTRL] == TB376FC_DP_LINK_STATE_PUSH_IDLE);
+
+        // Rollback with keepIdleForDpu=false when BOTH tpgActive==false && dpuActive==false MUST
+        // restore prevMode, enable TPG, AND assert SEND_VIDEO (never leaving monitor dark!)
+        REQUIRE(tb376fc_dp_switch_active_mode(&ctrl, &prevMode, &mmio, false) == TB376FC_DP_OK);
+        REQUIRE(tb376fc_dp_modes_equal(&ctrl.activeMode, &prevMode));
+        REQUIRE(ctrl.tpgActive);
+        REQUIRE(hw.regs[TB376FC_DP_LINK_PA + TB376FC_DP_LINK_STATE_CTRL] == TB376FC_DP_LINK_STATE_SEND_VIDEO);
+    }
+
+    // 14B. Short-pulse IRQ_HPD skips onHotplugConnect() unless activeMode changed,
+    //      and NEVER leaves DP audio stranded suspended on error (resumes if trained, disconnects if lost)!
+    {
+        AuditHw hw;
+        Tb376fcDpMmioOps mmio = { &hw, auditRd32, auditWr32, nullptr, auditUdelay };
+        Tb376fcDpI2cOps  i2c  = { &hw, auditWcdRd, auditWcdWr };
+        Tb376fcDpRpmhOps rpmh = { &hw, auditRpmhVote };
+
+        Tb376fcDpController ctrl;
+        tb376fc_dp_controller_init(&ctrl, TB376FC_DP_STAGE_EXT_DISPLAY);
+        Tb376fcDpAltModeEvent attachEvt = {};
+        attachEvt.seq           = 1U;
+        attachEvt.polarity      = TB376FC_OTG_CC_CC1;
+        attachEvt.pinAssignment = 3U;
+        attachEvt.laneCount     = 4U;
+        attachEvt.hpdHigh       = true;
+        REQUIRE(tb376fc_dp_process_altmode_event(&ctrl, &attachEvt, &mmio, &i2c, &rpmh, 0ULL, 0U) == TB376FC_DP_OK);
+        REQUIRE(ctrl.active && ctrl.linkTrained);
+        // Switch activeMode to 3840x2160@60 from EDID (dual-LM) so RBR 2-lane retrain must downgrade it!
+        const Tb376fcDpTimingMode *mode4k = nullptr;
+        for (uint32_t i = 0U; i < ctrl.edid.modeCount; ++i) {
+            if (ctrl.edid.modes[i].hActive == 3840U && ctrl.edid.modes[i].vActive == 2160U) {
+                mode4k = &ctrl.edid.modes[i];
+                break;
+            }
+        }
+        REQUIRE(mode4k != nullptr);
+        REQUIRE(tb376fc_dp_switch_active_mode(&ctrl, mode4k, &mmio, false) == TB376FC_DP_OK);
+        REQUIRE(ctrl.activeMode.hActive == 3840U && ctrl.dpuTopo.dualLm);
+
+        // Case 1: IRQ_HPD while link is still locked -> OK, retrained==false, NO ext reconnect, audio resumed!
+        const Tb376fcDpTimingMode preMode1 = ctrl.activeMode;
+        bool retrained = true;
+        int hpdRc = tb376fc_dp_handle_irq_hpd(&mmio, &ctrl, &retrained);
+        REQUIRE(hpdRc == TB376FC_DP_OK && !retrained && ctrl.linkTrained);
+        Tb376fcDpIrqHpdPostPlan plan = {};
+        tb376fc_dp_plan_irq_hpd_post(
+            hpdRc, ctrl.active, ctrl.linkTrained,
+            !tb376fc_dp_modes_equal(&preMode1, &ctrl.activeMode),
+            TB376FC_DP_AUD_MODE_EDID, &plan);
+        REQUIRE(!plan.needExtReconnect && plan.resumeDpAudio && !plan.disconnectDpAudio);
+
+        // Case 2: IRQ_HPD link lost lock, retrained at SAME mode -> NO ext reconnect, audio resumed!
+        hw.dpcd[TB376FC_DPCD_LANE0_1_STATUS] = 0x00U;
+        hw.dpcd[TB376FC_DPCD_LANE2_3_STATUS] = 0x00U;
+        hw.dpcd[TB376FC_DPCD_LANE_ALIGN_STATUS] = 0x00U;
+        retrained = false;
+        hpdRc = tb376fc_dp_handle_irq_hpd(&mmio, &ctrl, &retrained);
+        REQUIRE(hpdRc == TB376FC_DP_OK && retrained && ctrl.linkTrained);
+        REQUIRE(tb376fc_dp_modes_equal(&preMode1, &ctrl.activeMode));
+        tb376fc_dp_plan_irq_hpd_post(
+            hpdRc, ctrl.active, ctrl.linkTrained,
+            !tb376fc_dp_modes_equal(&preMode1, &ctrl.activeMode),
+            TB376FC_DP_AUD_MODE_EDID, &plan);
+        REQUIRE(!plan.needExtReconnect && plan.resumeDpAudio && !plan.disconnectDpAudio);
+
+        // Case 3: IRQ_HPD transient AUX read error while link stayed trained -> audio RESUMED (not stranded!)
+        hw.failAux = true;
+        retrained = true;
+        hpdRc = tb376fc_dp_handle_irq_hpd(&mmio, &ctrl, &retrained);
+        REQUIRE(hpdRc != TB376FC_DP_OK && !retrained && ctrl.linkTrained);
+        tb376fc_dp_plan_irq_hpd_post(
+            hpdRc, ctrl.active, ctrl.linkTrained, false, TB376FC_DP_AUD_MODE_EDID, &plan);
+        REQUIRE(!plan.needExtReconnect && plan.resumeDpAudio && !plan.disconnectDpAudio);
+        hw.failAux = false;
+
+        // Case 4: IRQ_HPD link lost lock AND retrain downgraded link to RBR 2-lane -> 4K60 no longer fits,
+        //         activeMode downgrades to 1920x1080 (single-LM topo updated!), needExtReconnect == true!
+        const Tb376fcDpTimingMode preMode4k = ctrl.activeMode;
+        hw.dpcd[TB376FC_DPCD_LANE0_1_STATUS] = 0x00U;
+        hw.dpcd[TB376FC_DPCD_LANE2_3_STATUS] = 0x00U;
+        hw.dpcd[TB376FC_DPCD_LANE_ALIGN_STATUS] = 0x00U;
+        ctrl.dpcd[TB376FC_DPCD_MAX_LINK_RATE]  = TB376FC_DP_RATE_HBR_CODE;
+        ctrl.dpcd[TB376FC_DPCD_MAX_LANE_COUNT] = 2U | 0x80U;
+        retrained = false;
+        hpdRc = tb376fc_dp_handle_irq_hpd(&mmio, &ctrl, &retrained);
+        REQUIRE(hpdRc == TB376FC_DP_OK && retrained && ctrl.linkTrained);
+        REQUIRE(ctrl.activeMode.hActive == 1920U && ctrl.activeMode.vActive == 1080U);
+        REQUIRE(!ctrl.dpuTopo.dualLm && ctrl.dpuTopo.width == 1920U);
+        tb376fc_dp_plan_irq_hpd_post(
+            hpdRc, ctrl.active, ctrl.linkTrained,
+            !tb376fc_dp_modes_equal(&preMode4k, &ctrl.activeMode),
+            TB376FC_DP_AUD_MODE_EDID, &plan);
+        REQUIRE(plan.needExtReconnect && plan.resumeDpAudio && !plan.disconnectDpAudio);
+
+        // Case 5: IRQ_HPD link lost lock AND retrain FAILED -> ctrl.linkTrained cleared to false,
+        //         DP audio DISCONNECTED (never stranded suspended!)
+        hw.dpcd[TB376FC_DPCD_LANE0_1_STATUS] = 0x00U;
+        hw.dpcd[TB376FC_DPCD_LANE2_3_STATUS] = 0x00U;
+        hw.dpcd[TB376FC_DPCD_LANE_ALIGN_STATUS] = 0x00U;
+        hw.failLinkTraining = true;
+        retrained = true;
+        hpdRc = tb376fc_dp_handle_irq_hpd(&mmio, &ctrl, &retrained);
+        REQUIRE(hpdRc != TB376FC_DP_OK && !retrained && !ctrl.linkTrained);
+        tb376fc_dp_plan_irq_hpd_post(
+            hpdRc, ctrl.active, ctrl.linkTrained, false, TB376FC_DP_AUD_MODE_EDID, &plan);
+        REQUIRE(!plan.needExtReconnect && !plan.resumeDpAudio && plan.disconnectDpAudio);
+        // When DP audio mode is OFF, neither resume nor disconnect is requested
+        tb376fc_dp_plan_irq_hpd_post(
+            hpdRc, ctrl.active, ctrl.linkTrained, false, TB376FC_DP_AUD_MODE_OFF, &plan);
+        REQUIRE(!plan.needExtReconnect && !plan.resumeDpAudio && !plan.disconnectDpAudio);
+    }
+
+    // 14C. Wake retrain mode downgrade updates ctrl.dpuTopo & flags onHotplugConnect() resync!
+    {
+        AuditHw hw;
+        Tb376fcDpMmioOps mmio = { &hw, auditRd32, auditWr32, nullptr, auditUdelay };
+        Tb376fcDpI2cOps  i2c  = { &hw, auditWcdRd, auditWcdWr };
+        Tb376fcDpRpmhOps rpmh = { &hw, auditRpmhVote };
+
+        Tb376fcDpController ctrl;
+        tb376fc_dp_controller_init(&ctrl, TB376FC_DP_STAGE_EXT_DISPLAY);
+        Tb376fcDpPmContext pm;
+        tb376fc_dp_pm_init(&pm, true);
+
+        Tb376fcDpAltModeEvent attachEvt = {};
+        attachEvt.seq           = 1U;
+        attachEvt.polarity      = TB376FC_OTG_CC_CC1;
+        attachEvt.pinAssignment = 3U;
+        attachEvt.laneCount     = 4U;
+        attachEvt.hpdHigh       = true;
+        REQUIRE(tb376fc_dp_process_altmode_event(&ctrl, &attachEvt, &mmio, &i2c, &rpmh, 0ULL, 0U) == TB376FC_DP_OK);
+        tb376fc_dp_pm_note_attach(&pm, &attachEvt, true);
+        const Tb376fcDpTimingMode *mode4k = nullptr;
+        for (uint32_t i = 0U; i < ctrl.edid.modeCount; ++i) {
+            if (ctrl.edid.modes[i].hActive == 3840U && ctrl.edid.modes[i].vActive == 2160U) {
+                mode4k = &ctrl.edid.modes[i];
+                break;
+            }
+        }
+        REQUIRE(mode4k != nullptr);
+        REQUIRE(tb376fc_dp_switch_active_mode(&ctrl, mode4k, &mmio, false) == TB376FC_DP_OK);
+        REQUIRE(ctrl.activeMode.hActive == 3840U && ctrl.activeMode.vActive == 2160U && ctrl.dpuTopo.dualLm);
+
+        // Normal full-rate wake: mode stays 3840x2160 -> NO mode resync needed (uses fast onPmResumeReady)
+        const Tb376fcDpTimingMode preSleep4k = ctrl.activeMode;
+        REQUIRE(tb376fc_dp_pm_suspend_hardware(&ctrl, &pm, &mmio, &i2c) == TB376FC_DP_OK);
+        bool unplugSleep = true;
+        REQUIRE(tb376fc_dp_pm_resume_hardware(&ctrl, &pm, &mmio, &i2c, &rpmh, 0ULL, 0U, &unplugSleep) == TB376FC_DP_OK);
+        REQUIRE(!unplugSleep && ctrl.activeMode.hActive == 3840U && ctrl.dpuTopo.dualLm);
+        REQUIRE(!tb376fc_dp_pm_resume_needs_mode_resync(&preSleep4k, &ctrl.activeMode));
+
+        // Degraded wake (sink/cable drops to RBR 2-lane during sleep): 4K60 no longer fits ->
+        // resume downgrades activeMode to 1920x1080, updates dpuTopo to single-LM, AND
+        // tb376fc_dp_pm_resume_needs_mode_resync() returns true -> dpPmWorkerThread calls onHotplugConnect()!
+        REQUIRE(tb376fc_dp_pm_suspend_hardware(&ctrl, &pm, &mmio, &i2c) == TB376FC_DP_OK);
+        hw.dpcd[TB376FC_DPCD_MAX_LINK_RATE]  = TB376FC_DP_RATE_HBR_CODE;
+        hw.dpcd[TB376FC_DPCD_MAX_LANE_COUNT] = 2U | 0x80U;
+        unplugSleep = true;
+        REQUIRE(tb376fc_dp_pm_resume_hardware(&ctrl, &pm, &mmio, &i2c, &rpmh, 0ULL, 0U, &unplugSleep) == TB376FC_DP_OK);
+        REQUIRE(!unplugSleep && ctrl.active && ctrl.linkTrained);
+        REQUIRE(ctrl.activeMode.hActive == 1920U && ctrl.activeMode.vActive == 1080U);
+        REQUIRE(!ctrl.dpuTopo.dualLm && ctrl.dpuTopo.width == 1920U && ctrl.dpuTopo.height == 1080U);
+        REQUIRE(tb376fc_dp_pm_resume_needs_mode_resync(&preSleep4k, &ctrl.activeMode));
+    }
+
+    // 14D. 0 Hz S2Idle park in SUSPENDED_ATTACHED & DISPCC 0x0af08154 MMIO read gate
+    {
+        REQUIRE(!tb376fc_dp_pm_should_read_mdp_clk(false, 0U));
+        REQUIRE(!tb376fc_dp_pm_should_read_mdp_clk(false, 2U));
+        REQUIRE(!tb376fc_dp_pm_should_read_mdp_clk(true,  1U));
+        REQUIRE(!tb376fc_dp_pm_should_read_mdp_clk(true,  2U));
+        REQUIRE(tb376fc_dp_pm_should_read_mdp_clk(true,   0U));
+
+        AuditHw hw;
+        hw.regs[TB376FC_DP_DISPCC_BASE_PA + TB376FC_DP_DISPCC_MDP_CLK_SRC_OFF] = UINT32_C(0x00000100);
+        Tb376fcDpMmioOps mmio = { &hw, auditRd32, auditWr32, nullptr, auditUdelay };
+
+        Tb376fcDpPmContext pm;
+        tb376fc_dp_pm_init(&pm, true);
+        Tb376fcDpAltModeEvent attachEvt = {};
+        attachEvt.seq = 1U; attachEvt.polarity = TB376FC_OTG_CC_CC1;
+        attachEvt.pinAssignment = 3U; attachEvt.laneCount = 4U; attachEvt.hpdHigh = true;
+        tb376fc_dp_pm_note_attach(&pm, &attachEvt, true);
+        pm.state = TB376FC_DP_PM_SUSPENDED_ATTACHED;
+
+        // While panel off or s2idle >= 1: 0 DISPCC 0x0af08154 MMIO reads & WAIT_INDEFINITE (0 Hz S2Idle!)
+        for (uint32_t s2 = 0U; s2 <= 3U; ++s2) {
+            const bool panelOn = false;
+            const bool mdpAwake = tb376fc_dp_pm_should_read_mdp_clk(panelOn, s2)
+                ? tb376fc_dp_pm_is_mdp_clk_awake(&mmio)
+                : false;
+            REQUIRE(!mdpAwake);
+            REQUIRE(tb376fc_dp_pm_plan_next(&pm, panelOn, s2, mdpAwake) == TB376FC_DP_PM_ACT_NONE);
+            REQUIRE(tb376fc_dp_pm_worker_wait_ms(pm.state, panelOn, pm.deferredPlugPending) ==
+                    TB376FC_DP_PM_WAIT_INDEFINITE);
+        }
+        // Panel awake while s2idleState still non-zero -> still 0 DISPCC MMIO reads, polls at 500 ms!
+        {
+            const bool mdpAwake = tb376fc_dp_pm_should_read_mdp_clk(true, 2U)
+                ? tb376fc_dp_pm_is_mdp_clk_awake(&mmio)
+                : false;
+            REQUIRE(!mdpAwake);
+            REQUIRE(tb376fc_dp_pm_plan_next(&pm, true, 2U, mdpAwake) == TB376FC_DP_PM_ACT_NONE);
+            REQUIRE(tb376fc_dp_pm_worker_wait_ms(pm.state, true, false) == 500U);
+        }
+        REQUIRE(hw.dispccMdpClkReads == 0U);
+
+        // Panel wakes with s2idleState == 0 -> reads DISPCC 0x0af08154 once & immediately schedules ACT_RESUME!
+        {
+            const bool mdpAwake = tb376fc_dp_pm_should_read_mdp_clk(true, 0U)
+                ? tb376fc_dp_pm_is_mdp_clk_awake(&mmio)
+                : false;
+            REQUIRE(mdpAwake && hw.dispccMdpClkReads == 1U);
+            REQUIRE(tb376fc_dp_pm_plan_next(&pm, true, 0U, mdpAwake) == TB376FC_DP_PM_ACT_RESUME);
+        }
+
+        // Unplug while parked in SUSPENDED_ATTACHED transitions to SUSPENDED_UNPLUGGED -> never parks,
+        // runs ACT_DISCONNECT_CLEANUP immediately with 0 DISPCC MMIO reads!
+        bool wasSusp = false;
+        REQUIRE(tb376fc_dp_pm_note_disconnect(&pm, &wasSusp) && wasSusp);
+        REQUIRE(pm.state == TB376FC_DP_PM_SUSPENDED_UNPLUGGED);
+        REQUIRE(tb376fc_dp_pm_worker_wait_ms(pm.state, false, false) == 500U);
+        REQUIRE(tb376fc_dp_pm_plan_next(&pm, false, 2U, false) == TB376FC_DP_PM_ACT_DISCONNECT_CLEANUP);
+        REQUIRE(hw.dispccMdpClkReads == 1U);
+    }
+
+    std::printf("  [PASS] Suite 14: DP evtBusy/rollback, IRQ_HPD no-churn & audio, wake downgrade resync, 0 Hz S2Idle park\n");
+}
+
 } // namespace
 
 int main() {
@@ -4740,6 +5461,8 @@ int main() {
     testSuite10DpAudioMmioFixes();
     testSuite11DpAudioSpfAndMixer();
     testSuite12DisplayDpAuditFixes();
-    std::printf("PASS [test_dp_ext]: 12/12 suites (%u assertions, %u failures)\n", gPass, gFail);
+    testSuite13ExtendedDesktopAndRobustness();
+    testSuite14DpReliabilityFixes();
+    std::printf("PASS [test_dp_ext]: 14/14 suites (%u assertions, %u failures)\n", gPass, gFail);
     return (gFail == 0U) ? 0 : 1;
 }

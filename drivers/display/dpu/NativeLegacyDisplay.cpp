@@ -49,6 +49,7 @@ __attribute__((weak)) void tb376fc_vpu_notify_s2idle(uint32_t s2idle_state) { (v
 extern void tb376fc_a1_s2idle_sync_power_state(uint32_t s2idle_state, uint32_t wake_reason) __attribute__((weak_import));
 __attribute__((weak)) int tb376fc_sdcard_notify_sleep(bool sleeping) { (void)sleeping; return 0; }
 __attribute__((weak, noinline)) uint32_t tb376fc_dp_ext_is_active(void) { return 0u; }
+__attribute__((weak, noinline)) void tb376fc_dp_pm_notify_display_power(void) {}
 volatile uint32_t tb376fc_display_dsi_ulps = 0u;
 volatile uint32_t tb376fc_display_dcs_asleep = 0u;
 volatile uint32_t tb376fc_display_a1_stage = 0u;
@@ -974,6 +975,14 @@ static bool gTb376fcLatchCoarseUsed = false;
 static uint32_t gTb376fcLatchCoarseCount = 0u;
 static uint32_t gTb376fcLatchFineCount = 0u;
 
+static volatile uint64_t gTb376fcDisp0LastSurfKey = 0ull;
+static volatile uint32_t gTb376fcDisp0LastWidth   = 0u;
+static volatile uint32_t gTb376fcDisp0LastHeight  = 0u;
+static volatile uint32_t gTb376fcDisp0LastStride  = 0u;
+static volatile uint32_t gTb376fcDisp0LastFormat  = 0u;
+static volatile uint32_t gTb376fcDisp0LastCrc     = 0u;
+static volatile uint32_t gTb376fcDisp0LastNz      = 0u;
+
 void tb376fc_disp0_rot_diag_snapshot(uint32_t out[8]) {
     if (!out) return;
     out[0] = native_legacy_direct[0];
@@ -984,6 +993,22 @@ void tb376fc_disp0_rot_diag_snapshot(uint32_t out[8]) {
     out[5] = (tb376fc_promo_switches_120 & 0xffffu) | ((tb376fc_promo_switches_60 & 0xffffu) << 16u);
     out[6] = (tb376fc_dfps_uflow0 & 0xffffu) | ((tb376fc_dfps_uflow1 & 0xffffu) << 16u);
     out[7] = native_legacy_direct[9];
+}
+
+void tb376fc_disp0_surface_snapshot(uint64_t *outSurfKey, uint32_t outMeta[8]) {
+    if (outSurfKey) {
+        *outSurfKey = __atomic_load_n(&gTb376fcDisp0LastSurfKey, __ATOMIC_ACQUIRE);
+    }
+    if (outMeta) {
+        outMeta[0] = __atomic_load_n(&gTb376fcDisp0LastWidth,  __ATOMIC_RELAXED);
+        outMeta[1] = __atomic_load_n(&gTb376fcDisp0LastHeight, __ATOMIC_RELAXED);
+        outMeta[2] = __atomic_load_n(&gTb376fcDisp0LastStride, __ATOMIC_RELAXED);
+        outMeta[3] = __atomic_load_n(&gTb376fcDisp0LastFormat, __ATOMIC_RELAXED);
+        outMeta[4] = __atomic_load_n(&gTb376fcDisp0LastCrc,    __ATOMIC_RELAXED);
+        outMeta[5] = __atomic_load_n(&gTb376fcDisp0LastNz,     __ATOMIC_RELAXED);
+        outMeta[6] = native_legacy_direct[0];
+        outMeta[7] = tb376fc_dpu_direct_fsr();
+    }
 }
 
 __attribute__((weak)) void tb376fc_otg_ring_log(
@@ -2574,9 +2599,24 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             uint32_t v=0u;
             const bool has=PE_parse_boot_argn("tb376fc-rot-diag",&v,sizeof(v));
             rotDiagOn=(has && v==1u)?1u:0u;
+            uint32_t sim=0u,dp=0u;
+            const bool hasSim=PE_parse_boot_argn("tb376fc-dp-sim",&sim,sizeof(sim));
+            const bool hasDp=PE_parse_boot_argn("tb376fc-dp",&dp,sizeof(dp));
+            if(hasSim && sim==3u && hasDp && dp==3u)rotDiagOn=static_cast<uint8_t>(rotDiagOn|2u);
             rotDiagChecked=1u;
         }
-        return rotDiagOn!=0u;
+        return (rotDiagOn&1u)!=0u;
+    }
+    bool isExtSimCmpOn() {
+        (void)isRotDiagOn();
+        return (rotDiagOn&2u)!=0u;
+    }
+    static void recordDisp0SurfaceMeta(OSObject *surface,uint32_t w,uint32_t h,uint32_t stride,uint32_t fmt) {
+        __atomic_store_n(&gTb376fcDisp0LastWidth,w,__ATOMIC_RELAXED);
+        __atomic_store_n(&gTb376fcDisp0LastHeight,h,__ATOMIC_RELAXED);
+        __atomic_store_n(&gTb376fcDisp0LastStride,stride,__ATOMIC_RELAXED);
+        __atomic_store_n(&gTb376fcDisp0LastFormat,fmt,__ATOMIC_RELAXED);
+        __atomic_store_n(&gTb376fcDisp0LastSurfKey,static_cast<uint64_t>(reinterpret_cast<uintptr_t>(surface)),__ATOMIC_RELEASE);
     }
     static uint32_t rotCrc32Word(uint32_t crc,uint32_t word) {
         uint32_t c=crc^word;
@@ -2587,14 +2627,16 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         return c;
     }
     void logRotDiagDisp0Flip(OSObject *surface,IOMemoryDescriptor *memory,int slot,uint32_t w,uint32_t h,uint32_t stride) {
-        if(!isRotDiagOn() || !memory || w==0u || h==0u || stride<w*4u)return;
+        const bool rotOn=isRotDiagOn();
+        const bool extCmpOn=isExtSimCmpOn();
+        if((!rotOn && !extCmpOn) || !memory || w==0u || h==0u || stride<w*4u)return;
         const uint32_t geom=((w&0xffffu)<<16u)|(h&0xffffu);
         const uint32_t fl=native_legacy_direct[0];
         if(geom!=rotDiagLastGeom) {
             rotDiagLastGeom=geom;
             rotDiagBurst=8u;
         }
-        if(rotDiagBurst==0u && (fl&63u)>1u)return;
+        if(rotDiagBurst==0u && (fl&(rotOn?63u:15u))>1u)return;
         if(rotDiagBurst>0u)rotDiagBurst=static_cast<uint16_t>(rotDiagBurst-1u);
         const uint64_t memLen=static_cast<uint64_t>(memory->getLength());
         uint32_t crc=0xffffffffu,nz=0u,ctr=0u;
@@ -2612,6 +2654,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             crc=rotCrc32Word(crc,px);
         }
         crc=~crc;
+        __atomic_store_n(&gTb376fcDisp0LastCrc,crc,__ATOMIC_RELAXED);
+        __atomic_store_n(&gTb376fcDisp0LastNz,nz,__ATOMIC_RELAXED);
+        if(!rotOn)return;
         const uint32_t hz=tb376fc_dfps_active_hz;
         const uint32_t uf0=tb376fc_dfps_uflow0,uf1=tb376fc_dfps_uflow1;
         const uint32_t fb=native_legacy_direct[7],lt=native_legacy_direct[3];
@@ -3962,6 +4007,7 @@ public:
                           static_cast<unsigned>(gDispDispUlps.lastFailDsi1Int));
                 }
                 (void)tb376fc_sdcard_notify_sleep(true);
+                tb376fc_dp_pm_notify_display_power();
             } else {
                 tb376fcApplyPanelPowerBacklight(0U);
                 if(prev!=0U) {
@@ -3976,6 +4022,7 @@ public:
                           static_cast<unsigned>(tb376fc_dfps_active_hz),
                           static_cast<unsigned>(tb376fc_display_power_sleeps));
                     (void)tb376fc_sdcard_notify_sleep(true);
+                    tb376fc_dp_pm_notify_display_power();
                 } else {
                     __atomic_store_n(&tb376fc_display_panel_powered,0U,__ATOMIC_RELEASE);
                 }
@@ -3994,6 +4041,7 @@ public:
                 resumeVsyncForPower();
                 tb376fc_audio_notify_wake();
                 tb376fc_bt_notify_wake();
+                tb376fc_dp_pm_notify_display_power();
                 tb376fc_display_power_wakes=tb376fc_display_power_wakes+1u;
                 IOLog("[tb376fc-disp-pwr] wake (0->1) stg=%u dcs=%u ulps=%u rpmh=%u hz=%u rc=%d wakes=%u\n",
                       static_cast<unsigned>(a1Stage),
@@ -4035,6 +4083,7 @@ public:
                 if(prev==0U) {
                     tb376fc_audio_notify_wake();
                     tb376fc_bt_notify_wake();
+                    tb376fc_dp_pm_notify_display_power();
                     tb376fc_display_power_wakes=tb376fc_display_power_wakes+1u;
                     IOLog("[tb376fc-disp-pwr] wake (0->1) rpmh_reassert=%u hz=%u vsync_resumed=1 wakes=%u\n",
                           static_cast<unsigned>(tb376fc_dfps_rpmh_reasserts),
@@ -4310,6 +4359,7 @@ public:
                 flip(directSlots[slot].iova,uint32_t(sourceStride),&latchPreFrame);directBoot=false;
                 native_legacy_direct[0]=native_legacy_direct[0]+1;countFormat(5);
                 if(native_legacy_direct[0]==1u)tb376fcLogPrecleanFb(true);
+                recordDisp0SurfaceMeta(surface,width,height,uint32_t(sourceStride),native_legacy_surface_format(surface));
                 logRotDiagDisp0Flip(surface,memory,slot,width,height,uint32_t(sourceStride));
                 stat(9);note(4,slot,request);noteFlipDelay(request);
                 shadowValid=false;pendingSlot=slot;latchPending=true;latchRetired=false;latchRequest=request;transferred=true;
@@ -4335,6 +4385,7 @@ public:
                 ((half?1u:0u)<<16u)|(gpuBypass?1u:0u),
                 native_legacy_direct[7],native_legacy_direct[0]);
         }
+        recordDisp0SurfaceMeta(surface,width,height,uint32_t(sourceStride),native_legacy_surface_format(surface));
         // Keep current shownSlot on DPU while rendering RGhA/fallback into off-screen bootMapping; flip at VSYNC only after completion!
         const bool offscreenBoot=(directOn && !directBoot);
         stat(7);note(7,-1,request);

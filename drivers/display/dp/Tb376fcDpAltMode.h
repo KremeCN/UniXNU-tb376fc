@@ -689,7 +689,7 @@ typedef struct {
     uint32_t divFracStart;   // 0x078000 (8.1G) or 0x0a0000 (10.8G)
     uint8_t vcoDivCode;      // dp_phy + 0x70 bits [1:0]: 1=/2 (RBR/HBR), 2=/4 (HBR2), 0=/6 (HBR3)
     uint32_t vcoDivClkKhz;   // 810000 (RBR) or 1350000 (HBR/HBR2/HBR3) — dp_pll_vco_div_clk_recalc_rate
-    bool sscEnabled;         // P1-1: gate SSC_EN_CENTER on sink DPCD 0x0003[0] MAX_DOWNSPREAD
+    bool sscEnabled;         // Gate SSC_EN_CENTER on sink DPCD 0x0003[0] MAX_DOWNSPREAD
     uint8_t rawRegs[22];     // Exact 22-entry msm_drm.ko 4nm-v1.1 table_B (.rodata+0x68394) row
 } Tb376fcDpPll4nmConfig;
 
@@ -815,6 +815,7 @@ typedef struct {
     uint32_t dstW;
     uint32_t dstH;
     uint32_t bgColor; // 0xAABBGGRR (0 or 0xff000000 = opaque black)
+    uint32_t format;  // FourCC pixel format (0 = default 'BGRA')
 } Tb376fcDpDpuRect;
 
 typedef struct {
@@ -1127,6 +1128,11 @@ int tb376fc_dp_handle_irq_hpd(
     const Tb376fcDpMmioOps *mmio,
     Tb376fcDpController *ctrl,
     bool *outRetrained);
+int tb376fc_dp_switch_active_mode(
+    Tb376fcDpController *ctrl,
+    const Tb376fcDpTimingMode *newMode,
+    const Tb376fcDpMmioOps *mmio,
+    bool keepIdleForDpu);
 
 // DisplayPort 1.4 Audio Engine (LPCM & HBR over dp_link 0x0af55000 SDP — 0 speaker codec impact)
 int tb376fc_dp_audio_calc_timing(
@@ -1149,6 +1155,8 @@ int tb376fc_dp_tpg_enable(const Tb376fcDpMmioOps *mmio, const Tb376fcDpTimingMod
 int tb376fc_dp_tpg_disable(const Tb376fcDpMmioOps *mmio);
 
 int tb376fc_dp_dpu_plan_topology(uint32_t width, uint32_t height, Tb376fcDpDpuTopology *outTopo);
+bool tb376fc_dp_dpu_format_regs(uint32_t fourcc, uint32_t *outSrcFormat, uint32_t *outUnpackPat);
+bool tb376fc_dp_mode_is_scanout_capable(const Tb376fcDpTimingMode *mode, uint32_t maxWidthCap);
 int tb376fc_dp_dpu_configure_pipeline(
     const Tb376fcDpMmioOps *mmio,
     const Tb376fcDpTimingMode *mode,
@@ -1196,6 +1204,10 @@ int tb376fc_dp_process_altmode_event(
 // ============================================================================
 #define TB376FC_DP_EXT_FMT_BGRA8888        UINT32_C(0x42475241) // 'BGRA'
 #define TB376FC_DP_EXT_FMT_BGRX8888        UINT32_C(0x26424741) // '&BGA'
+#define TB376FC_DP_EXT_FMT_BGRX_LIN        UINT32_C(0x42475258) // 'BGRX'
+#define TB376FC_DP_EXT_FMT_RGBA8888        UINT32_C(0x52474241) // 'RGBA'
+#define TB376FC_DP_EXT_FMT_RGBA_SHIM       UINT32_C(0x26524741) // '&RGA'
+#define TB376FC_DP_EXT_FMT_RGBX8888        UINT32_C(0x52474258) // 'RGBX'
 #define TB376FC_DP_EXT_MAX_PAGES_PER_SLOT  UINT32_C(8192)       // 32 MiB / 4 KiB
 #define TB376FC_DP_EXT_VALIDATED_SLOTS     UINT32_C(8)
 #define TB376FC_DP_EXT_DRAIN_MAX_ITERS     UINT32_C(32)
@@ -1294,6 +1306,7 @@ typedef struct {
     uint32_t             activeDstW;
     uint32_t             activeDstH;
     uint32_t             activeBgColor;
+    uint32_t             activeFormat;     // Currently programmed DPU SSPP pixel format FourCC
     uint32_t             lastRejectReason;
 } Tb376fcDpExtDisplayState;
 
@@ -1332,6 +1345,21 @@ int tb376fc_dp_ext_disp_set_digital_out_mode(
     const Tb376fcDpEdidInfo *edid,
     uint32_t colorId,
     uint32_t timingId);
+int tb376fc_dp_ext_disp_prepare_mode_switch(
+    Tb376fcDpExtDisplayState *st,
+    const Tb376fcDpDpuTopology *prevTopo,
+    const Tb376fcDpMmioOps *mmio,
+    const Tb376fcDpExtCb2Ops *cb2);
+uint32_t tb376fc_dp_ext_mode_score(const Tb376fcDpTimingMode *mode, uint32_t index);
+uint32_t tb376fc_dp_ext_filter_publishable_modes(
+    const Tb376fcDpEdidInfo *edid,
+    uint32_t linkRateKhz,
+    uint8_t laneCount,
+    bool filterLink,
+    Tb376fcDpTimingMode *outModes,
+    uint32_t maxOut,
+    uint32_t *outNativeW,
+    uint32_t *outNativeH);
 int tb376fc_dp_ext_disp_get_digital_out_block(
     const Tb376fcDpExtDisplayState *st,
     uint32_t blockType,
@@ -1391,16 +1419,21 @@ bool tb376fc_dp_ext_latch_is_complete(const Tb376fcDpExtLatchCheck *chk);
 bool tb376fc_dp_ext_disp_is_active(const Tb376fcDpExtDisplayState *st);
 uint32_t tb376fc_dp_ext_is_active(void);
 
-// Test-Only Fail-Closed Diagnostics: tb376fc-rot-diag=1 & tb376fc-dp-sim=1 (NEVER in prod!)
+// Test-Only Fail-Closed Diagnostics: tb376fc-rot-diag=1 & tb376fc-dp-sim=1..3 (NEVER in prod!)
 #define TB376FC_DP_ROT_DIAG_OFF     UINT32_C(0)
 #define TB376FC_DP_ROT_DIAG_ON      UINT32_C(1)
 #define TB376FC_DP_SIM_OFF          UINT32_C(0)
 #define TB376FC_DP_SIM_ON           UINT32_C(1)
 #define TB376FC_DP_SIM_ROT_AUTO     UINT32_C(2)
+#define TB376FC_DP_SIM_EXT_DESKTOP  UINT32_C(3)
 #define TB376FC_DP_SIM_DELAY_MS     UINT32_C(25000)
 #define TB376FC_DP_SIM_ROT_MIN_FLIPS UINT32_C(120)
 #define TB376FC_DP_SAMPLE_GRID_DIM  UINT32_C(8)
 #define TB376FC_DP_SAMPLE_GRID_N    UINT32_C(64)
+
+#define TB376FC_DP_EXT_COMP_NONE            UINT32_C(0)
+#define TB376FC_DP_EXT_COMP_MIRROR_PILLARBOX UINT32_C(1)
+#define TB376FC_DP_EXT_COMP_EXTENDED_FULL   UINT32_C(2)
 
 typedef struct {
     uint32_t crc32;
@@ -1409,12 +1442,45 @@ typedef struct {
     uint32_t centerPixel;
 } Tb376fcDpSampleHash;
 
+typedef struct {
+    uint64_t surfaceKey;
+    uint32_t width;
+    uint32_t height;
+    uint32_t strideBytes;
+    uint32_t format;
+    uint32_t dispW;
+    uint32_t dispH;
+    uint32_t dstX;
+    uint32_t dstY;
+    uint32_t dstW;
+    uint32_t dstH;
+    uint32_t crc32;
+    uint32_t nonBlack;
+    uint32_t flips;
+} Tb376fcDpSurfaceSnapshot;
+
+typedef struct {
+    bool     distinctSurface;
+    bool     distinctGeometry;
+    bool     fullCanvasExt;
+    bool     distinctPixels;
+    uint32_t modeKind; // TB376FC_DP_EXT_COMP_*
+} Tb376fcDpExtCompVerdict;
+
 uint32_t tb376fc_dp_resolve_rot_diag(bool hasBootArg, uint32_t bootArgVal);
 uint32_t tb376fc_dp_resolve_sim_mode(bool hasBootArg, uint32_t bootArgVal, Tb376fcDpStage stage);
 void tb376fc_dp_fill_sim_2560x1440_mode(
     Tb376fcDpEdidInfo *outEdid,
     Tb376fcDpTimingMode *outMode,
     Tb376fcDpDpuTopology *outTopo);
+void tb376fc_dp_fill_sim_ext_desktop_edid(
+    Tb376fcDpEdidInfo *outEdid,
+    Tb376fcDpTimingMode *outMode,
+    Tb376fcDpDpuTopology *outTopo);
+void tb376fc_dp_ext_classify_composition(
+    const Tb376fcDpSurfaceSnapshot *extSnap,
+    const Tb376fcDpSurfaceSnapshot *fb0Snap,
+    Tb376fcDpExtCompVerdict *outVerdict);
 uint32_t tb376fc_dp_crc32_update_word(uint32_t crc, uint32_t word);
 bool tb376fc_dp_sample_grid_offset(
     uint32_t strideBytes,
@@ -1431,9 +1497,10 @@ void tb376fc_dp_sample_bgra_hash(
     Tb376fcDpSampleHash *out);
 
 // ============================================================================
-// Weak Cross-Track Hook (Exported post-by NativeLegacyDisplay)
+// Weak Cross-Track Hooks (Exported by NativeLegacyDisplay)
 // ============================================================================
 int tb376fc_dpu_cb2_map_ext(uint32_t slot, const uint64_t *pages, uint32_t count);
+void tb376fc_disp0_surface_snapshot(uint64_t *outSurfKey, uint32_t outMeta[8]);
 
 // ============================================================================
 // XNU Lifecycle & Exported Telemetry Globals (Minimal __DATA footprint)
@@ -1488,6 +1555,8 @@ typedef struct {
     uint32_t              resumeFailCount;
 } Tb376fcDpPmContext;
 
+#define TB376FC_DP_PM_WAIT_INDEFINITE UINT32_C(0xFFFFFFFF)
+
 bool tb376fc_dp_pm_resolve_enabled(bool hasArg, uint32_t rawArg, Tb376fcDpStage stage);
 void tb376fc_dp_pm_init(Tb376fcDpPmContext *pm, bool enabled);
 void tb376fc_dp_pm_note_attach(
@@ -1496,12 +1565,53 @@ void tb376fc_dp_pm_note_attach(
     bool panelPowered);
 bool tb376fc_dp_pm_note_disconnect(Tb376fcDpPmContext *pm, bool *outWasSuspended);
 void tb376fc_dp_pm_set_ext_power(Tb376fcDpPmContext *pm, bool wantOn);
+typedef enum {
+    TB376FC_DP_LINK_RECFG_RUN_HW    = 0,
+    TB376FC_DP_LINK_RECFG_SIM_OK    = 1,
+    TB376FC_DP_LINK_RECFG_NOT_READY = 2
+} Tb376fcDpLinkRecfgDecision;
+
+typedef struct {
+    bool needExtReconnect;
+    bool resumeDpAudio;
+    bool disconnectDpAudio;
+} Tb376fcDpIrqHpdPostPlan;
+
+bool tb376fc_dp_modes_equal(
+    const Tb376fcDpTimingMode *a,
+    const Tb376fcDpTimingMode *b);
+Tb376fcDpLinkRecfgDecision tb376fc_dp_plan_link_reconfig(
+    bool simModeEnabled,
+    bool ctrlActive,
+    bool evtBusy,
+    bool linkTrained,
+    bool pmEnabled,
+    Tb376fcDpPmState pmState,
+    bool hasLinkLock);
+void tb376fc_dp_plan_irq_hpd_post(
+    int hpdRc,
+    bool ctrlActive,
+    bool linkTrained,
+    bool modeChanged,
+    uint32_t dpAudioMode,
+    Tb376fcDpIrqHpdPostPlan *outPlan);
+bool tb376fc_dp_pm_resume_needs_mode_resync(
+    const Tb376fcDpTimingMode *preSleepMode,
+    const Tb376fcDpTimingMode *postResumeMode);
+bool tb376fc_dp_pm_should_read_mdp_clk(
+    bool panelPowered,
+    uint32_t s2idleState);
 bool tb376fc_dp_pm_is_mdp_clk_awake(const Tb376fcDpMmioOps *mmio);
 Tb376fcDpPmAction tb376fc_dp_pm_plan_next(
     const Tb376fcDpPmContext *pm,
     bool panelPowered,
     uint32_t s2idleState,
     bool mdpClkAwake);
+uint32_t tb376fc_dp_pm_worker_wait_ms(
+    Tb376fcDpPmState state,
+    bool panelPowered,
+    bool deferredPlugPending);
+void tb376fc_dp_pm_notify_display_power(void);
 int tb376fc_dp_pm_probe_sink_fast(
     const Tb376fcDpMmioOps *mmio,
     uint8_t *outDpcdRev);
