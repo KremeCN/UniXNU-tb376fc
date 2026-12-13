@@ -2012,6 +2012,9 @@ int a825CoreStartLocked(void) {
     gA825.nextFence = 1u;
     gA825.observedFence = 0u;
     gA825.nextHandle = 16u;
+    uint32_t nextSessionGen = gA825.sessionGen + 1u;
+    if (nextSessionGen == 0u) nextSessionGen = 1u;
+    gA825.sessionGen = nextSessionGen;
     gA825.started = true;
     IOLog("[tb376fc-a825-kmd] PERSISTENT ONLINE hw=0x%08x bin=0x%03x gmu=(0x%08x,0x%08x) zap=%u/%d secCtrl=0x%08x rptr=%u/%u pt=%u/%u\n",
           gA825.hwId, gA825.speedBin, gA825.gmuVer0, gA825.gmuVer2,
@@ -2163,10 +2166,10 @@ int a825CoreStopLocked(void) {
     gA825.ovfBytes = 0ull;
     if (gA825.grave) {
         for (uint32_t i = 0u; i < gA825.graveCount; ++i) {
+            if (wasStarted && gA825.cb0Ok && gA825.grave[i].bytes > 0ull) {
+                a825PtUnmapRange4k(gA825.gfxL0, gA825.grave[i].iova, static_cast<size_t>(gA825.grave[i].bytes));
+            }
             if (gA825.grave[i].desc) {
-                if (wasStarted && gA825.cb0Ok) {
-                    a825PtUnmapRange4k(gA825.gfxL0, gA825.grave[i].iova, static_cast<size_t>(gA825.grave[i].bytes));
-                }
                 (void)gA825.grave[i].desc->complete();
                 gA825.grave[i].desc->release();
             }
@@ -2200,9 +2203,12 @@ int a825CoreStopLocked(void) {
     }
     tb376fcA825ZeroBytes(&gA825.ptPool, sizeof(gA825.ptPool));
     a825FreeDma(&gA825.gfxBuf);
+    gA825.rb0 = nullptr;
+    gA825.scratch = nullptr;
     a825FreeDma(&gA825.gmuBuf);
     a825FreeDma(&gA825.ptBuf);
     unmapMmioWin(&gA825.gpuSubsys);
+    gA825.smmuBase = 0u;
     unmapMmioWin(&gA825.qfprom);
     gA825.started = false; gA825.gxOn = false; gA825.oobHeld = false; gA825.ifpc.oobHeld = 0u; gA825.ifpc.slumberActive = 0u; gA825.ifpc.cxCollapsed = 0u; gA825.cacheCount = 0u; gA825.impCount = 0u; gA825.mappedCount = 0u; gA825.recovering = false;
     gA825.bootTurboActive = 0u; gA825.dcvsWakePending = 0u;

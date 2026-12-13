@@ -80,14 +80,50 @@ int main() {
     assert(!pmap_batch_needs_flush(WTHRU, INNERWBACK));
     assert(!pmap_batch_needs_flush(INNERWBACK, DEFAULT));
 
-    // 4. Graveyard reap safety (never unmap in-flight BO while started) & wait_fence fault gate
-    auto canReapGrave = [](bool started, uint32_t obs, uint32_t retireFence) -> bool {
-        return !started || static_cast<int32_t>(obs - retireFence) >= 0;
-    };
-    assert(!canReapGrave(true, 4688u, 4689u));   // in-flight while started -> MUST NOT unmap!
-    assert(canReapGrave(true, 4689u, 4689u));    // retired -> safe to unmap!
-    assert(canReapGrave(true, 4695u, 4689u));    // past retired -> safe!
-    assert(canReapGrave(false, 4688u, 4689u));   // shutdown teardown -> safe to drain all!
+    // 4. Graveyard reap safety (never unmap in-flight or two-phase reserved BO) & wait_fence fault gate
+    assert(!tb376fcA825GraveEntryCanReap(true, 4688u, 4689u, true));   // in-flight while started -> MUST NOT unmap!
+    assert(tb376fcA825GraveEntryCanReap(true, 4689u, 4689u, true));    // retired + committed -> safe to unmap!
+    assert(tb376fcA825GraveEntryCanReap(true, 4695u, 4689u, true));    // past retired + committed -> safe!
+    assert(tb376fcA825GraveEntryCanReap(true, 1u, 0xFFFFFFFFu, true)); // wrap-safe retired -> safe!
+    assert(!tb376fcA825GraveEntryCanReap(true, 0xFFFFFFFFu, 1u, true));// wrap-safe in-flight -> MUST NOT unmap!
+    assert(tb376fcA825GraveEntryCanReap(false, 4688u, 4689u, true));   // shutdown teardown + committed -> safe!
+    // Two-phase reserved entry (hasDesc=false) MUST NEVER be reaped before commit attaches desc!
+    assert(!tb376fcA825GraveEntryCanReap(true, 4689u, 4689u, false));
+    assert(!tb376fcA825GraveEntryCanReap(true, 9999u, 4689u, false));
+    assert(!tb376fcA825GraveEntryCanReap(false, 9999u, 4689u, false));
+
+    // Two-phase graveyard range overlap checks (prevents concurrent BoMap from reusing reserved IOVA)
+    assert(tb376fcA825GraveRangeOverlaps(0x20000000ull, 0x10000ull, 0x20000000ull, 0x10000ull));
+    assert(tb376fcA825GraveRangeOverlaps(0x20000000ull, 0x10000ull, 0x2000f000ull, 0x10000ull));
+    assert(!tb376fcA825GraveRangeOverlaps(0x20000000ull, 0x10000ull, 0x20010000ull, 0x10000ull));
+    assert(!tb376fcA825GraveRangeOverlaps(0x20010000ull, 0x10000ull, 0x20000000ull, 0x10000ull));
+    assert(!tb376fcA825GraveRangeOverlaps(0x20000000ull, 0ull, 0x20000000ull, 0x10000ull));
+    assert(tb376fcA825GraveRangeOverlaps(UINT64_MAX - 0x100ull, 0x1000ull, 0x20000000ull, 0x1000ull));
+
+    // Deferred graveyard commit FSM: saturation reap+retry, full fence wait, and never-unmap-unretired pin gate
+    assert(tb376fcA825DecideGraveCommit(false, true, true, 512u, 512u, false, false) == kA825GraveCommitCompleteOnly);
+    assert(tb376fcA825DecideGraveCommit(false, false, false, 0u, 512u, false, false) == kA825GraveCommitCompleteOnly);
+    assert(tb376fcA825DecideGraveCommit(true, false, true, 512u, 512u, false, false) == kA825GraveCommitUnmapRelease);
+    assert(tb376fcA825DecideGraveCommit(true, true, true, 512u, 512u, false, false) == kA825GraveCommitAttachReserved);
+    assert(tb376fcA825DecideGraveCommit(true, true, false, 511u, 512u, false, false) == kA825GraveCommitInsertDirect);
+    assert(tb376fcA825DecideGraveCommit(true, true, false, 512u, 512u, false, false) == kA825GraveCommitReapAndRetry);
+    assert(tb376fcA825DecideGraveCommit(true, true, false, 511u, 512u, true, false) == kA825GraveCommitInsertDirect);
+    assert(tb376fcA825DecideGraveCommit(true, true, false, 512u, 512u, true, false) == kA825GraveCommitWaitFullFence);
+    assert(tb376fcA825DecideGraveCommit(true, false, false, 512u, 512u, true, true) == kA825GraveCommitUnmapRelease);
+    assert(tb376fcA825DecideGraveCommit(true, true, false, 511u, 512u, true, true) == kA825GraveCommitInsertDirect);
+    assert(tb376fcA825DecideGraveCommit(true, true, false, 512u, 512u, true, true) == kA825GraveCommitPinUnretired);
+    // Session-generation & vanished-reservation guard across GPU stop+restart:
+    // - Matching session with live reserved slot behaves normally (attach or unmap).
+    assert(tb376fcA825DecideGraveCommitForSession(true, 2u, 2u, 7u, true, true, 10u, 512u, false, false) == kA825GraveCommitAttachReserved);
+    assert(tb376fcA825DecideGraveCommitForSession(true, 2u, 2u, 7u, false, true, 10u, 512u, false, false) == kA825GraveCommitUnmapRelease);
+    // - Stop+restart (sessionGen advanced 1 -> 2): NEVER unmap or insert into new session's gfxL0/grave[]!
+    assert(tb376fcA825DecideGraveCommitForSession(true, 2u, 1u, 7u, false, false, 0u, 512u, false, false) == kA825GraveCommitCompleteOnly);
+    assert(tb376fcA825DecideGraveCommitForSession(true, 2u, 1u, 7u, true, false, 0u, 512u, false, false) == kA825GraveCommitCompleteOnly);
+    assert(tb376fcA825DecideGraveCommitForSession(true, 2u, 1u, 0u, false, false, 0u, 512u, false, false) == kA825GraveCommitCompleteOnly);
+    assert(tb376fcA825DecideGraveCommitForSession(true, 2u, 1u, 0u, true, false, 0u, 512u, false, false) == kA825GraveCommitCompleteOnly);
+    // - Vanished reserved slot (graveToken != 0 && !hasReservedSlot) ALWAYS completes without touching gfxL0/grave[].
+    assert(tb376fcA825DecideGraveCommitForSession(true, 2u, 2u, 7u, false, false, 0u, 512u, false, false) == kA825GraveCommitCompleteOnly);
+    assert(tb376fcA825DecideGraveCommitForSession(true, 2u, 2u, 7u, true, false, 0u, 512u, false, false) == kA825GraveCommitCompleteOnly);
     auto isRealFenceFault = [](uint32_t timeoutMs, uint32_t cb0Fsr) -> bool {
         return (timeoutMs >= 1000u) || ((cb0Fsr & ~0x400u) != 0u);
     };

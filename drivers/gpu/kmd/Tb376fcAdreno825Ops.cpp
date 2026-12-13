@@ -80,6 +80,9 @@ static inline uint32_t readFenceFastUnlocked(void) {
 }
 
 static uint32_t readObservedFenceLocked(void) {
+    if (!gA825.started || !gA825.gfxBuf.virt || !gA825.scratch) {
+        return __atomic_load_n(&gA825.observedFence, __ATOMIC_RELAXED);
+    }
     return readFenceFastUnlocked();
 }
 
@@ -1019,17 +1022,19 @@ int a825BoMapForClientEx(
         IOLockUnlock(gA825.lock);
         return -4;
     }
-    // Drain any overlapping graveyard entries AND wait for in-flight client work before
-    // remapping an already-mapped BO (never unmap an active IOVA while GPU work is in flight).
+    // Drain any overlapping graveyard entries (including two-phase reserved detach slots)
+    // AND wait for in-flight client work before remapping an already-mapped BO.
     for (uint32_t waitTry = 0u; ; ++waitTry) {
         bool hasOvlp = false;
+        bool hasReservedOvlp = false;
         uint32_t waitF = 0u;
         const uint32_t obs = readObservedFenceLocked();
         if (gA825.grave && gA825.graveCount > 0u) {
             for (uint32_t gi = 0u; gi < gA825.graveCount; ++gi) {
                 const A825GraveEntry &ge = gA825.grave[gi];
-                if (ge.iova < iova + mapBytes && iova < ge.iova + ge.bytes) {
+                if (tb376fcA825GraveRangeOverlaps(ge.iova, ge.bytes, iova, mapBytes)) {
                     hasOvlp = true;
+                    if (ge.desc == nullptr) hasReservedOvlp = true;
                     if (tb376fcA825FenceNeedsWait(obs, ge.retireFence)) {
                         if (waitF == 0u || static_cast<int32_t>(ge.retireFence - waitF) > 0) waitF = ge.retireFence;
                     }
@@ -1037,11 +1042,15 @@ int a825BoMapForClientEx(
             }
         }
         if (hasOvlp) {
-            if (waitTry >= 8u) { IOLockUnlock(gA825.lock); return -7; }
+            const uint32_t maxWaitTries = hasReservedOvlp ? 64u : 8u;
+            if (waitTry >= maxWaitTries) { IOLockUnlock(gA825.lock); return -7; }
             IOLockUnlock(gA825.lock);
             if (waitF != 0u) {
                 __atomic_fetch_add(&gA825.wGraveOvlp, 1u, __ATOMIC_RELAXED);
                 if (tb376fc_a825_wait_fence(waitF, 1000u, nullptr) != 0) return -7;
+            } else if (hasReservedOvlp) {
+                // Fence already retired; yield briefly while concurrent BoFree finishes teardownDescriptorMappings + commit.
+                IOSleep(1);
             }
             a825ReapGraveyard(false);
             IOLockLock(gA825.lock);
@@ -1259,7 +1268,7 @@ void a825ReapGraveyard(bool forceAll) {
         uint32_t i = 0u;
         while (i < gA825.graveCount && reaped < 64u) {
             const A825GraveEntry &ge = gA825.grave[i];
-            if (!gA825.started || static_cast<int32_t>(obs - ge.retireFence) >= 0) {
+            if (tb376fcA825GraveEntryCanReap(gA825.started, obs, ge.retireFence, ge.desc != nullptr)) {
                 if (gA825.started && gA825.cb0Ok && ge.bytes > 0ull) {
                     a825PtUnmapRange4k(gA825.gfxL0, ge.iova, static_cast<size_t>(ge.bytes));
                 }
@@ -1348,16 +1357,25 @@ int a825BoDetachForClientEx(uint64_t handle, uint32_t ownerClientId, IOMemoryDes
                         a825MappedListRemoveLocked(static_cast<uint32_t>(ix));
                         a825ImpListRemoveLocked(static_cast<uint32_t>(ix));
                         tb376fcA825ZeroBytes(&s, sizeof(s));
-                        if (outDef && outDesc) {
-                            // Defer graveyard publication until caller finishes teardownDescriptorMappings(d)
-                            // so a825ReapGraveyard cannot complete() d while a client CPU mapping is still open.
-                            outDef->kind  = kA825BoDeferGraveyard;
-                            outDef->fence = lastF;
-                            outDef->iova  = sIova;
-                            outDef->bytes = sBytes;
+                        if (d && outDef && outDesc) {
+                            // Reserve the graveyard IOVA slot BEFORE unlocking so concurrent BoMap
+                            // always sees the overlap while caller runs teardownDescriptorMappings(d).
+                            // desc stays nullptr until a825BoCommitDeferred() so a825ReapGraveyard
+                            // cannot complete() d while a client CPU mapping is still open.
+                            uint32_t tok = ++gA825.graveTokenSeq;
+                            if (tok == 0u) tok = ++gA825.graveTokenSeq;
+                            gA825.grave[gA825.graveCount++] = { nullptr, sIova, sBytes, lastF, tok };
+                            gA825.graveBytes += sBytes;
+                            __atomic_fetch_add(&gA825.wGraveDef, 1u, __ATOMIC_RELAXED);
+                            outDef->kind       = kA825BoDeferGraveyard;
+                            outDef->fence      = lastF;
+                            outDef->graveToken = tok;
+                            outDef->sessionGen = gA825.sessionGen;
+                            outDef->iova       = sIova;
+                            outDef->bytes      = sBytes;
                             *outDesc = d;
                         } else {
-                            gA825.grave[gA825.graveCount++] = { d, sIova, sBytes, lastF };
+                            gA825.grave[gA825.graveCount++] = { d, sIova, sBytes, lastF, 0u };
                             gA825.graveBytes += sBytes;
                             __atomic_fetch_add(&gA825.wGraveDef, 1u, __ATOMIC_RELAXED);
                             if (outDesc && d) { d->retain(); *outDesc = d; }
@@ -1425,6 +1443,7 @@ int a825BoDetachForClientEx(uint64_t handle, uint32_t ownerClientId, IOMemoryDes
                     outDef->spanCount     = sp16;
                     outDef->ownerClientId = static_cast<uint16_t>(s.ownerClientId);
                     outDef->ownerPid      = cPid;
+                    outDef->sessionGen    = gA825.sessionGen;
                     outDef->bytes         = s.bytes;
                     deferOvf = true;
                 } else {
@@ -1478,33 +1497,98 @@ void a825BoCommitDeferred(IOMemoryDescriptor *d, const A825BoDeferred *def) {
         return;
     }
     if (def->kind == kA825BoDeferGraveyard) {
+        auto findReservedLocked = [&]() -> int {
+            if (!gA825.grave || def->graveToken == 0u) return -1;
+            for (uint32_t gi = 0u; gi < gA825.graveCount; ++gi) {
+                if (gA825.grave[gi].desc == nullptr && gA825.grave[gi].token == def->graveToken) {
+                    return static_cast<int>(gi);
+                }
+            }
+            return -1;
+        };
+        bool didReap = false;
+        bool didWait = false;
         IOLockLock(gA825.lock);
-        if (gA825.started && gA825.grave && gA825.graveCount < kA825MaxGrave &&
-            tb376fcA825FenceNeedsWait(readObservedFenceLocked(), def->fence)) {
-            gA825.grave[gA825.graveCount++] = { d, def->iova, def->bytes, def->fence };
-            gA825.graveBytes += def->bytes;
-            __atomic_fetch_add(&gA825.wGraveDef, 1u, __ATOMIC_RELAXED);
+        for (;;) {
+            const int rIdx = findReservedLocked();
+            const bool needsWait = gA825.started &&
+                tb376fcA825FenceNeedsWait(readObservedFenceLocked(), def->fence);
+            const uint32_t gCnt = gA825.grave ? gA825.graveCount : kA825MaxGrave;
+            const A825GraveCommitAction act = tb376fcA825DecideGraveCommitForSession(
+                gA825.started, gA825.sessionGen, def->sessionGen, def->graveToken,
+                needsWait, (rIdx >= 0), gCnt, kA825MaxGrave, didReap, didWait);
+            if (act == kA825GraveCommitCompleteOnly) {
+                if (rIdx >= 0 && gA825.grave) {
+                    const uint64_t rBytes = gA825.grave[rIdx].bytes;
+                    if (gA825.graveBytes >= rBytes) gA825.graveBytes -= rBytes;
+                    else gA825.graveBytes = 0ull;
+                    gA825.grave[rIdx] = gA825.grave[--gA825.graveCount];
+                }
+                IOLockUnlock(gA825.lock);
+                (void)d->complete();
+                d->release();
+                return;
+            }
+            if (act == kA825GraveCommitAttachReserved) {
+                gA825.grave[rIdx].desc = d;
+                IOLockUnlock(gA825.lock);
+                return;
+            }
+            if (act == kA825GraveCommitInsertDirect) {
+                gA825.grave[gA825.graveCount++] = { d, def->iova, def->bytes, def->fence, 0u };
+                gA825.graveBytes += def->bytes;
+                __atomic_fetch_add(&gA825.wGraveDef, 1u, __ATOMIC_RELAXED);
+                IOLockUnlock(gA825.lock);
+                return;
+            }
+            if (act == kA825GraveCommitReapAndRetry) {
+                didReap = true;
+                IOLockUnlock(gA825.lock);
+                __atomic_fetch_add(&gA825.wGraveForce, 1u, __ATOMIC_RELAXED);
+                a825ReapGraveyard(true);
+                IOLockLock(gA825.lock);
+                continue;
+            }
+            if (act == kA825GraveCommitWaitFullFence) {
+                didWait = true;
+                IOLockUnlock(gA825.lock);
+                const int wRc = tb376fc_a825_wait_fence(def->fence, 1500u, nullptr);
+                if (wRc != 0) {
+                    a825ReapGraveyard(false);
+                }
+                IOLockLock(gA825.lock);
+                continue;
+            }
+            if (act == kA825GraveCommitPinUnretired) {
+                // Fence did NOT retire even after full wait and graveyard remains full:
+                // NEVER unmap SMMU PTEs or release pages of a still-live GPU BO!
+                IOLog("[tb376fc-a825-kmd] WARN: deferred BO iova=0x%llx fence=%u unretired after wait; pinning to avoid SMMU fault/UAF\n",
+                      static_cast<unsigned long long>(def->iova), def->fence);
+                IOLockUnlock(gA825.lock);
+                return;
+            }
+            // kA825GraveCommitUnmapRelease: fence retired -> remove reserved slot, unmap PTEs, release d.
+            if (rIdx >= 0 && gA825.grave) {
+                const uint64_t rBytes = gA825.grave[rIdx].bytes;
+                if (gA825.graveBytes >= rBytes) gA825.graveBytes -= rBytes;
+                else gA825.graveBytes = 0ull;
+                gA825.grave[rIdx] = gA825.grave[--gA825.graveCount];
+            }
+            if (gA825.started && gA825.ptBuf.virt && gA825.cb0Ok) {
+                a825PtUnmapRange4k(gA825.gfxL0, def->iova, static_cast<size_t>(def->bytes));
+                a825SmmuTlbSyncCb0();
+            }
             IOLockUnlock(gA825.lock);
+            (void)d->complete();
+            d->release();
             return;
         }
-        if (gA825.started && tb376fcA825FenceNeedsWait(readObservedFenceLocked(), def->fence)) {
-            IOLockUnlock(gA825.lock);
-            (void)a825SilentWaitFence(def->fence, 50u);
-            IOLockLock(gA825.lock);
-        }
-        if (gA825.started && gA825.ptBuf.virt) {
-            a825PtUnmapRange4k(gA825.gfxL0, def->iova, static_cast<size_t>(def->bytes));
-            a825SmmuTlbSyncCb0();
-        }
-        IOLockUnlock(gA825.lock);
-        (void)d->complete();
-        d->release();
-        return;
     }
     if (def->kind == kA825BoDeferOverflow) {
         bool parked = false;
         IOLockLock(gA825.lock);
-        if (gA825.started && def->ownerClientId != 0u && def->ownerClientId <= kV8MaxClients &&
+        if (gA825.started && def->sessionGen == gA825.sessionGen &&
+            def->ownerClientId != 0u && def->ownerClientId <= kV8MaxClients &&
             gA825.clientOwnerPid[def->ownerClientId] == def->ownerPid &&
             tb376fcA825CanParkOverflow(def->bytes, gA825.ovfCount, gA825.ovfBytes)) {
             for (uint32_t oi = 0u; oi < kA825MaxOverflow; ++oi) {
@@ -2192,7 +2276,13 @@ int tb376fc_a825_wait_fence(uint32_t targetFence, uint32_t timeoutMs, uint32_t *
         return -3;
     }
     IOLockLock(gA825.lock);
-    const uint32_t cb0 = (gA825.smmuBase && !gA825.ifpc.cxCollapsed) ? a825Rd32(gA825.smmuBase, gA825.cb0Off + 0x58u) : 0x400u;
+    if (!tb376fcA825WaitFenceTimeoutCanInspect(
+            gA825.started, gA825.smmuBase, gA825.gfxBuf.virt, gA825.scratch)) {
+        IOLockUnlock(gA825.lock);
+        if (outObserved) *outObserved = obs;
+        return -2;
+    }
+    const uint32_t cb0 = (!gA825.ifpc.cxCollapsed) ? a825Rd32(gA825.smmuBase, gA825.cb0Off + 0x58u) : 0x400u;
     const bool isRealFault = (timeoutMs >= 1000u) || ((cb0 & ~0x600u) != 0u);
     if (!isRealFault) {
         IOLockUnlock(gA825.lock);

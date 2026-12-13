@@ -641,9 +641,85 @@ struct A825BoDeferred {
     uint16_t pad1;
     uint32_t ownerPid;
     uint32_t fence;
+    uint32_t graveToken;
+    uint32_t sessionGen;
     uint64_t iova;
     uint64_t bytes;
 };
+
+enum A825GraveCommitAction : uint8_t {
+    kA825GraveCommitCompleteOnly   = 0u,
+    kA825GraveCommitAttachReserved = 1u,
+    kA825GraveCommitInsertDirect   = 2u,
+    kA825GraveCommitReapAndRetry   = 3u,
+    kA825GraveCommitWaitFullFence  = 4u,
+    kA825GraveCommitPinUnretired   = 5u,
+    kA825GraveCommitUnmapRelease   = 6u,
+};
+
+static inline bool tb376fcA825GraveRangeOverlaps(
+    uint64_t aIova,
+    uint64_t aBytes,
+    uint64_t bIova,
+    uint64_t bBytes) {
+    if (aBytes == 0ull || bBytes == 0ull) return false;
+    if (aIova > UINT64_MAX - aBytes || bIova > UINT64_MAX - bBytes) return true;
+    return (aIova < bIova + bBytes) && (bIova < aIova + aBytes);
+}
+
+static inline bool tb376fcA825GraveEntryCanReap(
+    bool started,
+    uint32_t observedFence,
+    uint32_t retireFence,
+    bool hasDesc) {
+    if (!hasDesc) return false;
+    return !started || tb376fcA825FenceReached(observedFence, retireFence);
+}
+
+static inline A825GraveCommitAction tb376fcA825DecideGraveCommit(
+    bool started,
+    bool fenceNeedsWait,
+    bool hasReservedSlot,
+    uint32_t graveCount,
+    uint32_t maxGrave,
+    bool alreadyReaped,
+    bool alreadyWaited) {
+    if (!started) return kA825GraveCommitCompleteOnly;
+    if (!fenceNeedsWait) return kA825GraveCommitUnmapRelease;
+    if (hasReservedSlot) return kA825GraveCommitAttachReserved;
+    if (graveCount < maxGrave) return kA825GraveCommitInsertDirect;
+    if (!alreadyReaped) return kA825GraveCommitReapAndRetry;
+    if (!alreadyWaited) return kA825GraveCommitWaitFullFence;
+    return kA825GraveCommitPinUnretired;
+}
+
+static inline A825GraveCommitAction tb376fcA825DecideGraveCommitForSession(
+    bool started,
+    uint32_t curSessionGen,
+    uint32_t defSessionGen,
+    uint32_t defGraveToken,
+    bool fenceNeedsWait,
+    bool hasReservedSlot,
+    uint32_t graveCount,
+    uint32_t maxGrave,
+    bool alreadyReaped,
+    bool alreadyWaited) {
+    // Reject deferred commits from a prior stop/restart GPU session (or whose reserved
+    // graveyard slot was cleared) so stale IOVAs never unmap or enter a new session's gfxL0.
+    if (!started || defSessionGen != curSessionGen || (defGraveToken != 0u && !hasReservedSlot)) {
+        return kA825GraveCommitCompleteOnly;
+    }
+    return tb376fcA825DecideGraveCommit(
+        started, fenceNeedsWait, hasReservedSlot, graveCount, maxGrave, alreadyReaped, alreadyWaited);
+}
+
+static inline bool tb376fcA825WaitFenceTimeoutCanInspect(
+    bool started,
+    uintptr_t smmuBase,
+    const void *gfxBufVirt,
+    const volatile uint32_t *scratch) {
+    return started && (smmuBase != 0u) && (gfxBufVirt != nullptr) && (scratch != nullptr);
+}
 
 static inline bool tb376fcA825CanDecrementBusyClean(
     bool slotInUse,
@@ -754,7 +830,9 @@ struct A825GraveEntry {
     uint64_t iova;
     uint64_t bytes;
     uint32_t retireFence;
+    uint32_t token;  // Non-zero while reserved by two-phase detach->commit (+0 B size)
 };
+static_assert(sizeof(A825GraveEntry) == 32u, "Keep A825GraveEntry 32 B");
 
 // Overflow slot state (repacked to exact 32 B -> +0 B __DATA!)
 struct A825OverflowSlot {
@@ -907,6 +985,8 @@ struct A825CoreState {
     bool asyncFree;
     A825GraveEntry *grave;
     uint32_t graveCount;
+    uint32_t graveTokenSeq;  // Reuses alignment pad before graveBytes (+0 B __DATA)
+    uint32_t sessionGen;     // Monotonic GPU start generation (guards deferred BO commits)
     uint64_t graveBytes;
     uint32_t wGraveDef, wGraveReap, wGraveOvlp, wGraveForce;
     bool hwCtrReady;

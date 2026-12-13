@@ -2565,13 +2565,22 @@ static void a825DcvsEntry(void *, wait_result_t) {
     (void)thread_terminate(current_thread());
 }
 
+static IOLock *a825EnsureLock(IOLock **slot) {
+    if (!slot) return nullptr;
+    if (IOLock *cur = __atomic_load_n(slot, __ATOMIC_ACQUIRE)) return cur;
+    IOLock *fresh = IOLockAlloc();
+    if (!fresh) return nullptr;
+    IOLock *expected = nullptr;
+    if (__atomic_compare_exchange_n(slot, &expected, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        return fresh;
+    }
+    IOLockFree(fresh);
+    return expected;
+}
+
 static void a825InitGpuDcvs(void) {
     if (!gA825.started || !gA825.gxOn || !gA825.oobHeld) return;
-    if (!gA825.hfiLock) gA825.hfiLock = IOLockAlloc();
-    if (!__atomic_load_n(&gA825.dcvsLock, __ATOMIC_ACQUIRE)) {
-        __atomic_store_n(&gA825.dcvsLock, IOLockAlloc(), __ATOMIC_RELEASE);
-    }
-    if (!gA825.hfiLock || !__atomic_load_n(&gA825.dcvsLock, __ATOMIC_ACQUIRE)) return;
+    if (!a825EnsureLock(&gA825.hfiLock) || !a825EnsureLock(&gA825.dcvsLock)) return;
 
     // Cool DCVS live silicon self-test: 1100 MHz -> 688 MHz -> 264 MHz idle (opp=1,bw=3) -> 688 MHz
     uint32_t fwErr = 0u;
@@ -2644,10 +2653,8 @@ static void a825ProbeGpuMhzAndPreemptRo(void) {
     //    and read RBBM_PERFCTR_CP[0] (0x01b0) via CPU MMIO around each OPP test.
     uint64_t hIb = 0ull;
     void *vIb = nullptr;
-    if (!gA825.hfiLock) gA825.hfiLock = IOLockAlloc();
-    if (!__atomic_load_n(&gA825.dcvsLock, __ATOMIC_ACQUIRE)) {
-        __atomic_store_n(&gA825.dcvsLock, IOLockAlloc(), __ATOMIC_RELEASE);
-    }
+    (void)a825EnsureLock(&gA825.hfiLock);
+    (void)a825EnsureLock(&gA825.dcvsLock);
     if (tb376fc_a825_bo_alloc(65536u, 12u, &hIb, &vIb) != 0) {
         return;
     }
@@ -2782,9 +2789,7 @@ extern "C" int tb376fc_a825_publish_service_and_selftest(void) {
             agx->release();
         }
     }
-    if (!__atomic_load_n(&gA825.dcvsLock, __ATOMIC_ACQUIRE)) {
-        __atomic_store_n(&gA825.dcvsLock, IOLockAlloc(), __ATOMIC_RELEASE);
-    }
+    (void)a825EnsureLock(&gA825.dcvsLock);
     thread_t watchThr = nullptr;
     if (kernel_thread_start(addonWatchEntry, nullptr, &watchThr) == KERN_SUCCESS && watchThr) {
         thread_deallocate(watchThr);

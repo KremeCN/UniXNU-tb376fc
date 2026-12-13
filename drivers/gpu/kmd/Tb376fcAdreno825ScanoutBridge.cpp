@@ -538,7 +538,8 @@ IOReturn a825ScanoutHandoffCall(uint32_t op, task_t task, const void *in, size_t
     static volatile uint64_t sSwapSeq = 0u;
     if (op == NGP_METHOD_MODE) {
         if (inSize != 0u || !out || outSize != sizeof(NGPMode)) return kIOReturnBadArgument;
-        NGPMode m{};
+        NGPMode m;
+        tb376fcA825ZeroBytes(&m, sizeof(m));
         m.version = NGP_VERSION;
         m.format = NGP_BGRX8888;
         m.width = TB376FC_A825_SCANOUT_WIDTH;
@@ -607,7 +608,10 @@ IOReturn a825ScanoutHandoffCall(uint32_t op, task_t task, const void *in, size_t
         if (st == kIOReturnSuccess) {
             const uint64_t seq = __atomic_add_fetch(&sSwapSeq, 1u, __ATOMIC_RELAXED);
             if (out && outSize == sizeof(NGPTransfer)) {
-                NGPTransfer tr{seq, static_cast<uint64_t>(req.width) * req.height * 4u};
+                NGPTransfer tr;
+                tb376fcA825ZeroBytes(&tr, sizeof(tr));
+                tr.sequence = seq;
+                tr.bytes = static_cast<uint64_t>(req.width) * req.height * 4u;
                 tb376fcA825CopyBytes(out, &tr, sizeof(tr));
             }
             __atomic_fetch_add(&gA825.v8Diag.scanoutPresents, 1u, __ATOMIC_RELAXED);

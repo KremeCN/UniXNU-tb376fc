@@ -155,6 +155,15 @@ int main() {
     assert(!tb376fcA825SandboxGrantAllowsProc(kTb376fcA825NativeSandboxGrantProcesses, nullptr));
     assert(!tb376fcA825SandboxGrantAllowsProc(nullptr, "UVCAssistant"));
 
-    std::printf("PASS: KMD Guard (64 disjoint VA windows, UCHE_TRAP skip, cross-slot/iova0 reject, fault-recovery gate, timeout clamp, busyClean/fence/present/sandbox-grant guards) ASan+UBSan\n");
+    // 9. wait_fence timeout teardown guard: never dereference unmapped smmuBase / freed gfxBuf or scratch
+    volatile uint32_t dummyScratch = 0u;
+    uint8_t dummyGfx = 0u;
+    assert(tb376fcA825WaitFenceTimeoutCanInspect(true, 0x1000u, &dummyGfx, &dummyScratch));
+    assert(!tb376fcA825WaitFenceTimeoutCanInspect(false, 0x1000u, &dummyGfx, &dummyScratch));
+    assert(!tb376fcA825WaitFenceTimeoutCanInspect(true, 0u, &dummyGfx, &dummyScratch));
+    assert(!tb376fcA825WaitFenceTimeoutCanInspect(true, 0x1000u, nullptr, &dummyScratch));
+    assert(!tb376fcA825WaitFenceTimeoutCanInspect(true, 0x1000u, &dummyGfx, nullptr));
+
+    std::printf("PASS: KMD Guard (64 disjoint VA windows, UCHE_TRAP skip, cross-slot/iova0 reject, fault-recovery gate, timeout clamp, busyClean/fence/present/sandbox-grant/teardown guards) ASan+UBSan\n");
     return 0;
 }
