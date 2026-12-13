@@ -141,6 +141,7 @@ PROD_FORBIDDEN_TEST_KEYS: tuple[str, ...] = (
     "tb376fc-dp-audio-tone",
     "tb376fc-dp-aud-sim",
     "tb376fc-dp-sim",
+    "tb376fc-ext-disp-test",
     "tb376fc-fbcap-preclean",
     "tb376fc-e2e-probe",
     "tb376fc-cam-cbar",

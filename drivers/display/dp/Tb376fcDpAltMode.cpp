@@ -7101,6 +7101,54 @@ extern "C" uint32_t tb376fc_dp_resolve_rot_diag(bool hasBootArg, uint32_t bootAr
         : TB376FC_DP_ROT_DIAG_OFF;
 }
 
+extern "C" uint32_t tb376fc_dp_resolve_ext_disp_test(bool hasBootArg, uint32_t bootArgVal) {
+    return (hasBootArg && bootArgVal == TB376FC_DP_EXT_DISP_TEST_ON)
+        ? TB376FC_DP_EXT_DISP_TEST_ON
+        : TB376FC_DP_EXT_DISP_TEST_OFF;
+}
+
+extern "C" uint32_t tb376fc_dp_resolve_ui_identity_mask(bool hasBootArg, uint32_t bootArgVal) {
+    if (!hasBootArg) {
+        return TB376FC_DP_UI_IDENTITY_DEFAULT;
+    }
+    return bootArgVal & TB376FC_DP_UI_ID_VALID_MASK;
+}
+
+extern "C" uint32_t tb376fc_dp_ext_legacy_mfg_id(const Tb376fcDpEdidInfo *edid) {
+    if (edid && edid->rawByteCount >= 10U) {
+        const uint32_t rawId =
+            (static_cast<uint32_t>(edid->rawBytes[8]) << 8U) |
+            static_cast<uint32_t>(edid->rawBytes[9]);
+        if (rawId != 0U) {
+            return rawId;
+        }
+    }
+    if (edid &&
+        edid->manufacturerId[0] >= 'A' && edid->manufacturerId[0] <= 'Z' &&
+        edid->manufacturerId[1] >= 'A' && edid->manufacturerId[1] <= 'Z' &&
+        edid->manufacturerId[2] >= 'A' && edid->manufacturerId[2] <= 'Z') {
+        const uint32_t c0 = static_cast<uint32_t>(edid->manufacturerId[0] - 'A') + 1U;
+        const uint32_t c1 = static_cast<uint32_t>(edid->manufacturerId[1] - 'A') + 1U;
+        const uint32_t c2 = static_cast<uint32_t>(edid->manufacturerId[2] - 'A') + 1U;
+        return (c0 << 10U) | (c1 << 5U) | c2;
+    }
+    // Packed PNP ID for fallback "DPX": ('D'-64)<<10 | ('P'-64)<<5 | ('X'-64) = 0x1218
+    return UINT32_C(0x1218);
+}
+
+extern "C" void tb376fc_dp_ext_resolve_scaling_limits(
+    uint32_t uiIdMask,
+    uint32_t *outMinFrac,
+    uint32_t *outMaxScale) {
+    const bool wide = ((uiIdMask & TB376FC_DP_UI_ID_BIT_EXT_SCALE_LIMITS) != 0U);
+    if (outMinFrac) {
+        *outMinFrac = wide ? UINT32_C(4) : UINT32_C(1);
+    }
+    if (outMaxScale) {
+        *outMaxScale = wide ? UINT32_C(4) : UINT32_C(1);
+    }
+}
+
 extern "C" uint32_t tb376fc_dp_resolve_sim_mode(
     bool hasBootArg,
     uint32_t bootArgVal,
@@ -9325,14 +9373,24 @@ private:
         return (extLatchTimer == nullptr) || (extState != nullptr && extState->simMode);
     }
 
-    bool isExtRotDiagOn() {
+    void ensureExtDiagBootArgsChecked() {
         if (!extRotDiagChecked) {
             uint32_t v = 0U;
-            const bool has = PE_parse_boot_argn("tb376fc-rot-diag", &v, sizeof(v));
-            extRotDiagOn = (tb376fc_dp_resolve_rot_diag(has, v) == TB376FC_DP_ROT_DIAG_ON) ? 1U : 0U;
+            const bool hasRot = PE_parse_boot_argn("tb376fc-rot-diag", &v, sizeof(v));
+            uint8_t flags = (tb376fc_dp_resolve_rot_diag(hasRot, v) == TB376FC_DP_ROT_DIAG_ON) ? 1U : 0U;
+            uint32_t ev = 0U;
+            const bool hasExt = PE_parse_boot_argn("tb376fc-ext-disp-test", &ev, sizeof(ev));
+            if (tb376fc_dp_resolve_ext_disp_test(hasExt, ev) == TB376FC_DP_EXT_DISP_TEST_ON) {
+                flags |= 2U;
+            }
+            extRotDiagOn      = flags;
             extRotDiagChecked = 1U;
         }
-        return extRotDiagOn != 0U;
+    }
+
+    bool isExtRotDiagOn() {
+        ensureExtDiagBootArgsChecked();
+        return (extRotDiagOn & 1U) != 0U;
     }
 
     static void sampleExtMemHash(
@@ -9376,7 +9434,8 @@ private:
     }
 
     bool isExtCompDiagOn() {
-        return isExtRotDiagOn() || (extSimModeVal == TB376FC_DP_SIM_EXT_DESKTOP);
+        ensureExtDiagBootArgsChecked();
+        return (extRotDiagOn != 0U) || (extSimModeVal == TB376FC_DP_SIM_EXT_DESKTOP);
     }
 
     void logExtCompDiagLocked(
@@ -9718,12 +9777,19 @@ private:
             setProperty("IOMFBMaxSrcPixels", maxSrc);
             maxSrc->release();
         }
-        // DPU DMA_0 / DMA_1 have no QSEED scaler or rotation; constrain QuartzCore honestly
-        // (verified 24A446 AppleDisplay::update_display_limits@0x1845fb8f8 & update_display_scaling@0x1845f9678)
+        // DPU DMA_0 / DMA_1 have no QSEED scaler; default {1,1} keeps CADisplay logicalScale=[1.0,1.0].
+        // Opt-in tb376fc-ui-identity bit 5 (0x20) widens to {4,4} (matching disp0 NativeLegacyDisplay)
+        // so CADisplay logicalScale=[0.25,4.0] passes SBDDisplayScaleMapping presets (3840/5120/6016).
+        uint32_t rawUiMask = 0U;
+        const bool hasUiMask = PE_parse_boot_argn("tb376fc-ui-identity", &rawUiMask, sizeof(rawUiMask));
+        const uint32_t uiMask = tb376fc_dp_resolve_ui_identity_mask(hasUiMask, rawUiMask);
+        uint32_t minScaleFrac = 1U;
+        uint32_t maxScale = 1U;
+        tb376fc_dp_ext_resolve_scaling_limits(uiMask, &minScaleFrac, &maxScale);
         OSDictionary *scaling = OSDictionary::withCapacity(2U);
         if (scaling) {
-            (void)extPutNumber(scaling, "RGBLayer_MinScaleFraction", 1ULL, 32U);
-            (void)extPutNumber(scaling, "RGBLayer_MaxScale", 1ULL, 32U);
+            (void)extPutNumber(scaling, "RGBLayer_MinScaleFraction", static_cast<uint64_t>(minScaleFrac), 32U);
+            (void)extPutNumber(scaling, "RGBLayer_MaxScale", static_cast<uint64_t>(maxScale), 32U);
             setProperty("IOMFBScalingLimits", scaling);
             scaling->release();
         }
@@ -9732,10 +9798,13 @@ private:
         setProperty("IOMFBYUV420UnSupported", kOSBooleanTrue);
         setProperty("IOMFBSupportsRotation", kOSBooleanFalse);
 
+        // Binary-verified 24A446 QuartzCore IOMFBDisplay::update_framebuffer_locked@0x1847b5498:
+        // Transport["Downstream"] is strictly CFEqual-matched against "DP" (1), "DVI" (2),
+        // "HDMI" (3), "MIPI" (4), "VGA" (5); "DisplayPort" previously fell through to 0 (unknown).
         OSDictionary *transport = OSDictionary::withCapacity(2U);
         if (transport) {
-            (void)extPutString(transport, "Upstream", "DisplayPort");
-            (void)extPutString(transport, "Downstream", "DisplayPort");
+            (void)extPutString(transport, "Upstream", "DP");
+            (void)extPutString(transport, "Downstream", "DP");
             setProperty("Transport", transport);
             transport->release();
         }
@@ -9786,16 +9855,24 @@ private:
             }
         }
         OSDictionary *attrs  = OSDictionary::withCapacity(16U);
-        OSDictionary *prod   = OSDictionary::withCapacity(4U);
+        OSDictionary *prod   = OSDictionary::withCapacity(7U);
         OSDictionary *chroma = OSDictionary::withCapacity(3U);
         OSDictionary *white  = extMakePoint(wx, wy);
         if (attrs && prod && chroma && white) {
             const char *mfg  = (extEdid && extEdid->manufacturerId[0] != '\0') ? extEdid->manufacturerId : "DPX";
             const char *name = (extEdid && extEdid->monitorName[0] != '\0') ? extEdid->monitorName : "DP External";
             (void)extPutString(prod, "ManufacturerID", mfg);
+            // Binary-verified 24A446 QuartzCore@0x1847b5298 reads LegacyManufacturerID as a CFNumber (16-bit EDID PNP ID).
+            (void)extPutNumber(prod, "LegacyManufacturerID",
+                               static_cast<uint64_t>(tb376fc_dp_ext_legacy_mfg_id(extEdid)), 32U);
             (void)extPutNumber(prod, "ProductID", extEdid ? extEdid->productId : 1ULL, 32U);
             (void)extPutNumber(prod, "SerialNumber", extEdid ? extEdid->serialNumber : 0ULL, 32U);
             (void)extPutString(prod, "ProductName", name);
+            if (extEdid && extEdid->rawByteCount >= 18U) {
+                (void)extPutNumber(prod, "WeekOfManufacture", static_cast<uint64_t>(extEdid->rawBytes[16]), 32U);
+                (void)extPutNumber(prod, "YearOfManufacture",
+                                   static_cast<uint64_t>(1990U + static_cast<uint32_t>(extEdid->rawBytes[17])), 32U);
+            }
             (void)extPutPoint(chroma, "Red", rx, ry);
             (void)extPutPoint(chroma, "Green", gx, gy);
             (void)extPutPoint(chroma, "Blue", bx, by);
@@ -11313,8 +11390,8 @@ void dpEnsureExtNubLocked(XnuDpRuntime *rt) {
                 nub->setProperty("external-index", static_cast<uint64_t>(1U), 32U);
                 OSDictionary *transport = OSDictionary::withCapacity(2U);
                 if (transport) {
-                    (void)extPutString(transport, "Upstream", "DisplayPort");
-                    (void)extPutString(transport, "Downstream", "DisplayPort");
+                    (void)extPutString(transport, "Upstream", "DP");
+                    (void)extPutString(transport, "Downstream", "DP");
                     nub->setProperty("Transport", transport);
                     transport->release();
                 }
@@ -12342,6 +12419,73 @@ extern "C" int tb376fc_dp_altmode_start(void) {
     uint32_t rawRotDiagArg = 0U;
     const bool hasRotDiagArg = PE_parse_boot_argn("tb376fc-rot-diag", &rawRotDiagArg, sizeof(rawRotDiagArg));
     const bool rotDiagEnabled = (tb376fc_dp_resolve_rot_diag(hasRotDiagArg, rawRotDiagArg) == TB376FC_DP_ROT_DIAG_ON);
+
+    uint32_t rawUiIdArg = 0U;
+    const bool hasUiIdArg = PE_parse_boot_argn("tb376fc-ui-identity", &rawUiIdArg, sizeof(rawUiIdArg));
+    const uint32_t uiIdMask = tb376fc_dp_resolve_ui_identity_mask(hasUiIdArg, rawUiIdArg);
+    if (stage == TB376FC_DP_STAGE_EXT_DISPLAY && (uiIdMask & TB376FC_DP_UI_ID_BIT_DT_CAPS) != 0U) {
+        // Default-ON bit 0 (0x01; instant kill-switch tb376fc-ui-identity=0): publish native 24A446
+        // DeviceTree.j820ap.im4p /product display & multitasking capabilities before launchd starts
+        // (omits product-id & device-perf-memory-class).
+        if (IORegistryEntry *product = IORegistryEntry::fromPath("/product", gIODTPlane)) {
+            static const char *const kU32Keys[2] = {
+                "display-mirroring",
+                "medusa-overlay-app-capability",
+            };
+            static const char *const kEmptyKeys[4] = {
+                "ui-pip",
+                "ui-overlay-app",
+                "ui-floating-live-app",
+                "ui-pinned-app",
+            };
+            static const uint8_t kOneLe[4] = { 1U, 0U, 0U, 0U };
+            uint32_t addedMask = 0U;
+            for (uint32_t i = 0U; i < 2U; ++i) {
+                OSObject *existing = product->copyProperty(kU32Keys[i]);
+                if (existing) {
+                    existing->release();
+                } else if (OSData *val = OSData::withBytes(kOneLe, 4U)) {
+                    if (product->setProperty(kU32Keys[i], val)) {
+                        addedMask |= (1U << i);
+                    }
+                    val->release();
+                }
+            }
+            for (uint32_t i = 0U; i < 4U; ++i) {
+                OSObject *existing = product->copyProperty(kEmptyKeys[i]);
+                if (existing) {
+                    existing->release();
+                } else if (OSData *empty = OSData::withBytes(nullptr, 0U)) {
+                    if (product->setProperty(kEmptyKeys[i], empty)) {
+                        addedMask |= (1U << (i + 2U));
+                    }
+                    empty->release();
+                }
+            }
+            product->release();
+            IOLog("[tb376fc-dp] /product display caps added=0x%x ui_mask=0x%x\n",
+                  static_cast<unsigned>(addedMask), static_cast<unsigned>(uiIdMask));
+        }
+    }
+    if (stage == TB376FC_DP_STAGE_EXT_DISPLAY && (uiIdMask & TB376FC_DP_UI_ID_BIT_SOC_GEN) != 0U) {
+        // Opt-in bit 6 (0x40): publish native J820AP /arm-io/soc-generation="H17" before launchd
+        // (for A/B testing alongside bit 3 vmm-mask in libMobileGestalt DeviceSupportsEnhancedMultitasking).
+        if (IORegistryEntry *armIo = IORegistryEntry::fromPath("/arm-io", gIODTPlane)) {
+            OSObject *existing = armIo->copyProperty("soc-generation");
+            if (existing) {
+                existing->release();
+            } else {
+                static const char kSocGen[] = "H17";
+                if (OSData *socVal = OSData::withBytes(kSocGen, sizeof(kSocGen))) {
+                    const bool ok = armIo->setProperty("soc-generation", socVal);
+                    socVal->release();
+                    IOLog("[tb376fc-dp] /arm-io/soc-generation=H17 set=%u ui_mask=0x%x\n",
+                          ok ? 1U : 0U, static_cast<unsigned>(uiIdMask));
+                }
+            }
+            armIo->release();
+        }
+    }
 
     IOLock *lk = ensureDpLock();
     if (!lk) {

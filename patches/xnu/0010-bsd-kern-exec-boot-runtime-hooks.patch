@@ -1,8 +1,9 @@
 diff --git a/bsd/kern/tb376fc_ngpu_stamp.h b/bsd/kern/tb376fc_ngpu_stamp.h
 new file mode 100644
+index 0000000..ac5cda6
 --- /dev/null
 +++ b/bsd/kern/tb376fc_ngpu_stamp.h
-@@ -0,0 +1,1662 @@
+@@ -0,0 +1,1826 @@
 +/*
 + * ngpu-stamp: Freestanding ISO C11 helpers for:
 + *   1. NGPUADD2 O(1) SHA-256 stamp formatting, strict bounded parsing,
@@ -1069,23 +1070,66 @@ new file mode 100644
 +}
 +
 +/*
-+ * camera-vmm-mask: Per-process kern.hv_vmm_present=0 mask policy shared by `hvg_sysctl.o`
++ * Per-process kern.hv_vmm_present=0 mask policy shared by `hvg_sysctl.o`
 + * and host C11 -pedantic ASan+UBSan unit tests.
-+ *   0 = keep vmm_present=1 (AMFI / watchdogd / all other processes untouched)
-+ *   1 = mask for backboardd     (M7: tb376fc-backlight == 1)
++ *   0 = keep vmm_present=1 (AMFI / watchdogd / biometrickitd / all others untouched)
++ *   1 = mask for backboardd     (unconditional in v3; legacy v1/v2 gated on backlight)
 + *   2 = mask for bluetoothd     (bluetoothd: tb376fc-bt-settings != 0)
 + *   3 = mask for cameracaptured (camera-vmm-mask: tb376fc-cam >= 3)
 + *   4 = mask for audiomxd       (audio-vmm-mask: tb376fc-dp-audio >= 2)
++ *   5 = mask for SpringBoard    (opt-in tb376fc-ui-identity bit 3 = 0x08)
++ *   6 = mask for Preferences    (opt-in tb376fc-ui-identity bit 3 = 0x08)
 + */
 +#define TB376FC_HVG_VMM_KEEP                 0U
 +#define TB376FC_HVG_VMM_MASK_BACKBOARDD      1U
 +#define TB376FC_HVG_VMM_MASK_BLUETOOTHD      2U
 +#define TB376FC_HVG_VMM_MASK_CAMERACAPTURED  3U
 +#define TB376FC_HVG_VMM_MASK_AUDIOMXD        4U
++#define TB376FC_HVG_VMM_MASK_SPRINGBOARD     5U
++#define TB376FC_HVG_VMM_MASK_PREFERENCES     6U
 +
 +#define TB376FC_HVG_LOG_BIT_BLUETOOTHD       1U
 +#define TB376FC_HVG_LOG_BIT_CAMERACAPTURED   2U
 +#define TB376FC_HVG_LOG_BIT_AUDIOMXD         4U
++#define TB376FC_HVG_LOG_BIT_SPRINGBOARD      8U
++#define TB376FC_HVG_LOG_BIT_PREFERENCES      16U
++#define TB376FC_HVG_LOG_BIT_BACKBOARDD       32U
++
++/*
++ * Fine-grained UI/External-Display identity bitmask (`tb376fc-ui-identity=<bitmask>`):
++ *   Default (omitted): 0x01 (dt-caps; prod-safe; backboardd keeps unconditional vmm=0).
++ *   Explicit 0: instant kill-switch (0x00, disables dt-caps too).
++ *   bit 0 (0x01): publish native 24A446 J820AP /product display/multitasking DT keys (default ON)
++ *   bit 1 (0x02): supply native 24A446 J820AP /product/product-id to SpringBoard & Preferences (0014; opt-in)
++ *   bit 2 (0x04): hide com.apple.MobileGestalt.plist from SpringBoard & Preferences (0005; opt-in)
++ *   bit 3 (0x08): mask kern.hv_vmm_present=0 for SpringBoard & Preferences (0011; opt-in only)
++ *   bit 4 (0x10): switch backboardd /product/product-id to native J820AP (0014; opt-in)
++ *   bit 5 (0x20): widen dispext0 IOMFBScalingLimits {1,1} -> {4,4} for CADisplay [0.25,4.0] (opt-in)
++ *   bit 6 (0x40): publish /arm-io/soc-generation="H17" before launchd (opt-in A/B)
++ */
++#define TB376FC_UI_IDENTITY_OFF              0x00U
++#define TB376FC_UI_ID_BIT_DT_CAPS            0x01U
++#define TB376FC_UI_ID_BIT_PRODID             0x02U
++#define TB376FC_UI_ID_BIT_MG_HIDE            0x04U
++#define TB376FC_UI_ID_BIT_VMM_MASK           0x08U
++#define TB376FC_UI_ID_BIT_BB_J820_PRODID     0x10U
++#define TB376FC_UI_ID_BIT_EXT_SCALE_LIMITS   0x20U
++#define TB376FC_UI_ID_BIT_SOC_GEN            0x40U
++#define TB376FC_UI_ID_VALID_MASK             0x7FU
++#define TB376FC_UI_IDENTITY_DEFAULT          TB376FC_UI_ID_BIT_DT_CAPS
++
++#define TB376FC_PRODID_KIND_NONE             0U
++#define TB376FC_PRODID_KIND_IPADPRO_BCM4378  1U
++#define TB376FC_PRODID_KIND_J820AP           2U
++
++static inline uint32_t
++tb376fc_ui_identity_resolve_mask(bool has_arg, uint32_t arg_val)
++{
++	if (!has_arg) {
++		return TB376FC_UI_IDENTITY_DEFAULT;
++	}
++	return arg_val & TB376FC_UI_ID_VALID_MASK;
++}
 +
 +static inline bool
 +tb376fc_hvg_streq(const char *a, const char *b)
@@ -1141,6 +1185,127 @@ new file mode 100644
 +		return TB376FC_HVG_VMM_MASK_AUDIOMXD;
 +	}
 +	return TB376FC_HVG_VMM_KEEP;
++}
++
++static inline uint32_t
++tb376fc_hvg_vmm_mask_reason_v3(
++    uint32_t ui_identity_mask,
++    uint32_t bt_settings,
++    uint32_t cam_mode,
++    uint32_t dp_audio_mode,
++    const char *proc_name)
++{
++	if (proc_name == NULL) {
++		return TB376FC_HVG_VMM_KEEP;
++	}
++	if (tb376fc_hvg_streq(proc_name, "backboardd")) {
++		return TB376FC_HVG_VMM_MASK_BACKBOARDD;
++	}
++	if ((ui_identity_mask & TB376FC_UI_ID_BIT_VMM_MASK) != 0U) {
++		if (tb376fc_hvg_streq(proc_name, "SpringBoard")) {
++			return TB376FC_HVG_VMM_MASK_SPRINGBOARD;
++		}
++		if (tb376fc_hvg_streq(proc_name, "Preferences")) {
++			return TB376FC_HVG_VMM_MASK_PREFERENCES;
++		}
++	}
++	if (bt_settings != 0U && tb376fc_hvg_streq(proc_name, "bluetoothd")) {
++		return TB376FC_HVG_VMM_MASK_BLUETOOTHD;
++	}
++	if (cam_mode >= 3U && tb376fc_hvg_streq(proc_name, "cameracaptured")) {
++		return TB376FC_HVG_VMM_MASK_CAMERACAPTURED;
++	}
++	if (dp_audio_mode >= 2U && tb376fc_hvg_streq(proc_name, "audiomxd")) {
++		return TB376FC_HVG_VMM_MASK_AUDIOMXD;
++	}
++	return TB376FC_HVG_VMM_KEEP;
++}
++
++static inline bool
++tb376fc_ui_identity_should_hide_mg(uint32_t ui_identity_mask, const char *proc_name)
++{
++	if (proc_name == NULL || (ui_identity_mask & TB376FC_UI_ID_BIT_MG_HIDE) == 0U) {
++		return false;
++	}
++	return tb376fc_hvg_streq(proc_name, "SpringBoard") ||
++	       tb376fc_hvg_streq(proc_name, "Preferences");
++}
++
++static inline uint32_t
++tb376fc_ui_identity_prodid_kind(
++    uint32_t ui_identity_mask,
++    uint32_t bt_settings,
++    const char *proc_name)
++{
++	if (proc_name == NULL) {
++		return TB376FC_PRODID_KIND_NONE;
++	}
++	if (tb376fc_hvg_streq(proc_name, "bluetoothd")) {
++		return (bt_settings != 0U)
++		    ? TB376FC_PRODID_KIND_IPADPRO_BCM4378
++		    : TB376FC_PRODID_KIND_NONE;
++	}
++	if (tb376fc_hvg_streq(proc_name, "backboardd")) {
++		return ((ui_identity_mask & TB376FC_UI_ID_BIT_BB_J820_PRODID) != 0U)
++		    ? TB376FC_PRODID_KIND_J820AP
++		    : TB376FC_PRODID_KIND_IPADPRO_BCM4378;
++	}
++	if (tb376fc_hvg_streq(proc_name, "SpringBoard") ||
++	    tb376fc_hvg_streq(proc_name, "Preferences")) {
++		return ((ui_identity_mask & TB376FC_UI_ID_BIT_PRODID) != 0U)
++		    ? TB376FC_PRODID_KIND_J820AP
++		    : TB376FC_PRODID_KIND_NONE;
++	}
++	return TB376FC_PRODID_KIND_NONE;
++}
++
++/*
++ * Verify-only external display Stage Manager test seeding (`tb376fc-ext-disp-test`):
++ *   - Strictly fail-closed (default 0; forbidden in --mode prod by tools/pack.py).
++ *   - Only `tb376fc-ext-disp-test=1` seeds extended-desktop test preferences into
++ *     `com.apple.springboard.plist` and writes `/private/var/ngpu/TB376FC-ext-disp-test-active`.
++ *   - The next normal/prod boot (`tb376fc-ext-disp-test=0`) sees the active marker,
++ *     restores the clean 4-key `com.apple.springboard.plist`, and removes the marker
++ *     so prod persistent storage is never polluted.
++ */
++#define TB376FC_EXT_DISP_TEST_OFF            0U
++#define TB376FC_EXT_DISP_TEST_ON             1U
++
++static inline uint32_t
++tb376fc_ext_disp_test_resolve_mode(bool has_arg, uint32_t arg_val)
++{
++	return (has_arg && arg_val == TB376FC_EXT_DISP_TEST_ON)
++	    ? TB376FC_EXT_DISP_TEST_ON
++	    : TB376FC_EXT_DISP_TEST_OFF;
++}
++
++typedef enum Tb376fcSbPrefsAction {
++	TB376FC_SB_PREFS_SKIP             = 0,
++	TB376FC_SB_PREFS_WRITE_PROD_CLEAN = 1,
++	TB376FC_SB_PREFS_WRITE_EXT_TEST   = 2
++} Tb376fcSbPrefsAction;
++
++static inline Tb376fcSbPrefsAction
++tb376fc_decide_sb_prefs_action(
++    uint32_t dock_norecents_en,
++    uint32_t force_reset,
++    uint32_t ext_disp_test,
++    bool has_dock_marker,
++    bool has_ext_test_marker)
++{
++	if (ext_disp_test == TB376FC_EXT_DISP_TEST_ON) {
++		return TB376FC_SB_PREFS_WRITE_EXT_TEST;
++	}
++	if (has_ext_test_marker) {
++		return TB376FC_SB_PREFS_WRITE_PROD_CLEAN;
++	}
++	if (dock_norecents_en == 0U) {
++		return TB376FC_SB_PREFS_SKIP;
++	}
++	if (force_reset == 0U && has_dock_marker) {
++		return TB376FC_SB_PREFS_SKIP;
++	}
++	return TB376FC_SB_PREFS_WRITE_PROD_CLEAN;
 +}
 +
 +/*
@@ -1666,6 +1831,7 @@ new file mode 100644
 +
 +#endif /* TB376FC_NGPU_STAMP_H */
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 20cda24..9f72401 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
 @@ -122,6 +122,8 @@
@@ -2638,7 +2804,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  }
  
  /* The deletable system apps (Weather, Notes, Calendar, ...) ship in the OS volume's /private/var/staged_system_apps. A restore copies
-@@ -8908,73 +9665,2966 @@ native_staged_apps_prepare(proc_t p, user_addr_t scratch, mount_t data_mount)
+@@ -8908,73 +9665,3017 @@ native_staged_apps_prepare(proc_t p, user_addr_t scratch, mount_t data_mount)
  	vnode_put(vp);
  }
  
@@ -4143,6 +4309,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +tb376fc_sysapps_configure_dock_defaults(proc_t p, user_addr_t scratch)
 +{
 +	static const char marker[] = "/private/var/ngpu/TB376FC-dock-unlocked-1";
++	static const char ext_test_marker[] = "/private/var/ngpu/TB376FC-ext-disp-test-active";
 +	static const char sb_prefs_path[] = "/private/var/mobile/Library/Preferences/com.apple.springboard.plist";
 +	static const char sb_prefs_xml[] =
 +	    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
@@ -4159,32 +4326,82 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +	    "\t<integer>0</integer>\n"
 +	    "</dict>\n"
 +	    "</plist>\n";
++	/* Verify-only (`tb376fc-ext-disp-test=1`, forbidden in prod): enables Stage Manager
++	 * windowing and disables external-display mirroring for automated extended-desktop
++	 * compositing verification; auto-restored to `sb_prefs_xml` on the next normal boot. */
++	static const char sb_prefs_ext_test_xml[] =
++	    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
++	    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
++	    "<plist version=\"1.0\">\n"
++	    "<dict>\n"
++	    "\t<key>SBRecentsEnabled</key>\n"
++	    "\t<false/>\n"
++	    "\t<key>SBAppLibraryInDockEnabled</key>\n"
++	    "\t<true/>\n"
++	    "\t<key>SBLandscapeOverrideEnabled</key>\n"
++	    "\t<false/>\n"
++	    "\t<key>SBLastRotationLockedOrientationiPad</key>\n"
++	    "\t<integer>0</integer>\n"
++	    "\t<key>SBChamoisWindowingEnabled</key>\n"
++	    "\t<true/>\n"
++	    "\t<key>mirroringEnabled</key>\n"
++	    "\t<false/>\n"
++	    "\t<key>SBMirroringEnabled</key>\n"
++	    "\t<false/>\n"
++	    "\t<key>SBExternalDisplayMirroringEnabled</key>\n"
++	    "\t<false/>\n"
++	    "</dict>\n"
++	    "</plist>\n";
 +	if (tb376fc_sysapps_stage < 2) {
 +		return;
 +	}
 +	uint32_t enabled = 1U;
 +	(void)PE_parse_boot_argn("tb376fc-dock-norecents", &enabled, sizeof(enabled));
-+	if (enabled == 0U) {
-+		printf("[tb376fc-sysapps] dock-defaults disabled by boot-arg\n");
-+		return;
-+	}
++	uint32_t ext_disp_raw = 0U;
++	const bool has_ext_disp_arg =
++	    (PE_parse_boot_argn("tb376fc-ext-disp-test", &ext_disp_raw, sizeof(ext_disp_raw)) != 0);
++	const uint32_t ext_disp_test = tb376fc_ext_disp_test_resolve_mode(has_ext_disp_arg, ext_disp_raw);
 +	vfs_context_t ctx = vfs_context_current();
 +	uint32_t force_reset = 0U;
 +	(void)PE_parse_boot_argn("tb376fc-sysapps-reset-icons", &force_reset, sizeof(force_reset));
-+	if (force_reset == 0U && tb376fc_sysapps_probe(marker, ctx) == 0) {
-+		printf("[tb376fc-sysapps] dock-defaults status=already-done\n");
++	const bool has_dock_marker = (tb376fc_sysapps_probe(marker, ctx) == 0);
++	const bool has_ext_test_marker = (tb376fc_sysapps_probe(ext_test_marker, ctx) == 0);
++	const Tb376fcSbPrefsAction action = tb376fc_decide_sb_prefs_action(
++	    enabled, force_reset, ext_disp_test, has_dock_marker, has_ext_test_marker);
++	if (action == TB376FC_SB_PREFS_SKIP) {
++		if (enabled == 0U) {
++			printf("[tb376fc-sysapps] dock-defaults disabled by boot-arg\n");
++		} else {
++			printf("[tb376fc-sysapps] dock-defaults status=already-done\n");
++		}
 +		return;
 +	}
++	const bool write_ext_test = (action == TB376FC_SB_PREFS_WRITE_EXT_TEST);
++	const char *xml = write_ext_test ? sb_prefs_ext_test_xml : sb_prefs_xml;
++	const size_t xml_len = write_ext_test
++	    ? (sizeof(sb_prefs_ext_test_xml) - 1U)
++	    : (sizeof(sb_prefs_xml) - 1U);
 +	(void)tb376fc_sysapps_unlink_path(p, scratch, sb_prefs_path);
-+	int prefs_rc = tb376fc_write_mobile_file(sb_prefs_path, (const uint8_t *)sb_prefs_xml,
-+	    sizeof(sb_prefs_xml) - 1U, 0600, ctx);
++	int prefs_rc = tb376fc_write_mobile_file(sb_prefs_path, (const uint8_t *)xml,
++	    xml_len, 0600, ctx);
 +	int marker_rc = -1;
++	int ext_marker_rc = 0;
 +	if (prefs_rc == 0) {
 +		(void)native_gpu_addon_parents(p, scratch, marker);
 +		marker_rc = native_gpu_addon_write(marker, (const uint8_t *)"1\n", 2, 0644, ctx);
++		if (write_ext_test) {
++			ext_marker_rc = native_gpu_addon_write(ext_test_marker, (const uint8_t *)"1\n", 2, 0644, ctx);
++		} else if (has_ext_test_marker) {
++			(void)tb376fc_sysapps_unlink_path(p, scratch, ext_test_marker);
++		}
 +	}
-+	printf("[tb376fc-sysapps] dock-defaults status=%d prefs_rc=%d marker_rc=%d recents=0 applib=1 landscape=0(unlocked)\n",
-+	    prefs_rc, prefs_rc, marker_rc);
++	if (write_ext_test) {
++		printf("[tb376fc-sysapps] dock-defaults mode=ext-disp-test status=%d prefs_rc=%d marker_rc=%d ext_marker_rc=%d chamois=1 mirror=0\n",
++		    prefs_rc, prefs_rc, marker_rc, ext_marker_rc);
++	} else {
++		printf("[tb376fc-sysapps] dock-defaults status=%d prefs_rc=%d marker_rc=%d recents=0 applib=1 landscape=0(unlocked) recovered=%u\n",
++		    prefs_rc, prefs_rc, marker_rc, has_ext_test_marker ? 1U : 0U);
++	}
 +}
 +
 +/* =========================================================================
@@ -5664,7 +5881,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  static int
  load_init_program_at_path(proc_t p, user_addr_t scratch_addr, const char* path, user_addr_t envp)
  {
-@@ -9129,6 +12779,17 @@ load_init_program(proc_t p)
+@@ -9129,6 +12830,17 @@ load_init_program(proc_t p)
  	int data_error = native_owner_data_prepare(p, (user_addr_t)scratch_addr);
  	boot_progress_stage("Data mount returned");
  	if (data_error) panic("offline scratch Data mount failed: %d", data_error);
@@ -5682,7 +5899,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  #if defined(XNU_BOOT_PROGRESS) && XNU_BOOT_PROGRESS
  	extern int sheng_boot_watchdog_policy(void *, uint64_t);
  	boot_progress_stage("temporary watchdog launch policy enter");
-@@ -9663,7 +13324,10 @@ process_signature(proc_t p, struct image_params *imgp)
+@@ -9663,7 +13375,10 @@ process_signature(proc_t p, struct image_params *imgp)
  	 * which is unexpected but security framework does not
  	 * approve of exec, kill and return immediately.
  	 */
@@ -5693,7 +5910,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  		boot_progress_process_stage(proc_getpid(p),p->p_name,"exec MAC policy REFUSED");
  		KERNEL_DEBUG_CONSTANT(BSDDBG_CODE(DBG_BSD_PROC, BSD_PROC_EXITREASON_CREATE) | DBG_FUNC_NONE,
  		    proc_getpid(p), OS_REASON_EXEC, EXEC_EXIT_REASON_SECURITY_POLICY, 0, 0);
-@@ -9674,6 +13338,10 @@ process_signature(proc_t p, struct image_params *imgp)
+@@ -9674,6 +13389,10 @@ process_signature(proc_t p, struct image_params *imgp)
  	}
  
  	if (imgp->ip_cs_error != OS_REASON_NULL) {
@@ -5704,7 +5921,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  		signature_failure_reason = imgp->ip_cs_error;
  		imgp->ip_cs_error = OS_REASON_NULL;
  		error = EACCES;
-@@ -9683,6 +13351,8 @@ process_signature(proc_t p, struct image_params *imgp)
+@@ -9683,6 +13402,8 @@ process_signature(proc_t p, struct image_params *imgp)
  	/* call the launch constraints hook */
  	os_reason_t launch_constraint_reason;
  	if ((error = mac_proc_check_launch_constraints(p, imgp, &launch_constraint_reason)) != 0) {
@@ -5713,7 +5930,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  		signature_failure_reason = launch_constraint_reason;
  		goto done;
  	}
-@@ -10146,3 +13816,145 @@ SYSCTL_PROC(_kern, OID_AUTO, is_mte_enabled,
+@@ -10146,3 +13867,145 @@ SYSCTL_PROC(_kern, OID_AUTO, is_mte_enabled,
      CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
      0, 0, sysctl_is_mte_enabled, "I", "Return whether MTE is enabled");
  #endif /* HAS_MTE && (DEBUG || DEVELOPMENT) */

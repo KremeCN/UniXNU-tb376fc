@@ -1,5 +1,6 @@
 diff --git a/bsd/vfs/tb376fc_apps_onevol.h b/bsd/vfs/tb376fc_apps_onevol.h
 new file mode 100644
+index 0000000..76d9be8
 --- /dev/null
 +++ b/bsd/vfs/tb376fc_apps_onevol.h
 @@ -0,0 +1,369 @@
@@ -373,6 +374,7 @@ new file mode 100644
 +
 +#endif /* TB376FC_APPS_ONEVOL_H */
 diff --git a/bsd/vfs/kpi_vfs.c b/bsd/vfs/kpi_vfs.c
+index 75816a5..56e6e77 100644
 --- a/bsd/vfs/kpi_vfs.c
 +++ b/bsd/vfs/kpi_vfs.c
 @@ -93,6 +93,7 @@
@@ -604,6 +606,7 @@ diff --git a/bsd/vfs/kpi_vfs.c b/bsd/vfs/kpi_vfs.c
  	DTRACE_FSINFO_IO(getattrlistbulk,
  	    vnode_t, vp, user_ssize_t, (resid - uio_resid(uio)));
 diff --git a/bsd/kern/proc_info.c b/bsd/kern/proc_info.c
+index 23bb9d6..3db947e 100644
 --- a/bsd/kern/proc_info.c
 +++ b/bsd/kern/proc_info.c
 @@ -2685,6 +2685,8 @@ fill_fileinfo(struct fileproc * fp, proc_t proc, struct proc_fileinfo * fproc)
@@ -627,6 +630,7 @@ diff --git a/bsd/kern/proc_info.c b/bsd/kern/proc_info.c
  		vinfo->vi_fsid.val[0] = 0;
  		vinfo->vi_fsid.val[1] = 0;
 diff --git a/bsd/vfs/vfs_attrlist.c b/bsd/vfs/vfs_attrlist.c
+index de5e05a..81b6688 100644
 --- a/bsd/vfs/vfs_attrlist.c
 +++ b/bsd/vfs/vfs_attrlist.c
 @@ -237,6 +237,147 @@ attrlist_pack_variable(struct _attrlist_buf *ab, const void *source, ssize_t cou
@@ -993,6 +997,7 @@ diff --git a/bsd/vfs/vfs_attrlist.c b/bsd/vfs/vfs_attrlist.c
  		vnode_put(dvp);
  	}
 diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
+index 5b038ca..77d4b24 100644
 --- a/bsd/vfs/vfs_subr.c
 +++ b/bsd/vfs/vfs_subr.c
 @@ -111,6 +111,8 @@
@@ -1233,6 +1238,7 @@ diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
 +	return flags;
 +}
 diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+index e9548ab..56b7e29 100644
 --- a/bsd/vfs/vfs_syscalls.c
 +++ b/bsd/vfs/vfs_syscalls.c
 @@ -935,6 +935,229 @@ boolean_t root_fs_upgrade_try = FALSE;
@@ -1579,7 +1585,7 @@ diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
  	if (fstp->sfsp && fstp->count < fstp->maxcount) {
  #if CONFIG_MACF
  		error = mac_mount_check_stat(vfs_context_current(), mp);
-@@ -4355,9 +4603,176 @@ unionget:
+@@ -4355,9 +4603,199 @@ unionget:
   * return ENOTDIR if the file descriptor does not refer to a directory.
   * and EBADF if the file descriptor is not valid.
   */
@@ -1702,17 +1708,32 @@ diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
 +tb376fc_hide_mobilegestalt_for_proc(proc_t p, user_addr_t dirp, enum uio_seg segflg)
 +{
 +	if (__probable(p == PROC_NULL || !UIO_SEG_IS_USER_SPACE(segflg) ||
-+	    dirp == USER_ADDR_NULL || (p->p_comm[0] != 'b' && p->p_comm[0] != 'a'))) {
++	    dirp == USER_ADDR_NULL ||
++	    (p->p_comm[0] != 'b' && p->p_comm[0] != 'a' &&
++	    p->p_comm[0] != 'S' && p->p_comm[0] != 'P'))) {
 +		return false;
 +	}
 +	bool is_audiomxd = false;
++	bool is_ui_proc = false;
 +	if (p->p_comm[0] == 'a') {
 +		if (strcmp(p->p_comm, "audiomxd") != 0) {
 +			return false;
 +		}
 +		is_audiomxd = true;
-+	} else if (strcmp(p->p_comm, "backboardd") != 0 && strcmp(p->p_comm, "bluetoothd") != 0) {
-+		return false;
++	} else if (p->p_comm[0] == 'b') {
++		if (strcmp(p->p_comm, "backboardd") != 0 && strcmp(p->p_comm, "bluetoothd") != 0) {
++			return false;
++		}
++	} else if (p->p_comm[0] == 'S') {
++		if (strcmp(p->p_comm, "SpringBoard") != 0) {
++			return false;
++		}
++		is_ui_proc = true;
++	} else {
++		if (strcmp(p->p_comm, "Preferences") != 0) {
++			return false;
++		}
++		is_ui_proc = true;
 +	}
 +	char mgpath[256];
 +	size_t mgcop = 0;
@@ -1730,6 +1751,14 @@ diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
 +			uint32_t dp_audio = 0u;
 +			if (!PE_parse_boot_argn("tb376fc-dp-audio", &dp_audio, sizeof(dp_audio)) ||
 +			    dp_audio < 2u) {
++				return false;
++			}
++		} else if (is_ui_proc) {
++			/* Opt-in tb376fc-ui-identity bit 2 (0x04, TB376FC_UI_ID_BIT_MG_HIDE):
++			 * prefix-independent of 0010, +0 B __DATA, prod-safe default OFF. */
++			uint32_t ui_mask = 0u;
++			if (!PE_parse_boot_argn("tb376fc-ui-identity", &ui_mask, sizeof(ui_mask)) ||
++			    (ui_mask & 0x04u) == 0u) {
 +				return false;
 +			}
 +		}
@@ -1756,7 +1785,7 @@ diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
  	if ((dirfd != AT_FDCWD) &&
  	    !(ndp->ni_flag & NAMEI_CONTLOOKUP) &&
  	    !(ndp->ni_cnd.cn_flags & USEDVP)) {
-@@ -4367,7 +4782,13 @@ nameiat(struct nameidata *ndp, int dirfd)
+@@ -4367,7 +4805,13 @@ nameiat(struct nameidata *ndp, int dirfd)
  		ndp->ni_atfd = AT_FDCWD;
  		ndp->ni_flag &= ~NAMEI_ATFD;
  	}
@@ -1771,7 +1800,7 @@ diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
  }
  
  /*
-@@ -4924,6 +5345,8 @@ open1(vfs_context_t ctx, struct nameidata *ndp, int uflags,
+@@ -4924,6 +5368,8 @@ open1(vfs_context_t ctx, struct nameidata *ndp, int uflags,
  	int type, indx, error;
  	struct vfs_context context;
  	vnode_t authvp = NULLVP;
@@ -1780,7 +1809,7 @@ diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
  
  	oflags = uflags;
  
-@@ -4936,6 +5359,10 @@ open1(vfs_context_t ctx, struct nameidata *ndp, int uflags,
+@@ -4936,6 +5382,10 @@ open1(vfs_context_t ctx, struct nameidata *ndp, int uflags,
  	if ((amode == O_ACCMODE) || (amode && (oflags & O_EXEC))) {
  		return EINVAL;
  	}
@@ -1791,7 +1820,7 @@ diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
  
  	flags = FFLAGS(uflags);
  	CLR(flags, FENCRYPTED);
-@@ -4987,6 +5414,9 @@ open1(vfs_context_t ctx, struct nameidata *ndp, int uflags,
+@@ -4987,6 +5437,9 @@ open1(vfs_context_t ctx, struct nameidata *ndp, int uflags,
  			error = EINTR;
  		}
  		fp_free(p, indx, fp);
@@ -1801,7 +1830,7 @@ diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
  		return error;
  	}
  
-@@ -5195,6 +5625,15 @@ open1(vfs_context_t ctx, struct nameidata *ndp, int uflags,
+@@ -5195,6 +5648,15 @@ open1(vfs_context_t ctx, struct nameidata *ndp, int uflags,
  
  	*retval = indx;
  
@@ -1817,7 +1846,7 @@ diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
  	return 0;
  bad:
  	context = *vfs_context_current();
-@@ -5215,6 +5654,9 @@ bad:
+@@ -5215,6 +5677,9 @@ bad:
  	vnode_put(vp);
  	fp_free(p, indx, fp);
  
@@ -1827,7 +1856,7 @@ diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
  	return error;
  }
  
-@@ -6734,6 +7176,9 @@ out:
+@@ -6734,6 +7199,9 @@ out:
  
  early_out:
  	kfree_type(typeof(*__unlink_data), __unlink_data);
@@ -1837,7 +1866,7 @@ diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
  	return error;
  }
  
-@@ -9739,6 +10184,43 @@ continue_lookup:
+@@ -9739,6 +10207,43 @@ continue_lookup:
  		goto out1;
  	}
  
@@ -1881,7 +1910,7 @@ diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
  	if (tvp && ISSET(flags, VFS_RENAME_EXCL)) {
  		int32_t pval = 0;
  		int err = 0;
-@@ -10436,6 +10918,12 @@ out1:
+@@ -10436,6 +10941,12 @@ out1:
  	}
  
  	kfree_type(typeof(*__rename_data), __rename_data);
@@ -1894,7 +1923,7 @@ diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
  	return error;
  }
  
-@@ -10497,6 +10985,9 @@ mkdir1at(vfs_context_t ctx, user_addr_t path, struct vnode_attr *vap, int fd,
+@@ -10497,6 +11008,9 @@ mkdir1at(vfs_context_t ctx, user_addr_t path, struct vnode_attr *vap, int fd,
  continue_lookup:
  	error = nameiat(&nd, fd);
  	if (error) {
@@ -1904,7 +1933,7 @@ diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
  		return error;
  	}
  	dvp = nd.ni_dvp;
-@@ -10591,6 +11082,11 @@ out:
+@@ -10591,6 +11105,11 @@ out:
  		vnode_put(dvp);
  	}
  
@@ -1916,7 +1945,7 @@ diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
  	return error;
  }
  
-@@ -10980,6 +11476,9 @@ out:
+@@ -10980,6 +11499,9 @@ out:
  err_out:
  	kfree_type(typeof(*__rmdir_data), __rmdir_data);
  
@@ -1926,7 +1955,7 @@ diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
  	return error;
  }
  
-@@ -11010,8 +11509,9 @@ errno_t
+@@ -11010,8 +11532,9 @@ errno_t
  vnode_readdir64(struct vnode *vp, struct uio *uio, int flags, int *eofflag,
      int *numdirent, vfs_context_t ctxp)
  {
@@ -1938,7 +1967,7 @@ diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
  	    ((vp->v_mount->mnt_kern_flag & MNTK_DENY_READDIREXT) == 0)) {
  		return VNOP_READDIR(vp, uio, flags, eofflag, numdirent, ctxp);
  	} else {
-@@ -11109,14 +11609,27 @@ vnode_readdir64(struct vnode *vp, struct uio *uio, int flags, int *eofflag,
+@@ -11109,14 +11632,27 @@ vnode_readdir64(struct vnode *vp, struct uio *uio, int flags, int *eofflag,
   */
  #if CONFIG_UNION_MOUNTS
  /*
@@ -1969,7 +1998,7 @@ diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
  	if (os_atomic_inc_orig(&reports, relaxed) < 48) {
  		printf("union readdir: %s lookup %d step %d error %d\n", vp->v_name ? vp->v_name : "?", lookup, step, err);
  	}
-@@ -14517,6 +15030,47 @@ flistxattr(proc_t p, struct flistxattr_args *uap, user_ssize_t *retval)
+@@ -14517,6 +15053,47 @@ flistxattr(proc_t p, struct flistxattr_args *uap, user_ssize_t *retval)
  	return error;
  }
  
@@ -2017,7 +2046,7 @@ diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
  int
  fsgetpath_internal(vfs_context_t ctx, int volfs_id, uint64_t objid,
      vm_size_t bufsize, caddr_t buf, uint32_t options, int *pathlen)
-@@ -14539,18 +15093,19 @@ fsgetpath_internal(vfs_context_t ctx, int volfs_id, uint64_t objid,
+@@ -14539,18 +15116,19 @@ fsgetpath_internal(vfs_context_t ctx, int volfs_id, uint64_t objid,
  retry:
  	error = vnode_getfromid(volfs_id, objid, ctx, options & FSOPT_ISREALFSID, &vp);
  	if (error) {
@@ -2039,7 +2068,7 @@ diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
  	bpflags = vfs_context_suser(ctx) ? BUILDPATH_CHECKACCESS : 0;
  	if (options & FSOPT_NOFIRMLINKPATH) {
  		bpflags |= BUILDPATH_NO_FIRMLINK;
-@@ -14572,6 +15127,13 @@ retry:
+@@ -14572,6 +15150,13 @@ retry:
  		goto out;
  	}
  
@@ -2053,7 +2082,7 @@ diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
  	AUDIT_ARG(text, buf);
  
  	if (kdebug_debugid_enabled(VFS_LOOKUP) && length > 0) {
-@@ -14581,6 +15143,9 @@ retry:
+@@ -14581,6 +15166,9 @@ retry:
  	*pathlen = length; /* may be superseded by error */
  
  out:
@@ -2063,7 +2092,7 @@ diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
  	return error;
  }
  
-@@ -14664,7 +15229,7 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
+@@ -14664,7 +15252,7 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
  		struct user64_statfs sfs;
  		my_size = copy_size = sizeof(sfs);
  		bzero(&sfs, my_size);
@@ -2072,7 +2101,7 @@ diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
  		sfs.f_type = (short)mp->mnt_vtable->vfc_typenum;
  		sfs.f_reserved1 = (short)sfsp->f_fssubtype;
  		sfs.f_bsize = (user64_long_t)sfsp->f_bsize;
-@@ -14690,7 +15255,7 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
+@@ -14690,7 +15278,7 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
  		my_size = copy_size = sizeof(sfs);
  		bzero(&sfs, my_size);
  
@@ -2082,6 +2111,7 @@ diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
  		sfs.f_reserved1 = (short)sfsp->f_fssubtype;
  
 diff --git a/bsd/vfs/vfs_vnops.c b/bsd/vfs/vfs_vnops.c
+index 8ab165e..bdf74ee 100644
 --- a/bsd/vfs/vfs_vnops.c
 +++ b/bsd/vfs/vfs_vnops.c
 @@ -111,6 +111,12 @@

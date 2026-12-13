@@ -1,7 +1,7 @@
 diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
 --- a/iokit/Kernel/IOUserClient.cpp
 +++ b/iokit/Kernel/IOUserClient.cpp
-@@ -3648,6 +3648,101 @@
+@@ -3648,6 +3648,125 @@
  }
  
  
@@ -9,14 +9,13 @@ diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
 +extern "C" boolean_t PE_parse_boot_argn(const char * arg_string, void * arg_ptr, int max_arg);
 +
 +/*
-+ * TB376FC Bluetooth/Backboard product-id: 24A446 bluetoothd's BTChipset factory (0x10050a08c) constructs
-+ * its H4-UART chipset singleton via in-process libMobileGestalt MGIsDeviceOneOfType() ->
-+ * IORegistryEntryCreateCFProperty(IODeviceTree:/product, "product-id") (20-byte OSData).
-+ * Setting /product/product-id globally alters MobileGestalt ProductType for audiomxd /
-+ * VirtualAudio.plugin (0x74190 -> 0x2e), disconnecting IOAudio2Device(uid=Speaker).
-+ * Synthesize the verified ProMotion iPad Pro H4-UART BCM_4378 (chip_id=20) product-id STRICTLY
-+ * for bluetoothd when tb376fc-bt-settings != 0 and /product/product-id is absent.
-+ * Zero effect on audiomxd, coreaudiod, SpringBoard, Settings, or any other process.
++ * TB376FC per-process /product/product-id synthesis (prefix-independent of 0010):
++ *   - bluetoothd (tb376fc-bt-settings != 0): BCM_4378 (chip_id=20) iPadPro product-id.
++ *   - backboardd: silicon-proven LCD iPadPro product-id by default, or genuine 24A446
++ *     J820AP (iPad17,3) product-id when tb376fc-ui-identity bit 4 (0x10) is set.
++ *   - SpringBoard / Preferences: opt-in tb376fc-ui-identity bit 1 (0x02) supplies genuine
++ *     24A446 J820AP (iPad17,3) 20-byte /product/product-id (prod-safe default OFF).
++ *   - Zero effect on audiomxd, coreaudiod, biometrickitd, or any other process.
 + */
 +static bool
 +tb376fcStrEq(const char * a, const char * b)
@@ -45,10 +44,13 @@ diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
 +	proc_selfname(pname, (int)sizeof(pname));
 +	const bool isBluetoothd = tb376fcStrEq(pname, "bluetoothd");
 +	const bool isBackboardd = tb376fcStrEq(pname, "backboardd");
-+	if (!isBluetoothd && !isBackboardd) {
++	const bool isSpringBoard = tb376fcStrEq(pname, "SpringBoard");
++	const bool isPreferences = tb376fcStrEq(pname, "Preferences");
++	if (!isBluetoothd && !isBackboardd && !isSpringBoard && !isPreferences) {
 +		return NULL;
 +	}
 +
++	uint32_t uiIdMask = 0u;
 +	if (isBluetoothd) {
 +		static int32_t sBtSettingsMode = -1;
 +		int32_t mode = __atomic_load_n(&sBtSettingsMode, __ATOMIC_ACQUIRE);
@@ -59,6 +61,14 @@ diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
 +			__atomic_store_n(&sBtSettingsMode, mode, __ATOMIC_RELEASE);
 +		}
 +		if (mode == 0) {
++			return NULL;
++		}
++	} else {
++		uint32_t parsedUi = 0u;
++		if (PE_parse_boot_argn("tb376fc-ui-identity", &parsedUi, (int)sizeof(parsedUi))) {
++			uiIdMask = parsedUi & 0x7fu;
++		}
++		if ((isSpringBoard || isPreferences) && (uiIdMask & 0x02u) == 0u) {
 +			return NULL;
 +		}
 +	}
@@ -83,17 +93,31 @@ diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
 +		0x4eu, 0x9bu, 0xbfu, 0x98u, 0xc3u, 0xd9u, 0xb4u, 0xe5u, 0x84u, 0x50u,
 +		0xebu, 0x4du, 0x7au, 0x2cu, 0xc2u, 0xa4u, 0x46u, 0x44u, 0x18u, 0xcfu
 +	};
-+	OSData * prodId = OSData::withBytes(kIpadProBcm4378ProdId, sizeof(kIpadProBcm4378ProdId));
++	/* Native 24A446 DeviceTree.j820ap.im4p (iPad17,3 / J820AP) /product/product-id */
++	static const uint8_t kJ820ApProdId[20] = {
++		0xfcu, 0xafu, 0xc1u, 0xefu, 0x96u, 0x14u, 0xd7u, 0xffu, 0xe4u, 0x11u,
++		0x06u, 0xf7u, 0xb7u, 0xa3u, 0x3eu, 0x91u, 0x94u, 0x42u, 0x9fu, 0xdfu
++	};
++	const bool useJ820 = isSpringBoard || isPreferences || (isBackboardd && (uiIdMask & 0x10u) != 0u);
++	const uint8_t * prodBytes = useJ820 ? kJ820ApProdId : kIpadProBcm4378ProdId;
++	OSData * prodId = OSData::withBytes(prodBytes, 20u);
 +	if (prodId) {
-+		if (isBluetoothd) {
-+			static uint32_t sLogged = 0;
-+			if (__atomic_exchange_n(&sLogged, 1u, __ATOMIC_ACQ_REL) == 0u) {
++		static uint32_t sLoggedMask = 0;
++		const uint32_t logBit = isBluetoothd ? 1u
++		    : (isBackboardd ? 2u : (isSpringBoard ? 4u : 8u));
++		if ((__atomic_fetch_or(&sLoggedMask, logBit, __ATOMIC_ACQ_REL) & logBit) == 0u) {
++			if (isBluetoothd) {
 +				IOLog("[tb376fc-bt][prod-id] supplied BCM4378 product-id strictly to bluetoothd\n");
-+			}
-+		} else {
-+			static uint32_t sLoggedBb = 0;
-+			if (__atomic_exchange_n(&sLoggedBb, 1u, __ATOMIC_ACQ_REL) == 0u) {
-+				IOLog("[tb376fc-rot][prod-id] supplied iPadPro product-id strictly to backboardd\n");
++			} else if (isBackboardd) {
++				if (useJ820) {
++					IOLog("[tb376fc-ui][prod-id] supplied J820AP product-id strictly to backboardd\n");
++				} else {
++					IOLog("[tb376fc-rot][prod-id] supplied iPadPro product-id strictly to backboardd\n");
++				}
++			} else if (isSpringBoard) {
++				IOLog("[tb376fc-ui][prod-id] supplied J820AP product-id strictly to SpringBoard\n");
++			} else {
++				IOLog("[tb376fc-ui][prod-id] supplied J820AP product-id strictly to Preferences\n");
 +			}
 +		}
 +	}
@@ -103,7 +127,7 @@ diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
  static OSObject *
  IOCopyPropertyCompatible(IORegistryEntry * regEntry, const char * name)
  {
-@@ -3676,6 +3771,10 @@
+@@ -3676,6 +3795,10 @@
  		compatProperties->release();
  	}
  
@@ -114,7 +138,7 @@ diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
  	return obj;
  }
  
-@@ -3823,6 +3922,9 @@
+@@ -3823,6 +3946,9 @@
  	obj = entry->copyProperty( property_name,
  	    IORegistryEntry::getPlane( plane ), options );
  	if (!obj) {
@@ -124,7 +148,7 @@ diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
  		return kIOReturnNotFound;
  	}
  
-@@ -3930,22 +4032,40 @@
+@@ -3930,22 +4056,40 @@
  		compatProperties = entry->copyProperty(gIOCompatibilityPropertiesKey);
  	}
  
@@ -170,7 +194,7 @@ diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
  	} else if (!entry->serializeProperties(s)) {
  		err = kIOReturnUnsupported;
  	}
-@@ -6950,3 +7070,18 @@
+@@ -6950,3 +7094,18 @@
  }
  }
  #endif

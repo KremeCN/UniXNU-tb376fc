@@ -88,6 +88,13 @@ def _build_registry() -> list[SuiteSpec]:
             py_cmd=("-m", "unittest", "tests/test_check_hygiene.py"),
         ),
         SuiteSpec(
+            name="test_ext_disp_pack_guard",
+            subsystem="hygiene",
+            kind="hygiene",
+            description="Prod fail-closed guard for tb376fc-ext-disp-test & XNU bitmask invariants",
+            py_cmd=("-m", "unittest", "tests/test_ext_disp_pack_guard.py"),
+        ),
+        SuiteSpec(
             name="test_pack_and_codesign",
             subsystem="tools",
             kind="hygiene",
@@ -246,6 +253,19 @@ def _build_registry() -> list[SuiteSpec]:
             sources=("tests/test_warm_ls_stamp.c",),
             patch_headers=(
                 ("patches/xnu/0005-vfs-apfs-unencrypted-cprot-and-root-union.patch", "bsd/vfs/tb376fc_apps_onevol.h"),
+                ("patches/xnu/0010-bsd-kern-exec-boot-runtime-hooks.patch", "bsd/kern/tb376fc_ngpu_stamp.h"),
+            ),
+        ),
+        SuiteSpec(
+            name="test_ui_identity_and_ext_disp",
+            subsystem="common",
+            kind="test",
+            description="XNU 0005/0010/0011/0014 fine-grained UI identity bitmask & ext-disp test FSM ISO C11 -pedantic",
+            lang="c",
+            std="c11",
+            pedantic=True,
+            sources=("tests/test_ui_identity_and_ext_disp.c",),
+            patch_headers=(
                 ("patches/xnu/0010-bsd-kern-exec-boot-runtime-hooks.patch", "bsd/kern/tb376fc_ngpu_stamp.h"),
             ),
         ),

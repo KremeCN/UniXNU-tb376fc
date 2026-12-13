@@ -3376,6 +3376,50 @@ void testSuite8V9VerifySwapAndDpu12Scanout() {
         REQUIRE(tb376fc_dp_resolve_rot_diag(true, UINT32_MAX) == TB376FC_DP_ROT_DIAG_OFF);
         REQUIRE(tb376fc_dp_resolve_rot_diag(true, 1U) == TB376FC_DP_ROT_DIAG_ON);
 
+        REQUIRE(tb376fc_dp_resolve_ext_disp_test(false, 0U) == TB376FC_DP_EXT_DISP_TEST_OFF);
+        REQUIRE(tb376fc_dp_resolve_ext_disp_test(false, 1U) == TB376FC_DP_EXT_DISP_TEST_OFF);
+        REQUIRE(tb376fc_dp_resolve_ext_disp_test(true, 0U) == TB376FC_DP_EXT_DISP_TEST_OFF);
+        REQUIRE(tb376fc_dp_resolve_ext_disp_test(true, 2U) == TB376FC_DP_EXT_DISP_TEST_OFF);
+        REQUIRE(tb376fc_dp_resolve_ext_disp_test(true, UINT32_MAX) == TB376FC_DP_EXT_DISP_TEST_OFF);
+        REQUIRE(tb376fc_dp_resolve_ext_disp_test(true, 1U) == TB376FC_DP_EXT_DISP_TEST_ON);
+
+        // Fine-grained tb376fc-ui-identity bitmask resolver (default 0x01 = dt-caps; explicit 0 = kill-switch)
+        REQUIRE(TB376FC_DP_UI_IDENTITY_DEFAULT == TB376FC_DP_UI_ID_BIT_DT_CAPS);
+        REQUIRE(tb376fc_dp_resolve_ui_identity_mask(false, 0U) == TB376FC_DP_UI_IDENTITY_DEFAULT);
+        REQUIRE(tb376fc_dp_resolve_ui_identity_mask(false, 0x7FU) == TB376FC_DP_UI_IDENTITY_DEFAULT);
+        REQUIRE(tb376fc_dp_resolve_ui_identity_mask(true, 0U) == TB376FC_DP_UI_IDENTITY_OFF);
+        REQUIRE(tb376fc_dp_resolve_ui_identity_mask(true, 0x01U) == TB376FC_DP_UI_ID_BIT_DT_CAPS);
+        REQUIRE(tb376fc_dp_resolve_ui_identity_mask(true, 0x21U) ==
+                (TB376FC_DP_UI_ID_BIT_DT_CAPS | TB376FC_DP_UI_ID_BIT_EXT_SCALE_LIMITS));
+        REQUIRE(tb376fc_dp_resolve_ui_identity_mask(true, 0x40U) == TB376FC_DP_UI_ID_BIT_SOC_GEN);
+        REQUIRE(tb376fc_dp_resolve_ui_identity_mask(true, UINT32_MAX) == TB376FC_DP_UI_ID_VALID_MASK);
+
+        // Scaling limits resolver: default (0x01) & kill-switch (0x00) keep {1,1}; bit 5 (0x20) -> {4,4}
+        uint32_t minF = 0U, maxS = 0U;
+        tb376fc_dp_ext_resolve_scaling_limits(TB376FC_DP_UI_IDENTITY_DEFAULT, &minF, &maxS);
+        REQUIRE(minF == 1U && maxS == 1U);
+        tb376fc_dp_ext_resolve_scaling_limits(0x00U, &minF, &maxS);
+        REQUIRE(minF == 1U && maxS == 1U);
+        tb376fc_dp_ext_resolve_scaling_limits(0x1FU, &minF, &maxS);
+        REQUIRE(minF == 1U && maxS == 1U);
+        tb376fc_dp_ext_resolve_scaling_limits(TB376FC_DP_UI_ID_BIT_EXT_SCALE_LIMITS, &minF, &maxS);
+        REQUIRE(minF == 4U && maxS == 4U);
+        tb376fc_dp_ext_resolve_scaling_limits(0x21U, &minF, &maxS);
+        REQUIRE(minF == 4U && maxS == 4U);
+
+        // LegacyManufacturerID (16-bit big-endian EDID PNP ID for QuartzCore@0x1847b5298)
+        REQUIRE(tb376fc_dp_ext_legacy_mfg_id(nullptr) == UINT32_C(0x1218));
+        Tb376fcDpEdidInfo mfgEdid;
+        std::memset(&mfgEdid, 0, sizeof(mfgEdid));
+        mfgEdid.manufacturerId[0] = 'A';
+        mfgEdid.manufacturerId[1] = 'P';
+        mfgEdid.manufacturerId[2] = 'P';
+        REQUIRE(tb376fc_dp_ext_legacy_mfg_id(&mfgEdid) == UINT32_C(0x0610));
+        mfgEdid.rawByteCount = 10U;
+        mfgEdid.rawBytes[8] = 0x4dU; // "SIM"
+        mfgEdid.rawBytes[9] = 0x2dU;
+        REQUIRE(tb376fc_dp_ext_legacy_mfg_id(&mfgEdid) == UINT32_C(0x4d2d));
+
         REQUIRE(tb376fc_dp_resolve_sim_mode(false, 1U, TB376FC_DP_STAGE_EXT_DISPLAY) == TB376FC_DP_SIM_OFF);
         REQUIRE(tb376fc_dp_resolve_sim_mode(false, 2U, TB376FC_DP_STAGE_EXT_DISPLAY) == TB376FC_DP_SIM_OFF);
         REQUIRE(tb376fc_dp_resolve_sim_mode(false, 3U, TB376FC_DP_STAGE_EXT_DISPLAY) == TB376FC_DP_SIM_OFF);

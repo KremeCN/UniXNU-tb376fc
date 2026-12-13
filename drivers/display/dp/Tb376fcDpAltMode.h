@@ -1419,10 +1419,31 @@ bool tb376fc_dp_ext_latch_is_complete(const Tb376fcDpExtLatchCheck *chk);
 bool tb376fc_dp_ext_disp_is_active(const Tb376fcDpExtDisplayState *st);
 uint32_t tb376fc_dp_ext_is_active(void);
 
-// Test-Only Fail-Closed Diagnostics: tb376fc-rot-diag=1 & tb376fc-dp-sim=1..3 (NEVER in prod!)
-#define TB376FC_DP_ROT_DIAG_OFF     UINT32_C(0)
-#define TB376FC_DP_ROT_DIAG_ON      UINT32_C(1)
-#define TB376FC_DP_SIM_OFF          UINT32_C(0)
+// Test-Only Fail-Closed Diagnostics: tb376fc-rot-diag=1, tb376fc-ext-disp-test=1 & tb376fc-dp-sim=1..3 (NEVER in prod!)
+#define TB376FC_DP_ROT_DIAG_OFF         UINT32_C(0)
+#define TB376FC_DP_ROT_DIAG_ON          UINT32_C(1)
+#define TB376FC_DP_EXT_DISP_TEST_OFF    UINT32_C(0)
+#define TB376FC_DP_EXT_DISP_TEST_ON     UINT32_C(1)
+// Fine-grained UI/External-Display identity bitmask (`tb376fc-ui-identity=<bitmask>`):
+//   Default (omitted): 0x01 (dt-caps; prod-safe). Explicit 0 = instant kill-switch (0x00).
+//   bit 0 (0x01): publish native 24A446 J820AP /product display/multitasking DT keys before launchd (default ON)
+//   bit 1 (0x02): synthesize native 24A446 J820AP /product/product-id for SpringBoard & Preferences (0014; opt-in)
+//   bit 2 (0x04): hide com.apple.MobileGestalt.plist for SpringBoard & Preferences (0005; opt-in)
+//   bit 3 (0x08): mask kern.hv_vmm_present=0 for SpringBoard & Preferences (0011; opt-in only)
+//   bit 4 (0x10): switch backboardd /product/product-id to native J820AP (0014; opt-in)
+//   bit 5 (0x20): widen dispext0 IOMFBScalingLimits {1,1} -> {4,4} for CADisplay [0.25,4.0] logicalScale (opt-in)
+//   bit 6 (0x40): publish /arm-io/soc-generation="H17" before launchd (opt-in A/B alongside bit 3)
+#define TB376FC_DP_UI_IDENTITY_OFF            UINT32_C(0x00)
+#define TB376FC_DP_UI_ID_BIT_DT_CAPS          UINT32_C(0x01)
+#define TB376FC_DP_UI_ID_BIT_PRODID           UINT32_C(0x02)
+#define TB376FC_DP_UI_ID_BIT_MG_HIDE          UINT32_C(0x04)
+#define TB376FC_DP_UI_ID_BIT_VMM_MASK         UINT32_C(0x08)
+#define TB376FC_DP_UI_ID_BIT_BB_J820_PRODID   UINT32_C(0x10)
+#define TB376FC_DP_UI_ID_BIT_EXT_SCALE_LIMITS UINT32_C(0x20)
+#define TB376FC_DP_UI_ID_BIT_SOC_GEN          UINT32_C(0x40)
+#define TB376FC_DP_UI_ID_VALID_MASK           UINT32_C(0x7f)
+#define TB376FC_DP_UI_IDENTITY_DEFAULT        TB376FC_DP_UI_ID_BIT_DT_CAPS
+#define TB376FC_DP_SIM_OFF              UINT32_C(0)
 #define TB376FC_DP_SIM_ON           UINT32_C(1)
 #define TB376FC_DP_SIM_ROT_AUTO     UINT32_C(2)
 #define TB376FC_DP_SIM_EXT_DESKTOP  UINT32_C(3)
@@ -1468,6 +1489,10 @@ typedef struct {
 } Tb376fcDpExtCompVerdict;
 
 uint32_t tb376fc_dp_resolve_rot_diag(bool hasBootArg, uint32_t bootArgVal);
+uint32_t tb376fc_dp_resolve_ext_disp_test(bool hasBootArg, uint32_t bootArgVal);
+uint32_t tb376fc_dp_resolve_ui_identity_mask(bool hasBootArg, uint32_t bootArgVal);
+uint32_t tb376fc_dp_ext_legacy_mfg_id(const Tb376fcDpEdidInfo *edid);
+void     tb376fc_dp_ext_resolve_scaling_limits(uint32_t uiIdMask, uint32_t *outMinFrac, uint32_t *outMaxScale);
 uint32_t tb376fc_dp_resolve_sim_mode(bool hasBootArg, uint32_t bootArgVal, Tb376fcDpStage stage);
 void tb376fc_dp_fill_sim_2560x1440_mode(
     Tb376fcDpEdidInfo *outEdid,

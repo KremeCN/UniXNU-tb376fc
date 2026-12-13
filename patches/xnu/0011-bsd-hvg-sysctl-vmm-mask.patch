@@ -15,19 +15,20 @@ diff --git a/bsd/kern/hvg_sysctl.c b/bsd/kern/hvg_sysctl.c
  
  /* Translate hypercall error code to syscall error code */
  static int
-@@ -147,6 +151,63 @@
+@@ -147,6 +151,82 @@
  #endif
  
  	vmm_present = !!vmm_present;
 +	if (vmm_present) {
-+		/* Preserved from TB376FC bt-vmm-mask (4 B __bss; bit 0=bluetoothd, bit 1=cameracaptured, bit 2=audiomxd) */
++		/* Preserved 4 B __bss log bitmask (bt/cam/aud/SpringBoard/Preferences/backboardd) */
 +		static uint32_t sLogged = 0;
-+		uint32_t blEn = 0;
++		uint32_t ui_raw = 0;
 +		uint32_t bt_settings = 0;
 +		uint32_t cam_mode = 0;
 +		uint32_t dp_audio = 0;
-+		const bool bl_active =
-+		    PE_parse_boot_argn("tb376fc-backlight", &blEn, sizeof(blEn)) && (blEn == 1u);
++		const bool has_ui_id =
++		    PE_parse_boot_argn("tb376fc-ui-identity", &ui_raw, sizeof(ui_raw)) != 0;
++		const uint32_t ui_id_mask = tb376fc_ui_identity_resolve_mask(has_ui_id, ui_raw);
 +		const bool bt_active =
 +		    PE_parse_boot_argn("tb376fc-bt-settings", &bt_settings, sizeof(bt_settings)) &&
 +		    (bt_settings != 0u);
@@ -38,42 +39,60 @@ diff --git a/bsd/kern/hvg_sysctl.c b/bsd/kern/hvg_sysctl.c
 +		    PE_parse_boot_argn("tb376fc-dp-audio", &dp_audio, sizeof(dp_audio)) &&
 +		    (dp_audio >= 2u);
 +
-+		if (bl_active || bt_active || cam_active || aud_active) {
-+			char pname[32] = {0};
-+			proc_selfname(pname, (int)sizeof(pname));
++		char pname[32] = {0};
++		proc_selfname(pname, (int)sizeof(pname));
 +
-+			const uint32_t reason = tb376fc_hvg_vmm_mask_reason_ex(
-+			    bl_active ? 1u : 0u,
-+			    bt_active ? 1u : 0u,
-+			    cam_active ? cam_mode : 0u,
-+			    aud_active ? dp_audio : 0u,
-+			    pname);
-+			if (reason == TB376FC_HVG_VMM_MASK_BACKBOARDD) {
-+				/* Preserved from backlight backlight-vmm-mask: backboardd backlight control */
-+				vmm_present = 0;
-+			} else if (reason == TB376FC_HVG_VMM_MASK_BLUETOOTHD) {
-+				/* Preserved from bluetoothd bt-vmm-mask: bluetoothd powerState=3 fix */
-+				if ((__atomic_fetch_or(&sLogged, TB376FC_HVG_LOG_BIT_BLUETOOTHD,
-+				    __ATOMIC_ACQ_REL) & TB376FC_HVG_LOG_BIT_BLUETOOTHD) == 0u) {
-+					printf("[tb376fc-bt][vmm] masked kern.hv_vmm_present=0 for bluetoothd\n");
-+				}
-+				vmm_present = 0;
-+			} else if (reason == TB376FC_HVG_VMM_MASK_CAMERACAPTURED) {
-+				/* camera-vmm-mask: prevent CMCapture from forcing PortTypeBack/dt=2 -> Depth -> -12780 */
-+				if ((__atomic_fetch_or(&sLogged, TB376FC_HVG_LOG_BIT_CAMERACAPTURED,
-+				    __ATOMIC_ACQ_REL) & TB376FC_HVG_LOG_BIT_CAMERACAPTURED) == 0u) {
-+					printf("[tb376fc-cam][vmm] masked kern.hv_vmm_present=0 for cameracaptured\n");
-+				}
-+				vmm_present = 0;
-+			} else if (reason == TB376FC_HVG_VMM_MASK_AUDIOMXD) {
-+				/* audio-vmm-mask (opt-in tb376fc-dp-audio>=2): prevent VirtualAudio GetProductID() from
-+				 * returning ProductID=196 (Virtual iPad) and skipping ADT AcousticID=2028 */
-+				if ((__atomic_fetch_or(&sLogged, TB376FC_HVG_LOG_BIT_AUDIOMXD,
-+				    __ATOMIC_ACQ_REL) & TB376FC_HVG_LOG_BIT_AUDIOMXD) == 0u) {
-+					printf("[tb376fc-aud][vmm] masked kern.hv_vmm_present=0 for audiomxd\n");
-+				}
-+				vmm_present = 0;
++		const uint32_t reason = tb376fc_hvg_vmm_mask_reason_v3(
++		    ui_id_mask,
++		    bt_active ? 1u : 0u,
++		    cam_active ? cam_mode : 0u,
++		    aud_active ? dp_audio : 0u,
++		    pname);
++		if (reason == TB376FC_HVG_VMM_MASK_BACKBOARDD) {
++			/* Unconditional backboardd physical-device mask (CoreBrightness / WindowServer) */
++			if ((__atomic_fetch_or(&sLogged, TB376FC_HVG_LOG_BIT_BACKBOARDD,
++			    __ATOMIC_ACQ_REL) & TB376FC_HVG_LOG_BIT_BACKBOARDD) == 0u) {
++				printf("[tb376fc-bl][vmm] masked kern.hv_vmm_present=0 for backboardd\n");
 +			}
++			vmm_present = 0;
++		} else if (reason == TB376FC_HVG_VMM_MASK_SPRINGBOARD) {
++			/* Opt-in tb376fc-ui-identity bit 3 (0x08): SpringBoard vmm_present=0 A/B knob */
++			if ((__atomic_fetch_or(&sLogged, TB376FC_HVG_LOG_BIT_SPRINGBOARD,
++			    __ATOMIC_ACQ_REL) & TB376FC_HVG_LOG_BIT_SPRINGBOARD) == 0u) {
++				printf("[tb376fc-ui][vmm] masked kern.hv_vmm_present=0 for SpringBoard (ui-mask=0x%x)\n",
++				    ui_id_mask);
++			}
++			vmm_present = 0;
++		} else if (reason == TB376FC_HVG_VMM_MASK_PREFERENCES) {
++			/* Opt-in tb376fc-ui-identity bit 3 (0x08): Preferences vmm_present=0 A/B knob */
++			if ((__atomic_fetch_or(&sLogged, TB376FC_HVG_LOG_BIT_PREFERENCES,
++			    __ATOMIC_ACQ_REL) & TB376FC_HVG_LOG_BIT_PREFERENCES) == 0u) {
++				printf("[tb376fc-ui][vmm] masked kern.hv_vmm_present=0 for Preferences (ui-mask=0x%x)\n",
++				    ui_id_mask);
++			}
++			vmm_present = 0;
++		} else if (reason == TB376FC_HVG_VMM_MASK_BLUETOOTHD) {
++			/* Preserved from bluetoothd bt-vmm-mask: bluetoothd powerState=3 fix */
++			if ((__atomic_fetch_or(&sLogged, TB376FC_HVG_LOG_BIT_BLUETOOTHD,
++			    __ATOMIC_ACQ_REL) & TB376FC_HVG_LOG_BIT_BLUETOOTHD) == 0u) {
++				printf("[tb376fc-bt][vmm] masked kern.hv_vmm_present=0 for bluetoothd\n");
++			}
++			vmm_present = 0;
++		} else if (reason == TB376FC_HVG_VMM_MASK_CAMERACAPTURED) {
++			/* camera-vmm-mask: prevent CMCapture from forcing PortTypeBack/dt=2 -> Depth -> -12780 */
++			if ((__atomic_fetch_or(&sLogged, TB376FC_HVG_LOG_BIT_CAMERACAPTURED,
++			    __ATOMIC_ACQ_REL) & TB376FC_HVG_LOG_BIT_CAMERACAPTURED) == 0u) {
++				printf("[tb376fc-cam][vmm] masked kern.hv_vmm_present=0 for cameracaptured\n");
++			}
++			vmm_present = 0;
++		} else if (reason == TB376FC_HVG_VMM_MASK_AUDIOMXD) {
++			/* audio-vmm-mask (opt-in tb376fc-dp-audio>=2): prevent VirtualAudio GetProductID() from
++			 * returning ProductID=196 (Virtual iPad) and skipping ADT AcousticID=2028 */
++			if ((__atomic_fetch_or(&sLogged, TB376FC_HVG_LOG_BIT_AUDIOMXD,
++			    __ATOMIC_ACQ_REL) & TB376FC_HVG_LOG_BIT_AUDIOMXD) == 0u) {
++				printf("[tb376fc-aud][vmm] masked kern.hv_vmm_present=0 for audiomxd\n");
++			}
++			vmm_present = 0;
 +		}
 +	}
  	return SYSCTL_OUT(req, &vmm_present, sizeof(vmm_present));
