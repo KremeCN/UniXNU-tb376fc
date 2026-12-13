@@ -56,9 +56,8 @@ During early XNU bring-up:
      - Storage extent manifests (`shngext1`, `shngdat1`, `shngfw01`) ->
        `__DATA_CONST,__const`.
    - Hard link-time gates verify `0` undefined symbols, `__DATA < 0x1e8000`
-     (actual `0x1e0000`), and `__TEXT_EXEC + __KLD <= 0xb90000` (actual
-     `__TEXT_EXEC = 0xb24000` + `__KLD = 0x4000` = `0xb28000`, leaving
-     `416 KiB` / `0x68000` margin).
+     (actual `0x1e0000`), and `__TEXT_EXEC + __KLD <= 0xb90000` (with >300 KiB
+     headroom below the `24A446` fileset ceiling).
 
 3. **Late `OSMetaClass` Registration (`drivers/common/Tb376fcLateRegistration.cpp`)**:
    - All TB376FC C++ kernel drivers are stripped of `__DATA,__mod_init_func`
@@ -146,11 +145,13 @@ Enforced automatically by `tools/build.py` and `tools/pack.py` on every build:
     stage-1 caching, and Dual-DSI ULPS sleep/wake sequencing.
 - **S2Idle Standby & Decoupled Thermal Management**:
   - Coordinated standby tier (`tb376fc-standby-tier` with fallback to
-    `tb376fc-a1-tier=4`) governs PSCI `CPU_SUSPEND` deep idle, GMU HFI Mode 2
-    (`opp=0 / bw=0`) CX slumber, Dual-DSI ULPS, Novatek LPWG tap-to-wake,
-    Hall smart-cover wake (`QSH` on-change + GPIO), UFS AHIT, VPU idle,
-    SmartBattery poll throttling, SPMI keys sleep intervals, and ADSP/RPMh
-    stream release.
+    `tb376fc-a1-tier=4`) governs PSCI `CPU_SUSPEND` deep idle (unclamped CPU
+    timer deadlines + S2Idle `timer_set_user_idle_level(128)`), GMU HFI Mode 2
+    (`opp=0 / bw=0`) CX slumber + 0 Hz parked GPU DCVS/addonWatch/autoloop,
+    Dual-DSI ULPS, 0 Hz parked DP PM/microSD/MicTx/idle BT workers, 500 ms
+    tethered USB S2Idle poll, Novatek LPWG tap-to-wake, Hall smart-cover wake
+    (`QSH` on-change + GPIO), UFS AHIT, VPU idle, SmartBattery poll throttling,
+    SPMI keys sleep intervals, and ADSP/RPMh stream release.
   - Decoupled CPU/GPU thermal ladder (`Tb376fcAdreno825GmuHfi.cpp` +
     `Tb376fcEpssSmooth.cpp`) keeps steady-state thermals strictly below 85 C
     while sustaining full 120 Hz UI responsiveness (`OPP 5`, `688 MHz` steady
@@ -164,6 +165,7 @@ Enforced automatically by `tools/build.py` and `tools/pack.py` on every build:
     (`45 ms -> 1000 ms -> 3000 ms -> 8000 ms` with `90 s` background OTA TTL
     and instant `45 ms` reset on interactive UI/display-wake triggers) to avoid
     standby scan churn without sacrificing Settings responsiveness.
-  - Camera subsystem (`CAMSS` + `UVCAssistant` + `H6ISP.mediacapture`) supports
-    front/rear sensor switching and defers sleep-aborted starts cleanly across
-    S2Idle cycles.
+  - Camera subsystem (`CAMSS` + `UVCAssistant` Metal GPU ISP for both `420v`
+    and `420f` + `H6ISP.mediacapture` photo/H.264 `.mov` recording) exposes
+    `Camera.app`, supports front/rear sensor switching, and defers sleep-aborted
+    starts cleanly across S2Idle cycles.

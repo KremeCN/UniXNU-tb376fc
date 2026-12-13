@@ -15,7 +15,7 @@ This directory contains the freestanding XNU kernel mode driver (`AGXAccelerator
 - **Userspace Metal Adaptation & Lock Screen Clock Fix (`metal/`)**:
   - `Tb376fcIos27MetalShim.mm`: iPadOS 27 `NativeAdrenoMetal` ObjC++ compatibility shim linked into `NativeAdrenoMetal.bundle` by `tools/build_gpu_addon.py` (also built standalone by `tools/build.py --only gpu-metal-shim`).
   - `Tb376fcLockScreenClockFix.h`: Landscape/portrait adaptive Lock Screen clock normalization across `SpringBoard`, `PosterKit` editor extensions, and `PosterBoard` collections/gallery views.
-  - `test_gpu_addon.cpp`: 20-suite host ASan+UBSan verifier covering AdrenoMetal patches (`0001..0015`), Turnip patches (`0001..0004`), `metal2vulkan` coherent fallback, and Lock Screen / `PosterBoard` clock math.
+  - `test_gpu_addon.cpp`: 21-suite host ASan+UBSan verifier covering AdrenoMetal patches (`0001..0016`), Turnip patches (`0001..0004`), `metal2vulkan` coherent fallback, and Lock Screen / `PosterBoard` clock math.
 
 ## Boot Arguments
 

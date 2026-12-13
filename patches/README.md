@@ -62,8 +62,8 @@ Apply cumulatively in `patches/xnu/series` order (`patch -p1 --fuzz=0`) on top o
 
 ---
 
-## `patches/adreno-metal/` (15 patches)
-Apply in `patches/adreno-metal/series` order (`patch -p1 --fuzz=0`) on top of `UniXNU` `drivers/AdrenoMetal`, paired with `drivers/gpu/metal/{Tb376fcIos27MetalShim.mm,Tb376fcLockScreenClockFix.h}`. (Patches `0007`, `0009`, `0010`, `0011`, `0013`, and `0015` modify `drivers/AdrenoMetal/bridge/` and `shaders/scanout_convert.ll` and must also be applied when building `libNativeMetalBridge_pac.a`.)
+## `patches/adreno-metal/` (16 patches)
+Apply in `patches/adreno-metal/series` order (`patch -p1 --fuzz=0`) on top of `UniXNU` `drivers/AdrenoMetal`, paired with `drivers/gpu/metal/{Tb376fcIos27MetalShim.mm,Tb376fcLockScreenClockFix.h}`. (Patches `0007`, `0009`, `0010`, `0011`, `0013`, `0015`, and `0016` modify `drivers/AdrenoMetal/bridge/` and `shaders/scanout_convert.ll` and must also be applied when building `libNativeMetalBridge_pac.a`.)
 
 | Patch | Description |
 |---|---|
@@ -81,7 +81,8 @@ Apply in `patches/adreno-metal/series` order (`patch -p1 --fuzz=0`) on top of `U
 | `patches/adreno-metal/0012-frontend-getbytes-surface-clean.patch` | Clean `IOSurface`-backed `NBTexture` host cache lines via `flushSurfacesTb` (`0x7102`) before synchronous `nmb_texture_get_bytes` readback |
 | `patches/adreno-metal/0013-bridge-undeclared-usage-and-dep-tracking.patch` | Promote undeclared `RenderTarget` & `BlockWritesOnly` (`0x10000`) texture usages (Tier 1 direct promotion + Tier 2 render-target scratch load/store blit fallback) and track command-buffer resource/heap dependencies without false negatives |
 | `patches/adreno-metal/0014-frontend-archive-miss-filter.patch` | Suppress expected `MTLPipelineOptionFailOnBinaryArchiveMiss` (`bit 2`) probe misses from frontend problem journals and redundant zero-rest fallback retries |
-| `patches/adreno-metal/0015-bridge-gpu-write-surface-seed-sync.patch` | Bump kernel `IOSurfaceGetSeed()` once per unique GPU-written `IOSurface` (synchronously in `tbCamGpuSyncOn` commit wait and in `finish` completion), reject `seed == 0` in `flushSurfacesTb` seed-skip, and treat `seed == 0` as unseeded in `NativeMetalYCbCr.rs` `decide_commit_refresh` to prevent recycled `CAImageQueue` ring freezing |
+| `patches/adreno-metal/0015-bridge-gpu-write-surface-seed-sync.patch` | Bump kernel `IOSurfaceGetSeed()` once per unique GPU-written `IOSurface` (releasing `_writtenSeedLock` before `IOSurfaceLock` IPC, synchronously in `tbCamGpuSyncOn` commit wait and in `finish` completion), reject `seed == 0` in `flushSurfacesTb` seed-skip, and treat `seed == 0` as unseeded in `NativeMetalYCbCr.rs` `decide_commit_refresh` to prevent recycled `CAImageQueue` ring freezing |
+| `patches/adreno-metal/0016-bridge-ycbcr-render-target-attachment.patch` | Allow render-pass color attachment on YCbCr RGBA backing textures in `NativeMetalBridge`, eliminating `cameracaptured` Metal render-pass refusals during live capture |
 
 ---
 

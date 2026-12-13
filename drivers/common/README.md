@@ -34,8 +34,8 @@ across all TB376FC XNU drivers (`libtb376fc_common.a`).
 
 ## Verification
 
-The standalone QCOM IPC/SMMU ASan+UBSan suite (`tests/test_qcom_ipc_smmu.cpp`,
-14 tests), strict ISO C11/C++17 header syntax checks, and kernel archive safety
+The standalone QCOM IPC/SMMU ASan+UBSan suite (`drivers/common/tests/test_qcom_ipc_smmu.cpp`,
+23 tests), strict ISO C11/C++17 header syntax checks, and kernel archive safety
 gates are tested automatically via:
 
 ```bash

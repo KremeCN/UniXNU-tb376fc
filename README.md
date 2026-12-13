@@ -16,24 +16,28 @@ UniXNU checkout, Mesa checkout, iOS SDK, and user-supplied stock/device assets.
 ## Highlights
 
 - **14 freestanding arm64e kernel driver components** (`-mgeneral-regs-only
-  -fno-builtin -fno-stack-protector -Os`): Adreno 825 GPU KMD + GMU HFI/IFPC,
-  120 Hz ProMotion DPU display + DisplayPort Alt-Mode + DP Audio, Spectra CAMSS
-  dual-sensor camera, quad AW88461 speaker audio + WCD939x dual-mic capture via
-  ADSP/AudioReach SPF, WCN7750 Wi-Fi 7 + Bluetooth/BLE HID/SCO, DWC3 USB
-  device/OTG host/CDC-NCM, UFS 4.0 storage + persistent NVRAM/COW, SDHC microSD,
-  Venus VPU H.264/HEVC decoder, PMK8550 SPMI smart battery/backlight/RTC/keys,
-  Novatek SPI touch + active stylus, and QSH IMU/ALS/Hall sensors.
+  -fno-builtin -fno-stack-protector -Os`): Adreno 825 GPU KMD + GMU HFI/IFPC
+  (0 Hz S2Idle park), 120 Hz ProMotion DPU display + 4K60 DisplayPort Alt-Mode +
+  DP Audio, Spectra CAMSS dual-sensor camera, quad AW88461 speaker audio +
+  WCD939x dual-mic capture via ADSP/AudioReach SPF, WCN7750 Wi-Fi 7 +
+  Bluetooth/BLE HID/SCO, DWC3 USB device/OTG host/CDC-NCM, UFS 4.0 storage +
+  persistent NVRAM/COW, SDHC microSD, Venus VPU H.264/HEVC decoder, PMK8550 SPMI
+  smart battery/backlight/RTC/keys, Novatek SPI 10-finger multi-touch + active
+  stylus + palm rejection, and QSH IMU/ALS/Hall sensors.
 - **Userspace graphics & camera stack**:
-  - `NativeAdrenoMetal` (Metal bridge + `patches/adreno-metal/0001..0015` +
+  - `NativeAdrenoMetal` (Metal bridge + `patches/adreno-metal/0001..0016` +
     iPadOS 27 shim) and Mesa Freedreno Turnip (`patches/turnip/0001..0004`)
     built by `tools/build_gpu_addon.py` with 4K Mach-O signing and 2x bit-exact
     determinism verification.
-  - `UVCAssistant` (`CMIOExtensionProvider`) and `H6ISP.mediacapture` built
-    from `drivers/camera/`.
-- **Zero-legacy standalone build & packaging**:
-  - `tools/test.py` runs **56 host verification targets** (47 ASan+UBSan C/C++
-    driver test suites, 7 strict C11/C++17 header syntax checks, and 2
-    repository hygiene checks).
+  - `UVCAssistant` (`CMIOExtensionProvider`, Adreno 825 Metal GPU ISP for both
+    `420v` and `420f` full-range streams with reproducible AIR64 metallib
+    generation) and `H6ISP.mediacapture` (photo + H.264 `.mov` video capture for
+    rear and front sensors) built from `drivers/camera/`.
+- **Zero-legacy standalone build, CI & packaging**:
+  - `tools/test.py` runs **62 host verification targets** (51 ASan+UBSan C/C++
+    driver & XNU helper test suites, 7 strict C11/C++17 header syntax checks, 2
+    repository hygiene checks, 1 pack/codesign verifier, and 1 camera metallib
+    reproducibility check), enforced continuously by `.github/workflows/ci.yml`.
   - `tools/build.py` cross-compiles all 16 components (14 kernel archives +
     `camera-ext` + `gpu-metal-shim`, 17 artifacts, 91 TUs) and enforces 0
     FP/SIMD, 0 `dc zva`, 0 stack-protector imports, and 0 `__mod_init_func`
@@ -46,7 +50,7 @@ UniXNU checkout, Mesa checkout, iOS SDK, and user-supplied stock/device assets.
 ## Quick Start
 
 ```bash
-# 1. Run all 56 host unit tests (47 ASan+UBSan suites + headers + hygiene)
+# 1. Run all 62 host verification targets (51 ASan+UBSan suites + headers + tools + hygiene)
 python3 -B tools/test.py
 
 # 2. Run repository hygiene & binary-blob check standalone
@@ -115,7 +119,7 @@ external asset contracts, and `--mode verify` usage.
 | `drivers/storage/` | UFS 4.0 RO/RW storage, persistent NVRAM & COW store, verified block & memory helpers ([README](drivers/storage/README.md)) |
 | `patches/` | Clean `--fuzz=0` upstream patches for XNU, UniXNU, AdrenoMetal, Turnip, and Metal2Vulkan ([README](patches/README.md)) |
 | `tools/` | `test.py`, `check_hygiene.py`, `build.py`, `build_gpu_addon.py`, `pack.py`, `abi_gen.py`, `codesign4k.py`, `retained_emit.py`, `boot_stub/`, `abi/`, `policies/` |
-| `tests/` | Unit tests for the repository hygiene scanner (`test_check_hygiene.py`) |
+| `tests/` | Hygiene scanner tests (`test_check_hygiene.py`), pack/codesign tests (`test_pack_and_codesign.py`), and ISO C11 XNU helper tests (`test_warm_ls_stamp.c`, `test_psci_deep_idle.c`, `test_native_swap_guard.c`) |
 
 ## External Assets & Legal Notice
 
