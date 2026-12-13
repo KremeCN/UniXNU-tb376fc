@@ -84,6 +84,7 @@ extern int tb376fc_epss_eval_governor_v2(void *st, const void *in, void *out);
 static const uint32_t kA825OppMhz[12] = {
     0u, 264u, 362u, 510u, 644u, 688u, 763u, 873u, 937u, 1050u, 1100u, 1150u
 };
+static volatile uint32_t gWatchWakePending = 0u;
 
 namespace {
 
@@ -398,6 +399,17 @@ static void a825ProbeLlccCoherence(void) {
           gA825.llccImports ? 1u : 0u, gA825.asyncFree ? 1u : 0u,
           gA825.fastSubMode);
 }
+extern "C" void tb376fc_a825_wake_autoloop(void) {
+    IOLock *lk = __atomic_load_n(&gA825.dcvsLock, __ATOMIC_ACQUIRE);
+    if (!lk) return;
+    IOLockLock(lk);
+    IOLockWakeup(
+        lk,
+        static_cast<void *>(const_cast<uint32_t *>(&tb376fc_usb_reboot_req)),
+        false);
+    IOLockUnlock(lk);
+}
+
 static void autoloopControlEntry(void *, int) {
     uint32_t timeoutSec = 0u;
     (void)PE_parse_boot_argn("tb376fc-loop-timeout", &timeoutSec, sizeof(timeoutSec));
@@ -428,22 +440,35 @@ static void autoloopControlEntry(void *, int) {
             ? __atomic_load_n(&tb376fc_display_panel_powered, __ATOMIC_ACQUIRE) : 1u;
         const uint32_t s2Now = (&tb376fc_s2idle_current_state)
             ? __atomic_load_n(&tb376fc_s2idle_current_state, __ATOMIC_ACQUIRE) : 0u;
-        const uint32_t sleepMs = tb376fcA825AutoloopBoundedSleepMs(
-            timeoutSec, elapsedMs, tb376fcA825IsStandbyAsleep(panelNow, s2Now));
-        if (sleepMs == 0u) continue;
-        if (gA825.dcvsLock) {
-            uint64_t dl = 0ull;
-            clock_interval_to_deadline(sleepMs, kMillisecondScale, &dl);
-            IOLockLock(gA825.dcvsLock);
-            if (__atomic_load_n(&tb376fc_usb_reboot_req, __ATOMIC_ACQUIRE) == 0u) {
-                (void)IOLockSleepDeadline(
-                    gA825.dcvsLock,
-                    static_cast<void *>(const_cast<uint32_t *>(&tb376fc_usb_reboot_req)),
-                    dl, THREAD_UNINT);
+        IOLock *lk = __atomic_load_n(&gA825.dcvsLock, __ATOMIC_ACQUIRE);
+        const Tb376fcA825AutoloopWaitPlan waitPlan = tb376fcA825AutoloopPlanWait(
+            timeoutSec, elapsedMs, tb376fcA825IsStandbyAsleep(panelNow, s2Now), lk != nullptr);
+        if (waitPlan.kind == kA825AutoloopWaitNone) continue;
+        if (lk) {
+            if (waitPlan.kind == kA825AutoloopWaitIndefinite) {
+                // Normal boot (timeoutSec == 0): true 0 Hz park; woken directly by tb376fc_a825_wake_autoloop().
+                IOLockLock(lk);
+                if (__atomic_load_n(&tb376fc_usb_reboot_req, __ATOMIC_ACQUIRE) == 0u) {
+                    (void)IOLockSleep(
+                        lk,
+                        static_cast<void *>(const_cast<uint32_t *>(&tb376fc_usb_reboot_req)),
+                        THREAD_UNINT);
+                }
+                IOLockUnlock(lk);
+            } else {
+                uint64_t dl = 0ull;
+                clock_interval_to_deadline(waitPlan.sleepMs, kMillisecondScale, &dl);
+                IOLockLock(lk);
+                if (__atomic_load_n(&tb376fc_usb_reboot_req, __ATOMIC_ACQUIRE) == 0u) {
+                    (void)IOLockSleepDeadline(
+                        lk,
+                        static_cast<void *>(const_cast<uint32_t *>(&tb376fc_usb_reboot_req)),
+                        dl, THREAD_UNINT);
+                }
+                IOLockUnlock(lk);
             }
-            IOLockUnlock(gA825.dcvsLock);
         } else {
-            IOSleep(sleepMs);
+            IOSleep(waitPlan.sleepMs);
         }
     }
 }
@@ -452,13 +477,64 @@ static void addonWatchEntry(void *, int) {
     uint64_t hwCtrCarryActUs = 0ull;
     uint32_t hwCtrCarryBbN = 0u;
     for (uint32_t i = 0u; i < 36u; ++i) {
-        IOSleep(i < 2u ? 10000u : 15000u);
+        for (;;) {
+            if (__atomic_load_n(&gA825.scrubberStop, __ATOMIC_ACQUIRE) != 0u) return;
+            const uint32_t panelPre = (&tb376fc_display_panel_powered)
+                ? __atomic_load_n(&tb376fc_display_panel_powered, __ATOMIC_ACQUIRE) : 1u;
+            const uint32_t s2Pre = (&tb376fc_s2idle_current_state)
+                ? __atomic_load_n(&tb376fc_s2idle_current_state, __ATOMIC_ACQUIRE) : 0u;
+            IOLock *lk = __atomic_load_n(&gA825.dcvsLock, __ATOMIC_ACQUIRE);
+            const Tb376fcA825WatchWaitPlan watchPlan = tb376fcA825WatchPlanWait(
+                i, panelPre, s2Pre, lk != nullptr);
+            if (watchPlan.kind == kA825WatchWaitIndefinite) {
+                if (!__atomic_load_n(&gA825.dcvsEnabled, __ATOMIC_ACQUIRE) &&
+                    __atomic_load_n(&gA825.ovfCount, __ATOMIC_RELAXED) > 0u) {
+                    uint64_t watchNowNs = 0ull;
+                    absolutetime_to_nanoseconds(mach_absolute_time(), &watchNowNs);
+                    (void)a825OverflowTrim(watchNowNs, true);
+                }
+                IOLockLock(lk);
+                const uint32_t panelLk = (&tb376fc_display_panel_powered)
+                    ? __atomic_load_n(&tb376fc_display_panel_powered, __ATOMIC_ACQUIRE) : 1u;
+                const uint32_t s2Lk = (&tb376fc_s2idle_current_state)
+                    ? __atomic_load_n(&tb376fc_s2idle_current_state, __ATOMIC_ACQUIRE) : 0u;
+                if (__atomic_exchange_n(&gWatchWakePending, 0u, __ATOMIC_ACQ_REL) == 0u &&
+                    __atomic_load_n(&gA825.scrubberStop, __ATOMIC_ACQUIRE) == 0u &&
+                    !tb376fcA825ShouldLogWatch(panelLk, s2Lk)) {
+                    (void)IOLockSleep(
+                        lk,
+                        static_cast<void *>(const_cast<uint32_t *>(&gWatchWakePending)),
+                        THREAD_UNINT);
+                    __atomic_store_n(&gWatchWakePending, 0u, __ATOMIC_RELEASE);
+                }
+                IOLockUnlock(lk);
+                continue;
+            }
+            if (lk) {
+                uint64_t dl = 0ull;
+                clock_interval_to_deadline(watchPlan.sleepMs, kMillisecondScale, &dl);
+                IOLockLock(lk);
+                if (__atomic_exchange_n(&gWatchWakePending, 0u, __ATOMIC_ACQ_REL) == 0u &&
+                    __atomic_load_n(&gA825.scrubberStop, __ATOMIC_ACQUIRE) == 0u) {
+                    (void)IOLockSleepDeadline(
+                        lk,
+                        static_cast<void *>(const_cast<uint32_t *>(&gWatchWakePending)),
+                        dl, THREAD_UNINT);
+                }
+                IOLockUnlock(lk);
+            } else {
+                IOSleep(watchPlan.sleepMs);
+            }
+            break;
+        }
+        if (__atomic_load_n(&gA825.scrubberStop, __ATOMIC_ACQUIRE) != 0u) break;
         const uint32_t panelNow = (&tb376fc_display_panel_powered)
             ? __atomic_load_n(&tb376fc_display_panel_powered, __ATOMIC_ACQUIRE) : 1u;
         const uint32_t s2Now = (&tb376fc_s2idle_current_state)
             ? __atomic_load_n(&tb376fc_s2idle_current_state, __ATOMIC_ACQUIRE) : 0u;
         if (!tb376fcA825ShouldLogWatch(panelNow, s2Now)) {
-            if (!gA825.dcvsEnabled && __atomic_load_n(&gA825.ovfCount, __ATOMIC_RELAXED) > 0u) {
+            if (!__atomic_load_n(&gA825.dcvsEnabled, __ATOMIC_ACQUIRE) &&
+                __atomic_load_n(&gA825.ovfCount, __ATOMIC_RELAXED) > 0u) {
                 uint64_t watchNowNs = 0ull;
                 absolutetime_to_nanoseconds(mach_absolute_time(), &watchNowNs);
                 (void)a825OverflowTrim(watchNowNs, true);
@@ -1695,6 +1771,7 @@ void a825WakeScrubber(void) {
 void a825StopScrubber(void) {
     __atomic_store_n(&gA825.scrubberStop, 1u, __ATOMIC_RELEASE);
     a825WakeScrubber();
+    a825WakeWatch();
     for (uint32_t ms = 0u; ms < 250u; ++ms) {
         if (__atomic_load_n(&gA825.scrubberRunning, __ATOMIC_ACQUIRE) == 0u) break;
         IOSleep(1);
@@ -1960,14 +2037,32 @@ static void a825ProbeDfpsAndIrqRo(void) {
 // ============================================================================
 
 void a825WakeDcvs(void) {
-    if (!gA825.dcvsEnabled) return;
+    if (!__atomic_load_n(&gA825.dcvsEnabled, __ATOMIC_ACQUIRE)) return;
     __atomic_store_n(&gA825.dcvsWakePending, 1u, __ATOMIC_RELEASE);
-    IOLock *lk = gA825.dcvsLock;
+    IOLock *lk = __atomic_load_n(&gA825.dcvsLock, __ATOMIC_ACQUIRE);
     if (lk) {
         IOLockLock(lk);
         IOLockWakeup(lk, &gA825.dcvsLock, false);
         IOLockUnlock(lk);
     }
+}
+
+void a825WakeWatch(void) {
+    __atomic_store_n(&gWatchWakePending, 1u, __ATOMIC_RELEASE);
+    IOLock *lk = __atomic_load_n(&gA825.dcvsLock, __ATOMIC_ACQUIRE);
+    if (lk) {
+        IOLockLock(lk);
+        IOLockWakeup(
+            lk,
+            static_cast<void *>(const_cast<uint32_t *>(&gWatchWakePending)),
+            false);
+        IOLockUnlock(lk);
+    }
+}
+
+extern "C" void tb376fc_a825_notify_wake(void) {
+    a825WakeDcvs();
+    a825WakeWatch();
 }
 
 static void a825FenceWakeCall(thread_call_param_t, thread_call_param_t) {
@@ -2165,7 +2260,7 @@ static void a825DcvsEntry(void *, wait_result_t) {
     while (__atomic_load_n(&gA825.started, __ATOMIC_ACQUIRE) &&
            __atomic_load_n(&gA825.dcvsEnabled, __ATOMIC_ACQUIRE)) {
         // 8 ms (120 Hz aligned) during active touch/GPU; 20 ms awake idle;
-        // 100 ms during 500 ms S2Idle IFPC grace; 2000 ms parked once IFPC/slumber latched!
+        // 100 ms during 500 ms S2Idle IFPC grace; 0 Hz indefinite park once IFPC/slumber latched!
         const uint32_t panelPre = (&tb376fc_display_panel_powered)
             ? __atomic_load_n(&tb376fc_display_panel_powered, __ATOMIC_ACQUIRE) : 1u;
         const uint32_t s2Pre = (&tb376fc_s2idle_current_state)
@@ -2174,27 +2269,47 @@ static void a825DcvsEntry(void *, wait_result_t) {
         const bool oobHeldPre = __atomic_load_n(&gA825.oobHeld, __ATOMIC_ACQUIRE);
         const bool slumberParkedPre = (gA825.ifpc.slumberActive != 0u) || (gA825.ifpc.slumberBlocked != 0u) ||
             (gA825.ifpc.mode == kA825IfpcModeSlumber && !oobHeldPre);
-        const uint32_t sleepMs = tb376fcA825DcvsSleepMs(
+        IOLock *dcvsLk = __atomic_load_n(&gA825.dcvsLock, __ATOMIC_ACQUIRE);
+        const Tb376fcA825DcvsWaitPlan dcvsWait = tb376fcA825DcvsPlanWait(
             asleepPre, gA825.ifpc.mode, oobHeldPre, slumberParkedPre,
-            wasActive, govSt.heavyHoldMs);
-        if (gA825.dcvsLock) {
-            uint64_t dl = 0ull;
-            clock_interval_to_deadline(sleepMs, kMillisecondScale, &dl);
-            IOLockLock(gA825.dcvsLock);
-            if (__atomic_exchange_n(&gA825.dcvsWakePending, 0u, __ATOMIC_ACQ_REL) == 0u) {
-                (void)IOLockSleepDeadline(gA825.dcvsLock, &gA825.dcvsLock, dl, THREAD_UNINT);
+            wasActive, govSt.heavyHoldMs, dcvsLk != nullptr);
+        if (dcvsLk) {
+            if (dcvsWait.kind == kA825DcvsWaitIndefinite) {
+                IOLockLock(dcvsLk);
+                const uint32_t panelLk = (&tb376fc_display_panel_powered)
+                    ? __atomic_load_n(&tb376fc_display_panel_powered, __ATOMIC_ACQUIRE) : 1u;
+                const uint32_t s2Lk = (&tb376fc_s2idle_current_state)
+                    ? __atomic_load_n(&tb376fc_s2idle_current_state, __ATOMIC_ACQUIRE) : 0u;
+                const bool stillAsleep = tb376fcA825IsStandbyAsleep(panelLk, s2Lk);
+                const bool stillRunning = __atomic_load_n(&gA825.started, __ATOMIC_ACQUIRE) &&
+                    __atomic_load_n(&gA825.dcvsEnabled, __ATOMIC_ACQUIRE);
+                const bool noNewWork = (__atomic_load_n(&gA825.submits, __ATOMIC_RELAXED) == lastSubs) &&
+                    !__atomic_load_n(&gA825.oobHeld, __ATOMIC_ACQUIRE);
+                if (__atomic_exchange_n(&gA825.dcvsWakePending, 0u, __ATOMIC_ACQ_REL) == 0u &&
+                    stillAsleep && stillRunning && noNewWork) {
+                    (void)IOLockSleep(dcvsLk, &gA825.dcvsLock, THREAD_UNINT);
+                }
+                IOLockUnlock(dcvsLk);
+            } else {
+                uint64_t dl = 0ull;
+                clock_interval_to_deadline(dcvsWait.sleepMs, kMillisecondScale, &dl);
+                IOLockLock(dcvsLk);
+                if (__atomic_exchange_n(&gA825.dcvsWakePending, 0u, __ATOMIC_ACQ_REL) == 0u) {
+                    (void)IOLockSleepDeadline(dcvsLk, &gA825.dcvsLock, dl, THREAD_UNINT);
+                }
+                IOLockUnlock(dcvsLk);
             }
-            IOLockUnlock(gA825.dcvsLock);
         } else {
-            IOSleep(sleepMs);
+            IOSleep(dcvsWait.sleepMs);
         }
         if (!__atomic_load_n(&gA825.started, __ATOMIC_ACQUIRE) || !gA825.gxOn ||
             !__atomic_load_n(&gA825.dcvsEnabled, __ATOMIC_ACQUIRE)) break;
 
         uint64_t nowNs = 0ull;
         absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+        const uint32_t fallbackMs = (dcvsWait.sleepMs != 0u) ? dcvsWait.sleepMs : kA825DcvsSleepParkedMs;
         const uint32_t dtMs = (lastPollNs != 0ull && nowNs > lastPollNs)
-            ? static_cast<uint32_t>((nowNs - lastPollNs) / 1000000ull) : sleepMs;
+            ? static_cast<uint32_t>((nowNs - lastPollNs) / 1000000ull) : fallbackMs;
 
         const uint32_t panelOn = (&tb376fc_display_panel_powered)
             ? __atomic_load_n(&tb376fc_display_panel_powered, __ATOMIC_ACQUIRE) : 1u;
@@ -2264,15 +2379,10 @@ static void a825DcvsEntry(void *, wait_result_t) {
         if (!isAsleep && prevAsleep) {
             a825WakeScrubber();
         }
-        // S2-03 part 4: wake autoloop immediately from its 5000 ms S2Idle sleep on wake or CMD_REBOOT!
-        if (gA825.dcvsLock &&
-            ((!isAsleep && prevAsleep) || (__atomic_load_n(&tb376fc_usb_reboot_req, __ATOMIC_ACQUIRE) != 0u))) {
-            IOLockLock(gA825.dcvsLock);
-            IOLockWakeup(
-                gA825.dcvsLock,
-                static_cast<void *>(const_cast<uint32_t *>(&tb376fc_usb_reboot_req)),
-                false);
-            IOLockUnlock(gA825.dcvsLock);
+        // Belt-and-suspenders wakeup if CMD_REBOOT is already latched (primary wake is direct
+        // tb376fc_a825_wake_autoloop() from USB; autoloop no longer wakes on S2Idle exit).
+        if (__atomic_load_n(&tb376fc_usb_reboot_req, __ATOMIC_ACQUIRE) != 0u) {
+            tb376fc_a825_wake_autoloop();
         }
 
         // Poll RO TSENS v2.8.0 every 100ms during active/boot turbo, 250ms idle, 1000ms S2Idle.
@@ -2458,8 +2568,10 @@ static void a825DcvsEntry(void *, wait_result_t) {
 static void a825InitGpuDcvs(void) {
     if (!gA825.started || !gA825.gxOn || !gA825.oobHeld) return;
     if (!gA825.hfiLock) gA825.hfiLock = IOLockAlloc();
-    if (!gA825.dcvsLock) gA825.dcvsLock = IOLockAlloc();
-    if (!gA825.hfiLock || !gA825.dcvsLock) return;
+    if (!__atomic_load_n(&gA825.dcvsLock, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&gA825.dcvsLock, IOLockAlloc(), __ATOMIC_RELEASE);
+    }
+    if (!gA825.hfiLock || !__atomic_load_n(&gA825.dcvsLock, __ATOMIC_ACQUIRE)) return;
 
     // Cool DCVS live silicon self-test: 1100 MHz -> 688 MHz -> 264 MHz idle (opp=1,bw=3) -> 688 MHz
     uint32_t fwErr = 0u;
@@ -2533,7 +2645,9 @@ static void a825ProbeGpuMhzAndPreemptRo(void) {
     uint64_t hIb = 0ull;
     void *vIb = nullptr;
     if (!gA825.hfiLock) gA825.hfiLock = IOLockAlloc();
-    if (!gA825.dcvsLock) gA825.dcvsLock = IOLockAlloc();
+    if (!__atomic_load_n(&gA825.dcvsLock, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&gA825.dcvsLock, IOLockAlloc(), __ATOMIC_RELEASE);
+    }
     if (tb376fc_a825_bo_alloc(65536u, 12u, &hIb, &vIb) != 0) {
         return;
     }
@@ -2667,6 +2781,9 @@ extern "C" int tb376fc_a825_publish_service_and_selftest(void) {
             }
             agx->release();
         }
+    }
+    if (!__atomic_load_n(&gA825.dcvsLock, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&gA825.dcvsLock, IOLockAlloc(), __ATOMIC_RELEASE);
     }
     thread_t watchThr = nullptr;
     if (kernel_thread_start(addonWatchEntry, nullptr, &watchThr) == KERN_SUCCESS && watchThr) {

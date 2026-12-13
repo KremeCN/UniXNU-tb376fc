@@ -45,6 +45,7 @@ __attribute__((weak)) void tb376fc_touch_on_display_pre_reset(void) {}
 __attribute__((weak)) void tb376fc_touch_on_display_post_reset_fw_load(void) {}
 __attribute__((weak)) void tb376fc_audio_notify_wake(void) {}
 __attribute__((weak)) void tb376fc_bt_notify_wake(void) {}
+__attribute__((weak)) void tb376fc_a825_notify_wake(void) {}
 __attribute__((weak)) void tb376fc_vpu_notify_s2idle(uint32_t s2idle_state) { (void)s2idle_state; }
 extern void tb376fc_a1_s2idle_sync_power_state(uint32_t s2idle_state, uint32_t wake_reason) __attribute__((weak_import));
 __attribute__((weak)) int tb376fc_sdcard_notify_sleep(bool sleeping) { (void)sleeping; return 0; }
@@ -4041,6 +4042,7 @@ public:
                 resumeVsyncForPower();
                 tb376fc_audio_notify_wake();
                 tb376fc_bt_notify_wake();
+                tb376fc_a825_notify_wake();
                 tb376fc_dp_pm_notify_display_power();
                 tb376fc_display_power_wakes=tb376fc_display_power_wakes+1u;
                 IOLog("[tb376fc-disp-pwr] wake (0->1) stg=%u dcs=%u ulps=%u rpmh=%u hz=%u rc=%d wakes=%u\n",
@@ -4083,6 +4085,7 @@ public:
                 if(prev==0U) {
                     tb376fc_audio_notify_wake();
                     tb376fc_bt_notify_wake();
+                    tb376fc_a825_notify_wake();
                     tb376fc_dp_pm_notify_display_power();
                     tb376fc_display_power_wakes=tb376fc_display_power_wakes+1u;
                     IOLog("[tb376fc-disp-pwr] wake (0->1) rpmh_reassert=%u hz=%u vsync_resumed=1 wakes=%u\n",

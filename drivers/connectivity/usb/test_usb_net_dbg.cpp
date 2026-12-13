@@ -1508,6 +1508,84 @@ static bool testDbgTxBusyRetryAndNcmInitLinkUp() {
     return true;
 }
 
+static uint32_t gAutoloopWakeCalls = 0u;
+static uint32_t gAutoloopWakeSeenRebootReq = 0u;
+
+extern "C" volatile uint32_t tb376fc_usb_reboot_req;
+extern "C" void tb376fc_a825_wake_autoloop(void) {
+    gAutoloopWakeSeenRebootReq = __atomic_load_n(&tb376fc_usb_reboot_req, __ATOMIC_ACQUIRE);
+    gAutoloopWakeCalls++;
+}
+
+// ============================================================================
+// Test 14: USB CMD_REBOOT ("RBT1") Direct GPU Autoloop 0 Hz Wakeup Hook
+// ============================================================================
+static bool testCmdRebootWakesGpuAutoloopDirectly() {
+    ActiveDwc3Fixture f;
+    CHECK(f.bringUpConfigured());
+
+    alignas(64) uint8_t dbgTx[512] = {};
+    alignas(64) uint8_t dbgRx[512] = {};
+    uint8_t ringStorage[512] = {};
+    const uint64_t kDbgTxPhys = UINT64_C(0x8c1008000);
+    const uint64_t kDbgRxPhys = UINT64_C(0x8c1008400);
+    f.hw.addDma(kDbgTxPhys, dbgTx, sizeof(dbgTx));
+    f.hw.addDma(kDbgRxPhys, dbgRx, sizeof(dbgRx));
+
+    Tb376fcUsbDbgSession dbg;
+    CHECK(tb376fcUsbDbgInit(&dbg, ringStorage, sizeof(ringStorage),
+                            dbgTx, kDbgTxPhys, sizeof(dbgTx),
+                            dbgRx, kDbgRxPhys, sizeof(dbgRx)) == TB376FC_USBDBG_OK);
+    CHECK(tb376fcUsbDbgAttachEngine(&dbg, &f.engine, nullptr) == TB376FC_USBDBG_OK);
+    CHECK(tb376fcUsbDbgPoll(&dbg) == TB376FC_USBDBG_OK);
+
+    __atomic_store_n(&tb376fc_usb_reboot_req, 0u, __ATOMIC_RELEASE);
+    gAutoloopWakeCalls = 0u;
+    gAutoloopWakeSeenRebootReq = 0u;
+
+    uint8_t cmdBuf[64] = {};
+    uint32_t cmdLen = 0u;
+    uint32_t proc = 0u;
+
+    // 1. Bad magic ("NOPE") MUST NOT set tb376fc_usb_reboot_req or wake autoloop
+    Tb376fcUsbDbgFrameHeader hdr = {};
+    hdr.magic = TB376FC_USBDBG_MAGIC;
+    hdr.version = TB376FC_USBDBG_PROTO_VERSION;
+    hdr.type = 0x85u;
+    hdr.seq = 1u;
+    hdr.payloadLen = 4u;
+    const uint8_t badPay[4] = { 'N', 'O', 'P', 'E' };
+    CHECK(tb376fcUsbDbgEncodeFrame(&hdr, badPay, cmdBuf, sizeof(cmdBuf), &cmdLen) == TB376FC_USBDBG_OK);
+    CHECK(f.hw.completeBulkOut(TB376FC_USB_PHY_EP_DBG_OUT, cmdBuf, cmdLen));
+    CHECK(tb376fcDwc3PollEvents(&f.engine, &proc) == TB376FC_USB_OK);
+    std::vector<uint8_t> rep;
+    CHECK(f.hw.completeBulkIn(TB376FC_USB_PHY_EP_DBG_IN, &rep));
+    CHECK(tb376fcDwc3PollEvents(&f.engine, &proc) == TB376FC_USB_OK);
+    CHECK(__atomic_load_n(&tb376fc_usb_reboot_req, __ATOMIC_ACQUIRE) == 0u);
+    CHECK(gAutoloopWakeCalls == 0u);
+
+    // 2. Valid magic ("RBT1") MUST store tb376fc_usb_reboot_req=1 BEFORE calling tb376fc_a825_wake_autoloop()
+    hdr.seq = 2u;
+    const uint8_t okPay[4] = { 'R', 'B', 'T', '1' };
+    CHECK(tb376fcUsbDbgEncodeFrame(&hdr, okPay, cmdBuf, sizeof(cmdBuf), &cmdLen) == TB376FC_USBDBG_OK);
+    CHECK(f.hw.completeBulkOut(TB376FC_USB_PHY_EP_DBG_OUT, cmdBuf, cmdLen));
+    CHECK(tb376fcDwc3PollEvents(&f.engine, &proc) == TB376FC_USB_OK);
+    CHECK(f.hw.completeBulkIn(TB376FC_USB_PHY_EP_DBG_IN, &rep));
+    CHECK(tb376fcDwc3PollEvents(&f.engine, &proc) == TB376FC_USB_OK);
+    Tb376fcUsbDbgFrameHeader decHdr = {};
+    const uint8_t *decPay = nullptr;
+    CHECK(tb376fcUsbDbgDecodeFrame(rep.data(), static_cast<uint32_t>(rep.size()), &decHdr, &decPay, nullptr) ==
+          TB376FC_USBDBG_OK);
+    CHECK(decHdr.type == TB376FC_USBDBG_PKT_CMD_REPLY && decHdr.payloadLen == 4u &&
+          std::memcmp(decPay, "OKRB", 4u) == 0);
+    CHECK(__atomic_load_n(&tb376fc_usb_reboot_req, __ATOMIC_ACQUIRE) == 1u);
+    CHECK(gAutoloopWakeCalls == 1u && gAutoloopWakeSeenRebootReq == 1u);
+
+    __atomic_store_n(&tb376fc_usb_reboot_req, 0u, __ATOMIC_RELEASE);
+    tb376fcUsbDbgDetach(&dbg);
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -1529,6 +1607,7 @@ int main() {
         { "dwc3_error_recovery_and_ep0_guards", testDwc3ErrorRecoveryAndEp0Guards },
         { "cache_pull_safety_and_ncm_busy_retry", testCachePullSafetyAndNcmBusyRetry },
         { "dbg_tx_busy_retry_and_ncm_init_linkup", testDbgTxBusyRetryAndNcmInitLinkUp },
+        { "cmd_reboot_wakes_gpu_autoloop_directly", testCmdRebootWakesGpuAutoloopDirectly },
     };
 
     int passed = 0;

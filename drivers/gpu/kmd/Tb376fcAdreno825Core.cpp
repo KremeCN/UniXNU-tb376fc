@@ -2139,6 +2139,8 @@ int a825CoreStopLocked(void) {
             IOLockWakeup(dcvsLk, &gA825.dcvsLock, false);
             IOLockUnlock(dcvsLk);
         }
+        __atomic_store_n(&gA825.scrubberStop, 1u, __ATOMIC_RELEASE);
+        a825WakeWatch();
         for (uint32_t ms = 0u; ms < 500u && __atomic_load_n(&gA825.dcvsRunning, __ATOMIC_ACQUIRE) != 0u; ++ms) {
             IOSleep(1);
         }

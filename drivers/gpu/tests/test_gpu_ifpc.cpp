@@ -3750,6 +3750,221 @@ void testMetal120HzTuning() {
     assert(tb376fcA825HfiPollDelayUs(UINT32_MAX) == 0u);
 }
 
+void testAutoloopZeroHzParkAndDirectWake() {
+    // 1. Normal boot (timeoutSec == 0) with dcvsLock -> true 0 Hz indefinite park (both awake & S2Idle)
+    {
+        const auto pAwake = tb376fcA825AutoloopPlanWait(0u, 0u, false, true);
+        const auto pSleep = tb376fcA825AutoloopPlanWait(0u, 123456u, true, true);
+        assert(pAwake.kind == kA825AutoloopWaitIndefinite && pAwake.sleepMs == 0u);
+        assert(pSleep.kind == kA825AutoloopWaitIndefinite && pSleep.sleepMs == 0u);
+    }
+
+    // 2. Timed boot (timeoutSec > 0) with dcvsLock -> exact remaining deadline in ONE IOLockSleepDeadline
+    {
+        const auto p0 = tb376fcA825AutoloopPlanWait(240u, 0u, true, true);
+        assert(p0.kind == kA825AutoloopWaitDeadline && p0.sleepMs == 240000u);
+        const auto pMidAwake = tb376fcA825AutoloopPlanWait(240u, 100000u, false, true);
+        assert(pMidAwake.kind == kA825AutoloopWaitDeadline && pMidAwake.sleepMs == 140000u);
+        const auto pLast = tb376fcA825AutoloopPlanWait(240u, 239999u, true, true);
+        assert(pLast.kind == kA825AutoloopWaitDeadline && pLast.sleepMs == 1u);
+        const auto pExact = tb376fcA825AutoloopPlanWait(240u, 240000u, true, true);
+        assert(pExact.kind == kA825AutoloopWaitNone && pExact.sleepMs == 0u);
+        const auto pOver = tb376fcA825AutoloopPlanWait(240u, 500000u, false, true);
+        assert(pOver.kind == kA825AutoloopWaitNone && pOver.sleepMs == 0u);
+        // 600s max failsafe + overflow saturation guard
+        const auto pMax = tb376fcA825AutoloopPlanWait(600u, 500u, true, true);
+        assert(pMax.kind == kA825AutoloopWaitDeadline && pMax.sleepMs == 599500u);
+        const auto pSat = tb376fcA825AutoloopPlanWait(5000000u, 0u, true, true);
+        assert(pSat.kind == kA825AutoloopWaitDeadline && pSat.sleepMs == UINT32_MAX);
+    }
+
+    // 3. Lockless fallback (!hasLock) preserves bounded 5000 ms asleep / 1000 ms awake cadence
+    {
+        const auto pNoLkSleep = tb376fcA825AutoloopPlanWait(0u, 0u, true, false);
+        assert(pNoLkSleep.kind == kA825AutoloopWaitDeadline && pNoLkSleep.sleepMs == 5000u);
+        const auto pNoLkAwake = tb376fcA825AutoloopPlanWait(0u, 0u, false, false);
+        assert(pNoLkAwake.kind == kA825AutoloopWaitDeadline && pNoLkAwake.sleepMs == 1000u);
+        const auto pNoLkTo = tb376fcA825AutoloopPlanWait(240u, 237500u, true, false);
+        assert(pNoLkTo.kind == kA825AutoloopWaitDeadline && pNoLkTo.sleepMs == 2500u);
+        const auto pNoLkCap = tb376fcA825AutoloopPlanWait(240u, 0u, true, false);
+        assert(pNoLkCap.kind == kA825AutoloopWaitDeadline && pNoLkCap.sleepMs == 5000u);
+    }
+
+    // 4. Zero-lost-wakeup proof: exact lock/predicate/sleep vs store-release/lock/notify protocol
+    //    (500 back-to-back iterations exercising both wake-before-park and wake-during-park).
+    for (uint32_t iter = 0u; iter < 500u; ++iter) {
+        std::mutex lk;
+        std::condition_variable cv;
+        std::atomic<uint32_t> rebootReq{0u};
+        std::atomic<bool> woken{false};
+
+        std::thread autoloopThr([&]() {
+            const auto plan = tb376fcA825AutoloopPlanWait(0u, 0u, true, true);
+            assert(plan.kind == kA825AutoloopWaitIndefinite);
+            std::unique_lock<std::mutex> guard(lk);
+            while (rebootReq.load(std::memory_order_acquire) == 0u) {
+                cv.wait(guard);
+            }
+            woken.store(true, std::memory_order_release);
+        });
+
+        // Alternate firing immediately (races with lock entry) and after tiny yield (wakes parked thread)
+        if ((iter & 1u) != 0u) {
+            std::this_thread::yield();
+        }
+        // Mirror USB RBT1 + tb376fc_a825_wake_autoloop(): store release -> lock -> wakeup -> unlock
+        rebootReq.store(1u, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> guard(lk);
+            cv.notify_all();
+        }
+
+        autoloopThr.join();
+        assert(woken.load(std::memory_order_acquire));
+    }
+}
+
+void testDcvsAndWatchZeroHzS2IdlePark() {
+    // 1. a825DcvsEntry wait planner: true 0 Hz indefinite park ONLY once IFPC/slumber latched in S2Idle with dcvsLock
+    {
+        // Awake active/idle/heavy -> always timed deadline (8 ms / 20 ms)
+        const auto pAct = tb376fcA825DcvsPlanWait(false, kA825IfpcModeCxSlumber, true, false, true, 0u, true);
+        assert(pAct.kind == kA825DcvsWaitDeadline && pAct.sleepMs == 8u);
+        const auto pHvy = tb376fcA825DcvsPlanWait(false, kA825IfpcModeCxSlumber, true, false, false, 40u, true);
+        assert(pHvy.kind == kA825DcvsWaitDeadline && pHvy.sleepMs == 8u);
+        const auto pIdl = tb376fcA825DcvsPlanWait(false, kA825IfpcModeCxSlumber, true, false, false, 0u, true);
+        assert(pIdl.kind == kA825DcvsWaitDeadline && pIdl.sleepMs == 20u);
+
+        // S2Idle with IFPC off -> stays 20 ms timed deadline
+        const auto pOff = tb376fcA825DcvsPlanWait(true, kA825IfpcModeOff, true, false, false, 0u, true);
+        assert(pOff.kind == kA825DcvsWaitDeadline && pOff.sleepMs == 20u);
+
+        // S2Idle during 500 ms IFPC grace (OOB held or slumber not yet latched) -> 100 ms timed grace poll
+        const auto pGr1 = tb376fcA825DcvsPlanWait(true, kA825IfpcModeGxOob, true, false, false, 0u, true);
+        assert(pGr1.kind == kA825DcvsWaitDeadline && pGr1.sleepMs == 100u);
+        const auto pGr2 = tb376fcA825DcvsPlanWait(true, kA825IfpcModeSlumber, false, false, false, 0u, true);
+        assert(pGr2.kind == kA825DcvsWaitDeadline && pGr2.sleepMs == 100u);
+        const auto pGr3 = tb376fcA825DcvsPlanWait(true, kA825IfpcModeCxSlumber, false, false, false, 0u, true);
+        assert(pGr3.kind == kA825DcvsWaitDeadline && pGr3.sleepMs == 100u);
+
+        // S2Idle once IFPC/slumber latched + hasLock -> true 0 Hz indefinite park!
+        const auto pPk1 = tb376fcA825DcvsPlanWait(true, kA825IfpcModeGxOob, false, false, false, 0u, true);
+        assert(pPk1.kind == kA825DcvsWaitIndefinite && pPk1.sleepMs == 0u);
+        const auto pPk2 = tb376fcA825DcvsPlanWait(true, kA825IfpcModeSlumber, false, true, false, 0u, true);
+        assert(pPk2.kind == kA825DcvsWaitIndefinite && pPk2.sleepMs == 0u);
+        const auto pPk3 = tb376fcA825DcvsPlanWait(true, kA825IfpcModeCxSlumber, false, true, false, 0u, true);
+        assert(pPk3.kind == kA825DcvsWaitIndefinite && pPk3.sleepMs == 0u);
+
+        // Active GPU submit during S2Idle immediately exits park -> 8 ms active cadence
+        const auto pSub = tb376fcA825DcvsPlanWait(true, kA825IfpcModeCxSlumber, false, true, true, 0u, true);
+        assert(pSub.kind == kA825DcvsWaitDeadline && pSub.sleepMs == 8u);
+
+        // Lockless fallback (!hasLock) preserves 2000 ms parked deadline
+        const auto pNoLk = tb376fcA825DcvsPlanWait(true, kA825IfpcModeCxSlumber, false, true, false, 0u, false);
+        assert(pNoLk.kind == kA825DcvsWaitDeadline && pNoLk.sleepMs == kA825DcvsSleepParkedMs);
+    }
+
+    // 2. addonWatchEntry wait planner: 10s/15s awake, true 0 Hz indefinite park in S2Idle with dcvsLock
+    {
+        const auto w0 = tb376fcA825WatchPlanWait(0u, 1u, 0u, true);
+        assert(w0.kind == kA825WatchWaitDeadline && w0.sleepMs == 10000u);
+        const auto w1 = tb376fcA825WatchPlanWait(1u, 1u, 0u, true);
+        assert(w1.kind == kA825WatchWaitDeadline && w1.sleepMs == 10000u);
+        const auto w2 = tb376fcA825WatchPlanWait(2u, 1u, 0u, true);
+        assert(w2.kind == kA825WatchWaitDeadline && w2.sleepMs == 15000u);
+        const auto wWake = tb376fcA825WatchPlanWait(5u, 0u, 4u, true);
+        assert(wWake.kind == kA825WatchWaitDeadline && wWake.sleepMs == 15000u);
+
+        // Panel off or S2Idle quiesced + hasLock -> true 0 Hz indefinite park
+        const auto wSlp1 = tb376fcA825WatchPlanWait(3u, 0u, 3u, true);
+        assert(wSlp1.kind == kA825WatchWaitIndefinite && wSlp1.sleepMs == 0u);
+        const auto wSlp2 = tb376fcA825WatchPlanWait(3u, 0u, 0u, true);
+        assert(wSlp2.kind == kA825WatchWaitIndefinite && wSlp2.sleepMs == 0u);
+        const auto wSlp3 = tb376fcA825WatchPlanWait(3u, 1u, 3u, true);
+        assert(wSlp3.kind == kA825WatchWaitIndefinite && wSlp3.sleepMs == 0u);
+
+        // Lockless fallback (!hasLock) preserves 10s/15s cadence
+        const auto wNoLk = tb376fcA825WatchPlanWait(3u, 0u, 3u, false);
+        assert(wNoLk.kind == kA825WatchWaitDeadline && wNoLk.sleepMs == 15000u);
+    }
+
+    // 3. Zero-lost-wakeup concurrency proof (500 iterations each): DCVS wake (submit / display wake / stop)
+    //    and addonWatch wake (display wake / stop) under lock + predicate re-check protocol
+    for (uint32_t iter = 0u; iter < 500u; ++iter) {
+        std::mutex lk;
+        std::condition_variable cvDcvs;
+        std::condition_variable cvWatch;
+        std::atomic<uint32_t> panelOn{0u};
+        std::atomic<uint32_t> s2State{3u};
+        std::atomic<uint32_t> submits{10u};
+        std::atomic<uint32_t> dcvsWakePending{0u};
+        std::atomic<uint32_t> watchWakePending{0u};
+        std::atomic<bool> dcvsWoken{false};
+        std::atomic<bool> watchWoken{false};
+
+        std::thread dcvsThr([&]() {
+            const auto plan = tb376fcA825DcvsPlanWait(true, kA825IfpcModeCxSlumber, false, true, false, 0u, true);
+            assert(plan.kind == kA825DcvsWaitIndefinite);
+            std::unique_lock<std::mutex> guard(lk);
+            while (dcvsWakePending.exchange(0u, std::memory_order_acq_rel) == 0u &&
+                   tb376fcA825IsStandbyAsleep(panelOn.load(std::memory_order_acquire),
+                                              s2State.load(std::memory_order_acquire)) &&
+                   submits.load(std::memory_order_relaxed) == 10u) {
+                cvDcvs.wait(guard);
+            }
+            dcvsWoken.store(true, std::memory_order_release);
+        });
+
+        std::thread watchThr([&]() {
+            const auto plan = tb376fcA825WatchPlanWait(4u, 0u, 3u, true);
+            assert(plan.kind == kA825WatchWaitIndefinite);
+            std::unique_lock<std::mutex> guard(lk);
+            while (watchWakePending.exchange(0u, std::memory_order_acq_rel) == 0u &&
+                   !tb376fcA825ShouldLogWatch(panelOn.load(std::memory_order_acquire),
+                                              s2State.load(std::memory_order_acquire))) {
+                cvWatch.wait(guard);
+            }
+            watchWoken.store(true, std::memory_order_release);
+        });
+
+        if ((iter & 1u) != 0u) {
+            std::this_thread::yield();
+        }
+        if ((iter % 3u) == 0u) {
+            // GPU submit wakes DCVS while display stays asleep; then display wakes watch
+            submits.store(11u, std::memory_order_release);
+            dcvsWakePending.store(1u, std::memory_order_release);
+            {
+                std::lock_guard<std::mutex> guard(lk);
+                cvDcvs.notify_all();
+            }
+            panelOn.store(1u, std::memory_order_release);
+            s2State.store(0u, std::memory_order_release);
+            watchWakePending.store(1u, std::memory_order_release);
+            {
+                std::lock_guard<std::mutex> guard(lk);
+                cvWatch.notify_all();
+            }
+        } else {
+            // Display wake (tb376fc_a825_notify_wake) wakes BOTH DCVS and watch immediately
+            panelOn.store(1u, std::memory_order_release);
+            s2State.store(0u, std::memory_order_release);
+            dcvsWakePending.store(1u, std::memory_order_release);
+            watchWakePending.store(1u, std::memory_order_release);
+            {
+                std::lock_guard<std::mutex> guard(lk);
+                cvDcvs.notify_all();
+                cvWatch.notify_all();
+            }
+        }
+
+        dcvsThr.join();
+        watchThr.join();
+        assert(dcvsWoken.load(std::memory_order_acquire));
+        assert(watchWoken.load(std::memory_order_acquire));
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -3776,6 +3991,8 @@ int main() {
     testTouchActiveIdGuard();
     testAppExecCpuLaunchBoost();
     testMetal120HzTuning();
-    std::printf("PASS: Adreno 825 GPU IFPC (modes 0/1/2A/2B Non-IFPC CX Slumber + Warm-Wake No-SECVID-TSB/HFI-Check/gmuBuf-Zero/cx_st=930..936, GPU-WAKE-BOOST-01, AppExecCpuLaunchBoost, Metal120HzTuning, BOOT-02 512M-BootScrub, Multi-Tier 74/78/81/83C + Decoupled cpuSevere/gpuSevere + Tier2-BW11 + CamPace 250ms/45ms + TouchActiveIdGuard + CPU80/75C + BootPkg78C + PackedCap, OVF-TRIM-30s/512M/S2Idle+Concurrent, F2-02 Cold-Boot EPSS<68C/64C-Hyst + S2-03 Autoloop 5s + MultiRun-PMAP-WCOMB + PoolBeforeOvf + SecondaryOpenWait, 100x+50x soak) ASan+UBSan\n");
+    testAutoloopZeroHzParkAndDirectWake();
+    testDcvsAndWatchZeroHzS2IdlePark();
+    std::printf("PASS: Adreno 825 GPU IFPC (modes 0/1/2A/2B Non-IFPC CX Slumber + Warm-Wake No-SECVID-TSB/HFI-Check/gmuBuf-Zero/cx_st=930..936, GPU-WAKE-BOOST-01, AppExecCpuLaunchBoost, Metal120HzTuning, Autoloop-0Hz-Park+DirectWake, DCVS+Watch-0Hz-S2IdlePark, BOOT-02 512M-BootScrub, Multi-Tier 74/78/81/83C + Decoupled cpuSevere/gpuSevere + Tier2-BW11 + CamPace 250ms/45ms + TouchActiveIdGuard + CPU80/75C + BootPkg78C + PackedCap, OVF-TRIM-30s/512M/S2Idle+Concurrent, F2-02 Cold-Boot EPSS<68C/64C-Hyst + S2-03 Autoloop 5s + MultiRun-PMAP-WCOMB + PoolBeforeOvf + SecondaryOpenWait, 100x+50x soak) ASan+UBSan\n");
     return 0;
 }

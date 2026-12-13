@@ -61,6 +61,7 @@ __attribute__((weak)) void tb376fc_pwr_ring_note_wake(uint32_t wakeReason) {
 __attribute__((weak)) void tb376fc_vpu_notify_s2idle(uint32_t s2idleState) {
     (void)s2idleState;
 }
+__attribute__((weak)) void tb376fc_a825_notify_wake(void) {}
 
 extern void tb376fc_a1_s2idle_sync_power_state(uint32_t s2idleState, uint32_t wakeReason);
 
@@ -2797,6 +2798,7 @@ int tb376fc_s2idle_run_short_cycle(uint32_t sleepMs, Tb376fcS2IdleCycleResult *o
     IOLockUnlock(rt->ioLock);
     tb376fc_a1_s2idle_sync_power_state(
         TB376FC_S2IDLE_STATE_ACTIVE, tb376fc_a1_map_s2idle_wake_reason(wakeSrc));
+    tb376fc_a825_notify_wake();
 
     if (didBlankPanel) {
         blOnRc = tb376fc_bl_set_panel_power(1U);

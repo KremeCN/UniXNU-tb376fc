@@ -2895,6 +2895,7 @@ extern volatile uint32_t tb376fc_pwr_update_count __attribute__((weak_import));
 extern volatile uint32_t tb376fc_usb_otg_host_active __attribute__((weak_import));
 extern volatile uint32_t tb376fc_s2idle_current_state __attribute__((weak_import));
 __attribute__((weak)) void tb376fc_ufs_persist_wake(void) {}
+extern void tb376fc_a825_wake_autoloop(void);
 }
 
 static uint32_t sampleUsbOtgHostActive(void) {
@@ -3344,6 +3345,7 @@ static void usbPollThreadEntry(void * /*param*/, wait_result_t /*wr*/) {
                 if (!cmdReboot) {
                     __atomic_store_n(&tb376fc_usb_reboot_req, 1u, __ATOMIC_RELEASE);
                 }
+                tb376fc_a825_wake_autoloop();
                 tb376fc_ufs_persist_wake();
                 IOLog("[tb376fc-usb][failsafe] %s (elapsed=%llus) -> draining USB 400ms & calling PSCI SYSTEM_RESET\n",
                       cmdReboot ? "CMD_REBOOT(RBT1)" : "LOOP_TIMEOUT",

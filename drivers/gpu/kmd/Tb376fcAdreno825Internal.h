@@ -1080,6 +1080,7 @@ bool a825ScrubNextOverflowSlot(void);
 void a825WakeScrubber(void);
 void a825StopScrubber(void);
 void a825WakeDcvs(void);
+void a825WakeWatch(void);
 void a825InitCpuEpssDynamic(void);
 void a825ApplyCpuEpssTier(uint32_t tier);
 void a825InitTsensRo(void);

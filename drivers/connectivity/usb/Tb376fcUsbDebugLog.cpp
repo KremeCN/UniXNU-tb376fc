@@ -55,6 +55,9 @@ __attribute__((weak)) uint32_t tb376fc_audio_tap_pull(uint8_t *outBuf, uint32_t 
     (void)outCap;
     return 0u;
 }
+/* Weak stub for direct GPU autoloop 0 Hz wake on USB CMD_REBOOT (strongly overridden by
+ * Tb376fcAdreno825Service when linked; keeps standalone USB archive & host links clean). */
+__attribute__((weak)) void tb376fc_a825_wake_autoloop(void) {}
 /* Weak stub for E2E 128-entry CRC-32 ring pull (strongly overridden by
  * boot-exec-opt/overlays/kern_exec.o when linked; keeps standalone archive links clean). */
 __attribute__((weak)) uint32_t tb376fc_e2e_ring_pull(uint8_t *outBuf, uint32_t outCap) {
@@ -384,6 +387,7 @@ static void handleIncomingCommand(
             if (hdr->payloadLen == 4u && payload &&
                 payload[0] == 'R' && payload[1] == 'B' && payload[2] == 'T' && payload[3] == '1') {
                 __atomic_store_n(&tb376fc_usb_reboot_req, 1u, __ATOMIC_RELEASE);
+                tb376fc_a825_wake_autoloop();
                 static const uint8_t kOkRb[4] = { 'O', 'K', 'R', 'B' };
                 queueCmdReply(session, 0u, kOkRb, 4u);
             } else {

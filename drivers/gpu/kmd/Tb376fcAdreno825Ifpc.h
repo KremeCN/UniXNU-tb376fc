@@ -1415,6 +1415,44 @@ static inline uint32_t tb376fcA825AutoloopBoundedSleepMs(
     return sleepMs;
 }
 
+enum Tb376fcA825AutoloopWaitKind : uint32_t {
+    kA825AutoloopWaitNone       = 0u,  // timeout already reached (or reboot already requested)
+    kA825AutoloopWaitIndefinite = 1u,  // true 0 Hz IOLockSleep (timeoutSec == 0 && hasLock)
+    kA825AutoloopWaitDeadline   = 2u,  // exact remaining deadline in one IOLockSleepDeadline (or lockless fallback)
+};
+
+struct Tb376fcA825AutoloopWaitPlan {
+    Tb376fcA825AutoloopWaitKind kind;
+    uint32_t                    sleepMs;
+};
+
+static inline Tb376fcA825AutoloopWaitPlan tb376fcA825AutoloopPlanWait(
+    uint32_t timeoutSec,
+    uint32_t elapsedMs,
+    bool isAsleep,
+    bool hasLock) {
+    if (timeoutSec > 0u) {
+        const uint64_t limitMs64 = static_cast<uint64_t>(timeoutSec) * 1000ull;
+        if (static_cast<uint64_t>(elapsedMs) >= limitMs64) {
+            return { kA825AutoloopWaitNone, 0u };
+        }
+        const uint64_t remMs64 = limitMs64 - static_cast<uint64_t>(elapsedMs);
+        const uint32_t remMs = (remMs64 > UINT32_MAX) ? UINT32_MAX : static_cast<uint32_t>(remMs64);
+        if (hasLock) {
+            // Single exact IOLockSleepDeadline until timeout expiry (0 intermediate wakeups;
+            // woken immediately by tb376fc_a825_wake_autoloop() if USB RBT1 arrives earlier).
+            return { kA825AutoloopWaitDeadline, remMs };
+        }
+        const uint32_t fallbackCap = tb376fcA825AutoloopSleepMs(timeoutSec, isAsleep);
+        return { kA825AutoloopWaitDeadline, (remMs < fallbackCap) ? remMs : fallbackCap };
+    }
+    if (hasLock) {
+        // Normal boot (timeoutSec == 0): true 0 Hz indefinite park until tb376fc_a825_wake_autoloop().
+        return { kA825AutoloopWaitIndefinite, 0u };
+    }
+    return { kA825AutoloopWaitDeadline, tb376fcA825AutoloopSleepMs(0u, isAsleep) };
+}
+
 static inline uint32_t tb376fcA825DcvsSleepMs(
     bool isAsleep,
     uint32_t ifpcMode,
@@ -1430,8 +1468,56 @@ static inline uint32_t tb376fcA825DcvsSleepMs(
     return (wasActive || heavyHoldMs > 0u) ? 8u : 20u;
 }
 
+enum Tb376fcA825DcvsWaitKind : uint32_t {
+    kA825DcvsWaitDeadline   = 0u,  // timed wait (8ms active, 20ms idle, 100ms S2Idle grace, or 2000ms lockless fallback)
+    kA825DcvsWaitIndefinite = 1u,  // true 0 Hz IOLockSleep once IFPC/slumber latched in S2Idle (with dcvsLock)
+};
+
+struct Tb376fcA825DcvsWaitPlan {
+    Tb376fcA825DcvsWaitKind kind;
+    uint32_t                sleepMs;
+};
+
+static inline Tb376fcA825DcvsWaitPlan tb376fcA825DcvsPlanWait(
+    bool isAsleep,
+    uint32_t ifpcMode,
+    bool gpuOobHeld,
+    bool slumberActive,
+    bool wasActive,
+    uint32_t heavyHoldMs,
+    bool hasLock) {
+    const uint32_t sleepMs = tb376fcA825DcvsSleepMs(
+        isAsleep, ifpcMode, gpuOobHeld, slumberActive, wasActive, heavyHoldMs);
+    if (hasLock && sleepMs >= kA825DcvsSleepParkedMs) {
+        return { kA825DcvsWaitIndefinite, 0u };
+    }
+    return { kA825DcvsWaitDeadline, sleepMs };
+}
+
 static inline bool tb376fcA825ShouldLogWatch(uint32_t panelOn, uint32_t s2State) {
     return !tb376fcA825IsStandbyAsleep(panelOn, s2State);
+}
+
+enum Tb376fcA825WatchWaitKind : uint32_t {
+    kA825WatchWaitDeadline   = 0u,  // awake 10s/15s diagnostic cadence (or lockless fallback)
+    kA825WatchWaitIndefinite = 1u,  // true 0 Hz IOLockSleep while S2Idle asleep (with dcvsLock)
+};
+
+struct Tb376fcA825WatchWaitPlan {
+    Tb376fcA825WatchWaitKind kind;
+    uint32_t                 sleepMs;
+};
+
+static inline Tb376fcA825WatchWaitPlan tb376fcA825WatchPlanWait(
+    uint32_t iter,
+    uint32_t panelOn,
+    uint32_t s2State,
+    bool hasLock) {
+    const uint32_t cadenceMs = (iter < 2u) ? 10000u : 15000u;
+    if (hasLock && !tb376fcA825ShouldLogWatch(panelOn, s2State)) {
+        return { kA825WatchWaitIndefinite, 0u };
+    }
+    return { kA825WatchWaitDeadline, cadenceMs };
 }
 
 // ============================================================================
