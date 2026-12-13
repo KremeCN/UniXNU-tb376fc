@@ -12,6 +12,7 @@
 #include <string.h>
 
 #include "tb376fc_ngpu_stamp.h"
+#include "tb376fc_apps_onevol.h"
 
 static void
 fill_pattern_sha(uint8_t out[TB376FC_NGPU_SHA256_BYTES], uint8_t seed)
@@ -321,6 +322,287 @@ test_warm_ls_decision_v2_and_lifecycle(void)
 	assert(strcmp(tb376fc_warm_ls_reason_str((Tb376fcWarmLsReason)99), "unknown") == 0);
 }
 
+static void
+test_apps_onevol_policy_and_64bit_inodes(void)
+{
+	const uint64_t k_apps_oid = 0x0FFFFFFF0000001EULL;
+	const uint64_t k_prefs_oid = 0x0FFFFFFF00001234ULL;
+	const uint64_t k_calc_oid = 0x000000010000ABCDULL;
+
+	/* 1. Activation policy defaults ON when omitted (with union_onevol=true),
+	 *    and reverts cleanly via explicit tb376fc-apps-onevol=0 kill-switch */
+	assert(tb376fc_apps_onevol_resolve_enabled(true, false, 0U));
+	assert(tb376fc_apps_onevol_resolve_enabled(true, false, 1U));
+	assert(!tb376fc_apps_onevol_resolve_enabled(true, true, 0U));
+	assert(tb376fc_apps_onevol_resolve_enabled(true, true, 1U));
+	assert(!tb376fc_apps_onevol_resolve_enabled(false, false, 0U));
+	assert(!tb376fc_apps_onevol_resolve_enabled(false, true, 1U));
+
+	/* 2. Full 64-bit /Applications root and parent inode resolution */
+	assert(tb376fc_apps_onevol_resolve_root_ino(
+	    true, k_apps_oid, TB376FC_APPS_ONEVOL_BIND_ROOT_INO) == k_apps_oid);
+	assert(tb376fc_apps_onevol_resolve_root_ino(
+	    false, k_apps_oid, TB376FC_APPS_ONEVOL_BIND_ROOT_INO) == TB376FC_APPS_ONEVOL_BIND_ROOT_INO);
+	assert(tb376fc_apps_onevol_resolve_root_ino(
+	    true, 0ULL, TB376FC_APPS_ONEVOL_BIND_ROOT_INO) == TB376FC_APPS_ONEVOL_BIND_ROOT_INO);
+	assert(tb376fc_apps_onevol_resolve_root_ino(
+	    true, TB376FC_APPS_ONEVOL_BIND_ROOT_INO, TB376FC_APPS_ONEVOL_BIND_ROOT_INO) ==
+	    TB376FC_APPS_ONEVOL_BIND_ROOT_INO);
+
+	assert(tb376fc_apps_onevol_resolve_parent_ino(
+	    true, 2ULL, TB376FC_APPS_ONEVOL_BIND_ROOT_INO) == 2ULL);
+	assert(tb376fc_apps_onevol_resolve_parent_ino(
+	    true, 0ULL, TB376FC_APPS_ONEVOL_BIND_ROOT_INO) == TB376FC_APPS_ONEVOL_BIND_ROOT_INO);
+
+	/* 3. 64-bit struct direntry record sizing & APFS 24-byte "." / ".." validation */
+	assert(tb376fc_bindfs_dirent64_reclen(0U) == 0U);
+	assert(tb376fc_bindfs_dirent64_reclen(1U) == 24U);
+	assert(tb376fc_bindfs_dirent64_reclen(2U) == 24U);
+	assert(tb376fc_bindfs_dirent64_reclen(14U) == 40U);
+	assert(tb376fc_bindfs_dirent64_reclen(15U) == 40U);
+	assert(tb376fc_bindfs_dirent64_reclen(255U) == 280U);
+	assert(tb376fc_bindfs_dirent64_reclen(256U) == 0U);
+
+	assert(tb376fc_bindfs_dirent64_valid(21U, 24U, 1U, 24U));
+	assert(tb376fc_bindfs_dirent64_valid(21U, 24U, 2U, 24U));
+	assert(!tb376fc_bindfs_dirent64_valid(21U, 24U, 3U, 24U)); /* no room for NUL */
+	assert(!tb376fc_bindfs_dirent64_valid(21U, 0U, 1U, 24U));
+	assert(!tb376fc_bindfs_dirent64_valid(21U, 24U, 1U, 23U)); /* truncated buffer */
+	assert(!tb376fc_bindfs_dirent64_valid(21U, 20U, 1U, 24U)); /* smaller than header */
+
+	/* 4. 64-bit dirent d_ino resolution without 32-bit truncation */
+	assert(tb376fc_bindfs_dirent_ino_for_entry(
+	    true, false, true, k_apps_oid, 2ULL, 99ULL, ".", 1U) == k_apps_oid);
+	assert(tb376fc_bindfs_dirent_ino_for_entry(
+	    true, false, true, k_apps_oid, 2ULL, 99ULL, "..", 2U) == 2ULL);
+	assert(tb376fc_bindfs_dirent_ino_for_entry(
+	    true, false, true, k_apps_oid, 2ULL, k_prefs_oid, "Preferences.app", 15U) == k_prefs_oid);
+	assert((tb376fc_bindfs_dirent_ino_for_entry(
+	    true, false, true, k_apps_oid, 2ULL, k_prefs_oid, "Preferences.app", 15U) >> 32) == 0x0FFFFFFFULL);
+	assert(tb376fc_bindfs_dirent_ino_for_entry(
+	    true, false, true, k_apps_oid, 2ULL, k_calc_oid, "Calculator.app", 14U) == k_calc_oid);
+
+	/* Direct child of /Applications: ".." points to 64-bit apps_covered_ino; "." stays intact */
+	assert(tb376fc_bindfs_dirent_ino_for_entry(
+	    false, true, true, k_apps_oid, 2ULL, 77ULL, "..", 2U) == k_apps_oid);
+	assert(tb376fc_bindfs_dirent_ino_for_entry(
+	    false, true, true, k_apps_oid, 2ULL, k_prefs_oid, ".", 1U) == k_prefs_oid);
+
+	/* Legacy mode (apps_onevol=false): preserves BIND_ROOT_INO=2 for "." and ".." */
+	assert(tb376fc_bindfs_dirent_ino_for_entry(
+	    true, false, false, k_apps_oid, 2ULL, 99ULL, ".", 1U) == TB376FC_APPS_ONEVOL_BIND_ROOT_INO);
+	assert(tb376fc_bindfs_dirent_ino_for_entry(
+	    false, true, false, k_apps_oid, 2ULL, 77ULL, "..", 2U) == TB376FC_APPS_ONEVOL_BIND_ROOT_INO);
+
+	/* Grandchild directory: passes through lower APFS OID untouched */
+	assert(tb376fc_bindfs_dirent_ino_for_entry(
+	    false, false, true, k_apps_oid, 2ULL, k_prefs_oid, "..", 2U) == k_prefs_oid);
+
+	/* 5. ATTR_CMN_NAME ("Applications" vs backing "staged_system_apps"),
+	 *    staged-child va_parentid fallback, and getvolattrlist root substitution */
+	assert(strcmp(tb376fc_apps_onevol_resolve_root_name(true, "staged_system_apps"),
+	    "Applications") == 0);
+	assert(strcmp(tb376fc_apps_onevol_resolve_root_name(true, NULL),
+	    "Applications") == 0);
+	assert(strcmp(tb376fc_apps_onevol_resolve_root_name(false, "staged_system_apps"),
+	    "staged_system_apps") == 0);
+
+	{
+		const uint64_t k_staged_oid = 0x0FFFFFFF00009999ULL;
+		assert(tb376fc_apps_onevol_should_fix_child_parent_ino(true, true, 0ULL, k_staged_oid));
+		assert(tb376fc_apps_onevol_should_fix_child_parent_ino(true, false, k_staged_oid, k_staged_oid));
+		assert(!tb376fc_apps_onevol_should_fix_child_parent_ino(true, false, k_prefs_oid, k_staged_oid));
+		assert(!tb376fc_apps_onevol_should_fix_child_parent_ino(true, false, 0ULL, 0ULL));
+		assert(!tb376fc_apps_onevol_should_fix_child_parent_ino(false, true, k_staged_oid, k_staged_oid));
+	}
+
+	assert(!tb376fc_apps_onevol_volattr_needs_root_sub(true, false));
+	assert(tb376fc_apps_onevol_volattr_needs_root_sub(true, true));
+	assert(tb376fc_apps_onevol_volattr_needs_root_sub(false, false));
+	assert(tb376fc_apps_onevol_volattr_needs_root_sub(false, true));
+}
+
+static void
+test_apps_onevol_dir_mountstatus(void)
+{
+	/* Unified /Applications VROOT clears DIR_MNTSTATUS_MNTPOINT */
+	assert(tb376fc_apps_onevol_dir_mountstatus(true, true, false, false, false) == 0U);
+	/* Covered OS.raw:/Applications (vnode_mountedhere == apps_onevol) clears DIR_MNTSTATUS_MNTPOINT */
+	assert(tb376fc_apps_onevol_dir_mountstatus(false, false, true, true, false) == 0U);
+	/* Non-unified /Applications or real mountpoints (/ and /private/var) keep MNTPOINT */
+	assert(tb376fc_apps_onevol_dir_mountstatus(true, false, false, false, false) ==
+	    TB376FC_APPS_ONEVOL_DIR_MNTPOINT);
+	assert(tb376fc_apps_onevol_dir_mountstatus(false, false, true, false, false) ==
+	    TB376FC_APPS_ONEVOL_DIR_MNTPOINT);
+	/* Ordinary non-mountpoint directory stays 0 */
+	assert(tb376fc_apps_onevol_dir_mountstatus(false, false, false, false, false) == 0U);
+	/* Trigger flag is preserved independently */
+	assert(tb376fc_apps_onevol_dir_mountstatus(true, true, false, false, true) ==
+	    TB376FC_APPS_ONEVOL_DIR_TRIGGER);
+	assert(tb376fc_apps_onevol_dir_mountstatus(true, false, false, false, true) ==
+	    (TB376FC_APPS_ONEVOL_DIR_MNTPOINT | TB376FC_APPS_ONEVOL_DIR_TRIGGER));
+}
+
+static void
+test_apps_onevol_fsgetpath_and_va_fileid(void)
+{
+	char buf[128];
+	int len;
+
+	/* Exact staged_system_apps root rewrite */
+	memcpy(buf, "/private/var/staged_system_apps", 32U);
+	len = 32;
+	assert(tb376fc_apps_onevol_rewrite_fsgetpath(buf, sizeof(buf), &len));
+	assert(len == 14);
+	assert(strcmp(buf, "/Applications") == 0);
+
+	/* Nested staged app bundle subpath rewrite */
+	{
+		static const char k_in[] = "/private/var/staged_system_apps/Calculator.app/Info.plist";
+		static const char k_out[] = "/Applications/Calculator.app/Info.plist";
+		memcpy(buf, k_in, sizeof(k_in));
+		len = (int)sizeof(k_in);
+		assert(tb376fc_apps_onevol_rewrite_fsgetpath(buf, sizeof(buf), &len));
+		assert(len == (int)sizeof(k_out));
+		assert(strcmp(buf, k_out) == 0);
+	}
+
+	/* Prefix collision MUST NOT be rewritten */
+	{
+		static const char k_col[] = "/private/var/staged_system_apps_old/Calculator.app";
+		memcpy(buf, k_col, sizeof(k_col));
+		len = (int)sizeof(k_col);
+		assert(!tb376fc_apps_onevol_rewrite_fsgetpath(buf, sizeof(buf), &len));
+		assert(len == (int)sizeof(k_col));
+		assert(strcmp(buf, k_col) == 0);
+	}
+
+	/* Built-in /Applications path stays untouched */
+	{
+		static const char k_bi[] = "/Applications/Preferences.app";
+		memcpy(buf, k_bi, sizeof(k_bi));
+		len = (int)sizeof(k_bi);
+		assert(!tb376fc_apps_onevol_rewrite_fsgetpath(buf, sizeof(buf), &len));
+		assert(strcmp(buf, k_bi) == 0);
+	}
+
+	/* Bounds & malformed input rejection (verified clean under ASan) */
+	len = 0;
+	assert(!tb376fc_apps_onevol_rewrite_fsgetpath(buf, sizeof(buf), &len));
+	len = -5;
+	assert(!tb376fc_apps_onevol_rewrite_fsgetpath(buf, sizeof(buf), &len));
+	len = (int)sizeof(buf) + 1;
+	assert(!tb376fc_apps_onevol_rewrite_fsgetpath(buf, sizeof(buf), &len));
+	assert(!tb376fc_apps_onevol_rewrite_fsgetpath(NULL, sizeof(buf), &len));
+	assert(!tb376fc_apps_onevol_rewrite_fsgetpath(buf, sizeof(buf), NULL));
+	memcpy(buf, "/private/var/staged_system_appsX", 32U);
+	len = 32; /* missing NUL terminator at buf[len - 1] */
+	assert(!tb376fc_apps_onevol_rewrite_fsgetpath(buf, sizeof(buf), &len));
+
+	/* vn_open_auth() VA_VAFILEID match semantics */
+	{
+		int vp_a = 1, vp_cov = 2, vp_back = 3, vp_other = 4;
+		assert(tb376fc_apps_onevol_va_fileid_match(&vp_a, &vp_a, false, false, NULL, NULL));
+		assert(tb376fc_apps_onevol_va_fileid_match(&vp_a, &vp_cov, true, true, &vp_cov, NULL));
+		assert(!tb376fc_apps_onevol_va_fileid_match(&vp_a, &vp_back, true, true, &vp_cov, &vp_back));
+		assert(tb376fc_apps_onevol_va_fileid_match(&vp_a, &vp_back, true, false, &vp_cov, &vp_back));
+		assert(!tb376fc_apps_onevol_va_fileid_match(&vp_a, &vp_other, true, false, &vp_cov, &vp_back));
+		assert(!tb376fc_apps_onevol_va_fileid_match(&vp_a, &vp_back, false, false, &vp_cov, &vp_back));
+		assert(!tb376fc_apps_onevol_va_fileid_match(NULL, &vp_back, true, false, NULL, &vp_back));
+		assert(!tb376fc_apps_onevol_va_fileid_match(&vp_a, NULL, true, false, NULL, &vp_back));
+	}
+}
+
+static void
+test_apps_onevol_vol_uuid_tag_and_manifest_migration(void)
+{
+	const uint8_t root_uuid_a[16] = {
+		0x59U, 0x2DU, 0x62U, 0x10U, 0xA4U, 0x8EU, 0x4FU, 0x9CU,
+		0xB1U, 0x22U, 0x33U, 0x44U, 0x55U, 0x66U, 0x77U, 0x88U
+	};
+	const uint8_t root_uuid_b[16] = {
+		0x59U, 0x2DU, 0x62U, 0x10U, 0xA4U, 0x8EU, 0x4FU, 0x9CU,
+		0xB1U, 0x22U, 0x33U, 0x44U, 0x55U, 0x66U, 0x77U, 0x89U
+	};
+	const uint8_t zero_uuid[16] = { 0U };
+
+	const uint32_t tag_a = tb376fc_apps_onevol_vol_uuid_tag(root_uuid_a);
+	const uint32_t tag_b = tb376fc_apps_onevol_vol_uuid_tag(root_uuid_b);
+	assert(tag_a != 0U && tag_a != TB376FC_APPS_ONEVOL_LEGACY_FSID0);
+	assert(tag_a == tb376fc_apps_onevol_vol_uuid_tag(root_uuid_a));
+	assert(tag_a != tag_b);
+	assert(tb376fc_apps_onevol_vol_uuid_tag(NULL) == TB376FC_APPS_ONEVOL_FALLBACK_UUID_TAG);
+	assert(tb376fc_apps_onevol_vol_uuid_tag(zero_uuid) == TB376FC_APPS_ONEVOL_FALLBACK_UUID_TAG);
+
+	/* Multi-boot upgrade -> stable warm hit across disk3/disk4 shift -> safe rollback */
+	{
+		uint8_t sha_legacy[TB376FC_NGPU_SHA256_BYTES];
+		uint8_t sha_onevol[TB376FC_NGPU_SHA256_BYTES];
+		char disk_stamp[TB376FC_WARM_LS_MANIFEST_MAX_BYTES];
+		size_t disk_len;
+		Tb376fcWarmLsDecisionV2 d;
+
+		const uint32_t flags_legacy = TB376FC_WARM_LS_FLAG_SYSAPPS_FILTER |
+		                              TB376FC_WARM_LS_FLAG_HIDE_DOCK |
+		                              TB376FC_WARM_LS_FLAG_HIDE_PH |
+		                              TB376FC_WARM_LS_FLAG_ONEVOL;
+		const uint32_t flags_onevol = flags_legacy | TB376FC_WARM_LS_FLAG_APPS_ONEVOL;
+
+		fill_pattern_sha(sha_legacy, 0x33U);
+		fill_pattern_sha(sha_onevol, 0x77U);
+
+		/* Legacy stamp on disk (0x2f00376f, bit 6 clear) */
+		disk_len = tb376fc_warm_ls_manifest_format(
+		    241U, 0U, flags_legacy, TB376FC_APPS_ONEVOL_LEGACY_FSID0,
+		    sha_legacy, disk_stamp, sizeof(disk_stamp));
+		assert(disk_len > 0U);
+
+		/* Boot 1 (default boot, 0 extra boot-args: apps_onevol=1, warm_ls omitted):
+		 * legacy 0x2f00376f manifest mismatches -> automatic 1-time clean rebuild! */
+		assert(!tb376fc_warm_ls_manifest_matches(
+		    (const uint8_t *)disk_stamp, disk_len, 241U, 0U, flags_onevol, tag_a, sha_onevol));
+		assert(!tb376fc_warm_ls_should_probe_csstore(true, true, false, false, false, 0U));
+		d = tb376fc_decide_warm_ls_refresh_v3(true, true, false, true, true, false, false, false, 0U);
+		assert(d.refresh_ls && d.write_manifest && d.reason == TB376FC_WARM_LS_REASON_MANIFEST_MISMATCH);
+		disk_len = tb376fc_warm_ls_manifest_format(
+		    241U, 0U, flags_onevol, tag_a, sha_onevol, disk_stamp, sizeof(disk_stamp));
+		assert(disk_len > 0U);
+
+		/* Boot 2 (default boot, 0 extra boot-args: apps_onevol=1, warm_ls omitted):
+		 * shifted disk3s1->disk4s1 still has identical root APFS UUID -> probes .csstore -> HIT! */
+		assert(tb376fc_warm_ls_manifest_matches(
+		    (const uint8_t *)disk_stamp, disk_len, 241U, 0U, flags_onevol, tag_a, sha_onevol));
+		assert(tb376fc_warm_ls_should_probe_csstore(true, true, false, true, false, 0U));
+		d = tb376fc_decide_warm_ls_refresh_v3(true, true, false, true, true, true, true, false, 0U);
+		assert(!d.refresh_ls && !d.write_manifest && d.reason == TB376FC_WARM_LS_REASON_HIT);
+
+		/* Default boot with apps_onevol=1 still self-heals on ngpu_mm or corrupt .csstore */
+		assert(!tb376fc_warm_ls_should_probe_csstore(true, true, true, true, false, 0U));
+		d = tb376fc_decide_warm_ls_refresh_v3(true, true, true, true, true, true, true, false, 0U);
+		assert(d.refresh_ls && d.reason == TB376FC_WARM_LS_REASON_NGPU_MISMATCH);
+		d = tb376fc_decide_warm_ls_refresh_v3(true, true, false, true, true, true, false, false, 0U);
+		assert(d.refresh_ls && d.reason == TB376FC_WARM_LS_REASON_CSSTORE_INVALID);
+
+		/* Explicit tb376fc-warm-ls-refresh=1 ALWAYS forces cold rebuild even with apps_onevol=1 */
+		assert(!tb376fc_warm_ls_should_probe_csstore(true, true, false, true, true, 1U));
+		d = tb376fc_decide_warm_ls_refresh_v3(true, true, false, true, true, true, true, true, 1U);
+		assert(d.refresh_ls && !d.write_manifest && d.reason == TB376FC_WARM_LS_REASON_FORCE);
+
+		/* Explicit tb376fc-apps-onevol=0 kill-switch (warm_ls omitted) reverts to conservative default-safe */
+		assert(!tb376fc_warm_ls_should_probe_csstore(true, false, false, true, false, 0U));
+		d = tb376fc_decide_warm_ls_refresh_v3(true, false, false, true, true, true, true, false, 0U);
+		assert(d.refresh_ls && !d.write_manifest && d.reason == TB376FC_WARM_LS_REASON_DEFAULT_SAFE);
+
+		/* Explicit tb376fc-apps-onevol=0 + tb376fc-warm-ls-refresh=0 -> manifest-mm self-heal */
+		assert(!tb376fc_warm_ls_manifest_matches(
+		    (const uint8_t *)disk_stamp, disk_len, 241U, 0U, flags_legacy,
+		    TB376FC_APPS_ONEVOL_LEGACY_FSID0, sha_legacy));
+		assert(tb376fc_warm_ls_should_probe_csstore(true, false, false, true, true, 0U));
+		d = tb376fc_decide_warm_ls_refresh_v3(true, false, false, true, true, false, true, true, 0U);
+		assert(d.refresh_ls && d.write_manifest && d.reason == TB376FC_WARM_LS_REASON_MANIFEST_MISMATCH);
+	}
+}
+
 int
 main(void)
 {
@@ -329,6 +611,10 @@ main(void)
 	test_deterministic_name_sort();
 	test_csstore_validation();
 	test_warm_ls_decision_v2_and_lifecycle();
-	printf("PASS: warm_ls guarded manifest stamp, deterministic sort, .csstore validator & FSM (ISO C11 ASan+UBSan)\n");
+	test_apps_onevol_policy_and_64bit_inodes();
+	test_apps_onevol_dir_mountstatus();
+	test_apps_onevol_fsgetpath_and_va_fileid();
+	test_apps_onevol_vol_uuid_tag_and_manifest_migration();
+	printf("PASS: warm_ls guarded manifest stamp, apps-onevol VFS invariants & FSM (ISO C11 ASan+UBSan)\n");
 	return 0;
 }

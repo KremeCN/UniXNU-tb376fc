@@ -1,10 +1,19 @@
 diff --git a/bsd/miscfs/bindfs/bind_vnops.c b/bsd/miscfs/bindfs/bind_vnops.c
 --- a/bsd/miscfs/bindfs/bind_vnops.c
 +++ b/bsd/miscfs/bindfs/bind_vnops.c
-@@ -83,6 +83,188 @@
+@@ -78,11 +78,275 @@
+ #include <sys/ubc.h>
+ #include <sys/types.h>
+ #include <sys/dirent.h>
++#include <vfs/tb376fc_apps_onevol.h>
+ 
+ #include "bindfs.h"
  
  #define BIND_ROOT_INO 2
  
++_Static_assert(offsetof(struct direntry, d_name) == TB376FC_BINDFS_DIRENTRY_NAME_OFFSET,
++    "TB376FC_BINDFS_DIRENTRY_NAME_OFFSET must match XNU struct direntry");
++
 +/* =========================================================================
 + * TB376FC System Apps: Zero-Copy Self-Merging `/Applications` BindFS
 + *   `OS.raw:/private/var/staged_system_apps` is bound (`MNT_RDONLY`, non-union)
@@ -27,12 +36,17 @@ diff --git a/bsd/miscfs/bindfs/bind_vnops.c b/bsd/miscfs/bindfs/bind_vnops.c
 + *     - `tb376fc-hide-dockfolder=<0|1>` (default 1: hides `DockFolderViewService.app`)
 + * ========================================================================= */
 +extern boolean_t PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_len);
++extern bool tb376fc_is_apps_onevol_mount(mount_t mp);
++extern mount_t native_union_identity(mount_t mp);
 +
 +static int tb376fc_bindfs_filter_cached = -1;
 +static int tb376fc_bindfs_hide_dfvs_cached = -1;
 +static int tb376fc_bindfs_wp_unhide_cached = -1;
 +static int tb376fc_bindfs_camera_cached = -1;
 +static uint32_t tb376fc_apps_dir_count = 0;
++static uint64_t tb376fc_apps_covered_ino = 0ULL;
++static uint64_t tb376fc_apps_covered_parent_ino = 0ULL;
++static uint64_t tb376fc_apps_staged_ino = 0ULL;
 +
 +static inline int
 +tb376fc_bindfs_filter_enabled(void)
@@ -128,6 +142,79 @@ diff --git a/bsd/miscfs/bindfs/bind_vnops.c b/bsd/miscfs/bindfs/bind_vnops.c
 +	return (strcmp(vfs_statfs(mp)->f_mntonname, "/Applications") == 0) ? 1 : 0;
 +}
 +
++static void __attribute__((noinline, cold))
++tb376fc_bindfs_cache_apps_covered_ids(struct vnode *apps_root_vp, vfs_context_t ctx)
++{
++	if (apps_root_vp == NULLVP || ctx == NULL) {
++		return;
++	}
++	struct mount *mp = vnode_mount(apps_root_vp);
++	if (mp == NULL || mp->mnt_vnodecovered == NULLVP) {
++		return;
++	}
++	struct vnode *cov = mp->mnt_vnodecovered;
++	if (vnode_getwithref(cov) != 0) {
++		return;
++	}
++	struct vnode_attr va;
++	VATTR_INIT(&va);
++	VATTR_WANTED(&va, va_fileid);
++	VATTR_WANTED(&va, va_parentid);
++	if (vnode_getattr(cov, &va, ctx) == 0) {
++		uint64_t fid = VATTR_IS_SUPPORTED(&va, va_fileid) ? (uint64_t)va.va_fileid : 0ULL;
++		uint64_t pid = VATTR_IS_SUPPORTED(&va, va_parentid) ? (uint64_t)va.va_parentid : BIND_ROOT_INO;
++		if (pid == 0ULL) {
++			pid = BIND_ROOT_INO;
++		}
++		__atomic_store_n(&tb376fc_apps_covered_parent_ino, pid, __ATOMIC_RELEASE);
++		if (fid != 0ULL) {
++			__atomic_store_n(&tb376fc_apps_covered_ino, fid, __ATOMIC_RELEASE);
++		}
++	}
++	vnode_put(cov);
++
++	struct vnode *lvp = BINDVPTOLOWERVP(apps_root_vp);
++	if (lvp != NULLVP && vnode_getwithref(lvp) == 0) {
++		struct vnode_attr lva;
++		VATTR_INIT(&lva);
++		VATTR_WANTED(&lva, va_fileid);
++		if (vnode_getattr(lvp, &lva, ctx) == 0 && VATTR_IS_SUPPORTED(&lva, va_fileid) &&
++		    lva.va_fileid != 0ULL) {
++			__atomic_store_n(&tb376fc_apps_staged_ino, (uint64_t)lva.va_fileid, __ATOMIC_RELEASE);
++		}
++		vnode_put(lvp);
++	}
++}
++
++static void
++tb376fc_bindfs_resolve_apps_ids(struct vnode *apps_root_vp, vfs_context_t ctx,
++    uint64_t *out_root_ino, uint64_t *out_parent_ino)
++{
++	const bool onevol = (apps_root_vp != NULLVP &&
++	    tb376fc_is_apps_onevol_mount(vnode_mount(apps_root_vp)));
++	uint64_t cov_ino = __atomic_load_n(&tb376fc_apps_covered_ino, __ATOMIC_ACQUIRE);
++	if (__improbable(onevol && cov_ino == 0ULL && apps_root_vp != NULLVP && ctx != NULL)) {
++		tb376fc_bindfs_cache_apps_covered_ids(apps_root_vp, ctx);
++		cov_ino = __atomic_load_n(&tb376fc_apps_covered_ino, __ATOMIC_ACQUIRE);
++	}
++	uint64_t cov_par = __atomic_load_n(&tb376fc_apps_covered_parent_ino, __ATOMIC_ACQUIRE);
++	if (out_root_ino != NULL) {
++		*out_root_ino = tb376fc_apps_onevol_resolve_root_ino(onevol, cov_ino, BIND_ROOT_INO);
++	}
++	if (out_parent_ino != NULL) {
++		*out_parent_ino = tb376fc_apps_onevol_resolve_parent_ino(onevol, cov_par, BIND_ROOT_INO);
++	}
++}
++
++uint64_t tb376fc_bindfs_apps_root_ino(void);
++
++uint64_t
++tb376fc_bindfs_apps_root_ino(void)
++{
++	uint64_t cov_ino = __atomic_load_n(&tb376fc_apps_covered_ino, __ATOMIC_ACQUIRE);
++	return (cov_ino != 0ULL) ? cov_ino : (uint64_t)BIND_ROOT_INO;
++}
++
 +static int
 +tb376fc_bindfs_is_excluded_app(const char *name, size_t namelen)
 +{
@@ -190,11 +277,102 @@ diff --git a/bsd/miscfs/bindfs/bind_vnops.c b/bsd/miscfs/bindfs/bind_vnops.c
  vop_t * bindfs_vnodeop_p = NULL;
  
  static int
-@@ -134,6 +316,17 @@
- 					// The parent of the root is itself
- 					VATTR_RETURN(args->a_vap, va_parentid, BIND_ROOT_INO);
+@@ -97,15 +361,34 @@ bindfs_getattr(struct vnop_getattr_args * args)
+ 	int error;
+ 	BINDFSDEBUG("%s %p\n", __FUNCTION__, args->a_vp);
+ 
++	struct mount * vp_mp = vnode_mount(args->a_vp);
++	const bool is_apps_onevol = tb376fc_is_apps_onevol_mount(vp_mp);
++	const int is_apps = tb376fc_bindfs_is_apps_mount(args->a_vp);
+ 	struct vnode * lowervp = BINDVPTOLOWERVP(args->a_vp);
++	struct vnode * target_vp = lowervp;
+ 
+-	error = vnode_getwithref(lowervp);
++	/*
++	 * When `/Applications` is unified onto the root volume, delegate its
++	 * VROOT attributes to the covered `OS.raw:/Applications` vnode so
++	 * `va_name` ("Applications"), `va_fileid`, `va_parentid`, timestamps,
++	 * flags, and generation match `OS.raw:/Applications` bit-for-bit
++	 * instead of leaking `OS.raw:/private/var/staged_system_apps`.
++	 */
++	if (is_apps && is_apps_onevol && vp_mp != NULL && vp_mp->mnt_vnodecovered != NULLVP) {
++		target_vp = vp_mp->mnt_vnodecovered;
++	}
++
++	error = vnode_getwithref(target_vp);
++	if (error != 0 && target_vp != lowervp) {
++		target_vp = lowervp;
++		error = vnode_getwithref(target_vp);
++	}
+ 	if (error == 0) {
+-		error = VNOP_GETATTR(lowervp, args->a_vap, args->a_context);
+-		vnode_put(lowervp);
++		error = VNOP_GETATTR(target_vp, args->a_vap, args->a_context);
++		vnode_put(target_vp);
+ 
+ 		if (error == 0) {
+-			if (MOUNTTOBINDMOUNT(vnode_mount(args->a_vp))->bindm_flags & BINDM_FORCE_ROOT) {
++			if (MOUNTTOBINDMOUNT(vp_mp)->bindm_flags & BINDM_FORCE_ROOT) {
+ 				if (VATTR_IS_ACTIVE(args->a_vap, va_uid)) {
+ 					VATTR_RETURN(args->a_vap, va_uid, 0);
  				}
-+				if (tb376fc_bindfs_is_apps_mount(args->a_vp)) {
+@@ -113,30 +396,78 @@ bindfs_getattr(struct vnop_getattr_args * args)
+ 					VATTR_RETURN(args->a_vap, va_gid, 0);
+ 				}
+ 			}
++			struct mount * id_mp = is_apps_onevol ? native_union_identity(vp_mp) : vp_mp;
+ 			if (VATTR_IS_ACTIVE(args->a_vap, va_fsid)) {
+ 				/* fix up fsid so it doesn't say the underlying fs*/
+-				VATTR_RETURN(args->a_vap, va_fsid, vfs_statfs(vnode_mount(args->a_vp))->f_fsid.val[0]);
++				VATTR_RETURN(args->a_vap, va_fsid, vfs_statfs(id_mp)->f_fsid.val[0]);
+ 			}
+ 			if (VATTR_IS_ACTIVE(args->a_vap, va_fsid64)) {
+ 				/* fix up fsid so it doesn't say the underlying fs*/
+-				VATTR_RETURN(args->a_vap, va_fsid64, vfs_statfs(vnode_mount(args->a_vp))->f_fsid);
++				VATTR_RETURN(args->a_vap, va_fsid64, vfs_statfs(id_mp)->f_fsid);
++			}
++			if (is_apps_onevol &&
++			    (VATTR_IS_ACTIVE(args->a_vap, va_fileid) ||
++			     VATTR_IS_ACTIVE(args->a_vap, va_linkid) ||
++			     VATTR_IS_ACTIVE(args->a_vap, va_parentid))) {
++				args->a_vap->va_vaflags |= VA_64BITOBJIDS;
+ 			}
+ 			struct vnode * parent = vnode_parent(args->a_vp);
+ 			if (vnode_isvroot(args->a_vp)) {
++				uint64_t root_ino = BIND_ROOT_INO;
++				uint64_t parent_ino = BIND_ROOT_INO;
++				if (is_apps) {
++					tb376fc_bindfs_resolve_apps_ids(args->a_vp, args->a_context,
++					    &root_ino, &parent_ino);
++				}
+ 				// We can use the lower answers for most questions about the root vnode but need to fix up a few things
+ 				if (VATTR_IS_ACTIVE(args->a_vap, va_fileid)) {
+-					VATTR_RETURN(args->a_vap, va_fileid, BIND_ROOT_INO);
++					VATTR_RETURN(args->a_vap, va_fileid, root_ino);
+ 				}
+ 				if (VATTR_IS_ACTIVE(args->a_vap, va_linkid)) {
+-					VATTR_RETURN(args->a_vap, va_linkid, BIND_ROOT_INO);
++					VATTR_RETURN(args->a_vap, va_linkid, root_ino);
+ 				}
+ 				if (VATTR_IS_ACTIVE(args->a_vap, va_parentid)) {
+-					// The parent of the root is itself
+-					VATTR_RETURN(args->a_vap, va_parentid, BIND_ROOT_INO);
++					VATTR_RETURN(args->a_vap, va_parentid, parent_ino);
+ 				}
+-			} else if (parent != NULL && vnode_isvroot(parent)) {
+-				if (VATTR_IS_ACTIVE(args->a_vap, va_parentid)) {
+-					// This vnode's parent is the root.
++				if (is_apps && is_apps_onevol &&
++				    VATTR_IS_ACTIVE(args->a_vap, va_name) &&
++				    args->a_vap->va_name != NULL) {
++					const char *rname = tb376fc_apps_onevol_resolve_root_name(
++					    true, args->a_vap->va_name);
++					if (rname != args->a_vap->va_name) {
++						strlcpy(args->a_vap->va_name, rname, MAXPATHLEN);
++					}
++					VATTR_SET_SUPPORTED(args->a_vap, va_name);
++				}
++				if (is_apps) {
 +					uint32_t mcnt = __atomic_load_n(&tb376fc_apps_dir_count, __ATOMIC_ACQUIRE);
 +					if (mcnt > 0U) {
 +						if (VATTR_IS_ACTIVE(args->a_vap, va_nchildren)) {
@@ -205,10 +383,28 @@ diff --git a/bsd/miscfs/bindfs/bind_vnops.c b/bsd/miscfs/bindfs/bind_vnops.c
 +						}
 +					}
 +				}
- 			} else if (parent != NULL && vnode_isvroot(parent)) {
- 				if (VATTR_IS_ACTIVE(args->a_vap, va_parentid)) {
- 					// This vnode's parent is the root.
-@@ -228,6 +421,12 @@
++			} else if (VATTR_IS_ACTIVE(args->a_vap, va_parentid)) {
++				const bool parent_is_vroot = (parent != NULL && vnode_isvroot(parent));
++				if (is_apps_onevol) {
++					const uint64_t staged_ino = __atomic_load_n(
++					    &tb376fc_apps_staged_ino, __ATOMIC_ACQUIRE);
++					const uint64_t lower_par = VATTR_IS_SUPPORTED(args->a_vap, va_parentid) ?
++					    (uint64_t)args->a_vap->va_parentid : 0ULL;
++					if (tb376fc_apps_onevol_should_fix_child_parent_ino(
++					    true, parent_is_vroot, lower_par, staged_ino)) {
++						uint64_t root_ino = BIND_ROOT_INO;
++						struct vnode * apps_root = (parent_is_vroot &&
++						    tb376fc_bindfs_is_apps_mount(parent)) ?
++						    parent : MOUNTTOBINDMOUNT(vp_mp)->bindm_rootvp;
++						tb376fc_bindfs_resolve_apps_ids(apps_root, args->a_context,
++						    &root_ino, NULL);
++						VATTR_RETURN(args->a_vap, va_parentid, root_ino);
++					}
++				} else if (parent_is_vroot) {
+ 					VATTR_RETURN(args->a_vap, va_parentid, BIND_ROOT_INO);
+ 				}
+ 			}
+@@ -228,6 +559,12 @@ bind_lookup(struct vnop_lookup_args * ap)
  	}
  
  notdot:
@@ -221,7 +417,7 @@ diff --git a/bsd/miscfs/bindfs/bind_vnops.c b/bsd/miscfs/bindfs/bind_vnops.c
  	ldvp = BINDVPTOLOWERVP(dvp);
  	vp = lvp = NULL;
  
-@@ -240,10 +439,24 @@
+@@ -240,10 +577,24 @@ notdot:
  		return error;
  	}
  
@@ -246,18 +442,18 @@ diff --git a/bsd/miscfs/bindfs/bind_vnops.c b/bsd/miscfs/bindfs/bind_vnops.c
  	if ((error == 0 || error == EJUSTRETURN) && lvp != NULL) {
  		if (ldvp == lvp) {
  			vp    = dvp;
-@@ -309,6 +522,153 @@
+@@ -309,6 +660,181 @@ bind_reclaim(struct vnop_reclaim_args * ap)
  #define DIRENT_END(dep) \
  	(((char *)(dep)) + (dep)->d_reclen - 1)
  
 +/*
-+ * Merged read-only `struct dirent` snapshot for `/Applications`
++ * Merged read-only 64-bit `struct direntry` snapshot for `/Applications`
 + * (`staged_system_apps` + `mp->mnt_vnodecovered` minus excluded apps).
-+ * Warmed single-threaded during `tb376fc_sysapps_mount_early()` and served
-+ * from monotonic byte offsets so `getattrlistbulk` (`vnode_readdir64`),
-+ * `getdirentries64`, and `readdir` all enumerate every merged app identically.
++ * Preserves full 64-bit APFS OIDs (e.g. `0x0fffffff0000xxxx`) and monotonic
++ * `d_seekoff` byte offsets across `getattrlistbulk` (`vnode_readdir64`),
++ * `getdirentries64`, and legacy 32-bit `readdir`.
 + */
-+#define TB376FC_APPS_DIR_CAP 24576u
++#define TB376FC_APPS_DIR_CAP 40960u
 +
 +static char *tb376fc_apps_dir_buf = NULL;
 +static size_t tb376fc_apps_dir_len = 0;
@@ -269,9 +465,10 @@ diff --git a/bsd/miscfs/bindfs/bind_vnops.c b/bsd/miscfs/bindfs/bind_vnops.c
 +tb376fc_apps_dir_has_name(const char *buf, size_t len, const char *name, size_t namelen)
 +{
 +	size_t pos = 0;
-+	while (pos + offsetof(struct dirent, d_name) <= len) {
-+		const struct dirent *rec = (const struct dirent *)(const void *)(buf + pos);
-+		if (rec->d_reclen == 0 || pos + rec->d_reclen > len) {
++	while (pos + offsetof(struct direntry, d_name) <= len) {
++		const struct direntry *rec = (const struct direntry *)(const void *)(buf + pos);
++		if (!tb376fc_bindfs_dirent64_valid(offsetof(struct direntry, d_name),
++		    rec->d_reclen, rec->d_namlen, len - pos)) {
 +			break;
 +		}
 +		if (tb376fc_bindfs_streq_ci_n(name, namelen, rec->d_name)) {
@@ -283,24 +480,22 @@ diff --git a/bsd/miscfs/bindfs/bind_vnops.c b/bsd/miscfs/bindfs/bind_vnops.c
 +}
 +
 +static void
-+tb376fc_apps_dir_append(char *buf, size_t *lenp, ino_t ino, uint8_t dtype, const char *name, size_t namelen)
++tb376fc_apps_dir_append(char *buf, size_t *lenp, uint64_t ino64, uint8_t dtype, const char *name, size_t namelen)
 +{
-+	if (namelen == 0 || namelen > 255) {
-+		return;
-+	}
-+	const size_t reclen = DIRENT_LEN(namelen);
-+	if (*lenp + reclen > TB376FC_APPS_DIR_CAP) {
++	const size_t reclen = tb376fc_bindfs_dirent64_reclen(namelen);
++	if (reclen == 0U || *lenp + reclen > TB376FC_APPS_DIR_CAP) {
 +		return;
 +	}
 +	char *dst = buf + *lenp;
 +	for (size_t i = 0; i < reclen; i++) {
 +		dst[i] = 0;
 +	}
-+	struct dirent *rec = (struct dirent *)(void *)dst;
-+	rec->d_ino = (ino != 0) ? ino : (ino_t)(0x40000000u + (uint32_t)(*lenp));
++	struct direntry *rec = (struct direntry *)(void *)dst;
++	rec->d_ino = (ino64 != 0ULL) ? ino64 : (uint64_t)(0x40000000u + (uint32_t)(*lenp));
++	rec->d_seekoff = (uint64_t)(*lenp + reclen);
 +	rec->d_reclen = (uint16_t)reclen;
++	rec->d_namlen = (uint16_t)namelen;
 +	rec->d_type = dtype;
-+	rec->d_namlen = (uint8_t)namelen;
 +	for (size_t i = 0; i < namelen; i++) {
 +		rec->d_name[i] = name[i];
 +	}
@@ -317,7 +512,7 @@ diff --git a/bsd/miscfs/bindfs/bind_vnops.c b/bsd/miscfs/bindfs/bind_vnops.c
 +		int chunk_dirents = 0;
 +		uio_reset(auio, cur_off, UIO_SYSSPACE, UIO_READ);
 +		uio_addiov(auio, (uintptr_t)tmpbuf, tmpcap);
-+		if (VNOP_READDIR(dirvp, auio, 0, &local_eof, &chunk_dirents, ctx) != 0) {
++		if (vnode_readdir64(dirvp, auio, VNODE_READDIR_EXTENDED, &local_eof, &chunk_dirents, ctx) != 0) {
 +			break;
 +		}
 +		cur_off = uio_offset(auio);
@@ -327,9 +522,10 @@ diff --git a/bsd/miscfs/bindfs/bind_vnops.c b/bsd/miscfs/bindfs/bind_vnops.c
 +		}
 +		char *p = tmpbuf;
 +		char *end = tmpbuf + bytesread;
-+		while (p + offsetof(struct dirent, d_name) <= end) {
-+			struct dirent *dep = (struct dirent *)(void *)p;
-+			if (dep->d_reclen == 0 || p + dep->d_reclen > end || DIRENT_LEN(dep->d_namlen) > dep->d_reclen) {
++		while (p + offsetof(struct direntry, d_name) <= end) {
++			struct direntry *dep = (struct direntry *)(void *)p;
++			if (!tb376fc_bindfs_dirent64_valid(offsetof(struct direntry, d_name),
++			    dep->d_reclen, dep->d_namlen, (size_t)(end - p))) {
 +				break;
 +			}
 +			const size_t nl = dep->d_namlen;
@@ -360,15 +556,18 @@ diff --git a/bsd/miscfs/bindfs/bind_vnops.c b/bsd/miscfs/bindfs/bind_vnops.c
 +		lck_mtx_unlock(&tb376fc_apps_dir_mtx);
 +		return 0;
 +	}
++	uint64_t root_ino = BIND_ROOT_INO;
++	uint64_t parent_ino = BIND_ROOT_INO;
++	tb376fc_bindfs_resolve_apps_ids(vp, ctx, &root_ino, &parent_ino);
 +	char *snap = kalloc_data(TB376FC_APPS_DIR_CAP, Z_WAITOK);
-+	char *tmpbuf = kalloc_data(4096, Z_WAITOK);
++	char *tmpbuf = kalloc_data(8192, Z_WAITOK);
 +	uio_t auio = (snap != NULL && tmpbuf != NULL) ? uio_create(1, 0, UIO_SYSSPACE, UIO_READ) : NULL;
 +	if (snap == NULL || tmpbuf == NULL || auio == NULL) {
 +		if (auio != NULL) {
 +			uio_free(auio);
 +		}
 +		if (tmpbuf != NULL) {
-+			kfree_data(tmpbuf, 4096);
++			kfree_data(tmpbuf, 8192);
 +		}
 +		if (snap != NULL) {
 +			kfree_data(snap, TB376FC_APPS_DIR_CAP);
@@ -378,17 +577,17 @@ diff --git a/bsd/miscfs/bindfs/bind_vnops.c b/bsd/miscfs/bindfs/bind_vnops.c
 +	}
 +	size_t snap_len = 0;
 +	uint32_t merged_cnt = 0;
-+	tb376fc_apps_dir_append(snap, &snap_len, BIND_ROOT_INO, DT_DIR, ".", 1);
-+	tb376fc_apps_dir_append(snap, &snap_len, BIND_ROOT_INO, DT_DIR, "..", 2);
-+	tb376fc_apps_dir_scan_layer(lvp, snap, &snap_len, &merged_cnt, tmpbuf, 4096, auio, ctx);
++	tb376fc_apps_dir_append(snap, &snap_len, root_ino, DT_DIR, ".", 1);
++	tb376fc_apps_dir_append(snap, &snap_len, parent_ino, DT_DIR, "..", 2);
++	tb376fc_apps_dir_scan_layer(lvp, snap, &snap_len, &merged_cnt, tmpbuf, 8192, auio, ctx);
 +	struct mount *mp = vnode_mount(vp);
 +	struct vnode *cov = (mp != NULL) ? mp->mnt_vnodecovered : NULLVP;
 +	if (cov != NULLVP && vnode_getwithref(cov) == 0) {
-+		tb376fc_apps_dir_scan_layer(cov, snap, &snap_len, &merged_cnt, tmpbuf, 4096, auio, ctx);
++		tb376fc_apps_dir_scan_layer(cov, snap, &snap_len, &merged_cnt, tmpbuf, 8192, auio, ctx);
 +		vnode_put(cov);
 +	}
 +	uio_free(auio);
-+	kfree_data(tmpbuf, 4096);
++	kfree_data(tmpbuf, 8192);
 +	tb376fc_apps_dir_buf = snap;
 +	tb376fc_apps_dir_len = snap_len;
 +	__atomic_store_n(&tb376fc_apps_dir_count, merged_cnt, __ATOMIC_RELEASE);
@@ -397,10 +596,47 @@ diff --git a/bsd/miscfs/bindfs/bind_vnops.c b/bsd/miscfs/bindfs/bind_vnops.c
 +	return 0;
 +}
 +
++static int __attribute__((noinline))
++tb376fc_apps_dir_uiomove_32(const struct direntry *rec64, uio_t uio, int total_dirents, int *out_fit)
++{
++	const size_t nl = (rec64->d_namlen <= 255U) ? (size_t)rec64->d_namlen : 255U;
++	const size_t reclen32 = DIRENT_LEN(nl);
++	if ((user_size_t)uio_resid(uio) < (user_size_t)reclen32) {
++		*out_fit = 0;
++		return (total_dirents == 0) ? EINVAL : 0;
++	}
++	struct dirent d32;
++	char *raw = (char *)(void *)&d32;
++	for (size_t i = 0; i < reclen32; i++) {
++		raw[i] = 0;
++	}
++	d32.d_ino = (ino_t)rec64->d_ino;
++	d32.d_reclen = (uint16_t)reclen32;
++	d32.d_type = rec64->d_type;
++	d32.d_namlen = (uint8_t)nl;
++	for (size_t i = 0; i < nl; i++) {
++		d32.d_name[i] = rec64->d_name[i];
++	}
++	*out_fit = 1;
++	return uiomove((caddr_t)&d32, (int)reclen32, uio);
++}
++
  static int
  bindfs_readdir(struct vnop_readdir_args * ap)
  {
-@@ -332,31 +692,108 @@
+@@ -320,9 +846,10 @@ bindfs_readdir(struct vnop_readdir_args * ap)
+ 	/* assumption is that any vp that comes through here had to go through lookup
+ 	 */
+ 
+-	if (ap->a_flags & (VNODE_READDIR_EXTENDED | VNODE_READDIR_REQSEEKOFF)) {
++	if (ap->a_flags & VNODE_READDIR_SEEKOFF32) {
+ 		return EINVAL;
+ 	}
++	const int is_ext = ((ap->a_flags & VNODE_READDIR_EXTENDED) != 0);
+ 
+ 	vp    = ap->a_vp;
+ 	dvp = vnode_parent(vp);
+@@ -332,51 +859,181 @@ bindfs_readdir(struct vnop_readdir_args * ap)
  		goto lb_end;
  	}
  
@@ -432,9 +668,10 @@ diff --git a/bsd/miscfs/bindfs/bind_vnops.c b/bsd/miscfs/bindfs/bind_vnops.c
 +		}
 +		if (off > 0) {
 +			size_t pos = 0;
-+			while (pos < (size_t)off && pos + offsetof(struct dirent, d_name) <= total_len) {
-+				const struct dirent *r = (const struct dirent *)(const void *)(snap + pos);
-+				if (r->d_reclen == 0 || pos + r->d_reclen > total_len) {
++			while (pos < (size_t)off && pos + offsetof(struct direntry, d_name) <= total_len) {
++				const struct direntry *r = (const struct direntry *)(const void *)(snap + pos);
++				if (!tb376fc_bindfs_dirent64_valid(offsetof(struct direntry, d_name),
++				    r->d_reclen, r->d_namlen, total_len - pos)) {
 +					break;
 +				}
 +				pos += r->d_reclen;
@@ -444,18 +681,27 @@ diff --git a/bsd/miscfs/bindfs/bind_vnops.c b/bsd/miscfs/bindfs/bind_vnops.c
 +			}
 +		}
 +		size_t cur = (size_t)off;
-+		while (cur + offsetof(struct dirent, d_name) <= total_len) {
-+			const struct dirent *rec = (const struct dirent *)(const void *)(snap + cur);
-+			if (rec->d_reclen == 0 || cur + rec->d_reclen > total_len) {
++		while (cur + offsetof(struct direntry, d_name) <= total_len) {
++			const struct direntry *rec = (const struct direntry *)(const void *)(snap + cur);
++			if (!tb376fc_bindfs_dirent64_valid(offsetof(struct direntry, d_name),
++			    rec->d_reclen, rec->d_namlen, total_len - cur)) {
 +				break;
 +			}
-+			if ((user_size_t)uio_resid(uio) < (user_size_t)rec->d_reclen) {
-+				if (total_dirents == 0) {
-+					return EINVAL;
++			if (is_ext) {
++				if ((user_size_t)uio_resid(uio) < (user_size_t)rec->d_reclen) {
++					if (total_dirents == 0) {
++						return EINVAL;
++					}
++					break;
 +				}
-+				break;
++				error = uiomove((caddr_t)(uintptr_t)rec, rec->d_reclen, uio);
++			} else {
++				int fit = 0;
++				error = tb376fc_apps_dir_uiomove_32(rec, uio, total_dirents, &fit);
++				if (error == 0 && !fit) {
++					break;
++				}
 +			}
-+			error = uiomove((caddr_t)(uintptr_t)rec, rec->d_reclen, uio);
 +			if (error != 0) {
 +				break;
 +			}
@@ -478,10 +724,19 @@ diff --git a/bsd/miscfs/bindfs/bind_vnops.c b/bsd/miscfs/bindfs/bind_vnops.c
  		size_t bufsize;
  		void * bufptr;
  		uio_t auio;
- 		struct dirent *dep;
+-		struct dirent *dep;
  		size_t bytesread;
 -		bufsize = 3 * MIN((user_size_t)uio_resid(uio), 87371u) / 8;
-+		/* bindfs_readdir copies struct dirent 1:1 (no expansion), so use full caller buffer up to 32 KiB. */
++		const bool parent_is_apps = (dvp != NULL && tb376fc_bindfs_is_apps_mount(dvp));
++		const bool parent_apps_onevol = (parent_is_apps &&
++		    tb376fc_is_apps_onevol_mount(vnode_mount(dvp)));
++		uint64_t apps_root_ino = BIND_ROOT_INO;
++		uint64_t apps_parent_ino = BIND_ROOT_INO;
++		if (parent_apps_onevol) {
++			tb376fc_bindfs_resolve_apps_ids(dvp, ap->a_context,
++			    &apps_root_ino, &apps_parent_ino);
++		}
++		/* bindfs_readdir copies entries 1:1 (no expansion), so use full caller buffer up to 32 KiB. */
 +		bufsize = MIN((user_size_t)uio_resid(uio), 32768u);
 +		if (bufsize == 0) {
 +			vnode_put(lvp);
@@ -500,27 +755,106 @@ diff --git a/bsd/miscfs/bindfs/bind_vnops.c b/bsd/miscfs/bindfs/bind_vnops.c
 +		}
  		uio_addiov(auio, (uintptr_t)bufptr, bufsize);
  		uio_setoffset(auio, uio_offset(uio));
- 		error = VNOP_READDIR(lvp, auio, ap->a_flags, ap->a_eofflag, ap->a_numdirent, ap->a_context);
- 		vnode_put(lvp);
+-		error = VNOP_READDIR(lvp, auio, ap->a_flags, ap->a_eofflag, ap->a_numdirent, ap->a_context);
+-		vnode_put(lvp);
 -		if (error != 0) {
 -			goto lb_end;
--		}
++		if (is_ext) {
++			error = vnode_readdir64(lvp, auio, ap->a_flags, ap->a_eofflag, ap->a_numdirent, ap->a_context);
++		} else {
++			error = VNOP_READDIR(lvp, auio, ap->a_flags, ap->a_eofflag, ap->a_numdirent, ap->a_context);
+ 		}
 -
- 		dep = (struct dirent *)bufptr;
- 		bytesread = bufsize - uio_resid(auio);
- 		while (error == 0 && (char *)dep < ((char *)bufptr + bytesread)) {
+-		dep = (struct dirent *)bufptr;
+-		bytesread = bufsize - uio_resid(auio);
+-		while (error == 0 && (char *)dep < ((char *)bufptr + bytesread)) {
 -			if (DIRENT_END(dep) > ((char *)bufptr + bytesread) ||
-+			if (dep->d_reclen == 0 ||
-+			    DIRENT_END(dep) > ((char *)bufptr + bytesread) ||
- 			    DIRENT_LEN(dep->d_namlen) > dep->d_reclen) {
- 				printf("%s: %s: Bad dirent received from directory %s\n", __func__,
- 				    vfs_statfs(vnode_mount(vp))->f_mntonname,
-@@ -373,7 +810,7 @@
- 					dep->d_ino = BIND_ROOT_INO;
+-			    DIRENT_LEN(dep->d_namlen) > dep->d_reclen) {
+-				printf("%s: %s: Bad dirent received from directory %s\n", __func__,
+-				    vfs_statfs(vnode_mount(vp))->f_mntonname,
+-				    vp->v_name ? vp->v_name : "<unknown>");
++		vnode_put(lvp);
++		bytesread = bufsize - (size_t)uio_resid(auio);
++		if (is_ext) {
++			char *curp = (char *)bufptr;
++			char *endp = curp + bytesread;
++			while (error == 0 && curp + offsetof(struct direntry, d_name) <= endp) {
++				struct direntry *dep64 = (struct direntry *)(void *)curp;
++				if (!tb376fc_bindfs_dirent64_valid(offsetof(struct direntry, d_name),
++				    dep64->d_reclen, dep64->d_namlen, (size_t)(endp - curp))) {
++					printf("%s: %s: Bad dirent64 received from directory %s\n", __func__,
++					    vfs_statfs(vnode_mount(vp))->f_mntonname,
++					    vp->v_name ? vp->v_name : "<unknown>");
++					error = EIO;
++					break;
++				}
++				if (dep64->d_name[0] == '.') {
++					if ((vnode_isvroot(vp) && dep64->d_namlen == 1) ||
++					    (dep64->d_namlen == 2 && dep64->d_name[1] == '.')) {
++						dep64->d_ino = tb376fc_bindfs_dirent_ino_for_entry(
++						    false, parent_is_apps, parent_apps_onevol,
++						    apps_root_ino, apps_parent_ino, BIND_ROOT_INO,
++						    dep64->d_name, (size_t)dep64->d_namlen);
++					}
++				}
++				error = uiomove((caddr_t)dep64, dep64->d_reclen, uio);
++				curp += dep64->d_reclen;
++			}
++			if (error == 0 && curp != endp) {
+ 				error = EIO;
+-				break;
+ 			}
+-			if (dep->d_name[0] == '.') {
+-				/* re-write the inode number for the mount root */
+-				/* if vp is the mount root then . = 2 and .. = 2 */
+-				/* if the parent of vp is the mount root then .. = 2 */
+-				if ((vnode_isvroot(vp) && dep->d_namlen == 1) ||
+-				    (dep->d_namlen == 2 && dep->d_name[1] == '.')) {
+-					dep->d_ino = BIND_ROOT_INO;
++		} else {
++			struct dirent *dep = (struct dirent *)bufptr;
++			while (error == 0 && (char *)dep < ((char *)bufptr + bytesread)) {
++				if (dep->d_reclen == 0 ||
++				    DIRENT_END(dep) > ((char *)bufptr + bytesread) ||
++				    DIRENT_LEN(dep->d_namlen) > dep->d_reclen) {
++					printf("%s: %s: Bad dirent received from directory %s\n", __func__,
++					    vfs_statfs(vnode_mount(vp))->f_mntonname,
++					    vp->v_name ? vp->v_name : "<unknown>");
++					error = EIO;
++					break;
++				}
++				if (dep->d_name[0] == '.') {
++					/* re-write the inode number for the mount root */
++					if ((vnode_isvroot(vp) && dep->d_namlen == 1) ||
++					    (dep->d_namlen == 2 && dep->d_name[1] == '.')) {
++						dep->d_ino = (ino_t)tb376fc_bindfs_dirent_ino_for_entry(
++						    false, parent_is_apps, parent_apps_onevol,
++						    apps_root_ino, apps_parent_ino, BIND_ROOT_INO,
++						    dep->d_name, (size_t)dep->d_namlen);
++					}
  				}
++				/* Copy entry to user's buffer. */
++				error = uiomove((caddr_t)dep, dep->d_reclen, uio);
++				/* Move to next entry. */
++				dep = (struct dirent *)((char *)dep + dep->d_reclen);
  			}
 -			/* Copy entry64 to user's buffer. */
-+			/* Copy entry to user's buffer. */
- 			error = uiomove((caddr_t)dep, dep->d_reclen, uio);
- 			/* Move to next entry. */
- 			dep = (struct dirent *)((char *)dep + dep->d_reclen);
+-			error = uiomove((caddr_t)dep, dep->d_reclen, uio);
+-			/* Move to next entry. */
+-			dep = (struct dirent *)((char *)dep + dep->d_reclen);
+ 		}
+ 		/* Update the real offset using the offset we got from VNOP_READDIR. */
+ 		if (error == 0) {
+@@ -385,7 +1042,11 @@ bindfs_readdir(struct vnop_readdir_args * ap)
+ 		uio_free(auio);
+ 		kfree_data(bufptr, bufsize);
+ 	} else {
+-		error = VNOP_READDIR(lvp, ap->a_uio, ap->a_flags, ap->a_eofflag, ap->a_numdirent, ap->a_context);
++		if (is_ext) {
++			error = vnode_readdir64(lvp, ap->a_uio, ap->a_flags, ap->a_eofflag, ap->a_numdirent, ap->a_context);
++		} else {
++			error = VNOP_READDIR(lvp, ap->a_uio, ap->a_flags, ap->a_eofflag, ap->a_numdirent, ap->a_context);
++		}
+ 		vnode_put(lvp);
+ 	}
+ 

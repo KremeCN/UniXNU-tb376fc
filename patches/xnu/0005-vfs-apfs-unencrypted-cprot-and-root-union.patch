@@ -1,3 +1,377 @@
+diff --git a/bsd/vfs/tb376fc_apps_onevol.h b/bsd/vfs/tb376fc_apps_onevol.h
+new file mode 100644
+--- /dev/null
++++ b/bsd/vfs/tb376fc_apps_onevol.h
+@@ -0,0 +1,369 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent */
++/*
++ * tb376fc_apps_onevol.h — Unified root-volume VFS invariants for `/Applications`
++ *
++ * Pure freestanding ISO C11 (-pedantic) helpers shared directly between
++ * XNU VFS / BindFS / kern_exec (`bsd/vfs/vfs_{subr,attrlist,syscalls,vnops}.c`,
++ * `bsd/miscfs/bindfs/bind_vnops.c`, `bsd/kern/kern_exec.c`) and host
++ * ASan+UBSan unit tests (`tests/test_warm_ls_stamp.c`).
++ *
++ * Default-ON (`1` when omitted, with `tb376fc-union-onevol != 0`; instant
++ * kill-switch via `tb376fc-apps-onevol=0` reverting to legacy `0x2f00376f`).
++ * When active, unifies the self-merging `/Applications` bindfs mount onto the
++ * root volume identity:
++ *   1. Real 64-bit APFS `apps_covered_ino` (`OS.raw:/Applications`, != 2) &
++ *      parent inode (`2`) with full 64-bit `struct direntry` preservation.
++ *   2. Clears `DIR_MNTSTATUS_MNTPOINT` on both `/Applications` (`VROOT`) and
++ *      the covered `OS.raw:/Applications` vnode (`vnode_mountedhere`), while
++ *      preserving real mountpoints (`/`, `/private/var`, triggers).
++ *   3. Rewrites `fsgetpath()` results from `"/private/var/staged_system_apps"`
++ *      to `"/Applications"` without prefix collisions.
++ *   4. Validates `vn_open_auth()` `VA_VAFILEID` against the covered root or
++ *      backing APFS vnode so `openbyid_np()` succeeds on `/Applications`.
++ *   5. Computes a stable 32-bit APFS volume-UUID fingerprint for the
++ *      `apps-ls-manifest.stamp` file so BSD disk-number shifts (`disk3`/`disk4`)
++ *      never trigger spurious `.csstore` invalidations.
++ */
++#ifndef TB376FC_APPS_ONEVOL_H
++#define TB376FC_APPS_ONEVOL_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#if defined(__clang__) && defined(KERNEL)
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wunused-function"
++#pragma clang diagnostic ignored "-Wunsafe-buffer-usage"
++#endif
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define TB376FC_APPS_ONEVOL_BIND_ROOT_INO      2ULL
++#define TB376FC_APPS_ONEVOL_DIR_MNTPOINT       0x00000001U
++#define TB376FC_APPS_ONEVOL_DIR_TRIGGER        0x00000002U
++#define TB376FC_APPS_ONEVOL_FALLBACK_UUID_TAG  0x41505053U /* "APPS" */
++#define TB376FC_APPS_ONEVOL_LEGACY_FSID0       0x2F00376FU
++#define TB376FC_BINDFS_DIRENTRY_NAME_OFFSET    21U
++#define TB376FC_APPS_ONEVOL_STAGED_PREFIX      "/private/var/staged_system_apps"
++#define TB376FC_APPS_ONEVOL_APPS_PREFIX        "/Applications"
++#define TB376FC_APPS_ONEVOL_ROOT_NAME          "Applications"
++
++/*
++ * Resolve `tb376fc-apps-onevol` activation policy.
++ * Default-ON (`has_apps_arg == false`): returns true whenever
++ * `tb376fc-union-onevol != 0`; explicit `tb376fc-apps-onevol=0` acts as an
++ * instant kill-switch reverting to legacy `0x2f00376f`.
++ */
++static inline bool
++tb376fc_apps_onevol_resolve_enabled(
++    bool union_onevol_enabled,
++    bool has_apps_arg,
++    uint32_t apps_arg)
++{
++	if (!union_onevol_enabled) {
++		return false;
++	}
++	if (!has_apps_arg) {
++		return true;
++	}
++	return apps_arg != 0U;
++}
++
++/*
++ * Resolve the visible 64-bit inode of `/Applications` (never colliding with
++ * `/` = `BIND_ROOT_INO = 2` when unified onto the root volume).
++ */
++static inline uint64_t
++tb376fc_apps_onevol_resolve_root_ino(
++    bool apps_onevol_active,
++    uint64_t covered_ino,
++    uint64_t bind_root_ino)
++{
++	if (apps_onevol_active && covered_ino != 0ULL && covered_ino != bind_root_ino) {
++		return covered_ino;
++	}
++	return bind_root_ino;
++}
++
++/*
++ * Resolve the visible 64-bit parent inode (`..`) of `/Applications` (`2` = `/`).
++ */
++static inline uint64_t
++tb376fc_apps_onevol_resolve_parent_ino(
++    bool apps_onevol_active,
++    uint64_t covered_parent_ino,
++    uint64_t bind_root_ino)
++{
++	if (apps_onevol_active && covered_parent_ino != 0ULL) {
++		return covered_parent_ino;
++	}
++	return bind_root_ino;
++}
++
++/*
++ * Resolve visible `ATTR_CMN_NAME` (`va_name`) for the `/Applications` bindfs
++ * root vnode. When unified onto the root volume, `/Applications` is an ordinary
++ * directory (not a separate mountpoint), so CoreFoundation / LaunchServices
++ * `FSNode` canonicalization (`getattrlist(ATTR_CMN_NAME|DEVID|OBJTYPE|OBJID)`)
++ * uses `ATTR_CMN_NAME` as the path component and MUST receive `"Applications"`,
++ * never the backing directory name `"staged_system_apps"`.
++ */
++static inline const char *
++tb376fc_apps_onevol_resolve_root_name(
++    bool apps_onevol_active,
++    const char *lower_name)
++{
++	if (apps_onevol_active) {
++		return TB376FC_APPS_ONEVOL_ROOT_NAME;
++	}
++	return lower_name;
++}
++
++/*
++ * Decide whether a non-vroot vnode under unified `/Applications` must have its
++ * `va_parentid` rewritten to `apps_covered_ino` (either because `vnode_parent`
++ * is `/Applications` VROOT, or because its backing APFS parent is
++ * `OS.raw:/private/var/staged_system_apps`).
++ */
++static inline bool
++tb376fc_apps_onevol_should_fix_child_parent_ino(
++    bool apps_onevol_active,
++    bool parent_is_apps_vroot,
++    uint64_t lower_parent_ino,
++    uint64_t staged_root_ino)
++{
++	if (!apps_onevol_active) {
++		return false;
++	}
++	if (parent_is_apps_vroot) {
++		return true;
++	}
++	return (staged_root_ino != 0ULL && lower_parent_ino == staged_root_ino);
++}
++
++/*
++ * Decide whether `getvolattrlist()` must substitute `VFS_ROOT(mnt)` for `vp`.
++ * True whenever `vp` is not a volume root OR its mount was redirected to the
++ * unified root mount (so `getattrlist("/Applications", ATTR_VOL_*)` matches
++ * `getattrlist("/", ATTR_VOL_*)` bit-for-bit).
++ */
++static inline bool
++tb376fc_apps_onevol_volattr_needs_root_sub(
++    bool is_vroot,
++    bool mount_redirected)
++{
++	return (!is_vroot) || mount_redirected;
++}
++
++/*
++ * Compute `ATTR_DIR_MOUNTSTATUS` for a directory vnode.
++ * Suppresses `DIR_MNTSTATUS_MNTPOINT` on both the unified `/Applications`
++ * `VROOT` vnode and the covered `OS.raw:/Applications` vnode (`vnode_mountedhere`),
++ * while preserving `DIR_MNTSTATUS_MNTPOINT` on real mountpoints (`/`,
++ * `/private/var`, `/dev`, etc.) and preserving `DIR_MNTSTATUS_TRIGGER`.
++ */
++static inline uint32_t
++tb376fc_apps_onevol_dir_mountstatus(
++    bool is_vroot,
++    bool vroot_is_apps_onevol,
++    bool has_mountedhere,
++    bool mountedhere_is_apps_onevol,
++    bool has_trigger)
++{
++	const bool eff_vroot = is_vroot && !vroot_is_apps_onevol;
++	const bool eff_mhere = has_mountedhere && !mountedhere_is_apps_onevol;
++	uint32_t mntstat = (eff_vroot || eff_mhere) ? TB376FC_APPS_ONEVOL_DIR_MNTPOINT : 0U;
++	if (has_trigger) {
++		mntstat |= TB376FC_APPS_ONEVOL_DIR_TRIGGER;
++	}
++	return mntstat;
++}
++
++/*
++ * Rewrite a NUL-terminated path returned by `build_path()` in `fsgetpath_internal()`
++ * from `"/private/var/staged_system_apps"` (31 bytes) to `"/Applications"` (13 bytes)
++ * strictly in-place. Rejects prefix collisions such as
++ * `"/private/var/staged_system_apps_old"`. Updates `*io_len_incl_nul` (NUL-inclusive).
++ */
++static inline bool
++tb376fc_apps_onevol_rewrite_fsgetpath(
++    char *buf,
++    size_t buf_cap,
++    int *io_len_incl_nul)
++{
++	static const char k_old[] = TB376FC_APPS_ONEVOL_STAGED_PREFIX;
++	static const char k_new[] = TB376FC_APPS_ONEVOL_APPS_PREFIX;
++	const size_t old_len = sizeof(k_old) - 1U; /* 31 */
++	const size_t new_len = sizeof(k_new) - 1U; /* 13 */
++	size_t total_len;
++	size_t str_len;
++	size_t tail_len;
++	size_t i;
++
++	if (buf == NULL || io_len_incl_nul == NULL || *io_len_incl_nul <= 0) {
++		return false;
++	}
++	total_len = (size_t)(*io_len_incl_nul);
++	if (total_len > buf_cap || buf[total_len - 1U] != '\0') {
++		return false;
++	}
++	str_len = total_len - 1U;
++	if (str_len < old_len) {
++		return false;
++	}
++	for (i = 0U; i < old_len; i++) {
++		if (buf[i] != k_old[i]) {
++			return false;
++		}
++	}
++	if (buf[old_len] != '\0' && buf[old_len] != '/') {
++		return false;
++	}
++	tail_len = str_len - old_len + 1U; /* includes trailing NUL */
++	for (i = 0U; i < new_len; i++) {
++		buf[i] = k_new[i];
++	}
++	for (i = 0U; i < tail_len; i++) {
++		buf[new_len + i] = buf[old_len + i];
++	}
++	*io_len_incl_nul = (int)(new_len + tail_len);
++	return true;
++}
++
++/*
++ * Validate `vn_open_auth()` `VA_VAFILEID` identity match for `openbyid_np()`.
++ * When `vp` belongs to the unified `/Applications` bindfs mount, `vnode_getfromid()`
++ * resolves to the underlying APFS vnode (`tmp_vp`): `mnt_vnodecovered` for
++ * `/Applications` itself (`vp_is_vroot`), or `bindfs_getbackingvnode(vp)` for
++ * children and descendants.
++ */
++static inline bool
++tb376fc_apps_onevol_va_fileid_match(
++    const void *vp,
++    const void *tmp_vp,
++    bool vp_is_apps_onevol,
++    bool vp_is_vroot,
++    const void *vp_covered,
++    const void *vp_backing)
++{
++	if (vp == NULL || tmp_vp == NULL) {
++		return false;
++	}
++	if (vp == tmp_vp) {
++		return true;
++	}
++	if (!vp_is_apps_onevol) {
++		return false;
++	}
++	if (vp_is_vroot) {
++		return (vp_covered != NULL && vp_covered == tmp_vp);
++	}
++	return (vp_backing != NULL && vp_backing == tmp_vp);
++}
++
++/*
++ * Derive a deterministic non-zero 32-bit manifest identity tag from the constant
++ * 16-byte root APFS `ATTR_VOL_UUID`, immune to across-boot BSD disk-number
++ * shifts (`disk3s1` <-> `disk4s1`) and guaranteed distinct from `0` and legacy
++ * bindfs `0x2f00376f`.
++ */
++static inline uint32_t
++tb376fc_apps_onevol_vol_uuid_tag(const uint8_t *uuid16)
++{
++	uint8_t or_acc = 0U;
++	uint32_t hash = 2166136261U;
++	size_t i;
++
++	if (uuid16 == NULL) {
++		return TB376FC_APPS_ONEVOL_FALLBACK_UUID_TAG;
++	}
++	for (i = 0U; i < 16U; i++) {
++		or_acc |= uuid16[i];
++		hash ^= (uint32_t)uuid16[i];
++		hash *= 16777619U;
++	}
++	if (or_acc == 0U) {
++		return TB376FC_APPS_ONEVOL_FALLBACK_UUID_TAG;
++	}
++	if (hash == 0U || hash == TB376FC_APPS_ONEVOL_LEGACY_FSID0) {
++		hash ^= 1U;
++	}
++	return hash;
++}
++
++/*
++ * Compute 8-byte-aligned `struct direntry` record length (`d_name` at offset 21).
++ */
++static inline size_t
++tb376fc_bindfs_dirent64_reclen(size_t namelen)
++{
++	if (namelen == 0U || namelen > 255U) {
++		return 0U;
++	}
++	return (TB376FC_BINDFS_DIRENTRY_NAME_OFFSET + namelen + 1U + 7U) & ~(size_t)7U;
++}
++
++/*
++ * Validate an incoming `struct direntry` record from a lower filesystem (such as
++ * APFS, which emits 24-byte 8-byte-aligned records for `.` and `..`).
++ */
++static inline bool
++tb376fc_bindfs_dirent64_valid(
++    size_t header_off,
++    uint16_t reclen,
++    uint16_t namlen,
++    size_t avail)
++{
++	if (reclen == 0U || (size_t)reclen > avail || header_off >= (size_t)reclen) {
++		return false;
++	}
++	return ((size_t)namlen < ((size_t)reclen - header_off));
++}
++
++/*
++ * Resolve full 64-bit `d_ino` for a `bindfs_readdir` entry without 32-bit
++ * truncation. Rewrites `.` / `..` on `/Applications` root and `..` on direct
++ * `/Applications/<App>` children; leaves all other 64-bit APFS OIDs intact.
++ */
++static inline uint64_t
++tb376fc_bindfs_dirent_ino_for_entry(
++    bool is_apps_vroot,
++    bool is_parent_apps_vroot,
++    bool apps_onevol_active,
++    uint64_t apps_root_ino,
++    uint64_t apps_parent_ino,
++    uint64_t lower_ino,
++    const char *name,
++    size_t namelen)
++{
++	const bool is_dot = (name != NULL && namelen == 1U && name[0] == '.');
++	const bool is_dotdot = (name != NULL && namelen == 2U && name[0] == '.' && name[1] == '.');
++
++	if (is_apps_vroot) {
++		if (is_dot) {
++			return tb376fc_apps_onevol_resolve_root_ino(
++			    apps_onevol_active, apps_root_ino, TB376FC_APPS_ONEVOL_BIND_ROOT_INO);
++		}
++		if (is_dotdot) {
++			return tb376fc_apps_onevol_resolve_parent_ino(
++			    apps_onevol_active, apps_parent_ino, TB376FC_APPS_ONEVOL_BIND_ROOT_INO);
++		}
++	} else if (is_parent_apps_vroot && is_dotdot) {
++		return tb376fc_apps_onevol_resolve_root_ino(
++		    apps_onevol_active, apps_root_ino, TB376FC_APPS_ONEVOL_BIND_ROOT_INO);
++	}
++	return lower_ino;
++}
++
++#ifdef __cplusplus
++}
++#endif
++
++#if defined(__clang__) && defined(KERNEL)
++#pragma clang diagnostic pop
++#endif
++
++#endif /* TB376FC_APPS_ONEVOL_H */
 diff --git a/bsd/vfs/kpi_vfs.c b/bsd/vfs/kpi_vfs.c
 --- a/bsd/vfs/kpi_vfs.c
 +++ b/bsd/vfs/kpi_vfs.c
@@ -26,7 +400,7 @@ diff --git a/bsd/vfs/kpi_vfs.c b/bsd/vfs/kpi_vfs.c
  #include <mach/mach_types.h>
  #include <mach/memory_object_types.h>
  #include <mach/task.h>
-@@ -1447,12 +1451,41 @@
+@@ -1447,12 +1451,41 @@ vfs_context_allow_entitled_reserve_access(vfs_context_t ctx)
   * APFS calls them by address; the original kernel resolves the process like
   * vfs_context_proc() and tests one p_vfs_iopolicy bit.
   */
@@ -69,7 +443,7 @@ diff --git a/bsd/vfs/kpi_vfs.c b/bsd/vfs/kpi_vfs.c
  }
  
  /*
-@@ -3085,6 +3118,25 @@
+@@ -3085,6 +3118,25 @@ vnode_getattr(vnode_t vp, struct vnode_attr *vap, vfs_context_t ctx)
  	    vap->va_vaflags & VA_REALFSID || !(vap->va_vaflags & VA_USEFSID))) {
  		VATTR_RETURN(vap, va_fsid, vp->v_mount->mnt_vfsstat.f_fsid.val[0]);
  	}
@@ -95,7 +469,7 @@ diff --git a/bsd/vfs/kpi_vfs.c b/bsd/vfs/kpi_vfs.c
  
  out:
  	vap->va_vaflags &= ~VA_USEFSID;
-@@ -3924,6 +3976,24 @@
+@@ -3924,6 +3976,24 @@ VNOP_GETATTR(vnode_t vp, struct vnode_attr * vap, vfs_context_t ctx)
  	a.a_context = ctx;
  
  	_err = (*vp->v_op[vnop_getattr_desc.vdesc_offset])(&a);
@@ -120,7 +494,7 @@ diff --git a/bsd/vfs/kpi_vfs.c b/bsd/vfs/kpi_vfs.c
  	DTRACE_FSINFO(getattr, vnode_t, vp);
  
  	return _err;
-@@ -3954,6 +4024,38 @@
+@@ -3954,6 +4024,38 @@ VNOP_SETATTR(vnode_t vp, struct vnode_attr * vap, vfs_context_t ctx)
  	a.a_context = ctx;
  
  	_err = (*vp->v_op[vnop_setattr_desc.vdesc_offset])(&a);
@@ -159,7 +533,7 @@ diff --git a/bsd/vfs/kpi_vfs.c b/bsd/vfs/kpi_vfs.c
  	DTRACE_FSINFO(setattr, vnode_t, vp);
  
  #if CONFIG_APPLEDOUBLE
-@@ -4164,6 +4266,47 @@
+@@ -4164,6 +4266,47 @@ VNOP_IOCTL(vnode_t vp, u_long command, caddr_t data, int fflag, vfs_context_t ct
  		return 0;
  	}
  
@@ -207,7 +581,7 @@ diff --git a/bsd/vfs/kpi_vfs.c b/bsd/vfs/kpi_vfs.c
  	a.a_desc = &vnop_ioctl_desc;
  	a.a_vp = vp;
  	a.a_command = command;
-@@ -5640,6 +5783,21 @@
+@@ -5640,6 +5783,21 @@ VNOP_GETATTRLISTBULK(struct vnode *vp, struct attrlist *alist,
  	a.a_actualcount = actualcount;
  	a.a_context = ctx;
  
@@ -232,7 +606,7 @@ diff --git a/bsd/vfs/kpi_vfs.c b/bsd/vfs/kpi_vfs.c
 diff --git a/bsd/kern/proc_info.c b/bsd/kern/proc_info.c
 --- a/bsd/kern/proc_info.c
 +++ b/bsd/kern/proc_info.c
-@@ -2685,6 +2685,8 @@
+@@ -2685,6 +2685,8 @@ fill_fileinfo(struct fileproc * fp, proc_t proc, struct proc_fileinfo * fproc)
  
  
  
@@ -241,7 +615,7 @@ diff --git a/bsd/kern/proc_info.c b/bsd/kern/proc_info.c
  int
  fill_vnodeinfo(vnode_t vp, struct vnode_info *vinfo, __unused boolean_t check_fsgetpath)
  {
-@@ -2709,8 +2711,8 @@
+@@ -2709,8 +2711,8 @@ fill_vnodeinfo(vnode_t vp, struct vnode_info *vinfo, __unused boolean_t check_fs
  		goto out;
  	}
  
@@ -255,12 +629,80 @@ diff --git a/bsd/kern/proc_info.c b/bsd/kern/proc_info.c
 diff --git a/bsd/vfs/vfs_attrlist.c b/bsd/vfs/vfs_attrlist.c
 --- a/bsd/vfs/vfs_attrlist.c
 +++ b/bsd/vfs/vfs_attrlist.c
-@@ -237,6 +237,79 @@
+@@ -237,6 +237,147 @@ attrlist_pack_variable(struct _attrlist_buf *ab, const void *source, ssize_t cou
  	attrlist_pack_variable2(ab, source, count, NULL, 0);
  }
  
++#include "tb376fc_apps_onevol.h"
++
 +extern mount_t native_union_identity(mount_t mp);
 +extern uint32_t native_union_visflags(mount_t mp);
++extern bool tb376fc_is_apps_onevol_mount(mount_t mp);
++extern boolean_t PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_len);
++
++static int tb376fc_apps_diag_attr_cached = -1;
++
++static inline int
++tb376fc_apps_diag_attr_enabled(void)
++{
++	int m = __atomic_load_n(&tb376fc_apps_diag_attr_cached, __ATOMIC_RELAXED);
++	if (__improbable(m < 0)) {
++		uint32_t v = 0U;
++		(void)PE_parse_boot_argn("tb376fc-apps-diag", &v, sizeof(v));
++		m = (v != 0U) ? 1 : 0;
++		__atomic_store_n(&tb376fc_apps_diag_attr_cached, m, __ATOMIC_RELAXED);
++	}
++	return m;
++}
++
++static void __attribute__((noinline, cold))
++tb376fc_apps_diag_log_attr(vfs_context_t ctx, vnode_t vp, const char *op,
++    const struct attrlist *alp, const struct vnode_attr *vap, int err, int count)
++{
++	static volatile uint32_t g_apps_attr_cnt = 0U;
++	static volatile uint32_t g_apps_vroot_ok_cnt = 0U;
++	if (vp == NULLVP || vp->v_mount == NULL) {
++		return;
++	}
++	mount_t mhere = vnode_mountedhere(vp);
++	if (!tb376fc_is_apps_onevol_mount(vp->v_mount) &&
++	    !(mhere != NULL && tb376fc_is_apps_onevol_mount(mhere))) {
++		return;
++	}
++	proc_t p = vfs_context_proc(ctx);
++	if (p == PROC_NULL) {
++		return;
++	}
++	const char *nm = p->p_comm;
++	if (strcmp(nm, "lsd") != 0 && strcmp(nm, "installd") != 0 &&
++	    strncmp(nm, "MobileInstall", 13) != 0) {
++		return;
++	}
++	const bool is_vr = vnode_isvroot(vp) != 0;
++	if (err == 0 && !is_vr && mhere == NULL) {
++		return;
++	}
++	if (err == 0 && is_vr && op != NULL && op[7] == 'l' && op[11] == '\0') {
++		/* Cap benign repeated getattrlist(vroot) lines so errors stay visible */
++		if (__atomic_add_fetch(&g_apps_vroot_ok_cnt, 1U, __ATOMIC_RELAXED) > 8U) {
++			return;
++		}
++	}
++	uint32_t seq = __atomic_add_fetch(&g_apps_attr_cnt, 1U, __ATOMIC_RELAXED);
++	if (seq > 32U) {
++		return;
++	}
++	const char *vnm = (vap != NULL && VATTR_IS_SUPPORTED(vap, va_name) && vap->va_name != NULL) ?
++	    vap->va_name : (vp->v_name != NULL ? vp->v_name : "-");
++	uint64_t ino = (vap != NULL && VATTR_IS_SUPPORTED(vap, va_fileid)) ? (uint64_t)vap->va_fileid : 0ULL;
++	uint64_t par = (vap != NULL && VATTR_IS_SUPPORTED(vap, va_parentid)) ? (uint64_t)vap->va_parentid : 0ULL;
++	printf("[tb376fc-apps-diag] #%u %.16s[%d] %s err=%d cnt=%d vr=%d mh=%d cmn=0x%x vol=0x%x dir=0x%x frk=0x%x nm=%.24s ino=0x%llx par=0x%llx\n",
++	    seq, nm, proc_pid(p), op ? op : "?", err, count,
++	    is_vr ? 1 : 0, mhere != NULL ? 1 : 0,
++	    alp ? alp->commonattr : 0U, alp ? alp->volattr : 0U,
++	    alp ? alp->dirattr : 0U, alp ? alp->forkattr : 0U,
++	    vnm, (unsigned long long)ino, (unsigned long long)par);
++}
 +
 +/*
 + * Zero-ABI-change per-thread tracker for getattrlistbulk() / readdirattr() on
@@ -335,7 +777,7 @@ diff --git a/bsd/vfs/vfs_attrlist.c b/bsd/vfs/vfs_attrlist.c
  /*
   * Attempt to pack a string. This is a special case of a variable width attribute.
   *
-@@ -1015,7 +1088,7 @@
+@@ -1015,7 +1156,7 @@ getvolattrlist(vfs_context_t ctx, vnode_t vp, struct attrlist *alp,
  	vs.f_vol_name = NULL;
  	attr_max_buffer = proc_support_long_paths(vfs_context_proc(ctx)) ?
  	    ATTR_MAX_BUFFER_LONGPATHS : ATTR_MAX_BUFFER;
@@ -344,18 +786,29 @@ diff --git a/bsd/vfs/vfs_attrlist.c b/bsd/vfs/vfs_attrlist.c
  
  	/* Check for invalid or dead mounts. */
  	if (!mnt || mnt == dead_mountp) {
-@@ -1040,8 +1113,8 @@
+@@ -1040,8 +1181,8 @@ getvolattrlist(vfs_context_t ctx, vnode_t vp, struct attrlist *alp,
  		bcopy(&alp->commonattr, &ab.valid, sizeof(attribute_set_t));
  	}
  
 -	/* If we do not have root vnode, look it up and substitute it in */
 -	if (!vnode_isvroot(vp)) {
 +	/* If we do not have root vnode (or mount was redirected to union top), look it up and substitute it in */
-+	if (!vnode_isvroot(vp) || vp->v_mount != mnt) {
++	if (tb376fc_apps_onevol_volattr_needs_root_sub(vnode_isvroot(vp) != 0, vp->v_mount != mnt)) {
  		if (mnt != NULL) {
  			error = VFS_ROOT(mnt, &root_vp, ctx);
  			if (error) {
-@@ -1581,7 +1654,8 @@
+@@ -1361,7 +1502,9 @@ getvolattrlist(vfs_context_t ctx, vnode_t vp, struct attrlist *alp,
+ 		}
+ 	}
+ 	if (alp->commonattr & ATTR_CMN_OBJTAG) {
+-		ATTR_PACK4(ab, vp->v_tag);
++		enum vtagtype objtag = (mnt != vp->v_mount && rootvnode != NULLVP) ?
++		    rootvnode->v_tag : vp->v_tag;
++		ATTR_PACK4(ab, objtag);
+ 		ab.actual.commonattr |= ATTR_CMN_OBJTAG;
+ 	}
+ 	if (alp->commonattr & ATTR_CMN_OBJID) {
+@@ -1581,7 +1724,8 @@ getvolattrlist(vfs_context_t ctx, vnode_t vp, struct attrlist *alp,
  		ab.actual.volattr |= ATTR_VOL_NAME;
  	}
  	if (alp->volattr & ATTR_VOL_MOUNTFLAGS) {
@@ -365,7 +818,7 @@ diff --git a/bsd/vfs/vfs_attrlist.c b/bsd/vfs/vfs_attrlist.c
  		ab.actual.volattr |= ATTR_VOL_MOUNTFLAGS;
  	}
  	if (alp->volattr & ATTR_VOL_MOUNTEDDEVICE) {
-@@ -1764,8 +1838,12 @@
+@@ -1764,8 +1908,12 @@ attr_pack_common(vfs_context_t ctx, mount_t mp, vnode_t vp, struct attrlist *alp
  		attrlist_pack_string(abp, cnp, cnl);
  		abp->actual.commonattr |= ATTR_CMN_NAME;
  	}
@@ -379,7 +832,7 @@ diff --git a/bsd/vfs/vfs_attrlist.c b/bsd/vfs/vfs_attrlist.c
  			ATTR_PACK4((*abp),
  			    mp->mnt_vfsstat.f_fsid.val[0]);
  			abp->actual.commonattr |= ATTR_CMN_DEVID;
-@@ -1784,7 +1862,10 @@
+@@ -1784,7 +1932,10 @@ attr_pack_common(vfs_context_t ctx, mount_t mp, vnode_t vp, struct attrlist *alp
  		}
  	}
  	if (alp->commonattr & ATTR_CMN_FSID) {
@@ -391,7 +844,53 @@ diff --git a/bsd/vfs/vfs_attrlist.c b/bsd/vfs/vfs_attrlist.c
  			ATTR_PACK8((*abp),
  			    mp->mnt_vfsstat.f_fsid);
  			abp->actual.commonattr |= ATTR_CMN_FSID;
-@@ -2493,8 +2574,12 @@
+@@ -1813,7 +1964,9 @@ attr_pack_common(vfs_context_t ctx, mount_t mp, vnode_t vp, struct attrlist *alp
+ 	}
+ 	if (alp->commonattr & ATTR_CMN_OBJTAG) {
+ 		if (vp) {
+-			ATTR_PACK4((*abp), vp->v_tag);
++			enum vtagtype objtag = (union_top != NULL && rootvnode != NULLVP) ?
++			    rootvnode->v_tag : vp->v_tag;
++			ATTR_PACK4((*abp), objtag);
+ 			abp->actual.commonattr |= ATTR_CMN_OBJTAG;
+ 		} else if (VATTR_IS_SUPPORTED(vap, va_objtag)) {
+ 			ATTR_PACK4((*abp), vap->va_objtag);
+@@ -2170,13 +2323,11 @@ attr_pack_dir(struct vnode *vp, struct attrlist *alp, struct _attrlist_buf *abp,
+ 			 * The vnode that is passed down may either be a
+ 			 * top level vnode of a mount stack or a mounted
+ 			 * on vnode. In either case, the directory should
+-			 * be reported as a mount point.
++			 * be reported as a mount point unless it is the
++			 * unified /Applications root-volume bindfs mount.
+ 			 */
+-			if ((vp->v_flag & VROOT) || vnode_mountedhere(vp)) {
+-				mntstat = DIR_MNTSTATUS_MNTPOINT;
+-			} else {
+-				mntstat = 0;
+-			}
++			mount_t mhere = vnode_mountedhere(vp);
++			bool has_trigger = false;
+ #if CONFIG_TRIGGERS
+ 			/*
+ 			 * Report back on active vnode triggers
+@@ -2184,9 +2335,15 @@ attr_pack_dir(struct vnode *vp, struct attrlist *alp, struct _attrlist_buf *abp,
+ 			 */
+ 			if (vp->v_resolve &&
+ 			    !(vp->v_resolve->vr_flags & VNT_NO_DIRECT_MOUNT)) {
+-				mntstat |= DIR_MNTSTATUS_TRIGGER;
++				has_trigger = true;
+ 			}
+ #endif
++			mntstat = tb376fc_apps_onevol_dir_mountstatus(
++			    (vp->v_flag & VROOT) != 0,
++			    vp->v_mount != NULL && tb376fc_is_apps_onevol_mount(vp->v_mount),
++			    mhere != NULL,
++			    mhere != NULL && tb376fc_is_apps_onevol_mount(mhere),
++			    has_trigger);
+ 		} else {
+ 			mntstat = 0;
+ 		}
+@@ -2493,8 +2650,12 @@ attr_pack_common_extended(mount_t mp, struct vnode *vp, struct attrlist *alp,
  		abp->actual.forkattr |= ATTR_CMNEXT_NOFIRMLINKPATH;
  	}
  
@@ -405,7 +904,7 @@ diff --git a/bsd/vfs/vfs_attrlist.c b/bsd/vfs/vfs_attrlist.c
  			ATTR_PACK4((*abp),
  			    mp->mnt_vfsstat.f_fsid.val[0]);
  			abp->actual.forkattr |= ATTR_CMNEXT_REALDEVID;
-@@ -2511,7 +2596,10 @@
+@@ -2511,7 +2672,10 @@ attr_pack_common_extended(mount_t mp, struct vnode *vp, struct attrlist *alp,
  	}
  
  	if (alp->forkattr & ATTR_CMNEXT_REALFSID) {
@@ -417,7 +916,47 @@ diff --git a/bsd/vfs/vfs_attrlist.c b/bsd/vfs/vfs_attrlist.c
  			ATTR_PACK8((*abp),
  			    mp->mnt_vfsstat.f_fsid);
  			abp->actual.forkattr |= ATTR_CMNEXT_REALFSID;
-@@ -4437,8 +4525,12 @@
+@@ -2638,7 +2802,7 @@ vattr_get_alt_data(vnode_t vp, struct attrlist *alp, struct vnode_attr *vap,
+ 			if (vnode_getattr(dvp, &lva, ctx) == 0 &&
+ 			    VATTR_IS_SUPPORTED(&lva, va_parentid) &&
+ 			    VATTR_IS_SUPPORTED(&lva, va_fsid) &&
+-			    (lva.va_fsid == (uint32_t)vp->v_mount->mnt_vfsstat.f_fsid.val[0])) {
++			    (lva.va_fsid == (uint32_t)native_union_identity(vp->v_mount)->mnt_vfsstat.f_fsid.val[0])) {
+ 				vap->va_parentid = lva.va_parentid;
+ 				VATTR_SET_SUPPORTED(vap, va_parentid);
+ 			}
+@@ -2794,7 +2958,10 @@ calc_varsize(vnode_t vp, struct attrlist *alp, struct vnode_attr *vap,
+ 	if (vp && (alp->forkattr & ATTR_CMNEXT_RELPATH)) {
+ 		int pathlen;
+ 		int buflen;
+-		int err = attrlist_build_path(vp, &(pathsp->relpathptr), &buflen, &pathlen, NULL, 0, BUILDPATH_VOLUME_RELATIVE);
++		int rel_flags = (vp->v_mount != NULL &&
++		    native_union_identity(vp->v_mount) != vp->v_mount) ?
++		    (BUILDPATH_NO_FIRMLINK | BUILDPATH_NO_PROCROOT) : BUILDPATH_VOLUME_RELATIVE;
++		int err = attrlist_build_path(vp, &(pathsp->relpathptr), &buflen, &pathlen, NULL, 0, rel_flags);
+ 		if (err) {
+ 			error = err;
+ 			goto out;
+@@ -3505,6 +3672,9 @@ getattrlist_internal(vfs_context_t ctx, vnode_t vp, struct attrlist  *alp,
+ 	    0, vtype, fixedsize, pathbuf);
+ 
+ out:
++	if (__improbable(tb376fc_apps_diag_attr_enabled() != 0)) {
++		tb376fc_apps_diag_log_attr(ctx, vp, "getattrlist", alp, va, error, 0);
++	}
+ 	if (va_name) {
+ 		zfree(ZV_NAMEI, va_name);
+ 	}
+@@ -4253,7 +4423,7 @@ readdirattr(vnode_t dvp, struct fd_vn_data *fvd, uio_t auio,
+ int
+ getattrlistbulk(proc_t p, struct getattrlistbulk_args *uap, int32_t *retval)
+ {
+-	struct attrlist al;
++	struct attrlist al = {};
+ 	vnode_t dvp = NULLVP;
+ 	struct fileproc *fp;
+ 	struct fd_vn_data *fvdata;
+@@ -4437,8 +4607,12 @@ unionread:
  			 * filesystem to be rapidly aged.
  			 */
  			ut->uu_flag |= UT_KERN_RAGE_VNODES;
@@ -430,7 +969,7 @@ diff --git a/bsd/vfs/vfs_attrlist.c b/bsd/vfs/vfs_attrlist.c
  			ut->uu_flag &= ~UT_KERN_RAGE_VNODES;
  
  			zfree(ZV_NAMEI, va_name);
-@@ -4462,8 +4554,12 @@
+@@ -4462,8 +4636,12 @@ unionread:
  		count = 0;
  
  		ut->uu_flag |= UT_KERN_RAGE_VNODES;
@@ -443,18 +982,51 @@ diff --git a/bsd/vfs/vfs_attrlist.c b/bsd/vfs/vfs_attrlist.c
  		ut->uu_flag &= ~UT_KERN_RAGE_VNODES;
  	}
  
+@@ -4528,6 +4706,9 @@ unionread:
+ 
+ 	FV_UNLOCK(fvdata);
+ out:
++	if (__improbable(tb376fc_apps_diag_attr_enabled() != 0 && dvp != NULLVP)) {
++		tb376fc_apps_diag_log_attr(ctx, dvp, "getattrlistbulk", &al, NULL, error, count);
++	}
+ 	if (dvp) {
+ 		vnode_put(dvp);
+ 	}
 diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
 --- a/bsd/vfs/vfs_subr.c
 +++ b/bsd/vfs/vfs_subr.c
-@@ -111,6 +111,7 @@
+@@ -111,6 +111,8 @@
  #include <sys/kern_memorystatus_xnu.h>
  #include <sys/lockf.h>
  #include <sys/reboot.h>
 +#include <pexpert/pexpert.h>
++#include "tb376fc_apps_onevol.h"
  #include <miscfs/fifofs/fifo.h>
  
  #include <nfs/nfs.h>
-@@ -4746,9 +4747,54 @@
+@@ -3703,6 +3705,8 @@ vn_getpath_flags_to_buildpath_flags(int flags)
+ 	return bpflags;
+ }
+ 
++extern bool tb376fc_is_apps_onevol_mount(mount_t mp);
++
+ int
+ vn_getpath_ext_with_mntlen(struct vnode *vp, struct vnode *dvp, char *pathbuf,
+     size_t *len, size_t *mntlen, int flags)
+@@ -3711,6 +3715,12 @@ vn_getpath_ext_with_mntlen(struct vnode *vp, struct vnode *dvp, char *pathbuf,
+ 	int local_len;
+ 	int error;
+ 
++	if ((flags & VN_GETPATH_VOLUME_RELATIVE) && vp != NULLVP &&
++	    vp->v_mount != NULL && tb376fc_is_apps_onevol_mount(vp->v_mount)) {
++		bpflags &= ~BUILDPATH_VOLUME_RELATIVE;
++		bpflags |= (BUILDPATH_NO_FIRMLINK | BUILDPATH_NO_PROCROOT);
++	}
++
+ 	if (*len > INT_MAX) {
+ 		return EINVAL;
+ 	}
+@@ -4746,9 +4756,54 @@ vfs_event_init(void)
  	klist_init(&fs_klist);
  }
  
@@ -509,7 +1081,7 @@ diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
  	if (event == VQ_DEAD || event == VQ_NOTRESP) {
  		struct mount *mp = vfs_getvfs(fsid);
  		if (mp) {
-@@ -4790,6 +4836,10 @@
+@@ -4790,6 +4845,10 @@ mount_getvfscnt(void)
  
  
  
@@ -520,7 +1092,7 @@ diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
  static int
  mount_fillfsids(fsid_t *fsidlst, int count)
  {
-@@ -4799,6 +4849,9 @@
+@@ -4799,6 +4858,9 @@ mount_fillfsids(fsid_t *fsidlst, int count)
  	actual = 0;
  	mount_list_lock();
  	TAILQ_FOREACH(mp, &mountlist, mnt_list) {
@@ -530,7 +1102,7 @@ diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
  		if (actual < count) {
  			fsidlst[actual] = mp->mnt_vfsstat.f_fsid;
  			actual++;
-@@ -4823,6 +4876,9 @@
+@@ -4823,6 +4885,9 @@ sysctl_vfs_getvfslist(fsid_t *fsidlst, unsigned long count, unsigned long *actua
  	*actual = 0;
  	mount_list_lock();
  	TAILQ_FOREACH(mp, &mountlist, mnt_list) {
@@ -540,7 +1112,7 @@ diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
  		(*actual)++;
  		if (*actual <= count) {
  			fsidlst[(*actual) - 1] = mp->mnt_vfsstat.f_fsid;
-@@ -5039,7 +5095,7 @@
+@@ -5039,7 +5104,7 @@ sysctl_vfs_ctlbyfsid(__unused struct sysctl_oid *oidp, void *arg1, int arg2,
  			struct user64_statfs *sfs = &sfsbuf->osfs64;
  
  			bzero(sfs, sizeof(*sfs));
@@ -549,7 +1121,7 @@ diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
  			sfs->f_type = (short)mp->mnt_vtable->vfc_typenum;
  			sfs->f_bsize = (user64_long_t)sp->f_bsize;
  			sfs->f_iosize = (user64_long_t)sp->f_iosize;
-@@ -5060,7 +5116,7 @@
+@@ -5060,7 +5125,7 @@ sysctl_vfs_ctlbyfsid(__unused struct sysctl_oid *oidp, void *arg1, int arg2,
  			long temp;
  
  			bzero(sfs, sizeof(*sfs));
@@ -558,7 +1130,7 @@ diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
  			sfs->f_type = (short)mp->mnt_vtable->vfc_typenum;
  
  			/*
-@@ -13504,3 +13560,66 @@
+@@ -13504,3 +13569,101 @@ vnode_isappendonly(vnode_t vp)
  {
  	return os_atomic_load(&vp->v_ext_flag, relaxed) & VE_APPENDONLY;
  }
@@ -581,6 +1153,8 @@ diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
 + * and exposing MNT_ROOTFS in visible flags. Kill-switch: tb376fc-union-onevol=0.
 + */
 +static int tb376fc_union_onevol_state = -1;
++static int tb376fc_apps_onevol_state = -1;
++static mount_t tb376fc_apps_mount_ptr = NULL;
 +
 +bool
 +tb376fc_union_onevol_enabled(void)
@@ -595,6 +1169,36 @@ diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
 +	return st == 1;
 +}
 +
++bool
++tb376fc_apps_onevol_enabled(void)
++{
++	int st = os_atomic_load(&tb376fc_apps_onevol_state, acquire);
++	if (__improbable(st < 0)) {
++		uint32_t arg = 0U;
++		bool has_arg = (PE_parse_boot_argn("tb376fc-apps-onevol", &arg, sizeof(arg)) != 0);
++		st = tb376fc_apps_onevol_resolve_enabled(
++		    tb376fc_union_onevol_enabled(), has_arg, arg) ? 1 : 0;
++		os_atomic_store(&tb376fc_apps_onevol_state, st, release);
++	}
++	return st == 1;
++}
++
++void
++tb376fc_apps_onevol_register(mount_t amp)
++{
++	os_atomic_store(&tb376fc_apps_mount_ptr, amp, release);
++}
++
++bool
++tb376fc_is_apps_onevol_mount(mount_t mp)
++{
++	if (mp == NULL) {
++		return false;
++	}
++	mount_t amp = os_atomic_load(&tb376fc_apps_mount_ptr, acquire);
++	return (amp != NULL && amp == mp && tb376fc_apps_onevol_enabled());
++}
++
 +mount_t
 +native_union_identity(mount_t mp)
 +{
@@ -605,6 +1209,9 @@ diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
 +		    top->mnt_vnodecovered != NULLVP &&
 +		    top->mnt_vnodecovered->v_mount == mp &&
 +		    (mp->mnt_flag & MNT_ROOTFS)) {
++			return top;
++		}
++		if (tb376fc_is_apps_onevol_mount(mp)) {
 +			return top;
 +		}
 +	}
@@ -628,7 +1235,7 @@ diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
 diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
 --- a/bsd/vfs/vfs_syscalls.c
 +++ b/bsd/vfs/vfs_syscalls.c
-@@ -935,6 +935,229 @@
+@@ -935,6 +935,229 @@ boolean_t root_fs_upgrade_try = FALSE;
  
  #define MAX_NESTED_UNION_MOUNTS  10
  
@@ -858,7 +1465,7 @@ diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
  int
  __mac_mount(struct proc *p, register struct __mac_mount_args *uap, __unused int32_t *retval)
  {
-@@ -1133,6 +1356,11 @@
+@@ -1133,6 +1356,11 @@ out:
  		}
  	}
  
@@ -870,18 +1477,21 @@ diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
  	return error;
  }
  
-@@ -3748,6 +3976,10 @@
+@@ -3748,6 +3976,13 @@ statfs_internal(proc_t p, struct mount *mp, user_addr_t bufp)
   *	vfs_update_vfsstat:???
   *	munge_statfs:EFAULT
   */
++#include "tb376fc_apps_onevol.h"
++
 +extern bool tb376fc_union_onevol_enabled(void);
++extern bool tb376fc_apps_onevol_enabled(void);
 +extern mount_t native_union_identity(mount_t mp);
 +extern uint32_t native_union_visflags(mount_t mp);
 +
  /* ARGSUSED */
  int
  statfs(proc_t p, struct statfs_args *uap, __unused int32_t *retval)
-@@ -3765,7 +3997,7 @@
+@@ -3765,7 +4000,7 @@ statfs(proc_t p, struct statfs_args *uap, __unused int32_t *retval)
  		return error;
  	}
  	vp = nd.ni_vp;
@@ -890,7 +1500,7 @@ diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
  	nameidone(&nd);
  
  	error = statfs_internal(p, mp, uap->buf);
-@@ -3794,7 +4026,7 @@
+@@ -3794,7 +4029,7 @@ fstatfs(proc_t p, struct fstatfs_args *uap, __unused int32_t *retval)
  
  	AUDIT_ARG(vnpath_withref, vp, ARG_VNODE1);
  
@@ -899,7 +1509,7 @@ diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
  	if (!mp) {
  		error = EBADF;
  		goto out_vnode;
-@@ -3829,19 +4061,24 @@
+@@ -3829,19 +4064,24 @@ vfs_get_statfs64(struct mount *mp, struct statfs64 *sfs)
  	sfs->f_ffree = vsfs->f_ffree;
  	sfs->f_fsid = vsfs->f_fsid;
  	/*
@@ -929,7 +1539,7 @@ diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
  	sfs->f_fssubtype = vsfs->f_fssubtype;
  	sfs->f_flags_ext = vfs_getextflags(mp);
  	vfs_getfstypename(mp, sfs->f_fstypename, MFSTYPENAMELEN);
-@@ -3877,7 +4114,7 @@
+@@ -3877,7 +4117,7 @@ statfs64(__unused struct proc *p, struct statfs64_args *uap, __unused int32_t *r
  		goto out;
  	}
  	vp = ndp->ni_vp;
@@ -938,7 +1548,7 @@ diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
  	nameidone(ndp);
  
  #if CONFIG_MACF
-@@ -3935,7 +4172,7 @@
+@@ -3935,7 +4175,7 @@ fstatfs64(__unused struct proc *p, struct fstatfs64_args *uap, __unused int32_t
  
  	AUDIT_ARG(vnpath_withref, vp, ARG_VNODE1);
  
@@ -947,7 +1557,7 @@ diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
  	if (!mp) {
  		error = EBADF;
  		goto out;
-@@ -3985,6 +4222,10 @@
+@@ -3985,6 +4225,10 @@ getfsstat_callback(mount_t mp, void * arg)
  	int error, my_size;
  	vfs_context_t ctx = vfs_context_current();
  
@@ -958,7 +1568,7 @@ diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
  	if (fstp->sfsp && fstp->count < fstp->maxcount) {
  #if CONFIG_MACF
  		error = mac_mount_check_stat(ctx, mp);
-@@ -4168,6 +4409,10 @@
+@@ -4168,6 +4412,10 @@ getfsstat64_callback(mount_t mp, void * arg)
  	struct statfs64 sfs;
  	int error;
  
@@ -969,7 +1579,7 @@ diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
  	if (fstp->sfsp && fstp->count < fstp->maxcount) {
  #if CONFIG_MACF
  		error = mac_mount_check_stat(vfs_context_current(), mp);
-@@ -4355,9 +4600,176 @@
+@@ -4355,9 +4603,176 @@ unionget:
   * return ENOTDIR if the file descriptor does not refer to a directory.
   * and EBADF if the file descriptor is not valid.
   */
@@ -1146,7 +1756,7 @@ diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
  	if ((dirfd != AT_FDCWD) &&
  	    !(ndp->ni_flag & NAMEI_CONTLOOKUP) &&
  	    !(ndp->ni_cnd.cn_flags & USEDVP)) {
-@@ -4367,7 +4779,13 @@
+@@ -4367,7 +4782,13 @@ nameiat(struct nameidata *ndp, int dirfd)
  		ndp->ni_atfd = AT_FDCWD;
  		ndp->ni_flag &= ~NAMEI_ATFD;
  	}
@@ -1161,7 +1771,7 @@ diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
  }
  
  /*
-@@ -4924,6 +5342,8 @@
+@@ -4924,6 +5345,8 @@ open1(vfs_context_t ctx, struct nameidata *ndp, int uflags,
  	int type, indx, error;
  	struct vfs_context context;
  	vnode_t authvp = NULLVP;
@@ -1170,7 +1780,7 @@ diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
  
  	oflags = uflags;
  
-@@ -4936,6 +5356,10 @@
+@@ -4936,6 +5359,10 @@ open1(vfs_context_t ctx, struct nameidata *ndp, int uflags,
  	if ((amode == O_ACCMODE) || (amode && (oflags & O_EXEC))) {
  		return EINVAL;
  	}
@@ -1181,7 +1791,7 @@ diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
  
  	flags = FFLAGS(uflags);
  	CLR(flags, FENCRYPTED);
-@@ -4987,6 +5411,9 @@
+@@ -4987,6 +5414,9 @@ open1(vfs_context_t ctx, struct nameidata *ndp, int uflags,
  			error = EINTR;
  		}
  		fp_free(p, indx, fp);
@@ -1191,7 +1801,7 @@ diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
  		return error;
  	}
  
-@@ -5195,6 +5622,15 @@
+@@ -5195,6 +5625,15 @@ open1(vfs_context_t ctx, struct nameidata *ndp, int uflags,
  
  	*retval = indx;
  
@@ -1207,7 +1817,7 @@ diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
  	return 0;
  bad:
  	context = *vfs_context_current();
-@@ -5215,6 +5651,9 @@
+@@ -5215,6 +5654,9 @@ bad:
  	vnode_put(vp);
  	fp_free(p, indx, fp);
  
@@ -1217,7 +1827,7 @@ diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
  	return error;
  }
  
-@@ -6734,6 +7173,9 @@
+@@ -6734,6 +7176,9 @@ out:
  
  early_out:
  	kfree_type(typeof(*__unlink_data), __unlink_data);
@@ -1227,7 +1837,7 @@ diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
  	return error;
  }
  
-@@ -9739,6 +10181,43 @@
+@@ -9739,6 +10184,43 @@ continue_lookup:
  		goto out1;
  	}
  
@@ -1271,7 +1881,7 @@ diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
  	if (tvp && ISSET(flags, VFS_RENAME_EXCL)) {
  		int32_t pval = 0;
  		int err = 0;
-@@ -10436,6 +10915,12 @@
+@@ -10436,6 +10918,12 @@ out1:
  	}
  
  	kfree_type(typeof(*__rename_data), __rename_data);
@@ -1284,7 +1894,7 @@ diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
  	return error;
  }
  
-@@ -10497,6 +10982,9 @@
+@@ -10497,6 +10985,9 @@ mkdir1at(vfs_context_t ctx, user_addr_t path, struct vnode_attr *vap, int fd,
  continue_lookup:
  	error = nameiat(&nd, fd);
  	if (error) {
@@ -1294,7 +1904,7 @@ diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
  		return error;
  	}
  	dvp = nd.ni_dvp;
-@@ -10591,6 +11079,11 @@
+@@ -10591,6 +11082,11 @@ out:
  		vnode_put(dvp);
  	}
  
@@ -1306,7 +1916,7 @@ diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
  	return error;
  }
  
-@@ -10980,6 +11473,9 @@
+@@ -10980,6 +11476,9 @@ out:
  err_out:
  	kfree_type(typeof(*__rmdir_data), __rmdir_data);
  
@@ -1316,7 +1926,19 @@ diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
  	return error;
  }
  
-@@ -11109,14 +11605,27 @@
+@@ -11010,8 +11509,9 @@ errno_t
+ vnode_readdir64(struct vnode *vp, struct uio *uio, int flags, int *eofflag,
+     int *numdirent, vfs_context_t ctxp)
+ {
+-	/* Check if fs natively supports VNODE_READDIR_EXTENDED */
+-	if ((vp->v_mount->mnt_vtable->vfc_vfsflags & VFC_VFSREADDIR_EXTENDED) &&
++	/* Check if fs natively supports VNODE_READDIR_EXTENDED (bindfs handles 64-bit struct direntry natively) */
++	if (((vp->v_mount->mnt_vtable->vfc_vfsflags & VFC_VFSREADDIR_EXTENDED) ||
++	    vp->v_tag == VT_BINDFS) &&
+ 	    ((vp->v_mount->mnt_kern_flag & MNTK_DENY_READDIREXT) == 0)) {
+ 		return VNOP_READDIR(vp, uio, flags, eofflag, numdirent, ctxp);
+ 	} else {
+@@ -11109,14 +11609,27 @@ vnode_readdir64(struct vnode *vp, struct uio *uio, int flags, int *eofflag,
   */
  #if CONFIG_UNION_MOUNTS
  /*
@@ -1347,7 +1969,101 @@ diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
  	if (os_atomic_inc_orig(&reports, relaxed) < 48) {
  		printf("union readdir: %s lookup %d step %d error %d\n", vp->v_name ? vp->v_name : "?", lookup, step, err);
  	}
-@@ -14664,7 +15173,7 @@
+@@ -14517,6 +15030,47 @@ flistxattr(proc_t p, struct flistxattr_args *uap, user_ssize_t *retval)
+ 	return error;
+ }
+ 
++static int tb376fc_apps_diag_fgp_cached = -1;
++
++static inline int
++tb376fc_apps_diag_fgp_enabled(void)
++{
++	int m = __atomic_load_n(&tb376fc_apps_diag_fgp_cached, __ATOMIC_RELAXED);
++	if (__improbable(m < 0)) {
++		uint32_t v = 0U;
++		(void)PE_parse_boot_argn("tb376fc-apps-diag", &v, sizeof(v));
++		m = (v != 0U) ? 1 : 0;
++		__atomic_store_n(&tb376fc_apps_diag_fgp_cached, m, __ATOMIC_RELAXED);
++	}
++	return m;
++}
++
++static void __attribute__((noinline, cold))
++tb376fc_apps_diag_log_fgp(vfs_context_t ctx, int volfs_id, uint64_t objid,
++    uint32_t options, int err, const char *path_out)
++{
++	static volatile uint32_t g_fgp_cnt = 0U;
++	proc_t p = vfs_context_proc(ctx);
++	if (p == PROC_NULL) {
++		return;
++	}
++	const char *nm = p->p_comm;
++	if (strcmp(nm, "lsd") != 0 && strcmp(nm, "installd") != 0 &&
++	    strncmp(nm, "MobileInstall", 13) != 0) {
++		return;
++	}
++	if (err == 0 && (path_out == NULL || strncmp(path_out, "/Applications", 13) != 0)) {
++		return;
++	}
++	uint32_t seq = __atomic_add_fetch(&g_fgp_cnt, 1U, __ATOMIC_RELAXED);
++	if (seq > 16U) {
++		return;
++	}
++	printf("[tb376fc-apps-diag] fgp#%u %.16s[%d] fsid=0x%x ino=0x%llx opt=0x%x err=%d path=%.64s\n",
++	    seq, nm, proc_pid(p), (uint32_t)volfs_id, (unsigned long long)objid,
++	    options, err, (err == 0 && path_out != NULL) ? path_out : "-");
++}
++
+ int
+ fsgetpath_internal(vfs_context_t ctx, int volfs_id, uint64_t objid,
+     vm_size_t bufsize, caddr_t buf, uint32_t options, int *pathlen)
+@@ -14539,18 +15093,19 @@ fsgetpath_internal(vfs_context_t ctx, int volfs_id, uint64_t objid,
+ retry:
+ 	error = vnode_getfromid(volfs_id, objid, ctx, options & FSOPT_ISREALFSID, &vp);
+ 	if (error) {
+-		return error;
++		goto out;
+ 	}
+ 
+ #if CONFIG_MACF
+ 	error = mac_vnode_check_fsgetpath(ctx, vp);
+ 	if (error) {
+ 		vnode_put(vp);
+-		return error;
++		goto out;
+ 	}
+ #endif
+ 
+ 	/* Obtain the absolute path to this vnode. */
++	mount_t vp_mp = vp->v_mount;
+ 	bpflags = vfs_context_suser(ctx) ? BUILDPATH_CHECKACCESS : 0;
+ 	if (options & FSOPT_NOFIRMLINKPATH) {
+ 		bpflags |= BUILDPATH_NO_FIRMLINK;
+@@ -14572,6 +15127,13 @@ retry:
+ 		goto out;
+ 	}
+ 
++	if (tb376fc_apps_onevol_enabled() && vp_mp != NULL &&
++	    rootvnode != NULLVP && rootvnode->v_mount != NULL &&
++	    rootvnode->v_mount->mnt_vnodecovered != NULLVP &&
++	    rootvnode->v_mount->mnt_vnodecovered->v_mount == vp_mp) {
++		(void)tb376fc_apps_onevol_rewrite_fsgetpath(buf, (size_t)bufsize, &length);
++	}
++
+ 	AUDIT_ARG(text, buf);
+ 
+ 	if (kdebug_debugid_enabled(VFS_LOOKUP) && length > 0) {
+@@ -14581,6 +15143,9 @@ retry:
+ 	*pathlen = length; /* may be superseded by error */
+ 
+ out:
++	if (__improbable(tb376fc_apps_diag_fgp_enabled() != 0)) {
++		tb376fc_apps_diag_log_fgp(ctx, volfs_id, objid, options, error, error == 0 ? buf : NULL);
++	}
+ 	return error;
+ }
+ 
+@@ -14664,7 +15229,7 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
  		struct user64_statfs sfs;
  		my_size = copy_size = sizeof(sfs);
  		bzero(&sfs, my_size);
@@ -1356,7 +2072,7 @@ diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
  		sfs.f_type = (short)mp->mnt_vtable->vfc_typenum;
  		sfs.f_reserved1 = (short)sfsp->f_fssubtype;
  		sfs.f_bsize = (user64_long_t)sfsp->f_bsize;
-@@ -14690,7 +15199,7 @@
+@@ -14690,7 +15255,7 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
  		my_size = copy_size = sizeof(sfs);
  		bzero(&sfs, my_size);
  
@@ -1368,16 +2084,20 @@ diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
 diff --git a/bsd/vfs/vfs_vnops.c b/bsd/vfs/vfs_vnops.c
 --- a/bsd/vfs/vfs_vnops.c
 +++ b/bsd/vfs/vfs_vnops.c
-@@ -111,6 +111,8 @@
+@@ -111,6 +111,12 @@
  #include <IOKit/IOBSD.h>
  #include <libkern/section_keywords.h>
  
++#include "tb376fc_apps_onevol.h"
++
 +extern mount_t native_union_identity(mount_t mp);
++extern bool tb376fc_is_apps_onevol_mount(mount_t mp);
++extern int bindfs_getbackingvnode(vnode_t in_vp, vnode_t *out_vpp);
 +
  static int vn_closefile(struct fileglob *fp, vfs_context_t ctx);
  static int vn_ioctl(struct fileproc *fp, u_long com, caddr_t data,
      vfs_context_t ctx);
-@@ -157,6 +159,1054 @@
+@@ -157,6 +163,1054 @@ SECURITY_READ_ONLY_EARLY(struct  filterops) vnode_filtops = {
   *
   * XXX the profusion of interfaces here is probably a bad thing.
   */
@@ -2432,7 +3152,7 @@ diff --git a/bsd/vfs/vfs_vnops.c b/bsd/vfs/vfs_vnops.c
  int
  vn_open(struct nameidata *ndp, int fmode, int cmode)
  {
-@@ -653,6 +1703,27 @@
+@@ -653,6 +1707,27 @@ continue_create_lookup:
  		panic("Haven't cleaned up adequately in vn_open_auth()");
  	}
  
@@ -2460,7 +3180,37 @@ diff --git a/bsd/vfs/vfs_vnops.c b/bsd/vfs/vfs_vnops.c
  	/* Verify that the vnode returned from namei() has the expected fileid and fsid */
  	if (VATTR_IS_ACTIVE(vap, va_flags) && ISSET(vap->va_flags, VA_VAFILEID)) {
  		vnode_t tmp_vp;
-@@ -760,6 +1831,9 @@
+@@ -668,9 +1743,26 @@ continue_create_lookup:
+ 		}
+ 
+ 		if (tmp_vp != vp) {
+-			vnode_put(tmp_vp);
+-			error = ERECYCLE;
+-			goto bad;
++			bool id_match = false;
++			if (vp->v_mount != NULL && tb376fc_is_apps_onevol_mount(vp->v_mount)) {
++				if (vnode_isvroot(vp)) {
++					id_match = tb376fc_apps_onevol_va_fileid_match(
++					    vp, tmp_vp, true, true,
++					    vp->v_mount->mnt_vnodecovered, NULL);
++				} else {
++					vnode_t lvp = NULLVP;
++					if (bindfs_getbackingvnode(vp, &lvp) == 0 && lvp != NULLVP) {
++						id_match = tb376fc_apps_onevol_va_fileid_match(
++						    vp, tmp_vp, true, false, NULL, lvp);
++						vnode_put(lvp);
++					}
++				}
++			}
++			if (!id_match) {
++				vnode_put(tmp_vp);
++				error = ERECYCLE;
++				goto bad;
++			}
+ 		}
+ 		vnode_put(tmp_vp);
+ 	}
+@@ -760,6 +1852,9 @@ continue_create_lookup:
  	}
  
  	*fmodep = fmode;
@@ -2470,7 +3220,7 @@ diff --git a/bsd/vfs/vfs_vnops.c b/bsd/vfs/vfs_vnops.c
  	nameidone(ndp);
  	return 0;
  
-@@ -822,6 +1896,17 @@
+@@ -822,6 +1917,17 @@ bad:
  	}
  
  out:
@@ -2488,7 +3238,7 @@ diff --git a/bsd/vfs/vfs_vnops.c b/bsd/vfs/vfs_vnops.c
  	nameidone(ndp);
  	return error;
  }
-@@ -1458,7 +2543,16 @@
+@@ -1458,7 +2564,16 @@ vn_write(struct fileproc *fp, struct uio *uio, int flags, vfs_context_t ctx)
  		clippedsize = write_len - adjusted_write_len;
  	}
  
@@ -2506,7 +3256,7 @@ diff --git a/bsd/vfs/vfs_vnops.c b/bsd/vfs/vfs_vnops.c
  
  	/*
  	 * If we had to reduce the size of write requested either because
-@@ -1501,6 +2595,13 @@
+@@ -1501,6 +2616,13 @@ vn_write(struct fileproc *fp, struct uio *uio, int flags, vfs_context_t ctx)
  	}
  #endif /* CONFIG_FILE_LEASES */
  
@@ -2520,7 +3270,7 @@ diff --git a/bsd/vfs/vfs_vnops.c b/bsd/vfs/vfs_vnops.c
  	(void)vnode_put(vp);
  	return error;
  
-@@ -1508,6 +2609,9 @@
+@@ -1508,6 +2630,9 @@ error_out:
  	if (offset_locked) {
  		vn_offset_unlock(fp->fp_glob);
  	}
@@ -2530,7 +3280,7 @@ diff --git a/bsd/vfs/vfs_vnops.c b/bsd/vfs/vfs_vnops.c
  	(void)vnode_put(vp);
  	return error;
  }
-@@ -1592,6 +2696,18 @@
+@@ -1592,6 +2717,18 @@ vn_stat_noauth(struct vnode *vp, void *sbptr, kauth_filesec_t *xsec, int isstat6
  		sb->st_dev = va.va_fsid;
  		sb->st_ino = (ino_t)va.va_fileid;
  	}
@@ -2549,7 +3299,7 @@ diff --git a/bsd/vfs/vfs_vnops.c b/bsd/vfs/vfs_vnops.c
  	mode = va.va_mode;
  	switch (vp->v_type) {
  	case VREG:
-@@ -1911,6 +3027,28 @@
+@@ -1911,6 +3048,28 @@ vn_closefile(struct fileglob *fg, vfs_context_t ctx)
  			(void)vnode_setlease(vp, fg, F_UNLCK, 0, ctx);
  		}
  #endif

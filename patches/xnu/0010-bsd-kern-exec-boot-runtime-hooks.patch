@@ -2,7 +2,7 @@ diff --git a/bsd/kern/tb376fc_ngpu_stamp.h b/bsd/kern/tb376fc_ngpu_stamp.h
 new file mode 100644
 --- /dev/null
 +++ b/bsd/kern/tb376fc_ngpu_stamp.h
-@@ -0,0 +1,1618 @@
+@@ -0,0 +1,1662 @@
 +/*
 + * ngpu-stamp: Freestanding ISO C11 helpers for:
 + *   1. NGPUADD2 O(1) SHA-256 stamp formatting, strict bounded parsing,
@@ -1227,6 +1227,7 @@ new file mode 100644
 +#define TB376FC_WARM_LS_FLAG_HIDE_DOCK      (1U << 3)
 +#define TB376FC_WARM_LS_FLAG_HIDE_PH        (1U << 4)
 +#define TB376FC_WARM_LS_FLAG_ONEVOL         (1U << 5)
++#define TB376FC_WARM_LS_FLAG_APPS_ONEVOL    (1U << 6)
 +
 +typedef struct Tb376fcWarmLsDecision {
 +	bool refresh_ls;
@@ -1563,9 +1564,35 @@ new file mode 100644
 +	Tb376fcWarmLsReason reason;
 +} Tb376fcWarmLsDecisionV2;
 +
-+static inline Tb376fcWarmLsDecisionV2
-+tb376fc_decide_warm_ls_refresh_v2(
++static inline bool
++tb376fc_warm_ls_should_probe_csstore(
 +    bool onevol_enabled,
++    bool apps_onevol_enabled,
++    bool ngpu_stamp_mismatch,
++    bool manifest_matches,
++    bool has_warm_ls_arg,
++    uint32_t warm_ls_arg)
++{
++	const bool want_warm_hit = has_warm_ls_arg ? (warm_ls_arg == 0U) : apps_onevol_enabled;
++	return want_warm_hit && onevol_enabled && !ngpu_stamp_mismatch && manifest_matches;
++}
++
++/*
++ * Warm-boot LaunchServices `.csstore` refresh decision FSM:
++ *   - Explicit `tb376fc-warm-ls-refresh != 0`: always forces cold rebuild (`force`).
++ *   - Omitted `tb376fc-warm-ls-refresh` with `apps_onevol_enabled == false`
++ *     (legacy `tb376fc-apps-onevol=0` kill-switch): conservative `default-safe`
++ *     cold rebuild.
++ *   - Omitted `tb376fc-warm-ls-refresh` with `apps_onevol_enabled == true`, OR
++ *     explicit `tb376fc-warm-ls-refresh=0`: guarded warm `.csstore` skip (`hit`)
++ *     ONLY when `onevol_enabled`, `!ngpu_stamp_mismatch`, manifest SHA-256 +
++ *     `ATTR_VOL_UUID` + `apps_onevol` flag match, AND `csstore_valid`. Any
++ *     mismatch automatically self-heals via cold rebuild + manifest update.
++ */
++static inline Tb376fcWarmLsDecisionV2
++tb376fc_decide_warm_ls_refresh_v3(
++    bool onevol_enabled,
++    bool apps_onevol_enabled,
 +    bool ngpu_stamp_mismatch,
 +    bool manifest_computed,
 +    bool manifest_read_ok,
@@ -1579,11 +1606,11 @@ new file mode 100644
 +	d.write_manifest = manifest_computed && (!manifest_read_ok || !manifest_matches);
 +	d.reason = TB376FC_WARM_LS_REASON_DEFAULT_SAFE;
 +
-+	if (!has_warm_ls_arg) {
++	if (has_warm_ls_arg && warm_ls_arg != 0U) {
++		d.reason = TB376FC_WARM_LS_REASON_FORCE;
 +		return d;
 +	}
-+	if (warm_ls_arg != 0U) {
-+		d.reason = TB376FC_WARM_LS_REASON_FORCE;
++	if (!has_warm_ls_arg && !apps_onevol_enabled) {
 +		return d;
 +	}
 +	if (!onevol_enabled) {
@@ -1612,6 +1639,23 @@ new file mode 100644
 +	return d;
 +}
 +
++static inline Tb376fcWarmLsDecisionV2
++tb376fc_decide_warm_ls_refresh_v2(
++    bool onevol_enabled,
++    bool ngpu_stamp_mismatch,
++    bool manifest_computed,
++    bool manifest_read_ok,
++    bool manifest_matches,
++    bool csstore_valid,
++    bool has_warm_ls_arg,
++    uint32_t warm_ls_arg)
++{
++	return tb376fc_decide_warm_ls_refresh_v3(
++	    onevol_enabled, false, ngpu_stamp_mismatch, manifest_computed,
++	    manifest_read_ok, manifest_matches, csstore_valid,
++	    has_warm_ls_arg, warm_ls_arg);
++}
++
 +#ifdef __cplusplus
 +}
 +#endif
@@ -1624,15 +1668,16 @@ new file mode 100644
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -122,6 +122,7 @@
+@@ -122,6 +122,8 @@
  #include <libkern/libkern.h>
  #include <libkern/amfi/amfi.h>
  #include <libkern/crypto/sha2.h>
 +#include "tb376fc_ngpu_stamp.h"
++#include <vfs/tb376fc_apps_onevol.h>
  #include <security/audit/audit.h>
  
  #include <ipc/ipc_types.h>
-@@ -171,6 +172,7 @@
+@@ -171,6 +173,7 @@
  #include <vm/pmap.h>
  #include <vm/vm_reclaim_xnu.h>
  
@@ -1640,7 +1685,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  #include <kdp/kdp_dyld.h>
  
  #include <machine/machine_routines.h>
-@@ -2952,6 +2954,15 @@
+@@ -2952,6 +2955,15 @@ struct execsw {
   *	<ex_imgact>:???			[anything an imgact can return]
   *	EDEADLK				Process is being terminated
   */
@@ -1656,7 +1701,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  static int
  exec_activate_image(struct image_params *imgp)
  {
-@@ -2985,12 +2996,63 @@
+@@ -2985,12 +2997,63 @@ exec_activate_image(struct image_params *imgp)
  	/* Use excpath, which contains the copyin-ed exec path */
  	DTRACE_PROC1(exec, uintptr_t, excpath);
  
@@ -1721,7 +1766,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	error = namei(ndp);
  	if (error) {
  		if (error == ERESTART) {
-@@ -3008,6 +3070,7 @@
+@@ -3008,6 +3071,7 @@ again:
  	 * mechanism ensures that the value doesn't change after we release
  	 * the lock.
  	 */
@@ -1729,7 +1774,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	proc_lock(p);
  	if (p->p_lflag & P_LEXIT) {
  		error = EDEADLK;
-@@ -3020,6 +3083,7 @@
+@@ -3020,6 +3084,7 @@ again:
  		goto bad_notrans;
  	}
  
@@ -1737,7 +1782,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	error = exec_check_permissions(imgp);
  	if (error) {
  		goto bad;
-@@ -3031,6 +3095,7 @@
+@@ -3031,6 +3096,7 @@ again:
  		*imgp->ip_origvattr = *imgp->ip_vattr;
  	}
  
@@ -1745,7 +1790,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	error = vn_rdwr(UIO_READ, imgp->ip_vp, imgp->ip_vdata, PAGE_SIZE, 0,
  	    UIO_SYSSPACE, IO_NODELOCKED,
  	    vfs_context_ucred(imgp->ip_vfs_context),
-@@ -3049,6 +3114,7 @@
+@@ -3049,6 +3115,7 @@ encapsulated_binary:
  		error = EBADEXEC;
  		goto bad;
  	}
@@ -1753,7 +1798,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	error = -1;
  	for (i = 0; error == -1 && execsw[i].ex_imgact != NULL; i++) {
  		error = (*execsw[i].ex_imgact)(imgp);
-@@ -3128,6 +3194,32 @@
+@@ -3128,6 +3195,32 @@ bad:
  	proc_transend(p, 0);
  
  bad_notrans:
@@ -1786,7 +1831,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	if (imgp->ip_strings) {
  		execargs_free(imgp);
  	}
-@@ -6727,6 +6819,45 @@
+@@ -6727,6 +6820,45 @@ bad:
   * Note:	The argument and environment vectors are user space pointers
   *		to arrays of user space pointers.
   */
@@ -1832,7 +1877,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  __attribute__((noinline))
  static int
  exec_extract_strings(struct image_params *imgp)
-@@ -6900,6 +7031,198 @@
+@@ -6900,6 +7032,198 @@ exec_extract_strings(struct image_params *imgp)
  		imgp->ip_envc++;
  	}
  
@@ -2031,7 +2076,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	/* Save space for envv[] NULL terminator */
  	if (imgp->ip_argspace < new_ptr_size) {
  		error = E2BIG;
-@@ -8324,34 +8647,98 @@
+@@ -8324,34 +8648,98 @@ native_gpu_addon_parents(proc_t p, user_addr_t scratch, const char *path)
  	}
  	return 0;
  }
@@ -2136,7 +2181,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  		}
  		memcpy(&name_bytes, addon + at, 4);
  		memcpy(&mode, addon + at + 4, 4);
-@@ -8363,22 +8750,80 @@
+@@ -8363,22 +8751,80 @@ native_gpu_addon_install(proc_t p, user_addr_t scratch)
  		if (name_bytes < 2 || name_bytes > 160 || bytes - at < name_padded || name[name_bytes - 1] || strnlen(name, name_bytes) != name_bytes - 1 ||
  		    name[0] == '/' || (mode & ~0777) || size > INT32_MAX || !packed || packed > INT32_MAX || bytes - at - name_padded < size_padded) {
  			native_gpu_addon_error = EINVAL;
@@ -2220,7 +2265,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	char path[192];
  	at = 24;
  	for (uint32_t i = 0; i < count; ++i) {
-@@ -8413,6 +8858,22 @@
+@@ -8413,6 +8859,22 @@ native_gpu_addon_install(proc_t p, user_addr_t scratch)
  		}
  		at += (packed + 7) & ~7ULL;
  	}
@@ -2243,7 +2288,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  }
  /* The OS cryptex where iPadOS looks for it. The root volume's entries for cryptex content are links into /System/Cryptexes/OS, which
   * leads to /private/preboot/Cryptexes/OS; WebKit's processes are ExtensionKit extensions reached that way
-@@ -8476,6 +8937,52 @@
+@@ -8476,6 +8938,52 @@ native_cryptex_os_view(proc_t p, user_addr_t scratch)
  		native_cryptex_os_stage = 5;
  	}
  	native_cryptex_os_status = error;
@@ -2296,7 +2341,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  }
  /* The device answers MobileGestalt cached while the display gamut was P3: removed so they are worked out again from the device tree
   * (now sRGB). 0 removed, ENOENT none there (already regenerated or never made). */
-@@ -8569,14 +9076,90 @@
+@@ -8569,14 +9077,90 @@ native_ls_store_drop(proc_t p, user_addr_t scratch)
  	(void)native_gpu_addon_write(marker, (const uint8_t *)"1\n", 2, 0644, ctx);
  	native_ls_store_status = removed;
  }
@@ -2390,7 +2435,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	static const char extensions_source[] = "/private/var/ngpu/addons", extensions_point[] = "/System/Library/Extensions";
  	static const char daemons_source[] = "/private/var/ngpu/daemons", daemons_point[] = "/System/Library/LaunchDaemons";
  	native_gpu_addon_mount(p, scratch, 0x400, extensions_source, sizeof(extensions_source), extensions_point,
-@@ -8586,19 +9169,192 @@
+@@ -8586,19 +9170,192 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
  	native_gpu_addon_mount(p, scratch, 0x600, daemons_source, sizeof(daemons_source), daemons_point, sizeof(daemons_point),
  	    "/System/Library/LaunchDaemons/com.apple.backboardd.plist",
  	    "/System/Library/LaunchDaemons/org.blu-sharky.adrenoprobed.plist", &native_gpu_addon2_stage, &native_gpu_addon2_status);
@@ -2593,7 +2638,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  }
  
  /* The deletable system apps (Weather, Notes, Calendar, ...) ship in the OS volume's /private/var/staged_system_apps. A restore copies
-@@ -8908,6 +9664,2257 @@
+@@ -8908,73 +9665,2966 @@ native_staged_apps_prepare(proc_t p, user_addr_t scratch, mount_t data_mount)
  	vnode_put(vp);
  }
  
@@ -2622,9 +2667,68 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +volatile int tb376fc_placeholders_hidden = 0;
 +volatile int tb376fc_dockfolder_hidden = 0;
 +
-+static int
+ static int
+-native_owner_data_prepare(proc_t p, user_addr_t scratch)
 +tb376fc_mem_contains(const char *hay, size_t haylen, const char *needle)
-+{
+ {
+-	uint64_t base = 0, size = 0;
+-	dev_t device = NODEV;
+-	int error = EINVAL;
+-	vnode_t data_root = NULLVP;
+-	char device_path[64] = "/dev/md0";
+-#if defined(XNU_NATIVE_RAM_BLOCK) && XNU_NATIVE_RAM_BLOCK
+-	/* The typed provider supplies logical seed identity for both dense and
+-	 * sparse media. A sparse disk has no contiguous logical-byte address. */
+-	if (!native_ram_block_volume_seed(XNU_OWNER_DATA_VOLUME_UUID, &device, device_path,
+-	    sizeof(device_path), &base, &size, native_owner_data_seed_sha256)) { error = ENOENT; goto done; }
+-	/* The typed provider's disk may be far larger than 2 GiB (a persistent Data disk keeps only its seed's nonzero pages). */
+-	if (!size || size > UINT64_C(0x10000000000) || (size & 4095)) goto done;
+-#else
+-	device = mdevlookup(0);
+-	if (device == NODEV || mdevgetrange(0, &base, &size) || base < VM_MIN_KERNEL_ADDRESS ||
+-	    !size || size > UINT64_C(0x80000000) || (base & 4095) || (size & 4095)) goto done;
+-	SHA256_CTX context;
+-	SHA256_Init(&context);
+-	SHA256_Update(&context, (const void *)base, size);
+-	SHA256_Final(native_owner_data_seed_sha256, &context);
+-#endif
+-	native_owner_data_seed_base = base;
+-	native_owner_data_seed_size = size;
+-	native_owner_data_stage = 1;
+-	strlcpy(native_owner_data_device_path, device_path, sizeof(native_owner_data_device_path));
+-	uint8_t payload[0x150] = {0};
+-	user64_addr_t spec = scratch + 0x160;
+-	uint16_t mode = 1;
+-	uint32_t anonymous_owner = 99;
+-	memcpy(payload, &spec, sizeof(spec));
+-	memcpy(payload + 16, &mode, sizeof(mode));
+-	memcpy(payload + 0x144, &anonymous_owner, sizeof(anonymous_owner));
+-	memcpy(payload + 0x148, &anonymous_owner, sizeof(anonymous_owner));
+-	struct mount_args request = {.type = scratch + 0x100, .path = scratch + 0x120,
+-	    .flags = 0, .data = scratch + 0x200};
+-	int32_t result = 0;
+-	if ((error = copyout("apfs", request.type, 5)) ||
+-	    (error = copyout("/private/var", request.path, 13)) ||
+-	    (error = copyout(device_path, spec, strlen(device_path) + 1)) ||
+-	    (error = copyout(payload, request.data, sizeof(payload)))) goto done;
+-	native_owner_data_stage = 2;
+-	error = mount(p, &request, &result);
+-	if (error) goto done;
+-	native_owner_data_stage = 3;
+-	error = vnode_lookup("/private/var", 0, &data_root, vfs_context_current());
+-	if (error) goto done;
+-	mount_t data_mount = vnode_mount(data_root);
+-	vnode_t device_node = vfs_devvp(data_mount);
+-	dev_t actual = device_node ? vnode_specrdev(device_node) : NODEV;
+-	if (device_node) vnode_put(device_node);
+-	native_owner_data_device = actual;
+-	native_owner_data_readonly = (vfs_flags(data_mount) & MNT_RDONLY) != 0;
+-	if (actual != device || (vfs_flags(data_mount) & MNT_RDONLY) ||
+-	    strcmp(vfs_statfs(data_mount)->f_fstypename, "apfs")) error = EINVAL;
+-	if (!error) native_owner_data_stage = 4;
+-	if (!error) native_gpu_addon_prepare(p, scratch);
+-	if (!error) native_staged_apps_prepare(p, scratch, data_mount);
+-done:
 +	size_t nlen = strlen(needle);
 +	if (nlen == 0 || haylen < nlen) {
 +		return 0;
@@ -2671,6 +2775,186 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +static int __attribute__((noinline, cold))
 +tb376fc_sysapps_list_dir(const char *dir_path, int nofollow, char *names, size_t max_names, size_t stride,
 +    const char *must1, const char *must2, int dirs_only, vfs_context_t ctx);
++
++extern bool tb376fc_apps_onevol_enabled(void);
++extern void tb376fc_apps_onevol_register(mount_t mp);
++extern bool tb376fc_is_apps_onevol_mount(mount_t mp);
++extern mount_t native_union_identity(mount_t mp);
++extern uint64_t tb376fc_bindfs_apps_root_ino(void);
++extern int fsgetpath_internal(vfs_context_t ctx, int volfs_id, uint64_t objid,
++    vm_size_t bufsize, caddr_t buf, uint32_t options, int *pathlen);
++
++static uint64_t __attribute__((noinline, cold))
++tb376fc_sysapps_lookup_ids(const char *path, vfs_context_t ctx, uint64_t *out_par,
++    char *out_name, size_t out_name_cap)
++{
++	vnode_t vp = NULLVP;
++	uint64_t fid = 0ULL;
++	if (out_par != NULL) {
++		*out_par = 0ULL;
++	}
++	if (out_name != NULL && out_name_cap > 0U) {
++		out_name[0] = '\0';
++	}
++	if (vnode_lookup(path, 0, &vp, ctx) != 0 || vp == NULLVP) {
++		return 0ULL;
++	}
++	struct vnode_attr va;
++	VATTR_INIT(&va);
++	VATTR_WANTED(&va, va_fileid);
++	if (out_par != NULL) {
++		VATTR_WANTED(&va, va_parentid);
++	}
++	char *nbuf = NULL;
++	if (out_name != NULL && out_name_cap > 1U) {
++		nbuf = kalloc_data(MAXPATHLEN, Z_WAITOK);
++		if (nbuf != NULL) {
++			nbuf[0] = '\0';
++			va.va_name = nbuf;
++			VATTR_WANTED(&va, va_name);
++		}
++	}
++	if (vnode_getattr(vp, &va, ctx) == 0) {
++		if (VATTR_IS_SUPPORTED(&va, va_fileid)) {
++			fid = (uint64_t)va.va_fileid;
++		}
++		if (out_par != NULL && VATTR_IS_SUPPORTED(&va, va_parentid)) {
++			*out_par = (uint64_t)va.va_parentid;
++		}
++		if (nbuf != NULL && VATTR_IS_SUPPORTED(&va, va_name)) {
++			nbuf[MAXPATHLEN - 1] = '\0';
++			strlcpy(out_name, nbuf, out_name_cap);
++		}
++	}
++	if (nbuf != NULL) {
++		kfree_data(nbuf, MAXPATHLEN);
++	}
++	vnode_put(vp);
++	return fid;
++}
++
++static int __attribute__((noinline, cold))
++tb376fc_sysapps_check_fsgetpath(vfs_context_t ctx, uint32_t root_fsid0, uint64_t objid,
++    const char *expected_path, char *pbuf, size_t pcap)
++{
++	if (root_fsid0 == 0U || objid == 0ULL || pbuf == NULL || pcap < 64U) {
++		return 0;
++	}
++	int plen = 0;
++	pbuf[0] = '\0';
++	if (fsgetpath_internal(ctx, (int)root_fsid0, objid, pcap, pbuf, 0, &plen) != 0) {
++		return 0;
++	}
++	pbuf[pcap - 1U] = '\0';
++	return (strcmp(pbuf, expected_path) == 0) ? 1 : 0;
++}
++
++static void __attribute__((noinline, cold))
++tb376fc_sysapps_verify_onevol(vfs_context_t ctx, uint32_t root_fsid0,
++    uint64_t *out_apps_ino, int *out_fgp_apps, int *out_fgp_prefs,
++    int *out_fgp_calc, int *out_rd64_ok, int *out_name_ok, int *out_par_ok)
++{
++	*out_apps_ino = 0ULL;
++	*out_fgp_apps = 0;
++	*out_fgp_prefs = 0;
++	*out_fgp_calc = 0;
++	*out_rd64_ok = 0;
++	*out_name_ok = 0;
++	*out_par_ok = 0;
++
++	uint64_t apps_par = 0ULL;
++	uint64_t prefs_par = 0ULL;
++	uint64_t calc_par = 0ULL;
++	char apps_name[32];
++	uint64_t apps_ino = tb376fc_sysapps_lookup_ids(
++	    "/Applications", ctx, &apps_par, apps_name, sizeof(apps_name));
++	uint64_t prefs_ino = tb376fc_sysapps_lookup_ids(
++	    "/Applications/Preferences.app", ctx, &prefs_par, NULL, 0U);
++	uint64_t calc_ino = tb376fc_sysapps_lookup_ids(
++	    "/Applications/Calculator.app", ctx, &calc_par, NULL, 0U);
++	*out_apps_ino = apps_ino;
++	if (strcmp(apps_name, TB376FC_APPS_ONEVOL_ROOT_NAME) == 0) {
++		*out_name_ok = 1;
++	}
++	if (apps_ino != 0ULL && apps_ino != TB376FC_APPS_ONEVOL_BIND_ROOT_INO &&
++	    apps_par == TB376FC_APPS_ONEVOL_BIND_ROOT_INO &&
++	    (prefs_ino == 0ULL || prefs_par == apps_ino) &&
++	    (calc_ino == 0ULL || calc_par == apps_ino)) {
++		*out_par_ok = 1;
++	}
++
++	char *pbuf = kalloc_data(256U, Z_WAITOK);
++	if (pbuf != NULL) {
++		*out_fgp_apps = tb376fc_sysapps_check_fsgetpath(
++		    ctx, root_fsid0, apps_ino, "/Applications", pbuf, 256U);
++		*out_fgp_prefs = tb376fc_sysapps_check_fsgetpath(
++		    ctx, root_fsid0, prefs_ino, "/Applications/Preferences.app", pbuf, 256U);
++		*out_fgp_calc = tb376fc_sysapps_check_fsgetpath(
++		    ctx, root_fsid0, calc_ino, "/Applications/Calculator.app", pbuf, 256U);
++		kfree_data(pbuf, 256U);
++	}
++
++	vnode_t avp = NULLVP;
++	if (apps_ino == 0ULL || apps_ino == TB376FC_APPS_ONEVOL_BIND_ROOT_INO ||
++	    vnode_lookup("/Applications", 0, &avp, ctx) != 0 || avp == NULLVP) {
++		return;
++	}
++	const size_t rdbuf_sz = 8192U;
++	char *rdbuf = kalloc_data(rdbuf_sz, Z_WAITOK);
++	uio_t uio = (rdbuf != NULL) ? uio_create(1, 0, UIO_SYSSPACE, UIO_READ) : NULL;
++	if (rdbuf != NULL && uio != NULL) {
++		int dot_ok = 0;
++		int dotdot_ok = 0;
++		int prefs_rd_ok = (prefs_ino == 0ULL) ? 1 : 0;
++		int calc_rd_ok = (calc_ino == 0ULL) ? 1 : 0;
++		off_t off = 0;
++		int eof = 0;
++		for (int iter = 0; iter < 32 && !eof; iter++) {
++			int cnt = 0;
++			uio_reset(uio, off, UIO_SYSSPACE, UIO_READ);
++			uio_addiov(uio, CAST_USER_ADDR_T(rdbuf), rdbuf_sz);
++			if (vnode_readdir64(avp, uio, VNODE_READDIR_EXTENDED, &eof, &cnt, ctx) != 0) {
++				break;
++			}
++			off = uio_offset(uio);
++			size_t filled = rdbuf_sz - (size_t)uio_resid(uio);
++			if (filled == 0U) {
++				break;
++			}
++			size_t pos = 0U;
++			while (pos + offsetof(struct direntry, d_name) <= filled) {
++				const struct direntry *dp = (const struct direntry *)(const void *)(rdbuf + pos);
++				if (!tb376fc_bindfs_dirent64_valid(offsetof(struct direntry, d_name),
++				    dp->d_reclen, dp->d_namlen, filled - pos)) {
++					break;
++				}
++				if (dp->d_namlen == 1U && dp->d_name[0] == '.' && dp->d_ino == apps_ino) {
++					dot_ok = 1;
++				} else if (dp->d_namlen == 2U && dp->d_name[0] == '.' && dp->d_name[1] == '.' &&
++				    dp->d_ino == TB376FC_APPS_ONEVOL_BIND_ROOT_INO) {
++					dotdot_ok = 1;
++				} else if (prefs_ino != 0ULL && dp->d_namlen == 15U &&
++				    memcmp(dp->d_name, "Preferences.app", 15U) == 0 && dp->d_ino == prefs_ino) {
++					prefs_rd_ok = 1;
++				} else if (calc_ino != 0ULL && dp->d_namlen == 14U &&
++				    memcmp(dp->d_name, "Calculator.app", 14U) == 0 && dp->d_ino == calc_ino) {
++					calc_rd_ok = 1;
++				}
++				pos += dp->d_reclen;
++			}
++		}
++		if (dot_ok && dotdot_ok && prefs_rd_ok && calc_rd_ok) {
++			*out_rd64_ok = 1;
++		}
++	}
++	if (uio != NULL) {
++		uio_free(uio);
++	}
++	if (rdbuf != NULL) {
++		kfree_data(rdbuf, rdbuf_sz);
++	}
++	vnode_put(avp);
++}
 +
 +/* P9-6a: Persistent `/Applications` bindfs volume identity (`f_fsid` minor 0x00376f +
 + * fixed `ATTR_VOL_UUID` + non-zero fixed `f_create_time`) via PAC-safe field-by-field
@@ -2795,8 +3079,26 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +		return;
 +	}
 +	tb376fc_sysapps_stage = 2;
++	int apps_onevol = 0;
 +	uint32_t pinned_fsid0 = 0U;
-+	int uuid_pinned = tb376fc_sysapps_pin_mount_identity(ctx, &pinned_fsid0);
++	int uuid_pinned = 0;
++	vnode_t avp = NULLVP;
++	if (vnode_lookup("/Applications", 0, &avp, ctx) == 0 && avp != NULLVP) {
++		struct mount *amp = vnode_mount(avp);
++		if (amp != NULL && strcmp(vfs_statfs(amp)->f_mntonname, "/Applications") == 0) {
++			tb376fc_apps_onevol_register(amp);
++			if (tb376fc_is_apps_onevol_mount(amp)) {
++				apps_onevol = 1;
++				struct mount *um = native_union_identity(amp);
++				pinned_fsid0 = (um != NULL) ? (uint32_t)um->mnt_vfsstat.f_fsid.val[0] : 0U;
++				uuid_pinned = (um != NULL && um != amp) ? 1 : 0;
++			}
++		}
++		vnode_put(avp);
++	}
++	if (!apps_onevol) {
++		uuid_pinned = tb376fc_sysapps_pin_mount_identity(ctx, &pinned_fsid0);
++	}
 +	int merged = tb376fc_sysapps_list_dir("/Applications", 0, NULL, 512, 0, NULL, NULL, 0, ctx);
 +	int calc_ok = (tb376fc_sysapps_probe("/Applications/Calculator.app/Info.plist", ctx) == 0) ? 1 : 0;
 +	int files_ok = (tb376fc_sysapps_probe("/Applications/Files.app/Info.plist", ctx) == 0) ? 1 : 0;
@@ -2806,13 +3108,20 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +	int prefs_path = tb376fc_sysapps_probe_getpath("/Applications/Preferences.app/Preferences", ctx);
 +	int poster_hidden = (tb376fc_sysapps_probe("/Applications/AegirProxyApp.app", ctx) == ENOENT) ? 1 : 0;
 +	int dfvs_hidden = (tb376fc_sysapps_probe("/Applications/DockFolderViewService.app/Info.plist", ctx) == ENOENT) ? 1 : 0;
++	uint64_t apps_ino = tb376fc_bindfs_apps_root_ino();
++	int fgp_apps = 0, fgp_prefs = 0, fgp_calc = 0, rd64_ok = 0, name_ok = 0, par_ok = 0;
++	if (apps_onevol) {
++		tb376fc_sysapps_verify_onevol(ctx, pinned_fsid0, &apps_ino,
++		    &fgp_apps, &fgp_prefs, &fgp_calc, &rd64_ok, &name_ok, &par_ok);
++	}
 +	tb376fc_dockfolder_hidden = dfvs_hidden;
 +	if (calc_ok && files_ok && prefs_ok && spot_ok) {
 +		tb376fc_sysapps_stage = 3;
 +	}
 +	tb376fc_sysapps_status = 0;
-+	printf("[tb376fc-sysapps] bind-mount stage=%d status=0 merged=%d calc=%d files=%d prefs=%d spot=%d spot_path=%d prefs_path=%d poster_hidden=%d dfvs_hidden=%d fsid=0x%x uuid=%d\n",
-+	    tb376fc_sysapps_stage, merged, calc_ok, files_ok, prefs_ok, spot_ok, spot_path, prefs_path, poster_hidden, dfvs_hidden, pinned_fsid0, uuid_pinned);
++	printf("[tb376fc-sysapps] bind-mount stage=%d status=0 merged=%d calc=%d files=%d prefs=%d spot=%d spot_path=%d prefs_path=%d poster_hidden=%d dfvs_hidden=%d fsid=0x%x uuid=%d apps_onevol=%d apps_ino=0x%llx fgp=%d/%d/%d rd64=%d name=%d par=%d\n",
++	    tb376fc_sysapps_stage, merged, calc_ok, files_ok, prefs_ok, spot_ok, spot_path, prefs_path, poster_hidden, dfvs_hidden, pinned_fsid0, uuid_pinned,
++	    apps_onevol, (unsigned long long)apps_ino, fgp_apps, fgp_prefs, fgp_calc, rd64_ok, name_ok, par_ok);
 +}
 +
 +static int
@@ -3417,7 +3726,21 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +	if (vnode_lookup("/Applications", 0, &avp, ctx) == 0 && avp != NULLVP) {
 +		struct mount *amp = vnode_mount(avp);
 +		if (amp != NULL) {
-+			apps_fsid0 = (uint32_t)amp->mnt_vfsstat.f_fsid.val[0];
++			if (tb376fc_is_apps_onevol_mount(amp)) {
++				flags_mask |= TB376FC_WARM_LS_FLAG_APPS_ONEVOL;
++				struct mount *um = native_union_identity(amp);
++				struct vfs_attr vfa;
++				VFSATTR_INIT(&vfa);
++				VFSATTR_WANTED(&vfa, f_uuid);
++				if (um != NULL && vfs_getattr(um, &vfa, ctx) == 0 &&
++				    VFSATTR_IS_SUPPORTED(&vfa, f_uuid)) {
++					apps_fsid0 = tb376fc_apps_onevol_vol_uuid_tag(vfa.f_uuid);
++				} else {
++					apps_fsid0 = TB376FC_APPS_ONEVOL_FALLBACK_UUID_TAG;
++				}
++			} else {
++				apps_fsid0 = (uint32_t)amp->mnt_vfsstat.f_fsid.val[0];
++			}
 +		}
 +		vnode_put(avp);
 +	}
@@ -3583,22 +3906,18 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +	if (force_rebuild == 0U && tb376fc_sysapps_probe(marker, ctx) == 0) {
 +		/*
 +		 * Warm-boot LaunchServices `.csstore` policy:
-+		 *   - `/Applications` is currently mounted as a separate non-root `bindfs` volume
-+		 *     (`f_fsid` minor `0x00376f`, `BIND_ROOT_INO=2`). Unconditional `warm_ls=0`
-+		 *     previously triggered empty Home Screen icons on visual verification when
-+		 *     `lsd` purged non-root volume entries without rebuilding `.csstore`.
-+		 *   - Default (`tb376fc-warm-ls-refresh` omitted): keeps `refresh_ls = true`
-+		 *     (`reason=default-safe`, zero risk of empty icons) while maintaining
-+		 *     `/private/var/ngpu/apps-ls-manifest.stamp` for the current `/Applications`
-+		 *     + `tb376fc-cam` + filter + `fsid` set.
-+		 *   - Opt-in guarded skip (`tb376fc-warm-ls-refresh=0`): skips `.csstore` unlink
-+		 *     (`reason=hit`) ONLY if `onevol != 0`, `ngpu_stamp_mismatch == 0`, the on-disk
-+		 *     `/Applications` + `tb376fc-cam` manifest SHA-256 matches, AND every existing
-+		 *     `LaunchServices*.csstore` file is non-empty (>= 64 KiB) with a valid header.
-+		 *     Any app-set change (including `Camera.app` un-hide) or missing/corrupt DB
-+		 *     automatically self-heals by refreshing `.csstore`.
++		 *   - Default (`tb376fc-apps-onevol` active, `tb376fc-warm-ls-refresh` omitted):
++		 *     uses guarded warm `.csstore` (`reason=hit` ONLY when `onevol != 0`,
++		 *     `ngpu_stamp_mismatch == 0`, `/Applications`+`tb376fc-cam`+`ATTR_VOL_UUID`+
++		 *     `apps_onevol` manifest SHA-256 matches, AND every existing `.csstore` is
++		 *     >= 64 KiB with a non-degenerate header; any change self-heals).
++		 *   - Legacy fallback (`tb376fc-apps-onevol=0`, `warm-ls-refresh` omitted):
++		 *     stays conservative `refresh_ls = true` (`reason=default-safe`).
++		 *   - Explicit `tb376fc-warm-ls-refresh=1`: always forces cold rebuild (`force`).
++		 *   - Explicit `tb376fc-warm-ls-refresh=0`: always requests guarded warm `.csstore`.
 +		 */
 +		int need_p9_mig = (tb376fc_sysapps_probe(p9_fsid_marker, ctx) != 0) ? 1 : 0;
++		const bool apps_onevol_on = tb376fc_apps_onevol_enabled();
 +		uint32_t warm_ls_arg = 0U;
 +		bool has_warm_ls_arg =
 +		    (PE_parse_boot_argn("tb376fc-warm-ls-refresh", &warm_ls_arg, sizeof(warm_ls_arg)) != 0);
@@ -3615,8 +3934,9 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +		uint32_t cs_valid = 0U;
 +		uint32_t cs_total = 0U;
 +		bool csstore_valid = false;
-+		if (has_warm_ls_arg && warm_ls_arg == 0U &&
-+		    onevol_arg != 0U && ngpu_stamp_mismatch == 0 && manifest_matches) {
++		if (tb376fc_warm_ls_should_probe_csstore(
++		    onevol_arg != 0U, apps_onevol_on, ngpu_stamp_mismatch != 0,
++		    manifest_matches, has_warm_ls_arg, warm_ls_arg)) {
 +			tb376fc_sysapps_probe_csstore_root(
 +			    "/private/var/mobile/Containers/Data/InternalDaemon", &cs_valid, &cs_total, ctx);
 +			tb376fc_sysapps_probe_csstore_root(
@@ -3626,8 +3946,8 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +			csstore_valid = tb376fc_warm_ls_csstore_set_valid(cs_valid, cs_total);
 +		}
 +
-+		Tb376fcWarmLsDecisionV2 wdec = tb376fc_decide_warm_ls_refresh_v2(
-+		    onevol_arg != 0U, ngpu_stamp_mismatch != 0,
++		Tb376fcWarmLsDecisionV2 wdec = tb376fc_decide_warm_ls_refresh_v3(
++		    onevol_arg != 0U, apps_onevol_on, ngpu_stamp_mismatch != 0,
 +		    manifest_computed, manifest_read_ok, manifest_matches, csstore_valid,
 +		    has_warm_ls_arg, warm_ls_arg);
 +
@@ -3651,9 +3971,9 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +			    manifest_path, (const uint8_t *)exp_manifest, exp_manifest_len, 0644, ctx);
 +		}
 +		tb376fc_sysapps_cache_status = -2;
-+		printf("[tb376fc-sysapps] cache-refresh status=already-done warm_ls=%d reason=%s ngpu_mm=%d onevol=%u apps=%u cam=%u mf=%d/%d(w=%d) cs=%u/%u\n",
++		printf("[tb376fc-sysapps] cache-refresh status=already-done warm_ls=%d reason=%s ngpu_mm=%d onevol=%u apps_onevol=%d apps=%u cam=%u mf=%d/%d(w=%d) cs=%u/%u\n",
 +		    warm_ls, tb376fc_warm_ls_reason_str(wdec.reason), ngpu_stamp_mismatch != 0 ? 1 : 0,
-+		    onevol_arg, app_count, cam_mode, manifest_read_ok ? 1 : 0, manifest_matches ? 1 : 0,
++		    onevol_arg, tb376fc_apps_onevol_enabled() ? 1 : 0, app_count, cam_mode, manifest_read_ok ? 1 : 0, manifest_matches ? 1 : 0,
 +		    wdec.write_manifest ? (mf_werr == 0 ? 1 : -mf_werr) : 0, cs_valid, cs_total);
 +		return;
 +	}
@@ -4848,23 +5168,66 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +	}
 +}
 +
- static int
- native_owner_data_prepare(proc_t p, user_addr_t scratch)
- {
-@@ -8936,6 +11943,8 @@
- 	native_owner_data_seed_size = size;
- 	native_owner_data_stage = 1;
- 	strlcpy(native_owner_data_device_path, device_path, sizeof(native_owner_data_device_path));
++static int
++native_owner_data_prepare(proc_t p, user_addr_t scratch)
++{
++	uint64_t base = 0, size = 0;
++	dev_t device = NODEV;
++	int error = EINVAL;
++	vnode_t data_root = NULLVP;
++	char device_path[64] = "/dev/md0";
++#if defined(XNU_NATIVE_RAM_BLOCK) && XNU_NATIVE_RAM_BLOCK
++	/* The typed provider supplies logical seed identity for both dense and
++	 * sparse media. A sparse disk has no contiguous logical-byte address. */
++	if (!native_ram_block_volume_seed(XNU_OWNER_DATA_VOLUME_UUID, &device, device_path,
++	    sizeof(device_path), &base, &size, native_owner_data_seed_sha256)) { error = ENOENT; goto done; }
++	/* The typed provider's disk may be far larger than 2 GiB (a persistent Data disk keeps only its seed's nonzero pages). */
++	if (!size || size > UINT64_C(0x10000000000) || (size & 4095)) goto done;
++#else
++	device = mdevlookup(0);
++	if (device == NODEV || mdevgetrange(0, &base, &size) || base < VM_MIN_KERNEL_ADDRESS ||
++	    !size || size > UINT64_C(0x80000000) || (base & 4095) || (size & 4095)) goto done;
++	SHA256_CTX context;
++	SHA256_Init(&context);
++	SHA256_Update(&context, (const void *)base, size);
++	SHA256_Final(native_owner_data_seed_sha256, &context);
++#endif
++	native_owner_data_seed_base = base;
++	native_owner_data_seed_size = size;
++	native_owner_data_stage = 1;
++	strlcpy(native_owner_data_device_path, device_path, sizeof(native_owner_data_device_path));
 +	/* P8: Bind rootfs /private/var/staged_system_apps onto /Applications BEFORE disk5 covers /private/var! */
 +	tb376fc_sysapps_mount_early(p, scratch);
- 	uint8_t payload[0x150] = {0};
- 	user64_addr_t spec = scratch + 0x160;
- 	uint16_t mode = 1;
-@@ -8966,8 +11975,21 @@
- 	if (actual != device || (vfs_flags(data_mount) & MNT_RDONLY) ||
- 	    strcmp(vfs_statfs(data_mount)->f_fstypename, "apfs")) error = EINVAL;
- 	if (!error) native_owner_data_stage = 4;
--	if (!error) native_gpu_addon_prepare(p, scratch);
++	uint8_t payload[0x150] = {0};
++	user64_addr_t spec = scratch + 0x160;
++	uint16_t mode = 1;
++	uint32_t anonymous_owner = 99;
++	memcpy(payload, &spec, sizeof(spec));
++	memcpy(payload + 16, &mode, sizeof(mode));
++	memcpy(payload + 0x144, &anonymous_owner, sizeof(anonymous_owner));
++	memcpy(payload + 0x148, &anonymous_owner, sizeof(anonymous_owner));
++	struct mount_args request = {.type = scratch + 0x100, .path = scratch + 0x120,
++	    .flags = 0, .data = scratch + 0x200};
++	int32_t result = 0;
++	if ((error = copyout("apfs", request.type, 5)) ||
++	    (error = copyout("/private/var", request.path, 13)) ||
++	    (error = copyout(device_path, spec, strlen(device_path) + 1)) ||
++	    (error = copyout(payload, request.data, sizeof(payload)))) goto done;
++	native_owner_data_stage = 2;
++	error = mount(p, &request, &result);
++	if (error) goto done;
++	native_owner_data_stage = 3;
++	error = vnode_lookup("/private/var", 0, &data_root, vfs_context_current());
++	if (error) goto done;
++	mount_t data_mount = vnode_mount(data_root);
++	vnode_t device_node = vfs_devvp(data_mount);
++	dev_t actual = device_node ? vnode_specrdev(device_node) : NODEV;
++	if (device_node) vnode_put(device_node);
++	native_owner_data_device = actual;
++	native_owner_data_readonly = (vfs_flags(data_mount) & MNT_RDONLY) != 0;
++	if (actual != device || (vfs_flags(data_mount) & MNT_RDONLY) ||
++	    strcmp(vfs_statfs(data_mount)->f_fstypename, "apfs")) error = EINVAL;
++	if (!error) native_owner_data_stage = 4;
 +	int ngpu_stamp_mismatch = 0;
 +	if (!error) ngpu_stamp_mismatch = native_gpu_addon_prepare(p, scratch);
 +	if (!error) tb376fc_sysapps_hide_mounts(p, scratch);
@@ -4878,12 +5241,12 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +	if (!error) tb376fc_cache_iconcache_scrub_zeros(p, scratch);
 +	if (!error) tb376fc_cache_splash_purge_v1(p, scratch);
 +	if (!error) tb376fc_wp_install_poster_unprot_prefs(p, scratch);
- 	if (!error) native_staged_apps_prepare(p, scratch, data_mount);
++	if (!error) native_staged_apps_prepare(p, scratch, data_mount);
 +	if (!error) tb376fc_swap_prepare_data_volume(p, scratch, data_mount);
- done:
++done:
  	if (data_root) vnode_put(data_root);
  	native_owner_data_status = error;
-@@ -8975,6 +11997,417 @@
+ 	return error;
  }
  #endif
  
@@ -5301,7 +5664,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  static int
  load_init_program_at_path(proc_t p, user_addr_t scratch_addr, const char* path, user_addr_t envp)
  {
-@@ -9129,6 +12562,17 @@
+@@ -9129,6 +12779,17 @@ load_init_program(proc_t p)
  	int data_error = native_owner_data_prepare(p, (user_addr_t)scratch_addr);
  	boot_progress_stage("Data mount returned");
  	if (data_error) panic("offline scratch Data mount failed: %d", data_error);
@@ -5319,7 +5682,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  #if defined(XNU_BOOT_PROGRESS) && XNU_BOOT_PROGRESS
  	extern int sheng_boot_watchdog_policy(void *, uint64_t);
  	boot_progress_stage("temporary watchdog launch policy enter");
-@@ -9663,7 +13107,10 @@
+@@ -9663,7 +13324,10 @@ process_signature(proc_t p, struct image_params *imgp)
  	 * which is unexpected but security framework does not
  	 * approve of exec, kill and return immediately.
  	 */
@@ -5330,7 +5693,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  		boot_progress_process_stage(proc_getpid(p),p->p_name,"exec MAC policy REFUSED");
  		KERNEL_DEBUG_CONSTANT(BSDDBG_CODE(DBG_BSD_PROC, BSD_PROC_EXITREASON_CREATE) | DBG_FUNC_NONE,
  		    proc_getpid(p), OS_REASON_EXEC, EXEC_EXIT_REASON_SECURITY_POLICY, 0, 0);
-@@ -9674,6 +13121,10 @@
+@@ -9674,6 +13338,10 @@ process_signature(proc_t p, struct image_params *imgp)
  	}
  
  	if (imgp->ip_cs_error != OS_REASON_NULL) {
@@ -5341,7 +5704,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  		signature_failure_reason = imgp->ip_cs_error;
  		imgp->ip_cs_error = OS_REASON_NULL;
  		error = EACCES;
-@@ -9683,6 +13134,8 @@
+@@ -9683,6 +13351,8 @@ process_signature(proc_t p, struct image_params *imgp)
  	/* call the launch constraints hook */
  	os_reason_t launch_constraint_reason;
  	if ((error = mac_proc_check_launch_constraints(p, imgp, &launch_constraint_reason)) != 0) {
@@ -5350,7 +5713,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  		signature_failure_reason = launch_constraint_reason;
  		goto done;
  	}
-@@ -10146,3 +13599,145 @@
+@@ -10146,3 +13816,145 @@ SYSCTL_PROC(_kern, OID_AUTO, is_mte_enabled,
      CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
      0, 0, sysctl_is_mte_enabled, "I", "Return whether MTE is enabled");
  #endif /* HAS_MTE && (DEBUG || DEVELOPMENT) */
