@@ -1188,6 +1188,16 @@ int tb376fc_cam_ipc_resolve_mode(
     Tb376fcCamIpcModeResp *out_resp,
     uint32_t *out_pt_pool_bytes);
 
+void tb376fc_cam_ipc_default_ae_for_slot(
+    uint32_t sensor_slot,
+    uint32_t *out_exp_lines,
+    uint32_t *out_gain_x256);
+
+void tb376fc_cam_ipc_stage_pending_ae(
+    const Tb376fcCamIpcAeGainResp *clamped,
+    uint32_t req_flags,
+    Tb376fcCamIpcAeGainReq *out_pending);
+
 int tb376fc_cam_ipc_clamp_ae_gain(
     uint32_t sensor_slot,
     uint32_t cur_exp_lines,

@@ -2947,6 +2947,42 @@ void testSuite7IpcAbiAndAeGain() {
         /* Invalid ABI version rejected */
         req.abi_version = 1U;
         CHECK(tb376fc_cam_ipc_clamp_ae_gain(TB376FC_CAM_SLOT_REAR, 1000U, 256U, 3196U, &req, &resp) == TB376FC_CAM_ERR_ARG);
+
+        /* Per-slot pre-open AE defaults (Front GC08A8 vs Rear OV13B10 vs TPG) */
+        uint32_t defExp = 0U, defGain = 0U;
+        tb376fc_cam_ipc_default_ae_for_slot(TB376FC_CAM_SLOT_FRONT, &defExp, &defGain);
+        CHECK(defExp == TB376FC_CAM_GC08A8_DEFAULT_EXP && defGain == TB376FC_CAM_GC08A8_DEFAULT_GAIN);
+        tb376fc_cam_ipc_default_ae_for_slot(TB376FC_CAM_SLOT_REAR, &defExp, &defGain);
+        CHECK(defExp == TB376FC_CAM_OV13B10_DEFAULT_EXP && defGain == TB376FC_CAM_OV13B10_DEFAULT_GAIN);
+        tb376fc_cam_ipc_default_ae_for_slot(TB376FC_CAM_SLOT_TPG, &defExp, &defGain);
+        CHECK(defExp == 480U && defGain == 256U);
+        tb376fc_cam_ipc_default_ae_for_slot(TB376FC_CAM_SLOT_REAR, nullptr, nullptr);
+
+        /* Partial back-to-back AE coalescing: exposure-only then gain-only retains both fields */
+        Tb376fcCamIpcAeGainReq pending{};
+        Tb376fcCamIpcAeGainReq r1{};
+        r1.abi_version    = TB376FC_CAM_IPC_ABI_VERSION;
+        r1.exposure_lines = 900U;
+        r1.gain_x256      = 0U;
+        Tb376fcCamIpcAeGainResp c1{};
+        CHECK(tb376fc_cam_ipc_clamp_ae_gain(
+                  TB376FC_CAM_SLOT_REAR, TB376FC_CAM_OV13B10_DEFAULT_EXP,
+                  TB376FC_CAM_OV13B10_DEFAULT_GAIN, TB376FC_CAM_OV13B10_VTS_30FPS, &r1, &c1) == TB376FC_CAM_OK);
+        tb376fc_cam_ipc_stage_pending_ae(&c1, r1.flags, &pending);
+        CHECK(pending.exposure_lines == 900U && pending.gain_x256 == TB376FC_CAM_OV13B10_DEFAULT_GAIN);
+        CHECK(pending.exposure_us == 0U && pending.abi_version == TB376FC_CAM_IPC_ABI_VERSION);
+
+        Tb376fcCamIpcAeGainReq r2{};
+        r2.abi_version    = TB376FC_CAM_IPC_ABI_VERSION;
+        r2.exposure_lines = 0U;
+        r2.gain_x256      = 768U;
+        Tb376fcCamIpcAeGainResp c2{};
+        CHECK(tb376fc_cam_ipc_clamp_ae_gain(
+                  TB376FC_CAM_SLOT_REAR, pending.exposure_lines, pending.gain_x256,
+                  TB376FC_CAM_OV13B10_VTS_30FPS, &r2, &c2) == TB376FC_CAM_OK);
+        tb376fc_cam_ipc_stage_pending_ae(&c2, r2.flags, &pending);
+        CHECK(pending.exposure_lines == 900U && pending.gain_x256 == 768U);
+        tb376fc_cam_ipc_stage_pending_ae(nullptr, 0U, &pending);
     }
 }
 

@@ -158,7 +158,7 @@ static void unpack_row_bl_span(const Tb376fcIspParams &p,
                                uint32_t start_px,
                                uint32_t count_px,
                                uint16_t *dst) {
-    const uint16_t bl = p.black_level;
+    const uint16_t bl = (p.black_level < 1000u) ? p.black_level : 0u;
     if (p.raw_packing == TB376FC_ISP_RAW_PLAIN16) {
         const uint32_t end_px = start_px + count_px;
         for (uint32_t x = start_px; x < end_px; ++x) {
@@ -792,6 +792,18 @@ static void encode_rgb8_pair_to_nv12(const uint8_t *r0, const uint8_t *g0, const
     }
 }
 
+static inline bool awb_pixel_valid(uint32_t r_lin, uint32_t g_lin, uint32_t b_lin) {
+    // Exclude deep noise floor (while still converging in dim scenes g_lin=8..15),
+    // near-saturated highlights (>= 900), and extreme chromatic outliers (>4:1 channel
+    // imbalance) so vivid foliage/clothing/screens never pull Gray-World into green or
+    // magenta casts while all real illuminants (2500K..9000K) remain cleanly accepted.
+    if (g_lin <= 6u || r_lin < 3u || b_lin < 3u) return false;
+    if (r_lin >= 900u || g_lin >= 900u || b_lin >= 900u) return false;
+    if (r_lin * 4u < g_lin || r_lin > g_lin * 4u) return false;
+    if (b_lin * 4u < g_lin || b_lin > g_lin * 4u) return false;
+    return true;
+}
+
 static inline void accumulate_3a_stats(Tb376fcIspStats &stats,
                                        uint32_t ox, uint32_t oy,
                                        uint32_t out_w, uint32_t out_h,
@@ -800,14 +812,15 @@ static inline void accumulate_3a_stats(Tb376fcIspStats &stats,
     // Subsample every 4th pixel horizontally & every 2nd row for ultra-low overhead
     if ((ox & 3u) != 0u) return;
 
-    // Exclude deep noise floor (while still converging in dim scenes g_lin=8..15)
-    // and near-saturated highlights (>= 900) from gray-world AWB.
-    if (g_lin > 6u && (r_lin > 3u || b_lin > 3u) &&
-        r_lin < 900u && g_lin < 900u && b_lin < 900u) {
+    if (awb_pixel_valid(r_lin, g_lin, b_lin)) {
         stats.sum_r += r_lin;
         stats.sum_g += g_lin;
         stats.sum_b += b_lin;
         stats.awb_samples += 1u;
+    }
+
+    if (y_val >= 228u) {
+        stats.highlight_samples += 1u;
     }
 
     const bool in_center =
@@ -860,7 +873,7 @@ static inline void accumulate_focus_pair(const uint8_t *y0,
     stats.focus_samples += (x_hi - x_lo);
 }
 
-static void finalize_focus_score(Tb376fcIspStats &stats) {
+static void finalize_focus_score(Tb376fcIspStats &stats, bool full_range) {
     if (stats.focus_samples == 0u) {
         stats.focus_score = 0u;
         return;
@@ -869,15 +882,35 @@ static void finalize_focus_score(Tb376fcIspStats &stats) {
         ? (stats.sum_y_center / static_cast<uint64_t>(stats.center_samples))
         : static_cast<uint64_t>(stats.mean_luma);
     if (avg_y < 16ULL) avg_y = 16ULL;
+    // Normalize full-range ('420f', [0..255]) squared gradient energy onto video-range
+    // ('420v', [16..235]) scale by (219/255)^2 = 47961/65025 so AF scores stay invariant
+    // across '420v' <-> '420f' transitions (FaceTime / Camera.app / Code Scanner).
+    uint64_t energy = stats.focus_energy;
+    if (full_range) {
+        const uint64_t q = energy / 65025ULL;
+        const uint64_t r = energy % 65025ULL;
+        energy = q * 47961ULL + (r * 47961ULL + 32512ULL) / 65025ULL;
+    }
     const uint64_t denom = static_cast<uint64_t>(stats.focus_samples) * avg_y * avg_y;
-    const uint64_t num = (stats.focus_energy > (UINT64_MAX / 256ULL))
+    const uint64_t num = (energy > (UINT64_MAX / 256ULL))
         ? UINT64_MAX
-        : (stats.focus_energy * 256ULL);
+        : (energy * 256ULL);
     const uint64_t score = (denom > 0ULL) ? (num / denom) : 0ULL;
     stats.focus_score = static_cast<uint32_t>(std::min<uint64_t>(score, UINT32_MAX));
 }
 
-static void finalize_stats(Tb376fcIspStats &stats) {
+static void finalize_highlight_stats(Tb376fcIspStats &stats) {
+    const uint64_t total = static_cast<uint64_t>(stats.center_samples) +
+                           static_cast<uint64_t>(stats.outer_samples);
+    if (total > 0ULL) {
+        const uint64_t pm = (static_cast<uint64_t>(stats.highlight_samples) * 1000ULL + total / 2ULL) / total;
+        stats.highlight_permille = static_cast<uint16_t>(std::min<uint64_t>(pm, 1000ULL));
+    } else {
+        stats.highlight_permille = 0u;
+    }
+}
+
+static void finalize_stats(Tb376fcIspStats &stats, bool full_range) {
     // Center-weighted mean luma: 3x center + 1x outer
     const uint64_t num = stats.sum_y_center * 3ULL + stats.sum_y_outer;
     const uint64_t den = static_cast<uint64_t>(stats.center_samples) * 3ULL +
@@ -887,7 +920,8 @@ static void finalize_stats(Tb376fcIspStats &stats) {
     } else {
         stats.mean_luma = 16u;
     }
-    finalize_focus_score(stats);
+    finalize_highlight_stats(stats);
+    finalize_focus_score(stats, full_range);
 }
 
 // Malvar-He-Cutler 5x5 gradient-corrected linear demosaic at pixel (x, y)
@@ -1320,6 +1354,7 @@ int tb376fc_isp_raw10_to_nv12(const Tb376fcIspParams *params,
                     stats.outer_samples += partial[si].outer_samples;
                     stats.focus_energy += partial[si].focus_energy;
                     stats.focus_samples += partial[si].focus_samples;
+                    stats.highlight_samples += partial[si].highlight_samples;
                 }
             }
         } else
@@ -1415,7 +1450,7 @@ int tb376fc_isp_raw10_to_nv12(const Tb376fcIspParams *params,
         }
     }
 
-    finalize_stats(stats);
+    finalize_stats(stats, p.full_range);
     if (out_stats) {
         *out_stats = stats;
     }
@@ -1498,20 +1533,28 @@ void tb376fc_awb_update(Tb376fcAwbState *awb, const Tb376fcIspStats *stats) {
 
     // Clamp AWB gains to [180..700] (0.70x..2.73x) to cover stock sensor D65 priors
     // (GC08A8 460/530, OV13B10 432/502) and real illuminants (2700K..7500K) cleanly.
-    // EMA alpha = 0.25 (64/256) for responsive yet smooth convergence (~10 frames to settle).
+    // Scale EMA responsiveness by sample confidence (0.25 at >=64 samples, 0.125 at 32..63)
+    // and apply a +/-3 Q8 interior deadband to suppress steady-state chroma shimmer.
+    const uint64_t alpha_q8 = (stats->awb_samples >= 64u) ? 64ULL : 32ULL;
+    const uint64_t keep_q8  = 256ULL - alpha_q8;
+    auto step_channel = [&](uint16_t cur_q8, uint64_t ch_sum) -> uint16_t {
+        const uint64_t tgt = std::clamp<uint64_t>(
+            (stats->sum_g * 256ULL + ch_sum / 2ULL) / ch_sum, 180ULL, 700ULL);
+        const int32_t delta = static_cast<int32_t>(tgt) - static_cast<int32_t>(cur_q8);
+        const int32_t deadband = (tgt > 180ULL && tgt < 700ULL) ? 3 : 1;
+        if (delta >= -deadband && delta <= deadband) {
+            return cur_q8;
+        }
+        const uint32_t next = static_cast<uint32_t>(
+            (static_cast<uint64_t>(cur_q8) * keep_q8 + tgt * alpha_q8 + 128ULL) >> 8);
+        return static_cast<uint16_t>(std::clamp<uint32_t>(next, 180u, 700u));
+    };
+
     if (valid_r) {
-        const uint64_t tgt_r = std::clamp<uint64_t>(
-            (stats->sum_g * 256ULL + stats->sum_r / 2ULL) / stats->sum_r, 180ULL, 700ULL);
-        const uint32_t nr = static_cast<uint32_t>(
-            (static_cast<uint64_t>(awb->gain_r_q8) * 192ULL + tgt_r * 64ULL + 128ULL) >> 8);
-        awb->gain_r_q8 = static_cast<uint16_t>(std::clamp<uint32_t>(nr, 180u, 700u));
+        awb->gain_r_q8 = step_channel(awb->gain_r_q8, stats->sum_r);
     }
     if (valid_b) {
-        const uint64_t tgt_b = std::clamp<uint64_t>(
-            (stats->sum_g * 256ULL + stats->sum_b / 2ULL) / stats->sum_b, 180ULL, 700ULL);
-        const uint32_t nb = static_cast<uint32_t>(
-            (static_cast<uint64_t>(awb->gain_b_q8) * 192ULL + tgt_b * 64ULL + 128ULL) >> 8);
-        awb->gain_b_q8 = static_cast<uint16_t>(std::clamp<uint32_t>(nb, 180u, 700u));
+        awb->gain_b_q8 = step_channel(awb->gain_b_q8, stats->sum_b);
     }
     awb->gain_g_q8 = 256u;
     awb->frames += 1u;
@@ -1525,6 +1568,18 @@ void tb376fc_ae_default_config(Tb376fcAeConfig *cfg, uint32_t max_exposure_lines
     cfg->max_gain_q8 = 4096u;  // 16.0x
     cfg->min_exposure_lines = 4u;
     cfg->max_exposure_lines = (max_exposure_lines >= 16u) ? max_exposure_lines : 2400u;
+    cfg->flicker_period_lines = 0u;
+}
+
+uint32_t tb376fc_ae_flicker_period_lines(uint32_t line_time_ns, uint32_t mains_hz) {
+    if (line_time_ns == 0u || (mains_hz != 50u && mains_hz != 60u)) {
+        return 0u;
+    }
+    // Half-cycle period of AC mains illumination: 10.000 ms (50 Hz) or 8.333 ms (60 Hz).
+    const uint64_t half_cycle_ns = (mains_hz == 50u) ? 10000000ULL : 8333333ULL;
+    const uint64_t lines = (half_cycle_ns + static_cast<uint64_t>(line_time_ns) / 2ULL) /
+                           static_cast<uint64_t>(line_time_ns);
+    return (lines > 0ULL && lines <= UINT32_MAX) ? static_cast<uint32_t>(lines) : 0u;
 }
 
 void tb376fc_ae_init(Tb376fcAeState *ae, uint32_t initial_exposure, uint16_t initial_gain_q8) {
@@ -1536,11 +1591,23 @@ void tb376fc_ae_init(Tb376fcAeState *ae, uint32_t initial_exposure, uint16_t ini
     ae->frames = 0u;
 }
 
-bool tb376fc_ae_update(Tb376fcAeState *ae, const Tb376fcAeConfig *cfg, uint8_t mean_luma) {
+bool tb376fc_ae_update_ex(Tb376fcAeState *ae,
+                          const Tb376fcAeConfig *cfg,
+                          uint8_t mean_luma,
+                          uint16_t highlight_permille) {
     if (!ae || !cfg) return false;
     ae->frames += 1u;
 
-    const int32_t target = static_cast<int32_t>(cfg->target_luma);
+    // Continuous highlight-clipping protection: above 5% clipped highlights (e.g. backlit
+    // window or bright phone-screen QR code), smoothly pull target luma down by up to 42
+    // units (floor 72) so bright detail stays readable without crushing shadow regions.
+    int32_t target = static_cast<int32_t>(cfg->target_luma);
+    if (highlight_permille > 50u) {
+        const int32_t excess = std::min<int32_t>(static_cast<int32_t>(highlight_permille) - 50, 350);
+        const int32_t pull = (excess * 42) / 350;
+        target = std::max<int32_t>(target - pull, 72);
+    }
+
     const int32_t cur = std::max<int32_t>(static_cast<int32_t>(mean_luma), 18);
     const int32_t err = target - cur;
     if (err >= -static_cast<int32_t>(cfg->deadband) && err <= static_cast<int32_t>(cfg->deadband)) {
@@ -1569,33 +1636,70 @@ bool tb376fc_ae_update(Tb376fcAeState *ae, const Tb376fcAeConfig *cfg, uint8_t m
         ae->integral_err = std::clamp<int32_t>(ae->integral_err + (err / 4), -48, 48);
     }
 
-    // Desired EV multiplier: faster 0.50x step-down when heavily clipped in daylight (mean_luma >= 225),
-    // smooth damped [0.70x .. 1.45x] otherwise so indoor/QR convergence never oscillates.
+    // Symmetric gamma-aware log-EV damped step:
+    // sRGB luma ~ linear^(1/2.2), so damped log-EV ratio is (tgt_lin/cur_lin)^(2.2 * damp).
+    // damp=0.60 (exp=1.32) is critically damped (loop gain ~0.60..0.75 < 1.0 -> zero overshoot)
+    // and symmetric in stops ([0.625x .. 1.60x], +/-0.68 stops); severe highlight clipping
+    // engages faster 0.48x recovery (damp=0.84, exp=1.85).
     const int32_t effective_target = std::clamp<int32_t>(target + (ae->integral_err / 4), 24, 220);
-    // Shift out video black pedestal (16) for linear-ish brightness ratio
     const double cur_lin = static_cast<double>(std::max<int32_t>(cur - 16, 4));
     const double tgt_lin = static_cast<double>(std::max<int32_t>(effective_target - 16, 8));
-    // sRGB luma ~ linear^(1/2.2), so linear EV ratio is (tgt/cur)^1.15 damped toward 1.0
-    const bool bright_clipped = (mean_luma >= 225u) && (err < 0);
-    const double damp = bright_clipped ? 0.85 : 0.55;
-    const double min_ratio = bright_clipped ? 0.50 : 0.70;
-    double ratio = std::pow(tgt_lin / cur_lin, 1.15);
-    ratio = 1.0 + damp * (ratio - 1.0);
-    ratio = std::clamp(ratio, min_ratio, 1.45);
+    const bool bright_clipped = ((mean_luma >= 225u) || (highlight_permille >= 150u)) && (err < 0);
+    const double exp_gamma = bright_clipped ? 1.85 : 1.32;
+    const double min_ratio = bright_clipped ? 0.48 : 0.625;
+    double ratio = std::pow(tgt_lin / cur_lin, exp_gamma);
+    ratio = std::clamp(ratio, min_ratio, 1.60);
 
     const double next_ev = std::clamp(cur_ev * ratio, min_ev, max_ev);
 
-    // Split EV into (exposure_lines, gain_q8): maximize exposure up to max_exposure_lines first
-    // (at min_gain_q8), then raise analog gain to minimize noise.
+    // Split EV into (exposure_lines, gain_q8):
+    //   1. If 50/60 Hz anti-flicker period is configured and exposure >= 1 half-cycle, lock
+    //      exposure_lines to an integer multiple of flicker_period_lines and absorb the small
+    //      fractional multiplier in analog gain (relaxing to max_exposure_lines only in
+    //      extreme low light when gain would otherwise saturate).
+    //   2. Otherwise maximize exposure up to max_exposure_lines first at min_gain_q8, then
+    //      raise analog gain to minimize noise. For ultra-short sunlight exposures (<16 lines)
+    //      where a 1-line jump exceeds the luma deadband, use fractional analog gain to avoid
+    //      1-line flip-flop flicker.
     const double min_gain_x = static_cast<double>(cfg->min_gain_q8) / 256.0;
+    const double max_gain_x = static_cast<double>(cfg->max_gain_q8) / 256.0;
     const double max_exp_at_min_gain = static_cast<double>(cfg->max_exposure_lines) * min_gain_x;
 
     uint32_t new_exp = ae->exposure_lines;
     uint16_t new_gain = ae->gain_q8;
-    if (next_ev <= max_exp_at_min_gain) {
-        new_exp = static_cast<uint32_t>(std::lround(next_ev / min_gain_x));
-        new_exp = std::clamp(new_exp, cfg->min_exposure_lines, cfg->max_exposure_lines);
-        new_gain = cfg->min_gain_q8;
+    const uint32_t band = cfg->flicker_period_lines;
+    const bool use_antibanding =
+        (band >= cfg->min_exposure_lines) &&
+        (band <= cfg->max_exposure_lines) &&
+        (next_ev >= static_cast<double>(band) * min_gain_x);
+
+    if (use_antibanding) {
+        const uint32_t max_mult = cfg->max_exposure_lines / band;
+        const uint32_t max_band_exp = max_mult * band;
+        const double max_band_ev = static_cast<double>(max_band_exp) * max_gain_x;
+        if (next_ev <= max_band_ev) {
+            uint32_t mult = static_cast<uint32_t>(std::floor(next_ev / (static_cast<double>(band) * min_gain_x)));
+            mult = std::clamp<uint32_t>(mult, 1u, max_mult);
+            new_exp = mult * band;
+        } else {
+            new_exp = cfg->max_exposure_lines;
+        }
+        const double gain_x = next_ev / static_cast<double>(new_exp);
+        const int32_t gq8 = static_cast<int32_t>(std::lround(gain_x * 256.0));
+        new_gain = static_cast<uint16_t>(std::clamp<int32_t>(gq8, cfg->min_gain_q8, cfg->max_gain_q8));
+    } else if (next_ev <= max_exp_at_min_gain) {
+        const double exp_f = next_ev / min_gain_x;
+        if (exp_f < 16.0) {
+            uint32_t base_exp = static_cast<uint32_t>(std::floor(exp_f));
+            base_exp = std::clamp(base_exp, cfg->min_exposure_lines, cfg->max_exposure_lines);
+            new_exp = base_exp;
+            const int32_t gq8 = static_cast<int32_t>(std::lround((next_ev / static_cast<double>(base_exp)) * 256.0));
+            new_gain = static_cast<uint16_t>(std::clamp<int32_t>(gq8, cfg->min_gain_q8, cfg->max_gain_q8));
+        } else {
+            new_exp = static_cast<uint32_t>(std::lround(exp_f));
+            new_exp = std::clamp(new_exp, cfg->min_exposure_lines, cfg->max_exposure_lines);
+            new_gain = cfg->min_gain_q8;
+        }
     } else {
         new_exp = cfg->max_exposure_lines;
         const double gain_x = next_ev / static_cast<double>(new_exp);
@@ -1609,11 +1713,16 @@ bool tb376fc_ae_update(Tb376fcAeState *ae, const Tb376fcAeConfig *cfg, uint8_t m
     return changed;
 }
 
-void tb376fc_isp_compute_focus_stats(const uint8_t *y_plane,
-                                     uint32_t out_width,
-                                     uint32_t out_height,
-                                     uint32_t y_stride,
-                                     Tb376fcIspStats *stats) {
+bool tb376fc_ae_update(Tb376fcAeState *ae, const Tb376fcAeConfig *cfg, uint8_t mean_luma) {
+    return tb376fc_ae_update_ex(ae, cfg, mean_luma, 0u);
+}
+
+void tb376fc_isp_compute_focus_stats_ex(const uint8_t *y_plane,
+                                        uint32_t out_width,
+                                        uint32_t out_height,
+                                        uint32_t y_stride,
+                                        bool full_range,
+                                        Tb376fcIspStats *stats) {
     if (!y_plane || !stats || out_width < 4u || out_height < 2u || y_stride < out_width) {
         return;
     }
@@ -1626,7 +1735,15 @@ void tb376fc_isp_compute_focus_stats(const uint8_t *y_plane,
         const uint8_t *y0 = y_plane + static_cast<size_t>(oy) * y_stride;
         accumulate_focus_pair(y0, y0 + y_stride, out_width, *stats);
     }
-    finalize_focus_score(*stats);
+    finalize_focus_score(*stats, full_range);
+}
+
+void tb376fc_isp_compute_focus_stats(const uint8_t *y_plane,
+                                     uint32_t out_width,
+                                     uint32_t out_height,
+                                     uint32_t y_stride,
+                                     Tb376fcIspStats *stats) {
+    tb376fc_isp_compute_focus_stats_ex(y_plane, out_width, out_height, y_stride, false, stats);
 }
 
 static const uint16_t kAfCoarseDacs[8] = {
@@ -1729,6 +1846,27 @@ void tb376fc_af_init(Tb376fcAfState *af, uint32_t initial_dac) {
     af->min_score = UINT32_MAX;
 }
 
+void tb376fc_af_on_format_change(Tb376fcAfState *af) {
+    if (!af) return;
+    if (af->phase == TB376FC_AF_LOCKED) {
+        // Keep current sharp focus position across live resolution/format changes
+        // (e.g. 1080p <-> 720p) and refresh lock_score at the new pixel pitch without hunting.
+        af->af_flags = static_cast<uint8_t>(af->af_flags | TB376FC_AF_FLAG_REFRESH_BASELINE);
+        af->defocus_streak = 0u;
+    } else if (af->phase == TB376FC_AF_COARSE_SWEEP || af->phase == TB376FC_AF_FINE_SWEEP) {
+        // Abort mixed-resolution sweep cleanly and restart fresh after brief settle.
+        af->phase = TB376FC_AF_WAIT_AE_STABLE;
+        af->step_idx = 0u;
+        af->settle_left = 0u;
+        af->wait_frames = 8u;
+        af->defocus_streak = 0u;
+        af->af_flags = 0u;
+        af->apply_wait = 0u;
+        af->best_score = 0u;
+        af->min_score = UINT32_MAX;
+    }
+}
+
 bool tb376fc_af_update_synced(Tb376fcAfState *af,
                               uint8_t mean_luma,
                               uint8_t target_luma,
@@ -1789,13 +1927,33 @@ bool tb376fc_af_update_synced(Tb376fcAfState *af,
                 return changed;
             }
 
-            // Build 7-step fine bracket around [max(180, best_dac - 48), min(579, best_dac + 48)] step 16.
-            const uint32_t lo = (af->best_dac > TB376FC_AF_DAC_INF + 48u)
-                ? (static_cast<uint32_t>(af->best_dac) - 48u) : TB376FC_AF_DAC_INF;
-            const uint32_t hi = (static_cast<uint32_t>(af->best_dac) + 48u < TB376FC_AF_DAC_MACRO)
-                ? (static_cast<uint32_t>(af->best_dac) + 48u) : TB376FC_AF_DAC_MACRO;
+            // Build uniform-step fine bracket with complete edge coverage:
+            //   - INF edge (180):   6 points [180..240] step 12 (covers full [180..237] gap)
+            //   - MACRO edge (579): 6 points [519..579] step 12 (covers full [522..579] gap)
+            //   - Interior (237..522): 7 points [best-42..best+42] step 14 (zero edge clip)
+            uint32_t fine_lo = TB376FC_AF_DAC_INF;
+            uint32_t fine_step = 14u;
+            uint8_t target_cnt = 7u;
+            if (af->best_dac <= TB376FC_AF_DAC_INF) {
+                fine_lo = TB376FC_AF_DAC_INF;
+                fine_step = 12u;
+                target_cnt = 6u;
+            } else if (af->best_dac >= TB376FC_AF_DAC_MACRO) {
+                fine_lo = TB376FC_AF_DAC_MACRO - 60u;
+                fine_step = 12u;
+                target_cnt = 6u;
+            } else {
+                const uint32_t raw_lo = (af->best_dac > TB376FC_AF_DAC_INF + 42u)
+                    ? (static_cast<uint32_t>(af->best_dac) - 42u) : TB376FC_AF_DAC_INF;
+                fine_lo = (raw_lo + 84u <= TB376FC_AF_DAC_MACRO)
+                    ? raw_lo : (TB376FC_AF_DAC_MACRO - 84u);
+                fine_step = 14u;
+                target_cnt = 7u;
+            }
             uint8_t cnt = 0u;
-            for (uint32_t d = lo; d <= hi && cnt < 7u; d += 16u) {
+            for (uint8_t i = 0u; i < target_cnt && cnt < 7u; ++i) {
+                const uint32_t d = fine_lo + static_cast<uint32_t>(i) * fine_step;
+                if (d > TB376FC_AF_DAC_MACRO) break;
                 af->fine_dacs[cnt] = static_cast<uint16_t>(d);
                 af->fine_scores[cnt] = 0u;
                 cnt += 1u;
@@ -1827,23 +1985,43 @@ bool tb376fc_af_update_synced(Tb376fcAfState *af,
                 return true;
             }
 
-            // Pick fine peak and refine via 3-point parabolic vertex (+/-8 DAC).
+            // Pick fine peak and refine via 3-point parabolic vertex (+/-step/2 DAC).
             uint8_t peak_i = 0u;
             for (uint8_t i = 1u; i < af->fine_count; ++i) {
                 if (af->fine_scores[i] > af->fine_scores[peak_i]) {
                     peak_i = i;
                 }
             }
+            // If scene went blank/dark/occluded mid-fine-sweep, fall back cleanly to
+            // hyperfocal LOCKED_FLAT so texture_appeared can still wake AF later!
+            if (af->fine_scores[peak_i] < 8u) {
+                af->phase = TB376FC_AF_LOCKED;
+                af->best_dac = static_cast<uint16_t>(TB376FC_AF_DAC_HYPERFOCAL);
+                af->best_score = af->fine_scores[peak_i];
+                af->lock_score = af->fine_scores[peak_i];
+                af->lock_luma = mean_luma;
+                af->cooldown_left = 45u;
+                af->defocus_streak = 0u;
+                af->af_flags = TB376FC_AF_FLAG_LOCKED_FLAT;
+                af->apply_wait = 0u;
+                const bool changed = (af->cur_dac != af->best_dac);
+                af->cur_dac = af->best_dac;
+                if (out_dac) *out_dac = af->cur_dac;
+                return changed;
+            }
             int32_t peak_dac = static_cast<int32_t>(af->fine_dacs[peak_i]);
             if (peak_i > 0u && static_cast<uint8_t>(peak_i + 1u) < af->fine_count) {
+                const int64_t step = static_cast<int64_t>(af->fine_dacs[peak_i]) -
+                                     static_cast<int64_t>(af->fine_dacs[peak_i - 1u]);
                 const int64_t sp = static_cast<int64_t>(af->fine_scores[peak_i - 1u]);
                 const int64_t sm = static_cast<int64_t>(af->fine_scores[peak_i]);
                 const int64_t sn = static_cast<int64_t>(af->fine_scores[peak_i + 1u]);
                 const int64_t denom = 2 * (2 * sm - sp - sn);
-                if (denom > 0) {
-                    const int64_t num = 16 * (sn - sp);
+                if (step > 0 && denom > 0) {
+                    const int64_t num = step * (sn - sp);
                     int64_t delta = (num >= 0) ? ((num + denom / 2) / denom) : -((-num + denom / 2) / denom);
-                    delta = std::clamp<int64_t>(delta, -8, 8);
+                    const int64_t half_step = step / 2;
+                    delta = std::clamp<int64_t>(delta, -half_step, half_step);
                     peak_dac += static_cast<int32_t>(delta);
                 }
             }
@@ -1865,6 +2043,18 @@ bool tb376fc_af_update_synced(Tb376fcAfState *af,
 
         case TB376FC_AF_LOCKED:
         default: {
+            if ((af->af_flags & TB376FC_AF_FLAG_REFRESH_BASELINE) != 0u) {
+                af->af_flags = static_cast<uint8_t>(af->af_flags & ~TB376FC_AF_FLAG_REFRESH_BASELINE);
+                af->lock_score = focus_score;
+                af->lock_luma = mean_luma;
+                af->defocus_streak = 0u;
+                if (focus_score < 8u) {
+                    af->af_flags = static_cast<uint8_t>(af->af_flags | TB376FC_AF_FLAG_LOCKED_FLAT);
+                } else {
+                    af->af_flags = static_cast<uint8_t>(af->af_flags & ~TB376FC_AF_FLAG_LOCKED_FLAT);
+                }
+                return false;
+            }
             if (af->cooldown_left > 0u) {
                 af->cooldown_left -= 1u;
                 af->defocus_streak = 0u;
@@ -1875,12 +2065,16 @@ bool tb376fc_af_update_synced(Tb376fcAfState *af,
             const bool score_drop = !lockedFlat && (af->lock_score >= 8u) &&
                 (static_cast<uint64_t>(focus_score) * 100ULL <
                  static_cast<uint64_t>(af->lock_score) * 78ULL);
+            const bool score_surge = !lockedFlat &&
+                (focus_score >= 24u) &&
+                (static_cast<uint64_t>(focus_score) * 100ULL >=
+                 static_cast<uint64_t>(af->lock_score) * 165ULL);
             const bool texture_appeared = lockedFlat &&
                 (focus_score >= 16u) &&
                 (static_cast<uint64_t>(focus_score) * 100ULL >=
                  static_cast<uint64_t>(af->lock_score) * 150ULL);
             const bool luma_jump = (luma_delta >= 22);
-            if (score_drop || texture_appeared || luma_jump) {
+            if (score_drop || score_surge || texture_appeared || luma_jump) {
                 af->defocus_streak += 1u;
                 if (af->defocus_streak >= 8u) {
                     return af_begin_coarse(af, out_dac);
@@ -2109,6 +2303,7 @@ void tb376fc_metal_isp_compute_3a_stats(const Tb376fcIspParams *params,
 
     const Tb376fcIspParams &p = *params;
     Tb376fcIspStats &stats = *out_stats;
+    const uint16_t bl = (p.black_level < 1000u) ? p.black_level : 0u;
     const ChannelScaleQ12 sc = compute_channel_scales(p);
     const uint32_t neutral_q12 = sc.neutral;
     const Tb376fcIspQuadCrop crop = tb376fc_isp_compute_quad_crop(
@@ -2120,7 +2315,7 @@ void tb376fc_metal_isp_compute_3a_stats(const Tb376fcIspParams *params,
         const uint16_t hi = raw_buf[base + lane];
         const uint16_t lsb = raw_buf[base + 4u];
         const uint16_t v = static_cast<uint16_t>((hi << 2u) | ((lsb >> (lane << 1u)) & 3u));
-        return sub_bl(v, p.black_level);
+        return sub_bl(v, bl);
     };
 
     const uint32_t grid_x = 32u;
@@ -2149,7 +2344,7 @@ void tb376fc_metal_isp_compute_3a_stats(const Tb376fcIspParams *params,
             const uint32_t rn = apply_scale_q12(rl, neutral_q12);
             const uint32_t gn = apply_scale_q12(gl, neutral_q12);
             const uint32_t bn = apply_scale_q12(blc, neutral_q12);
-            if (gn > 6u && (rn > 3u || bn > 3u) && rn < 900u && gn < 900u && bn < 900u) {
+            if (awb_pixel_valid(rn, gn, bn)) {
                 stats.sum_r += rn;
                 stats.sum_g += gn;
                 stats.sum_b += bn;
@@ -2158,6 +2353,9 @@ void tb376fc_metal_isp_compute_3a_stats(const Tb376fcIspParams *params,
 
             const uint8_t y_raw = y_plane[static_cast<size_t>(oy) * p.y_stride + ox];
             const uint8_t yv = p.full_range ? tb376fc_isp_luma_full_to_video(y_raw) : y_raw;
+            if (yv >= 228u) {
+                stats.highlight_samples += 1u;
+            }
             const bool cx = (ox >= (p.out_width >> 2u)) && (ox < (p.out_width - (p.out_width >> 2u)));
             if (cx && cy) {
                 stats.sum_y_center += yv;
@@ -2178,7 +2376,8 @@ void tb376fc_metal_isp_compute_3a_stats(const Tb376fcIspParams *params,
     } else {
         stats.mean_luma = 16u;
     }
-    tb376fc_isp_compute_focus_stats(y_plane, p.out_width, p.out_height, p.y_stride, &stats);
+    finalize_highlight_stats(stats);
+    tb376fc_isp_compute_focus_stats_ex(y_plane, p.out_width, p.out_height, p.y_stride, p.full_range, &stats);
 }
 
 } // extern "C"

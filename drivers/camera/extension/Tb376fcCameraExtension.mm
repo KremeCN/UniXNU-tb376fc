@@ -136,6 +136,26 @@ static CVPixelBufferPoolRef create_nv12_iosurface_pool(uint32_t width, uint32_t 
     return (rc == kCVReturnSuccess) ? pool : nullptr;
 }
 
+static uint32_t parse_antibanding_hz_env() {
+    const char *envHz = std::getenv("TB376FC_CAM_ANTIBANDING_HZ");
+    if (!envHz) return 0u;
+    if (std::strcmp(envHz, "50") == 0) return 50u;
+    if (std::strcmp(envHz, "60") == 0) return 60u;
+    return 0u;
+}
+
+static void configure_ae_for_slot(Tb376fcAeConfig *cfg, Tb376fcCamIpcSensorSlot slot, uint32_t lineTimeNs) {
+    if (!cfg) return;
+    const bool isRear = (slot == TB376FC_CAM_SLOT_REAR);
+    tb376fc_ae_default_config(cfg, isRear ? 3176u : 2532u);
+    cfg->max_gain_q8 = isRear ? 3968u : 4096u;
+    const uint32_t hz = parse_antibanding_hz_env();
+    if (hz != 0u) {
+        const uint32_t lt = (lineTimeNs > 0u) ? lineTimeNs : (isRear ? 10469u : 13083u);
+        cfg->flicker_period_lines = tb376fc_ae_flicker_period_lines(lt, hz);
+    }
+}
+
 static void attach_bt709_to_pixel_buffer(CVPixelBufferRef pb) {
     CVBufferSetAttachment(pb, kCVImageBufferColorPrimariesKey,
                           kCVImageBufferColorPrimaries_ITU_R_709_2,
@@ -367,8 +387,7 @@ static void *tb376fc_stream_worker_trampoline(void *arg);
 
     tb376fc_cam_ipc_init(&_ipc, nullptr);
     tb376fc_awb_init_for_sensor(&_awb, static_cast<uint32_t>(slot), synthetic);
-    tb376fc_ae_default_config(&_aeCfg, (slot == TB376FC_CAM_SLOT_REAR) ? 3176u : 2532u);
-    _aeCfg.max_gain_q8 = (slot == TB376FC_CAM_SLOT_REAR) ? 3968u : 4096u;
+    configure_ae_for_slot(&_aeCfg, slot, 0u);
     tb376fc_ae_init(&_ae,
                     (slot == TB376FC_CAM_SLOT_REAR) ? 3088u : 2308u,
                     (slot == TB376FC_CAM_SLOT_REAR) ? 1984u : 1024u);
@@ -641,8 +660,7 @@ static void *tb376fc_stream_worker_trampoline(void *arg);
 
     _metalIsp = tb376fc_metal_isp_create(_preferMetal);
     tb376fc_awb_init_for_sensor(&_awb, static_cast<uint32_t>(_sensorSlot), _syntheticMode);
-    tb376fc_ae_default_config(&_aeCfg, (_sensorSlot == TB376FC_CAM_SLOT_REAR) ? 3176u : 2532u);
-    _aeCfg.max_gain_q8 = (_sensorSlot == TB376FC_CAM_SLOT_REAR) ? 3968u : 4096u;
+    configure_ae_for_slot(&_aeCfg, _sensorSlot, 0u);
     tb376fc_ae_init(&_ae,
                     (_sensorSlot == TB376FC_CAM_SLOT_REAR) ? 3088u : 2308u,
                     (_sensorSlot == TB376FC_CAM_SLOT_REAR) ? 1984u : 1024u);
@@ -1003,6 +1021,8 @@ static void *tb376fc_stream_worker_trampoline(void *arg);
                 if (wantIdx < _formatCount && wantIdx != _runningFormatIndex) {
                     const StreamFormatSpec newSpec = _formatSpecs[wantIdx];
                     const bool modeChanged = (newSpec.mode_id != spec.mode_id);
+                    const bool resChanged = (newSpec.out_width != spec.out_width) ||
+                                            (newSpec.out_height != spec.out_height);
                     for (CVPixelBufferRef rpb : _retainedBuffers) {
                         if (rpb) CVPixelBufferRelease(rpb);
                     }
@@ -1052,6 +1072,10 @@ static void *tb376fc_stream_worker_trampoline(void *arg);
                             } else {
                                 resetPostOpenState(oresp, false);
                             }
+                        } else if (resChanged && _sensorSlot == TB376FC_CAM_SLOT_REAR && _afSupported) {
+                            // Live resolution switch (e.g. 1080p <-> 720p) preserves focus without
+                            // hunting while re-baselining lock_score for the new pixel pitch.
+                            tb376fc_af_on_format_change(&_af);
                         }
                         forceTimeDisc = true;
                         uvc_e2e_emitf(false, "uvc fmt_sw slot=%u idx=%lu %ux%u %s",
@@ -1312,6 +1336,10 @@ static void *tb376fc_stream_worker_trampoline(void *arg);
                 // Sync AE state to kernel's true applied exposure/gain on frame 0 or after mode switch/recovery.
                 if (needAeSync && !_usingSyntheticRuntime &&
                     meta.exposure_lines > 0u && meta.gain_x256 >= 256u) {
+                    const uint32_t abHz = parse_antibanding_hz_env();
+                    if (abHz != 0u && meta.line_time_ns > 0u) {
+                        _aeCfg.flicker_period_lines = tb376fc_ae_flicker_period_lines(meta.line_time_ns, abHz);
+                    }
                     const uint32_t syncExp = std::clamp<uint32_t>(
                         meta.exposure_lines, _aeCfg.min_exposure_lines, _aeCfg.max_exposure_lines);
                     const uint16_t syncGain = static_cast<uint16_t>(std::clamp<uint32_t>(
@@ -1329,19 +1357,35 @@ static void *tb376fc_stream_worker_trampoline(void *arg);
                 // so the one-shot AE_UPDATED flag is never missed, even across pre-ISP skips/drops).
                 if (!_usingSyntheticRuntime && !isColorBar) {
                     const bool aeApplied = tb376fc_cam_applied_latch_take_ae(&appliedLatch, meta.flags);
-                    if (tb376fc_ae_sync_can_update(&aeSync, aeApplied) &&
-                        tb376fc_ae_update(&_ae, &_aeCfg, stats.mean_luma)) {
-                        Tb376fcCamIpcAeGainResp aeResp{};
-                        if (tb376fc_cam_ipc_set_ae_gain(&_ipc, _ae.exposure_lines, _ae.gain_q8, &aeResp) == 0) {
-                            tb376fc_ae_sync_on_write(&aeSync);
-                            appliedLatch.ae_applied = false;
-                            if (aeResp.min_exposure_lines > 0u && aeResp.max_exposure_lines >= aeResp.min_exposure_lines) {
-                                _aeCfg.min_exposure_lines = aeResp.min_exposure_lines;
-                                _aeCfg.max_exposure_lines = aeResp.max_exposure_lines;
-                            }
-                            if (aeResp.min_gain_x256 >= 256u && aeResp.max_gain_x256 >= aeResp.min_gain_x256) {
-                                _aeCfg.min_gain_q8 = static_cast<uint16_t>(aeResp.min_gain_x256);
-                                _aeCfg.max_gain_q8 = static_cast<uint16_t>(aeResp.max_gain_x256);
+                    if (tb376fc_ae_sync_can_update(&aeSync, aeApplied)) {
+                        const Tb376fcAeState prevAe = _ae;
+                        if (tb376fc_ae_update_ex(&_ae, &_aeCfg, stats.mean_luma, stats.highlight_permille)) {
+                            Tb376fcCamIpcAeGainResp aeResp{};
+                            if (tb376fc_cam_ipc_set_ae_gain(&_ipc, _ae.exposure_lines, _ae.gain_q8, &aeResp) == 0) {
+                                tb376fc_ae_sync_on_write(&aeSync);
+                                appliedLatch.ae_applied = false;
+                                if (aeResp.applied_exposure_lines > 0u) {
+                                    _ae.exposure_lines = aeResp.applied_exposure_lines;
+                                }
+                                if (aeResp.applied_gain_x256 >= 256u) {
+                                    _ae.gain_q8 = static_cast<uint16_t>(aeResp.applied_gain_x256);
+                                }
+                                if (aeResp.min_exposure_lines > 0u && aeResp.max_exposure_lines >= aeResp.min_exposure_lines) {
+                                    _aeCfg.min_exposure_lines = aeResp.min_exposure_lines;
+                                    _aeCfg.max_exposure_lines = aeResp.max_exposure_lines;
+                                }
+                                if (aeResp.min_gain_x256 >= 256u && aeResp.max_gain_x256 >= aeResp.min_gain_x256) {
+                                    _aeCfg.min_gain_q8 = static_cast<uint16_t>(aeResp.min_gain_x256);
+                                    _aeCfg.max_gain_q8 = static_cast<uint16_t>(aeResp.max_gain_x256);
+                                }
+                                const uint32_t abHz = parse_antibanding_hz_env();
+                                if (abHz != 0u && aeResp.line_time_ns > 0u) {
+                                    _aeCfg.flicker_period_lines =
+                                        tb376fc_ae_flicker_period_lines(aeResp.line_time_ns, abHz);
+                                }
+                            } else {
+                                // Roll back uncommitted AE step on transient IPC failure so controller stays synced.
+                                _ae = prevAe;
                             }
                         }
                     }
@@ -1350,6 +1394,7 @@ static void *tb376fc_stream_worker_trampoline(void *arg);
                 if (_sensorSlot == TB376FC_CAM_SLOT_REAR && !_usingSyntheticRuntime && !isColorBar && _afSupported) {
                     const uint8_t prevPhase = _af.phase;
                     const bool focusApplied = tb376fc_cam_applied_latch_take_focus(&appliedLatch, meta.flags);
+                    const Tb376fcAfState prevAf = _af;
                     uint32_t nextDac = _af.cur_dac;
                     if (tb376fc_af_update_synced(&_af, stats.mean_luma, _aeCfg.target_luma,
                                                  stats.focus_score, focusApplied, &nextDac)) {
@@ -1357,6 +1402,10 @@ static void *tb376fc_stream_worker_trampoline(void *arg);
                         const int frc = tb376fc_cam_ipc_set_focus(&_ipc, nextDac, 0u, &fResp);
                         if (tb376fc_af_should_disable_on_error(frc, fResp.vcm_ready, &afConsecErrs)) {
                             _afSupported = false;
+                        } else if (frc != 0) {
+                            // Roll back transient IPC failure so AF retries cleanly on next frame without
+                            // stalling 6 frames or attributing the old lens position to nextDac.
+                            _af = prevAf;
                         }
                     }
                     if (_afSupported && prevPhase != TB376FC_AF_LOCKED && _af.phase == TB376FC_AF_LOCKED) {
@@ -1776,8 +1825,10 @@ static int run_on_device_selftest(const char *mode, uint32_t numFrames, bool pre
         const bool openCb = isSynth || (slot == TB376FC_CAM_SLOT_TPG) ||
                             ((oresp.mode.flags & TB376FC_CAM_IPC_FLAG_COLOR_BAR) != 0u);
         tb376fc_awb_init_for_sensor(&awb, static_cast<uint32_t>(slot), openCb);
-        tb376fc_ae_default_config(&aeCfg, 2400u);
-        tb376fc_ae_init(&ae, 600u, 256u);
+        configure_ae_for_slot(&aeCfg, slot, 0u);
+        tb376fc_ae_init(&ae,
+                        (slot == TB376FC_CAM_SLOT_REAR) ? 3088u : 2308u,
+                        (slot == TB376FC_CAM_SLOT_REAR) ? 1984u : 1024u);
 
         std::vector<uint8_t> synthBuf;
         const uint32_t sW = 2560u, sH = 1440u, sStride = 3200u;
@@ -1843,6 +1894,7 @@ static int run_on_device_selftest(const char *mode, uint32_t numFrames, bool pre
             ip.awb_gain_g_q8 = awb.gain_g_q8;
             ip.awb_gain_b_q8 = awb.gain_b_q8;
             ip.digital_gain_q8 = 256u;
+            ip.flip_y = (slot == TB376FC_CAM_SLOT_FRONT);
             ip.full_range = fullRange;
             tb376fc_isp_default_ccm(static_cast<uint32_t>(slot), frameCb, ip.ccm_q10, &ip.ccm_enable);
 
@@ -1877,7 +1929,7 @@ static int run_on_device_selftest(const char *mode, uint32_t numFrames, bool pre
                 if (isSynth || !frameCb) {
                     tb376fc_awb_update(&awb, &stats);
                 }
-                tb376fc_ae_update(&ae, &aeCfg, stats.mean_luma);
+                tb376fc_ae_update_ex(&ae, &aeCfg, stats.mean_luma, stats.highlight_permille);
                 if (usedGpu) gpuFrames += 1u;
 
                 CMSampleTimingInfo timing{};

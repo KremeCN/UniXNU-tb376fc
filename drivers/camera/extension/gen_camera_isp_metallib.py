@@ -71,38 +71,49 @@ class _IrBuilder:
         self.emit(f"  {b} = and i32 {shr}, 255")
         return b
 
-    def read_mipi10_bl(self, raw: str, row_off: str, rx: str, bl: str) -> str:
-        grp = self.tmp("grp")
-        lane = self.tmp("ln")
-        grp5 = self.tmp("g5")
+    def read_mipi10_pair_bl(
+        self,
+        raw: str,
+        row_off: str,
+        grp5: str,
+        lane0: str,
+        lane1: str,
+        lsh0: str,
+        lsh1: str,
+        bl: str,
+    ) -> tuple[str, str]:
+        # rx0 is always even (qx << 1), so rx0 and rx0+1 share one 5-byte MIPI RAW10 group
+        # and share a single LSB byte load (cutting RAW10 global memory loads by 25%).
         base = self.tmp("bs")
-        hi_off = self.tmp("ho")
+        hi0_off = self.tmp("ho")
+        hi1_off = self.tmp("ho")
         lsb_off = self.tmp("lo")
-        self.emit(f"  {grp} = lshr i32 {rx}, 2")
-        self.emit(f"  {lane} = and i32 {rx}, 3")
-        self.emit(f"  {grp5} = mul i32 {grp}, 5")
         self.emit(f"  {base} = add i32 {row_off}, {grp5}")
-        self.emit(f"  {hi_off} = add i32 {base}, {lane}")
+        self.emit(f"  {hi0_off} = add i32 {base}, {lane0}")
+        self.emit(f"  {hi1_off} = add i32 {base}, {lane1}")
         self.emit(f"  {lsb_off} = add i32 {base}, 4")
-        hb = self.load_u8(raw, hi_off)
+        hb0 = self.load_u8(raw, hi0_off)
+        hb1 = self.load_u8(raw, hi1_off)
         lb = self.load_u8(raw, lsb_off)
-        hb2 = self.tmp("hb2")
-        lsh = self.tmp("lsh")
-        lshr = self.tmp("lsr")
-        l2 = self.tmp("l2")
-        val = self.tmp("v10")
-        gt = self.tmp("gt")
-        diff = self.tmp("df")
-        res = self.tmp("px")
-        self.emit(f"  {hb2} = shl i32 {hb}, 2")
-        self.emit(f"  {lsh} = shl i32 {lane}, 1")
-        self.emit(f"  {lshr} = lshr i32 {lb}, {lsh}")
-        self.emit(f"  {l2} = and i32 {lshr}, 3")
-        self.emit(f"  {val} = or i32 {hb2}, {l2}")
-        self.emit(f"  {gt} = icmp ugt i32 {val}, {bl}")
-        self.emit(f"  {diff} = sub i32 {val}, {bl}")
-        self.emit(f"  {res} = select i1 {gt}, i32 {diff}, i32 0")
-        return res
+
+        out_px: list[str] = []
+        for hb, lsh in ((hb0, lsh0), (hb1, lsh1)):
+            hb2 = self.tmp("hb2")
+            lshr = self.tmp("lsr")
+            l2 = self.tmp("l2")
+            val = self.tmp("v10")
+            gt = self.tmp("gt")
+            diff = self.tmp("df")
+            res = self.tmp("px")
+            self.emit(f"  {hb2} = shl i32 {hb}, 2")
+            self.emit(f"  {lshr} = lshr i32 {lb}, {lsh}")
+            self.emit(f"  {l2} = and i32 {lshr}, 3")
+            self.emit(f"  {val} = or i32 {hb2}, {l2}")
+            self.emit(f"  {gt} = icmp ugt i32 {val}, {bl}")
+            self.emit(f"  {diff} = sub i32 {val}, {bl}")
+            self.emit(f"  {res} = select i1 {gt}, i32 {diff}, i32 0")
+            out_px.append(res)
+        return out_px[0], out_px[1]
 
     def scale_idx(self, v: str, sc: str) -> str:
         mul = self.tmp("sm")
@@ -159,44 +170,18 @@ class _IrBuilder:
         self.emit(f"  {m2} = select i1 {c2}, i32 {hi}, i32 {m1}")
         return m2
 
-    def sample_quad(self, ox: str, oy: str) -> tuple[str, str, str]:
-        mir_x = self.tmp("mx")
-        eff_x = self.tmp("ex")
-        mir_y = self.tmp("my")
-        eff_y = self.tmp("ey")
-        nx = self.tmp("nx")
-        qx0 = self.tmp("qx0")
-        qx = self.tmp("qx")
-        ny = self.tmp("ny")
-        qy0 = self.tmp("qy0")
-        qy = self.tmp("qy")
-        rx0 = self.tmp("rx0")
-        rx1 = self.tmp("rx1")
-        ry0 = self.tmp("ry0")
-        ry1 = self.tmp("ry1")
-        roff0 = self.tmp("ro0")
-        roff1 = self.tmp("ro1")
-        self.emit(f"  {mir_x} = sub i32 %owm1, {ox}")
-        self.emit(f"  {eff_x} = select i1 %use_mir, i32 {mir_x}, i32 {ox}")
-        self.emit(f"  {mir_y} = sub i32 %ohm1, {oy}")
-        self.emit(f"  {eff_y} = select i1 %use_flipy, i32 {mir_y}, i32 {oy}")
-        self.emit(f"  {nx} = mul i32 {eff_x}, %qw")
-        self.emit(f"  {qx0} = udiv i32 {nx}, %out_w")
-        self.emit(f"  {qx} = add i32 {qx0}, %crop_qx")
-        self.emit(f"  {ny} = mul i32 {eff_y}, %qh")
-        self.emit(f"  {qy0} = udiv i32 {ny}, %out_h")
-        self.emit(f"  {qy} = add i32 {qy0}, %crop_qy")
-        self.emit(f"  {rx0} = shl i32 {qx}, 1")
-        self.emit(f"  {rx1} = add i32 {rx0}, 1")
-        self.emit(f"  {ry0} = shl i32 {qy}, 1")
-        self.emit(f"  {ry1} = add i32 {ry0}, 1")
-        self.emit(f"  {roff0} = mul i32 {ry0}, %raw_stride")
-        self.emit(f"  {roff1} = mul i32 {ry1}, %raw_stride")
-
-        px00 = self.read_mipi10_bl("%raw_u32", roff0, rx0, "%bl")
-        px10 = self.read_mipi10_bl("%raw_u32", roff0, rx1, "%bl")
-        px01 = self.read_mipi10_bl("%raw_u32", roff1, rx0, "%bl")
-        px11 = self.read_mipi10_bl("%raw_u32", roff1, rx1, "%bl")
+    def sample_quad_at(
+        self,
+        roff0: str,
+        roff1: str,
+        grp5: str,
+        lane0: str,
+        lane1: str,
+        lsh0: str,
+        lsh1: str,
+    ) -> tuple[str, str, str]:
+        px00, px10 = self.read_mipi10_pair_bl("%raw_u32", roff0, grp5, lane0, lane1, lsh0, lsh1, "%bl")
+        px01, px11 = self.read_mipi10_pair_bl("%raw_u32", roff1, grp5, lane0, lane1, lsh0, lsh1, "%bl")
 
         ga0, ga1, gd1 = self.tmp("ga"), self.tmp("gb"), self.tmp("gd")
         gb0, gb1, gd2 = self.tmp("gc"), self.tmp("ge"), self.tmp("gf")
@@ -365,12 +350,32 @@ def emit_camera_isp_air_ll() -> str:
     w("  %is_b1 = icmp eq i32 %bayer, 1")
     w("  %is_b2 = icmp eq i32 %bayer, 2")
     w("  %is_b12 = or i1 %is_b1, %is_b2")
+    # Hoist row 0 & row 1 vertical quad mapping once per 4x2 tile (cuts udivs 16 -> 6).
+    w("  %mir_y0 = sub i32 %ohm1, %oy0")
+    w("  %eff_y0 = select i1 %use_flipy, i32 %mir_y0, i32 %oy0")
+    w("  %ny0 = mul i32 %eff_y0, %qh")
+    w("  %qy0_0 = udiv i32 %ny0, %out_h")
+    w("  %qy0 = add i32 %qy0_0, %crop_qy")
+    w("  %ry00 = shl i32 %qy0, 1")
+    w("  %ry01 = add i32 %ry00, 1")
+    w("  %roff00 = mul i32 %ry00, %raw_stride")
+    w("  %roff01 = mul i32 %ry01, %raw_stride")
+    w("  %mir_y1 = sub i32 %ohm1, %oy1")
+    w("  %eff_y1 = select i1 %use_flipy, i32 %mir_y1, i32 %oy1")
+    w("  %ny1 = mul i32 %eff_y1, %qh")
+    w("  %qy1_0 = udiv i32 %ny1, %out_h")
+    w("  %qy1 = add i32 %qy1_0, %crop_qy")
+    w("  %ry10 = shl i32 %qy1, 1")
+    w("  %ry11 = add i32 %ry10, 1")
+    w("  %roff10 = mul i32 %ry10, %raw_stride")
+    w("  %roff11 = mul i32 %ry11, %raw_stride")
     w("  br label %loop")
 
-    # Canonical 2-block rolled 2x4 tile loop (k = 0..7, row = k>>2, col = k&3):
-    # preserves exact 0-diff parity while keeping AIR64 bitcode compact.
+    # 4-iteration column loop (col = 0..3) processing both tile rows per iteration:
+    # shares column qx/grp5/lane across rows, shares RAW10 LSB byte across pairs,
+    # eliminates 62.5% of integer udivs and 25% of global RAW10 loads with 0-LSB parity.
     w("loop:")
-    w("  %k = phi i32 [ 0, %body ], [ %k_next, %loop_body ]")
+    w("  %col = phi i32 [ 0, %body ], [ %col_next, %loop_body ]")
     w("  %yw0 = phi i32 [ 0, %body ], [ %yw0_next, %loop_body ]")
     w("  %yw1 = phi i32 [ 0, %body ], [ %yw1_next, %loop_body ]")
     w("  %rsum0 = phi i32 [ 0, %body ], [ %rsum0_next, %loop_body ]")
@@ -379,38 +384,49 @@ def emit_camera_isp_air_ll() -> str:
     w("  %rsum1 = phi i32 [ 0, %body ], [ %rsum1_next, %loop_body ]")
     w("  %gsum1 = phi i32 [ 0, %body ], [ %gsum1_next, %loop_body ]")
     w("  %bsum1 = phi i32 [ 0, %body ], [ %bsum1_next, %loop_body ]")
-    w("  %cont = icmp ult i32 %k, 8")
+    w("  %cont = icmp ult i32 %col, 4")
     w("  br i1 %cont, label %loop_body, label %store")
 
     w("loop_body:")
-    w("  %row = lshr i32 %k, 2")
-    w("  %col = and i32 %k, 3")
     w("  %ox_cur = add i32 %ox0, %col")
-    w("  %oy_cur = add i32 %oy0, %row")
-    r8, g8, b8 = ir.sample_quad("%ox_cur", "%oy_cur")
-    yv = ir.rgb_to_y709(r8, g8, b8)
+    w("  %mir_x = sub i32 %owm1, %ox_cur")
+    w("  %eff_x = select i1 %use_mir, i32 %mir_x, i32 %ox_cur")
+    w("  %nx = mul i32 %eff_x, %qw")
+    w("  %qx0 = udiv i32 %nx, %out_w")
+    w("  %qx = add i32 %qx0, %crop_qx")
+    w("  %rx0 = shl i32 %qx, 1")
+    w("  %grp = lshr i32 %rx0, 2")
+    w("  %lane0 = and i32 %rx0, 3")
+    w("  %lane1 = or i32 %lane0, 1")
+    w("  %grp5 = mul i32 %grp, 5")
+    w("  %lsh0 = shl i32 %lane0, 1")
+    w("  %lsh1 = add i32 %lsh0, 2")
+    r0, g0, b0 = ir.sample_quad_at("%roff00", "%roff01", "%grp5", "%lane0", "%lane1", "%lsh0", "%lsh1")
+    r1, g1, b1 = ir.sample_quad_at("%roff10", "%roff11", "%grp5", "%lane0", "%lane1", "%lsh0", "%lsh1")
+    yv0 = ir.rgb_to_y709(r0, g0, b0)
+    yv1 = ir.rgb_to_y709(r1, g1, b1)
     w("  %ysh = shl i32 %col, 3")
-    w(f"  %ys = shl i32 {yv}, %ysh")
-    w("  %is_r0 = icmp eq i32 %row, 0")
-    w("  %yw0_or = or i32 %yw0, %ys")
-    w("  %yw0_next = select i1 %is_r0, i32 %yw0_or, i32 %yw0")
-    w("  %yw1_or = or i32 %yw1, %ys")
-    w("  %yw1_next = select i1 %is_r0, i32 %yw1, i32 %yw1_or")
-    w("  %qbit = and i32 %col, 2")
-    w("  %is_q0 = icmp eq i32 %qbit, 0")
-    w(f"  %r0_add = add i32 %rsum0, {r8}")
-    w(f"  %g0_add = add i32 %gsum0, {g8}")
-    w(f"  %b0_add = add i32 %bsum0, {b8}")
-    w(f"  %r1_add = add i32 %rsum1, {r8}")
-    w(f"  %g1_add = add i32 %gsum1, {g8}")
-    w(f"  %b1_add = add i32 %bsum1, {b8}")
+    w(f"  %ys0 = shl i32 {yv0}, %ysh")
+    w(f"  %ys1 = shl i32 {yv1}, %ysh")
+    w("  %yw0_next = or i32 %yw0, %ys0")
+    w("  %yw1_next = or i32 %yw1, %ys1")
+    w(f"  %rc = add i32 {r0}, {r1}")
+    w(f"  %gc = add i32 {g0}, {g1}")
+    w(f"  %bc = add i32 {b0}, {b1}")
+    w("  %is_q0 = icmp ult i32 %col, 2")
+    w("  %r0_add = add i32 %rsum0, %rc")
+    w("  %g0_add = add i32 %gsum0, %gc")
+    w("  %b0_add = add i32 %bsum0, %bc")
+    w("  %r1_add = add i32 %rsum1, %rc")
+    w("  %g1_add = add i32 %gsum1, %gc")
+    w("  %b1_add = add i32 %bsum1, %bc")
     w("  %rsum0_next = select i1 %is_q0, i32 %r0_add, i32 %rsum0")
     w("  %gsum0_next = select i1 %is_q0, i32 %g0_add, i32 %gsum0")
     w("  %bsum0_next = select i1 %is_q0, i32 %b0_add, i32 %bsum0")
     w("  %rsum1_next = select i1 %is_q0, i32 %rsum1, i32 %r1_add")
     w("  %gsum1_next = select i1 %is_q0, i32 %gsum1, i32 %g1_add")
     w("  %bsum1_next = select i1 %is_q0, i32 %bsum1, i32 %b1_add")
-    w("  %k_next = add i32 %k, 1")
+    w("  %col_next = add i32 %col, 1")
     w("  br label %loop")
 
     w("store:")

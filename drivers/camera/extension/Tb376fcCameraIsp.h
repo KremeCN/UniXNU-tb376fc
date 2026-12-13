@@ -71,9 +71,12 @@ typedef struct Tb376fcIspStats {
     uint8_t  used_malvar;  // 1 if Malvar 5x5 ran, 0 if 2x2 quad
     uint8_t  reserved;
 
-    uint64_t focus_energy;  // Squared step-2 Brenner + vertical gradient sum over center 25% ROI
-    uint32_t focus_samples; // Number of center-ROI gradient samples accumulated
-    uint32_t focus_score;   // AE-decoupled luma-normalized Q8 sharpness score
+    uint64_t focus_energy;       // Squared step-2 Brenner + vertical gradient sum over center 25% ROI
+    uint32_t focus_samples;      // Number of center-ROI gradient samples accumulated
+    uint32_t focus_score;        // AE-decoupled video-range-normalized Q8 sharpness score
+    uint32_t highlight_samples;  // Clipped/near-clipped luma samples (video Y >= 228)
+    uint16_t highlight_permille; // Highlight-clipped share in permille [0..1000]
+    uint16_t reserved_hl;
 } Tb376fcIspStats;
 
 typedef struct Tb376fcAwbState {
@@ -84,12 +87,13 @@ typedef struct Tb376fcAwbState {
 } Tb376fcAwbState;
 
 typedef struct Tb376fcAeConfig {
-    uint8_t  target_luma;         // Default 118 (mid-gray BT.709 video range)
-    uint8_t  deadband;            // Default 6 (+/- luma tolerance)
-    uint16_t min_gain_q8;         // Default 256 (1.0x)
-    uint16_t max_gain_q8;         // Default 4096 (16.0x)
-    uint32_t min_exposure_lines;  // Default 4
-    uint32_t max_exposure_lines;  // Default 2400 (GC08A8) / 3100 (OV13B10)
+    uint8_t  target_luma;          // Default 118 (mid-gray BT.709 video range)
+    uint8_t  deadband;             // Default 6 (+/- luma tolerance)
+    uint16_t min_gain_q8;          // Default 256 (1.0x)
+    uint16_t max_gain_q8;          // Default 4096 (16.0x)
+    uint32_t min_exposure_lines;   // Default 4
+    uint32_t max_exposure_lines;   // Default 2400 (GC08A8) / 3100 (OV13B10)
+    uint32_t flicker_period_lines; // Optional 50/60 Hz half-cycle in lines (0 = disabled)
 } Tb376fcAeConfig;
 
 typedef struct Tb376fcAeState {
@@ -128,10 +132,11 @@ typedef enum Tb376fcAfPhase {
     TB376FC_AF_LOCKED         = 3,
 } Tb376fcAfPhase;
 
-#define TB376FC_AF_FLAG_AWAITING_APPLY UINT8_C(1u << 0)
-#define TB376FC_AF_FLAG_LOCKED_FLAT    UINT8_C(1u << 1)
-#define TB376FC_AF_MAX_APPLY_WAIT      UINT8_C(6)
-#define TB376FC_AF_MAX_CONSEC_ERRS     UINT32_C(5)
+#define TB376FC_AF_FLAG_AWAITING_APPLY   UINT8_C(1u << 0)
+#define TB376FC_AF_FLAG_LOCKED_FLAT      UINT8_C(1u << 1)
+#define TB376FC_AF_FLAG_REFRESH_BASELINE UINT8_C(1u << 2)
+#define TB376FC_AF_MAX_APPLY_WAIT        UINT8_C(6)
+#define TB376FC_AF_MAX_CONSEC_ERRS       UINT32_C(5)
 
 typedef struct Tb376fcAfState {
     uint8_t  phase;          // Tb376fcAfPhase
@@ -254,7 +259,12 @@ void tb376fc_isp_default_ccm(uint32_t sensor_slot,
 // Initialize / update Center-Weighted Luma AE PI controller.
 // Returns true if exposure_lines or gain_q8 changed and should be pushed via SetAeGain.
 void tb376fc_ae_default_config(Tb376fcAeConfig *cfg, uint32_t max_exposure_lines);
+uint32_t tb376fc_ae_flicker_period_lines(uint32_t line_time_ns, uint32_t mains_hz);
 void tb376fc_ae_init(Tb376fcAeState *ae, uint32_t initial_exposure, uint16_t initial_gain_q8);
+bool tb376fc_ae_update_ex(Tb376fcAeState *ae,
+                          const Tb376fcAeConfig *cfg,
+                          uint8_t mean_luma,
+                          uint16_t highlight_permille);
 bool tb376fc_ae_update(Tb376fcAeState *ae, const Tb376fcAeConfig *cfg, uint8_t mean_luma);
 void tb376fc_ae_sync_init(Tb376fcAeSyncState *sync);
 void tb376fc_ae_sync_on_write(Tb376fcAeSyncState *sync);
@@ -262,6 +272,12 @@ bool tb376fc_ae_sync_can_update(Tb376fcAeSyncState *sync, bool ae_applied_flag);
 
 // Compute center-25% ROI step-2 Brenner + vertical sharpness stats on an NV12 Y plane
 // (used by Metal GPU path for bit-exact parity with the L1d-hot CPU/NEON stripe path).
+void tb376fc_isp_compute_focus_stats_ex(const uint8_t *y_plane,
+                                        uint32_t out_width,
+                                        uint32_t out_height,
+                                        uint32_t y_stride,
+                                        bool full_range,
+                                        Tb376fcIspStats *stats);
 void tb376fc_isp_compute_focus_stats(const uint8_t *y_plane,
                                      uint32_t out_width,
                                      uint32_t out_height,
@@ -271,6 +287,7 @@ void tb376fc_isp_compute_focus_stats(const uint8_t *y_plane,
 // Initialize / update Rear OV13B10 Contrast-AF state machine (GT9772 VCM).
 // Returns true when a new DAC has been selected in *out_dac and should be sent via SetFocus.
 void tb376fc_af_init(Tb376fcAfState *af, uint32_t initial_dac);
+void tb376fc_af_on_format_change(Tb376fcAfState *af);
 bool tb376fc_af_update_synced(Tb376fcAfState *af,
                               uint8_t mean_luma,
                               uint8_t target_luma,

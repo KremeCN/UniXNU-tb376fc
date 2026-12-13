@@ -5262,6 +5262,42 @@ extern "C" int tb376fc_cam_ipc_resolve_mode(
     return TB376FC_CAM_OK;
 }
 
+extern "C" void tb376fc_cam_ipc_default_ae_for_slot(
+    uint32_t sensor_slot,
+    uint32_t *out_exp_lines,
+    uint32_t *out_gain_x256) {
+    uint32_t exp  = TB376FC_CAM_GC08A8_DEFAULT_EXP;
+    uint32_t gain = TB376FC_CAM_GC08A8_DEFAULT_GAIN;
+    if (sensor_slot == TB376FC_CAM_SLOT_REAR) {
+        exp  = TB376FC_CAM_OV13B10_DEFAULT_EXP;
+        gain = TB376FC_CAM_OV13B10_DEFAULT_GAIN;
+    } else if (sensor_slot == TB376FC_CAM_SLOT_TPG) {
+        exp  = 480U;
+        gain = 256U;
+    }
+    if (out_exp_lines) {
+        *out_exp_lines = exp;
+    }
+    if (out_gain_x256) {
+        *out_gain_x256 = gain;
+    }
+}
+
+extern "C" void tb376fc_cam_ipc_stage_pending_ae(
+    const Tb376fcCamIpcAeGainResp *clamped,
+    uint32_t req_flags,
+    Tb376fcCamIpcAeGainReq *out_pending) {
+    if (!clamped || !out_pending) {
+        return;
+    }
+    tb376fc_cam_zero_volatile(out_pending, sizeof(*out_pending));
+    out_pending->abi_version    = TB376FC_CAM_IPC_ABI_VERSION;
+    out_pending->exposure_lines = clamped->applied_exposure_lines;
+    out_pending->exposure_us    = 0U;
+    out_pending->gain_x256      = clamped->applied_gain_x256;
+    out_pending->flags          = req_flags;
+}
+
 extern "C" int tb376fc_cam_ipc_clamp_ae_gain(
     uint32_t sensor_slot,
     uint32_t cur_exp_lines,

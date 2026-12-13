@@ -1984,16 +1984,22 @@ IOReturn Tb376fcCameraUserClient::externalMethod(
             return kIOReturnBusy;
         }
         const uint32_t slot = rt->streamActive ? rt->stream.mode.sensor_slot : rt->stagedMode.sensor_slot;
-        const uint32_t curExp = rt->streamActive
-            ? __atomic_load_n(&rt->stream.cur_exposure_lines, __ATOMIC_ACQUIRE)
-            : TB376FC_CAM_GC08A8_DEFAULT_EXP;
-        const uint32_t curGain = rt->streamActive
-            ? __atomic_load_n(&rt->stream.cur_gain_x256, __ATOMIC_ACQUIRE)
-            : TB376FC_CAM_GC08A8_DEFAULT_GAIN;
+        uint32_t curExp = 0U;
+        uint32_t curGain = 0U;
+        if (rt->streamActive) {
+            curExp = rt->pendingAeValid
+                ? rt->pendingAe.exposure_lines
+                : __atomic_load_n(&rt->stream.cur_exposure_lines, __ATOMIC_ACQUIRE);
+            curGain = rt->pendingAeValid
+                ? rt->pendingAe.gain_x256
+                : __atomic_load_n(&rt->stream.cur_gain_x256, __ATOMIC_ACQUIRE);
+        } else {
+            tb376fc_cam_ipc_default_ae_for_slot(slot, &curExp, &curGain);
+        }
         const uint32_t vts = rt->streamActive ? rt->stream.vts_lines : 0U;
         const int crc = tb376fc_cam_ipc_clamp_ae_gain(slot, curExp, curGain, vts, &req, &resp);
         if (crc == TB376FC_CAM_OK && rt->streamActive && rt->ownerClientId == clientId_) {
-            camXnuCopy(&rt->pendingAe, &req, sizeof(req));
+            tb376fc_cam_ipc_stage_pending_ae(&resp, req.flags, &rt->pendingAe);
             rt->pendingAeValid = true;
             tb376fc_cam_stream_touch_activity(&rt->hwOps, &rt->stream);
         }

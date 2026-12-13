@@ -24,53 +24,49 @@ static inline uint load_u8(device const uint *buf, uint byte_off) {
     return (word >> ((byte_off & 3u) << 3u)) & 0xffu;
 }
 
-static inline uint read_raw_px(device const uint *raw_u32,
-                               uint raw_stride,
-                               uint raw_packing,
-                               uint rx,
-                               uint ry,
-                               uint black_level) {
-    uint val = 0u;
+static inline uint2 read_raw_pair(device const uint *raw_u32,
+                                  uint row_off,
+                                  uint raw_packing,
+                                  uint rx0,
+                                  uint grp5,
+                                  uint lane0,
+                                  uint black_level) {
+    uint v0 = 0u, v1 = 0u;
     if (raw_packing != 0u) {
-        uint off = ry * raw_stride + rx * 2u;
-        uint lo = load_u8(raw_u32, off);
-        uint hi = load_u8(raw_u32, off + 1u);
-        val = ((hi << 8u) | lo) & 0x3ffu;
+        uint off0 = row_off + rx0 * 2u;
+        v0 = ((load_u8(raw_u32, off0 + 1u) << 8u) | load_u8(raw_u32, off0)) & 0x3ffu;
+        v1 = ((load_u8(raw_u32, off0 + 3u) << 8u) | load_u8(raw_u32, off0 + 2u)) & 0x3ffu;
     } else {
-        uint grp = rx >> 2u;
-        uint lane = rx & 3u;
-        uint base = ry * raw_stride + grp * 5u;
-        uint hi = load_u8(raw_u32, base + lane);
+        // rx0 is always even (qx << 1), so rx0 and rx0+1 share one 5-byte MIPI RAW10 group & LSB byte.
+        uint base = row_off + grp5;
+        uint hi0 = load_u8(raw_u32, base + lane0);
+        uint hi1 = load_u8(raw_u32, base + (lane0 | 1u));
         uint lsb = load_u8(raw_u32, base + 4u);
-        val = (hi << 2u) | ((lsb >> (lane << 1u)) & 3u);
+        uint sh0 = lane0 << 1u;
+        v0 = (hi0 << 2u) | ((lsb >> sh0) & 3u);
+        v1 = (hi1 << 2u) | ((lsb >> (sh0 + 2u)) & 3u);
     }
-    return (val > black_level) ? (val - black_level) : 0u;
+    return uint2((v0 > black_level) ? (v0 - black_level) : 0u,
+                 (v1 > black_level) ? (v1 - black_level) : 0u);
 }
 
 static inline uint3 sample_quad_srgb8(device const uint *raw_u32,
                                       device const uint *srgb_lut,
                                       constant Tb376fcMetalIspUniforms &u,
-                                      uint ox,
-                                      uint oy) {
-    uint raw_w = u.raw_cfg.x;
-    uint raw_h = u.raw_cfg.y;
-    uint raw_stride = u.raw_cfg.z;
+                                      uint roff0,
+                                      uint roff1,
+                                      uint rx0,
+                                      uint grp5,
+                                      uint lane0) {
     uint bayer = u.raw_cfg.w;
-    uint out_w = u.out_cfg.x;
-    uint out_h = u.out_cfg.y;
     uint bl = u.isp_cfg.x;
-    uint eff_ox = (u.flags.x != 0u) ? (out_w - 1u - ox) : ox;
-    uint eff_oy = (u.ccm_cfg.y != 0u) ? (out_h - 1u - oy) : oy;
 
-    uint qx = u.flags.z + (eff_ox * (raw_w >> 1u)) / out_w;
-    uint qy = u.flags.w + (eff_oy * (raw_h >> 1u)) / out_h;
-    uint rx = qx << 1u;
-    uint ry = qy << 1u;
-
-    uint px00 = read_raw_px(raw_u32, raw_stride, u.flags.y, rx,      ry,      bl);
-    uint px10 = read_raw_px(raw_u32, raw_stride, u.flags.y, rx + 1u, ry,      bl);
-    uint px01 = read_raw_px(raw_u32, raw_stride, u.flags.y, rx,      ry + 1u, bl);
-    uint px11 = read_raw_px(raw_u32, raw_stride, u.flags.y, rx + 1u, ry + 1u, bl);
+    uint2 top = read_raw_pair(raw_u32, roff0, u.flags.y, rx0, grp5, lane0, bl);
+    uint2 bot = read_raw_pair(raw_u32, roff1, u.flags.y, rx0, grp5, lane0, bl);
+    uint px00 = top.x;
+    uint px10 = top.y;
+    uint px01 = bot.x;
+    uint px11 = bot.y;
 
     uint rl = 0u, gl = 0u, bl_c = 0u;
     if (bayer == 0u) {        // RGGB
@@ -135,29 +131,46 @@ kernel void cs_raw10_to_nv12(device const uint *raw_u32 [[buffer(0)]],
     }
 
     const bool full_range = (u.ccm_cfg.z != 0u);
+    const uint qw = u.raw_cfg.x >> 1u;
+    const uint qh = u.raw_cfg.y >> 1u;
+    const uint raw_stride = u.raw_cfg.z;
+    const uint out_w = u.out_cfg.x;
+    const uint out_h = u.out_cfg.y;
 
-    uint3 c00 = sample_quad_srgb8(raw_u32, srgb_lut, u, ox + 0u, oy + 0u);
-    uint3 c01 = sample_quad_srgb8(raw_u32, srgb_lut, u, ox + 1u, oy + 0u);
-    uint3 c02 = sample_quad_srgb8(raw_u32, srgb_lut, u, ox + 2u, oy + 0u);
-    uint3 c03 = sample_quad_srgb8(raw_u32, srgb_lut, u, ox + 3u, oy + 0u);
+    // Hoist vertical row mapping once per 4x2 tile (2 udivs instead of 8).
+    const uint eff_y0 = (u.ccm_cfg.y != 0u) ? (out_h - 1u - oy) : oy;
+    const uint eff_y1 = (u.ccm_cfg.y != 0u) ? (out_h - 2u - oy) : (oy + 1u);
+    const uint qy0 = u.flags.w + (eff_y0 * qh) / out_h;
+    const uint qy1 = u.flags.w + (eff_y1 * qh) / out_h;
+    const uint roff00 = (qy0 << 1u) * raw_stride;
+    const uint roff01 = ((qy0 << 1u) + 1u) * raw_stride;
+    const uint roff10 = (qy1 << 1u) * raw_stride;
+    const uint roff11 = ((qy1 << 1u) + 1u) * raw_stride;
 
-    uint3 c10 = sample_quad_srgb8(raw_u32, srgb_lut, u, ox + 0u, oy + 1u);
-    uint3 c11 = sample_quad_srgb8(raw_u32, srgb_lut, u, ox + 1u, oy + 1u);
-    uint3 c12 = sample_quad_srgb8(raw_u32, srgb_lut, u, ox + 2u, oy + 1u);
-    uint3 c13 = sample_quad_srgb8(raw_u32, srgb_lut, u, ox + 3u, oy + 1u);
+    uint y0_word = 0u;
+    uint y1_word = 0u;
+    uint3 sum0 = uint3(0u);
+    uint3 sum1 = uint3(0u);
+    for (uint col = 0u; col < 4u; ++col) {
+        const uint eff_x = (u.flags.x != 0u) ? (out_w - 1u - (ox + col)) : (ox + col);
+        const uint qx = u.flags.z + (eff_x * qw) / out_w;
+        const uint rx0 = qx << 1u;
+        const uint grp5 = (rx0 >> 2u) * 5u;
+        const uint lane0 = rx0 & 3u;
 
-    uint y0_word = rgb_to_y709(c00, full_range)
-                 | (rgb_to_y709(c01, full_range) << 8u)
-                 | (rgb_to_y709(c02, full_range) << 16u)
-                 | (rgb_to_y709(c03, full_range) << 24u);
+        uint3 c0 = sample_quad_srgb8(raw_u32, srgb_lut, u, roff00, roff01, rx0, grp5, lane0);
+        uint3 c1 = sample_quad_srgb8(raw_u32, srgb_lut, u, roff10, roff11, rx0, grp5, lane0);
+        y0_word |= (rgb_to_y709(c0, full_range) << (col << 3u));
+        y1_word |= (rgb_to_y709(c1, full_range) << (col << 3u));
+        if (col < 2u) {
+            sum0 += c0 + c1;
+        } else {
+            sum1 += c0 + c1;
+        }
+    }
 
-    uint y1_word = rgb_to_y709(c10, full_range)
-                 | (rgb_to_y709(c11, full_range) << 8u)
-                 | (rgb_to_y709(c12, full_range) << 16u)
-                 | (rgb_to_y709(c13, full_range) << 24u);
-
-    uint3 avg0 = (c00 + c01 + c10 + c11 + uint3(2u)) >> 2u;
-    uint3 avg1 = (c02 + c03 + c12 + c13 + uint3(2u)) >> 2u;
+    uint3 avg0 = (sum0 + uint3(2u)) >> 2u;
+    uint3 avg1 = (sum1 + uint3(2u)) >> 2u;
     uint2 uv0 = rgb_to_cbcr709(avg0, full_range);
     uint2 uv1 = rgb_to_cbcr709(avg1, full_range);
 
