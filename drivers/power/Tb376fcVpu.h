@@ -711,6 +711,19 @@ typedef struct Tb376fcVpuFwUploadState {
 #define TB376FC_VPU_SERVICE_NAME               "Tb376fcIrisVpuService"
 #define TB376FC_VPU_USERCLIENT_NAME            "Tb376fcIrisVpuUserClient"
 
+/* Comma-separated NativeSandboxGrantProcess allowlist (16-char proc_selfname parity) */
+#define TB376FC_VPU_SANDBOX_GRANT_PROCESSES \
+    "videocodecd,mediaserverd,mediaplaybackd,cameracaptured,avconferenced," \
+    "VTDecoderXPCServ,VTEncoderXPCServ,deferredmediad,airplayd,codecctl," \
+    "MobileSafari,com.apple.WebKit,SafariViewServic,Photos,MobileSlideShow," \
+    "PhotosUIService,PhotosViewServic,Camera,TV,AppleTV,QuickLookSatelli," \
+    "Preview,FaceTime,PhotoBooth,Photo Booth,mediaanalysisd"
+
+/* IOUserClient clientMemoryForType() memory types & bitstream input limits */
+#define TB376FC_VPU_UC_MEM_TYPE_OUTPUT         UINT32_C(1)
+#define TB376FC_VPU_NAL_DMA_MIN_BYTES          UINT32_C(524288)  /* 512 KiB initial staging */
+#define TB376FC_VPU_MAX_NAL_BYTES              UINT32_C(2097152) /* 2 MiB max single AU */
+
 typedef enum Tb376fcVpuUcSelector {
     TB376FC_VPU_UC_GET_CAPS_AND_STATUS = 0,
     TB376FC_VPU_UC_BOOT_FIRMWARE = 1,
@@ -719,7 +732,8 @@ typedef enum Tb376fcVpuUcSelector {
     TB376FC_VPU_UC_DRAIN_AND_DESTROY_SESSION = 4,
     TB376FC_VPU_UC_SHUTDOWN_VPU = 5,
     TB376FC_VPU_UC_LOAD_FW = 6,
-    TB376FC_VPU_UC_SELECTOR_COUNT = 7
+    TB376FC_VPU_UC_GET_OUTPUT_INFO = 7,
+    TB376FC_VPU_UC_SELECTOR_COUNT = 8
 } Tb376fcVpuUcSelector;
 
 #define TB376FC_VPU_CAPS_CODEC_H264            (UINT32_C(1) << 0)
@@ -730,6 +744,8 @@ typedef enum Tb376fcVpuUcSelector {
 #define TB376FC_VPU_CAPS_FMT_NV12_UBWC         (UINT32_C(1) << 9)
 #define TB376FC_VPU_CAPS_UFS_FW_AVAILABLE      (UINT32_C(1) << 16)
 #define TB376FC_VPU_CAPS_STAGED_FW_READY       (UINT32_C(1) << 17)
+#define TB376FC_VPU_CAPS_MAPPED_OUTPUT         (UINT32_C(1) << 18)
+#define TB376FC_VPU_CAPS_OOB_INPUT             (UINT32_C(1) << 19)
 
 typedef struct Tb376fcVpuCapsStatus {
     uint32_t abi_version;
@@ -792,6 +808,23 @@ typedef struct Tb376fcVpuDecodeResult {
     uint32_t flags;
     uint32_t psc_changed;
 } Tb376fcVpuDecodeResult;
+
+typedef struct Tb376fcVpuOutputInfo {
+    uint32_t session_id;
+    uint32_t map_generation;
+    uint32_t map_bytes;
+    uint32_t width;
+    uint32_t height;
+    uint32_t color_format;
+    uint32_t y_stride;
+    uint32_t uv_stride;
+    uint64_t y_offset;
+    uint64_t uv_offset;
+    uint64_t bytes_written;
+    uint64_t pts_ns;
+    uint32_t flags;
+    uint32_t psc_changed;
+} Tb376fcVpuOutputInfo;
 
 #define TB376FC_VPU_ABI_VERSION                UINT32_C(0x00010001)
 
@@ -1000,13 +1033,51 @@ int tb376fc_iris_vpu_nv12_ubwc_tile_to_linear(
     uint32_t width,
     uint32_t height);
 
-/* Annex-B NAL scanner helper (H.264 / HEVC) */
+/* Annex-B NAL scanner & VideoToolbox AVCC/HVCC / '420v' bridge helpers */
 int tb376fc_iris_vpu_validate_annexb(
     uint32_t codec,
     const uint8_t *nal_buf,
     size_t nal_bytes,
     bool *out_has_idr,
     uint32_t *out_nal_count);
+int tb376fc_iris_vpu_append_annexb_nal(
+    const uint8_t *nal_payload,
+    size_t nal_bytes,
+    uint8_t *out_buf,
+    size_t out_cap,
+    size_t *io_offset);
+int tb376fc_iris_vpu_avcc_to_annexb(
+    uint32_t codec,
+    const uint8_t *param_sets_annexb,
+    size_t param_sets_bytes,
+    const uint8_t *sample_buf,
+    size_t sample_bytes,
+    uint32_t length_size,
+    uint8_t *out_buf,
+    size_t out_cap,
+    size_t *out_written,
+    bool *out_has_idr,
+    uint32_t *out_nal_count);
+int tb376fc_iris_vpu_copy_nv12_to_420v_planes(
+    const uint8_t *src_buf,
+    size_t src_bytes,
+    uint64_t src_y_offset,
+    uint32_t src_y_stride,
+    uint64_t src_uv_offset,
+    uint32_t src_uv_stride,
+    uint32_t width,
+    uint32_t height,
+    uint8_t *dst_y,
+    size_t dst_y_bytes,
+    uint32_t dst_y_stride,
+    uint8_t *dst_uv,
+    size_t dst_uv_bytes,
+    uint32_t dst_uv_stride);
+bool tb376fc_iris_vpu_420v_is_zerocopy_compatible(
+    const Tb376fcVpu420vPlaneDesc *desc);
+bool tb376fc_iris_vpu_sandbox_grant_allows_proc(
+    const char *grant_list,
+    const char *proc_name);
 
 /* Master Iris 3.3 controller lifecycle */
 int tb376fc_iris_vpu_ctrl_init(

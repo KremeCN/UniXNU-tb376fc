@@ -1085,6 +1085,258 @@ static void testSuite8ConcurrencyCloseRecoveryAndMultiPsc() {
     tb376fc_iris_vpu_ctrl_set_dpb_ops(nullptr);
 }
 
+static void testSuite9VideoToolboxBridgeHelpers() {
+    /* 1. Annex-B NAL append + AVCC (H.264) -> Annex-B conversion */
+    const uint8_t sps[] = {0x67, 0x42, 0xc0, 0x1e, 0xda, 0x08};
+    const uint8_t pps[] = {0x68, 0xce, 0x0f, 0x2c};
+    const uint8_t idr[] = {0x65, 0x88, 0x84, 0x19, 0xc4};
+    const uint8_t nonIdr[] = {0x41, 0x9a, 0x01, 0x02};
+
+    uint8_t psBuf[64]{};
+    size_t psPos = 0u;
+    assert(tb376fc_iris_vpu_append_annexb_nal(sps, sizeof(sps), psBuf, sizeof(psBuf), &psPos) == TB376FC_VPU_OK);
+    assert(tb376fc_iris_vpu_append_annexb_nal(pps, sizeof(pps), psBuf, sizeof(psBuf), &psPos) == TB376FC_VPU_OK);
+    assert(psPos == (4u + sizeof(sps) + 4u + sizeof(pps)));
+    assert(tb376fc_iris_vpu_append_annexb_nal(sps, sizeof(sps), psBuf, psPos + 3u, &psPos) == TB376FC_VPU_ERR_BOUNDS);
+    assert(tb376fc_iris_vpu_append_annexb_nal(nullptr, 4u, psBuf, sizeof(psBuf), &psPos) == TB376FC_VPU_ERR_ARG);
+    assert(tb376fc_iris_vpu_append_annexb_nal(sps, 0u, psBuf, sizeof(psBuf), &psPos) == TB376FC_VPU_ERR_ARG);
+
+    /* 4-byte AVCC sample containing IDR + non-IDR */
+    std::vector<uint8_t> avcc4;
+    avcc4.insert(avcc4.end(), {0x00, 0x00, 0x00, static_cast<uint8_t>(sizeof(idr))});
+    avcc4.insert(avcc4.end(), idr, idr + sizeof(idr));
+    avcc4.insert(avcc4.end(), {0x00, 0x00, 0x00, static_cast<uint8_t>(sizeof(nonIdr))});
+    avcc4.insert(avcc4.end(), nonIdr, nonIdr + sizeof(nonIdr));
+
+    uint8_t annexOut[128]{};
+    size_t written = 0u;
+    bool hasIdr = false;
+    uint32_t nalCount = 0u;
+    assert(tb376fc_iris_vpu_avcc_to_annexb(
+               TB376FC_VPU_CODEC_H264, psBuf, psPos, avcc4.data(), avcc4.size(), 4u,
+               annexOut, sizeof(annexOut), &written, &hasIdr, &nalCount) == TB376FC_VPU_OK);
+    assert(written == psPos + 4u + sizeof(idr) + 4u + sizeof(nonIdr));
+    assert(hasIdr && nalCount == 4u);
+    bool valIdr = false;
+    uint32_t valCount = 0u;
+    assert(tb376fc_iris_vpu_validate_annexb(
+               TB376FC_VPU_CODEC_H264, annexOut, written, &valIdr, &valCount) == TB376FC_VPU_OK);
+    assert(valIdr && valCount == 4u);
+
+    /* 2-byte and 1-byte AVCC non-IDR */
+    std::vector<uint8_t> avcc2{0x00, static_cast<uint8_t>(sizeof(nonIdr))};
+    avcc2.insert(avcc2.end(), nonIdr, nonIdr + sizeof(nonIdr));
+    assert(tb376fc_iris_vpu_avcc_to_annexb(
+               TB376FC_VPU_CODEC_H264, nullptr, 0u, avcc2.data(), avcc2.size(), 2u,
+               annexOut, sizeof(annexOut), &written, &hasIdr, &nalCount) == TB376FC_VPU_OK);
+    assert(!hasIdr && nalCount == 1u && written == 4u + sizeof(nonIdr));
+
+    std::vector<uint8_t> avcc1{static_cast<uint8_t>(sizeof(nonIdr))};
+    avcc1.insert(avcc1.end(), nonIdr, nonIdr + sizeof(nonIdr));
+    assert(tb376fc_iris_vpu_avcc_to_annexb(
+               TB376FC_VPU_CODEC_H264, nullptr, 0u, avcc1.data(), avcc1.size(), 1u,
+               annexOut, sizeof(annexOut), &written, &hasIdr, &nalCount) == TB376FC_VPU_OK);
+    assert(!hasIdr && nalCount == 1u && written == 4u + sizeof(nonIdr));
+
+    /* 2. HEVC HVCC -> Annex-B (VPS + SPS + PPS + IDR_W_RADL / CRA_NUT) */
+    const uint8_t hevcVps[] = {0x40, 0x01, 0x0c, 0x01};
+    const uint8_t hevcSps[] = {0x42, 0x01, 0x01, 0x01};
+    const uint8_t hevcPps[] = {0x44, 0x01, 0xc0, 0xf2};
+    const uint8_t hevcIdr[] = {0x26, 0x01, 0xaf, 0x08, 0x10}; /* NAL type 19 = IDR_W_RADL */
+    const uint8_t hevcCra[] = {0x2a, 0x01, 0x55, 0xaa};       /* NAL type 21 = CRA_NUT */
+    uint8_t hevcPs[64]{};
+    size_t hevcPsPos = 0u;
+    assert(tb376fc_iris_vpu_append_annexb_nal(hevcVps, sizeof(hevcVps), hevcPs, sizeof(hevcPs), &hevcPsPos) == TB376FC_VPU_OK);
+    assert(tb376fc_iris_vpu_append_annexb_nal(hevcSps, sizeof(hevcSps), hevcPs, sizeof(hevcPs), &hevcPsPos) == TB376FC_VPU_OK);
+    assert(tb376fc_iris_vpu_append_annexb_nal(hevcPps, sizeof(hevcPps), hevcPs, sizeof(hevcPs), &hevcPsPos) == TB376FC_VPU_OK);
+    std::vector<uint8_t> hvcc4{0x00, 0x00, 0x00, static_cast<uint8_t>(sizeof(hevcIdr))};
+    hvcc4.insert(hvcc4.end(), hevcIdr, hevcIdr + sizeof(hevcIdr));
+    assert(tb376fc_iris_vpu_avcc_to_annexb(
+               TB376FC_VPU_CODEC_HEVC, hevcPs, hevcPsPos, hvcc4.data(), hvcc4.size(), 4u,
+               annexOut, sizeof(annexOut), &written, &hasIdr, &nalCount) == TB376FC_VPU_OK);
+    assert(hasIdr && nalCount == 4u);
+    assert(tb376fc_iris_vpu_validate_annexb(
+               TB376FC_VPU_CODEC_HEVC, annexOut, written, &valIdr, &valCount) == TB376FC_VPU_OK);
+    assert(valIdr && valCount == 4u);
+
+    std::vector<uint8_t> hvccCra{0x00, 0x00, 0x00, static_cast<uint8_t>(sizeof(hevcCra))};
+    hvccCra.insert(hvccCra.end(), hevcCra, hevcCra + sizeof(hevcCra));
+    assert(tb376fc_iris_vpu_avcc_to_annexb(
+               TB376FC_VPU_CODEC_HEVC, nullptr, 0u, hvccCra.data(), hvccCra.size(), 4u,
+               annexOut, sizeof(annexOut), &written, &hasIdr, &nalCount) == TB376FC_VPU_OK);
+    assert(hasIdr && nalCount == 1u);
+
+    /* Malformed AVCC / HVCC inputs fail closed */
+    assert(tb376fc_iris_vpu_avcc_to_annexb(
+               TB376FC_VPU_CODEC_H264, nullptr, 0u, avcc4.data(), avcc4.size(), 3u,
+               annexOut, sizeof(annexOut), &written, nullptr, nullptr) == TB376FC_VPU_ERR_FORMAT);
+    assert(tb376fc_iris_vpu_avcc_to_annexb(
+               TB376FC_VPU_CODEC_VP9, nullptr, 0u, avcc4.data(), avcc4.size(), 4u,
+               annexOut, sizeof(annexOut), &written, nullptr, nullptr) == TB376FC_VPU_ERR_FORMAT);
+    const uint8_t badZeroLen[] = {0x00, 0x00, 0x00, 0x00};
+    assert(tb376fc_iris_vpu_avcc_to_annexb(
+               TB376FC_VPU_CODEC_H264, nullptr, 0u, badZeroLen, sizeof(badZeroLen), 4u,
+               annexOut, sizeof(annexOut), &written, nullptr, nullptr) == TB376FC_VPU_ERR_FORMAT);
+    const uint8_t badOverflowLen[] = {0xff, 0xff, 0xff, 0xff, 0x65};
+    assert(tb376fc_iris_vpu_avcc_to_annexb(
+               TB376FC_VPU_CODEC_H264, nullptr, 0u, badOverflowLen, sizeof(badOverflowLen), 4u,
+               annexOut, sizeof(annexOut), &written, nullptr, nullptr) == TB376FC_VPU_ERR_FORMAT);
+    const uint8_t badTruncLen[] = {0x00, 0x00};
+    assert(tb376fc_iris_vpu_avcc_to_annexb(
+               TB376FC_VPU_CODEC_H264, nullptr, 0u, badTruncLen, sizeof(badTruncLen), 4u,
+               annexOut, sizeof(annexOut), &written, nullptr, nullptr) == TB376FC_VPU_ERR_FORMAT);
+    assert(tb376fc_iris_vpu_avcc_to_annexb(
+               TB376FC_VPU_CODEC_H264, psBuf, psPos, avcc4.data(), avcc4.size(), 4u,
+               annexOut, 10u, &written, nullptr, nullptr) == TB376FC_VPU_ERR_BOUNDS);
+    const uint8_t badPsNoSc[] = {0x67, 0x42, 0xc0, 0x1e, 0xda};
+    assert(tb376fc_iris_vpu_avcc_to_annexb(
+               TB376FC_VPU_CODEC_H264, badPsNoSc, sizeof(badPsNoSc), avcc4.data(), avcc4.size(), 4u,
+               annexOut, sizeof(annexOut), &written, nullptr, nullptr) == TB376FC_VPU_ERR_FORMAT);
+    assert(tb376fc_iris_vpu_avcc_to_annexb(
+               TB376FC_VPU_CODEC_H264, nullptr, 8u, avcc4.data(), avcc4.size(), 4u,
+               annexOut, sizeof(annexOut), &written, nullptr, nullptr) == TB376FC_VPU_ERR_ARG);
+
+    /* 3. Iris linear NV12 -> IOSurface '420v'/'420f' planar stride copy + non-zero raw_offset */
+    const uint32_t w = 336u;
+    const uint32_t h = 192u;
+    Tb376fcVpu420vLayout irisLay{};
+    assert(tb376fc_iris_vpu_calc_420v_layout(w, h, TB376FC_VPU_COLOR_NV12_LINEAR, &irisLay) == TB376FC_VPU_OK);
+    assert(irisLay.y_stride == 384u && irisLay.uv_stride == 384u);
+    const uint64_t rawOff = 64ull;
+    std::vector<uint8_t> irisSrc(static_cast<size_t>(irisLay.total_bytes + rawOff), 0x5au);
+    for (uint32_t y = 0u; y < h; ++y) {
+        for (uint32_t x = 0u; x < w; ++x) {
+            irisSrc[static_cast<size_t>(rawOff + irisLay.y_offset) + y * irisLay.y_stride + x] =
+                static_cast<uint8_t>((y * 7u + x * 3u) & 0xffu);
+        }
+    }
+    for (uint32_t y = 0u; y < h / 2u; ++y) {
+        for (uint32_t x = 0u; x < w; ++x) {
+            irisSrc[static_cast<size_t>(rawOff + irisLay.uv_offset) + y * irisLay.uv_stride + x] =
+                static_cast<uint8_t>((0x80u + y * 5u + x) & 0xffu);
+        }
+    }
+
+    const uint32_t dstYStride = 352u;
+    const uint32_t dstUvStride = 368u;
+    std::vector<uint8_t> dstY(static_cast<size_t>(dstYStride) * h, 0xeeu);
+    std::vector<uint8_t> dstUv(static_cast<size_t>(dstUvStride) * (h / 2u), 0xddu);
+    assert(tb376fc_iris_vpu_copy_nv12_to_420v_planes(
+               irisSrc.data(), irisSrc.size(),
+               rawOff + irisLay.y_offset, irisLay.y_stride,
+               rawOff + irisLay.uv_offset, irisLay.uv_stride,
+               w, h,
+               dstY.data(), dstY.size(), dstYStride,
+               dstUv.data(), dstUv.size(), dstUvStride) == TB376FC_VPU_OK);
+    for (uint32_t y = 0u; y < h; ++y) {
+        for (uint32_t x = 0u; x < w; ++x) {
+            assert(dstY[y * dstYStride + x] == static_cast<uint8_t>((y * 7u + x * 3u) & 0xffu));
+        }
+        for (uint32_t x = w; x < dstYStride; ++x) {
+            assert(dstY[y * dstYStride + x] == 0xeeu);
+        }
+    }
+    for (uint32_t y = 0u; y < h / 2u; ++y) {
+        for (uint32_t x = 0u; x < w; ++x) {
+            assert(dstUv[y * dstUvStride + x] == static_cast<uint8_t>((0x80u + y * 5u + x) & 0xffu));
+        }
+        for (uint32_t x = w; x < dstUvStride; ++x) {
+            assert(dstUv[y * dstUvStride + x] == 0xddu);
+        }
+    }
+
+    /* Negative bounds, format, and overlap checks */
+    assert(tb376fc_iris_vpu_copy_nv12_to_420v_planes(
+               irisSrc.data(), irisSrc.size(), rawOff, irisLay.y_stride,
+               rawOff + irisLay.uv_offset, irisLay.uv_stride, 335u, h,
+               dstY.data(), dstY.size(), dstYStride, dstUv.data(), dstUv.size(), dstUvStride) == TB376FC_VPU_ERR_FORMAT);
+    assert(tb376fc_iris_vpu_copy_nv12_to_420v_planes(
+               irisSrc.data(), irisSrc.size(), rawOff, 320u,
+               rawOff + irisLay.uv_offset, irisLay.uv_stride, w, h,
+               dstY.data(), dstY.size(), dstYStride, dstUv.data(), dstUv.size(), dstUvStride) == TB376FC_VPU_ERR_FORMAT);
+    assert(tb376fc_iris_vpu_copy_nv12_to_420v_planes(
+               irisSrc.data(), irisSrc.size(), rawOff, irisLay.y_stride,
+               rawOff + irisLay.uv_offset, irisLay.uv_stride, w, h,
+               dstY.data(), static_cast<size_t>(h - 1u) * dstYStride + w - 1u, dstYStride,
+               dstUv.data(), dstUv.size(), dstUvStride) == TB376FC_VPU_ERR_BOUNDS);
+    assert(tb376fc_iris_vpu_copy_nv12_to_420v_planes(
+               irisSrc.data(), irisSrc.size(), rawOff, irisLay.y_stride,
+               rawOff + 1024ull, irisLay.uv_stride, w, h,
+               dstY.data(), dstY.size(), dstYStride, dstUv.data(), dstUv.size(), dstUvStride) == TB376FC_VPU_ERR_OVERLAP);
+    std::vector<uint8_t> sharedDst(static_cast<size_t>(dstYStride) * h + 4096u, 0u);
+    assert(tb376fc_iris_vpu_copy_nv12_to_420v_planes(
+               irisSrc.data(), irisSrc.size(), rawOff, irisLay.y_stride,
+               rawOff + irisLay.uv_offset, irisLay.uv_stride, w, h,
+               sharedDst.data(), sharedDst.size(), dstYStride,
+               sharedDst.data() + 1024u, sharedDst.size() - 1024u, dstUvStride) == TB376FC_VPU_ERR_OVERLAP);
+    assert(tb376fc_iris_vpu_copy_nv12_to_420v_planes(
+               irisSrc.data(), irisSrc.size(), rawOff, irisLay.y_stride,
+               rawOff + irisLay.uv_offset, irisLay.uv_stride, w, h,
+               irisSrc.data() + rawOff, static_cast<size_t>(irisLay.y_plane_bytes), irisLay.y_stride,
+               dstUv.data(), dstUv.size(), dstUvStride) == TB376FC_VPU_ERR_OVERLAP);
+
+    /* 4. Zero-copy IOSurface '420v'/'420f' compatibility detector */
+    Tb376fcVpu420vLayout fhdLay{};
+    assert(tb376fc_iris_vpu_calc_420v_layout(1920u, 1080u, TB376FC_VPU_COLOR_NV12_LINEAR, &fhdLay) == TB376FC_VPU_OK);
+    Tb376fcVpu420vPlaneDesc zc{};
+    zc.pixel_format = TB376FC_VPU_FOURCC_420V;
+    zc.color_format = TB376FC_VPU_COLOR_NV12_LINEAR;
+    zc.width = 1920u;
+    zc.height = 1080u;
+    zc.y_offset = 0ull;
+    zc.y_stride = fhdLay.y_stride;
+    zc.uv_offset = fhdLay.uv_offset;
+    zc.uv_stride = fhdLay.uv_stride;
+    zc.alloc_bytes = fhdLay.total_bytes;
+    assert(tb376fc_iris_vpu_420v_is_zerocopy_compatible(&zc));
+    zc.pixel_format = TB376FC_VPU_FOURCC_420F;
+    assert(tb376fc_iris_vpu_420v_is_zerocopy_compatible(&zc));
+    zc.y_stride = 1920u + 64u;
+    assert(!tb376fc_iris_vpu_420v_is_zerocopy_compatible(&zc));
+    zc.y_stride = fhdLay.y_stride;
+    zc.uv_offset = fhdLay.uv_offset + 4096ull;
+    assert(!tb376fc_iris_vpu_420v_is_zerocopy_compatible(&zc));
+    zc.uv_offset = fhdLay.uv_offset;
+    zc.color_format = TB376FC_VPU_COLOR_NV12_UBWC;
+    assert(!tb376fc_iris_vpu_420v_is_zerocopy_compatible(&zc));
+    assert(!tb376fc_iris_vpu_420v_is_zerocopy_compatible(nullptr));
+
+    /* 5. NativeSandboxGrantProcess allowlist parity (16-char proc_selfname matching) */
+    assert(tb376fc_iris_vpu_sandbox_grant_allows_proc(TB376FC_VPU_SANDBOX_GRANT_PROCESSES, "videocodecd"));
+    assert(tb376fc_iris_vpu_sandbox_grant_allows_proc(TB376FC_VPU_SANDBOX_GRANT_PROCESSES, "mediaserverd"));
+    assert(tb376fc_iris_vpu_sandbox_grant_allows_proc(TB376FC_VPU_SANDBOX_GRANT_PROCESSES, "mediaplaybackd"));
+    assert(tb376fc_iris_vpu_sandbox_grant_allows_proc(TB376FC_VPU_SANDBOX_GRANT_PROCESSES, "cameracaptured"));
+    assert(tb376fc_iris_vpu_sandbox_grant_allows_proc(TB376FC_VPU_SANDBOX_GRANT_PROCESSES, "avconferenced"));
+    assert(tb376fc_iris_vpu_sandbox_grant_allows_proc(TB376FC_VPU_SANDBOX_GRANT_PROCESSES, "VTDecoderXPCService"));
+    assert(tb376fc_iris_vpu_sandbox_grant_allows_proc(TB376FC_VPU_SANDBOX_GRANT_PROCESSES, "VTEncoderXPCService"));
+    assert(tb376fc_iris_vpu_sandbox_grant_allows_proc(TB376FC_VPU_SANDBOX_GRANT_PROCESSES, "MobileSafari"));
+    assert(tb376fc_iris_vpu_sandbox_grant_allows_proc(TB376FC_VPU_SANDBOX_GRANT_PROCESSES, "com.apple.WebKit.GPU"));
+    assert(tb376fc_iris_vpu_sandbox_grant_allows_proc(TB376FC_VPU_SANDBOX_GRANT_PROCESSES, "Photos"));
+    assert(tb376fc_iris_vpu_sandbox_grant_allows_proc(TB376FC_VPU_SANDBOX_GRANT_PROCESSES, "Camera"));
+    assert(tb376fc_iris_vpu_sandbox_grant_allows_proc(TB376FC_VPU_SANDBOX_GRANT_PROCESSES, "TV"));
+    assert(tb376fc_iris_vpu_sandbox_grant_allows_proc(TB376FC_VPU_SANDBOX_GRANT_PROCESSES, "Photo Booth"));
+    assert(tb376fc_iris_vpu_sandbox_grant_allows_proc(TB376FC_VPU_SANDBOX_GRANT_PROCESSES, "codecctl"));
+    assert(!tb376fc_iris_vpu_sandbox_grant_allows_proc(TB376FC_VPU_SANDBOX_GRANT_PROCESSES, "videocodec"));
+    assert(!tb376fc_iris_vpu_sandbox_grant_allows_proc(TB376FC_VPU_SANDBOX_GRANT_PROCESSES, "videocodecd2"));
+    assert(!tb376fc_iris_vpu_sandbox_grant_allows_proc(TB376FC_VPU_SANDBOX_GRANT_PROCESSES, "Safari"));
+    assert(!tb376fc_iris_vpu_sandbox_grant_allows_proc(TB376FC_VPU_SANDBOX_GRANT_PROCESSES, "UnknownProcess"));
+    assert(!tb376fc_iris_vpu_sandbox_grant_allows_proc(TB376FC_VPU_SANDBOX_GRANT_PROCESSES, ""));
+    assert(!tb376fc_iris_vpu_sandbox_grant_allows_proc(TB376FC_VPU_SANDBOX_GRANT_PROCESSES, nullptr));
+
+    /* 6. UserClient selector & capability mask checks */
+    assert(TB376FC_VPU_UC_GET_OUTPUT_INFO == 7);
+    assert(TB376FC_VPU_UC_SELECTOR_COUNT == 8);
+    assert(TB376FC_VPU_UC_MEM_TYPE_OUTPUT == 1u);
+    Tb376fcVpuController dummyCtrl{};
+    Tb376fcVpuCapsStatus caps{};
+    assert(tb376fc_iris_vpu_ctrl_get_caps(&dummyCtrl, 0u, false, &caps) == TB376FC_VPU_OK);
+    assert((caps.caps_mask & TB376FC_VPU_CAPS_MAPPED_OUTPUT) != 0u);
+    assert((caps.caps_mask & TB376FC_VPU_CAPS_OOB_INPUT) != 0u);
+    assert((caps.caps_mask & TB376FC_VPU_CAPS_CODEC_H264) != 0u);
+    assert((caps.caps_mask & TB376FC_VPU_CAPS_CODEC_HEVC) != 0u);
+    assert((caps.caps_mask & TB376FC_VPU_CAPS_FMT_NV12_LINEAR) != 0u);
+}
+
 int main(int argc, char **argv) {
     const char *fwPath = (argc > 1) ? argv[1] : "";
     testSuite1SafetyAndUnclockedBarrier();
@@ -1095,6 +1347,7 @@ int main(int argc, char **argv) {
     testSuite6SessionAbortAndPscSafety();
     testSuite7BootRollbackTimeoutAndFwUpload();
     testSuite8ConcurrencyCloseRecoveryAndMultiPsc();
-    std::printf("PASS [test_vpu]: 8/8 suites PASS (unclocked barrier, real vpu30_2v.mbn PAS ELF, SMMU 0x1940/0x1947, 420v+UBWC roundtrip, HFI v4 H.264 decode+PSC+shutdown, standby-tier/a1-tier boot-arg compat, session abort & PSC SMMU safety, boot rollback & timeout force-reset & contiguous FW upload, single-session scratch guard & failed clientClose recovery & multi-PSC DPB pool growth)\n");
+    testSuite9VideoToolboxBridgeHelpers();
+    std::printf("PASS [test_vpu]: 9/9 suites PASS (unclocked barrier, real vpu30_2v.mbn PAS ELF, SMMU 0x1940/0x1947, 420v+UBWC roundtrip, HFI v4 H.264 decode+PSC+shutdown, standby-tier/a1-tier boot-arg compat, session abort & PSC SMMU safety, boot rollback & timeout force-reset & contiguous FW upload, single-session scratch guard & failed clientClose recovery & multi-PSC DPB pool growth, VideoToolbox AVCC/HVCC->Annex-B & 420v bridge & sandbox grant parity)\n");
     return 0;
 }
