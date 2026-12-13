@@ -15,7 +15,8 @@ This directory contains the freestanding XNU kernel mode driver (`AGXAccelerator
 - **Userspace Metal Adaptation & Lock Screen Clock Fix (`metal/`)**:
   - `Tb376fcIos27MetalShim.mm`: iPadOS 27 `NativeAdrenoMetal` ObjC++ compatibility shim linked into `NativeAdrenoMetal.bundle` by `tools/build_gpu_addon.py` (also built standalone by `tools/build.py --only gpu-metal-shim`).
   - `Tb376fcLockScreenClockFix.h`: Landscape/portrait adaptive Lock Screen clock normalization across `SpringBoard`, `PosterKit` editor extensions, and `PosterBoard` collections/gallery views.
-  - `test_gpu_addon.cpp`: 21-suite host ASan+UBSan verifier covering AdrenoMetal patches (`0001..0016`), Turnip patches (`0001..0004`), `metal2vulkan` coherent fallback, and Lock Screen / `PosterBoard` clock math.
+  - `Tb376fcExternalWallpaperFix.h`: `PaperBoardUI` external display faux-scene snapshot retry fix for `SpringBoard` (`_isSnapshotting` scheduling deadlock recovery).
+  - `test_gpu_addon.cpp`: 23-suite host ASan+UBSan verifier covering AdrenoMetal patches (`0001..0016`), Turnip patches (`0001..0004`), `metal2vulkan` coherent fallback, Lock Screen / `PosterBoard` clock math, WindowServer assembly scaling, and external display wallpaper snapshot retries.
 
 ## Boot Arguments
 
@@ -55,7 +56,7 @@ clang++ -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined \
 clang++ -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined \
   -DTB376FC_A825_HOST_TEST=1 -I$KMD $TST/test_gpu_guard.cpp $KMD/Tb376fcAdreno825ZapScanout.cpp -o /tmp/test_gpu_guard && /tmp/test_gpu_guard
 
-# 7. AdrenoMetal, Turnip, metal2vulkan & Lock Screen Clock Addon Verifier (21 suites)
+# 7. AdrenoMetal, Turnip, metal2vulkan & Lock Screen / External Wallpaper Addon Verifier (23 suites)
 clang++ -std=c++17 -O2 -pthread -Wall -Wextra -Werror -fsanitize=address,undefined \
   -Idrivers/gpu/metal drivers/gpu/metal/test_gpu_addon.cpp -o /tmp/test_gpu_addon && /tmp/test_gpu_addon
 ```

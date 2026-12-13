@@ -63,7 +63,7 @@ Apply cumulatively in `patches/xnu/series` order (`patch -p1 --fuzz=0`) on top o
 ---
 
 ## `patches/adreno-metal/` (16 patches)
-Apply in `patches/adreno-metal/series` order (`patch -p1 --fuzz=0`) on top of `UniXNU` `drivers/AdrenoMetal`, paired with `drivers/gpu/metal/{Tb376fcIos27MetalShim.mm,Tb376fcLockScreenClockFix.h}`. (Patches `0007`, `0009`, `0010`, `0011`, `0013`, `0015`, and `0016` modify `drivers/AdrenoMetal/bridge/` and `shaders/scanout_convert.ll` and must also be applied when building `libNativeMetalBridge_pac.a`.)
+Apply in `patches/adreno-metal/series` order (`patch -p1 --fuzz=0`) on top of `UniXNU` `drivers/AdrenoMetal`, paired with `drivers/gpu/metal/{Tb376fcIos27MetalShim.mm,Tb376fcLockScreenClockFix.h,Tb376fcExternalWallpaperFix.h}`. (Patches `0007`, `0009`, `0010`, `0011`, `0013`, `0015`, and `0016` modify `drivers/AdrenoMetal/bridge/` and `shaders/scanout_convert.ll` and must also be applied when building `libNativeMetalBridge_pac.a`.)
 
 | Patch | Description |
 |---|---|

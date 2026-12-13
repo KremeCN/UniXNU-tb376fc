@@ -9,6 +9,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include "Tb376fcExternalWallpaperFix.h"
 
 struct TbLockRect { double x, y, w, h; };
 struct TbLockSize { double w, h; };
@@ -1903,6 +1904,7 @@ static void tbLockInstallLockScreenClockFix(unsigned port) {
         tbLockSwizzleOwnInstanceMethod(pbuiCls, sel_registerName("preferredSalientContentRectangle"),
                                     (IMP)tbLockPbuiPreferredSalientRect, (IMP *)&gTbLockOrigPbuiSalient);
     }
+    tbExtWallpaperInstallSnapshotRetryFix();
 
     tbLockInstallTimeViewFontHooks();
 

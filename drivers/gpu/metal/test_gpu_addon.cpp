@@ -46,6 +46,7 @@
 #include <vector>
 
 #include "Tb376fcLockScreenClockFix.h"
+#include "Tb376fcExternalWallpaperFix.h"
 
 namespace {
 
@@ -3379,6 +3380,78 @@ static void test_windowserver_assembly_scaling_shim() {
     assert(!applyShim("backboardd", kTableAbsent, &idx, &val) && idx == -1 && !val);
 }
 
+static void test_external_wallpaper_snapshot_retry() {
+    // Suite 23: Tb376fcExternalWallpaperFix.h PaperBoardUI _isSnapshotting deadlock retry state machine
+    assert(tbExtWallpaperIsFauxSceneNotReadyReason(
+        "scheduling new snapshot because faux home external scene is not ready"));
+    assert(tbExtWallpaperIsFauxSceneNotReadyReason(
+        "scheduling new snapshot because faux lock external scene is not ready"));
+    assert(tbExtWallpaperIsFauxSceneNotReadyReason("FAUX external scene NOT READY"));
+    assert(!tbExtWallpaperIsFauxSceneNotReadyReason(nullptr));
+    assert(!tbExtWallpaperIsFauxSceneNotReadyReason(""));
+    assert(!tbExtWallpaperIsFauxSceneNotReadyReason("presentation was updated"));
+    assert(!tbExtWallpaperIsFauxSceneNotReadyReason("scene settings were updated"));
+    assert(!tbExtWallpaperIsFauxSceneNotReadyReason("faux external scene is ready"));
+    assert(!tbExtWallpaperIsFauxSceneNotReadyReason("embedded scene is not ready"));
+
+    TbExtWallpaperRetryState st{};
+    const char *kFauxReason = "scheduling new snapshot because faux home external scene is not ready";
+
+    // Normal calls with isSnapshotting=false pass through untouched.
+    {
+        const TbExtWallpaperRetryDecision d = tbExtWallpaperOnScheduleAttempt(st, false, kFauxReason);
+        assert(!d.shouldDefer && d.delayMs == 0U && st.consecutiveRetries == 0U && !st.timerPending);
+    }
+
+    // Genuine in-flight async snapshot with unrelated reason must NOT be deferred.
+    {
+        const TbExtWallpaperRetryDecision d =
+            tbExtWallpaperOnScheduleAttempt(st, true, "scene settings were updated");
+        assert(!d.shouldDefer && d.delayMs == 0U && st.consecutiveRetries == 0U && !st.timerPending);
+    }
+
+    // First faux-not-ready deadlock defers with initial 250 ms delay and coalesces duplicates.
+    {
+        const TbExtWallpaperRetryDecision d0 = tbExtWallpaperOnScheduleAttempt(st, true, kFauxReason);
+        assert(d0.shouldDefer && d0.delayMs == kTbExtWallpaperInitialDelayMs);
+        assert(st.consecutiveRetries == 1U && st.timerPending);
+
+        const TbExtWallpaperRetryDecision dup = tbExtWallpaperOnScheduleAttempt(st, true, kFauxReason);
+        assert(!dup.shouldDefer && st.consecutiveRetries == 1U && st.timerPending);
+    }
+
+    // Firing the timer clears timerPending; subsequent faux-not-ready retries back off to 500 ms up to cap.
+    tbExtWallpaperOnTimerFired(st);
+    assert(!st.timerPending);
+
+    // Calling with isSnapshotting=false during deferred retry execution must NOT reset consecutiveRetries.
+    {
+        const TbExtWallpaperRetryDecision pass = tbExtWallpaperOnScheduleAttempt(st, false, kFauxReason);
+        assert(!pass.shouldDefer && st.consecutiveRetries == 1U);
+    }
+
+    for (uint32_t i = 1U; i < kTbExtWallpaperMaxRetries; ++i) {
+        const TbExtWallpaperRetryDecision d = tbExtWallpaperOnScheduleAttempt(st, true, kFauxReason);
+        assert(d.shouldDefer && d.delayMs == kTbExtWallpaperBackoffDelayMs);
+        assert(st.consecutiveRetries == i + 1U && st.timerPending);
+        tbExtWallpaperOnTimerFired(st);
+    }
+
+    // At cap, no further retries are scheduled until a real snapshot starts.
+    {
+        const TbExtWallpaperRetryDecision capped = tbExtWallpaperOnScheduleAttempt(st, true, kFauxReason);
+        assert(!capped.shouldDefer && st.consecutiveRetries == kTbExtWallpaperMaxRetries && !st.timerPending);
+    }
+
+    // Starting a real _snapshotScene:completion: resets the full retry budget for later hotplugs/theme changes.
+    tbExtWallpaperOnSnapshotStarted(st);
+    assert(st.consecutiveRetries == 0U && !st.timerPending);
+    {
+        const TbExtWallpaperRetryDecision fresh = tbExtWallpaperOnScheduleAttempt(st, true, kFauxReason);
+        assert(fresh.shouldDefer && fresh.delayMs == kTbExtWallpaperInitialDelayMs && st.consecutiveRetries == 1U);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -3404,6 +3477,7 @@ int main() {
     test_gpu_write_surface_seed_sync_and_pbf_thread_safety();
     test_ycbcr_render_target_attachment();
     test_windowserver_assembly_scaling_shim();
-    std::printf("PASS: 22/22 upstream GPU addon host ASan+UBSan suites verified.\n");
+    test_external_wallpaper_snapshot_retry();
+    std::printf("PASS: 23/23 upstream GPU addon host ASan+UBSan suites verified.\n");
     return 0;
 }

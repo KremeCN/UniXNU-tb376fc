@@ -7,7 +7,7 @@ UniXNU-tb376fc/drivers/gpu/metal/, and external upstream checkouts (--unixnu-roo
 --mesa-src, --mesa-build, --sdk-root, --bridge-archive):
   - libvulkan_freedreno.dylib (Mesa A8xx + patches/turnip/0001..0004)
   - NativeAdrenoMetal bundle (UniXNU AdrenoMetal + patches/adreno-metal/0001..0012
-    + drivers/gpu/metal/{Tb376fcIos27MetalShim.mm,Tb376fcLockScreenClockFix.h}
+    + drivers/gpu/metal/{Tb376fcIos27MetalShim.mm,Tb376fcLockScreenClockFix.h,Tb376fcExternalWallpaperFix.h}
     + libNativeMetalBridge_pac.a built with patches/metal2vulkan/0001 +
       patches/adreno-metal/{0007,0009,0010,0011} + patched shaders/scanout_convert.ll)
   - gpuaddon.bin (deterministic NGPUADD2 archive)
@@ -827,9 +827,10 @@ def build_metal_plugin(
     metal_src_dir = REPO_ROOT / "drivers/gpu/metal"
     shim_mm = metal_src_dir / "Tb376fcIos27MetalShim.mm"
     clock_h = metal_src_dir / "Tb376fcLockScreenClockFix.h"
+    ext_wp_h = metal_src_dir / "Tb376fcExternalWallpaperFix.h"
     pac_c = uni_am / "bridge/RustPacBoundary.c"
     pm4_c = unixnu_root / "kits/AdrenoPM4/AdrenoPM4.c"
-    for p in (shim_mm, clock_h, pac_c, pm4_c, bridge_archive):
+    for p in (shim_mm, clock_h, ext_wp_h, pac_c, pm4_c, bridge_archive):
         if not p.is_file():
             raise AddonBuildError(f"Missing Metal build input: {p}")
 
@@ -838,6 +839,7 @@ def build_metal_plugin(
         metal_hash_in.extend((mdir / rel).read_bytes())
     metal_hash_in.extend(shim_mm.read_bytes())
     metal_hash_in.extend(clock_h.read_bytes())
+    metal_hash_in.extend(ext_wp_h.read_bytes())
     metal_build_id = sha256_bytes(bytes(metal_hash_in))
 
     remap_flags = [
