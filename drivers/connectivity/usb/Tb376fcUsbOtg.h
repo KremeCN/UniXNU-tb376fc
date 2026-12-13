@@ -1052,6 +1052,40 @@ int tb376fc_usb_otg_xhci_msc_sync10(
     Tb376fcOtgController *ctrl,
     const Tb376fcOtgMmioOps *ops,
     uint32_t devIndex);
+
+typedef struct Tb376fcOtgMscChunkedOps {
+    void *ctx;
+    void (*lock)(void *ctx);
+    void (*unlock)(void *ctx);
+    bool (*validateLocked)(
+        void *ctx,
+        Tb376fcOtgController **outCtrl,
+        Tb376fcOtgMmioOps *outMmioOps,
+        uint32_t *outActiveHidCount);
+    size_t (*readFromClient)(void *ctx, uint64_t byteOffset, void *dst, size_t len);
+    size_t (*writeToClient)(void *ctx, uint64_t byteOffset, const void *src, size_t len);
+    void (*yieldForHid)(void *ctx);
+} Tb376fcOtgMscChunkedOps;
+
+typedef struct Tb376fcOtgMscChunkedResult {
+    int      status;
+    uint64_t doneBytes;
+    uint32_t chunksExecuted;
+    uint32_t lockAcquires;
+    uint32_t hidYields;
+    bool     precheckFailed;
+} Tb376fcOtgMscChunkedResult;
+
+int tb376fc_usb_otg_msc_chunked_rw(
+    const Tb376fcOtgMscChunkedOps *ops,
+    uint32_t devIndex,
+    bool isWrite,
+    uint64_t startBlock,
+    uint64_t nblks,
+    uint32_t blockSize,
+    uint8_t *bounceBuf,
+    size_t bounceCap,
+    Tb376fcOtgMscChunkedResult *outRes);
 const uint8_t *tb376fc_usb_otg_hid_get_kbd_descriptor(size_t *outLen);
 const uint8_t *tb376fc_usb_otg_hid_get_mouse_descriptor(size_t *outLen);
 int tb376fc_usb_otg_hid_translate_boot_kbd(

@@ -91,7 +91,7 @@ extern "C" {
 #define TB376FC_USB_S2IDLE_STATE_BLANKED        UINT32_C(2)
 #define TB376FC_USB_S2IDLE_STATE_QUIESCED       UINT32_C(3)
 #define TB376FC_USB_S2IDLE_STATE_WAKING         UINT32_C(4)
-#define TB376FC_USB_S2IDLE_POLL_MS              UINT32_C(200)   /* 5 Hz tethered S2Idle (<200ms RBT1/KEY1, >>10ms L3-off) */
+#define TB376FC_USB_S2IDLE_POLL_MS              UINT32_C(500)   /* 2 Hz tethered S2Idle (<500ms RBT1/KEY1, >>10ms L3-off) */
 #define TB376FC_USB_S2IDLE_DBG_BURST_QUIET_MS   UINT32_C(10)    /* <=10 ms 1ms-burst after sleep entry or host DBG RX cmd */
 
 /* Standby tier constants (consistent with Tb376fcStandbyTier1.h) */
@@ -478,13 +478,30 @@ static inline void tb376fc_usb_vbus_fsm_commit_resume(Tb376fcUsbVbusFsm *fsm, ui
     }
 }
 
+/*
+ * Synchronize VBUS FSM state after OTG Host exit runs DWC3 Device soft-reset:
+ * HW is now ACTIVE (DCTL.RUN_STOP=1, SUSPHY=0), so force FSM back to ACTIVE
+ * while preserving enabled flag and telemetry counters so subsequent unplugged
+ * S2Idle cleanly re-triggers 2-sample debounce -> ACT_SUSPEND.
+ */
+static inline void tb376fc_usb_vbus_fsm_on_host_exit_reset(Tb376fcUsbVbusFsm *fsm) {
+    if (!fsm) {
+        return;
+    }
+    fsm->state = TB376FC_USB_VBUS_STATE_ACTIVE;
+    fsm->absent_streak = 0U;
+    fsm->has_last_seq = 0U;
+}
+
 /* ============================================================================
- * 5. Poll Sleep Interval Calculator (Exact DWC3 Adaptive + S2Idle 200 ms + 1000 ms Suspended)
+ * 5. Poll Sleep Interval Calculator (Exact DWC3 Adaptive + S2Idle 500 ms + 1000 ms Suspended)
  * ============================================================================ */
 static inline uint32_t tb376fc_usb_s2idle_is_asleep(uint32_t s2idle_state) {
     return (s2idle_state == TB376FC_USB_S2IDLE_STATE_BLANKED ||
             s2idle_state == TB376FC_USB_S2IDLE_STATE_QUIESCED) ? 1U : 0U;
 }
+
+#define TB376FC_USB_S2IDLE_HB_MS                UINT32_C(60000)
 
 static inline uint32_t tb376fc_usb_s2idle_should_gate_ncm(
     uint32_t vbus_track_enabled,
@@ -494,6 +511,25 @@ static inline uint32_t tb376fc_usb_s2idle_should_gate_ncm(
         return 0U;
     }
     return tb376fc_usb_s2idle_is_asleep(s2idle_state);
+}
+
+/*
+ * Stretch tethered USB-DBG periodic heartbeat logging from 5 s to 60 s during
+ * S2Idle (matching Wi-Fi S2Idle heartbeat cadence) while preserving explicit
+ * disable (base_hb_ms == 0), tb376fc-usb-vbus-track=0 rollback, and custom
+ * intervals >= 60 s. Host RX commands (RBT1/KEY1/PWR1/FBCAP) still poll at 500 ms.
+ */
+static inline uint32_t tb376fc_usb_s2idle_effective_hb_ms(
+    uint32_t base_hb_ms,
+    uint32_t vbus_track_enabled,
+    uint32_t s2idle_state) {
+    if (base_hb_ms == 0U) {
+        return 0U;
+    }
+    if (vbus_track_enabled != 0U && tb376fc_usb_s2idle_is_asleep(s2idle_state) != 0U) {
+        return (base_hb_ms > TB376FC_USB_S2IDLE_HB_MS) ? base_hb_ms : TB376FC_USB_S2IDLE_HB_MS;
+    }
+    return base_hb_ms;
 }
 
 static inline uint32_t tb376fc_usb_vbus_compute_poll_sleep_ms_s2idle(
@@ -517,7 +553,7 @@ static inline uint32_t tb376fc_usb_vbus_compute_poll_sleep_ms_s2idle(
      *   - Preserves explicit tb376fc-usb-vbus-track=0 rollback (vbus_track_enabled == 0 bypasses).
      *   - Unsolicited en0 NCM TX / outbound DBG TX / DWC3 events (active) NEVER reset quiet_ms.
      *   - Incoming host USB-DBG RX command (dbg_rx_active, e.g. KEY1/PING) gets brief <=10 ms
-     *     1 ms burst turnaround, then locks cleanly to 200 ms (5 Hz -> unlocks CPU7 PC & L3-off). */
+     *     1 ms burst turnaround, then locks cleanly to 500 ms (2 Hz -> cuts tethered S2Idle wakes -60%). */
     if (vbus_track_enabled != 0U && tb376fc_usb_s2idle_is_asleep(s2idle_state) != 0U) {
         if (dbg_rx_active != 0U) {
             if (in_out_quiet_ms) {

@@ -6881,6 +6881,110 @@ extern "C" int tb376fc_usb_otg_xhci_msc_sync10(
     return xhciMscBotExec10(ctrl, ops, devIndex, 0x35U, 0U, 0U, 0U, false);
 }
 
+extern "C" int tb376fc_usb_otg_msc_chunked_rw(
+    const Tb376fcOtgMscChunkedOps *ops,
+    uint32_t devIndex,
+    bool isWrite,
+    uint64_t startBlock,
+    uint64_t nblks,
+    uint32_t blockSize,
+    uint8_t *bounceBuf,
+    size_t bounceCap,
+    Tb376fcOtgMscChunkedResult *outRes) {
+    if (!outRes) {
+        return TB376FC_OTG_ERR_ARG;
+    }
+    otgZeroMem(outRes, sizeof(*outRes));
+    if (!ops || !ops->lock || !ops->unlock || !ops->validateLocked || !bounceBuf ||
+        (isWrite && !ops->readFromClient) || (!isWrite && !ops->writeToClient) ||
+        nblks == 0ULL || startBlock > UINT32_MAX || blockSize == 0U ||
+        nblks > UINT64_MAX / blockSize ||
+        (nblks - 1ULL) > (static_cast<uint64_t>(UINT32_MAX) - startBlock)) {
+        outRes->status = TB376FC_OTG_ERR_ARG;
+        return TB376FC_OTG_ERR_ARG;
+    }
+    if (!tb376fc_usb_otg_msc_block_size_supported(blockSize)) {
+        outRes->status = TB376FC_OTG_ERR_STATE;
+        return TB376FC_OTG_ERR_STATE;
+    }
+    const size_t effectiveBounce =
+        (bounceCap < TB376FC_USB_MSC_BOT_MAX_CHUNK) ? bounceCap : TB376FC_USB_MSC_BOT_MAX_CHUNK;
+    const uint32_t maxChunkBlks = static_cast<uint32_t>(effectiveBounce / blockSize);
+    if (maxChunkBlks == 0U) {
+        outRes->status = TB376FC_OTG_ERR_BUF_TOO_SMALL;
+        return TB376FC_OTG_ERR_BUF_TOO_SMALL;
+    }
+
+    uint64_t curLba = startBlock;
+    uint64_t remBlks = nblks;
+    uint64_t doneBytes = 0ULL;
+    outRes->status = TB376FC_OTG_OK;
+
+    while (remBlks > 0ULL) {
+        const uint16_t takeBlks =
+            static_cast<uint16_t>((remBlks > maxChunkBlks) ? maxChunkBlks : remBlks);
+        const size_t chunkBytes = static_cast<size_t>(takeBlks) * blockSize;
+
+        if (isWrite) {
+            if (ops->readFromClient(ops->ctx, doneBytes, bounceBuf, chunkBytes) != chunkBytes) {
+                outRes->status = TB376FC_OTG_ERR_ARG;
+                break;
+            }
+        }
+
+        ops->lock(ops->ctx);
+        outRes->lockAcquires += 1U;
+        Tb376fcOtgController *ctrl = nullptr;
+        Tb376fcOtgMmioOps mmioOps;
+        otgZeroMem(&mmioOps, sizeof(mmioOps));
+        uint32_t activeHidCount = 0U;
+        if (!ops->validateLocked(ops->ctx, &ctrl, &mmioOps, &activeHidCount) || !ctrl) {
+            ops->unlock(ops->ctx);
+            outRes->status = TB376FC_OTG_ERR_NOT_READY;
+            if (outRes->chunksExecuted == 0U) {
+                outRes->precheckFailed = true;
+            }
+            break;
+        }
+
+        outRes->chunksExecuted += 1U;
+        int rc = TB376FC_OTG_OK;
+        if (isWrite) {
+            rc = tb376fc_usb_otg_xhci_msc_write10(
+                ctrl, &mmioOps, devIndex, static_cast<uint32_t>(curLba),
+                takeBlks, blockSize, bounceBuf, chunkBytes);
+        } else {
+            rc = tb376fc_usb_otg_xhci_msc_read10(
+                ctrl, &mmioOps, devIndex, static_cast<uint32_t>(curLba),
+                takeBlks, blockSize, bounceBuf, chunkBytes);
+        }
+        ops->unlock(ops->ctx);
+
+        if (rc != TB376FC_OTG_OK) {
+            outRes->status = rc;
+            break;
+        }
+        if (!isWrite) {
+            if (ops->writeToClient(ops->ctx, doneBytes, bounceBuf, chunkBytes) != chunkBytes) {
+                outRes->status = TB376FC_OTG_ERR_ARG;
+                break;
+            }
+        }
+
+        curLba += takeBlks;
+        remBlks -= takeBlks;
+        doneBytes += chunkBytes;
+        outRes->doneBytes = doneBytes;
+
+        if (remBlks > 0ULL && activeHidCount > 0U && ops->yieldForHid) {
+            outRes->hidYields += 1U;
+            ops->yieldForHid(ops->ctx);
+        }
+    }
+
+    return outRes->status;
+}
+
 extern "C" int tb376fc_usb_otg_exit_host_mode(
     Tb376fcOtgController *ctrl,
     const Tb376fcOtgMmioOps *ops) {
@@ -7035,6 +7139,7 @@ class Tb376fcUsbMscBlockDevice : public IOBlockStorageDevice {
     uint64_t blockCount_;
     bool     readOnly_;
     bool     online_;
+    IOLock  *ioLock_;
     uint8_t *ioBounce_;
     char     vendor_[16];
     char     product_[24];
@@ -8090,7 +8195,7 @@ void publishPeripheralsUnlocked(IOLock *lk, const PendingPeripheralPlan *plan) {
             const uint32_t role = (it->kind == TB376FC_OTG_DEV_KIND_HID_KBD) ? 1U : 2U;
             Tb376fcUsbHidDevice *hid = OSTypeAlloc(Tb376fcUsbHidDevice);
             if (hid) {
-                // 24A446 IOHIDDevice safety: NEVER call hid->release() if IOHIDDevice::start() failed!
+                // 24A446 IOHIDDevice safety: NEVER call hid->release() if IOHIDDevice::start() did not succeed!
                 if (hid->init(nullptr) &&
                     hid->configureUsbHidEx(it->devIndex, it->slotId, role, it->vendorId, it->productId, it->isSecondary) &&
                     hid->attach(parent)) {
@@ -8127,8 +8232,6 @@ void publishPeripheralsUnlocked(IOLock *lk, const PendingPeripheralPlan *plan) {
                     } else {
                         hid->detach(parent);
                     }
-                } else {
-                    hid->release();
                 }
             }
         }
@@ -9023,8 +9126,14 @@ bool Tb376fcUsbMscBlockDevice::initWithMsc(
         info->lastLba == UINT32_MAX || devIndex >= TB376FC_XHCI_MAX_SLOTS) {
         return false;
     }
+    ioLock_ = IOLockAlloc();
+    if (!ioLock_) {
+        return false;
+    }
     ioBounce_ = static_cast<uint8_t *>(IOMallocData(TB376FC_USB_MSC_BOT_MAX_CHUNK));
     if (!ioBounce_) {
+        IOLockFree(ioLock_);
+        ioLock_ = nullptr;
         return false;
     }
     otgZeroMem(ioBounce_, TB376FC_USB_MSC_BOT_MAX_CHUNK);
@@ -9090,6 +9199,10 @@ void Tb376fcUsbMscBlockDevice::free(void) {
     if (ioBounce_) {
         IOFreeData(ioBounce_, TB376FC_USB_MSC_BOT_MAX_CHUNK);
         ioBounce_ = nullptr;
+    }
+    if (ioLock_) {
+        IOLockFree(ioLock_);
+        ioLock_ = nullptr;
     }
     IOBlockStorageDevice::free();
 }
@@ -9213,73 +9326,93 @@ IOReturn Tb376fcUsbMscBlockDevice::doAsyncReadWrite(
     if (isWrite && readOnly_) {
         return kIOReturnNotWritable;
     }
-    if (!__atomic_load_n(&online_, __ATOMIC_ACQUIRE) || !ioBounce_ || !gOtgLock) {
+    if (!__atomic_load_n(&online_, __ATOMIC_ACQUIRE) || !ioBounce_ || !ioLock_ || !gOtgLock) {
         return kIOReturnNotReady;
     }
-
-    retain();
-    IOLockLock(gOtgLock);
-    if (!__atomic_load_n(&online_, __ATOMIC_ACQUIRE) || !gOtgRt || !gOtgRt->ctrl.hostActive ||
-        !gOtgRt->mmio.dwc3Mapped || !gOtgRt->mmio.dwc3Writable ||
-        devIndex_ >= TB376FC_XHCI_MAX_SLOTS || !gOtgRt->ctrl.devices[devIndex_].valid ||
-        gOtgRt->ctrl.devices[devIndex_].slotId != slotId_) {
-        IOLockUnlock(gOtgLock);
-        release();
-        return kIOReturnNotReady;
-    }
-
-    Tb376fcOtgMmioOps mmioOps;
-    buildXnuMmioOps(&gOtgRt->mmio, &mmioOps);
-    const uint32_t maxChunkBlks =
-        tb376fc_usb_otg_msc_block_size_supported(blockSize_)
-            ? (TB376FC_USB_MSC_BOT_MAX_CHUNK / blockSize_)
-            : 0U;
-    if (maxChunkBlks == 0U) {
-        IOLockUnlock(gOtgLock);
-        release();
+    if (!tb376fc_usb_otg_msc_block_size_supported(blockSize_)) {
         return kIOReturnUnsupported;
     }
-    uint64_t curLba = block;
-    uint64_t remBlks = nblks;
-    uint64_t doneBytes = 0ULL;
-    IOReturn ioRet = kIOReturnSuccess;
 
-    while (remBlks > 0ULL && maxChunkBlks > 0U) {
-        const uint16_t takeBlks = static_cast<uint16_t>((remBlks > maxChunkBlks) ? maxChunkBlks : remBlks);
-        const size_t chunkBytes = static_cast<size_t>(takeBlks) * blockSize_;
-        int rc = TB376FC_OTG_OK;
-        if (isWrite) {
-            if (buffer->readBytes(doneBytes, ioBounce_, chunkBytes) != chunkBytes) {
-                ioRet = kIOReturnBadArgument;
-                break;
-            }
-            rc = tb376fc_usb_otg_xhci_msc_write10(
-                &gOtgRt->ctrl, &mmioOps, devIndex_, static_cast<uint32_t>(curLba),
-                takeBlks, blockSize_, ioBounce_, chunkBytes);
-            if (rc != TB376FC_OTG_OK) {
-                ioRet = (rc == TB376FC_OTG_ERR_READONLY) ? kIOReturnNotWritable : kIOReturnIOError;
-                break;
-            }
-        } else {
-            rc = tb376fc_usb_otg_xhci_msc_read10(
-                &gOtgRt->ctrl, &mmioOps, devIndex_, static_cast<uint32_t>(curLba),
-                takeBlks, blockSize_, ioBounce_, chunkBytes);
-            if (rc != TB376FC_OTG_OK) {
-                ioRet = kIOReturnIOError;
-                break;
-            }
-            if (buffer->writeBytes(doneBytes, ioBounce_, chunkBytes) != chunkBytes) {
-                ioRet = kIOReturnBadArgument;
-                break;
-            }
+    struct XnuMscChunkCtx {
+        Tb376fcUsbMscBlockDevice *self;
+        IOMemoryDescriptor       *buffer;
+        IOLock                   *otgLock;
+
+        static void lockFn(void *raw) {
+            IOLockLock(static_cast<XnuMscChunkCtx *>(raw)->otgLock);
         }
-        curLba += takeBlks;
-        remBlks -= takeBlks;
-        doneBytes += chunkBytes;
+        static void unlockFn(void *raw) {
+            IOLockUnlock(static_cast<XnuMscChunkCtx *>(raw)->otgLock);
+        }
+        static bool validateLockedFn(
+            void *raw,
+            Tb376fcOtgController **outCtrl,
+            Tb376fcOtgMmioOps *outMmioOps,
+            uint32_t *outActiveHidCount) {
+            Tb376fcUsbMscBlockDevice *self = static_cast<XnuMscChunkCtx *>(raw)->self;
+            if (!__atomic_load_n(&self->online_, __ATOMIC_ACQUIRE) ||
+                !gOtgRt || !gOtgRt->ctrl.hostActive ||
+                !gOtgRt->mmio.dwc3Mapped || !gOtgRt->mmio.dwc3Writable ||
+                self->devIndex_ >= TB376FC_XHCI_MAX_SLOTS ||
+                !gOtgRt->ctrl.devices[self->devIndex_].valid ||
+                gOtgRt->ctrl.devices[self->devIndex_].slotId != self->slotId_) {
+                return false;
+            }
+            *outCtrl = &gOtgRt->ctrl;
+            buildXnuMmioOps(&gOtgRt->mmio, outMmioOps);
+            *outActiveHidCount = gOtgRt->activeHidCount;
+            return true;
+        }
+        static size_t readClientFn(void *raw, uint64_t byteOffset, void *dst, size_t len) {
+            return static_cast<XnuMscChunkCtx *>(raw)->buffer->readBytes(byteOffset, dst, len);
+        }
+        static size_t writeClientFn(void *raw, uint64_t byteOffset, const void *src, size_t len) {
+            return static_cast<XnuMscChunkCtx *>(raw)->buffer->writeBytes(byteOffset, src, len);
+        }
+        static void yieldForHidFn(void *) {
+            // Yield briefly outside gOtgLock so 250 Hz USB HID poll & UCSI/hub events never starve.
+            IOSleep(1U);
+        }
+    };
+    XnuMscChunkCtx chunkCtx = {this, buffer, gOtgLock};
+
+    Tb376fcOtgMscChunkedOps chunkOps;
+    otgZeroMem(&chunkOps, sizeof(chunkOps));
+    chunkOps.ctx = &chunkCtx;
+    chunkOps.lock = &XnuMscChunkCtx::lockFn;
+    chunkOps.unlock = &XnuMscChunkCtx::unlockFn;
+    chunkOps.validateLocked = &XnuMscChunkCtx::validateLockedFn;
+    chunkOps.readFromClient = &XnuMscChunkCtx::readClientFn;
+    chunkOps.writeToClient = &XnuMscChunkCtx::writeClientFn;
+    chunkOps.yieldForHid = &XnuMscChunkCtx::yieldForHidFn;
+
+    retain();
+    // Serialize this LUN's ioBounce_ & BOT sequence under per-device ioLock_, while acquiring and
+    // releasing global gOtgLock per BOT chunk so HID/hub/surprise-unplug remain responsive.
+    IOLockLock(ioLock_);
+    Tb376fcOtgMscChunkedResult res;
+    (void)tb376fc_usb_otg_msc_chunked_rw(
+        &chunkOps, devIndex_, isWrite, block, nblks, blockSize_,
+        ioBounce_, TB376FC_USB_MSC_BOT_MAX_CHUNK, &res);
+    IOLockUnlock(ioLock_);
+
+    if (res.precheckFailed) {
+        release();
+        return kIOReturnNotReady;
     }
 
-    IOLockUnlock(gOtgLock);
-    completion->action(completion->target, completion->parameter, ioRet, doneBytes);
+    IOReturn ioRet = kIOReturnSuccess;
+    if (res.status == TB376FC_OTG_ERR_NOT_READY) {
+        ioRet = kIOReturnNotReady;
+    } else if (res.status == TB376FC_OTG_ERR_READONLY) {
+        ioRet = kIOReturnNotWritable;
+    } else if (res.status == TB376FC_OTG_ERR_ARG) {
+        ioRet = kIOReturnBadArgument;
+    } else if (res.status != TB376FC_OTG_OK) {
+        ioRet = kIOReturnIOError;
+    }
+
+    completion->action(completion->target, completion->parameter, ioRet, res.doneBytes);
     release();
     return kIOReturnSuccess;
 }

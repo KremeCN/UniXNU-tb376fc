@@ -3025,6 +3025,12 @@ extern "C" int tb376fc_dwc3_usb_host_exit_recover(bool doSoftReset) {
             syncEngineTelemetry(gUsbEngine);
             if (rc == TB376FC_USB_ERR_SMMU_FAULT) {
                 gUsbCtx.allowWrites = false;
+            } else if (rc == TB376FC_USB_OK) {
+                // Soft-reset restored DWC3 to active peripheral mode (RUN_STOP=1, SUSPHY=0):
+                // resync VBUS FSM & suspended flag under gUsbEngineLock so unplugged S2Idle
+                // cleanly re-emits ACT_SUSPEND instead of staying stuck in SUSPENDED while PHY burns power.
+                tb376fc_usb_vbus_fsm_on_host_exit_reset(&gUsbVbusFsm);
+                __atomic_store_n(&gUsbVbusSuspendedFlag, 0u, __ATOMIC_RELEASE);
             }
         } else {
             rc = -1;
@@ -3283,9 +3289,11 @@ static void usbPollThreadEntry(void * /*param*/, wait_result_t /*wr*/) {
 
             if (!stopOnFault && dbgBound) {
                 const uint64_t hbNowTicks = mach_absolute_time();
-                if (gUsbEngine.configured && usbHbMs != 0u) {
+                const uint32_t effHbMs = tb376fc_usb_s2idle_effective_hb_ms(
+                    usbHbMs, gUsbVbusFsm.enabled, s2IdleState);
+                if (gUsbEngine.configured && effHbMs != 0u) {
                     const uint64_t hbElapsedMs = tb376fc_usb_ns_to_ms(usbElapsedNs(hbNowTicks, lastHbTicks));
-                    if (hbElapsedMs >= static_cast<uint64_t>(usbHbMs)) {
+                    if (hbElapsedMs >= static_cast<uint64_t>(effHbMs)) {
                         lastHbTicks = hbNowTicks;
                         hbSeq += 1u;
                         int n = snprintf(

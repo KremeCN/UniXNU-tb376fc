@@ -1001,10 +1001,10 @@ void testWallClockHelpersHyg01() {
 }
 
 // ============================================================================
-// Suite 8: USB-SLEEP-01 S2Idle Tethered 200 ms Backoff & NCM TX Gate
+// Suite 8: USB-SLEEP-01 S2Idle Tethered 500 ms Backoff & NCM TX Gate
 // ============================================================================
 static void testUsbSleep01S2IdleBackoffAndNcmGate() {
-    CHECK(TB376FC_USB_S2IDLE_POLL_MS == 200u, "S2Idle tethered poll constant == 200 ms");
+    CHECK(TB376FC_USB_S2IDLE_POLL_MS == 500u, "S2Idle tethered poll constant == 500 ms");
     // 1. State classification across all 5 S2Idle states (+ out-of-range fail-open awake)
     CHECK(tb376fc_usb_s2idle_is_asleep(TB376FC_USB_S2IDLE_STATE_ACTIVE) == 0u, "ACTIVE -> awake");
     CHECK(tb376fc_usb_s2idle_is_asleep(TB376FC_USB_S2IDLE_STATE_DIMMED) == 0u, "DIMMED -> awake");
@@ -1013,7 +1013,7 @@ static void testUsbSleep01S2IdleBackoffAndNcmGate() {
     CHECK(tb376fc_usb_s2idle_is_asleep(TB376FC_USB_S2IDLE_STATE_WAKING) == 0u, "WAKING(4) -> awake");
     CHECK(tb376fc_usb_s2idle_is_asleep(99u) == 0u, "Unknown S2Idle state fails open awake");
 
-    // 2. Rollback invariant: tb376fc-usb-vbus-track=0 MUST bypass BOTH S2Idle 200ms & NCM gate!
+    // 2. Rollback invariant: tb376fc-usb-vbus-track=0 MUST bypass BOTH S2Idle 500ms & NCM gate!
     uint32_t q = 60u;
     CHECK(tb376fc_usb_s2idle_should_gate_ncm(0u, 0u, TB376FC_USB_S2IDLE_STATE_BLANKED) == 0u,
           "Rollback: BLANKED does not gate NCM");
@@ -1029,18 +1029,18 @@ static void testUsbSleep01S2IdleBackoffAndNcmGate() {
               0u, 0u, 1u, 1u, TB376FC_USB_S2IDLE_STATE_QUIESCED, 1u, 0u, &q, 5u) == 1u,
           "Rollback + active=1 stays 1 ms in QUIESCED");
 
-    // 3. Unplugged VBUS-suspended (1000 ms) ALWAYS takes priority over tethered S2Idle (200 ms)
+    // 3. Unplugged VBUS-suspended (1000 ms) ALWAYS takes priority over tethered S2Idle (500 ms)
     for (uint32_t st = 0u; st <= 4u; ++st) {
         q = 25u;
         CHECK(tb376fc_usb_vbus_compute_poll_sleep_ms_s2idle(
-                  1u, 1u, 1u, 0u, st, 1u, 1u, &q, 200u) == 1000u && q == 0u,
+                  1u, 1u, 1u, 0u, st, 1u, 1u, &q, 500u) == 1000u && q == 0u,
               "Unplugged VBUS-suspended always returns 1000 ms in every S2Idle state");
         CHECK(tb376fc_usb_s2idle_should_gate_ncm(1u, 1u, st) == 0u,
               "VBUS-suspended returns ncm_gate=0");
     }
 
-    // 4. Tethered S2Idle sleep entry during active burst: drains <=10 ms then locks at 200 ms!
-    //    Sustained unsolicited outbound/NCM activity (active=1, dbg_rx_active=0) MUST NOT break 200 ms!
+    // 4. Tethered S2Idle sleep entry during active burst: drains <=10 ms then locks at 500 ms!
+    //    Sustained unsolicited outbound/NCM activity (active=1, dbg_rx_active=0) MUST NOT break 500 ms!
     q = 0u;
     uint32_t prev = 1u;
     for (uint32_t i = 0u; i < 9u; ++i) {
@@ -1051,27 +1051,27 @@ static void testUsbSleep01S2IdleBackoffAndNcmGate() {
     prev = tb376fc_usb_vbus_compute_poll_sleep_ms_s2idle(
         1u, 0u, 1u, 1u, TB376FC_USB_S2IDLE_STATE_BLANKED, 1u, 0u, &q, prev);
     CHECK(prev == TB376FC_USB_S2IDLE_POLL_MS && q == TB376FC_USB_S2IDLE_DBG_BURST_QUIET_MS,
-          "At 10 ms into BLANKED locks to 200 ms");
+          "At 10 ms into BLANKED locks to 500 ms");
 
-    // Simulate 200 ticks (40 seconds) of S2Idle QUIESCED with continuous outbound active=1 (hb/NCM storm)
+    // Simulate 200 ticks (100 seconds) of S2Idle QUIESCED with continuous outbound active=1 (hb/NCM storm)
     for (uint32_t i = 0u; i < 200u; ++i) {
         CHECK(tb376fc_usb_s2idle_should_gate_ncm(1u, 0u, TB376FC_USB_S2IDLE_STATE_QUIESCED) == 1u,
               "NCM gated throughout QUIESCED");
         prev = tb376fc_usb_vbus_compute_poll_sleep_ms_s2idle(
             1u, 0u, 1u, 1u, TB376FC_USB_S2IDLE_STATE_QUIESCED, 1u, 0u, &q, prev);
         CHECK(prev == TB376FC_USB_S2IDLE_POLL_MS,
-              "Sustained outbound active=1 NEVER breaks 200 ms S2Idle cadence");
+              "Sustained outbound active=1 NEVER breaks 500 ms S2Idle cadence");
     }
 
-    // Also verify NULL quiet pointer works cleanly & immediately returns 200 ms
+    // Also verify NULL quiet pointer works cleanly & immediately returns 500 ms
     CHECK(tb376fc_usb_vbus_compute_poll_sleep_ms_s2idle(
-              1u, 0u, 1u, 1u, TB376FC_USB_S2IDLE_STATE_QUIESCED, 1u, 0u, nullptr, 1u) == 200u,
-          "NULL quiet pointer returns 200 ms cleanly");
+              1u, 0u, 1u, 1u, TB376FC_USB_S2IDLE_STATE_QUIESCED, 1u, 0u, nullptr, 1u) == 500u,
+          "NULL quiet pointer returns 500 ms cleanly");
 
     // 5. Incoming host USB-DBG RX command (e.g. KEY1 / PING) while asleep triggers immediate 1 ms burst,
-    //    and smoothly returns to 200 ms after 10 ms if device remains asleep (e.g. PING).
+    //    and smoothly returns to 500 ms after 10 ms if device remains asleep (e.g. PING).
     prev = tb376fc_usb_vbus_compute_poll_sleep_ms_s2idle(
-        1u, 0u, 1u, 1u, TB376FC_USB_S2IDLE_STATE_QUIESCED, 1u, 1u, &q, 200u);
+        1u, 0u, 1u, 1u, TB376FC_USB_S2IDLE_STATE_QUIESCED, 1u, 1u, &q, 500u);
     CHECK(prev == 1u && q == 0u, "Host DBG RX cmd resets quiet & drops to 1 ms turnaround");
     for (uint32_t i = 0u; i < 9u; ++i) {
         prev = tb376fc_usb_vbus_compute_poll_sleep_ms_s2idle(
@@ -1080,18 +1080,18 @@ static void testUsbSleep01S2IdleBackoffAndNcmGate() {
     }
     prev = tb376fc_usb_vbus_compute_poll_sleep_ms_s2idle(
         1u, 0u, 1u, 1u, TB376FC_USB_S2IDLE_STATE_QUIESCED, 0u, 0u, &q, prev);
-    CHECK(prev == 200u, "Non-waking DBG RX returns cleanly to 200 ms after 10 ms");
+    CHECK(prev == 500u, "Non-waking DBG RX returns cleanly to 500 ms after 10 ms");
 
     // 6. 10x S2Idle sleep/wake transitions: instant wake to 1 ms + NCM un-gated on WAKING(4) / ACTIVE(0)!
     for (uint32_t cyc = 0u; cyc < 10u; ++cyc) {
-        // Enter sleep from quiet idle (q=50, prev=5 -> immediate 200 ms, zero drain ticks!)
+        // Enter sleep from quiet idle (q=50, prev=5 -> immediate 500 ms, zero drain ticks!)
         q = 50u;
         prev = 5u;
         CHECK(tb376fc_usb_s2idle_should_gate_ncm(1u, 0u, TB376FC_USB_S2IDLE_STATE_QUIESCED) == 1u,
               "Cycle sleep gates NCM");
         prev = tb376fc_usb_vbus_compute_poll_sleep_ms_s2idle(
             1u, 0u, 1u, 1u, TB376FC_USB_S2IDLE_STATE_QUIESCED, 1u, 0u, &q, prev);
-        CHECK(prev == 200u, "Already-quiet sleep entry jumps immediately to 200 ms");
+        CHECK(prev == 500u, "Already-quiet sleep entry jumps immediately to 500 ms");
 
         // Exit sleep -> WAKING(4) -> immediate un-gate & 1 ms wake responsiveness!
         const uint32_t wakeSt = (cyc % 2u == 0u) ? TB376FC_USB_S2IDLE_STATE_WAKING : TB376FC_USB_S2IDLE_STATE_ACTIVE;
@@ -1114,6 +1114,107 @@ static void testUsbSleep01S2IdleBackoffAndNcmGate() {
     CHECK(tb376fc_usb_should_poll_device(1u, 0u) == 0u, "VBUS-suspended peripheral never polls DWC3 device");
     CHECK(tb376fc_usb_should_poll_device(0u, 1u) == 0u, "OTG Host active MUST suppress DWC3 device poll (PD dock safe)");
     CHECK(tb376fc_usb_should_poll_device(1u, 1u) == 0u, "Suspended + OTG Host active suppresses DWC3 device poll");
+
+    // 8. S2Idle USB-DBG heartbeat stretch (5 s awake -> 60 s asleep, preserving disable & rollback)
+    CHECK(TB376FC_USB_S2IDLE_HB_MS == 60000u, "S2Idle USB-DBG heartbeat constant is 60000 ms");
+    CHECK(tb376fc_usb_s2idle_effective_hb_ms(0u, 1u, TB376FC_USB_S2IDLE_STATE_QUIESCED) == 0u,
+          "Disabled heartbeat (0) stays 0 during S2Idle");
+    CHECK(tb376fc_usb_s2idle_effective_hb_ms(5000u, 0u, TB376FC_USB_S2IDLE_STATE_QUIESCED) == 5000u,
+          "vbus_track=0 rollback preserves 5000 ms heartbeat during S2Idle");
+    CHECK(tb376fc_usb_s2idle_effective_hb_ms(5000u, 1u, TB376FC_USB_S2IDLE_STATE_ACTIVE) == 5000u,
+          "ACTIVE awake state keeps 5000 ms heartbeat");
+    CHECK(tb376fc_usb_s2idle_effective_hb_ms(5000u, 1u, TB376FC_USB_S2IDLE_STATE_WAKING) == 5000u,
+          "WAKING state immediately restores 5000 ms heartbeat");
+    CHECK(tb376fc_usb_s2idle_effective_hb_ms(5000u, 1u, TB376FC_USB_S2IDLE_STATE_BLANKED) == 60000u,
+          "BLANKED S2Idle stretches 5000 ms heartbeat to 60000 ms");
+    CHECK(tb376fc_usb_s2idle_effective_hb_ms(5000u, 1u, TB376FC_USB_S2IDLE_STATE_QUIESCED) == 60000u,
+          "QUIESCED S2Idle stretches 5000 ms heartbeat to 60000 ms");
+    CHECK(tb376fc_usb_s2idle_effective_hb_ms(120000u, 1u, TB376FC_USB_S2IDLE_STATE_QUIESCED) == 120000u,
+          "Custom heartbeat > 60000 ms is never shortened during S2Idle");
+}
+
+// ============================================================================
+// Suite 9: OTG Host Exit Soft-Reset VBUS FSM Resync (Prevents Permanent PHY Burn)
+// ============================================================================
+static void testOtgHostExitVbusFsmResync() {
+    MockUsbHw hw;
+    alignas(64) uint8_t evtBuf[TB376FC_USB_DMA_PAGE_BYTES] = {};
+    alignas(64) uint8_t ctrlBuf[TB376FC_USB_DMA_PAGE_BYTES] = {};
+    hw.evtVirt = evtBuf;
+    hw.evtBytes = TB376FC_USB_EVT_BUF_DEFAULT_BYTES;
+
+    Tb376fcDwc3Ops ops{&hw, mockRead32, mockWrite32, mockDsb, mockUdelay, mockCacheFlush};
+    Tb376fcDwc3DmaArena dma{evtBuf, 0x8d0000000ull, TB376FC_USB_EVT_BUF_DEFAULT_BYTES,
+                            ctrlBuf, 0x8d0001000ull, TB376FC_USB_DMA_PAGE_BYTES};
+    Tb376fcDwc3Config cfg{};
+    tb376fcDwc3DefaultConfig(&cfg);
+    cfg.cmdTimeoutLoops = 32u;
+
+    Tb376fcDwc3Engine eng{};
+    CHECK(tb376fcDwc3Start(&eng, &ops, &dma, &cfg) == TB376FC_USB_OK, "OTG-exit resync engine start ok");
+
+    Tb376fcUsbVbusFsm fsm;
+    tb376fc_usb_vbus_fsm_init(&fsm, 1u);
+
+    // 1. Unplugged S2Idle: 2 distinct absent samples -> DWC3 PHY suspends (SUSPHY=1, RUN_STOP=0).
+    Tb376fcUsbVbusSample abs1{1u, 10u, 0u, 1u, 0u, 0u};
+    Tb376fcUsbVbusSample abs2{1u, 11u, 0u, 1u, 0u, 0u};
+    CHECK(tb376fc_usb_vbus_fsm_step(&fsm, &abs1) == TB376FC_USB_VBUS_ACT_NONE, "First unplug sample debounces");
+    CHECK(tb376fc_usb_vbus_fsm_step(&fsm, &abs2) == TB376FC_USB_VBUS_ACT_SUSPEND, "Second unplug sample suspends");
+    Tb376fcUsbVbusRegSnap snap{};
+    CHECK(tb376fcDwc3HostTestVbusSuspend(&eng, &snap) == TB376FC_USB_OK, "Initial VBUS suspend ok");
+    tb376fc_usb_vbus_fsm_commit_suspend(&fsm, 1u);
+    CHECK(fsm.state == TB376FC_USB_VBUS_STATE_SUSPENDED && fsm.suspend_count == 1u,
+          "FSM in SUSPENDED after initial unplug");
+    CHECK((hw.gusb2phycfg0 & TB376FC_USB_VBUS_GUSB2_SUSPHY) != 0u &&
+          (hw.dctl & TB376FC_DWC3_DCTL_RUN_STOP) == 0u,
+          "HW suspended: SUSPHY=1, RUN_STOP=0");
+
+    // 2. User plugs OTG host device: OTG clears SUSPHY, FSM skips while otg_host_active=1.
+    hw.gusb2phycfg0 &= ~TB376FC_USB_VBUS_GUSB2_SUSPHY;
+    hw.gusb3pipectl0 &= ~TB376FC_USB_VBUS_GUSB3_SUSPHY;
+    Tb376fcUsbVbusSample otgActive{1u, 12u, 0u, 1u, 0u, 1u};
+    CHECK(tb376fc_usb_vbus_fsm_step(&fsm, &otgActive) == TB376FC_USB_VBUS_ACT_NONE,
+          "OTG host active skips VBUS FSM step");
+    CHECK(fsm.state == TB376FC_USB_VBUS_STATE_SUSPENDED && fsm.otg_skip_count == 1u,
+          "FSM stays SUSPENDED during OTG host ownership");
+
+    // 3. User unplugs OTG device -> tb376fc_dwc3_usb_host_exit_recover(true) runs SoftReset + FSM resync.
+    CHECK(tb376fcDwc3SoftReset(&eng) == TB376FC_USB_OK, "Host-exit SoftReset leaves DWC3 ACTIVE");
+    CHECK((hw.dctl & TB376FC_DWC3_DCTL_RUN_STOP) != 0u &&
+          (hw.gusb2phycfg0 & TB376FC_USB_VBUS_GUSB2_SUSPHY) == 0u,
+          "Post-SoftReset HW is RUN_STOP=1, SUSPHY=0");
+    tb376fc_usb_vbus_fsm_on_host_exit_reset(&fsm);
+    CHECK(fsm.enabled == 1u && fsm.state == TB376FC_USB_VBUS_STATE_ACTIVE &&
+          fsm.absent_streak == 0u && fsm.has_last_seq == 0u &&
+          fsm.suspend_count == 1u && fsm.otg_skip_count == 1u,
+          "Host-exit reset forces ACTIVE & clears streak/last_seq while preserving counters");
+
+    // 4. Subsequent unplugged S2Idle MUST re-emit ACT_SUSPEND after 2 distinct absent samples!
+    Tb376fcUsbVbusSample post1{1u, 11u, 0u, 1u, 0u, 0u};
+    Tb376fcUsbVbusSample post1Dup{1u, 11u, 0u, 1u, 0u, 0u};
+    Tb376fcUsbVbusSample post2{1u, 12u, 0u, 1u, 0u, 0u};
+    CHECK(tb376fc_usb_vbus_fsm_step(&fsm, &post1) == TB376FC_USB_VBUS_ACT_NONE && fsm.absent_streak == 1u,
+          "Post-OTG first absent sample debounces (streak=1)");
+    CHECK(tb376fc_usb_vbus_fsm_step(&fsm, &post1Dup) == TB376FC_USB_VBUS_ACT_NONE && fsm.absent_streak == 1u,
+          "Post-OTG repeated seq never advances debounce");
+    CHECK(tb376fc_usb_vbus_fsm_step(&fsm, &post2) == TB376FC_USB_VBUS_ACT_SUSPEND,
+          "Post-OTG second distinct absent sample re-emits ACT_SUSPEND (no permanent PHY burn!)");
+    CHECK(tb376fcDwc3HostTestVbusSuspend(&eng, &snap) == TB376FC_USB_OK, "Post-OTG re-suspend succeeds");
+    tb376fc_usb_vbus_fsm_commit_suspend(&fsm, 1u);
+    CHECK(fsm.state == TB376FC_USB_VBUS_STATE_SUSPENDED && fsm.suspend_count == 2u,
+          "FSM cleanly re-suspended after OTG exit");
+    CHECK((hw.gusb2phycfg0 & TB376FC_USB_VBUS_GUSB2_SUSPHY) != 0u &&
+          (hw.dctl & TB376FC_DWC3_DCTL_RUN_STOP) == 0u,
+          "HW cleanly back in SUSPHY=1, RUN_STOP=0");
+
+    // 5. Negative/null guards: null pointer is safe, disabled FSM stays disabled.
+    tb376fc_usb_vbus_fsm_on_host_exit_reset(nullptr);
+    Tb376fcUsbVbusFsm disabledFsm;
+    tb376fc_usb_vbus_fsm_init(&disabledFsm, 0u);
+    tb376fc_usb_vbus_fsm_on_host_exit_reset(&disabledFsm);
+    CHECK(disabledFsm.enabled == 0u && disabledFsm.state == TB376FC_USB_VBUS_STATE_ACTIVE,
+          "Disabled FSM stays disabled across host-exit reset");
 }
 
 }  // namespace
@@ -1127,12 +1228,13 @@ int main() {
     testFaultHandling();
     testWallClockHelpersHyg01();
     testUsbSleep01S2IdleBackoffAndNcmGate();
+    testOtgHostExitVbusFsmResync();
 
     if (gFailures != 0) {
         std::fprintf(stderr, "[test_usb_vbus] FAILED (%d failures / %d checks)\n", gFailures, gChecks);
         return 1;
     }
-    std::printf("[test_usb_vbus] PASS: %d/%d checks (gate, 2-sample debounce, masks, firewall, 10x replug re-enum, fault quiesce, HYG-01 wall-clock, USB-SLEEP-01)\n",
+    std::printf("[test_usb_vbus] PASS: %d/%d checks (gate, 2-sample debounce, masks, firewall, 10x replug re-enum, fault quiesce, HYG-01 wall-clock, USB-SLEEP-01, OTG-exit FSM resync)\n",
                 gChecks, gChecks);
     return 0;
 }

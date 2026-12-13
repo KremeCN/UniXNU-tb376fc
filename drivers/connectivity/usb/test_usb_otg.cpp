@@ -479,7 +479,11 @@ struct SimUsbDevice {
     uint32_t mscBlockSize = 512U;
     uint32_t lastCbwTag = 0U;
     uint8_t lastScsiOp = 0U;
+    uint32_t lastScsiLba = 0U;
+    uint16_t lastScsiBlocks = 0U;
+    uint32_t lastCbwDataLen = 0U;
     uint8_t mscStage = 0U; // 0=CBW, 1=Data, 2=CSW
+    std::vector<uint8_t> mscStorage;
     uint8_t configSet = 0U;
     bool bootProtoSet = false;
 };
@@ -706,12 +710,26 @@ struct SimXhciHw {
                     const uint32_t n = (reqLen < dev.hidReport.size()) ? reqLen : static_cast<uint32_t>(dev.hidReport.size());
                     std::memcpy(buf, dev.hidReport.data(), n);
                     residual = reqLen - n;
-                } else if ((dci & 1U) == 0U) {
+                } else if ((dci & 1U) == 0U && dev.mscStage == 0U) {
                     // Bulk OUT: CBW
                     REQUIRE(reqLen == 31U && getLe32(buf) == TB376FC_USB_MSC_CBW_SIG);
                     dev.lastCbwTag = getLe32(buf + 4U);
+                    dev.lastCbwDataLen = getLe32(buf + 8U);
                     dev.lastScsiOp = buf[15];
-                    dev.mscStage = 1U;
+                    dev.lastScsiLba = (static_cast<uint32_t>(buf[17]) << 24U) |
+                                      (static_cast<uint32_t>(buf[18]) << 16U) |
+                                      (static_cast<uint32_t>(buf[19]) << 8U) |
+                                      static_cast<uint32_t>(buf[20]);
+                    dev.lastScsiBlocks = static_cast<uint16_t>((static_cast<uint16_t>(buf[22]) << 8U) | buf[23]);
+                    dev.mscStage = (dev.lastCbwDataLen > 0U) ? 1U : 2U;
+                } else if ((dci & 1U) == 0U && dev.mscStage == 1U) {
+                    // Bulk OUT: SCSI WRITE(10) Data
+                    if (dev.lastScsiOp == 0x2AU) {
+                        const size_t off = static_cast<size_t>(dev.lastScsiLba) * dev.mscBlockSize;
+                        REQUIRE(off + reqLen <= dev.mscStorage.size());
+                        std::memcpy(dev.mscStorage.data() + off, buf, reqLen);
+                    }
+                    dev.mscStage = 2U;
                 } else if (dev.mscStage == 1U) {
                     // Bulk IN: SCSI Data
                     std::memset(buf, 0, reqLen);
@@ -723,6 +741,10 @@ struct SimXhciHw {
                     } else if (dev.lastScsiOp == 0x25U && reqLen >= 8U) {
                         putBe32(buf + 0U, 62530623U); // ~32 GB flash drive
                         putBe32(buf + 4U, dev.mscBlockSize);
+                    } else if (dev.lastScsiOp == 0x28U) {
+                        const size_t off = static_cast<size_t>(dev.lastScsiLba) * dev.mscBlockSize;
+                        REQUIRE(off + reqLen <= dev.mscStorage.size());
+                        std::memcpy(buf, dev.mscStorage.data() + off, reqLen);
                     }
                     dev.mscStage = 2U;
                 } else {
@@ -1184,6 +1206,219 @@ void testXhciScratchpadCacheFlush() {
     std::printf("[PASS] Test 7: xHCI scratchpad DMA pages cache-flushed before DCBAAP\n");
 }
 
+void testMscPerChunkLockAndSurpriseUnplug() {
+    SimXhciHw hw;
+    std::vector<uint8_t> arena(TB376FC_XHCI_DMA_ARENA_BYTES, 0U);
+    hw.dmaVirt = arena.data();
+    hw.dmaPhys = 0x84000000ULL;
+    hw.dmaSize = TB376FC_XHCI_DMA_ARENA_BYTES;
+    setupSimulatedPeripherals(hw);
+    hw.ports[2].mscStorage.assign(128U * 1024U, 0U); // 128 KiB (256 x 512B sectors)
+
+    Tb376fcOtgMmioOps mmioOps = {&hw, simXhciRead32, simXhciWrite32, nullptr, nullptr, nullptr};
+    Tb376fcOtgDmaArena dma = {hw.dmaVirt, hw.dmaPhys, hw.dmaSize};
+    Tb376fcOtgBootConfig cfg = {false, false, true, false, 1000U};
+    Tb376fcOtgController ctrl;
+    tb376fc_usb_otg_controller_init(&ctrl, &cfg);
+    tb376fc_usb_otg_set_msc_readonly(&ctrl, false);
+
+    Tb376fcOtgSpmiSnapshot rdSnap;
+    std::memset(&rdSnap, 0, sizeof(rdSnap));
+    rdSnap.valid = true; rdSnap.attached = true;
+    rdSnap.polarity = TB376FC_OTG_CC_CC1; rdSnap.role = TB376FC_OTG_ROLE_SOURCE_DFP;
+    Tb376fcOtgDwc3RoSnapshot dwc3Snap;
+    REQUIRE(tb376fc_usb_otg_dwc3_probe_ro(&mmioOps, &dwc3Snap) == TB376FC_OTG_OK);
+    tb376fc_usb_otg_eval_drd_policy(&ctrl, &rdSnap, nullptr, &dwc3Snap);
+    REQUIRE(tb376fc_usb_otg_enter_host_mode(&ctrl, &mmioOps, &dma) == TB376FC_OTG_OK);
+    REQUIRE(tb376fc_usb_otg_xhci_enumerate_ports(&ctrl, &mmioOps) == TB376FC_OTG_OK);
+    REQUIRE(ctrl.devices[2].kind == TB376FC_OTG_DEV_KIND_MSC_BOT);
+    const uint8_t mscSlotId = ctrl.devices[2].slotId;
+
+    struct ChunkHarness {
+        Tb376fcOtgController *ctrl = nullptr;
+        Tb376fcOtgMmioOps mmioOps = {};
+        uint32_t devIndex = 2U;
+        uint8_t expectedSlotId = 0U;
+        bool online = true;
+        uint32_t activeHidCount = 1U;
+        bool lockHeld = false;
+        uint32_t lockCount = 0U;
+        uint32_t unlockCount = 0U;
+        uint32_t interleavedHidPolls = 0U;
+        uint32_t unplugAfterUnlock = 0U;
+        uint32_t dropHostAfterUnlock = 0U;
+        uint32_t swapSlotAfterUnlock = 0U;
+        std::vector<uint8_t> clientBuf;
+
+        static void lockFn(void *raw) {
+            auto *h = static_cast<ChunkHarness *>(raw);
+            REQUIRE(!h->lockHeld);
+            h->lockHeld = true;
+            h->lockCount += 1U;
+        }
+        static void unlockFn(void *raw) {
+            auto *h = static_cast<ChunkHarness *>(raw);
+            REQUIRE(h->lockHeld);
+            h->lockHeld = false;
+            h->unlockCount += 1U;
+            if (h->unplugAfterUnlock > 0U && h->unlockCount == h->unplugAfterUnlock) {
+                h->online = false;
+            }
+            if (h->dropHostAfterUnlock > 0U && h->unlockCount == h->dropHostAfterUnlock) {
+                h->ctrl->hostActive = false;
+            }
+            if (h->swapSlotAfterUnlock > 0U && h->unlockCount == h->swapSlotAfterUnlock) {
+                h->ctrl->devices[h->devIndex].slotId = static_cast<uint8_t>(h->expectedSlotId + 1U);
+            }
+        }
+        static bool validateLockedFn(
+            void *raw,
+            Tb376fcOtgController **outCtrl,
+            Tb376fcOtgMmioOps *outOps,
+            uint32_t *outHidCount) {
+            auto *h = static_cast<ChunkHarness *>(raw);
+            REQUIRE(h->lockHeld);
+            if (!h->online || !h->ctrl->hostActive ||
+                h->devIndex >= TB376FC_XHCI_MAX_SLOTS ||
+                !h->ctrl->devices[h->devIndex].valid ||
+                h->ctrl->devices[h->devIndex].slotId != h->expectedSlotId) {
+                return false;
+            }
+            *outCtrl = h->ctrl;
+            *outOps = h->mmioOps;
+            *outHidCount = h->activeHidCount;
+            return true;
+        }
+        static size_t readClientFn(void *raw, uint64_t off, void *dst, size_t len) {
+            auto *h = static_cast<ChunkHarness *>(raw);
+            REQUIRE(!h->lockHeld); // Client buffer copy runs OUTSIDE gOtgLock!
+            if (off + len > h->clientBuf.size()) return 0U;
+            std::memcpy(dst, h->clientBuf.data() + off, len);
+            return len;
+        }
+        static size_t writeClientFn(void *raw, uint64_t off, const void *src, size_t len) {
+            auto *h = static_cast<ChunkHarness *>(raw);
+            REQUIRE(!h->lockHeld); // Client buffer copy runs OUTSIDE gOtgLock!
+            if (off + len > h->clientBuf.size()) return 0U;
+            std::memcpy(h->clientBuf.data() + off, src, len);
+            return len;
+        }
+        static void yieldForHidFn(void *raw) {
+            auto *h = static_cast<ChunkHarness *>(raw);
+            REQUIRE(!h->lockHeld); // Must yield with gOtgLock unlocked so HID mouse/kbd never freeze!
+            // Simulate otgHidPollThread acquiring gOtgLock and polling the hub mouse between MSC chunks
+            if (h->ctrl->hostActive) {
+                uint8_t rpt[4] = {};
+                uint32_t rptLen = 0U;
+                h->lockHeld = true;
+                REQUIRE(tb376fc_usb_otg_xhci_read_hid_boot_report(
+                            h->ctrl, &h->mmioOps, 1U, rpt, sizeof(rpt), &rptLen) == TB376FC_OTG_OK);
+                h->lockHeld = false;
+                REQUIRE(rptLen == 4U && rpt[0] == 0x01U);
+                h->interleavedHidPolls += 1U;
+            }
+        }
+    };
+
+    std::vector<uint8_t> bounce(TB376FC_USB_MSC_BOT_MAX_CHUNK, 0U);
+    ChunkHarness h;
+    h.ctrl = &ctrl;
+    h.mmioOps = mmioOps;
+    h.devIndex = 2U;
+    h.expectedSlotId = mscSlotId;
+
+    Tb376fcOtgMscChunkedOps ops = {
+        &h,
+        &ChunkHarness::lockFn,
+        &ChunkHarness::unlockFn,
+        &ChunkHarness::validateLockedFn,
+        &ChunkHarness::readClientFn,
+        &ChunkHarness::writeClientFn,
+        &ChunkHarness::yieldForHidFn
+    };
+
+    const uint32_t kTotalBytes = 64U * 1024U;
+    const uint32_t kExpectedChunks = kTotalBytes / TB376FC_USB_MSC_BOT_MAX_CHUNK;
+
+    // 1. 64 KiB WRITE(10) = kExpectedChunks BOT chunks with active HID: unlocks per chunk & yields between chunks
+    h.clientBuf.resize(kTotalBytes);
+    for (size_t i = 0; i < h.clientBuf.size(); ++i) {
+        h.clientBuf[i] = static_cast<uint8_t>((i * 131U + 17U) & 0xffU);
+    }
+    Tb376fcOtgMscChunkedResult res;
+    REQUIRE(tb376fc_usb_otg_msc_chunked_rw(
+                &ops, 2U, true, 16ULL, 128ULL, 512U, bounce.data(), bounce.size(), &res) == TB376FC_OTG_OK);
+    REQUIRE(!h.lockHeld && h.lockCount == kExpectedChunks && h.unlockCount == kExpectedChunks);
+    REQUIRE(res.doneBytes == kTotalBytes && res.chunksExecuted == kExpectedChunks && res.lockAcquires == kExpectedChunks);
+    REQUIRE(res.hidYields == kExpectedChunks - 1U && h.interleavedHidPolls == kExpectedChunks - 1U && !res.precheckFailed);
+
+    // 2. 64 KiB READ(10) with activeHidCount == 0: unlocks per chunk, 0 HID yields, exact data match
+    std::vector<uint8_t> expected = h.clientBuf;
+    h.clientBuf.assign(kTotalBytes, 0U);
+    h.activeHidCount = 0U;
+    h.lockCount = 0U;
+    h.unlockCount = 0U;
+    h.interleavedHidPolls = 0U;
+    REQUIRE(tb376fc_usb_otg_msc_chunked_rw(
+                &ops, 2U, false, 16ULL, 128ULL, 512U, bounce.data(), bounce.size(), &res) == TB376FC_OTG_OK);
+    REQUIRE(!h.lockHeld && h.lockCount == kExpectedChunks && h.unlockCount == kExpectedChunks);
+    REQUIRE(res.doneBytes == kTotalBytes && res.chunksExecuted == kExpectedChunks && res.hidYields == 0U);
+    REQUIRE(h.clientBuf == expected);
+
+    // 3. Surprise-unplug (markOffline) after chunk 2: aborts cleanly on chunk 3 re-validation!
+    h.clientBuf.assign(kTotalBytes, 0U);
+    h.activeHidCount = 1U;
+    h.lockCount = 0U;
+    h.unlockCount = 0U;
+    h.unplugAfterUnlock = 2U;
+    REQUIRE(tb376fc_usb_otg_msc_chunked_rw(
+                &ops, 2U, false, 16ULL, 128ULL, 512U, bounce.data(), bounce.size(), &res) == TB376FC_OTG_ERR_NOT_READY);
+    REQUIRE(!h.lockHeld && h.lockCount == 3U && h.unlockCount == 3U);
+    REQUIRE(!res.precheckFailed && res.chunksExecuted == 2U &&
+            res.doneBytes == static_cast<uint64_t>(TB376FC_USB_MSC_BOT_MAX_CHUNK) * 2ULL);
+
+    // 4. Pre-offline device (before chunk 0): sets precheckFailed=true, doneBytes=0, chunksExecuted=0
+    h.unplugAfterUnlock = 0U;
+    h.lockCount = 0U;
+    h.unlockCount = 0U;
+    REQUIRE(tb376fc_usb_otg_msc_chunked_rw(
+                &ops, 2U, false, 16ULL, 128ULL, 512U, bounce.data(), bounce.size(), &res) == TB376FC_OTG_ERR_NOT_READY);
+    REQUIRE(!h.lockHeld && res.precheckFailed && res.chunksExecuted == 0U && res.doneBytes == 0ULL);
+
+    // 5. Mid-transfer slotId change (re-enumerated slot) aborts cleanly on next chunk!
+    h.online = true;
+    h.lockCount = 0U;
+    h.unlockCount = 0U;
+    h.swapSlotAfterUnlock = 1U;
+    REQUIRE(tb376fc_usb_otg_msc_chunked_rw(
+                &ops, 2U, false, 16ULL, 128ULL, 512U, bounce.data(), bounce.size(), &res) == TB376FC_OTG_ERR_NOT_READY);
+    REQUIRE(!h.lockHeld && !res.precheckFailed && res.chunksExecuted == 1U &&
+            res.doneBytes == static_cast<uint64_t>(TB376FC_USB_MSC_BOT_MAX_CHUNK));
+    ctrl.devices[2].slotId = mscSlotId;
+    h.swapSlotAfterUnlock = 0U;
+
+    // 6. Mid-transfer hostActive=false (host exit) aborts cleanly on next chunk!
+    h.lockCount = 0U;
+    h.unlockCount = 0U;
+    h.dropHostAfterUnlock = 1U;
+    REQUIRE(tb376fc_usb_otg_msc_chunked_rw(
+                &ops, 2U, false, 16ULL, 128ULL, 512U, bounce.data(), bounce.size(), &res) == TB376FC_OTG_ERR_NOT_READY);
+    REQUIRE(!h.lockHeld && !res.precheckFailed && res.chunksExecuted == 1U &&
+            res.doneBytes == static_cast<uint64_t>(TB376FC_USB_MSC_BOT_MAX_CHUNK));
+    ctrl.hostActive = true;
+    h.dropHostAfterUnlock = 0U;
+
+    // 7. Read-only MSC rejects write cleanly with lock released
+    tb376fc_usb_otg_set_msc_readonly(&ctrl, true);
+    h.clientBuf = expected;
+    REQUIRE(tb376fc_usb_otg_msc_chunked_rw(
+                &ops, 2U, true, 16ULL, 32ULL, 512U, bounce.data(), bounce.size(), &res) == TB376FC_OTG_ERR_READONLY);
+    REQUIRE(!h.lockHeld && res.doneBytes == 0ULL);
+
+    REQUIRE(tb376fc_usb_otg_exit_host_mode(&ctrl, &mmioOps) == TB376FC_OTG_OK);
+    std::printf("[PASS] Test 8: MSC per-chunk lock/unlock, HID interleave yield & surprise-unplug abort\n");
+}
+
 } // namespace
 
 int main() {
@@ -1194,6 +1429,7 @@ int main() {
     testXhciHostAndMalformedDescs();
     testMscBlockSizeAndDualMouseCompositeGuards();
     testXhciScratchpadCacheFlush();
+    testMscPerChunkLockAndSurpriseUnplug();
     std::printf("[ALL PASS] test_usb_otg complete (%d assertions, 0 failures)\n", gAssertions);
     return 0;
 }

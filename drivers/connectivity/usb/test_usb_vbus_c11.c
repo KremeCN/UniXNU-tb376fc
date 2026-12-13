@@ -86,8 +86,8 @@ int main(void) {
     CHECK_C11(tb376fc_usb_ticks_to_sec_hz(UINT64_C(100), UINT64_C(200), UINT64_C(24000000)) == UINT64_C(0),
               "Backwards tick delta must saturate safely to 0");
 
-    /* USB-SLEEP-01: S2Idle tethered 200 ms backoff & NCM gate checks */
-    CHECK_C11(TB376FC_USB_S2IDLE_POLL_MS == UINT32_C(200), "S2Idle tethered poll constant must be 200 ms");
+    /* USB-SLEEP-01: S2Idle tethered 500 ms backoff & NCM gate checks */
+    CHECK_C11(TB376FC_USB_S2IDLE_POLL_MS == UINT32_C(500), "S2Idle tethered poll constant must be 500 ms");
     CHECK_C11(tb376fc_usb_s2idle_is_asleep(TB376FC_USB_S2IDLE_STATE_ACTIVE) == 0U, "ACTIVE not asleep");
     CHECK_C11(tb376fc_usb_s2idle_is_asleep(TB376FC_USB_S2IDLE_STATE_DIMMED) == 0U, "DIMMED not asleep");
     CHECK_C11(tb376fc_usb_s2idle_is_asleep(TB376FC_USB_S2IDLE_STATE_BLANKED) == 1U, "BLANKED (2) is asleep");
@@ -107,19 +107,27 @@ int main(void) {
 
     quiet_ms = 50U;
     CHECK_C11(tb376fc_usb_vbus_compute_poll_sleep_ms_s2idle(
-                  1U, 1U, 1U, 0U, TB376FC_USB_S2IDLE_STATE_QUIESCED, 1U, 1U, &quiet_ms, 200U) == 1000U,
-              "Unplugged VBUS-suspended 1000 ms beats S2Idle 200 ms");
+                  1U, 1U, 1U, 0U, TB376FC_USB_S2IDLE_STATE_QUIESCED, 1U, 1U, &quiet_ms, 500U) == 1000U,
+              "Unplugged VBUS-suspended 1000 ms beats S2Idle 500 ms");
     quiet_ms = 50U;
     CHECK_C11(tb376fc_usb_vbus_compute_poll_sleep_ms_s2idle(
                   0U, 0U, 1U, 1U, TB376FC_USB_S2IDLE_STATE_QUIESCED, 0U, 0U, &quiet_ms, 5U) == 5U,
               "vbus_track=0 rollback keeps exact legacy 5 ms during S2Idle");
     quiet_ms = 50U;
     CHECK_C11(tb376fc_usb_vbus_compute_poll_sleep_ms_s2idle(
-                  1U, 0U, 1U, 1U, TB376FC_USB_S2IDLE_STATE_QUIESCED, 1U, 0U, &quiet_ms, 5U) == 200U,
-              "Tethered S2Idle backs off to 200 ms even when outbound/NCM active=1");
+                  1U, 0U, 1U, 1U, TB376FC_USB_S2IDLE_STATE_QUIESCED, 1U, 0U, &quiet_ms, 5U) == 500U,
+              "Tethered S2Idle backs off to 500 ms even when outbound/NCM active=1");
     CHECK_C11(tb376fc_usb_vbus_compute_poll_sleep_ms_s2idle(
-                  1U, 0U, 1U, 1U, TB376FC_USB_S2IDLE_STATE_QUIESCED, 1U, 1U, &quiet_ms, 200U) == 1U && quiet_ms == 0U,
+                  1U, 0U, 1U, 1U, TB376FC_USB_S2IDLE_STATE_QUIESCED, 1U, 1U, &quiet_ms, 500U) == 1U && quiet_ms == 0U,
               "Host USB-DBG RX cmd while asleep triggers 1 ms burst turnaround");
+    CHECK_C11(tb376fc_usb_s2idle_effective_hb_ms(0U, 1U, TB376FC_USB_S2IDLE_STATE_QUIESCED) == 0U,
+              "C11: disabled USB-DBG heartbeat stays 0");
+    CHECK_C11(tb376fc_usb_s2idle_effective_hb_ms(5000U, 1U, TB376FC_USB_S2IDLE_STATE_ACTIVE) == 5000U,
+              "C11: awake USB-DBG heartbeat stays 5000 ms");
+    CHECK_C11(tb376fc_usb_s2idle_effective_hb_ms(5000U, 1U, TB376FC_USB_S2IDLE_STATE_QUIESCED) == 60000U,
+              "C11: S2Idle USB-DBG heartbeat stretches to 60000 ms");
+    CHECK_C11(tb376fc_usb_s2idle_effective_hb_ms(5000U, 0U, TB376FC_USB_S2IDLE_STATE_QUIESCED) == 5000U,
+              "C11: vbus_track=0 rollback preserves 5000 ms heartbeat");
 
     printf("[test_usb_vbus_c11] PASS: strict ISO C11 -pedantic verified (gate, masks, firewall, 2-sample FSM, wall-clock ns, USB-SLEEP-01)\n");
     return 0;
