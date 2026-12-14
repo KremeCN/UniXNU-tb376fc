@@ -1,0 +1,562 @@
+diff --git a/src/freedreno/vulkan/tu_a825_tuning.h b/src/freedreno/vulkan/tu_a825_tuning.h
+new file mode 100644
+index 0000000..d059a7d
+--- /dev/null
++++ b/src/freedreno/vulkan/tu_a825_tuning.h
+@@ -0,0 +1,206 @@
++/*
++ * Copyright (c) 2026 KremeCN and UniXNU-tb376fc Contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * Pure C/C++ Adreno 825 (A8xx) FP16 shader tuning, vector fragment-output
++ * mediump eligibility, and mode-aware BO cache policy helpers.
++ * Self-contained so both Turnip and host ASan+UBSan unit tests compile the
++ * exact same policy logic.
++ */
++
++#ifndef TU_A825_TUNING_H
++#define TU_A825_TUNING_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <string.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* Adreno 825 BO cache defaults (backed by 2,686 MiB KMD GPU pool + active
++ * memory-pressure drain). Compositor caches retain warm 32/64 MiB fullscreen
++ * render targets across inter-gesture pauses; non-compositors stay tightly
++ * bounded.
++ */
++#define TU_BO_CACHE_COMP_GMEM_MB      UINT32_C(256)
++#define TU_BO_CACHE_COMP_GMEM_TTL_S   UINT64_C(5)
++#define TU_BO_CACHE_COMP_SYSMEM_MB    UINT32_C(192)
++#define TU_BO_CACHE_COMP_SYSMEM_TTL_S UINT64_C(3)
++#define TU_BO_CACHE_CLIENT_MB         UINT32_C(24)
++#define TU_BO_CACHE_CLIENT_TTL_S      UINT64_C(1)
++#define TU_BO_CACHE_SMALL_CAP_MB      UINT32_C(96)
++
++/* Bitmask returned by tu_darwin_shader_tuning_mask() and mixed into
++ * tu_device_get_cache_uuid() when non-zero so shader cache entries never
++ * collide across tuning revisions.
++ */
++#define TU_A825_TUNING_FP16_RELAX        UINT32_C(1u << 0)
++#define TU_A825_TUNING_VEC_FRAG_OUT_FP16 UINT32_C(1u << 1)
++
++struct tu_a825_shader_tuning {
++   bool fp16_relax;
++   bool denorm_preserve_f16;
++   bool denorm_ftz_f16;
++   bool vec_frag_out_fp16;
++   uint32_t cache_uuid_salt;
++};
++
++enum tu_vec_frag_out_comp_kind {
++   TU_VEC_FRAG_OUT_COMP_OTHER = 0,
++   TU_VEC_FRAG_OUT_COMP_F2F32_FROM_16 = 1,
++   TU_VEC_FRAG_OUT_COMP_EXACT_FP16_CONST = 2,
++   TU_VEC_FRAG_OUT_COMP_UNDEF = 3,
++};
++
++struct tu_vec_frag_out_input {
++   bool is_fragment;
++   bool is_color_result;
++   bool is_float32_src;
++   bool already_mediump;
++   bool dual_source_blend;
++   bool unique_driver_loc;
++   uint32_t component_offset;
++   uint32_t num_components;
++   uint32_t write_mask;
++   enum tu_vec_frag_out_comp_kind comp[4];
++};
++
++struct tu_bo_cache_policy {
++   uint64_t max_bytes;
++   uint64_t ttl_s;
++   bool purge_large_on_32m_miss;
++};
++
++/* Resolve Adreno 825 FP16 denormal tuning, vector fragment-output FP16
++ * lowering, and pipeline cache UUID isolation salt.
++ * - fp16_relax == false: upstream A825 behavior (denorm_preserve_f16 = true,
++ *   vec_frag_out_fp16 = false, salt == 0).
++ * - fp16_relax == true: advertises FP16 FTZ, enables vector fragment-output
++ *   mediump lowering, and sets salt == 3 (distinct from both upstream 0 and
++ *   earlier FP16-only salt 1).
++ */
++static inline struct tu_a825_shader_tuning
++tu_a825_resolve_shader_tuning(bool fp16_relax)
++{
++   struct tu_a825_shader_tuning t;
++   memset(&t, 0, sizeof(t));
++   t.fp16_relax = fp16_relax;
++   t.denorm_preserve_f16 = !fp16_relax;
++   t.denorm_ftz_f16 = fp16_relax;
++   t.vec_frag_out_fp16 = fp16_relax;
++   t.cache_uuid_salt = fp16_relax
++      ? (TU_A825_TUNING_FP16_RELAX | TU_A825_TUNING_VEC_FRAG_OUT_FP16)
++      : 0u;
++   return t;
++}
++
++/* Return true iff an IEEE-754 binary32 bit pattern represents either +/-0.0
++ * or a finite normal IEEE-754 binary16 value with zero rounding error.
++ * Rejects Inf, NaN, binary32 subnormals, binary16 subnormals (avoiding any
++ * FTZ mismatch), overflow (> 65504), and inexact significands.
++ */
++static inline bool
++tu_a825_f32_bits_is_exact_finite_fp16(uint32_t f32_bits)
++{
++   const uint32_t exp = (f32_bits >> 23) & UINT32_C(0xFF);
++   const uint32_t frac = f32_bits & UINT32_C(0x7FFFFF);
++   if (exp == UINT32_C(0xFF))
++      return false;
++   if (exp == 0u)
++      return frac == 0u;
++   if (exp < 113u || exp > 142u)
++      return false;
++   return (frac & UINT32_C(0x1FFF)) == 0u;
++}
++
++/* Conservative eligibility gate for marking a scalarized vec2/vec3/vec4
++ * float32 fragment color output as medium_precision before ir3_nir_post_finalize.
++ * Requires at least one live component widened from 16-bit via f2f32, every
++ * other live component to be an exact finite normal FP16 constant, zero
++ * component offset, unique driver_location, and no depth/stencil/sample_mask
++ * or dual-source blend interaction.
++ */
++static inline bool
++tu_a825_vec_frag_out_eligible(const struct tu_vec_frag_out_input *in)
++{
++   if (!in)
++      return false;
++   if (!in->is_fragment || !in->is_color_result || !in->is_float32_src ||
++       in->already_mediump || in->dual_source_blend || !in->unique_driver_loc)
++      return false;
++   if (in->component_offset != 0u)
++      return false;
++   if (in->num_components < 2u || in->num_components > 4u)
++      return false;
++
++   const uint32_t valid_mask = (UINT32_C(1) << in->num_components) - 1u;
++   if (in->write_mask == 0u || (in->write_mask & ~valid_mask) != 0u)
++      return false;
++
++   bool has_f2f32 = false;
++   for (uint32_t c = 0u; c < in->num_components; c++) {
++      const enum tu_vec_frag_out_comp_kind k = in->comp[c];
++      if ((in->write_mask & (UINT32_C(1) << c)) != 0u) {
++         if (k == TU_VEC_FRAG_OUT_COMP_F2F32_FROM_16) {
++            has_f2f32 = true;
++         } else if (k != TU_VEC_FRAG_OUT_COMP_EXACT_FP16_CONST) {
++            return false;
++         }
++      } else {
++         if (k != TU_VEC_FRAG_OUT_COMP_UNDEF &&
++             k != TU_VEC_FRAG_OUT_COMP_F2F32_FROM_16 &&
++             k != TU_VEC_FRAG_OUT_COMP_EXACT_FP16_CONST) {
++            return false;
++         }
++      }
++   }
++   return has_f2f32;
++}
++
++/* Resolve mode-aware Darwin BO cache policy.
++ * Precedence: TU_DARWIN_BO_CACHE_MAX_MB env override > role/mode default.
++ * Tight compositor caps (<= 96 MiB) use a 1s TTL and evict >=4 MiB entries
++ * on >=32 MiB allocation misses to avoid pinning stale large buffers.
++ */
++static inline struct tu_bo_cache_policy
++tu_a825_resolve_bo_cache_policy(bool is_compositor, char render_mode,
++                                bool has_env_mb, uint32_t env_mb)
++{
++   struct tu_bo_cache_policy pol;
++   uint32_t cap_mb = 0;
++
++   if (has_env_mb) {
++      cap_mb = env_mb;
++   } else if (is_compositor) {
++      cap_mb = (render_mode == 's') ? TU_BO_CACHE_COMP_SYSMEM_MB
++                                    : TU_BO_CACHE_COMP_GMEM_MB;
++   } else {
++      cap_mb = TU_BO_CACHE_CLIENT_MB;
++   }
++
++   if (cap_mb > 4096u)
++      cap_mb = 4096u;
++
++   pol.max_bytes = ((uint64_t)cap_mb) << 20;
++   if (!is_compositor) {
++      pol.ttl_s = TU_BO_CACHE_CLIENT_TTL_S;
++      pol.purge_large_on_32m_miss = true;
++   } else if (cap_mb <= TU_BO_CACHE_SMALL_CAP_MB) {
++      pol.ttl_s = TU_BO_CACHE_CLIENT_TTL_S;
++      pol.purge_large_on_32m_miss = true;
++   } else {
++      pol.ttl_s = (render_mode == 's') ? TU_BO_CACHE_COMP_SYSMEM_TTL_S
++                                       : TU_BO_CACHE_COMP_GMEM_TTL_S;
++      pol.purge_large_on_32m_miss = false;
++   }
++   return pol;
++}
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* TU_A825_TUNING_H */
+diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
+index a245fa5..fddb52f 100644
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -32,6 +32,7 @@
+ 
+ #include "common/freedreno_uuid.h"
+ #include "fdl/freedreno_layout.h"
++#include "tu_a825_tuning.h"
+ #include "tu_acceleration_structure.h"
+ #include "tu_clear_blit.h"
+ #include "tu_builtin_cache.h"
+@@ -75,6 +76,32 @@ tu_device_get_build_id(blake3_hasher *ctx)
+ #endif
+ }
+ 
++static struct tu_a825_shader_tuning
++tu_darwin_get_a825_shader_tuning(void)
++{
++   static int cached_fp16 = -1;
++   int fp16_relax = p_atomic_read(&cached_fp16);
++   if (unlikely(fp16_relax < 0)) {
++      fp16_relax = 1;
++      const char *env_fp16 = getenv("TU_FP16_RELAX");
++      if (env_fp16 && *env_fp16) {
++         if (env_fp16[0] == '0' && env_fp16[1] == '\0')
++            fp16_relax = 0;
++         else if (env_fp16[0] == '1' && env_fp16[1] == '\0')
++            fp16_relax = 1;
++      }
++      p_atomic_set(&cached_fp16, fp16_relax);
++   }
++   return tu_a825_resolve_shader_tuning(fp16_relax != 0);
++}
++
++extern "C" __attribute__((visibility("default"))) uint32_t tu_darwin_shader_tuning_mask(void);
++extern "C" __attribute__((visibility("default"))) uint32_t
++tu_darwin_shader_tuning_mask(void)
++{
++   return tu_darwin_get_a825_shader_tuning().cache_uuid_salt;
++}
++
+ static int
+ tu_device_get_cache_uuid(struct tu_physical_device *device, void *uuid)
+ {
+@@ -108,6 +135,9 @@ tu_device_get_cache_uuid(struct tu_physical_device *device, void *uuid)
+                        sizeof(device->enable_texel_buffer_emulation));
+    _mesa_blake3_update(&ctx, &device->enable_ssbo_emulation,
+                        sizeof(device->enable_ssbo_emulation));
++   const uint32_t tuning_salt = tu_darwin_get_a825_shader_tuning().cache_uuid_salt;
++   if (tuning_salt != 0u)
++      _mesa_blake3_update(&ctx, &tuning_salt, sizeof(tuning_salt));
+    _mesa_blake3_final(&ctx, blake3);
+ 
+    memcpy(uuid, blake3, VK_UUID_SIZE);
+@@ -1008,8 +1038,9 @@ tu_get_physical_device_properties_1_2(struct tu_physical_device *pdevice,
+       VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_ALL;
+ 
+    if (pdevice->info->chip >= A8XX) {
+-      p->shaderDenormFlushToZeroFloat16      = false;
+-      p->shaderDenormPreserveFloat16         = true;
++      const struct tu_a825_shader_tuning tuning = tu_darwin_get_a825_shader_tuning();
++      p->shaderDenormFlushToZeroFloat16      = tuning.denorm_ftz_f16;
++      p->shaderDenormPreserveFloat16         = tuning.denorm_preserve_f16;
+    } else {
+       p->shaderDenormFlushToZeroFloat16      = true;
+       p->shaderDenormPreserveFloat16         = false;
+diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
+index a355df5..561f2d5 100644
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -28,6 +28,7 @@
+ #include "util/u_vector.h"
+ #include "vk_util.h"
+ 
++#include "tu_a825_tuning.h"
+ #include "tu_cmd_buffer.h"
+ #include "tu_cs.h"
+ #include "tu_device.h"
+@@ -836,31 +837,41 @@ darwin_cache_evict(struct tu_device *dev, struct darwin_retire_state *retire, un
+    return VK_SUCCESS;
+ }
+ 
++static struct tu_bo_cache_policy darwin_bo_cache_policy_cached = {0, 1u, true};
++
++static void
++darwin_bo_cache_policy_init_once(void)
++{
++   const char *prog = getprogname();
++   const bool is_comp = prog && strcmp(prog, "backboardd") == 0;
++   const char rmode = tu_sheng_render_mode();
++
++   bool has_env_mb = false;
++   uint32_t env_mb = 0;
++   const char *env = getenv("TU_DARWIN_BO_CACHE_MAX_MB");
++   if (env && *env) {
++      char *end = NULL;
++      unsigned long long mb = strtoull(env, &end, 0);
++      has_env_mb = true;
++      env_mb = (end == env || mb > 4096ull) ? 0u : (uint32_t)mb;
++   }
++
++   darwin_bo_cache_policy_cached =
++      tu_a825_resolve_bo_cache_policy(is_comp, rmode, has_env_mb, env_mb);
++}
++
++static struct tu_bo_cache_policy
++darwin_bo_cache_policy(void)
++{
++   static pthread_once_t once = PTHREAD_ONCE_INIT;
++   pthread_once(&once, darwin_bo_cache_policy_init_once);
++   return darwin_bo_cache_policy_cached;
++}
++
+ static uint64_t
+ darwin_bo_cache_max_bytes(void)
+ {
+-   static uint64_t cached_limit = UINT64_MAX;
+-   uint64_t limit = p_atomic_read(&cached_limit);
+-   if (unlikely(limit == UINT64_MAX)) {
+-      const char *env = getenv("TU_DARWIN_BO_CACHE_MAX_MB");
+-      if (env && *env) {
+-         char *end = NULL;
+-         unsigned long long mb = strtoull(env, &end, 0);
+-         if (end == env || mb > (UINT64_MAX >> 20))
+-            limit = 0;
+-         else
+-            limit = (uint64_t)mb << 20;
+-      } else {
+-         const char *prog = getprogname();
+-         const bool is_comp = prog && strcmp(prog, "backboardd") == 0;
+-         const char rmode = tu_sheng_render_mode();
+-         (void)rmode;
+-         const uint64_t mb = is_comp ? 96u : 12u;
+-         limit = mb << 20;
+-      }
+-      p_atomic_set(&cached_limit, limit);
+-   }
+-   return limit;
++   return darwin_bo_cache_policy().max_bytes;
+ }
+ 
+ /* Called under retire->lock with a BO whose fence completed. True: the cache took it whole. */
+@@ -966,7 +977,7 @@ darwin_cache_trim(struct tu_device *dev, struct darwin_retire_state *retire)
+       darwin_cache_flush(dev, retire);
+       return;
+    }
+-   const uint64_t ttl_s = 1u;
++   const uint64_t ttl_s = darwin_bo_cache_policy().ttl_s;
+    for (unsigned i = retire->cache_count; i-- > 0;)
+       if (now >= retire->cache[i].freed_s && now - retire->cache[i].freed_s > ttl_s)
+          darwin_cache_evict(dev, retire, i);
+@@ -1175,7 +1186,8 @@ darwin_bo_init(struct tu_device *dev, struct vk_object_base *base,
+             darwin_cache_trim(dev, retire);
+             if (had_retired && retire->cache_count)
+                reused = darwin_cache_get(retire, alloc_size, read_only, !!(flags & TU_BO_ALLOC_INTERNAL_RESOURCE), &hit);
+-            if (!reused && alloc_size >= (32ull << 20) && retire->cache_count) {
++            if (!reused && alloc_size >= (32ull << 20) && retire->cache_count &&
++                darwin_bo_cache_policy().purge_large_on_32m_miss) {
+                for (unsigned i = retire->cache_count; i-- > 0;) {
+                   if (retire->cache[i].size >= (4ull << 20))
+                      darwin_cache_evict(dev, retire, i);
+diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.cc
+index d99d55c..26533ce 100644
+--- a/src/freedreno/vulkan/tu_shader.cc
++++ b/src/freedreno/vulkan/tu_shader.cc
+@@ -18,7 +18,10 @@
+ 
+ #include "ir3/ir3_compiler.h"
+ #include "ir3/ir3_nir.h"
++#include "tu_a825_tuning.h"
+ #include "tu_descriptor_set.h"
++
++extern "C" uint32_t tu_darwin_shader_tuning_mask(void);
+ #include "tu_device.h"
+ #include "tu_lrz.h"
+ #include "tu_pipeline.h"
+@@ -3353,6 +3356,159 @@ tu_lower_nir(struct tu_device *dev,
+       lower_alpha_to_coverage(nir);
+ }
+ 
++static enum tu_vec_frag_out_comp_kind
++tu_classify_frag_out_component(const nir_def *def, unsigned chan)
++{
++   for (unsigned depth = 0; depth < 4u; depth++) {
++      if (!def || chan >= def->num_components)
++         return TU_VEC_FRAG_OUT_COMP_OTHER;
++
++      const nir_instr *pinstr = nir_def_instr(def);
++      if (!pinstr)
++         return TU_VEC_FRAG_OUT_COMP_OTHER;
++
++      switch (pinstr->type) {
++      case nir_instr_type_alu: {
++         const nir_alu_instr *alu = nir_instr_as_alu(pinstr);
++         if (alu->op == nir_op_mov) {
++            chan = alu->src[0].swizzle[chan];
++            def = alu->src[0].src.ssa;
++            continue;
++         }
++         if ((alu->op == nir_op_vec2 && chan < 2u) ||
++             (alu->op == nir_op_vec3 && chan < 3u) ||
++             (alu->op == nir_op_vec4 && chan < 4u)) {
++            const nir_alu_src *s = &alu->src[chan];
++            chan = s->swizzle[0];
++            def = s->src.ssa;
++            continue;
++         }
++         if (alu->op == nir_op_f2f32 &&
++             alu->def.bit_size == 32 &&
++             nir_src_bit_size(alu->src[0].src) == 16 &&
++             (alu->fp_math_ctrl & nir_fp_exact) == 0u) {
++            return TU_VEC_FRAG_OUT_COMP_F2F32_FROM_16;
++         }
++         return TU_VEC_FRAG_OUT_COMP_OTHER;
++      }
++      case nir_instr_type_load_const: {
++         const nir_load_const_instr *lc =
++            nir_instr_as_load_const(pinstr);
++         if (lc->def.bit_size == 32 && chan < lc->def.num_components &&
++             tu_a825_f32_bits_is_exact_finite_fp16(lc->value[chan].u32)) {
++            return TU_VEC_FRAG_OUT_COMP_EXACT_FP16_CONST;
++         }
++         return TU_VEC_FRAG_OUT_COMP_OTHER;
++      }
++      case nir_instr_type_undef:
++         return TU_VEC_FRAG_OUT_COMP_UNDEF;
++      default:
++         return TU_VEC_FRAG_OUT_COMP_OTHER;
++      }
++   }
++   return TU_VEC_FRAG_OUT_COMP_OTHER;
++}
++
++/* nir_lower_alu_to_scalar splits vecN(f2f32(x16)) into nir_op_vecN of scalar
++ * f2f32 ops before ir3_nir_post_finalize() invokes nir_lower_mediump_io(),
++ * causing upstream nir_lower_mediump_io (which only checks val->op == f2f32)
++ * to miss vector fragment outputs. Mark eligible color store_output intrinsics
++ * medium_precision so ir3_nir_post_finalize() lowers them to 16-bit hr* MRT
++ * exports and enables downstream f2fmp(f2f32) elimination and sam.f16 folding.
++ */
++static bool
++tu_nir_lower_mediump_vec_frag_outputs(nir_shader *nir)
++{
++   if (nir->info.stage != MESA_SHADER_FRAGMENT)
++      return false;
++
++   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
++   if (!impl)
++      return false;
++
++   uint8_t loc_counts[32] = {};
++   bool indirect_or_oob = false;
++   nir_foreach_block(block, impl) {
++      nir_foreach_instr(instr, block) {
++         if (instr->type != nir_instr_type_intrinsic)
++            continue;
++         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++         if (intr->intrinsic != nir_intrinsic_store_output &&
++             intr->intrinsic != nir_intrinsic_store_per_view_output)
++            continue;
++         nir_src *offset_src = nir_get_io_offset_src(intr);
++         if (!offset_src || !nir_src_is_const(*offset_src)) {
++            indirect_or_oob = true;
++            continue;
++         }
++         const uint32_t driver_loc =
++            nir_intrinsic_base(intr) + nir_src_as_uint(*offset_src);
++         if (driver_loc >= ARRAY_SIZE(loc_counts)) {
++            indirect_or_oob = true;
++            continue;
++         }
++         if (loc_counts[driver_loc] < 255u)
++            loc_counts[driver_loc]++;
++      }
++   }
++
++   bool progress = false;
++   nir_foreach_block(block, impl) {
++      nir_foreach_instr(instr, block) {
++         if (instr->type != nir_instr_type_intrinsic)
++            continue;
++         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++         if (intr->intrinsic != nir_intrinsic_store_output)
++            continue;
++         nir_src *offset_src = nir_get_io_offset_src(intr);
++         if (!offset_src || !nir_src_is_const(*offset_src))
++            continue;
++
++         const uint32_t offset = nir_src_as_uint(*offset_src);
++         const uint32_t driver_loc = nir_intrinsic_base(intr) + offset;
++         nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
++         const uint32_t slot = sem.location + offset;
++         const bool is_color =
++            (slot == FRAG_RESULT_COLOR) ||
++            (slot >= FRAG_RESULT_DATA0 && slot <= FRAG_RESULT_DATA7);
++         const bool dual_src =
++            (sem.dual_source_blend_index != 0u) ||
++            (slot == FRAG_RESULT_COLOR && nir->info.fs.color_is_dual_source) ||
++            sem.fb_fetch_output;
++
++         const nir_def *val = intr->src[0].ssa;
++         if (!val || val->bit_size != 32 || val->num_components < 2u ||
++             val->num_components > 4u)
++            continue;
++
++         struct tu_vec_frag_out_input in = {};
++         in.is_fragment = true;
++         in.is_color_result = is_color;
++         in.is_float32_src =
++            (nir_intrinsic_src_type(intr) == nir_type_float32);
++         in.already_mediump = sem.medium_precision;
++         in.dual_source_blend = dual_src;
++         in.unique_driver_loc =
++            !indirect_or_oob && driver_loc < ARRAY_SIZE(loc_counts) &&
++            loc_counts[driver_loc] == 1u;
++         in.component_offset = nir_intrinsic_component(intr);
++         in.num_components = val->num_components;
++         in.write_mask = nir_intrinsic_write_mask(intr);
++
++         for (uint32_t c = 0u; c < in.num_components; c++)
++            in.comp[c] = tu_classify_frag_out_component(val, c);
++
++         if (tu_a825_vec_frag_out_eligible(&in)) {
++            sem.medium_precision = true;
++            nir_intrinsic_set_io_semantics(intr, sem);
++            progress = true;
++         }
++      }
++   }
++
++   return nir_progress(progress, impl, nir_metadata_all);
++}
++
+ VkResult
+ tu_shader_create(struct tu_device *dev,
+                  struct tu_shader **shader_out,
+@@ -3398,6 +3554,12 @@ tu_shader_create(struct tu_device *dev,
+ 
+    ir3_finalize_nir(dev->compiler, &nir_options, nir);
+ 
++   if (dev->physical_device->info->chip >= 6 &&
++       nir->info.stage == MESA_SHADER_FRAGMENT &&
++       (tu_darwin_shader_tuning_mask() & TU_A825_TUNING_VEC_FRAG_OUT_FP16)) {
++      NIR_PASS(_, nir, tu_nir_lower_mediump_vec_frag_outputs);
++   }
++
+    /* This has to happen after finalizing, so that we know the final bitsize
+     * after vectorizing.
+     */

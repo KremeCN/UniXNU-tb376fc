@@ -1,0 +1,1148 @@
+diff --git a/src/freedreno/vulkan/tu_autotune.cc b/src/freedreno/vulkan/tu_autotune.cc
+index d748039..a63dd8d 100644
+--- a/src/freedreno/vulkan/tu_autotune.cc
++++ b/src/freedreno/vulkan/tu_autotune.cc
+@@ -20,9 +20,85 @@
+ #include "tu_cmd_buffer.h"
+ #include "tu_cs.h"
+ #include "tu_device.h"
++#include "tu_gmem_policy.h"
+ #include "tu_image.h"
+ #include "tu_pass.h"
+ 
++static uint32_t
++tu_autotune_effective_tiles(const struct tu_cmd_state *cmd_state,
++                            const struct tu_render_pass *pass,
++                            const struct tu_framebuffer *framebuffer,
++                            const struct tu_render_pass_state *rp_state,
++                            bool *out_hw_binning)
++{
++   const struct tu_tiling_config *tiling = cmd_state->tiling;
++   if (!tiling || !tiling->possible) {
++      if (out_hw_binning)
++         *out_hw_binning = false;
++      return 0;
++   }
++
++   const struct tu_vsc_config *vsc = &tiling->vsc;
++   const bool hw_binning =
++      rp_state->xfb_used ||
++      rp_state->has_prim_generated_query_in_rp ||
++      cmd_state->prim_generated_query_running_before_rp ||
++      (vsc->binning_possible && vsc->binning_useful);
++   if (out_hw_binning)
++      *out_hw_binning = hw_binning;
++
++   bool cull_active =
++      tu_gmem_scissor_cull_is_enabled() &&
++      !hw_binning &&
++      !pass->has_fdm &&
++      !cmd_state->per_layer_render_area &&
++      pass->num_views <= 1 &&
++      !(rp_state->tb_scissor_flags & 1u) &&
++      (rp_state->tb_scissor_flags & 2u) &&
++      !rp_state->xfb_used &&
++      !rp_state->has_prim_generated_query_in_rp &&
++      !rp_state->has_vtx_stats_query_in_rp &&
++      !rp_state->has_zpass_done_sample_count_write_in_rp;
++
++   if (cull_active) {
++      for (uint32_t ai = 0; ai < pass->attachment_count; ai++) {
++         const struct tu_render_pass_attachment *att = &pass->attachments[ai];
++         if (att->will_be_resolved || att->resolve_views != 0 ||
++             att->samples != VK_SAMPLE_COUNT_1_BIT ||
++             ((att->store || att->store_stencil) && att->clear_mask != 0)) {
++            cull_active = false;
++            break;
++         }
++      }
++   }
++   if (cull_active) {
++      for (uint32_t si = 0; si < pass->subpass_count; si++) {
++         const struct tu_subpass *sp = &pass->subpasses[si];
++         if (sp->resolve_count != 0 || sp->unresolve_count != 0 ||
++             sp->resolve_depth_stencil || sp->custom_resolve) {
++            cull_active = false;
++            break;
++         }
++      }
++   }
++
++   uint32_t cx1 = 0, cy1 = 0, cx2 = 0, cy2 = 0;
++   if (cull_active) {
++      const VkRect2D *ra0 = &cmd_state->render_areas[0];
++      cull_active = tu_gmem_policy_clamp_scissor_box(
++         ra0->offset.x, ra0->offset.y, ra0->extent.width, ra0->extent.height,
++         framebuffer->width, framebuffer->height, MAX_VIEWPORT_SIZE,
++         rp_state->tb_sc_min_x, rp_state->tb_sc_min_y,
++         rp_state->tb_sc_max_x, rp_state->tb_sc_max_y,
++         &cx1, &cy1, &cx2, &cy2);
++   }
++
++   return tu_gmem_policy_effective_tiles(
++      tiling->tile0.width, tiling->tile0.height,
++      vsc->tile_count.width, vsc->tile_count.height,
++      cull_active, cx1, cy1, cx2, cy2);
++}
++
+ /** Compile-time debug options **/
+ 
+ #define TU_AUTOTUNE_DEBUG_LOG_BASE      0
+@@ -994,16 +1070,16 @@ struct tu_autotune::rp_history {
+                                    const struct tu_framebuffer *framebuffer,
+                                    const struct tu_render_pass_state *rp_state)
+       {
+-         uint32_t pass_pixel_count = 0;
++         uint64_t pass_pixel_count = 0;
+          if (cmd_state->per_layer_render_area) {
+             for (unsigned i = 0; i < cmd_state->pass->num_views; i++) {
+                const VkExtent2D &extent = cmd_state->render_areas[i].extent;
+-               pass_pixel_count += extent.width * extent.height;
++               pass_pixel_count += (uint64_t) extent.width * extent.height;
+             }
+          } else {
+             const VkExtent2D &extent = cmd_state->render_areas[0].extent;
+             pass_pixel_count =
+-               extent.width * extent.height * MAX2(cmd_state->pass->num_views, cmd_state->framebuffer->layers);
++               (uint64_t) extent.width * extent.height * MAX2(cmd_state->pass->num_views, cmd_state->framebuffer->layers);
+          }
+ 
+          uint64_t sysmem_bandwidth = (uint64_t) pass->sysmem_bandwidth_per_pixel * pass_pixel_count;
+@@ -1022,15 +1098,38 @@ struct tu_autotune::rp_history {
+                (mean_samples * rp_state->drawcall_bandwidth_per_sample_sum) / rp_state->drawcall_count;
+          }
+ 
+-         /* Drawcalls access the memory in SYSMEM rendering (ignoring CCU). */
+-         sysmem_bandwidth += total_draw_call_bandwidth;
++         bool select_sysmem = false;
++         if (tu_gmem_policy_enabled()) {
++            bool hw_binning = false;
++            const uint32_t eff_tiles = tu_autotune_effective_tiles(
++               cmd_state, pass, framebuffer, rp_state, &hw_binning);
++            const struct tu_gmem_policy_bw_input bw_in = {
++               .pass_pixel_count = pass_pixel_count,
++               .total_draw_call_bw = total_draw_call_bandwidth,
++               .gmem_bw_per_pixel = pass->gmem_bandwidth_per_pixel,
++               .sysmem_bw_per_pixel = pass->sysmem_bandwidth_per_pixel,
++               .effective_tiles = eff_tiles,
++               .drawcall_count = rp_state->drawcall_count,
++               .hw_binning = hw_binning,
++            };
++            bool nobin_tipped = false;
++            select_sysmem = tu_gmem_policy_bandwidth_select_sysmem(&bw_in, &nobin_tipped);
++            if (nobin_tipped)
++               tu_render_pass_cost_note_nobin_sysmem();
++            sysmem_bandwidth += total_draw_call_bandwidth;
++            gmem_bandwidth = (gmem_bandwidth * 11 + total_draw_call_bandwidth) / 10 +
++               tu_gmem_policy_nobin_penalty_bytes(hw_binning, eff_tiles, rp_state->drawcall_count);
++         } else {
++            /* Drawcalls access the memory in SYSMEM rendering (ignoring CCU). */
++            sysmem_bandwidth += total_draw_call_bandwidth;
+ 
+-         /* Drawcalls access GMEM in GMEM rendering, but we do not want to ignore them completely.  The state changes
+-          * between tiles also have an overhead.  The magic numbers of 11 and 10 are randomly chosen.
+-          */
+-         gmem_bandwidth = (gmem_bandwidth * 11 + total_draw_call_bandwidth) / 10;
++            /* Drawcalls access GMEM in GMEM rendering, but we do not want to ignore them completely.  The state changes
++             * between tiles also have an overhead.  The magic numbers of 11 and 10 are randomly chosen.
++             */
++            gmem_bandwidth = (gmem_bandwidth * 11 + total_draw_call_bandwidth) / 10;
+ 
+-         bool select_sysmem = sysmem_bandwidth <= gmem_bandwidth;
++            select_sysmem = sysmem_bandwidth <= gmem_bandwidth;
++         }
+          render_mode mode = select_sysmem ? render_mode::SYSMEM : render_mode::GMEM;
+ 
+          UNUSED const VkExtent2D &extent = cmd_state->render_areas[0].extent;
+@@ -1777,6 +1876,38 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
+    if (pass->has_fdm)
+       return render_mode::GMEM;
+ 
++   /* Fast O(1) SYSMEM exit for trivial single-color 1-sample non-DS passes
++    * (LOAD+STORE or NoBin multi-tile overwrite-only with <= 1 draw), avoiding
++    * rp_key XXH3 hashing and history lookups. */
++   if (tu_gmem_policy_enabled() && pass->attachment_count == 1) {
++      bool hw_binning = false;
++      const uint32_t eff_tiles = tu_autotune_effective_tiles(
++         cmd_state, pass, framebuffer, rp_state, &hw_binning);
++      const struct tu_render_pass_attachment *att0 = &pass->attachments[0];
++      const struct tu_gmem_policy_fast_input fin = {
++         .drawcall_count = rp_state->drawcall_count,
++         .subpass_count = pass->subpass_count,
++         .attachment_count = pass->attachment_count,
++         .samples = (uint32_t)att0->samples,
++         .effective_tiles = eff_tiles,
++         .prefer_gmem = config.is_enabled(algorithm::PREFER_GMEM),
++         .preempt_optimize = config.test(mod_flag::PREEMPT_OPTIMIZE),
++         .has_fdm = pass->has_fdm,
++         .sysmem_single_prim_mode = rp_state->sysmem_single_prim_mode,
++         .has_transient_unbacked = false,
++         .hw_binning = hw_binning,
++         .is_depth_stencil = vk_format_is_depth_or_stencil(att0->format),
++         .load = att0->load,
++         .clear = att0->clear_mask != 0,
++         .store = att0->store,
++         .will_be_resolved = att0->will_be_resolved,
++      };
++      if (tu_gmem_policy_fast_decision(&fin) != TU_GMEM_FAST_DEFER) {
++         tu_render_pass_cost_note_nobin_sysmem();
++         return render_mode::SYSMEM;
++      }
++   }
++
+    /* SYSMEM is always a safe default mode when we can't fully engage the autotuner. From testing, we know that for an
+     * incorrect decision towards SYSMEM tends to be far less impactful than an incorrect decision towards GMEM, which
+     * can cause significant performance issues.
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+index 7b1fb3e..9145e97 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -23,6 +23,7 @@
+ #include "tu_clear_blit.h"
+ #include "tu_cs.h"
+ #include "tu_event.h"
++#include "tu_gmem_policy.h"
+ #include "tu_image.h"
+ #include "tu_knl.h"
+ #include "tu_subsampled_image.h"
+@@ -3958,6 +3959,49 @@ tu_gmem_scissor_cull_enabled(void)
+    return m != 0;
+ }
+ 
++bool
++tu_gmem_scissor_cull_is_enabled(void)
++{
++   return tu_gmem_scissor_cull_enabled();
++}
++
++static int
++tu_read_env_flag(const char *env_name, int default_val)
++{
++   const char *env = getenv(env_name);
++   if (env && *env) {
++      if (env[0] == '0' && env[1] == '\0')
++         return 0;
++      if (env[0] == '1' && env[1] == '\0')
++         return 1;
++   }
++   return default_val;
++}
++
++bool
++tu_gmem_policy_enabled(void)
++{
++   static int cached = -1;
++   int val = p_atomic_read(&cached);
++   if (unlikely(val < 0)) {
++      val = tu_read_env_flag("TU_GMEM_POLICY", 1);
++      p_atomic_set(&cached, val);
++   }
++   return val != 0;
++}
++
++static bool
++tu_store_dontcare_enabled(void)
++{
++   static int cached = -1;
++   int val = p_atomic_read(&cached);
++   if (unlikely(val < 0)) {
++      val = tu_read_env_flag("TU_STORE_DONTCARE", 1);
++      p_atomic_set(&cached, val);
++   }
++   return val != 0;
++}
++
+ extern "C" __attribute__((visibility("default"))) void tu_gmem_scissor_stats(uint64_t out[4]);
+ extern "C" __attribute__((visibility("default"))) void
+ tu_gmem_scissor_stats(uint64_t out[4])
+@@ -4456,6 +4500,184 @@ tu_render_mode_stats(uint64_t out[8])
+       out[i] = p_atomic_read(&tu_render_mode_counts[i]);
+ }
+ 
++/* Always-on lock-free render-pass cost counters (zero locks, zero GPU timestamps). */
++static uint64_t tu_render_pass_cost_counts[TU_RP_STAT_COUNT];
++
++void
++tu_render_pass_cost_note_nobin_sysmem(void)
++{
++   p_atomic_inc(&tu_render_pass_cost_counts[TU_RP_STAT_NOBIN_POLICY_SYSMEM]);
++}
++
++static void
++tu_note_render_pass_cost(struct tu_cmd_buffer *cmd, bool sysmem)
++{
++   const struct tu_render_pass *pass = cmd->state.pass;
++   if (!pass)
++      return;
++
++   p_atomic_inc(&tu_render_pass_cost_counts[TU_RP_STAT_PASSES_TOTAL]);
++   if (!sysmem) {
++      p_atomic_inc(&tu_render_pass_cost_counts[TU_RP_STAT_PASSES_GMEM]);
++   } else {
++      const char *reason = cmd->state.rp.gmem_disable_reason;
++      if (reason && strcmp(reason, "Autotune selected sysmem") == 0)
++         p_atomic_inc(&tu_render_pass_cost_counts[TU_RP_STAT_PASSES_SYSMEM_AUTOTUNE]);
++      else
++         p_atomic_inc(&tu_render_pass_cost_counts[TU_RP_STAT_PASSES_SYSMEM_FORCED]);
++   }
++
++   uint64_t pass_pixels = 0;
++   if (cmd->state.per_layer_render_area) {
++      for (unsigned i = 0; i < pass->num_views; i++) {
++         const VkExtent2D &ext = cmd->state.render_areas[i].extent;
++         pass_pixels += (uint64_t)ext.width * ext.height;
++      }
++   } else {
++      const VkExtent2D &ext = cmd->state.render_areas[0].extent;
++      const uint32_t layers = cmd->state.framebuffer ? cmd->state.framebuffer->layers : 1u;
++      pass_pixels = (uint64_t)ext.width * ext.height * MAX2(pass->num_views, layers);
++   }
++
++   bool has_transient_unbacked = false;
++   uint32_t stored_cpp_sum = 0;
++   uint64_t ubwc_cnt = 0, tiled_no_ubwc_cnt = 0, linear_cnt = 0;
++   uint64_t loads_cnt = 0, clears_cnt = 0, stores_cnt = 0, resolves_cnt = 0;
++
++   for (uint32_t i = 0; i < pass->attachment_count; i++) {
++      const struct tu_render_pass_attachment *att = &pass->attachments[i];
++      if (att->load || att->load_stencil)
++         loads_cnt++;
++      if (att->clear_mask != 0)
++         clears_cnt++;
++      if (att->store || att->store_stencil) {
++         stores_cnt++;
++         stored_cpp_sum += att->cpp;
++      }
++      if (att->will_be_resolved)
++         resolves_cnt++;
++
++      const struct tu_image_view *iview =
++         cmd->state.attachments ? cmd->state.attachments[i] : NULL;
++      if (iview && iview->image) {
++         const struct tu_image *img = iview->image;
++         if (!(img->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) &&
++             img->mem && img->mem->lazy && !img->mem->bo) {
++            has_transient_unbacked = true;
++         }
++         if (img->layout[0].ubwc)
++            ubwc_cnt++;
++         else if (img->layout[0].tile_mode == TILE6_LINEAR)
++            linear_cnt++;
++         else
++            tiled_no_ubwc_cnt++;
++      }
++   }
++
++   if (!sysmem && has_transient_unbacked)
++      p_atomic_inc(&tu_render_pass_cost_counts[TU_RP_STAT_PASSES_GMEM_TRANSIENT]);
++   if (ubwc_cnt)
++      p_atomic_add(&tu_render_pass_cost_counts[TU_RP_STAT_RT_ATT_UBWC], ubwc_cnt);
++   if (tiled_no_ubwc_cnt)
++      p_atomic_add(&tu_render_pass_cost_counts[TU_RP_STAT_RT_ATT_TILED_NO_UBWC], tiled_no_ubwc_cnt);
++   if (linear_cnt)
++      p_atomic_add(&tu_render_pass_cost_counts[TU_RP_STAT_RT_ATT_LINEAR], linear_cnt);
++   if (loads_cnt)
++      p_atomic_add(&tu_render_pass_cost_counts[TU_RP_STAT_ATT_LOADS], loads_cnt);
++   if (clears_cnt)
++      p_atomic_add(&tu_render_pass_cost_counts[TU_RP_STAT_ATT_CLEARS], clears_cnt);
++   if (stores_cnt)
++      p_atomic_add(&tu_render_pass_cost_counts[TU_RP_STAT_ATT_STORES], stores_cnt);
++   if (resolves_cnt)
++      p_atomic_add(&tu_render_pass_cost_counts[TU_RP_STAT_ATT_RESOLVES], resolves_cnt);
++
++   uint32_t total_tiles = 0;
++   uint32_t effective_tiles = 0;
++   if (!sysmem && cmd->state.tiling && cmd->state.tiling->possible) {
++      const struct tu_tiling_config *tiling = cmd->state.tiling;
++      const struct tu_vsc_config *vsc = tu_vsc_config(cmd, tiling);
++      const uint64_t tot = (uint64_t)vsc->tile_count.width * vsc->tile_count.height;
++      total_tiles = (tot > UINT32_MAX) ? UINT32_MAX : (uint32_t)tot;
++
++      const bool hw_bin = use_hw_binning(cmd);
++      bool cull_active =
++         tu_gmem_scissor_cull_enabled() &&
++         !hw_bin &&
++         !pass->has_fdm &&
++         !cmd->state.per_layer_render_area &&
++         cmd->state.framebuffer &&
++         pass->num_views <= 1 &&
++         !(cmd->state.rp.tb_scissor_flags & 1u) &&
++         (cmd->state.rp.tb_scissor_flags & 2u) &&
++         !cmd->state.rp.xfb_used &&
++         !cmd->state.rp.has_prim_generated_query_in_rp &&
++         !cmd->state.rp.has_vtx_stats_query_in_rp &&
++         !cmd->state.rp.has_zpass_done_sample_count_write_in_rp;
++      if (cull_active) {
++         for (uint32_t ai = 0; ai < pass->attachment_count; ai++) {
++            const struct tu_render_pass_attachment *att = &pass->attachments[ai];
++            if (att->will_be_resolved || att->resolve_views != 0 ||
++                att->samples != VK_SAMPLE_COUNT_1_BIT ||
++                ((att->store || att->store_stencil) && att->clear_mask != 0)) {
++               cull_active = false;
++               break;
++            }
++         }
++      }
++      if (cull_active) {
++         for (uint32_t si = 0; si < pass->subpass_count; si++) {
++            const struct tu_subpass *sp = &pass->subpasses[si];
++            if (sp->resolve_count != 0 || sp->unresolve_count != 0 ||
++                sp->resolve_depth_stencil || sp->custom_resolve) {
++               cull_active = false;
++               break;
++            }
++         }
++      }
++      uint32_t cx1 = 0, cy1 = 0, cx2 = 0, cy2 = 0;
++      if (cull_active) {
++         const VkRect2D *ra0 = &cmd->state.render_areas[0];
++         cull_active = tu_gmem_policy_clamp_scissor_box(
++            ra0->offset.x, ra0->offset.y, ra0->extent.width, ra0->extent.height,
++            cmd->state.framebuffer->width, cmd->state.framebuffer->height, MAX_VIEWPORT_SIZE,
++            cmd->state.rp.tb_sc_min_x, cmd->state.rp.tb_sc_min_y,
++            cmd->state.rp.tb_sc_max_x, cmd->state.rp.tb_sc_max_y,
++            &cx1, &cy1, &cx2, &cy2);
++      }
++      effective_tiles = tu_gmem_policy_effective_tiles(
++         tiling->tile0.width, tiling->tile0.height,
++         vsc->tile_count.width, vsc->tile_count.height,
++         cull_active, cx1, cy1, cx2, cy2);
++
++      if (!hw_bin && effective_tiles > 0 && cmd->state.rp.drawcall_count > 0) {
++         p_atomic_add(&tu_render_pass_cost_counts[TU_RP_STAT_NOBIN_TILE_DRAWS],
++                      (uint64_t)effective_tiles * cmd->state.rp.drawcall_count);
++      }
++   }
++
++   const struct tu_gmem_policy_cost_input cost_in = {
++      .pass_pixel_count = pass_pixels,
++      .gmem_bw_per_pixel = pass->gmem_bandwidth_per_pixel,
++      .sysmem_bw_per_pixel = pass->sysmem_bandwidth_per_pixel,
++      .stored_cpp_sum = stored_cpp_sum,
++      .total_tiles = total_tiles,
++      .effective_tiles = effective_tiles,
++      .drawcall_count = cmd->state.rp.drawcall_count,
++      .sysmem = sysmem,
++   };
++   const uint64_t est_bytes = tu_gmem_policy_estimate_pass_dram_bytes(&cost_in);
++   if (est_bytes)
++      p_atomic_add(&tu_render_pass_cost_counts[TU_RP_STAT_EST_DRAM_BYTES], est_bytes);
++}
++
++extern "C" __attribute__((visibility("default"))) void tu_render_pass_cost_stats(uint64_t out[TU_RP_STAT_COUNT]);
++extern "C" __attribute__((visibility("default"))) void
++tu_render_pass_cost_stats(uint64_t out[TU_RP_STAT_COUNT])
++{
++   for (unsigned i = 0; i < TU_RP_STAT_COUNT; i++)
++      out[i] = p_atomic_read(&tu_render_pass_cost_counts[i]);
++}
++
+ template <chip CHIP>
+ void
+ tu_cmd_render(struct tu_cmd_buffer *cmd_buffer,
+@@ -4468,6 +4690,7 @@ tu_cmd_render(struct tu_cmd_buffer *cmd_buffer,
+ 
+    tu_autotune::rp_ctx_t rp_ctx = NULL;
+    const bool sysmem = use_sysmem_rendering(cmd_buffer, &rp_ctx, rp_key);
++   tu_note_render_pass_cost(cmd_buffer, sysmem);
+    const uint32_t seq = tu_pass_trace_on() ? tu_note_render_mode(cmd_buffer, sysmem) : 0;
+    const uint64_t stamps = seq ? tu_pass_ts_slot(cmd_buffer, seq) : 0;
+    if (stamps)
+@@ -10235,6 +10458,123 @@ tu_CmdEndRenderPass2(VkCommandBuffer commandBuffer,
+    cmd_buffer->state.total_renderpasses++;
+ }
+ 
++/* Deferred DONT_CARE store demotion hook for dynamic rendering.
++ * Invoked immediately before vkCmdEndRendering on final encoder close (never on
++ * mid-pass suspend/interrupt) once Metal store actions are finalized.
++ * Clears store / store_stencil on cmd->dynamic_pass attachments and updates
++ * derived pass state (allow_ib2_skipping, cond_store_allowed, has_cond_load_store,
++ * gmem_bandwidth_per_pixel, and lrz.store). Resolved via dlsym from the ICD. */
++extern "C" __attribute__((visibility("default"))) void
++tu_darwin_set_renderpass_store_dontcare(VkCommandBuffer cmd_buf,
++                                        uint32_t color_mask,
++                                        bool depth_dontcare,
++                                        bool stencil_dontcare);
++extern "C" __attribute__((visibility("default"))) void
++tu_darwin_set_renderpass_store_dontcare(VkCommandBuffer cmd_buf,
++                                        uint32_t color_mask,
++                                        bool depth_dontcare,
++                                        bool stencil_dontcare)
++{
++   if (!cmd_buf || !tu_store_dontcare_enabled())
++      return;
++   if (!color_mask && !depth_dontcare && !stencil_dontcare)
++      return;
++
++   VK_FROM_HANDLE(tu_cmd_buffer, cmd, cmd_buf);
++   if (cmd->state.pass != &cmd->dynamic_pass || !cmd->state.subpass ||
++       cmd->state.suspending || cmd->state.suspend_resume == SR_IN_PRE_CHAIN)
++      return;
++
++   struct tu_render_pass *pass = &cmd->dynamic_pass;
++   struct tu_subpass *subpass = &cmd->dynamic_subpasses[0];
++   bool changed = false;
++   uint64_t demoted = 0;
++
++   uint32_t mask = color_mask;
++   while (mask) {
++      unsigned i = u_bit_scan(&mask);
++      if (i >= subpass->color_count)
++         break;
++      uint32_t a = subpass->color_attachments[i].attachment;
++      if (a == VK_ATTACHMENT_UNUSED)
++         continue;
++      if (a >= pass->user_attachment_count) {
++         uint32_t user_a = pass->attachments[a].user_att;
++         if (user_a < pass->user_attachment_count && pass->attachments[user_a].store) {
++            pass->attachments[user_a].store = false;
++            changed = true;
++            demoted++;
++         }
++         if (subpass->resolve_attachments && i < subpass->resolve_count &&
++             subpass->resolve_attachments[i].attachment == user_a) {
++            subpass->resolve_attachments[i].attachment = VK_ATTACHMENT_UNUSED;
++            pass->attachments[a].will_be_resolved = false;
++            changed = true;
++         }
++      } else if (pass->attachments[a].store) {
++         pass->attachments[a].store = false;
++         changed = true;
++         demoted++;
++      }
++   }
++
++   uint32_t ds = subpass->depth_stencil_attachment.attachment;
++   if ((depth_dontcare || stencil_dontcare) && ds != VK_ATTACHMENT_UNUSED) {
++      uint32_t target = ds >= pass->user_attachment_count
++         ? pass->attachments[ds].user_att : ds;
++      if (target < pass->attachment_count) {
++         struct tu_render_pass_attachment *att = &pass->attachments[target];
++         enum tu_ds_format_kind kind = TU_DS_FMT_DEPTH_ONLY;
++         if (att->format == VK_FORMAT_D24_UNORM_S8_UINT)
++            kind = TU_DS_FMT_D24_S8;
++         else if (att->format == VK_FORMAT_S8_UINT)
++            kind = TU_DS_FMT_S8;
++         else if (att->format == VK_FORMAT_D32_SFLOAT_S8_UINT)
++            kind = TU_DS_FMT_D32_S8;
++
++         struct tu_ds_dontcare_state ds_state = {
++            .store = att->store,
++            .store_stencil = att->store_stencil,
++         };
++         const uint32_t ds_cleared = tu_gmem_policy_eval_ds_dontcare(
++            kind, subpass->depth_used, subpass->stencil_used,
++            depth_dontcare, stencil_dontcare, &ds_state);
++         if (ds_cleared > 0) {
++            att->store = ds_state.store;
++            att->store_stencil = ds_state.store_stencil;
++            changed = true;
++            demoted += ds_cleared;
++         }
++
++         if (ds >= pass->user_attachment_count &&
++             !att->store && !att->store_stencil &&
++             subpass->resolve_depth_stencil &&
++             subpass->resolve_attachments &&
++             subpass->resolve_count > subpass->color_count) {
++            uint32_t idx = subpass->color_count;
++            if (subpass->resolve_attachments[idx].attachment == target) {
++               subpass->resolve_attachments[idx].attachment = VK_ATTACHMENT_UNUSED;
++               subpass->resolve_depth_stencil = false;
++               pass->attachments[ds].will_be_resolved = false;
++               changed = true;
++            }
++         }
++
++         if (!att->store && cmd->state.lrz.store &&
++             cmd->state.lrz.image_view &&
++             cmd->state.attachments &&
++             cmd->state.attachments[target] == cmd->state.lrz.image_view) {
++            cmd->state.lrz.store = false;
++         }
++      }
++   }
++
++   if (demoted > 0)
++      p_atomic_add(&tu_render_pass_cost_counts[TU_RP_STAT_DONTCARE_STORES_DEMOTED], demoted);
++   if (changed)
++      tu_render_pass_update_store_state(cmd->device, pass);
++}
++
+ VKAPI_ATTR void VKAPI_CALL
+ tu_CmdEndRendering2EXT(VkCommandBuffer commandBuffer,
+                        const VkRenderingEndInfoEXT *pRenderingEndInfo)
+diff --git a/src/freedreno/vulkan/tu_gmem_policy.h b/src/freedreno/vulkan/tu_gmem_policy.h
+new file mode 100644
+index 0000000..4531989
+--- /dev/null
++++ b/src/freedreno/vulkan/tu_gmem_policy.h
+@@ -0,0 +1,411 @@
++/*
++ * Copyright (c) 2026 KremeCN and UniXNU-tb376fc Contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * Pure C/C++ GMEM-vs-SYSMEM NoBin policy, render-pass DRAM bandwidth
++ * estimator, and deferred StoreDontCare state helpers for Adreno 825 (A8xx).
++ * Self-contained so both Turnip and host ASan+UBSan unit tests compile the
++ * exact same policy logic.
++ */
++
++#ifndef TU_GMEM_POLICY_H
++#define TU_GMEM_POLICY_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* Equivalent DRAM byte penalties modeling NoBin tile re-execution on A8xx
++ * when hardware visibility-stream binning is inactive:
++ *   - per surviving tile: fixed tile begin/end, CCU resolve/marker, IB2 setup
++ *   - per (surviving tile - 1) * drawcall: CP packet + VS/PA replay overhead
++ */
++#define TU_GMEM_POLICY_NOBIN_TILE_SETUP_BYTES UINT64_C(4096)
++#define TU_GMEM_POLICY_NOBIN_TILE_DRAW_BYTES  UINT64_C(1024)
++
++/* Always-on lock-free render-pass cost telemetry slots (16 x uint64_t). */
++enum tu_render_pass_cost_stat_idx {
++   TU_RP_STAT_PASSES_TOTAL = 0,
++   TU_RP_STAT_PASSES_GMEM = 1,
++   TU_RP_STAT_PASSES_SYSMEM_AUTOTUNE = 2,
++   TU_RP_STAT_PASSES_SYSMEM_FORCED = 3,
++   TU_RP_STAT_PASSES_GMEM_TRANSIENT = 4,
++   TU_RP_STAT_RT_ATT_UBWC = 5,
++   TU_RP_STAT_RT_ATT_TILED_NO_UBWC = 6,
++   TU_RP_STAT_RT_ATT_LINEAR = 7,
++   TU_RP_STAT_ATT_LOADS = 8,
++   TU_RP_STAT_ATT_CLEARS = 9,
++   TU_RP_STAT_ATT_STORES = 10,
++   TU_RP_STAT_ATT_RESOLVES = 11,
++   TU_RP_STAT_DONTCARE_STORES_DEMOTED = 12,
++   TU_RP_STAT_NOBIN_POLICY_SYSMEM = 13,
++   TU_RP_STAT_EST_DRAM_BYTES = 14,
++   TU_RP_STAT_NOBIN_TILE_DRAWS = 15,
++   TU_RP_STAT_COUNT = 16,
++};
++
++enum tu_gmem_fast_decision {
++   TU_GMEM_FAST_DEFER = 0,
++   TU_GMEM_FAST_SYSMEM_LOAD_STORE = 1,
++   TU_GMEM_FAST_SYSMEM_NOBIN_OVERWRITE = 2,
++};
++
++enum tu_ds_format_kind {
++   TU_DS_FMT_DEPTH_ONLY = 0,
++   TU_DS_FMT_S8 = 1,
++   TU_DS_FMT_D24_S8 = 2,
++   TU_DS_FMT_D32_S8 = 3,
++};
++
++struct tu_gmem_policy_fast_input {
++   uint32_t drawcall_count;
++   uint32_t subpass_count;
++   uint32_t attachment_count;
++   uint32_t samples;
++   uint32_t effective_tiles;
++   bool prefer_gmem;
++   bool preempt_optimize;
++   bool has_fdm;
++   bool sysmem_single_prim_mode;
++   bool has_transient_unbacked;
++   bool hw_binning;
++   bool is_depth_stencil;
++   bool load;
++   bool clear;
++   bool store;
++   bool will_be_resolved;
++};
++
++struct tu_gmem_policy_bw_input {
++   uint64_t pass_pixel_count;
++   uint64_t total_draw_call_bw;
++   uint32_t gmem_bw_per_pixel;
++   uint32_t sysmem_bw_per_pixel;
++   uint32_t effective_tiles;
++   uint32_t drawcall_count;
++   bool hw_binning;
++};
++
++struct tu_gmem_policy_cost_input {
++   uint64_t pass_pixel_count;
++   uint32_t gmem_bw_per_pixel;
++   uint32_t sysmem_bw_per_pixel;
++   uint32_t stored_cpp_sum;
++   uint32_t total_tiles;
++   uint32_t effective_tiles;
++   uint32_t drawcall_count;
++   bool sysmem;
++};
++
++struct tu_ds_dontcare_state {
++   bool store;
++   bool store_stencil;
++};
++
++static inline uint64_t
++tu_gmem_sat_add_u64(uint64_t a, uint64_t b)
++{
++   return (UINT64_MAX - a < b) ? UINT64_MAX : (a + b);
++}
++
++static inline uint64_t
++tu_gmem_sat_mul_u64(uint64_t a, uint64_t b)
++{
++   if (a == 0u || b == 0u)
++      return 0u;
++   return (a > UINT64_MAX / b) ? UINT64_MAX : (a * b);
++}
++
++/* Intersect draw scissor union [sc_min_x, sc_max_x) x [sc_min_y, sc_max_y)
++ * with clamped render area [ra_x, ra_x + ra_w) x [ra_y, ra_y + ra_h) and
++ * framebuffer bounds capped at max_viewport. Returns true iff non-empty.
++ */
++static inline bool
++tu_gmem_policy_clamp_scissor_box(int32_t ra_x, int32_t ra_y,
++                                 uint32_t ra_w, uint32_t ra_h,
++                                 uint32_t fb_w, uint32_t fb_h,
++                                 uint32_t max_viewport,
++                                 uint16_t sc_min_x, uint16_t sc_min_y,
++                                 uint16_t sc_max_x, uint16_t sc_max_y,
++                                 uint32_t *out_x1, uint32_t *out_y1,
++                                 uint32_t *out_x2, uint32_t *out_y2)
++{
++   const int64_t cap_w = (fb_w < max_viewport) ? (int64_t)fb_w : (int64_t)max_viewport;
++   const int64_t cap_h = (fb_h < max_viewport) ? (int64_t)fb_h : (int64_t)max_viewport;
++   const int64_t rx1 = (ra_x > 0) ? (int64_t)ra_x : 0;
++   const int64_t ry1 = (ra_y > 0) ? (int64_t)ra_y : 0;
++   const int64_t rx2_raw = (int64_t)ra_x + (int64_t)ra_w;
++   const int64_t ry2_raw = (int64_t)ra_y + (int64_t)ra_h;
++   const int64_t rx2 = (rx2_raw < cap_w) ? rx2_raw : cap_w;
++   const int64_t ry2 = (ry2_raw < cap_h) ? ry2_raw : cap_h;
++   const int64_t ix1 = ((int64_t)sc_min_x > rx1) ? (int64_t)sc_min_x : rx1;
++   const int64_t iy1 = ((int64_t)sc_min_y > ry1) ? (int64_t)sc_min_y : ry1;
++   const int64_t ix2 = ((int64_t)sc_max_x < rx2) ? (int64_t)sc_max_x : rx2;
++   const int64_t iy2 = ((int64_t)sc_max_y < ry2) ? (int64_t)sc_max_y : ry2;
++
++   if (ix1 < ix2 && iy1 < iy2) {
++      if (out_x1) *out_x1 = (uint32_t)ix1;
++      if (out_y1) *out_y1 = (uint32_t)iy1;
++      if (out_x2) *out_x2 = (uint32_t)ix2;
++      if (out_y2) *out_y2 = (uint32_t)iy2;
++      return true;
++   }
++   return false;
++}
++
++/* Compute surviving tile count in O(1), matching the exact tile-skip test
++ * [tx_lo, tx_hi) disjoint from [cull_x1, cull_x2).
++ */
++static inline uint32_t
++tu_gmem_policy_effective_tiles(uint32_t tile_w, uint32_t tile_h,
++                               uint32_t tiles_x, uint32_t tiles_y,
++                               bool cull_active,
++                               uint32_t cull_x1, uint32_t cull_y1,
++                               uint32_t cull_x2, uint32_t cull_y2)
++{
++   if (tiles_x == 0u || tiles_y == 0u)
++      return 0u;
++   const uint64_t total = (uint64_t)tiles_x * (uint64_t)tiles_y;
++   const uint32_t total_u32 = (total > UINT32_MAX) ? UINT32_MAX : (uint32_t)total;
++
++   if (!cull_active || tile_w == 0u || tile_h == 0u ||
++       cull_x1 >= cull_x2 || cull_y1 >= cull_y2)
++      return total_u32;
++
++   const uint32_t tx_lo = cull_x1 / tile_w;
++   const uint32_t ty_lo = cull_y1 / tile_h;
++   if (tx_lo >= tiles_x || ty_lo >= tiles_y)
++      return total_u32;
++
++   uint32_t tx_hi = (cull_x2 - 1u) / tile_w;
++   uint32_t ty_hi = (cull_y2 - 1u) / tile_h;
++   if (tx_hi >= tiles_x)
++      tx_hi = tiles_x - 1u;
++   if (ty_hi >= tiles_y)
++      ty_hi = tiles_y - 1u;
++
++   const uint64_t surv = (uint64_t)(tx_hi - tx_lo + 1u) * (uint64_t)(ty_hi - ty_lo + 1u);
++   if (surv == 0u)
++      return total_u32;
++   return (surv > (uint64_t)total_u32) ? total_u32 : (uint32_t)surv;
++}
++
++/* Pre-history O(1) fast decision skipping rp_key hashing for trivial passes. */
++static inline enum tu_gmem_fast_decision
++tu_gmem_policy_fast_decision(const struct tu_gmem_policy_fast_input *in)
++{
++   if (!in)
++      return TU_GMEM_FAST_DEFER;
++   if (in->prefer_gmem || in->preempt_optimize || in->has_fdm ||
++       in->sysmem_single_prim_mode || in->has_transient_unbacked)
++      return TU_GMEM_FAST_DEFER;
++
++   if (in->drawcall_count <= 1u &&
++       in->subpass_count == 1u &&
++       in->attachment_count == 1u &&
++       in->samples == 1u &&
++       !in->is_depth_stencil &&
++       in->store &&
++       !in->will_be_resolved) {
++      if (in->load)
++         return TU_GMEM_FAST_SYSMEM_LOAD_STORE;
++      if (!in->clear && !in->hw_binning && in->effective_tiles >= 2u)
++         return TU_GMEM_FAST_SYSMEM_NOBIN_OVERWRITE;
++   }
++
++   return TU_GMEM_FAST_DEFER;
++}
++
++/* Saturating equivalent byte cost of re-executing draws across tiles without
++ * hardware visibility binning. Zero when hardware binning is active or <= 1 tile.
++ */
++static inline uint64_t
++tu_gmem_policy_nobin_penalty_bytes(bool hw_binning,
++                                   uint32_t effective_tiles,
++                                   uint32_t drawcall_count)
++{
++   if (hw_binning || effective_tiles <= 1u)
++      return 0u;
++   const uint64_t setup =
++      tu_gmem_sat_mul_u64((uint64_t)effective_tiles, TU_GMEM_POLICY_NOBIN_TILE_SETUP_BYTES);
++   const uint64_t replay_pairs =
++      tu_gmem_sat_mul_u64((uint64_t)(effective_tiles - 1u), (uint64_t)drawcall_count);
++   const uint64_t replay =
++      tu_gmem_sat_mul_u64(replay_pairs, TU_GMEM_POLICY_NOBIN_TILE_DRAW_BYTES);
++   return tu_gmem_sat_add_u64(setup, replay);
++}
++
++/* Bandwidth-model render mode decision with NoBin tile-reexecution penalty.
++ * Returns true when SYSMEM should be selected. Sets *out_nobin_tipped iff the
++ * NoBin penalty flipped the pass from upstream GMEM to SYSMEM.
++ */
++static inline bool
++tu_gmem_policy_bandwidth_select_sysmem(const struct tu_gmem_policy_bw_input *in,
++                                       bool *out_nobin_tipped)
++{
++   if (out_nobin_tipped)
++      *out_nobin_tipped = false;
++   if (!in)
++      return true;
++
++   const uint64_t base_sysmem = tu_gmem_sat_add_u64(
++      tu_gmem_sat_mul_u64((uint64_t)in->sysmem_bw_per_pixel, in->pass_pixel_count),
++      in->total_draw_call_bw);
++
++   const uint64_t raw_gmem =
++      tu_gmem_sat_mul_u64((uint64_t)in->gmem_bw_per_pixel, in->pass_pixel_count);
++   const uint64_t scaled_gmem = tu_gmem_sat_add_u64(
++      raw_gmem,
++      tu_gmem_sat_add_u64(raw_gmem / 10u, in->total_draw_call_bw / 10u));
++   const uint64_t rem_term = ((raw_gmem % 10u) + (in->total_draw_call_bw % 10u)) / 10u;
++   const uint64_t base_gmem = tu_gmem_sat_add_u64(scaled_gmem, rem_term);
++
++   const uint64_t penalty = tu_gmem_policy_nobin_penalty_bytes(
++      in->hw_binning, in->effective_tiles, in->drawcall_count);
++   const uint64_t adj_gmem = tu_gmem_sat_add_u64(base_gmem, penalty);
++
++   const bool upstream_sysmem = (base_sysmem <= base_gmem);
++   const bool adj_sysmem = (base_sysmem <= adj_gmem);
++   if (out_nobin_tipped)
++      *out_nobin_tipped = (!upstream_sysmem && adj_sysmem);
++   return adj_sysmem;
++}
++
++/* Lightweight per-pass DRAM byte estimate for always-on cost telemetry.
++ * In GMEM mode, scales load+store bytes by surviving tile fraction when scissor
++ * tile culling is active; non-stored/transient attachments contribute 0.
++ * In SYSMEM mode, includes clear/resolve traffic plus a 1x stored-surface write
++ * lower bound whenever the pass issued >= 1 draw.
++ */
++static inline uint64_t
++tu_gmem_policy_estimate_pass_dram_bytes(const struct tu_gmem_policy_cost_input *in)
++{
++   if (!in || in->pass_pixel_count == 0u)
++      return 0u;
++
++   if (in->sysmem) {
++      const uint64_t fixed_bw =
++         tu_gmem_sat_mul_u64((uint64_t)in->sysmem_bw_per_pixel, in->pass_pixel_count);
++      const uint64_t draw_bw = (in->drawcall_count > 0u)
++         ? tu_gmem_sat_mul_u64((uint64_t)in->stored_cpp_sum, in->pass_pixel_count)
++         : 0u;
++      return tu_gmem_sat_add_u64(fixed_bw, draw_bw);
++   }
++
++   uint64_t eff_pixels = in->pass_pixel_count;
++   if (in->total_tiles > 0u && in->effective_tiles < in->total_tiles) {
++      const uint64_t scaled = tu_gmem_sat_mul_u64(eff_pixels, (uint64_t)in->effective_tiles);
++      eff_pixels = (scaled == UINT64_MAX)
++         ? (in->pass_pixel_count / in->total_tiles) * in->effective_tiles
++         : (scaled / in->total_tiles);
++   }
++   return tu_gmem_sat_mul_u64((uint64_t)in->gmem_bw_per_pixel, eff_pixels);
++}
++
++/* Evaluate depth/stencil store demotion for deferred StoreDontCare.
++ * Returns number of store flags cleared (0, 1, or 2) and updates *state.
++ * Packed D24S8 never clears store unless every used component is DontCare.
++ */
++static inline uint32_t
++tu_gmem_policy_eval_ds_dontcare(enum tu_ds_format_kind kind,
++                                bool depth_used, bool stencil_used,
++                                bool depth_dontcare, bool stencil_dontcare,
++                                struct tu_ds_dontcare_state *state)
++{
++   if (!state)
++      return 0u;
++   uint32_t cleared = 0u;
++   switch (kind) {
++   case TU_DS_FMT_D24_S8:
++      if ((!depth_used || depth_dontcare) &&
++          (!stencil_used || stencil_dontcare) &&
++          state->store) {
++         state->store = false;
++         cleared++;
++      }
++      break;
++   case TU_DS_FMT_S8:
++      if (stencil_dontcare && state->store) {
++         state->store = false;
++         cleared++;
++      }
++      break;
++   case TU_DS_FMT_D32_S8:
++      if (depth_dontcare && state->store) {
++         state->store = false;
++         cleared++;
++      }
++      if (stencil_dontcare && state->store_stencil) {
++         state->store_stencil = false;
++         cleared++;
++      }
++      break;
++   case TU_DS_FMT_DEPTH_ONLY:
++   default:
++      if (depth_dontcare && state->store) {
++         state->store = false;
++         cleared++;
++      }
++      break;
++   }
++   return cleared;
++}
++
++
++/* Return the safe GMEM byte budget for a layout.
++ * On A6xx/A7xx color_ccu_offset < usable_gmem_size_gmem, so AVOID_CCU shrinks
++ * GMEM below the color CCU. On A8xx, __calc_gmem_cache_offsets() places depth
++ * CCU below color CCU and returns usable_gmem_size_gmem == depth_ccu_offset,
++ * making color_ccu_offset > usable_gmem_size_gmem. Clamping AVOID_CCU to
++ * min(usable_gmem_size_gmem, color_ccu_offset) prevents overlapping active
++ * depth CCU on A8xx while leaving A6xx/A7xx unchanged.
++ */
++static inline uint32_t
++tu_gmem_policy_layout_gmem_size(bool is_full_layout,
++                                uint32_t usable_gmem_size_gmem,
++                                uint32_t color_ccu_offset)
++{
++   if (is_full_layout)
++      return usable_gmem_size_gmem;
++   return (usable_gmem_size_gmem < color_ccu_offset) ? usable_gmem_size_gmem
++                                                     : color_ccu_offset;
++}
++
++/* Return true when AVOID_CCU tiling can be copied directly from FULL tiling
++ * because both layouts received the identical GMEM pixel budget.
++ */
++static inline bool
++tu_gmem_policy_can_reuse_full_tiling(bool is_avoid_ccu,
++                                     uint32_t full_gmem_pixels,
++                                     uint32_t avoid_ccu_gmem_pixels)
++{
++   return is_avoid_ccu && (avoid_ccu_gmem_pixels == full_gmem_pixels);
++}
++
++/* Wrap-safe modular 32-bit FIFO fence order (true iff observed >= target mod 2^32).
++ * Mirrors tu_knl_darwin.cc darwin_fence_reached() for host unit verification.
++ */
++static inline bool
++tu_gmem_policy_fence_reached(uint32_t observed, uint32_t target)
++{
++   return ((uint32_t)(observed - target)) < UINT32_C(0x80000000);
++}
++
++struct tu_device;
++struct tu_render_pass;
++
++void tu_render_pass_update_store_state(struct tu_device *device,
++                                       struct tu_render_pass *pass);
++bool tu_gmem_policy_enabled(void);
++bool tu_gmem_scissor_cull_is_enabled(void);
++void tu_render_pass_cost_note_nobin_sysmem(void);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* TU_GMEM_POLICY_H */
+diff --git a/src/freedreno/vulkan/tu_pass.cc b/src/freedreno/vulkan/tu_pass.cc
+index 23f76a6..af25145 100644
+--- a/src/freedreno/vulkan/tu_pass.cc
++++ b/src/freedreno/vulkan/tu_pass.cc
+@@ -8,6 +8,7 @@
+  */
+ 
+ #include "tu_pass.h"
++#include "tu_gmem_policy.h"
+ 
+ #include "vk_render_pass.h"
+ #include "vk_util.h"
+@@ -741,6 +742,42 @@ tu_render_pass_gmem_config(struct tu_render_pass *pass,
+    if (pass->attachment_count == 0)
+       return;
+ 
++   /* O(1) fast path for single non-D32S8 GMEM attachment (common dynamic-rendering
++    * case); produces identical gmem_pixels/gmem_offset without VLA allocations. */
++   if (pass->attachment_count == 1 &&
++       pass->attachments[0].gmem &&
++       pass->attachments[0].format != VK_FORMAT_D32_SFLOAT_S8_UINT) {
++      struct tu_render_pass_attachment *att = &pass->attachments[0];
++      uint32_t block_align_shift = 3;
++      uint32_t tile_align_w = phys_dev->info->tile_align_w;
++      if (att->cpp == 1 && tile_align_w % 64 != 0) {
++         tile_align_w *= 2;
++         block_align_shift -= 1;
++      }
++      uint32_t gmem_align =
++         (1u << block_align_shift) * tile_align_w * phys_dev->info->tile_align_h;
++      pass->tile_align_w = tile_align_w;
++      pass->min_cpp = att->cpp;
++      uint32_t align = MAX2(1u, att->cpp >> block_align_shift);
++      for (enum tu_gmem_layout layout = (enum tu_gmem_layout) 0;
++           layout < TU_GMEM_LAYOUT_COUNT;
++           layout = (enum tu_gmem_layout)(layout + 1)) {
++         uint32_t gmem_size = tu_gmem_policy_layout_gmem_size(
++            layout == TU_GMEM_LAYOUT_FULL,
++            phys_dev->usable_gmem_size_gmem,
++            phys_dev->config_gmem.color_ccu_offset);
++         uint32_t gmem_blocks = gmem_size / gmem_align;
++         uint32_t nblocks = MAX2(gmem_blocks & ~(align - 1u), align);
++         if (nblocks > gmem_blocks) {
++            pass->gmem_pixels[layout] = 0;
++         } else {
++            pass->gmem_pixels[layout] = nblocks * gmem_align / att->cpp;
++            att->gmem_offset[layout] = 0;
++         }
++      }
++      return;
++   }
++
+    for (enum tu_gmem_layout layout = (enum tu_gmem_layout) 0;
+         layout < TU_GMEM_LAYOUT_COUNT;
+         layout = (enum tu_gmem_layout)(layout + 1)) {
+@@ -808,9 +845,10 @@ tu_render_pass_gmem_config(struct tu_render_pass *pass,
+        * result:  nblocks = {12, 52}, pixels = 196608
+        * optimal: nblocks = {13, 51}, pixels = 208896
+        */
+-      uint32_t gmem_size = layout == TU_GMEM_LAYOUT_FULL
+-                              ? phys_dev->usable_gmem_size_gmem
+-                              : phys_dev->config_gmem.color_ccu_offset;
++      uint32_t gmem_size = tu_gmem_policy_layout_gmem_size(
++         layout == TU_GMEM_LAYOUT_FULL,
++         phys_dev->usable_gmem_size_gmem,
++         phys_dev->config_gmem.color_ccu_offset);
+       uint32_t gmem_blocks = gmem_size / gmem_align;
+       uint32_t offset = 0, pixels = ~0u, i;
+       for (i = 0; i < num_gmem_alloc; i++) {
+@@ -875,6 +913,31 @@ tu_render_pass_bandwidth_config(struct tu_render_pass *pass)
+    }
+ }
+ 
++void
++tu_render_pass_update_store_state(struct tu_device *device,
++                                  struct tu_render_pass *pass)
++{
++   /* Recompute derived fields depending on att->store / att->store_stencil.
++    * gmem_pixels[] and att->gmem_offset[] depend only on att->gmem/cpp and are
++    * already emitted in draw_cs, so they remain untouched. Preserve each
++    * attachment's cond_load_allowed because load predicates were emitted at
++    * BeginRendering time. */
++   tu_render_pass_check_ib2_skip(pass);
++
++   if (!device->physical_device->info->props.has_generic_clear) {
++      bool any_cond = false;
++      for (uint32_t i = 0; i < pass->attachment_count; i++) {
++         struct tu_render_pass_attachment *att = &pass->attachments[i];
++         att->cond_store_allowed =
++            (att->store || att->store_stencil) && !att->clear_mask;
++         any_cond |= att->cond_load_allowed | att->cond_store_allowed;
++      }
++      pass->has_cond_load_store = any_cond;
++   }
++
++   tu_render_pass_bandwidth_config(pass);
++}
++
+ static void
+ attachment_set_ops(struct tu_device *device,
+                    struct tu_render_pass_attachment *att,
+diff --git a/src/freedreno/vulkan/tu_util.cc b/src/freedreno/vulkan/tu_util.cc
+index 4648fab..800c2ad 100644
+--- a/src/freedreno/vulkan/tu_util.cc
++++ b/src/freedreno/vulkan/tu_util.cc
+@@ -18,6 +18,7 @@
+ #include "tu_device.h"
+ #include "tu_pass.h"
+ #include "tu_frame_diagnostic.h"
++#include "tu_gmem_policy.h"
+ 
+ static const struct debug_control tu_debug_options[] = {
+    { "startup", TU_DEBUG_STARTUP },
+@@ -533,6 +534,13 @@ tu_framebuffer_init_tiling_config(struct tu_framebuffer *fb,
+ {
+    for (int gmem_layout = 0; gmem_layout < TU_GMEM_LAYOUT_COUNT; gmem_layout++) {
+       struct tu_tiling_config *tiling = &fb->tiling[gmem_layout];
++      if (tu_gmem_policy_can_reuse_full_tiling(
++             gmem_layout == TU_GMEM_LAYOUT_AVOID_CCU,
++             pass->gmem_pixels[TU_GMEM_LAYOUT_FULL],
++             pass->gmem_pixels[TU_GMEM_LAYOUT_AVOID_CCU])) {
++         *tiling = fb->tiling[TU_GMEM_LAYOUT_FULL];
++         continue;
++      }
+       tu_tiling_config_update_tile_layout(fb, device, pass,
+                                           (enum tu_gmem_layout) gmem_layout);
+       if (!tiling->possible)
+@@ -540,8 +548,8 @@ tu_framebuffer_init_tiling_config(struct tu_framebuffer *fb,
+ 
+       struct tu_vsc_config *vsc = &tiling->vsc;
+       tu_tiling_config_update_pipe_layout(vsc, device, pass->has_fdm);
+-      tu_tiling_config_update_pipes(vsc, device);
+       tu_tiling_config_update_binning(vsc, device);
++      tu_tiling_config_update_pipes(vsc, device);
+ 
+       if (pass->has_fdm) {
+          struct tu_vsc_config *fdm_offset_vsc = &tiling->fdm_offset_vsc;
+@@ -549,8 +557,8 @@ tu_framebuffer_init_tiling_config(struct tu_framebuffer *fb,
+             vsc->tile_count.width + 1, vsc->tile_count.height + 1
+          };
+          tu_tiling_config_update_pipe_layout(fdm_offset_vsc, device, true);
+-         tu_tiling_config_update_pipes(fdm_offset_vsc, device);
+          tu_tiling_config_update_binning(fdm_offset_vsc, device);
++         tu_tiling_config_update_pipes(fdm_offset_vsc, device);
+       }
+    }
+ 
+@@ -577,8 +585,8 @@ tu_framebuffer_get_tiling_config(struct tu_framebuffer *fb,
+       struct tu_vsc_config *vsc = &tiling->vsc;
+       if (tiling->possible) {
+          tu_tiling_config_update_pipe_layout(vsc, device, false);
+-         tu_tiling_config_update_pipes(vsc, device);
+          tu_tiling_config_update_binning(vsc, device);
++         tu_tiling_config_update_pipes(vsc, device);
+ 
+          struct tu_vsc_config *fdm_offset_vsc = &tiling->fdm_offset_vsc;
+          fdm_offset_vsc->tile_count = (VkExtent2D) { ~1, ~1 };

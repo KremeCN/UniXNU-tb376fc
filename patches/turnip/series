@@ -2,3 +2,5 @@
 0002-a825-hardware-and-smmu-hardening.patch
 0003-a825-nv12-and-hic-rt-ubwc-rescue.patch
 0004-gmem-nobin-and-scissor-tile-culling.patch
+0005-gmem-store-dontcare-and-nobin-policy.patch
+0006-a825-fp16-and-bo-cache-tuning.patch
