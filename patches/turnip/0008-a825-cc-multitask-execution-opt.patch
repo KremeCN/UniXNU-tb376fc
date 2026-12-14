@@ -1,8 +1,188 @@
+diff --git a/src/freedreno/vulkan/tu_autotune.cc b/src/freedreno/vulkan/tu_autotune.cc
+index a63dd8d..2e4a88a 100644
+--- a/src/freedreno/vulkan/tu_autotune.cc
++++ b/src/freedreno/vulkan/tu_autotune.cc
+@@ -20,10 +20,60 @@
+ #include "tu_cmd_buffer.h"
+ #include "tu_cs.h"
+ #include "tu_device.h"
++#include "tu_cc_opt_policy.h"
+ #include "tu_gmem_policy.h"
+ #include "tu_image.h"
+ #include "tu_pass.h"
+ 
++extern "C" bool tu_cc_opt_enabled(void);
++extern "C" void tu_cc_opt_note_stat(uint32_t idx);
++
++static std::mutex tu_cc_opt_prior_mtx;
++static struct tu_cc_opt_prior_table tu_cc_opt_priors = {};
++
++static uint64_t
++tu_autotune_rp_sig_hash(const struct tu_render_pass *pass,
++                        const struct tu_framebuffer *framebuffer,
++                        const struct tu_render_pass_state *rp_state)
++{
++   struct tu_cc_opt_rp_signature sig = {};
++   sig.width = framebuffer ? framebuffer->width : 0u;
++   sig.height = framebuffer ? framebuffer->height : 0u;
++   sig.layers = framebuffer ? framebuffer->layers : 0u;
++   sig.attachment_count = pass ? pass->attachment_count : 0u;
++   if (pass && pass->attachment_count > 0u) {
++      const struct tu_render_pass_attachment *att0 = &pass->attachments[0];
++      sig.att0_format = (uint32_t)att0->format;
++      sig.att0_flags =
++         (att0->load ? 1u : 0u) |
++         (att0->clear_mask != 0 ? 2u : 0u) |
++         (att0->store ? 4u : 0u) |
++         (att0->load_stencil ? 8u : 0u) |
++         (att0->store_stencil ? 16u : 0u);
++   }
++   const uint32_t draws = rp_state ? rp_state->drawcall_count : 0u;
++   const uint32_t mean_bw =
++      (rp_state && draws > 0u) ? (rp_state->drawcall_bandwidth_per_sample_sum / draws) : 0u;
++   sig.draw_bucket = tu_cc_opt_draw_bucket(draws);
++   sig.fs_hash = rp_state ? rp_state->fs_hash : 0u;
++   sig.draw_bw_bucket = tu_cc_opt_draw_bw_bucket(mean_bw);
++   return tu_cc_opt_hash_rp_signature(&sig);
++}
++
++static uint64_t
++tu_cc_opt_prior_lookup(uint64_t sig_hash)
++{
++   std::scoped_lock lock(tu_cc_opt_prior_mtx);
++   return tu_cc_opt_prior_table_lookup(&tu_cc_opt_priors, sig_hash);
++}
++
++static void
++tu_cc_opt_prior_update(uint64_t sig_hash, uint64_t samples)
++{
++   std::scoped_lock lock(tu_cc_opt_prior_mtx);
++   tu_cc_opt_prior_table_update(&tu_cc_opt_priors, sig_hash, samples);
++}
++
+ static uint32_t
+ tu_autotune_effective_tiles(const struct tu_cmd_state *cmd_state,
+                             const struct tu_render_pass *pass,
+@@ -1048,6 +1098,7 @@ struct tu_autotune::rp_history {
+ 
+    std::atomic<uint32_t> refcount = 0; /* Reference count to prevent deletion when active. */
+    std::atomic<uint64_t> last_use_ts;  /* Last time the reference count was updated, in monotonic nanoseconds. */
++   std::atomic<uint64_t> struct_sig_hash = 0;
+ 
+    rp_history(uint64_t hash): hash(hash), last_use_ts(os_time_get_nano()), profiled(hash)
+    {
+@@ -1057,11 +1108,33 @@ struct tu_autotune::rp_history {
+    struct bandwidth_algo {
+     private:
+       exponential_average<uint32_t> mean_samples_passed;
++      std::mutex steady_mtx;
++      struct tu_cc_opt_steady_state steady = {};
+ 
+     public:
+       void update(uint32_t samples)
+       {
+          mean_samples_passed.add(samples);
++         std::scoped_lock lock(steady_mtx);
++         tu_cc_opt_steady_note_real_sample(&steady);
++      }
++
++      bool should_sample(bool cc_opt_en,
++                         bool bw_only,
++                         bool preempt_opt,
++                         uint32_t drawcall_count)
++      {
++         std::scoped_lock lock(steady_mtx);
++         return tu_cc_opt_steady_should_sample(
++            &steady, cc_opt_en, bw_only, preempt_opt, drawcall_count);
++      }
++
++      void note_decision(uint32_t drawcall_count,
++                         uint64_t sysmem_bw,
++                         uint64_t gmem_bw)
++      {
++         std::scoped_lock lock(steady_mtx);
++         tu_cc_opt_steady_note_decision(&steady, drawcall_count, sysmem_bw, gmem_bw);
+       }
+ 
+       render_mode get_optimal_mode(rp_history &history,
+@@ -1086,8 +1159,18 @@ struct tu_autotune::rp_history {
+          uint64_t gmem_bandwidth = (uint64_t) pass->gmem_bandwidth_per_pixel * pass_pixel_count;
+ 
+          uint64_t total_draw_call_bandwidth = 0;
+-         uint64_t mean_samples = mean_samples_passed.get();
+-         if (rp_state->drawcall_count && mean_samples > 0.0) {
++         const uint64_t primary_samples = mean_samples_passed.get();
++         uint64_t prior_samples = 0u;
++         if (primary_samples == 0u && tu_cc_opt_enabled()) {
++            const uint64_t sig_hash = history.struct_sig_hash.load(std::memory_order_relaxed);
++            prior_samples = tu_cc_opt_prior_lookup(sig_hash);
++         }
++         bool used_prior = false;
++         uint64_t mean_samples = tu_cc_opt_resolve_mean_samples(
++            tu_cc_opt_enabled(), primary_samples, prior_samples, &used_prior);
++         if (used_prior)
++            tu_cc_opt_note_stat(TU_CC_OPT_STAT_AUTOTUNE_PRIOR_HITS);
++         if (rp_state->drawcall_count && mean_samples > 0) {
+             /* The total draw call bandwidth is estimated as the average samples (collected via tracking samples passed
+              * within the CS) multiplied by the drawcall bandwidth per sample, divided by the amount of draw calls.
+              *
+@@ -1131,6 +1214,7 @@ struct tu_autotune::rp_history {
+             select_sysmem = sysmem_bandwidth <= gmem_bandwidth;
+          }
+          render_mode mode = select_sysmem ? render_mode::SYSMEM : render_mode::GMEM;
++         note_decision(rp_state->drawcall_count, sysmem_bandwidth, gmem_bandwidth);
+ 
+          UNUSED const VkExtent2D &extent = cmd_state->render_areas[0].extent;
+          at_log_bandwidth_h(
+@@ -1403,8 +1487,15 @@ struct tu_autotune::rp_history {
+       config_t entry_config = entry.config;
+       config_t at_config = at.active_config.load();
+ 
+-      if (entry_config.test(metric_flag::SAMPLES) && at_config.is_enabled(algorithm::BANDWIDTH))
+-         bandwidth.update(entry.get_samples_passed());
++      if (entry_config.test(metric_flag::SAMPLES) && at_config.is_enabled(algorithm::BANDWIDTH)) {
++         const uint64_t samples = entry.get_samples_passed();
++         bandwidth.update((uint32_t)MIN2(samples, (uint64_t)UINT32_MAX));
++         if (samples > 0u) {
++            const uint64_t sig_hash = struct_sig_hash.load(std::memory_order_relaxed);
++            if (sig_hash != 0u)
++               tu_cc_opt_prior_update(sig_hash, samples);
++         }
++      }
+       if (entry_config.test(metric_flag::TS)) {
+          if (entry.sysmem) {
+             uint64_t rp_duration = entry.get_rp_duration();
+@@ -1989,7 +2080,23 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
+          history.preempt_optimize.mark_as_latency_sensitive();
+       }
+    }
+-   *rp_ctx = cb_ctx.attach_rp_entry(device, history, config, rp_state->drawcall_count);
++   const uint64_t sig_hash = tu_autotune_rp_sig_hash(pass, framebuffer, rp_state);
++   history.struct_sig_hash.store(sig_hash, std::memory_order_relaxed);
++
++   const bool bw_only =
++      config.is_enabled(algorithm::BANDWIDTH) &&
++      !config.is_enabled(algorithm::PROFILED) &&
++      !config.is_enabled(algorithm::PROFILED_IMM) &&
++      !config.test(mod_flag::PREEMPT_OPTIMIZE) &&
++      !early_return_mode.has_value();
++   if (history.bandwidth.should_sample(tu_cc_opt_enabled(), bw_only,
++                                       config.test(mod_flag::PREEMPT_OPTIMIZE),
++                                       rp_state->drawcall_count)) {
++      *rp_ctx = cb_ctx.attach_rp_entry(device, history, config, rp_state->drawcall_count);
++   } else {
++      *rp_ctx = nullptr;
++      tu_cc_opt_note_stat(TU_CC_OPT_STAT_AUTOTUNE_ZPASS_SKIPPED);
++   }
+ 
+    if (config.test(mod_flag::PREEMPT_OPTIMIZE) && history.preempt_optimize.is_latency_sensitive()) {
+       /* Try to mitigate the risk of high preemption latency by always using GMEM, which should break up any larger
 diff --git a/src/freedreno/vulkan/tu_cc_opt_policy.h b/src/freedreno/vulkan/tu_cc_opt_policy.h
 new file mode 100644
+index 0000000..fb4d1d7
 --- /dev/null
 +++ b/src/freedreno/vulkan/tu_cc_opt_policy.h
-@@ -0,0 +1,686 @@
+@@ -0,0 +1,707 @@
 +/*
 + * Copyright (c) 2026 KremeCN and UniXNU-tb376fc Contributors
 + * SPDX-License-Identifier: MIT
@@ -341,7 +521,7 @@ new file mode 100644
 + * 3. Autotune Structural Prior & Steady-State ZPASS_DONE Sampling Throttle
 + * ------------------------------------------------------------------------- */
 +
-+#define TU_CC_OPT_PRIOR_TABLE_SIZE        UINT32_C(64)
++#define TU_CC_OPT_PRIOR_TABLE_SIZE        UINT32_C(256)
 +#define TU_CC_OPT_PRIOR_TABLE_MASK        (TU_CC_OPT_PRIOR_TABLE_SIZE - 1u)
 +#define TU_CC_OPT_STEADY_MIN_SAMPLES      UINT32_C(8)
 +#define TU_CC_OPT_STEADY_STRIDE           UINT32_C(16)
@@ -354,8 +534,10 @@ new file mode 100644
 +   uint32_t layers;
 +   uint32_t attachment_count;
 +   uint32_t att0_format;
-+   uint32_t att0_flags;   /* bit0=load, bit1=clear, bit2=store, bit3=stencil_load, bit4=stencil_store */
-+   uint32_t draw_bucket;  /* coarse draw-count bucket */
++   uint32_t att0_flags;       /* bit0=load, bit1=clear, bit2=store, bit3=stencil_load, bit4=stencil_store */
++   uint32_t draw_bucket;      /* coarse draw-count bucket */
++   uint32_t fs_hash;          /* heaviest fragment shader hash (tu_hash32), 0 if none */
++   uint32_t draw_bw_bucket;   /* coarse mean drawcall bandwidth-per-sample bucket */
 +};
 +
 +static inline uint32_t
@@ -372,6 +554,24 @@ new file mode 100644
 +   return 4u;
 +}
 +
++/* Coarse bucket for mean per-sample draw bandwidth (bytes/sample) so opaque
++ * (e.g. 4 B/px BGRA8) and blended (e.g. 5..8 B/px BGRA8 RMW) passes never
++ * cross-pollute while tolerating minor per-frame opaque/blend draw mix shifts.
++ */
++static inline uint32_t
++tu_cc_opt_draw_bw_bucket(uint32_t mean_bw_per_sample)
++{
++   if (mean_bw_per_sample == 0u)
++      return 0u;
++   if (mean_bw_per_sample <= 4u)
++      return 1u;
++   if (mean_bw_per_sample <= 8u)
++      return 2u;
++   if (mean_bw_per_sample <= 16u)
++      return 3u;
++   return 4u;
++}
++
 +/* SplitMix64-based deterministic hash for IOVA-independent structural RP keys. */
 +static inline uint64_t
 +tu_cc_opt_hash_rp_signature(const struct tu_cc_opt_rp_signature *sig)
@@ -379,13 +579,14 @@ new file mode 100644
 +   if (!sig)
 +      return 0u;
 +   uint64_t h = UINT64_C(0x9E3779B97F4A7C15);
-+   const uint64_t words[4] = {
++   const uint64_t words[5] = {
 +      ((uint64_t)sig->width << 32) | (uint64_t)sig->height,
 +      ((uint64_t)sig->layers << 32) | (uint64_t)sig->attachment_count,
 +      ((uint64_t)sig->att0_format << 32) | (uint64_t)sig->att0_flags,
-+      (uint64_t)sig->draw_bucket,
++      ((uint64_t)sig->draw_bucket << 32) | (uint64_t)sig->draw_bw_bucket,
++      (uint64_t)sig->fs_hash,
 +   };
-+   for (uint32_t i = 0u; i < 4u; i++) {
++   for (uint32_t i = 0u; i < 5u; i++) {
 +      uint64_t z = h ^ (words[i] + UINT64_C(0x9E3779B97F4A7C15));
 +      z = (z ^ (z >> 30)) * UINT64_C(0xBF58476D1CE4E5B9);
 +      z = (z ^ (z >> 27)) * UINT64_C(0x94D049BB133111EB);
@@ -689,180 +890,8 @@ new file mode 100644
 +#endif
 +
 +#endif /* TU_CC_OPT_POLICY_H */
-diff --git a/src/freedreno/vulkan/tu_autotune.cc b/src/freedreno/vulkan/tu_autotune.cc
---- a/src/freedreno/vulkan/tu_autotune.cc
-+++ b/src/freedreno/vulkan/tu_autotune.cc
-@@ -20,10 +20,55 @@
- #include "tu_cmd_buffer.h"
- #include "tu_cs.h"
- #include "tu_device.h"
-+#include "tu_cc_opt_policy.h"
- #include "tu_gmem_policy.h"
- #include "tu_image.h"
- #include "tu_pass.h"
- 
-+extern "C" bool tu_cc_opt_enabled(void);
-+extern "C" void tu_cc_opt_note_stat(uint32_t idx);
-+
-+static std::mutex tu_cc_opt_prior_mtx;
-+static struct tu_cc_opt_prior_table tu_cc_opt_priors = {};
-+
-+static uint64_t
-+tu_autotune_rp_sig_hash(const struct tu_render_pass *pass,
-+                        const struct tu_framebuffer *framebuffer,
-+                        uint32_t drawcall_count)
-+{
-+   struct tu_cc_opt_rp_signature sig = {};
-+   sig.width = framebuffer ? framebuffer->width : 0u;
-+   sig.height = framebuffer ? framebuffer->height : 0u;
-+   sig.layers = framebuffer ? framebuffer->layers : 0u;
-+   sig.attachment_count = pass ? pass->attachment_count : 0u;
-+   if (pass && pass->attachment_count > 0u) {
-+      const struct tu_render_pass_attachment *att0 = &pass->attachments[0];
-+      sig.att0_format = (uint32_t)att0->format;
-+      sig.att0_flags =
-+         (att0->load ? 1u : 0u) |
-+         (att0->clear_mask != 0 ? 2u : 0u) |
-+         (att0->store ? 4u : 0u) |
-+         (att0->load_stencil ? 8u : 0u) |
-+         (att0->store_stencil ? 16u : 0u);
-+   }
-+   sig.draw_bucket = tu_cc_opt_draw_bucket(drawcall_count);
-+   return tu_cc_opt_hash_rp_signature(&sig);
-+}
-+
-+static uint64_t
-+tu_cc_opt_prior_lookup(uint64_t sig_hash)
-+{
-+   std::scoped_lock lock(tu_cc_opt_prior_mtx);
-+   return tu_cc_opt_prior_table_lookup(&tu_cc_opt_priors, sig_hash);
-+}
-+
-+static void
-+tu_cc_opt_prior_update(uint64_t sig_hash, uint64_t samples)
-+{
-+   std::scoped_lock lock(tu_cc_opt_prior_mtx);
-+   tu_cc_opt_prior_table_update(&tu_cc_opt_priors, sig_hash, samples);
-+}
-+
- static uint32_t
- tu_autotune_effective_tiles(const struct tu_cmd_state *cmd_state,
-                             const struct tu_render_pass *pass,
-@@ -1048,6 +1093,7 @@
- 
-    std::atomic<uint32_t> refcount = 0; /* Reference count to prevent deletion when active. */
-    std::atomic<uint64_t> last_use_ts;  /* Last time the reference count was updated, in monotonic nanoseconds. */
-+   std::atomic<uint64_t> struct_sig_hash = 0;
- 
-    rp_history(uint64_t hash): hash(hash), last_use_ts(os_time_get_nano()), profiled(hash)
-    {
-@@ -1057,11 +1103,33 @@
-    struct bandwidth_algo {
-     private:
-       exponential_average<uint32_t> mean_samples_passed;
-+      std::mutex steady_mtx;
-+      struct tu_cc_opt_steady_state steady = {};
- 
-     public:
-       void update(uint32_t samples)
-       {
-          mean_samples_passed.add(samples);
-+         std::scoped_lock lock(steady_mtx);
-+         tu_cc_opt_steady_note_real_sample(&steady);
-+      }
-+
-+      bool should_sample(bool cc_opt_en,
-+                         bool bw_only,
-+                         bool preempt_opt,
-+                         uint32_t drawcall_count)
-+      {
-+         std::scoped_lock lock(steady_mtx);
-+         return tu_cc_opt_steady_should_sample(
-+            &steady, cc_opt_en, bw_only, preempt_opt, drawcall_count);
-+      }
-+
-+      void note_decision(uint32_t drawcall_count,
-+                         uint64_t sysmem_bw,
-+                         uint64_t gmem_bw)
-+      {
-+         std::scoped_lock lock(steady_mtx);
-+         tu_cc_opt_steady_note_decision(&steady, drawcall_count, sysmem_bw, gmem_bw);
-       }
- 
-       render_mode get_optimal_mode(rp_history &history,
-@@ -1086,8 +1154,18 @@
-          uint64_t gmem_bandwidth = (uint64_t) pass->gmem_bandwidth_per_pixel * pass_pixel_count;
- 
-          uint64_t total_draw_call_bandwidth = 0;
--         uint64_t mean_samples = mean_samples_passed.get();
--         if (rp_state->drawcall_count && mean_samples > 0.0) {
-+         const uint64_t primary_samples = mean_samples_passed.get();
-+         uint64_t prior_samples = 0u;
-+         if (primary_samples == 0u && tu_cc_opt_enabled()) {
-+            const uint64_t sig_hash = history.struct_sig_hash.load(std::memory_order_relaxed);
-+            prior_samples = tu_cc_opt_prior_lookup(sig_hash);
-+         }
-+         bool used_prior = false;
-+         uint64_t mean_samples = tu_cc_opt_resolve_mean_samples(
-+            tu_cc_opt_enabled(), primary_samples, prior_samples, &used_prior);
-+         if (used_prior)
-+            tu_cc_opt_note_stat(TU_CC_OPT_STAT_AUTOTUNE_PRIOR_HITS);
-+         if (rp_state->drawcall_count && mean_samples > 0) {
-             /* The total draw call bandwidth is estimated as the average samples (collected via tracking samples passed
-              * within the CS) multiplied by the drawcall bandwidth per sample, divided by the amount of draw calls.
-              *
-@@ -1131,6 +1209,7 @@
-             select_sysmem = sysmem_bandwidth <= gmem_bandwidth;
-          }
-          render_mode mode = select_sysmem ? render_mode::SYSMEM : render_mode::GMEM;
-+         note_decision(rp_state->drawcall_count, sysmem_bandwidth, gmem_bandwidth);
- 
-          UNUSED const VkExtent2D &extent = cmd_state->render_areas[0].extent;
-          at_log_bandwidth_h(
-@@ -1403,8 +1482,15 @@
-       config_t entry_config = entry.config;
-       config_t at_config = at.active_config.load();
- 
--      if (entry_config.test(metric_flag::SAMPLES) && at_config.is_enabled(algorithm::BANDWIDTH))
--         bandwidth.update(entry.get_samples_passed());
-+      if (entry_config.test(metric_flag::SAMPLES) && at_config.is_enabled(algorithm::BANDWIDTH)) {
-+         const uint64_t samples = entry.get_samples_passed();
-+         bandwidth.update((uint32_t)MIN2(samples, (uint64_t)UINT32_MAX));
-+         if (samples > 0u) {
-+            const uint64_t sig_hash = struct_sig_hash.load(std::memory_order_relaxed);
-+            if (sig_hash != 0u)
-+               tu_cc_opt_prior_update(sig_hash, samples);
-+         }
-+      }
-       if (entry_config.test(metric_flag::TS)) {
-          if (entry.sysmem) {
-             uint64_t rp_duration = entry.get_rp_duration();
-@@ -1989,7 +2075,23 @@
-          history.preempt_optimize.mark_as_latency_sensitive();
-       }
-    }
--   *rp_ctx = cb_ctx.attach_rp_entry(device, history, config, rp_state->drawcall_count);
-+   const uint64_t sig_hash = tu_autotune_rp_sig_hash(pass, framebuffer, rp_state->drawcall_count);
-+   history.struct_sig_hash.store(sig_hash, std::memory_order_relaxed);
-+
-+   const bool bw_only =
-+      config.is_enabled(algorithm::BANDWIDTH) &&
-+      !config.is_enabled(algorithm::PROFILED) &&
-+      !config.is_enabled(algorithm::PROFILED_IMM) &&
-+      !config.test(mod_flag::PREEMPT_OPTIMIZE) &&
-+      !early_return_mode.has_value();
-+   if (history.bandwidth.should_sample(tu_cc_opt_enabled(), bw_only,
-+                                       config.test(mod_flag::PREEMPT_OPTIMIZE),
-+                                       rp_state->drawcall_count)) {
-+      *rp_ctx = cb_ctx.attach_rp_entry(device, history, config, rp_state->drawcall_count);
-+   } else {
-+      *rp_ctx = nullptr;
-+      tu_cc_opt_note_stat(TU_CC_OPT_STAT_AUTOTUNE_ZPASS_SKIPPED);
-+   }
- 
-    if (config.test(mod_flag::PREEMPT_OPTIMIZE) && history.preempt_optimize.is_latency_sensitive()) {
-       /* Try to mitigate the risk of high preemption latency by always using GMEM, which should break up any larger
 diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+index 4cc05af..e0642ec 100644
 --- a/src/freedreno/vulkan/tu_cmd_buffer.cc
 +++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
 @@ -23,8 +23,12 @@
@@ -878,7 +907,7 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
  #include "tu_knl.h"
  #include "tu_subsampled_image.h"
  #include "tu_tile_config.h"
-@@ -394,6 +398,7 @@
+@@ -405,6 +409,7 @@ tu6_emit_flushes(struct tu_cmd_buffer *cmd_buffer,
         * via UCHE. This isn't necessary on A6XX, all writes should be visible implictly.
         */
        tu_emit_event_write<CHIP>(cmd_buffer, cs, FD_CCU_CLEAN_BLIT_CACHE);
@@ -886,7 +915,7 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
     if (CHIP >= A7XX && (flushes & TU_CMD_FLAG_CCHE_INVALIDATE) &&
         /* Invalidating UCHE seems to also invalidate CCHE */
         !(flushes & TU_CMD_FLAG_CACHE_INVALIDATE)) {
-@@ -402,14 +407,27 @@
+@@ -413,14 +418,27 @@ tu6_emit_flushes(struct tu_cmd_buffer *cmd_buffer,
         */
        tu_cs_emit_wfi(cs);
        tu_cs_emit_pkt7(cs, CP_CCHE_INVALIDATE, 0);
@@ -917,7 +946,7 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
     if (flushes & TU_CMD_FLAG_WAIT_FOR_ME)
        tu_cs_emit_pkt7(cs, CP_WAIT_FOR_ME, 0);
  }
-@@ -503,6 +521,12 @@
+@@ -514,6 +532,12 @@ tu_emit_cache_flush(struct tu_cmd_buffer *cmd_buffer)
  
     tu6_emit_flushes<CHIP>(cmd_buffer, cs, cache);
  
@@ -930,10 +959,12 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
     if ((flushes & TU_CMD_FLAG_WAIT_FOR_BR) && CHIP >= A7XX &&
         !(cmd_buffer->state.pass && cmd_buffer->state.renderpass_cb_disabled) &&
         cmd_buffer->device->instance->drirc.perf.allow_concurrent_binning) {
-@@ -4015,6 +4039,39 @@
+@@ -4024,6 +4048,39 @@ tu_gmem_scissor_stats(uint64_t out[4])
+    out[3] = en ? 1ull : 0ull;
+ }
  
- template <chip CHIP>
- static void
++template <chip CHIP>
++static void
 +tu6_render_clear_only_tile(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
 +                           const struct tu_tile_config *tile,
 +                           const VkOffset2D *fdm_offsets,
@@ -965,12 +996,10 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
 +   tu_cs_sanity_check(cs);
 +}
 +
-+template <chip CHIP>
-+static void
+ template <chip CHIP>
+ static void
  tu_cmd_render_tiles(struct tu_cmd_buffer *cmd,
-                     tu_autotune::rp_ctx_t rp_ctx,
-                     const VkOffset2D *fdm_offsets)
-@@ -4067,9 +4124,10 @@
+@@ -4078,9 +4135,10 @@ tu_cmd_render_tiles(struct tu_cmd_buffer *cmd,
      * allowed), no xfb/queries/CmdClearAttachments/secondary-CB merges, and >= 1 surviving tile. */
     const bool tb_cull_en = tu_gmem_scissor_cull_enabled();
     const struct tu_render_pass_state *tb_rp = &cmd->state.rp;
@@ -983,7 +1012,7 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
        !has_fdm &&
        !cmd->state.per_layer_render_area &&
        cmd->state.pass &&
-@@ -4081,32 +4139,43 @@
+@@ -4092,32 +4150,43 @@ tu_cmd_render_tiles(struct tu_cmd_buffer *cmd,
        !tb_rp->has_prim_generated_query_in_rp &&
        !tb_rp->has_vtx_stats_query_in_rp &&
        !tb_rp->has_zpass_done_sample_count_write_in_rp;
@@ -1038,15 +1067,16 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
        const VkRect2D *ra0 = &cmd->state.render_areas[0];
        const int64_t fb_w = MIN2((int64_t)cmd->state.framebuffer->width, (int64_t)MAX_VIEWPORT_SIZE);
        const int64_t fb_h = MIN2((int64_t)cmd->state.framebuffer->height, (int64_t)MAX_VIEWPORT_SIZE);
-@@ -4123,10 +4192,53 @@
+@@ -4134,9 +4203,52 @@ tu_cmd_render_tiles(struct tu_cmd_buffer *cmd,
           tb_cull_y1 = (uint32_t)iy1;
           tb_cull_x2 = (uint32_t)ix2;
           tb_cull_y2 = (uint32_t)iy2;
 -      } else {
 -         tb_cull_active = false;
+-      }
 +         tb_box_valid = true;
-       }
-    }
++      }
++   }
 +
 +   const bool tb_cull_active =
 +      tb_base_ok && !tb_has_resolve_or_msaa && !tb_has_stored_clear && tb_box_valid;
@@ -1090,11 +1120,10 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
 +         .has_valid_clamped_box = tb_box_valid,
 +      };
 +      tb_clear_only_active = tu_cc_opt_clear_only_pass_eligible(&cin);
-+   }
+    }
     uint32_t tb_pass_total = 0;
     uint32_t tb_pass_skipped = 0;
- 
-@@ -4175,16 +4287,21 @@
+@@ -4186,16 +4298,21 @@ tu_cmd_render_tiles(struct tu_cmd_buffer *cmd,
                 }
  
                 tb_pass_total++;
@@ -1126,7 +1155,7 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
                 }
  
                 tu6_render_tile<CHIP>(cmd, &cmd->cs, tile, fdm_offsets, rp_ctx, vsc);
-@@ -4993,6 +5110,8 @@
+@@ -5192,6 +5309,8 @@ tu_cmd_buffer_begin(struct tu_cmd_buffer *cmd_buffer,
     vk_command_buffer_begin(&cmd_buffer->vk, pBeginInfo);
  
     memset(&cmd_buffer->state, 0, sizeof(cmd_buffer->state));
@@ -1135,7 +1164,7 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
     vk_dynamic_graphics_state_init(&cmd_buffer->vk.dynamic_graphics_state);
     cmd_buffer->vk.dynamic_graphics_state.vi = &cmd_buffer->state.vi;
     cmd_buffer->vk.dynamic_graphics_state.ms.sample_locations = &cmd_buffer->state.sl;
-@@ -7151,6 +7270,9 @@
+@@ -7395,6 +7514,9 @@ tu_CmdExecuteCommands(VkCommandBuffer commandBuffer,
           cmd->state.total_dispatches += secondary->state.total_dispatches;
        }
  
@@ -1145,7 +1174,7 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
        cmd->state.index_size = secondary->state.index_size; /* for restart index update */
     }
     cmd->state.dirty = ~0u; /* TODO: set dirty only what needs to be */
-@@ -8998,6 +9120,25 @@
+@@ -9248,6 +9370,25 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
     /* Fill draw stats for autotuner */
     rp->drawcall_count++;
  
@@ -1171,7 +1200,41 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
     /* TB376FC: Union active draw scissors into rp->tb_sc_min/max (or invalidate conservatively). */
     if (!(rp->tb_scissor_flags & 1u)) {
        const struct vk_viewport_state *tb_vp = &cmd->vk.dynamic_graphics_state.vp;
-@@ -10110,6 +10251,10 @@
+@@ -9291,21 +9432,29 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
+       }
+    }
+ 
++   /* Track heaviest fragment shader hash unconditionally (production + LEAN +
++    * FULL) so autotune structural priors discriminate passes by shader identity.
++    */
++   const struct tu_shader *fs = cmd->state.shaders[MESA_SHADER_FRAGMENT];
++   const bool fs_heaviest =
++      fs && fs->variant && fs->variant->info.instrs_count >= rp->fs_instrs;
++   if (fs_heaviest) {
++      rp->fs_instrs = fs->variant->info.instrs_count;
++      rp->fs_hash = tu_hash32(fs->variant->blake3_str);
++   }
++
+ #ifdef __APPLE__
+    if (__builtin_expect(tu_pass_trace_on() || tu_darwin_perf_is_live() != 0u, 0)) {
+ #else
+    if (tu_pass_trace_on()) {
+ #endif
+-      const struct tu_shader *fs = cmd->state.shaders[MESA_SHADER_FRAGMENT];
+-      if (fs && fs->variant && fs->variant->info.instrs_count >= rp->fs_instrs) {
++      if (fs_heaviest) {
+          const struct ir3_info *info = &fs->variant->info;
+-         rp->fs_instrs = info->instrs_count;
+          rp->fs_tex = info->instrs_per_cat[5];
+          rp->fs_systall = info->systall;
+          rp->fs_sstall = info->sstall;
+          rp->fs_waves = info->max_waves;
+          rp->fs_regs = info->max_reg;
+-         rp->fs_hash = tu_hash32(fs->variant->blake3_str);
+ #ifdef __APPLE__
+          cmd->tb_perf_fs_max_half_reg =
+             (info->max_half_reg >= 0) ? (uint8_t)(info->max_half_reg + 1) : 0u;
+@@ -10392,6 +10541,10 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
      */
     tu_emit_cache_flush<CHIP>(cmd);
  
@@ -1182,7 +1245,7 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
     /* note: no reason to have this in a separate IB */
     tu_cs_emit_state_ib(cs, tu_emit_consts<CHIP>(cmd, true));
  
-@@ -10742,8 +10887,15 @@
+@@ -11030,8 +11183,15 @@ tu_barrier(struct tu_cmd_buffer *cmd,
               * "wrong" location, which could cause problems later after writing
               * to the image. We don't want these entries being flushed later and
               * overwriting the actual image, so we need to flush the CCU.
@@ -1199,7 +1262,7 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
                 src_flags |= TU_ACCESS_CCU_DEPTH_INCOHERENT_WRITE;
              } else {
                 src_flags |= TU_ACCESS_CCU_COLOR_INCOHERENT_WRITE;
-@@ -10825,18 +10977,29 @@
+@@ -11113,18 +11273,29 @@ tu_barrier(struct tu_cmd_buffer *cmd,
      * we can't use that to insert the flush. Instead we use the shader source
      * stage.
      */
@@ -1241,9 +1304,10 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
  
     tu_flush_for_access(cache, src_flags, dst_flags);
 diff --git a/src/freedreno/vulkan/tu_cmd_buffer.h b/src/freedreno/vulkan/tu_cmd_buffer.h
+index dbd7791..5cde12c 100644
 --- a/src/freedreno/vulkan/tu_cmd_buffer.h
 +++ b/src/freedreno/vulkan/tu_cmd_buffer.h
-@@ -660,7 +660,14 @@
+@@ -660,7 +660,14 @@ struct tu_cmd_state
  
     unsigned tile_render_pass_count;
     bool renderpass_cb_disabled;
@@ -1259,6 +1323,7 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.h b/src/freedreno/vulkan/tu_cmd_
  struct tu_vis_stream_patchpoint {
     unsigned render_pass_idx;
 diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
+index fddb52f..93fd949 100644
 --- a/src/freedreno/vulkan/tu_device.cc
 +++ b/src/freedreno/vulkan/tu_device.cc
 @@ -33,6 +33,7 @@
@@ -1269,7 +1334,7 @@ diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.
  #include "tu_acceleration_structure.h"
  #include "tu_clear_blit.h"
  #include "tu_builtin_cache.h"
-@@ -95,11 +96,54 @@
+@@ -95,11 +96,54 @@ tu_darwin_get_a825_shader_tuning(void)
     return tu_a825_resolve_shader_tuning(fp16_relax != 0);
  }
  
@@ -1325,7 +1390,7 @@ diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.
  }
  
  static int
-@@ -135,7 +179,7 @@
+@@ -135,7 +179,7 @@ tu_device_get_cache_uuid(struct tu_physical_device *device, void *uuid)
                         sizeof(device->enable_texel_buffer_emulation));
     _mesa_blake3_update(&ctx, &device->enable_ssbo_emulation,
                         sizeof(device->enable_ssbo_emulation));
@@ -1335,6 +1400,7 @@ diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.
        _mesa_blake3_update(&ctx, &tuning_salt, sizeof(tuning_salt));
     _mesa_blake3_final(&ctx, blake3);
 diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.cc
+index 26533ce..117413f 100644
 --- a/src/freedreno/vulkan/tu_shader.cc
 +++ b/src/freedreno/vulkan/tu_shader.cc
 @@ -19,9 +19,11 @@
@@ -1349,7 +1415,7 @@ diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.
  #include "tu_device.h"
  #include "tu_lrz.h"
  #include "tu_pipeline.h"
-@@ -3356,6 +3358,418 @@
+@@ -3356,6 +3358,418 @@ tu_lower_nir(struct tu_device *dev,
        lower_alpha_to_coverage(nir);
  }
  
@@ -1768,7 +1834,7 @@ diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.
  static enum tu_vec_frag_out_comp_kind
  tu_classify_frag_out_component(const nir_def *def, unsigned chan)
  {
-@@ -3555,9 +3969,12 @@
+@@ -3555,9 +3969,12 @@ tu_shader_create(struct tu_device *dev,
     ir3_finalize_nir(dev->compiler, &nir_options, nir);
  
     if (dev->physical_device->info->chip >= 6 &&

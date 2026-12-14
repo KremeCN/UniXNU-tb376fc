@@ -287,9 +287,22 @@ static void test_autotune_prior_and_steady_throttle() {
     assert(tu_cc_opt_draw_bucket(24u) == 3u);
     assert(tu_cc_opt_draw_bucket(64u) == 4u);
 
+    // Draw-bandwidth bucket monotonicity & opaque vs blended discrimination.
+    assert(tu_cc_opt_draw_bw_bucket(0u) == 0u);
+    assert(tu_cc_opt_draw_bw_bucket(4u) == 1u);   // opaque BGRA8 (4 B/px)
+    assert(tu_cc_opt_draw_bw_bucket(5u) == 2u);   // mixed blend+opaque BGRA8
+    assert(tu_cc_opt_draw_bw_bucket(7u) == 2u);   // mostly blended BGRA8 (same bucket as pure 8!)
+    assert(tu_cc_opt_draw_bw_bucket(8u) == 2u);   // blended BGRA8 (8 B/px)
+    assert(tu_cc_opt_draw_bw_bucket(9u) == 3u);
+    assert(tu_cc_opt_draw_bw_bucket(16u) == 3u);  // blended RGBA16F (16 B/px)
+    assert(tu_cc_opt_draw_bw_bucket(17u) == 4u);  // heavy MRT/DS
+
     // Structural signature hash determinism and discrimination.
+    static_assert(TU_CC_OPT_PRIOR_TABLE_SIZE == 256u, "prior table must have 256 slots");
+    static_assert(TU_CC_OPT_PRIOR_TABLE_MASK == 255u, "prior table mask must match 256 slots");
     assert(tu_cc_opt_hash_rp_signature(nullptr) == 0u);
-    tu_cc_opt_rp_signature s1{3504u, 2190u, 1u, 1u, 44u, 6u, tu_cc_opt_draw_bucket(12u)};
+    tu_cc_opt_rp_signature s1{
+        3504u, 2190u, 1u, 1u, 44u, 5u, tu_cc_opt_draw_bucket(12u), 0x12340aecU, tu_cc_opt_draw_bw_bucket(8u)};
     tu_cc_opt_rp_signature s2 = s1;
     const uint64_t h1 = tu_cc_opt_hash_rp_signature(&s1);
     assert(h1 != 0u);
@@ -300,11 +313,54 @@ static void test_autotune_prior_and_steady_throttle() {
     s2.att0_format = 97u; // RGBA16F vs BGRA8
     assert(tu_cc_opt_hash_rp_signature(&s2) != h1);
 
-    // 64-entry structural prior table: cold miss, warm update, EMA convergence, overflow safety.
+    // Identical 3504x2190 BGRA8 LOAD+STORE geometry and draw_bucket MUST still
+    // separate distinct fragment shaders and opaque vs blended passes so sparse
+    // overlays (0x7ab / 0xd7c / 0x1c8) never cross-pollute full-screen glass
+    // composites (0x39b / 0xaec / 0xbf0).
+    tu_cc_opt_rp_signature s_39b{
+        3504u, 2190u, 1u, 1u, 44u, 5u, tu_cc_opt_draw_bucket(4u), 0xaaaa039bU, tu_cc_opt_draw_bw_bucket(8u)};
+    tu_cc_opt_rp_signature s_7ab{
+        3504u, 2190u, 1u, 1u, 44u, 5u, tu_cc_opt_draw_bucket(4u), 0xbbbb07abU, tu_cc_opt_draw_bw_bucket(8u)};
+    tu_cc_opt_rp_signature s_aec{
+        3504u, 2190u, 1u, 1u, 44u, 5u, tu_cc_opt_draw_bucket(7u), 0xcccc0aecU, tu_cc_opt_draw_bw_bucket(8u)};
+    tu_cc_opt_rp_signature s_d7c{
+        3504u, 2190u, 1u, 1u, 44u, 5u, tu_cc_opt_draw_bucket(7u), 0xdddd0d7cU, tu_cc_opt_draw_bw_bucket(8u)};
+    tu_cc_opt_rp_signature s_aec_opaque = s_aec;
+    s_aec_opaque.draw_bw_bucket = tu_cc_opt_draw_bw_bucket(4u);
+
+    const uint64_t h_39b = tu_cc_opt_hash_rp_signature(&s_39b);
+    const uint64_t h_7ab = tu_cc_opt_hash_rp_signature(&s_7ab);
+    const uint64_t h_aec = tu_cc_opt_hash_rp_signature(&s_aec);
+    const uint64_t h_d7c = tu_cc_opt_hash_rp_signature(&s_d7c);
+    const uint64_t h_aec_op = tu_cc_opt_hash_rp_signature(&s_aec_opaque);
+    assert(h_39b != h_7ab);
+    assert(h_aec != h_d7c);
+    assert(h_aec != h_aec_op);
+
+    // 256-entry structural prior table: cold miss, warm update, EMA convergence,
+    // zero cross-pollution across distinct shaders, overflow safety.
     tu_cc_opt_prior_table tbl;
     tu_cc_opt_prior_table_init(&tbl);
     assert(tu_cc_opt_prior_table_lookup(&tbl, h1) == 0u);
     assert(tu_cc_opt_prior_table_lookup(nullptr, h1) == 0u);
+
+    // Train high-overdraw glass composite (0xaec, 25M samples) and verify sparse
+    // UI pass in the same draw_bucket (0xd7c) still gets a cold miss (0), not 25M;
+    // then train 0xd7c (500K samples) and verify 0xaec is untouched (no reverse pollution!).
+    tu_cc_opt_prior_table_update(&tbl, h_aec, 25000000ull);
+    assert(tu_cc_opt_prior_table_lookup(&tbl, h_aec) == 25000000ull);
+    assert(tu_cc_opt_prior_table_lookup(&tbl, h_d7c) == 0u);
+    assert(tu_cc_opt_prior_table_lookup(&tbl, h_aec_op) == 0u);
+    tu_cc_opt_prior_table_update(&tbl, h_d7c, 500000ull);
+    assert(tu_cc_opt_prior_table_lookup(&tbl, h_d7c) == 500000ull);
+    assert(tu_cc_opt_prior_table_lookup(&tbl, h_aec) == 25000000ull);
+
+    // Same check for 0x39b (full-screen 10M) vs 0x7ab (sparse 300K) in draw_bucket 0.
+    tu_cc_opt_prior_table_update(&tbl, h_39b, 10000000ull);
+    assert(tu_cc_opt_prior_table_lookup(&tbl, h_7ab) == 0u);
+    tu_cc_opt_prior_table_update(&tbl, h_7ab, 300000ull);
+    assert(tu_cc_opt_prior_table_lookup(&tbl, h_39b) == 10000000ull);
+    assert(tu_cc_opt_prior_table_lookup(&tbl, h_7ab) == 300000ull);
 
     tu_cc_opt_prior_table_update(&tbl, h1, 8000000ull);
     assert(tu_cc_opt_prior_table_lookup(&tbl, h1) == 8000000ull);
@@ -515,16 +571,26 @@ static constexpr uint16_t kEvtRenderPassStats     = 15u;
 static constexpr uint16_t kEvtRenderPassGpuSpan   = 18u;
 static constexpr uint16_t kEvtMetalCbFenceBind    = 20u;
 static constexpr uint16_t kEvtShaderMeta          = 21u;
+static constexpr uint32_t kStatusFullBit          = 0x00000001u;
+static constexpr uint32_t kStatusGenShift         = 8u;
+static constexpr uint32_t kStatusGenMask          = 0x00FFFFFFu;
+
 static constexpr uint16_t kFlagGpuClk             = 0x0020u;
 static constexpr uint16_t kRpFlagGmem             = 0x0100u;
 static constexpr uint16_t kRpFlagSysmem           = 0x0200u;
 static constexpr uint16_t kRpFlagLoad             = 0x0400u;
 static constexpr uint16_t kRpFlagStore            = 0x0800u;
 static constexpr uint16_t kRpFlagMask             = 0x0F00u;
+static constexpr uint16_t kRpFlagUbwcColor        = 0x1000u;
+static constexpr uint16_t kRpFlagBlendEn          = 0x2000u;
+static constexpr uint16_t kRpFlagHasDepth         = 0x4000u;
+static constexpr uint16_t kRpFlagPassFlagsV2      = 0x8000u;
+static constexpr uint16_t kRpSpanFlagMask         = 0xFF00u;
 
 static constexpr uint16_t kBindFlagCoalesced      = 0x0100u;
 static constexpr uint32_t kCbBindMaxUnique        = 16u;
 
+static constexpr uint16_t kShaderFlagStaticV2     = 0x0080u;
 static constexpr uint16_t kShaderFlagGmem         = 0x0100u;
 static constexpr uint16_t kShaderFlagHasDepth     = 0x0200u;
 static constexpr uint16_t kShaderFlagBlendEn      = 0x0400u;
@@ -534,7 +600,10 @@ static constexpr uint16_t kShaderFlagStoreOpStore = 0x2000u;
 static constexpr uint16_t kShaderFlagIsCompute    = 0x4000u;
 static constexpr uint16_t kShaderFlagUbwcColor    = 0x8000u;
 static constexpr uint16_t kShaderFlagMask         = 0xFF00u;
+static constexpr uint16_t kShaderFlagStaticMask   = kShaderFlagHasSpills | kShaderFlagIsCompute;
 static constexpr uint32_t kShaderSigBitmapWords   = 64u;
+static constexpr uint32_t kShaderDedupSlots       = 1024u;
+static constexpr uint32_t kShaderDedupMask        = kShaderDedupSlots - 1u;
 
 static constexpr uint64_t kGpuClkHz               = 19200000ull;
 static constexpr uint64_t kTimebaseHz             = 24000000ull;
@@ -679,7 +748,7 @@ static inline void pack_span(uint64_t ts_ticks_24m,
     out->ts_ticks  = ts_ticks_24m;
     out->pid       = 0u;
     out->type      = kEvtRenderPassGpuSpan;
-    out->cpu_flags = static_cast<uint16_t>((m->rp_flags & kRpFlagMask) | kFlagGpuClk);
+    out->cpu_flags = static_cast<uint16_t>((m->rp_flags & kRpSpanFlagMask) | kFlagGpuClk);
     out->arg0      = (static_cast<uint32_t>(m->w16) << 16u) | static_cast<uint32_t>(m->h16);
     out->arg1      = kmd_fence_id;
     out->aux       = static_cast<uint64_t>(ticks24) |
@@ -1006,6 +1075,14 @@ static inline uint32_t unpack_bind_cmdbuf_count(uint64_t aux) { return static_ca
 static inline uint16_t unpack_bind_cb_idx(uint64_t aux)       { return static_cast<uint16_t>((aux >> 32u) & 0xFFFFull); }
 static inline uint16_t unpack_bind_unique_count(uint64_t aux) { return static_cast<uint16_t>((aux >> 48u) & 0xFFFFull); }
 
+static inline uint32_t status_is_full(uint32_t status) {
+    return ((status & kStatusFullBit) != 0u) ? 1u : 0u;
+}
+
+static inline uint32_t status_capture_gen(uint32_t status) {
+    return (status >> kStatusGenShift) & kStatusGenMask;
+}
+
 struct ShaderMetaIn {
     uint16_t sig12;
     uint16_t flags;
@@ -1015,6 +1092,7 @@ struct ShaderMetaIn {
     uint32_t fs_max_half_reg;
     uint32_t fs_max_waves;
     uint8_t  color_fmt8;
+    uint8_t  shader_hash_lo8;
     uint32_t fs_sstall;
     uint32_t fs_systall;
     uint32_t pvtmem_bytes;
@@ -1036,9 +1114,13 @@ static inline void pack_shader_meta(uint64_t ts_ticks_24m, const ShaderMetaIn *i
     const uint32_t pvt16      = (in->pvtmem_bytes > 0xFFFFu) ? 0xFFFFu : in->pvtmem_bytes;
     const uint32_t samp8      = (in->num_samp > 0xFFu) ? 0xFFu : in->num_samp;
 
-    uint16_t flags = static_cast<uint16_t>(in->flags & kShaderFlagMask);
+    const bool is_v2 = (in->flags & kShaderFlagStaticV2) != 0u;
+    uint16_t flags = is_v2
+        ? static_cast<uint16_t>((in->flags & kShaderFlagStaticMask) | kShaderFlagStaticV2)
+        : static_cast<uint16_t>(in->flags & kShaderFlagMask);
     if (in->pvtmem_bytes > 0u)
         flags = static_cast<uint16_t>(flags | kShaderFlagHasSpills);
+    const uint8_t arg1_hi8 = is_v2 ? in->shader_hash_lo8 : in->color_fmt8;
 
     out->ts_ticks  = ts_ticks_24m;
     out->pid       = 0u;
@@ -1046,7 +1128,7 @@ static inline void pack_shader_meta(uint64_t ts_ticks_24m, const ShaderMetaIn *i
     out->cpu_flags = flags;
     out->arg0      = sig12 | (instrs12 << 12u) | (tex8 << 24u);
     out->arg1      = max_reg8 | (max_hreg8 << 8u) | (max_waves8 << 16u) |
-                     (static_cast<uint32_t>(in->color_fmt8) << 24u);
+                     (static_cast<uint32_t>(arg1_hi8) << 24u);
     out->aux       = static_cast<uint64_t>(sstall12) |
                      (static_cast<uint64_t>(systall12) << 12u) |
                      (static_cast<uint64_t>(pvt16) << 24u) |
@@ -1061,11 +1143,97 @@ static inline uint8_t  unpack_sm_max_reg(uint32_t arg1)       { return static_ca
 static inline uint8_t  unpack_sm_max_half_reg(uint32_t arg1)  { return static_cast<uint8_t>((arg1 >> 8u) & 0xFFu); }
 static inline uint8_t  unpack_sm_max_waves(uint32_t arg1)     { return static_cast<uint8_t>((arg1 >> 16u) & 0xFFu); }
 static inline uint8_t  unpack_sm_color_fmt8(uint32_t arg1)    { return static_cast<uint8_t>((arg1 >> 24u) & 0xFFu); }
+static inline uint8_t  unpack_sm_hash_lo8(uint32_t arg1)      { return static_cast<uint8_t>((arg1 >> 24u) & 0xFFu); }
 static inline uint16_t unpack_sm_sstall(uint64_t aux)         { return static_cast<uint16_t>(aux & 0xFFFull); }
 static inline uint16_t unpack_sm_systall(uint64_t aux)        { return static_cast<uint16_t>((aux >> 12u) & 0xFFFull); }
 static inline uint16_t unpack_sm_pvtmem(uint64_t aux)         { return static_cast<uint16_t>((aux >> 24u) & 0xFFFFull); }
 static inline uint8_t  unpack_sm_num_samp(uint64_t aux)       { return static_cast<uint8_t>((aux >> 40u) & 0xFFull); }
 static inline uint16_t unpack_sm_blake3_hash16(uint64_t aux)  { return static_cast<uint16_t>((aux >> 48u) & 0xFFFFull); }
+static inline uint32_t unpack_sm_hash24(uint32_t arg1, uint64_t aux) {
+    return (static_cast<uint32_t>(unpack_sm_blake3_hash16(aux)) << 8u) |
+           static_cast<uint32_t>(unpack_sm_hash_lo8(arg1));
+}
+
+struct ShaderDedupSlot {
+    uint32_t hash32;
+    uint32_t epoch;
+};
+
+struct ShaderDedupTable {
+    uint32_t epoch;
+    uint32_t count;
+    uint32_t seen_gen24;
+    uint8_t has_seen_gen;
+    uint8_t paused;
+    ShaderDedupSlot slots[kShaderDedupSlots];
+};
+
+static inline void shader_dedup_init(ShaderDedupTable *tbl) {
+    if (!tbl)
+        return;
+    std::memset(tbl, 0, sizeof(*tbl));
+    tbl->epoch = 1u;
+}
+
+static inline void shader_dedup_invalidate(ShaderDedupTable *tbl) {
+    if (!tbl)
+        return;
+    uint32_t next = tbl->epoch + 1u;
+    if (next == 0u) {
+        std::memset(tbl->slots, 0, sizeof(tbl->slots));
+        next = 1u;
+    }
+    tbl->epoch = next;
+    tbl->count = 0u;
+}
+
+static inline bool shader_dedup_apply_status(ShaderDedupTable *tbl, uint32_t status) {
+    if (!tbl)
+        return false;
+    const uint32_t full = status_is_full(status);
+    const uint32_t gen24 = status_capture_gen(status);
+    if (full == 0u) {
+        const bool should_inv = (tbl->paused == 0u) || (tbl->count > 0u);
+        tbl->paused = 1u;
+        if (should_inv) {
+            shader_dedup_invalidate(tbl);
+            return true;
+        }
+        return false;
+    }
+    const bool was_paused = (tbl->paused != 0u);
+    const bool gen_changed = (tbl->has_seen_gen != 0u) && (gen24 != tbl->seen_gen24);
+    tbl->paused = 0u;
+    tbl->seen_gen24 = gen24;
+    tbl->has_seen_gen = 1u;
+    if (was_paused || gen_changed) {
+        shader_dedup_invalidate(tbl);
+        return true;
+    }
+    return false;
+}
+
+static inline bool shader_dedup_claim(ShaderDedupTable *tbl, uint32_t full_hash32) {
+    if (!tbl || full_hash32 == 0u || tbl->paused != 0u)
+        return false;
+    if (tbl->epoch == 0u)
+        tbl->epoch = 1u;
+    const uint32_t cur_epoch = tbl->epoch;
+    const uint32_t base = (full_hash32 * 2654435761u) >> 22u;
+    for (uint32_t probe = 0u; probe < kShaderDedupSlots; ++probe) {
+        const uint32_t idx = (base + probe) & kShaderDedupMask;
+        ShaderDedupSlot &s = tbl->slots[idx];
+        if (s.epoch != cur_epoch) {
+            s.hash32 = full_hash32;
+            s.epoch = cur_epoch;
+            ++tbl->count;
+            return true;
+        }
+        if (s.hash32 == full_hash32)
+            return false;
+    }
+    return false;
+}
 
 static inline bool shader_sig_bitmap_claim(uint64_t bitmap[kShaderSigBitmapWords], uint16_t sig12) {
     if (!bitmap)
@@ -1152,7 +1320,9 @@ static void test_rp_gpu_span_wire_packer_and_sig12() {
     m.w16 = 3504u;
     m.h16 = 2190u;
     m.rp_flags = static_cast<uint16_t>(rp_span::kRpFlagGmem | rp_span::kRpFlagLoad |
-                                       rp_span::kRpFlagStore | 0xF01Fu); // extra bits must mask off
+                                       rp_span::kRpFlagStore | rp_span::kRpFlagUbwcColor |
+                                       rp_span::kRpFlagBlendEn | rp_span::kRpFlagHasDepth |
+                                       rp_span::kRpFlagPassFlagsV2 | 0x00DFu); // low-byte bits must mask off
     m.draws12 = 42u;
     m.pipeline_sig12 = sig;
     m.color_fmt8 = 97u; // VK_FORMAT_R16G16B16A16_SFLOAT
@@ -1164,7 +1334,9 @@ static void test_rp_gpu_span_wire_packer_and_sig12() {
     assert(ev.pid == 0u);
     assert(ev.type == rp_span::kEvtRenderPassGpuSpan && ev.type != rp_span::kEvtRenderPassStats);
     assert(ev.cpu_flags == static_cast<uint16_t>(rp_span::kRpFlagGmem | rp_span::kRpFlagLoad |
-                                                 rp_span::kRpFlagStore | rp_span::kFlagGpuClk));
+                                                 rp_span::kRpFlagStore | rp_span::kRpFlagUbwcColor |
+                                                 rp_span::kRpFlagBlendEn | rp_span::kRpFlagHasDepth |
+                                                 rp_span::kRpFlagPassFlagsV2 | rp_span::kFlagGpuClk));
     assert(ev.arg0 == ((3504u << 16u) | 2190u));
     assert(ev.arg1 == 0xCAFEBABEu);
     assert(rp_span::unpack_ticks24(ev.aux) == 57600u);
@@ -1580,7 +1752,7 @@ static void test_shader_meta_packing_clamping_and_dedup_bitmap() {
     {
         rp_span::ShaderMetaIn sm{};
         sm.sig12 = 0xF321u;          // mask  -> 0x321
-        sm.flags = 0x40FFu;          // mask  -> 0x4000, plus auto HAS_SPILLS -> 0x4800
+        sm.flags = 0x407Fu;          // legacy V1 reserved low bits 0x7F masked -> 0x4000 + HAS_SPILLS -> 0x4800
         sm.fs_instrs = 99999u;       // clamp -> 4095
         sm.fs_tex_cat5 = 999u;       // clamp -> 255
         sm.fs_max_reg = 500u;        // clamp -> 255
@@ -1681,12 +1853,169 @@ static void test_shader_meta_packing_clamping_and_dedup_bitmap() {
     assert(p0007.find("tu_perf_pack_shader_meta") != std::string::npos);
     assert(p0007.find("tu_perf_shader_sig_bitmap_claim") != std::string::npos);
     assert(p0007.find("tu_darwin_perf_set_tls_metal_cb(uint32_t cb_id)") != std::string::npos);
+    assert(p0007.find("tu_darwin_perf_probe_live(void)") != std::string::npos);
     assert(p0007.find("dw_tls_metal_cb_id") != std::string::npos);
-    assert(p0007.find("dw_perf_shader_sig_seen[TU_PERF_SHADER_SIG_BITMAP_WORDS]") != std::string::npos);
+    assert(p0007.find("dw_perf_shader_dedup") != std::string::npos);
+    assert(p0007.find("dw_perf_live_paused") != std::string::npos);
+    assert(p0007.find("dw_perf_live_active") != std::string::npos);
+    assert(p0007.find("TU_PERF_RP_FLAG_PASS_FLAGS_V2     UINT16_C(0x8000)") != std::string::npos);
+    assert(p0007.find("TU_PERF_SHADER_FLAG_STATIC_V2     UINT16_C(0x0080)") != std::string::npos);
+    assert(p0007.find("tu_perf_shader_dedup_apply_status") != std::string::npos);
+    assert(p0007.find("tu_perf_shader_dedup_claim") != std::string::npos);
+    assert(p0007.find("tu_darwin_perf_shader_hash_claim") != std::string::npos);
+    assert(p0007.find("tu_darwin_perf_sync_live_periodic") != std::string::npos);
     assert(p0007.find("uint32_t tb_perf_metal_cb_id;") != std::string::npos);
     assert(p0007.find("tu_darwin_perf_note_cmd_cb") != std::string::npos);
     assert(p0007.find("tu_darwin_tls_submitted_fence") != std::string::npos);
     assert(p0007.find("+++ b/src/freedreno/vulkan/tu_clear_blit.cc") != std::string::npos);
+}
+
+static void test_perf_v2_live_gen_sync_and_sig12_collision() {
+    // 1. Construct two distinct 32-bit shader hashes that collide on 12-bit sig12.
+    uint32_t hashA = 0u, hashB = 0u;
+    uint16_t shared_sig12 = 0u;
+    std::vector<uint32_t> seen_for_sig(4096u, 0u);
+    for (uint32_t h = 0x10001u; h < 0x30000u; ++h) {
+        const uint16_t s = rp_span::pipeline_sig12(h);
+        assert(s >= 1u && s <= 0xFFFu);
+        if (seen_for_sig[s] != 0u && seen_for_sig[s] != h) {
+            hashA = seen_for_sig[s];
+            hashB = h;
+            shared_sig12 = s;
+            break;
+        }
+        seen_for_sig[s] = h;
+    }
+    assert(hashA != 0u && hashB != 0u && hashA != hashB);
+    assert(rp_span::pipeline_sig12(hashA) == shared_sig12);
+    assert(rp_span::pipeline_sig12(hashB) == shared_sig12);
+
+    // 2. Full-hash dedup table emits BOTH colliding shaders (unlike 12-bit bitmap),
+    //    deduplicates repeats within Capture 1, and re-emits BOTH across idle-pause
+    //    capture_gen24 advances (preventing zero-SHADER_META drops across consecutive captures).
+    rp_span::ShaderDedupTable tbl{};
+    rp_span::shader_dedup_init(&tbl);
+    assert(!rp_span::shader_dedup_claim(&tbl, 0u));
+
+    // Capture 1: KMD 0x7104 returns FULL (bit0=1) | gen=1
+    const uint32_t st_cap1 = 1u | (1u << 8u);
+    assert(rp_span::status_is_full(st_cap1) == 1u);
+    assert(rp_span::status_capture_gen(st_cap1) == 1u);
+    assert(!rp_span::shader_dedup_apply_status(&tbl, st_cap1)); // first status observation
+    assert(tbl.paused == 0u && tbl.seen_gen24 == 1u);
+
+    assert(rp_span::shader_dedup_claim(&tbl, hashA));  // first time hashA
+    assert(rp_span::shader_dedup_claim(&tbl, hashB));  // MUST ALSO CLAIM hashB despite same sig12!
+    assert(!rp_span::shader_dedup_claim(&tbl, hashA)); // deduped within Capture 1
+    assert(!rp_span::shader_dedup_claim(&tbl, hashB)); // deduped within Capture 1
+    assert(tbl.count == 2u);
+
+    // Pack V2 static SHADER_META for both colliding hashes: verify STATIC_V2 (0x0080),
+    // per-pass bits stripped, shaderHashLo8 in arg1[31:24], hashHi16 in aux[63:48].
+    rp_span::ShaderMetaIn smA{}, smB{};
+    smA.sig12 = shared_sig12;
+    smA.flags = static_cast<uint16_t>(rp_span::kShaderFlagStaticV2 | rp_span::kShaderFlagGmem |
+                                      rp_span::kShaderFlagBlendEn | rp_span::kShaderFlagUbwcColor |
+                                      rp_span::kShaderFlagLoadOpLoad | rp_span::kShaderFlagStoreOpStore);
+    smA.fs_instrs = 44u;
+    smA.fs_tex_cat5 = 1u;
+    smA.fs_max_reg = 5u;
+    smA.fs_max_waves = 16u;
+    smA.color_fmt8 = 44u; // MUST be ignored under STATIC_V2
+    smA.shader_hash_lo8 = static_cast<uint8_t>(hashA & 0xFFu);
+    smA.blake3_hash16 = static_cast<uint16_t>(hashA >> 16u);
+
+    smB = smA;
+    smB.fs_instrs = 348u;
+    smB.fs_tex_cat5 = 16u;
+    smB.pvtmem_bytes = 256u; // must auto-set HAS_SPILLS (0x0800)
+    smB.shader_hash_lo8 = static_cast<uint8_t>(hashB & 0xFFu);
+    smB.blake3_hash16 = static_cast<uint16_t>(hashB >> 16u);
+
+    rp_span::WireEvent evA{}, evB{};
+    rp_span::pack_shader_meta(1000ull, &smA, &evA);
+    rp_span::pack_shader_meta(2000ull, &smB, &evB);
+    assert(evA.cpu_flags == rp_span::kShaderFlagStaticV2); // all per-pass bits stripped!
+    assert(evB.cpu_flags == static_cast<uint16_t>(rp_span::kShaderFlagStaticV2 | rp_span::kShaderFlagHasSpills));
+    assert(rp_span::unpack_sm_sig12(evA.arg0) == shared_sig12);
+    assert(rp_span::unpack_sm_sig12(evB.arg0) == shared_sig12);
+    assert(rp_span::unpack_sm_hash_lo8(evA.arg1) == static_cast<uint8_t>(hashA & 0xFFu));
+    assert(rp_span::unpack_sm_hash_lo8(evB.arg1) == static_cast<uint8_t>(hashB & 0xFFu));
+    assert(rp_span::unpack_sm_blake3_hash16(evA.aux) == static_cast<uint16_t>(hashA >> 16u));
+    assert(rp_span::unpack_sm_blake3_hash16(evB.aux) == static_cast<uint16_t>(hashB >> 16u));
+    assert(rp_span::unpack_sm_hash24(evA.arg1, evA.aux) == (((hashA >> 16u) << 8u) | (hashA & 0xFFu)));
+    assert(rp_span::unpack_sm_hash24(evB.arg1, evB.aux) == (((hashB >> 16u) << 8u) | (hashB & 0xFFu)));
+
+    // Idle PRFD -> PRFR -> PRFE pause (Turnip NEVER observed status==0!):
+    // Capture 2 directly reports gen=3 -> O(1) invalidation so BOTH shaders re-emit!
+    const uint32_t epoch_before = tbl.epoch;
+    const uint32_t st_cap2 = 1u | (3u << 8u);
+    assert(rp_span::shader_dedup_apply_status(&tbl, st_cap2));
+    assert(tbl.epoch == epoch_before + 1u && tbl.count == 0u && tbl.seen_gen24 == 3u);
+    assert(rp_span::shader_dedup_claim(&tbl, hashA));
+    assert(rp_span::shader_dedup_claim(&tbl, hashB));
+    assert(!rp_span::shader_dedup_claim(&tbl, hashA));
+
+    // Same-boot Lean mode switch (PRFL -> status == 0u): pauses & invalidates, blocks claims.
+    assert(rp_span::shader_dedup_apply_status(&tbl, 0u));
+    assert(tbl.paused == 1u && tbl.count == 0u);
+    assert(!rp_span::shader_dedup_claim(&tbl, hashA));
+    assert(!rp_span::shader_dedup_claim(&tbl, 0xDEADBEEFu));
+    // Repeated status==0u while already paused & empty is a no-op.
+    assert(!rp_span::shader_dedup_apply_status(&tbl, 0u));
+
+    // Same-boot resume back to FULL (PRFE -> gen=4): unpauses & re-emits!
+    const uint32_t st_cap3 = 1u | (4u << 8u);
+    assert(rp_span::shader_dedup_apply_status(&tbl, st_cap3));
+    assert(tbl.paused == 0u && tbl.seen_gen24 == 4u && tbl.count == 0u);
+    assert(rp_span::shader_dedup_claim(&tbl, hashA));
+    assert(rp_span::shader_dedup_claim(&tbl, hashB));
+
+    // Legacy KMD compatibility (gen=0 always: 1 -> 0 -> 1 still invalidates on pause/resume).
+    rp_span::ShaderDedupTable leg{};
+    rp_span::shader_dedup_init(&leg);
+    assert(!rp_span::shader_dedup_apply_status(&leg, 1u));
+    assert(rp_span::shader_dedup_claim(&leg, hashA));
+    assert(rp_span::shader_dedup_apply_status(&leg, 0u));
+    assert(rp_span::shader_dedup_apply_status(&leg, 1u));
+    assert(rp_span::shader_dedup_claim(&leg, hashA));
+
+    // 32-bit epoch wrap safety + full 1024-entry saturation safety.
+    tbl.epoch = UINT32_MAX;
+    rp_span::shader_dedup_invalidate(&tbl);
+    assert(tbl.epoch == 1u && tbl.count == 0u);
+    for (uint32_t i = 1u; i <= rp_span::kShaderDedupSlots; ++i)
+        assert(rp_span::shader_dedup_claim(&tbl, i * 2654435761u | 1u));
+    assert(tbl.count == rp_span::kShaderDedupSlots);
+    assert(!rp_span::shader_dedup_claim(&tbl, 0xCAFE1234u)); // full table refuses cleanly
+    rp_span::shader_dedup_invalidate(&tbl);
+    assert(tbl.count == 0u);
+    assert(rp_span::shader_dedup_claim(&tbl, 0xCAFE1234u)); // restored in O(1)
+
+    // 3. Verify SYSMEM V2 GPU span carries LOAD | STORE | UBWC | BLEND | DEPTH | PASS_FLAGS_V2.
+    rp_span::RpGpuMeta sm_span{};
+    sm_span.w16 = 3504u;
+    sm_span.h16 = 2190u;
+    sm_span.rp_flags = static_cast<uint16_t>(rp_span::kRpFlagSysmem | rp_span::kRpFlagLoad |
+                                             rp_span::kRpFlagStore | rp_span::kRpFlagUbwcColor |
+                                             rp_span::kRpFlagBlendEn | rp_span::kRpFlagHasDepth |
+                                             rp_span::kRpFlagPassFlagsV2);
+    sm_span.draws12 = 4u;
+    sm_span.pipeline_sig12 = 0x39Bu;
+    sm_span.color_fmt8 = 44u;
+    sm_span.tiles8 = 0u;
+    rp_span::WireEvent sp_ev{};
+    rp_span::pack_span(500000ull, 999u, 27000ull, &sm_span, &sp_ev);
+    assert(sp_ev.cpu_flags == static_cast<uint16_t>(sm_span.rp_flags | rp_span::kFlagGpuClk));
+    assert((sp_ev.cpu_flags & rp_span::kRpFlagSysmem) != 0u);
+    assert((sp_ev.cpu_flags & rp_span::kRpFlagLoad) != 0u);
+    assert((sp_ev.cpu_flags & rp_span::kRpFlagStore) != 0u);
+    assert((sp_ev.cpu_flags & rp_span::kRpFlagPassFlagsV2) != 0u);
+    // EVT_RENDER_PASS_STATS (15) mask 0x0F00 must never collide with UBWC/AGGREGATED (0x1000) or V2 (0x8000).
+    assert((rp_span::kRpFlagMask & rp_span::kRpFlagUbwcColor) == 0u);
+    assert((rp_span::kRpFlagMask & rp_span::kRpFlagPassFlagsV2) == 0u);
+    assert((rp_span::kRpFlagMask | rp_span::kRpFlagUbwcColor | rp_span::kRpFlagBlendEn |
+            rp_span::kRpFlagHasDepth | rp_span::kRpFlagPassFlagsV2) == rp_span::kRpSpanFlagMask);
 }
 
 } // namespace
@@ -1706,7 +2035,8 @@ int main() {
     test_rp_gpu_span_ring_wrap_fifo_discard_and_patch0007();
     test_cb_fence_bind_collection_dedup_and_packing();
     test_shader_meta_packing_clamping_and_dedup_bitmap();
-    std::printf("[PASS] test_turnip_cc_opt: all 14 suites passed (stat_count=%u)\n",
+    test_perf_v2_live_gen_sync_and_sig12_collision();
+    std::printf("[PASS] test_turnip_cc_opt: all 15 suites passed (stat_count=%u)\n",
                 static_cast<unsigned>(TU_CC_OPT_STAT_COUNT));
     return 0;
 }

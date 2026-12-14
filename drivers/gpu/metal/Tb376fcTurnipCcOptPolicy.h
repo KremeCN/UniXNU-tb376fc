@@ -336,7 +336,7 @@ tu_cc_opt_elide_undef_ccu_clean(bool cc_opt_enabled, bool gmem)
  * 3. Autotune Structural Prior & Steady-State ZPASS_DONE Sampling Throttle
  * ------------------------------------------------------------------------- */
 
-#define TU_CC_OPT_PRIOR_TABLE_SIZE        UINT32_C(64)
+#define TU_CC_OPT_PRIOR_TABLE_SIZE        UINT32_C(256)
 #define TU_CC_OPT_PRIOR_TABLE_MASK        (TU_CC_OPT_PRIOR_TABLE_SIZE - 1u)
 #define TU_CC_OPT_STEADY_MIN_SAMPLES      UINT32_C(8)
 #define TU_CC_OPT_STEADY_STRIDE           UINT32_C(16)
@@ -349,8 +349,10 @@ struct tu_cc_opt_rp_signature {
    uint32_t layers;
    uint32_t attachment_count;
    uint32_t att0_format;
-   uint32_t att0_flags;   /* bit0=load, bit1=clear, bit2=store, bit3=stencil_load, bit4=stencil_store */
-   uint32_t draw_bucket;  /* coarse draw-count bucket */
+   uint32_t att0_flags;       /* bit0=load, bit1=clear, bit2=store, bit3=stencil_load, bit4=stencil_store */
+   uint32_t draw_bucket;      /* coarse draw-count bucket */
+   uint32_t fs_hash;          /* heaviest fragment shader hash (tu_hash32), 0 if none */
+   uint32_t draw_bw_bucket;   /* coarse mean drawcall bandwidth-per-sample bucket */
 };
 
 static inline uint32_t
@@ -367,6 +369,24 @@ tu_cc_opt_draw_bucket(uint32_t drawcall_count)
    return 4u;
 }
 
+/* Coarse bucket for mean per-sample draw bandwidth (bytes/sample) so opaque
+ * (e.g. 4 B/px BGRA8) and blended (e.g. 5..8 B/px BGRA8 RMW) passes never
+ * cross-pollute while tolerating minor per-frame opaque/blend draw mix shifts.
+ */
+static inline uint32_t
+tu_cc_opt_draw_bw_bucket(uint32_t mean_bw_per_sample)
+{
+   if (mean_bw_per_sample == 0u)
+      return 0u;
+   if (mean_bw_per_sample <= 4u)
+      return 1u;
+   if (mean_bw_per_sample <= 8u)
+      return 2u;
+   if (mean_bw_per_sample <= 16u)
+      return 3u;
+   return 4u;
+}
+
 /* SplitMix64-based deterministic hash for IOVA-independent structural RP keys. */
 static inline uint64_t
 tu_cc_opt_hash_rp_signature(const struct tu_cc_opt_rp_signature *sig)
@@ -374,13 +394,14 @@ tu_cc_opt_hash_rp_signature(const struct tu_cc_opt_rp_signature *sig)
    if (!sig)
       return 0u;
    uint64_t h = UINT64_C(0x9E3779B97F4A7C15);
-   const uint64_t words[4] = {
+   const uint64_t words[5] = {
       ((uint64_t)sig->width << 32) | (uint64_t)sig->height,
       ((uint64_t)sig->layers << 32) | (uint64_t)sig->attachment_count,
       ((uint64_t)sig->att0_format << 32) | (uint64_t)sig->att0_flags,
-      (uint64_t)sig->draw_bucket,
+      ((uint64_t)sig->draw_bucket << 32) | (uint64_t)sig->draw_bw_bucket,
+      (uint64_t)sig->fs_hash,
    };
-   for (uint32_t i = 0u; i < 4u; i++) {
+   for (uint32_t i = 0u; i < 5u; i++) {
       uint64_t z = h ^ (words[i] + UINT64_C(0x9E3779B97F4A7C15));
       z = (z ^ (z >> 30)) * UINT64_C(0xBF58476D1CE4E5B9);
       z = (z ^ (z >> 27)) * UINT64_C(0x94D049BB133111EB);
