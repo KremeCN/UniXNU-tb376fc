@@ -74,8 +74,11 @@ During early XNU bring-up:
    - Early `kern_exec.c` (`patches/xnu/0010`) extracts the `NGPUADD2` archive
      into `/private/var/ngpu/` before `launchd` starts system daemons, publishing
      `NativeAdrenoMetal.bundle` (`NativeAdrenoMetal` + `libvulkan_freedreno.dylib`),
-     `UVCAssistant` + `H6ISP.mediacapture`, VPU VideoToolbox bridge, Bluetooth
-     userspace helper, and app cryptex overlays.
+     `UVCAssistant` + `H6ISP.mediacapture`, `H8.videodecoder` VideoToolbox
+     hardware plug-in, Bluetooth userspace helper, and app cryptex overlays.
+     When all extracted files are already byte-identical (`wr=0`), the installer
+     refreshes the stamp while keeping `ngpu_mm=0` so valid `.csstore`
+     LaunchServices caches remain warm across reboots.
    - Every Mach-O binary carries a deterministic 4 KiB-page ad-hoc signature
      (`tools/codesign4k.py`) whose 20-byte truncated SHA-256 CDHash
      (`hash_type = 2`) is sorted and merged into module 0 of the 3-module v2
@@ -131,19 +134,50 @@ Enforced automatically by `tools/build.py` and `tools/pack.py` on every build:
 
 ## 4. Runtime Power, Display, Graphics & Peripheral Coordination
 
-- **Display & Graphics Pipeline**:
+- **120 Hz Smoothness, Display & Graphics Pipeline**:
   - Adreno 825 KMD (Gen8.6.0, GMU HFI + TZ PAS Zap `PAS_ID=13` + SMMU `ptPool`)
-    renders via `NativeAdrenoMetal` (Metal -> Metal2Vulkan -> Mesa Turnip) into
-    shared `IOSurface` buffers with direct DPU 12.0.3 scanout.
-  - Imported alias-VA tracking (`backingBuffer` + `nmb_buffer_imported_alias` +
-    post-GPU cache-seed refresh) achieves 100% cache-clean fast-path hits without
-    transient `IOMemoryDescriptor` allocations, while explicit MSAA resolve
-    usage guards and `KERN_DENIED` host-copy fallbacks keep MapKit and
-    `cameracaptured` fault-free.
-  - Internal Dual-DSI panel runs adaptive 60/120 Hz ProMotion with stylus-active
-    boost, linear color calibration (`UCSC_IGC + PCC + GC_HPM`), DPU LLCC
-    stage-1 caching, and Dual-DSI ULPS sleep/wake sequencing.
-- **S2Idle Standby & Decoupled Thermal Management**:
+    schedules client submissions through a dependency-preserving software
+    priority scheduler (`Tb376fcAdreno825Scheduler`, single-RB default avoiding
+    Gen8.6.0 multi-RB preemption's `24.6–49.2 MiB` context-record overhead),
+    stair-steps warm GPU thermal caps smoothly across `OPP 8 (937 MHz)` ->
+    `OPP 7 (873 MHz)` -> `OPP 6 (763 MHz)` -> `OPP 5 (688 MHz)` while keeping
+    the `>= 83 C` `OPP 3` hard thermal rail intact, and marks DPU-scanned
+    buffers via `tb376fc_a825_mark_dpu_scanout_llcc_pa` so LLCC-coherent
+    scanout surfaces bypass redundant `0x7102` CPU cache-clean flushes (`-99%`
+    flush traffic: `289.4 GiB -> ~1.2–1.6 GiB/run`).
+  - `NativeAdrenoPool` scrubs freed GPU pages on a utility-priority (`pri=20`)
+    touch-deferred worker (`500 ms` post-touch grace, `128 MiB` emergency
+    watermark) so background zeroing never preempts `backboardd` during active
+    gestures.
+  - Userspace rendering routes through `NativeAdrenoMetal`
+    (`patches/adreno-metal/0001..0018`: RB0-ordered sync policy, prod Mach-trap
+    scrub, `128`-slot / `288 MiB` RenderServer held-import hit fast path,
+    deferred `nmb_buffer_imported_alias` FFI in `flushSurfacesTb()`, zero-ARC
+    `@package _commandBuffer` + 256-slot `OwnMemo`, encoder hot-path dedup,
+    Rust dependency batching, async RenderServer encoding default, explicit
+    MSAA resolve guard, and `KERN_DENIED` fallback) and Mesa Freedreno Turnip
+    (`patches/turnip/0001..0006`: `tum=n` NoBin GMEM policy, A825 `AVOID_CCU`
+    Depth-CCU overlap clamp [`992 KiB`] + O(1) tiling reuse, `StoreDontCare`,
+    `TILE6_3+UBWC 5.0`, FP16 + vector
+    fragment-output lowering, single-reap monotonic FIFO fence pruning, and
+    mode-aware BO cache).
+  - Internal Dual-DSI panel (`3504x2190`) runs adaptive 60/120 Hz ProMotion
+    with post-latch `60/30 -> 120 Hz` boost stepping and lock-free finger-down
+    touch/stylus wakeup (preventing continuous `tb376fc-dpu-early=1` 60 Hz ramp
+    starvation), blur-safe per-surface pacing (`tb376fc-dpu-early=1` default), XNU
+    `>>3` timer-slop pre-compensation + `INTF1_FRAME_COUNT` rollover guard in
+    `armLatchTimer` (`0.00%` `>= 80`-line latch overshoots), linear color
+    calibration (`UCSC_IGC + PCC + GC_HPM`), DPU LLCC stage-1 caching, and
+    Dual-DSI ULPS sleep/wake sequencing. `MaxNumLayers=1` remains a hard 24A446
+    runtime invariant until an `IOSurfaceAccelerator` detachment service is
+    implemented.
+  - External DisplayPort Alt-Mode (`dispext0`) supports CTA-861 EDID + DisplayID
+    parsing, dual-LM clock scaling, external DP LLCC scanout parity under
+    `tb376fc-dpu-llcc=1` (`tb376fc_a825_mark_dpu_scanout_llcc_pa`), deduplicated
+    hot-unplug disconnect signaling, live-verified `3840x2160@60 Hz` scanout +
+    DP Audio, and an offline-verified gated high-refresh override
+    (`tb376fc-dp-max-hz`, defaulting to `60 Hz` until live-verified).
+- **S2Idle Standby, Asymmetric EPSS & Decoupled Thermal Management**:
   - Coordinated standby tier (`tb376fc-standby-tier` with fallback to
     `tb376fc-a1-tier=4`) governs PSCI `CPU_SUSPEND` deep idle (unclamped CPU
     timer deadlines + S2Idle `timer_set_user_idle_level(128)`), GMU HFI Mode 2
@@ -151,23 +185,51 @@ Enforced automatically by `tools/build.py` and `tools/pack.py` on every build:
     Dual-DSI ULPS, 0 Hz parked DP PM/microSD/MicTx/idle BT/IMU/Sensors/Audio/
     Touch `DEEP_SLEEP`/idle USB-OTG workers, 500 ms tethered USB S2Idle poll,
     Novatek LPWG tap-to-wake, Hall smart-cover wake (`QSH` on-change + GPIO),
-    UFS AHIT, VPU idle, SmartBattery S2Idle poll backoff (`5 s` plugged / `15 s`
-    unplugged with instant USB-edge wake), quiet Wi-Fi S2Idle `M_SCAN_DONE`
-    event-pipe logging, SPMI keys sleep intervals, and ADSP/RPMh stream release.
-  - Decoupled CPU/GPU thermal ladder (`Tb376fcAdreno825GmuHfi.cpp` +
-    `Tb376fcEpssSmooth.cpp`) keeps steady-state thermals strictly below 85 C
-    while sustaining full 120 Hz UI responsiveness (`OPP 5`, `688 MHz` steady
-    compositor).
-- **Audio & Connectivity Isolation**:
-  - Single ADSP remoteproc (`dtb_pas=36` -> `adsp_pas=1`) and SMEM/GLINK
-    `"adsp_apps"` link multiplexes 3 concurrent AudioReach SPF/GPR ports:
-    Speaker RX (`0x2001`), Microphone TX (`0x2002`), and DisplayPort Audio
-    (`0x2005`).
-  - WCN7750 Wi-Fi uses a progressive unassociated background scan pacer
-    (`45 ms -> 1000 ms -> 3000 ms -> 8000 ms` with `90 s` background OTA TTL
-    and instant `45 ms` reset on interactive UI/display-wake triggers) to avoid
-    standby scan churn without sacrificing Settings responsiveness.
-  - Camera subsystem (`CAMSS` + `UVCAssistant` Metal GPU ISP for both `420v`
-    and `420f` + `H6ISP.mediacapture` photo/H.264 `.mov` recording) exposes
-    `Camera.app`, supports front/rear sensor switching, and defers sleep-aborted
-    starts cleanly across S2Idle cycles.
+    UFS AHIT, VPU idle, SmartBattery `IOPMPowerSource::updateStatus()`
+    coalescing (`30 s` awake / `60 s` S2Idle heartbeat with immediate
+    state/SoC/`|Δtemp| >= 1 C` publish) and S2Idle poll backoff (`5 s` plugged /
+    `15 s` unplugged with instant USB-edge wake), throttled IMU/HID2 diagnostic
+    `setProperty()` (`20 Hz -> 1 Hz`) and QSH-live GPIO136 polling (`50 Hz ->
+    1 Hz`), quiet Wi-Fi S2Idle `M_SCAN_DONE` event-pipe logging, SPMI keys sleep
+    intervals, and ADSP/RPMh stream release.
+  - Calibrated cool asymmetric EPSS LUT (`Tb376fcEpssSmooth.cpp`: A720-Big
+    `1824 MHz` / Prime `1478 MHz` efficiency tier, `1401/1228 MHz` thermal-cap
+    tier, `2323 MHz` cold turbo tier) with warm-band `0x83` `migrationMask`
+    Eff-core avoidance (`93.2%` compositor A720-Big residency, `2.2–3.0%` Eff
+    leakage), touch-to-EPSS/GPU fast-path ramp, and decoupled GPU thermal
+    stair-step (`OPP 8 -> 7 -> 6 -> 5`, hard `OPP 3` at `>= 83 C`) holds
+    steady-state thermals at `75–79 C` (`<= 85 C` target) across sustained
+    10-minute 120 Hz operation.
+- **Video Decode, Camera, Audio, Connectivity & Diagnostic Telemetry**:
+  - **Iris 3.3 VPU & `VideoToolbox`**: `VIDEO_CC_PLL0` Lucid Evo `576 MHz`
+    clock lock, dynamic Iris 3.3 scratch sizing (`10–96 MiB`), `HFI_PROP_CROP_OFFSETS`
+    display cropping (`1920x1080`), 16-slot multi-frame DPB reuse,
+    non-contiguous SG SMMU CB12 buffers, clocked `MVS0` collapse/re-wake
+    hygiene, and the `H8.videodecoder` userspace plug-in (`drivers/video/vt/`,
+    with synchronous `pluginInvalidate` session teardown) provide live-verified
+    hardware H.264/HEVC decode (`direct`, `vt`, 10-frame sequential `multi` at
+    `~155 FPS`, `1080p` Main CABAC `23.45 ms`, and 8-bit Main `hevc` `9.81 ms`;
+    `0` leaks, `0` SMMU faults).
+  - **Camera 4K + CAF**: `CAMSS` + `UVCAssistant` (12x faster Adreno 825 Metal
+    GPU ISP demosaic for `420v` and `420f`, BT.709 color metadata, safe DMA
+    snapshot, OOM-safe live format-switch pool rollback) + `H6ISP.mediacapture`
+    deliver live rear OV13B10 4K (`3840x2160`) with GT9772 VCM continuous
+    autofocus, front `1632x1224`, photo/H.264 `.mov` recording, and clean
+    `0 mW` S2Idle sleep abort (`kIOReturnAborted`).
+  - **Audio**: Single ADSP remoteproc (`dtb_pas=36` -> `adsp_pas=1`) and
+    SMEM/GLINK `"adsp_apps"` link multiplexes 3 concurrent AudioReach SPF/GPR
+    ports: Speaker RX (`0x2001`, with partial Phase-1 AW88461 `PWDN` rollback
+    and idle safety-net SPF quiesce), Microphone TX (`0x2002`, with dedicated
+    Audio RPMh stream hold preventing screen-off wake storms and S2Idle drops),
+    and DisplayPort Audio (`0x2005`).
+  - **Connectivity**: WCN7750 Wi-Fi 7 extends unassociated periodic background
+    RF rescan TTL to `180 s` with a `5 s` active-touch deferral gate while
+    keeping interactive/Settings scans immediate (`30 s` TTL); Bluetooth
+    SCO/SMP/ACL/HID and USB-C dock xHCI/UCSI/DP transitions are hardened for
+    clean hotplug and S2Idle recovery.
+  - **Opt-In Diagnostic PerfTrace (`PRF1`)**: `drivers/common/Tb376fcPerfTrace.{h,c}`
+    provides a lock-free 2 MiB (`65,536 x 32 B`) binary trace ring allocated
+    lazily only when diagnostic `tb376fc-perf-trace=1` is passed (0 RAM and a
+    single relaxed atomic load when disabled, explicitly rejected by
+    `tools/pack.py --mode prod`), pulled over USB debug commands `0x8E`/`0x8F`
+    and analyzed offline via `tools/perf/`.

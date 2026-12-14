@@ -1,38 +1,78 @@
-# TB376FC Adreno 825 GPU Kernel Mode Driver (KMD)
+# TB376FC Adreno 825 GPU Kernel Mode Driver (KMD) & Userspace Stack
 
-This directory contains the freestanding XNU kernel mode driver (`AGXAccelerator` / `IOAcceleratorES` provider), GMU HFI/IFPC power manager, and thermal governor for the **Qualcomm Adreno 825 (Gen8.6.0 / SM8735P)** on the **Lenovo Xiaoxin Pad Pro 13 (TB376FC)**:
+This directory contains the freestanding XNU kernel mode driver (`AGXAccelerator` / `IOAcceleratorES` provider), dependency-preserving software priority scheduler, GMU HFI/IFPC power manager, 120 Hz DCVS thermal governor, zero-initialized GPU memory pool, and userspace Metal adaptation layer for the **Qualcomm Adreno 825 (Gen8.6.0 / SM8735P)** on the **Lenovo Xiaoxin Pad Pro 13 (TB376FC)**.
 
-- **Kernel Mode Driver (`kmd/`)**:
-  - `Tb376fcAdreno825Core.cpp`, `Tb376fcAdreno825Ops.cpp`, `Tb376fcAdreno825Service.cpp`, `Tb376fcAdreno825Internal.h`, `Tb376fcAdreno825Runtime.h`: 3D slice initialization, TZ PAS Zap shader (`PAS_ID=13`), SMMU page-table pool (`ptPool`), LLCC coherence + `VM_WIMG_WCOMB` mapping validation, BoMap overlap/`iova0` guard, and GPU fault recovery.
-  - `Tb376fcAdreno825GmuHfi.cpp`, `Tb376fcAdreno825Ifpc.h`: GMU HFI transport, staged GX IFPC, guarded OOB_GPU release (`0x1f994`), Gen8.6.0 `pwrup_reglist`, Mode 2 HFI `opp=0 / bwIdx=0` S2Idle CX slumber & warm-wake restore, camera-active compositor pacing, and multi-tier decoupled CPU/GPU thermal ladder:
+## Kernel Mode Driver (`kmd/`)
+
+- **Core Device, SMMU & Memory Safety (`Tb376fcAdreno825Core.cpp`, `Tb376fcAdreno825Ops.cpp`, `Tb376fcAdreno825Service.cpp`, `Tb376fcAdreno825Internal.h`, `Tb376fcAdreno825Runtime.h`)**:
+  - 3D slice initialization, TrustZone PAS Zap shader (`PAS_ID=13`), SMMU page-table pool (`ptPool`), LLCC coherence + `VM_WIMG_WCOMB` mapping validation, `BoMap` overlap/`iova0` guard, and bounded GPU fault recovery.
+  - **LLCC Scanout Marker (`tb376fc_a825_mark_dpu_scanout_llcc_pa`)**: Exported from `Tb376fcAdreno825Ops.cpp` for DPU direct scanout (`NativeLegacyDisplay.cpp`) to mark display-cached scanout BOs so `0x7102` skips redundant host `dc civac` flushes while preserving GPU PTE `attrIdx=2` (WBWA-LLCC) and non-cacheable dominance.
+- **Dependency-Preserving Software Priority Scheduler (`Tb376fcAdreno825Scheduler.h`)**:
+  - Always-on balanced mode (`kA825SchedModeBalanced`) on single ringbuffer RB0 with 5 priority tiers (`Compositor` > `InteractiveFg` > `RealtimeMedia` > `Normal` > `Background`).
+  - Preserves strict per-`(clientId, queueId)` FIFO ordering, applies transitive priority inheritance on fence/surface waits (preventing priority inversion and deadlock), bounds non-compositor RB0 inflight depth (`maxTotalInflight=6`, `maxCompInflight=4`, `maxFgInflight=2`, `maxNormalInflight=2`, `maxBgInflight=1`), enforces anti-starvation aging (`4 ms`/tier, `16 ms` hard promotion), and uses wrap-safe 32-bit modular fence arithmetic.
+  - Emits zero-overhead opt-in `PerfTrace` submit, lock-wait, RB-write, GPU-exec, and fence-IRQ hooks when `tb376fc-perf-trace=1` is enabled in diagnostic builds.
+- **120 Hz GPU DCVS, GMU HFI/IFPC & Multi-Tier Thermal Ladder (`Tb376fcAdreno825GmuHfi.cpp`, `Tb376fcAdreno825Ifpc.h`)**:
+  - GMU HFI transport, staged GX IFPC, guarded `OOB_GPU` release (`0x1f994`), Gen8.6.0 `pwrup_reglist`, Mode 2 HFI `opp=0 / bwIdx=0` S2Idle CX slumber & warm-wake restore, and camera-active compositor pacing.
+  - Always-on 120 Hz (`8333 us` budget) interactive DCVS responsiveness policy: `2200 / 3200 / 5400 us` OPP `8 / 10 / 11` thresholds, multi-submit rolling frame-busy accumulation (`recentGpuSumUs`), immediate cool active-touch OPP 10 (`1100 MHz`, `BW 11`) floor with `250 ms` post-lift inertia (and OPP 8 floor in fallback governor), `1000 ms` active anti-oscillation hold, steady warm `BW 11` hold (preventing `BW 11 <-> BW 7` HFI vote storms), exact thermal OPP ceiling packing in `gA825.thermalCapped[31:24]` (`+0 B __DATA`) for zero-spam submit/IRQ wake gating, and unconditional `>= 500 ms` idle cool-down + S2Idle park.
+  - Multi-tier decoupled CPU/GPU thermal ladder using shared `kA825OppTable[12]` hardware OPP entries (`< 85 C` hard safety envelope, `>= 2.0 C` hysteresis on every step):
     - CPU turbo block: `72.0 C` CPU / `76.0 C` pkg (`78.0 C` during boot turbo), clear `66.0 C` / `70.0 C`.
     - CPU soft cap (`<= t1`): `80.0 C` / clear `75.0 C`; decoupled `cpuSevere` at `83.0 C` / clear `78.0 C`.
-    - GPU OPP 11 (`1150 MHz`, `BW 11`) `< 74.0 C` GPU & `< 80.0 C` pkg; OPP 10 (`1100 MHz`, `BW 11`) `< 78.0 C` GPU & `< 82.0 C` pkg.
-    - GPU Tier 1 (`<= OPP 8`, `937 MHz`, `BW 11`): `78.0 C` / clear `75.0 C`.
-    - GPU Tier 2 (`<= OPP 5`, `688 MHz`, `BW 11` heavy / `BW 7` light): `81.0 C` / clear `78.0 C`.
-    - Hard `< 85 C` severe safety cap (`gpuSevere`: `<= OPP 3`, CPU `<= t1`): `83.0 C` / clear `78.0 C`.
-  - `Tb376fcAdreno825ScanoutBridge.cpp`, `Tb376fcAdreno825ZapScanout.cpp`, `NativeAdrenoPool.{h,cpp}`: DPU direct-scanout fence/surface bridge and zero-initialized cross-PID-safe GPU memory pool.
-- **Userspace Metal Adaptation & Lock Screen Clock Fix (`metal/`)**:
+    - GPU OPP 11 (`1150 MHz`, `vlvl 0x1b0`, `BW 11`) `< 74.0 C` GPU & `< 80.0 C` pkg; OPP 10 (`1100 MHz`, `vlvl 0x1a0`, `BW 11`) `< 78.0 C` GPU & `< 82.0 C` pkg.
+    - GPU Tier 1 (`<= OPP 8`, `937 MHz`, `vlvl 0x180`, `BW 11`): `78.0 C` / clear `75.0 C`.
+    - GPU Tier 1b (`<= OPP 7`, `873 MHz`, `vlvl 0x140`, `BW 11`): `79.5 C` / clear `77.0 C` (`79.0 C` under `cpuSevere`).
+    - GPU Tier 2 (`<= OPP 6`, `763 MHz`, `vlvl 0x100`, `BW 11` heavy / `BW 7` sustained light): `81.0 C` / clear `78.5 C` (`80.5 C` under `cpuSevere`).
+    - GPU Tier 2b (`<= OPP 5`, `688 MHz`, `vlvl 0x0e0`, `BW 11` pre-severe cushion): `82.5 C` / clear `80.0 C` (`82.0 C` under `cpuSevere`).
+    - Hard `< 85 C` severe safety cap (`gpuSevere`: `<= OPP 3`, `510 MHz`, `vlvl 0x080`, `BW 6`, CPU `<= t1`): `83.0 C` / clear `78.0 C`.
+- **Scanout Bridge & Utility-Priority Touch-Deferred GPU Pool (`Tb376fcAdreno825ScanoutBridge.cpp`, `Tb376fcAdreno825ZapScanout.cpp`, `NativeAdrenoPool.{h,cpp}`)**:
+  - Direct-scanout fence/surface bridge and zero-initialized cross-PID-safe GPU memory pool (`NativeAdrenoPoolAllocateForOwner` unconditionally zeroes any un-scrubbed page on demand).
+  - Background pool scrubber (`a825PoolScrubberEntry`) runs at XNU `BASEPRI_UTILITY` (`pri=20`, `TH_BUCKET_SHARE_UT`) via `kernel_thread_start_priority` so it never preempts foreground UI (`46-47`) or default user threads (`31`).
+  - Pure-core `tb376fcA825PlanScrubAction()` pauses cold-DRAM pre-zeroing and non-emergency scrubbing while touch is active or within `500 ms` post-touch-up whenever clean free pool `>= 128 MiB` (using a dedicated deferral sleep event to avoid BO-free wakeup storms), runs emergency Pass 1 scrubbing strictly up to `128 MiB` with `2 ms` batch yields if clean free drops below watermark (preserving `0 MiB` alloc-time sync zeroing), yields `2 ms` and defers cold pre-zero while GPU is busy outside touch, and skips `gA825.lock` overflow checks when `ovfCount == 0`.
+
+## Userspace Metal Adaptation & Vulkan/Turnip Stack (`metal/`, `patches/`)
+
+- **ObjC++ Shim & Sync/UI Helpers (`metal/`)**:
   - `Tb376fcIos27MetalShim.mm`: iPadOS 27 `NativeAdrenoMetal` ObjC++ compatibility shim linked into `NativeAdrenoMetal.bundle` by `tools/build_gpu_addon.py` (also built standalone by `tools/build.py --only gpu-metal-shim`).
-  - `Tb376fcLockScreenClockFix.h`: Landscape/portrait adaptive Lock Screen clock normalization across `SpringBoard`, `PosterKit` editor extensions, and `PosterBoard` collections/gallery views.
+  - `Tb376fcMetalSyncPolicy.h`: Pure-C++ RB0-ordered `waitUntilScheduled` sync classifier used by Metal patch `0017`.
+  - `Tb376fcLockScreenClockFix.h`: Landscape/portrait adaptive Lock Screen clock normalization across `SpringBoard`, `PosterKit`, and `PosterBoard`.
   - `Tb376fcExternalWallpaperFix.h`: `PaperBoardUI` external display faux-scene snapshot retry fix for `SpringBoard` (`_isSnapshotting` scheduling deadlock recovery).
-  - `test_gpu_addon.cpp`: 23-suite host ASan+UBSan verifier covering AdrenoMetal patches (`0001..0016`), Turnip patches (`0001..0004`), `metal2vulkan` coherent fallback, Lock Screen / `PosterBoard` clock math, WindowServer assembly scaling, and external display wallpaper snapshot retries.
+  - `test_gpu_addon.cpp`: 25-suite host ASan+UBSan verifier covering AdrenoMetal patches (`0001..0018`), Turnip patches (`0001..0006`), `metal2vulkan` coherent fallback, Lock Screen / `PosterBoard` clock math, WindowServer assembly scaling, external wallpaper retries, Metal sync policy, and encoder bind-cache dedup.
+- **Metal Bridge & Frontend Tuning (`patches/adreno-metal/0017..0018`)**:
+  - `0017`: RB0-ordered `waitUntilScheduled` sync policy (`Tb376fcMetalSyncPolicy.h`), RenderServer scanout seed-bump skip, cacheable-surface seed-skip & post-GPU seed advance, `didModifyRange:` sub-range D-cache cleaning, and atomic `NBBuffer` cache-kind tracking.
+  - `0018`: Per-encoder `TbMetalEncoderBindCache` resource/state dedup, trivially-destructible `encodeLaterPinned` closures, `skipDraw`/`endEncoding` fast paths, 48-entry pass-level `EncodeBatch` flush with async RenderServer encoding enabled by default (`m2v-inline-encode=1` rollback), bounded Mach RT adoption retry, Rust `EncoderDepCache` + `FastU64Hasher` + single-lock dependency batching, and frontend hot-path Mach-trap / ARC scrub (journal/trace/diag gating on `NBCost::now()`/`threadCpuUs()`/`traceNote()`, `128`-entry / `288 MiB` RenderServer `gHeldImports` cap with fast cache hits and 75% watermark trim throttling via `tbMetalShouldTrimHeldImports()`, deferred `nmb_buffer_imported_alias()` FFI in `flushSurfacesTb()`, `@package NBEncoder->_commandBuffer`, `256`-slot `OwnMemo`, and pre-`isKindOfClass:` state dedup).
+- **Turnip A825 Policy, CCU/Reap & Compiler Tuning (`patches/turnip/0002, 0005..0006`)**:
+  - `0002`: Adreno 825 hardware parameters, SMMU alignment hardening, single-reap `darwin_bo_finish()`, and wrap-safe 32-bit monotonic FIFO fence pruning in `darwin_reap_locked()`.
+  - `0005`: Deferred `StoreDontCare` demotion (`tu_darwin_set_renderpass_store_dontcare`), NoBin tile-reexecution GMEM/SYSMEM autotune policy (`tu_gmem_policy.h`), O(1) single-attachment GMEM config, Adreno 825 `TU_GMEM_LAYOUT_AVOID_CCU` Depth-CCU clamp (`<= 992 KiB` via `tu_gmem_policy_layout_gmem_size()`), O(1) `FULL` -> `AVOID_CCU` tiling reuse, NoBin 32-pipe VSC setup skip, and always-on lock-free render-pass telemetry (`tu_render_pass_cost_stats`).
+  - `0006`: Mode-aware `backboardd` BO cache (`256 MiB / 5s` GMEM, `192 MiB / 3s` SYSMEM, `24 MiB / 1s` clients) and cache-UUID-isolated Adreno 825 FP16 FTZ relaxation + vector fragment-output `mediump` lowering (`tu_nir_lower_mediump_vec_frag_outputs`, `tu_darwin_shader_tuning_mask`).
+
+## Gen8.6.0 Architecture Defaults (`tum=n` & Single-RB SW Scheduling)
+
+- **Why single-RB0 software scheduling remains default (no multi-RB HW preemption)**: Adreno 825 (Gen8.6.0) hardware preemption requires full `CP_SET_PSEUDO_REGISTER` / `CP_CONTEXT_SWITCH_CNTL` save/restore buffers, GMU preemption context records, and per-ring SMMU TTBR0 / `VSC` state isolation. Unvalidated multi-RB HW preemption on Gen8.6.0 hangs the command processor and corrupts context state, whereas single-RB0 software priority scheduling (`Tb376fcAdreno825Scheduler.h`) bounds non-compositor inflight depth with strict per-queue FIFO and priority inheritance at zero hang/fault risk.
+- **Why GMEM-NoBin (`tum=n`) remains default (no HW visibility binning)**: In this Mesa Turnip baseline, Gen8.6.0 hardware visibility binning fails due to globally disabled concurrent binning (`TU_DEBUG_NO_CONCURRENT_BINNING`), broken BR readback of `VSC_CHANNEL_VISIBILITY(0)` (`0x0c38` returning `0`, causing `CP_COND_REG_EXEC` to drop valid UI tiles/icons), and A6xx-only VSC overflow registers (`0x0c58`/`0x0c78`) emitted in the binning pass. Pairing `tum=n` with `0004` scissor-tile culling and `0005` NoBin GMEM/SYSMEM autotuning routes 1–4 draw fullscreen blur/composite passes straight to SYSMEM while preserving full UBWC 5.0 compression.
 
 ## Boot Arguments
 
+- `tum=n` — Keep Turnip GMEM-NoBin mode active (required default on Gen8.6.0).
 - `tb376fc-gpu-ifpc=0|1|2` — Select GMU IFPC & S2Idle CX slumber mode (`2` = full IFPC + HFI `opp=0/bw=0` slumber).
 - `tb376fc-gpu-cam-pace=0|1` — Enable/disable camera-active compositor GPU pacing (default `1`).
+- `tb376fc-pool-defer=0|1` — Defer cold-DRAM background pool pre-zeroing until post-SpringBoard (default `1`).
+- `m2v-inline-encode=1` — Optional rollback override to force synchronous RenderServer Metal encoding (default is async).
 
 ## Host ASan + UBSan Unit Tests
 
-From the repository root (all 7 standalone suites compile with `-Wall -Wextra -Werror -fsanitize=address,undefined`):
+Run all 9 GPU suites directly via the unified test runner:
+
+```bash
+python3 -B tools/test.py --suite gpu
+```
+
+Or compile and execute individual suites standalone (all compile with `-Wall -Wextra -Werror -fsanitize=address,undefined`):
 
 ```bash
 KMD=drivers/gpu/kmd
 TST=drivers/gpu/tests
 export ASAN_OPTIONS=detect_leaks=0
 
-# 1. GMU IFPC, CX Slumber, Multi-Tier Thermal Ladder, Tier-2 BW11 & CamPace (100x+50x soak)
+# 1. GMU IFPC, CX Slumber, 120 Hz DCVS, Thermal Ladder & Touch-Deferred Pool Scrubber
 clang++ -std=c++17 -O2 -pthread -Wall -Wextra -Werror -fsanitize=address,undefined \
   -DTB376FC_A825_HOST_TEST=1 -I$KMD $TST/test_gpu_ifpc.cpp -o /tmp/test_gpu_ifpc && /tmp/test_gpu_ifpc
 
@@ -44,11 +84,11 @@ clang++ -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined \
 clang++ -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined \
   -I$TST/host_inc -I$KMD $TST/test_gpu_pool.cpp $KMD/NativeAdrenoPool.cpp -o /tmp/test_gpu_pool && /tmp/test_gpu_pool
 
-# 4. Governor + EPSS LUT + TSENS v2.8.0
+# 4. Fallback Governor + EPSS LUT + TSENS v2.8.0 + GPU OPP 8->7->6->5->3 Thermal Stair-Step
 clang++ -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined \
   -DTB376FC_A825_HOST_TEST=1 -I$KMD $TST/test_gpu_thermal_gov.cpp $KMD/Tb376fcAdreno825Core.cpp -o /tmp/test_gpu_thermal_gov && /tmp/test_gpu_thermal_gov
 
-# 5. LLCC Coherence, RangeAlign & PMAP WIMG
+# 5. LLCC Coherence, DPU Scanout LLCC Marker, RangeAlign & PMAP WIMG
 clang++ -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined \
   -DTB376FC_A825_HOST_TEST=1 -I$KMD $TST/test_gpu_coherence.cpp $KMD/Tb376fcAdreno825Core.cpp -o /tmp/test_gpu_coherence && /tmp/test_gpu_coherence
 
@@ -56,7 +96,14 @@ clang++ -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined \
 clang++ -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined \
   -DTB376FC_A825_HOST_TEST=1 -I$KMD $TST/test_gpu_guard.cpp $KMD/Tb376fcAdreno825ZapScanout.cpp -o /tmp/test_gpu_guard && /tmp/test_gpu_guard
 
-# 7. AdrenoMetal, Turnip, metal2vulkan & Lock Screen / External Wallpaper Addon Verifier (23 suites)
+# 7. Dependency-Preserving SW Priority Scheduler, PI, Aging & PerfTrace Packing
+clang++ -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined \
+  -DTB376FC_A825_HOST_TEST=1 -I$KMD $KMD/test_gpu_scheduler.cpp -o /tmp/test_gpu_scheduler && /tmp/test_gpu_scheduler
+
+# 8. AdrenoMetal, Turnip, metal2vulkan & Metal Shim Addon Verifier (25 suites)
 clang++ -std=c++17 -O2 -pthread -Wall -Wextra -Werror -fsanitize=address,undefined \
   -Idrivers/gpu/metal drivers/gpu/metal/test_gpu_addon.cpp -o /tmp/test_gpu_addon && /tmp/test_gpu_addon
+
+# 9. Turnip GMEM NoBin Policy, CCU/Reap, Shader Tuning, BO Cache & StoreDontCare (11 suites; extracts headers from patches/turnip/0005..0006)
+python3 -B tools/test.py --suite test_gpu_gmem_policy
 ```

@@ -12,8 +12,9 @@ external upstream/device inputs.
 - **Linux x86_64/arm64 host** with Python 3.11+ (`tomllib` stdlib), GNU `patch`,
   **`mtools`** (`mformat`, `mmd`, `mcopy`, `mdir`), **`dosfstools`** (`fsck.fat`),
   and OpenSSL development headers (`libssl-dev` / `-lcrypto` for `test_ufs_storage`).
-- **Host Clang/LLVM** (for ASan+UBSan unit tests and freestanding AArch64
-  `boot_stub` compilation: `clang`, `clang++`, `ld.lld`, `llvm-nm`).
+- **Host Clang/LLVM** (for ASan+UBSan unit tests, freestanding AArch64
+  `boot_stub` compilation, and `check_camera_metallib`: `clang`, `clang++`,
+  `ld.lld`, `llvm-nm`, and `llvm-as` from the `llvm` package).
 - **UniXNU Cross-Toolchain** (default paths can be overridden via CLI flags or
   environment variables):
   - `UNIXNU_LLVM_BIN` (default `/opt/unixnu-linux/llvm/bin`): `clang`,
@@ -49,8 +50,8 @@ directories or `--out-dir`.
      from pinned `metal2vulkan@87a869f7` + upstream UniXNU bridge patches +
      `patches/metal2vulkan/0001-shared-memory-coherent-fallback.patch`, paired
      with `drivers/AdrenoMetal/{bridge/,shaders/}` patched with
-     `patches/adreno-metal/{0007,0009,0010,0011,0013,0015,0016}` and assembled
-     `shaders/scanout_convert.ll` -> `NMB_SCANOUT_AIR`, compiled with
+     `patches/adreno-metal/{0007,0009,0010,0011,0013,0015,0016,0018}` and
+     assembled `shaders/scanout_convert.ll` -> `NMB_SCANOUT_AIR`, compiled with
      `-C llvm-args=-enable-machine-outliner=never` and the 7 `_nmb_pac_*`
      callback symbol renames).
 
@@ -94,7 +95,7 @@ two external directories to `tools/pack.py`:
 ### Step 1: Run All Host Unit Tests & Hygiene Gates
 
 ```bash
-# Run all 66 targets (53 ASan+UBSan suites, 8 header checks, 2 hygiene checks, toolchain & metallib checks)
+# Run all 77 targets (58 ASan+UBSan suites, 10 header checks, 9 hygiene/tooling/packaging checks)
 python3 -B tools/test.py
 
 # Filter by subsystem if iterating on one driver area
@@ -141,10 +142,10 @@ python3 -B tools/build_gpu_addon.py \
   --verify-determinism
 ```
 
-`tools/build_gpu_addon.py` runs the 21-suite host ASan+UBSan GPU addon test
+`tools/build_gpu_addon.py` runs the 25-suite host ASan+UBSan GPU addon test
 suite, audits `--bridge-archive` (`OUTLINED_FUNCTION=0`, 0 raw PAC callback
 undefs, and required Rust bridge patch markers), applies
-`patches/adreno-metal/0001..0016` and `patches/turnip/0001..0004` at
+`patches/adreno-metal/0001..0018` and `patches/turnip/0001..0006` at
 `--fuzz=0`, runs `rust-pac-rewrite.py` and asserts `raw_blr=0` and
 `quartzcore_linked=False`, signs both Mach-O binaries with 4 KiB pages (with
 full page- and special-slot SHA-256 verification), transparently unwraps DER
@@ -173,16 +174,18 @@ python3 -B tools/pack.py \
   -j "$(nproc)"
 ```
 
-`--mode prod` **fails closed** if `--extra-addon`, `--extra-trustcache`, or any
-test/debug/mute boot-arg (`tb376fc-loop-timeout`, `tb376fc-audio-hw-mute`,
-`tb376fc-e2e-probe`, `tb376fc-cam-cbar`, `tb376fc-fbcap`, etc.) is supplied,
+`--mode prod` **fails closed** if `--extra-addon`, `--extra-trustcache`, any
+probe binary (`e2e-probe`, `vpu_vt_probe`), or any test/debug/mute boot-arg
+(`tb376fc-loop-timeout`, `tb376fc-audio-hw-mute`, `tb376fc-e2e-probe`,
+`tb376fc-perf-trace`, `tb376fc-cam-cbar`, `tb376fc-fbcap`, etc.) is supplied,
 and scans the final binary bytes before writing `--out`.
 
 #### Hardware-Muted Automated Verification Image (`--mode verify`)
 
 For automated unattended hardware testing with hardware-muted speakers
 (`tb376fc-audio-hw-mute=1`, `STRICT_SILENT_PASS`), bounded watchdog reboot
-(`--watchdog 60..7200`), and optional verify-only test harness addons:
+(`--watchdog 60..7200`), optional verify-only test harness addons, and optional
+diagnostic `PRF1` trace capture (`tb376fc-perf-trace=1`):
 
 ```bash
 python3 -B tools/pack.py \
@@ -202,12 +205,39 @@ python3 -B tools/pack.py \
   -j "$(nproc)"
 ```
 
+#### Diagnostic Performance Profiling (`tools/perf/`, Verify-Only)
+
+When booting a `--mode verify` image with `--extra tb376fc-perf-trace=1`, the
+kernel lazily allocates the 2 MiB `PRF1` trace ring (`0 B` allocated when unset
+or `0`, and forbidden in `--mode prod`). Traces can be pulled over the USB debug
+endpoint (`0x8E`/`0x8F`) and analyzed offline:
+
+```bash
+# Run synthetic self-tests offline (zero hardware required)
+python3 -B tools/perf/analyze_perf_trace.py --self-test
+python3 -B tools/perf/usb_perf_client.py --self-test
+python3 -B tools/perf/compare_ab_runs.py --self-test
+
+# Analyze a captured .prf1 trace into JSON summary, per-frame CSV, Perfetto JSON & Markdown report
+python3 -B tools/perf/analyze_perf_trace.py /path/to/run.prf1 \
+  --json-out /tmp/run.summary.json \
+  --csv-out /tmp/run.frames.csv \
+  --perfetto-out /tmp/run.perfetto.json \
+  --markdown-out /tmp/run.report.md
+
+# Compare baseline vs candidate trace summary directories
+python3 -B tools/perf/compare_ab_runs.py \
+  --variant A=/path/to/baseline_dir \
+  --variant B=/path/to/candidate_dir \
+  --out-md /tmp/ab-compare.md
+```
+
 ## 3. Verification Gates Summary
 
 | Gate | Enforced By | Requirement |
 |---|---|---|
-| Host unit tests | `tools/test.py` | 66/66 PASS (53 ASan+UBSan suites, 8 header checks, 2 hygiene checks, pack/codesign/guard & camera metallib checks) |
-| Repository hygiene | `tools/check_hygiene.py` | 0 binary blobs, 0 privacy/path/serial leaks, 0 sprint-tag filenames |
+| Host unit tests | `tools/test.py` | 77/77 PASS (58 ASan+UBSan suites, 10 header checks, 9 hygiene/pack/codesign/guard/metallib/VPU-pack/trace-tooling checks, including `usb_perf_client` & `compare_ab_runs` self-tests) |
+| Repository hygiene | `tools/check_hygiene.py` | 0 binary blobs, 0 privacy/path/serial leaks, 0 non-release tag filenames |
 | Kernel safety | `tools/build.py` | 0 FP/SIMD, 0 `dc zva`, 0 stack-chk, 0 `__mod_init_func`, `-Wall -Wextra -Werror` |
 | GPU KMD WC safety | `tools/pack.py` | 0 `_bzero`/`_memset`/`_memcpy`/`_memmove`/`_bcopy` imports in `libtb376fc_gpu_kmd.a` |
 | Kernel link & fileset | `tools/pack.py` | 0 undefined symbols, `__DATA < 0x1e8000`, `__TEXT_EXEC+__KLD <= 0xb90000`, prelink `1/11` |

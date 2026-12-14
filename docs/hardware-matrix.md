@@ -8,58 +8,87 @@ LPDDR5X, UFS 4.0 storage, running **UniXNU** + iPadOS 27.0.1 (`24A446`, `arm64e`
 
 | Subsystem | SoC / Hardware Block | Driver Path | Key Capabilities | Primary Boot-Args | Host ASan+UBSan Suites | Status |
 |---|---|---|---|---|---|---|
-| **GPU (KMD)** | Adreno 825 (Gen8.6.0), GMU CM3, TZ Zap (`PAS 13`), SMMU | `drivers/gpu/kmd/` | Full 3D acceleration, 120 Hz Metal DCVS + Launch-Turbo, GMU HFI/IFPC + Mode 2 CX slumber + 0 Hz S2Idle park, `NativeAdrenoPool` zero-init cross-PID grants, decoupled CPU/GPU thermal ladder (`< 85 C`), DPU scanout bridge | `tb376fc-gpu-ifpc=2`, `tb376fc-gpu-cam-pace=1` | 6 suites (`test_gpu_{ifpc,ptpool,pool,thermal_gov,coherence,guard}`) | **Verified** |
-| **GPU (Userspace)** | Metal -> Metal2Vulkan -> Mesa Turnip (A8xx) | `drivers/gpu/metal/`, `patches/{adreno-metal,turnip,metal2vulkan}/` | `NativeAdrenoMetal` bundle, alias-VA import fast path, rotated IOSurface support, commit-time YCbCr queue/cache sync, YCbCr RenderTarget attachment (`0016`) & GPU-write seed sync, MSAA resolve guard, undeclared RenderTarget usage & dependency tracking, binary-archive miss filter, chunked `KERN_DENIED` host-copy fallback, Lock Screen & `PosterBoard` clock normalization, KMD memory-pressure BO-cache drain, GMEM/UBWC/scissor culling, `raw_blr=0`, 4K signed | *(loaded via NGPUADD2 + TrustCache)* | 21-suite addon test (`test_gpu_metal_addon`) | **Verified** |
-| **Internal Display** | Qualcomm DPU 12.0.3, Dual-DSI NT36536 (3504x2190) | `drivers/display/dpu/` | 60/120 Hz adaptive ProMotion + stylus boost, hardware-scanline 2-stage latch timer, VBlank underrun guard, Dual-DSI ULPS sleep/wake, linear color (`UCSC_IGC+PCC+GC_HPM`), DPU LLCC, backlight soft-ramp | `vsync=120`, `fb-bgra=1`, `tb376fc-dfps=120`, `tb376fc-promotion=1`, `tb376fc-dpu-llcc=1` | 5 suites (`test_{dpu_pcc,disp_ulps,promotion,bl_wake_ramp,dpu_llcc}`) | **Verified** |
-| **External Display & DP Audio** | QMP v420 Combo PHY, 4 nm DP PLL, DPU `INTF_0`, ADSP SPF `0x2005` | `drivers/display/dp/` | USB-C DP Alt-Mode (AUX/EDID CTA-861, HBR3..RBR link training, up to 3840x2160@60 external `dispext0` scanout, `Transport="DP"` + EDID `LegacyManufacturerID`, safe mode-switch/hotplug quiesce & 0 Hz S2Idle PM park; native iPadOS 27 Settings `Displays` card (`Screen Mirroring` vs `Extended Display`) unlocked via default `tb376fc-ui-identity=0x01` `/product` DT caps — note iPadOS 27 requires an attached hardware mouse/trackpad + keyboard to switch active scanout from mirror to extended), `sde_dp` Audio SDP + `IOAudio2Device` (`'thun'`) volume control | `tb376fc-dp=3`, `tb376fc-dp-pm=1`, `tb376fc-dp-audio=2`, `tb376fc-dp-aud-ladder=1` | 3 suites (`test_dp_ext`, `test_usb_dp`, `test_ui_identity_and_ext_disp`) | **Verified** |
-| **Camera (Rear & Front)** | Spectra CAMSS (CSIPHY/CSI/IFE/CCI), dual sensors | `drivers/camera/{kernel,extension,h6isp-shim}/` | Live dual-sensor capture (rear 1080p, front 1632x1224), `Camera.app` + FaceTime + Code Scanner switching, Adreno 825 Metal GPU ISP for both `420v` & `420f`, JPEG photo + H.264 `.mov` recording, `UVCAssistant` CMIO extension + `H6ISP.mediacapture`, S2Idle sleep-park | `tb376fc-cam=7` | 3 targets (`test_camera_kernel`, `test_camera_ext`, `check_camera_metallib`) | **Verified** |
-| **Speakers & Microphones** | ADSP (`PAS 36`/`1`), AudioReach SPF/GPR, 4x AW88461 SmartPA, WCD939x (`swr2`) | `drivers/audio/` | Quad-speaker 4-channel IMU orientation matrix, ACF factory calibration, pure-integer DSP limiter & PLL, silent-default boot, hardware mute gate, dual-mic TX capture | `tb376fc-audio=1`, `tb376fc-mic=1`, `tb376fc-audio-delay-ms=8500` | 2 suites (`test_audio`, `test_mic_tx`) | **Verified** |
-| **Wi-Fi 7** | Qualcomm WCN7750 (WPSS `PAS`, QMI/CE/HTC/WMI) | `drivers/connectivity/wifi/` | 2.4/5/6 GHz scan, WPA2/WPA3 association, Settings integration, progressive background scan pacer, S2Idle WoW/sleep defer | `tb376fc-wifi=2`, `tb376fc-wifi-settings=1`, `tb376fc-wifi-ps=3` | 6 suites (`test_wifi_{ps,ps_c11,apple80211,c11,core,connect}`) | **Verified** |
-| **Bluetooth & BLE** | Qualcomm WCN7750 BT UART/QCA NVM/TLV | `drivers/connectivity/bt/` | HCI bridge, Skywalk transport, BT Settings, BLE HOGP HID, audio SCO/mSBC, active-pen BLE button/gesture snoop | `tb376fc-bt=1`, `tb376fc-bt-settings=1`, `tb376fc-bt-pen-snoop=1` | 5 suites (`test_bt_{audio_sco,hci_bridge,uart_nvm,prodid_gate,hid}`) | **Verified** |
-| **USB Device, OTG Host & CDC-NCM** | Qualcomm DWC3 USB3/USB2 + QMP PHY | `drivers/connectivity/usb/` | USB device CDC-NCM networking, debug telemetry ring, VBUS role tracking, USB-OTG host HID + Mass Storage (`Tb376fcUsbMscBlockDevice`) | `tb376fc-usb-dbg=1`, `tb376fc-usb-ncm=1`, `tb376fc-usb-vbus-track=1`, `tb376fc-otg-host=2` | 4 suites (`test_usb_{vbus_c11,vbus,otg,net_dbg}`) | **Verified** |
+| **GPU (KMD)** | Adreno 825 (Gen8.6.0), GMU CM3, TZ Zap (`PAS 13`), SMMU | `drivers/gpu/kmd/` | Full 3D acceleration, dependency-preserving SW priority scheduler (`Tb376fcAdreno825Scheduler`), LLCC scanout marker (`~99%` `0x7102` flush reduction), cool 120 Hz Metal DCVS + Launch-Turbo, smooth warm-band GPU thermal stair-step (`OPP 8/937 -> OPP 7/873 -> OPP 6/763 -> OPP 5/688 MHz`, `OPP 3` hard cap `>= 83 C` for `< 85 C`), utility-priority (`pri=20`) touch-deferred pool scrubber, GMU HFI/IFPC + Mode 2 CX slumber + 0 Hz S2Idle park, `NativeAdrenoPool` zero-init cross-PID grants, DPU scanout bridge | `tb376fc-gpu-ifpc=2`, `tb376fc-gpu-cam-pace=1` | 7 suites (`test_gpu_{ifpc,ptpool,pool,thermal_gov,coherence,guard,scheduler}`) | **Verified** |
+| **GPU (Userspace)** | Metal -> Metal2Vulkan -> Mesa Turnip (A8xx) | `drivers/gpu/metal/`, `patches/{adreno-metal,turnip,metal2vulkan}/` | `NativeAdrenoMetal` (`0001..0018`: RB0-ordered sync policy, prod Mach-trap scrub, `128`-slot/`288 MiB` RS held-import hit fast path, deferred alias-VA FFI, `@package _commandBuffer` + 256-slot `OwnMemo`, encoder hot-path dedup, Rust dependency batching, async RenderServer encoding default, rotated IOSurface, commit-time YCbCr sync & RT attachment, MSAA resolve guard, undeclared RT & dependency tracking, binary-archive miss filter, chunked `KERN_DENIED` fallback, Lock Screen & `PosterBoard` clock normalization), Mesa Turnip (`0001..0006`: `tum=n` NoBin GMEM policy, A825 `AVOID_CCU` `992 KiB` Depth-CCU clamp + O(1) tiling reuse, `StoreDontCare`, `TILE6_3+UBWC 5.0`, FP16 + vector fragment-output lowering, single-reap monotonic FIFO fence pruning, mode-aware BO cache), `raw_blr=0`, 4K signed | *(loaded via NGPUADD2 + TrustCache; `tum=n`)* | 2 suites (`test_gpu_metal_addon` [25 suites], `test_gpu_gmem_policy` [11 suites]) | **Verified** |
+| **Internal Display** | Qualcomm DPU 12.0.3, Dual-DSI NT36536 (3504x2190) | `drivers/display/dpu/` | 60/120 Hz adaptive ProMotion with post-latch ramp step + lock-free finger-down touch/stylus boost wakeup, blur-safe per-surface pacing (`tb376fc-dpu-early=1` default), hardware-scanline 2-stage latch timer with XNU `>>3` timer-slop pre-compensation & `INTF1_FRAME_COUNT` rollover guard (`0.00%` `>= 80`-line overshoots), VBlank underrun guard, Dual-DSI ULPS sleep/wake, linear color (`UCSC_IGC+PCC+GC_HPM`), DPU LLCC scanout notification, backlight soft-ramp | `vsync=120`, `fb-bgra=1`, `tb376fc-dfps=120`, `tb376fc-promotion=1`, `tb376fc-dpu-llcc=1` | 6 suites (`test_{dpu_pacing,dpu_pcc,disp_ulps,promotion,bl_wake_ramp,dpu_llcc}`) | **Verified** |
+| **External Display & DP Audio** | QMP v420 Combo PHY, 4 nm DP PLL, DPU `INTF_0`, ADSP SPF `0x2005` | `drivers/display/dp/` | USB-C DP Alt-Mode (AUX/EDID CTA-861 + DisplayID parsing, HBR3..RBR link training, dual-LM clock scaling, external DP LLCC scanout parity under `tb376fc-dpu-llcc=1`, deduplicated hot-unplug disconnect signaling, up to 3840x2160@60 live-verified external `dispext0` scanout + offline-verified gated high-refresh override `tb376fc-dp-max-hz` defaulting to 60 Hz until live-verified, `Transport="DP"` + EDID `LegacyManufacturerID`, safe mode-switch/hotplug quiesce & 0 Hz S2Idle PM park; native iPadOS 27 Settings `Displays` card unlocked via default `tb376fc-ui-identity=0x01` `/product` DT caps — note iPadOS 27 requires an attached hardware mouse/trackpad + keyboard to switch active scanout from mirror to extended), `sde_dp` Audio SDP + `IOAudio2Device` (`'thun'`) volume control | `tb376fc-dp=3`, `tb376fc-dp-pm=1`, `tb376fc-dp-audio=2`, `tb376fc-dp-aud-ladder=1` *(opt: `tb376fc-dp-max-hz`)* | 3 suites (`test_dp_ext`, `test_usb_dp`, `test_ui_identity_and_ext_disp`) | **Verified** *(high-Hz offline)* |
+| **Camera (Rear & Front)** | Spectra CAMSS (CSIPHY/CSI/IFE/CCI), OV13B10 + GT9772 VCM & front sensor | `drivers/camera/{kernel,extension,h6isp-shim}/` | Live dual-sensor capture (rear **4K `3840x2160`** + 1080p, front `1632x1224`), GT9772 VCM continuous autofocus (CAF), **12x faster** Adreno 825 Metal GPU ISP demosaic for both `420v` & `420f` (0-LSB parity + BT.709 color metadata + safe DMA snapshot), OOM-safe live format-switch pool rollback, `Camera.app` + FaceTime + Code Scanner switching, JPEG photo + H.264 `.mov` recording, `UVCAssistant` CMIO extension + `H6ISP.mediacapture`, clean `0 mW` S2Idle sleep-park (`kIOReturnAborted`) | `tb376fc-cam=7` | 3 targets (`test_camera_kernel` [11 suites], `test_camera_ext` [28 suites], `check_camera_metallib`) | **Verified** |
+| **Speakers & Microphones** | ADSP (`PAS 36`/`1`), AudioReach SPF/GPR, 4x AW88461 SmartPA, WCD939x (`swr2`) | `drivers/audio/` | Quad-speaker 4-channel IMU orientation matrix, ACF factory calibration, pure-integer DSP limiter & PLL, silent-default boot, hardware mute gate, partial Phase-1 AW88461 `PWDN` rollback, idle safety-net SPF quiesce, dual-mic TX capture with dedicated Audio RPMh stream hold | `tb376fc-audio=1`, `tb376fc-mic=1`, `tb376fc-audio-delay-ms=8500` | 2 suites (`test_audio` [19 suites], `test_mic_tx` [9 suites]) | **Verified** |
+| **Wi-Fi 7** | Qualcomm WCN7750 (WPSS `PAS`, QMI/CE/HTC/WMI) | `drivers/connectivity/wifi/` | 2.4/5/6 GHz scan, WPA2/WPA3 association, Settings integration, progressive background scan pacer, unassociated periodic BG RF rescan `180 s` TTL + `5 s` active-touch deferral (interactive scans immediate), S2Idle WoW/sleep defer | `tb376fc-wifi=2`, `tb376fc-wifi-settings=1`, `tb376fc-wifi-ps=3` | 6 suites (`test_wifi_{ps,ps_c11,apple80211,c11,core,connect}`) | **Verified** |
+| **Bluetooth & BLE** | Qualcomm WCN7750 BT UART/QCA NVM/TLV | `drivers/connectivity/bt/` | HCI bridge, Skywalk transport, BT Settings, hardened BLE HOGP HID, SMP/ACL & audio SCO/mSBC, active-pen BLE button/gesture snoop | `tb376fc-bt=1`, `tb376fc-bt-settings=1`, `tb376fc-bt-pen-snoop=1` | 5 suites (`test_bt_{audio_sco,hci_bridge,uart_nvm,prodid_gate,hid}`) | **Verified** |
+| **USB Device, OTG Host & CDC-NCM** | Qualcomm DWC3 USB3/USB2 + QMP PHY | `drivers/connectivity/usb/` | USB device CDC-NCM networking, debug telemetry ring + `0x8E`/`0x8F` `PRF1` PerfTrace pull, VBUS role tracking, hardened USB-C dock xHCI/UCSI/DP transitions, USB-OTG host HID + Mass Storage (`Tb376fcUsbMscBlockDevice`) | `tb376fc-usb-dbg=1`, `tb376fc-usb-ncm=1`, `tb376fc-usb-vbus-track=1`, `tb376fc-otg-host=2` | 4 suites (`test_usb_{vbus_c11,vbus,otg,net_dbg}`) | **Verified** |
 | **Internal Storage & Swap** | Qualcomm UFS 4.0 host + verified block layer | `drivers/storage/` | QD=8 UFS 4.0 RO SystemOS/Cache + persistent RW Data volume, AHIT link power management, persistent NVRAM & COW, native VM swap compressor | `tb376fc-ufs-data=1`, `tb376fc-ufs-ahit=1`, `tb376fc-swap=1`, `-apfs_shared_datavolume` | 2 suites (`test_ufs_storage`, `test_nvram_cow_persist`) | **Verified** |
 | **microSD Card** | Qualcomm SDHC controller (`lifs` retained kext) | `drivers/connectivity/sdcard/` | Hot-plug detect, SDHC/SDXC block I/O, Files.app mounting via `lifs`, S2Idle suspend/resume | `tb376fc-sdcard=2` | 1 suite (`test_sdcard`) | **Verified** |
-| **Video Decode (VPU)** | Qualcomm Iris 3.3 / Venus VPU30 (`vpu30_2v.mbn` PAS, SMMU CB12) | `drivers/power/Tb376fcVpu*.cpp`, `drivers/video/vt/` | Hardware H.264/HEVC/VP9/AV1 decode kernel driver (up to 4 concurrent sessions with per-session scratch, ≤2 MiB OOB input, read-only mapped output + `NativeSandboxGrant`, unclocked-access barrier, S2Idle power collapse) + Stage-2 userspace `Tb376fcVpuVT` VideoToolbox decoder bridge & `vpu_vt_probe` CLI | `tb376fc-vpu=2`, `tb376fc-vpu-idle=1` | 2 suites (`test_vpu`, `test_vpu_vt`) | **Verified** |
-| **Touch & Active Stylus** | Novatek NT36536 SPI TDDI + AP501U active pen | `drivers/input/touch/` | True 10-finger multi-touch `IOHIDDevice` + per-contact stylus/palm-rejection concurrency, 120 Hz ProMotion boost, active stylus tilt/pressure/hover/barrel buttons, LPWG tap-to-wake, smart-cover interlock | `tb376fc-touch=1`, `tb376fc-touch-lpwg=1`, `tb376fc-stylus=1` | 4 suites (`test_multitouch`, `test_tap_wake`, `test_stylus`, `test_tddi_lpwg`) | **Verified** |
-| **Physical Keys, Battery, RTC & Power** | PMK8550 SPMI (PON/keys, QBG battery, RTC), EPSS, PSCI | `drivers/input/keys/`, `drivers/power/`, `patches/xnu/0002` | Power/Volume `IOHIDDevice`, read-only smart battery telemetry (`IOBattery`), ripple-safe RTC, EPSS smooth frequency governor, PSCI deep idle + OSI memory timer + S2Idle user-idle timer slop | `tb376fc-epss=1`, `tb376fc-chg-ctrl=0`, `tb376fc-a1-tier=4`, `tb376fc-psci-idle=4` | 3 suites (`test_smart_battery`, `test_backlight`, `test_spmi_keys`) | **Verified** |
-| **Sensors (IMU, ALS, Hall)** | Qualcomm Sensor Hub (QSH) + GPIO 135 Hall | `drivers/sensors/` | Accelerometer & gyroscope (1g gravity orientation + speaker matrix), ALS/color ambient light, Hall magnetic smart-cover sleep/wake (`QSH` on-change + GPIO) | *(enabled via platform bootstrap)* | 3 suites (`test_imu`, `test_als_color`, `test_sensors_peripherals`) | **Verified** |
-| **Common IPC, SMMU & XNU Helpers** | SMEM/GLINK/SMP2P/QMI, TZ PAS, `apps_smmu`/`lpass_smmu`, late `OSMetaClass` | `drivers/common/`, `patches/xnu/` | Shared SoC IPC/SMMU bottom-up page-table mapping & quarantine TLB-sync, fail-closed `sync` / rollback, verified-root envelope, standby coordination, PSCI/swap/LaunchServices helpers | *(shared platform core)* | 4 suites (`test_qcom_ipc_smmu`, `test_warm_ls_stamp`, `test_psci_deep_idle`, `test_native_swap_guard`) | **Verified** |
+| **Video Decode (VPU)** | Qualcomm Iris 3.3 / Venus VPU30 (`vpu30_2v.mbn` PAS, SMMU CB12) | `drivers/power/Tb376fcVpu*.cpp`, `drivers/video/vt/` | Live-verified `576 MHz` (`VIDEO_CC_PLL0` Lucid Evo) hardware H.264/HEVC/VP9/AV1 decode kernel driver (dynamic Iris 3.3 scratch sizing, `HFI_PROP_DECODE_ORDER_OUTPUT`, `HFI_PROP_CROP_OFFSETS` `1920x1080` display crop, 20-slot multi-frame DPB reuse, 1 MiB CB12 SMMU PT pool, non-contiguous SG DMA, clocked `MVS0` collapse hygiene, 0 SMMU faults) + live-verified `H8.videodecoder` `VideoToolbox` HW plug-in (1-for-1 decode-order emission, ABR/reconfigure session reset, synchronous `pluginInvalidate` close, `direct`/`vt`/`multi`/`1080p`/`hevc` PASS, `leak=0`) | `tb376fc-vpu=2`, `tb376fc-vpu-idle=1` | 3 targets (`test_vpu` [16 suites], `test_vpu_vt` [16 suites], `test_vpu_vt_pack`) | **Verified** |
+| **Touch & Active Stylus** | Novatek NT36536 SPI TDDI + AP501U active pen | `drivers/input/touch/` | True 10-finger multi-touch `IOHIDDevice` + per-contact stylus/palm-rejection concurrency, lock-free finger-down `60 -> 120 Hz` ProMotion wakeup + touch-to-EPSS/GPU fast-path boost, 120.00 Hz (`8333 us`) `clock_delay_until` benchmark gesture suite, active stylus tilt/pressure/hover/barrel buttons, LPWG tap-to-wake, smart-cover interlock | `tb376fc-touch=1`, `tb376fc-touch-lpwg=1`, `tb376fc-stylus=1` | 4 suites (`test_multitouch`, `test_tap_wake`, `test_stylus`, `test_tddi_lpwg`) | **Verified** |
+| **Physical Keys, Battery, RTC & Power** | PMK8550 SPMI (PON/keys, QBG battery, RTC), EPSS, PSCI | `drivers/input/keys/`, `drivers/power/`, `patches/xnu/0002` | Power/Volume `IOHIDDevice`, read-only smart battery telemetry (`IOBattery`, coalesced `updateStatus()` `30 s` awake / `60 s` S2Idle heartbeat), ripple-safe RTC, calibrated cool asymmetric EPSS governor (`1824/1478 MHz` eff, `1401/1228 MHz` cap, `2323 MHz` cold turbo) + warm-band `0x83` Eff-core avoidance (`93.2%` Big residency) + CPU-busy floor + touch fast-path ramp, PSCI deep idle + OSI memory timer + S2Idle user-idle timer slop | `tb376fc-epss=1`, `tb376fc-chg-ctrl=0`, `tb376fc-a1-tier=4`, `tb376fc-psci-idle=4` | 4 suites (`test_smart_battery` [14 suites], `test_backlight`, `test_epss_smooth`, `test_spmi_keys`) | **Verified** |
+| **Sensors (IMU, ALS, Hall)** | Qualcomm Sensor Hub (QSH) + GPIO 135 Hall | `drivers/sensors/` | Accelerometer & gyroscope (1g gravity orientation + speaker matrix, diagnostic `setProperty()` throttled `20 Hz -> 1 Hz`, QSH-live GPIO136 throttled `50 Hz -> 1 Hz`), ALS/color ambient light, Hall magnetic smart-cover sleep/wake (`QSH` on-change + GPIO) | *(enabled via platform bootstrap)* | 3 suites (`test_imu` [13 suites], `test_als_color`, `test_sensors_peripherals` [12 suites]) | **Verified** |
+| **Common IPC, SMMU, PerfTrace & XNU Helpers** | SMEM/GLINK/SMP2P/QMI, TZ PAS, `apps_smmu`/`lpass_smmu`, late `OSMetaClass` | `drivers/common/`, `patches/xnu/`, `tools/perf/` | Shared SoC IPC/SMMU bottom-up page-table mapping & quarantine TLB-sync, fail-closed `sync`/rollback, verified-root envelope, standby coordination, lazy 2 MiB binary `PRF1` PerfTrace ring (opt-in diagnostic only, forbidden in `--mode prod`), unchanged-file warm LaunchServices preservation (`wr=0 -> ngpu_mm=0`), PSCI/swap helpers | *(shared platform core; diag: `tb376fc-perf-trace=1`)* | 7 targets (`test_perf_trace`, `test_analyze_perf_trace`, `test_qcom_ipc_smmu`, `test_warm_ls_stamp`, `test_ui_identity_and_ext_disp`, `test_psci_deep_idle`, `test_native_swap_guard`) | **Verified** |
 
 ## Verified Standalone Runtime Metrics
 
 Measured on real TB376FC hardware booting a 100% standalone image built
 exclusively from this repository (`tools/build_gpu_addon.py` + `tools/pack.py`):
 
-- **Graphics & Compositor**:
-  - 11,495+ GPU command submissions with **0 GPU faults**, **0 SMMU faults**,
-    **0 pool fallbacks**, and **0 unexpected process exits**.
-  - Import cache-maintenance fast-path hit rate: **100.000%** (0 transient
-    `IOMemoryDescriptor` allocations); 0 MapKit MSAA attachment refusals;
-    0 `cameracaptured` `VM status 53` or YCbCr RenderTarget refusals.
-  - Steady `backboardd` frame time **2.26–2.43 ms** (`0.0% >8 ms` settled,
-    `0.3% >8 ms` during Control Center blur, `3.3% >8 ms` Settings/Safari,
-    `5.7% >8 ms` Home/Today) at 120 Hz with **0 late direct flips** across
-    8,448 flips (`uf_cnt=(0,0)`), `7.7x` fewer `>8 ms` drops under combined
-    Camera + Maps stress (`21.7% -> 2.8%`), `-27.8%` faster `Settings` cold
-    launch via pre-AGX Launch-Turbo, verified 3840x2160@60 Hz external DP
-    `dispext0` scanout (`0` flicker, `0` faults), and native iPadOS 27
-    `Settings -> Display & Brightness -> Displays` (`Screen Mirroring` vs
-    `Extended Display`) UI unlocked cleanly with 0 crashes (active extended
-    output follows native iPadOS mouse/trackpad + keyboard requirement).
+- **120 Hz Smoothness, Graphics & Sustained Thermal Soak**:
+  - Matched real-silicon `PRF1` benchmark suite (`HOME_SWIPE`, `CONTROL_CENTER`,
+    `TODAY_VIEW`, `MULTITASK_SWITCH`, `VERTICAL_SCROLL`): `HOME_SWIPE`
+    Active-Gesture reached **`103.90 FPS`** (`1% Low 24.60`, `P50 8.34 ms`,
+    `P99 16.77 ms`, `GPU P95 3.01 ms`, `Latch P95 2.10 ms`), `CONTROL_CENTER`
+    reached **`51.37 FPS`** (`1% Low 23.21`, `P95 33.34 ms`, `> 33.33 ms` frames
+    halved), `TODAY_VIEW` reached **`57.05 FPS`** (`P50 8.40 ms`, 120 Hz
+    median), warm Settings `VERTICAL_SCROLL` (`30.1 C` battery) reached
+    **`83.12 AG FPS`** (`OPP 7 [873 MHz]` / `OPP 6 [763 MHz]` = `75.1%`,
+    `OPP 5` cut from `76.8% -> 4.1%`, `OPP 3` hard rail at `>= 83 C` preserved;
+    cool `VERTICAL_SCROLL` `102.5–102.8 FPS`), `backboardd` A720-Big core
+    residency rose **`50.5% -> 93.2%`** (Eff-core leakage cut 4.5x to
+    `2.2–3.0%` via warm-band `0x83` `migrationMask`), `0x7102` CPU cache-flush
+    traffic dropped **`-99%`** (`289.4 GiB -> ~1.2–1.6 GiB/run`), ProMotion
+    first-touch `60 -> 120 Hz` ramp committed instantaneously (`rsn=1 sk=0
+    uf=(0,0)`), DPU `>= 80`-line latch overshoots dropped **`18.6% -> 0.00%`**,
+    and touch pacing locked to **`119.89 Hz`** (`8.33 ms` P50, `resync=0,
+    late=0`).
+  - **10-Minute Sustained 6x Thermal Soak**: **`27,811` GPU submissions** and
+    **`24,678` direct DPU flips** with **0 GPU hangs**, **0 SMMU faults**,
+    **0 pool fallbacks**, **0 BO/memory leaks** (`825` steady BOs, `2,161 MiB`
+    free), steady-state thermals `cpu=75–79 C / gpu=76–79 C`, and Run 6 hitting
+    `HOME_SWIPE` Active-Gesture **`100.27 FPS`** and `VERTICAL_SCROLL`
+    Active-Gesture **`102.82 FPS`**.
+  - **Lossless Visual Correctness**: **`13/13`** lossless `3504x2190`
+    `FBCAP001` frames (`mismatch=0`, `5/5` `_b` SHA-256 match, full-res PNG
+    inspection clean across Lock Screen, Home, Today View, Settings, Safari,
+    Control Center, and S2Idle sleep/wake backlight restore).
+  - External display: verified `3840x2160@60 Hz` `dispext0` scanout (`0`
+    flicker, `0` faults) with native iPadOS 27 `Displays` UI unlocked;
+    DisplayID parsing, dual-LM clock scaling, external DP LLCC scanout parity,
+    deduplicated hot-unplug, and gated `tb376fc-dp-max-hz` (default `60 Hz`
+    until live-verified) verified offline in host suites.
+- **Video Decode (Iris 3.3 VPU + VideoToolbox)**:
+  - Live-verified `576 MHz` (`VIDEO_CC_PLL0` Lucid Evo, `pll=(e0000005,7,101)`
+    across all 6 sessions & 6 idle collapses, **0 SMMU faults**) hardware decode
+    via `H8.videodecoder` & `vpu_vt_probe`: **`direct` PASS**, **`vt` PASS**,
+    **`multi` 10-frame IDR+9P PASS** (`10/10`, `total=64.43 ms`, `avg=6.44 ms`
+    [`~155 FPS`], `max=10.28 ms`, `y=[40..220]`, `leak=0`), **`1080p` Main
+    CABAC** (`1920x1080` exact `HFI_PROP_CROP_OFFSETS` display crop,
+    `y=(148,148,148) uv=(96,176)`, `23.45 ms`, `idle_collapse n=5`), and
+    **`hevc` 8-bit Main PASS** (`128x128 y=(142,142) uv=(180,76)`, `9.81 ms`,
+    `leak=0`).
 - **Cold Boot & LaunchServices**:
   - Unified `/Applications` root-volume `bindfs` (`va_name="Applications"`,
     native 64-bit `struct direntry` `VNODE_READDIR_EXTENDED`, `ATTR_DIR_MOUNTSTATUS`
-    filter, `ATTR_VOL_UUID`-keyed guarded warm `.csstore`) cuts cold boot to
-    `SpringBoard` by **-38.7 s** (`88.00 s -> 49.27 s` `sb_clk6b`,
-    `81.87 s -> 43.09 s` `sb_metal`) with 100% Home Screen icons, widgets, and
-    Dock preserved across warm boots (`0` crashes).
+    filter, `ATTR_VOL_UUID`-keyed guarded warm `.csstore`, plus unchanged-addon
+    `wr=0 -> ngpu_mm=0` preservation) cuts cold boot to `SpringBoard` by
+    **-38.7 s** (`88.00 s -> 49.27 s` `sb_clk6b`, `81.87 s -> 43.09 s`
+    `sb_metal`) with 100% Home Screen icons, widgets, and Dock preserved across
+    warm boots (`0` crashes).
 - **Camera**:
-  - Rear `1920x1080` and front `1632x1224` live real-sensor capture with
-    Adreno 825 Metal GPU ISP across both `420v` and `420f` full-range streams
-    (`UVCAssistant` CPU `-58%`, `72% -> 28–31%`, `6–8 ms` ISP, `0` drops/tears),
-    `Camera.app` exposed with JPEG photo and H.264 (`avc1`) `.mov` recording on
-    both rear (`1920x1080@30`) and front (`1632x1224@30`) cameras, clean
-    front/rear switching, and safe S2Idle sleep-park resume.
+  - Live-verified rear OV13B10 **4K (`3840x2160`)** + 1080p and front
+    `1632x1224` real-sensor capture with **12x faster** Adreno 825 Metal GPU ISP
+    demosaic across both `420v` and `420f` full-range streams (0-LSB parity,
+    BT.709 color metadata), GT9772 VCM continuous autofocus (CAF), `rear-4k`
+    **`20/20`** + `rear-4k --420f` **`12/12`** PASS, `Camera.app` JPEG photo and
+    H.264 (`avc1`) `.mov` recording, clean front/rear switching, and clean
+    `0 mW` S2Idle sleep abort/resume.
 - **Input, Power, Wi-Fi & Standby**:
   - True 10-finger multi-touch HID reporting with per-contact stylus/palm
     rejection (`mt_selftest` PASS, 22/22 lossless 3504x2190 UI frames clean).
@@ -84,6 +113,8 @@ exclusively from this repository (`tools/build_gpu_addon.py` + `tools/pack.py`):
     `__TEXT_EXEC + __KLD <= 0xb90000` (with >300 KiB headroom),
     prelink `1` missing / `11` stubbed (0 regressions).
 - **Host Verification**:
-  - `python3 -B tools/test.py`: **66/66 targets PASS** (53/53 ASan+UBSan suites,
-    8/8 header syntax checks, 2/2 hygiene checks, `test_pack_and_codesign`,
-    `test_ext_disp_pack_guard`, and `check_camera_metallib`).
+  - `python3 -B tools/test.py`: **77/77 targets PASS** (58/58 driver ASan+UBSan
+    suites, 10/10 strict C11/C++17 header syntax checks, and 9/9 hygiene,
+    pack/codesign/guard, camera metallib, VPU VideoToolbox pack, and
+    `analyze_perf_trace` / `usb_perf_client` / `compare_ab_runs` `--self-test`
+    checks).

@@ -3,10 +3,10 @@
 This directory contains the freestanding XNU sensor hub, IMU, Hall folio, ambient-light color, and orientation synchronization drivers for the **Lenovo Xiaoxin Pad Pro 13 (TB376FC / Qualcomm SM8735P)**:
 
 - **ADSP QSH IMU & Sensor Hub (`imu/`)**:
-  - Pure-integer (`-mgeneral-regs-only`, 0 FP/SIMD) Qualcomm Sensor Hub (QSH) client over QRTR/QMI (`SNS_CLIENT_SVC 0x190`), FastRPC `sensorspd` SMQ/Meta codec + `apps_std` virtual sensor registry FS (`135` calibration files), ST LSM6DSV accelerometer/gyroscope (`-x,-y,+z` TB376FC axes), STK6B9x ambient-light sensor, BU52053NVX Hall sensor, 4-way orientation hysteresis filter, and S2Idle `0 Hz` indefinite park with GLINK pause/resume (`Tb376fcImu.{h,cpp}`, `Tb376fcImu*.h`).
+  - Pure-integer (`-mgeneral-regs-only`, 0 FP/SIMD) Qualcomm Sensor Hub (QSH) client over QRTR/QMI (`SNS_CLIENT_SVC 0x190`), FastRPC `sensorspd` SMQ/Meta codec + `apps_std` virtual sensor registry FS (`135` calibration files), ST LSM6DSV accelerometer/gyroscope (`-x,-y,+z` TB376FC axes), STK6B9x ambient-light sensor, BU52053NVX Hall sensor, 4-way orientation hysteresis filter, throttled diagnostic IORegistry (`20 Hz -> 1 Hz` steady-state, immediate on orientation change/initial samples/`SW_INJECT`) & live-QSH DRI GPIO 136 (`50 Hz -> 1 Hz`) polling, and S2Idle `0 Hz` indefinite park with GLINK pause/resume (`Tb376fcImu.{h,cpp}`, `Tb376fcImu*.h`).
 
 - **IOHID Sensors, Hall Folio, ALS Color & Orientation Sync (`sensors/`)**:
-  - `Tb376fcSensorsAndPeripherals.{h,cpp}`: Read-only GPIO 135 Hall folio state machine with cover-open wake reliability, `0 Hz` indefinite S2Idle park, boot-flat orientation resolution, post-SpringBoard `0x69 -> targetOrient` orientation sync, Apple vendor accelerometer (`0xFF0C`), and pogo keyboard/trackpad bridge.
+  - `Tb376fcSensorsAndPeripherals.{h,cpp}`: Read-only GPIO 135 Hall folio state machine with cover-open wake reliability, `0 Hz` indefinite S2Idle park, boot-flat orientation resolution, post-SpringBoard `0x69 -> targetOrient` orientation sync, gated QSH HID2 IORegistry telemetry writes (ALS, orientation change, or initial live publish), Apple vendor accelerometer (`0xFF0C`), and pogo keyboard/trackpad bridge.
   - `Tb376fcAlsColor.h`: Pure-integer CIE XYZ (`mLux -> f64` bit encoding) ambient-light color bridge for True Tone / auto-brightness.
   - `Tb376fcNetworkStackUserClient.cpp`: Companion network-stack user client bridge.
 
@@ -23,7 +23,7 @@ From the repository root (all 3 standalone suites compile with `-Wall -Wextra -W
 IMU=drivers/sensors/imu
 SEN=drivers/sensors/sensors
 
-# 1. QSH IMU, FastRPC sensorspd, orientation hysteresis, ALS & Hall QSH (12 suites)
+# 1. QSH IMU, FastRPC sensorspd, orientation hysteresis, ALS, Hall QSH & IORegistry throttling (13 suites)
 clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
   -DTB376FC_IMU_HOST_TEST=1 -I$IMU -I$SEN \
   $IMU/Tb376fcImu.cpp $IMU/test_imu.cpp -o /tmp/test_imu && /tmp/test_imu
@@ -32,7 +32,7 @@ clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
 clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
   -I$SEN $SEN/test_als_color.cpp -o /tmp/test_als_color && /tmp/test_als_color
 
-# 3. Hall RO, Cover-Open Wake, Boot-Flat & Post-SpringBoard Orientation Sync (11 suites)
+# 3. Hall RO, Cover-Open Wake, Boot-Flat, Orientation Sync & QSH Telemetry Gate (12 suites)
 clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
   -DTB376FC_HID2_HOST_TEST=1 -I$SEN \
   $SEN/Tb376fcSensorsAndPeripherals.cpp $SEN/test_sensors_peripherals.cpp \

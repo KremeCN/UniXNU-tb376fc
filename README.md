@@ -16,33 +16,82 @@ UniXNU checkout, Mesa checkout, iOS SDK, and user-supplied stock/device assets.
 ## Highlights
 
 - **14 freestanding arm64e kernel driver components** (`-mgeneral-regs-only
-  -fno-builtin -fno-stack-protector -Os`): Adreno 825 GPU KMD + GMU HFI/IFPC
-  (0 Hz S2Idle park), 120 Hz ProMotion DPU display + 4K60 DisplayPort Alt-Mode +
-  DP Audio, Spectra CAMSS dual-sensor camera, quad AW88461 speaker audio +
-  WCD939x dual-mic capture via ADSP/AudioReach SPF, WCN7750 Wi-Fi 7 +
-  Bluetooth/BLE HID/SCO, DWC3 USB device/OTG host/CDC-NCM, UFS 4.0 storage +
-  persistent NVRAM/COW, SDHC microSD, Venus VPU H.264/HEVC decoder, PMK8550 SPMI
-  smart battery/backlight/RTC/keys, Novatek SPI 10-finger multi-touch + active
-  stylus + palm rejection, and QSH IMU/ALS/Hall sensors.
-- **Userspace graphics & camera stack**:
-  - `NativeAdrenoMetal` (Metal bridge + `patches/adreno-metal/0001..0016` +
-    iPadOS 27 shim) and Mesa Freedreno Turnip (`patches/turnip/0001..0004`)
-    built by `tools/build_gpu_addon.py` with 4K Mach-O signing and 2x bit-exact
-    determinism verification.
-  - `UVCAssistant` (`CMIOExtensionProvider`, Adreno 825 Metal GPU ISP for both
-    `420v` and `420f` full-range streams with reproducible AIR64 metallib
-    generation) and `H6ISP.mediacapture` (photo + H.264 `.mov` video capture for
+  -fno-builtin -fno-stack-protector -Os`): Adreno 825 GPU KMD with
+  dependency-preserving priority scheduler, LLCC scanout caching, cool 120 Hz
+  DCVS with smooth warm-band `OPP 7 (873 MHz)` / `OPP 6 (763 MHz)` thermal
+  stair-stepping (`< 85 C` hard safety rail), utility-priority (`pri=20`)
+  touch-deferred pool scrubber, and GMU HFI/IFPC (0 Hz S2Idle park); 120 Hz
+  ProMotion DPU display with instant first-touch `60 -> 120 Hz` ramp,
+  per-surface pacing, XNU timer-slop pre-compensation & frame-rollover latch
+  guard + 4K60 DisplayPort Alt-Mode (DisplayID parsing, dual-LM clock scaling,
+  external DP LLCC scanout parity, deduplicated hot-unplug, gated
+  `tb376fc-dp-max-hz`) + DP Audio; Spectra CAMSS rear OV13B10 4K (`3840x2160`)
+  + GT9772 VCM CAF, OOM-safe live format-switch rollback, clean S2Idle
+  sleep-abort, and front camera; quad AW88461 speaker audio (partial Phase-1
+  `PWDN` rollback, idle SPF quiesce) + WCD939x dual-mic capture (dedicated
+  Audio RPMh stream hold) via ADSP/AudioReach SPF; WCN7750 Wi-Fi 7 (with
+  active-touch background RF scan deferral) + hardened Bluetooth/BLE HID/SCO;
+  hardened DWC3 USB device/OTG host/dock/CDC-NCM; UFS 4.0 storage + persistent
+  NVRAM/COW; SDHC microSD; Iris 3.3 / Venus VPU hardware H.264/HEVC decoder
+  (`576 MHz` Lucid Evo PLL, dynamic scratch sizing, `1920x1080` HFI crop
+  offsets, 16-slot multi-frame DPB reuse); PMK8550 SPMI smart battery
+  (coalesced `IOPMPowerSource::updateStatus()`)/backlight/RTC/keys + calibrated
+  cool asymmetric EPSS governor with warm-band Eff-core avoidance; Novatek SPI
+  10-finger multi-touch + active stylus + palm rejection + lock-free ProMotion
+  touch boost + 120.00 Hz deadline-paced touch benchmark profiles; and QSH
+  IMU/ALS/Hall sensors with throttled diagnostic IORegistry churn.
+- **Userspace graphics, camera & video stack**:
+  - `NativeAdrenoMetal` (Metal bridge + `patches/adreno-metal/0001..0018` +
+    iPadOS 27 shim, with RB0-ordered sync policy, prod Mach-trap scrub,
+    `128`-slot / `288 MiB` RenderServer held-import fast path, deferred
+    alias-VA FFI, zero-ARC `@package _commandBuffer` + 256-slot `OwnMemo`,
+    encoder hot-path dedup, Rust dependency batching, and async RenderServer
+    encoding default) and Mesa Freedreno Turnip (`patches/turnip/0001..0006`,
+    with NoBin GMEM policy, A825 `AVOID_CCU` Depth-CCU clamp [`992 KiB`] + O(1)
+    tiling reuse, `StoreDontCare`, `TILE6_3+UBWC 5.0`, FP16 + vector
+    fragment-output lowering, single-reap monotonic FIFO fence pruning, and
+    mode-aware BO cache) built by `tools/build_gpu_addon.py` with 4K Mach-O
+    signing and 2x bit-exact determinism verification.
+  - `UVCAssistant` (`CMIOExtensionProvider`, 12x faster Adreno 825 Metal GPU ISP
+    demosaic for `420v` and `420f`, rear 4K `3840x2160` + BT.709 color metadata
+    + GT9772 VCM CAF, OOM-safe live format switching, reproducible AIR64
+    metallib) and `H6ISP.mediacapture` (photo + H.264 `.mov` video capture for
     rear and front sensors) built from `drivers/camera/`.
-- **Zero-legacy standalone build, CI & packaging**:
-  - `tools/test.py` runs **66 host verification targets** (53 ASan+UBSan C/C++
-    driver & XNU helper test suites, 8 strict C11/C++17 header syntax checks, 2
-    repository hygiene checks, 2 pack/codesign/guard verifiers, and 1 camera
-    metallib reproducibility check), enforced continuously by
+  - `H8.videodecoder` (`drivers/video/vt/`): live-verified iPadOS 27
+    `VideoToolbox` hardware H.264/HEVC decoder plug-in backed by the `576 MHz`
+    Qualcomm Iris 3.3 VPU (`auto=(1,1) hw=1 iosurf=1`, synchronous teardown on
+    `VTDecompressionSessionInvalidate`, 10-frame sequential IDR+9P at
+    `6.44 ms/frame` [`~155 FPS`], `1920x1080` Main CABAC with exact display
+    crop [`23.45 ms`], 8-bit Main HEVC [`9.81 ms`], 0 leaks, 0 SMMU faults).
+- **Verified 120 Hz smoothness & reliability**:
+  - On-silicon `PRF1` profiling shows `HOME_SWIPE` Active-Gesture
+    **`103.90 FPS`** (`P50 8.34 ms`, `P99 16.77 ms`, `1% Low 24.60`, `GPU P95
+    3.01 ms`, `Latch P95 2.10 ms`), `CONTROL_CENTER` **`51.37 FPS`** (`1% Low
+    23.21`, `P95 33.34 ms`), `TODAY_VIEW` **`57.05 FPS`** (`P50 8.40 ms`, 120 Hz
+    median), warm Settings `VERTICAL_SCROLL` **`83.12 AG FPS`** (`OPP 7/6` =
+    `75.1%`, `OPP 5` cut `76.8% -> 4.1%`; cold scroll `102.5–102.8 FPS`),
+    `backboardd` A720-Big residency **`93.2%`** (Eff-core leakage down 4.5x to
+    `2.2–3.0%`), `0x7102` CPU cache-flush traffic **`-99%`**, instant
+    first-touch `60 -> 120 Hz` ProMotion ramp (`rsn=1 sk=0 uf=(0,0)`), and DPU
+    `>= 80`-line latch overshoots **`18.6% -> 0.00%`** — sustained across a
+    10-minute 6x thermal soak (`27,811` submits / `24,678` flips, `0` hangs,
+    `0` leaks) and `13/13` lossless `FBCAP001` `3504x2190` visual regression
+    frames (`mismatch=0`).
+- **Zero-legacy standalone build, CI, diagnostics & packaging**:
+  - `tools/test.py` runs **77 host verification targets** (58 ASan+UBSan C/C++
+    driver & XNU helper test suites, 10 strict C11/C++17 header syntax checks,
+    and 9 hygiene, pack/codesign/guard, camera metallib, VPU VideoToolbox pack,
+    and trace-tooling (`analyze_perf_trace`, `usb_perf_client`,
+    `compare_ab_runs`) self-test checks), enforced continuously by
     `.github/workflows/ci.yml`.
   - `tools/build.py` cross-compiles all 17 components (14 kernel archives +
-    `camera-ext` + `gpu-metal-shim` + `vpu-vt`, 19 artifacts, 96 TUs) and
+    `camera-ext` + `gpu-metal-shim` + `vpu-vt`, 19 artifacts, 97 TUs) and
     enforces 0 FP/SIMD, 0 `dc zva`, 0 stack-protector imports, and 0
     `__mod_init_func` sections.
+  - `tools/perf/` (`analyze_perf_trace.py`, `usb_perf_client.py`,
+    `compare_ab_runs.py`) pulls and analyzes binary `PRF1` kernel traces when
+    enabled via diagnostic-only `tb376fc-perf-trace=1` (0 RAM when disabled,
+    explicitly forbidden in `--mode prod`).
   - `tools/pack.py` applies all 22 XNU patches, generates 5-family `24A446`
     arm64e PAC ABI bindings, links and prelinks the kernel fileset, and packs a
     deterministic Android v4 `boot.img` with strict `--mode prod` vs
@@ -51,7 +100,7 @@ UniXNU checkout, Mesa checkout, iOS SDK, and user-supplied stock/device assets.
 ## Quick Start
 
 ```bash
-# 1. Run all 66 host verification targets (53 ASan+UBSan suites + headers + tools + hygiene)
+# 1. Run all 77 host verification targets (58 ASan+UBSan suites + 10 headers + 9 hygiene/tooling checks)
 python3 -B tools/test.py
 
 # 2. Run repository hygiene & binary-blob check standalone
@@ -114,16 +163,17 @@ external asset contracts, and `--mode verify` usage.
 |---|---|
 | `drivers/audio/` | Quad AW88461 speakers, ADSP/SPF/GPR audio, WCD939x dual-mic capture ([README](drivers/audio/README.md)) |
 | `drivers/camera/` | Qualcomm Spectra CAMSS kernel driver, `UVCAssistant` CMIO extension, `H6ISP` shim ([README](drivers/camera/README.md)) |
-| `drivers/common/` | Shared QCOM IPC/SMMU/PAS bridge, late `OSMetaClass` registration, `IOAudio2Device` ABI, standby coordination ([README](drivers/common/README.md)) |
-| `drivers/connectivity/` | WCN7750 Wi-Fi 7, Bluetooth/BLE HID/SCO, DWC3 USB device/OTG/CDC-NCM, microSD ([README](drivers/connectivity/README.md)) |
-| `drivers/display/` | DPU 120 Hz ProMotion internal display, ULPS, color pipeline, DP Alt-Mode & DP Audio ([README](drivers/display/README.md)) |
-| `drivers/gpu/` | Adreno 825 KMD, GMU HFI/IFPC, `NativeAdrenoPool`, iPadOS 27 Metal shim & tests ([README](drivers/gpu/README.md)) |
-| `drivers/input/` | Novatek SPI touch + active stylus + LPWG tap-to-wake, SPMI power/volume keys ([README](drivers/input/README.md)) |
-| `drivers/power/` | PMK8550 smart battery, dual-DSI backlight, RTC, EPSS governor, Venus VPU decoder ([README](drivers/power/README.md)) |
+| `drivers/common/` | Shared QCOM IPC/SMMU/PAS bridge, late `OSMetaClass` registration, `IOAudio2Device` ABI, opt-in `PRF1` PerfTrace ring, standby coordination ([README](drivers/common/README.md)) |
+| `drivers/connectivity/` | WCN7750 Wi-Fi 7, Bluetooth/BLE HID/SCO, DWC3 USB device/OTG/dock/CDC-NCM, microSD ([README](drivers/connectivity/README.md)) |
+| `drivers/display/` | DPU 120 Hz ProMotion internal display, pacing, ULPS, color pipeline, DP Alt-Mode & DP Audio ([README](drivers/display/README.md)) |
+| `drivers/gpu/` | Adreno 825 KMD, priority scheduler, GMU HFI/IFPC, `NativeAdrenoPool`, iPadOS 27 Metal shim & tests ([README](drivers/gpu/README.md)) |
+| `drivers/input/` | Novatek SPI touch + active stylus + LPWG tap-to-wake + 120 Hz touch benchmark gestures, SPMI power/volume keys ([README](drivers/input/README.md)) |
+| `drivers/power/` | PMK8550 smart battery, dual-DSI backlight, RTC, calibrated EPSS governor, Iris 3.3 / Venus VPU decoder ([README](drivers/power/README.md)) |
 | `drivers/sensors/` | QSH IMU (accel/gyro), ALS/color sensor, Hall smart-cover wake, peripheral helpers ([README](drivers/sensors/README.md)) |
 | `drivers/storage/` | UFS 4.0 RO/RW storage, persistent NVRAM & COW store, verified block & memory helpers ([README](drivers/storage/README.md)) |
+| `drivers/video/vt/` | iPadOS 27 `H8.videodecoder` `VideoToolbox` hardware H.264/HEVC decoder plug-in & probe CLI ([README](drivers/video/vt/README.md)) |
 | `patches/` | Clean `--fuzz=0` upstream patches for XNU, UniXNU, AdrenoMetal, Turnip, and Metal2Vulkan ([README](patches/README.md)) |
-| `tools/` | `test.py`, `check_hygiene.py`, `build.py`, `build_gpu_addon.py`, `pack.py`, `abi_gen.py`, `codesign4k.py`, `retained_emit.py`, `boot_stub/`, `abi/`, `policies/` |
+| `tools/` | `test.py`, `check_hygiene.py`, `build.py`, `build_gpu_addon.py`, `pack.py`, `abi_gen.py`, `codesign4k.py`, `retained_emit.py`, `perf/` (`analyze_perf_trace.py`, `usb_perf_client.py`, `compare_ab_runs.py`), `boot_stub/`, `abi/`, `policies/` |
 | `tests/` | Hygiene scanner tests (`test_check_hygiene.py`), pack/codesign tests (`test_pack_and_codesign.py`), and ISO C11 XNU helper tests (`test_warm_ls_stamp.c`, `test_psci_deep_idle.c`, `test_native_swap_guard.c`) |
 
 ## External Assets & Legal Notice
