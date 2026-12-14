@@ -181,6 +181,17 @@ def _build_registry() -> list[SuiteSpec]:
             header_code='#include "Tb376fcPerfTrace.h"\nuint32_t perf_cxx_ok() { return TB376FC_PERF_TRACE_MAGIC; }\n',
         ),
         SuiteSpec(
+            name="headers_dpu_scaler_c11",
+            subsystem="headers",
+            kind="header",
+            description="Tb376fcDpuScaler.h ISO C11 -pedantic",
+            lang="c",
+            std="c11",
+            pedantic=True,
+            includes=("drivers/display/dpu",),
+            header_code='#include "Tb376fcDpuScaler.h"\nuint32_t dpu_scaler_c11_ok(void) { return TB376FC_DPU_SCALER_MODE1_WIDTH; }\n',
+        ),
+        SuiteSpec(
             name="headers_ufs_storage_c11",
             subsystem="headers",
             kind="header",
@@ -696,7 +707,15 @@ def _build_registry() -> list[SuiteSpec]:
             ),
         ),
 
-        # --- Display / DPU (6 suites) ---
+        # --- Display / DPU (7 suites) ---
+        SuiteSpec(
+            name="test_dpu_scaler",
+            subsystem="display/dpu",
+            kind="test",
+            description="SM8735P DPU QSEED4 2560x1600/2880x1800 hardware scaling & snapshot/restore (4 suites)",
+            includes=("drivers/display/dpu",),
+            sources=("drivers/display/dpu/test_dpu_scaler.cpp",),
+        ),
         SuiteSpec(
             name="test_dpu_pacing",
             subsystem="display/dpu",

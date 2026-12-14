@@ -70,6 +70,7 @@ extern volatile uint32_t tb376fc_dfps_uflow1 __attribute__((weak_import));
 extern volatile uint32_t tb376fc_nld_refresh_props_ok __attribute__((weak_import));
 extern volatile uint32_t tb376fc_nld_refresh_attr_calls __attribute__((weak_import));
 extern volatile uint32_t tb376fc_nld_vsync_ticks __attribute__((weak_import));
+extern void tb376fc_dpu_scaler_log_status(void) __attribute__((weak_import));
 static volatile uint32_t gA825DispSigStubHits = 0u;
 extern "C" __attribute__((weak)) void tb376fc_display_gpu_fence_signal(uint32_t retired) {
     (void)retired;
@@ -633,6 +634,9 @@ static void addonWatchEntry(void *, int) {
                   wt, avgW, native_legacy_direct[11], native_legacy_direct[13], native_legacy_direct[12],
                   native_legacy_formats[5], native_legacy_formats[6] + native_legacy_formats[7],
                   native_legacy_formats[8] + native_legacy_formats[9], fsr);
+            if ((i == 0u || i == 2u) && &tb376fc_dpu_scaler_log_status) {
+                tb376fc_dpu_scaler_log_status();
+            }
         }
         uint64_t zeroNs = 0ull;
         absolutetime_to_nanoseconds(__atomic_load_n(&native_adreno_pool_zero[0], __ATOMIC_RELAXED), &zeroNs);

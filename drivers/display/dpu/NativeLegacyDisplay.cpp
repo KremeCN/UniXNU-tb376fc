@@ -33,6 +33,7 @@
 #include "Tb376fcProMotion.h"
 #include "Tb376fcDispUlps.h"
 #include "Tb376fcDispPacing.h"
+#include "Tb376fcDpuScaler.h"
 extern "C" {
 extern volatile uint32_t tb376fc_s2idle_current_state __attribute__((weak_import));
 extern volatile uint32_t native_touch_seq __attribute__((weak_import));
@@ -114,6 +115,57 @@ static uint32_t gFbCapArmFlip2 = 0u;
 static volatile uint32_t gFbCapInitBusy = 0u;
 static uint32_t gDirectPendingStride = 0u;
 static bool gDirectDeferredBootFlip = false;
+// DPU QSEED4 scaler state (file-scope POD: 0 impact on NativeLegacyDisplay C2 ABI!)
+static Tb376fcDpuScalerState gTb376fcDpuScaler = {};
+struct Tb376fcDpuScalerMmioCtx {
+    volatile uint32_t *mdp;
+};
+static uint32_t tb376fcDpuScalerMmioRead32(void *ctx, uint32_t mdpOff) {
+    auto *m = static_cast<Tb376fcDpuScalerMmioCtx *>(ctx);
+    const uint32_t v = m->mdp[mdpOff / 4u];
+    __asm__ volatile("dsb ld" ::: "memory");
+    return v;
+}
+static void tb376fcDpuScalerMmioWrite32(void *ctx, uint32_t mdpOff, uint32_t val) {
+    auto *m = static_cast<Tb376fcDpuScalerMmioCtx *>(ctx);
+    m->mdp[mdpOff / 4u] = val;
+}
+extern "C" void tb376fc_dpu_scaler_log_status(void) {
+    const Tb376fcDpuScalerState &s = gTb376fcDpuScaler;
+    if (s.req_mode == 0u && !s.plan.enabled) return;
+    IOLog("[tb376fc-dpu-scale] status req=%u en=%u snap=%u st=%u stage=%u fail=(p%u,0x%x) dim=%ux%u->%ux%u prog=(%u,%u) "
+          "v0=(ss=0x%x sxy=0x%x os=0x%x oxy=0x%x fmt=0x%x op=0x%x qv=0x%x qop=0x%x) "
+          "v1=(ss=0x%x sxy=0x%x os=0x%x oxy=0x%x fmt=0x%x op=0x%x qv=0x%x qop=0x%x)\n",
+          static_cast<unsigned>(s.req_mode),
+          s.plan.enabled ? 1u : 0u,
+          s.snapshot_valid ? 1u : 0u,
+          static_cast<unsigned>(s.hw_state),
+          static_cast<unsigned>(s.diag_stage),
+          static_cast<unsigned>(s.diag_fail_pipe),
+          static_cast<unsigned>(s.diag_fail_mask),
+          static_cast<unsigned>(s.plan.src_w),
+          static_cast<unsigned>(s.plan.src_h),
+          static_cast<unsigned>(s.plan.dst_w),
+          static_cast<unsigned>(s.plan.dst_h),
+          static_cast<unsigned>(s.programs_scaled),
+          static_cast<unsigned>(s.programs_native),
+          static_cast<unsigned>(s.abl_snap[0].src_size),
+          static_cast<unsigned>(s.abl_snap[0].src_xy),
+          static_cast<unsigned>(s.abl_snap[0].out_size),
+          static_cast<unsigned>(s.abl_snap[0].out_xy),
+          static_cast<unsigned>(s.abl_snap[0].src_format),
+          static_cast<unsigned>(s.abl_snap[0].src_op_mode),
+          static_cast<unsigned>(s.abl_snap[0].qseed_hw_version),
+          static_cast<unsigned>(s.abl_snap[0].qseed_op_mode),
+          static_cast<unsigned>(s.abl_snap[1].src_size),
+          static_cast<unsigned>(s.abl_snap[1].src_xy),
+          static_cast<unsigned>(s.abl_snap[1].out_size),
+          static_cast<unsigned>(s.abl_snap[1].out_xy),
+          static_cast<unsigned>(s.abl_snap[1].src_format),
+          static_cast<unsigned>(s.abl_snap[1].src_op_mode),
+          static_cast<unsigned>(s.abl_snap[1].qseed_hw_version),
+          static_cast<unsigned>(s.abl_snap[1].qseed_op_mode));
+}
 // Respring / sleep-wake reconciliation state (file-scope: 0 impact on NativeLegacyDisplay C2 size!)
 static uint64_t gTb376fcLastPowerOffNs = 0ull;
 static uint32_t gTb376fcClientOpenedSinceSleep = 0u;
@@ -3209,7 +3261,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     void maybeUnsquashBootLogoMapping() {
         if(bootLogoDone || !bootMapping || !bootMapping->getVirtualAddress())return;
         PE_Video video={};uint32_t w=0,h=0;getDisplayDimensions(&w,&h);
-        if(tb376fcNldCurrentConsole(&video) || video.v_width!=w || video.v_height!=h)return;
+        if(tb376fcNldCurrentConsole(&video) ||
+           !tb376fc_dpu_scaler_validate_pe_video(&gTb376fcDpuScaler,w,h,
+               static_cast<uint32_t>(video.v_width),static_cast<uint32_t>(video.v_height)))return;
         unsquashBootLogoBuffer(reinterpret_cast<uint8_t *>(bootMapping->getVirtualAddress()),bootMapping->getLength(),video.v_rowBytes,w,h,this,false);
     }
     void promotePendingToShownScanout() {
@@ -3219,11 +3273,21 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         scanoutPendingSurf=nullptr;
         scanoutPendingSlot=-1;
     }
+    void failClosedDpuScaler(const char *reason) {
+        if(!gTb376fcDpuScaler.plan.enabled)return;
+        const uint32_t physW=gTb376fcDpuScaler.plan.dst_w;
+        const uint32_t physH=gTb376fcDpuScaler.plan.dst_h;
+        gTb376fcDpuScaler.diag_stage=3u;
+        tb376fc_dpu_scaler_disable(&gTb376fcDpuScaler);
+        if(physW>0u && physH>0u)installBootDimensions(physW,physH);
+        IOLog("[tb376fc-dpu-scale] FAIL-CLOSED (%s) -> native %ux%u\n",
+              reason?reason:"?",static_cast<unsigned>(physW),static_cast<unsigned>(physH));
+    }
     void startDirect() {
         scanoutShownSlot=-1;scanoutPendingSlot=-1;earlyFenceSlot=-1;
         unsigned mode=0;PE_parse_boot_argn("dpu-scanout",&mode,sizeof(mode));
-        if(mode<2 || !primary)return;
-        if(!tb376fcDpuDirectInit())return;
+        if(mode<2 || !primary){failClosedDpuScaler("direct-off");return;}
+        if(!tb376fcDpuDirectInit()){failClosedDpuScaler("smmu-init");return;}
         IODeviceMemory *memory=IODeviceMemory::withRange(0xae01000,0x8f000);
         mdpMap=memory?memory->map(kIOMapAnywhere|kIOMapInhibitCache):nullptr;
         if(memory)memory->release();
@@ -3234,6 +3298,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(!mdpMap || !directPages || !latchTimer || !fenceTimer || loop->addEventSource(fenceTimer)!=kIOReturnSuccess || loop->addEventSource(latchTimer)!=kIOReturnSuccess) {
             OSSafeReleaseNULL(mdpMap);OSSafeReleaseNULL(latchTimer);OSSafeReleaseNULL(fenceTimer);
             if(directPages){IOFreeData(directPages,8192*sizeof(uint64_t));directPages=nullptr;}
+            failClosedDpuScaler("direct-alloc");
             return;
         }
         fenceWakeSource=IOInterruptEventSource::interruptEventSource(this,&NativeLegacyDisplay::fenceWakeFired);
@@ -3244,6 +3309,29 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             } else {OSSafeReleaseNULL(fenceWakeSource);}
         }
         mdp=reinterpret_cast<volatile uint32_t *>(mdpMap->getVirtualAddress());
+        if(gTb376fcDpuScaler.plan.enabled) {
+            const uint32_t physW=gTb376fcDpuScaler.plan.dst_w;
+            const uint32_t physH=gTb376fcDpuScaler.plan.dst_h;
+            Tb376fcDpuScalerMmioCtx mctx={mdp};
+            const Tb376fcDpuScalerMmioOps sops={&mctx,tb376fcDpuScalerMmioRead32,tb376fcDpuScalerMmioWrite32};
+            if(!tb376fc_dpu_scaler_capture_snapshot(&gTb376fcDpuScaler,&sops)) {
+                if(physW>0u && physH>0u)installBootDimensions(physW,physH);
+                IOLog("[tb376fc-dpu-scale] FAIL-CLOSED (snapshot) -> native %ux%u\n",
+                      static_cast<unsigned>(physW),static_cast<unsigned>(physH));
+            } else {
+                IOLog("[tb376fc-dpu-scale] READY mode=%u %ux%u->%ux%u step=0x%x op=(0x%x,0x%x) qver=(0x%x,0x%x)\n",
+                      static_cast<unsigned>(gTb376fcDpuScaler.plan.mode),
+                      static_cast<unsigned>(gTb376fcDpuScaler.plan.src_w),
+                      static_cast<unsigned>(gTb376fcDpuScaler.plan.src_h),
+                      static_cast<unsigned>(gTb376fcDpuScaler.plan.dst_w),
+                      static_cast<unsigned>(gTb376fcDpuScaler.plan.dst_h),
+                      static_cast<unsigned>(gTb376fcDpuScaler.plan.phase_step_h),
+                      static_cast<unsigned>(gTb376fcDpuScaler.pipe_op_mode_scaled[0]),
+                      static_cast<unsigned>(gTb376fcDpuScaler.pipe_op_mode_scaled[1]),
+                      static_cast<unsigned>(gTb376fcDpuScaler.abl_snap[0].qseed_hw_version),
+                      static_cast<unsigned>(gTb376fcDpuScaler.abl_snap[1].qseed_hw_version));
+            }
+        }
         unsigned lockArg=1u;PE_parse_boot_argn("tb376fc-vsync-lock",&lockArg,sizeof(lockArg));
         vsyncLockOn=(lockArg!=0u);
         int32_t phaseArg=0;PE_parse_boot_argn("tb376fc-vsync-phase-us",&phaseArg,sizeof(phaseArg));
@@ -3332,46 +3420,66 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(!directOn || directBoot || shownSlot<0 || !bootMapping || !shownStride)return;
         IOMemoryDescriptor *source=directSlots[shownSlot].memory;
         PE_Video video={};uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
-        if(!source || tb376fcNldCurrentConsole(&video) || video.v_baseAddr!=bootMapping->getPhysicalAddress() || video.v_width!=width || video.v_height!=height)return;
+        if(!source || tb376fcNldCurrentConsole(&video) || video.v_baseAddr!=bootMapping->getPhysicalAddress() ||
+           !tb376fc_dpu_scaler_validate_pe_video(&gTb376fcDpuScaler,width,height,
+               static_cast<uint32_t>(video.v_width),static_cast<uint32_t>(video.v_height)) ||
+           video.v_rowBytes<uint64_t(width)*4ull)return;
         uint8_t *out=reinterpret_cast<uint8_t *>(bootMapping->getVirtualAddress());
         for(uint32_t y=0;y<height && uint64_t(y+1)*video.v_rowBytes<=bootMapping->getLength();++y)
             if(source->readBytes(uint64_t(y)*shownStride,out+uint64_t(y)*video.v_rowBytes,uint64_t(width)*4)!=uint64_t(width)*4)return;
     }
     // VBlank pacing guard (curLine >= hwVtotal - 24 = 82 us,
     // strictly inside <= 100 us spin cap with IRQs enabled) + IRQ-masked atomic VIG0/VIG1/CTL_FLUSH.
+    struct FlipCtx {
+        NativeLegacyDisplay *self;
+        bool wantScaled;
+    };
     static bool flipReadCounters(void *ctx,uint32_t *outFrame,uint32_t *outLine) {
-        return static_cast<NativeLegacyDisplay *>(ctx)->readHwDpuCounters(outFrame,outLine);
+        return static_cast<FlipCtx *>(ctx)->self->readHwDpuCounters(outFrame,outLine);
     }
     static uint64_t flipNowUs(void *) {return nowUs();}
     static void flipDelayUs(void *,uint32_t us) {IODelay(us);}
     static uint32_t flipIrqMask(void *) {return static_cast<uint32_t>(ml_set_interrupts_enabled(FALSE));}
     static void flipIrqRestore(void *,uint32_t prevIrq) {(void)ml_set_interrupts_enabled(prevIrq?TRUE:FALSE);}
     static uint32_t flipReadFrame(void *ctx) {
-        auto *self=static_cast<NativeLegacyDisplay *>(ctx);
+        auto *self=static_cast<FlipCtx *>(ctx)->self;
         if(!self->mdp)return 0u;
         const uint32_t v=self->mdp[kIntf1FrameCount/4];
         __asm__ volatile("dsb ld" ::: "memory");
         return v;
     }
     static void flipWriteVig0(void *ctx,uint32_t iova,uint32_t stride) {
-        auto *self=static_cast<NativeLegacyDisplay *>(ctx);
+        auto *fc=static_cast<FlipCtx *>(ctx);
+        auto *self=fc->self;
         self->mdp[(kVig[0]+0x14)/4]=iova;
         self->mdp[(kVig[0]+0x24)/4]=stride&0xffffu;
+        if(gTb376fcDpuScaler.plan.enabled) {
+            Tb376fcDpuScalerMmioCtx mctx={self->mdp};
+            const Tb376fcDpuScalerMmioOps sops={&mctx,tb376fcDpuScalerMmioRead32,tb376fcDpuScalerMmioWrite32};
+            (void)tb376fc_dpu_scaler_program_pipe(&gTb376fcDpuScaler,&sops,0u,fc->wantScaled);
+        }
     }
     static void flipWriteVig1(void *ctx,uint32_t iova,uint32_t stride) {
-        auto *self=static_cast<NativeLegacyDisplay *>(ctx);
+        auto *fc=static_cast<FlipCtx *>(ctx);
+        auto *self=fc->self;
         self->mdp[(kVig[1]+0x14)/4]=iova;
         self->mdp[(kVig[1]+0x24)/4]=stride&0xffffu;
+        if(gTb376fcDpuScaler.plan.enabled) {
+            Tb376fcDpuScalerMmioCtx mctx={self->mdp};
+            const Tb376fcDpuScalerMmioOps sops={&mctx,tb376fcDpuScalerMmioRead32,tb376fcDpuScalerMmioWrite32};
+            (void)tb376fc_dpu_scaler_program_pipe(&gTb376fcDpuScaler,&sops,1u,fc->wantScaled);
+        }
     }
     static void flipWriteCtlFlush(void *ctx,uint32_t mask) {
-        auto *self=static_cast<NativeLegacyDisplay *>(ctx);
-        self->mdp[kCtlFlush/4]=mask;
+        auto *fc=static_cast<FlipCtx *>(ctx);
+        fc->self->mdp[kCtlFlush/4]=mask;
     }
-    void flip(uint32_t iova,uint32_t stride,uint32_t *outPreFrame=nullptr) {
+    void flip(uint32_t iova,uint32_t stride,uint32_t *outPreFrame=nullptr,bool wantScaled=false) {
         gDirectPendingStride=stride;
         if(!mdp) {if(outPreFrame)*outPreFrame=0u;return;}
+        FlipCtx fctx={this,wantScaled && gTb376fcDpuScaler.plan.enabled};
         const Tb376fcDispFlipOps ops={
-            this,
+            &fctx,
             flipReadCounters,
             flipNowUs,
             flipDelayUs,
@@ -3388,6 +3496,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             TB376FC_DISP_VBLANK_GUARD_LINES,
             TB376FC_DISP_VBLANK_SPIN_MAX_US,
             &diag);
+        if(gTb376fcDpuScaler.plan.enabled) {
+            tb376fc_dpu_scaler_commit_hw_state(&gTb376fcDpuScaler,fctx.wantScaled);
+        }
         if(diag.spun)tb376fc_disp_vblank_spins=tb376fc_disp_vblank_spins+1u;
         if(diag.timedOut)tb376fc_disp_vblank_timeouts=tb376fc_disp_vblank_timeouts+1u;
         gDispLastFlipVblankSpun=diag.spun;
@@ -3677,7 +3788,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                 if(directOn && slot>=0 && slot<int(kDirectSlots) && directSlots[slot].surface) {
                     if(!bootLogoDone){uint32_t w=0,h=0;getDisplayDimensions(&w,&h);maybeUnsquashBootLogoSurface(directSlots[slot].surface,directSlots[slot].memory,stride,w,h);}
                     native_legacy_swap_stage(1);
-                    flip(directSlots[slot].iova,stride,&latchPreFrame);directBoot=false;
+                    flip(directSlots[slot].iova,stride,&latchPreFrame,gTb376fcDpuScaler.plan.enabled);directBoot=false;
                     gDispSlotPacing[slot].lastFlippedFence=doneFence;
                     gDispSlotPacing[slot].hasLastFlippedFence=1u;
                     native_legacy_direct[0]=native_legacy_direct[0]+1;countFormat(5);stat(9);
@@ -3842,21 +3953,24 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     // Back to the boot loader's memory synchronously (used only during stop / timeout teardown).
     void directToBoot() {
         gDirectDeferredBootFlip=false;
-        if(!directOn || directBoot)return;
-        flip(kBootIova,kBootStride);directBoot=true;shownSlot=-1;
+        const bool needRestoreNative=tb376fc_dpu_scaler_needs_program(&gTb376fcDpuScaler,false);
+        if(!directOn || (directBoot && !needRestoreNative))return;
+        flip(kBootIova,kBootStride,nullptr,false);directBoot=true;shownSlot=-1;
         native_legacy_direct[8]=native_legacy_direct[8]+1;
         for(unsigned i=0u;i<150u && mdp && (mdp[kCtlFlush/4]&0x3u)!=0u;++i)IODelay(100);
         shownStride=kBootStride;
     }
     // Tear-free transition to off-screen kBootIova AFTER bootMapping pixels have finished rendering:
     // keeps scanoutShownSurf pinned until latchTick() confirms VSYNC latch.
-    void scheduleBootLatch(const OriginalLegacySwapRequest *request) {
+    void scheduleBootLatch(const OriginalLegacySwapRequest *request,bool wantScaled=false) {
         if(!directOn || !latchTimer || !isPanelHardwareAwake()) {
             finishTransfer(request,true);
             return;
         }
-        if(!directBoot) {
-            flip(kBootIova,kBootStride,&latchPreFrame);directBoot=true;
+        const bool effScaled=wantScaled && gTb376fcDpuScaler.plan.enabled;
+        const bool needModeFlip=tb376fc_dpu_scaler_needs_program(&gTb376fcDpuScaler,effScaled);
+        if(!directBoot || needModeFlip) {
+            flip(kBootIova,kBootStride,&latchPreFrame,effScaled);directBoot=true;
             native_legacy_direct[8]=native_legacy_direct[8]+1;
         } else {
             finishTransfer(request,true);
@@ -4215,6 +4329,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             NativeLegacyDisplay *self=static_cast<NativeLegacyDisplay *>(owner);
             self->vsyncPausedByPower=false;
             self->hwHaveLastSample=false;
+            tb376fc_dpu_scaler_invalidate_cache(&gTb376fcDpuScaler);
             if(gTb376fcDpuDfps.valid!=0u && gTb376fcDpuDfps.curHz>=30u && self->vsyncHz!=gTb376fcDpuDfps.curHz) {
                 uint32_t wf=0u,wln=0u;
                 (void)self->readHwDpuCounters(&wf,&wln);
@@ -4222,7 +4337,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             }
             if(gDirectDeferredBootFlip) {
                 gDirectDeferredBootFlip=false;
-                if(self->directOn && !self->directBoot && self->isPanelHardwareAwake()) {
+                if(self->directOn && self->isPanelHardwareAwake()) {
                     self->directToBoot();
                 }
                 self->releasePendingScanoutSurface();
@@ -4273,6 +4388,7 @@ public:
         gDispEarlyFenceSwapId=0u;gDispEarlyFenceSurfId=0u;gDispLastVsyncReportedTs=0ull;
         for(unsigned k=0u;k<kDirectSlots;++k)gDispSlotPacing[k]={};
         directToBoot();releasePendingScanoutSurface();releaseShownScanoutSurface();
+        tb376fc_dpu_scaler_disable(&gTb376fcDpuScaler);
         latchPending=false;latchRetired=false;latchRequest=nullptr;pendingSlot=-1;shownSlot=-1;
         if(fenceWakeSource){fenceWakeSource->disable();if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(fenceWakeSource);OSSafeReleaseNULL(fenceWakeSource);}
         if(fenceTimer){fenceTimer->cancelTimeout();if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(fenceTimer);OSSafeReleaseNULL(fenceTimer);}
@@ -4294,6 +4410,7 @@ public:
     static void restorePanelStateOnWake3A(void *owner) {
         auto *self = static_cast<NativeLegacyDisplay *>(owner);
         tb376fcDpuLlccReassertIfActive();
+        tb376fc_dpu_scaler_invalidate_cache(&gTb376fcDpuScaler);
         OriginalLegacyStateRequest request={0,1U,0,1U,1,{}};
         self->applyStateRequest(&request,false);
         __atomic_store_n(&tb376fc_display_panel_powered,1U,__ATOMIC_RELEASE);
@@ -4594,16 +4711,18 @@ public:
             // Validated blank swap (all layers disabled over black): solid-fill the actual GOP.
             PE_Video blank={};
             uint32_t bw=0,bh=0;getDisplayDimensions(&bw,&bh);
+            uint32_t physW=bw,physH=bh;
+            tb376fc_dpu_scaler_expected_phys_dims(&gTb376fcDpuScaler,bw,bh,&physW,&physH);
             uint64_t blankLength=(uint64_t)bw*bh*4;
             if(tb376fcNldCurrentConsole(&blank) || blank.v_baseAddr!=bootMapping->getPhysicalAddress() ||
-               blank.v_width!=bw || blank.v_height!=bh || blank.v_depth!=32 || blank.v_rotate ||
-               !native_legacy_surface_bounds(bw,bh,blank.v_rowBytes,bootMapping->getLength(),bootMapping->getLength())) {
+               blank.v_width!=physW || blank.v_height!=physH || blank.v_depth!=32 || blank.v_rotate ||
+               !native_legacy_surface_bounds(physW,physH,blank.v_rowBytes,bootMapping->getLength(),bootMapping->getLength())) {
                 native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;
             }
             if(!native_legacy_prepare_scanout()) {native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
-            const bool offscreenBlank=(directOn && !directBoot);
+            const bool offscreenBlank=directOn && (!directBoot || tb376fc_dpu_scaler_needs_program(&gTb376fcDpuScaler,false));
             if(!native_legacy_fill_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
-                bootMapping->getLength(),blank.v_rowBytes,bw,bh,0xff000000U)) {
+                bootMapping->getLength(),blank.v_rowBytes,physW,physH,0xff000000U)) {
                 native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
             }
             __asm__ volatile("dsb sy" ::: "memory");
@@ -4613,7 +4732,7 @@ public:
             stat(8);note(8,-1,request);
             {const uint32_t colors[4]={0xff000000U,0,0,0};const uint64_t counts[4]={(uint64_t)bw*bh,0,0,0};native_legacy_frame_colors_observed(colors,counts,0);}
             native_legacy_transfer_observed(kIOReturnSuccess,request,blankLength);
-            if(offscreenBlank)scheduleBootLatch(request);
+            if(offscreenBlank)scheduleBootLatch(request,false);
             else finishTransfer(request);
             return;
         }
@@ -4641,7 +4760,9 @@ public:
            native_legacy_surface_width(surface)<width || native_legacy_surface_height(surface)<height ||
            !nativeScanoutFormat(native_legacy_surface_format(surface),native_legacy_surface_planes(surface)) ||
            tb376fcNldCurrentConsole(&video) || video.v_baseAddr!=bootMapping->getPhysicalAddress() ||
-           video.v_width!=width || video.v_height!=height || video.v_depth!=32 || video.v_rotate ||
+           !tb376fc_dpu_scaler_validate_pe_video(&gTb376fcDpuScaler,width,height,
+               static_cast<uint32_t>(video.v_width),static_cast<uint32_t>(video.v_height)) ||
+           video.v_depth!=32 || video.v_rotate ||
            !native_legacy_surface_bounds(width,height,video.v_rowBytes,bootMapping->getLength(),bootMapping->getLength())) {
             native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;
         }
@@ -4714,7 +4835,7 @@ public:
                 const uint32_t surfId32=tb376fcDispCompactSurfaceId(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(surface)));
                 const uint32_t flipFence=fenceTarget;
                 native_legacy_swap_stage(1);
-                flip(directSlots[slot].iova,uint32_t(sourceStride),&latchPreFrame);directBoot=false;
+                flip(directSlots[slot].iova,uint32_t(sourceStride),&latchPreFrame,gTb376fcDpuScaler.plan.enabled);directBoot=false;
                 gDispSlotPacing[slot].lastFlippedFence=flipFence;
                 gDispSlotPacing[slot].hasLastFlippedFence=1u;
                 native_legacy_direct[0]=native_legacy_direct[0]+1;countFormat(5);
@@ -4757,7 +4878,8 @@ public:
         }
         recordDisp0SurfaceMeta(surface,width,height,uint32_t(sourceStride),native_legacy_surface_format(surface));
         // Keep current shownSlot on DPU while rendering RGhA/fallback into off-screen bootMapping; flip at VSYNC only after completion!
-        const bool offscreenBoot=(directOn && !directBoot);
+        const bool wantScaledBoot=gTb376fcDpuScaler.plan.enabled;
+        const bool offscreenBoot=directOn && (!directBoot || tb376fc_dpu_scaler_needs_program(&gTb376fcDpuScaler,wantScaledBoot));
         stat(7);note(7,-1,request);
         if(!gpuBypass && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {
             native_legacy_swap_stage(1);countFormat(half?7:6);
@@ -4788,7 +4910,7 @@ public:
             {uint64_t copyEnd;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyEnd));native_legacy_copy_timing_observed(copyEnd-copyStart,length);}
             shadowValid=false;OSSafeReleaseNULL(source);transferred=true;countFormat(9);
             native_legacy_transfer_observed(kIOReturnSuccess,request,length);
-            if(offscreenBoot)scheduleBootLatch(request);
+            if(offscreenBoot)scheduleBootLatch(request,wantScaledBoot);
             else finishTransfer(request);
             return;
         }
@@ -4831,7 +4953,7 @@ public:
         {uint64_t copyEnd;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyEnd));native_legacy_copy_timing_observed(copyEnd-copyStart,stored);}
         OSSafeReleaseNULL(source);transferred=true;countFormat(8);
         native_legacy_transfer_observed(kIOReturnSuccess,request,length);
-        if(offscreenBoot)scheduleBootLatch(request);
+        if(offscreenBoot)scheduleBootLatch(request,wantScaledBoot);
         else finishTransfer(request);
     }
     // The GPU client reported its copy (status 0) or lost it. Success retires the swap like a finished copy; anything else uses the CPU copy.
@@ -4852,7 +4974,7 @@ public:
         if(status==0) {
             if(!bootLogoDone)maybeUnsquashBootLogoMapping();
             native_legacy_transfer_observed(kIOReturnSuccess,request,gpuLength);
-            if(needBootFlip){scheduleBootLatch(request);return;}
+            if(needBootFlip){scheduleBootLatch(request,gTb376fcDpuScaler.plan.enabled);return;}
             finishTransfer(request,true);return;
         }
         native_legacy_gpu_fallback_observed(status);
@@ -4891,7 +5013,8 @@ public:
         __atomic_store_n(&gTb376fcFenceWaitArmed,0u,__ATOMIC_RELEASE);
         if(fenceTimer)fenceTimer->cancelTimeout();
         if(latchTimer)latchTimer->cancelTimeout();
-        if(directOn && !directBoot) {
+        const bool needRestoreNative=tb376fc_dpu_scaler_needs_program(&gTb376fcDpuScaler,false);
+        if(directOn && (!directBoot || needRestoreNative)) {
             if(isPanelHardwareAwake()) {
                 directToBoot();
                 releasePendingScanoutSurface();
@@ -5164,13 +5287,30 @@ public:
         bool valid=mapping->getVirtualAddress() && mapping->getPhysicalAddress()==video.v_baseAddr &&
                    mapping->getLength()==video.v_rowBytes*video.v_height;
         if(valid) {
-            installBootDimensions((uint32_t)video.v_width,(uint32_t)video.v_height);
+            const uint32_t physW=static_cast<uint32_t>(video.v_width);
+            const uint32_t physH=static_cast<uint32_t>(video.v_height);
+            unsigned forcePrimary=0;
+            PE_parse_boot_argn("offline-legacy-force-primary",&forcePrimary,sizeof(forcePrimary));
+            const bool isPrimary=(video.v_display==1) || (forcePrimary==1);
+            unsigned scaleArg=0u,scanoutArg=0u;
+            (void)PE_parse_boot_argn("tb376fc-dpu-scale",&scaleArg,sizeof(scaleArg));
+            (void)PE_parse_boot_argn("dpu-scanout",&scanoutArg,sizeof(scanoutArg));
+            const bool relocReady=(&tb376fc_dpu_relocate_status && tb376fc_dpu_relocate_status==0 &&
+                                   &tb376fc_dpu_relocated_iova && tb376fc_dpu_relocated_iova==0x80000000u);
+            const bool scalePlanned=tb376fc_dpu_scaler_state_init(
+                &gTb376fcDpuScaler,scaleArg,scanoutArg,isPrimary && relocReady,physW,physH);
+            const uint32_t logicalW=scalePlanned?gTb376fcDpuScaler.plan.src_w:physW;
+            const uint32_t logicalH=scalePlanned?gTb376fcDpuScaler.plan.src_h:physH;
+            if(scaleArg!=0u) {
+                IOLog("[tb376fc-dpu-scale] plan req=%u active=%u logical=%ux%u phys=%ux%u scanout=%u pri=%u reloc=%u\n",
+                      scaleArg,scalePlanned?1u:0u,logicalW,logicalH,physW,physH,
+                      scanoutArg,isPrimary?1u:0u,relocReady?1u:0u);
+            }
+            installBootDimensions(logicalW,logicalH);
             uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
-            valid=width==video.v_width && height==video.v_height;
+            valid=(width==logicalW && height==logicalH);
             if(valid) {
-                unsigned forcePrimary=0;
-                PE_parse_boot_argn("offline-legacy-force-primary",&forcePrimary,sizeof(forcePrimary));
-                OSSafeReleaseNULL(bootMapping);bootMapping=mapping;mapping=nullptr;primary=(video.v_display==1) || (forcePrimary==1);
+                OSSafeReleaseNULL(bootMapping);bootMapping=mapping;mapping=nullptr;primary=isPrimary;
                 if(primary) {
                     // Early boot handoff: immediately silence XNU framebuffer text console (preserving
                     // 100% of USB debuglog in tb376fc_usb_dbg_write) and zero relocated 0x9e0000000
@@ -5182,19 +5322,19 @@ public:
                         static_cast<uint64_t>(bootMapping->getPhysicalAddress()),
                         static_cast<uint64_t>(bootMapping->getLength()),
                         static_cast<uint64_t>(video.v_rowBytes),
-                        width,height);
+                        physW,physH);
                     const bool blackOk=tb376fcDispFillOpaqueBlack(
                         reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
                         static_cast<uint64_t>(bootMapping->getPhysicalAddress()),
                         static_cast<uint64_t>(bootMapping->getLength()),
                         static_cast<uint64_t>(video.v_rowBytes),
-                        width,height);
+                        physW,physH);
                     tb376fc_boot_clean_ok=blackOk?1u:0u;
                     IOLog("[tb376fc-boot-clean] pa=0x%llx %ux%u black_ok=%u console_disabled=1\n",
                           static_cast<unsigned long long>(bootMapping->getPhysicalAddress()),
-                          width,height,blackOk?1u:0u);
+                          physW,physH,blackOk?1u:0u);
                 }
-                valid=native_legacy_gop_mapping_observed(this,bootMapping,width,height);
+                valid=native_legacy_gop_mapping_observed(this,bootMapping,physW,physH);
 #if defined(NATIVE_LEGACY_DEFAULT_SURFACE) && NATIVE_LEGACY_DEFAULT_SURFACE
                 // The family calls its void slot 316 after startHardware. Our backend supplies the client's default surface.
                 if(valid)valid=installDefaultSurface(width,height);
@@ -5206,6 +5346,9 @@ public:
                 // state stays unplugged, WindowServer keeps this display disabled and composites a virtual main display (macOS-DroidVM).
                 if(valid)native_legacy_hotplug_notify(this,1);
 #endif
+            }
+            if(!valid && scalePlanned) {
+                tb376fc_dpu_scaler_disable(&gTb376fcDpuScaler);
             }
         }
         OSSafeReleaseNULL(mapping);return valid;
