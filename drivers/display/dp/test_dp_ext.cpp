@@ -3250,12 +3250,28 @@ void testSuite8V9VerifySwapAndDpu12Scanout() {
     }
 
     // 7. Rotation/Mirroring Fix Verification:
-    //    (a) LLCC coherency gate: ONLY call tb376fc_a825_mark_dpu_scanout_pa on NEW CB2 slot map
-    //        AND when DPU CB2 LLCC WBWA/ISH is NOT active (matching disp0 NativeLegacyDisplay.cpp:3154!).
-    REQUIRE(!tb376fc_dp_ext_should_mark_scanout_pa(false, UINT64_C(0x880000000), 0U)); // cached swap -> skip!
-    REQUIRE(!tb376fc_dp_ext_should_mark_scanout_pa(true,  UINT64_C(0x880000000), 1U)); // dpu-llcc=1 -> skip (prevent WBWA vs NC split-brain)!
-    REQUIRE(!tb376fc_dp_ext_should_mark_scanout_pa(true,  0ULL,                  0U)); // null PA -> skip!
-    REQUIRE( tb376fc_dp_ext_should_mark_scanout_pa(true,  UINT64_C(0x880000000), 0U)); // new map + dpu-llcc=0 -> mark NC once!
+    //    (a) LLCC coherency gate:
+    //        - dpu-llcc == 0 on NEW CB2 slot map -> mark NC (`tb376fc_a825_mark_dpu_scanout_pa`)
+    //        - dpu-llcc != 0 on NEW CB2 slot map -> clear hasCacheable without NC downgrade
+    //          (`tb376fc_a825_mark_dpu_scanout_llcc_pa`), eliminating per-frame 0x7102 flushes!
+    //        - Both strictly mutually exclusive and skip cached slots / null PA.
+    REQUIRE(!tb376fc_dp_ext_should_mark_scanout_pa(false, UINT64_C(0x880000000), 0U));
+    REQUIRE(!tb376fc_dp_ext_should_mark_scanout_pa(true,  UINT64_C(0x880000000), 1U));
+    REQUIRE(!tb376fc_dp_ext_should_mark_scanout_pa(true,  0ULL,                  0U));
+    REQUIRE( tb376fc_dp_ext_should_mark_scanout_pa(true,  UINT64_C(0x880000000), 0U));
+
+    REQUIRE(!tb376fc_dp_ext_should_mark_scanout_llcc_pa(false, UINT64_C(0x880000000), 1U));
+    REQUIRE(!tb376fc_dp_ext_should_mark_scanout_llcc_pa(true,  UINT64_C(0x880000000), 0U));
+    REQUIRE(!tb376fc_dp_ext_should_mark_scanout_llcc_pa(true,  0ULL,                  1U));
+    REQUIRE( tb376fc_dp_ext_should_mark_scanout_llcc_pa(true,  UINT64_C(0x880000000), 1U));
+    REQUIRE( tb376fc_dp_ext_should_mark_scanout_llcc_pa(true,  UINT64_C(0x880000000), 2U));
+
+    //    (a2) Post-altmode sync disconnect dedup: never fire duplicate onHotplugDisconnect()
+    //         when preDiscDisp already ran on normal unplug, while preserving failed-connect cleanup!
+    REQUIRE(!tb376fc_dp_ext_should_sync_disconnect(false, true,  true));  // already disconnected -> skip!
+    REQUIRE( tb376fc_dp_ext_should_sync_disconnect(false, true,  false)); // failed connect with extDisp -> disconnect!
+    REQUIRE(!tb376fc_dp_ext_should_sync_disconnect(false, false, false)); // no extDisp -> skip
+    REQUIRE(!tb376fc_dp_ext_should_sync_disconnect(true,  true,  false)); // still connected -> skip
 
     //    (b) HW CTL_1_FLUSH + INTF_0_FRAME_COUNT latch completion gate (never retire before HW VSync latches!)
     {
@@ -5511,6 +5527,554 @@ void testSuite14DpReliabilityFixes() {
     std::printf("  [PASS] Suite 14: DP evtBusy/rollback, IRQ_HPD no-churn & audio, wake downgrade resync, 0 Hz S2Idle park\n");
 }
 
+// ============================================================================
+// Suite 15: High-Refresh DP 1.4 (DisplayID 1.2/2.0, Link Budget + SSC,
+//           Continued-Fraction MND, Widebus Dividers, Dual-LM Clock Escalation,
+//           Conservative Gating & 60 Hz Regression Invariance)
+// ============================================================================
+void testSuite15HighRefreshHbr3Widebus() {
+    auto makeMode = [](uint32_t w, uint32_t hFp, uint32_t hSw, uint32_t hBp,
+                       uint32_t h, uint32_t vFp, uint32_t vSw, uint32_t vBp,
+                       uint32_t pclkKhz, uint32_t hz, bool pref) {
+        Tb376fcDpTimingMode m = {};
+        m.hActive     = w;
+        m.hFrontPorch = hFp;
+        m.hSyncWidth  = hSw;
+        m.hBackPorch  = hBp;
+        m.hTotal      = w + hFp + hSw + hBp;
+        m.vActive     = h;
+        m.vFrontPorch = vFp;
+        m.vSyncWidth  = vSw;
+        m.vBackPorch  = vBp;
+        m.vTotal      = h + vFp + vSw + vBp;
+        m.pixelClkKhz = pclkKhz;
+        m.refreshHz   = hz;
+        m.hSyncPos    = true;
+        m.vSyncPos    = false;
+        m.preferred   = pref;
+        return m;
+    };
+
+    const Tb376fcDpTimingMode m1080p60  = makeMode(1920U,  88U, 44U, 148U, 1080U,  4U,  5U, 36U, 148500U,  60U, true);
+    const Tb376fcDpTimingMode m1080p120 = makeMode(1920U,  88U, 44U, 148U, 1080U,  4U,  5U, 36U, 297000U, 120U, false);
+    const Tb376fcDpTimingMode m1080p144 = makeMode(1920U,  48U, 32U,  80U, 1080U,  3U,  5U, 33U, 325080U, 144U, false);
+    const Tb376fcDpTimingMode m1440p60  = makeMode(2560U,  48U, 32U,  80U, 1440U,  3U,  5U, 33U, 241700U,  60U, true);
+    const Tb376fcDpTimingMode m1440p120 = makeMode(2560U,  48U, 32U,  80U, 1440U,  3U,  5U, 33U, 483400U, 120U, false);
+    const Tb376fcDpTimingMode m1440p144 = makeMode(2560U,  48U, 32U,  80U, 1440U,  3U,  5U, 33U, 580070U, 144U, false);
+    const Tb376fcDpTimingMode m1440p165 = makeMode(2560U,  56U, 40U,  64U, 1440U,  3U, 10U,  7U, 655250U, 165U, false);
+    const Tb376fcDpTimingMode m1440p180 = makeMode(2560U,  56U, 40U,  64U, 1440U,  3U,  5U, 33U, 725090U, 180U, false);
+    const Tb376fcDpTimingMode m4k60Cea  = makeMode(3840U, 176U, 88U, 296U, 2160U,  8U, 10U, 72U, 594000U,  60U, false);
+    const Tb376fcDpTimingMode m4k60Rb2  = makeMode(3840U,   8U, 32U,  40U, 2160U, 48U,  8U,  6U, 533250U,  60U, false);
+
+    // Golden 384-byte HKC G24H2 EDID (Block 0 Base 1440p@60, Block 1 CTA 1440p@120/144 + 1080p@120,
+    // Block 2 DisplayID 1.2 Type I 1440p@180 [725.09 MHz > 675 MHz] + 1440p@165 [655.25 MHz]).
+    static const uint8_t kG24H2Edid[384] = {
+        0x00U, 0xffU, 0xffU, 0xffU, 0xffU, 0xffU, 0xffU, 0x00U, 0x21U, 0x63U, 0x41U, 0x24U, 0x00U, 0x00U, 0x00U, 0x00U,
+        0x04U, 0x22U, 0x01U, 0x04U, 0xb5U, 0x35U, 0x1dU, 0x78U, 0x3bU, 0x4bU, 0x25U, 0xadU, 0x52U, 0x3fU, 0xabU, 0x27U,
+        0x11U, 0x50U, 0x54U, 0xa5U, 0x4bU, 0x00U, 0x81U, 0x80U, 0x95U, 0x00U, 0xb3U, 0x00U, 0xd1U, 0xcfU, 0x81U, 0xbcU,
+        0x95U, 0x3cU, 0xb3U, 0x3cU, 0xd1U, 0xfcU, 0x6aU, 0x5eU, 0x00U, 0xa0U, 0xa0U, 0xa0U, 0x29U, 0x50U, 0x30U, 0x20U,
+        0x35U, 0x00U, 0x0fU, 0x28U, 0x21U, 0x00U, 0x00U, 0x1aU, 0x00U, 0x00U, 0x00U, 0xfdU, 0x00U, 0x30U, 0xb4U, 0xfaU,
+        0xfaU, 0x46U, 0x01U, 0x0aU, 0x20U, 0x20U, 0x20U, 0x20U, 0x20U, 0x20U, 0x00U, 0x00U, 0x00U, 0xfcU, 0x00U, 0x47U,
+        0x32U, 0x34U, 0x48U, 0x32U, 0x0aU, 0x20U, 0x20U, 0x20U, 0x20U, 0x20U, 0x20U, 0x20U, 0x00U, 0x00U, 0x00U, 0xffU,
+        0x00U, 0x30U, 0x30U, 0x30U, 0x30U, 0x30U, 0x30U, 0x30U, 0x30U, 0x30U, 0x30U, 0x30U, 0x30U, 0x30U, 0x02U, 0xe4U,
+        0x02U, 0x03U, 0x28U, 0xf4U, 0x46U, 0x90U, 0x04U, 0x03U, 0x01U, 0x12U, 0x3fU, 0x23U, 0x09U, 0x07U, 0x07U, 0x6dU,
+        0x1aU, 0x00U, 0x00U, 0x02U, 0x01U, 0x30U, 0xb4U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0xe6U, 0x06U, 0x07U,
+        0x01U, 0x61U, 0x5dU, 0x00U, 0xe3U, 0x05U, 0xe3U, 0x01U, 0xd4U, 0xbcU, 0x00U, 0xa0U, 0xa0U, 0xa0U, 0x29U, 0x50U,
+        0x30U, 0x20U, 0x35U, 0x00U, 0x0fU, 0x28U, 0x21U, 0x00U, 0x00U, 0x1aU, 0x97U, 0xe2U, 0x00U, 0xa0U, 0xa0U, 0xa0U,
+        0x29U, 0x50U, 0x30U, 0x20U, 0x35U, 0x00U, 0x0fU, 0x28U, 0x21U, 0x00U, 0x00U, 0x1aU, 0x00U, 0x00U, 0x00U, 0x00U,
+        0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U,
+        0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U,
+        0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0xe1U,
+        0x70U, 0x12U, 0x79U, 0x00U, 0x00U, 0x03U, 0x01U, 0x14U, 0x3cU, 0x1bU, 0x01U, 0x04U, 0xffU, 0x09U, 0x9fU, 0x00U,
+        0x37U, 0x80U, 0x27U, 0x00U, 0x9fU, 0x05U, 0x28U, 0x00U, 0x02U, 0x00U, 0x04U, 0x00U, 0x03U, 0x01U, 0x14U, 0xf4U,
+        0xffU, 0x00U, 0x84U, 0xffU, 0x09U, 0x9fU, 0x00U, 0x37U, 0x00U, 0x27U, 0x00U, 0x9fU, 0x05U, 0x13U, 0x00U, 0x02U,
+        0x00U, 0x09U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U,
+        0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U,
+        0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U,
+        0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U,
+        0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x54U, 0x90U
+    };
+
+    // 15A. DisplayID 1.2 (HKC G24H2), DisplayID 2.0 Type VII, CTA-861 SVD 193..253 & VIC 47/64, malformed guards
+    {
+        Tb376fcDpEdidInfo g24 = {};
+        REQUIRE(tb376fc_dp_edid_parse(kG24H2Edid, sizeof(kG24H2Edid), &g24) == TB376FC_DP_OK);
+        REQUIRE(g24.valid && g24.blockCount == 3U && g24.modeCount == 8U);
+        // Base DTD0 remains modes[0] preferred (60 Hz regression invariance!)
+        REQUIRE(g24.modes[0].hActive == 2560U && g24.modes[0].vActive == 1440U &&
+                g24.modes[0].refreshHz == 60U && g24.modes[0].pixelClkKhz == 241700U && g24.modes[0].preferred);
+
+        bool found1440_120 = false, found1440_144 = false, found1440_165 = false, found1440_180 = false, found1080_120 = false;
+        for (uint32_t i = 0U; i < g24.modeCount; ++i) {
+            const auto &m = g24.modes[i];
+            if (m.hActive == 2560U && m.vActive == 1440U && m.refreshHz == 120U && m.pixelClkKhz == 483400U) found1440_120 = true;
+            if (m.hActive == 2560U && m.vActive == 1440U && m.refreshHz == 144U && m.pixelClkKhz == 580070U) found1440_144 = true;
+            if (m.hActive == 2560U && m.vActive == 1440U && m.refreshHz == 165U && m.pixelClkKhz == 655250U) {
+                found1440_165 = true;
+                REQUIRE(!m.preferred); // Base DTD0 already preferred!
+                REQUIRE(m.hTotal == 2720U && m.vTotal == 1460U && m.hFrontPorch == 56U && m.hSyncWidth == 40U && m.hBackPorch == 64U);
+            }
+            if (m.hActive == 2560U && m.vActive == 1440U && m.refreshHz == 180U) found1440_180 = true;
+            if (m.hActive == 1920U && m.vActive == 1080U && m.refreshHz == 120U && m.pixelClkKhz == 297000U) found1080_120 = true;
+        }
+        REQUIRE(found1440_120 && found1440_144 && found1440_165 && found1080_120);
+        REQUIRE(!found1440_180); // 725.09 MHz > TB376FC_DP_MAX_PCLK_KHZ (675 MHz) strictly rejected!
+
+        // Build synthetic 384-byte EDID:
+        //   Block 0: 2560x1440@60 Base DTD0 + interlaced 1920x1080i Base DTD1 (must reject!)
+        //   Block 1: CTA-861 with SVD 225 (non-native VIC 225 -> MUST NOT alias VIC 97 4K60!),
+        //            SVD 144 (native VIC 16), SVD 47 (720p@120), SVD 64 (1080p@100), SVD 0/128/254/255
+        //   Block 2: DisplayID 2.0 (0x20) Type VII (0x22, 1 kHz units) with:
+        //            2560x1440@144 CVT-RB2 (583600 kHz), 3840x2160@60 CVT-RB2 (533250 kHz),
+        //            interlaced entry (flags=0x10 -> reject), over-pclk 700000 kHz (-> reject)
+        auto finishBlockCsum = [](uint8_t blk[128]) {
+            uint32_t s = 0U;
+            for (uint32_t i = 0U; i < 127U; ++i) s += blk[i];
+            blk[127] = static_cast<uint8_t>((256U - (s & 0xffU)) & 0xffU);
+        };
+        auto putType7 = [](uint8_t *dst, uint32_t pclkKhz, uint8_t flags,
+                           uint32_t hAct, uint32_t hFp, uint32_t hSw, uint32_t hBp, bool hPol,
+                           uint32_t vAct, uint32_t vFp, uint32_t vSw, uint32_t vBp, bool vPol) {
+            const uint32_t pRaw = pclkKhz - 1U;
+            dst[0] = static_cast<uint8_t>(pRaw & 0xffU);
+            dst[1] = static_cast<uint8_t>((pRaw >> 8U) & 0xffU);
+            dst[2] = static_cast<uint8_t>((pRaw >> 16U) & 0xffU);
+            dst[3] = flags;
+            const uint16_t ha = static_cast<uint16_t>(hAct - 1U);
+            const uint16_t hb = static_cast<uint16_t>((hFp + hSw + hBp) - 1U);
+            const uint16_t hf = static_cast<uint16_t>(((hFp - 1U) & 0x7fffU) | (hPol ? 0x8000U : 0U));
+            const uint16_t hs = static_cast<uint16_t>(hSw - 1U);
+            const uint16_t va = static_cast<uint16_t>(vAct - 1U);
+            const uint16_t vb = static_cast<uint16_t>((vFp + vSw + vBp) - 1U);
+            const uint16_t vf = static_cast<uint16_t>(((vFp - 1U) & 0x7fffU) | (vPol ? 0x8000U : 0U));
+            const uint16_t vs = static_cast<uint16_t>(vSw - 1U);
+            dst[4]  = static_cast<uint8_t>(ha & 0xffU); dst[5]  = static_cast<uint8_t>(ha >> 8U);
+            dst[6]  = static_cast<uint8_t>(hb & 0xffU); dst[7]  = static_cast<uint8_t>(hb >> 8U);
+            dst[8]  = static_cast<uint8_t>(hf & 0xffU); dst[9]  = static_cast<uint8_t>(hf >> 8U);
+            dst[10] = static_cast<uint8_t>(hs & 0xffU); dst[11] = static_cast<uint8_t>(hs >> 8U);
+            dst[12] = static_cast<uint8_t>(va & 0xffU); dst[13] = static_cast<uint8_t>(va >> 8U);
+            dst[14] = static_cast<uint8_t>(vb & 0xffU); dst[15] = static_cast<uint8_t>(vb >> 8U);
+            dst[16] = static_cast<uint8_t>(vf & 0xffU); dst[17] = static_cast<uint8_t>(vf >> 8U);
+            dst[18] = static_cast<uint8_t>(vs & 0xffU); dst[19] = static_cast<uint8_t>(vs >> 8U);
+        };
+
+        std::vector<uint8_t> did2Edid(384U, 0U);
+        std::memcpy(did2Edid.data(), kG24H2Edid, 128U);
+        // Install an interlaced DTD1 at offset 72 (1920x540i @ 74.25 MHz, d[17]=0x9e) -> must be rejected!
+        uint8_t *dtd1 = did2Edid.data() + 72U;
+        std::memset(dtd1, 0, 18U);
+        dtd1[0] = static_cast<uint8_t>(7425U & 0xffU);
+        dtd1[1] = static_cast<uint8_t>((7425U >> 8U) & 0xffU);
+        dtd1[2] = 1920U & 0xffU; dtd1[3] = 280U & 0xffU;
+        dtd1[4] = static_cast<uint8_t>(((1920U >> 4U) & 0xf0U) | ((280U >> 8U) & 0x0fU));
+        dtd1[5] = 540U & 0xffU;  dtd1[6] = 22U & 0xffU;
+        dtd1[7] = static_cast<uint8_t>(((540U >> 4U) & 0xf0U) | ((22U >> 8U) & 0x0fU));
+        dtd1[8] = 88U; dtd1[9] = 44U; dtd1[10] = (2U << 4U) | 5U; dtd1[17] = 0x9eU; // bit 7 = interlaced!
+        finishBlockCsum(did2Edid.data());
+
+        // Block 1: CTA-861 VDB testing SVD 193..253 non-aliasing & VIC 47 / VIC 64
+        uint8_t *b1 = did2Edid.data() + 128U;
+        b1[0] = 0x02U; b1[1] = 0x03U; b1[3] = 0x40U;
+        uint32_t p1 = 4U;
+        b1[p1++] = (2U << 5U) | 8U; // VDB len=8
+        b1[p1++] = 225U; // 225 & 0x7f == 97 (4K60), MUST NOT alias VIC 97!
+        b1[p1++] = 224U; // 224 & 0x7f == 96 (4K50), MUST NOT alias VIC 96!
+        b1[p1++] = 144U; // 128 | 16 = native VIC 16 (1080p60)
+        b1[p1++] = 47U;  // VIC 47 (720p120)
+        b1[p1++] = 64U;  // VIC 64 (1080p100)
+        b1[p1++] = 0U;   // invalid SVD
+        b1[p1++] = 128U; // reserved SVD
+        b1[p1++] = 255U; // reserved SVD
+        b1[2] = static_cast<uint8_t>(p1);
+        finishBlockCsum(b1);
+
+        // Block 2: DisplayID 2.0 (ver=0x20) Type VII (tag=0x22), 4x20 = 80B payload -> secLen = 83
+        uint8_t *b2 = did2Edid.data() + 256U;
+        b2[0] = 0x70U; // DisplayID extension tag
+        b2[1] = 0x20U; // DisplayID 2.0
+        b2[2] = 83U;   // section payload bytes (3B header + 80B Type VII)
+        b2[3] = 0x02U; // primary use = monitor
+        b2[4] = 0x00U; // 0 extra extensions
+        b2[5] = 0x22U; // Type VII Detailed Timing Data Block
+        b2[6] = 0x00U; // rev 0
+        b2[7] = 80U;   // 4 * 20 bytes
+        putType7(b2 + 8U,  583600U, 0x04U, 2560U, 8U, 32U, 40U, true, 1440U, 62U, 8U, 6U, false);  // 1440p@144 RB2 (valid)
+        putType7(b2 + 28U, 533250U, 0x04U, 3840U, 8U, 32U, 40U, true, 2160U, 48U, 8U, 6U, false);  // 4K@60 RB2 (valid)
+        putType7(b2 + 48U, 297000U, 0x14U, 1920U, 8U, 32U, 40U, true, 1080U,  4U, 5U, 6U, false);  // interlaced -> reject!
+        putType7(b2 + 68U, 700000U, 0x04U, 2560U, 8U, 32U, 40U, true, 1440U,  3U, 5U, 6U, false);  // >675MHz -> reject!
+        uint32_t inSum = 0U;
+        for (uint32_t i = 1U; i < (5U + 83U); ++i) inSum += b2[i];
+        b2[5U + 83U] = static_cast<uint8_t>((256U - (inSum & 0xffU)) & 0xffU);
+        finishBlockCsum(b2);
+
+        Tb376fcDpEdidInfo d2Info = {};
+        REQUIRE(tb376fc_dp_edid_parse(did2Edid.data(), did2Edid.size(), &d2Info) == TB376FC_DP_OK);
+        bool has720_120 = false, has1080_100 = false, has1080_60 = false, has1440_144Rb2 = false;
+        bool has4k60Rb2 = false, hasGhost4kCea = false, hasInterlaced540 = false, hasOver700M = false;
+        for (uint32_t i = 0U; i < d2Info.modeCount; ++i) {
+            const auto &m = d2Info.modes[i];
+            if (m.hActive == 1280U && m.vActive == 720U  && m.refreshHz == 120U) has720_120 = true;
+            if (m.hActive == 1920U && m.vActive == 1080U && m.refreshHz == 100U) has1080_100 = true;
+            if (m.hActive == 1920U && m.vActive == 1080U && m.refreshHz == 60U)  has1080_60 = true;
+            if (m.hActive == 2560U && m.vActive == 1440U && m.pixelClkKhz == 583600U) has1440_144Rb2 = true;
+            if (m.hActive == 3840U && m.vActive == 2160U && m.pixelClkKhz == 533250U) has4k60Rb2 = true;
+            if (m.hActive == 3840U && m.vActive == 2160U && m.pixelClkKhz == 594000U) hasGhost4kCea = true;
+            if (m.vActive == 540U) hasInterlaced540 = true;
+            if (m.pixelClkKhz > TB376FC_DP_MAX_PCLK_KHZ) hasOver700M = true;
+        }
+        REQUIRE(has720_120 && has1080_100 && has1080_60 && has1440_144Rb2 && has4k60Rb2);
+        REQUIRE(!hasGhost4kCea && !hasInterlaced540 && !hasOver700M);
+
+        // Corrupt DisplayID inner checksum while keeping outer block checksum valid -> DisplayID modes skipped!
+        std::vector<uint8_t> badInner = did2Edid;
+        badInner[256U + 5U + 83U] ^= 0x55U;
+        finishBlockCsum(badInner.data() + 256U);
+        Tb376fcDpEdidInfo badInnerInfo = {};
+        REQUIRE(tb376fc_dp_edid_parse(badInner.data(), badInner.size(), &badInnerInfo) == TB376FC_DP_OK);
+        for (uint32_t i = 0U; i < badInnerInfo.modeCount; ++i) {
+            REQUIRE(badInnerInfo.modes[i].pixelClkKhz != 583600U && badInnerInfo.modes[i].pixelClkKhz != 533250U);
+        }
+
+        // Out-of-bounds secLen (122) & truncated data block -> safely ignored with zero UB!
+        std::vector<uint8_t> badLen = did2Edid;
+        badLen[256U + 2U] = 122U;
+        finishBlockCsum(badLen.data() + 256U);
+        Tb376fcDpEdidInfo badLenInfo = {};
+        REQUIRE(tb376fc_dp_edid_parse(badLen.data(), badLen.size(), &badLenInfo) == TB376FC_DP_OK);
+        REQUIRE(badLenInfo.modeCount == badInnerInfo.modeCount);
+    }
+
+    // 15B. Link-Rate Bandwidth Acceptance/Rejection Matrix (2L/4L x HBR2/HBR3, 8bpc & 10bpc, SSC OFF & ON)
+    {
+        // 1920x1080@60/120/144: ALL fit 2L HBR2, 2L HBR3, 4L HBR2, 4L HBR3 (both SSC OFF and ON)
+        for (const auto &m : { m1080p60, m1080p120, m1080p144 }) {
+            REQUIRE(tb376fc_dp_mode_fits_link_ex(&m, TB376FC_DP_RATE_HBR2_KHZ, 2U, 8U, false));
+            REQUIRE(tb376fc_dp_mode_fits_link_ex(&m, TB376FC_DP_RATE_HBR2_KHZ, 2U, 8U, true));
+            REQUIRE(tb376fc_dp_mode_fits_link_ex(&m, TB376FC_DP_RATE_HBR3_KHZ, 2U, 8U, true));
+            REQUIRE(tb376fc_dp_mode_fits_link_ex(&m, TB376FC_DP_RATE_HBR2_KHZ, 4U, 8U, true));
+            REQUIRE(tb376fc_dp_mode_fits_link_ex(&m, TB376FC_DP_RATE_HBR3_KHZ, 4U, 8U, true));
+        }
+        // 2560x1440@60: fits 2L HBR2+
+        REQUIRE(tb376fc_dp_mode_fits_link_ex(&m1440p60, TB376FC_DP_RATE_HBR2_KHZ, 2U, 8U, true));
+        REQUIRE(!tb376fc_dp_mode_fits_link_ex(&m1440p60, TB376FC_DP_RATE_HBR_KHZ, 2U, 8U, false)); // 5.80G > 4.32G
+
+        // 2560x1440@120 (11.60 Gbps): REJECTED on 2L HBR2 (8.64G), ACCEPTED on 2L HBR3 (12.96G), 4L HBR2 (17.28G), 4L HBR3 (25.92G)
+        REQUIRE(!tb376fc_dp_mode_fits_link_ex(&m1440p120, TB376FC_DP_RATE_HBR2_KHZ, 2U, 8U, false));
+        REQUIRE(tb376fc_dp_mode_fits_link_ex(&m1440p120,  TB376FC_DP_RATE_HBR3_KHZ, 2U, 8U, true));
+        REQUIRE(tb376fc_dp_mode_fits_link_ex(&m1440p120,  TB376FC_DP_RATE_HBR2_KHZ, 4U, 8U, true));
+        REQUIRE(tb376fc_dp_mode_fits_link_ex(&m1440p120,  TB376FC_DP_RATE_HBR3_KHZ, 4U, 8U, true));
+
+        // 2560x1440@144 (13.92 Gbps): REJECTED on 2L HBR2 & 2L HBR3, ACCEPTED on 4L HBR2 & 4L HBR3 (8bpc)
+        REQUIRE(!tb376fc_dp_mode_fits_link_ex(&m1440p144, TB376FC_DP_RATE_HBR2_KHZ, 2U, 8U, false));
+        REQUIRE(!tb376fc_dp_mode_fits_link_ex(&m1440p144, TB376FC_DP_RATE_HBR3_KHZ, 2U, 8U, false));
+        REQUIRE(tb376fc_dp_mode_fits_link_ex(&m1440p144,  TB376FC_DP_RATE_HBR2_KHZ, 4U, 8U, true));
+        REQUIRE(tb376fc_dp_mode_fits_link_ex(&m1440p144,  TB376FC_DP_RATE_HBR3_KHZ, 4U, 8U, true));
+        // 10bpc (30bpp): 1440p@144 = 17.40 Gbps -> REJECTED on 4L HBR2 (17.28G), ACCEPTED on 4L HBR3 (25.92G)!
+        REQUIRE(!tb376fc_dp_mode_fits_link_ex(&m1440p144, TB376FC_DP_RATE_HBR2_KHZ, 4U, 10U, false));
+        REQUIRE(tb376fc_dp_mode_fits_link_ex(&m1440p144,  TB376FC_DP_RATE_HBR3_KHZ, 4U, 10U, true));
+
+        // 2560x1440@165 (15.73 Gbps, 655.25 MHz <= 675 MHz): REJECTED on 2L HBR3, ACCEPTED on 4L HBR2 & 4L HBR3
+        REQUIRE(!tb376fc_dp_mode_fits_link_ex(&m1440p165, TB376FC_DP_RATE_HBR3_KHZ, 2U, 8U, false));
+        REQUIRE(tb376fc_dp_mode_fits_link_ex(&m1440p165,  TB376FC_DP_RATE_HBR2_KHZ, 4U, 8U, true));
+        REQUIRE(tb376fc_dp_mode_fits_link_ex(&m1440p165,  TB376FC_DP_RATE_HBR3_KHZ, 4U, 8U, true));
+        REQUIRE(tb376fc_dp_mode_fits_link_ex(&m1440p165,  TB376FC_DP_RATE_HBR3_KHZ, 4U, 10U, true));
+
+        // 2560x1440@180 (725.09 MHz > 675 MHz widebus limit): ALWAYS REJECTED even on 4L HBR3!
+        REQUIRE(!tb376fc_dp_mode_fits_link_ex(&m1440p180, TB376FC_DP_RATE_HBR3_KHZ, 4U, 8U, false));
+        REQUIRE(!tb376fc_dp_mode_is_scanout_capable(&m1440p180, 5120U));
+
+        // 3840x2160@60 CEA (14.26 Gbps) vs CVT-RB2 (12.80 Gbps)
+        REQUIRE(!tb376fc_dp_mode_fits_link_ex(&m4k60Cea, TB376FC_DP_RATE_HBR3_KHZ, 2U, 8U, false));
+        REQUIRE(tb376fc_dp_mode_fits_link_ex(&m4k60Cea,  TB376FC_DP_RATE_HBR2_KHZ, 4U, 8U, true));
+        REQUIRE(tb376fc_dp_mode_fits_link_ex(&m4k60Cea,  TB376FC_DP_RATE_HBR3_KHZ, 4U, 8U, true));
+        REQUIRE(tb376fc_dp_mode_fits_link_ex(&m4k60Rb2,  TB376FC_DP_RATE_HBR3_KHZ, 2U, 8U, true)); // 98.8% <= 99.5%
+
+        // Exact SSC -0.5% boundary on 2L HBR3 (nominal max 8bpc pclk = 540000 kHz, SSC max = 537300 kHz)
+        Tb376fcDpTimingMode mSscEdgeOk = m1440p120;
+        mSscEdgeOk.pixelClkKhz = 537300U;
+        Tb376fcDpTimingMode mSscEdgeFail = m1440p120;
+        mSscEdgeFail.pixelClkKhz = 537310U;
+        REQUIRE(tb376fc_dp_mode_fits_link_ex(&mSscEdgeOk,   TB376FC_DP_RATE_HBR3_KHZ, 2U, 8U, true));
+        REQUIRE(tb376fc_dp_mode_fits_link_ex(&mSscEdgeFail, TB376FC_DP_RATE_HBR3_KHZ, 2U, 8U, false));
+        REQUIRE(!tb376fc_dp_mode_fits_link_ex(&mSscEdgeFail, TB376FC_DP_RATE_HBR3_KHZ, 2U, 8U, true));
+    }
+
+    // 15C. 4nm-v1.1 PLL VCO/vcoDivClk + Continued-Fraction MND Precision + TU Solver Non-Underflow
+    {
+        struct PllExpect { uint32_t rate; uint32_t vco; uint32_t vcoDiv; };
+        const PllExpect pllExp[4] = {
+            { TB376FC_DP_RATE_RBR_KHZ,  8100000U,  810000U },
+            { TB376FC_DP_RATE_HBR_KHZ,  8100000U, 1350000U },
+            { TB376FC_DP_RATE_HBR2_KHZ,10800000U, 1350000U },
+            { TB376FC_DP_RATE_HBR3_KHZ, 8100000U, 1350000U },
+        };
+        for (const auto &pe : pllExp) {
+            Tb376fcDpPll4nmConfig cfg = {};
+            REQUIRE(tb376fc_dp_pll_4nm_calc(pe.rate, &cfg) == TB376FC_DP_OK);
+            REQUIRE(cfg.vcoRateKhz == pe.vco && cfg.vcoDivClkKhz == pe.vcoDiv);
+            REQUIRE(tb376fc_dp_pll_4nm_recalc_vco_khz(&cfg) == pe.vco);
+        }
+
+        // HKC G24H2 2560x1440@144Hz widebus stream clock = 290035 kHz on 1350000 kHz:
+        // Continued-fraction MND achieves M=12829, N=59714 (< 0.001 ppm vs old -51.7 ppm / -15 kHz!).
+        Tb376fcDpPixelMnd mnd144 = {};
+        REQUIRE(tb376fc_dp_pixel_mnd_calc(1350000U, 290035U, &mnd144) == TB376FC_DP_OK);
+        REQUIRE(mnd144.halfDiv2x == 1U && mnd144.m == 12829U && mnd144.n == 59714U && mnd144.d == 59714U);
+        REQUIRE(mnd144.actualClkKhz == 290035U);
+        REQUIRE(static_cast<uint64_t>(mnd144.m) * 2ULL <= static_cast<uint64_t>(mnd144.n));
+
+        // Verify < 5 ppm precision + 2*M <= N across all high-Hz and odd 1 kHz DisplayID 2.0 stream clocks
+        const uint32_t strmClks[] = {
+            74250U, 120850U, 148500U, 162540U, 241700U, 248875U,
+            266625U, 290035U, 290036U, 290039U, 291800U, 297000U, 327625U, 337499U
+        };
+        for (uint32_t sc : strmClks) {
+            Tb376fcDpPixelMnd mnd = {};
+            REQUIRE(tb376fc_dp_pixel_mnd_calc(1350000U, sc, &mnd) == TB376FC_DP_OK);
+            REQUIRE(mnd.m == 0U || (static_cast<uint64_t>(mnd.m) * 2ULL <= static_cast<uint64_t>(mnd.n) && mnd.n <= 65535U));
+            const uint64_t divNum = static_cast<uint64_t>(mnd.halfDiv2x) + 1ULL;
+            const uint64_t totDen = (mnd.n > 0U) ? (divNum * static_cast<uint64_t>(mnd.n)) : divNum;
+            const uint64_t numClk = (mnd.n > 0U) ? (UINT64_C(2700000) * static_cast<uint64_t>(mnd.m)) : UINT64_C(2700000);
+            const uint64_t tgtProd = static_cast<uint64_t>(sc) * totDen;
+            const uint64_t diff = (numClk >= tgtProd) ? (numClk - tgtProd) : (tgtProd - numClk);
+            // diff / tgtProd < 5e-6  <=>  diff * 200000 < tgtProd
+            REQUIRE((diff * UINT64_C(200000)) < tgtProd);
+        }
+
+        // 60 Hz bit-identical MND invariance
+        Tb376fcDpPixelMnd mnd60Fhd = {}, mnd60Qhd = {}, mnd604k = {};
+        REQUIRE(tb376fc_dp_pixel_mnd_calc(1350000U,  74250U, &mnd60Fhd) == TB376FC_DP_OK);
+        REQUIRE(tb376fc_dp_pixel_mnd_calc(1350000U, 120850U, &mnd60Qhd) == TB376FC_DP_OK);
+        REQUIRE(tb376fc_dp_pixel_mnd_calc(1350000U, 297000U, &mnd604k)  == TB376FC_DP_OK);
+        REQUIRE(mnd60Fhd.halfDiv2x == 1U && mnd60Fhd.m == 11U   && mnd60Fhd.n == 200U);
+        REQUIRE(mnd60Qhd.halfDiv2x == 1U && mnd60Qhd.m == 2417U && mnd60Qhd.n == 27000U);
+        REQUIRE(mnd604k.halfDiv2x  == 1U && mnd604k.m  == 11U   && mnd604k.n  == 50U);
+
+        // TU solver non-underflow & delay < HBlank_LSClk across all fitting high-refresh (mode, link) pairs
+        const Tb376fcDpTimingMode tuModes[] = {
+            m1080p120, m1080p144, m1440p120, m1440p144, m1440p165, m4k60Cea, m4k60Rb2
+        };
+        const uint32_t rates[2] = { TB376FC_DP_RATE_HBR2_KHZ, TB376FC_DP_RATE_HBR3_KHZ };
+        const uint8_t  lanesArr[2] = { 2U, 4U };
+        for (const auto &m : tuModes) {
+            for (uint32_t r : rates) {
+                for (uint8_t l : lanesArr) {
+                    if (!tb376fc_dp_mode_fits_link_ex(&m, r, l, 8U, true)) {
+                        continue;
+                    }
+                    Tb376fcDpTuConfig tu = {};
+                    REQUIRE(tb376fc_dp_calc_tu(&m, r, l, 8U, &tu) == TB376FC_DP_OK);
+                    REQUIRE(tu.tuSize >= 32U && tu.tuSize <= 64U && tu.dpTuReg == tu.tuSize - 1U);
+                    const uint64_t rNum = static_cast<uint64_t>(m.pixelClkKhz) * 24ULL;
+                    const uint64_t rDen = static_cast<uint64_t>(r) * static_cast<uint64_t>(l) * 8ULL;
+                    if (tu.boundaryModEn) {
+                        const uint64_t cyc = static_cast<uint64_t>(tu.upperCnt + tu.lowerCnt);
+                        const uint64_t avgSym = (static_cast<uint64_t>(tu.upperCnt) * tu.validBoundary) +
+                                                (static_cast<uint64_t>(tu.lowerCnt) * tu.validLower);
+                        REQUIRE((avgSym * rDen) >= (cyc * static_cast<uint64_t>(tu.tuSize) * rNum));
+                    } else {
+                        REQUIRE((static_cast<uint64_t>(tu.validBoundary) * rDen) >=
+                                (static_cast<uint64_t>(tu.tuSize) * rNum));
+                    }
+                    const uint64_t hBlankLclk = (static_cast<uint64_t>(m.hTotal - m.hActive) * r) / m.pixelClkKhz;
+                    REQUIRE(tu.delayStart >= 1U && static_cast<uint64_t>(tu.delayStart) < hBlankLclk);
+                }
+            }
+        }
+    }
+
+    // 15D. Widebus /2 Timing Dividers & Pixel-Clock-Aware Dual-LM DPU Topology + MMIO
+    {
+        Tb376fcDpWidebusTiming wb144 = {}, wb165 = {}, wbOdd = {};
+        REQUIRE(tb376fc_dp_calc_widebus_timing(&m1440p144, &wb144) == TB376FC_DP_OK);
+        REQUIRE(wb144.aligned && wb144.streamClkKhz == 290035U &&
+                wb144.hActiveDpu == 1280U && wb144.hBpFoldedDpu == 64U &&
+                wb144.hSyncWidthDpu == 16U && wb144.hTotalDpu == 1360U &&
+                wb144.hStart == 80U && wb144.hEnd == 1359U &&
+                wb144.vPeriod == 1481U * 1360U);
+
+        REQUIRE(tb376fc_dp_calc_widebus_timing(&m1440p165, &wb165) == TB376FC_DP_OK);
+        REQUIRE(wb165.aligned && wb165.streamClkKhz == 327625U &&
+                wb165.hActiveDpu == 1280U && wb165.hBpFoldedDpu == 60U &&
+                wb165.hSyncWidthDpu == 20U && wb165.hTotalDpu == 1360U);
+
+        // Odd horizontal timing detected cleanly via aligned == false
+        Tb376fcDpTimingMode mOddSync = m1440p144;
+        mOddSync.hSyncWidth = 33U;
+        REQUIRE(tb376fc_dp_calc_widebus_timing(&mOddSync, &wbOdd) == TB376FC_DP_OK);
+        REQUIRE(!wbOdd.aligned);
+
+        // Single-LM (<=450 MHz & <=2560w) vs Dual-LM (>450 MHz or >2560w)
+        Tb376fcDpDpuTopology t = {};
+        REQUIRE(tb376fc_dp_dpu_plan_topology_for_mode(&m1080p60,  &t) == TB376FC_DP_OK && !t.dualLm && t.lmWidth == 1920U);
+        REQUIRE(tb376fc_dp_dpu_plan_topology_for_mode(&m1080p120, &t) == TB376FC_DP_OK && !t.dualLm && t.lmWidth == 1920U);
+        REQUIRE(tb376fc_dp_dpu_plan_topology_for_mode(&m1080p144, &t) == TB376FC_DP_OK && !t.dualLm && t.lmWidth == 1920U);
+        REQUIRE(tb376fc_dp_dpu_plan_topology_for_mode(&m1440p60,  &t) == TB376FC_DP_OK && !t.dualLm && t.lmWidth == 2560U);
+        REQUIRE(tb376fc_dp_dpu_plan_topology_for_mode(&m1440p120, &t) == TB376FC_DP_OK && t.dualLm  && t.lmWidth == 1280U);
+        REQUIRE(tb376fc_dp_dpu_plan_topology_for_mode(&m1440p144, &t) == TB376FC_DP_OK && t.dualLm  && t.lmWidth == 1280U);
+        REQUIRE(tb376fc_dp_dpu_plan_topology_for_mode(&m1440p165, &t) == TB376FC_DP_OK && t.dualLm  && t.lmWidth == 1280U);
+        REQUIRE(tb376fc_dp_dpu_plan_topology_for_mode(&m4k60Cea,  &t) == TB376FC_DP_OK && t.dualLm  && t.lmWidth == 1920U);
+
+        // Configure DPU12 for 2560x1440@144Hz (pillarboxed mirror rect dstX=128, dstW=2304 -> split 1152+1152)
+        AuditHw hw;
+        Tb376fcDpMmioOps mmio = { &hw, auditRd32, auditWr32, nullptr, auditUdelay };
+        Tb376fcDpDpuRect mirrorRect = {};
+        mirrorRect.srcW = 2304U; mirrorRect.srcH = 1440U;
+        mirrorRect.dstX = 128U;  mirrorRect.dstY = 0U;
+        mirrorRect.dstW = 2304U; mirrorRect.dstH = 1440U;
+        mirrorRect.bgColor = UINT32_C(0xff000000);
+        mirrorRect.format  = TB376FC_DP_EXT_FMT_BGRA8888;
+        Tb376fcDpDpuTopology cfgTopo = {};
+        REQUIRE(tb376fc_dp_dpu_configure_pipeline_rect(
+                    &mmio, &m1440p144, TB376FC_DP_CB2_EXT_IOVA_BASE, 2304U * 4U, &mirrorRect, &cfgTopo) == TB376FC_DP_OK);
+        REQUIRE(cfgTopo.dualLm && cfgTopo.lmWidth == 1280U);
+        REQUIRE(hw.regs[TB376FC_DP_DPU_LM2_PA + TB376FC_DP_LM_OUT_SIZE] == ((1440U << 16U) | 1280U));
+        REQUIRE(hw.regs[TB376FC_DP_DPU_LM3_PA + TB376FC_DP_LM_OUT_SIZE] == ((1440U << 16U) | 1280U));
+        REQUIRE(hw.regs[TB376FC_DP_DPU_LM3_PA + TB376FC_DP_LM_OP_MODE]  == TB376FC_DP_LM_OP_MODE_RIGHT_MIXER);
+        REQUIRE(hw.regs[TB376FC_DP_DPU_MERGE3D1_PA + TB376FC_DP_MERGE3D_MODE] == TB376FC_DP_MERGE3D_MODE_H_ROW);
+        REQUIRE(hw.regs[TB376FC_DP_DPU_DMA0_PA + TB376FC_DP_SSPP_OUT_SIZE] == ((1440U << 16U) | 1152U));
+        REQUIRE(hw.regs[TB376FC_DP_DPU_DMA0_PA + TB376FC_DP_SSPP_OUT_XY]   == 128U);
+        REQUIRE(hw.regs[TB376FC_DP_DPU_DMA1_PA + TB376FC_DP_SSPP_OUT_SIZE] == ((1440U << 16U) | 1152U));
+        REQUIRE(hw.regs[TB376FC_DP_DPU_DMA1_PA + TB376FC_DP_SSPP_OUT_XY]   == 0U);
+        REQUIRE(hw.regs[TB376FC_DP_DPU_INTF0_PA + TB376FC_DP_INTF_CONFIG2] == TB376FC_DP_INTF_CONFIG2_WIDEBUS);
+        REQUIRE(hw.regs[TB376FC_DP_DPU_INTF0_PA + TB376FC_DP_INTF_HSYNC_CTL] == ((wb144.hTotalDpu << 16U) | wb144.hSyncWidthDpu));
+        REQUIRE(cfgTopo.ctlFlushMask == TB376FC_DP_CTL_FLUSH_DUAL_LM);
+        REQUIRE(hw.regs[TB376FC_DP_DPU_CTL1_PA + TB376FC_DP_CTL_MERGE_3D_ACTIVE] == TB376FC_DP_CTL_MERGE3D1_BIT);
+        REQUIRE(hw.regs[TB376FC_DP_DPU_CTL1_PA + TB376FC_DP_CTL_LAYER_ACTIVE] ==
+                (TB376FC_DP_CTL_LM2_ACTIVE_BIT | TB376FC_DP_CTL_LM3_ACTIVE_BIT));
+        REQUIRE(hw.regs[TB376FC_DP_DPU_CTL1_PA + TB376FC_DP_CTL_FETCH_PIPE_ACTIVE] ==
+                (TB376FC_DP_CTL_FETCH_DMA0_BIT | TB376FC_DP_CTL_FETCH_DMA1_BIT));
+        bool sawDualFlushWrite = false;
+        for (const auto &w : hw.trace) {
+            if (w.first == (TB376FC_DP_DPU_CTL1_PA + TB376FC_DP_CTL_FLUSH) &&
+                w.second == TB376FC_DP_CTL_FLUSH_DUAL_LM) {
+                sawDualFlushWrite = true;
+            }
+        }
+        REQUIRE(sawDualFlushWrite);
+    }
+
+    // 15E. Conservative Gating (tb376fc-dp-max-hz), Mode Scoring, Link Downgrade & 60 Hz Invariance
+    {
+        // Boot-arg resolver
+        REQUIRE(tb376fc_dp_resolve_max_refresh_hz(false, 144U) == TB376FC_DP_MAX_HZ_LEGACY_DEFAULT);
+        REQUIRE(tb376fc_dp_resolve_max_refresh_hz(true,    0U) == TB376FC_DP_MAX_HZ_LEGACY_DEFAULT);
+        REQUIRE(tb376fc_dp_resolve_max_refresh_hz(true,   30U) == 60U);
+        REQUIRE(tb376fc_dp_resolve_max_refresh_hz(true,   60U) == 60U);
+        REQUIRE(tb376fc_dp_resolve_max_refresh_hz(true,  120U) == 120U);
+        REQUIRE(tb376fc_dp_resolve_max_refresh_hz(true,  144U) == 144U);
+        REQUIRE(tb376fc_dp_resolve_max_refresh_hz(true,  165U) == 165U);
+        REQUIRE(tb376fc_dp_resolve_max_refresh_hz(true,  500U) == 240U);
+
+        // Legacy 0 & 60 Hz scoring bit-identical to tb376fc_dp_ext_mode_score()
+        for (const auto &m : { m1080p60, m1080p120, m1440p60, m1440p120, m1440p144, m1440p165, m4k60Cea }) {
+            REQUIRE(tb376fc_dp_ext_mode_score_for_policy(&m, 2U, 0U)  == tb376fc_dp_ext_mode_score(&m, 2U));
+            REQUIRE(tb376fc_dp_ext_mode_score_for_policy(&m, 2U, 60U) == tb376fc_dp_ext_mode_score(&m, 2U));
+        }
+        // High-refresh policy scoring: monotonic on same resolution, never inverts resolution!
+        Tb376fcDpTimingMode q60 = m1440p60; q60.preferred = false;
+        const uint32_t s1440_165 = tb376fc_dp_ext_mode_score_for_policy(&m1440p165, 3U, 165U);
+        const uint32_t s1440_144 = tb376fc_dp_ext_mode_score_for_policy(&m1440p144, 2U, 165U);
+        const uint32_t s1440_120 = tb376fc_dp_ext_mode_score_for_policy(&m1440p120, 1U, 165U);
+        const uint32_t s1440_60  = tb376fc_dp_ext_mode_score_for_policy(&q60,       0U, 165U);
+        const uint32_t s1080_144 = tb376fc_dp_ext_mode_score_for_policy(&m1080p144, 0U, 165U);
+        REQUIRE(s1440_165 > s1440_144 && s1440_144 > s1440_120 && s1440_120 > s1440_60 && s1440_60 > s1080_144);
+
+        // Parse real HKC G24H2 EDID and test selection across every negotiated link + policy combination
+        Tb376fcDpEdidInfo g24 = {};
+        REQUIRE(tb376fc_dp_edid_parse(kG24H2Edid, sizeof(kG24H2Edid), &g24) == TB376FC_DP_OK);
+
+        Tb376fcDpTimingMode sel = {};
+        // Default (maxRefreshHz=0) ALWAYS selects 2560x1440@60Hz even on 4L HBR3!
+        REQUIRE(tb376fc_dp_select_best_mode_ex(&g24, TB376FC_DP_RATE_HBR3_KHZ, 4U, 5120U, true, 0U, &sel) == TB376FC_DP_OK);
+        REQUIRE(sel.hActive == 2560U && sel.vActive == 1440U && sel.refreshHz == 60U);
+        // Opt-in 165 Hz on 4L HBR3 -> 2560x1440@165Hz (from DisplayID Block 2!)
+        REQUIRE(tb376fc_dp_select_best_mode_ex(&g24, TB376FC_DP_RATE_HBR3_KHZ, 4U, 5120U, true, 165U, &sel) == TB376FC_DP_OK);
+        REQUIRE(sel.hActive == 2560U && sel.vActive == 1440U && sel.refreshHz == 165U);
+        // Opt-in 144 Hz on 4L HBR3 -> 2560x1440@144Hz
+        REQUIRE(tb376fc_dp_select_best_mode_ex(&g24, TB376FC_DP_RATE_HBR3_KHZ, 4U, 5120U, true, 144U, &sel) == TB376FC_DP_OK);
+        REQUIRE(sel.hActive == 2560U && sel.vActive == 1440U && sel.refreshHz == 144U);
+        // Opt-in 144 Hz on 4L HBR2 -> 2560x1440@144Hz (80.6% fits!)
+        REQUIRE(tb376fc_dp_select_best_mode_ex(&g24, TB376FC_DP_RATE_HBR2_KHZ, 4U, 5120U, true, 144U, &sel) == TB376FC_DP_OK);
+        REQUIRE(sel.hActive == 2560U && sel.vActive == 1440U && sel.refreshHz == 144U);
+        // Opt-in 144 Hz on 2L HBR3 (Pin D/F + USB3) -> rejects 144Hz, selects 2560x1440@120Hz (89.5% fits!)
+        REQUIRE(tb376fc_dp_select_best_mode_ex(&g24, TB376FC_DP_RATE_HBR3_KHZ, 2U, 5120U, true, 144U, &sel) == TB376FC_DP_OK);
+        REQUIRE(sel.hActive == 2560U && sel.vActive == 1440U && sel.refreshHz == 120U);
+        // Opt-in 144 Hz on 2L HBR2 -> rejects 120 & 144 Hz, cleanly falls back to 2560x1440@60Hz!
+        REQUIRE(tb376fc_dp_select_best_mode_ex(&g24, TB376FC_DP_RATE_HBR2_KHZ, 2U, 5120U, true, 144U, &sel) == TB376FC_DP_OK);
+        REQUIRE(sel.hActive == 2560U && sel.vActive == 1440U && sel.refreshHz == 60U);
+
+        // Publishable mode filter: maxRefreshHz=144 promotes 1440p@144 to preferred while keeping 1440p@60 published!
+        Tb376fcDpTimingMode pub[TB376FC_DP_MAX_MODES] = {};
+        uint32_t natW = 0U, natH = 0U;
+        const uint32_t cnt144 = tb376fc_dp_ext_filter_publishable_modes_ex(
+            &g24, TB376FC_DP_RATE_HBR3_KHZ, 4U, true, true, 144U, pub, TB376FC_DP_MAX_MODES, &natW, &natH);
+        REQUIRE(cnt144 == 7U && natW == 2560U && natH == 1440U);
+        bool sawPref144 = false, sawNonPref60 = false, saw165 = false;
+        for (uint32_t i = 0U; i < cnt144; ++i) {
+            if (pub[i].hActive == 2560U && pub[i].vActive == 1440U && pub[i].refreshHz == 144U && pub[i].preferred) sawPref144 = true;
+            if (pub[i].hActive == 2560U && pub[i].vActive == 1440U && pub[i].refreshHz == 60U  && !pub[i].preferred) sawNonPref60 = true;
+            if (pub[i].refreshHz == 165U) saw165 = true;
+        }
+        REQUIRE(sawPref144 && sawNonPref60 && !saw165);
+
+        // End-to-end controller plug (maxRefreshHz=144) -> 1440p@144 dual-LM + DP Audio ->
+        // live mode switch to 1440p@60 single-LM -> switch back to 1440p@144 dual-LM ->
+        // IRQ_HPD link downgrade (4L HBR3 -> 2L HBR3) -> auto-downgrades cleanly to 1440p@120 dual-LM + DP Audio!
+        static const uint8_t kG24ExtDpcd[16] = {
+            0x14U, 0x1eU, 0xc4U, 0x81U, 0x01U, 0x00U, 0x01U, 0xc0U,
+            0x02U, 0x02U, 0x06U, 0x00U, 0x00U, 0x00U, 0x81U, 0x00U
+        };
+        AuditHw hw;
+        hw.edidRom.assign(kG24H2Edid, kG24H2Edid + sizeof(kG24H2Edid));
+        hw.dpcd[TB376FC_DPCD_REV]                 = 0x14U;
+        hw.dpcd[TB376FC_DPCD_MAX_LINK_RATE]       = TB376FC_DP_RATE_HBR2_CODE;
+        hw.dpcd[TB376FC_DPCD_MAX_LANE_COUNT]      = 0xc4U;
+        hw.dpcd[TB376FC_DPCD_MAX_DOWNSPREAD]      = 0x01U;
+        hw.dpcd[TB376FC_DPCD_TRAINING_AUX_RD_INT] = 0x81U;
+        std::memcpy(hw.extDpcd, kG24ExtDpcd, 16U);
+
+        Tb376fcDpMmioOps mmio = { &hw, auditRd32, auditWr32, nullptr, auditUdelay };
+        Tb376fcDpI2cOps  i2c  = { &hw, auditWcdRd, auditWcdWr };
+        Tb376fcDpRpmhOps rpmh = { &hw, auditRpmhVote };
+        Tb376fcDpController ctrl;
+        tb376fc_dp_controller_init(&ctrl, TB376FC_DP_STAGE_EXT_DISPLAY);
+        ctrl.maxRefreshHz = 144U;
+
+        Tb376fcDpAltModeEvent plug = { 0U, TB376FC_OTG_CC_CC1, 3U, 4U, false, true, false, 1U };
+        REQUIRE(tb376fc_dp_process_altmode_event(
+                    &ctrl, &plug, &mmio, &i2c, &rpmh,
+                    TB376FC_DP_CB2_EXT_IOVA_BASE, 2560U * 4U) == TB376FC_DP_OK);
+        REQUIRE(ctrl.linkTrained && ctrl.trainRes.trainedRateKhz == TB376FC_DP_RATE_HBR3_KHZ && ctrl.trainRes.trainedLanes == 4U);
+        REQUIRE(ctrl.activeMode.hActive == 2560U && ctrl.activeMode.vActive == 1440U && ctrl.activeMode.refreshHz == 144U);
+        REQUIRE(ctrl.dpuTopo.dualLm && ctrl.dpuTopo.lmWidth == 1280U);
+        REQUIRE(ctrl.audioActive && ctrl.audioTiming.maud == 994U &&
+                ctrl.audioTiming.acrCtrlReg == (TB376FC_DP_AUDIO_ACR_CTRL_BASE | (3U << 4U)));
+        REQUIRE(ctrl.forbiddenPaRejects == 0U && ctrl.forbiddenRailRejects == 0U);
+
+        // Live switch 1440p@144 (dual-LM) -> 1440p@60 (single-LM) -> back to 1440p@144 (dual-LM)
+        REQUIRE(tb376fc_dp_switch_active_mode(&ctrl, &m1440p60, &mmio, false) == TB376FC_DP_OK);
+        REQUIRE(ctrl.activeMode.refreshHz == 60U && !ctrl.dpuTopo.dualLm && ctrl.dpuTopo.lmWidth == 2560U);
+        REQUIRE(ctrl.audioActive && ctrl.audioTiming.maud == 994U);
+
+        REQUIRE(tb376fc_dp_switch_active_mode(&ctrl, &m1440p144, &mmio, false) == TB376FC_DP_OK);
+        REQUIRE(ctrl.activeMode.refreshHz == 144U && ctrl.dpuTopo.dualLm && ctrl.dpuTopo.lmWidth == 1280U);
+
+        // Short-pulse IRQ_HPD with link drop to 2-lane HBR3 -> retrain + auto-downgrade 144 -> 120 Hz + audio preserved!
+        ctrl.maxHostLanes = 2U;
+        hw.dpcd[TB376FC_DPCD_LANE0_1_STATUS] = 0x00U;
+        hw.dpcd[TB376FC_DPCD_LANE2_3_STATUS] = 0x00U;
+        bool retrained = false;
+        REQUIRE(tb376fc_dp_handle_irq_hpd(&mmio, &ctrl, &retrained) == TB376FC_DP_OK);
+        REQUIRE(retrained && ctrl.trainRes.trainedLanes == 2U && ctrl.trainRes.trainedRateKhz == TB376FC_DP_RATE_HBR3_KHZ);
+        REQUIRE(ctrl.activeMode.hActive == 2560U && ctrl.activeMode.vActive == 1440U && ctrl.activeMode.refreshHz == 120U);
+        REQUIRE(ctrl.dpuTopo.dualLm && ctrl.dpuTopo.lmWidth == 1280U);
+        REQUIRE(ctrl.audioActive && ctrl.audioTiming.safeToExitLevel == 8U);
+    }
+
+    std::printf("  [PASS] Suite 15: DisplayID 1.2/2.0, HBR2/HBR3+SSC link budget, CF MND, widebus dual-LM & 60 Hz invariance\n");
+}
+
 } // namespace
 
 int main() {
@@ -5529,6 +6093,7 @@ int main() {
     testSuite12DisplayDpAuditFixes();
     testSuite13ExtendedDesktopAndRobustness();
     testSuite14DpReliabilityFixes();
-    std::printf("PASS [test_dp_ext]: 14/14 suites (%u assertions, %u failures)\n", gPass, gFail);
+    testSuite15HighRefreshHbr3Widebus();
+    std::printf("PASS [test_dp_ext]: 15/15 suites (%u assertions, %u failures)\n", gPass, gFail);
     return (gFail == 0U) ? 0 : 1;
 }

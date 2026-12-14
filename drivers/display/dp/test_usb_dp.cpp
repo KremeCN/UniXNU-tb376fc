@@ -5177,6 +5177,75 @@ void testSuite11SuspendQuiesceModeSwitchAndIrqHpd() {
     std::printf("  [PASS] Suite 11: DP Suspend DPU->CB2 Quiesce Order, Mode Switch Sync & IRQ_HPD Full Restore\n");
 }
 
+// ============================================================================
+// Suite 12: USB-C Multi-Function Pin Assignment C <-> D Live PHY Transitions
+// ============================================================================
+void testSuite12DockPinAssignmentModeTransitions() {
+    SimDpHw hw;
+    Tb376fcDpMmioOps mmio = { &hw, simDpRead32, simDpWrite32, nullptr, nullptr };
+    Tb376fcDpI2cOps  i2c  = { &hw, simWcdI2cRd, simWcdI2cWr };
+    Tb376fcDpRpmhOps rpmh = { &hw, simRpmhVote };
+
+    Tb376fcDpController ctrl;
+    tb376fc_dp_controller_init(&ctrl, TB376FC_DP_STAGE_EXT_DISPLAY);
+
+    // 1. Bring up Pin Assignment C (4-lane DP-only, multiFunc=false) -> COM_PHY_MODE_CTRL == 0x02
+    Tb376fcDpAltModeEvent pinCEvt = { 0U, TB376FC_OTG_CC_CC1, 3U, 4U, false, true, false, 1U };
+    REQUIRE(tb376fc_dp_process_altmode_event(&ctrl, &pinCEvt, &mmio, &i2c, &rpmh,
+                                             TB376FC_DP_CB2_EXT_IOVA_BASE, 1920U * 4U) == TB376FC_DP_OK);
+    REQUIRE(ctrl.active && ctrl.linkTrained && !ctrl.usb3Concurrent);
+    REQUIRE(ctrl.trainRes.trainedLanes == 4U);
+    REQUIRE(hw.regs[TB376FC_DP_QMP_COM_PA + TB376FC_DP_COM_PHY_MODE_CTRL] == 0x02U);
+
+    // 2. Live transition directly to Pin Assignment D (2-lane DP + USB3 SS, multiFunc=true)
+    //    WITHOUT intervening HPD-low — even when hpdIrq=true is set alongside the mode change!
+    //    MUST tear down active link/clocks/4nm-PLL BEFORE switching COM_PHY_MODE_CTRL -> 0x03,
+    //    and MUST perform ZERO shared USB3/DP BCR resets while multiFunc=true!
+    const size_t traceBeforePinD = hw.writeTrace.size();
+    Tb376fcDpAltModeEvent pinDEvt = { 0U, TB376FC_OTG_CC_CC1, 4U, 2U, true, true, true, 2U };
+    REQUIRE(tb376fc_dp_process_altmode_event(&ctrl, &pinDEvt, &mmio, &i2c, &rpmh,
+                                             TB376FC_DP_CB2_EXT_IOVA_BASE, 1920U * 4U) == TB376FC_DP_OK);
+    REQUIRE(ctrl.active && ctrl.linkTrained && ctrl.usb3Concurrent);
+    REQUIRE(ctrl.pinAssignment == 4U && ctrl.trainRes.trainedLanes == 2U);
+    REQUIRE(hw.regs[TB376FC_DP_QMP_COM_PA + TB376FC_DP_COM_PHY_MODE_CTRL] == 0x03U);
+
+    int idxPushIdle = -1, idxPllOff = -1, idxModeCombo = -1;
+    bool sawForbiddenBcrInMultiFunc = false;
+    for (size_t i = traceBeforePinD; i < hw.writeTrace.size(); ++i) {
+        const uint64_t pa = hw.writeTrace[i].first;
+        const uint32_t v  = hw.writeTrace[i].second;
+        if (pa == TB376FC_DP_LINK_PA + TB376FC_DP_LINK_STATE_CTRL &&
+            v == TB376FC_DP_LINK_STATE_PUSH_IDLE && idxPushIdle < 0) {
+            idxPushIdle = static_cast<int>(i);
+        }
+        if (pa == TB376FC_DP_PHY_PA + TB376FC_DP_PHY_PD_CTL && v == 0x02U && idxPllOff < 0) {
+            idxPllOff = static_cast<int>(i);
+        }
+        if (pa == TB376FC_DP_QMP_COM_PA + TB376FC_DP_COM_PHY_MODE_CTRL && v == 0x03U && idxModeCombo < 0) {
+            idxModeCombo = static_cast<int>(i);
+        }
+        if (pa == TB376FC_DP_GCC_USB3_DP_BCR_PA || pa == TB376FC_DP_GCC_USB3_PHY_BCR_PA) {
+            sawForbiddenBcrInMultiFunc = true;
+        }
+    }
+    REQUIRE(idxPushIdle >= 0 && idxPllOff > idxPushIdle && idxModeCombo > idxPllOff);
+    REQUIRE(!sawForbiddenBcrInMultiFunc);
+
+    // 3. Clean unplug (HPD-low) followed by replug into Pin Assignment C (4-lane DP-only)
+    Tb376fcDpAltModeEvent discEvt = { 0U, TB376FC_OTG_CC_NONE, 0U, 0U, false, false, false, 3U };
+    REQUIRE(tb376fc_dp_process_altmode_event(&ctrl, &discEvt, &mmio, &i2c, &rpmh, 0ULL, 0U) == TB376FC_DP_OK);
+    REQUIRE(!ctrl.active && !ctrl.linkTrained);
+
+    Tb376fcDpAltModeEvent replugPinC = { 0U, TB376FC_OTG_CC_CC2, 3U, 4U, false, true, false, 4U };
+    REQUIRE(tb376fc_dp_process_altmode_event(&ctrl, &replugPinC, &mmio, &i2c, &rpmh,
+                                             TB376FC_DP_CB2_EXT_IOVA_BASE, 1920U * 4U) == TB376FC_DP_OK);
+    REQUIRE(ctrl.active && ctrl.linkTrained && !ctrl.usb3Concurrent);
+    REQUIRE(ctrl.trainRes.trainedLanes == 4U);
+    REQUIRE(hw.regs[TB376FC_DP_QMP_COM_PA + TB376FC_DP_COM_PHY_MODE_CTRL] == 0x02U);
+
+    std::printf("  [PASS] Suite 12: USB-C Multi-Function Pin C <-> Pin D Live Teardown, Combo PHY & Replug\n");
+}
+
 } // namespace
 
 int main() {
@@ -5192,7 +5261,8 @@ int main() {
     testSuite9HidMouseSmoothnessAndReportParser();
     testSuite10HubDockFixes();
     testSuite11SuspendQuiesceModeSwitchAndIrqHpd();
-    std::printf("PASS [test_usb_dp]: 11/11 suites (%d assertions, %d failures) PASS\n",
+    testSuite12DockPinAssignmentModeTransitions();
+    std::printf("PASS [test_usb_dp]: 12/12 suites (%d assertions, %d failures) PASS\n",
                 gAssertions, gFailures);
     return (gFailures == 0) ? 0 : 1;
 }

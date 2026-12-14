@@ -539,6 +539,12 @@ typedef enum {
 #define TB376FC_DP_CTL_INTF0_BIT           UINT32_C(0x00000001)
 #define TB376FC_DP_CTL_MERGE3D1_BIT        UINT32_C(0x00000002)
 #define TB376FC_DP_DPU_LM_MAX_WIDTH        UINT32_C(2560)       // 0xa00
+#define TB376FC_DP_DPU_SINGLE_LM_MAX_PCLK_KHZ UINT32_C(450000)  // 75% of 600 MHz NOM_L1 MDP_CLK; >450 MHz uses dual-LM
+#define TB376FC_DP_SSC_MARGIN_NUM          UINT64_C(995)        // VESA DP 1.4 -0.5% worst-case SSC downspread margin
+#define TB376FC_DP_SSC_MARGIN_DEN          UINT64_C(1000)
+#define TB376FC_DP_MAX_HZ_LEGACY_DEFAULT   UINT32_C(0)          // Default: preserve 60 Hz preferred behavior bit-identically
+#define TB376FC_DP_MAX_HZ_MIN              UINT32_C(60)
+#define TB376FC_DP_MAX_HZ_MAX              UINT32_C(240)
 
 // DPU11 DMA SSPP / LM / MERGE_3D / INTF_0 Register Offsets (verified msm_drm.ko + running.dts)
 #define TB376FC_DP_SSPP_SRC_SIZE           UINT32_C(0x000)
@@ -806,6 +812,22 @@ typedef struct {
 } Tb376fcDpDpuTopology;
 
 typedef struct {
+    uint32_t streamClkKhz;  // Widebus 2 px/clk stream clock (ceil(pixelClkKhz / 2))
+    uint32_t hActiveDpu;    // hActive >> 1
+    uint32_t hBpFoldedDpu;  // (hBackPorch + hFrontPorch) >> 1
+    uint32_t hSyncWidthDpu; // hSyncWidth >> 1
+    uint32_t hTotalDpu;     // hActiveDpu + hBpFoldedDpu + hSyncWidthDpu
+    uint32_t hStart;        // hSyncWidthDpu + hBpFoldedDpu
+    uint32_t hEnd;          // hStart + hActiveDpu - 1
+    uint32_t vPeriod;       // vTotal * hTotalDpu
+    uint32_t vPulse;        // vSyncWidth * hTotalDpu
+    uint32_t vStart;        // ((vSyncWidth + vBackPorch + vFrontPorch) * hTotalDpu) + hStart
+    uint32_t displayVEnd;   // ((vSyncWidth + vBackPorch + vFrontPorch + vActive) * hTotalDpu) - 1
+    uint32_t activeVEnd;    // vStart + (vActive * hTotalDpu) - 1
+    bool     aligned;       // True when hActive, hSyncWidth, and (hBackPorch + hFrontPorch) are all even
+} Tb376fcDpWidebusTiming;
+
+typedef struct {
     uint32_t srcX;
     uint32_t srcY;
     uint32_t srcW;
@@ -857,6 +879,7 @@ typedef struct {
     uint32_t irqHpdRetrains;
     uint32_t hotplugCount;
     uint32_t ldob3VoteMv;        // 0=skip live 880mV UEFI LDOB3 (default), 1=1-cmd EN=1 only, 912..950=opt-in 3x1-cmd
+    uint32_t maxRefreshHz;       // 0=legacy 60 Hz default (tb376fc-dp-max-hz=0); 60..240=gated high-refresh ceiling
     bool     audioOptIn;         // Default true in pure host init; XNU runtime gates on tb376fc-dp-audio>=1 (0=fail-closed)
     bool     audioForceNoEdid;   // True when tb376fc-dp-audio=2 (force DP audio even without CEA-861 SAD)
 } Tb376fcDpController;
@@ -866,6 +889,7 @@ typedef struct {
 // ============================================================================
 Tb376fcDpStage tb376fc_dp_resolve_stage(bool hasArg, uint32_t rawArg);
 uint32_t tb376fc_dp_resolve_ldob3_mv(bool hasArg, uint32_t rawArg);
+uint32_t tb376fc_dp_resolve_max_refresh_hz(bool hasBootArg, uint32_t bootArgVal);
 
 // Structural Hardware Safety Firewalls
 bool tb376fc_dp_is_forbidden_pa(uint64_t physAddr, uint64_t byteLen, bool usb3Concurrent);
@@ -1078,15 +1102,29 @@ int tb376fc_dp_aux_read_edid(
     size_t edidCap,
     size_t *outEdidBytes);
 
-// EDID 1.4 / CEA-861 Parser, Mode Filter & Distinct RFC 4122 v5 UUID
+// EDID 1.4 / CEA-861 / DisplayID Parser, Mode Filter & Distinct RFC 4122 v5 UUID
 bool tb376fc_dp_edid_verify_checksum(const uint8_t block[128]);
 int tb376fc_dp_edid_parse(const uint8_t *edidBytes, size_t edidLen, Tb376fcDpEdidInfo *outInfo);
 bool tb376fc_dp_mode_fits_link(const Tb376fcDpTimingMode *mode, uint32_t linkRateKhz, uint8_t laneCount, uint8_t bpc);
+bool tb376fc_dp_mode_fits_link_ex(
+    const Tb376fcDpTimingMode *mode,
+    uint32_t linkRateKhz,
+    uint8_t laneCount,
+    uint8_t bpc,
+    bool sscEnabled);
 int tb376fc_dp_select_best_mode(
     const Tb376fcDpEdidInfo *edid,
     uint32_t linkRateKhz,
     uint8_t laneCount,
     uint32_t maxWidthCap,
+    Tb376fcDpTimingMode *outMode);
+int tb376fc_dp_select_best_mode_ex(
+    const Tb376fcDpEdidInfo *edid,
+    uint32_t linkRateKhz,
+    uint8_t laneCount,
+    uint32_t maxWidthCap,
+    bool sscEnabled,
+    uint32_t maxRefreshHz,
     Tb376fcDpTimingMode *outMode);
 void tb376fc_dp_build_ext_uuid(const Tb376fcDpEdidInfo *edid, uint64_t chipSeed, uint8_t outUuid[16]);
 uint32_t tb376fc_dp_compute_dpi(const Tb376fcDpEdidInfo *edid, uint32_t widthPx, uint32_t heightPx);
@@ -1155,6 +1193,8 @@ int tb376fc_dp_tpg_enable(const Tb376fcDpMmioOps *mmio, const Tb376fcDpTimingMod
 int tb376fc_dp_tpg_disable(const Tb376fcDpMmioOps *mmio);
 
 int tb376fc_dp_dpu_plan_topology(uint32_t width, uint32_t height, Tb376fcDpDpuTopology *outTopo);
+int tb376fc_dp_dpu_plan_topology_for_mode(const Tb376fcDpTimingMode *mode, Tb376fcDpDpuTopology *outTopo);
+int tb376fc_dp_calc_widebus_timing(const Tb376fcDpTimingMode *mode, Tb376fcDpWidebusTiming *outTiming);
 bool tb376fc_dp_dpu_format_regs(uint32_t fourcc, uint32_t *outSrcFormat, uint32_t *outUnpackPat);
 bool tb376fc_dp_mode_is_scanout_capable(const Tb376fcDpTimingMode *mode, uint32_t maxWidthCap);
 int tb376fc_dp_dpu_configure_pipeline(
@@ -1351,11 +1391,26 @@ int tb376fc_dp_ext_disp_prepare_mode_switch(
     const Tb376fcDpMmioOps *mmio,
     const Tb376fcDpExtCb2Ops *cb2);
 uint32_t tb376fc_dp_ext_mode_score(const Tb376fcDpTimingMode *mode, uint32_t index);
+uint32_t tb376fc_dp_ext_mode_score_for_policy(
+    const Tb376fcDpTimingMode *mode,
+    uint32_t index,
+    uint32_t maxRefreshHz);
 uint32_t tb376fc_dp_ext_filter_publishable_modes(
     const Tb376fcDpEdidInfo *edid,
     uint32_t linkRateKhz,
     uint8_t laneCount,
     bool filterLink,
+    Tb376fcDpTimingMode *outModes,
+    uint32_t maxOut,
+    uint32_t *outNativeW,
+    uint32_t *outNativeH);
+uint32_t tb376fc_dp_ext_filter_publishable_modes_ex(
+    const Tb376fcDpEdidInfo *edid,
+    uint32_t linkRateKhz,
+    uint8_t laneCount,
+    bool filterLink,
+    bool sscEnabled,
+    uint32_t maxRefreshHz,
     Tb376fcDpTimingMode *outModes,
     uint32_t maxOut,
     uint32_t *outNativeW,
@@ -1409,6 +1464,14 @@ bool tb376fc_dp_ext_should_mark_scanout_pa(
     bool preparedHere,
     uint64_t firstPa,
     uint32_t dpuLlccActive);
+bool tb376fc_dp_ext_should_mark_scanout_llcc_pa(
+    bool preparedHere,
+    uint64_t firstPa,
+    uint32_t dpuLlccActive);
+bool tb376fc_dp_ext_should_sync_disconnect(
+    bool extDisplayHotplugged,
+    bool hasExtDisp,
+    bool preDisconnected);
 bool tb376fc_dp_ext_latch_is_complete(const Tb376fcDpExtLatchCheck *chk);
 
 // Mirroring 60 Hz Pacing & Fixed-Rate DP Sync
