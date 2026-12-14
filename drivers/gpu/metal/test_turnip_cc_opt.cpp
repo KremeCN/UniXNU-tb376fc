@@ -505,19 +505,36 @@ static void test_patch_embedded_header_identity() {
 }
 
 // ============================================================================
-// Suites 9-12: Per-Render-Pass 19.2 MHz GPU Timestamp Span (Patch 0007)
-// Mirrors src/freedreno/vulkan/tu_perf_rp_span.h verbatim (verified by Suite 12).
+// Suites 9-14: Per-Render-Pass 19.2 MHz GPU Timestamp Span, Causal Metal CB <->
+// KMD Fence Binding (20), and One-Time Per-sig12 IR3 Shader Meta (21) (Patch 0007).
+// Mirrors src/freedreno/vulkan/tu_perf_rp_span.h verbatim (verified by Suites 12 & 14).
 // ============================================================================
 namespace rp_span {
 
 static constexpr uint16_t kEvtRenderPassStats     = 15u;
 static constexpr uint16_t kEvtRenderPassGpuSpan   = 18u;
+static constexpr uint16_t kEvtMetalCbFenceBind    = 20u;
+static constexpr uint16_t kEvtShaderMeta          = 21u;
 static constexpr uint16_t kFlagGpuClk             = 0x0020u;
 static constexpr uint16_t kRpFlagGmem             = 0x0100u;
 static constexpr uint16_t kRpFlagSysmem           = 0x0200u;
 static constexpr uint16_t kRpFlagLoad             = 0x0400u;
 static constexpr uint16_t kRpFlagStore            = 0x0800u;
 static constexpr uint16_t kRpFlagMask             = 0x0F00u;
+
+static constexpr uint16_t kBindFlagCoalesced      = 0x0100u;
+static constexpr uint32_t kCbBindMaxUnique        = 16u;
+
+static constexpr uint16_t kShaderFlagGmem         = 0x0100u;
+static constexpr uint16_t kShaderFlagHasDepth     = 0x0200u;
+static constexpr uint16_t kShaderFlagBlendEn      = 0x0400u;
+static constexpr uint16_t kShaderFlagHasSpills    = 0x0800u;
+static constexpr uint16_t kShaderFlagLoadOpLoad   = 0x1000u;
+static constexpr uint16_t kShaderFlagStoreOpStore = 0x2000u;
+static constexpr uint16_t kShaderFlagIsCompute    = 0x4000u;
+static constexpr uint16_t kShaderFlagUbwcColor    = 0x8000u;
+static constexpr uint16_t kShaderFlagMask         = 0xFF00u;
+static constexpr uint32_t kShaderSigBitmapWords   = 64u;
 
 static constexpr uint64_t kGpuClkHz               = 19200000ull;
 static constexpr uint64_t kTimebaseHz             = 24000000ull;
@@ -918,6 +935,157 @@ static inline uint32_t ring_reap(RpGpuRing *ring,
     return out_count;
 }
 
+struct CbBindCollector {
+    uint32_t unique_ids[kCbBindMaxUnique];
+    uint32_t unique_count;
+};
+
+static inline void cb_bind_collector_init(CbBindCollector *c) {
+    if (!c)
+        return;
+    c->unique_count = 0u;
+}
+
+static inline void cb_bind_collector_add(CbBindCollector *c, uint32_t cb_id) {
+    if (!c || cb_id == 0u)
+        return;
+    for (uint32_t i = 0u; i < c->unique_count; ++i) {
+        if (c->unique_ids[i] == cb_id)
+            return;
+    }
+    if (c->unique_count < kCbBindMaxUnique)
+        c->unique_ids[c->unique_count++] = cb_id;
+}
+
+static inline uint32_t cb_bind_collector_pack(const CbBindCollector *c,
+                                              uint64_t ts_ticks_24m,
+                                              uint32_t submit_fence,
+                                              uint32_t cmdbuf_count,
+                                              WireEvent *out_events,
+                                              uint32_t max_out) {
+    if (!c || submit_fence == 0u || cmdbuf_count == 0u || !out_events || max_out == 0u ||
+        c->unique_count == 0u)
+        return 0u;
+    uint32_t emit_count = c->unique_count;
+    if (emit_count > kCbBindMaxUnique)
+        emit_count = kCbBindMaxUnique;
+    if (emit_count > max_out)
+        emit_count = max_out;
+    const uint16_t flags = (emit_count > 1u) ? kBindFlagCoalesced : 0u;
+    for (uint32_t cb_idx = 0u; cb_idx < emit_count; ++cb_idx) {
+        WireEvent &ev = out_events[cb_idx];
+        ev.ts_ticks  = ts_ticks_24m;
+        ev.pid       = 0u;
+        ev.type      = kEvtMetalCbFenceBind;
+        ev.cpu_flags = flags;
+        ev.arg0      = c->unique_ids[cb_idx];
+        ev.arg1      = submit_fence;
+        ev.aux       = static_cast<uint64_t>(cmdbuf_count) |
+                       (static_cast<uint64_t>(cb_idx & 0xFFFFu) << 32u) |
+                       (static_cast<uint64_t>(emit_count & 0xFFFFu) << 48u);
+    }
+    return emit_count;
+}
+
+static inline uint32_t pack_cb_fence_binds(uint64_t ts_ticks_24m,
+                                           uint32_t submit_fence,
+                                           const uint32_t *cmd_cb_ids,
+                                           uint32_t cmdbuf_count,
+                                           WireEvent *out_events,
+                                           uint32_t max_out) {
+    if (submit_fence == 0u || !cmd_cb_ids || cmdbuf_count == 0u || !out_events || max_out == 0u)
+        return 0u;
+    CbBindCollector col;
+    cb_bind_collector_init(&col);
+    for (uint32_t i = 0u; i < cmdbuf_count; ++i)
+        cb_bind_collector_add(&col, cmd_cb_ids[i]);
+    return cb_bind_collector_pack(&col, ts_ticks_24m, submit_fence, cmdbuf_count, out_events, max_out);
+}
+
+static inline uint32_t unpack_bind_cmdbuf_count(uint64_t aux) { return static_cast<uint32_t>(aux & 0xFFFFFFFFull); }
+static inline uint16_t unpack_bind_cb_idx(uint64_t aux)       { return static_cast<uint16_t>((aux >> 32u) & 0xFFFFull); }
+static inline uint16_t unpack_bind_unique_count(uint64_t aux) { return static_cast<uint16_t>((aux >> 48u) & 0xFFFFull); }
+
+struct ShaderMetaIn {
+    uint16_t sig12;
+    uint16_t flags;
+    uint32_t fs_instrs;
+    uint32_t fs_tex_cat5;
+    uint32_t fs_max_reg;
+    uint32_t fs_max_half_reg;
+    uint32_t fs_max_waves;
+    uint8_t  color_fmt8;
+    uint32_t fs_sstall;
+    uint32_t fs_systall;
+    uint32_t pvtmem_bytes;
+    uint32_t num_samp;
+    uint16_t blake3_hash16;
+};
+
+static inline void pack_shader_meta(uint64_t ts_ticks_24m, const ShaderMetaIn *in, WireEvent *out) {
+    if (!in || !out)
+        return;
+    const uint32_t sig12      = static_cast<uint32_t>(in->sig12 & 0xFFFu);
+    const uint32_t instrs12   = (in->fs_instrs > 0xFFFu) ? 0xFFFu : in->fs_instrs;
+    const uint32_t tex8       = (in->fs_tex_cat5 > 0xFFu) ? 0xFFu : in->fs_tex_cat5;
+    const uint32_t max_reg8   = (in->fs_max_reg > 0xFFu) ? 0xFFu : in->fs_max_reg;
+    const uint32_t max_hreg8  = (in->fs_max_half_reg > 0xFFu) ? 0xFFu : in->fs_max_half_reg;
+    const uint32_t max_waves8 = (in->fs_max_waves > 0xFFu) ? 0xFFu : in->fs_max_waves;
+    const uint32_t sstall12   = (in->fs_sstall > 0xFFFu) ? 0xFFFu : in->fs_sstall;
+    const uint32_t systall12  = (in->fs_systall > 0xFFFu) ? 0xFFFu : in->fs_systall;
+    const uint32_t pvt16      = (in->pvtmem_bytes > 0xFFFFu) ? 0xFFFFu : in->pvtmem_bytes;
+    const uint32_t samp8      = (in->num_samp > 0xFFu) ? 0xFFu : in->num_samp;
+
+    uint16_t flags = static_cast<uint16_t>(in->flags & kShaderFlagMask);
+    if (in->pvtmem_bytes > 0u)
+        flags = static_cast<uint16_t>(flags | kShaderFlagHasSpills);
+
+    out->ts_ticks  = ts_ticks_24m;
+    out->pid       = 0u;
+    out->type      = kEvtShaderMeta;
+    out->cpu_flags = flags;
+    out->arg0      = sig12 | (instrs12 << 12u) | (tex8 << 24u);
+    out->arg1      = max_reg8 | (max_hreg8 << 8u) | (max_waves8 << 16u) |
+                     (static_cast<uint32_t>(in->color_fmt8) << 24u);
+    out->aux       = static_cast<uint64_t>(sstall12) |
+                     (static_cast<uint64_t>(systall12) << 12u) |
+                     (static_cast<uint64_t>(pvt16) << 24u) |
+                     (static_cast<uint64_t>(samp8) << 40u) |
+                     (static_cast<uint64_t>(in->blake3_hash16) << 48u);
+}
+
+static inline uint16_t unpack_sm_sig12(uint32_t arg0)         { return static_cast<uint16_t>(arg0 & 0xFFFu); }
+static inline uint16_t unpack_sm_instrs(uint32_t arg0)        { return static_cast<uint16_t>((arg0 >> 12u) & 0xFFFu); }
+static inline uint8_t  unpack_sm_tex_cat5(uint32_t arg0)      { return static_cast<uint8_t>((arg0 >> 24u) & 0xFFu); }
+static inline uint8_t  unpack_sm_max_reg(uint32_t arg1)       { return static_cast<uint8_t>(arg1 & 0xFFu); }
+static inline uint8_t  unpack_sm_max_half_reg(uint32_t arg1)  { return static_cast<uint8_t>((arg1 >> 8u) & 0xFFu); }
+static inline uint8_t  unpack_sm_max_waves(uint32_t arg1)     { return static_cast<uint8_t>((arg1 >> 16u) & 0xFFu); }
+static inline uint8_t  unpack_sm_color_fmt8(uint32_t arg1)    { return static_cast<uint8_t>((arg1 >> 24u) & 0xFFu); }
+static inline uint16_t unpack_sm_sstall(uint64_t aux)         { return static_cast<uint16_t>(aux & 0xFFFull); }
+static inline uint16_t unpack_sm_systall(uint64_t aux)        { return static_cast<uint16_t>((aux >> 12u) & 0xFFFull); }
+static inline uint16_t unpack_sm_pvtmem(uint64_t aux)         { return static_cast<uint16_t>((aux >> 24u) & 0xFFFFull); }
+static inline uint8_t  unpack_sm_num_samp(uint64_t aux)       { return static_cast<uint8_t>((aux >> 40u) & 0xFFull); }
+static inline uint16_t unpack_sm_blake3_hash16(uint64_t aux)  { return static_cast<uint16_t>((aux >> 48u) & 0xFFFFull); }
+
+static inline bool shader_sig_bitmap_claim(uint64_t bitmap[kShaderSigBitmapWords], uint16_t sig12) {
+    if (!bitmap)
+        return false;
+    const uint32_t s = static_cast<uint32_t>(sig12 & 0xFFFu);
+    const uint32_t word = s >> 6u;
+    const uint64_t mask = 1ull << (s & 63u);
+    if ((__atomic_load_n(&bitmap[word], __ATOMIC_RELAXED) & mask) != 0ull)
+        return false;
+    const uint64_t prev = __atomic_fetch_or(&bitmap[word], mask, __ATOMIC_RELAXED);
+    return (prev & mask) == 0ull;
+}
+
+static inline void shader_sig_bitmap_reset(uint64_t bitmap[kShaderSigBitmapWords]) {
+    if (!bitmap)
+        return;
+    for (uint32_t i = 0u; i < kShaderSigBitmapWords; ++i)
+        __atomic_store_n(&bitmap[i], 0ull, __ATOMIC_RELAXED);
+}
+
 } // namespace rp_span
 
 static void test_rp_gpu_span_19p2m_ticks_and_env() {
@@ -1257,6 +1425,270 @@ static void test_rp_gpu_span_ring_wrap_fifo_discard_and_patch0007() {
     assert(p0007.find("tu_pass_stamp<CHIP>(&cmd_buffer->cs, perf_stamps + 8)") != std::string::npos);
 }
 
+static void test_cb_fence_bind_collection_dedup_and_packing() {
+    rp_span::WireEvent out[rp_span::kCbBindMaxUnique];
+
+    // 1. Single-CB submit: 1 record, coalesced flag clear.
+    {
+        const uint32_t ids[1] = {42u};
+        const uint32_t n = rp_span::pack_cb_fence_binds(
+            0x123456789ABCDEF0ull, 777u, ids, 1u, out, rp_span::kCbBindMaxUnique);
+        assert(n == 1u);
+        assert(out[0].ts_ticks == 0x123456789ABCDEF0ull);
+        assert(out[0].pid == 0u);
+        assert(out[0].type == rp_span::kEvtMetalCbFenceBind);
+        assert(out[0].cpu_flags == 0u);
+        assert(out[0].arg0 == 42u);
+        assert(out[0].arg1 == 777u);
+        assert(rp_span::unpack_bind_cmdbuf_count(out[0].aux) == 1u);
+        assert(rp_span::unpack_bind_cb_idx(out[0].aux) == 0u);
+        assert(rp_span::unpack_bind_unique_count(out[0].aux) == 1u);
+    }
+
+    // 2. Multiple VkCommandBuffers sharing 1 Metal CB (plus zero-ID internal CBs): deduplicated, not coalesced.
+    {
+        const uint32_t ids[5] = {0u, 99u, 99u, 0u, 99u};
+        const uint32_t n = rp_span::pack_cb_fence_binds(
+            900000ull, 888u, ids, 5u, out, rp_span::kCbBindMaxUnique);
+        assert(n == 1u);
+        assert(out[0].cpu_flags == 0u);
+        assert(out[0].arg0 == 99u);
+        assert(out[0].arg1 == 888u);
+        assert(rp_span::unpack_bind_cmdbuf_count(out[0].aux) == 5u);
+        assert(rp_span::unpack_bind_cb_idx(out[0].aux) == 0u);
+        assert(rp_span::unpack_bind_unique_count(out[0].aux) == 1u);
+    }
+
+    // 3. Coalesced multi-CB submit: preserves first-seen order, deduplicates repeats, sets COALESCED flag.
+    {
+        const uint32_t ids[7] = {0u, 101u, 202u, 101u, 0u, 303u, 202u};
+        const uint32_t n = rp_span::pack_cb_fence_binds(
+            1234567ull, 999u, ids, 7u, out, rp_span::kCbBindMaxUnique);
+        assert(n == 3u);
+        const uint32_t expected_ids[3] = {101u, 202u, 303u};
+        for (uint32_t i = 0u; i < 3u; ++i) {
+            assert(out[i].ts_ticks == 1234567ull);
+            assert(out[i].pid == 0u);
+            assert(out[i].type == rp_span::kEvtMetalCbFenceBind);
+            assert(out[i].cpu_flags == rp_span::kBindFlagCoalesced);
+            assert(out[i].arg0 == expected_ids[i]);
+            assert(out[i].arg1 == 999u);
+            assert(rp_span::unpack_bind_cmdbuf_count(out[i].aux) == 7u);
+            assert(rp_span::unpack_bind_cb_idx(out[i].aux) == i);
+            assert(rp_span::unpack_bind_unique_count(out[i].aux) == 3u);
+        }
+    }
+
+    // 4. Zero-CB, zero-fence, zero-count, and null guards emit 0 records.
+    {
+        const uint32_t zeros[3] = {0u, 0u, 0u};
+        const uint32_t valid[1] = {55u};
+        assert(rp_span::pack_cb_fence_binds(100ull, 500u, zeros, 3u, out, rp_span::kCbBindMaxUnique) == 0u);
+        assert(rp_span::pack_cb_fence_binds(100ull, 0u, valid, 1u, out, rp_span::kCbBindMaxUnique) == 0u);
+        assert(rp_span::pack_cb_fence_binds(100ull, 500u, valid, 0u, out, rp_span::kCbBindMaxUnique) == 0u);
+        assert(rp_span::pack_cb_fence_binds(100ull, 500u, nullptr, 1u, out, rp_span::kCbBindMaxUnique) == 0u);
+        assert(rp_span::pack_cb_fence_binds(100ull, 500u, valid, 1u, nullptr, rp_span::kCbBindMaxUnique) == 0u);
+        assert(rp_span::pack_cb_fence_binds(100ull, 500u, valid, 1u, out, 0u) == 0u);
+    }
+
+    // 5. >16 unique CB overflow clamping (24 unique CBs clamp cleanly to first 16, zero OOB).
+    {
+        uint32_t many[24];
+        for (uint32_t i = 0u; i < 24u; ++i)
+            many[i] = 1001u + i;
+        const uint32_t n = rp_span::pack_cb_fence_binds(
+            555555ull, 4242u, many, 24u, out, rp_span::kCbBindMaxUnique);
+        assert(n == 16u);
+        for (uint32_t i = 0u; i < 16u; ++i) {
+            assert(out[i].cpu_flags == rp_span::kBindFlagCoalesced);
+            assert(out[i].arg0 == 1001u + i);
+            assert(out[i].arg1 == 4242u);
+            assert(rp_span::unpack_bind_cmdbuf_count(out[i].aux) == 24u);
+            assert(rp_span::unpack_bind_cb_idx(out[i].aux) == i);
+            assert(rp_span::unpack_bind_unique_count(out[i].aux) == 16u);
+        }
+
+        // Smaller max_out cap (4) never writes past out[3].
+        rp_span::WireEvent small_out[4];
+        const uint32_t n4 = rp_span::pack_cb_fence_binds(555555ull, 4242u, many, 24u, small_out, 4u);
+        assert(n4 == 4u);
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            assert(small_out[i].arg0 == 1001u + i);
+            assert(rp_span::unpack_bind_cb_idx(small_out[i].aux) == i);
+            assert(rp_span::unpack_bind_unique_count(small_out[i].aux) == 4u);
+        }
+    }
+
+    // 6. Aux field isolation: large cmdbuf_count (0xFFFFFFFF) cannot bleed into cb_idx/unique_count.
+    {
+        rp_span::CbBindCollector col;
+        rp_span::cb_bind_collector_init(&col);
+        rp_span::cb_bind_collector_add(&col, 7u);
+        rp_span::cb_bind_collector_add(&col, 8u);
+        const uint32_t n = rp_span::cb_bind_collector_pack(
+            &col, 1ull, 2u, 0xFFFFFFFFu, out, rp_span::kCbBindMaxUnique);
+        assert(n == 2u);
+        assert(rp_span::unpack_bind_cmdbuf_count(out[1].aux) == 0xFFFFFFFFu);
+        assert(rp_span::unpack_bind_cb_idx(out[1].aux) == 1u);
+        assert(rp_span::unpack_bind_unique_count(out[1].aux) == 2u);
+    }
+}
+
+static void test_shader_meta_packing_clamping_and_dedup_bitmap() {
+    // 1. Realistic Adreno 825 fragment shader + RT flags full round-trip (no spills).
+    {
+        rp_span::ShaderMetaIn sm{};
+        sm.sig12 = 0x5A3u;
+        sm.flags = static_cast<uint16_t>(rp_span::kShaderFlagGmem | rp_span::kShaderFlagHasDepth |
+                                         rp_span::kShaderFlagBlendEn | rp_span::kShaderFlagLoadOpLoad |
+                                         rp_span::kShaderFlagStoreOpStore | rp_span::kShaderFlagUbwcColor);
+        sm.fs_instrs = 312u;
+        sm.fs_tex_cat5 = 18u;
+        sm.fs_max_reg = 14u;
+        sm.fs_max_half_reg = 8u;
+        sm.fs_max_waves = 12u;
+        sm.color_fmt8 = 97u; // VK_FORMAT_R16G16B16A16_SFLOAT
+        sm.fs_sstall = 44u;
+        sm.fs_systall = 128u;
+        sm.pvtmem_bytes = 0u;
+        sm.num_samp = 6u;
+        sm.blake3_hash16 = 0xBEEFu;
+
+        rp_span::WireEvent ev{};
+        rp_span::pack_shader_meta(0xAABBCCDDEEFF0011ull, &sm, &ev);
+        assert(ev.ts_ticks == 0xAABBCCDDEEFF0011ull);
+        assert(ev.pid == 0u);
+        assert(ev.type == rp_span::kEvtShaderMeta);
+        assert(ev.cpu_flags == sm.flags);
+        assert((ev.cpu_flags & rp_span::kShaderFlagHasSpills) == 0u);
+        assert((ev.cpu_flags & rp_span::kShaderFlagIsCompute) == 0u);
+        assert(rp_span::unpack_sm_sig12(ev.arg0) == 0x5A3u);
+        assert(rp_span::unpack_sm_instrs(ev.arg0) == 312u);
+        assert(rp_span::unpack_sm_tex_cat5(ev.arg0) == 18u);
+        assert(rp_span::unpack_sm_max_reg(ev.arg1) == 14u);
+        assert(rp_span::unpack_sm_max_half_reg(ev.arg1) == 8u);
+        assert(rp_span::unpack_sm_max_waves(ev.arg1) == 12u);
+        assert(rp_span::unpack_sm_color_fmt8(ev.arg1) == 97u);
+        assert(rp_span::unpack_sm_sstall(ev.aux) == 44u);
+        assert(rp_span::unpack_sm_systall(ev.aux) == 128u);
+        assert(rp_span::unpack_sm_pvtmem(ev.aux) == 0u);
+        assert(rp_span::unpack_sm_num_samp(ev.aux) == 6u);
+        assert(rp_span::unpack_sm_blake3_hash16(ev.aux) == 0xBEEFu);
+    }
+
+    // 2. Spills auto-sets HAS_SPILLS flag (0x0800) + clamping on every bounded field + low-byte flag mask.
+    {
+        rp_span::ShaderMetaIn sm{};
+        sm.sig12 = 0xF321u;          // mask  -> 0x321
+        sm.flags = 0x40FFu;          // mask  -> 0x4000, plus auto HAS_SPILLS -> 0x4800
+        sm.fs_instrs = 99999u;       // clamp -> 4095
+        sm.fs_tex_cat5 = 999u;       // clamp -> 255
+        sm.fs_max_reg = 500u;        // clamp -> 255
+        sm.fs_max_half_reg = 501u;   // clamp -> 255
+        sm.fs_max_waves = 502u;      // clamp -> 255
+        sm.color_fmt8 = 44u;         // BGRA8_UNORM
+        sm.fs_sstall = 8000u;        // clamp -> 4095
+        sm.fs_systall = 9000u;       // clamp -> 4095
+        sm.pvtmem_bytes = 123456u;   // clamp -> 65535
+        sm.num_samp = 400u;          // clamp -> 255
+        sm.blake3_hash16 = 0xCAFEu;
+
+        rp_span::WireEvent ev{};
+        rp_span::pack_shader_meta(42ull, &sm, &ev);
+        assert(ev.cpu_flags == static_cast<uint16_t>(rp_span::kShaderFlagIsCompute |
+                                                     rp_span::kShaderFlagHasSpills));
+        assert(rp_span::unpack_sm_sig12(ev.arg0) == 0x321u);
+        assert(rp_span::unpack_sm_instrs(ev.arg0) == 0xFFFu);
+        assert(rp_span::unpack_sm_tex_cat5(ev.arg0) == 0xFFu);
+        assert(rp_span::unpack_sm_max_reg(ev.arg1) == 0xFFu);
+        assert(rp_span::unpack_sm_max_half_reg(ev.arg1) == 0xFFu);
+        assert(rp_span::unpack_sm_max_waves(ev.arg1) == 0xFFu);
+        assert(rp_span::unpack_sm_color_fmt8(ev.arg1) == 44u);
+        assert(rp_span::unpack_sm_sstall(ev.aux) == 0xFFFu);
+        assert(rp_span::unpack_sm_systall(ev.aux) == 0xFFFu);
+        assert(rp_span::unpack_sm_pvtmem(ev.aux) == 0xFFFFu);
+        assert(rp_span::unpack_sm_num_samp(ev.aux) == 0xFFu);
+        assert(rp_span::unpack_sm_blake3_hash16(ev.aux) == 0xCAFEu);
+    }
+
+    // 3. Independent subfield isolation across arg0, arg1, and aux (zero bit bleed).
+    {
+        rp_span::WireEvent ev{};
+        { rp_span::ShaderMetaIn z{}; z.sig12 = 0xFFFu; rp_span::pack_shader_meta(0ull, &z, &ev);
+          assert(ev.arg0 == 0x00000FFFu && ev.arg1 == 0u && ev.aux == 0ull); }
+        { rp_span::ShaderMetaIn z{}; z.fs_instrs = 0xFFFu; rp_span::pack_shader_meta(0ull, &z, &ev);
+          assert(ev.arg0 == 0x00FFF000u && ev.arg1 == 0u && ev.aux == 0ull); }
+        { rp_span::ShaderMetaIn z{}; z.fs_tex_cat5 = 0xFFu; rp_span::pack_shader_meta(0ull, &z, &ev);
+          assert(ev.arg0 == 0xFF000000u && ev.arg1 == 0u && ev.aux == 0ull); }
+        { rp_span::ShaderMetaIn z{}; z.fs_max_reg = 0xFFu; rp_span::pack_shader_meta(0ull, &z, &ev);
+          assert(ev.arg0 == 0u && ev.arg1 == 0x000000FFu && ev.aux == 0ull); }
+        { rp_span::ShaderMetaIn z{}; z.fs_max_half_reg = 0xFFu; rp_span::pack_shader_meta(0ull, &z, &ev);
+          assert(ev.arg0 == 0u && ev.arg1 == 0x0000FF00u && ev.aux == 0ull); }
+        { rp_span::ShaderMetaIn z{}; z.fs_max_waves = 0xFFu; rp_span::pack_shader_meta(0ull, &z, &ev);
+          assert(ev.arg0 == 0u && ev.arg1 == 0x00FF0000u && ev.aux == 0ull); }
+        { rp_span::ShaderMetaIn z{}; z.color_fmt8 = 0xFFu; rp_span::pack_shader_meta(0ull, &z, &ev);
+          assert(ev.arg0 == 0u && ev.arg1 == 0xFF000000u && ev.aux == 0ull); }
+        { rp_span::ShaderMetaIn z{}; z.fs_sstall = 0xFFFu; rp_span::pack_shader_meta(0ull, &z, &ev);
+          assert(ev.arg0 == 0u && ev.arg1 == 0u && ev.aux == 0x0000000000000FFFull); }
+        { rp_span::ShaderMetaIn z{}; z.fs_systall = 0xFFFu; rp_span::pack_shader_meta(0ull, &z, &ev);
+          assert(ev.arg0 == 0u && ev.arg1 == 0u && ev.aux == 0x0000000000FFF000ull); }
+        { rp_span::ShaderMetaIn z{}; z.pvtmem_bytes = 0xFFFFu; rp_span::pack_shader_meta(0ull, &z, &ev);
+          assert(ev.arg0 == 0u && ev.arg1 == 0u && ev.aux == 0x000000FFFF000000ull &&
+                 ev.cpu_flags == rp_span::kShaderFlagHasSpills); }
+        { rp_span::ShaderMetaIn z{}; z.num_samp = 0xFFu; rp_span::pack_shader_meta(0ull, &z, &ev);
+          assert(ev.arg0 == 0u && ev.arg1 == 0u && ev.aux == 0x0000FF0000000000ull); }
+        { rp_span::ShaderMetaIn z{}; z.blake3_hash16 = 0xFFFFu; rp_span::pack_shader_meta(0ull, &z, &ev);
+          assert(ev.arg0 == 0u && ev.arg1 == 0u && ev.aux == 0xFFFF000000000000ull); }
+    }
+
+    // 4. Exhaustive 4096-bit atomic dedup bitmap verification (0..4095, word boundaries, reset).
+    {
+        uint64_t bitmap[rp_span::kShaderSigBitmapWords];
+        rp_span::shader_sig_bitmap_reset(bitmap);
+        assert(!rp_span::shader_sig_bitmap_claim(nullptr, 1u));
+
+        for (uint16_t s = 0u; s < 4096u; ++s) {
+            assert(rp_span::shader_sig_bitmap_claim(bitmap, s));
+            assert(!rp_span::shader_sig_bitmap_claim(bitmap, s));
+            assert(!rp_span::shader_sig_bitmap_claim(bitmap, static_cast<uint16_t>(s | 0xF000u)));
+        }
+        for (uint32_t w = 0u; w < rp_span::kShaderSigBitmapWords; ++w)
+            assert(bitmap[w] == UINT64_MAX);
+
+        // Reset clears every bit so a fresh capture session can re-emit each unique sig12 once.
+        rp_span::shader_sig_bitmap_reset(bitmap);
+        for (uint32_t w = 0u; w < rp_span::kShaderSigBitmapWords; ++w)
+            assert(bitmap[w] == 0ull);
+        assert(rp_span::shader_sig_bitmap_claim(bitmap, 0u));
+        assert(rp_span::shader_sig_bitmap_claim(bitmap, 63u));
+        assert(rp_span::shader_sig_bitmap_claim(bitmap, 64u));
+        assert(rp_span::shader_sig_bitmap_claim(bitmap, 4095u));
+        assert(!rp_span::shader_sig_bitmap_claim(bitmap, 63u));
+        assert(!rp_span::shader_sig_bitmap_claim(bitmap, 64u));
+    }
+
+    // 5. Patch 0007 causal CB-fence bind & shader-meta Turnip hook integrity check.
+    std::ifstream pf("patches/turnip/0007-perf-trace-render-pass-stats.patch", std::ios::binary);
+    assert(pf.good());
+    std::ostringstream pss;
+    pss << pf.rdbuf();
+    const std::string p0007 = pss.str();
+    assert(p0007.find("TU_PERF_EVT_METAL_CB_FENCE_BIND   UINT16_C(20)") != std::string::npos);
+    assert(p0007.find("TU_PERF_EVT_SHADER_META           UINT16_C(21)") != std::string::npos);
+    assert(p0007.find("TU_PERF_BIND_FLAG_COALESCED       UINT16_C(0x0100)") != std::string::npos);
+    assert(p0007.find("TU_PERF_SHADER_FLAG_UBWC_COLOR    UINT16_C(0x8000)") != std::string::npos);
+    assert(p0007.find("tu_perf_pack_cb_fence_binds") != std::string::npos);
+    assert(p0007.find("tu_perf_pack_shader_meta") != std::string::npos);
+    assert(p0007.find("tu_perf_shader_sig_bitmap_claim") != std::string::npos);
+    assert(p0007.find("tu_darwin_perf_set_tls_metal_cb(uint32_t cb_id)") != std::string::npos);
+    assert(p0007.find("dw_tls_metal_cb_id") != std::string::npos);
+    assert(p0007.find("dw_perf_shader_sig_seen[TU_PERF_SHADER_SIG_BITMAP_WORDS]") != std::string::npos);
+    assert(p0007.find("uint32_t tb_perf_metal_cb_id;") != std::string::npos);
+    assert(p0007.find("tu_darwin_perf_note_cmd_cb") != std::string::npos);
+    assert(p0007.find("tu_darwin_tls_submitted_fence") != std::string::npos);
+    assert(p0007.find("+++ b/src/freedreno/vulkan/tu_clear_blit.cc") != std::string::npos);
+}
+
 } // namespace
 
 int main() {
@@ -1272,7 +1704,9 @@ int main() {
     test_rp_gpu_span_wire_packer_and_sig12();
     test_rp_gpu_span_threshold_fallback_and_top_n();
     test_rp_gpu_span_ring_wrap_fifo_discard_and_patch0007();
-    std::printf("[PASS] test_turnip_cc_opt: all 12 suites passed (stat_count=%u)\n",
+    test_cb_fence_bind_collection_dedup_and_packing();
+    test_shader_meta_packing_clamping_and_dedup_bitmap();
+    std::printf("[PASS] test_turnip_cc_opt: all 14 suites passed (stat_count=%u)\n",
                 static_cast<unsigned>(TU_CC_OPT_STAT_COUNT));
     return 0;
 }
