@@ -16,3 +16,4 @@
 0016-bridge-ycbcr-render-target-attachment.patch
 0017-metal-sync-policy-and-telemetry.patch
 0018-encoder-hot-path-dedup-and-dep-batching.patch
+0019-perf-trace-userspace-events.patch

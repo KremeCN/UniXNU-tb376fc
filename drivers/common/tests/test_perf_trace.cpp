@@ -40,9 +40,9 @@ static uint64_t fakeNowTicks(void *ctx) {
 static bool testAbiSizesOffsetsAndCodec() {
     CHECK(sizeof(Tb376fcPerfHeader) == 64u);
     CHECK(sizeof(Tb376fcPerfEvent) == 32u);
-    CHECK(TB376FC_PERF_TRACE_RING_CAPACITY == 65536u);
-    CHECK(TB376FC_PERF_TRACE_RING_BYTES == 2097152u);
-    CHECK(TB376FC_PERF_TRACE_MAX_TOTAL_BYTES == 2097216u);
+    CHECK(TB376FC_PERF_TRACE_RING_CAPACITY == 131072u);
+    CHECK(TB376FC_PERF_TRACE_RING_BYTES == 4194304u);
+    CHECK(TB376FC_PERF_TRACE_MAX_TOTAL_BYTES == 4194368u);
     CHECK(TB376FC_USBDBG_PERF_PULL_MAX_DATA == 3520u);
 
     // Verify exact locked field offsets (zero struct padding)
@@ -87,7 +87,7 @@ static bool testAbiSizesOffsetsAndCodec() {
     CHECK(outHdr.version == TB376FC_PERF_TRACE_VERSION);
     CHECK(outHdr.headerBytes == 64u && outHdr.eventBytes == 32u);
     CHECK(outHdr.timebaseHz == 24000000u && outHdr.gpuClkHz == 19200000u);
-    CHECK(outHdr.ringCap == 65536u && outHdr.count == 1234u);
+    CHECK(outHdr.ringCap == 131072u && outHdr.count == 1234u);
     CHECK(outHdr.totalWritten == 70000ULL && outHdr.dropped == 4464ULL && outHdr.startSeq == 68766ULL);
     CHECK(outHdr.flags == inHdr.flags && outHdr.reserved == 0u);
 
@@ -313,7 +313,7 @@ static bool testMultithreadedLockFreeStress() {
     CHECK(tb376fc_perf_set_enabled(1u) == TB376FC_PERF_OK);
 
     constexpr uint32_t kNumWriters = 6u;
-    constexpr uint32_t kEventsPerWriter = 15000u;
+    constexpr uint32_t kEventsPerWriter = 25000u;
     std::atomic<bool> stopReaders{false};
     std::atomic<uint64_t> readerChunks{0ULL};
     std::atomic<uint64_t> readerBadHeaders{0ULL};

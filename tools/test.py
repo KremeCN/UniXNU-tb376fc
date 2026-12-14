@@ -888,6 +888,18 @@ def _build_registry() -> list[SuiteSpec]:
             env=(("ASAN_OPTIONS", "detect_leaks=0"),),
         ),
         SuiteSpec(
+            name="test_metal_perf_trace",
+            subsystem="gpu",
+            kind="test",
+            description="Userspace Metal/Turnip PRF1 batching & KMD 0x7104 ingestion/sanitization verifier",
+            needs_shared=("perf_trace",),
+            extra_flags=("-O2",),
+            defines=("TB376FC_A825_HOST_TEST=1", "TB376FC_PERF_HOST_TEST=1"),
+            includes=("drivers/common", "drivers/gpu/kmd", "drivers/gpu/metal"),
+            sources=("drivers/gpu/metal/test_metal_perf_trace.cpp",),
+            env=(("ASAN_OPTIONS", "detect_leaks=0"),),
+        ),
+        SuiteSpec(
             name="test_gpu_gmem_policy",
             subsystem="gpu",
             kind="test",

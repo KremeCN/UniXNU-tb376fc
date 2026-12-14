@@ -4,3 +4,4 @@
 0004-gmem-nobin-and-scissor-tile-culling.patch
 0005-gmem-store-dontcare-and-nobin-policy.patch
 0006-a825-fp16-and-bo-cache-tuning.patch
+0007-perf-trace-render-pass-stats.patch

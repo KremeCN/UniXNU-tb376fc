@@ -3845,8 +3845,10 @@ IOReturn Tb376fcNovatekTouchService::emitHidReportEx(
             hidContacts, outCount, lastHidReport_, sizeof(lastHidReport_), &reportLen) != 0) {
         return kIOReturnBadArgument;
     }
-    tb376fc_touch_hid_reports_sent = tb376fc_touch_hid_reports_sent + 1U;
-    if (tb376fcPerfTraceEnabled() != 0U) {
+    const uint32_t hidReportSeq = tb376fc_touch_hid_reports_sent + 1U;
+    tb376fc_touch_hid_reports_sent = hidReportSeq;
+    const bool perfTraceOn = (__builtin_expect(tb376fcPerfTraceEnabled() != 0U, 0) != 0);
+    if (perfTraceOn) {
 #ifdef TB376FC_WITH_ORIGINAL_HID_ABI
         const uint8_t edgeNow = (__atomic_load_n(&gTb376fcEdgeSwipeActive, __ATOMIC_ACQUIRE) != 0U) ? 1U : 0U;
 #else
@@ -3861,7 +3863,7 @@ IOReturn Tb376fcNovatekTouchService::emitHidReportEx(
             0U,
             tb376fcBenchPackTouchArg0(firstX, firstY),
             tb376fcBenchPackTouchArg1(outCount, hidFrame.activeCount, firstStatus, edgeNow),
-            static_cast<uint64_t>(tb376fc_touch_hid_reports_sent));
+            static_cast<uint64_t>(hidReportSeq));
     }
 
 #ifdef TB376FC_WITH_ORIGINAL_HID_ABI
@@ -3873,7 +3875,20 @@ IOReturn Tb376fcNovatekTouchService::emitHidReportEx(
     if (effectiveCancelMask != 0U) {
         __atomic_store_n(&gTb376fcPalmCancelIdMask, effectiveCancelMask, __ATOMIC_RELEASE);
     }
+    const uint64_t hidT0 = perfTraceOn ? mach_absolute_time() : 0ULL;
     const IOReturn rc = handleReport(reportDesc, 0U /* kIOHIDReportTypeInput */, 0U);
+    if (__builtin_expect(perfTraceOn, 0)) {
+        static constexpr uint16_t kTb376fcPerfEvtHidDispatch = 2U;
+        const uint64_t hidT1 = mach_absolute_time();
+        const uint64_t hidTicks = (hidT1 >= hidT0) ? (hidT1 - hidT0) : 0ULL;
+        tb376fcPerfTraceRecord(
+            kTb376fcPerfEvtHidDispatch,
+            0U,
+            0U,
+            hidReportSeq,
+            static_cast<uint32_t>(rc),
+            hidTicks);
+    }
     if (effectiveCancelMask != 0U) {
         __atomic_store_n(&gTb376fcPalmCancelIdMask, 0U, __ATOMIC_RELEASE);
     }

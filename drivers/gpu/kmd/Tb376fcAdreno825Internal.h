@@ -396,9 +396,161 @@ bool tb376fcA825DecodeTsensV2(uint32_t rawStatus, int32_t *outDeciC);
 uint32_t tb376fcA825PickEpssRow(const uint32_t *mhz, const uint32_t *cores, uint32_t rows, uint32_t domainIdx, uint32_t targetMhz);
 
 // ============================================================================
-// Pure-Core: LLCC-Only Import Attr Selection + 0x7102 Clean Range Helpers
+// Pure-Core: LLCC-Only Import Attr Selection + 0x7102 Clean Range + 0x7104 Perf Batch
 // ============================================================================
 constexpr uint32_t kA825MethodCleanImportRange    = UINT32_C(0x7102);
+constexpr uint32_t kA825MethodPerfEmitBatch       = UINT32_C(0x7104);
+constexpr uint32_t kA825PerfBatchEventBytes       = 32u;
+constexpr uint32_t kA825PerfBatchMaxEvents        = 16u;
+constexpr uint32_t kA825PerfBatchMaxBytes         = kA825PerfBatchMaxEvents * kA825PerfBatchEventBytes;
+constexpr uint64_t kA825PerfMaxClockSkewTicks     = UINT64_C(24000000) * UINT64_C(5);
+constexpr uint16_t kA825PerfEvtMetalCommit        = 3u;
+constexpr uint16_t kA825PerfEvtMetalWusWait       = 4u;
+constexpr uint16_t kA825PerfEvtM2vEncodeDone      = 5u;
+constexpr uint16_t kA825PerfEvtRenderPassStats    = 15u;
+constexpr uint16_t kA825PerfUserForbiddenFlags    = UINT16_C(0x0030); // IRQ_CTX (0x10) | GPU_CLK (0x20)
+
+struct Tb376fcA825PerfWireEvent {
+    uint64_t tsTicks;
+    uint32_t pid;
+    uint16_t type;
+    uint16_t cpuFlags;
+    uint32_t arg0;
+    uint32_t arg1;
+    uint64_t aux;
+};
+static_assert(sizeof(Tb376fcA825PerfWireEvent) == kA825PerfBatchEventBytes,
+              "Tb376fcA825PerfWireEvent must match 32-byte PRF1 ABI");
+
+static inline bool tb376fcA825PerfEventTypeAllowed(uint16_t type) {
+    return type == kA825PerfEvtMetalCommit ||
+           type == kA825PerfEvtMetalWusWait ||
+           type == kA825PerfEvtM2vEncodeDone ||
+           type == kA825PerfEvtRenderPassStats;
+}
+
+static inline uint64_t tb376fcA825SanitizePerfTimestamp(uint64_t userTs, uint64_t nowTicks) {
+    if (userTs == 0ull) {
+        return nowTicks;
+    }
+    const uint64_t diff = (userTs >= nowTicks) ? (userTs - nowTicks) : (nowTicks - userTs);
+    if (diff > kA825PerfMaxClockSkewTicks) {
+        return nowTicks;
+    }
+    return userTs;
+}
+
+static inline uint16_t tb376fcA825SanitizePerfCpuFlags(uint16_t rawFlags) {
+    return static_cast<uint16_t>(rawFlags & static_cast<uint16_t>(~kA825PerfUserForbiddenFlags));
+}
+
+typedef uint64_t (*Tb376fcA825PerfNowFn)(void *ctx);
+typedef void (*Tb376fcA825PerfEmitAtFn)(
+    void *ctx,
+    uint64_t tsTicks,
+    uint16_t type,
+    uint32_t pid,
+    uint16_t cpuFlags,
+    uint32_t arg0,
+    uint32_t arg1,
+    uint64_t aux);
+
+struct Tb376fcA825PerfBatchResult {
+    int status;
+    uint32_t enabled;
+    uint32_t accepted;
+    uint32_t rejected;
+};
+
+static inline uint16_t tb376fcA825PerfRdLe16(const uint8_t *p) {
+    return static_cast<uint16_t>(
+        static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8u));
+}
+
+static inline uint32_t tb376fcA825PerfRdLe32(const uint8_t *p) {
+    return static_cast<uint32_t>(p[0]) |
+           (static_cast<uint32_t>(p[1]) << 8u) |
+           (static_cast<uint32_t>(p[2]) << 16u) |
+           (static_cast<uint32_t>(p[3]) << 24u);
+}
+
+static inline uint64_t tb376fcA825PerfRdLe64(const uint8_t *p) {
+    return static_cast<uint64_t>(tb376fcA825PerfRdLe32(p)) |
+           (static_cast<uint64_t>(tb376fcA825PerfRdLe32(p + 4u)) << 32u);
+}
+
+static inline void tb376fcA825PerfWrLe32(uint8_t *p, uint32_t v) {
+    p[0] = static_cast<uint8_t>(v & 0xFFu);
+    p[1] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+    p[2] = static_cast<uint8_t>((v >> 16u) & 0xFFu);
+    p[3] = static_cast<uint8_t>((v >> 24u) & 0xFFu);
+}
+
+static inline Tb376fcA825PerfBatchResult tb376fcA825IngestPerfBatch(
+    const void *inBuf,
+    size_t inSz,
+    void *outBuf,
+    size_t outSz,
+    uint32_t perfEnabled,
+    uint32_t authPid,
+    Tb376fcA825PerfNowFn nowFn,
+    Tb376fcA825PerfEmitAtFn emitFn,
+    void *ctx) {
+    Tb376fcA825PerfBatchResult res = {
+        TB376FC_A825_OK,
+        (perfEnabled != 0u) ? 1u : 0u,
+        0u,
+        0u,
+    };
+    if (inSz == 0u) {
+        if (outBuf && outSz >= sizeof(uint32_t)) {
+            tb376fcA825PerfWrLe32(static_cast<uint8_t *>(outBuf), res.enabled);
+        }
+        return res;
+    }
+    if (!inBuf || (inSz % kA825PerfBatchEventBytes) != 0u || inSz > kA825PerfBatchMaxBytes) {
+        res.status = TB376FC_A825_ERR_ARG;
+        return res;
+    }
+    if (res.enabled == 0u) {
+        if (outBuf && outSz >= sizeof(uint32_t)) {
+            tb376fcA825PerfWrLe32(static_cast<uint8_t *>(outBuf), 0u);
+        }
+        return res;
+    }
+
+    const uint64_t nowTicks = nowFn ? nowFn(ctx) : 0ull;
+    const uint8_t *raw = static_cast<const uint8_t *>(inBuf);
+    const size_t count = inSz / kA825PerfBatchEventBytes;
+    for (size_t i = 0u; i < count; ++i) {
+        const uint8_t *rec = raw + (i * kA825PerfBatchEventBytes);
+        const uint64_t userTs   = tb376fcA825PerfRdLe64(rec + 0u);
+        const uint16_t evType   = tb376fcA825PerfRdLe16(rec + 12u);
+        const uint16_t rawFlags = tb376fcA825PerfRdLe16(rec + 14u);
+        const uint32_t arg0     = tb376fcA825PerfRdLe32(rec + 16u);
+        const uint32_t arg1     = tb376fcA825PerfRdLe32(rec + 20u);
+        const uint64_t aux      = tb376fcA825PerfRdLe64(rec + 24u);
+        if (!tb376fcA825PerfEventTypeAllowed(evType)) {
+            ++res.rejected;
+            continue;
+        }
+        const uint64_t ts = tb376fcA825SanitizePerfTimestamp(userTs, nowTicks);
+        const uint16_t flags = tb376fcA825SanitizePerfCpuFlags(rawFlags);
+        if (emitFn) {
+            emitFn(ctx, ts, evType, authPid, flags, arg0, arg1, aux);
+        }
+        ++res.accepted;
+    }
+
+    if (res.accepted == 0u && res.rejected > 0u) {
+        res.status = TB376FC_A825_ERR_ARG;
+        return res;
+    }
+    if (outBuf && outSz >= sizeof(uint32_t)) {
+        tb376fcA825PerfWrLe32(static_cast<uint8_t *>(outBuf), 1u);
+    }
+    return res;
+}
 constexpr uint32_t kA825CleanFlagInvalidate       = (1u << 0);  // dc civac (GPU->CPU readback) instead of dc cvac
 constexpr uint32_t kA825CleanFlagRegisterClient   = (1u << 1);  // opt client into precision userspace seed flush
 constexpr uint32_t kA825CleanFlagWrapped          = (1u << 2);  // telemetry tag: dirty/GPU-written wrapped no-copy buffer
@@ -578,6 +730,7 @@ static constexpr uint32_t kA825AbiParamsHostImport          = 1u;
 static constexpr uint32_t kA825AbiParamsMemoryPressure      = 4u;
 static constexpr uint32_t kA825AbiParamsImportRwCoherent    = 128u;
 static constexpr uint32_t kA825AbiParamsImportUncachedProbe = 256u;
+static constexpr uint32_t kA825AbiParamsPerfTrace           = 512u;
 static constexpr uint32_t kA825AbiMapFlagRequireUncached    = 1u;
 
 // Pool memory-pressure hysteresis thresholds (KiB) and 2-bit latch state.
@@ -621,6 +774,11 @@ static inline uint32_t tb376fcA825BuildQueryFlags(bool poolPressure) {
     return kA825AbiParamsHostImport |
            (poolPressure ? kA825AbiParamsMemoryPressure : 0u) |
            kA825AbiParamsImportUncachedProbe;
+}
+
+static inline uint32_t tb376fcA825BuildQueryFlagsEx(bool poolPressure, bool perfTraceEnabled) {
+    return tb376fcA825BuildQueryFlags(poolPressure) |
+           (perfTraceEnabled ? kA825AbiParamsPerfTrace : 0u);
 }
 
 enum Tb376fcA825BoMapProbeStatus : int {
@@ -1273,6 +1431,14 @@ void a825TryRetireStampsFromIrq(uint32_t obsFence);
 extern "C" {
 extern uint32_t tb376fcPerfTraceEnabled(void);
 extern void tb376fcPerfTraceRecord(
+    uint16_t type,
+    uint32_t pid,
+    uint16_t cpuFlags,
+    uint32_t arg0,
+    uint32_t arg1,
+    uint64_t aux);
+extern void tb376fcPerfTraceRecordAt(
+    uint64_t tsTicks,
     uint16_t type,
     uint32_t pid,
     uint16_t cpuFlags,

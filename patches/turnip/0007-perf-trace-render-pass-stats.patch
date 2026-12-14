@@ -1,0 +1,385 @@
+From: KremeCN and UniXNU-tb376fc Contributors
+Subject: [PATCH] Turnip: emit batched PRF1 RENDER_PASS_STATS via KMD 0x7104
+
+Probes KMD selector 0x7104 once at dw_open_connection() and exports
+tu_darwin_perf_trace_enabled() / tu_darwin_perf_emit_batch() over the
+process's existing AGXAccelerator connection. When disabled (production),
+adds zero syscalls, zero locks, and zero timestamps. When enabled,
+collects per-render-pass RENDER_PASS_STATS (15) into a fixed per-cmdbuf
+slot table and flushes once per vkQueueSubmit outside submit_mutex.
+
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -223,6 +223,7 @@
+ 
+ static NativeAdrenoAbiPriority dw_priority;
+ static bool dw_priority_known;
++static int dw_perf_trace_enabled = 0;
+ 
+ static kern_return_t
+ dw_call(uint32_t method, const void *in, size_t in_size, void *out,
+@@ -315,6 +316,13 @@
+    dw.open = true;
+    dw.inflight_count = 0;
+    dw.last_fence = 0;
++   {
++      uint32_t perf_en = 0u;
++      if (dw_call(0x7104u, NULL, 0, &perf_en, sizeof(perf_en)) == KERN_SUCCESS && perf_en != 0u)
++         p_atomic_set(&dw_perf_trace_enabled, 1);
++      else
++         p_atomic_set(&dw_perf_trace_enabled, 0);
++   }
+ 
+    /* Normal until Metal queues publish their current requests. An explicit environment override is also accepted. */
+    {
+@@ -451,9 +459,223 @@
+    return (rep.result_flags & 1u) ? 1 : 0;
+ }
+ 
++/* TB376FC: Batched PRF1 userspace PerfTrace ingestion over KMD selector 0x7104.
++ * Probed once at dw_open_connection(): when disabled (production), 0 syscalls,
++ * 0 locks, and 0 timestamps are executed on any hot path. */
++#define TU_DARWIN_METHOD_PERF_EMIT_BATCH 0x7104u
++#define TU_DARWIN_PERF_MAX_BATCH 16u
++#define TU_DARWIN_PERF_RP_SLOTS 32u
++
++struct tu_darwin_perf_event {
++   uint64_t ts_ticks;
++   uint32_t pid;
++   uint16_t type;
++   uint16_t cpu_flags;
++   uint32_t arg0;
++   uint32_t arg1;
++   uint64_t aux;
++};
++static_assert(sizeof(struct tu_darwin_perf_event) == 32, "PRF1 event must be 32 B");
++
++extern "C" __attribute__((visibility("default"))) uint32_t tu_darwin_perf_trace_enabled(void);
++extern "C" __attribute__((visibility("default"))) uint32_t
++tu_darwin_perf_trace_enabled(void)
++{
++   return p_atomic_read(&dw_perf_trace_enabled) ? 1u : 0u;
++}
++
++extern "C" __attribute__((visibility("default"))) int
++tu_darwin_perf_emit_batch(const void *events, uint32_t count);
++extern "C" __attribute__((visibility("default"))) int
++tu_darwin_perf_emit_batch(const void *events, uint32_t count)
++{
++   if (!p_atomic_read(&dw_perf_trace_enabled))
++      return 0;
++   if (!events || count == 0u)
++      return 0;
++   if (count > 64u)
++      count = 64u;
++   const uint8_t *base = (const uint8_t *)events;
++   uint32_t sent = 0u;
++   while (sent < count) {
++      const uint32_t chunk = (count - sent > TU_DARWIN_PERF_MAX_BATCH)
++                                ? TU_DARWIN_PERF_MAX_BATCH
++                                : (count - sent);
++      pthread_mutex_lock(&dw.lock);
++      if (!dw.open) {
++         pthread_mutex_unlock(&dw.lock);
++         return -1;
++      }
++      ++dw_conn_refs;
++      pthread_mutex_unlock(&dw.lock);
++      uint32_t still_enabled = 0u;
++      const kern_return_t kr = dw_call(
++         TU_DARWIN_METHOD_PERF_EMIT_BATCH,
++         base + (size_t)sent * sizeof(struct tu_darwin_perf_event),
++         (size_t)chunk * sizeof(struct tu_darwin_perf_event),
++         &still_enabled,
++         sizeof(still_enabled));
++      pthread_mutex_lock(&dw.lock);
++      dw_conn_release_locked();
++      pthread_mutex_unlock(&dw.lock);
++      if (kr != KERN_SUCCESS)
++         return -1;
++      if (still_enabled == 0u) {
++         /* Transient PRFD pause: keep dw_perf_trace_enabled intact for PRFE resume. */
++         return (int)sent;
++      }
++      sent += chunk;
++   }
++   return (int)sent;
++}
++
++struct tu_darwin_perf_rp_slot {
++   uintptr_t cmd_key;
++   uint32_t pass_count;
++   uint32_t gmem_count;
++   uint16_t flags_or;
++   uint16_t max_w;
++   uint16_t max_h;
++   uint32_t total_draws;
++   uint32_t total_tiles;
++   uint64_t total_dram_bytes;
++   uint64_t last_ts;
++};
++static pthread_mutex_t dw_perf_rp_lock = PTHREAD_MUTEX_INITIALIZER;
++static struct tu_darwin_perf_rp_slot dw_perf_rp_slots[TU_DARWIN_PERF_RP_SLOTS];
++static uint32_t dw_perf_rp_evict_cursor = 0u;
++
++static void
++tu_darwin_perf_rp_pack_slot(const struct tu_darwin_perf_rp_slot *s, struct tu_darwin_perf_event *out)
++{
++   const uint32_t passes16 = (s->pass_count > 0xFFFFu) ? 0xFFFFu : s->pass_count;
++   const uint32_t gmem16 = (s->gmem_count > passes16) ? passes16 : s->gmem_count;
++   const uint32_t draws16 = (s->total_draws > 0xFFFFu) ? 0xFFFFu : s->total_draws;
++   const uint32_t tiles16 = (s->total_tiles > 0xFFFFu) ? 0xFFFFu : s->total_tiles;
++   const uint64_t bytes32 = (s->total_dram_bytes > UINT32_MAX) ? (uint64_t)UINT32_MAX : s->total_dram_bytes;
++   out->ts_ticks = s->last_ts;
++   out->pid = 0u;
++   out->type = 15u; /* TB376FC_PERF_EVT_RENDER_PASS_STATS */
++   out->cpu_flags = (uint16_t)(s->flags_or | 0x1000u /* RP_FLAG_AGGREGATED */);
++   out->arg0 = ((uint32_t)s->max_w << 16u) | (uint32_t)s->max_h;
++   out->arg1 = passes16 | (gmem16 << 16u);
++   out->aux = (uint64_t)draws16 | ((uint64_t)tiles16 << 16u) | (bytes32 << 32u);
++}
++
++extern "C" void tu_darwin_perf_rp_append(uintptr_t cmd_key, const void *ev32);
++extern "C" void
++tu_darwin_perf_rp_append(uintptr_t cmd_key, const void *ev32)
++{
++   if (!p_atomic_read(&dw_perf_trace_enabled) || !cmd_key || !ev32)
++      return;
++   struct tu_darwin_perf_event ev;
++   memcpy(&ev, ev32, sizeof(ev));
++   const uint16_t w = (uint16_t)((ev.arg0 >> 16u) & 0xFFFFu);
++   const uint16_t h = (uint16_t)(ev.arg0 & 0xFFFFu);
++   const uint32_t draws = (uint32_t)(ev.aux & 0xFFFFu);
++   const uint32_t tiles = (uint32_t)((ev.aux >> 16u) & 0xFFFFu);
++   const uint64_t dram = (ev.aux >> 32u);
++   struct tu_darwin_perf_event evicted_ev;
++   bool has_evicted = false;
++   pthread_mutex_lock(&dw_perf_rp_lock);
++   struct tu_darwin_perf_rp_slot *target = NULL;
++   struct tu_darwin_perf_rp_slot *empty = NULL;
++   for (uint32_t i = 0u; i < TU_DARWIN_PERF_RP_SLOTS; ++i) {
++      if (dw_perf_rp_slots[i].cmd_key == cmd_key) {
++         target = &dw_perf_rp_slots[i];
++         break;
++      }
++      if (!empty && dw_perf_rp_slots[i].cmd_key == 0u)
++         empty = &dw_perf_rp_slots[i];
++   }
++   if (!target) {
++      if (empty) {
++         target = empty;
++      } else {
++         target = &dw_perf_rp_slots[dw_perf_rp_evict_cursor++ & (TU_DARWIN_PERF_RP_SLOTS - 1u)];
++         if (target->pass_count > 0u) {
++            tu_darwin_perf_rp_pack_slot(target, &evicted_ev);
++            has_evicted = true;
++         }
++      }
++      memset(target, 0, sizeof(*target));
++      target->cmd_key = cmd_key;
++   }
++   target->pass_count += 1u;
++   if (ev.cpu_flags & 0x0100u /* RP_FLAG_GMEM */)
++      target->gmem_count += 1u;
++   target->flags_or |= (uint16_t)(ev.cpu_flags & 0x0F00u);
++   if ((uint32_t)w * (uint32_t)h >= (uint32_t)target->max_w * (uint32_t)target->max_h) {
++      target->max_w = w;
++      target->max_h = h;
++   }
++   target->total_draws += draws;
++   target->total_tiles += tiles;
++   target->total_dram_bytes += dram;
++   target->last_ts = ev.ts_ticks;
++   pthread_mutex_unlock(&dw_perf_rp_lock);
++   if (has_evicted)
++      (void)tu_darwin_perf_emit_batch(&evicted_ev, 1u);
++}
++
++extern "C" void tu_darwin_perf_rp_flush_cmds(const uintptr_t *cmd_keys, uint32_t cmd_count);
++extern "C" void
++tu_darwin_perf_rp_flush_cmds(const uintptr_t *cmd_keys, uint32_t cmd_count)
++{
++   if (!p_atomic_read(&dw_perf_trace_enabled) || !cmd_keys || cmd_count == 0u)
++      return;
++   struct tu_darwin_perf_event batch[TU_DARWIN_PERF_MAX_BATCH];
++   uint32_t batch_count = 0u;
++   for (uint32_t ci = 0u; ci < cmd_count; ++ci) {
++      const uintptr_t key = cmd_keys[ci];
++      if (!key)
++         continue;
++      struct tu_darwin_perf_event agg;
++      bool found = false;
++      pthread_mutex_lock(&dw_perf_rp_lock);
++      for (uint32_t i = 0u; i < TU_DARWIN_PERF_RP_SLOTS; ++i) {
++         if (dw_perf_rp_slots[i].cmd_key == key) {
++            if (dw_perf_rp_slots[i].pass_count > 0u) {
++               tu_darwin_perf_rp_pack_slot(&dw_perf_rp_slots[i], &agg);
++               found = true;
++            }
++            memset(&dw_perf_rp_slots[i], 0, sizeof(dw_perf_rp_slots[i]));
++            break;
++         }
++      }
++      pthread_mutex_unlock(&dw_perf_rp_lock);
++      if (found) {
++         batch[batch_count++] = agg;
++         if (batch_count == TU_DARWIN_PERF_MAX_BATCH) {
++            (void)tu_darwin_perf_emit_batch(batch, batch_count);
++            batch_count = 0u;
++         }
++      }
++   }
++   if (batch_count > 0u)
++      (void)tu_darwin_perf_emit_batch(batch, batch_count);
++}
++
++extern "C" void tu_darwin_perf_rp_discard(uintptr_t cmd_key);
++extern "C" void
++tu_darwin_perf_rp_discard(uintptr_t cmd_key)
++{
++   if (!p_atomic_read(&dw_perf_trace_enabled) || !cmd_key)
++      return;
++   pthread_mutex_lock(&dw_perf_rp_lock);
++   for (uint32_t i = 0u; i < TU_DARWIN_PERF_RP_SLOTS; ++i) {
++      if (dw_perf_rp_slots[i].cmd_key == cmd_key) {
++         memset(&dw_perf_rp_slots[i], 0, sizeof(dw_perf_rp_slots[i]));
++         break;
++      }
++   }
++   pthread_mutex_unlock(&dw_perf_rp_lock);
++}
++
+ static void
+ dw_close_connection(void)
+ {
++   p_atomic_set(&dw_perf_trace_enabled, 0);
+    if (dw.open) {
+       IOServiceClose(dw.conn);
+       dw.conn = 0;
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -31,6 +31,12 @@
+ #include "tu_tracepoints.h"
+ #include "util/os_time.h"
+ #include "util/simple_mtx.h"
++#ifdef __APPLE__
++#include <mach/mach_time.h>
++extern "C" uint32_t tu_darwin_perf_trace_enabled(void);
++extern "C" void tu_darwin_perf_rp_append(uintptr_t cmd_key, const void *ev32);
++extern "C" void tu_darwin_perf_rp_discard(uintptr_t cmd_key);
++#endif
+ 
+ enum tu_cmd_buffer_status {
+    TU_CMD_BUFFER_STATUS_IDLE = 0,
+@@ -4668,6 +4674,55 @@
+    const uint64_t est_bytes = tu_gmem_policy_estimate_pass_dram_bytes(&cost_in);
+    if (est_bytes)
+       p_atomic_add(&tu_render_pass_cost_counts[TU_RP_STAT_EST_DRAM_BYTES], est_bytes);
++
++#ifdef __APPLE__
++   if (__builtin_expect(tu_darwin_perf_trace_enabled() != 0u, 0)) {
++      const VkExtent2D ext = cmd->state.render_areas[0].extent;
++      uint16_t rp_flags = sysmem ? 0x0200u /* RP_FLAG_SYSMEM */ : 0x0100u /* RP_FLAG_GMEM */;
++      if (!sysmem) {
++         if (loads_cnt > 0u)
++            rp_flags |= 0x0400u; /* RP_FLAG_LOAD */
++         if (stores_cnt > 0u)
++            rp_flags |= 0x0800u; /* RP_FLAG_STORE */
++      }
++      uint32_t color_fmt = 0u;
++      if (pass->subpass_count > 0u) {
++         const struct tu_subpass *sp0 = &pass->subpasses[0];
++         for (uint32_t ci = 0u; ci < sp0->color_count; ++ci) {
++            const uint32_t att_idx = sp0->color_attachments[ci].attachment;
++            if (att_idx != VK_ATTACHMENT_UNUSED && cmd->state.attachments &&
++                cmd->state.attachments[att_idx]) {
++               color_fmt = (uint32_t)cmd->state.attachments[att_idx]->vk.format;
++               break;
++            }
++         }
++      }
++      const uint32_t w16 = ext.width > 0xFFFFu ? 0xFFFFu : ext.width;
++      const uint32_t h16 = ext.height > 0xFFFFu ? 0xFFFFu : ext.height;
++      const uint32_t draws16 =
++         cmd->state.rp.drawcall_count > 0xFFFFu ? 0xFFFFu : cmd->state.rp.drawcall_count;
++      const uint32_t tiles_raw = sysmem ? 0u : (effective_tiles ? effective_tiles : total_tiles);
++      const uint32_t tiles16 = tiles_raw > 0xFFFFu ? 0xFFFFu : tiles_raw;
++      const uint64_t gmem_b32 = est_bytes > UINT32_MAX ? (uint64_t)UINT32_MAX : est_bytes;
++      struct {
++         uint64_t ts_ticks;
++         uint32_t pid;
++         uint16_t type;
++         uint16_t cpu_flags;
++         uint32_t arg0;
++         uint32_t arg1;
++         uint64_t aux;
++      } rp_ev;
++      rp_ev.ts_ticks = mach_absolute_time();
++      rp_ev.pid = 0u;
++      rp_ev.type = 15u; /* TB376FC_PERF_EVT_RENDER_PASS_STATS */
++      rp_ev.cpu_flags = rp_flags;
++      rp_ev.arg0 = (w16 << 16u) | h16;
++      rp_ev.arg1 = (cmd->state.total_renderpasses & 0xFFFFu) | ((color_fmt & 0xFFFFu) << 16u);
++      rp_ev.aux = (uint64_t)draws16 | ((uint64_t)tiles16 << 16u) | (gmem_b32 << 32u);
++      tu_darwin_perf_rp_append((uintptr_t)cmd, &rp_ev);
++   }
++#endif
+ }
+ 
+ extern "C" __attribute__((visibility("default"))) void tu_render_pass_cost_stats(uint64_t out[TU_RP_STAT_COUNT]);
+@@ -4865,6 +4920,10 @@
+    util_dynarray_fini(&cmd_buffer->vis_stream_bos);
+    util_dynarray_fini(&cmd_buffer->vis_stream_cs_bos);
+ 
++#ifdef __APPLE__
++   if (__builtin_expect(tu_darwin_perf_trace_enabled() != 0u, 0))
++      tu_darwin_perf_rp_discard((uintptr_t)cmd_buffer);
++#endif
+    vk_command_buffer_finish(&cmd_buffer->vk);
+    vk_free(&cmd_buffer->vk.pool->alloc, cmd_buffer);
+ }
+@@ -4877,6 +4936,10 @@
+       container_of(vk_cmd_buffer, struct tu_cmd_buffer, vk);
+ 
+    VkResult status_check_result = VK_SUCCESS;
++#ifdef __APPLE__
++   if (__builtin_expect(tu_darwin_perf_trace_enabled() != 0u, 0))
++      tu_darwin_perf_rp_discard((uintptr_t)cmd_buffer);
++#endif
+    if (TU_DEBUG_START(CHECK_CMD_BUFFER_STATUS))
+       status_check_result = tu_cmd_buffer_status_check_idle(cmd_buffer);
+ 
+--- a/src/freedreno/vulkan/tu_queue.cc
++++ b/src/freedreno/vulkan/tu_queue.cc
+@@ -18,6 +18,10 @@
+ #include "tu_dynamic_rendering.h"
+ #include "tu_image.h"
+ #include "tu_knl.h"
++#ifdef __APPLE__
++extern "C" uint32_t tu_darwin_perf_trace_enabled(void);
++extern "C" void tu_darwin_perf_rp_flush_cmds(const uintptr_t *cmd_keys, uint32_t cmd_count);
++#endif
+ 
+ static int
+ tu_get_submitqueue_priority(const struct tu_physical_device *pdevice,
+@@ -608,6 +612,20 @@
+    pthread_mutex_unlock(&device->submit_mutex);
+    pthread_cond_broadcast(&queue->device->timeline_cond);
+ 
++#ifdef __APPLE__
++   if (__builtin_expect(tu_darwin_perf_trace_enabled() != 0u, 0) && cmdbuf_count > 0u) {
++      uint32_t off = 0u;
++      while (off < cmdbuf_count) {
++         uintptr_t keys[32];
++         const uint32_t n = (cmdbuf_count - off > 32u) ? 32u : (cmdbuf_count - off);
++         for (uint32_t k = 0u; k < n; ++k)
++            keys[k] = (uintptr_t)cmd_buffers[off + k];
++         tu_darwin_perf_rp_flush_cmds(keys, n);
++         off += n;
++      }
++   }
++#endif
++
+    u_trace_context_process(&device->trace_context, false);
+ 
+ out:

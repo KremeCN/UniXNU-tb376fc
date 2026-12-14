@@ -75,6 +75,22 @@ extern "C" __attribute__((weak)) void tb376fc_display_gpu_fence_signal(uint32_t 
     (void)retired;
     __atomic_fetch_add(&gA825DispSigStubHits, 1u, __ATOMIC_RELAXED);
 }
+extern "C" __attribute__((weak)) void tb376fcPerfTraceRecordAt(
+    uint64_t tsTicks,
+    uint16_t type,
+    uint32_t pid,
+    uint16_t cpuFlags,
+    uint32_t arg0,
+    uint32_t arg1,
+    uint64_t aux) {
+    (void)tsTicks;
+    (void)type;
+    (void)pid;
+    (void)cpuFlags;
+    (void)arg0;
+    (void)arg1;
+    (void)aux;
+}
 extern volatile uint32_t native_touch_seq __attribute__((weak_import));
 extern volatile uint32_t native_touch_count __attribute__((weak_import));
 extern volatile int native_touch_xs[] __attribute__((weak_import));
@@ -417,7 +433,7 @@ static void autoloopControlEntry(void *, int) {
     uint32_t timeoutSec = 0u;
     (void)PE_parse_boot_argn("tb376fc-loop-timeout", &timeoutSec, sizeof(timeoutSec));
     if (timeoutSec > 0u && timeoutSec < 60u) timeoutSec = 60u;
-    if (timeoutSec > 600u) timeoutSec = 600u;
+    if (timeoutSec > 3600u) timeoutSec = 3600u;
     IOLog("[tb376fc-autoloop] control thread online (failsafe_timeout=%us)\n", timeoutSec);
     uint64_t startNs = 0ull;
     absolutetime_to_nanoseconds(mach_absolute_time(), &startNs);
@@ -942,6 +958,7 @@ private:
     uint32_t activeOps_ = 0u;
     uint32_t slot_ = 0xFFFFFFFFu;
     uint32_t clientId_ = 0u;
+    uint32_t clientPid_ = 0u;
     uint32_t nextQueueId_ = 1u;
     uint32_t prioFg_ = kA825MetalPrioNormal;
     uint32_t prioBg_ = kA825MetalPrioDisabled;
@@ -990,11 +1007,12 @@ bool AGXDeviceUserClient::initWithTask(task_t t, void *sec, UInt32 type, OSDicti
     setProperty("IOUserClientDefaultLockingSingleThreadExternalMethod", kOSBooleanFalse);
     owningTask_ = t;
     nextQueueId_ = 1u;
+    const int rawPid = proc_selfpid();
+    const uint32_t uPid = (rawPid > 0) ? static_cast<uint32_t>(rawPid) : 0u;
+    clientPid_ = uPid;
     handoffOnly_ = (type == kOpenTypeHandoff);
     if (handoffOnly_) return true;
 
-    const int rawPid = proc_selfpid();
-    const uint32_t uPid = (rawPid > 0) ? static_cast<uint32_t>(rawPid) : 0u;
     char pname[20] = {};
     proc_selfname(pname, static_cast<int>(sizeof(pname)));
     IOLockLock(gA825.lock);
@@ -1316,6 +1334,31 @@ IOReturn AGXDeviceUserClient::dispatchAbi(uint32_t method, const void *inBuf, si
         }
         return kIOReturnSuccess;
     }
+    if (method == kA825MethodPerfEmitBatch) {
+        const uint32_t authPid = (clientPid_ != 0u)
+            ? clientPid_
+            : ((proc_selfpid() > 0) ? static_cast<uint32_t>(proc_selfpid()) : 0u);
+        const Tb376fcA825PerfBatchResult batchRes = tb376fcA825IngestPerfBatch(
+            inBuf,
+            inSz,
+            outBuf,
+            outSz,
+            tb376fcPerfTraceEnabled(),
+            authPid,
+            [](void *) -> uint64_t { return mach_absolute_time(); },
+            [](void *,
+               uint64_t tsTicks,
+               uint16_t type,
+               uint32_t pid,
+               uint16_t cpuFlags,
+               uint32_t arg0,
+               uint32_t arg1,
+               uint64_t aux) {
+                tb376fcPerfTraceRecordAt(tsTicks, type, pid, cpuFlags, arg0, arg1, aux);
+            },
+            nullptr);
+        return (batchRes.status == TB376FC_A825_OK) ? kIOReturnSuccess : kIOReturnBadArgument;
+    }
 
     switch (method) {
         case NativeAdrenoMethodQuery: {
@@ -1329,7 +1372,7 @@ IOReturn AGXDeviceUserClient::dispatchAbi(uint32_t method, const void *inBuf, si
             p->abi_version = NativeAdrenoAbiVersion;
             p->input_bits = 48u;
             p->output_bits = 36u;
-            p->flags = tb376fcA825BuildQueryFlags(a825QueryPoolPressure());
+            p->flags = tb376fcA825BuildQueryFlagsEx(a825QueryPoolPressure(), tb376fcPerfTraceEnabled() != 0u);
             p->max_bo_bytes = kV8MaxBoBytes;
             return kIOReturnSuccess;
         }
