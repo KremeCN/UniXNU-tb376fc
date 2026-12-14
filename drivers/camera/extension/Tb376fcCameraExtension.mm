@@ -82,7 +82,10 @@ static const StreamFormatSpec kRearFormats[] = {
     { TB376FC_CAM_EXT_REAR_4X3_OUT_W,  TB376FC_CAM_EXT_REAR_4X3_OUT_H,  30u, TB376FC_CAM_MODE_FULL_4X3,  kCVPixelFormatType_420YpCbCr8BiPlanarFullRange },
     { 1280u, 720u, 30u, TB376FC_CAM_MODE_CROP_16X9, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange },
     { 1280u, 720u, 30u, TB376FC_CAM_MODE_CROP_16X9, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange },
+    { TB376FC_CAM_EXT_REAR_4K_OUT_W,   TB376FC_CAM_EXT_REAR_4K_OUT_H,   30u, TB376FC_CAM_MODE_CROP_16X9, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange },
+    { TB376FC_CAM_EXT_REAR_4K_OUT_W,   TB376FC_CAM_EXT_REAR_4K_OUT_H,   30u, TB376FC_CAM_MODE_CROP_16X9, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange },
 };
+static constexpr NSUInteger kRearFormatsNo4KCount = 6u;
 
 static CMVideoFormatDescriptionRef create_nv12_format_desc(uint32_t width, uint32_t height, OSType pixelFormat) {
     NSDictionary *ext = @{
@@ -104,17 +107,19 @@ static CMVideoFormatDescriptionRef create_nv12_format_desc(uint32_t width, uint3
     return (st == noErr) ? desc : nullptr;
 }
 
-static constexpr size_t   kTb376fcRetainQueueDepth = 4u;
-static constexpr uint32_t kTb376fcPoolMinBuffers   = 8u;
-static constexpr uint32_t kTb376fcPoolMaxBuffers   = 14u;
-
-static CVPixelBufferPoolRef create_nv12_iosurface_pool(uint32_t width, uint32_t height, OSType pixelFormat) {
-    /* Bounded 8..14-buffer pool (hard-capped via kCVPixelBufferPoolAllocationThresholdKey=14
-     * at acquisition, with 4-frame producer FIFO retention reinforced by Part A in-flight CB
-     * IOSurfaceIncrementUseCount pinning): keeps UVCAssistant <= 69 MB, cuts producer queue
-     * backlog in half (~133 ms), and expands downstream free headroom from 6 -> 10 buffers! */
+static CVPixelBufferPoolRef create_nv12_iosurface_pool(uint32_t width,
+                                                       uint32_t height,
+                                                       OSType pixelFormat,
+                                                       Tb376fcCamNv12PoolBudget *outBudget) {
+    /* Resolution-aware bounded IOSurface pool:
+     *   - <=1080p: 8..14 buffers, retain=4 (keeps UVCAssistant <= 69 MB with 10 free headroom).
+     *   - 4K 3840x2160 (11.87 MiB/surface): 4..5 buffers, retain=2 (<= 59.3 MiB <= 64 MiB GPU/Jetsam cap). */
+    Tb376fcCamNv12PoolBudget budget{};
+    if (!tb376fc_cam_compute_nv12_pool_budget(width, height, &budget)) {
+        return nullptr;
+    }
     NSDictionary *poolAttrs = @{
-        (id)kCVPixelBufferPoolMinimumBufferCountKey: @(kTb376fcPoolMinBuffers),
+        (id)kCVPixelBufferPoolMinimumBufferCountKey: @(budget.min_buffers),
     };
     NSDictionary *ioProps = @{
         @"IOSurfaceCoreAnimationCompatibility": @YES,
@@ -133,7 +138,13 @@ static CVPixelBufferPoolRef create_nv12_iosurface_pool(uint32_t width, uint32_t 
         (__bridge CFDictionaryRef)poolAttrs,
         (__bridge CFDictionaryRef)pbAttrs,
         &pool);
-    return (rc == kCVReturnSuccess) ? pool : nullptr;
+    if (rc != kCVReturnSuccess || !pool) {
+        return nullptr;
+    }
+    if (outBudget) {
+        *outBudget = budget;
+    }
+    return pool;
 }
 
 static uint32_t parse_antibanding_hz_env() {
@@ -305,6 +316,7 @@ static id g_osTransaction = nil;
     bool _usingSyntheticRuntime;
     Tb376fcMetalIspContext *_metalIsp;
     CVPixelBufferPoolRef _pixelPool;
+    Tb376fcCamNv12PoolBudget _poolBudget;
     CMVideoFormatDescriptionRef _activeFmtDesc;
     std::vector<CVPixelBufferRef> _retainedBuffers;
     Tb376fcAwbState _awb;
@@ -640,13 +652,30 @@ static void *tb376fc_stream_worker_trampoline(void *arg);
     }
 
     _runningFormatIndex = _activeFormatIndex;
-    const StreamFormatSpec &spec = _formatSpecs[_runningFormatIndex];
+    StreamFormatSpec spec = _formatSpecs[_runningFormatIndex];
     uvc_e2e_emitf(false, "uvc start_req slot=%u fmt=%ux%u synth=%d",
                   static_cast<unsigned>(_sensorSlot),
                   spec.out_width, spec.out_height,
                   _syntheticMode ? 1 : 0);
     _activeFmtDesc = create_nv12_format_desc(spec.out_width, spec.out_height, spec.pixel_format);
-    _pixelPool = create_nv12_iosurface_pool(spec.out_width, spec.out_height, spec.pixel_format);
+    _pixelPool = create_nv12_iosurface_pool(spec.out_width, spec.out_height, spec.pixel_format, &_poolBudget);
+    // Graceful high-res fallback: if 4K/high-res IOSurface pool allocation fails under memory
+    // pressure, step down cleanly to format index 0 (1080p default) instead of aborting stream start.
+    if ((!_activeFmtDesc || !_pixelPool) && _runningFormatIndex != 0u && _formatCount > 0u) {
+        if (_pixelPool) { CVPixelBufferPoolRelease(_pixelPool); _pixelPool = nullptr; }
+        if (_activeFmtDesc) { CFRelease(_activeFmtDesc); _activeFmtDesc = nullptr; }
+        _runningFormatIndex = 0u;
+        _activeFormatIndex = 0u;
+        spec = _formatSpecs[0];
+        _activeFmtDesc = create_nv12_format_desc(spec.out_width, spec.out_height, spec.pixel_format);
+        _pixelPool = create_nv12_iosurface_pool(spec.out_width, spec.out_height, spec.pixel_format, &_poolBudget);
+        if (_activeFmtDesc && _pixelPool && _stream) {
+            CMIOExtensionPropertyState *st = [CMIOExtensionPropertyState propertyStateWithValue:@(0u)];
+            [_stream notifyPropertiesChanged:@{ CMIOExtensionPropertyStreamActiveFormatIndex: st }];
+            uvc_e2e_emitf(false, "uvc start_fb slot=%u fmt=%ux%u",
+                          static_cast<unsigned>(_sensorSlot), spec.out_width, spec.out_height);
+        }
+    }
     if (!_activeFmtDesc || !_pixelPool) {
         uvc_e2e_emitf(false, "uvc start_fail slot=%u why=pool fmt=%d pool=%d",
                       static_cast<unsigned>(_sensorSlot),
@@ -782,11 +811,15 @@ static void *tb376fc_stream_worker_trampoline(void *arg);
     uint64_t prevMetaSeq = 0u;
     uint64_t lastHostNs = 0u;
     std::vector<uint8_t> safeRawCopy;
-    const Tb376fcCamBpConfig bpCfg{
-        tb376fc_cam_bp_parse_pin_max(std::getenv("TB376FC_CAM_BP_PIN_MAX"),
-                                     TB376FC_CAM_BP_DEFAULT_PIN_MAX),
-        TB376FC_CAM_BP_MAX_CONSEC_SKIPS,
+    Tb376fcCamNv12PoolBudget poolBudget = _poolBudget;
+    const uint32_t envPinMax = tb376fc_cam_bp_parse_pin_max(
+        std::getenv("TB376FC_CAM_BP_PIN_MAX"), TB376FC_CAM_BP_DEFAULT_PIN_MAX);
+    auto makeBpConfig = [&](const Tb376fcCamNv12PoolBudget &b) -> Tb376fcCamBpConfig {
+        const uint32_t pinThr = (envPinMax > 0u && envPinMax < b.bp_pin_threshold)
+            ? envPinMax : b.bp_pin_threshold;
+        return Tb376fcCamBpConfig{ pinThr, TB376FC_CAM_BP_MAX_CONSEC_SKIPS };
     };
+    Tb376fcCamBpConfig bpCfg = makeBpConfig(poolBudget);
     Tb376fcCamBpState bpState{};
     tb376fc_cam_bp_init(&bpState);
     Tb376fcAeSyncState aeSync{};
@@ -990,7 +1023,7 @@ static void *tb376fc_stream_worker_trampoline(void *arg);
     // instead of E-cores during heavy SpringBoard / FaceTime load (cuts ISP latency 5-10x).
     (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     NSDictionary *poolAux = @{
-        (id)kCVPixelBufferPoolAllocationThresholdKey: @(kTb376fcPoolMaxBuffers),
+        (id)kCVPixelBufferPoolAllocationThresholdKey: @(poolBudget.max_buffers),
     };
     if (_startParkedForSleep) {
         const int parkRc = _startSleepParkRc;
@@ -1023,16 +1056,32 @@ static void *tb376fc_stream_worker_trampoline(void *arg);
                     const bool modeChanged = (newSpec.mode_id != spec.mode_id);
                     const bool resChanged = (newSpec.out_width != spec.out_width) ||
                                             (newSpec.out_height != spec.out_height);
-                    for (CVPixelBufferRef rpb : _retainedBuffers) {
-                        if (rpb) CVPixelBufferRelease(rpb);
-                    }
-                    _retainedBuffers.clear();
-                    bpState.consec_skips = 0u;
                     CMVideoFormatDescriptionRef newDesc =
                         create_nv12_format_desc(newSpec.out_width, newSpec.out_height, newSpec.pixel_format);
+                    Tb376fcCamNv12PoolBudget newBudget{};
                     CVPixelBufferPoolRef newPool =
-                        create_nv12_iosurface_pool(newSpec.out_width, newSpec.out_height, newSpec.pixel_format);
-                    if (newDesc && newPool) {
+                        create_nv12_iosurface_pool(newSpec.out_width, newSpec.out_height, newSpec.pixel_format, &newBudget);
+                    const bool allocOk = (newDesc != nullptr && newPool != nullptr);
+                    Tb376fcCamFmtSwitchResult swRes{};
+                    {
+                        std::lock_guard<std::mutex> lk(_stateMutex);
+                        swRes = tb376fc_cam_fmt_switch_resolve(
+                            static_cast<uint32_t>(_runningFormatIndex),
+                            static_cast<uint32_t>(wantIdx),
+                            static_cast<uint32_t>(_activeFormatIndex),
+                            allocOk);
+                        if (swRes.reverted_active) {
+                            _activeFormatIndex = swRes.next_active_idx;
+                        }
+                    }
+                    if (swRes.commit_new_pool) {
+                        if (swRes.clear_retained) {
+                            for (CVPixelBufferRef rpb : _retainedBuffers) {
+                                if (rpb) CVPixelBufferRelease(rpb);
+                            }
+                            _retainedBuffers.clear();
+                            bpState.consec_skips = 0u;
+                        }
                         if (_pixelPool) {
                             CVPixelBufferPoolFlush(_pixelPool, kCVPixelBufferPoolFlushExcessBuffers);
                             CVPixelBufferPoolRelease(_pixelPool);
@@ -1040,8 +1089,14 @@ static void *tb376fc_stream_worker_trampoline(void *arg);
                         if (_activeFmtDesc) CFRelease(_activeFmtDesc);
                         _pixelPool = newPool;
                         _activeFmtDesc = newDesc;
+                        _poolBudget = newBudget;
+                        poolBudget = newBudget;
+                        poolAux = @{
+                            (id)kCVPixelBufferPoolAllocationThresholdKey: @(poolBudget.max_buffers),
+                        };
+                        bpCfg = makeBpConfig(poolBudget);
                         spec = newSpec;
-                        _runningFormatIndex = wantIdx;
+                        _runningFormatIndex = swRes.next_running_idx;
                         framePeriodNs = 1000000000ULL / (spec.fps > 0u ? spec.fps : 30u);
                         if (modeChanged && !_usingSyntheticRuntime) {
                             int rrc = 0;
@@ -1086,6 +1141,15 @@ static void *tb376fc_stream_worker_trampoline(void *arg);
                     } else {
                         if (newDesc) CFRelease(newDesc);
                         if (newPool) CVPixelBufferPoolRelease(newPool);
+                        if (swRes.notify_cmio && _stream) {
+                            CMIOExtensionPropertyState *st =
+                                [CMIOExtensionPropertyState propertyStateWithValue:@(swRes.next_active_idx)];
+                            [_stream notifyPropertiesChanged:@{ CMIOExtensionPropertyStreamActiveFormatIndex: st }];
+                        }
+                        uvc_e2e_emitf(false, "uvc fmt_sw_fail slot=%u want=%lu keep=%lu",
+                                      static_cast<unsigned>(_sensorSlot),
+                                      static_cast<unsigned long>(wantIdx),
+                                      static_cast<unsigned long>(_runningFormatIndex));
                     }
                 }
             }
@@ -1226,7 +1290,7 @@ static void *tb376fc_stream_worker_trampoline(void *arg);
             // an external consumer still pins the surface!
             CVPixelBufferRef pb = nullptr;
             std::vector<CVPixelBufferRef> busyHold;
-            for (uint32_t tryIdx = 0u; tryIdx < kTb376fcPoolMaxBuffers; ++tryIdx) {
+            for (uint32_t tryIdx = 0u; tryIdx < poolBudget.max_buffers; ++tryIdx) {
                 CVPixelBufferRef cand = nullptr;
                 CVReturn prc = CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(
                     kCFAllocatorDefault, _pixelPool, (__bridge CFDictionaryRef)poolAux, &cand);
@@ -1460,7 +1524,7 @@ static void *tb376fc_stream_worker_trampoline(void *arg);
                     _e2sTotalUs += e2sUs;
                     _e2sFrames += 1u;
                     tb376fc_cam_hb_record_send(&hbWin, e2sUs, copyUs, ispUs, retainedPinned, busyHoldCount);
-                    if (_retainedBuffers.size() > kTb376fcRetainQueueDepth) {
+                    if (_retainedBuffers.size() > poolBudget.retain_depth) {
                         CVPixelBufferRelease(_retainedBuffers.front());
                         _retainedBuffers.erase(_retainedBuffers.begin());
                     }
@@ -1671,6 +1735,10 @@ allowSyntheticFallback:allowFallback
 allowSyntheticFallback:allowFallback
          preferMetal:preferMetal];
 
+    const char *envNo4k = std::getenv("TB376FC_CAM_DISABLE_4K");
+    const NSUInteger rearFmtCount = (envNo4k && std::strcmp(envNo4k, "1") == 0)
+        ? kRearFormatsNo4KCount
+        : (sizeof(kRearFormats) / sizeof(kRearFormats[0]));
     _rearDevice = [[Tb376fcCameraDeviceSource alloc]
         initWithName:@"TB376FC Rear Camera (OV13B10)"
             deviceID:[[NSUUID alloc] initWithUUIDString:@"A7376FC0-0002-4B15-8A80-0D4200000002"]
@@ -1680,7 +1748,7 @@ allowSyntheticFallback:allowFallback
           sensorSlot:TB376FC_CAM_SLOT_REAR
             position:kTb376fcDevicePositionBack
          formatSpecs:kRearFormats
-         formatCount:sizeof(kRearFormats) / sizeof(kRearFormats[0])
+         formatCount:rearFmtCount
        syntheticMode:synthetic
 allowSyntheticFallback:allowFallback
          preferMetal:preferMetal];
@@ -1766,6 +1834,7 @@ static void tb376fc_atexit_poweroff(void) {
 }
 
 static int run_on_device_selftest(const char *mode, uint32_t numFrames, bool preferMetal, bool fullRange) {
+    (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     @autoreleasepool {
         const bool isSynth = (std::strcmp(mode, "synthetic") == 0);
         Tb376fcCamIpcSensorSlot slot = TB376FC_CAM_SLOT_TPG;
@@ -1781,6 +1850,16 @@ static int run_on_device_selftest(const char *mode, uint32_t numFrames, bool pre
             modeId = TB376FC_CAM_MODE_CROP_16X9;
             outW = TB376FC_CAM_IPC_REAR_16X9_OUT_W;
             outH = TB376FC_CAM_IPC_REAR_16X9_OUT_H;
+        } else if (std::strcmp(mode, "rear-4k") == 0) {
+            slot = TB376FC_CAM_SLOT_REAR;
+            modeId = TB376FC_CAM_MODE_CROP_16X9;
+            outW = TB376FC_CAM_EXT_REAR_4K_OUT_W;
+            outH = TB376FC_CAM_EXT_REAR_4K_OUT_H;
+        } else if (std::strcmp(mode, "rear-4x3") == 0) {
+            slot = TB376FC_CAM_SLOT_REAR;
+            modeId = TB376FC_CAM_MODE_FULL_4X3;
+            outW = TB376FC_CAM_EXT_REAR_4X3_OUT_W;
+            outH = TB376FC_CAM_EXT_REAR_4X3_OUT_H;
         } else if (std::strcmp(mode, "tpg") == 0) {
             slot = TB376FC_CAM_SLOT_TPG;
             modeId = TB376FC_CAM_MODE_FULL_4X3;
@@ -1795,7 +1874,8 @@ static int run_on_device_selftest(const char *mode, uint32_t numFrames, bool pre
             ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
             : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
         Tb376fcMetalIspContext *isp = tb376fc_metal_isp_create(preferMetal);
-        CVPixelBufferPoolRef pool = create_nv12_iosurface_pool(outW, outH, pixFmt);
+        Tb376fcCamNv12PoolBudget selfBudget{};
+        CVPixelBufferPoolRef pool = create_nv12_iosurface_pool(outW, outH, pixFmt, &selfBudget);
         CMVideoFormatDescriptionRef fdesc = create_nv12_format_desc(outW, outH, pixFmt);
         if (!pool || !fdesc) {
             std::fprintf(stderr, "[tb376fc-cam-ext] SELFTEST FAIL: CVPixelBufferPool/FormatDesc init failed\n");
@@ -1822,6 +1902,9 @@ static int run_on_device_selftest(const char *mode, uint32_t numFrames, bool pre
         Tb376fcAwbState awb{};
         Tb376fcAeState ae{};
         Tb376fcAeConfig aeCfg{};
+        Tb376fcAeSyncState aeSync{};
+        Tb376fcAfState af{};
+        Tb376fcCamAppliedLatch appliedLatch{};
         const bool openCb = isSynth || (slot == TB376FC_CAM_SLOT_TPG) ||
                             ((oresp.mode.flags & TB376FC_CAM_IPC_FLAG_COLOR_BAR) != 0u);
         tb376fc_awb_init_for_sensor(&awb, static_cast<uint32_t>(slot), openCb);
@@ -1829,17 +1912,45 @@ static int run_on_device_selftest(const char *mode, uint32_t numFrames, bool pre
         tb376fc_ae_init(&ae,
                         (slot == TB376FC_CAM_SLOT_REAR) ? 3088u : 2308u,
                         (slot == TB376FC_CAM_SLOT_REAR) ? 1984u : 1024u);
+        tb376fc_ae_sync_init(&aeSync);
+        tb376fc_af_init(&af, TB376FC_AF_DAC_DEFAULT);
+        tb376fc_cam_applied_latch_reset(&appliedLatch);
+        bool needAeSync = !isSynth;
+        bool afSupported = (slot == TB376FC_CAM_SLOT_REAR) && !isSynth;
+        uint32_t afConsecErrs = 0u;
 
         std::vector<uint8_t> synthBuf;
+        std::vector<uint8_t> safeRawCopy;
         const uint32_t sW = 2560u, sH = 1440u, sStride = 3200u;
         if (isSynth) {
             synthBuf.resize(static_cast<size_t>(sStride) * sH);
+        } else {
+            const size_t fallbackBytes = (slot == TB376FC_CAM_SLOT_FRONT)
+                ? TB376FC_CAM_IPC_FRONT_FRAME_BYTES
+                : ((slot == TB376FC_CAM_SLOT_REAR)
+                    ? ((modeId == TB376FC_CAM_MODE_FULL_4X3)
+                        ? TB376FC_CAM_IPC_REAR_4X3_BYTES
+                        : TB376FC_CAM_IPC_REAR_16X9_BYTES)
+                    : TB376FC_CAM_IPC_TPG_FRAME_BYTES);
+            const size_t initCopyBytes = tb376fc_isp_expected_raw_copy_bytes(
+                oresp.mode.raw_frame_bytes, oresp.mode.raw_stride, oresp.mode.raw_height, fallbackBytes);
+            if (initCopyBytes > 0u) {
+                safeRawCopy.resize(initCopyBytes);
+                (void)tb376fc_isp_prefault_buffer(safeRawCopy.data(), initCopyBytes, 0u);
+            }
         }
 
         uint32_t okFrames = 0u, gpuFrames = 0u, surfaceOk = 0u, tornDrops = 0u;
+        uint32_t deqErrs = 0u, poolErrs = 0u, ispErrs = 0u, cmioErrs = 0u;
+        uint32_t aeWrites = 0u, afWrites = 0u, ispDone = 0u;
+        OSStatus lastCmioStatus = noErr;
+        uint64_t copyTotalNs = 0u, ispTotalNs = 0u, lastHostNs = 0u;
         uint8_t lastLuma = 0u;
         uint32_t firstChecksum = 0u, lastChecksum = 0u;
-        const uint32_t maxAttempts = numFrames * 3u + 4u;
+        NSDictionary *selfPoolAux = @{
+            (id)kCVPixelBufferPoolAllocationThresholdKey: @(selfBudget.max_buffers),
+        };
+        const uint32_t maxAttempts = numFrames * 3u + 8u;
 
         for (uint32_t attempt = 0u; attempt < maxAttempts && okFrames < numFrames; ++attempt) {
             const uint8_t *rawPtr = nullptr;
@@ -1861,12 +1972,45 @@ static int run_on_device_selftest(const char *mode, uint32_t numFrames, bool pre
                 int drc = tb376fc_cam_ipc_dequeue_frame(&ipc, 500u, 0u, &meta, &rawPtr, &rawBytes, &genBefore);
                 if (drc != 0) {
                     if (tb376fc_cam_ipc_is_terminal_dequeue_error(drc)) break;
+                    deqErrs += 1u;
+                    usleep(2000);
                     continue;
                 }
+                tb376fc_cam_applied_latch_observe(&appliedLatch, meta.flags);
             }
 
+            // Snapshot DMA ring slot via 4-stripe P-core copy and verify generation BEFORE pool/ISP
+            // (matches runCaptureLoop so 4K GPU/CPU ISP never races kernel DMA slot reuse).
+            const uint8_t *ispRawPtr = rawPtr;
+            if (!isSynth) {
+                if (safeRawCopy.size() < rawBytes) {
+                    safeRawCopy.resize(rawBytes);
+                }
+                const uint64_t tCopy0 = monotonic_time_ns();
+                tb376fc_isp_copy_raw_parallel(safeRawCopy.data(), rawPtr, rawBytes);
+                const uint64_t tCopy1 = monotonic_time_ns();
+                if (tCopy1 >= tCopy0) copyTotalNs += (tCopy1 - tCopy0);
+                if (!tb376fc_cam_ipc_verify_slot_gen(&ipc, meta.slot_index, genBefore)) {
+                    tornDrops += 1u;
+                    continue;
+                }
+                ispRawPtr = safeRawCopy.data();
+            }
+
+            const CMTime rawHostPts = CMClockGetTime(CMClockGetHostTimeClock());
+            uint64_t hostNs = CMTIME_IS_VALID(rawHostPts)
+                ? static_cast<uint64_t>(CMTimeConvertScale(rawHostPts, 1000000000, kCMTimeRoundingMethod_Default).value)
+                : monotonic_time_ns();
+            if (hostNs <= lastHostNs) {
+                hostNs = lastHostNs + 1ULL;
+            }
+            lastHostNs = hostNs;
+            const CMTime hostPts = CMTimeMake(static_cast<int64_t>(hostNs), 1000000000);
+
             CVPixelBufferRef pb = nullptr;
-            if (CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &pb) != kCVReturnSuccess || !pb) {
+            if (CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(
+                    kCFAllocatorDefault, pool, (__bridge CFDictionaryRef)selfPoolAux, &pb) != kCVReturnSuccess || !pb) {
+                poolErrs += 1u;
                 continue;
             }
             const bool hasIoSurf = (CVPixelBufferGetIOSurface(pb) != nullptr);
@@ -1890,9 +2034,9 @@ static int run_on_device_selftest(const char *mode, uint32_t numFrames, bool pre
             ip.y_stride = static_cast<uint32_t>(yStride);
             ip.uv_stride = static_cast<uint32_t>(uvStride);
             ip.black_level = static_cast<uint16_t>(meta.black_level > 0u ? meta.black_level : 64u);
-            ip.awb_gain_r_q8 = awb.gain_r_q8;
-            ip.awb_gain_g_q8 = awb.gain_g_q8;
-            ip.awb_gain_b_q8 = awb.gain_b_q8;
+            ip.awb_gain_r_q8 = frameCb ? 256u : awb.gain_r_q8;
+            ip.awb_gain_g_q8 = frameCb ? 256u : awb.gain_g_q8;
+            ip.awb_gain_b_q8 = frameCb ? 256u : awb.gain_b_q8;
             ip.digital_gain_q8 = 256u;
             ip.flip_y = (slot == TB376FC_CAM_SLOT_FRONT);
             ip.full_range = fullRange;
@@ -1900,10 +2044,16 @@ static int run_on_device_selftest(const char *mode, uint32_t numFrames, bool pre
 
             Tb376fcIspStats stats{};
             bool usedGpu = false;
+            const uint64_t tIsp0 = monotonic_time_ns();
             int rc = tb376fc_metal_isp_process(
-                isp, &ip, rawPtr, rawBytes,
+                isp, &ip, ispRawPtr, rawBytes,
                 yPtr, yStride * outH, uvPtr, uvStride * (outH / 2u),
                 &stats, &usedGpu);
+            const uint64_t tIsp1 = monotonic_time_ns();
+            if (rc == 0 && tIsp1 >= tIsp0) {
+                ispTotalNs += (tIsp1 - tIsp0);
+                ispDone += 1u;
+            }
 
             uint32_t csum = 0u;
             if (rc == 0) {
@@ -1913,34 +2063,88 @@ static int run_on_device_selftest(const char *mode, uint32_t numFrames, bool pre
                         csum = (csum * 33u) ^ row[x];
                     }
                 }
+            } else {
+                ispErrs += 1u;
             }
             CVPixelBufferUnlockBaseAddress(pb, 0);
 
-            bool tornFrame = false;
-            if (!isSynth && !tb376fc_cam_ipc_verify_slot_gen(&ipc, meta.slot_index, genBefore)) {
-                tornFrame = true;
-                tornDrops += 1u;
-            }
-
-            if (rc == 0 && !tornFrame) {
+            if (rc == 0) {
                 if (okFrames == 0u) firstChecksum = csum;
                 lastChecksum = csum;
                 lastLuma = stats.mean_luma;
+                if (usedGpu) gpuFrames += 1u;
+
+                if (needAeSync && meta.exposure_lines > 0u && meta.gain_x256 >= 256u) {
+                    const uint32_t syncExp = std::clamp<uint32_t>(
+                        meta.exposure_lines, aeCfg.min_exposure_lines, aeCfg.max_exposure_lines);
+                    const uint16_t syncGain = static_cast<uint16_t>(std::clamp<uint32_t>(
+                        meta.gain_x256, aeCfg.min_gain_q8, aeCfg.max_gain_q8));
+                    tb376fc_ae_init(&ae, syncExp, syncGain);
+                    tb376fc_ae_sync_init(&aeSync);
+                    appliedLatch.ae_applied = false;
+                    needAeSync = false;
+                }
                 if (isSynth || !frameCb) {
                     tb376fc_awb_update(&awb, &stats);
                 }
-                tb376fc_ae_update_ex(&ae, &aeCfg, stats.mean_luma, stats.highlight_permille);
-                if (usedGpu) gpuFrames += 1u;
+                if (!isSynth && !frameCb) {
+                    const bool aeApplied = tb376fc_cam_applied_latch_take_ae(&appliedLatch, meta.flags);
+                    if (tb376fc_ae_sync_can_update(&aeSync, aeApplied)) {
+                        const Tb376fcAeState prevAe = ae;
+                        if (tb376fc_ae_update_ex(&ae, &aeCfg, stats.mean_luma, stats.highlight_permille)) {
+                            Tb376fcCamIpcAeGainResp aeResp{};
+                            if (tb376fc_cam_ipc_set_ae_gain(&ipc, ae.exposure_lines, ae.gain_q8, &aeResp) == 0) {
+                                tb376fc_ae_sync_on_write(&aeSync);
+                                appliedLatch.ae_applied = false;
+                                aeWrites += 1u;
+                                if (aeResp.applied_exposure_lines > 0u) ae.exposure_lines = aeResp.applied_exposure_lines;
+                                if (aeResp.applied_gain_x256 >= 256u) ae.gain_q8 = static_cast<uint16_t>(aeResp.applied_gain_x256);
+                            } else {
+                                ae = prevAe;
+                            }
+                        }
+                    }
+                    if (afSupported) {
+                        const bool focusApplied = tb376fc_cam_applied_latch_take_focus(&appliedLatch, meta.flags);
+                        const Tb376fcAfState prevAf = af;
+                        uint32_t nextDac = af.cur_dac;
+                        if (tb376fc_af_update_synced(&af, stats.mean_luma, aeCfg.target_luma,
+                                                     stats.focus_score, focusApplied, &nextDac)) {
+                            Tb376fcCamIpcFocusResp fResp{};
+                            const int frc = tb376fc_cam_ipc_set_focus(&ipc, nextDac, 0u, &fResp);
+                            if (tb376fc_af_should_disable_on_error(frc, fResp.vcm_ready, &afConsecErrs)) {
+                                afSupported = false;
+                            } else if (frc == 0) {
+                                afWrites += 1u;
+                            } else {
+                                af = prevAf;
+                            }
+                        }
+                    }
+                } else {
+                    tb376fc_ae_update_ex(&ae, &aeCfg, stats.mean_luma, stats.highlight_permille);
+                }
 
+                // Propagate BT.709 color & chroma-location attachments matching fdesc extensions
+                // (required by CMIOSampleBufferCreateForImageBuffer; otherwise fails with -12737).
+                attach_bt709_to_pixel_buffer(pb);
                 CMSampleTimingInfo timing{};
                 timing.duration = CMTimeMake(1, 30);
-                timing.presentationTimeStamp = CMTimeMake(static_cast<int64_t>(monotonic_time_ns()), 1000000000);
+                timing.presentationTimeStamp = hostPts;
                 timing.decodeTimeStamp = kCMTimeInvalid;
+                const CMIOExtensionStreamDiscontinuityFlags disc = (okFrames == 0u)
+                    ? CMIOExtensionStreamDiscontinuityFlagTime
+                    : CMIOExtensionStreamDiscontinuityFlagNone;
                 CMSampleBufferRef sbuf = nullptr;
-                if (CMIOSampleBufferCreateForImageBuffer(kCFAllocatorDefault, pb, fdesc, &timing, okFrames, 0u, &sbuf) == noErr && sbuf) {
+                OSStatus sst = CMIOSampleBufferCreateForImageBuffer(
+                    kCFAllocatorDefault, pb, fdesc, &timing, okFrames, static_cast<uint32_t>(disc), &sbuf);
+                if (sst == noErr && sbuf) {
                     if (hasIoSurf) surfaceOk += 1u;
                     okFrames += 1u;
                     CFRelease(sbuf);
+                } else {
+                    cmioErrs += 1u;
+                    lastCmioStatus = sst;
                 }
             }
             CVPixelBufferRelease(pb);
@@ -1957,16 +2161,26 @@ static int run_on_device_selftest(const char *mode, uint32_t numFrames, bool pre
                           (lastLuma >= 20u && lastLuma <= 235u) &&
                           (numFrames < 2u || firstChecksum != lastChecksum || !isSynth) &&
                           (auditOff == 1u);
+        const double avgCopyMs = (ispDone > 0u) ? (static_cast<double>(copyTotalNs) / (static_cast<double>(ispDone) * 1e6)) : 0.0;
+        const double avgIspMs = (ispDone > 0u) ? (static_cast<double>(ispTotalNs) / (static_cast<double>(ispDone) * 1e6)) : 0.0;
 
-        std::printf("[tb376fc-cam-ext] SELFTEST %s mode=%s backend=%s frames=%u/%u gpu=%u iosurf=%u torn=%u luma=%u awb=(%u,%u,%u) off=%u\n",
+        std::printf("[tb376fc-cam-ext] SELFTEST %s mode=%s %ux%u pool=%u..%u backend=%s frames=%u/%u gpu=%u iosurf=%u torn=%u deq_err=%u pool_err=%u isp_err=%u cmio_err=%u(%d) copy_ms=%.2f isp_ms=%.2f luma=%u awb=(%u,%u,%u) ae_wr=%u af=(st=%u,dac=%u,wr=%u) off=%u\n",
                     pass ? "PASS" : "FAIL",
                     mode,
+                    outW, outH,
+                    selfBudget.min_buffers, selfBudget.max_buffers,
                     tb376fc_metal_isp_backend_name(isp),
                     okFrames, numFrames, gpuFrames, surfaceOk, tornDrops,
+                    deqErrs, poolErrs, ispErrs, cmioErrs, static_cast<int>(lastCmioStatus),
+                    avgCopyMs, avgIspMs,
                     static_cast<unsigned>(lastLuma),
                     static_cast<unsigned>(awb.gain_r_q8),
                     static_cast<unsigned>(awb.gain_g_q8),
                     static_cast<unsigned>(awb.gain_b_q8),
+                    aeWrites,
+                    static_cast<unsigned>(af.phase),
+                    static_cast<unsigned>(af.cur_dac),
+                    afWrites,
                     auditOff);
 
         CVPixelBufferPoolRelease(pool);
@@ -2008,6 +2222,10 @@ int main(int argc, const char *argv[]) {
             selfMode = "front";
         } else if (std::strcmp(argv[i], "--rear") == 0) {
             selfMode = "rear";
+        } else if (std::strcmp(argv[i], "--rear-4k") == 0) {
+            selfMode = "rear-4k";
+        } else if (std::strcmp(argv[i], "--rear-4x3") == 0) {
+            selfMode = "rear-4x3";
         } else if (std::strcmp(argv[i], "--cpu") == 0) {
             preferMetal = false;
         } else if (std::strcmp(argv[i], "--420f") == 0) {

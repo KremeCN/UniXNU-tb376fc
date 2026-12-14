@@ -26,9 +26,10 @@ typedef enum Tb376fcRawPacking {
 } Tb376fcRawPacking;
 
 typedef enum Tb376fcDemosaicMode {
-    TB376FC_DEMOSAIC_AUTO      = 0, // 2x2 quad when out <= raw/2, else Malvar 5x5
-    TB376FC_DEMOSAIC_QUAD_2X2  = 1, // Fast 2x2 Bayer quad (ideal for 3264x2448 -> 1632x1224 / 720p)
-    TB376FC_DEMOSAIC_MALVAR_5X5 = 2, // Full-res Malvar-He-Cutler 5x5 gradient-corrected
+    TB376FC_DEMOSAIC_AUTO        = 0, // 2x2 quad when out <= raw/2, else full-res demosaic
+    TB376FC_DEMOSAIC_QUAD_2X2    = 1, // Fast 2x2 Bayer quad (ideal for 3264x2448 -> 1632x1224 / 720p)
+    TB376FC_DEMOSAIC_MALVAR_5X5  = 2, // Full-res Malvar-He-Cutler 5x5 gradient-corrected
+    TB376FC_DEMOSAIC_FULLRES_2X2 = 3, // Full-res 2x2-window Bayer (0-LSB CPU/Metal 4K fast-path)
 } Tb376fcDemosaicMode;
 
 typedef struct Tb376fcIspParams {
@@ -118,6 +119,7 @@ typedef struct Tb376fcAeSyncState {
 #define TB376FC_AF_DAC_HYPERFOCAL 216u
 #define TB376FC_AF_DAC_DEFAULT    243u
 #define TB376FC_AF_DAC_MACRO      579u
+#define TB376FC_AF_DAC_HW_MAX     1023u
 
 // Rear OV13B10 4:3 output geometry (Apple standard 4:3 HD 1080p, 1.56 MP, 2.33 MiB NV12).
 // Fed by factory mode=0 (4208x3120, 100% wide-angle Rear 4:3 FOV): cuts ISP pixels -53%,
@@ -125,16 +127,45 @@ typedef struct Tb376fcAeSyncState {
 #define TB376FC_CAM_EXT_REAR_4X3_OUT_W 1440u
 #define TB376FC_CAM_EXT_REAR_4X3_OUT_H 1080u
 
+// Rear OV13B10 4K UHD 16:9 output geometry (8.29 MP, 11.87 MiB NV12).
+// Fed by factory-verified mode=1 (4208x2368 RAW10 @ 30 fps) via exact 1:1 Bayer-phase-preserving
+// center-crop (rx=184, ry=104, 3840x2160) with zero sensor register changes or stream reopen.
+#define TB376FC_CAM_EXT_REAR_4K_OUT_W  3840u
+#define TB376FC_CAM_EXT_REAR_4K_OUT_H  2160u
+
+// Resolution-aware NV12 IOSurface pool ceiling (64 MiB GPU client import cache / Jetsam budget).
+#define TB376FC_CAM_POOL_MAX_BYTES        (64u * 1024u * 1024u)
+#define TB376FC_CAM_POOL_HD_SURFACE_LIMIT (4u * 1024u * 1024u)
+
+typedef struct Tb376fcCamNv12PoolBudget {
+    uint32_t y_stride;
+    uint32_t uv_stride;
+    uint64_t surface_bytes;
+    uint32_t min_buffers;
+    uint32_t max_buffers;
+    uint32_t retain_depth;
+    uint32_t bp_pin_threshold;
+} Tb376fcCamNv12PoolBudget;
+
+// Compute Jetsam-safe, 64-byte-aligned NV12 IOSurface pool parameters for `out_width x out_height`.
+// Keeps 8..14 buffers (retain=4) for <=1080p streams and caps 4K/high-res streams <= 64 MiB.
+// Returns false on invalid/odd/oversized geometry.
+bool tb376fc_cam_compute_nv12_pool_budget(uint32_t out_width,
+                                          uint32_t out_height,
+                                          Tb376fcCamNv12PoolBudget *out_budget);
+
 typedef enum Tb376fcAfPhase {
     TB376FC_AF_WAIT_AE_STABLE = 0,
     TB376FC_AF_COARSE_SWEEP   = 1,
     TB376FC_AF_FINE_SWEEP     = 2,
     TB376FC_AF_LOCKED         = 3,
+    TB376FC_AF_GOLDEN_REFINE  = 4,
 } Tb376fcAfPhase;
 
-#define TB376FC_AF_FLAG_AWAITING_APPLY   UINT8_C(1u << 0)
-#define TB376FC_AF_FLAG_LOCKED_FLAT      UINT8_C(1u << 1)
-#define TB376FC_AF_FLAG_REFRESH_BASELINE UINT8_C(1u << 2)
+#define TB376FC_AF_FLAG_AWAITING_APPLY   ((uint8_t)(1u << 0))
+#define TB376FC_AF_FLAG_LOCKED_FLAT      ((uint8_t)(1u << 1))
+#define TB376FC_AF_FLAG_REFRESH_BASELINE ((uint8_t)(1u << 2))
+#define TB376FC_AF_FLAG_WIN_VALID        ((uint8_t)(1u << 3))
 #define TB376FC_AF_MAX_APPLY_WAIT        UINT8_C(6)
 #define TB376FC_AF_MAX_CONSEC_ERRS       UINT32_C(5)
 
@@ -144,7 +175,7 @@ typedef struct Tb376fcAfState {
     uint8_t  settle_left;    // Remaining settle frames after a DAC write before sampling
     uint8_t  wait_frames;    // Frame counter in WAIT_AE_STABLE (0..12)
     uint8_t  cooldown_left;  // Remaining lock cooldown frames (45 -> 0)
-    uint8_t  defocus_streak; // Consecutive frames meeting re-trigger condition (0..8)
+    uint8_t  defocus_streak; // Hysteresis-weighted streak toward re-trigger
     uint8_t  lock_luma;      // Mean luma snapshot when focus locked
     uint8_t  fine_count;     // Active fine sweep points (<= 7)
     uint16_t cur_dac;        // Currently commanded DAC [180..579]
@@ -156,6 +187,22 @@ typedef struct Tb376fcAfState {
     uint32_t best_score;     // Best focus_score in current sweep
     uint32_t min_score;      // Minimum focus_score in coarse sweep
     uint32_t lock_score;     // Baseline focus_score recorded upon locking
+
+    // Golden-section narrowing bracket + 3-sample median filter + optional slew damper
+    uint8_t  golden_left;    // Remaining golden-section refinement probes (0..2)
+    uint8_t  gs_has_mid;     // 1 when an interior sample exists inside (gs_lo_dac, gs_hi_dac)
+    uint8_t  win_idx;        // Ring write cursor [0..2] for 3-sample median filter
+    uint8_t  luma_win[3];    // 3-sample sliding luma window for spike-immune scene detection
+    uint16_t gs_lo_dac;
+    uint16_t gs_mid_dac;
+    uint16_t gs_hi_dac;
+    uint16_t gs_probe_dac;
+    uint16_t target_dac;     // Final destination DAC when frame-paced slew ramping is active
+    uint16_t slew_max_step;  // Optional per-frame slew cap (0 = single command, kernel ramps)
+    uint32_t gs_lo_score;
+    uint32_t gs_mid_score;
+    uint32_t gs_hi_score;
+    uint32_t score_win[3];   // 3-sample sliding focus_score window for noise immunity
 } Tb376fcAfState;
 
 typedef struct Tb376fcIspQuadCrop {
@@ -164,6 +211,23 @@ typedef struct Tb376fcIspQuadCrop {
     uint32_t qw; // Cropped quad width  (<= raw_width / 2)
     uint32_t qh; // Cropped quad height (<= raw_height / 2)
 } Tb376fcIspQuadCrop;
+
+typedef struct Tb376fcIspFullresCrop {
+    uint32_t rx; // Raw X offset (always Bayer-phase-preserving even)
+    uint32_t ry; // Raw Y offset (always Bayer-phase-preserving even)
+    uint32_t rw; // Active raw crop width  (<= raw_width, even)
+    uint32_t rh; // Active raw crop height (<= raw_height, even)
+} Tb376fcIspFullresCrop;
+
+// Compute deterministic Bayer-phase-preserving full-resolution crop window:
+//   - Exact 1:1 center-crop when source dimensions are within ~16% of output size
+//     (e.g., Rear OV13B10 4208x2368 -> 3840x2160 4K: rx=184, ry=104, rw=3840, rh=2160;
+//      4208x3120 -> 4032x3024: rx=88, ry=48, rw=4032, rh=3024).
+//   - Otherwise aspect-preserving even-aligned center-crop for 1:1 square output pixels.
+Tb376fcIspFullresCrop tb376fc_isp_compute_fullres_crop(uint32_t raw_width,
+                                                       uint32_t raw_height,
+                                                       uint32_t out_width,
+                                                       uint32_t out_height);
 
 // Compute deterministic Bayer-phase-preserving quad crop window:
 //   - Exact 1:1 center-crop when source quads are within ~12.5% of output size
@@ -286,7 +350,11 @@ void tb376fc_isp_compute_focus_stats(const uint8_t *y_plane,
 
 // Initialize / update Rear OV13B10 Contrast-AF state machine (GT9772 VCM).
 // Returns true when a new DAC has been selected in *out_dac and should be sent via SetFocus.
+uint16_t tb376fc_af_clamp_hw_dac(int32_t raw_dac);
+uint16_t tb376fc_af_clamp_active_dac(int32_t raw_dac);
+uint16_t tb376fc_af_slew_step(uint16_t cur_dac, uint16_t target_dac, uint16_t max_step);
 void tb376fc_af_init(Tb376fcAfState *af, uint32_t initial_dac);
+void tb376fc_af_set_slew_limit(Tb376fcAfState *af, uint16_t max_step);
 void tb376fc_af_on_format_change(Tb376fcAfState *af);
 bool tb376fc_af_update_synced(Tb376fcAfState *af,
                               uint8_t mean_luma,

@@ -19,14 +19,14 @@ typedef struct Tb376fcMetalIspContext Tb376fcMetalIspContext;
 // 128-byte uniform block passed at [[buffer(4)]] to `cs_raw10_to_nv12` (MTLB v2.8 AIR64).
 // Matches `Tb376fcMetalIspUniforms` in `Tb376fcCameraIsp.metal` and `gen_camera_isp_metallib.py`.
 typedef struct Tb376fcMetalIspUniforms {
-    uint32_t raw_cfg[4];  // crop_qw*2, crop_qh*2, raw_stride, bayer_order
+    uint32_t raw_cfg[4];  // Quad: crop_qw*2, crop_qh*2, raw_stride, bayer; Fullres: raw_w, raw_h, raw_stride, bayer
     uint32_t out_cfg[4];  // out_w, out_h, y_stride_u32, uv_stride_u32
     uint32_t isp_cfg[4];  // black_level, scale_r_q12, scale_g_q12, scale_b_q12
-    uint32_t flags[4];    // mirror_x, raw_packing, crop_qx, crop_qy
+    uint32_t flags[4];    // Quad: mirror_x, 0, crop_qx, crop_qy; Fullres: mirror_x, (crop_rh<<16)|crop_rw, crop_rx, crop_ry
     float    ccm_row0[4]; // Linear 3x3 CCM row 0 (xyz) + pad (matches MSL float3 16 B stride)
     float    ccm_row1[4]; // Linear 3x3 CCM row 1 (xyz) + pad
     float    ccm_row2[4]; // Linear 3x3 CCM row 2 (xyz) + pad
-    uint32_t ccm_cfg[4];  // x=ccm_enable, y=flip_y, z=full_range (0='420v', 1='420f'), w=0
+    uint32_t ccm_cfg[4];  // x=ccm_enable, y=flip_y, z=full_range (0='420v', 1='420f'), w=fullres_mode (0=quad, 1=2x2 fullres)
 } Tb376fcMetalIspUniforms;
 
 // Create Metal ISP context (loads precompiled MTLB v2.8 cs_raw10_to_nv12 onto Adreno 825
@@ -43,13 +43,19 @@ bool tb376fc_metal_isp_is_gpu_ready(const Tb376fcMetalIspContext *ctx);
 // Human-readable device / backend description (e.g. "Metal(Adreno (TM) 825)" or "ARM64-NEON-CPU").
 const char *tb376fc_metal_isp_backend_name(const Tb376fcMetalIspContext *ctx);
 
-// Pure dispatch eligibility gate shared between Metal runtime and host unit tests:
-// returns true when geometry, strides, and buffer bounds fit the 4x2 aligned 2x2-quad
-// MIPI RAW10 Metal GPU shader (supports both '420v' video-range and '420f' full-range).
+// Pure dispatch eligibility gates shared between Metal runtime and host unit tests:
+//   - tb376fc_metal_isp_can_use_gpu: 4x2 aligned 2x2-quad MIPI RAW10 GPU fast-path (out <= raw/2)
+//   - tb376fc_metal_isp_can_use_gpu_fullres: 4x2 aligned full-res 2x2-window MIPI RAW10 GPU
+//     fast-path for 4K / high-res output (out > raw/2 && out <= raw, or explicit FULLRES_2X2)
 bool tb376fc_metal_isp_can_use_gpu(const Tb376fcIspParams *params,
                                    size_t raw_buf_bytes,
                                    size_t y_plane_bytes,
                                    size_t uv_plane_bytes);
+
+bool tb376fc_metal_isp_can_use_gpu_fullres(const Tb376fcIspParams *params,
+                                           size_t raw_buf_bytes,
+                                           size_t y_plane_bytes,
+                                           size_t uv_plane_bytes);
 
 // Consecutive GPU failure threshold before permanently falling back to NEON/CPU.
 #define TB376FC_METAL_ISP_MAX_CONSEC_FAILURES 3u

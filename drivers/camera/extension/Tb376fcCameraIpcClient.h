@@ -208,6 +208,43 @@ static inline Tb376fcCamRecoveryAction tb376fc_cam_recovery_step(
         : TB376FC_CAM_RECOVERY_ABORT;
 }
 
+// Live format-switch transition policy: retain active buffers untouched until replacement
+// format description & IOSurface pool allocate cleanly; on allocation failure, revert
+// activeFormatIndex back to runningFormatIndex (unless a concurrent setter already changed it)
+// and notify CMIO so streaming continues smoothly without a per-frame retry storm.
+typedef struct Tb376fcCamFmtSwitchResult {
+    uint32_t next_running_idx;
+    uint32_t next_active_idx;
+    bool     commit_new_pool;
+    bool     clear_retained;
+    bool     reverted_active;
+    bool     notify_cmio;
+} Tb376fcCamFmtSwitchResult;
+
+static inline Tb376fcCamFmtSwitchResult tb376fc_cam_fmt_switch_resolve(
+    uint32_t running_idx,
+    uint32_t want_idx,
+    uint32_t current_active_idx,
+    bool alloc_ok) {
+    Tb376fcCamFmtSwitchResult r;
+    r.next_running_idx = running_idx;
+    r.next_active_idx = current_active_idx;
+    r.commit_new_pool = false;
+    r.clear_retained = false;
+    r.reverted_active = false;
+    r.notify_cmio = false;
+    if (alloc_ok) {
+        r.next_running_idx = want_idx;
+        r.commit_new_pool = true;
+        r.clear_retained = true;
+    } else if (current_active_idx == want_idx && current_active_idx != running_idx) {
+        r.next_active_idx = running_idx;
+        r.reverted_active = true;
+        r.notify_cmio = true;
+    }
+    return r;
+}
+
 // One-shot kernel AE_UPDATED / FOCUS_UPDATED flag latch across pre-ISP frame skips/drops.
 typedef struct Tb376fcCamAppliedLatch {
     bool ae_applied;

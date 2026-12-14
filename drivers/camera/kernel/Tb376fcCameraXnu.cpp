@@ -1334,7 +1334,10 @@ void camStreamWorkerEntry(void *param, wait_result_t /*wr*/) {
                 }
             }
             if (haveFocus) {
-                const int frc = tb376fc_cam_stream_set_focus_dac(&rt->hwOps, &rt->stream, focusDac);
+                const int frc = tb376fc_cam_stream_set_focus_dac_slew(
+                    &rt->hwOps, &rt->stream, focusDac,
+                    TB376FC_CAM_VCM_GT9772_SLEW_MAX_STEP,
+                    TB376FC_CAM_VCM_GT9772_SLEW_DELAY_US);
                 if (frc == TB376FC_CAM_OK) {
                     rt->focusOkCount += 1U;
                 } else {
@@ -1774,6 +1777,15 @@ IOReturn Tb376fcCameraUserClient::externalMethod(
                 &rt->stream);
         }
 
+        if (rc == TB376FC_CAM_OK &&
+            tb376fc_cam_open_should_abort_for_sleep(
+                camStandbyActive(),
+                __atomic_load_n(&gCamSleepEpoch, __ATOMIC_ACQUIRE),
+                rt->openSleepEpoch,
+                __atomic_load_n(&rt->stopRequested, __ATOMIC_ACQUIRE))) {
+            rc = TB376FC_CAM_ERR_SLEEP_ABORT;
+        }
+
         if (rc != TB376FC_CAM_OK) {
             IOLog("[tb376fc-cam] uc open-fail slot=%u mode=%u rc=%d temp=%ddC stp=%u reg=0x%x\n",
                   static_cast<unsigned>(req.sensor_slot),
@@ -1789,8 +1801,9 @@ IOReturn Tb376fcCameraUserClient::externalMethod(
             resp.status = rc;
             camXnuCopy(args->structureOutput, &resp, sizeof(resp));
             args->structureOutputSize = sizeof(resp);
-            return (rc == TB376FC_CAM_ERR_NOMEM) ? kIOReturnNoMemory
-                 : (rc == TB376FC_CAM_ERR_THERMAL) ? kIOReturnAborted
+            const Tb376fcCamOpenIoClass ioCls = tb376fc_cam_open_error_class(rc);
+            return (ioCls == TB376FC_CAM_OPEN_IO_NOMEM)   ? kIOReturnNoMemory
+                 : (ioCls == TB376FC_CAM_OPEN_IO_ABORTED) ? kIOReturnAborted
                  : kIOReturnIOError;
         }
 

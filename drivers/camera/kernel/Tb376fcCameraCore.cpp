@@ -5262,6 +5262,122 @@ extern "C" int tb376fc_cam_ipc_resolve_mode(
     return TB376FC_CAM_OK;
 }
 
+extern "C" int tb376fc_cam_validate_mode_layout(
+    const Tb376fcCamIpcModeResp *resp,
+    uint32_t req_pt_pool_bytes,
+    size_t avail_ring_bytes,
+    size_t avail_pt_bytes) {
+    if (!resp) {
+        return TB376FC_CAM_ERR_ARG;
+    }
+    const Tb376fcCamIpcModeDesc *m = &resp->mode;
+    if (m->raw_width < 4U || m->raw_height < 2U ||
+        (m->raw_width & 3U) != 0U || (m->raw_height & 1U) != 0U) {
+        return TB376FC_CAM_ERR_ARG;
+    }
+    const uint64_t minRowBytes = (static_cast<uint64_t>(m->raw_width) * UINT64_C(5)) / UINT64_C(4);
+    const uint64_t minStride = (minRowBytes + UINT64_C(15)) & ~UINT64_C(15);
+    if (static_cast<uint64_t>(m->raw_stride) < minStride ||
+        (m->raw_stride & 15U) != 0U) {
+        return TB376FC_CAM_ERR_ARG;
+    }
+    /* VFE-Lite0 WM0_IMAGE_CFG_0 encodes width in 16-byte bus words [15:0] and height [31:16]. */
+    if ((m->raw_stride >> 4) > UINT32_C(0xffff) || m->raw_height > UINT32_C(0xffff)) {
+        return TB376FC_CAM_ERR_ARG;
+    }
+    const uint64_t frameBytes = static_cast<uint64_t>(m->raw_stride) * static_cast<uint64_t>(m->raw_height);
+    if (frameBytes == 0ULL || frameBytes > UINT32_MAX ||
+        static_cast<uint32_t>(frameBytes) != m->raw_frame_bytes) {
+        return TB376FC_CAM_ERR_ARG;
+    }
+    if (resp->slot_count != TB376FC_CAM_IPC_RING_SLOTS ||
+        resp->header_bytes != TB376FC_CAM_IPC_RING_HEADER_BYTES) {
+        return TB376FC_CAM_ERR_ARG;
+    }
+    if (resp->slot_stride_bytes < m->raw_frame_bytes ||
+        (resp->slot_stride_bytes & UINT32_C(0x3fff)) != 0U) {
+        return TB376FC_CAM_ERR_ARG;
+    }
+    const uint64_t ringTotal = static_cast<uint64_t>(resp->header_bytes) +
+        (static_cast<uint64_t>(resp->slot_count) * static_cast<uint64_t>(resp->slot_stride_bytes));
+    if (ringTotal > UINT32_MAX || static_cast<uint32_t>(ringTotal) != resp->ring_total_bytes) {
+        return TB376FC_CAM_ERR_ARG;
+    }
+    if (req_pt_pool_bytes == 0U ||
+        req_pt_pool_bytes > TB376FC_CAM_RING_PT_POOL_MAX_BYTES ||
+        (req_pt_pool_bytes & UINT32_C(0xfff)) != 0U) {
+        return TB376FC_CAM_ERR_ARG;
+    }
+    if (avail_ring_bytes < static_cast<size_t>(resp->ring_total_bytes) ||
+        (avail_ring_bytes & static_cast<size_t>(0xfffU)) != 0U ||
+        avail_pt_bytes < static_cast<size_t>(req_pt_pool_bytes)) {
+        return TB376FC_CAM_ERR_ARG;
+    }
+    return TB376FC_CAM_OK;
+}
+
+extern "C" int tb376fc_cam_ipc_select_mode_for_ring(
+    uint32_t sensor_slot,
+    uint32_t requested_mode_id,
+    uint32_t fps_num,
+    uint32_t flags,
+    size_t avail_ring_bytes,
+    size_t avail_pt_bytes,
+    Tb376fcCamIpcModeResp *out_resp,
+    uint32_t *out_pt_pool_bytes,
+    bool *out_fell_back) {
+    if (!out_resp) {
+        return TB376FC_CAM_ERR_ARG;
+    }
+    if (out_fell_back) {
+        *out_fell_back = false;
+    }
+
+    Tb376fcCamIpcModeReq req;
+    tb376fc_cam_zero_volatile(&req, sizeof(req));
+    req.abi_version = TB376FC_CAM_IPC_ABI_VERSION;
+    req.sensor_slot = sensor_slot;
+    req.mode_id     = requested_mode_id;
+    req.fps_num     = fps_num;
+    req.flags       = flags;
+
+    uint32_t ptBytes = 0U;
+    int rc = tb376fc_cam_ipc_resolve_mode(&req, out_resp, &ptBytes);
+    if (rc != TB376FC_CAM_OK) {
+        return rc;
+    }
+    if (tb376fc_cam_validate_mode_layout(out_resp, ptBytes, avail_ring_bytes, avail_pt_bytes) == TB376FC_CAM_OK) {
+        if (out_pt_pool_bytes) {
+            *out_pt_pool_bytes = ptBytes;
+        }
+        return TB376FC_CAM_OK;
+    }
+
+    /* Fallback: if Rear full-sensor 4208x3120 (16.4 MB/slot, 98.6 MB ring) exceeds caller's
+     * available ring/PT capacity, step down cleanly to verified Rear 4208x2368 16:9 crop
+     * (12.47 MB/slot, 74.8 MB ring, 152 KiB SMMU PT pool). */
+    if (sensor_slot == TB376FC_CAM_SLOT_REAR && requested_mode_id == TB376FC_CAM_MODE_FULL_4X3) {
+        req.mode_id = TB376FC_CAM_MODE_CROP_16X9;
+        uint32_t fbPt = 0U;
+        Tb376fcCamIpcModeResp fbResp;
+        rc = tb376fc_cam_ipc_resolve_mode(&req, &fbResp, &fbPt);
+        if (rc == TB376FC_CAM_OK &&
+            tb376fc_cam_validate_mode_layout(&fbResp, fbPt, avail_ring_bytes, avail_pt_bytes) == TB376FC_CAM_OK) {
+            camCopyVolatile(out_resp, &fbResp, sizeof(fbResp));
+            if (out_pt_pool_bytes) {
+                *out_pt_pool_bytes = fbPt;
+            }
+            if (out_fell_back) {
+                *out_fell_back = true;
+            }
+            return TB376FC_CAM_OK;
+        }
+    }
+
+    out_resp->status = TB376FC_CAM_ERR_ARG;
+    return TB376FC_CAM_ERR_ARG;
+}
+
 extern "C" void tb376fc_cam_ipc_default_ae_for_slot(
     uint32_t sensor_slot,
     uint32_t *out_exp_lines,
@@ -5425,9 +5541,9 @@ extern "C" int tb376fc_cam_stream_open(
     if (status != TB376FC_CAM_OK) {
         return status;
     }
-    if (ring_bytes < mresp.ring_total_bytes || pt_pool_bytes < needPtBytes ||
-        (ring_bytes & 0xfffU) != 0U) {
-        return TB376FC_CAM_ERR_ARG;
+    status = tb376fc_cam_validate_mode_layout(&mresp, needPtBytes, ring_bytes, pt_pool_bytes);
+    if (status != TB376FC_CAM_OK) {
+        return status;
     }
 
     tb376fc_cam_zero_volatile(ctx, sizeof(*ctx));
@@ -6879,6 +6995,30 @@ extern "C" int tb376fc_cam_stream_apply_ae_gain(
     return TB376FC_CAM_OK;
 }
 
+extern "C" uint16_t tb376fc_cam_vcm_clamp_dac(int32_t raw_dac) {
+    if (raw_dac <= 0) {
+        return 0U;
+    }
+    if (raw_dac >= static_cast<int32_t>(TB376FC_CAM_VCM_GT9772_DAC_MAX)) {
+        return TB376FC_CAM_VCM_GT9772_DAC_MAX;
+    }
+    return static_cast<uint16_t>(raw_dac);
+}
+
+extern "C" uint16_t tb376fc_cam_vcm_slew_step(uint16_t cur_dac, uint16_t target_dac, uint16_t max_step) {
+    const uint16_t cur = tb376fc_cam_vcm_clamp_dac(static_cast<int32_t>(cur_dac));
+    const uint16_t tgt = tb376fc_cam_vcm_clamp_dac(static_cast<int32_t>(target_dac));
+    if (max_step == 0U || cur == tgt) {
+        return tgt;
+    }
+    if (tgt > cur) {
+        const uint16_t diff = static_cast<uint16_t>(tgt - cur);
+        return (diff <= max_step) ? tgt : static_cast<uint16_t>(cur + max_step);
+    }
+    const uint16_t diff = static_cast<uint16_t>(cur - tgt);
+    return (diff <= max_step) ? tgt : static_cast<uint16_t>(cur - max_step);
+}
+
 extern "C" int tb376fc_cam_stream_set_focus_dac(
     const Tb376fcCamHwOps *ops,
     Tb376fcCamStreamCtx *ctx,
@@ -6889,8 +7029,7 @@ extern "C" int tb376fc_cam_stream_set_focus_dac(
     if (!ctx->active || ctx->mode.sensor_slot != TB376FC_CAM_SLOT_REAR || !ctx->vcm_ready) {
         return TB376FC_CAM_ERR_STATE;
     }
-    const uint16_t clamped = (dac > TB376FC_CAM_VCM_GT9772_DAC_MAX)
-        ? TB376FC_CAM_VCM_GT9772_DAC_MAX : dac;
+    const uint16_t clamped = tb376fc_cam_vcm_clamp_dac(static_cast<int32_t>(dac));
     const uint32_t wDac[1] = {
         cciPackWriteReg8Val16Be(TB376FC_CAM_VCM_GT9772_REG_DAC, static_cast<uint16_t>(clamped & 0x03ffU))
     };
@@ -6904,6 +7043,42 @@ extern "C" int tb376fc_cam_stream_set_focus_dac(
         tb376fc_cam_stream_touch_activity(ops, ctx);
     }
     return rc;
+}
+
+extern "C" int tb376fc_cam_stream_set_focus_dac_slew(
+    const Tb376fcCamHwOps *ops,
+    Tb376fcCamStreamCtx *ctx,
+    uint16_t target_dac,
+    uint16_t max_step,
+    uint32_t step_delay_us) {
+    if (!ops || !ctx) {
+        return TB376FC_CAM_ERR_ARG;
+    }
+    if (!ctx->active || ctx->mode.sensor_slot != TB376FC_CAM_SLOT_REAR || !ctx->vcm_ready) {
+        return TB376FC_CAM_ERR_STATE;
+    }
+    const uint16_t target = tb376fc_cam_vcm_clamp_dac(static_cast<int32_t>(target_dac));
+    uint16_t cur = tb376fc_cam_vcm_clamp_dac(
+        static_cast<int32_t>(__atomic_load_n(&ctx->vcm_dac, __ATOMIC_ACQUIRE)));
+    if (max_step == 0U || cur == target) {
+        return tb376fc_cam_stream_set_focus_dac(ops, ctx, target);
+    }
+    const uint32_t boundedDelayUs = (step_delay_us > 2000U) ? 2000U : step_delay_us;
+    for (uint32_t iter = 0U; iter < 1024U; ++iter) {
+        const uint16_t next = tb376fc_cam_vcm_slew_step(cur, target, max_step);
+        const int rc = tb376fc_cam_stream_set_focus_dac(ops, ctx, next);
+        if (rc != TB376FC_CAM_OK) {
+            return rc;
+        }
+        cur = next;
+        if (cur == target) {
+            return TB376FC_CAM_OK;
+        }
+        if (boundedDelayUs > 0U) {
+            doUdelay(ops, boundedDelayUs);
+        }
+    }
+    return TB376FC_CAM_OK;
 }
 
 extern "C" bool tb376fc_cam_should_unmap_user_ring(Tb376fcCamTeardownOrigin origin) {

@@ -261,13 +261,6 @@ static void unpack_row_bl_span(const Tb376fcIspParams &p,
     }
 }
 
-static void unpack_row_bl(const Tb376fcIspParams &p,
-                          const uint8_t *raw_row,
-                          size_t row_bytes,
-                          uint16_t *dst) {
-    unpack_row_bl_span(p, raw_row, row_bytes, 0u, p.raw_width, dst);
-}
-
 // Reusable per-thread ISP scratch buffers & pre-composed 10-bit gain+sRGB LUTs
 // (eliminates 9 per-frame heap allocations and 6M per-frame multiply/clamp ops).
 struct IspThreadScratch {
@@ -846,13 +839,15 @@ static inline void accumulate_focus_pair(const uint8_t *y0,
     uint32_t x = x_lo;
     uint64_t row_energy = 0ULL;
 #if TB376FC_HAVE_NEON
+    const uint8x16_t vcore = vdupq_n_u8(2u);
     uint32x4_t acc = vdupq_n_u32(0u);
     for (; x + 16u <= x_hi; x += 16u) {
         const uint8x16_t v0  = vld1q_u8(y0 + x);
         const uint8x16_t v0r = vld1q_u8(y0 + x + 2u);
         const uint8x16_t v1  = vld1q_u8(y1 + x);
-        const uint8x16_t gx  = vabdq_u8(v0r, v0);
-        const uint8x16_t gy  = vabdq_u8(v1, v0);
+        // Soft-core +/-2 LSB sensor shot noise to zero before squaring (bit-exact with scalar).
+        const uint8x16_t gx  = vqsubq_u8(vabdq_u8(v0r, v0), vcore);
+        const uint8x16_t gy  = vqsubq_u8(vabdq_u8(v1, v0), vcore);
         acc = vpadalq_u16(acc, vmull_u8(vget_low_u8(gx),  vget_low_u8(gx)));
         acc = vpadalq_u16(acc, vmull_u8(vget_high_u8(gx), vget_high_u8(gx)));
         acc = vpadalq_u16(acc, vmull_u8(vget_low_u8(gy),  vget_low_u8(gy)));
@@ -865,8 +860,10 @@ static inline void accumulate_focus_pair(const uint8_t *y0,
         const uint32_t c = y0[x];
         const uint32_t r = y0[x + 2u];
         const uint32_t d = y1[x];
-        const uint32_t gx = (r >= c) ? (r - c) : (c - r);
-        const uint32_t gy = (d >= c) ? (d - c) : (c - d);
+        const uint32_t gx_raw = (r >= c) ? (r - c) : (c - r);
+        const uint32_t gy_raw = (d >= c) ? (d - c) : (c - d);
+        const uint32_t gx = (gx_raw > 2u) ? (gx_raw - 2u) : 0u;
+        const uint32_t gy = (gy_raw > 2u) ? (gy_raw - 2u) : 0u;
         row_energy += static_cast<uint64_t>(gx * gx + gy * gy);
     }
     stats.focus_energy += row_energy;
@@ -980,9 +977,142 @@ static inline void malvar_5x5_pixel(Tb376fcBayerOrder order,
     }
 }
 
+// Full-resolution 2x2 sliding Bayer-window demosaic (0-LSB bit-exact match with Metal fullres kernel).
+// Uses parity-preserving border mirror (rx-1 / ry-1) on the final edge pixel so every 2x2 window
+// always contains exactly {1 R, 1 Gr, 1 Gb, 1 B} with exact native 4K Green at all G sites.
+static inline void fullres_2x2_pixel(Tb376fcBayerOrder order,
+                                     uint32_t rx, uint32_t ry, uint32_t raw_w,
+                                     const uint16_t *rr0,
+                                     const uint16_t *rr1,
+                                     uint16_t &out_r, uint16_t &out_g, uint16_t &out_b) {
+    const uint32_t rx1 = (rx + 1u < raw_w) ? (rx + 1u) : (rx - 1u);
+    const uint32_t px00 = rr0[rx];
+    const uint32_t px10 = rr0[rx1];
+    const uint32_t px01 = rr1[rx];
+    const uint32_t px11 = rr1[rx1];
+
+    const uint16_t g_avg = static_cast<uint16_t>((px10 + px01 + 1u) >> 1u);
+    const uint32_t ph = (((ry & 1u) << 1u) | (rx & 1u)) ^ static_cast<uint32_t>(order);
+    if (ph == 0u) {
+        out_r = static_cast<uint16_t>(px00);
+        out_g = g_avg;
+        out_b = static_cast<uint16_t>(px11);
+    } else if (ph == 1u) {
+        out_r = static_cast<uint16_t>(px10);
+        out_g = static_cast<uint16_t>(px00);
+        out_b = static_cast<uint16_t>(px01);
+    } else if (ph == 2u) {
+        out_r = static_cast<uint16_t>(px01);
+        out_g = static_cast<uint16_t>(px00);
+        out_b = static_cast<uint16_t>(px10);
+    } else {
+        out_r = static_cast<uint16_t>(px11);
+        out_g = g_avg;
+        out_b = static_cast<uint16_t>(px00);
+    }
+}
+
+static inline bool isp_wants_fullres_gpu(const Tb376fcIspParams &p) {
+    if (p.demosaic_mode == TB376FC_DEMOSAIC_FULLRES_2X2) {
+        return true;
+    }
+    return (p.demosaic_mode == TB376FC_DEMOSAIC_AUTO) &&
+           (p.out_width > (p.raw_width / 2u) || p.out_height > (p.raw_height / 2u));
+}
+
 } // namespace
 
 extern "C" {
+
+bool tb376fc_cam_compute_nv12_pool_budget(uint32_t out_width,
+                                          uint32_t out_height,
+                                          Tb376fcCamNv12PoolBudget *out_budget) {
+    if (!out_budget) return false;
+    std::memset(out_budget, 0, sizeof(*out_budget));
+    if (out_width < 4u || out_height < 2u ||
+        (out_width & 1u) != 0u || (out_height & 1u) != 0u ||
+        out_width > 16384u || out_height > 16384u) {
+        return false;
+    }
+    const uint32_t stride = (out_width + 63u) & ~63u;
+    const uint64_t y_bytes = static_cast<uint64_t>(stride) * static_cast<uint64_t>(out_height);
+    const uint64_t uv_bytes = static_cast<uint64_t>(stride) * static_cast<uint64_t>(out_height / 2u);
+    const uint64_t surf_bytes = y_bytes + uv_bytes;
+    if (surf_bytes == 0ULL) {
+        return false;
+    }
+
+    out_budget->y_stride = stride;
+    out_budget->uv_stride = stride;
+    out_budget->surface_bytes = surf_bytes;
+
+    if (surf_bytes <= TB376FC_CAM_POOL_HD_SURFACE_LIMIT) {
+        // <=1080p streams preserve exact existing 8..14 buffer pool (4-frame retain, 10 free headroom).
+        out_budget->min_buffers = 8u;
+        out_budget->max_buffers = 14u;
+        out_budget->retain_depth = 4u;
+        out_budget->bp_pin_threshold = 4u;
+        return true;
+    }
+
+    // High-res / 4K streams cap total IOSurface footprint strictly <= 64 MiB GPU/Jetsam budget.
+    const uint64_t fit = static_cast<uint64_t>(TB376FC_CAM_POOL_MAX_BYTES) / surf_bytes;
+    const uint32_t max_bufs = static_cast<uint32_t>(std::clamp<uint64_t>(fit, 3ULL, 14ULL));
+    const uint32_t min_bufs = std::clamp<uint32_t>((max_bufs > 2u) ? (max_bufs - 1u) : 2u, 2u, 8u);
+    const uint32_t retain = std::clamp<uint32_t>(max_bufs / 2u, 1u, 4u);
+    out_budget->min_buffers = min_bufs;
+    out_budget->max_buffers = max_bufs;
+    out_budget->retain_depth = retain;
+    out_budget->bp_pin_threshold = retain;
+    return true;
+}
+
+Tb376fcIspFullresCrop tb376fc_isp_compute_fullres_crop(uint32_t raw_width,
+                                                       uint32_t raw_height,
+                                                       uint32_t out_width,
+                                                       uint32_t out_height) {
+    const uint32_t rw_even = raw_width & ~1u;
+    const uint32_t rh_even = raw_height & ~1u;
+    Tb376fcIspFullresCrop c{0u, 0u, rw_even, rh_even};
+    if (out_width == 0u || out_height == 0u || rw_even < 2u || rh_even < 2u) {
+        return c;
+    }
+
+    // 1. Exact 1:1 Bayer-phase-preserving center-crop when source is within ~16% of output
+    //    (e.g., Rear OV13B10 4208x2368 -> 3840x2160 4K: rx=184, ry=104, rw=3840, rh=2160;
+    //     4208x3120 -> 4032x3024: rx=88, ry=48, rw=4032, rh=3024; 1:1 raw==out: rx=0, ry=0).
+    if (rw_even >= out_width && rh_even >= out_height &&
+        static_cast<uint64_t>(rw_even) * 100ULL <= static_cast<uint64_t>(out_width) * 116ULL &&
+        static_cast<uint64_t>(rh_even) * 100ULL <= static_cast<uint64_t>(out_height) * 116ULL) {
+        c.rw = out_width & ~1u;
+        c.rh = out_height & ~1u;
+        c.rx = ((rw_even - c.rw) >> 1u) & ~1u;
+        c.ry = ((rh_even - c.rh) >> 1u) & ~1u;
+        return c;
+    }
+
+    // 2. Otherwise aspect-preserving even-aligned center-crop for 1:1 square pixels.
+    const uint64_t lhs = static_cast<uint64_t>(rw_even) * static_cast<uint64_t>(out_height);
+    const uint64_t rhs = static_cast<uint64_t>(rh_even) * static_cast<uint64_t>(out_width);
+    if (lhs < rhs) {
+        uint32_t target_rh = static_cast<uint32_t>((lhs + (out_width / 2u)) / out_width) & ~1u;
+        if (target_rh < 2u) target_rh = 2u;
+        if (target_rh > rh_even) target_rh = rh_even;
+        c.rw = rw_even;
+        c.rh = target_rh;
+        c.rx = 0u;
+        c.ry = ((rh_even - target_rh) >> 1u) & ~1u;
+    } else if (lhs > rhs) {
+        uint32_t target_rw = static_cast<uint32_t>((rhs + (out_height / 2u)) / out_height) & ~1u;
+        if (target_rw < 2u) target_rw = 2u;
+        if (target_rw > rw_even) target_rw = rw_even;
+        c.rw = target_rw;
+        c.rh = rh_even;
+        c.rx = ((rw_even - target_rw) >> 1u) & ~1u;
+        c.ry = 0u;
+    }
+    return c;
+}
 
 Tb376fcIspQuadCrop tb376fc_isp_compute_quad_crop(uint32_t raw_width,
                                                  uint32_t raw_height,
@@ -1234,15 +1364,18 @@ int tb376fc_isp_raw10_to_nv12(const Tb376fcIspParams *params,
     Tb376fcIspStats stats{};
     stats.used_neon = TB376FC_HAVE_NEON ? 1u : 0u;
 
-    const bool use_malvar = (p.demosaic_mode == TB376FC_DEMOSAIC_MALVAR_5X5) ||
-        (p.demosaic_mode == TB376FC_DEMOSAIC_AUTO &&
-         (p.out_width > p.raw_width / 2u || p.out_height > p.raw_height / 2u));
+    const bool use_fullres_2x2 = (p.demosaic_mode == TB376FC_DEMOSAIC_FULLRES_2X2);
+    const bool use_malvar = !use_fullres_2x2 &&
+        ((p.demosaic_mode == TB376FC_DEMOSAIC_MALVAR_5X5) ||
+         (p.demosaic_mode == TB376FC_DEMOSAIC_AUTO &&
+          (p.out_width > p.raw_width / 2u || p.out_height > p.raw_height / 2u)));
+    const bool use_fullres = use_fullres_2x2 || use_malvar;
     stats.used_malvar = use_malvar ? 1u : 0u;
 
     IspThreadScratch &scBuf = g_isp_scratch;
     scBuf.prepare_luts(lut, sc);
 
-    if (!use_malvar) {
+    if (!use_fullres) {
         // Zero-malloc, L1-LUT + 4-stripe P-core parallel NEON 2x2 Bayer Quad Demosaic
         // with aspect-preserving / 1:1 Bayer-phase-preserving quad center-crop.
         const Tb376fcIspQuadCrop crop = tb376fc_isp_compute_quad_crop(
@@ -1363,90 +1496,151 @@ int tb376fc_isp_raw10_to_nv12(const Tb376fcIspParams *params,
             run_quad_stripe(0u, p.out_height, want_stats ? &stats : nullptr);
         }
     } else {
-        // Full-Resolution Malvar-He-Cutler 5x5 Demosaic with reusable 5-row sliding ring buffer.
-        if (scBuf.r0.size() < p.out_width) {
-            scBuf.r0.resize(p.out_width); scBuf.g0.resize(p.out_width); scBuf.b0.resize(p.out_width);
-            scBuf.r1.resize(p.out_width); scBuf.g1.resize(p.out_width); scBuf.b1.resize(p.out_width);
-        }
-        uint8_t *r0 = scBuf.r0.data(), *g0 = scBuf.g0.data(), *b0 = scBuf.b0.data();
-        uint8_t *r1 = scBuf.r1.data(), *g1 = scBuf.g1.data(), *b1 = scBuf.b1.data();
-        int64_t ring_row[5] = {-1, -1, -1, -1, -1};
-        for (int k = 0; k < 5; ++k) {
-            if (scBuf.ring[k].size() < p.raw_width) scBuf.ring[k].resize(p.raw_width);
-        }
-
-        auto fetch_raw_row = [&](int32_t ry) -> const uint16_t * {
-            if (ry < 0) ry = 0;
-            if (static_cast<uint32_t>(ry) >= p.raw_height) ry = static_cast<int32_t>(p.raw_height - 1u);
-            const uint32_t slot = static_cast<uint32_t>(ry) % 5u;
-            if (ring_row[slot] != ry) {
-                unpack_row_bl(p, raw_buf + static_cast<size_t>(ry) * p.raw_stride, p.raw_stride, scBuf.ring[slot].data());
-                ring_row[slot] = ry;
-            }
-            return scBuf.ring[slot].data();
-        };
-
+        // Full-Resolution 4-Stripe Parallel Demosaic (Malvar 5x5 or 2x2 sliding Bayer window)
+        // with Bayer-phase-preserving full-res center-crop (1:1 for 4208x2368 -> 3840x2160 4K).
+        const Tb376fcIspFullresCrop fcrop = tb376fc_isp_compute_fullres_crop(
+            p.raw_width, p.raw_height, p.out_width, p.out_height);
+        const bool want_stats = (out_stats != nullptr);
         std::vector<uint32_t> rx_map(p.out_width);
         for (uint32_t ox = 0u; ox < p.out_width; ++ox) {
             const uint32_t eff_ox = p.mirror_x ? (p.out_width - 1u - ox) : ox;
-            rx_map[ox] = static_cast<uint32_t>((static_cast<uint64_t>(eff_ox) * p.raw_width) / p.out_width);
+            rx_map[ox] = fcrop.rx + static_cast<uint32_t>((static_cast<uint64_t>(eff_ox) * fcrop.rw) / p.out_width);
         }
+        const uint32_t pad_cols = use_fullres_2x2 ? 1u : 2u;
+        const uint32_t span_lo = (fcrop.rx > pad_cols) ? ((fcrop.rx - pad_cols) & ~3u) : 0u;
+        const uint32_t span_hi = std::min<uint32_t>(p.raw_width, ((fcrop.rx + fcrop.rw + pad_cols + 3u) & ~3u));
+        const uint32_t span_cnt = (span_hi > span_lo) ? (span_hi - span_lo) : p.raw_width;
 
-        auto demosaic_malvar_row = [&](uint32_t oy, uint8_t *dr, uint8_t *dg, uint8_t *db, bool collect_awb) {
-            const uint32_t eff_oy = p.flip_y ? (p.out_height - 1u - oy) : oy;
-            const int32_t ry = static_cast<int32_t>((static_cast<uint64_t>(eff_oy) * p.raw_height) / p.out_height);
-            const uint16_t *rm2 = fetch_raw_row(ry - 2);
-            const uint16_t *rm1 = fetch_raw_row(ry - 1);
-            const uint16_t *rr0 = fetch_raw_row(ry);
-            const uint16_t *rp1 = fetch_raw_row(ry + 1);
-            const uint16_t *rp2 = fetch_raw_row(ry + 2);
+        auto run_fullres_stripe = [&](uint32_t oy_begin, uint32_t oy_end, Tb376fcIspStats *st_out) {
+            IspThreadScratch &tBuf = g_isp_scratch;
+            tBuf.prepare_luts(lut, sc);
+            if (tBuf.r0.size() < p.out_width) {
+                tBuf.r0.resize(p.out_width); tBuf.g0.resize(p.out_width); tBuf.b0.resize(p.out_width);
+                tBuf.r1.resize(p.out_width); tBuf.g1.resize(p.out_width); tBuf.b1.resize(p.out_width);
+            }
+            uint8_t *r0 = tBuf.r0.data(), *g0 = tBuf.g0.data(), *b0 = tBuf.b0.data();
+            uint8_t *r1 = tBuf.r1.data(), *g1 = tBuf.g1.data(), *b1 = tBuf.b1.data();
+            int64_t ring_row[5] = {-1, -1, -1, -1, -1};
+            for (int k = 0; k < 5; ++k) {
+                if (tBuf.ring[k].size() < p.raw_width) tBuf.ring[k].resize(p.raw_width);
+            }
 
-            for (uint32_t ox = 0u; ox < p.out_width; ++ox) {
-                const uint32_t rx = rx_map[ox];
-                uint16_t rl = 0u, gl = 0u, bl = 0u;
-                malvar_5x5_pixel(p.bayer_order, rx, static_cast<uint32_t>(ry), p.raw_width,
-                                 rm2, rm1, rr0, rp1, rp2, rl, gl, bl);
-                uint8_t r8 = 0u, g8 = 0u, b8 = 0u;
-                if (p.ccm_enable) {
-                    apply_ccm_srgb_scalar(scBuf.lut_lin_r[rl], scBuf.lut_lin_g[gl], scBuf.lut_lin_b[bl],
-                                          p.ccm_q10, lut, r8, g8, b8);
-                } else {
-                    r8 = scBuf.lut_r[rl];
-                    g8 = scBuf.lut_g[gl];
-                    b8 = scBuf.lut_b[bl];
+            auto fetch_raw_row = [&](int32_t ry) -> const uint16_t * {
+                if (ry < 0) ry = 0;
+                if (static_cast<uint32_t>(ry) >= p.raw_height) ry = static_cast<int32_t>(p.raw_height - 1u);
+                const uint32_t slot = static_cast<uint32_t>(ry) % 5u;
+                if (ring_row[slot] != ry) {
+                    unpack_row_bl_span(p, raw_buf + static_cast<size_t>(ry) * p.raw_stride,
+                                       p.raw_stride, span_lo, span_cnt, tBuf.ring[slot].data());
+                    ring_row[slot] = ry;
                 }
-                dr[ox] = r8;
-                dg[ox] = g8;
-                db[ox] = b8;
-                if (collect_awb && ((ox & 3u) == 0u)) {
-                    const uint16_t rn = scBuf.lut_neutral[rl];
-                    const uint16_t gn = scBuf.lut_neutral[gl];
-                    const uint16_t bn = scBuf.lut_neutral[bl];
-                    const uint8_t yv = clamp_y_video(16 + ((47 * r8 + 157 * g8 + 16 * b8 + 128) >> 8));
-                    accumulate_3a_stats(stats, ox, oy, p.out_width, p.out_height, rn, gn, bn, yv);
+                return tBuf.ring[slot].data();
+            };
+
+            auto demosaic_fullres_row = [&](uint32_t oy, uint8_t *dr, uint8_t *dg, uint8_t *db, bool collect_awb) {
+                const uint32_t eff_oy = p.flip_y ? (p.out_height - 1u - oy) : oy;
+                const int32_t ry = static_cast<int32_t>(
+                    fcrop.ry + static_cast<uint32_t>((static_cast<uint64_t>(eff_oy) * fcrop.rh) / p.out_height));
+                const uint16_t *rm2 = use_fullres_2x2 ? nullptr : fetch_raw_row(ry - 2);
+                const uint16_t *rm1 = use_fullres_2x2 ? nullptr : fetch_raw_row(ry - 1);
+                const uint16_t *rr0 = fetch_raw_row(ry);
+                const int32_t ry_nb = (static_cast<uint32_t>(ry + 1) < p.raw_height) ? (ry + 1) : (ry - 1);
+                const uint16_t *rp1 = fetch_raw_row(use_fullres_2x2 ? ry_nb : (ry + 1));
+                const uint16_t *rp2 = use_fullres_2x2 ? nullptr : fetch_raw_row(ry + 2);
+
+                for (uint32_t ox = 0u; ox < p.out_width; ++ox) {
+                    const uint32_t rx = rx_map[ox];
+                    uint16_t rl = 0u, gl = 0u, bl = 0u;
+                    if (use_fullres_2x2) {
+                        fullres_2x2_pixel(p.bayer_order, rx, static_cast<uint32_t>(ry), p.raw_width,
+                                          rr0, rp1, rl, gl, bl);
+                    } else {
+                        malvar_5x5_pixel(p.bayer_order, rx, static_cast<uint32_t>(ry), p.raw_width,
+                                         rm2, rm1, rr0, rp1, rp2, rl, gl, bl);
+                    }
+                    uint8_t r8 = 0u, g8 = 0u, b8 = 0u;
+                    if (p.ccm_enable) {
+                        apply_ccm_srgb_scalar(tBuf.lut_lin_r[rl], tBuf.lut_lin_g[gl], tBuf.lut_lin_b[bl],
+                                              p.ccm_q10, lut, r8, g8, b8);
+                    } else {
+                        r8 = tBuf.lut_r[rl];
+                        g8 = tBuf.lut_g[gl];
+                        b8 = tBuf.lut_b[bl];
+                    }
+                    dr[ox] = r8;
+                    dg[ox] = g8;
+                    db[ox] = b8;
+                    if (collect_awb && st_out && ((ox & 7u) == 0u)) {
+                        const uint16_t rn = tBuf.lut_neutral[rl];
+                        const uint16_t gn = tBuf.lut_neutral[gl];
+                        const uint16_t bn = tBuf.lut_neutral[bl];
+                        const uint8_t yv = clamp_y_video(16 + ((47 * r8 + 157 * g8 + 16 * b8 + 128) >> 8));
+                        accumulate_3a_stats(*st_out, ox, oy, p.out_width, p.out_height, rn, gn, bn, yv);
+                    }
+                }
+            };
+
+            const uint32_t y_roi_lo = p.out_height >> 2u;
+            const uint32_t y_roi_hi = p.out_height - y_roi_lo;
+            for (uint32_t oy = oy_begin; oy < oy_end; oy += 2u) {
+                const bool sample_row = want_stats && ((oy & 7u) == 0u);
+                demosaic_fullres_row(oy,      r0, g0, b0, sample_row);
+                demosaic_fullres_row(oy + 1u, r1, g1, b1, false);
+                uint8_t *y0_ptr = y_plane + static_cast<size_t>(oy) * p.y_stride;
+                uint8_t *y1_ptr = y_plane + static_cast<size_t>(oy + 1u) * p.y_stride;
+                encode_rgb8_pair_to_nv12(
+                    r0, g0, b0,
+                    r1, g1, b1,
+                    p.out_width,
+                    p.full_range,
+                    y0_ptr,
+                    y1_ptr,
+                    uv_plane + static_cast<size_t>(oy / 2u) * p.uv_stride);
+                if (st_out && ((oy & 3u) == 0u) && oy >= y_roi_lo && oy < y_roi_hi) {
+                    accumulate_focus_pair(y0_ptr, y1_ptr, p.out_width, *st_out);
                 }
             }
         };
 
-        const bool want_stats = (out_stats != nullptr);
-        const uint32_t y_roi_lo = p.out_height >> 2u;
-        const uint32_t y_roi_hi = p.out_height - y_roi_lo;
-        for (uint32_t oy = 0u; oy < p.out_height; oy += 2u) {
-            demosaic_malvar_row(oy,      r0, g0, b0, want_stats);
-            demosaic_malvar_row(oy + 1u, r1, g1, b1, false);
-            uint8_t *y0_ptr = y_plane + static_cast<size_t>(oy) * p.y_stride;
-            uint8_t *y1_ptr = y_plane + static_cast<size_t>(oy + 1u) * p.y_stride;
-            encode_rgb8_pair_to_nv12(
-                r0, g0, b0,
-                r1, g1, b1,
-                p.out_width,
-                p.full_range,
-                y0_ptr,
-                y1_ptr,
-                uv_plane + static_cast<size_t>(oy / 2u) * p.uv_stride);
-            if (want_stats && ((oy & 3u) == 0u) && oy >= y_roi_lo && oy < y_roi_hi) {
-                accumulate_focus_pair(y0_ptr, y1_ptr, p.out_width, stats);
+#if defined(__APPLE__)
+        if (p.out_height >= 256u) {
+            static constexpr size_t kStripes = 4u;
+            const uint32_t totalPairs = p.out_height / 2u;
+            Tb376fcIspStats partial[kStripes] = {};
+            struct FullresStripeCtx {
+                decltype(run_fullres_stripe) *fn;
+                uint32_t totalPairs;
+                bool wantStats;
+                Tb376fcIspStats *partial;
+            };
+            FullresStripeCtx fctx{&run_fullres_stripe, totalPairs, want_stats, partial};
+            auto trampoline = [](void *vctx, size_t si) {
+                auto *c = static_cast<FullresStripeCtx *>(vctx);
+                const uint32_t oy0 = static_cast<uint32_t>((si * c->totalPairs) / kStripes) * 2u;
+                const uint32_t oy1 = static_cast<uint32_t>(((si + 1u) * c->totalPairs) / kStripes) * 2u;
+                (*(c->fn))(oy0, oy1, c->wantStats ? &c->partial[si] : nullptr);
+            };
+            dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
+            dispatch_apply_f(kStripes, q, &fctx, trampoline);
+            if (want_stats) {
+                for (size_t si = 0u; si < kStripes; ++si) {
+                    stats.sum_r += partial[si].sum_r;
+                    stats.sum_g += partial[si].sum_g;
+                    stats.sum_b += partial[si].sum_b;
+                    stats.awb_samples += partial[si].awb_samples;
+                    stats.sum_y_center += partial[si].sum_y_center;
+                    stats.center_samples += partial[si].center_samples;
+                    stats.sum_y_outer += partial[si].sum_y_outer;
+                    stats.outer_samples += partial[si].outer_samples;
+                    stats.focus_energy += partial[si].focus_energy;
+                    stats.focus_samples += partial[si].focus_samples;
+                    stats.highlight_samples += partial[si].highlight_samples;
+                }
             }
+        } else
+#endif
+        {
+            run_fullres_stripe(0u, p.out_height, want_stats ? &stats : nullptr);
         }
     }
 
@@ -1750,10 +1944,223 @@ static const uint16_t kAfCoarseDacs[8] = {
     180u, 237u, 294u, 351u, 408u, 465u, 522u, 579u
 };
 
+uint16_t tb376fc_af_clamp_hw_dac(int32_t raw_dac) {
+    if (raw_dac <= 0) return 0u;
+    if (raw_dac >= static_cast<int32_t>(TB376FC_AF_DAC_HW_MAX)) {
+        return static_cast<uint16_t>(TB376FC_AF_DAC_HW_MAX);
+    }
+    return static_cast<uint16_t>(raw_dac);
+}
+
+uint16_t tb376fc_af_clamp_active_dac(int32_t raw_dac) {
+    if (raw_dac <= static_cast<int32_t>(TB376FC_AF_DAC_INF)) {
+        return static_cast<uint16_t>(TB376FC_AF_DAC_INF);
+    }
+    if (raw_dac >= static_cast<int32_t>(TB376FC_AF_DAC_MACRO)) {
+        return static_cast<uint16_t>(TB376FC_AF_DAC_MACRO);
+    }
+    return static_cast<uint16_t>(raw_dac);
+}
+
+uint16_t tb376fc_af_slew_step(uint16_t cur_dac, uint16_t target_dac, uint16_t max_step) {
+    const uint16_t cur = tb376fc_af_clamp_hw_dac(static_cast<int32_t>(cur_dac));
+    const uint16_t tgt = tb376fc_af_clamp_hw_dac(static_cast<int32_t>(target_dac));
+    if (max_step == 0u || cur == tgt) {
+        return tgt;
+    }
+    if (tgt > cur) {
+        const uint16_t diff = static_cast<uint16_t>(tgt - cur);
+        return (diff <= max_step) ? tgt : static_cast<uint16_t>(cur + max_step);
+    }
+    const uint16_t diff = static_cast<uint16_t>(cur - tgt);
+    return (diff <= max_step) ? tgt : static_cast<uint16_t>(cur - max_step);
+}
+
 static inline uint16_t af_clamp_dac(uint32_t dac) {
     if (dac < TB376FC_AF_DAC_INF) return static_cast<uint16_t>(TB376FC_AF_DAC_INF);
     if (dac > TB376FC_AF_DAC_MACRO) return static_cast<uint16_t>(TB376FC_AF_DAC_MACRO);
     return static_cast<uint16_t>(dac);
+}
+
+static inline uint32_t af_median3_u32(uint32_t a, uint32_t b, uint32_t c) {
+    if (a > b) std::swap(a, b);
+    if (b > c) std::swap(b, c);
+    if (a > b) std::swap(a, b);
+    return b;
+}
+
+static inline uint8_t af_median3_u8(uint8_t a, uint8_t b, uint8_t c) {
+    if (a > b) std::swap(a, b);
+    if (b > c) std::swap(b, c);
+    if (a > b) std::swap(a, b);
+    return b;
+}
+
+static void af_seed_windows(Tb376fcAfState *af, uint32_t score, uint8_t luma) {
+    af->score_win[0] = score;
+    af->score_win[1] = score;
+    af->score_win[2] = score;
+    af->luma_win[0] = luma;
+    af->luma_win[1] = luma;
+    af->luma_win[2] = luma;
+    af->win_idx = 0u;
+    af->af_flags = static_cast<uint8_t>(af->af_flags | TB376FC_AF_FLAG_WIN_VALID);
+}
+
+static bool af_command_dac(Tb376fcAfState *af, uint16_t dest_dac, uint8_t arrive_settle, uint32_t *out_dac) {
+    const uint16_t tgt = af_clamp_dac(dest_dac);
+    af->target_dac = tgt;
+    const uint16_t next = (af->slew_max_step > 0u)
+        ? af_clamp_dac(tb376fc_af_slew_step(af->cur_dac, tgt, af->slew_max_step))
+        : tgt;
+    const bool changed = (next != af->cur_dac);
+    af->cur_dac = next;
+    af->settle_left = (next == tgt) ? arrive_settle : 0u;
+    if (changed || arrive_settle > 0u) {
+        af->af_flags = static_cast<uint8_t>(af->af_flags | TB376FC_AF_FLAG_AWAITING_APPLY);
+        af->apply_wait = 0u;
+    }
+    if (out_dac) *out_dac = af->cur_dac;
+    return true;
+}
+
+static bool af_step_slew_if_pending(Tb376fcAfState *af, uint8_t arrive_settle, uint32_t *out_dac) {
+    if (af->cur_dac == af->target_dac) {
+        return false;
+    }
+    const uint16_t next = (af->slew_max_step > 0u)
+        ? af_clamp_dac(tb376fc_af_slew_step(af->cur_dac, af->target_dac, af->slew_max_step))
+        : af->target_dac;
+    af->cur_dac = next;
+    af->settle_left = (next == af->target_dac) ? arrive_settle : 0u;
+    af->af_flags = static_cast<uint8_t>(af->af_flags | TB376FC_AF_FLAG_AWAITING_APPLY);
+    af->apply_wait = 0u;
+    if (out_dac) *out_dac = af->cur_dac;
+    return true;
+}
+
+// Compute golden-section probe point (phi^-2 = 0.382) inside (gs_lo_dac, gs_hi_dac).
+// Returns 0 if bracket is too narrow to probe a distinct interior DAC.
+static uint16_t af_pick_golden_probe(const Tb376fcAfState *af) {
+    if (af->gs_hi_dac <= af->gs_lo_dac + 2u) {
+        return 0u;
+    }
+    if (af->gs_has_mid == 0u) {
+        const uint32_t span = static_cast<uint32_t>(af->gs_hi_dac - af->gs_lo_dac);
+        uint32_t off = (span * 382u + 500u) / 1000u;
+        if (off < 1u) off = 1u;
+        if (off >= span) off = span - 1u;
+        const uint16_t p = (af->gs_hi_score > af->gs_lo_score)
+            ? static_cast<uint16_t>(af->gs_hi_dac - off)
+            : static_cast<uint16_t>(af->gs_lo_dac + off);
+        return (p > af->gs_lo_dac && p < af->gs_hi_dac) ? p : 0u;
+    }
+
+    const uint32_t left_span = (af->gs_mid_dac > af->gs_lo_dac)
+        ? static_cast<uint32_t>(af->gs_mid_dac - af->gs_lo_dac) : 0u;
+    const uint32_t right_span = (af->gs_hi_dac > af->gs_mid_dac)
+        ? static_cast<uint32_t>(af->gs_hi_dac - af->gs_mid_dac) : 0u;
+    if (left_span < 2u && right_span < 2u) {
+        return 0u;
+    }
+
+    bool probe_right = false;
+    if (af->gs_lo_score > af->gs_mid_score && left_span >= 2u) {
+        probe_right = false;
+    } else if (af->gs_hi_score > af->gs_mid_score && right_span >= 2u) {
+        probe_right = true;
+    } else if (right_span > left_span) {
+        probe_right = true;
+    } else if (left_span > right_span) {
+        probe_right = false;
+    } else {
+        probe_right = (af->gs_hi_score >= af->gs_lo_score);
+    }
+
+    if (probe_right) {
+        uint32_t off = (right_span * 382u + 500u) / 1000u;
+        if (off < 1u) off = 1u;
+        if (off >= right_span) off = right_span - 1u;
+        const uint16_t p = static_cast<uint16_t>(af->gs_mid_dac + off);
+        return (p > af->gs_mid_dac && p < af->gs_hi_dac) ? p : 0u;
+    }
+    uint32_t off = (left_span * 382u + 500u) / 1000u;
+    if (off < 1u) off = 1u;
+    if (off >= left_span) off = left_span - 1u;
+    const uint16_t p = static_cast<uint16_t>(af->gs_mid_dac - off);
+    return (p > af->gs_lo_dac && p < af->gs_mid_dac) ? p : 0u;
+}
+
+// Exact unequal-spacing 3-point parabolic vertex interpolation with concavity & half-interval guards.
+static uint16_t af_parabolic_vertex_unequal(uint16_t x0, uint32_t y0,
+                                            uint16_t x1, uint32_t y1,
+                                            uint16_t x2, uint32_t y2) {
+    uint16_t best_x = x1;
+    uint32_t best_y = y1;
+    if (y0 > best_y) { best_x = x0; best_y = y0; }
+    if (y2 > best_y) { best_x = x2; best_y = y2; }
+
+    if (!(x0 < x1 && x1 < x2)) {
+        return af_clamp_dac(best_x);
+    }
+    const int64_t a = static_cast<int64_t>(x1 - x0);
+    const int64_t b = static_cast<int64_t>(x2 - x1);
+    const int64_t dyL = static_cast<int64_t>(y1) - static_cast<int64_t>(y0);
+    const int64_t dyR = static_cast<int64_t>(y1) - static_cast<int64_t>(y2);
+    const int64_t denom = 2 * (a * dyR + b * dyL);
+    if (denom <= 0) {
+        return af_clamp_dac(best_x);
+    }
+
+    const int64_t num = (b * b * dyL) - (a * a * dyR);
+    int64_t delta = (num >= 0) ? ((num + denom / 2) / denom) : -((-num + denom / 2) / denom);
+    if (y1 >= y0 && y1 >= y2) {
+        delta = std::clamp<int64_t>(delta, -(a / 2), b / 2);
+        return af_clamp_dac(static_cast<uint32_t>(std::max<int64_t>(static_cast<int64_t>(x1) + delta, 0)));
+    }
+    if (y0 > y1 && delta <= 0) {
+        delta = std::clamp<int64_t>(delta, -a, 0);
+        return af_clamp_dac(static_cast<uint32_t>(std::max<int64_t>(static_cast<int64_t>(x1) + delta, 0)));
+    }
+    if (y2 > y1 && delta >= 0) {
+        delta = std::clamp<int64_t>(delta, 0, b);
+        return af_clamp_dac(static_cast<uint32_t>(std::max<int64_t>(static_cast<int64_t>(x1) + delta, 0)));
+    }
+    return af_clamp_dac(best_x);
+}
+
+static bool af_lock_at(Tb376fcAfState *af,
+                       uint16_t locked_dac,
+                       uint32_t lock_score,
+                       uint8_t mean_luma,
+                       bool flat,
+                       uint32_t *out_dac) {
+    const uint16_t clamped = af_clamp_dac(locked_dac);
+    af->phase = TB376FC_AF_LOCKED;
+    af->best_dac = clamped;
+    af->best_score = lock_score;
+    af->lock_score = lock_score;
+    af->lock_luma = mean_luma;
+    af->cooldown_left = 45u;
+    af->defocus_streak = 0u;
+    af->golden_left = 0u;
+    af->af_flags = flat ? TB376FC_AF_FLAG_LOCKED_FLAT : 0u;
+    af->apply_wait = 0u;
+    af_seed_windows(af, lock_score, mean_luma);
+    af->target_dac = clamped;
+    const uint16_t next = (af->slew_max_step > 0u)
+        ? af_clamp_dac(tb376fc_af_slew_step(af->cur_dac, clamped, af->slew_max_step))
+        : clamped;
+    const bool changed = (af->cur_dac != next);
+    af->cur_dac = next;
+    if (af->cur_dac != af->target_dac) {
+        af->af_flags = static_cast<uint8_t>(af->af_flags | TB376FC_AF_FLAG_AWAITING_APPLY);
+        af->settle_left = 0u;
+    } else {
+        af->settle_left = 0u;
+    }
+    if (out_dac) *out_dac = af->cur_dac;
+    return changed;
 }
 
 void tb376fc_ae_sync_init(Tb376fcAeSyncState *sync) {
@@ -1795,16 +2202,15 @@ bool tb376fc_ae_sync_can_update(Tb376fcAeSyncState *sync, bool ae_applied_flag) 
 static bool af_begin_coarse(Tb376fcAfState *af, uint32_t *out_dac) {
     af->phase = TB376FC_AF_COARSE_SWEEP;
     af->step_idx = 0u;
-    af->settle_left = 2u;
     af->defocus_streak = 0u;
+    af->golden_left = 0u;
+    af->gs_has_mid = 0u;
     af->best_score = 0u;
     af->min_score = UINT32_MAX;
     af->best_dac = static_cast<uint16_t>(TB376FC_AF_DAC_HYPERFOCAL);
-    af->cur_dac = kAfCoarseDacs[0];
-    af->af_flags = TB376FC_AF_FLAG_AWAITING_APPLY;
+    af->af_flags = 0u;
     af->apply_wait = 0u;
-    if (out_dac) *out_dac = af->cur_dac;
-    return true;
+    return af_command_dac(af, kAfCoarseDacs[0], 2u, out_dac);
 }
 
 static bool af_wait_apply_and_settle(Tb376fcAfState *af, bool focus_applied) {
@@ -1843,27 +2249,39 @@ void tb376fc_af_init(Tb376fcAfState *af, uint32_t initial_dac) {
     af->phase = TB376FC_AF_WAIT_AE_STABLE;
     af->cur_dac = af_clamp_dac((initial_dac > 0u) ? initial_dac : TB376FC_AF_DAC_DEFAULT);
     af->best_dac = af->cur_dac;
+    af->target_dac = af->cur_dac;
     af->min_score = UINT32_MAX;
+}
+
+void tb376fc_af_set_slew_limit(Tb376fcAfState *af, uint16_t max_step) {
+    if (!af) return;
+    af->slew_max_step = max_step;
 }
 
 void tb376fc_af_on_format_change(Tb376fcAfState *af) {
     if (!af) return;
     if (af->phase == TB376FC_AF_LOCKED) {
         // Keep current sharp focus position across live resolution/format changes
-        // (e.g. 1080p <-> 720p) and refresh lock_score at the new pixel pitch without hunting.
-        af->af_flags = static_cast<uint8_t>(af->af_flags | TB376FC_AF_FLAG_REFRESH_BASELINE);
+        // (e.g. 1080p <-> 4K <-> 720p) and refresh lock_score at the new pixel pitch without hunting.
+        af->af_flags = static_cast<uint8_t>((af->af_flags | TB376FC_AF_FLAG_REFRESH_BASELINE) &
+                                            ~TB376FC_AF_FLAG_WIN_VALID);
         af->defocus_streak = 0u;
-    } else if (af->phase == TB376FC_AF_COARSE_SWEEP || af->phase == TB376FC_AF_FINE_SWEEP) {
+    } else if (af->phase == TB376FC_AF_COARSE_SWEEP ||
+               af->phase == TB376FC_AF_FINE_SWEEP ||
+               af->phase == TB376FC_AF_GOLDEN_REFINE) {
         // Abort mixed-resolution sweep cleanly and restart fresh after brief settle.
         af->phase = TB376FC_AF_WAIT_AE_STABLE;
         af->step_idx = 0u;
         af->settle_left = 0u;
         af->wait_frames = 8u;
         af->defocus_streak = 0u;
+        af->golden_left = 0u;
+        af->gs_has_mid = 0u;
         af->af_flags = 0u;
         af->apply_wait = 0u;
         af->best_score = 0u;
         af->min_score = UINT32_MAX;
+        af->target_dac = af->cur_dac;
     }
 }
 
@@ -1890,6 +2308,9 @@ bool tb376fc_af_update_synced(Tb376fcAfState *af,
             if (af_wait_apply_and_settle(af, focus_applied)) {
                 return false;
             }
+            if (af_step_slew_if_pending(af, 2u, out_dac)) {
+                return true;
+            }
             const uint8_t idx = af->step_idx;
             if (focus_score < af->min_score) {
                 af->min_score = focus_score;
@@ -1900,12 +2321,7 @@ bool tb376fc_af_update_synced(Tb376fcAfState *af,
             }
             af->step_idx = static_cast<uint8_t>(idx + 1u);
             if (af->step_idx < 8u) {
-                af->cur_dac = kAfCoarseDacs[af->step_idx];
-                af->settle_left = 2u;
-                af->af_flags = TB376FC_AF_FLAG_AWAITING_APPLY;
-                af->apply_wait = 0u;
-                if (out_dac) *out_dac = af->cur_dac;
-                return true;
+                return af_command_dac(af, kAfCoarseDacs[af->step_idx], 2u, out_dac);
             }
 
             // Coarse sweep finished: park at hyperfocal on flat/featureless scenes.
@@ -1913,42 +2329,30 @@ bool tb376fc_af_update_synced(Tb376fcAfState *af,
                 (static_cast<uint64_t>(af->best_score) * 100ULL <
                  static_cast<uint64_t>(af->min_score) * 108ULL);
             if (flat) {
-                af->phase = TB376FC_AF_LOCKED;
-                af->best_dac = static_cast<uint16_t>(TB376FC_AF_DAC_HYPERFOCAL);
-                af->lock_score = af->best_score;
-                af->lock_luma = mean_luma;
-                af->cooldown_left = 45u;
-                af->defocus_streak = 0u;
-                af->af_flags = TB376FC_AF_FLAG_LOCKED_FLAT;
-                af->apply_wait = 0u;
-                const bool changed = (af->cur_dac != af->best_dac);
-                af->cur_dac = af->best_dac;
-                if (out_dac) *out_dac = af->cur_dac;
-                return changed;
+                return af_lock_at(af, static_cast<uint16_t>(TB376FC_AF_DAC_HYPERFOCAL),
+                                  af->best_score, mean_luma, true, out_dac);
             }
 
-            // Build uniform-step fine bracket with complete edge coverage:
-            //   - INF edge (180):   6 points [180..240] step 12 (covers full [180..237] gap)
-            //   - MACRO edge (579): 6 points [519..579] step 12 (covers full [522..579] gap)
-            //   - Interior (237..522): 7 points [best-42..best+42] step 14 (zero edge clip)
+            // Build compact 5-point fine bracket covering the full 57-DAC coarse gap,
+            // followed by 2-probe golden-section narrowing + unequal-spacing parabola:
+            //   - INF edge (180):      5 points [180..236] step 14
+            //   - MACRO edge (579):    5 points [523..579] step 14
+            //   - Interior (237..522): 5 points [best-32..best+32] step 16 (3.5 DAC overlap)
             uint32_t fine_lo = TB376FC_AF_DAC_INF;
-            uint32_t fine_step = 14u;
-            uint8_t target_cnt = 7u;
+            uint32_t fine_step = 16u;
+            const uint8_t target_cnt = 5u;
             if (af->best_dac <= TB376FC_AF_DAC_INF) {
                 fine_lo = TB376FC_AF_DAC_INF;
-                fine_step = 12u;
-                target_cnt = 6u;
-            } else if (af->best_dac >= TB376FC_AF_DAC_MACRO) {
-                fine_lo = TB376FC_AF_DAC_MACRO - 60u;
-                fine_step = 12u;
-                target_cnt = 6u;
-            } else {
-                const uint32_t raw_lo = (af->best_dac > TB376FC_AF_DAC_INF + 42u)
-                    ? (static_cast<uint32_t>(af->best_dac) - 42u) : TB376FC_AF_DAC_INF;
-                fine_lo = (raw_lo + 84u <= TB376FC_AF_DAC_MACRO)
-                    ? raw_lo : (TB376FC_AF_DAC_MACRO - 84u);
                 fine_step = 14u;
-                target_cnt = 7u;
+            } else if (af->best_dac >= TB376FC_AF_DAC_MACRO) {
+                fine_lo = TB376FC_AF_DAC_MACRO - 56u;
+                fine_step = 14u;
+            } else {
+                const uint32_t raw_lo = (af->best_dac > TB376FC_AF_DAC_INF + 32u)
+                    ? (static_cast<uint32_t>(af->best_dac) - 32u) : TB376FC_AF_DAC_INF;
+                fine_lo = (raw_lo + 64u <= TB376FC_AF_DAC_MACRO)
+                    ? raw_lo : (TB376FC_AF_DAC_MACRO - 64u);
+                fine_step = 16u;
             }
             uint8_t cnt = 0u;
             for (uint8_t i = 0u; i < target_cnt && cnt < 7u; ++i) {
@@ -1961,31 +2365,24 @@ bool tb376fc_af_update_synced(Tb376fcAfState *af,
             af->phase = TB376FC_AF_FINE_SWEEP;
             af->fine_count = cnt;
             af->step_idx = 0u;
-            af->cur_dac = af->fine_dacs[0];
-            af->settle_left = 2u;
-            af->af_flags = TB376FC_AF_FLAG_AWAITING_APPLY;
-            af->apply_wait = 0u;
-            if (out_dac) *out_dac = af->cur_dac;
-            return true;
+            af->af_flags = 0u;
+            return af_command_dac(af, af->fine_dacs[0], 2u, out_dac);
         }
 
         case TB376FC_AF_FINE_SWEEP: {
             if (af_wait_apply_and_settle(af, focus_applied)) {
                 return false;
             }
+            if (af_step_slew_if_pending(af, 2u, out_dac)) {
+                return true;
+            }
             const uint8_t idx = af->step_idx;
             af->fine_scores[idx] = focus_score;
             af->step_idx = static_cast<uint8_t>(idx + 1u);
             if (af->step_idx < af->fine_count) {
-                af->cur_dac = af->fine_dacs[af->step_idx];
-                af->settle_left = 2u;
-                af->af_flags = TB376FC_AF_FLAG_AWAITING_APPLY;
-                af->apply_wait = 0u;
-                if (out_dac) *out_dac = af->cur_dac;
-                return true;
+                return af_command_dac(af, af->fine_dacs[af->step_idx], 2u, out_dac);
             }
 
-            // Pick fine peak and refine via 3-point parabolic vertex (+/-step/2 DAC).
             uint8_t peak_i = 0u;
             for (uint8_t i = 1u; i < af->fine_count; ++i) {
                 if (af->fine_scores[i] > af->fine_scores[peak_i]) {
@@ -1993,52 +2390,114 @@ bool tb376fc_af_update_synced(Tb376fcAfState *af,
                 }
             }
             // If scene went blank/dark/occluded mid-fine-sweep, fall back cleanly to
-            // hyperfocal LOCKED_FLAT so texture_appeared can still wake AF later!
+            // hyperfocal LOCKED_FLAT so texture_appeared can still wake AF later.
             if (af->fine_scores[peak_i] < 8u) {
-                af->phase = TB376FC_AF_LOCKED;
-                af->best_dac = static_cast<uint16_t>(TB376FC_AF_DAC_HYPERFOCAL);
-                af->best_score = af->fine_scores[peak_i];
-                af->lock_score = af->fine_scores[peak_i];
-                af->lock_luma = mean_luma;
-                af->cooldown_left = 45u;
-                af->defocus_streak = 0u;
-                af->af_flags = TB376FC_AF_FLAG_LOCKED_FLAT;
-                af->apply_wait = 0u;
-                const bool changed = (af->cur_dac != af->best_dac);
-                af->cur_dac = af->best_dac;
-                if (out_dac) *out_dac = af->cur_dac;
-                return changed;
+                return af_lock_at(af, static_cast<uint16_t>(TB376FC_AF_DAC_HYPERFOCAL),
+                                  af->fine_scores[peak_i], mean_luma, true, out_dac);
             }
-            int32_t peak_dac = static_cast<int32_t>(af->fine_dacs[peak_i]);
+
+            // Initialize golden-section narrowing bracket around fine peak (covers interior & edges).
             if (peak_i > 0u && static_cast<uint8_t>(peak_i + 1u) < af->fine_count) {
-                const int64_t step = static_cast<int64_t>(af->fine_dacs[peak_i]) -
-                                     static_cast<int64_t>(af->fine_dacs[peak_i - 1u]);
-                const int64_t sp = static_cast<int64_t>(af->fine_scores[peak_i - 1u]);
-                const int64_t sm = static_cast<int64_t>(af->fine_scores[peak_i]);
-                const int64_t sn = static_cast<int64_t>(af->fine_scores[peak_i + 1u]);
-                const int64_t denom = 2 * (2 * sm - sp - sn);
-                if (step > 0 && denom > 0) {
-                    const int64_t num = step * (sn - sp);
-                    int64_t delta = (num >= 0) ? ((num + denom / 2) / denom) : -((-num + denom / 2) / denom);
-                    const int64_t half_step = step / 2;
-                    delta = std::clamp<int64_t>(delta, -half_step, half_step);
-                    peak_dac += static_cast<int32_t>(delta);
+                af->gs_lo_dac = af->fine_dacs[peak_i - 1u];
+                af->gs_lo_score = af->fine_scores[peak_i - 1u];
+                af->gs_mid_dac = af->fine_dacs[peak_i];
+                af->gs_mid_score = af->fine_scores[peak_i];
+                af->gs_hi_dac = af->fine_dacs[peak_i + 1u];
+                af->gs_hi_score = af->fine_scores[peak_i + 1u];
+                af->gs_has_mid = 1u;
+            } else if (peak_i == 0u && af->fine_count >= 2u) {
+                af->gs_lo_dac = af->fine_dacs[0];
+                af->gs_lo_score = af->fine_scores[0];
+                af->gs_hi_dac = af->fine_dacs[1];
+                af->gs_hi_score = af->fine_scores[1];
+                af->gs_mid_dac = af->gs_lo_dac;
+                af->gs_mid_score = af->gs_lo_score;
+                af->gs_has_mid = 0u;
+            } else if (af->fine_count >= 2u) {
+                af->gs_lo_dac = af->fine_dacs[peak_i - 1u];
+                af->gs_lo_score = af->fine_scores[peak_i - 1u];
+                af->gs_hi_dac = af->fine_dacs[peak_i];
+                af->gs_hi_score = af->fine_scores[peak_i];
+                af->gs_mid_dac = af->gs_hi_dac;
+                af->gs_mid_score = af->gs_hi_score;
+                af->gs_has_mid = 0u;
+            } else {
+                return af_lock_at(af, af->fine_dacs[peak_i], af->fine_scores[peak_i], mean_luma, false, out_dac);
+            }
+
+            const uint16_t probe = af_pick_golden_probe(af);
+            if (probe == 0u) {
+                const uint16_t vtx = (af->gs_has_mid != 0u)
+                    ? af_parabolic_vertex_unequal(af->gs_lo_dac, af->gs_lo_score,
+                                                  af->gs_mid_dac, af->gs_mid_score,
+                                                  af->gs_hi_dac, af->gs_hi_score)
+                    : af->fine_dacs[peak_i];
+                return af_lock_at(af, vtx, af->fine_scores[peak_i], mean_luma, false, out_dac);
+            }
+
+            af->phase = TB376FC_AF_GOLDEN_REFINE;
+            af->golden_left = 2u;
+            af->gs_probe_dac = probe;
+            af->af_flags = 0u;
+            return af_command_dac(af, probe, 2u, out_dac);
+        }
+
+        case TB376FC_AF_GOLDEN_REFINE: {
+            if (af_wait_apply_and_settle(af, focus_applied)) {
+                return false;
+            }
+            if (af_step_slew_if_pending(af, 2u, out_dac)) {
+                return true;
+            }
+
+            const uint16_t px = af->gs_probe_dac;
+            if (af->gs_has_mid == 0u) {
+                af->gs_mid_dac = px;
+                af->gs_mid_score = focus_score;
+                af->gs_has_mid = 1u;
+            } else if (px < af->gs_mid_dac) {
+                if (focus_score > af->gs_mid_score) {
+                    af->gs_hi_dac = af->gs_mid_dac;
+                    af->gs_hi_score = af->gs_mid_score;
+                    af->gs_mid_dac = px;
+                    af->gs_mid_score = focus_score;
+                } else {
+                    af->gs_lo_dac = px;
+                    af->gs_lo_score = focus_score;
+                }
+            } else if (px > af->gs_mid_dac) {
+                if (focus_score > af->gs_mid_score) {
+                    af->gs_lo_dac = af->gs_mid_dac;
+                    af->gs_lo_score = af->gs_mid_score;
+                    af->gs_mid_dac = px;
+                    af->gs_mid_score = focus_score;
+                } else {
+                    af->gs_hi_dac = px;
+                    af->gs_hi_score = focus_score;
                 }
             }
-            const uint16_t locked_dac = af_clamp_dac(static_cast<uint32_t>(std::max<int32_t>(peak_dac, 0)));
-            af->phase = TB376FC_AF_LOCKED;
-            af->best_dac = locked_dac;
-            af->best_score = af->fine_scores[peak_i];
-            af->lock_score = af->fine_scores[peak_i];
-            af->lock_luma = mean_luma;
-            af->cooldown_left = 45u;
-            af->defocus_streak = 0u;
-            af->af_flags = 0u;
-            af->apply_wait = 0u;
-            const bool changed = (af->cur_dac != locked_dac);
-            af->cur_dac = locked_dac;
-            if (out_dac) *out_dac = af->cur_dac;
-            return changed;
+
+            if (af->golden_left > 0u) {
+                af->golden_left = static_cast<uint8_t>(af->golden_left - 1u);
+            }
+            if (af->golden_left > 0u) {
+                const uint16_t next_probe = af_pick_golden_probe(af);
+                if (next_probe != 0u) {
+                    af->gs_probe_dac = next_probe;
+                    return af_command_dac(af, next_probe, 2u, out_dac);
+                }
+            }
+
+            const uint32_t peak_score = std::max(af->gs_mid_score, std::max(af->gs_lo_score, af->gs_hi_score));
+            if (peak_score < 8u) {
+                return af_lock_at(af, static_cast<uint16_t>(TB376FC_AF_DAC_HYPERFOCAL),
+                                  peak_score, mean_luma, true, out_dac);
+            }
+            const uint16_t locked_dac = af_parabolic_vertex_unequal(
+                af->gs_lo_dac, af->gs_lo_score,
+                af->gs_mid_dac, af->gs_mid_score,
+                af->gs_hi_dac, af->gs_hi_score);
+            return af_lock_at(af, locked_dac, peak_score, mean_luma, false, out_dac);
         }
 
         case TB376FC_AF_LOCKED:
@@ -2053,34 +2512,97 @@ bool tb376fc_af_update_synced(Tb376fcAfState *af,
                 } else {
                     af->af_flags = static_cast<uint8_t>(af->af_flags & ~TB376FC_AF_FLAG_LOCKED_FLAT);
                 }
+                af_seed_windows(af, focus_score, mean_luma);
                 return false;
+            }
+            if (af->slew_max_step > 0u && af->cur_dac != af->target_dac) {
+                if (af_wait_apply_and_settle(af, focus_applied)) {
+                    return false;
+                }
+                if (af_step_slew_if_pending(af, 0u, out_dac)) {
+                    return true;
+                }
             }
             if (af->cooldown_left > 0u) {
                 af->cooldown_left -= 1u;
                 af->defocus_streak = 0u;
+                af_seed_windows(af, af->lock_score, af->lock_luma);
                 return false;
             }
+            if ((af->af_flags & TB376FC_AF_FLAG_WIN_VALID) == 0u) {
+                af_seed_windows(af, af->lock_score, af->lock_luma);
+            }
+
+            const uint8_t wi = af->win_idx % 3u;
+            af->score_win[wi] = focus_score;
+            af->luma_win[wi] = mean_luma;
+            af->win_idx = static_cast<uint8_t>((wi + 1u) % 3u);
+
+            const uint32_t med_score = af_median3_u32(af->score_win[0], af->score_win[1], af->score_win[2]);
+            const uint8_t med_luma = af_median3_u8(af->luma_win[0], af->luma_win[1], af->luma_win[2]);
+
             const bool lockedFlat = ((af->af_flags & TB376FC_AF_FLAG_LOCKED_FLAT) != 0u);
-            const int32_t luma_delta = std::abs(static_cast<int32_t>(mean_luma) - static_cast<int32_t>(af->lock_luma));
+            const int32_t raw_luma_delta = std::abs(static_cast<int32_t>(mean_luma) - static_cast<int32_t>(af->lock_luma));
+            const int32_t med_luma_delta = std::abs(static_cast<int32_t>(med_luma) - static_cast<int32_t>(af->lock_luma));
+
+            // Asymmetric hysteresis exit deadband: a clean in-focus frame immediately clears
+            // transient streak and re-anchors the 3-sample median window against sensor noise.
+            const bool clean_recovery = (raw_luma_delta <= 12) && (lockedFlat
+                ? ((focus_score < 16u) ||
+                   (static_cast<uint64_t>(focus_score) * 100ULL <
+                    static_cast<uint64_t>(af->lock_score) * 135ULL))
+                : ((af->lock_score < 8u) ||
+                   ((static_cast<uint64_t>(focus_score) * 100ULL >=
+                     static_cast<uint64_t>(af->lock_score) * 86ULL) &&
+                    (focus_score < 24u ||
+                     static_cast<uint64_t>(focus_score) * 100ULL <=
+                     static_cast<uint64_t>(af->lock_score) * 140ULL))));
+            if (clean_recovery) {
+                af->defocus_streak = 0u;
+                af_seed_windows(af, af->lock_score, af->lock_luma);
+                return false;
+            }
+
+            // Hysteresis enter vs sustain thresholds evaluated on 3-sample median (100% single-frame spike immune).
+            const bool active = (af->defocus_streak > 0u);
+            const uint64_t drop_pct  = active ? 86ULL : 78ULL;
+            const uint64_t surge_pct = active ? 150ULL : 165ULL;
+            const uint64_t tex_pct   = active ? 135ULL : 150ULL;
+            const int32_t  luma_thr  = active ? 16 : 22;
+
             const bool score_drop = !lockedFlat && (af->lock_score >= 8u) &&
-                (static_cast<uint64_t>(focus_score) * 100ULL <
-                 static_cast<uint64_t>(af->lock_score) * 78ULL);
+                (static_cast<uint64_t>(med_score) * 100ULL <
+                 static_cast<uint64_t>(af->lock_score) * drop_pct);
             const bool score_surge = !lockedFlat &&
-                (focus_score >= 24u) &&
-                (static_cast<uint64_t>(focus_score) * 100ULL >=
-                 static_cast<uint64_t>(af->lock_score) * 165ULL);
+                (med_score >= 24u) &&
+                (static_cast<uint64_t>(med_score) * 100ULL >=
+                 static_cast<uint64_t>(af->lock_score) * surge_pct);
             const bool texture_appeared = lockedFlat &&
-                (focus_score >= 16u) &&
-                (static_cast<uint64_t>(focus_score) * 100ULL >=
-                 static_cast<uint64_t>(af->lock_score) * 150ULL);
-            const bool luma_jump = (luma_delta >= 22);
+                (med_score >= 16u) &&
+                (static_cast<uint64_t>(med_score) * 100ULL >=
+                 static_cast<uint64_t>(af->lock_score) * tex_pct);
+            const bool luma_jump = (med_luma_delta >= luma_thr);
+
             if (score_drop || score_surge || texture_appeared || luma_jump) {
-                af->defocus_streak += 1u;
-                if (af->defocus_streak >= 8u) {
+                // Fast scene-change re-trigger (+2/frame -> 5 frames / 167 ms) on severe defocus
+                // collapse (>55% drop), abrupt luma shift (>=36), or >2.8x contrast surge,
+                // while moderate changes keep standard 8-frame (267 ms) anti-hunting debounce.
+                const bool severe = !lockedFlat && (
+                    ((af->lock_score >= 8u) &&
+                     (static_cast<uint64_t>(med_score) * 100ULL <
+                      static_cast<uint64_t>(af->lock_score) * 45ULL)) ||
+                    (med_luma_delta >= 36) ||
+                    (med_score >= 64u &&
+                     static_cast<uint64_t>(med_score) * 100ULL >=
+                     static_cast<uint64_t>(af->lock_score) * 280ULL));
+                const uint32_t next_streak = static_cast<uint32_t>(af->defocus_streak) + (severe ? 2u : 1u);
+                af->defocus_streak = static_cast<uint8_t>(std::min<uint32_t>(next_streak, 255u));
+                if (af->defocus_streak >= 7u) {
                     return af_begin_coarse(af, out_dac);
                 }
-            } else {
-                af->defocus_streak = 0u;
+            } else if (af->defocus_streak > 0u) {
+                // Leaky decay inside deadband prevents cumulative drift under random noise.
+                af->defocus_streak = static_cast<uint8_t>(af->defocus_streak - 1u);
             }
             return false;
         }
@@ -2232,6 +2754,43 @@ bool tb376fc_metal_isp_can_use_gpu(const Tb376fcIspParams *params,
     return true;
 }
 
+bool tb376fc_metal_isp_can_use_gpu_fullres(const Tb376fcIspParams *params,
+                                           size_t raw_buf_bytes,
+                                           size_t y_plane_bytes,
+                                           size_t uv_plane_bytes) {
+    if (!params) return false;
+    const Tb376fcIspParams &p = *params;
+    if (!isp_wants_fullres_gpu(p)) return false;
+    if (p.raw_packing != TB376FC_ISP_RAW_MIPI10) return false;
+    if (p.raw_width < 4u || p.raw_height < 4u ||
+        p.raw_width > 65535u || p.raw_height > 65535u ||
+        (p.raw_width & 3u) != 0u || (p.raw_height & 1u) != 0u) {
+        return false;
+    }
+    if (p.out_width < 4u || p.out_height < 2u ||
+        p.out_width > p.raw_width || p.out_height > p.raw_height ||
+        (p.out_width & 3u) != 0u || (p.out_height & 1u) != 0u) {
+        return false;
+    }
+    const size_t min_raw_row = (static_cast<size_t>(p.raw_width) / 4u) * 5u;
+    if (p.raw_stride < min_raw_row) return false;
+    if (p.y_stride < p.out_width || p.uv_stride < p.out_width) return false;
+    if ((p.y_stride & 3u) != 0u || (p.uv_stride & 3u) != 0u) return false;
+    if (static_cast<uint64_t>(p.raw_stride) * static_cast<uint64_t>(p.raw_height) >
+        static_cast<uint64_t>(raw_buf_bytes)) {
+        return false;
+    }
+    if (static_cast<uint64_t>(p.y_stride) * static_cast<uint64_t>(p.out_height) >
+        static_cast<uint64_t>(y_plane_bytes)) {
+        return false;
+    }
+    if (static_cast<uint64_t>(p.uv_stride) * static_cast<uint64_t>(p.out_height / 2u) >
+        static_cast<uint64_t>(uv_plane_bytes)) {
+        return false;
+    }
+    return true;
+}
+
 void tb376fc_metal_isp_fill_uniforms(const Tb376fcIspParams *params,
                                      Tb376fcMetalIspUniforms *out_uniforms) {
     if (!out_uniforms) return;
@@ -2241,14 +2800,32 @@ void tb376fc_metal_isp_fill_uniforms(const Tb376fcIspParams *params,
     const Tb376fcIspParams &p = *params;
     const uint32_t bl = (p.black_level < 1000u) ? p.black_level : 0u;
     const ChannelScaleQ12 sc = compute_channel_scales(p);
-    const Tb376fcIspQuadCrop crop = tb376fc_isp_compute_quad_crop(
-        p.raw_width, p.raw_height, p.out_width, p.out_height);
+    const bool is_fullres = isp_wants_fullres_gpu(p);
 
     Tb376fcMetalIspUniforms &u = *out_uniforms;
-    u.raw_cfg[0] = crop.qw << 1u;
-    u.raw_cfg[1] = crop.qh << 1u;
-    u.raw_cfg[2] = p.raw_stride;
-    u.raw_cfg[3] = static_cast<uint32_t>(p.bayer_order);
+    if (is_fullres) {
+        const Tb376fcIspFullresCrop fcrop = tb376fc_isp_compute_fullres_crop(
+            p.raw_width, p.raw_height, p.out_width, p.out_height);
+        u.raw_cfg[0] = p.raw_width;
+        u.raw_cfg[1] = p.raw_height;
+        u.raw_cfg[2] = p.raw_stride;
+        u.raw_cfg[3] = static_cast<uint32_t>(p.bayer_order);
+        u.flags[0]   = p.mirror_x ? 1u : 0u;
+        u.flags[1]   = ((fcrop.rh & 0xffffu) << 16u) | (fcrop.rw & 0xffffu);
+        u.flags[2]   = fcrop.rx;
+        u.flags[3]   = fcrop.ry;
+    } else {
+        const Tb376fcIspQuadCrop crop = tb376fc_isp_compute_quad_crop(
+            p.raw_width, p.raw_height, p.out_width, p.out_height);
+        u.raw_cfg[0] = crop.qw << 1u;
+        u.raw_cfg[1] = crop.qh << 1u;
+        u.raw_cfg[2] = p.raw_stride;
+        u.raw_cfg[3] = static_cast<uint32_t>(p.bayer_order);
+        u.flags[0]   = p.mirror_x ? 1u : 0u;
+        u.flags[1]   = 0u;
+        u.flags[2]   = crop.qx;
+        u.flags[3]   = crop.qy;
+    }
     u.out_cfg[0] = p.out_width;
     u.out_cfg[1] = p.out_height;
     u.out_cfg[2] = p.y_stride >> 2u;
@@ -2257,10 +2834,6 @@ void tb376fc_metal_isp_fill_uniforms(const Tb376fcIspParams *params,
     u.isp_cfg[1] = sc.r;
     u.isp_cfg[2] = sc.g;
     u.isp_cfg[3] = sc.b;
-    u.flags[0]   = p.mirror_x ? 1u : 0u;
-    u.flags[1]   = 0u;
-    u.flags[2]   = crop.qx;
-    u.flags[3]   = crop.qy;
     static constexpr float kInv1024 = 1.0f / 1024.0f;
     if (p.ccm_enable) {
         u.ccm_row0[0] = static_cast<float>(p.ccm_q10[0]) * kInv1024;
@@ -2281,7 +2854,7 @@ void tb376fc_metal_isp_fill_uniforms(const Tb376fcIspParams *params,
     }
     u.ccm_cfg[1] = p.flip_y ? 1u : 0u;
     u.ccm_cfg[2] = p.full_range ? 1u : 0u;
-    u.ccm_cfg[3] = 0u;
+    u.ccm_cfg[3] = is_fullres ? 1u : 0u;
 }
 
 uint8_t tb376fc_isp_luma_full_to_video(uint8_t y_full) {
@@ -2306,7 +2879,10 @@ void tb376fc_metal_isp_compute_3a_stats(const Tb376fcIspParams *params,
     const uint16_t bl = (p.black_level < 1000u) ? p.black_level : 0u;
     const ChannelScaleQ12 sc = compute_channel_scales(p);
     const uint32_t neutral_q12 = sc.neutral;
+    const bool is_fullres = isp_wants_fullres_gpu(p);
     const Tb376fcIspQuadCrop crop = tb376fc_isp_compute_quad_crop(
+        p.raw_width, p.raw_height, p.out_width, p.out_height);
+    const Tb376fcIspFullresCrop fcrop = tb376fc_isp_compute_fullres_crop(
         p.raw_width, p.raw_height, p.out_width, p.out_height);
 
     auto read_mipi10_px = [&](uint32_t rx, uint32_t ry) -> uint16_t {
@@ -2323,15 +2899,27 @@ void tb376fc_metal_isp_compute_3a_stats(const Tb376fcIspParams *params,
     for (uint32_t gy = 0u; gy < grid_y; ++gy) {
         const uint32_t oy = ((gy * 2u + 1u) * p.out_height) / (grid_y * 2u);
         const uint32_t eff_oy = p.flip_y ? (p.out_height - 1u - oy) : oy;
-        const uint32_t qy = crop.qy + static_cast<uint32_t>((static_cast<uint64_t>(eff_oy) * crop.qh) / p.out_height);
-        const uint32_t ry = qy << 1u;
+        uint32_t ry = 0u;
+        if (is_fullres) {
+            ry = (fcrop.ry + static_cast<uint32_t>((static_cast<uint64_t>(eff_oy) * fcrop.rh) / p.out_height)) & ~1u;
+            if (ry + 1u >= p.raw_height) ry = (p.raw_height - 2u) & ~1u;
+        } else {
+            const uint32_t qy = crop.qy + static_cast<uint32_t>((static_cast<uint64_t>(eff_oy) * crop.qh) / p.out_height);
+            ry = qy << 1u;
+        }
         const bool cy = (oy >= (p.out_height >> 2u)) && (oy < (p.out_height - (p.out_height >> 2u)));
 
         for (uint32_t gx = 0u; gx < grid_x; ++gx) {
             const uint32_t ox = ((gx * 2u + 1u) * p.out_width) / (grid_x * 2u);
             const uint32_t eff_ox = p.mirror_x ? (p.out_width - 1u - ox) : ox;
-            const uint32_t qx = crop.qx + static_cast<uint32_t>((static_cast<uint64_t>(eff_ox) * crop.qw) / p.out_width);
-            const uint32_t rx = qx << 1u;
+            uint32_t rx = 0u;
+            if (is_fullres) {
+                rx = (fcrop.rx + static_cast<uint32_t>((static_cast<uint64_t>(eff_ox) * fcrop.rw) / p.out_width)) & ~1u;
+                if (rx + 1u >= p.raw_width) rx = (p.raw_width - 2u) & ~1u;
+            } else {
+                const uint32_t qx = crop.qx + static_cast<uint32_t>((static_cast<uint64_t>(eff_ox) * crop.qw) / p.out_width);
+                rx = qx << 1u;
+            }
 
             const uint16_t px00 = read_mipi10_px(rx,      ry);
             const uint16_t px10 = read_mipi10_px(rx + 1u, ry);

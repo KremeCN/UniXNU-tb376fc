@@ -4587,6 +4587,265 @@ void testSuite9VcmHysteresisAndRecovery() {
     CHECK(tb376fc_cam_should_log_uc_attach(173U) == 0);
 }
 
+void testSuite10HighResBoundsFallbackAndVcmSlew() {
+    std::vector<uint8_t> ptPool(TB376FC_CAM_RING_PT_POOL_MAX_BYTES, 0U);
+    const uint64_t ptPoolPa = 0x898000000ULL;
+
+    /* 10A: Rear OV13B10 full-sensor 13MP (4208x3120, 16.4 MB/slot) & 16:9 4K feed (4208x2368,
+     * 12.47 MB/slot) layout, stride, WM0 bus-word, SMMU PT pool bounds, and ring-capacity fallback. */
+    {
+        Tb376fcCamIpcModeReq req0{};
+        req0.abi_version = TB376FC_CAM_IPC_ABI_VERSION;
+        req0.sensor_slot = TB376FC_CAM_SLOT_REAR;
+        req0.mode_id     = TB376FC_CAM_MODE_FULL_4X3;
+        req0.fps_num     = 30U;
+        Tb376fcCamIpcModeResp resp0{};
+        uint32_t pt0 = 0U;
+        CHECK(tb376fc_cam_ipc_resolve_mode(&req0, &resp0, &pt0) == TB376FC_CAM_OK);
+        CHECK(resp0.mode.raw_width == 4208U && resp0.mode.raw_height == 3120U);
+        CHECK(resp0.mode.raw_stride == 5264U && resp0.mode.raw_frame_bytes == 16423680U);
+        CHECK(resp0.slot_stride_bytes == 16433152U && (resp0.slot_stride_bytes & 0x3fffU) == 0U);
+        CHECK(pt0 <= TB376FC_CAM_RING_PT_POOL_MAX_BYTES);
+        CHECK(tb376fc_cam_validate_mode_layout(&resp0, pt0, resp0.ring_total_bytes, pt0) == TB376FC_CAM_OK);
+
+        /* Reject undersized ring, undersized PT pool, unaligned ring/PT, and corrupted stride/frame/WM0 */
+        CHECK(tb376fc_cam_validate_mode_layout(nullptr, pt0, resp0.ring_total_bytes, pt0) == TB376FC_CAM_ERR_ARG);
+        CHECK(tb376fc_cam_validate_mode_layout(&resp0, pt0, resp0.ring_total_bytes - 4096U, pt0) == TB376FC_CAM_ERR_ARG);
+        CHECK(tb376fc_cam_validate_mode_layout(&resp0, pt0, resp0.ring_total_bytes + 1U, pt0) == TB376FC_CAM_ERR_ARG);
+        CHECK(tb376fc_cam_validate_mode_layout(&resp0, pt0, resp0.ring_total_bytes, pt0 - 4096U) == TB376FC_CAM_ERR_ARG);
+        CHECK(tb376fc_cam_validate_mode_layout(&resp0, TB376FC_CAM_RING_PT_POOL_MAX_BYTES + 4096U,
+                                               resp0.ring_total_bytes, TB376FC_CAM_RING_PT_POOL_MAX_BYTES + 4096U) == TB376FC_CAM_ERR_ARG);
+
+        Tb376fcCamIpcModeResp bad = resp0;
+        bad.mode.raw_stride = 5248U; /* < ceil(4208*5/4, 16) = 5264 */
+        CHECK(tb376fc_cam_validate_mode_layout(&bad, pt0, resp0.ring_total_bytes, pt0) == TB376FC_CAM_ERR_ARG);
+        bad = resp0; bad.mode.raw_stride = 5268U; /* not 16-byte WM0 bus-word aligned */
+        CHECK(tb376fc_cam_validate_mode_layout(&bad, pt0, resp0.ring_total_bytes, pt0) == TB376FC_CAM_ERR_ARG);
+        bad = resp0; bad.mode.raw_frame_bytes -= 1U; /* frame bytes mismatch */
+        CHECK(tb376fc_cam_validate_mode_layout(&bad, pt0, resp0.ring_total_bytes, pt0) == TB376FC_CAM_ERR_ARG);
+        bad = resp0; bad.slot_stride_bytes = resp0.mode.raw_frame_bytes; /* not 16 KiB aligned */
+        CHECK(tb376fc_cam_validate_mode_layout(&bad, pt0, resp0.ring_total_bytes, pt0) == TB376FC_CAM_ERR_ARG);
+        bad = resp0; bad.mode.raw_height = 70000U; /* exceeds 16-bit WM0_IMAGE_CFG_0 height */
+        CHECK(tb376fc_cam_validate_mode_layout(&bad, pt0, resp0.ring_total_bytes, pt0) == TB376FC_CAM_ERR_ARG);
+
+        /* Verify Mode 1 (4208x2368, 4K 3840x2160 sensor feed) exact DMA & PT layout */
+        Tb376fcCamIpcModeReq req1{};
+        req1.abi_version = TB376FC_CAM_IPC_ABI_VERSION;
+        req1.sensor_slot = TB376FC_CAM_SLOT_REAR;
+        req1.mode_id     = TB376FC_CAM_MODE_CROP_16X9;
+        req1.fps_num     = 30U;
+        Tb376fcCamIpcModeResp resp1{};
+        uint32_t pt1 = 0U;
+        CHECK(tb376fc_cam_ipc_resolve_mode(&req1, &resp1, &pt1) == TB376FC_CAM_OK);
+        CHECK(resp1.mode.raw_width == 4208U && resp1.mode.raw_height == 2368U);
+        CHECK(resp1.mode.raw_width >= TB376FC_CAM_IPC_REAR_4K_OUT_W);
+        CHECK(resp1.mode.raw_height >= TB376FC_CAM_IPC_REAR_4K_OUT_H);
+        CHECK(resp1.mode.raw_stride == 5264U && resp1.mode.raw_frame_bytes == 12465152U);
+        CHECK(pt1 <= TB376FC_CAM_RING_PT_POOL_MAX_BYTES && pt1 < pt0);
+        CHECK(tb376fc_cam_validate_mode_layout(&resp1, pt1, resp1.ring_total_bytes, pt1) == TB376FC_CAM_OK);
+
+        /* Mode selection fallback: 100 MiB ring keeps Mode 0; 76 MiB ring falls back to Mode 1; 32 MiB fails */
+        Tb376fcCamIpcModeResp selResp{};
+        uint32_t selPt = 0U;
+        bool fellBack = true;
+        CHECK(tb376fc_cam_ipc_select_mode_for_ring(
+            TB376FC_CAM_SLOT_REAR, TB376FC_CAM_MODE_FULL_4X3, 30U, 0U,
+            resp0.ring_total_bytes, TB376FC_CAM_RING_PT_POOL_MAX_BYTES,
+            &selResp, &selPt, &fellBack) == TB376FC_CAM_OK);
+        CHECK(!fellBack && selResp.mode.mode_id == TB376FC_CAM_MODE_FULL_4X3 && selPt == pt0);
+
+        CHECK(tb376fc_cam_ipc_select_mode_for_ring(
+            TB376FC_CAM_SLOT_REAR, TB376FC_CAM_MODE_FULL_4X3, 30U, 0U,
+            resp1.ring_total_bytes, pt1,
+            &selResp, &selPt, &fellBack) == TB376FC_CAM_OK);
+        CHECK(fellBack && selResp.mode.mode_id == TB376FC_CAM_MODE_CROP_16X9 && selPt == pt1);
+
+        CHECK(tb376fc_cam_ipc_select_mode_for_ring(
+            TB376FC_CAM_SLOT_REAR, TB376FC_CAM_MODE_FULL_4X3, 30U, 0U,
+            32U * 1024U * 1024U, TB376FC_CAM_RING_PT_POOL_MAX_BYTES,
+            &selResp, &selPt, &fellBack) == TB376FC_CAM_ERR_ARG);
+    }
+
+    /* 10B: GT9772 VCM [0, 1023] strict clamping, bounded slew stepping, live smooth multi-step
+     * I2C ramping, and verified OV13B10 Mode 1 register write count provenance. */
+    {
+        CHECK(tb376fc_cam_vcm_clamp_dac(-1000) == 0U);
+        CHECK(tb376fc_cam_vcm_clamp_dac(-1) == 0U);
+        CHECK(tb376fc_cam_vcm_clamp_dac(0) == 0U);
+        CHECK(tb376fc_cam_vcm_clamp_dac(243) == 243U);
+        CHECK(tb376fc_cam_vcm_clamp_dac(1023) == 1023U);
+        CHECK(tb376fc_cam_vcm_clamp_dac(1024) == 1023U);
+        CHECK(tb376fc_cam_vcm_clamp_dac(65535) == 1023U);
+
+        CHECK(tb376fc_cam_vcm_slew_step(180U, 579U, 80U) == 260U);
+        CHECK(tb376fc_cam_vcm_slew_step(579U, 180U, 80U) == 499U);
+        CHECK(tb376fc_cam_vcm_slew_step(243U, 300U, 80U) == 300U);
+        CHECK(tb376fc_cam_vcm_slew_step(950U, 2000U, 100U) == 1023U);
+        CHECK(tb376fc_cam_vcm_slew_step(180U, 579U, 0U) == 579U);
+
+        Tb376fcCamIpcModeReq mreq{};
+        mreq.abi_version = TB376FC_CAM_IPC_ABI_VERSION;
+        mreq.sensor_slot = TB376FC_CAM_SLOT_REAR;
+        mreq.mode_id     = TB376FC_CAM_MODE_CROP_16X9;
+        mreq.fps_num     = 30U;
+        Tb376fcCamIpcModeResp mresp{};
+        uint32_t ptBytes = 0U;
+        CHECK(tb376fc_cam_ipc_resolve_mode(&mreq, &mresp, &ptBytes) == TB376FC_CAM_OK);
+
+        MockCamHw hw;
+        hw.continuousRingMode = true;
+        hw.rearPresent        = true;
+        hw.rearId             = TB376FC_CAM_REAR_OV13B10_ID_QTECH;
+        hw.vcmPresent         = true;
+        hw.ptPoolVa = ptPool.data(); hw.ptPoolPa = ptPoolPa; hw.ptPoolBytes = ptBytes;
+        MockSgRing ring;
+        ring.init(mresp.ring_total_bytes, 0x8d8000000ULL, &hw);
+        hw.initDefaults();
+        Tb376fcCamHwOps ops = makeOps(&hw);
+        Tb376fcCamRailState rails{};
+        Tb376fcCamIpcOpenReq oreq{};
+        oreq.abi_version = TB376FC_CAM_IPC_ABI_VERSION;
+        oreq.sensor_slot = TB376FC_CAM_SLOT_REAR;
+        oreq.mode_id     = TB376FC_CAM_MODE_CROP_16X9;
+        oreq.fps_num     = 30U;
+
+        /* Undersized ring MUST fail cleanly at open with 0 rails powered! */
+        Tb376fcCamStreamCtx badCtx{};
+        CHECK(tb376fc_cam_stream_open(
+            &ops, &rails, &oreq, ptPool.data(), ptPoolPa, ptBytes,
+            ring.backing.data(), ring.pagePas[0], ring.pagePas.data(),
+            mresp.ring_total_bytes - 4096U, &badCtx) == TB376FC_CAM_ERR_ARG);
+        CHECK(rails.ldob14_on == 0U && rails.mmcx_voted == 0U);
+
+        /* Valid Rear Mode 1 (4208x2368, 4K sensor feed) open */
+        Tb376fcCamStreamCtx sctx{};
+        CHECK(tb376fc_cam_stream_open(
+            &ops, &rails, &oreq, ptPool.data(), ptPoolPa, ptBytes,
+            ring.backing.data(), ring.pagePas[0], ring.pagePas.data(), ring.backing.size(),
+            &sctx) == TB376FC_CAM_OK);
+        /* Exact factory-verified Rear Mode 1 I2C write count:
+         * 129 init + 44 res0 + 6 res1 crop + 2 standby/cbar + 5 GT9772 init + 1 stream_on = 187 */
+        CHECK(sctx.i2c_writes_sent == 187U);
+        CHECK(hw.regs[TB376FC_CAM_IFELITE0_BASE + TB376FC_CAM_VFE_WM0_IMAGE_CFG_0] ==
+              TB376FC_CAM_OV13B10_16X9_IMG_CFG0);
+        CHECK(hw.regs[TB376FC_CAM_IFELITE0_BASE + TB376FC_CAM_VFE_WM0_IMAGE_CFG_2] ==
+              TB376FC_CAM_OV13B10_STRIDE_BYTES);
+
+        /* Small move (243 -> 300, delta 57 <= 80): exact 1 CCI write, 0 inter-step udelay! */
+        const size_t log0 = hw.vcmI2cLog.size();
+        const uint32_t ud0 = hw.udelayCalls;
+        CHECK(tb376fc_cam_stream_set_focus_dac_slew(
+            &ops, &sctx, 300U,
+            TB376FC_CAM_VCM_GT9772_SLEW_MAX_STEP, TB376FC_CAM_VCM_GT9772_SLEW_DELAY_US) == TB376FC_CAM_OK);
+        CHECK(hw.vcmI2cLog.size() == log0 + 1U);
+        CHECK(hw.udelayCalls == ud0);
+        CHECK(sctx.vcm_dac == 300U && hw.vcmLastDac == 300U);
+
+        /* Large macro jump (300 -> 579, delta 279): 4 bounded <=80-DAC steps + 3 damping delays */
+        const size_t log1 = hw.vcmI2cLog.size();
+        const uint32_t ud1 = hw.udelayCalls;
+        CHECK(tb376fc_cam_stream_set_focus_dac_slew(
+            &ops, &sctx, 579U,
+            TB376FC_CAM_VCM_GT9772_SLEW_MAX_STEP, TB376FC_CAM_VCM_GT9772_SLEW_DELAY_US) == TB376FC_CAM_OK);
+        CHECK(hw.vcmI2cLog.size() == log1 + 4U);
+        CHECK(hw.udelayCalls == ud1 + 3U);
+        uint16_t prevDac = 300U;
+        for (size_t i = log1; i < hw.vcmI2cLog.size(); ++i) {
+            CHECK(hw.vcmI2cLog[i].first == TB376FC_CAM_VCM_GT9772_REG_DAC);
+            const uint16_t cur = hw.vcmI2cLog[i].second;
+            CHECK(cur <= TB376FC_CAM_VCM_GT9772_DAC_MAX);
+            CHECK(cur > prevDac && (cur - prevDac) <= TB376FC_CAM_VCM_GT9772_SLEW_MAX_STEP);
+            prevDac = cur;
+        }
+        CHECK(prevDac == 579U && sctx.vcm_dac == 579U);
+
+        /* Large return jump (579 -> 180, delta 399): 5 bounded <=80-DAC downward steps */
+        const size_t log2 = hw.vcmI2cLog.size();
+        CHECK(tb376fc_cam_stream_set_focus_dac_slew(
+            &ops, &sctx, 180U,
+            TB376FC_CAM_VCM_GT9772_SLEW_MAX_STEP, TB376FC_CAM_VCM_GT9772_SLEW_DELAY_US) == TB376FC_CAM_OK);
+        CHECK(hw.vcmI2cLog.size() == log2 + 5U);
+        prevDac = 579U;
+        for (size_t i = log2; i < hw.vcmI2cLog.size(); ++i) {
+            const uint16_t cur = hw.vcmI2cLog[i].second;
+            CHECK(cur < prevDac && (prevDac - cur) <= TB376FC_CAM_VCM_GT9772_SLEW_MAX_STEP);
+            prevDac = cur;
+        }
+        CHECK(prevDac == 180U && sctx.vcm_dac == 180U);
+
+        /* Out-of-range ceiling clamp during slew (180 -> 2500 clamps cleanly to 1023) */
+        CHECK(tb376fc_cam_stream_set_focus_dac_slew(&ops, &sctx, 2500U, 300U, 0U) == TB376FC_CAM_OK);
+        CHECK(sctx.vcm_dac == TB376FC_CAM_VCM_GT9772_DAC_MAX && hw.vcmLastDac == 1023U);
+
+        Tb376fcCamShutdownAudit aud{};
+        CHECK(tb376fc_cam_stream_close(&ops, &rails, &sctx, &aud) == TB376FC_CAM_OK);
+        CHECK(aud.all_off && rails.ldob14_on == 0U);
+    }
+}
+
+void testSuite11SleepAbortOpenMappingAndEpochGuard() {
+    /* 11A: Open error IOReturn classification — SLEEP_ABORT (-20) MUST map to ABORTED (kIOReturnAborted) */
+    CHECK(tb376fc_cam_open_error_class(TB376FC_CAM_OK) == TB376FC_CAM_OPEN_IO_SUCCESS);
+    CHECK(tb376fc_cam_open_error_class(TB376FC_CAM_ERR_NOMEM) == TB376FC_CAM_OPEN_IO_NOMEM);
+    CHECK(tb376fc_cam_open_error_class(TB376FC_CAM_ERR_THERMAL) == TB376FC_CAM_OPEN_IO_ABORTED);
+    CHECK(tb376fc_cam_open_error_class(TB376FC_CAM_ERR_SLEEP_ABORT) == TB376FC_CAM_OPEN_IO_ABORTED);
+    CHECK(tb376fc_cam_open_error_class(TB376FC_CAM_ERR_MMIO) == TB376FC_CAM_OPEN_IO_IOERROR);
+    CHECK(tb376fc_cam_open_error_class(TB376FC_CAM_ERR_CCI_NACK) == TB376FC_CAM_OPEN_IO_IOERROR);
+    CHECK(tb376fc_cam_open_error_class(TB376FC_CAM_ERR_CCI_TIMEOUT) == TB376FC_CAM_OPEN_IO_IOERROR);
+    CHECK(tb376fc_cam_open_error_class(TB376FC_CAM_ERR_TIMEOUT) == TB376FC_CAM_OPEN_IO_IOERROR);
+    CHECK(tb376fc_cam_open_error_class(TB376FC_CAM_ERR_DMA_TIMEOUT) == TB376FC_CAM_OPEN_IO_IOERROR);
+
+    /* 11B: Post-stream_open / pre-worker standby + sleep-epoch re-check predicate */
+    CHECK(!tb376fc_cam_open_should_abort_for_sleep(false, 7U, 7U, false));
+    CHECK(tb376fc_cam_open_should_abort_for_sleep(true, 7U, 7U, false));
+    CHECK(tb376fc_cam_open_should_abort_for_sleep(false, 8U, 7U, false));
+    CHECK(tb376fc_cam_open_should_abort_for_sleep(false, 0U, UINT32_MAX, false));
+    CHECK(tb376fc_cam_open_should_abort_for_sleep(false, 7U, 7U, true));
+
+    /* 11C: Mid-stream_open S2Idle sleep abort on Rear OV13B10 returns ERR_SLEEP_ABORT -> OPEN_IO_ABORTED
+     *      and leaves all rails, GDSC, and GT9772 VCM cleanly powered off (0 mW). */
+    {
+        Tb376fcCamIpcModeReq mreq{};
+        mreq.abi_version = TB376FC_CAM_IPC_ABI_VERSION;
+        mreq.sensor_slot = TB376FC_CAM_SLOT_REAR;
+        mreq.mode_id     = TB376FC_CAM_MODE_CROP_16X9;
+        mreq.fps_num     = 30U;
+        Tb376fcCamIpcModeResp mresp{};
+        uint32_t ptBytes = 0U;
+        CHECK(tb376fc_cam_ipc_resolve_mode(&mreq, &mresp, &ptBytes) == TB376FC_CAM_OK);
+
+        std::vector<uint8_t> ptPool(TB376FC_CAM_RING_PT_POOL_MAX_BYTES, 0U);
+        const uint64_t ptPoolPa = 0x8d9000000ULL;
+        MockCamHw hw;
+        hw.continuousRingMode = true;
+        hw.rearPresent        = true;
+        hw.rearId             = TB376FC_CAM_REAR_OV13B10_ID_QTECH;
+        hw.vcmPresent         = true;
+        hw.sleepReq           = true;
+        hw.ptPoolVa = ptPool.data(); hw.ptPoolPa = ptPoolPa; hw.ptPoolBytes = ptBytes;
+        MockSgRing ring;
+        ring.init(mresp.ring_total_bytes, 0x8da000000ULL, &hw);
+        hw.initDefaults();
+
+        Tb376fcCamHwOps ops = makeOps(&hw);
+        Tb376fcCamRailState rails{};
+        Tb376fcCamIpcOpenReq oreq{};
+        oreq.abi_version = TB376FC_CAM_IPC_ABI_VERSION;
+        oreq.sensor_slot = TB376FC_CAM_SLOT_REAR;
+        oreq.mode_id     = TB376FC_CAM_MODE_CROP_16X9;
+        oreq.fps_num     = 30U;
+        Tb376fcCamStreamCtx sctx{};
+
+        const int rc = tb376fc_cam_stream_open(
+            &ops, &rails, &oreq, ptPool.data(), ptPoolPa, ptBytes,
+            ring.backing.data(), ring.pagePas[0], ring.pagePas.data(), ring.backing.size(),
+            &sctx);
+        CHECK(rc == TB376FC_CAM_ERR_SLEEP_ABORT);
+        CHECK(tb376fc_cam_open_error_class(rc) == TB376FC_CAM_OPEN_IO_ABORTED);
+        CHECK(!sctx.active && rails.ldob14_on == 0U && rails.mmcx_voted == 0U && rails.ldog1_refs == 0U);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -4599,11 +4858,13 @@ int main() {
     testSuite7IpcAbiAndAeGain();
     testSuite8Continuous4BufRingAndSafety();
     testSuite9VcmHysteresisAndRecovery();
+    testSuite10HighResBoundsFallbackAndVcmSlew();
+    testSuite11SleepAbortOpenMappingAndEpochGuard();
 
     if (gFailures != 0) {
         std::fprintf(stderr, "FAIL [test_camera_kernel]: %d/%d assertions failed\n", gFailures, gAsserts);
         return 1;
     }
-    std::printf("PASS [test_camera_kernel]: 9/9 suites (%d assertions) PASS\n", gAsserts);
+    std::printf("PASS [test_camera_kernel]: 11/11 suites (%d assertions) PASS\n", gAsserts);
     return 0;
 }

@@ -98,6 +98,8 @@ extern "C" {
 #define TB376FC_CAM_IPC_REAR_16X9_SLOT      UINT32_C(12468224)    /* 0xbe4000 (16 KiB aligned) */
 #define TB376FC_CAM_IPC_REAR_16X9_OUT_W     UINT32_C(1920)        /* 1080p target from 2104x1184 quad */
 #define TB376FC_CAM_IPC_REAR_16X9_OUT_H     UINT32_C(1080)
+#define TB376FC_CAM_IPC_REAR_4K_OUT_W       UINT32_C(3840)        /* 4K UHD 16:9 from 4208x2368 RAW10 */
+#define TB376FC_CAM_IPC_REAR_4K_OUT_H       UINT32_C(2160)
 
 #define TB376FC_CAM_IPC_TPG_RAW_W           UINT32_C(640)
 #define TB376FC_CAM_IPC_TPG_RAW_H           UINT32_C(480)

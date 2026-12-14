@@ -155,7 +155,8 @@ int tb376fc_metal_isp_process(Tb376fcMetalIspContext *ctx,
 
     const Tb376fcIspParams &p = *params;
     const bool can_use_gpu = ctx && ctx->gpuReady &&
-        tb376fc_metal_isp_can_use_gpu(params, raw_buf_bytes, y_plane_bytes, uv_plane_bytes);
+        (tb376fc_metal_isp_can_use_gpu(params, raw_buf_bytes, y_plane_bytes, uv_plane_bytes) ||
+         tb376fc_metal_isp_can_use_gpu_fullres(params, raw_buf_bytes, y_plane_bytes, uv_plane_bytes));
 
     if (can_use_gpu) {
         @autoreleasepool {
@@ -163,9 +164,12 @@ int tb376fc_metal_isp_process(Tb376fcMetalIspContext *ctx,
             const size_t yNeed = align4(static_cast<size_t>(p.y_stride) * p.out_height);
             const size_t uvNeed = align4(static_cast<size_t>(p.uv_stride) * (p.out_height / 2u));
 
-            // Ensure reusable shared staging buffers (fallback when caller memory isn't 4 KiB aligned)
+            // Ensure reusable shared staging buffers (reclaim oversized >2x buffers when stepping
+            // down from 4K to 1080p so UVCAssistant stays well within its Jetsam footprint).
             auto ensureBuf = [&](id<MTLBuffer> __strong &buf, size_t &cap, size_t need) -> bool {
-                if (buf && cap >= need) return true;
+                if (buf && cap >= need && cap <= (need * 2u + 65536u)) return true;
+                buf = nil;
+                cap = 0u;
                 buf = [ctx->device newBufferWithLength:need options:MTLResourceStorageModeShared];
                 cap = buf ? need : 0u;
                 return buf != nil;
@@ -186,7 +190,10 @@ int tb376fc_metal_isp_process(Tb376fcMetalIspContext *ctx,
             }
             if (!rawBuf) {
                 if (ensureBuf(ctx->rawStageBuf, ctx->rawStageCap, rawNeed)) {
-                    std::memcpy(ctx->rawStageBuf.contents, raw_buf, static_cast<size_t>(p.raw_stride) * p.raw_height);
+                    tb376fc_isp_copy_raw_parallel(
+                        static_cast<uint8_t *>(ctx->rawStageBuf.contents),
+                        raw_buf,
+                        static_cast<size_t>(p.raw_stride) * p.raw_height);
                     rawBuf = ctx->rawStageBuf;
                 }
             }
@@ -219,8 +226,14 @@ int tb376fc_metal_isp_process(Tb376fcMetalIspContext *ctx,
 
                     if (cb.status == MTLCommandBufferStatusCompleted) {
                         tb376fc_metal_isp_note_gpu_success(&ctx->gpuFailures);
-                        std::memcpy(y_plane, ctx->yStageBuf.contents, static_cast<size_t>(p.y_stride) * p.out_height);
-                        std::memcpy(uv_plane, ctx->uvStageBuf.contents, static_cast<size_t>(p.uv_stride) * (p.out_height / 2u));
+                        tb376fc_isp_copy_raw_parallel(
+                            y_plane,
+                            static_cast<const uint8_t *>(ctx->yStageBuf.contents),
+                            static_cast<size_t>(p.y_stride) * p.out_height);
+                        tb376fc_isp_copy_raw_parallel(
+                            uv_plane,
+                            static_cast<const uint8_t *>(ctx->uvStageBuf.contents),
+                            static_cast<size_t>(p.uv_stride) * (p.out_height / 2u));
                         if (out_stats) {
                             tb376fc_metal_isp_compute_3a_stats(params, raw_buf, y_plane, out_stats);
                         }

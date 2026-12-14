@@ -774,6 +774,8 @@ typedef enum Tb376fcCamCciFreqMode {
 #define TB376FC_CAM_VCM_GT9772_DAC_DEFAULT   UINT16_C(243)   /* Stock default ~1.0 m (pos 336) */
 #define TB376FC_CAM_VCM_GT9772_DAC_MACRO     UINT16_C(579)   /* Macro / Near (pos 0) */
 #define TB376FC_CAM_VCM_GT9772_DAC_MAX       UINT16_C(1023)  /* 10-bit DAC ceiling */
+#define TB376FC_CAM_VCM_GT9772_SLEW_MAX_STEP UINT16_C(80)    /* Bounded DAC slew per damped sub-step */
+#define TB376FC_CAM_VCM_GT9772_SLEW_DELAY_US UINT32_C(500)   /* 0.5 ms inter-step mechanical damping */
 
 /* ============================================================================
  * Hardware Ops Abstraction (Shared Between XNU Kernel & Host ASan+UBSan Tests)
@@ -1240,6 +1242,41 @@ int tb376fc_cam_stream_set_focus_dac(
     Tb376fcCamStreamCtx *ctx,
     uint16_t dac);
 
+/* Strict [0, 1023] 10-bit GT9772 DAC clamp & bounded per-step slew helper. */
+uint16_t tb376fc_cam_vcm_clamp_dac(int32_t raw_dac);
+uint16_t tb376fc_cam_vcm_slew_step(uint16_t cur_dac, uint16_t target_dac, uint16_t max_step);
+
+/* Smooth slew-damped GT9772 focus move: single I2C write when |target - cur| <= max_step
+ * (or max_step == 0), otherwise ramps in <= max_step increments with bounded inter-step
+ * mechanical damping delay so large jumps do not induce lens ringing. */
+int tb376fc_cam_stream_set_focus_dac_slew(
+    const Tb376fcCamHwOps *ops,
+    Tb376fcCamStreamCtx *ctx,
+    uint16_t target_dac,
+    uint16_t max_step,
+    uint32_t step_delay_us);
+
+/* Validate resolved mode DMA geometry, 16-byte VFE WM0 stride alignment, 16 KiB slot
+ * stride alignment, SMMU PT pool ceiling (<= 256 KiB), and caller ring/PT capacities. */
+int tb376fc_cam_validate_mode_layout(
+    const Tb376fcCamIpcModeResp *resp,
+    uint32_t req_pt_pool_bytes,
+    size_t avail_ring_bytes,
+    size_t avail_pt_bytes);
+
+/* Resolve requested mode or fall back cleanly when caller ring/PT capacity fits a lower-
+ * footprint verified sensor mode (e.g. Rear 4208x3120 16.4 MB mode=0 -> 4208x2368 mode=1). */
+int tb376fc_cam_ipc_select_mode_for_ring(
+    uint32_t sensor_slot,
+    uint32_t requested_mode_id,
+    uint32_t fps_num,
+    uint32_t flags,
+    size_t avail_ring_bytes,
+    size_t avail_pt_bytes,
+    Tb376fcCamIpcModeResp *out_resp,
+    uint32_t *out_pt_pool_bytes,
+    bool *out_fell_back);
+
 /* Stream teardown origin policy for userspace ring mapping safety.
  * Async kernel-initiated aborts (S2Idle will_sleep / worker watchdog/stall/thermal)
  * MUST NOT unmap userspace IOMemoryMap out from under an active ISP reader thread;
@@ -1267,6 +1304,41 @@ bool tb376fc_cam_soft_rec_should_trigger(
     uint32_t soft_rec_win_cnt,
     uint64_t soft_rec_win_start_ns,
     uint64_t soft_rec_last_ns);
+
+/* IOReturn classification for TB376FC_CAM_SEL_OPEN_POWER_ON failures.
+ * Both TB376FC_CAM_ERR_THERMAL and TB376FC_CAM_ERR_SLEEP_ABORT MUST map to
+ * kIOReturnAborted (-ECANCELED) so userspace sleep-park recognizes mid-open
+ * S2Idle aborts even when XNU omits structureOutput copy-out on error. */
+typedef enum Tb376fcCamOpenIoClass {
+    TB376FC_CAM_OPEN_IO_SUCCESS = 0,
+    TB376FC_CAM_OPEN_IO_NOMEM   = 1,
+    TB376FC_CAM_OPEN_IO_ABORTED = 2,
+    TB376FC_CAM_OPEN_IO_IOERROR = 3
+} Tb376fcCamOpenIoClass;
+
+static inline Tb376fcCamOpenIoClass tb376fc_cam_open_error_class(int rc) {
+    if (rc == TB376FC_CAM_OK) {
+        return TB376FC_CAM_OPEN_IO_SUCCESS;
+    }
+    if (rc == TB376FC_CAM_ERR_NOMEM) {
+        return TB376FC_CAM_OPEN_IO_NOMEM;
+    }
+    if (rc == TB376FC_CAM_ERR_THERMAL || rc == TB376FC_CAM_ERR_SLEEP_ABORT) {
+        return TB376FC_CAM_OPEN_IO_ABORTED;
+    }
+    return TB376FC_CAM_OPEN_IO_IOERROR;
+}
+
+/* Re-check standby / sleep-epoch right after stream_open() returns (before
+ * spawning the capture worker) so a sleep request arriving after stream_open's
+ * last internal check rolls back cleanly instead of returning stale success. */
+static inline bool tb376fc_cam_open_should_abort_for_sleep(
+    bool standby_active,
+    uint32_t current_sleep_epoch,
+    uint32_t open_sleep_epoch,
+    bool stop_requested) {
+    return standby_active || (current_sleep_epoch != open_sleep_epoch) || stop_requested;
+}
 
 /* Propagate TB376FC_CAM_ERR_SLEEP_ABORT (-20) into streamError, ctx->last_error,
  * and shared-ring hdr->last_error before wakeup / stream_close on S2Idle teardown. */
