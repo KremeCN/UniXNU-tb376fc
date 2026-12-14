@@ -5,14 +5,18 @@
 // structural prior + steady-state ZPASS_DONE throttle, and Clear+Store
 // clear-only tile classification).
 
+#include <algorithm>
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <memory>
+#include <set>
 #include <sstream>
 #include <string>
+#include <vector>
 
 #include "Tb376fcTurnipCcOptPolicy.h"
 
@@ -500,6 +504,759 @@ static void test_patch_embedded_header_identity() {
     assert(extracted == expected);
 }
 
+// ============================================================================
+// Suites 9-12: Per-Render-Pass 19.2 MHz GPU Timestamp Span (Patch 0007)
+// Mirrors src/freedreno/vulkan/tu_perf_rp_span.h verbatim (verified by Suite 12).
+// ============================================================================
+namespace rp_span {
+
+static constexpr uint16_t kEvtRenderPassStats     = 15u;
+static constexpr uint16_t kEvtRenderPassGpuSpan   = 18u;
+static constexpr uint16_t kFlagGpuClk             = 0x0020u;
+static constexpr uint16_t kRpFlagGmem             = 0x0100u;
+static constexpr uint16_t kRpFlagSysmem           = 0x0200u;
+static constexpr uint16_t kRpFlagLoad             = 0x0400u;
+static constexpr uint16_t kRpFlagStore            = 0x0800u;
+static constexpr uint16_t kRpFlagMask             = 0x0F00u;
+
+static constexpr uint64_t kGpuClkHz               = 19200000ull;
+static constexpr uint64_t kTimebaseHz             = 24000000ull;
+static constexpr uint32_t kDefaultMinUs           = 150u;
+static constexpr uint32_t kMaxValidUs             = 500000u;
+static constexpr uint64_t kMaxValidTicks          = 9600000ull;
+static constexpr uint32_t kTicks24Max             = 0xFFFFFFu;
+static constexpr uint64_t kMaxTsAge24m            = kTimebaseHz * 4ull;
+static constexpr uint64_t kStaleSlotAge24m        = kTimebaseHz * 10ull;
+
+static constexpr uint32_t kRingSlots              = 4096u;
+static constexpr uint32_t kRingMask               = kRingSlots - 1u;
+static constexpr uint32_t kAllocProbeMax          = 64u;
+static constexpr uint32_t kReapMaxCbs             = 64u;
+static constexpr uint32_t kBindMaxKeys            = 32u;
+
+struct WireEvent {
+    uint64_t ts_ticks;
+    uint32_t pid;
+    uint16_t type;
+    uint16_t cpu_flags;
+    uint32_t arg0;
+    uint32_t arg1;
+    uint64_t aux;
+};
+static_assert(sizeof(WireEvent) == 32u, "PRF1 event must be 32 B");
+
+struct RpGpuMeta {
+    uint16_t w16;
+    uint16_t h16;
+    uint16_t rp_flags;
+    uint16_t draws12;
+    uint16_t pipeline_sig12;
+    uint8_t color_fmt8;
+    uint8_t tiles8;
+};
+
+enum SlotState : uint8_t {
+    kSlotFree      = 0u,
+    kSlotRecorded  = 1u,
+    kSlotSubmitted = 2u,
+};
+
+struct RpGpuSlot {
+    uintptr_t cmd_key;
+    uint64_t submit_ts_24m;
+    uint32_t fence_id;
+    uint32_t cb_seq;
+    RpGpuMeta meta;
+    uint8_t state;
+};
+
+struct RpGpuRing {
+    uint32_t alloc_cursor;
+    uint32_t reap_cursor;
+    uint32_t recorded_count;
+    uint32_t submitted_count;
+    uint32_t next_cb_seq;
+    uint64_t dropped_allocs;
+    uint64_t ignored_invalid;
+    uint64_t reaped_total;
+    RpGpuSlot slots[kRingSlots];
+};
+
+static inline uint64_t us_to_gpu_ticks_19p2m(uint32_t us) {
+    return (static_cast<uint64_t>(us) * 96ull) / 5ull;
+}
+
+static inline uint64_t gpu_ticks_19p2m_to_us(uint64_t ticks) {
+    const uint64_t sec = ticks / kGpuClkHz;
+    const uint64_t rem = ticks % kGpuClkHz;
+    return sec * 1000000ull + (rem * 5ull) / 96ull;
+}
+
+static inline uint64_t gpu_ticks_19p2m_to_ns(uint64_t ticks) {
+    const uint64_t sec = ticks / kGpuClkHz;
+    const uint64_t rem = ticks % kGpuClkHz;
+    return sec * 1000000000ull + (rem * 625ull) / 12ull;
+}
+
+static inline uint32_t parse_rp_min_us(const char *env_val) {
+    if (!env_val || env_val[0] == '\0')
+        return kDefaultMinUs;
+    uint64_t acc = 0ull;
+    size_t digits = 0u;
+    for (size_t i = 0u; env_val[i] != '\0'; ++i) {
+        const char c = env_val[i];
+        if (c < '0' || c > '9')
+            return kDefaultMinUs;
+        acc = acc * 10ull + static_cast<uint64_t>(c - '0');
+        ++digits;
+        if (acc >= static_cast<uint64_t>(kMaxValidUs)) {
+            for (size_t j = i + 1u; env_val[j] != '\0'; ++j) {
+                if (env_val[j] < '0' || env_val[j] > '9')
+                    return kDefaultMinUs;
+            }
+            return kMaxValidUs;
+        }
+    }
+    return (digits > 0u) ? static_cast<uint32_t>(acc) : kDefaultMinUs;
+}
+
+static inline uint16_t pipeline_sig12(uint32_t shader_hash32) {
+    if (shader_hash32 == 0u)
+        return 0u;
+    uint32_t h = 2166136261u;
+    for (unsigned i = 0u; i < 4u; ++i) {
+        h ^= (shader_hash32 >> (i * 8u)) & 0xFFu;
+        h *= 16777619u;
+    }
+    const uint16_t sig = static_cast<uint16_t>((h ^ (h >> 12u) ^ (h >> 24u)) & 0xFFFu);
+    return (sig == 0u) ? 1u : sig;
+}
+
+static inline bool fence_reached(uint32_t observed, uint32_t target) {
+    return static_cast<uint32_t>(observed - target) < 0x80000000u;
+}
+
+static inline bool span_ticks_valid(uint64_t start_ts, uint64_t end_ts, uint64_t *out_ticks) {
+    if (start_ts == 0ull || end_ts == 0ull || end_ts <= start_ts)
+        return false;
+    const uint64_t dt = end_ts - start_ts;
+    if (dt > kMaxValidTicks)
+        return false;
+    if (out_ticks)
+        *out_ticks = dt;
+    return true;
+}
+
+static inline void pack_span(uint64_t ts_ticks_24m,
+                             uint32_t kmd_fence_id,
+                             uint64_t gpu_ticks_19p2m,
+                             const RpGpuMeta *m,
+                             WireEvent *out) {
+    const uint32_t ticks24 = (gpu_ticks_19p2m > static_cast<uint64_t>(kTicks24Max))
+                                 ? kTicks24Max
+                                 : static_cast<uint32_t>(gpu_ticks_19p2m);
+    const uint32_t draws12 = (m->draws12 > 0xFFFu) ? 0xFFFu : static_cast<uint32_t>(m->draws12);
+    const uint32_t tiles8  = static_cast<uint32_t>(m->tiles8);
+    const uint32_t sig12   = static_cast<uint32_t>(m->pipeline_sig12 & 0xFFFu);
+
+    out->ts_ticks  = ts_ticks_24m;
+    out->pid       = 0u;
+    out->type      = kEvtRenderPassGpuSpan;
+    out->cpu_flags = static_cast<uint16_t>((m->rp_flags & kRpFlagMask) | kFlagGpuClk);
+    out->arg0      = (static_cast<uint32_t>(m->w16) << 16u) | static_cast<uint32_t>(m->h16);
+    out->arg1      = kmd_fence_id;
+    out->aux       = static_cast<uint64_t>(ticks24) |
+                     (static_cast<uint64_t>(m->color_fmt8) << 24u) |
+                     (static_cast<uint64_t>(draws12) << 32u) |
+                     (static_cast<uint64_t>(tiles8) << 44u) |
+                     (static_cast<uint64_t>(sig12) << 52u);
+}
+
+static inline uint32_t unpack_ticks24(uint64_t aux) { return static_cast<uint32_t>(aux & 0xFFFFFFull); }
+static inline uint8_t  unpack_fmt8(uint64_t aux)    { return static_cast<uint8_t>((aux >> 24u) & 0xFFull); }
+static inline uint16_t unpack_draws12(uint64_t aux) { return static_cast<uint16_t>((aux >> 32u) & 0xFFFull); }
+static inline uint8_t  unpack_tiles8(uint64_t aux)  { return static_cast<uint8_t>((aux >> 44u) & 0xFFull); }
+static inline uint16_t unpack_sig12(uint64_t aux)   { return static_cast<uint16_t>((aux >> 52u) & 0xFFFull); }
+
+static inline bool ring_alloc(RpGpuRing *ring, uintptr_t cmd_key, const RpGpuMeta *meta, uint32_t *out_idx) {
+    if (!ring || !cmd_key || !meta || !out_idx)
+        return false;
+    if (ring->recorded_count + ring->submitted_count >= kRingSlots) {
+        ++ring->dropped_allocs;
+        return false;
+    }
+    const uint32_t base = ring->alloc_cursor & kRingMask;
+    for (uint32_t probe = 0u; probe < kAllocProbeMax; ++probe) {
+        const uint32_t idx = (base + probe) & kRingMask;
+        RpGpuSlot &s = ring->slots[idx];
+        if (s.state == kSlotFree) {
+            s.cmd_key = cmd_key;
+            s.submit_ts_24m = 0ull;
+            s.fence_id = 0u;
+            s.cb_seq = 0u;
+            s.meta = *meta;
+            s.state = kSlotRecorded;
+            ring->alloc_cursor = (idx + 1u) & kRingMask;
+            ++ring->recorded_count;
+            *out_idx = idx;
+            return true;
+        }
+    }
+    ring->alloc_cursor = (base + kAllocProbeMax) & kRingMask;
+    ++ring->dropped_allocs;
+    return false;
+}
+
+static inline uint32_t ring_discard(RpGpuRing *ring, uintptr_t cmd_key) {
+    if (!ring || !cmd_key || ring->recorded_count == 0u)
+        return 0u;
+    uint32_t discarded = 0u;
+    uint32_t seen_rec = 0u;
+    const uint32_t total_rec = ring->recorded_count;
+    for (uint32_t step = 0u; step < kRingSlots && seen_rec < total_rec; ++step) {
+        const uint32_t idx = (ring->alloc_cursor - 1u - step) & kRingMask;
+        RpGpuSlot &s = ring->slots[idx];
+        if (s.state != kSlotRecorded)
+            continue;
+        ++seen_rec;
+        if (s.cmd_key == cmd_key) {
+            s.state = kSlotFree;
+            s.cmd_key = 0u;
+            s.fence_id = 0u;
+            s.cb_seq = 0u;
+            --ring->recorded_count;
+            ++discarded;
+        }
+    }
+    return discarded;
+}
+
+static inline uint32_t ring_bind_submit(RpGpuRing *ring,
+                                        const uintptr_t *cmd_keys,
+                                        uint32_t cmd_count,
+                                        uint32_t fence_id,
+                                        uint64_t submit_ts_24m) {
+    if (!ring || !cmd_keys || cmd_count == 0u || ring->recorded_count == 0u)
+        return 0u;
+    if (cmd_count > kBindMaxKeys)
+        cmd_count = kBindMaxKeys;
+    if (fence_id == 0u) {
+        for (uint32_t ci = 0u; ci < cmd_count; ++ci)
+            (void)ring_discard(ring, cmd_keys[ci]);
+        return 0u;
+    }
+    uint32_t key_cb_seq[kBindMaxKeys];
+    for (uint32_t ci = 0u; ci < cmd_count; ++ci) {
+        uint32_t seq = ring->next_cb_seq + 1u;
+        if (seq == 0u)
+            seq = 1u;
+        ring->next_cb_seq = seq;
+        key_cb_seq[ci] = seq;
+    }
+    uint32_t bound = 0u;
+    uint32_t seen_rec = 0u;
+    const uint32_t total_rec = ring->recorded_count;
+    for (uint32_t step = 0u; step < kRingSlots && seen_rec < total_rec; ++step) {
+        const uint32_t idx = (ring->alloc_cursor - 1u - step) & kRingMask;
+        RpGpuSlot &s = ring->slots[idx];
+        if (s.state != kSlotRecorded)
+            continue;
+        ++seen_rec;
+        for (uint32_t ci = 0u; ci < cmd_count; ++ci) {
+            if (cmd_keys[ci] != 0u && s.cmd_key == cmd_keys[ci]) {
+                s.state = kSlotSubmitted;
+                s.fence_id = fence_id;
+                s.cb_seq = key_cb_seq[ci];
+                s.submit_ts_24m = submit_ts_24m;
+                --ring->recorded_count;
+                ++ring->submitted_count;
+                ++bound;
+                break;
+            }
+        }
+    }
+    return bound;
+}
+
+static inline void emit_top_n(WireEvent *out_events, uint32_t *in_out_count, uint32_t max_out, const WireEvent &ev) {
+    if (*in_out_count < max_out) {
+        out_events[(*in_out_count)++] = ev;
+        return;
+    }
+    const uint32_t new_ticks = unpack_ticks24(ev.aux);
+    uint32_t min_idx = 0u;
+    uint32_t min_ticks = unpack_ticks24(out_events[0].aux);
+    for (uint32_t i = 1u; i < max_out; ++i) {
+        const uint32_t t = unpack_ticks24(out_events[i].aux);
+        if (t < min_ticks) {
+            min_ticks = t;
+            min_idx = i;
+        }
+    }
+    if (new_ticks > min_ticks)
+        out_events[min_idx] = ev;
+}
+
+static inline uint32_t ring_reap(RpGpuRing *ring,
+                                 const volatile uint64_t *gpu_words,
+                                 uint32_t completed_fence,
+                                 uint64_t now_24m,
+                                 uint64_t min_ticks,
+                                 WireEvent *out_events,
+                                 uint32_t max_out) {
+    if (!ring || !gpu_words || !out_events || max_out == 0u || ring->submitted_count == 0u)
+        return 0u;
+    const uint32_t total_sub = ring->submitted_count;
+    uint32_t hw_started_fence = 0u;
+    uint32_t seen_sub = 0u;
+    for (uint32_t step = 0u; step < kRingSlots && seen_sub < total_sub; ++step) {
+        const uint32_t idx = (ring->reap_cursor + step) & kRingMask;
+        const RpGpuSlot &s = ring->slots[idx];
+        if (s.state != kSlotSubmitted)
+            continue;
+        ++seen_sub;
+        if (s.fence_id != 0u && gpu_words[static_cast<size_t>(idx) * 2u] != 0ull) {
+            if (hw_started_fence == 0u ||
+                (s.fence_id != hw_started_fence && fence_reached(s.fence_id, hw_started_fence))) {
+                hw_started_fence = s.fence_id;
+            }
+        }
+    }
+
+    struct CbFallback {
+        uint32_t cb_seq;
+        bool emitted_any;
+        bool has_best;
+        uint64_t best_ticks;
+        WireEvent best_ev;
+    };
+    CbFallback cbs[kReapMaxCbs];
+    uint32_t cb_count = 0u;
+    uint32_t out_count = 0u;
+
+    seen_sub = 0u;
+    for (uint32_t step = 0u; step < kRingSlots && seen_sub < total_sub; ++step) {
+        const uint32_t idx = (ring->reap_cursor + step) & kRingMask;
+        RpGpuSlot &s = ring->slots[idx];
+        if (s.state != kSlotSubmitted)
+            continue;
+        ++seen_sub;
+        const bool kmd_done = (completed_fence != 0u) && (s.fence_id != 0u) &&
+                              fence_reached(completed_fence, s.fence_id);
+        const bool fifo_done = (hw_started_fence != 0u) && (s.fence_id != 0u) &&
+                               (s.fence_id != hw_started_fence) &&
+                               fence_reached(hw_started_fence, s.fence_id);
+        const bool ready = kmd_done || fifo_done;
+        const bool expired = !ready && (s.submit_ts_24m != 0ull) &&
+                             (now_24m > s.submit_ts_24m) &&
+                             ((now_24m - s.submit_ts_24m) > kStaleSlotAge24m);
+        if (!ready && !expired)
+            continue;
+        if (ready) {
+            const uint64_t start_ts = gpu_words[static_cast<size_t>(idx) * 2u];
+            const uint64_t end_ts = gpu_words[static_cast<size_t>(idx) * 2u + 1u];
+            uint64_t gpu_ticks = 0ull;
+            if (span_ticks_valid(start_ts, end_ts, &gpu_ticks)) {
+                const uint64_t ev_ts =
+                    (s.submit_ts_24m != 0ull && now_24m >= s.submit_ts_24m &&
+                     (now_24m - s.submit_ts_24m) <= kMaxTsAge24m)
+                        ? s.submit_ts_24m
+                        : now_24m;
+                WireEvent ev{};
+                pack_span(ev_ts, s.fence_id, gpu_ticks, &s.meta, &ev);
+                CbFallback *cb = nullptr;
+                for (uint32_t ci = 0u; ci < cb_count; ++ci) {
+                    if (cbs[ci].cb_seq == s.cb_seq) {
+                        cb = &cbs[ci];
+                        break;
+                    }
+                }
+                if (!cb && cb_count < kReapMaxCbs) {
+                    cb = &cbs[cb_count++];
+                    cb->cb_seq = s.cb_seq;
+                    cb->emitted_any = false;
+                    cb->has_best = false;
+                    cb->best_ticks = 0ull;
+                }
+                if (gpu_ticks >= min_ticks) {
+                    if (cb)
+                        cb->emitted_any = true;
+                    emit_top_n(out_events, &out_count, max_out, ev);
+                } else if (cb && !cb->emitted_any && (!cb->has_best || gpu_ticks > cb->best_ticks)) {
+                    cb->has_best = true;
+                    cb->best_ticks = gpu_ticks;
+                    cb->best_ev = ev;
+                }
+            } else {
+                ++ring->ignored_invalid;
+            }
+        } else {
+            ++ring->ignored_invalid;
+        }
+        s.state = kSlotFree;
+        s.cmd_key = 0u;
+        s.fence_id = 0u;
+        s.cb_seq = 0u;
+        s.submit_ts_24m = 0ull;
+        --ring->submitted_count;
+        ++ring->reaped_total;
+    }
+
+    for (uint32_t ci = 0u; ci < cb_count; ++ci) {
+        if (!cbs[ci].emitted_any && cbs[ci].has_best)
+            emit_top_n(out_events, &out_count, max_out, cbs[ci].best_ev);
+    }
+
+    for (uint32_t adv = 0u; adv < kRingSlots; ++adv) {
+        if (ring->reap_cursor == ring->alloc_cursor &&
+            ring->recorded_count == 0u && ring->submitted_count == 0u)
+            break;
+        if (ring->slots[ring->reap_cursor].state != kSlotFree)
+            break;
+        ring->reap_cursor = (ring->reap_cursor + 1u) & kRingMask;
+    }
+    return out_count;
+}
+
+} // namespace rp_span
+
+static void test_rp_gpu_span_19p2m_ticks_and_env() {
+    // Exact 19.2 MHz microsecond -> tick conversions (96/5 ticks per us).
+    assert(rp_span::us_to_gpu_ticks_19p2m(0u) == 0ull);
+    assert(rp_span::us_to_gpu_ticks_19p2m(150u) == 2880ull);
+    assert(rp_span::us_to_gpu_ticks_19p2m(1000u) == 19200ull);
+    assert(rp_span::us_to_gpu_ticks_19p2m(500000u) == 9600000ull);
+
+    // Exact 19.2 MHz ticks -> us / ns round-trips + overflow safety for >100 days uptime.
+    assert(rp_span::gpu_ticks_19p2m_to_us(2880ull) == 150ull);
+    assert(rp_span::gpu_ticks_19p2m_to_ns(2880ull) == 150000ull);
+    assert(rp_span::gpu_ticks_19p2m_to_us(19200ull) == 1000ull);
+    assert(rp_span::gpu_ticks_19p2m_to_ns(19200ull) == 1000000ull);
+    assert(rp_span::gpu_ticks_19p2m_to_us(9600000ull) == 500000ull);
+    assert(rp_span::gpu_ticks_19p2m_to_ns(9600000ull) == 500000000ull);
+    const uint64_t ticks_100d = rp_span::kGpuClkHz * 86400ull * 100ull;
+    assert(rp_span::gpu_ticks_19p2m_to_us(ticks_100d) == 86400ull * 100ull * 1000000ull);
+    assert(rp_span::gpu_ticks_19p2m_to_ns(ticks_100d) == 86400ull * 100ull * 1000000000ull);
+
+    // TU_PERF_RP_MIN_US environment parser.
+    assert(rp_span::parse_rp_min_us(nullptr) == 150u);
+    assert(rp_span::parse_rp_min_us("") == 150u);
+    assert(rp_span::parse_rp_min_us("0") == 0u);
+    assert(rp_span::parse_rp_min_us("150") == 150u);
+    assert(rp_span::parse_rp_min_us("325") == 325u);
+    assert(rp_span::parse_rp_min_us("500000") == 500000u);
+    assert(rp_span::parse_rp_min_us("9999999") == 500000u);
+    assert(rp_span::parse_rp_min_us("-10") == 150u);
+    assert(rp_span::parse_rp_min_us("150us") == 150u);
+    assert(rp_span::parse_rp_min_us("9999999x") == 150u);
+    assert(rp_span::parse_rp_min_us("invalid") == 150u);
+
+    // Span validator rejects zero, backward/equal, and >500 ms bogus spikes.
+    uint64_t dt = 0ull;
+    assert(!rp_span::span_ticks_valid(0ull, 5000ull, &dt));
+    assert(!rp_span::span_ticks_valid(5000ull, 0ull, &dt));
+    assert(!rp_span::span_ticks_valid(5000ull, 5000ull, &dt));
+    assert(!rp_span::span_ticks_valid(5001ull, 5000ull, &dt));
+    assert(!rp_span::span_ticks_valid(1000ull, 1000ull + 9600001ull, &dt));
+    assert(rp_span::span_ticks_valid(1000ull, 1001ull, &dt) && dt == 1ull);
+    assert(rp_span::span_ticks_valid(1000ull, 1000ull + 9600000ull, &dt) && dt == 9600000ull);
+    const uint64_t high_ts = (1ull << 44) + 123456ull;
+    assert(rp_span::span_ticks_valid(high_ts, high_ts + 2880ull, &dt) && dt == 2880ull);
+}
+
+static void test_rp_gpu_span_wire_packer_and_sig12() {
+    // Full field round-trip with realistic Adreno 825 3504x2190 RGBA16F GMEM pass.
+    const uint16_t sig = rp_span::pipeline_sig12(0xA1B2C3D4u);
+    assert(sig >= 1u && sig <= 0xFFFu);
+    assert(rp_span::pipeline_sig12(0xA1B2C3D4u) == sig); // deterministic
+    assert(rp_span::pipeline_sig12(0u) == 0u);           // clear-only / no-FS sentinel
+
+    // Spread check across 256 distinct shader hashes (all non-zero, high uniqueness).
+    std::set<uint16_t> unique_sigs;
+    for (uint32_t i = 1u; i <= 256u; ++i) {
+        const uint16_t s = rp_span::pipeline_sig12(i * 2654435761u);
+        assert(s >= 1u && s <= 0xFFFu);
+        unique_sigs.insert(s);
+    }
+    assert(unique_sigs.size() >= 230u);
+
+    rp_span::RpGpuMeta m{};
+    m.w16 = 3504u;
+    m.h16 = 2190u;
+    m.rp_flags = static_cast<uint16_t>(rp_span::kRpFlagGmem | rp_span::kRpFlagLoad |
+                                       rp_span::kRpFlagStore | 0xF01Fu); // extra bits must mask off
+    m.draws12 = 42u;
+    m.pipeline_sig12 = sig;
+    m.color_fmt8 = 97u; // VK_FORMAT_R16G16B16A16_SFLOAT
+    m.tiles8 = 66u;
+
+    rp_span::WireEvent ev{};
+    rp_span::pack_span(0x1122334455667788ull, 0xCAFEBABEu, 57600ull /* 3.0 ms */, &m, &ev);
+    assert(ev.ts_ticks == 0x1122334455667788ull);
+    assert(ev.pid == 0u);
+    assert(ev.type == rp_span::kEvtRenderPassGpuSpan && ev.type != rp_span::kEvtRenderPassStats);
+    assert(ev.cpu_flags == static_cast<uint16_t>(rp_span::kRpFlagGmem | rp_span::kRpFlagLoad |
+                                                 rp_span::kRpFlagStore | rp_span::kFlagGpuClk));
+    assert(ev.arg0 == ((3504u << 16u) | 2190u));
+    assert(ev.arg1 == 0xCAFEBABEu);
+    assert(rp_span::unpack_ticks24(ev.aux) == 57600u);
+    assert(rp_span::unpack_fmt8(ev.aux) == 97u);
+    assert(rp_span::unpack_draws12(ev.aux) == 42u);
+    assert(rp_span::unpack_tiles8(ev.aux) == 66u);
+    assert(rp_span::unpack_sig12(ev.aux) == sig);
+
+    // Clamping & zero cross-field bit bleed checks.
+    rp_span::RpGpuMeta clamp_m{};
+    clamp_m.w16 = 0xFFFFu;
+    clamp_m.h16 = 0xFFFFu;
+    clamp_m.rp_flags = rp_span::kRpFlagSysmem;
+    clamp_m.draws12 = 9000u;           // clamp -> 0xFFF
+    clamp_m.pipeline_sig12 = 0xFABC;   // mask  -> 0xABC
+    clamp_m.color_fmt8 = 0xFFu;
+    clamp_m.tiles8 = 0xFFu;
+    rp_span::pack_span(1000ull, 77u, 0x12345678ull /* clamp -> 0xFFFFFF */, &clamp_m, &ev);
+    assert(ev.cpu_flags == static_cast<uint16_t>(rp_span::kRpFlagSysmem | rp_span::kFlagGpuClk));
+    assert(rp_span::unpack_ticks24(ev.aux) == 0xFFFFFFu);
+    assert(rp_span::unpack_fmt8(ev.aux) == 0xFFu);
+    assert(rp_span::unpack_draws12(ev.aux) == 0xFFFu);
+    assert(rp_span::unpack_tiles8(ev.aux) == 0xFFu);
+    assert(rp_span::unpack_sig12(ev.aux) == 0xABCu);
+
+    // Toggle each aux subfield independently to prove zero overlap.
+    {
+        rp_span::RpGpuMeta z{};
+        rp_span::pack_span(0ull, 0u, 0xFFFFFFull, &z, &ev);
+        assert(ev.aux == 0x0000000000FFFFFFull);
+    }
+    {
+        rp_span::RpGpuMeta z{};
+        z.color_fmt8 = 0xFFu;
+        rp_span::pack_span(0ull, 0u, 0ull, &z, &ev);
+        assert(ev.aux == 0x00000000FF000000ull);
+    }
+    {
+        rp_span::RpGpuMeta z{};
+        z.draws12 = 0xFFFu;
+        rp_span::pack_span(0ull, 0u, 0ull, &z, &ev);
+        assert(ev.aux == 0x00000FFF00000000ull);
+    }
+    {
+        rp_span::RpGpuMeta z{};
+        z.tiles8 = 0xFFu;
+        rp_span::pack_span(0ull, 0u, 0ull, &z, &ev);
+        assert(ev.aux == 0x000FF00000000000ull);
+    }
+    {
+        rp_span::RpGpuMeta z{};
+        z.pipeline_sig12 = 0xFFFu;
+        rp_span::pack_span(0ull, 0u, 0ull, &z, &ev);
+        assert(ev.aux == 0xFFF0000000000000ull);
+    }
+}
+
+static void test_rp_gpu_span_threshold_fallback_and_top_n() {
+    auto ring = std::make_unique<rp_span::RpGpuRing>();
+    std::vector<uint64_t> bo_words(rp_span::kRingSlots * 2u, 0ull);
+    const uint64_t min_ticks = rp_span::us_to_gpu_ticks_19p2m(150u); // 2880 ticks
+    const uint64_t t_submit = 100000000ull;
+    const uint64_t t_now = t_submit + 240000ull; // +10 ms
+
+    // Case 1: Mixed heavy/light CB (50 us, 200 us, 100 us, 500 us) -> emits ONLY 200 us & 500 us.
+    const uintptr_t cmd_mixed = 0x1000u;
+    const uint64_t mixed_durs[4] = {960ull, 3840ull, 1920ull, 9600ull};
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        rp_span::RpGpuMeta m{1920u, 1080u, rp_span::kRpFlagGmem, static_cast<uint16_t>(i + 1u),
+                             rp_span::pipeline_sig12(100u + i), 44u, 24u};
+        uint32_t idx = 0u;
+        assert(rp_span::ring_alloc(ring.get(), cmd_mixed, &m, &idx));
+        bo_words[idx * 2u] = 500000ull + i * 20000ull;
+        bo_words[idx * 2u + 1u] = bo_words[idx * 2u] + mixed_durs[i];
+    }
+    assert(rp_span::ring_bind_submit(ring.get(), &cmd_mixed, 1u, 10u, t_submit) == 4u);
+
+    // Case 2: Light-only CB (30 us, 120 us, 80 us, 149 us = 2860 ticks) -> emits ONLY single heaviest (2860).
+    const uintptr_t cmd_light = 0x2000u;
+    const uint64_t light_durs[4] = {576ull, 2304ull, 1536ull, 2860ull};
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        rp_span::RpGpuMeta m{1280u, 720u, rp_span::kRpFlagSysmem, static_cast<uint16_t>(10u + i),
+                             rp_span::pipeline_sig12(200u + i), 37u, 0u};
+        uint32_t idx = 0u;
+        assert(rp_span::ring_alloc(ring.get(), cmd_light, &m, &idx));
+        bo_words[idx * 2u] = 700000ull + i * 10000ull;
+        bo_words[idx * 2u + 1u] = bo_words[idx * 2u] + light_durs[i];
+    }
+    assert(rp_span::ring_bind_submit(ring.get(), &cmd_light, 1u, 11u, t_submit + 1000ull) == 4u);
+
+    // Case 3: CB with 3 bogus timestamps (zero, backward, >500ms) + 1 valid 400 us pass.
+    const uintptr_t cmd_dirty = 0x3000u;
+    uint32_t dirty_idx[4] = {};
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        rp_span::RpGpuMeta m{800u, 600u, rp_span::kRpFlagGmem, 5u, 0x123u, 44u, 8u};
+        assert(rp_span::ring_alloc(ring.get(), cmd_dirty, &m, &dirty_idx[i]));
+    }
+    bo_words[dirty_idx[0] * 2u] = 0ull;       bo_words[dirty_idx[0] * 2u + 1u] = 5000ull;      // zero start
+    bo_words[dirty_idx[1] * 2u] = 9000ull;    bo_words[dirty_idx[1] * 2u + 1u] = 8000ull;      // backward
+    bo_words[dirty_idx[2] * 2u] = 1000ull;    bo_words[dirty_idx[2] * 2u + 1u] = 10000000ull;  // >500 ms
+    bo_words[dirty_idx[3] * 2u] = 800000ull;  bo_words[dirty_idx[3] * 2u + 1u] = 807680ull;    // valid 400 us
+    assert(rp_span::ring_bind_submit(ring.get(), &cmd_dirty, 1u, 12u, t_submit + 2000ull) == 4u);
+
+    rp_span::WireEvent out[32];
+    const uint32_t emitted = rp_span::ring_reap(ring.get(), bo_words.data(), 12u, t_now, min_ticks, out, 32u);
+    assert(emitted == 4u); // 2 from mixed + 1 heaviest fallback from light + 1 valid from dirty
+    assert(ring->submitted_count == 0u);
+    assert(ring->ignored_invalid == 3ull);
+
+    std::vector<uint32_t> got_ticks;
+    for (uint32_t i = 0u; i < emitted; ++i) {
+        assert(out[i].type == rp_span::kEvtRenderPassGpuSpan);
+        assert((out[i].cpu_flags & rp_span::kFlagGpuClk) != 0u);
+        got_ticks.push_back(rp_span::unpack_ticks24(out[i].aux));
+    }
+    std::sort(got_ticks.begin(), got_ticks.end());
+    assert(got_ticks == (std::vector<uint32_t>{2860u, 3840u, 7680u, 9600u}));
+
+    // Case 4: Top-N ring budget protection (32 heavy passes into max_out=8 retains exact Top-8).
+    const uintptr_t cmd_burst = 0x4000u;
+    std::vector<uint32_t> expected_top8;
+    for (uint32_t i = 0u; i < 32u; ++i) {
+        const uint32_t dur = 3000u + ((i * 17u) % 32u) * 500u;
+        expected_top8.push_back(dur);
+        rp_span::RpGpuMeta m{3504u, 2190u, rp_span::kRpFlagGmem, 12u, 0x777u, 97u, 66u};
+        uint32_t idx = 0u;
+        assert(rp_span::ring_alloc(ring.get(), cmd_burst, &m, &idx));
+        bo_words[idx * 2u] = 1000000ull + i * 50000ull;
+        bo_words[idx * 2u + 1u] = bo_words[idx * 2u] + dur;
+    }
+    std::sort(expected_top8.begin(), expected_top8.end());
+    expected_top8.erase(expected_top8.begin(), expected_top8.end() - 8);
+    // Test submit timestamp clamping (>4s old falls back to now_24m).
+    const uint64_t stale_submit_ts = 1000ull;
+    const uint64_t late_now = stale_submit_ts + rp_span::kMaxTsAge24m + 100ull;
+    assert(rp_span::ring_bind_submit(ring.get(), &cmd_burst, 1u, 13u, stale_submit_ts) == 32u);
+    rp_span::WireEvent top8_out[8];
+    const uint32_t n_top8 = rp_span::ring_reap(ring.get(), bo_words.data(), 13u, late_now, min_ticks, top8_out, 8u);
+    assert(n_top8 == 8u);
+    std::vector<uint32_t> actual_top8;
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        assert(top8_out[i].ts_ticks == late_now); // clamped from stale submit_ts
+        actual_top8.push_back(rp_span::unpack_ticks24(top8_out[i].aux));
+    }
+    std::sort(actual_top8.begin(), actual_top8.end());
+    assert(actual_top8 == expected_top8);
+}
+
+static void test_rp_gpu_span_ring_wrap_fifo_discard_and_patch0007() {
+    auto ring = std::make_unique<rp_span::RpGpuRing>();
+    std::vector<uint64_t> bo_words(rp_span::kRingSlots * 2u, 0ull);
+    const uint64_t min_ticks = rp_span::us_to_gpu_ticks_19p2m(150u);
+
+    // 1. Multi-wrap stress across 10,000 passes (>2.4x full 4096-slot ring wraps) with zero leaks/OOB.
+    uint32_t fence = 1u;
+    uint64_t ts_24m = 50000000ull;
+    uint64_t emitted_total = 0ull;
+    for (uint32_t batch = 0u; batch < 1000u; ++batch) {
+        const uintptr_t cmd = static_cast<uintptr_t>(0x10000u + (batch % 7u) * 64u);
+        for (uint32_t p = 0u; p < 10u; ++p) {
+            rp_span::RpGpuMeta m{3504u, 2190u, rp_span::kRpFlagGmem, 8u, 0x321u, 44u, 40u};
+            uint32_t idx = 0u;
+            assert(rp_span::ring_alloc(ring.get(), cmd, &m, &idx));
+            bo_words[idx * 2u] = 2000000ull + batch * 100000ull + p * 4000ull;
+            bo_words[idx * 2u + 1u] = bo_words[idx * 2u] + 3200ull;
+        }
+        assert(rp_span::ring_bind_submit(ring.get(), &cmd, 1u, fence, ts_24m) == 10u);
+        rp_span::WireEvent evs[32];
+        const uint32_t n = rp_span::ring_reap(ring.get(), bo_words.data(), fence, ts_24m + 10000ull, min_ticks, evs, 32u);
+        assert(n == 10u);
+        emitted_total += n;
+        ++fence;
+        ts_24m += 200000ull;
+    }
+    assert(emitted_total == 10000ull);
+    assert(ring->recorded_count == 0u && ring->submitted_count == 0u);
+    assert(ring->reaped_total == 10000ull && ring->dropped_allocs == 0ull);
+
+    // 2. Hardware FIFO completion inference (completed_fence == 0) + 32-bit fence wrap (0xFFFFFFFF -> 0x00000001).
+    const uintptr_t cmd1 = 0xA000u, cmd2 = 0xB000u;
+    uint32_t idx1 = 0u, idx2 = 0u;
+    rp_span::RpGpuMeta m1{2560u, 1600u, rp_span::kRpFlagGmem, 6u, 0x111u, 44u, 30u};
+    rp_span::RpGpuMeta m2{2560u, 1600u, rp_span::kRpFlagGmem, 9u, 0x222u, 97u, 30u};
+    assert(rp_span::ring_alloc(ring.get(), cmd1, &m1, &idx1));
+    assert(rp_span::ring_bind_submit(ring.get(), &cmd1, 1u, 0xFFFFFFFFu, ts_24m) == 1u);
+    assert(rp_span::ring_alloc(ring.get(), cmd2, &m2, &idx2));
+    assert(rp_span::ring_bind_submit(ring.get(), &cmd2, 1u, 0x00000001u, ts_24m + 1000ull) == 1u);
+
+    bo_words[idx1 * 2u] = 9000000ull;
+    bo_words[idx1 * 2u + 1u] = 9005000ull;
+    bo_words[idx2 * 2u] = 0ull; // fence 1 has not started yet
+    bo_words[idx2 * 2u + 1u] = 0ull;
+    rp_span::WireEvent fifo_evs[8];
+    assert(rp_span::ring_reap(ring.get(), bo_words.data(), 0u, ts_24m + 5000ull, min_ticks, fifo_evs, 8u) == 0u);
+    assert(ring->submitted_count == 2u);
+
+    // Now fence 1 starts on GPU -> proves wrapped fence 0xFFFFFFFF completed!
+    bo_words[idx2 * 2u] = 9006000ull;
+    assert(rp_span::ring_reap(ring.get(), bo_words.data(), 0u, ts_24m + 6000ull, min_ticks, fifo_evs, 8u) == 1u);
+    assert(fifo_evs[0].arg1 == 0xFFFFFFFFu);
+    assert(rp_span::unpack_ticks24(fifo_evs[0].aux) == 5000u);
+    assert(ring->submitted_count == 1u);
+
+    // Finish fence 1 via KMD completed_fence = 1.
+    bo_words[idx2 * 2u + 1u] = 9012000ull;
+    assert(rp_span::ring_reap(ring.get(), bo_words.data(), 0x00000001u, ts_24m + 9000ull, min_ticks, fifo_evs, 8u) == 1u);
+    assert(fifo_evs[0].arg1 == 0x00000001u);
+    assert(rp_span::unpack_ticks24(fifo_evs[0].aux) == 6000u);
+    assert(ring->submitted_count == 0u);
+
+    // 3. Discard unsubmitted CB + empty submit (fence == 0) + stale hang expiry (>10s).
+    const uintptr_t cmd_keep = 0xC000u, cmd_drop = 0xD000u, cmd_empty = 0xE000u;
+    uint32_t tmp_idx = 0u;
+    assert(rp_span::ring_alloc(ring.get(), cmd_keep, &m1, &tmp_idx));
+    assert(rp_span::ring_alloc(ring.get(), cmd_drop, &m1, &tmp_idx));
+    assert(rp_span::ring_alloc(ring.get(), cmd_drop, &m1, &tmp_idx));
+    assert(rp_span::ring_discard(ring.get(), cmd_drop) == 2u);
+    assert(ring->recorded_count == 1u);
+    assert(rp_span::ring_alloc(ring.get(), cmd_empty, &m1, &tmp_idx));
+    assert(rp_span::ring_bind_submit(ring.get(), &cmd_empty, 1u, 0u, ts_24m) == 0u);
+    assert(ring->recorded_count == 1u); // cmd_empty released, cmd_keep preserved
+    assert(rp_span::ring_bind_submit(ring.get(), &cmd_keep, 1u, 42u, ts_24m) == 1u);
+    // Simulate GPU hang (>10 s elapsed, never completed) -> expired cleanly, never wedges ring!
+    const uint64_t after_hang = ts_24m + rp_span::kStaleSlotAge24m + 1000ull;
+    assert(rp_span::ring_reap(ring.get(), bo_words.data(), 0u, after_hang, min_ticks, fifo_evs, 8u) == 0u);
+    assert(ring->submitted_count == 0u);
+
+    // 4. Full-ring backpressure: 4096 live in-flight slots refuse 4097th without clobbering.
+    const uintptr_t cmd_full = 0xF000u;
+    for (uint32_t i = 0u; i < rp_span::kRingSlots; ++i) {
+        uint32_t idx = 0u;
+        assert(rp_span::ring_alloc(ring.get(), cmd_full, &m1, &idx));
+    }
+    assert(ring->recorded_count == rp_span::kRingSlots);
+    uint32_t overflow_idx = 0xDEADu;
+    assert(!rp_span::ring_alloc(ring.get(), cmd_full, &m1, &overflow_idx));
+    assert(overflow_idx == 0xDEADu);
+    assert(ring->dropped_allocs == 1ull);
+    assert(rp_span::ring_discard(ring.get(), cmd_full) == rp_span::kRingSlots);
+    assert(ring->recorded_count == 0u);
+
+    // 5. Patch 0007 embedded header & Turnip hook integrity check.
+    std::ifstream pf("patches/turnip/0007-perf-trace-render-pass-stats.patch", std::ios::binary);
+    assert(pf.good());
+    std::ostringstream pss;
+    pss << pf.rdbuf();
+    const std::string p0007 = pss.str();
+    assert(p0007.find("+++ b/src/freedreno/vulkan/tu_perf_rp_span.h") != std::string::npos);
+    assert(p0007.find("TU_PERF_EVT_RENDER_PASS_GPU_SPAN  UINT16_C(18)") != std::string::npos);
+    assert(p0007.find("TU_PERF_RP_GPU_RING_SLOTS         UINT32_C(4096)") != std::string::npos);
+    assert(p0007.find("tu_darwin_last_submitted_fence(void)") != std::string::npos);
+    assert(p0007.find("dw_tls_last_fence") != std::string::npos);
+    assert(p0007.find("tu_darwin_perf_rp_gpu_alloc") != std::string::npos);
+    assert(p0007.find("tu_darwin_perf_rp_gpu_on_submit") != std::string::npos);
+    assert(p0007.find("tu_darwin_perf_rp_gpu_reap") != std::string::npos);
+    assert(p0007.find("tu_darwin_perf_rp_gpu_device_finish") != std::string::npos);
+    assert(p0007.find("tu_pass_stamp<CHIP>(&cmd_buffer->cs, perf_stamps)") != std::string::npos);
+    assert(p0007.find("tu_pass_stamp<CHIP>(&cmd_buffer->cs, perf_stamps + 8)") != std::string::npos);
+}
+
 } // namespace
 
 int main() {
@@ -511,7 +1268,11 @@ int main() {
     test_autotune_prior_and_steady_throttle();
     test_clear_only_tile_fast_path();
     test_patch_embedded_header_identity();
-    std::printf("[PASS] test_turnip_cc_opt: all 8 suites passed (stat_count=%u)\n",
+    test_rp_gpu_span_19p2m_ticks_and_env();
+    test_rp_gpu_span_wire_packer_and_sig12();
+    test_rp_gpu_span_threshold_fallback_and_top_n();
+    test_rp_gpu_span_ring_wrap_fifo_discard_and_patch0007();
+    std::printf("[PASS] test_turnip_cc_opt: all 12 suites passed (stat_count=%u)\n",
                 static_cast<unsigned>(TU_CC_OPT_STAT_COUNT));
     return 0;
 }

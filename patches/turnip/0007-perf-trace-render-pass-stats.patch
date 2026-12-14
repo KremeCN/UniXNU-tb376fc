@@ -1,27 +1,620 @@
 From: KremeCN and UniXNU-tb376fc Contributors
-Subject: [PATCH] Turnip: emit batched PRF1 RENDER_PASS_STATS via KMD 0x7104
+Subject: [PATCH] Turnip: emit batched PRF1 RENDER_PASS_STATS and 19.2 MHz RP GPU spans via KMD 0x7104
 
 Probes KMD selector 0x7104 once at dw_open_connection() and exports
-tu_darwin_perf_trace_enabled() / tu_darwin_perf_emit_batch() over the
-process's existing AGXAccelerator connection. When disabled (production),
-adds zero syscalls, zero locks, and zero timestamps. When enabled,
-collects per-render-pass RENDER_PASS_STATS (15) into a fixed per-cmdbuf
-slot table and flushes once per vkQueueSubmit outside submit_mutex.
+tu_darwin_perf_trace_enabled(), tu_darwin_perf_emit_batch(), and
+tu_darwin_last_submitted_fence() over the process's existing AGXAccelerator
+connection. When disabled (production), executes zero BO allocations, zero
+extra GPU packets, zero syscalls, zero locks, and zero timestamps on any hot
+path. When enabled (diagnostic mode), emits both per-CB aggregated
+RENDER_PASS_STATS (15) and per-render-pass 19.2 MHz hardware GPU timestamp
+spans RENDER_PASS_GPU_SPAN (18) stamped with A8xx-safe CP_EVENT_WRITE7
+RB_DONE_TS (EV_WRITE_ALWAYSON) into a single lazily allocated 64 KiB BO
+(4096 x 16 B slots), reaped outside submit_mutex with threshold + per-CB
+heaviest fallback ring-budget protection.
 
+diff --git a/src/freedreno/vulkan/tu_perf_rp_span.h b/src/freedreno/vulkan/tu_perf_rp_span.h
+new file mode 100644
+index 0000000..3b76582
+--- /dev/null
++++ b/src/freedreno/vulkan/tu_perf_rp_span.h
+@@ -0,0 +1,559 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent */
++/*
++ * Adreno 825 Turnip per-render-pass 19.2 MHz hardware GPU timestamp span
++ * wire packer, 4096-slot ring state machine, and threshold/top-N reaper.
++ *
++ * Pure freestanding ISO C11 (-pedantic) + C++17 header (zero Mesa or Apple
++ * headers) so host ASan+UBSan suites can verify every bitfield, wrap boundary,
++ * threshold/fallback policy, and 19.2 MHz tick conversion directly.
++ */
++#ifndef TU_PERF_RP_SPAN_H
++#define TU_PERF_RP_SPAN_H
++
++#include <stddef.h>
++#include <stdint.h>
++#include <string.h>
++#ifndef __cplusplus
++#include <stdbool.h>
++#endif
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* Locked PRF1 wire ABI constants (32-byte event record) */
++#define TU_PERF_EVT_RENDER_PASS_STATS     UINT16_C(15)
++#define TU_PERF_EVT_RENDER_PASS_GPU_SPAN  UINT16_C(18)
++
++#define TU_PERF_FLAG_GPU_CLK              UINT16_C(0x0020)
++#define TU_PERF_RP_FLAG_GMEM              UINT16_C(0x0100)
++#define TU_PERF_RP_FLAG_SYSMEM            UINT16_C(0x0200)
++#define TU_PERF_RP_FLAG_LOAD              UINT16_C(0x0400)
++#define TU_PERF_RP_FLAG_STORE             UINT16_C(0x0800)
++#define TU_PERF_RP_FLAG_MASK              UINT16_C(0x0F00)
++#define TU_PERF_RP_FLAG_AGGREGATED        UINT16_C(0x1000)
++
++#define TU_PERF_GPU_CLK_HZ                UINT64_C(19200000)
++#define TU_PERF_TIMEBASE_HZ               UINT64_C(24000000)
++#define TU_PERF_RP_DEFAULT_MIN_US         UINT32_C(150)
++#define TU_PERF_RP_MAX_VALID_US           UINT32_C(500000)
++#define TU_PERF_RP_MAX_VALID_TICKS        UINT64_C(9600000)  /* 500 ms @ 19.2 MHz */
++#define TU_PERF_RP_TICKS24_MAX            UINT32_C(0xFFFFFF) /* 873.813 ms @ 19.2 MHz */
++#define TU_PERF_RP_MAX_TS_AGE_24M         (TU_PERF_TIMEBASE_HZ * UINT64_C(4))
++#define TU_PERF_RP_STALE_SLOT_AGE_24M     (TU_PERF_TIMEBASE_HZ * UINT64_C(10))
++
++#define TU_PERF_RP_GPU_RING_SLOTS         UINT32_C(4096)
++#define TU_PERF_RP_GPU_RING_MASK          (TU_PERF_RP_GPU_RING_SLOTS - UINT32_C(1))
++#define TU_PERF_RP_GPU_ALLOC_PROBE_MAX    UINT32_C(64)
++#define TU_PERF_RP_GPU_REAP_MAX_CBS       UINT32_C(64)
++#define TU_PERF_RP_GPU_REAP_MAX_EVENTS    UINT32_C(128)
++#define TU_PERF_RP_GPU_BIND_MAX_KEYS      UINT32_C(32)
++
++struct tu_perf_wire_event {
++   uint64_t ts_ticks;
++   uint32_t pid;
++   uint16_t type;
++   uint16_t cpu_flags;
++   uint32_t arg0;
++   uint32_t arg1;
++   uint64_t aux;
++};
++
++#ifdef __cplusplus
++static_assert(sizeof(struct tu_perf_wire_event) == 32, "PRF1 event must be 32 B");
++#else
++_Static_assert(sizeof(struct tu_perf_wire_event) == 32, "PRF1 event must be 32 B");
++#endif
++
++struct tu_perf_rp_gpu_meta {
++   uint16_t w16;
++   uint16_t h16;
++   uint16_t rp_flags;
++   uint16_t draws12;
++   uint16_t pipeline_sig12;
++   uint8_t color_fmt8;
++   uint8_t tiles8;
++};
++
++enum tu_perf_rp_slot_state {
++   TU_PERF_RP_SLOT_FREE      = 0u,
++   TU_PERF_RP_SLOT_RECORDED  = 1u,
++   TU_PERF_RP_SLOT_SUBMITTED = 2u
++};
++
++struct tu_perf_rp_gpu_slot {
++   uintptr_t cmd_key;
++   uint64_t submit_ts_24m;
++   uint32_t fence_id;
++   uint32_t cb_seq;
++   struct tu_perf_rp_gpu_meta meta;
++   uint8_t state;
++};
++
++struct tu_perf_rp_gpu_ring {
++   uint32_t alloc_cursor;
++   uint32_t reap_cursor;
++   uint32_t recorded_count;
++   uint32_t submitted_count;
++   uint32_t next_cb_seq;
++   uint64_t dropped_allocs;
++   uint64_t ignored_invalid;
++   uint64_t reaped_total;
++   struct tu_perf_rp_gpu_slot slots[TU_PERF_RP_GPU_RING_SLOTS];
++};
++
++/* Pure-integer 19.2 MHz GPU clock conversions (overflow-safe, zero FP). */
++static inline uint64_t
++tu_perf_us_to_gpu_ticks_19p2m(uint32_t us)
++{
++   /* 19.2 ticks/us = 96 / 5 ticks/us; exact for every multiple of 5 us (150 us -> 2880). */
++   return ((uint64_t)us * UINT64_C(96)) / UINT64_C(5);
++}
++
++static inline uint64_t
++tu_perf_gpu_ticks_19p2m_to_us(uint64_t ticks)
++{
++   const uint64_t sec = ticks / TU_PERF_GPU_CLK_HZ;
++   const uint64_t rem = ticks % TU_PERF_GPU_CLK_HZ;
++   return sec * UINT64_C(1000000) + (rem * UINT64_C(5)) / UINT64_C(96);
++}
++
++static inline uint64_t
++tu_perf_gpu_ticks_19p2m_to_ns(uint64_t ticks)
++{
++   const uint64_t sec = ticks / TU_PERF_GPU_CLK_HZ;
++   const uint64_t rem = ticks % TU_PERF_GPU_CLK_HZ;
++   return sec * UINT64_C(1000000000) + (rem * UINT64_C(625)) / UINT64_C(12);
++}
++
++/* Parse TU_PERF_RP_MIN_US decimal override (falls back to 150 us on invalid input). */
++static inline uint32_t
++tu_perf_parse_rp_min_us(const char *env_val)
++{
++   if (!env_val || env_val[0] == '\0')
++      return TU_PERF_RP_DEFAULT_MIN_US;
++   uint64_t acc = 0ull;
++   size_t digits = 0u;
++   for (size_t i = 0u; env_val[i] != '\0'; ++i) {
++      const char c = env_val[i];
++      if (c < '0' || c > '9')
++         return TU_PERF_RP_DEFAULT_MIN_US;
++      acc = acc * UINT64_C(10) + (uint64_t)(c - '0');
++      ++digits;
++      if (acc >= (uint64_t)TU_PERF_RP_MAX_VALID_US) {
++         /* Still reject trailing garbage characters. */
++         for (size_t j = i + 1u; env_val[j] != '\0'; ++j) {
++            if (env_val[j] < '0' || env_val[j] > '9')
++               return TU_PERF_RP_DEFAULT_MIN_US;
++         }
++         return TU_PERF_RP_MAX_VALID_US;
++      }
++   }
++   return (digits > 0u) ? (uint32_t)acc : TU_PERF_RP_DEFAULT_MIN_US;
++}
++
++/* Deterministic 12-bit FNV-1a pipeline signature (0 = clear-only / no shader; 1..4095 = shader). */
++static inline uint16_t
++tu_perf_pipeline_sig12(uint32_t shader_hash32)
++{
++   if (shader_hash32 == 0u)
++      return UINT16_C(0);
++   uint32_t h = UINT32_C(2166136261);
++   for (unsigned i = 0u; i < 4u; ++i) {
++      h ^= (shader_hash32 >> (i * 8u)) & UINT32_C(0xFF);
++      h *= UINT32_C(16777619);
++   }
++   const uint16_t sig = (uint16_t)((h ^ (h >> 12u) ^ (h >> 24u)) & UINT32_C(0xFFF));
++   return (sig == UINT16_C(0)) ? UINT16_C(1) : sig;
++}
++
++/* Wrap-safe modular 32-bit FIFO fence order (true iff observed >= target mod 2^32). */
++static inline bool
++tu_perf_fence_reached(uint32_t observed, uint32_t target)
++{
++   return ((uint32_t)(observed - target)) < UINT32_C(0x80000000);
++}
++
++/* Validate raw 19.2 MHz hardware start/end timestamps (reject zero, backward/wrapped, or >500 ms). */
++static inline bool
++tu_perf_rp_gpu_span_ticks(uint64_t start_ts, uint64_t end_ts, uint64_t *out_ticks)
++{
++   if (start_ts == UINT64_C(0) || end_ts == UINT64_C(0) || end_ts <= start_ts)
++      return false;
++   const uint64_t dt = end_ts - start_ts;
++   if (dt > TU_PERF_RP_MAX_VALID_TICKS)
++      return false;
++   if (out_ticks)
++      *out_ticks = dt;
++   return true;
++}
++
++/* Pack exact 32-byte PRF1 EVT_RENDER_PASS_GPU_SPAN (type = 18) wire record. */
++static inline void
++tu_perf_rp_gpu_pack_span(uint64_t ts_ticks_24m,
++                         uint32_t kmd_fence_id,
++                         uint64_t gpu_ticks_19p2m,
++                         const struct tu_perf_rp_gpu_meta *m,
++                         struct tu_perf_wire_event *out)
++{
++   if (!m || !out)
++      return;
++   const uint32_t ticks24 = (gpu_ticks_19p2m > (uint64_t)TU_PERF_RP_TICKS24_MAX)
++                               ? TU_PERF_RP_TICKS24_MAX
++                               : (uint32_t)gpu_ticks_19p2m;
++   const uint32_t draws12 = (m->draws12 > UINT16_C(0xFFF)) ? UINT32_C(0xFFF) : (uint32_t)m->draws12;
++   const uint32_t tiles8 = (uint32_t)m->tiles8;
++   const uint32_t sig12 = (uint32_t)(m->pipeline_sig12 & UINT16_C(0xFFF));
++
++   out->ts_ticks = ts_ticks_24m;
++   out->pid = UINT32_C(0);
++   out->type = TU_PERF_EVT_RENDER_PASS_GPU_SPAN;
++   out->cpu_flags = (uint16_t)((m->rp_flags & TU_PERF_RP_FLAG_MASK) | TU_PERF_FLAG_GPU_CLK);
++   out->arg0 = ((uint32_t)m->w16 << 16u) | (uint32_t)m->h16;
++   out->arg1 = kmd_fence_id;
++   out->aux = ((uint64_t)ticks24) |
++              ((uint64_t)m->color_fmt8 << 24u) |
++              ((uint64_t)draws12 << 32u) |
++              ((uint64_t)tiles8 << 44u) |
++              ((uint64_t)sig12 << 52u);
++}
++
++static inline uint32_t
++tu_perf_rp_gpu_unpack_ticks24(uint64_t aux)
++{
++   return (uint32_t)(aux & UINT64_C(0xFFFFFF));
++}
++
++static inline uint8_t
++tu_perf_rp_gpu_unpack_color_fmt8(uint64_t aux)
++{
++   return (uint8_t)((aux >> 24u) & UINT64_C(0xFF));
++}
++
++static inline uint16_t
++tu_perf_rp_gpu_unpack_draws12(uint64_t aux)
++{
++   return (uint16_t)((aux >> 32u) & UINT64_C(0xFFF));
++}
++
++static inline uint8_t
++tu_perf_rp_gpu_unpack_tiles8(uint64_t aux)
++{
++   return (uint8_t)((aux >> 44u) & UINT64_C(0xFF));
++}
++
++static inline uint16_t
++tu_perf_rp_gpu_unpack_sig12(uint64_t aux)
++{
++   return (uint16_t)((aux >> 52u) & UINT64_C(0xFFF));
++}
++
++static inline void
++tu_perf_rp_gpu_ring_init(struct tu_perf_rp_gpu_ring *ring)
++{
++   if (!ring)
++      return;
++   memset(ring, 0, sizeof(*ring));
++}
++
++/* Allocate a FREE slot in the 4096-entry ring. Never overwrites live RECORDED or SUBMITTED slots. */
++static inline bool
++tu_perf_rp_gpu_ring_alloc(struct tu_perf_rp_gpu_ring *ring,
++                          uintptr_t cmd_key,
++                          const struct tu_perf_rp_gpu_meta *meta,
++                          uint32_t *out_slot_idx)
++{
++   if (!ring || !cmd_key || !meta || !out_slot_idx)
++      return false;
++   if (ring->recorded_count + ring->submitted_count >= TU_PERF_RP_GPU_RING_SLOTS) {
++      ++ring->dropped_allocs;
++      return false;
++   }
++   const uint32_t base = ring->alloc_cursor & TU_PERF_RP_GPU_RING_MASK;
++   for (uint32_t probe = 0u; probe < TU_PERF_RP_GPU_ALLOC_PROBE_MAX; ++probe) {
++      const uint32_t idx = (base + probe) & TU_PERF_RP_GPU_RING_MASK;
++      struct tu_perf_rp_gpu_slot *s = &ring->slots[idx];
++      if (s->state == TU_PERF_RP_SLOT_FREE) {
++         s->cmd_key = cmd_key;
++         s->submit_ts_24m = UINT64_C(0);
++         s->fence_id = UINT32_C(0);
++         s->cb_seq = UINT32_C(0);
++         s->meta = *meta;
++         s->state = (uint8_t)TU_PERF_RP_SLOT_RECORDED;
++         ring->alloc_cursor = (idx + UINT32_C(1)) & TU_PERF_RP_GPU_RING_MASK;
++         ++ring->recorded_count;
++         *out_slot_idx = idx;
++         return true;
++      }
++   }
++   ring->alloc_cursor = (base + TU_PERF_RP_GPU_ALLOC_PROBE_MAX) & TU_PERF_RP_GPU_RING_MASK;
++   ++ring->dropped_allocs;
++   return false;
++}
++
++/* Discard unsubmitted RECORDED slots for a reset/destroyed command buffer. */
++static inline uint32_t
++tu_perf_rp_gpu_ring_discard(struct tu_perf_rp_gpu_ring *ring, uintptr_t cmd_key)
++{
++   if (!ring || !cmd_key || ring->recorded_count == UINT32_C(0))
++      return UINT32_C(0);
++   uint32_t discarded = UINT32_C(0);
++   uint32_t seen_rec = UINT32_C(0);
++   const uint32_t total_rec = ring->recorded_count;
++   for (uint32_t step = 0u; step < TU_PERF_RP_GPU_RING_SLOTS && seen_rec < total_rec; ++step) {
++      const uint32_t idx = (ring->alloc_cursor - UINT32_C(1) - step) & TU_PERF_RP_GPU_RING_MASK;
++      struct tu_perf_rp_gpu_slot *s = &ring->slots[idx];
++      if (s->state != TU_PERF_RP_SLOT_RECORDED)
++         continue;
++      ++seen_rec;
++      if (s->cmd_key == cmd_key) {
++         s->state = (uint8_t)TU_PERF_RP_SLOT_FREE;
++         s->cmd_key = (uintptr_t)0;
++         s->fence_id = UINT32_C(0);
++         s->cb_seq = UINT32_C(0);
++         --ring->recorded_count;
++         ++discarded;
++      }
++   }
++   return discarded;
++}
++
++/* Bind all RECORDED slots belonging to cmd_keys[0..cmd_count-1] to fence_id on vkQueueSubmit. */
++static inline uint32_t
++tu_perf_rp_gpu_ring_bind_submit(struct tu_perf_rp_gpu_ring *ring,
++                                const uintptr_t *cmd_keys,
++                                uint32_t cmd_count,
++                                uint32_t fence_id,
++                                uint64_t submit_ts_24m)
++{
++   if (!ring || !cmd_keys || cmd_count == UINT32_C(0) || ring->recorded_count == UINT32_C(0))
++      return UINT32_C(0);
++   if (cmd_count > TU_PERF_RP_GPU_BIND_MAX_KEYS)
++      cmd_count = TU_PERF_RP_GPU_BIND_MAX_KEYS;
++
++   if (fence_id == UINT32_C(0)) {
++      /* Empty/no-work submission: release RECORDED slots so they cannot leak. */
++      for (uint32_t ci = 0u; ci < cmd_count; ++ci)
++         (void)tu_perf_rp_gpu_ring_discard(ring, cmd_keys[ci]);
++      return UINT32_C(0);
++   }
++
++   uint32_t key_cb_seq[TU_PERF_RP_GPU_BIND_MAX_KEYS];
++   for (uint32_t ci = 0u; ci < cmd_count; ++ci) {
++      uint32_t seq = ring->next_cb_seq + UINT32_C(1);
++      if (seq == UINT32_C(0))
++         seq = UINT32_C(1);
++      ring->next_cb_seq = seq;
++      key_cb_seq[ci] = seq;
++   }
++
++   uint32_t bound = UINT32_C(0);
++   uint32_t seen_rec = UINT32_C(0);
++   const uint32_t total_rec = ring->recorded_count;
++   for (uint32_t step = 0u; step < TU_PERF_RP_GPU_RING_SLOTS && seen_rec < total_rec; ++step) {
++      const uint32_t idx = (ring->alloc_cursor - UINT32_C(1) - step) & TU_PERF_RP_GPU_RING_MASK;
++      struct tu_perf_rp_gpu_slot *s = &ring->slots[idx];
++      if (s->state != TU_PERF_RP_SLOT_RECORDED)
++         continue;
++      ++seen_rec;
++      for (uint32_t ci = 0u; ci < cmd_count; ++ci) {
++         if (cmd_keys[ci] != (uintptr_t)0 && s->cmd_key == cmd_keys[ci]) {
++            s->state = (uint8_t)TU_PERF_RP_SLOT_SUBMITTED;
++            s->fence_id = fence_id;
++            s->cb_seq = key_cb_seq[ci];
++            s->submit_ts_24m = submit_ts_24m;
++            --ring->recorded_count;
++            ++ring->submitted_count;
++            ++bound;
++            break;
++         }
++      }
++   }
++   return bound;
++}
++
++/* Insert an event into out_events[0..max_out-1], preserving Top-N heaviest spans if full. */
++static inline void
++tu_perf_rp_gpu_emit_top_n(struct tu_perf_wire_event *out_events,
++                          uint32_t *in_out_count,
++                          uint32_t max_out,
++                          const struct tu_perf_wire_event *ev)
++{
++   if (!out_events || !in_out_count || max_out == UINT32_C(0) || !ev)
++      return;
++   if (*in_out_count < max_out) {
++      out_events[(*in_out_count)++] = *ev;
++      return;
++   }
++   const uint32_t new_ticks = tu_perf_rp_gpu_unpack_ticks24(ev->aux);
++   uint32_t min_idx = UINT32_C(0);
++   uint32_t min_ticks = tu_perf_rp_gpu_unpack_ticks24(out_events[0].aux);
++   for (uint32_t i = 1u; i < max_out; ++i) {
++      const uint32_t t = tu_perf_rp_gpu_unpack_ticks24(out_events[i].aux);
++      if (t < min_ticks) {
++         min_ticks = t;
++         min_idx = i;
++      }
++   }
++   if (new_ticks > min_ticks)
++      out_events[min_idx] = *ev;
++}
++
++struct tu_perf_rp_cb_fallback {
++   uint32_t cb_seq;
++   bool emitted_any;
++   bool has_best;
++   uint64_t best_ticks;
++   struct tu_perf_wire_event best_ev;
++};
++
++/* Reap completed SUBMITTED spans from gpu_words[4096 * 2] into out_events[0..max_out-1].
++ *
++ * Completion is proven without blocking or extra syscalls via either:
++ *   1. KMD-confirmed completed_fence (observed during normal fence waits / BO retirement), OR
++ *   2. Strict FIFO hardware order: a strictly newer fence_id already wrote start_ts != 0,
++ *      which guarantees all older fences finished, flushed UCHE, and retired before it.
++ *
++ * Ring-budget filter: emits every valid span with gpu_ticks >= min_ticks; if a completed CB
++ * has no span >= min_ticks, emits its single heaviest valid span so light scenes still report.
++ */
++static inline uint32_t
++tu_perf_rp_gpu_ring_reap(struct tu_perf_rp_gpu_ring *ring,
++                         const volatile uint64_t *gpu_words,
++                         uint32_t completed_fence,
++                         uint64_t now_24m,
++                         uint64_t min_ticks,
++                         struct tu_perf_wire_event *out_events,
++                         uint32_t max_out)
++{
++   if (!ring || !gpu_words || !out_events || max_out == UINT32_C(0) ||
++       ring->submitted_count == UINT32_C(0))
++      return UINT32_C(0);
++
++   const uint32_t total_sub = ring->submitted_count;
++
++   /* Pass 1: infer newest fence_id that has already started executing on hardware FIFO. */
++   uint32_t hw_started_fence = UINT32_C(0);
++   uint32_t seen_sub = UINT32_C(0);
++   for (uint32_t step = 0u; step < TU_PERF_RP_GPU_RING_SLOTS && seen_sub < total_sub; ++step) {
++      const uint32_t idx = (ring->reap_cursor + step) & TU_PERF_RP_GPU_RING_MASK;
++      const struct tu_perf_rp_gpu_slot *s = &ring->slots[idx];
++      if (s->state != TU_PERF_RP_SLOT_SUBMITTED)
++         continue;
++      ++seen_sub;
++      if (s->fence_id != UINT32_C(0) && gpu_words[(size_t)idx * 2u] != UINT64_C(0)) {
++         if (hw_started_fence == UINT32_C(0) ||
++             (s->fence_id != hw_started_fence &&
++              tu_perf_fence_reached(s->fence_id, hw_started_fence))) {
++            hw_started_fence = s->fence_id;
++         }
++      }
++   }
++
++   /* Pass 2: reap ready (or 10s-expired hang) slots and apply threshold + per-CB fallback. */
++   struct tu_perf_rp_cb_fallback cbs[TU_PERF_RP_GPU_REAP_MAX_CBS];
++   uint32_t cb_count = UINT32_C(0);
++   uint32_t out_count = UINT32_C(0);
++
++   seen_sub = UINT32_C(0);
++   for (uint32_t step = 0u; step < TU_PERF_RP_GPU_RING_SLOTS && seen_sub < total_sub; ++step) {
++      const uint32_t idx = (ring->reap_cursor + step) & TU_PERF_RP_GPU_RING_MASK;
++      struct tu_perf_rp_gpu_slot *s = &ring->slots[idx];
++      if (s->state != TU_PERF_RP_SLOT_SUBMITTED)
++         continue;
++      ++seen_sub;
++
++      const bool kmd_done = (completed_fence != UINT32_C(0)) &&
++                            (s->fence_id != UINT32_C(0)) &&
++                            tu_perf_fence_reached(completed_fence, s->fence_id);
++      const bool fifo_done = (hw_started_fence != UINT32_C(0)) &&
++                             (s->fence_id != UINT32_C(0)) &&
++                             (s->fence_id != hw_started_fence) &&
++                             tu_perf_fence_reached(hw_started_fence, s->fence_id);
++      const bool ready = kmd_done || fifo_done;
++      const bool expired = !ready &&
++                           (s->submit_ts_24m != UINT64_C(0)) &&
++                           (now_24m > s->submit_ts_24m) &&
++                           ((now_24m - s->submit_ts_24m) > TU_PERF_RP_STALE_SLOT_AGE_24M);
++
++      if (!ready && !expired)
++         continue;
++
++      if (ready) {
++         const uint64_t start_ts = gpu_words[(size_t)idx * 2u];
++         const uint64_t end_ts = gpu_words[(size_t)idx * 2u + 1u];
++         uint64_t gpu_ticks = UINT64_C(0);
++         if (tu_perf_rp_gpu_span_ticks(start_ts, end_ts, &gpu_ticks)) {
++            const uint64_t ev_ts =
++               (s->submit_ts_24m != UINT64_C(0) && now_24m >= s->submit_ts_24m &&
++                (now_24m - s->submit_ts_24m) <= TU_PERF_RP_MAX_TS_AGE_24M)
++                  ? s->submit_ts_24m
++                  : now_24m;
++            struct tu_perf_wire_event ev;
++            tu_perf_rp_gpu_pack_span(ev_ts, s->fence_id, gpu_ticks, &s->meta, &ev);
++
++            struct tu_perf_rp_cb_fallback *cb = NULL;
++            for (uint32_t ci = 0u; ci < cb_count; ++ci) {
++               if (cbs[ci].cb_seq == s->cb_seq) {
++                  cb = &cbs[ci];
++                  break;
++               }
++            }
++            if (!cb && cb_count < TU_PERF_RP_GPU_REAP_MAX_CBS) {
++               cb = &cbs[cb_count++];
++               cb->cb_seq = s->cb_seq;
++               cb->emitted_any = false;
++               cb->has_best = false;
++               cb->best_ticks = UINT64_C(0);
++            }
++
++            if (gpu_ticks >= min_ticks) {
++               if (cb)
++                  cb->emitted_any = true;
++               tu_perf_rp_gpu_emit_top_n(out_events, &out_count, max_out, &ev);
++            } else if (cb && !cb->emitted_any && (!cb->has_best || gpu_ticks > cb->best_ticks)) {
++               cb->has_best = true;
++               cb->best_ticks = gpu_ticks;
++               cb->best_ev = ev;
++            }
++         } else {
++            ++ring->ignored_invalid;
++         }
++      } else {
++         ++ring->ignored_invalid;
++      }
++
++      s->state = (uint8_t)TU_PERF_RP_SLOT_FREE;
++      s->cmd_key = (uintptr_t)0;
++      s->fence_id = UINT32_C(0);
++      s->cb_seq = UINT32_C(0);
++      s->submit_ts_24m = UINT64_C(0);
++      --ring->submitted_count;
++      ++ring->reaped_total;
++   }
++
++   /* Emit the single heaviest valid pass for any completed CB whose passes were all < min_ticks. */
++   for (uint32_t ci = 0u; ci < cb_count; ++ci) {
++      if (!cbs[ci].emitted_any && cbs[ci].has_best)
++         tu_perf_rp_gpu_emit_top_n(out_events, &out_count, max_out, &cbs[ci].best_ev);
++   }
++
++   /* Advance reap_cursor across leading FREE slots so steady-state scans remain O(inflight). */
++   for (uint32_t adv = 0u; adv < TU_PERF_RP_GPU_RING_SLOTS; ++adv) {
++      if (ring->reap_cursor == ring->alloc_cursor &&
++          ring->recorded_count == UINT32_C(0) &&
++          ring->submitted_count == UINT32_C(0))
++         break;
++      if (ring->slots[ring->reap_cursor].state != TU_PERF_RP_SLOT_FREE)
++         break;
++      ring->reap_cursor = (ring->reap_cursor + UINT32_C(1)) & TU_PERF_RP_GPU_RING_MASK;
++   }
++
++   return out_count;
++}
++
++#ifdef __cplusplus
++} /* extern "C" */
++#endif
++
++#endif /* TU_PERF_RP_SPAN_H */
+diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
+index 561f2d5..267c5ac 100644
 --- a/src/freedreno/vulkan/tu_knl_darwin.cc
 +++ b/src/freedreno/vulkan/tu_knl_darwin.cc
-@@ -223,6 +223,7 @@
+@@ -17,6 +17,7 @@
+ #include <IOKit/IOKitLib.h>
+ #include <dispatch/dispatch.h>
+ #include <mach/mach.h>
++#include <mach/mach_time.h>
+ 
+ #include "NativeAdrenoABI.h"
+ 
+@@ -34,6 +35,7 @@
+ #include "tu_device.h"
+ #include "tu_dynamic_rendering.h"
+ #include "tu_knl.h"
++#include "tu_perf_rp_span.h"
+ #include "tu_queue.h"
+ #include "tu_rmv.h"
+ 
+@@ -223,6 +225,10 @@ tu_darwin_heap_info(uint32_t *used_fallback)
  
  static NativeAdrenoAbiPriority dw_priority;
  static bool dw_priority_known;
 +static int dw_perf_trace_enabled = 0;
++static __thread uint32_t dw_tls_last_fence = 0u;
++static uint32_t dw_last_submitted_fence = 0u;
++static uint32_t dw_completed_fence = 0u;
  
  static kern_return_t
  dw_call(uint32_t method, const void *in, size_t in_size, void *out,
-@@ -315,6 +316,13 @@
+@@ -315,6 +321,15 @@ dw_open_connection(struct tu_instance *instance)
     dw.open = true;
     dw.inflight_count = 0;
     dw.last_fence = 0;
++   p_atomic_set(&dw_last_submitted_fence, 0u);
++   p_atomic_set(&dw_completed_fence, 0u);
 +   {
 +      uint32_t perf_en = 0u;
 +      if (dw_call(0x7104u, NULL, 0, &perf_en, sizeof(perf_en)) == KERN_SUCCESS && perf_en != 0u)
@@ -32,33 +625,43 @@ slot table and flushes once per vkQueueSubmit outside submit_mutex.
  
     /* Normal until Metal queues publish their current requests. An explicit environment override is also accepted. */
     {
-@@ -451,9 +459,223 @@
+@@ -451,9 +466,428 @@ tu_darwin_clean_import_range(uint64_t addr, uint64_t bytes, uint32_t flags)
     return (rep.result_flags & 1u) ? 1 : 0;
  }
  
-+/* TB376FC: Batched PRF1 userspace PerfTrace ingestion over KMD selector 0x7104.
-+ * Probed once at dw_open_connection(): when disabled (production), 0 syscalls,
-+ * 0 locks, and 0 timestamps are executed on any hot path. */
++/* TB376FC: Batched PRF1 userspace PerfTrace ingestion over KMD selector 0x7104,
++ * per-thread KMD fence export, and lazy 19.2 MHz per-render-pass GPU timestamp spans.
++ * Probed once at dw_open_connection(): when disabled (production), 0 BO allocations,
++ * 0 extra GPU packets, 0 syscalls, 0 locks, and 0 timestamps run on any hot path. */
 +#define TU_DARWIN_METHOD_PERF_EMIT_BATCH 0x7104u
 +#define TU_DARWIN_PERF_MAX_BATCH 16u
 +#define TU_DARWIN_PERF_RP_SLOTS 32u
 +
-+struct tu_darwin_perf_event {
-+   uint64_t ts_ticks;
-+   uint32_t pid;
-+   uint16_t type;
-+   uint16_t cpu_flags;
-+   uint32_t arg0;
-+   uint32_t arg1;
-+   uint64_t aux;
-+};
-+static_assert(sizeof(struct tu_darwin_perf_event) == 32, "PRF1 event must be 32 B");
++extern "C" __attribute__((visibility("default"))) uint32_t tu_darwin_last_submitted_fence(void);
++extern "C" __attribute__((visibility("default"))) uint32_t
++tu_darwin_last_submitted_fence(void)
++{
++   return dw_tls_last_fence ? dw_tls_last_fence : p_atomic_read(&dw_last_submitted_fence);
++}
 +
 +extern "C" __attribute__((visibility("default"))) uint32_t tu_darwin_perf_trace_enabled(void);
 +extern "C" __attribute__((visibility("default"))) uint32_t
 +tu_darwin_perf_trace_enabled(void)
 +{
 +   return p_atomic_read(&dw_perf_trace_enabled) ? 1u : 0u;
++}
++
++static inline void
++dw_note_completed_fence(uint32_t fence)
++{
++   if (!fence)
++      return;
++   uint32_t cur = p_atomic_read(&dw_completed_fence);
++   while (cur == 0u || (fence != cur && tu_perf_fence_reached(fence, cur))) {
++      if (p_atomic_cmpxchg(&dw_completed_fence, cur, fence) == cur)
++         break;
++      cur = p_atomic_read(&dw_completed_fence);
++   }
 +}
 +
 +extern "C" __attribute__((visibility("default"))) int
@@ -88,8 +691,8 @@ slot table and flushes once per vkQueueSubmit outside submit_mutex.
 +      uint32_t still_enabled = 0u;
 +      const kern_return_t kr = dw_call(
 +         TU_DARWIN_METHOD_PERF_EMIT_BATCH,
-+         base + (size_t)sent * sizeof(struct tu_darwin_perf_event),
-+         (size_t)chunk * sizeof(struct tu_darwin_perf_event),
++         base + (size_t)sent * sizeof(struct tu_perf_wire_event),
++         (size_t)chunk * sizeof(struct tu_perf_wire_event),
 +         &still_enabled,
 +         sizeof(still_enabled));
 +      pthread_mutex_lock(&dw.lock);
@@ -123,7 +726,7 @@ slot table and flushes once per vkQueueSubmit outside submit_mutex.
 +static uint32_t dw_perf_rp_evict_cursor = 0u;
 +
 +static void
-+tu_darwin_perf_rp_pack_slot(const struct tu_darwin_perf_rp_slot *s, struct tu_darwin_perf_event *out)
++tu_darwin_perf_rp_pack_slot(const struct tu_darwin_perf_rp_slot *s, struct tu_perf_wire_event *out)
 +{
 +   const uint32_t passes16 = (s->pass_count > 0xFFFFu) ? 0xFFFFu : s->pass_count;
 +   const uint32_t gmem16 = (s->gmem_count > passes16) ? passes16 : s->gmem_count;
@@ -132,11 +735,199 @@ slot table and flushes once per vkQueueSubmit outside submit_mutex.
 +   const uint64_t bytes32 = (s->total_dram_bytes > UINT32_MAX) ? (uint64_t)UINT32_MAX : s->total_dram_bytes;
 +   out->ts_ticks = s->last_ts;
 +   out->pid = 0u;
-+   out->type = 15u; /* TB376FC_PERF_EVT_RENDER_PASS_STATS */
-+   out->cpu_flags = (uint16_t)(s->flags_or | 0x1000u /* RP_FLAG_AGGREGATED */);
++   out->type = TU_PERF_EVT_RENDER_PASS_STATS;
++   out->cpu_flags = (uint16_t)(s->flags_or | TU_PERF_RP_FLAG_AGGREGATED);
 +   out->arg0 = ((uint32_t)s->max_w << 16u) | (uint32_t)s->max_h;
 +   out->arg1 = passes16 | (gmem16 << 16u);
 +   out->aux = (uint64_t)draws16 | ((uint64_t)tiles16 << 16u) | (bytes32 << 32u);
++}
++
++/* Lazy diag-only GPU 19.2 MHz render-pass timestamp ring (1 x 64 KiB BO + CPU metadata ring).
++ * dw_perf_gpu_lock is a strict leaf lock (never held across BO init/finish or IOKit calls). */
++static pthread_mutex_t dw_perf_gpu_lock = PTHREAD_MUTEX_INITIALIZER;
++static struct tu_device *dw_perf_ts_dev = NULL;
++static struct tu_bo *dw_perf_ts_bo = NULL;
++static struct tu_perf_rp_gpu_ring *dw_perf_gpu_ring = NULL;
++static uint64_t dw_perf_ts_epoch = 0ull;
++static bool dw_perf_ts_allocating = false;
++static bool dw_perf_ts_alloc_failed = false;
++static uint32_t dw_perf_ts_active = 0u;
++static uint32_t dw_perf_gpu_submitted_approx = 0u;
++static uint64_t dw_perf_rp_min_ticks_cached = 0ull;
++static pthread_once_t dw_perf_rp_min_once = PTHREAD_ONCE_INIT;
++
++static void
++dw_perf_rp_min_init_once(void)
++{
++   const uint32_t min_us = tu_perf_parse_rp_min_us(getenv("TU_PERF_RP_MIN_US"));
++   dw_perf_rp_min_ticks_cached = tu_perf_us_to_gpu_ticks_19p2m(min_us);
++}
++
++static inline uint64_t
++dw_perf_rp_min_ticks(void)
++{
++   pthread_once(&dw_perf_rp_min_once, dw_perf_rp_min_init_once);
++   return dw_perf_rp_min_ticks_cached;
++}
++
++extern "C" uint64_t tu_darwin_perf_rp_gpu_alloc(struct tu_device *dev, uintptr_t cmd_key,
++                                                const struct tu_perf_rp_gpu_meta *meta);
++extern "C" uint64_t
++tu_darwin_perf_rp_gpu_alloc(struct tu_device *dev, uintptr_t cmd_key,
++                            const struct tu_perf_rp_gpu_meta *meta)
++{
++   if (!p_atomic_read(&dw_perf_trace_enabled) || !dev || !cmd_key || !meta)
++      return 0ull;
++
++   bool need_alloc = false;
++   uint64_t alloc_epoch = 0ull;
++   pthread_mutex_lock(&dw_perf_gpu_lock);
++   if (!dw_perf_ts_bo) {
++      if (!dw_perf_ts_alloc_failed && !dw_perf_ts_allocating) {
++         dw_perf_ts_allocating = true;
++         alloc_epoch = dw_perf_ts_epoch;
++         need_alloc = true;
++      } else {
++         pthread_mutex_unlock(&dw_perf_gpu_lock);
++         return 0ull;
++      }
++   }
++   pthread_mutex_unlock(&dw_perf_gpu_lock);
++
++   if (need_alloc) {
++      const uint64_t bo_bytes = (uint64_t)TU_PERF_RP_GPU_RING_SLOTS * 16ull;
++      struct tu_bo *bo = NULL;
++      struct tu_perf_rp_gpu_ring *ring =
++         (struct tu_perf_rp_gpu_ring *)calloc(1u, sizeof(struct tu_perf_rp_gpu_ring));
++      if (ring &&
++          tu_bo_init_new(dev, NULL, &bo, bo_bytes, TU_BO_ALLOC_INTERNAL_RESOURCE,
++                         "perf rp timestamps") == VK_SUCCESS) {
++         if (tu_bo_map(dev, bo, NULL) == VK_SUCCESS && bo->map != NULL) {
++            memset(bo->map, 0, (size_t)bo_bytes);
++            tu_perf_rp_gpu_ring_init(ring);
++         } else {
++            tu_bo_finish(dev, bo);
++            bo = NULL;
++         }
++      }
++      bool publish = false;
++      pthread_mutex_lock(&dw_perf_gpu_lock);
++      dw_perf_ts_allocating = false;
++      if (bo && ring && !dw_perf_ts_bo && dw_perf_ts_epoch == alloc_epoch) {
++         dw_perf_ts_dev = dev;
++         dw_perf_ts_bo = bo;
++         dw_perf_gpu_ring = ring;
++         p_atomic_set(&dw_perf_ts_active, 1u);
++         publish = true;
++      } else if (!bo || !ring) {
++         dw_perf_ts_alloc_failed = true;
++      }
++      pthread_mutex_unlock(&dw_perf_gpu_lock);
++      if (!publish) {
++         if (bo)
++            tu_bo_finish(dev, bo);
++         free(ring);
++         return 0ull;
++      }
++   }
++
++   uint64_t slot_iova = 0ull;
++   pthread_mutex_lock(&dw_perf_gpu_lock);
++   if (dw_perf_ts_bo && dw_perf_ts_bo->map && dw_perf_ts_dev == dev && dw_perf_gpu_ring) {
++      uint32_t slot_idx = 0u;
++      if (tu_perf_rp_gpu_ring_alloc(dw_perf_gpu_ring, cmd_key, meta, &slot_idx)) {
++         volatile uint64_t *words =
++            (volatile uint64_t *)dw_perf_ts_bo->map + (size_t)slot_idx * 2u;
++         words[0] = 0ull;
++         words[1] = 0ull;
++         __atomic_thread_fence(__ATOMIC_RELEASE);
++         slot_iova = dw_perf_ts_bo->iova + (uint64_t)slot_idx * 16ull;
++      }
++   }
++   pthread_mutex_unlock(&dw_perf_gpu_lock);
++   return slot_iova;
++}
++
++extern "C" void tu_darwin_perf_rp_gpu_on_submit(const uintptr_t *cmd_keys, uint32_t cmd_count,
++                                                uint32_t fence_id);
++extern "C" void
++tu_darwin_perf_rp_gpu_on_submit(const uintptr_t *cmd_keys, uint32_t cmd_count, uint32_t fence_id)
++{
++   if (!p_atomic_read(&dw_perf_trace_enabled) || !cmd_keys || cmd_count == 0u ||
++       !p_atomic_read(&dw_perf_ts_active))
++      return;
++   const uint64_t submit_ts = mach_absolute_time();
++   pthread_mutex_lock(&dw_perf_gpu_lock);
++   if (dw_perf_gpu_ring) {
++      (void)tu_perf_rp_gpu_ring_bind_submit(dw_perf_gpu_ring, cmd_keys, cmd_count,
++                                            fence_id, submit_ts);
++      p_atomic_set(&dw_perf_gpu_submitted_approx, dw_perf_gpu_ring->submitted_count);
++   }
++   pthread_mutex_unlock(&dw_perf_gpu_lock);
++}
++
++extern "C" void tu_darwin_perf_rp_gpu_reap(void);
++extern "C" void
++tu_darwin_perf_rp_gpu_reap(void)
++{
++   if (!p_atomic_read(&dw_perf_trace_enabled) ||
++       p_atomic_read(&dw_perf_gpu_submitted_approx) == 0u ||
++       !p_atomic_read(&dw_perf_ts_active))
++      return;
++
++   struct tu_perf_wire_event events[TU_PERF_RP_GPU_REAP_MAX_EVENTS];
++   uint32_t emit_count = 0u;
++   const uint64_t min_ticks = dw_perf_rp_min_ticks();
++   const uint32_t completed = p_atomic_read(&dw_completed_fence);
++   const uint64_t now_24m = mach_absolute_time();
++
++   pthread_mutex_lock(&dw_perf_gpu_lock);
++   if (dw_perf_ts_bo && dw_perf_ts_bo->map && dw_perf_gpu_ring &&
++       dw_perf_gpu_ring->submitted_count > 0u) {
++      __atomic_thread_fence(__ATOMIC_ACQUIRE);
++      emit_count = tu_perf_rp_gpu_ring_reap(
++         dw_perf_gpu_ring,
++         (const volatile uint64_t *)dw_perf_ts_bo->map,
++         completed,
++         now_24m,
++         min_ticks,
++         events,
++         TU_PERF_RP_GPU_REAP_MAX_EVENTS);
++      p_atomic_set(&dw_perf_gpu_submitted_approx, dw_perf_gpu_ring->submitted_count);
++   }
++   pthread_mutex_unlock(&dw_perf_gpu_lock);
++
++   uint32_t off = 0u;
++   while (off < emit_count) {
++      const uint32_t n = (emit_count - off > 64u) ? 64u : (emit_count - off);
++      const int rc = tu_darwin_perf_emit_batch(&events[off], n);
++      if (rc < (int)n)
++         break;
++      off += n;
++   }
++}
++
++static void
++tu_darwin_perf_rp_gpu_device_finish(struct tu_device *dev)
++{
++   struct tu_bo *bo = NULL;
++   struct tu_perf_rp_gpu_ring *ring = NULL;
++   pthread_mutex_lock(&dw_perf_gpu_lock);
++   ++dw_perf_ts_epoch;
++   if (dw_perf_ts_dev == dev) {
++      bo = dw_perf_ts_bo;
++      ring = dw_perf_gpu_ring;
++      dw_perf_ts_bo = NULL;
++      dw_perf_ts_dev = NULL;
++      dw_perf_gpu_ring = NULL;
++      dw_perf_ts_alloc_failed = false;
++      p_atomic_set(&dw_perf_ts_active, 0u);
++      p_atomic_set(&dw_perf_gpu_submitted_approx, 0u);
++   }
++   pthread_mutex_unlock(&dw_perf_gpu_lock);
++   if (bo)
++      tu_bo_finish(dev, bo);
++   free(ring);
 +}
 +
 +extern "C" void tu_darwin_perf_rp_append(uintptr_t cmd_key, const void *ev32);
@@ -145,14 +936,14 @@ slot table and flushes once per vkQueueSubmit outside submit_mutex.
 +{
 +   if (!p_atomic_read(&dw_perf_trace_enabled) || !cmd_key || !ev32)
 +      return;
-+   struct tu_darwin_perf_event ev;
++   struct tu_perf_wire_event ev;
 +   memcpy(&ev, ev32, sizeof(ev));
 +   const uint16_t w = (uint16_t)((ev.arg0 >> 16u) & 0xFFFFu);
 +   const uint16_t h = (uint16_t)(ev.arg0 & 0xFFFFu);
 +   const uint32_t draws = (uint32_t)(ev.aux & 0xFFFFu);
 +   const uint32_t tiles = (uint32_t)((ev.aux >> 16u) & 0xFFFFu);
 +   const uint64_t dram = (ev.aux >> 32u);
-+   struct tu_darwin_perf_event evicted_ev;
++   struct tu_perf_wire_event evicted_ev;
 +   bool has_evicted = false;
 +   pthread_mutex_lock(&dw_perf_rp_lock);
 +   struct tu_darwin_perf_rp_slot *target = NULL;
@@ -179,9 +970,9 @@ slot table and flushes once per vkQueueSubmit outside submit_mutex.
 +      target->cmd_key = cmd_key;
 +   }
 +   target->pass_count += 1u;
-+   if (ev.cpu_flags & 0x0100u /* RP_FLAG_GMEM */)
++   if (ev.cpu_flags & TU_PERF_RP_FLAG_GMEM)
 +      target->gmem_count += 1u;
-+   target->flags_or |= (uint16_t)(ev.cpu_flags & 0x0F00u);
++   target->flags_or |= (uint16_t)(ev.cpu_flags & TU_PERF_RP_FLAG_MASK);
 +   if ((uint32_t)w * (uint32_t)h >= (uint32_t)target->max_w * (uint32_t)target->max_h) {
 +      target->max_w = w;
 +      target->max_h = h;
@@ -201,13 +992,13 @@ slot table and flushes once per vkQueueSubmit outside submit_mutex.
 +{
 +   if (!p_atomic_read(&dw_perf_trace_enabled) || !cmd_keys || cmd_count == 0u)
 +      return;
-+   struct tu_darwin_perf_event batch[TU_DARWIN_PERF_MAX_BATCH];
++   struct tu_perf_wire_event batch[TU_DARWIN_PERF_MAX_BATCH];
 +   uint32_t batch_count = 0u;
 +   for (uint32_t ci = 0u; ci < cmd_count; ++ci) {
 +      const uintptr_t key = cmd_keys[ci];
 +      if (!key)
 +         continue;
-+      struct tu_darwin_perf_event agg;
++      struct tu_perf_wire_event agg;
 +      bool found = false;
 +      pthread_mutex_lock(&dw_perf_rp_lock);
 +      for (uint32_t i = 0u; i < TU_DARWIN_PERF_RP_SLOTS; ++i) {
@@ -247,44 +1038,146 @@ slot table and flushes once per vkQueueSubmit outside submit_mutex.
 +      }
 +   }
 +   pthread_mutex_unlock(&dw_perf_rp_lock);
++   if (p_atomic_read(&dw_perf_ts_active)) {
++      pthread_mutex_lock(&dw_perf_gpu_lock);
++      if (dw_perf_gpu_ring)
++         (void)tu_perf_rp_gpu_ring_discard(dw_perf_gpu_ring, cmd_key);
++      pthread_mutex_unlock(&dw_perf_gpu_lock);
++   }
 +}
 +
  static void
  dw_close_connection(void)
  {
 +   p_atomic_set(&dw_perf_trace_enabled, 0);
++   p_atomic_set(&dw_completed_fence, 0u);
     if (dw.open) {
        IOServiceClose(dw.conn);
        dw.conn = 0;
+@@ -484,8 +918,10 @@ dw_wait_fence_raw(struct tu_device *dev, uint32_t fence, uint64_t abs_timeout_ns
+          slice = abs_timeout_ns > now ? MIN2(abs_timeout_ns - now, slice) : 0;
+       NativeAdrenoAbiWaitFence req = {.fence = fence, .timeout_ns = slice};
+       kern_return_t kr = dw_call(NativeAdrenoMethodWaitFence, &req, sizeof(req), NULL, 0);
+-      if (kr == KERN_SUCCESS)
++      if (kr == KERN_SUCCESS) {
++         dw_note_completed_fence(fence);
+          return VK_SUCCESS;
++      }
+       if (kr != kIOReturnTimeout)
+          return dw_status_to_vk(dev, kr, "wait fence");
+       if (slice == 0)
+@@ -498,14 +934,23 @@ dw_wait_fence_raw(struct tu_device *dev, uint32_t fence, uint64_t abs_timeout_ns
+ static VkResult darwin_collect_retired(struct tu_device *dev, bool opportunistic = false);
+ 
+ static VkResult
+-dw_wait_fence_locked_free(struct tu_device *dev, uint32_t fence, uint64_t abs_timeout_ns)
++dw_wait_fence_locked_free(struct tu_device *dev, uint32_t fence, uint64_t abs_timeout_ns,
++                          bool allow_perf_reap = true)
+ {
+    VkResult result = dw_wait_fence_raw(dev, fence, abs_timeout_ns);
+    /* Fence observation is also a retirement opportunity, so a quiet application
+     * need not allocate another BO to release completed deferred storage. A sweep
+     * another thread is running is that opportunity taken: this one does not wait
+     * behind its kernel calls. */
+-   return result == VK_SUCCESS ? darwin_collect_retired(dev, true) : result;
++   if (result != VK_SUCCESS)
++      return result;
++   result = darwin_collect_retired(dev, true);
++   if (allow_perf_reap &&
++       __builtin_expect(p_atomic_read(&dw_perf_trace_enabled) != 0 &&
++                        p_atomic_read(&dw_perf_gpu_submitted_approx) != 0u, 0)) {
++      tu_darwin_perf_rp_gpu_reap();
++   }
++   return result;
+ }
+ 
+ static VkResult
+@@ -1867,7 +2312,7 @@ darwin_submit_chunk(struct tu_queue *queue, const NativeAdrenoAbiSubmitBuffer *e
+       const uint64_t waited = tu_trace_clock_ns();
+       if (!oldest)
+          sched_yield();
+-      else if (dw_wait_fence_locked_free(dev, oldest, UINT64_MAX) != VK_SUCCESS)
++      else if (dw_wait_fence_locked_free(dev, oldest, UINT64_MAX, false) != VK_SUCCESS)
+          return vk_device_set_lost(&dev->vk, "submit: waiting for ring space failed");
+       rec->space_wait_us += (uint32_t)((tu_trace_clock_ns() - waited) / 1000);
+    }
+@@ -1881,6 +2326,7 @@ darwin_queue_submit(struct tu_queue *queue, void *_submit,
+ {
+    struct tu_darwin_queue_submit *submit = (struct tu_darwin_queue_submit *)_submit;
+    struct tu_device *dev = queue->device;
++   dw_tls_last_fence = 0u;
+ 
+    /* Syncs belong to this client, whose Vulkan queues all use kernel queue 0.
+     * That queue stays on one ring until its outstanding prefix completes, including
+@@ -1942,6 +2388,8 @@ darwin_queue_submit(struct tu_queue *queue, void *_submit,
+          tu_frame_event(38,(uintptr_t)submit,chunk_fence,at,count,rec.busy,rec.space_wait_us,wait_count,signal_count);
+       }
+       p_atomic_set(&queue->fence, fence);
++      dw_tls_last_fence = fence;
++      p_atomic_set(&dw_last_submitted_fence, fence);
+       rec.buffers = MIN2(total, 255u);
+       if (inside)
+          rec.chunks |= 0x80;   /* a cut inside a command stream */
+@@ -2026,6 +2474,9 @@ darwin_device_init(struct tu_device *dev)
+ static void
+ darwin_device_finish(struct tu_device *dev)
+ {
++   if (__builtin_expect(p_atomic_read(&dw_perf_ts_active) != 0u, 0))
++      tu_darwin_perf_rp_gpu_device_finish(dev);
++
+    /* Unpublish darwin_stats_state before closing the connection so a concurrent
+     * tu_darwin_bo_cache_trim() cannot race into a closed connection or reset VA heap. */
+    struct darwin_retire_state *retire = (struct darwin_retire_state *)dev->darwin_retire;
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+index 9145e97..db1513d 100644
 --- a/src/freedreno/vulkan/tu_cmd_buffer.cc
 +++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
-@@ -31,6 +31,12 @@
+@@ -31,6 +31,15 @@
  #include "tu_tracepoints.h"
  #include "util/os_time.h"
  #include "util/simple_mtx.h"
 +#ifdef __APPLE__
 +#include <mach/mach_time.h>
++#include "tu_perf_rp_span.h"
 +extern "C" uint32_t tu_darwin_perf_trace_enabled(void);
 +extern "C" void tu_darwin_perf_rp_append(uintptr_t cmd_key, const void *ev32);
 +extern "C" void tu_darwin_perf_rp_discard(uintptr_t cmd_key);
++extern "C" uint64_t tu_darwin_perf_rp_gpu_alloc(struct tu_device *dev, uintptr_t cmd_key,
++                                                const struct tu_perf_rp_gpu_meta *meta);
 +#endif
  
  enum tu_cmd_buffer_status {
     TU_CMD_BUFFER_STATUS_IDLE = 0,
-@@ -4668,6 +4674,55 @@
+@@ -4509,12 +4518,12 @@ tu_render_pass_cost_note_nobin_sysmem(void)
+    p_atomic_inc(&tu_render_pass_cost_counts[TU_RP_STAT_NOBIN_POLICY_SYSMEM]);
+ }
+ 
+-static void
++static uint64_t
+ tu_note_render_pass_cost(struct tu_cmd_buffer *cmd, bool sysmem)
+ {
+    const struct tu_render_pass *pass = cmd->state.pass;
+    if (!pass)
+-      return;
++      return 0ull;
+ 
+    p_atomic_inc(&tu_render_pass_cost_counts[TU_RP_STAT_PASSES_TOTAL]);
+    if (!sysmem) {
+@@ -4668,6 +4677,78 @@ tu_note_render_pass_cost(struct tu_cmd_buffer *cmd, bool sysmem)
     const uint64_t est_bytes = tu_gmem_policy_estimate_pass_dram_bytes(&cost_in);
     if (est_bytes)
        p_atomic_add(&tu_render_pass_cost_counts[TU_RP_STAT_EST_DRAM_BYTES], est_bytes);
 +
++   uint64_t perf_ts_iova = 0ull;
 +#ifdef __APPLE__
 +   if (__builtin_expect(tu_darwin_perf_trace_enabled() != 0u, 0)) {
 +      const VkExtent2D ext = cmd->state.render_areas[0].extent;
-+      uint16_t rp_flags = sysmem ? 0x0200u /* RP_FLAG_SYSMEM */ : 0x0100u /* RP_FLAG_GMEM */;
++      uint16_t rp_flags = sysmem ? TU_PERF_RP_FLAG_SYSMEM : TU_PERF_RP_FLAG_GMEM;
 +      if (!sysmem) {
 +         if (loads_cnt > 0u)
-+            rp_flags |= 0x0400u; /* RP_FLAG_LOAD */
++            rp_flags |= TU_PERF_RP_FLAG_LOAD;
 +         if (stores_cnt > 0u)
-+            rp_flags |= 0x0800u; /* RP_FLAG_STORE */
++            rp_flags |= TU_PERF_RP_FLAG_STORE;
 +      }
 +      uint32_t color_fmt = 0u;
 +      if (pass->subpass_count > 0u) {
@@ -305,29 +1198,72 @@ slot table and flushes once per vkQueueSubmit outside submit_mutex.
 +      const uint32_t tiles_raw = sysmem ? 0u : (effective_tiles ? effective_tiles : total_tiles);
 +      const uint32_t tiles16 = tiles_raw > 0xFFFFu ? 0xFFFFu : tiles_raw;
 +      const uint64_t gmem_b32 = est_bytes > UINT32_MAX ? (uint64_t)UINT32_MAX : est_bytes;
-+      struct {
-+         uint64_t ts_ticks;
-+         uint32_t pid;
-+         uint16_t type;
-+         uint16_t cpu_flags;
-+         uint32_t arg0;
-+         uint32_t arg1;
-+         uint64_t aux;
-+      } rp_ev;
++      struct tu_perf_wire_event rp_ev;
 +      rp_ev.ts_ticks = mach_absolute_time();
 +      rp_ev.pid = 0u;
-+      rp_ev.type = 15u; /* TB376FC_PERF_EVT_RENDER_PASS_STATS */
++      rp_ev.type = TU_PERF_EVT_RENDER_PASS_STATS;
 +      rp_ev.cpu_flags = rp_flags;
 +      rp_ev.arg0 = (w16 << 16u) | h16;
 +      rp_ev.arg1 = (cmd->state.total_renderpasses & 0xFFFFu) | ((color_fmt & 0xFFFFu) << 16u);
 +      rp_ev.aux = (uint64_t)draws16 | ((uint64_t)tiles16 << 16u) | (gmem_b32 << 32u);
 +      tu_darwin_perf_rp_append((uintptr_t)cmd, &rp_ev);
++
++      if (!(cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT)) {
++         uint32_t sig_hash = cmd->state.rp.fs_hash;
++         if (sig_hash == 0u && cmd->state.rp.drawcall_count > 0u) {
++            const struct tu_shader *fs = cmd->state.shaders[MESA_SHADER_FRAGMENT];
++            if (fs && fs->variant) {
++               sig_hash = tu_hash32(fs->variant->blake3_str);
++               if (sig_hash == 0u)
++                  sig_hash = (uint32_t)(fs->bo.iova ^ (fs->bo.iova >> 32u));
++            } else {
++               const struct tu_shader *vs = cmd->state.shaders[MESA_SHADER_VERTEX];
++               if (vs && vs->variant) {
++                  sig_hash = tu_hash32(vs->variant->blake3_str);
++                  if (sig_hash == 0u)
++                     sig_hash = (uint32_t)(vs->bo.iova ^ (vs->bo.iova >> 32u));
++               }
++            }
++         }
++         const struct tu_perf_rp_gpu_meta gpu_meta = {
++            .w16 = (uint16_t)w16,
++            .h16 = (uint16_t)h16,
++            .rp_flags = (uint16_t)(rp_flags & TU_PERF_RP_FLAG_MASK),
++            .draws12 = (uint16_t)(cmd->state.rp.drawcall_count > 0xFFFu ? 0xFFFu : cmd->state.rp.drawcall_count),
++            .pipeline_sig12 = tu_perf_pipeline_sig12(sig_hash),
++            .color_fmt8 = (uint8_t)(color_fmt & 0xFFu),
++            .tiles8 = (uint8_t)(tiles_raw > 0xFFu ? 0xFFu : tiles_raw),
++         };
++         perf_ts_iova = tu_darwin_perf_rp_gpu_alloc(cmd->device, (uintptr_t)cmd, &gpu_meta);
++      }
 +   }
 +#endif
++   return perf_ts_iova;
  }
  
  extern "C" __attribute__((visibility("default"))) void tu_render_pass_cost_stats(uint64_t out[TU_RP_STAT_COUNT]);
-@@ -4865,6 +4920,10 @@
+@@ -4690,15 +4771,19 @@ tu_cmd_render(struct tu_cmd_buffer *cmd_buffer,
+ 
+    tu_autotune::rp_ctx_t rp_ctx = NULL;
+    const bool sysmem = use_sysmem_rendering(cmd_buffer, &rp_ctx, rp_key);
+-   tu_note_render_pass_cost(cmd_buffer, sysmem);
++   const uint64_t perf_stamps = tu_note_render_pass_cost(cmd_buffer, sysmem);
+    const uint32_t seq = tu_pass_trace_on() ? tu_note_render_mode(cmd_buffer, sysmem) : 0;
+    const uint64_t stamps = seq ? tu_pass_ts_slot(cmd_buffer, seq) : 0;
+    if (stamps)
+       tu_pass_stamp<CHIP>(&cmd_buffer->cs, stamps);
++   if (perf_stamps)
++      tu_pass_stamp<CHIP>(&cmd_buffer->cs, perf_stamps);
+    if (sysmem)
+       tu_cmd_render_sysmem<CHIP>(cmd_buffer, rp_ctx);
+    else
+       tu_cmd_render_tiles<CHIP>(cmd_buffer, rp_ctx, fdm_offsets);
++   if (perf_stamps)
++      tu_pass_stamp<CHIP>(&cmd_buffer->cs, perf_stamps + 8);
+    if (stamps)
+       tu_pass_stamp<CHIP>(&cmd_buffer->cs, stamps + 8);
+ }
+@@ -4865,6 +4950,10 @@ tu_cmd_buffer_destroy(struct vk_command_buffer *vk_cmd_buffer)
     util_dynarray_fini(&cmd_buffer->vis_stream_bos);
     util_dynarray_fini(&cmd_buffer->vis_stream_cs_bos);
  
@@ -338,7 +1274,7 @@ slot table and flushes once per vkQueueSubmit outside submit_mutex.
     vk_command_buffer_finish(&cmd_buffer->vk);
     vk_free(&cmd_buffer->vk.pool->alloc, cmd_buffer);
  }
-@@ -4877,6 +4936,10 @@
+@@ -4877,6 +4966,10 @@ tu_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer,
        container_of(vk_cmd_buffer, struct tu_cmd_buffer, vk);
  
     VkResult status_check_result = VK_SUCCESS;
@@ -349,34 +1285,57 @@ slot table and flushes once per vkQueueSubmit outside submit_mutex.
     if (TU_DEBUG_START(CHECK_CMD_BUFFER_STATUS))
        status_check_result = tu_cmd_buffer_status_check_idle(cmd_buffer);
  
+@@ -9041,7 +9134,11 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
+       }
+    }
+ 
++#ifdef __APPLE__
++   if (__builtin_expect(tu_pass_trace_on() || tu_darwin_perf_trace_enabled() != 0u, 0)) {
++#else
+    if (tu_pass_trace_on()) {
++#endif
+       const struct tu_shader *fs = cmd->state.shaders[MESA_SHADER_FRAGMENT];
+       if (fs && fs->variant && fs->variant->info.instrs_count >= rp->fs_instrs) {
+          const struct ir3_info *info = &fs->variant->info;
+diff --git a/src/freedreno/vulkan/tu_queue.cc b/src/freedreno/vulkan/tu_queue.cc
+index 9a8efe6..2e73ca3 100644
 --- a/src/freedreno/vulkan/tu_queue.cc
 +++ b/src/freedreno/vulkan/tu_queue.cc
-@@ -18,6 +18,10 @@
+@@ -18,6 +18,14 @@
  #include "tu_dynamic_rendering.h"
  #include "tu_image.h"
  #include "tu_knl.h"
 +#ifdef __APPLE__
 +extern "C" uint32_t tu_darwin_perf_trace_enabled(void);
++extern "C" uint32_t tu_darwin_last_submitted_fence(void);
 +extern "C" void tu_darwin_perf_rp_flush_cmds(const uintptr_t *cmd_keys, uint32_t cmd_count);
++extern "C" void tu_darwin_perf_rp_gpu_on_submit(const uintptr_t *cmd_keys, uint32_t cmd_count,
++                                                uint32_t fence_id);
++extern "C" void tu_darwin_perf_rp_gpu_reap(void);
 +#endif
  
  static int
  tu_get_submitqueue_priority(const struct tu_physical_device *pdevice,
-@@ -608,6 +612,20 @@
+@@ -608,6 +616,25 @@ queue_submit(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
     pthread_mutex_unlock(&device->submit_mutex);
     pthread_cond_broadcast(&queue->device->timeline_cond);
  
 +#ifdef __APPLE__
-+   if (__builtin_expect(tu_darwin_perf_trace_enabled() != 0u, 0) && cmdbuf_count > 0u) {
-+      uint32_t off = 0u;
-+      while (off < cmdbuf_count) {
-+         uintptr_t keys[32];
-+         const uint32_t n = (cmdbuf_count - off > 32u) ? 32u : (cmdbuf_count - off);
-+         for (uint32_t k = 0u; k < n; ++k)
-+            keys[k] = (uintptr_t)cmd_buffers[off + k];
-+         tu_darwin_perf_rp_flush_cmds(keys, n);
-+         off += n;
++   if (__builtin_expect(tu_darwin_perf_trace_enabled() != 0u, 0)) {
++      const uint32_t submit_fence = tu_darwin_last_submitted_fence();
++      if (cmdbuf_count > 0u) {
++         uint32_t off = 0u;
++         while (off < cmdbuf_count) {
++            uintptr_t keys[32];
++            const uint32_t n = (cmdbuf_count - off > 32u) ? 32u : (cmdbuf_count - off);
++            for (uint32_t k = 0u; k < n; ++k)
++               keys[k] = (uintptr_t)cmd_buffers[off + k];
++            tu_darwin_perf_rp_flush_cmds(keys, n);
++            tu_darwin_perf_rp_gpu_on_submit(keys, n, submit_fence);
++            off += n;
++         }
 +      }
++      tu_darwin_perf_rp_gpu_reap();
 +   }
 +#endif
 +
