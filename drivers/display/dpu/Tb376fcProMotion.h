@@ -931,6 +931,58 @@ static inline uint32_t tb376fc_promo_next_poll_ms(
 }
 
 /*
+ * Decide whether latchTick() (right after CTL0_FLUSH clears and before kickSwapQueue()
+ * chains the next swap under dpu-early=1) should run stepProMotionLocked(..., postLatchIdle=true).
+ * Prevents continuous 60 Hz swap streams from starving 60/30 -> 120 Hz ramp-up while keeping
+ * steady 120 Hz internal-only frames at zero overhead.
+ */
+static inline bool tb376fc_promo_should_step_post_latch(
+    const Tb376fcPromoState *st,
+    uint8_t extDisplayActive,
+    uint32_t touchCount,
+    uint32_t touchSeq,
+    uint32_t stylusActive,
+    uint32_t externalBoostSeq,
+    uint32_t flipCount) {
+    if (!st || st->mode == TB376FC_PROMO_MODE_OFF ||
+        st->hwReady == 0U || st->faultLatched != 0U ||
+        st->panelWasPowered == 0U) {
+        return false;
+    }
+    if (extDisplayActive != 0U) {
+        return st->currentHz != 60U;
+    }
+    if (st->currentHz == 120U) {
+        return false;
+    }
+    return (st->pendingTargetHz == 120U) ||
+           (touchCount > 0U) ||
+           (touchSeq != st->lastTouchSeq) ||
+           (stylusActive != 0U) ||
+           (externalBoostSeq != st->lastExtBoostSeq) ||
+           (flipCount != st->lastFlipCount);
+}
+
+/*
+ * Decide whether the lock-free touch/stylus boost IOInterruptEventSource should be armed
+ * so first finger-down from idle 60/30 Hz wakes the display workloop in < 1 ms instead of
+ * waiting for the 16 ms polling timer.
+ */
+static inline bool tb376fc_promo_should_arm_boost_wake(
+    const Tb376fcPromoState *st,
+    uint8_t extDisplayActive) {
+    if (!st || st->mode == TB376FC_PROMO_MODE_OFF ||
+        st->hwReady == 0U || st->faultLatched != 0U ||
+        st->panelWasPowered == 0U) {
+        return false;
+    }
+    if (extDisplayActive != 0U) {
+        return false;
+    }
+    return st->currentHz != 120U;
+}
+
+/*
  * Count genuinely active (tip-down) fingers from Novatek seqlock snapshot.
  * Novatek finger-up & palm-cancel frames emit contactCount=1 with tipDown=0
  * (native_touch_ids[i] == 0), so native_touch_count stays non-zero after lift!

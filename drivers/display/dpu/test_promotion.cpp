@@ -1363,6 +1363,90 @@ static void test_fbcap_sysctl_verify_gate_and_cmds() {
     ++gPassed;
 }
 
+static void test_post_latch_boost_and_touch_wake_arming() {
+    Tb376fcPromoState st = {};
+    tb376fc_promo_init(&st, TB376FC_PROMO_MODE_60_120, 120U, 1U, 1000ULL, nullptr);
+
+    // Steady 120 Hz internal-only: neither touch-wake interrupt nor post-latch step should arm!
+    CHECK(!tb376fc_promo_should_arm_boost_wake(&st, 0U));
+    CHECK(!tb376fc_promo_should_step_post_latch(&st, 0U, 1U, 5U, 1U, 5U, 10U));
+
+    // External DP active at 120 Hz: post-latch clamp runs, boost wake stays off.
+    CHECK(!tb376fc_promo_should_arm_boost_wake(&st, 1U));
+    CHECK( tb376fc_promo_should_step_post_latch(&st, 1U, 0U, 0U, 0U, 0U, 0U));
+
+    // Drop to 60 Hz after idle
+    Tb376fcPromoInputs in = {};
+    Tb376fcPromoDecision dec = {};
+    in.nowMs = 4500ULL;
+    in.panelPowered = 1U;
+    tb376fc_promo_step(&st, &in, &dec);
+    CHECK(dec.needSwitch == 1U && dec.targetHz == 60U);
+    tb376fc_promo_on_switch_committed(&st, 60U, dec.reason, 10U, 0U, 0U, in.nowMs);
+    st.dbClearPending = 0U;
+
+    // Idle at 60 Hz: boost wake arms; post-latch step stays quiet when nothing changed.
+    CHECK( tb376fc_promo_should_arm_boost_wake(&st, 0U));
+    CHECK(!tb376fc_promo_should_arm_boost_wake(&st, 1U));
+    CHECK(!tb376fc_promo_should_step_post_latch(&st, 0U, 0U, 0U, 0U, 0U, 0U));
+
+    // Touch, stylus, external boost, pending 120 Hz, or new flip all trigger post-latch step at 60 Hz.
+    CHECK(tb376fc_promo_should_step_post_latch(&st, 0U, 1U, 0U, 0U, 0U, 0U));
+    CHECK(tb376fc_promo_should_step_post_latch(&st, 0U, 0U, 1U, 0U, 0U, 0U));
+    CHECK(tb376fc_promo_should_step_post_latch(&st, 0U, 0U, 0U, 1U, 0U, 0U));
+    CHECK(tb376fc_promo_should_step_post_latch(&st, 0U, 0U, 0U, 0U, 1U, 0U));
+    CHECK(tb376fc_promo_should_step_post_latch(&st, 0U, 0U, 0U, 0U, 0U, 1U));
+
+    // Continuous 60 Hz animation burst under dpu-early=1 (swapInFlight=1 on promoTick):
+    // Frame 1 & Frame 2 arrive 16 ms apart; post-latch step (swapInFlight=0) MUST boost to 120 Hz
+    // by Frame 2 instead of starving at 60 Hz for the entire animation!
+    in.nowMs = 5000ULL;
+    in.flipCount = 1U;
+    in.swapInFlight = 1U;
+    tb376fc_promo_step(&st, &in, &dec);
+    CHECK(dec.needSwitch == 0U && st.currentHz == 60U);
+
+    // Frame 2: promoTick sees swapInFlight=1 and defers, then latchTick runs post-latch step
+    in.nowMs = 5016ULL;
+    in.flipCount = 2U;
+    in.swapInFlight = 1U;
+    tb376fc_promo_step(&st, &in, &dec);
+    CHECK(dec.needSwitch == 0U && dec.deferredBusy == 1U && st.pendingTargetHz == 120U);
+
+    CHECK(tb376fc_promo_should_step_post_latch(&st, 0U, 0U, 0U, 0U, 0U, in.flipCount));
+    in.swapInFlight = 0U;
+    tb376fc_promo_step(&st, &in, &dec);
+    CHECK(dec.needSwitch == 1U && dec.targetHz == 120U && dec.reason == TB376FC_PROMO_REASON_FLIP_BURST);
+    tb376fc_promo_on_switch_committed(&st, 120U, dec.reason, 20U, 0U, 0U, in.nowMs);
+    CHECK(!tb376fc_promo_should_arm_boost_wake(&st, 0U));
+
+    // Steady 30 fps video (33 ms cadence) at 60 Hz: post-latch step checks flips cleanly
+    // without spuriously boosting to 120 Hz.
+    st.currentHz = 60U;
+    st.fsmState = TB376FC_PROMO_STATE_LOW_60;
+    st.dbClearPending = 0U;
+    st.pendingTargetHz = 0U;
+    st.holdUntilMs = 0ULL;
+    st.burstFlipAccum = 0U;
+    st.burstWindowStartMs = 0ULL;
+    uint64_t t = 9000ULL;
+    for (uint32_t f = 3U; f <= 8U; ++f) {
+        t += 33ULL;
+        in.nowMs = t;
+        in.flipCount = f;
+        in.swapInFlight = 0U;
+        tb376fc_promo_step(&st, &in, &dec);
+        CHECK(dec.needSwitch == 0U && st.currentHz == 60U);
+    }
+
+    // Panel sleep / faulted / off states strictly disarm both helpers.
+    tb376fc_promo_on_power_change(&st, 0U, t + 100ULL);
+    CHECK(!tb376fc_promo_should_arm_boost_wake(&st, 0U));
+    CHECK(!tb376fc_promo_should_step_post_latch(&st, 0U, 1U, 99U, 1U, 99U, 99U));
+
+    ++gPassed;
+}
+
 } // namespace
 
 extern "C" void tb376fc_rpmh_drv2_lock(void) {
@@ -1395,6 +1479,7 @@ int main() {
     test_hw_scanline_2stage_latch_timer();
     test_display_rpmh_active_tcs_hardening();
     test_fbcap_sysctl_verify_gate_and_cmds();
-    std::printf("PASS [test_promotion]: %d/19 Adaptive ProMotion + VBlank Guard + 2-Stage Latch + RPMh + FBCAP host tests PASSED!\n", gPassed);
+    test_post_latch_boost_and_touch_wake_arming();
+    std::printf("PASS [test_promotion]: %d/20 Adaptive ProMotion + VBlank Guard + 2-Stage Latch + RPMh + FBCAP host tests PASSED!\n", gPassed);
     return 0;
 }

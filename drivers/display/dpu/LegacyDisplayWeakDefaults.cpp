@@ -19,4 +19,7 @@ __attribute__((weak, visibility("hidden"))) uint32_t native_ufs_dpu_map(unsigned
 __attribute__((weak, visibility("hidden"))) volatile uint32_t native_ufs_dpu_state = 0u;
 __attribute__((weak, visibility("hidden"))) int native_gpu_trace_enabled(void) { return 0; }
 __attribute__((weak, visibility("hidden"))) void native_gpu_trace_record(uint32_t, uint32_t, const uint64_t *, uint32_t) {}
+__attribute__((weak)) uint32_t tb376fcPerfTraceEnabled(void) { return 0u; }
+__attribute__((weak)) void tb376fcPerfTraceRecord(uint16_t, uint32_t, uint16_t, uint32_t, uint32_t, uint64_t) {}
+__attribute__((weak)) bool tb376fc_a825_mark_dpu_scanout_llcc_pa(uint64_t) { return false; }
 }
