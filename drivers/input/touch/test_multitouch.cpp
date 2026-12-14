@@ -1479,6 +1479,165 @@ static void testSuite9BenchGestureProfiles() {
         assert(h.drv.activeTouchCount() == 0U);
     }
 
+    // 6. Deterministic VERTICAL_SCROLL left-sidebar trajectory & FULL_SUITE pre-Settings Home-return
+    {
+        struct VScrollRec {
+            uint32_t vpW;
+            uint32_t vpH;
+            uint32_t simMs;
+            uint32_t strokeCount;
+            int32_t curStartY;
+            int32_t curPrevY;
+            uint8_t inStroke;
+            int64_t partANetDy;
+            int64_t partBNetDy;
+            int64_t upTravel;
+            int64_t downTravel;
+            int32_t strokeFirstMoveDir[32];
+            uint32_t strokeHasDir[32];
+        } vrec{};
+        vrec.vpW = TB376FC_BENCH_DEFAULT_VP_W;
+        vrec.vpH = TB376FC_BENCH_DEFAULT_VP_H;
+        const uint16_t kExpectedSidebarX =
+            static_cast<uint16_t>((vrec.vpW * TB376FC_BENCH_SETTINGS_SIDEBAR_X_PCT) / 100U);
+        const uint16_t kTopY = static_cast<uint16_t>((vrec.vpH * 20U) / 100U);
+        const uint16_t kBotY = static_cast<uint16_t>((vrec.vpH * 82U) / 100U);
+
+        Tb376fcBenchOps vops{};
+        vops.ctx = &vrec;
+        vops.vpW = vrec.vpW;
+        vops.vpH = vrec.vpH;
+        vops.emitFrame = [](void *rawCtx, const Tb376fcBenchContact *contacts, uint8_t count, uint8_t edgeSwipe) {
+            auto *r = static_cast<VScrollRec *>(rawCtx);
+            assert(count == 1U);
+            assert(edgeSwipe == 0U);
+            const uint16_t expX =
+                static_cast<uint16_t>((r->vpW * TB376FC_BENCH_SETTINGS_SIDEBAR_X_PCT) / 100U);
+            const uint16_t topY = static_cast<uint16_t>((r->vpH * 20U) / 100U);
+            const uint16_t botY = static_cast<uint16_t>((r->vpH * 82U) / 100U);
+            assert(contacts[0].x == expX);
+            assert(contacts[0].y >= topY && contacts[0].y <= botY);
+            const int32_t y = static_cast<int32_t>(contacts[0].y);
+            if (contacts[0].status == TB376FC_BENCH_TOUCH_ENTER) {
+                assert(!r->inStroke);
+                r->inStroke = 1U;
+                r->curStartY = y;
+                r->curPrevY = y;
+            } else {
+                assert(r->inStroke);
+                const int32_t dy = y - r->curPrevY;
+                if (dy < 0) r->upTravel += static_cast<int64_t>(-dy);
+                if (dy > 0) r->downTravel += static_cast<int64_t>(dy);
+                if (r->strokeCount < 32U && !r->strokeHasDir[r->strokeCount] && dy != 0) {
+                    r->strokeFirstMoveDir[r->strokeCount] = (dy < 0) ? -1 : 1;
+                    r->strokeHasDir[r->strokeCount] = 1U;
+                }
+                r->curPrevY = y;
+                if (contacts[0].status == TB376FC_BENCH_TOUCH_RELEASE) {
+                    const int64_t net = static_cast<int64_t>(y - r->curStartY);
+                    if (r->strokeCount < 2U) {
+                        r->partANetDy += net;
+                    } else {
+                        r->partBNetDy += net;
+                    }
+                    r->strokeCount++;
+                    r->inStroke = 0U;
+                }
+            }
+        };
+        vops.sleepMs = [](void *rawCtx, uint32_t ms) {
+            static_cast<VScrollRec *>(rawCtx)->simMs += ms;
+        };
+        Tb376fcBenchRunStats vst{};
+        assert(tb376fcBenchRunProfile(&vops, TB376FC_BENCH_PROFILE_VERTICAL_SCROLL, &vst) == 0);
+        assert(!vrec.inStroke);
+        assert(kExpectedSidebarX >= (vrec.vpW * 12U) / 100U && kExpectedSidebarX <= (vrec.vpW * 16U) / 100U);
+        assert(kTopY < kBotY);
+        assert(vrec.strokeCount == 18U);  // 2 balanced oscillation passes + 8*2 alternating flicks
+        assert(vrec.strokeFirstMoveDir[0] == -1 && vrec.strokeFirstMoveDir[1] == 1);
+        assert(vrec.partANetDy == 0);
+        assert(vrec.partBNetDy == 0);
+        assert(vrec.upTravel > 0 && vrec.upTravel == vrec.downTravel);
+
+        // Verify FULL_SUITE emits Home-return swipe + settle BEFORE Dock[0] Settings tap
+        struct PreSettingsRec {
+            uint32_t vpW;
+            uint32_t vpH;
+            uint32_t simMs;
+            uint8_t inGap;
+            uint8_t inVScroll;
+            uint32_t homeSwipeStarts;
+            uint32_t homeSwipeEnds;
+            uint32_t homeSwipeEndMs;
+            uint32_t dockTapStarts;
+            uint32_t dockTapStartMs;
+            uint32_t dockTapEnds;
+            uint32_t dockTapEndMs;
+            uint32_t vscrollStartMs;
+            uint32_t vscrollFrames;
+        } prec{};
+        prec.vpW = TB376FC_BENCH_DEFAULT_VP_W;
+        prec.vpH = TB376FC_BENCH_DEFAULT_VP_H;
+        Tb376fcBenchOps fops{};
+        fops.ctx = &prec;
+        fops.vpW = prec.vpW;
+        fops.vpH = prec.vpH;
+        fops.emitFrame = [](void *rawCtx, const Tb376fcBenchContact *contacts, uint8_t count, uint8_t edgeSwipe) {
+            auto *p = static_cast<PreSettingsRec *>(rawCtx);
+            assert(count == 1U);
+            if (p->inGap) {
+                const uint16_t cx = static_cast<uint16_t>(p->vpW / 2U);
+                const uint16_t botY = static_cast<uint16_t>(p->vpH - 24U);
+                const uint16_t topY = static_cast<uint16_t>(p->vpH / 4U);
+                if (edgeSwipe == 1U && contacts[0].status == TB376FC_BENCH_TOUCH_ENTER) {
+                    assert(p->dockTapStarts == 0U);  // Home-return MUST precede Dock[0] tap!
+                    assert(contacts[0].x == cx && contacts[0].y == botY);
+                    p->homeSwipeStarts++;
+                } else if (edgeSwipe == 1U && contacts[0].status == TB376FC_BENCH_TOUCH_RELEASE) {
+                    assert(contacts[0].x == cx && contacts[0].y == topY);
+                    p->homeSwipeEnds++;
+                    p->homeSwipeEndMs = p->simMs;
+                } else if (edgeSwipe == 0U && contacts[0].status == TB376FC_BENCH_TOUCH_ENTER) {
+                    assert(p->homeSwipeEnds == 1U);  // Home-return MUST finish before Dock[0] tap!
+                    assert(contacts[0].x == TB376FC_BENCH_DOCK_SETTINGS_X);
+                    assert(contacts[0].y == TB376FC_BENCH_DOCK_SETTINGS_Y);
+                    p->dockTapStarts++;
+                    p->dockTapStartMs = p->simMs;
+                } else if (edgeSwipe == 0U && contacts[0].status == TB376FC_BENCH_TOUCH_RELEASE) {
+                    p->dockTapEnds++;
+                    p->dockTapEndMs = p->simMs;
+                }
+            } else if (p->inVScroll) {
+                const uint16_t expX =
+                    static_cast<uint16_t>((p->vpW * TB376FC_BENCH_SETTINGS_SIDEBAR_X_PCT) / 100U);
+                assert(contacts[0].x == expX);
+                p->vscrollFrames++;
+            }
+        };
+        fops.sleepMs = [](void *rawCtx, uint32_t ms) {
+            static_cast<PreSettingsRec *>(rawCtx)->simMs += ms;
+        };
+        fops.emitMarker = [](void *rawCtx, uint32_t sid, uint32_t action, uint64_t /*aux*/) {
+            auto *p = static_cast<PreSettingsRec *>(rawCtx);
+            if (sid == TB376FC_BENCH_SCENARIO_MULTITASK_SWITCH && action == TB376FC_BENCH_MARKER_END) {
+                p->inGap = 1U;
+            } else if (sid == TB376FC_BENCH_SCENARIO_VERTICAL_SCROLL && action == TB376FC_BENCH_MARKER_START) {
+                p->inGap = 0U;
+                p->inVScroll = 1U;
+                p->vscrollStartMs = p->simMs;
+            } else if (sid == TB376FC_BENCH_SCENARIO_VERTICAL_SCROLL && action == TB376FC_BENCH_MARKER_END) {
+                p->inVScroll = 0U;
+            }
+        };
+        Tb376fcBenchRunStats fst{};
+        assert(tb376fcBenchRunProfile(&fops, TB376FC_BENCH_PROFILE_FULL_SUITE, &fst) == 0);
+        assert(prec.homeSwipeStarts == 1U && prec.homeSwipeEnds == 1U);
+        assert(prec.dockTapStarts == 1U && prec.dockTapEnds == 1U);
+        assert((prec.dockTapStartMs - prec.homeSwipeEndMs) >= TB376FC_BENCH_HOME_RETURN_SETTLE_MS);
+        assert((prec.vscrollStartMs - prec.dockTapEndMs) >= TB376FC_BENCH_SETTINGS_OPEN_SETTLE_MS);
+        assert(prec.vscrollFrames > 1000U);
+    }
+
     std::printf("[PASS] Suite 9: deterministic benchmark gesture profiles (5, 6, 10..15), 2-finger pinch/pan & abort safety\n");
 }
 

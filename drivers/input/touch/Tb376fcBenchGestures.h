@@ -82,12 +82,15 @@ extern "C" {
 #define TB376FC_BENCH_STEP_MS                   UINT32_C(8)
 #define TB376FC_BENCH_STEP_120HZ_US             UINT32_C(8333)
 #define TB376FC_BENCH_INTER_SCENARIO_SETTLE_MS  UINT32_C(600)
+#define TB376FC_BENCH_HOME_RETURN_SETTLE_MS     UINT32_C(650)
 #define TB376FC_BENCH_SETTINGS_OPEN_SETTLE_MS   UINT32_C(1600)
 #define TB376FC_BENCH_SETTINGS_CLOSE_SETTLE_MS  UINT32_C(850)
 
 /* Calibrated 13-inch (3504x2190) Dock slot 0 = Settings icon center */
 #define TB376FC_BENCH_DOCK_SETTINGS_X           INT32_C(1206)
 #define TB376FC_BENCH_DOCK_SETTINGS_Y           INT32_C(2044)
+/* Landscape Settings left root sidebar (~14% of viewport width; always scrollable) */
+#define TB376FC_BENCH_SETTINGS_SIDEBAR_X_PCT    UINT32_C(14)
 
 typedef struct Tb376fcBenchContact {
     uint8_t slot;
@@ -584,6 +587,19 @@ static inline void tb376fcBenchLiveOsc(
     tb376fcBenchEmitSingle(rt, tid, curX, curY, TB376FC_BENCH_TOUCH_RELEASE, UINT8_C(0), edgeSwipe);
 }
 
+static inline void tb376fcBenchReturnHome(Tb376fcBenchRuntime *rt, uint32_t settleMs) {
+    const int32_t cx = (int32_t)(rt->vpW / 2U);
+    const int32_t botY = (rt->vpH > 24U) ? (int32_t)(rt->vpH - 24U) : (int32_t)(rt->vpH - 1U);
+    const int32_t topY = (int32_t)(rt->vpH / 4U);
+    if (tb376fcBenchCheckStop(rt)) {
+        return;
+    }
+    tb376fcBenchDrag(rt, cx, botY, cx, topY, 22U, TB376FC_BENCH_STEP_MS, UINT8_C(1));
+    if (settleMs > 0U && !tb376fcBenchCheckStop(rt)) {
+        tb376fcBenchSleep(rt, settleMs);
+    }
+}
+
 static inline void tb376fcBenchEmitMarker(
     Tb376fcBenchRuntime *rt,
     uint32_t scenarioId,
@@ -767,22 +783,29 @@ static inline void tb376fcBenchExecMultitaskSwitch(Tb376fcBenchRuntime *rt) {
     }
 }
 
-/* Scenario 5 (VERTICAL_SCROLL, ~15.0s): Smooth tracking + flick vertical scroll */
+/* Scenario 5 (VERTICAL_SCROLL, ~15.0s): Deterministic landscape Settings left
+ * root sidebar scroll (~14% viewport width) with balanced alternating up/down
+ * sweeps so scroll position never parks at end-of-list on a static detail pane. */
 static inline void tb376fcBenchExecVerticalScroll(Tb376fcBenchRuntime *rt) {
-    const int32_t scrollX = (int32_t)((rt->vpW * 60U) / 100U);
+    const int32_t scrollX =
+        (int32_t)((rt->vpW * TB376FC_BENCH_SETTINGS_SIDEBAR_X_PCT) / 100U);
     const int32_t scrollTopY = (int32_t)((rt->vpH * 20U) / 100U);
     const int32_t scrollBotY = (int32_t)((rt->vpH * 82U) / 100U);
     uint32_t i = 0U;
 
-    /* Part A: 2 continuous finger-tracking vertical oscillation passes (~7.5s) */
+    /* Part A: 2 balanced continuous finger-tracking vertical oscillation passes (~7.5s).
+     * Pass 0 pulls upward (scrolls down list) + oscillates; Pass 1 pulls downward
+     * (scrolls back up) + oscillates so net vertical displacement across Part A is 0. */
     for (i = 0U; i < 2U && !tb376fcBenchCheckStop(rt); ++i) {
+        const int32_t yStart = (i == 0U) ? scrollBotY : scrollTopY;
+        const int32_t yPull = (i == 0U) ? scrollTopY : scrollBotY;
         tb376fcBenchLiveOsc(
-            rt, scrollX, scrollBotY, scrollX, scrollTopY, scrollX, scrollBotY,
+            rt, scrollX, yStart, scrollX, yPull, scrollX, yStart,
             35U, 4U, 50U, TB376FC_BENCH_STEP_MS, UINT8_C(0));
         tb376fcBenchSleep(rt, 240U);
     }
 
-    /* Part B: 8 brisk up/down momentum flick pairs (~7.5s) */
+    /* Part B: 8 balanced brisk up/down momentum flick pairs (~7.5s) */
     for (i = 0U; i < 8U && !tb376fcBenchCheckStop(rt); ++i) {
         tb376fcBenchDrag(rt, scrollX, scrollBotY, scrollX, scrollTopY, 22U, TB376FC_BENCH_STEP_MS, UINT8_C(0));
         tb376fcBenchSleep(rt, 288U);
@@ -1035,13 +1058,17 @@ static inline int tb376fcBenchRunProfile(
             const uint32_t sid = kSuiteOrder[idx];
             if (sid == TB376FC_BENCH_SCENARIO_VERTICAL_SCROLL &&
                 profile == TB376FC_BENCH_PROFILE_FULL_SUITE) {
-                /* Open offline Settings via Dock[0] outside Scenario 5 timing markers. */
-                const int32_t dockX = (int32_t)(((int64_t)TB376FC_BENCH_DOCK_SETTINGS_X * (int64_t)rt.vpW) /
-                                                (int64_t)TB376FC_BENCH_DEFAULT_VP_W);
-                const int32_t dockY = (int32_t)(((int64_t)TB376FC_BENCH_DOCK_SETTINGS_Y * (int64_t)rt.vpH) /
-                                                (int64_t)TB376FC_BENCH_DEFAULT_VP_H);
-                tb376fcBenchTap(&rt, dockX, dockY);
-                tb376fcBenchSleep(&rt, TB376FC_BENCH_SETTINGS_OPEN_SETTLE_MS);
+                /* Deterministically return to Home Screen + settle before tapping Dock[0]. */
+                tb376fcBenchReturnHome(&rt, TB376FC_BENCH_HOME_RETURN_SETTLE_MS);
+                if (!tb376fcBenchCheckStop(&rt)) {
+                    /* Open offline Settings via Dock[0] outside Scenario 5 timing markers. */
+                    const int32_t dockX = (int32_t)(((int64_t)TB376FC_BENCH_DOCK_SETTINGS_X * (int64_t)rt.vpW) /
+                                                    (int64_t)TB376FC_BENCH_DEFAULT_VP_W);
+                    const int32_t dockY = (int32_t)(((int64_t)TB376FC_BENCH_DOCK_SETTINGS_Y * (int64_t)rt.vpH) /
+                                                    (int64_t)TB376FC_BENCH_DEFAULT_VP_H);
+                    tb376fcBenchTap(&rt, dockX, dockY);
+                    tb376fcBenchSleep(&rt, TB376FC_BENCH_SETTINGS_OPEN_SETTLE_MS);
+                }
             }
             if (tb376fcBenchCheckStop(&rt)) {
                 break;
@@ -1051,10 +1078,7 @@ static inline int tb376fcBenchRunProfile(
                 profile == TB376FC_BENCH_PROFILE_FULL_SUITE &&
                 !tb376fcBenchCheckStop(&rt)) {
                 /* Return cleanly to Home Screen after Scenario 5 END marker. */
-                const int32_t cx = (int32_t)(rt.vpW / 2U);
-                const int32_t botY = (int32_t)(rt.vpH - 24U);
-                tb376fcBenchDrag(&rt, cx, botY, cx, (int32_t)(rt.vpH / 4U), 22U, 7U, UINT8_C(1));
-                tb376fcBenchSleep(&rt, TB376FC_BENCH_SETTINGS_CLOSE_SETTLE_MS);
+                tb376fcBenchReturnHome(&rt, TB376FC_BENCH_SETTINGS_CLOSE_SETTLE_MS);
             } else if (idx + 1U < 5U && !tb376fcBenchCheckStop(&rt)) {
                 tb376fcBenchSleep(&rt, TB376FC_BENCH_INTER_SCENARIO_SETTLE_MS);
             }
