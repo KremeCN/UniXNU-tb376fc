@@ -89,6 +89,10 @@ int tb376fc_vpu_ipc_decode_frame(
     uint32_t flags,
     Tb376fcVpuDecodeResult *out_res,
     Tb376fcVpuOutputInfo *out_info);
+int tb376fc_vpu_ipc_drain_frame(
+    Tb376fcVpuIpcClient *c,
+    Tb376fcVpuDecodeResult *out_res,
+    Tb376fcVpuOutputInfo *out_info);
 int tb376fc_vpu_ipc_destroy_session(Tb376fcVpuIpcClient *c);
 
 #ifdef __cplusplus

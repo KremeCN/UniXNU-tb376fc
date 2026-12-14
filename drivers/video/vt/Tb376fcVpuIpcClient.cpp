@@ -201,6 +201,8 @@ int tb376fc_vpu_ipc_map_ioreturn(int32_t kr) {
             return -ETIMEDOUT;
         case 0xe00002d8u: /* kIOReturnNotReady */
             return -EAGAIN;
+        case 0xe00002e2u: /* kIOReturnNotPermitted */
+            return -EPERM;
         case 0xe00002ebu: /* kIOReturnAborted */
             return -ECANCELED;
         default:
@@ -393,6 +395,77 @@ int tb376fc_vpu_ipc_decode_frame(
     }
     if (outSize < sizeof(res) || res.status != TB376FC_VPU_OK) {
         return -EIO;
+    }
+    if (res.bytes_written == 0ull && res.psc_changed == 0u) {
+        if (out_info != nullptr) {
+            memset(out_info, 0, sizeof(*out_info));
+            out_info->session_id = c->session_id;
+            out_info->width = res.width;
+            out_info->height = res.height;
+            out_info->bytes_written = 0ull;
+            out_info->flags = res.flags;
+        }
+        return 0;
+    }
+
+    Tb376fcVpuOutputInfo meta;
+    rc = tb376fc_vpu_ipc_get_output_info(c, &meta);
+    if (rc != 0) {
+        return rc;
+    }
+    rc = tb376fc_vpu_ipc_sync_output_map(c, meta.map_generation, meta.map_bytes);
+    if (rc != 0) {
+        return rc;
+    }
+    if (meta.y_offset > static_cast<uint64_t>(c->mapped_bytes) ||
+        meta.uv_offset > static_cast<uint64_t>(c->mapped_bytes)) {
+        return -ERANGE;
+    }
+    if (out_info != nullptr) {
+        *out_info = meta;
+    }
+    return 0;
+}
+
+int tb376fc_vpu_ipc_drain_frame(
+    Tb376fcVpuIpcClient *c,
+    Tb376fcVpuDecodeResult *out_res,
+    Tb376fcVpuOutputInfo *out_info) {
+    if (!c) return -EINVAL;
+    if (c->conn == 0u || c->session_id == 0u || !ops_valid(&c->ops)) {
+        return -ENOTCONN;
+    }
+
+    const uint64_t scalars[3] = {
+        static_cast<uint64_t>(c->session_id),
+        0ull,
+        static_cast<uint64_t>(TB376FC_VPU_HFI_BUF_FLAG_EOS)
+    };
+    Tb376fcVpuDecodeResult res;
+    memset(&res, 0, sizeof(res));
+    size_t outSize = sizeof(res);
+    int rc = c->ops.call_method(
+        c->ops.ctx, c->conn, TB376FC_VPU_UC_DECODE_FRAME,
+        scalars, 3u, nullptr, 0u, nullptr, nullptr, &res, &outSize);
+    if (out_res != nullptr && outSize >= sizeof(res)) {
+        *out_res = res;
+    }
+    if (rc != 0) {
+        return rc;
+    }
+    if (outSize < sizeof(res) || res.status != TB376FC_VPU_OK) {
+        return -EIO;
+    }
+    if (res.bytes_written == 0ull) {
+        if (out_info != nullptr) {
+            memset(out_info, 0, sizeof(*out_info));
+            out_info->session_id = c->session_id;
+            out_info->width = res.width;
+            out_info->height = res.height;
+            out_info->bytes_written = 0ull;
+            out_info->flags = res.flags;
+        }
+        return 0;
     }
 
     Tb376fcVpuOutputInfo meta;

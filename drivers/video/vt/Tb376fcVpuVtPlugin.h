@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /*
- * Public plugin registration and factory entrypoints for the Qualcomm Iris 3.3
- * VideoToolbox hardware decoder plugin (`Tb376fcVpuVT`).
+ * Public plugin registration and discovery entrypoints for the Qualcomm
+ * Iris 3.3 VideoToolbox hardware decoder plugin (`H8.videodecoder` /
+ * `Tb376fcVpuVT`).
  */
 #ifndef TB376FC_VPU_VT_PLUGIN_H
 #define TB376FC_VPU_VT_PLUGIN_H
@@ -14,6 +15,12 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/* Automatic VideoToolbox.framework discovery entrypoint invoked via
+ * dlopen("/System/Library/VideoDecoders/H8.videodecoder") -> dlsym("H8Register").
+ * Idempotent and fail-closed: silently skips registration when the kernel
+ * Iris 3.3 VPU service is unavailable or disabled. */
+void H8Register(void);
 
 /* Registers Qualcomm Iris 3.3 hardware decoders ('avc1' and 'hvc1') with
  * VideoToolbox in the current process via VTRegisterVideoDecoderWithInfo().

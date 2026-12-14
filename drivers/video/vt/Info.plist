@@ -5,7 +5,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>en</string>
 	<key>CFBundleExecutable</key>
-	<string>Tb376fcVpuVT</string>
+	<string>H8.videodecoder</string>
 	<key>CFBundleIdentifier</key>
 	<string>com.tb376fc.vpu.videotoolbox</string>
 	<key>CFBundleInfoDictionaryVersion</key>
@@ -18,13 +18,6 @@
 	<string>1.0</string>
 	<key>CFBundleVersion</key>
 	<string>1</string>
-	<key>CFPlugInDynamicRegistration</key>
-	<string>NO</string>
-	<key>CFPlugInFactories</key>
-	<dict>
-		<key>7A8E62D4-93F1-4E50-A428-7B376FC00001</key>
-		<string>Tb376fcVpuVTDecoderFactory</string>
-	</dict>
 	<key>VTVideoDecoderInfo</key>
 	<dict>
 		<key>IsHardwareAccelerated</key>
