@@ -1432,7 +1432,18 @@ static void testIpccProbeRoClearOnRdAndRouteConcurrency() {
               &disp, &sops, TB376FC_IPC2_IPCC_CLIENT_ADSP, TB376FC_IPC2_IPCC_SIG_GLINK,
               handlerA, &ctxA) == TB376FC_IPC2_OK);
 
+    std::atomic<bool> readerReady{false};
     std::atomic<bool> stop{false};
+    std::thread reader([&]() {
+        do {
+            readerReady.store(true, std::memory_order_release);
+            uint32_t n = 0u;
+            (void)tb376fc_ipc2_ipcc_dispatch_rx(&disp, &sops, 2u, &n);
+        } while (!stop.load(std::memory_order_acquire));
+    });
+    while (!readerReady.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
     std::thread writer1([&]() {
         for (uint32_t i = 0u; i < 1500u; ++i) {
             shw.failEn.store((i % 7u) == 0u, std::memory_order_relaxed);
@@ -1446,12 +1457,6 @@ static void testIpccProbeRoClearOnRdAndRouteConcurrency() {
         for (uint16_t s = 1u; s <= 6u; ++s) {
             (void)tb376fc_ipc2_ipcc_register_route(
                 &disp, nullptr, TB376FC_IPC2_IPCC_CLIENT_WPSS, s, handlerB, &ctxB);
-        }
-    });
-    std::thread reader([&]() {
-        while (!stop.load(std::memory_order_acquire)) {
-            uint32_t n = 0u;
-            (void)tb376fc_ipc2_ipcc_dispatch_rx(&disp, &sops, 2u, &n);
         }
     });
     writer1.join();

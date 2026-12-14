@@ -33,6 +33,7 @@ void tb376fc_pwr_probe(void);
 void tb376fc_pwr_start(void);
 int tb376fc_hid2_probe(void);
 int tb376fc_hid2_start(void);
+void tb376fc_perf_init_boot(void);
 
 extern volatile int tb376fc_ufs_ro_status __attribute__((weak_import));
 int tb376fc_ipc2_probe(void) __attribute__((weak_import));
@@ -119,6 +120,7 @@ extern "C" void tb376fc_track_d_peripherals_start(void) {
     if (__atomic_exchange_n(&tb376fc_track_d_started, 1u, __ATOMIC_ACQ_REL) != 0u) {
         return;
     }
+    tb376fc_perf_init_boot();
 
     uint32_t nvramProbe = 0u, nvramActive = 0u;
     uint32_t rtcBlProbe = 0u, rtcActive = 0u, s2idleActive = 0u;
