@@ -93,7 +93,7 @@ PERF_EVENT_FMT = "<QIHHIIQ"  # 32 B packed LE
 PERF_PULL_MAX_DATA = 3520
 PERF_DEFAULT_TIMEBASE_HZ = 24_000_000
 PERF_DEFAULT_GPU_CLK_HZ = 19_200_000
-PERF_DEFAULT_RING_CAP = 131072
+PERF_DEFAULT_RING_CAP = 262144
 
 PERF_CTRL_HEADER = b"PRF0"
 PERF_CTRL_ENABLE = b"PRFE"
@@ -101,6 +101,11 @@ PERF_CTRL_DISABLE = b"PRFD"
 PERF_CTRL_RESET = b"PRFR"
 PERF_PULL_MAGIC = b"PRFP"
 PWRKEY_MAGIC = b"KEY1"
+
+# Metal / M2V sub-flags packed into cpuFlags[15:8]
+M2V_FLAG_SPLIT_V2 = 0x0100
+M2V_FLAG_COMPOSITOR = 0x0200
+M2V_FLAG_ASYNC_ENC = 0x0400
 
 # PerfTrace event types relevant to benchmark harness & readiness/userspace gates
 EVT_TOUCH_REPORT = 1
@@ -115,6 +120,9 @@ EVT_DPU_LATCH = 13
 EVT_CPU_FREQ_CHANGE = 14
 EVT_RENDER_PASS_STATS = 15
 EVT_SCENARIO_MARKER = 16
+EVT_METAL_CPU_DETAIL = 17
+EVT_RENDER_PASS_GPU_SPAN = 18
+EVT_THERMAL_SAMPLE = 19
 MARKER_START = 1
 MARKER_END = 2
 
@@ -1082,14 +1090,18 @@ class UsbPerfClient:
         min_flips: int = 2,
         stable_polls: int = 2,
         max_stall_ms: float = 500.0,
+        require_dpu_latch: bool = True,
         sleep_fn: Callable[[float], None] = time.sleep,
         monotonic_fn: Callable[[], float] = time.monotonic,
     ) -> dict[str, Any]:
         """Pre-run SpringBoard/display readiness gate.
 
-        Polls PerfTrace windows until live DPU flip/latch progress is observed
-        and `stable_polls` consecutive windows complete with zero panics and no
-        >max_stall_ms display stall, preventing cold-boot contamination of Run 1.
+        Polls PerfTrace windows until live DPU display progress is observed
+        and `stable_polls` consecutive windows EACH show live progress inside
+        that window (`win_latches > 0` when `require_dpu_latch=True`, else
+        `win_latches > 0 or win_flips > 0`) with zero panics and no
+        >max_stall_ms display stall, preventing cold-boot or frozen-screen
+        contamination of Run 1.
         """
         if timeout_s <= 0.0:
             raise ValueError(f"timeout_s must be > 0 (got {timeout_s})")
@@ -1138,11 +1150,17 @@ class UsbPerfClient:
                     f"Device panicked during readiness gate (panic_flag={last_status.panic_flag})"
                 )
 
-            progress = total_latches if total_latches > 0 else total_flips
+            if require_dpu_latch:
+                progress = total_latches
+                win_has_progress = win_latches > 0
+            else:
+                progress = total_latches if total_latches > 0 else total_flips
+                win_has_progress = (win_latches > 0) or (win_flips > 0)
+
             if progress >= min_flips:
                 seen_live_flips = True
 
-            if seen_live_flips and max_gap <= max_stall_ms:
+            if seen_live_flips and win_has_progress and max_gap <= max_stall_ms:
                 consecutive_stable += 1
             else:
                 consecutive_stable = 0
@@ -1156,6 +1174,7 @@ class UsbPerfClient:
                     "total_dpu_latches": total_latches,
                     "total_dpu_flips": total_flips,
                     "stable_polls": consecutive_stable,
+                    "require_dpu_latch": require_dpu_latch,
                     "panic_flag": last_status.panic_flag,
                     "smmu_fault_count": last_status.smmu_fault_count,
                 }
@@ -1182,6 +1201,7 @@ class UsbPerfClient:
         ready_poll_s: float = 1.0,
         ready_min_flips: int = 2,
         ready_stable_polls: int = 2,
+        ready_require_dpu_latch: bool = True,
         require_userspace_events: bool = False,
         required_userspace_events: Optional[Sequence[str]] = None,
         sleep_fn: Callable[[float], None] = time.sleep,
@@ -1196,6 +1216,7 @@ class UsbPerfClient:
                 poll_interval_s=ready_poll_s,
                 min_flips=ready_min_flips,
                 stable_polls=ready_stable_polls,
+                require_dpu_latch=ready_require_dpu_latch,
                 sleep_fn=sleep_fn,
                 monotonic_fn=monotonic_fn,
             )
@@ -1268,6 +1289,7 @@ class UsbPerfClient:
         ready_poll_s: float = 1.0,
         ready_min_flips: int = 2,
         ready_stable_polls: int = 2,
+        ready_require_dpu_latch: bool = True,
         require_userspace_events: bool = False,
         required_userspace_events: Optional[Sequence[str]] = None,
         min_frames: int = 10,
@@ -1292,6 +1314,7 @@ class UsbPerfClient:
                 poll_interval_s=ready_poll_s,
                 min_flips=ready_min_flips,
                 stable_polls=ready_stable_polls,
+                require_dpu_latch=ready_require_dpu_latch,
                 sleep_fn=sleep_fn,
                 monotonic_fn=monotonic_fn,
             )
@@ -1334,6 +1357,25 @@ class UsbPerfClient:
                 (not require_userspace_events) or bool(ue_check["ok"])
             ) and (dev_st.panic_flag == 0)
 
+            run_thermal = bench_res["thermal"]
+            trace_thm = summary.get("thermal_telemetry")
+            if (
+                int(run_thermal.get("samples", 0)) == 0
+                and isinstance(trace_thm, dict)
+                and int(trace_thm.get("samples", 0)) > 0
+            ):
+                run_thermal = {
+                    "samples": int(trace_thm["samples"]),
+                    "cpu_c_min": trace_thm.get("cpu_c_min"),
+                    "cpu_c_max": trace_thm.get("cpu_c_max"),
+                    "cpu_c_avg": trace_thm.get("cpu_c_avg"),
+                    "gpu_c_min": trace_thm.get("gpu_c_min"),
+                    "gpu_c_max": trace_thm.get("gpu_c_max"),
+                    "gpu_c_avg": trace_thm.get("gpu_c_avg"),
+                    "peak_c_max": trace_thm.get("peak_c_max"),
+                    "cap_events": int(trace_thm.get("cap_samples", 0)),
+                }
+
             run_entry = {
                 "run_index": run_idx,
                 "started_offset_s": round(max(0.0, run_start - soak_start), 2),
@@ -1355,7 +1397,7 @@ class UsbPerfClient:
                     "gpu_opp": ov["gpu_opp_dist"],
                     "cpu_opp": ov["cpu_opp"],
                 },
-                "thermal": bench_res["thermal"],
+                "thermal": run_thermal,
                 "userspace_check": ue_check,
                 "device_status": {
                     "smmu_fault_count": dev_st.smmu_fault_count,
@@ -1449,6 +1491,8 @@ class MockTdbgTransport(UsbTransport):
         emit_dpu_on_reset: int = 0,
         readiness_delay_polls: int = 0,
         readiness_stall_polls: int = 0,
+        readiness_latch_sequence: Optional[Sequence[int]] = None,
+        readiness_flip_sequence: Optional[Sequence[int]] = None,
         emit_rich_swipe_trace: bool = False,
         emit_userspace_events: bool = False,
     ) -> None:
@@ -1459,6 +1503,12 @@ class MockTdbgTransport(UsbTransport):
         self.emit_dpu_on_reset = emit_dpu_on_reset
         self.readiness_delay_polls = readiness_delay_polls
         self.readiness_stall_polls = readiness_stall_polls
+        self.readiness_latch_sequence = (
+            list(readiness_latch_sequence) if readiness_latch_sequence is not None else None
+        )
+        self.readiness_flip_sequence = (
+            list(readiness_flip_sequence) if readiness_flip_sequence is not None else None
+        )
         self.emit_rich_swipe_trace = emit_rich_swipe_trace
         self.emit_userspace_events = emit_userspace_events
 
@@ -1570,8 +1620,33 @@ class MockTdbgTransport(UsbTransport):
                     )
                     if self.emit_userspace_events:
                         self.record_event(EVT_HID_DISPATCH, arg0=step + 1, arg1=0, aux=3600, dt_ticks=4_000)
-                        self.record_event(EVT_METAL_COMMIT, pid=200, arg0=swap, arg1=0x100, aux=1, dt_ticks=12_000)
-                        self.record_event(EVT_M2V_ENCODE_DONE, pid=200, arg0=swap, arg1=14400, aux=14400, dt_ticks=14_400)
+                        self.record_event(
+                            EVT_METAL_COMMIT,
+                            pid=200,
+                            cpu_flags=M2V_FLAG_COMPOSITOR,
+                            arg0=swap,
+                            arg1=0x100,
+                            aux=1 | (fence << 32),
+                            dt_ticks=12_000,
+                        )
+                        self.record_event(
+                            EVT_M2V_ENCODE_DONE,
+                            pid=200,
+                            cpu_flags=M2V_FLAG_SPLIT_V2 | M2V_FLAG_COMPOSITOR,
+                            arg0=swap,
+                            arg1=fence,
+                            aux=400 | (200 << 32),
+                            dt_ticks=14_400,
+                        )
+                        self.record_event(
+                            EVT_METAL_CPU_DETAIL,
+                            pid=200,
+                            cpu_flags=M2V_FLAG_SPLIT_V2 | M2V_FLAG_COMPOSITOR,
+                            arg0=swap,
+                            arg1=1200,
+                            aux=100 | (650 << 32),
+                            dt_ticks=0,
+                        )
                         self.record_event(
                             EVT_RENDER_PASS_STATS,
                             pid=200,
@@ -1690,7 +1765,43 @@ class MockTdbgTransport(UsbTransport):
                 self.total_written = 0
                 self.dropped = 0
                 self.start_seq = 0
-                if self.enabled and self.emit_dpu_on_reset > 0:
+                if self.enabled and (
+                    self.readiness_latch_sequence is not None
+                    or self.readiness_flip_sequence is not None
+                ):
+                    poll_no = self._reset_poll_idx
+                    self._reset_poll_idx += 1
+                    n_latches = 0
+                    if self.readiness_latch_sequence is not None:
+                        n_latches = (
+                            self.readiness_latch_sequence[poll_no]
+                            if poll_no < len(self.readiness_latch_sequence)
+                            else 0
+                        )
+                    n_flips = 0
+                    if self.readiness_flip_sequence is not None:
+                        n_flips = (
+                            self.readiness_flip_sequence[poll_no]
+                            if poll_no < len(self.readiness_flip_sequence)
+                            else 0
+                        )
+                    for idx in range(n_flips):
+                        self.record_event(
+                            EVT_DPU_FLIP_SUBMIT,
+                            arg0=idx + 1,
+                            arg1=idx + 1,
+                            aux=200,
+                            dt_ticks=200_000,
+                        )
+                    for idx in range(n_latches):
+                        self.record_event(
+                            EVT_DPU_LATCH,
+                            arg0=idx + 1,
+                            arg1=idx + 1,
+                            aux=1000,
+                            dt_ticks=200_000,
+                        )
+                elif self.enabled and self.emit_dpu_on_reset > 0:
                     poll_no = self._reset_poll_idx
                     self._reset_poll_idx += 1
                     if poll_no >= self.readiness_delay_polls:
@@ -1943,6 +2054,43 @@ def run_self_test() -> int:
     except TdbgProtocolError as exc:
         assert "timed out" in str(exc)
 
+    # Frozen-screen [3, 0, 0] MUST reset consecutive_stable = 0 and time out (NEVER ready=True!)
+    frozen_clock = [0.0]
+    frozen_mock = MockTdbgTransport(
+        inject_log_chatter=False,
+        readiness_latch_sequence=[3, 0, 0],
+    )
+    frozen_client = UsbPerfClient(frozen_mock)
+    try:
+        frozen_client.wait_for_display_ready(
+            timeout_s=3.0,
+            poll_interval_s=1.0,
+            min_flips=2,
+            stable_polls=2,
+            sleep_fn=lambda dt: frozen_clock.__setitem__(0, frozen_clock[0] + dt),
+            monotonic_fn=lambda: frozen_clock[0],
+        )
+        raise AssertionError("Expected readiness gate timeout on [3, 0, 0] frozen screen")
+    except TdbgProtocolError as exc:
+        assert "timed out" in str(exc) and "stable_polls=0/2" in str(exc)
+
+    # Recovery after zero-latch stall window: [3, 0, 2, 2] -> ready in 4 polls
+    rec_clock = [0.0]
+    rec_mock = MockTdbgTransport(
+        inject_log_chatter=False,
+        readiness_latch_sequence=[3, 0, 2, 2],
+    )
+    rec_client = UsbPerfClient(rec_mock)
+    rec_res = rec_client.wait_for_display_ready(
+        timeout_s=10.0,
+        poll_interval_s=1.0,
+        min_flips=2,
+        stable_polls=2,
+        sleep_fn=lambda dt: rec_clock.__setitem__(0, rec_clock[0] + dt),
+        monotonic_fn=lambda: rec_clock[0],
+    )
+    assert rec_res["ready"] is True and rec_res["polls"] == 4 and rec_res["total_dpu_latches"] == 7
+
     # 9. --require-userspace-events gate (fails without userspace events, passes with them)
     with tempfile.TemporaryDirectory(prefix="tb376fc_ue_gate_") as td:
         tdir = Path(td)
@@ -2074,6 +2222,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_rdy.add_argument("--min-flips", type=int, default=2, help="Minimum live DPU flips/latches required (default: 2)")
     p_rdy.add_argument("--stable-polls", type=int, default=2, help="Consecutive stall-free polls required (default: 2)")
     p_rdy.add_argument("--max-stall-ms", type=float, default=500.0, help="Max allowed latch gap during stability check (default: 500ms)")
+    p_rdy.add_argument(
+        "--allow-flip-only",
+        action="store_true",
+        default=False,
+        help="Allow DPU_FLIP_SUBMIT-only windows to satisfy readiness when DPU_LATCH is absent (diagnostic only)",
+    )
 
     p_swipe = sub.add_parser("swipe", help="Trigger CMD_SWIPE (0x86) gesture profile 1..15")
     p_swipe.add_argument(
@@ -2178,6 +2332,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 min_flips=args.min_flips,
                 stable_polls=args.stable_polls,
                 max_stall_ms=args.max_stall_ms,
+                require_dpu_latch=not args.allow_flip_only,
             )
         elif args.cmd == "pull":
             blob, hdr = client.perf_pull(start_offset=args.offset, timeout_s=args.timeout_s)

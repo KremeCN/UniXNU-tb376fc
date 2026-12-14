@@ -84,6 +84,11 @@ def _emit_simple_frame(
     emit_userspace: bool = False,
     wus_ms: float = 0.0,
     m2v_ms: float = 0.6,
+    m2v_split_v2: bool = True,
+    m2v_caller_cpu_ms: float = 0.2,
+    m2v_queue_wait_ms: float = 0.1,
+    m2v_commit_wall_ms: float = 0.7,
+    m2v_cb_lifetime_ms: float = 1.5,
     hid_to_metal_ms: float = 0.2,
     emit_hid: bool = False,
     rp_flags: int = apt.RP_FLAG_GMEM | apt.RP_FLAG_STORE,
@@ -97,11 +102,53 @@ def _emit_simple_frame(
         if emit_hid:
             ev_list.append((_ms_to_tb(t_start_ms + 0.5), 0, apt.EVT_HID_DISPATCH, 0, swap, 0, _ms_to_tb(0.1)))
         t_commit = t_start_ms + 0.5 + hid_to_metal_ms
-        ev_list.append((_ms_to_tb(t_commit), 200, apt.EVT_METAL_COMMIT, 2, swap, 0x100, 1))
-        if wus_ms > 0.0:
-            ev_list.append((_ms_to_tb(t_commit + 0.2 + wus_ms), 200, apt.EVT_METAL_WUS_WAIT, 2, 1, int(wus_ms * 1000), _ms_to_tb(wus_ms)))
-        if m2v_ms > 0.0:
-            ev_list.append((_ms_to_tb(t_commit + 0.3 + m2v_ms), 200, apt.EVT_M2V_ENCODE_DONE, 2, swap, int(m2v_ms * 1000), _ms_to_tb(m2v_ms)))
+        if m2v_split_v2:
+            ev_list.append((
+                _ms_to_tb(t_commit),
+                200,
+                apt.EVT_METAL_COMMIT,
+                apt.M2V_FLAG_COMPOSITOR,
+                swap,
+                0x100,
+                1 | (fence << 32),
+            ))
+            if wus_ms > 0.0:
+                ev_list.append((
+                    _ms_to_tb(t_commit + 0.2 + wus_ms),
+                    200,
+                    apt.EVT_METAL_WUS_WAIT,
+                    apt.M2V_FLAG_COMPOSITOR,
+                    1 | ((swap & 0xFFFF) << 16),
+                    int(wus_ms * 1000),
+                    _ms_to_tb(wus_ms),
+                ))
+            if m2v_ms > 0.0:
+                caller_ms = min(m2v_caller_cpu_ms, m2v_ms)
+                enc_ms = max(0.0, m2v_ms - caller_ms)
+                ev_list.append((
+                    _ms_to_tb(t_commit + 0.3 + m2v_ms),
+                    200,
+                    apt.EVT_M2V_ENCODE_DONE,
+                    apt.M2V_FLAG_SPLIT_V2 | apt.M2V_FLAG_COMPOSITOR,
+                    swap,
+                    fence,
+                    int(round(enc_ms * 1000)) | (int(round(caller_ms * 1000)) << 32),
+                ))
+                ev_list.append((
+                    _ms_to_tb(t_commit + 0.3 + m2v_ms),
+                    200,
+                    apt.EVT_METAL_CPU_DETAIL,
+                    apt.M2V_FLAG_SPLIT_V2 | apt.M2V_FLAG_COMPOSITOR,
+                    swap,
+                    int(round(m2v_cb_lifetime_ms * 1000)),
+                    int(round(m2v_queue_wait_ms * 1000)) | (int(round(m2v_commit_wall_ms * 1000)) << 32),
+                ))
+        else:
+            ev_list.append((_ms_to_tb(t_commit), 200, apt.EVT_METAL_COMMIT, 2, swap, 0x100, 1))
+            if wus_ms > 0.0:
+                ev_list.append((_ms_to_tb(t_commit + 0.2 + wus_ms), 200, apt.EVT_METAL_WUS_WAIT, 2, 1, int(wus_ms * 1000), _ms_to_tb(wus_ms)))
+            if m2v_ms > 0.0:
+                ev_list.append((_ms_to_tb(t_commit + 0.3 + m2v_ms), 200, apt.EVT_M2V_ENCODE_DONE, 2, swap, int(m2v_ms * 1000), _ms_to_tb(m2v_ms)))
         ev_list.append((
             _ms_to_tb(t_end - 0.3),
             200,
@@ -510,6 +557,613 @@ class TestUsbPerfClientReadinessAndSoak(unittest.TestCase):
         fast_cmp = report["variants"]["FAST"]
         self.assertEqual(fast_cmp["verdict"], "IMPROVED")
         self.assertEqual(fast_cmp["regressions"], [])
+
+
+class TestExactCorrelationFairStallsAndNewTelemetry(unittest.TestCase):
+    def test_cross_pid_m2v_isolation_and_exact_fence_correlation(self) -> None:
+        ev_list: list[tuple[int, int, int, int, int, int, int]] = []
+        t = 100.0
+        fence = 1
+        swap = 1
+        ev_list.append((_ms_to_tb(t), 0, apt.EVT_SCENARIO_MARKER, 0, 2, apt.SCENARIO_PHASE_START, 0))
+        t += 5.0
+
+        for i in range(14):
+            t_end = t + 8.33
+            # Compositor PID 200 submits 2 CBs: blur (f_blur) + composite (f_comp)
+            f_blur = fence
+            f_comp = fence + 1
+            f_app = fence + 2
+            fence += 3
+
+            t_rb1 = t + 1.0
+            t_rb2 = t + 3.0
+            t_gpu_done = t_end - 1.0
+
+            # Background app PID 350 submits a heavy long-lived CB during the exact same frame window!
+            ev_list.append((_ms_to_tb(t + 0.8), 350, apt.EVT_METAL_COMMIT, 0, 5000 + i, 0x900, 1 | (f_app << 32)))
+            ev_list.append((_ms_to_tb(t + 1.5), 350, apt.EVT_KMD_SUBMIT_ENTER, 0x002, 5, 1, 1))
+            ev_list.append((_ms_to_tb(t + 1.6), 350, apt.EVT_KMD_RB_WRITE, 0x002, f_app, 1 | (6 << 16), 64 << 32))
+            ev_list.append((_ms_to_tb(t + 2.0), 350, apt.EVT_GPU_EXEC_SPAN, apt.FLAG_GPU_CLK | 0x002, f_app, 19000, _ms_to_gpu(19.0)))
+            ev_list.append((_ms_to_tb(t + 2.1), 350, apt.EVT_METAL_WUS_WAIT, 0, 1 | (((5000 + i) & 0xFFFF) << 16), 25000, _ms_to_tb(25.0)))
+            ev_list.append((_ms_to_tb(t + 2.2), 350, apt.EVT_M2V_ENCODE_DONE, apt.M2V_FLAG_SPLIT_V2, 5000 + i, f_app, 9000 | (6000 << 32)))
+            ev_list.append((_ms_to_tb(t + 2.2), 350, apt.EVT_METAL_CPU_DETAIL, apt.M2V_FLAG_SPLIT_V2, 5000 + i, 85000, 12000 | (15000 << 32)))
+            if i == 0:
+                # Second app PID 410 CB
+                ev_list.append((_ms_to_tb(t + 2.5), 410, apt.EVT_M2V_ENCODE_DONE, apt.M2V_FLAG_SPLIT_V2, 7001, 0, 5000 | (4000 << 32)))
+                ev_list.append((_ms_to_tb(t + 2.5), 410, apt.EVT_METAL_CPU_DETAIL, apt.M2V_FLAG_SPLIT_V2, 7001, 60000, 8000 | (9000 << 32)))
+
+            # Compositor CB 1 (blur): commit + KMD + late-flushed split M2V (0.2ms AFTER DPU_LATCH!)
+            cb1 = swap * 2
+            cb2 = swap * 2 + 1
+            ev_list.append((_ms_to_tb(t + 0.5), 200, apt.EVT_METAL_COMMIT, apt.M2V_FLAG_COMPOSITOR | apt.M2V_FLAG_ASYNC_ENC, cb1, 0x100, 1 | (f_blur << 32)))
+            ev_list.append((_ms_to_tb(t_rb1 - 0.05), 200, apt.EVT_KMD_SUBMIT_ENTER, 0x103, 1 | (1 << 16), 1, 1))
+            ev_list.append((_ms_to_tb(t_rb1), 200, apt.EVT_KMD_RB_WRITE, 0x103, f_blur, 1 | (10 << 16), 128 << 32))
+            ev_list.append((_ms_to_tb(t_rb1 + 1.5), 0, apt.EVT_FENCE_IRQ, apt.FLAG_IRQ_CTX | 1, f_blur, 20, _ms_to_tb(0.02)))
+            ev_list.append((_ms_to_tb(t_rb1 + 12.0), 200, apt.EVT_GPU_EXEC_SPAN, apt.FLAG_GPU_CLK | 0x103, f_blur, 1400, _ms_to_gpu(1.4)))
+            ev_list.append((_ms_to_tb(t_end + 0.2), 200, apt.EVT_M2V_ENCODE_DONE, apt.M2V_FLAG_SPLIT_V2 | apt.M2V_FLAG_COMPOSITOR | apt.M2V_FLAG_ASYNC_ENC, cb1, f_blur, 400 | (200 << 32)))
+            ev_list.append((_ms_to_tb(t_end + 0.2), 200, apt.EVT_METAL_CPU_DETAIL, apt.M2V_FLAG_SPLIT_V2 | apt.M2V_FLAG_COMPOSITOR | apt.M2V_FLAG_ASYNC_ENC, cb1, 1500, 100 | (650 << 32)))
+
+            # Compositor CB 2 (composite): commit + KMD + split M2V + DPU flip/latch targeting f_comp
+            ev_list.append((_ms_to_tb(t + 2.5), 200, apt.EVT_METAL_COMMIT, apt.M2V_FLAG_COMPOSITOR, cb2, 0x100, 1 | (f_comp << 32)))
+            ev_list.append((_ms_to_tb(t_rb2 - 0.05), 200, apt.EVT_KMD_SUBMIT_ENTER, 0x103, 1 | (1 << 16), 1, 1))
+            ev_list.append((_ms_to_tb(t_rb2), 200, apt.EVT_KMD_RB_WRITE, 0x103, f_comp, 1 | (10 << 16), 128 << 32))
+            ev_list.append((_ms_to_tb(t_gpu_done), 0, apt.EVT_FENCE_IRQ, apt.FLAG_IRQ_CTX | 1, f_comp, 20, _ms_to_tb(0.02)))
+            ev_list.append((_ms_to_tb(t_gpu_done + 12.0), 200, apt.EVT_GPU_EXEC_SPAN, apt.FLAG_GPU_CLK | 0x103, f_comp, 1600, _ms_to_gpu(1.6)))
+            ev_list.append((_ms_to_tb(t_rb2 + 0.1), 200, apt.EVT_M2V_ENCODE_DONE, apt.M2V_FLAG_SPLIT_V2 | apt.M2V_FLAG_COMPOSITOR, cb2, f_comp, 500 | (300 << 32)))
+            ev_list.append((_ms_to_tb(t_rb2 + 0.1), 200, apt.EVT_METAL_CPU_DETAIL, apt.M2V_FLAG_SPLIT_V2 | apt.M2V_FLAG_COMPOSITOR, cb2, 1800, 150 | (850 << 32)))
+
+            ev_list.append((_ms_to_tb(t_gpu_done), 0, apt.EVT_DPU_FLIP_SUBMIT, 0x2001, swap, f_comp, 200))
+            ev_list.append((_ms_to_tb(t_end), 0, apt.EVT_DPU_LATCH, 1, swap, swap, 1000))
+            t = t_end
+            swap += 1
+
+        ev_list.append((_ms_to_tb(t + 2.0), 0, apt.EVT_SCENARIO_MARKER, 0, 2, apt.SCENARIO_PHASE_STOP, 0))
+        hdr, evs = apt.parse_prf1_bytes(_pack_prf1(ev_list))
+        summary, frames, _ = apt.analyze_trace(hdr, evs)
+
+        self.assertTrue(summary["validity"]["valid"])
+        self.assertEqual(len(frames), 13)
+        self.assertEqual(summary["header"]["m2v_timing_mode"], "split_v2")
+        for fr in frames:
+            self.assertEqual(fr.cb_count, 2)
+            self.assertTrue(fr.m2v_split_v2)
+            self.assertAlmostEqual(fr.gpu_exec_ms, 3.0, places=2)  # 1.4 + 1.6 (NOT +19.0 app GPU!)
+            self.assertAlmostEqual(fr.metal_encode_cpu_ms, 0.9, places=3)  # 0.4 + 0.5
+            self.assertAlmostEqual(fr.metal_caller_cpu_ms, 0.5, places=3)  # 0.2 + 0.3
+            self.assertAlmostEqual(fr.m2v_encode_ms, 1.2, places=3)  # max(0.4,0.2)[async] + (0.5+0.3)[sync] (NOT +15ms app!)
+            self.assertAlmostEqual(fr.metal_queue_wait_ms, 0.25, places=3)  # 0.1 + 0.15
+            self.assertAlmostEqual(fr.metal_commit_wall_ms, 1.5, places=3)  # 0.65 + 0.85
+            self.assertAlmostEqual(fr.metal_cb_lifetime_ms, 1.8, places=3)  # max(1.5, 1.8) (NOT 85ms!)
+            self.assertEqual(fr.wus_wait_ms, 0.0)  # App PID 350's 25ms WUS excluded!
+
+        mcb = summary["overall"]["metal_cb_stats"]
+        self.assertEqual(mcb["timing_mode"], "split_v2")
+        self.assertEqual(mcb["compositor"]["cb_count"], 28)
+        self.assertEqual(mcb["compositor"]["async_count"], 14)
+        self.assertEqual(mcb["compositor"]["pids"], [200])
+        self.assertEqual(mcb["non_compositor"]["cb_count"], 15)
+        self.assertEqual(mcb["non_compositor"]["pids"], [350, 410])
+        self.assertGreaterEqual(mcb["non_compositor"]["metal_cb_lifetime_ms"]["max"], 84.0)
+        self.assertLess(summary["overall"]["stage_latencies_ms"]["metal_cb_lifetime_ms"]["max"], 3.0)
+        self.assertIn("Metal / M2V Command Buffer Timing", apt.render_markdown(summary))
+
+    def test_legacy_unsplit_m2v_fallback_pid_filtered_and_never_blames_m2v_cpu(self) -> None:
+        ev_list: list[tuple[int, int, int, int, int, int, int]] = []
+        t = 100.0
+        ev_list.append((_ms_to_tb(t), 0, apt.EVT_SCENARIO_MARKER, 0, 1, apt.SCENARIO_PHASE_START, 0))
+        t += 5.0
+        for i in range(14):
+            dt = 8.33
+            gpu = 2.5
+            cb_life = 1.2
+            if i == 4:
+                # 34ms stall with large legacy CB lifetime (18ms) -> MUST NOT blame M2V_ENCODE_CPU!
+                dt = 34.0
+                gpu = 2.5
+                cb_life = 18.0
+            elif i == 8:
+                # 28ms stall with heavy GPU (20ms) and legacy CB lifetime (24ms) -> GPU_EXEC_BOUND!
+                dt = 28.0
+                gpu = 20.0
+                cb_life = 24.0
+            # Inject unrelated background app PID 350 long-lived legacy CB (45ms) in same frame window
+            ev_list.append((_ms_to_tb(t + 1.0), 350, apt.EVT_M2V_ENCODE_DONE, 0, 8000 + i, 45000, _ms_to_tb(45.0)))
+            t = _emit_simple_frame(
+                ev_list,
+                t_start_ms=t,
+                dt_ms=dt,
+                fence=i + 1,
+                swap=i + 1,
+                gpu_ms=gpu,
+                emit_userspace=True,
+                m2v_split_v2=False,
+                m2v_ms=cb_life,
+            )
+        ev_list.append((_ms_to_tb(t + 2.0), 0, apt.EVT_SCENARIO_MARKER, 0, 1, apt.SCENARIO_PHASE_STOP, 0))
+        hdr, evs = apt.parse_prf1_bytes(_pack_prf1(ev_list))
+        summary, frames, _ = apt.analyze_trace(hdr, evs)
+
+        self.assertEqual(summary["header"]["m2v_timing_mode"], "legacy_unsplit")
+        stages = summary["overall"]["stage_latencies_ms"]
+        self.assertEqual(stages["m2v_encode_ms"]["count"], 0)
+        self.assertEqual(stages["metal_cb_lifetime_ms"]["count"], 14)
+        self.assertLess(stages["metal_cb_lifetime_ms"]["max"], 30.0)  # App PID 350's 45ms excluded!
+
+        causes = summary["overall"]["stall_causes"]
+        self.assertNotIn("M2V_ENCODE_CPU", causes)
+        self.assertEqual(causes.get("UNSPLIT_CB_LIFETIME_OR_APP_GAP"), 1, causes)
+        self.assertEqual(causes.get("GPU_EXEC_BOUND"), 1, causes)
+        for fr in frames:
+            self.assertFalse(fr.m2v_split_v2)
+            self.assertEqual(fr.m2v_encode_ms, 0.0)
+            self.assertLess(fr.metal_cb_lifetime_ms, 30.0)
+
+        md = apt.render_markdown(summary)
+        self.assertIn("legacy_unsplit", md)
+
+    def test_fair_dominant_stage_stall_classification(self) -> None:
+        # 1. GPU (12ms) > Metal CPU (5ms) on 20ms frame -> MUST be GPU_EXEC_BOUND, NOT M2V_ENCODE_CPU!
+        c, _ = apt._classify_frame_stall(
+            20.0, 12.0, 0.5, 0.1, 0.0, 5.0, 0.05, 1.5,
+            has_split_v2_m2v=True, has_userspace_events=True,
+        )
+        self.assertEqual(c, "GPU_EXEC_BOUND")
+
+        # 2. GPU (7.0ms) > Metal CPU (6.5ms) on 25ms frame -> smaller CPU must never preempt larger GPU!
+        c, _ = apt._classify_frame_stall(
+            25.0, 7.0, 0.5, 0.1, 0.0, 6.5, 0.05, 1.5,
+            has_split_v2_m2v=True, has_userspace_events=True,
+        )
+        self.assertEqual(c, "GPU_EXEC_BOUND")
+
+        # 3. True split-v2 Metal CPU (12ms) > GPU (5ms) -> M2V_ENCODE_CPU
+        c, _ = apt._classify_frame_stall(
+            22.0, 5.0, 0.5, 0.1, 0.0, 12.0, 0.05, 1.5,
+            has_split_v2_m2v=True, has_userspace_events=True,
+        )
+        self.assertEqual(c, "M2V_ENCODE_CPU")
+
+        # 4. Metal encode queue wait (13ms) dominant -> METAL_ENCODE_QUEUE_WAIT
+        c, _ = apt._classify_frame_stall(
+            24.0, 5.0, 0.5, 0.1, 0.0, 2.0, 0.05, 1.5,
+            metal_queue_wait_ms=13.0, has_split_v2_m2v=True, has_userspace_events=True,
+        )
+        self.assertEqual(c, "METAL_ENCODE_QUEUE_WAIT")
+
+        # 5. GPU (12ms) > WUS wait (8ms) -> GPU_EXEC_BOUND (WUS must not preempt larger GPU!)
+        c, _ = apt._classify_frame_stall(
+            24.0, 12.0, 0.5, 0.1, 8.0, 1.0, 0.05, 1.5,
+            has_split_v2_m2v=True, has_userspace_events=True,
+        )
+        self.assertEqual(c, "GPU_EXEC_BOUND")
+
+        # 6. WUS wait (14ms) > GPU (6ms) -> METAL_WUS_SYNC_WAIT
+        c, _ = apt._classify_frame_stall(
+            24.0, 6.0, 0.5, 0.1, 14.0, 1.0, 0.05, 1.5,
+            has_split_v2_m2v=True, has_userspace_events=True,
+        )
+        self.assertEqual(c, "METAL_WUS_SYNC_WAIT")
+
+        # 7. Legacy unsplit M2V never blames M2V_ENCODE_CPU even if m2v_encode_ms=18ms
+        c_gpu, _ = apt._classify_frame_stall(
+            24.0, 12.0, 0.5, 0.1, 0.0, 18.0, 0.05, 1.5,
+            metal_cb_lifetime_ms=18.0, has_split_v2_m2v=False,
+            has_legacy_unsplit_m2v=True, has_userspace_events=True,
+        )
+        self.assertEqual(c_gpu, "GPU_EXEC_BOUND")
+        c_gap, _ = apt._classify_frame_stall(
+            34.0, 2.0, 0.5, 0.1, 0.0, 18.0, 0.05, 1.0,
+            metal_cb_lifetime_ms=18.0, has_split_v2_m2v=False,
+            has_legacy_unsplit_m2v=True, has_userspace_events=True,
+        )
+        self.assertEqual(c_gap, "UNSPLIT_CB_LIFETIME_OR_APP_GAP")
+
+    def test_inter_gesture_finger_lift_rest_not_active_freeze_vs_real_post_down_freeze(self) -> None:
+        ev_list: list[tuple[int, int, int, int, int, int, int]] = []
+        t = 100.0
+        fence = 1
+        swap = 1
+        ev_list.append((_ms_to_tb(t), 0, apt.EVT_SCENARIO_MARKER, 0, 1, apt.SCENARIO_PHASE_START, 0))
+        t += 5.0
+
+        # Active swipe 1 (6 frames)
+        ev_list.append((_ms_to_tb(t + 0.5), 0, apt.EVT_TOUCH_REPORT, 0, 1, _touch_arg1(1, 1), 1))
+        for i in range(6):
+            if i > 0:
+                ev_list.append((_ms_to_tb(t + 0.5), 0, apt.EVT_TOUCH_REPORT, 0, i + 1, _touch_arg1(1, 2), i + 1))
+            t = _emit_simple_frame(ev_list, t_start_ms=t, dt_ms=8.33, fence=fence, swap=swap)
+            fence += 1
+            swap += 1
+
+        # Case A: Clean finger lift BEFORE gap -> 600ms quiet inter-gesture rest -> new TOUCH_DOWN -> 25ms fast response!
+        # Total dt_ms = 625ms (>500ms), but response after new touch-down is only 25ms -> NOT an active freeze!
+        ev_list.append((_ms_to_tb(t + 1.0), 0, apt.EVT_TOUCH_REPORT, 0, 0, _touch_arg1(0, 3), 50))
+        ev_list.append((_ms_to_tb(t + 600.0), 0, apt.EVT_TOUCH_REPORT, 0, 1, _touch_arg1(1, 1), 51))
+        t = _emit_simple_frame(ev_list, t_start_ms=t, dt_ms=625.0, fence=fence, swap=swap)
+        fence += 1
+        swap += 1
+
+        # Continue active swipe 2 (3 normal frames)
+        for i in range(3):
+            ev_list.append((_ms_to_tb(t + 0.5), 0, apt.EVT_TOUCH_REPORT, 0, i + 1, _touch_arg1(1, 2), 60 + i))
+            t = _emit_simple_frame(ev_list, t_start_ms=t, dt_ms=8.33, fence=fence, swap=swap)
+            fence += 1
+            swap += 1
+
+        # Case B: Finger lifted -> 200ms rest -> new TOUCH_DOWN -> 550ms freeze AFTER new touch-down -> IS an active freeze!
+        ev_list.append((_ms_to_tb(t + 1.0), 0, apt.EVT_TOUCH_REPORT, 0, 0, _touch_arg1(0, 3), 70))
+        ev_list.append((_ms_to_tb(t + 200.0), 0, apt.EVT_TOUCH_REPORT, 0, 1, _touch_arg1(1, 1), 71))
+        t = _emit_simple_frame(ev_list, t_start_ms=t, dt_ms=750.0, fence=fence, swap=swap)
+        fence += 1
+        swap += 1
+
+        # Case C: Genuine mid-drag 640ms freeze while finger stays continuously down -> IS an active freeze!
+        for k in range(1, 60):
+            ev_list.append((_ms_to_tb(t + k * 10.0), 0, apt.EVT_TOUCH_REPORT, 0, k, _touch_arg1(1, 2), 100 + k))
+        t = _emit_simple_frame(ev_list, t_start_ms=t, dt_ms=640.0, fence=fence, swap=swap)
+        fence += 1
+        swap += 1
+
+        # Finish with a few normal frames
+        for i in range(3):
+            ev_list.append((_ms_to_tb(t + 0.5), 0, apt.EVT_TOUCH_REPORT, 0, i + 1, _touch_arg1(1, 2), 200 + i))
+            t = _emit_simple_frame(ev_list, t_start_ms=t, dt_ms=8.33, fence=fence, swap=swap)
+            fence += 1
+            swap += 1
+
+        ev_list.append((_ms_to_tb(t + 2.0), 0, apt.EVT_SCENARIO_MARKER, 0, 1, apt.SCENARIO_PHASE_STOP, 0))
+        hdr, evs = apt.parse_prf1_bytes(_pack_prf1(ev_list))
+        summary, frames, _ = apt.analyze_trace(hdr, evs)
+
+        # Exactly 2 genuine active freezes (Case B 550ms post-down + Case C 640ms mid-drag), NOT Case A (625ms rest)!
+        self.assertEqual(summary["validity"]["active_freeze_count"], 2)
+        hs = summary["scenarios"]["HOME_SWIPE"]
+        self.assertEqual(hs["active_gesture"]["excluded_inter_gesture_pauses"], 1)
+
+        rest_frames = [f for f in frames if 620.0 <= f.frame_time_ms <= 630.0]
+        self.assertEqual(len(rest_frames), 1)
+        self.assertFalse(rest_frames[0].active_freeze)
+        self.assertFalse(rest_frames[0].active_gesture)
+
+        freeze_frames = [f for f in frames if f.active_freeze]
+        self.assertEqual(len(freeze_frames), 2)
+        self.assertEqual(sorted(round(f.frame_time_ms) for f in freeze_frames), [640, 750])
+        self.assertTrue(all(f.active_gesture for f in freeze_frames))
+
+    def test_strict_dpu_latch_validity_gate_and_cross_source_comparison_protection(self) -> None:
+        # Build FENCE_IRQ-only trace (20 events -> 19 frames, 0 DPU_LATCH)
+        fence_evs: list[tuple[int, int, int, int, int, int, int]] = []
+        t = 100.0
+        fence_evs.append((_ms_to_tb(t), 0, apt.EVT_SCENARIO_MARKER, 0, 1, apt.SCENARIO_PHASE_START, 0))
+        t += 5.0
+        for i in range(20):
+            fence_evs.append((_ms_to_tb(t), 0, apt.EVT_FENCE_IRQ, apt.FLAG_IRQ_CTX | 1, i + 1, 50, _ms_to_tb(0.05)))
+            t += 8.33
+        fence_evs.append((_ms_to_tb(t + 2.0), 0, apt.EVT_SCENARIO_MARKER, 0, 1, apt.SCENARIO_PHASE_STOP, 0))
+        hdr_f, evs_f = apt.parse_prf1_bytes(_pack_prf1(fence_evs))
+
+        # Formal acceptance mode (default): MUST be INVALID, yet still compute diagnostic stats!
+        s_formal, _, _ = apt.analyze_trace(hdr_f, evs_f)
+        self.assertEqual(s_formal["header"]["frame_source"], "FENCE_IRQ")
+        self.assertFalse(s_formal["validity"]["valid"])
+        self.assertEqual(s_formal["validity"]["status"], "INVALID")
+        self.assertIn(
+            "non_canonical_frame_source=FENCE_IRQ (formal smoothness acceptance requires DPU_LATCH)",
+            s_formal["validity"]["invalid_reasons"],
+        )
+        self.assertEqual(s_formal["overall"]["frame_count"], 19)
+        self.assertGreater(s_formal["overall"]["fps_avg"], 100.0)
+
+        # Diagnostic opt-in via API and CLI flag --allow-diagnostic-frame-source -> VALID
+        s_diag, _, _ = apt.analyze_trace(hdr_f, evs_f, allow_diagnostic_frame_source=True)
+        self.assertTrue(s_diag["validity"]["valid"])
+        self.assertEqual(s_diag["validity"]["status"], "VALID")
+
+        with tempfile.TemporaryDirectory(prefix="tb376fc-diag-cli-") as td:
+            tdir = Path(td)
+            prf_p = tdir / "fence_only.prf1"
+            json_formal_p = tdir / "formal.json"
+            json_diag_p = tdir / "diag.json"
+            prf_p.write_bytes(_pack_prf1(fence_evs))
+
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(apt.main([str(prf_p), "--json-out", str(json_formal_p)]), 0)
+                self.assertEqual(
+                    apt.main([str(prf_p), "--allow-diagnostic-frame-source", "--json-out", str(json_diag_p)]),
+                    0,
+                )
+            self.assertFalse(json.loads(json_formal_p.read_text(encoding="utf-8"))["validity"]["valid"])
+            self.assertTrue(json.loads(json_diag_p.read_text(encoding="utf-8"))["validity"]["valid"])
+
+        # In compare_ab_runs.py: reject != DPU_LATCH as INVALID and forbid cross-source comparisons
+        dpu_doc = cab._make_synthetic_summary(
+            fps_avg=115.0, fps_1pct=90.0, p50=8.33, p95=9.5, p99=11.0, p99_9=14.0,
+            jank8_pct=3.0, jank16_pct=0.2, jank16_cnt=3, wus_p99=1.0, dpu_p99=1.5, gpu_p99=4.5,
+            frame_source="DPU_LATCH",
+        )
+        flip_doc = cab._make_synthetic_summary(
+            fps_avg=119.0, fps_1pct=105.0, p50=8.33, p95=8.5, p99=9.0, p99_9=10.0,
+            jank8_pct=0.5, jank16_pct=0.0, jank16_cnt=0, wus_p99=0.5, dpu_p99=0.5, gpu_p99=4.0,
+            frame_source="DPU_FLIP_SUBMIT",
+        )
+        fence_doc = cab._make_synthetic_summary(
+            fps_avg=119.5, fps_1pct=110.0, p50=8.33, p95=8.4, p99=8.8, p99_9=9.5,
+            jank8_pct=0.2, jank16_pct=0.0, jank16_cnt=0, wus_p99=0.4, dpu_p99=0.4, gpu_p99=3.8,
+            frame_source="FENCE_IRQ",
+        )
+        rep = cab.compare_variants(
+            {
+                "A": [("a1.json", dpu_doc)],
+                "FLIP_ONLY": [("f1.json", flip_doc)],
+                "FENCE_ONLY": [("g1.json", fence_doc)],
+            },
+            baseline_name="A",
+        )
+        self.assertTrue(rep["any_invalid"])
+        self.assertEqual(rep["variants"]["FLIP_ONLY"]["verdict"], "INVALID")
+        self.assertEqual(rep["variants"]["FENCE_ONLY"]["verdict"], "INVALID")
+        self.assertEqual(rep["variants"]["FLIP_ONLY"]["overall_deltas"], {})
+
+        # Non-canonical baseline raises InvalidBaselineError
+        with self.assertRaises(cab.InvalidBaselineError):
+            cab.compare_variants({"BASE": [("b1.json", flip_doc)], "VAR": [("v1.json", dpu_doc)]}, baseline_name="BASE")
+
+        # Mixed frame_source within baseline raises InvalidBaselineError
+        with self.assertRaises(cab.InvalidBaselineError):
+            cab.compare_variants(
+                {"BASE": [("b1.json", dpu_doc), ("b2.json", flip_doc)], "VAR": [("v1.json", dpu_doc)]},
+                baseline_name="BASE",
+            )
+
+        # Even with allow_diagnostic_frame_source=True, mismatched frame_source comparison is forbidden!
+        rep_mm = cab.compare_variants(
+            {"FLIP_BASE": [("b1.json", flip_doc)], "FENCE_VAR": [("v1.json", fence_doc)]},
+            baseline_name="FLIP_BASE",
+            allow_diagnostic_frame_source=True,
+        )
+        self.assertTrue(rep_mm["any_invalid"])
+        self.assertEqual(rep_mm["variants"]["FENCE_VAR"]["verdict"], "INVALID")
+        self.assertTrue(any("mismatched_frame_source=FENCE_IRQ" in r for r in rep_mm["variants"]["FENCE_VAR"]["invalid_reasons"]))
+
+    def test_top20_gpu_render_passes_and_thermal_telemetry(self) -> None:
+        ev_list: list[tuple[int, int, int, int, int, int, int]] = []
+        t = 100.0
+        ev_list.append((_ms_to_tb(t), 0, apt.EVT_SCENARIO_MARKER, 0, 2, apt.SCENARIO_PHASE_START, 0))
+        t += 5.0
+
+        for i in range(12):
+            t = _emit_simple_frame(ev_list, t_start_ms=t, dt_ms=8.33, fence=i + 1, swap=i + 1)
+
+        # Emit 25 distinct render pass signatures (join via fence=1..12, including late-reaped ts AFTER scenario STOP!)
+        formats = (44, 50, 37, 97, 9, 201)
+        t_after_stop = t + 50.0
+        for g in range(25):
+            fmt = formats[g % len(formats)]
+            mode_flag = apt.RP_FLAG_GMEM if (g % 2 == 0) else apt.RP_FLAG_SYSMEM
+            sig12 = 0x100 + g
+            w, h = (3504, 2190) if g < 5 else (876 + g * 16, 548)
+            # Group 0 is heaviest: 3 instances of 4.0ms = 12.0ms total; others descend cleanly
+            n_inst = 3 if g == 0 else 1
+            dur_ms = 4.0 if g == 0 else (3.5 - g * 0.1)
+            for k in range(n_inst):
+                ev_list.append((
+                    _ms_to_tb(t_after_stop + g * 0.5 + k * 0.1),  # Reaped AFTER SCENARIO_PHASE_STOP!
+                    200,
+                    apt.EVT_RENDER_PASS_GPU_SPAN,
+                    mode_flag | apt.RP_FLAG_STORE | apt.FLAG_GPU_CLK,
+                    (w << 16) | h,
+                    (g % 12) + 1,  # kmdFenceId inside CONTROL_CENTER!
+                    (_ms_to_gpu(dur_ms) & 0xFFFFFF) | (fmt << 24) | ((10 + g) << 32) | ((32 + g) << 44) | (sig12 << 52),
+                ))
+
+        # Emit 4 EVT_THERMAL_SAMPLE records (deci-C)
+        thermal_rows = (
+            (550, 500, 580, 0, 6, 330, 3),
+            (680, 640, 720, 0, 8, 355, 2),
+            (790, 750, 830, 1, 10, 370, 1),
+            (810, 760, 845, 5, 11, 380, 0),
+        )
+        for idx, (cpu_dc, gpu_dc, pk_dc, cap_m, opp, batt_dc, tier) in enumerate(thermal_rows):
+            ev_list.append((
+                _ms_to_tb(110.0 + idx * 20.0),
+                0,
+                apt.EVT_THERMAL_SAMPLE,
+                0,
+                (cpu_dc << 16) | gpu_dc,
+                (pk_dc << 16) | (cap_m << 8) | opp,
+                (batt_dc << 16) | tier,
+            ))
+
+        ev_list.append((_ms_to_tb(t + 2.0), 0, apt.EVT_SCENARIO_MARKER, 0, 2, apt.SCENARIO_PHASE_STOP, 0))
+        hdr, evs = apt.parse_prf1_bytes(_pack_prf1(ev_list))
+        summary, _, _ = apt.analyze_trace(hdr, evs)
+
+        top_rp = summary["top_gpu_render_passes"]
+        self.assertEqual(len(top_rp), 20)
+        self.assertEqual(summary["gpu_render_pass_span_summary"]["unique_groups"], 25)
+        self.assertEqual(summary["gpu_render_pass_span_summary"]["span_count"], 27)
+        # Heaviest group must be rank 1, joined to CONTROL_CENTER via kmdFenceId despite late reap ts!
+        self.assertEqual(top_rp[0]["rank"], 1)
+        self.assertEqual(top_rp[0]["scenario"], "CONTROL_CENTER")
+        self.assertEqual(top_rp[0]["dims"], "3504x2190")
+        self.assertEqual(top_rp[0]["color_fmt_name"], "BGRA8_UNORM")
+        self.assertEqual(top_rp[0]["mode"], "GMEM")
+        self.assertEqual(top_rp[0]["pipeline_sig_hex"], "sig=0x100")
+        self.assertEqual(top_rp[0]["count"], 3)
+        self.assertAlmostEqual(top_rp[0]["total_gpu_ms"], 12.0, places=2)
+        self.assertAlmostEqual(top_rp[0]["mean_gpu_ms"], 4.0, places=2)
+        # Strictly descending total_gpu_ms
+        for a, b in zip(top_rp, top_rp[1:]):
+            self.assertGreaterEqual(a["total_gpu_ms"], b["total_gpu_ms"])
+        fmt_names = {r["color_fmt_name"] for r in top_rp}
+        self.assertTrue({"BGRA8_UNORM", "BGRA8_SRGB", "RGBA8_UNORM", "RGBA16F", "R8_UNORM", "VK_FMT_201"}.issubset(fmt_names))
+
+        thm = summary["thermal_telemetry"]
+        self.assertEqual(thm["samples"], 4)
+        self.assertAlmostEqual(thm["cpu_c_min"], 55.0)
+        self.assertAlmostEqual(thm["cpu_c_max"], 81.0)
+        self.assertAlmostEqual(thm["cpu_c_avg"], 70.75)
+        self.assertAlmostEqual(thm["gpu_c_min"], 50.0)
+        self.assertAlmostEqual(thm["gpu_c_max"], 76.0)
+        self.assertAlmostEqual(thm["peak_c_max"], 84.5)
+        self.assertAlmostEqual(thm["batt_c_min"], 33.0)
+        self.assertAlmostEqual(thm["batt_c_max"], 38.0)
+        self.assertEqual(thm["cap_samples"], 2)
+        self.assertEqual(thm["opp_min"], 6)
+        self.assertEqual(thm["opp_max"], 11)
+        self.assertAlmostEqual(thm["opp_avg"], 8.75)
+
+        md = apt.render_markdown(summary)
+        self.assertIn("## Top-20 Heaviest GPU Render Passes (19.2 MHz HW Timestamps)", md)
+        self.assertIn("`BGRA8_UNORM`", md)
+        self.assertIn("`RGBA16F`", md)
+        self.assertIn("`sig=0x100`", md)
+        self.assertIn("## Thermal Telemetry", md)
+        self.assertIn("84.5 °C", md)
+
+    def test_wait_for_display_ready_rejects_frozen_3_0_0_and_ring_cap_widened(self) -> None:
+        self.assertEqual(upc.PERF_DEFAULT_RING_CAP, 262144)
+
+        # [3, 0, 0] MUST reset consecutive_stable = 0 and NEVER return ready=True!
+        clock = [0.0]
+        frozen_mock = upc.MockTdbgTransport(
+            inject_log_chatter=False,
+            readiness_latch_sequence=[3, 0, 0],
+        )
+        frozen_client = upc.UsbPerfClient(frozen_mock)
+        with self.assertRaises(upc.TdbgProtocolError) as ctx:
+            frozen_client.wait_for_display_ready(
+                timeout_s=3.0,
+                poll_interval_s=1.0,
+                min_flips=2,
+                stable_polls=2,
+                require_dpu_latch=True,
+                sleep_fn=lambda dt: clock.__setitem__(0, clock[0] + dt),
+                monotonic_fn=lambda: clock[0],
+            )
+        self.assertIn("stable_polls=0/2", str(ctx.exception))
+
+        # Recovery [3, 0, 0, 2, 2] -> resets on zeros, passes only after 2 consecutive live windows (poll 5)
+        clock2 = [0.0]
+        rec_mock = upc.MockTdbgTransport(
+            inject_log_chatter=False,
+            readiness_latch_sequence=[3, 0, 0, 2, 2],
+        )
+        res = upc.UsbPerfClient(rec_mock).wait_for_display_ready(
+            timeout_s=10.0,
+            poll_interval_s=1.0,
+            min_flips=2,
+            stable_polls=2,
+            require_dpu_latch=True,
+            sleep_fn=lambda dt: clock2.__setitem__(0, clock2[0] + dt),
+            monotonic_fn=lambda: clock2[0],
+        )
+        self.assertTrue(res["ready"])
+        self.assertEqual(res["polls"], 5)
+        self.assertEqual(res["total_dpu_latches"], 7)
+
+        # Flip-only windows: rejected when require_dpu_latch=True, allowed when require_dpu_latch=False
+        clock3 = [0.0]
+        flip_only_mock = upc.MockTdbgTransport(
+            inject_log_chatter=False,
+            readiness_latch_sequence=[0, 0, 0],
+            readiness_flip_sequence=[3, 3, 3],
+        )
+        with self.assertRaises(upc.TdbgProtocolError):
+            upc.UsbPerfClient(flip_only_mock).wait_for_display_ready(
+                timeout_s=3.0,
+                poll_interval_s=1.0,
+                min_flips=2,
+                stable_polls=2,
+                require_dpu_latch=True,
+                sleep_fn=lambda dt: clock3.__setitem__(0, clock3[0] + dt),
+                monotonic_fn=lambda: clock3[0],
+            )
+
+        clock4 = [0.0]
+        flip_ok_mock = upc.MockTdbgTransport(
+            inject_log_chatter=False,
+            readiness_latch_sequence=[0, 0],
+            readiness_flip_sequence=[3, 3],
+        )
+        res_flip = upc.UsbPerfClient(flip_ok_mock).wait_for_display_ready(
+            timeout_s=5.0,
+            poll_interval_s=1.0,
+            min_flips=2,
+            stable_polls=2,
+            require_dpu_latch=False,
+            sleep_fn=lambda dt: clock4.__setitem__(0, clock4[0] + dt),
+            monotonic_fn=lambda: clock4[0],
+        )
+        self.assertTrue(res_flip["ready"])
+        self.assertEqual(res_flip["polls"], 2)
+
+        # Even with require_dpu_latch=False, flip-only [3, 0, 0] MUST still reset and time out!
+        clock5 = [0.0]
+        flip_frozen_mock = upc.MockTdbgTransport(
+            inject_log_chatter=False,
+            readiness_latch_sequence=[0, 0, 0],
+            readiness_flip_sequence=[3, 0, 0],
+        )
+        with self.assertRaises(upc.TdbgProtocolError) as ctx5:
+            upc.UsbPerfClient(flip_frozen_mock).wait_for_display_ready(
+                timeout_s=3.0,
+                poll_interval_s=1.0,
+                min_flips=2,
+                stable_polls=2,
+                require_dpu_latch=False,
+                sleep_fn=lambda dt: clock5.__setitem__(0, clock5[0] + dt),
+                monotonic_fn=lambda: clock5[0],
+            )
+        self.assertIn("stable_polls=0/2", str(ctx5.exception))
+
+    def test_async_parallel_m2v_critical_path_no_double_count(self) -> None:
+        # Async CB (caller + EncodeThread concurrent) must report critical path max(enc, caller)
+        # instead of summing parallel threads, while preserving individual encode/caller columns.
+        ev_list: list[tuple[int, int, int, int, int, int, int]] = []
+        t = 100.0
+        ev_list.append((_ms_to_tb(t), 0, apt.EVT_SCENARIO_MARKER, 0, 2, apt.SCENARIO_PHASE_START, 0))
+        t += 5.0
+        for i in range(12):
+            fence = i + 1
+            swap = i + 1
+            # Frame interval = 25.0 ms, GPU exec = 14.0 ms (dominant!),
+            # async caller = 9.0 ms, async encode = 7.0 ms -> max=9.0ms (<14.0ms GPU, NOT 16.0ms!)
+            flags_v2_async = apt.M2V_FLAG_SPLIT_V2 | apt.M2V_FLAG_COMPOSITOR | apt.M2V_FLAG_ASYNC_ENC
+            ev_list.append((_ms_to_tb(t + 1.0), 200, apt.EVT_METAL_COMMIT, flags_v2_async, 1000 + i, 0x1234, (fence << 32) | 4))
+            ev_list.append((
+                _ms_to_tb(t + 2.0),
+                200,
+                apt.EVT_M2V_ENCODE_DONE,
+                flags_v2_async,
+                1000 + i,
+                fence,
+                (7000 & 0xFFFFFFFF) | (9000 << 32),  # enc=7.0ms, caller=9.0ms
+            ))
+            ev_list.append((
+                _ms_to_tb(t + 2.0),
+                200,
+                apt.EVT_METAL_CPU_DETAIL,
+                flags_v2_async,
+                1000 + i,
+                10000,  # cb_lifetime = 10.0ms
+                (500 & 0xFFFFFFFF) | (800 << 32),  # qwait=0.5ms, commit_wall=0.8ms
+            ))
+            t = _emit_simple_frame(ev_list, t_start_ms=t, dt_ms=25.0, fence=fence, swap=swap, gpu_ms=14.0)
+        ev_list.append((_ms_to_tb(t + 2.0), 0, apt.EVT_SCENARIO_MARKER, 0, 2, apt.SCENARIO_PHASE_STOP, 0))
+
+        hdr, evs = apt.parse_prf1_bytes(_pack_prf1(ev_list))
+        summary, frames, _ = apt.analyze_trace(hdr, evs)
+        self.assertTrue(summary["validity"]["valid"])
+        self.assertGreaterEqual(len(frames), 10)
+        sample = frames[5]
+        self.assertAlmostEqual(sample.metal_encode_cpu_ms, 7.0, places=3)
+        self.assertAlmostEqual(sample.metal_caller_cpu_ms, 9.0, places=3)
+        # Critical path is max(7.0, 9.0) = 9.0 ms, NOT 7.0 + 9.0 = 16.0 ms!
+        self.assertAlmostEqual(sample.m2v_encode_ms, 9.0, places=3)
+        # Because GPU (14.0 ms) > async M2V critical path (9.0 ms), GPU_EXEC_BOUND must win!
+        self.assertEqual(sample.root_cause, "GPU_EXEC_BOUND")
 
 
 if __name__ == "__main__":

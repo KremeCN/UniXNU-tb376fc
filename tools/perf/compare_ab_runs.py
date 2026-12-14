@@ -33,6 +33,7 @@ sys.dont_write_bytecode = True
 
 SCHEMA_VERSION = 1
 DEFAULT_MIN_FRAMES = 10
+CANONICAL_FRAME_SOURCE = "DPU_LATCH"
 
 
 class InvalidBaselineError(ValueError):
@@ -48,6 +49,11 @@ STAGE_KEYS = (
     "dpu_latch_wait_ms",
     "touch_to_latch_ms",
     "m2v_encode_ms",
+    "metal_encode_cpu_ms",
+    "metal_caller_cpu_ms",
+    "metal_queue_wait_ms",
+    "metal_commit_wall_ms",
+    "metal_cb_lifetime_ms",
     "fence_irq_delay_ms",
 )
 SCENARIO_ORDER = (
@@ -372,12 +378,24 @@ def compare_scope(
     return deltas, regressions, warnings
 
 
+def _extract_frame_source(doc: dict[str, Any]) -> str:
+    hdr = doc.get("header")
+    if isinstance(hdr, dict) and hdr.get("frame_source"):
+        return str(hdr["frame_source"]).strip().upper()
+    val = doc.get("validity")
+    if isinstance(val, dict) and val.get("frame_source"):
+        return str(val["frame_source"]).strip().upper()
+    return "UNKNOWN"
+
+
 def validate_run_summary(
     source: str,
     doc: dict[str, Any],
     *,
     min_frames: int = DEFAULT_MIN_FRAMES,
     required_scenarios: Sequence[str] = (),
+    allow_diagnostic_frame_source: bool = False,
+    expected_frame_source: Optional[str] = None,
 ) -> list[str]:
     """Validate a single PerfTrace summary JSON; return list of failure reasons (empty = VALID)."""
     reasons: list[str] = []
@@ -397,10 +415,22 @@ def validate_run_summary(
             else:
                 _add("validity.status=INVALID")
 
+    frame_source = _extract_frame_source(doc)
+    if frame_source == "NONE":
+        _add("header.frame_source=NONE")
+    elif frame_source != CANONICAL_FRAME_SOURCE and not allow_diagnostic_frame_source:
+        _add(
+            f"non_canonical_frame_source={frame_source} "
+            f"(formal smoothness acceptance requires {CANONICAL_FRAME_SOURCE})"
+        )
+    if expected_frame_source is not None and frame_source != expected_frame_source:
+        _add(
+            f"mismatched_frame_source={frame_source} "
+            f"(baseline uses {expected_frame_source})"
+        )
+
     hdr = doc.get("header")
     if isinstance(hdr, dict):
-        if hdr.get("frame_source") == "NONE":
-            _add("header.frame_source=NONE")
         if "active_duration_s" in hdr:
             try:
                 if float(hdr["active_duration_s"]) <= 0.0:
@@ -469,6 +499,7 @@ def compare_variants(
     drop_regress_abs_pp: float = 0.10,
     drop_8ms_abs_pp: float = 0.25,
     spread_warn_pct: float = 15.0,
+    allow_diagnostic_frame_source: bool = False,
 ) -> dict[str, Any]:
     if not variant_runs:
         raise ValueError("No variant runs supplied")
@@ -480,6 +511,17 @@ def compare_variants(
         raise ValueError(f"Baseline variant '{baseline_name}' not found in {ordered_names}")
     if not variant_runs[baseline_name]:
         raise InvalidBaselineError(f"Baseline variant '{baseline_name}' has zero run JSONs")
+
+    # Enforce uniform frame_source across baseline runs
+    base_frame_sources = sorted(
+        {_extract_frame_source(doc) for _, doc in variant_runs[baseline_name]}
+    )
+    if len(base_frame_sources) > 1:
+        raise InvalidBaselineError(
+            f"Baseline variant '{baseline_name}' has mismatched frame_source values across runs: "
+            + ", ".join(base_frame_sources)
+        )
+    base_frame_source = base_frame_sources[0]
 
     # Determine required named scenarios from baseline runs (excluding UNSCOPED)
     base_named_scenarios_set: set[str] = set()
@@ -496,7 +538,12 @@ def compare_variants(
     baseline_errors: list[str] = []
     for src, doc in variant_runs[baseline_name]:
         reasons = validate_run_summary(
-            src, doc, min_frames=min_frames, required_scenarios=required_scenarios
+            src,
+            doc,
+            min_frames=min_frames,
+            required_scenarios=required_scenarios,
+            allow_diagnostic_frame_source=allow_diagnostic_frame_source,
+            expected_frame_source=base_frame_source,
         )
         if reasons:
             baseline_errors.append(f"{Path(src).name}: {'; '.join(reasons)}")
@@ -524,6 +571,7 @@ def compare_variants(
             raise ValueError(f"Variant '{vname}' has zero run JSONs")
         source_files = [src for src, _ in runs]
         headers = [doc.get("header", {}) for _, doc in runs]
+        v_frame_sources = sorted({_extract_frame_source(doc) for _, doc in runs})
         overall_entries = [doc["overall"] for _, doc in runs if isinstance(doc.get("overall"), dict)]
         if not overall_entries:
             raise ValueError(f"Variant '{vname}' missing 'overall' section in run summaries")
@@ -532,7 +580,12 @@ def compare_variants(
         valid_run_count = 0
         for src, doc in runs:
             reasons = validate_run_summary(
-                src, doc, min_frames=min_frames, required_scenarios=required_scenarios
+                src,
+                doc,
+                min_frames=min_frames,
+                required_scenarios=required_scenarios,
+                allow_diagnostic_frame_source=allow_diagnostic_frame_source,
+                expected_frame_source=base_frame_source,
             )
             if reasons:
                 invalid_runs.append({"source": src, "reasons": reasons})
@@ -555,6 +608,7 @@ def compare_variants(
             "active_duration_s": compute_series_stats([float(h.get("active_duration_s", 0.0)) for h in headers]),
             "idle_excluded_s": compute_series_stats([float(h.get("idle_excluded_s", 0.0)) for h in headers]),
             "any_wrapped": any(bool(h.get("wrapped", False)) for h in headers),
+            "frame_sources": v_frame_sources,
         }
 
         warnings: list[dict[str, Any]] = []
@@ -734,6 +788,7 @@ def compare_variants(
     return {
         "schema_version": SCHEMA_VERSION,
         "baseline": baseline_name,
+        "baseline_frame_source": base_frame_source,
         "required_scenarios": required_scenarios,
         "scenario_names": scenario_names,
         "any_regression": any_regression,
@@ -745,6 +800,7 @@ def compare_variants(
             "drop_regress_abs_pp": drop_regress_abs_pp,
             "drop_8ms_abs_pp": drop_8ms_abs_pp,
             "spread_warn_pct": spread_warn_pct,
+            "require_canonical_frame_source": not allow_diagnostic_frame_source,
         },
         "ranking": ranking,
         "variants": out_variants,
@@ -791,7 +847,8 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"**Ranking (valid no-regression, lowest P99; INVALID last)**: {' > '.join(f'`{v}`' for v in report['ranking'])}"
     )
     lines.append(
-        f"- **Validity & regression gates**: `min_frames >= {th.get('min_frames', DEFAULT_MIN_FRAMES)}`, "
+        f"- **Validity & regression gates**: `frame_source == {report.get('baseline_frame_source', CANONICAL_FRAME_SOURCE)}` "
+        f"(no cross-source comparison), `min_frames >= {th.get('min_frames', DEFAULT_MIN_FRAMES)}`, "
         f"`active_duration_s > 0`, full baseline scenario coverage; "
         f"P99 `> +{th['p99_regress_pct']:.1f}%` OR drop/jank rate "
         f"`> +{th['drop_regress_pct']:.1f}%` (min `+{th['drop_regress_abs_pp']:.2f} pp` for `>16.67ms`, "
@@ -1036,6 +1093,7 @@ def _make_synthetic_summary(
     dropped_ring: int = 0,
     cc_p99_override: Optional[float] = None,
     cc_jank16_override: Optional[float] = None,
+    frame_source: str = CANONICAL_FRAME_SOURCE,
 ) -> dict[str, Any]:
     def mk_scope(sid: int, sname: str, sc_p99: float, sc_j16: float, sc_j16_cnt: int) -> dict[str, Any]:
         return {
@@ -1098,6 +1156,7 @@ def _make_synthetic_summary(
             "wrapped": dropped_ring > 0,
             "timebase_hz": 24_000_000,
             "gpu_clk_hz": 19_200_000,
+            "frame_source": frame_source,
             "trace_duration_s": 62.0,
             "active_duration_s": 60.0,
             "idle_excluded_s": 2.0,
@@ -1354,6 +1413,45 @@ def run_self_test() -> int:
             ])
         assert rc_bad_base == 1
         assert "Baseline variant 'E' is INVALID" in err_buf.getvalue()
+
+        # Non-canonical frame_source (e.g. FENCE_IRQ) MUST be INVALID even with 1400 frames,
+        # and mismatched frame_source comparisons MUST be forbidden!
+        fence_doc = _make_synthetic_summary(
+            fps_avg=119.5, fps_1pct=105.0, p50=8.33, p95=8.5, p99=9.0, p99_9=10.0,
+            jank8_pct=0.5, jank16_pct=0.0, jank16_cnt=0, wus_p99=0.5, dpu_p99=0.5, gpu_p99=4.0,
+            frame_source="FENCE_IRQ",
+        )
+        flip_doc = _make_synthetic_summary(
+            fps_avg=118.0, fps_1pct=98.0, p50=8.33, p95=8.8, p99=9.8, p99_9=11.0,
+            jank8_pct=1.0, jank16_pct=0.05, jank16_cnt=1, wus_p99=0.8, dpu_p99=0.8, gpu_p99=4.5,
+            frame_source="DPU_FLIP_SUBMIT",
+        )
+        rep_nc = compare_variants(
+            {"A": loaded["A"], "FENCE_VAR": [("f1.json", fence_doc)]},
+            baseline_name="A",
+        )
+        assert rep_nc["any_invalid"] is True
+        assert rep_nc["variants"]["FENCE_VAR"]["verdict"] == "INVALID"
+        assert any("non_canonical_frame_source=FENCE_IRQ" in r for r in rep_nc["variants"]["FENCE_VAR"]["invalid_reasons"])
+        assert any("mismatched_frame_source=FENCE_IRQ" in r for r in rep_nc["variants"]["FENCE_VAR"]["invalid_reasons"])
+
+        try:
+            compare_variants(
+                {"FENCE_BASE": [("f1.json", fence_doc)], "B": loaded["B"]},
+                baseline_name="FENCE_BASE",
+            )
+            raise AssertionError("Non-canonical FENCE_IRQ baseline should have failed")
+        except InvalidBaselineError as exc:
+            assert "non_canonical_frame_source=FENCE_IRQ" in str(exc)
+
+        rep_mm = compare_variants(
+            {"FLIP_BASE": [("fl1.json", flip_doc)], "FENCE_VAR": [("fe1.json", fence_doc)]},
+            baseline_name="FLIP_BASE",
+            allow_diagnostic_frame_source=True,
+        )
+        assert rep_mm["any_invalid"] is True
+        assert rep_mm["variants"]["FENCE_VAR"]["verdict"] == "INVALID"
+        assert any("mismatched_frame_source=FENCE_IRQ" in r for r in rep_mm["variants"]["FENCE_VAR"]["invalid_reasons"])
 
     print(
         "[PASS] compare_ab_runs.py --self-test: 3x A/B/C/D/E aggregation, "
