@@ -8,3 +8,4 @@
 0008-a825-cc-multitask-execution-opt.patch
 0009-explicit-linear-exact-height.patch
 0010-autotune-bandwidth-and-small-rp.patch
+0011-cpu-hotpath-lazy-ralloc-and-tiling-cache.patch

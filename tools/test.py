@@ -930,6 +930,20 @@ def _build_registry() -> list[SuiteSpec]:
             env=(("ASAN_OPTIONS", "detect_leaks=0"),),
         ),
         SuiteSpec(
+            name="test_metal_hot_path",
+            subsystem="gpu",
+            kind="test",
+            description="AdrenoMetal OwnerTable, deferred keep, flush coalescer & Turnip tiling cache (7 suites)",
+            extra_flags=("-O2",),
+            pedantic=True,
+            includes=("drivers/gpu/metal",),
+            patch_headers=(
+                ("patches/turnip/0011-cpu-hotpath-lazy-ralloc-and-tiling-cache.patch", "src/freedreno/vulkan/tu_tiling_cache.h"),
+            ),
+            sources=("drivers/gpu/metal/test_metal_hot_path.cpp",),
+            env=(("ASAN_OPTIONS", "detect_leaks=0"),),
+        ),
+        SuiteSpec(
             name="test_gpu_gmem_policy",
             subsystem="gpu",
             kind="test",

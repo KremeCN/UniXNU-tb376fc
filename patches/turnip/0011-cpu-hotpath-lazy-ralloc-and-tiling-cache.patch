@@ -1,0 +1,858 @@
+diff --git a/src/freedreno/vulkan/tu_tiling_cache.h b/src/freedreno/vulkan/tu_tiling_cache.h
+new file mode 100644
+--- /dev/null
++++ b/src/freedreno/vulkan/tu_tiling_cache.h
+@@ -0,0 +1,207 @@
++/*
++ * SPDX-License-Identifier: MIT
++ *
++ * Pure C11/C++17 Turnip CPU hot-path helpers for TB376FC (Adreno 825):
++ *   1. Exact 8-entry tiling configuration cache key & ring lookup for dynamic
++ *      rendering (avoids redundant tile-width search + VSC pipe assignment
++ *      loops across repeated compositor render target sizes and CB resets).
++ *   2. Exact empty-block predicate for tu_emit_subpass_begin_gmem().
++ *   3. Conservative Vulkan-spec-sound redundant graphics pipeline bind guard.
++ */
++
++#ifndef TU_TILING_CACHE_H
++#define TU_TILING_CACHE_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#define TU_TILING_CACHE_SIZE 8u
++
++struct tu_tiling_cache_key {
++   uint32_t width;
++   uint32_t height;
++   uint32_t layers;        /* max(fb->layers, pass->num_views) */
++   uint32_t gmem_pixels;   /* pass->gmem_pixels[gmem_layout] */
++   uint32_t tile_align_w;  /* pass->tile_align_w */
++   uint32_t min_cpp;       /* pass->min_cpp */
++   uint32_t max_tile_w;    /* fb->max_tile_w_constraint */
++   uint32_t max_tile_h;    /* fb->max_tile_h_constraint */
++   uint8_t  has_fdm;       /* pass->has_fdm ? 1u : 0u */
++   uint8_t  gmem_layout;   /* (uint8_t)gmem_layout */
++   uint8_t  divisor;       /* (uint8_t)divisor */
++   uint8_t  rmode;         /* (uint8_t)tu_sheng_render_mode() */
++};
++
++static inline struct tu_tiling_cache_key
++tu_tiling_cache_make_key(uint32_t width,
++                         uint32_t height,
++                         uint32_t layers,
++                         uint32_t gmem_pixels,
++                         uint32_t tile_align_w,
++                         uint32_t min_cpp,
++                         uint32_t max_tile_w,
++                         uint32_t max_tile_h,
++                         bool has_fdm,
++                         uint32_t gmem_layout,
++                         uint32_t divisor,
++                         char rmode)
++{
++   struct tu_tiling_cache_key k;
++   k.width = width;
++   k.height = height;
++   k.layers = layers;
++   k.gmem_pixels = gmem_pixels;
++   k.tile_align_w = tile_align_w;
++   k.min_cpp = min_cpp;
++   k.max_tile_w = max_tile_w;
++   k.max_tile_h = max_tile_h;
++   k.has_fdm = has_fdm ? 1u : 0u;
++   k.gmem_layout = (uint8_t) gmem_layout;
++   k.divisor = (uint8_t) divisor;
++   k.rmode = (uint8_t) rmode;
++   return k;
++}
++
++static inline bool
++tu_tiling_cache_key_equal(const struct tu_tiling_cache_key *a,
++                          const struct tu_tiling_cache_key *b)
++{
++   return a->width == b->width &&
++          a->height == b->height &&
++          a->layers == b->layers &&
++          a->gmem_pixels == b->gmem_pixels &&
++          a->tile_align_w == b->tile_align_w &&
++          a->min_cpp == b->min_cpp &&
++          a->max_tile_w == b->max_tile_w &&
++          a->max_tile_h == b->max_tile_h &&
++          a->has_fdm == b->has_fdm &&
++          a->gmem_layout == b->gmem_layout &&
++          a->divisor == b->divisor &&
++          a->rmode == b->rmode;
++}
++
++/* Returns true iff tu_emit_subpass_begin_gmem() will emit at least one GPU
++ * command inside CP_COND_EXEC(RENDER_MODE_GMEM). On A7xx/A8xx (where
++ * has_generic_clear == true), single-subpass CLEAR/DONT_CARE passes with no
++ * loads or unresolves emit zero body commands, so wrapping an empty
++ * CP_COND_EXEC block can be skipped cleanly. */
++static inline bool
++tu_subpass_begin_gmem_has_work(bool custom_resolve,
++                               uint32_t subpass_idx,
++                               uint32_t unresolve_count,
++                               bool has_any_load,
++                               bool has_generic_clear,
++                               bool has_any_clear)
++{
++   if (custom_resolve)
++      return false;
++   if (subpass_idx != 0u)
++      return true;
++   if (unresolve_count != 0u)
++      return true;
++   if (has_any_load)
++      return true;
++   if (!has_generic_clear && has_any_clear)
++      return true;
++   return false;
++}
++
++/* Exact-height linear RT aware variant: any cleared attachment that bypasses generic
++ * clear (tu_exact_height_bypass_generic_clear(tu_image_no_linear_height4_pad())) MUST
++ * keep the CP_COND_EXEC(RENDER_MODE_GMEM) clear block even when
++ * has_generic_clear == true. */
++static inline bool
++tu_subpass_begin_gmem_has_work_exact_height(bool custom_resolve,
++                                     uint32_t subpass_idx,
++                                     uint32_t unresolve_count,
++                                     bool has_any_load,
++                                     bool has_generic_clear,
++                                     bool has_any_clear,
++                                     bool has_unpadded_clear)
++{
++   if (custom_resolve)
++      return false;
++   if (has_unpadded_clear)
++      return true;
++   return tu_subpass_begin_gmem_has_work(false, subpass_idx, unresolve_count,
++                                         has_any_load, has_generic_clear,
++                                         has_any_clear);
++}
++
++/* Conservative guard for skipping a redundant vkCmdBindPipeline(GRAPHICS) call
++ * within an active render pass when the exact same pipeline is already bound,
++ * draw state / subpass are clean, attachment mask is identical, and no dynamic
++ * state setter overwrote any static state of the pipeline. */
++static inline bool
++tu_can_skip_redundant_gfx_pipeline_bind(const void *bound_pipeline,
++                                        const void *new_pipeline,
++                                        bool has_active_pass,
++                                        bool dirty_draw_state,
++                                        bool dirty_subpass,
++                                        uint32_t bound_rp_attachments,
++                                        uint32_t cur_rp_attachments,
++                                        bool any_static_state_overwritten)
++{
++   return bound_pipeline != NULL &&
++          bound_pipeline == new_pipeline &&
++          has_active_pass &&
++          !dirty_draw_state &&
++          !dirty_subpass &&
++          bound_rp_attachments == cur_rp_attachments &&
++          !any_static_state_overwritten;
++}
++
++/* Returns true iff tu_emit_subpass_begin() may defer tu_set_input_attachments()
++ * until a draw actually binds a fragment shader with dynamic_input_attachments_used != 0
++ * (or vkCmdSetRenderingInputAttachmentIndicesKHR / vkCmdExecuteCommands runs).
++ * Legacy VkRenderPass, secondary CB contents, suspending/resuming chains, custom
++ * resolves, multi-subpass passes, and preempt-latency-tracked CBs always emit eagerly. */
++static inline bool
++tu_can_defer_dynamic_input_attachments(bool is_dynamic_pass,
++                                       uint32_t rendering_flags,
++                                       uint32_t disallow_flags_mask,
++                                       uint32_t subpass_count,
++                                       bool has_custom_resolve,
++                                       bool tracks_preempt_latency)
++{
++   return is_dynamic_pass &&
++          (rendering_flags & disallow_flags_mask) == 0u &&
++          subpass_count == 1u &&
++          !has_custom_resolve &&
++          !tracks_preempt_latency;
++}
++
++/* Per-command-buffer non-atomic accumulator for TU_RP_STAT_* counters.
++ * Eliminates 6-8 seq_cst global atomics per render pass on high-pass-count
++ * compositor CBs (100-148 passes/frame in Control Center), flushing nonzero
++ * deltas once at EndCommandBuffer / reset_cmd_buffer with identical totals. */
++#define TU_RP_COST_LOCAL_COUNT 16u
++
++struct tu_rp_cost_local_batch {
++   uint64_t counts[TU_RP_COST_LOCAL_COUNT];
++   bool dirty;
++};
++
++static inline void
++tu_rp_cost_local_add(struct tu_rp_cost_local_batch *batch,
++                     uint32_t idx,
++                     uint64_t delta)
++{
++   if (delta == 0u || idx >= TU_RP_COST_LOCAL_COUNT)
++      return;
++   batch->counts[idx] += delta;
++   batch->dirty = true;
++}
++
++static inline void
++tu_rp_cost_local_reset(struct tu_rp_cost_local_batch *batch)
++{
++   if (!batch->dirty)
++      return;
++   for (uint32_t i = 0u; i < TU_RP_COST_LOCAL_COUNT; ++i)
++      batch->counts[i] = 0u;
++   batch->dirty = false;
++}
++
++#endif /* TU_TILING_CACHE_H */
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.h b/src/freedreno/vulkan/tu_cmd_buffer.h
+--- a/src/freedreno/vulkan/tu_cmd_buffer.h
++++ b/src/freedreno/vulkan/tu_cmd_buffer.h
+@@ -20,6 +20,13 @@
+ #include "tu_pass.h"
+ #include "tu_pipeline.h"
+ #include "tu_tile_config.h"
++#include "tu_tiling_cache.h"
++
++void
++tu_framebuffer_init_tiling_config_layout(struct tu_framebuffer *fb,
++                                         const struct tu_device *device,
++                                         const struct tu_render_pass *pass,
++                                         int gmem_layout);
+ 
+ enum tu_draw_state_group_id
+ {
+@@ -794,6 +801,19 @@
+    uint8_t tb_perf_fs_blend_en;
+    uint8_t tb_perf_fs_meta_valid;
+ #endif
++   /* TB376FC: Per-command-buffer dynamic tiling cache (survives CB reset for
++    * the same device) and conservative bound graphics pipeline tracker.
++    * Strictly appended at the tail of tu_cmd_buffer to preserve all offsets. */
++   struct {
++      struct tu_tiling_cache_key key;
++      struct tu_tiling_config tiling;
++      bool valid;
++   } tb_tiling_cache[TU_TILING_CACHE_SIZE];
++   uint8_t tb_tiling_cache_next;
++   const struct tu_graphics_pipeline *tb_bound_gfx_pipeline;
++   uint32_t tb_bound_gfx_rp_attachments;
++   bool tb_dynamic_input_att_pending;
++   struct tu_rp_cost_local_batch tb_rp_cost_local;
+ };
+ VK_DEFINE_HANDLE_CASTS(tu_cmd_buffer, vk.base, VkCommandBuffer,
+                        VK_OBJECT_TYPE_COMMAND_BUFFER)
+@@ -988,6 +1008,8 @@
+                               void *state,
+                               unsigned state_size)
+ {
++   if (!cmd->patchpoints_ctx)
++      cmd->patchpoints_ctx = ralloc_context(NULL);
+    void *data = ralloc_size(cmd->patchpoints_ctx, state_size);
+    memcpy(data, state, state_size);
+    assert(cs->writeable);
+diff --git a/src/freedreno/vulkan/tu_util.h b/src/freedreno/vulkan/tu_util.h
+--- a/src/freedreno/vulkan/tu_util.h
++++ b/src/freedreno/vulkan/tu_util.h
+@@ -140,6 +140,12 @@
+                                   const struct tu_device *device,
+                                   const struct tu_render_pass *pass);
+ 
++void
++tu_framebuffer_init_tiling_config_layout(struct tu_framebuffer *fb,
++                                         const struct tu_device *device,
++                                         const struct tu_render_pass *pass,
++                                         int gmem_layout);
++
+ const struct tu_tiling_config *
+ tu_framebuffer_get_tiling_config(struct tu_framebuffer *fb,
+                                  const struct tu_device *device,
+diff --git a/src/freedreno/vulkan/tu_util.cc b/src/freedreno/vulkan/tu_util.cc
+--- a/src/freedreno/vulkan/tu_util.cc
++++ b/src/freedreno/vulkan/tu_util.cc
+@@ -528,6 +528,34 @@
+ }
+ 
+ void
++tu_framebuffer_init_tiling_config_layout(struct tu_framebuffer *fb,
++                                         const struct tu_device *device,
++                                         const struct tu_render_pass *pass,
++                                         int gmem_layout)
++{
++   struct tu_tiling_config *tiling = &fb->tiling[gmem_layout];
++   tu_tiling_config_update_tile_layout(fb, device, pass,
++                                       (enum tu_gmem_layout) gmem_layout);
++   if (!tiling->possible)
++      return;
++
++   struct tu_vsc_config *vsc = &tiling->vsc;
++   tu_tiling_config_update_pipe_layout(vsc, device, pass->has_fdm);
++   tu_tiling_config_update_binning(vsc, device);
++   tu_tiling_config_update_pipes(vsc, device);
++
++   if (pass->has_fdm) {
++      struct tu_vsc_config *fdm_offset_vsc = &tiling->fdm_offset_vsc;
++      fdm_offset_vsc->tile_count = (VkExtent2D) {
++         vsc->tile_count.width + 1, vsc->tile_count.height + 1
++      };
++      tu_tiling_config_update_pipe_layout(fdm_offset_vsc, device, true);
++      tu_tiling_config_update_binning(fdm_offset_vsc, device);
++      tu_tiling_config_update_pipes(fdm_offset_vsc, device);
++   }
++}
++
++void
+ tu_framebuffer_init_tiling_config(struct tu_framebuffer *fb,
+                                   const struct tu_device *device,
+                                   const struct tu_render_pass *pass)
+@@ -541,25 +569,7 @@
+          *tiling = fb->tiling[TU_GMEM_LAYOUT_FULL];
+          continue;
+       }
+-      tu_tiling_config_update_tile_layout(fb, device, pass,
+-                                          (enum tu_gmem_layout) gmem_layout);
+-      if (!tiling->possible)
+-         continue;
+-
+-      struct tu_vsc_config *vsc = &tiling->vsc;
+-      tu_tiling_config_update_pipe_layout(vsc, device, pass->has_fdm);
+-      tu_tiling_config_update_binning(vsc, device);
+-      tu_tiling_config_update_pipes(vsc, device);
+-
+-      if (pass->has_fdm) {
+-         struct tu_vsc_config *fdm_offset_vsc = &tiling->fdm_offset_vsc;
+-         fdm_offset_vsc->tile_count = (VkExtent2D) {
+-            vsc->tile_count.width + 1, vsc->tile_count.height + 1
+-         };
+-         tu_tiling_config_update_pipe_layout(fdm_offset_vsc, device, true);
+-         tu_tiling_config_update_binning(fdm_offset_vsc, device);
+-         tu_tiling_config_update_pipes(fdm_offset_vsc, device);
+-      }
++      tu_framebuffer_init_tiling_config_layout(fb, device, pass, gmem_layout);
+    }
+ 
+    fb->initd_divisor = 1;
+diff --git a/src/freedreno/vulkan/tu_pass.cc b/src/freedreno/vulkan/tu_pass.cc
+--- a/src/freedreno/vulkan/tu_pass.cc
++++ b/src/freedreno/vulkan/tu_pass.cc
+@@ -1458,8 +1458,10 @@
+    struct tu_subpass *subpass = &cmd_buffer->dynamic_subpasses[0];
+    struct tu_subpass *resolve_subpass = &cmd_buffer->dynamic_subpasses[1];
+    const VkMultisampledRenderToSingleSampledInfoEXT *msrtss =
+-      vk_find_struct_const(info->pNext,
+-                           MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_INFO_EXT);
++      info->pNext
++         ? vk_find_struct_const(info->pNext,
++                                MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_INFO_EXT)
++         : NULL;
+ 
+    *pass = {};
+    *subpass = {};
+@@ -1510,8 +1512,10 @@
+     * tu_render_pass_patch_input_gmem(). Initialize this for all possible
+     * attachments now so we don't have to update it later.
+     */
+-   for (unsigned i = 0; i < ARRAY_SIZE(cmd_buffer->dynamic_input_attachments);
+-        i++) {
++   const unsigned input_init_count =
++      MIN2(subpass->input_count,
++           (uint32_t) ARRAY_SIZE(cmd_buffer->dynamic_input_attachments));
++   for (unsigned i = 0; i < input_init_count; i++) {
+       subpass->input_attachments[i].patch_input_gmem = true;
+    }
+ 
+@@ -1727,8 +1731,10 @@
+    pass->user_attachment_count = a;
+ 
+    const VkRenderingFragmentDensityMapAttachmentInfoEXT *fdm_info =
+-      vk_find_struct_const(info->pNext,
+-                           RENDERING_FRAGMENT_DENSITY_MAP_ATTACHMENT_INFO_EXT);
++      info->pNext
++         ? vk_find_struct_const(info->pNext,
++                                RENDERING_FRAGMENT_DENSITY_MAP_ATTACHMENT_INFO_EXT)
++         : NULL;
+    if (fdm_info && fdm_info->imageView != VK_NULL_HANDLE &&
+        !tu_render_pass_disable_fdm(device, pass)) {
+       VK_FROM_HANDLE(tu_image_view, view, fdm_info->imageView);
+@@ -1750,8 +1756,10 @@
+    }
+ 
+    const VkRenderingFragmentShadingRateAttachmentInfoKHR *fsr_info =
+-      vk_find_struct_const(info->pNext,
+-                           RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_INFO_KHR);
++      info->pNext
++         ? vk_find_struct_const(info->pNext,
++                                RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_INFO_KHR)
++         : NULL;
+    if (fsr_info && fsr_info->imageView != VK_NULL_HANDLE) {
+       VK_FROM_HANDLE(tu_image_view, view, fsr_info->imageView);
+ 
+diff --git a/src/freedreno/vulkan/tu_clear_blit.cc b/src/freedreno/vulkan/tu_clear_blit.cc
+--- a/src/freedreno/vulkan/tu_clear_blit.cc
++++ b/src/freedreno/vulkan/tu_clear_blit.cc
+@@ -6421,8 +6421,56 @@
+ 
+    cmd->state.gmem_layout_divisor = cmd->device->autotune->get_tile_size_divisor(cmd);
+ 
+-   cmd->state.tiling = tu_framebuffer_get_tiling_config(cmd->state.framebuffer, cmd->device, cmd->state.pass,
+-                                                        cmd->state.gmem_layout, cmd->state.gmem_layout_divisor);
++   if (cmd->state.framebuffer == &cmd->dynamic_framebuffer) {
++      struct tu_framebuffer *fb = cmd->state.framebuffer;
++      const struct tu_render_pass *pass = cmd->state.pass;
++      const int layout = cmd->state.gmem_layout;
++      const uint32_t divisor = cmd->state.gmem_layout_divisor;
++      const struct tu_tiling_cache_key key = tu_tiling_cache_make_key(
++         fb->width,
++         fb->height,
++         MAX2(fb->layers, pass->num_views),
++         pass->gmem_pixels[layout],
++         pass->tile_align_w,
++         pass->min_cpp,
++         fb->max_tile_w_constraint,
++         fb->max_tile_h_constraint,
++         pass->has_fdm,
++         (uint32_t) layout,
++         divisor,
++         tu_sheng_render_mode());
++      struct tu_tiling_config *slot =
++         &fb->tiling[(TU_GMEM_LAYOUT_COUNT * (divisor - 1)) + layout];
++      bool hit = false;
++      for (unsigned i = 0; i < TU_TILING_CACHE_SIZE; ++i) {
++         if (cmd->tb_tiling_cache[i].valid &&
++             tu_tiling_cache_key_equal(&cmd->tb_tiling_cache[i].key, &key)) {
++            *slot = cmd->tb_tiling_cache[i].tiling;
++            fb->initd_divisor = divisor;
++            cmd->state.tiling = slot;
++            hit = true;
++            break;
++         }
++      }
++      if (!hit) {
++         tu_framebuffer_init_tiling_config_layout(fb, cmd->device, pass, layout);
++         fb->initd_divisor = 1;
++         const struct tu_tiling_config *res = tu_framebuffer_get_tiling_config(
++            fb, cmd->device, pass, layout, divisor);
++         const uint8_t idx =
++            (uint8_t) (cmd->tb_tiling_cache_next & (TU_TILING_CACHE_SIZE - 1u));
++         cmd->tb_tiling_cache[idx].key = key;
++         cmd->tb_tiling_cache[idx].tiling = *res;
++         cmd->tb_tiling_cache[idx].valid = true;
++         cmd->tb_tiling_cache_next =
++            (uint8_t) ((idx + 1u) & (TU_TILING_CACHE_SIZE - 1u));
++         cmd->state.tiling = res;
++      }
++   } else {
++      cmd->state.tiling = tu_framebuffer_get_tiling_config(
++         cmd->state.framebuffer, cmd->device, cmd->state.pass,
++         cmd->state.gmem_layout, cmd->state.gmem_layout_divisor);
++   }
+ }
+ 
+ struct apply_store_coords_state {
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -2263,6 +2263,8 @@
+    tu_cs_emit(cs, CP_SET_DRAW_STATE__2_ADDR_HI(0));
+ 
+    cmd->state.dirty |= TU_CMD_DIRTY_DRAW_STATE;
++   cmd->tb_bound_gfx_pipeline = NULL;
++   cmd->tb_bound_gfx_rp_attachments = 0u;
+ }
+ 
+ template <chip CHIP>
+@@ -3107,6 +3109,18 @@
+                          tu_emit_input_attachments<CHIP>(cmd, subpass, false));
+ }
+ 
++template <chip CHIP>
++static void
++tu_flush_pending_input_attachments(struct tu_cmd_buffer *cmd)
++{
++   if (!cmd->tb_dynamic_input_att_pending)
++      return;
++   if (cmd->state.pass && cmd->state.subpass)
++      tu_set_input_attachments<CHIP>(cmd, cmd->state.subpass);
++   cmd->tb_dynamic_input_att_pending = false;
++}
++TU_GENX(tu_flush_pending_input_attachments);
++
+ static void
+ tu_trace_start_render_pass(struct tu_cmd_buffer *cmd)
+ {
+@@ -4713,6 +4727,23 @@
+ 
+ /* Always-on lock-free render-pass cost counters (zero locks, zero GPU timestamps). */
+ static uint64_t tu_render_pass_cost_counts[TU_RP_STAT_COUNT];
++static_assert(TU_RP_STAT_COUNT == TU_RP_COST_LOCAL_COUNT,
++              "tu_rp_cost_local_batch size must match TU_RP_STAT_COUNT");
++
++static inline void
++tu_flush_rp_cost_local(struct tu_cmd_buffer *cmd)
++{
++   if (!cmd->tb_rp_cost_local.dirty)
++      return;
++   for (uint32_t i = 0u; i < TU_RP_STAT_COUNT; ++i) {
++      const uint64_t v = cmd->tb_rp_cost_local.counts[i];
++      if (v) {
++         p_atomic_add(&tu_render_pass_cost_counts[i], v);
++         cmd->tb_rp_cost_local.counts[i] = 0u;
++      }
++   }
++   cmd->tb_rp_cost_local.dirty = false;
++}
+ 
+ void
+ tu_render_pass_cost_note_nobin_sysmem(void)
+@@ -4727,15 +4758,15 @@
+    if (!pass)
+       return 0ull;
+ 
+-   p_atomic_inc(&tu_render_pass_cost_counts[TU_RP_STAT_PASSES_TOTAL]);
++   tu_rp_cost_local_add(&cmd->tb_rp_cost_local, TU_RP_STAT_PASSES_TOTAL, 1u);
+    if (!sysmem) {
+-      p_atomic_inc(&tu_render_pass_cost_counts[TU_RP_STAT_PASSES_GMEM]);
++      tu_rp_cost_local_add(&cmd->tb_rp_cost_local, TU_RP_STAT_PASSES_GMEM, 1u);
+    } else {
+       const char *reason = cmd->state.rp.gmem_disable_reason;
+       if (reason && strcmp(reason, "Autotune selected sysmem") == 0)
+-         p_atomic_inc(&tu_render_pass_cost_counts[TU_RP_STAT_PASSES_SYSMEM_AUTOTUNE]);
++         tu_rp_cost_local_add(&cmd->tb_rp_cost_local, TU_RP_STAT_PASSES_SYSMEM_AUTOTUNE, 1u);
+       else
+-         p_atomic_inc(&tu_render_pass_cost_counts[TU_RP_STAT_PASSES_SYSMEM_FORCED]);
++         tu_rp_cost_local_add(&cmd->tb_rp_cost_local, TU_RP_STAT_PASSES_SYSMEM_FORCED, 1u);
+    }
+ 
+    uint64_t pass_pixels = 0;
+@@ -4786,21 +4817,14 @@
+    }
+ 
+    if (!sysmem && has_transient_unbacked)
+-      p_atomic_inc(&tu_render_pass_cost_counts[TU_RP_STAT_PASSES_GMEM_TRANSIENT]);
+-   if (ubwc_cnt)
+-      p_atomic_add(&tu_render_pass_cost_counts[TU_RP_STAT_RT_ATT_UBWC], ubwc_cnt);
+-   if (tiled_no_ubwc_cnt)
+-      p_atomic_add(&tu_render_pass_cost_counts[TU_RP_STAT_RT_ATT_TILED_NO_UBWC], tiled_no_ubwc_cnt);
+-   if (linear_cnt)
+-      p_atomic_add(&tu_render_pass_cost_counts[TU_RP_STAT_RT_ATT_LINEAR], linear_cnt);
+-   if (loads_cnt)
+-      p_atomic_add(&tu_render_pass_cost_counts[TU_RP_STAT_ATT_LOADS], loads_cnt);
+-   if (clears_cnt)
+-      p_atomic_add(&tu_render_pass_cost_counts[TU_RP_STAT_ATT_CLEARS], clears_cnt);
+-   if (stores_cnt)
+-      p_atomic_add(&tu_render_pass_cost_counts[TU_RP_STAT_ATT_STORES], stores_cnt);
+-   if (resolves_cnt)
+-      p_atomic_add(&tu_render_pass_cost_counts[TU_RP_STAT_ATT_RESOLVES], resolves_cnt);
++      tu_rp_cost_local_add(&cmd->tb_rp_cost_local, TU_RP_STAT_PASSES_GMEM_TRANSIENT, 1u);
++   tu_rp_cost_local_add(&cmd->tb_rp_cost_local, TU_RP_STAT_RT_ATT_UBWC, ubwc_cnt);
++   tu_rp_cost_local_add(&cmd->tb_rp_cost_local, TU_RP_STAT_RT_ATT_TILED_NO_UBWC, tiled_no_ubwc_cnt);
++   tu_rp_cost_local_add(&cmd->tb_rp_cost_local, TU_RP_STAT_RT_ATT_LINEAR, linear_cnt);
++   tu_rp_cost_local_add(&cmd->tb_rp_cost_local, TU_RP_STAT_ATT_LOADS, loads_cnt);
++   tu_rp_cost_local_add(&cmd->tb_rp_cost_local, TU_RP_STAT_ATT_CLEARS, clears_cnt);
++   tu_rp_cost_local_add(&cmd->tb_rp_cost_local, TU_RP_STAT_ATT_STORES, stores_cnt);
++   tu_rp_cost_local_add(&cmd->tb_rp_cost_local, TU_RP_STAT_ATT_RESOLVES, resolves_cnt);
+ 
+    uint32_t total_tiles = 0;
+    uint32_t effective_tiles = 0;
+@@ -4861,8 +4885,8 @@
+          cull_active, cx1, cy1, cx2, cy2);
+ 
+       if (!hw_bin && effective_tiles > 0 && cmd->state.rp.drawcall_count > 0) {
+-         p_atomic_add(&tu_render_pass_cost_counts[TU_RP_STAT_NOBIN_TILE_DRAWS],
+-                      (uint64_t)effective_tiles * cmd->state.rp.drawcall_count);
++         tu_rp_cost_local_add(&cmd->tb_rp_cost_local, TU_RP_STAT_NOBIN_TILE_DRAWS,
++                              (uint64_t)effective_tiles * cmd->state.rp.drawcall_count);
+       }
+    }
+ 
+@@ -4877,8 +4901,7 @@
+       .sysmem = sysmem,
+    };
+    const uint64_t est_bytes = tu_gmem_policy_estimate_pass_dram_bytes(&cost_in);
+-   if (est_bytes)
+-      p_atomic_add(&tu_render_pass_cost_counts[TU_RP_STAT_EST_DRAM_BYTES], est_bytes);
++   tu_rp_cost_local_add(&cmd->tb_rp_cost_local, TU_RP_STAT_EST_DRAM_BYTES, est_bytes);
+ 
+    uint64_t perf_ts_iova = 0ull;
+ #ifdef __APPLE__
+@@ -5103,8 +5126,13 @@
+ 
+    /* Patchpoints have been executed */
+    util_dynarray_clear(&cmd_buffer->fdm_bin_patchpoints);
+-   ralloc_free(cmd_buffer->patchpoints_ctx);
+-   cmd_buffer->patchpoints_ctx = NULL;
++   if (cmd_buffer->patchpoints_ctx) {
++      ralloc_free(cmd_buffer->patchpoints_ctx);
++      cmd_buffer->patchpoints_ctx = NULL;
++   }
++   cmd_buffer->tb_bound_gfx_pipeline = NULL;
++   cmd_buffer->tb_bound_gfx_rp_attachments = 0u;
++   cmd_buffer->tb_dynamic_input_att_pending = false;
+ 
+    /* Discard RP trace contents */
+    u_trace_disable_event_range(cmd_buffer->trace_renderpass_start,
+@@ -5335,10 +5363,18 @@
+    cmd_buffer->tb_perf_fs_meta_valid = 0u;
+ #endif
+ 
+-   ralloc_free(cmd_buffer->patchpoints_ctx);
+-   ralloc_free(cmd_buffer->pre_chain.patchpoints_ctx);
+-   cmd_buffer->patchpoints_ctx = NULL;
+-   cmd_buffer->pre_chain.patchpoints_ctx = NULL;
++   if (cmd_buffer->patchpoints_ctx) {
++      ralloc_free(cmd_buffer->patchpoints_ctx);
++      cmd_buffer->patchpoints_ctx = NULL;
++   }
++   if (cmd_buffer->pre_chain.patchpoints_ctx) {
++      ralloc_free(cmd_buffer->pre_chain.patchpoints_ctx);
++      cmd_buffer->pre_chain.patchpoints_ctx = NULL;
++   }
++   tu_flush_rp_cost_local(cmd_buffer);
++   cmd_buffer->tb_bound_gfx_pipeline = NULL;
++   cmd_buffer->tb_bound_gfx_rp_attachments = 0u;
++   cmd_buffer->tb_dynamic_input_att_pending = false;
+    util_dynarray_clear(&cmd_buffer->fdm_bin_patchpoints);
+    util_dynarray_clear(&cmd_buffer->pre_chain.fdm_bin_patchpoints);
+    util_dynarray_clear(&cmd_buffer->vis_stream_patchpoints);
+@@ -5399,6 +5435,10 @@
+    cmd_buffer->vk.dynamic_graphics_state.ms.sample_locations = &cmd_buffer->state.sl;
+    cmd_buffer->state.index_size = 0xff; /* dirty restart index */
+    cmd_buffer->state.gmem_layout = TU_GMEM_LAYOUT_COUNT; /* dirty value */
++   tu_flush_rp_cost_local(cmd_buffer);
++   cmd_buffer->tb_bound_gfx_pipeline = NULL;
++   cmd_buffer->tb_bound_gfx_rp_attachments = 0u;
++   cmd_buffer->tb_dynamic_input_att_pending = false;
+ 
+    tu_cache_init(&cmd_buffer->state.cache);
+    tu_cache_init(&cmd_buffer->state.renderpass_cache);
+@@ -5527,7 +5567,7 @@
+                                         cmd_buffer->state.subpass->color_count);
+          cmd_buffer->state.dirty |= TU_CMD_DIRTY_SUBPASS;
+ 
+-         cmd_buffer->patchpoints_ctx = ralloc_context(NULL);
++         /* patchpoints_ctx is lazily allocated in _tu_create_fdm_bin_patchpoint(). */
+ 
+          /* We can't set the gmem layout here, because the state.pass only has
+           * to be compatible (same formats/sample counts) with the primary's
+@@ -6409,6 +6449,8 @@
+    if (TU_DEBUG_START(CHECK_CMD_BUFFER_STATUS))
+       tu_cmd_buffer_status_gpu_write(cmd_buffer, TU_CMD_BUFFER_STATUS_IDLE);
+ 
++   tu_flush_rp_cost_local(cmd_buffer);
++
+    tu_cs_end(&cmd_buffer->cs);
+    tu_cs_end(&cmd_buffer->draw_cs);
+    tu_cs_end(&cmd_buffer->draw_epilogue_cs);
+@@ -6526,6 +6568,8 @@
+    VK_FROM_HANDLE(tu_pipeline, pipeline, _pipeline);
+ 
+    if (pipelineBindPoint == VK_PIPELINE_BIND_POINT_COMPUTE) {
++      cmd->tb_bound_gfx_pipeline = NULL;
++      cmd->tb_bound_gfx_rp_attachments = 0u;
+       cmd->state.shaders[MESA_SHADER_COMPUTE] =
+          pipeline->shaders[MESA_SHADER_COMPUTE];
+       tu_cs_emit_state_ib(&cmd->cs,
+@@ -6537,6 +6581,32 @@
+    assert(pipelineBindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS);
+ 
+    struct tu_graphics_pipeline *gfx_pipeline = tu_pipeline_to_graphics(pipeline);
++   if (cmd->tb_bound_gfx_pipeline == gfx_pipeline) {
++      bool any_static_overwritten = false;
++      for (unsigned w = 0; w < BITSET_WORDS(MESA_VK_DYNAMIC_GRAPHICS_STATE_ENUM_MAX); ++w) {
++         if (cmd->vk.dynamic_graphics_state.set[w] & pipeline->static_state_mask[w]) {
++            any_static_overwritten = true;
++            break;
++         }
++      }
++      if (tu_can_skip_redundant_gfx_pipeline_bind(
++             cmd->tb_bound_gfx_pipeline,
++             gfx_pipeline,
++             cmd->state.pass != NULL,
++             (cmd->state.dirty & TU_CMD_DIRTY_DRAW_STATE) != 0,
++             (cmd->state.dirty & TU_CMD_DIRTY_SUBPASS) != 0,
++             cmd->tb_bound_gfx_rp_attachments,
++             cmd->state.pass ? cmd->state.vk_rp.attachments : 0u,
++             any_static_overwritten)) {
++         /* Restore any pipeline 'keep' static dynamic-state bits omitted from
++          * pipeline->static_state_mask (e.g. DS_*, VI_BINDINGS_VALID,
++          * RS_LINE_MODE) if modified dynamically; no-op when values match.
++          */
++         vk_cmd_set_dynamic_graphics_state(&cmd->vk,
++                                           &gfx_pipeline->dynamic_state);
++         return;
++      }
++   }
+    cmd->state.dirty |= TU_CMD_DIRTY_DESC_SETS | TU_CMD_DIRTY_SHADER_CONSTS |
+                        TU_CMD_DIRTY_VS_PARAMS | TU_CMD_DIRTY_PROGRAM;
+ 
+@@ -6680,6 +6750,10 @@
+       cmd->state.dirty |= TU_CMD_DIRTY_RAST_ORDER;
+       cmd->state.raster_order_attachment_access_valid = true;
+    }
++
++   cmd->tb_bound_gfx_pipeline = cmd->state.pass ? gfx_pipeline : NULL;
++   cmd->tb_bound_gfx_rp_attachments =
++      cmd->state.pass ? cmd->state.vk_rp.attachments : 0u;
+ }
+ 
+ void
+@@ -7376,6 +7450,10 @@
+    VkResult result;
+ 
+    assert(commandBufferCount > 0);
++   cmd->tb_bound_gfx_pipeline = NULL;
++   cmd->tb_bound_gfx_rp_attachments = 0u;
++   if (unlikely(cmd->tb_dynamic_input_att_pending))
++      TU_CALLX(cmd->device, tu_flush_pending_input_attachments)(cmd);
+ 
+    /* Emit any pending flushes. */
+    if (cmd->state.pass) {
+@@ -7677,6 +7755,32 @@
+    if (subpass->custom_resolve)
+       return;
+ 
++   const bool has_generic_clear =
++      cmd->device->physical_device->info->props.has_generic_clear;
++   bool has_any_load = false;
++   bool has_any_clear = false;
++   bool has_unpadded_clear = false;
++   for (uint32_t i = 0; i < cmd->state.pass->attachment_count; ++i) {
++      const struct tu_render_pass_attachment *att = &cmd->state.pass->attachments[i];
++      if (att->first_subpass_idx != subpass_idx)
++         continue;
++      if (att->load || att->load_stencil)
++         has_any_load = true;
++      if (att->clear_mask) {
++         if (!has_generic_clear)
++            has_any_clear = true;
++         else if (cmd->state.attachments[i] &&
++                  tu_exact_height_bypass_generic_clear(
++                     tu_image_no_linear_height4_pad(cmd->state.attachments[i]->image)))
++            has_unpadded_clear = true;
++      }
++   }
++   if (!tu_subpass_begin_gmem_has_work_exact_height(false, subpass_idx,
++                                             cmd->state.subpass->unresolve_count,
++                                             has_any_load, has_generic_clear,
++                                             has_any_clear, has_unpadded_clear))
++      return;
++
+    /* If we might choose to bin, then put the loads under a check for geometry
+     * having been binned to this tile.  If we don't choose to bin in the end,
+     * then we will have manually set those registers to say geometry is present.
+@@ -7744,8 +7848,6 @@
+                                     cond_load_allowed, true);
+    }
+ 
+-   const bool has_generic_clear =
+-      cmd->device->physical_device->info->props.has_generic_clear;
+    /* Emit gmem clears that are first used in this subpass (also covering any
+     * no_linear_height4_pad attachment skipped by tu7_emit_subpass_clear when
+     * exact-height linear RT GMEM (TU_EXPLICIT_LINEAR_EXACT_HEIGHT_RT_GMEM=1) is active). */
+@@ -8000,7 +8102,7 @@
+  */
+ template <chip CHIP>
+ static void
+-tu_emit_subpass_begin(struct tu_cmd_buffer *cmd)
++tu_emit_subpass_begin(struct tu_cmd_buffer *cmd, bool defer_input_att = false)
+ {
+    struct tu_resolve_group resolve_group = {};
+ 
+@@ -8021,7 +8123,12 @@
+       tu7_emit_subpass_shading_rate<CHIP>(cmd, cmd->state.subpass, &cmd->draw_cs);
+    }
+ 
+-   tu_set_input_attachments<CHIP>(cmd, cmd->state.subpass);
++   if (defer_input_att) {
++      cmd->tb_dynamic_input_att_pending = true;
++   } else {
++      tu_set_input_attachments<CHIP>(cmd, cmd->state.subpass);
++      cmd->tb_dynamic_input_att_pending = false;
++   }
+ 
+    vk_cmd_set_cb_attachment_count(&cmd->vk, cmd->state.subpass->color_count);
+ 
+@@ -8034,8 +8141,10 @@
+                    const void *pNext)
+ {
+    const struct VkMultiviewPerViewRenderAreasRenderPassBeginInfoQCOM *info =
+-      vk_find_struct_const(pNext,
+-                           MULTIVIEW_PER_VIEW_RENDER_AREAS_RENDER_PASS_BEGIN_INFO_QCOM);
++      pNext
++         ? vk_find_struct_const(pNext,
++                                MULTIVIEW_PER_VIEW_RENDER_AREAS_RENDER_PASS_BEGIN_INFO_QCOM)
++         : NULL;
+ 
+    if (info && info->perViewRenderAreaCount != 0) {
+       memcpy(cmd->state.render_areas, info->pPerViewRenderAreas,
+@@ -8158,8 +8267,6 @@
+                              pass, cmd->state.subpass);
+    tu_renderpass_begin(cmd);
+    tu_emit_subpass_begin<CHIP>(cmd);
+-
+-   cmd->patchpoints_ctx = ralloc_context(NULL);
+ }
+ TU_GENX(tu_CmdBeginRenderPass2);
+ 
+@@ -8352,8 +8459,21 @@
+                              cmd->state.pass, cmd->state.subpass);
+ 
+    if (!resuming) {
+-      cmd->patchpoints_ctx = ralloc_context(NULL);
+-      tu_emit_subpass_begin<CHIP>(cmd);
++      const uint32_t disallow_flags =
++         VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT |
++         VK_RENDERING_SUSPENDING_BIT |
++         VK_RENDERING_RESUMING_BIT |
++         VK_RENDERING_CUSTOM_RESOLVE_BIT_EXT;
++      const bool defer_input_att = tu_can_defer_dynamic_input_attachments(
++         cmd->state.pass == &cmd->dynamic_pass,
++         pRenderingInfo->flags,
++         disallow_flags,
++         cmd->state.pass->subpass_count,
++         cmd->state.subpass->custom_resolve,
++         cmd->device->autotune && cmd->device->autotune->get_switch_away_amble_size() != 0u);
++      tu_emit_subpass_begin<CHIP>(cmd, defer_input_att);
++   } else {
++      cmd->tb_dynamic_input_att_pending = false;
+    }
+ 
+    if (suspending && !resuming) {
+@@ -8468,6 +8588,7 @@
+    subpass->input_count = input_count;
+ 
+    tu_set_input_attachments<CHIP>(cmd, subpass);
++   cmd->tb_dynamic_input_att_pending = false;
+ }
+ TU_GENX(tu_CmdSetRenderingInputAttachmentIndicesKHR);
+ 
+@@ -9615,6 +9736,14 @@
+    if (cmd->vk.dynamic_graphics_state.ds.stencil.test_enable)
+       rp->drawcall_bandwidth_per_sample_sum += stencil_bandwidth * 2;
+ 
++   if (unlikely(cmd->tb_dynamic_input_att_pending)) {
++      const struct tu_shader *fs = cmd->state.shaders[MESA_SHADER_FRAGMENT];
++      if (fs && fs->fs.dynamic_input_attachments_used) {
++         tu_set_input_attachments<CHIP>(cmd, cmd->state.subpass);
++         cmd->tb_dynamic_input_att_pending = false;
++      }
++   }
++
+    if (cmd->state.dirty & TU_CMD_DIRTY_FS)
+       tu_flush_dynamic_input_attachments(cmd);
+ 
+@@ -11122,8 +11251,7 @@
+       }
+    }
+ 
+-   if (demoted > 0)
+-      p_atomic_add(&tu_render_pass_cost_counts[TU_RP_STAT_DONTCARE_STORES_DEMOTED], demoted);
++   tu_rp_cost_local_add(&cmd->tb_rp_cost_local, TU_RP_STAT_DONTCARE_STORES_DEMOTED, demoted);
+    if (changed)
+       tu_render_pass_update_store_state(cmd->device, pass);
+ }

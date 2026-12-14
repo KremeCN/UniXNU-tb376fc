@@ -19,3 +19,4 @@
 0019-perf-trace-userspace-events.patch
 0020-compositor-encode-pipelining-and-hot-path.patch
 0021-autotune-bandwidth-and-exact-height-gmem.patch
+0022-cpu-hotpath-own-defer-and-flush-coalesce.patch

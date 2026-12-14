@@ -620,6 +620,7 @@ struct TbMetalEncoderBindCache {
 
     const void *bufPtr[kBanks][kBufferSlots];
     uint64_t    bufOff[kBanks][kBufferSlots];
+    uint16_t    bufValid[kBanks];
     uint8_t     bufKind[kBanks][kBufferSlots];
 
     const void *texPtr[kBanks][kTextureSlots];
@@ -651,17 +652,33 @@ struct TbMetalEncoderBindCache {
         std::memset(this, 0, sizeof(*this));
     }
 
+    // Fast reset for recycled pooled encoders: resets only the validity bitmasks
+    // and dynamic-state mask (24 bytes vs ~1 KiB full memset). Every reader gates
+    // slot access on bufValid / texValid / sampValid / stateMask first.
+    inline void clearFast() {
+        bufValid[0] = 0u;
+        bufValid[1] = 0u;
+        texValid[0] = 0u;
+        texValid[1] = 0u;
+        sampValid[0] = 0u;
+        sampValid[1] = 0u;
+        stateMask = 0u;
+    }
+
     // Returns true if (stage, index) already has the identical buffer binding (redundant call).
     inline bool checkOrRecordBuffer(uint32_t stage, size_t index, const void *ptr, uint64_t offset) {
         size_t bank = 0u;
         if (!stageToBank(stage, &bank) || index >= kBufferSlots) return false;
+        const uint16_t bit = static_cast<uint16_t>(1u << index);
         const uint8_t wantKind = ptr ? kBufBound : kBufNull;
         const uint64_t normOff = ptr ? offset : 0u;
-        if (bufKind[bank][index] == wantKind &&
+        if ((bufValid[bank] & bit) != 0u &&
+            bufKind[bank][index] == wantKind &&
             bufPtr[bank][index] == ptr &&
             bufOff[bank][index] == normOff) {
             return true;
         }
+        bufValid[bank] |= bit;
         bufKind[bank][index] = wantKind;
         bufPtr[bank][index] = ptr;
         bufOff[bank][index] = normOff;
@@ -673,7 +690,8 @@ struct TbMetalEncoderBindCache {
     inline bool checkOrRecordBufferOffset(uint32_t stage, size_t index, uint64_t offset) {
         size_t bank = 0u;
         if (!stageToBank(stage, &bank) || index >= kBufferSlots) return false;
-        if (bufKind[bank][index] != kBufBound) return false;
+        const uint16_t bit = static_cast<uint16_t>(1u << index);
+        if ((bufValid[bank] & bit) == 0u || bufKind[bank][index] != kBufBound) return false;
         if (bufOff[bank][index] == offset) return true;
         bufOff[bank][index] = offset;
         return false;
@@ -683,6 +701,7 @@ struct TbMetalEncoderBindCache {
     inline void invalidateBufferForInlineBytes(uint32_t stage, size_t index) {
         size_t bank = 0u;
         if (!stageToBank(stage, &bank) || index >= kBufferSlots) return;
+        bufValid[bank] &= static_cast<uint16_t>(~(1u << index));
         bufKind[bank][index] = kBufInlineBytes;
         bufPtr[bank][index] = nullptr;
         bufOff[bank][index] = 0u;
@@ -692,6 +711,7 @@ struct TbMetalEncoderBindCache {
     inline void invalidateBuffer(uint32_t stage, size_t index) {
         size_t bank = 0u;
         if (!stageToBank(stage, &bank) || index >= kBufferSlots) return;
+        bufValid[bank] &= static_cast<uint16_t>(~(1u << index));
         bufKind[bank][index] = kBufEmpty;
         bufPtr[bank][index] = nullptr;
         bufOff[bank][index] = 0u;
