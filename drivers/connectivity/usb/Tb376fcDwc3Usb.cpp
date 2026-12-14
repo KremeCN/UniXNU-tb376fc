@@ -3054,7 +3054,7 @@ static void usbPollThreadEntry(void * /*param*/, wait_result_t /*wr*/) {
     uint32_t loopTimeoutSec = 0u;
     (void)PE_parse_boot_argn("tb376fc-loop-timeout", &loopTimeoutSec, sizeof(loopTimeoutSec));
     if (loopTimeoutSec > 0u && loopTimeoutSec < 60u) loopTimeoutSec = 60u;
-    if (loopTimeoutSec > 600u) loopTimeoutSec = 600u;
+    if (loopTimeoutSec > 3600u) loopTimeoutSec = 3600u;
     const uint64_t usbStartTicks = mach_absolute_time();
     uint32_t usbAdaptive = 0u;
     uint32_t usbHbMs = 5000u;

@@ -3,7 +3,7 @@
 """Unified host test, header syntax, and repository hygiene runner for UniXNU-tb376fc.
 
 Compiles and executes all 58 standalone driver/XNU ASan+UBSan suites, 10 strict ISO C11/C++17
-header checks, and 9 repository hygiene/tooling gates (77 total targets) strictly inside a
+header checks, and 10 repository hygiene/tooling gates (78 total targets) strictly inside a
 temporary directory (leaving zero build artifacts in the working tree).
 """
 from __future__ import annotations
@@ -126,8 +126,15 @@ def _build_registry() -> list[SuiteSpec]:
             name="test_usb_perf_client",
             subsystem="tools",
             kind="hygiene",
-            description="TDBG v1 USB perf-trace client offline mock-transport self-test (7 checks)",
+            description="TDBG v1 USB perf-trace client offline mock-transport self-test (10 checks)",
             py_cmd=("tools/perf/usb_perf_client.py", "--self-test"),
+        ),
+        SuiteSpec(
+            name="test_perf_tools",
+            subsystem="tools",
+            kind="hygiene",
+            description="PerfTrace validity, active-freeze, userspace attribution, A/B INVALID gating & soak unit tests",
+            py_cmd=("-m", "unittest", "tools/perf/test_perf_tools.py"),
         ),
 
         # --- Strict C11 / C++17 Header & Host-Stub Syntax Checks ---

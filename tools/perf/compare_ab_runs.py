@@ -18,7 +18,9 @@ Run `--self-test` for strictly offline synthetic 3x A/B/C/D verification.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import glob
+import io
 import json
 import math
 import statistics
@@ -30,6 +32,11 @@ from typing import Any, Optional, Sequence
 sys.dont_write_bytecode = True
 
 SCHEMA_VERSION = 1
+DEFAULT_MIN_FRAMES = 10
+
+
+class InvalidBaselineError(ValueError):
+    """Raised when the baseline variant itself fails validity gates."""
 
 FRAME_TIME_KEYS = ("mean", "min", "p50", "p90", "p95", "p99", "p99_9", "max")
 JANK_KEYS = ("gt_8_33ms", "gt_16_67ms", "gt_33_33ms", "gt_50ms", "gt_100ms")
@@ -88,6 +95,17 @@ def compute_series_stats(values: Sequence[float]) -> dict[str, Any]:
 
 
 def compute_delta(var_stats: dict[str, Any], base_stats: dict[str, Any]) -> dict[str, Any]:
+    if int(var_stats.get("n", 0)) == 0 or int(base_stats.get("n", 0)) == 0:
+        return {
+            "baseline_median": None,
+            "variant_median": None,
+            "delta_median_abs": None,
+            "delta_median_pct": None,
+            "baseline_mean": None,
+            "variant_mean": None,
+            "delta_mean_abs": None,
+            "delta_mean_pct": None,
+        }
     v_med = float(var_stats["median"])
     b_med = float(base_stats["median"])
     v_mean = float(var_stats["mean"])
@@ -304,9 +322,15 @@ def compare_scope(
                 }
             )
 
-    # Also check raw >16.67ms frame-drop count if jank_pct was missing/tiny on long runs
+    # Also check raw >16.67ms frame-drop count if jank_pct was missing/tiny on long runs,
+    # but never flag raw count when the normalized >16.67ms drop rate strictly improved
+    # (higher FPS over the same window delivers more total frames).
     cnt16_d = deltas["jank_counts"]["gt_16_67ms"]
-    if not any(r["metric"] == "jank_pct.gt_16_67ms" for r in regressions):
+    rate16_d = deltas["jank_pct"]["gt_16_67ms"]
+    if (
+        not any(r["metric"] == "jank_pct.gt_16_67ms" for r in regressions)
+        and float(rate16_d["delta_median_abs"]) >= 0.0
+    ):
         c_abs = float(cnt16_d["delta_median_abs"])
         c_pct = cnt16_d["delta_median_pct"]
         if c_abs >= 2.0 and (c_pct is None or c_pct > drop_regress_pct):
@@ -348,10 +372,98 @@ def compare_scope(
     return deltas, regressions, warnings
 
 
+def validate_run_summary(
+    source: str,
+    doc: dict[str, Any],
+    *,
+    min_frames: int = DEFAULT_MIN_FRAMES,
+    required_scenarios: Sequence[str] = (),
+) -> list[str]:
+    """Validate a single PerfTrace summary JSON; return list of failure reasons (empty = VALID)."""
+    reasons: list[str] = []
+
+    def _add(msg: str) -> None:
+        if msg not in reasons:
+            reasons.append(msg)
+
+    val = doc.get("validity")
+    if isinstance(val, dict):
+        status = str(val.get("status", "")).upper()
+        if val.get("valid") is False or status == "INVALID":
+            raw_reasons = val.get("invalid_reasons")
+            if isinstance(raw_reasons, list) and raw_reasons:
+                for r in raw_reasons:
+                    _add(str(r))
+            else:
+                _add("validity.status=INVALID")
+
+    hdr = doc.get("header")
+    if isinstance(hdr, dict):
+        if hdr.get("frame_source") == "NONE":
+            _add("header.frame_source=NONE")
+        if "active_duration_s" in hdr:
+            try:
+                if float(hdr["active_duration_s"]) <= 0.0:
+                    _add(f"header.active_duration_s={hdr['active_duration_s']} <= 0")
+            except (TypeError, ValueError):
+                _add("header.active_duration_s invalid")
+
+    ov = doc.get("overall")
+    if not isinstance(ov, dict):
+        _add("missing overall summary")
+    else:
+        try:
+            fc = int(ov.get("frame_count", 0))
+        except (TypeError, ValueError):
+            fc = 0
+        if fc < min_frames:
+            _add(f"overall.frame_count={fc} < min_frames={min_frames}")
+        try:
+            dur = float(ov.get("duration_s", 0.0))
+        except (TypeError, ValueError):
+            dur = 0.0
+        if dur <= 0.0:
+            _add(f"overall.duration_s={dur} <= 0")
+
+    scs = doc.get("scenarios")
+    if isinstance(scs, dict):
+        for sname, sdata in scs.items():
+            if sname == "UNSCOPED" or not isinstance(sdata, dict):
+                continue
+            try:
+                sfc = int(sdata.get("frame_count", 0))
+            except (TypeError, ValueError):
+                sfc = 0
+            if sfc <= 0:
+                _add(f"scenario '{sname}' produced 0 frames")
+
+    for req_sc in required_scenarios:
+        if not isinstance(scs, dict) or req_sc not in scs or not isinstance(scs[req_sc], dict):
+            _add(f"missing required baseline scenario '{req_sc}'")
+        else:
+            try:
+                sfc = int(scs[req_sc].get("frame_count", 0))
+            except (TypeError, ValueError):
+                sfc = 0
+            if sfc <= 0:
+                _add(f"required baseline scenario '{req_sc}' produced 0 frames")
+
+    return reasons
+
+
+def _verdict_rank_tier(verdict: str) -> int:
+    if verdict in ("IMPROVED", "BASELINE", "NEUTRAL"):
+        return 0
+    if verdict == "REGRESSION":
+        return 1
+    return 2  # INVALID always ranks dead last (strictly below REGRESSION)
+
+
 def compare_variants(
     variant_runs: dict[str, list[tuple[str, dict[str, Any]]]],
     *,
     baseline_name: Optional[str] = None,
+    min_frames: int = DEFAULT_MIN_FRAMES,
     p99_regress_pct: float = 5.0,
     drop_regress_pct: float = 5.0,
     drop_regress_abs_pp: float = 0.10,
@@ -366,6 +478,34 @@ def compare_variants(
         baseline_name = "A" if "A" in variant_runs else ordered_names[0]
     if baseline_name not in variant_runs:
         raise ValueError(f"Baseline variant '{baseline_name}' not found in {ordered_names}")
+    if not variant_runs[baseline_name]:
+        raise InvalidBaselineError(f"Baseline variant '{baseline_name}' has zero run JSONs")
+
+    # Determine required named scenarios from baseline runs (excluding UNSCOPED)
+    base_named_scenarios_set: set[str] = set()
+    for _, doc in variant_runs[baseline_name]:
+        sc = doc.get("scenarios")
+        if isinstance(sc, dict):
+            for sname, sdata in sc.items():
+                if sname != "UNSCOPED" and isinstance(sdata, dict) and int(sdata.get("frame_count", 0)) > 0:
+                    base_named_scenarios_set.add(sname)
+    required_scenarios = [s for s in SCENARIO_ORDER if s in base_named_scenarios_set]
+    required_scenarios.extend(sorted(s for s in base_named_scenarios_set if s not in SCENARIO_ORDER))
+
+    # Fail loudly if the baseline itself is invalid
+    baseline_errors: list[str] = []
+    for src, doc in variant_runs[baseline_name]:
+        reasons = validate_run_summary(
+            src, doc, min_frames=min_frames, required_scenarios=required_scenarios
+        )
+        if reasons:
+            baseline_errors.append(f"{Path(src).name}: {'; '.join(reasons)}")
+    if baseline_errors:
+        raise InvalidBaselineError(
+            f"Baseline variant '{baseline_name}' is INVALID ({len(baseline_errors)}/"
+            f"{len(variant_runs[baseline_name])} run(s) failed validation): "
+            + " | ".join(baseline_errors)
+        )
 
     # Collect union of all scenario names in canonical order first, then sorted extras
     all_scenarios_set: set[str] = set()
@@ -377,7 +517,7 @@ def compare_variants(
     scenario_names = [s for s in SCENARIO_ORDER if s in all_scenarios_set]
     scenario_names.extend(sorted(s for s in all_scenarios_set if s not in SCENARIO_ORDER))
 
-    # First pass: aggregate every variant independently
+    # First pass: validate & aggregate every variant independently
     agg_map: dict[str, dict[str, Any]] = {}
     for vname, runs in variant_runs.items():
         if not runs:
@@ -387,6 +527,17 @@ def compare_variants(
         overall_entries = [doc["overall"] for _, doc in runs if isinstance(doc.get("overall"), dict)]
         if not overall_entries:
             raise ValueError(f"Variant '{vname}' missing 'overall' section in run summaries")
+
+        invalid_runs: list[dict[str, Any]] = []
+        valid_run_count = 0
+        for src, doc in runs:
+            reasons = validate_run_summary(
+                src, doc, min_frames=min_frames, required_scenarios=required_scenarios
+            )
+            if reasons:
+                invalid_runs.append({"source": src, "reasons": reasons})
+            else:
+                valid_run_count += 1
 
         scen_aggs: dict[str, dict[str, Any]] = {}
         for sname in scenario_names:
@@ -428,9 +579,28 @@ def compare_variants(
                 }
             )
 
+        flat_invalid_reasons = [
+            f"{Path(ir['source']).name}: {'; '.join(ir['reasons'])}"
+            for ir in invalid_runs
+        ]
+        variant_valid = valid_run_count > 0 and len(invalid_runs) == 0
+
         agg_map[vname] = {
             "variant": vname,
             "run_count": len(runs),
+            "valid_run_count": valid_run_count,
+            "invalid_run_count": len(invalid_runs),
+            "valid": variant_valid,
+            "validity": {
+                "valid": variant_valid,
+                "status": "VALID" if variant_valid else "INVALID",
+                "valid_run_count": valid_run_count,
+                "invalid_run_count": len(invalid_runs),
+                "total_run_count": len(runs),
+                "invalid_runs": invalid_runs,
+                "reasons": flat_invalid_reasons,
+            },
+            "invalid_reasons": flat_invalid_reasons,
             "source_files": source_files,
             "header_stats": hdr_stats,
             "overall": aggregate_scope(overall_entries),
@@ -442,6 +612,7 @@ def compare_variants(
     base_data = agg_map[baseline_name]
     out_variants: dict[str, dict[str, Any]] = {}
     any_regression = False
+    any_invalid = False
 
     for vname in ordered_names:
         vdata = agg_map[vname]
@@ -483,6 +654,13 @@ def compare_variants(
                             "reason": f"Baseline P99 run-to-run spread is {sp:.1f}%",
                         }
                     )
+        elif not vdata["valid"]:
+            # Invalid/hung/0-frame/incomplete variant: NEVER IMPROVED or NEUTRAL,
+            # NEVER compute bogus -100% P99 improvement on 0.0!
+            verdict = "INVALID"
+            any_invalid = True
+            overall_deltas = {}
+            scen_deltas = {}
         else:
             overall_deltas, ov_reg, ov_warn = compare_scope(
                 "overall",
@@ -525,8 +703,8 @@ def compare_variants(
                 improved = (
                     (p99_pct is not None and p99_pct <= -3.0)
                     or (low_pct is not None and low_pct >= 3.0)
-                    or (d16_abs <= -0.20)
-                    or (d8_abs <= -0.50)
+                    or (d16_abs is not None and d16_abs <= -0.20)
+                    or (d8_abs is not None and d8_abs <= -0.50)
                 )
                 verdict = "IMPROVED" if improved else "NEUTRAL"
 
@@ -542,18 +720,26 @@ def compare_variants(
     ranking = sorted(
         ordered_names,
         key=lambda vn: (
-            out_variants[vn]["verdict"] == "REGRESSION",
-            out_variants[vn]["overall"]["frame_time_ms"]["p99"]["median"],
+            _verdict_rank_tier(out_variants[vn]["verdict"]),
+            (
+                float("inf")
+                if out_variants[vn]["verdict"] == "INVALID"
+                else out_variants[vn]["overall"]["frame_time_ms"]["p99"]["median"]
+            ),
             -out_variants[vn]["overall"]["fps_1pct_low"]["median"],
+            vn,
         ),
     )
 
     return {
         "schema_version": SCHEMA_VERSION,
         "baseline": baseline_name,
+        "required_scenarios": required_scenarios,
         "scenario_names": scenario_names,
         "any_regression": any_regression,
+        "any_invalid": any_invalid,
         "thresholds": {
+            "min_frames": min_frames,
             "p99_regress_pct": p99_regress_pct,
             "drop_regress_pct": drop_regress_pct,
             "drop_regress_abs_pp": drop_regress_abs_pp,
@@ -568,9 +754,11 @@ def compare_variants(
 # =============================================================================
 # Markdown Report Formatter
 # =============================================================================
-def _fmt_delta(delta: dict[str, Any], unit: str = "ms", is_base: bool = False) -> str:
+def _fmt_delta(delta: Optional[dict[str, Any]], unit: str = "ms", is_base: bool = False) -> str:
     if is_base:
         return "base"
+    if not delta or delta.get("delta_median_abs") is None:
+        return "N/A"
     d_abs = float(delta["delta_median_abs"])
     d_pct = delta["delta_median_pct"]
     sign = "+" if d_abs > 0 else ""
@@ -600,10 +788,12 @@ def render_markdown(report: dict[str, Any]) -> str:
     lines.append("")
     lines.append(
         f"- **Baseline**: `{base}` | **Variants**: {', '.join(f'`{v}`' for v in variants)} | "
-        f"**Ranking (no-regression, lowest P99)**: {' > '.join(f'`{v}`' for v in report['ranking'])}"
+        f"**Ranking (valid no-regression, lowest P99; INVALID last)**: {' > '.join(f'`{v}`' for v in report['ranking'])}"
     )
     lines.append(
-        f"- **Regression gates**: P99 `> +{th['p99_regress_pct']:.1f}%` OR drop/jank rate "
+        f"- **Validity & regression gates**: `min_frames >= {th.get('min_frames', DEFAULT_MIN_FRAMES)}`, "
+        f"`active_duration_s > 0`, full baseline scenario coverage; "
+        f"P99 `> +{th['p99_regress_pct']:.1f}%` OR drop/jank rate "
         f"`> +{th['drop_regress_pct']:.1f}%` (min `+{th['drop_regress_abs_pp']:.2f} pp` for `>16.67ms`, "
         f"`+{th['drop_8ms_abs_pp']:.2f} pp` for `>8.33ms`)"
     )
@@ -627,7 +817,24 @@ def render_markdown(report: dict[str, Any]) -> str:
             "IMPROVED": "PASS (IMPROVED)",
             "NEUTRAL": "PASS (NEUTRAL)",
             "REGRESSION": "**REGRESSION**",
+            "INVALID": "**INVALID**",
         }.get(verdict, verdict)
+        if verdict == "INVALID":
+            n_str = f"{vd.get('valid_run_count', 0)}/{vd['run_count']}"
+            has_frames = float(ov["frame_count"]["max"]) > 0.0
+            fps_s = _fmt_stat_spread(ov["fps_avg"], 1) if has_frames else "N/A"
+            low_s = _fmt_stat_spread(ov["fps_1pct_low"], 1) if has_frames else "N/A"
+            p50_s = f"{ov['frame_time_ms']['p50']['median']:.2f}" if has_frames else "N/A"
+            p95_s = f"{ov['frame_time_ms']['p95']['median']:.2f}" if has_frames else "N/A"
+            p99_s = _fmt_stat_spread(ov["frame_time_ms"]["p99"], 2) if has_frames else "N/A"
+            p999_s = f"{ov['frame_time_ms']['p99_9']['median']:.2f}" if has_frames else "N/A"
+            j8_s = f"{ov['jank_pct']['gt_8_33ms']['median']:.2f}%" if has_frames else "N/A"
+            j16_s = f"{ov['jank_pct']['gt_16_67ms']['median']:.2f}% (N/A)" if has_frames else "N/A"
+            lines.append(
+                f"| `{vname}` | {n_str} | {fps_s} | {low_s} | {p50_s} | {p95_s} | {p99_s} "
+                f"| N/A (INVALID) | {p999_s} | {j8_s} | {j16_s} | {verdict_badge} |"
+            )
+            continue
         lines.append(
             f"| `{vname}` | {vd['run_count']} "
             f"| {_fmt_stat_spread(ov['fps_avg'], 1)} "
@@ -635,10 +842,10 @@ def render_markdown(report: dict[str, Any]) -> str:
             f"| {ov['frame_time_ms']['p50']['median']:.2f} "
             f"| {ov['frame_time_ms']['p95']['median']:.2f} "
             f"| {_fmt_stat_spread(ov['frame_time_ms']['p99'], 2)} "
-            f"| {_fmt_delta(od['frame_time_ms']['p99'], 'ms', is_base)} "
+            f"| {_fmt_delta(od.get('frame_time_ms', {}).get('p99'), 'ms', is_base)} "
             f"| {ov['frame_time_ms']['p99_9']['median']:.2f} "
             f"| {ov['jank_pct']['gt_8_33ms']['median']:.2f}% "
-            f"| {ov['jank_pct']['gt_16_67ms']['median']:.2f}% ({_fmt_delta(od['jank_pct']['gt_16_67ms'], 'pp', is_base)}) "
+            f"| {ov['jank_pct']['gt_16_67ms']['median']:.2f}% ({_fmt_delta(od.get('jank_pct', {}).get('gt_16_67ms'), 'pp', is_base)}) "
             f"| {verdict_badge} |"
         )
     lines.append("")
@@ -657,16 +864,17 @@ def render_markdown(report: dict[str, Any]) -> str:
         lines.append(sep)
         for vname, vd in variants.items():
             is_base = vname == base
+            is_invalid = vd["verdict"] == "INVALID"
             cells: list[str] = []
             for sk in present_stages:
                 st = vd["overall"].get("stage_latencies_ms", {}).get(sk)
                 sd = vd["overall_deltas"].get("stage_latencies_ms", {}).get(sk)
-                if not st:
-                    cells.append("-")
+                if not st or float(st.get("count", {}).get("max", 0.0)) <= 0.0:
+                    cells.append("N/A")
                     continue
                 p99_v = st["p99"]["median"]
                 mean_v = st["mean"]["median"]
-                if is_base or not sd:
+                if is_base or is_invalid or not sd:
                     cells.append(f"{mean_v:.2f} / {p99_v:.2f}ms")
                 else:
                     cells.append(f"{mean_v:.2f} / {p99_v:.2f}ms ({_fmt_delta(sd['p99'], 'ms', False)})")
@@ -686,16 +894,23 @@ def render_markdown(report: dict[str, Any]) -> str:
             )
             lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|---|")
             for vname, vd in variants.items():
+                is_invalid = vd["verdict"] == "INVALID"
                 sc = vd["scenarios"].get(sname)
-                if not sc:
-                    lines.append(f"| `{vname}` | 0 | - | - | - | - | - | - | - | missing |")
+                if not sc or float(sc["frame_count"]["max"]) <= 0.0:
+                    flag_s = "INVALID (missing)" if is_invalid else "missing"
+                    lines.append(f"| `{vname}` | 0 | N/A | N/A | N/A | N/A | N/A | N/A | N/A | {flag_s} |")
                     continue
                 is_base = vname == base
                 sd = vd["scenario_deltas"].get(sname)
-                p99_delta_str = _fmt_delta(sd["frame_time_ms"]["p99"], "ms", is_base) if sd else "-"
-                j16_delta_str = _fmt_delta(sd["jank_pct"]["gt_16_67ms"], "pp", is_base) if sd else "-"
+                p99_delta_str = "N/A (INVALID)" if is_invalid else (_fmt_delta(sd["frame_time_ms"]["p99"], "ms", is_base) if sd else "-")
+                j16_delta_str = "N/A" if is_invalid else (_fmt_delta(sd["jank_pct"]["gt_16_67ms"], "pp", is_base) if sd else "-")
                 sc_regs = [r["code"] for r in vd["regressions"] if r["scope"] == sname]
-                flag_str = ", ".join(sc_regs) if sc_regs else ("base" if is_base else "OK")
+                if is_invalid:
+                    flag_str = "INVALID"
+                elif sc_regs:
+                    flag_str = ", ".join(sc_regs)
+                else:
+                    flag_str = "base" if is_base else "OK"
                 lines.append(
                     f"| `{vname}` | {sc['run_count']} "
                     f"| {sc['fps_avg']['median']:.1f} "
@@ -714,6 +929,9 @@ def render_markdown(report: dict[str, Any]) -> str:
     lines.append("")
     found_any = False
     for vname, vd in variants.items():
+        for reason in vd.get("invalid_reasons", []):
+            found_any = True
+            lines.append(f"- **[INVALID] `{vname}`**: {reason}")
         for reg in vd["regressions"]:
             found_any = True
             lines.append(f"- **[REGRESSION] `{vname}` ({reg['scope']})**: {reg['reason']}")
@@ -721,7 +939,7 @@ def render_markdown(report: dict[str, Any]) -> str:
             found_any = True
             lines.append(f"- **[WARNING] `{vname}` ({warn['scope']})**: {warn['reason']}")
     if not found_any:
-        lines.append("- None (0 regressions, 0 warnings).")
+        lines.append("- None (0 invalid, 0 regressions, 0 warnings).")
     lines.append("")
     return "\n".join(lines)
 
@@ -737,9 +955,15 @@ def _expand_variant_paths(spec: str) -> list[Path]:
             continue
         p = Path(token)
         if p.is_dir():
-            paths.extend(sorted(p.glob("*.json")))
+            paths.extend(
+                jf for jf in sorted(p.glob("*.json")) if not jf.name.endswith(".perfetto.json")
+            )
         elif any(ch in token for ch in "*?[]"):
-            paths.extend(Path(m) for m in sorted(glob.glob(token)))
+            paths.extend(
+                Path(m)
+                for m in sorted(glob.glob(token))
+                if not m.endswith(".perfetto.json")
+            )
         else:
             paths.append(p)
     return paths
@@ -763,6 +987,8 @@ def load_variants_from_args(
             if child.is_dir():
                 matched: list[tuple[str, dict[str, Any]]] = []
                 for jf in sorted(child.glob("*.json")):
+                    if jf.name.endswith(".perfetto.json"):
+                        continue
                     doc = json.loads(jf.read_text(encoding="utf-8"))
                     if _is_perf_summary_doc(doc):
                         matched.append((str(jf), doc))
@@ -1056,10 +1282,83 @@ def run_self_test() -> int:
         rc_fail = main(["--input-dir", str(root), "--baseline", "A", "--fail-on-regression", "--quiet"])
         assert rc_fail == 1
 
+        # Variant E (0-frame hung capture): MUST be INVALID, NEVER IMPROVED, no -100%, ranked dead last!
+        e_dir = root / "E"
+        e_dir.mkdir()
+        hung_doc = {
+            "schema_version": 1,
+            "validity": {
+                "valid": False,
+                "status": "INVALID",
+                "invalid_reasons": ["frame_source=NONE", "overall.frame_count=0 < min_frames=10"],
+            },
+            "header": {
+                "event_count": 109,
+                "total_written": 109,
+                "dropped": 0,
+                "wrapped": False,
+                "frame_source": "NONE",
+                "active_duration_s": 0.0,
+                "idle_excluded_s": 0.0,
+            },
+            "overall": {
+                "scenario_id": 0,
+                "scenario_name": "OVERALL",
+                "duration_s": 0.0,
+                "idle_excluded_s": 0.0,
+                "frame_count": 0,
+                "fps_avg": 0.0,
+                "fps_1pct_low": 0.0,
+                "frame_time_ms": {k: 0.0 for k in FRAME_TIME_KEYS},
+                "jank_counts": {k: 0 for k in JANK_KEYS},
+                "jank_pct": {k: 0.0 for k in JANK_KEYS},
+                "stage_latencies_ms": {},
+                "stall_causes": {},
+            },
+            "scenarios": {},
+        }
+        (e_dir / "run1.json").write_text(json.dumps(hung_doc), encoding="utf-8")
+        (e_dir / "run2.json").write_text(json.dumps(hung_doc), encoding="utf-8")
+
+        loaded_with_e = load_variants_from_args([], str(root))
+        rep_e = compare_variants(loaded_with_e, baseline_name="A")
+        assert rep_e["any_invalid"] is True
+        assert rep_e["variants"]["E"]["verdict"] == "INVALID"
+        assert rep_e["variants"]["E"]["overall_deltas"] == {}
+        assert rep_e["ranking"][-1] == "E"  # Dead last, strictly below REGRESSION (C, D)
+        assert rep_e["ranking"].index("E") > rep_e["ranking"].index("C")
+        assert rep_e["ranking"].index("E") > rep_e["ranking"].index("D")
+        md_e = render_markdown(rep_e)
+        assert "**INVALID**" in md_e
+        e_rows = [ln for ln in md_e.splitlines() if ln.startswith("| `E` |")]
+        assert e_rows and all("-100.0%" not in ln for ln in e_rows), e_rows
+
+        # Only A (baseline) + E (INVALID) -> --fail-on-regression MUST exit non-zero even with 0 regressions!
+        rc_inv = main([
+            "--variant", f"A={a_dir}",
+            "--variant", f"E={e_dir}",
+            "--baseline", "A",
+            "--fail-on-regression",
+            "--quiet",
+        ])
+        assert rc_inv == 1
+
+        # Invalid baseline MUST fail loudly!
+        err_buf = io.StringIO()
+        with contextlib.redirect_stderr(err_buf):
+            rc_bad_base = main([
+                "--variant", f"E={e_dir}",
+                "--variant", f"B={b_dir}",
+                "--baseline", "E",
+                "--quiet",
+            ])
+        assert rc_bad_base == 1
+        assert "Baseline variant 'E' is INVALID" in err_buf.getvalue()
+
     print(
-        "[PASS] compare_ab_runs.py --self-test: 3x A/B/C/D aggregation, "
+        "[PASS] compare_ab_runs.py --self-test: 3x A/B/C/D/E aggregation, "
         "median/mean/min-max spread, ms/% deltas, >5% P99 & drop regression gates, "
-        "stage latencies, Markdown + JSON verified"
+        "INVALID 0-frame/hung/bad-baseline gating, stage latencies, Markdown + JSON verified"
     )
     return 0
 
@@ -1095,6 +1394,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--out-md", default=None, help="Write Markdown report to this path")
     p.add_argument("--out-json", default=None, help="Write structured JSON report to this path")
     p.add_argument(
+        "--min-frames",
+        type=int,
+        default=DEFAULT_MIN_FRAMES,
+        help=f"Minimum overall active frame count per run for VALID status (default: {DEFAULT_MIN_FRAMES})",
+    )
+    p.add_argument(
         "--p99-regress-pct",
         type=float,
         default=5.0,
@@ -1115,7 +1420,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--fail-on-regression",
         action="store_true",
-        help="Exit with code 1 if any non-baseline variant triggers a regression flag",
+        help="Exit with code 1 if any non-baseline variant is INVALID or triggers a regression flag",
     )
     p.add_argument("--quiet", action="store_true", help="Suppress printing Markdown report to stdout")
     return p
@@ -1132,13 +1437,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 2
 
     variant_runs = load_variants_from_args(args.variant, args.input_dir)
-    report = compare_variants(
-        variant_runs,
-        baseline_name=args.baseline,
-        p99_regress_pct=args.p99_regress_pct,
-        drop_regress_pct=args.drop_regress_pct,
-        drop_regress_abs_pp=args.drop_regress_abs_pp,
-    )
+    try:
+        report = compare_variants(
+            variant_runs,
+            baseline_name=args.baseline,
+            min_frames=args.min_frames,
+            p99_regress_pct=args.p99_regress_pct,
+            drop_regress_pct=args.drop_regress_pct,
+            drop_regress_abs_pp=args.drop_regress_abs_pp,
+        )
+    except InvalidBaselineError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
     md = render_markdown(report)
 
     if args.out_md:
@@ -1154,10 +1464,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     elif not args.quiet:
         print(
             f"Wrote comparison report: baseline={report['baseline']} "
-            f"variants={len(report['variants'])} any_regression={report['any_regression']}"
+            f"variants={len(report['variants'])} any_regression={report['any_regression']} "
+            f"any_invalid={report['any_invalid']}"
         )
 
-    if args.fail_on_regression and report["any_regression"]:
+    if args.fail_on_regression and (report["any_regression"] or report["any_invalid"]):
         return 1
     return 0
 

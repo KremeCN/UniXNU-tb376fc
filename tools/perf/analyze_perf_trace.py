@@ -52,6 +52,7 @@ RP_FLAG_GMEM = 0x0100
 RP_FLAG_SYSMEM = 0x0200
 RP_FLAG_LOAD = 0x0400
 RP_FLAG_STORE = 0x0800
+RP_FLAG_AGGREGATED = 0x1000
 
 EVT_TOUCH_REPORT = 1
 EVT_HID_DISPATCH = 2
@@ -89,6 +90,14 @@ EVENT_TYPE_NAMES: dict[int, str] = {
     EVT_SCENARIO_MARKER: "SCENARIO_MARKER",
 }
 
+USER_EVENT_TYPES: tuple[tuple[int, str], ...] = (
+    (EVT_HID_DISPATCH, "HID_DISPATCH"),
+    (EVT_METAL_COMMIT, "METAL_COMMIT"),
+    (EVT_METAL_WUS_WAIT, "METAL_WUS_WAIT"),
+    (EVT_M2V_ENCODE_DONE, "M2V_ENCODE_DONE"),
+    (EVT_RENDER_PASS_STATS, "RENDER_PASS_STATS"),
+)
+
 SCENARIO_NAMES: dict[int, str] = {
     0: "UNSCOPED",
     1: "HOME_SWIPE",
@@ -104,6 +113,8 @@ SCENARIO_PHASE_START = 1
 SCENARIO_PHASE_STOP = 2
 
 DEFAULT_IDLE_GAP_MS = 500.0
+ACTIVE_FREEZE_THRESHOLD_MS = 500.0
+DEFAULT_MIN_FRAMES = 10
 DEFAULT_TOUCH_IDLE_GAP_MS = 200.0
 DEFAULT_TOUCH_IDLE_QUIET_MS = 350.0
 DEFAULT_ACTIVE_TOUCH_TAIL_MS = 250.0
@@ -157,6 +168,7 @@ class FrameRecord:
     kmd_lock_wait_ms: float
     wus_wait_ms: float
     m2v_encode_ms: float
+    hid_to_metal_ms: float
     fence_irq_delay_ms: float
     dpu_latch_wait_ms: float
     touch_to_latch_ms: float
@@ -165,6 +177,7 @@ class FrameRecord:
     cb_count: int
     active_touch: bool
     active_gesture: bool
+    active_freeze: bool
     fence_id: int
     surface_id: int
     root_cause: str
@@ -308,6 +321,9 @@ def _classify_frame_stall(
     m2v_encode_ms: float,
     fence_irq_delay_ms: float,
     dpu_latch_wait_ms: float,
+    *,
+    hid_to_metal_ms: float = 0.0,
+    has_userspace_events: bool = False,
 ) -> tuple[str, str]:
     if frame_time_ms <= 8.3334:
         return "ON_BUDGET", f"120Hz budget met ({frame_time_ms:.2f}ms)"
@@ -321,6 +337,7 @@ def _classify_frame_stall(
                 ("dpu_latch_wait", dpu_latch_wait_ms),
                 ("kmd_lock_wait", kmd_lock_wait_ms),
                 ("m2v_encode", m2v_encode_ms),
+                ("hid_to_metal", hid_to_metal_ms),
             ),
             key=lambda kv: kv[1],
         )
@@ -329,11 +346,22 @@ def _classify_frame_stall(
             f"frame={frame_time_ms:.2f}ms (top={top_name}:{top_val:.2f}ms)",
         )
 
-    # Significant stall (>16.67ms): identify dominant bottleneck
+    # Significant stall (>16.67ms): identify dominant bottleneck.
+    # Userspace-instrumented causes only fire when real samples exist.
     if wus_wait_ms >= 4.0 and wus_wait_ms >= 0.30 * frame_time_ms:
         return (
-            "METAL_WUS_SYNC_STALL",
+            "METAL_WUS_SYNC_WAIT",
             f"wus_wait={wus_wait_ms:.2f}ms ({100.0 * wus_wait_ms / frame_time_ms:.0f}% of frame)",
+        )
+    if m2v_encode_ms >= 4.0 and m2v_encode_ms >= 0.25 * frame_time_ms:
+        return (
+            "M2V_ENCODE_CPU",
+            f"m2v_encode={m2v_encode_ms:.2f}ms ({100.0 * m2v_encode_ms / frame_time_ms:.0f}% of frame)",
+        )
+    if hid_to_metal_ms >= 6.0 and hid_to_metal_ms >= 0.30 * frame_time_ms:
+        return (
+            "HID_TO_METAL_CPU",
+            f"hid_to_metal={hid_to_metal_ms:.2f}ms ({100.0 * hid_to_metal_ms / frame_time_ms:.0f}% of frame)",
         )
     if kmd_lock_wait_ms >= 3.0 and kmd_lock_wait_ms >= 0.25 * frame_time_ms:
         return (
@@ -360,17 +388,33 @@ def _classify_frame_stall(
             "FENCE_IRQ_DELAY",
             f"fence_irq_delay={fence_irq_delay_ms:.2f}ms",
         )
-    measured_total = gpu_exec_ms + kmd_queue_wait_ms + kmd_lock_wait_ms + wus_wait_ms + dpu_latch_wait_ms
+    measured_total = (
+        gpu_exec_ms
+        + kmd_queue_wait_ms
+        + kmd_lock_wait_ms
+        + wus_wait_ms
+        + m2v_encode_ms
+        + hid_to_metal_ms
+        + dpu_latch_wait_ms
+    )
     cpu_gap_ms = max(0.0, frame_time_ms - measured_total)
-    if m2v_encode_ms >= 4.0 or measured_total < 4.0 or (cpu_gap_ms >= 8.0 and cpu_gap_ms >= 0.50 * frame_time_ms):
+    if measured_total < 4.0 or (cpu_gap_ms >= 8.0 and cpu_gap_ms >= 0.50 * frame_time_ms):
+        if not has_userspace_events:
+            return (
+                "UNINSTRUMENTED_USERSPACE_GAP",
+                f"uninstrumented_gap={cpu_gap_ms:.2f}ms ({100.0 * cpu_gap_ms / frame_time_ms:.0f}% of frame; "
+                f"userspace_events=0; gpu={gpu_exec_ms:.2f}ms queue={kmd_queue_wait_ms:.2f}ms latch={dpu_latch_wait_ms:.2f}ms)",
+            )
         return (
             "CPU_ENCODE_OR_APP_BOUND",
             f"cpu/app_gap={cpu_gap_ms:.2f}ms ({100.0 * cpu_gap_ms / frame_time_ms:.0f}% of frame; "
-            f"gpu={gpu_exec_ms:.2f}ms queue={kmd_queue_wait_ms:.2f}ms latch={dpu_latch_wait_ms:.2f}ms)",
+            f"gpu={gpu_exec_ms:.2f}ms queue={kmd_queue_wait_ms:.2f}ms wus={wus_wait_ms:.2f}ms "
+            f"m2v={m2v_encode_ms:.2f}ms hid2mtl={hid_to_metal_ms:.2f}ms latch={dpu_latch_wait_ms:.2f}ms)",
         )
     return (
         "MULTI_FACTOR_STALL",
-        f"gpu={gpu_exec_ms:.2f}ms queue={kmd_queue_wait_ms:.2f}ms wus={wus_wait_ms:.2f}ms latch={dpu_latch_wait_ms:.2f}ms",
+        f"gpu={gpu_exec_ms:.2f}ms queue={kmd_queue_wait_ms:.2f}ms wus={wus_wait_ms:.2f}ms "
+        f"m2v={m2v_encode_ms:.2f}ms latch={dpu_latch_wait_ms:.2f}ms",
     )
 
 
@@ -455,23 +499,35 @@ def analyze_trace(
     *,
     idle_gap_ms: float = DEFAULT_IDLE_GAP_MS,
     touch_idle_gap_ms: float = DEFAULT_TOUCH_IDLE_GAP_MS,
+    min_frames: int = DEFAULT_MIN_FRAMES,
 ) -> tuple[dict[str, Any], list[FrameRecord], list[dict[str, Any]]]:
     """Analyze parsed PRF1 trace -> (json_summary, frame_records, perfetto_events)."""
     windows = _extract_scenario_windows(events)
     type_counts = Counter(EVENT_TYPE_NAMES.get(e.ev_type, f"TYPE_{e.ev_type}") for e in events)
+    user_event_counts: dict[str, int] = {
+        name: int(type_counts.get(name, 0)) for _, name in USER_EVENT_TYPES
+    }
+    has_userspace_events = any(
+        user_event_counts[name] > 0
+        for name in ("HID_DISPATCH", "METAL_COMMIT", "METAL_WUS_WAIT", "M2V_ENCODE_DONE")
+    )
 
     # Choose canonical frame completion event
     has_dpu_latch = any(e.ev_type == EVT_DPU_LATCH for e in events)
     has_dpu_flip = any(e.ev_type == EVT_DPU_FLIP_SUBMIT for e in events)
+    has_fence_irq = any(e.ev_type == EVT_FENCE_IRQ for e in events)
     if has_dpu_latch:
-        frame_ev_type = EVT_DPU_LATCH
+        frame_ev_type: int | None = EVT_DPU_LATCH
         frame_source = "DPU_LATCH"
     elif has_dpu_flip:
         frame_ev_type = EVT_DPU_FLIP_SUBMIT
         frame_source = "DPU_FLIP_SUBMIT"
-    else:
+    elif has_fence_irq:
         frame_ev_type = EVT_FENCE_IRQ
         frame_source = "FENCE_IRQ"
+    else:
+        frame_ev_type = None
+        frame_source = "NONE"
 
     # Per-scenario stage collectors
     stage_samples: dict[str, dict[str, list[float]]] = defaultdict(
@@ -484,6 +540,8 @@ def analyze_trace(
             "wus_wait_ms": [],
             "dpu_latch_wait_ms": [],
             "touch_to_latch_ms": [],
+            "hid_dispatch_ms": [],
+            "hid_to_metal_ms": [],
             "m2v_encode_ms": [],
             "fence_irq_delay_ms": [],
         }
@@ -505,6 +563,7 @@ def analyze_trace(
             "total_gmem_bytes": 0,
         }
     )
+    rp_rt_dims: dict[str, Counter[str]] = defaultdict(Counter)
 
     # -------------------------------------------------------------------------
     # Pass 1: Build exact fence correlation table across the full trace.
@@ -662,11 +721,14 @@ def analyze_trace(
     flip_submit_by_swap: dict[int, tuple[float, int, int]] = {}  # swapId -> (ts_ms, fenceId, surfaceId)
     last_flip_submit: tuple[float, int, int] | None = None
     last_touch_ts_ms: float | None = None
+    last_hid_dispatch_ts_ms: float | None = None
+    last_hid_dispatch_win_idx: int = -2
     finger_down = False
     last_touch_up_ts_ms: float | None = None
     new_down_in_gap_ts_ms: float | None = None
     prev_was_in_gesture = False
     touches_since_prev_frame = 0
+    active_touches_since_prev_frame = 0
 
     # Accumulators within current frame window (reset after each frame boundary)
     win_fences: list[int] = []
@@ -677,11 +739,14 @@ def analyze_trace(
     win_kmd_lock: list[float] = []
     win_wus: list[float] = []
     win_m2v: list[float] = []
+    win_hid_to_metal: list[float] = []
     win_irq_delay: list[float] = []
 
     frame_records: list[FrameRecord] = []
     scenario_idle_excluded_ms: dict[str, float] = defaultdict(float)
     scenario_inter_gesture_pauses: Counter[str] = Counter()
+    active_freeze_counts: Counter[str] = Counter()
+    window_frame_counts: Counter[int] = Counter()
     total_idle_excluded_ms = 0.0
     prev_frame_ts_ms: float | None = None
     prev_window_idx: int = -2
@@ -699,6 +764,7 @@ def analyze_trace(
                     if not finger_down or t_status == 1:
                         new_down_in_gap_ts_ms = ev.ts_ms
                     finger_down = True
+                    active_touches_since_prev_frame += 1
                 else:
                     if finger_down:
                         last_touch_up_ts_ms = ev.ts_ms
@@ -708,6 +774,7 @@ def analyze_trace(
                 if not finger_down:
                     new_down_in_gap_ts_ms = ev.ts_ms
                 finger_down = True
+                active_touches_since_prev_frame += 1
             last_touch_ts_ms = ev.ts_ms
             touches_since_prev_frame += 1
             perfetto_events.append(
@@ -723,6 +790,11 @@ def analyze_trace(
                 }
             )
         elif ev.ev_type == EVT_HID_DISPATCH:
+            hid_dur_ms = _ticks_or_us_to_ms(ev, hdr.timebase_hz, hdr.gpu_clk_hz)
+            if hid_dur_ms > 0.0:
+                _record_stage(sc_name, "hid_dispatch_ms", hid_dur_ms)
+            last_hid_dispatch_ts_ms = ev.ts_ms
+            last_hid_dispatch_win_idx = win_idx
             perfetto_events.append(
                 {
                     "name": "HID_DISPATCH",
@@ -732,10 +804,23 @@ def analyze_trace(
                     "pid": 1,
                     "tid": 2,
                     "ts": ts_us,
-                    "args": {"arg0": ev.arg0, "arg1": ev.arg1},
+                    "args": {
+                        "arg0": ev.arg0,
+                        "arg1": ev.arg1,
+                        "dur_ms": round(hid_dur_ms, 3),
+                    },
                 }
             )
         elif ev.ev_type == EVT_METAL_COMMIT:
+            if (
+                last_hid_dispatch_ts_ms is not None
+                and win_idx == last_hid_dispatch_win_idx
+            ):
+                h2m_ms = ev.ts_ms - last_hid_dispatch_ts_ms
+                if 0.0 <= h2m_ms <= 5000.0:
+                    _record_stage(sc_name, "hid_to_metal_ms", h2m_ms)
+                    win_hid_to_metal.append(h2m_ms)
+                last_hid_dispatch_ts_ms = None
             perfetto_events.append(
                 {
                     "name": "METAL_COMMIT",
@@ -950,26 +1035,38 @@ def analyze_trace(
                 }
             )
         elif ev.ev_type == EVT_RENDER_PASS_STATS:
+            rt_w = (ev.arg0 >> 16) & 0xFFFF
+            rt_h = ev.arg0 & 0xFFFF
+            dims_str = f"{rt_w}x{rt_h}" if (rt_w > 0 and rt_h > 0) else "unknown"
             draws = ev.aux & 0xFFFF
             tiles = (ev.aux >> 16) & 0xFFFF
             gmem_bytes = ev.aux >> 32
+            if ev.cpu_flags & RP_FLAG_AGGREGATED:
+                n_passes = max(1, ev.arg1 & 0xFFFF)
+                n_gmem = min(n_passes, (ev.arg1 >> 16) & 0xFFFF)
+                n_sysmem = n_passes - n_gmem
+                n_load = n_gmem if (ev.cpu_flags & RP_FLAG_LOAD) else 0
+                n_store = n_gmem if (ev.cpu_flags & RP_FLAG_STORE) else 0
+            else:
+                n_passes = 1
+                n_gmem = 1 if (ev.cpu_flags & RP_FLAG_GMEM) else 0
+                n_sysmem = 1 if (ev.cpu_flags & RP_FLAG_SYSMEM) else 0
+                n_load = 1 if (ev.cpu_flags & RP_FLAG_LOAD) else 0
+                n_store = 1 if (ev.cpu_flags & RP_FLAG_STORE) else 0
             for bucket in ("__OVERALL__", sc_name):
                 st = rp_stats[bucket]
-                st["passes"] += 1
-                if ev.cpu_flags & RP_FLAG_GMEM:
-                    st["gmem_passes"] += 1
-                if ev.cpu_flags & RP_FLAG_SYSMEM:
-                    st["sysmem_passes"] += 1
-                if ev.cpu_flags & RP_FLAG_LOAD:
-                    st["load_passes"] += 1
-                if ev.cpu_flags & RP_FLAG_STORE:
-                    st["store_passes"] += 1
+                st["passes"] += n_passes
+                st["gmem_passes"] += n_gmem
+                st["sysmem_passes"] += n_sysmem
+                st["load_passes"] += n_load
+                st["store_passes"] += n_store
                 st["total_draws"] += draws
                 st["total_tiles"] += tiles
                 st["total_gmem_bytes"] += gmem_bytes
+                rp_rt_dims[bucket][dims_str] += n_passes
 
         # Frame boundary processing
-        if ev.ev_type == frame_ev_type:
+        if frame_ev_type is not None and ev.ev_type == frame_ev_type:
             swap_id = ev.arg0
             latch_wait_ms = 0.0
             flip_submit_ts_ms: float | None = None
@@ -1025,6 +1122,7 @@ def analyze_trace(
                 _record_stage(sc_name, "touch_to_latch_ms", touch_to_latch)
             is_active_touch = (
                 touches_since_prev_frame > 0
+                or finger_down
                 or (dt_since_touch is not None and 0.0 <= dt_since_touch <= DEFAULT_ACTIVE_TOUCH_TAIL_MS)
             )
             in_gesture_now = (
@@ -1033,35 +1131,54 @@ def analyze_trace(
                 or (last_touch_up_ts_ms is None and dt_since_touch is not None and 0.0 <= dt_since_touch <= DEFAULT_ACTIVE_GESTURE_TAIL_MS)
             )
 
-            # Determine inter-frame delta, excluding idle/screen-off & quiet inter-gesture gaps
+            # Determine inter-frame delta, excluding only genuinely quiet idle/screen-off gaps.
+            # NEVER exclude a gap when touch input occurred during the gap, finger is down,
+            # or we are inside an active gesture; active-input >500ms freezes must remain
+            # visible in both Raw and Active-Gesture distributions.
             if prev_frame_ts_ms is not None and win_idx == prev_window_idx:
                 dt_ms = ev.ts_ms - prev_frame_ts_ms
+                has_active_input = (
+                    active_touches_since_prev_frame > 0
+                    or finger_down
+                    or in_gesture_now
+                )
+                is_genuinely_quiet = (
+                    not has_active_input
+                    and (dt_since_touch is None or dt_since_touch > DEFAULT_TOUCH_IDLE_QUIET_MS)
+                )
+                is_idle_gap = (dt_ms > idle_gap_ms) and is_genuinely_quiet
                 is_touch_quiet_idle = (
                     touch_idle_gap_ms > 0.0
                     and sc_name in scenario_has_touch
                     and dt_ms > touch_idle_gap_ms
-                    and touches_since_prev_frame == 0
-                    and (dt_since_touch is None or dt_since_touch > DEFAULT_TOUCH_IDLE_QUIET_MS)
+                    and is_genuinely_quiet
                 )
+                is_active_freeze = (dt_ms > ACTIVE_FREEZE_THRESHOLD_MS) and has_active_input
                 rest_before_new_down = (
                     new_down_in_gap_ts_ms is not None
                     and (new_down_in_gap_ts_ms - prev_frame_ts_ms) > DEFAULT_INTER_GESTURE_REST_MS
                 )
-                is_active_gesture = (
+                if rest_before_new_down and in_gesture_now and not is_active_freeze:
+                    scenario_inter_gesture_pauses["__OVERALL__"] += 1
+                    scenario_inter_gesture_pauses[sc_name] += 1
+
+                is_active_gesture = is_active_freeze or (
                     in_gesture_now
                     and prev_was_in_gesture
                     and not rest_before_new_down
                     and not is_touch_quiet_idle
-                    and dt_ms <= idle_gap_ms
                 )
-                if rest_before_new_down and in_gesture_now:
-                    scenario_inter_gesture_pauses["__OVERALL__"] += 1
-                    scenario_inter_gesture_pauses[sc_name] += 1
 
-                if dt_ms > idle_gap_ms or is_touch_quiet_idle:
+                if is_idle_gap or is_touch_quiet_idle:
                     total_idle_excluded_ms += dt_ms
                     scenario_idle_excluded_ms[sc_name] += dt_ms
                 elif dt_ms > 0.0:
+                    if is_active_freeze:
+                        active_freeze_counts["__OVERALL__"] += 1
+                        active_freeze_counts[sc_name] += 1
+                        is_active_touch = True
+                    if win_idx >= 0:
+                        window_frame_counts[win_idx] += 1
                     # Include ALL compositor CBs that executed for this frame (e.g., 2-CB blur + composite)
                     frame_fences: list[int] = list(win_fences)
                     if fence_id != 0 and fence_id not in frame_fences:
@@ -1101,10 +1218,20 @@ def analyze_trace(
                     f_lock = max(win_kmd_lock) if win_kmd_lock else 0.0
                     f_wus = sum(win_wus) if win_wus else 0.0
                     f_m2v = sum(win_m2v) if win_m2v else 0.0
+                    f_h2m = max(win_hid_to_metal) if win_hid_to_metal else 0.0
                     f_irq = max(win_irq_delay) if win_irq_delay else 0.0
 
                     cause, detail = _classify_frame_stall(
-                        dt_ms, f_gpu, f_qwait, f_lock, f_wus, f_m2v, f_irq, latch_wait_ms
+                        dt_ms,
+                        f_gpu,
+                        f_qwait,
+                        f_lock,
+                        f_wus,
+                        f_m2v,
+                        f_irq,
+                        latch_wait_ms,
+                        hid_to_metal_ms=f_h2m,
+                        has_userspace_events=has_userspace_events,
                     )
                     fr = FrameRecord(
                         frame_idx=len(frame_records),
@@ -1120,6 +1247,7 @@ def analyze_trace(
                         kmd_lock_wait_ms=round(f_lock, 4),
                         wus_wait_ms=round(f_wus, 4),
                         m2v_encode_ms=round(f_m2v, 4),
+                        hid_to_metal_ms=round(f_h2m, 4),
                         fence_irq_delay_ms=round(f_irq, 4),
                         dpu_latch_wait_ms=round(latch_wait_ms, 4),
                         touch_to_latch_ms=round(touch_to_latch, 4),
@@ -1128,6 +1256,7 @@ def analyze_trace(
                         cb_count=cb_count,
                         active_touch=is_active_touch,
                         active_gesture=is_active_gesture,
+                        active_freeze=is_active_freeze,
                         fence_id=fence_id,
                         surface_id=surface_id,
                         root_cause=cause,
@@ -1151,6 +1280,7 @@ def analyze_trace(
             prev_was_in_gesture = in_gesture_now
             new_down_in_gap_ts_ms = None
             touches_since_prev_frame = 0
+            active_touches_since_prev_frame = 0
             win_fences.clear()
             win_gpu_exec.clear()
             win_kmd_qwait.clear()
@@ -1159,6 +1289,7 @@ def analyze_trace(
             win_kmd_lock.clear()
             win_wus.clear()
             win_m2v.clear()
+            win_hid_to_metal.clear()
             win_irq_delay.clear()
 
     def _summarize_bucket(
@@ -1297,11 +1428,31 @@ def analyze_trace(
         else:
             active_gesture_summary["anatomy_14_to_45ms"] = {"count": 0}
 
+        rp_raw = rp_stats[bucket_key]
+        rp_passes = rp_raw["passes"]
+        rp_summary = {
+            **rp_raw,
+            "gmem_pct": round(100.0 * rp_raw["gmem_passes"] / rp_passes, 2) if rp_passes > 0 else 0.0,
+            "sysmem_pct": round(100.0 * rp_raw["sysmem_passes"] / rp_passes, 2) if rp_passes > 0 else 0.0,
+            "avg_draws_per_pass": round(rp_raw["total_draws"] / rp_passes, 2) if rp_passes > 0 else 0.0,
+            "avg_tiles_per_pass": round(rp_raw["total_tiles"] / rp_passes, 2) if rp_passes > 0 else 0.0,
+            "avg_gmem_bytes_per_pass": round(rp_raw["total_gmem_bytes"] / rp_passes, 1) if rp_passes > 0 else 0.0,
+            "top_rt_dims": [
+                {
+                    "dims": dim,
+                    "passes": cnt,
+                    "pct": round(100.0 * cnt / rp_passes, 2),
+                }
+                for dim, cnt in rp_rt_dims[bucket_key].most_common(8)
+            ],
+        }
+
         return {
             "scenario_id": sc_id,
             "scenario_name": sc_name,
             "duration_s": active_s,
             "idle_excluded_s": round(idle_ms / 1000.0, 4),
+            "active_freeze_count": active_freeze_counts[bucket_key],
             "frame_count": n,
             "fps_avg": fps_avg,
             "fps_1pct_low": fps_1pct_low,
@@ -1319,7 +1470,7 @@ def analyze_trace(
                 "clusters": opp_clusters,
                 "reason_counts": {str(r): c for r, c in sorted(cpu_opp_reasons[bucket_key].items())},
             },
-            "render_pass_stats": dict(rp_stats[bucket_key]),
+            "render_pass_stats": rp_summary,
             "stall_causes": dict(sorted(stall_counts.items(), key=lambda kv: (-kv[1], kv[0]))),
         }
 
@@ -1352,9 +1503,47 @@ def analyze_trace(
     if overall["stall_causes"]:
         dominant_cause = next(iter(overall["stall_causes"].keys()))
 
+    missing_scenarios: list[str] = []
+    for w_idx, (w_sid, _, _) in enumerate(windows):
+        if window_frame_counts[w_idx] == 0:
+            nm = scenario_name_for(w_sid)
+            if nm not in missing_scenarios:
+                missing_scenarios.append(nm)
+
+    invalid_reasons: list[str] = []
+    if frame_source == "NONE":
+        invalid_reasons.append(
+            "frame_source=NONE (no DPU_LATCH, DPU_FLIP_SUBMIT, or FENCE_IRQ events)"
+        )
+    if overall["frame_count"] < min_frames:
+        invalid_reasons.append(
+            f"overall.frame_count={overall['frame_count']} < min_frames={min_frames}"
+        )
+    if overall["duration_s"] <= 0.0:
+        invalid_reasons.append(f"active_duration_s={overall['duration_s']} <= 0")
+    if missing_scenarios:
+        invalid_reasons.append(
+            f"started scenario window(s) produced 0 frames: {', '.join(missing_scenarios)}"
+        )
+
+    is_valid = len(invalid_reasons) == 0
+    validity = {
+        "valid": is_valid,
+        "status": "VALID" if is_valid else "INVALID",
+        "invalid_reasons": invalid_reasons,
+        "min_frames": min_frames,
+        "frame_count": overall["frame_count"],
+        "active_duration_s": overall["duration_s"],
+        "frame_source": frame_source,
+        "missing_scenarios": missing_scenarios,
+        "active_freeze_count": active_freeze_counts["__OVERALL__"],
+        "user_event_counts": user_event_counts,
+    }
+
     trace_dur_s = round((events[-1].ts_ms - events[0].ts_ms) / 1000.0, 4) if len(events) >= 2 else 0.0
     summary = {
         "schema_version": SCHEMA_VERSION,
+        "validity": validity,
         "header": {
             "magic": f"0x{hdr.magic:08x}",
             "version": hdr.version,
@@ -1374,6 +1563,7 @@ def analyze_trace(
             "active_duration_s": overall["duration_s"],
             "idle_excluded_s": overall["idle_excluded_s"],
             "event_type_counts": dict(sorted(type_counts.items())),
+            "user_event_counts": user_event_counts,
         },
         "overall": overall,
         "scenarios": scenarios_out,
@@ -1409,6 +1599,7 @@ def write_csv(path: Path, frames: list[FrameRecord]) -> None:
         "kmd_lock_wait_ms",
         "wus_wait_ms",
         "m2v_encode_ms",
+        "hid_to_metal_ms",
         "fence_irq_delay_ms",
         "dpu_latch_wait_ms",
         "touch_to_latch_ms",
@@ -1417,6 +1608,7 @@ def write_csv(path: Path, frames: list[FrameRecord]) -> None:
         "cb_count",
         "active_touch",
         "active_gesture",
+        "active_freeze",
         "fence_id",
         "surface_id",
         "root_cause",
@@ -1443,35 +1635,76 @@ def write_perfetto(path: Path, summary: dict[str, Any], trace_events: list[dict[
     path.write_text(json.dumps(payload, separators=(",", ":")) + "\n", encoding="utf-8")
 
 
+def _fmt_stage_val(stage: dict[str, Any] | None, stat_key: str = "p95") -> str:
+    if not stage or int(stage.get("count", 0)) == 0:
+        return "N/A"
+    return f"{float(stage.get(stat_key, 0.0)):.2f}"
+
+
 def render_markdown(summary: dict[str, Any]) -> str:
     hdr = summary["header"]
     ov = summary["overall"]
+    val = summary.get("validity", {})
+    ue_counts = val.get("user_event_counts") or hdr.get("user_event_counts") or {}
+    wus_present = int(ue_counts.get("METAL_WUS_WAIT", 0)) > 0
+    m2v_present = int(ue_counts.get("M2V_ENCODE_DONE", 0)) > 0
+    gpu_present = int(ov.get("stage_latencies_ms", {}).get("gpu_exec_ms", {}).get("count", 0)) > 0
+
+    status_str = val.get("status", "VALID" if ov["frame_count"] > 0 else "INVALID")
+    invalid_reasons = val.get("invalid_reasons", [])
+    validity_line = (
+        f"- **Validity**: **{status_str}**"
+        + (f" ({'; '.join(invalid_reasons)})" if invalid_reasons else "")
+    )
+    ue_summary = ", ".join(f"{name}={int(ue_counts.get(name, 0))}" for _, name in USER_EVENT_TYPES)
+    if ov["frame_count"] > 0:
+        overall_line = (
+            f"- **Overall**: {ov['frame_count']} frames, **FPS avg={ov['fps_avg']:.2f}**, **1% Low={ov['fps_1pct_low']:.2f}**, "
+            f"P50={ov['frame_time_ms']['p50']:.2f}ms, P95={ov['frame_time_ms']['p95']:.2f}ms, "
+            f"P99={ov['frame_time_ms']['p99']:.2f}ms, P99.9={ov['frame_time_ms']['p99_9']:.2f}ms"
+        )
+    else:
+        overall_line = "- **Overall**: 0 frames (FPS avg=N/A, 1% Low=N/A, P50=N/A, P95=N/A, P99=N/A, P99.9=N/A)"
+
     lines: list[str] = [
         "# TB376FC End-to-End Performance Trace Summary",
         "",
+        validity_line,
         f"- **Events**: {hdr['event_count']} retained / {hdr['total_written']} written (dropped={hdr['dropped']}, wrapped={hdr['wrapped']})",
-        f"- **Duration**: trace={hdr['trace_duration_s']:.3f}s, active={hdr['active_duration_s']:.3f}s, idle_excluded={hdr['idle_excluded_s']:.3f}s (frame_source={hdr['frame_source']})",
-        f"- **Overall**: {ov['frame_count']} frames, **FPS avg={ov['fps_avg']:.2f}**, **1% Low={ov['fps_1pct_low']:.2f}**, "
-        f"P50={ov['frame_time_ms']['p50']:.2f}ms, P95={ov['frame_time_ms']['p95']:.2f}ms, "
-        f"P99={ov['frame_time_ms']['p99']:.2f}ms, P99.9={ov['frame_time_ms']['p99_9']:.2f}ms",
+        f"- **Duration**: trace={hdr['trace_duration_s']:.3f}s, active={hdr['active_duration_s']:.3f}s, "
+        f"idle_excluded={hdr['idle_excluded_s']:.3f}s, active_freezes_gt_500ms={val.get('active_freeze_count', ov.get('active_freeze_count', 0))} "
+        f"(frame_source={hdr['frame_source']})",
+        overall_line,
         f"- **Jank frames**: >8.33ms={ov['jank_counts']['gt_8_33ms']}, >16.67ms={ov['jank_counts']['gt_16_67ms']}, "
         f">33.33ms={ov['jank_counts']['gt_33_33ms']}, >50ms={ov['jank_counts']['gt_50ms']}, >100ms={ov['jank_counts']['gt_100ms']}",
+        f"- **Userspace events**: {ue_summary}",
         "",
         "## Per-Scenario Breakdown",
         "",
-        "| Scenario | Frames | Avg FPS | 1% Low | P50 (ms) | P95 (ms) | P99 (ms) | >16.67ms | >33.33ms | GPU P95 | Queue P95 | WUS P95 | Latch P95 |",
-        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Scenario | Frames | Avg FPS | 1% Low | P50 (ms) | P95 (ms) | P99 (ms) | >16.67ms | >33.33ms | GPU P95 | Queue P95 | WUS P95 | M2V P95 | Latch P95 |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for name, sc in summary["scenarios"].items():
         ft = sc["frame_time_ms"]
         st = sc["stage_latencies_ms"]
         jk = sc["jank_counts"]
+        if sc["frame_count"] > 0:
+            fps_s = f"{sc['fps_avg']:.2f}"
+            low_s = f"{sc['fps_1pct_low']:.2f}"
+            p50_s = f"{ft['p50']:.2f}"
+            p95_s = f"{ft['p95']:.2f}"
+            p99_s = f"{ft['p99']:.2f}"
+        else:
+            fps_s = low_s = p50_s = p95_s = p99_s = "N/A"
         lines.append(
-            f"| {name} | {sc['frame_count']} | {sc['fps_avg']:.2f} | {sc['fps_1pct_low']:.2f} | "
-            f"{ft['p50']:.2f} | {ft['p95']:.2f} | {ft['p99']:.2f} | "
+            f"| {name} | {sc['frame_count']} | {fps_s} | {low_s} | "
+            f"{p50_s} | {p95_s} | {p99_s} | "
             f"{jk['gt_16_67ms']} | {jk['gt_33_33ms']} | "
-            f"{st['gpu_exec_ms']['p95']:.2f} | {st['kmd_queue_wait_ms']['p95']:.2f} | "
-            f"{st['wus_wait_ms']['p95']:.2f} | {st['dpu_latch_wait_ms']['p95']:.2f} |"
+            f"{_fmt_stage_val(st.get('gpu_exec_ms'), 'p95')} | "
+            f"{_fmt_stage_val(st.get('kmd_queue_wait_ms'), 'p95')} | "
+            f"{_fmt_stage_val(st.get('wus_wait_ms'), 'p95')} | "
+            f"{_fmt_stage_val(st.get('m2v_encode_ms'), 'p95')} | "
+            f"{_fmt_stage_val(st.get('dpu_latch_wait_ms'), 'p95')} |"
         )
 
     lines.extend(
@@ -1495,6 +1728,52 @@ def render_markdown(summary: dict[str, Any]) -> str:
             f"{ag['gpu_total_p95_ms']:.2f} | {ag['latch_p95_ms']:.2f} |"
         )
 
+    # RenderPass GMEM vs SYSMEM summary section
+    ov_rp = ov.get("render_pass_stats", {})
+    lines.extend(
+        [
+            "",
+            "## Render Pass Stats (GMEM vs SYSMEM)",
+            "",
+        ]
+    )
+    if int(ov_rp.get("passes", 0)) == 0:
+        lines.append("- **RenderPass telemetry**: N/A (0 `RENDER_PASS_STATS` events captured)")
+    else:
+        gmem_mib = ov_rp["total_gmem_bytes"] / (1024.0 * 1024.0)
+        avg_gmem_kib = ov_rp.get("avg_gmem_bytes_per_pass", 0.0) / 1024.0
+        top_dims_str = ", ".join(
+            f"`{d['dims']}` ({d['passes']}, {d['pct']:.1f}%)"
+            for d in ov_rp.get("top_rt_dims", [])[:5]
+        ) or "N/A"
+        lines.extend(
+            [
+                f"- **Overall**: passes={ov_rp['passes']}, GMEM={ov_rp['gmem_passes']} ({ov_rp.get('gmem_pct', 0.0):.1f}%), "
+                f"SYSMEM={ov_rp['sysmem_passes']} ({ov_rp.get('sysmem_pct', 0.0):.1f}%), "
+                f"load={ov_rp['load_passes']}, store={ov_rp['store_passes']}",
+                f"- **Workload**: draws={ov_rp['total_draws']} (avg {ov_rp.get('avg_draws_per_pass', 0.0):.2f}/pass), "
+                f"tiles={ov_rp['total_tiles']} (avg {ov_rp.get('avg_tiles_per_pass', 0.0):.2f}/pass), "
+                f"Est. DRAM={gmem_mib:.2f} MiB (avg {avg_gmem_kib:.1f} KiB/pass)",
+                f"- **Top RT dims**: {top_dims_str}",
+                "",
+                "| Scenario | Passes | GMEM (%) | SYSMEM (%) | Draws | Tiles | Est. DRAM (MiB) | Top RT Dim |",
+                "| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
+            ]
+        )
+        for name, sc in summary["scenarios"].items():
+            srp = sc.get("render_pass_stats", {})
+            if int(srp.get("passes", 0)) == 0:
+                lines.append(f"| {name} | 0 | N/A | N/A | N/A | N/A | N/A | N/A |")
+                continue
+            top_d = srp.get("top_rt_dims", [])
+            top_d_s = f"`{top_d[0]['dims']}`" if top_d else "N/A"
+            lines.append(
+                f"| {name} | {srp['passes']} | {srp['gmem_passes']} ({srp.get('gmem_pct', 0.0):.1f}%) | "
+                f"{srp['sysmem_passes']} ({srp.get('sysmem_pct', 0.0):.1f}%) | "
+                f"{srp['total_draws']} | {srp['total_tiles']} | "
+                f"{srp['total_gmem_bytes'] / (1024.0 * 1024.0):.2f} | {top_d_s} |"
+            )
+
     rc = summary["stall_root_cause_summary"]
     ccpu = ov["compositor_cpu_dist"]
     gopp = ov["gpu_opp_dist"]
@@ -1509,8 +1788,12 @@ def render_markdown(summary: dict[str, Any]) -> str:
             f"Prime(7)={ccpu['prime_cluster_count']} ({ccpu['prime_cluster_pct']:.1f}%) — "
             f"per-CPU: `{ccpu['by_cpu']}`",
             f"- **GPU OPP (`KMD_RB_WRITE`)** (`n={gopp['total']}`): "
-            f"avg={gopp['weighted_avg_opp']:.2f}, top=OPP {gopp['top_opp']}, range=[{gopp['min_opp']}..{gopp['max_opp']}] — "
-            f"dist: `{gopp['by_opp']}`",
+            + (
+                f"avg={gopp['weighted_avg_opp']:.2f}, top=OPP {gopp['top_opp']}, range=[{gopp['min_opp']}..{gopp['max_opp']}] — "
+                f"dist: `{gopp['by_opp']}`"
+                if gopp["total"] > 0
+                else "N/A (0 KMD_RB_WRITE events)"
+            ),
             "",
             "## Stall Root-Cause Classification (>16.67 ms)",
             "",
@@ -1525,15 +1808,18 @@ def render_markdown(summary: dict[str, Any]) -> str:
             "",
             "## Slowest 30 Frames",
             "",
-            "| # | Scenario | ts (ms) | Frame (ms) | GPU (ms) | Queue (ms) | WUS (ms) | Latch (ms) | Root Cause | Detail |",
-            "| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |",
+            "| # | Scenario | ts (ms) | Frame (ms) | GPU (ms) | Queue (ms) | WUS (ms) | M2V (ms) | Latch (ms) | Root Cause | Detail |",
+            "| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |",
         ]
     )
     for fr in summary["slowest_frames"]:
+        gpu_s = f"{fr['gpu_exec_ms']:.2f}" if gpu_present else "N/A"
+        wus_s = f"{fr['wus_wait_ms']:.2f}" if wus_present else "N/A"
+        m2v_s = f"{fr['m2v_encode_ms']:.2f}" if m2v_present else "N/A"
         lines.append(
             f"| {fr['frame_idx']} | {fr['scenario_name']} | {fr['latch_ts_ms']:.1f} | "
-            f"{fr['frame_time_ms']:.2f} | {fr['gpu_exec_ms']:.2f} | {fr['kmd_queue_wait_ms']:.2f} | "
-            f"{fr['wus_wait_ms']:.2f} | {fr['dpu_latch_wait_ms']:.2f} | "
+            f"{fr['frame_time_ms']:.2f} | {gpu_s} | {fr['kmd_queue_wait_ms']:.2f} | "
+            f"{wus_s} | {m2v_s} | {fr['dpu_latch_wait_ms']:.2f} | "
             f"`{fr['root_cause']}` | {fr['root_cause_detail']} |"
         )
     return "\n".join(lines) + "\n"
@@ -1566,7 +1852,8 @@ def _build_synthetic_prf1() -> bytes:
     t += 5.0
 
     for i in range(40):
-        # Inject a 2500ms screen-off / idle pause before frame 20 (must be excluded from overall & active_gesture!)
+        # Inject a genuinely quiet 2500ms screen-off / idle pause before frame 20
+        # (finger lifted at end of frame 19, 0 touches during gap -> must be excluded!).
         if i == 20:
             t += 2500.0
         # Inject a 291ms inter-swipe static pause (finger UP -> 225ms quiet -> new TOUCH_DOWN -> 66ms drag slop) before frame 34
@@ -1588,7 +1875,7 @@ def _build_synthetic_prf1() -> bytes:
             qwait_ms = 24.0
             latch_wait_ms = 2.0
         elif i == 28:
-            # Injected METAL_WUS_SYNC_STALL
+            # Injected METAL_WUS_SYNC_WAIT stall
             dt = 42.0
             gpu_ms = 3.0
             qwait_ms = 1.0
@@ -1596,12 +1883,12 @@ def _build_synthetic_prf1() -> bytes:
             latch_wait_ms = 1.5
 
         t_frame_end = t + dt
-        if i == 0 or i == 20:
+        if i == 0 or i == 21:
             emit(t + 0.5, EVT_TOUCH_REPORT, 0, 0, i, (1 << 24) | (1 << 16) | (1 << 8), 0)
-            emit(t + 0.8, EVT_HID_DISPATCH, 0, 0, i, 0, 0)
-        elif i % 2 == 0:
+            emit(t + 0.8, EVT_HID_DISPATCH, 0, 0, i, 0, ms_to_tb(0.15))
+        elif i != 20 and i % 2 == 0:
             emit(t + 0.5, EVT_TOUCH_REPORT, 0, 0, i, (1 << 24) | (1 << 16) | (2 << 8), 0)
-            emit(t + 0.8, EVT_HID_DISPATCH, 0, 0, i, 0, 0)
+            emit(t + 0.8, EVT_HID_DISPATCH, 0, 0, i, 0, ms_to_tb(0.15))
         emit(t + 1.0, EVT_METAL_COMMIT, 200, 2, swap, 0x100 + (i & 3), 0)
         if wus_ms > 0.0:
             emit(t + 1.2 + wus_ms, EVT_METAL_WUS_WAIT, 200, 2, 1, int(wus_ms * 1000), ms_to_tb(wus_ms))
@@ -1627,11 +1914,15 @@ def _build_synthetic_prf1() -> bytes:
             0,
             (18 | (120 << 16) | (2_400_000 << 32)),
         )
+        if i == 19:
+            # Lift finger cleanly before the 2500ms quiet screen-off idle gap
+            emit(t_frame_end + 0.2, EVT_TOUCH_REPORT, 0, 0, i, (1 << 24) | (0 << 16) | (3 << 8), 0)
 
         t = t_frame_end
         fence += 1
         swap += 1
 
+    emit(t + 1.0, EVT_TOUCH_REPORT, 0, 0, 39, (1 << 24) | (0 << 16) | (3 << 8), 0)
     emit(t + 2.0, EVT_SCENARIO_MARKER, 0, 0, 1, SCENARIO_PHASE_STOP, 0)
     t += 800.0  # Gap between scenarios
 
@@ -1702,12 +1993,18 @@ def run_self_test() -> int:
     hdr, events = parse_prf1_bytes(raw)
     summary, frames, perfetto_events = analyze_trace(hdr, events)
 
-    # 1. Verify scenario count & idle exclusion
+    # 1. Verify validity, scenario count & quiet idle exclusion
     assert summary["schema_version"] == SCHEMA_VERSION
+    assert summary["validity"]["valid"] is True
+    assert summary["validity"]["status"] == "VALID"
+    assert summary["validity"]["invalid_reasons"] == []
+    assert summary["validity"]["missing_scenarios"] == []
+    assert summary["validity"]["active_freeze_count"] == 0
+    assert summary["validity"]["user_event_counts"]["RENDER_PASS_STATS"] == 65
     assert set(summary["scenarios"].keys()) == {"HOME_SWIPE", "CONTROL_CENTER"}, summary["scenarios"].keys()
     hs = summary["scenarios"]["HOME_SWIPE"]
     cc = summary["scenarios"]["CONTROL_CENTER"]
-    # HOME_SWIPE had 40 latches -> 39 intervals, minus 1 excluded 2.5s idle pause = 38 active frames!
+    # HOME_SWIPE had 40 latches -> 39 intervals, minus 1 excluded quiet 2.5s idle pause = 38 active frames!
     assert hs["frame_count"] == 38, f"expected 38 active HOME_SWIPE frames, got {hs['frame_count']}"
     assert hs["idle_excluded_s"] >= 2.4, f"expected >=2.4s idle excluded, got {hs['idle_excluded_s']}"
     # CONTROL_CENTER had 25 latches -> 24 active frames
@@ -1725,7 +2022,7 @@ def run_self_test() -> int:
 
     causes = summary["overall"]["stall_causes"]
     assert causes.get("KMD_QUEUE_BACKLOG") == 2, causes
-    assert causes.get("METAL_WUS_SYNC_STALL") == 1, causes
+    assert causes.get("METAL_WUS_SYNC_WAIT") == 1, causes
     assert causes.get("GPU_EXEC_BOUND") == 3, causes
     assert causes.get("DPU_LATCH_OVERSHOOT") == 1, causes
     assert summary["stall_root_cause_summary"]["stalled_frames_gt_16_67ms"] == 8
@@ -1740,6 +2037,8 @@ def run_self_test() -> int:
         "wus_wait_ms",
         "dpu_latch_wait_ms",
         "touch_to_latch_ms",
+        "hid_dispatch_ms",
+        "hid_to_metal_ms",
         "m2v_encode_ms",
         "fence_irq_delay_ms",
     ):
@@ -1759,14 +2058,17 @@ def run_self_test() -> int:
     assert hs["active_touch"]["frame_count"] == 38
     assert cc["render_pass_stats"]["sysmem_passes"] == 3
     assert hs["render_pass_stats"]["gmem_passes"] == 40
+    assert summary["overall"]["render_pass_stats"]["top_rt_dims"][0]["dims"] == "3504x2190"
 
     # 4. Verify slowest 30 frames ordering & file exports (JSON, CSV, Perfetto, Markdown)
     assert len(summary["slowest_frames"]) == 30
     assert summary["slowest_frames"][0]["active_gesture"] is False  # 291ms inter-swipe pause!
     assert summary["slowest_frames"][1]["root_cause"] == "DPU_LATCH_OVERSHOOT"
-    assert summary["slowest_frames"][2]["root_cause"] == "METAL_WUS_SYNC_STALL"
+    assert summary["slowest_frames"][2]["root_cause"] == "METAL_WUS_SYNC_WAIT"
     md_preview = render_markdown(summary)
     assert "## Active-Gesture Breakdown" in md_preview
+    assert "## Render Pass Stats (GMEM vs SYSMEM)" in md_preview
+    assert "3504x2190" in md_preview
 
     with tempfile.TemporaryDirectory(prefix="tb376fc-perf-selftest-") as td:
         tdir = Path(td)
@@ -1791,7 +2093,7 @@ def run_self_test() -> int:
         phases = {e["ph"] for e in loaded_perf["traceEvents"]}
         assert {"M", "X", "i", "C"}.issubset(phases), phases
 
-    # 5. Verify empty valid trace (0 events) & corrupted magic rejection
+    # 5. Verify empty valid trace (0 events -> INVALID) & corrupted magic rejection
     empty_hdr = PRF1_HEADER_STRUCT.pack(
         PRF1_MAGIC, PRF1_VERSION, PRF1_HEADER_BYTES, PRF1_EVENT_BYTES,
         24_000_000, 19_200_000, 65536, 0, 0, 0, 0, 0, 0
@@ -1799,6 +2101,12 @@ def run_self_test() -> int:
     eh, ee = parse_prf1_bytes(empty_hdr)
     es, ef, _ = analyze_trace(eh, ee)
     assert es["overall"]["frame_count"] == 0 and len(ef) == 0
+    assert es["header"]["frame_source"] == "NONE"
+    assert es["validity"]["valid"] is False
+    assert es["validity"]["status"] == "INVALID"
+    assert len(es["validity"]["invalid_reasons"]) >= 3
+    empty_md = render_markdown(es)
+    assert "**INVALID**" in empty_md and "N/A" in empty_md
 
     try:
         parse_prf1_bytes(b"NOPE" + empty_hdr[4:])
@@ -1823,8 +2131,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--csv-out", type=Path, default=None, help="Output per-frame CSV path")
     ap.add_argument("--perfetto-out", type=Path, default=None, help="Output Perfetto/Chrome trace JSON path")
     ap.add_argument("--markdown-out", type=Path, default=None, help="Output Markdown summary path")
-    ap.add_argument("--idle-gap-ms", type=float, default=DEFAULT_IDLE_GAP_MS, help="Inter-frame gap threshold (ms) treated as idle/screen-off")
+    ap.add_argument("--idle-gap-ms", type=float, default=DEFAULT_IDLE_GAP_MS, help="Inter-frame gap threshold (ms) treated as idle/screen-off when genuinely quiet")
     ap.add_argument("--touch-idle-gap-ms", type=float, default=DEFAULT_TOUCH_IDLE_GAP_MS, help="Quiet zero-touch inter-frame gap threshold (ms) treated as idle (0 to disable)")
+    ap.add_argument("--min-frames", type=int, default=DEFAULT_MIN_FRAMES, help="Minimum overall active frame count required for VALID status (default: 10)")
     ap.add_argument("--allow-truncated", action="store_true", help="Parse complete events even if file is truncated")
     ap.add_argument("--print-json", action="store_true", help="Print JSON summary to stdout")
     ap.add_argument("--self-test", action="store_true", help="Run built-in synthetic trace verification suite")
@@ -1838,7 +2147,11 @@ def main(argv: list[str] | None = None) -> int:
     raw = args.input.read_bytes()
     hdr, events = parse_prf1_bytes(raw, allow_truncated=args.allow_truncated)
     summary, frames, perfetto_events = analyze_trace(
-        hdr, events, idle_gap_ms=args.idle_gap_ms, touch_idle_gap_ms=args.touch_idle_gap_ms
+        hdr,
+        events,
+        idle_gap_ms=args.idle_gap_ms,
+        touch_idle_gap_ms=args.touch_idle_gap_ms,
+        min_frames=args.min_frames,
     )
 
     if args.json_out is not None:

@@ -24,15 +24,17 @@ import ctypes
 import dataclasses
 import errno
 import fcntl
+import importlib.util
 import json
 import os
+import re
 import struct
 import sys
 import tempfile
 import time
 import zlib
 from pathlib import Path
-from typing import Callable, Optional, Sequence
+from typing import Any, Callable, Optional, Sequence
 
 sys.dont_write_bytecode = True
 
@@ -91,7 +93,7 @@ PERF_EVENT_FMT = "<QIHHIIQ"  # 32 B packed LE
 PERF_PULL_MAX_DATA = 3520
 PERF_DEFAULT_TIMEBASE_HZ = 24_000_000
 PERF_DEFAULT_GPU_CLK_HZ = 19_200_000
-PERF_DEFAULT_RING_CAP = 65536
+PERF_DEFAULT_RING_CAP = 131072
 
 PERF_CTRL_HEADER = b"PRF0"
 PERF_CTRL_ENABLE = b"PRFE"
@@ -100,11 +102,35 @@ PERF_CTRL_RESET = b"PRFR"
 PERF_PULL_MAGIC = b"PRFP"
 PWRKEY_MAGIC = b"KEY1"
 
-# PerfTrace event types relevant to benchmark harness
+# PerfTrace event types relevant to benchmark harness & readiness/userspace gates
 EVT_TOUCH_REPORT = 1
+EVT_HID_DISPATCH = 2
+EVT_METAL_COMMIT = 3
+EVT_METAL_WUS_WAIT = 4
+EVT_M2V_ENCODE_DONE = 5
+EVT_KMD_RB_WRITE = 8
+EVT_FENCE_IRQ = 10
+EVT_DPU_FLIP_SUBMIT = 12
+EVT_DPU_LATCH = 13
+EVT_CPU_FREQ_CHANGE = 14
+EVT_RENDER_PASS_STATS = 15
 EVT_SCENARIO_MARKER = 16
 MARKER_START = 1
 MARKER_END = 2
+
+USERSPACE_EVENT_NAMES: dict[int, str] = {
+    EVT_HID_DISPATCH: "HID_DISPATCH",
+    EVT_METAL_COMMIT: "METAL_COMMIT",
+    EVT_METAL_WUS_WAIT: "METAL_WUS_WAIT",
+    EVT_M2V_ENCODE_DONE: "M2V_ENCODE_DONE",
+    EVT_RENDER_PASS_STATS: "RENDER_PASS_STATS",
+}
+DEFAULT_REQUIRED_USERSPACE_EVENTS: tuple[str, ...] = (
+    "HID_DISPATCH",
+    "METAL_COMMIT",
+    "M2V_ENCODE_DONE",
+    "RENDER_PASS_STATS",
+)
 
 # Canonical benchmark profile & scenario maps (matches Tb376fcBenchGestures.h)
 BENCH_PROFILES: dict[str, int] = {
@@ -121,7 +147,7 @@ BENCH_PROFILES: dict[str, int] = {
 }
 
 BENCH_PROFILE_DURATION_S: dict[int, float] = {
-    5: 67.0,
+    5: 68.0,
     6: 64.0,
     10: 17.0,
     11: 12.0,
@@ -383,6 +409,210 @@ def resolve_profile(spec: str | int) -> int:
 
 
 # =============================================================================
+# Offline PRF1 Inspection, Userspace Gate & Thermal Log Parsers
+# =============================================================================
+_THM_LINE_RE = re.compile(
+    r"\[tb376fc-gpu-thm\].*?cpu=([0-9]+(?:\.[0-9]+)?)C\s+"
+    r"gpu=([0-9]+(?:\.[0-9]+)?)C\s+pk=([0-9]+(?:\.[0-9]+)?)C"
+    r"(?:\s+cap=(\d+))?"
+)
+_TSENS_LINE_RE = re.compile(
+    r"\[tb376fc-tsens-ro\].*?cpu=([0-9]+(?:\.[0-9]+)?)C\s+"
+    r"gpu=([0-9]+(?:\.[0-9]+)?)C\s+max=([0-9]+(?:\.[0-9]+)?)C"
+)
+_GPU_TSENS_RE = re.compile(r"\[tb376fc-gpu\].*?tsens=([0-9]+(?:\.[0-9]+)?)C")
+
+
+def parse_thermal_telemetry(log_text: str) -> dict[str, Any]:
+    """Parse kernel thermal telemetry lines streamed over TDBG PKT_LOG_DATA."""
+    cpu_vals: list[float] = []
+    gpu_vals: list[float] = []
+    peak_vals: list[float] = []
+    cap_events = 0
+
+    for line in log_text.splitlines():
+        m = _THM_LINE_RE.search(line)
+        if m:
+            cpu_vals.append(float(m.group(1)))
+            gpu_vals.append(float(m.group(2)))
+            peak_vals.append(float(m.group(3)))
+            if m.group(4) is not None and int(m.group(4)) > 0:
+                cap_events += 1
+            continue
+        m = _TSENS_LINE_RE.search(line)
+        if m:
+            cpu_vals.append(float(m.group(1)))
+            gpu_vals.append(float(m.group(2)))
+            peak_vals.append(float(m.group(3)))
+            continue
+        m = _GPU_TSENS_RE.search(line)
+        if m:
+            peak_vals.append(float(m.group(1)))
+
+    def _agg(vals: list[float]) -> tuple[Optional[float], Optional[float], Optional[float]]:
+        if not vals:
+            return None, None, None
+        return round(min(vals), 2), round(max(vals), 2), round(sum(vals) / len(vals), 2)
+
+    cpu_min, cpu_max, cpu_avg = _agg(cpu_vals)
+    gpu_min, gpu_max, gpu_avg = _agg(gpu_vals)
+    _, pk_max, _ = _agg(peak_vals)
+    return {
+        "samples": max(len(cpu_vals), len(gpu_vals), len(peak_vals)),
+        "cpu_c_min": cpu_min,
+        "cpu_c_max": cpu_max,
+        "cpu_c_avg": cpu_avg,
+        "gpu_c_min": gpu_min,
+        "gpu_c_max": gpu_max,
+        "gpu_c_avg": gpu_avg,
+        "peak_c_max": pk_max,
+        "cap_events": cap_events,
+    }
+
+
+def _load_analyzer_module() -> Any:
+    mod_name = "_tb376fc_analyze_perf_trace"
+    existing = sys.modules.get(mod_name)
+    if existing is not None:
+        return existing
+    analyzer_path = Path(__file__).resolve().parent / "analyze_perf_trace.py"
+    spec = importlib.util.spec_from_file_location(mod_name, str(analyzer_path))
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Failed to load sibling analyzer: {analyzer_path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def parse_required_userspace_spec(spec: Optional[str]) -> tuple[str, ...]:
+    if not spec:
+        return DEFAULT_REQUIRED_USERSPACE_EVENTS
+    valid_names = set(USERSPACE_EVENT_NAMES.values())
+    names: list[str] = []
+    for tok in spec.split(","):
+        nm = tok.strip().upper()
+        if not nm:
+            continue
+        if nm not in valid_names:
+            raise ValueError(
+                f"Unknown userspace PRF1 event '{nm}' (valid: {', '.join(sorted(valid_names))})"
+            )
+        if nm not in names:
+            names.append(nm)
+    return tuple(names) if names else DEFAULT_REQUIRED_USERSPACE_EVENTS
+
+
+def inspect_prf1_blob(blob: bytes) -> dict[str, Any]:
+    """Quickly parse PRF1 header + events for readiness & userspace event gates."""
+    hdr = PerfHeader.from_bytes(blob)
+    user_counts: dict[str, int] = {name: 0 for name in USERSPACE_EVENT_NAMES.values()}
+    dpu_latches = 0
+    dpu_flips = 0
+    fence_irqs = 0
+    latch_ticks: list[int] = []
+    ticks_to_ms = 1000.0 / float(hdr.timebase_hz) if hdr.timebase_hz > 0 else 0.0
+
+    for idx in range(hdr.count):
+        ev = PerfEvent.from_bytes(blob, PERF_HEADER_BYTES + idx * PERF_EVENT_BYTES)
+        uname = USERSPACE_EVENT_NAMES.get(ev.event_type)
+        if uname is not None:
+            user_counts[uname] += 1
+        if ev.event_type == EVT_DPU_LATCH:
+            dpu_latches += 1
+            latch_ticks.append(ev.ts_ticks)
+        elif ev.event_type == EVT_DPU_FLIP_SUBMIT:
+            dpu_flips += 1
+        elif ev.event_type == EVT_FENCE_IRQ:
+            fence_irqs += 1
+
+    max_latch_gap_ms = 0.0
+    if len(latch_ticks) >= 2 and ticks_to_ms > 0.0:
+        latch_ticks.sort()
+        for prev_t, cur_t in zip(latch_ticks, latch_ticks[1:]):
+            gap_ms = (cur_t - prev_t) * ticks_to_ms
+            if gap_ms > max_latch_gap_ms:
+                max_latch_gap_ms = gap_ms
+
+    return {
+        "header": hdr.to_dict(),
+        "dpu_latches": dpu_latches,
+        "dpu_flips": dpu_flips,
+        "fence_irqs": fence_irqs,
+        "max_latch_gap_ms": round(max_latch_gap_ms, 3),
+        "user_event_counts": user_counts,
+    }
+
+
+def check_userspace_events(
+    user_event_counts: dict[str, int],
+    *,
+    required_events: Optional[Sequence[str]] = None,
+) -> dict[str, Any]:
+    req = tuple(required_events) if required_events else DEFAULT_REQUIRED_USERSPACE_EVENTS
+    missing = [name for name in req if int(user_event_counts.get(name, 0)) <= 0]
+    return {
+        "ok": len(missing) == 0,
+        "required": list(req),
+        "missing": missing,
+        "counts": {name: int(user_event_counts.get(name, 0)) for name in USERSPACE_EVENT_NAMES.values()},
+    }
+
+
+def render_soak_markdown(manifest: dict[str, Any]) -> str:
+    """Render a concise Markdown table summarizing per-run soak validity, OPP, and thermals."""
+    lines: list[str] = [
+        "# TB376FC Sustained Performance Soak Report",
+        "",
+        f"- **Profile**: `{manifest['profile']}` | **Target duration**: {manifest['soak_minutes']:.1f} min | "
+        f"**Elapsed**: {manifest['total_elapsed_s']:.1f} s",
+        f"- **Runs**: {manifest['valid_runs']}/{manifest['runs_completed']} valid "
+        f"(all_valid={manifest['all_valid']}, active_freezes={manifest['total_active_freezes']}, "
+        f"any_panic={manifest['any_panic']}, smmu_faults={manifest['total_smmu_faults']})",
+    ]
+    if manifest.get("readiness"):
+        rdy = manifest["readiness"]
+        lines.append(
+            f"- **Pre-run readiness gate**: ready={rdy['ready']} in {rdy['elapsed_s']:.2f}s "
+            f"(polls={rdy['polls']}, latches={rdy['total_dpu_latches']}, flips={rdy['total_dpu_flips']})"
+        )
+    lines.extend(
+        [
+            "",
+            "| Run | Offset (s) | Status | Frames | FPS Avg | P99 (ms) | Freezes | GPU OPP (avg/range) | CPU/GPU/Peak (°C) | Caps | SMMU Faults |",
+            "| ---: | ---: | --- | ---: | ---: | ---: | ---: | --- | --- | ---: | ---: |",
+        ]
+    )
+    for run in manifest.get("runs", []):
+        val = run["validity"]
+        perf = run["performance"]
+        gopp = run["opp"]["gpu_opp"]
+        thm = run["thermal"]
+        dev = run["device_status"]
+        opp_s = (
+            f"{gopp['weighted_avg_opp']:.2f} [{gopp['min_opp']}..{gopp['max_opp']}]"
+            if int(gopp.get("total", 0)) > 0
+            else "N/A"
+        )
+        if int(thm.get("samples", 0)) > 0:
+            c_s = f"{thm['cpu_c_max']:.1f}" if thm["cpu_c_max"] is not None else "N/A"
+            g_s = f"{thm['gpu_c_max']:.1f}" if thm["gpu_c_max"] is not None else "N/A"
+            p_s = f"{thm['peak_c_max']:.1f}" if thm["peak_c_max"] is not None else "N/A"
+            thm_s = f"{c_s} / {g_s} / {p_s}"
+        else:
+            thm_s = "N/A"
+        fps_s = f"{perf['fps_avg']:.2f}" if val["frame_count"] > 0 else "N/A"
+        p99_s = f"{perf['p99_ms']:.2f}" if val["frame_count"] > 0 else "N/A"
+        lines.append(
+            f"| {run['run_index']} | {run['started_offset_s']:.1f} | **{val['status']}** | "
+            f"{val['frame_count']} | {fps_s} | {p99_s} | {val['active_freeze_count']} | "
+            f"{opp_s} | {thm_s} | {thm['cap_events']} | {dev['smmu_fault_count']} |"
+        )
+    lines.append("")
+    return "\n".join(lines)
+
+
+# =============================================================================
 # Pluggable USB Transport Abstraction
 # =============================================================================
 class UsbTransport:
@@ -593,6 +823,7 @@ class UsbPerfClient:
         self._seq = 0
         self._log_cb = log_callback
         self._rx_queue: list[TdbgFrame] = []
+        self._capture_log_chunks: Optional[list[bytes]] = None
 
     def _next_seq(self) -> int:
         self._seq = (self._seq + 1) & 0xFFFFFFFF
@@ -617,8 +848,54 @@ class UsbPerfClient:
         return frames[0]
 
     def _handle_background_frame(self, frame: TdbgFrame) -> None:
-        if frame.pkt_type in (PKT_LOG_DATA, PKT_PANIC_FLUSH) and self._log_cb is not None:
-            self._log_cb(frame.payload)
+        if frame.pkt_type in (PKT_LOG_DATA, PKT_PANIC_FLUSH):
+            if self._capture_log_chunks is not None:
+                self._capture_log_chunks.append(frame.payload)
+            if self._log_cb is not None:
+                self._log_cb(frame.payload)
+
+    def _wait_and_drain_logs(
+        self,
+        duration_s: float,
+        *,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        monotonic_fn: Callable[[], float] = time.monotonic,
+    ) -> None:
+        """Wait for duration_s while draining background TDBG log frames cleanly."""
+        bg_types = (PKT_LOG_DATA, PKT_PANIC_FLUSH, PKT_HEARTBEAT, PKT_DROP_NOTICE)
+
+        def _quick_drain() -> None:
+            for _ in range(64):
+                frame = self._read_next_frame(timeout_ms=1)
+                if frame is None:
+                    break
+                if frame.pkt_type in bg_types:
+                    self._handle_background_frame(frame)
+                else:
+                    self._rx_queue.insert(0, frame)
+                    break
+
+        if duration_s <= 0.0:
+            _quick_drain()
+            return
+        if sleep_fn is not time.sleep or monotonic_fn is not time.monotonic:
+            sleep_fn(duration_s)
+            _quick_drain()
+            return
+        deadline = monotonic_fn() + duration_s
+        while True:
+            rem_s = deadline - monotonic_fn()
+            if rem_s <= 0.0:
+                break
+            rem_ms = max(10, min(250, int(rem_s * 1000.0)))
+            frame = self._read_next_frame(timeout_ms=rem_ms)
+            if frame is None:
+                continue
+            if frame.pkt_type in bg_types:
+                self._handle_background_frame(frame)
+            else:
+                self._rx_queue.insert(0, frame)
+                time.sleep(min(0.05, max(0.0, deadline - monotonic_fn())))
 
     def _await_cmd_reply(self, timeout_s: float = 5.0) -> TdbgFrame:
         deadline = time.monotonic() + timeout_s
@@ -797,6 +1074,100 @@ class UsbPerfClient:
                 )
         return out, hdr
 
+    def wait_for_display_ready(
+        self,
+        *,
+        timeout_s: float = 60.0,
+        poll_interval_s: float = 1.0,
+        min_flips: int = 2,
+        stable_polls: int = 2,
+        max_stall_ms: float = 500.0,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        monotonic_fn: Callable[[], float] = time.monotonic,
+    ) -> dict[str, Any]:
+        """Pre-run SpringBoard/display readiness gate.
+
+        Polls PerfTrace windows until live DPU flip/latch progress is observed
+        and `stable_polls` consecutive windows complete with zero panics and no
+        >max_stall_ms display stall, preventing cold-boot contamination of Run 1.
+        """
+        if timeout_s <= 0.0:
+            raise ValueError(f"timeout_s must be > 0 (got {timeout_s})")
+        if poll_interval_s < 0.0:
+            raise ValueError(f"poll_interval_s must be >= 0 (got {poll_interval_s})")
+        if min_flips < 1:
+            raise ValueError(f"min_flips must be >= 1 (got {min_flips})")
+        if stable_polls < 1:
+            raise ValueError(f"stable_polls must be >= 1 (got {stable_polls})")
+
+        t0 = monotonic_fn()
+        deadline = t0 + timeout_s
+        self.ping(b"RDY")
+        last_status = self.status()
+        if last_status.panic_flag != 0:
+            raise TdbgProtocolError(
+                f"Device reported panic_flag={last_status.panic_flag} during readiness gate"
+            )
+
+        total_latches = 0
+        total_flips = 0
+        polls = 0
+        seen_live_flips = False
+        consecutive_stable = 0
+
+        while True:
+            self.perf_enable()
+            self.perf_reset()
+            rem = max(0.0, deadline - monotonic_fn())
+            wait_step = min(poll_interval_s, rem) if poll_interval_s > 0.0 else 0.0
+            self._wait_and_drain_logs(
+                wait_step, sleep_fn=sleep_fn, monotonic_fn=monotonic_fn
+            )
+            blob, _ = self.perf_pull()
+            info = inspect_prf1_blob(blob)
+            polls += 1
+            win_latches = int(info["dpu_latches"])
+            win_flips = int(info["dpu_flips"])
+            max_gap = float(info["max_latch_gap_ms"])
+            total_latches += win_latches
+            total_flips += win_flips
+
+            last_status = self.status()
+            if last_status.panic_flag != 0:
+                raise TdbgProtocolError(
+                    f"Device panicked during readiness gate (panic_flag={last_status.panic_flag})"
+                )
+
+            progress = total_latches if total_latches > 0 else total_flips
+            if progress >= min_flips:
+                seen_live_flips = True
+
+            if seen_live_flips and max_gap <= max_stall_ms:
+                consecutive_stable += 1
+            else:
+                consecutive_stable = 0
+
+            if seen_live_flips and consecutive_stable >= stable_polls:
+                self.perf_reset()
+                return {
+                    "ready": True,
+                    "elapsed_s": round(max(0.0, monotonic_fn() - t0), 3),
+                    "polls": polls,
+                    "total_dpu_latches": total_latches,
+                    "total_dpu_flips": total_flips,
+                    "stable_polls": consecutive_stable,
+                    "panic_flag": last_status.panic_flag,
+                    "smmu_fault_count": last_status.smmu_fault_count,
+                }
+
+            if monotonic_fn() >= deadline:
+                raise TdbgProtocolError(
+                    f"SpringBoard/display readiness gate timed out after "
+                    f"{monotonic_fn() - t0:.1f}s (polls={polls}, "
+                    f"dpu_latches={total_latches}, dpu_flips={total_flips}, "
+                    f"stable_polls={consecutive_stable}/{stable_polls})"
+                )
+
     def run_benchmark(
         self,
         profile: str | int,
@@ -806,30 +1177,260 @@ class UsbPerfClient:
         settle_s: float = 0.5,
         reset_before: bool = True,
         disable_after: bool = True,
+        wait_ready: bool = False,
+        ready_timeout_s: float = 60.0,
+        ready_poll_s: float = 1.0,
+        ready_min_flips: int = 2,
+        ready_stable_polls: int = 2,
+        require_userspace_events: bool = False,
+        required_userspace_events: Optional[Sequence[str]] = None,
         sleep_fn: Callable[[float], None] = time.sleep,
-    ) -> dict[str, object]:
-        """Run a full enable -> reset -> swipe -> wait -> disable -> pull cycle."""
+        monotonic_fn: Callable[[], float] = time.monotonic,
+    ) -> dict[str, Any]:
+        """Run a full [wait_ready ->] enable -> reset -> swipe -> wait -> disable -> pull cycle."""
         prof = resolve_profile(profile)
-        self.perf_enable()
-        if reset_before:
-            self.perf_reset()
-        self.swipe(prof)
-        dur_s = BENCH_PROFILE_DURATION_S.get(prof, 15.0) if wait_s is None else wait_s
-        if dur_s > 0.0:
-            sleep_fn(dur_s)
-        if settle_s > 0.0:
-            sleep_fn(settle_s)
-        if disable_after:
-            self.perf_disable()
-        blob, hdr = self.perf_pull()
+        readiness: Optional[dict[str, Any]] = None
+        if wait_ready:
+            readiness = self.wait_for_display_ready(
+                timeout_s=ready_timeout_s,
+                poll_interval_s=ready_poll_s,
+                min_flips=ready_min_flips,
+                stable_polls=ready_stable_polls,
+                sleep_fn=sleep_fn,
+                monotonic_fn=monotonic_fn,
+            )
+
+        log_chunks: list[bytes] = []
+        prev_capture = self._capture_log_chunks
+        self._capture_log_chunks = log_chunks
+        try:
+            self.perf_enable()
+            if reset_before:
+                self.perf_reset()
+            self.swipe(prof)
+            dur_s = BENCH_PROFILE_DURATION_S.get(prof, 15.0) if wait_s is None else wait_s
+            if dur_s > 0.0:
+                self._wait_and_drain_logs(
+                    dur_s, sleep_fn=sleep_fn, monotonic_fn=monotonic_fn
+                )
+            if settle_s > 0.0:
+                self._wait_and_drain_logs(
+                    settle_s, sleep_fn=sleep_fn, monotonic_fn=monotonic_fn
+                )
+            else:
+                self._wait_and_drain_logs(
+                    0.0, sleep_fn=sleep_fn, monotonic_fn=monotonic_fn
+                )
+            if disable_after:
+                self.perf_disable()
+            blob, hdr = self.perf_pull()
+        finally:
+            self._capture_log_chunks = prev_capture
+
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_bytes(blob)
+
+        info = inspect_prf1_blob(blob)
+        ue_check = check_userspace_events(
+            info["user_event_counts"],
+            required_events=required_userspace_events,
+        )
+        if require_userspace_events and not ue_check["ok"]:
+            raise TdbgProtocolError(
+                f"Required userspace PRF1 events missing in {out_path.name}: "
+                f"{', '.join(ue_check['missing'])} (observed={ue_check['counts']})"
+            )
+
+        log_text = b"".join(log_chunks).decode("utf-8", errors="replace")
+        thermal = parse_thermal_telemetry(log_text)
         return {
             "profile": prof,
             "output_path": str(out_path),
             "bytes_written": len(blob),
             "header": hdr.to_dict() if hdr is not None else None,
+            "user_event_counts": info["user_event_counts"],
+            "userspace_check": ue_check,
+            "thermal": thermal,
+            "readiness": readiness,
         }
+
+    def run_soak(
+        self,
+        profile: str | int,
+        out_dir: Path,
+        *,
+        soak_minutes: float,
+        cooldown_s: float = 5.0,
+        wait_s: Optional[float] = None,
+        settle_s: float = 0.5,
+        wait_ready: bool = True,
+        ready_timeout_s: float = 60.0,
+        ready_poll_s: float = 1.0,
+        ready_min_flips: int = 2,
+        ready_stable_polls: int = 2,
+        require_userspace_events: bool = False,
+        required_userspace_events: Optional[Sequence[str]] = None,
+        min_frames: int = 10,
+        max_runs: Optional[int] = None,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        monotonic_fn: Callable[[], float] = time.monotonic,
+    ) -> dict[str, Any]:
+        """Run a sustained multi-run soak for `soak_minutes`, recording thermal/OPP/validity stats."""
+        if soak_minutes <= 0.0:
+            raise ValueError(f"soak_minutes must be > 0 (got {soak_minutes})")
+        if cooldown_s < 0.0:
+            raise ValueError(f"cooldown_s must be >= 0 (got {cooldown_s})")
+
+        prof = resolve_profile(profile)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        analyzer = _load_analyzer_module()
+
+        readiness: Optional[dict[str, Any]] = None
+        if wait_ready:
+            readiness = self.wait_for_display_ready(
+                timeout_s=ready_timeout_s,
+                poll_interval_s=ready_poll_s,
+                min_flips=ready_min_flips,
+                stable_polls=ready_stable_polls,
+                sleep_fn=sleep_fn,
+                monotonic_fn=monotonic_fn,
+            )
+
+        soak_start = monotonic_fn()
+        soak_deadline = soak_start + (soak_minutes * 60.0)
+        runs: list[dict[str, Any]] = []
+        run_idx = 0
+
+        while True:
+            run_idx += 1
+            run_start = monotonic_fn()
+            trace_path = out_dir / f"run_{run_idx:02d}.prf1"
+            summary_path = out_dir / f"run_{run_idx:02d}.summary.json"
+
+            bench_res = self.run_benchmark(
+                prof,
+                trace_path,
+                wait_s=wait_s,
+                settle_s=settle_s,
+                reset_before=True,
+                disable_after=True,
+                wait_ready=False,
+                require_userspace_events=False,
+                required_userspace_events=required_userspace_events,
+                sleep_fn=sleep_fn,
+                monotonic_fn=monotonic_fn,
+            )
+
+            raw_blob = trace_path.read_bytes()
+            phdr, pevs = analyzer.parse_prf1_bytes(raw_blob)
+            summary, _, _ = analyzer.analyze_trace(phdr, pevs, min_frames=min_frames)
+            summary_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+
+            dev_st = self.status()
+            val = summary["validity"]
+            ov = summary["overall"]
+            ue_check = bench_res["userspace_check"]
+            run_valid = bool(val["valid"]) and (
+                (not require_userspace_events) or bool(ue_check["ok"])
+            ) and (dev_st.panic_flag == 0)
+
+            run_entry = {
+                "run_index": run_idx,
+                "started_offset_s": round(max(0.0, run_start - soak_start), 2),
+                "duration_s": round(max(0.0, monotonic_fn() - run_start), 2),
+                "trace_path": str(trace_path),
+                "summary_path": str(summary_path),
+                "run_valid": run_valid,
+                "validity": val,
+                "performance": {
+                    "fps_avg": ov["fps_avg"],
+                    "fps_1pct_low": ov["fps_1pct_low"],
+                    "p50_ms": ov["frame_time_ms"]["p50"],
+                    "p95_ms": ov["frame_time_ms"]["p95"],
+                    "p99_ms": ov["frame_time_ms"]["p99"],
+                    "max_ms": ov["frame_time_ms"]["max"],
+                    "gt_16_67ms": ov["jank_counts"]["gt_16_67ms"],
+                },
+                "opp": {
+                    "gpu_opp": ov["gpu_opp_dist"],
+                    "cpu_opp": ov["cpu_opp"],
+                },
+                "thermal": bench_res["thermal"],
+                "userspace_check": ue_check,
+                "device_status": {
+                    "smmu_fault_count": dev_st.smmu_fault_count,
+                    "panic_flag": dev_st.panic_flag,
+                    "ring_dropped": int(summary["header"]["dropped"]),
+                },
+            }
+            runs.append(run_entry)
+
+            if dev_st.panic_flag != 0:
+                break
+            if max_runs is not None and run_idx >= max_runs:
+                break
+            now = monotonic_fn()
+            if now >= soak_deadline:
+                break
+            if cooldown_s > 0.0:
+                rem = soak_deadline - now
+                self._wait_and_drain_logs(
+                    min(cooldown_s, rem), sleep_fn=sleep_fn, monotonic_fn=monotonic_fn
+                )
+                if monotonic_fn() >= soak_deadline:
+                    break
+
+        valid_runs = sum(1 for r in runs if r["run_valid"])
+        invalid_runs = len(runs) - valid_runs
+        total_freezes = sum(int(r["validity"]["active_freeze_count"]) for r in runs)
+        any_panic = any(int(r["device_status"]["panic_flag"]) != 0 for r in runs)
+        max_smmu_faults = max((int(r["device_status"]["smmu_fault_count"]) for r in runs), default=0)
+        all_ue_ok = all(bool(r["userspace_check"]["ok"]) for r in runs)
+
+        cpu_maxes = [r["thermal"]["cpu_c_max"] for r in runs if r["thermal"]["cpu_c_max"] is not None]
+        gpu_maxes = [r["thermal"]["gpu_c_max"] for r in runs if r["thermal"]["gpu_c_max"] is not None]
+        pk_maxes = [r["thermal"]["peak_c_max"] for r in runs if r["thermal"]["peak_c_max"] is not None]
+        gpu_opps = [
+            float(r["opp"]["gpu_opp"]["weighted_avg_opp"])
+            for r in runs
+            if int(r["opp"]["gpu_opp"].get("total", 0)) > 0
+        ]
+
+        manifest: dict[str, Any] = {
+            "profile": prof,
+            "out_dir": str(out_dir),
+            "soak_minutes": soak_minutes,
+            "total_elapsed_s": round(max(0.0, monotonic_fn() - soak_start), 2),
+            "runs_completed": len(runs),
+            "valid_runs": valid_runs,
+            "invalid_runs": invalid_runs,
+            "all_valid": (len(runs) > 0 and invalid_runs == 0),
+            "require_userspace_events": require_userspace_events,
+            "all_userspace_ok": all_ue_ok,
+            "total_active_freezes": total_freezes,
+            "any_panic": any_panic,
+            "total_smmu_faults": max_smmu_faults,
+            "readiness": readiness,
+            "thermal_summary": {
+                "cpu_c_peak": max(cpu_maxes) if cpu_maxes else None,
+                "gpu_c_peak": max(gpu_maxes) if gpu_maxes else None,
+                "peak_c_max": max(pk_maxes) if pk_maxes else None,
+                "total_cap_events": sum(int(r["thermal"]["cap_events"]) for r in runs),
+            },
+            "opp_summary": {
+                "gpu_opp_avg_across_runs": round(sum(gpu_opps) / len(gpu_opps), 2) if gpu_opps else None,
+                "gpu_opp_min_run_avg": round(min(gpu_opps), 2) if gpu_opps else None,
+                "gpu_opp_max_run_avg": round(max(gpu_opps), 2) if gpu_opps else None,
+            },
+            "runs": runs,
+        }
+        (out_dir / "soak_manifest.json").write_text(
+            json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
+        (out_dir / "soak_report.md").write_text(
+            render_soak_markdown(manifest), encoding="utf-8"
+        )
+        return manifest
 
 
 # =============================================================================
@@ -845,11 +1446,21 @@ class MockTdbgTransport(UsbTransport):
         drop_chunk_once_index: int = -1,
         fail_enable_oom: bool = False,
         header_unavailable: bool = False,
+        emit_dpu_on_reset: int = 0,
+        readiness_delay_polls: int = 0,
+        readiness_stall_polls: int = 0,
+        emit_rich_swipe_trace: bool = False,
+        emit_userspace_events: bool = False,
     ) -> None:
         self.inject_log_chatter = inject_log_chatter
         self.drop_chunk_once_index = drop_chunk_once_index
         self.fail_enable_oom = fail_enable_oom
         self.header_unavailable = header_unavailable
+        self.emit_dpu_on_reset = emit_dpu_on_reset
+        self.readiness_delay_polls = readiness_delay_polls
+        self.readiness_stall_polls = readiness_stall_polls
+        self.emit_rich_swipe_trace = emit_rich_swipe_trace
+        self.emit_userspace_events = emit_userspace_events
 
         self.enabled = False
         self.ring_allocated = False
@@ -864,6 +1475,8 @@ class MockTdbgTransport(UsbTransport):
         self.tx_queue: list[bytes] = []
         self._tick = 24_000_000
         self._chunks_dropped = 0
+        self._reset_poll_idx = 0
+        self._swipe_run_seq = 0
 
     def _next_tx_seq(self) -> int:
         self.tx_seq += 1
@@ -929,6 +1542,68 @@ class MockTdbgTransport(UsbTransport):
             scenarios = [profile - 9]
         else:
             scenarios = []
+        self._swipe_run_seq += 1
+        if self.emit_rich_swipe_trace:
+            temp_cpu = 64.0 + self._swipe_run_seq * 2.0
+            temp_gpu = 58.0 + self._swipe_run_seq * 2.5
+            temp_pk = max(temp_cpu, temp_gpu) + 3.0
+            cap = 1 if temp_pk >= 72.0 else 0
+            self._enqueue(
+                PKT_LOG_DATA,
+                f"[tb376fc-gpu-thm] #{self._swipe_run_seq} cpu={temp_cpu:.1f}C "
+                f"gpu={temp_gpu:.1f}C pk={temp_pk:.1f}C cap={cap}(c={cap},g=0) epss=t2(sw=100)\n".encode("ascii"),
+            )
+            fence = 1
+            swap = 1
+            for sid in scenarios:
+                self.record_event(EVT_SCENARIO_MARKER, arg0=sid, arg1=MARKER_START, aux=(profile << 32))
+                self.record_event(EVT_CPU_FREQ_CHANGE, arg0=(2 << 8) | 1, arg1=2400, aux=0, dt_ticks=24_000)
+                for step in range(6):
+                    x = 490 + step * 10
+                    y = 800 + step * 50
+                    self.record_event(
+                        EVT_TOUCH_REPORT,
+                        arg0=(x << 16) | y,
+                        arg1=(1 << 24) | (1 << 16) | ((1 if step == 0 else 2) << 8),
+                        aux=step + 1,
+                        dt_ticks=20_000,
+                    )
+                    if self.emit_userspace_events:
+                        self.record_event(EVT_HID_DISPATCH, arg0=step + 1, arg1=0, aux=3600, dt_ticks=4_000)
+                        self.record_event(EVT_METAL_COMMIT, pid=200, arg0=swap, arg1=0x100, aux=1, dt_ticks=12_000)
+                        self.record_event(EVT_M2V_ENCODE_DONE, pid=200, arg0=swap, arg1=14400, aux=14400, dt_ticks=14_400)
+                        self.record_event(
+                            EVT_RENDER_PASS_STATS,
+                            pid=200,
+                            cpu_flags=0x0900,
+                            arg0=(3504 << 16) | 2190,
+                            arg1=0,
+                            aux=12 | (96 << 16) | (2_000_000 << 32),
+                            dt_ticks=4_000,
+                        )
+                    self.record_event(
+                        EVT_KMD_RB_WRITE,
+                        pid=200,
+                        cpu_flags=0x0103,
+                        arg0=fence,
+                        arg1=1 | (10 << 16),
+                        aux=128 << 32,
+                        dt_ticks=24_000,
+                    )
+                    self.record_event(EVT_FENCE_IRQ, arg0=fence, arg1=50, aux=1200, dt_ticks=48_000)
+                    self.record_event(EVT_DPU_FLIP_SUBMIT, arg0=swap, arg1=fence, aux=200, dt_ticks=12_000)
+                    self.record_event(EVT_DPU_LATCH, arg0=swap, arg1=swap, aux=1000, dt_ticks=64_000)
+                    fence += 1
+                    swap += 1
+                self.record_event(
+                    EVT_TOUCH_REPORT,
+                    arg0=(490 << 16) | 800,
+                    arg1=(1 << 24) | (0 << 16) | (3 << 8),
+                    aux=99,
+                    dt_ticks=10_000,
+                )
+                self.record_event(EVT_SCENARIO_MARKER, arg0=sid, arg1=MARKER_END, aux=(profile << 32) | 1000)
+            return
         for sid in scenarios:
             self.record_event(EVT_SCENARIO_MARKER, arg0=sid, arg1=MARKER_START, aux=(profile << 32))
             for step in range(4):
@@ -1015,6 +1690,21 @@ class MockTdbgTransport(UsbTransport):
                 self.total_written = 0
                 self.dropped = 0
                 self.start_seq = 0
+                if self.enabled and self.emit_dpu_on_reset > 0:
+                    poll_no = self._reset_poll_idx
+                    self._reset_poll_idx += 1
+                    if poll_no >= self.readiness_delay_polls:
+                        stall = poll_no < (self.readiness_delay_polls + self.readiness_stall_polls)
+                        for idx in range(self.emit_dpu_on_reset):
+                            # 8.33ms normal cadence vs 750ms boot-storm stall gap
+                            dt_t = (18_000_000 if (stall and idx == 1) else 200_000)
+                            self.record_event(
+                                EVT_DPU_LATCH,
+                                arg0=idx + 1,
+                                arg1=idx + 1,
+                                aux=1000,
+                                dt_ticks=dt_t,
+                            )
                 self._enqueue(PKT_CMD_REPLY, b"OKPR" + self._build_header().to_bytes())
             else:
                 self._enqueue(PKT_CMD_REPLY, b"ERR", flags=FLAG_REPLY_ERROR)
@@ -1213,10 +1903,120 @@ def run_self_test() -> int:
                 touches += 1
         assert starts == [1, 2, 3, 4, 5] and ends == [1, 2, 3, 4, 5] and touches == 20
 
+    # 8. Pre-run SpringBoard/display readiness gate (cold boot -> stall -> stable -> ready; timeout fail)
+    fake_clock = [0.0]
+
+    def _adv(dt: float) -> None:
+        fake_clock[0] += dt
+
+    rdy_mock = MockTdbgTransport(
+        inject_log_chatter=True,
+        emit_dpu_on_reset=4,
+        readiness_delay_polls=2,
+        readiness_stall_polls=1,
+    )
+    rdy_client = UsbPerfClient(rdy_mock)
+    rdy_res = rdy_client.wait_for_display_ready(
+        timeout_s=20.0,
+        poll_interval_s=1.0,
+        min_flips=2,
+        stable_polls=2,
+        sleep_fn=_adv,
+        monotonic_fn=lambda: fake_clock[0],
+    )
+    assert rdy_res["ready"] is True
+    assert rdy_res["polls"] == 5  # 2 cold (0 flips) + 1 stall (reset) + 2 stable
+    assert rdy_res["total_dpu_latches"] >= 8
+
+    # Readiness timeout when display never flips
+    stuck_clock = [0.0]
+    stuck_mock = MockTdbgTransport(inject_log_chatter=False, emit_dpu_on_reset=0)
+    stuck_client = UsbPerfClient(stuck_mock)
+    try:
+        stuck_client.wait_for_display_ready(
+            timeout_s=3.0,
+            poll_interval_s=1.0,
+            sleep_fn=lambda dt: stuck_clock.__setitem__(0, stuck_clock[0] + dt),
+            monotonic_fn=lambda: stuck_clock[0],
+        )
+        raise AssertionError("Expected readiness gate timeout on 0-flip device")
+    except TdbgProtocolError as exc:
+        assert "timed out" in str(exc)
+
+    # 9. --require-userspace-events gate (fails without userspace events, passes with them)
+    with tempfile.TemporaryDirectory(prefix="tb376fc_ue_gate_") as td:
+        tdir = Path(td)
+        no_ue_client = UsbPerfClient(MockTdbgTransport(emit_rich_swipe_trace=True, emit_userspace_events=False))
+        try:
+            no_ue_client.run_benchmark(
+                "full",
+                tdir / "no_ue.prf1",
+                wait_s=0.0,
+                settle_s=0.0,
+                require_userspace_events=True,
+                sleep_fn=lambda _: None,
+            )
+            raise AssertionError("Expected failure when required userspace events are absent")
+        except TdbgProtocolError as exc:
+            assert "HID_DISPATCH" in str(exc) and "RENDER_PASS_STATS" in str(exc)
+
+        ue_client = UsbPerfClient(MockTdbgTransport(emit_rich_swipe_trace=True, emit_userspace_events=True))
+        ue_res = ue_client.run_benchmark(
+            "full",
+            tdir / "with_ue.prf1",
+            wait_s=0.0,
+            settle_s=0.0,
+            require_userspace_events=True,
+            sleep_fn=lambda _: None,
+        )
+        assert ue_res["userspace_check"]["ok"] is True
+        assert ue_res["user_event_counts"]["RENDER_PASS_STATS"] > 0
+        assert ue_res["thermal"]["samples"] >= 1
+
+    # 10. Sustained --soak-minutes runner recording per-run thermal/OPP/validity stats
+    soak_clock = [0.0]
+
+    def _soak_sleep(dt: float) -> None:
+        soak_clock[0] += dt
+
+    soak_mock = MockTdbgTransport(
+        inject_log_chatter=True,
+        emit_dpu_on_reset=4,
+        readiness_delay_polls=1,
+        emit_rich_swipe_trace=True,
+        emit_userspace_events=True,
+    )
+    soak_client = UsbPerfClient(soak_mock)
+    with tempfile.TemporaryDirectory(prefix="tb376fc_soak_test_") as td:
+        soak_dir = Path(td) / "soak"
+        manifest = soak_client.run_soak(
+            "full",
+            soak_dir,
+            soak_minutes=0.5,  # 30s virtual soak
+            cooldown_s=5.0,
+            wait_s=10.0,
+            settle_s=0.5,
+            wait_ready=True,
+            ready_poll_s=1.0,
+            require_userspace_events=True,
+            sleep_fn=_soak_sleep,
+            monotonic_fn=lambda: soak_clock[0],
+        )
+        assert manifest["runs_completed"] == 2
+        assert manifest["all_valid"] is True
+        assert manifest["all_userspace_ok"] is True
+        assert manifest["readiness"]["ready"] is True
+        assert manifest["thermal_summary"]["cpu_c_peak"] is not None
+        assert manifest["opp_summary"]["gpu_opp_avg_across_runs"] == 10.0
+        assert (soak_dir / "soak_manifest.json").exists()
+        assert (soak_dir / "soak_report.md").exists()
+        assert (soak_dir / "run_01.summary.json").exists()
+        assert (soak_dir / "run_02.summary.json").exists()
+
     print(
-        "[PASS] usb_perf_client.py --self-test: 7/7 checks passed "
+        "[PASS] usb_perf_client.py --self-test: 10/10 checks passed "
         "(TDBG codec/CRC, 0x81/0x82/0x86/0x8A/0x8E/0x8F, 70 KiB chunk pull, "
-        "gap-recovery resume, mock full-suite .prf1 capture)"
+        "gap-recovery resume, readiness gate, userspace-events gate, sustained soak)"
     )
     return 0
 
@@ -1254,6 +2054,26 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_pull.add_argument("-o", "--output", required=True, help="Output .prf1 file path")
     p_pull.add_argument("--offset", type=int, default=0, help="Resume byte offset (default: 0)")
     p_pull.add_argument("--timeout-s", type=float, default=30.0, help="Pull timeout in seconds")
+    p_pull.add_argument(
+        "--require-userspace-events",
+        action="store_true",
+        help="Fail non-zero if pulled trace is missing required userspace PRF1 instrumentation events",
+    )
+    p_pull.add_argument(
+        "--userspace-events",
+        default=None,
+        help="Comma-separated list of userspace PRF1 events to require (default: HID_DISPATCH,METAL_COMMIT,M2V_ENCODE_DONE,RENDER_PASS_STATS)",
+    )
+
+    p_rdy = sub.add_parser(
+        "wait-ready",
+        help="Wait until SpringBoard/DPU shows live flip progress and post-boot stability",
+    )
+    p_rdy.add_argument("--timeout-s", type=float, default=60.0, help="Readiness timeout in seconds (default: 60)")
+    p_rdy.add_argument("--poll-s", type=float, default=1.0, help="Probe window seconds (default: 1.0)")
+    p_rdy.add_argument("--min-flips", type=int, default=2, help="Minimum live DPU flips/latches required (default: 2)")
+    p_rdy.add_argument("--stable-polls", type=int, default=2, help="Consecutive stall-free polls required (default: 2)")
+    p_rdy.add_argument("--max-stall-ms", type=float, default=500.0, help="Max allowed latch gap during stability check (default: 500ms)")
 
     p_swipe = sub.add_parser("swipe", help="Trigger CMD_SWIPE (0x86) gesture profile 1..15")
     p_swipe.add_argument(
@@ -1266,14 +2086,62 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     p_bench = sub.add_parser(
         "bench",
-        help="Run enable -> reset -> swipe -> wait -> disable -> pull into a .prf1 trace file",
+        help="Run enable -> reset -> swipe -> wait -> disable -> pull (single run or --soak-minutes)",
     )
     p_bench.add_argument("profile", help="Benchmark profile number (5, 6, 10..15) or scenario name")
-    p_bench.add_argument("-o", "--output", required=True, help="Output .prf1 trace path")
+    p_bench.add_argument("-o", "--output", required=True, help="Output .prf1 trace path (or output directory for --soak-minutes)")
     p_bench.add_argument("--wait-s", type=float, default=None, help="Override gesture wait seconds")
     p_bench.add_argument("--settle-s", type=float, default=0.5, help="Post-gesture settle seconds")
     p_bench.add_argument("--no-reset", action="store_true", help="Do not reset ring before swipe")
     p_bench.add_argument("--keep-enabled", action="store_true", help="Keep PerfTrace enabled after pull")
+    p_bench.add_argument(
+        "--wait-ready",
+        action="store_true",
+        help="Run pre-run SpringBoard/display readiness gate before Run 1",
+    )
+    p_bench.add_argument(
+        "--no-wait-ready",
+        action="store_true",
+        help="Skip pre-run readiness gate in --soak-minutes mode",
+    )
+    p_bench.add_argument("--ready-timeout-s", type=float, default=60.0, help="Readiness gate timeout seconds (default: 60)")
+    p_bench.add_argument("--ready-poll-s", type=float, default=1.0, help="Readiness probe window seconds (default: 1.0)")
+    p_bench.add_argument("--ready-min-flips", type=int, default=2, help="Minimum DPU flips for readiness (default: 2)")
+    p_bench.add_argument("--ready-stable-polls", type=int, default=2, help="Consecutive stable polls for readiness (default: 2)")
+    p_bench.add_argument(
+        "--require-userspace-events",
+        action="store_true",
+        help="Fail non-zero if captured trace lacks required userspace PRF1 events",
+    )
+    p_bench.add_argument(
+        "--userspace-events",
+        default=None,
+        help="Comma-separated list of userspace PRF1 events to require",
+    )
+    p_bench.add_argument(
+        "--soak-minutes",
+        type=float,
+        default=None,
+        help="Run sustained soak for N minutes (e.g. 15..30), recording per-run thermal/OPP/validity stats into -o directory",
+    )
+    p_bench.add_argument(
+        "--soak-cooldown-s",
+        type=float,
+        default=5.0,
+        help="Cooldown seconds between soak runs (default: 5.0)",
+    )
+    p_bench.add_argument(
+        "--max-runs",
+        type=int,
+        default=None,
+        help="Optional upper bound on soak run count",
+    )
+    p_bench.add_argument(
+        "--min-frames",
+        type=int,
+        default=10,
+        help="Minimum overall active frame count per soak run for VALID status (default: 10)",
+    )
     return p
 
 
@@ -1286,6 +2154,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         parser.print_help()
         return 2
 
+    exit_code = 0
     with open_live_transport(args.transport, dev_path=args.dev_path) as tp:
         client = UsbPerfClient(tp)
         result: object
@@ -1302,16 +2171,35 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             result = client.perf_disable().to_dict()
         elif args.cmd == "reset":
             result = client.perf_reset().to_dict()
+        elif args.cmd == "wait-ready":
+            result = client.wait_for_display_ready(
+                timeout_s=args.timeout_s,
+                poll_interval_s=args.poll_s,
+                min_flips=args.min_flips,
+                stable_polls=args.stable_polls,
+                max_stall_ms=args.max_stall_ms,
+            )
         elif args.cmd == "pull":
             blob, hdr = client.perf_pull(start_offset=args.offset, timeout_s=args.timeout_s)
             out_path = Path(args.output)
             out_path.parent.mkdir(parents=True, exist_ok=True)
             out_path.write_bytes(blob)
+            ue_check: Optional[dict[str, Any]] = None
+            if args.offset == 0:
+                info = inspect_prf1_blob(blob)
+                req_evts = parse_required_userspace_spec(args.userspace_events)
+                ue_check = check_userspace_events(info["user_event_counts"], required_events=req_evts)
+                if args.require_userspace_events and not ue_check["ok"]:
+                    raise TdbgProtocolError(
+                        f"Required userspace PRF1 events missing in {out_path.name}: "
+                        f"{', '.join(ue_check['missing'])} (observed={ue_check['counts']})"
+                    )
             result = {
                 "output": str(out_path),
                 "bytes": len(blob),
                 "offset": args.offset,
                 "header": hdr.to_dict() if hdr is not None else None,
+                "userspace_check": ue_check,
             }
         elif args.cmd == "swipe":
             prof = client.swipe(args.profile)
@@ -1320,14 +2208,49 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             client.pwrkey()
             result = {"pwrkey": "OKKY"}
         elif args.cmd == "bench":
-            result = client.run_benchmark(
-                args.profile,
-                Path(args.output),
-                wait_s=args.wait_s,
-                settle_s=args.settle_s,
-                reset_before=not args.no_reset,
-                disable_after=not args.keep_enabled,
-            )
+            req_evts = parse_required_userspace_spec(args.userspace_events)
+            if args.soak_minutes is not None:
+                do_wait_ready = (not args.no_wait_ready) or args.wait_ready
+                soak_res = client.run_soak(
+                    args.profile,
+                    Path(args.output),
+                    soak_minutes=args.soak_minutes,
+                    cooldown_s=args.soak_cooldown_s,
+                    wait_s=args.wait_s,
+                    settle_s=args.settle_s,
+                    wait_ready=do_wait_ready,
+                    ready_timeout_s=args.ready_timeout_s,
+                    ready_poll_s=args.ready_poll_s,
+                    ready_min_flips=args.ready_min_flips,
+                    ready_stable_polls=args.ready_stable_polls,
+                    require_userspace_events=args.require_userspace_events,
+                    required_userspace_events=req_evts,
+                    min_frames=args.min_frames,
+                    max_runs=args.max_runs,
+                )
+                result = soak_res
+                if (
+                    not soak_res["all_valid"]
+                    or soak_res["any_panic"]
+                    or (args.require_userspace_events and not soak_res["all_userspace_ok"])
+                ):
+                    exit_code = 1
+            else:
+                result = client.run_benchmark(
+                    args.profile,
+                    Path(args.output),
+                    wait_s=args.wait_s,
+                    settle_s=args.settle_s,
+                    reset_before=not args.no_reset,
+                    disable_after=not args.keep_enabled,
+                    wait_ready=args.wait_ready,
+                    ready_timeout_s=args.ready_timeout_s,
+                    ready_poll_s=args.ready_poll_s,
+                    ready_min_flips=args.ready_min_flips,
+                    ready_stable_polls=args.ready_stable_polls,
+                    require_userspace_events=args.require_userspace_events,
+                    required_userspace_events=req_evts,
+                )
         else:
             parser.error(f"Unknown command: {args.cmd}")
             return 2
@@ -1336,7 +2259,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(json.dumps(result, indent=2, sort_keys=True))
     else:
         print(json.dumps(result, sort_keys=True))
-    return 0
+    return exit_code
 
 
 if __name__ == "__main__":
