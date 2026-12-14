@@ -1,0 +1,1786 @@
+diff --git a/src/freedreno/vulkan/tu_cc_opt_policy.h b/src/freedreno/vulkan/tu_cc_opt_policy.h
+new file mode 100644
+--- /dev/null
++++ b/src/freedreno/vulkan/tu_cc_opt_policy.h
+@@ -0,0 +1,686 @@
++/*
++ * Copyright (c) 2026 KremeCN and UniXNU-tb376fc Contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * Pure C11/C++17 Adreno 825 (A8xx) Turnip execution-optimization policy
++ * helpers for multi-pass fragment blur, compositor Liquid Glass, and deep
++ * multi-IB command buffers:
++ *   1. Fragment shader FP16 texture-destination / promoted-ALU / mediump-input
++ *      eligibility gates and cache UUID tuning salt.
++ *   2. Inter-pass barrier optimization state machine:
++ *      - Scoped ubwc_coherency_quirk UCHE dirty tracking.
++ *      - Back-to-back CCHE_INVALIDATE + WAIT_FOR_IDLE double-WFI elision.
++ *      - GMEM-mode oldLayout==UNDEFINED CCU-clean elision.
++ *   3. Autotune cold-IOVA structural fallback prior table & steady-state
++ *      ZPASS_DONE sampling throttle.
++ *   4. GMEM-NoBin Clear+Store scissor-disjoint clear-only tile fast path.
++ *
++ * Self-contained header compiled identically inside Mesa Turnip
++ * (src/freedreno/vulkan/tu_cc_opt_policy.h) and host ASan+UBSan unit tests
++ * (drivers/gpu/metal/Tb376fcTurnipCcOptPolicy.h).
++ */
++
++#ifndef TU_CC_OPT_POLICY_H
++#define TU_CC_OPT_POLICY_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <string.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* -------------------------------------------------------------------------
++ * 1. Shader Tuning Salt & Fragment FP16 / sam.f16 / Mediump-Input Policy
++ * ------------------------------------------------------------------------- */
++
++/* Additional bit mixed into tu_darwin_shader_tuning_mask() and
++ * tu_device_get_cache_uuid() when both FP16 relaxation (bit 0) and CC-opt
++ * (TU_CC_OPT != 0) are enabled, isolating pipeline cache entries from both
++ * upstream (0) and earlier FP16-output-only (3) tuning revisions.
++ */
++#define TU_CC_OPT_SHADER_FP16_TEX_ALU UINT32_C(1u << 2)
++
++static inline uint32_t
++tu_cc_opt_shader_tuning_mask(uint32_t base_mask, bool cc_opt_enabled)
++{
++   if (cc_opt_enabled && (base_mask & UINT32_C(1)) != 0u)
++      return base_mask | TU_CC_OPT_SHADER_FP16_TEX_ALU;
++   return base_mask;
++}
++
++/* Return true iff an IEEE-754 binary32 bit pattern represents +/-0.0 or a
++ * finite normal IEEE-754 binary16 value with zero rounding error.
++ * Rejects Inf, NaN, binary32/binary16 subnormals, overflow (> 65504), and
++ * inexact mantissas.
++ */
++static inline bool
++tu_cc_opt_f32_bits_is_exact_finite_fp16(uint32_t f32_bits)
++{
++   const uint32_t exp = (f32_bits >> 23) & UINT32_C(0xFF);
++   const uint32_t frac = f32_bits & UINT32_C(0x7FFFFF);
++   if (exp == UINT32_C(0xFF))
++      return false;
++   if (exp == 0u)
++      return frac == 0u;
++   if (exp < 113u || exp > 142u)
++      return false;
++   return (frac & UINT32_C(0x1FFF)) == 0u;
++}
++
++enum tu_cc_opt_pushdown_op {
++   TU_CC_OPT_PUSHDOWN_OTHER = 0,
++   TU_CC_OPT_PUSHDOWN_FSAT = 1,
++   TU_CC_OPT_PUSHDOWN_FNEG = 2,
++   TU_CC_OPT_PUSHDOWN_FABS = 3,
++   TU_CC_OPT_PUSHDOWN_FMIN = 4,
++   TU_CC_OPT_PUSHDOWN_FMAX = 5,
++   TU_CC_OPT_PUSHDOWN_BCSEL = 6,
++};
++
++/* Bit-exact IEEE-754 pushdown gate for commuting non-exact f2f16/f2fmp inward
++ * across a single-use non-exact scalar float32 op. Exposes f2f16(tex) /
++ * f2f16(f2f32(x16)) and allows IR3 to fold sat/neg/abs modifiers into FP16.
++ */
++static inline bool
++tu_cc_opt_fp16_pushdown_eligible(enum tu_cc_opt_pushdown_op op,
++                                 bool is_fragment,
++                                 bool outer_is_exact,
++                                 bool inner_is_exact,
++                                 bool single_use,
++                                 bool scalar_f32)
++{
++   if (!is_fragment || outer_is_exact || inner_is_exact || !single_use || !scalar_f32)
++      return false;
++   switch (op) {
++   case TU_CC_OPT_PUSHDOWN_FSAT:
++   case TU_CC_OPT_PUSHDOWN_FNEG:
++   case TU_CC_OPT_PUSHDOWN_FABS:
++   case TU_CC_OPT_PUSHDOWN_FMIN:
++   case TU_CC_OPT_PUSHDOWN_FMAX:
++   case TU_CC_OPT_PUSHDOWN_BCSEL:
++      return true;
++   default:
++      return false;
++   }
++}
++
++enum tu_cc_opt_arith_op {
++   TU_CC_OPT_ARITH_OTHER = 0,
++   TU_CC_OPT_ARITH_FADD = 1,
++   TU_CC_OPT_ARITH_FMUL = 2,
++   TU_CC_OPT_ARITH_FFMA = 3,
++};
++
++enum tu_cc_opt_src_kind {
++   TU_CC_OPT_SRC_OTHER = 0,
++   TU_CC_OPT_SRC_F2F32_FROM_16 = 1,
++   TU_CC_OPT_SRC_EXACT_FP16_CONST = 2,
++};
++
++struct tu_cc_opt_narrow_arith_input {
++   enum tu_cc_opt_arith_op op;
++   bool is_fragment;
++   bool outer_is_exact;
++   bool inner_is_exact;
++   bool single_use;
++   bool scalar_f32;
++   uint32_t num_srcs;
++   enum tu_cc_opt_src_kind srcs[3];
++};
++
++/* Eligibility gate for narrowing non-exact f2f16*(op32(f2f32(a16), ...))
++ * directly into 16-bit fadd/fmul/ffma on Adreno 825 (eliminating cov.f16f32 +
++ * cov.f32f16 mixed-precision stalls and doubling ALU throughput). Requires at
++ * least one widened 16-bit operand and every remaining operand to be either
++ * widened from 16-bit or an exact finite normal FP16 constant.
++ */
++static inline bool
++tu_cc_opt_fp16_narrow_arith_eligible(const struct tu_cc_opt_narrow_arith_input *in)
++{
++   if (!in || !in->is_fragment || in->outer_is_exact || in->inner_is_exact ||
++       !in->single_use || !in->scalar_f32)
++      return false;
++
++   uint32_t expected_srcs = 0u;
++   switch (in->op) {
++   case TU_CC_OPT_ARITH_FADD:
++   case TU_CC_OPT_ARITH_FMUL:
++      expected_srcs = 2u;
++      break;
++   case TU_CC_OPT_ARITH_FFMA:
++      expected_srcs = 3u;
++      break;
++   default:
++      return false;
++   }
++   if (in->num_srcs != expected_srcs)
++      return false;
++
++   bool has_f16_src = false;
++   for (uint32_t i = 0u; i < expected_srcs; i++) {
++      if (in->srcs[i] == TU_CC_OPT_SRC_F2F32_FROM_16) {
++         has_f16_src = true;
++      } else if (in->srcs[i] != TU_CC_OPT_SRC_EXACT_FP16_CONST) {
++         return false;
++      }
++   }
++   return has_f16_src;
++}
++
++struct tu_cc_opt_tex_f16_input {
++   bool is_fragment;
++   bool op_supported;
++   bool is_sparse;
++   bool is_shadow;
++   bool is_float32_dest;
++   bool has_if_uses;
++   uint32_t use_count;
++   bool all_uses_non_exact_f2f16;
++};
++
++/* Eligibility gate for direct sam.f16 texture destination lowering in
++ * fragment shaders when every use is a non-exact f2f16/f2f16_rtz/f2f16_rtne/
++ * f2fmp conversion (unlocking sam.f16 even under RTNE execution modes).
++ */
++static inline bool
++tu_cc_opt_tex_f16_eligible(const struct tu_cc_opt_tex_f16_input *in)
++{
++   if (!in)
++      return false;
++   return in->is_fragment &&
++          in->op_supported &&
++          !in->is_sparse &&
++          !in->is_shadow &&
++          in->is_float32_dest &&
++          !in->has_if_uses &&
++          in->use_count > 0u &&
++          in->all_uses_non_exact_f2f16;
++}
++
++struct tu_cc_opt_frag_in_input {
++   bool is_fragment;
++   bool is_interpolated_input;
++   bool already_mediump;
++   bool is_float32_dest;
++   bool is_const_zero_offset;
++   bool is_color_or_var_slot;
++   bool in_linear_or_perspective_mask;
++   bool has_if_uses;
++   uint32_t use_count;
++   bool all_uses_non_exact_f2f16;
++};
++
++/* Conservative eligibility gate for marking a non-flat fragment varying load
++ * medium_precision so ir3_nir_post_finalize emits bary.f (f16) hr* directly.
++ * Rejects flat varyings, system varyings (FragCoord/Pos/Layer/Viewport), and
++ * any varying with any FP32 (e.g. UV/coordinate) use.
++ */
++static inline bool
++tu_cc_opt_frag_input_mediump_eligible(const struct tu_cc_opt_frag_in_input *in)
++{
++   if (!in)
++      return false;
++   return in->is_fragment &&
++          in->is_interpolated_input &&
++          !in->already_mediump &&
++          in->is_float32_dest &&
++          in->is_const_zero_offset &&
++          in->is_color_or_var_slot &&
++          in->in_linear_or_perspective_mask &&
++          !in->has_if_uses &&
++          in->use_count > 0u &&
++          in->all_uses_non_exact_f2f16;
++}
++
++/* -------------------------------------------------------------------------
++ * 2. Inter-Pass Barrier Stall & Cache-Flush Elimination Policy
++ * ------------------------------------------------------------------------- */
++
++/* Per-command-buffer UCHE write-tracking flags stored in struct tu_cmd_state
++ * tail padding (zero ABI layout shift).
++ */
++#define TU_CC_OPT_UCHE_DIRTY_BIT UINT8_C(1u << 0)
++
++static inline uint8_t
++tu_cc_opt_uche_init(bool is_primary_cmd_buffer)
++{
++   /* Primary CBs begin conservatively dirty in case a prior CB in the queue
++    * wrote a UBWC image via shader/compute without an intervening CACHE_CLEAN.
++    * Secondary CBs begin clean and merge their dirty bit into the primary CB
++    * at vkCmdExecuteCommands(); barriers recorded inside a secondary CB treat
++    * UCHE conservatively dirty regardless of this bit.
++    */
++   return is_primary_cmd_buffer ? TU_CC_OPT_UCHE_DIRTY_BIT : UINT8_C(0);
++}
++
++static inline uint8_t
++tu_cc_opt_uche_on_shader_write(uint8_t flags)
++{
++   return (uint8_t)(flags | TU_CC_OPT_UCHE_DIRTY_BIT);
++}
++
++static inline uint8_t
++tu_cc_opt_uche_on_cache_clean_emitted(uint8_t flags, bool inside_renderpass)
++{
++   if (inside_renderpass)
++      return flags;
++   return (uint8_t)(flags & (uint8_t)(~TU_CC_OPT_UCHE_DIRTY_BIT));
++}
++
++static inline uint8_t
++tu_cc_opt_uche_merge_secondary(uint8_t primary_flags, uint8_t secondary_flags)
++{
++   return (uint8_t)(primary_flags | secondary_flags);
++}
++
++/* Decide whether to emit the ubwc_coherency_quirk forced FD_CACHE_CLEAN on a
++ * barrier whose srcStage includes shader stages.
++ * When cc_opt_enabled is false, always preserves upstream unconditional clean.
++ * When cc_opt_enabled is true, skips the forced clean only for primary CBs
++ * outside a render pass whose UCHE dirty bit is clear (no shader/compute UCHE
++ * writes since the last emitted FD_CACHE_CLEAN).
++ */
++static inline bool
++tu_cc_opt_need_ubwc_quirk_cache_clean(bool cc_opt_enabled,
++                                      bool has_ubwc_coherency_quirk,
++                                      bool src_has_shader_stage,
++                                      bool is_primary_cmd_buffer,
++                                      bool inside_renderpass,
++                                      uint8_t uche_flags)
++{
++   if (!has_ubwc_coherency_quirk || !src_has_shader_stage)
++      return false;
++   if (!cc_opt_enabled)
++      return true;
++   if (!is_primary_cmd_buffer || inside_renderpass)
++      return true;
++   return (uche_flags & TU_CC_OPT_UCHE_DIRTY_BIT) != 0u;
++}
++
++/* On A8XX (chip >= 8), CP_CCHE_INVALIDATE is preceded by an unconditional WFI
++ * and is itself a synchronous CP register write, with no A7XX RTU workaround
++ * between it and the trailing WAIT_FOR_IDLE check. When WAIT_MEM_WRITES is not
++ * emitted between them, the second back-to-back WFI is redundant.
++ */
++static inline bool
++tu_cc_opt_elide_post_cche_wfi(bool cc_opt_enabled,
++                              uint32_t chip_gen,
++                              bool emitted_cche_wfi,
++                              bool emitted_rt_workaround,
++                              bool has_wait_mem_writes,
++                              bool has_wait_for_idle)
++{
++   return cc_opt_enabled &&
++          chip_gen >= 8u &&
++          emitted_cche_wfi &&
++          !emitted_rt_workaround &&
++          !has_wait_mem_writes &&
++          has_wait_for_idle;
++}
++
++/* When transitioning an image from UNDEFINED/ZERO_INITIALIZED outside a render
++ * pass while CCU is already in GMEM mode (gmem == true), CCU was already
++ * cleaned and invalidated upon entering GMEM mode; emitting SYSMEM_WRITE keeps
++ * downstream cache invalidations while avoiding a redundant FD_CCU_CLEAN_*.
++ */
++static inline bool
++tu_cc_opt_elide_undef_ccu_clean(bool cc_opt_enabled, bool gmem)
++{
++   return cc_opt_enabled && gmem;
++}
++
++/* -------------------------------------------------------------------------
++ * 3. Autotune Structural Prior & Steady-State ZPASS_DONE Sampling Throttle
++ * ------------------------------------------------------------------------- */
++
++#define TU_CC_OPT_PRIOR_TABLE_SIZE        UINT32_C(64)
++#define TU_CC_OPT_PRIOR_TABLE_MASK        (TU_CC_OPT_PRIOR_TABLE_SIZE - 1u)
++#define TU_CC_OPT_STEADY_MIN_SAMPLES      UINT32_C(8)
++#define TU_CC_OPT_STEADY_STRIDE           UINT32_C(16)
++#define TU_CC_OPT_STEADY_MARGIN_NUM       UINT64_C(2)
++#define TU_CC_OPT_STEADY_DRIFT_PCT        UINT32_C(25)
++
++struct tu_cc_opt_rp_signature {
++   uint32_t width;
++   uint32_t height;
++   uint32_t layers;
++   uint32_t attachment_count;
++   uint32_t att0_format;
++   uint32_t att0_flags;   /* bit0=load, bit1=clear, bit2=store, bit3=stencil_load, bit4=stencil_store */
++   uint32_t draw_bucket;  /* coarse draw-count bucket */
++};
++
++static inline uint32_t
++tu_cc_opt_draw_bucket(uint32_t drawcall_count)
++{
++   if (drawcall_count < 5u)
++      return 0u;
++   if (drawcall_count < 10u)
++      return 1u;
++   if (drawcall_count < 24u)
++      return 2u;
++   if (drawcall_count < 64u)
++      return 3u;
++   return 4u;
++}
++
++/* SplitMix64-based deterministic hash for IOVA-independent structural RP keys. */
++static inline uint64_t
++tu_cc_opt_hash_rp_signature(const struct tu_cc_opt_rp_signature *sig)
++{
++   if (!sig)
++      return 0u;
++   uint64_t h = UINT64_C(0x9E3779B97F4A7C15);
++   const uint64_t words[4] = {
++      ((uint64_t)sig->width << 32) | (uint64_t)sig->height,
++      ((uint64_t)sig->layers << 32) | (uint64_t)sig->attachment_count,
++      ((uint64_t)sig->att0_format << 32) | (uint64_t)sig->att0_flags,
++      (uint64_t)sig->draw_bucket,
++   };
++   for (uint32_t i = 0u; i < 4u; i++) {
++      uint64_t z = h ^ (words[i] + UINT64_C(0x9E3779B97F4A7C15));
++      z = (z ^ (z >> 30)) * UINT64_C(0xBF58476D1CE4E5B9);
++      z = (z ^ (z >> 27)) * UINT64_C(0x94D049BB133111EB);
++      h = z ^ (z >> 31);
++   }
++   return h ? h : UINT64_C(1);
++}
++
++struct tu_cc_opt_prior_slot {
++   uint64_t sig_hash;
++   uint64_t ema_samples;
++   uint32_t obs_count;
++   uint32_t _pad;
++};
++
++struct tu_cc_opt_prior_table {
++   struct tu_cc_opt_prior_slot slots[TU_CC_OPT_PRIOR_TABLE_SIZE];
++};
++
++static inline void
++tu_cc_opt_prior_table_init(struct tu_cc_opt_prior_table *tbl)
++{
++   if (!tbl)
++      return;
++   memset(tbl, 0, sizeof(*tbl));
++}
++
++static inline void
++tu_cc_opt_prior_table_update(struct tu_cc_opt_prior_table *tbl,
++                             uint64_t sig_hash,
++                             uint64_t samples)
++{
++   if (!tbl || sig_hash == 0u || samples == 0u)
++      return;
++   const uint32_t idx = (uint32_t)(sig_hash ^ (sig_hash >> 32)) & TU_CC_OPT_PRIOR_TABLE_MASK;
++   struct tu_cc_opt_prior_slot *slot = &tbl->slots[idx];
++   if (slot->sig_hash != sig_hash || slot->obs_count == 0u) {
++      slot->sig_hash = sig_hash;
++      slot->ema_samples = samples;
++      slot->obs_count = 1u;
++      return;
++   }
++   /* 25% EMA alpha (overflow-safe integer arithmetic). */
++   const uint64_t prev = slot->ema_samples;
++   slot->ema_samples = prev - (prev >> 2) + (samples >> 2);
++   if (slot->ema_samples == 0u)
++      slot->ema_samples = 1u;
++   if (slot->obs_count < UINT32_MAX)
++      slot->obs_count++;
++}
++
++static inline uint64_t
++tu_cc_opt_prior_table_lookup(const struct tu_cc_opt_prior_table *tbl,
++                             uint64_t sig_hash)
++{
++   if (!tbl || sig_hash == 0u)
++      return 0u;
++   const uint32_t idx = (uint32_t)(sig_hash ^ (sig_hash >> 32)) & TU_CC_OPT_PRIOR_TABLE_MASK;
++   const struct tu_cc_opt_prior_slot *slot = &tbl->slots[idx];
++   if (slot->sig_hash == sig_hash && slot->obs_count > 0u)
++      return slot->ema_samples;
++   return 0u;
++}
++
++/* Resolve effective mean_samples for bandwidth evaluation:
++ * uses the primary IOVA-keyed history whenever it has real samples; on a cold
++ * miss (primary_mean_samples == 0) falls back to the structural prior.
++ */
++static inline uint64_t
++tu_cc_opt_resolve_mean_samples(bool cc_opt_enabled,
++                               uint64_t primary_mean_samples,
++                               uint64_t prior_mean_samples,
++                               bool *out_used_prior)
++{
++   if (out_used_prior)
++      *out_used_prior = false;
++   if (primary_mean_samples > 0u)
++      return primary_mean_samples;
++   if (cc_opt_enabled && prior_mean_samples > 0u) {
++      if (out_used_prior)
++         *out_used_prior = true;
++      return prior_mean_samples;
++   }
++   return 0u;
++}
++
++struct tu_cc_opt_steady_state {
++   uint32_t real_sample_count;
++   uint32_t last_drawcall_count;
++   uint32_t skip_counter;
++   uint8_t  last_decision_decisive;
++   uint8_t  _pad[3];
++};
++
++static inline bool
++tu_cc_opt_bandwidth_is_decisive(uint64_t sysmem_bw, uint64_t gmem_bw)
++{
++   const uint64_t lo = (sysmem_bw < gmem_bw) ? sysmem_bw : gmem_bw;
++   const uint64_t hi = (sysmem_bw < gmem_bw) ? gmem_bw : sysmem_bw;
++   if (hi == 0u)
++      return false;
++   if (lo == 0u)
++      return true;
++   /* Decisive iff hi >= 2 * lo (overflow-safe). */
++   return (hi / TU_CC_OPT_STEADY_MARGIN_NUM) >= lo;
++}
++
++static inline bool
++tu_cc_opt_drawcount_stable(uint32_t prev_draws, uint32_t cur_draws)
++{
++   if (prev_draws == 0u || cur_draws == 0u)
++      return false;
++   const uint32_t diff = (cur_draws >= prev_draws) ? (cur_draws - prev_draws)
++                                                   : (prev_draws - cur_draws);
++   return ((uint64_t)diff * UINT64_C(100)) <=
++          ((uint64_t)prev_draws * (uint64_t)TU_CC_OPT_STEADY_DRIFT_PCT);
++}
++
++/* Decide whether to attach an autotune rp_entry (emitting ZPASS_DONE events
++ * and a trailing submit fence IB) for this render pass invocation.
++ * Returns true when GPU sampling should run; false when steady-state sampling
++ * can be skipped cleanly (re-sampling 1 in every TU_CC_OPT_STEADY_STRIDE
++ * frames or immediately upon draw-count drift / non-decisive margin).
++ */
++static inline bool
++tu_cc_opt_steady_should_sample(struct tu_cc_opt_steady_state *st,
++                               bool cc_opt_enabled,
++                               bool bandwidth_algo_only,
++                               bool preempt_optimize_enabled,
++                               uint32_t cur_drawcall_count)
++{
++   if (!st || !cc_opt_enabled || !bandwidth_algo_only || preempt_optimize_enabled)
++      return true;
++
++   if (st->real_sample_count < TU_CC_OPT_STEADY_MIN_SAMPLES ||
++       st->last_decision_decisive == 0u ||
++       !tu_cc_opt_drawcount_stable(st->last_drawcall_count, cur_drawcall_count)) {
++      st->skip_counter = 0u;
++      return true;
++   }
++
++   st->skip_counter++;
++   if (st->skip_counter >= TU_CC_OPT_STEADY_STRIDE) {
++      st->skip_counter = 0u;
++      return true;
++   }
++   return false;
++}
++
++static inline void
++tu_cc_opt_steady_note_real_sample(struct tu_cc_opt_steady_state *st)
++{
++   if (!st)
++      return;
++   if (st->real_sample_count < UINT32_MAX)
++      st->real_sample_count++;
++}
++
++static inline void
++tu_cc_opt_steady_note_decision(struct tu_cc_opt_steady_state *st,
++                               uint32_t drawcall_count,
++                               uint64_t sysmem_bw,
++                               uint64_t gmem_bw)
++{
++   if (!st)
++      return;
++   st->last_drawcall_count = drawcall_count;
++   st->last_decision_decisive =
++      tu_cc_opt_bandwidth_is_decisive(sysmem_bw, gmem_bw) ? UINT8_C(1) : UINT8_C(0);
++}
++
++/* -------------------------------------------------------------------------
++ * 4. GMEM-NoBin Clear+Store Scissor-Disjoint Clear-Only Tile Fast Path
++ * ------------------------------------------------------------------------- */
++
++enum tu_cc_opt_tile_action {
++   TU_CC_OPT_TILE_FULL_DRAW = 0,
++   TU_CC_OPT_TILE_SKIP = 1,
++   TU_CC_OPT_TILE_CLEAR_ONLY = 2,
++};
++
++struct tu_cc_opt_clear_only_input {
++   bool cc_opt_enabled;
++   bool scissor_cull_enabled;
++   bool has_generic_clear;
++   uint32_t chip_gen;
++   bool hw_binning;
++   bool has_fdm;
++   bool per_layer_render_area;
++   uint32_t subpass_count;
++   uint32_t num_views;
++   uint32_t fb_layers;
++   uint8_t tb_scissor_flags;
++   bool xfb_used;
++   bool has_queries_or_cond_pred;
++   bool allow_ib2_skipping;
++   bool has_lrz_valid;
++   bool has_fsr_attachment;
++   bool has_any_load;
++   bool has_any_resolve_or_msaa;
++   bool has_stored_depth_stencil;
++   bool has_stored_color_clear;
++   bool has_nonempty_render_area;
++   bool has_valid_clamped_box;
++};
++
++/* Eligibility gate for emitting a lightweight clear+store tile body (skipping
++ * draw_cs replay completely) on tiles strictly disjoint from the clamped draw
++ * scissor union in Clear+Store GMEM-NoBin color passes.
++ */
++static inline bool
++tu_cc_opt_clear_only_pass_eligible(const struct tu_cc_opt_clear_only_input *in)
++{
++   if (!in)
++      return false;
++   return in->cc_opt_enabled &&
++          in->scissor_cull_enabled &&
++          in->has_generic_clear &&
++          in->chip_gen >= 7u &&
++          !in->hw_binning &&
++          !in->has_fdm &&
++          !in->per_layer_render_area &&
++          in->subpass_count == 1u &&
++          in->num_views <= 1u &&
++          in->fb_layers == 1u &&
++          (in->tb_scissor_flags & UINT8_C(1)) == 0u &&
++          (in->tb_scissor_flags & UINT8_C(2)) != 0u &&
++          !in->xfb_used &&
++          !in->has_queries_or_cond_pred &&
++          !in->allow_ib2_skipping &&
++          !in->has_lrz_valid &&
++          !in->has_fsr_attachment &&
++          !in->has_any_load &&
++          !in->has_any_resolve_or_msaa &&
++          !in->has_stored_depth_stencil &&
++          in->has_stored_color_clear &&
++          in->has_nonempty_render_area &&
++          in->has_valid_clamped_box;
++}
++
++static inline enum tu_cc_opt_tile_action
++tu_cc_opt_classify_tile(bool full_skip_active,
++                        bool clear_only_active,
++                        uint32_t tile_w,
++                        uint32_t tile_h,
++                        uint32_t tile_x,
++                        uint32_t tile_y,
++                        uint32_t max_vp,
++                        uint32_t cx1,
++                        uint32_t cy1,
++                        uint32_t cx2,
++                        uint32_t cy2)
++{
++   if (!full_skip_active && !clear_only_active)
++      return TU_CC_OPT_TILE_FULL_DRAW;
++   if (tile_w == 0u || tile_h == 0u || cx1 >= cx2 || cy1 >= cy2)
++      return TU_CC_OPT_TILE_FULL_DRAW;
++
++   const uint64_t tx_lo64 = (uint64_t)tile_w * (uint64_t)tile_x;
++   const uint64_t ty_lo64 = (uint64_t)tile_h * (uint64_t)tile_y;
++   uint64_t tx_hi64 = tx_lo64 + (uint64_t)tile_w;
++   uint64_t ty_hi64 = ty_lo64 + (uint64_t)tile_h;
++   if (tx_hi64 > (uint64_t)max_vp)
++      tx_hi64 = (uint64_t)max_vp;
++   if (ty_hi64 > (uint64_t)max_vp)
++      ty_hi64 = (uint64_t)max_vp;
++
++   const bool disjoint =
++      (tx_hi64 <= (uint64_t)cx1) || (tx_lo64 >= (uint64_t)cx2) ||
++      (ty_hi64 <= (uint64_t)cy1) || (ty_lo64 >= (uint64_t)cy2);
++   if (!disjoint)
++      return TU_CC_OPT_TILE_FULL_DRAW;
++
++   if (full_skip_active)
++      return TU_CC_OPT_TILE_SKIP;
++   return TU_CC_OPT_TILE_CLEAR_ONLY;
++}
++
++/* -------------------------------------------------------------------------
++ * 5. Lock-Free Telemetry Counter Indices (exported via tu_cc_opt_stats)
++ * ------------------------------------------------------------------------- */
++
++enum tu_cc_opt_stat_idx {
++   TU_CC_OPT_STAT_ENABLED = 0,
++   TU_CC_OPT_STAT_SHADER_FP16_PUSHED = 1,
++   TU_CC_OPT_STAT_SHADER_FP16_NARROWED = 2,
++   TU_CC_OPT_STAT_SHADER_SAM_F16_FOLDED = 3,
++   TU_CC_OPT_STAT_SHADER_MEDIUMP_INPUT = 4,
++   TU_CC_OPT_STAT_UBWC_CLEAN_ELIDED = 5,
++   TU_CC_OPT_STAT_UBWC_CLEAN_KEPT = 6,
++   TU_CC_OPT_STAT_CCHE_WFI_ELIDED = 7,
++   TU_CC_OPT_STAT_UNDEF_CCU_CLEAN_ELIDED = 8,
++   TU_CC_OPT_STAT_AUTOTUNE_PRIOR_HITS = 9,
++   TU_CC_OPT_STAT_AUTOTUNE_ZPASS_SKIPPED = 10,
++   TU_CC_OPT_STAT_CLEAR_ONLY_TILES = 11,
++   TU_CC_OPT_STAT_COUNT = 12,
++};
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* TU_CC_OPT_POLICY_H */
+diff --git a/src/freedreno/vulkan/tu_autotune.cc b/src/freedreno/vulkan/tu_autotune.cc
+--- a/src/freedreno/vulkan/tu_autotune.cc
++++ b/src/freedreno/vulkan/tu_autotune.cc
+@@ -20,10 +20,55 @@
+ #include "tu_cmd_buffer.h"
+ #include "tu_cs.h"
+ #include "tu_device.h"
++#include "tu_cc_opt_policy.h"
+ #include "tu_gmem_policy.h"
+ #include "tu_image.h"
+ #include "tu_pass.h"
+ 
++extern "C" bool tu_cc_opt_enabled(void);
++extern "C" void tu_cc_opt_note_stat(uint32_t idx);
++
++static std::mutex tu_cc_opt_prior_mtx;
++static struct tu_cc_opt_prior_table tu_cc_opt_priors = {};
++
++static uint64_t
++tu_autotune_rp_sig_hash(const struct tu_render_pass *pass,
++                        const struct tu_framebuffer *framebuffer,
++                        uint32_t drawcall_count)
++{
++   struct tu_cc_opt_rp_signature sig = {};
++   sig.width = framebuffer ? framebuffer->width : 0u;
++   sig.height = framebuffer ? framebuffer->height : 0u;
++   sig.layers = framebuffer ? framebuffer->layers : 0u;
++   sig.attachment_count = pass ? pass->attachment_count : 0u;
++   if (pass && pass->attachment_count > 0u) {
++      const struct tu_render_pass_attachment *att0 = &pass->attachments[0];
++      sig.att0_format = (uint32_t)att0->format;
++      sig.att0_flags =
++         (att0->load ? 1u : 0u) |
++         (att0->clear_mask != 0 ? 2u : 0u) |
++         (att0->store ? 4u : 0u) |
++         (att0->load_stencil ? 8u : 0u) |
++         (att0->store_stencil ? 16u : 0u);
++   }
++   sig.draw_bucket = tu_cc_opt_draw_bucket(drawcall_count);
++   return tu_cc_opt_hash_rp_signature(&sig);
++}
++
++static uint64_t
++tu_cc_opt_prior_lookup(uint64_t sig_hash)
++{
++   std::scoped_lock lock(tu_cc_opt_prior_mtx);
++   return tu_cc_opt_prior_table_lookup(&tu_cc_opt_priors, sig_hash);
++}
++
++static void
++tu_cc_opt_prior_update(uint64_t sig_hash, uint64_t samples)
++{
++   std::scoped_lock lock(tu_cc_opt_prior_mtx);
++   tu_cc_opt_prior_table_update(&tu_cc_opt_priors, sig_hash, samples);
++}
++
+ static uint32_t
+ tu_autotune_effective_tiles(const struct tu_cmd_state *cmd_state,
+                             const struct tu_render_pass *pass,
+@@ -1048,6 +1093,7 @@
+ 
+    std::atomic<uint32_t> refcount = 0; /* Reference count to prevent deletion when active. */
+    std::atomic<uint64_t> last_use_ts;  /* Last time the reference count was updated, in monotonic nanoseconds. */
++   std::atomic<uint64_t> struct_sig_hash = 0;
+ 
+    rp_history(uint64_t hash): hash(hash), last_use_ts(os_time_get_nano()), profiled(hash)
+    {
+@@ -1057,11 +1103,33 @@
+    struct bandwidth_algo {
+     private:
+       exponential_average<uint32_t> mean_samples_passed;
++      std::mutex steady_mtx;
++      struct tu_cc_opt_steady_state steady = {};
+ 
+     public:
+       void update(uint32_t samples)
+       {
+          mean_samples_passed.add(samples);
++         std::scoped_lock lock(steady_mtx);
++         tu_cc_opt_steady_note_real_sample(&steady);
++      }
++
++      bool should_sample(bool cc_opt_en,
++                         bool bw_only,
++                         bool preempt_opt,
++                         uint32_t drawcall_count)
++      {
++         std::scoped_lock lock(steady_mtx);
++         return tu_cc_opt_steady_should_sample(
++            &steady, cc_opt_en, bw_only, preempt_opt, drawcall_count);
++      }
++
++      void note_decision(uint32_t drawcall_count,
++                         uint64_t sysmem_bw,
++                         uint64_t gmem_bw)
++      {
++         std::scoped_lock lock(steady_mtx);
++         tu_cc_opt_steady_note_decision(&steady, drawcall_count, sysmem_bw, gmem_bw);
+       }
+ 
+       render_mode get_optimal_mode(rp_history &history,
+@@ -1086,8 +1154,18 @@
+          uint64_t gmem_bandwidth = (uint64_t) pass->gmem_bandwidth_per_pixel * pass_pixel_count;
+ 
+          uint64_t total_draw_call_bandwidth = 0;
+-         uint64_t mean_samples = mean_samples_passed.get();
+-         if (rp_state->drawcall_count && mean_samples > 0.0) {
++         const uint64_t primary_samples = mean_samples_passed.get();
++         uint64_t prior_samples = 0u;
++         if (primary_samples == 0u && tu_cc_opt_enabled()) {
++            const uint64_t sig_hash = history.struct_sig_hash.load(std::memory_order_relaxed);
++            prior_samples = tu_cc_opt_prior_lookup(sig_hash);
++         }
++         bool used_prior = false;
++         uint64_t mean_samples = tu_cc_opt_resolve_mean_samples(
++            tu_cc_opt_enabled(), primary_samples, prior_samples, &used_prior);
++         if (used_prior)
++            tu_cc_opt_note_stat(TU_CC_OPT_STAT_AUTOTUNE_PRIOR_HITS);
++         if (rp_state->drawcall_count && mean_samples > 0) {
+             /* The total draw call bandwidth is estimated as the average samples (collected via tracking samples passed
+              * within the CS) multiplied by the drawcall bandwidth per sample, divided by the amount of draw calls.
+              *
+@@ -1131,6 +1209,7 @@
+             select_sysmem = sysmem_bandwidth <= gmem_bandwidth;
+          }
+          render_mode mode = select_sysmem ? render_mode::SYSMEM : render_mode::GMEM;
++         note_decision(rp_state->drawcall_count, sysmem_bandwidth, gmem_bandwidth);
+ 
+          UNUSED const VkExtent2D &extent = cmd_state->render_areas[0].extent;
+          at_log_bandwidth_h(
+@@ -1403,8 +1482,15 @@
+       config_t entry_config = entry.config;
+       config_t at_config = at.active_config.load();
+ 
+-      if (entry_config.test(metric_flag::SAMPLES) && at_config.is_enabled(algorithm::BANDWIDTH))
+-         bandwidth.update(entry.get_samples_passed());
++      if (entry_config.test(metric_flag::SAMPLES) && at_config.is_enabled(algorithm::BANDWIDTH)) {
++         const uint64_t samples = entry.get_samples_passed();
++         bandwidth.update((uint32_t)MIN2(samples, (uint64_t)UINT32_MAX));
++         if (samples > 0u) {
++            const uint64_t sig_hash = struct_sig_hash.load(std::memory_order_relaxed);
++            if (sig_hash != 0u)
++               tu_cc_opt_prior_update(sig_hash, samples);
++         }
++      }
+       if (entry_config.test(metric_flag::TS)) {
+          if (entry.sysmem) {
+             uint64_t rp_duration = entry.get_rp_duration();
+@@ -1989,7 +2075,23 @@
+          history.preempt_optimize.mark_as_latency_sensitive();
+       }
+    }
+-   *rp_ctx = cb_ctx.attach_rp_entry(device, history, config, rp_state->drawcall_count);
++   const uint64_t sig_hash = tu_autotune_rp_sig_hash(pass, framebuffer, rp_state->drawcall_count);
++   history.struct_sig_hash.store(sig_hash, std::memory_order_relaxed);
++
++   const bool bw_only =
++      config.is_enabled(algorithm::BANDWIDTH) &&
++      !config.is_enabled(algorithm::PROFILED) &&
++      !config.is_enabled(algorithm::PROFILED_IMM) &&
++      !config.test(mod_flag::PREEMPT_OPTIMIZE) &&
++      !early_return_mode.has_value();
++   if (history.bandwidth.should_sample(tu_cc_opt_enabled(), bw_only,
++                                       config.test(mod_flag::PREEMPT_OPTIMIZE),
++                                       rp_state->drawcall_count)) {
++      *rp_ctx = cb_ctx.attach_rp_entry(device, history, config, rp_state->drawcall_count);
++   } else {
++      *rp_ctx = nullptr;
++      tu_cc_opt_note_stat(TU_CC_OPT_STAT_AUTOTUNE_ZPASS_SKIPPED);
++   }
+ 
+    if (config.test(mod_flag::PREEMPT_OPTIMIZE) && history.preempt_optimize.is_latency_sensitive()) {
+       /* Try to mitigate the risk of high preemption latency by always using GMEM, which should break up any larger
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -23,8 +23,12 @@
+ #include "tu_clear_blit.h"
+ #include "tu_cs.h"
+ #include "tu_event.h"
++#include "tu_cc_opt_policy.h"
+ #include "tu_gmem_policy.h"
+ #include "tu_image.h"
++
++extern "C" bool tu_cc_opt_enabled(void);
++extern "C" void tu_cc_opt_note_stat(uint32_t idx);
+ #include "tu_knl.h"
+ #include "tu_subsampled_image.h"
+ #include "tu_tile_config.h"
+@@ -394,6 +398,7 @@
+        * via UCHE. This isn't necessary on A6XX, all writes should be visible implictly.
+        */
+       tu_emit_event_write<CHIP>(cmd_buffer, cs, FD_CCU_CLEAN_BLIT_CACHE);
++   bool emitted_cche_wfi = false;
+    if (CHIP >= A7XX && (flushes & TU_CMD_FLAG_CCHE_INVALIDATE) &&
+        /* Invalidating UCHE seems to also invalidate CCHE */
+        !(flushes & TU_CMD_FLAG_CACHE_INVALIDATE)) {
+@@ -402,14 +407,27 @@
+        */
+       tu_cs_emit_wfi(cs);
+       tu_cs_emit_pkt7(cs, CP_CCHE_INVALIDATE, 0);
++      emitted_cche_wfi = true;
+    }
++   bool emitted_rt_wa = false;
+    if (CHIP == A7XX && (flushes & TU_CMD_FLAG_RTU_INVALIDATE) &&
+-       cmd_buffer->device->physical_device->info->props.has_rt_workaround)
++       cmd_buffer->device->physical_device->info->props.has_rt_workaround) {
+       tu_emit_rt_workaround<CHIP>(cmd_buffer, cs);
++      emitted_rt_wa = true;
++   }
+    if (flushes & TU_CMD_FLAG_WAIT_MEM_WRITES)
+       tu_cs_emit_pkt7(cs, CP_WAIT_MEM_WRITES, 0);
+-   if (flushes & TU_CMD_FLAG_WAIT_FOR_IDLE)
+-      tu_cs_emit_wfi(cs);
++   if (flushes & TU_CMD_FLAG_WAIT_FOR_IDLE) {
++      const uint32_t chip_gen = (CHIP >= A8XX) ? 8u : ((CHIP >= A7XX) ? 7u : 6u);
++      if (tu_cc_opt_elide_post_cche_wfi(tu_cc_opt_enabled(), chip_gen,
++                                        emitted_cche_wfi, emitted_rt_wa,
++                                        (flushes & TU_CMD_FLAG_WAIT_MEM_WRITES) != 0,
++                                        true)) {
++         tu_cc_opt_note_stat(TU_CC_OPT_STAT_CCHE_WFI_ELIDED);
++      } else {
++         tu_cs_emit_wfi(cs);
++      }
++   }
+    if (flushes & TU_CMD_FLAG_WAIT_FOR_ME)
+       tu_cs_emit_pkt7(cs, CP_WAIT_FOR_ME, 0);
+ }
+@@ -503,6 +521,12 @@
+ 
+    tu6_emit_flushes<CHIP>(cmd_buffer, cs, cache);
+ 
++   if (flushes & TU_CMD_FLAG_CACHE_CLEAN) {
++      cmd_buffer->state.tb_cc_opt_uche_flags =
++         tu_cc_opt_uche_on_cache_clean_emitted(cmd_buffer->state.tb_cc_opt_uche_flags,
++                                               cmd_buffer->state.pass != NULL);
++   }
++
+    if ((flushes & TU_CMD_FLAG_WAIT_FOR_BR) && CHIP >= A7XX &&
+        !(cmd_buffer->state.pass && cmd_buffer->state.renderpass_cb_disabled) &&
+        cmd_buffer->device->instance->drirc.perf.allow_concurrent_binning) {
+@@ -4015,6 +4039,39 @@
+ 
+ template <chip CHIP>
+ static void
++tu6_render_clear_only_tile(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
++                           const struct tu_tile_config *tile,
++                           const VkOffset2D *fdm_offsets,
++                           tu_autotune::rp_ctx_t rp_ctx,
++                           const struct tu_vsc_config *vsc)
++{
++   uint32_t tile_idx = (tile->pos.y * vsc->tile_count.width) + tile->pos.x;
++   tu6_emit_tile_select<CHIP>(cmd, cs, tile, fdm_offsets);
++
++   cmd->device->autotune->begin_tile(cmd, cs, rp_ctx, tile_idx);
++
++   struct tu_resolve_group resolve_group = {};
++   tu6_emit_blit_scissor(cmd, cs, 0, false);
++   for (uint32_t i = 0; i < cmd->state.pass->attachment_count; i++) {
++      const struct tu_render_pass_attachment *att =
++         &cmd->state.pass->attachments[i];
++      if ((att->store || att->store_stencil) && att->clear_mask != 0 &&
++          att->first_subpass_idx == 0) {
++         tu7_generic_clear_attachment(cmd, cs, &resolve_group, false, i);
++      }
++   }
++   tu_emit_resolve_group<CHIP>(cmd, cs, &resolve_group);
++
++   cmd->device->autotune->end_tile(cmd, cs, rp_ctx, tile_idx);
++
++   tu_cs_emit_call(cs, &cmd->tile_store_cs);
++   tu_cs_emit_wfi(cs);
++   tu_set_render_mode<CHIP>(cs, {RM6_BIN_RENDER_END});
++   tu_cs_sanity_check(cs);
++}
++
++template <chip CHIP>
++static void
+ tu_cmd_render_tiles(struct tu_cmd_buffer *cmd,
+                     tu_autotune::rp_ctx_t rp_ctx,
+                     const VkOffset2D *fdm_offsets)
+@@ -4067,9 +4124,10 @@
+     * allowed), no xfb/queries/CmdClearAttachments/secondary-CB merges, and >= 1 surviving tile. */
+    const bool tb_cull_en = tu_gmem_scissor_cull_enabled();
+    const struct tu_render_pass_state *tb_rp = &cmd->state.rp;
+-   bool tb_cull_active =
++   const bool tb_hw_bin = use_hw_binning(cmd);
++   bool tb_base_ok =
+       tb_cull_en &&
+-      !use_hw_binning(cmd) &&
++      !tb_hw_bin &&
+       !has_fdm &&
+       !cmd->state.per_layer_render_area &&
+       cmd->state.pass &&
+@@ -4081,32 +4139,43 @@
+       !tb_rp->has_prim_generated_query_in_rp &&
+       !tb_rp->has_vtx_stats_query_in_rp &&
+       !tb_rp->has_zpass_done_sample_count_write_in_rp;
+-   if (tb_cull_active) {
++
++   bool tb_has_any_load = false;
++   bool tb_has_resolve_or_msaa = false;
++   bool tb_has_stored_clear = false;
++   bool tb_has_stored_ds = false;
++   bool tb_has_stored_color_clear = false;
++   if (tb_base_ok) {
+       for (uint32_t ai = 0; ai < cmd->state.pass->attachment_count; ai++) {
+          const struct tu_render_pass_attachment *att = &cmd->state.pass->attachments[ai];
++         if (att->load || att->load_stencil)
++            tb_has_any_load = true;
+          if (att->will_be_resolved || att->resolve_views != 0 ||
+              att->samples != VK_SAMPLE_COUNT_1_BIT) {
+-            tb_cull_active = false;
+-            break;
++            tb_has_resolve_or_msaa = true;
+          }
+-         if ((att->store || att->store_stencil) && att->clear_mask != 0) {
+-            tb_cull_active = false;
+-            break;
++         const bool att_stored = att->store || att->store_stencil;
++         const bool att_ds = vk_format_is_depth_or_stencil(att->format);
++         if (att_stored && att->clear_mask != 0) {
++            tb_has_stored_clear = true;
++            if (!att_ds)
++               tb_has_stored_color_clear = true;
+          }
++         if (att_stored && att_ds)
++            tb_has_stored_ds = true;
+       }
+-   }
+-   if (tb_cull_active) {
+       for (uint32_t si = 0; si < cmd->state.pass->subpass_count; si++) {
+          const struct tu_subpass *sp = &cmd->state.pass->subpasses[si];
+          if (sp->resolve_count != 0 || sp->unresolve_count != 0 ||
+              sp->resolve_depth_stencil || sp->custom_resolve) {
+-            tb_cull_active = false;
+-            break;
++            tb_has_resolve_or_msaa = true;
+          }
+       }
+    }
++
+    uint32_t tb_cull_x1 = 0, tb_cull_y1 = 0, tb_cull_x2 = 0, tb_cull_y2 = 0;
+-   if (tb_cull_active) {
++   bool tb_box_valid = false;
++   if (tb_base_ok && !tb_has_resolve_or_msaa) {
+       const VkRect2D *ra0 = &cmd->state.render_areas[0];
+       const int64_t fb_w = MIN2((int64_t)cmd->state.framebuffer->width, (int64_t)MAX_VIEWPORT_SIZE);
+       const int64_t fb_h = MIN2((int64_t)cmd->state.framebuffer->height, (int64_t)MAX_VIEWPORT_SIZE);
+@@ -4123,10 +4192,53 @@
+          tb_cull_y1 = (uint32_t)iy1;
+          tb_cull_x2 = (uint32_t)ix2;
+          tb_cull_y2 = (uint32_t)iy2;
+-      } else {
+-         tb_cull_active = false;
++         tb_box_valid = true;
+       }
+    }
++
++   const bool tb_cull_active =
++      tb_base_ok && !tb_has_resolve_or_msaa && !tb_has_stored_clear && tb_box_valid;
++
++   bool tb_clear_only_active = false;
++   if (!tb_cull_active && tb_base_ok && tb_box_valid &&
++       cmd->state.clear_values && cmd->state.attachments &&
++       !u_trace_enabled(&cmd->device->trace_context)) {
++      const uint32_t chip_gen = (CHIP >= A8XX) ? 8u : ((CHIP >= A7XX) ? 7u : 6u);
++      const struct tu_cc_opt_clear_only_input cin = {
++         .cc_opt_enabled = tu_cc_opt_enabled(),
++         .scissor_cull_enabled = tb_cull_en,
++         .has_generic_clear = cmd->device->physical_device->info->props.has_generic_clear,
++         .chip_gen = chip_gen,
++         .hw_binning = tb_hw_bin,
++         .has_fdm = has_fdm,
++         .per_layer_render_area = cmd->state.per_layer_render_area,
++         .subpass_count = cmd->state.pass->subpass_count,
++         .num_views = cmd->state.pass->num_views,
++         .fb_layers = cmd->state.framebuffer->layers,
++         .tb_scissor_flags = tb_rp->tb_scissor_flags,
++         .xfb_used = tb_rp->xfb_used,
++         .has_queries_or_cond_pred =
++            tb_rp->has_prim_generated_query_in_rp ||
++            tb_rp->has_vtx_stats_query_in_rp ||
++            tb_rp->has_zpass_done_sample_count_write_in_rp ||
++            cmd->state.prim_generated_query_running_before_rp ||
++            tb_rp->draw_cs_writes_to_cond_pred,
++         .allow_ib2_skipping = cmd->state.pass->allow_ib2_skipping,
++         .has_lrz_valid = cmd->state.lrz.valid,
++         .has_fsr_attachment =
++            (cmd->state.pass->subpass_count == 1 &&
++             cmd->state.pass->subpasses[0].fsr_attachment != VK_ATTACHMENT_UNUSED),
++         .has_any_load = tb_has_any_load,
++         .has_any_resolve_or_msaa = tb_has_resolve_or_msaa,
++         .has_stored_depth_stencil = tb_has_stored_ds,
++         .has_stored_color_clear = tb_has_stored_color_clear,
++         .has_nonempty_render_area =
++            cmd->state.render_areas[0].extent.width > 0 &&
++            cmd->state.render_areas[0].extent.height > 0,
++         .has_valid_clamped_box = tb_box_valid,
++      };
++      tb_clear_only_active = tu_cc_opt_clear_only_pass_eligible(&cin);
++   }
+    uint32_t tb_pass_total = 0;
+    uint32_t tb_pass_skipped = 0;
+ 
+@@ -4175,16 +4287,21 @@
+                }
+ 
+                tb_pass_total++;
+-               if (tb_cull_active) {
+-                  const uint32_t tx_lo = tiling->tile0.width * tile->pos.x;
+-                  const uint32_t ty_lo = tiling->tile0.height * tile->pos.y;
+-                  const uint32_t tx_hi = MIN2(tx_lo + tiling->tile0.width, (uint32_t)MAX_VIEWPORT_SIZE);
+-                  const uint32_t ty_hi = MIN2(ty_lo + tiling->tile0.height, (uint32_t)MAX_VIEWPORT_SIZE);
+-                  if (tx_hi <= tb_cull_x1 || tx_lo >= tb_cull_x2 ||
+-                      ty_hi <= tb_cull_y1 || ty_lo >= tb_cull_y2) {
+-                     tb_pass_skipped++;
+-                     continue;
+-                  }
++               const enum tu_cc_opt_tile_action tile_action =
++                  tu_cc_opt_classify_tile(tb_cull_active, tb_clear_only_active,
++                                          tiling->tile0.width, tiling->tile0.height,
++                                          tile->pos.x, tile->pos.y,
++                                          (uint32_t)MAX_VIEWPORT_SIZE,
++                                          tb_cull_x1, tb_cull_y1,
++                                          tb_cull_x2, tb_cull_y2);
++               if (tile_action == TU_CC_OPT_TILE_SKIP) {
++                  tb_pass_skipped++;
++                  continue;
++               }
++               if (tile_action == TU_CC_OPT_TILE_CLEAR_ONLY) {
++                  tu_cc_opt_note_stat(TU_CC_OPT_STAT_CLEAR_ONLY_TILES);
++                  tu6_render_clear_only_tile<CHIP>(cmd, &cmd->cs, tile, fdm_offsets, rp_ctx, vsc);
++                  continue;
+                }
+ 
+                tu6_render_tile<CHIP>(cmd, &cmd->cs, tile, fdm_offsets, rp_ctx, vsc);
+@@ -4993,6 +5110,8 @@
+    vk_command_buffer_begin(&cmd_buffer->vk, pBeginInfo);
+ 
+    memset(&cmd_buffer->state, 0, sizeof(cmd_buffer->state));
++   cmd_buffer->state.tb_cc_opt_uche_flags =
++      tu_cc_opt_uche_init(cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+    vk_dynamic_graphics_state_init(&cmd_buffer->vk.dynamic_graphics_state);
+    cmd_buffer->vk.dynamic_graphics_state.vi = &cmd_buffer->state.vi;
+    cmd_buffer->vk.dynamic_graphics_state.ms.sample_locations = &cmd_buffer->state.sl;
+@@ -7151,6 +7270,9 @@
+          cmd->state.total_dispatches += secondary->state.total_dispatches;
+       }
+ 
++      cmd->state.tb_cc_opt_uche_flags =
++         tu_cc_opt_uche_merge_secondary(cmd->state.tb_cc_opt_uche_flags,
++                                        secondary->state.tb_cc_opt_uche_flags);
+       cmd->state.index_size = secondary->state.index_size; /* for restart index update */
+    }
+    cmd->state.dirty = ~0u; /* TODO: set dirty only what needs to be */
+@@ -8998,6 +9120,25 @@
+    /* Fill draw stats for autotuner */
+    rp->drawcall_count++;
+ 
++   /* Track whether any bound graphics shader stage can write memory through UCHE. */
++   if (!(cmd->state.tb_cc_opt_uche_flags & TU_CC_OPT_UCHE_DIRTY_BIT)) {
++      for (unsigned stage = MESA_SHADER_VERTEX; stage <= MESA_SHADER_FRAGMENT; stage++) {
++         const struct tu_shader *sh = cmd->state.shaders[stage];
++         if (!sh || !sh->variant)
++            continue;
++         const struct ir3_shader_variant *v = sh->variant;
++         const bool writes_uche =
++            (stage == MESA_SHADER_FRAGMENT)
++               ? !v->has_no_side_effects
++               : (v->has_ssbo || v->bindless_ibo);
++         if (writes_uche) {
++            cmd->state.tb_cc_opt_uche_flags =
++               tu_cc_opt_uche_on_shader_write(cmd->state.tb_cc_opt_uche_flags);
++            break;
++         }
++      }
++   }
++
+    /* TB376FC: Union active draw scissors into rp->tb_sc_min/max (or invalidate conservatively). */
+    if (!(rp->tb_scissor_flags & 1u)) {
+       const struct vk_viewport_state *tb_vp = &cmd->vk.dynamic_graphics_state.vp;
+@@ -10110,6 +10251,10 @@
+     */
+    tu_emit_cache_flush<CHIP>(cmd);
+ 
++   /* Compute dispatches may write UBWC/storage images via UCHE; mark dirty after pre-dispatch flush. */
++   cmd->state.tb_cc_opt_uche_flags =
++      tu_cc_opt_uche_on_shader_write(cmd->state.tb_cc_opt_uche_flags);
++
+    /* note: no reason to have this in a separate IB */
+    tu_cs_emit_state_ib(cs, tu_emit_consts<CHIP>(cmd, true));
+ 
+@@ -10742,8 +10887,15 @@
+              * "wrong" location, which could cause problems later after writing
+              * to the image. We don't want these entries being flushed later and
+              * overwriting the actual image, so we need to flush the CCU.
++             * When already in GMEM CCU mode outside a render pass, CCU was
++             * already cleaned & invalidated on GMEM entry, so SYSMEM_WRITE
++             * suffices to preserve downstream invalidations without a spurious
++             * FD_CCU_CLEAN_*.
+              */
+-            if (vk_format_is_depth_or_stencil(image->vk.format)) {
++            if (tu_cc_opt_elide_undef_ccu_clean(tu_cc_opt_enabled(), gmem)) {
++               src_flags |= TU_ACCESS_SYSMEM_WRITE;
++               tu_cc_opt_note_stat(TU_CC_OPT_STAT_UNDEF_CCU_CLEAN_ELIDED);
++            } else if (vk_format_is_depth_or_stencil(image->vk.format)) {
+                src_flags |= TU_ACCESS_CCU_DEPTH_INCOHERENT_WRITE;
+             } else {
+                src_flags |= TU_ACCESS_CCU_COLOR_INCOHERENT_WRITE;
+@@ -10825,18 +10977,29 @@
+     * we can't use that to insert the flush. Instead we use the shader source
+     * stage.
+     */
++   const bool src_has_shader_stage =
++      (srcStage &
++       (VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
++        VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT |
++        VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT |
++        VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT |
++        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
++        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
++        VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT |
++        VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT)) != 0;
+    if (cmd->device->physical_device->info->props.ubwc_coherency_quirk &&
+-       (srcStage &
+-        (VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+-         VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT |
+-         VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT |
+-         VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT |
+-         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+-         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+-         VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT |
+-         VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT))) {
+-      cache->flush_bits |= TU_CMD_FLAG_CACHE_CLEAN;
+-      cache->pending_flush_bits &= ~TU_CMD_FLAG_CACHE_CLEAN;
++       src_has_shader_stage) {
++      if (tu_cc_opt_need_ubwc_quirk_cache_clean(
++             tu_cc_opt_enabled(), true, true,
++             cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY,
++             cmd->state.pass != NULL,
++             cmd->state.tb_cc_opt_uche_flags)) {
++         cache->flush_bits |= TU_CMD_FLAG_CACHE_CLEAN;
++         cache->pending_flush_bits &= ~TU_CMD_FLAG_CACHE_CLEAN;
++         tu_cc_opt_note_stat(TU_CC_OPT_STAT_UBWC_CLEAN_KEPT);
++      } else {
++         tu_cc_opt_note_stat(TU_CC_OPT_STAT_UBWC_CLEAN_ELIDED);
++      }
+    }
+ 
+    tu_flush_for_access(cache, src_flags, dst_flags);
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.h b/src/freedreno/vulkan/tu_cmd_buffer.h
+--- a/src/freedreno/vulkan/tu_cmd_buffer.h
++++ b/src/freedreno/vulkan/tu_cmd_buffer.h
+@@ -660,7 +660,14 @@
+ 
+    unsigned tile_render_pass_count;
+    bool renderpass_cb_disabled;
++   /* Scoped UCHE shader-write tracking (packed in existing 3-byte tail pad). */
++   uint8_t tb_cc_opt_uche_flags;
+ };
++static_assert(sizeof(struct tu_cmd_state) == 12728 &&
++              offsetof(struct tu_cmd_state, total_dispatches) == 12716 &&
++              offsetof(struct tu_cmd_state, tile_render_pass_count) == 12720 &&
++              offsetof(struct tu_cmd_state, renderpass_cb_disabled) == 12724,
++              "TB376FC: tu_cmd_state ABI offset shift forbidden!");
+ 
+ struct tu_vis_stream_patchpoint {
+    unsigned render_pass_idx;
+diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -33,6 +33,7 @@
+ #include "common/freedreno_uuid.h"
+ #include "fdl/freedreno_layout.h"
+ #include "tu_a825_tuning.h"
++#include "tu_cc_opt_policy.h"
+ #include "tu_acceleration_structure.h"
+ #include "tu_clear_blit.h"
+ #include "tu_builtin_cache.h"
+@@ -95,11 +96,54 @@
+    return tu_a825_resolve_shader_tuning(fp16_relax != 0);
+ }
+ 
++static uint64_t tu_cc_opt_counts[TU_CC_OPT_STAT_COUNT];
++
++extern "C" bool tu_cc_opt_enabled(void);
++extern "C" bool
++tu_cc_opt_enabled(void)
++{
++   static int cached = -1;
++   int val = p_atomic_read(&cached);
++   if (unlikely(val < 0)) {
++      val = 1;
++      const char *env = getenv("TU_CC_OPT");
++      if (env && *env) {
++         if (env[0] == '0' && env[1] == '\0')
++            val = 0;
++         else if (env[0] == '1' && env[1] == '\0')
++            val = 1;
++      }
++      p_atomic_set(&cached, val);
++   }
++   return val != 0;
++}
++
++extern "C" void tu_cc_opt_note_stat(uint32_t idx);
++extern "C" void
++tu_cc_opt_note_stat(uint32_t idx)
++{
++   if (idx > TU_CC_OPT_STAT_ENABLED && idx < TU_CC_OPT_STAT_COUNT)
++      p_atomic_inc(&tu_cc_opt_counts[idx]);
++}
++
++extern "C" __attribute__((visibility("default"))) void
++tu_cc_opt_stats(uint64_t out[TU_CC_OPT_STAT_COUNT]);
++extern "C" __attribute__((visibility("default"))) void
++tu_cc_opt_stats(uint64_t out[TU_CC_OPT_STAT_COUNT])
++{
++   if (!out)
++      return;
++   out[TU_CC_OPT_STAT_ENABLED] = tu_cc_opt_enabled() ? 1ull : 0ull;
++   for (uint32_t i = 1u; i < TU_CC_OPT_STAT_COUNT; i++)
++      out[i] = p_atomic_read(&tu_cc_opt_counts[i]);
++}
++
+ extern "C" __attribute__((visibility("default"))) uint32_t tu_darwin_shader_tuning_mask(void);
+ extern "C" __attribute__((visibility("default"))) uint32_t
+ tu_darwin_shader_tuning_mask(void)
+ {
+-   return tu_darwin_get_a825_shader_tuning().cache_uuid_salt;
++   const uint32_t base_mask = tu_darwin_get_a825_shader_tuning().cache_uuid_salt;
++   return tu_cc_opt_shader_tuning_mask(base_mask, tu_cc_opt_enabled());
+ }
+ 
+ static int
+@@ -135,7 +179,7 @@
+                        sizeof(device->enable_texel_buffer_emulation));
+    _mesa_blake3_update(&ctx, &device->enable_ssbo_emulation,
+                        sizeof(device->enable_ssbo_emulation));
+-   const uint32_t tuning_salt = tu_darwin_get_a825_shader_tuning().cache_uuid_salt;
++   const uint32_t tuning_salt = tu_darwin_shader_tuning_mask();
+    if (tuning_salt != 0u)
+       _mesa_blake3_update(&ctx, &tuning_salt, sizeof(tuning_salt));
+    _mesa_blake3_final(&ctx, blake3);
+diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.cc
+--- a/src/freedreno/vulkan/tu_shader.cc
++++ b/src/freedreno/vulkan/tu_shader.cc
+@@ -19,9 +19,11 @@
+ #include "ir3/ir3_compiler.h"
+ #include "ir3/ir3_nir.h"
+ #include "tu_a825_tuning.h"
++#include "tu_cc_opt_policy.h"
+ #include "tu_descriptor_set.h"
+ 
+ extern "C" uint32_t tu_darwin_shader_tuning_mask(void);
++extern "C" void tu_cc_opt_note_stat(uint32_t idx);
+ #include "tu_device.h"
+ #include "tu_lrz.h"
+ #include "tu_pipeline.h"
+@@ -3356,6 +3358,418 @@
+       lower_alpha_to_coverage(nir);
+ }
+ 
++static inline bool
++tu_cc_opt_is_non_exact_f2f16_alu(const nir_alu_instr *alu)
++{
++   if (!alu || alu->def.bit_size != 16 ||
++       (alu->fp_math_ctrl & nir_fp_exact) != 0u)
++      return false;
++   switch (alu->op) {
++   case nir_op_f2f16:
++   case nir_op_f2f16_rtz:
++   case nir_op_f2f16_rtne:
++   case nir_op_f2fmp:
++      return nir_src_bit_size(alu->src[0].src) == 32;
++   default:
++      return false;
++   }
++}
++
++static inline nir_def *
++tu_cc_opt_emit_f2f16_like(nir_builder *b, nir_op op, nir_def *src32)
++{
++   switch (op) {
++   case nir_op_f2f16_rtz:
++      return nir_f2f16_rtz(b, src32);
++   case nir_op_f2f16_rtne:
++      return nir_f2f16_rtne(b, src32);
++   case nir_op_f2fmp:
++      return nir_f2fmp(b, src32);
++   default:
++      return nir_f2f16(b, src32);
++   }
++}
++
++static enum tu_cc_opt_src_kind
++tu_cc_opt_classify_f32_scalar_src(const nir_alu_src *asrc,
++                                  nir_def **out_f16_def,
++                                  uint8_t *out_f16_swz,
++                                  float *out_const_f32)
++{
++   const nir_def *def = asrc->src.ssa;
++   uint8_t chan = asrc->swizzle[0];
++   for (unsigned depth = 0u; depth < 4u; depth++) {
++      if (!def || chan >= def->num_components)
++         return TU_CC_OPT_SRC_OTHER;
++      const nir_instr *pinstr = nir_def_instr(def);
++      if (!pinstr)
++         return TU_CC_OPT_SRC_OTHER;
++      if (pinstr->type == nir_instr_type_alu) {
++         const nir_alu_instr *alu = nir_instr_as_alu(pinstr);
++         if (alu->op == nir_op_mov) {
++            chan = alu->src[0].swizzle[chan];
++            def = alu->src[0].src.ssa;
++            continue;
++         }
++         if (alu->op == nir_op_f2f32 &&
++             alu->def.bit_size == 32 &&
++             nir_src_bit_size(alu->src[0].src) == 16 &&
++             (alu->fp_math_ctrl & nir_fp_exact) == 0u) {
++            if (out_f16_def)
++               *out_f16_def = alu->src[0].src.ssa;
++            if (out_f16_swz)
++               *out_f16_swz = alu->src[0].swizzle[chan];
++            return TU_CC_OPT_SRC_F2F32_FROM_16;
++         }
++         return TU_CC_OPT_SRC_OTHER;
++      }
++      if (pinstr->type == nir_instr_type_load_const) {
++         const nir_load_const_instr *lc = nir_instr_as_load_const(pinstr);
++         if (lc->def.bit_size == 32 && chan < lc->def.num_components &&
++             tu_cc_opt_f32_bits_is_exact_finite_fp16(lc->value[chan].u32)) {
++            if (out_const_f32)
++               *out_const_f32 = lc->value[chan].f32;
++            return TU_CC_OPT_SRC_EXACT_FP16_CONST;
++         }
++         return TU_CC_OPT_SRC_OTHER;
++      }
++      return TU_CC_OPT_SRC_OTHER;
++   }
++   return TU_CC_OPT_SRC_OTHER;
++}
++
++static bool
++tu_cc_opt_all_uses_non_exact_f2f16(const nir_def *def,
++                                   uint32_t *out_use_count,
++                                   bool *out_has_if_uses)
++{
++   *out_has_if_uses = false;
++   uint32_t count = 0u;
++   nir_foreach_use_including_if(use, def) {
++      if (nir_src_is_if(use)) {
++         *out_has_if_uses = true;
++         *out_use_count = count;
++         return false;
++      }
++      count++;
++      const nir_instr *user = nir_src_use_instr(use);
++      if (!user || user->type != nir_instr_type_alu) {
++         *out_use_count = count;
++         return false;
++      }
++      if (!tu_cc_opt_is_non_exact_f2f16_alu(nir_instr_as_alu(user))) {
++         *out_use_count = count;
++         return false;
++      }
++   }
++   *out_use_count = count;
++   return count > 0u;
++}
++
++static bool
++tu_nir_opt_frag_fp16_tex_alu_round(nir_shader *nir)
++{
++   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
++   if (!impl)
++      return false;
++
++   nir_builder b = nir_builder_create(impl);
++   bool progress = false;
++
++   nir_foreach_block(block, impl) {
++      nir_foreach_instr_safe(instr, block) {
++         if (instr->type != nir_instr_type_alu)
++            continue;
++         nir_alu_instr *outer = nir_instr_as_alu(instr);
++         if (outer->def.num_components != 1 ||
++             !tu_cc_opt_is_non_exact_f2f16_alu(outer))
++            continue;
++
++         nir_def *src_def = outer->src[0].src.ssa;
++         if (!src_def || src_def->num_components != 1)
++            continue;
++         nir_instr *src_instr = nir_def_instr(src_def);
++         if (!src_instr || src_instr->type != nir_instr_type_alu)
++            continue;
++         nir_alu_instr *inner = nir_instr_as_alu(src_instr);
++
++         /* (1a) Round-trip collapse: non-exact f2f16*(f2f32(x16)) -> x16. */
++         if (inner->op == nir_op_f2f32 &&
++             inner->def.bit_size == 32 &&
++             nir_src_bit_size(inner->src[0].src) == 16 &&
++             (inner->fp_math_ctrl & nir_fp_exact) == 0u) {
++            b.cursor = nir_before_instr(&outer->instr);
++            b.fp_math_ctrl = 0u;
++            nir_def *val16 = nir_channel(&b, inner->src[0].src.ssa,
++                                         inner->src[0].swizzle[outer->src[0].swizzle[0]]);
++            nir_def_rewrite_uses(&outer->def, val16);
++            nir_instr_remove(&outer->instr);
++            tu_cc_opt_note_stat(TU_CC_OPT_STAT_SHADER_FP16_NARROWED);
++            progress = true;
++            continue;
++         }
++
++         const bool single_use = list_is_singular(&inner->def.uses);
++         const bool inner_exact = (inner->fp_math_ctrl & nir_fp_exact) != 0u;
++         const bool scalar_f32 = (inner->def.bit_size == 32 &&
++                                  inner->def.num_components == 1);
++
++         /* (1b) Bit-exact IEEE-754 pushdown across fsat/fneg/fabs/fmin/fmax/bcsel. */
++         enum tu_cc_opt_pushdown_op pd_op = TU_CC_OPT_PUSHDOWN_OTHER;
++         switch (inner->op) {
++         case nir_op_fsat:  pd_op = TU_CC_OPT_PUSHDOWN_FSAT; break;
++         case nir_op_fneg:  pd_op = TU_CC_OPT_PUSHDOWN_FNEG; break;
++         case nir_op_fabs:  pd_op = TU_CC_OPT_PUSHDOWN_FABS; break;
++         case nir_op_fmin:  pd_op = TU_CC_OPT_PUSHDOWN_FMIN; break;
++         case nir_op_fmax:  pd_op = TU_CC_OPT_PUSHDOWN_FMAX; break;
++         case nir_op_bcsel: pd_op = TU_CC_OPT_PUSHDOWN_BCSEL; break;
++         default: break;
++         }
++
++         if (tu_cc_opt_fp16_pushdown_eligible(pd_op, true, false, inner_exact,
++                                              single_use, scalar_f32)) {
++            b.cursor = nir_before_instr(&outer->instr);
++            b.fp_math_ctrl = inner->fp_math_ctrl;
++            nir_def *res = NULL;
++            if (pd_op == TU_CC_OPT_PUSHDOWN_FSAT ||
++                pd_op == TU_CC_OPT_PUSHDOWN_FNEG ||
++                pd_op == TU_CC_OPT_PUSHDOWN_FABS) {
++               nir_def *s0 = nir_channel(&b, inner->src[0].src.ssa, inner->src[0].swizzle[0]);
++               b.fp_math_ctrl = outer->fp_math_ctrl;
++               nir_def *h0 = tu_cc_opt_emit_f2f16_like(&b, outer->op, s0);
++               b.fp_math_ctrl = inner->fp_math_ctrl;
++               if (pd_op == TU_CC_OPT_PUSHDOWN_FSAT)
++                  res = nir_fsat(&b, h0);
++               else if (pd_op == TU_CC_OPT_PUSHDOWN_FNEG)
++                  res = nir_fneg(&b, h0);
++               else
++                  res = nir_fabs(&b, h0);
++            } else if (pd_op == TU_CC_OPT_PUSHDOWN_FMIN ||
++                       pd_op == TU_CC_OPT_PUSHDOWN_FMAX) {
++               nir_def *s0 = nir_channel(&b, inner->src[0].src.ssa, inner->src[0].swizzle[0]);
++               nir_def *s1 = nir_channel(&b, inner->src[1].src.ssa, inner->src[1].swizzle[0]);
++               b.fp_math_ctrl = outer->fp_math_ctrl;
++               nir_def *h0 = tu_cc_opt_emit_f2f16_like(&b, outer->op, s0);
++               nir_def *h1 = tu_cc_opt_emit_f2f16_like(&b, outer->op, s1);
++               b.fp_math_ctrl = inner->fp_math_ctrl;
++               res = (pd_op == TU_CC_OPT_PUSHDOWN_FMIN) ? nir_fmin(&b, h0, h1)
++                                                        : nir_fmax(&b, h0, h1);
++            } else if (pd_op == TU_CC_OPT_PUSHDOWN_BCSEL) {
++               nir_def *cond = nir_channel(&b, inner->src[0].src.ssa, inner->src[0].swizzle[0]);
++               nir_def *s1 = nir_channel(&b, inner->src[1].src.ssa, inner->src[1].swizzle[0]);
++               nir_def *s2 = nir_channel(&b, inner->src[2].src.ssa, inner->src[2].swizzle[0]);
++               b.fp_math_ctrl = outer->fp_math_ctrl;
++               nir_def *h1 = tu_cc_opt_emit_f2f16_like(&b, outer->op, s1);
++               nir_def *h2 = tu_cc_opt_emit_f2f16_like(&b, outer->op, s2);
++               b.fp_math_ctrl = 0u;
++               res = nir_bcsel(&b, cond, h1, h2);
++            }
++            if (res) {
++               nir_def_rewrite_uses(&outer->def, res);
++               nir_instr_remove(&outer->instr);
++               tu_cc_opt_note_stat(TU_CC_OPT_STAT_SHADER_FP16_PUSHED);
++               progress = true;
++               continue;
++            }
++         }
++
++         /* (1c) Narrow promoted fadd/fmul/ffma/ffma_weak on widened f16 + exact f16 consts. */
++         enum tu_cc_opt_arith_op a_op = TU_CC_OPT_ARITH_OTHER;
++         uint32_t nsrcs = 0u;
++         bool is_ffma_weak = false;
++         switch (inner->op) {
++         case nir_op_fadd:      a_op = TU_CC_OPT_ARITH_FADD; nsrcs = 2u; break;
++         case nir_op_fmul:      a_op = TU_CC_OPT_ARITH_FMUL; nsrcs = 2u; break;
++         case nir_op_ffma:      a_op = TU_CC_OPT_ARITH_FFMA; nsrcs = 3u; break;
++         case nir_op_ffma_weak: a_op = TU_CC_OPT_ARITH_FFMA; nsrcs = 3u; is_ffma_weak = true; break;
++         default: break;
++         }
++
++         if (a_op != TU_CC_OPT_ARITH_OTHER) {
++            struct tu_cc_opt_narrow_arith_input ain = {};
++            ain.op = a_op;
++            ain.is_fragment = true;
++            ain.outer_is_exact = false;
++            ain.inner_is_exact = inner_exact;
++            ain.single_use = single_use;
++            ain.scalar_f32 = scalar_f32;
++            ain.num_srcs = nsrcs;
++
++            nir_def *f16_defs[3] = {};
++            uint8_t f16_swz[3] = {};
++            float f32_consts[3] = {};
++            for (uint32_t si = 0u; si < nsrcs; si++) {
++               ain.srcs[si] = tu_cc_opt_classify_f32_scalar_src(
++                  &inner->src[si], &f16_defs[si], &f16_swz[si], &f32_consts[si]);
++            }
++
++            if (tu_cc_opt_fp16_narrow_arith_eligible(&ain)) {
++               b.cursor = nir_before_instr(&outer->instr);
++               b.fp_math_ctrl = inner->fp_math_ctrl;
++               nir_def *hsrcs[3] = {};
++               for (uint32_t si = 0u; si < nsrcs; si++) {
++                  if (ain.srcs[si] == TU_CC_OPT_SRC_F2F32_FROM_16)
++                     hsrcs[si] = nir_channel(&b, f16_defs[si], f16_swz[si]);
++                  else
++                     hsrcs[si] = nir_imm_float16(&b, f32_consts[si]);
++               }
++               nir_def *res = NULL;
++               if (a_op == TU_CC_OPT_ARITH_FADD)
++                  res = nir_fadd(&b, hsrcs[0], hsrcs[1]);
++               else if (a_op == TU_CC_OPT_ARITH_FMUL)
++                  res = nir_fmul(&b, hsrcs[0], hsrcs[1]);
++               else if (is_ffma_weak)
++                  res = nir_ffma_weak(&b, hsrcs[0], hsrcs[1], hsrcs[2]);
++               else
++                  res = nir_ffma(&b, hsrcs[0], hsrcs[1], hsrcs[2]);
++
++               nir_def_rewrite_uses(&outer->def, res);
++               nir_instr_remove(&outer->instr);
++               tu_cc_opt_note_stat(TU_CC_OPT_STAT_SHADER_FP16_NARROWED);
++               progress = true;
++               continue;
++            }
++         }
++      }
++   }
++
++   return nir_progress(progress, impl, nir_metadata_control_flow);
++}
++
++/* Fragment shader FP16 execution optimizer for Adreno 825:
++ *  - Pushes non-exact f2f16/f2fmp inward across bit-exact ops (fsat/fneg/fabs/
++ *    fmin/fmax/bcsel) and narrows promoted fadd/fmul/ffma + f2f16(f2f32) chains
++ *    to native FP16 ALU.
++ *  - Folds float32 texture samples whose uses are all non-exact f2f16* directly
++ *    to sam.f16 (including under RTNE modes missed by upstream rtz-only pass).
++ *  - Marks non-flat fragment varying loads medium_precision when every use is a
++ *    non-exact f2f16*, enabling direct bary.f (f16) hr* interpolation while
++ *    leaving all FP32 UVs, coordinates, depth, and system values untouched.
++ */
++static bool
++tu_nir_opt_frag_fp16_tex_alu(nir_shader *nir)
++{
++   if (nir->info.stage != MESA_SHADER_FRAGMENT)
++      return false;
++
++   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
++   if (!impl)
++      return false;
++
++   bool any_progress = false;
++   for (unsigned iter = 0u; iter < 4u; iter++) {
++      if (!tu_nir_opt_frag_fp16_tex_alu_round(nir))
++         break;
++      any_progress = true;
++      nir_opt_copy_prop(nir);
++      nir_opt_dce(nir);
++   }
++
++   bool io_progress = false;
++   const uint64_t interp_mask =
++      nir->info.linear_varyings | nir->info.perspective_varyings;
++
++   nir_foreach_block(block, impl) {
++      nir_foreach_instr(instr, block) {
++         if (instr->type == nir_instr_type_tex) {
++            nir_tex_instr *tex = nir_instr_as_tex(instr);
++            const bool op_ok =
++               tex->op == nir_texop_tex ||
++               tex->op == nir_texop_txb ||
++               tex->op == nir_texop_txd ||
++               tex->op == nir_texop_txl ||
++               tex->op == nir_texop_txf ||
++               tex->op == nir_texop_txf_ms ||
++               tex->op == nir_texop_tg4;
++            uint32_t use_count = 0u;
++            bool has_if_uses = false;
++            const bool all_f2f16 =
++               (tex->dest_type == nir_type_float32 && tex->def.bit_size == 32)
++                  ? tu_cc_opt_all_uses_non_exact_f2f16(&tex->def, &use_count, &has_if_uses)
++                  : false;
++
++            const struct tu_cc_opt_tex_f16_input tin = {
++               .is_fragment = true,
++               .op_supported = op_ok,
++               .is_sparse = tex->is_sparse,
++               .is_shadow = tex->is_shadow,
++               .is_float32_dest = (tex->dest_type == nir_type_float32 &&
++                                   tex->def.bit_size == 32),
++               .has_if_uses = has_if_uses,
++               .use_count = use_count,
++               .all_uses_non_exact_f2f16 = all_f2f16,
++            };
++            if (tu_cc_opt_tex_f16_eligible(&tin)) {
++               nir_foreach_use(use, &tex->def) {
++                  nir_alu_instr *u = nir_instr_as_alu(nir_src_use_instr(use));
++                  u->op = nir_op_mov;
++                  u->fp_math_ctrl = nir_op_valid_fp_math_ctrl(u->op, u->fp_math_ctrl);
++               }
++               tex->dest_type = nir_type_float16;
++               tex->def.bit_size = 16;
++               tu_cc_opt_note_stat(TU_CC_OPT_STAT_SHADER_SAM_F16_FOLDED);
++               io_progress = true;
++            }
++            continue;
++         }
++
++         if (instr->type == nir_instr_type_intrinsic) {
++            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++            if (intr->intrinsic != nir_intrinsic_load_interpolated_input)
++               continue;
++            nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
++            nir_src *offset_src = nir_get_io_offset_src(intr);
++            const bool const_zero_offset =
++               offset_src && nir_src_is_const(*offset_src) &&
++               nir_src_as_uint(*offset_src) == 0u;
++            const uint32_t slot = sem.location;
++            const bool color_or_var =
++               (slot == VARYING_SLOT_COL0 || slot == VARYING_SLOT_COL1 ||
++                (slot >= VARYING_SLOT_VAR0 && slot <= VARYING_SLOT_VAR31));
++            const bool in_interp_mask =
++               slot < 64u && ((interp_mask & BITFIELD64_BIT(slot)) != 0u);
++
++            uint32_t use_count = 0u;
++            bool has_if_uses = false;
++            const bool all_f2f16 =
++               (!sem.medium_precision &&
++                nir_intrinsic_dest_type(intr) == nir_type_float32 &&
++                intr->def.bit_size == 32)
++                  ? tu_cc_opt_all_uses_non_exact_f2f16(&intr->def, &use_count, &has_if_uses)
++                  : false;
++
++            const struct tu_cc_opt_frag_in_input fin = {
++               .is_fragment = true,
++               .is_interpolated_input = true,
++               .already_mediump = sem.medium_precision,
++               .is_float32_dest = (nir_intrinsic_dest_type(intr) == nir_type_float32 &&
++                                   intr->def.bit_size == 32),
++               .is_const_zero_offset = const_zero_offset,
++               .is_color_or_var_slot = color_or_var,
++               .in_linear_or_perspective_mask = in_interp_mask,
++               .has_if_uses = has_if_uses,
++               .use_count = use_count,
++               .all_uses_non_exact_f2f16 = all_f2f16,
++            };
++            if (tu_cc_opt_frag_input_mediump_eligible(&fin)) {
++               sem.medium_precision = true;
++               nir_intrinsic_set_io_semantics(intr, sem);
++               tu_cc_opt_note_stat(TU_CC_OPT_STAT_SHADER_MEDIUMP_INPUT);
++               io_progress = true;
++            }
++         }
++      }
++   }
++
++   if (io_progress) {
++      any_progress = true;
++      nir_opt_copy_prop(nir);
++      nir_opt_dce(nir);
++   }
++
++   return any_progress;
++}
++
+ static enum tu_vec_frag_out_comp_kind
+ tu_classify_frag_out_component(const nir_def *def, unsigned chan)
+ {
+@@ -3555,9 +3969,12 @@
+    ir3_finalize_nir(dev->compiler, &nir_options, nir);
+ 
+    if (dev->physical_device->info->chip >= 6 &&
+-       nir->info.stage == MESA_SHADER_FRAGMENT &&
+-       (tu_darwin_shader_tuning_mask() & TU_A825_TUNING_VEC_FRAG_OUT_FP16)) {
+-      NIR_PASS(_, nir, tu_nir_lower_mediump_vec_frag_outputs);
++       nir->info.stage == MESA_SHADER_FRAGMENT) {
++      const uint32_t tuning_mask = tu_darwin_shader_tuning_mask();
++      if (tuning_mask & TU_CC_OPT_SHADER_FP16_TEX_ALU)
++         NIR_PASS(_, nir, tu_nir_opt_frag_fp16_tex_alu);
++      if (tuning_mask & TU_A825_TUNING_VEC_FRAG_OUT_FP16)
++         NIR_PASS(_, nir, tu_nir_lower_mediump_vec_frag_outputs);
+    }
+ 
+    /* This has to happen after finalizing, so that we know the final bitsize

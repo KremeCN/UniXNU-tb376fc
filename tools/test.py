@@ -924,6 +924,17 @@ def _build_registry() -> list[SuiteSpec]:
             sources=("drivers/gpu/tests/test_gpu_gmem_policy.cpp",),
             env=(("ASAN_OPTIONS", "detect_leaks=0"),),
         ),
+        SuiteSpec(
+            name="test_turnip_cc_opt",
+            subsystem="gpu",
+            kind="test",
+            description="Turnip Adreno 825 fragment FP16/sam.f16, barrier pruning, autotune prior & clear-only tiles (8 suites)",
+            extra_flags=("-O2",),
+            pedantic=True,
+            includes=("drivers/gpu/metal",),
+            sources=("drivers/gpu/metal/test_turnip_cc_opt.cpp",),
+            env=(("ASAN_OPTIONS", "detect_leaks=0"),),
+        ),
 
         # --- Sensors (3 suites) ---
         SuiteSpec(
