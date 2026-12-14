@@ -1,14 +1,18 @@
 From: KremeCN and UniXNU-tb376fc Contributors
-Subject: [PATCH] AdrenoMetal: emit batched PRF1 userspace events via KMD 0x7104
+Subject: [PATCH] AdrenoMetal: emit split CPU/queue/wall PRF1 userspace events via KMD 0x7104
 
-Probes Turnip's cached KMD 0x7104 PerfTrace status once at device open.
-When disabled (production), adds zero syscalls, zero timestamps, and zero
-allocations. When enabled, batches METAL_COMMIT (3), M2V_ENCODE_DONE (5),
-and blocking METAL_WUS_WAIT (4) spans into stack-allocated 0x7104 calls.
+Probes Turnip's cached KMD 0x7104 PerfTrace status and optional
+tu_darwin_last_submitted_fence() once at device open. When disabled
+(production), adds zero syscalls, zero timestamps, and zero allocations.
+When enabled, separates caller active-encoding CPU, EncodeThread/submit
+CPU, encode queue wait, commit wall time, and command-buffer wall
+lifetime, attaching the exact KMD fenceId and flushing METAL_COMMIT (3),
+M2V_ENCODE_DONE (5, SPLIT_V2), and METAL_CPU_DETAIL (17) in one single
+stack-allocated 0x7104 call, plus CB-correlated METAL_WUS_WAIT (4).
 
 --- a/NativeBridgeMetalFrontend.mm
 +++ b/NativeBridgeMetalFrontend.mm
-@@ -64,6 +64,7 @@
+@@ -64,6 +64,7 @@ extern "C" int __ulock_wake(uint32_t operation, void *addr, uint64_t wake_value)
  #include "RenderWorkerScheduling.h"
  #include "NativeBridgeMetalFrontend.h"
  #include "Tb376fcMetalSyncPolicy.h"
@@ -16,39 +20,104 @@ and blocking METAL_WUS_WAIT (4) spans into stack-allocated 0x7104 calls.
  #include "NativeGpuTrace.h"
  #include "NativeGpuLatency.h"
  
-@@ -73,6 +74,7 @@
+@@ -73,6 +74,8 @@ static NmbDevice *gDevice;
  static std::string gLoaderPath;   // the Turnip library the runtime loaded (its own handle is local to it)
  static char gPhase1LoaderPath[PATH_MAX]; // immortal POD copy for atexit/background phase1 flushes
  static id gDeviceObject;
 +static TbMetalPerfRuntime gTbMetalPerf;
++static thread_local TbMetalPerfEncThreadAcc tTbMetalPerfEncAcc;
  static bool (*gFrameTransport)(uint32_t,const void *,uint32_t);
  static std::atomic<uint64_t> gFrameNumber{0};
  // The kernel trace (gpu-trace=1) takes only the identities of the render, encode and completion threads, which the kernel's
-@@ -3233,6 +3235,9 @@
+@@ -3233,6 +3236,7 @@ static void dumpSurfacesOnce(NSSet *textures,NSSet *owners) {
  @public
   EncodedWork encodedWork;   // the command buffer's single encoder thread, not global counter deltas
   uint64_t createdUs;
-+ uint64_t perfCreatedTicks;
-+ uint64_t perfCommitTicks;
-+ uint32_t perfSurfaceArg;
++ TbMetalPerfCbTiming perfTiming;
   uint64_t traceNumber;
   uint32_t createCpu,createTid,commitCpu,commitTid;
   BOOL earlyEligible;   // made by the render server's thread: its completed handlers may run at submission (see fireEarly)
-@@ -5695,7 +5700,7 @@
+@@ -3829,6 +3833,8 @@ public:
+  }
+  // Each call in the order added, each destroyed once it ran; pinned owners released once at batch end.
+  void run() {
++  const bool perfOn=__builtin_expect(gTbMetalPerf.isEnabled(),0);
++  if(__builtin_expect(perfOn,0))tTbMetalPerfEncAcc.onBatchBegin(cpuProfNowNs());
+   for(Chunk &chunk:chunks) {
+    for(size_t offset=0;offset<chunk.used;) {
+     const Header &header=*reinterpret_cast<const Header *>(chunk.bytes.get()+offset);
+@@ -3840,6 +3846,7 @@ public:
+   at=0;count=0;
+   lastPinned=nil;
+   if(!pinned.empty())pinned.clear();
++  if(__builtin_expect(perfOn,0))tTbMetalPerfEncAcc.onBatchEnd(cpuProfNowNs());
+  }
+ };
+ 
+@@ -4304,6 +4311,7 @@ static inline bool nbSkipDrawEnabled() {
+ }
+ - (void)endEncoding {
+  MetalTimeScope mtlScope;
++ TbMetalPerfEndEncoderScope tbPerfEndEnc(_commandBuffer?&_commandBuffer->perfTiming:nullptr,cpuProfNowNs);
+  if(__builtin_expect(_dumpEntries.count!=0,0)) {
+   NSString *lbl=self.label;
+   if(lbl.length)for(NSMutableDictionary *entry in _dumpEntries)entry[@"encoder"]=lbl;
+@@ -5695,7 +5703,7 @@ static char kUserDictionaryKey;
  - (void)setResponsibleTaskIDs:(const void *)ids count:(NSUInteger)count {(void)ids;(void)count;}
  - (instancetype)init {
   if((self=[super init])){_schedulingDelivered=false;_tbWriteFlags.store(kTbWriteNone,std::memory_order_relaxed);_scheduledHandlers=[NSMutableArray array];_completedHandlers=[NSMutableArray array];_surfaces=[NSMutableSet set];_writtenSurfaces=[NSMutableSet set];_resourceOwners=[NSMutableSet set];_handlers=dispatch_group_create();_schedulingHandlers=dispatch_group_create();_externalSyncGroup=dispatch_group_create();}
 - if(self){traceNumber=++gFrameNumber;createdUs=nowUs();if(__builtin_expect(traceWanted(),0)){createCpu=threadCpuUs();createTid=threadIdLow();}earlyEligible=onRenderServerThread();if(earlyEligible){pthread_t none=nullptr;gEncodeReference.compare_exchange_strong(none,pthread_self());traceThread(1);}frontStage(traceNumber,0,1);}
-+ if(self){traceNumber=++gFrameNumber;createdUs=nowUs();if(__builtin_expect(gTbMetalPerf.isEnabled(),0))perfCreatedTicks=mach_absolute_time();if(__builtin_expect(traceWanted(),0)){createCpu=threadCpuUs();createTid=threadIdLow();}earlyEligible=onRenderServerThread();if(earlyEligible){pthread_t none=nullptr;gEncodeReference.compare_exchange_strong(none,pthread_self());traceThread(1);}frontStage(traceNumber,0,1);}
++ if(self){traceNumber=++gFrameNumber;createdUs=nowUs();if(__builtin_expect(gTbMetalPerf.isEnabled(),0))perfTiming.onInit(mach_absolute_time());if(__builtin_expect(traceWanted(),0)){createCpu=threadCpuUs();createTid=threadIdLow();}earlyEligible=onRenderServerThread();if(earlyEligible){pthread_t none=nullptr;gEncodeReference.compare_exchange_strong(none,pthread_self());traceThread(1);}frontStage(traceNumber,0,1);}
   if(self && cpuProfOn()) {
    _cpuProf.active=true;
    _cpuProf.callerStartNs=cpuProfNowNs();
-@@ -6395,6 +6400,17 @@
+@@ -5842,6 +5850,7 @@ static char kUserDictionaryKey;
+ // fail on the null handle and the buffer completes with an error. RenderBox caches the encoder's IMPs with methodForSelector:, and on
+ // nil it called address 0 (i568: WidgetRenderer_Default crashed eight launches running, then hit its open cap and lost the device).
+ - (id)encoder:(NBEncoder *)encoder make:(NmbEncoder *(^)(void))make what:(NSString *)what {
++ TbMetalPerfMakeEncoderScope tbPerfMakeEnc(gTbMetalPerf,&perfTiming,cpuProfNowNs);
+  if(self.committed){[self refuse:[what stringByAppendingString:@" after commit"]];return nil;}
+  encoder.commandBuffer=self;
+  make=[make copy];   // the caller's block literal is on its stack; the encoding thread calls it later
+@@ -5853,6 +5862,7 @@ static char kUserDictionaryKey;
+   if(!_dumpTargets)_dumpTargets=[NSMutableArray array];
+   [_dumpTargets addObjectsFromArray:_dumpPending];encoder.dumpEntries=_dumpPending;_dumpPending=nil;
+  }
++ tbPerfMakeEnc.commitEncoder();
+  return encoder;
+ }
+ - (id<MTLComputeCommandEncoder>)computeCommandEncoder {
+@@ -5878,6 +5888,7 @@ static char kUserDictionaryKey;
+ }
+ - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d {
+  MetalTimeScope mtlScope;
++ TbMetalPerfMakeEncoderScope tbPerfMakeEnc(gTbMetalPerf,&perfTiming,cpuProfNowNs);
+  NmbRenderPassDescriptor pass={};
+  std::vector<SingleSampleCopy> resolveCopies;
+  _dumpPasses++;
+@@ -6187,6 +6198,7 @@ static char kUserDictionaryKey;
+  }
+  encoder.passKey=(t0?(uint64_t)t0.pixelFormat:0)|(color0Load<<16)|
+   (uint64_t)([(id)t0 isKindOfClass:[NBTexture class]] && ((NBTexture *)t0).surface?1:0)<<18|big<<19;
++ tbPerfMakeEnc.commitEncoder();
+  return (id<MTLRenderCommandEncoder>)encoder;
+ }
+ - (void)addScheduledHandler:(MTLCommandBufferHandler)block {
+@@ -6385,6 +6397,9 @@ static char kUserDictionaryKey;
+ - (void)commit {
+  MetalTimeScope mtlScope;
+  if(self.committed){NBLOG(@"native-metal: commit twice");return;}
++ const bool perfOn=__builtin_expect(gTbMetalPerf.isEnabled(),0);
++ const uint64_t perfCommitTs=perfOn?mach_absolute_time():0ull;
++ const uint64_t perfCommitCpu=perfOn?cpuProfNowNs():0ull;
+  self.committed=YES;
+  self.committedUs=nowUs();
+  if(__builtin_expect(traceWanted(),0)){commitCpu=threadCpuUs();commitTid=threadIdLow();}
+@@ -6395,6 +6410,17 @@ static char kUserDictionaryKey;
    CommitRecord &r=gCommitRing[index%32];
    r={};r.index=index;r.committedUs=self.committedUs;r.ageUs=self.committedUs-createdUs;r.work=encodedWork;
   }
-+ if(__builtin_expect(gTbMetalPerf.isEnabled(),0)) {
-+  perfCommitTicks=mach_absolute_time();
++ if(__builtin_expect(perfOn,0)) {
 +  uint32_t writtenSid=0u;
 +  for(NBTexture *t in _writtenSurfaces) {
 +   if(IOSurfaceRef s=t.surface) {
@@ -56,29 +125,73 @@ and blocking METAL_WUS_WAIT (4) spans into stack-allocated 0x7104 calls.
 +    if(sid!=0u){writtenSid=sid;break;}
 +   }
 +  }
-+  perfSurfaceArg=tbMetalPerfPackCommitArg1(writtenSid,self.hasPresents!=NO,self.nativePresentation!=NO);
++  perfTiming.onCommitEnter(perfCommitTs,perfCommitCpu,
++                           tbMetalPerfPackCommitArg1(writtenSid,self.hasPresents!=NO,self.nativePresentation!=NO));
 + }
   dispatch_group_enter(_handlers);
   dispatch_group_enter(_schedulingHandlers);
   dispatch_group_enter(_externalSyncGroup);
-@@ -6546,6 +6562,16 @@
+@@ -6454,6 +6480,8 @@ static char kUserDictionaryKey;
+   }
+   for(IOSurfaceRef old : seedSurfaces){CFRelease(old);}
+  }
++ if(__builtin_expect(perfOn,0))
++  perfTiming.onBeforeSubmitEnqueue(mach_absolute_time(),cpuProfNowNs());
+  ENCODE([self submit]);
+  encodeFlush();
+  // Bounded 2 ms GPU wait on camera client IOSurface writers so camera frames finish
+@@ -6482,10 +6510,16 @@ static char kUserDictionaryKey;
+    ++gWallpaperParked;
+    // gInFlight and the runtime queue lease retain this pending command and its
+    // resources. No GPU commit, scheduled callback or completed callback is made.
++   if(__builtin_expect(gTbMetalPerf.isEnabled() && onEncodeQueue(),0))
++    (void)tTbMetalPerfEncAcc.consumeForSubmit(cpuProfNowNs());
+    return;
+   }
+   ++gWallpaperAllowed;
+  }
++ const bool perfOn=__builtin_expect(gTbMetalPerf.isEnabled(),0);
++ const bool perfAsync=onEncodeQueue();
++ const uint64_t perfSubmitEnterTicks=perfOn?mach_absolute_time():0ull;
++ const uint64_t perfInlineCpuT0=(perfOn && !perfAsync)?cpuProfNowNs():0ull;
+  if(self.nativePresentation && !self.encodeFailure && !nmb_command_buffer_native_presentation(_handle))
+   [self refuse:[@"native presentation: " stringByAppendingString:lastError()]];
+  if(!self.encodeFailure) {
+@@ -6546,6 +6580,24 @@ static char kUserDictionaryKey;
       nmb_command_buffer_on_scheduled(_handle,scheduled,context) && nmb_command_buffer_commit(_handle)) {
     frontStage(traceNumber,self.commitIndex,7);
     self.submitted=YES;
-+   if(__builtin_expect(gTbMetalPerf.isEnabled(),0)) {
++   if(__builtin_expect(perfOn,0)) {
 +    const uint64_t encDoneTicks=mach_absolute_time();
-+    const uint64_t commitTs=perfCommitTicks?perfCommitTicks:encDoneTicks;
-+    const uint64_t encTicks=(perfCreatedTicks && encDoneTicks>=perfCreatedTicks)?(encDoneTicks-perfCreatedTicks):0ull;
++    const uint64_t endCpuNs=cpuProfNowNs();
++    const uint64_t encCpuNs=perfAsync
++        ? tTbMetalPerfEncAcc.consumeForSubmit(endCpuNs)
++        : ((endCpuNs>=perfInlineCpuT0)?(endCpuNs-perfInlineCpuT0):0ull);
++    const uint32_t kmdFenceId=gTbMetalPerf.lastSubmittedFence();
++    const TbMetalPerfSplitTiming split=perfTiming.finalize(perfSubmitEnterTicks,encDoneTicks,encCpuNs);
++    const bool isRS=isRenderServer();
++    const uint16_t commitFlags=tbMetalPerfPackM2vFlags(false,isRS,perfAsync);
 +    const uint32_t passCount=encodedWork.passes+(encodedWork.dispatches?1u:0u)+(encodedWork.blits?1u:0u);
 +    TbMetalPerfBatch perfBatch;
-+    perfBatch.push(tbMetalPerfMakeCommitEvent(commitTs,self.commitIndex,perfSurfaceArg,passCount));
-+    perfBatch.push(tbMetalPerfMakeEncodeDoneEvent(encDoneTicks,self.commitIndex,encTicks));
++    perfBatch.push(tbMetalPerfMakeCommitEvent(split.commitTs,self.commitIndex,perfTiming.surfaceArg,passCount,kmdFenceId,commitFlags));
++    perfBatch.push(tbMetalPerfMakeEncodeDoneSplitEvent(encDoneTicks,self.commitIndex,kmdFenceId,split.encodeThreadCpuUs,split.callerCpuUs,isRS,perfAsync));
++    perfBatch.push(tbMetalPerfMakeCpuDetailEvent(encDoneTicks,self.commitIndex,split.cbLifetimeUs,split.encodeQueueWaitUs,split.commitWallUs,isRS,perfAsync));
 +    perfBatch.flush(gTbMetalPerf);
++    if(perfAsync) tTbMetalPerfEncAcc.resetBatchStartAfterOverhead(cpuProfNowNs());
 +   }
     if(!isRenderServer() && self.hasPresents && tbPresentKickOn()) {
      gTbPresentKicks.fetch_add(1,std::memory_order_relaxed);
      NBCommandBuffer *strongSelf=self;
-@@ -6599,6 +6625,8 @@
+@@ -6565,6 +6617,8 @@ static char kUserDictionaryKey;
+   [self refuse:[@"commit: " stringByAppendingString:lastError()]];
+  }
+  self.failedLocally=YES;gCommitFailures++;
++ if(__builtin_expect(perfOn && perfAsync,0))
++  (void)tTbMetalPerfEncAcc.consumeForSubmit(cpuProfNowNs());
+  self.submitted=YES;
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT,0),^{[self finish];});
+ }
+@@ -6599,6 +6653,8 @@ static char kUserDictionaryKey;
  - (void)waitUntilScheduledRaw {
   if(!self.committed)return;
   encodeDrain();
@@ -87,7 +200,7 @@ and blocking METAL_WUS_WAIT (4) spans into stack-allocated 0x7104 calls.
   const uint64_t began=nowUs();
   if(!self.failedLocally && !nmb_command_buffer_wait_scheduled(_handle)){
    NBLOG(@"native-metal: waitUntilScheduled refused: %@",lastError());return;
-@@ -6606,6 +6634,15 @@
+@@ -6606,6 +6662,15 @@ static char kUserDictionaryKey;
   const bool trace=__builtin_expect(traceWanted(),0);
   const uint32_t cpuStart=trace?threadCpuUs():0;
   dispatch_group_wait(_schedulingHandlers,DISPATCH_TIME_FOREVER);
@@ -96,14 +209,14 @@ and blocking METAL_WUS_WAIT (4) spans into stack-allocated 0x7104 calls.
 +  const uint64_t waitTicks=(perfWusT1>=perfWusT0)?(perfWusT1-perfWusT0):0ull;
 +  if(waitTicks>0ull) {
 +   TbMetalPerfBatch perfBatch;
-+   perfBatch.push(tbMetalPerfMakeWusWaitEvent(perfWusT1,kTbMetalPerfWusReasonRaw,static_cast<uint8_t>(TbMetalWusAction::ScheduledOnly),waitTicks));
++   perfBatch.push(tbMetalPerfMakeWusWaitEvent(perfWusT1,kTbMetalPerfWusReasonRaw,static_cast<uint8_t>(TbMetalWusAction::ScheduledOnly),waitTicks,self.commitIndex,isRenderServer()));
 +   perfBatch.flush(gTbMetalPerf);
 +  }
 + }
   if(trace) {
    TraceRec rec={};rec.type=3;rec.t0=began;rec.t1=nowUs();rec.tid=threadIdLow();rec.a=(uint32_t)(uintptr_t)__builtin_return_address(0);
    rec.cpu0=cpuStart;rec.cpu1=threadCpuUs();traceNote(rec.tid);tracePush(rec);
-@@ -6624,6 +6661,8 @@
+@@ -6624,6 +6689,8 @@ static char kUserDictionaryKey;
   wusIn.hasNativePresentation=(self.nativePresentation!=NO);
   wusIn.writeFlags=_tbWriteFlags.load(std::memory_order_acquire);
   const TbMetalWusDecision dec=tbMetalDecideWusSync(wusIn);
@@ -112,7 +225,7 @@ and blocking METAL_WUS_WAIT (4) spans into stack-allocated 0x7104 calls.
   const uint64_t began=nowUs();
   const bool trace=__builtin_expect(traceWanted(),0);
   const bool diag=__builtin_expect(diagOn(),0);
-@@ -6635,6 +6674,15 @@
+@@ -6635,6 +6702,15 @@ static char kUserDictionaryKey;
    const uint32_t cpuStart=trace?threadCpuUs():0;
    dispatch_group_wait(_schedulingHandlers,DISPATCH_TIME_FOREVER);
    dispatch_group_wait(_externalSyncGroup,DISPATCH_TIME_FOREVER);
@@ -121,14 +234,14 @@ and blocking METAL_WUS_WAIT (4) spans into stack-allocated 0x7104 calls.
 +   const uint64_t waitTicks=(perfWusT1>=perfWusT0)?(perfWusT1-perfWusT0):0ull;
 +   if(waitTicks>0ull) {
 +    TbMetalPerfBatch perfBatch;
-+    perfBatch.push(tbMetalPerfMakeWusWaitEvent(perfWusT1,static_cast<uint8_t>(dec.reason),static_cast<uint8_t>(dec.action),waitTicks));
++    perfBatch.push(tbMetalPerfMakeWusWaitEvent(perfWusT1,static_cast<uint8_t>(dec.reason),static_cast<uint8_t>(dec.action),waitTicks,self.commitIndex,isRenderServer()));
 +    perfBatch.flush(gTbMetalPerf);
 +   }
 +  }
    const uint64_t ended=(trace || diag)?nowUs():0;
    if(trace) {
     TraceRec rec={};rec.type=3;rec.t0=began;rec.t1=ended;rec.tid=threadIdLow();rec.a=(uint32_t)(uintptr_t)__builtin_return_address(0);
-@@ -6657,6 +6705,15 @@
+@@ -6657,6 +6733,15 @@ static char kUserDictionaryKey;
     NBLOG(@"native-metal: waitUntilScheduled(surface) wait refused: %@",lastError());
    gTbWusUpgrades.fetch_add(1,std::memory_order_relaxed);
   }
@@ -137,20 +250,21 @@ and blocking METAL_WUS_WAIT (4) spans into stack-allocated 0x7104 calls.
 +  const uint64_t waitTicks=(perfWusT1>=perfWusT0)?(perfWusT1-perfWusT0):0ull;
 +  if(waitTicks>0ull) {
 +   TbMetalPerfBatch perfBatch;
-+   perfBatch.push(tbMetalPerfMakeWusWaitEvent(perfWusT1,static_cast<uint8_t>(dec.reason),static_cast<uint8_t>(dec.action),waitTicks));
++   perfBatch.push(tbMetalPerfMakeWusWaitEvent(perfWusT1,static_cast<uint8_t>(dec.reason),static_cast<uint8_t>(dec.action),waitTicks,self.commitIndex,isRenderServer()));
 +   perfBatch.flush(gTbMetalPerf);
 +  }
 + }
   const uint64_t ended=(trace || diag)?nowUs():0;
   if(trace) {
    TraceRec rec={};rec.type=3;rec.t0=began;rec.t1=ended;rec.tid=threadIdLow();rec.a=(uint32_t)(uintptr_t)__builtin_return_address(0);
-@@ -8381,6 +8438,9 @@
+@@ -8381,6 +8466,10 @@ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint
      auto setSubmit=(void (*)(uint64_t))dlsym(h,"tu_darwin_phase1_set_submit_seq");
      if(setTag || setSubmit) nmb_device_set_phase1_turnip_hooks(gDevice,setTag,setSubmit);
     }
 +   auto perfEnabledFn=(TbMetalPerfEnabledFn)dlsym(h,"tu_darwin_perf_trace_enabled");
 +   auto perfEmitFn=(TbMetalPerfEmitBatchFn)dlsym(h,"tu_darwin_perf_emit_batch");
-+   gTbMetalPerf.init(perfEnabledFn,perfEmitFn);
++   auto perfFenceFn=(TbMetalPerfLastFenceFn)dlsym(h,"tu_darwin_last_submitted_fence");
++   gTbMetalPerf.init(perfEnabledFn,perfEmitFn,perfFenceFn);
     dlclose(h);
    }
   }

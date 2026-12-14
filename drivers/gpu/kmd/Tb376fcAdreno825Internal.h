@@ -408,7 +408,11 @@ constexpr uint16_t kA825PerfEvtMetalCommit        = 3u;
 constexpr uint16_t kA825PerfEvtMetalWusWait       = 4u;
 constexpr uint16_t kA825PerfEvtM2vEncodeDone      = 5u;
 constexpr uint16_t kA825PerfEvtRenderPassStats    = 15u;
+constexpr uint16_t kA825PerfEvtMetalCpuDetail     = 17u;
+constexpr uint16_t kA825PerfEvtRenderPassGpuSpan  = 18u;
+constexpr uint16_t kA825PerfEvtThermalSample      = 19u; // kernel-only; rejected from userspace 0x7104
 constexpr uint16_t kA825PerfUserForbiddenFlags    = UINT16_C(0x0030); // IRQ_CTX (0x10) | GPU_CLK (0x20)
+constexpr uint16_t kA825PerfUserIrqCtxFlag        = UINT16_C(0x0010); // IRQ_CTX (forbidden on all userspace events)
 
 struct Tb376fcA825PerfWireEvent {
     uint64_t tsTicks;
@@ -426,7 +430,9 @@ static inline bool tb376fcA825PerfEventTypeAllowed(uint16_t type) {
     return type == kA825PerfEvtMetalCommit ||
            type == kA825PerfEvtMetalWusWait ||
            type == kA825PerfEvtM2vEncodeDone ||
-           type == kA825PerfEvtRenderPassStats;
+           type == kA825PerfEvtRenderPassStats ||
+           type == kA825PerfEvtMetalCpuDetail ||
+           type == kA825PerfEvtRenderPassGpuSpan;
 }
 
 static inline uint64_t tb376fcA825SanitizePerfTimestamp(uint64_t userTs, uint64_t nowTicks) {
@@ -442,6 +448,63 @@ static inline uint64_t tb376fcA825SanitizePerfTimestamp(uint64_t userTs, uint64_
 
 static inline uint16_t tb376fcA825SanitizePerfCpuFlags(uint16_t rawFlags) {
     return static_cast<uint16_t>(rawFlags & static_cast<uint16_t>(~kA825PerfUserForbiddenFlags));
+}
+
+static inline uint16_t tb376fcA825SanitizePerfCpuFlagsForType(uint16_t type, uint16_t rawFlags) {
+    // Allow TB376FC_PERF_FLAG_GPU_CLK (0x0020) specifically on RENDER_PASS_GPU_SPAN (18)
+    // whose aux payload carries hardware 19.2 MHz GPU ticks; always strip IRQ_CTX (0x0010).
+    const uint16_t forbidden = (type == kA825PerfEvtRenderPassGpuSpan)
+        ? kA825PerfUserIrqCtxFlag
+        : kA825PerfUserForbiddenFlags;
+    return static_cast<uint16_t>(rawFlags & static_cast<uint16_t>(~forbidden));
+}
+
+// Pure-core soak watch continuation and PRF1 thermal sample packers (0 FP/SIMD, host-testable).
+static constexpr uint32_t kA825WatchProdWindows    = 36u;
+static constexpr uint32_t kA825WatchSoakTimeoutSec = 600u;
+
+static inline bool tb376fcA825WatchContinuousEnabled(
+    bool perfTraceBootArg,
+    uint32_t loopTimeoutSec) {
+    return perfTraceBootArg || (loopTimeoutSec > kA825WatchSoakTimeoutSec);
+}
+
+static inline bool tb376fcA825WatchShouldContinue(
+    uint32_t iter,
+    bool continuousSoak,
+    bool perfTraceRuntimeOn) {
+    return continuousSoak || perfTraceRuntimeOn || (iter < kA825WatchProdWindows);
+}
+
+static inline uint16_t tb376fcA825ClampDeciC16(int32_t deciC) {
+    if (deciC <= 0) return 0u;
+    return (deciC > 0xFFFF) ? static_cast<uint16_t>(0xFFFFu) : static_cast<uint16_t>(deciC);
+}
+
+static inline uint8_t tb376fcA825PackThermalCapMask8(uint32_t packedThermalCapRaw) {
+    const uint32_t top   = packedThermalCapRaw & 0x3u;
+    const uint32_t cTier = (packedThermalCapRaw >> 8u) & 0x3u;
+    const uint32_t gTier = (packedThermalCapRaw >> 16u) & 0x3u;
+    return static_cast<uint8_t>(top | (cTier << 2u) | (gTier << 4u));
+}
+
+static inline uint32_t tb376fcA825PackThermalArg0(int32_t cpuDeciC, int32_t gpuDeciC) {
+    return (static_cast<uint32_t>(tb376fcA825ClampDeciC16(cpuDeciC)) << 16u) |
+           static_cast<uint32_t>(tb376fcA825ClampDeciC16(gpuDeciC));
+}
+
+static inline uint32_t tb376fcA825PackThermalArg1(
+    int32_t peakDeciC,
+    uint32_t packedThermalCapRaw,
+    uint32_t gpuOpp) {
+    return (static_cast<uint32_t>(tb376fcA825ClampDeciC16(peakDeciC)) << 16u) |
+           (static_cast<uint32_t>(tb376fcA825PackThermalCapMask8(packedThermalCapRaw)) << 8u) |
+           (gpuOpp & 0xFFu);
+}
+
+static inline uint64_t tb376fcA825PackThermalAux(int32_t battDeciC, uint32_t epssTier) {
+    return (static_cast<uint64_t>(tb376fcA825ClampDeciC16(battDeciC)) << 16u) |
+           static_cast<uint64_t>(epssTier & 0xFFFFu);
 }
 
 typedef uint64_t (*Tb376fcA825PerfNowFn)(void *ctx);
@@ -535,7 +598,7 @@ static inline Tb376fcA825PerfBatchResult tb376fcA825IngestPerfBatch(
             continue;
         }
         const uint64_t ts = tb376fcA825SanitizePerfTimestamp(userTs, nowTicks);
-        const uint16_t flags = tb376fcA825SanitizePerfCpuFlags(rawFlags);
+        const uint16_t flags = tb376fcA825SanitizePerfCpuFlagsForType(evType, rawFlags);
         if (emitFn) {
             emitFn(ctx, ts, evType, authPid, flags, arg0, arg1, aux);
         }

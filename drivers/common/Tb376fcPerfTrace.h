@@ -7,7 +7,7 @@
  *   - Compiled with -mgeneral-regs-only, 0 FP/SIMD instructions, 0 dc zva
  *   - 0 libc builtins (_memcpy/_memset/_bzero avoided via explicit loops)
  *   - 0 bytes heap allocation & single relaxed atomic check when disabled
- *   - Lazy 2 MiB ring allocation ONLY when enabled via tb376fc-perf-trace=1
+ *   - Lazy 8 MiB ring allocation ONLY when enabled via tb376fc-perf-trace=1
  *     boot-arg or runtime USB debug control command (CMD_PERF_CTRL 0x8E "PRFE")
  */
 #ifndef TB376FC_PERF_TRACE_H
@@ -30,7 +30,7 @@ extern "C" {
 #define TB376FC_PERF_TRACE_VERSION          UINT32_C(1)
 #define TB376FC_PERF_TRACE_HEADER_BYTES     UINT32_C(64)
 #define TB376FC_PERF_TRACE_EVENT_BYTES      UINT32_C(32)
-#define TB376FC_PERF_TRACE_RING_CAPACITY    UINT32_C(131072)     /* 131072 * 32 B = 4 MiB (lazy diag-only) */
+#define TB376FC_PERF_TRACE_RING_CAPACITY    UINT32_C(262144)     /* 262144 * 32 B = 8 MiB (lazy diag-only) */
 #define TB376FC_PERF_TRACE_RING_MASK        (TB376FC_PERF_TRACE_RING_CAPACITY - UINT32_C(1))
 #define TB376FC_PERF_TRACE_RING_BYTES       (TB376FC_PERF_TRACE_RING_CAPACITY * TB376FC_PERF_TRACE_EVENT_BYTES)
 #define TB376FC_PERF_TRACE_MAX_TOTAL_BYTES  (TB376FC_PERF_TRACE_HEADER_BYTES + TB376FC_PERF_TRACE_RING_BYTES)
@@ -66,6 +66,11 @@ enum {
 #define TB376FC_PERF_RP_FLAG_LOAD           UINT16_C(0x0400)     /* Bit 10: GMEM load emitted */
 #define TB376FC_PERF_RP_FLAG_STORE          UINT16_C(0x0800)     /* Bit 11: GMEM store emitted */
 #define TB376FC_PERF_RP_FLAG_AGGREGATED     UINT16_C(0x1000)     /* Bit 12: per-CB aggregated RP summary (arg1=[31:16]=gmem,[15:0]=passes) */
+
+/* Metal / M2V sub-flags (OR into cpuFlags[15:8] for METAL_COMMIT / METAL_WUS_WAIT / M2V_ENCODE_DONE / METAL_CPU_DETAIL) */
+#define TB376FC_PERF_M2V_FLAG_SPLIT_V2      UINT16_C(0x0100)     /* Bit 8: split CPU/queue/wall timing format */
+#define TB376FC_PERF_M2V_FLAG_COMPOSITOR    UINT16_C(0x0200)     /* Bit 9: RenderServer / backboardd process */
+#define TB376FC_PERF_M2V_FLAG_ASYNC_ENC     UINT16_C(0x0400)     /* Bit 10: encoded via async EncodeThread */
 
 /* Scenario marker IDs (arg0 for TB376FC_PERF_EVT_SCENARIO_MARKER) */
 #define TB376FC_PERF_SCENARIO_UNSCOPED         UINT32_C(0)
@@ -118,8 +123,11 @@ typedef enum Tb376fcPerfEventType {
     TB376FC_PERF_EVT_DPU_LATCH         = 13u,
     TB376FC_PERF_EVT_CPU_FREQ_CHANGE   = 14u,
     TB376FC_PERF_EVT_RENDER_PASS_STATS = 15u,
-    TB376FC_PERF_EVT_SCENARIO_MARKER   = 16u,
-    TB376FC_PERF_EVT_MAX               = 16u
+    TB376FC_PERF_EVT_SCENARIO_MARKER      = 16u,
+    TB376FC_PERF_EVT_METAL_CPU_DETAIL     = 17u,
+    TB376FC_PERF_EVT_RENDER_PASS_GPU_SPAN = 18u,
+    TB376FC_PERF_EVT_THERMAL_SAMPLE       = 19u,
+    TB376FC_PERF_EVT_MAX                  = 19u
 } Tb376fcPerfEventType;
 
 /* ============================================================================
@@ -142,7 +150,7 @@ typedef struct Tb376fcPerfHeader {
     uint32_t eventBytes;   /* [12..15] 32 */
     uint32_t timebaseHz;   /* [16..19] 24000000 */
     uint32_t gpuClkHz;     /* [20..23] 19200000 */
-    uint32_t ringCap;      /* [24..27] 65536 */
+    uint32_t ringCap;      /* [24..27] 262144 */
     uint32_t count;        /* [28..31] Valid events currently retained (<= ringCap) */
     uint64_t totalWritten; /* [32..39] Total events committed since reset */
     uint64_t dropped;      /* [40..47] Overwritten (wrap) + contended drops */
@@ -387,6 +395,28 @@ static inline uint64_t tb376fc_perf_pack_rp_aux(
            ((uint64_t)gmemBytes << 32U);
 }
 
+/* Thermal sample packing helpers (type = TB376FC_PERF_EVT_THERMAL_SAMPLE) */
+static inline uint32_t tb376fc_perf_pack_thermal_arg0(
+    uint16_t cpuDeciC,
+    uint16_t gpuDeciC) {
+    return ((uint32_t)cpuDeciC << 16U) | (uint32_t)gpuDeciC;
+}
+
+static inline uint32_t tb376fc_perf_pack_thermal_arg1(
+    uint16_t peakDeciC,
+    uint8_t capMask,
+    uint8_t gpuOpp) {
+    return ((uint32_t)peakDeciC << 16U) |
+           ((uint32_t)capMask << 8U) |
+           (uint32_t)gpuOpp;
+}
+
+static inline uint64_t tb376fc_perf_pack_thermal_aux(
+    uint16_t battDeciC,
+    uint16_t epssTier) {
+    return ((uint64_t)battDeciC << 16U) | (uint64_t)epssTier;
+}
+
 /* ============================================================================
  * 5b. USB DebugLog 0x8E / 0x8F Wire Framing Helpers (Pure C11, 0 Heap)
  * ============================================================================ */
@@ -558,7 +588,7 @@ void tb376fc_perf_init_boot(void);
 /* Fast relaxed atomic check (0 = disabled, 1 = enabled). */
 uint32_t tb376fc_perf_is_enabled(void);
 
-/* Enable (allocates 2 MiB ring lazily on first enable) or disable tracing.
+/* Enable (allocates 8 MiB ring lazily on first enable) or disable tracing.
  * Disabling preserves already-captured events for tear-free USB pull. */
 int tb376fc_perf_set_enabled(uint32_t enable);
 

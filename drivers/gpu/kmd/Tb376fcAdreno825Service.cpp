@@ -98,6 +98,7 @@ extern volatile int native_touch_ys[] __attribute__((weak_import));
 extern volatile int native_touch_ids[10] __attribute__((weak_import));
 extern volatile uint32_t tb376fc_display_panel_powered __attribute__((weak_import));
 extern volatile uint32_t tb376fc_s2idle_current_state __attribute__((weak_import));
+extern volatile int32_t tb376fc_pwr_last_temp_centi_c __attribute__((weak_import));
 extern int tb376fc_epss_eval_governor_v2(void *st, const void *in, void *out);
 }
 static const uint32_t kA825OppMhz[12] = {
@@ -492,10 +493,40 @@ static void autoloopControlEntry(void *, int) {
     }
 }
 
+static void a825EmitPerfThermalSample(
+    int32_t cpuDeciC,
+    int32_t gpuDeciC,
+    int32_t peakDeciC,
+    uint32_t capRaw,
+    uint32_t gpuOpp,
+    uint32_t epssTier) {
+    if (__builtin_expect(tb376fcPerfTraceEnabled() == 0u, 1)) return;
+    const int c = cpu_number();
+    const uint16_t cpuFlags = (c >= 0) ? static_cast<uint16_t>(static_cast<uint32_t>(c) & 0xFu) : 0u;
+    const int32_t battCentiC = (&tb376fc_pwr_last_temp_centi_c != nullptr)
+        ? __atomic_load_n(&tb376fc_pwr_last_temp_centi_c, __ATOMIC_RELAXED) : 0;
+    const int32_t battDeciC = (battCentiC > 0) ? (battCentiC / 10) : 0;
+    tb376fcPerfTraceRecordAt(
+        mach_absolute_time(),
+        kA825PerfEvtThermalSample,
+        0u,
+        cpuFlags,
+        tb376fcA825PackThermalArg0(cpuDeciC, gpuDeciC),
+        tb376fcA825PackThermalArg1(peakDeciC, capRaw, gpuOpp),
+        tb376fcA825PackThermalAux(battDeciC, epssTier));
+}
+
 static void addonWatchEntry(void *, int) {
     uint64_t hwCtrCarryActUs = 0ull;
     uint32_t hwCtrCarryBbN = 0u;
-    for (uint32_t i = 0u; i < 36u; ++i) {
+    uint32_t perfTraceArg = 0u;
+    (void)PE_parse_boot_argn("tb376fc-perf-trace", &perfTraceArg, sizeof(perfTraceArg));
+    uint32_t loopTimeoutSec = 0u;
+    (void)PE_parse_boot_argn("tb376fc-loop-timeout", &loopTimeoutSec, sizeof(loopTimeoutSec));
+    const bool continuousSoakWatch = tb376fcA825WatchContinuousEnabled(perfTraceArg != 0u, loopTimeoutSec);
+    for (uint32_t i = 0u;
+         tb376fcA825WatchShouldContinue(i, continuousSoakWatch, tb376fcPerfTraceEnabled() != 0u);
+         ++i) {
         for (;;) {
             if (__atomic_load_n(&gA825.scrubberStop, __ATOMIC_ACQUIRE) != 0u) return;
             const uint32_t panelPre = (&tb376fc_display_panel_powered)
@@ -712,6 +743,9 @@ static void addonWatchEntry(void *, int) {
         IOLog("[tb376fc-gpu-thm] #%u cpu=%dC gpu=%dC pk=%dC cap=%u(c=%u,g=%u) epss=t%u(sw=%u)\n",
               i + 1u, roundC(tsCpuD), roundC(tsGpuD), roundC(tsPkD),
               tCap, tCpuCap, tGpuCap, (cTier < kA825CpuTierCount) ? cTier : 9u, cSw);
+        if (__builtin_expect(tb376fcPerfTraceEnabled() != 0u, 0)) {
+            a825EmitPerfThermalSample(tsCpuD, tsGpuD, tsPkD, tCapRaw, dOpp, cTier);
+        }
         static uint64_t prevFlips = 0ull;
         const uint64_t curFlips = (&native_legacy_direct) ? native_legacy_direct[0] : 0ull;
         const uint64_t dFlips = (curFlips >= prevFlips) ? (curFlips - prevFlips) : 0ull;
@@ -2546,8 +2580,9 @@ static void a825DcvsEntry(void *, wait_result_t) {
         const uint64_t tsensPeriodNs = (isAsleep && gA825.ifpc.mode >= kA825IfpcModeGxOob)
             ? UINT64_C(1000000000)
             : ((wasActive || nowNs < turboUntil) ? UINT64_C(100000000) : UINT64_C(250000000));
+        bool tsensSampled = false;
         if (gA825.tsensReady && (lastTsensNs == 0ull || nowNs - lastTsensNs >= tsensPeriodNs)) {
-            (void)a825SampleTsensRo(nullptr, nullptr, nullptr);
+            tsensSampled = a825SampleTsensRo(nullptr, nullptr, nullptr);
             lastTsensNs = nowNs;
         }
 
@@ -2714,6 +2749,17 @@ static void a825DcvsEntry(void *, wait_result_t) {
                     }
                 }
             }
+        }
+
+        // Emit diagnostic PRF1 thermal telemetry sample on each fresh TSENS poll (0 overhead when disabled).
+        if (tsensSampled && __builtin_expect(tb376fcPerfTraceEnabled() != 0u, 0)) {
+            a825EmitPerfThermalSample(
+                __atomic_load_n(&gA825.tsensCpuDeciC, __ATOMIC_RELAXED),
+                __atomic_load_n(&gA825.tsensGpuDeciC, __ATOMIC_RELAXED),
+                __atomic_load_n(&gA825.tsensPeakDeciC, __ATOMIC_RELAXED),
+                __atomic_load_n(&gA825.thermalCapped, __ATOMIC_RELAXED),
+                __atomic_load_n(&gA825.dcvsOpp, __ATOMIC_RELAXED),
+                __atomic_load_n(&gA825.cpuTier, __ATOMIC_RELAXED));
         }
 
         // Area 2B: Bounded trim of parked (free, unmapped) gA825.ovf[] slots:

@@ -40,10 +40,17 @@ static uint64_t fakeNowTicks(void *ctx) {
 static bool testAbiSizesOffsetsAndCodec() {
     CHECK(sizeof(Tb376fcPerfHeader) == 64u);
     CHECK(sizeof(Tb376fcPerfEvent) == 32u);
-    CHECK(TB376FC_PERF_TRACE_RING_CAPACITY == 131072u);
-    CHECK(TB376FC_PERF_TRACE_RING_BYTES == 4194304u);
-    CHECK(TB376FC_PERF_TRACE_MAX_TOTAL_BYTES == 4194368u);
+    CHECK(TB376FC_PERF_TRACE_RING_CAPACITY == 262144u);
+    CHECK(TB376FC_PERF_TRACE_RING_BYTES == 8388608u);
+    CHECK(TB376FC_PERF_TRACE_MAX_TOTAL_BYTES == 8388672u);
     CHECK(TB376FC_USBDBG_PERF_PULL_MAX_DATA == 3520u);
+    CHECK(TB376FC_PERF_M2V_FLAG_SPLIT_V2 == 0x0100u);
+    CHECK(TB376FC_PERF_M2V_FLAG_COMPOSITOR == 0x0200u);
+    CHECK(TB376FC_PERF_M2V_FLAG_ASYNC_ENC == 0x0400u);
+    CHECK(TB376FC_PERF_EVT_METAL_CPU_DETAIL == 17u);
+    CHECK(TB376FC_PERF_EVT_RENDER_PASS_GPU_SPAN == 18u);
+    CHECK(TB376FC_PERF_EVT_THERMAL_SAMPLE == 19u);
+    CHECK(TB376FC_PERF_EVT_MAX == 19u);
 
     // Verify exact locked field offsets (zero struct padding)
     CHECK(offsetof(Tb376fcPerfHeader, magic) == 0u);
@@ -87,7 +94,7 @@ static bool testAbiSizesOffsetsAndCodec() {
     CHECK(outHdr.version == TB376FC_PERF_TRACE_VERSION);
     CHECK(outHdr.headerBytes == 64u && outHdr.eventBytes == 32u);
     CHECK(outHdr.timebaseHz == 24000000u && outHdr.gpuClkHz == 19200000u);
-    CHECK(outHdr.ringCap == 131072u && outHdr.count == 1234u);
+    CHECK(outHdr.ringCap == 262144u && outHdr.count == 1234u);
     CHECK(outHdr.totalWritten == 70000ULL && outHdr.dropped == 4464ULL && outHdr.startSeq == 68766ULL);
     CHECK(outHdr.flags == inHdr.flags && outHdr.reserved == 0u);
 
@@ -122,12 +129,16 @@ static bool testAbiSizesOffsetsAndCodec() {
           evOut.type == evIn.type && evOut.cpuFlags == evIn.cpuFlags &&
           evOut.arg0 == evIn.arg0 && evOut.arg1 == evIn.arg1 && evOut.aux == evIn.aux);
 
-    // RenderPass packing helpers
+    // RenderPass & thermal packing helpers
     CHECK(tb376fc_perf_pack_rp_dims(3504u, 2190u) == ((3504u << 16u) | 2190u));
     const uint64_t rpAux = tb376fc_perf_pack_rp_aux(42u, 120u, 2400000u);
     CHECK((rpAux & 0xFFFFu) == 42u);
     CHECK(((rpAux >> 16u) & 0xFFFFu) == 120u);
     CHECK((rpAux >> 32u) == 2400000u);
+
+    CHECK(tb376fc_perf_pack_thermal_arg0(715u, 682u) == ((715u << 16u) | 682u));
+    CHECK(tb376fc_perf_pack_thermal_arg1(789u, 0x15u, 10u) == ((789u << 16u) | (0x15u << 8u) | 10u));
+    CHECK(tb376fc_perf_pack_thermal_aux(342u, 2u) == ((UINT64_C(342) << 16u) | 2u));
     return true;
 }
 
@@ -210,7 +221,7 @@ static bool testRingWrapAndUnalignedChunkPull() {
         }
     }
 
-    // Disabling must preserve all 65,536 retained events
+    // Disabling must preserve all 262,144 retained events
     CHECK(tb376fc_perf_set_enabled(0u) == TB376FC_PERF_OK);
     CHECK(tb376fc_perf_is_enabled() == 0u);
 
@@ -227,7 +238,7 @@ static bool testRingWrapAndUnalignedChunkPull() {
     CHECK((hdr.flags & TB376FC_PERF_HDR_FLAG_WRAPPED) != 0u);
     CHECK((hdr.flags & TB376FC_PERF_HDR_FLAG_ENABLED) == 0u);
 
-    // Pull full 2 MiB + 64 B stream using deliberately unaligned chunk sizes (3517 B)
+    // Pull full 8 MiB + 64 B stream using deliberately unaligned chunk sizes (3517 B)
     uint32_t totalBytes = 0u;
     CHECK(tb376fc_perf_pull_prepare(0u, &totalBytes) == TB376FC_PERF_OK);
     CHECK(totalBytes == TB376FC_PERF_TRACE_MAX_TOTAL_BYTES);
@@ -243,7 +254,7 @@ static bool testRingWrapAndUnalignedChunkPull() {
     CHECK(off == totalBytes);
     CHECK(tb376fc_perf_read_chunk(totalBytes, blob.data(), 64u) == 0u);
 
-    // Decode header and verify every single one of the 65,536 retained events in chronological order
+    // Decode header and verify every single one of the 262,144 retained events in chronological order
     Tb376fcPerfHeader decHdr = {};
     CHECK(tb376fc_perf_decode_header(blob.data(), &decHdr) == TB376FC_PERF_OK);
     CHECK(decHdr.count == TB376FC_PERF_TRACE_RING_CAPACITY);
@@ -313,7 +324,7 @@ static bool testMultithreadedLockFreeStress() {
     CHECK(tb376fc_perf_set_enabled(1u) == TB376FC_PERF_OK);
 
     constexpr uint32_t kNumWriters = 6u;
-    constexpr uint32_t kEventsPerWriter = 25000u;
+    constexpr uint32_t kEventsPerWriter = 50000u;
     std::atomic<bool> stopReaders{false};
     std::atomic<uint64_t> readerChunks{0ULL};
     std::atomic<uint64_t> readerBadHeaders{0ULL};
