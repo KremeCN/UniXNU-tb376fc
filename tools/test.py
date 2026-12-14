@@ -900,6 +900,17 @@ def _build_registry() -> list[SuiteSpec]:
             env=(("ASAN_OPTIONS", "detect_leaks=0"),),
         ),
         SuiteSpec(
+            name="test_backdrop_opt",
+            subsystem="gpu",
+            kind="test",
+            description="AdrenoMetal compositor encode pipelining, 2-way OwnMemo & backdrop opt policy (6 suites)",
+            extra_flags=("-O2",),
+            pedantic=True,
+            includes=("drivers/gpu/metal",),
+            sources=("drivers/gpu/metal/test_backdrop_opt.cpp",),
+            env=(("ASAN_OPTIONS", "detect_leaks=0"),),
+        ),
+        SuiteSpec(
             name="test_gpu_gmem_policy",
             subsystem="gpu",
             kind="test",

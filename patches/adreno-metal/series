@@ -17,3 +17,4 @@
 0017-metal-sync-policy-and-telemetry.patch
 0018-encoder-hot-path-dedup-and-dep-batching.patch
 0019-perf-trace-userspace-events.patch
+0020-compositor-encode-pipelining-and-hot-path.patch

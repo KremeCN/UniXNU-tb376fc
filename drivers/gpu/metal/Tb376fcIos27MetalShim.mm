@@ -14,15 +14,21 @@
 //      Adreno 825's 19.2 MHz counter frequency.
 //   3. In `backboardd` (WindowServer), dynamically enables QuartzCore's `CA_DISABLE_DISPLAY_SCALING`
 //      via `dlsym(RTLD_DEFAULT, ...)` (zero QuartzCore linkage) so scaled Extended Display canvases
-//      are downscaled on Adreno Metal into 1:1 physical scanout surfaces for DPU DMA pipes.
+//      are downscaled on Adreno Metal into 1:1 physical scanout surfaces for DPU DMA pipes, and
+//      applies opt-in `tb376fc-backdrop-opt=<mask>` compositor/Control Center backdrop optimizations
+//      in `backboardd` and `SpringBoard` (zero QuartzCore or ControlCenterUIKit linkage).
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <objc/runtime.h>
+#include "Tb376fcBackdropOpt.h"
+#include <atomic>
 #include <dlfcn.h>
+#include <mach-o/dyld.h>
 #include <mutex>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/sysctl.h>
 
 extern "C" id native_bridge_metal_open_raw(const char *loader, const char *cache, uint64_t registryID,
                                            void (*missing)(const char *, const char *));
@@ -101,20 +107,73 @@ static id shimRefuseMtl4Error(id, SEL cmd, id, NSError **error) {
     return nil;
 }
 
-static void enableWindowServerAssemblyScaling() {
+static std::atomic<bool> gCcOverlayInstalled{false};
+static std::atomic<bool> gCcOverlayProbePending{false};
+static std::mutex gCcOverlayLock;
+
+static uint32_t readBackdropOptMask() {
+    char buf[2048] = {};
+    size_t len = sizeof(buf) - 1u;
+    if (sysctlbyname("kern.bootargs", buf, &len, nullptr, 0) != 0 || len == 0u) {
+        return kTbBackdropOptNone;
+    }
+    if (len >= sizeof(buf)) len = sizeof(buf) - 1u;
+    buf[len] = '\0';
+    return tbMetalParseBackdropOptBootArgs(buf);
+}
+
+static bool tryInstallCcOverlayBackdropOpt() {
+    if (gCcOverlayInstalled.load(std::memory_order_acquire)) return true;
+    std::lock_guard<std::mutex> lock(gCcOverlayLock);
+    if (gCcOverlayInstalled.load(std::memory_order_relaxed)) return true;
+    Class cls = objc_getClass("CCUIOverlayBackgroundView");
+    if (!cls) return false;
+    SEL sel = sel_registerName("supportsAdvancedBackdropRendering");
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!m || !tbMetalIsZeroArgBoolMethodEncoding(method_getTypeEncoding(m))) return false;
+    method_setImplementation(m, reinterpret_cast<IMP>(shimNo));
+    gCcOverlayInstalled.store(true, std::memory_order_release);
+    return true;
+}
+
+static void onDyldImageAddedForCcOverlay(const struct mach_header *, intptr_t) {
+    if (gCcOverlayInstalled.load(std::memory_order_acquire)) return;
+    if (gCcOverlayProbePending.exchange(true, std::memory_order_acq_rel)) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        gCcOverlayProbePending.store(false, std::memory_order_release);
+        (void)tryInstallCcOverlayBackdropOpt();
+    });
+}
+
+static void enableWindowServerAndBackdropOptions() {
     const char *prog = getprogname();
-    if (!prog || strcmp(prog, "backboardd") != 0) return;
-    auto getName = reinterpret_cast<const char *(*)(unsigned int)>(
-        dlsym(RTLD_DEFAULT, "CAGetDebugOptionEnvVariableName"));
-    auto setOpt = reinterpret_cast<void (*)(unsigned int, bool)>(
-        dlsym(RTLD_DEFAULT, "CASetDebugOption"));
-    if (!getName || !setOpt) return;
-    for (unsigned int i = 0; i < 512U; ++i) {
-        const char *name = getName(i);
-        if (!name) break;
-        if (strcmp(name, "CA_DISABLE_DISPLAY_SCALING") == 0) {
-            setOpt(i, true);
-            break;
+    if (!prog) return;
+    const bool isBackboard = (strcmp(prog, "backboardd") == 0);
+    const bool isSpringBoard = (strcmp(prog, "SpringBoard") == 0);
+    if (!isBackboard && !isSpringBoard) return;
+
+    const uint32_t optMask = readBackdropOptMask();
+    const TbMetalBackdropOptAction act = tbMetalResolveBackdropOptActions(prog, optMask);
+
+    if (act.disableDisplayScaling || act.setQuarterBackdropScale || act.setTripleBufferedLatency) {
+        TbMetalQuartzCoreDebugCallbacks cb{};
+        cb.displayScalingOptName = "CA_DISABLE_DISPLAY_SCALING";
+        cb.getOptName = reinterpret_cast<const char *(*)(unsigned int)>(
+            dlsym(RTLD_DEFAULT, "CAGetDebugOptionEnvVariableName"));
+        cb.setOpt = reinterpret_cast<void (*)(unsigned int, bool)>(
+            dlsym(RTLD_DEFAULT, "CASetDebugOption"));
+        if (act.setQuarterBackdropScale) {
+            cb.getValName = reinterpret_cast<const char *(*)(unsigned int)>(
+                dlsym(RTLD_DEFAULT, "CAGetDebugValueEnvVariableName"));
+            cb.setValFloat = reinterpret_cast<void (*)(unsigned int, float)>(
+                dlsym(RTLD_DEFAULT, "CASetDebugValueFloat"));
+        }
+        (void)tbMetalApplyQuartzCoreDebugOptions(act, cb);
+    }
+
+    if (act.useCcStandardOverlay) {
+        if (!tryInstallCcOverlayBackdropOpt()) {
+            _dyld_register_func_for_add_image(onDyldImageAddedForCcOverlay);
         }
     }
 }
@@ -131,7 +190,7 @@ static void installIos27Adaptations(id device) {
     static std::once_flag once;
     std::call_once(once, [device] {
         (void)lookupAcceleratorPort();
-        enableWindowServerAssemblyScaling();
+        enableWindowServerAndBackdropOptions();
         Class cls = object_getClass(device);
         if (!cls) return;
         static const ShimMethod kMethods[] = {

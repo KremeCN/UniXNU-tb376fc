@@ -1,0 +1,714 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -1251,6 +1251,7 @@
+ - (id<MTLHeap>)heap {return _parentHeap;} \
+ - (int)setOwnerWithIdentity:(unsigned)identity {(void)identity;return 46; /* KERN_NOT_SUPPORTED */} \
+ - (void)waitUntilComplete {waitForResource(self);}
++#include "Tb376fcBackdropOpt.h"
+ @interface NBBuffer : NBObject
+ @property(nonatomic) NmbBuffer *handle;
+ @property(nonatomic) MTLResourceOptions options;
+@@ -1258,6 +1259,9 @@
+ @property(nonatomic) uint8_t tbImportDirty,tbImportCacheKind;
+ - (uint8_t)tbCacheKindAtomic;
+ - (void)tbSetCacheKindAtomic:(uint8_t)kind;
++- (uint32_t)tbCleanedSeedAtomic;
++- (uint64_t)tbCleanedBytesAtomic;
++- (void)tbSetCleanedSeedAtomic:(uint32_t)seed bytes:(uint64_t)bytes;
+ - (void)tbMarkWrappedDirtyAll;
+ - (void)tbMarkWrappedDirtyRange:(NSRange)range;
+ - (TbMetalDirtyRange)tbSnapshotWrappedDirtyRange;
+@@ -1323,11 +1327,19 @@
+  std::mutex _tbDirtyLock;
+  TbMetalDirtyRange _tbDirtyRange;
+  std::atomic<uint8_t> _tbCacheKindAtomic;
++ std::atomic<uint32_t> _tbCleanedSeedAtomic;
++ std::atomic<uint64_t> _tbCleanedBytesAtomic;
+ }
+ - (uint8_t)tbCacheKindAtomic {return _tbCacheKindAtomic.load(std::memory_order_acquire);}
+ - (void)tbSetCacheKindAtomic:(uint8_t)kind {
+  _tbCacheKindAtomic.store(kind,std::memory_order_release);
+ }
++- (uint32_t)tbCleanedSeedAtomic {return _tbCleanedSeedAtomic.load(std::memory_order_acquire);}
++- (uint64_t)tbCleanedBytesAtomic {return _tbCleanedBytesAtomic.load(std::memory_order_relaxed);}
++- (void)tbSetCleanedSeedAtomic:(uint32_t)seed bytes:(uint64_t)bytes {
++ _tbCleanedBytesAtomic.store(bytes,std::memory_order_relaxed);
++ _tbCleanedSeedAtomic.store(seed,std::memory_order_release);
++}
+ - (void)tbMarkWrappedDirtyAll {
+  std::lock_guard<std::mutex> lock(_tbDirtyLock);
+  _tbDirtyRange.markAll();
+@@ -2153,6 +2165,7 @@
+   IOSurfaceLock(_surface,0,nullptr);
+   IOSurfaceUnlock(_surface,0,nullptr);
+   _hasSurfaceSeed=NO;
++  if(NBBuffer *bk=[self backingBuffer])[bk tbSetCleanedSeedAtomic:0u bytes:0ULL];
+   tbMarkSurfaceDirty(_surface);
+  } else if(_buffer && _buffer.wrapped) {
+   [_buffer tbMarkWrappedDirtyAll];
+@@ -2171,6 +2184,7 @@
+   IOSurfaceLock(_surface,0,nullptr);
+   IOSurfaceUnlock(_surface,0,nullptr);
+   _hasSurfaceSeed=NO;
++  if(NBBuffer *bk=[self backingBuffer])[bk tbSetCleanedSeedAtomic:0u bytes:0ULL];
+   tbMarkSurfaceDirty(_surface);
+  } else if(_buffer && _buffer.wrapped) {
+   [_buffer tbMarkWrappedDirtyAll];
+@@ -2298,21 +2312,37 @@
+   std::vector<SurfItem> heapItems;
+   size_t itemCount=0u;
+   const NSUInteger surfCount=surfaces.count;
++  const TbMetalProcessRole role=tbProcessRole();
++  const bool isRenderSrv=(role==TbMetalProcessRole::RenderServer);
+   if(surfCount>kInlineCap)heapItems.reserve(surfCount);
+   for(NBTexture *texture in surfaces) {
+    IOSurfaceRef s=texture.surface;
+    if(!s)continue;
+    NBBuffer *backing=[texture backingBuffer];
+-   if(backing && [backing tbCacheKindAtomic]==2u) {
++   const uint8_t ck=backing?[backing tbCacheKindAtomic]:0u;
++   if(ck==2u) {
+     gSurfaceWcSkips++;
+     if(__builtin_expect(diagOn(),0))gTbWusTelemetry.wcFastSkips.fetch_add(1u,std::memory_order_relaxed);
+     continue;
+    }
++   if(afterGpu && backing)[backing tbSetCleanedSeedAtomic:0u bytes:0ULL];
++   const uint32_t seed=IOSurfaceGetSeed(s);
++   if(!afterGpu && backing && ck==1u && seed!=0u) {
++    const uint32_t cleanedSeed=[backing tbCleanedSeedAtomic];
++    if(cleanedSeed==seed) {
++     const size_t cleanedBytes=(size_t)[backing tbCleanedBytesAtomic];
++     if(tbMetalCanFastSkipCleanedSurface({false,isRenderSrv,ck,seed,cleanedSeed,cleanedBytes})) {
++      gSurfaceSeedSkips++;
++      if(cleanedBytes<=kTbLegacySeedSkipMinBytes && __builtin_expect(diagOn(),0))
++       gTbWusTelemetry.smallSurfaceSeedSkips.fetch_add(1u,std::memory_order_relaxed);
++      continue;
++     }
++    }
++   }
+    void *base=IOSurfaceGetBaseAddress(s);
+    const size_t alloc=IOSurfaceGetAllocSize(s);
+    if(!base || !alloc)continue;
+    const size_t aligned=(alloc+pageMask)&~pageMask;
+-   const uint32_t seed=IOSurfaceGetSeed(s);
+    const SurfItem item{(uint64_t)IOSurfaceGetID(s),(uintptr_t)base,aligned,seed,backing};
+    if(surfCount<=kInlineCap)inlineItems[itemCount++]=item;
+    else heapItems.push_back(item);
+@@ -2334,10 +2364,9 @@
+   gSurfaceFlushDuplicates+=(uint64_t)((itemsData+totalItems)-last);
+   const size_t uniqCount=(size_t)(last-itemsData);
+   if(uniqCount) {
+-   const TbMetalProcessRole role=tbProcessRole();
+-   size_t inlineDirty[kInlineCap],inlineWc[kInlineCap];
+-   std::vector<size_t> heapDirty,heapWc;
+-   size_t dirtyCount=0u,wcCount=0u;
++   size_t inlineDirty[kInlineCap],inlineWc[kInlineCap],inlineCleaned[kInlineCap];
++   std::vector<size_t> heapDirty,heapWc,heapCleaned;
++   size_t dirtyCount=0u,wcCount=0u,cleanedCount=0u;
+    if(uniqCount>kInlineCap)heapDirty.reserve(uniqCount);
+    uint64_t wcSkipped=0,seedSkipped=0,smallSeedSkipped=0;
+    {
+@@ -2360,6 +2389,10 @@
+                                              item.id,(uint64_t)item.bytes,item.seed,found->second.lastFlushedSeed)) {
+        seedSkipped++;
+        if(item.bytes<=kTbLegacySeedSkipMinBytes)smallSeedSkipped++;
++       if(!afterGpu && found->second.cacheKind==1u && item.backing && item.id!=0ULL && item.seed!=0u) {
++        if(uniqCount<=kInlineCap)inlineCleaned[cleanedCount++]=i;
++        else heapCleaned.push_back(i);
++       }
+        continue;
+       }
+      }
+@@ -2370,6 +2403,13 @@
+    const size_t *wcData=(uniqCount<=kInlineCap)?inlineWc:heapWc.data();
+    const size_t wcTotal=(uniqCount<=kInlineCap)?wcCount:heapWc.size();
+    for(size_t k=0;k<wcTotal;++k)[itemsData[wcData[k]].backing tbSetCacheKindAtomic:2u];
++   const size_t *cleanedData=(uniqCount<=kInlineCap)?inlineCleaned:heapCleaned.data();
++   const size_t cleanedTotal=(uniqCount<=kInlineCap)?cleanedCount:heapCleaned.size();
++   for(size_t k=0;k<cleanedTotal;++k) {
++    const SurfItem &item=itemsData[cleanedData[k]];
++    [item.backing tbSetCacheKindAtomic:1u];
++    [item.backing tbSetCleanedSeedAtomic:item.seed bytes:(uint64_t)item.bytes];
++   }
+    if(wcSkipped)gSurfaceWcSkips+=wcSkipped;
+    if(seedSkipped)gSurfaceSeedSkips+=seedSkipped;
+    if(smallSeedSkipped && __builtin_expect(diagOn(),0))
+@@ -2400,7 +2440,13 @@
+      const int rc=cleanFn((uint64_t)cleanAddr,(uint64_t)cleanBytes,afterGpu?kTbCleanFlagInvalidate:0u);
+      if(rc>=0) {
+       const uint8_t kind=(rc==0)?2u:1u;
+-      if(item.backing)[item.backing tbSetCacheKindAtomic:kind];
++      if(item.backing) {
++       [item.backing tbSetCacheKindAtomic:kind];
++       if(!afterGpu && kind==1u && item.id!=0ULL && item.seed!=0u)
++        [item.backing tbSetCleanedSeedAtomic:item.seed bytes:(uint64_t)item.bytes];
++       else if(afterGpu)
++        [item.backing tbSetCleanedSeedAtomic:0u bytes:0ULL];
++      }
+       if(dirtyTotal<=kInlineCap)inlineResults[resCount++]={i,rc};
+       else heapResults.push_back({i,rc});
+      }
+@@ -3411,9 +3457,21 @@
+ // thread: where the runtime is nearly all a thread's work the split only adds its cost (GFXBench's Driver Overhead 2: 12% fewer frames
+ // on 40% more CPU a frame). Switches read when a process starts: /private/var/ngpu/debug/encode-thread puts every process on one,
+ // no-encode-thread none.
+-static const bool gEncodeThread=access("/private/var/ngpu/debug/no-encode-thread",F_OK)!=0 &&
+-                                !(getenv("METAL2VULKAN_INLINE_ENCODE") && strcmp(getenv("METAL2VULKAN_INLINE_ENCODE"),"1")==0) &&
+-                                (isRenderServer() || access("/private/var/ngpu/debug/encode-thread",F_OK)==0);
++// Lazy evaluation ensures plugin boot-arg env publication (METAL2VULKAN_INLINE_ENCODE) in
++// deviceForPort() is visible before latching the async encode-thread mode.
++static inline bool encodeThreadEnabled() {
++ static std::atomic<int> cached{-1};
++ int v=cached.load(std::memory_order_relaxed);
++ if(__builtin_expect(v<0,0)) {
++  const char *inlineEnv=getenv("METAL2VULKAN_INLINE_ENCODE");
++  const bool on=access("/private/var/ngpu/debug/no-encode-thread",F_OK)!=0 &&
++                !(inlineEnv && strcmp(inlineEnv,"1")==0) &&
++                (isRenderServer() || access("/private/var/ngpu/debug/encode-thread",F_OK)==0);
++  v=on?1:0;
++  cached.store(v,std::memory_order_relaxed);
++ }
++ return v!=0;
++}
+ 
+ // M4.7 Switch S1: Lock-free ulock wait primitives (ChangeWord + UL_UNFAIR_LOCK OwnedWord with RT turnstile donation)
+ // and lock-free MPSC HandoffQueue (ported from ios-on-switch-lmao TegraGM20BMetal).
+@@ -3595,19 +3653,8 @@
+  std::atomic<uint32_t> wakeState_{0};
+ };
+ 
+-// Direct-mapped ownership memo inside NBCommandBuffer (0 heap allocs).
+-struct OwnMemo {
+- static constexpr size_t kSize = 256;
+- const void *slots[kSize] = {};
+- inline void clear() { memset(slots, 0, sizeof slots); }
+- inline bool hitOrInsert(const void *p) {
+-  const uintptr_t k = reinterpret_cast<uintptr_t>(p);
+-  const size_t idx = ((k >> 4) ^ (k >> 12)) & (kSize - 1);
+-  if (slots[idx] == p) return true;
+-  slots[idx] = p;
+-  return false;
+- }
+-};
++// 2-way set-associative Fibonacci-hashed ownership memo inside NBCommandBuffer (0 heap allocs).
++using OwnMemo = TbMetalOwnMemo;
+ } // namespace m47_sync
+ 
+ // M4.7 Switch S5: Runtime-introspected ObjC struct layout parser (ported from ios-on-switch-lmao objc_layout.h)
+@@ -3945,37 +3992,47 @@
+     t.queue.pop();
+     t.drainWord.setOwner(selfPort);
+     t.drainChange.changed();
+-    const uint32_t depth=(uint32_t)t.queue.size(),tasks=(uint32_t)batch->count;
+-    tEncodeBatchId=batch->serial;
+-    if(encodeAdoptReference())renderWorkers().adopt(pthread_self());
+-    batchStage(batch->serial,2,batch->enqueuedUs,tasks,depth);
+-    const bool prof=cpuProfOn();
+-    const uint64_t wStart=prof?cpuProfNowNs():0;
+-    const uint64_t cStart=prof?cpuProfThreadCpuNs():0;
+-    if(prof) {
+-     if(batch->enqueuedNs && wStart>=batch->enqueuedNs) gEncProf.queueWaitNs+=(wStart-batch->enqueuedNs);
+-     gEncProf.curBatchWallStartNs=wStart;
+-     gEncProf.curBatchCpuStartNs=cStart;
+-    }
+-    const uint64_t cpuBefore=diagOn()?threadCpuUs():0;
+-    @autoreleasepool {batch->run();}
+-    if(prof) {
+-     const uint64_t wEnd=cpuProfNowNs(),cEnd=cpuProfThreadCpuNs();
+-     if(gEncProf.curBatchWallStartNs && wEnd>=gEncProf.curBatchWallStartNs) gEncProf.wallNs+=(wEnd-gEncProf.curBatchWallStartNs);
+-     if(gEncProf.curBatchCpuStartNs && cEnd>=gEncProf.curBatchCpuStartNs) gEncProf.cpuNs+=(cEnd-gEncProf.curBatchCpuStartNs);
+-     gEncProf.curBatchWallStartNs=0;
+-     gEncProf.curBatchCpuStartNs=0;
+-     gEncProf.batches+=1;
++    uint32_t burstCount=0u;
++    @autoreleasepool {
++     for(;;) {
++      const uint32_t depth=(uint32_t)t.queue.size(),tasks=(uint32_t)batch->count;
++      tEncodeBatchId=batch->serial;
++      if(encodeAdoptReference())renderWorkers().adopt(pthread_self());
++      batchStage(batch->serial,2,batch->enqueuedUs,tasks,depth);
++      const bool prof=cpuProfOn();
++      const uint64_t wStart=prof?cpuProfNowNs():0;
++      const uint64_t cStart=prof?cpuProfThreadCpuNs():0;
++      if(prof) {
++       if(batch->enqueuedNs && wStart>=batch->enqueuedNs) gEncProf.queueWaitNs+=(wStart-batch->enqueuedNs);
++       gEncProf.curBatchWallStartNs=wStart;
++       gEncProf.curBatchCpuStartNs=cStart;
++      }
++      const uint64_t cpuBefore=diagOn()?threadCpuUs():0;
++      batch->run();
++      if(prof) {
++       const uint64_t wEnd=cpuProfNowNs(),cEnd=cpuProfThreadCpuNs();
++       if(gEncProf.curBatchWallStartNs && wEnd>=gEncProf.curBatchWallStartNs) gEncProf.wallNs+=(wEnd-gEncProf.curBatchWallStartNs);
++       if(gEncProf.curBatchCpuStartNs && cEnd>=gEncProf.curBatchCpuStartNs) gEncProf.cpuNs+=(cEnd-gEncProf.curBatchCpuStartNs);
++       gEncProf.curBatchWallStartNs=0;
++       gEncProf.curBatchCpuStartNs=0;
++       gEncProf.batches+=1;
++      }
++      const uint64_t finishedSerial=batch->serial;
++      batchStage(finishedSerial,3,batch->enqueuedUs,tasks,depth,diagOn()?(uint32_t)(threadCpuUs()-cpuBefore):0);tEncodeBatchId=0;
++      std::atomic<bool> *sig=batch->drainSignal;
++      batch->drainSignal=nullptr;
++      os_unfair_lock_lock(&t.spareLock);
++      t.spare.push_back(batch);
++      os_unfair_lock_unlock(&t.spareLock);
++      t.inFlight.fetch_sub(1,std::memory_order_release);
++      if(sig) sig->store(true,std::memory_order_release);
++      ++burstCount;
++      EncodeBatch **nextPtr=t.queue.peek();
++      if(!tbMetalShouldContinueEncodeBurst(burstCount,sig!=nullptr,nextPtr!=nullptr))break;
++      batch=*nextPtr;
++      t.queue.pop();
++     }
+     }
+-    const uint64_t finishedSerial=batch->serial;
+-    batchStage(finishedSerial,3,batch->enqueuedUs,tasks,depth,diagOn()?(uint32_t)(threadCpuUs()-cpuBefore):0);tEncodeBatchId=0;
+-    std::atomic<bool> *sig=batch->drainSignal;
+-    batch->drainSignal=nullptr;
+-    os_unfair_lock_lock(&t.spareLock);
+-    t.spare.push_back(batch);
+-    os_unfair_lock_unlock(&t.spareLock);
+-    t.inFlight.fetch_sub(1,std::memory_order_release);
+-    if(sig) sig->store(true,std::memory_order_release);
+     t.drainWord.clear();
+     t.drainChange.changed();
+    }
+@@ -4021,13 +4078,13 @@
+ static constexpr size_t kEncodeBatchAutoFlush=48;
+ // A closure takes what it uses by value (C arrays as std::array) or strongly (the objects whose handles it passes), as the call made it.
+ template<class F> static void encodeLaterRaw(F &&work) {
+- if(!gEncodeThread || onEncodeQueue()){work();return;}
++ if(!encodeThreadEnabled() || onEncodeQueue()){work();return;}
+  EncodeBatch *b=ensureBatch();
+  b->add(std::forward<F>(work));
+  if(b->count>=kEncodeBatchAutoFlush)encodeFlush();
+ }
+ static void encodeDrain() {
+- if(!gEncodeThread || onEncodeQueue())return;
++ if(!encodeThreadEnabled() || onEncodeQueue())return;
+  EncodeThread &t=encodeThread();
+  if((!tBatch || !tBatch->count) && t.inFlight.load(std::memory_order_acquire)==0)return;
+  std::atomic<bool> drained{false};
+@@ -4084,7 +4141,7 @@
+   owner->_rotDeferred->add(std::forward<F>(work));
+   return;
+  }
+- if(!gEncodeThread || onEncodeQueue()){work();return;}
++ if(!encodeThreadEnabled() || onEncodeQueue()){work();return;}
+  if(__builtin_expect(diagOn(),0)) {
+   __strong id strongOwner=owner;
+   using Closure=std::decay_t<F>;
+@@ -4332,7 +4389,7 @@
+    delete enc->_resolveCopies;enc->_resolveCopies=nullptr;
+   }
+  },__func__,__LINE__,diagOn()?encodeCommandOf(self):0);
+- if(gEncodeThread && !onEncodeQueue() && tBatch && tBatch->count) {
++ if(encodeThreadEnabled() && !onEncodeQueue() && tBatch && tBatch->count) {
+   encodeFlush();
+   if(__builtin_expect(cpuProfOn(),0))tCpuProfEndEncFlushes++;
+  }
+@@ -4391,51 +4448,61 @@
+  }
+ }
+ // Stage 0 compute, 1 vertex, 2 fragment (the bridge's numbering).
+-- (void)buffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset index:(NSUInteger)index stage:(uint32_t)stage {
+- MetalTimeScope mtlScope;
++static inline void nbEncBindBuffer(
++    __unsafe_unretained NBEncoder *enc,
++    __unsafe_unretained id<MTLBuffer> buffer,
++    NSUInteger offset,
++    NSUInteger index,
++    uint32_t stage,
++    bool stats,
++    bool dumping,
++    bool dedup) {
+  const void *ptr=(__bridge const void *)buffer;
+- if(__builtin_expect(drawStatsOn(),0))[self noteState:kDSBuffer key:stage<<8|(uint32_t)index object:ptr value:offset];
+- const bool dumping=dumpMaybe(_commandBuffer);
+- if(__builtin_expect(feDedupEnabled(),1)) {
+-  if(_bindCache.checkOrRecordBuffer(stage,(size_t)index,ptr,(uint64_t)offset) && !dumping)return;
++ if(__builtin_expect(stats,0))[enc noteState:kDSBuffer key:stage<<8|(uint32_t)index object:ptr value:offset];
++ if(__builtin_expect(dedup,1)) {
++  if(enc->_bindCache.checkOrRecordBuffer(stage,(size_t)index,ptr,(uint64_t)offset) && !dumping)return;
+  }
+  if(buffer && ![(id)buffer isKindOfClass:[NBBuffer class]]){
+-  _bindCache.invalidateBuffer(stage,(size_t)index);
+-  [_commandBuffer refuse:@"foreign buffer"];return;
++  enc->_bindCache.invalidateBuffer(stage,(size_t)index);
++  [enc->_commandBuffer refuse:@"foreign buffer"];return;
+  }
+- if(buffer){[_commandBuffer own:buffer];if(stage==0 && tbMetalCanWrappedBufferBeWritten([(NBBuffer *)buffer wrapped]!=nullptr,(uint64_t)[(NBBuffer *)buffer options]))[_commandBuffer noteWrittenWrapped:(NBBuffer *)buffer explicitWrite:NO];}
+- if(__builtin_expect(dumping,0))[self dumpBind:buffer?@[buffer,@(offset)]:nil index:index stage:stage];
+- __unsafe_unretained NBEncoder *enc=self;
++ if(buffer){[enc->_commandBuffer own:buffer];if(stage==0 && tbMetalCanWrappedBufferBeWritten([(NBBuffer *)buffer wrapped]!=nullptr,(uint64_t)[(NBBuffer *)buffer options]))[enc->_commandBuffer noteWrittenWrapped:(NBBuffer *)buffer explicitWrite:NO];}
++ if(__builtin_expect(dumping,0))[enc dumpBind:buffer?@[buffer,@(offset)]:nil index:index stage:stage];
+  NmbBuffer *bHandle=buffer?((NBBuffer *)buffer).handle:nullptr;
+  const uint32_t idx=(uint32_t)index;
+  encodeLaterPinned(enc,[enc,stage,bHandle,offset,idx]{
+   encCheck(enc,nmb_encoder_set_buffer(enc->_handle,stage,bHandle,offset,idx),"setBuffer");
+- },__func__,__LINE__,diagOn()?encodeCommandOf(self):0);
++ },"setBuffer",__LINE__,diagOn()?encodeCommandOf(enc):0);
+ }
+-- (void)texture:(id<MTLTexture>)texture index:(NSUInteger)index stage:(uint32_t)stage {
+- MetalTimeScope mtlScope;
++static inline void nbEncBindTexture(
++    __unsafe_unretained NBEncoder *enc,
++    __unsafe_unretained id<MTLTexture> texture,
++    NSUInteger index,
++    uint32_t stage,
++    bool stats,
++    bool dumping,
++    bool dedup) {
+  const void *ptr=(__bridge const void *)texture;
+- if(__builtin_expect(drawStatsOn(),0))[self noteState:kDSTexture key:stage<<8|(uint32_t)index object:ptr value:0];
+- const bool dumping=dumpMaybe(_commandBuffer);
+- if(__builtin_expect(!dumping && feDedupEnabled(),1)) {
+-  if(_bindCache.matchesTexture(stage,(size_t)index,ptr)) {
++ if(__builtin_expect(stats,0))[enc noteState:kDSTexture key:stage<<8|(uint32_t)index object:ptr value:0];
++ if(__builtin_expect(!dumping && dedup,1)) {
++  if(enc->_bindCache.matchesTexture(stage,(size_t)index,ptr)) {
+    if(!texture)return;
+    NBTexture *nt=(NBTexture *)texture;
+    if(!nt.surface || nt.hasSurfaceSeed)return;
+   }
+  }
+- if(texture && ![(id)texture isKindOfClass:[NBTexture class]]){[_commandBuffer refuse:@"foreign texture"];return;}
+- _bindCache.recordTexture(stage,(size_t)index,ptr);
++ if(texture && ![(id)texture isKindOfClass:[NBTexture class]]){[enc->_commandBuffer refuse:@"foreign texture"];return;}
++ enc->_bindCache.recordTexture(stage,(size_t)index,ptr);
+  static const bool captureInputs=getenv("NATIVE_METAL_DUMP_INPUTS")!=nullptr;
+  const bool captureInput=stage==2 && captureInputs;
+  if(__builtin_expect(dumping,0) && texture && ((stage==0 && (texture.usage&MTLTextureUsageShaderWrite)) || captureInput)) {
+-  if(!_dumpEntries)_dumpEntries=[NSMutableArray array];
+-  if(!_commandBuffer.dumpTargets)_commandBuffer.dumpTargets=[NSMutableArray array];
+-  const NSUInteger before=_commandBuffer.dumpTargets.count;
+-  dumpNote(_commandBuffer,_commandBuffer.dumpTargets,texture,0,0,
+-           captureInput?[NSString stringWithFormat:@"pass %u input texture %lu",_commandBuffer.dumpPasses,(unsigned long)index]:
+-                        [NSString stringWithFormat:@"kernel %u texture %lu",_commandBuffer.dumpKernels,(unsigned long)index]);
+-  if(_commandBuffer.dumpTargets.count>before)[_dumpEntries addObject:_commandBuffer.dumpTargets.lastObject];
++  if(!enc.dumpEntries)enc.dumpEntries=[NSMutableArray array];
++  if(!enc->_commandBuffer.dumpTargets)enc->_commandBuffer.dumpTargets=[NSMutableArray array];
++  const NSUInteger before=enc->_commandBuffer.dumpTargets.count;
++  dumpNote(enc->_commandBuffer,enc->_commandBuffer.dumpTargets,texture,0,0,
++           captureInput?[NSString stringWithFormat:@"pass %u input texture %lu",enc->_commandBuffer.dumpPasses,(unsigned long)index]:
++                        [NSString stringWithFormat:@"kernel %u texture %lu",enc->_commandBuffer.dumpKernels,(unsigned long)index]);
++  if(enc->_commandBuffer.dumpTargets.count>before)[enc.dumpEntries addObject:enc->_commandBuffer.dumpTargets.lastObject];
+  }
+  NmbTexture *tHandle=nullptr;
+  bool sendSeed=false;
+@@ -4443,11 +4510,11 @@
+  if(texture){
+   NBTexture *nt=(NBTexture *)texture;
+   tHandle=nt.handle;
+-  [_commandBuffer own:texture];
++  [enc->_commandBuffer own:texture];
+   if(texture.usage==MTLTextureUsageUnknown || (texture.usage&MTLTextureUsageShaderWrite))
+-   [_commandBuffer noteSurfaceWrite:nt];
++   [enc->_commandBuffer noteSurfaceWrite:nt];
+   if(IOSurfaceRef surf=nt.surface) {
+-   const BOOL seenInCb=[_commandBuffer tbNoteSurfaceUse:nt];
++   const BOOL seenInCb=[enc->_commandBuffer tbNoteSurfaceUse:nt];
+    if(!seenInCb || !nt.hasSurfaceSeed) {
+     const uint32_t seed=IOSurfaceGetSeed(surf);
+     if(!nt.hasSurfaceSeed || nt.lastSurfaceSeed!=seed) {
+@@ -4456,42 +4523,58 @@
+     }
+    }
+   }
+-  if(gWatchSources)[_commandBuffer watchTexture:nt];
++  if(gWatchSources)[enc->_commandBuffer watchTexture:nt];
+  }
+- if(__builtin_expect(dumping,0))[self dumpBind:texture index:index stage:stage+4];
+- __unsafe_unretained NBEncoder *enc=self;
++ if(__builtin_expect(dumping,0))[enc dumpBind:texture index:index stage:stage+4];
+  const uint32_t idx=(uint32_t)index;
+  encodeLaterPinned(enc,[enc,stage,tHandle,idx,sendSeed,newSeed]{
+   if(__builtin_expect(sendSeed,0))nmb_texture_set_surface_seed(tHandle,newSeed);
+   encCheck(enc,nmb_encoder_set_texture(enc->_handle,stage,tHandle,idx),"setTexture");
+- },__func__,__LINE__,diagOn()?encodeCommandOf(self):0);
++ },"setTexture",__LINE__,diagOn()?encodeCommandOf(enc):0);
+ }
+-- (void)sampler:(id<MTLSamplerState>)sampler index:(NSUInteger)index stage:(uint32_t)stage {
+- MetalTimeScope mtlScope;
++static inline void nbEncBindSampler(
++    __unsafe_unretained NBEncoder *enc,
++    __unsafe_unretained id<MTLSamplerState> sampler,
++    NSUInteger index,
++    uint32_t stage,
++    bool stats,
++    bool dumping,
++    bool dedup) {
+  const void *ptr=(__bridge const void *)sampler;
+- if(__builtin_expect(drawStatsOn(),0))[self noteState:kDSSampler key:stage<<8|(uint32_t)index object:ptr value:0];
+- const bool dumping=dumpMaybe(_commandBuffer);
+- if(__builtin_expect(feDedupEnabled(),1)) {
+-  if(_bindCache.checkOrRecordSampler(stage,(size_t)index,ptr) && !dumping)return;
++ if(__builtin_expect(stats,0))[enc noteState:kDSSampler key:stage<<8|(uint32_t)index object:ptr value:0];
++ if(__builtin_expect(dedup,1)) {
++  if(enc->_bindCache.checkOrRecordSampler(stage,(size_t)index,ptr) && !dumping)return;
+  }
+  if(sampler && ![(id)sampler isKindOfClass:[NBSampler class]]){
+-  _bindCache.invalidateSampler(stage,(size_t)index);
+-  [_commandBuffer refuse:@"foreign sampler"];return;
++  enc->_bindCache.invalidateSampler(stage,(size_t)index);
++  [enc->_commandBuffer refuse:@"foreign sampler"];return;
+  }
+- if(sampler)[_commandBuffer own:sampler];
+- if(__builtin_expect(dumping,0))[self dumpBind:sampler index:index stage:stage+8];
+- __unsafe_unretained NBEncoder *enc=self;
++ if(sampler)[enc->_commandBuffer own:sampler];
++ if(__builtin_expect(dumping,0))[enc dumpBind:sampler index:index stage:stage+8];
+  NmbSampler *sHandle=sampler?((NBSampler *)sampler).handle:nullptr;
+  const uint32_t idx=(uint32_t)index;
+  encodeLaterPinned(enc,[enc,stage,sHandle,idx]{
+   encCheck(enc,nmb_encoder_set_sampler(enc->_handle,stage,sHandle,idx),"setSamplerState");
+- },__func__,__LINE__,diagOn()?encodeCommandOf(self):0);
++ },"setSamplerState",__LINE__,diagOn()?encodeCommandOf(enc):0);
++}
++- (void)buffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset index:(NSUInteger)index stage:(uint32_t)stage {
++ MetalTimeScope mtlScope;
++ nbEncBindBuffer(self,buffer,offset,index,stage,drawStatsOn(),dumpMaybe(_commandBuffer),feDedupEnabled());
++}
++- (void)texture:(id<MTLTexture>)texture index:(NSUInteger)index stage:(uint32_t)stage {
++ MetalTimeScope mtlScope;
++ nbEncBindTexture(self,texture,index,stage,drawStatsOn(),dumpMaybe(_commandBuffer),feDedupEnabled());
++}
++- (void)sampler:(id<MTLSamplerState>)sampler index:(NSUInteger)index stage:(uint32_t)stage {
++ MetalTimeScope mtlScope;
++ nbEncBindSampler(self,sampler,index,stage,drawStatsOn(),dumpMaybe(_commandBuffer),feDedupEnabled());
+ }
+ - (void)sampler:(id<MTLSamplerState>)sampler lodMin:(float)lodMin max:(float)lodMax index:(NSUInteger)index stage:(uint32_t)stage {
+  if(sampler && ![(id)sampler isKindOfClass:[NBSampler class]]){[_commandBuffer refuse:@"foreign sampler"];return;}
+  NBSampler *clamped=sampler?[(NBSampler *)sampler withLodMin:lodMin max:lodMax]:nil;
+  if(sampler && !clamped){[_commandBuffer refuse:@"sampler with LOD clamps refused"];return;}
+- [self sampler:(id<MTLSamplerState>)clamped index:index stage:stage];
++ MetalTimeScope mtlScope;
++ nbEncBindSampler(self,(id<MTLSamplerState>)clamped,index,stage,drawStatsOn(),dumpMaybe(_commandBuffer),feDedupEnabled());
+ }
+ - (void)bytes:(const void *)bytes length:(NSUInteger)length index:(NSUInteger)index stage:(uint32_t)stage {
+  MetalTimeScope mtlScope;
+@@ -4500,7 +4583,7 @@
+  if(drawStatsOn())[self noteState:kDSBytes key:stage<<8|(uint32_t)index object:nullptr value:hashBytes(bytes,length)];
+  const uint32_t idx=(uint32_t)index;
+  if(__builtin_expect(!_rotPending,1)) {
+-  if(!gEncodeThread || onEncodeQueue()){encCheck(self,nmb_encoder_set_bytes(_handle,stage,bytes,length,idx),"setBytes");return;}
++  if(!encodeThreadEnabled() || onEncodeQueue()){encCheck(self,nmb_encoder_set_bytes(_handle,stage,bytes,length,idx),"setBytes");return;}
+   if(__builtin_expect(!diagOn(),1)) {
+    EncodeBatch *b=ensureBatch();
+    b->pin(self);
+@@ -4558,20 +4641,41 @@
+   encCheck(enc,nmb_compute_set_pipeline(enc->_handle,pHandle),"setComputePipelineState");
+  },__func__,__LINE__,diagOn()?encodeCommandOf(self):0);
+ }
+-- (void)setBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {[self buffer:b offset:o index:i stage:0];}
++- (void)setBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {
++ MetalTimeScope mtlScope;
++ nbEncBindBuffer(self,b,o,i,0,drawStatsOn(),dumpMaybe(_commandBuffer),feDedupEnabled());
++}
+ - (void)setBufferOffset:(NSUInteger)o atIndex:(NSUInteger)i {[self offset:o index:i stage:0];}
+ - (void)setBuffers:(const id<MTLBuffer> __unsafe_unretained [])b offsets:(const NSUInteger [])o withRange:(NSRange)r {
+- for(NSUInteger k=0;k<r.length;k++)[self buffer:b[k] offset:o[k] index:r.location+k stage:0];
++ if(!r.length)return;
++ if(!b || !o){[_commandBuffer refuse:@"nil compute buffer array"];return;}
++ MetalTimeScope mtlScope;
++ const bool stats=drawStatsOn(),dumping=dumpMaybe(_commandBuffer),dedup=feDedupEnabled();
++ for(NSUInteger k=0;k<r.length;k++)nbEncBindBuffer(self,b[k],o[k],r.location+k,0,stats,dumping,dedup);
+ }
+ - (void)setBytes:(const void *)p length:(NSUInteger)n atIndex:(NSUInteger)i {[self bytes:p length:n index:i stage:0];}
+-- (void)setTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {[self texture:t index:i stage:0];}
++- (void)setTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {
++ MetalTimeScope mtlScope;
++ nbEncBindTexture(self,t,i,0,drawStatsOn(),dumpMaybe(_commandBuffer),feDedupEnabled());
++}
+ - (void)setTextures:(const id<MTLTexture> __unsafe_unretained [])t withRange:(NSRange)r {
+- for(NSUInteger k=0;k<r.length;k++)[self texture:t[k] index:r.location+k stage:0];
++ if(!r.length)return;
++ if(!t){[_commandBuffer refuse:@"nil compute texture array"];return;}
++ MetalTimeScope mtlScope;
++ const bool stats=drawStatsOn(),dumping=dumpMaybe(_commandBuffer),dedup=feDedupEnabled();
++ for(NSUInteger k=0;k<r.length;k++)nbEncBindTexture(self,t[k],r.location+k,0,stats,dumping,dedup);
++}
++- (void)setSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i {
++ MetalTimeScope mtlScope;
++ nbEncBindSampler(self,s,i,0,drawStatsOn(),dumpMaybe(_commandBuffer),feDedupEnabled());
+ }
+-- (void)setSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i {[self sampler:s index:i stage:0];}
+ - (void)setSamplerState:(id<MTLSamplerState>)s lodMinClamp:(float)a lodMaxClamp:(float)b atIndex:(NSUInteger)i {[self sampler:s lodMin:a max:b index:i stage:0];}
+ - (void)setSamplerStates:(const id<MTLSamplerState> __unsafe_unretained [])s withRange:(NSRange)r {
+- for(NSUInteger k=0;k<r.length;k++)[self sampler:s[k] index:r.location+k stage:0];
++ if(!r.length)return;
++ if(!s){[_commandBuffer refuse:@"nil compute sampler array"];return;}
++ MetalTimeScope mtlScope;
++ const bool stats=drawStatsOn(),dumping=dumpMaybe(_commandBuffer),dedup=feDedupEnabled();
++ for(NSUInteger k=0;k<r.length;k++)nbEncBindSampler(self,s[k],r.location+k,0,stats,dumping,dedup);
+ }
+ - (void)setSamplerStates:(const id<MTLSamplerState> __unsafe_unretained [])s lodMinClamps:(const float [])a lodMaxClamps:(const float [])b withRange:(NSRange)r {
+  for(NSUInteger k=0;k<r.length;k++)[self sampler:s[k] lodMin:a[k] max:b[k] index:r.location+k stage:0];
+@@ -4764,36 +4868,77 @@
+   encCheck(enc,nmb_render_set_pipeline(enc->_handle,pHandle),"setRenderPipelineState");
+  },__func__,__LINE__,diagOn()?encodeCommandOf(self):0);
+ }
+-- (void)setVertexBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {[self buffer:b offset:o index:i stage:1];}
+-- (void)setFragmentBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {[self buffer:b offset:o index:i stage:2];}
++- (void)setVertexBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {
++ MetalTimeScope mtlScope;
++ nbEncBindBuffer(self,b,o,i,1,drawStatsOn(),dumpMaybe(_commandBuffer),feDedupEnabled());
++}
++- (void)setFragmentBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {
++ MetalTimeScope mtlScope;
++ nbEncBindBuffer(self,b,o,i,2,drawStatsOn(),dumpMaybe(_commandBuffer),feDedupEnabled());
++}
+ - (void)setVertexBufferOffset:(NSUInteger)o atIndex:(NSUInteger)i {[self offset:o index:i stage:1];}
+ - (void)setFragmentBufferOffset:(NSUInteger)o atIndex:(NSUInteger)i {[self offset:o index:i stage:2];}
+ - (void)setVertexBuffers:(const id<MTLBuffer> __unsafe_unretained [])b offsets:(const NSUInteger [])o withRange:(NSRange)r {
+- for(NSUInteger k=0;k<r.length;k++)[self buffer:b[k] offset:o[k] index:r.location+k stage:1];
++ if(!r.length)return;
++ if(!b || !o){[_commandBuffer refuse:@"nil vertex buffer array"];return;}
++ MetalTimeScope mtlScope;
++ const bool stats=drawStatsOn(),dumping=dumpMaybe(_commandBuffer),dedup=feDedupEnabled();
++ for(NSUInteger k=0;k<r.length;k++)nbEncBindBuffer(self,b[k],o[k],r.location+k,1,stats,dumping,dedup);
+ }
+ - (void)setFragmentBuffers:(const id<MTLBuffer> __unsafe_unretained [])b offsets:(const NSUInteger [])o withRange:(NSRange)r {
+- for(NSUInteger k=0;k<r.length;k++)[self buffer:b[k] offset:o[k] index:r.location+k stage:2];
++ if(!r.length)return;
++ if(!b || !o){[_commandBuffer refuse:@"nil fragment buffer array"];return;}
++ MetalTimeScope mtlScope;
++ const bool stats=drawStatsOn(),dumping=dumpMaybe(_commandBuffer),dedup=feDedupEnabled();
++ for(NSUInteger k=0;k<r.length;k++)nbEncBindBuffer(self,b[k],o[k],r.location+k,2,stats,dumping,dedup);
+ }
+ - (void)setVertexBytes:(const void *)p length:(NSUInteger)n atIndex:(NSUInteger)i {[self bytes:p length:n index:i stage:1];}
+ - (void)setFragmentBytes:(const void *)p length:(NSUInteger)n atIndex:(NSUInteger)i {[self bytes:p length:n index:i stage:2];}
+-- (void)setVertexTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {[self texture:t index:i stage:1];}
++- (void)setVertexTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {
++ MetalTimeScope mtlScope;
++ nbEncBindTexture(self,t,i,1,drawStatsOn(),dumpMaybe(_commandBuffer),feDedupEnabled());
++}
+ - (void)setVertexTextures:(const id<MTLTexture> __unsafe_unretained [])t withRange:(NSRange)r {
+- if(r.length && !t){[_commandBuffer refuse:@"nil vertex texture array"];return;}
+- for(NSUInteger k=0;k<r.length;k++)[self texture:t[k] index:r.location+k stage:1];
++ if(!r.length)return;
++ if(!t){[_commandBuffer refuse:@"nil vertex texture array"];return;}
++ MetalTimeScope mtlScope;
++ const bool stats=drawStatsOn(),dumping=dumpMaybe(_commandBuffer),dedup=feDedupEnabled();
++ for(NSUInteger k=0;k<r.length;k++)nbEncBindTexture(self,t[k],r.location+k,1,stats,dumping,dedup);
++}
++- (void)setFragmentTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {
++ MetalTimeScope mtlScope;
++ nbEncBindTexture(self,t,i,2,drawStatsOn(),dumpMaybe(_commandBuffer),feDedupEnabled());
+ }
+-- (void)setFragmentTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {[self texture:t index:i stage:2];}
+ - (void)setFragmentTextures:(const id<MTLTexture> __unsafe_unretained [])t withRange:(NSRange)r {
+- for(NSUInteger k=0;k<r.length;k++)[self texture:t[k] index:r.location+k stage:2];
++ if(!r.length)return;
++ if(!t){[_commandBuffer refuse:@"nil fragment texture array"];return;}
++ MetalTimeScope mtlScope;
++ const bool stats=drawStatsOn(),dumping=dumpMaybe(_commandBuffer),dedup=feDedupEnabled();
++ for(NSUInteger k=0;k<r.length;k++)nbEncBindTexture(self,t[k],r.location+k,2,stats,dumping,dedup);
++}
++- (void)setVertexSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i {
++ MetalTimeScope mtlScope;
++ nbEncBindSampler(self,s,i,1,drawStatsOn(),dumpMaybe(_commandBuffer),feDedupEnabled());
++}
++- (void)setFragmentSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i {
++ MetalTimeScope mtlScope;
++ nbEncBindSampler(self,s,i,2,drawStatsOn(),dumpMaybe(_commandBuffer),feDedupEnabled());
+ }
+-- (void)setVertexSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i {[self sampler:s index:i stage:1];}
+-- (void)setFragmentSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i {[self sampler:s index:i stage:2];}
+ - (void)setVertexSamplerState:(id<MTLSamplerState>)s lodMinClamp:(float)a lodMaxClamp:(float)b atIndex:(NSUInteger)i {[self sampler:s lodMin:a max:b index:i stage:1];}
+ - (void)setFragmentSamplerState:(id<MTLSamplerState>)s lodMinClamp:(float)a lodMaxClamp:(float)b atIndex:(NSUInteger)i {[self sampler:s lodMin:a max:b index:i stage:2];}
+ - (void)setVertexSamplerStates:(const id<MTLSamplerState> __unsafe_unretained [])s withRange:(NSRange)r {
+- for(NSUInteger k=0;k<r.length;k++)[self sampler:s[k] index:r.location+k stage:1];
++ if(!r.length)return;
++ if(!s){[_commandBuffer refuse:@"nil vertex sampler array"];return;}
++ MetalTimeScope mtlScope;
++ const bool stats=drawStatsOn(),dumping=dumpMaybe(_commandBuffer),dedup=feDedupEnabled();
++ for(NSUInteger k=0;k<r.length;k++)nbEncBindSampler(self,s[k],r.location+k,1,stats,dumping,dedup);
+ }
+ - (void)setFragmentSamplerStates:(const id<MTLSamplerState> __unsafe_unretained [])s withRange:(NSRange)r {
+- for(NSUInteger k=0;k<r.length;k++)[self sampler:s[k] index:r.location+k stage:2];
++ if(!r.length)return;
++ if(!s){[_commandBuffer refuse:@"nil fragment sampler array"];return;}
++ MetalTimeScope mtlScope;
++ const bool stats=drawStatsOn(),dumping=dumpMaybe(_commandBuffer),dedup=feDedupEnabled();
++ for(NSUInteger k=0;k<r.length;k++)nbEncBindSampler(self,s[k],r.location+k,2,stats,dumping,dedup);
+ }
+ - (void)setVertexSamplerStates:(const id<MTLSamplerState> __unsafe_unretained [])s lodMinClamps:(const float [])a lodMaxClamps:(const float [])b withRange:(NSRange)r {
+  for(NSUInteger k=0;k<r.length;k++)[self sampler:s[k] lodMin:a[k] max:b[k] index:r.location+k stage:1];
+@@ -5316,7 +5461,10 @@
+ // (NBWaitInFlight), and waitUntilCompleted, the resource waits and the real completion work (surface flushes, release) are unchanged.
+ static bool earlyOn() {return false;}   // reverted: with the handlers early the blur passes read frames that were not finished (i343, i344)
+ static bool onRenderServerThread() {
+- char name[32]={};pthread_getname_np(pthread_self(),name,sizeof name);
++ if(!isRenderServer())return false;
++ const pthread_t self=pthread_self();
++ if(__builtin_expect(gEncodeReference.load(std::memory_order_acquire)==self,1))return true;
++ char name[32]={};pthread_getname_np(self,name,sizeof name);
+  return !strncmp(name,"com.apple.coreanimation",23);
+ }
+ extern "C" void NBWaitInFlight(uint64_t beforeUs);
+@@ -5835,7 +5983,28 @@
+ // The kernel driver's own submission times are not recorded: 0 is Metal's answer where they are unavailable.
+ - (CFTimeInterval)kernelStartTime {return 0;}
+ - (CFTimeInterval)kernelEndTime {return 0;}
+-- (BOOL)commitAndWaitUntilSubmitted {[(id<MTLCommandBuffer>)self commit];[self waitUntilScheduledRaw];return !self.failedLocally;}
++- (BOOL)commitAndWaitUntilSubmitted {
++ bool hasSched=false;
++ {
++  std::lock_guard<std::mutex> lock(_callbackLock);
++  hasSched=(_scheduledHandlers.count>0);
++ }
++ const TbMetalSubmitWaitContext waitCtx{
++  isRenderServer(),
++  encodeThreadEnabled(),
++  self.nativePresentation!=NO,
++  self.hasPresents!=NO,
++  self.hasExternalWrite!=NO,
++  _writtenSurfaces.count>0,
++  (_writtenWrappedBuffers && _writtenWrappedBuffers.count>0),
++  hasSched,
++  self.failedLocally!=NO,
++ };
++ const bool deferWait=tbMetalShouldDeferSubmittedWait(waitCtx);
++ [(id<MTLCommandBuffer>)self commit];
++ if(!deferWait)[self waitUntilScheduledRaw];
++ return !self.failedLocally;
++}
+ - (CFTimeInterval)GPUStartTime {return self.submitted && !self.failedLocally?nmb_command_buffer_gpu_time(_handle,false):0;}
+ - (CFTimeInterval)GPUEndTime {return self.submitted && !self.failedLocally?nmb_command_buffer_gpu_time(_handle,true):0;}
+ // An encoder whose runtime half `make` makes, on the encoding thread when that is on. A refused encoder is still an object: its calls
+@@ -5931,7 +6100,7 @@
+     if(!texture.hasSurfaceSeed || texture.lastSurfaceSeed!=seed) {
+      texture.hasSurfaceSeed=YES;texture.lastSurfaceSeed=seed;
+      NmbTexture *tHandle=texture.handle;
+-     if(!gEncodeThread || onEncodeQueue()) nmb_texture_set_surface_seed(tHandle,seed);
++     if(!encodeThreadEnabled() || onEncodeQueue()) nmb_texture_set_surface_seed(tHandle,seed);
+      else encodeLater([texture,tHandle,seed]{(void)texture;nmb_texture_set_surface_seed(tHandle,seed);},__func__,__LINE__,0);
+     }
+    }
+@@ -6147,7 +6316,7 @@
+    encoder.rotSibTextures=arr;
+    encoder->_rotSibCount=rotSibCount;
+   }
+- } else if(!gEncodeThread || onEncodeQueue()) {
++ } else if(!encodeThreadEnabled() || onEncodeQueue()) {
+   NmbEncoder *eh=nmb_render_encoder_new(handle,&pass);
+   if(!eh)[self refuse:[NSString stringWithFormat:@"renderCommandEncoder: %@",lastError()]];
+   encoder->_handle=eh;
+@@ -6237,6 +6406,7 @@
+ - (void)event:(id<MTLEvent>)event value:(uint64_t)value signal:(bool)signal {
+  if(![(id)event isKindOfClass:[NBEvent class]]){[self refuse:@"foreign event"];return;}
+  if(self.committed){[self refuse:@"event encoded after commit"];return;}
++ if(signal)self.hasExternalWrite=YES;
+  ENCODE(NmbEvent *handle=[(NBEvent *)event handle];
+         if(!(signal?nmb_command_buffer_signal_event(self->_handle,handle,value):nmb_command_buffer_wait_event(self->_handle,handle,value)))
+          [self refuse:[NSString stringWithFormat:@"%s: %@",signal?"encodeSignalEvent":"encodeWaitForEvent",lastError()]]);
+@@ -8773,7 +8943,7 @@
+   if(n>0) at+=(size_t)n<(cap-at)?(size_t)n:(cap-at-1);
+  };
+  static const char *const kTierNames[4]={"p1_8","p9_50","p51_110","p111_plus"};
+- app("{\"schema\":1,\"uptime_us\":%llu,\"encode_thread\":%u,\"tiers\":[",(ull)nowUs(),gEncodeThread?1u:0u);
++ app("{\"schema\":1,\"uptime_us\":%llu,\"encode_thread\":%u,\"tiers\":[",(ull)nowUs(),encodeThreadEnabled()?1u:0u);
+  for(unsigned i=0;i<4;++i) {
+   const CpuProfTier &t=tiers[i];
+   app("%s{\"name\":\"%s\",\"sub\":%llu,\"pass\":%llu,\"beg\":%llu,\"drw\":%llu,\"set\":%llu,\"bar\":%llu,"

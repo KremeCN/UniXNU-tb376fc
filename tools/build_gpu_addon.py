@@ -847,9 +847,10 @@ def build_metal_plugin(
     ext_wp_h = metal_src_dir / "Tb376fcExternalWallpaperFix.h"
     sync_policy_h = metal_src_dir / "Tb376fcMetalSyncPolicy.h"
     perf_trace_h = metal_src_dir / "Tb376fcMetalPerfTrace.h"
+    backdrop_opt_h = metal_src_dir / "Tb376fcBackdropOpt.h"
     pac_c = uni_am / "bridge/RustPacBoundary.c"
     pm4_c = unixnu_root / "kits/AdrenoPM4/AdrenoPM4.c"
-    for p in (shim_mm, clock_h, ext_wp_h, sync_policy_h, perf_trace_h, pac_c, pm4_c, bridge_archive):
+    for p in (shim_mm, clock_h, ext_wp_h, sync_policy_h, perf_trace_h, backdrop_opt_h, pac_c, pm4_c, bridge_archive):
         if not p.is_file():
             raise AddonBuildError(f"Missing Metal build input: {p}")
 
@@ -861,6 +862,7 @@ def build_metal_plugin(
     metal_hash_in.extend(ext_wp_h.read_bytes())
     metal_hash_in.extend(sync_policy_h.read_bytes())
     metal_hash_in.extend(perf_trace_h.read_bytes())
+    metal_hash_in.extend(backdrop_opt_h.read_bytes())
     metal_build_id = sha256_bytes(bytes(metal_hash_in))
 
     remap_flags = [
