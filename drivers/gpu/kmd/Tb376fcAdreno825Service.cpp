@@ -1381,7 +1381,7 @@ IOReturn AGXDeviceUserClient::dispatchAbi(uint32_t method, const void *inBuf, si
             inSz,
             outBuf,
             outSz,
-            tb376fcPerfTraceEnabled(),
+            tb376fcPerfTraceKmdStatus(),
             authPid,
             [](void *) -> uint64_t { return mach_absolute_time(); },
             [](void *,
@@ -1410,7 +1410,7 @@ IOReturn AGXDeviceUserClient::dispatchAbi(uint32_t method, const void *inBuf, si
             p->abi_version = NativeAdrenoAbiVersion;
             p->input_bits = 48u;
             p->output_bits = 36u;
-            p->flags = tb376fcA825BuildQueryFlagsEx(a825QueryPoolPressure(), tb376fcPerfTraceEnabled() != 0u);
+            p->flags = tb376fcA825BuildQueryFlagsEx(a825QueryPoolPressure(), tb376fcPerfTraceEnabled() == 1u);
             p->max_bo_bytes = kV8MaxBoBytes;
             return kIOReturnSuccess;
         }

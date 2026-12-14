@@ -687,6 +687,22 @@ static void handleIncomingCommand(
                     writeLe32(rep + 4u, static_cast<uint32_t>(rc));
                     queueCmdReply(session, TB376FC_USBDBG_FLAG_REPLY_ERROR, rep, 8u);
                 }
+            } else if (sub == TB376FC_PERF_CTRL_ENABLE_LEAN) {
+                const int rc = tb376fc_perf_set_enabled(TB376FC_PERF_MODE_LEAN);
+                if (rc == TB376FC_PERF_OK) {
+                    Tb376fcPerfHeader perfHdr;
+                    if (tb376fc_perf_snapshot_header(&perfHdr) != TB376FC_PERF_OK) {
+                        tb376fc_perf_init_empty_header(&perfHdr);
+                    }
+                    uint8_t rep[4u + TB376FC_PERF_TRACE_HEADER_BYTES];
+                    rep[0] = 'O'; rep[1] = 'K'; rep[2] = 'P'; rep[3] = 'L';
+                    tb376fc_perf_encode_header(&perfHdr, rep + 4u);
+                    queueCmdReply(session, 0u, rep, static_cast<uint16_t>(sizeof(rep)));
+                } else {
+                    uint8_t rep[8] = { 'N', 'O', 'P', 'L', 0u, 0u, 0u, 0u };
+                    writeLe32(rep + 4u, static_cast<uint32_t>(rc));
+                    queueCmdReply(session, TB376FC_USBDBG_FLAG_REPLY_ERROR, rep, 8u);
+                }
             } else if (sub == TB376FC_PERF_CTRL_DISABLE) {
                 (void)tb376fc_perf_set_enabled(0u);
                 Tb376fcPerfHeader perfHdr;

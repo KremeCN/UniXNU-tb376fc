@@ -1360,5 +1360,557 @@ class TestCausalFenceTrueCpuAndShaderMeta(unittest.TestCase):
         self.assertIn("24/12", md)
 
 
+class TestLeanModeAndCausalAttribution(unittest.TestCase):
+    def _pack_with_flags(
+        self,
+        events: list[tuple[int, int, int, int, int, int, int]],
+        hdr_flags: int = apt.HDR_FLAG_ALLOCATED,
+    ) -> bytes:
+        hdr = apt.PRF1_HEADER_STRUCT.pack(
+            apt.PRF1_MAGIC,
+            apt.PRF1_VERSION,
+            apt.PRF1_HEADER_BYTES,
+            apt.PRF1_EVENT_BYTES,
+            TB_HZ,
+            GPU_HZ,
+            65536,
+            len(events),
+            len(events),
+            0,
+            0,
+            hdr_flags,
+            0,
+        )
+        body = b"".join(apt.PRF1_EVENT_STRUCT.pack(*ev) for ev in events)
+        return hdr + body
+
+    def test_reject_impossible_cb_fence_edges_keeps_valid_latch_frames(self) -> None:
+        # 24 valid frames so misbind rate stays < 5% (proving the 1.0ms / >5% warning
+        # threshold NEVER doubles as an edge admission rule!), plus:
+        # - RB at cb_created - 0.5ms -> REJECTED (rb_before_cb_create), frame KEPT, CPU=0
+        # - Wrong PID -> REJECTED (pid_mismatch), frame KEPT, CPU=0
+        # - Missing RB -> REJECTED (missing_rb_write), counted in cb_fence_edges_unknown
+        # - Split submit (1 CB -> 2 fences) & Shared/Coalesced submit (2 CBs -> 1 fence) -> ADMITTED
+        ev_list: list[tuple[int, int, int, int, int, int, int]] = []
+        t = 100.0
+        ev_list.append((_ms_to_tb(t), 0, apt.EVT_SCENARIO_MARKER, 0, 2, apt.SCENARIO_PHASE_START, 0))
+        t += 5.0
+        flags_true = (
+            apt.M2V_FLAG_SPLIT_V2
+            | apt.M2V_FLAG_COMPOSITOR
+            | apt.M2V_FLAG_ASYNC_ENC
+            | apt.M2V_FLAG_TRUE_THREAD_CPU
+        )
+        fence = 1
+        swap = 1
+        cb_id = 100
+
+        # 24 normal valid frames (exact causal binds)
+        for _ in range(24):
+            ev_list.append((_ms_to_tb(t + 0.4), 200, apt.EVT_METAL_COMMIT, flags_true, cb_id, 0x100, 1))
+            ev_list.append((_ms_to_tb(t + 0.7), 200, apt.EVT_M2V_ENCODE_DONE, flags_true, cb_id, 0, 900 | (500 << 32)))
+            ev_list.append((_ms_to_tb(t + 0.7), 200, apt.EVT_METAL_CPU_DETAIL, flags_true, cb_id, 500, 50 | (100 << 32)))
+            ev_list.append((_ms_to_tb(t + 1.0), 200, apt.EVT_METAL_CB_FENCE_BIND, 0, cb_id, fence, 1 | (0 << 32) | (1 << 48)))
+            t = _emit_simple_frame(ev_list, t_start_ms=t + 0.8, dt_ms=16.67, fence=fence, swap=swap, gpu_ms=3.0)
+            fence += 1
+            swap += 1
+            cb_id += 1
+
+        # Edge case 1: RB at cb_created - 0.5ms (within 1ms warn window, MUST still reject!)
+        bad_time_fence = fence
+        t_bad_start = t
+        # _emit_simple_frame places KMD_RB_WRITE at t_end - latch(1.0) - gpu(3.5) - qwait(0.2) = t_start + 15.3ms
+        t = _emit_simple_frame(ev_list, t_start_ms=t_bad_start, dt_ms=20.0, fence=bad_time_fence, swap=swap, gpu_ms=3.5)
+        t_rb_bad = t_bad_start + 15.3
+        # CB created at t_rb_bad + 0.5ms (rb_write - create = -0.5ms!) with huge bogus 80ms CPU
+        ev_list.append((_ms_to_tb(t_rb_bad + 0.5), 200, apt.EVT_METAL_COMMIT, flags_true, cb_id, 0x100, 1))
+        ev_list.append((_ms_to_tb(t_rb_bad + 1.5), 200, apt.EVT_M2V_ENCODE_DONE, flags_true, cb_id, 0, 80000 | (1000 << 32)))
+        ev_list.append((_ms_to_tb(t_rb_bad + 1.5), 200, apt.EVT_METAL_CPU_DETAIL, flags_true, cb_id, 1000, 50 | (100 << 32)))
+        ev_list.append((_ms_to_tb(t_rb_bad + 1.6), 200, apt.EVT_METAL_CB_FENCE_BIND, 0, cb_id, bad_time_fence, 1 | (0 << 32) | (1 << 48)))
+        fence += 1
+        swap += 1
+        cb_id += 1
+
+        # Edge case 2: Wrong PID (CB pid=350 bound to compositor fence pid=200) -> pid_mismatch
+        bad_pid_fence = fence
+        ev_list.append((_ms_to_tb(t + 0.3), 350, apt.EVT_METAL_COMMIT, apt.M2V_FLAG_SPLIT_V2 | apt.M2V_FLAG_TRUE_THREAD_CPU, cb_id, 0x200, 1))
+        ev_list.append((_ms_to_tb(t + 0.6), 350, apt.EVT_M2V_ENCODE_DONE, apt.M2V_FLAG_SPLIT_V2 | apt.M2V_FLAG_TRUE_THREAD_CPU, cb_id, 0, 45000 | (500 << 32)))
+        ev_list.append((_ms_to_tb(t + 0.6), 350, apt.EVT_METAL_CPU_DETAIL, apt.M2V_FLAG_SPLIT_V2 | apt.M2V_FLAG_TRUE_THREAD_CPU, cb_id, 400, 20 | (40 << 32)))
+        ev_list.append((_ms_to_tb(t + 1.0), 350, apt.EVT_METAL_CB_FENCE_BIND, 0, cb_id, bad_pid_fence, 1 | (0 << 32) | (1 << 48)))
+        t = _emit_simple_frame(ev_list, t_start_ms=t + 0.8, dt_ms=17.2, fence=bad_pid_fence, swap=swap, gpu_ms=3.2)
+        fence += 1
+        swap += 1
+        cb_id += 1
+
+        # Edge case 3: Missing RB event (CB bound to non-existent fence 99999)
+        ev_list.append((_ms_to_tb(t + 0.2), 200, apt.EVT_METAL_COMMIT, flags_true, cb_id, 0x100, 1))
+        ev_list.append((_ms_to_tb(t + 0.5), 200, apt.EVT_M2V_ENCODE_DONE, flags_true, cb_id, 0, 1200 | (600 << 32)))
+        ev_list.append((_ms_to_tb(t + 0.5), 200, apt.EVT_METAL_CPU_DETAIL, flags_true, cb_id, 400, 20 | (40 << 32)))
+        ev_list.append((_ms_to_tb(t + 0.6), 200, apt.EVT_METAL_CB_FENCE_BIND, 0, cb_id, 99999, 1 | (0 << 32) | (1 << 48)))
+        cb_id += 1
+
+        # Edge case 4: Shared/coalesced submit (2 CBs -> 1 valid fence)
+        coal_fence = fence
+        for idx in range(2):
+            ev_list.append((_ms_to_tb(t + 0.2 + idx * 0.1), 200, apt.EVT_METAL_COMMIT, flags_true, cb_id + idx, 0x100, 1))
+            ev_list.append((_ms_to_tb(t + 0.5 + idx * 0.1), 200, apt.EVT_M2V_ENCODE_DONE, flags_true, cb_id + idx, 0, 1100 | (400 << 32)))
+            ev_list.append((_ms_to_tb(t + 0.5 + idx * 0.1), 200, apt.EVT_METAL_CPU_DETAIL, flags_true, cb_id + idx, 350, 20 | (40 << 32)))
+            ev_list.append((_ms_to_tb(t + 0.9), 200, apt.EVT_METAL_CB_FENCE_BIND, apt.BIND_FLAG_COALESCED, cb_id + idx, coal_fence, 2 | (idx << 32) | (2 << 48)))
+        t = _emit_simple_frame(ev_list, t_start_ms=t + 0.8, dt_ms=16.67, fence=coal_fence, swap=swap, gpu_ms=3.0)
+        fence += 1
+        swap += 1
+        cb_id += 2
+
+        # Edge case 5: Split submit (1 CB -> 2 valid fences)
+        split_f1, split_f2 = fence, fence + 1
+        ev_list.append((_ms_to_tb(t + 0.2), 200, apt.EVT_METAL_COMMIT, flags_true, cb_id, 0x100, 2))
+        ev_list.append((_ms_to_tb(t + 0.5), 200, apt.EVT_M2V_ENCODE_DONE, flags_true, cb_id, 0, 1400 | (700 << 32)))
+        ev_list.append((_ms_to_tb(t + 0.5), 200, apt.EVT_METAL_CPU_DETAIL, flags_true, cb_id, 400, 20 | (40 << 32)))
+        ev_list.append((_ms_to_tb(t + 0.9), 200, apt.EVT_METAL_CB_FENCE_BIND, 0, cb_id, split_f1, 1 | (0 << 32) | (1 << 48)))
+        ev_list.append((_ms_to_tb(t + 2.5), 200, apt.EVT_METAL_CB_FENCE_BIND, 0, cb_id, split_f2, 1 | (0 << 32) | (1 << 48)))
+        t = _emit_simple_frame(ev_list, t_start_ms=t + 0.8, dt_ms=16.67, fence=split_f1, swap=swap, gpu_ms=2.2)
+        t = _emit_simple_frame(ev_list, t_start_ms=t + 0.2, dt_ms=16.67, fence=split_f2, swap=swap + 1, gpu_ms=2.2)
+        ev_list.append((_ms_to_tb(t + 2.0), 0, apt.EVT_SCENARIO_MARKER, 0, 2, apt.SCENARIO_PHASE_STOP, 0))
+
+        hdr, evs = apt.parse_prf1_bytes(_pack_prf1(ev_list))
+        summary, frames, _ = apt.analyze_trace(hdr, evs)
+        self.assertTrue(summary["validity"]["valid"])
+        mc = summary["metal_correlation"]
+        # 24 normal + 1 bad_time + 1 bad_pid + 1 missing_rb + 2 coalesced + 2 split = 31 edges total
+        self.assertEqual(mc["cb_fence_edges_total"], 31)
+        self.assertEqual(mc["cb_fence_edges_admitted"], 28)
+        self.assertEqual(mc["cb_fence_edges_rejected"], 3)
+        self.assertEqual(mc["cb_fence_edges_checked"], 29)  # 28 admitted + 1 rb_before_cb_create
+        self.assertEqual(mc["cb_fence_edges_unknown"], 1)   # missing_rb_write
+        self.assertEqual(mc["cb_fence_rejected_reasons"], {
+            "missing_rb_write": 1,
+            "pid_mismatch": 1,
+            "rb_before_cb_create": 1,
+        })
+        # Warning threshold was NOT crossed (0 >1ms violations, 0%), yet the -0.5ms edge was STILL rejected!
+        self.assertFalse(mc["causal_fence_misbind"])
+
+        by_fence = {f.fence_id: f for f in frames}
+        # Both bad-edge frames MUST stay in frame_records with valid latch/GPU metrics and 0 bogus CPU!
+        self.assertIn(bad_time_fence, by_fence)
+        f_bad_time = by_fence[bad_time_fence]
+        self.assertAlmostEqual(f_bad_time.frame_time_ms, 20.0, places=2)
+        self.assertAlmostEqual(f_bad_time.gpu_exec_ms, 3.5, places=2)
+        self.assertEqual(f_bad_time.m2v_encode_ms, 0.0)
+        self.assertEqual(f_bad_time.rejected_cb_edges, 1)
+
+        self.assertIn(bad_pid_fence, by_fence)
+        f_bad_pid = by_fence[bad_pid_fence]
+        self.assertAlmostEqual(f_bad_pid.frame_time_ms, 18.0, places=2)
+        self.assertEqual(f_bad_pid.m2v_encode_ms, 0.0)
+        self.assertEqual(f_bad_pid.rejected_cb_edges, 1)
+
+        # Coalesced (2 CBs * 1.1ms = 2.2ms) & split (1 CB = 1.4ms on first fence, not double-counted on 2nd)
+        self.assertAlmostEqual(by_fence[coal_fence].m2v_encode_ms, 2.2, places=2)
+        self.assertAlmostEqual(by_fence[split_f1].m2v_encode_ms, 1.4, places=2)
+        self.assertEqual(by_fence[split_f2].m2v_encode_ms, 0.0)
+
+    def test_causal_misbind_keeps_25ms_latch_rejects_308ms_cpu(self) -> None:
+        # Synthetic reproduction of a causal-order misbind where a later CB is mistakenly
+        # tagged with an earlier fence (CONTROL_CENTER, DPU_LATCH dt=25.0265ms, fence=5287, RB=25314.378ms,
+        # GPU=5.902ms, latch_wait=8.3752ms, legacy inline CB 3188 created at 25320.695ms with
+        # 308.705ms enc CPU and 309.846ms lifetime -> rb_write - create = -6.317ms!).
+        ev_list: list[tuple[int, int, int, int, int, int, int]] = []
+        t0 = 25000.0
+        ev_list.append((_ms_to_tb(t0), 0, apt.EVT_SCENARIO_MARKER, 0, 2, apt.SCENARIO_PHASE_START, 0))
+        t = 25130.0
+        for i in range(11):
+            t = _emit_simple_frame(ev_list, t_start_ms=t, dt_ms=14.0, fence=5275 + i, swap=5275 + i, gpu_ms=4.0)
+        # Anchor frame immediately preceding frame 2226 at 25303.6980ms
+        t_prev_latch = 25303.6980
+        ev_list.append((_ms_to_tb(t_prev_latch - 10.0), 64, apt.EVT_KMD_RB_WRITE, 0x107, 5286, 1 | (8 << 16), 256 << 32))
+        ev_list.append((_ms_to_tb(t_prev_latch - 5.0), 0, apt.EVT_FENCE_IRQ, apt.FLAG_IRQ_CTX | 1, 5286, 50, _ms_to_tb(0.05)))
+        ev_list.append((_ms_to_tb(t_prev_latch - 5.0), 64, apt.EVT_GPU_EXEC_SPAN, apt.FLAG_GPU_CLK | 0x107, 5286, 4000, _ms_to_gpu(4.0)))
+        ev_list.append((_ms_to_tb(t_prev_latch - 5.0), 0, apt.EVT_DPU_FLIP_SUBMIT, 0x2001, 5286, 5286, (5286 << 48) | (100 << 32) | 100))
+        ev_list.append((_ms_to_tb(t_prev_latch), 0, apt.EVT_DPU_LATCH, 0x0001, 5286, 5286, (180 << 48) | 5000))
+
+        # Frame 2226 itself: latch at 25328.7245ms (dt=25.0265ms), RB=25314.378ms, GPU=5.902ms, latch_wait=8.3752ms
+        t_rb = 25314.3780
+        t_gpu_done = t_rb + 5.9020
+        t_flip = 25328.7245 - 8.3752
+        t_latch = 25328.7245
+        ev_list.append((_ms_to_tb(t_rb - 0.05), 64, apt.EVT_KMD_SUBMIT_ENTER, 0x107, 1 | (1 << 16), 1, 1))
+        ev_list.append((_ms_to_tb(t_rb), 64, apt.EVT_KMD_RB_WRITE, 0x107, 5287, 1 | (8 << 16), 256 << 32))
+        ev_list.append((_ms_to_tb(t_gpu_done), 0, apt.EVT_FENCE_IRQ, apt.FLAG_IRQ_CTX | 1, 5287, 50, _ms_to_tb(0.05)))
+        ev_list.append((_ms_to_tb(t_gpu_done + 10.0), 64, apt.EVT_GPU_EXEC_SPAN, apt.FLAG_GPU_CLK | 0x107, 5287, 5902, _ms_to_gpu(5.902)))
+        ev_list.append((_ms_to_tb(t_flip), 0, apt.EVT_DPU_FLIP_SUBMIT, 0x2001, 5287, 5287, (5287 << 48) | (100 << 32) | 100))
+        ev_list.append((_ms_to_tb(t_latch), 0, apt.EVT_DPU_LATCH, 0x0001, 5287, 5287, (180 << 48) | 8375))
+
+        # Stale legacy inline CB 3188 bound to fence 5287, committed at 25629.831ms, encode_done at 25630.541ms,
+        # cb_lifetime = 309.846ms -> inferred created_ts = 25320.695ms (6.317ms AFTER RB 25314.378ms!)
+        flags_leg = apt.M2V_FLAG_SPLIT_V2 | apt.M2V_FLAG_COMPOSITOR | apt.M2V_FLAG_ASYNC_ENC
+        ev_list.append((_ms_to_tb(25629.831), 64, apt.EVT_METAL_COMMIT, flags_leg, 3188, 0x400, (5287 << 32) | 1))
+        ev_list.append((_ms_to_tb(25630.541), 64, apt.EVT_M2V_ENCODE_DONE, flags_leg, 3188, 5287, 308705 | (1141 << 32)))
+        ev_list.append((_ms_to_tb(25630.541), 64, apt.EVT_METAL_CPU_DETAIL, flags_leg, 3188, 309846, 50 | (710 << 32)))
+        ev_list.append((_ms_to_tb(25640.0), 0, apt.EVT_SCENARIO_MARKER, 0, 2, apt.SCENARIO_PHASE_STOP, 0))
+
+        hdr, evs = apt.parse_prf1_bytes(_pack_prf1(ev_list))
+        summary, frames, _ = apt.analyze_trace(hdr, evs)
+        self.assertTrue(summary["validity"]["valid"])
+        matches = [f for f in frames if f.fence_id == 5287]
+        self.assertEqual(len(matches), 1)
+        f2226 = matches[0]
+        # Must KEEP the valid 25.03ms latch frame and REJECT the impossible 308.70ms CPU attribution!
+        self.assertAlmostEqual(f2226.frame_time_ms, 25.0265, places=3)
+        self.assertAlmostEqual(f2226.gpu_exec_ms, 5.902, places=3)
+        self.assertAlmostEqual(f2226.dpu_latch_wait_ms, 8.3752, places=3)
+        self.assertEqual(f2226.m2v_encode_ms, 0.0)
+        self.assertEqual(f2226.metal_encode_cpu_ms, 0.0)
+        self.assertEqual(f2226.metal_cb_lifetime_ms, 0.0)
+        self.assertEqual(f2226.rejected_cb_edges, 1)
+        self.assertNotEqual(f2226.root_cause, "M2V_ENCODE_CPU")
+        self.assertEqual(f2226.root_cause, "DPU_LATCH_OVERSHOOT")
+        mc = summary["metal_correlation"]
+        self.assertEqual(mc["cb_fence_rejected_reasons"].get("rb_before_cb_create"), 1)
+        self.assertEqual(mc["cb_fence_edges_admitted"], 0)
+
+    def test_explicit_phase_submarkers_and_touch_delta_fallback_with_excess_time(self) -> None:
+        ev_list: list[tuple[int, int, int, int, int, int, int]] = []
+        t = 100.0
+        fence = 1
+        swap = 1
+
+        # Scenario 1: MULTITASK_SWITCH (sid=4) with NO explicit phase markers (touch-delta fallback mode)
+        # Moving drag -> 12 zero-delta repeated MOVEs across a 400.015ms hold interval + RELEASE -> inertia
+        ev_list.append((_ms_to_tb(t), 0, apt.EVT_SCENARIO_MARKER, 0, 4, apt.SCENARIO_PHASE_START, 0))
+        t += 5.0
+        # Anchor latch + DOWN at (1752, 2100)
+        ev_list.append((_ms_to_tb(t + 0.5), 0, apt.EVT_TOUCH_REPORT, 0, (1752 << 16) | 2100, _touch_arg1(1, 1), 1))
+        t = _emit_simple_frame(ev_list, t_start_ms=t, dt_ms=10.0, fence=fence, swap=swap, gpu_ms=2.0)
+        fence += 1
+        swap += 1
+        # 5 moving drag frames (y changes by -50px each frame, 1 frame is 50ms -> 16.67ms excess!)
+        for k in range(5):
+            y_pos = 2050 - k * 50
+            dt = 50.0 if k == 2 else 16.67
+            ev_list.append((_ms_to_tb(t + 2.0), 0, apt.EVT_TOUCH_REPORT, 0, (1752 << 16) | y_pos, _touch_arg1(1, 2), 2 + k))
+            t = _emit_simple_frame(ev_list, t_start_ms=t, dt_ms=dt, fence=fence, swap=swap, gpu_ms=2.5)
+            fence += 1
+            swap += 1
+        # 400.015ms constant hold with 12 zero-delta MOVE reports at (1752, 1850) + RELEASE
+        t_hold_start = t
+        for m in range(12):
+            ev_list.append((_ms_to_tb(t_hold_start + 10.0 + m * 25.0), 0, apt.EVT_TOUCH_REPORT, 0, (1752 << 16) | 1850, _touch_arg1(1, 2), 20 + m))
+        ev_list.append((_ms_to_tb(t_hold_start + 315.0), 0, apt.EVT_TOUCH_REPORT, 0, (1752 << 16) | 1850, _touch_arg1(0, 3), 32))
+        t = _emit_simple_frame(ev_list, t_start_ms=t_hold_start, dt_ms=400.015, fence=fence, swap=swap, gpu_ms=2.5)
+        fence += 1
+        swap += 1
+        # 3 post-release inertia frames (within 250ms of release)
+        for _ in range(3):
+            t = _emit_simple_frame(ev_list, t_start_ms=t, dt_ms=16.67, fence=fence, swap=swap, gpu_ms=2.0)
+            fence += 1
+            swap += 1
+        ev_list.append((_ms_to_tb(t + 2.0), 0, apt.EVT_SCENARIO_MARKER, 0, 4, apt.SCENARIO_PHASE_STOP, 0))
+        t += 100.0
+
+        # Scenario 2: TODAY_VIEW (sid=3) with EXPLICIT phase sub-markers (arg1 == 3) + substeps!
+        ev_list.append((_ms_to_tb(t), 0, apt.EVT_SCENARIO_MARKER, 0, 3, apt.SCENARIO_PHASE_START, 0))
+        t += 5.0
+        # Anchor frame
+        t = _emit_simple_frame(ev_list, t_start_ms=t, dt_ms=10.0, fence=fence, swap=swap, gpu_ms=2.0)
+        fence += 1
+        swap += 1
+        # Explicit DRAG + OPEN substep (4 frames, one 43.33ms -> exactly 10.0ms excess)
+        ev_list.append((_ms_to_tb(t + 0.1), 0, apt.EVT_SCENARIO_MARKER, 0, 3, apt.SCENARIO_PHASE_TRANSITION, (2 & 0xFF) | (1 << 8)))
+        for k in range(4):
+            dt = 43.33 if k == 1 else 16.67
+            t = _emit_simple_frame(ev_list, t_start_ms=t, dt_ms=dt, fence=fence, swap=swap, gpu_ms=2.5)
+            fence += 1
+            swap += 1
+        # Explicit INERTIA + FLICK_UP substep (4 frames at 10.0ms -> 0 excess)
+        ev_list.append((_ms_to_tb(t + 0.1), 0, apt.EVT_SCENARIO_MARKER, 0, 3, apt.SCENARIO_PHASE_TRANSITION, (5 & 0xFF) | (3 << 8)))
+        for _ in range(4):
+            t = _emit_simple_frame(ev_list, t_start_ms=t, dt_ms=10.0, fence=fence, swap=swap, gpu_ms=2.0)
+            fence += 1
+            swap += 1
+        ev_list.append((_ms_to_tb(t + 2.0), 0, apt.EVT_SCENARIO_MARKER, 0, 3, apt.SCENARIO_PHASE_STOP, 0))
+
+        hdr, evs = apt.parse_prf1_bytes(_pack_prf1(ev_list))
+        summary, frames, _ = apt.analyze_trace(hdr, evs)
+        self.assertTrue(summary["validity"]["valid"])
+        self.assertEqual(summary["header"]["phase_marker_count"], 2)
+
+        mt = summary["scenarios"]["MULTITASK_SWITCH"]
+        self.assertEqual(mt["phase_source"], "touch_delta_fallback")
+        self.assertIn("drag", mt["phases"])
+        self.assertIn("constant_hold", mt["phases"])
+        self.assertIn("inertia", mt["phases"])
+        # 400.015ms hold interval MUST be preserved (not erased!), classified as constant_hold
+        hold_frames = [f for f in frames if f.scenario_name == "MULTITASK_SWITCH" and f.phase == "constant_hold"]
+        self.assertEqual(len(hold_frames), 1)
+        self.assertAlmostEqual(hold_frames[0].frame_time_ms, 400.015, places=3)
+        self.assertTrue(hold_frames[0].active_gesture)
+        self.assertEqual(hold_frames[0].touch_stationary_moves, 12)
+        self.assertEqual(hold_frames[0].touch_displacement_px, 0.0)
+        # Excess time check on constant_hold: (400.015 - 33.33) = 366.685ms
+        self.assertAlmostEqual(mt["phases"]["constant_hold"]["excess_time_gt_33_33ms_ms"], 366.685, places=2)
+        # Drag excess time: (50.0 - 33.33) = 16.67ms
+        self.assertAlmostEqual(mt["phases"]["drag"]["excess_time_gt_33_33ms_ms"], 16.67, places=2)
+
+        tv = summary["scenarios"]["TODAY_VIEW"]
+        self.assertEqual(tv["phase_source"], "explicit_marker")
+        self.assertEqual(tv["phases"]["drag"]["frame_count"], 4)
+        self.assertEqual(tv["phases"]["inertia"]["frame_count"], 4)
+        self.assertIn("open", tv["substeps"])
+        self.assertIn("flick_up", tv["substeps"])
+        # Exact excess time for TODAY_VIEW drag: 43.33 - 33.33 = 10.0ms over (43.33 + 3*16.67) = 93.34ms
+        self.assertAlmostEqual(tv["phases"]["drag"]["excess_time_gt_33_33ms_ms"], 10.0, places=3)
+        expected_rate = 10.0 / (93.34 / 60000.0)
+        self.assertAlmostEqual(tv["phases"]["drag"]["excess_time_ms_per_min"], expected_rate, places=1)
+        md = apt.render_markdown(summary)
+        self.assertIn("## Per-Phase Breakdown", md)
+        self.assertIn("`constant_hold`", md)
+
+    def _build_five_scene_trace(self, *, hdr_flags: int = apt.HDR_FLAG_ALLOCATED) -> tuple[apt.PerfHeader, list[apt.PerfEvent], bytes]:
+        ev_list: list[tuple[int, int, int, int, int, int, int]] = []
+        t = 100.0
+        fence = 1
+        swap = 1
+        # (scenario_id, frame_dts_ms)
+        plan = [
+            (1, [10.0, 10.0, 10.0, 10.0, 20.0]),  # HOME_SWIPE: 5 frames, sum=60ms
+            (2, [10.0, 10.0, 20.0, 20.0, 40.0]),  # CONTROL_CENTER: 5 frames, sum=100ms
+            (3, [10.0, 10.0, 10.0, 15.0, 15.0]),  # TODAY_VIEW: 5 frames, sum=60ms
+            (4, [10.0, 15.0, 15.0, 20.0, 50.0]),  # MULTITASK_SWITCH: 5 frames, sum=110ms
+            (5, [8.33, 8.33, 8.33, 8.33, 8.33]),  # VERTICAL_SCROLL: 5 frames (excluded from 4-scene!)
+        ]
+        for sid, dts in plan:
+            ev_list.append((_ms_to_tb(t), 0, apt.EVT_SCENARIO_MARKER, 0, sid, apt.SCENARIO_PHASE_START, 0))
+            t += 5.0
+            # Anchor frame with touch down so all subsequent frames are active_gesture=True
+            ev_list.append((_ms_to_tb(t + 1.0), 0, apt.EVT_TOUCH_REPORT, 0, (1000 << 16) | 1000, _touch_arg1(1, 1), swap))
+            t = _emit_simple_frame(ev_list, t_start_ms=t, dt_ms=10.0, fence=fence, swap=swap, gpu_ms=2.0)
+            fence += 1
+            swap += 1
+            for k, dt in enumerate(dts):
+                ev_list.append((_ms_to_tb(t + 1.0), 0, apt.EVT_TOUCH_REPORT, 0, (1000 << 16) | (1050 + k * 20), _touch_arg1(1, 2), swap))
+                t = _emit_simple_frame(ev_list, t_start_ms=t, dt_ms=dt, fence=fence, swap=swap, gpu_ms=2.0)
+                fence += 1
+                swap += 1
+            ev_list.append((_ms_to_tb(t + 0.5), 0, apt.EVT_TOUCH_REPORT, 0, (1000 << 16) | 1200, _touch_arg1(0, 3), swap))
+            ev_list.append((_ms_to_tb(t + 2.0), 0, apt.EVT_SCENARIO_MARKER, 0, sid, apt.SCENARIO_PHASE_STOP, 0))
+            t += 200.0
+        raw = self._pack_with_flags(ev_list, hdr_flags=hdr_flags)
+        hdr, evs = apt.parse_prf1_bytes(raw)
+        return hdr, evs, raw
+
+    def test_four_scene_pooled_continuity_exact_math(self) -> None:
+        hdr, evs, _ = self._build_five_scene_trace()
+        summary, _, _ = apt.analyze_trace(hdr, evs)
+        fsc = summary["four_scene_pooled_continuity"]
+        self.assertTrue(fsc["complete"])
+        self.assertEqual(fsc["scenarios_included"], ["HOME_SWIPE", "CONTROL_CENTER", "TODAY_VIEW", "MULTITASK_SWITCH"])
+        self.assertEqual(fsc["scenarios_missing"], [])
+        # 20 frames across the 4 scenes (excluding VERTICAL_SCROLL), sum(dt_ms) = 60+100+60+110 = 330ms
+        self.assertEqual(fsc["frame_count"], 20)
+        self.assertAlmostEqual(fsc["pooled_fps"], round(1000.0 * 20 / 330.0, 2), places=2)
+        self.assertAlmostEqual(fsc["max_ms"], 50.0, places=2)
+        self.assertGreater(fsc["p99_ms"], 40.0)
+        # Excess >33.33ms: (40-33.33) + (50-33.33) = 23.34ms
+        self.assertAlmostEqual(fsc["excess_time_gt_33_33ms_ms"], 23.34, places=2)
+        self.assertEqual(fsc["raw"]["frame_count"], 20)
+
+    def test_settings_foreground_verification_negative_and_positive_fixtures(self) -> None:
+        hdr, evs, _ = self._build_five_scene_trace()
+
+        # 1. Positive fixture: verified foreground Settings
+        ok_manifest = {
+            "foreground_settings": {
+                "applicable": True,
+                "status": "verified",
+                "verified": True,
+                "valid_for_vertical_scroll": True,
+                "safari_suspected": False,
+                "evidence": "prefs_frontmost_probe",
+            }
+        }
+        sum_ok, _, _ = apt.analyze_trace(hdr, evs, manifest=ok_manifest, require_settings_foreground=True)
+        self.assertTrue(sum_ok["validity"]["valid"])
+        self.assertTrue(sum_ok["validity"]["vertical_scroll_valid"])
+        self.assertTrue(sum_ok["validity"]["four_scene_valid"])
+        self.assertTrue(sum_ok["validity"]["five_scene_valid"])
+        self.assertEqual(sum_ok["scenarios"]["VERTICAL_SCROLL"]["validity"]["status"], "VALID")
+
+        # 2. Negative fixture: Safari in foreground -> INVALID for VERTICAL_SCROLL & 5-scene!
+        safari_manifest = {
+            "foreground_settings": {
+                "applicable": True,
+                "status": "safari",
+                "verified": False,
+                "valid_for_vertical_scroll": False,
+                "safari_suspected": True,
+                "evidence": "safari_tab_bar_detected",
+            }
+        }
+        sum_safari, _, _ = apt.analyze_trace(hdr, evs, manifest=safari_manifest, require_settings_foreground=True)
+        self.assertFalse(sum_safari["validity"]["valid"])
+        self.assertEqual(sum_safari["validity"]["status"], "INVALID")
+        self.assertFalse(sum_safari["validity"]["vertical_scroll_valid"])
+        self.assertFalse(sum_safari["validity"]["five_scene_valid"])
+        self.assertTrue(sum_safari["validity"]["four_scene_valid"])
+        self.assertEqual(sum_safari["scenarios"]["VERTICAL_SCROLL"]["validity"]["status"], "INVALID")
+        self.assertTrue(any("safari" in r.lower() for r in sum_safari["validity"]["invalid_reasons"]))
+
+        # 3. Negative fixture: unknown / missing manifest with require_settings_foreground=True
+        sum_unk, _, _ = apt.analyze_trace(hdr, evs, manifest=None, require_settings_foreground=True)
+        self.assertFalse(sum_unk["validity"]["valid"])
+        self.assertFalse(sum_unk["validity"]["vertical_scroll_valid"])
+        self.assertFalse(sum_unk["validity"]["five_scene_valid"])
+
+        # 4. Negative fixture: process_exists_only=True is NOT sufficient proof of foreground Settings
+        proc_only_manifest = {
+            "foreground_settings": {
+                "status": "verified",
+                "verified": True,
+                "process_exists_only": True,
+                "evidence": "ps_aux_only",
+            }
+        }
+        sum_proc, _, _ = apt.analyze_trace(hdr, evs, manifest=proc_only_manifest, require_settings_foreground=True)
+        self.assertFalse(sum_proc["validity"]["valid"])
+        self.assertFalse(sum_proc["validity"]["vertical_scroll_valid"])
+
+        # 5. End-to-end A/B comparator check: Safari-foreground variant MUST be INVALID (never a Settings win!)
+        report = cab.compare_variants(
+            {
+                "A": [("a1.json", sum_ok), ("a2.json", sum_ok)],
+                "B_safari": [("b1.json", sum_safari), ("b2.json", sum_safari)],
+            },
+            baseline_name="A",
+        )
+        self.assertEqual(report["variants"]["B_safari"]["verdict"], "INVALID")
+        with self.assertRaises(cab.InvalidBaselineError):
+            cab.compare_variants({"A": [("a1.json", sum_safari)]}, baseline_name="A")
+
+    def test_scoped_shader_meta_v2_separation_and_collision_detection(self) -> None:
+        ev_list: list[tuple[int, int, int, int, int, int, int]] = []
+        t = 100.0
+        ev_list.append((_ms_to_tb(t), 0, apt.EVT_SCENARIO_MARKER, 0, 2, apt.SCENARIO_PHASE_START, 0))
+        t += 5.0
+        for i in range(12):
+            t = _emit_simple_frame(ev_list, t_start_ms=t, dt_ms=16.67, fence=i + 1, swap=i + 1, gpu_ms=3.0)
+
+        # 1. V2 static SHADER_META (pid=200, sig=0x3A7, hash24=0xCAFE42) + V2 per-pass RP_GPU_SPAN
+        sig_ok = 0x3A7
+        sm_v2_arg0 = sig_ok | (192 << 12) | (8 << 24)
+        sm_v2_arg1 = 16 | (0 << 8) | (12 << 16) | (0x42 << 24)  # shaderHashLo8 = 0x42
+        sm_v2_aux = 12 | (6 << 12) | (0 << 24) | (4 << 40) | (0xCAFE << 48)
+        ev_list.append((_ms_to_tb(110.0), 200, apt.EVT_SHADER_META, apt.SHADER_META_FLAG_STATIC_V2, sm_v2_arg0, sm_v2_arg1, sm_v2_aux))
+        ev_list.append((
+            _ms_to_tb(120.0),
+            200,
+            apt.EVT_RENDER_PASS_GPU_SPAN,
+            apt.RP_FLAG_GMEM | apt.RP_FLAG_STORE | apt.RP_FLAG_UBWC_COLOR | apt.RP_FLAG_BLEND_EN | apt.RP_FLAG_HAS_DEPTH | apt.RP_FLAG_PASS_FLAGS_V2 | apt.FLAG_GPU_CLK,
+            (3504 << 16) | 2190,
+            1,
+            (_ms_to_gpu(5.0) & 0xFFFFFF) | (44 << 24) | (6 << 32) | (33 << 44) | (sig_ok << 52),
+        ))
+
+        # 2. Cross-PID isolation: PID 300 emits SHADER_META for sig=0x555, PID 200 emits RP span for sig=0x555
+        sig_xpid = 0x555
+        ev_list.append((_ms_to_tb(111.0), 300, apt.EVT_SHADER_META, apt.SHADER_META_FLAG_STATIC_V2, sig_xpid | (88 << 12) | (2 << 24), 8 | (16 << 16) | (0x11 << 24), 4 | (2 << 12) | (0x1234 << 48)))
+        ev_list.append((
+            _ms_to_tb(121.0),
+            200,
+            apt.EVT_RENDER_PASS_GPU_SPAN,
+            apt.RP_FLAG_SYSMEM | apt.RP_FLAG_STORE | apt.RP_FLAG_PASS_FLAGS_V2 | apt.FLAG_GPU_CLK,
+            (2880 << 16) | 1800,
+            2,
+            (_ms_to_gpu(4.0) & 0xFFFFFF) | (44 << 24) | (4 << 32) | (0 << 44) | (sig_xpid << 52),
+        ))
+
+        # 3. Same-PID 12-bit sig collision: PID 200 emits TWO distinct static shaders with sig=0x777
+        sig_coll = 0x777
+        ev_list.append((_ms_to_tb(112.0), 200, apt.EVT_SHADER_META, apt.SHADER_META_FLAG_STATIC_V2, sig_coll | (100 << 12) | (4 << 24), 10 | (16 << 16) | (0xAA << 24), 5 | (3 << 12) | (0xAAAA << 48)))
+        ev_list.append((_ms_to_tb(113.0), 200, apt.EVT_SHADER_META, apt.SHADER_META_FLAG_STATIC_V2, sig_coll | (240 << 12) | (9 << 24), 20 | (8 << 16) | (0xBB << 24), 15 | (9 << 12) | (0xBBBB << 48)))
+        ev_list.append((
+            _ms_to_tb(122.0),
+            200,
+            apt.EVT_RENDER_PASS_GPU_SPAN,
+            apt.RP_FLAG_GMEM | apt.RP_FLAG_LOAD | apt.RP_FLAG_STORE | apt.RP_FLAG_PASS_FLAGS_V2 | apt.FLAG_GPU_CLK,
+            (1754 << 16) | 1098,
+            3,
+            (_ms_to_gpu(3.0) & 0xFFFFFF) | (44 << 24) | (3 << 32) | (12 << 44) | (sig_coll << 52),
+        ))
+        ev_list.append((_ms_to_tb(t + 2.0), 0, apt.EVT_SCENARIO_MARKER, 0, 2, apt.SCENARIO_PHASE_STOP, 0))
+
+        hdr, evs = apt.parse_prf1_bytes(_pack_prf1(ev_list))
+        summary, _, _ = apt.analyze_trace(hdr, evs)
+        by_sig = {r["pipeline_sig12"]: r for r in summary["top_gpu_render_passes"]}
+
+        # V2 separation: static metadata in shader_meta, per-pass flags in pass_flags
+        r_ok = by_sig[sig_ok]
+        self.assertEqual(r_ok["shader_meta_status"], "MATCHED")
+        self.assertTrue(r_ok["shader_meta"]["static_v2"])
+        self.assertEqual(r_ok["shader_meta"]["shader_hash24"], 0xCAFE42)
+        self.assertNotIn("ubwc_color", r_ok["shader_meta"])
+        self.assertNotIn("blend_en", r_ok["shader_meta"])
+        self.assertEqual(r_ok["pass_flags"]["source"], "RP_GPU_SPAN_V2")
+        self.assertTrue(r_ok["pass_flags"]["ubwc_color"])
+        self.assertTrue(r_ok["pass_flags"]["blend_en"])
+        self.assertTrue(r_ok["pass_flags"]["has_depth"])
+
+        # Cross-PID isolation
+        r_xpid = by_sig[sig_xpid]
+        self.assertIsNone(r_xpid["shader_meta"])
+        self.assertEqual(r_xpid["shader_meta_status"], "UNKNOWN")
+
+        # Same-PID collision
+        r_coll = by_sig[sig_coll]
+        self.assertIsNone(r_coll["shader_meta"])
+        self.assertEqual(r_coll["shader_meta_status"], "COLLIDED")
+        self.assertEqual(summary["render_pass_gpu_profile"]["shader_meta_collisions"], 1)
+        md = apt.render_markdown(summary)
+        self.assertIn("COLLIDED", md)
+        self.assertIn("DEPTH,BLEND,STORE,UBWC", md)
+
+    def test_default_no_perfetto_export_and_lean_header_flag(self) -> None:
+        _, _, raw_lean = self._build_five_scene_trace(
+            hdr_flags=apt.HDR_FLAG_ALLOCATED | apt.HDR_FLAG_LEAN
+        )
+        with tempfile.TemporaryDirectory(prefix="tb376fc-perf-cli-") as td:
+            tdir = Path(td)
+            prf_path = tdir / "lean.prf1"
+            json_path = tdir / "summary.json"
+            mf_path = tdir / "manifest.json"
+            perf_path = tdir / "trace.perfetto.json"
+            prf_path.write_bytes(raw_lean)
+            mf_path.write_text(
+                json.dumps({"foreground_settings": {"status": "verified", "verified": True, "evidence": "ui_probe"}}),
+                encoding="utf-8",
+            )
+
+            # Default CLI invocation without --perfetto-out must NOT create any .perfetto.json file
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = apt.main([
+                    str(prf_path),
+                    "--json-out", str(json_path),
+                    "--manifest", str(mf_path),
+                    "--require-settings-foreground",
+                ])
+            self.assertEqual(rc, 0)
+            self.assertFalse(perf_path.exists())
+            self.assertEqual(list(tdir.glob("*.perfetto.json")), [])
+            loaded = json.loads(json_path.read_text(encoding="utf-8"))
+            self.assertTrue(loaded["validity"]["valid"])
+            self.assertTrue(loaded["header"]["lean_mode"])
+            self.assertEqual(loaded["header"]["trace_mode"], "lean")
+
+            # Explicit --perfetto-out MUST write valid Perfetto JSON
+            buf2 = io.StringIO()
+            with contextlib.redirect_stdout(buf2):
+                rc2 = apt.main([str(prf_path), "--perfetto-out", str(perf_path)])
+            self.assertEqual(rc2, 0)
+            self.assertTrue(perf_path.exists())
+            loaded_perf = json.loads(perf_path.read_text(encoding="utf-8"))
+            self.assertGreater(len(loaded_perf["traceEvents"]), 10)
+
+
 if __name__ == "__main__":
     unittest.main()

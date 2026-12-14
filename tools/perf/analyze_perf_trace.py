@@ -42,6 +42,7 @@ HDR_FLAG_ENABLED = 1 << 0
 HDR_FLAG_ALLOCATED = 1 << 1
 HDR_FLAG_WRAPPED = 1 << 2
 HDR_FLAG_BOOT_ARG = 1 << 3
+HDR_FLAG_LEAN = 1 << 4
 
 FLAG_IRQ_CTX = 0x0010
 FLAG_GPU_CLK = 0x0020
@@ -53,6 +54,11 @@ RP_FLAG_SYSMEM = 0x0200
 RP_FLAG_LOAD = 0x0400
 RP_FLAG_STORE = 0x0800
 RP_FLAG_AGGREGATED = 0x1000
+# V2 per-pass flags on EVT_RENDER_PASS_GPU_SPAN (18)
+RP_FLAG_UBWC_COLOR = 0x1000
+RP_FLAG_BLEND_EN = 0x2000
+RP_FLAG_HAS_DEPTH = 0x4000
+RP_FLAG_PASS_FLAGS_V2 = 0x8000
 
 M2V_FLAG_SPLIT_V2 = 0x0100
 M2V_FLAG_COMPOSITOR = 0x0200
@@ -62,6 +68,7 @@ M2V_FLAG_WALL_DETAIL = 0x1000
 
 BIND_FLAG_COALESCED = 0x0100
 
+SHADER_META_FLAG_STATIC_V2 = 0x0080
 SHADER_META_FLAG_GMEM = 0x0100
 SHADER_META_FLAG_HAS_DEPTH = 0x0200
 SHADER_META_FLAG_BLEND_EN = 0x0400
@@ -71,7 +78,16 @@ SHADER_META_FLAG_STORE_OP_STORE = 0x2000
 SHADER_META_FLAG_IS_COMPUTE = 0x4000
 SHADER_META_FLAG_UBWC_COLOR = 0x8000
 
+CAUSAL_EDGE_TOLERANCE_MS = 0.05
+CAUSAL_MISBIND_WARN_THRESHOLD_MS = 1.0
 CAUSAL_MISBIND_WARN_THRESHOLD_PCT = 5.0
+EXCESS_TIME_BUDGET_MS = 33.33
+FOUR_SCENE_CONTINUITY_SCENARIOS: tuple[str, ...] = (
+    "HOME_SWIPE",
+    "CONTROL_CENTER",
+    "TODAY_VIEW",
+    "MULTITASK_SWITCH",
+)
 
 EVT_TOUCH_REPORT = 1
 EVT_HID_DISPATCH = 2
@@ -172,6 +188,42 @@ SCENARIO_NAMES: dict[int, str] = {
 SCENARIO_PHASE_INSTANT = 0
 SCENARIO_PHASE_START = 1
 SCENARIO_PHASE_STOP = 2
+SCENARIO_PHASE_TRANSITION = 3
+
+PHASE_ID_NONE = 0
+PHASE_ID_DOWN = 1
+PHASE_ID_DRAG = 2
+PHASE_ID_CONSTANT_HOLD = 3
+PHASE_ID_RELEASE = 4
+PHASE_ID_INERTIA = 5
+PHASE_ID_TRANSITION = 6
+PHASE_ID_IDLE = 7
+
+PHASE_NAMES: dict[int, str] = {
+    PHASE_ID_NONE: "unknown",
+    PHASE_ID_DOWN: "down",
+    PHASE_ID_DRAG: "drag",
+    PHASE_ID_CONSTANT_HOLD: "constant_hold",
+    PHASE_ID_RELEASE: "release",
+    PHASE_ID_INERTIA: "inertia",
+    PHASE_ID_TRANSITION: "transition",
+    PHASE_ID_IDLE: "idle",
+}
+
+ACTIVE_MOTION_PHASES: frozenset[str] = frozenset({"down", "drag", "release", "inertia"})
+
+SCENARIO_SUBSTEP_NAMES: dict[int, dict[int, str]] = {
+    2: {1: "open_drag", 2: "live_scrub", 3: "dismiss"},
+    3: {1: "open", 2: "scrub", 3: "flick_up", 4: "flick_down", 5: "return_left"},
+    4: {1: "ascent", 2: "ease_out", 3: "hold", 4: "scrub", 5: "dismiss_tap", 6: "dismiss_swipe"},
+}
+
+SETTINGS_APP_TOKENS: frozenset[str] = frozenset({
+    "settings",
+    "preferences",
+    "com.apple.preferences",
+    "com.apple.settings",
+})
 
 DEFAULT_IDLE_GAP_MS = 500.0
 ACTIVE_FREEZE_THRESHOLD_MS = 500.0
@@ -220,6 +272,8 @@ class MetalCbRecord:
     commit_index: int
     kmd_fence_id: int = 0
     kmd_fence_ids: list[int] = field(default_factory=list)
+    candidate_kmd_fence_ids: list[int] = field(default_factory=list)
+    rejected_fence_edges: list[tuple[int, str]] = field(default_factory=list)
     surface_id: int = 0
     is_compositor: bool = False
     is_async: bool = False
@@ -240,17 +294,23 @@ class MetalCbRecord:
     has_wall_detail: bool = False
 
     def critical_cpu_ms(self) -> float:
+        # Note: for async CBs, max(encode, caller) is an overlap estimate, not a measured critical path.
         if self.is_async:
             return max(self.encode_cpu_ms, self.caller_cpu_ms)
         return self.encode_cpu_ms + self.caller_cpu_ms
 
     def created_ts_ms(self) -> float | None:
+        inferred: float | None = None
         if (
             self.encode_done_ts_ms is not None
             and self.cb_lifetime_ms > 0.0
             and (self.has_cpu_detail or not self.is_split_v2)
         ):
-            return self.encode_done_ts_ms - self.cb_lifetime_ms
+            inferred = self.encode_done_ts_ms - self.cb_lifetime_ms
+        if inferred is not None and self.commit_ts_ms is not None:
+            return min(inferred, self.commit_ts_ms)
+        if inferred is not None:
+            return inferred
         if self.commit_ts_ms is not None:
             return self.commit_ts_ms
         return None
@@ -295,6 +355,264 @@ class FrameRecord:
     surface_id: int
     root_cause: str
     root_cause_detail: str
+    phase: str = "unknown"
+    substep: str = ""
+    phase_source: str = "none"
+    input_span_ms: float = 0.0
+    touch_move_count: int = 0
+    touch_stationary_moves: int = 0
+    touch_displacement_px: float = 0.0
+    rejected_cb_edges: int = 0
+
+
+def phase_name_for(phase_id: int) -> str:
+    return PHASE_NAMES.get(phase_id, "unknown")
+
+
+def substep_name_for(scenario_id: int, substep_id: int) -> str:
+    if substep_id == 0:
+        return ""
+    table = SCENARIO_SUBSTEP_NAMES.get(scenario_id)
+    if table and substep_id in table:
+        return table[substep_id]
+    return f"substep_{substep_id}"
+
+
+def _compute_excess_time_stats(frames: list[FrameRecord]) -> dict[str, Any]:
+    excess_ms = sum(max(f.frame_time_ms - EXCESS_TIME_BUDGET_MS, 0.0) for f in frames)
+    dur_ms = sum(f.frame_time_ms for f in frames)
+    dur_min = dur_ms / 60000.0
+    rate_per_min = (excess_ms / dur_min) if dur_min > 0.0 else 0.0
+    return {
+        "excess_time_gt_33_33ms_ms": round(excess_ms, 4),
+        "excess_time_ms_per_min": round(rate_per_min, 4),
+        "active_motion_s": round(dur_ms / 1000.0, 4),
+    }
+
+
+def _extract_phase_markers(
+    events: list[PerfEvent],
+    windows: list[tuple[int, float, float]],
+) -> tuple[list[tuple[float, int, int, int, int, int]], dict[int, list[tuple[float, int, int, int]]]]:
+    """Extract explicit SCENARIO_MARKER phase transitions (arg1 == 3).
+
+    Returns (all_markers, markers_by_window_idx) where each per-window entry is
+    (ts_ms, scenario_id, phase_id, substep_id).
+    """
+    all_markers: list[tuple[float, int, int, int, int, int]] = []
+    by_win: dict[int, list[tuple[float, int, int, int]]] = defaultdict(list)
+    for ev in events:
+        if ev.ev_type != EVT_SCENARIO_MARKER or ev.arg1 != SCENARIO_PHASE_TRANSITION:
+            continue
+        sid = ev.arg0
+        phase_id = ev.aux & 0xFF
+        substep_id = (ev.aux >> 8) & 0xFF
+        rep_idx = (ev.aux >> 16) & 0xFFFF
+        profile_id = (ev.aux >> 32) & 0xFFFF
+        all_markers.append((ev.ts_ms, sid, phase_id, substep_id, rep_idx, profile_id))
+        _, win_idx = _scenario_for_ts(ev.ts_ms, windows)
+        by_win[win_idx].append((ev.ts_ms, sid, phase_id, substep_id))
+    return all_markers, by_win
+
+
+def _resolve_explicit_phase_for_interval(
+    win_markers: list[tuple[float, int, int, int]],
+    start_ms: float,
+    end_ms: float,
+    scenario_id: int,
+) -> tuple[str, str]:
+    """Return dominant-duration (phase_name, substep_name) across [start_ms, end_ms]."""
+    if not win_markers or end_ms <= start_ms:
+        return "unknown", ""
+    cur_phase = PHASE_ID_NONE
+    cur_substep = 0
+    durations: dict[tuple[int, int], float] = defaultdict(float)
+    seg_start = start_ms
+    for m_ts, _m_sid, m_phase, m_sub in win_markers:
+        if m_ts <= start_ms:
+            cur_phase = m_phase
+            cur_substep = m_sub
+            continue
+        if m_ts >= end_ms:
+            break
+        if m_ts > seg_start:
+            durations[(cur_phase, cur_substep)] += (m_ts - seg_start)
+            seg_start = m_ts
+        cur_phase = m_phase
+        cur_substep = m_sub
+    if end_ms > seg_start:
+        durations[(cur_phase, cur_substep)] += (end_ms - seg_start)
+    if not durations:
+        return phase_name_for(cur_phase), substep_name_for(scenario_id, cur_substep)
+    # Pick dominant phase+substep by overlap duration (preferring known over unknown on ties)
+    best_key = max(durations.items(), key=lambda kv: (kv[1], 1 if kv[0][0] != PHASE_ID_NONE else 0))[0]
+    return phase_name_for(best_key[0]), substep_name_for(scenario_id, best_key[1])
+
+
+def _evaluate_settings_foreground(
+    manifest: dict[str, Any] | None,
+    scenarios_present: set[str],
+    require_settings_foreground: bool,
+) -> dict[str, Any]:
+    """Verify foreground Settings app evidence for VERTICAL_SCROLL & 5-scene aggregate.
+
+    Accepts usb_perf_client.py's manifest['foreground_settings'] schema and common aliases.
+    A process that merely exists is insufficient; Safari, Home, or unknown foreground is
+    strictly marked INVALID for VERTICAL_SCROLL and the 5-scene aggregate.
+    """
+    has_vs = "VERTICAL_SCROLL" in scenarios_present
+    if not has_vs:
+        return {
+            "applicable": False,
+            "checked": False,
+            "valid": True,
+            "status": "NOT_APPLICABLE",
+            "observed_app": None,
+            "evidence": None,
+            "reason": None,
+        }
+
+    if manifest is None and not require_settings_foreground:
+        return {
+            "applicable": True,
+            "checked": False,
+            "valid": None,
+            "status": "UNCHECKED",
+            "observed_app": None,
+            "evidence": None,
+            "reason": "no manifest/app-state foreground Settings evidence supplied",
+        }
+
+    fs_obj: Any = None
+    if isinstance(manifest, dict):
+        for key in (
+            "foreground_settings",
+            "settings_foreground",
+            "vertical_scroll_foreground",
+            "foreground_app",
+            "foreground_bundle_id",
+        ):
+            if key in manifest and manifest[key] is not None:
+                fs_obj = manifest[key]
+                break
+
+    if fs_obj is None:
+        return {
+            "applicable": True,
+            "checked": True,
+            "valid": False,
+            "status": "INVALID",
+            "observed_app": "unknown",
+            "evidence": None,
+            "reason": "unknown foreground app (VERTICAL_SCROLL and 5-scene aggregate require verified foreground Settings)",
+        }
+
+    if isinstance(fs_obj, str):
+        tok = fs_obj.strip()
+        tok_low = tok.lower()
+        if tok_low in SETTINGS_APP_TOKENS:
+            return {
+                "applicable": True,
+                "checked": True,
+                "valid": True,
+                "status": "VALID",
+                "observed_app": tok,
+                "evidence": "manifest_string",
+                "reason": None,
+            }
+        return {
+            "applicable": True,
+            "checked": True,
+            "valid": False,
+            "status": "INVALID",
+            "observed_app": tok or "unknown",
+            "evidence": "manifest_string",
+            "reason": f"foreground app '{tok or 'unknown'}' is not Settings (VERTICAL_SCROLL and 5-scene aggregate INVALID)",
+        }
+
+    if not isinstance(fs_obj, dict):
+        return {
+            "applicable": True,
+            "checked": True,
+            "valid": False,
+            "status": "INVALID",
+            "observed_app": "unknown",
+            "evidence": None,
+            "reason": "malformed foreground_settings manifest entry",
+        }
+
+    raw_status = str(fs_obj.get("status", "") or "").strip().lower()
+    raw_app = str(
+        fs_obj.get("foreground_app")
+        or fs_obj.get("app")
+        or fs_obj.get("bundle_id")
+        or fs_obj.get("observed_app")
+        or ""
+    ).strip()
+    app_low = raw_app.lower()
+    verified_flag = fs_obj.get("verified")
+    valid_vs_flag = fs_obj.get("valid_for_vertical_scroll")
+    safari_suspected = bool(fs_obj.get("safari_suspected", False))
+    process_exists_only = bool(fs_obj.get("process_exists_only", False))
+    evidence = fs_obj.get("evidence") or fs_obj.get("evidence_source")
+
+    if process_exists_only:
+        return {
+            "applicable": True,
+            "checked": True,
+            "valid": False,
+            "status": "INVALID",
+            "observed_app": raw_app or raw_status or "unknown",
+            "evidence": evidence,
+            "reason": "process_exists_only is insufficient (foreground Settings not proven)",
+        }
+
+    if safari_suspected or raw_status == "safari" or "safari" in app_low:
+        return {
+            "applicable": True,
+            "checked": True,
+            "valid": False,
+            "status": "INVALID",
+            "observed_app": raw_app or "safari",
+            "evidence": evidence,
+            "reason": "wrong foreground app 'safari' (VERTICAL_SCROLL and 5-scene aggregate INVALID)",
+        }
+
+    if raw_status in ("home", "unknown", "unverified", "invalid", "wrong_app") or verified_flag is False or valid_vs_flag is False:
+        obs = raw_app or raw_status or "unknown"
+        return {
+            "applicable": True,
+            "checked": True,
+            "valid": False,
+            "status": "INVALID",
+            "observed_app": obs,
+            "evidence": evidence,
+            "reason": f"foreground Settings unverified/invalid (status='{raw_status or 'unknown'}', observed_app='{obs}')",
+        }
+
+    is_settings_status = raw_status in ("verified", "valid", "settings", "preferences")
+    is_settings_app = (app_low in SETTINGS_APP_TOKENS) if app_low else True
+    if verified_flag is True and (is_settings_status or (not raw_status and app_low in SETTINGS_APP_TOKENS)) and is_settings_app:
+        return {
+            "applicable": True,
+            "checked": True,
+            "valid": True,
+            "status": "VALID",
+            "observed_app": raw_app or "Settings",
+            "evidence": evidence,
+            "reason": None,
+        }
+
+    obs = raw_app or raw_status or "unknown"
+    return {
+        "applicable": True,
+        "checked": True,
+        "valid": False,
+        "status": "INVALID",
+        "observed_app": obs,
+        "evidence": evidence,
+        "reason": f"foreground Settings not explicitly verified (status='{raw_status or 'unknown'}', observed_app='{obs}')",
+    }
 
 
 def scenario_name_for(scenario_id: int) -> str:
@@ -724,23 +1042,25 @@ def _m2v_cpu_time_source(
     return "NONE"
 
 
-def _format_shader_flags(sm: dict[str, Any] | None) -> str:
-    if not sm:
+def _format_shader_flags(sm: dict[str, Any] | None, pass_flags: dict[str, Any] | None = None) -> str:
+    if not sm and not pass_flags:
         return "-"
+    pf = pass_flags if isinstance(pass_flags, dict) else (sm if isinstance(sm, dict) else {})
+    sf = sm if isinstance(sm, dict) else {}
     toks: list[str] = []
-    if sm.get("has_depth"):
+    if pf.get("has_depth"):
         toks.append("DEPTH")
-    if sm.get("blend_en"):
+    if pf.get("blend_en"):
         toks.append("BLEND")
-    if sm.get("load_op_load"):
+    if pf.get("load_op_load"):
         toks.append("LOAD")
-    if sm.get("store_op_store"):
+    if pf.get("store_op_store"):
         toks.append("STORE")
-    if sm.get("ubwc_color"):
+    if pf.get("ubwc_color"):
         toks.append("UBWC")
-    if sm.get("is_compute"):
+    if sf.get("is_compute"):
         toks.append("COMP")
-    if sm.get("has_spills"):
+    if sf.get("has_spills"):
         toks.append("SPILL")
     return ",".join(toks) if toks else "NONE"
 
@@ -805,9 +1125,13 @@ def analyze_trace(
     touch_idle_gap_ms: float = DEFAULT_TOUCH_IDLE_GAP_MS,
     min_frames: int = DEFAULT_MIN_FRAMES,
     allow_diagnostic_frame_source: bool = False,
+    manifest: dict[str, Any] | None = None,
+    require_settings_foreground: bool = False,
+    build_perfetto: bool = False,
 ) -> tuple[dict[str, Any], list[FrameRecord], list[dict[str, Any]]]:
     """Analyze parsed PRF1 trace -> (json_summary, frame_records, perfetto_events)."""
     windows = _extract_scenario_windows(events)
+    all_phase_markers, phase_markers_by_win = _extract_phase_markers(events, windows)
     type_counts = Counter(EVENT_TYPE_NAMES.get(e.ev_type, f"TYPE_{e.ev_type}") for e in events)
     user_event_counts: dict[str, int] = {
         name: int(type_counts.get(name, 0)) for _, name in USER_EVENT_TYPES
@@ -1046,29 +1370,34 @@ def analyze_trace(
             gpu_rb_qwait_by_fence[fence_id] = 0.0
             kmd_qwait_by_fence[fence_id] = sw_wait
 
-    # Perfetto / Chrome Trace Event output
-    perfetto_events: list[dict[str, Any]] = [
-        {"name": "process_name", "ph": "M", "pid": 1, "args": {"name": "Touch / Input"}},
-        {"name": "process_name", "ph": "M", "pid": 2, "args": {"name": "Metal / M2V"}},
-        {"name": "process_name", "ph": "M", "pid": 3, "args": {"name": "Adreno KMD / GPU"}},
-        {"name": "process_name", "ph": "M", "pid": 4, "args": {"name": "DPU Display Scanout"}},
-        {"name": "process_name", "ph": "M", "pid": 5, "args": {"name": "CPU EPSS / Benchmarks"}},
-    ]
+    # Perfetto / Chrome Trace Event output (only materialized when build_perfetto=True / --perfetto-out)
+    perfetto_events: list[dict[str, Any]] = (
+        [
+            {"name": "process_name", "ph": "M", "pid": 1, "args": {"name": "Touch / Input"}},
+            {"name": "process_name", "ph": "M", "pid": 2, "args": {"name": "Metal / M2V"}},
+            {"name": "process_name", "ph": "M", "pid": 3, "args": {"name": "Adreno KMD / GPU"}},
+            {"name": "process_name", "ph": "M", "pid": 4, "args": {"name": "DPU Display Scanout"}},
+            {"name": "process_name", "ph": "M", "pid": 5, "args": {"name": "CPU EPSS / Benchmarks"}},
+        ]
+        if build_perfetto
+        else []
+    )
 
-    for sid, start_ms, stop_ms in windows:
-        dur_us = max(1.0, (stop_ms - start_ms) * 1000.0)
-        perfetto_events.append(
-            {
-                "name": f"SCENARIO:{scenario_name_for(sid)}",
-                "cat": "scenario",
-                "ph": "X",
-                "pid": 5,
-                "tid": 1,
-                "ts": round(start_ms * 1000.0, 2),
-                "dur": round(dur_us, 2),
-                "args": {"scenario_id": sid},
-            }
-        )
+    if build_perfetto:
+        for sid, start_ms, stop_ms in windows:
+            dur_us = max(1.0, (stop_ms - start_ms) * 1000.0)
+            perfetto_events.append(
+                {
+                    "name": f"SCENARIO:{scenario_name_for(sid)}",
+                    "cat": "scenario",
+                    "ph": "X",
+                    "pid": 5,
+                    "tid": 1,
+                    "ts": round(start_ms * 1000.0, 2),
+                    "dur": round(dur_us, 2),
+                    "args": {"scenario_id": sid},
+                }
+            )
 
     def _record_stage(sc_name: str, key: str, val_ms: float) -> None:
         stage_samples["__OVERALL__"][key].append(val_ms)
@@ -1092,14 +1421,11 @@ def analyze_trace(
     cb_by_ev_seq: dict[int, MetalCbRecord] = {}
     all_metal_cbs: list[MetalCbRecord] = []
 
-    def _bind_cb_fence(rec: MetalCbRecord, fid: int) -> None:
+    def _add_candidate_cb_fence(rec: MetalCbRecord, fid: int) -> None:
         if fid == 0:
             return
-        if fid not in rec.kmd_fence_ids:
-            rec.kmd_fence_ids.append(fid)
-            if rec.kmd_fence_id == 0:
-                rec.kmd_fence_id = fid
-            cb_by_fence[fid].append(rec)
+        if fid not in rec.candidate_kmd_fence_ids:
+            rec.candidate_kmd_fence_ids.append(fid)
 
     for ev in events:
         if ev.ev_type == EVT_METAL_COMMIT:
@@ -1112,7 +1438,7 @@ def analyze_trace(
             if not (
                 rec is not None
                 and rec.commit_ts_ms is None
-                and (kmd_fence == 0 or rec.kmd_fence_id in (0, kmd_fence))
+                and (kmd_fence == 0 or not rec.candidate_kmd_fence_ids or kmd_fence in rec.candidate_kmd_fence_ids)
             ):
                 rec = MetalCbRecord(pid=ev.pid, commit_index=ev.arg0)
                 active_cb_by_key[key] = rec
@@ -1123,7 +1449,7 @@ def analyze_trace(
             rec.is_compositor = rec.is_compositor or is_comp
             rec.is_async = rec.is_async or is_async
             if not has_exact_fence_binds:
-                _bind_cb_fence(rec, kmd_fence)
+                _add_candidate_cb_fence(rec, kmd_fence)
             cb_by_ev_seq[ev.seq] = rec
         elif ev.ev_type == EVT_M2V_ENCODE_DONE:
             is_v2 = bool(ev.cpu_flags & M2V_FLAG_SPLIT_V2)
@@ -1136,7 +1462,7 @@ def analyze_trace(
             if not (
                 rec is not None
                 and not rec.has_encode_done
-                and (kmd_fence == 0 or rec.kmd_fence_id in (0, kmd_fence))
+                and (kmd_fence == 0 or not rec.candidate_kmd_fence_ids or kmd_fence in rec.candidate_kmd_fence_ids)
             ):
                 rec = MetalCbRecord(pid=ev.pid, commit_index=ev.arg0)
                 active_cb_by_key[key] = rec
@@ -1151,7 +1477,7 @@ def analyze_trace(
                 rec.encode_cpu_ms = float(ev.aux & 0xFFFFFFFF) / 1000.0
                 rec.caller_cpu_ms = float((ev.aux >> 32) & 0xFFFFFFFF) / 1000.0
                 if not has_exact_fence_binds:
-                    _bind_cb_fence(rec, kmd_fence)
+                    _add_candidate_cb_fence(rec, kmd_fence)
             else:
                 rec.cb_lifetime_ms = _ticks_or_us_to_ms(ev, hdr.timebase_hz, hdr.gpu_clk_hz)
             cb_by_ev_seq[ev.seq] = rec
@@ -1197,7 +1523,59 @@ def analyze_trace(
     if has_exact_fence_binds:
         for rec in all_metal_cbs:
             for fid in bind_fences_by_cb.get((rec.pid, rec.commit_index), ()):
-                _bind_cb_fence(rec, fid)
+                _add_candidate_cb_fence(rec, fid)
+
+    # Strict physical CB <-> KMD fence edge admission (NEVER doubles as a warning threshold!).
+    # Require matching PID/identity, actual KMD_RB_WRITE evidence, and causal ordering
+    # (rb_write >= cb_created - CAUSAL_EDGE_TOLERANCE_MS). Impossible/unverified edges are
+    # rejected from stage attribution WITHOUT dropping valid DPU_LATCH display frames.
+    cb_fence_edges_total = 0
+    cb_fence_edges_checked = 0
+    cb_fence_edges_admitted = 0
+    cb_fence_edges_rejected = 0
+    cb_fence_rejected_reasons: Counter[str] = Counter()
+    rejected_edges_by_fence: Counter[int] = Counter()
+
+    def _admit_cb_fence_edge(rec: MetalCbRecord, fid: int) -> tuple[bool, str | None, float | None]:
+        if fid == 0:
+            return False, "missing_fence_id", None
+        if rec.commit_index == 0:
+            return False, "missing_cb_identity", None
+        rb_ev = rb_write_ev_by_fence.get(fid)
+        if rb_ev is None:
+            return False, "missing_rb_write", None
+        if rb_ev.pid == 0 or rec.pid == 0:
+            return False, "missing_pid_identity", None
+        if rb_ev.pid != rec.pid:
+            return False, "pid_mismatch", None
+        created_ts = rec.created_ts_ms()
+        if created_ts is None:
+            return False, "missing_cb_create_ts", None
+        delta_ms = rb_ev.ts_ms - created_ts
+        if delta_ms < -CAUSAL_EDGE_TOLERANCE_MS:
+            return False, "rb_before_cb_create", delta_ms
+        return True, None, delta_ms
+
+    for rec in all_metal_cbs:
+        for fid in rec.candidate_kmd_fence_ids:
+            cb_fence_edges_total += 1
+            admitted, reject_reason, delta_ms = _admit_cb_fence_edge(rec, fid)
+            if delta_ms is not None:
+                cb_fence_edges_checked += 1
+            if admitted:
+                cb_fence_edges_admitted += 1
+                if fid not in rec.kmd_fence_ids:
+                    rec.kmd_fence_ids.append(fid)
+                    if rec.kmd_fence_id == 0:
+                        rec.kmd_fence_id = fid
+                    cb_by_fence[fid].append(rec)
+            else:
+                cb_fence_edges_rejected += 1
+                reason_key = reject_reason or "unknown"
+                cb_fence_rejected_reasons[reason_key] += 1
+                rec.rejected_fence_edges.append((fid, reason_key))
+                if fid != 0:
+                    rejected_edges_by_fence[fid] += 1
 
     for rec in all_metal_cbs:
         for fid in rec.kmd_fence_ids:
@@ -1207,9 +1585,10 @@ def analyze_trace(
                     rec.is_compositor = True
                     break
 
-    # Causal CB <-> KMD Fence validation telemetry
+    # Causal CB <-> KMD Fence validation telemetry (raw candidates + strict edge admission counts)
     cb_total = len(all_metal_cbs)
-    cb_fence_bound_count = sum(1 for rec in all_metal_cbs if rec.kmd_fence_ids)
+    cb_fence_bound_count = sum(1 for rec in all_metal_cbs if rec.candidate_kmd_fence_ids)
+    cb_fence_admitted_cb_count = sum(1 for rec in all_metal_cbs if rec.kmd_fence_ids)
     cb_fence_bound_pct = round(100.0 * cb_fence_bound_count / cb_total, 2) if cb_total > 0 else 0.0
     if has_exact_fence_binds:
         binding_source = "turnip_queue_submit_exact"
@@ -1227,12 +1606,13 @@ def analyze_trace(
     for rec in all_metal_cbs:
         if len(rec.kmd_fence_ids) > 1:
             multi_fence_cb_count += 1
-        if not rec.kmd_fence_ids:
+        if not rec.candidate_kmd_fence_ids:
             continue
         rb_ts_list = [
             rb_write_ev_by_fence[fid].ts_ms
-            for fid in rec.kmd_fence_ids
+            for fid in rec.candidate_kmd_fence_ids
             if fid in rb_write_ev_by_fence
+            and (rb_write_ev_by_fence[fid].pid == 0 or rec.pid == 0 or rb_write_ev_by_fence[fid].pid == rec.pid)
         ]
         if not rb_ts_list:
             continue
@@ -1242,9 +1622,9 @@ def analyze_trace(
         cb_fence_causal_checked += 1
         earliest_rb_ts = min(rb_ts_list)
         delta_ms = earliest_rb_ts - created_ts
-        if delta_ms >= -0.05:
+        if delta_ms >= -CAUSAL_EDGE_TOLERANCE_MS:
             cb_fence_causal_ok_count += 1
-        if delta_ms < -1.0:
+        if delta_ms < -CAUSAL_MISBIND_WARN_THRESHOLD_MS:
             cb_fence_rb_before_create_1ms_count += 1
         if delta_ms < -0.01:
             cb_fence_rb_before_create_10us_count += 1
@@ -1258,6 +1638,17 @@ def analyze_trace(
         round(100.0 * cb_fence_rb_before_create_1ms_count / cb_fence_causal_checked, 2)
         if cb_fence_causal_checked > 0
         else 0.0
+    )
+    cb_fence_edges_admitted_pct = (
+        round(100.0 * cb_fence_edges_admitted / cb_fence_edges_total, 2)
+        if cb_fence_edges_total > 0
+        else 0.0
+    )
+    cb_fence_edges_unknown = (
+        cb_fence_rejected_reasons.get("missing_rb_write", 0)
+        + cb_fence_rejected_reasons.get("missing_cb_create_ts", 0)
+        + cb_fence_rejected_reasons.get("missing_pid_identity", 0)
+        + cb_fence_rejected_reasons.get("missing_cb_identity", 0)
     )
     coalesced_submit_binds = 0
     if has_exact_fence_binds:
@@ -1292,6 +1683,7 @@ def analyze_trace(
         "binding_source": binding_source,
         "cb_total": cb_total,
         "cb_fence_bound_count": cb_fence_bound_count,
+        "cb_fence_admitted_cb_count": cb_fence_admitted_cb_count,
         "cb_fence_bound_pct": cb_fence_bound_pct,
         "cb_fence_causal_checked": cb_fence_causal_checked,
         "cb_fence_causal_ok_count": cb_fence_causal_ok_count,
@@ -1299,6 +1691,18 @@ def analyze_trace(
         "cb_fence_rb_before_create_1ms_count": cb_fence_rb_before_create_1ms_count,
         "cb_fence_rb_before_create_1ms_pct": cb_fence_rb_before_create_1ms_pct,
         "cb_fence_rb_before_create_10us_count": cb_fence_rb_before_create_10us_count,
+        "cb_fence_edges_total": cb_fence_edges_total,
+        "cb_fence_edges_checked": cb_fence_edges_checked,
+        "cb_fence_edges_admitted": cb_fence_edges_admitted,
+        "cb_fence_edges_rejected": cb_fence_edges_rejected,
+        "cb_fence_edges_admitted_pct": cb_fence_edges_admitted_pct,
+        "cb_fence_edges_unknown": cb_fence_edges_unknown,
+        "cb_fence_rejected_reasons": dict(
+            sorted(cb_fence_rejected_reasons.items(), key=lambda kv: (-kv[1], kv[0]))
+        ),
+        "causal_edge_tolerance_ms": CAUSAL_EDGE_TOLERANCE_MS,
+        "causal_misbind_warn_threshold_ms": CAUSAL_MISBIND_WARN_THRESHOLD_MS,
+        "causal_misbind_warn_threshold_pct": CAUSAL_MISBIND_WARN_THRESHOLD_PCT,
         "coalesced_submit_binds": coalesced_submit_binds,
         "multi_fence_cb_count": multi_fence_cb_count,
         "causal_fence_misbind": causal_fence_misbind,
@@ -1395,19 +1799,21 @@ def analyze_trace(
 
     # -------------------------------------------------------------------------
     # Pass 1c: Parse RENDER_PASS_GPU_SPAN (18), THERMAL_SAMPLE (19) &
-    # SHADER_META (21) across the full trace (joining RP GPU spans to scenarios
-    # via kmdFenceId + ts and joining per-sig12 shader metadata).
+    # SHADER_META (21) across the full trace.
+    # Strictly scope SHADER_META lookup by (capture/session, PID, unambiguous sig12):
+    #   - NEVER cross-match another process's SHADER_META entry!
+    #   - If >=2 distinct static IR3 tuples collide on the same (pid, sig12),
+    #     mark that (pid, sig12) COLLIDED/UNKNOWN instead of picking one arbitrarily.
+    #   - Separate static IR3 metadata (STATIC_V2 = 0x0080) from per-pass flags
+    #     (RP_FLAG_PASS_FLAGS_V2 = 0x8000 on EVT_RENDER_PASS_GPU_SPAN).
     # -------------------------------------------------------------------------
-    rp_gpu_groups: dict[tuple[str, str, int, str, int], dict[str, Any]] = {}
+    rp_gpu_groups: dict[tuple[str, int, str, int, str, int], dict[str, Any]] = {}
     rp_gpu_total_ms = 0.0
     rp_gpu_span_count = 0
     shader_meta_event_count = 0
-    shader_meta_by_pid_sig_fmt: dict[tuple[int, int, int], dict[str, Any]] = {}
     shader_meta_by_pid_sig: dict[tuple[int, int], dict[str, Any]] = {}
-    shader_meta_by_comp_sig_fmt: dict[tuple[int, int], dict[str, Any]] = {}
-    shader_meta_by_comp_sig: dict[int, dict[str, Any]] = {}
-    shader_meta_by_sig_fmt: dict[tuple[int, int], dict[str, Any]] = {}
-    shader_meta_by_sig: dict[int, dict[str, Any]] = {}
+    shader_meta_identities_by_pid_sig: dict[tuple[int, int], set[tuple[Any, ...]]] = defaultdict(set)
+    shader_meta_collided_keys: set[tuple[int, int]] = set()
 
     thm_cpu_vals: list[float] = []
     thm_gpu_vals: list[float] = []
@@ -1427,44 +1833,102 @@ def analyze_trace(
             sm_fs_max_reg = ev.arg1 & 0xFF
             sm_fs_max_half_reg = (ev.arg1 >> 8) & 0xFF
             sm_fs_max_waves = (ev.arg1 >> 16) & 0xFF
-            sm_color_fmt8 = (ev.arg1 >> 24) & 0xFF
+            sm_arg1_hi8 = (ev.arg1 >> 24) & 0xFF
             sm_fs_sstall = ev.aux & 0xFFF
             sm_fs_systall = (ev.aux >> 12) & 0xFFF
             sm_pvtmem_bytes = (ev.aux >> 24) & 0xFFFF
             sm_num_samp = (ev.aux >> 40) & 0xFF
-            sm_blake3_hash16 = (ev.aux >> 48) & 0xFFFF
-            sm_entry: dict[str, Any] = {
-                "pid": ev.pid,
-                "sig12": sm_sig12,
-                "fs_instrs": sm_fs_instrs,
-                "fs_tex_cat5": sm_fs_tex_cat5,
-                "fs_max_reg": sm_fs_max_reg,
-                "fs_max_half_reg": sm_fs_max_half_reg,
-                "fs_max_waves": sm_fs_max_waves,
-                "color_fmt": sm_color_fmt8,
-                "color_fmt_name": vk_format_name(sm_color_fmt8),
-                "fs_sstall": sm_fs_sstall,
-                "fs_systall": sm_fs_systall,
-                "pvtmem_bytes": sm_pvtmem_bytes,
-                "num_samp": sm_num_samp,
-                "gmem": bool(ev.cpu_flags & SHADER_META_FLAG_GMEM),
-                "has_depth": bool(ev.cpu_flags & SHADER_META_FLAG_HAS_DEPTH),
-                "blend_en": bool(ev.cpu_flags & SHADER_META_FLAG_BLEND_EN),
-                "has_spills": bool(ev.cpu_flags & SHADER_META_FLAG_HAS_SPILLS),
-                "load_op_load": bool(ev.cpu_flags & SHADER_META_FLAG_LOAD_OP_LOAD),
-                "store_op_store": bool(ev.cpu_flags & SHADER_META_FLAG_STORE_OP_STORE),
-                "is_compute": bool(ev.cpu_flags & SHADER_META_FLAG_IS_COMPUTE),
-                "ubwc_color": bool(ev.cpu_flags & SHADER_META_FLAG_UBWC_COLOR),
-                "blake3_hash16": sm_blake3_hash16,
-                "blake3_hash16_hex": f"0x{sm_blake3_hash16:04x}",
-            }
-            shader_meta_by_pid_sig_fmt[(ev.pid, sm_sig12, sm_color_fmt8)] = sm_entry
-            shader_meta_by_pid_sig[(ev.pid, sm_sig12)] = sm_entry
-            if ev.pid != 0 and ev.pid in compositor_pids:
-                shader_meta_by_comp_sig_fmt[(sm_sig12, sm_color_fmt8)] = sm_entry
-                shader_meta_by_comp_sig[sm_sig12] = sm_entry
-            shader_meta_by_sig_fmt[(sm_sig12, sm_color_fmt8)] = sm_entry
-            shader_meta_by_sig[sm_sig12] = sm_entry
+            sm_aux_hi16 = (ev.aux >> 48) & 0xFFFF
+            sm_static_v2 = bool(ev.cpu_flags & SHADER_META_FLAG_STATIC_V2)
+            sm_has_spills = bool(ev.cpu_flags & SHADER_META_FLAG_HAS_SPILLS) or (sm_pvtmem_bytes > 0)
+            sm_is_compute = bool(ev.cpu_flags & SHADER_META_FLAG_IS_COMPUTE)
+
+            if sm_static_v2:
+                sm_hash24 = (sm_aux_hi16 << 8) | sm_arg1_hi8
+                static_identity = (
+                    sm_hash24,
+                    sm_fs_instrs,
+                    sm_fs_tex_cat5,
+                    sm_fs_max_reg,
+                    sm_fs_max_half_reg,
+                    sm_fs_max_waves,
+                    sm_fs_sstall,
+                    sm_fs_systall,
+                    sm_pvtmem_bytes,
+                    sm_num_samp,
+                    sm_is_compute,
+                    sm_has_spills,
+                )
+                sm_entry: dict[str, Any] = {
+                    "pid": ev.pid,
+                    "sig12": sm_sig12,
+                    "static_v2": True,
+                    "fs_instrs": sm_fs_instrs,
+                    "fs_tex_cat5": sm_fs_tex_cat5,
+                    "fs_max_reg": sm_fs_max_reg,
+                    "fs_max_half_reg": sm_fs_max_half_reg,
+                    "fs_max_waves": sm_fs_max_waves,
+                    "fs_sstall": sm_fs_sstall,
+                    "fs_systall": sm_fs_systall,
+                    "pvtmem_bytes": sm_pvtmem_bytes,
+                    "num_samp": sm_num_samp,
+                    "has_spills": sm_has_spills,
+                    "is_compute": sm_is_compute,
+                    "shader_hash24": sm_hash24,
+                    "shader_hash24_hex": f"0x{sm_hash24:06x}",
+                    "blake3_hash16": sm_aux_hi16,
+                    "blake3_hash16_hex": f"0x{sm_aux_hi16:04x}",
+                }
+            else:
+                static_identity = (
+                    sm_aux_hi16,
+                    sm_fs_instrs,
+                    sm_fs_tex_cat5,
+                    sm_fs_max_reg,
+                    sm_fs_max_half_reg,
+                    sm_fs_max_waves,
+                    sm_fs_sstall,
+                    sm_fs_systall,
+                    sm_pvtmem_bytes,
+                    sm_num_samp,
+                    sm_is_compute,
+                    sm_has_spills,
+                )
+                sm_entry = {
+                    "pid": ev.pid,
+                    "sig12": sm_sig12,
+                    "static_v2": False,
+                    "fs_instrs": sm_fs_instrs,
+                    "fs_tex_cat5": sm_fs_tex_cat5,
+                    "fs_max_reg": sm_fs_max_reg,
+                    "fs_max_half_reg": sm_fs_max_half_reg,
+                    "fs_max_waves": sm_fs_max_waves,
+                    "color_fmt": sm_arg1_hi8,
+                    "color_fmt_name": vk_format_name(sm_arg1_hi8),
+                    "fs_sstall": sm_fs_sstall,
+                    "fs_systall": sm_fs_systall,
+                    "pvtmem_bytes": sm_pvtmem_bytes,
+                    "num_samp": sm_num_samp,
+                    "gmem": bool(ev.cpu_flags & SHADER_META_FLAG_GMEM),
+                    "has_depth": bool(ev.cpu_flags & SHADER_META_FLAG_HAS_DEPTH),
+                    "blend_en": bool(ev.cpu_flags & SHADER_META_FLAG_BLEND_EN),
+                    "has_spills": sm_has_spills,
+                    "load_op_load": bool(ev.cpu_flags & SHADER_META_FLAG_LOAD_OP_LOAD),
+                    "store_op_store": bool(ev.cpu_flags & SHADER_META_FLAG_STORE_OP_STORE),
+                    "is_compute": sm_is_compute,
+                    "ubwc_color": bool(ev.cpu_flags & SHADER_META_FLAG_UBWC_COLOR),
+                    "blake3_hash16": sm_aux_hi16,
+                    "blake3_hash16_hex": f"0x{sm_aux_hi16:04x}",
+                }
+            if ev.pid != 0:
+                skey = (ev.pid, sm_sig12)
+                ident_set = shader_meta_identities_by_pid_sig[skey]
+                ident_set.add(static_identity)
+                if len(ident_set) >= 2:
+                    shader_meta_collided_keys.add(skey)
+                    shader_meta_by_pid_sig.pop(skey, None)
+                else:
+                    shader_meta_by_pid_sig[skey] = sm_entry
         elif ev.ev_type == EVT_RENDER_PASS_GPU_SPAN:
             w16 = (ev.arg0 >> 16) & 0xFFFF
             h16 = ev.arg0 & 0xFFFF
@@ -1487,8 +1951,10 @@ def analyze_trace(
             anchor_ts_ms = rb_ev.ts_ms if rb_ev is not None else ev.ts_ms
             rp_sid, _ = _scenario_for_ts(anchor_ts_ms, windows)
             rp_sc = scenario_name_for(rp_sid)
+            span_pid = ev.pid if ev.pid != 0 else (rb_ev.pid if rb_ev is not None else 0)
 
-            gkey = (rp_sc, dims_str, color_fmt8, mode_str, sig12)
+            has_pass_v2 = bool(ev.cpu_flags & RP_FLAG_PASS_FLAGS_V2)
+            gkey = (rp_sc, span_pid, dims_str, color_fmt8, mode_str, sig12)
             grp = rp_gpu_groups.get(gkey)
             if grp is None:
                 grp = {
@@ -1496,42 +1962,66 @@ def analyze_trace(
                     "draws_sum": 0,
                     "tiles_sum": 0,
                     "pids": Counter(),
+                    "v2_flag_spans": 0,
+                    "pass_gmem_cnt": 0,
+                    "pass_sysmem_cnt": 0,
+                    "pass_load_cnt": 0,
+                    "pass_store_cnt": 0,
+                    "pass_ubwc_cnt": 0,
+                    "pass_blend_cnt": 0,
+                    "pass_depth_cnt": 0,
                 }
                 rp_gpu_groups[gkey] = grp
             grp["gpu_ms"].append(gpu_ms)
             grp["draws_sum"] += draws12
             grp["tiles_sum"] += tiles8
-            if ev.pid != 0:
-                grp["pids"][ev.pid] += 1
-            elif rb_ev is not None and rb_ev.pid != 0:
-                grp["pids"][rb_ev.pid] += 1
+            if span_pid != 0:
+                grp["pids"][span_pid] += 1
+            if ev.cpu_flags & RP_FLAG_GMEM:
+                grp["pass_gmem_cnt"] += 1
+            if ev.cpu_flags & RP_FLAG_SYSMEM:
+                grp["pass_sysmem_cnt"] += 1
+            if ev.cpu_flags & RP_FLAG_LOAD:
+                grp["pass_load_cnt"] += 1
+            if ev.cpu_flags & RP_FLAG_STORE:
+                grp["pass_store_cnt"] += 1
+            if has_pass_v2:
+                grp["v2_flag_spans"] += 1
+                if ev.cpu_flags & RP_FLAG_UBWC_COLOR:
+                    grp["pass_ubwc_cnt"] += 1
+                if ev.cpu_flags & RP_FLAG_BLEND_EN:
+                    grp["pass_blend_cnt"] += 1
+                if ev.cpu_flags & RP_FLAG_HAS_DEPTH:
+                    grp["pass_depth_cnt"] += 1
             rp_gpu_total_ms += gpu_ms
             rp_gpu_span_count += 1
 
             span_end_ms = fence_irq_ts_resolved.get(kmd_fence, anchor_ts_ms)
-            perfetto_events.append(
-                {
-                    "name": f"RP_GPU_{dims_str}_{mode_str}_0x{sig12:03x}",
-                    "cat": "gpu_rp",
-                    "ph": "X",
-                    "pid": 3,
-                    "tid": 6,
-                    "ts": max(0.0, round((span_end_ms - gpu_ms) * 1000.0, 2)),
-                    "dur": max(1.0, round(gpu_ms * 1000.0, 2)),
-                    "args": {
-                        "scenario": rp_sc,
-                        "dims": dims_str,
-                        "color_fmt": color_fmt8,
-                        "color_fmt_name": vk_format_name(color_fmt8),
-                        "mode": mode_str,
-                        "draws": draws12,
-                        "tiles": tiles8,
-                        "pipeline_sig": f"0x{sig12:03x}",
-                        "kmd_fence_id": kmd_fence,
-                        "gpu_ms": round(gpu_ms, 4),
-                    },
-                }
-            )
+            if build_perfetto:
+                perfetto_events.append(
+                    {
+                        "name": f"RP_GPU_{dims_str}_{mode_str}_0x{sig12:03x}",
+                        "cat": "gpu_rp",
+                        "ph": "X",
+                        "pid": 3,
+                        "tid": 6,
+                        "ts": max(0.0, round((span_end_ms - gpu_ms) * 1000.0, 2)),
+                        "dur": max(1.0, round(gpu_ms * 1000.0, 2)),
+                        "args": {
+                            "scenario": rp_sc,
+                            "pid": span_pid,
+                            "dims": dims_str,
+                            "color_fmt": color_fmt8,
+                            "color_fmt_name": vk_format_name(color_fmt8),
+                            "mode": mode_str,
+                            "draws": draws12,
+                            "tiles": tiles8,
+                            "pipeline_sig": f"0x{sig12:03x}",
+                            "kmd_fence_id": kmd_fence,
+                            "gpu_ms": round(gpu_ms, 4),
+                        },
+                    }
+                )
         elif ev.ev_type == EVT_THERMAL_SAMPLE:
             thm_sample_count += 1
             cpu_dc = (ev.arg0 >> 16) & 0xFFFF
@@ -1553,47 +2043,41 @@ def analyze_trace(
                 thm_cap_samples += 1
             thm_opp_vals.append(gpu_opp)
             thm_epss_tiers[epss_tier] += 1
-            perfetto_events.append(
-                {
-                    "name": "Thermal_Temp_C",
-                    "cat": "thermal",
-                    "ph": "C",
-                    "pid": 5,
-                    "tid": 20,
-                    "ts": round(ev.ts_ms * 1000.0, 2),
-                    "args": {
-                        "cpu_c": round(cpu_dc / 10.0, 1),
-                        "gpu_c": round(gpu_dc / 10.0, 1),
-                        "peak_c": round(peak_dc / 10.0, 1),
-                        "batt_c": round(batt_dc / 10.0, 1),
-                        "cap_mask": cap_mask,
-                        "gpu_opp": gpu_opp,
-                        "epss_tier": epss_tier,
-                    },
-                }
-            )
+            if build_perfetto:
+                perfetto_events.append(
+                    {
+                        "name": "Thermal_Temp_C",
+                        "cat": "thermal",
+                        "ph": "C",
+                        "pid": 5,
+                        "tid": 20,
+                        "ts": round(ev.ts_ms * 1000.0, 2),
+                        "args": {
+                            "cpu_c": round(cpu_dc / 10.0, 1),
+                            "gpu_c": round(gpu_dc / 10.0, 1),
+                            "peak_c": round(peak_dc / 10.0, 1),
+                            "batt_c": round(batt_dc / 10.0, 1),
+                            "cap_mask": cap_mask,
+                            "gpu_opp": gpu_opp,
+                            "epss_tier": epss_tier,
+                        },
+                    }
+                )
 
-    def _resolve_shader_meta(sig12_val: int, fmt8_val: int, pid_counts: Counter[int]) -> dict[str, Any] | None:
-        comp_group_pids = [p for p, _ in pid_counts.most_common() if p != 0 and p in compositor_pids]
-        for p in comp_group_pids:
-            hit = shader_meta_by_pid_sig_fmt.get((p, sig12_val, fmt8_val)) or shader_meta_by_pid_sig.get((p, sig12_val))
-            if hit is not None:
-                return dict(hit)
-        hit = shader_meta_by_comp_sig_fmt.get((sig12_val, fmt8_val)) or shader_meta_by_comp_sig.get(sig12_val)
+    def _resolve_shader_meta_scoped(span_pid: int, sig12_val: int) -> tuple[dict[str, Any] | None, str]:
+        if span_pid == 0 or sig12_val == 0:
+            return None, "UNKNOWN"
+        skey = (span_pid, sig12_val)
+        if skey in shader_meta_collided_keys:
+            return None, "COLLIDED"
+        hit = shader_meta_by_pid_sig.get(skey)
         if hit is not None:
-            return dict(hit)
-        for p, _ in pid_counts.most_common():
-            if p == 0:
-                continue
-            hit = shader_meta_by_pid_sig_fmt.get((p, sig12_val, fmt8_val)) or shader_meta_by_pid_sig.get((p, sig12_val))
-            if hit is not None:
-                return dict(hit)
-        hit = shader_meta_by_sig_fmt.get((sig12_val, fmt8_val)) or shader_meta_by_sig.get(sig12_val)
-        return dict(hit) if hit is not None else None
+            return dict(hit), "MATCHED"
+        return None, "UNKNOWN"
 
     top_gpu_render_passes: list[dict[str, Any]] = []
     if rp_gpu_groups:
-        ranked_rp: list[tuple[float, float, int, tuple[str, str, int, str, int], dict[str, Any]]] = []
+        ranked_rp: list[tuple[float, float, int, tuple[str, int, str, int, str, int], dict[str, Any]]] = []
         for gkey, grp in rp_gpu_groups.items():
             vals = grp["gpu_ms"]
             tot_ms = sum(vals)
@@ -1601,14 +2085,55 @@ def analyze_trace(
             ranked_rp.append((tot_ms, max_ms, len(vals), gkey, grp))
         ranked_rp.sort(key=lambda item: (-item[0], -item[1], -item[2], item[3]))
         for rank_idx, (tot_ms, max_ms, cnt, gkey, grp) in enumerate(ranked_rp[:20], start=1):
-            rp_sc, dims_str, color_fmt8, mode_str, sig12 = gkey
+            rp_sc, span_pid, dims_str, color_fmt8, mode_str, sig12 = gkey
             s_vals = sorted(grp["gpu_ms"])
             share_pct = (100.0 * tot_ms / rp_gpu_total_ms) if rp_gpu_total_ms > 0.0 else 0.0
-            sm = _resolve_shader_meta(sig12, color_fmt8, grp["pids"])
+            sm, sm_status = _resolve_shader_meta_scoped(span_pid, sig12)
+            has_v2_pass_flags = grp["v2_flag_spans"] > 0
+            if has_v2_pass_flags:
+                pass_flags: dict[str, Any] = {
+                    "source": "RP_GPU_SPAN_V2",
+                    "gmem": grp["pass_gmem_cnt"] > 0,
+                    "sysmem": grp["pass_sysmem_cnt"] > 0,
+                    "load_op_load": grp["pass_load_cnt"] > 0,
+                    "store_op_store": grp["pass_store_cnt"] > 0,
+                    "ubwc_color": grp["pass_ubwc_cnt"] > 0,
+                    "blend_en": grp["pass_blend_cnt"] > 0,
+                    "has_depth": grp["pass_depth_cnt"] > 0,
+                    "color_fmt": color_fmt8,
+                    "color_fmt_name": vk_format_name(color_fmt8),
+                }
+            elif sm is not None and not sm.get("static_v2", False):
+                pass_flags = {
+                    "source": "SHADER_META_LEGACY",
+                    "gmem": grp["pass_gmem_cnt"] > 0 or bool(sm.get("gmem")),
+                    "sysmem": grp["pass_sysmem_cnt"] > 0,
+                    "load_op_load": grp["pass_load_cnt"] > 0 or bool(sm.get("load_op_load")),
+                    "store_op_store": grp["pass_store_cnt"] > 0 or bool(sm.get("store_op_store")),
+                    "ubwc_color": bool(sm.get("ubwc_color")),
+                    "blend_en": bool(sm.get("blend_en")),
+                    "has_depth": bool(sm.get("has_depth")),
+                    "color_fmt": color_fmt8,
+                    "color_fmt_name": vk_format_name(color_fmt8),
+                }
+            else:
+                pass_flags = {
+                    "source": "RP_GPU_SPAN_LEGACY",
+                    "gmem": grp["pass_gmem_cnt"] > 0,
+                    "sysmem": grp["pass_sysmem_cnt"] > 0,
+                    "load_op_load": grp["pass_load_cnt"] > 0,
+                    "store_op_store": grp["pass_store_cnt"] > 0,
+                    "ubwc_color": False,
+                    "blend_en": False,
+                    "has_depth": False,
+                    "color_fmt": color_fmt8,
+                    "color_fmt_name": vk_format_name(color_fmt8),
+                }
             top_gpu_render_passes.append(
                 {
                     "rank": rank_idx,
                     "scenario": rp_sc,
+                    "pid": span_pid,
                     "dims": dims_str,
                     "color_fmt": color_fmt8,
                     "color_fmt_name": vk_format_name(color_fmt8),
@@ -1624,6 +2149,8 @@ def analyze_trace(
                     "max_gpu_ms": round(max_ms, 4),
                     "avg_draws": round(grp["draws_sum"] / float(cnt), 2),
                     "avg_tiles": round(grp["tiles_sum"] / float(cnt), 2),
+                    "pass_flags": pass_flags,
+                    "shader_meta_status": sm_status,
                     "shader_meta": sm,
                 }
             )
@@ -1675,25 +2202,26 @@ def analyze_trace(
             _record_stage(f_sc, "kmd_queue_wait_ms", kmd_qwait_by_fence[fence_id])
 
         end_ts_ms = fence_irq_ts_resolved.get(fence_id, gex_ev.ts_ms)
-        perfetto_events.append(
-            {
-                "name": f"GPU_EXEC#{fence_id}",
-                "cat": "gpu",
-                "ph": "X",
-                "pid": 3,
-                "tid": 4,
-                "ts": max(0.0, round((end_ts_ms - exec_ms) * 1000.0, 2)),
-                "dur": max(1.0, round(exec_ms * 1000.0, 2)),
-                "args": {
-                    "pid": gex_ev.pid,
-                    "fence_id": fence_id,
-                    "exec_ms": round(exec_ms, 3),
-                    "kmd_sw_wait_ms": round(kmd_sw_wait_by_fence.get(fence_id, 0.0), 3),
-                    "gpu_rb_queue_wait_ms": round(gpu_rb_qwait_by_fence.get(fence_id, 0.0), 3),
-                    "queue_wait_ms": round(kmd_qwait_by_fence.get(fence_id, 0.0), 3),
-                },
-            }
-        )
+        if build_perfetto:
+            perfetto_events.append(
+                {
+                    "name": f"GPU_EXEC#{fence_id}",
+                    "cat": "gpu",
+                    "ph": "X",
+                    "pid": 3,
+                    "tid": 4,
+                    "ts": max(0.0, round((end_ts_ms - exec_ms) * 1000.0, 2)),
+                    "dur": max(1.0, round(exec_ms * 1000.0, 2)),
+                    "args": {
+                        "pid": gex_ev.pid,
+                        "fence_id": fence_id,
+                        "exec_ms": round(exec_ms, 3),
+                        "kmd_sw_wait_ms": round(kmd_sw_wait_by_fence.get(fence_id, 0.0), 3),
+                        "gpu_rb_queue_wait_ms": round(gpu_rb_qwait_by_fence.get(fence_id, 0.0), 3),
+                        "queue_wait_ms": round(kmd_qwait_by_fence.get(fence_id, 0.0), 3),
+                    },
+                }
+            )
 
     # -------------------------------------------------------------------------
     # Pass 2: Walk timeline for non-fence events, CPU/OPP histograms & frames.
@@ -1712,6 +2240,18 @@ def analyze_trace(
     prev_was_in_gesture = False
     touches_since_prev_frame = 0
     active_touches_since_prev_frame = 0
+    prev_contact_xy: tuple[int, int] | None = None
+    prev_touch_win_idx: int = -2
+    contact_stationary_streak = 0
+    last_move_was_stationary = False
+    win_touch_down_count = 0
+    win_touch_release_count = 0
+    win_touch_move_count = 0
+    win_touch_moving_moves = 0
+    win_touch_stationary_moves = 0
+    win_touch_displacement_px = 0.0
+    win_first_touch_ts_ms: float | None = None
+    win_last_touch_ts_ms: float | None = None
 
     # Accumulators within current frame window (reset after each frame boundary)
     win_fences: list[int] = []
@@ -1744,63 +2284,135 @@ def analyze_trace(
         ts_us = round(ev.ts_ms * 1000.0, 2)
 
         if ev.ev_type == EVT_TOUCH_REPORT:
+            if win_idx != prev_touch_win_idx:
+                prev_contact_xy = None
+                contact_stationary_streak = 0
+                last_move_was_stationary = False
+                prev_touch_win_idx = win_idx
+            has_xy = ev.arg0 != 0
+            tx = (ev.arg0 >> 16) & 0xFFFF
+            ty = ev.arg0 & 0xFFFF
+            if win_first_touch_ts_ms is None:
+                win_first_touch_ts_ms = ev.ts_ms
+            win_last_touch_ts_ms = ev.ts_ms
             if ev.arg1 != 0:
                 act_cnt = (ev.arg1 >> 16) & 0xFF
+                touch_st = (ev.arg1 >> 8) & 0xFF
                 if act_cnt > 0:
+                    is_down_ev = (touch_st == 1) or (not finger_down)
                     if not finger_down:
                         if new_down_in_gap_ts_ms is None:
                             new_down_in_gap_ts_ms = ev.ts_ms
                     finger_down = True
                     active_touches_since_prev_frame += 1
+                    if is_down_ev:
+                        win_touch_down_count += 1
+                        prev_contact_xy = (tx, ty) if has_xy else None
+                        contact_stationary_streak = 0
+                        last_move_was_stationary = False
+                    else:
+                        win_touch_move_count += 1
+                        if has_xy and prev_contact_xy is not None:
+                            dx = tx - prev_contact_xy[0]
+                            dy = ty - prev_contact_xy[1]
+                            if dx == 0 and dy == 0:
+                                win_touch_stationary_moves += 1
+                                contact_stationary_streak += 1
+                                last_move_was_stationary = True
+                            else:
+                                win_touch_moving_moves += 1
+                                win_touch_displacement_px += math.hypot(dx, dy)
+                                contact_stationary_streak = 0
+                                last_move_was_stationary = False
+                            prev_contact_xy = (tx, ty)
+                        else:
+                            win_touch_moving_moves += 1
+                            contact_stationary_streak = 0
+                            last_move_was_stationary = False
+                            if has_xy:
+                                prev_contact_xy = (tx, ty)
                 else:
                     if finger_down:
                         last_touch_up_ts_ms = ev.ts_ms
                         if first_lift_in_gap_ts_ms is None:
                             first_lift_in_gap_ts_ms = ev.ts_ms
                     finger_down = False
+                    win_touch_release_count += 1
+                    prev_contact_xy = None
+                    contact_stationary_streak = 0
+                    last_move_was_stationary = False
             else:
                 # Untagged synthetic touch report: treat as active contact
+                was_down = finger_down
                 if not finger_down:
                     if new_down_in_gap_ts_ms is None:
                         new_down_in_gap_ts_ms = ev.ts_ms
                 finger_down = True
                 active_touches_since_prev_frame += 1
+                if not was_down:
+                    win_touch_down_count += 1
+                    prev_contact_xy = (tx, ty) if has_xy else None
+                    contact_stationary_streak = 0
+                    last_move_was_stationary = False
+                else:
+                    win_touch_move_count += 1
+                    if has_xy and prev_contact_xy is not None:
+                        dx = tx - prev_contact_xy[0]
+                        dy = ty - prev_contact_xy[1]
+                        if dx == 0 and dy == 0:
+                            win_touch_stationary_moves += 1
+                            contact_stationary_streak += 1
+                            last_move_was_stationary = True
+                        else:
+                            win_touch_moving_moves += 1
+                            win_touch_displacement_px += math.hypot(dx, dy)
+                            contact_stationary_streak = 0
+                            last_move_was_stationary = False
+                        prev_contact_xy = (tx, ty)
+                    else:
+                        win_touch_moving_moves += 1
+                        contact_stationary_streak = 0
+                        last_move_was_stationary = False
+                        if has_xy:
+                            prev_contact_xy = (tx, ty)
             last_touch_ts_ms = ev.ts_ms
             touches_since_prev_frame += 1
-            perfetto_events.append(
-                {
-                    "name": "TOUCH_REPORT",
-                    "cat": "input",
-                    "ph": "i",
-                    "s": "t",
-                    "pid": 1,
-                    "tid": 1,
-                    "ts": ts_us,
-                    "args": {"arg0": ev.arg0, "arg1": ev.arg1},
-                }
-            )
+            if build_perfetto:
+                perfetto_events.append(
+                    {
+                        "name": "TOUCH_REPORT",
+                        "cat": "input",
+                        "ph": "i",
+                        "s": "t",
+                        "pid": 1,
+                        "tid": 1,
+                        "ts": ts_us,
+                        "args": {"arg0": ev.arg0, "arg1": ev.arg1},
+                    }
+                )
         elif ev.ev_type == EVT_HID_DISPATCH:
             hid_dur_ms = _ticks_or_us_to_ms(ev, hdr.timebase_hz, hdr.gpu_clk_hz)
             if hid_dur_ms > 0.0:
                 _record_stage(sc_name, "hid_dispatch_ms", hid_dur_ms)
             last_hid_dispatch_ts_ms = ev.ts_ms
             last_hid_dispatch_win_idx = win_idx
-            perfetto_events.append(
-                {
-                    "name": "HID_DISPATCH",
-                    "cat": "input",
-                    "ph": "i",
-                    "s": "t",
-                    "pid": 1,
-                    "tid": 2,
-                    "ts": ts_us,
-                    "args": {
-                        "arg0": ev.arg0,
-                        "arg1": ev.arg1,
-                        "dur_ms": round(hid_dur_ms, 3),
-                    },
-                }
-            )
+            if build_perfetto:
+                perfetto_events.append(
+                    {
+                        "name": "HID_DISPATCH",
+                        "cat": "input",
+                        "ph": "i",
+                        "s": "t",
+                        "pid": 1,
+                        "tid": 2,
+                        "ts": ts_us,
+                        "args": {
+                            "arg0": ev.arg0,
+                            "arg1": ev.arg1,
+                            "dur_ms": round(hid_dur_ms, 3),
+                        },
+                    }
+                )
         elif ev.ev_type == EVT_METAL_COMMIT:
             is_comp_commit = _is_comp_metal(ev) or (not compositor_pids and not any_compositor_cb)
             if (
@@ -1813,24 +2425,25 @@ def analyze_trace(
                     _record_stage(sc_name, "hid_to_metal_ms", h2m_ms)
                     win_hid_to_metal.append(h2m_ms)
                 last_hid_dispatch_ts_ms = None
-            perfetto_events.append(
-                {
-                    "name": "METAL_COMMIT",
-                    "cat": "metal",
-                    "ph": "i",
-                    "s": "t",
-                    "pid": 2,
-                    "tid": max(1, ev.pid),
-                    "ts": ts_us,
-                    "args": {
-                        "pid": ev.pid,
-                        "cmdbuf": ev.arg0,
-                        "surface": ev.arg1,
-                        "kmd_fence_id": (ev.aux >> 32) & 0xFFFFFFFF,
-                        "compositor": _is_comp_metal(ev),
-                    },
-                }
-            )
+            if build_perfetto:
+                perfetto_events.append(
+                    {
+                        "name": "METAL_COMMIT",
+                        "cat": "metal",
+                        "ph": "i",
+                        "s": "t",
+                        "pid": 2,
+                        "tid": max(1, ev.pid),
+                        "ts": ts_us,
+                        "args": {
+                            "pid": ev.pid,
+                            "cmdbuf": ev.arg0,
+                            "surface": ev.arg1,
+                            "kmd_fence_id": (ev.aux >> 32) & 0xFFFFFFFF,
+                            "compositor": _is_comp_metal(ev),
+                        },
+                    }
+                )
         elif ev.ev_type == EVT_METAL_WUS_WAIT:
             wus_ms = _ticks_or_us_to_ms(ev, hdr.timebase_hz, hdr.gpu_clk_hz)
             wus_is_comp = _is_comp_metal(ev)
@@ -1839,153 +2452,157 @@ def analyze_trace(
                 if wus_is_comp or (not compositor_pids and not any_compositor_cb):
                     _record_stage(sc_name, "wus_wait_ms", wus_ms)
                 win_wus_events.append((ev.pid, wus_commit16, wus_is_comp, wus_ms))
-                perfetto_events.append(
-                    {
-                        "name": "METAL_WUS_WAIT",
-                        "cat": "metal",
-                        "ph": "X",
-                        "pid": 2,
-                        "tid": max(1, ev.pid),
-                        "ts": max(0.0, round(ts_us - wus_ms * 1000.0, 2)),
-                        "dur": round(wus_ms * 1000.0, 2),
-                        "args": {
-                            "pid": ev.pid,
-                            "reason": ev.arg0 & 0xFF,
-                            "action": (ev.arg0 >> 8) & 0xFF,
-                            "commit_index_low16": wus_commit16,
-                            "compositor": wus_is_comp,
-                            "wait_ms": round(wus_ms, 3),
-                        },
-                    }
-                )
+                if build_perfetto:
+                    perfetto_events.append(
+                        {
+                            "name": "METAL_WUS_WAIT",
+                            "cat": "metal",
+                            "ph": "X",
+                            "pid": 2,
+                            "tid": max(1, ev.pid),
+                            "ts": max(0.0, round(ts_us - wus_ms * 1000.0, 2)),
+                            "dur": round(wus_ms * 1000.0, 2),
+                            "args": {
+                                "pid": ev.pid,
+                                "reason": ev.arg0 & 0xFF,
+                                "action": (ev.arg0 >> 8) & 0xFF,
+                                "commit_index_low16": wus_commit16,
+                                "compositor": wus_is_comp,
+                                "wait_ms": round(wus_ms, 3),
+                            },
+                        }
+                    )
         elif ev.ev_type == EVT_M2V_ENCODE_DONE:
             rec = cb_by_ev_seq.get(ev.seq)
-            if rec is not None and not rec.kmd_fence_ids and id(rec) not in win_fallback_cb_ids:
+            if rec is not None and not rec.candidate_kmd_fence_ids and id(rec) not in win_fallback_cb_ids:
                 win_fallback_cb_ids.add(id(rec))
                 win_fallback_cbs.append(rec)
             is_v2 = bool(ev.cpu_flags & M2V_FLAG_SPLIT_V2)
-            if is_v2:
-                enc_cpu_ms = float(ev.aux & 0xFFFFFFFF) / 1000.0
-                caller_cpu_ms = float((ev.aux >> 32) & 0xFFFFFFFF) / 1000.0
-                is_async_ev = bool(ev.cpu_flags & M2V_FLAG_ASYNC_ENC)
-                tot_cpu_ms = max(enc_cpu_ms, caller_cpu_ms) if is_async_ev else (enc_cpu_ms + caller_cpu_ms)
-                if tot_cpu_ms > 0.0:
-                    perfetto_events.append(
-                        {
-                            "name": "M2V_ENCODE_CPU",
-                            "cat": "metal",
-                            "ph": "X",
-                            "pid": 2,
-                            "tid": max(1, ev.pid),
-                            "ts": max(0.0, round(ts_us - tot_cpu_ms * 1000.0, 2)),
-                            "dur": round(tot_cpu_ms * 1000.0, 2),
-                            "args": {
-                                "pid": ev.pid,
-                                "commit_index": ev.arg0,
-                                "kmd_fence_id": rec.kmd_fence_id if rec is not None else ev.arg1,
-                                "encode_cpu_ms": round(enc_cpu_ms, 3),
-                                "caller_cpu_ms": round(caller_cpu_ms, 3),
-                                "critical_cpu_ms": round(tot_cpu_ms, 3),
-                                "true_thread_cpu": bool(ev.cpu_flags & M2V_FLAG_TRUE_THREAD_CPU),
-                                "compositor": _is_comp_metal(ev),
-                                "async": is_async_ev,
-                            },
-                        }
-                    )
-            else:
-                life_ms = _ticks_or_us_to_ms(ev, hdr.timebase_hz, hdr.gpu_clk_hz)
-                if life_ms > 0.0:
-                    perfetto_events.append(
-                        {
-                            "name": "M2V_CB_LIFETIME_LEGACY",
-                            "cat": "metal",
-                            "ph": "X",
-                            "pid": 2,
-                            "tid": max(1, ev.pid),
-                            "ts": max(0.0, round(ts_us - life_ms * 1000.0, 2)),
-                            "dur": round(life_ms * 1000.0, 2),
-                            "args": {
-                                "pid": ev.pid,
-                                "commit_index": ev.arg0,
-                                "legacy_unsplit": True,
-                                "cb_lifetime_ms": round(life_ms, 3),
-                            },
-                        }
-                    )
+            if build_perfetto:
+                if is_v2:
+                    enc_cpu_ms = float(ev.aux & 0xFFFFFFFF) / 1000.0
+                    caller_cpu_ms = float((ev.aux >> 32) & 0xFFFFFFFF) / 1000.0
+                    is_async_ev = bool(ev.cpu_flags & M2V_FLAG_ASYNC_ENC)
+                    tot_cpu_ms = max(enc_cpu_ms, caller_cpu_ms) if is_async_ev else (enc_cpu_ms + caller_cpu_ms)
+                    if tot_cpu_ms > 0.0:
+                        perfetto_events.append(
+                            {
+                                "name": "M2V_ENCODE_CPU",
+                                "cat": "metal",
+                                "ph": "X",
+                                "pid": 2,
+                                "tid": max(1, ev.pid),
+                                "ts": max(0.0, round(ts_us - tot_cpu_ms * 1000.0, 2)),
+                                "dur": round(tot_cpu_ms * 1000.0, 2),
+                                "args": {
+                                    "pid": ev.pid,
+                                    "commit_index": ev.arg0,
+                                    "kmd_fence_id": rec.kmd_fence_id if rec is not None else ev.arg1,
+                                    "encode_cpu_ms": round(enc_cpu_ms, 3),
+                                    "caller_cpu_ms": round(caller_cpu_ms, 3),
+                                    "critical_cpu_ms": round(tot_cpu_ms, 3),
+                                    "true_thread_cpu": bool(ev.cpu_flags & M2V_FLAG_TRUE_THREAD_CPU),
+                                    "compositor": _is_comp_metal(ev),
+                                    "async": is_async_ev,
+                                },
+                            }
+                        )
+                else:
+                    life_ms = _ticks_or_us_to_ms(ev, hdr.timebase_hz, hdr.gpu_clk_hz)
+                    if life_ms > 0.0:
+                        perfetto_events.append(
+                            {
+                                "name": "M2V_CB_LIFETIME_LEGACY",
+                                "cat": "metal",
+                                "ph": "X",
+                                "pid": 2,
+                                "tid": max(1, ev.pid),
+                                "ts": max(0.0, round(ts_us - life_ms * 1000.0, 2)),
+                                "dur": round(life_ms * 1000.0, 2),
+                                "args": {
+                                    "pid": ev.pid,
+                                    "commit_index": ev.arg0,
+                                    "legacy_unsplit": True,
+                                    "cb_lifetime_ms": round(life_ms, 3),
+                                },
+                            }
+                        )
         elif ev.ev_type == EVT_METAL_CPU_DETAIL:
             rec = cb_by_ev_seq.get(ev.seq)
-            if rec is not None and not rec.kmd_fence_ids and id(rec) not in win_fallback_cb_ids:
+            if rec is not None and not rec.candidate_kmd_fence_ids and id(rec) not in win_fallback_cb_ids:
                 win_fallback_cb_ids.add(id(rec))
                 win_fallback_cbs.append(rec)
-            if ev.cpu_flags & M2V_FLAG_WALL_DETAIL:
-                caller_wall_ms = float(ev.arg1) / 1000.0
-                enc_wall_ms = float(ev.aux & 0xFFFFFFFF) / 1000.0
-                preempt_ms = float((ev.aux >> 32) & 0xFFFFFFFF) / 1000.0
-                if preempt_ms > 0.0:
-                    perfetto_events.append(
-                        {
-                            "name": "METAL_CALLER_PREEMPT_OR_WAIT",
-                            "cat": "metal",
-                            "ph": "X",
-                            "pid": 2,
-                            "tid": max(1, ev.pid),
-                            "ts": max(0.0, round(ts_us - preempt_ms * 1000.0, 2)),
-                            "dur": round(preempt_ms * 1000.0, 2),
-                            "args": {
-                                "pid": ev.pid,
-                                "commit_index": ev.arg0,
-                                "caller_wall_ms": round(caller_wall_ms, 3),
-                                "encode_wall_ms": round(enc_wall_ms, 3),
-                                "caller_preempt_or_wait_ms": round(preempt_ms, 3),
-                                "compositor": _is_comp_metal(ev),
-                            },
-                        }
-                    )
-            else:
-                qwait_ms = float(ev.aux & 0xFFFFFFFF) / 1000.0
-                commit_wall_ms = float((ev.aux >> 32) & 0xFFFFFFFF) / 1000.0
-                cb_life_ms = float(ev.arg1) / 1000.0
-                if qwait_ms > 0.0:
-                    perfetto_events.append(
-                        {
-                            "name": "METAL_ENCODE_QUEUE_WAIT",
-                            "cat": "metal",
-                            "ph": "X",
-                            "pid": 2,
-                            "tid": max(1, ev.pid),
-                            "ts": max(0.0, round(ts_us - qwait_ms * 1000.0, 2)),
-                            "dur": round(qwait_ms * 1000.0, 2),
-                            "args": {
-                                "pid": ev.pid,
-                                "commit_index": ev.arg0,
-                                "cb_lifetime_ms": round(cb_life_ms, 3),
-                                "queue_wait_ms": round(qwait_ms, 3),
-                                "commit_wall_ms": round(commit_wall_ms, 3),
-                                "compositor": _is_comp_metal(ev),
-                            },
-                        }
-                    )
+            if build_perfetto:
+                if ev.cpu_flags & M2V_FLAG_WALL_DETAIL:
+                    caller_wall_ms = float(ev.arg1) / 1000.0
+                    enc_wall_ms = float(ev.aux & 0xFFFFFFFF) / 1000.0
+                    preempt_ms = float((ev.aux >> 32) & 0xFFFFFFFF) / 1000.0
+                    if preempt_ms > 0.0:
+                        perfetto_events.append(
+                            {
+                                "name": "METAL_CALLER_PREEMPT_OR_WAIT",
+                                "cat": "metal",
+                                "ph": "X",
+                                "pid": 2,
+                                "tid": max(1, ev.pid),
+                                "ts": max(0.0, round(ts_us - preempt_ms * 1000.0, 2)),
+                                "dur": round(preempt_ms * 1000.0, 2),
+                                "args": {
+                                    "pid": ev.pid,
+                                    "commit_index": ev.arg0,
+                                    "caller_wall_ms": round(caller_wall_ms, 3),
+                                    "encode_wall_ms": round(enc_wall_ms, 3),
+                                    "caller_preempt_or_wait_ms": round(preempt_ms, 3),
+                                    "compositor": _is_comp_metal(ev),
+                                },
+                            }
+                        )
+                else:
+                    qwait_ms = float(ev.aux & 0xFFFFFFFF) / 1000.0
+                    commit_wall_ms = float((ev.aux >> 32) & 0xFFFFFFFF) / 1000.0
+                    cb_life_ms = float(ev.arg1) / 1000.0
+                    if qwait_ms > 0.0:
+                        perfetto_events.append(
+                            {
+                                "name": "METAL_ENCODE_QUEUE_WAIT",
+                                "cat": "metal",
+                                "ph": "X",
+                                "pid": 2,
+                                "tid": max(1, ev.pid),
+                                "ts": max(0.0, round(ts_us - qwait_ms * 1000.0, 2)),
+                                "dur": round(qwait_ms * 1000.0, 2),
+                                "args": {
+                                    "pid": ev.pid,
+                                    "commit_index": ev.arg0,
+                                    "cb_lifetime_ms": round(cb_life_ms, 3),
+                                    "queue_wait_ms": round(qwait_ms, 3),
+                                    "commit_wall_ms": round(commit_wall_ms, 3),
+                                    "compositor": _is_comp_metal(ev),
+                                },
+                            }
+                        )
         elif ev.ev_type == EVT_METAL_CB_FENCE_BIND:
-            perfetto_events.append(
-                {
-                    "name": "METAL_CB_FENCE_BIND",
-                    "cat": "metal",
-                    "ph": "i",
-                    "s": "t",
-                    "pid": 2,
-                    "tid": max(1, ev.pid),
-                    "ts": ts_us,
-                    "args": {
-                        "pid": ev.pid,
-                        "metal_cb_id": ev.arg0,
-                        "kmd_fence_id": ev.arg1,
-                        "coalesced": bool(ev.cpu_flags & BIND_FLAG_COALESCED),
-                        "vk_cmdbuf_count": ev.aux & 0xFFFFFFFF,
-                        "cb_idx_in_submit": (ev.aux >> 32) & 0xFFFF,
-                        "unique_cb_count_in_submit": (ev.aux >> 48) & 0xFFFF,
-                    },
-                }
-            )
+            if build_perfetto:
+                perfetto_events.append(
+                    {
+                        "name": "METAL_CB_FENCE_BIND",
+                        "cat": "metal",
+                        "ph": "i",
+                        "s": "t",
+                        "pid": 2,
+                        "tid": max(1, ev.pid),
+                        "ts": ts_us,
+                        "args": {
+                            "pid": ev.pid,
+                            "metal_cb_id": ev.arg0,
+                            "kmd_fence_id": ev.arg1,
+                            "coalesced": bool(ev.cpu_flags & BIND_FLAG_COALESCED),
+                            "vk_cmdbuf_count": ev.aux & 0xFFFFFFFF,
+                            "cb_idx_in_submit": (ev.aux >> 32) & 0xFFFF,
+                            "unique_cb_count_in_submit": (ev.aux >> 48) & 0xFFFF,
+                        },
+                    }
+                )
         elif ev.ev_type == EVT_KMD_SUBMIT_ENTER:
             cpu_id = ev.cpu_flags & 0xF
             is_comp = bool((ev.arg0 >> 16) & 1) or bool(ev.cpu_flags & 0x100)
@@ -1993,27 +2610,28 @@ def analyze_trace(
             target_map["__OVERALL__"][cpu_id] += 1
             if sc_name != "__OVERALL__":
                 target_map[sc_name][cpu_id] += 1
-            perfetto_events.append(
-                {
-                    "name": "KMD_QueueDepth",
-                    "cat": "kmd",
-                    "ph": "C",
-                    "pid": 3,
-                    "tid": 1,
-                    "ts": ts_us,
-                    "args": {
-                        "total_depth": ev.arg1,
-                        "sw_pending": ev.aux >> 32,
-                        "rb0_inflight": ev.aux & 0xFFFFFFFF,
-                    },
-                }
-            )
+            if build_perfetto:
+                perfetto_events.append(
+                    {
+                        "name": "KMD_QueueDepth",
+                        "cat": "kmd",
+                        "ph": "C",
+                        "pid": 3,
+                        "tid": 1,
+                        "ts": ts_us,
+                        "args": {
+                            "total_depth": ev.arg1,
+                            "sw_pending": ev.aux >> 32,
+                            "rb0_inflight": ev.aux & 0xFFFFFFFF,
+                        },
+                    }
+                )
         elif ev.ev_type == EVT_KMD_LOCK_ACQUIRED:
             lock_ms = _ticks_or_us_to_ms(ev, hdr.timebase_hz, hdr.gpu_clk_hz)
             _record_stage(sc_name, "kmd_lock_wait_ms", lock_ms)
             lock_is_comp = bool(ev.cpu_flags & 0x100) or (ev.pid != 0 and ev.pid in compositor_pids)
             win_kmd_lock_events.append((ev.pid, lock_is_comp, lock_ms))
-            if lock_ms > 0.0:
+            if build_perfetto and lock_ms > 0.0:
                 perfetto_events.append(
                     {
                         "name": "KMD_LOCK_WAIT",
@@ -2041,25 +2659,26 @@ def analyze_trace(
                 win_kmd_sw_wait.append(kmd_sw_wait_by_fence[fence_id])
             if fence_id in gpu_rb_qwait_by_fence:
                 win_gpu_rb_qwait.append(gpu_rb_qwait_by_fence[fence_id])
-            perfetto_events.append(
-                {
-                    "name": "KMD_RB_WRITE",
-                    "cat": "kmd",
-                    "ph": "i",
-                    "s": "t",
-                    "pid": 3,
-                    "tid": 3,
-                    "ts": ts_us,
-                    "args": {
-                        "pid": ev.pid,
-                        "fence_id": fence_id,
-                        "ib_count": ev.arg1 & 0xFFFF,
-                        "gpu_opp": gpu_opp,
-                        "dwords": ev.aux >> 32,
-                        "preceding_pid": ev.aux & 0xFFFFFFFF,
-                    },
-                }
-            )
+            if build_perfetto:
+                perfetto_events.append(
+                    {
+                        "name": "KMD_RB_WRITE",
+                        "cat": "kmd",
+                        "ph": "i",
+                        "s": "t",
+                        "pid": 3,
+                        "tid": 3,
+                        "ts": ts_us,
+                        "args": {
+                            "pid": ev.pid,
+                            "fence_id": fence_id,
+                            "ib_count": ev.arg1 & 0xFFFF,
+                            "gpu_opp": gpu_opp,
+                            "dwords": ev.aux >> 32,
+                            "preceding_pid": ev.aux & 0xFFFFFFFF,
+                        },
+                    }
+                )
         elif ev.ev_type in (EVT_GPU_EXEC_SPAN, EVT_RENDER_PASS_GPU_SPAN, EVT_THERMAL_SAMPLE, EVT_SHADER_META):
             # Handled in Pass 1 (anchored to submit/completion timestamps).
             pass
@@ -2067,43 +2686,45 @@ def analyze_trace(
             irq_ms = _ticks_or_us_to_ms(ev, hdr.timebase_hz, hdr.gpu_clk_hz)
             _record_stage(sc_name, "fence_irq_delay_ms", irq_ms)
             win_irq_delay.append(irq_ms)
-            perfetto_events.append(
-                {
-                    "name": "FENCE_IRQ",
-                    "cat": "kmd",
-                    "ph": "i",
-                    "s": "t",
-                    "pid": 3,
-                    "tid": 5,
-                    "ts": ts_us,
-                    "args": {"fence_id": ev.arg0, "irq_delay_ms": round(irq_ms, 3)},
-                }
-            )
+            if build_perfetto:
+                perfetto_events.append(
+                    {
+                        "name": "FENCE_IRQ",
+                        "cat": "kmd",
+                        "ph": "i",
+                        "s": "t",
+                        "pid": 3,
+                        "tid": 5,
+                        "ts": ts_us,
+                        "args": {"fence_id": ev.arg0, "irq_delay_ms": round(irq_ms, 3)},
+                    }
+                )
         elif ev.ev_type == EVT_DPU_VALIDATE:
             swap_id = ev.arg0
             surf_id = (ev.aux >> 32) & 0xFFFFFFFF
             if surf_id == 0:
                 surf_id = ev.arg1
             surface_by_swap[swap_id] = surf_id
-            perfetto_events.append(
-                {
-                    "name": "DPU_VALIDATE",
-                    "cat": "dpu",
-                    "ph": "i",
-                    "s": "t",
-                    "pid": 4,
-                    "tid": 1,
-                    "ts": ts_us,
-                    "args": {
-                        "swap_id": swap_id,
-                        "val_floor_fence": ev.arg1,
-                        "surface_id": surf_id,
-                        "dpu_frame": (ev.aux >> 16) & 0xFFFF,
-                        "scanline": ev.aux & 0xFFFF,
-                        "accepted": bool(ev.cpu_flags & 0x100),
-                    },
-                }
-            )
+            if build_perfetto:
+                perfetto_events.append(
+                    {
+                        "name": "DPU_VALIDATE",
+                        "cat": "dpu",
+                        "ph": "i",
+                        "s": "t",
+                        "pid": 4,
+                        "tid": 1,
+                        "ts": ts_us,
+                        "args": {
+                            "swap_id": swap_id,
+                            "val_floor_fence": ev.arg1,
+                            "surface_id": surf_id,
+                            "dpu_frame": (ev.aux >> 16) & 0xFFFF,
+                            "scanline": ev.aux & 0xFFFF,
+                            "accepted": bool(ev.cpu_flags & 0x100),
+                        },
+                    }
+                )
         elif ev.ev_type == EVT_DPU_FLIP_SUBMIT:
             swap_id = ev.arg0
             fence_id = ev.arg1
@@ -2111,49 +2732,51 @@ def analyze_trace(
             gpu_wait_us = ev.aux & 0xFFFFFFFF
             flip_submit_by_swap[swap_id] = (ev.ts_ms, fence_id, surface_id)
             last_flip_submit = (ev.ts_ms, fence_id, surface_id)
-            perfetto_events.append(
-                {
-                    "name": "DPU_FLIP_SUBMIT",
-                    "cat": "dpu",
-                    "ph": "i",
-                    "s": "t",
-                    "pid": 4,
-                    "tid": 2,
-                    "ts": ts_us,
-                    "args": {
-                        "swap_id": swap_id,
-                        "surface_id": surface_id,
-                        "target_fence": fence_id,
-                        "gpu_wait_us": gpu_wait_us,
-                        "dpu_frame": (ev.aux >> 48) & 0xFFFF,
-                        "scanline": (ev.aux >> 32) & 0xFFFF,
-                        "used_surf_fence": bool(ev.cpu_flags & 0x2000),
-                        "caught_late": bool(ev.cpu_flags & 0x4000),
-                    },
-                }
-            )
+            if build_perfetto:
+                perfetto_events.append(
+                    {
+                        "name": "DPU_FLIP_SUBMIT",
+                        "cat": "dpu",
+                        "ph": "i",
+                        "s": "t",
+                        "pid": 4,
+                        "tid": 2,
+                        "ts": ts_us,
+                        "args": {
+                            "swap_id": swap_id,
+                            "surface_id": surface_id,
+                            "target_fence": fence_id,
+                            "gpu_wait_us": gpu_wait_us,
+                            "dpu_frame": (ev.aux >> 48) & 0xFFFF,
+                            "scanline": (ev.aux >> 32) & 0xFFFF,
+                            "used_surf_fence": bool(ev.cpu_flags & 0x2000),
+                            "caught_late": bool(ev.cpu_flags & 0x4000),
+                        },
+                    }
+                )
         elif ev.ev_type == EVT_CPU_FREQ_CHANGE:
             cluster, opp, freq_mhz, reason, ramp_ms = _decode_cpu_freq_change(ev)
             cpu_opp_data["__OVERALL__"][cluster].append(freq_mhz)
             cpu_opp_data[sc_name][cluster].append(freq_mhz)
             cpu_opp_reasons["__OVERALL__"][reason] += 1
             cpu_opp_reasons[sc_name][reason] += 1
-            perfetto_events.append(
-                {
-                    "name": f"CPU_Cluster{cluster}_MHz",
-                    "cat": "cpu",
-                    "ph": "C",
-                    "pid": 5,
-                    "tid": 10 + cluster,
-                    "ts": ts_us,
-                    "args": {
-                        "freq_mhz": freq_mhz,
-                        "opp": opp,
-                        "reason": reason,
-                        "ramp_ms": round(ramp_ms, 3),
-                    },
-                }
-            )
+            if build_perfetto:
+                perfetto_events.append(
+                    {
+                        "name": f"CPU_Cluster{cluster}_MHz",
+                        "cat": "cpu",
+                        "ph": "C",
+                        "pid": 5,
+                        "tid": 10 + cluster,
+                        "ts": ts_us,
+                        "args": {
+                            "freq_mhz": freq_mhz,
+                            "opp": opp,
+                            "reason": reason,
+                            "ramp_ms": round(ramp_ms, 3),
+                        },
+                    }
+                )
         elif ev.ev_type == EVT_RENDER_PASS_STATS:
             rt_w = (ev.arg0 >> 16) & 0xFFFF
             rt_h = ev.arg0 & 0xFFFF
@@ -2214,26 +2837,27 @@ def analyze_trace(
                     if matched == last_flip_submit:
                         last_flip_submit = None
                     _record_stage(sc_name, "dpu_latch_wait_ms", latch_wait_ms)
-                    perfetto_events.append(
-                        {
-                            "name": f"DPU_LATCH_WAIT#{swap_id}",
-                            "cat": "dpu",
-                            "ph": "X",
-                            "pid": 4,
-                            "tid": 3,
-                            "ts": round(submit_ts_ms * 1000.0, 2),
-                            "dur": max(1.0, round(latch_wait_ms * 1000.0, 2)),
-                            "args": {
-                                "swap_id": swap_id,
-                                "fence_id": fence_id,
-                                "surface_id": surface_id,
-                                "dpu_frame": ev.arg1,
-                                "scanline": latch_scanline,
-                                "phase_err_lines": phase_err_lines,
-                                "timed_out": bool(ev.cpu_flags & 0x1000),
-                            },
-                        }
-                    )
+                    if build_perfetto:
+                        perfetto_events.append(
+                            {
+                                "name": f"DPU_LATCH_WAIT#{swap_id}",
+                                "cat": "dpu",
+                                "ph": "X",
+                                "pid": 4,
+                                "tid": 3,
+                                "ts": round(submit_ts_ms * 1000.0, 2),
+                                "dur": max(1.0, round(latch_wait_ms * 1000.0, 2)),
+                                "args": {
+                                    "swap_id": swap_id,
+                                    "fence_id": fence_id,
+                                    "surface_id": surface_id,
+                                    "dpu_frame": ev.arg1,
+                                    "scanline": latch_scanline,
+                                    "phase_err_lines": phase_err_lines,
+                                    "timed_out": bool(ev.cpu_flags & 0x1000),
+                                },
+                            }
+                        )
                 elif aux_wait_us > 0:
                     latch_wait_ms = float(aux_wait_us) / 1000.0
                     _record_stage(sc_name, "dpu_latch_wait_ms", latch_wait_ms)
@@ -2443,6 +3067,10 @@ def analyze_trace(
                             if flip_submit_ts_ms is not None and rec.commit_ts_ms is not None:
                                 if rec.commit_ts_ms > flip_submit_ts_ms + 2.0:
                                     continue
+                            if target_rb_ev is not None:
+                                fb_created = rec.created_ts_ms()
+                                if fb_created is not None and (target_rb_ev.ts_ms - fb_created) < -CAUSAL_EDGE_TOLERANCE_MS:
+                                    continue
                             seen_pid_commit.add((rec.pid, rec.commit_index))
                             fb_candidates.append(rec)
                         if surface_id != 0:
@@ -2536,6 +3164,69 @@ def analyze_trace(
                         ),
                         has_userspace_events=has_userspace_events,
                     )
+                    frame_rejected_cb_edges = sum(
+                        rejected_edges_by_fence.get(fid, 0) for fid in rel_fences
+                    )
+                    frame_input_span_ms = (
+                        max(0.0, win_last_touch_ts_ms - win_first_touch_ts_ms)
+                        if (win_first_touch_ts_ms is not None and win_last_touch_ts_ms is not None)
+                        else 0.0
+                    )
+                    frame_phase = "unknown"
+                    frame_substep = ""
+                    frame_phase_source = "none"
+                    win_markers = phase_markers_by_win.get(win_idx)
+                    if win_markers:
+                        exp_phase, exp_substep = _resolve_explicit_phase_for_interval(
+                            win_markers, prev_frame_ts_ms, ev.ts_ms, sid
+                        )
+                        if exp_phase != "unknown":
+                            frame_phase = exp_phase
+                            frame_substep = exp_substep
+                            frame_phase_source = "explicit_marker"
+                    if frame_phase == "unknown" and sc_name in scenario_has_touch:
+                        frame_phase_source = "touch_delta_fallback"
+                        if win_touch_moving_moves > 0 and (
+                            win_touch_moving_moves >= win_touch_stationary_moves
+                            or win_touch_displacement_px >= 4.0
+                        ):
+                            frame_phase = "drag"
+                        elif (
+                            (win_touch_stationary_moves >= 2 and win_touch_moving_moves == 0)
+                            or (
+                                win_touch_stationary_moves > 0
+                                and win_touch_moving_moves == 0
+                                and win_touch_down_count == 0
+                                and win_touch_release_count == 0
+                            )
+                            or (
+                                win_touch_down_count == 0
+                                and win_touch_release_count == 0
+                                and win_touch_move_count == 0
+                                and finger_down
+                                and last_move_was_stationary
+                            )
+                        ):
+                            frame_phase = "constant_hold"
+                        elif win_touch_release_count > 0 and win_touch_moving_moves == 0:
+                            frame_phase = "release"
+                        elif win_touch_down_count > 0 and win_touch_moving_moves == 0:
+                            frame_phase = "down"
+                        elif finger_down:
+                            frame_phase = "constant_hold" if last_move_was_stationary else "drag"
+                        else:
+                            since_up = (
+                                (ev.ts_ms - last_touch_up_ts_ms)
+                                if last_touch_up_ts_ms is not None
+                                else None
+                            )
+                            if since_up is not None and 0.0 <= since_up <= 250.0:
+                                frame_phase = "inertia"
+                            elif since_up is not None and 250.0 < since_up <= 650.0:
+                                frame_phase = "transition"
+                            else:
+                                frame_phase = "idle"
+
                     fr = FrameRecord(
                         frame_idx=len(frame_records),
                         scenario_id=sid,
@@ -2574,20 +3265,29 @@ def analyze_trace(
                         surface_id=surface_id,
                         root_cause=cause,
                         root_cause_detail=detail,
+                        phase=frame_phase,
+                        substep=frame_substep,
+                        phase_source=frame_phase_source,
+                        input_span_ms=round(frame_input_span_ms, 4),
+                        touch_move_count=win_touch_move_count,
+                        touch_stationary_moves=win_touch_stationary_moves,
+                        touch_displacement_px=round(win_touch_displacement_px, 2),
+                        rejected_cb_edges=frame_rejected_cb_edges,
                     )
                     frame_records.append(fr)
                     emitted_frame = True
-                    perfetto_events.append(
-                        {
-                            "name": "FrameTime_ms",
-                            "cat": "dpu",
-                            "ph": "C",
-                            "pid": 4,
-                            "tid": 4,
-                            "ts": ts_us,
-                            "args": {"ms": round(dt_ms, 3)},
-                        }
-                    )
+                    if build_perfetto:
+                        perfetto_events.append(
+                            {
+                                "name": "FrameTime_ms",
+                                "cat": "dpu",
+                                "ph": "C",
+                                "pid": 4,
+                                "tid": 4,
+                                "ts": ts_us,
+                                "args": {"ms": round(dt_ms, 3)},
+                            }
+                        )
 
             if not emitted_frame:
                 # Anchor latch (first frame in window) or idle-excluded boundary: mark its own
@@ -2632,6 +3332,14 @@ def analyze_trace(
             new_down_in_gap_ts_ms = None
             touches_since_prev_frame = 0
             active_touches_since_prev_frame = 0
+            win_touch_down_count = 0
+            win_touch_release_count = 0
+            win_touch_move_count = 0
+            win_touch_moving_moves = 0
+            win_touch_stationary_moves = 0
+            win_touch_displacement_px = 0.0
+            win_first_touch_ts_ms = None
+            win_last_touch_ts_ms = None
             win_fences[:] = carry_fences
             win_gpu_exec.clear()
             win_kmd_qwait.clear()
@@ -2737,6 +3445,7 @@ def analyze_trace(
                 gpu_tot_s = []
                 lat_s = []
                 avg_cb = 0.0
+            ex_sub = _compute_excess_time_stats(sub)
             return {
                 "frame_count": sn,
                 "duration_s": round(sms / 1000.0, 4),
@@ -2748,6 +3457,8 @@ def analyze_trace(
                 "max_ms": ft_dict["max"],
                 "gt_16_67ms": jk["gt_16_67ms"],
                 "gt_33_33ms": jk["gt_33_33ms"],
+                "excess_time_gt_33_33ms_ms": ex_sub["excess_time_gt_33_33ms_ms"],
+                "excess_time_ms_per_min": ex_sub["excess_time_ms_per_min"],
                 "frame_time_ms": ft_dict,
                 "jank_counts": jk,
                 "avg_cb_per_frame": avg_cb,
@@ -2779,6 +3490,57 @@ def analyze_trace(
             }
         else:
             active_gesture_summary["anatomy_14_to_45ms"] = {"count": 0}
+
+        # Per-phase & per-substep breakdown (never erases any long interval!)
+        phase_frames_map: dict[str, list[FrameRecord]] = defaultdict(list)
+        substep_frames_map: dict[str, list[FrameRecord]] = defaultdict(list)
+        phase_sources_seen: set[str] = set()
+        for f in frames:
+            phase_frames_map[f.phase].append(f)
+            if f.substep:
+                substep_frames_map[f.substep].append(f)
+            if f.phase_source and f.phase_source != "none":
+                phase_sources_seen.add(f.phase_source)
+
+        phase_order = [
+            "down",
+            "drag",
+            "constant_hold",
+            "release",
+            "inertia",
+            "transition",
+            "idle",
+            "unknown",
+        ]
+        phases_out: dict[str, Any] = {}
+        for pname in phase_order + sorted(k for k in phase_frames_map if k not in phase_order):
+            p_list = phase_frames_map.get(pname)
+            if not p_list:
+                continue
+            p_sum = _subset_frame_summary(p_list)
+            p_sum["avg_displacement_px"] = round(
+                sum(f.touch_displacement_px for f in p_list) / float(len(p_list)), 2
+            )
+            p_sum["stationary_move_frames"] = sum(
+                1 for f in p_list if f.touch_stationary_moves > 0
+            )
+            p_sum["rejected_cb_edges"] = sum(f.rejected_cb_edges for f in p_list)
+            phases_out[pname] = p_sum
+
+        substeps_out: dict[str, Any] = {}
+        for sname_key in sorted(substep_frames_map):
+            substeps_out[sname_key] = _subset_frame_summary(substep_frames_map[sname_key])
+
+        if len(phase_sources_seen) > 1:
+            bucket_phase_source = "mixed"
+        elif len(phase_sources_seen) == 1:
+            bucket_phase_source = next(iter(phase_sources_seen))
+        else:
+            bucket_phase_source = "none"
+
+        raw_excess = _compute_excess_time_stats(frames)
+        active_motion_frames = ag_frames if ag_frames else frames
+        active_motion_excess = _compute_excess_time_stats(active_motion_frames)
 
         rp_raw = rp_stats[bucket_key]
         rp_passes = rp_raw["passes"]
@@ -2824,8 +3586,14 @@ def analyze_trace(
             "frame_time_ms": ft_stats,
             "jank_counts": jank_counts,
             "jank_pct": jank_pct,
+            "excess_time_gt_33_33ms_ms": raw_excess["excess_time_gt_33_33ms_ms"],
+            "excess_time_ms_per_min": raw_excess["excess_time_ms_per_min"],
+            "active_motion_excess_time": active_motion_excess,
             "active_touch": active_touch_summary,
             "active_gesture": active_gesture_summary,
+            "phase_source": bucket_phase_source,
+            "phases": phases_out,
+            "substeps": substeps_out,
             "stage_latencies_ms": stages,
             "metal_cb_stats": metal_cb_summary,
             "compositor_cpu_dist": _summarize_cpu_dist(comp_cpu_counts[bucket_key]),
@@ -2858,6 +3626,92 @@ def analyze_trace(
         scenarios_out[nm] = _summarize_bucket(
             sid, nm, nm, frames_by_scenario[nm], scenario_idle_excluded_ms[nm]
         )
+
+    # 4-scene pooled continuity metric (HOME_SWIPE, CONTROL_CENTER, TODAY_VIEW, MULTITASK_SWITCH)
+    # alongside raw and Active-Gesture distributions.
+    def _summarize_pooled_frames(p_frames: list[FrameRecord]) -> dict[str, Any]:
+        pft = sorted(f.frame_time_ms for f in p_frames)
+        pn = len(pft)
+        pms = sum(pft)
+        p_thresholds = (
+            ("gt_8_33ms", 8.3334),
+            ("gt_16_67ms", 16.6667),
+            ("gt_33_33ms", 33.3334),
+            ("gt_50ms", 50.0),
+            ("gt_100ms", 100.0),
+        )
+        if pn > 0:
+            pk = max(1, int(math.ceil(pn * 0.01)))
+            p_slow = sum(pft[-pk:]) / pk
+            pooled_fps = round((1000.0 * pn) / pms, 2) if pms > 0.0 else 0.0
+            fps_1pct = round(1000.0 / p_slow, 2) if p_slow > 0.0 else 0.0
+            ft_d = {
+                "mean": round(pms / pn, 4),
+                "min": round(pft[0], 4),
+                "p50": _percentile(pft, 50.0),
+                "p90": _percentile(pft, 90.0),
+                "p95": _percentile(pft, 95.0),
+                "p99": _percentile(pft, 99.0),
+                "p99_9": _percentile(pft, 99.9),
+                "max": round(pft[-1], 4),
+            }
+            jk_d = {k: sum(1 for x in pft if x > thr) for k, thr in p_thresholds}
+        else:
+            pooled_fps = 0.0
+            fps_1pct = 0.0
+            ft_d = {"mean": 0.0, "min": 0.0, "p50": 0.0, "p90": 0.0, "p95": 0.0, "p99": 0.0, "p99_9": 0.0, "max": 0.0}
+            jk_d = {k: 0 for k, _ in p_thresholds}
+        ex_d = _compute_excess_time_stats(p_frames)
+        return {
+            "frame_count": pn,
+            "duration_s": round(pms / 1000.0, 4),
+            "pooled_fps": pooled_fps,
+            "fps_1pct_low": fps_1pct,
+            "p50_ms": ft_d["p50"],
+            "p95_ms": ft_d["p95"],
+            "p99_ms": ft_d["p99"],
+            "max_ms": ft_d["max"],
+            "frame_time_ms": ft_d,
+            "jank_counts": jk_d,
+            "excess_time_gt_33_33ms_ms": ex_d["excess_time_gt_33_33ms_ms"],
+            "excess_time_ms_per_min": ex_d["excess_time_ms_per_min"],
+            "active_motion_s": ex_d["active_motion_s"],
+        }
+
+    four_scene_raw_frames = [
+        f for f in frame_records if f.scenario_name in FOUR_SCENE_CONTINUITY_SCENARIOS
+    ]
+    four_scene_ag_frames = [f for f in four_scene_raw_frames if f.active_gesture]
+    four_scene_included = [
+        sc for sc in FOUR_SCENE_CONTINUITY_SCENARIOS
+        if sc in scenarios_out and int(scenarios_out[sc].get("frame_count", 0)) > 0
+    ]
+    four_scene_missing = [
+        sc for sc in FOUR_SCENE_CONTINUITY_SCENARIOS if sc not in four_scene_included
+    ]
+    four_scene_ag_summary = _summarize_pooled_frames(four_scene_ag_frames)
+    four_scene_raw_summary = _summarize_pooled_frames(four_scene_raw_frames)
+    four_scene_pooled_continuity: dict[str, Any] = {
+        "scenarios_target": list(FOUR_SCENE_CONTINUITY_SCENARIOS),
+        "scenarios_included": four_scene_included,
+        "scenarios_missing": four_scene_missing,
+        "complete": len(four_scene_missing) == 0,
+        **four_scene_ag_summary,
+        "active_gesture": four_scene_ag_summary,
+        "raw": four_scene_raw_summary,
+    }
+
+    settings_fg_ver = _evaluate_settings_foreground(
+        manifest, set(scenarios_out.keys()), require_settings_foreground
+    )
+    if settings_fg_ver["applicable"] and "VERTICAL_SCROLL" in scenarios_out:
+        scenarios_out["VERTICAL_SCROLL"]["validity"] = {
+            "valid": settings_fg_ver["valid"],
+            "status": settings_fg_ver["status"],
+            "observed_app": settings_fg_ver["observed_app"],
+            "evidence": settings_fg_ver["evidence"],
+            "reason": settings_fg_ver["reason"],
+        }
 
     slowest_30 = [
         asdict(f)
@@ -2896,7 +3750,26 @@ def analyze_trace(
             f"started scenario window(s) produced 0 frames: {', '.join(missing_scenarios)}"
         )
 
+    structural_valid = len(invalid_reasons) == 0
+    if settings_fg_ver["applicable"] and settings_fg_ver["valid"] is False:
+        invalid_reasons.append(f"settings_foreground_invalid: {settings_fg_ver['reason']}")
+
     is_valid = len(invalid_reasons) == 0
+    four_scene_valid = (
+        structural_valid
+        and len(four_scene_missing) == 0
+        and four_scene_ag_summary["frame_count"] > 0
+    )
+    vertical_scroll_valid: bool | None = (
+        settings_fg_ver["valid"] if settings_fg_ver["applicable"] else None
+    )
+    five_scene_valid = (
+        is_valid
+        and len(four_scene_missing) == 0
+        and ("VERTICAL_SCROLL" in scenarios_out)
+        and int(scenarios_out["VERTICAL_SCROLL"].get("frame_count", 0)) > 0
+        and (vertical_scroll_valid is not False)
+    )
     validity = {
         "valid": is_valid,
         "status": "VALID" if is_valid else "INVALID",
@@ -2910,21 +3783,30 @@ def analyze_trace(
         "missing_scenarios": missing_scenarios,
         "active_freeze_count": active_freeze_counts["__OVERALL__"],
         "user_event_counts": user_event_counts,
+        "vertical_scroll_valid": vertical_scroll_valid,
+        "four_scene_valid": four_scene_valid,
+        "five_scene_valid": five_scene_valid,
+        "settings_foreground_status": settings_fg_ver["status"],
     }
 
     trace_dur_s = round((events[-1].ts_ms - events[0].ts_ms) / 1000.0, 4) if len(events) >= 2 else 0.0
     metal_correlation["cpu_time_source"] = overall["metal_cb_stats"]["cpu_time_source"]
+    shader_meta_unique_sigs = len({sig for (_p, sig) in shader_meta_by_pid_sig})
+    lean_mode = bool(hdr.flags & HDR_FLAG_LEAN)
     rp_gpu_profile = {
         "span_count": rp_gpu_span_count,
         "total_measured_gpu_ms": round(rp_gpu_total_ms, 4),
         "unique_groups": len(rp_gpu_groups),
         "shader_meta_events": shader_meta_event_count,
-        "shader_meta_unique_sigs": len(shader_meta_by_sig),
+        "shader_meta_unique_sigs": shader_meta_unique_sigs,
+        "shader_meta_unique_keys": len(shader_meta_by_pid_sig),
+        "shader_meta_collisions": len(shader_meta_collided_keys),
         "top_passes": top_gpu_render_passes,
     }
     summary = {
         "schema_version": SCHEMA_VERSION,
         "validity": validity,
+        "settings_foreground_verification": settings_fg_ver,
         "warnings": trace_warnings,
         "header": {
             "magic": f"0x{hdr.magic:08x}",
@@ -2938,6 +3820,8 @@ def analyze_trace(
             "dropped": hdr.dropped,
             "start_seq": hdr.start_seq,
             "wrapped": bool(hdr.flags & HDR_FLAG_WRAPPED),
+            "lean_mode": lean_mode,
+            "trace_mode": "lean" if lean_mode else "full",
             "flags": hdr.flags,
             "frame_source": frame_source,
             "m2v_timing_mode": overall["metal_cb_stats"]["timing_mode"],
@@ -2946,10 +3830,12 @@ def analyze_trace(
             "trace_duration_s": trace_dur_s,
             "active_duration_s": overall["duration_s"],
             "idle_excluded_s": overall["idle_excluded_s"],
+            "phase_marker_count": len(all_phase_markers),
             "event_type_counts": dict(sorted(type_counts.items())),
             "user_event_counts": user_event_counts,
         },
         "metal_correlation": metal_correlation,
+        "four_scene_pooled_continuity": four_scene_pooled_continuity,
         "overall": overall,
         "scenarios": scenarios_out,
         "top_gpu_render_passes": top_gpu_render_passes,
@@ -2958,7 +3844,9 @@ def analyze_trace(
             "total_measured_gpu_ms": round(rp_gpu_total_ms, 4),
             "unique_groups": len(rp_gpu_groups),
             "shader_meta_events": shader_meta_event_count,
-            "shader_meta_unique_sigs": len(shader_meta_by_sig),
+            "shader_meta_unique_sigs": shader_meta_unique_sigs,
+            "shader_meta_unique_keys": len(shader_meta_by_pid_sig),
+            "shader_meta_collisions": len(shader_meta_collided_keys),
         },
         "render_pass_gpu_profile": rp_gpu_profile,
         "thermal_telemetry": thermal_telemetry,
@@ -3018,6 +3906,14 @@ def write_csv(path: Path, frames: list[FrameRecord]) -> None:
         "surface_id",
         "root_cause",
         "root_cause_detail",
+        "phase",
+        "substep",
+        "phase_source",
+        "input_span_ms",
+        "touch_move_count",
+        "touch_stationary_moves",
+        "touch_displacement_px",
+        "rejected_cb_edges",
     ]
     with path.open("w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
@@ -3089,19 +3985,46 @@ def render_markdown(summary: dict[str, Any]) -> str:
         "# TB376FC End-to-End Performance Trace Summary",
         "",
         validity_line,
-        f"- **Events**: {hdr['event_count']} retained / {hdr['total_written']} written (dropped={hdr['dropped']}, wrapped={hdr['wrapped']})",
+        f"- **Events**: {hdr['event_count']} retained / {hdr['total_written']} written (dropped={hdr['dropped']}, wrapped={hdr['wrapped']}, mode=`{hdr.get('trace_mode', 'full')}`)",
         f"- **Duration**: trace={hdr['trace_duration_s']:.3f}s, active={hdr['active_duration_s']:.3f}s, "
         f"idle_excluded={hdr['idle_excluded_s']:.3f}s, active_freezes_gt_500ms={val.get('active_freeze_count', ov.get('active_freeze_count', 0))} "
         f"(frame_source={hdr['frame_source']})",
         overall_line,
         f"- **Jank frames**: >8.33ms={ov['jank_counts']['gt_8_33ms']}, >16.67ms={ov['jank_counts']['gt_16_67ms']}, "
-        f">33.33ms={ov['jank_counts']['gt_33_33ms']}, >50ms={ov['jank_counts']['gt_50ms']}, >100ms={ov['jank_counts']['gt_100ms']}",
+        f">33.33ms={ov['jank_counts']['gt_33_33ms']}, >50ms={ov['jank_counts']['gt_50ms']}, >100ms={ov['jank_counts']['gt_100ms']} "
+        f"(excess >33.33ms: {ov.get('excess_time_gt_33_33ms_ms', 0.0):.1f} ms, {ov.get('excess_time_ms_per_min', 0.0):.1f} ms/min)",
         f"- **Userspace events**: {ue_summary} (M2V timing: {m2v_mode_note}; CPU source: {cpu_src_note})",
     ]
+    fg_ver = summary.get("settings_foreground_verification")
+    if isinstance(fg_ver, dict) and fg_ver.get("applicable"):
+        lines.append(
+            f"- **Settings foreground verification (`VERTICAL_SCROLL`)**: `{fg_ver.get('status', 'UNCHECKED')}` "
+            f"(observed=`{fg_ver.get('observed_app')}`, evidence=`{fg_ver.get('evidence')}`"
+            + (f", reason={fg_ver['reason']}" if fg_ver.get("reason") else "")
+            + ")"
+        )
+    fsc = summary.get("four_scene_pooled_continuity")
+    if isinstance(fsc, dict) and int(fsc.get("frame_count", 0)) > 0:
+        fsc_raw = fsc.get("raw", {})
+        lines.append(
+            f"- **4-Scene Pooled Continuity** ({len(fsc.get('scenarios_included', []))}/4 scenes, complete={fsc.get('complete', False)}): "
+            f"AG **pooled_fps={fsc['pooled_fps']:.2f}**, P99={fsc['p99_ms']:.2f}ms, "
+            f"excess={fsc.get('excess_time_ms_per_min', 0.0):.1f} ms/min "
+            f"(raw pooled_fps={fsc_raw.get('pooled_fps', 0.0):.2f}, P99={fsc_raw.get('p99_ms', 0.0):.2f}ms)"
+        )
     if mc and (int(mc.get("cb_total", 0)) > 0 or mc.get("binding_source", "none") != "none"):
+        rej_reasons = mc.get("cb_fence_rejected_reasons") or {}
+        rej_note = (
+            f", rejected_reasons=`{rej_reasons}`"
+            if rej_reasons
+            else ""
+        )
         lines.append(
             f"- **Metal CB<->Fence correlation**: source=`{mc.get('binding_source', 'none')}`, "
             f"bound={mc.get('cb_fence_bound_count', 0)}/{mc.get('cb_total', 0)} ({mc.get('cb_fence_bound_pct', 0.0):.1f}%), "
+            f"edges_admitted={mc.get('cb_fence_edges_admitted', 0)}/{mc.get('cb_fence_edges_total', 0)} "
+            f"(checked={mc.get('cb_fence_edges_checked', 0)}, rejected={mc.get('cb_fence_edges_rejected', 0)}, "
+            f"unknown={mc.get('cb_fence_edges_unknown', 0)}{rej_note}), "
             f"causal_ok={mc.get('cb_fence_causal_ok_count', 0)}/{mc.get('cb_fence_causal_checked', 0)} "
             f"({mc.get('cb_fence_causal_ok_pct', 0.0):.1f}%), "
             f"rb_before_create>1ms={mc.get('cb_fence_rb_before_create_1ms_count', 0)} "
@@ -3168,6 +4091,33 @@ def render_markdown(summary: dict[str, Any]) -> str:
             f"{ag['p95_ms']:.2f} | {ag['p99_ms']:.2f} | {ag['max_ms']:.2f} | "
             f"{ag['gt_16_67ms']} | {ag['avg_cb_per_frame']:.2f} | "
             f"{ag['gpu_total_p95_ms']:.2f} | {ag['latch_p95_ms']:.2f} |"
+        )
+
+    # Per-phase breakdown table (explicit phase sub-markers or touch-delta fallback)
+    phase_rows: list[str] = []
+    for name, sc in summary["scenarios"].items():
+        phases = sc.get("phases") or {}
+        psrc = sc.get("phase_source", "none")
+        for pname, pdata in phases.items():
+            if pname == "unknown" and psrc == "none":
+                continue
+            phase_rows.append(
+                f"| {name} | `{pname}` | `{psrc}` | {pdata['frame_count']} | "
+                f"{pdata['fps_avg']:.2f} | {pdata['p50_ms']:.2f} | {pdata['p95_ms']:.2f} | "
+                f"{pdata['p99_ms']:.2f} | {pdata['max_ms']:.2f} | "
+                f"{pdata.get('excess_time_gt_33_33ms_ms', 0.0):.1f} | "
+                f"{pdata.get('excess_time_ms_per_min', 0.0):.1f} |"
+            )
+    if phase_rows:
+        lines.extend(
+            [
+                "",
+                "## Per-Phase Breakdown (Explicit Markers & Touch-Delta Fallback)",
+                "",
+                "| Scenario | Phase | Source | Frames | Avg FPS | P50 (ms) | P95 (ms) | P99 (ms) | Max (ms) | Excess >33.33ms (ms) | Excess (ms/min) |",
+                "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+                *phase_rows,
+            ]
         )
 
     # RenderPass GMEM vs SYSMEM summary section
@@ -3245,6 +4195,8 @@ def render_markdown(summary: dict[str, Any]) -> str:
         )
         for row in top_rp_gpu:
             sm = row.get("shader_meta")
+            pf = row.get("pass_flags")
+            sm_st = row.get("shader_meta_status", "MATCHED" if isinstance(sm, dict) else "UNKNOWN")
             if isinstance(sm, dict):
                 instrs_s = str(sm.get("fs_instrs", 0))
                 tex_s = str(sm.get("fs_tex_cat5", 0))
@@ -3253,9 +4205,11 @@ def render_markdown(summary: dict[str, Any]) -> str:
                 stall_s = f"{sm.get('fs_sstall', 0)}/{sm.get('fs_systall', 0)}"
                 pvt_b = int(sm.get("pvtmem_bytes", 0))
                 spill_s = f"{pvt_b}B" if pvt_b > 0 else ("SPILL" if sm.get("has_spills") else "0")
-                flags_s = _format_shader_flags(sm)
+                flags_s = _format_shader_flags(sm, pf)
             else:
-                instrs_s = tex_s = reg_s = waves_s = stall_s = spill_s = flags_s = "-"
+                instrs_s = "COLLIDED" if sm_st == "COLLIDED" else "-"
+                tex_s = reg_s = waves_s = stall_s = spill_s = "-"
+                flags_s = _format_shader_flags(None, pf) if isinstance(pf, dict) else "-"
             lines.append(
                 f"| {row['rank']} | {row['scenario']} | `{row['dims']}` | `{row['color_fmt_name']}` | "
                 f"{row['mode']} | `{row['pipeline_sig_hex']}` | {row['count']} | "
@@ -3735,7 +4689,10 @@ def _build_synthetic_prf1() -> bytes:
 def run_self_test() -> int:
     raw = _build_synthetic_prf1()
     hdr, events = parse_prf1_bytes(raw)
-    summary, frames, perfetto_events = analyze_trace(hdr, events)
+    summary_default, _, default_perfetto = analyze_trace(hdr, events)
+    assert default_perfetto == [], f"expected empty perfetto events by default, got {len(default_perfetto)}"
+    summary, frames, perfetto_events = analyze_trace(hdr, events, build_perfetto=True)
+    assert summary_default["overall"]["frame_count"] == summary["overall"]["frame_count"]
 
     # 1. Verify validity, scenario count & quiet idle exclusion
     assert summary["schema_version"] == SCHEMA_VERSION
@@ -3927,6 +4884,18 @@ def main(argv: list[str] | None = None) -> int:
         default=False,
         help="Allow non-canonical diagnostic frame sources (DPU_FLIP_SUBMIT / FENCE_IRQ) to pass validity; formal acceptance requires DPU_LATCH",
     )
+    ap.add_argument(
+        "--manifest",
+        type=Path,
+        default=None,
+        help="Optional benchmark manifest JSON path (used for foreground Settings verification and run metadata)",
+    )
+    ap.add_argument(
+        "--require-settings-foreground",
+        action="store_true",
+        default=False,
+        help="Require verified foreground Settings app evidence in --manifest for VERTICAL_SCROLL and 5-scene validity",
+    )
     ap.add_argument("--allow-truncated", action="store_true", help="Parse complete events even if file is truncated")
     ap.add_argument("--print-json", action="store_true", help="Print JSON summary to stdout")
     ap.add_argument("--self-test", action="store_true", help="Run built-in synthetic trace verification suite")
@@ -3937,6 +4906,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.input is None:
         ap.error("input .prf1 trace path is required unless --self-test is passed")
 
+    manifest_data: dict[str, Any] | None = None
+    if args.manifest is not None:
+        manifest_data = json.loads(args.manifest.read_text(encoding="utf-8"))
+
     raw = args.input.read_bytes()
     hdr, events = parse_prf1_bytes(raw, allow_truncated=args.allow_truncated)
     summary, frames, perfetto_events = analyze_trace(
@@ -3946,6 +4919,9 @@ def main(argv: list[str] | None = None) -> int:
         touch_idle_gap_ms=args.touch_idle_gap_ms,
         min_frames=args.min_frames,
         allow_diagnostic_frame_source=args.allow_diagnostic_frame_source,
+        manifest=manifest_data,
+        require_settings_foreground=args.require_settings_foreground,
+        build_perfetto=(args.perfetto_out is not None),
     )
 
     if args.json_out is not None:

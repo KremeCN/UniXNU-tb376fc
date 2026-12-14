@@ -35,7 +35,7 @@ typedef struct Tb376fcPerfState {
     uint32_t          ringLock;
     uint32_t          snapValid;
     uint32_t          snapPinned;
-    uint32_t          pad0;
+    uint32_t          leanSession;
     uint64_t          writeSeq;
     uint64_t          contendedDrops;
     Tb376fcPerfHeader snapHdr;
@@ -43,8 +43,9 @@ typedef struct Tb376fcPerfState {
     Tb376fcPerfEvent  slots[TB376FC_PERF_TRACE_RING_CAPACITY];
 } Tb376fcPerfState;
 
-/* Minimal static __DATA/__BSS footprint: 20 bytes total when disabled. */
-static volatile uint32_t g_perf_enabled = 0U;
+/* Minimal static __DATA/__BSS footprint: 24 bytes total when disabled. */
+static volatile uint32_t g_perf_enabled = 0U; /* 0=OFF, 1=FULL, 2=LEAN */
+static volatile uint32_t g_perf_capture_gen = 0U;
 static Tb376fcPerfState *g_perf_state = NULL;
 static uint32_t g_perf_boot_checked = 0U;
 static uint32_t g_perf_boot_arg_enabled = 0U;
@@ -157,8 +158,14 @@ static void perf_fill_header_locked(const Tb376fcPerfState *st, Tb376fcPerfHeade
     uint64_t overwritten = 0ULL;
 
     tb376fc_perf_init_empty_header(outHdr);
-    if (__atomic_load_n(&g_perf_enabled, __ATOMIC_ACQUIRE) != 0U) {
-        flags |= TB376FC_PERF_HDR_FLAG_ENABLED;
+    {
+        const uint32_t mode = __atomic_load_n(&g_perf_enabled, __ATOMIC_ACQUIRE);
+        if (mode != TB376FC_PERF_MODE_OFF) {
+            flags |= TB376FC_PERF_HDR_FLAG_ENABLED;
+        }
+        if (mode == TB376FC_PERF_MODE_LEAN || st->leanSession != 0U) {
+            flags |= TB376FC_PERF_HDR_FLAG_LEAN;
+        }
     }
     if (__atomic_load_n(&g_perf_boot_arg_enabled, __ATOMIC_ACQUIRE) != 0U) {
         flags |= TB376FC_PERF_HDR_FLAG_BOOT_ARG;
@@ -230,20 +237,26 @@ void tb376fc_perf_init_boot(void) {
     {
         uint32_t arg = 0U;
         if (PE_parse_boot_argn("tb376fc-perf-trace", &arg, (int)sizeof(arg)) && arg != 0U) {
+            const uint32_t mode = (arg == TB376FC_PERF_MODE_LEAN)
+                ? TB376FC_PERF_MODE_LEAN
+                : TB376FC_PERF_MODE_FULL;
             __atomic_store_n(&g_perf_boot_arg_enabled, 1U, __ATOMIC_RELEASE);
-            (void)tb376fc_perf_set_enabled(1U);
+            (void)tb376fc_perf_set_enabled(mode);
         }
     }
 #endif
 }
 
 uint32_t tb376fc_perf_is_enabled(void) {
-    return (__atomic_load_n(&g_perf_enabled, __ATOMIC_RELAXED) != 0U) ? 1U : 0U;
+    return __atomic_load_n(&g_perf_enabled, __ATOMIC_RELAXED);
 }
 
 int tb376fc_perf_set_enabled(uint32_t enable) {
-    if (enable == 0U) {
-        __atomic_store_n(&g_perf_enabled, 0U, __ATOMIC_RELEASE);
+    const uint32_t mode = (enable == TB376FC_PERF_MODE_OFF)
+        ? TB376FC_PERF_MODE_OFF
+        : ((enable == TB376FC_PERF_MODE_LEAN) ? TB376FC_PERF_MODE_LEAN : TB376FC_PERF_MODE_FULL);
+    if (mode == TB376FC_PERF_MODE_OFF) {
+        __atomic_store_n(&g_perf_enabled, TB376FC_PERF_MODE_OFF, __ATOMIC_RELEASE);
         return TB376FC_PERF_OK;
     }
 
@@ -261,12 +274,21 @@ int tb376fc_perf_set_enabled(uint32_t enable) {
         }
     }
 
-    __atomic_store_n(&g_perf_enabled, 1U, __ATOMIC_RELEASE);
+    {
+        Tb376fcPerfState *st = __atomic_load_n(&g_perf_state, __ATOMIC_ACQUIRE);
+        if (st != NULL && perf_try_lock(&st->ringLock, 65536U)) {
+            st->leanSession = (mode == TB376FC_PERF_MODE_LEAN) ? 1U : 0U;
+            perf_unlock(&st->ringLock);
+        }
+    }
+    (void)__atomic_fetch_add(&g_perf_capture_gen, 1U, __ATOMIC_ACQ_REL);
+    __atomic_store_n(&g_perf_enabled, mode, __ATOMIC_RELEASE);
     return TB376FC_PERF_OK;
 }
 
 void tb376fc_perf_reset(void) {
     Tb376fcPerfState *st = __atomic_load_n(&g_perf_state, __ATOMIC_ACQUIRE);
+    (void)__atomic_fetch_add(&g_perf_capture_gen, 1U, __ATOMIC_ACQ_REL);
     if (st == NULL) {
         return;
     }
@@ -277,6 +299,7 @@ void tb376fc_perf_reset(void) {
     __atomic_store_n(&st->contendedDrops, 0ULL, __ATOMIC_RELEASE);
     st->snapValid = 0U;
     st->snapPinned = 0U;
+    st->leanSession = (__atomic_load_n(&g_perf_enabled, __ATOMIC_ACQUIRE) == TB376FC_PERF_MODE_LEAN) ? 1U : 0U;
     perf_zero_bytes(&st->snapHdr, sizeof(st->snapHdr));
     perf_zero_bytes(st->snapHdrWire, sizeof(st->snapHdrWire));
     perf_unlock(&st->ringLock);
@@ -342,6 +365,12 @@ void tb376fcPerfTraceRecordAt(
 
 uint32_t tb376fcPerfTraceEnabled(void) {
     return tb376fc_perf_is_enabled();
+}
+
+uint32_t tb376fcPerfTraceKmdStatus(void) {
+    const uint32_t mode = __atomic_load_n(&g_perf_enabled, __ATOMIC_ACQUIRE);
+    const uint32_t gen = __atomic_load_n(&g_perf_capture_gen, __ATOMIC_ACQUIRE);
+    return tb376fc_perf_pack_kmd_status(mode, gen);
 }
 
 int tb376fc_perf_snapshot_header(Tb376fcPerfHeader *outHdr) {

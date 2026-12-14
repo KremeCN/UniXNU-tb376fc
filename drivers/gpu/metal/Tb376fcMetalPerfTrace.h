@@ -3,12 +3,19 @@
 //
 // Design invariants:
 //   - Zero production overhead: probed ONCE at device open via Turnip's cached 0x7104 probe.
-//     When disabled, isEnabled() is a single relaxed atomic load (0 syscalls, 0 timestamps,
-//     0 thread_info traps, 0 TLS writes, 0 heap allocations, 0 locks).
+//     When disabled (production or boot-time Lean mode), isEnabled() is a single relaxed atomic
+//     load (0 syscalls, 0 timestamps, 0 thread_info traps, 0 TLS writes, 0 heap allocations, 0 locks).
+//   - True dynamic Lean / pause mode: when KMD 0x7104 returns still_enabled=0 (PRFD pause or
+//     same-boot PRFL Lean mode), TbMetalPerfRuntime transitions to PAUSED_REPROBE and skips ALL
+//     thread_info() calls, clock_gettime_nsec_np(), TLS writes, encoder scopes, and per-CB 0x7104
+//     traps, reprobing at most once per 250 ms via tu_darwin_perf_probe_live() on commit.
+//   - Per-CB EncodeThread work-owner accounting: EncodeThread attributes CPU/wall ticks to each
+//     owning CB ID on work-owner transitions instead of dumping accumulated ticks onto whichever
+//     CB submits next; unassigned (cbId==0) and failed/abandoned CB work is never charged to
+//     another CB.
 //   - Sandbox-safe true per-thread CPU accounting: uses Mach thread_info(THREAD_EXTENDED_INFO)
-//     (with THREAD_BASIC_INFO fallback) rather than CLOCK_THREAD_CPUTIME_ID / SYS_thread_selfusage
-//     so backboardd Seatbelt never terminates the process, and tracks wall-clock active time
-//     separately via CLOCK_UPTIME_RAW.
+//     (with THREAD_BASIC_INFO fallback) guarded by thread identity so cross-thread begin/end
+//     pairs fall back cleanly to monotonic wall clock (clearing TRUE_THREAD_CPU).
 //   - Causal CB <-> KMD fence propagation: TbMetalPerfTlsCbScope stamps Turnip's TLS Metal CB ID
 //     via tu_darwin_perf_set_tls_metal_cb() around encoder/commit calls so Turnip binds the exact
 //     KMD fence strictly after vkQueueSubmit via EVT_METAL_CB_FENCE_BIND (20).
@@ -34,6 +41,10 @@ static constexpr uint32_t kTbMetalPerfMethodEmitBatch    = 0x7104u;
 static constexpr uint32_t kTbMetalPerfEventBytes         = 32u;
 static constexpr uint32_t kTbMetalPerfMaxBatch           = 16u;
 static constexpr uint32_t kTbMetalPerfTimebaseHz         = 24000000u;
+static constexpr uint32_t kTbMetalPerfFlagLean           = 0x10u; // TB376FC_PERF_HDR_FLAG_LEAN
+static constexpr uint32_t kTbMetalPerfStatusFullBit      = 0x00000001u;
+static constexpr uint64_t kTbMetalPerfReprobeIntervalTicks =
+    static_cast<uint64_t>(kTbMetalPerfTimebaseHz) / UINT64_C(4); // 250 ms @ 24 MHz
 
 // Locked PRF1 event types allowed from userspace (drivers/common/Tb376fcPerfTrace.h).
 static constexpr uint16_t kTbMetalPerfEvtCommit          = 3u;   // TB376FC_PERF_EVT_METAL_COMMIT
@@ -50,6 +61,10 @@ static constexpr uint16_t kTbMetalPerfRpFlagGmem         = 0x0100u;
 static constexpr uint16_t kTbMetalPerfRpFlagSysmem       = 0x0200u;
 static constexpr uint16_t kTbMetalPerfRpFlagLoad         = 0x0400u;
 static constexpr uint16_t kTbMetalPerfRpFlagStore        = 0x0800u;
+static constexpr uint16_t kTbMetalPerfRpFlagUbwcColor    = 0x1000u; // V2 GPU span per-pass UBWC
+static constexpr uint16_t kTbMetalPerfRpFlagBlendEn      = 0x2000u; // V2 GPU span per-pass blend
+static constexpr uint16_t kTbMetalPerfRpFlagHasDepth     = 0x4000u; // V2 GPU span per-pass depth
+static constexpr uint16_t kTbMetalPerfRpFlagPassFlagsV2  = 0x8000u; // V2 GPU span per-pass flags valid
 
 // Metal / M2V sub-flags packed into cpuFlags[15:8] (exact match with Tb376fcPerfTrace.h).
 static constexpr uint16_t kTbMetalPerfM2vFlagSplitV2       = 0x0100u; // TB376FC_PERF_M2V_FLAG_SPLIT_V2
@@ -62,6 +77,7 @@ static constexpr uint16_t kTbMetalPerfM2vFlagWallDetail    = 0x1000u; // TB376FC
 static constexpr uint16_t kTbMetalPerfBindFlagCoalesced    = 0x0100u; // TB376FC_PERF_BIND_FLAG_COALESCED
 
 // Shader/RT metadata sub-flags (exact match with Tb376fcPerfTrace.h).
+static constexpr uint16_t kTbMetalPerfShaderFlagStaticV2     = 0x0080u; // V2 strictly static IR3 metadata
 static constexpr uint16_t kTbMetalPerfShaderFlagGmem         = 0x0100u;
 static constexpr uint16_t kTbMetalPerfShaderFlagHasDepth     = 0x0200u;
 static constexpr uint16_t kTbMetalPerfShaderFlagBlendEn      = 0x0400u;
@@ -324,11 +340,13 @@ static inline TbMetalPerfEvent tbMetalPerfMakeCbFenceBindEvent(
     return ev;
 }
 
-// Dual clock sample capturing kernel-accounted per-thread CPU time and monotonic wall time.
+// Dual clock sample capturing kernel-accounted per-thread CPU time, monotonic wall time,
+// and thread identity so cross-thread start/end pairs never subtract mismatched thread clocks.
 struct TbMetalPerfClockSample {
     uint64_t threadCpuNs = 0ull;
     uint64_t wallNs = 0ull;
     bool isTrueThreadCpu = false;
+    uint64_t threadId = 0ull;
 };
 
 using TbMetalPerfSampleFn = TbMetalPerfClockSample (*)(void);
@@ -336,9 +354,10 @@ using TbMetalPerfSampleFn = TbMetalPerfClockSample (*)(void);
 // Sandbox-safe kernel-accounted per-thread CPU time (user + system, in nanoseconds).
 // Uses thread_info(THREAD_EXTENDED_INFO) (which XNU computes in nanoseconds) with fallback to
 // THREAD_BASIC_INFO, avoiding SYS_thread_selfusage (CLOCK_THREAD_CPUTIME_ID) under Seatbelt.
-static inline uint64_t tbMetalPerfThreadCpuNs(bool *outIsTrueThreadCpu = nullptr) {
 #if defined(__APPLE__)
-    const mach_port_t selfThread = pthread_mach_thread_np(pthread_self());
+static inline uint64_t tbMetalPerfThreadCpuNsForPort(
+    mach_port_t selfThread,
+    bool *outIsTrueThreadCpu = nullptr) {
     thread_extended_info_data_t extInfo{};
     mach_msg_type_number_t extCount = THREAD_EXTENDED_INFO_COUNT;
     if (thread_info(selfThread, THREAD_EXTENDED_INFO,
@@ -356,17 +375,28 @@ static inline uint64_t tbMetalPerfThreadCpuNs(bool *outIsTrueThreadCpu = nullptr
                (static_cast<uint64_t>(basicInfo.user_time.microseconds) +
                 static_cast<uint64_t>(basicInfo.system_time.microseconds)) * UINT64_C(1000);
     }
-#endif
     if (outIsTrueThreadCpu) *outIsTrueThreadCpu = false;
     return 0ull;
+}
+#endif
+
+static inline uint64_t tbMetalPerfThreadCpuNs(bool *outIsTrueThreadCpu = nullptr) {
+#if defined(__APPLE__)
+    return tbMetalPerfThreadCpuNsForPort(pthread_mach_thread_np(pthread_self()), outIsTrueThreadCpu);
+#else
+    if (outIsTrueThreadCpu) *outIsTrueThreadCpu = false;
+    return 0ull;
+#endif
 }
 
 #if defined(__APPLE__)
 static inline TbMetalPerfClockSample tbMetalPerfSampleNow() {
     TbMetalPerfClockSample s{};
+    const mach_port_t selfThread = pthread_mach_thread_np(pthread_self());
+    s.threadId = static_cast<uint64_t>(selfThread);
     s.wallNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     bool ok = false;
-    const uint64_t cpuNs = tbMetalPerfThreadCpuNs(&ok);
+    const uint64_t cpuNs = tbMetalPerfThreadCpuNsForPort(selfThread, &ok);
     s.isTrueThreadCpu = ok;
     s.threadCpuNs = ok ? cpuNs : s.wallNs;
     return s;
@@ -377,34 +407,132 @@ using TbMetalPerfEnabledFn = uint32_t (*)(void);
 using TbMetalPerfEmitBatchFn = int (*)(const void *events, uint32_t count);
 using TbMetalPerfSetTlsCbFn = uint32_t (*)(uint32_t);
 using TbMetalPerfLastFenceFn = uint32_t (*)(void);
+using TbMetalPerfNowTicksFn = uint64_t (*)(void);
 
 struct TbMetalPerfRuntime {
-    std::atomic<bool> enabled{false};
+    static constexpr uint8_t kStateOff    = 0u; // Prod / boot-off / boot-lean: 0 probes, 0 traps
+    static constexpr uint8_t kStatePaused = 1u; // Dynamic PRFD or PRFL lean: 0 thread_info, slow heartbeat
+    static constexpr uint8_t kStateActive = 2u; // Full userspace tracing active
+
+    std::atomic<uint8_t> state{kStateOff};
+    std::atomic<TbMetalPerfEnabledFn> probeFn{nullptr};
+    std::atomic<TbMetalPerfEnabledFn> liveProbeFn{nullptr};
     std::atomic<TbMetalPerfEmitBatchFn> emitFn{nullptr};
     std::atomic<TbMetalPerfSetTlsCbFn> setTlsCbFn{nullptr};
     std::atomic<TbMetalPerfLastFenceFn> lastFenceFn{nullptr};
+    std::atomic<uint64_t> nextReprobeTicks{0ull};
+    std::atomic<uint64_t> reprobeIntervalTicks{kTbMetalPerfReprobeIntervalTicks};
+
+    static inline bool statusIndicatesFull(uint32_t status) {
+        return ((status & kTbMetalPerfStatusFullBit) != 0u) &&
+               ((status & kTbMetalPerfFlagLean) == 0u);
+    }
+
+    static inline bool statusIndicatesLeanPaused(uint32_t status) {
+        return !statusIndicatesFull(status) &&
+               (status == 2u || (status & kTbMetalPerfFlagLean) != 0u);
+    }
 
     void init(
-        TbMetalPerfEnabledFn probeFn,
+        TbMetalPerfEnabledFn initialProbeFn,
         TbMetalPerfEmitBatchFn batchFn,
         TbMetalPerfSetTlsCbFn tlsCbFn = nullptr,
-        TbMetalPerfLastFenceFn fenceFn = nullptr) {
+        TbMetalPerfLastFenceFn fenceFn = nullptr,
+        TbMetalPerfEnabledFn liveFn = nullptr,
+        uint64_t intervalTicks = kTbMetalPerfReprobeIntervalTicks) {
+        probeFn.store(initialProbeFn, std::memory_order_release);
+        liveProbeFn.store(liveFn, std::memory_order_release);
         emitFn.store(batchFn, std::memory_order_release);
         setTlsCbFn.store(tlsCbFn, std::memory_order_release);
         lastFenceFn.store(fenceFn, std::memory_order_release);
-        const bool on = (probeFn != nullptr && batchFn != nullptr && probeFn() != 0u);
-        enabled.store(on, std::memory_order_release);
+        reprobeIntervalTicks.store(intervalTicks, std::memory_order_release);
+        nextReprobeTicks.store(0ull, std::memory_order_release);
+        uint8_t nextState = kStateOff;
+        if (initialProbeFn != nullptr && batchFn != nullptr) {
+            const uint32_t st = initialProbeFn();
+            if (statusIndicatesFull(st)) {
+                nextState = kStateActive;
+            } else if (statusIndicatesLeanPaused(st)) {
+                nextState = kStatePaused;
+            }
+        }
+        state.store(nextState, std::memory_order_release);
     }
 
     void reset() {
-        enabled.store(false, std::memory_order_release);
+        state.store(kStateOff, std::memory_order_release);
+        probeFn.store(nullptr, std::memory_order_release);
+        liveProbeFn.store(nullptr, std::memory_order_release);
         emitFn.store(nullptr, std::memory_order_release);
         setTlsCbFn.store(nullptr, std::memory_order_release);
         lastFenceFn.store(nullptr, std::memory_order_release);
+        nextReprobeTicks.store(0ull, std::memory_order_release);
+        reprobeIntervalTicks.store(kTbMetalPerfReprobeIntervalTicks, std::memory_order_release);
+    }
+
+    inline uint8_t loadState() const {
+        return state.load(std::memory_order_relaxed);
     }
 
     inline bool isEnabled() const {
-        return __builtin_expect(enabled.load(std::memory_order_relaxed), 0);
+        return __builtin_expect(state.load(std::memory_order_relaxed) == kStateActive, 0);
+    }
+
+    inline bool isPaused() const {
+        return __builtin_expect(state.load(std::memory_order_relaxed) == kStatePaused, 0);
+    }
+
+    inline void enterPaused(uint64_t nowTicks) {
+        uint8_t expected = kStateActive;
+        const uint64_t interval = reprobeIntervalTicks.load(std::memory_order_relaxed);
+        const uint64_t due = (nowTicks <= UINT64_MAX - interval) ? (nowTicks + interval) : UINT64_MAX;
+        nextReprobeTicks.store(due, std::memory_order_release);
+        (void)state.compare_exchange_strong(
+            expected, kStatePaused, std::memory_order_acq_rel, std::memory_order_relaxed);
+    }
+
+    // Slow heartbeat reprobe while dynamically paused (PRFD / PRFL).
+    // In production (kStateOff), never reached; in kStatePaused, probes at most once per
+    // reprobeIntervalTicks (default 250 ms) with zero thread_info() traps.
+    inline bool maybeReprobe(uint64_t nowTicks) {
+        const uint8_t cur = state.load(std::memory_order_relaxed);
+        if (cur == kStateActive) {
+            return true;
+        }
+        if (cur != kStatePaused) {
+            return false;
+        }
+        uint64_t due = nextReprobeTicks.load(std::memory_order_relaxed);
+        if (due != 0ull && nowTicks < due) {
+            return false;
+        }
+        const uint64_t interval = reprobeIntervalTicks.load(std::memory_order_relaxed);
+        const uint64_t nextDue = (nowTicks <= UINT64_MAX - interval) ? (nowTicks + interval) : UINT64_MAX;
+        if (!nextReprobeTicks.compare_exchange_strong(
+                due, nextDue, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+            return state.load(std::memory_order_acquire) == kStateActive;
+        }
+        TbMetalPerfEnabledFn fn = liveProbeFn.load(std::memory_order_acquire);
+        if (!fn) {
+            fn = probeFn.load(std::memory_order_acquire);
+        }
+        if (fn && statusIndicatesFull(fn())) {
+            state.store(kStateActive, std::memory_order_release);
+            return true;
+        }
+        return false;
+    }
+
+    // Single relaxed atomic load in production (kStateOff -> immediate false, 0 clock/syscall calls).
+    inline bool checkEnabledOrReprobe(TbMetalPerfNowTicksFn nowTicksFn) {
+        const uint8_t cur = state.load(std::memory_order_relaxed);
+        if (__builtin_expect(cur == kStateOff, 1)) {
+            return false;
+        }
+        if (cur == kStateActive) {
+            return true;
+        }
+        return maybeReprobe(nowTicksFn ? nowTicksFn() : 0ull);
     }
 
     inline uint32_t setTlsMetalCb(uint32_t cbId) const {
@@ -417,13 +545,13 @@ struct TbMetalPerfRuntime {
         return fn ? fn() : 0u;
     }
 
-    int flushBatch(const TbMetalPerfEvent *events, uint32_t count) {
+    int flushBatch(const TbMetalPerfEvent *events, uint32_t count, uint64_t nowTicks = 0ull) {
         if (!isEnabled() || !events || count == 0u) {
             return 0;
         }
         TbMetalPerfEmitBatchFn fn = emitFn.load(std::memory_order_acquire);
         if (!fn) {
-            enabled.store(false, std::memory_order_release);
+            state.store(kStateOff, std::memory_order_release);
             return 0;
         }
         uint32_t sent = 0u;
@@ -433,8 +561,10 @@ struct TbMetalPerfRuntime {
                 : (count - sent);
             const int rc = fn(events + sent, chunk);
             if (rc == 0) {
-                // Transient PRFD pause in KMD: drop remaining events without latching
-                // disabled so subsequent PRFE runs resume seamlessly on long-lived daemons.
+                // Transient PRFD pause or PRFL Lean mode in KMD: transition to PAUSED_REPROBE
+                // so Metal genuinely skips ALL thread_info() calls and per-CB 0x7104 traps
+                // until a later slow heartbeat observes PRFE resume.
+                enterPaused(nowTicks);
                 return static_cast<int>(sent);
             }
             if (rc < 0) {
@@ -474,6 +604,36 @@ struct TbMetalPerfTlsCbScope {
     }
 };
 
+// RAII scope stamping the owning Metal CB ID onto the caller's thread-local enqueue slot so
+// EncodeBatch::add() records exact work-owner identity per closure (0 = explicitly unassigned).
+// When rt.isEnabled() is false (production or Lean/paused), executes a single relaxed load and 0 writes.
+struct TbMetalPerfEnqueueOwnerScope {
+    uint32_t *slot;
+    uint32_t prev;
+    bool active;
+
+    inline TbMetalPerfEnqueueOwnerScope(
+        const TbMetalPerfRuntime &rt,
+        uint32_t *tlsSlot,
+        uint32_t cbId)
+        : slot(tlsSlot), prev(0u), active(false) {
+        if (__builtin_expect(rt.isEnabled(), 0) && tlsSlot != nullptr) {
+            prev = *tlsSlot;
+            *tlsSlot = cbId;
+            active = true;
+        }
+    }
+
+    TbMetalPerfEnqueueOwnerScope(const TbMetalPerfEnqueueOwnerScope &) = delete;
+    TbMetalPerfEnqueueOwnerScope &operator=(const TbMetalPerfEnqueueOwnerScope &) = delete;
+
+    inline ~TbMetalPerfEnqueueOwnerScope() {
+        if (__builtin_expect(active, 0)) {
+            *slot = prev;
+        }
+    }
+};
+
 // Per-command-buffer split timing summary separating true thread CPU time, active wall time,
 // preemption/wait delta, encode queue wait, commit wall time, and idle CB lifetime.
 struct TbMetalPerfSplitTiming {
@@ -495,9 +655,11 @@ struct TbMetalPerfCbTiming {
     uint64_t activeEncWallNs = 0ull;
     uint64_t encStartCpuNs = 0ull;
     uint64_t encStartWallNs = 0ull;
+    uint64_t encStartThreadId = 0ull;
     uint64_t commitTicks = 0ull;
     uint64_t commitCpuStartNs = 0ull;
     uint64_t commitWallStartNs = 0ull;
+    uint64_t commitStartThreadId = 0ull;
     uint64_t enqueueTicks = 0ull;
     uint32_t surfaceArg = 0u;
     bool encActive = false;
@@ -514,6 +676,7 @@ struct TbMetalPerfCbTiming {
         if (!encActive) {
             encStartCpuNs = s.threadCpuNs;
             encStartWallNs = s.wallNs;
+            encStartThreadId = s.threadId;
             encStartTrueCpu = s.isTrueThreadCpu;
             if (!s.isTrueThreadCpu) {
                 callerTrueThreadCpu = false;
@@ -528,7 +691,8 @@ struct TbMetalPerfCbTiming {
                 ? (s.wallNs - encStartWallNs)
                 : 0ull;
             activeEncWallNs += wDelta;
-            if (encStartTrueCpu && s.isTrueThreadCpu) {
+            const bool sameThread = (encStartThreadId == s.threadId);
+            if (encStartTrueCpu && s.isTrueThreadCpu && sameThread) {
                 if (s.threadCpuNs >= encStartCpuNs) {
                     activeEncCpuNs += (s.threadCpuNs - encStartCpuNs);
                 }
@@ -538,6 +702,7 @@ struct TbMetalPerfCbTiming {
             }
             encStartCpuNs = 0ull;
             encStartWallNs = 0ull;
+            encStartThreadId = 0ull;
             encStartTrueCpu = false;
             encActive = false;
         }
@@ -550,6 +715,7 @@ struct TbMetalPerfCbTiming {
         commitTicks = nowTicks;
         commitCpuStartNs = s.threadCpuNs;
         commitWallStartNs = s.wallNs;
+        commitStartThreadId = s.threadId;
         commitStartTrueCpu = s.isTrueThreadCpu;
         if (!s.isTrueThreadCpu) {
             callerTrueThreadCpu = false;
@@ -564,7 +730,8 @@ struct TbMetalPerfCbTiming {
                 ? (s.wallNs - commitWallStartNs)
                 : 0ull;
             activeEncWallNs += wDelta;
-            if (commitStartTrueCpu && s.isTrueThreadCpu) {
+            const bool sameThread = (commitStartThreadId == s.threadId);
+            if (commitStartTrueCpu && s.isTrueThreadCpu && sameThread) {
                 if (s.threadCpuNs >= commitCpuStartNs) {
                     activeEncCpuNs += (s.threadCpuNs - commitCpuStartNs);
                 }
@@ -574,6 +741,7 @@ struct TbMetalPerfCbTiming {
             }
             commitCpuStartNs = 0ull;
             commitWallStartNs = 0ull;
+            commitStartThreadId = 0ull;
             commitStartTrueCpu = false;
             commitCpuActive = false;
         }
@@ -622,7 +790,8 @@ static inline TbMetalPerfEncDelta tbMetalPerfDiffSamples(
     const TbMetalPerfClockSample &end) {
     TbMetalPerfEncDelta out{};
     out.wallNs = (end.wallNs >= start.wallNs) ? (end.wallNs - start.wallNs) : 0ull;
-    out.isTrueThreadCpu = start.isTrueThreadCpu && end.isTrueThreadCpu;
+    const bool sameThread = (start.threadId == end.threadId);
+    out.isTrueThreadCpu = start.isTrueThreadCpu && end.isTrueThreadCpu && sameThread;
     if (out.isTrueThreadCpu) {
         out.cpuNs = (end.threadCpuNs >= start.threadCpuNs)
             ? (end.threadCpuNs - start.threadCpuNs)
@@ -633,88 +802,210 @@ static inline TbMetalPerfEncDelta tbMetalPerfDiffSamples(
     return out;
 }
 
-// Single-writer thread-local EncodeThread CPU + wall accumulator (zero locks, zero heap allocs).
+// Single-writer thread-local EncodeThread per-CB CPU + wall accumulator (zero locks, zero heap allocs).
+// Attributes EncodeThread CPU/wall ticks strictly to each work-owner CB ID on owner transitions:
+//   - Interleaved A/B/A encoding and out-of-order submit (B submits before A) charge A's ticks
+//     strictly to A and B's ticks strictly to B.
+//   - Unassigned/unknown work (cbId == 0) accumulates in unassigned{Cpu,Wall}Ns and is NEVER
+//     charged to any command buffer.
+//   - Failed/parked/abandoned submits discard only their own CB's ticks into discarded{Cpu,Wall}Ns
+//     without affecting any other live command buffer.
+//   - Cross-thread clock mismatches fall back to wall delta and clear isTrueThreadCpu so downstream
+//     analysis marks the CB as WALL_CLOCK_FALLBACK.
 struct TbMetalPerfEncThreadAcc {
-    uint64_t batchCpuStartNs = 0ull;
-    uint64_t batchWallStartNs = 0ull;
-    uint64_t accumCpuNs = 0ull;
-    uint64_t accumWallNs = 0ull;
-    uint64_t lastSubmitCpuNs = 0ull;
-    uint64_t lastSubmitWallNs = 0ull;
-    bool batchActive = false;
-    bool batchStartTrueCpu = false;
-    bool allTrueCpuSinceLastSubmit = true;
-    bool hasAnySampleSinceLastSubmit = false;
+    static constexpr uint32_t kMaxTrackedCbs = 64u;
 
-    inline void onBatchBegin(const TbMetalPerfClockSample &s) {
-        batchCpuStartNs = s.threadCpuNs;
-        batchWallStartNs = s.wallNs;
-        batchStartTrueCpu = s.isTrueThreadCpu;
-        if (!s.isTrueThreadCpu) {
-            allTrueCpuSinceLastSubmit = false;
+    struct CbSlot {
+        uint32_t cbId = 0u;
+        uint64_t cpuNs = 0ull;
+        uint64_t wallNs = 0ull;
+        uint64_t lastTouchedSeq = 0ull;
+        bool allTrueCpu = true;
+        bool hasSample = false;
+        bool occupied = false;
+    };
+
+    CbSlot slots[kMaxTrackedCbs]{};
+    uint64_t touchSeq = 0ull;
+
+    uint32_t currentOwnerCbId = 0u;
+    uint64_t segCpuStartNs = 0ull;
+    uint64_t segWallStartNs = 0ull;
+    uint64_t segStartThreadId = 0ull;
+    bool batchActive = false;
+    bool segStartTrueCpu = false;
+
+    uint64_t unassignedCpuNs = 0ull;
+    uint64_t unassignedWallNs = 0ull;
+    uint64_t discardedCpuNs = 0ull;
+    uint64_t discardedWallNs = 0ull;
+    uint32_t evictedCbCount = 0u;
+
+    inline uint32_t activeOwnerCbId() const {
+        return currentOwnerCbId;
+    }
+
+    inline uint32_t trackedCbCount() const {
+        uint32_t n = 0u;
+        for (uint32_t i = 0u; i < kMaxTrackedCbs; ++i) {
+            if (slots[i].occupied) ++n;
         }
-        hasAnySampleSinceLastSubmit = true;
+        return n;
+    }
+
+    inline CbSlot *findSlot(uint32_t cbId) {
+        if (cbId == 0u) return nullptr;
+        for (uint32_t i = 0u; i < kMaxTrackedCbs; ++i) {
+            if (slots[i].occupied && slots[i].cbId == cbId) {
+                return &slots[i];
+            }
+        }
+        return nullptr;
+    }
+
+    inline CbSlot *findOrAllocSlot(uint32_t cbId) {
+        if (cbId == 0u) return nullptr;
+        CbSlot *freeSlot = nullptr;
+        CbSlot *oldestSlot = &slots[0];
+        for (uint32_t i = 0u; i < kMaxTrackedCbs; ++i) {
+            if (slots[i].occupied) {
+                if (slots[i].cbId == cbId) {
+                    return &slots[i];
+                }
+                if (slots[i].lastTouchedSeq < oldestSlot->lastTouchedSeq) {
+                    oldestSlot = &slots[i];
+                }
+            } else if (!freeSlot) {
+                freeSlot = &slots[i];
+            }
+        }
+        CbSlot *target = freeSlot;
+        if (!target) {
+            // Table full: evict oldest abandoned CB into discarded stats (NEVER to another CB).
+            discardedCpuNs += oldestSlot->cpuNs;
+            discardedWallNs += oldestSlot->wallNs;
+            ++evictedCbCount;
+            target = oldestSlot;
+        }
+        *target = CbSlot{};
+        target->cbId = cbId;
+        target->occupied = true;
+        target->lastTouchedSeq = ++touchSeq;
+        return target;
+    }
+
+    inline void flushCurrentSegment(const TbMetalPerfClockSample &s) {
+        if (!batchActive) {
+            return;
+        }
+        const uint64_t wDelta = (s.wallNs >= segWallStartNs)
+            ? (s.wallNs - segWallStartNs)
+            : 0ull;
+        const bool sameThread = (segStartThreadId == s.threadId);
+        const bool trueCpu = segStartTrueCpu && s.isTrueThreadCpu && sameThread;
+        const uint64_t cDelta = trueCpu
+            ? ((s.threadCpuNs >= segCpuStartNs) ? (s.threadCpuNs - segCpuStartNs) : 0ull)
+            : wDelta;
+
+        if (currentOwnerCbId == 0u) {
+            unassignedCpuNs += cDelta;
+            unassignedWallNs += wDelta;
+        } else if (CbSlot *slot = findOrAllocSlot(currentOwnerCbId)) {
+            slot->cpuNs += cDelta;
+            slot->wallNs += wDelta;
+            if (!trueCpu) {
+                slot->allTrueCpu = false;
+            }
+            slot->hasSample = true;
+            slot->lastTouchedSeq = ++touchSeq;
+        }
+        segCpuStartNs = s.threadCpuNs;
+        segWallStartNs = s.wallNs;
+        segStartThreadId = s.threadId;
+        segStartTrueCpu = s.isTrueThreadCpu;
+    }
+
+    inline void onBatchBegin(const TbMetalPerfClockSample &s, uint32_t initialOwnerCbId = 0u) {
+        currentOwnerCbId = initialOwnerCbId;
+        segCpuStartNs = s.threadCpuNs;
+        segWallStartNs = s.wallNs;
+        segStartThreadId = s.threadId;
+        segStartTrueCpu = s.isTrueThreadCpu;
         batchActive = true;
+    }
+
+    inline void switchOwner(uint32_t newOwnerCbId, const TbMetalPerfClockSample &s) {
+        if (!batchActive) {
+            onBatchBegin(s, newOwnerCbId);
+            return;
+        }
+        if (newOwnerCbId == currentOwnerCbId) {
+            return;
+        }
+        flushCurrentSegment(s);
+        currentOwnerCbId = newOwnerCbId;
     }
 
     inline void onBatchEnd(const TbMetalPerfClockSample &s) {
         if (batchActive) {
-            const uint64_t wDelta = (s.wallNs >= batchWallStartNs)
-                ? (s.wallNs - batchWallStartNs)
-                : 0ull;
-            accumWallNs += wDelta;
-            if (batchStartTrueCpu && s.isTrueThreadCpu) {
-                if (s.threadCpuNs >= batchCpuStartNs) {
-                    accumCpuNs += (s.threadCpuNs - batchCpuStartNs);
-                }
-            } else {
-                allTrueCpuSinceLastSubmit = false;
-                accumCpuNs += wDelta;
-            }
-            batchCpuStartNs = 0ull;
-            batchWallStartNs = 0ull;
-            batchStartTrueCpu = false;
+            flushCurrentSegment(s);
+            currentOwnerCbId = 0u;
+            segCpuStartNs = 0ull;
+            segWallStartNs = 0ull;
+            segStartThreadId = 0ull;
+            segStartTrueCpu = false;
             batchActive = false;
         }
     }
 
-    inline TbMetalPerfEncDelta consumeForSubmit(const TbMetalPerfClockSample &s) {
+    inline TbMetalPerfEncDelta consumeForSubmit(uint32_t cbId, const TbMetalPerfClockSample &s) {
         if (batchActive) {
-            const uint64_t wDelta = (s.wallNs >= batchWallStartNs)
-                ? (s.wallNs - batchWallStartNs)
-                : 0ull;
-            accumWallNs += wDelta;
-            if (batchStartTrueCpu && s.isTrueThreadCpu) {
-                if (s.threadCpuNs >= batchCpuStartNs) {
-                    accumCpuNs += (s.threadCpuNs - batchCpuStartNs);
-                }
-            } else {
-                allTrueCpuSinceLastSubmit = false;
-                accumCpuNs += wDelta;
-            }
-            batchCpuStartNs = s.threadCpuNs;
-            batchWallStartNs = s.wallNs;
-            batchStartTrueCpu = s.isTrueThreadCpu;
+            flushCurrentSegment(s);
         }
+        currentOwnerCbId = 0u;
         TbMetalPerfEncDelta out{};
-        out.cpuNs = (accumCpuNs >= lastSubmitCpuNs) ? (accumCpuNs - lastSubmitCpuNs) : 0ull;
-        out.wallNs = (accumWallNs >= lastSubmitWallNs) ? (accumWallNs - lastSubmitWallNs) : 0ull;
-        out.isTrueThreadCpu = (hasAnySampleSinceLastSubmit ? allTrueCpuSinceLastSubmit : s.isTrueThreadCpu) &&
-                              s.isTrueThreadCpu;
-        lastSubmitCpuNs = accumCpuNs;
-        lastSubmitWallNs = accumWallNs;
-        allTrueCpuSinceLastSubmit = true;
-        hasAnySampleSinceLastSubmit = false;
+        if (CbSlot *slot = findSlot(cbId)) {
+            out.cpuNs = slot->cpuNs;
+            out.wallNs = slot->wallNs;
+            out.isTrueThreadCpu = (slot->hasSample ? slot->allTrueCpu : s.isTrueThreadCpu) &&
+                                  s.isTrueThreadCpu;
+            *slot = CbSlot{};
+        } else {
+            out.isTrueThreadCpu = s.isTrueThreadCpu;
+        }
         return out;
+    }
+
+    inline void discardSubmit(uint32_t cbId, const TbMetalPerfClockSample &s) {
+        if (batchActive) {
+            flushCurrentSegment(s);
+        }
+        currentOwnerCbId = 0u;
+        if (CbSlot *slot = findSlot(cbId)) {
+            discardedCpuNs += slot->cpuNs;
+            discardedWallNs += slot->wallNs;
+            *slot = CbSlot{};
+        }
+    }
+
+    inline void abandonCb(uint32_t cbId) {
+        if (currentOwnerCbId == cbId) {
+            currentOwnerCbId = 0u;
+        }
+        if (CbSlot *slot = findSlot(cbId)) {
+            discardedCpuNs += slot->cpuNs;
+            discardedWallNs += slot->wallNs;
+            *slot = CbSlot{};
+        }
     }
 
     inline void resetBatchStartAfterOverhead(const TbMetalPerfClockSample &s) {
         if (batchActive) {
-            batchCpuStartNs = s.threadCpuNs;
-            batchWallStartNs = s.wallNs;
-            batchStartTrueCpu = s.isTrueThreadCpu;
-            allTrueCpuSinceLastSubmit = s.isTrueThreadCpu;
-            hasAnySampleSinceLastSubmit = true;
+            currentOwnerCbId = 0u;
+            segCpuStartNs = s.threadCpuNs;
+            segWallStartNs = s.wallNs;
+            segStartThreadId = s.threadId;
+            segStartTrueCpu = s.isTrueThreadCpu;
         }
     }
 };
@@ -775,12 +1066,12 @@ struct TbMetalPerfBatch {
         return true;
     }
 
-    inline int flush(TbMetalPerfRuntime &rt) {
+    inline int flush(TbMetalPerfRuntime &rt, uint64_t nowTicks = 0ull) {
         if (count == 0u) {
             return 0;
         }
         const uint32_t n = count;
         count = 0u;
-        return rt.flushBatch(events, n);
+        return rt.flushBatch(events, n, nowTicks);
     }
 };

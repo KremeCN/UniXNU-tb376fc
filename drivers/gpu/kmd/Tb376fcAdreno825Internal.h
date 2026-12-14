@@ -563,15 +563,16 @@ static inline Tb376fcA825PerfBatchResult tb376fcA825IngestPerfBatch(
     Tb376fcA825PerfNowFn nowFn,
     Tb376fcA825PerfEmitAtFn emitFn,
     void *ctx) {
+    const uint32_t fullOn = (perfEnabled & 1u);
     Tb376fcA825PerfBatchResult res = {
         TB376FC_A825_OK,
-        (perfEnabled != 0u) ? 1u : 0u,
+        fullOn,
         0u,
         0u,
     };
     if (inSz == 0u) {
         if (outBuf && outSz >= sizeof(uint32_t)) {
-            tb376fcA825PerfWrLe32(static_cast<uint8_t *>(outBuf), res.enabled);
+            tb376fcA825PerfWrLe32(static_cast<uint8_t *>(outBuf), fullOn ? perfEnabled : 0u);
         }
         return res;
     }
@@ -614,7 +615,7 @@ static inline Tb376fcA825PerfBatchResult tb376fcA825IngestPerfBatch(
         return res;
     }
     if (outBuf && outSz >= sizeof(uint32_t)) {
-        tb376fcA825PerfWrLe32(static_cast<uint8_t *>(outBuf), 1u);
+        tb376fcA825PerfWrLe32(static_cast<uint8_t *>(outBuf), perfEnabled);
     }
     return res;
 }
@@ -1497,6 +1498,7 @@ void a825TryRetireStampsFromIrq(uint32_t obsFence);
 
 extern "C" {
 extern uint32_t tb376fcPerfTraceEnabled(void);
+extern uint32_t tb376fcPerfTraceKmdStatus(void);
 extern void tb376fcPerfTraceRecord(
     uint16_t type,
     uint32_t pid,

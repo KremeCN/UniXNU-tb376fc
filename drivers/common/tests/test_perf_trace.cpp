@@ -58,6 +58,20 @@ static bool testAbiSizesOffsetsAndCodec() {
     CHECK(TB376FC_PERF_SHADER_FLAG_STORE_OP_STORE == 0x2000u);
     CHECK(TB376FC_PERF_SHADER_FLAG_IS_COMPUTE == 0x4000u);
     CHECK(TB376FC_PERF_SHADER_FLAG_UBWC_COLOR == 0x8000u);
+    CHECK(TB376FC_PERF_SHADER_FLAG_STATIC_V2 == 0x0080u);
+    CHECK(TB376FC_PERF_RP_FLAG_UBWC_COLOR == 0x1000u);
+    CHECK(TB376FC_PERF_RP_FLAG_BLEND_EN == 0x2000u);
+    CHECK(TB376FC_PERF_RP_FLAG_HAS_DEPTH == 0x4000u);
+    CHECK(TB376FC_PERF_RP_FLAG_PASS_FLAGS_V2 == 0x8000u);
+    CHECK(TB376FC_PERF_HDR_FLAG_LEAN == 0x10u);
+    CHECK(TB376FC_PERF_FLAG_LEAN == 0x10u);
+    CHECK(TB376FC_PERF_MODE_OFF == 0u && TB376FC_PERF_MODE_FULL == 1u && TB376FC_PERF_MODE_LEAN == 2u);
+    CHECK(TB376FC_PERF_SCENARIO_INSTANT == 0u && TB376FC_PERF_SCENARIO_START == 1u &&
+          TB376FC_PERF_SCENARIO_STOP == 2u && TB376FC_PERF_SCENARIO_PHASE == 3u);
+    CHECK(TB376FC_PERF_PHASE_DOWN == 1u && TB376FC_PERF_PHASE_DRAG == 2u &&
+          TB376FC_PERF_PHASE_CONSTANT_HOLD == 3u && TB376FC_PERF_PHASE_RELEASE == 4u &&
+          TB376FC_PERF_PHASE_INERTIA == 5u && TB376FC_PERF_PHASE_TRANSITION == 6u &&
+          TB376FC_PERF_PHASE_IDLE == 7u);
     CHECK(TB376FC_PERF_EVT_METAL_CPU_DETAIL == 17u);
     CHECK(TB376FC_PERF_EVT_RENDER_PASS_GPU_SPAN == 18u);
     CHECK(TB376FC_PERF_EVT_THERMAL_SAMPLE == 19u);
@@ -176,6 +190,30 @@ static bool testAbiSizesOffsetsAndCodec() {
     CHECK(((smAux >> 24u) & 0xFFFFULL) == 4096ULL);
     CHECK(((smAux >> 40u) & 0xFFULL) == 8ULL);
     CHECK(((smAux >> 48u) & 0xFFFFULL) == 0xBEEFULL);
+
+    // KMD 0x7104 status word + capture generation helpers (OFF/LEAN -> 0, FULL -> 1 | (gen<<8))
+    CHECK(tb376fc_perf_pack_kmd_status(TB376FC_PERF_MODE_OFF, 7u) == 0u);
+    CHECK(tb376fc_perf_pack_kmd_status(TB376FC_PERF_MODE_LEAN, 7u) == 0u);
+    CHECK(tb376fc_perf_status_is_full(0u) == 0u);
+    const uint32_t stFull = tb376fc_perf_pack_kmd_status(TB376FC_PERF_MODE_FULL, 0x01234567u);
+    CHECK(stFull == (1u | (0x234567u << 8u)));
+    CHECK(tb376fc_perf_status_is_full(stFull) == 1u);
+    CHECK(tb376fc_perf_status_capture_gen(stFull) == 0x234567u);
+    CHECK(tb376fc_perf_status_is_full(1u) == 1u && tb376fc_perf_status_capture_gen(1u) == 0u);
+
+    // Phase sub-marker aux packing/unpacking roundtrip
+    const uint64_t phAux = tb376fc_perf_pack_phase_aux(
+        TB376FC_PERF_PHASE_CONSTANT_HOLD,
+        TB376FC_PERF_SUBSTEP_MT_HOLD,
+        2u,
+        5u,
+        static_cast<uint16_t>(TB376FC_PERF_PHASE_FLAG_EDGE_SWIPE | TB376FC_PERF_PHASE_FLAG_DIRECTION));
+    CHECK(tb376fc_perf_phase_unpack_id(phAux) == TB376FC_PERF_PHASE_CONSTANT_HOLD);
+    CHECK(tb376fc_perf_phase_unpack_substep(phAux) == TB376FC_PERF_SUBSTEP_MT_HOLD);
+    CHECK(tb376fc_perf_phase_unpack_rep(phAux) == 2u);
+    CHECK(tb376fc_perf_phase_unpack_profile(phAux) == 5u);
+    CHECK(tb376fc_perf_phase_unpack_flags(phAux) ==
+          static_cast<uint16_t>(TB376FC_PERF_PHASE_FLAG_EDGE_SWIPE | TB376FC_PERF_PHASE_FLAG_DIRECTION));
     return true;
 }
 
@@ -451,11 +489,13 @@ static bool testUsbWireHelpersAndZlpAvoidance() {
     const uint8_t prfr[4] = { 'P', 'R', 'F', 'R' };
     const uint8_t prfe[4] = { 'P', 'R', 'F', 'E' };
     const uint8_t prfd[4] = { 'P', 'R', 'F', 'D' };
+    const uint8_t prfl[4] = { 'P', 'R', 'F', 'L' };
     const uint8_t badc[4] = { 'P', 'R', 'F', 'X' };
     CHECK(tb376fc_perf_ctrl_parse_cmd(prf0, 4u) == TB376FC_PERF_CTRL_HEADER);
     CHECK(tb376fc_perf_ctrl_parse_cmd(prfr, 4u) == TB376FC_PERF_CTRL_RESET);
     CHECK(tb376fc_perf_ctrl_parse_cmd(prfe, 4u) == TB376FC_PERF_CTRL_ENABLE);
     CHECK(tb376fc_perf_ctrl_parse_cmd(prfd, 4u) == TB376FC_PERF_CTRL_DISABLE);
+    CHECK(tb376fc_perf_ctrl_parse_cmd(prfl, 4u) == TB376FC_PERF_CTRL_ENABLE_LEAN);
     CHECK(tb376fc_perf_ctrl_parse_cmd(badc, 4u) == TB376FC_PERF_CTRL_INVALID);
     CHECK(tb376fc_perf_ctrl_parse_cmd(prf0, 3u) == TB376FC_PERF_CTRL_INVALID);
     CHECK(tb376fc_perf_ctrl_parse_cmd(nullptr, 4u) == TB376FC_PERF_CTRL_INVALID);
@@ -515,6 +555,52 @@ static bool testUsbWireHelpersAndZlpAvoidance() {
     return true;
 }
 
+static bool testLeanModeAndKmdStatusGen() {
+    tb376fc_perf_host_shutdown();
+    CHECK(tb376fcPerfTraceEnabled() == TB376FC_PERF_MODE_OFF);
+    CHECK(tb376fcPerfTraceKmdStatus() == 0u);
+
+    // FULL mode sets bit0 and non-zero capture generation
+    CHECK(tb376fc_perf_set_enabled(TB376FC_PERF_MODE_FULL) == TB376FC_PERF_OK);
+    CHECK(tb376fcPerfTraceEnabled() == TB376FC_PERF_MODE_FULL);
+    const uint32_t stFull1 = tb376fcPerfTraceKmdStatus();
+    CHECK((stFull1 & 1u) == 1u);
+    const uint32_t gen1 = stFull1 >> 8u;
+    CHECK(gen1 >= 1u);
+    Tb376fcPerfHeader hdr = {};
+    CHECK(tb376fc_perf_snapshot_header(&hdr) == TB376FC_PERF_OK);
+    CHECK((hdr.flags & TB376FC_PERF_HDR_FLAG_ENABLED) != 0u);
+    CHECK((hdr.flags & TB376FC_PERF_HDR_FLAG_LEAN) == 0u);
+
+    // LEAN mode keeps ring enabled (mode==2), sets HDR_FLAG_LEAN, and clears KMD status to 0
+    CHECK(tb376fc_perf_set_enabled(TB376FC_PERF_MODE_LEAN) == TB376FC_PERF_OK);
+    CHECK(tb376fcPerfTraceEnabled() == TB376FC_PERF_MODE_LEAN);
+    CHECK(tb376fcPerfTraceKmdStatus() == 0u);
+    CHECK(tb376fc_perf_snapshot_header(&hdr) == TB376FC_PERF_OK);
+    CHECK((hdr.flags & TB376FC_PERF_HDR_FLAG_ENABLED) != 0u);
+    CHECK((hdr.flags & TB376FC_PERF_HDR_FLAG_LEAN) != 0u);
+
+    // Disabling after LEAN (PRFD before PRFP pull) MUST preserve sticky HDR_FLAG_LEAN
+    CHECK(tb376fc_perf_set_enabled(TB376FC_PERF_MODE_OFF) == TB376FC_PERF_OK);
+    CHECK(tb376fc_perf_snapshot_header(&hdr) == TB376FC_PERF_OK);
+    CHECK((hdr.flags & TB376FC_PERF_HDR_FLAG_ENABLED) == 0u);
+    CHECK((hdr.flags & TB376FC_PERF_HDR_FLAG_LEAN) != 0u);
+
+    // Reset + re-enable FULL advances capture generation so Turnip re-emits SHADER_META
+    tb376fc_perf_reset();
+    CHECK(tb376fc_perf_set_enabled(TB376FC_PERF_MODE_FULL) == TB376FC_PERF_OK);
+    const uint32_t stFull2 = tb376fcPerfTraceKmdStatus();
+    CHECK((stFull2 & 1u) == 1u);
+    CHECK((stFull2 >> 8u) > gen1);
+
+    // PRFL wire command parses cleanly to TB376FC_PERF_CTRL_ENABLE_LEAN
+    static const uint8_t kPrfl[4] = { 'P', 'R', 'F', 'L' };
+    CHECK(tb376fc_perf_ctrl_parse_cmd(kPrfl, sizeof(kPrfl)) == TB376FC_PERF_CTRL_ENABLE_LEAN);
+
+    tb376fc_perf_host_shutdown();
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -530,6 +616,7 @@ int main() {
         { "pinned_snapshot_consistency_while_live", testPinnedSnapshotConsistencyWhileLive },
         { "multithreaded_lock_free_stress", testMultithreadedLockFreeStress },
         { "usb_wire_helpers_and_zlp_avoidance", testUsbWireHelpersAndZlpAvoidance },
+        { "lean_mode_and_kmd_status_gen", testLeanModeAndKmdStatusGen },
     };
 
     int passed = 0;

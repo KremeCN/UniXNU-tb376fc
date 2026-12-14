@@ -2225,6 +2225,7 @@ def link_kernel(
         "external _tb376fc_perf_read_chunk",
         "external _tb376fcPerfTraceRecord",
         "external _tb376fcPerfTraceEnabled",
+        "external _tb376fcPerfTraceKmdStatus",
     ]
     for sym in req_strong:
         ok = any(sym in ln and "weak" not in ln for ln in nm_m)

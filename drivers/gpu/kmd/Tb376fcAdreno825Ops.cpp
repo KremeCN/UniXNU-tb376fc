@@ -18,6 +18,9 @@ extern int cpu_number(void);
 __attribute__((weak)) uint32_t tb376fcPerfTraceEnabled(void) {
     return 0u;
 }
+__attribute__((weak)) uint32_t tb376fcPerfTraceKmdStatus(void) {
+    return (tb376fcPerfTraceEnabled() == 1u) ? 1u : 0u;
+}
 
 __attribute__((weak)) void tb376fcPerfTraceRecord(
     uint16_t type,

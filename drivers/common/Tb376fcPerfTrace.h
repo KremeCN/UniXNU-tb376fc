@@ -51,6 +51,18 @@ enum {
 #define TB376FC_PERF_HDR_FLAG_ALLOCATED     (UINT32_C(1) << 1)
 #define TB376FC_PERF_HDR_FLAG_WRAPPED       (UINT32_C(1) << 2)
 #define TB376FC_PERF_HDR_FLAG_BOOT_ARG      (UINT32_C(1) << 3)
+#define TB376FC_PERF_HDR_FLAG_LEAN          (UINT32_C(1) << 4)
+#define TB376FC_PERF_FLAG_LEAN              TB376FC_PERF_HDR_FLAG_LEAN
+
+/* Trace capture modes (tb376fc_perf_is_enabled / tb376fcPerfTraceEnabled) */
+#define TB376FC_PERF_MODE_OFF               UINT32_C(0)
+#define TB376FC_PERF_MODE_FULL              UINT32_C(1)
+#define TB376FC_PERF_MODE_LEAN              UINT32_C(2)
+
+/* KMD 0x7104 32-bit status word layout: 0 in OFF/LEAN; bit0=1 | (captureGen24<<8) in FULL */
+#define TB376FC_PERF_STATUS_FULL_BIT        UINT32_C(0x00000001)
+#define TB376FC_PERF_STATUS_GEN_SHIFT       UINT32_C(8)
+#define TB376FC_PERF_STATUS_GEN_MASK        UINT32_C(0x00FFFFFF)
 
 /* Event cpuFlags bitfield layout (Tb376fcPerfEvent.cpuFlags) */
 #define TB376FC_PERF_CPU_MASK               UINT16_C(0x000F)     /* Bits [3:0]: CPU ID 0..15 */
@@ -67,6 +79,12 @@ enum {
 #define TB376FC_PERF_RP_FLAG_STORE          UINT16_C(0x0800)     /* Bit 11: GMEM store emitted */
 #define TB376FC_PERF_RP_FLAG_AGGREGATED     UINT16_C(0x1000)     /* Bit 12: per-CB aggregated RP summary (arg1=[31:16]=gmem,[15:0]=passes) */
 
+/* RenderPass GPU span V2 per-pass sub-flags (cpuFlags[15:8] for TB376FC_PERF_EVT_RENDER_PASS_GPU_SPAN) */
+#define TB376FC_PERF_RP_FLAG_UBWC_COLOR     UINT16_C(0x1000)     /* Bit 12: color0 uses UBWC (V2 span) */
+#define TB376FC_PERF_RP_FLAG_BLEND_EN       UINT16_C(0x2000)     /* Bit 13: color blend enabled (V2 span) */
+#define TB376FC_PERF_RP_FLAG_HAS_DEPTH      UINT16_C(0x4000)     /* Bit 14: depth/stencil attachment (V2 span) */
+#define TB376FC_PERF_RP_FLAG_PASS_FLAGS_V2  UINT16_C(0x8000)     /* Bit 15: V2 per-pass flags present */
+
 /* Metal / M2V sub-flags (OR into cpuFlags[15:8] for METAL_COMMIT / METAL_WUS_WAIT / M2V_ENCODE_DONE / METAL_CPU_DETAIL) */
 #define TB376FC_PERF_M2V_FLAG_SPLIT_V2        UINT16_C(0x0100)   /* Bit 8: split CPU/queue/wall timing format */
 #define TB376FC_PERF_M2V_FLAG_COMPOSITOR      UINT16_C(0x0200)   /* Bit 9: RenderServer / backboardd process */
@@ -77,8 +95,9 @@ enum {
 /* Metal CB <-> KMD fence bind sub-flags (OR into cpuFlags[15:8] for TB376FC_PERF_EVT_METAL_CB_FENCE_BIND) */
 #define TB376FC_PERF_BIND_FLAG_COALESCED      UINT16_C(0x0100)   /* Bit 8: >1 unique Metal CBs shared this Vulkan submit */
 
-/* Shader/RT metadata sub-flags (OR into cpuFlags[15:8] for TB376FC_PERF_EVT_SHADER_META) */
-#define TB376FC_PERF_SHADER_FLAG_GMEM           UINT16_C(0x0100) /* Bit 8: tiled GMEM render pass */
+/* Shader/RT metadata sub-flags (OR into cpuFlags for TB376FC_PERF_EVT_SHADER_META) */
+#define TB376FC_PERF_SHADER_FLAG_STATIC_V2      UINT16_C(0x0080) /* Bit 7: V2 strictly static IR3 metadata */
+#define TB376FC_PERF_SHADER_FLAG_GMEM           UINT16_C(0x0100) /* Bit 8: tiled GMEM render pass (legacy V1) */
 #define TB376FC_PERF_SHADER_FLAG_HAS_DEPTH      UINT16_C(0x0200) /* Bit 9: depth/stencil attachment present */
 #define TB376FC_PERF_SHADER_FLAG_BLEND_EN       UINT16_C(0x0400) /* Bit 10: color blend enabled on heaviest FS draw */
 #define TB376FC_PERF_SHADER_FLAG_HAS_SPILLS     UINT16_C(0x0800) /* Bit 11: private memory spills present (pvtmem > 0) */
@@ -96,26 +115,59 @@ enum {
 #define TB376FC_PERF_SCENARIO_VERTICAL_SCROLL  UINT32_C(5)
 #define TB376FC_PERF_SCENARIO_PINCH_PAN        UINT32_C(6)
 
-/* Scenario marker phases (arg1 for TB376FC_PERF_EVT_SCENARIO_MARKER) */
+/* Scenario marker actions (arg1 for TB376FC_PERF_EVT_SCENARIO_MARKER) */
 #define TB376FC_PERF_SCENARIO_INSTANT       UINT32_C(0)
 #define TB376FC_PERF_SCENARIO_START         UINT32_C(1)
 #define TB376FC_PERF_SCENARIO_STOP          UINT32_C(2)
+#define TB376FC_PERF_SCENARIO_PHASE         UINT32_C(3)
+
+/* Phase sub-marker IDs (aux[7:0] when arg1 == TB376FC_PERF_SCENARIO_PHASE) */
+#define TB376FC_PERF_PHASE_NONE             UINT8_C(0)
+#define TB376FC_PERF_PHASE_DOWN             UINT8_C(1)
+#define TB376FC_PERF_PHASE_DRAG             UINT8_C(2)
+#define TB376FC_PERF_PHASE_CONSTANT_HOLD    UINT8_C(3)
+#define TB376FC_PERF_PHASE_RELEASE          UINT8_C(4)
+#define TB376FC_PERF_PHASE_INERTIA          UINT8_C(5)
+#define TB376FC_PERF_PHASE_TRANSITION       UINT8_C(6)
+#define TB376FC_PERF_PHASE_IDLE             UINT8_C(7)
+
+/* Scenario-specific substep IDs (aux[15:8] when arg1 == TB376FC_PERF_SCENARIO_PHASE) */
+#define TB376FC_PERF_SUBSTEP_NONE           UINT8_C(0)
+#define TB376FC_PERF_SUBSTEP_CC_OPEN_DRAG   UINT8_C(1)
+#define TB376FC_PERF_SUBSTEP_CC_LIVE_SCRUB  UINT8_C(2)
+#define TB376FC_PERF_SUBSTEP_CC_DISMISS     UINT8_C(3)
+#define TB376FC_PERF_SUBSTEP_TV_OPEN        UINT8_C(1)
+#define TB376FC_PERF_SUBSTEP_TV_SCRUB       UINT8_C(2)
+#define TB376FC_PERF_SUBSTEP_TV_FLICK_UP    UINT8_C(3)
+#define TB376FC_PERF_SUBSTEP_TV_FLICK_DOWN  UINT8_C(4)
+#define TB376FC_PERF_SUBSTEP_TV_RETURN_LEFT UINT8_C(5)
+#define TB376FC_PERF_SUBSTEP_MT_ASCENT      UINT8_C(1)
+#define TB376FC_PERF_SUBSTEP_MT_EASE_OUT    UINT8_C(2)
+#define TB376FC_PERF_SUBSTEP_MT_HOLD        UINT8_C(3)
+#define TB376FC_PERF_SUBSTEP_MT_SCRUB       UINT8_C(4)
+#define TB376FC_PERF_SUBSTEP_MT_DISMISS_TAP UINT8_C(5)
+#define TB376FC_PERF_SUBSTEP_MT_DISMISS_SWP UINT8_C(6)
+
+/* Phase sub-marker flags (aux[63:48]) */
+#define TB376FC_PERF_PHASE_FLAG_EDGE_SWIPE  UINT16_C(0x0001)
+#define TB376FC_PERF_PHASE_FLAG_DIRECTION   UINT16_C(0x0002)
 
 /* ============================================================================
  * 2. USB DebugLog Wire Constants (CMD_PERF_CTRL 0x8E / CMD_PERF_PULL 0x8F)
  * ============================================================================ */
-#define TB376FC_USBDBG_CMD_PERF_CTRL        UINT8_C(0x8E)        /* 4B payload: PRF0/PRFR/PRFE/PRFD */
+#define TB376FC_USBDBG_CMD_PERF_CTRL        UINT8_C(0x8E)        /* 4B payload: PRF0/PRFR/PRFE/PRFD/PRFL */
 #define TB376FC_USBDBG_CMD_PERF_PULL        UINT8_C(0x8F)        /* 4B "PRFP" or 8B "PRFP"+le32 off */
 #define TB376FC_USBDBG_PKT_PERF_DATA        UINT8_C(0x0B)        /* [le32 offset][up to 3520B data] */
 #define TB376FC_USBDBG_PERF_PULL_FLAG_LAST  UINT8_C(0x80)        /* Set on final chunk / EOF */
 #define TB376FC_USBDBG_PERF_PULL_MAX_DATA   UINT32_C(3520)       /* Fits 3584B TX DMA & avoids ZLP */
 
 enum {
-    TB376FC_PERF_CTRL_INVALID = 0U,
-    TB376FC_PERF_CTRL_HEADER  = 1U, /* "PRF0" */
-    TB376FC_PERF_CTRL_RESET   = 2U, /* "PRFR" */
-    TB376FC_PERF_CTRL_ENABLE  = 3U, /* "PRFE" */
-    TB376FC_PERF_CTRL_DISABLE = 4U  /* "PRFD" */
+    TB376FC_PERF_CTRL_INVALID     = 0U,
+    TB376FC_PERF_CTRL_HEADER      = 1U, /* "PRF0" */
+    TB376FC_PERF_CTRL_RESET       = 2U, /* "PRFR" */
+    TB376FC_PERF_CTRL_ENABLE      = 3U, /* "PRFE" */
+    TB376FC_PERF_CTRL_DISABLE     = 4U, /* "PRFD" */
+    TB376FC_PERF_CTRL_ENABLE_LEAN = 5U  /* "PRFL" */
 };
 
 /* ============================================================================
@@ -481,6 +533,57 @@ static inline uint64_t tb376fc_perf_pack_shader_meta_aux(
            ((uint64_t)blake3Hash16 << 48U);
 }
 
+/* KMD 0x7104 status & capture-generation packing helpers */
+static inline uint32_t tb376fc_perf_pack_kmd_status(uint32_t mode, uint32_t captureGen) {
+    if (mode != TB376FC_PERF_MODE_FULL) {
+        return UINT32_C(0);
+    }
+    return TB376FC_PERF_STATUS_FULL_BIT |
+           ((captureGen & TB376FC_PERF_STATUS_GEN_MASK) << TB376FC_PERF_STATUS_GEN_SHIFT);
+}
+
+static inline uint32_t tb376fc_perf_status_is_full(uint32_t status) {
+    return ((status & TB376FC_PERF_STATUS_FULL_BIT) != UINT32_C(0)) ? UINT32_C(1) : UINT32_C(0);
+}
+
+static inline uint32_t tb376fc_perf_status_capture_gen(uint32_t status) {
+    return (status >> TB376FC_PERF_STATUS_GEN_SHIFT) & TB376FC_PERF_STATUS_GEN_MASK;
+}
+
+/* Phase sub-marker aux packing/unpacking helpers (arg1 == TB376FC_PERF_SCENARIO_PHASE) */
+static inline uint64_t tb376fc_perf_pack_phase_aux(
+    uint8_t phaseId,
+    uint8_t substep,
+    uint16_t repIndex,
+    uint16_t profileId,
+    uint16_t flags) {
+    return (uint64_t)phaseId |
+           ((uint64_t)substep << 8U) |
+           ((uint64_t)repIndex << 16U) |
+           ((uint64_t)profileId << 32U) |
+           ((uint64_t)flags << 48U);
+}
+
+static inline uint8_t tb376fc_perf_phase_unpack_id(uint64_t aux) {
+    return (uint8_t)(aux & UINT64_C(0xFF));
+}
+
+static inline uint8_t tb376fc_perf_phase_unpack_substep(uint64_t aux) {
+    return (uint8_t)((aux >> 8U) & UINT64_C(0xFF));
+}
+
+static inline uint16_t tb376fc_perf_phase_unpack_rep(uint64_t aux) {
+    return (uint16_t)((aux >> 16U) & UINT64_C(0xFFFF));
+}
+
+static inline uint16_t tb376fc_perf_phase_unpack_profile(uint64_t aux) {
+    return (uint16_t)((aux >> 32U) & UINT64_C(0xFFFF));
+}
+
+static inline uint16_t tb376fc_perf_phase_unpack_flags(uint64_t aux) {
+    return (uint16_t)((aux >> 48U) & UINT64_C(0xFFFF));
+}
+
 /* ============================================================================
  * 5b. USB DebugLog 0x8E / 0x8F Wire Framing Helpers (Pure C11, 0 Heap)
  * ============================================================================ */
@@ -513,6 +616,9 @@ static inline uint32_t tb376fc_perf_ctrl_parse_cmd(
     }
     if (payload[3] == (uint8_t)'D') {
         return TB376FC_PERF_CTRL_DISABLE;
+    }
+    if (payload[3] == (uint8_t)'L') {
+        return TB376FC_PERF_CTRL_ENABLE_LEAN;
     }
     return TB376FC_PERF_CTRL_INVALID;
 }
@@ -697,6 +803,7 @@ void tb376fcPerfTraceRecordAt(
     uint64_t aux);
 
 uint32_t tb376fcPerfTraceEnabled(void);
+uint32_t tb376fcPerfTraceKmdStatus(void);
 
 /* Snapshot current 64-byte trace header (valid even when disabled/unallocated). */
 int tb376fc_perf_snapshot_header(Tb376fcPerfHeader *outHdr);

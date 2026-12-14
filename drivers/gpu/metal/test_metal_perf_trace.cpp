@@ -93,6 +93,13 @@ static void testAbiParity() {
     static_assert(kTbMetalPerfShaderFlagStoreOpStore == TB376FC_PERF_SHADER_FLAG_STORE_OP_STORE, "shader store flag");
     static_assert(kTbMetalPerfShaderFlagIsCompute == TB376FC_PERF_SHADER_FLAG_IS_COMPUTE, "shader compute flag");
     static_assert(kTbMetalPerfShaderFlagUbwcColor == TB376FC_PERF_SHADER_FLAG_UBWC_COLOR, "shader ubwc flag");
+    static_assert(kTbMetalPerfShaderFlagStaticV2 == TB376FC_PERF_SHADER_FLAG_STATIC_V2, "shader static v2 flag");
+    static_assert(kTbMetalPerfRpFlagUbwcColor == TB376FC_PERF_RP_FLAG_UBWC_COLOR, "rp ubwc v2 flag");
+    static_assert(kTbMetalPerfRpFlagBlendEn == TB376FC_PERF_RP_FLAG_BLEND_EN, "rp blend v2 flag");
+    static_assert(kTbMetalPerfRpFlagHasDepth == TB376FC_PERF_RP_FLAG_HAS_DEPTH, "rp depth v2 flag");
+    static_assert(kTbMetalPerfRpFlagPassFlagsV2 == TB376FC_PERF_RP_FLAG_PASS_FLAGS_V2, "rp pass flags v2");
+    static_assert(kTbMetalPerfFlagLean == TB376FC_PERF_HDR_FLAG_LEAN, "lean flag parity");
+    static_assert(kTbMetalPerfFlagLean == TB376FC_PERF_FLAG_LEAN, "lean alias parity");
 }
 
 static void testQueryFlags() {
@@ -417,23 +424,38 @@ static void testEndToEndZeroProdOverheadAndPrf1RingRoundtrip() {
     assert(!full.push(big[16]));
     assert(full.flush(rt) == 16);
 
-    // 5. Transient PRFD pause followed by PRFE resume: long-lived daemons drop cleanly while
-    // paused without permanently latching off, then resume writing on PRFE.
+    // 5. Transient PRFD / PRFL Lean pause followed by PRFE resume: long-lived daemons
+    // immediately transition to PAUSED_REPROBE (skipping thread_info & per-CB 0x7104 traps!),
+    // then resume capturing cleanly once a heartbeat probe observes PRFE active.
     assert(tb376fc_perf_set_enabled(0u) == TB376FC_PERF_OK);
     tb376fc_perf_reset();
     gE2eEmitSyscalls = 0u;
+    gE2eProbeSyscalls = 0u;
     assert(b.push(tbMetalPerfMakeCommitEvent(gE2eNowTicks, 999u, 0u, 1u)));
-    assert(b.flush(rt) == 0);
+    assert(b.flush(rt, gE2eNowTicks) == 0);
     assert(gE2eEmitSyscalls == 1u);
-    assert(rt.isEnabled());
+    assert(!rt.isEnabled());
+    assert(rt.isPaused());
+
+    // Subsequent commits within 250 ms skip ALL traps (0 emits, 0 probes!)
+    assert(b.push(tbMetalPerfMakeCommitEvent(gE2eNowTicks + 24000ull, 9991u, 0u, 1u)));
+    assert(b.flush(rt, gE2eNowTicks + 24000ull) == 0);
+    assert(gE2eEmitSyscalls == 1u);
+    assert(!rt.maybeReprobe(gE2eNowTicks + 24000ull));
+    assert(gE2eProbeSyscalls == 0u);
 
     Tb376fcPerfHeader pausedHdr{};
     assert(tb376fc_perf_snapshot_header(&pausedHdr) == TB376FC_PERF_OK);
     assert(pausedHdr.count == 0u);
 
+    // Re-enable via PRFE -> once >=250ms heartbeat elapses, maybeReprobe resumes FULL capture!
     assert(tb376fc_perf_set_enabled(1u) == TB376FC_PERF_OK);
-    assert(b.push(tbMetalPerfMakeCommitEvent(gE2eNowTicks + 24u, 1000u, 0u, 1u)));
-    assert(b.flush(rt) == 1);
+    const uint64_t tResume = gE2eNowTicks + kTbMetalPerfReprobeIntervalTicks;
+    assert(rt.maybeReprobe(tResume));
+    assert(rt.isEnabled() && !rt.isPaused());
+    assert(gE2eProbeSyscalls == 1u);
+    assert(b.push(tbMetalPerfMakeCommitEvent(tResume + 24u, 1000u, 0u, 1u)));
+    assert(b.flush(rt, tResume + 24u) == 1);
     assert(gE2eEmitSyscalls == 2u);
     Tb376fcPerfHeader resumedHdr{};
     assert(tb376fc_perf_snapshot_header(&resumedHdr) == TB376FC_PERF_OK);
@@ -597,10 +619,12 @@ static void testSplitCpuTimingAndFenceCorrelation() {
     assert(!fbSplit.isTrueThreadCpu);
 
     // 4. Compositor async EncodeThread CB across multi-batch burst with preemption + single 128B 0x7104 batch!
+    const uint32_t cbId = tbMetalPerfCbId(88ull);
     TbMetalPerfEncThreadAcc encAcc{};
-    TbMetalPerfClockSample encClk = {5000000ull, 90000000ull, true};
+    TbMetalPerfClockSample encClk = {5000000ull, 90000000ull, true, 777ull};
     // Batch 1 (Pass 1): 400 us EncodeThread CPU, 650 us wall (250 us preempt/mutex wait)
     encAcc.onBatchBegin(encClk);
+    encAcc.switchOwner(cbId, encClk);
     encClk.threadCpuNs += 400000ull;
     encClk.wallNs += 650000ull;
     encAcc.onBatchEnd(encClk);
@@ -609,12 +633,15 @@ static void testSplitCpuTimingAndFenceCorrelation() {
     encClk.wallNs += 2000000ull;
     // Batch 2 (Pass 2 + submit): 800 us EncodeThread CPU, 1350 us wall
     encAcc.onBatchBegin(encClk);
+    encAcc.switchOwner(cbId, encClk);
     encClk.threadCpuNs += 800000ull;
     encClk.wallNs += 1350000ull;
-    const TbMetalPerfEncDelta compEncDelta = encAcc.consumeForSubmit(encClk);
+    const TbMetalPerfEncDelta compEncDelta = encAcc.consumeForSubmit(cbId, encClk);
     assert(compEncDelta.cpuNs == 1200000ull);  // 400 + 800 = 1200 us true thread CPU!
     assert(compEncDelta.wallNs == 2000000ull); // 650 + 1350 = 2000 us active wall!
     assert(compEncDelta.isTrueThreadCpu);
+    assert(encAcc.trackedCbCount() == 0u);
+    assert(encAcc.unassignedCpuNs == 0ull);
 
     TbMetalPerfCbTiming compCb{};
     const uint64_t tCompInit = gE2eNowTicks - (UINT64_C(5000) * 24ull);
@@ -641,7 +668,6 @@ static void testSplitCpuTimingAndFenceCorrelation() {
     assert(compSplit.isTrueThreadCpu);
 
     // Emit all 4 Metal CB records in ONE single 128 B 0x7104 syscall (kmdFenceId == 0u; Turnip binds fence via EVT 20!)
-    const uint32_t cbId = tbMetalPerfCbId(88ull);
     gE2eEmitSyscalls = 0u;
     TbMetalPerfBatch batch;
     const uint16_t commitFlags = tbMetalPerfPackM2vFlags(false, true, true);
@@ -670,18 +696,22 @@ static void testSplitCpuTimingAndFenceCorrelation() {
     assert(turnipBatch.push(shaderMeta));
     assert(turnipBatch.flush(rt) == 2);
 
-    // Overhead exclusion: 50 us CPU / 90 us wall PerfTrace syscall must NOT be charged to next CB!
+    // Overhead exclusion: 50 us CPU / 90 us wall PerfTrace syscall AND 5 us pinned.clear()
+    // must NOT be charged to next CB (pinned.clear() stays explicitly unassigned)!
     encClk.threadCpuNs += 50000ull;
     encClk.wallNs += 90000ull;
     encAcc.resetBatchStartAfterOverhead(encClk);
     encClk.threadCpuNs += 5000ull;
-    encClk.wallNs += 7000ull; // tiny pinned.clear()
+    encClk.wallNs += 7000ull; // tiny pinned.clear() under owner=0 (unassigned)
     encAcc.onBatchEnd(encClk);
+    assert(encAcc.unassignedCpuNs == 5000ull && encAcc.unassignedWallNs == 7000ull);
     encAcc.onBatchBegin(encClk);
+    encAcc.switchOwner(89u, encClk);
     encClk.threadCpuNs += 100000ull;
     encClk.wallNs += 140000ull; // next CB = 100 us CPU, 140 us wall
-    const TbMetalPerfEncDelta nextDelta = encAcc.consumeForSubmit(encClk);
-    assert(nextDelta.cpuNs == 105000ull && nextDelta.wallNs == 147000ull && nextDelta.isTrueThreadCpu);
+    const TbMetalPerfEncDelta nextDelta = encAcc.consumeForSubmit(89u, encClk);
+    assert(nextDelta.cpuNs == 100000ull && nextDelta.wallNs == 140000ull && nextDelta.isTrueThreadCpu);
+    assert(encAcc.unassignedCpuNs == 5000ull && encAcc.unassignedWallNs == 7000ull);
 
     // Verify exact PRF1 wire decoding of all 6 records from Tb376fcPerfTrace.c!
     uint32_t totalBytes = 0u;
@@ -795,6 +825,399 @@ static void testSoakWatchPolicyAndThermalSamplePacking() {
     tb376fc_perf_host_shutdown();
 }
 
+static uint32_t gLeanMockStatus = 0u;
+static uint32_t gLeanLiveProbeCalls = 0u;
+static uint32_t gLeanInitProbeCalls = 0u;
+static uint32_t gLeanEmitCalls = 0u;
+static uint32_t gLeanNowTicksCalls = 0u;
+static uint64_t gLeanNowTicks = UINT64_C(24000000) * UINT64_C(10);
+static uint32_t gLeanSampleCalls = 0u;
+
+static uint32_t leanInitProbe() {
+    ++gLeanInitProbeCalls;
+    return gLeanMockStatus;
+}
+
+static uint32_t leanLiveProbe() {
+    ++gLeanLiveProbeCalls;
+    return gLeanMockStatus & kTbMetalPerfStatusFullBit;
+}
+
+static int leanEmit(const void *, uint32_t count) {
+    ++gLeanEmitCalls;
+    return ((gLeanMockStatus & kTbMetalPerfStatusFullBit) != 0u &&
+            (gLeanMockStatus & kTbMetalPerfFlagLean) == 0u)
+        ? static_cast<int>(count)
+        : 0;
+}
+
+static uint64_t leanNowTicks() {
+    ++gLeanNowTicksCalls;
+    return gLeanNowTicks;
+}
+
+static TbMetalPerfClockSample leanCountingSample() {
+    ++gLeanSampleCalls;
+    return {1000ull, 1000ull, true, 101ull};
+}
+
+static void testTrueLeanModeAndHeartbeatReprobe() {
+    // 1. Production mode (KMD returns 0): single relaxed load == false, 0 clock/probe/emit/sample calls!
+    gLeanMockStatus = 0u;
+    gLeanInitProbeCalls = gLeanLiveProbeCalls = gLeanEmitCalls = gLeanNowTicksCalls = gLeanSampleCalls = 0u;
+    gMockTlsSetCalls = 0u;
+    TbMetalPerfRuntime rt;
+    rt.init(leanInitProbe, leanEmit, mockSetTlsCb, nullptr, leanLiveProbe);
+    assert(gLeanInitProbeCalls == 1u);
+    assert(!rt.isEnabled() && !rt.isPaused());
+    for (int i = 0; i < 100; ++i) {
+        assert(!rt.checkEnabledOrReprobe(leanNowTicks));
+        TbMetalPerfCbTiming cb{};
+        TbMetalPerfMakeEncoderScope enc(rt, &cb, leanCountingSample);
+        TbMetalPerfTlsCbScope tls(rt, 1u + static_cast<uint32_t>(i));
+    }
+    assert(gLeanNowTicksCalls == 0u);  // prod NEVER even reads clock!
+    assert(gLeanLiveProbeCalls == 0u);
+    assert(gLeanEmitCalls == 0u);
+    assert(gLeanSampleCalls == 0u);
+    assert(gMockTlsSetCalls == 0u);
+
+    // 2. Explicit LEAN flag (0x10) at open: skips ALL thread_info / TLS / per-CB traps immediately!
+    gLeanMockStatus = kTbMetalPerfFlagLean; // 0x10u
+    gLeanInitProbeCalls = gLeanLiveProbeCalls = gLeanEmitCalls = gLeanSampleCalls = 0u;
+    rt.init(leanInitProbe, leanEmit, mockSetTlsCb, nullptr, leanLiveProbe);
+    assert(!rt.isEnabled() && rt.isPaused());
+    {
+        TbMetalPerfCbTiming cb{};
+        TbMetalPerfMakeEncoderScope enc(rt, &cb, leanCountingSample);
+        TbMetalPerfTlsCbScope tls(rt, 42u);
+    }
+    assert(gLeanSampleCalls == 0u && gMockTlsSetCalls == 0u && gLeanEmitCalls == 0u);
+
+    // 3. Same-boot FULL -> LEAN (PRFL) -> FULL (PRFE) with generation counter in status[31:8]!
+    gLeanMockStatus = tb376fc_perf_pack_kmd_status(TB376FC_PERF_MODE_FULL, 1u); // 1 | (1<<8)
+    gLeanInitProbeCalls = gLeanLiveProbeCalls = gLeanEmitCalls = gLeanNowTicksCalls = gLeanSampleCalls = 0u;
+    gMockTlsSetCalls = 0u;
+    rt.init(leanInitProbe, leanEmit, mockSetTlsCb, nullptr, leanLiveProbe);
+    assert(rt.isEnabled() && !rt.isPaused());
+    assert(rt.checkEnabledOrReprobe(leanNowTicks));
+    assert(gLeanNowTicksCalls == 0u); // active full mode skips clock check on commit
+
+    // Flush succeeds in FULL mode
+    TbMetalPerfBatch b;
+    assert(b.push(tbMetalPerfMakeCommitEvent(gLeanNowTicks, 10u, 0u, 1u)));
+    assert(b.flush(rt, gLeanNowTicks) == 1);
+    assert(gLeanEmitCalls == 1u && rt.isEnabled());
+
+    // Switch KMD dynamically to LEAN mode (PRFL -> status=0):
+    // First flush gets rc=0 and immediately parks Metal in PAUSED_REPROBE!
+    gLeanMockStatus = tb376fc_perf_pack_kmd_status(TB376FC_PERF_MODE_LEAN, 2u); // 0u
+    assert(b.push(tbMetalPerfMakeCommitEvent(gLeanNowTicks + 2400ull, 11u, 0u, 1u)));
+    assert(b.flush(rt, gLeanNowTicks + 2400ull) == 0);
+    assert(!rt.isEnabled() && rt.isPaused());
+    assert(gLeanEmitCalls == 2u);
+
+    // Next 100 CBs within 200 ms (<250 ms heartbeat): ZERO live probes, ZERO emits, ZERO thread_info, ZERO TLS!
+    for (int i = 1; i <= 100; ++i) {
+        gLeanNowTicks += UINT64_C(48000); // +2 ms each -> +200 ms total
+        assert(!rt.checkEnabledOrReprobe(leanNowTicks));
+        TbMetalPerfCbTiming cb{};
+        TbMetalPerfMakeEncoderScope enc(rt, &cb, leanCountingSample);
+        TbMetalPerfTlsCbScope tls(rt, 100u + static_cast<uint32_t>(i));
+    }
+    assert(gLeanLiveProbeCalls == 0u);
+    assert(gLeanEmitCalls == 2u);
+    assert(gLeanSampleCalls == 0u);
+    assert(gMockTlsSetCalls == 0u);
+
+    // Cross 250 ms boundary while still in LEAN: exactly 1 zero-thread_info live probe, stays paused!
+    gLeanNowTicks += kTbMetalPerfReprobeIntervalTicks;
+    assert(!rt.checkEnabledOrReprobe(leanNowTicks));
+    assert(gLeanLiveProbeCalls == 1u);
+    assert(!rt.isEnabled() && rt.isPaused());
+    assert(gLeanSampleCalls == 0u && gLeanEmitCalls == 2u);
+
+    // Switch KMD back to FULL (PRFE, gen=3): stays paused until next 250 ms tick, then resumes!
+    gLeanMockStatus = tb376fc_perf_pack_kmd_status(TB376FC_PERF_MODE_FULL, 3u);
+    gLeanNowTicks += UINT64_C(2400000); // +100 ms (<250 ms)
+    assert(!rt.checkEnabledOrReprobe(leanNowTicks));
+    assert(gLeanLiveProbeCalls == 1u);
+
+    gLeanNowTicks += kTbMetalPerfReprobeIntervalTicks; // crosses 250 ms
+    assert(rt.checkEnabledOrReprobe(leanNowTicks));
+    assert(gLeanLiveProbeCalls == 2u);
+    assert(rt.isEnabled() && !rt.isPaused());
+    assert(b.push(tbMetalPerfMakeCommitEvent(gLeanNowTicks, 12u, 0u, 1u)));
+    assert(b.flush(rt, gLeanNowTicks) == 1);
+    assert(gLeanEmitCalls == 3u);
+
+    // 4. TbMetalPerfEnqueueOwnerScope nesting & zero-overhead when disabled/paused
+    uint32_t tlsOwner = 0u;
+    {
+        TbMetalPerfEnqueueOwnerScope s1(rt, &tlsOwner, 51260u);
+        assert(tlsOwner == 51260u);
+        {
+            TbMetalPerfEnqueueOwnerScope s2(rt, &tlsOwner, 51261u);
+            assert(tlsOwner == 51261u);
+            {
+                TbMetalPerfEnqueueOwnerScope sUnassigned(rt, &tlsOwner, 0u);
+                assert(tlsOwner == 0u); // explicit unassigned overrides outer CB
+            }
+            assert(tlsOwner == 51261u);
+        }
+        assert(tlsOwner == 51260u);
+    }
+    assert(tlsOwner == 0u);
+    rt.reset();
+    {
+        TbMetalPerfEnqueueOwnerScope sOff(rt, &tlsOwner, 999u);
+        assert(tlsOwner == 0u); // disabled runtime writes nothing
+    }
+}
+
+static void testEncodeThreadPerCbAttributionAndEdgeCases() {
+    constexpr uint64_t kEncTid = 9001ull;
+    constexpr uint64_t kMs = UINT64_C(1000000);
+
+    // 1. Exact required regression: CB A encodes 4 ms, CB B encodes 1 ms, B submits FIRST!
+    //    MUST attribute A = 4 ms, B = 1 ms (NEVER A = 0, B = 5)!
+    {
+        TbMetalPerfEncThreadAcc acc{};
+        TbMetalPerfClockSample clk = {10 * kMs, 100 * kMs, true, kEncTid};
+        constexpr uint32_t kCbA = 1001u;
+        constexpr uint32_t kCbB = 1002u;
+
+        acc.onBatchBegin(clk);
+        // CB A encodes 4 ms CPU / 4.5 ms wall
+        acc.switchOwner(kCbA, clk);
+        clk.threadCpuNs += 4 * kMs;
+        clk.wallNs += 4500000ull;
+
+        // Owner changes to CB B -> flushes 4 ms CPU to A!
+        acc.switchOwner(kCbB, clk);
+        clk.threadCpuNs += 1 * kMs;
+        clk.wallNs += 1200000ull;
+
+        // CB B submits FIRST!
+        const TbMetalPerfEncDelta dB = acc.consumeForSubmit(kCbB, clk);
+        assert(dB.cpuNs == 1 * kMs);
+        assert(dB.wallNs == 1200000ull);
+        assert(dB.isTrueThreadCpu);
+        assert(acc.trackedCbCount() == 1u); // CB A still intact!
+
+        // PerfTrace flush overhead (50 us) excluded
+        clk.threadCpuNs += 50000ull;
+        clk.wallNs += 80000ull;
+        acc.resetBatchStartAfterOverhead(clk);
+
+        // CB A submits AFTER CB B!
+        acc.switchOwner(kCbA, clk);
+        const TbMetalPerfEncDelta dA = acc.consumeForSubmit(kCbA, clk);
+        assert(dA.cpuNs == 4 * kMs);
+        assert(dA.wallNs == 4500000ull);
+        assert(dA.isTrueThreadCpu);
+        assert(acc.trackedCbCount() == 0u);
+        assert(acc.unassignedCpuNs == 0ull);
+        acc.onBatchEnd(clk);
+    }
+
+    // 2. Interleaved out-of-order CB completion repro (same PID, two concurrent CBs):
+    //    CB 51260 starts encoding first (4.1 ms), CB 51261 created later encodes 0.595 ms and
+    //    submits first (1.849 ms CB lifetime), then CB 51260 encodes 1.410 ms more and submits!
+    {
+        TbMetalPerfEncThreadAcc acc{};
+        TbMetalPerfClockSample clk = {50 * kMs, 500 * kMs, true, kEncTid};
+        constexpr uint32_t kCb51260 = 51260u;
+        constexpr uint32_t kCb51261 = 51261u;
+
+        // Batch 1: CB 51260 encodes 4.100 ms
+        acc.onBatchBegin(clk);
+        acc.switchOwner(kCb51260, clk);
+        clk.threadCpuNs += 4100000ull;
+        clk.wallNs += 4110000ull;
+        acc.onBatchEnd(clk);
+
+        // Batch 2: CB 51261 encodes 0.595 ms and submits first
+        acc.onBatchBegin(clk);
+        acc.switchOwner(kCb51261, clk);
+        clk.threadCpuNs += 595000ull;
+        clk.wallNs += 598000ull;
+        const TbMetalPerfEncDelta d51261 = acc.consumeForSubmit(kCb51261, clk);
+        assert(d51261.cpuNs == 595000ull); // 0.595 ms <= 1.849 ms lifetime (NOT 4.695 ms!)
+        assert(d51261.isTrueThreadCpu);
+        acc.onBatchEnd(clk);
+
+        // Batch 3: CB 51260 encodes remaining 1.410 ms and submits
+        acc.onBatchBegin(clk);
+        acc.switchOwner(kCb51260, clk);
+        clk.threadCpuNs += 1410000ull;
+        clk.wallNs += 1415000ull;
+        const TbMetalPerfEncDelta d51260 = acc.consumeForSubmit(kCb51260, clk);
+        assert(d51260.cpuNs == 5510000ull); // 4.100 + 1.410 = 5.510 ms attributed to its true owner!
+        assert(d51260.isTrueThreadCpu);
+        assert(acc.trackedCbCount() == 0u);
+        acc.onBatchEnd(clk);
+    }
+
+    // 3. Interleaved A / B / A / unassigned / B across multiple batches + unassigned work isolation!
+    {
+        TbMetalPerfEncThreadAcc acc{};
+        TbMetalPerfClockSample clk = {0ull, 0ull, true, kEncTid};
+        constexpr uint32_t kCbA = 2001u;
+        constexpr uint32_t kCbB = 2002u;
+
+        // Batch 1: unassigned(0.3ms) -> A(1.5ms) -> B(0.8ms) -> A(2.5ms) -> unassigned teardown(0.2ms)
+        acc.onBatchBegin(clk);
+        clk.threadCpuNs += 300000ull; clk.wallNs += 300000ull; // owner=0 unassigned
+        acc.switchOwner(kCbA, clk);
+        clk.threadCpuNs += 1500000ull; clk.wallNs += 1700000ull; // A += 1.5ms
+        acc.switchOwner(kCbB, clk);
+        clk.threadCpuNs += 800000ull; clk.wallNs += 900000ull;   // B += 0.8ms
+        acc.switchOwner(kCbA, clk);
+        clk.threadCpuNs += 2500000ull; clk.wallNs += 2800000ull; // A += 2.5ms
+        acc.switchOwner(0u, clk);
+        clk.threadCpuNs += 200000ull; clk.wallNs += 250000ull;   // owner=0 teardown
+        acc.onBatchEnd(clk);
+
+        // Idle gap between batches -> not counted anywhere!
+        clk.threadCpuNs += 100000ull; clk.wallNs += 5000000ull;
+
+        // Batch 2: unassigned(0.1ms) -> B(0.2ms) -> B submit -> A submit
+        acc.onBatchBegin(clk);
+        clk.threadCpuNs += 100000ull; clk.wallNs += 100000ull;   // owner=0 unassigned
+        acc.switchOwner(kCbB, clk);
+        clk.threadCpuNs += 200000ull; clk.wallNs += 250000ull;   // B += 0.2ms
+        const TbMetalPerfEncDelta dB = acc.consumeForSubmit(kCbB, clk);
+        acc.switchOwner(kCbA, clk);
+        const TbMetalPerfEncDelta dA = acc.consumeForSubmit(kCbA, clk);
+        acc.onBatchEnd(clk);
+
+        assert(dA.cpuNs == 4000000ull && dA.wallNs == 4500000ull && dA.isTrueThreadCpu);
+        assert(dB.cpuNs == 1000000ull && dB.wallNs == 1150000ull && dB.isTrueThreadCpu);
+        assert(acc.unassignedCpuNs == 600000ull && acc.unassignedWallNs == 650000ull);
+        assert(acc.trackedCbCount() == 0u);
+    }
+
+    // 4. Failed / parked / abandoned submits NEVER leak CPU onto another CB!
+    {
+        TbMetalPerfEncThreadAcc acc{};
+        TbMetalPerfClockSample clk = {0ull, 0ull, true, kEncTid};
+        constexpr uint32_t kCbFail = 3001u;
+        constexpr uint32_t kCbGood = 3002u;
+        constexpr uint32_t kCbAband = 3003u;
+
+        acc.onBatchBegin(clk);
+        acc.switchOwner(kCbFail, clk);
+        clk.threadCpuNs += 3000000ull; clk.wallNs += 3200000ull;
+        acc.switchOwner(kCbAband, clk);
+        clk.threadCpuNs += 2000000ull; clk.wallNs += 2100000ull;
+        acc.switchOwner(kCbGood, clk);
+        clk.threadCpuNs += 1000000ull; clk.wallNs += 1100000ull;
+
+        // kCbFail fails locally / gets parked -> discarded, NOT charged to kCbGood!
+        acc.switchOwner(kCbFail, clk);
+        clk.threadCpuNs += 250000ull; clk.wallNs += 250000ull;
+        acc.discardSubmit(kCbFail, clk);
+        assert(acc.discardedCpuNs == 3250000ull);
+
+        // kCbAband is explicitly abandoned without submit
+        acc.abandonCb(kCbAband);
+        assert(acc.discardedCpuNs == 5250000ull);
+
+        // kCbGood submits -> receives strictly its own 1.0 ms!
+        acc.switchOwner(kCbGood, clk);
+        const TbMetalPerfEncDelta dGood = acc.consumeForSubmit(kCbGood, clk);
+        assert(dGood.cpuNs == 1000000ull && dGood.wallNs == 1100000ull && dGood.isTrueThreadCpu);
+
+        // Unknown CB with zero recorded work returns 0 (never steals unassigned/discarded!)
+        const TbMetalPerfEncDelta dEmpty = acc.consumeForSubmit(9999u, clk);
+        assert(dEmpty.cpuNs == 0ull && dEmpty.wallNs == 0ull && dEmpty.isTrueThreadCpu);
+        assert(acc.trackedCbCount() == 0u);
+        acc.onBatchEnd(clk);
+    }
+
+    // 5. Table-overflow eviction of >64 abandoned CBs drops oldest into discarded (never leaks!)
+    {
+        TbMetalPerfEncThreadAcc acc{};
+        TbMetalPerfClockSample clk = {0ull, 0ull, true, kEncTid};
+        acc.onBatchBegin(clk);
+        for (uint32_t i = 1u; i <= TbMetalPerfEncThreadAcc::kMaxTrackedCbs + 4u; ++i) {
+            acc.switchOwner(4000u + i, clk);
+            clk.threadCpuNs += 100000ull; clk.wallNs += 100000ull;
+        }
+        const uint32_t lastCb = 4000u + TbMetalPerfEncThreadAcc::kMaxTrackedCbs + 4u;
+        const TbMetalPerfEncDelta dLast = acc.consumeForSubmit(lastCb, clk);
+        assert(dLast.cpuNs == 100000ull); // strictly its own 100 us!
+        assert(acc.evictedCbCount == 4u);
+        assert(acc.discardedCpuNs == 400000ull);
+        acc.onBatchEnd(clk);
+    }
+}
+
+static void testCrossThreadClocksAndWallFallback() {
+    constexpr uint64_t kMs = UINT64_C(1000000);
+    const uint64_t tNow = UINT64_C(24000000) * UINT64_C(50);
+
+    // 1. Caller cross-thread encoder begin/end (Thread 101 -> Thread 202):
+    //    MUST NOT subtract threadCpuNs across threads (900ms - 500ms = 400ms bogus!);
+    //    MUST fall back to wall delta (2ms) and clear isTrueThreadCpu -> WALL_CLOCK_FALLBACK!
+    {
+        TbMetalPerfCbTiming cb{};
+        cb.onInit(tNow - 10000u * 24ull);
+        cb.onEncoderBegin({500 * kMs, 1000 * kMs, true, 101ull});
+        cb.onEncoderEnd({900 * kMs, 1002 * kMs, true, 202ull});
+        const TbMetalPerfSplitTiming sp = cb.finalize(tNow, tNow, 500000ull, 500000ull, true);
+        assert(sp.callerCpuUs == 2000u);        // wall fallback (2 ms), NOT 400,000 us!
+        assert(sp.callerWallActiveUs == 2000u);
+        assert(sp.callerPreemptOrWaitUs == 0u);
+        assert(!sp.isTrueThreadCpu);            // marks WALL_CLOCK_FALLBACK!
+        const TbMetalPerfEvent ev = tbMetalPerfMakeEncodeDoneSplitEvent(
+            tNow, 77u, 0u, sp.encodeThreadCpuUs, sp.callerCpuUs, true, true, sp.isTrueThreadCpu);
+        assert((ev.cpuFlags & kTbMetalPerfM2vFlagTrueThreadCpu) == 0u);
+    }
+
+    // 2. Caller cross-thread commit enter/enqueue (Thread 101 -> Thread 202)
+    {
+        TbMetalPerfCbTiming cb{};
+        cb.onInit(tNow - 5000u * 24ull);
+        cb.onCommitEnter(tNow - 1000u * 24ull, {800 * kMs, 2000 * kMs, true, 101ull}, 0x55u);
+        cb.onBeforeSubmitEnqueue(tNow - 500u * 24ull, {50 * kMs, 2000500000ull, true, 202ull});
+        const TbMetalPerfSplitTiming sp = cb.finalize(tNow, tNow, 100000ull, 100000ull, true);
+        assert(sp.callerCpuUs == 500u && sp.callerWallActiveUs == 500u);
+        assert(!sp.isTrueThreadCpu);
+    }
+
+    // 3. Inline submit diff across mismatched threads -> wall fallback, isTrueThreadCpu=false
+    {
+        const TbMetalPerfClockSample s0 = {100 * kMs, 500 * kMs, true, 301ull};
+        const TbMetalPerfClockSample s1 = {999 * kMs, 501500000ull, true, 302ull};
+        const TbMetalPerfEncDelta d = tbMetalPerfDiffSamples(s0, s1);
+        assert(d.cpuNs == 1500000ull && d.wallNs == 1500000ull && !d.isTrueThreadCpu);
+    }
+
+    // 4. EncodeThread wall fallback (thread_info failure OR cross-thread mismatch) affects ONLY
+    //    the impacted CB; an unaffected CB retains true thread CPU!
+    {
+        TbMetalPerfEncThreadAcc acc{};
+        constexpr uint32_t kCbOk = 5001u;
+        constexpr uint32_t kCbFb = 5002u;
+
+        acc.onBatchBegin({10 * kMs, 100 * kMs, true, 401ull});
+        acc.switchOwner(kCbOk, {10 * kMs, 100 * kMs, true, 401ull});
+        acc.switchOwner(kCbFb, {11 * kMs, 101500000ull, true, 401ull}); // Ok gets 1ms true CPU / 1.5ms wall
+        // Simulate thread_info failure (isTrueThreadCpu=false) during Fb's segment
+        const TbMetalPerfEncDelta dFb = acc.consumeForSubmit(kCbFb, {104 * kMs, 104 * kMs, false, 401ull});
+        assert(dFb.cpuNs == 2500000ull && dFb.wallNs == 2500000ull && !dFb.isTrueThreadCpu);
+
+        // Next valid true-CPU sample for Ok's submit still preserves Ok's isTrueThreadCpu=true!
+        acc.resetBatchStartAfterOverhead({12 * kMs, 105 * kMs, true, 401ull});
+        acc.switchOwner(kCbOk, {12 * kMs, 105 * kMs, true, 401ull});
+        const TbMetalPerfEncDelta dOk = acc.consumeForSubmit(kCbOk, {12500000ull, 105500000ull, true, 401ull});
+        assert(dOk.cpuNs == 1500000ull && dOk.wallNs == 2000000ull && dOk.isTrueThreadCpu);
+        acc.onBatchEnd({12500000ull, 105500000ull, true, 401ull});
+    }
+}
+
 } // namespace
 
 int main() {
@@ -807,6 +1230,9 @@ int main() {
     testTlsCbScopeNestingAndZeroOverhead();
     testSplitCpuTimingAndFenceCorrelation();
     testSoakWatchPolicyAndThermalSamplePacking();
-    std::printf("test_metal_perf_trace: PASS (9 suites, 0x7104 whitelist 20/21 + TLS CB scope + true thread CPU/wall + PRF1 ring verified)\n");
+    testTrueLeanModeAndHeartbeatReprobe();
+    testEncodeThreadPerCbAttributionAndEdgeCases();
+    testCrossThreadClocksAndWallFallback();
+    std::printf("test_metal_perf_trace: PASS (12 suites, Lean pause/reprobe + per-CB EncodeThread attribution + cross-thread fallback + 0x7104 PRF1 ring verified)\n");
     return 0;
 }
