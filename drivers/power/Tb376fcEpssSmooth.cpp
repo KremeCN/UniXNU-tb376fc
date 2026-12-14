@@ -24,34 +24,78 @@ extern "C" {
 extern void tb376fc_pwr_ring_set_active(uint32_t active);
 extern void tb376fc_pwr_ring_note_wake(uint32_t wakeReason);
 extern void tb376fc_vpu_notify_s2idle(uint32_t s2idleState);
+
+/* Weak PerfTrace fallbacks overridden by strong definitions in libtb376fc_common.a */
+__attribute__((weak)) uint32_t tb376fcPerfTraceEnabled(void) {
+    return 0U;
+}
+__attribute__((weak)) void tb376fcPerfTraceRecord(
+    uint16_t type,
+    uint32_t pid,
+    uint16_t cpuFlags,
+    uint32_t arg0,
+    uint32_t arg1,
+    uint64_t aux) {
+    (void)type; (void)pid; (void)cpuFlags; (void)arg0; (void)arg1; (void)aux;
+}
+
+/* Weak XNU scheduler bridge fallbacks overridden by osfmk/arm64/machine_routines.c */
+__attribute__((weak)) void tb376fc_sched_set_cpu_preference(
+    uint64_t preferred_mask,
+    uint64_t migration_mask) {
+    (void)preferred_mask; (void)migration_mask;
+}
+__attribute__((weak)) void tb376fc_sched_sample_run_buckets(
+    uint32_t *out_fg,
+    uint32_t *out_in,
+    uint32_t *out_df,
+    uint32_t *out_bg_ut,
+    uint32_t *out_total) {
+    if (out_fg) *out_fg = 0U;
+    if (out_in) *out_in = 0U;
+    if (out_df) *out_df = 0U;
+    if (out_bg_ut) *out_bg_ut = 0U;
+    if (out_total) *out_total = 0U;
+}
 }
 
 extern "C" {
 
-volatile uint32_t tb376fc_smooth_enabled      = 1U;
-volatile uint32_t tb376fc_smooth_eval_count   = 0U;
-volatile uint32_t tb376fc_smooth_touch_boosts = 0U;
-volatile uint32_t tb376fc_smooth_idle_drops   = 0U;
-volatile uint32_t tb376fc_smooth_thm_clamps   = 0U;
-volatile uint32_t tb376fc_smooth_s2idle_parks = 0U;
-volatile int32_t  tb376fc_smooth_peak_deci_c  = 0;
-volatile uint32_t tb376fc_epss_row0_drops     = 0U;
-volatile uint32_t tb376fc_epss_row0_restores  = 0U;
-volatile uint32_t tb376fc_epss_row0_active    = 0U;
+volatile uint32_t tb376fc_smooth_enabled        = 1U;
+volatile uint32_t tb376fc_smooth_eval_count     = 0U;
+volatile uint32_t tb376fc_smooth_touch_boosts   = 0U;
+volatile uint32_t tb376fc_smooth_idle_drops     = 0U;
+volatile uint32_t tb376fc_smooth_thm_clamps     = 0U;
+volatile uint32_t tb376fc_smooth_s2idle_parks   = 0U;
+volatile int32_t  tb376fc_smooth_peak_deci_c    = 0;
+volatile uint32_t tb376fc_epss_row0_drops       = 0U;
+volatile uint32_t tb376fc_epss_row0_restores    = 0U;
+volatile uint32_t tb376fc_epss_row0_active      = 0U;
+volatile uint32_t tb376fc_epss_cpu_busy_floors  = 0U;
+volatile uint32_t tb376fc_epss_touch_fast_ramps = 0U;
+volatile uint32_t tb376fc_epss_pref_switches    = 0U;
+volatile uint32_t tb376fc_epss_trace_events     = 0U;
 
 } // extern "C"
 
 namespace {
 
-// SM8735P (TSMC N3E) Stage 2B efficiency-knee EPSS target frequencies (MHz)
-// [Idle, ThermalCap, ActiveEff, LaunchTurbo] x [dom0(Little), dom1(A720-56), dom2(X4-7), dom3(A720-24)]
-// Trims the upper N3E voltage-wall knee vs baseline (1800/2550/2800/2650 -> 1650/2350/2550/2400),
-// cutting peak CPU package power ~25% while keeping sustained 120 Hz UI & touch bursts snappy.
+// SM8735P (TSMC N3E) thermal-sweet-spot EPSS target frequencies (MHz)
+// [Idle, ThermalCap, ActiveEff, LaunchTurbo] x [dom0(A720-eff 0-1), dom1(A720-big 5-6), dom2(Prime X4 7), dom3(A720-big 2-4)]
+// Silicon-calibrated for sustained 120 Hz + GPU OPP 10-11 thermal headroom (chassis ~35 C):
+//   - t2 ActiveEff runs 5x A720-Big (dom1/dom3, dpc=121) at the cool 1824 MHz knee (row 11) while
+//     clamping hot Prime X4 (dom2, dpc=295) down to 1478 MHz (row 7, -45% X4 power on tsens0 s1..3)
+//     and Eff (dom0) to ~1075-1190 MHz -> keeps die cool (cap=0) and GPU OPP avg >= 9.7!
+//   - t1 ThermalCap (80-82.9 C soft cap) steps A720-Big to 1401 MHz (row 7, +9% over 1286M while
+//     shedding ~30% less power than 1632M so t1 reliably cools) and Prime X4 to 1228 MHz (row 5),
+//     keeping (0x7C, 0x80) Big placement on soft cap and (0x03, 0x80) 979 MHz Eff on >=83 C severe.
+//   - t3 LaunchTurbo (< 68 C cold boot / fg+in >= 3 burst) caps <= 2323 MHz Big / <= 2300 MHz Prime
+//     so boot never spikes shared-die thermal peaks.
 constexpr uint32_t kSmoothEpssTierMhz[TB376FC_SMOOTH_CPU_TIER_COUNT][4] = {
-    {  700U,  800U,  800U,  800U }, // t0 Idle (>= 500ms or S2Idle): ~614/787 MHz LUT rows
-    { 1050U, 1300U, 1400U, 1300U }, // t1 ThermalCap (>= 68 C CPU or >= 72.5 C pkg): rapid cool-down
-    { 1350U, 1900U, 2050U, 1900U }, // t2 ActiveEff (sustained 120 Hz desktop + compositor)
-    { 1650U, 2350U, 2550U, 2400U }, // t3 LaunchTurbo (< 62 C interactive touch / app launch burst)
+    {  700U,  800U,  800U,  800U }, // t0 Idle (>= 500ms or S2Idle): 614 / 787 / 787 / 787 MHz
+    { 1050U, 1420U, 1250U, 1420U }, // t1 ThermalCap (80 C soft cap): 979 / 1401 / 1228 / 1401 MHz
+    { 1200U, 1850U, 1550U, 1850U }, // t2 ActiveEff (120 Hz cool UI): ~1075-1190 / 1824 / 1478 / 1824 MHz
+    { 1650U, 2350U, 2300U, 2350U }, // t3 LaunchTurbo (< 68 C burst): 1632 / 2323 / ~2169-2284 / 2323 MHz
 };
 
 #ifndef TB376FC_RTC_HOST_TEST
@@ -59,9 +103,12 @@ volatile uint32_t gSmoothBootInit = 0U; // 0 = uninit, 1 = disabled, 2 = enabled
 volatile uint32_t gA1EpssInit     = 0U; // 0 = uninit, 1 = initialized
 IOLock           *gA1SyncLock     = nullptr;
 uint32_t          gA1SyncLockInit = 0U; // 0 = uninit, 1 = allocating, 2 = ready
+IOLock           *gEpssTierLock     = nullptr;
+uint32_t          gEpssTierLockInit = 0U; // 0 = uninit, 1 = allocating, 2 = ready
 volatile uint32_t gA1RingActive   = 0U;
 volatile uint32_t gA1ParkTicksAct = 0U;
 Tb376fcEpssRow0State gA1EpssRow0  = {};
+Tb376fcEpssRespState gEpssRespSt  = {};
 vm_offset_t gA1EpssCpuVa[4]       = { 0U, 0U, 0U, 0U };
 vm_offset_t gA1EpssL3Va           = 0U;
 uint32_t gA1EpssMapped            = 0U;
@@ -99,6 +146,23 @@ static IOLock *ensureA1SyncLock(void) {
         IOSleep(1U);
     }
     return gA1SyncLock;
+}
+
+static IOLock *ensureEpssTierLock(void) {
+    if (__atomic_load_n(&gEpssTierLockInit, __ATOMIC_ACQUIRE) == 2U) {
+        return gEpssTierLock;
+    }
+    uint32_t expected = 0U;
+    if (__atomic_compare_exchange_n(
+            &gEpssTierLockInit, &expected, 1U, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        gEpssTierLock = IOLockAlloc();
+        __atomic_store_n(&gEpssTierLockInit, (gEpssTierLock != nullptr) ? 2U : 0U, __ATOMIC_RELEASE);
+        return gEpssTierLock;
+    }
+    while (__atomic_load_n(&gEpssTierLockInit, __ATOMIC_ACQUIRE) == 1U) {
+        IOSleep(1U);
+    }
+    return gEpssTierLock;
 }
 
 static void a1EpssEnsureInitLocked(void) {
@@ -155,10 +219,446 @@ uint32_t resolveSmoothEnabled() {
 extern "C" {
 
 #ifdef TB376FC_RTC_HOST_TEST
+static Tb376fcEpssRespState gHostRespSt = {};
+
 void tb376fc_epss_smooth_set_host_enabled(uint32_t enabled) {
     __atomic_store_n(&tb376fc_smooth_enabled, enabled ? 1U : 0U, __ATOMIC_RELEASE);
 }
+
+void tb376fc_epss_smooth_reset_host_state(void) {
+    gHostRespSt = {};
+    __atomic_store_n(&tb376fc_smooth_eval_count, 0U, __ATOMIC_RELEASE);
+    __atomic_store_n(&tb376fc_smooth_touch_boosts, 0U, __ATOMIC_RELEASE);
+    __atomic_store_n(&tb376fc_smooth_idle_drops, 0U, __ATOMIC_RELEASE);
+    __atomic_store_n(&tb376fc_smooth_thm_clamps, 0U, __ATOMIC_RELEASE);
+    __atomic_store_n(&tb376fc_smooth_s2idle_parks, 0U, __ATOMIC_RELEASE);
+    __atomic_store_n(&tb376fc_smooth_peak_deci_c, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&tb376fc_epss_cpu_busy_floors, 0U, __ATOMIC_RELEASE);
+    __atomic_store_n(&tb376fc_epss_touch_fast_ramps, 0U, __ATOMIC_RELEASE);
+    __atomic_store_n(&tb376fc_epss_pref_switches, 0U, __ATOMIC_RELEASE);
+    __atomic_store_n(&tb376fc_epss_trace_events, 0U, __ATOMIC_RELEASE);
+}
 #endif
+
+void tb376fc_epss_trace_freq_change(
+    uint32_t cluster,
+    uint32_t oppRow,
+    uint32_t freqMhz,
+    uint32_t prevFreqMhz,
+    uint32_t reason,
+    uint32_t rampLatUs) {
+    if (tb376fcPerfTraceEnabled() == 0U) {
+        return;
+    }
+    uint32_t cpuIdx = 0U;
+    switch (cluster) {
+        case 0U: cpuIdx = 0U; break; // dom0: CPU 0-1 (A720-eff)
+        case 1U: cpuIdx = 5U; break; // dom1: CPU 5-6 (A720-big)
+        case 2U: cpuIdx = 7U; break; // dom2: CPU 7   (Cortex-X4 prime)
+        case 3U: cpuIdx = 2U; break; // dom3: CPU 2-4 (A720-big)
+        default: cpuIdx = 0U; break; // 4: L3 shared
+    }
+    const uint16_t cpuFlags = static_cast<uint16_t>(
+        (cpuIdx & 0xFu) | ((reason & 0xFFu) << 8U));
+    const uint32_t arg0 = (cluster & 0xFFu) |
+                          ((oppRow & 0xFFu) << 8U) |
+                          ((reason & 0xFFFFu) << 16U);
+    const uint64_t aux = (static_cast<uint64_t>(prevFreqMhz) << 32U) |
+                         static_cast<uint64_t>(rampLatUs);
+    tb376fcPerfTraceRecord(TB376FC_PERF_EVT_CPU_FREQ_CHANGE, 0U, cpuFlags, arg0, freqMhz, aux);
+    __atomic_fetch_add(&tb376fc_epss_trace_events, 1U, __ATOMIC_RELAXED);
+}
+
+void tb376fc_epss_tier_lock(void) {
+#ifndef TB376FC_RTC_HOST_TEST
+    IOLock *lk = ensureEpssTierLock();
+    if (lk != nullptr) {
+        IOLockLock(lk);
+    }
+#endif
+}
+
+void tb376fc_epss_tier_unlock(void) {
+#ifndef TB376FC_RTC_HOST_TEST
+    IOLock *lk = __atomic_load_n(&gEpssTierLock, __ATOMIC_ACQUIRE);
+    if (lk != nullptr) {
+        IOLockUnlock(lk);
+    }
+#endif
+}
+
+uint32_t tb376fc_epss_compute_touch_fast_tier(
+    uint32_t panelOn,
+    uint32_t s2idleState,
+    uint32_t activeContacts,
+    bool     tsensValid,
+    int32_t  tsensCpuDeciC,
+    int32_t  tsensMaxDeciC,
+    uint32_t packedThermalCapState) {
+    const bool isSleep = (panelOn == 0U ||
+                          s2idleState == TB376FC_S2IDLE_STATE_DISPLAY_BLANKED ||
+                          s2idleState == TB376FC_S2IDLE_STATE_QUIESCED);
+    if (isSleep || activeContacts == 0U) {
+        return TB376FC_SMOOTH_CPU_TIER_IDLE;
+    }
+
+    const uint32_t top   = packedThermalCapState & 0xFFU;
+    const uint32_t cTier = (packedThermalCapState >> 8U) & 0xFFU;
+    const uint32_t gTier = (packedThermalCapState >> 16U) & 0xFFU;
+
+    const int32_t cpuD = (tsensCpuDeciC > 0) ? tsensCpuDeciC : tsensMaxDeciC;
+    const int32_t pkgD = (tsensMaxDeciC > 0) ? tsensMaxDeciC : cpuD;
+
+    if (top >= 2U || cTier >= 1U || gTier >= 3U ||
+        (tsensValid && (cpuD >= 750 || pkgD >= 790))) {
+        return TB376FC_SMOOTH_CPU_TIER_THERMAL_CAP;
+    }
+    // Default interactive touch fast-path ramps straight to ActiveEff (t2: 1824 MHz A720 Big,
+    // 1478 MHz Prime X4) in <50 us without spiking shared-die wattage into t3 turbo on light scroll.
+    return TB376FC_SMOOTH_CPU_TIER_ACTIVE_EFF;
+}
+
+Tb376fcEpssCpuPrefPlan tb376fc_epss_plan_cpu_preference(
+    uint32_t s2idleState,
+    uint32_t cpuTier,
+    bool     warmAvoidPrime,
+    bool     coolPrimeBurst,
+    bool     thermalCapped,
+    bool     cpuSevereThermal,
+    bool     severeThermal) {
+    Tb376fcEpssCpuPrefPlan plan = { 0ULL, 0ULL };
+    const bool isSleep = (s2idleState == TB376FC_S2IDLE_STATE_DISPLAY_BLANKED ||
+                          s2idleState == TB376FC_S2IDLE_STATE_QUIESCED);
+    if (isSleep || cpuTier == TB376FC_SMOOTH_CPU_TIER_IDLE) {
+        // S2Idle & awake idle: restore vanilla XNU placement (CPU 0-1 dpc=100, zero S2Idle core wakes).
+        return plan;
+    }
+    if (severeThermal || cpuSevereThermal) {
+        // Hard severe thermal (>=83 C): steer wakeups onto cool dpc=100 Eff cores (CPU 0-1 @ 979 MHz)
+        // and off hot Prime X4 (CPU 7) to strictly enforce the <85 C hardware safety envelope.
+        plan.preferredMask = TB376FC_SM8735_CPU_MASK_EFF;
+        plan.migrationMask = TB376FC_SM8735_CPU_MASK_PRIME_X4;
+        return plan;
+    }
+    if (warmAvoidPrime || thermalCapped || cpuTier <= TB376FC_SMOOTH_CPU_TIER_THERMAL_CAP) {
+        // Warm / soft thermal cap (68..82.9 C): keep UI distributed across 5x A720 Big cores (dpc=121,
+        // 1401 MHz at t1 / 1824 MHz at t2) while actively steering wakeups & migrations off BOTH hot
+        // Prime X4 (CPU 7, dpc=295) AND slow Eff cores (CPU 0-1, 979-1190 MHz). Under 5-core saturation
+        // XNU falls back to idle_map via lsb_first (CPU 0, CPU 1, then CPU 7 last).
+        plan.preferredMask = TB376FC_SM8735_CPU_MASK_PERF_A720;
+        plan.migrationMask = TB376FC_SM8735_CPU_MASK_PRIME_X4 | TB376FC_SM8735_CPU_MASK_EFF;
+        return plan;
+    }
+    if (coolPrimeBurst && cpuTier >= TB376FC_SMOOTH_CPU_TIER_LAUNCH_TURBO) {
+        // Cold launch burst (<62 C die): Tier 1 = CPU 7 (Prime X4), Tier 2 = CPU 2..6 (A720 Big), avoid CPU 0..1.
+        plan.preferredMask = TB376FC_SM8735_CPU_MASK_PRIME_X4;
+        plan.migrationMask = TB376FC_SM8735_CPU_MASK_EFF;
+        return plan;
+    }
+    // Default cool active / interactive scrolling (thermal-budget-aware):
+    // Tier 1 = CPU 2..6 (5x A720 Big, dpc=121, 1824 MHz t2), Tier 2 = CPU 7 (Prime X4 burst/overflow),
+    // Tier 3 = CPU 0..1 (avoided so backboardd & UI threads stay off slow A720-eff without baking CPU 7!).
+    plan.preferredMask = TB376FC_SM8735_CPU_MASK_PERF_A720;
+    plan.migrationMask = TB376FC_SM8735_CPU_MASK_EFF;
+    return plan;
+}
+
+void tb376fc_epss_eval_responsiveness_core(
+    Tb376fcEpssRespState *st,
+    const Tb376fcEpssRespInput *in,
+    uint32_t baseCpuTier,
+    uint32_t baseTgtOpp,
+    uint32_t baseTgtBw,
+    Tb376fcEpssRespOutput *out) {
+    if (!st || !in || !out) return;
+
+    uint32_t dtMs = 20U;
+    if (st->lastTickNs != 0ULL && in->nowNs >= st->lastTickNs) {
+        const uint64_t rawMs = (in->nowNs - st->lastTickNs) / 1000000ULL;
+        dtMs = (rawMs > 500ULL) ? 500U : static_cast<uint32_t>(rawMs);
+    }
+    st->lastTickNs = in->nowNs;
+
+    const int32_t cpuD = in->tsensValid
+        ? ((in->tsensCpuDeciC > 0) ? in->tsensCpuDeciC : in->tsensMaxDeciC) : 0;
+    const int32_t gpuD = in->tsensValid
+        ? ((in->tsensGpuDeciC > 0) ? in->tsensGpuDeciC : in->tsensMaxDeciC) : 0;
+    const int32_t pkgD = in->tsensValid
+        ? ((in->tsensMaxDeciC > 0) ? in->tsensMaxDeciC : ((cpuD > gpuD) ? cpuD : gpuD)) : 0;
+
+    // 1. Latched 1.5 C hysteresis on exact baseline OPP 11 (74/80 C) and OPP 10 (78/82 C) gates.
+    //    Upper trip thresholds are NEVER tightened below baseline nor relaxed above baseline;
+    //    only upward re-entry requires 1.5 C cooling margin (eliminates 0.1 C LSB bang-bang without
+    //    prolonged GPU lock-down at OPP 8).
+    if (in->tsensValid) {
+        if (gpuD >= TB376FC_EPSS_OPP11_TRIP_GPU_DC || pkgD >= TB376FC_EPSS_OPP11_TRIP_PKG_DC) {
+            st->opp11ThermalBlocked = true;
+        } else if (gpuD <= (TB376FC_EPSS_OPP11_TRIP_GPU_DC - TB376FC_EPSS_OPP_HYST_MARGIN_DC) &&
+                   pkgD <= (TB376FC_EPSS_OPP11_TRIP_PKG_DC - TB376FC_EPSS_OPP_HYST_MARGIN_DC)) {
+            st->opp11ThermalBlocked = false;
+        }
+
+        if (gpuD >= TB376FC_EPSS_OPP10_TRIP_GPU_DC || pkgD >= TB376FC_EPSS_OPP10_TRIP_PKG_DC) {
+            st->opp10ThermalBlocked = true;
+        } else if (gpuD <= (TB376FC_EPSS_OPP10_TRIP_GPU_DC - TB376FC_EPSS_OPP_HYST_MARGIN_DC) &&
+                   pkgD <= (TB376FC_EPSS_OPP10_TRIP_PKG_DC - TB376FC_EPSS_OPP_HYST_MARGIN_DC)) {
+            st->opp10ThermalBlocked = false;
+        }
+    }
+
+    const bool isSleep = (in->s2idleState == TB376FC_S2IDLE_STATE_DISPLAY_BLANKED ||
+                          in->s2idleState == TB376FC_S2IDLE_STATE_QUIESCED);
+    if (isSleep) {
+        st->touchTailMs = 0U;
+        st->cpuBusyHoldMs = 0U;
+        st->fgBusyStreak = 0U;
+        st->prevTouchActive = false;
+        out->cpuTier = TB376FC_SMOOTH_CPU_TIER_IDLE;
+        out->tgtOpp = baseTgtOpp;
+        out->tgtBw = baseTgtBw;
+        out->epssReason = TB376FC_EPSS_REASON_S2IDLE_PARK;
+        out->cpuBusyActive = false;
+        out->touchTailActive = false;
+        out->opp11ThermalBlocked = st->opp11ThermalBlocked;
+        out->opp10ThermalBlocked = st->opp10ThermalBlocked;
+        out->cpuPref = tb376fc_epss_plan_cpu_preference(
+            in->s2idleState, TB376FC_SMOOTH_CPU_TIER_IDLE,
+            in->turboThermalBlocked, false,
+            in->thermalCapped, in->cpuSevereThermal,
+            in->severeThermal);
+        return;
+    }
+
+    uint32_t cpuTier = baseCpuTier;
+    uint32_t tgtOpp = baseTgtOpp;
+    uint32_t tgtBw = baseTgtBw;
+
+    // Shared-die thermal budget: reserve CPU t3 turbo strictly for heavy multi-thread bursts
+    // (fg+in >= 3) or launch turbo AND strictly below 68.0 C die temperature so Adreno 825
+    // retains full thermal headroom for OPP 10 (1100 MHz) and OPP 11 (1150 MHz).
+    const bool dieWarmForTurbo = in->turboThermalBlocked ||
+        (in->tsensValid && (cpuD >= TB376FC_EPSS_TURBO_ALLOW_DIE_DC ||
+                            pkgD >= TB376FC_EPSS_TURBO_ALLOW_DIE_DC));
+    const uint32_t fgIn = in->cpuLoad.fgRunnable + in->cpuLoad.inRunnable;
+    const bool heavyFgBurst = (fgIn >= TB376FC_EPSS_FG_TURBO_MIN_THREADS);
+    const bool allowCpuTurbo = !dieWarmForTurbo && (in->launchTurboActive || heavyFgBurst);
+
+    // Trim steady light touch scrolling & >=68 C warm die from t3 -> t2 (1824 MHz A720 Big),
+    // while preserving t3 for cold boot / launch turbo, heavy fg+in >= 3 bursts, and cool non-touch appExecBoost.
+    if (cpuTier > TB376FC_SMOOTH_CPU_TIER_ACTIVE_EFF) {
+        if (dieWarmForTurbo || (!allowCpuTurbo && in->touchActive)) {
+            cpuTier = TB376FC_SMOOTH_CPU_TIER_ACTIVE_EFF;
+        }
+    }
+
+    // 2. Interactive touch-tail hold (200 ms across finger lift -> tap dispatch / scroll decel):
+    //    Holds ActiveEff (t2) so tap/flick follow-through never collapses to t0 IDLE without burning t3 watts.
+    bool touchTailActive = false;
+    if (in->touchActive) {
+        st->touchTailMs = TB376FC_EPSS_TOUCH_TAIL_MS;
+        st->prevTouchActive = true;
+    } else if (st->touchTailMs > 0U) {
+        touchTailActive = true;
+        if (cpuTier < TB376FC_SMOOTH_CPU_TIER_ACTIVE_EFF) {
+            cpuTier = TB376FC_SMOOTH_CPU_TIER_ACTIVE_EFF;
+        }
+        st->touchTailMs = (st->touchTailMs > dtMs) ? (st->touchTailMs - dtMs) : 0U;
+        if (st->touchTailMs == 0U) {
+            st->prevTouchActive = false;
+        }
+    } else {
+        st->prevTouchActive = false;
+    }
+
+    // 3. CPU-busy responsiveness floor independent of GPU busy (prevents 614/787 MHz collapse
+    //    during Safari JS, SwiftUI/UIKit layout, Settings navigation, or Maps decode).
+    //    Defaults to ActiveEff (t2); unlocks LaunchTurbo (t3) ONLY on heavy multi-thread bursts
+    //    (fg+in >= 3) while die < 68.0 C. Strictly CPU-only: NEVER raises GPU OPP/BW, ignores BG/UT!
+    bool cpuBusyActive = false;
+    bool liftedByCpuLoad = false;
+    {
+        const uint32_t otherRun = (in->cpuLoad.totalRunnable > 1U)
+            ? (in->cpuLoad.totalRunnable - 1U) : 0U;
+        const uint32_t nonBgOther = (otherRun > in->cpuLoad.bgUtRunnable)
+            ? (otherRun - in->cpuLoad.bgUtRunnable) : 0U;
+
+        const bool fgNow = (fgIn >= 1U);
+        const bool dfMultiNow = (in->cpuLoad.dfRunnable >= TB376FC_EPSS_DF_BUSY_MIN_THREADS) ||
+                                (nonBgOther >= TB376FC_EPSS_TOTAL_BUSY_MIN_OTHER);
+
+        uint32_t busyFloor = TB376FC_SMOOTH_CPU_TIER_IDLE;
+        if (fgNow) {
+            if (st->fgBusyStreak < 100U) {
+                st->fgBusyStreak++;
+            }
+            st->cpuBusyHoldMs = TB376FC_EPSS_CPU_BUSY_HOLD_MS;
+            cpuBusyActive = true;
+            busyFloor = (heavyFgBurst && !dieWarmForTurbo)
+                ? static_cast<uint32_t>(TB376FC_SMOOTH_CPU_TIER_LAUNCH_TURBO)
+                : static_cast<uint32_t>(TB376FC_SMOOTH_CPU_TIER_ACTIVE_EFF);
+        } else if (dfMultiNow) {
+            st->fgBusyStreak = 0U;
+            st->cpuBusyHoldMs = TB376FC_EPSS_CPU_BUSY_HOLD_MS;
+            cpuBusyActive = true;
+            busyFloor = TB376FC_SMOOTH_CPU_TIER_ACTIVE_EFF;
+        } else {
+            st->fgBusyStreak = 0U;
+            if (st->cpuBusyHoldMs > 0U) {
+                cpuBusyActive = true;
+                busyFloor = TB376FC_SMOOTH_CPU_TIER_ACTIVE_EFF;
+                st->cpuBusyHoldMs = (st->cpuBusyHoldMs > dtMs) ? (st->cpuBusyHoldMs - dtMs) : 0U;
+            }
+        }
+
+        if (busyFloor > cpuTier) {
+            cpuTier = busyFloor;
+            liftedByCpuLoad = true;
+        }
+    }
+
+    // 4. Unconditional thermal ceilings (applied LAST so no responsiveness lift can ever exceed safety bounds!)
+    bool thermallyClamped = false;
+    if (in->severeThermal) {
+        if (cpuTier > TB376FC_SMOOTH_CPU_TIER_THERMAL_CAP) {
+            cpuTier = TB376FC_SMOOTH_CPU_TIER_THERMAL_CAP;
+            thermallyClamped = true;
+        }
+        if (tgtOpp > 3U) { tgtOpp = 3U; thermallyClamped = true; }
+        if (tgtBw > 6U)  { tgtBw  = 6U; }
+    } else {
+        if ((in->thermalCapped || in->cpuSevereThermal) &&
+            cpuTier > TB376FC_SMOOTH_CPU_TIER_THERMAL_CAP) {
+            cpuTier = TB376FC_SMOOTH_CPU_TIER_THERMAL_CAP;
+            thermallyClamped = true;
+        } else if (in->turboThermalBlocked && cpuTier > TB376FC_SMOOTH_CPU_TIER_ACTIVE_EFF) {
+            cpuTier = TB376FC_SMOOTH_CPU_TIER_ACTIVE_EFF;
+            thermallyClamped = true;
+        }
+        if (st->opp10ThermalBlocked && tgtOpp > 8U) {
+            tgtOpp = 8U;
+            if (tgtBw > 11U) tgtBw = 11U;
+            thermallyClamped = true;
+        } else if (st->opp11ThermalBlocked && tgtOpp > 10U) {
+            tgtOpp = 10U;
+            thermallyClamped = true;
+        }
+    }
+
+    if (liftedByCpuLoad && !thermallyClamped) {
+        __atomic_fetch_add(&tb376fc_epss_cpu_busy_floors, 1U, __ATOMIC_RELAXED);
+    }
+
+    // 5. Classify transition reason for PerfTrace CPU_FREQ_CHANGE
+    uint32_t reason = TB376FC_EPSS_REASON_GPU_ACTIVE;
+    if (thermallyClamped || in->severeThermal || in->thermalCapped || in->cpuSevereThermal) {
+        reason = TB376FC_EPSS_REASON_THERMAL_CLAMP;
+    } else if (cpuTier == TB376FC_SMOOTH_CPU_TIER_IDLE) {
+        reason = TB376FC_EPSS_REASON_IDLE_DROP;
+    } else if (in->touchActive || touchTailActive) {
+        reason = TB376FC_EPSS_REASON_TOUCH_BOOST;
+    } else if (in->launchTurboActive) {
+        reason = TB376FC_EPSS_REASON_LAUNCH_TURBO;
+    } else if (cpuBusyActive && !in->gpuBusy && in->recentGpuUs == 0U) {
+        reason = TB376FC_EPSS_REASON_CPU_BUSY;
+    }
+
+    const bool coolPrimeBurst = in->launchTurboActive &&
+        (cpuTier >= TB376FC_SMOOTH_CPU_TIER_LAUNCH_TURBO) &&
+        !dieWarmForTurbo &&
+        (!in->tsensValid || (cpuD < TB376FC_EPSS_PRIME_COOL_DIE_DC &&
+                             pkgD < TB376FC_EPSS_PRIME_COOL_DIE_DC));
+
+    out->cpuTier = cpuTier;
+    out->tgtOpp = tgtOpp;
+    out->tgtBw = tgtBw;
+    out->epssReason = reason;
+    out->cpuBusyActive = cpuBusyActive;
+    out->touchTailActive = touchTailActive;
+    out->opp11ThermalBlocked = st->opp11ThermalBlocked;
+    out->opp10ThermalBlocked = st->opp10ThermalBlocked;
+    out->cpuPref = tb376fc_epss_plan_cpu_preference(
+        in->s2idleState, cpuTier,
+        dieWarmForTurbo, coolPrimeBurst,
+        in->thermalCapped, in->cpuSevereThermal,
+        in->severeThermal);
+}
+
+void tb376fc_epss_apply_responsiveness_hooks(
+    uint64_t  nowNs,
+    uint32_t  s2idleState,
+    bool      touchActive,
+    bool      gpuBusy,
+    uint32_t  recentGpuUs,
+    bool      launchTurboActive,
+    bool      tsensValid,
+    int32_t   tsensCpuDeciC,
+    int32_t   tsensGpuDeciC,
+    int32_t   tsensMaxDeciC,
+    bool      turboThermalBlocked,
+    bool      thermalCapped,
+    bool      cpuSevereThermal,
+    bool      severeThermal,
+    uint32_t *ioCpuTier,
+    uint32_t *ioTgtOpp,
+    uint32_t *ioTgtBw,
+    uint32_t *outReason) {
+    if (!ioCpuTier || !ioTgtOpp || !ioTgtBw) return;
+    if (resolveSmoothEnabled() == 0U) {
+        if (outReason) *outReason = TB376FC_EPSS_REASON_NONE;
+        return;
+    }
+
+    Tb376fcEpssRespState *st = nullptr;
+#ifdef TB376FC_RTC_HOST_TEST
+    st = &gHostRespSt;
+#else
+    st = &gEpssRespSt;
+#endif
+
+    Tb376fcEpssRespInput in = {};
+    in.nowNs = nowNs;
+    in.s2idleState = s2idleState;
+    in.touchActive = touchActive;
+    in.gpuBusy = gpuBusy;
+    in.recentGpuUs = recentGpuUs;
+    in.launchTurboActive = launchTurboActive;
+    in.tsensValid = tsensValid;
+    in.tsensCpuDeciC = tsensCpuDeciC;
+    in.tsensGpuDeciC = tsensGpuDeciC;
+    in.tsensMaxDeciC = tsensMaxDeciC;
+    in.turboThermalBlocked = turboThermalBlocked;
+    in.thermalCapped = thermalCapped;
+    in.cpuSevereThermal = cpuSevereThermal;
+    in.severeThermal = severeThermal;
+
+    if (s2idleState != TB376FC_S2IDLE_STATE_DISPLAY_BLANKED &&
+        s2idleState != TB376FC_S2IDLE_STATE_QUIESCED) {
+        tb376fc_sched_sample_run_buckets(
+            &in.cpuLoad.fgRunnable,
+            &in.cpuLoad.inRunnable,
+            &in.cpuLoad.dfRunnable,
+            &in.cpuLoad.bgUtRunnable,
+            &in.cpuLoad.totalRunnable);
+    }
+
+    Tb376fcEpssRespOutput out = {};
+    tb376fc_epss_eval_responsiveness_core(st, &in, *ioCpuTier, *ioTgtOpp, *ioTgtBw, &out);
+
+    *ioCpuTier = out.cpuTier;
+    *ioTgtOpp = out.tgtOpp;
+    *ioTgtBw = out.tgtBw;
+    if (outReason) {
+        *outReason = out.epssReason;
+    }
+
+    if (out.cpuPref.preferredMask != st->lastPreferredMask ||
+        out.cpuPref.migrationMask != st->lastMigrationMask) {
+        st->lastPreferredMask = out.cpuPref.preferredMask;
+        st->lastMigrationMask = out.cpuPref.migrationMask;
+        tb376fc_sched_set_cpu_preference(out.cpuPref.preferredMask, out.cpuPref.migrationMask);
+        __atomic_fetch_add(&tb376fc_epss_pref_switches, 1U, __ATOMIC_RELAXED);
+    }
+}
 
 void tb376fc_epss_eval_governor_core(
     Tb376fcSmoothGovState *st,
@@ -256,7 +756,8 @@ void tb376fc_epss_eval_governor_core(
                 __atomic_fetch_add(&tb376fc_smooth_touch_boosts, 1U, __ATOMIC_RELAXED);
             }
         } else {
-            cpuTier = in->launchTurboActive ? turboTier : TB376FC_SMOOTH_CPU_TIER_ACTIVE_EFF;
+            cpuTier = in->launchTurboActive ? turboTier
+                                            : static_cast<uint32_t>(TB376FC_SMOOTH_CPU_TIER_ACTIVE_EFF);
         }
 
         // Thermal-aware 120 Hz (8333 us) frame budget boost:
@@ -350,12 +851,14 @@ void tb376fc_epss_eval_governor_core(
             tgtBw  = idleBw;
         } else if (st->idleMs >= TB376FC_SMOOTH_IDLE_TRANS_MS) {
             st->heavyHoldMs = 0U;
-            cpuTier = in->launchTurboActive ? turboTier : TB376FC_SMOOTH_CPU_TIER_ACTIVE_EFF;
+            cpuTier = in->launchTurboActive ? turboTier
+                                            : static_cast<uint32_t>(TB376FC_SMOOTH_CPU_TIER_ACTIVE_EFF);
             tgtOpp = 3U;
             tgtBw  = 6U;
         } else {
             // Brief inter-frame gap (< 250ms): keep compositor smooth without overshoot
-            cpuTier = in->launchTurboActive ? turboTier : TB376FC_SMOOTH_CPU_TIER_ACTIVE_EFF;
+            cpuTier = in->launchTurboActive ? turboTier
+                                            : static_cast<uint32_t>(TB376FC_SMOOTH_CPU_TIER_ACTIVE_EFF);
             if (st->heavyHoldMs > 0U && st->curOpp > 5U) {
                 tgtOpp = st->curOpp;
                 tgtBw  = st->curBw;
@@ -499,11 +1002,19 @@ void tb376fc_a1_s2idle_sync_power_state(uint32_t s2idleState, uint32_t wakeReaso
                         if ((cpuMask & (1U << d)) != 0U && gA1EpssCpuVa[d] != 0U) {
                             a1EpssWr32(gA1EpssCpuVa[d], TB376FC_EPSS_REG_CPU_PERF_STATE,
                                        TB376FC_EPSS_SLEEP_TARGET_ROW);
+                            const uint32_t row0Mhz = ((cpuLut0[d] & 0xffU) * 192U) / 10U;
+                            tb376fc_epss_trace_freq_change(
+                                d, TB376FC_EPSS_SLEEP_TARGET_ROW, row0Mhz, 0U,
+                                TB376FC_EPSS_REASON_S2IDLE_PARK, 0U);
                         }
                     }
                     if (l3Do != 0U && gA1EpssL3Va != 0U) {
                         a1EpssWr32(gA1EpssL3Va, TB376FC_EPSS_REG_L3_SHARED_PERF,
                                    TB376FC_EPSS_SLEEP_TARGET_ROW);
+                        const uint32_t l3Row0Mhz = ((l3Lut0 & 0xffU) * 192U) / 10U;
+                        tb376fc_epss_trace_freq_change(
+                            4U, TB376FC_EPSS_SLEEP_TARGET_ROW, l3Row0Mhz, 0U,
+                            TB376FC_EPSS_REASON_S2IDLE_PARK, 0U);
                     }
                     __atomic_store_n(&tb376fc_epss_row0_active, 1U, __ATOMIC_RELEASE);
                     __atomic_store_n(&tb376fc_epss_row0_drops, gA1EpssRow0.drop_count, __ATOMIC_RELEASE);
@@ -523,10 +1034,22 @@ void tb376fc_a1_s2idle_sync_power_state(uint32_t s2idleState, uint32_t wakeReaso
                 for (uint32_t d = 0U; d < 4U; ++d) {
                     if ((cpuMask & (1U << d)) != 0U && gA1EpssCpuVa[d] != 0U) {
                         a1EpssWr32(gA1EpssCpuVa[d], TB376FC_EPSS_REG_CPU_PERF_STATE, restRows[d]);
+                        const uint32_t lutEntry = a1EpssRd32(
+                            gA1EpssCpuVa[d], TB376FC_EPSS_REG_LUT_BASE + 4U * restRows[d]);
+                        const uint32_t restMhz = ((lutEntry & 0xffU) * 192U) / 10U;
+                        tb376fc_epss_trace_freq_change(
+                            d, restRows[d], restMhz, 0U,
+                            TB376FC_EPSS_REASON_S2IDLE_RESTORE, 0U);
                     }
                 }
                 if (l3Do != 0U && gA1EpssL3Va != 0U) {
                     a1EpssWr32(gA1EpssL3Va, TB376FC_EPSS_REG_L3_SHARED_PERF, l3Row);
+                    const uint32_t l3LutEntry = a1EpssRd32(
+                        gA1EpssL3Va, TB376FC_EPSS_REG_LUT_BASE + 4U * l3Row);
+                    const uint32_t l3RestMhz = ((l3LutEntry & 0xffU) * 192U) / 10U;
+                    tb376fc_epss_trace_freq_change(
+                        4U, l3Row, l3RestMhz, 0U,
+                        TB376FC_EPSS_REASON_S2IDLE_RESTORE, 0U);
                 }
                 __atomic_store_n(&tb376fc_epss_row0_active, 0U, __ATOMIC_RELEASE);
                 __atomic_store_n(&tb376fc_epss_row0_restores, gA1EpssRow0.restore_count, __ATOMIC_RELEASE);

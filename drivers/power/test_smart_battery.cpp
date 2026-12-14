@@ -1752,6 +1752,132 @@ int testSuite13StandbyRingLockAndSequencePublish() {
     return 0;
 }
 
+int testSuite14IopmPublishCoalescing() {
+    Tb376fcPwrPublishState ps;
+    tb376fc_pwr_publish_state_init(&ps);
+
+    Tb376fcPwrResolvedStatus st{};
+    st.source = TB376FC_PWR_SRC_ADSP_BATTMGR;
+    st.hardwarePresent = true;
+    st.batteryInstalled = true;
+    st.externalConnected = true;
+    st.externalChargeCapable = true;
+    st.isCharging = true;
+    st.fullyCharged = false;
+    st.atWarnLevel = false;
+    st.atCriticalLevel = false;
+    st.temperatureValid = true;
+    st.temperatureCentiDegC = 3100;
+    st.fastCharge = false;
+    st.chargeLimitValid = true;
+    st.chargeLimitEn = 0U;
+    st.chargeLimitStartPct = 70U;
+    st.chargeLimitEndPct = 80U;
+    st.currentCapacityPct = 79U;
+    st.voltageMv = 4180U;
+    st.amperageMa = 1200;
+    st.batteryHealthCode = TB376FC_PWR_BATT_HEALTH_GOOD;
+    st.adapterWatts = 15U;
+    st.adapterId = 1U;
+    st.adapterFamilyCode = 0x200;
+    st.notChargingReason = 0U;
+    st.slowChargingReason = 0U;
+
+    // 1. Initial publish & NULL guard always fire
+    CHECK(tb376fc_pwr_should_publish_iopm(nullptr, &st, 1000ULL, false),
+          "NULL publish state fails open to publish");
+    CHECK(tb376fc_pwr_should_publish_iopm(&ps, nullptr, 1000ULL, false),
+          "NULL resolved status fails open to publish");
+    CHECK(tb376fc_pwr_should_publish_iopm(&ps, &st, 1000ULL, false),
+          "Initial snapshot always publishes to IOPMPowerSource");
+    tb376fc_pwr_publish_state_commit(&ps, &st, 1000ULL);
+    CHECK(ps.publishCount == 1U, "Publish count increments on commit");
+
+    // 2. Steady-state 2s polls with noisy mV/mA and sub-1C temp jitter MUST coalesce (<30s awake)
+    for (uint64_t t = 3000ULL; t <= 29000ULL; t += 2000ULL) {
+        st.voltageMv = 4170U + static_cast<uint32_t>((t / 2000ULL) % 15ULL);
+        st.amperageMa = 1150 + static_cast<int32_t>((t / 2000ULL) % 100ULL);
+        st.temperatureCentiDegC = 3100 + static_cast<int32_t>((t / 2000ULL) % 90ULL); // < 1.0 degC
+        CHECK(!tb376fc_pwr_should_publish_iopm(&ps, &st, t, false),
+              "Noisy mV/mA/sub-1C steady poll coalesces within 30s awake window");
+    }
+
+    // 3. 30s awake heartbeat fires cleanly
+    CHECK(tb376fc_pwr_should_publish_iopm(&ps, &st, 31000ULL, false),
+          "30s awake heartbeat triggers IOPMPowerSource publish");
+    tb376fc_pwr_publish_state_commit(&ps, &st, 31000ULL);
+
+    // 4. S2Idle parked uses 60s heartbeat (coalesces at +30s, fires at +60s)
+    CHECK(!tb376fc_pwr_should_publish_iopm(&ps, &st, 61000ULL, true),
+          "S2Idle parked coalesces at +30s (< 60s heartbeat)");
+    CHECK(!tb376fc_pwr_should_publish_iopm(&ps, &st, 90999ULL, true),
+          "S2Idle parked coalesces at +59.999s");
+    CHECK(tb376fc_pwr_should_publish_iopm(&ps, &st, 91000ULL, true),
+          "S2Idle parked fires at +60s heartbeat");
+    tb376fc_pwr_publish_state_commit(&ps, &st, 91000ULL);
+
+    // 5. Immediate publish (<2s) on every user-visible or power-state transition
+    {
+        auto sSoc = st; sSoc.currentCapacityPct = 78U;
+        CHECK(tb376fc_pwr_should_publish_iopm(&ps, &sSoc, 92000ULL, false),
+              "SoC 1% change publishes immediately");
+    }
+    {
+        auto sUsb = st; sUsb.externalConnected = false; sUsb.isCharging = false;
+        CHECK(tb376fc_pwr_should_publish_iopm(&ps, &sUsb, 92000ULL, true),
+              "USB unplug publishes immediately even in S2Idle");
+    }
+    {
+        auto sAdap = st; sAdap.adapterWatts = 45U; sAdap.fastCharge = true;
+        CHECK(tb376fc_pwr_should_publish_iopm(&ps, &sAdap, 92000ULL, false),
+              "Adapter wattage / fastCharge upgrade publishes immediately");
+    }
+    {
+        auto sSrc = st; sSrc.source = TB376FC_PWR_SRC_SPMI_RO;
+        CHECK(tb376fc_pwr_should_publish_iopm(&ps, &sSrc, 92000ULL, false),
+              "Telemetry source change publishes immediately");
+    }
+    {
+        auto sWarn = st; sWarn.atWarnLevel = true;
+        CHECK(tb376fc_pwr_should_publish_iopm(&ps, &sWarn, 92000ULL, false),
+              "Low-battery warn transition publishes immediately");
+    }
+    {
+        auto sCrit = st; sCrit.atCriticalLevel = true;
+        CHECK(tb376fc_pwr_should_publish_iopm(&ps, &sCrit, 92000ULL, false),
+              "Critical-battery transition publishes immediately");
+    }
+    {
+        auto sHealth = st; sHealth.batteryHealthCode = TB376FC_PWR_BATT_HEALTH_OVERHEAT;
+        CHECK(tb376fc_pwr_should_publish_iopm(&ps, &sHealth, 92000ULL, false),
+              "Battery health change publishes immediately");
+    }
+    {
+        auto sLim = st; sLim.chargeLimitEn = 1U;
+        CHECK(tb376fc_pwr_should_publish_iopm(&ps, &sLim, 92000ULL, false),
+              "Charge-limit enable change publishes immediately");
+    }
+    {
+        auto sNcr = st; sNcr.notChargingReason = 0x20U;
+        CHECK(tb376fc_pwr_should_publish_iopm(&ps, &sNcr, 92000ULL, false),
+              "NotChargingReason change publishes immediately");
+    }
+    {
+        auto sTemp = st; sTemp.temperatureCentiDegC = st.temperatureCentiDegC + 100;
+        CHECK(tb376fc_pwr_should_publish_iopm(&ps, &sTemp, 92000ULL, false),
+              ">=1.0 degC battery temperature delta publishes immediately");
+    }
+    {
+        auto sTempDn = st; sTempDn.temperatureCentiDegC = st.temperatureCentiDegC - 100;
+        CHECK(tb376fc_pwr_should_publish_iopm(&ps, &sTempDn, 92000ULL, false),
+              "<=-1.0 degC battery temperature delta publishes immediately");
+    }
+    // 6. Monotonic clock wrap / backward step fails open to publish
+    CHECK(tb376fc_pwr_should_publish_iopm(&ps, &st, 50000ULL, false),
+          "Clock wrap/backward step fails open to publish");
+    return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -1768,7 +1894,8 @@ int main() {
     if (testSuite11StandbyRingSubsysFlagsAndFields() != 0) return 1;
     if (testSuite12StandbyTierBootArgResolver() != 0) return 1;
     if (testSuite13StandbyRingLockAndSequencePublish() != 0) return 1;
-    printf("PASS [test_smart_battery]: 13/13 suites (%u assertions) PASS — RO allowlist, SPMI/QBG parity, "
+    if (testSuite14IopmPublishCoalescing() != 0) return 1;
+    printf("PASS [test_smart_battery]: 14/14 suites (%u assertions) PASS — RO allowlist, SPMI/QBG parity, "
            "GLINK firewall (0x0036/0x004a/TN_SHIPMODE/0x0033), Phase 2 opt-in 0x0031/0x0048/0x0061 + (fcc,lim,mon) dedup & GLINK resync, "
            "unplugged S2Idle >=10s backoff & instant wake/USB-edge reset, 45W PD/PPS USB_REAL_TYPE(11) AdapterDetails/UsbHvcMenu/PowerTier, "
            "BATT-01 BatteryData/LifetimeData/DesignCycleCount9C/BatteryHealthData, 24 KiB PWR1 ring + subsystem telemetry, "

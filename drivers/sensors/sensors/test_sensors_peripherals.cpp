@@ -1525,6 +1525,25 @@ void testCombinedQshAtomicReject() {
     CHECK(st.hasAls == 0U && st.validPackets == 1U && st.rejectedPackets == 1U);
 }
 
+void testQshTelemetryPublishGate() {
+    // Gyro-only packets MUST NOT publish IORegistry properties (0 OSNumber allocs / 0 ioLock_ acquisitions)
+    CHECK(tb376fc_hid2_should_publish_qsh_telemetry(0, 0, 0, 0U) == 0);
+    CHECK(tb376fc_hid2_should_publish_qsh_telemetry(0, 0, 0, 1U) == 0);
+
+    // First live accel sample publishes initial orientation even if orientChanged == 0
+    CHECK(tb376fc_hid2_should_publish_qsh_telemetry(0, 1, 0, 0U) == 1);
+
+    // Steady-state 20 Hz accel with unchanged orientation skips redundant IORegistry writes
+    CHECK(tb376fc_hid2_should_publish_qsh_telemetry(0, 1, 0, 1U) == 0);
+
+    // Real orientation transition publishes immediately
+    CHECK(tb376fc_hid2_should_publish_qsh_telemetry(0, 1, 1, 1U) == 1);
+
+    // ALS sample always publishes (standalone or combined with unchanged accel)
+    CHECK(tb376fc_hid2_should_publish_qsh_telemetry(1, 0, 0, 1U) == 1);
+    CHECK(tb376fc_hid2_should_publish_qsh_telemetry(1, 1, 0, 1U) == 1);
+}
+
 } // namespace
 
 int main() {
@@ -1545,6 +1564,7 @@ int main() {
     testPostSpringBoardOrientSync();
     testPogoHotUnplugAdoptGuard();
     testCombinedQshAtomicReject();
-    std::printf("PASS [test_sensors_peripherals]: 11/11 suites (Hall RO, NT36536 Stylus, QSH Accel/Gyro/ALS + Atomic Reject, Pogo Kbd/Trackpad, Safety/Descriptors, Landscape 0xFF0C 0x64..0x6A, 15000ms Standby+Wake & 0.1-lux ALS, Lid-Wake replay + 80ms hold, Cover-Open Wake Interlocks/Retries/Resync/Reconcile/Debounce, Boot-Flat & Post-SB Orient Sync) passed!\n");
+    testQshTelemetryPublishGate();
+    std::printf("PASS [test_sensors_peripherals]: 12/12 suites (Hall RO, NT36536 Stylus, QSH Accel/Gyro/ALS + Atomic Reject + Telemetry Gate, Pogo Kbd/Trackpad, Safety/Descriptors, Landscape 0xFF0C 0x64..0x6A, 15000ms Standby+Wake & 0.1-lux ALS, Lid-Wake replay + 80ms hold, Cover-Open Wake Interlocks/Retries/Resync/Reconcile/Debounce, Boot-Flat & Post-SB Orient Sync) passed!\n");
     return 0;
 }

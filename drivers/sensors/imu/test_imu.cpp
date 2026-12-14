@@ -908,6 +908,34 @@ static void testSuite12AuditRegressionGuards() {
     std::printf("[PASS] Suite 12: FastRPC handshake timeout, VFS open-fd/unlink/fwrite/outLens & FastRPC/QRTR overflow guards\n");
 }
 
+static void testSuite13DiagPublishAndDriThrottle() {
+    /* 1. Initial publish & first 5 live samples always publish immediately */
+    assert(tb376fc_imu_should_publish_stats(TB376FC_IMU_SRC_ADSP_QSH, 0, 1u, 0u, 0ull, 1000ull) == 1);
+    assert(tb376fc_imu_should_publish_stats(TB376FC_IMU_SRC_ADSP_QSH, 0, 5u, 1u, 1000ull, 1050ull) == 1);
+
+    /* 2. Steady-state 20 Hz live accel (live_samples > 5, orient unchanged) throttles to 1 Hz */
+    for (uint64_t t = 1100ull; t < 2000ull; t += 50ull) {
+        assert(tb376fc_imu_should_publish_stats(TB376FC_IMU_SRC_ADSP_QSH, 0, 20u, 1u, 1000ull, t) == 0);
+    }
+    assert(tb376fc_imu_should_publish_stats(TB376FC_IMU_SRC_ADSP_QSH, 0, 40u, 1u, 1000ull, 2000ull) == 1);
+
+    /* 3. Orientation change, SW_INJECT, and backward clock step always publish immediately */
+    assert(tb376fc_imu_should_publish_stats(TB376FC_IMU_SRC_ADSP_QSH, 1, 200u, 1u, 1000ull, 1050ull) == 1);
+    assert(tb376fc_imu_should_publish_stats(TB376FC_IMU_SRC_SW_INJECT, 0, 200u, 1u, 1000ull, 1050ull) == 1);
+    assert(tb376fc_imu_should_publish_stats(TB376FC_IMU_SRC_ADSP_QSH, 0, 200u, 1u, 5000ull, 1050ull) == 1);
+
+    /* 4. DRI GPIO136 MMIO sampling: every tick pre-QSH, 1 Hz once QSH accel is subscribed */
+    assert(tb376fc_imu_should_sample_dri_gpio(0u, 1u, 1000ull, 1020ull) == 1);
+    assert(tb376fc_imu_should_sample_dri_gpio(1u, 0u, 0ull, 1020ull) == 1);
+    for (uint64_t t = 1020ull; t < 2000ull; t += 20ull) {
+        assert(tb376fc_imu_should_sample_dri_gpio(1u, 1u, 1000ull, t) == 0);
+    }
+    assert(tb376fc_imu_should_sample_dri_gpio(1u, 1u, 1000ull, 2000ull) == 1);
+    assert(tb376fc_imu_should_sample_dri_gpio(1u, 1u, 5000ull, 1000ull) == 1);
+
+    std::printf("[PASS] Suite 13: IMU diagnostic IORegistry 1 Hz throttle & live-QSH DRI GPIO136 cadence\n");
+}
+
 int main() {
     testSuite1BootAndPa();
     testSuite2IntegerIeee754();
@@ -921,6 +949,7 @@ int main() {
     testSuite10AlsAndHallQsh();
     testSuite11StandbyGlinkGateAndSubLuxAls();
     testSuite12AuditRegressionGuards();
-    std::printf("PASS [test_imu] 12/12 suites passed!\n");
+    testSuite13DiagPublishAndDriThrottle();
+    std::printf("PASS [test_imu] 13/13 suites passed!\n");
     return 0;
 }

@@ -1270,6 +1270,23 @@ static inline int tb376fc_hid2_should_emit_synth_live_imu(
     return 1;
 }
 
+/* Gate QSH IORegistry telemetry property writes on actual state change (ALS sample,
+ * orientation change, or initial live publish) so 20 Hz accel + 20 Hz gyro streaming
+ * never allocates redundant OSNumbers or takes ioLock_ on unchanged/gyro-only frames. */
+static inline int tb376fc_hid2_should_publish_qsh_telemetry(
+    int send_als,
+    int send_accel,
+    int orient_changed,
+    uint8_t has_published) {
+    if (send_als != 0) {
+        return 1;
+    }
+    if (send_accel != 0 && (orient_changed != 0 || has_published == 0U)) {
+        return 1;
+    }
+    return 0;
+}
+
 /* Boot-Flat Orientation Resolver:
  * When the Pad boots flat or on a low stand (FaceUp=6 / FaceDown=7 / Ambiguous=1 / 0),
  * backboardd must still receive an initial 4-way orientation matching display-boot-rotation

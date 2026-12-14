@@ -3442,6 +3442,7 @@ class Tb376fcSmartBattery : public IOPMPowerSource {
     Tb376fcPwrChgCtrlState chgCtrl_;
     Tb376fcPwrPollPolicyState pollPolicy_;
     Tb376fcPwrLifetimeState lifetime_;
+    Tb376fcPwrPublishState publishState_;
     Tb376fcPwrGlinkSendFn glinkSend_{nullptr};
     void *glinkSendCtx_{nullptr};
     IOLock *lock_{nullptr};
@@ -3550,6 +3551,7 @@ bool Tb376fcSmartBattery::init(void) {
     tb376fc_pwr_chg_ctrl_init_ro(&chgCtrl_);
     tb376fc_pwr_poll_policy_init(&pollPolicy_, kDefaultPollMs, false);
     tb376fc_pwr_lifetime_init(&lifetime_);
+    tb376fc_pwr_publish_state_init(&publishState_);
     tb376fc_pwr_battmgr_init(&battmgr_);
     tb376fc_pwr_soc_filter_init(&socFilter_, TB376FC_PWR_DEFAULT_RINT_MOHM);
     glinkSend_ = nullptr;
@@ -4288,6 +4290,28 @@ void Tb376fcSmartBattery::applyResolvedStatus(const Tb376fcPwrResolvedStatus &st
 
     const uint32_t elapsedMs = __atomic_exchange_n(&pendingLifetimeElapsedMs_, 0U, __ATOMIC_ACQ_REL);
     tb376fc_pwr_lifetime_update(&lifetime_, &st, elapsedMs);
+
+    // Coalesce IOPMPowerSource dictionary rebuilds & kIOPMMessageBatteryStatusHasChanged broadcasts
+    // when only noisy mV/mA/sub-1C telemetry changed, while always publishing lock-free atomic
+    // globals + monotonic tb376fc_pwr_update_count for DWC3 VBUS-track and Audio.
+    const uint64_t nowMs = readCntvctTicks() / (TB376FC_PWR_RING_DEFAULT_TICK_HZ / 1000ULL);
+    const bool parked = (standbyRingIsActive() != 0U);
+    if (!tb376fc_pwr_should_publish_iopm(&publishState_, &st, nowMs, parked)) {
+        publishState_.coalescedCount++;
+        __atomic_store_n(&tb376fc_pwr_last_source, static_cast<uint32_t>(st.source), __ATOMIC_RELEASE);
+        __atomic_store_n(&tb376fc_pwr_last_soc_pct, st.currentCapacityPct, __ATOMIC_RELEASE);
+        __atomic_store_n(&tb376fc_pwr_last_vbat_mv, st.voltageMv, __ATOMIC_RELEASE);
+        __atomic_store_n(&tb376fc_pwr_last_curr_ma, st.amperageMa, __ATOMIC_RELEASE);
+        if (st.temperatureValid) {
+            __atomic_store_n(&tb376fc_pwr_last_temp_centi_c, st.temperatureCentiDegC, __ATOMIC_RELEASE);
+        }
+        __atomic_store_n(&tb376fc_pwr_last_usb_online, st.externalConnected ? 1U : 0U, __ATOMIC_RELEASE);
+        __atomic_store_n(&tb376fc_pwr_adapter_watts, st.adapterWatts, __ATOMIC_RELEASE);
+        __atomic_fetch_add(&tb376fc_pwr_update_count, 1U, __ATOMIC_RELEASE);
+        IOLockUnlock(publishLock_);
+        return;
+    }
+    tb376fc_pwr_publish_state_commit(&publishState_, &st, nowMs);
 
     Tb376fcPwrIopmPropertyModel model;
     zeroBytes(&model, sizeof(model));

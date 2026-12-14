@@ -278,6 +278,45 @@ static inline int tb376fc_imu_frpc_handshake_timed_out(
     return ((now_ms - start_ms) >= timeout_ms) ? 1 : 0;
 }
 
+/* Pure freestanding diagnostic IORegistry publish & DRI GPIO136 sampling cadence helpers:
+ * CoreMotion/SpringBoard consume HID reports (not TB376FCImuService IORegistry properties),
+ * so steady-state live QSH 20 Hz accel samples throttle the 14x setProperty() diagnostic update
+ * to 1 Hz (immediate on orientation change, first 5 samples, or SW_INJECT), and live QSH
+ * throttles diagnostic TLMM GPIO136 MMIO reads from 50 Hz to 1 Hz. */
+#define TB376FC_IMU_STATS_PUB_INTERVAL_MS UINT64_C(1000)
+#define TB376FC_IMU_DRI_LIVE_INTERVAL_MS  UINT64_C(1000)
+
+static inline int tb376fc_imu_should_publish_stats(
+    uint32_t source,
+    int orient_changed,
+    uint32_t live_samples,
+    uint8_t has_published,
+    uint64_t last_pub_ms,
+    uint64_t now_ms) {
+    if (has_published == 0U || orient_changed != 0 ||
+        source == TB376FC_IMU_SRC_SW_INJECT || live_samples <= 5U) {
+        return 1;
+    }
+    if (now_ms < last_pub_ms || (now_ms - last_pub_ms) >= TB376FC_IMU_STATS_PUB_INTERVAL_MS) {
+        return 1;
+    }
+    return 0;
+}
+
+static inline int tb376fc_imu_should_sample_dri_gpio(
+    uint32_t qsh_accel_subscribed,
+    uint8_t has_sampled,
+    uint64_t last_sample_ms,
+    uint64_t now_ms) {
+    if (qsh_accel_subscribed == 0U || has_sampled == 0U) {
+        return 1;
+    }
+    if (now_ms < last_sample_ms || (now_ms - last_sample_ms) >= TB376FC_IMU_DRI_LIVE_INTERVAL_MS) {
+        return 1;
+    }
+    return 0;
+}
+
 /* ========================================================================= */
 /* 4. Data Structures                                                        */
 /* ========================================================================= */

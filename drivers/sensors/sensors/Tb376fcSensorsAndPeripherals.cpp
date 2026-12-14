@@ -2783,6 +2783,7 @@ struct Hid2RuntimeContext {
     uint32_t                defaultDispRot{270U};
     uint8_t                 defaultOrient{TB376FC_HID2_ORIENT_LANDSCAPE_LEFT};
     uint8_t                 lastLiveOrient{0U};
+    uint8_t                 qshOrientPublished{0U};
     uint8_t                 seenRealNonFlatOrient{0U};
     Tb376fcHid2SbOrientSyncState sbOrientSync{};
     uint32_t                lastSbSyncArmSeq{0U};
@@ -4798,6 +4799,8 @@ int tb376fc_hid2_feed_qsh_glink_rx(const uint8_t *pkt, size_t len) {
     Tb376fcHid2Device *ogDev = nullptr;
     Tb376fcHid2Device *alsDev = nullptr;
     bool orientChanged = false;
+    bool pubOrientTelemetry = false;
+    bool pubDevTelemetry = false;
     uint8_t sbOvr = 0U;
     int16_t liveAx = 0, liveAy = 0, liveAz = 0;
     int32_t liveGxMdps = 0, liveGyMdps = 0, liveGzMdps = 0;
@@ -4811,7 +4814,6 @@ int tb376fc_hid2_feed_qsh_glink_rx(const uint8_t *pkt, size_t len) {
                     (tb376fc_hid2_qsh_build_gyro_report(&rt->qshState, gyroRep) == TB376FC_HID2_OK);
         sendAls   = ((pktFlags & TB376FC_HID2_QSH_FLAG_ALS) != 0U) &&
                     (tb376fc_hid2_qsh_build_als_report(&rt->qshState, alsRep) == TB376FC_HID2_OK);
-        seq    = ++rt->pubSeq;
         lux    = rt->qshState.illuminanceLux;
         mlux   = rt->qshState.illuminanceMlux;
         (void)mlux;
@@ -4848,6 +4850,17 @@ int tb376fc_hid2_feed_qsh_glink_rx(const uint8_t *pkt, size_t len) {
             uint8_t seenTmp = rt->seenRealNonFlatOrient;
             orient = tb376fc_hid2_resolve_boot_orient(
                 rt->qshState.orientation, rt->defaultOrient, &seenTmp);
+        }
+        const uint8_t prevOrientPub = (sbOvr == 0U) ? rt->qshOrientPublished : 1U;
+        pubOrientTelemetry = (tb376fc_hid2_should_publish_qsh_telemetry(
+                                  0, sendAccel ? 1 : 0, orientChanged ? 1 : 0, prevOrientPub) != 0);
+        pubDevTelemetry = (tb376fc_hid2_should_publish_qsh_telemetry(
+                               sendAls ? 1 : 0, sendAccel ? 1 : 0, orientChanged ? 1 : 0, prevOrientPub) != 0);
+        if (sendAccel && sbOvr == 0U && pubOrientTelemetry) {
+            rt->qshOrientPublished = 1U;
+        }
+        if (pubOrientTelemetry || pubDevTelemetry || sendAls || (sendAccel && orientChanged && sbOvr == 0U)) {
+            seq = ++rt->pubSeq;
         }
         if (rt->qshDev) {
             dev = rt->qshDev;
@@ -4916,8 +4929,10 @@ int tb376fc_hid2_feed_qsh_glink_rx(const uint8_t *pkt, size_t len) {
         if (sendAccel && oaDev->emitInputReportGated(accelRep, sizeof(accelRep)) == kIOReturnSuccess) {
             __atomic_fetch_add(&tb376fc_hid2_qsh_reports_sent, 1U, __ATOMIC_RELAXED);
         }
-        oaDev->publishQshTelemetryGated(seq, false, 0U, 0U, sendAccel,
-                                        static_cast<uint8_t>(tb376fc_hid2_orientation_to_apple_usage(orient)));
+        if (pubOrientTelemetry) {
+            oaDev->publishQshTelemetryGated(seq, false, 0U, 0U, true,
+                                            static_cast<uint8_t>(tb376fc_hid2_orientation_to_apple_usage(orient)));
+        }
         oaDev->release();
     }
     if (ogDev) {
@@ -4954,8 +4969,10 @@ int tb376fc_hid2_feed_qsh_glink_rx(const uint8_t *pkt, size_t len) {
         if (sendAls && dev->emitInputReportGated(alsRep, sizeof(alsRep)) == kIOReturnSuccess) {
             __atomic_fetch_add(&tb376fc_hid2_qsh_reports_sent, 1U, __ATOMIC_RELAXED);
         }
-        dev->publishQshTelemetryGated(seq, sendAls, lux, cct, sendAccel,
-                                      static_cast<uint8_t>(tb376fc_hid2_orientation_to_apple_usage(orient)));
+        if (pubDevTelemetry) {
+            dev->publishQshTelemetryGated(seq, sendAls, lux, cct, pubOrientTelemetry,
+                                          static_cast<uint8_t>(tb376fc_hid2_orientation_to_apple_usage(orient)));
+        }
         dev->release();
     }
 

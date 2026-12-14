@@ -961,6 +961,161 @@ static inline bool tb376fc_pwr_glink_drain_can_stop_early(
     return true;
 }
 
+/* IOPMPowerSource::updateStatus() publish coalescing policy:
+ * While awake, SmartBattery polls every 2 s to keep lock-free atomic telemetry
+ * (tb376fc_pwr_last_* + tb376fc_pwr_update_count) and session lifetime min/max
+ * accumulators fresh. Rebuilding the ~55-object OSDictionary tree and firing
+ * IOPMPowerSource::updateStatus() -> kIOPMMessageBatteryStatusHasChanged on every
+ * 2 s poll wakes all userspace power daemons even when only mV/mA jittered.
+ * Publish immediately on initial boot, any state/SoC/USB/adapter/health/charge-limit
+ * change, or >= 1.0 degC battery temp shift; otherwise coalesce to a 30 s awake /
+ * 60 s S2Idle heartbeat. */
+#define TB376FC_PWR_IOPM_PUBLISH_AWAKE_MS       UINT32_C(30000)
+#define TB376FC_PWR_IOPM_PUBLISH_S2IDLE_MS      UINT32_C(60000)
+#define TB376FC_PWR_IOPM_TEMP_DELTA_CENTI_C     INT32_C(100)
+
+typedef struct Tb376fcPwrPublishState {
+    bool     hasPublished;
+    uint64_t lastPublishMs;
+    uint32_t lastSource;
+    uint32_t lastCapacityPct;
+    uint32_t lastAdapterWatts;
+    uint32_t lastAdapterId;
+    int32_t  lastAdapterFamilyCode;
+    uint32_t lastHealthCode;
+    uint32_t lastNotChargingReason;
+    uint32_t lastSlowChargingReason;
+    uint32_t lastChargeLimitEn;
+    uint32_t lastChargeLimitStartPct;
+    uint32_t lastChargeLimitEndPct;
+    int32_t  lastTempCentiDegC;
+    bool     lastExternalConnected;
+    bool     lastExternalChargeCapable;
+    bool     lastIsCharging;
+    bool     lastFullyCharged;
+    bool     lastAtWarnLevel;
+    bool     lastAtCriticalLevel;
+    bool     lastFastCharge;
+    bool     lastTempValid;
+    bool     lastChargeLimitValid;
+    uint32_t publishCount;
+    uint32_t coalescedCount;
+} Tb376fcPwrPublishState;
+
+static inline void tb376fc_pwr_publish_state_init(Tb376fcPwrPublishState *ps) {
+    if (!ps) {
+        return;
+    }
+    ps->hasPublished = false;
+    ps->lastPublishMs = 0ULL;
+    ps->lastSource = 0U;
+    ps->lastCapacityPct = 0U;
+    ps->lastAdapterWatts = 0U;
+    ps->lastAdapterId = 0U;
+    ps->lastAdapterFamilyCode = 0;
+    ps->lastHealthCode = 0U;
+    ps->lastNotChargingReason = 0U;
+    ps->lastSlowChargingReason = 0U;
+    ps->lastChargeLimitEn = 0U;
+    ps->lastChargeLimitStartPct = 0U;
+    ps->lastChargeLimitEndPct = 0U;
+    ps->lastTempCentiDegC = 0;
+    ps->lastExternalConnected = false;
+    ps->lastExternalChargeCapable = false;
+    ps->lastIsCharging = false;
+    ps->lastFullyCharged = false;
+    ps->lastAtWarnLevel = false;
+    ps->lastAtCriticalLevel = false;
+    ps->lastFastCharge = false;
+    ps->lastTempValid = false;
+    ps->lastChargeLimitValid = false;
+    ps->publishCount = 0U;
+    ps->coalescedCount = 0U;
+}
+
+static inline bool tb376fc_pwr_should_publish_iopm(
+    const Tb376fcPwrPublishState *ps,
+    const Tb376fcPwrResolvedStatus *st,
+    uint64_t nowMs,
+    bool s2idleParked) {
+    if (!ps || !st || !ps->hasPublished) {
+        return true;
+    }
+    if ((uint32_t)st->source != ps->lastSource ||
+        st->currentCapacityPct != ps->lastCapacityPct ||
+        st->externalConnected != ps->lastExternalConnected ||
+        st->externalChargeCapable != ps->lastExternalChargeCapable ||
+        st->isCharging != ps->lastIsCharging ||
+        st->fullyCharged != ps->lastFullyCharged ||
+        st->atWarnLevel != ps->lastAtWarnLevel ||
+        st->atCriticalLevel != ps->lastAtCriticalLevel ||
+        st->adapterWatts != ps->lastAdapterWatts ||
+        st->adapterId != ps->lastAdapterId ||
+        st->adapterFamilyCode != ps->lastAdapterFamilyCode ||
+        st->fastCharge != ps->lastFastCharge ||
+        st->batteryHealthCode != ps->lastHealthCode ||
+        st->notChargingReason != ps->lastNotChargingReason ||
+        st->slowChargingReason != ps->lastSlowChargingReason ||
+        st->chargeLimitValid != ps->lastChargeLimitValid ||
+        st->temperatureValid != ps->lastTempValid) {
+        return true;
+    }
+    if (st->chargeLimitValid &&
+        (st->chargeLimitEn != ps->lastChargeLimitEn ||
+         st->chargeLimitStartPct != ps->lastChargeLimitStartPct ||
+         st->chargeLimitEndPct != ps->lastChargeLimitEndPct)) {
+        return true;
+    }
+    if (st->temperatureValid) {
+        const int64_t dTemp =
+            (int64_t)st->temperatureCentiDegC - (int64_t)ps->lastTempCentiDegC;
+        const int64_t absTemp = (dTemp < 0) ? -dTemp : dTemp;
+        if (absTemp >= (int64_t)TB376FC_PWR_IOPM_TEMP_DELTA_CENTI_C) {
+            return true;
+        }
+    }
+    const uint64_t periodMs = s2idleParked
+        ? (uint64_t)TB376FC_PWR_IOPM_PUBLISH_S2IDLE_MS
+        : (uint64_t)TB376FC_PWR_IOPM_PUBLISH_AWAKE_MS;
+    if (nowMs < ps->lastPublishMs || (nowMs - ps->lastPublishMs) >= periodMs) {
+        return true;
+    }
+    return false;
+}
+
+static inline void tb376fc_pwr_publish_state_commit(
+    Tb376fcPwrPublishState *ps,
+    const Tb376fcPwrResolvedStatus *st,
+    uint64_t nowMs) {
+    if (!ps || !st) {
+        return;
+    }
+    ps->hasPublished = true;
+    ps->lastPublishMs = nowMs;
+    ps->lastSource = (uint32_t)st->source;
+    ps->lastCapacityPct = st->currentCapacityPct;
+    ps->lastAdapterWatts = st->adapterWatts;
+    ps->lastAdapterId = st->adapterId;
+    ps->lastAdapterFamilyCode = st->adapterFamilyCode;
+    ps->lastHealthCode = st->batteryHealthCode;
+    ps->lastNotChargingReason = st->notChargingReason;
+    ps->lastSlowChargingReason = st->slowChargingReason;
+    ps->lastChargeLimitEn = st->chargeLimitEn;
+    ps->lastChargeLimitStartPct = st->chargeLimitStartPct;
+    ps->lastChargeLimitEndPct = st->chargeLimitEndPct;
+    ps->lastTempCentiDegC = st->temperatureCentiDegC;
+    ps->lastExternalConnected = st->externalConnected;
+    ps->lastExternalChargeCapable = st->externalChargeCapable;
+    ps->lastIsCharging = st->isCharging;
+    ps->lastFullyCharged = st->fullyCharged;
+    ps->lastAtWarnLevel = st->atWarnLevel;
+    ps->lastAtCriticalLevel = st->atCriticalLevel;
+    ps->lastFastCharge = st->fastCharge;
+    ps->lastTempValid = st->temperatureValid;
+    ps->lastChargeLimitValid = st->chargeLimitValid;
+    ps->publishCount += 1U;
+}
+
 /* Resolve standby tier from explicit tb376fc-standby-tier (preferred) or
  * tb376fc-a1-tier fallback, normalizing stage-3 sub-tiers (31/32 -> 3) and
  * clamping values above 4 to 4. */

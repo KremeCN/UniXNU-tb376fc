@@ -1373,6 +1373,10 @@ struct ImuRuntime {
     int32_t                   injectAccelMg[3];
     volatile uint32_t         qsh2Seq;
     uint64_t                  pubSeq;
+    uint64_t                  lastStatsPubMs;
+    uint8_t                   statsPublished;
+    uint64_t                  lastDriSampleMs;
+    uint8_t                   driSampled;
     uint16_t                  ipcrtrLcid;
     uint16_t                  fastrpcLcid;
     bool                      fastrpcProbed;
@@ -1653,8 +1657,14 @@ static void pushSampleToHid2(const Tb376fcImuSample &s, bool immediateOrient) {
         gImuRt.stats.live_samples += 1u;
     }
     snap = gImuRt.stats;
-    pubSeq = ++gImuRt.pubSeq;
-    if (gImuRt.service) {
+    const bool doPublishStats =
+        (tb376fc_imu_should_publish_stats(
+             s.source, changed, gImuRt.stats.live_samples,
+             gImuRt.statsPublished, gImuRt.lastStatsPubMs, nowMs) != 0);
+    if (doPublishStats && gImuRt.service) {
+        gImuRt.statsPublished = 1u;
+        gImuRt.lastStatsPubMs = nowMs;
+        pubSeq = ++gImuRt.pubSeq;
         svcRef = gImuRt.service;
         svcRef->retain();
     }
@@ -2851,11 +2861,18 @@ static void imuWorkerMain(void *, wait_result_t) {
 
         bool frpcBusy = false;
         if (pollGlink != 0u) {
-            gImuRt.lastDriLevel = sampleDriGpioRo();
-            if (IOLock *lk = __atomic_load_n(&gImuRt.lock, __ATOMIC_ACQUIRE)) {
-                IOLockLock(lk);
-                gImuRt.stats.dri_gpio_level = gImuRt.lastDriLevel;
-                IOLockUnlock(lk);
+            const uint64_t driNowMs = imuNowMs();
+            if (tb376fc_imu_should_sample_dri_gpio(
+                    gImuRt.qrtr.accel_subscribed, gImuRt.driSampled,
+                    gImuRt.lastDriSampleMs, driNowMs) != 0) {
+                gImuRt.driSampled = 1u;
+                gImuRt.lastDriSampleMs = driNowMs;
+                gImuRt.lastDriLevel = sampleDriGpioRo();
+                if (IOLock *lk = __atomic_load_n(&gImuRt.lock, __ATOMIC_ACQUIRE)) {
+                    IOLockLock(lk);
+                    gImuRt.stats.dri_gpio_level = gImuRt.lastDriLevel;
+                    IOLockUnlock(lk);
+                }
             }
 
             frpcBusy = pollAdspFastRpcSlice();
