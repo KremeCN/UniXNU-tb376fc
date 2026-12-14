@@ -5154,7 +5154,7 @@ void Tb376fcNovatekTouchService::runAutoloopSwipeSuite(uint32_t profile) {
     // ========================================================================
     // Performance Benchmark Gesture Profiles (5, 6, 10..15):
     //   Strictly zero screenshots (no fbcap), zero network activity, zero audio.
-    //   Emits SCENARIO_MARKER (type=16, arg0=scenarioId, arg1=1 START / 2 END)
+    //   Emits SCENARIO_MARKER (type=16, arg0=scenarioId, arg1=1 START / 2 END / 3 PHASE)
     //   and TOUCH_REPORT (type=1) via tb376fcPerfTraceRecord().
     // ========================================================================
     if (profile >= TB376FC_BENCH_PROFILE_FULL_SUITE) {
@@ -5163,13 +5163,38 @@ void Tb376fcNovatekTouchService::runAutoloopSwipeSuite(uint32_t profile) {
                   static_cast<unsigned>(profile));
             return;
         }
+        uint32_t dpuScaleArg = 0U;
+        uint32_t dpuScanoutArg = 0U;
+        (void)PE_parse_boot_argn("tb376fc-dpu-scale", &dpuScaleArg, sizeof(dpuScaleArg));
+        (void)PE_parse_boot_argn("dpu-scanout", &dpuScanoutArg, sizeof(dpuScanoutArg));
+        const uint32_t relocReady =
+            (&tb376fc_dpu_relocate_status != nullptr && &tb376fc_dpu_relocated_pa != nullptr &&
+             tb376fc_dpu_relocate_status == 0 && tb376fc_dpu_relocated_pa != 0ULL)
+                ? 1U
+                : 0U;
+        uint32_t dispW = vpW;
+        uint32_t dispH = vpH;
+        tb376fcBenchResolveLogicalDisplayDims(
+            dpuScaleArg,
+            dpuScanoutArg,
+            relocReady,
+            vpW,
+            vpH,
+            &dispW,
+            &dispH);
+        uint32_t fbcapVisualArg = 0U;
+        (void)PE_parse_boot_argn("tb376fc-fbcap", &fbcapVisualArg, sizeof(fbcapVisualArg));
+        const bool haveBenchFbCap = (fbcapVisualArg != 0U) ? tb376fc_fbcap_init() : false;
+        const uint32_t prefsPre = __atomic_load_n(&tb376fc_prefs_launched, __ATOMIC_ACQUIRE);
         struct BenchCtx {
             Tb376fcNovatekTouchService *self;
             uint32_t profile;
             uint32_t vpW;
             uint32_t vpH;
+            bool haveFbCap;
+            uint32_t capturedMask;
         };
-        BenchCtx bctx{ this, profile, vpW, vpH };
+        BenchCtx bctx{ this, profile, vpW, vpH, haveBenchFbCap, 0U };
         // Ensure panel is awake and Lock Screen is dismissed before running full suite (outside scenario markers).
         if (!isDisplayPanelPowered()) {
             IOLog("[tb376fc-bench] pre_wake_panel profile=%u\n", static_cast<unsigned>(profile));
@@ -5190,6 +5215,8 @@ void Tb376fcNovatekTouchService::runAutoloopSwipeSuite(uint32_t profile) {
         bops.ctx = &bctx;
         bops.vpW = vpW;
         bops.vpH = vpH;
+        bops.dispW = dispW;
+        bops.dispH = dispH;
         bops.emitFrame = [](void *rawCtx, const Tb376fcBenchContact *contacts,
                             uint8_t count, uint8_t edgeSwipe) {
             BenchCtx *c = static_cast<BenchCtx *>(rawCtx);
@@ -5254,12 +5281,39 @@ void Tb376fcNovatekTouchService::runAutoloopSwipeSuite(uint32_t profile) {
                     action,
                     aux);
             }
-            IOLog("[tb376fc-bench] scenario=%u(%s) action=%s profile=%u rpt=%u\n",
-                  static_cast<unsigned>(scenarioId),
-                  tb376fcBenchScenarioName(scenarioId),
-                  (action == TB376FC_BENCH_MARKER_START) ? "START" : "END",
-                  c ? static_cast<unsigned>(c->profile) : 0U,
-                  static_cast<unsigned>(tb376fc_touch_hid_reports_sent));
+            if (action == TB376FC_BENCH_MARKER_START || action == TB376FC_BENCH_MARKER_END) {
+                IOLog("[tb376fc-bench] scenario=%u(%s) action=%s profile=%u rpt=%u\n",
+                      static_cast<unsigned>(scenarioId),
+                      tb376fcBenchScenarioName(scenarioId),
+                      (action == TB376FC_BENCH_MARKER_START) ? "START" : "END",
+                      c ? static_cast<unsigned>(c->profile) : 0U,
+                      static_cast<unsigned>(tb376fc_touch_hid_reports_sent));
+            }
+            // Strictly opt-in untimed visual verification (tb376fc-fbcap=1 only; 0 overhead on timed runs).
+            if (c && c->haveFbCap) {
+                uint32_t capTag = 0U;
+                uint32_t bit = 0U;
+                if (scenarioId == TB376FC_BENCH_SCENARIO_HOME_SWIPE && action == TB376FC_BENCH_MARKER_START) {
+                    capTag = 61U; bit = (1U << 0U);
+                } else if (scenarioId == TB376FC_BENCH_SCENARIO_CONTROL_CENTER && action == TB376FC_BENCH_MARKER_PHASE &&
+                           ((aux >> 8U) & 0xFFU) == TB376FC_BENCH_SUBSTEP_CC_LIVE_SCRUB) {
+                    capTag = 62U; bit = (1U << 1U);
+                } else if (scenarioId == TB376FC_BENCH_SCENARIO_TODAY_VIEW && action == TB376FC_BENCH_MARKER_PHASE &&
+                           ((aux >> 8U) & 0xFFU) == TB376FC_BENCH_SUBSTEP_TODAY_SCRUB) {
+                    capTag = 63U; bit = (1U << 2U);
+                } else if (scenarioId == TB376FC_BENCH_SCENARIO_MULTITASK_SWITCH && action == TB376FC_BENCH_MARKER_PHASE &&
+                           ((aux >> 8U) & 0xFFU) == TB376FC_BENCH_SUBSTEP_MT_SCRUB) {
+                    capTag = 64U; bit = (1U << 3U);
+                } else if (scenarioId == TB376FC_BENCH_SCENARIO_VERTICAL_SCROLL && action == TB376FC_BENCH_MARKER_START) {
+                    capTag = 65U; bit = (1U << 4U);
+                } else if (scenarioId == TB376FC_BENCH_SCENARIO_VERTICAL_SCROLL && action == TB376FC_BENCH_MARKER_END) {
+                    capTag = 66U; bit = (1U << 5U);
+                }
+                if (capTag != 0U && (c->capturedMask & bit) == 0U) {
+                    c->capturedMask |= bit;
+                    (void)tb376fc_fbcap_capture_now(capTag);
+                }
+            }
         };
         bops.nowTicks = [](void *) -> uint64_t {
             return mach_absolute_time();
@@ -5277,24 +5331,41 @@ void Tb376fcNovatekTouchService::runAutoloopSwipeSuite(uint32_t profile) {
         const uint64_t tStartMs = nowMs();
         const uint32_t flStart = curFlips();
         (void)tb376fcBenchRunProfile(&bops, profile, &bstats);
+        if (haveBenchFbCap) {
+            const uint32_t fbBytes = tb376fc_fbcap_finalize();
+            IOLog("[tb376fc-bench] fbcap_visual_finalized mask=0x%x bytes=%u\n",
+                  static_cast<unsigned>(bctx.capturedMask), static_cast<unsigned>(fbBytes));
+        }
         const uint64_t dtMs = (nowMs() > tStartMs) ? (nowMs() - tStartMs) : 1ULL;
         const uint32_t dFlips = curFlips() - flStart;
+        const uint32_t prefsPost = __atomic_load_n(&tb376fc_prefs_launched, __ATOMIC_ACQUIRE);
 
         if (pollActiveLock_) IOLockLock(pollActiveLock_);
         __atomic_store_n(&gTb376fcEdgeSwipeActive, 0U, __ATOMIC_RELEASE);
         tb376fcTouchFilterFilterReset(&holdFilter_);
         if (pollActiveLock_) IOLockUnlock(pollActiveLock_);
-        IOLog("[tb376fc-bench] DONE profile=%u scenarios=%u frames=%u mt=%u markers=%u paced=%u resync=%u late=%u dt_ms=%u flips=%u aborted=%u\n",
+        IOLog("[tb376fc-bench] DONE profile=%u disp=%ux%u vp=%ux%u dock0=(%d,%d) scenarios=%u frames=%u mt=%u markers=%u phases=%u paced=%u resync=%u late=%u dt_ms=%u flips=%u digest=0x%016llx sdigest=0x%016llx prefs=%u->%u aborted=%u\n",
               static_cast<unsigned>(profile),
+              static_cast<unsigned>(dispW),
+              static_cast<unsigned>(dispH),
+              static_cast<unsigned>(vpW),
+              static_cast<unsigned>(vpH),
+              static_cast<int>(bstats.dockSettingsX),
+              static_cast<int>(bstats.dockSettingsY),
               static_cast<unsigned>(bstats.scenariosRun),
               static_cast<unsigned>(bstats.framesEmitted),
               static_cast<unsigned>(bstats.multiTouchFrames),
               static_cast<unsigned>(bstats.markersEmitted),
+              static_cast<unsigned>(bstats.phaseMarkersEmitted),
               static_cast<unsigned>(bstats.pacedSteps),
               static_cast<unsigned>(bstats.pacerResyncs),
               static_cast<unsigned>(bstats.pacerLateSteps),
               static_cast<unsigned>(dtMs),
               static_cast<unsigned>(dFlips),
+              static_cast<unsigned long long>(bstats.coordDigest),
+              static_cast<unsigned long long>(bstats.scenarioCoordDigest),
+              static_cast<unsigned>(prefsPre),
+              static_cast<unsigned>(prefsPost),
               static_cast<unsigned>(bstats.aborted));
         IOLog("[tb376fc-autoloop] swipe DONE profile=%u rpt=%u\n",
               static_cast<unsigned>(profile), static_cast<unsigned>(tb376fc_touch_hid_reports_sent));

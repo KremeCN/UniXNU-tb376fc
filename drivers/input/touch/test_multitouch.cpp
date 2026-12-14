@@ -1203,6 +1203,8 @@ struct BenchTestHarness {
     uint32_t minPinchDistSq;
     uint32_t maxPinchDistSq;
     uint32_t markerCount;
+    uint32_t phaseMarkerCount;
+    uint32_t phaseCounts[8];
     BenchMarkerEvent markers[32];
 };
 
@@ -1282,6 +1284,13 @@ static int benchTestShouldStop(void *rawCtx) {
 
 static void benchTestEmitMarker(void *rawCtx, uint32_t scenarioId, uint32_t action, uint64_t aux) {
     auto *h = static_cast<BenchTestHarness *>(rawCtx);
+    if (action == TB376FC_BENCH_MARKER_PHASE) {
+        h->phaseMarkerCount++;
+        const uint8_t ph = tb376fcBenchPhaseFromAux(aux);
+        assert(ph >= TB376FC_BENCH_PHASE_DOWN && ph <= TB376FC_BENCH_PHASE_IDLE);
+        h->phaseCounts[ph]++;
+        return;
+    }
     assert(h->markerCount < 32U);
     h->markers[h->markerCount++] = {
         scenarioId, action, aux, h->simMs, h->drv.activeTouchCount()
@@ -1307,7 +1316,7 @@ static void testSuite9BenchGestureProfiles() {
         h.vpH = TB376FC_BENCH_DEFAULT_VP_H;
         Tb376fcBenchOps ops{ &h, h.vpW, h.vpH, benchTestEmitFrame, benchTestSleepMs,
                              benchTestShouldStop, benchTestEmitMarker,
-                             nullptr, nullptr, nullptr };
+                             nullptr, nullptr, nullptr, 0U, 0U };
         Tb376fcBenchRunStats st{};
         assert(tb376fcBenchRunProfile(&ops, p, &st) == -1);
         assert(st.framesEmitted == 0U && st.markersEmitted == 0U && st.scenariosRun == 0U);
@@ -1324,12 +1333,13 @@ static void testSuite9BenchGestureProfiles() {
         h.minPinchDistSq = 0xFFFFFFFFU;
         Tb376fcBenchOps ops{ &h, h.vpW, h.vpH, benchTestEmitFrame, benchTestSleepMs,
                              benchTestShouldStop, benchTestEmitMarker,
-                             nullptr, nullptr, nullptr };
+                             nullptr, nullptr, nullptr, 0U, 0U };
         Tb376fcBenchRunStats st{};
         assert(tb376fcBenchRunProfile(&ops, suiteProf, &st) == 0);
         assert(st.aborted == 0U);
         assert(st.scenariosRun == 5U);
         assert(st.markersEmitted == 10U && h.markerCount == 10U);
+        assert(st.phaseMarkersEmitted == h.phaseMarkerCount && h.phaseMarkerCount > 50U);
         assert(h.invalidCoordCount == 0U);
         assert(h.invalidEdgeCount == 0U);
         assert(h.drv.activeTouchCount() == 0U);
@@ -1361,11 +1371,12 @@ static void testSuite9BenchGestureProfiles() {
         h.minPinchDistSq = 0xFFFFFFFFU;
         Tb376fcBenchOps ops{ &h, h.vpW, h.vpH, benchTestEmitFrame, benchTestSleepMs,
                              benchTestShouldStop, benchTestEmitMarker,
-                             nullptr, nullptr, nullptr };
+                             nullptr, nullptr, nullptr, 0U, 0U };
         Tb376fcBenchRunStats st{};
         assert(tb376fcBenchRunProfile(&ops, p, &st) == 0);
         const uint32_t expectedSid = tb376fcBenchProfileToScenario(p);
         assert(st.scenariosRun == 1U && st.markersEmitted == 2U && h.markerCount == 2U);
+        assert(st.phaseMarkersEmitted == h.phaseMarkerCount && h.phaseMarkerCount > 10U);
         assert(h.markers[0].scenarioId == expectedSid && h.markers[0].action == TB376FC_BENCH_MARKER_START);
         assert(h.markers[1].scenarioId == expectedSid && h.markers[1].action == TB376FC_BENCH_MARKER_END);
         assert(st.simulatedMs == tb376fcBenchScenarioNominalMs(expectedSid));
@@ -1398,7 +1409,7 @@ static void testSuite9BenchGestureProfiles() {
         h.stopAfterFrames = 25U;
         Tb376fcBenchOps ops{ &h, h.vpW, h.vpH, benchTestEmitFrame, benchTestSleepMs,
                              benchTestShouldStop, benchTestEmitMarker,
-                             nullptr, nullptr, nullptr };
+                             nullptr, nullptr, nullptr, 0U, 0U };
         Tb376fcBenchRunStats st{};
         assert(tb376fcBenchRunProfile(&ops, p, &st) == 0);
         assert(st.aborted == 1U);
@@ -1810,6 +1821,337 @@ static void testSuite10DeadlinePacing120Hz() {
     std::printf("[PASS] Suite 10: 120.00 Hz (8333 us) deadline pacing, coalescing drift cancellation & >2-step stall resync\n");
 }
 
+// ============================================================================
+// Suite 11: Fixed Point-Space Dock[0] Targeting (3504/2880/2560),
+//           Phase Sub-Markers (incl. Multitask CONSTANT_HOLD & Today View),
+//           and Coordinate Digest Determinism
+// ============================================================================
+static void testSuite11DockTargetingPhaseMarkersAndDigest() {
+    // 1. Logical display resolution boot-arg helper (mirrors NativeLegacyDisplay)
+    {
+        uint32_t w = 0U, h = 0U;
+        tb376fcBenchResolveLogicalDisplayDims(0U, 2U, 1U, 3504U, 2190U, &w, &h);
+        assert(w == 3504U && h == 2190U);
+        tb376fcBenchResolveLogicalDisplayDims(2U, 2U, 1U, 3504U, 2190U, &w, &h);
+        assert(w == 2880U && h == 1800U);
+        tb376fcBenchResolveLogicalDisplayDims(1U, 2U, 1U, 3504U, 2190U, &w, &h);
+        assert(w == 2560U && h == 1600U);
+        // Fail-closed when scanout != 2, relocReady == 0, or unsupported scale mode
+        tb376fcBenchResolveLogicalDisplayDims(2U, 1U, 1U, 3504U, 2190U, &w, &h);
+        assert(w == 3504U && h == 2190U);
+        tb376fcBenchResolveLogicalDisplayDims(2U, 2U, 0U, 3504U, 2190U, &w, &h);
+        assert(w == 3504U && h == 2190U);
+        tb376fcBenchResolveLogicalDisplayDims(99U, 2U, 1U, 3504U, 2190U, &w, &h);
+        assert(w == 3504U && h == 2190U);
+    }
+
+    // 2. Exact Dock[0] (Settings) logical & touch-panel targeting at 3504x2190, 2880x1800, 2560x1600
+    {
+        struct DockCase {
+            uint32_t dispW;
+            uint32_t dispH;
+            int32_t wantLogX;
+            int32_t wantLogY;
+            int32_t boxX0;
+            int32_t boxX1;
+            int32_t boxY0;
+            int32_t boxY1;
+            int32_t safariX0;
+            int32_t wantPanelX;
+            int32_t wantPanelY;
+        };
+        // Measured from 02_tag01_home_static_2880x1800.png and frame02_tag1_home_static.png (3504x2190):
+        // Settings box = [dispW/2 - 700 .. dispW/2 - 565] x [dispH - 191 .. dispH - 56]; Safari starts at dispW/2 - 525.
+        const DockCase kCases[3] = {
+            { 3504U, 2190U, 1120, 2066, 1052, 1187, 1999, 2134, 1227, 1120, 2066 },
+            { 2880U, 1800U,  808, 1676,  740,  875, 1609, 1744,  915,  983, 2039 },
+            { 2560U, 1600U,  648, 1476,  580,  715, 1409, 1544,  755,  887, 2020 },
+        };
+        uint64_t nativeScenarioDigest = 0ULL;
+        uint64_t nativeAllDigest = 0ULL;
+
+        for (const DockCase &tc : kCases) {
+            int32_t lx = 0, ly = 0;
+            tb376fcBenchComputeDockSettingsLogical(tc.dispW, tc.dispH, &lx, &ly);
+            assert(lx == tc.wantLogX && ly == tc.wantLogY);
+            assert(lx >= tc.boxX0 && lx <= tc.boxX1 && lx < tc.safariX0);
+            assert(ly >= tc.boxY0 && ly <= tc.boxY1);
+
+            // Direct logical viewport (dispW==0 -> defaults to vpW)
+            int32_t directX = 0, directY = 0;
+            tb376fcBenchComputeDockSettingsTouch(0U, 0U, tc.dispW, tc.dispH, &directX, &directY);
+            assert(directX == tc.wantLogX && directY == tc.wantLogY);
+
+            // Scaled DPU display mapped onto 3504x2190 physical touch panel
+            int32_t px = 0, py = 0;
+            tb376fcBenchComputeDockSettingsTouch(
+                tc.dispW, tc.dispH, TB376FC_BENCH_DEFAULT_VP_W, TB376FC_BENCH_DEFAULT_VP_H, &px, &py);
+            assert(px == tc.wantPanelX && py == tc.wantPanelY);
+            // Verify HID normalized round-trip lands within <=1 px of exact Settings center
+            const int32_t rtLogX = static_cast<int32_t>(
+                ((static_cast<int64_t>(px) * static_cast<int64_t>(tc.dispW)) +
+                 static_cast<int64_t>(TB376FC_BENCH_DEFAULT_VP_W / 2U)) /
+                static_cast<int64_t>(TB376FC_BENCH_DEFAULT_VP_W));
+            const int32_t rtLogY = static_cast<int32_t>(
+                ((static_cast<int64_t>(py) * static_cast<int64_t>(tc.dispH)) +
+                 static_cast<int64_t>(TB376FC_BENCH_DEFAULT_VP_H / 2U)) /
+                static_cast<int64_t>(TB376FC_BENCH_DEFAULT_VP_H));
+            assert(rtLogX >= tc.wantLogX - 1 && rtLogX <= tc.wantLogX + 1);
+            assert(rtLogY >= tc.wantLogY - 1 && rtLogY <= tc.wantLogY + 1);
+            assert(rtLogX >= tc.boxX0 && rtLogX <= tc.boxX1 && rtLogX < tc.safariX0);
+            assert(rtLogY >= tc.boxY0 && rtLogY <= tc.boxY1);
+
+            // End-to-end FULL_SUITE (profile=5) emits the exact Dock[0] tap while leaving Scenarios 1..5 unchanged
+            struct DockCapture {
+                uint8_t inGap;
+                uint8_t capturedTap;
+                uint16_t tapX;
+                uint16_t tapY;
+                uint32_t idlePhaseCount;
+            } cap{};
+            Tb376fcBenchOps ops{};
+            ops.ctx = &cap;
+            ops.vpW = TB376FC_BENCH_DEFAULT_VP_W;
+            ops.vpH = TB376FC_BENCH_DEFAULT_VP_H;
+            ops.dispW = tc.dispW;
+            ops.dispH = tc.dispH;
+            ops.emitFrame = [](void *rawCtx, const Tb376fcBenchContact *contacts, uint8_t count, uint8_t edgeSwipe) {
+                auto *c = static_cast<DockCapture *>(rawCtx);
+                assert(count == 1U);
+                if (c->inGap && edgeSwipe == 0U && contacts[0].status == TB376FC_BENCH_TOUCH_ENTER) {
+                    c->capturedTap = 1U;
+                    c->tapX = contacts[0].x;
+                    c->tapY = contacts[0].y;
+                }
+            };
+            ops.emitMarker = [](void *rawCtx, uint32_t sid, uint32_t action, uint64_t aux) {
+                auto *c = static_cast<DockCapture *>(rawCtx);
+                if (sid == TB376FC_BENCH_SCENARIO_MULTITASK_SWITCH && action == TB376FC_BENCH_MARKER_END) {
+                    c->inGap = 1U;
+                } else if (sid == TB376FC_BENCH_SCENARIO_VERTICAL_SCROLL && action == TB376FC_BENCH_MARKER_START) {
+                    c->inGap = 0U;
+                } else if (action == TB376FC_BENCH_MARKER_PHASE &&
+                           tb376fcBenchPhaseFromAux(aux) == TB376FC_BENCH_PHASE_IDLE) {
+                    c->idlePhaseCount++;
+                }
+            };
+            Tb376fcBenchRunStats st{};
+            assert(tb376fcBenchRunProfile(&ops, TB376FC_BENCH_PROFILE_FULL_SUITE, &st) == 0);
+            assert(cap.capturedTap == 1U);
+            assert(static_cast<int32_t>(cap.tapX) == tc.wantPanelX);
+            assert(static_cast<int32_t>(cap.tapY) == tc.wantPanelY);
+            assert(st.dockSettingsX == tc.wantPanelX && st.dockSettingsY == tc.wantPanelY);
+            assert(cap.idlePhaseCount == 4U);  // Inter-scenario settles after Scenarios 1..4
+            if (tc.dispW == 3504U) {
+                nativeScenarioDigest = st.scenarioCoordDigest;
+                nativeAllDigest = st.coordDigest;
+                assert(nativeScenarioDigest != TB376FC_BENCH_DIGEST_INIT);
+            } else {
+                // Scenarios 1..5 coordinates are 100% identical; only pre-Scenario-5 Dock[0] tap changed!
+                assert(st.scenarioCoordDigest == nativeScenarioDigest);
+                assert(st.coordDigest != nativeAllDigest);
+            }
+        }
+    }
+
+    // 3. Multitask (profile=13) phase sub-markers: verify exact 52-step stationary CONSTANT_HOLD x 3 reps
+    {
+        struct MtPhaseCtx {
+            uint8_t curPhase;
+            uint8_t curSubstep;
+            uint16_t curRep;
+            uint32_t holdMarkers;
+            uint32_t holdMoveFrames;
+            uint32_t holdNonZeroDelta;
+            uint32_t ascentMoveFrames;
+            uint32_t easeMoveFrames;
+            uint32_t phaseCounts[8];
+            uint8_t hasPrev;
+            uint16_t prevX;
+            uint16_t prevY;
+            uint64_t manualDigest;
+        } mctx{};
+        mctx.manualDigest = TB376FC_BENCH_DIGEST_INIT;
+
+        Tb376fcBenchOps ops{};
+        ops.ctx = &mctx;
+        ops.vpW = TB376FC_BENCH_DEFAULT_VP_W;
+        ops.vpH = TB376FC_BENCH_DEFAULT_VP_H;
+        ops.emitFrame = [](void *rawCtx, const Tb376fcBenchContact *contacts, uint8_t count, uint8_t edgeSwipe) {
+            auto *c = static_cast<MtPhaseCtx *>(rawCtx);
+            assert(count == 1U);
+            const uint8_t act = contacts[0].tipDown ? 1U : 0U;
+            c->manualDigest = tb376fcBenchDigestUpdateU32(
+                c->manualDigest, tb376fcBenchPackTouchArg0(contacts[0].x, contacts[0].y));
+            c->manualDigest = tb376fcBenchDigestUpdateU32(
+                c->manualDigest, tb376fcBenchPackTouchArg1(count, act, contacts[0].status, edgeSwipe));
+            if (contacts[0].status == TB376FC_BENCH_TOUCH_MOVE) {
+                if (c->curPhase == TB376FC_BENCH_PHASE_CONSTANT_HOLD &&
+                    c->curSubstep == TB376FC_BENCH_SUBSTEP_MT_HOLD) {
+                    c->holdMoveFrames++;
+                    if (c->hasPrev && (contacts[0].x != c->prevX || contacts[0].y != c->prevY)) {
+                        c->holdNonZeroDelta++;
+                    }
+                } else if (c->curPhase == TB376FC_BENCH_PHASE_DRAG &&
+                           c->curSubstep == TB376FC_BENCH_SUBSTEP_MT_ASCENT) {
+                    c->ascentMoveFrames++;
+                } else if (c->curPhase == TB376FC_BENCH_PHASE_DRAG &&
+                           c->curSubstep == TB376FC_BENCH_SUBSTEP_MT_EASE_OUT) {
+                    c->easeMoveFrames++;
+                }
+            }
+            c->prevX = contacts[0].x;
+            c->prevY = contacts[0].y;
+            c->hasPrev = (contacts[0].status != TB376FC_BENCH_TOUCH_RELEASE) ? 1U : 0U;
+        };
+        ops.emitMarker = [](void *rawCtx, uint32_t sid, uint32_t action, uint64_t aux) {
+            auto *c = static_cast<MtPhaseCtx *>(rawCtx);
+            assert(sid == TB376FC_BENCH_SCENARIO_MULTITASK_SWITCH);
+            if (action == TB376FC_BENCH_MARKER_PHASE) {
+                const uint8_t ph = tb376fcBenchPhaseFromAux(aux);
+                const uint8_t sub = tb376fcBenchSubstepFromAux(aux);
+                const uint16_t rep = tb376fcBenchRepFromAux(aux);
+                const uint16_t prof = tb376fcBenchProfileFromAux(aux);
+                assert(ph >= TB376FC_BENCH_PHASE_DOWN && ph <= TB376FC_BENCH_PHASE_IDLE);
+                assert(prof == TB376FC_BENCH_PROFILE_MULTITASK_SWITCH);
+                assert(std::strcmp(tb376fcBenchPhaseName(ph), "NONE") != 0);
+                c->curPhase = ph;
+                c->curSubstep = sub;
+                c->curRep = rep;
+                c->phaseCounts[ph]++;
+                if (ph == TB376FC_BENCH_PHASE_CONSTANT_HOLD && sub == TB376FC_BENCH_SUBSTEP_MT_HOLD) {
+                    assert(rep == c->holdMarkers);
+                    c->holdMarkers++;
+                }
+            }
+        };
+        Tb376fcBenchRunStats st{};
+        assert(tb376fcBenchRunProfile(&ops, TB376FC_BENCH_PROFILE_MULTITASK_SWITCH, &st) == 0);
+        assert(mctx.holdMarkers == 3U);
+        assert(mctx.holdMoveFrames == 3U * 52U);
+        assert(mctx.holdNonZeroDelta == 0U);
+        assert(mctx.ascentMoveFrames == 3U * 32U);
+        assert(mctx.easeMoveFrames == 3U * 14U);
+        assert(mctx.phaseCounts[TB376FC_BENCH_PHASE_DOWN] > 0U);
+        assert(mctx.phaseCounts[TB376FC_BENCH_PHASE_DRAG] > 0U);
+        assert(mctx.phaseCounts[TB376FC_BENCH_PHASE_CONSTANT_HOLD] >= 3U);
+        assert(mctx.phaseCounts[TB376FC_BENCH_PHASE_RELEASE] > 0U);
+        assert(mctx.phaseCounts[TB376FC_BENCH_PHASE_INERTIA] == 3U);
+        assert(mctx.phaseCounts[TB376FC_BENCH_PHASE_TRANSITION] == 9U);
+        assert(st.coordDigest == mctx.manualDigest);
+        assert(st.scenarioCoordDigest == mctx.manualDigest);
+    }
+
+    // 4. Today View (profile=12) substep labeling: OPEN / SCRUB / FLICK_UP / FLICK_DOWN / RETURN_LEFT
+    {
+        struct TodayCtx {
+            uint8_t curPhase;
+            uint8_t curSubstep;
+            uint16_t curFlags;
+            uint32_t substepDragMoves[8];
+            uint32_t dragSubstepSeq[32];
+            uint32_t dragSubstepSeqLen;
+            int32_t returnStartX;
+            int32_t returnEndX;
+            uint32_t returnLeftCount;
+        } tctx{};
+
+        Tb376fcBenchOps ops{};
+        ops.ctx = &tctx;
+        ops.vpW = TB376FC_BENCH_DEFAULT_VP_W;
+        ops.vpH = TB376FC_BENCH_DEFAULT_VP_H;
+        ops.emitFrame = [](void *rawCtx, const Tb376fcBenchContact *contacts, uint8_t count, uint8_t /*edgeSwipe*/) {
+            auto *c = static_cast<TodayCtx *>(rawCtx);
+            assert(count == 1U);
+            if (c->curPhase == TB376FC_BENCH_PHASE_DRAG && c->curSubstep < 8U &&
+                contacts[0].status == TB376FC_BENCH_TOUCH_MOVE) {
+                c->substepDragMoves[c->curSubstep]++;
+            }
+            if (c->curSubstep == TB376FC_BENCH_SUBSTEP_TODAY_RETURN_LEFT) {
+                if (contacts[0].status == TB376FC_BENCH_TOUCH_ENTER) {
+                    c->returnStartX = static_cast<int32_t>(contacts[0].x);
+                } else if (contacts[0].status == TB376FC_BENCH_TOUCH_RELEASE) {
+                    c->returnEndX = static_cast<int32_t>(contacts[0].x);
+                    assert(c->returnEndX < c->returnStartX);
+                    c->returnLeftCount++;
+                }
+            }
+        };
+        ops.emitMarker = [](void *rawCtx, uint32_t sid, uint32_t action, uint64_t aux) {
+            auto *c = static_cast<TodayCtx *>(rawCtx);
+            assert(sid == TB376FC_BENCH_SCENARIO_TODAY_VIEW);
+            if (action == TB376FC_BENCH_MARKER_PHASE) {
+                const uint8_t ph = tb376fcBenchPhaseFromAux(aux);
+                const uint8_t sub = tb376fcBenchSubstepFromAux(aux);
+                const uint16_t flg = tb376fcBenchFlagsFromAux(aux);
+                c->curPhase = ph;
+                c->curSubstep = sub;
+                c->curFlags = flg;
+                if (ph == TB376FC_BENCH_PHASE_DRAG) {
+                    assert(c->dragSubstepSeqLen < 32U);
+                    c->dragSubstepSeq[c->dragSubstepSeqLen++] = sub;
+                    if (sub == TB376FC_BENCH_SUBSTEP_TODAY_RETURN_LEFT) {
+                        assert((flg & TB376FC_BENCH_PHASE_FLAG_DIR_NEG) != 0U);
+                    }
+                }
+            }
+        };
+        Tb376fcBenchRunStats st{};
+        assert(tb376fcBenchRunProfile(&ops, TB376FC_BENCH_PROFILE_TODAY_VIEW, &st) == 0);
+        assert(tctx.dragSubstepSeqLen == 10U);
+        const uint32_t kWantOrder[5] = {
+            TB376FC_BENCH_SUBSTEP_TODAY_OPEN,
+            TB376FC_BENCH_SUBSTEP_TODAY_SCRUB,
+            TB376FC_BENCH_SUBSTEP_TODAY_FLICK_UP,
+            TB376FC_BENCH_SUBSTEP_TODAY_FLICK_DOWN,
+            TB376FC_BENCH_SUBSTEP_TODAY_RETURN_LEFT
+        };
+        for (uint32_t rep = 0U; rep < 2U; ++rep) {
+            for (uint32_t k = 0U; k < 5U; ++k) {
+                assert(tctx.dragSubstepSeq[rep * 5U + k] == kWantOrder[k]);
+            }
+        }
+        assert(tctx.substepDragMoves[TB376FC_BENCH_SUBSTEP_TODAY_OPEN] == 2U * 34U);
+        assert(tctx.substepDragMoves[TB376FC_BENCH_SUBSTEP_TODAY_RETURN_LEFT] == 2U * 34U);
+        assert(tctx.substepDragMoves[TB376FC_BENCH_SUBSTEP_TODAY_FLICK_UP] == 2U * 24U);
+        assert(tctx.substepDragMoves[TB376FC_BENCH_SUBSTEP_TODAY_FLICK_DOWN] == 2U * 24U);
+        assert(tctx.substepDragMoves[TB376FC_BENCH_SUBSTEP_TODAY_SCRUB] == 2U * (30U + 3U * 2U * 34U));
+        assert(tctx.returnLeftCount == 2U);
+    }
+
+    // 5. Coordinate digest determinism across repeated runs and uniqueness across profiles
+    {
+        const uint32_t kProfs[7] = {
+            TB376FC_BENCH_PROFILE_FULL_SUITE,
+            TB376FC_BENCH_PROFILE_HOME_SWIPE,
+            TB376FC_BENCH_PROFILE_CONTROL_CENTER,
+            TB376FC_BENCH_PROFILE_TODAY_VIEW,
+            TB376FC_BENCH_PROFILE_MULTITASK_SWITCH,
+            TB376FC_BENCH_PROFILE_VERTICAL_SCROLL,
+            TB376FC_BENCH_PROFILE_PINCH_PAN
+        };
+        uint64_t digests[7]{};
+        for (size_t idx = 0U; idx < 7U; ++idx) {
+            Tb376fcBenchOps ops{};
+            ops.vpW = TB376FC_BENCH_DEFAULT_VP_W;
+            ops.vpH = TB376FC_BENCH_DEFAULT_VP_H;
+            ops.emitFrame = [](void *, const Tb376fcBenchContact *, uint8_t, uint8_t) {};
+            Tb376fcBenchRunStats st1{}, st2{};
+            assert(tb376fcBenchRunProfile(&ops, kProfs[idx], &st1) == 0);
+            assert(tb376fcBenchRunProfile(&ops, kProfs[idx], &st2) == 0);
+            assert(st1.coordDigest != TB376FC_BENCH_DIGEST_INIT);
+            assert(st1.coordDigest == st2.coordDigest);
+            assert(st1.scenarioCoordDigest == st2.scenarioCoordDigest);
+            digests[idx] = st1.coordDigest;
+            for (size_t prev = 0U; prev < idx; ++prev) {
+                assert(digests[idx] != digests[prev]);
+            }
+        }
+    }
+
+    std::printf("[PASS] Suite 11: Dock[0] @2x point-space targeting (3504/2880/2560), phase sub-markers & digest determinism\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1823,6 +2165,7 @@ int main() {
     testSuite8EndToEndSpiToHidAndStylus();
     testSuite9BenchGestureProfiles();
     testSuite10DeadlinePacing120Hz();
-    std::printf("ALL 10 MULTI-TOUCH & BENCHMARK GESTURE SUITES PASSED!\n");
+    testSuite11DockTargetingPhaseMarkersAndDigest();
+    std::printf("ALL 11 MULTI-TOUCH & BENCHMARK GESTURE SUITES PASSED!\n");
     return 0;
 }

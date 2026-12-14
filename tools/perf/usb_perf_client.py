@@ -22,8 +22,10 @@ from __future__ import annotations
 import argparse
 import ctypes
 import dataclasses
+import datetime
 import errno
 import fcntl
+import hashlib
 import importlib.util
 import json
 import os
@@ -97,10 +99,18 @@ PERF_DEFAULT_RING_CAP = 262144
 
 PERF_CTRL_HEADER = b"PRF0"
 PERF_CTRL_ENABLE = b"PRFE"
+PERF_CTRL_ENABLE_LEAN = b"PRFL"
 PERF_CTRL_DISABLE = b"PRFD"
 PERF_CTRL_RESET = b"PRFR"
 PERF_PULL_MAGIC = b"PRFP"
 PWRKEY_MAGIC = b"KEY1"
+
+# PerfHeader.flags bit definitions (matches Tb376fcPerfTrace.h)
+PERF_HDR_FLAG_ENABLED = 0x01
+PERF_HDR_FLAG_ALLOCATED = 0x02
+PERF_HDR_FLAG_WRAPPED = 0x04
+PERF_HDR_FLAG_BOOT_ARG = 0x08
+PERF_HDR_FLAG_LEAN = 0x10
 
 # Metal / M2V sub-flags packed into cpuFlags[15:8]
 M2V_FLAG_SPLIT_V2 = 0x0100
@@ -123,8 +133,26 @@ EVT_SCENARIO_MARKER = 16
 EVT_METAL_CPU_DETAIL = 17
 EVT_RENDER_PASS_GPU_SPAN = 18
 EVT_THERMAL_SAMPLE = 19
+MARKER_INSTANT = 0
 MARKER_START = 1
 MARKER_END = 2
+MARKER_PHASE = 3
+
+PHASE_NAMES: dict[int, str] = {
+    1: "DOWN",
+    2: "DRAG",
+    3: "CONSTANT_HOLD",
+    4: "RELEASE",
+    5: "INERTIA",
+    6: "TRANSITION",
+    7: "IDLE",
+}
+
+FNV1A64_INIT = 0xCBF29CE484222325
+FNV1A64_PRIME = 0x00000100000001B3
+FNV1A64_MASK = 0xFFFFFFFFFFFFFFFF
+
+FOREGROUND_SETTINGS_STATES: tuple[str, ...] = ("verified", "safari", "home", "unknown")
 
 USERSPACE_EVENT_NAMES: dict[int, str] = {
     EVT_HID_DISPATCH: "HID_DISPATCH",
@@ -139,6 +167,7 @@ DEFAULT_REQUIRED_USERSPACE_EVENTS: tuple[str, ...] = (
     "M2V_ENCODE_DONE",
     "RENDER_PASS_STATS",
 )
+DEFAULT_LEAN_USERSPACE_EVENTS: tuple[str, ...] = ("HID_DISPATCH",)
 
 # Canonical benchmark profile & scenario maps (matches Tb376fcBenchGestures.h)
 BENCH_PROFILES: dict[str, int] = {
@@ -146,12 +175,30 @@ BENCH_PROFILES: dict[str, int] = {
     "full_suite": 5,
     "pure": 6,
     "pure_suite": 6,
+    "home": 10,
     "home_swipe": 10,
+    "cc": 11,
     "control_center": 11,
+    "today": 12,
     "today_view": 12,
+    "multitask": 13,
     "multitask_switch": 13,
+    "vscroll": 14,
+    "settings": 14,
     "vertical_scroll": 14,
+    "pinch": 15,
     "pinch_pan": 15,
+}
+
+BENCH_PROFILE_NAMES: dict[int, str] = {
+    5: "full_suite",
+    6: "pure_suite",
+    10: "home_swipe",
+    11: "control_center",
+    12: "today_view",
+    13: "multitask_switch",
+    14: "vertical_scroll",
+    15: "pinch_pan",
 }
 
 BENCH_PROFILE_DURATION_S: dict[int, float] = {
@@ -429,33 +476,126 @@ _TSENS_LINE_RE = re.compile(
     r"gpu=([0-9]+(?:\.[0-9]+)?)C\s+max=([0-9]+(?:\.[0-9]+)?)C"
 )
 _GPU_TSENS_RE = re.compile(r"\[tb376fc-gpu\].*?tsens=([0-9]+(?:\.[0-9]+)?)C")
+_BENCH_DONE_RE = re.compile(
+    r"\[tb376fc-bench\]\s+DONE\s+profile=(\d+)"
+    r"(?:\s+disp=(\d+)x(\d+))?"
+    r"(?:\s+vp=(\d+)x(\d+))?"
+    r"(?:\s+dock0=\((-?\d+),(-?\d+)\))?"
+    r".*?scenarios=(\d+)\s+frames=(\d+)\s+mt=(\d+)\s+markers=(\d+)"
+    r"(?:\s+phases=(\d+))?"
+    r".*?dt_ms=(\d+)\s+flips=(\d+)"
+    r"(?:\s+digest=0x([0-9a-fA-F]+))?"
+    r"(?:\s+sdigest=0x([0-9a-fA-F]+))?"
+    r"(?:\s+prefs=(\d+)->(\d+))?"
+    r"\s+aborted=(\d+)"
+)
+
+
+def fnv1a64_update_u32(h: int, val: int) -> int:
+    """Update 64-bit FNV-1a digest with little-endian uint32 (matches Tb376fcBenchGestures.h)."""
+    v = val & 0xFFFFFFFF
+    for shift in (0, 8, 16, 24):
+        h ^= (v >> shift) & 0xFF
+        h = (h * FNV1A64_PRIME) & FNV1A64_MASK
+    return h
+
+
+def expected_scenarios_for_profile(profile: int) -> list[str]:
+    if profile in (5, 6):
+        return [SCENARIO_NAMES[sid] for sid in (1, 2, 3, 4, 5)]
+    if 10 <= profile <= 15:
+        sid = profile - 9
+        return [SCENARIO_NAMES[sid]] if sid in SCENARIO_NAMES else []
+    return []
+
+
+def parse_bench_done_telemetry(log_text: str) -> Optional[dict[str, Any]]:
+    """Parse kernel `[tb376fc-bench] DONE ...` summary line from TDBG log stream."""
+    last: Optional[re.Match[str]] = None
+    for line in log_text.splitlines():
+        m = _BENCH_DONE_RE.search(line)
+        if m:
+            last = m
+    if last is None:
+        return None
+    out: dict[str, Any] = {
+        "profile": int(last.group(1)),
+        "scenarios": int(last.group(8)),
+        "frames": int(last.group(9)),
+        "multi_touch_frames": int(last.group(10)),
+        "markers": int(last.group(11)),
+        "phase_markers": int(last.group(12)) if last.group(12) is not None else None,
+        "dt_ms": int(last.group(13)),
+        "flips": int(last.group(14)),
+        "aborted": int(last.group(19)),
+    }
+    if last.group(2) is not None and last.group(3) is not None:
+        out["disp_dims"] = [int(last.group(2)), int(last.group(3))]
+    if last.group(4) is not None and last.group(5) is not None:
+        out["vp_dims"] = [int(last.group(4)), int(last.group(5))]
+    if last.group(6) is not None and last.group(7) is not None:
+        out["dock0_panel_xy"] = [int(last.group(6)), int(last.group(7))]
+    if last.group(15) is not None:
+        out["coord_digest"] = f"0x{int(last.group(15), 16):016x}"
+    if last.group(16) is not None:
+        out["scenario_coord_digest"] = f"0x{int(last.group(16), 16):016x}"
+    if last.group(17) is not None and last.group(18) is not None:
+        pre = int(last.group(17))
+        post = int(last.group(18))
+        out["prefs_launched_pre"] = pre
+        out["prefs_launched_post"] = post
+        out["prefs_launched_delta"] = post - pre
+    return out
+
+
+def _extract_log_thermal_samples(log_text: str) -> list[dict[str, Any]]:
+    samples: list[dict[str, Any]] = []
+    for line in log_text.splitlines():
+        m = _THM_LINE_RE.search(line)
+        if m:
+            samples.append(
+                {
+                    "source": "gpu_thm_log",
+                    "cpu_c": round(float(m.group(1)), 2),
+                    "gpu_c": round(float(m.group(2)), 2),
+                    "peak_c": round(float(m.group(3)), 2),
+                    "cap_active": (m.group(4) is not None and int(m.group(4)) > 0),
+                }
+            )
+            continue
+        m = _TSENS_LINE_RE.search(line)
+        if m:
+            samples.append(
+                {
+                    "source": "tsens_ro_log",
+                    "cpu_c": round(float(m.group(1)), 2),
+                    "gpu_c": round(float(m.group(2)), 2),
+                    "peak_c": round(float(m.group(3)), 2),
+                    "cap_active": False,
+                }
+            )
+            continue
+        m = _GPU_TSENS_RE.search(line)
+        if m:
+            samples.append(
+                {
+                    "source": "gpu_tsens_log",
+                    "cpu_c": None,
+                    "gpu_c": None,
+                    "peak_c": round(float(m.group(1)), 2),
+                    "cap_active": False,
+                }
+            )
+    return samples
 
 
 def parse_thermal_telemetry(log_text: str) -> dict[str, Any]:
     """Parse kernel thermal telemetry lines streamed over TDBG PKT_LOG_DATA."""
-    cpu_vals: list[float] = []
-    gpu_vals: list[float] = []
-    peak_vals: list[float] = []
-    cap_events = 0
-
-    for line in log_text.splitlines():
-        m = _THM_LINE_RE.search(line)
-        if m:
-            cpu_vals.append(float(m.group(1)))
-            gpu_vals.append(float(m.group(2)))
-            peak_vals.append(float(m.group(3)))
-            if m.group(4) is not None and int(m.group(4)) > 0:
-                cap_events += 1
-            continue
-        m = _TSENS_LINE_RE.search(line)
-        if m:
-            cpu_vals.append(float(m.group(1)))
-            gpu_vals.append(float(m.group(2)))
-            peak_vals.append(float(m.group(3)))
-            continue
-        m = _GPU_TSENS_RE.search(line)
-        if m:
-            peak_vals.append(float(m.group(1)))
+    samples = _extract_log_thermal_samples(log_text)
+    cpu_vals = [float(s["cpu_c"]) for s in samples if s["cpu_c"] is not None]
+    gpu_vals = [float(s["gpu_c"]) for s in samples if s["gpu_c"] is not None]
+    peak_vals = [float(s["peak_c"]) for s in samples if s["peak_c"] is not None]
+    cap_events = sum(1 for s in samples if s["cap_active"])
 
     def _agg(vals: list[float]) -> tuple[Optional[float], Optional[float], Optional[float]]:
         if not vals:
@@ -475,6 +615,47 @@ def parse_thermal_telemetry(log_text: str) -> dict[str, Any]:
         "gpu_c_avg": gpu_avg,
         "peak_c_max": pk_max,
         "cap_events": cap_events,
+    }
+
+
+def build_thermal_manifest_block(
+    log_text: str,
+    prf1_thermal_samples: Sequence[dict[str, Any]] = (),
+) -> dict[str, Any]:
+    """Combine binary PRF1 EVT_THERMAL_SAMPLE records and TDBG log thermal lines."""
+    log_samples = _extract_log_thermal_samples(log_text)
+    merged = list(prf1_thermal_samples) if prf1_thermal_samples else log_samples
+    if prf1_thermal_samples:
+        cpu_vals = [float(s["cpu_c"]) for s in prf1_thermal_samples if s.get("cpu_c") is not None]
+        gpu_vals = [float(s["gpu_c"]) for s in prf1_thermal_samples if s.get("gpu_c") is not None]
+        peak_vals = [float(s["peak_c"]) for s in prf1_thermal_samples if s.get("peak_c") is not None]
+        cap_events = sum(1 for s in prf1_thermal_samples if s.get("cap_active"))
+
+        def _agg(vals: list[float]) -> tuple[Optional[float], Optional[float], Optional[float]]:
+            if not vals:
+                return None, None, None
+            return round(min(vals), 2), round(max(vals), 2), round(sum(vals) / len(vals), 2)
+
+        cpu_min, cpu_max, cpu_avg = _agg(cpu_vals)
+        gpu_min, gpu_max, gpu_avg = _agg(gpu_vals)
+        _, pk_max, _ = _agg(peak_vals)
+        summary = {
+            "samples": len(prf1_thermal_samples),
+            "cpu_c_min": cpu_min,
+            "cpu_c_max": cpu_max,
+            "cpu_c_avg": cpu_avg,
+            "gpu_c_min": gpu_min,
+            "gpu_c_max": gpu_max,
+            "gpu_c_avg": gpu_avg,
+            "peak_c_max": pk_max,
+            "cap_events": cap_events,
+        }
+    else:
+        summary = parse_thermal_telemetry(log_text)
+    return {
+        "start": merged[0] if merged else None,
+        "end": merged[-1] if merged else None,
+        "summary": summary,
     }
 
 
@@ -512,7 +693,7 @@ def parse_required_userspace_spec(spec: Optional[str]) -> tuple[str, ...]:
 
 
 def inspect_prf1_blob(blob: bytes) -> dict[str, Any]:
-    """Quickly parse PRF1 header + events for readiness & userspace event gates."""
+    """Quickly parse PRF1 header + events for readiness, digest, phase & userspace gates."""
     hdr = PerfHeader.from_bytes(blob)
     user_counts: dict[str, int] = {name: 0 for name in USERSPACE_EVENT_NAMES.values()}
     dpu_latches = 0
@@ -521,18 +702,103 @@ def inspect_prf1_blob(blob: bytes) -> dict[str, Any]:
     latch_ticks: list[int] = []
     ticks_to_ms = 1000.0 / float(hdr.timebase_hz) if hdr.timebase_hz > 0 else 0.0
 
+    all_touch_fnv = FNV1A64_INIT
+    scen_touch_fnv = FNV1A64_INIT
+    scen_touch_sha = hashlib.sha256()
+    touch_count = 0
+    scen_touch_count = 0
+    active_scenario = 0
+    scenarios_observed: list[str] = []
+    phase_counts: dict[str, int] = {name: 0 for name in PHASE_NAMES.values()}
+    phase_marker_count = 0
+    thermal_samples: list[dict[str, Any]] = []
+    safari_suspected = False
+    compositor_pids: set[int] = set()
+    vscroll_rps: list[tuple[int, int, int]] = []
+    dock0_tap_xy: Optional[list[int]] = None
+    saw_multitask_end = False
+    saw_vscroll_start = False
+
     for idx in range(hdr.count):
         ev = PerfEvent.from_bytes(blob, PERF_HEADER_BYTES + idx * PERF_EVENT_BYTES)
         uname = USERSPACE_EVENT_NAMES.get(ev.event_type)
         if uname is not None:
             user_counts[uname] += 1
-        if ev.event_type == EVT_DPU_LATCH:
+        if ev.event_type == EVT_SCENARIO_MARKER:
+            sid = ev.arg0
+            action = ev.arg1
+            if action == MARKER_START:
+                active_scenario = sid
+                sname = SCENARIO_NAMES.get(sid)
+                if sname and sname not in scenarios_observed:
+                    scenarios_observed.append(sname)
+                if sid == 5:
+                    saw_vscroll_start = True
+            elif action == MARKER_END:
+                if sid == 4:
+                    saw_multitask_end = True
+                if active_scenario == sid:
+                    active_scenario = 0
+            elif action == MARKER_PHASE:
+                phase_marker_count += 1
+                pid_name = PHASE_NAMES.get(ev.aux & 0xFF)
+                if pid_name is not None:
+                    phase_counts[pid_name] += 1
+        elif ev.event_type == EVT_TOUCH_REPORT:
+            touch_count += 1
+            all_touch_fnv = fnv1a64_update_u32(all_touch_fnv, ev.arg0)
+            all_touch_fnv = fnv1a64_update_u32(all_touch_fnv, ev.arg1)
+            if active_scenario != 0:
+                scen_touch_count += 1
+                scen_touch_fnv = fnv1a64_update_u32(scen_touch_fnv, ev.arg0)
+                scen_touch_fnv = fnv1a64_update_u32(scen_touch_fnv, ev.arg1)
+                scen_touch_sha.update(struct.pack("<II", ev.arg0, ev.arg1))
+            elif saw_multitask_end and not saw_vscroll_start and dock0_tap_xy is None:
+                status = (ev.arg1 >> 8) & 0xFF
+                edge = ev.arg1 & 0xFF
+                if status == 1 and edge == 0:
+                    dock0_tap_xy = [(ev.arg0 >> 16) & 0xFFFF, ev.arg0 & 0xFFFF]
+        elif ev.event_type in (EVT_METAL_COMMIT, EVT_M2V_ENCODE_DONE):
+            if ev.pid != 0 and (ev.cpu_flags & M2V_FLAG_COMPOSITOR) != 0:
+                compositor_pids.add(ev.pid)
+        elif ev.event_type == EVT_RENDER_PASS_STATS and active_scenario == 5:
+            rp_w = (ev.arg0 >> 16) & 0xFFFF
+            rp_h = ev.arg0 & 0xFFFF
+            vscroll_rps.append((ev.pid, rp_w, rp_h))
+            if rp_h > 3000:
+                safari_suspected = True
+        elif ev.event_type == EVT_THERMAL_SAMPLE:
+            cpu_c = round(((ev.arg0 >> 16) & 0xFFFF) / 10.0, 1)
+            gpu_c = round((ev.arg0 & 0xFFFF) / 10.0, 1)
+            pk_c = round(((ev.arg1 >> 16) & 0xFFFF) / 10.0, 1)
+            cap_mask = (ev.arg1 >> 8) & 0xFF
+            gpu_opp = ev.arg1 & 0xFF
+            batt_deci = (ev.aux >> 16) & 0xFFFF
+            thermal_samples.append(
+                {
+                    "source": "prf1_thermal_sample",
+                    "cpu_c": cpu_c,
+                    "gpu_c": gpu_c,
+                    "peak_c": pk_c,
+                    "batt_c": round(batt_deci / 10.0, 1) if batt_deci > 0 else None,
+                    "cap_mask": cap_mask,
+                    "cap_active": cap_mask != 0,
+                    "gpu_opp": gpu_opp,
+                }
+            )
+        elif ev.event_type == EVT_DPU_LATCH:
             dpu_latches += 1
             latch_ticks.append(ev.ts_ticks)
         elif ev.event_type == EVT_DPU_FLIP_SUBMIT:
             dpu_flips += 1
         elif ev.event_type == EVT_FENCE_IRQ:
             fence_irqs += 1
+
+    if not safari_suspected and compositor_pids:
+        for rp_pid, rp_w, rp_h in vscroll_rps:
+            if rp_pid != 0 and rp_pid not in compositor_pids and rp_w >= 2560 and rp_h >= 1024:
+                safari_suspected = True
+                break
 
     max_latch_gap_ms = 0.0
     if len(latch_ticks) >= 2 and ticks_to_ms > 0.0:
@@ -544,11 +810,28 @@ def inspect_prf1_blob(blob: bytes) -> dict[str, Any]:
 
     return {
         "header": hdr.to_dict(),
+        "header_lean": (hdr.flags & PERF_HDR_FLAG_LEAN) != 0,
         "dpu_latches": dpu_latches,
         "dpu_flips": dpu_flips,
         "fence_irqs": fence_irqs,
         "max_latch_gap_ms": round(max_latch_gap_ms, 3),
         "user_event_counts": user_counts,
+        "scenarios_observed": scenarios_observed,
+        "phase_marker_count": phase_marker_count,
+        "phase_counts": phase_counts,
+        "coordinate_digest": {
+            "algorithm": "fnv1a_64+sha256",
+            "all_touch_fnv1a64": f"0x{all_touch_fnv:016x}",
+            "scenario_touch_fnv1a64": f"0x{scen_touch_fnv:016x}",
+            "scenario_touch_sha256": scen_touch_sha.hexdigest(),
+            "touch_report_count": touch_count,
+            "scenario_touch_report_count": scen_touch_count,
+            "phase_marker_count": phase_marker_count,
+            "phase_counts": phase_counts,
+        },
+        "thermal_samples": thermal_samples,
+        "safari_suspected": safari_suspected,
+        "dock0_tap_xy": dock0_tap_xy,
     }
 
 
@@ -567,12 +850,121 @@ def check_userspace_events(
     }
 
 
+def build_run_manifest(
+    *,
+    profile: int,
+    out_path: Path,
+    blob: bytes,
+    info: dict[str, Any],
+    lean_requested: bool,
+    log_text: str,
+    start_status: Optional[DebugStatus],
+    end_status: Optional[DebugStatus],
+    ue_check: dict[str, Any],
+    readiness: Optional[dict[str, Any]],
+    perfetto_exported: bool = False,
+    perfetto_path: Optional[Path] = None,
+    foreground_settings_status: str = "unknown",
+    foreground_settings_evidence: Optional[str] = None,
+) -> dict[str, Any]:
+    """Build structured per-capture run manifest JSON with digest, thermal, health & Settings gate."""
+    if foreground_settings_status not in FOREGROUND_SETTINGS_STATES:
+        raise ValueError(
+            f"Invalid foreground_settings_status '{foreground_settings_status}' "
+            f"(valid: {', '.join(FOREGROUND_SETTINGS_STATES)})"
+        )
+    hdr_dict = info["header"]
+    header_flags = int(hdr_dict.get("flags", 0))
+    header_lean = (header_flags & PERF_HDR_FLAG_LEAN) != 0
+    trace_mode = "lean" if (lean_requested or header_lean) else "full"
+
+    bench_done = parse_bench_done_telemetry(log_text)
+    coord_digest = dict(info["coordinate_digest"])
+    if bench_done is not None:
+        coord_digest["kernel_bench_done"] = bench_done
+
+    thermal_block = build_thermal_manifest_block(log_text, info.get("thermal_samples", ()))
+
+    applicable_settings = profile in (5, 14)
+    safari_suspected = bool(info.get("safari_suspected", False))
+    verified_settings = (foreground_settings_status == "verified") and (not safari_suspected)
+    effective_fg_status = (
+        "safari_suspected"
+        if (safari_suspected and foreground_settings_status == "verified")
+        else foreground_settings_status
+    )
+    dock0_xy = info.get("dock0_tap_xy")
+    if dock0_xy is None and bench_done is not None and "dock0_panel_xy" in bench_done:
+        dock0_xy = bench_done["dock0_panel_xy"]
+
+    start_smmu = start_status.smmu_fault_count if start_status is not None else 0
+    end_smmu = end_status.smmu_fault_count if end_status is not None else 0
+    panic_flag = end_status.panic_flag if end_status is not None else (
+        start_status.panic_flag if start_status is not None else 0
+    )
+
+    return {
+        "schema_version": 1,
+        "captured_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "profile": profile,
+        "profile_name": BENCH_PROFILE_NAMES.get(profile, f"profile_{profile}"),
+        "scenarios_expected": expected_scenarios_for_profile(profile),
+        "scenarios_observed": list(info.get("scenarios_observed", [])),
+        "trace_path": out_path.name,
+        "trace_bytes": len(blob),
+        "trace_sha256": hashlib.sha256(blob).hexdigest(),
+        "trace_mode": trace_mode,
+        "trace_mode_requested": "lean" if lean_requested else "full",
+        "header_flags": header_flags,
+        "header_lean_flag_set": header_lean,
+        "perfetto_exported": bool(perfetto_exported),
+        "perfetto_path": perfetto_path.name if (perfetto_exported and perfetto_path is not None) else None,
+        "coordinate_digest": coord_digest,
+        "thermal": thermal_block,
+        "health": {
+            "start_status": start_status.to_dict() if start_status is not None else None,
+            "end_status": end_status.to_dict() if end_status is not None else None,
+            "ring_count": int(hdr_dict.get("count", 0)),
+            "ring_total_written": int(hdr_dict.get("total_written", 0)),
+            "ring_dropped": int(hdr_dict.get("dropped", 0)),
+            "ring_wrapped": (header_flags & PERF_HDR_FLAG_WRAPPED) != 0,
+            "dpu_latches": int(info.get("dpu_latches", 0)),
+            "dpu_flips": int(info.get("dpu_flips", 0)),
+            "fence_irqs": int(info.get("fence_irqs", 0)),
+            "max_latch_gap_ms": float(info.get("max_latch_gap_ms", 0.0)),
+            "panic_flag": int(panic_flag),
+            "smmu_fault_count": int(end_smmu),
+            "smmu_fault_delta": max(0, int(end_smmu) - int(start_smmu)),
+            "userspace_check": ue_check,
+            "readiness": readiness,
+        },
+        "foreground_settings": {
+            "applicable": applicable_settings,
+            "status": effective_fg_status,
+            "requested_status": foreground_settings_status,
+            "verified": verified_settings,
+            "valid_for_vertical_scroll": (not applicable_settings) or verified_settings,
+            "safari_suspected": safari_suspected,
+            "evidence": foreground_settings_evidence,
+            "dock0_target_panel_xy": dock0_xy,
+            "prefs_launched_pre": bench_done.get("prefs_launched_pre") if bench_done else None,
+            "prefs_launched_post": bench_done.get("prefs_launched_post") if bench_done else None,
+            "prefs_launched_delta": bench_done.get("prefs_launched_delta") if bench_done else None,
+            "note": (
+                "prefs_launched_delta is telemetry only; foreground Settings requires "
+                "explicit app-state or untimed visual evidence."
+            ),
+        },
+    }
+
+
 def render_soak_markdown(manifest: dict[str, Any]) -> str:
     """Render a concise Markdown table summarizing per-run soak validity, OPP, and thermals."""
     lines: list[str] = [
         "# TB376FC Sustained Performance Soak Report",
         "",
-        f"- **Profile**: `{manifest['profile']}` | **Target duration**: {manifest['soak_minutes']:.1f} min | "
+        f"- **Profile**: `{manifest['profile']}` | **Trace mode**: `{manifest.get('trace_mode', 'full')}` | "
+        f"**Target duration**: {manifest['soak_minutes']:.1f} min | "
         f"**Elapsed**: {manifest['total_elapsed_s']:.1f} s",
         f"- **Runs**: {manifest['valid_runs']}/{manifest['runs_completed']} valid "
         f"(all_valid={manifest['all_valid']}, active_freezes={manifest['total_active_freezes']}, "
@@ -974,8 +1366,13 @@ class UsbPerfClient:
     def perf_header(self, timeout_s: float = 5.0) -> PerfHeader:
         return self._perf_ctrl(PERF_CTRL_HEADER, b"OKP0", timeout_s=timeout_s)
 
-    def perf_enable(self, timeout_s: float = 5.0) -> PerfHeader:
+    def perf_enable(self, timeout_s: float = 5.0, *, lean: bool = False) -> PerfHeader:
+        if lean:
+            return self.perf_enable_lean(timeout_s=timeout_s)
         return self._perf_ctrl(PERF_CTRL_ENABLE, b"OKPE", timeout_s=timeout_s)
+
+    def perf_enable_lean(self, timeout_s: float = 5.0) -> PerfHeader:
+        return self._perf_ctrl(PERF_CTRL_ENABLE_LEAN, b"OKPL", timeout_s=timeout_s)
 
     def perf_disable(self, timeout_s: float = 5.0) -> PerfHeader:
         return self._perf_ctrl(PERF_CTRL_DISABLE, b"OKPD", timeout_s=timeout_s)
@@ -1091,6 +1488,7 @@ class UsbPerfClient:
         stable_polls: int = 2,
         max_stall_ms: float = 500.0,
         require_dpu_latch: bool = True,
+        lean: bool = False,
         sleep_fn: Callable[[float], None] = time.sleep,
         monotonic_fn: Callable[[], float] = time.monotonic,
     ) -> dict[str, Any]:
@@ -1128,7 +1526,7 @@ class UsbPerfClient:
         consecutive_stable = 0
 
         while True:
-            self.perf_enable()
+            self.perf_enable(lean=lean)
             self.perf_reset()
             rem = max(0.0, deadline - monotonic_fn())
             wait_step = min(poll_interval_s, rem) if poll_interval_s > 0.0 else 0.0
@@ -1196,6 +1594,12 @@ class UsbPerfClient:
         settle_s: float = 0.5,
         reset_before: bool = True,
         disable_after: bool = True,
+        lean: bool = False,
+        export_perfetto: bool = False,
+        manifest_path: Optional[Path] = None,
+        write_manifest: bool = True,
+        foreground_settings_status: str = "unknown",
+        foreground_settings_evidence: Optional[str] = None,
         wait_ready: bool = False,
         ready_timeout_s: float = 60.0,
         ready_poll_s: float = 1.0,
@@ -1207,7 +1611,7 @@ class UsbPerfClient:
         sleep_fn: Callable[[float], None] = time.sleep,
         monotonic_fn: Callable[[], float] = time.monotonic,
     ) -> dict[str, Any]:
-        """Run a full [wait_ready ->] enable -> reset -> swipe -> wait -> disable -> pull cycle."""
+        """Run a full [wait_ready ->] enable[--lean] -> reset -> swipe -> wait -> disable -> pull cycle."""
         prof = resolve_profile(profile)
         readiness: Optional[dict[str, Any]] = None
         if wait_ready:
@@ -1217,6 +1621,7 @@ class UsbPerfClient:
                 min_flips=ready_min_flips,
                 stable_polls=ready_stable_polls,
                 require_dpu_latch=ready_require_dpu_latch,
+                lean=lean,
                 sleep_fn=sleep_fn,
                 monotonic_fn=monotonic_fn,
             )
@@ -1224,8 +1629,11 @@ class UsbPerfClient:
         log_chunks: list[bytes] = []
         prev_capture = self._capture_log_chunks
         self._capture_log_chunks = log_chunks
+        start_status: Optional[DebugStatus] = None
+        end_status: Optional[DebugStatus] = None
         try:
-            self.perf_enable()
+            start_status = self.status()
+            self.perf_enable(lean=lean)
             if reset_before:
                 self.perf_reset()
             self.swipe(prof)
@@ -1245,6 +1653,7 @@ class UsbPerfClient:
             if disable_after:
                 self.perf_disable()
             blob, hdr = self.perf_pull()
+            end_status = self.status()
         finally:
             self._capture_log_chunks = prev_capture
 
@@ -1252,9 +1661,14 @@ class UsbPerfClient:
         out_path.write_bytes(blob)
 
         info = inspect_prf1_blob(blob)
+        eff_req_events = (
+            required_userspace_events
+            if required_userspace_events is not None
+            else (DEFAULT_LEAN_USERSPACE_EVENTS if lean else DEFAULT_REQUIRED_USERSPACE_EVENTS)
+        )
         ue_check = check_userspace_events(
             info["user_event_counts"],
-            required_events=required_userspace_events,
+            required_events=eff_req_events,
         )
         if require_userspace_events and not ue_check["ok"]:
             raise TdbgProtocolError(
@@ -1262,17 +1676,56 @@ class UsbPerfClient:
                 f"{', '.join(ue_check['missing'])} (observed={ue_check['counts']})"
             )
 
+        perfetto_path: Optional[Path] = None
+        if export_perfetto:
+            analyzer = _load_analyzer_module()
+            phdr, pevs = analyzer.parse_prf1_bytes(blob)
+            summary, _, trace_events = analyzer.analyze_trace(phdr, pevs)
+            perfetto_path = out_path.with_suffix(".perfetto.json")
+            analyzer.write_perfetto(perfetto_path, summary, trace_events)
+
         log_text = b"".join(log_chunks).decode("utf-8", errors="replace")
         thermal = parse_thermal_telemetry(log_text)
+        manifest = build_run_manifest(
+            profile=prof,
+            out_path=out_path,
+            blob=blob,
+            info=info,
+            lean_requested=lean,
+            log_text=log_text,
+            start_status=start_status,
+            end_status=end_status,
+            ue_check=ue_check,
+            readiness=readiness,
+            perfetto_exported=export_perfetto,
+            perfetto_path=perfetto_path,
+            foreground_settings_status=foreground_settings_status,
+            foreground_settings_evidence=foreground_settings_evidence,
+        )
+        written_manifest_path: Optional[Path] = None
+        if write_manifest:
+            written_manifest_path = (
+                manifest_path if manifest_path is not None else out_path.with_suffix(".manifest.json")
+            )
+            written_manifest_path.parent.mkdir(parents=True, exist_ok=True)
+            written_manifest_path.write_text(
+                json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+            )
+
         return {
             "profile": prof,
+            "trace_mode": manifest["trace_mode"],
             "output_path": str(out_path),
+            "manifest_path": str(written_manifest_path) if written_manifest_path is not None else None,
+            "perfetto_exported": export_perfetto,
+            "perfetto_path": str(perfetto_path) if perfetto_path is not None else None,
             "bytes_written": len(blob),
             "header": hdr.to_dict() if hdr is not None else None,
             "user_event_counts": info["user_event_counts"],
             "userspace_check": ue_check,
             "thermal": thermal,
             "readiness": readiness,
+            "manifest": manifest,
         }
 
     def run_soak(
@@ -1284,6 +1737,10 @@ class UsbPerfClient:
         cooldown_s: float = 5.0,
         wait_s: Optional[float] = None,
         settle_s: float = 0.5,
+        lean: bool = False,
+        export_perfetto: bool = False,
+        foreground_settings_status: str = "unknown",
+        foreground_settings_evidence: Optional[str] = None,
         wait_ready: bool = True,
         ready_timeout_s: float = 60.0,
         ready_poll_s: float = 1.0,
@@ -1315,6 +1772,7 @@ class UsbPerfClient:
                 min_flips=ready_min_flips,
                 stable_polls=ready_stable_polls,
                 require_dpu_latch=ready_require_dpu_latch,
+                lean=lean,
                 sleep_fn=sleep_fn,
                 monotonic_fn=monotonic_fn,
             )
@@ -1329,6 +1787,7 @@ class UsbPerfClient:
             run_start = monotonic_fn()
             trace_path = out_dir / f"run_{run_idx:02d}.prf1"
             summary_path = out_dir / f"run_{run_idx:02d}.summary.json"
+            run_manifest_path = out_dir / f"run_{run_idx:02d}.manifest.json"
 
             bench_res = self.run_benchmark(
                 prof,
@@ -1337,6 +1796,12 @@ class UsbPerfClient:
                 settle_s=settle_s,
                 reset_before=True,
                 disable_after=True,
+                lean=lean,
+                export_perfetto=False,
+                manifest_path=run_manifest_path,
+                write_manifest=True,
+                foreground_settings_status=foreground_settings_status,
+                foreground_settings_evidence=foreground_settings_evidence,
                 wait_ready=False,
                 require_userspace_events=False,
                 required_userspace_events=required_userspace_events,
@@ -1346,8 +1811,12 @@ class UsbPerfClient:
 
             raw_blob = trace_path.read_bytes()
             phdr, pevs = analyzer.parse_prf1_bytes(raw_blob)
-            summary, _, _ = analyzer.analyze_trace(phdr, pevs, min_frames=min_frames)
+            summary, _, trace_events = analyzer.analyze_trace(phdr, pevs, min_frames=min_frames)
             summary_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+            run_perfetto_path: Optional[Path] = None
+            if export_perfetto:
+                run_perfetto_path = out_dir / f"run_{run_idx:02d}.perfetto.json"
+                analyzer.write_perfetto(run_perfetto_path, summary, trace_events)
 
             dev_st = self.status()
             val = summary["validity"]
@@ -1382,6 +1851,11 @@ class UsbPerfClient:
                 "duration_s": round(max(0.0, monotonic_fn() - run_start), 2),
                 "trace_path": str(trace_path),
                 "summary_path": str(summary_path),
+                "manifest_path": str(run_manifest_path),
+                "perfetto_path": str(run_perfetto_path) if run_perfetto_path is not None else None,
+                "trace_mode": bench_res["trace_mode"],
+                "coordinate_digest": bench_res["manifest"]["coordinate_digest"],
+                "foreground_settings": bench_res["manifest"]["foreground_settings"],
                 "run_valid": run_valid,
                 "validity": val,
                 "performance": {
@@ -1440,6 +1914,8 @@ class UsbPerfClient:
 
         manifest: dict[str, Any] = {
             "profile": prof,
+            "trace_mode": "lean" if lean else "full",
+            "perfetto_exported": bool(export_perfetto),
             "out_dir": str(out_dir),
             "soak_minutes": soak_minutes,
             "total_elapsed_s": round(max(0.0, monotonic_fn() - soak_start), 2),
@@ -1495,6 +1971,7 @@ class MockTdbgTransport(UsbTransport):
         readiness_flip_sequence: Optional[Sequence[int]] = None,
         emit_rich_swipe_trace: bool = False,
         emit_userspace_events: bool = False,
+        simulate_safari_bug: bool = False,
     ) -> None:
         self.inject_log_chatter = inject_log_chatter
         self.drop_chunk_once_index = drop_chunk_once_index
@@ -1511,8 +1988,10 @@ class MockTdbgTransport(UsbTransport):
         )
         self.emit_rich_swipe_trace = emit_rich_swipe_trace
         self.emit_userspace_events = emit_userspace_events
+        self.simulate_safari_bug = simulate_safari_bug
 
         self.enabled = False
+        self.lean = False
         self.ring_allocated = False
         self.events: list[PerfEvent] = []
         self.total_written = 0
@@ -1539,9 +2018,13 @@ class MockTdbgTransport(UsbTransport):
         self.tx_queue.append(frame)
 
     def _build_header(self) -> PerfHeader:
-        flags = 0x1 if self.enabled else 0x0
+        flags = PERF_HDR_FLAG_ENABLED if self.enabled else 0
+        if self.ring_allocated:
+            flags |= PERF_HDR_FLAG_ALLOCATED
         if self.dropped > 0:
-            flags |= 0x2
+            flags |= PERF_HDR_FLAG_WRAPPED
+        if self.lean:
+            flags |= PERF_HDR_FLAG_LEAN
         return PerfHeader(
             magic=PERF_MAGIC,
             version=PERF_VERSION,
@@ -1603,14 +2086,49 @@ class MockTdbgTransport(UsbTransport):
                 f"[tb376fc-gpu-thm] #{self._swipe_run_seq} cpu={temp_cpu:.1f}C "
                 f"gpu={temp_gpu:.1f}C pk={temp_pk:.1f}C cap={cap}(c={cap},g=0) epss=t2(sw=100)\n".encode("ascii"),
             )
+            self.record_event(
+                EVT_THERMAL_SAMPLE,
+                arg0=(int(temp_cpu * 10) << 16) | int(temp_gpu * 10),
+                arg1=(int(temp_pk * 10) << 16) | (cap << 8) | 10,
+                aux=(340 << 16) | 2,
+                dt_ticks=12_000,
+            )
             fence = 1
             swap = 1
             for sid in scenarios:
+                if sid == 5 and profile == 5:
+                    self.record_event(
+                        EVT_TOUCH_REPORT,
+                        arg0=(1120 << 16) | 2066,
+                        arg1=(1 << 24) | (1 << 16) | (1 << 8),
+                        aux=1,
+                        dt_ticks=10_000,
+                    )
+                    self.record_event(
+                        EVT_TOUCH_REPORT,
+                        arg0=(1120 << 16) | 2066,
+                        arg1=(1 << 24) | (0 << 16) | (3 << 8),
+                        aux=2,
+                        dt_ticks=10_000,
+                    )
                 self.record_event(EVT_SCENARIO_MARKER, arg0=sid, arg1=MARKER_START, aux=(profile << 32))
                 self.record_event(EVT_CPU_FREQ_CHANGE, arg0=(2 << 8) | 1, arg1=2400, aux=0, dt_ticks=24_000)
+                self.record_event(
+                    EVT_SCENARIO_MARKER, arg0=sid, arg1=MARKER_PHASE, aux=1 | (1 << 8) | (profile << 32), dt_ticks=2_000
+                )
                 for step in range(6):
-                    x = 490 + step * 10
-                    y = 800 + step * 50
+                    if step == 1:
+                        ph = 3 if sid == 4 else 2
+                        sub = 3 if sid == 4 else (5 if sid == 3 else 1)
+                        self.record_event(
+                            EVT_SCENARIO_MARKER,
+                            arg0=sid,
+                            arg1=MARKER_PHASE,
+                            aux=ph | (sub << 8) | (profile << 32),
+                            dt_ticks=1_000,
+                        )
+                    x = 490 if (sid == 4 and step >= 1) else (490 + step * 10)
+                    y = 800 if (sid == 4 and step >= 1) else (800 + step * 50)
                     self.record_event(
                         EVT_TOUCH_REPORT,
                         arg0=(x << 16) | y,
@@ -1620,56 +2138,63 @@ class MockTdbgTransport(UsbTransport):
                     )
                     if self.emit_userspace_events:
                         self.record_event(EVT_HID_DISPATCH, arg0=step + 1, arg1=0, aux=3600, dt_ticks=4_000)
+                        if not self.lean:
+                            self.record_event(
+                                EVT_METAL_COMMIT,
+                                pid=200,
+                                cpu_flags=M2V_FLAG_COMPOSITOR,
+                                arg0=swap,
+                                arg1=0x100,
+                                aux=1 | (fence << 32),
+                                dt_ticks=12_000,
+                            )
+                            self.record_event(
+                                EVT_M2V_ENCODE_DONE,
+                                pid=200,
+                                cpu_flags=M2V_FLAG_SPLIT_V2 | M2V_FLAG_COMPOSITOR,
+                                arg0=swap,
+                                arg1=fence,
+                                aux=400 | (200 << 32),
+                                dt_ticks=14_400,
+                            )
+                            self.record_event(
+                                EVT_METAL_CPU_DETAIL,
+                                pid=200,
+                                cpu_flags=M2V_FLAG_SPLIT_V2 | M2V_FLAG_COMPOSITOR,
+                                arg0=swap,
+                                arg1=1200,
+                                aux=100 | (650 << 32),
+                                dt_ticks=0,
+                            )
+                            rp_w = 2880 if (self.simulate_safari_bug and sid == 5) else 3504
+                            rp_h = 4721 if (self.simulate_safari_bug and sid == 5) else 2190
+                            self.record_event(
+                                EVT_RENDER_PASS_STATS,
+                                pid=200,
+                                cpu_flags=0x0900,
+                                arg0=(rp_w << 16) | rp_h,
+                                arg1=0,
+                                aux=12 | (96 << 16) | (2_000_000 << 32),
+                                dt_ticks=4_000,
+                            )
+                    if not self.lean:
                         self.record_event(
-                            EVT_METAL_COMMIT,
+                            EVT_KMD_RB_WRITE,
                             pid=200,
-                            cpu_flags=M2V_FLAG_COMPOSITOR,
-                            arg0=swap,
-                            arg1=0x100,
-                            aux=1 | (fence << 32),
-                            dt_ticks=12_000,
+                            cpu_flags=0x0103,
+                            arg0=fence,
+                            arg1=1 | (10 << 16),
+                            aux=128 << 32,
+                            dt_ticks=24_000,
                         )
-                        self.record_event(
-                            EVT_M2V_ENCODE_DONE,
-                            pid=200,
-                            cpu_flags=M2V_FLAG_SPLIT_V2 | M2V_FLAG_COMPOSITOR,
-                            arg0=swap,
-                            arg1=fence,
-                            aux=400 | (200 << 32),
-                            dt_ticks=14_400,
-                        )
-                        self.record_event(
-                            EVT_METAL_CPU_DETAIL,
-                            pid=200,
-                            cpu_flags=M2V_FLAG_SPLIT_V2 | M2V_FLAG_COMPOSITOR,
-                            arg0=swap,
-                            arg1=1200,
-                            aux=100 | (650 << 32),
-                            dt_ticks=0,
-                        )
-                        self.record_event(
-                            EVT_RENDER_PASS_STATS,
-                            pid=200,
-                            cpu_flags=0x0900,
-                            arg0=(3504 << 16) | 2190,
-                            arg1=0,
-                            aux=12 | (96 << 16) | (2_000_000 << 32),
-                            dt_ticks=4_000,
-                        )
-                    self.record_event(
-                        EVT_KMD_RB_WRITE,
-                        pid=200,
-                        cpu_flags=0x0103,
-                        arg0=fence,
-                        arg1=1 | (10 << 16),
-                        aux=128 << 32,
-                        dt_ticks=24_000,
-                    )
-                    self.record_event(EVT_FENCE_IRQ, arg0=fence, arg1=50, aux=1200, dt_ticks=48_000)
+                        self.record_event(EVT_FENCE_IRQ, arg0=fence, arg1=50, aux=1200, dt_ticks=48_000)
                     self.record_event(EVT_DPU_FLIP_SUBMIT, arg0=swap, arg1=fence, aux=200, dt_ticks=12_000)
                     self.record_event(EVT_DPU_LATCH, arg0=swap, arg1=swap, aux=1000, dt_ticks=64_000)
                     fence += 1
                     swap += 1
+                self.record_event(
+                    EVT_SCENARIO_MARKER, arg0=sid, arg1=MARKER_PHASE, aux=4 | (1 << 8) | (profile << 32), dt_ticks=1_000
+                )
                 self.record_event(
                     EVT_TOUCH_REPORT,
                     arg0=(490 << 16) | 800,
@@ -1677,7 +2202,25 @@ class MockTdbgTransport(UsbTransport):
                     aux=99,
                     dt_ticks=10_000,
                 )
+                self.record_event(
+                    EVT_SCENARIO_MARKER, arg0=sid, arg1=MARKER_PHASE, aux=5 | (1 << 8) | (profile << 32), dt_ticks=1_000
+                )
                 self.record_event(EVT_SCENARIO_MARKER, arg0=sid, arg1=MARKER_END, aux=(profile << 32) | 1000)
+            self.record_event(
+                EVT_THERMAL_SAMPLE,
+                arg0=(int((temp_cpu + 1.5) * 10) << 16) | int((temp_gpu + 1.0) * 10),
+                arg1=(int((temp_pk + 1.5) * 10) << 16) | (cap << 8) | 10,
+                aux=(345 << 16) | 2,
+                dt_ticks=12_000,
+            )
+            self._enqueue(
+                PKT_LOG_DATA,
+                f"[tb376fc-bench] DONE profile={profile} disp=3504x2190 vp=3504x2190 "
+                f"dock0=(1120,2066) scenarios={len(scenarios)} frames={len(scenarios) * 7} mt=0 "
+                f"markers={len(scenarios) * 2} phases={len(scenarios) * 4} paced=0 resync=0 late=0 "
+                f"dt_ms=1000 flips={swap - 1} digest=0x1122334455667788 sdigest=0x1122334455667788 "
+                f"prefs=0->1 aborted=0\n".encode("ascii"),
+            )
             return
         for sid in scenarios:
             self.record_event(EVT_SCENARIO_MARKER, arg0=sid, arg1=MARKER_START, aux=(profile << 32))
@@ -1756,7 +2299,16 @@ class MockTdbgTransport(UsbTransport):
                 else:
                     self.ring_allocated = True
                     self.enabled = True
+                    self.lean = False
                     self._enqueue(PKT_CMD_REPLY, b"OKPE" + self._build_header().to_bytes())
+            elif pay == PERF_CTRL_ENABLE_LEAN:
+                if self.fail_enable_oom:
+                    self._enqueue(PKT_CMD_REPLY, b"NOPE" + struct.pack("<i", -15), flags=FLAG_REPLY_ERROR)
+                else:
+                    self.ring_allocated = True
+                    self.enabled = True
+                    self.lean = True
+                    self._enqueue(PKT_CMD_REPLY, b"OKPL" + self._build_header().to_bytes())
             elif pay == PERF_CTRL_DISABLE:
                 self.enabled = False
                 self._enqueue(PKT_CMD_REPLY, b"OKPD" + self._build_header().to_bytes())
@@ -2160,11 +2712,167 @@ def run_self_test() -> int:
         assert (soak_dir / "soak_report.md").exists()
         assert (soak_dir / "run_01.summary.json").exists()
         assert (soak_dir / "run_02.summary.json").exists()
+        assert (soak_dir / "run_01.manifest.json").exists()
+        assert (soak_dir / "run_02.manifest.json").exists()
+        assert not (soak_dir / "run_01.perfetto.json").exists()  # Perfetto skipped by default!
+
+    # 11. Same-boot Dynamic Lean Mode (PRFL -> OKPL, flag 0x10, skips GPU/Metal overhead; PRFE -> full)
+    lean_mock = MockTdbgTransport(
+        inject_log_chatter=True,
+        emit_rich_swipe_trace=True,
+        emit_userspace_events=True,
+    )
+    lean_client = UsbPerfClient(lean_mock)
+    hl = lean_client.perf_enable_lean()
+    assert (hl.flags & PERF_HDR_FLAG_ENABLED) != 0 and (hl.flags & PERF_HDR_FLAG_LEAN) != 0
+    hf = lean_client.perf_enable(lean=False)
+    assert (hf.flags & PERF_HDR_FLAG_ENABLED) != 0 and (hf.flags & PERF_HDR_FLAG_LEAN) == 0
+    with tempfile.TemporaryDirectory(prefix="tb376fc_lean_test_") as td:
+        tdir = Path(td)
+        lean_out = tdir / "today_lean.prf1"
+        lean_res = lean_client.run_benchmark(
+            "today",
+            lean_out,
+            wait_s=0.0,
+            settle_s=0.0,
+            lean=True,
+            require_userspace_events=True,
+            sleep_fn=lambda _: None,
+        )
+        assert lean_res["profile"] == 12
+        assert lean_res["trace_mode"] == "lean"
+        assert lean_res["manifest"]["header_lean_flag_set"] is True
+        assert lean_res["user_event_counts"]["HID_DISPATCH"] > 0
+        assert lean_res["user_event_counts"]["METAL_COMMIT"] == 0
+        assert lean_res["user_event_counts"]["RENDER_PASS_STATS"] == 0
+        assert lean_res["manifest"]["health"]["dpu_latches"] > 0
+        assert not (tdir / "today_lean.perfetto.json").exists()
+
+        # Switch back to full mode on the exact same transport/boot
+        full_out = tdir / "today_full.prf1"
+        full_res = lean_client.run_benchmark(
+            12,
+            full_out,
+            wait_s=0.0,
+            settle_s=0.0,
+            lean=False,
+            require_userspace_events=True,
+            sleep_fn=lambda _: None,
+        )
+        assert full_res["trace_mode"] == "full"
+        assert full_res["manifest"]["header_lean_flag_set"] is False
+        assert full_res["user_event_counts"]["METAL_COMMIT"] > 0
+        assert full_res["user_event_counts"]["RENDER_PASS_STATS"] > 0
+
+    # 12. Focused single-scene profiles (10..14), default profile=5 CLI, & opt-in --export-perfetto
+    parser = build_arg_parser()
+    def_args = parser.parse_args(["bench", "-o", "default.prf1"])
+    assert resolve_profile(def_args.profile) == 5
+    assert def_args.lean is False and def_args.export_perfetto is False
+    lean_cli_args = parser.parse_args(
+        ["bench", "today_view", "-o", "t.prf1", "--lean", "--export-perfetto", "--foreground-settings-status", "verified"]
+    )
+    assert resolve_profile(lean_cli_args.profile) == 12
+    assert lean_cli_args.lean is True and lean_cli_args.export_perfetto is True
+    assert lean_cli_args.foreground_settings_status == "verified"
+    for alias, want_prof in (
+        ("home", 10),
+        ("cc", 11),
+        ("today", 12),
+        ("multitask", 13),
+        ("vscroll", 14),
+        ("settings", 14),
+    ):
+        assert resolve_profile(alias) == want_prof
+
+    with tempfile.TemporaryDirectory(prefix="tb376fc_perfetto_opt_") as td:
+        tdir = Path(td)
+        p_client = UsbPerfClient(MockTdbgTransport(emit_rich_swipe_trace=True, emit_userspace_events=True))
+        res_no_pf = p_client.run_benchmark(
+            13,
+            tdir / "mt_no_pf.prf1",
+            wait_s=0.0,
+            settle_s=0.0,
+            export_perfetto=False,
+            sleep_fn=lambda _: None,
+        )
+        assert res_no_pf["perfetto_exported"] is False
+        assert not (tdir / "mt_no_pf.perfetto.json").exists()
+
+        res_with_pf = p_client.run_benchmark(
+            13,
+            tdir / "mt_with_pf.prf1",
+            wait_s=0.0,
+            settle_s=0.0,
+            export_perfetto=True,
+            sleep_fn=lambda _: None,
+        )
+        assert res_with_pf["perfetto_exported"] is True
+        assert (tdir / "mt_with_pf.perfetto.json").exists()
+
+    # 13. Run manifest JSON: exact coordinate digest determinism, phase counts, thermal/health, Settings gate
+    with tempfile.TemporaryDirectory(prefix="tb376fc_manifest_test_") as td:
+        tdir = Path(td)
+        m1 = UsbPerfClient(MockTdbgTransport(emit_rich_swipe_trace=True, emit_userspace_events=True)).run_benchmark(
+            "full",
+            tdir / "run_a.prf1",
+            wait_s=0.0,
+            settle_s=0.0,
+            sleep_fn=lambda _: None,
+        )["manifest"]
+        m2 = UsbPerfClient(MockTdbgTransport(emit_rich_swipe_trace=True, emit_userspace_events=True)).run_benchmark(
+            5,
+            tdir / "run_b.prf1",
+            wait_s=0.0,
+            settle_s=0.0,
+            foreground_settings_status="verified",
+            foreground_settings_evidence="fbcap_tag02_settings_verified",
+            sleep_fn=lambda _: None,
+        )["manifest"]
+        assert (tdir / "run_a.manifest.json").exists()
+        assert (tdir / "run_b.manifest.json").exists()
+        # Coordinate digest determinism across identical runs
+        assert m1["coordinate_digest"]["all_touch_fnv1a64"] == m2["coordinate_digest"]["all_touch_fnv1a64"]
+        assert m1["coordinate_digest"]["scenario_touch_fnv1a64"] == m2["coordinate_digest"]["scenario_touch_fnv1a64"]
+        assert m1["coordinate_digest"]["scenario_touch_sha256"] == m2["coordinate_digest"]["scenario_touch_sha256"]
+        assert m1["coordinate_digest"]["phase_counts"]["CONSTANT_HOLD"] >= 1
+        assert m1["coordinate_digest"]["phase_counts"]["DRAG"] >= 1
+        assert m1["coordinate_digest"]["kernel_bench_done"]["dock0_panel_xy"] == [1120, 2066]
+        assert m1["thermal"]["start"] is not None and m1["thermal"]["end"] is not None
+        assert m1["health"]["start_status"] is not None and m1["health"]["end_status"] is not None
+        # Default unknown foreground MUST NOT pass as valid for VERTICAL_SCROLL even if prefs_launched_delta > 0!
+        assert m1["foreground_settings"]["applicable"] is True
+        assert m1["foreground_settings"]["prefs_launched_delta"] == 1
+        assert m1["foreground_settings"]["verified"] is False
+        assert m1["foreground_settings"]["valid_for_vertical_scroll"] is False
+        # Verified Settings without Safari signature passes
+        assert m2["foreground_settings"]["verified"] is True
+        assert m2["foreground_settings"]["valid_for_vertical_scroll"] is True
+        # Negative fixture: Safari signature in trace vetoes even an explicit "verified" claim!
+        m_saf = UsbPerfClient(
+            MockTdbgTransport(
+                emit_rich_swipe_trace=True,
+                emit_userspace_events=True,
+                simulate_safari_bug=True,
+            )
+        ).run_benchmark(
+            5,
+            tdir / "run_safari.prf1",
+            wait_s=0.0,
+            settle_s=0.0,
+            foreground_settings_status="verified",
+            foreground_settings_evidence="stale_claim",
+            sleep_fn=lambda _: None,
+        )["manifest"]
+        assert m_saf["foreground_settings"]["safari_suspected"] is True
+        assert m_saf["foreground_settings"]["verified"] is False
+        assert m_saf["foreground_settings"]["valid_for_vertical_scroll"] is False
 
     print(
-        "[PASS] usb_perf_client.py --self-test: 10/10 checks passed "
+        "[PASS] usb_perf_client.py --self-test: 13/13 checks passed "
         "(TDBG codec/CRC, 0x81/0x82/0x86/0x8A/0x8E/0x8F, 70 KiB chunk pull, "
-        "gap-recovery resume, readiness gate, userspace-events gate, sustained soak)"
+        "gap-recovery resume, readiness gate, userspace-events gate, sustained soak, "
+        "PRFL/OKPL lean mode, focused 10..14 profiles, opt-in Perfetto, run manifest + Settings gate)"
     )
     return 0
 
@@ -2194,7 +2902,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     sub.add_parser("ping", help="Send CMD_PING (0x81)")
     sub.add_parser("status", help="Query CMD_STATUS (0x82)")
     sub.add_parser("header", help="Query 64B PerfTrace header via CMD_PERF_CTRL PRF0 (0x8E)")
-    sub.add_parser("enable", help="Enable PerfTrace capture via CMD_PERF_CTRL PRFE (0x8E)")
+    p_en = sub.add_parser("enable", help="Enable PerfTrace capture via CMD_PERF_CTRL PRFE/PRFL (0x8E)")
+    p_en.add_argument(
+        "--lean",
+        action="store_true",
+        help="Enable low-overhead Lean Mode via PRFL (touch/HID/phase/DPU/thermal only; skips Metal/KMD per-CB traps)",
+    )
     sub.add_parser("disable", help="Disable PerfTrace capture via CMD_PERF_CTRL PRFD (0x8E)")
     sub.add_parser("reset", help="Reset PerfTrace ring via CMD_PERF_CTRL PRFR (0x8E)")
 
@@ -2240,14 +2953,46 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     p_bench = sub.add_parser(
         "bench",
-        help="Run enable -> reset -> swipe -> wait -> disable -> pull (single run or --soak-minutes)",
+        help="Run enable[--lean] -> reset -> swipe -> wait -> disable -> pull (single run or --soak-minutes)",
     )
-    p_bench.add_argument("profile", help="Benchmark profile number (5, 6, 10..15) or scenario name")
+    p_bench.add_argument(
+        "profile",
+        nargs="?",
+        default="full",
+        help="Benchmark profile number (default: 5/full; focused: 10=home, 11=cc, 12=today, 13=multitask, 14=vscroll; 6=pure, 15=pinch)",
+    )
     p_bench.add_argument("-o", "--output", required=True, help="Output .prf1 trace path (or output directory for --soak-minutes)")
     p_bench.add_argument("--wait-s", type=float, default=None, help="Override gesture wait seconds")
     p_bench.add_argument("--settle-s", type=float, default=0.5, help="Post-gesture settle seconds")
     p_bench.add_argument("--no-reset", action="store_true", help="Do not reset ring before swipe")
     p_bench.add_argument("--keep-enabled", action="store_true", help="Keep PerfTrace enabled after pull")
+    p_bench.add_argument(
+        "--lean",
+        action="store_true",
+        help="Capture in Lean Mode via PRFL (OKPL, header flag 0x10; zero Metal/Turnip/KMD per-CB overhead)",
+    )
+    p_bench.add_argument(
+        "--export-perfetto",
+        action="store_true",
+        default=False,
+        help="Opt-in export of large .perfetto.json timeline (skipped by default to protect local disk space)",
+    )
+    p_bench.add_argument(
+        "--manifest-out",
+        default=None,
+        help="Optional explicit path for structured run manifest JSON (default: <output_stem>.manifest.json)",
+    )
+    p_bench.add_argument(
+        "--foreground-settings-status",
+        choices=FOREGROUND_SETTINGS_STATES,
+        default="unknown",
+        help="Verified foreground Settings status for VERTICAL_SCROLL / 5-scene gating (default: unknown)",
+    )
+    p_bench.add_argument(
+        "--foreground-settings-evidence",
+        default=None,
+        help="Optional reference to untimed visual/app-state evidence supporting foreground Settings check",
+    )
     p_bench.add_argument(
         "--wait-ready",
         action="store_true",
@@ -2320,7 +3065,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         elif args.cmd == "header":
             result = client.perf_header().to_dict()
         elif args.cmd == "enable":
-            result = client.perf_enable().to_dict()
+            result = client.perf_enable(lean=args.lean).to_dict()
         elif args.cmd == "disable":
             result = client.perf_disable().to_dict()
         elif args.cmd == "reset":
@@ -2363,7 +3108,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             client.pwrkey()
             result = {"pwrkey": "OKKY"}
         elif args.cmd == "bench":
-            req_evts = parse_required_userspace_spec(args.userspace_events)
+            req_evts = (
+                parse_required_userspace_spec(args.userspace_events)
+                if args.userspace_events is not None
+                else (DEFAULT_LEAN_USERSPACE_EVENTS if args.lean else DEFAULT_REQUIRED_USERSPACE_EVENTS)
+            )
             if args.soak_minutes is not None:
                 do_wait_ready = (not args.no_wait_ready) or args.wait_ready
                 soak_res = client.run_soak(
@@ -2373,6 +3122,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     cooldown_s=args.soak_cooldown_s,
                     wait_s=args.wait_s,
                     settle_s=args.settle_s,
+                    lean=args.lean,
+                    export_perfetto=args.export_perfetto,
+                    foreground_settings_status=args.foreground_settings_status,
+                    foreground_settings_evidence=args.foreground_settings_evidence,
                     wait_ready=do_wait_ready,
                     ready_timeout_s=args.ready_timeout_s,
                     ready_poll_s=args.ready_poll_s,
@@ -2398,6 +3151,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     settle_s=args.settle_s,
                     reset_before=not args.no_reset,
                     disable_after=not args.keep_enabled,
+                    lean=args.lean,
+                    export_perfetto=args.export_perfetto,
+                    manifest_path=Path(args.manifest_out) if args.manifest_out else None,
+                    foreground_settings_status=args.foreground_settings_status,
+                    foreground_settings_evidence=args.foreground_settings_evidence,
                     wait_ready=args.wait_ready,
                     ready_timeout_s=args.ready_timeout_s,
                     ready_poll_s=args.ready_poll_s,
