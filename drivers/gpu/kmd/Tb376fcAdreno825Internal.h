@@ -411,6 +411,8 @@ constexpr uint16_t kA825PerfEvtRenderPassStats    = 15u;
 constexpr uint16_t kA825PerfEvtMetalCpuDetail     = 17u;
 constexpr uint16_t kA825PerfEvtRenderPassGpuSpan  = 18u;
 constexpr uint16_t kA825PerfEvtThermalSample      = 19u; // kernel-only; rejected from userspace 0x7104
+constexpr uint16_t kA825PerfEvtMetalCbFenceBind   = 20u; // Turnip exact causal Metal CB <-> KMD fence binding
+constexpr uint16_t kA825PerfEvtShaderMeta         = 21u; // Turnip one-time per-sig12 IR3 shader & RT metadata
 constexpr uint16_t kA825PerfUserForbiddenFlags    = UINT16_C(0x0030); // IRQ_CTX (0x10) | GPU_CLK (0x20)
 constexpr uint16_t kA825PerfUserIrqCtxFlag        = UINT16_C(0x0010); // IRQ_CTX (forbidden on all userspace events)
 
@@ -432,7 +434,9 @@ static inline bool tb376fcA825PerfEventTypeAllowed(uint16_t type) {
            type == kA825PerfEvtM2vEncodeDone ||
            type == kA825PerfEvtRenderPassStats ||
            type == kA825PerfEvtMetalCpuDetail ||
-           type == kA825PerfEvtRenderPassGpuSpan;
+           type == kA825PerfEvtRenderPassGpuSpan ||
+           type == kA825PerfEvtMetalCbFenceBind ||
+           type == kA825PerfEvtShaderMeta;
 }
 
 static inline uint64_t tb376fcA825SanitizePerfTimestamp(uint64_t userTs, uint64_t nowTicks) {

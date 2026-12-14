@@ -68,9 +68,24 @@ enum {
 #define TB376FC_PERF_RP_FLAG_AGGREGATED     UINT16_C(0x1000)     /* Bit 12: per-CB aggregated RP summary (arg1=[31:16]=gmem,[15:0]=passes) */
 
 /* Metal / M2V sub-flags (OR into cpuFlags[15:8] for METAL_COMMIT / METAL_WUS_WAIT / M2V_ENCODE_DONE / METAL_CPU_DETAIL) */
-#define TB376FC_PERF_M2V_FLAG_SPLIT_V2      UINT16_C(0x0100)     /* Bit 8: split CPU/queue/wall timing format */
-#define TB376FC_PERF_M2V_FLAG_COMPOSITOR    UINT16_C(0x0200)     /* Bit 9: RenderServer / backboardd process */
-#define TB376FC_PERF_M2V_FLAG_ASYNC_ENC     UINT16_C(0x0400)     /* Bit 10: encoded via async EncodeThread */
+#define TB376FC_PERF_M2V_FLAG_SPLIT_V2        UINT16_C(0x0100)   /* Bit 8: split CPU/queue/wall timing format */
+#define TB376FC_PERF_M2V_FLAG_COMPOSITOR      UINT16_C(0x0200)   /* Bit 9: RenderServer / backboardd process */
+#define TB376FC_PERF_M2V_FLAG_ASYNC_ENC       UINT16_C(0x0400)   /* Bit 10: encoded via async EncodeThread */
+#define TB376FC_PERF_M2V_FLAG_TRUE_THREAD_CPU UINT16_C(0x0800)   /* Bit 11: true kernel thread_info(THREAD_EXTENDED_INFO) CPU time */
+#define TB376FC_PERF_M2V_FLAG_WALL_DETAIL     UINT16_C(0x1000)   /* Bit 12: companion METAL_CPU_DETAIL wall-active & preempt record */
+
+/* Metal CB <-> KMD fence bind sub-flags (OR into cpuFlags[15:8] for TB376FC_PERF_EVT_METAL_CB_FENCE_BIND) */
+#define TB376FC_PERF_BIND_FLAG_COALESCED      UINT16_C(0x0100)   /* Bit 8: >1 unique Metal CBs shared this Vulkan submit */
+
+/* Shader/RT metadata sub-flags (OR into cpuFlags[15:8] for TB376FC_PERF_EVT_SHADER_META) */
+#define TB376FC_PERF_SHADER_FLAG_GMEM           UINT16_C(0x0100) /* Bit 8: tiled GMEM render pass */
+#define TB376FC_PERF_SHADER_FLAG_HAS_DEPTH      UINT16_C(0x0200) /* Bit 9: depth/stencil attachment present */
+#define TB376FC_PERF_SHADER_FLAG_BLEND_EN       UINT16_C(0x0400) /* Bit 10: color blend enabled on heaviest FS draw */
+#define TB376FC_PERF_SHADER_FLAG_HAS_SPILLS     UINT16_C(0x0800) /* Bit 11: private memory spills present (pvtmem > 0) */
+#define TB376FC_PERF_SHADER_FLAG_LOAD_OP_LOAD   UINT16_C(0x1000) /* Bit 12: color/depth loadOp == LOAD */
+#define TB376FC_PERF_SHADER_FLAG_STORE_OP_STORE UINT16_C(0x2000) /* Bit 13: color/depth storeOp == STORE */
+#define TB376FC_PERF_SHADER_FLAG_IS_COMPUTE     UINT16_C(0x4000) /* Bit 14: compute shader metadata */
+#define TB376FC_PERF_SHADER_FLAG_UBWC_COLOR     UINT16_C(0x8000) /* Bit 15: color0 attachment uses UBWC */
 
 /* Scenario marker IDs (arg0 for TB376FC_PERF_EVT_SCENARIO_MARKER) */
 #define TB376FC_PERF_SCENARIO_UNSCOPED         UINT32_C(0)
@@ -127,7 +142,9 @@ typedef enum Tb376fcPerfEventType {
     TB376FC_PERF_EVT_METAL_CPU_DETAIL     = 17u,
     TB376FC_PERF_EVT_RENDER_PASS_GPU_SPAN = 18u,
     TB376FC_PERF_EVT_THERMAL_SAMPLE       = 19u,
-    TB376FC_PERF_EVT_MAX                  = 19u
+    TB376FC_PERF_EVT_METAL_CB_FENCE_BIND  = 20u,
+    TB376FC_PERF_EVT_SHADER_META          = 21u,
+    TB376FC_PERF_EVT_MAX                  = 21u
 } Tb376fcPerfEventType;
 
 /* ============================================================================
@@ -415,6 +432,53 @@ static inline uint64_t tb376fc_perf_pack_thermal_aux(
     uint16_t battDeciC,
     uint16_t epssTier) {
     return ((uint64_t)battDeciC << 16U) | (uint64_t)epssTier;
+}
+
+/* Metal CB <-> KMD fence bind packing helper (type = TB376FC_PERF_EVT_METAL_CB_FENCE_BIND) */
+static inline uint64_t tb376fc_perf_pack_cb_fence_bind_aux(
+    uint32_t vkCmdBufCount,
+    uint16_t cbIndexInSubmit,
+    uint16_t uniqueCbCountInSubmit) {
+    return (uint64_t)vkCmdBufCount |
+           ((uint64_t)cbIndexInSubmit << 32U) |
+           ((uint64_t)uniqueCbCountInSubmit << 48U);
+}
+
+/* Shader/RT metadata packing helpers (type = TB376FC_PERF_EVT_SHADER_META) */
+static inline uint32_t tb376fc_perf_pack_shader_meta_arg0(
+    uint16_t sig12,
+    uint16_t fsInstrs,
+    uint8_t fsTexCat5) {
+    const uint32_t instrClamped = (fsInstrs > 4095U) ? 4095U : (uint32_t)fsInstrs;
+    return (uint32_t)(sig12 & UINT16_C(0x0FFF)) |
+           (instrClamped << 12U) |
+           ((uint32_t)fsTexCat5 << 24U);
+}
+
+static inline uint32_t tb376fc_perf_pack_shader_meta_arg1(
+    uint8_t fsMaxReg,
+    uint8_t fsMaxHalfReg,
+    uint8_t fsMaxWaves,
+    uint8_t colorFmt8) {
+    return (uint32_t)fsMaxReg |
+           ((uint32_t)fsMaxHalfReg << 8U) |
+           ((uint32_t)fsMaxWaves << 16U) |
+           ((uint32_t)colorFmt8 << 24U);
+}
+
+static inline uint64_t tb376fc_perf_pack_shader_meta_aux(
+    uint16_t fsSstall,
+    uint16_t fsSystall,
+    uint16_t pvtmemBytes,
+    uint8_t numSamp,
+    uint16_t blake3Hash16) {
+    const uint64_t sstallClamped = (fsSstall > 4095U) ? UINT64_C(4095) : (uint64_t)fsSstall;
+    const uint64_t systallClamped = (fsSystall > 4095U) ? UINT64_C(4095) : (uint64_t)fsSystall;
+    return sstallClamped |
+           (systallClamped << 12U) |
+           ((uint64_t)pvtmemBytes << 24U) |
+           ((uint64_t)numSamp << 40U) |
+           ((uint64_t)blake3Hash16 << 48U);
 }
 
 /* ============================================================================

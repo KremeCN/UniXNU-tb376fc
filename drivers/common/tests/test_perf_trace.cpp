@@ -47,10 +47,23 @@ static bool testAbiSizesOffsetsAndCodec() {
     CHECK(TB376FC_PERF_M2V_FLAG_SPLIT_V2 == 0x0100u);
     CHECK(TB376FC_PERF_M2V_FLAG_COMPOSITOR == 0x0200u);
     CHECK(TB376FC_PERF_M2V_FLAG_ASYNC_ENC == 0x0400u);
+    CHECK(TB376FC_PERF_M2V_FLAG_TRUE_THREAD_CPU == 0x0800u);
+    CHECK(TB376FC_PERF_M2V_FLAG_WALL_DETAIL == 0x1000u);
+    CHECK(TB376FC_PERF_BIND_FLAG_COALESCED == 0x0100u);
+    CHECK(TB376FC_PERF_SHADER_FLAG_GMEM == 0x0100u);
+    CHECK(TB376FC_PERF_SHADER_FLAG_HAS_DEPTH == 0x0200u);
+    CHECK(TB376FC_PERF_SHADER_FLAG_BLEND_EN == 0x0400u);
+    CHECK(TB376FC_PERF_SHADER_FLAG_HAS_SPILLS == 0x0800u);
+    CHECK(TB376FC_PERF_SHADER_FLAG_LOAD_OP_LOAD == 0x1000u);
+    CHECK(TB376FC_PERF_SHADER_FLAG_STORE_OP_STORE == 0x2000u);
+    CHECK(TB376FC_PERF_SHADER_FLAG_IS_COMPUTE == 0x4000u);
+    CHECK(TB376FC_PERF_SHADER_FLAG_UBWC_COLOR == 0x8000u);
     CHECK(TB376FC_PERF_EVT_METAL_CPU_DETAIL == 17u);
     CHECK(TB376FC_PERF_EVT_RENDER_PASS_GPU_SPAN == 18u);
     CHECK(TB376FC_PERF_EVT_THERMAL_SAMPLE == 19u);
-    CHECK(TB376FC_PERF_EVT_MAX == 19u);
+    CHECK(TB376FC_PERF_EVT_METAL_CB_FENCE_BIND == 20u);
+    CHECK(TB376FC_PERF_EVT_SHADER_META == 21u);
+    CHECK(TB376FC_PERF_EVT_MAX == 21u);
 
     // Verify exact locked field offsets (zero struct padding)
     CHECK(offsetof(Tb376fcPerfHeader, magic) == 0u);
@@ -139,6 +152,30 @@ static bool testAbiSizesOffsetsAndCodec() {
     CHECK(tb376fc_perf_pack_thermal_arg0(715u, 682u) == ((715u << 16u) | 682u));
     CHECK(tb376fc_perf_pack_thermal_arg1(789u, 0x15u, 10u) == ((789u << 16u) | (0x15u << 8u) | 10u));
     CHECK(tb376fc_perf_pack_thermal_aux(342u, 2u) == ((UINT64_C(342) << 16u) | 2u));
+
+    // CB <-> Fence bind & Shader metadata packing helpers (including clamping)
+    const uint64_t bindAux = tb376fc_perf_pack_cb_fence_bind_aux(5u, 2u, 3u);
+    CHECK((bindAux & 0xFFFFFFFFULL) == 5ULL);
+    CHECK(((bindAux >> 32u) & 0xFFFFULL) == 2ULL);
+    CHECK(((bindAux >> 48u) & 0xFFFFULL) == 3ULL);
+
+    const uint32_t smArg0 = tb376fc_perf_pack_shader_meta_arg0(0x1ABCu, 5000u, 14u);
+    CHECK((smArg0 & 0xFFFu) == 0xABCu);
+    CHECK(((smArg0 >> 12u) & 0xFFFu) == 4095u);
+    CHECK(((smArg0 >> 24u) & 0xFFu) == 14u);
+
+    const uint32_t smArg1 = tb376fc_perf_pack_shader_meta_arg1(48u, 32u, 16u, 44u);
+    CHECK((smArg1 & 0xFFu) == 48u);
+    CHECK(((smArg1 >> 8u) & 0xFFu) == 32u);
+    CHECK(((smArg1 >> 16u) & 0xFFu) == 16u);
+    CHECK(((smArg1 >> 24u) & 0xFFu) == 44u);
+
+    const uint64_t smAux = tb376fc_perf_pack_shader_meta_aux(9999u, 123u, 4096u, 8u, 0xBEEFu);
+    CHECK((smAux & 0xFFFULL) == 4095ULL);
+    CHECK(((smAux >> 12u) & 0xFFFULL) == 123ULL);
+    CHECK(((smAux >> 24u) & 0xFFFFULL) == 4096ULL);
+    CHECK(((smAux >> 40u) & 0xFFULL) == 8ULL);
+    CHECK(((smAux >> 48u) & 0xFFFFULL) == 0xBEEFULL);
     return true;
 }
 
