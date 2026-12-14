@@ -43,6 +43,10 @@ __attribute__((weak)) int tb376fc_audio_lpass_smmu_unmap_dma(uint32_t iova, uint
     (void)bytes;
     return TB376FC_MIC_ERR_NOT_READY;
 }
+__attribute__((weak)) int tb376fc_audio_rpmh_mic_hold(bool hold) {
+    (void)hold;
+    return TB376FC_MIC_OK;
+}
 extern volatile uint32_t tb376fc_display_panel_powered __attribute__((weak_import));
 }
 
@@ -151,6 +155,7 @@ struct MicRuntime {
     bool engineWanted;
     bool workerStarted;
     bool stopRequested;
+    bool rpmhHeld;
 };
 
 static MicRuntime gMicRt;
@@ -377,6 +382,18 @@ static int muxSendCb(void *, const void *pkt, uint32_t len) {
 
 static int muxRecvCb(void *, void *outBuf, uint32_t outCap, uint32_t *outLen) {
     return mapAudioMuxRc(tb376fc_audio_gpr_tx_recv(outBuf, outCap, outLen));
+}
+
+static void syncMicRpmhHold(MicRuntime *rt, bool wantHold) {
+    if (!rt) return;
+    if (wantHold) {
+        if (!rt->rpmhHeld && tb376fc_audio_rpmh_mic_hold(true) == 0) {
+            rt->rpmhHeld = true;
+        }
+    } else if (rt->rpmhHeld) {
+        (void)tb376fc_audio_rpmh_mic_hold(false);
+        rt->rpmhHeld = false;
+    }
 }
 
 static uint64_t detectTicksPerFrame48k(void) {
@@ -924,6 +941,7 @@ static void micWorkerThread(void *, wait_result_t) {
 
     /* Gate 3B safe self-capture verification burst (zero speaker touches!) */
     if (gMicRt.gate3Mode) {
+        syncMicRpmhHold(&gMicRt, true);
         IOLockLock(gMicRt.hwLock);
         for (uint32_t k = 0u; k < TB376FC_MIC_PREPOST_SLOTS; ++k) {
             postNextRxSlotLocked(&gMicRt);
@@ -1020,6 +1038,7 @@ static void micWorkerThread(void *, wait_result_t) {
               static_cast<unsigned>(gMicRt.lastRxWords[1]),
               static_cast<unsigned>(gMicRt.lastRxWords[2]),
               static_cast<unsigned>(gMicRt.lastRxWords[3]));
+        syncMicRpmhHold(&gMicRt, tb376fc_mic_should_hold_rpmh(false, false, gMicRt.inFlightSlots));
     }
 
     /* Live CoreAudio capture loop: services RD_SH_MEM_EP_DATA_BUFFER_V2 while startIOEngine active */
@@ -1062,6 +1081,11 @@ static void micWorkerThread(void *, wait_result_t) {
                 }
                 IOLockUnlock(gMicRt.hwLock);
             }
+            const bool wantHold = tb376fc_mic_should_hold_rpmh(
+                __atomic_load_n(&gMicRt.engineWanted, __ATOMIC_ACQUIRE),
+                liveActive,
+                gMicRt.inFlightSlots);
+            syncMicRpmhHold(&gMicRt, wantHold);
             const bool parkInf = (tb376fc_a1_mic_should_park_indefinite(
                 gMicRt.a1Tier, 0u, gMicRt.inFlightSlots) != 0);
             const uint32_t panelOn = (&tb376fc_display_panel_powered != nullptr)
@@ -1077,6 +1101,7 @@ static void micWorkerThread(void *, wait_result_t) {
             /* Rapid stopIO -> startIO before idle poll saw wanted == false: force clean session reset. */
             liveActive = false;
         }
+        syncMicRpmhHold(&gMicRt, tb376fc_mic_should_hold_rpmh(true, liveActive, gMicRt.inFlightSlots));
         if (!liveActive) {
             activeSeed = curSeed;
             uint64_t t0 = __atomic_load_n(&gMicRt.startIoTicks, __ATOMIC_ACQUIRE);
@@ -1201,6 +1226,7 @@ static void micWorkerThread(void *, wait_result_t) {
         IOSleep(2u);
     }
 
+    syncMicRpmhHold(&gMicRt, false);
     __atomic_store_n(&gMicRt.workerRunning, 0u, __ATOMIC_RELEASE);
     thread_terminate(current_thread());
 }

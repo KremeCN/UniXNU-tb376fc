@@ -1366,6 +1366,25 @@ static inline bool tb376fc_audio_spf_can_unmute_amps(
     return true;
 }
 
+static inline bool tb376fc_audio_idle_needs_aw_mute(
+    bool no_pas_fallback,
+    bool hw_muted,
+    bool stream_hw_on,
+    bool aw_powered_on) {
+    return !no_pas_fallback && !hw_muted && (stream_hw_on || aw_powered_on);
+}
+
+static inline bool tb376fc_audio_idle_needs_spf_quiesce(
+    bool no_pas_fallback,
+    bool spf_quiesce_enabled,
+    Tb376fcAudioSpfState spf_state,
+    uint32_t graph_quiesced,
+    bool already_attempted) {
+    return !no_pas_fallback && spf_quiesce_enabled && !already_attempted &&
+           (spf_state == TB376FC_AUDIO_SPF_STARTED) &&
+           (graph_quiesced == 0u);
+}
+
 #ifdef __cplusplus
 }
 #endif

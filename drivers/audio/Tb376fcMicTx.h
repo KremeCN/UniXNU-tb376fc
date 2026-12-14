@@ -207,10 +207,10 @@ typedef enum Tb376fcMicPcmFormat {
 #define TB376FC_MIC_WCD939X_ANA_BIAS        UINT16_C(0x3001) /* bit7=EN, bit6=PRECHRG_EN */
 #define TB376FC_MIC_WCD939X_ANA_TX_CH1      UINT16_C(0x300e) /* [4:0]=ADC1 gain (0..20, 1.5dB/step, def 0x20) */
 #define TB376FC_MIC_WCD939X_ANA_TX_CH2      UINT16_C(0x300f) /* bit6=CH1_HPF_INIT, bit5=CH2_HPF_INIT, [4:0]=ADC2 gain */
-#define TB376FC_MIC_WCD939X_ADC_GAIN_DEFAULT UINT8_C(0x10)   /* +24 dB clean analog PGA (16 * 1.5 dB, max 0x14=+30 dB) */
-#define TB376FC_MIC_WCD939X_ANA_TX_CH1_VAL  UINT8_C(0x30)    /* 0x20 | 0x10 (+24 dB) */
-#define TB376FC_MIC_WCD939X_ANA_TX_CH2_HOLD UINT8_C(0x70)    /* 0x60 (HPF1/2_INIT) | 0x10 */
-#define TB376FC_MIC_WCD939X_ANA_TX_CH2_RUN  UINT8_C(0x10)    /* HPF1/2_INIT cleared | 0x10 */
+#define TB376FC_MIC_WCD939X_ADC_GAIN_DEFAULT UINT8_C(0x0a)   /* +15 dB clean analog PGA (10 * 1.5 dB, native iPad -26 dBFS @ 94 dB SPL) */
+#define TB376FC_MIC_WCD939X_ANA_TX_CH1_VAL  UINT8_C(0x2a)    /* 0x20 | 0x0a (+15 dB) */
+#define TB376FC_MIC_WCD939X_ANA_TX_CH2_HOLD UINT8_C(0x6a)    /* 0x60 (HPF1/2_INIT) | 0x0a */
+#define TB376FC_MIC_WCD939X_ANA_TX_CH2_RUN  UINT8_C(0x0a)    /* HPF1/2_INIT cleared | 0x0a */
 #define TB376FC_MIC_WCD939X_ANA_MICB1       UINT16_C(0x3022) /* [7:6]=0x80 EN (0x40=pullup only!), [5:0]=(mV-1000)/50 */
 #define TB376FC_MIC_WCD939X_ANA_MICB2       UINT16_C(0x3023)
 #define TB376FC_MIC_WCD939X_ANA_MICB3       UINT16_C(0x3025) /* AMIC3 -> MIC BIAS3 (2800 mV; 0x3024 is ANA_MICB2_RAMP) */
@@ -285,7 +285,7 @@ typedef enum Tb376fcMicPcmFormat {
 #define TB376FC_MIC_TX_DEC_CTL_CLK_EN       UINT32_C(0x20)
 #define TB376FC_MIC_TX_DEC_CTL_48K_MUTED    UINT32_C(0x34)   /* CLK_EN(0x20) | MUTE(0x10) | 48K(0x04) */
 #define TB376FC_MIC_TX_DEC_CTL_48K_EN       UINT32_C(0x24)   /* CLK_EN(0x20) | 48K(0x04), UNMUTED!    */
-#define TB376FC_MIC_TX_DEC_VOL_DEFAULT      UINT32_C(0x0c)   /* Signed 8-bit dB (SOC_SINGLE_S8_TLV -84..+40): +12 dB (+24 dB PGA = +36 dB total) */
+#define TB376FC_MIC_TX_DEC_VOL_DEFAULT      UINT32_C(0x00)   /* Signed 8-bit dB (SOC_SINGLE_S8_TLV -84..+40): 0 dB unity digital (+15 dB PGA total) */
 #define TB376FC_MIC_TX_DEC_MUX_SWR_MIC      UINT32_C(0x01)   /* tx_dec0_enum/va_dec0_enum: 1=SWR_MIC */
 #define TB376FC_MIC_TX_SMIC_SWR_MIC4        UINT32_C(0x05)   /* tx_smic0_enum [3:0]: 5=SWR_MIC4 (AMIC1) */
 #define TB376FC_MIC_TX_SMIC_SWR_MIC5        UINT32_C(0x06)   /* tx_smic0_enum [3:0]: 6=SWR_MIC5 (AMIC3) */
@@ -891,6 +891,13 @@ int tb376fc_mic_start(void);
 int tb376fc_mic_stop(void);
 bool tb376fc_mic_is_active(void);
 bool tb376fc_mic_ensure_ioaudio2_registered(void);
+
+static inline bool tb376fc_mic_should_hold_rpmh(
+    bool engine_wanted,
+    bool live_active,
+    uint32_t in_flight_slots) {
+    return engine_wanted || live_active || (in_flight_slots > 0u);
+}
 
 #ifdef __cplusplus
 }

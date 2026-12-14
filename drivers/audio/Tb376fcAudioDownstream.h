@@ -367,6 +367,14 @@ int tb376fc_audio_gpr_dp_recv(
     uint32_t *out_len);
 
 int tb376fc_audio_rpmh_stream_hold(bool hold);
+int tb376fc_audio_rpmh_mic_hold(bool hold);
+
+static inline bool tb376fc_audio_rpmh_guard_should_wake(
+    uint32_t remaining_refcount,
+    uint32_t panel_on,
+    bool revoted) {
+    return revoted || (remaining_refcount == 0u && panel_on == 0u);
+}
 
 #ifdef __cplusplus
 }

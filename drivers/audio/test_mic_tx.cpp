@@ -1270,6 +1270,57 @@ static void testPrmStatusValidationAndCoreVoteLifecycle() {
     }
 }
 
+static void testMicRpmhStreamHoldLifecycle() {
+    /* 9a. Exhaustive predicate truth table for tb376fc_mic_should_hold_rpmh() */
+    assert(!tb376fc_mic_should_hold_rpmh(false, false, 0u));
+    assert(tb376fc_mic_should_hold_rpmh(true,  false, 0u));
+    assert(tb376fc_mic_should_hold_rpmh(false, true,  0u));
+    assert(tb376fc_mic_should_hold_rpmh(true,  true,  4u));
+    assert(tb376fc_mic_should_hold_rpmh(false, false, 1u));
+    assert(tb376fc_mic_should_hold_rpmh(false, false, TB376FC_MIC_PREPOST_SLOTS));
+
+    /* 9b. End-to-end start -> capture -> stop -> in-flight drain -> release & indefinite park parity */
+    std::vector<uint8_t> dmaRing(TB376FC_MIC_DMA_RING_BYTES, 0u);
+    MockAdspTx adsp;
+    adsp.dmaMem = dmaRing.data();
+    adsp.dmaMemBytes = static_cast<uint32_t>(dmaRing.size());
+    adsp.use8BytePrmRsp = true;
+    const Tb376fcMicGprOps gops = adsp.makeOps();
+
+    Tb376fcMicSpfSession sess{};
+    assert(tb376fc_mic_spf_session_init(&sess, &gops, TB376FC_MIC_ROUTE_RXTX_TX3_STEREO,
+                                        TB376FC_MIC_FMT_S32_LE_2CH) == TB376FC_MIC_OK);
+    assert(tb376fc_mic_spf_session_open_and_start(&sess, 0x20000000u, TB376FC_MIC_DMA_RING_BYTES, 8u, 0u) ==
+           TB376FC_MIC_OK);
+
+    bool wanted = true;
+    bool liveActive = true;
+    uint32_t inFlight = 0u;
+    for (uint32_t k = 0u; k < TB376FC_MIC_PREPOST_SLOTS; ++k) {
+        assert(tb376fc_mic_spf_session_post_rx_buf(
+                   &sess, k * TB376FC_MIC_PERIOD_BYTES_S32, TB376FC_MIC_PERIOD_BYTES_S32, nullptr) ==
+               TB376FC_MIC_OK);
+        inFlight += 1u;
+    }
+    assert(tb376fc_mic_should_hold_rpmh(wanted, liveActive, inFlight));
+
+    /* stopIO arrives: liveActive clears, but hold MUST stay asserted while 4 slots drain! */
+    wanted = false;
+    liveActive = false;
+    for (uint32_t d = 0u; d < TB376FC_MIC_PREPOST_SLOTS; ++d) {
+        assert(tb376fc_mic_should_hold_rpmh(wanted, liveActive, inFlight));
+        assert(tb376fc_a1_mic_should_park_indefinite(TB376FC_A1_TIER_T1_POLL_VPU_AHIT, 0u, inFlight) == 0);
+        Tb376fcMicRdDoneInfo done{};
+        bool got = false;
+        assert(tb376fc_mic_spf_session_poll_rx_done(&sess, &done, &got) == TB376FC_MIC_OK && got);
+        inFlight -= 1u;
+    }
+    assert(inFlight == 0u);
+    assert(!tb376fc_mic_should_hold_rpmh(wanted, liveActive, inFlight));
+    assert(tb376fc_a1_mic_should_park_indefinite(TB376FC_A1_TIER_T1_POLL_VPU_AHIT, 0u, inFlight) == 1);
+    assert(tb376fc_mic_spf_session_stop_and_close(&sess, 8u, 0u) == TB376FC_MIC_OK);
+}
+
 }  // namespace
 
 extern "C" void tb376fc_rpmh_drv2_lock(void) {
@@ -1291,11 +1342,12 @@ int main() {
     testMicRingConfigChangeAndBounds();
     testDmaErrorSlotRetirementAndS2IdlePark();
     testPrmStatusValidationAndCoreVoteLifecycle();
+    testMicRpmhStreamHoldLifecycle();
     std::printf(
-        "PASS [test_mic_tx]: 8/8 suites PASS (WCD939x/SWR2/VA-TX + 0 speaker touches, "
+        "PASS [test_mic_tx]: 9/9 suites PASS (WCD939x/SWR2/VA-TX + 0 speaker touches, "
         "GPR/SPF TX CODEC_DMA_SOURCE->RD_SH_MEM_EP, DMA->IOAudio2 ring/stats/24MHz-PLL, "
         "forbidden-PA & adversarial corrupted GPR/DMA, 3x1-cmd VOLT->MODE->ENABLE VRM, "
         "ring PerformConfigChange & bounds, DMA-error slot retirement + S2Idle park, "
-        "PRM status validation + 3 core vote release/rollback)\n");
+        "PRM status validation + 3 core vote release/rollback, RPMh stream-hold lifecycle)\n");
     return 0;
 }

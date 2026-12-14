@@ -638,6 +638,8 @@ extern "C" int tb376fc_audio_aw_power_on_step(
             rc = awWriteSysctrlFast(&bus, state, c, bits);
             if (rc != TB376FC_AUDIO_OK) { odEnd(&bus); return rc; }
             state->regs_written += 1u;
+            state->powered_on = true;
+            state->muted = true;
         }
         state->powered_on = true;
         state->muted = true;
@@ -758,6 +760,8 @@ extern "C" int tb376fc_audio_aw_power_on_step_paced(
             rc = awWriteSysctrlFast(&bus, state, c, bits);
             if (rc != TB376FC_AUDIO_OK) { odEnd(&bus); return rc; }
             state->regs_written += 1u;
+            state->powered_on = true;
+            state->muted = true;
             c = awNextVerifiedChannel(state->verified_mask, c + 1u);
         }
         if (c < TB376FC_AUDIO_AW_CHANNELS) {
@@ -924,7 +928,12 @@ extern "C" int tb376fc_audio_aw_set_stream_active(
         uint32_t waitUs = 0u;
         for (uint32_t iter = 0u; iter < 32u && phase < TB376FC_AUDIO_AW_UNMUTE_DONE; ++iter) {
             const int rc = tb376fc_audio_aw_power_on_step(ops, state, volume_pct, &phase, &tries, &waitUs);
-            if (rc != TB376FC_AUDIO_OK) return rc;
+            if (rc != TB376FC_AUDIO_OK) {
+                if (state->powered_on) {
+                    (void)tb376fc_audio_aw_set_stream_active(ops, state, false, 0u);
+                }
+                return rc;
+            }
             if (waitUs > 0u) {
                 hwUdelay(ops, waitUs);
             }
@@ -942,20 +951,31 @@ extern "C" int tb376fc_audio_aw_set_stream_active(
 
     // Pop-free shutdown matching stock aw882xx_device_stop():
     // assert ULS_HMUTE (0xf250) -> assert HMUTE|ULS_HMUTE (0xf350) -> settle -> AMPPD|PWDN (0xf353) -> clear SYSINT!
+    // Continue across remaining channels on a single-chip I2C error so healthy amps never stay out of PWDN.
+    int firstErr = TB376FC_AUDIO_OK;
     for (uint32_t c = 0u; c < TB376FC_AUDIO_AW_CHANNELS; ++c) {
         if ((state->verified_mask & (1u << c)) == 0u) continue;
         rc = awWriteSysctrlFast(&bus, state, c, TB376FC_AUDIO_AW_SYSCTRL_ULS_HMUTE);
-        if (rc != TB376FC_AUDIO_OK) { odEnd(&bus); return rc; }
+        if (rc != TB376FC_AUDIO_OK) {
+            if (firstErr == TB376FC_AUDIO_OK) firstErr = rc;
+            continue;
+        }
         state->regs_written += 1u;
         rc = awWriteSysctrlFast(&bus, state, c, TB376FC_AUDIO_AW_SYSCTRL_MUTE_MASK);
-        if (rc != TB376FC_AUDIO_OK) { odEnd(&bus); return rc; }
+        if (rc != TB376FC_AUDIO_OK) {
+            if (firstErr == TB376FC_AUDIO_OK) firstErr = rc;
+            continue;
+        }
         state->regs_written += 1u;
     }
     hwUdelay(ops, 3000u);
     for (uint32_t c = 0u; c < TB376FC_AUDIO_AW_CHANNELS; ++c) {
         if ((state->verified_mask & (1u << c)) == 0u) continue;
         rc = awWriteSysctrlFast(&bus, state, c, TB376FC_AUDIO_AW_SYSCTRL_SAFE_MUTE);
-        if (rc != TB376FC_AUDIO_OK) { odEnd(&bus); return rc; }
+        if (rc != TB376FC_AUDIO_OK) {
+            if (firstErr == TB376FC_AUDIO_OK) firstErr = rc;
+            continue;
+        }
         state->regs_written += 1u;
         if (!state->hw_mute_locked) {
             uint16_t dummyInt = 0u;
@@ -966,7 +986,7 @@ extern "C" int tb376fc_audio_aw_set_stream_active(
     state->muted = true;
 
     odEnd(&bus);
-    return TB376FC_AUDIO_OK;
+    return firstErr;
 }
 
 extern "C" int tb376fc_audio_aw_set_mute(

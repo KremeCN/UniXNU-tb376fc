@@ -64,6 +64,7 @@ struct MockAwQuadBus {
     uint32_t boostLockAfterReads[4];
     uint16_t sysctrlLog[4][16];
     uint32_t sysctrlLogCnt[4];
+    uint8_t failWriteChMask;
 
     static int addrToCh(uint8_t addr7) {
         switch (addr7) {
@@ -110,6 +111,9 @@ static int mockI2cWrite16(void *ctx, uint8_t addr7, uint8_t reg, uint16_t val) {
     auto *b = static_cast<MockAwQuadBus *>(ctx);
     const int ch = MockAwQuadBus::addrToCh(addr7);
     if (!b || ch < 0 || reg >= 128u) return -1;
+    if ((b->failWriteChMask & static_cast<uint8_t>(1u << ch)) != 0u) {
+        return TB376FC_AUDIO_ERR_I2C_NACK;
+    }
     b->writeCount += 1u;
     b->regs[ch][reg] = val;
     if (reg == TB376FC_AUDIO_AW_REG_SYSCTRL && b->sysctrlLogCnt[ch] < 16u) {
@@ -2801,6 +2805,166 @@ static void suite18_spf_resume_flush_and_fallback_sg_guards(void) {
     }
 }
 
+// ============================================================================
+// Suite 19: Partial AW88461 PWDN Cleanup, Idle SPF Quiesce & Mic+DP RPMh Hold
+// ============================================================================
+static void suite19_aw_partial_pwdn_idle_spf_and_mic_rpmh(void) {
+    // 19A. Mid-Phase-1 stopIO after only chip 0 clears PWDN (0xf352):
+    //      powered_on MUST be true immediately so stopIO/safety-net returns chip 0 to 0xf353!
+    {
+        MockAwQuadBus bus{};
+        Tb376fcAudioHwOps ops{};
+        Tb376fcAudioAwState aw{};
+        initMockAwQuad(&bus, &ops, &aw, false);
+        uint32_t phase = TB376FC_AUDIO_AW_UNMUTE_IDLE;
+        uint32_t tries = 0u, substep = 0u, waitUs = 0u;
+
+        CHECK(!aw.powered_on && aw.muted);
+        CHECK(tb376fc_audio_aw_power_on_step_paced(
+                  &ops, &aw, 98u, &phase, &tries, &substep, &waitUs) == TB376FC_AUDIO_OK);
+        CHECK(phase == TB376FC_AUDIO_AW_UNMUTE_IDLE && substep == 1u);
+        CHECK(bus.regs[0][TB376FC_AUDIO_AW_REG_SYSCTRL] == 0xf352u);
+        CHECK(bus.regs[1][TB376FC_AUDIO_AW_REG_SYSCTRL] == 0xf353u);
+        CHECK(aw.powered_on && aw.muted);
+        CHECK(tb376fc_audio_idle_needs_aw_mute(false, false, false, aw.powered_on));
+
+        /* Aborting immediately returns ALL verified chips back to 0xf353 idle! */
+        CHECK(tb376fc_audio_aw_set_stream_active(&ops, &aw, false, 0u) == TB376FC_AUDIO_OK);
+        CHECK(!aw.powered_on && aw.muted);
+        for (uint32_t c = 0u; c < 4u; ++c) {
+            CHECK(bus.regs[c][TB376FC_AUDIO_AW_REG_SYSCTRL] == 0xf353u);
+        }
+        CHECK(!tb376fc_audio_idle_needs_aw_mute(false, false, false, aw.powered_on));
+    }
+
+    // 19B. I2C NACK on chip 2 during paced Phase 1 + best-effort shutdown of healthy chips 0, 1, 3
+    {
+        MockAwQuadBus bus{};
+        Tb376fcAudioHwOps ops{};
+        Tb376fcAudioAwState aw{};
+        initMockAwQuad(&bus, &ops, &aw, false);
+        bus.failWriteChMask = static_cast<uint8_t>(1u << 2);
+        uint32_t phase = TB376FC_AUDIO_AW_UNMUTE_IDLE;
+        uint32_t tries = 0u, substep = 0u, waitUs = 0u;
+
+        CHECK(tb376fc_audio_aw_power_on_step_paced(
+                  &ops, &aw, 98u, &phase, &tries, &substep, &waitUs) == TB376FC_AUDIO_OK);
+        CHECK(tb376fc_audio_aw_power_on_step_paced(
+                  &ops, &aw, 98u, &phase, &tries, &substep, &waitUs) == TB376FC_AUDIO_OK);
+        CHECK(aw.powered_on && bus.regs[0][TB376FC_AUDIO_AW_REG_SYSCTRL] == 0xf352u &&
+              bus.regs[1][TB376FC_AUDIO_AW_REG_SYSCTRL] == 0xf352u);
+        /* Chip 2 NACKs during Phase 1 -> aw.powered_on remains true! */
+        CHECK(tb376fc_audio_aw_power_on_step_paced(
+                  &ops, &aw, 98u, &phase, &tries, &substep, &waitUs) != TB376FC_AUDIO_OK);
+        CHECK(aw.powered_on);
+
+        /* Disable continues past NACKing chip 2 so healthy chips 0, 1, 3 ALL return to 0xf353! */
+        CHECK(tb376fc_audio_aw_set_stream_active(&ops, &aw, false, 0u) != TB376FC_AUDIO_OK);
+        CHECK(!aw.powered_on && aw.muted);
+        CHECK(bus.regs[0][TB376FC_AUDIO_AW_REG_SYSCTRL] == 0xf353u);
+        CHECK(bus.regs[1][TB376FC_AUDIO_AW_REG_SYSCTRL] == 0xf353u);
+        CHECK(bus.regs[3][TB376FC_AUDIO_AW_REG_SYSCTRL] == 0xf353u);
+
+        /* Non-paced enable with chip 2 NACK also rolls healthy chips 0 & 1 back to 0xf353! */
+        CHECK(tb376fc_audio_aw_set_stream_active(&ops, &aw, true, 92u) != TB376FC_AUDIO_OK);
+        CHECK(!aw.powered_on && aw.muted);
+        CHECK(bus.regs[0][TB376FC_AUDIO_AW_REG_SYSCTRL] == 0xf353u);
+        CHECK(bus.regs[1][TB376FC_AUDIO_AW_REG_SYSCTRL] == 0xf353u);
+    }
+
+    // 19C. Idle SPF quiesce safety-net predicate & end-to-end quiesce (including hwMuted == true!)
+    {
+        CHECK(tb376fc_audio_idle_needs_spf_quiesce(false, true, TB376FC_AUDIO_SPF_STARTED, 0u, false));
+        CHECK(!tb376fc_audio_idle_needs_spf_quiesce(false, true, TB376FC_AUDIO_SPF_STARTED, 0u, true));
+        CHECK(!tb376fc_audio_idle_needs_spf_quiesce(false, true, TB376FC_AUDIO_SPF_STARTED, 1u, false));
+        CHECK(!tb376fc_audio_idle_needs_spf_quiesce(false, true, TB376FC_AUDIO_SPF_STOPPED, 0u, false));
+        CHECK(!tb376fc_audio_idle_needs_spf_quiesce(true,  true, TB376FC_AUDIO_SPF_STARTED, 0u, false));
+        CHECK(!tb376fc_audio_idle_needs_spf_quiesce(false, false, TB376FC_AUDIO_SPF_STARTED, 0u, false));
+
+        /* End-to-end: aborted stopIO->startIO->stopIO leaves SPF STARTED (graph_quiesced == 0) */
+        auto loop = std::make_unique<MockAdspGlinkLoop>();
+        loop->init();
+        Tb376fcAudioSpfSession sess{};
+        CHECK(tb376fc_audio_spf_session_init(&sess, &loop->host, &loop->hostOps, loop->hostLcid) == TB376FC_AUDIO_OK);
+        sess.state = TB376FC_AUDIO_SPF_STARTED;
+        sess.mem_map_handle = 0x1001u;
+        sess.dma_iova32 = 0x00100000ull;
+        sess.dma_bytes = TB376FC_AUDIO_DEFAULT_DMA_BYTES;
+        sess.shm_offset_mode = true;
+        Tb376fcAudioSpfDiag diag{};
+        tb376fc_audio_spf_diag_init(&diag);
+        tb376fc_audio_spf_set_diag(&sess, &diag);
+
+        bool idleQuiesceTried = false;
+        CHECK(tb376fc_audio_idle_needs_spf_quiesce(false, true, sess.state, diag.graph_quiesced, idleQuiesceTried));
+        CHECK(tb376fc_audio_spf_stream_quiesce(&sess, &diag, 64u, 10u) == TB376FC_AUDIO_OK);
+        idleQuiesceTried = true;
+        CHECK(sess.state == TB376FC_AUDIO_SPF_STOPPED && diag.graph_quiesced == 1u);
+        CHECK(!tb376fc_audio_idle_needs_spf_quiesce(false, true, sess.state, diag.graph_quiesced, idleQuiesceTried));
+        tb376fc_audio_spf_set_diag(nullptr, nullptr);
+    }
+
+    // 19D. Screen-off Mic TX + DP Audio concurrent RPMh holds & 500 Hz wake-storm suppression
+    {
+        Tb376fcAudioRpmhRefcount ref{};
+        tb376fc_t4_audio_rpmh_init(&ref, 0u, 200u);
+        tb376fc_t4_audio_rpmh_note_boot_voted(&ref, 0u, 1000ull);
+        Tb376fcAudioRpmhEnv env{ 4u, 0u, TB376FC_T4_S2IDLE_STATE_SLEEP, 0u, 0u, 0u, 2000ull };
+        Tb376fcT4RpmhCmd cmds[TB376FC_T4_AUDIO_RPMH_BATCH_LEN]{};
+        uint32_t nCmds = 0u, needRev = 0u;
+
+        /* Acquire dedicated Mic stream hold while screen is off (refcount 0 -> 1) */
+        CHECK(tb376fc_t4_audio_rpmh_acquire(&ref, env.now_ms, &needRev, cmds, &nCmds) == 1);
+        CHECK(ref.refcount == 1u && needRev == 0u);
+        CHECK(tb376fc_t4_audio_cx_collapse_allowed(&env, ref.refcount) == 0u);
+
+        /* 100 transient GPR AudioHwAndRpmhGuard calls while Mic holds ref:
+         * ZERO spurious wakeAudioWorker() triggers and ZERO S2Idle drops even across 5 seconds! */
+        uint32_t spuriousWakes = 0u;
+        for (uint32_t i = 0u; i < 100u; ++i) {
+            const uint64_t t = 2000ull + static_cast<uint64_t>(i) * 50ull;
+            CHECK(tb376fc_t4_audio_rpmh_acquire(&ref, t, &needRev, cmds, &nCmds) == 1);
+            CHECK(ref.refcount == 2u && needRev == 0u);
+            CHECK(tb376fc_t4_audio_rpmh_release(&ref, t) == 1);
+            CHECK(ref.refcount == 1u);
+            if (tb376fc_audio_rpmh_guard_should_wake(ref.refcount, env.panel_on, false)) {
+                spuriousWakes += 1u;
+            }
+            env.now_ms = t;
+            CHECK(tb376fc_t4_audio_rpmh_poll_sleep(&ref, &env, cmds, &nCmds) == TB376FC_T4_RPMH_ACTION_NONE);
+        }
+        CHECK(spuriousWakes == 0u && ref.voted_active == 1u);
+
+        /* Concurrent DP Audio hold (refcount 1 -> 2), then DP releases (2 -> 1): Mic still protects rails! */
+        CHECK(tb376fc_t4_audio_rpmh_acquire(&ref, 7000ull, &needRev, cmds, &nCmds) == 1);
+        CHECK(ref.refcount == 2u);
+        CHECK(tb376fc_t4_audio_rpmh_release(&ref, 7100ull) == 1);
+        CHECK(ref.refcount == 1u);
+        CHECK(!tb376fc_audio_rpmh_guard_should_wake(ref.refcount, 0u, false));
+        CHECK(tb376fc_t4_audio_cx_collapse_allowed(&env, ref.refcount) == 0u);
+
+        /* Mic stops & releases hold (1 -> 0): wakes audioWorkerThread ONCE, then drops cleanly after 200 ms! */
+        CHECK(tb376fc_t4_audio_rpmh_release(&ref, 7200ull) == 1);
+        CHECK(ref.refcount == 0u);
+        CHECK(tb376fc_audio_rpmh_guard_should_wake(ref.refcount, 0u, false));
+        CHECK(!tb376fc_audio_rpmh_guard_should_wake(ref.refcount, 1u, false)); /* panel ON needs no wake */
+        env.now_ms = 7200ull;
+        CHECK(tb376fc_t4_audio_rpmh_poll_sleep(&ref, &env, cmds, &nCmds) == TB376FC_T4_RPMH_ACTION_NONE);
+        env.now_ms = 7450ull;
+        CHECK(tb376fc_t4_audio_rpmh_poll_sleep(&ref, &env, cmds, &nCmds) == TB376FC_T4_RPMH_ACTION_DROP);
+        tb376fc_t4_audio_rpmh_commit_drop(&ref, 1);
+        CHECK(ref.voted_active == 0u);
+
+        /* Mic starts while rails are dropped: acquire requests revote -> wakes audioWorkerThread once! */
+        CHECK(tb376fc_t4_audio_rpmh_acquire(&ref, 8000ull, &needRev, cmds, &nCmds) == 1);
+        CHECK(needRev == 1u && nCmds == TB376FC_T4_AUDIO_RPMH_BATCH_LEN);
+        tb376fc_t4_audio_rpmh_commit_revote(&ref, 1);
+        CHECK(tb376fc_audio_rpmh_guard_should_wake(ref.refcount, 0u, true));
+        CHECK(tb376fc_t4_audio_rpmh_release(&ref, 8100ull) == 1);
+        CHECK(ref.refcount == 0u);
+    }
+}
+
 int main(void) {
     suite1_aud_sleep_01_backoff_and_wake();
     suite2_aud_ramp_01_all4_sysst_and_hw_mute();
@@ -2820,12 +2984,13 @@ int main(void) {
     suite16_wifi_stage1_event_stagger();
     suite17_spf_get_state_timeout_retry();
     suite18_spf_resume_flush_and_fallback_sg_guards();
+    suite19_aw_partial_pwdn_idle_spf_and_mic_rpmh();
     std::printf(
-        "[tb376fc-audio-test] PASS: 18/18 suites (%u assertions) — AUD-SLEEP-01, AUD-RAMP-01, "
+        "[tb376fc-audio-test] PASS: 19/19 suites (%u assertions) — AUD-SLEEP-01, AUD-RAMP-01, "
         "AUD-POP-01, ch_nz[4]/tdm_nz[4], AUD-ORIENT-01, AUD-ZT-01, v8 trace, "
         "v9 paced AW88461/AUDT tap, v10 SPF EOS/STOP/FLUSH/RESUME + DONE_V2 + AW88461 diag, "
         "3-way DP GPR demux + RPMh hold, Wi-Fi WLFW event stagger, SPF timeout retry, "
-        "SPF resume mute/flush/single-SG fallback guards\n",
+        "SPF resume mute/flush/single-SG fallback guards, partial AW PWDN + idle SPF + Mic RPMh hold\n",
         static_cast<unsigned>(gChecks));
     return 0;
 }

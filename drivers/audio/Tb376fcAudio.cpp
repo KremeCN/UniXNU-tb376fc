@@ -111,6 +111,7 @@ struct AudioRuntime {
     Tb376fcAudioRpmhRefcount rpmhRef;
     bool rpmhStreamHeld;
     bool dpRpmhHeld;
+    bool micRpmhHeld;
     AudioContigBuf smmuPool;
     AudioContigBuf dmaBuf;
     Tb376fcAudioHwOps hwOps;
@@ -860,9 +861,8 @@ struct AudioHwAndRpmhGuard {
             bool wakeAfter = revoted;
             if (held) {
                 audioRpmhReleaseLocked(rt);
-                if (rt->rpmhRef.refcount == 0u && audioReadPanelOn() == 0u) {
-                    wakeAfter = true;
-                }
+                wakeAfter = tb376fc_audio_rpmh_guard_should_wake(
+                    rt->rpmhRef.refcount, audioReadPanelOn(), revoted);
             }
             IOLockUnlock(rt->hwLock);
             if (wakeAfter) {
@@ -2279,6 +2279,7 @@ static void audioWorkerThread(void *, wait_result_t) {
     tb376fc_audio_matrix_init(&gAudioRt.mat, gAudioRt.spk4Enabled ? 1u : 0u, audioReadImuOrient());
     tb376fc_t4_audio_rpmh_init(&gAudioRt.rpmhRef, wifiArg, TB376FC_T4_AUDIO_RPMH_IDLE_HOLD_MS);
     gAudioRt.rpmhStreamHeld = false;
+    gAudioRt.micRpmhHeld = false;
     syncAudioT4Telemetry(&gAudioRt);
     const bool hwMuted = (hwMuteArg != 0u);
     __atomic_store_n(&gAudioRt.hwMuteLock, hwMuted, __ATOMIC_RELEASE);
@@ -2339,6 +2340,7 @@ static void audioWorkerThread(void *, wait_result_t) {
         TB376FC_AUDIO_DMA_PERIOD_SLOTS, TB376FC_AUDIO_PERIOD_FRAMES);
     workerPump.next_slot = gAudioRt.dmaPeriodSlot;
     bool liveActive = false;
+    bool idleSpfQuiesceTried = false;
     uint64_t activeSeed = 0ull;
     uint32_t awUnmutePhase = TB376FC_AUDIO_AW_UNMUTE_IDLE;
     uint32_t awUnmuteTries = 0u;
@@ -2475,6 +2477,7 @@ static void audioWorkerThread(void *, wait_result_t) {
                         IOLockLock(gAudioRt.hwLock);
                         if (!__atomic_load_n(&gAudioRt.engineWanted, __ATOMIC_ACQUIRE)) {
                             (void)tb376fc_audio_spf_stream_quiesce(&gAudioRt.spf, &gAudioRt.spfDiag, 250u, 200u);
+                            idleSpfQuiesceTried = true;
                         }
                         IOLockUnlock(gAudioRt.hwLock);
                     }
@@ -2544,16 +2547,38 @@ static void audioWorkerThread(void *, wait_result_t) {
                     IOLockUnlock(gAudioRt.hwLock);
                 }
                 if (restartAborted) {
+                    idleSpfQuiesceTried = false;
                     continue;
                 }
-            } else if (!hwMuted && !gAudioRt.noPasFallback && (gAudioRt.streamHwOn || gAudioRt.awState.powered_on)) {
+            } else if (tb376fc_audio_idle_needs_aw_mute(
+                           gAudioRt.noPasFallback, hwMuted,
+                           gAudioRt.streamHwOn, gAudioRt.awState.powered_on) ||
+                       tb376fc_audio_idle_needs_spf_quiesce(
+                           gAudioRt.noPasFallback, gAudioRt.spfQuiesceEnabled,
+                           gAudioRt.spf.state, gAudioRt.spfDiag.graph_quiesced,
+                           idleSpfQuiesceTried)) {
                 /* Safety net: if a prior aborted stopIO->startIO was immediately cancelled by a
-                 * second stopIO before !liveActive ran, guarantee AW88461 returns to 0xf353 idle! */
+                 * second stopIO before !liveActive ran, guarantee both AW88461 returns to 0xf353
+                 * idle and Speaker SPF quiesces cleanly before S2Idle! */
                 IOLockLock(gAudioRt.hwLock);
-                if (!__atomic_load_n(&gAudioRt.engineWanted, __ATOMIC_ACQUIRE) &&
-                    (gAudioRt.streamHwOn || gAudioRt.awState.powered_on)) {
-                    (void)tb376fc_audio_aw_set_stream_active(&gAudioRt.hwOps, &gAudioRt.awState, false, 0u);
-                    gAudioRt.streamHwOn = false;
+                if (!__atomic_load_n(&gAudioRt.engineWanted, __ATOMIC_ACQUIRE)) {
+                    if (tb376fc_audio_idle_needs_aw_mute(
+                            gAudioRt.noPasFallback, hwMuted,
+                            gAudioRt.streamHwOn, gAudioRt.awState.powered_on)) {
+                        (void)tb376fc_audio_aw_set_stream_active(&gAudioRt.hwOps, &gAudioRt.awState, false, 0u);
+                        gAudioRt.streamHwOn = false;
+                    }
+                    if (tb376fc_audio_idle_needs_spf_quiesce(
+                            gAudioRt.noPasFallback, gAudioRt.spfQuiesceEnabled,
+                            gAudioRt.spf.state, gAudioRt.spfDiag.graph_quiesced,
+                            idleSpfQuiesceTried)) {
+                        const bool qHeld = audioRpmhAcquireLocked(&gAudioRt);
+                        (void)tb376fc_audio_spf_stream_quiesce(&gAudioRt.spf, &gAudioRt.spfDiag, 250u, 200u);
+                        idleSpfQuiesceTried = true;
+                        if (qHeld) {
+                            audioRpmhReleaseLocked(&gAudioRt);
+                        }
+                    }
                 }
                 IOLockUnlock(gAudioRt.hwLock);
             }
@@ -2615,6 +2640,7 @@ static void audioWorkerThread(void *, wait_result_t) {
         }
 
         if (!liveActive) {
+            idleSpfQuiesceTried = false;
             /* Fresh startIO transition: reset ring cursor, crystal-locked PLL, limiter ramp, and prime
              * SPF with constant 60 ms silent periods WITHOUT advancing hwReadCursor so hwReadCursor
              * stays strictly 1:1 locked to ZeroTimeStamp (hwPlayed) on BOTH cold start & rapid restart! */
@@ -3022,6 +3048,9 @@ static void audioWorkerThread(void *, wait_result_t) {
                 &gAudioRt.hwOps, &gAudioRt.awState, TB376FC_AUDIO_HW_FIXED_VOL_PCT,
                 &awUnmutePhase, &awUnmuteTries, &awUnmuteSubstep, &waitUs);
             if (awRc != TB376FC_AUDIO_OK) {
+                if (gAudioRt.awState.powered_on) {
+                    (void)tb376fc_audio_aw_set_stream_active(&gAudioRt.hwOps, &gAudioRt.awState, false, 0u);
+                }
                 awUnmutePhase = TB376FC_AUDIO_AW_UNMUTE_DONE;
                 awUnmuteSubstep = 0u;
                 gAudioRt.streamHwOn = false;
@@ -3118,7 +3147,7 @@ static void audioWorkerThread(void *, wait_result_t) {
                         : TB376FC_AUDIO_PUMP_POLL_MS);
         }
     }
-    if ((gAudioRt.rpmhStreamHeld || gAudioRt.dpRpmhHeld) && gAudioRt.hwLock) {
+    if ((gAudioRt.rpmhStreamHeld || gAudioRt.dpRpmhHeld || gAudioRt.micRpmhHeld) && gAudioRt.hwLock) {
         IOLockLock(gAudioRt.hwLock);
         if (gAudioRt.rpmhStreamHeld) {
             audioRpmhReleaseLocked(&gAudioRt);
@@ -3127,6 +3156,10 @@ static void audioWorkerThread(void *, wait_result_t) {
         if (gAudioRt.dpRpmhHeld) {
             audioRpmhReleaseLocked(&gAudioRt);
             gAudioRt.dpRpmhHeld = false;
+        }
+        if (gAudioRt.micRpmhHeld) {
+            audioRpmhReleaseLocked(&gAudioRt);
+            gAudioRt.micRpmhHeld = false;
         }
         IOLockUnlock(gAudioRt.hwLock);
     }
@@ -3277,7 +3310,8 @@ extern "C" int tb376fc_audio_gpr_dp_recv(void *out_buf, uint32_t out_cap, uint32
         TB376FC_AUDIO_GPR_DP_SENTINEL_LCID, 0u, out_buf, out_cap, out_len);
 }
 
-extern "C" int tb376fc_audio_rpmh_stream_hold(bool hold) {
+static int audioRpmhExternalHold(bool *slotHeld, bool hold) {
+    if (!slotHeld) return TB376FC_AUDIO_ERR_ARG;
     if (!tb376fc_audio_glink_is_ready()) {
         return hold ? TB376FC_AUDIO_ERR_NOT_READY : TB376FC_AUDIO_OK;
     }
@@ -3285,25 +3319,32 @@ extern "C" int tb376fc_audio_rpmh_stream_hold(bool hold) {
     bool wakeAfter = false;
     IOLockLock(gAudioRt.hwLock);
     if (hold) {
-        if (!gAudioRt.dpRpmhHeld) {
-            gAudioRt.dpRpmhHeld = audioRpmhAcquireLocked(&gAudioRt, &revoted);
+        if (!*slotHeld) {
+            *slotHeld = audioRpmhAcquireLocked(&gAudioRt, &revoted);
             if (revoted) {
                 wakeAfter = true;
             }
         }
-    } else if (gAudioRt.dpRpmhHeld) {
+    } else if (*slotHeld) {
         audioRpmhReleaseLocked(&gAudioRt);
-        gAudioRt.dpRpmhHeld = false;
-        if (gAudioRt.rpmhRef.refcount == 0u && audioReadPanelOn() == 0u) {
-            wakeAfter = true;
-        }
+        *slotHeld = false;
+        wakeAfter = tb376fc_audio_rpmh_guard_should_wake(
+            gAudioRt.rpmhRef.refcount, audioReadPanelOn(), false);
     }
-    const bool nowHeld = gAudioRt.dpRpmhHeld;
+    const bool nowHeld = *slotHeld;
     IOLockUnlock(gAudioRt.hwLock);
     if (wakeAfter) {
         wakeAudioWorker();
     }
     return (hold && !nowHeld) ? TB376FC_AUDIO_ERR_NOT_READY : TB376FC_AUDIO_OK;
+}
+
+extern "C" int tb376fc_audio_rpmh_stream_hold(bool hold) {
+    return audioRpmhExternalHold(&gAudioRt.dpRpmhHeld, hold);
+}
+
+extern "C" int tb376fc_audio_rpmh_mic_hold(bool hold) {
+    return audioRpmhExternalHold(&gAudioRt.micRpmhHeld, hold);
 }
 
 extern "C" int tb376fc_audio_lpass_smmu_map_dma(
@@ -3649,6 +3690,9 @@ extern "C" int tb376fc_audio_gpr_dp_recv(void *, uint32_t, uint32_t *out_len) {
     return TB376FC_AUDIO_ERR_DISABLED;
 }
 extern "C" int tb376fc_audio_rpmh_stream_hold(bool) {
+    return TB376FC_AUDIO_ERR_DISABLED;
+}
+extern "C" int tb376fc_audio_rpmh_mic_hold(bool) {
     return TB376FC_AUDIO_ERR_DISABLED;
 }
 extern "C" int tb376fc_audio_lpass_smmu_map_dma(uint64_t, uint32_t, uint32_t *out_iova) {
