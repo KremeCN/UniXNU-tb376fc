@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Host C++17 ASan+UBSan Unit Test Suite (15 Suites) for Active Stylus (Lenovo AP501U / NT36536).
 #include "Tb376fcStylus.h"
+#include "Tb376fcTddiLpwg.h"
 #include "Tb376fcTouchFilter.h"
 
 #include <cassert>
@@ -165,6 +166,8 @@ struct MockHostCmdBus {
     uint32_t pollsUntilZero{3U};
     uint32_t readCount{0U};
     uint32_t delayUsTotal{0U};
+    uint32_t yieldSleepCalls{0U};
+    uint32_t spinOnlyCalls{0U};
     uint8_t pendingVal{0x7BU};
     int failWrite{0};
     int failRead{0};
@@ -190,7 +193,16 @@ static int mockRead8(void *ctx, uint32_t addr, uint8_t *outVal) {
 }
 
 static void mockDelayUs(void *ctx, uint32_t us) {
-    static_cast<MockHostCmdBus *>(ctx)->delayUsTotal += us;
+    auto *b = static_cast<MockHostCmdBus *>(ctx);
+    b->delayUsTotal += us;
+    uint32_t sleepMs = 0U;
+    uint32_t spinUs = 0U;
+    tb376fcStylusSplitDelayUs(us, &sleepMs, &spinUs);
+    if (sleepMs > 0U) {
+        b->yieldSleepCalls++;
+    } else if (spinUs > 0U) {
+        b->spinOnlyCalls++;
+    }
 }
 
 static void testSuite3HostCmdEncoderAndAck() {
@@ -217,11 +229,27 @@ static void testSuite3HostCmdEncoderAndAck() {
     assert(tb376fcStylusSendHostCmd(&busClob, mockWrite, mockRead8, mockDelayUs, cmd, n, &polls) == 0);
     assert(polls == 3U && busClob.writeCount == 3U);
 
-    // Timeout after 20 polls
+    // Timeout after 20 polls: every 1000 us poll splits into a yielding sleep (0 spin-only calls)
     MockHostCmdBus busTo{};
     busTo.pollsUntilZero = 99U;
     assert(tb376fcStylusSendHostCmd(&busTo, mockWrite, mockRead8, mockDelayUs, cmd, n, &polls) == -3);
     assert(polls == 20U && busTo.delayUsTotal == 20000U);
+    assert(busTo.yieldSleepCalls == 20U && busTo.spinOnlyCalls == 0U);
+
+    // Delay splitter edge cases (0 us, sub-ms spin, exact ms sleep, mixed sleep+spin, null out ptrs)
+    uint32_t sMs = 99U, sUs = 99U;
+    tb376fcStylusSplitDelayUs(0U, &sMs, &sUs);
+    assert(sMs == 0U && sUs == 0U);
+    tb376fcStylusSplitDelayUs(999U, &sMs, &sUs);
+    assert(sMs == 0U && sUs == 999U);
+    tb376fcStylusSplitDelayUs(TB376FC_STYLUS_HOST_CMD_ACK_POLL_US, &sMs, &sUs);
+    assert(sMs == 1U && sUs == 0U);
+    tb376fcStylusSplitDelayUs(2350U, &sMs, &sUs);
+    assert(sMs == 2U && sUs == 350U);
+    tb376fcStylusSplitDelayUs(1500U, nullptr, &sUs);
+    assert(sUs == 500U);
+    tb376fcStylusSplitDelayUs(1500U, &sMs, nullptr);
+    assert(sMs == 1U);
 
     // IO errors propagate cleanly
     MockHostCmdBus busErr{};
@@ -466,6 +494,16 @@ static void testSuite8BleGestureMapper() {
     assert(act.emitDoubleTap == 0U);
     tb376fcStylusBtnStepBle(&btn, &cfg, TB376FC_STYLUS_BLE_BIT_SINGLE, 1800ULL, &act);
     assert(act.emitDoubleTap == 1U);
+
+    // Display-awake gate: BLE clicks while display is asleep MUST be rejected (no S2Idle wake, no phantom wake gesture)
+    assert(tb376fcStylusShouldAcceptBleGesture(TB376FC_STYLUS_BLE_BIT_SINGLE, 0U) == 0U);
+    assert(tb376fcStylusShouldAcceptBleGesture(TB376FC_STYLUS_BLE_BIT_DOUBLE, 0U) == 0U);
+    assert(tb376fcStylusShouldAcceptBleGesture(TB376FC_STYLUS_BLE_BIT_LONG, 0U) == 0U);
+    assert(tb376fcStylusShouldAcceptBleGesture(0xFFU, 0U) == 0U);
+    assert(tb376fcStylusShouldAcceptBleGesture(0x00U, 1U) == 0U);
+    assert(tb376fcStylusShouldAcceptBleGesture(0xF0U, 1U) == 0U);
+    assert(tb376fcStylusShouldAcceptBleGesture(TB376FC_STYLUS_BLE_BIT_SINGLE, 1U) == 1U);
+    assert(tb376fcStylusShouldAcceptBleGesture(TB376FC_STYLUS_BLE_BIT_LONG, 1U) == 1U);
 }
 
 // Suite 9: Secondary SPI Barrel Button Fallback (250ms Debounce + Optional 350ms Squeeze Hold)
@@ -806,6 +844,23 @@ static void testSuite15DockSpiLockAndOrderingGate() {
     // 4. Permitted once awake, unsilenced, reinit complete, and >= 20ms post-init settle (or initMode=0 -> lastInitMs=0)
     assert(tb376fcStylusShouldDispatchDockSpi(1U, 1U, 1U, 1U, 0U, 0U, 0U, 1020ULL, 1000ULL) == 1U);
     assert(tb376fcStylusShouldDispatchDockSpi(1U, 1U, 1U, 1U, 0U, 0U, 0U, 500ULL, 0ULL) == 1U);
+
+    // 5. Async resume path: immediate tick after resume init (nowMs == lastInitMs) defers 7E cleanly without blocking
+    assert(tb376fcStylusShouldDispatchDockSpi(1U, 1U, 1U, 1U, 0U, 0U, 0U, 1000ULL, 1000ULL) == 0U);
+    assert(tb376fcStylusShouldDispatchDockSpi(1U, 1U, 1U, 1U, 0U, 0U, 0U, 1019ULL, 1000ULL) == 0U);
+    assert(tb376fcStylusShouldDispatchDockSpi(1U, 1U, 1U, 1U, 0U, 0U, 0U, 1020ULL, 1000ULL) == 1U);
+
+    // 6. Terminal ABI prologue mismatch fail-closed sync gate: stops 1 Hz IORegistry churn & preserves 0 Hz S2Idle
+    assert(tb376fcStylusIsSyncComplete(0U, 0U, 0U) == 0U);
+    assert(tb376fcStylusIsSyncComplete(0U, 0U, 1U) == 0U);
+    assert(tb376fcStylusIsSyncComplete(1U, 1U, 0U) == 0U);
+    assert(tb376fcStylusIsSyncComplete(1U, 1U, 1U) == 1U);
+    assert(tb376fcStylusIsSyncComplete(1U, 0U, 0U) == 1U);
+    assert(tb376fcStylusIsSyncComplete(1U, 0U, 1U) == 1U);
+    const bool needStylusSyncOnAbiMismatch = (tb376fcStylusIsSyncComplete(1U, 0U, 1U) == 0U);
+    assert(!needStylusSyncOnAbiMismatch);
+    assert(tb376fcTddiShouldSleepIndefinitely(
+        true, TB376FC_TDDI_STATE_DEEP_SLEEP, false, true, false, needStylusSyncOnAbiMismatch));
 }
 
 }  // namespace

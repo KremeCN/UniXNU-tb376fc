@@ -29,6 +29,7 @@
 #include <new>
 #endif
 
+#include "Tb376fcBenchGestures.h"
 #include "Tb376fcNovatekTouch.h"
 #include "Tb376fcNt36536Protocol.h"
 #include "Tb376fcQupGpiSpi.h"
@@ -119,8 +120,10 @@ volatile uint32_t tb376fc_stylus_docked = 0U;
 volatile uint32_t tb376fc_stylus_palm_suppressed = 0U;
 volatile uint32_t tb376fc_stylus_battery_pct = 0xFFFFFFFFU;
 volatile uint64_t tb376fc_stylus_last_activity_ns = 0ULL;
-// Weak fallback for ProMotion 120Hz boost flag (overridden when NativeLegacyDisplay is linked).
+// Weak fallback for ProMotion 120Hz boost flag & push wakeup (overridden when NativeLegacyDisplay is linked).
 __attribute__((weak)) volatile uint32_t tb376fc_promo_boost_req = 0U;
+__attribute__((weak)) volatile uint32_t tb376fc_dfps_active_hz = 120U;
+__attribute__((weak)) void tb376fc_promo_request_boost(void) {}
 extern volatile uint32_t tb376fc_hid2_hall_mask __attribute__((weak_import));
 extern uint32_t tb376fc_hid2_smart_cover_open_holdoff_active(void) __attribute__((weak_import));
 extern uint32_t tb376fc_display_wake_in_progress(void) __attribute__((weak_import));
@@ -147,9 +150,28 @@ __attribute__((weak)) bool tb376fc_fbcap_capture_now(uint32_t tag) {
     (void)tag; return false;
 }
 __attribute__((weak)) uint32_t tb376fc_fbcap_finalize(void) { return 0U; }
-// Weak fallbacks overridden by standby strong wake hooks (IMU-SENS-SLEEP-01).
+// Weak fallbacks overridden by standby/EPSS/PerfTrace strong hooks.
 __attribute__((weak)) void tb376fc_imu_notify_wake(void) {}
 __attribute__((weak)) void tb376fc_hid2_notify_wake(void) {}
+__attribute__((weak)) void tb376fc_epss_notify_touch_boost(uint32_t activeContacts) {
+    (void)activeContacts;
+}
+// Weak fallbacks for PerfTrace (overridden by libtb376fc_common.a Tb376fcPerfTrace.c when linked).
+__attribute__((weak)) uint32_t tb376fcPerfTraceEnabled(void) { return 0U; }
+__attribute__((weak)) void tb376fcPerfTraceRecord(
+    uint16_t type,
+    uint32_t pid,
+    uint16_t cpuFlags,
+    uint32_t arg0,
+    uint32_t arg1,
+    uint64_t aux) {
+    (void)type;
+    (void)pid;
+    (void)cpuFlags;
+    (void)arg0;
+    (void)arg1;
+    (void)aux;
+}
 extern volatile uint64_t tb376fc_audio_frames_tx __attribute__((weak_import));
 }
 
@@ -227,6 +249,15 @@ inline uint64_t touchNowNs() {
     return touchNowNs() / 1000000ULL;
 }
 
+[[maybe_unused]] inline void maybeNotifyPromoBoost() {
+#if !defined(TB376FC_TOUCH_HOST_TEST)
+    const uint32_t activeHz = __atomic_load_n(&tb376fc_dfps_active_hz, __ATOMIC_RELAXED);
+    if (activeHz > 0U && activeHz < 120U) {
+        tb376fc_promo_request_boost();
+    }
+#endif
+}
+
 [[maybe_unused]] inline void bumpStylusActivitySeq() {
     uint32_t seq = native_touch_seq;
     if ((seq & 1U) != 0U) {
@@ -234,6 +265,12 @@ inline uint64_t touchNowNs() {
     }
     __atomic_store_n(&native_touch_seq, seq + 2U, __ATOMIC_RELEASE);
     __atomic_store_n(&tb376fc_promo_boost_req, 1U, __ATOMIC_RELEASE);
+#if !defined(TB376FC_TOUCH_HOST_TEST)
+    if (isDisplayPanelPowered()) {
+        tb376fc_epss_notify_touch_boost(1U);
+        maybeNotifyPromoBoost();
+    }
+#endif
 }
 
 [[maybe_unused]] inline uint32_t curBacklightLevel() {
@@ -264,6 +301,7 @@ inline void publishSeqlockSnapshot(const Tb376fcTouchMappedFrame &frame) {
                                ? frame.contactCount
                                : TB376FC_TOUCH_MAX_FINGERS;
     native_touch_count = count;
+    uint32_t activeDown = 0U;
     for (uint32_t i = 0U; i < TB376FC_TOUCH_MAX_FINGERS; ++i) {
         if (i < count) {
             native_touch_xs[i] = static_cast<int>(frame.contacts[i].x);
@@ -271,6 +309,9 @@ inline void publishSeqlockSnapshot(const Tb376fcTouchMappedFrame &frame) {
             native_touch_ids[i] = frame.contacts[i].tipDown
                                       ? static_cast<int>(frame.contacts[i].trackingId)
                                       : 0;
+            if (frame.contacts[i].tipDown) {
+                activeDown++;
+            }
         } else {
             native_touch_xs[i] = 0;
             native_touch_ys[i] = 0;
@@ -279,6 +320,15 @@ inline void publishSeqlockSnapshot(const Tb376fcTouchMappedFrame &frame) {
     }
 
     __atomic_store_n(&native_touch_seq, seq + 2U, __ATOMIC_RELEASE);
+#if !defined(TB376FC_TOUCH_HOST_TEST)
+    if (activeDown > 0U && isDisplayPanelPowered()) {
+        __atomic_store_n(&tb376fc_promo_boost_req, 1U, __ATOMIC_RELEASE);
+        tb376fc_epss_notify_touch_boost(activeDown);
+        maybeNotifyPromoBoost();
+    }
+#else
+    (void)activeDown;
+#endif
 }
 
 inline void recordProbeTelemetry(const Tb376fcTouchProbeResult &res) {
@@ -1151,14 +1201,14 @@ int xnuNtBusXfer(void *rawCtx, const uint8_t *tx, uint8_t *rx, size_t len) {
 
 void xnuNtDelayUs(void *rawCtx, uint32_t us) {
     (void)rawCtx;
-    if (us >= 1000U) {
-        IOSleep(us / 1000U);
-        const uint32_t rem = us % 1000U;
-        if (rem != 0U) {
-            IODelay(rem);
-        }
-    } else if (us > 0U) {
-        IODelay(us);
+    uint32_t sleepMs = 0U;
+    uint32_t spinUs = 0U;
+    tb376fcStylusSplitDelayUs(us, &sleepMs, &spinUs);
+    if (sleepMs > 0U) {
+        IOSleep(sleepMs);
+    }
+    if (spinUs > 0U) {
+        IODelay(spinUs);
     }
 }
 
@@ -1349,10 +1399,11 @@ uint64_t tb376fc_touch_stylus_last_activity_ns(void) {
 }
 
 void tb376fc_stylus_inject_ble_gesture(uint8_t gesture_mask) {
-    const uint32_t bits = static_cast<uint32_t>(gesture_mask & TB376FC_STYLUS_BLE_MASK_ALL);
-    if (bits == 0U) {
+    const uint8_t liveAwake = touchIsDisplayLiveAwake() ? 1U : 0U;
+    if (tb376fcStylusShouldAcceptBleGesture(gesture_mask, liveAwake) == 0U) {
         return;
     }
+    const uint32_t bits = static_cast<uint32_t>(gesture_mask & TB376FC_STYLUS_BLE_MASK_ALL);
     __atomic_fetch_or(&gTb376fcStylusBlePendingMask, bits, __ATOMIC_RELEASE);
     __atomic_fetch_add(&tb376fc_stylus_ble_rx_count, 1U, __ATOMIC_RELAXED);
     const uint64_t nowNs = touchNowNs();
@@ -1360,6 +1411,11 @@ void tb376fc_stylus_inject_ble_gesture(uint8_t gesture_mask) {
         __atomic_store_n(&tb376fc_stylus_last_activity_ns, nowNs, __ATOMIC_RELEASE);
     }
     __atomic_store_n(&tb376fc_promo_boost_req, 1U, __ATOMIC_RELEASE);
+#if !defined(TB376FC_TOUCH_HOST_TEST)
+    if (isDisplayPanelPowered()) {
+        maybeNotifyPromoBoost();
+    }
+#endif
 #if !defined(TB376FC_TOUCH_HOST_TEST) && defined(TB376FC_WITH_ORIGINAL_HID_ABI)
     wakeTouchPollIfActive();
 #endif
@@ -1488,7 +1544,7 @@ class Tb376fcNovatekTouchService : public TB376FC_TOUCH_BASE_CLASS {
     void runAutoloopSwipeSuite(uint32_t profile);
     void trySyncDisplayUuid();
     void syncDisplayUuidAndHidStack(bool forceLog, uint32_t elapsedSec);
-    void sendStylusInitCommands(const char *reason);
+    void sendStylusInitCommands(const char *reason, bool blockingSettle = false);
     void sendStylusDockCommand(uint8_t docked);
     void pollStylusDockHalls(uint64_t nowMs);
     void dispatchStylusGestureAction(uint64_t nowTicks, uint64_t nowNs,
@@ -2423,7 +2479,14 @@ public:
     bool isDriverReady() const { return abiOk_ && eventDriver_ != nullptr; }
     // iPadOS 27 NativeLegacyDisplay does not publish IOMFBUUID (macOS-only #if); backboardd
     // binds displayUUID==nil to mainDisplayUUID automatically, so never stall on uuidSynced_.
-    bool isFullyReady() const { return isDriverReady() && sdimSynced_; }
+    // If an attached IOHIDEventDriver fails the ABI prologue guard, treat sync as terminally
+    // complete (fail-closed) so 1 Hz IORegistry churn stops and 0 Hz S2Idle sleep works.
+    bool isFullyReady() const {
+        return tb376fcStylusIsSyncComplete(
+                   eventDriver_ != nullptr ? 1U : 0U,
+                   abiOk_ ? 1U : 0U,
+                   sdimSynced_ ? 1U : 0U) != 0U;
+    }
     bool dispatchDigitizerEvent(uint64_t ts, const Tb376fcStylusHidEvent &ev);
     bool dispatchGenericGesture(uint64_t ts, uint32_t gestureType, int32_t tapCount, uint8_t phase);
 };
@@ -3081,13 +3144,12 @@ static int stylusNtBusRead8Cb(void *ctx, uint32_t addr, uint8_t *outVal) {
 }
 
 static void stylusNtBusDelayUsCb(void *ctx, uint32_t us) {
-    (void)ctx;
-    IODelay(us);
+    xnuNtDelayUs(ctx, us);
 }
 
 }  // namespace
 
-void Tb376fcNovatekTouchService::sendStylusInitCommands(const char *reason) {
+void Tb376fcNovatekTouchService::sendStylusInitCommands(const char *reason, bool blockingSettle) {
     if (!spiReady_ || stylusCfg_.enabled == 0U || tb376fcTddiIsSpiSilenced(&tddiLpwg_)) {
         return;
     }
@@ -3108,8 +3170,10 @@ void Tb376fcNovatekTouchService::sendStylusInitCommands(const char *reason) {
         rc1 = tb376fcStylusSendHostCmd(&bus_, stylusNtBusWriteCb, stylusNtBusRead8Cb,
                                        stylusNtBusDelayUsCb, cmd1, n1, &polls1);
         if (lock_) IOLockUnlock(lock_);
-        IOSleep(static_cast<uint32_t>(TB376FC_STYLUS_DOCK_POST_INIT_SETTLE_MS));
         lastStylusInitMs_ = touchNowMs();
+        if (blockingSettle) {
+            IOSleep(static_cast<uint32_t>(TB376FC_STYLUS_DOCK_POST_INIT_SETTLE_MS));
+        }
         IOLog("[tb376fc-stylus] host_cmd(%s) 7B/00 rc=%d polls=%u\n",
               reason ? reason : "?", rc1, static_cast<unsigned>(polls1));
         return;
@@ -3123,8 +3187,10 @@ void Tb376fcNovatekTouchService::sendStylusInitCommands(const char *reason) {
     rc2 = tb376fcStylusSendHostCmd(&bus_, stylusNtBusWriteCb, stylusNtBusRead8Cb,
                                    stylusNtBusDelayUsCb, cmd2, n2, &polls2);
     if (lock_) IOLockUnlock(lock_);
-    IOSleep(static_cast<uint32_t>(TB376FC_STYLUS_DOCK_POST_INIT_SETTLE_MS));
     lastStylusInitMs_ = touchNowMs();
+    if (blockingSettle) {
+        IOSleep(static_cast<uint32_t>(TB376FC_STYLUS_DOCK_POST_INIT_SETTLE_MS));
+    }
     IOLog("[tb376fc-stylus] host_cmd(%s) 7B/01 rc=%d(%u) 7B/04/02 rc=%d(%u)\n",
           reason ? reason : "?",
           rc1, static_cast<unsigned>(polls1),
@@ -3283,6 +3349,7 @@ void Tb376fcNovatekTouchService::cancelActiveStylusIfNeeded(const char *reason) 
     if (stylusCfg_.enabled == 0U) {
         return;
     }
+    __atomic_store_n(&gTb376fcStylusBlePendingMask, 0U, __ATOMIC_RELEASE);
     const uint64_t nowTicks = mach_absolute_time();
     const uint64_t nowNs = touchNowNs();
     if (stylusState_.inRange != 0U || stylusState_.tipDown != 0U) {
@@ -3574,6 +3641,7 @@ void Tb376fcNovatekTouchService::exitTddiLpwgSleepLocked(const char *reason) {
     const bool usedDcs = (tddiLpwg_.sawDcsAsleep != 0U);
     const int rc = tb376fcTddiExitSleep(&tddiLpwg_, &ops, usedDcs, touchNowMs());
     __atomic_store_n(&gTb376fcEdgeSwipeActive, 0U, __ATOMIC_RELEASE);
+    __atomic_store_n(&gTb376fcStylusBlePendingMask, 0U, __ATOMIC_RELEASE);
     tb376fcStylusPalmReset(&stylusPalm_);
     tb376fcTouchFilterFilterReset(&holdFilter_);
     lastContactCount_ = 0U;
@@ -3778,6 +3846,23 @@ IOReturn Tb376fcNovatekTouchService::emitHidReportEx(
         return kIOReturnBadArgument;
     }
     tb376fc_touch_hid_reports_sent = tb376fc_touch_hid_reports_sent + 1U;
+    if (tb376fcPerfTraceEnabled() != 0U) {
+#ifdef TB376FC_WITH_ORIGINAL_HID_ABI
+        const uint8_t edgeNow = (__atomic_load_n(&gTb376fcEdgeSwipeActive, __ATOMIC_ACQUIRE) != 0U) ? 1U : 0U;
+#else
+        const uint8_t edgeNow = 0U;
+#endif
+        const uint16_t firstX = (hidFrame.contactCount > 0U) ? hidFrame.contacts[0].x : 0U;
+        const uint16_t firstY = (hidFrame.contactCount > 0U) ? hidFrame.contacts[0].y : 0U;
+        const uint8_t firstStatus = (hidFrame.contactCount > 0U) ? hidFrame.contacts[0].status : 0U;
+        tb376fcPerfTraceRecord(
+            TB376FC_BENCH_PERF_EVT_TOUCH_REPORT,
+            0U,
+            0U,
+            tb376fcBenchPackTouchArg0(firstX, firstY),
+            tb376fcBenchPackTouchArg1(outCount, hidFrame.activeCount, firstStatus, edgeNow),
+            static_cast<uint64_t>(tb376fc_touch_hid_reports_sent));
+    }
 
 #ifdef TB376FC_WITH_ORIGINAL_HID_ABI
     IOBufferMemoryDescriptor *reportDesc = IOBufferMemoryDescriptor::withBytes(
@@ -4270,7 +4355,7 @@ __attribute__((noinline)) bool Tb376fcNovatekTouchService::bringupActiveHardware
 
     spiReady_ = true;
     if (stylusCfg_.enabled != 0U) {
-        sendStylusInitCommands("boot");
+        sendStylusInitCommands("boot", true);
     }
     return true;
 }
@@ -4786,81 +4871,103 @@ void Tb376fcNovatekTouchService::runMultiTouchLiveSelfTest() {
     const uint32_t canBefore = __atomic_load_n(&tb376fc_mt_palm_cancels, __ATOMIC_ACQUIRE);
     __atomic_store_n(&gTb376fcEdgeSwipeActive, 0U, __ATOMIC_RELEASE);
 
+    auto beginTouchPacer = [](uint32_t stepMs) -> Tb376fcBenchPacer {
+        const uint32_t stepUs = tb376fcBenchStepMsToUs(stepMs);
+        uint64_t stepTicks = 0ULL;
+        nanoseconds_to_absolutetime(static_cast<uint64_t>(stepUs) * 1000ULL, &stepTicks);
+        Tb376fcBenchPacer p{};
+        tb376fcBenchPacerStart(&p, mach_absolute_time(), stepTicks, stepMs, stepUs);
+        return p;
+    };
+    auto waitTouchPacer = [](Tb376fcBenchPacer &p) {
+        uint64_t dl = 0ULL;
+        if (tb376fcBenchPacerNextDeadline(&p, mach_absolute_time(), &dl) != 0) {
+            clock_delay_until(dl);
+        }
+    };
+
     // 1. 2-finger spread + out-of-order lift (2 -> 1 -> 0)
-    for (uint32_t s = 0U; s <= 5U; ++s) {
-        Tb376fcTouchMappedFrame f{};
-        const uint16_t dx = static_cast<uint16_t>(120U + (s * 20U));
-        const uint8_t ev = (s == 0U) ? TB376FC_NVT_EVT_ENTER : TB376FC_NVT_EVT_MOVE;
-        f.contacts[0] = makeContact(1U, static_cast<uint16_t>(cx - dx), cy, ev, true);
-        f.contacts[1] = makeContact(2U, static_cast<uint16_t>(cx + dx), cy, ev, true);
-        f.contactCount = 2U;
-        f.activeCount = 2U;
-        (void)emitHidReportEx(f, 0U);
-        IOSleep(8U);
-    }
     {
-        // Lift id=1 while id=2 remains active
-        Tb376fcTouchMappedFrame f{};
-        f.contacts[0] = makeContact(1U, static_cast<uint16_t>(cx - 220U), cy, TB376FC_NVT_EVT_RELEASE, false);
-        f.contacts[1] = makeContact(2U, static_cast<uint16_t>(cx + 230U), cy, TB376FC_NVT_EVT_MOVE, true);
-        f.contactCount = 2U;
-        f.activeCount = 1U;
-        (void)emitHidReportEx(f, 0U);
-        IOSleep(8U);
-    }
-    {
-        // Continue id=2 alone, then lift id=2 cleanly
-        Tb376fcTouchMappedFrame f{};
-        f.contacts[0] = makeContact(2U, static_cast<uint16_t>(cx + 240U), cy, TB376FC_NVT_EVT_MOVE, true);
-        f.contactCount = 1U;
-        f.activeCount = 1U;
-        (void)emitHidReportEx(f, 0U);
-        IOSleep(8U);
-        f.contacts[0] = makeContact(2U, static_cast<uint16_t>(cx + 240U), cy, TB376FC_NVT_EVT_RELEASE, false);
-        f.activeCount = 0U;
-        (void)emitHidReportEx(f, 0U);
-        IOSleep(16U);
+        Tb376fcBenchPacer mtPacer = beginTouchPacer(8U);
+        for (uint32_t s = 0U; s <= 5U; ++s) {
+            Tb376fcTouchMappedFrame f{};
+            const uint16_t dx = static_cast<uint16_t>(120U + (s * 20U));
+            const uint8_t ev = (s == 0U) ? TB376FC_NVT_EVT_ENTER : TB376FC_NVT_EVT_MOVE;
+            f.contacts[0] = makeContact(1U, static_cast<uint16_t>(cx - dx), cy, ev, true);
+            f.contacts[1] = makeContact(2U, static_cast<uint16_t>(cx + dx), cy, ev, true);
+            f.contactCount = 2U;
+            f.activeCount = 2U;
+            (void)emitHidReportEx(f, 0U);
+            waitTouchPacer(mtPacer);
+        }
+        {
+            // Lift id=1 while id=2 remains active
+            Tb376fcTouchMappedFrame f{};
+            f.contacts[0] = makeContact(1U, static_cast<uint16_t>(cx - 220U), cy, TB376FC_NVT_EVT_RELEASE, false);
+            f.contacts[1] = makeContact(2U, static_cast<uint16_t>(cx + 230U), cy, TB376FC_NVT_EVT_MOVE, true);
+            f.contactCount = 2U;
+            f.activeCount = 1U;
+            (void)emitHidReportEx(f, 0U);
+            waitTouchPacer(mtPacer);
+        }
+        {
+            // Continue id=2 alone, then lift id=2 cleanly
+            Tb376fcTouchMappedFrame f{};
+            f.contacts[0] = makeContact(2U, static_cast<uint16_t>(cx + 240U), cy, TB376FC_NVT_EVT_MOVE, true);
+            f.contactCount = 1U;
+            f.activeCount = 1U;
+            (void)emitHidReportEx(f, 0U);
+            waitTouchPacer(mtPacer);
+            f.contacts[0] = makeContact(2U, static_cast<uint16_t>(cx + 240U), cy, TB376FC_NVT_EVT_RELEASE, false);
+            f.activeCount = 0U;
+            (void)emitHidReportEx(f, 0U);
+            IOSleep(16U);
+        }
     }
 
     // 2. 4-finger simultaneous down + move + atomic 4->0 lift
-    for (uint32_t s = 0U; s <= 4U; ++s) {
-        Tb376fcTouchMappedFrame f{};
-        const bool down = (s < 4U);
-        const uint8_t ev = (s == 0U) ? TB376FC_NVT_EVT_ENTER : (down ? TB376FC_NVT_EVT_MOVE : TB376FC_NVT_EVT_RELEASE);
-        const uint16_t dy = static_cast<uint16_t>(s * 12U);
-        f.contacts[0] = makeContact(1U, static_cast<uint16_t>(cx - 300U), static_cast<uint16_t>(cy - dy), ev, down);
-        f.contacts[1] = makeContact(2U, static_cast<uint16_t>(cx - 100U), static_cast<uint16_t>(cy - dy), ev, down);
-        f.contacts[2] = makeContact(3U, static_cast<uint16_t>(cx + 100U), static_cast<uint16_t>(cy - dy), ev, down);
-        f.contacts[3] = makeContact(4U, static_cast<uint16_t>(cx + 300U), static_cast<uint16_t>(cy - dy), ev, down);
-        f.contactCount = 4U;
-        f.activeCount = down ? 4U : 0U;
-        (void)emitHidReportEx(f, 0U);
-        IOSleep(8U);
+    {
+        Tb376fcBenchPacer mtPacer = beginTouchPacer(8U);
+        for (uint32_t s = 0U; s <= 4U; ++s) {
+            Tb376fcTouchMappedFrame f{};
+            const bool down = (s < 4U);
+            const uint8_t ev = (s == 0U) ? TB376FC_NVT_EVT_ENTER : (down ? TB376FC_NVT_EVT_MOVE : TB376FC_NVT_EVT_RELEASE);
+            const uint16_t dy = static_cast<uint16_t>(s * 12U);
+            f.contacts[0] = makeContact(1U, static_cast<uint16_t>(cx - 300U), static_cast<uint16_t>(cy - dy), ev, down);
+            f.contacts[1] = makeContact(2U, static_cast<uint16_t>(cx - 100U), static_cast<uint16_t>(cy - dy), ev, down);
+            f.contacts[2] = makeContact(3U, static_cast<uint16_t>(cx + 100U), static_cast<uint16_t>(cy - dy), ev, down);
+            f.contacts[3] = makeContact(4U, static_cast<uint16_t>(cx + 300U), static_cast<uint16_t>(cy - dy), ev, down);
+            f.contactCount = 4U;
+            f.activeCount = down ? 4U : 0U;
+            (void)emitHidReportEx(f, 0U);
+            waitTouchPacer(mtPacer);
+        }
     }
     IOSleep(16U);
 
     // 3. Mixed per-contact palm cancel: id=1 stays active Finger while id=2 cancels as Hand+Cancel
     {
+        Tb376fcBenchPacer mtPacer = beginTouchPacer(8U);
         Tb376fcTouchMappedFrame f{};
         f.contacts[0] = makeContact(1U, static_cast<uint16_t>(cx - 160U), cy, TB376FC_NVT_EVT_ENTER, true);
         f.contacts[1] = makeContact(2U, static_cast<uint16_t>(cx + 160U), cy, TB376FC_NVT_EVT_ENTER, true);
         f.contactCount = 2U;
         f.activeCount = 2U;
         (void)emitHidReportEx(f, 0U);
-        IOSleep(8U);
+        waitTouchPacer(mtPacer);
 
         f.contacts[0] = makeContact(1U, static_cast<uint16_t>(cx - 170U), cy, TB376FC_NVT_EVT_MOVE, true);
         f.contacts[1] = makeContact(2U, static_cast<uint16_t>(cx + 160U), cy, TB376FC_NVT_EVT_RELEASE, false);
         f.contactCount = 2U;
         f.activeCount = 1U;
         (void)emitHidReportEx(f, (1U << 1U));  // Cancel ONLY id=2
-        IOSleep(8U);
+        waitTouchPacer(mtPacer);
 
         f.contacts[0] = makeContact(1U, static_cast<uint16_t>(cx - 180U), cy, TB376FC_NVT_EVT_RELEASE, false);
         f.contactCount = 1U;
         f.activeCount = 0U;
         (void)emitHidReportEx(f, 0U);
-        IOSleep(8U);
+        waitTouchPacer(mtPacer);
     }
 
     const uint32_t ev2Delta = __atomic_load_n(&tb376fc_mt_events_2f, __ATOMIC_ACQUIRE) - ev2Before;
@@ -4883,6 +4990,9 @@ void Tb376fcNovatekTouchService::runAutoloopSwipeSuite(uint32_t profile) {
     if (!sdimSynced_ && sdimSwapArg_ != 0U) {
         syncDisplayUuidAndHidStack(false, 999U);
     }
+    if (pollActiveLock_) IOLockLock(pollActiveLock_);
+    cancelContactsForSleepLocked(true);
+    if (pollActiveLock_) IOLockUnlock(pollActiveLock_);
     const uint32_t vpW = (viewport_.viewportWidth >= 1000U) ? viewport_.viewportWidth : TB376FC_PANEL_WIDTH;
     const uint32_t vpH = (viewport_.viewportHeight >= 1000U) ? viewport_.viewportHeight : TB376FC_PANEL_HEIGHT;
     IOLog("[tb376fc-autoloop] swipe START profile=%u vp=%ux%u rpt=%u\n",
@@ -4906,18 +5016,35 @@ void Tb376fcNovatekTouchService::runAutoloopSwipeSuite(uint32_t profile) {
         frame.contacts[0].y = static_cast<uint16_t>(y);
         frame.contacts[0].area = 14U;
         frame.contacts[0].pressure = tipDown ? 1U : 0U;
+        if (pollActiveLock_) IOLockLock(pollActiveLock_);
         (void)emitHidReport(frame);
+        if (pollActiveLock_) IOLockUnlock(pollActiveLock_);
+    };
+    auto beginSwipePacer = [](uint32_t stepMs) -> Tb376fcBenchPacer {
+        const uint32_t stepUs = tb376fcBenchStepMsToUs(stepMs);
+        uint64_t stepTicks = 0ULL;
+        nanoseconds_to_absolutetime(static_cast<uint64_t>(stepUs) * 1000ULL, &stepTicks);
+        Tb376fcBenchPacer p{};
+        tb376fcBenchPacerStart(&p, mach_absolute_time(), stepTicks, stepMs, stepUs);
+        return p;
+    };
+    auto waitSwipePacer = [](Tb376fcBenchPacer &p) {
+        uint64_t dl = 0ULL;
+        if (tb376fcBenchPacerNextDeadline(&p, mach_absolute_time(), &dl) != 0) {
+            clock_delay_until(dl);
+        }
     };
     auto emitTap = [&](int32_t tx, int32_t ty) {
         const uint8_t tid = nextTid;
         nextTid = (nextTid >= 9U) ? 1U : static_cast<uint8_t>(nextTid + 1U);
         __atomic_store_n(&gTb376fcEdgeSwipeActive, 0U, __ATOMIC_RELEASE);
+        Tb376fcBenchPacer pacer = beginSwipePacer(TB376FC_BENCH_STEP_MS);
         emitPt(tid, tx, ty, TB376FC_NVT_EVT_ENTER, true);
         for (uint32_t h = 0U; h < 4U; ++h) {
-            IOSleep(8U);
+            waitSwipePacer(pacer);
             emitPt(tid, tx, ty, TB376FC_NVT_EVT_MOVE, true);
         }
-        IOSleep(8U);
+        waitSwipePacer(pacer);
         emitPt(tid, tx, ty, TB376FC_NVT_EVT_RELEASE, false);
     };
     auto emitDrag = [&](int32_t x0, int32_t y0, int32_t x1, int32_t y1,
@@ -4925,14 +5052,15 @@ void Tb376fcNovatekTouchService::runAutoloopSwipeSuite(uint32_t profile) {
         const uint8_t tid = nextTid;
         nextTid = (nextTid >= 9U) ? 1U : static_cast<uint8_t>(nextTid + 1U);
         __atomic_store_n(&gTb376fcEdgeSwipeActive, edgeSwipe ? 1U : 0U, __ATOMIC_RELEASE);
+        Tb376fcBenchPacer pacer = beginSwipePacer(stepMs);
         emitPt(tid, x0, y0, TB376FC_NVT_EVT_ENTER, true);
-        IOSleep(stepMs);
+        waitSwipePacer(pacer);
         for (uint32_t s = 1U; s <= steps; ++s) {
             if (__atomic_load_n(&stopping_, __ATOMIC_ACQUIRE) != 0U) break;
             const int32_t xi = x0 + ((x1 - x0) * static_cast<int32_t>(s)) / static_cast<int32_t>(steps);
             const int32_t yi = y0 + ((y1 - y0) * static_cast<int32_t>(s)) / static_cast<int32_t>(steps);
             emitPt(tid, xi, yi, TB376FC_NVT_EVT_MOVE, true);
-            IOSleep(stepMs);
+            waitSwipePacer(pacer);
         }
         emitPt(tid, x1, y1, TB376FC_NVT_EVT_RELEASE, false);
         __atomic_store_n(&gTb376fcEdgeSwipeActive, 0U, __ATOMIC_RELEASE);
@@ -4943,14 +5071,15 @@ void Tb376fcNovatekTouchService::runAutoloopSwipeSuite(uint32_t profile) {
         const uint8_t tid = nextTid;
         nextTid = (nextTid >= 9U) ? 1U : static_cast<uint8_t>(nextTid + 1U);
         __atomic_store_n(&gTb376fcEdgeSwipeActive, edgeSwipe ? 1U : 0U, __ATOMIC_RELEASE);
+        Tb376fcBenchPacer pacer = beginSwipePacer(stepMs);
         emitPt(tid, x0, y0, TB376FC_NVT_EVT_ENTER, true);
-        IOSleep(stepMs);
+        waitSwipePacer(pacer);
         for (uint32_t s = 1U; s <= pullSteps; ++s) {
             if (__atomic_load_n(&stopping_, __ATOMIC_ACQUIRE) != 0U) break;
             const int32_t xi = x0 + ((x1 - x0) * static_cast<int32_t>(s)) / static_cast<int32_t>(pullSteps);
             const int32_t yi = y0 + ((y1 - y0) * static_cast<int32_t>(s)) / static_cast<int32_t>(pullSteps);
             emitPt(tid, xi, yi, TB376FC_NVT_EVT_MOVE, true);
-            IOSleep(stepMs);
+            waitSwipePacer(pacer);
         }
         for (uint32_t c = 0U; c < oscCycles; ++c) {
             if (__atomic_load_n(&stopping_, __ATOMIC_ACQUIRE) != 0U) break;
@@ -4959,14 +5088,14 @@ void Tb376fcNovatekTouchService::runAutoloopSwipeSuite(uint32_t profile) {
                 const int32_t xi = x1 + ((x2 - x1) * static_cast<int32_t>(s)) / static_cast<int32_t>(oscSteps);
                 const int32_t yi = y1 + ((y2 - y1) * static_cast<int32_t>(s)) / static_cast<int32_t>(oscSteps);
                 emitPt(tid, xi, yi, TB376FC_NVT_EVT_MOVE, true);
-                IOSleep(stepMs);
+                waitSwipePacer(pacer);
             }
             for (uint32_t s = 1U; s <= oscSteps; ++s) {
                 if (__atomic_load_n(&stopping_, __ATOMIC_ACQUIRE) != 0U) break;
                 const int32_t xi = x2 + ((x1 - x2) * static_cast<int32_t>(s)) / static_cast<int32_t>(oscSteps);
                 const int32_t yi = y2 + ((y1 - y2) * static_cast<int32_t>(s)) / static_cast<int32_t>(oscSteps);
                 emitPt(tid, xi, yi, TB376FC_NVT_EVT_MOVE, true);
-                IOSleep(stepMs);
+                waitSwipePacer(pacer);
             }
         }
         emitPt(tid, x1, y1, TB376FC_NVT_EVT_RELEASE, false);
@@ -5006,6 +5135,156 @@ void Tb376fcNovatekTouchService::runAutoloopSwipeSuite(uint32_t profile) {
             rem -= chunk;
         }
     };
+
+    // ========================================================================
+    // Performance Benchmark Gesture Profiles (5, 6, 10..15):
+    //   Strictly zero screenshots (no fbcap), zero network activity, zero audio.
+    //   Emits SCENARIO_MARKER (type=16, arg0=scenarioId, arg1=1 START / 2 END)
+    //   and TOUCH_REPORT (type=1) via tb376fcPerfTraceRecord().
+    // ========================================================================
+    if (profile >= TB376FC_BENCH_PROFILE_FULL_SUITE) {
+        if (!tb376fcBenchIsSupportedProfile(profile)) {
+            IOLog("[tb376fc-bench] unsupported profile=%u (valid: 5, 6, 10..15)\n",
+                  static_cast<unsigned>(profile));
+            return;
+        }
+        struct BenchCtx {
+            Tb376fcNovatekTouchService *self;
+            uint32_t profile;
+            uint32_t vpW;
+            uint32_t vpH;
+        };
+        BenchCtx bctx{ this, profile, vpW, vpH };
+        // Ensure panel is awake and Lock Screen is dismissed before running full suite (outside scenario markers).
+        if (!isDisplayPanelPowered()) {
+            IOLog("[tb376fc-bench] pre_wake_panel profile=%u\n", static_cast<unsigned>(profile));
+            (void)tb376fc_spmi_keys_inject_power(120U);
+            sleepInterruptible(1800U);
+        }
+        if (profile == TB376FC_BENCH_PROFILE_FULL_SUITE ||
+            profile == TB376FC_BENCH_PROFILE_PURE_SUITE) {
+            emitDrag(cx, botY, cx, static_cast<int32_t>(vpH / 3U), 28U, 8U, true);
+            sleepInterruptible(1600U);
+        }
+        if (pollActiveLock_) IOLockLock(pollActiveLock_);
+        tb376fcTouchFilterFilterReset(&holdFilter_);
+        __atomic_store_n(&gTb376fcEdgeSwipeActive, 0U, __ATOMIC_RELEASE);
+        if (pollActiveLock_) IOLockUnlock(pollActiveLock_);
+
+        Tb376fcBenchOps bops{};
+        bops.ctx = &bctx;
+        bops.vpW = vpW;
+        bops.vpH = vpH;
+        bops.emitFrame = [](void *rawCtx, const Tb376fcBenchContact *contacts,
+                            uint8_t count, uint8_t edgeSwipe) {
+            BenchCtx *c = static_cast<BenchCtx *>(rawCtx);
+            if (!c || !c->self || !contacts || count == 0U) {
+                return;
+            }
+            Tb376fcTouchMappedFrame frame{};
+            const uint8_t n = (count <= TB376FC_TOUCH_MAX_FINGERS)
+                                  ? count
+                                  : static_cast<uint8_t>(TB376FC_TOUCH_MAX_FINGERS);
+            frame.contactCount = n;
+            uint8_t active = 0U;
+            for (uint8_t i = 0U; i < n; ++i) {
+                frame.contacts[i].slot = contacts[i].slot;
+                frame.contacts[i].trackingId = contacts[i].trackingId;
+                frame.contacts[i].status = contacts[i].status;
+                frame.contacts[i].tipDown = contacts[i].tipDown ? 1U : 0U;
+                frame.contacts[i].inSafeViewport = 1U;
+                frame.contacts[i].x = contacts[i].x;
+                frame.contacts[i].y = contacts[i].y;
+                frame.contacts[i].area = 14U;
+                frame.contacts[i].pressure = contacts[i].tipDown ? 1U : 0U;
+                if (contacts[i].tipDown != 0U) {
+                    active++;
+                }
+            }
+            frame.activeCount = active;
+            if (c->self->pollActiveLock_) IOLockLock(c->self->pollActiveLock_);
+            const uint32_t effEdge = (n == 1U && edgeSwipe != 0U) ? 1U : 0U;
+            __atomic_store_n(&gTb376fcEdgeSwipeActive, effEdge, __ATOMIC_RELEASE);
+            (void)c->self->emitHidReportEx(frame, 0U);
+            if (active == 0U) {
+                __atomic_store_n(&gTb376fcEdgeSwipeActive, 0U, __ATOMIC_RELEASE);
+            }
+            if (c->self->pollActiveLock_) IOLockUnlock(c->self->pollActiveLock_);
+        };
+        bops.sleepMs = [](void *rawCtx, uint32_t ms) {
+            BenchCtx *c = static_cast<BenchCtx *>(rawCtx);
+            uint32_t rem = ms;
+            while (rem > 0U && c && c->self &&
+                   __atomic_load_n(&c->self->stopping_, __ATOMIC_ACQUIRE) == 0U) {
+                const uint32_t chunk = (rem > 100U) ? 100U : rem;
+                IOSleep(chunk);
+                rem -= chunk;
+            }
+        };
+        bops.shouldStop = [](void *rawCtx) -> int {
+            BenchCtx *c = static_cast<BenchCtx *>(rawCtx);
+            if (!c || !c->self) {
+                return 1;
+            }
+            return (__atomic_load_n(&c->self->stopping_, __ATOMIC_ACQUIRE) != 0U) ? 1 : 0;
+        };
+        bops.emitMarker = [](void *rawCtx, uint32_t scenarioId, uint32_t action, uint64_t aux) {
+            BenchCtx *c = static_cast<BenchCtx *>(rawCtx);
+            if (tb376fcPerfTraceEnabled() != 0U) {
+                tb376fcPerfTraceRecord(
+                    TB376FC_BENCH_PERF_EVT_SCENARIO_MARKER,
+                    0U,
+                    0U,
+                    scenarioId,
+                    action,
+                    aux);
+            }
+            IOLog("[tb376fc-bench] scenario=%u(%s) action=%s profile=%u rpt=%u\n",
+                  static_cast<unsigned>(scenarioId),
+                  tb376fcBenchScenarioName(scenarioId),
+                  (action == TB376FC_BENCH_MARKER_START) ? "START" : "END",
+                  c ? static_cast<unsigned>(c->profile) : 0U,
+                  static_cast<unsigned>(tb376fc_touch_hid_reports_sent));
+        };
+        bops.nowTicks = [](void *) -> uint64_t {
+            return mach_absolute_time();
+        };
+        bops.usToTicks = [](void *, uint32_t us) -> uint64_t {
+            uint64_t ticks = 0ULL;
+            nanoseconds_to_absolutetime(static_cast<uint64_t>(us) * 1000ULL, &ticks);
+            return ticks;
+        };
+        bops.delayUntil = [](void *, uint64_t deadlineTicks) {
+            clock_delay_until(deadlineTicks);
+        };
+
+        Tb376fcBenchRunStats bstats{};
+        const uint64_t tStartMs = nowMs();
+        const uint32_t flStart = curFlips();
+        (void)tb376fcBenchRunProfile(&bops, profile, &bstats);
+        const uint64_t dtMs = (nowMs() > tStartMs) ? (nowMs() - tStartMs) : 1ULL;
+        const uint32_t dFlips = curFlips() - flStart;
+
+        if (pollActiveLock_) IOLockLock(pollActiveLock_);
+        __atomic_store_n(&gTb376fcEdgeSwipeActive, 0U, __ATOMIC_RELEASE);
+        tb376fcTouchFilterFilterReset(&holdFilter_);
+        if (pollActiveLock_) IOLockUnlock(pollActiveLock_);
+        IOLog("[tb376fc-bench] DONE profile=%u scenarios=%u frames=%u mt=%u markers=%u paced=%u resync=%u late=%u dt_ms=%u flips=%u aborted=%u\n",
+              static_cast<unsigned>(profile),
+              static_cast<unsigned>(bstats.scenariosRun),
+              static_cast<unsigned>(bstats.framesEmitted),
+              static_cast<unsigned>(bstats.multiTouchFrames),
+              static_cast<unsigned>(bstats.markersEmitted),
+              static_cast<unsigned>(bstats.pacedSteps),
+              static_cast<unsigned>(bstats.pacerResyncs),
+              static_cast<unsigned>(bstats.pacerLateSteps),
+              static_cast<unsigned>(dtMs),
+              static_cast<unsigned>(dFlips),
+              static_cast<unsigned>(bstats.aborted));
+        IOLog("[tb376fc-autoloop] swipe DONE profile=%u rpt=%u\n",
+              static_cast<unsigned>(profile), static_cast<unsigned>(tb376fc_touch_hid_reports_sent));
+        return;
+    }
 
     // ========================================================================
     // Profile 3 (Automated Hardened Verification Suite — ZERO AUDIO TESTS!):
@@ -7722,7 +8001,7 @@ void Tb376fcNovatekTouchService::pollLoop() {
         if (stylusCfg_.enabled != 0U) {
             if (stylusReinitPending_ && spiReady_) {
                 stylusReinitPending_ = false;
-                sendStylusInitCommands("resume");
+                sendStylusInitCommands("resume", false);
             }
             const uint64_t drainTicks = mach_absolute_time();
             const uint64_t drainNs = touchNowNs();
@@ -8212,6 +8491,12 @@ extern "C" void tb376fc_touch_on_display_wake(void) {
     }
     tb376fc_imu_notify_wake();
     tb376fc_hid2_notify_wake();
+#endif
+}
+
+extern "C" void tb376fc_touch_wake_poll(void) {
+#ifdef TB376FC_WITH_ORIGINAL_HID_ABI
+    wakeTouchPollIfActive();
 #endif
 }
 

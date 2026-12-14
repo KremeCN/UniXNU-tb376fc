@@ -1636,6 +1636,47 @@ static inline uint8_t tb376fcStylusShouldDispatchDockSpi(
     return 1U;
 }
 
+/* Split a microsecond bus delay into yielding sleep ms (>= 1000 us) + short spin us (< 1000 us)
+ * so host-command ACK polling never busy-spins CPUs for 20..40 ms while holding locks. */
+static inline void tb376fcStylusSplitDelayUs(
+    uint32_t us,
+    uint32_t *outSleepMs,
+    uint32_t *outSpinUs) {
+    if (outSleepMs) {
+        *outSleepMs = us / 1000U;
+    }
+    if (outSpinUs) {
+        *outSpinUs = us % 1000U;
+    }
+}
+
+/* Gate BLE stylus barrel/squeeze gestures strictly to live-awake display state so an accidental
+ * click during S2Idle sleep neither wakes pollThread_ nor latches a phantom gesture on wake. */
+static inline uint8_t tb376fcStylusShouldAcceptBleGesture(
+    uint8_t gestureMask,
+    uint8_t displayLiveAwake) {
+    if (displayLiveAwake == 0U) {
+        return 0U;
+    }
+    return ((gestureMask & TB376FC_STYLUS_BLE_MASK_ALL) != 0U) ? 1U : 0U;
+}
+
+/* Returns 1 once stylus driver discovery & SurfaceDimensions sync are complete, including the
+ * terminal fail-closed state where an attached IOHIDEventDriver failed the BTI+PACIBSP ABI
+ * prologue check (stops permanent 1 Hz IORegistry churn & preserves 0 Hz S2Idle deep sleep). */
+static inline uint8_t tb376fcStylusIsSyncComplete(
+    uint8_t hasEventDriver,
+    uint8_t abiOk,
+    uint8_t sdimSynced) {
+    if (hasEventDriver == 0U) {
+        return 0U;
+    }
+    if (abiOk == 0U) {
+        return 1U;
+    }
+    return (sdimSynced != 0U) ? 1U : 0U;
+}
+
 #ifdef __cplusplus
 }
 #endif

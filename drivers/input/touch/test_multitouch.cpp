@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Host C++17 ASan+UBSan Unit Test Suite (8 Suites) for 10-Finger Parallel Mode Multi-Touch HID
 // Reporting and Stylus/Palm-Rejection Concurrency (verified against 24A446 IOHIDEventDriver).
+#include "Tb376fcBenchGestures.h"
 #include "Tb376fcNt36536Protocol.h"
 #include "Tb376fcStylus.h"
 #include "Tb376fcTouchFilter.h"
@@ -1178,6 +1179,478 @@ static void testSuite8EndToEndSpiToHidAndStylus() {
     std::printf("[PASS] Suite 8: end-to-end NT36536 109B SPI -> multi-touch HID + concurrent AP501U stylus\n");
 }
 
+// ============================================================================
+// Suite 9: Deterministic Touch Benchmark Profiles (5, 6, 10..15) & Trace Markers
+// ============================================================================
+struct BenchMarkerEvent {
+    uint32_t scenarioId;
+    uint32_t action;
+    uint64_t aux;
+    uint32_t atSimMs;
+    uint32_t activeFingersAtMarker;
+};
+
+struct BenchTestHarness {
+    Sim24A446EventDriver drv;
+    uint32_t vpW;
+    uint32_t vpH;
+    uint32_t simMs;
+    uint32_t stopAfterFrames;
+    uint32_t framesSeen;
+    uint32_t touchMarkerEmits;
+    uint32_t invalidCoordCount;
+    uint32_t invalidEdgeCount;
+    uint32_t minPinchDistSq;
+    uint32_t maxPinchDistSq;
+    uint32_t markerCount;
+    BenchMarkerEvent markers[32];
+};
+
+static void benchTestEmitFrame(
+    void *rawCtx,
+    const Tb376fcBenchContact *contacts,
+    uint8_t count,
+    uint8_t edgeSwipe) {
+    auto *h = static_cast<BenchTestHarness *>(rawCtx);
+    assert(h != nullptr && contacts != nullptr && count >= 1U && count <= 2U);
+    h->framesSeen++;
+
+    Tb376fcTouchFilterHidContact hidContacts[TB376FC_TOUCH_FILTER_MAX_CONTACTS]{};
+    uint8_t activeCount = 0U;
+    for (uint8_t i = 0U; i < count; ++i) {
+        if (contacts[i].x >= h->vpW || contacts[i].y >= h->vpH) {
+            h->invalidCoordCount++;
+        }
+        hidContacts[i].trackingId = contacts[i].trackingId;
+        hidContacts[i].tipDown = contacts[i].tipDown ? 1U : 0U;
+        hidContacts[i].palmCancel = 0U;
+        hidContacts[i].reserved = 0U;
+        hidContacts[i].x = contacts[i].x;
+        hidContacts[i].y = contacts[i].y;
+        if (contacts[i].tipDown != 0U) {
+            activeCount++;
+        }
+    }
+    if (count >= 2U && edgeSwipe != 0U) {
+        h->invalidEdgeCount++;
+    }
+    if (count == 1U && edgeSwipe != 0U && contacts[0].status == TB376FC_BENCH_TOUCH_ENTER) {
+        if (tb376fcTouchFilterIsEdgeStart(contacts[0].y, h->vpH) == 0) {
+            h->invalidEdgeCount++;
+        }
+    }
+    if (count == 2U && activeCount == 2U) {
+        const int32_t dx = static_cast<int32_t>(contacts[1].x) - static_cast<int32_t>(contacts[0].x);
+        const int32_t dy = static_cast<int32_t>(contacts[1].y) - static_cast<int32_t>(contacts[0].y);
+        const uint32_t distSq = static_cast<uint32_t>(dx * dx + dy * dy);
+        if (distSq < h->minPinchDistSq) h->minPinchDistSq = distSq;
+        if (distSq > h->maxPinchDistSq) h->maxPinchDistSq = distSq;
+    }
+
+    // Verify TOUCH_REPORT arg0/arg1 packing round-trip
+    const uint32_t a0 = tb376fcBenchPackTouchArg0(contacts[0].x, contacts[0].y);
+    const uint32_t a1 = tb376fcBenchPackTouchArg1(count, activeCount, contacts[0].status, edgeSwipe);
+    assert(((a0 >> 16U) & 0xFFFFU) == contacts[0].x);
+    assert((a0 & 0xFFFFU) == contacts[0].y);
+    assert(((a1 >> 24U) & 0xFFU) == count);
+    assert(((a1 >> 16U) & 0xFFU) == activeCount);
+    assert(((a1 >> 8U) & 0xFFU) == contacts[0].status);
+    assert((a1 & 0xFFU) == (edgeSwipe ? 1U : 0U));
+    h->touchMarkerEmits++;
+
+    tb376fcTouchFilterMapContactsToHid(
+        hidContacts, count, h->vpW, h->vpH, 270U,
+        TB376FC_TOUCH_FILTER_HID_LOG_MAX, TB376FC_TOUCH_FILTER_HID_LOG_MAX, 0U);
+    uint8_t rpt[TB376FC_TOUCH_FILTER_HID_REPORT_BYTES]{};
+    size_t rptLen = 0U;
+    assert(tb376fcTouchFilterBuildMultiTouchInputReport(
+               hidContacts, count, rpt, sizeof(rpt), &rptLen) == 0);
+    const Sim24A446CollectionEvent ev = h->drv.handleReport(rpt, rptLen, 0U);
+    assert(ev.emitted);
+    assert(ev.childCount == count);
+}
+
+static void benchTestSleepMs(void *rawCtx, uint32_t ms) {
+    auto *h = static_cast<BenchTestHarness *>(rawCtx);
+    h->simMs += ms;
+}
+
+static int benchTestShouldStop(void *rawCtx) {
+    auto *h = static_cast<BenchTestHarness *>(rawCtx);
+    return (h->stopAfterFrames != 0U && h->framesSeen >= h->stopAfterFrames) ? 1 : 0;
+}
+
+static void benchTestEmitMarker(void *rawCtx, uint32_t scenarioId, uint32_t action, uint64_t aux) {
+    auto *h = static_cast<BenchTestHarness *>(rawCtx);
+    assert(h->markerCount < 32U);
+    h->markers[h->markerCount++] = {
+        scenarioId, action, aux, h->simMs, h->drv.activeTouchCount()
+    };
+}
+
+static void testSuite9BenchGestureProfiles() {
+    // 1. Metadata & profile validation checks
+    assert(tb376fcBenchIsSupportedProfile(TB376FC_BENCH_PROFILE_FULL_SUITE) == 1);
+    assert(tb376fcBenchIsSupportedProfile(TB376FC_BENCH_PROFILE_PURE_SUITE) == 1);
+    for (uint32_t p = 10U; p <= 15U; ++p) {
+        assert(tb376fcBenchIsSupportedProfile(p) == 1);
+        const uint32_t sid = tb376fcBenchProfileToScenario(p);
+        assert(sid == (p - 9U));
+        assert(std::strcmp(tb376fcBenchScenarioName(sid), "UNKNOWN") != 0);
+        assert(tb376fcBenchScenarioNominalMs(sid) >= 9500U);
+    }
+    const uint32_t kInvalidProfiles[] = { 0U, 1U, 4U, 7U, 8U, 9U, 16U, 255U };
+    for (uint32_t p : kInvalidProfiles) {
+        assert(tb376fcBenchIsSupportedProfile(p) == 0);
+        BenchTestHarness h{};
+        h.vpW = TB376FC_BENCH_DEFAULT_VP_W;
+        h.vpH = TB376FC_BENCH_DEFAULT_VP_H;
+        Tb376fcBenchOps ops{ &h, h.vpW, h.vpH, benchTestEmitFrame, benchTestSleepMs,
+                             benchTestShouldStop, benchTestEmitMarker,
+                             nullptr, nullptr, nullptr };
+        Tb376fcBenchRunStats st{};
+        assert(tb376fcBenchRunProfile(&ops, p, &st) == -1);
+        assert(st.framesEmitted == 0U && st.markersEmitted == 0U && st.scenariosRun == 0U);
+    }
+
+    // 2. Full Suite (profile=5) and Pure Suite (profile=6): 5 scenarios in exact order 1..5
+    const uint32_t kSuiteProfiles[2] = {
+        TB376FC_BENCH_PROFILE_FULL_SUITE, TB376FC_BENCH_PROFILE_PURE_SUITE
+    };
+    for (uint32_t suiteProf : kSuiteProfiles) {
+        BenchTestHarness h{};
+        h.vpW = TB376FC_BENCH_DEFAULT_VP_W;
+        h.vpH = TB376FC_BENCH_DEFAULT_VP_H;
+        h.minPinchDistSq = 0xFFFFFFFFU;
+        Tb376fcBenchOps ops{ &h, h.vpW, h.vpH, benchTestEmitFrame, benchTestSleepMs,
+                             benchTestShouldStop, benchTestEmitMarker,
+                             nullptr, nullptr, nullptr };
+        Tb376fcBenchRunStats st{};
+        assert(tb376fcBenchRunProfile(&ops, suiteProf, &st) == 0);
+        assert(st.aborted == 0U);
+        assert(st.scenariosRun == 5U);
+        assert(st.markersEmitted == 10U && h.markerCount == 10U);
+        assert(h.invalidCoordCount == 0U);
+        assert(h.invalidEdgeCount == 0U);
+        assert(h.drv.activeTouchCount() == 0U);
+        assert(h.drv.stateOverloads == 0U && h.drv.zeroIdLookups == 0U);
+        assert(h.touchMarkerEmits == st.framesEmitted && st.framesEmitted > 3000U);
+
+        uint32_t totalActiveScenarioMs = 0U;
+        for (uint32_t i = 0U; i < 5U; ++i) {
+            const BenchMarkerEvent &mStart = h.markers[i * 2U];
+            const BenchMarkerEvent &mEnd = h.markers[i * 2U + 1U];
+            assert(mStart.scenarioId == (i + 1U) && mStart.action == TB376FC_BENCH_MARKER_START);
+            assert(mEnd.scenarioId == (i + 1U) && mEnd.action == TB376FC_BENCH_MARKER_END);
+            assert(mStart.activeFingersAtMarker == 0U);
+            assert(mEnd.activeFingersAtMarker == 0U);
+            assert(((mStart.aux >> 32U) & 0xFFFFFFFFULL) == suiteProf);
+            assert(((mEnd.aux >> 56U) & 0xFFULL) == 0ULL);
+            const uint32_t scenMs = mEnd.atSimMs - mStart.atSimMs;
+            assert(scenMs == tb376fcBenchScenarioNominalMs(i + 1U));
+            totalActiveScenarioMs += scenMs;
+        }
+        assert(totalActiveScenarioMs >= 58000U && totalActiveScenarioMs <= 62000U);
+    }
+
+    // 3. Individual scenario triggers (profile=10..15)
+    for (uint32_t p = TB376FC_BENCH_PROFILE_HOME_SWIPE; p <= TB376FC_BENCH_PROFILE_PINCH_PAN; ++p) {
+        BenchTestHarness h{};
+        h.vpW = TB376FC_BENCH_DEFAULT_VP_W;
+        h.vpH = TB376FC_BENCH_DEFAULT_VP_H;
+        h.minPinchDistSq = 0xFFFFFFFFU;
+        Tb376fcBenchOps ops{ &h, h.vpW, h.vpH, benchTestEmitFrame, benchTestSleepMs,
+                             benchTestShouldStop, benchTestEmitMarker,
+                             nullptr, nullptr, nullptr };
+        Tb376fcBenchRunStats st{};
+        assert(tb376fcBenchRunProfile(&ops, p, &st) == 0);
+        const uint32_t expectedSid = tb376fcBenchProfileToScenario(p);
+        assert(st.scenariosRun == 1U && st.markersEmitted == 2U && h.markerCount == 2U);
+        assert(h.markers[0].scenarioId == expectedSid && h.markers[0].action == TB376FC_BENCH_MARKER_START);
+        assert(h.markers[1].scenarioId == expectedSid && h.markers[1].action == TB376FC_BENCH_MARKER_END);
+        assert(st.simulatedMs == tb376fcBenchScenarioNominalMs(expectedSid));
+        assert(h.invalidCoordCount == 0U && h.invalidEdgeCount == 0U);
+        assert(h.drv.activeTouchCount() == 0U);
+        assert(h.drv.stateOverloads == 0U && h.drv.zeroIdLookups == 0U);
+
+        if (p == TB376FC_BENCH_PROFILE_CONTROL_CENTER || p == TB376FC_BENCH_PROFILE_MULTITASK_SWITCH) {
+            assert(st.edgeSwipeFrames > 200U);
+        } else {
+            assert(st.edgeSwipeFrames == 0U);
+        }
+        if (p == TB376FC_BENCH_PROFILE_PINCH_PAN) {
+            assert(st.multiTouchFrames > 600U);
+            assert(h.minPinchDistSq > 0U && h.maxPinchDistSq > (h.minPinchDistSq * 8U));
+        } else {
+            assert(st.multiTouchFrames == 0U);
+        }
+    }
+
+    // 4. Mid-run stop cancellation during single-finger drag AND 2-finger pinch releases cleanly
+    const uint32_t kAbortProfiles[2] = {
+        TB376FC_BENCH_PROFILE_HOME_SWIPE, TB376FC_BENCH_PROFILE_PINCH_PAN
+    };
+    for (uint32_t p : kAbortProfiles) {
+        BenchTestHarness h{};
+        h.vpW = TB376FC_BENCH_DEFAULT_VP_W;
+        h.vpH = TB376FC_BENCH_DEFAULT_VP_H;
+        h.minPinchDistSq = 0xFFFFFFFFU;
+        h.stopAfterFrames = 25U;
+        Tb376fcBenchOps ops{ &h, h.vpW, h.vpH, benchTestEmitFrame, benchTestSleepMs,
+                             benchTestShouldStop, benchTestEmitMarker,
+                             nullptr, nullptr, nullptr };
+        Tb376fcBenchRunStats st{};
+        assert(tb376fcBenchRunProfile(&ops, p, &st) == 0);
+        assert(st.aborted == 1U);
+        assert(h.drv.activeTouchCount() == 0U);  // Zero stuck contacts on abort!
+        assert(h.markerCount == 2U);
+        assert(h.markers[0].action == TB376FC_BENCH_MARKER_START);
+        assert(h.markers[1].action == TB376FC_BENCH_MARKER_END);
+        assert(((h.markers[1].aux >> 56U) & 0xFFULL) == 1ULL);
+    }
+
+    // 5. Pre-swipe physical contact cancellation + synchronized holdFilter_ reset during swipe/sleep interleaving
+    {
+        Sim24A446EventDriver drv{};
+        Tb376fcTouchFilterHoldFilter hold{};
+        tb376fcTouchFilterFilterReset(&hold);
+        uint8_t reportBuf[TB376FC_TOUCH_FILTER_HID_REPORT_BYTES]{};
+        size_t reportLen = 0U;
+
+        // Pre-existing physical contact #4 down before CMD_SWIPE arrives -> cancelled cleanly on swipe entry
+        Tb376fcTouchFilterHidContact physDown[1] = { { 4U, 1U, 0U, 0U, 1200U, 900U } };
+        uint8_t dither = 0U;
+        assert(tb376fcTouchFilterStepMultiTouchHold(&hold, true, 3504U, 2190U, physDown, 1U, &dither) == 1);
+        assert(tb376fcTouchFilterBuildMultiTouchInputReport(physDown, 1U, reportBuf, sizeof(reportBuf), &reportLen) == 0);
+        const Sim24A446CollectionEvent evDown = drv.handleReport(reportBuf, reportLen, 0U);
+        assert(evDown.emitted && drv.activeTouchCount() == 1U);
+
+        // cancelContactsForSleepLocked(true) lifts & cancels physical contact #4 and resets holdFilter_
+        Tb376fcTouchFilterHidContact physCancel[1] = { { 4U, 0U, 1U, 0U, 1200U, 900U } };
+        assert(tb376fcTouchFilterStepMultiTouchHold(&hold, true, 3504U, 2190U, physCancel, 1U, &dither) == 1);
+        assert(tb376fcTouchFilterBuildMultiTouchInputReport(physCancel, 1U, reportBuf, sizeof(reportBuf), &reportLen) == 0);
+        const Sim24A446CollectionEvent evCancel = drv.handleReport(reportBuf, reportLen, (1U << 3U));
+        assert(evCancel.emitted);
+        tb376fcTouchFilterFilterReset(&hold);
+        assert(drv.activeTouchCount() == 0U);
+
+        // Subsequent benchmark profile runs cleanly through holdFilter_ + HID report packing with interleaved resets
+        BenchTestHarness h{};
+        h.vpW = TB376FC_BENCH_DEFAULT_VP_W;
+        h.vpH = TB376FC_BENCH_DEFAULT_VP_H;
+        h.minPinchDistSq = 0xFFFFFFFFU;
+        h.stopAfterFrames = 40U;
+        struct SyncCtx {
+            BenchTestHarness *h;
+            Tb376fcTouchFilterHoldFilter *hold;
+            uint32_t resets;
+        } sctx{ &h, &hold, 0U };
+        Tb376fcBenchOps ops{};
+        ops.ctx = &sctx;
+        ops.vpW = h.vpW;
+        ops.vpH = h.vpH;
+        ops.emitFrame = [](void *rawCtx, const Tb376fcBenchContact *contacts, uint8_t count, uint8_t edgeSwipe) {
+            auto *sc = static_cast<SyncCtx *>(rawCtx);
+            Tb376fcTouchFilterHidContact hc[TB376FC_TOUCH_FILTER_MAX_CONTACTS]{};
+            for (uint8_t i = 0U; i < count; ++i) {
+                hc[i] = { contacts[i].trackingId, contacts[i].tipDown, 0U, 0U, contacts[i].x, contacts[i].y };
+            }
+            uint8_t kd = 0U;
+            (void)tb376fcTouchFilterStepMultiTouchHold(sc->hold, true, sc->h->vpW, sc->h->vpH, hc, count, &kd);
+            benchTestEmitFrame(sc->h, contacts, count, edgeSwipe);
+            if ((sc->h->framesSeen % 10U) == 0U) {
+                // Simulates serialized sleep/reset boundary between locked emitHidReportEx calls
+                tb376fcTouchFilterFilterReset(sc->hold);
+                sc->resets++;
+            }
+        };
+        ops.sleepMs = [](void *rawCtx, uint32_t ms) {
+            benchTestSleepMs(static_cast<SyncCtx *>(rawCtx)->h, ms);
+        };
+        ops.shouldStop = [](void *rawCtx) -> int {
+            return benchTestShouldStop(static_cast<SyncCtx *>(rawCtx)->h);
+        };
+        ops.emitMarker = [](void *rawCtx, uint32_t id, uint32_t act, uint64_t aux) {
+            benchTestEmitMarker(static_cast<SyncCtx *>(rawCtx)->h, id, act, aux);
+        };
+        Tb376fcBenchRunStats st{};
+        assert(tb376fcBenchRunProfile(&ops, TB376FC_BENCH_PROFILE_HOME_SWIPE, &st) == 0);
+        assert(sctx.resets >= 3U);
+        assert(h.drv.activeTouchCount() == 0U);
+    }
+
+    std::printf("[PASS] Suite 9: deterministic benchmark gesture profiles (5, 6, 10..15), 2-finger pinch/pan & abort safety\n");
+}
+
+// ============================================================================
+// Suite 10: 120.00 Hz (8333 us) Deadline-Tracked Pacing & Stall Resync Proof
+// ============================================================================
+struct PacedBenchHarness {
+    uint64_t clockTicks;      // Simulated 24 MHz ARM Generic Timer (24 ticks/us)
+    uint32_t emitWorkTicks;   // Simulated emitHidReportEx + handleReport cost
+    uint32_t wakeSlopTicks;   // Simulated XNU timer coalescing wakeup overshoot
+    uint32_t stepCalls;
+    uint32_t activeMovePairs;
+    uint64_t activeMoveSumTicks;
+    uint64_t lastActiveFrameTicks;
+    uint8_t prevTipDown;
+};
+
+static uint64_t pacedNowTicks(void *rawCtx) {
+    return static_cast<PacedBenchHarness *>(rawCtx)->clockTicks;
+}
+
+static uint64_t pacedUsToTicks(void * /*rawCtx*/, uint32_t us) {
+    return static_cast<uint64_t>(us) * 24ULL;  // Exact 24 MHz SM8735 cntvct_el0
+}
+
+static void pacedDelayUntil(void *rawCtx, uint64_t deadlineTicks) {
+    auto *h = static_cast<PacedBenchHarness *>(rawCtx);
+    h->stepCalls++;
+    if (deadlineTicks > h->clockTicks) {
+        // Simulate realistic varying XNU timer coalescing (+750..1150 us)
+        const uint64_t jitterTicks = static_cast<uint64_t>((h->stepCalls * 37U) % 401U) * 24ULL;
+        h->clockTicks = deadlineTicks + h->wakeSlopTicks + jitterTicks;
+    }
+}
+
+static void pacedSleepMs(void *rawCtx, uint32_t ms) {
+    auto *h = static_cast<PacedBenchHarness *>(rawCtx);
+    h->clockTicks += static_cast<uint64_t>(ms) * 24000ULL;
+    h->prevTipDown = 0U;
+}
+
+static void pacedEmitFrame(
+    void *rawCtx,
+    const Tb376fcBenchContact *contacts,
+    uint8_t count,
+    uint8_t /*edgeSwipe*/) {
+    auto *h = static_cast<PacedBenchHarness *>(rawCtx);
+    assert(count >= 1U);
+    const uint64_t ts = h->clockTicks;
+    const uint8_t down = contacts[0].tipDown;
+    if (down != 0U && h->prevTipDown != 0U) {
+        h->activeMovePairs++;
+        h->activeMoveSumTicks += (ts - h->lastActiveFrameTicks);
+    }
+    h->lastActiveFrameTicks = ts;
+    h->prevTipDown = down;
+    h->clockTicks += h->emitWorkTicks;
+}
+
+static void testSuite10DeadlinePacing120Hz() {
+    // 1. Step ms -> us mapping
+    assert(tb376fcBenchStepMsToUs(8U) == 8333U);
+    assert(tb376fcBenchStepMsToUs(7U) == 7000U);
+    assert(tb376fcBenchStepMsToUs(16U) == 16000U);
+    assert(tb376fcBenchStepMsToUs(25U) == 25000U);
+    assert(tb376fcBenchStepMsToUs(0U) == 0U);
+
+    // 2. Zero cumulative drift over 200 steps under simulated 1 ms XNU timer coalescing
+    {
+        const uint64_t kStepTicks = 8333ULL * 24ULL;  // 199,992 ticks @ 24 MHz
+        uint64_t now = 24000000ULL;
+        const uint64_t t0 = now;
+        Tb376fcBenchPacer p{};
+        tb376fcBenchPacerStart(&p, now, kStepTicks, 8U, 8333U);
+        assert(p.active == 1U);
+
+        for (uint32_t i = 0U; i < 200U; ++i) {
+            now += 150ULL * 24ULL;  // 150 us handleReport execution time
+            uint64_t dl = 0ULL;
+            const int needSleep = tb376fcBenchPacerNextDeadline(&p, now, &dl);
+            assert(needSleep == 1);
+            assert(dl == t0 + (static_cast<uint64_t>(i + 1U) * kStepTicks));
+            // Simulate 800..1150 us XNU timer coalescing overshoot on every wakeup
+            const uint64_t slopUs = 800ULL + ((i * 53ULL) % 351ULL);
+            now = dl + (slopUs * 24ULL);
+        }
+        assert(p.resyncCount == 0U);
+        assert(p.lateStepCount == 0U);
+        // Total elapsed time for 200 steps MUST equal 200 * 8.333 ms + last wakeup slop (zero drift!)
+        const uint64_t totalTicks = now - t0;
+        const uint64_t idealTicks = 200ULL * kStepTicks;
+        assert(totalTicks >= idealTicks && (totalTicks - idealTicks) <= (1200ULL * 24ULL));
+    }
+
+    // 3. Mild 1..2 step overrun recovers phase without resync; >2 steps late resyncs cleanly
+    {
+        const uint64_t kStepTicks = 8333ULL * 24ULL;
+        uint64_t now = 1000000ULL;
+        Tb376fcBenchPacer p{};
+        tb376fcBenchPacerStart(&p, now, kStepTicks, 8U, 8333U);
+        uint64_t dl = 0ULL;
+        assert(tb376fcBenchPacerNextDeadline(&p, now, &dl) == 1);
+        assert(dl == 1000000ULL + kStepTicks);
+
+        // Mild +1.4-step overrun (<= 2 steps late): no resync, skips sleep once, re-locks phase
+        const uint64_t mildLateNow = dl + (kStepTicks * 14ULL) / 10ULL;
+        assert(tb376fcBenchPacerNextDeadline(&p, mildLateNow, &dl) == 0);
+        assert(p.resyncCount == 0U && p.lateStepCount == 1U);
+        assert(dl == 1000000ULL + 2ULL * kStepTicks);
+        // Next step resumes sleeping cleanly to 3 * kStepTicks
+        assert(tb376fcBenchPacerNextDeadline(&p, mildLateNow + 1000ULL, &dl) == 1);
+        assert(dl == 1000000ULL + 3ULL * kStepTicks);
+
+        // Severe +3.5-step stall (> 2 steps late): resyncs nextDeadlineTicks = now before +stepTicks
+        const uint64_t stalledNow = dl + (kStepTicks * 35ULL) / 10ULL;
+        assert(tb376fcBenchPacerNextDeadline(&p, stalledNow, &dl) == 1);
+        assert(p.resyncCount == 1U);
+        assert(dl == stalledNow + kStepTicks);
+
+        // Early wakeup (now < nextDeadlineTicks) causes zero underflow or resync
+        assert(tb376fcBenchPacerNextDeadline(&p, dl - 5000ULL, &dl) == 1);
+        assert(p.resyncCount == 1U);
+
+        // Near-UINT64_MAX overflow guard (UBSan clean)
+        Tb376fcBenchPacer ov{};
+        tb376fcBenchPacerStart(&ov, UINT64_MAX - 100ULL, kStepTicks, 8U, 8333U);
+        assert(tb376fcBenchPacerNextDeadline(&ov, UINT64_MAX - 50ULL, &dl) == 1);
+        assert(dl == UINT64_MAX);
+    }
+
+    // 4. End-to-end paced HOME_SWIPE (10), FULL_SUITE (5), and PINCH_PAN (15) prove 120.00 Hz cadence
+    const uint32_t kPacedProfiles[3] = {
+        TB376FC_BENCH_PROFILE_HOME_SWIPE,
+        TB376FC_BENCH_PROFILE_FULL_SUITE,
+        TB376FC_BENCH_PROFILE_PINCH_PAN
+    };
+    for (uint32_t prof : kPacedProfiles) {
+        PacedBenchHarness ph{};
+        ph.clockTicks = 24000000ULL;
+        ph.emitWorkTicks = 150U * 24U;   // 150 us HID dispatch work
+        ph.wakeSlopTicks = 750U * 24U;   // +750..1150 us XNU coalescing slop
+        Tb376fcBenchOps ops{};
+        ops.ctx = &ph;
+        ops.vpW = TB376FC_BENCH_DEFAULT_VP_W;
+        ops.vpH = TB376FC_BENCH_DEFAULT_VP_H;
+        ops.emitFrame = pacedEmitFrame;
+        ops.sleepMs = pacedSleepMs;
+        ops.nowTicks = pacedNowTicks;
+        ops.usToTicks = pacedUsToTicks;
+        ops.delayUntil = pacedDelayUntil;
+
+        Tb376fcBenchRunStats st{};
+        assert(tb376fcBenchRunProfile(&ops, prof, &st) == 0);
+        assert(st.aborted == 0U);
+        assert(st.pacedSteps > 1000U);
+        assert(st.pacerResyncs == 0U);
+        assert(st.pacerLateSteps == 0U);
+        assert(ph.activeMovePairs > 900U);
+
+        // Average active touch interval across entire profile must sit squarely at 8333 us (~120.00 Hz),
+        // never drifting toward 9140 us (110.7 Hz)! (Allow tiny margin for 7 ms fast-dismiss flicks in profile=5.)
+        const uint64_t avgIntervalUs = (ph.activeMoveSumTicks / ph.activeMovePairs) / 24ULL;
+        if (prof == TB376FC_BENCH_PROFILE_FULL_SUITE) {
+            assert(avgIntervalUs >= 8200ULL && avgIntervalUs <= 8380ULL);
+        } else {
+            assert(avgIntervalUs >= 8320ULL && avgIntervalUs <= 8350ULL);
+        }
+    }
+
+    std::printf("[PASS] Suite 10: 120.00 Hz (8333 us) deadline pacing, coalescing drift cancellation & >2-step stall resync\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1189,6 +1662,8 @@ int main() {
     testSuite6RotationMapping();
     testSuite7StylusPalmConcurrency();
     testSuite8EndToEndSpiToHidAndStylus();
-    std::printf("ALL 8 MULTI-TOUCH SUITES PASSED!\n");
+    testSuite9BenchGestureProfiles();
+    testSuite10DeadlinePacing120Hz();
+    std::printf("ALL 10 MULTI-TOUCH & BENCHMARK GESTURE SUITES PASSED!\n");
     return 0;
 }
