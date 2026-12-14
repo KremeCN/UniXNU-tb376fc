@@ -4,7 +4,7 @@ new file mode 100644
 +++ b/bsd/kern/tb376fc_cs4k_par.h
 @@ -0,0 +1,177 @@
 +/*
-+ * TB376FC F2-01: Pure-logic parallel `cs_native4k_prepare()` planning, chunk
++ * TB376FC: Pure-logic parallel `cs_native4k_prepare()` planning, chunk
 + * bounds, disjoint storage indexing, and bounded milestone telemetry helpers
 + * for `bsd/kern/ubc_subr.c` (Lenovo TB376FC / SM8735P, iPadOS 27.0.1 / 24A446).
 + *

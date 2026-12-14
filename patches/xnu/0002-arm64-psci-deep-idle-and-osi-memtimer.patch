@@ -1368,9 +1368,10 @@ new file mode 100644
 +#endif /* TB376FC_PSCI_STAGE4B_H */
 diff --git a/osfmk/arm64/tb376fc_psci_deep_idle.h b/osfmk/arm64/tb376fc_psci_deep_idle.h
 new file mode 100644
+index 0000000..c147305
 --- /dev/null
 +++ b/osfmk/arm64/tb376fc_psci_deep_idle.h
-@@ -0,0 +1,1504 @@
+@@ -0,0 +1,1562 @@
 +/*
 + * tb376fc_psci_deep_idle.h — TB376FC SLEEP-03A Stage 4B-2A/2B Deep Idle Logic
 + *
@@ -2124,6 +2125,64 @@ new file mode 100644
 +    return (s2idle_sleep != 0U)
 +        ? TB376FC_PSCI_S2IDLE_USER_IDLE_LEVEL
 +        : TB376FC_PSCI_AWAKE_USER_IDLE_LEVEL;
++}
++
++/*
++ * Lock-free awake fast-path eligibility check for Stage 4B-2:
++ *   When the system is NOT in S2Idle SLEEP and no software deferred IPIs are
++ *   pending for any core, `tb376fc_psci_4b2_plan_enter()` never modifies
++ *   collapse/memtimer state and reduces to pure Stage 4A-1 retention vs WFI.
++ *   Bypassing `rt->lock` avoids cross-core spinlock contention and shared
++ *   cacheline dirtying across all 8 cores on every awake `machine_idle()`.
++ */
++static inline int
++tb376fc_psci_4b2_can_fastpath_awake(
++    uint32_t s2idle_state,
++    uint32_t def_ipi_pending_mask)
++{
++    return (s2idle_state != TB376FC_T4_S2IDLE_STATE_SLEEP &&
++            def_ipi_pending_mask == 0U) ? 1 : 0;
++}
++
++typedef enum Tb376fcPsciS2idleTransition {
++    TB376FC_PSCI_S2TRANS_NONE  = 0,
++    TB376FC_PSCI_S2TRANS_SLEEP = 1,
++    TB376FC_PSCI_S2TRANS_WAKE  = 2
++} Tb376fcPsciS2idleTransition;
++
++/*
++ * Serialized S2Idle transition step (invoke under the transition lock with a
++ * fresh live `live_s2idle_state` sample):
++ *   - Re-evaluates `live_sleep = (live_s2idle_state == SLEEP) ? 1 : 0`.
++ *   - If `live_sleep == *io_last_sleep`, returns NONE so a stale racer from an
++ *     earlier transition cannot overwrite a newer state.
++ *   - Otherwise updates `*io_last_sleep = live_sleep`, computes the exact target
++ *     `timer_user_idle_level` (128 on SLEEP, 0 on WAKE), and returns SLEEP/WAKE.
++ */
++static inline uint32_t
++tb376fc_psci_4b2_step_s2idle_transition(
++    uint32_t live_s2idle_state,
++    uint32_t *io_last_sleep,
++    int *out_user_idle_level)
++{
++    const uint32_t live_sleep =
++        (live_s2idle_state == TB376FC_T4_S2IDLE_STATE_SLEEP) ? 1U : 0U;
++    if (io_last_sleep == NULL) {
++        return (uint32_t)TB376FC_PSCI_S2TRANS_NONE;
++    }
++    if (live_sleep == *io_last_sleep) {
++        if (out_user_idle_level != NULL) {
++            *out_user_idle_level = tb376fc_psci_4b2_s2idle_user_idle_level(live_sleep);
++        }
++        return (uint32_t)TB376FC_PSCI_S2TRANS_NONE;
++    }
++    *io_last_sleep = live_sleep;
++    if (out_user_idle_level != NULL) {
++        *out_user_idle_level = tb376fc_psci_4b2_s2idle_user_idle_level(live_sleep);
++    }
++    return (live_sleep != 0U)
++        ? (uint32_t)TB376FC_PSCI_S2TRANS_SLEEP
++        : (uint32_t)TB376FC_PSCI_S2TRANS_WAKE;
 +}
 +
 +/* Shared earliest-deadline recompute across BOTH collapsed CPUs and pending
@@ -2888,7 +2947,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  
  /**
   * On supported hardware, debuggable builds make the HID bits read-only
-@@ -372,6 +375,1998 @@ wfe_process_recommendation(void)
+@@ -372,6 +375,2083 @@ wfe_process_recommendation(void)
  	return ipending;
  }
  
@@ -2997,6 +3056,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
 +	uint8_t  use_hvc;
 +	uint8_t  standby_log;
 +	uint8_t  has_4b2_rt;
++	uint32_t s2idle_trans_lock;
 +};
 +
 +static struct tb376fc_psci_idle_state g_tb376fc_psci_idle;
@@ -4254,9 +4314,46 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
 +	}
 +}
 +
++struct tb376fc_psci_wake_attr_report {
++	uint32_t valid;
++	uint32_t maxc;
++	uint32_t idle_mask;
++	uint32_t pc_mask;
++	uint32_t def_ipi_us;
++	uint32_t dt[TB376FC_PSCI_4B1_MAX_CPUS];
++	uint32_t ds[TB376FC_PSCI_4B1_MAX_CPUS];
++	uint64_t d_tmr;
++	uint64_t d_sgi;
++	uint64_t d_na8;
++	uint64_t d_lt10;
++	uint64_t d_rem_wfi;
++	uint64_t d_rem_ret;
++	uint64_t d_irq;
++	uint64_t d_sigp;
++	uint64_t d_exp;
++	uint64_t d_mt;
++	uint64_t d_gate;
++	uint64_t d_wfe;
++	uint64_t d_sgi_idle;
++	uint64_t d_sgi_def;
++	uint64_t d_sgi_can;
++	uint64_t d_sgi_ast;
++	uint64_t d_sgi_mnt;
++	uint64_t d_mt_sgi;
++	uint64_t d_sgi_oth;
++	uint64_t d_def_arm;
++	uint64_t d_def_sav;
++	uint64_t d_def_fir;
++	uint64_t d_def_slf;
++	uint64_t d_def_fls;
++	uint64_t d_def_rly;
++	uint64_t d_def_byp;
++};
++
 +static void
-+tb376fc_psci_wake_attr_on_wake(void)
++tb376fc_psci_wake_attr_capture_on_wake(struct tb376fc_psci_wake_attr_report *rep)
 +{
++	rep->valid = 0U;
 +	const uint32_t eff = os_atomic_load(&g_tb376fc_psci_idle.effective_mode, relaxed);
 +	Tb376fcPsci4b2Runtime *rt = tb376fc_psci_4b2_rt();
 +	if (eff < TB376FC_PSCI_IDLE_MODE_CPU0_PC || rt == NULL) {
@@ -4266,113 +4363,161 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
 +	const uint32_t plan_seen = __atomic_exchange_n(&rt->s2_idle_seen_mask, 0U, __ATOMIC_ACQ_REL);
 +	const uint32_t pc_mask = __atomic_exchange_n(&rt->s2_pc_seen_mask, 0U, __ATOMIC_ACQ_REL);
 +	const uint32_t wfe_seen = __atomic_exchange_n(&rt->s2_wfe_seen_mask, 0U, __ATOMIC_ACQ_REL);
-+	const uint32_t idle_mask = (plan_seen | wfe_seen) & 0xffU;
 +	const uint32_t valid = __atomic_exchange_n(&rt->s2_wake_snap_valid, 0U, __ATOMIC_ACQ_REL);
 +	if (g_tb376fc_psci_idle.standby_log == 0U || valid == 0U) {
 +		return;
 +	}
 +	uint32_t cur_tmr[TB376FC_PSCI_4B1_MAX_CPUS];
 +	uint32_t cur_sgi[TB376FC_PSCI_4B1_MAX_CPUS];
-+	uint32_t dt[TB376FC_PSCI_4B1_MAX_CPUS];
-+	uint32_t ds[TB376FC_PSCI_4B1_MAX_CPUS];
 +	tb376fc_psci_read_u32_arr8_weak(armcpu_core_timer, cur_tmr);
 +	tb376fc_psci_read_u32_arr8_weak(armcpu_core_sgi, cur_sgi);
 +
-+	const uint64_t d_tmr = tb376fc_psci_4b2_u32_array_deltas(
-+		cur_tmr, rt->s2_tmr_snap, dt, TB376FC_PSCI_4B1_MAX_CPUS);
-+	const uint64_t d_sgi = tb376fc_psci_4b2_u32_array_deltas(
-+		cur_sgi, rt->s2_sgi_snap, ds, TB376FC_PSCI_4B1_MAX_CPUS);
-+	const uint64_t d_na8 = tb376fc_psci_4b2_u64_delta(
++	rep->maxc = maxc;
++	rep->idle_mask = (plan_seen | wfe_seen) & 0xffU;
++	rep->pc_mask = pc_mask & 0xffU;
++	rep->def_ipi_us = rt->def_ipi_us;
++	rep->d_tmr = tb376fc_psci_4b2_u32_array_deltas(
++		cur_tmr, rt->s2_tmr_snap, rep->dt, TB376FC_PSCI_4B1_MAX_CPUS);
++	rep->d_sgi = tb376fc_psci_4b2_u32_array_deltas(
++		cur_sgi, rt->s2_sgi_snap, rep->ds, TB376FC_PSCI_4B1_MAX_CPUS);
++	rep->d_na8 = tb376fc_psci_4b2_u64_delta(
 +		__atomic_load_n(&rt->cl_blk_not_all8, __ATOMIC_RELAXED), rt->s2_clblk_not_all8_snap);
-+	const uint64_t d_lt10 = tb376fc_psci_4b2_u64_delta(
++	rep->d_lt10 = tb376fc_psci_4b2_u64_delta(
 +		__atomic_load_n(&rt->cl_blk_lt10ms, __ATOMIC_RELAXED), rt->s2_clblk_lt10ms_snap);
-+	const uint64_t d_rem_wfi = tb376fc_psci_4b2_u64_delta(
++	rep->d_rem_wfi = tb376fc_psci_4b2_u64_delta(
 +		__atomic_load_n(&rt->rej_rem_wfi, __ATOMIC_RELAXED), rt->s2_rej_rem_wfi_snap);
-+	const uint64_t d_rem_ret = tb376fc_psci_4b2_u64_delta(
++	rep->d_rem_ret = tb376fc_psci_4b2_u64_delta(
 +		__atomic_load_n(&rt->rej_rem_ret, __ATOMIC_RELAXED), rt->s2_rej_rem_ret_snap);
-+	const uint64_t d_irq = tb376fc_psci_4b2_u64_delta(
++	rep->d_irq = tb376fc_psci_4b2_u64_delta(
 +		__atomic_load_n(&rt->rej_irq, __ATOMIC_RELAXED), rt->s2_rej_irq_snap);
-+	const uint64_t d_sigp = tb376fc_psci_4b2_u64_delta(
++	rep->d_sigp = tb376fc_psci_4b2_u64_delta(
 +		__atomic_load_n(&rt->rej_sigp, __ATOMIC_RELAXED), rt->s2_rej_sigp_snap);
-+	const uint64_t d_exp = tb376fc_psci_4b2_u64_delta(
++	rep->d_exp = tb376fc_psci_4b2_u64_delta(
 +		__atomic_load_n(&rt->rej_exp, __ATOMIC_RELAXED), rt->s2_rej_exp_snap);
-+	const uint64_t d_mt = tb376fc_psci_4b2_u64_delta(
++	rep->d_mt = tb376fc_psci_4b2_u64_delta(
 +		__atomic_load_n(&rt->rej_mt, __ATOMIC_RELAXED), rt->s2_rej_mt_snap);
-+	const uint64_t d_gate = tb376fc_psci_4b2_u64_delta(
++	rep->d_gate = tb376fc_psci_4b2_u64_delta(
 +		__atomic_load_n(&rt->rej_gate, __ATOMIC_RELAXED), rt->s2_rej_gate_snap) +
 +		tb376fc_psci_4b2_u64_delta(
 +		__atomic_load_n(&rt->rej_mt_unready, __ATOMIC_RELAXED), rt->s2_rej_mt_unready_snap);
-+	const uint64_t d_wfe = tb376fc_psci_4b2_u64_delta(
++	rep->d_wfe = tb376fc_psci_4b2_u64_delta(
 +		__atomic_load_n(&rt->rej_wfe, __ATOMIC_RELAXED), rt->s2_rej_wfe_snap);
-+	const uint64_t d_sgi_idle = tb376fc_psci_4b2_u64_delta(
++	rep->d_sgi_idle = tb376fc_psci_4b2_u64_delta(
 +		__atomic_load_n(&rt->sgi_src_idle, __ATOMIC_RELAXED), rt->s2_sgi_src_idle_snap);
-+	const uint64_t d_sgi_def = tb376fc_psci_4b2_u64_delta(
++	rep->d_sgi_def = tb376fc_psci_4b2_u64_delta(
 +		__atomic_load_n(&rt->sgi_src_def, __ATOMIC_RELAXED), rt->s2_sgi_src_def_snap);
-+	const uint64_t d_sgi_can = tb376fc_psci_4b2_u64_delta(
++	rep->d_sgi_can = tb376fc_psci_4b2_u64_delta(
 +		__atomic_load_n(&rt->sgi_src_can, __ATOMIC_RELAXED), rt->s2_sgi_src_can_snap);
-+	const uint64_t d_sgi_ast = tb376fc_psci_4b2_u64_delta(
++	rep->d_sgi_ast = tb376fc_psci_4b2_u64_delta(
 +		__atomic_load_n(&rt->sgi_src_ast, __ATOMIC_RELAXED), rt->s2_sgi_src_ast_snap);
-+	const uint64_t d_sgi_mnt = tb376fc_psci_4b2_u64_delta(
++	rep->d_sgi_mnt = tb376fc_psci_4b2_u64_delta(
 +		__atomic_load_n(&rt->sgi_src_mnt, __ATOMIC_RELAXED), rt->s2_sgi_src_mnt_snap);
-+	const uint64_t d_mt_sgi = tb376fc_psci_4b2_u64_delta(
++	rep->d_mt_sgi = tb376fc_psci_4b2_u64_delta(
 +		__atomic_load_n(&rt->memtimer_sgi_wakes, __ATOMIC_RELAXED), rt->s2_mt_sgi_snap);
-+	const uint64_t d_sgi_oth = tb376fc_psci_4b2_sgi_other(
-+		d_sgi, d_sgi_idle + d_sgi_def + d_sgi_ast + d_sgi_mnt + d_mt_sgi);
-+
-+	printf("[tb376fc-psci-wake] tmr=%llu sgi=%llu maxc=%u clblk=%llu/%llu\n",
-+	    (unsigned long long)d_tmr,
-+	    (unsigned long long)d_sgi,
-+	    (unsigned int)maxc,
-+	    (unsigned long long)d_na8,
-+	    (unsigned long long)d_lt10);
-+	printf("[tb376fc-psci-wcore] t=%u,%u,%u,%u,%u,%u,%u,%u s=%u,%u,%u,%u,%u,%u,%u,%u\n",
-+	    (unsigned int)dt[0], (unsigned int)dt[1], (unsigned int)dt[2], (unsigned int)dt[3],
-+	    (unsigned int)dt[4], (unsigned int)dt[5], (unsigned int)dt[6], (unsigned int)dt[7],
-+	    (unsigned int)ds[0], (unsigned int)ds[1], (unsigned int)ds[2], (unsigned int)ds[3],
-+	    (unsigned int)ds[4], (unsigned int)ds[5], (unsigned int)ds[6], (unsigned int)ds[7]);
-+	printf("[tb376fc-psci-wrej] rem=%llu/%llu irq=%llu sigp=%llu exp=%llu mt=%llu gate=%llu wfe=%llu im=0x%02x pm=0x%02x\n",
-+	    (unsigned long long)d_rem_wfi,
-+	    (unsigned long long)d_rem_ret,
-+	    (unsigned long long)d_irq,
-+	    (unsigned long long)d_sigp,
-+	    (unsigned long long)d_exp,
-+	    (unsigned long long)d_mt,
-+	    (unsigned long long)d_gate,
-+	    (unsigned long long)d_wfe,
-+	    (unsigned int)idle_mask,
-+	    (unsigned int)(pc_mask & 0xffU));
-+	printf("[tb376fc-psci-wsgi] idle=%llu def=%llu can=%llu ast=%llu mnt=%llu mt=%llu oth=%llu\n",
-+	    (unsigned long long)d_sgi_idle,
-+	    (unsigned long long)d_sgi_def,
-+	    (unsigned long long)d_sgi_can,
-+	    (unsigned long long)d_sgi_ast,
-+	    (unsigned long long)d_sgi_mnt,
-+	    (unsigned long long)d_mt_sgi,
-+	    (unsigned long long)d_sgi_oth);
-+	if (rt->def_ipi_us != 0U) {
-+		const uint64_t d_def_arm = tb376fc_psci_4b2_u64_delta(
++	rep->d_sgi_oth = tb376fc_psci_4b2_sgi_other(
++		rep->d_sgi, rep->d_sgi_idle + rep->d_sgi_def + rep->d_sgi_ast + rep->d_sgi_mnt + rep->d_mt_sgi);
++	if (rep->def_ipi_us != 0U) {
++		rep->d_def_arm = tb376fc_psci_4b2_u64_delta(
 +			__atomic_load_n(&rt->def_ipi_armed, __ATOMIC_RELAXED), rt->s2_def_ipi_armed_snap);
-+		const uint64_t d_def_sav = tb376fc_psci_4b2_u64_delta(
++		rep->d_def_sav = tb376fc_psci_4b2_u64_delta(
 +			__atomic_load_n(&rt->def_ipi_saved, __ATOMIC_RELAXED), rt->s2_def_ipi_saved_snap);
-+		const uint64_t d_def_fir = tb376fc_psci_4b2_u64_delta(
++		rep->d_def_fir = tb376fc_psci_4b2_u64_delta(
 +			__atomic_load_n(&rt->def_ipi_fired, __ATOMIC_RELAXED), rt->s2_def_ipi_fired_snap);
-+		const uint64_t d_def_slf = tb376fc_psci_4b2_u64_delta(
++		rep->d_def_slf = tb376fc_psci_4b2_u64_delta(
 +			__atomic_load_n(&rt->def_ipi_selfwake, __ATOMIC_RELAXED), rt->s2_def_ipi_selfwake_snap);
-+		const uint64_t d_def_fls = tb376fc_psci_4b2_u64_delta(
++		rep->d_def_fls = tb376fc_psci_4b2_u64_delta(
 +			__atomic_load_n(&rt->def_ipi_flushed, __ATOMIC_RELAXED), rt->s2_def_ipi_flushed_snap);
-+		const uint64_t d_def_rly = tb376fc_psci_4b2_u64_delta(
++		rep->d_def_rly = tb376fc_psci_4b2_u64_delta(
 +			__atomic_load_n(&rt->def_ipi_mt_relay, __ATOMIC_RELAXED), rt->s2_def_ipi_mt_relay_snap);
-+		const uint64_t d_def_byp = tb376fc_psci_4b2_u64_delta(
++		rep->d_def_byp = tb376fc_psci_4b2_u64_delta(
 +			__atomic_load_n(&rt->def_ipi_bypass, __ATOMIC_RELAXED), rt->s2_def_ipi_bypass_snap);
++	}
++	rep->valid = 1U;
++}
++
++static void
++tb376fc_psci_wake_attr_print(const struct tb376fc_psci_wake_attr_report *rep)
++{
++	if (rep->valid == 0U) {
++		return;
++	}
++	printf("[tb376fc-psci-wake] tmr=%llu sgi=%llu maxc=%u clblk=%llu/%llu\n",
++	    (unsigned long long)rep->d_tmr,
++	    (unsigned long long)rep->d_sgi,
++	    (unsigned int)rep->maxc,
++	    (unsigned long long)rep->d_na8,
++	    (unsigned long long)rep->d_lt10);
++	printf("[tb376fc-psci-wcore] t=%u,%u,%u,%u,%u,%u,%u,%u s=%u,%u,%u,%u,%u,%u,%u,%u\n",
++	    (unsigned int)rep->dt[0], (unsigned int)rep->dt[1], (unsigned int)rep->dt[2], (unsigned int)rep->dt[3],
++	    (unsigned int)rep->dt[4], (unsigned int)rep->dt[5], (unsigned int)rep->dt[6], (unsigned int)rep->dt[7],
++	    (unsigned int)rep->ds[0], (unsigned int)rep->ds[1], (unsigned int)rep->ds[2], (unsigned int)rep->ds[3],
++	    (unsigned int)rep->ds[4], (unsigned int)rep->ds[5], (unsigned int)rep->ds[6], (unsigned int)rep->ds[7]);
++	printf("[tb376fc-psci-wrej] rem=%llu/%llu irq=%llu sigp=%llu exp=%llu mt=%llu gate=%llu wfe=%llu im=0x%02x pm=0x%02x\n",
++	    (unsigned long long)rep->d_rem_wfi,
++	    (unsigned long long)rep->d_rem_ret,
++	    (unsigned long long)rep->d_irq,
++	    (unsigned long long)rep->d_sigp,
++	    (unsigned long long)rep->d_exp,
++	    (unsigned long long)rep->d_mt,
++	    (unsigned long long)rep->d_gate,
++	    (unsigned long long)rep->d_wfe,
++	    (unsigned int)rep->idle_mask,
++	    (unsigned int)rep->pc_mask);
++	printf("[tb376fc-psci-wsgi] idle=%llu def=%llu can=%llu ast=%llu mnt=%llu mt=%llu oth=%llu\n",
++	    (unsigned long long)rep->d_sgi_idle,
++	    (unsigned long long)rep->d_sgi_def,
++	    (unsigned long long)rep->d_sgi_can,
++	    (unsigned long long)rep->d_sgi_ast,
++	    (unsigned long long)rep->d_sgi_mnt,
++	    (unsigned long long)rep->d_mt_sgi,
++	    (unsigned long long)rep->d_sgi_oth);
++	if (rep->def_ipi_us != 0U) {
 +		printf("[tb376fc-psci-wdef] us=%u arm=%llu sav=%llu fir=%llu slf=%llu fls=%llu rly=%llu byp=%llu\n",
-+		    (unsigned int)rt->def_ipi_us,
-+		    (unsigned long long)d_def_arm,
-+		    (unsigned long long)d_def_sav,
-+		    (unsigned long long)d_def_fir,
-+		    (unsigned long long)d_def_slf,
-+		    (unsigned long long)d_def_fls,
-+		    (unsigned long long)d_def_rly,
-+		    (unsigned long long)d_def_byp);
++		    (unsigned int)rep->def_ipi_us,
++		    (unsigned long long)rep->d_def_arm,
++		    (unsigned long long)rep->d_def_sav,
++		    (unsigned long long)rep->d_def_fir,
++		    (unsigned long long)rep->d_def_slf,
++		    (unsigned long long)rep->d_def_fls,
++		    (unsigned long long)rep->d_def_rly,
++		    (unsigned long long)rep->d_def_byp);
++	}
++}
++
++static void __attribute__((noinline))
++tb376fc_psci_handle_s2idle_transition(void)
++{
++	struct tb376fc_psci_wake_attr_report wake_rep;
++	uint32_t trans = (uint32_t)TB376FC_PSCI_S2TRANS_NONE;
++	int target_idle_level = 0;
++
++	wake_rep.valid = 0U;
++	const boolean_t intr_en = ml_set_interrupts_enabled(FALSE);
++	tb376fc_psci_4b2_spin_lock(&g_tb376fc_psci_idle.s2idle_trans_lock);
++	{
++		const uint32_t live_st = tb376fc_psci_read_s2idle_state();
++		uint32_t tracked_sleep = os_atomic_load(&g_tb376fc_psci_idle.last_s2idle_sleep, relaxed);
++		trans = tb376fc_psci_4b2_step_s2idle_transition(live_st, &tracked_sleep, &target_idle_level);
++		if (trans != (uint32_t)TB376FC_PSCI_S2TRANS_NONE) {
++			os_atomic_store(&g_tb376fc_psci_idle.last_s2idle_sleep, tracked_sleep, release);
++			if (trans == (uint32_t)TB376FC_PSCI_S2TRANS_SLEEP) {
++				tb376fc_psci_wake_attr_on_sleep();
++			} else {
++				tb376fc_psci_wake_attr_capture_on_wake(&wake_rep);
++			}
++			(void)timer_set_user_idle_level(target_idle_level);
++		}
++	}
++	tb376fc_psci_4b2_spin_unlock(&g_tb376fc_psci_idle.s2idle_trans_lock);
++	ml_set_interrupts_enabled(intr_en);
++
++	if (trans == (uint32_t)TB376FC_PSCI_S2TRANS_SLEEP) {
++		tb376fc_psci_def_ipi_on_s2idle_change(1U);
++		tb376fc_psci_emit_status_log("sleep");
++	} else if (trans == (uint32_t)TB376FC_PSCI_S2TRANS_WAKE) {
++		tb376fc_psci_def_ipi_on_s2idle_change(0U);
++		tb376fc_psci_emit_status_log("wake");
++		tb376fc_psci_wake_attr_print(&wake_rep);
 +	}
 +}
 +
@@ -4384,24 +4529,12 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
 +	}
 +	const uint64_t now = mach_absolute_time();
 +
-+	/* 1. S2Idle SLEEP <-> AWAKE transition log (always visible in USB-DBG captures!) */
++	/* 1. Serialized S2Idle SLEEP <-> AWAKE transition (lock-free common path) */
 +	const uint32_t cur_sleep = (tb376fc_psci_read_s2idle_state() == TB376FC_T4_S2IDLE_STATE_SLEEP) ? 1U : 0U;
-+	uint32_t prev_sleep = os_atomic_load(&g_tb376fc_psci_idle.last_s2idle_sleep, relaxed);
++	const uint32_t prev_sleep = os_atomic_load(&g_tb376fc_psci_idle.last_s2idle_sleep, acquire);
 +	if (__improbable(cur_sleep != prev_sleep)) {
-+		if (os_atomic_cmpxchg(&g_tb376fc_psci_idle.last_s2idle_sleep, prev_sleep, cur_sleep, acq_rel)) {
-+			if (cur_sleep != 0U) {
-+				tb376fc_psci_wake_attr_on_sleep();
-+				tb376fc_psci_def_ipi_on_s2idle_change(1U);
-+				(void)timer_set_user_idle_level(tb376fc_psci_4b2_s2idle_user_idle_level(1U));
-+				tb376fc_psci_emit_status_log("sleep");
-+			} else {
-+				(void)timer_set_user_idle_level(tb376fc_psci_4b2_s2idle_user_idle_level(0U));
-+				tb376fc_psci_def_ipi_on_s2idle_change(0U);
-+				tb376fc_psci_emit_status_log("wake");
-+				tb376fc_psci_wake_attr_on_wake();
-+			}
-+			return;
-+		}
++		tb376fc_psci_handle_s2idle_transition();
++		return;
 +	}
 +
 +	/* 2. One-shot post-boot telemetry line 15s after init (after USB-DBG connects!) */
@@ -4670,22 +4803,32 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
 +		}
 +	}
 +
-+	Tb376fcPsci4b2EnterPlan plan;
 +	if (allow_cpu0 != 0 && rt != NULL) {
-+		/* Cache local core MPIDR_EL1 affinity before first collapse so broadcast SGI-0 always works */
++		/* Cache local core MPIDR_EL1 affinity once before first collapse so broadcast SGI-0 always works */
 +		if (cpu_num < TB376FC_PSCI_4B1_MAX_CPUS &&
 +		    __atomic_load_n(&rt->cpu_mpidr[cpu_num], __ATOMIC_RELAXED) == TB376FC_PSCI_4B2_MPIDR_UNKNOWN) {
 +			uint64_t mpidr_raw = 0ULL;
 +			__asm__ volatile("mrs %0, MPIDR_EL1" : "=r"(mpidr_raw));
 +			__atomic_store_n(&rt->cpu_mpidr[cpu_num], mpidr_raw & UINT64_C(0xff00ffffff), __ATOMIC_RELEASE);
 +		}
++	}
++
++	const uint32_t def_pending_snap =
++		(allow_cpu0 != 0 && rt != NULL)
++			? __atomic_load_n(&rt->def_ipi_pending_mask, __ATOMIC_ACQUIRE)
++			: 0U;
++	const int use_4b2_locked =
++		(allow_cpu0 != 0 && rt != NULL &&
++		 tb376fc_psci_4b2_can_fastpath_awake(s2idle_st, def_pending_snap) == 0) ? 1 : 0;
++
++	Tb376fcPsci4b2EnterPlan plan;
++	if (use_4b2_locked != 0) {
 +		const uint32_t ncpus_snap = (real_ncpus > 0U) ? (uint32_t)real_ncpus : 1U;
 +		const uint32_t online_mask = tb376fc_psci_4b2_online_mask(ncpus_snap);
 +		uint64_t pre_sgi_vals[TB376FC_PSCI_4B1_MAX_CPUS];
 +		uint32_t pre_sgi_cnt = 0U;
 +
 +		tb376fc_psci_4b2_spin_lock(&rt->lock);
-+		rt->online_mask_hint = online_mask;
 +		tb376fc_psci_4b2_plan_enter(
 +			eff_mode, 0, (int)pc_dis, (int)rt->cluster_disabled, 1, (int)rt->osi_mode_active,
 +			cpu_num, online_mask, s2idle_st, irq_pending, sigp_disabled,
@@ -4714,8 +4857,9 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
 +			return true;
 +		}
 +	} else {
-+		/* Exact Stage 4B-1 path for mode=1/2 or mode=3/4 before memtimer self-test passes */
-+		if (rt != NULL && s2idle_st == TB376FC_T4_S2IDLE_STATE_SLEEP) {
++		/* Lock-free awake fast-path (avoids global rt->lock contention across all 8 cores)
++		 * and exact Stage 4B-1 path for mode=1/2 or mode=3/4 before memtimer self-test passes */
++		if (allow_cpu0 == 0 && rt != NULL && s2idle_st == TB376FC_T4_S2IDLE_STATE_SLEEP) {
 +			if (cpu_num < TB376FC_PSCI_4B1_MAX_CPUS) {
 +				__atomic_fetch_or(&rt->s2_wfe_seen_mask, (1U << cpu_num), __ATOMIC_RELAXED);
 +			}
@@ -4887,7 +5031,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  void
  machine_idle(void)
  {
-@@ -384,13 +2379,29 @@ machine_idle(void)
+@@ -384,13 +2464,29 @@ machine_idle(void)
  	 * May unmask and restore IRQ+FIQ mask.
  	 */
  	if (wfe_process_recommendation() == false) {
@@ -4922,7 +5066,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  }
  
  void
-@@ -496,9 +2507,15 @@ user_cont_hwclock_allowed(void)
+@@ -496,9 +2592,15 @@ user_cont_hwclock_allowed(void)
   *
   */
  
@@ -4938,7 +5082,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  #if HAS_ACNTVCT
  	return USER_TIMEBASE_NOSPEC_APPLE;
  #elif HAS_APPLE_GENERIC_TIMER
-@@ -938,6 +2955,7 @@ void
+@@ -938,6 +3040,7 @@ void
  machine_signal_idle(
  	processor_t processor)
  {
@@ -4946,7 +5090,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  	cpu_signal(processor_to_cpu_datap(processor), SIGPnop, (void *)NULL, (void *)NULL);
  	KDBG_RELEASE(MACHDBG_CODE(DBG_MACH_SCHED, MACH_REMOTE_AST), processor->cpu_id, 0 /* nop */);
  }
-@@ -946,6 +2964,11 @@ void
+@@ -946,6 +3049,11 @@ void
  machine_signal_idle_deferred(
  	processor_t processor)
  {
@@ -4958,7 +5102,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  	cpu_signal_deferred(processor_to_cpu_datap(processor), SIGPdeferred);
  	KERNEL_DEBUG_CONSTANT_IST(KDEBUG_TRACE, MACHDBG_CODE(DBG_MACH_SCHED, MACH_REMOTE_DEFERRED_AST), processor->cpu_id, 0 /* nop */, 0, 0, 0);
  }
-@@ -954,6 +2977,11 @@ void
+@@ -954,6 +3062,11 @@ void
  machine_signal_idle_cancel(
  	processor_t processor)
  {
@@ -4970,7 +5114,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  	cpu_signal_cancel(processor_to_cpu_datap(processor), SIGPdeferred);
  	KERNEL_DEBUG_CONSTANT_IST(KDEBUG_TRACE, MACHDBG_CODE(DBG_MACH_SCHED, MACH_REMOTE_CANCEL_AST), processor->cpu_id, 0 /* nop */, 0, 0, 0);
  }
-@@ -1769,6 +3797,10 @@ ml_processor_register(ml_processor_info_t *in_processor_info,
+@@ -1769,6 +3882,10 @@ ml_processor_register(ml_processor_info_t *in_processor_info,
  	processor_boot(processor);
  #endif /* !USE_APPLEARMSMP */
  
@@ -4981,7 +5125,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  	return KERN_SUCCESS;
  }
  
-@@ -1802,6 +3834,7 @@ cause_ast_check(
+@@ -1802,6 +3919,7 @@ cause_ast_check(
  	assert(processor != PROCESSOR_NULL);
  
  	if (current_processor() != processor) {
@@ -4989,7 +5133,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  		cpu_signal(processor_to_cpu_datap(processor), SIGPast, (void *)NULL, (void *)NULL);
  		KDBG_RELEASE(MACHDBG_CODE(DBG_MACH_SCHED, MACH_REMOTE_AST), processor->cpu_id, 1 /* ast */);
  	}
-@@ -1815,6 +3848,7 @@ void
+@@ -1815,6 +3933,7 @@ void
  cause_maintenance_ipi(int cpu)
  {
  	if (cpu != cpu_number()) {
@@ -4997,7 +5141,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  		cpu_signal(CpuDataEntries[cpu].cpu_data_vaddr, SIGPMaintenance, NULL, NULL);
  	}
  }
-@@ -2465,6 +4499,61 @@ ml_interrupt_prewarm(__unused uint64_t deadline)
+@@ -2465,6 +4584,61 @@ ml_interrupt_prewarm(__unused uint64_t deadline)
  #define KERNEL_CNTKCTL_EL1   "CNTKCTL_EL1"
  #endif
  
@@ -5059,7 +5203,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  /*
   * Assumes fiq, irq disabled.
   */
-@@ -2472,14 +4561,22 @@ void
+@@ -2472,14 +4646,22 @@ void
  ml_set_decrementer(uint32_t dec_value)
  {
  	cpu_data_t      *cdp = getCpuDatap();
@@ -5084,7 +5228,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  	}
  }
  
-@@ -2490,7 +4587,7 @@ ml_set_decrementer(uint32_t dec_value)
+@@ -2490,7 +4672,7 @@ ml_set_decrementer(uint32_t dec_value)
  static inline uint64_t
  speculative_timebase(void)
  {
@@ -5093,7 +5237,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  }
  
  /**
-@@ -2502,7 +4599,7 @@ static inline uint64_t
+@@ -2502,7 +4684,7 @@ static inline uint64_t
  nonspeculative_timebase(void)
  {
  #if   __ARM_ARCH_8_6__
@@ -5102,7 +5246,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  #else
  	// ISB required by ARMV7C.b section B8.1.2 & ARMv8 section D6.1.2
  	// "Reads of CNT[PV]CT[_EL0] can occur speculatively and out of order relative
-@@ -2619,6 +4716,11 @@ ml_get_decrementer(void)
+@@ -2619,6 +4801,11 @@ ml_get_decrementer(void)
  		assert(wide_val == (uint64_t)dec);
  	}
  
@@ -5114,7 +5258,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  	return dec;
  }
  
-@@ -2685,7 +4787,8 @@ _enable_timebase_event_stream(uint32_t bit_index)
+@@ -2685,7 +4872,8 @@ _enable_timebase_event_stream(uint32_t bit_index)
  	 * If the SOC supports it (and it isn't broken), enable
  	 * EL0 access to the timebase registers.
  	 */
@@ -5124,3 +5268,74 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  		cntkctl |= (CNTKCTL_EL1_PL0PCTEN | CNTKCTL_EL1_PL0VCTEN);
  	}
  
+@@ -3404,3 +5592,70 @@ ml_unsafe_kernel_text(void)
+ 	return false;
+ }
+ #endif /* DEVELOPMENT || DEBUG || CONFIG_DTRACE || CONFIG_CSR_FROM_DT */
++
++/*
++ * TB376FC heterogeneous-core scheduling bridge for SM8735P (flat SMP pset):
++ * Exposes ABI-safe live run-queue bucket sampling and dynamic perfcontrol
++ * preferred/migration bitmask updates to libtb376fc_power.a without exposing
++ * private XNU processor_set/sched struct offsets outside osfmk.
++ */
++void tb376fc_sched_set_cpu_preference(uint64_t preferred_mask, uint64_t migration_mask);
++void tb376fc_sched_sample_run_buckets(
++	uint32_t *out_fg,
++	uint32_t *out_in,
++	uint32_t *out_df,
++	uint32_t *out_bg_ut,
++	uint32_t *out_total);
++
++void
++tb376fc_sched_set_cpu_preference(uint64_t preferred_mask, uint64_t migration_mask)
++{
++	if ((preferred_mask & migration_mask) != 0ULL) {
++		return;
++	}
++	processor_set_t pset = sched_boot_pset;
++	if (pset == PROCESSOR_SET_NULL) {
++		return;
++	}
++	spl_t s = splsched();
++	pset_lock(pset);
++	const uint64_t avail = (uint64_t)pset->cpu_available_map;
++	const uint64_t eff_pref = preferred_mask & avail;
++	const uint64_t eff_mig = migration_mask & avail;
++	if ((avail & ~eff_mig) != 0ULL) {
++		pset->perfcontrol_cpu_preferred_bitmask = (cpumap_t)eff_pref;
++		pset->perfcontrol_cpu_migration_bitmask = (cpumap_t)eff_mig;
++	}
++	pset_unlock(pset);
++	splx(s);
++}
++
++void
++tb376fc_sched_sample_run_buckets(
++	uint32_t *out_fg,
++	uint32_t *out_in,
++	uint32_t *out_df,
++	uint32_t *out_bg_ut,
++	uint32_t *out_total)
++{
++	if (out_fg != NULL) {
++		*out_fg = os_atomic_load(&sched_run_buckets[TH_BUCKET_SHARE_FG], relaxed);
++	}
++	if (out_in != NULL) {
++#if CONFIG_SCHED_CLUTCH
++		*out_in = os_atomic_load(&sched_run_buckets[TH_BUCKET_SHARE_IN], relaxed);
++#else
++		*out_in = 0U;
++#endif
++	}
++	if (out_df != NULL) {
++		*out_df = os_atomic_load(&sched_run_buckets[TH_BUCKET_SHARE_DF], relaxed);
++	}
++	if (out_bg_ut != NULL) {
++		*out_bg_ut = os_atomic_load(&sched_run_buckets[TH_BUCKET_SHARE_UT], relaxed) +
++		    os_atomic_load(&sched_run_buckets[TH_BUCKET_SHARE_BG], relaxed);
++	}
++	if (out_total != NULL) {
++		*out_total = os_atomic_load(&sched_run_buckets[TH_BUCKET_RUN], relaxed);
++	}
++}

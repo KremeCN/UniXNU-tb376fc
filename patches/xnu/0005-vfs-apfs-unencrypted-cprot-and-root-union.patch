@@ -1,9 +1,9 @@
 diff --git a/bsd/vfs/tb376fc_apps_onevol.h b/bsd/vfs/tb376fc_apps_onevol.h
 new file mode 100644
-index 0000000..76d9be8
+index 0000000..5625f55
 --- /dev/null
 +++ b/bsd/vfs/tb376fc_apps_onevol.h
-@@ -0,0 +1,369 @@
+@@ -0,0 +1,418 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent */
 +/*
 + * tb376fc_apps_onevol.h — Unified root-volume VFS invariants for `/Applications`
@@ -362,6 +362,55 @@ index 0000000..76d9be8
 +		    apps_onevol_active, apps_root_ino, TB376FC_APPS_ONEVOL_BIND_ROOT_INO);
 +	}
 +	return lower_ino;
++}
++
++static inline bool
++tb376fc_vfs_cstr_eq(const char *a, const char *b)
++{
++	size_t i = 0U;
++	if (a == NULL || b == NULL) {
++		return false;
++	}
++	while (a[i] != '\0' && b[i] != '\0') {
++		if (a[i] != b[i]) {
++			return false;
++		}
++		i++;
++	}
++	return a[i] == '\0' && b[i] == '\0';
++}
++
++/*
++ * Pre-copyinstr MobileGestalt hide candidate gate for `vfs_syscalls.c`:
++ *   Returns true ONLY when `proc_name` matches a target process AND its
++ *   cached boot-arg gate is enabled (`backboardd`/`bluetoothd` always,
++ *   `audiomxd` iff `dp_audio_enabled`, `SpringBoard`/`Preferences` iff
++ *   `ui_mg_hide_enabled`). Evaluating this BEFORE `copyinstr()` eliminates
++ *   redundant 256 B userspace path copies on every `nameiat()`/`open1()`
++ *   syscall from `SpringBoard` and `Preferences` when bit 2 (0x04) is OFF.
++ */
++static inline bool
++tb376fc_vfs_should_probe_mg_hide(
++    const char *proc_name,
++    bool ui_mg_hide_enabled,
++    bool dp_audio_enabled)
++{
++	if (proc_name == NULL) {
++		return false;
++	}
++	switch (proc_name[0]) {
++	case 'a':
++		return dp_audio_enabled && tb376fc_vfs_cstr_eq(proc_name, "audiomxd");
++	case 'b':
++		return tb376fc_vfs_cstr_eq(proc_name, "backboardd") ||
++		    tb376fc_vfs_cstr_eq(proc_name, "bluetoothd");
++	case 'S':
++		return ui_mg_hide_enabled && tb376fc_vfs_cstr_eq(proc_name, "SpringBoard");
++	case 'P':
++		return ui_mg_hide_enabled && tb376fc_vfs_cstr_eq(proc_name, "Preferences");
++	default:
++		return false;
++	}
 +}
 +
 +#ifdef __cplusplus
@@ -1238,7 +1287,6 @@ index 5b038ca..77d4b24 100644
 +	return flags;
 +}
 diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
-index e9548ab..56b7e29 100644
 --- a/bsd/vfs/vfs_syscalls.c
 +++ b/bsd/vfs/vfs_syscalls.c
 @@ -935,6 +935,229 @@ boolean_t root_fs_upgrade_try = FALSE;
@@ -1585,7 +1633,7 @@ index e9548ab..56b7e29 100644
  	if (fstp->sfsp && fstp->count < fstp->maxcount) {
  #if CONFIG_MACF
  		error = mac_mount_check_stat(vfs_context_current(), mp);
-@@ -4355,9 +4603,199 @@ unionget:
+@@ -4355,9 +4603,221 @@ unionget:
   * return ENOTDIR if the file descriptor does not refer to a directory.
   * and EBADF if the file descriptor is not valid.
   */
@@ -1704,6 +1752,55 @@ index e9548ab..56b7e29 100644
 +	}
 +}
 +
++/*
++ * Lazy-cached MobileGestalt hide boot-arg state (+0 B __DATA; zero-init __BSS):
++ *   0 = uninitialized, 1 = disabled, 2 = enabled.
++ * Evaluated BEFORE copyinstr() so SpringBoard / Preferences (default OFF in prod)
++ * and audiomxd (when tb376fc-dp-audio < 2) pay zero userspace copy overhead on
++ * every nameiat() / open1() syscall.
++ */
++static uint8_t tb376fc_mg_hide_ui_state;
++static uint8_t tb376fc_mg_hide_audio_state;
++
++static inline bool
++tb376fc_mg_hide_ui_enabled(void)
++{
++	uint8_t st = __atomic_load_n(&tb376fc_mg_hide_ui_state, __ATOMIC_RELAXED);
++	if (__improbable(st == 0u)) {
++		/* Opt-in tb376fc-ui-identity bit 2 (0x04, TB376FC_UI_ID_BIT_MG_HIDE):
++		 * prefix-independent of 0010, +0 B __DATA, prod-safe default OFF. */
++		uint32_t ui_mask = 0u;
++		if (!PE_parse_boot_argn("tb376fc-ui-identity", &ui_mask, sizeof(ui_mask)) ||
++		    (ui_mask & 0x04u) == 0u) {
++			st = 1u;
++		} else {
++			st = 2u;
++		}
++		__atomic_store_n(&tb376fc_mg_hide_ui_state, st, __ATOMIC_RELAXED);
++	}
++	return st == 2u;
++}
++
++static inline bool
++tb376fc_mg_hide_audio_enabled(void)
++{
++	uint8_t st = __atomic_load_n(&tb376fc_mg_hide_audio_state, __ATOMIC_RELAXED);
++	if (__improbable(st == 0u)) {
++		/* audio-vmm-mask: opt-in tb376fc-dp-audio>=2 hides cached MobileGestalt plist from
++		 * audiomxd (+0 B __DATA) so IsVirtualDevice evaluates live kern.hv_vmm_present=0
++		 * and AcousticID reads live ADT /product/audio/acoustic-id. */
++		uint32_t dp_audio = 0u;
++		if (!PE_parse_boot_argn("tb376fc-dp-audio", &dp_audio, sizeof(dp_audio)) ||
++		    dp_audio < 2u) {
++			st = 1u;
++		} else {
++			st = 2u;
++		}
++		__atomic_store_n(&tb376fc_mg_hide_audio_state, st, __ATOMIC_RELAXED);
++	}
++	return st == 2u;
++}
++
 +static bool
 +tb376fc_hide_mobilegestalt_for_proc(proc_t p, user_addr_t dirp, enum uio_seg segflg)
 +{
@@ -1713,27 +1810,18 @@ index e9548ab..56b7e29 100644
 +	    p->p_comm[0] != 'S' && p->p_comm[0] != 'P'))) {
 +		return false;
 +	}
-+	bool is_audiomxd = false;
-+	bool is_ui_proc = false;
++	bool probe_mg = false;
 +	if (p->p_comm[0] == 'a') {
-+		if (strcmp(p->p_comm, "audiomxd") != 0) {
-+			return false;
-+		}
-+		is_audiomxd = true;
++		probe_mg = tb376fc_vfs_should_probe_mg_hide(
++		    p->p_comm, false, tb376fc_mg_hide_audio_enabled());
 +	} else if (p->p_comm[0] == 'b') {
-+		if (strcmp(p->p_comm, "backboardd") != 0 && strcmp(p->p_comm, "bluetoothd") != 0) {
-+			return false;
-+		}
-+	} else if (p->p_comm[0] == 'S') {
-+		if (strcmp(p->p_comm, "SpringBoard") != 0) {
-+			return false;
-+		}
-+		is_ui_proc = true;
++		probe_mg = tb376fc_vfs_should_probe_mg_hide(p->p_comm, false, false);
 +	} else {
-+		if (strcmp(p->p_comm, "Preferences") != 0) {
-+			return false;
-+		}
-+		is_ui_proc = true;
++		probe_mg = tb376fc_vfs_should_probe_mg_hide(
++		    p->p_comm, tb376fc_mg_hide_ui_enabled(), false);
++	}
++	if (!probe_mg) {
++		return false;
 +	}
 +	char mgpath[256];
 +	size_t mgcop = 0;
@@ -1744,24 +1832,6 @@ index e9548ab..56b7e29 100644
 +	const size_t slen = sizeof(kMgSuffix) - 1u;
 +	const size_t plen = mgcop - 1u;
 +	if (plen >= slen && strcmp(mgpath + plen - slen, kMgSuffix) == 0) {
-+		if (is_audiomxd) {
-+			/* audio-vmm-mask: opt-in tb376fc-dp-audio>=2 hides cached MobileGestalt plist from
-+			 * audiomxd (+0 B __DATA) so IsVirtualDevice evaluates live kern.hv_vmm_present=0
-+			 * and AcousticID reads live ADT /product/audio/acoustic-id. */
-+			uint32_t dp_audio = 0u;
-+			if (!PE_parse_boot_argn("tb376fc-dp-audio", &dp_audio, sizeof(dp_audio)) ||
-+			    dp_audio < 2u) {
-+				return false;
-+			}
-+		} else if (is_ui_proc) {
-+			/* Opt-in tb376fc-ui-identity bit 2 (0x04, TB376FC_UI_ID_BIT_MG_HIDE):
-+			 * prefix-independent of 0010, +0 B __DATA, prod-safe default OFF. */
-+			uint32_t ui_mask = 0u;
-+			if (!PE_parse_boot_argn("tb376fc-ui-identity", &ui_mask, sizeof(ui_mask)) ||
-+			    (ui_mask & 0x04u) == 0u) {
-+				return false;
-+			}
-+		}
 +		static uint32_t g_mg_hide_cnt = 0;
 +		uint32_t seq = __atomic_add_fetch(&g_mg_hide_cnt, 1u, __ATOMIC_RELAXED);
 +		if (seq <= 16u) {
@@ -1785,7 +1855,7 @@ index e9548ab..56b7e29 100644
  	if ((dirfd != AT_FDCWD) &&
  	    !(ndp->ni_flag & NAMEI_CONTLOOKUP) &&
  	    !(ndp->ni_cnd.cn_flags & USEDVP)) {
-@@ -4367,7 +4805,13 @@ nameiat(struct nameidata *ndp, int dirfd)
+@@ -4367,7 +4827,13 @@ nameiat(struct nameidata *ndp, int dirfd)
  		ndp->ni_atfd = AT_FDCWD;
  		ndp->ni_flag &= ~NAMEI_ATFD;
  	}
@@ -1800,7 +1870,7 @@ index e9548ab..56b7e29 100644
  }
  
  /*
-@@ -4924,6 +5368,8 @@ open1(vfs_context_t ctx, struct nameidata *ndp, int uflags,
+@@ -4924,6 +5390,8 @@ open1(vfs_context_t ctx, struct nameidata *ndp, int uflags,
  	int type, indx, error;
  	struct vfs_context context;
  	vnode_t authvp = NULLVP;
@@ -1809,7 +1879,7 @@ index e9548ab..56b7e29 100644
  
  	oflags = uflags;
  
-@@ -4936,6 +5382,10 @@ open1(vfs_context_t ctx, struct nameidata *ndp, int uflags,
+@@ -4936,6 +5404,10 @@ open1(vfs_context_t ctx, struct nameidata *ndp, int uflags,
  	if ((amode == O_ACCMODE) || (amode && (oflags & O_EXEC))) {
  		return EINVAL;
  	}
@@ -1820,7 +1890,7 @@ index e9548ab..56b7e29 100644
  
  	flags = FFLAGS(uflags);
  	CLR(flags, FENCRYPTED);
-@@ -4987,6 +5437,9 @@ open1(vfs_context_t ctx, struct nameidata *ndp, int uflags,
+@@ -4987,6 +5459,9 @@ open1(vfs_context_t ctx, struct nameidata *ndp, int uflags,
  			error = EINTR;
  		}
  		fp_free(p, indx, fp);
@@ -1830,7 +1900,7 @@ index e9548ab..56b7e29 100644
  		return error;
  	}
  
-@@ -5195,6 +5648,15 @@ open1(vfs_context_t ctx, struct nameidata *ndp, int uflags,
+@@ -5195,6 +5670,15 @@ open1(vfs_context_t ctx, struct nameidata *ndp, int uflags,
  
  	*retval = indx;
  
@@ -1846,7 +1916,7 @@ index e9548ab..56b7e29 100644
  	return 0;
  bad:
  	context = *vfs_context_current();
-@@ -5215,6 +5677,9 @@ bad:
+@@ -5215,6 +5699,9 @@ bad:
  	vnode_put(vp);
  	fp_free(p, indx, fp);
  
@@ -1856,7 +1926,7 @@ index e9548ab..56b7e29 100644
  	return error;
  }
  
-@@ -6734,6 +7199,9 @@ out:
+@@ -6734,6 +7221,9 @@ out:
  
  early_out:
  	kfree_type(typeof(*__unlink_data), __unlink_data);
@@ -1866,7 +1936,7 @@ index e9548ab..56b7e29 100644
  	return error;
  }
  
-@@ -9739,6 +10207,43 @@ continue_lookup:
+@@ -9739,6 +10229,43 @@ continue_lookup:
  		goto out1;
  	}
  
@@ -1910,7 +1980,7 @@ index e9548ab..56b7e29 100644
  	if (tvp && ISSET(flags, VFS_RENAME_EXCL)) {
  		int32_t pval = 0;
  		int err = 0;
-@@ -10436,6 +10941,12 @@ out1:
+@@ -10436,6 +10963,12 @@ out1:
  	}
  
  	kfree_type(typeof(*__rename_data), __rename_data);
@@ -1923,7 +1993,7 @@ index e9548ab..56b7e29 100644
  	return error;
  }
  
-@@ -10497,6 +11008,9 @@ mkdir1at(vfs_context_t ctx, user_addr_t path, struct vnode_attr *vap, int fd,
+@@ -10497,6 +11030,9 @@ mkdir1at(vfs_context_t ctx, user_addr_t path, struct vnode_attr *vap, int fd,
  continue_lookup:
  	error = nameiat(&nd, fd);
  	if (error) {
@@ -1933,7 +2003,7 @@ index e9548ab..56b7e29 100644
  		return error;
  	}
  	dvp = nd.ni_dvp;
-@@ -10591,6 +11105,11 @@ out:
+@@ -10591,6 +11127,11 @@ out:
  		vnode_put(dvp);
  	}
  
@@ -1945,7 +2015,7 @@ index e9548ab..56b7e29 100644
  	return error;
  }
  
-@@ -10980,6 +11499,9 @@ out:
+@@ -10980,6 +11521,9 @@ out:
  err_out:
  	kfree_type(typeof(*__rmdir_data), __rmdir_data);
  
@@ -1955,7 +2025,7 @@ index e9548ab..56b7e29 100644
  	return error;
  }
  
-@@ -11010,8 +11532,9 @@ errno_t
+@@ -11010,8 +11554,9 @@ errno_t
  vnode_readdir64(struct vnode *vp, struct uio *uio, int flags, int *eofflag,
      int *numdirent, vfs_context_t ctxp)
  {
@@ -1967,7 +2037,7 @@ index e9548ab..56b7e29 100644
  	    ((vp->v_mount->mnt_kern_flag & MNTK_DENY_READDIREXT) == 0)) {
  		return VNOP_READDIR(vp, uio, flags, eofflag, numdirent, ctxp);
  	} else {
-@@ -11109,14 +11632,27 @@ vnode_readdir64(struct vnode *vp, struct uio *uio, int flags, int *eofflag,
+@@ -11109,14 +11654,27 @@ vnode_readdir64(struct vnode *vp, struct uio *uio, int flags, int *eofflag,
   */
  #if CONFIG_UNION_MOUNTS
  /*
@@ -1998,7 +2068,7 @@ index e9548ab..56b7e29 100644
  	if (os_atomic_inc_orig(&reports, relaxed) < 48) {
  		printf("union readdir: %s lookup %d step %d error %d\n", vp->v_name ? vp->v_name : "?", lookup, step, err);
  	}
-@@ -14517,6 +15053,47 @@ flistxattr(proc_t p, struct flistxattr_args *uap, user_ssize_t *retval)
+@@ -14517,6 +15075,47 @@ flistxattr(proc_t p, struct flistxattr_args *uap, user_ssize_t *retval)
  	return error;
  }
  
@@ -2046,7 +2116,7 @@ index e9548ab..56b7e29 100644
  int
  fsgetpath_internal(vfs_context_t ctx, int volfs_id, uint64_t objid,
      vm_size_t bufsize, caddr_t buf, uint32_t options, int *pathlen)
-@@ -14539,18 +15116,19 @@ fsgetpath_internal(vfs_context_t ctx, int volfs_id, uint64_t objid,
+@@ -14539,18 +15138,19 @@ fsgetpath_internal(vfs_context_t ctx, int volfs_id, uint64_t objid,
  retry:
  	error = vnode_getfromid(volfs_id, objid, ctx, options & FSOPT_ISREALFSID, &vp);
  	if (error) {
@@ -2068,7 +2138,7 @@ index e9548ab..56b7e29 100644
  	bpflags = vfs_context_suser(ctx) ? BUILDPATH_CHECKACCESS : 0;
  	if (options & FSOPT_NOFIRMLINKPATH) {
  		bpflags |= BUILDPATH_NO_FIRMLINK;
-@@ -14572,6 +15150,13 @@ retry:
+@@ -14572,6 +15172,13 @@ retry:
  		goto out;
  	}
  
@@ -2082,7 +2152,7 @@ index e9548ab..56b7e29 100644
  	AUDIT_ARG(text, buf);
  
  	if (kdebug_debugid_enabled(VFS_LOOKUP) && length > 0) {
-@@ -14581,6 +15166,9 @@ retry:
+@@ -14581,6 +15188,9 @@ retry:
  	*pathlen = length; /* may be superseded by error */
  
  out:
@@ -2092,7 +2162,7 @@ index e9548ab..56b7e29 100644
  	return error;
  }
  
-@@ -14664,7 +15252,7 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
+@@ -14664,7 +15274,7 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
  		struct user64_statfs sfs;
  		my_size = copy_size = sizeof(sfs);
  		bzero(&sfs, my_size);
@@ -2101,7 +2171,7 @@ index e9548ab..56b7e29 100644
  		sfs.f_type = (short)mp->mnt_vtable->vfc_typenum;
  		sfs.f_reserved1 = (short)sfsp->f_fssubtype;
  		sfs.f_bsize = (user64_long_t)sfsp->f_bsize;
-@@ -14690,7 +15278,7 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
+@@ -14690,7 +15300,7 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
  		my_size = copy_size = sizeof(sfs);
  		bzero(&sfs, my_size);
  

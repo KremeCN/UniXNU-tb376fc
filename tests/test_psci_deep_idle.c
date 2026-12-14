@@ -221,6 +221,115 @@ test_unclamped_deadline_and_long_timers(void)
 	assert(sgi_mask == (1U << 2) && need_rearm == 0U && rearm_pop == EOAT);
 }
 
+static void
+test_awake_fastpath_and_s2idle_transition_serialization(void)
+{
+	const uint64_t EOAT = UINT64_C(0xffffffffffffffff);
+	const uint64_t NOW = UINT64_C(2400000000);
+	const uint32_t MIN_GOLD = 108000U;
+	const uint32_t MIN_PRIME = 156000U;
+	const uint32_t MIN_L3OFF = 240000U;
+	static const uint64_t kRemUs[] = { 0ULL, 100ULL, 249ULL, 250ULL, 5000ULL, 10000ULL };
+	Tb376fcPsci4b2Runtime rt;
+	Tb376fcPsci4b2EnterPlan locked_plan;
+	Tb376fcPsciIdleDecision fast_dec;
+	uint32_t cpu;
+	size_t r;
+	int irq;
+	int sigp;
+
+	/* 1. Awake fast-path eligibility gate */
+	assert(tb376fc_psci_4b2_can_fastpath_awake(TB376FC_T4_S2IDLE_STATE_ACTIVE, 0U) == 1);
+	assert(tb376fc_psci_4b2_can_fastpath_awake(1U, 0U) == 1);
+	assert(tb376fc_psci_4b2_can_fastpath_awake(2U, 0U) == 1);
+	assert(tb376fc_psci_4b2_can_fastpath_awake(4U, 0U) == 1);
+	assert(tb376fc_psci_4b2_can_fastpath_awake(TB376FC_T4_S2IDLE_STATE_SLEEP, 0U) == 0);
+	assert(tb376fc_psci_4b2_can_fastpath_awake(TB376FC_T4_S2IDLE_STATE_SLEEP, 1U) == 0);
+	assert(tb376fc_psci_4b2_can_fastpath_awake(TB376FC_T4_S2IDLE_STATE_ACTIVE, (1U << 0)) == 0);
+	assert(tb376fc_psci_4b2_can_fastpath_awake(TB376FC_T4_S2IDLE_STATE_ACTIVE, (1U << 7)) == 0);
+	assert(tb376fc_psci_4b2_can_fastpath_awake(TB376FC_T4_S2IDLE_STATE_ACTIVE, 0xFFU) == 0);
+
+	/* 2. Exact behavioral equivalence between lock-free awake fast-path and locked 4B-2 planner */
+	tb376fc_psci_4b2_runtime_init(&rt, EOAT);
+	rt.memtimer_ready = 1U;
+	for (cpu = 0U; cpu < TB376FC_PSCI_4B1_MAX_CPUS; ++cpu) {
+		rt.cpu_mpidr[cpu] = (uint64_t)cpu << 8;
+	}
+	for (cpu = 0U; cpu < TB376FC_PSCI_4B1_MAX_CPUS; ++cpu) {
+		for (r = 0U; r < sizeof(kRemUs) / sizeof(kRemUs[0]); ++r) {
+			for (irq = 0; irq <= 1; ++irq) {
+				for (sigp = 0; sigp <= 1; ++sigp) {
+					tb376fc_psci_4b1_plan_idle(
+					    TB376FC_PSCI_IDLE_MODE_PC, 0, 0, cpu,
+					    TB376FC_T4_S2IDLE_STATE_ACTIVE, irq, sigp, kRemUs[r],
+					    UINT64_C(0x80001000), UINT64_C(0x80002000), 1, &fast_dec);
+					tb376fc_psci_4b2_plan_enter(
+					    TB376FC_PSCI_IDLE_MODE_CLUSTER_PD, 0, 0, 0, 1, 1,
+					    cpu, 0xFFU, TB376FC_T4_S2IDLE_STATE_ACTIVE, irq, sigp,
+					    NOW, NOW + kRemUs[r] * 24ULL, EOAT, kRemUs[r],
+					    MIN_GOLD, MIN_PRIME, MIN_L3OFF, 5U, 4U,
+					    UINT64_C(0x80001000), UINT64_C(0x80002000), 1,
+					    &rt, &locked_plan);
+					assert(fast_dec.action == locked_plan.base.action);
+					assert(fast_dec.power_state == locked_plan.base.power_state);
+					assert(fast_dec.fn_id == locked_plan.base.fn_id);
+					assert(fast_dec.entry_point_pa == locked_plan.base.entry_point_pa);
+					assert(fast_dec.context_id == locked_plan.base.context_id);
+					assert(locked_plan.is_cluster_state == 0U);
+					assert(locked_plan.tracked_collapse == 0U);
+					assert(locked_plan.need_arm_memtimer == 0U);
+					assert(locked_plan.need_disarm_memtimer == 0U);
+					assert(locked_plan.skip_idle == 0U);
+					assert(locked_plan.wake_sgi_mask == 0U);
+				}
+			}
+		}
+	}
+
+	/* 3. Serialized S2Idle transition step prevents sleep->wake timer_user_idle_level inversion */
+	{
+		uint32_t tracked_sleep = 0U;
+		int level = -1;
+
+		/* NULL pointer guard */
+		assert(tb376fc_psci_4b2_step_s2idle_transition(
+		    TB376FC_T4_S2IDLE_STATE_SLEEP, NULL, &level) == TB376FC_PSCI_S2TRANS_NONE);
+
+		/* Steady awake -> NONE, level=0 */
+		assert(tb376fc_psci_4b2_step_s2idle_transition(
+		    TB376FC_T4_S2IDLE_STATE_ACTIVE, &tracked_sleep, &level) == TB376FC_PSCI_S2TRANS_NONE);
+		assert(tracked_sleep == 0U && level == 0);
+
+		/* Awake -> SLEEP -> SLEEP transition, level=128 */
+		assert(tb376fc_psci_4b2_step_s2idle_transition(
+		    TB376FC_T4_S2IDLE_STATE_SLEEP, &tracked_sleep, &level) == TB376FC_PSCI_S2TRANS_SLEEP);
+		assert(tracked_sleep == 1U && level == 128);
+
+		/* Second core racing on same SLEEP -> NONE (no duplicate transition) */
+		assert(tb376fc_psci_4b2_step_s2idle_transition(
+		    TB376FC_T4_S2IDLE_STATE_SLEEP, &tracked_sleep, &level) == TB376FC_PSCI_S2TRANS_NONE);
+		assert(tracked_sleep == 1U && level == 128);
+
+		/* SLEEP -> WAKE -> WAKE transition, level=0 */
+		assert(tb376fc_psci_4b2_step_s2idle_transition(
+		    TB376FC_T4_S2IDLE_STATE_ACTIVE, &tracked_sleep, &level) == TB376FC_PSCI_S2TRANS_WAKE);
+		assert(tracked_sleep == 0U && level == 0);
+
+		/* Stale racer that observed SLEEP before WAKE re-reads live ACTIVE under lock -> NONE, level stays 0 */
+		assert(tb376fc_psci_4b2_step_s2idle_transition(
+		    TB376FC_T4_S2IDLE_STATE_ACTIVE, &tracked_sleep, &level) == TB376FC_PSCI_S2TRANS_NONE);
+		assert(tracked_sleep == 0U && level == 0);
+
+		/* Transitional non-sleep states never latch level=128 */
+		assert(tb376fc_psci_4b2_step_s2idle_transition(
+		    1U, &tracked_sleep, &level) == TB376FC_PSCI_S2TRANS_NONE);
+		assert(tracked_sleep == 0U && level == 0);
+		assert(tb376fc_psci_4b2_step_s2idle_transition(
+		    4U, &tracked_sleep, &level) == TB376FC_PSCI_S2TRANS_NONE);
+		assert(tracked_sleep == 0U && level == 0);
+	}
+}
+
 int
 main(void)
 {
@@ -228,6 +337,7 @@ main(void)
 	test_user_idle_level();
 	test_def_ipi_fsm_coalesce_and_flush();
 	test_unclamped_deadline_and_long_timers();
-	printf("PASS: test_psci_deep_idle (def-ipi opt-in default=0, user-idle slop 128/0, unclamped deadlines, FSM coalesce/relay/selfwake/flush)\n");
+	test_awake_fastpath_and_s2idle_transition_serialization();
+	printf("PASS: test_psci_deep_idle (def-ipi opt-in default=0, user-idle slop 128/0, unclamped deadlines, awake fast-path, serialized S2Idle transition)\n");
 	return 0;
 }

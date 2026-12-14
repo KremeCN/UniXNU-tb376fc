@@ -3,7 +3,7 @@ new file mode 100644
 index 0000000..ac5cda6
 --- /dev/null
 +++ b/bsd/kern/tb376fc_ngpu_stamp.h
-@@ -0,0 +1,1826 @@
+@@ -0,0 +1,1833 @@
 +/*
 + * ngpu-stamp: Freestanding ISO C11 helpers for:
 + *   1. NGPUADD2 O(1) SHA-256 stamp formatting, strict bounded parsing,
@@ -36,7 +36,7 @@ index 0000000..ac5cda6
 +#define TB376FC_NGPU_STAMP_PATH         "/private/var/ngpu/.ngpuadd2.stamp"
 +#define TB376FC_NGPU_STAMP_MAX_BYTES    128U
 +#define TB376FC_NGPU_SHA256_BYTES       32U
-+#define TB376FC_NGPU_MAX_SENTINELS      10U
++#define TB376FC_NGPU_MAX_SENTINELS      12U
 +
 +typedef struct Tb376fcNgpuStampParsed {
 +	uint32_t count;
@@ -57,6 +57,7 @@ index 0000000..ac5cda6
 +	bool                has_preboot;
 +	bool                has_daemons;
 +	bool                has_wallpaper;
++	bool                has_videodecoders;
 +} Tb376fcNgpuSentinelSet;
 +
 +typedef enum Tb376fcNgpuReason {
@@ -385,6 +386,7 @@ index 0000000..ac5cda6
 +	set->has_preboot = false;
 +	set->has_daemons = false;
 +	set->has_wallpaper = false;
++	set->has_videodecoders = false;
 +	for (i = 0U; i < TB376FC_NGPU_MAX_SENTINELS; i++) {
 +		set->items[i].name = NULL;
 +		set->items[i].name_len = 0U;
@@ -459,6 +461,11 @@ index 0000000..ac5cda6
 +		tb376fc_ngpu_sentinels_add_unique(set, name, name_len, size, mode);
 +		return;
 +	}
++	if (!set->has_videodecoders && tb376fc_ngpu_str_has_prefix(name, name_len, "videodecoders/")) {
++		set->has_videodecoders = true;
++		tb376fc_ngpu_sentinels_add_unique(set, name, name_len, size, mode);
++		return;
++	}
 +	if (idx == 0U || (idx + 1U == total_count)) {
 +		tb376fc_ngpu_sentinels_add_unique(set, name, name_len, size, mode);
 +	}
@@ -504,25 +511,25 @@ index 0000000..ac5cda6
 +{
 +	return (!skip_inflate) && (failed_count == 0);
 +}
++static inline bool
++tb376fc_ngpu_install_changed(bool ngpu_force, uint32_t total_count, int written_count,
++    int same_count, int failed_count, int last_error, bool stamp_write_ok)
++{
++	return ngpu_force || !stamp_write_ok || written_count != 0 || failed_count != 0 ||
++	       last_error != 0 || total_count == 0U || same_count < 0 || (uint32_t)same_count != total_count;
++}
 +
 +static inline const char *
 +tb376fc_ngpu_reason_str(Tb376fcNgpuReason r)
 +{
 +	switch (r) {
-+	case TB376FC_NGPU_REASON_HIT:
-+		return "hit";
-+	case TB376FC_NGPU_REASON_FORCE:
-+		return "force";
-+	case TB376FC_NGPU_REASON_STAMP_MISSING:
-+		return "missing";
-+	case TB376FC_NGPU_REASON_STAMP_MISMATCH:
-+		return "mismatch";
-+	case TB376FC_NGPU_REASON_SENTINEL_MISSING:
-+		return "sentinel";
-+	case TB376FC_NGPU_REASON_NO_SENTINELS:
-+		return "no-sentinel";
-+	default:
-+		return "unknown";
++	case TB376FC_NGPU_REASON_HIT: return "hit";
++	case TB376FC_NGPU_REASON_FORCE: return "force";
++	case TB376FC_NGPU_REASON_STAMP_MISSING: return "missing";
++	case TB376FC_NGPU_REASON_STAMP_MISMATCH: return "mismatch";
++	case TB376FC_NGPU_REASON_SENTINEL_MISSING: return "sentinel";
++	case TB376FC_NGPU_REASON_NO_SENTINELS: return "no-sentinel";
++	default: return "unknown";
 +	}
 +}
 +
@@ -2435,7 +2442,7 @@ index 20cda24..9f72401 100644
  		}
  		at += (packed + 7) & ~7ULL;
  	}
-+
++	bool stamp_ok = false;
 +	if (tb376fc_ngpu_should_write_stamp(dec.skip_inflate, native_gpu_addon_failed) && expected_len > 0U) {
 +		int sw_err = native_gpu_addon_write(
 +		    TB376FC_NGPU_STAMP_PATH, (const uint8_t *)expected_stamp, (uint64_t)expected_len, 0644, ctx);
@@ -2443,14 +2450,14 @@ index 20cda24..9f72401 100644
 +			sw_err = native_gpu_addon_write(
 +			    TB376FC_NGPU_STAMP_PATH, (const uint8_t *)expected_stamp, (uint64_t)expected_len, 0644, ctx);
 +		}
-+		printf("[tb376fc-ngpu] stamp-write reason=%s ok=%d files=%u wr=%d same=%d\n",
-+		    tb376fc_ngpu_reason_str(dec.reason), (sw_err <= 0) ? 1 : 0, count,
-+		    native_gpu_addon_written, native_gpu_addon_same);
++		stamp_ok = (sw_err <= 0);
++		printf("[tb376fc-ngpu] stamp-write reason=%s ok=%d files=%u wr=%d same=%d\n", tb376fc_ngpu_reason_str(dec.reason),
++		    stamp_ok ? 1 : 0, count, native_gpu_addon_written, native_gpu_addon_same);
 +	} else {
 +		printf("[tb376fc-ngpu] stamp-skip reason=%s fail=%d err=%d files=%u\n",
 +		    tb376fc_ngpu_reason_str(dec.reason), native_gpu_addon_failed, native_gpu_addon_error, count);
 +	}
-+	return 1;
++	return tb376fc_ngpu_install_changed(ngpu_force != 0U, count, native_gpu_addon_written, native_gpu_addon_same, native_gpu_addon_failed, native_gpu_addon_error, stamp_ok) ? 1 : 0;
  }
  /* The OS cryptex where iPadOS looks for it. The root volume's entries for cryptex content are links into /System/Cryptexes/OS, which
   * leads to /private/preboot/Cryptexes/OS; WebKit's processes are ExtensionKit extensions reached that way
@@ -2601,7 +2608,7 @@ index 20cda24..9f72401 100644
  	static const char extensions_source[] = "/private/var/ngpu/addons", extensions_point[] = "/System/Library/Extensions";
  	static const char daemons_source[] = "/private/var/ngpu/daemons", daemons_point[] = "/System/Library/LaunchDaemons";
  	native_gpu_addon_mount(p, scratch, 0x400, extensions_source, sizeof(extensions_source), extensions_point,
-@@ -8586,19 +9170,192 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
+@@ -8586,19 +9170,220 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
  	native_gpu_addon_mount(p, scratch, 0x600, daemons_source, sizeof(daemons_source), daemons_point, sizeof(daemons_point),
  	    "/System/Library/LaunchDaemons/com.apple.backboardd.plist",
  	    "/System/Library/LaunchDaemons/org.blu-sharky.adrenoprobed.plist", &native_gpu_addon2_stage, &native_gpu_addon2_status);
@@ -2797,6 +2804,34 @@ index 20cda24..9f72401 100644
 +				}
 +			}
 +		}
++		/* Iris 3.3 VideoToolbox hardware decoder (`tb376fc-vpu >= 2`):
++		 * Union-overlay `/private/var/ngpu/videodecoders` onto `/System/Library/VideoDecoders`
++		 * (`MNT_RDONLY | MNT_UNION`) so stock `.metallib` assets remain intact underneath
++		 * while `VideoToolbox.framework` discovers `/System/Library/VideoDecoders/H8.videodecoder`
++		 * automatically inside `videocodecd` and sandboxed apps. */
++		uint32_t vpu_mode = 0U;
++		if (PE_parse_boot_argn("tb376fc-vpu", &vpu_mode, sizeof(vpu_mode)) && vpu_mode >= 2U) {
++			vfs_context_t vpu_ctx = vfs_context_current();
++			vnode_t vpu_vp = NULLVP;
++			if (vnode_lookup("/private/var/ngpu/videodecoders/H8.videodecoder", 0, &vpu_vp, vpu_ctx) == 0 &&
++			    vpu_vp != NULLVP) {
++				vnode_put(vpu_vp);
++				vpu_vp = NULLVP;
++				int verr = native_cryptex_os_bind(p, scratch,
++				    "/private/var/ngpu/videodecoders", "/System/Library/VideoDecoders", MNT_UNION);
++				if (verr == 0 &&
++				    vnode_lookup("/System/Library/VideoDecoders/H8.videodecoder", 0, &vpu_vp, vpu_ctx) == 0 &&
++				    vpu_vp != NULLVP) {
++					vnode_put(vpu_vp);
++					vpu_vp = NULLVP;
++					printf("[tb376fc-vpu-vt] bind=0 /System/Library/VideoDecoders/H8.videodecoder\n");
++				} else {
++					printf("[tb376fc-vpu-vt] skip: bind=%d lookup failed\n", verr);
++				}
++			} else {
++				printf("[tb376fc-vpu-vt] skip: /private/var/ngpu/videodecoders/H8.videodecoder absent\n");
++			}
++		}
 +	}
  	native_gestalt_cache_drop(p, scratch);
  	native_ls_store_drop(p, scratch);
@@ -2804,7 +2839,7 @@ index 20cda24..9f72401 100644
  }
  
  /* The deletable system apps (Weather, Notes, Calendar, ...) ship in the OS volume's /private/var/staged_system_apps. A restore copies
-@@ -8908,73 +9665,3017 @@ native_staged_apps_prepare(proc_t p, user_addr_t scratch, mount_t data_mount)
+@@ -8908,73 +9693,3017 @@ native_staged_apps_prepare(proc_t p, user_addr_t scratch, mount_t data_mount)
  	vnode_put(vp);
  }
  
@@ -5881,7 +5916,7 @@ index 20cda24..9f72401 100644
  static int
  load_init_program_at_path(proc_t p, user_addr_t scratch_addr, const char* path, user_addr_t envp)
  {
-@@ -9129,6 +12830,17 @@ load_init_program(proc_t p)
+@@ -9129,6 +12858,17 @@ load_init_program(proc_t p)
  	int data_error = native_owner_data_prepare(p, (user_addr_t)scratch_addr);
  	boot_progress_stage("Data mount returned");
  	if (data_error) panic("offline scratch Data mount failed: %d", data_error);
@@ -5899,7 +5934,7 @@ index 20cda24..9f72401 100644
  #if defined(XNU_BOOT_PROGRESS) && XNU_BOOT_PROGRESS
  	extern int sheng_boot_watchdog_policy(void *, uint64_t);
  	boot_progress_stage("temporary watchdog launch policy enter");
-@@ -9663,7 +13375,10 @@ process_signature(proc_t p, struct image_params *imgp)
+@@ -9663,7 +13403,10 @@ process_signature(proc_t p, struct image_params *imgp)
  	 * which is unexpected but security framework does not
  	 * approve of exec, kill and return immediately.
  	 */
@@ -5910,7 +5945,7 @@ index 20cda24..9f72401 100644
  		boot_progress_process_stage(proc_getpid(p),p->p_name,"exec MAC policy REFUSED");
  		KERNEL_DEBUG_CONSTANT(BSDDBG_CODE(DBG_BSD_PROC, BSD_PROC_EXITREASON_CREATE) | DBG_FUNC_NONE,
  		    proc_getpid(p), OS_REASON_EXEC, EXEC_EXIT_REASON_SECURITY_POLICY, 0, 0);
-@@ -9674,6 +13389,10 @@ process_signature(proc_t p, struct image_params *imgp)
+@@ -9674,6 +13417,10 @@ process_signature(proc_t p, struct image_params *imgp)
  	}
  
  	if (imgp->ip_cs_error != OS_REASON_NULL) {
@@ -5921,7 +5956,7 @@ index 20cda24..9f72401 100644
  		signature_failure_reason = imgp->ip_cs_error;
  		imgp->ip_cs_error = OS_REASON_NULL;
  		error = EACCES;
-@@ -9683,6 +13402,8 @@ process_signature(proc_t p, struct image_params *imgp)
+@@ -9683,6 +13430,8 @@ process_signature(proc_t p, struct image_params *imgp)
  	/* call the launch constraints hook */
  	os_reason_t launch_constraint_reason;
  	if ((error = mac_proc_check_launch_constraints(p, imgp, &launch_constraint_reason)) != 0) {
@@ -5930,7 +5965,7 @@ index 20cda24..9f72401 100644
  		signature_failure_reason = launch_constraint_reason;
  		goto done;
  	}
-@@ -10146,3 +13867,145 @@ SYSCTL_PROC(_kern, OID_AUTO, is_mte_enabled,
+@@ -10146,3 +13895,145 @@ SYSCTL_PROC(_kern, OID_AUTO, is_mte_enabled,
      CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
      0, 0, sysctl_is_mte_enabled, "I", "Return whether MTE is enabled");
  #endif /* HAS_MTE && (DEBUG || DEVELOPMENT) */

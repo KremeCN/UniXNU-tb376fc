@@ -216,12 +216,14 @@ diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
 diff --git a/osfmk/kern/ipc_kobject.c b/osfmk/kern/ipc_kobject.c
 --- a/osfmk/kern/ipc_kobject.c
 +++ b/osfmk/kern/ipc_kobject.c
-@@ -569,7 +569,47 @@
+@@ -569,7 +569,51 @@
  		/* No index registered by Sandbox, or not in filter mask: evaluate policy. */
  		kern_return_t kr = mac_task_kobj_msg_evaluate(curproc,
  		    request_msgh_id, idx);
 +		if (kr != KERN_SUCCESS &&
-+		    (request_msgh_id == 2863 || request_msgh_id == 2864 || request_msgh_id == 2819) &&
++		    (request_msgh_id == 2863 || request_msgh_id == 2864 ||
++		     request_msgh_id == 2865 || request_msgh_id == 2866 ||
++		     request_msgh_id == 2819) &&
 +		    ip_type(port) == IKOT_IOKIT_CONNECT) {
 +			extern int tb376fc_iokit_connect_has_sandbox_grant(ipc_port_t);
 +			if (tb376fc_iokit_connect_has_sandbox_grant(port)) {
@@ -235,7 +237,9 @@ diff --git a/osfmk/kern/ipc_kobject.c b/osfmk/kern/ipc_kobject.c
 +			}
 +		}
  		if (kr != KERN_SUCCESS) {
-+			if (request_msgh_id == 2863 || request_msgh_id == 2864 || request_msgh_id == 2819) {
++			if (request_msgh_id == 2863 || request_msgh_id == 2864 ||
++			    request_msgh_id == 2865 || request_msgh_id == 2866 ||
++			    request_msgh_id == 2819) {
 +				static uint32_t gKobjDenyLog = 0;
 +				uint32_t dn = __atomic_add_fetch(&gKobjDenyLog, 1u, __ATOMIC_RELAXED);
 +				if (dn <= 16u) {

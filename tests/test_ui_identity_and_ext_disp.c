@@ -126,9 +126,14 @@ test_mg_hide_and_prodid_policies(void)
 	assert(tb376fc_ui_identity_should_hide_mg(0x27U, "SpringBoard"));
 	assert(tb376fc_ui_identity_should_hide_mg(0x7FU, "Preferences"));
 	assert(!tb376fc_ui_identity_should_hide_mg(0x7FU, NULL));
+	assert(!tb376fc_ui_identity_should_hide_mg(0x7FU, ""));
 	assert(!tb376fc_ui_identity_should_hide_mg(0x7FU, "audiomxd"));
 	assert(!tb376fc_ui_identity_should_hide_mg(0x7FU, "MobileGestaltHelper"));
 	assert(!tb376fc_ui_identity_should_hide_mg(0x7FU, "biometrickitd"));
+	assert(!tb376fc_ui_identity_should_hide_mg(0x7FU, "SpringBoardHelper"));
+	assert(!tb376fc_ui_identity_should_hide_mg(0x7FU, "PreferencesApp"));
+	assert(!tb376fc_ui_identity_should_hide_mg(0x7FU, "PosterBoard"));
+	assert(!tb376fc_ui_identity_should_hide_mg(0x7FU, "Safari"));
 
 	/* product-id synthesis policy (0014) */
 	assert(tb376fc_ui_identity_prodid_kind(0x00U, 0U, "bluetoothd") == TB376FC_PRODID_KIND_NONE);

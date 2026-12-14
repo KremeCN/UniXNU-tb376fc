@@ -603,6 +603,114 @@ test_apps_onevol_vol_uuid_tag_and_manifest_migration(void)
 	}
 }
 
+static void
+test_ngpu_install_changed_and_warm_ls_handoff(void)
+{
+	Tb376fcNgpuDecision nd;
+	Tb376fcWarmLsDecisionV2 wd;
+
+	/* 1. Unchanged stamp-mismatch (wr=0, same=count, fail=0, err=0, stamp_ok=true):
+	 *    writes the updated stamp so next boot hits stamp-hit, and returns false
+	 *    so warm LaunchServices is NOT falsely invalidated. */
+	nd = tb376fc_ngpu_decide_fastpath(false, true, false, 4U, false);
+	assert(!nd.skip_inflate && nd.reason == TB376FC_NGPU_REASON_STAMP_MISMATCH);
+	assert(tb376fc_ngpu_should_write_stamp(nd.skip_inflate, 0));
+	assert(!tb376fc_ngpu_install_changed(false, 161U, 0, 161, 0, 0, true));
+
+	/* Missing stamp or sentinel miss with 0 written files also preserves warm LS */
+	nd = tb376fc_ngpu_decide_fastpath(false, false, false, 4U, false);
+	assert(!nd.skip_inflate && nd.reason == TB376FC_NGPU_REASON_STAMP_MISSING);
+	assert(tb376fc_ngpu_should_write_stamp(nd.skip_inflate, 0));
+	assert(!tb376fc_ngpu_install_changed(false, 161U, 0, 161, 0, 0, true));
+
+	/* 2. First-ever boot or ANY modified/added file (wr > 0) MUST signal change */
+	assert(tb376fc_ngpu_install_changed(false, 161U, 161, 0, 0, 0, true));
+	assert(tb376fc_ngpu_install_changed(false, 161U, 1, 160, 0, 0, true));
+
+	/* 3. Any extraction failure, recorded errno, or stamp write error is fail-safe */
+	assert(!tb376fc_ngpu_should_write_stamp(false, 1));
+	assert(tb376fc_ngpu_install_changed(false, 161U, 0, 160, 1, 5, false));
+	assert(tb376fc_ngpu_install_changed(false, 161U, 0, 161, 1, 0, true));
+	assert(tb376fc_ngpu_install_changed(false, 161U, 0, 161, 0, 5, true));
+	assert(tb376fc_ngpu_install_changed(false, 161U, 0, 161, 0, 0, false));
+
+	/* 4. Explicit tb376fc-ngpu-force=1 always signals mismatch even when wr=0 */
+	nd = tb376fc_ngpu_decide_fastpath(true, true, true, 4U, true);
+	assert(!nd.skip_inflate && nd.reason == TB376FC_NGPU_REASON_FORCE);
+	assert(tb376fc_ngpu_install_changed(true, 161U, 0, 161, 0, 0, true));
+
+	/* 5. Defensive bounds: zero count, mismatched same count, negative counters */
+	assert(tb376fc_ngpu_install_changed(false, 0U, 0, 0, 0, 0, true));
+	assert(tb376fc_ngpu_install_changed(false, 161U, 0, 160, 0, 0, true));
+	assert(tb376fc_ngpu_install_changed(false, 161U, 0, -1, 0, 0, true));
+	assert(tb376fc_ngpu_install_changed(false, 161U, -1, 161, 0, 0, true));
+	assert(tb376fc_ngpu_install_changed(false, 161U, 0, 161, -1, 0, true));
+
+	/* 6. End-to-end handoff into warm LaunchServices decision FSM:
+	 *    - Fresh payload write (wr=161) -> ngpu_mm=true -> cold LS rebuild
+	 *    - Re-packed identical payload (wr=0, same=161) -> ngpu_mm=false -> probes .csstore -> HIT
+	 *    - Subsequent boot (stamp-hit) -> skip_inflate=true -> ngpu_mm=false -> HIT
+	 *    - Identical payload (wr=0) with changed /Applications or corrupt .csstore still self-heals */
+	{
+		bool mm_boot1 = tb376fc_ngpu_install_changed(false, 161U, 161, 0, 0, 0, true);
+		assert(mm_boot1);
+		assert(!tb376fc_warm_ls_should_probe_csstore(true, true, mm_boot1, true, false, 0U));
+		wd = tb376fc_decide_warm_ls_refresh_v3(true, true, mm_boot1, true, true, true, true, false, 0U);
+		assert(wd.refresh_ls && wd.reason == TB376FC_WARM_LS_REASON_NGPU_MISMATCH);
+
+		bool mm_boot2 = tb376fc_ngpu_install_changed(false, 161U, 0, 161, 0, 0, true);
+		assert(!mm_boot2);
+		assert(tb376fc_warm_ls_should_probe_csstore(true, true, mm_boot2, true, false, 0U));
+		wd = tb376fc_decide_warm_ls_refresh_v3(true, true, mm_boot2, true, true, true, true, false, 0U);
+		assert(!wd.refresh_ls && !wd.write_manifest && wd.reason == TB376FC_WARM_LS_REASON_HIT);
+
+		nd = tb376fc_ngpu_decide_fastpath(false, true, true, 4U, true);
+		assert(nd.skip_inflate && nd.reason == TB376FC_NGPU_REASON_HIT);
+		wd = tb376fc_decide_warm_ls_refresh_v3(true, true, false, true, true, true, true, false, 0U);
+		assert(!wd.refresh_ls && !wd.write_manifest && wd.reason == TB376FC_WARM_LS_REASON_HIT);
+
+		wd = tb376fc_decide_warm_ls_refresh_v3(true, true, mm_boot2, true, true, false, true, false, 0U);
+		assert(wd.refresh_ls && wd.write_manifest && wd.reason == TB376FC_WARM_LS_REASON_MANIFEST_MISMATCH);
+		wd = tb376fc_decide_warm_ls_refresh_v3(true, true, mm_boot2, true, true, true, false, false, 0U);
+		assert(wd.refresh_ls && !wd.write_manifest && wd.reason == TB376FC_WARM_LS_REASON_CSSTORE_INVALID);
+	}
+}
+
+static void
+test_vfs_mg_hide_pre_copyinstr_gate(void)
+{
+	/* Prod default: ui_mg_hide OFF (bit 2 unset), dp_audio ON (tb376fc-dp-audio=2) */
+	assert(!tb376fc_vfs_should_probe_mg_hide("SpringBoard", false, true));
+	assert(!tb376fc_vfs_should_probe_mg_hide("Preferences", false, true));
+	assert(tb376fc_vfs_should_probe_mg_hide("audiomxd", false, true));
+	assert(tb376fc_vfs_should_probe_mg_hide("backboardd", false, true));
+	assert(tb376fc_vfs_should_probe_mg_hide("bluetoothd", false, true));
+
+	/* dp_audio < 2 disables audiomxd BEFORE copyinstr; backboardd/bluetoothd unaffected */
+	assert(!tb376fc_vfs_should_probe_mg_hide("audiomxd", false, false));
+	assert(!tb376fc_vfs_should_probe_mg_hide("audiomxd", true, false));
+	assert(tb376fc_vfs_should_probe_mg_hide("backboardd", false, false));
+	assert(tb376fc_vfs_should_probe_mg_hide("bluetoothd", false, false));
+
+	/* Opt-in tb376fc-ui-identity bit 2 enables SpringBoard & Preferences */
+	assert(tb376fc_vfs_should_probe_mg_hide("SpringBoard", true, false));
+	assert(tb376fc_vfs_should_probe_mg_hide("Preferences", true, false));
+	assert(tb376fc_vfs_should_probe_mg_hide("SpringBoard", true, true));
+	assert(tb376fc_vfs_should_probe_mg_hide("Preferences", true, true));
+
+	/* Strict exact-match isolation even when both gates are enabled */
+	static const char *const kNonTargets[] = {
+		NULL, "", "a", "b", "S", "P",
+		"audiomxd2", "amfid", "apsd",
+		"backboardd2", "bluetoothd2", "biometrickitd",
+		"SpringBoardHelper", "Safari", "PosterBoard", "PreferencesApp",
+		"launchd", "lsd", "MobileGestaltHelper"
+	};
+	for (size_t i = 0U; i < sizeof(kNonTargets) / sizeof(kNonTargets[0]); i++) {
+		assert(!tb376fc_vfs_should_probe_mg_hide(kNonTargets[i], true, true));
+	}
+}
+
 int
 main(void)
 {
@@ -615,6 +723,8 @@ main(void)
 	test_apps_onevol_dir_mountstatus();
 	test_apps_onevol_fsgetpath_and_va_fileid();
 	test_apps_onevol_vol_uuid_tag_and_manifest_migration();
-	printf("PASS: warm_ls guarded manifest stamp, apps-onevol VFS invariants & FSM (ISO C11 ASan+UBSan)\n");
+	test_ngpu_install_changed_and_warm_ls_handoff();
+	test_vfs_mg_hide_pre_copyinstr_gate();
+	printf("PASS: warm_ls guarded manifest stamp, apps-onevol VFS invariants, MG pre-copyinstr gate & FSM (ISO C11 ASan+UBSan)\n");
 	return 0;
 }

@@ -59,6 +59,15 @@ class TestExtDispPackGuard(unittest.TestCase):
 
         # Bitmask gating in 0005 (bit 2 = 0x04), 0010/0011 (bit 3 = 0x08), 0014 (bit 1 = 0x02, bit 4 = 0x10)
         self.assertIn("(ui_mask & 0x04u) == 0u", vfs_patch)
+        # 0005 hot-path invariant: cached __BSS boot-arg gates run strictly BEFORE copyinstr()
+        self.assertIn("static uint8_t tb376fc_mg_hide_ui_state;", vfs_patch)
+        self.assertIn("static uint8_t tb376fc_mg_hide_audio_state;", vfs_patch)
+        fn_start = vfs_patch.index("tb376fc_hide_mobilegestalt_for_proc(proc_t p")
+        fn_body = vfs_patch[fn_start : fn_start + 1800]
+        copy_pos = fn_body.index("copyinstr(")
+        self.assertLess(fn_body.index("tb376fc_mg_hide_ui_enabled()"), copy_pos)
+        self.assertLess(fn_body.index("tb376fc_mg_hide_audio_enabled()"), copy_pos)
+        self.assertLess(fn_body.index("tb376fc_vfs_should_probe_mg_hide("), copy_pos)
         self.assertIn("(uiIdMask & 0x02u) == 0u", iouc_patch)
         self.assertIn("(uiIdMask & 0x10u) != 0u", iouc_patch)
         self.assertIn("TB376FC_UI_ID_BIT_VMM_MASK", exec_patch)
