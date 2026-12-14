@@ -25,6 +25,13 @@
 //      lifecycle, & MetalShim per-device weak wrapper invariants
 //  20. Cross-process GPU-write IOSurface seed sync (0015), zero-seed YCbCr/flush guard, &
 //      PosterBoard PDVC hook scoping + off-main-thread cached UIKit geometry fallback
+//  21. YCbCr render-target attachment promotion & fallback (0016)
+//  22. WindowServer CA_DISABLE_DISPLAY_SCALING dynamic lookup shim
+//  23. PaperBoardUI external display faux-scene snapshot retry state machine
+//  24. Metal sync policy (Tb376fcMetalSyncPolicy.h): WUS GPU-ordered handoff vs CPU-visible sync,
+//      Freeform/Camera/RenderServer/UI-app matrix, seed-bump dedup, didModifyRange sub-range clean,
+//      and per-PID WUS latency telemetry
+//  25. Per-encoder resource binding & dynamic state dedup cache (TbMetalEncoderBindCache, 0018)
 
 #include <algorithm>
 #include <atomic>
@@ -47,6 +54,7 @@
 
 #include "Tb376fcLockScreenClockFix.h"
 #include "Tb376fcExternalWallpaperFix.h"
+#include "Tb376fcMetalSyncPolicy.h"
 
 namespace {
 
@@ -96,8 +104,8 @@ static size_t pruneHeldImportsSim(std::map<uint64_t, MockHeldImport> &table,
         }
     }
     if (all || !capEnabled) return table.size();
-    const size_t maxCount = isRenderServer ? 32u : 24u;
-    const uint64_t maxBytes = isRenderServer ? (288ULL << 20) : (64ULL << 20);
+    const size_t maxCount = tbMetalHeldImportMaxCount(isRenderServer);
+    const uint64_t maxBytes = tbMetalHeldImportMaxBytes(isRenderServer);
     while (table.size() > maxCount || totalBytes > maxBytes) {
         auto victim = table.end();
         for (auto it = table.begin(); it != table.end(); ++it) {
@@ -119,16 +127,37 @@ static void test_held_imports_lru_cap() {
     uint64_t lru = 0;
     uint64_t seq = 0;
 
-    // Render server cap: 32 entries / 288 MiB. Insert 40 live (retainCount=2) 8 MiB surfaces.
+    // Render server cap: 128 entries / 288 MiB.
+    // 1) Working set of 80 small 1 MiB tile/icon surfaces stays 100% resident (0 evictions).
+    for (uint64_t i = 1; i <= 80; ++i) {
+        tbl[i] = {i, 1ULL << 20, ++seq, 2};
+        pruneHeldImportsSim(tbl, false, true, true, i, evicted, lru);
+    }
+    assert(tbl.size() == 80);
+    assert(lru == 0);
+
+    // 2) Exceeding the 128-entry count cap evicts oldest LRU entries (140 -> 128 kept, 12 evicted).
+    for (uint64_t i = 81; i <= 140; ++i) {
+        tbl[i] = {i, 1ULL << 20, ++seq, 2};
+        pruneHeldImportsSim(tbl, false, true, true, i, evicted, lru);
+    }
+    assert(tbl.size() == 128);
+    assert(lru == 12);
+    for (uint64_t i = 1; i <= 12; ++i) assert(tbl.find(i) == tbl.end());
+    for (uint64_t i = 13; i <= 140; ++i) assert(tbl.find(i) != tbl.end());
+
+    // 3) Byte cap remains strictly 288 MiB even when count < 128: 40 x 8 MiB = 320 MiB -> 36 kept (288 MiB).
+    tbl.clear();
+    evicted.clear();
+    lru = 0;
     for (uint64_t i = 1; i <= 40; ++i) {
         tbl[i] = {i, 8ULL << 20, ++seq, 2};
         pruneHeldImportsSim(tbl, false, true, true, i, evicted, lru);
     }
-    assert(tbl.size() == 32);
-    assert(lru == 8);
-    // Oldest 1..8 evicted, newest 9..40 kept.
-    for (uint64_t i = 1; i <= 8; ++i) assert(tbl.find(i) == tbl.end());
-    for (uint64_t i = 9; i <= 40; ++i) assert(tbl.find(i) != tbl.end());
+    assert(tbl.size() == 36);
+    assert(lru == 4);
+    for (uint64_t i = 1; i <= 4; ++i) assert(tbl.find(i) == tbl.end());
+    for (uint64_t i = 5; i <= 40; ++i) assert(tbl.find(i) != tbl.end());
 
     // KeepSurface protection: a huge 400 MiB surface just inserted is NEVER evicted itself.
     tbl[99] = {99, 400ULL << 20, ++seq, 2};
@@ -160,6 +189,30 @@ static void test_held_imports_lru_cap() {
     tbl[11].retainCount = 1;
     pruneHeldImportsSim(tbl, false, false, false, 40, evicted, lru);
     assert(tbl.find(11) == tbl.end());
+
+    // Completion-time trim throttling policy (tbMetalShouldTrimHeldImports):
+    // - Pressure (all) and explicit (force) trims always execute immediately even when empty.
+    assert(tbMetalShouldTrimHeldImports(true, false, true, 0u, 0u, 1u));
+    assert(tbMetalShouldTrimHeldImports(false, true, true, 0u, 0u, 1u));
+    // - Empty table skips lock acquisition on regular completions.
+    assert(!tbMetalShouldTrimHeldImports(false, false, true, 0u, 0u, 0u));
+    assert(!tbMetalShouldTrimHeldImports(false, false, false, 0u, 0u, 0u));
+    // - Below 75% watermark (RS: <96 count and <216 MiB): periodic every 32nd completion.
+    uint32_t trimmed = 0u;
+    for (uint64_t callSeq = 0u; callSeq < 64u; ++callSeq) {
+        if (tbMetalShouldTrimHeldImports(false, false, true, 60u, 120ULL << 20, callSeq)) ++trimmed;
+    }
+    assert(trimmed == 2u);
+    assert(tbMetalShouldTrimHeldImports(false, false, true, 60u, 120ULL << 20, 0u));
+    assert(!tbMetalShouldTrimHeldImports(false, false, true, 60u, 120ULL << 20, 1u));
+    assert(tbMetalShouldTrimHeldImports(false, false, true, 60u, 120ULL << 20, 32u));
+    // - At/above 75% count (96) or byte (216 MiB) watermark in RS: immediate trim every completion.
+    assert(tbMetalShouldTrimHeldImports(false, false, true, 96u, 32ULL << 20, 7u));
+    assert(tbMetalShouldTrimHeldImports(false, false, true, 16u, 216ULL << 20, 7u));
+    // - Client 75% watermark: 18 count or 48 MiB.
+    assert(!tbMetalShouldTrimHeldImports(false, false, false, 17u, 47ULL << 20, 5u));
+    assert(tbMetalShouldTrimHeldImports(false, false, false, 18u, 16ULL << 20, 5u));
+    assert(tbMetalShouldTrimHeldImports(false, false, false, 4u, 48ULL << 20, 5u));
 }
 
 // -----------------------------------------------------------------------------
@@ -3452,6 +3505,541 @@ static void test_external_wallpaper_snapshot_retry() {
     }
 }
 
+static void test_metal_sync_policy_and_telemetry() {
+    // Suite 24: Tb376fcMetalSyncPolicy.h decision matrix, seed dedup, didModifyRange sub-range
+    // cache maintenance, and lock-free per-PID WUS latency telemetry.
+
+    // 1. Process role classification
+    assert(tbMetalClassifyProcess(true, "backboardd") == TbMetalProcessRole::RenderServer);
+    assert(tbMetalClassifyProcess(true, "WindowServer") == TbMetalProcessRole::RenderServer);
+    assert(tbMetalClassifyProcess(false, "cameracaptured") == TbMetalProcessRole::CameraVideo);
+    assert(tbMetalClassifyProcess(false, "avconferenced") == TbMetalProcessRole::CameraVideo);
+    assert(tbMetalClassifyProcess(false, "mediaserverd") == TbMetalProcessRole::CameraVideo);
+    assert(tbMetalClassifyProcess(false, "VTDecoderXPCService") == TbMetalProcessRole::CameraVideo);
+    assert(tbMetalIsCameraCommitSyncProc("cameracaptured"));
+    assert(tbMetalIsCameraCommitSyncProc("avconferenced"));
+    assert(!tbMetalIsCameraCommitSyncProc("mediaserverd"));
+    assert(!tbMetalIsCameraCommitSyncProc("Freeform"));
+    assert(!tbMetalIsCameraCommitSyncProc(nullptr));
+    assert(tbMetalClassifyProcess(false, "Freeform") == TbMetalProcessRole::RegularClient);
+    assert(tbMetalClassifyProcess(false, "com.apple.WebKit.GPU") == TbMetalProcessRole::RegularClient);
+    assert(tbMetalClassifyProcess(false, "Maps") == TbMetalProcessRole::RegularClient);
+    assert(tbMetalClassifyProcess(false, "SpringBoard") == TbMetalProcessRole::RegularClient);
+    assert(tbMetalClassifyProcess(false, nullptr) == TbMetalProcessRole::RegularClient);
+
+    // 2. Surface & wrapped buffer write classification
+    assert(tbMetalIsYCbCrFormat(500ULL, 0x34323076u, 2u)); // 420v 2-plane
+    assert(tbMetalIsYCbCrFormat(80ULL, 0x34323066u, 2u));  // 420f 2-plane
+    assert(tbMetalIsYCbCrFormat(80ULL, 0x32767579u, 1u));  // 2vuy 1-plane
+    assert(tbMetalIsYCbCrFormat(505ULL, 0u, 1u));          // Metal private YCbCr format
+    assert(!tbMetalIsYCbCrFormat(80ULL, 0x42475241u, 1u)); // BGRA8 single-plane
+    assert(!tbMetalIsYCbCrFormat(115ULL, 0x52476841u, 0u));// RGBA16F plain IOSurface
+
+    assert(tbMetalClassifySurfaceWrite(false, false, true, true, 2u) == kTbWriteNone);
+    assert(tbMetalClassifySurfaceWrite(true, true, true, true, 2u) == kTbWriteYCbCrSurface);
+    assert(tbMetalClassifySurfaceWrite(true, false, true, false, 1u) == kTbWriteDrawableSurface);
+    assert(tbMetalClassifySurfaceWrite(true, false, false, true, 0u) == kTbWriteDrawableSurface);
+    assert(tbMetalClassifySurfaceWrite(true, false, false, false, 2u) == kTbWriteWcSurface);
+    assert(tbMetalClassifySurfaceWrite(true, false, false, false, 1u) == kTbWriteCpuVisibleSurface);
+    assert(tbMetalClassifySurfaceWrite(true, false, false, false, 0u) == kTbWriteCpuVisibleSurface);
+
+    assert(tbMetalCanWrappedBufferBeWritten(true, 0ULL));
+    assert(!tbMetalCanWrappedBufferBeWritten(true, kTbResourceOptionReadOnly));
+    assert(!tbMetalCanWrappedBufferBeWritten(false, 0ULL));
+
+    // 3. WUS sync decision matrix
+    // 3a. RenderServer (backboardd): NEVER stalls on WUS regardless of write flags.
+    {
+        TbMetalWusInput in{};
+        in.processRole = TbMetalProcessRole::RenderServer;
+        in.hasPresents = true;
+        in.hasNativePresentation = true;
+        in.writeFlags = kTbWriteYCbCrSurface | kTbWriteCpuVisibleSurface;
+        const TbMetalWusDecision d = tbMetalDecideWusSync(in);
+        assert(d.action == TbMetalWusAction::ScheduledOnly);
+        assert(d.reason == TbMetalWusReason::RenderServer);
+    }
+
+    // 3b. Re-entrant handler deadlock guard: ALWAYS ScheduledOnly.
+    {
+        TbMetalWusInput in{};
+        in.processRole = TbMetalProcessRole::CameraVideo;
+        in.inHandlerDepth = 1u;
+        in.hasPresents = true;
+        in.hasNativePresentation = true;
+        in.writeFlags = kTbWriteYCbCrSurface;
+        const TbMetalWusDecision d = tbMetalDecideWusSync(in);
+        assert(d.action == TbMetalWusAction::ScheduledOnly);
+        assert(d.reason == TbMetalWusReason::InHandlerDeadlockGuard);
+    }
+
+    // 3c. Freeform dual-layer atomic presentDrawable: ALWAYS upgrades to full sync + ext group.
+    {
+        TbMetalWusInput in{};
+        in.processRole = TbMetalProcessRole::RegularClient;
+        in.hasPresents = true;
+        in.hasNativePresentation = true;
+        in.writeFlags = kTbWriteDrawableSurface | kTbWriteWcSurface;
+        const TbMetalWusDecision d = tbMetalDecideWusSync(in);
+        assert(d.action == TbMetalWusAction::FullSyncWaitAndExtGroup);
+        assert(d.reason == TbMetalWusReason::UpgradePresents);
+        assert(tbMetalWusReasonIsUpgrade(d.reason) && !tbMetalWusReasonIsSaved(d.reason));
+    }
+
+    // 3d. Camera / Video / YCbCr producers: ALWAYS upgrade for surface writes.
+    {
+        // YCbCr IOSurface written by any process (Camera preview, Code Scanner, FaceTime)
+        TbMetalWusInput ycbcr{};
+        ycbcr.processRole = TbMetalProcessRole::RegularClient;
+        ycbcr.hasNativePresentation = true;
+        ycbcr.writeFlags = kTbWriteDrawableSurface | kTbWriteYCbCrSurface;
+        const TbMetalWusDecision dy = tbMetalDecideWusSync(ycbcr);
+        assert(dy.action == TbMetalWusAction::FullSyncWaitAndExtGroup);
+        assert(dy.reason == TbMetalWusReason::UpgradeYCbCrSurface);
+
+        // Camera/Video daemon writing single-plane BGRA IOSurface
+        TbMetalWusInput cam{};
+        cam.processRole = TbMetalProcessRole::CameraVideo;
+        cam.hasNativePresentation = true;
+        cam.writeFlags = kTbWriteDrawableSurface;
+        const TbMetalWusDecision dc = tbMetalDecideWusSync(cam);
+        assert(dc.action == TbMetalWusAction::FullSyncWaitAndExtGroup);
+        assert(dc.reason == TbMetalWusReason::UpgradeCameraVideoProc);
+
+        // Camera/Video internal private compute (no surface write) -> no stall
+        TbMetalWusInput camPriv{};
+        camPriv.processRole = TbMetalProcessRole::CameraVideo;
+        camPriv.writeFlags = kTbWriteNone;
+        const TbMetalWusDecision dp = tbMetalDecideWusSync(camPriv);
+        assert(dp.action == TbMetalWusAction::ScheduledOnly);
+        assert(dp.reason == TbMetalWusReason::NoExternalWork);
+    }
+
+    // 3e. Regular UI apps (Safari/WebKit, Maps, SpringBoard, Control Center, Freeform presentsWithTransaction):
+    {
+        // Single-plane CAMetalLayer drawable -> fast RB0-ordered GPU handoff.
+        TbMetalWusInput uiDrw{};
+        uiDrw.processRole = TbMetalProcessRole::RegularClient;
+        uiDrw.hasNativePresentation = true;
+        uiDrw.writeFlags = kTbWriteDrawableSurface;
+        const TbMetalWusDecision d1 = tbMetalDecideWusSync(uiDrw);
+        assert(d1.action == TbMetalWusAction::ScheduledOnly);
+        assert(d1.reason == TbMetalWusReason::GpuOrderedDrawableHandoff);
+        assert(tbMetalWusReasonIsSaved(d1.reason) && !tbMetalWusReasonIsUpgrade(d1.reason));
+
+        // Single-plane WriteCombine non-drawable IOSurface -> fast RB0-ordered GPU handoff.
+        TbMetalWusInput uiWc{};
+        uiWc.processRole = TbMetalProcessRole::RegularClient;
+        uiWc.hasNativePresentation = true;
+        uiWc.writeFlags = kTbWriteWcSurface;
+        const TbMetalWusDecision dwc = tbMetalDecideWusSync(uiWc);
+        assert(dwc.action == TbMetalWusAction::ScheduledOnly);
+        assert(dwc.reason == TbMetalWusReason::GpuOrderedWcHandoff);
+
+        // Non-drawable cacheable IOSurface -> conservative full sync.
+        TbMetalWusInput uiCpu{};
+        uiCpu.processRole = TbMetalProcessRole::RegularClient;
+        uiCpu.hasNativePresentation = true;
+        uiCpu.writeFlags = kTbWriteCpuVisibleSurface;
+        const TbMetalWusDecision dcpu = tbMetalDecideWusSync(uiCpu);
+        assert(dcpu.action == TbMetalWusAction::FullSyncWaitAndExtGroup);
+        assert(dcpu.reason == TbMetalWusReason::UpgradeCpuVisibleSurface);
+
+        // StoreActionDontCare-only pass (nativePresentation=true, writeFlags=0) -> no stall.
+        TbMetalWusInput dcOnly{};
+        dcOnly.processRole = TbMetalProcessRole::RegularClient;
+        dcOnly.hasNativePresentation = true;
+        dcOnly.writeFlags = kTbWriteNone;
+        const TbMetalWusDecision ddc = tbMetalDecideWusSync(dcOnly);
+        assert(ddc.action == TbMetalWusAction::ScheduledOnly);
+        assert(ddc.reason == TbMetalWusReason::NoExternalWork);
+
+        // Wrapped buffer compute bind or blit write without IOSurface/presents -> async on WUS.
+        TbMetalWusInput wrapOnly{};
+        wrapOnly.processRole = TbMetalProcessRole::RegularClient;
+        wrapOnly.writeFlags = kTbWriteWrappedComputeBind;
+        const TbMetalWusDecision dwr = tbMetalDecideWusSync(wrapOnly);
+        assert(dwr.action == TbMetalWusAction::ScheduledOnly);
+        assert(dwr.reason == TbMetalWusReason::WrappedBufferAsync);
+        assert(tbMetalWusReasonIsSaved(dwr.reason));
+
+        // Legacy kill-switch (wusSyncEnabled=false) preserves legacyWaitSchedSurface fallback.
+        TbMetalWusInput kill{};
+        kill.processRole = TbMetalProcessRole::RegularClient;
+        kill.wusSyncEnabled = false;
+        kill.legacyWaitSchedSurface = true;
+        kill.hasNativePresentation = true;
+        const TbMetalWusDecision dk1 = tbMetalDecideWusSync(kill);
+        assert(dk1.action == TbMetalWusAction::FullSyncWaitOnly);
+        assert(dk1.reason == TbMetalWusReason::UpgradeLegacyFallback);
+        kill.legacyWaitSchedSurface = false;
+        const TbMetalWusDecision dk0 = tbMetalDecideWusSync(kill);
+        assert(dk0.action == TbMetalWusAction::ScheduledOnly);
+    }
+
+    // 4. Written-surface seed bump filtering & post-GPU seed-state dedup
+    {
+        // backboardd scanout drawables skip IOSurfaceLock/Unlock (DPU never inspects seed).
+        assert(!tbMetalShouldBumpWrittenSurfaceSeed(TbMetalProcessRole::RenderServer, false, true, false));
+        assert(!tbMetalShouldBumpWrittenSurfaceSeed(TbMetalProcessRole::RenderServer, false, false, true));
+        // backboardd non-drawable snapshots & any YCbCr surface STILL bump seed.
+        assert(tbMetalShouldBumpWrittenSurfaceSeed(TbMetalProcessRole::RenderServer, false, false, false));
+        assert(tbMetalShouldBumpWrittenSurfaceSeed(TbMetalProcessRole::RenderServer, true, true, true));
+        // Client apps and Camera/Video ALWAYS bump seed.
+        assert(tbMetalShouldBumpWrittenSurfaceSeed(TbMetalProcessRole::RegularClient, false, true, true));
+        assert(tbMetalShouldBumpWrittenSurfaceSeed(TbMetalProcessRole::CameraVideo, true, false, false));
+
+        // After -finish dc civac (cacheMaintDone=true, cacheKind=1), bumping 5 -> 6 preserves hasFlushed=1
+        // so the next GPU frame avoids a redundant 30.7 MB dc cvac!
+        uint32_t lastSeed = 5u;
+        uint8_t hasFlushed = 1u;
+        tbMetalUpdateSeedStateAfterGpuBump(true, 1u, 6u, &lastSeed, &hasFlushed);
+        assert(lastSeed == 6u && hasFlushed == 1u);
+
+        // Seed wraparound to 0 clears hasFlushed (preserves seed==0 uncached invariant).
+        tbMetalUpdateSeedStateAfterGpuBump(true, 1u, 0u, &lastSeed, &hasFlushed);
+        assert(hasFlushed == 0u);
+
+        // Early commit bump (before -finish dc civac) conservatively clears hasFlushed.
+        lastSeed = 7u;
+        hasFlushed = 1u;
+        tbMetalUpdateSeedStateAfterGpuBump(false, 1u, 8u, &lastSeed, &hasFlushed);
+        assert(hasFlushed == 0u);
+
+        // Unknown cacheKind (0) conservatively clears hasFlushed; WriteCombine (2) is untouched.
+        lastSeed = 9u;
+        hasFlushed = 1u;
+        tbMetalUpdateSeedStateAfterGpuBump(true, 0u, 10u, &lastSeed, &hasFlushed);
+        assert(hasFlushed == 0u);
+        lastSeed = 9u;
+        hasFlushed = 1u;
+        tbMetalUpdateSeedStateAfterGpuBump(true, 2u, 10u, &lastSeed, &hasFlushed);
+        assert(lastSeed == 9u && hasFlushed == 1u);
+    }
+
+    // 5. didModifyRange sub-range dirty tracking & alias VA span math (16 KiB Darwin pages)
+    {
+        constexpr uint64_t kPage = 16384ULL;
+        constexpr uint64_t kBufLen = 16ULL << 20; // 16 MiB
+        constexpr uint64_t kWrapAddr = 0x200000000ULL;
+        constexpr uint64_t kAliasAddr = 0x300000000ULL;
+
+        TbMetalDirtyRange r{};
+        assert(!r.isDirty());
+        // Empty / out-of-bounds ranges stay clean.
+        r.markRange(0u, 0u, kBufLen);
+        r.markRange(kBufLen, 4096u, kBufLen);
+        assert(!r.isDirty());
+
+        // Single 4 KiB sub-range at offset 2 MiB cleans ONLY 1 page (16 KiB) inside alias!
+        r.markRange(2ULL << 20, 4096u, kBufLen);
+        assert(r.isDirty() && !r.dirtyAll && r.start == (2ULL << 20) && r.end == (2ULL << 20) + 4096u);
+        const TbMetalCleanSpan sp1 = tbMetalComputeWrappedCleanSpan(
+            kWrapAddr, kBufLen, kAliasAddr, kBufLen, kPage, r, false);
+        assert(sp1.subRangeUsed);
+        assert(sp1.addr == kAliasAddr + (2ULL << 20));
+        assert(sp1.bytes == kPage);
+        assert(sp1.fullBytes == kBufLen);
+
+        // Second disjoint sub-range coalesces into bounding span [1 MiB, 2 MiB + 16 KiB).
+        r.markRange(1ULL << 20, 64u, kBufLen);
+        const TbMetalCleanSpan sp2 = tbMetalComputeWrappedCleanSpan(
+            kWrapAddr, kBufLen, kAliasAddr, kBufLen, kPage, r, false);
+        assert(sp2.subRangeUsed);
+        assert(sp2.addr == kAliasAddr + (1ULL << 20));
+        assert(sp2.bytes == (1ULL << 20) + kPage);
+
+        // Post-GPU invalidate ALWAYS cleans full alias regardless of sub-range.
+        const TbMetalCleanSpan spPost = tbMetalComputeWrappedCleanSpan(
+            kWrapAddr, kBufLen, kAliasAddr, kBufLen, kPage, r, true);
+        assert(!spPost.subRangeUsed && spPost.addr == kAliasAddr && spPost.bytes == kBufLen);
+
+        // Unaligned wrapped pointer (subPageOff = 0x3800) crossing a 16 KiB page boundary cleans 2 pages.
+        constexpr uint64_t kUnalignedWrap = 0x200003800ULL;
+        constexpr uint64_t kSmallBuf = 65536ULL;
+        constexpr uint64_t kExpectedAlias = ((0x3800ULL + kSmallBuf) + (kPage - 1ULL)) & ~(kPage - 1ULL);
+        TbMetalDirtyRange ru{};
+        ru.markRange(0x400u, 0x1000u, kSmallBuf); // [0x3c00, 0x4c00) inside alias -> spans pages 0 & 1!
+        const TbMetalCleanSpan spU = tbMetalComputeWrappedCleanSpan(
+            kUnalignedWrap, kSmallBuf, kAliasAddr, kExpectedAlias, kPage, ru, false);
+        assert(spU.subRangeUsed);
+        assert(spU.addr == kAliasAddr);
+        assert(spU.bytes == 2ULL * kPage);
+
+        // Granule > pageSize (larger aliasLen) safely falls back to full alias.
+        const TbMetalCleanSpan spBigGran = tbMetalComputeWrappedCleanSpan(
+            kUnalignedWrap, kSmallBuf, kAliasAddr, kExpectedAlias + kPage, kPage, ru, false);
+        assert(!spBigGran.subRangeUsed && spBigGran.addr == kAliasAddr && spBigGran.bytes == kExpectedAlias + kPage);
+
+        // contents / markAll() forces full clean (MTLStorageModeShared safety).
+        ru.markAll();
+        const TbMetalCleanSpan spAll = tbMetalComputeWrappedCleanSpan(
+            kUnalignedWrap, kSmallBuf, kAliasAddr, kExpectedAlias, kPage, ru, false);
+        assert(!spAll.subRangeUsed && spAll.addr == kAliasAddr && spAll.bytes == kExpectedAlias);
+
+        // Overflow edge cases never trigger UB.
+        TbMetalDirtyRange rov{};
+        rov.markRange(UINT64_MAX - 8u, UINT64_MAX, kBufLen);
+        assert(!rov.isDirty());
+        rov.markRange(kBufLen - 16u, UINT64_MAX, kBufLen);
+        assert(rov.isDirty() && rov.end == kBufLen);
+
+        // Snapshot-checked clear preserves concurrent re-dirty writes during 0x7102.
+        TbMetalDirtyRange live{};
+        live.markRange(0u, 4096u, kBufLen);
+        const TbMetalDirtyRange snap = live;
+        live.markRange(65536u, 4096u, kBufLen); // concurrent CPU write while 0x7102 runs
+        if (live.dirtyAll == snap.dirtyAll && live.start == snap.start && live.end == snap.end) {
+            live.clear();
+        }
+        assert(live.isDirty() && live.end == 65536u + 4096u);
+    }
+
+    // 6. Lock-free per-PID WUS latency telemetry & formatting
+    {
+        TbMetalWusTelemetry tel{};
+        tel.reset();
+        std::thread t1([&]() {
+            for (int i = 0; i < 64; ++i) {
+                tel.recordWus(TbMetalWusReason::GpuOrderedDrawableHandoff, 40u);
+                tel.recordWus(TbMetalWusReason::UpgradePresents, 8000u);
+            }
+        });
+        std::thread t2([&]() {
+            for (int i = 0; i < 64; ++i) {
+                tel.recordWus(TbMetalWusReason::GpuOrderedWcHandoff, 60u);
+                tel.recordWus(TbMetalWusReason::UpgradeCpuVisibleSurface, 12000u);
+            }
+        });
+        t1.join();
+        t2.join();
+        tel.seedBumpsSkipped.fetch_add(120u, std::memory_order_relaxed);
+        tel.smallSurfaceSeedSkips.fetch_add(3372u, std::memory_order_relaxed);
+        tel.subRangeCleans.fetch_add(5u, std::memory_order_relaxed);
+        tel.subRangeBytesSaved.fetch_add(10ULL << 20, std::memory_order_relaxed);
+        tel.wcFastSkips.fetch_add(480u, std::memory_order_relaxed);
+
+        assert(tel.totalSavedCalls() == 128u);
+        assert(tel.totalSavedWaitUs() == 64u * 40u + 64u * 60u);
+        assert(tel.totalUpgradedCalls() == 128u);
+        assert(tel.totalUpgradedWaitUs() == 64u * 8000u + 64u * 12000u);
+        assert(tel.maxUpgradedWaitUs() == 12000u);
+        assert(std::strcmp(tbMetalWusReasonName(TbMetalWusReason::GpuOrderedDrawableHandoff), "gpu-drw") == 0);
+        assert(std::strcmp(tbMetalWusReasonName(TbMetalWusReason::UpgradePresents), "up-pres") == 0);
+
+        char summary[256] = {};
+        const size_t n = tel.formatSummary(412, "Freeform", summary, sizeof(summary));
+        assert(n > 0u && n < sizeof(summary));
+        assert(std::strstr(summary, "WUS pid=412 proc=Freeform") != nullptr);
+        assert(std::strstr(summary, "up=128(1280ms,mx=12ms) sv=128(6ms)") != nullptr);
+        assert(std::strstr(summary, "pr=64") != nullptr);
+        assert(std::strstr(summary, "cv=64") != nullptr);
+        assert(std::strstr(summary, "dr=64 wc=64") != nullptr);
+        assert(std::strstr(summary, "sbsk=120 sm=3372 sub=5/10240K wcf=480") != nullptr);
+
+        // Zero-capacity / tiny buffer never overflows.
+        assert(tel.formatSummary(1, "x", nullptr, 0u) == 0u);
+        char tiny[8] = {};
+        const size_t tn = tel.formatSummary(1, "x", tiny, sizeof(tiny));
+        assert(tn == 7u && tiny[7] == '\0');
+    }
+
+    // 7. Pre-submit 0x7102 surface seed-skip policy (<= 4 MiB RenderServer optimization + safety invariants)
+    {
+        const uint64_t kSmall1M = 1ULL << 20;
+        const uint64_t kExact4M = 4ULL << 20;
+        const uint64_t kBig8M   = 8ULL << 20;
+
+        // Hard safety invariants: afterGpu, !hasFlushed, id==0, bytes==0, seed==0, seed mismatch NEVER skip.
+        assert(!tbMetalCanSkipPreSubmitSurfaceClean(
+            TbMetalProcessRole::RenderServer, true, true, 10u, kBig8M, 5u, 5u));
+        assert(!tbMetalCanSkipPreSubmitSurfaceClean(
+            TbMetalProcessRole::RenderServer, false, false, 10u, kBig8M, 5u, 5u));
+        assert(!tbMetalCanSkipPreSubmitSurfaceClean(
+            TbMetalProcessRole::RenderServer, false, true, 0u, kBig8M, 5u, 5u));
+        assert(!tbMetalCanSkipPreSubmitSurfaceClean(
+            TbMetalProcessRole::RenderServer, false, true, 10u, 0u, 5u, 5u));
+        assert(!tbMetalCanSkipPreSubmitSurfaceClean(
+            TbMetalProcessRole::RenderServer, false, true, 10u, kSmall1M, 0u, 0u));
+        assert(!tbMetalCanSkipPreSubmitSurfaceClean(
+            TbMetalProcessRole::RenderServer, false, true, 10u, kSmall1M, 6u, 5u));
+
+        // > 4 MiB skips across all roles on unchanged nonzero seed.
+        assert(tbMetalCanSkipPreSubmitSurfaceClean(
+            TbMetalProcessRole::RenderServer, false, true, 10u, kBig8M, 5u, 5u));
+        assert(tbMetalCanSkipPreSubmitSurfaceClean(
+            TbMetalProcessRole::RegularClient, false, true, 10u, kBig8M, 5u, 5u));
+        assert(tbMetalCanSkipPreSubmitSurfaceClean(
+            TbMetalProcessRole::CameraVideo, false, true, 10u, kBig8M, 5u, 5u));
+
+        // <= 4 MiB:
+        //   - RenderServer (backboardd) skips unchanged nonzero-seed Control Center tiles / blur buffers.
+        //   - RegularClient (Freeform/Safari/Maps) & CameraVideo remain conservative (never skip <= 4 MiB).
+        assert(tbMetalCanSkipPreSubmitSurfaceClean(
+            TbMetalProcessRole::RenderServer, false, true, 10u, kSmall1M, 5u, 5u));
+        assert(tbMetalCanSkipPreSubmitSurfaceClean(
+            TbMetalProcessRole::RenderServer, false, true, 10u, kExact4M, 5u, 5u));
+        assert(!tbMetalCanSkipPreSubmitSurfaceClean(
+            TbMetalProcessRole::RegularClient, false, true, 10u, kSmall1M, 5u, 5u));
+        assert(!tbMetalCanSkipPreSubmitSurfaceClean(
+            TbMetalProcessRole::RegularClient, false, true, 10u, kExact4M, 5u, 5u));
+        assert(!tbMetalCanSkipPreSubmitSurfaceClean(
+            TbMetalProcessRole::CameraVideo, false, true, 10u, kSmall1M, 5u, 5u));
+        assert(!tbMetalCanSkipPreSubmitSurfaceClean(
+            TbMetalProcessRole::CameraVideo, false, true, 10u, kSmall1M, 0u, 0u));
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 25. Per-encoder resource binding & dynamic state dedup cache
+//     (0018-encoder-hot-path-dedup-and-dep-batching.patch + Tb376fcMetalSyncPolicy.h)
+// -----------------------------------------------------------------------------
+static void test_encoder_bind_cache_and_hot_path_dedup() {
+    // 1. Pooled zero-init (memset 0) produces valid empty initial state.
+    TbMetalEncoderBindCache c;
+    std::memset(&c, 0, sizeof(c));
+
+    int objA = 1, objB = 2, texA = 3, texB = 4, sampA = 5, sampB = 6, pipeA = 7, pipeB = 8;
+
+    // 2. Buffer binding, dynamic offset updates, null binds, inline setBytes, and foreign invalidation.
+    assert(!c.checkOrRecordBuffer(1u, 0u, &objA, 64u));  // first bind -> miss
+    assert(c.checkOrRecordBuffer(1u, 0u, &objA, 64u));   // identical -> hit
+    assert(!c.checkOrRecordBuffer(1u, 0u, &objA, 128u)); // changed offset -> miss
+    assert(c.checkOrRecordBufferOffset(1u, 0u, 128u));   // same offset via setBufferOffset -> hit
+    assert(!c.checkOrRecordBufferOffset(1u, 0u, 256u));  // new offset -> miss (updates cache)
+    assert(c.checkOrRecordBuffer(1u, 0u, &objA, 256u));  // setBuffer matching updated offset -> hit
+    assert(!c.checkOrRecordBuffer(1u, 0u, &objB, 256u)); // different buffer -> miss
+
+    // Stage 2 (fragment) uses independent bank 1 from stage 1 (vertex) bank 0.
+    assert(!c.checkOrRecordBuffer(2u, 0u, &objB, 256u));
+    assert(c.checkOrRecordBuffer(2u, 0u, &objB, 256u));
+    assert(c.checkOrRecordBuffer(1u, 0u, &objB, 256u));
+
+    // Inline setBytes invalidates buffer slot so subsequent setBuffer and setBufferOffset miss.
+    c.invalidateBufferForInlineBytes(1u, 0u);
+    assert(!c.checkOrRecordBufferOffset(1u, 0u, 256u));
+    assert(!c.checkOrRecordBuffer(1u, 0u, &objB, 256u));
+    assert(c.checkOrRecordBuffer(1u, 0u, &objB, 256u));
+
+    // Null buffer bind deduplicates repeat nulls, but setBufferOffset on a null slot NEVER hits.
+    assert(!c.checkOrRecordBuffer(1u, 1u, nullptr, 0u));
+    assert(c.checkOrRecordBuffer(1u, 1u, nullptr, 999u)); // offset normalized to 0 for null
+    assert(!c.checkOrRecordBufferOffset(1u, 1u, 0u));
+
+    // Foreign-object validation failure restores slot to Empty so repeated invalid calls still refuse.
+    assert(!c.checkOrRecordBuffer(1u, 2u, &objA, 0u));
+    c.invalidateBuffer(1u, 2u);
+    assert(!c.checkOrRecordBuffer(1u, 2u, &objA, 0u));
+
+    // Out-of-range slots and tile stage (>= 3) always bypass cache.
+    assert(!c.checkOrRecordBuffer(1u, TbMetalEncoderBindCache::kBufferSlots, &objA, 0u));
+    assert(!c.checkOrRecordBuffer(1u, TbMetalEncoderBindCache::kBufferSlots, &objA, 0u));
+    assert(!c.checkOrRecordBuffer(3u, 0u, &objA, 0u));
+    assert(!c.checkOrRecordBuffer(3u, 0u, &objA, 0u));
+
+    // 3. Texture binding & mid-encoder surface seed refresh (replaceRegion: forces re-sync).
+    assert(!c.matchesTexture(2u, 0u, &texA));
+    c.recordTexture(2u, 0u, &texA);
+    assert(c.matchesTexture(2u, 0u, &texA));
+    assert(!c.matchesTexture(2u, 0u, &texB));
+    assert(!c.matchesTexture(1u, 0u, &texA)); // bank 0 unaffected by bank 1
+    assert(c.checkOrRecordTexture(2u, 0u, &texA, false));
+    assert(!c.checkOrRecordTexture(2u, 0u, &texA, true)); // forceRefresh -> miss
+    // Null texture valid bit distinguishes bound-null from empty.
+    assert(!c.matchesTexture(2u, 1u, nullptr));
+    c.recordTexture(2u, 1u, nullptr);
+    assert(c.matchesTexture(2u, 1u, nullptr));
+    assert(!c.matchesTexture(3u, 0u, &texA));
+    assert(!c.matchesTexture(2u, TbMetalEncoderBindCache::kTextureSlots, &texA));
+
+    // 4. Sampler binding & foreign invalidation.
+    assert(!c.checkOrRecordSampler(2u, 0u, &sampA));
+    assert(c.checkOrRecordSampler(2u, 0u, &sampA));
+    assert(!c.checkOrRecordSampler(2u, 0u, &sampB));
+    c.invalidateSampler(2u, 0u);
+    assert(!c.checkOrRecordSampler(2u, 0u, &sampB));
+    assert(!c.checkOrRecordSampler(2u, TbMetalEncoderBindCache::kSamplerSlots, &sampA));
+    assert(!c.checkOrRecordSampler(2u, TbMetalEncoderBindCache::kSamplerSlots, &sampA));
+    assert(!c.checkOrRecordSampler(3u, 0u, &sampA));
+
+    // 5. Compute pipeline, blend color, stencil ref, depth bias (first explicit call ALWAYS misses).
+    int foreignPipe = 99;
+    assert(!c.matchesComputePipeline(&pipeA));
+    assert(!c.matchesComputePipeline(&foreignPipe));
+    c.recordComputePipeline(&pipeA);
+    assert(c.matchesComputePipeline(&pipeA));
+    assert(!c.matchesComputePipeline(&foreignPipe)); // unrecorded foreign object never matches
+    assert(c.checkOrRecordComputePipeline(&pipeA));
+    assert(!c.checkOrRecordComputePipeline(&pipeB));
+    assert(c.matchesComputePipeline(&pipeB));
+
+    assert(!c.checkOrRecordBlendColor(0.0f, 0.0f, 0.0f, 0.0f)); // first call misses even for default 0
+    assert(c.checkOrRecordBlendColor(0.0f, 0.0f, 0.0f, 0.0f));
+    assert(!c.checkOrRecordBlendColor(-0.0f, 0.0f, 0.0f, 0.0f)); // bit-exact: -0.0f != +0.0f
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    assert(!c.checkOrRecordBlendColor(qnan, 0.0f, 0.0f, 1.0f));
+    assert(c.checkOrRecordBlendColor(qnan, 0.0f, 0.0f, 1.0f));
+
+    assert(!c.checkOrRecordStencilRef(0u, 0u));
+    assert(c.checkOrRecordStencilRef(0u, 0u));
+    assert(!c.checkOrRecordStencilRef(1u, 0u));
+    assert(c.checkOrRecordStencilRef(1u, 0u));
+    assert(!c.checkOrRecordStencilRef(1u, 2u));
+
+    assert(!c.checkOrRecordDepthBias(0.0f, 0.0f, 0.0f));
+    assert(c.checkOrRecordDepthBias(0.0f, 0.0f, 0.0f));
+    assert(!c.checkOrRecordDepthBias(1.0f, 2.0f, 0.0f));
+    assert(c.checkOrRecordDepthBias(1.0f, 2.0f, 0.0f));
+
+    // 6. clear() resets every slot and state flag cleanly.
+    c.clear();
+    assert(!c.checkOrRecordBuffer(1u, 0u, &objB, 256u));
+    assert(!c.matchesTexture(2u, 0u, &texA));
+    assert(!c.checkOrRecordSampler(2u, 0u, &sampB));
+    assert(!c.checkOrRecordComputePipeline(&pipeB));
+    assert(!c.checkOrRecordBlendColor(qnan, 0.0f, 0.0f, 1.0f));
+    assert(!c.checkOrRecordStencilRef(1u, 2u));
+    assert(!c.checkOrRecordDepthBias(1.0f, 2.0f, 0.0f));
+
+    // 7. Realistic 120-draw compositor pass simulation: shared vertex buffer, shared sampler,
+    //    shared blend/stencil state, varying per-layer fragment textures & dynamic offsets.
+    c.clear();
+    uint32_t totalCalls = 0u, elidedCalls = 0u;
+    int layerTex[12] = {};
+    for (uint32_t draw = 0u; draw < 120u; ++draw) {
+        totalCalls += 5u;
+        if (c.checkOrRecordBuffer(1u, 0u, &objA, 0u)) ++elidedCalls;               // shared quad VB
+        if (c.checkOrRecordSampler(2u, 0u, &sampA)) ++elidedCalls;                 // shared linear sampler
+        if (c.checkOrRecordBlendColor(1.0f, 1.0f, 1.0f, 1.0f)) ++elidedCalls;      // constant blend
+        if (c.checkOrRecordStencilRef(0u, 0u)) ++elidedCalls;                      // constant stencil
+        if (c.checkOrRecordTexture(2u, 0u, &layerTex[draw / 10u], false)) ++elidedCalls; // 12 layers x 10 draws
+    }
+    assert(totalCalls == 600u);
+    assert(elidedCalls == 119u * 4u + (120u - 12u)); // 584 / 600 = 97.3% redundant binds elided!
+
+    // 8. 256-slot OwnMemo hash distribution: 64 contiguous 64-byte-aligned compositor resources
+    //    produce zero hash collisions on repeat ownership checks, and clear() resets all slots.
+    {
+        struct OwnMemo256 {
+            enum : size_t { kSize = 256u };
+            const void *slots[kSize] = {};
+            void clear() { std::memset(slots, 0, sizeof slots); }
+            bool hitOrInsert(const void *p) {
+                const uintptr_t k = reinterpret_cast<uintptr_t>(p);
+                const size_t idx = ((k >> 4) ^ (k >> 12)) & (kSize - 1u);
+                if (slots[idx] == p) return true;
+                slots[idx] = p;
+                return false;
+            }
+        } memo;
+        alignas(64) uint8_t objs[64][64] = {};
+        for (size_t i = 0u; i < 64u; ++i) assert(!memo.hitOrInsert(&objs[i][0]));
+        for (size_t i = 0u; i < 64u; ++i) assert(memo.hitOrInsert(&objs[i][0]));
+        memo.clear();
+        assert(!memo.hitOrInsert(&objs[0][0]));
+    }
+}
+
 } // namespace
 
 int main() {
@@ -3478,6 +4066,8 @@ int main() {
     test_ycbcr_render_target_attachment();
     test_windowserver_assembly_scaling_shim();
     test_external_wallpaper_snapshot_retry();
-    std::printf("PASS: 23/23 upstream GPU addon host ASan+UBSan suites verified.\n");
+    test_metal_sync_policy_and_telemetry();
+    test_encoder_bind_cache_and_hot_path_dedup();
+    std::printf("PASS: 25/25 upstream GPU addon host ASan+UBSan suites verified.\n");
     return 0;
 }

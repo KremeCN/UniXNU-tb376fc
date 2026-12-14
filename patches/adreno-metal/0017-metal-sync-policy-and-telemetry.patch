@@ -1,0 +1,763 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -63,6 +63,7 @@
+ #include "QueuePriority.h"
+ #include "RenderWorkerScheduling.h"
+ #include "NativeBridgeMetalFrontend.h"
++#include "Tb376fcMetalSyncPolicy.h"
+ #include "NativeGpuTrace.h"
+ #include "NativeGpuLatency.h"
+ 
+@@ -1255,6 +1256,12 @@
+ @property(nonatomic) MTLResourceOptions options;
+ @property(nonatomic) void *wrapped;
+ @property(nonatomic) uint8_t tbImportDirty,tbImportCacheKind;
++- (uint8_t)tbCacheKindAtomic;
++- (void)tbSetCacheKindAtomic:(uint8_t)kind;
++- (void)tbMarkWrappedDirtyAll;
++- (void)tbMarkWrappedDirtyRange:(NSRange)range;
++- (TbMetalDirtyRange)tbSnapshotWrappedDirtyRange;
++- (void)tbClearWrappedDirtyIfUnchanged:(const TbMetalDirtyRange &)snap;
+ @property(nonatomic,strong) id<MTLHeap> parentHeap;   // the heap that made the buffer, nil otherwise
+ @property(nonatomic) NSUInteger heapOffset;
+ // A surface import's own surface object, which the runtime buffer retains until it is freed (surfaceBuffer); nullptr otherwise.
+@@ -1313,6 +1320,34 @@
+ static void releaseSurface(void *context,void *,uint64_t) {DetailSpan timing(7,(uintptr_t)context);gSurfaceImportsReleased++;CFRelease((IOSurfaceRef)context);}
+ @implementation NBBuffer {
+  uint8_t _purgeCounted;   // which of gPurgeable[3] and [4] counts its bytes (0: neither)
++ std::mutex _tbDirtyLock;
++ TbMetalDirtyRange _tbDirtyRange;
++ std::atomic<uint8_t> _tbCacheKindAtomic;
++}
++- (uint8_t)tbCacheKindAtomic {return _tbCacheKindAtomic.load(std::memory_order_acquire);}
++- (void)tbSetCacheKindAtomic:(uint8_t)kind {
++ _tbCacheKindAtomic.store(kind,std::memory_order_release);
++}
++- (void)tbMarkWrappedDirtyAll {
++ std::lock_guard<std::mutex> lock(_tbDirtyLock);
++ _tbDirtyRange.markAll();
++ _tbImportDirty=1u;
++}
++- (void)tbMarkWrappedDirtyRange:(NSRange)range {
++ std::lock_guard<std::mutex> lock(_tbDirtyLock);
++ _tbDirtyRange.markRange((uint64_t)range.location,(uint64_t)range.length,(uint64_t)[self length]);
++ if(_tbDirtyRange.isDirty())_tbImportDirty=1u;
++}
++- (TbMetalDirtyRange)tbSnapshotWrappedDirtyRange {
++ std::lock_guard<std::mutex> lock(_tbDirtyLock);
++ return _tbDirtyRange;
++}
++- (void)tbClearWrappedDirtyIfUnchanged:(const TbMetalDirtyRange &)snap {
++ std::lock_guard<std::mutex> lock(_tbDirtyLock);
++ if(_tbDirtyRange.dirtyAll==snap.dirtyAll && _tbDirtyRange.start==snap.start && _tbDirtyRange.end==snap.end) {
++  _tbDirtyRange.clear();
++  _tbImportDirty=0u;
++ }
+ }
+ - (BOOL)isAliasable {return nmb_buffer_is_aliasable(_handle);}
+ - (void)makeAliasable {if(!nmb_buffer_make_aliasable(_handle))NBLOG(@"native-metal: buffer makeAliasable: %@",lastError());}
+@@ -1326,13 +1361,13 @@
+ }
+ - (BOOL)purgeHold:(BOOL)hold {if(hold)return nmb_buffer_hold(_handle);nmb_buffer_unhold(_handle);return NO;}
+ - (NSUInteger)length {return nmb_buffer_length(_handle);}
+-- (void *)contents {if(_wrapped)_tbImportDirty=1u;return nmb_buffer_contents(_handle);}
++- (void *)contents {if(_wrapped)[self tbMarkWrappedDirtyAll];return nmb_buffer_contents(_handle);}
+ - (uint64_t)gpuAddress {return nmb_buffer_gpu_address(_handle);}
+ - (MTLResourceOptions)resourceOptions {return _options;}
+ - (MTLStorageMode)storageMode {return (MTLStorageMode)((_options&MTLResourceStorageModeMask)>>MTLResourceStorageModeShift);}
+ - (MTLCPUCacheMode)cpuCacheMode {return (MTLCPUCacheMode)((_options&MTLResourceCPUCacheModeMask)>>MTLResourceCPUCacheModeShift);}
+ - (MTLHazardTrackingMode)hazardTrackingMode {return (MTLHazardTrackingMode)((_options&MTLResourceHazardTrackingModeMask)>>MTLResourceHazardTrackingModeShift);}
+-- (void)didModifyRange:(NSRange)range {(void)range;if(_wrapped)_tbImportDirty=1u;}
++- (void)didModifyRange:(NSRange)range {if(_wrapped)[self tbMarkWrappedDirtyRange:range];}
+ - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state {
+  return notePurgeable(0,nmb_buffer_set_purgeable_state(_handle,state),state,[self allocatedSize],_purgeCounted,"buffer");
+ }
+@@ -1368,12 +1403,14 @@
+  return on;
+ }
+ static bool tbIsCameraClientProc() {
+- static const bool cam = []() {
+-  const char *p = getprogname();
+-  return p && (!strcmp(p, "cameracaptured") || !strcmp(p, "avconferenced"));
+- }();
++ static const bool cam = tbMetalIsCameraCommitSyncProc(getprogname());
+  return cam;
+ }
++static TbMetalProcessRole tbProcessRole() {
++ static const TbMetalProcessRole role = tbMetalClassifyProcess(isRenderServer(), getprogname());
++ return role;
++}
++static TbMetalWusTelemetry gTbWusTelemetry;
+ static std::atomic<uint64_t> gTbCamGpuFlushes{0}, gTbCamGpuFlushTimeouts{0}, gTbSurfUsePins{0}, gTbHeldImportLruEvicts{0};
+ struct HeldImport {
+  __strong NBBuffer *buffer;
+@@ -1619,6 +1656,31 @@
+  }
+ }
+ 
++static void tbNoteSurfaceSeedAfterGpuBump(IOSurfaceRef surface,bool afterGpuCacheMaintDone,uint32_t postBumpSeed) {
++ if(!surface)return;
++ const uint64_t id=(uint64_t)IOSurfaceGetID(surface);
++ void *base=IOSurfaceGetBaseAddress(surface);
++ const size_t alloc=IOSurfaceGetAllocSize(surface);
++ if(!base || !alloc)return;
++ const size_t page=(size_t)getpagesize();
++ const size_t pageMask=(page && (page&(page-1))==0)?(page-1):4095u;
++ const size_t aligned=(alloc+pageMask)&~pageMask;
++ std::lock_guard<std::mutex> lock(gSurfaceSeedLock);
++ auto found=gSurfaceSeedMap.find({id,(uint64_t)base,(uint64_t)aligned});
++ if(found!=gSurfaceSeedMap.end()) {
++  tbMetalUpdateSeedStateAfterGpuBump(
++      afterGpuCacheMaintDone,found->second.cacheKind,postBumpSeed,
++      &found->second.lastFlushedSeed,&found->second.hasFlushed);
++  found->second.touchGen=++gSurfaceSeedGen;
++ }
++}
++
++static uint8_t tbLookupSurfaceCacheKind(NBTexture *texture) {
++ if(!texture)return 0u;
++ NBBuffer *backing=[texture backingBuffer];
++ return backing?[backing tbCacheKindAtomic]:0u;
++}
++
+ static NBBuffer *surfaceBuffer(IOSurfaceRef surface,void *base,size_t bytes) {
+  struct Key {uint64_t identity,address,bytes;};
+  const Key value={IOSurfaceGetID(surface),(uintptr_t)base,bytes};
+@@ -1919,6 +1981,7 @@
+  return true;
+ }
+ static uint64_t flushSurfacesTb(NSMutableSet *surfaces,NSMutableSet *wrappedBuffers,bool afterGpu);
++static uint64_t tbFlushSingleSurface(NBTexture *texture);
+ @implementation NBTexture {
+  uint8_t _purgeCounted;   // as NBBuffer's
+  std::atomic<NmbTexture *> _unrotatedTwinHandle;
+@@ -2066,7 +2129,7 @@
+   _hasSurfaceSeed=NO;
+   tbMarkSurfaceDirty(_surface);
+  } else if(_buffer && _buffer.wrapped) {
+-  _buffer.tbImportDirty=1u;
++  [_buffer tbMarkWrappedDirtyAll];
+  }
+ }
+ - (void)replacePvrtcRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice withBytes:(const void *)bytes length:(size_t)length {
+@@ -2084,7 +2147,7 @@
+   _hasSurfaceSeed=NO;
+   tbMarkSurfaceDirty(_surface);
+  } else if(_buffer && _buffer.wrapped) {
+-  _buffer.tbImportDirty=1u;
++  [_buffer tbMarkWrappedDirtyAll];
+  }
+ }
+ - (void)replaceRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level withBytes:(const void *)bytes bytesPerRow:(NSUInteger)row {
+@@ -2092,9 +2155,7 @@
+ }
+ - (void)getBytes:(void *)bytes bytesPerRow:(NSUInteger)row bytesPerImage:(NSUInteger)image fromRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice {
+  if(_surface) {
+-  @autoreleasepool {
+-   flushSurfacesTb([NSMutableSet setWithObject:self],nil,false);
+-  }
++  (void)tbFlushSingleSurface(self);
+  }
+  const uint64_t region[6]={r.origin.x,r.origin.y,r.origin.z,r.size.width,r.size.height,r.size.depth};
+  const uint64_t length=(r.size.depth>1?image*(r.size.depth-1):0)+row*r.size.height;
+@@ -2115,6 +2176,86 @@
+ // Precision per-IOSurface seed-driven KMD 0x7102 maintenance (clean-only dc cvac before GPU,
+ // clean+invalidate dc civac after GPU writes) for non-coherent Adreno 825 imports.
+ static const bool gSkipSurfaceFlush=access("/private/var/ngpu/debug/no-surface-flush",F_OK)==0;
++static uint64_t tbFlushSingleSurface(NBTexture *texture) {
++ if(gSkipSurfaceFlush || !texture)return 0;
++ IOSurfaceRef s=texture.surface;
++ if(!s)return 0;
++ NBBuffer *backing=[texture backingBuffer];
++ if(backing && [backing tbCacheKindAtomic]==2u) {
++  gSurfaceWcSkips++;
++  if(__builtin_expect(diagOn(),0))gTbWusTelemetry.wcFastSkips.fetch_add(1u,std::memory_order_relaxed);
++  return 0;
++ }
++ TbCleanImportFn cleanFn=tbResolveCleanFn();
++ if(!cleanFn)return 0;
++ void *base=IOSurfaceGetBaseAddress(s);
++ const size_t alloc=IOSurfaceGetAllocSize(s);
++ if(!base || !alloc)return 0;
++ const size_t page=(size_t)getpagesize();
++ const size_t pageMask=(page && (page&(page-1))==0)?(page-1):4095u;
++ const size_t aligned=(alloc+pageMask)&~pageMask;
++ const uint64_t sid=(uint64_t)IOSurfaceGetID(s);
++ const uint32_t seed=IOSurfaceGetSeed(s);
++ const TbSurfaceKey key{sid,(uint64_t)base,(uint64_t)aligned};
++ const TbMetalProcessRole role=tbProcessRole();
++ bool skipWc=false,skipSeed=false;
++ {
++  std::lock_guard<std::mutex> lock(gSurfaceSeedLock);
++  auto found=gSurfaceSeedMap.find(key);
++  if(found!=gSurfaceSeedMap.end()) {
++   found->second.touchGen=++gSurfaceSeedGen;
++   if(found->second.cacheKind==2u) {
++    skipWc=true;
++   } else if(tbMetalCanSkipPreSubmitSurfaceClean(role,false,found->second.hasFlushed!=0u,
++                                                 sid,(uint64_t)aligned,seed,found->second.lastFlushedSeed)) {
++    skipSeed=true;
++   }
++  }
++ }
++ if(skipWc) {
++  if(backing)[backing tbSetCacheKindAtomic:2u];
++  gSurfaceWcSkips++;
++  return 0;
++ }
++ if(skipSeed) {
++  gSurfaceSeedSkips++;
++  if(aligned<=kTbLegacySeedSkipMinBytes && __builtin_expect(diagOn(),0))
++   gTbWusTelemetry.smallSurfaceSeedSkips.fetch_add(1u,std::memory_order_relaxed);
++  return 0;
++ }
++ uintptr_t cleanAddr=(uintptr_t)base;
++ size_t cleanBytes=aligned;
++ if(backing && backing.handle) {
++  uint64_t aliasLen=0;
++  if(void *aliasPtr=nmb_buffer_imported_alias(backing.handle,&aliasLen)) {
++   if(aliasLen>=aligned) {
++    cleanAddr=(uintptr_t)aliasPtr;
++    cleanBytes=(size_t)aliasLen;
++   }
++  }
++ }
++ const uint64_t began=nowUs();
++ const int rc=cleanFn((uint64_t)cleanAddr,(uint64_t)cleanBytes,0u);
++ if(rc>=0) {
++  const uint8_t kind=(rc==0)?2u:1u;
++  if(backing)[backing tbSetCacheKindAtomic:kind];
++  std::lock_guard<std::mutex> lock(gSurfaceSeedLock);
++  TbSurfaceState &st=gSurfaceSeedMap[key];
++  st.cacheKind=kind;
++  if(!st.hasFlushed || (int32_t)(seed-st.lastFlushedSeed)>0) {
++   st.lastFlushedSeed=seed;
++   st.hasFlushed=1u;
++  }
++  st.touchGen=++gSurfaceSeedGen;
++  tbPruneSurfaceSeedMapLocked();
++ }
++ if(rc>0) {
++  gSurfaceFlushBytes+=aligned;gTimeSurfaceFlush.add(began);
++  return aligned;
++ }
++ if(rc==0)gSurfaceWcSkips++;
++ return 0;
++}
+ static uint64_t flushSurfacesTb(NSMutableSet *surfaces,NSMutableSet *wrappedBuffers,bool afterGpu) {
+  if(gSkipSurfaceFlush)return 0;
+  if((!surfaces || !surfaces.count) && (!wrappedBuffers || !wrappedBuffers.count))return 0;
+@@ -2125,19 +2266,24 @@
+  uint64_t flushed=0;
+ 
+  if(surfaces && surfaces.count) {
+-  struct SurfItem { uint64_t id; uintptr_t base; size_t bytes; uintptr_t cleanAddr; size_t cleanBytes; uint32_t seed; };
++  struct SurfItem { uint64_t id; uintptr_t base; size_t bytes; uintptr_t cleanAddr; size_t cleanBytes; uint32_t seed; __unsafe_unretained NBBuffer *backing; };
+   std::vector<SurfItem> items;
+   items.reserve(surfaces.count);
+   for(NBTexture *texture in surfaces) {
+    IOSurfaceRef s=texture.surface;
+    if(!s)continue;
++   NBBuffer *backing=[texture backingBuffer];
++   if(backing && [backing tbCacheKindAtomic]==2u) {
++    gSurfaceWcSkips++;
++    if(__builtin_expect(diagOn(),0))gTbWusTelemetry.wcFastSkips.fetch_add(1u,std::memory_order_relaxed);
++    continue;
++   }
+    void *base=IOSurfaceGetBaseAddress(s);
+    const size_t alloc=IOSurfaceGetAllocSize(s);
+    if(!base || !alloc)continue;
+    const size_t aligned=(alloc+pageMask)&~pageMask;
+    uintptr_t cleanAddr=(uintptr_t)base;
+    size_t cleanBytes=aligned;
+-   NBBuffer *backing=[texture backingBuffer];
+    if(backing && backing.handle) {
+     uint64_t aliasLen=0;
+     if(void *aliasPtr=nmb_buffer_imported_alias(backing.handle,&aliasLen)) {
+@@ -2148,7 +2294,7 @@
+     }
+    }
+    const uint32_t seed=IOSurfaceGetSeed(s);
+-   items.push_back({(uint64_t)IOSurfaceGetID(s),(uintptr_t)base,aligned,cleanAddr,cleanBytes,seed});
++   items.push_back({(uint64_t)IOSurfaceGetID(s),(uintptr_t)base,aligned,cleanAddr,cleanBytes,seed,backing});
+   }
+   std::sort(items.begin(),items.end(),[](const SurfItem &a,const SurfItem &b){
+    if(a.id!=b.id)return a.id<b.id;
+@@ -2163,70 +2309,106 @@
+    return a.id==b.id && a.base==b.base && a.bytes==b.bytes;
+   });
+   gSurfaceFlushDuplicates+=(uint64_t)(items.end()-last);
+-  for(auto it=items.begin();it!=last;++it) {
+-   const TbSurfaceKey key{it->id,(uint64_t)it->base,(uint64_t)it->bytes};
+-   bool skipWc=false,skipSeed=false;
++  const size_t uniqCount=(size_t)(last-items.begin());
++  if(uniqCount) {
++   const TbMetalProcessRole role=tbProcessRole();
++   std::vector<size_t> dirtyIdx,wcIdx;
++   dirtyIdx.reserve(uniqCount);
++   uint64_t wcSkipped=0,seedSkipped=0,smallSeedSkipped=0;
+    {
+     std::lock_guard<std::mutex> lock(gSurfaceSeedLock);
+-    auto found=gSurfaceSeedMap.find(key);
+-    if(found!=gSurfaceSeedMap.end()) {
+-     found->second.touchGen=++gSurfaceSeedGen;
+-     if(found->second.cacheKind==2u) {
+-      skipWc=true;
+-     } else if(!afterGpu && found->second.hasFlushed && it->seed!=0u &&
+-               found->second.lastFlushedSeed==it->seed &&
+-               it->id!=0ull && it->bytes>(4ull<<20)) {
+-      skipSeed=true;
++    for(size_t i=0;i<uniqCount;++i) {
++     const SurfItem &item=items[i];
++     const TbSurfaceKey key{item.id,(uint64_t)item.base,(uint64_t)item.bytes};
++     auto found=gSurfaceSeedMap.find(key);
++     if(found!=gSurfaceSeedMap.end()) {
++      found->second.touchGen=++gSurfaceSeedGen;
++      if(found->second.cacheKind==2u) {
++       wcSkipped++;
++       if(item.backing)wcIdx.push_back(i);
++       continue;
++      }
++      if(tbMetalCanSkipPreSubmitSurfaceClean(role,afterGpu,found->second.hasFlushed!=0u,
++                                             item.id,(uint64_t)item.bytes,item.seed,found->second.lastFlushedSeed)) {
++       seedSkipped++;
++       if(item.bytes<=kTbLegacySeedSkipMinBytes)smallSeedSkipped++;
++       continue;
++      }
+      }
++     dirtyIdx.push_back(i);
+     }
+    }
+-   if(skipWc){gSurfaceWcSkips++;continue;}
+-   if(skipSeed){gSurfaceSeedSkips++;continue;}
+-   const uint64_t began=nowUs();
+-   const int rc=cleanFn((uint64_t)it->cleanAddr,(uint64_t)it->cleanBytes,afterGpu?kTbCleanFlagInvalidate:0u);
+-   if(rc>=0) {
+-    std::lock_guard<std::mutex> lock(gSurfaceSeedLock);
+-    TbSurfaceState &st=gSurfaceSeedMap[key];
+-    st.cacheKind=(rc==0)?2u:1u;
+-    if(!afterGpu || rc>0) {
+-     if(!st.hasFlushed || (int32_t)(it->seed-st.lastFlushedSeed)>0) {
+-      st.lastFlushedSeed=it->seed;
+-      st.hasFlushed=1u;
++   for(size_t i : wcIdx)[items[i].backing tbSetCacheKindAtomic:2u];
++   if(wcSkipped)gSurfaceWcSkips+=wcSkipped;
++   if(seedSkipped)gSurfaceSeedSkips+=seedSkipped;
++   if(smallSeedSkipped && __builtin_expect(diagOn(),0))
++    gTbWusTelemetry.smallSurfaceSeedSkips.fetch_add(smallSeedSkipped,std::memory_order_relaxed);
++   if(!dirtyIdx.empty()) {
++    struct CleanResult { size_t idx; int rc; };
++    std::vector<CleanResult> results;
++    results.reserve(dirtyIdx.size());
++    for(size_t i : dirtyIdx) {
++     const SurfItem &item=items[i];
++     const uint64_t began=nowUs();
++     const int rc=cleanFn((uint64_t)item.cleanAddr,(uint64_t)item.cleanBytes,afterGpu?kTbCleanFlagInvalidate:0u);
++     if(rc>=0) {
++      const uint8_t kind=(rc==0)?2u:1u;
++      if(item.backing)[item.backing tbSetCacheKindAtomic:kind];
++      results.push_back({i,rc});
++     }
++     if(rc>0) {
++      gSurfaceFlushBytes+=item.bytes;gTimeSurfaceFlush.add(began);flushed+=item.bytes;
++      if(afterGpu)gSurfaceInvCleans++;
++     } else if(rc==0) {
++      gSurfaceWcSkips++;
+      }
+     }
+-    st.touchGen=++gSurfaceSeedGen;
+-    tbPruneSurfaceSeedMapLocked();
+-   }
+-   if(rc>0) {
+-    gSurfaceFlushBytes+=it->bytes;gTimeSurfaceFlush.add(began);flushed+=it->bytes;
+-    if(afterGpu)gSurfaceInvCleans++;
+-   } else if(rc==0) {
+-    gSurfaceWcSkips++;
++    if(!results.empty()) {
++     std::lock_guard<std::mutex> lock(gSurfaceSeedLock);
++     for(const CleanResult &res : results) {
++      const SurfItem &item=items[res.idx];
++      const TbSurfaceKey key{item.id,(uint64_t)item.base,(uint64_t)item.bytes};
++      TbSurfaceState &st=gSurfaceSeedMap[key];
++      st.cacheKind=(res.rc==0)?2u:1u;
++      if(!afterGpu || res.rc>0) {
++       if(!st.hasFlushed || (int32_t)(item.seed-st.lastFlushedSeed)>0) {
++        st.lastFlushedSeed=item.seed;
++        st.hasFlushed=1u;
++       }
++      }
++      st.touchGen=++gSurfaceSeedGen;
++     }
++     tbPruneSurfaceSeedMapLocked();
++    }
+    }
+   }
+  }
+ 
+  if(wrappedBuffers && wrappedBuffers.count) {
+-  struct WrapItem { uintptr_t base; size_t len; NBBuffer *buf; };
++  struct WrapItem { uintptr_t base; size_t len; size_t fullLen; bool subRange; TbMetalDirtyRange snap; __unsafe_unretained NBBuffer *buf; };
+   std::vector<WrapItem> bufs;
++  bufs.reserve(wrappedBuffers.count);
+   for(NBBuffer *buf in wrappedBuffers) {
+    if(!buf.wrapped)continue;
+-   if(buf.tbImportCacheKind==2u){gSurfaceWcSkips++;continue;}
+-   if(!afterGpu && !buf.tbImportDirty){gSurfaceSeedSkips++;continue;}
++   if([buf tbCacheKindAtomic]==2u) {
++    gSurfaceWcSkips++;
++    if(__builtin_expect(diagOn(),0))gTbWusTelemetry.wcFastSkips.fetch_add(1u,std::memory_order_relaxed);
++    continue;
++   }
++   const TbMetalDirtyRange snap=[buf tbSnapshotWrappedDirtyRange];
++   if(!afterGpu && !snap.isDirty()){gSurfaceSeedSkips++;continue;}
+    const size_t len=(size_t)[buf length];
+    if(!len)continue;
+-   uintptr_t cleanAddr=(uintptr_t)buf.wrapped;
+-   size_t cleanLen=len;
++   uint64_t aliasAddr=0u,aliasLen=0u;
+    if(buf.handle) {
+-    uint64_t aliasLen=0;
+     if(void *aliasPtr=nmb_buffer_imported_alias(buf.handle,&aliasLen)) {
+-     if(aliasLen>=len) {
+-      cleanAddr=(uintptr_t)aliasPtr;
+-      cleanLen=(size_t)aliasLen;
+-     }
++     aliasAddr=(uint64_t)(uintptr_t)aliasPtr;
+     }
+    }
+-   bufs.push_back({cleanAddr,cleanLen,buf});
++   const TbMetalCleanSpan span=tbMetalComputeWrappedCleanSpan(
++       (uint64_t)(uintptr_t)buf.wrapped,(uint64_t)len,aliasAddr,aliasLen,(uint64_t)page,snap,afterGpu);
++   if(!span.addr || !span.bytes)continue;
++   bufs.push_back({(uintptr_t)span.addr,(size_t)span.bytes,(size_t)span.fullBytes,span.subRangeUsed,snap,buf});
+   }
+   if(!bufs.empty()) {
+    std::sort(bufs.begin(),bufs.end(),[](const WrapItem &a,const WrapItem &b){
+@@ -2241,13 +2423,18 @@
+     if(rc>=0) {
+      const uint8_t kind=(rc==0)?2u:1u;
+      for(size_t k=i;k<j;++k) {
+-      bufs[k].buf.tbImportCacheKind=kind;
+-      if(!afterGpu)bufs[k].buf.tbImportDirty=0u;
++      [bufs[k].buf tbSetCacheKindAtomic:kind];
++      if(!afterGpu)[bufs[k].buf tbClearWrappedDirtyIfUnchanged:bufs[k].snap];
+      }
+     }
+     if(rc>0) {
+      gSurfaceFlushBytes+=bufs[i].len;gTimeSurfaceFlush.add(began);flushed+=bufs[i].len;
+      if(afterGpu)gSurfaceInvCleans++;
++     if(bufs[i].subRange && __builtin_expect(diagOn(),0)) {
++      gTbWusTelemetry.subRangeCleans.fetch_add(1u,std::memory_order_relaxed);
++      if(bufs[i].fullLen>bufs[i].len)
++       gTbWusTelemetry.subRangeBytesSaved.fetch_add((uint64_t)(bufs[i].fullLen-bufs[i].len),std::memory_order_relaxed);
++     }
+     } else if(rc==0) {
+      gSurfaceWcSkips++;
+     }
+@@ -3015,12 +3202,14 @@
+ @property(nonatomic,strong) NSMutableArray *scheduledHandlers,*completedHandlers;
+ @property(nonatomic,strong) NSMutableSet *surfaces,*writtenSurfaces,*wrappedBuffers,*writtenWrappedBuffers;
+ - (void)noteWrittenWrapped:(NBBuffer *)buffer;
++- (void)noteWrittenWrapped:(NBBuffer *)buffer explicitWrite:(BOOL)explicitWrite;
+ // Runtime handles retain GPU storage, but only the Objective-C owner retains
+ // a no-copy deallocator, its memory owner and texture/heap ancestry.
+ @property(nonatomic,strong) NSMutableSet *resourceOwners;
+ // Adds a resource a command names to resourceOwners, and holds it against a discard until the command buffer completed or went
+ // (purgeHold:). Called on the thread that makes the call, before the command reaches the runtime.
+ - (void)own:(id)resource;
++- (BOOL)tbNoteSurfaceUse:(NBTexture *)texture;
+ - (void)noteSurfaceWrite:(NBTexture *)texture;
+ // The sampled sources watched for a rewrite while the GPU could read them (gWatchSources), kept alive until completion.
+ @property(nonatomic,strong) NSMutableSet *sampled;
+@@ -4111,7 +4300,7 @@
+ - (void)buffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset index:(NSUInteger)index stage:(uint32_t)stage {
+  MetalTimeScope mtlScope;
+  if(buffer && ![(id)buffer isKindOfClass:[NBBuffer class]]){[_commandBuffer refuse:@"foreign buffer"];return;}
+- if(buffer){[_commandBuffer own:buffer];if(stage==0 && [(NBBuffer *)buffer wrapped])[_commandBuffer noteWrittenWrapped:(NBBuffer *)buffer];}
++ if(buffer){[_commandBuffer own:buffer];if(stage==0 && tbMetalCanWrappedBufferBeWritten([(NBBuffer *)buffer wrapped]!=nullptr,(uint64_t)[(NBBuffer *)buffer options]))[_commandBuffer noteWrittenWrapped:(NBBuffer *)buffer explicitWrite:NO];}
+  if(drawStatsOn())[self noteState:kDSBuffer key:stage<<8|(uint32_t)index object:(__bridge const void *)buffer value:offset];
+  if(dumpMaybe(_commandBuffer))[self dumpBind:buffer?@[buffer,@(offset)]:nil index:index stage:stage];
+  __unsafe_unretained NBEncoder *enc=self;
+@@ -4146,11 +4335,13 @@
+   if(texture.usage==MTLTextureUsageUnknown || (texture.usage&MTLTextureUsageShaderWrite))
+    [_commandBuffer noteSurfaceWrite:nt];
+   if(IOSurfaceRef surf=nt.surface) {
+-   [_commandBuffer.surfaces addObject:texture];
+-   const uint32_t seed=IOSurfaceGetSeed(surf);
+-   if(!nt.hasSurfaceSeed || nt.lastSurfaceSeed!=seed) {
+-    nt.hasSurfaceSeed=YES;nt.lastSurfaceSeed=seed;
+-    sendSeed=true;newSeed=seed;
++   const BOOL seenInCb=[_commandBuffer tbNoteSurfaceUse:nt];
++   if(!seenInCb || !nt.hasSurfaceSeed) {
++    const uint32_t seed=IOSurfaceGetSeed(surf);
++    if(!nt.hasSurfaceSeed || nt.lastSurfaceSeed!=seed) {
++     nt.hasSurfaceSeed=YES;nt.lastSurfaceSeed=seed;
++     sendSeed=true;newSeed=seed;
++    }
+    }
+   }
+   if(gWatchSources)[_commandBuffer watchTexture:nt];
+@@ -5287,7 +5478,10 @@
+  std::mutex _writtenSeedLock;
+  bool _writtenSeedsBumped;
+  std::vector<IOSurfaceRef> _writtenSeedSurfaces;
++ std::atomic<uint32_t> _tbWriteFlags;
+  m47_sync::OwnMemo _ownMemo;
++ m47_sync::OwnMemo _surfaceMemo;
++ m47_sync::OwnMemo _writtenSurfaceMemo;
+  CpuProfFront _cpuProf;
+ }
+ - (void)setLabel:(NSString *)label {
+@@ -5299,16 +5493,38 @@
+    nmb_command_buffer_set_obs5_context(self.handle,(uint32_t)sid,(uint32_t)fid);
+  }
+ }
++- (BOOL)tbNoteSurfaceUse:(NBTexture *)texture {
++ if(__builtin_expect(_surfaceMemo.hitOrInsert((__bridge const void *)texture),1))return YES;
++ [_surfaces addObject:texture];
++ return NO;
++}
+ - (void)noteSurfaceWrite:(NBTexture *)texture {
+  if(!texture)return;
+- if(texture.surface){self.nativePresentation=YES;[_writtenSurfaces addObject:texture];self.hasExternalWrite=YES;}
+- else if(texture.buffer && texture.buffer.wrapped)[self noteWrittenWrapped:texture.buffer];
++ if(texture.surface) {
++  if(__builtin_expect(_writtenSurfaceMemo.hitOrInsert((__bridge const void *)texture),0))return;
++  self.nativePresentation=YES;
++  [_writtenSurfaces addObject:texture];
++  self.hasExternalWrite=YES;
++  IOSurfaceRef s=texture.surface;
++  const size_t planes=IOSurfaceGetPlaneCount(s);
++  const uint32_t fourcc=IOSurfaceGetPixelFormat(s);
++  const bool isYCbCr=tbMetalIsYCbCrFormat(texture.descriptor.format,fourcc,planes);
++  const uint8_t ck=tbLookupSurfaceCacheKind(texture);
++  const uint32_t wf=tbMetalClassifySurfaceWrite(true,isYCbCr,texture.descriptor.is_drawable!=0,texture.descriptor.framebuffer_only!=0,ck);
++  _tbWriteFlags.fetch_or(wf,std::memory_order_relaxed);
++ } else if(texture.buffer && tbMetalCanWrappedBufferBeWritten(texture.buffer.wrapped!=nullptr,(uint64_t)texture.buffer.options)) {
++  [self noteWrittenWrapped:texture.buffer explicitWrite:YES];
++ }
+ }
+-- (void)noteWrittenWrapped:(NBBuffer *)buffer {
+- if(!buffer || !buffer.wrapped)return;
++- (void)noteWrittenWrapped:(NBBuffer *)buffer explicitWrite:(BOOL)explicitWrite {
++ if(!buffer || !tbMetalCanWrappedBufferBeWritten(buffer.wrapped!=nullptr,(uint64_t)buffer.options))return;
+  if(!_writtenWrappedBuffers)_writtenWrappedBuffers=[NSMutableSet set];
+  [_writtenWrappedBuffers addObject:buffer];
+  self.hasExternalWrite=YES;
++ _tbWriteFlags.fetch_or(explicitWrite?kTbWriteWrappedExplicit:kTbWriteWrappedComputeBind,std::memory_order_relaxed);
++}
++- (void)noteWrittenWrapped:(NBBuffer *)buffer {
++ [self noteWrittenWrapped:buffer explicitWrite:YES];
+ }
+ // IOGPUMetalCommandBuffer's userDictionary: a mutable dictionary per command buffer, which MPS keeps its per-buffer state in (nil lost it).
+ static char kUserDictionaryKey;
+@@ -5321,7 +5537,7 @@
+ // iPadOS 27: QuartzCore names the tasks a command buffer works for (GPU time attribution), on every buffer; there is no such accounting here.
+ - (void)setResponsibleTaskIDs:(const void *)ids count:(NSUInteger)count {(void)ids;(void)count;}
+ - (instancetype)init {
+- if((self=[super init])){_schedulingDelivered=false;_scheduledHandlers=[NSMutableArray array];_completedHandlers=[NSMutableArray array];_surfaces=[NSMutableSet set];_writtenSurfaces=[NSMutableSet set];_resourceOwners=[NSMutableSet set];_handlers=dispatch_group_create();_schedulingHandlers=dispatch_group_create();_externalSyncGroup=dispatch_group_create();}
++ if((self=[super init])){_schedulingDelivered=false;_tbWriteFlags.store(kTbWriteNone,std::memory_order_relaxed);_scheduledHandlers=[NSMutableArray array];_completedHandlers=[NSMutableArray array];_surfaces=[NSMutableSet set];_writtenSurfaces=[NSMutableSet set];_resourceOwners=[NSMutableSet set];_handlers=dispatch_group_create();_schedulingHandlers=dispatch_group_create();_externalSyncGroup=dispatch_group_create();}
+  if(self){traceNumber=++gFrameNumber;createdUs=nowUs();createCpu=threadCpuUs();createTid=threadIdLow();earlyEligible=onRenderServerThread();if(earlyEligible){pthread_t none=nullptr;gEncodeReference.compare_exchange_strong(none,pthread_self());traceThread(1);}frontStage(traceNumber,0,1);}
+  if(self && cpuProfOn()) {
+   _cpuProf.active=true;
+@@ -5377,7 +5593,7 @@
+   _cpuProf.objcOwnCalls+=1;
+  }
+ }
+-- (void)tbBumpWrittenSurfaceSeedsOnce {
++- (void)tbBumpWrittenSurfaceSeedsOnce:(BOOL)afterGpuCacheMaintDone {
+  std::vector<IOSurfaceRef> surfaces;
+  {
+   std::lock_guard<std::mutex> lock(_writtenSeedLock);
+@@ -5388,14 +5604,18 @@
+  for(IOSurfaceRef s : surfaces) {
+   if(IOSurfaceLock(s,0,nullptr)==KERN_SUCCESS) {
+    IOSurfaceUnlock(s,0,nullptr);
++   tbNoteSurfaceSeedAfterGpuBump(s,afterGpuCacheMaintDone!=NO,IOSurfaceGetSeed(s));
++  } else {
++   tbNoteSurfaceSeedAfterGpuBump(s,false,0u);
+   }
+-  tbMarkSurfaceDirty(s);
+   CFRelease(s);
+  }
+ }
+ // The resources go: the command buffer completed, was refused, or was released without a commit.
+ - (void)disown {
+  _ownMemo.clear();
++ _surfaceMemo.clear();
++ _writtenSurfaceMemo.clear();
+  for(NBObject *resource in _resourceOwners)[resource purgeHold:NO];
+  [_resourceOwners removeAllObjects];
+  std::vector<IOSurfaceRef> releaseSurfaces,unpinSurfaces,seedSurfaces;
+@@ -5563,9 +5783,9 @@
+   if(a.resolveTexture) {
+    if(![(id)a.resolveTexture isKindOfClass:[NBTexture class]])return false;
+    NBTexture *resolve=(NBTexture *)a.resolveTexture;
+-   [self own:resolve];[self noteSurfaceWrite:resolve];if(resolve.surface)[_surfaces addObject:resolve];
+    const bool resolves=a.storeAction==MTLStoreActionMultisampleResolve || a.storeAction==MTLStoreActionStoreAndMultisampleResolve;
+    const bool unknown=a.storeAction==MTLStoreActionUnknown;
++   [self own:resolve];if(resolves || unknown)[self noteSurfaceWrite:resolve];if(resolve.surface)[_surfaces addObject:resolve];
+    if(singleSample()) {
+     if(resolves || unknown) {
+      // Metal allows MSAA resolve into any texture usage, whereas drawing directly into resolve as a color
+@@ -5892,7 +6112,8 @@
+  frontStage(traceNumber,self.commitIndex,8);
+  const uint64_t flushed=self.failedLocally?0:flushSurfacesTb(_writtenSurfaces,_writtenWrappedBuffers,true);
+  if(!self.failedLocally && self.status==MTLCommandBufferStatusCompleted) {
+-  [self tbBumpWrittenSurfaceSeedsOnce];
++  const BOOL cacheMaintDone=(!gSkipSurfaceFlush && tbResolveCleanFn()!=nullptr)?YES:NO;
++  [self tbBumpWrittenSurfaceSeedsOnce:cacheMaintDone];
+  }
+  frontStage(traceNumber,self.commitIndex,9,flushed,(uint32_t)_writtenSurfaces.count);
+  if(_dumpAppIndex) {
+@@ -6047,12 +6268,20 @@
+   }
+  }
+  if(_writtenSurfaces.count) {
++  const TbMetalProcessRole role=tbProcessRole();
+   std::vector<IOSurfaceRef> seedSurfaces;
+   seedSurfaces.reserve(_writtenSurfaces.count);
+   for(NBTexture *t in _writtenSurfaces) {
+    t.hasSurfaceSeed=NO;
+    IOSurfaceRef s=t.surface;
+    if(!s)continue;
++   const size_t planes=IOSurfaceGetPlaneCount(s);
++   const uint32_t fourcc=IOSurfaceGetPixelFormat(s);
++   const bool isYCbCr=tbMetalIsYCbCrFormat(t.descriptor.format,fourcc,planes);
++   if(!tbMetalShouldBumpWrittenSurfaceSeed(role,isYCbCr,t.descriptor.is_drawable!=0,t.descriptor.framebuffer_only!=0)) {
++    if(__builtin_expect(diagOn(),0))gTbWusTelemetry.seedBumpsSkipped.fetch_add(1u,std::memory_order_relaxed);
++    continue;
++   }
+    const uint32_t sid=IOSurfaceGetID(s);
+    bool dup=false;
+    for(IOSurfaceRef e : seedSurfaces) {
+@@ -6068,16 +6297,17 @@
+  }
+  ENCODE([self submit]);
+  encodeFlush();
+- // Bounded 2 ms GPU wait on camera client IOSurface writers so Ring-1 camera frames finish
+- // cleanly before compositor Ring-0 sampling without stalling the encode thread.
+- if(!isRenderServer() && tbCamGpuSyncOn() && tbIsCameraClientProc() && gTbInHandlerDepth==0 && self.hasExternalWrite) {
++ // Bounded 2 ms GPU wait on camera client IOSurface writers so camera frames finish
++ // and bump IOSurfaceGetSeed before cross-process CAImageQueue delivery.
++ if(!isRenderServer() && tbCamGpuSyncOn() && tbIsCameraClientProc() && gTbInHandlerDepth==0 &&
++    ((_tbWriteFlags.load(std::memory_order_relaxed) & kTbWriteAnySurfaceMask)!=0u)) {
+   encodeDrain();
+   if(!self.failedLocally && _handle) {
+    gTbCamGpuFlushes.fetch_add(1,std::memory_order_relaxed);
+    if(nmb_command_buffer_wait(_handle,2ULL)!=0) {
+     gTbCamGpuFlushTimeouts.fetch_add(1,std::memory_order_relaxed);
+    } else if(!self.failedLocally && nmb_command_buffer_status(_handle)==4) {
+-    [self tbBumpWrittenSurfaceSeedsOnce];
++    [self tbBumpWrittenSurfaceSeedsOnce:NO];
+    }
+   }
+  }
+@@ -6103,6 +6333,24 @@
+   frontStage(traceNumber,self.commitIndex,4);
+   const uint64_t fsT0=_cpuProf.active?cpuProfNowNs():0;
+   const uint64_t flushed=flushSurfacesTb(_surfaces,_wrappedBuffers,false);
++  // Re-classify any written IOSurface whose cacheKind transitioned 0 -> 2 (WriteCombine) during
++  // the pre-submit 0x7102 probe strictly before nmb_command_buffer_commit (race-free with -finish).
++  const uint32_t curWf=_tbWriteFlags.load(std::memory_order_relaxed);
++  if((curWf & kTbWriteCpuVisibleSurface)!=0u && _writtenSurfaces.count) {
++   uint32_t refined=(curWf & ~kTbWriteAnySurfaceMask);
++   for(NBTexture *t in _writtenSurfaces) {
++    IOSurfaceRef s=t.surface;
++    if(!s)continue;
++    const size_t planes=IOSurfaceGetPlaneCount(s);
++    const uint32_t fourcc=IOSurfaceGetPixelFormat(s);
++    const bool isYCbCr=tbMetalIsYCbCrFormat(t.descriptor.format,fourcc,planes);
++    const uint8_t ck=tbLookupSurfaceCacheKind(t);
++    refined|=tbMetalClassifySurfaceWrite(true,isYCbCr,t.descriptor.is_drawable!=0,t.descriptor.framebuffer_only!=0,ck);
++   }
++   _tbWriteFlags.store(refined,std::memory_order_release);
++  } else {
++   _tbWriteFlags.store(curWf,std::memory_order_release);
++  }
+   if(_cpuProf.active) {
+    _cpuProf.flushSurfacesNs+=(cpuProfNowNs()-fsT0);
+    if(onEncodeQueue()) {
+@@ -6206,8 +6454,17 @@
+ - (void)waitUntilScheduled {
+  if(!self.committed)return;
+  encodeDrain();
+- if(!isRenderServer() && tbWusSyncOn() && gTbInHandlerDepth==0 && (self.hasExternalWrite || self.hasPresents)) {
+-  const uint64_t began=nowUs();
++ TbMetalWusInput wusIn{};
++ wusIn.processRole=tbProcessRole();
++ wusIn.wusSyncEnabled=tbWusSyncOn();
++ wusIn.legacyWaitSchedSurface=waitSchedSurfaceEnabled();
++ wusIn.inHandlerDepth=gTbInHandlerDepth;
++ wusIn.hasPresents=(self.hasPresents!=NO);
++ wusIn.hasNativePresentation=(self.nativePresentation!=NO);
++ wusIn.writeFlags=_tbWriteFlags.load(std::memory_order_acquire);
++ const TbMetalWusDecision dec=tbMetalDecideWusSync(wusIn);
++ const uint64_t began=nowUs();
++ if(dec.action==TbMetalWusAction::FullSyncWaitAndExtGroup) {
+   if(!self.failedLocally && nmb_command_buffer_wait(_handle,0)!=0) {
+    gWaitTimeouts++;
+    NBLOG(@"native-metal: waitUntilScheduled sync wait failed (status %llu)",(unsigned long long)nmb_command_buffer_status(_handle));
+@@ -6215,29 +6472,37 @@
+   const uint32_t cpuStart=threadCpuUs();
+   dispatch_group_wait(_schedulingHandlers,DISPATCH_TIME_FOREVER);
+   dispatch_group_wait(_externalSyncGroup,DISPATCH_TIME_FOREVER);
++  const uint64_t ended=nowUs();
+   {
+-   TraceRec rec={};rec.type=3;rec.t0=began;rec.t1=nowUs();rec.tid=threadIdLow();rec.a=(uint32_t)(uintptr_t)__builtin_return_address(0);
++   TraceRec rec={};rec.type=3;rec.t0=began;rec.t1=ended;rec.tid=threadIdLow();rec.a=(uint32_t)(uintptr_t)__builtin_return_address(0);
+    rec.cpu0=cpuStart;rec.cpu1=threadCpuUs();traceNote(rec.tid);tracePush(rec);
+   }
+   gTimeWaitScheduled.add(began);
+   gTbWusUpgrades.fetch_add(1,std::memory_order_relaxed);
++  if(__builtin_expect(diagOn(),0)) {
++   gTbWusTelemetry.recordWus(dec.reason,ended>=began?(ended-began):0u);
++  }
+   return;
+  }
+- const uint64_t began=nowUs();
+  if(!self.failedLocally && !nmb_command_buffer_wait_scheduled(_handle)){
+   NBLOG(@"native-metal: waitUntilScheduled refused: %@",lastError());return;
+  }
+  const uint32_t cpuStart=threadCpuUs();
+  dispatch_group_wait(_schedulingHandlers,DISPATCH_TIME_FOREVER);
+- if(!self.failedLocally && waitSchedSurfaceEnabled() && !isRenderServer() && self.nativePresentation) {
++ if(!self.failedLocally && dec.action==TbMetalWusAction::FullSyncWaitOnly) {
+   if(nmb_command_buffer_wait(_handle,0)!=0)
+    NBLOG(@"native-metal: waitUntilScheduled(surface) wait refused: %@",lastError());
++  gTbWusUpgrades.fetch_add(1,std::memory_order_relaxed);
+  }
++ const uint64_t ended=nowUs();
+  {
+-  TraceRec rec={};rec.type=3;rec.t0=began;rec.t1=nowUs();rec.tid=threadIdLow();rec.a=(uint32_t)(uintptr_t)__builtin_return_address(0);
++  TraceRec rec={};rec.type=3;rec.t0=began;rec.t1=ended;rec.tid=threadIdLow();rec.a=(uint32_t)(uintptr_t)__builtin_return_address(0);
+   rec.cpu0=cpuStart;rec.cpu1=threadCpuUs();traceNote(rec.tid);tracePush(rec);
+  }
+  gTimeWaitScheduled.add(began);
++ if(__builtin_expect(diagOn(),0)) {
++  gTbWusTelemetry.recordWus(dec.reason,ended>=began?(ended-began):0u);
++ }
+ }
+ @end
+ // The scanout client: before it copies an offered frame, the GPU work committed up to then must be done.
+@@ -7219,7 +7484,7 @@
+   NBLOG(@"native-metal: no-copy buffer refused: %@",lastError());return nil;
+  }
+  gNoCopyAll++;if(context)gNoCopyMade++;
+- NBBuffer *buffer=[NBBuffer new];buffer.handle=handle;buffer.options=options;buffer.wrapped=pointer;buffer.tbImportDirty=1u;
++ NBBuffer *buffer=[NBBuffer new];buffer.handle=handle;buffer.options=options;buffer.wrapped=pointer;[buffer tbMarkWrappedDirtyAll];
+  return (id<MTLBuffer>)buffer;
+ }
+ - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d {
+@@ -8879,6 +9144,11 @@
+   (ull)gTbWusUpgrades.load(),(ull)gTbPresentBatches.load(),
+   (ull)gTbPresentDrawables.load(),(ull)gTbPresentKicks.load(),
+   (ull)gTbCamGpuFlushes.load(),(ull)gTbCamGpuFlushTimeouts.load(),(ull)gTbSurfUsePins.load());
++ {
++  char wusRow[224]={};
++  if(gTbWusTelemetry.formatSummary((int)getpid(),getprogname(),wusRow,sizeof wusRow)>0u)
++   row("J %s",wusRow);
++ }
+  row("N no-copy %llu dealloc %llu/%llu surface %llu/%llu",(ull)gNoCopyAll.load(),(ull)gNoCopyReleased.load(),
+   (ull)gNoCopyMade.load(),
+   (ull)gSurfaceImportsReleased.load(),(ull)gSurfaceImportsMade.load());
