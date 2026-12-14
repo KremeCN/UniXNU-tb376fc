@@ -1,0 +1,288 @@
+From: KremeCN and UniXNU-tb376fc Contributors
+Subject: [PATCH] turnip/a825: relax small-RP cutoff and apply 1.5x linear RT SYSMEM RMW weighting
+
+In BANDWIDTH autotune mode:
+1. Relax ignore_small_rp from drawcall_count < 5 to drawcall_count < 3 ONLY for
+   large (>= 1,000,000 px) single-color, 1-sample, non-depth/stencil, stored,
+   non-resolved render passes when either !load OR the color attachment is an
+   uncompressed linear layout (TILE6_LINEAR && !ubwc), unblocking 3-4-draw
+   LOAD+STORE blended linear passes such as 3504x2190 Multitask sig=0x39b.
+2. Apply an overflow-safe 3/2 (1.5x) SYSMEM draw-call bandwidth multiplier ONLY
+   when rendering to an uncompressed TILE6_LINEAR (!ubwc) color attachment,
+   modeling 2D linear RB blend/RMW DRAM row misses vs sequential GMEM 3D-load +
+   r2d store_cp_blit. Lowers the blended GMEM crossover on 3504x2190 BGRA8
+   LOAD+STORE from ~1.22x to ~0.81x screen coverage while leaving sparse linear
+   passes (< 0.5x), opaque passes, and all UBWC/tiled RTs untouched.
+Both rules are gated by the TU_AUTOTUNE_SMALL_NO_LOAD=0 kill-switch.
+
+---
+diff --git a/src/freedreno/vulkan/tu_autotune.cc b/src/freedreno/vulkan/tu_autotune.cc
+index f26850d..1f0265a 100644
+--- a/src/freedreno/vulkan/tu_autotune.cc
++++ b/src/freedreno/vulkan/tu_autotune.cc
+@@ -22,6 +22,7 @@
+ #include "tu_device.h"
+ #include "tu_cc_opt_policy.h"
+ #include "tu_gmem_policy.h"
++#include "tu_autotune_small_rp_policy.h"
+ #include "tu_image.h"
+ #include "tu_pass.h"
+ 
+@@ -31,6 +32,37 @@ extern "C" void tu_cc_opt_note_stat(uint32_t idx);
+ static std::mutex tu_cc_opt_prior_mtx;
+ static struct tu_cc_opt_prior_table tu_cc_opt_priors = {};
+ 
++static bool
++tu_autotune_small_no_load_enabled(void)
++{
++   static int cached = -1;
++   int val = __atomic_load_n(&cached, __ATOMIC_RELAXED);
++   if (val < 0) {
++      val = tu_autotune_small_rp_parse_env_default_on(getenv("TU_AUTOTUNE_SMALL_NO_LOAD")) ? 1 : 0;
++      __atomic_store_n(&cached, val, __ATOMIC_RELAXED);
++   }
++   return val != 0;
++}
++
++static bool
++tu_autotune_has_linear_non_ubwc_color_att(const struct tu_cmd_state *cmd_state,
++                                          const struct tu_render_pass *pass)
++{
++   if (!cmd_state || !cmd_state->attachments || !pass)
++      return false;
++   for (uint32_t i = 0; i < pass->attachment_count; i++) {
++      const struct tu_render_pass_attachment *att = &pass->attachments[i];
++      if (vk_format_is_depth_or_stencil(att->format))
++         continue;
++      const struct tu_image_view *iview = cmd_state->attachments[i];
++      if (iview && iview->image &&
++          iview->image->layout[0].tile_mode == TILE6_LINEAR &&
++          !iview->image->layout[0].ubwc)
++         return true;
++   }
++   return false;
++}
++
+ static uint64_t
+ tu_autotune_rp_sig_hash(const struct tu_render_pass *pass,
+                         const struct tu_framebuffer *framebuffer,
+@@ -1176,6 +1208,14 @@ struct tu_autotune::rp_history {
+                (mean_samples * rp_state->drawcall_bandwidth_per_sample_sum) / rp_state->drawcall_count;
+          }
+ 
++         const bool has_linear_non_ubwc_rt =
++            tu_autotune_has_linear_non_ubwc_color_att(cmd_state, pass);
++         const uint64_t eff_draw_call_bandwidth =
++            tu_autotune_adjust_draw_bw_for_linear_rt(
++               total_draw_call_bandwidth,
++               has_linear_non_ubwc_rt,
++               tu_autotune_small_no_load_enabled());
++
+          bool select_sysmem = false;
+          if (tu_gmem_policy_enabled()) {
+             bool hw_binning = false;
+@@ -1183,7 +1223,7 @@ struct tu_autotune::rp_history {
+                cmd_state, pass, framebuffer, rp_state, &hw_binning);
+             const struct tu_gmem_policy_bw_input bw_in = {
+                .pass_pixel_count = pass_pixel_count,
+-               .total_draw_call_bw = total_draw_call_bandwidth,
++               .total_draw_call_bw = eff_draw_call_bandwidth,
+                .gmem_bw_per_pixel = pass->gmem_bandwidth_per_pixel,
+                .sysmem_bw_per_pixel = pass->sysmem_bandwidth_per_pixel,
+                .effective_tiles = eff_tiles,
+@@ -1194,17 +1234,17 @@ struct tu_autotune::rp_history {
+             select_sysmem = tu_gmem_policy_bandwidth_select_sysmem(&bw_in, &nobin_tipped);
+             if (nobin_tipped)
+                tu_render_pass_cost_note_nobin_sysmem();
+-            sysmem_bandwidth += total_draw_call_bandwidth;
+-            gmem_bandwidth = (gmem_bandwidth * 11 + total_draw_call_bandwidth) / 10 +
++            sysmem_bandwidth += eff_draw_call_bandwidth;
++            gmem_bandwidth = (gmem_bandwidth * 11 + eff_draw_call_bandwidth) / 10 +
+                tu_gmem_policy_nobin_penalty_bytes(hw_binning, eff_tiles, rp_state->drawcall_count);
+          } else {
+             /* Drawcalls access the memory in SYSMEM rendering (ignoring CCU). */
+-            sysmem_bandwidth += total_draw_call_bandwidth;
++            sysmem_bandwidth += eff_draw_call_bandwidth;
+ 
+             /* Drawcalls access GMEM in GMEM rendering, but we do not want to ignore them completely.  The state changes
+              * between tiles also have an overhead.  The magic numbers of 11 and 10 are randomly chosen.
+              */
+-            gmem_bandwidth = (gmem_bandwidth * 11 + total_draw_call_bandwidth) / 10;
++            gmem_bandwidth = (gmem_bandwidth * 11 + eff_draw_call_bandwidth) / 10;
+ 
+             select_sysmem = sysmem_bandwidth <= gmem_bandwidth;
+          }
+@@ -2019,9 +2059,50 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
+     * edge cases yet, we just disable the autotuner for small RPs entirely for now unless TUNE_SMALL is specified.
+     *
+     * Note: If we detect a small RP to be latency sensitive, we enable the autotuner for it anyway.
++    * TB376FC: In BANDWIDTH mode, also allow large (>= 1M px) single-color 1-sample no-load
++    * stored passes with 3-4 draws (e.g. 3504x2190 compositor passes) into the bandwidth model.
+     */
+-   bool ignore_small_rp = !config.test(mod_flag::TUNE_SMALL) && rp_state->drawcall_count < 5 &&
+-                          (!latency_info || !latency_info->seen_latency_spike);
++   uint64_t small_rp_pixels = 0u;
++   const struct tu_render_pass_attachment *small_att0 =
++      (pass->attachment_count == 1u) ? &pass->attachments[0] : nullptr;
++   const bool small_att0_linear_non_ubwc =
++      small_att0 && cmd_state->attachments && cmd_state->attachments[0] &&
++      cmd_state->attachments[0]->image &&
++      cmd_state->attachments[0]->image->layout[0].tile_mode == TILE6_LINEAR &&
++      !cmd_state->attachments[0]->image->layout[0].ubwc;
++   if (small_att0 && rp_state->drawcall_count >= TU_AUTOTUNE_LARGE_NOLOAD_MIN_DRAWS &&
++       rp_state->drawcall_count < TU_AUTOTUNE_SMALL_RP_DEFAULT_MIN_DRAWS &&
++       (!small_att0->load || small_att0_linear_non_ubwc) && small_att0->store) {
++      if (cmd_state->per_layer_render_area) {
++         for (unsigned i = 0; i < pass->num_views; i++) {
++            const VkExtent2D &extent = cmd_state->render_areas[i].extent;
++            small_rp_pixels += (uint64_t)extent.width * extent.height;
++         }
++      } else {
++         const VkExtent2D &extent = cmd_state->render_areas[0].extent;
++         small_rp_pixels =
++            (uint64_t)extent.width * extent.height * MAX2(pass->num_views, framebuffer->layers);
++      }
++   }
++   const struct tu_autotune_small_rp_input small_in = {
++      .relax_enabled = tu_autotune_small_no_load_enabled(),
++      .tune_small_flag = config.test(mod_flag::TUNE_SMALL),
++      .seen_latency_spike = (latency_info && latency_info->seen_latency_spike),
++      .is_bandwidth_algo = config.is_enabled(algorithm::BANDWIDTH),
++      .is_profiled_algo =
++         config.is_enabled(algorithm::PROFILED) || config.is_enabled(algorithm::PROFILED_IMM),
++      .drawcall_count = rp_state->drawcall_count,
++      .subpass_count = pass->subpass_count,
++      .attachment_count = pass->attachment_count,
++      .samples = small_att0 ? (uint32_t)small_att0->samples : 0u,
++      .is_depth_stencil = small_att0 ? vk_format_is_depth_or_stencil(small_att0->format) : true,
++      .load = small_att0 ? small_att0->load : true,
++      .store = small_att0 ? small_att0->store : false,
++      .will_be_resolved = small_att0 ? small_att0->will_be_resolved : true,
++      .is_linear_non_ubwc = small_att0_linear_non_ubwc,
++      .pass_pixel_count = small_rp_pixels,
++   };
++   bool ignore_small_rp = tu_autotune_small_rp_should_ignore(&small_in);
+ 
+    if (!enabled || simultaneous_use || ignore_small_rp)
+       return default_mode;
+diff --git a/src/freedreno/vulkan/tu_autotune_small_rp_policy.h b/src/freedreno/vulkan/tu_autotune_small_rp_policy.h
+new file mode 100644
+index 0000000..0f25957
+--- /dev/null
++++ b/src/freedreno/vulkan/tu_autotune_small_rp_policy.h
+@@ -0,0 +1,115 @@
++/*
++ * Copyright (c) 2026 KremeCN and UniXNU-tb376fc Contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * Pure C/C++ Turnip autotune small-render-pass gating and uncompressed linear
++ * RT SYSMEM RMW bandwidth adjustment policy for Adreno 825 (A8xx).
++ * Self-contained so both Turnip and host ASan+UBSan unit tests compile the
++ * exact same policy logic.
++ */
++
++#ifndef TU_AUTOTUNE_SMALL_RP_POLICY_H
++#define TU_AUTOTUNE_SMALL_RP_POLICY_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define TU_AUTOTUNE_SMALL_RP_DEFAULT_MIN_DRAWS UINT32_C(5)
++#define TU_AUTOTUNE_LARGE_NOLOAD_MIN_DRAWS     UINT32_C(3)
++#define TU_AUTOTUNE_LARGE_NOLOAD_MIN_PIXELS    UINT64_C(1000000)
++
++struct tu_autotune_small_rp_input {
++   bool relax_enabled;
++   bool tune_small_flag;
++   bool seen_latency_spike;
++   bool is_bandwidth_algo;
++   bool is_profiled_algo;
++   uint32_t drawcall_count;
++   uint32_t subpass_count;
++   uint32_t attachment_count;
++   uint32_t samples;
++   bool is_depth_stencil;
++   bool load;
++   bool store;
++   bool will_be_resolved;
++   bool is_linear_non_ubwc;
++   uint64_t pass_pixel_count;
++};
++
++/* Parse default-ON env toggle ("0" disables, unset or any other value enables). */
++static inline bool
++tu_autotune_small_rp_parse_env_default_on(const char *env)
++{
++   if (env && env[0] == '0' && env[1] == '\0')
++      return false;
++   return true;
++}
++
++/* Return true iff the autotuner should ignore this small render pass (forcing
++ * default SYSMEM).
++ *
++ * Upstream Turnip ignores all passes with drawcall_count < 5 unless TUNE_SMALL
++ * is set or a preemption latency spike was observed. In BANDWIDTH mode, relax
++ * to drawcall_count < 3 ONLY for large (>= 1M px) single-color, 1-sample,
++ * non-DS, stored, non-resolved passes when EITHER:
++ *   - !load (no-load overwrite/composite passes on any layout), OR
++ *   - is_linear_non_ubwc (uncompressed TILE6_LINEAR !ubwc RTs, where 3-4-draw
++ *     LOAD+STORE blended passes such as 3504x2190 Multitask sig=0x39b incur
++ *     severe linear SYSMEM RMW stalls vs GMEM 3D-load + r2d store).
++ */
++static inline bool
++tu_autotune_small_rp_should_ignore(const struct tu_autotune_small_rp_input *in)
++{
++   if (!in)
++      return true;
++   if (in->tune_small_flag || in->seen_latency_spike ||
++       in->drawcall_count >= TU_AUTOTUNE_SMALL_RP_DEFAULT_MIN_DRAWS)
++      return false;
++   const bool load_ok = !in->load || in->is_linear_non_ubwc;
++   if (in->relax_enabled &&
++       in->is_bandwidth_algo &&
++       !in->is_profiled_algo &&
++       in->drawcall_count >= TU_AUTOTUNE_LARGE_NOLOAD_MIN_DRAWS &&
++       in->subpass_count == 1u &&
++       in->attachment_count == 1u &&
++       in->samples == 1u &&
++       !in->is_depth_stencil &&
++       load_ok &&
++       in->store &&
++       !in->will_be_resolved &&
++       in->pass_pixel_count >= TU_AUTOTUNE_LARGE_NOLOAD_MIN_PIXELS)
++      return false;
++   return true;
++}
++
++/* Apply a 3/2 (1.5x, overflow-safe) SYSMEM draw-call bandwidth multiplier
++ * ONLY when rendering to an uncompressed TILE6_LINEAR (!ubwc) color attachment.
++ * Uncompressed linear 2D RB blend/RMW accesses in SYSMEM suffer DRAM row/bank
++ * misses and lack UBWC compression compared to sequential TP 3D-load + r2d
++ * store_cp_blit in GMEM. For 3504x2190 BGRA8 LOAD+STORE, this lowers the
++ * blended GMEM crossover from ~1.22x to ~0.81x screen coverage while keeping
++ * sparse (< 0.5x) and opaque (< 1.6x) linear passes in SYSMEM, and leaves all
++ * UBWC/tiled attachments completely untouched (1.0x).
++ */
++static inline uint64_t
++tu_autotune_adjust_draw_bw_for_linear_rt(uint64_t total_draw_call_bw,
++                                         bool has_linear_non_ubwc_color_att,
++                                         bool relax_enabled)
++{
++   if (!relax_enabled || !has_linear_non_ubwc_color_att || total_draw_call_bw == 0u)
++      return total_draw_call_bw;
++   const uint64_t half = total_draw_call_bw >> 1u;
++   return (UINT64_MAX - total_draw_call_bw < half)
++      ? UINT64_MAX
++      : (total_draw_call_bw + half);
++}
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* TU_AUTOTUNE_SMALL_RP_POLICY_H */

@@ -6,3 +6,5 @@
 0006-a825-fp16-and-bo-cache-tuning.patch
 0007-perf-trace-render-pass-stats.patch
 0008-a825-cc-multitask-execution-opt.patch
+0009-explicit-linear-exact-height.patch
+0010-autotune-bandwidth-and-small-rp.patch

@@ -18,3 +18,4 @@
 0018-encoder-hot-path-dedup-and-dep-batching.patch
 0019-perf-trace-userspace-events.patch
 0020-compositor-encode-pipelining-and-hot-path.patch
+0021-autotune-bandwidth-and-exact-height-gmem.patch

@@ -520,6 +520,7 @@ def build_turnip(
     inc_overlay = [
         f"-I{src_tree / 'src/freedreno/vulkan'}",
         f"-I{src_tree / 'src/freedreno/fdl'}",
+        f"-I{src_tree / 'src/freedreno'}",
         f"-I{src_tree / 'src/util'}",
     ]
     remap_flags = [
@@ -583,11 +584,18 @@ def build_turnip(
 
     objs, link_args = parse_turnip_link_inputs(mesa_build)
     swapped_hits = {k: 0 for k in vk_objs_map}
-    swapped_objs: list[str] = [
-        str(prepend_objs["src/util/os_misc.c"]),
-        str(prepend_objs["src/util/disk_cache.c"]),
-        str(prepend_objs["src/freedreno/fdl/fd6_view.cc"]),
+    prepend_archive_checks: list[tuple[str, str]] = [
+        ("src/util/os_misc.c", "libmesa_util.a(os_misc.c.o)"),
+        ("src/util/disk_cache.c", "libmesa_util.a(disk_cache.c.o)"),
+        ("src/freedreno/fdl/fd6_view.cc", "libfreedreno_layout.a(fd6_view.cc.o)"),
+        ("src/freedreno/fdl/fd6_layout.c", "libfreedreno_layout.a(fd6_layout.c.o)"),
     ]
+    known_prepend = {rel for rel, _ in prepend_archive_checks}
+    unknown_prepend = sorted(set(prepend_objs.keys()) - known_prepend)
+    if unknown_prepend:
+        raise AddonBuildError(f"Unregistered non-vulkan Turnip prepend object(s): {unknown_prepend}")
+    active_prepend_checks = [(rel, arc) for rel, arc in prepend_archive_checks if rel in prepend_objs]
+    swapped_objs: list[str] = [str(prepend_objs[rel]) for rel, _ in active_prepend_checks]
     for o in objs:
         hit = None
         for suf, dst in vk_objs_map.items():
@@ -618,11 +626,7 @@ def build_turnip(
         raise AddonBuildError(f"Turnip link failed:\n{link_res.stdout[-4000:]}")
 
     map_text = map_path.read_text(encoding="utf-8", errors="replace")
-    for rel, archive_name in (
-        ("src/util/os_misc.c", "libmesa_util.a(os_misc.c.o)"),
-        ("src/util/disk_cache.c", "libmesa_util.a(disk_cache.c.o)"),
-        ("src/freedreno/fdl/fd6_view.cc", "libfreedreno_layout.a(fd6_view.cc.o)"),
-    ):
+    for rel, archive_name in active_prepend_checks:
         if str(prepend_objs[rel]) not in map_text or archive_name in map_text:
             raise AddonBuildError(f"Turnip link resolution check failed for {rel} / {archive_name}")
 

@@ -954,6 +954,21 @@ def _build_registry() -> list[SuiteSpec]:
             sources=("drivers/gpu/metal/test_turnip_cc_opt.cpp",),
             env=(("ASAN_OPTIONS", "detect_leaks=0"),),
         ),
+        SuiteSpec(
+            name="test_turnip_exact_height",
+            subsystem="gpu",
+            kind="test",
+            description="Turnip Adreno 825 exact-height linear layout & bandwidth small-RP autotune verifier",
+            extra_flags=("-O2",),
+            pedantic=True,
+            patch_headers=(
+                ("patches/turnip/0005-gmem-store-dontcare-and-nobin-policy.patch", "src/freedreno/vulkan/tu_gmem_policy.h"),
+                ("patches/turnip/0009-explicit-linear-exact-height.patch", "src/freedreno/vulkan/tu_exact_height_linear.h"),
+                ("patches/turnip/0010-autotune-bandwidth-and-small-rp.patch", "src/freedreno/vulkan/tu_autotune_small_rp_policy.h"),
+            ),
+            sources=("drivers/gpu/tests/test_turnip_exact_height.cpp",),
+            env=(("ASAN_OPTIONS", "detect_leaks=0"),),
+        ),
 
         # --- Sensors (3 suites) ---
         SuiteSpec(
