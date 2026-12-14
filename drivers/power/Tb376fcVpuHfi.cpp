@@ -39,11 +39,12 @@ int tb376fc_iris_vpu_hfi_rings_init(
     if (need > mem_bytes) return TB376FC_VPU_ERR_NOMEM;
 
     vpuZero(rings, sizeof(*rings));
-    vpuZero(mem_va, need);
+    /* Zero the entire UC region (qtbl + Q0/Q1/Q2 + FW heap/PC save area + SFR) so reused
+     * UC memory on idle-collapse re-wake never leaks stale prior-boot firmware state. */
+    vpuZero(mem_va, mem_bytes);
     /* Initialize SFR buffer header (hfi_sfr_struct.buf_size = 4096) in trailing 4 KiB page! */
     if (mem_bytes >= need + 4096u) {
         uint8_t *sfrVa = static_cast<uint8_t *>(mem_va) + (mem_bytes - 4096u);
-        vpuZero(sfrVa, 4096u);
         wrLe32(sfrVa, 4096u);
     }
 
@@ -300,14 +301,15 @@ int tb376fc_iris_vpu_hfi_build_session_prop_u32x2(
         buf, cap, prop_type, TB376FC_VPU_HFI_FLAG_NONE, payload_info, port, packet_id, pay, sizeof(pay));
 }
 
-int tb376fc_iris_vpu_hfi_build_subscribe_mode(
+int tb376fc_iris_vpu_hfi_build_subscribe_mode_for_codec(
     void *buf, uint32_t cap, uint32_t session_id, uint32_t header_id, uint32_t packet_id,
-    uint32_t port, uint32_t mode) {
+    uint32_t codec, uint32_t port, uint32_t mode) {
     if (!buf || session_id == 0u) return TB376FC_VPU_ERR_ARG;
-    /* Exact msm_video.ko tuna_vdec_psc_avc (.rodata+0x187a8, mode=1),
-     * tuna_vdec_input_properties_avc (.rodata+0x18830, mode=2, port=1),
-     * tuna_vdec_output_properties_avc (.rodata+0x18868, mode=2, port=2).
-     * NEVER include 0x03000101 (COLOR_FORMAT) on PORT_BITSTREAM! */
+    /* Exact msm_video.ko codec-specific PSC & property subscription tables:
+     *   - tuna_vdec_psc_avc (.rodata+0x187a8, mode=1) / tuna_vdec_psc_hevc (mode=1)
+     *   - tuna_vdec_input_properties_{avc,hevc} (.rodata+0x18830, mode=2, port=1)
+     *   - tuna_vdec_output_properties_{avc,hevc} (.rodata+0x18868, mode=2, port=2)
+     * NEVER include 0x03000101 (COLOR_FORMAT) on PORT_BITSTREAM or unsupported 0x0300018b! */
     int rc = tb376fc_iris_vpu_hfi_hdr_init(buf, cap, session_id, header_id);
     if (rc != TB376FC_VPU_OK) return rc;
     if (mode == 2u && port == TB376FC_VPU_HFI_PORT_BITSTREAM) {
@@ -319,14 +321,42 @@ int tb376fc_iris_vpu_hfi_build_subscribe_mode(
             TB376FC_VPU_HFI_PAYLOAD_U32_ARRAY, port, packet_id, inProps, sizeof(inProps));
     }
     if (mode == 2u && port == TB376FC_VPU_HFI_PORT_RAW) {
-        /* Exact msm_video.ko msm_vidc_allow_property (0x33bf0): filter OUT 0x0300018b! */
-        const uint32_t outProps[5] = {
-            2u, UINT32_C(0x03000174), UINT32_C(0x03000175), UINT32_C(0x03000162),
-            UINT32_C(0x03000121)
+        /* Exact msm_video.ko msm_vidc_allow_property (0x33bf0): filter OUT 0x0300018b!
+         * HEVC/VP9/AV1 omit AVC-only 0x03000121. */
+        if (codec == TB376FC_VPU_CODEC_H264) {
+            const uint32_t outPropsAvc[5] = {
+                2u, UINT32_C(0x03000174), UINT32_C(0x03000175), UINT32_C(0x03000162),
+                UINT32_C(0x03000121)
+            };
+            return tb376fc_iris_vpu_hfi_pkt_append(
+                buf, cap, TB376FC_VPU_HFI_CMD_SUBSCRIBE_MODE, TB376FC_VPU_HFI_FLAG_HOST_SESS_CMD,
+                TB376FC_VPU_HFI_PAYLOAD_U32_ARRAY, port, packet_id, outPropsAvc, sizeof(outPropsAvc));
+        }
+        const uint32_t outPropsHevc[4] = {
+            2u, UINT32_C(0x03000174), UINT32_C(0x03000175), UINT32_C(0x03000162)
         };
         return tb376fc_iris_vpu_hfi_pkt_append(
             buf, cap, TB376FC_VPU_HFI_CMD_SUBSCRIBE_MODE, TB376FC_VPU_HFI_FLAG_HOST_SESS_CMD,
-            TB376FC_VPU_HFI_PAYLOAD_U32_ARRAY, port, packet_id, outProps, sizeof(outProps));
+            TB376FC_VPU_HFI_PAYLOAD_U32_ARRAY, port, packet_id, outPropsHevc, sizeof(outPropsHevc));
+    }
+    if (codec == TB376FC_VPU_CODEC_HEVC) {
+        /* Exact tuna_vdec_psc_hevc: replaces H.264-only CODED_FRAMES (0x120) & POC (0x128)
+         * with BIT_DEPTH (0x10f) and TIER (0x109). */
+        const uint32_t subPayHevc[10] = {
+            mode,
+            TB376FC_VPU_HFI_PROP_BITSTREAM_RES,
+            TB376FC_VPU_HFI_PROP_CROP_OFFSETS,
+            TB376FC_VPU_HFI_PROP_BIT_DEPTH,
+            TB376FC_VPU_HFI_PROP_BUF_COUNT_ACTUAL,
+            TB376FC_VPU_HFI_PROP_PROFILE,
+            TB376FC_VPU_HFI_PROP_LEVEL,
+            TB376FC_VPU_HFI_PROP_TIER,
+            TB376FC_VPU_HFI_PROP_PSC_155,
+            TB376FC_VPU_HFI_PROP_PSC_127
+        };
+        return tb376fc_iris_vpu_hfi_pkt_append(
+            buf, cap, TB376FC_VPU_HFI_CMD_SUBSCRIBE_MODE, TB376FC_VPU_HFI_FLAG_HOST_SESS_CMD,
+            TB376FC_VPU_HFI_PAYLOAD_U32_ARRAY, port, packet_id, subPayHevc, sizeof(subPayHevc));
     }
     const uint32_t subPay[10] = {
         mode,
@@ -343,6 +373,13 @@ int tb376fc_iris_vpu_hfi_build_subscribe_mode(
     return tb376fc_iris_vpu_hfi_pkt_append(
         buf, cap, TB376FC_VPU_HFI_CMD_SUBSCRIBE_MODE, TB376FC_VPU_HFI_FLAG_HOST_SESS_CMD,
         TB376FC_VPU_HFI_PAYLOAD_U32_ARRAY, port, packet_id, subPay, sizeof(subPay));
+}
+
+int tb376fc_iris_vpu_hfi_build_subscribe_mode(
+    void *buf, uint32_t cap, uint32_t session_id, uint32_t header_id, uint32_t packet_id,
+    uint32_t port, uint32_t mode) {
+    return tb376fc_iris_vpu_hfi_build_subscribe_mode_for_codec(
+        buf, cap, session_id, header_id, packet_id, TB376FC_VPU_CODEC_H264, port, mode);
 }
 
 int tb376fc_iris_vpu_hfi_build_session_cmd(
@@ -419,13 +456,33 @@ int tb376fc_iris_vpu_hfi_parse_msg(
             const uint32_t packed = rdLe32(pay);
             out_msg->psc_width = (packed >> 16) & 0xffffu;
             out_msg->psc_height = packed & 0xffffu;
+        } else if (pkt.type == TB376FC_VPU_HFI_PROP_CROP_OFFSETS && paySz >= 8u) {
+            /* Exact msm_vdec_input_port_settings_change (0x21838..0x21b30):
+             * w0 = (left << 16) | top, w1 = (right << 16) | bottom. */
+            const uint32_t w0 = rdLe32(pay);
+            const uint32_t w1 = rdLe32(pay + 4u);
+            out_msg->has_psc_crop = true;
+            out_msg->psc_crop_left = (w0 >> 16) & 0xffffu;
+            out_msg->psc_crop_top = w0 & 0xffffu;
+            out_msg->psc_crop_right = (w1 >> 16) & 0xffffu;
+            out_msg->psc_crop_bottom = w1 & 0xffffu;
         } else if (pkt.type == TB376FC_VPU_HFI_PROP_BUF_COUNT_ACTUAL && paySz >= 4u) {
             out_msg->psc_min_out_bufs = rdLe32(pay);
         } else if (pkt.type == TB376FC_VPU_HFI_PROP_COLOR_FORMAT && paySz >= 4u) {
             out_msg->psc_color_format = rdLe32(pay);
         } else if (pkt.type == TB376FC_VPU_HFI_MSG_BUFFER_DONE && paySz >= sizeof(Tb376fcVpuHfiBuffer)) {
-            out_msg->has_buffer_done = true;
-            vpuCopy(&out_msg->done_buf, pay, sizeof(Tb376fcVpuHfiBuffer));
+            Tb376fcVpuHfiBuffer parsedBuf;
+            vpuCopy(&parsedBuf, pay, sizeof(Tb376fcVpuHfiBuffer));
+            if (parsedBuf.type == TB376FC_VPU_HFI_BUF_BITSTREAM) {
+                out_msg->has_bs_done = true;
+            }
+            /* Preserve RAW BUFFER_DONE if a multi-packet header bundles both RAW and BITSTREAM. */
+            if (!out_msg->has_buffer_done ||
+                parsedBuf.type == TB376FC_VPU_HFI_BUF_RAW ||
+                out_msg->done_buf.type != TB376FC_VPU_HFI_BUF_RAW) {
+                out_msg->has_buffer_done = true;
+                vpuCopy(&out_msg->done_buf, &parsedBuf, sizeof(Tb376fcVpuHfiBuffer));
+            }
         }
         off += pkt.size;
     }

@@ -189,6 +189,9 @@ int tb376fc_iris_vpu_pas_load_and_auth(
     }
     const uint8_t *src = static_cast<const uint8_t *>(fw_buf);
     uint8_t *dstBase = static_cast<uint8_t *>(carveout_va);
+    /* Zero the entire aligned firmware span before loading segments so inter-segment gaps
+     * never retain stale data from a prior boot across idle-collapse re-wake. */
+    vpuZero(dstBase, static_cast<size_t>(sElfInfo.mem_span_aligned));
     for (uint32_t i = 0u; i < sElfInfo.phdr_count; ++i) {
         const Tb376fcVpuPasSegment &seg = sElfInfo.segments[i];
         if (!seg.loadable) continue;

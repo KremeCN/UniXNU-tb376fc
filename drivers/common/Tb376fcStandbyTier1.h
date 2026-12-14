@@ -771,6 +771,7 @@ static inline int tb376fc_pwr_ring_pull_next_chunk(
 #define TB376FC_VPU_PC_REG_VCODEC_IDLE_REQ      UINT32_C(0x0087b8)
 #define TB376FC_VPU_PC_REG_CTRL_STATUS          UINT32_C(0x0a004c)   /* CPU_CS_SCIACMDARG1 */
 #define TB376FC_VPU_PC_REG_DOORBELL             UINT32_C(0x0a0150)   /* CPU_IC_SOFTINT */
+#define TB376FC_VPU_PC_REG_AHB_BRIDGE_SYNC_RST  UINT32_C(0x0a0160)   /* CPU_CS_AHB_BRIDGE_SYNC_RESET */
 #define TB376FC_VPU_PC_REG_X2RPMH               UINT32_C(0x0a0168)   /* CPU_CS_X2RPMH */
 #define TB376FC_VPU_PC_REG_DBG_BRIDGE_CTRL      UINT32_C(0x0b0054)
 #define TB376FC_VPU_PC_REG_DBG_BRIDGE_STAT      UINT32_C(0x0b0058)
@@ -1328,11 +1329,12 @@ static inline int tb376fc_a1_mic_should_park_indefinite(
 
 /* VPU-4K10B-01 Phase 1: 8-bit 1080p/4K Dynamic DPB, outDma_, SMMU PT Pool & Idle Scratch Reclaim */
 #define TB376FC_VPU_DPB_SLOT_COUNT              UINT32_C(4)
+#define TB376FC_VPU_DPB_MAX_SLOTS               UINT32_C(20)
 #define TB376FC_VPU_DPB_MIN_SLOT_BYTES          UINT32_C(0x00080000) /* 512 KiB floor */
 #define TB376FC_VPU_DPB_MAX_SLOT_BYTES          UINT32_C(0x01400000) /* 20 MiB cap (> 4K UBWC) */
 #define TB376FC_VPU_OUT_DMA_MIN_BYTES           UINT32_C(0x00400000) /* 4 MiB default floor */
 #define TB376FC_VPU_OUT_DMA_MAX_BYTES           UINT32_C(0x01000000) /* 16 MiB cap (4K NV12/UBWC) */
-#define TB376FC_VPU_SMMU_PT_POOL_BYTES          UINT32_C(0x00080000) /* 512 KiB (128 x 4K LPAE PTs) */
+#define TB376FC_VPU_SMMU_PT_POOL_BYTES          UINT32_C(0x00100000) /* 1 MiB (256 x 4K LPAE PTs) */
 
 typedef struct Tb376fcVpuDpbSlot {
     uint64_t iova;
@@ -1397,6 +1399,16 @@ static inline int tb376fc_vpu_dpb_needs_realloc(
     uint32_t cur_slot_bytes,
     uint32_t req_slot_bytes) {
     return (req_slot_bytes > cur_slot_bytes) ? 1 : 0;
+}
+
+static inline uint32_t tb376fc_vpu_dpb_clamp_slot_count(uint32_t requested_slots) {
+    if (requested_slots < TB376FC_VPU_DPB_SLOT_COUNT) {
+        return TB376FC_VPU_DPB_SLOT_COUNT;
+    }
+    if (requested_slots > TB376FC_VPU_DPB_MAX_SLOTS) {
+        return TB376FC_VPU_DPB_MAX_SLOTS;
+    }
+    return requested_slots;
 }
 
 #ifdef __cplusplus

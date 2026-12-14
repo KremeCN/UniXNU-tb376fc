@@ -11,17 +11,43 @@
 namespace tb376fc_vpu_detail {
 
 static inline void vpuZero(void *dst, size_t n) {
-    volatile uint8_t *p = static_cast<volatile uint8_t *>(dst);
-    for (size_t i = 0u; i < n; ++i) {
+    uint8_t *base = static_cast<uint8_t *>(dst);
+    volatile uint8_t *p = base;
+    size_t i = 0u;
+    while (i < n && ((reinterpret_cast<uintptr_t>(base + i) & 7u) != 0u)) {
         p[i] = 0u;
+        ++i;
+    }
+    while ((n - i) >= 8u) {
+        *reinterpret_cast<volatile uint64_t *>(base + i) = 0ull;
+        i += 8u;
+    }
+    while (i < n) {
+        p[i] = 0u;
+        ++i;
     }
 }
 
 static inline void vpuCopy(void *dst, const void *src, size_t n) {
-    volatile uint8_t *d = static_cast<volatile uint8_t *>(dst);
-    const volatile uint8_t *s = static_cast<const volatile uint8_t *>(src);
-    for (size_t i = 0u; i < n; ++i) {
+    uint8_t *db = static_cast<uint8_t *>(dst);
+    const uint8_t *sb = static_cast<const uint8_t *>(src);
+    volatile uint8_t *d = db;
+    const volatile uint8_t *s = sb;
+    size_t i = 0u;
+    if (((reinterpret_cast<uintptr_t>(db) ^ reinterpret_cast<uintptr_t>(sb)) & 7u) == 0u) {
+        while (i < n && ((reinterpret_cast<uintptr_t>(db + i) & 7u) != 0u)) {
+            d[i] = s[i];
+            ++i;
+        }
+        while ((n - i) >= 8u) {
+            *reinterpret_cast<volatile uint64_t *>(db + i) =
+                *reinterpret_cast<const volatile uint64_t *>(sb + i);
+            i += 8u;
+        }
+    }
+    while (i < n) {
         d[i] = s[i];
+        ++i;
     }
 }
 

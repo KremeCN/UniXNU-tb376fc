@@ -5,6 +5,10 @@
  */
 #include "Tb376fcVpuInternal.h"
 
+#if !defined(KERNEL) && !defined(XNU_KERNEL_PRIVATE) && !defined(MACH_KERNEL_PRIVATE)
+#include <string.h>
+#endif
+
 using namespace tb376fc_vpu_detail;
 
 extern "C" {
@@ -414,15 +418,27 @@ int tb376fc_iris_vpu_copy_nv12_to_420v_planes(
 
     const uint8_t *srcY = src_buf + src_y_offset;
     for (uint32_t y = 0u; y < height; ++y) {
+#if !defined(KERNEL) && !defined(XNU_KERNEL_PRIVATE) && !defined(MACH_KERNEL_PRIVATE)
+        memcpy(dst_y + static_cast<size_t>(y) * dst_y_stride,
+               srcY + static_cast<size_t>(y) * src_y_stride,
+               static_cast<size_t>(width));
+#else
         vpuCopy(dst_y + static_cast<size_t>(y) * dst_y_stride,
                 srcY + static_cast<size_t>(y) * src_y_stride,
                 static_cast<size_t>(width));
+#endif
     }
     const uint8_t *srcUv = src_buf + src_uv_offset;
     for (uint32_t y = 0u; y < uvRows; ++y) {
+#if !defined(KERNEL) && !defined(XNU_KERNEL_PRIVATE) && !defined(MACH_KERNEL_PRIVATE)
+        memcpy(dst_uv + static_cast<size_t>(y) * dst_uv_stride,
+               srcUv + static_cast<size_t>(y) * src_uv_stride,
+               static_cast<size_t>(width));
+#else
         vpuCopy(dst_uv + static_cast<size_t>(y) * dst_uv_stride,
                 srcUv + static_cast<size_t>(y) * src_uv_stride,
                 static_cast<size_t>(width));
+#endif
     }
     return TB376FC_VPU_OK;
 }
@@ -490,6 +506,12 @@ bool tb376fc_iris_vpu_sandbox_grant_allows_proc(
         at += len + ((at[len] == ',') ? 1u : 0u);
     }
     return false;
+}
+
+const char *tb376fc_iris_vpu_select_sandbox_grant_list(uint32_t e2e_probe_mode) {
+    return (e2e_probe_mode != 0u)
+        ? TB376FC_VPU_SANDBOX_GRANT_PROCESSES_VERIFY
+        : TB376FC_VPU_SANDBOX_GRANT_PROCESSES;
 }
 
 }  // extern "C"

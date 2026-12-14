@@ -64,25 +64,35 @@ extern "C" {
 #define TB376FC_VPU_FORBID2_END                UINT64_C(0x0000000a00000000)
 #define TB376FC_VPU_PA_36BIT_LIMIT             UINT64_C(0x0000001000000000)
 
-/* VIDEO_CC@0x0aaf0000 registers (verified from running.dts & videocc-tuna.ko) */
-#define TB376FC_VPU_VCC_PLL0_BASE              UINT32_C(0x0000)
-#define TB376FC_VPU_VCC_PLL0_L_VAL             UINT32_C(0x0004)
-#define TB376FC_VPU_VCC_PLL0_CAL_L_VAL         UINT32_C(0x0008)
-#define TB376FC_VPU_VCC_PLL0_USER_CTL          UINT32_C(0x000c)
-#define TB376FC_VPU_VCC_PLL0_USER_CTL_U        UINT32_C(0x0010)
-#define TB376FC_VPU_VCC_PLL0_CONFIG_CTL        UINT32_C(0x0018)
-#define TB376FC_VPU_VCC_PLL0_CONFIG_CTL_U      UINT32_C(0x001c)
-#define TB376FC_VPU_VCC_PLL0_CONFIG_CTL_U1     UINT32_C(0x0020)
-#define TB376FC_VPU_VCC_PLL0_TEST_CTL_U1       UINT32_C(0x002c)
-#define TB376FC_VPU_VCC_PLL0_OPMODE            UINT32_C(0x0038)
-#define TB376FC_VPU_VCC_PLL0_STATUS            UINT32_C(0x003c)
-#define TB376FC_VPU_VCC_PLL0_L_576MHZ          UINT32_C(0x1e)      /* 30 * 19.2 MHz */
-#define TB376FC_VPU_VCC_PLL0_CAL_L_VAL_576     UINT32_C(0x44)
+/* VIDEO_CC@0x0aaf0000 Lucid Evo PLL0 registers (verified from clk-qcom.ko & videocc-tuna.ko) */
+#define TB376FC_VPU_VCC_PLL0_BASE              UINT32_C(0x0000) /* PLL_MODE */
+#define TB376FC_VPU_VCC_PLL0_OPMODE            UINT32_C(0x0004)
+#define TB376FC_VPU_VCC_PLL0_STATE             UINT32_C(0x0008)
+#define TB376FC_VPU_VCC_PLL0_STATUS            UINT32_C(0x000c)
+#define TB376FC_VPU_VCC_PLL0_L_VAL             UINT32_C(0x0010)
+#define TB376FC_VPU_VCC_PLL0_ALPHA_VAL         UINT32_C(0x0014)
+#define TB376FC_VPU_VCC_PLL0_USER_CTL          UINT32_C(0x0018)
+#define TB376FC_VPU_VCC_PLL0_USER_CTL_U        UINT32_C(0x001c)
+#define TB376FC_VPU_VCC_PLL0_CONFIG_CTL        UINT32_C(0x0020)
+#define TB376FC_VPU_VCC_PLL0_CONFIG_CTL_U      UINT32_C(0x0024)
+#define TB376FC_VPU_VCC_PLL0_CONFIG_CTL_U1     UINT32_C(0x0028)
+#define TB376FC_VPU_VCC_PLL0_TEST_CTL          UINT32_C(0x002c)
+#define TB376FC_VPU_VCC_PLL0_TEST_CTL_U        UINT32_C(0x0030)
+#define TB376FC_VPU_VCC_PLL0_TEST_CTL_U1       UINT32_C(0x0034)
+#define TB376FC_VPU_VCC_PLL0_TEST_CTL_U2       UINT32_C(0x0038)
+#define TB376FC_VPU_VCC_PLL0_L_576MHZ          UINT32_C(0x4444001e) /* ringosc=0x44 | cal=0x44 | L=0x1e (576 MHz) */
+#define TB376FC_VPU_VCC_PLL0_USER_CTL_VAL      UINT32_C(0x00000007) /* PLLOUT_MAIN | EVEN | ODD */
 #define TB376FC_VPU_VCC_PLL0_USER_CTL_U_VAL    UINT32_C(0x00000005)
-#define TB376FC_VPU_VCC_PLL0_TEST_CTL_U1_VAL   UINT32_C(0x00000003)
 #define TB376FC_VPU_VCC_PLL0_CFG_CTL_VAL       UINT32_C(0x20485699)
 #define TB376FC_VPU_VCC_PLL0_CFG_CTL_U_VAL     UINT32_C(0x00182261)
 #define TB376FC_VPU_VCC_PLL0_CFG_CTL_U1_VAL    UINT32_C(0x82aa299c)
+#define TB376FC_VPU_VCC_PLL0_TEST_CTL_VAL      UINT32_C(0x00000000)
+#define TB376FC_VPU_VCC_PLL0_TEST_CTL_U_VAL    UINT32_C(0x00000003)
+#define TB376FC_VPU_VCC_PLL0_TEST_CTL_U1_VAL   UINT32_C(0x00009000)
+#define TB376FC_VPU_VCC_PLL0_TEST_CTL_U2_VAL   UINT32_C(0x00000034)
+#define TB376FC_VPU_VCC_PLL0_MODE_OUTCTRL      UINT32_C(0x00000001)
+#define TB376FC_VPU_VCC_PLL0_MODE_RESET_N      UINT32_C(0x00000004)
+#define TB376FC_VPU_VCC_PLL0_MODE_LOCK_DET     UINT32_C(0x80000000)
 
 #define TB376FC_VPU_VCC_MVS0_CMD_RCGR          UINT32_C(0x8000)
 #define TB376FC_VPU_VCC_MVS0_CFG_RCGR          UINT32_C(0x8004)
@@ -108,7 +118,9 @@ extern "C" {
 
 #define TB376FC_VPU_GDSCR_SW_COLLAPSE          UINT32_C(0x00000001)
 #define TB376FC_VPU_GDSCR_HW_CONTROL           UINT32_C(0x00000002)
+#define TB376FC_VPU_GDSCR_RETAIN_FF_ENABLE     UINT32_C(0x00000800)
 #define TB376FC_VPU_GDSCR_PWR_ON_MASK          UINT32_C(0x80000000)
+#define TB376FC_VPU_BCR_BLK_ARES               UINT32_C(0x00000001)
 #define TB376FC_VPU_CBCR_CLK_ENABLE            UINT32_C(0x00000001)
 #define TB376FC_VPU_CBCR_ARES_BIT              UINT32_C(0x00000004)
 #define TB376FC_VPU_CBCR_CLK_OFF_MASK          UINT32_C(0x80000000)
@@ -119,6 +131,13 @@ extern "C" {
 #define TB376FC_VPU_REG_PRESET_10830           UINT32_C(0x00010830) /* tuna_reg_preset_table: 0x33332211 */
 #define TB376FC_VPU_REG_PRESET_10834           UINT32_C(0x00010834) /* tuna_reg_preset_table: 0x44444444 */
 #define TB376FC_VPU_REG_PRESET_10838           UINT32_C(0x00010838) /* tuna_reg_preset_table: 0x00001011 */
+#define TB376FC_VPU_REG_NOC_ERR_LOG_0          UINT32_C(0x00013240) /* Tuna NoC error logger enable: 1 */
+#define TB376FC_VPU_REG_NOC_SB_IDLE_0          UINT32_C(0x00013300) /* Tuna NoC sideband idle: bit 15 */
+#define TB376FC_VPU_REG_NOC_SB_IDLE_1          UINT32_C(0x00013304) /* Tuna NoC sideband idle: bit 11 */
+#define TB376FC_VPU_REG_NOC_SB_IDLE_2          UINT32_C(0x0001330c) /* Tuna NoC sideband idle: bit 23 */
+#define TB376FC_VPU_REG_NOC_SB_IDLE_3          UINT32_C(0x00013310) /* Tuna NoC sideband idle: bit 13 */
+#define TB376FC_VPU_REG_NOC_ERR_LOG_1          UINT32_C(0x00013508) /* Tuna NoC error logger cfg: 3 */
+#define TB376FC_VPU_REG_NOC_ERR_LOG_2          UINT32_C(0x00013518) /* Tuna NoC error logger cfg: 1 */
 #define TB376FC_VPU_REG_CPU_CS_A2HSOFTINTCLR   UINT32_C(0x000a001c)
 #define TB376FC_VPU_REG_HFI_MMAP_ADDR          UINT32_C(0x000a0024) /* device region base IOVA 0xffade000 */
 #define TB376FC_VPU_REG_HFI_MMAP_SIZE          UINT32_C(0x000a0028) /* device region span 0x3000 */
@@ -126,8 +145,8 @@ extern "C" {
 #define TB376FC_VPU_REG_CPU_CS_SCIACMDARG1     UINT32_C(0x000a004c) /* HFI_CTRL_STATUS */
 #define TB376FC_VPU_REG_HFI_QTBL_INFO          UINT32_C(0x000a0050)
 #define TB376FC_VPU_REG_HFI_QTBL_ADDR          UINT32_C(0x000a0054)
-#define TB376FC_VPU_REG_HFI_FW_BOOT_ARG        UINT32_C(0x000a005c)
-#define TB376FC_VPU_REG_HFI_SFR_ADDR           UINT32_C(0x000a0060)
+#define TB376FC_VPU_REG_HFI_SFR_ADDR           UINT32_C(0x000a005c) /* __boot_firmware_iris33 0x12874 */
+#define TB376FC_VPU_REG_HFI_MMAP_BUF_ADDR      UINT32_C(0x000a0060) /* __boot_firmware_iris33 0x128ec (0 on Tuna) */
 #define TB376FC_VPU_REG_HFI_UC_REGION_ADDR     UINT32_C(0x000a0064)
 #define TB376FC_VPU_REG_HFI_UC_REGION_SIZE     UINT32_C(0x000a0068)
 #define TB376FC_VPU_REG_CPU_CS_SYNC_RST        UINT32_C(0x000a013c) /* tuna_reg_preset_table: 0x00000099 */
@@ -309,6 +328,9 @@ typedef enum Tb376fcVpuWorkMode {
 #define TB376FC_VPU_HFI_PROP_WORK_MODE         UINT32_C(0x0300010a) /* HFI_PROP_STAGE (cap 0x2b: 2) */
 #define TB376FC_VPU_HFI_PROP_WORK_ROUTE        UINT32_C(0x0300010b) /* HFI_PROP_PIPE  (cap 0x98: 2) */
 #define TB376FC_VPU_HFI_PROP_CONCEAL_COLOR_8B  UINT32_C(0x0300010d) /* CAP 0x8f: 0x08020010 */
+#define TB376FC_VPU_HFI_PROP_BIT_DEPTH         UINT32_C(0x0300010f) /* CAP 0x9c: msm_vdec_set_bit_depth@0x25a40 */
+#define TB376FC_VPU_HFI_BIT_DEPTH_8B           UINT32_C(0x00080008) /* 8-bit luma | 8-bit chroma */
+#define TB376FC_VPU_HFI_BIT_DEPTH_10B          UINT32_C(0x000a000a) /* 10-bit luma | 10-bit chroma */
 #define TB376FC_VPU_HFI_PROP_FW_MIN_COUNT      UINT32_C(0x03000120) /* HFI_PROP_CODED_FRAMES (cap 0x9b) */
 #define TB376FC_VPU_HFI_PROP_BUF_HOST_MAX_CNT  UINT32_C(0x03000123) /* CAP 0x31/0x32: 64 */
 #define TB376FC_VPU_HFI_PROP_BUF_COUNT_ACTUAL  UINT32_C(0x03000124)
@@ -316,22 +338,24 @@ typedef enum Tb376fcVpuWorkMode {
 #define TB376FC_VPU_HFI_PROP_PSC_127           UINT32_C(0x03000127) /* MAX_NUM_REORDER_FRAMES (cap 0x9a) */
 #define TB376FC_VPU_HFI_PROP_PSC_128           UINT32_C(0x03000128) /* POC (cap 0x99) */
 #define TB376FC_VPU_HFI_PROP_PSC_155           UINT32_C(0x03000155) /* COLORSPACE (packed32 0x35020202) */
+#define TB376FC_VPU_HFI_PROP_DECODE_ORDER      UINT32_C(0x0300015b) /* HFI_PROP_DECODE_ORDER_OUTPUT (vpu30_2v.mbn 0x14a438) */
 #define TB376FC_VPU_HFI_PROP_DEC_DEFAULT_HDR   UINT32_C(0x03000168) /* CAP 0xa0: default 0 */
 #define TB376FC_VPU_HFI_PROP_RAP_FRAME         UINT32_C(0x03000169) /* CAP 0xa1: default 1 */
 #define TB376FC_VPU_HFI_PROP_SEQ_CHG_AT_SYNC   UINT32_C(0x03000177) /* CAP 0xa2: default 1 */
 #define TB376FC_VPU_HFI_PROP_COMV_BUF_COUNT    UINT32_C(0x03000193) /* verified msm_vdec_set_num_comv 0x216a8 */
 
-/* Qualcomm Iris 3.3 HFI v4 Codec Profile / Level / Tier Enums */
+/* Qualcomm Iris 3.3 HFI v4 Codec Profile / Level / Tier Enums (verified instance_cap_data_tuna_v0) */
 #define TB376FC_VPU_HFI_H264_PROFILE_HIGH      UINT32_C(4)
 #define TB376FC_VPU_HFI_H264_LEVEL_6           UINT32_C(0x11)
-#define TB376FC_VPU_HFI_HEVC_PROFILE_MAIN      UINT32_C(1)
+#define TB376FC_VPU_HFI_HEVC_PROFILE_MAIN      UINT32_C(0)  /* cap 0x3a codec=0x0a: 0=Main, 1=MainStill, 2=Main10 */
+#define TB376FC_VPU_HFI_HEVC_PROFILE_MAIN_STILL UINT32_C(1)
 #define TB376FC_VPU_HFI_HEVC_PROFILE_MAIN10    UINT32_C(2)
-#define TB376FC_VPU_HFI_HEVC_LEVEL_6           UINT32_C(11)
+#define TB376FC_VPU_HFI_HEVC_LEVEL_6           UINT32_C(10) /* cap 0x8a codec=0x0a: max=0xa (Level 6.0) */
 #define TB376FC_VPU_HFI_HEVC_TIER_HIGH         UINT32_C(1)
-#define TB376FC_VPU_HFI_VP9_PROFILE_P0         UINT32_C(1)
-#define TB376FC_VPU_HFI_VP9_LEVEL_6            UINT32_C(11)
-#define TB376FC_VPU_HFI_AV1_PROFILE_MAIN       UINT32_C(1)
-#define TB376FC_VPU_HFI_AV1_LEVEL_6_0          UINT32_C(16)
+#define TB376FC_VPU_HFI_VP9_PROFILE_P0         UINT32_C(0)  /* cap 0x3a codec=0x04: 0=P0, 2=P2 */
+#define TB376FC_VPU_HFI_VP9_LEVEL_6            UINT32_C(9)  /* cap 0x8a codec=0x04: max=0x9 */
+#define TB376FC_VPU_HFI_AV1_PROFILE_MAIN       UINT32_C(0)  /* cap 0x3a codec=0x10: 0=Main */
+#define TB376FC_VPU_HFI_AV1_LEVEL_6_0          UINT32_C(13) /* cap 0x8a codec=0x10: max=0xd */
 #define TB376FC_VPU_HFI_AV1_TIER_HIGH          UINT32_C(1)
 
 /* SessionConfig.reserved bitflags (zero-defaulted for backward compatibility) */
@@ -387,7 +411,8 @@ typedef enum Tb376fcVpuWorkMode {
 #define TB376FC_VPU_HFI_BUF_NON_COMV           UINT32_C(11)
 #define TB376FC_VPU_HFI_BUF_PERSIST            UINT32_C(12)
 #define TB376FC_VPU_HFI_BUF_VPSS               UINT32_C(13)
-#define TB376FC_VPU_SCRATCH_MIN_BYTES          UINT32_C(10485760) /* 10 MiB: BIN(6M)+COMV(1M)+NON_COMV(512K)+LINE(512K)+PERSIST(2M) */
+#define TB376FC_VPU_SCRATCH_MIN_BYTES          UINT32_C(10485760) /* 10 MiB legacy floor (<= 720p H.264/HEVC) */
+#define TB376FC_VPU_SCRATCH_MAX_BYTES          UINT32_C(100663296) /* 96 MiB dynamic cap (covers 4K H.264/HEVC) */
 #define TB376FC_VPU_SCRATCH_WITH_DPB_BYTES     UINT32_C(12582912) /* +2 MiB (4x 512 KiB DPB for linear NV12) */
 
 #define TB376FC_VPU_HFI_BUF_FLAG_EOS           UINT32_C(0x00000001) /* Public API flag -> wire 0x10 */
@@ -397,6 +422,8 @@ typedef enum Tb376fcVpuWorkMode {
 #define TB376FC_VPU_HFI_BUF_FLAG_KEYFRAME      UINT32_C(0x00000100)
 #define TB376FC_VPU_HFI_BUF_FLAG_CB_NON_SECURE UINT32_C(0x00000200) /* SID 0x1940 (.rodata+0x1d2c4[0]) */
 #define TB376FC_VPU_HFI_BUF_FLAG_CB_NON_SEC_PXL UINT32_C(0x00002000) /* SID 0x1947 (.rodata+0x1d2c4[1]) */
+#define TB376FC_VPU_HFI_BUF_FLAG_PSC_LAST      UINT32_C(0x10000000) /* HFI_BUF_FW_FLAG_PSC_LAST (vpu30_2v.mbn 0x04d819) */
+#define TB376FC_VPU_HFI_BUF_FLAG_FW_LAST       UINT32_C(0x20000000) /* HFI_BUF_FW_FLAG_LAST (vpu30_2v.mbn 0x04d803) */
 
 /* 32-byte HFI Queue Table Header */
 typedef struct Tb376fcVpuHfiQtblHeader {
@@ -472,12 +499,18 @@ typedef struct Tb376fcVpuHfiParsedMsg {
     uint32_t primary_port;
     uint32_t primary_packet_id;
     bool has_psc_event;
+    bool has_psc_crop;
     bool has_buffer_done;
+    bool has_bs_done;
     bool has_error;
     bool has_drain_done;
     uint32_t error_code;
     uint32_t psc_width;
     uint32_t psc_height;
+    uint32_t psc_crop_left;
+    uint32_t psc_crop_top;
+    uint32_t psc_crop_right;
+    uint32_t psc_crop_bottom;
     uint32_t psc_min_out_bufs;
     uint32_t psc_color_format;
     Tb376fcVpuHfiBuffer done_buf;
@@ -655,6 +688,22 @@ typedef struct Tb376fcVpu420vPlaneDesc {
     bool strict_venus_stride;
 } Tb376fcVpu420vPlaneDesc;
 
+/* Dynamic Iris 3.3 Internal Scratch Sub-Buffer Layout (4 KiB-aligned offsets) */
+typedef struct Tb376fcVpuScratchLayout {
+    uint32_t bin_offset;
+    uint32_t bin_bytes;
+    uint32_t comv_offset;
+    uint32_t comv_bytes;
+    uint32_t non_comv_offset;
+    uint32_t non_comv_bytes;
+    uint32_t line_offset;
+    uint32_t line_bytes;
+    uint32_t persist_offset;
+    uint32_t persist_bytes;
+    uint32_t comv_count;
+    uint32_t total_bytes;
+} Tb376fcVpuScratchLayout;
+
 /* Active Decode Session State */
 typedef struct Tb376fcVpuSession {
     bool active;
@@ -663,6 +712,10 @@ typedef struct Tb376fcVpuSession {
     uint32_t codec;
     uint32_t width;
     uint32_t height;
+    uint32_t display_width;
+    uint32_t display_height;
+    uint32_t crop_left;
+    uint32_t crop_top;
     uint32_t color_format;
     uint32_t work_mode;
     uint32_t min_out_bufs;
@@ -670,9 +723,19 @@ typedef struct Tb376fcVpuSession {
     uint32_t psc_events;
     uint32_t buf_index_seq;
     uint32_t dpb_next_base_index;
+    uint32_t dpb_slot_count;
     uint32_t dpb_slot_bytes;
+    uint32_t scratch_bytes;
+    uint32_t comv_count;
+    uint32_t buffered_returns;
     uint32_t profile_flags;
     uint64_t scratch_iova;
+    uint64_t dpb0_iova;
+    uint64_t raw_iova;
+    uint64_t raw_pa;
+    uint32_t raw_bytes;
+    bool raw_inflight;
+    bool drain_active;
     bool started;
     Tb376fcVpu420vLayout layout;
 } Tb376fcVpuSession;
@@ -711,10 +774,16 @@ typedef struct Tb376fcVpuController {
     uint32_t last_raw_offset;
     uint32_t last_raw_flags;
     uint32_t last_decode_msgs;
+    uint32_t last_decode_saw_eos;
+    uint64_t last_nal_iova;
+    uint64_t last_out_iova;
+    uint64_t last_scr_iova;
+    uint64_t last_dpb0_iova;
     uint64_t scratch_pa;
     uint64_t scratch_iova;
     uint64_t dpb_iova;
     uint32_t scratch_bytes;
+    uint32_t scratch_mapped_bytes;
     bool dma_quiesce_required;
     uint64_t stuck_out_iova;
     uint32_t stuck_out_bytes;
@@ -743,10 +812,16 @@ typedef struct Tb376fcVpuFwUploadState {
     "PhotosUIService,PhotosViewServic,Camera,TV,AppleTV,QuickLookSatelli," \
     "Preview,FaceTime,PhotoBooth,Photo Booth,mediaanalysisd"
 
+/* Verify-only grant extension enabled ONLY when tb376fc-e2e-probe != 0 (forbidden in prod) */
+#define TB376FC_VPU_SANDBOX_GRANT_PROCESSES_VERIFY \
+    TB376FC_VPU_SANDBOX_GRANT_PROCESSES ",vpu_vt_probe,tb376fc-e2e-probe,mtmergeprops"
+
 /* IOUserClient clientMemoryForType() memory types & bitstream input limits */
 #define TB376FC_VPU_UC_MEM_TYPE_OUTPUT         UINT32_C(1)
 #define TB376FC_VPU_NAL_DMA_MIN_BYTES          UINT32_C(524288)  /* 512 KiB initial staging */
 #define TB376FC_VPU_MAX_NAL_BYTES              UINT32_C(2097152) /* 2 MiB max single AU */
+#define TB376FC_VPU_STREAM_RAW_SETTLE_POLLS    UINT32_C(1000)    /* 50 ms post-BS settle (50 us/poll) */
+#define TB376FC_VPU_FIRST_FRAME_SETTLE_POLLS   UINT32_C(2000)    /* 100 ms first-frame/PSC post-BS settle */
 
 typedef enum Tb376fcVpuUcSelector {
     TB376FC_VPU_UC_GET_CAPS_AND_STATUS = 0,
@@ -1014,6 +1089,15 @@ int tb376fc_iris_vpu_hfi_build_subscribe_mode(
     uint32_t packet_id,
     uint32_t port,
     uint32_t mode);
+int tb376fc_iris_vpu_hfi_build_subscribe_mode_for_codec(
+    void *buf,
+    uint32_t cap,
+    uint32_t session_id,
+    uint32_t header_id,
+    uint32_t packet_id,
+    uint32_t codec,
+    uint32_t port,
+    uint32_t mode);
 int tb376fc_iris_vpu_hfi_build_session_cmd(
     void *buf,
     uint32_t cap,
@@ -1103,9 +1187,16 @@ bool tb376fc_iris_vpu_420v_is_zerocopy_compatible(
 bool tb376fc_iris_vpu_sandbox_grant_allows_proc(
     const char *grant_list,
     const char *proc_name);
+const char *tb376fc_iris_vpu_select_sandbox_grant_list(uint32_t e2e_probe_mode);
 
 /* Master Iris 3.3 controller lifecycle */
 void tb376fc_iris_vpu_ctrl_set_scratch_ops(const Tb376fcVpuScratchOps *ops);
+int tb376fc_iris_vpu_calc_scratch_layout(
+    uint32_t codec,
+    uint32_t width,
+    uint32_t height,
+    uint32_t comv_count,
+    Tb376fcVpuScratchLayout *out_layout);
 int tb376fc_iris_vpu_resolve_hfi_profile_level(
     uint32_t codec,
     uint32_t profile_flags,
@@ -1147,6 +1238,13 @@ int tb376fc_iris_vpu_ctrl_decode_frame(
     uint32_t out_bytes,
     uint64_t pts_ns,
     uint32_t in_flags,
+    Tb376fcVpuDecodeResult *out_res);
+int tb376fc_iris_vpu_ctrl_drain_frame(
+    Tb376fcVpuController *ctrl,
+    uint32_t session_id,
+    uint8_t *out_va,
+    uint64_t out_pa,
+    uint32_t out_bytes,
     Tb376fcVpuDecodeResult *out_res);
 int tb376fc_iris_vpu_ctrl_drain_destroy_session(
     Tb376fcVpuController *ctrl,
