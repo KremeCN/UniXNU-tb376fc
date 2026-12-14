@@ -1,23 +1,21 @@
 From: KremeCN and UniXNU-tb376fc Contributors
-Subject: [PATCH] Turnip: emit PRF1 RP stats, 19.2 MHz spans, causal CB-fence binds, and IR3 shader meta via KMD 0x7104
+Subject: [PATCH] turnip/darwin: emit PerfTrace render-pass stats, V2 GPU spans, static shader meta & Lean pause
 
-Probes KMD selector 0x7104 once at dw_open_connection() and exports
-tu_darwin_perf_trace_enabled(), tu_darwin_perf_emit_batch(),
-tu_darwin_last_submitted_fence(), and tu_darwin_perf_set_tls_metal_cb() over
-the process's existing AGXAccelerator connection. When disabled (production),
-executes zero BO allocations, zero extra GPU packets, zero syscalls, zero
-locks, and zero timestamps on any hot path. When enabled (diagnostic mode):
-  - Emits per-CB aggregated RENDER_PASS_STATS (15) and per-render-pass 19.2 MHz
-    hardware GPU timestamp spans RENDER_PASS_GPU_SPAN (18) stamped with
-    A8xx-safe CP_EVENT_WRITE7 RB_DONE_TS (EV_WRITE_ALWAYSON) into a single
-    lazily allocated 64 KiB BO (4096 x 16 B slots), reaped outside submit_mutex
-    with threshold + per-CB heaviest fallback ring-budget protection.
-  - Stamps each VkCommandBuffer with the active Metal CB ID from TLS during
-    command recording and emits exact causal METAL_CB_FENCE_BIND (20) records
-    strictly after darwin_queue_submit() returns the KMD submit fence.
-  - Exports one-time per-unique-sig12 IR3 fragment shader and render-target
-    metadata via SHADER_META (21), deduplicated with an atomic 4096-bit bitmap.
+When KMD PerfTrace (selector 0x7104) is enabled in FULL mode at device open,
+Turnip aggregates per-command-buffer render-pass telemetry (EVT_RENDER_PASS_STATS,
+type 15), emits lazy 19.2 MHz GPU render-pass spans (EVT_RENDER_PASS_GPU_SPAN,
+type 18) with RP_FLAG_PASS_FLAGS_V2 (0x8000) carrying exact per-pass LOAD/STORE
+(including SYSMEM) and UBWC/BLEND/DEPTH flags, binds causal Metal CB IDs to KMD
+fences (EVT_METAL_CB_FENCE_BIND, type 20), and emits static-only V2 shader IR3
+metadata (EVT_SHADER_META, type 21, STATIC_V2 = 0x0080) deduplicated by full
+32-bit shader hash with O(1) capture_gen24 invalidation across consecutive
+captures. When KMD switches to OFF or LEAN (status bit 0 = 0), Turnip pauses all
+BO allocations, GPU timestamp writes, draws/pass tracking, and 0x7104 traps until
+a 250 ms heartbeat (tu_darwin_perf_probe_live()) observes FULL resume. When
+disabled at boot (production), adds zero BOs, zero GPU packets, zero syscalls,
+and zero locks on hot paths.
 
+---
 diff --git a/src/freedreno/vulkan/tu_clear_blit.cc b/src/freedreno/vulkan/tu_clear_blit.cc
 index 0215581..b9b1e3f 100644
 --- a/src/freedreno/vulkan/tu_clear_blit.cc
@@ -103,7 +101,7 @@ index 0215581..b9b1e3f 100644
     VK_FROM_HANDLE(tu_image, dst_image, pResolveImageInfo->dstImage);
     const struct blit_ops *ops = &r2d_ops<CHIP>;
 diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
-index 9145e97..0874fea 100644
+index 9145e97..4cc05af 100644
 --- a/src/freedreno/vulkan/tu_cmd_buffer.cc
 +++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
 @@ -31,6 +31,17 @@
@@ -115,7 +113,7 @@ index 9145e97..0874fea 100644
 +#include "tu_perf_rp_span.h"
 +extern "C" __attribute__((visibility("default"))) int
 +tu_darwin_perf_emit_batch(const void *events, uint32_t count);
-+extern "C" bool tu_darwin_perf_shader_sig_claim(uint16_t sig12);
++extern "C" bool tu_darwin_perf_shader_hash_claim(uint32_t full_hash32);
 +extern "C" void tu_darwin_perf_rp_append(uintptr_t cmd_key, const void *ev32);
 +extern "C" void tu_darwin_perf_rp_discard(uintptr_t cmd_key);
 +extern "C" uint64_t tu_darwin_perf_rp_gpu_alloc(struct tu_device *dev, uintptr_t cmd_key,
@@ -139,22 +137,20 @@ index 9145e97..0874fea 100644
  
     p_atomic_inc(&tu_render_pass_cost_counts[TU_RP_STAT_PASSES_TOTAL]);
     if (!sysmem) {
-@@ -4668,6 +4679,144 @@ tu_note_render_pass_cost(struct tu_cmd_buffer *cmd, bool sysmem)
+@@ -4668,6 +4679,156 @@ tu_note_render_pass_cost(struct tu_cmd_buffer *cmd, bool sysmem)
     const uint64_t est_bytes = tu_gmem_policy_estimate_pass_dram_bytes(&cost_in);
     if (est_bytes)
        p_atomic_add(&tu_render_pass_cost_counts[TU_RP_STAT_EST_DRAM_BYTES], est_bytes);
 +
 +   uint64_t perf_ts_iova = 0ull;
 +#ifdef __APPLE__
-+   if (__builtin_expect(tu_darwin_perf_trace_enabled() != 0u, 0)) {
++   if (__builtin_expect(tu_darwin_perf_is_live() != 0u, 0)) {
 +      const VkExtent2D ext = cmd->state.render_areas[0].extent;
 +      uint16_t rp_flags = sysmem ? TU_PERF_RP_FLAG_SYSMEM : TU_PERF_RP_FLAG_GMEM;
-+      if (!sysmem) {
-+         if (loads_cnt > 0u)
-+            rp_flags |= TU_PERF_RP_FLAG_LOAD;
-+         if (stores_cnt > 0u)
-+            rp_flags |= TU_PERF_RP_FLAG_STORE;
-+      }
++      if (loads_cnt > 0u)
++         rp_flags |= TU_PERF_RP_FLAG_LOAD;
++      if (stores_cnt > 0u)
++         rp_flags |= TU_PERF_RP_FLAG_STORE;
 +      uint32_t color_fmt = 0u;
 +      bool color0_ubwc = false;
 +      if (pass->subpass_count > 0u) {
@@ -178,6 +174,25 @@ index 9145e97..0874fea 100644
 +            break;
 +         }
 +      }
++      bool blend_en = (cmd->tb_perf_fs_blend_en != 0u);
++      if (!cmd->tb_perf_fs_meta_valid) {
++         if (BITSET_TEST(cmd->vk.dynamic_graphics_state.set,
++                         MESA_VK_DYNAMIC_CB_BLEND_ENABLES)) {
++            const uint32_t cb_cnt = cmd->vk.dynamic_graphics_state.cb.attachment_count;
++            if (cb_cnt > 0u) {
++               for (uint32_t bi = 0u; bi < cb_cnt && bi < MESA_VK_MAX_COLOR_ATTACHMENTS; ++bi) {
++                  if (cmd->vk.dynamic_graphics_state.cb.attachments[bi].blend_enable) {
++                     blend_en = true;
++                     break;
++                  }
++               }
++            } else {
++               blend_en = cmd->vk.dynamic_graphics_state.cb.attachments[0].blend_enable;
++            }
++         } else if (cmd->state.pipeline_blend_lrz) {
++            blend_en = (cmd->state.lrz_blend_status == TU_LRZ_BLEND_READS_DEST_OR_PARTIAL_WRITE);
++         }
++      }
 +      const uint32_t w16 = ext.width > 0xFFFFu ? 0xFFFFu : ext.width;
 +      const uint32_t h16 = ext.height > 0xFFFFu ? 0xFFFFu : ext.height;
 +      const uint32_t draws16 =
@@ -189,7 +204,7 @@ index 9145e97..0874fea 100644
 +      rp_ev.ts_ticks = mach_absolute_time();
 +      rp_ev.pid = 0u;
 +      rp_ev.type = TU_PERF_EVT_RENDER_PASS_STATS;
-+      rp_ev.cpu_flags = rp_flags;
++      rp_ev.cpu_flags = (uint16_t)(rp_flags & TU_PERF_RP_FLAG_MASK);
 +      rp_ev.arg0 = (w16 << 16u) | h16;
 +      rp_ev.arg1 = (cmd->state.total_renderpasses & 0xFFFFu) | ((color_fmt & 0xFFFFu) << 16u);
 +      rp_ev.aux = (uint64_t)draws16 | ((uint64_t)tiles16 << 16u) | (gmem_b32 << 32u);
@@ -214,23 +229,13 @@ index 9145e97..0874fea 100644
 +         }
 +      }
 +      const uint16_t sig12 = tu_perf_pipeline_sig12(sig_hash);
-+      if (sig12 != 0u && tu_darwin_perf_shader_sig_claim(sig12)) {
++      if (sig_hash != 0u && sig12 != 0u && tu_darwin_perf_shader_hash_claim(sig_hash)) {
 +         struct tu_perf_shader_meta_in sm;
 +         memset(&sm, 0, sizeof(sm));
 +         sm.sig12 = sig12;
-+         sm.color_fmt8 = (uint8_t)(color_fmt & 0xFFu);
++         sm.shader_hash_lo8 = (uint8_t)(sig_hash & 0xFFu);
 +         sm.blake3_hash16 = (uint16_t)(sig_hash >> 16u);
-+         uint16_t sflags = 0u;
-+         if (!sysmem)
-+            sflags |= TU_PERF_SHADER_FLAG_GMEM;
-+         if (has_depth)
-+            sflags |= TU_PERF_SHADER_FLAG_HAS_DEPTH;
-+         if (loads_cnt > 0u)
-+            sflags |= TU_PERF_SHADER_FLAG_LOAD_OP_LOAD;
-+         if (stores_cnt > 0u)
-+            sflags |= TU_PERF_SHADER_FLAG_STORE_OP_STORE;
-+         if (color0_ubwc)
-+            sflags |= TU_PERF_SHADER_FLAG_UBWC_COLOR;
++         sm.flags = TU_PERF_SHADER_FLAG_STATIC_V2;
 +         if (cmd->tb_perf_fs_meta_valid ||
 +             cmd->state.rp.fs_instrs > 0u || cmd->state.rp.fs_hash != 0u) {
 +            sm.fs_instrs = cmd->state.rp.fs_instrs;
@@ -243,8 +248,6 @@ index 9145e97..0874fea 100644
 +               sm.fs_max_half_reg = cmd->tb_perf_fs_max_half_reg;
 +               sm.pvtmem_bytes = cmd->tb_perf_fs_pvtmem;
 +               sm.num_samp = cmd->tb_perf_fs_num_samp;
-+               if (cmd->tb_perf_fs_blend_en)
-+                  sflags |= TU_PERF_SHADER_FLAG_BLEND_EN;
 +            }
 +         } else if (fallback_fs && fallback_fs->variant) {
 +            const struct ir3_shader_variant *fv = fallback_fs->variant;
@@ -260,17 +263,24 @@ index 9145e97..0874fea 100644
 +            sm.pvtmem_bytes = fv->pvtmem_size;
 +            sm.num_samp = (fv->num_samp > 0) ? (uint32_t)fv->num_samp : 0u;
 +         }
-+         sm.flags = sflags;
 +         struct tu_perf_wire_event meta_ev;
 +         tu_perf_pack_shader_meta(rp_ev.ts_ticks, &sm, &meta_ev);
 +         (void)tu_darwin_perf_emit_batch(&meta_ev, 1u);
 +      }
 +
 +      if (!(cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT)) {
++         uint16_t span_flags = (uint16_t)((rp_flags & TU_PERF_RP_FLAG_MASK) |
++                                          TU_PERF_RP_FLAG_PASS_FLAGS_V2);
++         if (color0_ubwc)
++            span_flags |= TU_PERF_RP_FLAG_UBWC_COLOR;
++         if (blend_en)
++            span_flags |= TU_PERF_RP_FLAG_BLEND_EN;
++         if (has_depth)
++            span_flags |= TU_PERF_RP_FLAG_HAS_DEPTH;
 +         const struct tu_perf_rp_gpu_meta gpu_meta = {
 +            .w16 = (uint16_t)w16,
 +            .h16 = (uint16_t)h16,
-+            .rp_flags = (uint16_t)(rp_flags & TU_PERF_RP_FLAG_MASK),
++            .rp_flags = span_flags,
 +            .draws12 = (uint16_t)(cmd->state.rp.drawcall_count > 0xFFFu ? 0xFFFu : cmd->state.rp.drawcall_count),
 +            .pipeline_sig12 = sig12,
 +            .color_fmt8 = (uint8_t)(color_fmt & 0xFFu),
@@ -284,7 +294,7 @@ index 9145e97..0874fea 100644
  }
  
  extern "C" __attribute__((visibility("default"))) void tu_render_pass_cost_stats(uint64_t out[TU_RP_STAT_COUNT]);
-@@ -4690,15 +4839,22 @@ tu_cmd_render(struct tu_cmd_buffer *cmd_buffer,
+@@ -4690,15 +4851,22 @@ tu_cmd_render(struct tu_cmd_buffer *cmd_buffer,
  
     tu_autotune::rp_ctx_t rp_ctx = NULL;
     const bool sysmem = use_sysmem_rendering(cmd_buffer, &rp_ctx, rp_key);
@@ -308,7 +318,7 @@ index 9145e97..0874fea 100644
     if (stamps)
        tu_pass_stamp<CHIP>(&cmd_buffer->cs, stamps + 8);
  }
-@@ -4721,6 +4877,13 @@ static void tu_reset_render_pass(struct tu_cmd_buffer *cmd_buffer)
+@@ -4721,6 +4889,13 @@ static void tu_reset_render_pass(struct tu_cmd_buffer *cmd_buffer)
     cmd_buffer->state.gmem_layout_divisor = 0;
     cmd_buffer->state.renderpass_cb_disabled = false;
     memset(&cmd_buffer->state.rp, 0, sizeof(cmd_buffer->state.rp));
@@ -322,7 +332,7 @@ index 9145e97..0874fea 100644
  
     /* LRZ is not valid next time we use it */
     cmd_buffer->state.lrz.valid = false;
-@@ -4762,6 +4925,14 @@ tu_create_cmd_buffer(struct vk_command_pool *pool,
+@@ -4762,6 +4937,14 @@ tu_create_cmd_buffer(struct vk_command_pool *pool,
     }
  
     cmd_buffer->device = device;
@@ -337,7 +347,7 @@ index 9145e97..0874fea 100644
  
     u_trace_init(&cmd_buffer->trace, &device->trace_context);
     u_trace_init(&cmd_buffer->rp_trace, &device->trace_context);
-@@ -4865,6 +5036,10 @@ tu_cmd_buffer_destroy(struct vk_command_buffer *vk_cmd_buffer)
+@@ -4865,6 +5048,10 @@ tu_cmd_buffer_destroy(struct vk_command_buffer *vk_cmd_buffer)
     util_dynarray_fini(&cmd_buffer->vis_stream_bos);
     util_dynarray_fini(&cmd_buffer->vis_stream_cs_bos);
  
@@ -348,7 +358,7 @@ index 9145e97..0874fea 100644
     vk_command_buffer_finish(&cmd_buffer->vk);
     vk_free(&cmd_buffer->vk.pool->alloc, cmd_buffer);
  }
-@@ -4877,6 +5052,10 @@ tu_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer,
+@@ -4877,6 +5064,10 @@ tu_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer,
        container_of(vk_cmd_buffer, struct tu_cmd_buffer, vk);
  
     VkResult status_check_result = VK_SUCCESS;
@@ -359,7 +369,7 @@ index 9145e97..0874fea 100644
     if (TU_DEBUG_START(CHECK_CMD_BUFFER_STATUS))
        status_check_result = tu_cmd_buffer_status_check_idle(cmd_buffer);
  
-@@ -4935,6 +5114,14 @@ tu_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer,
+@@ -4935,6 +5126,14 @@ tu_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer,
  
     cmd_buffer->vsc_initialized = false;
     cmd_buffer->prev_fsr_is_null = false;
@@ -374,7 +384,7 @@ index 9145e97..0874fea 100644
  
     ralloc_free(cmd_buffer->patchpoints_ctx);
     ralloc_free(cmd_buffer->pre_chain.patchpoints_ctx);
-@@ -5016,6 +5203,14 @@ tu_cmd_buffer_begin(struct tu_cmd_buffer *cmd_buffer,
+@@ -5016,6 +5215,14 @@ tu_cmd_buffer_begin(struct tu_cmd_buffer *cmd_buffer,
     }
  
     tu_cmd_buffer_status_gpu_write(cmd_buffer, TU_CMD_BUFFER_STATUS_ACTIVE);
@@ -389,17 +399,18 @@ index 9145e97..0874fea 100644
  
     return VK_SUCCESS;
  }
-@@ -5028,6 +5223,9 @@ tu_BeginCommandBuffer(VkCommandBuffer commandBuffer,
+@@ -5028,6 +5235,10 @@ tu_BeginCommandBuffer(VkCommandBuffer commandBuffer,
     VkResult result = tu_cmd_buffer_begin(cmd_buffer, pBeginInfo);
     if (result != VK_SUCCESS)
        return result;
 +#ifdef __APPLE__
++   tu_darwin_perf_sync_live_periodic();
 +   tu_darwin_perf_note_cmd_cb(cmd_buffer);
 +#endif
  
     /* setup initial configuration into command buffer */
     if (cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
-@@ -5950,6 +6148,9 @@ VKAPI_ATTR VkResult VKAPI_CALL
+@@ -5950,6 +6161,9 @@ VKAPI_ATTR VkResult VKAPI_CALL
  tu_EndCommandBuffer(VkCommandBuffer commandBuffer)
  {
     VK_FROM_HANDLE(tu_cmd_buffer, cmd_buffer, commandBuffer);
@@ -409,7 +420,7 @@ index 9145e97..0874fea 100644
  
     /* We currently flush CCU at the end of the command buffer, like
      * what the blob does. There's implicit synchronization around every
-@@ -6889,6 +7090,13 @@ tu_append_post_chain(struct tu_cmd_buffer *cmd,
+@@ -6889,6 +7103,13 @@ tu_append_post_chain(struct tu_cmd_buffer *cmd,
  
     TU_CALLX(cmd->device, tu_clone_trace)(cmd, &cmd->draw_cs, &cmd->rp_trace, &secondary->rp_trace);
     cmd->state.rp = secondary->state.rp;
@@ -423,7 +434,7 @@ index 9145e97..0874fea 100644
     util_dynarray_append_dynarray(&cmd->fdm_bin_patchpoints,
                                   &secondary->fdm_bin_patchpoints);
  }
-@@ -6907,6 +7115,16 @@ tu_append_pre_post_chain(struct tu_cmd_buffer *cmd,
+@@ -6907,6 +7128,16 @@ tu_append_pre_post_chain(struct tu_cmd_buffer *cmd,
     tu_cs_add_entries(&cmd->draw_epilogue_cs, &secondary->draw_epilogue_cs);
  
     TU_CALLX(cmd->device, tu_clone_trace)(cmd, &cmd->draw_cs, &cmd->rp_trace, &secondary->rp_trace);
@@ -440,7 +451,7 @@ index 9145e97..0874fea 100644
     tu_render_pass_state_merge(&cmd->state.rp,
                                &secondary->state.rp);
     util_dynarray_append_dynarray(&cmd->fdm_bin_patchpoints,
-@@ -6937,6 +7155,9 @@ tu_CmdExecuteCommands(VkCommandBuffer commandBuffer,
+@@ -6937,6 +7168,9 @@ tu_CmdExecuteCommands(VkCommandBuffer commandBuffer,
                        const VkCommandBuffer *pCmdBuffers)
  {
     VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
@@ -450,7 +461,7 @@ index 9145e97..0874fea 100644
     VkResult result;
  
     assert(commandBufferCount > 0);
-@@ -6989,6 +7210,16 @@ tu_CmdExecuteCommands(VkCommandBuffer commandBuffer,
+@@ -6989,6 +7223,16 @@ tu_CmdExecuteCommands(VkCommandBuffer commandBuffer,
              secondary->state.lrz.color_written_with_z_test;
  
           TU_CALLX(cmd->device, tu_clone_trace)(cmd, &cmd->draw_cs, &cmd->rp_trace, &secondary->rp_trace);
@@ -467,7 +478,7 @@ index 9145e97..0874fea 100644
           tu_render_pass_state_merge(&cmd->state.rp, &secondary->state.rp);
           util_dynarray_append_dynarray(&cmd->fdm_bin_patchpoints,
                                         &secondary->fdm_bin_patchpoints);
-@@ -7584,6 +7815,9 @@ tu_CmdBeginRenderPass2(VkCommandBuffer commandBuffer,
+@@ -7584,6 +7828,9 @@ tu_CmdBeginRenderPass2(VkCommandBuffer commandBuffer,
                         const VkSubpassBeginInfo *pSubpassBeginInfo)
  {
     VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
@@ -477,7 +488,7 @@ index 9145e97..0874fea 100644
  
     if (TU_DEBUG(DYNAMIC)) {
        vk_common_CmdBeginRenderPass2(commandBuffer, pRenderPassBegin,
-@@ -7688,6 +7922,9 @@ tu_CmdBeginRendering(VkCommandBuffer commandBuffer,
+@@ -7688,6 +7935,9 @@ tu_CmdBeginRendering(VkCommandBuffer commandBuffer,
                       const VkRenderingInfo *pRenderingInfo)
  {
     VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
@@ -487,19 +498,19 @@ index 9145e97..0874fea 100644
  
     tu_setup_dynamic_render_pass(cmd, pRenderingInfo);
     tu_setup_dynamic_framebuffer(cmd, pRenderingInfo);
-@@ -9041,7 +9278,11 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
+@@ -9041,7 +9291,11 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
        }
     }
  
 +#ifdef __APPLE__
-+   if (__builtin_expect(tu_pass_trace_on() || tu_darwin_perf_trace_enabled() != 0u, 0)) {
++   if (__builtin_expect(tu_pass_trace_on() || tu_darwin_perf_is_live() != 0u, 0)) {
 +#else
     if (tu_pass_trace_on()) {
 +#endif
        const struct tu_shader *fs = cmd->state.shaders[MESA_SHADER_FRAGMENT];
        if (fs && fs->variant && fs->variant->info.instrs_count >= rp->fs_instrs) {
           const struct ir3_info *info = &fs->variant->info;
-@@ -9052,6 +9293,34 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
+@@ -9052,6 +9306,34 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
           rp->fs_waves = info->max_waves;
           rp->fs_regs = info->max_reg;
           rp->fs_hash = tu_hash32(fs->variant->blake3_str);
@@ -534,7 +545,7 @@ index 9145e97..0874fea 100644
        }
        rp->verts += draw_count;
     }
-@@ -10359,6 +10628,9 @@ tu_CmdDispatchBase(VkCommandBuffer commandBuffer,
+@@ -10359,6 +10641,9 @@ tu_CmdDispatchBase(VkCommandBuffer commandBuffer,
                     uint32_t z)
  {
     VK_FROM_HANDLE(tu_cmd_buffer, cmd_buffer, commandBuffer);
@@ -544,7 +555,7 @@ index 9145e97..0874fea 100644
     struct tu_dispatch_info info = {};
  
     info.blocks[0] = x;
-@@ -10379,6 +10651,9 @@ tu_CmdDispatchIndirect(VkCommandBuffer commandBuffer,
+@@ -10379,6 +10664,9 @@ tu_CmdDispatchIndirect(VkCommandBuffer commandBuffer,
                         VkDeviceSize offset)
  {
     VK_FROM_HANDLE(tu_cmd_buffer, cmd_buffer, commandBuffer);
@@ -555,10 +566,10 @@ index 9145e97..0874fea 100644
     struct tu_dispatch_info info = {};
  
 diff --git a/src/freedreno/vulkan/tu_cmd_buffer.h b/src/freedreno/vulkan/tu_cmd_buffer.h
-index 1e365ec..a81c6c4 100644
+index 1e365ec..dbd7791 100644
 --- a/src/freedreno/vulkan/tu_cmd_buffer.h
 +++ b/src/freedreno/vulkan/tu_cmd_buffer.h
-@@ -777,10 +777,35 @@ struct tu_cmd_buffer
+@@ -777,10 +777,38 @@ struct tu_cmd_buffer
     bool vsc_initialized;
  
     bool prev_fsr_is_null;
@@ -578,12 +589,15 @@ index 1e365ec..a81c6c4 100644
  
 +#ifdef __APPLE__
 +extern "C" __attribute__((visibility("default"))) uint32_t tu_darwin_perf_trace_enabled(void);
++extern "C" __attribute__((visibility("default"))) uint32_t tu_darwin_perf_probe_live(void);
++extern "C" uint32_t tu_darwin_perf_is_live(void);
++extern "C" void tu_darwin_perf_sync_live_periodic(void);
 +extern "C" uint32_t tu_darwin_perf_get_tls_metal_cb(void);
 +
 +static inline void
 +tu_darwin_perf_note_cmd_cb(struct tu_cmd_buffer *cmd)
 +{
-+   if (__builtin_expect(tu_darwin_perf_trace_enabled() != 0u, 0)) {
++   if (__builtin_expect(tu_darwin_perf_is_live() != 0u, 0)) {
 +      const uint32_t cb_id = tu_darwin_perf_get_tls_metal_cb();
 +      if (cb_id != 0u)
 +         cmd->tb_perf_metal_cb_id = cb_id;
@@ -595,7 +609,7 @@ index 1e365ec..a81c6c4 100644
  
  static inline uint32_t
 diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
-index 561f2d5..f4c60f6 100644
+index 561f2d5..39fcf0f 100644
 --- a/src/freedreno/vulkan/tu_knl_darwin.cc
 +++ b/src/freedreno/vulkan/tu_knl_darwin.cc
 @@ -17,6 +17,7 @@
@@ -614,37 +628,55 @@ index 561f2d5..f4c60f6 100644
  #include "tu_queue.h"
  #include "tu_rmv.h"
  
-@@ -223,6 +225,12 @@ tu_darwin_heap_info(uint32_t *used_fallback)
+@@ -223,6 +225,16 @@ tu_darwin_heap_info(uint32_t *used_fallback)
  
  static NativeAdrenoAbiPriority dw_priority;
  static bool dw_priority_known;
 +static int dw_perf_trace_enabled = 0;
++static int dw_perf_live_paused = 1;
++static int dw_perf_live_active = 0;
++static uint64_t dw_perf_last_probe_ns = 0ull;
 +static __thread uint32_t dw_tls_last_fence = 0u;
 +static __thread uint32_t dw_tls_metal_cb_id = 0u;
 +static uint32_t dw_last_submitted_fence = 0u;
 +static uint32_t dw_completed_fence = 0u;
-+static uint64_t dw_perf_shader_sig_seen[TU_PERF_SHADER_SIG_BITMAP_WORDS];
++static pthread_mutex_t dw_perf_meta_lock = PTHREAD_MUTEX_INITIALIZER;
++static struct tu_perf_shader_dedup_table dw_perf_shader_dedup;
  
  static kern_return_t
  dw_call(uint32_t method, const void *in, size_t in_size, void *out,
-@@ -315,6 +323,16 @@ dw_open_connection(struct tu_instance *instance)
+@@ -315,6 +327,30 @@ dw_open_connection(struct tu_instance *instance)
     dw.open = true;
     dw.inflight_count = 0;
     dw.last_fence = 0;
 +   p_atomic_set(&dw_last_submitted_fence, 0u);
 +   p_atomic_set(&dw_completed_fence, 0u);
-+   tu_perf_shader_sig_bitmap_reset(dw_perf_shader_sig_seen);
++   pthread_mutex_lock(&dw_perf_meta_lock);
++   tu_perf_shader_dedup_init(&dw_perf_shader_dedup);
++   pthread_mutex_unlock(&dw_perf_meta_lock);
 +   {
-+      uint32_t perf_en = 0u;
-+      if (dw_call(0x7104u, NULL, 0, &perf_en, sizeof(perf_en)) == KERN_SUCCESS && perf_en != 0u)
++      uint32_t perf_status = 0u;
++      const uint64_t now_ns = os_time_get_nano();
++      if (dw_call(0x7104u, NULL, 0, &perf_status, sizeof(perf_status)) == KERN_SUCCESS &&
++          tu_perf_status_is_full(perf_status) != 0u) {
++         pthread_mutex_lock(&dw_perf_meta_lock);
++         (void)tu_perf_shader_dedup_apply_status(&dw_perf_shader_dedup, perf_status);
++         pthread_mutex_unlock(&dw_perf_meta_lock);
 +         p_atomic_set(&dw_perf_trace_enabled, 1);
-+      else
++         p_atomic_set(&dw_perf_live_paused, 0);
++         p_atomic_set(&dw_perf_live_active, 1);
++         p_atomic_set(&dw_perf_last_probe_ns, now_ns);
++      } else {
 +         p_atomic_set(&dw_perf_trace_enabled, 0);
++         p_atomic_set(&dw_perf_live_paused, 1);
++         p_atomic_set(&dw_perf_live_active, 0);
++         p_atomic_set(&dw_perf_last_probe_ns, 0ull);
++      }
 +   }
  
     /* Normal until Metal queues publish their current requests. An explicit environment override is also accepted. */
     {
-@@ -451,9 +469,462 @@ tu_darwin_clean_import_range(uint64_t addr, uint64_t bytes, uint32_t flags)
+@@ -451,9 +487,547 @@ tu_darwin_clean_import_range(uint64_t addr, uint64_t bytes, uint32_t flags)
     return (rep.result_flags & 1u) ? 1 : 0;
  }
  
@@ -687,11 +719,29 @@ index 561f2d5..f4c60f6 100644
 +   return dw_tls_metal_cb_id;
 +}
 +
-+extern "C" bool tu_darwin_perf_shader_sig_claim(uint16_t sig12);
-+extern "C" bool
-+tu_darwin_perf_shader_sig_claim(uint16_t sig12)
++static inline void
++dw_perf_apply_status(uint32_t status, uint64_t now_ns)
 +{
-+   return tu_perf_shader_sig_bitmap_claim(dw_perf_shader_sig_seen, sig12);
++   const uint32_t is_full = tu_perf_status_is_full(status);
++   pthread_mutex_lock(&dw_perf_meta_lock);
++   (void)tu_perf_shader_dedup_apply_status(&dw_perf_shader_dedup, status);
++   pthread_mutex_unlock(&dw_perf_meta_lock);
++   p_atomic_set(&dw_perf_live_paused, is_full ? 0 : 1);
++   p_atomic_set(&dw_perf_live_active,
++                (p_atomic_read(&dw_perf_trace_enabled) && is_full) ? 1 : 0);
++   p_atomic_set(&dw_perf_last_probe_ns, now_ns);
++}
++
++extern "C" bool tu_darwin_perf_shader_hash_claim(uint32_t full_hash32);
++extern "C" bool
++tu_darwin_perf_shader_hash_claim(uint32_t full_hash32)
++{
++   if (!p_atomic_read(&dw_perf_live_active) || full_hash32 == 0u)
++      return false;
++   pthread_mutex_lock(&dw_perf_meta_lock);
++   const bool claimed = tu_perf_shader_dedup_claim(&dw_perf_shader_dedup, full_hash32);
++   pthread_mutex_unlock(&dw_perf_meta_lock);
++   return claimed;
 +}
 +
 +extern "C" __attribute__((visibility("default"))) uint32_t tu_darwin_perf_trace_enabled(void);
@@ -699,6 +749,52 @@ index 561f2d5..f4c60f6 100644
 +tu_darwin_perf_trace_enabled(void)
 +{
 +   return p_atomic_read(&dw_perf_trace_enabled) ? 1u : 0u;
++}
++
++extern "C" uint32_t tu_darwin_perf_is_live(void);
++extern "C" uint32_t
++tu_darwin_perf_is_live(void)
++{
++   return p_atomic_read(&dw_perf_live_active) ? 1u : 0u;
++}
++
++extern "C" __attribute__((visibility("default"))) uint32_t tu_darwin_perf_probe_live(void);
++extern "C" __attribute__((visibility("default"))) uint32_t
++tu_darwin_perf_probe_live(void)
++{
++   if (!p_atomic_read(&dw_perf_trace_enabled))
++      return 0u;
++   pthread_mutex_lock(&dw.lock);
++   if (!dw.open) {
++      pthread_mutex_unlock(&dw.lock);
++      return 0u;
++   }
++   ++dw_conn_refs;
++   pthread_mutex_unlock(&dw.lock);
++   uint32_t status = 0u;
++   const kern_return_t kr =
++      dw_call(TU_DARWIN_METHOD_PERF_EMIT_BATCH, NULL, 0, &status, sizeof(status));
++   pthread_mutex_lock(&dw.lock);
++   dw_conn_release_locked();
++   pthread_mutex_unlock(&dw.lock);
++   if (kr != KERN_SUCCESS)
++      return 0u;
++   dw_perf_apply_status(status, os_time_get_nano());
++   return tu_perf_status_is_full(status);
++}
++
++extern "C" void tu_darwin_perf_sync_live_periodic(void);
++extern "C" void
++tu_darwin_perf_sync_live_periodic(void)
++{
++   if (!p_atomic_read(&dw_perf_trace_enabled))
++      return;
++   const uint64_t now_ns = os_time_get_nano();
++   const uint64_t prev_ns = p_atomic_read(&dw_perf_last_probe_ns);
++   if (now_ns > prev_ns && (now_ns - prev_ns) >= TU_PERF_LIVE_REPROBE_NS) {
++      if (p_atomic_cmpxchg(&dw_perf_last_probe_ns, prev_ns, now_ns) == prev_ns)
++         (void)tu_darwin_perf_probe_live();
++   }
 +}
 +
 +static inline void
@@ -719,7 +815,7 @@ index 561f2d5..f4c60f6 100644
 +extern "C" __attribute__((visibility("default"))) int
 +tu_darwin_perf_emit_batch(const void *events, uint32_t count)
 +{
-+   if (!p_atomic_read(&dw_perf_trace_enabled))
++   if (!p_atomic_read(&dw_perf_live_active))
 +      return 0;
 +   if (!events || count == 0u)
 +      return 0;
@@ -738,24 +834,21 @@ index 561f2d5..f4c60f6 100644
 +      }
 +      ++dw_conn_refs;
 +      pthread_mutex_unlock(&dw.lock);
-+      uint32_t still_enabled = 0u;
++      uint32_t status = 0u;
 +      const kern_return_t kr = dw_call(
 +         TU_DARWIN_METHOD_PERF_EMIT_BATCH,
 +         base + (size_t)sent * sizeof(struct tu_perf_wire_event),
 +         (size_t)chunk * sizeof(struct tu_perf_wire_event),
-+         &still_enabled,
-+         sizeof(still_enabled));
++         &status,
++         sizeof(status));
 +      pthread_mutex_lock(&dw.lock);
 +      dw_conn_release_locked();
 +      pthread_mutex_unlock(&dw.lock);
 +      if (kr != KERN_SUCCESS)
 +         return -1;
-+      if (still_enabled == 0u) {
-+         /* Transient PRFD pause: reset per-sig12 dedup bitmap for next PRFE capture,
-+          * while keeping dw_perf_trace_enabled intact for PRFE resume. */
-+         tu_perf_shader_sig_bitmap_reset(dw_perf_shader_sig_seen);
++      dw_perf_apply_status(status, os_time_get_nano());
++      if (tu_perf_status_is_full(status) == 0u)
 +         return (int)sent;
-+      }
 +      sent += chunk;
 +   }
 +   return (int)sent;
@@ -776,6 +869,7 @@ index 561f2d5..f4c60f6 100644
 +static pthread_mutex_t dw_perf_rp_lock = PTHREAD_MUTEX_INITIALIZER;
 +static struct tu_darwin_perf_rp_slot dw_perf_rp_slots[TU_DARWIN_PERF_RP_SLOTS];
 +static uint32_t dw_perf_rp_evict_cursor = 0u;
++static uint32_t dw_perf_rp_active_slots = 0u;
 +
 +static void
 +tu_darwin_perf_rp_pack_slot(const struct tu_darwin_perf_rp_slot *s, struct tu_perf_wire_event *out)
@@ -804,6 +898,7 @@ index 561f2d5..f4c60f6 100644
 +static bool dw_perf_ts_allocating = false;
 +static bool dw_perf_ts_alloc_failed = false;
 +static uint32_t dw_perf_ts_active = 0u;
++static uint32_t dw_perf_gpu_recorded_approx = 0u;
 +static uint32_t dw_perf_gpu_submitted_approx = 0u;
 +static uint64_t dw_perf_rp_min_ticks_cached = 0ull;
 +static pthread_once_t dw_perf_rp_min_once = PTHREAD_ONCE_INIT;
@@ -828,7 +923,7 @@ index 561f2d5..f4c60f6 100644
 +tu_darwin_perf_rp_gpu_alloc(struct tu_device *dev, uintptr_t cmd_key,
 +                            const struct tu_perf_rp_gpu_meta *meta)
 +{
-+   if (!p_atomic_read(&dw_perf_trace_enabled) || !dev || !cmd_key || !meta)
++   if (!p_atomic_read(&dw_perf_live_active) || !dev || !cmd_key || !meta)
 +      return 0ull;
 +
 +   bool need_alloc = false;
@@ -894,6 +989,7 @@ index 561f2d5..f4c60f6 100644
 +         words[1] = 0ull;
 +         __atomic_thread_fence(__ATOMIC_RELEASE);
 +         slot_iova = dw_perf_ts_bo->iova + (uint64_t)slot_idx * 16ull;
++         p_atomic_set(&dw_perf_gpu_recorded_approx, dw_perf_gpu_ring->recorded_count);
 +      }
 +   }
 +   pthread_mutex_unlock(&dw_perf_gpu_lock);
@@ -905,7 +1001,7 @@ index 561f2d5..f4c60f6 100644
 +extern "C" void
 +tu_darwin_perf_rp_gpu_on_submit(const uintptr_t *cmd_keys, uint32_t cmd_count, uint32_t fence_id)
 +{
-+   if (!p_atomic_read(&dw_perf_trace_enabled) || !cmd_keys || cmd_count == 0u ||
++   if (!p_atomic_read(&dw_perf_live_active) || !cmd_keys || cmd_count == 0u ||
 +       !p_atomic_read(&dw_perf_ts_active))
 +      return;
 +   const uint64_t submit_ts = mach_absolute_time();
@@ -913,6 +1009,7 @@ index 561f2d5..f4c60f6 100644
 +   if (dw_perf_gpu_ring) {
 +      (void)tu_perf_rp_gpu_ring_bind_submit(dw_perf_gpu_ring, cmd_keys, cmd_count,
 +                                            fence_id, submit_ts);
++      p_atomic_set(&dw_perf_gpu_recorded_approx, dw_perf_gpu_ring->recorded_count);
 +      p_atomic_set(&dw_perf_gpu_submitted_approx, dw_perf_gpu_ring->submitted_count);
 +   }
 +   pthread_mutex_unlock(&dw_perf_gpu_lock);
@@ -922,7 +1019,7 @@ index 561f2d5..f4c60f6 100644
 +extern "C" void
 +tu_darwin_perf_rp_gpu_reap(void)
 +{
-+   if (!p_atomic_read(&dw_perf_trace_enabled) ||
++   if (!p_atomic_read(&dw_perf_live_active) ||
 +       p_atomic_read(&dw_perf_gpu_submitted_approx) == 0u ||
 +       !p_atomic_read(&dw_perf_ts_active))
 +      return;
@@ -974,6 +1071,7 @@ index 561f2d5..f4c60f6 100644
 +      dw_perf_gpu_ring = NULL;
 +      dw_perf_ts_alloc_failed = false;
 +      p_atomic_set(&dw_perf_ts_active, 0u);
++      p_atomic_set(&dw_perf_gpu_recorded_approx, 0u);
 +      p_atomic_set(&dw_perf_gpu_submitted_approx, 0u);
 +   }
 +   pthread_mutex_unlock(&dw_perf_gpu_lock);
@@ -986,7 +1084,7 @@ index 561f2d5..f4c60f6 100644
 +extern "C" void
 +tu_darwin_perf_rp_append(uintptr_t cmd_key, const void *ev32)
 +{
-+   if (!p_atomic_read(&dw_perf_trace_enabled) || !cmd_key || !ev32)
++   if (!p_atomic_read(&dw_perf_live_active) || !cmd_key || !ev32)
 +      return;
 +   struct tu_perf_wire_event ev;
 +   memcpy(&ev, ev32, sizeof(ev));
@@ -1011,6 +1109,7 @@ index 561f2d5..f4c60f6 100644
 +   if (!target) {
 +      if (empty) {
 +         target = empty;
++         p_atomic_inc(&dw_perf_rp_active_slots);
 +      } else {
 +         target = &dw_perf_rp_slots[dw_perf_rp_evict_cursor++ & (TU_DARWIN_PERF_RP_SLOTS - 1u)];
 +         if (target->pass_count > 0u) {
@@ -1042,7 +1141,8 @@ index 561f2d5..f4c60f6 100644
 +extern "C" void
 +tu_darwin_perf_rp_flush_cmds(const uintptr_t *cmd_keys, uint32_t cmd_count)
 +{
-+   if (!p_atomic_read(&dw_perf_trace_enabled) || !cmd_keys || cmd_count == 0u)
++   if (!p_atomic_read(&dw_perf_live_active) || !cmd_keys || cmd_count == 0u ||
++       p_atomic_read(&dw_perf_rp_active_slots) == 0u)
 +      return;
 +   struct tu_perf_wire_event batch[TU_DARWIN_PERF_MAX_BATCH];
 +   uint32_t batch_count = 0u;
@@ -1060,6 +1160,8 @@ index 561f2d5..f4c60f6 100644
 +               found = true;
 +            }
 +            memset(&dw_perf_rp_slots[i], 0, sizeof(dw_perf_rp_slots[i]));
++            if (p_atomic_read(&dw_perf_rp_active_slots) > 0u)
++               p_atomic_dec(&dw_perf_rp_active_slots);
 +            break;
 +         }
 +      }
@@ -1082,18 +1184,24 @@ index 561f2d5..f4c60f6 100644
 +{
 +   if (!p_atomic_read(&dw_perf_trace_enabled) || !cmd_key)
 +      return;
-+   pthread_mutex_lock(&dw_perf_rp_lock);
-+   for (uint32_t i = 0u; i < TU_DARWIN_PERF_RP_SLOTS; ++i) {
-+      if (dw_perf_rp_slots[i].cmd_key == cmd_key) {
-+         memset(&dw_perf_rp_slots[i], 0, sizeof(dw_perf_rp_slots[i]));
-+         break;
++   if (p_atomic_read(&dw_perf_rp_active_slots) > 0u) {
++      pthread_mutex_lock(&dw_perf_rp_lock);
++      for (uint32_t i = 0u; i < TU_DARWIN_PERF_RP_SLOTS; ++i) {
++         if (dw_perf_rp_slots[i].cmd_key == cmd_key) {
++            memset(&dw_perf_rp_slots[i], 0, sizeof(dw_perf_rp_slots[i]));
++            if (p_atomic_read(&dw_perf_rp_active_slots) > 0u)
++               p_atomic_dec(&dw_perf_rp_active_slots);
++            break;
++         }
 +      }
++      pthread_mutex_unlock(&dw_perf_rp_lock);
 +   }
-+   pthread_mutex_unlock(&dw_perf_rp_lock);
-+   if (p_atomic_read(&dw_perf_ts_active)) {
++   if (p_atomic_read(&dw_perf_ts_active) && p_atomic_read(&dw_perf_gpu_recorded_approx) > 0u) {
 +      pthread_mutex_lock(&dw_perf_gpu_lock);
-+      if (dw_perf_gpu_ring)
++      if (dw_perf_gpu_ring) {
 +         (void)tu_perf_rp_gpu_ring_discard(dw_perf_gpu_ring, cmd_key);
++         p_atomic_set(&dw_perf_gpu_recorded_approx, dw_perf_gpu_ring->recorded_count);
++      }
 +      pthread_mutex_unlock(&dw_perf_gpu_lock);
 +   }
 +}
@@ -1102,12 +1210,21 @@ index 561f2d5..f4c60f6 100644
  dw_close_connection(void)
  {
 +   p_atomic_set(&dw_perf_trace_enabled, 0);
++   p_atomic_set(&dw_perf_live_paused, 1);
++   p_atomic_set(&dw_perf_live_active, 0);
++   p_atomic_set(&dw_perf_last_probe_ns, 0ull);
 +   p_atomic_set(&dw_completed_fence, 0u);
-+   tu_perf_shader_sig_bitmap_reset(dw_perf_shader_sig_seen);
++   pthread_mutex_lock(&dw_perf_rp_lock);
++   memset(dw_perf_rp_slots, 0, sizeof(dw_perf_rp_slots));
++   p_atomic_set(&dw_perf_rp_active_slots, 0u);
++   pthread_mutex_unlock(&dw_perf_rp_lock);
++   pthread_mutex_lock(&dw_perf_meta_lock);
++   tu_perf_shader_dedup_init(&dw_perf_shader_dedup);
++   pthread_mutex_unlock(&dw_perf_meta_lock);
     if (dw.open) {
        IOServiceClose(dw.conn);
        dw.conn = 0;
-@@ -484,8 +955,10 @@ dw_wait_fence_raw(struct tu_device *dev, uint32_t fence, uint64_t abs_timeout_ns
+@@ -484,8 +1058,10 @@ dw_wait_fence_raw(struct tu_device *dev, uint32_t fence, uint64_t abs_timeout_ns
           slice = abs_timeout_ns > now ? MIN2(abs_timeout_ns - now, slice) : 0;
        NativeAdrenoAbiWaitFence req = {.fence = fence, .timeout_ns = slice};
        kern_return_t kr = dw_call(NativeAdrenoMethodWaitFence, &req, sizeof(req), NULL, 0);
@@ -1119,7 +1236,7 @@ index 561f2d5..f4c60f6 100644
        if (kr != kIOReturnTimeout)
           return dw_status_to_vk(dev, kr, "wait fence");
        if (slice == 0)
-@@ -498,14 +971,23 @@ dw_wait_fence_raw(struct tu_device *dev, uint32_t fence, uint64_t abs_timeout_ns
+@@ -498,14 +1074,23 @@ dw_wait_fence_raw(struct tu_device *dev, uint32_t fence, uint64_t abs_timeout_ns
  static VkResult darwin_collect_retired(struct tu_device *dev, bool opportunistic = false);
  
  static VkResult
@@ -1137,7 +1254,7 @@ index 561f2d5..f4c60f6 100644
 +      return result;
 +   result = darwin_collect_retired(dev, true);
 +   if (allow_perf_reap &&
-+       __builtin_expect(p_atomic_read(&dw_perf_trace_enabled) != 0 &&
++       __builtin_expect(p_atomic_read(&dw_perf_live_active) != 0 &&
 +                        p_atomic_read(&dw_perf_gpu_submitted_approx) != 0u, 0)) {
 +      tu_darwin_perf_rp_gpu_reap();
 +   }
@@ -1145,7 +1262,7 @@ index 561f2d5..f4c60f6 100644
  }
  
  static VkResult
-@@ -1867,7 +2349,7 @@ darwin_submit_chunk(struct tu_queue *queue, const NativeAdrenoAbiSubmitBuffer *e
+@@ -1867,7 +2452,7 @@ darwin_submit_chunk(struct tu_queue *queue, const NativeAdrenoAbiSubmitBuffer *e
        const uint64_t waited = tu_trace_clock_ns();
        if (!oldest)
           sched_yield();
@@ -1154,7 +1271,7 @@ index 561f2d5..f4c60f6 100644
           return vk_device_set_lost(&dev->vk, "submit: waiting for ring space failed");
        rec->space_wait_us += (uint32_t)((tu_trace_clock_ns() - waited) / 1000);
     }
-@@ -1881,6 +2363,7 @@ darwin_queue_submit(struct tu_queue *queue, void *_submit,
+@@ -1881,6 +2466,7 @@ darwin_queue_submit(struct tu_queue *queue, void *_submit,
  {
     struct tu_darwin_queue_submit *submit = (struct tu_darwin_queue_submit *)_submit;
     struct tu_device *dev = queue->device;
@@ -1162,7 +1279,7 @@ index 561f2d5..f4c60f6 100644
  
     /* Syncs belong to this client, whose Vulkan queues all use kernel queue 0.
      * That queue stays on one ring until its outstanding prefix completes, including
-@@ -1942,6 +2425,8 @@ darwin_queue_submit(struct tu_queue *queue, void *_submit,
+@@ -1942,6 +2528,8 @@ darwin_queue_submit(struct tu_queue *queue, void *_submit,
           tu_frame_event(38,(uintptr_t)submit,chunk_fence,at,count,rec.busy,rec.space_wait_us,wait_count,signal_count);
        }
        p_atomic_set(&queue->fence, fence);
@@ -1171,7 +1288,7 @@ index 561f2d5..f4c60f6 100644
        rec.buffers = MIN2(total, 255u);
        if (inside)
           rec.chunks |= 0x80;   /* a cut inside a command stream */
-@@ -2026,6 +2511,9 @@ darwin_device_init(struct tu_device *dev)
+@@ -2026,6 +2614,9 @@ darwin_device_init(struct tu_device *dev)
  static void
  darwin_device_finish(struct tu_device *dev)
  {
@@ -1183,10 +1300,10 @@ index 561f2d5..f4c60f6 100644
     struct darwin_retire_state *retire = (struct darwin_retire_state *)dev->darwin_retire;
 diff --git a/src/freedreno/vulkan/tu_perf_rp_span.h b/src/freedreno/vulkan/tu_perf_rp_span.h
 new file mode 100644
-index 0000000..e1161d7
+index 0000000..a72dc0a
 --- /dev/null
 +++ b/src/freedreno/vulkan/tu_perf_rp_span.h
-@@ -0,0 +1,852 @@
+@@ -0,0 +1,1000 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent */
 +/*
 + * Adreno 825 Turnip per-render-pass 19.2 MHz hardware GPU timestamp span
@@ -1216,6 +1333,11 @@ index 0000000..e1161d7
 +#define TU_PERF_EVT_METAL_CB_FENCE_BIND   UINT16_C(20)
 +#define TU_PERF_EVT_SHADER_META           UINT16_C(21)
 +
++#define TU_PERF_STATUS_FULL_BIT           UINT32_C(0x00000001)
++#define TU_PERF_STATUS_GEN_SHIFT          UINT32_C(8)
++#define TU_PERF_STATUS_GEN_MASK           UINT32_C(0x00FFFFFF)
++#define TU_PERF_LIVE_REPROBE_NS           UINT64_C(250000000) /* 250 ms heartbeat */
++
 +#define TU_PERF_FLAG_GPU_CLK              UINT16_C(0x0020)
 +#define TU_PERF_RP_FLAG_GMEM              UINT16_C(0x0100)
 +#define TU_PERF_RP_FLAG_SYSMEM            UINT16_C(0x0200)
@@ -1224,9 +1346,17 @@ index 0000000..e1161d7
 +#define TU_PERF_RP_FLAG_MASK              UINT16_C(0x0F00)
 +#define TU_PERF_RP_FLAG_AGGREGATED        UINT16_C(0x1000)
 +
++/* Per-pass V2 flags for EVT_RENDER_PASS_GPU_SPAN (18) in cpuFlags[15:8] */
++#define TU_PERF_RP_FLAG_UBWC_COLOR        UINT16_C(0x1000)
++#define TU_PERF_RP_FLAG_BLEND_EN          UINT16_C(0x2000)
++#define TU_PERF_RP_FLAG_HAS_DEPTH         UINT16_C(0x4000)
++#define TU_PERF_RP_FLAG_PASS_FLAGS_V2     UINT16_C(0x8000)
++#define TU_PERF_RP_SPAN_FLAG_MASK         UINT16_C(0xFF00)
++
 +#define TU_PERF_BIND_FLAG_COALESCED       UINT16_C(0x0100)
 +#define TU_PERF_CB_BIND_MAX_UNIQUE        UINT32_C(16)
 +
++#define TU_PERF_SHADER_FLAG_STATIC_V2     UINT16_C(0x0080)
 +#define TU_PERF_SHADER_FLAG_GMEM          UINT16_C(0x0100)
 +#define TU_PERF_SHADER_FLAG_HAS_DEPTH     UINT16_C(0x0200)
 +#define TU_PERF_SHADER_FLAG_BLEND_EN      UINT16_C(0x0400)
@@ -1236,7 +1366,10 @@ index 0000000..e1161d7
 +#define TU_PERF_SHADER_FLAG_IS_COMPUTE    UINT16_C(0x4000)
 +#define TU_PERF_SHADER_FLAG_UBWC_COLOR    UINT16_C(0x8000)
 +#define TU_PERF_SHADER_FLAG_MASK          UINT16_C(0xFF00)
++#define TU_PERF_SHADER_FLAG_STATIC_MASK   (TU_PERF_SHADER_FLAG_HAS_SPILLS | TU_PERF_SHADER_FLAG_IS_COMPUTE)
 +#define TU_PERF_SHADER_SIG_BITMAP_WORDS   UINT32_C(64)
++#define TU_PERF_SHADER_DEDUP_SLOTS        UINT32_C(1024)
++#define TU_PERF_SHADER_DEDUP_MASK         (TU_PERF_SHADER_DEDUP_SLOTS - UINT32_C(1))
 +
 +#define TU_PERF_GPU_CLK_HZ                UINT64_C(19200000)
 +#define TU_PERF_TIMEBASE_HZ               UINT64_C(24000000)
@@ -1413,7 +1546,7 @@ index 0000000..e1161d7
 +   out->ts_ticks = ts_ticks_24m;
 +   out->pid = UINT32_C(0);
 +   out->type = TU_PERF_EVT_RENDER_PASS_GPU_SPAN;
-+   out->cpu_flags = (uint16_t)((m->rp_flags & TU_PERF_RP_FLAG_MASK) | TU_PERF_FLAG_GPU_CLK);
++   out->cpu_flags = (uint16_t)((m->rp_flags & TU_PERF_RP_SPAN_FLAG_MASK) | TU_PERF_FLAG_GPU_CLK);
 +   out->arg0 = ((uint32_t)m->w16 << 16u) | (uint32_t)m->h16;
 +   out->arg1 = kmd_fence_id;
 +   out->aux = ((uint64_t)ticks24) |
@@ -1865,23 +1998,37 @@ index 0000000..e1161d7
 +}
 +
 +/* ============================================================================
-+ * Per-Unique-sig12 IR3 Shader & Render-Target Metadata (EVT_SHADER_META = 21)
++ * Per-Unique-Shader Static IR3 Metadata (EVT_SHADER_META = 21, V2) &
++ * KMD 0x7104 Status / Capture-Generation O(1) Dedup State Machine
 + * ============================================================================
 + */
++static inline uint32_t
++tu_perf_status_is_full(uint32_t status)
++{
++   return ((status & TU_PERF_STATUS_FULL_BIT) != UINT32_C(0)) ? UINT32_C(1) : UINT32_C(0);
++}
++
++static inline uint32_t
++tu_perf_status_capture_gen(uint32_t status)
++{
++   return (status >> TU_PERF_STATUS_GEN_SHIFT) & TU_PERF_STATUS_GEN_MASK;
++}
++
 +struct tu_perf_shader_meta_in {
 +   uint16_t sig12;
-+   uint16_t flags;           /* TU_PERF_SHADER_FLAG_* in [15:8] */
++   uint16_t flags;           /* V2: STATIC_V2 (0x0080) | static bits; V1: TU_PERF_SHADER_FLAG_* */
 +   uint32_t fs_instrs;       /* clamped to 4095 */
 +   uint32_t fs_tex_cat5;     /* clamped to 255 */
 +   uint32_t fs_max_reg;      /* clamped to 255 */
 +   uint32_t fs_max_half_reg; /* clamped to 255 */
 +   uint32_t fs_max_waves;    /* clamped to 255 */
-+   uint8_t  color_fmt8;      /* VkFormat & 0xFF */
++   uint8_t  color_fmt8;      /* legacy V1: VkFormat & 0xFF */
++   uint8_t  shader_hash_lo8; /* V2 (STATIC_V2): shader_hash32 & 0xFF */
 +   uint32_t fs_sstall;       /* clamped to 4095 */
 +   uint32_t fs_systall;      /* clamped to 4095 */
 +   uint32_t pvtmem_bytes;    /* clamped to 65535 */
 +   uint32_t num_samp;        /* clamped to 255 */
-+   uint16_t blake3_hash16;
++   uint16_t blake3_hash16;   /* (shader_hash32 >> 16) & 0xFFFF */
 +};
 +
 +static inline void
@@ -1906,9 +2053,13 @@ index 0000000..e1161d7
 +      (in->pvtmem_bytes > UINT32_C(0xFFFF)) ? UINT32_C(0xFFFF) : in->pvtmem_bytes;
 +   const uint32_t samp8 = (in->num_samp > UINT32_C(0xFF)) ? UINT32_C(0xFF) : in->num_samp;
 +
-+   uint16_t flags = (uint16_t)(in->flags & TU_PERF_SHADER_FLAG_MASK);
++   const bool is_v2 = (in->flags & TU_PERF_SHADER_FLAG_STATIC_V2) != UINT16_C(0);
++   uint16_t flags = is_v2
++      ? (uint16_t)((in->flags & TU_PERF_SHADER_FLAG_STATIC_MASK) | TU_PERF_SHADER_FLAG_STATIC_V2)
++      : (uint16_t)(in->flags & TU_PERF_SHADER_FLAG_MASK);
 +   if (in->pvtmem_bytes > UINT32_C(0))
 +      flags |= TU_PERF_SHADER_FLAG_HAS_SPILLS;
++   const uint8_t arg1_hi8 = is_v2 ? in->shader_hash_lo8 : in->color_fmt8;
 +
 +   out->ts_ticks = ts_ticks_24m;
 +   out->pid = UINT32_C(0);
@@ -1916,7 +2067,7 @@ index 0000000..e1161d7
 +   out->cpu_flags = flags;
 +   out->arg0 = sig12 | (instrs12 << 12u) | (tex8 << 24u);
 +   out->arg1 = max_reg8 | (max_hreg8 << 8u) | (max_waves8 << 16u) |
-+               ((uint32_t)in->color_fmt8 << 24u);
++               ((uint32_t)arg1_hi8 << 24u);
 +   out->aux = ((uint64_t)sstall12) |
 +              ((uint64_t)systall12 << 12u) |
 +              ((uint64_t)pvt16 << 24u) |
@@ -1966,6 +2117,12 @@ index 0000000..e1161d7
 +   return (uint8_t)((arg1 >> 24u) & UINT32_C(0xFF));
 +}
 +
++static inline uint8_t
++tu_perf_shader_meta_unpack_hash_lo8(uint32_t arg1)
++{
++   return (uint8_t)((arg1 >> 24u) & UINT32_C(0xFF));
++}
++
 +static inline uint16_t
 +tu_perf_shader_meta_unpack_sstall(uint64_t aux)
 +{
@@ -1996,8 +2153,116 @@ index 0000000..e1161d7
 +   return (uint16_t)((aux >> 48u) & UINT64_C(0xFFFF));
 +}
 +
-+/* Atomically claim sig12 (0..4095) in a 4096-bit bitmap.
-+ * Returns true ONLY for the first caller that flips the bit from 0 -> 1. */
++static inline uint32_t
++tu_perf_shader_meta_unpack_hash24(uint32_t arg1, uint64_t aux)
++{
++   return ((uint32_t)tu_perf_shader_meta_unpack_blake3_hash16(aux) << 8u) |
++          (uint32_t)tu_perf_shader_meta_unpack_hash_lo8(arg1);
++}
++
++/* Open-addressed full-32-bit-hash shader metadata dedup table with O(1) epoch
++ * invalidation across KMD capture_gen24 transitions (PRFD/PRFL -> PRFR -> PRFE).
++ * Deduplicates by full 32-bit shader hash (never a 12-bit sig12 bitmap) so two
++ * distinct shaders colliding on 12-bit sig12 both emit EVT_SHADER_META. */
++struct tu_perf_shader_dedup_slot {
++   uint32_t hash32;
++   uint32_t epoch;
++};
++
++struct tu_perf_shader_dedup_table {
++   uint32_t epoch;
++   uint32_t count;
++   uint32_t seen_gen24;
++   uint8_t has_seen_gen;
++   uint8_t paused;
++   struct tu_perf_shader_dedup_slot slots[TU_PERF_SHADER_DEDUP_SLOTS];
++};
++
++static inline void
++tu_perf_shader_dedup_init(struct tu_perf_shader_dedup_table *tbl)
++{
++   if (!tbl)
++      return;
++   memset(tbl, 0, sizeof(*tbl));
++   tbl->epoch = UINT32_C(1);
++}
++
++/* O(1) generation invalidation (only clears slots on rare 32-bit epoch wrap). */
++static inline void
++tu_perf_shader_dedup_invalidate(struct tu_perf_shader_dedup_table *tbl)
++{
++   if (!tbl)
++      return;
++   uint32_t next = tbl->epoch + UINT32_C(1);
++   if (next == UINT32_C(0)) {
++      memset(tbl->slots, 0, sizeof(tbl->slots));
++      next = UINT32_C(1);
++   }
++   tbl->epoch = next;
++   tbl->count = UINT32_C(0);
++}
++
++/* Apply KMD 0x7104 32-bit status word:
++ *   status == 0                     -> OFF or LEAN: pause emission & invalidate.
++ *   status == 1 | (capture_gen<<8)  -> FULL: unpause; if paused or gen changed,
++ *                                      invalidate in O(1) so next capture re-emits
++ *                                      every touched shader even after idle pause.
++ * Returns true iff the dedup table was invalidated. */
++static inline bool
++tu_perf_shader_dedup_apply_status(struct tu_perf_shader_dedup_table *tbl, uint32_t status)
++{
++   if (!tbl)
++      return false;
++   const uint32_t full = tu_perf_status_is_full(status);
++   const uint32_t gen24 = tu_perf_status_capture_gen(status);
++   if (full == UINT32_C(0)) {
++      const bool should_inv = (tbl->paused == UINT8_C(0)) || (tbl->count > UINT32_C(0));
++      tbl->paused = UINT8_C(1);
++      if (should_inv) {
++         tu_perf_shader_dedup_invalidate(tbl);
++         return true;
++      }
++      return false;
++   }
++   const bool was_paused = (tbl->paused != UINT8_C(0));
++   const bool gen_changed = (tbl->has_seen_gen != UINT8_C(0)) && (gen24 != tbl->seen_gen24);
++   tbl->paused = UINT8_C(0);
++   tbl->seen_gen24 = gen24;
++   tbl->has_seen_gen = UINT8_C(1);
++   if (was_paused || gen_changed) {
++      tu_perf_shader_dedup_invalidate(tbl);
++      return true;
++   }
++   return false;
++}
++
++/* Claim a full 32-bit shader hash for the active capture epoch.
++ * Returns true ONLY on the first encounter of full_hash32 in this epoch while unpaused. */
++static inline bool
++tu_perf_shader_dedup_claim(struct tu_perf_shader_dedup_table *tbl, uint32_t full_hash32)
++{
++   if (!tbl || full_hash32 == UINT32_C(0) || tbl->paused != UINT8_C(0))
++      return false;
++   if (tbl->epoch == UINT32_C(0))
++      tbl->epoch = UINT32_C(1);
++   const uint32_t cur_epoch = tbl->epoch;
++   const uint32_t base = (full_hash32 * UINT32_C(2654435761)) >> 22u;
++   for (uint32_t probe = 0u; probe < TU_PERF_SHADER_DEDUP_SLOTS; ++probe) {
++      const uint32_t idx = (base + probe) & TU_PERF_SHADER_DEDUP_MASK;
++      struct tu_perf_shader_dedup_slot *s = &tbl->slots[idx];
++      if (s->epoch != cur_epoch) {
++         s->hash32 = full_hash32;
++         s->epoch = cur_epoch;
++         ++tbl->count;
++         return true;
++      }
++      if (s->hash32 == full_hash32)
++         return false;
++   }
++   return false;
++}
++
++/* Legacy 4096-bit sig12 bitmap helpers retained for host unit test compatibility. */
 +static inline bool
 +tu_perf_shader_sig_bitmap_claim(uint64_t bitmap[TU_PERF_SHADER_SIG_BITMAP_WORDS],
 +                                uint16_t sig12)
@@ -2040,7 +2305,7 @@ index 0000000..e1161d7
 +
 +#endif /* TU_PERF_RP_SPAN_H */
 diff --git a/src/freedreno/vulkan/tu_queue.cc b/src/freedreno/vulkan/tu_queue.cc
-index 9a8efe6..202379c 100644
+index 9a8efe6..7a5d578 100644
 --- a/src/freedreno/vulkan/tu_queue.cc
 +++ b/src/freedreno/vulkan/tu_queue.cc
 @@ -18,6 +18,17 @@
@@ -2061,45 +2326,48 @@ index 9a8efe6..202379c 100644
  
  static int
  tu_get_submitqueue_priority(const struct tu_physical_device *pdevice,
-@@ -608,6 +619,44 @@ queue_submit(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
+@@ -608,6 +619,47 @@ queue_submit(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
     pthread_mutex_unlock(&device->submit_mutex);
     pthread_cond_broadcast(&queue->device->timeline_cond);
  
 +#ifdef __APPLE__
 +   if (__builtin_expect(tu_darwin_perf_trace_enabled() != 0u, 0)) {
-+      const uint32_t submit_fence = tu_darwin_tls_submitted_fence();
-+      if (submit_fence != 0u && cmdbuf_count > 0u) {
-+         const uint64_t bind_ts = mach_absolute_time();
-+         struct tu_perf_cb_bind_collector bind_col;
-+         tu_perf_cb_bind_collector_init(&bind_col);
-+         for (uint32_t k = 0u; k < cmdbuf_count; ++k) {
-+            if (cmd_buffers[k])
-+               tu_perf_cb_bind_collector_add(&bind_col, cmd_buffers[k]->tb_perf_metal_cb_id);
++      tu_darwin_perf_sync_live_periodic();
++      if (__builtin_expect(tu_darwin_perf_is_live() != 0u, 0)) {
++         const uint32_t submit_fence = tu_darwin_tls_submitted_fence();
++         if (submit_fence != 0u && cmdbuf_count > 0u) {
++            const uint64_t bind_ts = mach_absolute_time();
++            struct tu_perf_cb_bind_collector bind_col;
++            tu_perf_cb_bind_collector_init(&bind_col);
++            for (uint32_t k = 0u; k < cmdbuf_count; ++k) {
++               if (cmd_buffers[k])
++                  tu_perf_cb_bind_collector_add(&bind_col, cmd_buffers[k]->tb_perf_metal_cb_id);
++            }
++            if (bind_col.unique_count == 0u) {
++               const uint32_t tls_cb = tu_darwin_perf_get_tls_metal_cb();
++               if (tls_cb != 0u)
++                  tu_perf_cb_bind_collector_add(&bind_col, tls_cb);
++            }
++            struct tu_perf_wire_event bind_evs[TU_PERF_CB_BIND_MAX_UNIQUE];
++            const uint32_t bind_cnt = tu_perf_cb_bind_collector_pack(
++               &bind_col, bind_ts, submit_fence, cmdbuf_count, bind_evs, TU_PERF_CB_BIND_MAX_UNIQUE);
++            if (bind_cnt > 0u)
++               (void)tu_darwin_perf_emit_batch(bind_evs, bind_cnt);
 +         }
-+         if (bind_col.unique_count == 0u) {
-+            const uint32_t tls_cb = tu_darwin_perf_get_tls_metal_cb();
-+            if (tls_cb != 0u)
-+               tu_perf_cb_bind_collector_add(&bind_col, tls_cb);
++         if (cmdbuf_count > 0u) {
++            uint32_t off = 0u;
++            while (off < cmdbuf_count) {
++               uintptr_t keys[32];
++               const uint32_t n = (cmdbuf_count - off > 32u) ? 32u : (cmdbuf_count - off);
++               for (uint32_t k = 0u; k < n; ++k)
++                  keys[k] = (uintptr_t)cmd_buffers[off + k];
++               tu_darwin_perf_rp_flush_cmds(keys, n);
++               tu_darwin_perf_rp_gpu_on_submit(keys, n, submit_fence);
++               off += n;
++            }
 +         }
-+         struct tu_perf_wire_event bind_evs[TU_PERF_CB_BIND_MAX_UNIQUE];
-+         const uint32_t bind_cnt = tu_perf_cb_bind_collector_pack(
-+            &bind_col, bind_ts, submit_fence, cmdbuf_count, bind_evs, TU_PERF_CB_BIND_MAX_UNIQUE);
-+         if (bind_cnt > 0u)
-+            (void)tu_darwin_perf_emit_batch(bind_evs, bind_cnt);
++         tu_darwin_perf_rp_gpu_reap();
 +      }
-+      if (cmdbuf_count > 0u) {
-+         uint32_t off = 0u;
-+         while (off < cmdbuf_count) {
-+            uintptr_t keys[32];
-+            const uint32_t n = (cmdbuf_count - off > 32u) ? 32u : (cmdbuf_count - off);
-+            for (uint32_t k = 0u; k < n; ++k)
-+               keys[k] = (uintptr_t)cmd_buffers[off + k];
-+            tu_darwin_perf_rp_flush_cmds(keys, n);
-+            tu_darwin_perf_rp_gpu_on_submit(keys, n, submit_fence);
-+            off += n;
-+         }
-+      }
-+      tu_darwin_perf_rp_gpu_reap();
 +   }
 +#endif
 +
