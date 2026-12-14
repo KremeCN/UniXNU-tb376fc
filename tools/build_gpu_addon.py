@@ -5,11 +5,11 @@
 Builds strictly from UniXNU-tb376fc/patches/{adreno-metal,turnip,metal2vulkan}/,
 UniXNU-tb376fc/drivers/gpu/metal/, and external upstream checkouts (--unixnu-root,
 --mesa-src, --mesa-build, --sdk-root, --bridge-archive):
-  - libvulkan_freedreno.dylib (Mesa A8xx + patches/turnip/0001..0004)
-  - NativeAdrenoMetal bundle (UniXNU AdrenoMetal + patches/adreno-metal/0001..0012
-    + drivers/gpu/metal/{Tb376fcIos27MetalShim.mm,Tb376fcLockScreenClockFix.h,Tb376fcExternalWallpaperFix.h}
+  - libvulkan_freedreno.dylib (Mesa A8xx + patches/turnip/0001..0006)
+  - NativeAdrenoMetal bundle (UniXNU AdrenoMetal + patches/adreno-metal/0001..0018
+    + drivers/gpu/metal/{Tb376fcIos27MetalShim.mm,Tb376fcLockScreenClockFix.h,Tb376fcExternalWallpaperFix.h,Tb376fcMetalSyncPolicy.h}
     + libNativeMetalBridge_pac.a built with patches/metal2vulkan/0001 +
-      patches/adreno-metal/{0007,0009,0010,0011} + patched shaders/scanout_convert.ll)
+      patches/adreno-metal/{0007,0009,0010,0011,0013,0015,0016,0018} + patched shaders/scanout_convert.ll)
   - gpuaddon.bin (deterministic NGPUADD2 archive)
   - trustcache.bin (deterministic 3-module v2 TrustCache)
   - gpu-addon-manifest.json (verification manifest, zero host paths)
@@ -461,12 +461,18 @@ def parse_turnip_link_inputs(mesa_build: Path) -> tuple[list[str], list[str]]:
     raise AddonBuildError("libvulkan_freedreno.dylib ninja rule not found in mesa-build/build.ninja")
 
 
+def _substitute_compiler_argv0(orig_cmd0: str, clang: Path, clangxx: Path) -> str:
+    """Substitute recorded compiler argv[0] with the active resolved clang/clang++ binary."""
+    return str(clangxx if "++" in Path(orig_cmd0).name else clang)
+
+
 def build_turnip(
     work_dir: Path,
     unixnu_root: Path,
     mesa_src: Path,
     mesa_build: Path,
     sdk_ld64: Path,
+    clang: Path,
     clangxx: Path,
     strip_bin: Path,
     nm_bin: Path,
@@ -534,11 +540,13 @@ def build_turnip(
     for rel in compile_units:
         rec = recipes[rel]
         out_obj = tdir / (Path(rel).name + ".o")
-        argv = shlex.split(rec["command"])
-        new_argv: list[str] = []
+        argv = list(rec["arguments"]) if "arguments" in rec else shlex.split(rec["command"])
+        if not argv:
+            raise AddonBuildError(f"Empty compile command for Turnip unit {rel}")
+        new_argv: list[str] = [_substitute_compiler_argv0(argv[0], clang, clangxx)]
         skip_next = False
         orig_file = rec["file"]
-        for tok in argv:
+        for tok in argv[1:]:
             if skip_next:
                 skip_next = False
                 continue
@@ -644,6 +652,9 @@ def build_turnip(
         "_tu_ubwc_lin_stats",
         "_tu_gmem_scissor_stats",
         "_tu_render_mode_stats",
+        "_tu_render_pass_cost_stats",
+        "_tu_darwin_set_renderpass_store_dontcare",
+        "_tu_darwin_shader_tuning_mask",
         "_tu_disk_cache_stats",
     ):
         if sym not in nm_out:
@@ -702,6 +713,10 @@ BRIDGE_PATCH_MARKERS: dict[str, tuple[tuple[str, ...], tuple[bytes, ...]]] = {
     "0016": (
         (),
         (b"ycbcr backing texture (no-rt fallback)",),
+    ),
+    "0018": (
+        ("EncoderDepCache", "FastU64Hasher"),
+        (),
     ),
 }
 
@@ -828,9 +843,10 @@ def build_metal_plugin(
     shim_mm = metal_src_dir / "Tb376fcIos27MetalShim.mm"
     clock_h = metal_src_dir / "Tb376fcLockScreenClockFix.h"
     ext_wp_h = metal_src_dir / "Tb376fcExternalWallpaperFix.h"
+    sync_policy_h = metal_src_dir / "Tb376fcMetalSyncPolicy.h"
     pac_c = uni_am / "bridge/RustPacBoundary.c"
     pm4_c = unixnu_root / "kits/AdrenoPM4/AdrenoPM4.c"
-    for p in (shim_mm, clock_h, ext_wp_h, pac_c, pm4_c, bridge_archive):
+    for p in (shim_mm, clock_h, ext_wp_h, sync_policy_h, pac_c, pm4_c, bridge_archive):
         if not p.is_file():
             raise AddonBuildError(f"Missing Metal build input: {p}")
 
@@ -840,6 +856,7 @@ def build_metal_plugin(
     metal_hash_in.extend(shim_mm.read_bytes())
     metal_hash_in.extend(clock_h.read_bytes())
     metal_hash_in.extend(ext_wp_h.read_bytes())
+    metal_hash_in.extend(sync_policy_h.read_bytes())
     metal_build_id = sha256_bytes(bytes(metal_hash_in))
 
     remap_flags = [
@@ -1084,6 +1101,7 @@ def _build_once(
             mesa_src=mesa_src,
             mesa_build=mesa_build,
             sdk_ld64=sdk_ld64,
+            clang=tools["clang"],
             clangxx=tools["clangxx"],
             strip_bin=tools["strip"],
             nm_bin=tools["nm"],
@@ -1198,8 +1216,8 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError:
         pass
 
-    llvm_bin = Path(args.llvm_bin or os.environ.get("UNIXNU_LLVM_BIN", "") or str(DEFAULT_LLVM_BIN))
-    clt_bin = Path(args.clt_bin or os.environ.get("UNIXNU_CLT_BIN", "") or str(DEFAULT_CLT_BIN))
+    llvm_bin = Path(args.llvm_bin.strip() or os.environ.get("UNIXNU_LLVM_BIN", "").strip() or str(DEFAULT_LLVM_BIN))
+    clt_bin = Path(args.clt_bin.strip() or os.environ.get("UNIXNU_CLT_BIN", "").strip() or str(DEFAULT_CLT_BIN))
     tools = {
         "clang": resolve_tool("clang", [llvm_bin]),
         "clangxx": resolve_tool("clang++", [llvm_bin]),

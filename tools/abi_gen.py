@@ -302,8 +302,10 @@ def main(argv: list[str] | None = None) -> int:
     result: dict[str, object] = {"include_dir": str(inc_dir)}
 
     if not args.headers_only:
-        llvm_dir = args.llvm_bin or Path(os.environ.get("UNIXNU_LLVM_BIN", str(DEFAULT_LLVM_BIN)))
-        clt_dir = args.clt_bin or Path(os.environ.get("UNIXNU_CLT_BIN", str(DEFAULT_CLT_BIN)))
+        llvm_env = os.environ.get("UNIXNU_LLVM_BIN", "").strip()
+        clt_env = os.environ.get("UNIXNU_CLT_BIN", "").strip()
+        llvm_dir = args.llvm_bin or Path(llvm_env or str(DEFAULT_LLVM_BIN))
+        clt_dir = args.clt_bin or Path(clt_env or str(DEFAULT_CLT_BIN))
         clang = resolve_tool("clang", [llvm_dir])
         ar = resolve_tool("ar", [clt_dir, llvm_dir])
         result.update(generate_bindings(args.abi_dir.resolve(), out_dir, clang=clang, ar=ar))

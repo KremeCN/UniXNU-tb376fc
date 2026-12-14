@@ -78,6 +78,17 @@ CAM_EXT_BUNDLE_ID = "com.apple.cmio.uvcassistantextension"
 CAM_EXT_ADDON_BIN_PATH = "libexec/UVCAssistant"
 H6ISP_BUNDLE_ID = "org.tb376fc.H6ISP.mediacapture"
 H6ISP_ADDON_PATH = "mediacapture/H6ISP.mediacapture"
+VPU_VT_BUNDLE_ID = "com.tb376fc.vpu.videotoolbox"
+VPU_VT_ADDON_PATH = "videodecoders/H8.videodecoder"
+VPU_VT_PROBE_BUNDLE_ID = "com.tb376fc.vpu.vtprobe"
+VPU_VT_PROBE_ADDON_PATH = "libexec/vpu_vt_probe"
+
+PROD_FORBIDDEN_ADDON_TOKENS: tuple[str, ...] = (
+    "e2e-probe",
+    "e2e_probe",
+    "vpu_vt_probe",
+    "vpu-vt-probe",
+)
 
 # Clean TB376FC default verify boot-args (scrubbed keys matching drivers/*)
 DEFAULT_VERIFY_BOOT_ARGS: tuple[str, ...] = (
@@ -144,10 +155,12 @@ PROD_FORBIDDEN_TEST_KEYS: tuple[str, ...] = (
     "tb376fc-ext-disp-test",
     "tb376fc-fbcap-preclean",
     "tb376fc-e2e-probe",
+    "tb376fc-perf-trace",
     "tb376fc-cam-cbar",
     "tb376fc-fbcap",
     "tb376fc-rot-diag",
     "tb376fc-icon-vfs",
+    "tb376fc-apps-diag",
     "tb376fc-disk-diag",
     "tb376fc-is-diag",
     "tb376fc-lifs-diag",
@@ -166,6 +179,9 @@ PROD_FORBIDDEN_TEST_KEYS: tuple[str, ...] = (
     "tb376fc-bt-udp-ctrl",
     "tb376fc-bt-scan",
     "tb376fc-bt-tag27-ds",
+    "tb376fc-bt-tag28",
+    "tb376fc-bt-target-mac",
+    "tb376fc-bt-target-name",
     "tb376fc-wifi-coex",
     "tb376fc-wifi-txstress",
     "tb376fc-wifi-band",
@@ -455,6 +471,7 @@ def validate_packed_boot_img(
         for pfx in PROD_FORBIDDEN_TEST_PREFIXES:
             require(pfx.encode("ascii") not in boot_img, f"PROD LEAK: {pfx}* found in boot.img bytes")
         require(b"libexec/tb376fc-e2e-probe" not in boot_img, "PROD LEAK: e2e-probe path found in boot.img bytes")
+        require(b"libexec/vpu_vt_probe" not in boot_img, "PROD LEAK: vpu_vt_probe path found in boot.img bytes")
     else:
         require(b"tb376fc-audio-hw-mute=1" in boot_img, "STRICT_SILENT_PASS: missing tb376fc-audio-hw-mute=1 in boot.img")
         require(f"tb376fc-loop-timeout={watchdog}".encode("ascii") in boot_img, "missing watchdog in boot.img")
@@ -649,6 +666,11 @@ def _work_xnu_overlay_include(inc_dir: str, work_xnu: Path, orig_xnu: Path) -> P
     return None
 
 
+def _substitute_compiler_argv0(orig_cmd0: str, clang: Path, clangxx: Path) -> str:
+    """Substitute recorded compiler argv[0] with the active resolved clang/clang++ binary."""
+    return str(clangxx if "++" in Path(orig_cmd0).name else clang)
+
+
 def compile_xnu_overlay_from_recipe(
     recipe_path: Path,
     src_file: Path,
@@ -656,6 +678,8 @@ def compile_xnu_overlay_from_recipe(
     work_xnu: Path,
     orig_xnu: Path,
     *,
+    clang: Path,
+    clangxx: Path,
     extra_defs: dict[str, object],
     extra_flags: tuple[str, ...],
     force_include: Path | None,
@@ -666,11 +690,16 @@ def compile_xnu_overlay_from_recipe(
     rec = json.loads(recipe_path.read_text(encoding="utf-8").strip().rstrip(","))
     orig_src = rec["file"]
     args = list(rec["arguments"])
+    require(bool(args), f"empty arguments in XNU compile recipe: {recipe_path}")
     cmd: list[str] = []
     i = 0
     saw_fi = False
     while i < len(args):
         arg = args[i]
+        if i == 0:
+            cmd.append(_substitute_compiler_argv0(arg, clang, clangxx))
+            i += 1
+            continue
         if arg == orig_src:
             cmd.append(str(src_file))
             i += 1
@@ -747,6 +776,7 @@ def build_xnu_overlays_and_armcpu(
     tmp: Path,
     *,
     clang: Path,
+    clangxx: Path,
     ar: Path,
     nm: Path,
     otool: Path,
@@ -787,6 +817,8 @@ def build_xnu_overlays_and_armcpu(
             out_o,
             work_xnu,
             orig_xnu,
+            clang=clang,
+            clangxx=clangxx,
             extra_defs=defs,
             extra_flags=flags,
             force_include=owner_hdr if needs_oh else None,
@@ -864,11 +896,16 @@ def build_xnu_overlays_and_armcpu(
     cc_json = tree_root / "build/armcpu/compile-command.json"
     require(cc_json.is_file(), f"missing ArmCpu compile-command.json: {cc_json}")
     arm_args = list(json.loads(cc_json.read_text(encoding="utf-8")))
+    require(bool(arm_args), f"empty ArmCpu compile-command.json: {cc_json}")
     arm_obj = arm_work / "ArmCpu.o"
     arm_cmd: list[str] = []
     i = 0
     while i < len(arm_args):
         tok = arm_args[i]
+        if i == 0:
+            arm_cmd.append(_substitute_compiler_argv0(tok, clang, clangxx))
+            i += 1
+            continue
         if tok.endswith("/ArmCpu.cpp"):
             arm_cmd.append(str(arm_work / "ArmCpu.cpp"))
             i += 1
@@ -1954,6 +1991,100 @@ def sign_and_pack_camera_ext(cam_dir: Path, tmp: Path) -> tuple[bytes, dict[byte
 
 
 # ---------------------------------------------------------------------------
+# VideoToolbox runtime 4K signing & clean NGPUADD2 packaging (ZERO vpu_vt_probe!)
+# ---------------------------------------------------------------------------
+
+def validate_prod_addon_names(names: object) -> None:
+    """Fail-closed guard ensuring prod NGPUADD2 never ships diagnostic probe binaries."""
+    bad_names = [
+        n for n in names  # type: ignore[union-attr]
+        if any(tok in n.lower() for tok in PROD_FORBIDDEN_ADDON_TOKENS)
+    ]
+    require(not bad_names, f"prod mode addon must not contain diagnostic probe binaries: {bad_names}")
+
+
+def sign_and_pack_vpu_vt(vt_dir: Path, tmp: Path) -> tuple[bytes, dict[bytes, tuple[int, int, int]], dict[str, object]]:
+    import codesign4k  # local tools/codesign4k.py
+
+    src_decoder = vt_dir / "H8.videodecoder"
+    require(src_decoder.is_file(), f"missing built VideoToolbox decoder: {src_decoder}")
+
+    vt_bin = tmp / "H8.videodecoder.signed"
+    shutil.copyfile(src_decoder, vt_bin)
+    vt_bin.chmod(0o755)
+
+    vt_cd = codesign4k.sign_macho_4k(vt_bin, VPU_VT_BUNDLE_ID, None)
+    require(len(vt_cd) == 40, "invalid 4K CDHash length for vpu-vt decoder")
+
+    vt_raw = vt_bin.read_bytes()
+    addon_blob = pack_ngpuadd2([
+        (VPU_VT_ADDON_PATH, 0o755, vt_raw),
+    ])
+    _, packed_names = validate_ngpuadd2(addon_blob, "vpu_vt_runtime_addon")
+    validate_prod_addon_names(packed_names)
+
+    cd_map = {
+        bytes.fromhex(vt_cd): (2, 0, 0),
+    }
+    meta = {
+        "decoder_path": VPU_VT_ADDON_PATH,
+        "decoder_bytes": len(vt_raw),
+        "decoder_cdhash": vt_cd,
+        "addon_bytes": len(addon_blob),
+        "addon_sha256": sha256_bytes(addon_blob),
+        "vpu_vt_probe_included": False,
+    }
+    return addon_blob, cd_map, meta
+
+
+def sign_and_pack_vpu_vt_probe_verify_only(
+    vt_dir: Path,
+    tmp: Path,
+) -> tuple[bytes, dict[bytes, tuple[int, int, int]], dict[str, object]]:
+    """Sign and pack verify-only vpu_vt_probe for explicit --extra-addon staging (never prod)."""
+    import codesign4k  # local tools/codesign4k.py
+
+    src_probe = vt_dir / "vpu_vt_probe"
+    require(src_probe.is_file(), f"missing built vpu_vt_probe: {src_probe}")
+
+    probe_bin = tmp / "vpu_vt_probe.signed"
+    shutil.copyfile(src_probe, probe_bin)
+    probe_bin.chmod(0o755)
+
+    probe_entitlements = {
+        "com.apple.private.security.no-container": True,
+        "com.apple.private.security.no-sandbox": True,
+        "com.apple.security.iokit-user-client-class": [
+            "Tb376fcIrisVpuUserClient",
+            "IOSurfaceRootUserClient",
+        ],
+        "com.apple.security.exception.iokit-user-client-class": [
+            "Tb376fcIrisVpuUserClient",
+            "IOSurfaceRootUserClient",
+        ],
+    }
+    probe_cd = codesign4k.sign_macho_4k(probe_bin, VPU_VT_PROBE_BUNDLE_ID, probe_entitlements)
+    require(len(probe_cd) == 40, "invalid 4K CDHash length for vpu_vt_probe")
+
+    probe_raw = probe_bin.read_bytes()
+    addon_blob = pack_ngpuadd2([
+        (VPU_VT_PROBE_ADDON_PATH, 0o755, probe_raw),
+    ])
+    cd_map = {
+        bytes.fromhex(probe_cd): (2, 0, 0),
+    }
+    meta = {
+        "probe_path": VPU_VT_PROBE_ADDON_PATH,
+        "probe_bytes": len(probe_raw),
+        "probe_cdhash": probe_cd,
+        "addon_bytes": len(addon_blob),
+        "addon_sha256": sha256_bytes(addon_blob),
+        "verify_only": True,
+    }
+    return addon_blob, cd_map, meta
+
+
+# ---------------------------------------------------------------------------
 # Kernel linking & segment/symbol verification
 # ---------------------------------------------------------------------------
 
@@ -1984,6 +2115,8 @@ def link_kernel(
     out_kernel: Path,
     tmp: Path,
     *,
+    clang: Path,
+    clangxx: Path,
     nm: Path,
     otool: Path,
     env: dict[str, str],
@@ -2015,15 +2148,17 @@ def link_kernel(
     # Build clean link command straight from UniXNU's .LDFLAGS (zero legacy link.command.json!)
     ldflags_raw = (ios_obj / ".LDFLAGS").read_bytes().replace(b"\x00", b"").decode("utf-8").strip()
     ldflags_tokens = shlex.split(ldflags_raw)
+    require(bool(ldflags_tokens), f"empty .LDFLAGS file: {ios_obj / '.LDFLAGS'}")
     fakeroot_lib = tree_root / ".cache/fakeroot/usr/local/lib/kernel"
     armdt_ar = tree_root / "build/armdt-platform/libArmDTPlatform.a"
     require(armdt_ar.is_file(), f"missing libArmDTPlatform.a: {armdt_ar}")
 
-    # Insert -target / -B right after clang++ executable
+    # Substitute recorded compiler executable with the active --llvm-bin / UNIXNU_LLVM_BIN toolchain.
+    link_compiler = _substitute_compiler_argv0(ldflags_tokens[0], clang, clangxx)
     link_cmd: list[str] = [
-        ldflags_tokens[0],
+        link_compiler,
         "-target", TARGET_TRIPLE,
-        f"-B{Path(ldflags_tokens[0]).parent}",
+        f"-B{Path(link_compiler).parent}",
         *ldflags_tokens[1:],
         "-filelist", str(merged_fl),
         "lastkerneldataconst.o",
@@ -2086,6 +2221,10 @@ def link_kernel(
         "external __Z21m4_storage_after_loadP9kmod_infob",
         "external _native_verified_block_root_authorized",
         "external _native_owner_root_accepted",
+        "external _tb376fc_perf_emit",
+        "external _tb376fc_perf_read_chunk",
+        "external _tb376fcPerfTraceRecord",
+        "external _tb376fcPerfTraceEnabled",
     ]
     for sym in req_strong:
         ok = any(sym in ln and "weak" not in ln for ln in nm_m)
@@ -2162,7 +2301,8 @@ def _guard_output_path(path: Path, label: str) -> None:
 
 
 def _redact_boot_args_for_report(args_str: str) -> str:
-    return re.sub(r"\btb376fc-wifi-psk=\S+", "tb376fc-wifi-psk=<REDACTED>", args_str)
+    redacted = re.sub(r"\btb376fc-wifi-psk=\S+", "tb376fc-wifi-psk=<REDACTED>", args_str)
+    return re.sub(r"\btb376fc-bt-target-mac=\S+", "tb376fc-bt-target-mac=<REDACTED>", redacted)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -2226,9 +2366,12 @@ def main(argv: list[str] | None = None) -> int:
     assets_dir = args.assets_dir.resolve()
     firmware_dir = args.firmware_dir.resolve()
 
-    llvm_dir = args.llvm_bin or Path(os.environ.get("UNIXNU_LLVM_BIN", str(DEFAULT_LLVM_BIN)))
-    clt_dir = args.clt_bin or Path(os.environ.get("UNIXNU_CLT_BIN", str(DEFAULT_CLT_BIN)))
+    llvm_env = os.environ.get("UNIXNU_LLVM_BIN", "").strip()
+    clt_env = os.environ.get("UNIXNU_CLT_BIN", "").strip()
+    llvm_dir = args.llvm_bin or Path(llvm_env or str(DEFAULT_LLVM_BIN))
+    clt_dir = args.clt_bin or Path(clt_env or str(DEFAULT_CLT_BIN))
     clang = resolve_tool("clang", [llvm_dir])
+    clangxx = resolve_tool("clang++", [llvm_dir])
     host_clang = resolve_tool("clang", [Path("/usr/bin"), llvm_dir])
     lld = resolve_tool("ld.lld", [Path("/usr/bin"), llvm_dir])
     llvm_nm = resolve_tool("llvm-nm", [Path("/usr/bin"), llvm_dir])
@@ -2244,7 +2387,7 @@ def main(argv: list[str] | None = None) -> int:
     mcopy_bin = resolve_tool("mcopy", host_sys_dirs)
     mdir_bin = resolve_tool("mdir", host_sys_dirs)
     fsck_fat_bin = resolve_tool("fsck.fat", host_sys_dirs)
-    assert clang and host_clang and lld and llvm_nm and ar and nm and otool and objcopy and objdump
+    assert clang and clangxx and host_clang and lld and llvm_nm and ar and nm and otool and objcopy and objdump
     assert patch_bin and mformat_bin and mmd_bin and mcopy_bin and mdir_bin and fsck_fat_bin
 
     env = deterministic_env(clt_dir)
@@ -2312,7 +2455,7 @@ def main(argv: list[str] | None = None) -> int:
         # 2. Patch & compile all 32 XNU overlays + weak defaults + ArmCpu
         fl_swaps, wd_obj, armcpu_ar = build_xnu_overlays_and_armcpu(
             unixnu_root, tree_root, ios_obj, tmp,
-            clang=clang, ar=ar, nm=nm, otool=otool, objdump=objdump, patch_bin=patch_bin,
+            clang=clang, clangxx=clangxx, ar=ar, nm=nm, otool=otool, objdump=objdump, patch_bin=patch_bin,
             root_uuid=args.root_volume_uuid, cache_uuid=args.cache_volume_uuid, data_uuid=args.data_volume_uuid,
             jobs=args.jobs, env=env,
         )
@@ -2325,7 +2468,7 @@ def main(argv: list[str] | None = None) -> int:
         abi_ar = Path(str(abi_meta["archive"]))
         print(f"[3/8] ABI gen PASS: {abi_ar.name} ({abi_meta['archive_bytes']} B, 5 families)", flush=True)
 
-        # 4. Build all 14 kernel driver archives + userspace camera-ext via tools/build.py
+        # 4. Build all 14 kernel driver archives + userspace camera-ext & vpu-vt via tools/build.py
         drv_out = tmp / "drivers-build"
         build_cmd: list[object] = [
             sys.executable, "-B", TOOLS_DIR / "build.py",
@@ -2333,7 +2476,7 @@ def main(argv: list[str] | None = None) -> int:
             "--xnu-obj-dir", ios_obj,
             "--hid-abi-dir", abi_inc,
             "--out-dir", drv_out,
-            "--only", ",".join([*KERNEL_COMPONENTS, "camera-ext"]),
+            "--only", ",".join([*KERNEL_COMPONENTS, "camera-ext", "vpu-vt"]),
             "-j", str(args.jobs),
         ]
         if args.sdk_root is not None:
@@ -2367,11 +2510,14 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(f"[4/8] Drivers PASS: {len(driver_ars)} kernel archives + upstream support + external blobs", flush=True)
 
-        # 5. Sign & pack clean userspace camera-ext (0 e2e-probe!)
+        # 5. Sign & pack clean userspace camera-ext & vpu-vt (0 e2e-probe, 0 vpu_vt_probe!)
         cam_addon_bytes, cam_cd_map, cam_meta = sign_and_pack_camera_ext(drv_out / "camera-ext", tmp)
+        vt_addon_bytes, vt_cd_map, vt_meta = sign_and_pack_vpu_vt(drv_out / "vpu-vt", tmp)
         print(
-            f"[5/8] Camera-ext PASS: UVCAssistant={cam_meta['uvc_bytes']} B (cd={str(cam_meta['uvc_cdhash'])[:12]}...), "
-            f"H6ISP={cam_meta['h6isp_bytes']} B (cd={str(cam_meta['h6isp_cdhash'])[:12]}...), e2e_probe=False",
+            f"[5/8] Userspace PASS: UVCAssistant={cam_meta['uvc_bytes']} B (cd={str(cam_meta['uvc_cdhash'])[:12]}...), "
+            f"H6ISP={cam_meta['h6isp_bytes']} B (cd={str(cam_meta['h6isp_cdhash'])[:12]}...), "
+            f"H8.videodecoder={vt_meta['decoder_bytes']} B (cd={str(vt_meta['decoder_cdhash'])[:12]}...), "
+            f"e2e_probe=False, vpu_vt_probe=False",
             flush=True,
         )
 
@@ -2381,7 +2527,7 @@ def main(argv: list[str] | None = None) -> int:
         out_kernel = kdir / "native.unstripped.noctf"
         link_meta = link_kernel(
             tree_root, ios_obj, fl_swaps, wd_obj, armcpu_ar, abi_ar, support_ar, blobs_ar,
-            driver_ars, out_kernel, kdir, nm=nm, otool=otool, env=env,
+            driver_ars, out_kernel, kdir, clang=clang, clangxx=clangxx, nm=nm, otool=otool, env=env,
         )
         print(
             f"[6/8] Kernel link PASS: {link_meta['kernel_bytes']} B, __TEXT_EXEC={link_meta['text_exec_vmsize_hex']} "
@@ -2450,6 +2596,8 @@ def main(argv: list[str] | None = None) -> int:
             addon_merges.append({"label": f"base_{idx}", "name": b_add.name, **st})
         addon_bytes, st = merge_ngpuadd2(addon_bytes, cam_addon_bytes)
         addon_merges.append({"label": "camera_ext", **st})
+        addon_bytes, st = merge_ngpuadd2(addon_bytes, vt_addon_bytes)
+        addon_merges.append({"label": "vpu_vt", **st})
         for idx, e_add in enumerate(args.extra_addon):
             addon_bytes, st = merge_ngpuadd2(addon_bytes, e_add.resolve().read_bytes())
             addon_merges.append({"label": f"extra_{idx}", "name": e_add.name, **st})
@@ -2459,8 +2607,7 @@ def main(argv: list[str] | None = None) -> int:
 
         if is_prod:
             _, final_names = validate_ngpuadd2(addon_bytes, "prod_final_addon")
-            bad_names = [n for n in final_names if "e2e-probe" in n or "e2e_probe" in n]
-            require(not bad_names, f"prod mode addon must not contain e2e-probe: {bad_names}")
+            validate_prod_addon_names(final_names)
         (pay_dir / "kernel.macho.gpuaddon").write_bytes(addon_bytes)
 
         tc_bytes = gpu_tc_p.read_bytes()
@@ -2470,6 +2617,8 @@ def main(argv: list[str] | None = None) -> int:
             tc_merges.append({"label": f"base_{idx}", "name": b_tc.name, **st})
         tc_bytes, st = merge_v2_trustcache_bundle(tc_bytes, cam_cd_map)
         tc_merges.append({"label": "camera_ext", **st})
+        tc_bytes, st = merge_v2_trustcache_bundle(tc_bytes, vt_cd_map)
+        tc_merges.append({"label": "vpu_vt", **st})
         for idx, e_tc in enumerate(args.extra_trustcache):
             tc_bytes, st = merge_v2_trustcache_bundle(tc_bytes, _load_extra_cdhashes(e_tc.resolve()))
             tc_merges.append({"label": f"extra_{idx}", "name": e_tc.name, **st})
@@ -2537,6 +2686,7 @@ def main(argv: list[str] | None = None) -> int:
                 "adt_sha256": sha256_bytes(adt_bytes),
                 "adt_acoustic_id": adt_aid_info,
                 "camera_ext": cam_meta,
+                "vpu_vt": vt_meta,
                 "addon_bytes": len(addon_bytes),
                 "addon_merges": addon_merges,
                 "trustcache_bytes": len(tc_bytes),

@@ -3,7 +3,8 @@
 """Standalone arm64e cross-compiler and safety auditor for UniXNU-tb376fc.
 
 Builds all kernel driver static archives (libtb376fc_*.a) and the userspace
-camera extension binaries (Tb376fcCameraExtension + H6ISP.mediacapture)
+components (camera-ext: Tb376fcCameraExtension + H6ISP.mediacapture,
+gpu-metal-shim: libtb376fc_gpu_metal_shim.a, vpu-vt: H8.videodecoder + vpu_vt_probe)
 strictly from UniXNU-tb376fc/drivers/ and an external UniXNU checkout
 (--unixnu-root / UNIXNU_ROOT), writing all outputs strictly under --out-dir
 without modifying the git working tree.
@@ -179,6 +180,7 @@ COMPONENTS: tuple[ComponentSpec, ...] = (
         sources=(
             "drivers/common/Tb376fcKeyStoreProbe.cpp",
             "drivers/common/Tb376fcLateRegistration.cpp",
+            "drivers/common/Tb376fcPerfTrace.c",
             "drivers/common/Tb376fcPeripheralsGlue.cpp",
             "drivers/common/Tb376fcQcomIpcSmmu.cpp",
             "drivers/common/verified_root.c",
@@ -637,6 +639,11 @@ def discover_xnu_context(unixnu_root: Path, xnu_obj_override: Path | None) -> Xn
         xnu_obj_dir = cpo_json.parents[2].resolve()
 
     # Expected tree layout: <tree>/build/xnu/ios-obj/DEVELOPMENT_ARM64_*
+    if len(xnu_obj_dir.parents) <= 3:
+        raise BuildError(
+            f"Unexpected --xnu-obj-dir layout ({xnu_obj_dir}); "
+            "expected <tree>/build/xnu/ios-obj/DEVELOPMENT_ARM64_*"
+        )
     tree_root = xnu_obj_dir.parents[3]
     bsd_jsons = sorted((xnu_obj_dir / "bsd/DEVELOPMENT").glob("*.o.json"))
     if not bsd_jsons:
@@ -1568,7 +1575,7 @@ def build_vpu_vt_component(
         "CoreFoundation",
     ]
 
-    plugin_bin = vt_out_dir / "Tb376fcVpuVT"
+    plugin_bin = vt_out_dir / "H8.videodecoder"
     run_cmd(
         [
             tc.clangxx,
@@ -1583,7 +1590,7 @@ def build_vpu_vt_component(
             obj_plugin,
             f"--ld-path={tc.ld64}",
             "-dynamiclib",
-            "-Wl,-install_name,/System/Library/VideoCodecs/Tb376fcVpuVT.bundle/Tb376fcVpuVT",
+            "-Wl,-install_name,/System/Library/VideoDecoders/H8.videodecoder",
             "-Wl,-dead_strip",
             "-Wl,-platform_version,ios,27.0,26.2",
             "-Wl,-fixup_chains",

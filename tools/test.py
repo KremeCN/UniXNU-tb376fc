@@ -2,9 +2,9 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Unified host test, header syntax, and repository hygiene runner for UniXNU-tb376fc.
 
-Compiles and executes all 49 standalone driver/XNU ASan+UBSan suites, strict ISO C11/C++17
-header checks, and repository hygiene gates strictly inside a temporary directory
-(leaving zero build artifacts in the working tree).
+Compiles and executes all 58 standalone driver/XNU ASan+UBSan suites, 10 strict ISO C11/C++17
+header checks, and 9 repository hygiene/tooling gates (77 total targets) strictly inside a
+temporary directory (leaving zero build artifacts in the working tree).
 """
 from __future__ import annotations
 
@@ -108,6 +108,27 @@ def _build_registry() -> list[SuiteSpec]:
             description="Deterministic Metal ISP MTLB v2.8 AIR64 generator check",
             py_cmd=("drivers/camera/extension/gen_camera_isp_metallib.py", "--check"),
         ),
+        SuiteSpec(
+            name="test_analyze_perf_trace",
+            subsystem="common",
+            kind="hygiene",
+            description="PRF1 binary trace analyzer synthetic self-test (JSON/CSV/Perfetto/root-cause)",
+            py_cmd=("tools/perf/analyze_perf_trace.py", "--self-test"),
+        ),
+        SuiteSpec(
+            name="test_compare_ab_runs",
+            subsystem="tools",
+            kind="hygiene",
+            description="A/B PerfTrace run aggregator & regression detector synthetic self-test",
+            py_cmd=("tools/perf/compare_ab_runs.py", "--self-test"),
+        ),
+        SuiteSpec(
+            name="test_usb_perf_client",
+            subsystem="tools",
+            kind="hygiene",
+            description="TDBG v1 USB perf-trace client offline mock-transport self-test (7 checks)",
+            py_cmd=("tools/perf/usb_perf_client.py", "--self-test"),
+        ),
 
         # --- Strict C11 / C++17 Header & Host-Stub Syntax Checks ---
         SuiteSpec(
@@ -130,6 +151,27 @@ def _build_registry() -> list[SuiteSpec]:
             std="c++17",
             includes=("drivers/common",),
             header_code='#include "Tb376fcSharedAbi.h"\nint shared_abi_cxx_ok() { return 0; }\n',
+        ),
+        SuiteSpec(
+            name="headers_perf_trace_c11",
+            subsystem="headers",
+            kind="header",
+            description="Tb376fcPerfTrace.h ISO C11 -pedantic",
+            lang="c",
+            std="c11",
+            pedantic=True,
+            includes=("drivers/common",),
+            header_code='#include "Tb376fcPerfTrace.h"\nuint32_t perf_c11_ok(void) { return TB376FC_PERF_TRACE_MAGIC; }\n',
+        ),
+        SuiteSpec(
+            name="headers_perf_trace_cxx17",
+            subsystem="headers",
+            kind="header",
+            description="Tb376fcPerfTrace.h C++17",
+            lang="c++",
+            std="c++17",
+            includes=("drivers/common",),
+            header_code='#include "Tb376fcPerfTrace.h"\nuint32_t perf_cxx_ok() { return TB376FC_PERF_TRACE_MAGIC; }\n',
         ),
         SuiteSpec(
             name="headers_ufs_storage_c11",
@@ -165,11 +207,13 @@ def _build_registry() -> list[SuiteSpec]:
                 '#include "Tb376fcProMotion.h"\n'
                 '#include "Tb376fcDispUlps.h"\n'
                 '#include "Tb376fcDpuLlcc.h"\n'
+                '#include "Tb376fcDispPacing.h"\n'
                 '#include "Tb376fcUsbOtg.h"\n'
                 '#include "Tb376fcDpAltMode.h"\n'
                 "uint32_t disp_dp_c11_ok(void) {\n"
                 "    return TB376FC_OTG_GLINK_OWNER_ALTMODE | TB376FC_OTGR_MAGIC |\n"
-                "           TB376FC_DP_CTL_FLUSH_SINGLE_LM | TB376FC_DP_AUDIO_NAUD_DEFAULT;\n"
+                "           TB376FC_DP_CTL_FLUSH_SINGLE_LM | TB376FC_DP_AUDIO_NAUD_DEFAULT |\n"
+                "           TB376FC_DISP_PERF_EVT_LATCH;\n"
                 "}\n"
             ),
         ),
@@ -231,12 +275,23 @@ def _build_registry() -> list[SuiteSpec]:
             ),
         ),
 
-        # --- Common (2 suites) ---
+        # --- Common (6 suites) ---
+        SuiteSpec(
+            name="test_perf_trace",
+            subsystem="common",
+            kind="test",
+            description="PRF1 binary perf trace ring wrap, MT stress, zero-cost disabled path & USB framing (7 tests)",
+            needs_shared=("perf_trace",),
+            defines=("TB376FC_PERF_HOST_TEST=1",),
+            includes=("drivers/common",),
+            sources=("drivers/common/tests/test_perf_trace.cpp",),
+            libs=("-lpthread",),
+        ),
         SuiteSpec(
             name="test_qcom_ipc_smmu",
             subsystem="common",
             kind="test",
-            description="QCOM IPC/SMMU page-table, EXIDS SMR, IPCC, GLINK, SMEM & DRV2 RPMh (14 tests)",
+            description="QCOM IPC/SMMU page-table, EXIDS SMR, IPCC, GLINK, SMEM & DRV2 RPMh (23 tests)",
             needs_shared=("qcom_ipc",),
             defines=("TB376FC_IPC2_HOST_TEST=1",),
             includes=("drivers/common",),
@@ -303,7 +358,7 @@ def _build_registry() -> list[SuiteSpec]:
             name="test_audio",
             subsystem="audio",
             kind="test",
-            description="Quad-speaker AW88461, SPF, DSP, ZeroTS & 3-way DP GPR demux (15 suites)",
+            description="Quad-speaker AW88461, SPF, DSP, ZeroTS & 3-way DP GPR demux (19 suites)",
             needs_shared=("audio_acf", "qcom_ipc"),
             defines=("TB376FC_AUDIO_HOST_TEST=1", "TB376FC_IPC2_HOST_TEST=1"),
             includes=("drivers/audio", "drivers/common"),
@@ -319,7 +374,7 @@ def _build_registry() -> list[SuiteSpec]:
             name="test_mic_tx",
             subsystem="audio",
             kind="test",
-            description="WCD939x/SWR2/VA-TX microphone capture & SPF TX graph (6 suites)",
+            description="WCD939x/SWR2/VA-TX microphone capture & SPF TX graph (9 suites)",
             defines=("TB376FC_MIC_HOST_TEST=1",),
             includes=("drivers/audio", "drivers/common"),
             sources=(
@@ -331,12 +386,12 @@ def _build_registry() -> list[SuiteSpec]:
             ),
         ),
 
-        # --- Power (3 suites) ---
+        # --- Power (4 suites) ---
         SuiteSpec(
             name="test_smart_battery",
             subsystem="power",
             kind="test",
-            description="Smart Battery, SPMI RO, GLINK firewall, 45W PD & PWR1 ring (13 suites)",
+            description="Smart Battery, SPMI RO, GLINK firewall, 45W PD & PWR1 ring (14 suites)",
             defines=("TB376FC_PWR_HOST_TEST=1",),
             includes=("drivers/power", "drivers/common"),
             sources=(
@@ -357,10 +412,22 @@ def _build_registry() -> list[SuiteSpec]:
             ),
         ),
         SuiteSpec(
+            name="test_epss_smooth",
+            subsystem="power",
+            kind="test",
+            description="EPSS smooth governor, sub-ms touch boost, CPU-busy floor, hysteresis & placement (8 suites)",
+            defines=("TB376FC_RTC_HOST_TEST=1",),
+            includes=("drivers/power", "drivers/common"),
+            sources=(
+                "drivers/power/test_epss_smooth.cpp",
+                "drivers/power/Tb376fcEpssSmooth.cpp",
+            ),
+        ),
+        SuiteSpec(
             name="test_vpu",
             subsystem="power",
             kind="test",
-            description="Iris 3.3 VPU unclocked barrier, PAS ELF, HFI v4, multi-session & VT helpers (10 suites)",
+            description="Iris 3.3 VPU unclocked barrier, PAS ELF, HFI v4, multi-session & VT helpers (14 suites)",
             defines=("TB376FC_VPU_HOST_TEST=1",),
             includes=("drivers/power", "drivers/common"),
             sources=(
@@ -373,12 +440,12 @@ def _build_registry() -> list[SuiteSpec]:
             ),
         ),
 
-        # --- Video / VideoToolbox Bridge (1 suite) ---
+        # --- Video / VideoToolbox Bridge (2 suites) ---
         SuiteSpec(
             name="test_vpu_vt",
             subsystem="video",
             kind="test",
-            description="Userspace VideoToolbox H.264/HEVC decoder bridge, OOB IPC & PSC remap (8 suites)",
+            description="Userspace VideoToolbox H.264/HEVC bridge, SPS validation, B-frame reorder & seek reset (13 suites)",
             defines=("TB376FC_VPU_HOST_TEST=1",),
             includes=("drivers/video/vt", "drivers/power", "drivers/common"),
             sources=(
@@ -387,6 +454,13 @@ def _build_registry() -> list[SuiteSpec]:
                 "drivers/video/vt/Tb376fcVpuVtCore.cpp",
                 "drivers/power/Tb376fcVpuFmt.cpp",
             ),
+        ),
+        SuiteSpec(
+            name="test_vpu_vt_pack",
+            subsystem="video",
+            kind="hygiene",
+            description="VideoToolbox 4K signing, NGPUADD2/TrustCache packing & prod probe-exclusion guard",
+            py_cmd=("-m", "unittest", "tests/test_vpu_vt_pack.py"),
         ),
 
         # --- Storage (2 suites) ---
@@ -431,7 +505,7 @@ def _build_registry() -> list[SuiteSpec]:
             name="test_wifi_ps",
             subsystem="connectivity/wifi",
             kind="test",
-            description="WCN7750 S2Idle power-save, WFR1 ring & SRNG guards (15 suites)",
+            description="WCN7750 S2Idle power-save, WFR1 ring & SRNG guards (18 suites)",
             needs_shared=("wifi_core", "wifi_a11", "qcom_ipc"),
             defines=("TB376FC_WIFI_HOST_TEST=1",),
             includes=("drivers/connectivity/wifi", "drivers/common"),
@@ -588,9 +662,10 @@ def _build_registry() -> list[SuiteSpec]:
             name="test_usb_net_dbg",
             subsystem="connectivity/usb",
             kind="test",
-            description="USB DebugLog framed packetizer & CDC-NCM NTB16 (13 tests)",
+            description="USB DebugLog framed packetizer, 0x8E/0x8F perf pull, 0x86 swipe & CDC-NCM NTB16 (16 tests)",
+            needs_shared=("perf_trace",),
             extra_flags=("-Wno-unused-parameter",),
-            defines=("TB376FC_USB_HOST_TEST=1",),
+            defines=("TB376FC_USB_HOST_TEST=1", "TB376FC_PERF_HOST_TEST=1"),
             includes=("drivers/connectivity/usb", "drivers/audio", "drivers/common"),
             sources=(
                 "drivers/connectivity/usb/test_usb_net_dbg.cpp",
@@ -614,7 +689,15 @@ def _build_registry() -> list[SuiteSpec]:
             ),
         ),
 
-        # --- Display / DPU (5 suites) ---
+        # --- Display / DPU (6 suites) ---
+        SuiteSpec(
+            name="test_dpu_pacing",
+            subsystem="display/dpu",
+            kind="test",
+            description="DPU per-surface fence pacing, VBlank phase alignment & early-retire invariants (9 suites)",
+            includes=("drivers/display/dpu",),
+            sources=("drivers/display/dpu/test_dpu_pacing.cpp",),
+        ),
         SuiteSpec(
             name="test_dpu_pcc",
             subsystem="display/dpu",
@@ -635,7 +718,7 @@ def _build_registry() -> list[SuiteSpec]:
             name="test_promotion",
             subsystem="display/dpu",
             kind="test",
-            description="Adaptive 120 Hz ProMotion, VBlank guard & 2-stage latch timer (19 tests)",
+            description="Adaptive 120 Hz ProMotion, VBlank guard & 2-stage latch timer (20 tests)",
             includes=("drivers/display/dpu",),
             sources=("drivers/display/dpu/test_promotion.cpp",),
         ),
@@ -661,7 +744,7 @@ def _build_registry() -> list[SuiteSpec]:
             name="test_dp_ext",
             subsystem="display/dp",
             kind="test",
-            description="DP Alt-Mode external display, PM & DP Audio (12 suites)",
+            description="DP Alt-Mode external display, PM & DP Audio (15 suites)",
             defines=("TB376FC_DP_HOST_TEST=1",),
             includes=("drivers/display/dp", "drivers/connectivity/usb", "drivers/common"),
             sources=(
@@ -674,7 +757,7 @@ def _build_registry() -> list[SuiteSpec]:
             name="test_usb_dp",
             subsystem="display/dp",
             kind="test",
-            description="USB-OTG + DP Alt-Mode + Hub/Dock integration (11 suites)",
+            description="USB-OTG + DP Alt-Mode + Hub/Dock integration (12 suites)",
             defines=("TB376FC_OTG_HOST_TEST=1", "TB376FC_DP_HOST_TEST=1"),
             includes=("drivers/display/dp", "drivers/connectivity/usb", "drivers/common"),
             sources=(
@@ -689,7 +772,7 @@ def _build_registry() -> list[SuiteSpec]:
             name="test_camera_kernel",
             subsystem="camera",
             kind="test",
-            description="CAMSS IFE/CSIPHY/CCI/VCM kernel core (9 suites)",
+            description="CAMSS IFE/CSIPHY/CCI/VCM kernel core (11 suites)",
             includes=("drivers/camera/kernel",),
             sources=(
                 "drivers/camera/kernel/Tb376fcCameraCore.cpp",
@@ -700,7 +783,7 @@ def _build_registry() -> list[SuiteSpec]:
             name="test_camera_ext",
             subsystem="camera",
             kind="test",
-            description="UVC extension, RAW10->NV12 ISP, IPC & H6ISP shim (25 suites)",
+            description="UVC extension, RAW10->NV12 ISP, IPC & H6ISP shim (28 suites)",
             includes=("drivers/camera/kernel", "drivers/camera/extension", "drivers/camera/h6isp-shim"),
             sources=(
                 "drivers/camera/extension/Tb376fcCameraIsp.cpp",
@@ -710,7 +793,7 @@ def _build_registry() -> list[SuiteSpec]:
             ),
         ),
 
-        # --- GPU (7 suites) ---
+        # --- GPU (9 suites) ---
         SuiteSpec(
             name="test_gpu_ifpc",
             subsystem="gpu",
@@ -777,13 +860,38 @@ def _build_registry() -> list[SuiteSpec]:
             env=(("ASAN_OPTIONS", "detect_leaks=0"),),
         ),
         SuiteSpec(
+            name="test_gpu_scheduler",
+            subsystem="gpu",
+            kind="test",
+            description="Adreno 825 KMD dependency-preserving SW priority scheduler, PI, aging & perf packing",
+            extra_flags=("-O2",),
+            defines=("TB376FC_A825_HOST_TEST=1",),
+            includes=("drivers/gpu/kmd",),
+            sources=("drivers/gpu/kmd/test_gpu_scheduler.cpp",),
+            env=(("ASAN_OPTIONS", "detect_leaks=0"),),
+        ),
+        SuiteSpec(
             name="test_gpu_metal_addon",
             subsystem="gpu",
             kind="test",
-            description="AdrenoMetal, Turnip, metal2vulkan & Lock Screen clock 22-suite host verifier",
+            description="AdrenoMetal, Turnip, metal2vulkan & Lock Screen clock 25-suite host verifier",
             extra_flags=("-O2", "-pthread"),
             includes=("drivers/gpu/metal",),
             sources=("drivers/gpu/metal/test_gpu_addon.cpp",),
+            env=(("ASAN_OPTIONS", "detect_leaks=0"),),
+        ),
+        SuiteSpec(
+            name="test_gpu_gmem_policy",
+            subsystem="gpu",
+            kind="test",
+            description="Turnip Adreno 825 GMEM NoBin policy, shader tuning, BO cache & StoreDontCare verifier",
+            extra_flags=("-O2",),
+            pedantic=True,
+            patch_headers=(
+                ("patches/turnip/0005-gmem-store-dontcare-and-nobin-policy.patch", "src/freedreno/vulkan/tu_gmem_policy.h"),
+                ("patches/turnip/0006-a825-fp16-and-bo-cache-tuning.patch", "src/freedreno/vulkan/tu_a825_tuning.h"),
+            ),
+            sources=("drivers/gpu/tests/test_gpu_gmem_policy.cpp",),
             env=(("ASAN_OPTIONS", "detect_leaks=0"),),
         ),
 
@@ -792,7 +900,7 @@ def _build_registry() -> list[SuiteSpec]:
             name="test_imu",
             subsystem="sensors",
             kind="test",
-            description="ADSP QSH IMU, FastRPC sensorspd, ALS & Hall QSH (12 suites)",
+            description="ADSP QSH IMU, FastRPC sensorspd, ALS & Hall QSH (13 suites)",
             defines=("TB376FC_IMU_HOST_TEST=1",),
             includes=("drivers/sensors/imu", "drivers/sensors/sensors"),
             sources=("drivers/sensors/imu/Tb376fcImu.cpp", "drivers/sensors/imu/test_imu.cpp"),
@@ -809,7 +917,7 @@ def _build_registry() -> list[SuiteSpec]:
             name="test_sensors_peripherals",
             subsystem="sensors",
             kind="test",
-            description="Hall RO, cover-open wake, boot-flat & post-SB orient sync (11 suites)",
+            description="Hall RO, cover-open wake, boot-flat & post-SB orient sync (12 suites)",
             defines=("TB376FC_HID2_HOST_TEST=1",),
             includes=("drivers/sensors/sensors",),
             sources=(
@@ -823,7 +931,7 @@ def _build_registry() -> list[SuiteSpec]:
             name="test_multitouch",
             subsystem="input",
             kind="test",
-            description="10-finger Parallel Mode multi-touch HID & palm-rejection concurrency (8 suites)",
+            description="10-finger Parallel Mode multi-touch HID & palm-rejection concurrency (10 suites)",
             includes=("drivers/input/touch",),
             sources=("drivers/input/touch/test_multitouch.cpp",),
         ),
@@ -906,6 +1014,16 @@ def _build_shared_objects(
             [cc, "-std=c11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
              "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
              "-Idrivers/common", "-c", "drivers/common/verified_root.c", "-o", str(out)],
+        ))
+
+    if "perf_trace" in needed:
+        out = obj_dir / "Tb376fcPerfTrace.o"
+        tasks.append((
+            "perf_trace", out,
+            [cc, "-std=c11", "-pedantic", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+             "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+             "-DTB376FC_PERF_HOST_TEST=1",
+             "-Idrivers/common", "-c", "drivers/common/Tb376fcPerfTrace.c", "-o", str(out)],
         ))
 
     if "qcom_ipc" in needed:

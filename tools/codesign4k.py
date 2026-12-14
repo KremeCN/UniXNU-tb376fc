@@ -109,11 +109,16 @@ def _exec_seg_flags(filetype: int, ent: dict | None) -> int:
 
 def sign_macho_4k(path: Path, identifier: str, entitlements: dict | None = None) -> str:
     raw = bytearray(path.read_bytes())
+    if len(raw) < 32:
+        raise ValueError(f"{path}: file too small for 64-bit Mach-O header ({len(raw)} B)")
     magic, _cputype, _cpusubtype, filetype, ncmds, sizeofcmds, _mh_flags, _reserved = struct.unpack_from(
         "<8I", raw, 0
     )
     if magic != MH_MAGIC_64:
         raise ValueError(f"{path}: not a 64-bit Mach-O")
+    cmds_end = 32 + sizeofcmds
+    if cmds_end > len(raw):
+        raise ValueError(f"{path}: Mach-O load commands extend past EOF ({cmds_end} > {len(raw)})")
 
     off = 32
     text_seg = None
@@ -123,12 +128,20 @@ def sign_macho_4k(path: Path, identifier: str, entitlements: dict | None = None)
     first_sect_off = len(raw)
 
     for _ in range(ncmds):
+        if off + 8 > cmds_end:
+            raise ValueError(f"{path}: truncated load command header at offset {off}")
         cmd, cmdsize = struct.unpack_from("<II", raw, off)
+        if cmdsize < 8 or off + cmdsize > cmds_end:
+            raise ValueError(f"{path}: invalid load command size {cmdsize} at offset {off}")
         if cmd == LC_SEGMENT_64:
+            if cmdsize < 72:
+                raise ValueError(f"{path}: truncated LC_SEGMENT_64 at offset {off}")
             segname = raw[off + 8 : off + 24].split(b"\x00")[0].decode("ascii", errors="ignore")
             vmaddr, vmsize, fileoff, filesize, _maxp, _initp, nsects, _segflags = struct.unpack_from(
                 "<4Q4I", raw, off + 24
             )
+            if 72 + nsects * 80 > cmdsize:
+                raise ValueError(f"{path}: LC_SEGMENT_64 {segname!r} section count {nsects} exceeds cmdsize {cmdsize}")
             if segname == "__TEXT":
                 text_seg = (vmaddr, vmsize, fileoff, filesize)
             elif segname == "__LINKEDIT":
@@ -140,21 +153,35 @@ def sign_macho_4k(path: Path, identifier: str, entitlements: dict | None = None)
                 if 0 < sect_fileoff < first_sect_off:
                     first_sect_off = sect_fileoff
         elif cmd == LC_CODE_SIGNATURE:
+            if cmdsize < 16:
+                raise ValueError(f"{path}: truncated LC_CODE_SIGNATURE at offset {off}")
             existing_cs = (off, *struct.unpack_from("<II", raw, off + 8))
         off += cmdsize
 
     if text_seg is None or linkedit_off is None or linkedit_seg is None:
         raise ValueError(f"{path}: missing __TEXT or __LINKEDIT segment")
 
+    le_vmaddr, _le_vmsize, le_fileoff, _le_filesize = linkedit_seg
+    if le_fileoff > len(raw):
+        raise ValueError(f"{path}: __LINKEDIT fileoff {le_fileoff:#x} exceeds file size {len(raw):#x}")
+
     if existing_cs is not None:
-        cs_lc_off, old_sig_off, _old_sig_sz = existing_cs
-        raw = raw[:old_sig_off]
+        cs_lc_off, old_sig_off, old_sig_sz = existing_cs
+        if old_sig_off > 0:
+            if old_sig_off < le_fileoff or old_sig_off > len(raw):
+                raise ValueError(
+                    f"{path}: invalid existing LC_CODE_SIGNATURE dataoff {old_sig_off:#x} "
+                    f"(expected within [{le_fileoff:#x}, {len(raw):#x}])"
+                )
+            raw = raw[:old_sig_off]
+        elif old_sig_sz != 0:
+            raise ValueError(f"{path}: invalid LC_CODE_SIGNATURE (dataoff=0, datasize={old_sig_sz})")
     else:
-        if 32 + sizeofcmds + 16 > first_sect_off:
+        if cmds_end + 16 > first_sect_off:
             raise ValueError(
-                f"{path}: insufficient header padding for LC_CODE_SIGNATURE ({32 + sizeofcmds} vs {first_sect_off})"
+                f"{path}: insufficient header padding for LC_CODE_SIGNATURE ({cmds_end} vs {first_sect_off})"
             )
-        cs_lc_off = 32 + sizeofcmds
+        cs_lc_off = cmds_end
         ncmds += 1
         sizeofcmds += 16
         struct.pack_into("<2I", raw, 16, ncmds, sizeofcmds)

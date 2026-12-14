@@ -266,6 +266,33 @@ class TestCheckHygiene(unittest.TestCase):
             self.assertEqual(count_all, 2)
             self.assertTrue(len(v_all) > 0)
 
+    def test_staged_mode_scans_index_blob_not_working_tree(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            subprocess.run(["git", "-C", str(root), "init", "-b", "main"], check=True, capture_output=True)
+            # 1. Stage a leaked file, then clean working tree without re-staging -> --staged MUST still fail!
+            leak_f = root / "leak.c"
+            leak_f.write_text("/* " + "P" + "14 leak */\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "add", "leak.c"], check=True, capture_output=True)
+            leak_f.write_text("int clean = 1;\n", encoding="utf-8")
+
+            count_staged, v_staged = check_hygiene.scan_repository(root, staged_only=True)
+            self.assertEqual(count_staged, 1)
+            self.assertTrue(
+                any(v.rule == "phase-tag-delimited" for v in v_staged),
+                f"Expected staged index blob leak to be caught, got {v_staged}",
+            )
+
+            # 2. Re-stage clean content, then add an unstaged leak in working tree -> --staged PASS, full FAIL
+            subprocess.run(["git", "-C", str(root), "add", "leak.c"], check=True, capture_output=True)
+            leak_f.write_text("/* " + "P" + "14 unstaged */\n", encoding="utf-8")
+            count_clean, v_clean = check_hygiene.scan_repository(root, staged_only=True)
+            self.assertEqual(count_clean, 1)
+            self.assertEqual(v_clean, [])
+
+            _, v_wt = check_hygiene.scan_repository(root, staged_only=False)
+            self.assertTrue(any(v.rule == "phase-tag-delimited" for v in v_wt))
+
     def test_itanium_mangled_ptr_exemption_is_strict(self) -> None:
         # Genuine Apple IOKit Itanium C++ ABI mangled pointer-to-type parameter encodings.
         allowed_mangled = [

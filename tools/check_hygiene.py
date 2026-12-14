@@ -569,18 +569,17 @@ def scan_text(
     return violations
 
 
-def scan_file(
-    file_path: Path,
+def scan_bytes(
+    data: bytes,
     rel_path: str,
     extra_forbidden: Sequence[str] = (),
+    *,
+    is_symlink: bool = False,
 ) -> list[Violation]:
-    """Scan a single file or symlink (path, symlink target, binary magic, and text rules)."""
+    """Scan a single path and its raw bytes (or symlink target bytes)."""
     violations = scan_path_name(rel_path, extra_forbidden=extra_forbidden)
-    if file_path.is_symlink():
-        try:
-            target = os.readlink(file_path)
-        except OSError:
-            return violations
+    if is_symlink:
+        target = data.decode("utf-8", errors="replace")
         for v in scan_text(target, rel_path, extra_forbidden=extra_forbidden):
             violations.append(
                 Violation(
@@ -592,10 +591,7 @@ def scan_file(
                 )
             )
         return violations
-    if not file_path.is_file():
-        return violations
 
-    data = file_path.read_bytes()
     bin_violations = check_binary_magic(data, rel_path.replace("\\", "/"))
     if bin_violations:
         violations.extend(bin_violations)
@@ -604,6 +600,102 @@ def scan_file(
     text = data.decode("utf-8", errors="replace")
     violations.extend(scan_text(text, rel_path, extra_forbidden=extra_forbidden))
     return violations
+
+
+def scan_file(
+    file_path: Path,
+    rel_path: str,
+    extra_forbidden: Sequence[str] = (),
+) -> list[Violation]:
+    """Scan a single file or symlink (path, symlink target, binary magic, and text rules)."""
+    if file_path.is_symlink():
+        try:
+            target = os.readlink(file_path)
+        except OSError:
+            return scan_path_name(rel_path, extra_forbidden=extra_forbidden)
+        return scan_bytes(
+            target.encode("utf-8", errors="surrogateescape"),
+            rel_path,
+            extra_forbidden=extra_forbidden,
+            is_symlink=True,
+        )
+    if not file_path.is_file():
+        return scan_path_name(rel_path, extra_forbidden=extra_forbidden)
+
+    return scan_bytes(file_path.read_bytes(), rel_path, extra_forbidden=extra_forbidden)
+
+
+def _scan_staged_index(
+    root: Path,
+    extra_forbidden: Sequence[str] = (),
+) -> tuple[int, list[Violation]]:
+    """Scan staged git index blobs directly (`git show :<path>` / `cat-file`) rather than working tree."""
+    if not (root / ".git").exists():
+        raise RuntimeError("--staged requires a git repository")
+
+    diff_proc = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(root),
+            "diff",
+            "--cached",
+            "--name-only",
+            "--diff-filter=ACMR",
+            "-z",
+        ],
+        capture_output=True,
+        check=True,
+    )
+    staged_paths = sorted(
+        {
+            p.decode("utf-8", errors="surrogateescape")
+            for p in diff_proc.stdout.split(b"\x00")
+            if p
+        }
+    )
+    if not staged_paths:
+        return 0, []
+
+    stage_proc = subprocess.run(
+        ["git", "-C", str(root), "ls-files", "--stage", "-z"],
+        capture_output=True,
+        check=True,
+    )
+    index_entries: dict[str, tuple[str, str]] = {}
+    for rec in stage_proc.stdout.split(b"\x00"):
+        if not rec or b"\t" not in rec:
+            continue
+        meta_b, path_b = rec.split(b"\t", 1)
+        meta_parts = meta_b.decode("ascii", errors="replace").split()
+        if len(meta_parts) >= 2:
+            rel_key = path_b.decode("utf-8", errors="surrogateescape")
+            index_entries[rel_key] = (meta_parts[0], meta_parts[1])
+
+    violations: list[Violation] = []
+    scanned = 0
+    for rel in staged_paths:
+        entry = index_entries.get(rel)
+        if entry is None:
+            continue
+        mode, blob_oid = entry
+        if mode == "160000":
+            continue
+        blob_proc = subprocess.run(
+            ["git", "-C", str(root), "cat-file", "blob", blob_oid],
+            capture_output=True,
+            check=True,
+        )
+        violations.extend(
+            scan_bytes(
+                blob_proc.stdout,
+                rel,
+                extra_forbidden=extra_forbidden,
+                is_symlink=(mode == "120000"),
+            )
+        )
+        scanned += 1
+    return scanned, violations
 
 
 def discover_files(root: Path, staged_only: bool = False) -> list[Path]:
@@ -673,7 +765,9 @@ def scan_repository(
     extra_forbidden: Sequence[str] = (),
 ) -> tuple[int, list[Violation]]:
     """Scan all selected files under root. Returns (files_scanned, violations)."""
-    files = discover_files(root, staged_only=staged_only)
+    if staged_only:
+        return _scan_staged_index(root, extra_forbidden=extra_forbidden)
+    files = discover_files(root, staged_only=False)
     violations: list[Violation] = []
     for full in files:
         rel = full.relative_to(root).as_posix()
