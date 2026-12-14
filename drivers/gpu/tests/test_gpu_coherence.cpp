@@ -228,6 +228,100 @@ int main() {
     assert(tb376fcA825CheckBoMapRequireUncached(true, false, false, 3u, 0u, 2u, 0u) == kA825BoMapProbeOk);
     assert(tb376fcA825CheckBoMapRequireUncached(false, false, false, 3u, 0u, 2u, 0u) == kA825BoMapProbeOk);
 
-    std::printf("PASS: KMD Coherence(32-case) + RangeAlign + pmap_batch WIMG + Graveyard/Overflow + MemoryPressure/RequireUncached ASan+UBSan\n");
+    // 5. LLCC DPU scanout marker (tb376fc_a825_mark_dpu_scanout_llcc_pa pure-core):
+    //    clears hasCacheable so 0x7102 becomes a no-op while preserving GPU PTE attrIdx=2 (WBWA-LLCC)!
+    {
+        uint64_t scanTbl[kA825MaxDpuScanPa0] = {};
+        uint32_t scanCnt = 0u;
+        const uint64_t paScan2 = 0x8cca44000ull; // Scanout #2 (30.8 MB, hc=1)
+        const uint64_t paScan1 = 0x8cbe65000ull; // Scanout #1 (WCOMB, hc=0)
+        const uint64_t paExtDp = 0x8d0000000ull; // External DP NC scanout
+
+        // Invalid (zero / unaligned) PA rejected cleanly
+        assert(!tb376fcA825RecordDpuScanLlccPa0(scanTbl, &scanCnt, 0ull));
+        assert(!tb376fcA825RecordDpuScanLlccPa0(scanTbl, &scanCnt, paScan2 | 1ull));
+        assert(!tb376fcA825RecordDpuScanLlccPa0(scanTbl, &scanCnt, paScan2 | 0x800ull));
+        assert(tb376fcA825LookupDpuScanMode(scanTbl, scanCnt, paScan2) == kA825DpuScanNone);
+        assert(tb376fcA825LookupDpuScanMode(scanTbl, scanCnt, paScan2 | 1ull) == kA825DpuScanNone);
+
+        // 5a. Import-then-mark on Scanout #2 (hc=1, attr=2):
+        //     initially 0x7102 would flush; after LLCC mark, ONE initial flush is requested,
+        //     hasCacheable clears, isDpuScanout sets, attrIdx stays 2 (LLCC), and 0x7102 skips!
+        bool boHasCacheable = true;
+        bool boCacheableDram = true;
+        bool boCoherent = false;
+        bool boIsDpuScanout = false;
+        bool removedCache = false;
+        uint32_t mappedAttr = tb376fcA825CalcImportAttrIdx(true, false, 0u, true, true);
+        assert(mappedAttr == 2u);
+        assert(tb376fcA825CleanImportBoHitNeedsFlush(boHasCacheable));
+
+        assert(tb376fcA825RecordDpuScanLlccPa0(scanTbl, &scanCnt, paScan2));
+        assert(scanCnt == 1u);
+        assert(!tb376fcA825RecordDpuScanLlccPa0(scanTbl, &scanCnt, paScan2)); // dedup
+        assert(tb376fcA825LookupDpuScanMode(scanTbl, scanCnt, paScan2) == kA825DpuScanLlcc);
+        assert(!tb376fcA825HasDpuScanPa0(scanTbl, scanCnt, paScan2));        // NOT NC!
+
+        const bool needInitialFlush = tb376fcA825ApplyDpuScanoutLlccToBo(
+            &boHasCacheable, &boCacheableDram, &boCoherent, &boIsDpuScanout, &removedCache);
+        assert(needInitialFlush);
+        assert(removedCache);
+        assert(!boHasCacheable && !boCacheableDram && !boCoherent && boIsDpuScanout);
+        // Subsequent 0x7102 submits on Scanout #2 are now zero-cost no-ops!
+        assert(!tb376fcA825CleanImportBoHitNeedsFlush(boHasCacheable));
+        // Remapping Scanout #2 keeps GPU PTE attrIdx=2 (WBWA-LLCC), NEVER downgraded to NC!
+        const bool isNcRemap = (tb376fcA825LookupDpuScanMode(scanTbl, scanCnt, paScan2) == kA825DpuScanNc);
+        assert(!isNcRemap);
+        assert(tb376fcA825CalcImportAttrIdx(true, isNcRemap, 0u, true, true) == 2u);
+        assert(mappedAttr == 2u);
+
+        // 5b. Import-then-mark on WCOMB Scanout #1 (hc=0): 0 initial flush needed, attrIdx=2 preserved!
+        bool s1Hc = false, s1Cd = false, s1Coh = false, s1Scan = false, s1Rem = true;
+        assert(tb376fcA825RecordDpuScanLlccPa0(scanTbl, &scanCnt, paScan1));
+        const bool s1Flush = tb376fcA825ApplyDpuScanoutLlccToBo(&s1Hc, &s1Cd, &s1Coh, &s1Scan, &s1Rem);
+        assert(!s1Flush && !s1Rem && !s1Hc && !s1Cd && s1Scan);
+        assert(!tb376fcA825CleanImportBoHitNeedsFlush(s1Hc));
+
+        // 5c. Mark-then-import (re-imported Scanout #2): import sees kA825DpuScanLlcc -> hc=0, attr=2!
+        const Tb376fcA825DpuScanMode reimpMode = tb376fcA825LookupDpuScanMode(scanTbl, scanCnt, paScan2);
+        assert(reimpMode == kA825DpuScanLlcc);
+        const bool reimpAnyScan = (reimpMode != kA825DpuScanNone);
+        const bool reimpHasCacheable = (true && !reimpAnyScan);
+        assert(!reimpHasCacheable);
+        assert(!tb376fcA825CleanImportBoHitNeedsFlush(reimpHasCacheable));
+        assert(tb376fcA825CalcImportAttrIdx(true, reimpMode == kA825DpuScanNc, 0u, true, true) == 2u);
+
+        // 5d. Mixed LLCC + NC (External DP): NC strictly dominates LLCC!
+        //     - Marking an LLCC PA as NC upgrades in-place to kA825DpuScanNc (returns true -> PTE downgrade)
+        assert(tb376fcA825RecordDpuScanPa0(scanTbl, &scanCnt, paScan2));
+        assert(scanCnt == 2u); // upgraded in-place without consuming extra ring slot!
+        assert(tb376fcA825LookupDpuScanMode(scanTbl, scanCnt, paScan2) == kA825DpuScanNc);
+        assert(tb376fcA825HasDpuScanPa0(scanTbl, scanCnt, paScan2));
+        assert(tb376fcA825CalcImportAttrIdx(true, true, 0u, true, true) == 1u);
+        //     - Marking an NC PA as LLCC never weakens NC back to LLCC
+        assert(tb376fcA825RecordDpuScanPa0(scanTbl, &scanCnt, paExtDp));
+        assert(!tb376fcA825RecordDpuScanLlccPa0(scanTbl, &scanCnt, paExtDp));
+        assert(tb376fcA825LookupDpuScanMode(scanTbl, scanCnt, paExtDp) == kA825DpuScanNc);
+
+        // 5e. Ring wrap-around + UINT32_MAX counter saturation across mixed LLCC/NC slots
+        for (uint32_t k = 0u; k < 24u; ++k) {
+            const uint64_t pa = 0x900000000ull + (static_cast<uint64_t>(k) << 25);
+            if ((k & 1u) == 0u) {
+                assert(tb376fcA825RecordDpuScanLlccPa0(scanTbl, &scanCnt, pa));
+                assert(tb376fcA825LookupDpuScanMode(scanTbl, scanCnt, pa) == kA825DpuScanLlcc);
+            } else {
+                assert(tb376fcA825RecordDpuScanPa0(scanTbl, &scanCnt, pa));
+                assert(tb376fcA825LookupDpuScanMode(scanTbl, scanCnt, pa) == kA825DpuScanNc);
+            }
+        }
+        scanCnt = UINT32_MAX;
+        const uint64_t paWrapLlcc = 0x980000000ull;
+        assert(tb376fcA825RecordDpuScanLlccPa0(scanTbl, &scanCnt, paWrapLlcc));
+        assert(scanCnt == kA825MaxDpuScanPa0);
+        assert(tb376fcA825LookupDpuScanMode(scanTbl, scanCnt, paWrapLlcc) == kA825DpuScanLlcc);
+        assert(!tb376fcA825RecordDpuScanLlccPa0(scanTbl, &scanCnt, paWrapLlcc));
+    }
+
+    std::printf("PASS: KMD Coherence(32-case) + RangeAlign + pmap_batch WIMG + Graveyard/Overflow + MemoryPressure/RequireUncached + LlccScanoutMark ASan+UBSan\n");
     return 0;
 }

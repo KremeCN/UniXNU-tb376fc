@@ -12,6 +12,42 @@ extern "C" unsigned int pmap_cache_attributes(ppnum_t pn);
 #include <kern/clock.h>
 
 
+extern "C" {
+extern int cpu_number(void);
+
+__attribute__((weak)) uint32_t tb376fcPerfTraceEnabled(void) {
+    return 0u;
+}
+
+__attribute__((weak)) void tb376fcPerfTraceRecord(
+    uint16_t type,
+    uint32_t pid,
+    uint16_t cpuFlags,
+    uint32_t arg0,
+    uint32_t arg1,
+    uint64_t aux) {
+    (void)type;
+    (void)pid;
+    (void)cpuFlags;
+    (void)arg0;
+    (void)arg1;
+    (void)aux;
+}
+}  // extern "C"
+
+struct A825SchedRuntime {
+    IOLock *lock;
+    volatile uint32_t activeWork;
+    volatile uint32_t pendingSnapshot;
+    uint32_t clientPrioFg[kV8MaxClients + 1u];
+    uint32_t clientPrioBg[kV8MaxClients + 1u];
+    uint8_t  clientPrioSet[kV8MaxClients + 1u];
+    Tb376fcA825Scheduler sched;
+};
+
+static constexpr uint16_t kA825StampFlagComp    = (1u << 0);
+static constexpr uint16_t kA825StampFlagRetired = (1u << 1);
+
 namespace {
 
 static bool isForbiddenPhys36V8(uint64_t phys, uint64_t bytes) {
@@ -321,27 +357,82 @@ static inline uint64_t a825NowNs(void) {
     absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
     return ns;
 }
+static inline uint64_t a825NowUs(void) {
+    return a825NowNs() / 1000ull;
+}
+static inline uint32_t a825CpuIdLow4(void) {
+    const int c = cpu_number();
+    return (c >= 0) ? (static_cast<uint32_t>(c) & 0xFu) : 0u;
+}
+static uint8_t a825ClassifyClientTierUnlocked(uint32_t ownerClientId, bool isCompSub, int32_t gpuRole) {
+    if (isCompSub || ownerClientId == 0u) {
+        return static_cast<uint8_t>(kA825SchedTierCompositor);
+    }
+    const char *pname = (ownerClientId <= kV8MaxClients) ? gA825.clientProcName[ownerClientId] : "";
+    bool hasPrio = false;
+    uint32_t prioFg = kA825MetalPrioNormal;
+    uint32_t prioBg = kA825MetalPrioDisabled;
+    A825SchedRuntime *rt = __atomic_load_n(&gA825.sched, __ATOMIC_ACQUIRE);
+    if (rt && ownerClientId <= kV8MaxClients) {
+        hasPrio = (__atomic_load_n(&rt->clientPrioSet[ownerClientId], __ATOMIC_ACQUIRE) != 0u);
+        if (hasPrio) {
+            prioFg = __atomic_load_n(&rt->clientPrioFg[ownerClientId], __ATOMIC_RELAXED);
+            prioBg = __atomic_load_n(&rt->clientPrioBg[ownerClientId], __ATOMIC_RELAXED);
+        }
+    }
+    return static_cast<uint8_t>(tb376fcA825ClassifyClientTier(
+        isCompSub, pname, hasPrio, prioFg, prioBg, gpuRole));
+}
+static inline void a825AccumRecentGpuSumUs(uint32_t addUs) {
+    if (addUs == 0u) return;
+    const uint32_t capped = (addUs > 1000000u) ? 1000000u : addUs;
+    uint32_t cur = __atomic_load_n(&gA825.recentGpuSumUs, __ATOMIC_RELAXED);
+    for (;;) {
+        const uint32_t nxt = (cur >= 1000000u - capped) ? 1000000u : (cur + capped);
+        if (nxt == cur || __atomic_compare_exchange_n(
+                &gA825.recentGpuSumUs, &cur, nxt, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+            break;
+        }
+    }
+}
+
 static void a825RetireStampsLocked(uint32_t obsFence) {
     if (!gA825.gfxBuf.virt || obsFence == 0u) return;
     const uint64_t nowNs = a825NowNs();
+    const bool perfOn = (__builtin_expect(tb376fcPerfTraceEnabled() != 0u, 0) != 0);
+    const uint32_t cpuId = perfOn ? a825CpuIdLow4() : 0u;
     volatile uint64_t *stBase = reinterpret_cast<volatile uint64_t *>(gA825.gfxBuf.virt + 0x40400u);
     for (uint32_t i = 0u; i < kA825StampSlots; ++i) {
         auto &m = gA825.stampMeta[i];
-        if (m.fence == 0u || m.retired != 0u) continue;
-        if (static_cast<int32_t>(obsFence - m.fence) < 0) continue;
-        m.retired = 1u;
+        if (m.fence == 0u || (m.flags & kA825StampFlagRetired) != 0u) continue;
+        if (tb376fcA825SchedFenceNeedsWait(obsFence, m.fence)) continue;
+        m.flags = static_cast<uint16_t>(m.flags | kA825StampFlagRetired);
         a825DcacheCleanInv(gA825.gfxBuf.virt + 0x40400u + i * 16u, 16u);
         const uint64_t s0 = stBase[i * 2u];
         const uint64_t s1 = stBase[i * 2u + 1u];
         uint64_t gpuUs = 0ull;
+        uint64_t dur19p2 = 0ull;
+        bool validSpan = false;
         if (s0 != 0ull && s1 >= s0 && (s1 - s0) < UINT64_C(192000000)) {
-            gpuUs = ((s1 - s0) * 10ull) / 192ull;
+            dur19p2 = s1 - s0;
+            gpuUs = static_cast<uint64_t>(tb376fcA825Gpu19m2ToUsClamped(dur19p2));
+            validSpan = true;
             __atomic_fetch_add(&gA825.xrayStampValid, 1u, __ATOMIC_RELAXED);
         }
         const uint64_t totUs = (nowNs > m.submitNs) ? ((nowNs - m.submitNs) / 1000ull) : 0ull;
         const uint32_t gpuU32 = (gpuUs > 0xFFFFFFFFull) ? 0xFFFFFFFFu : static_cast<uint32_t>(gpuUs);
         const uint32_t totU32 = (totUs > 0xFFFFFFFFull) ? 0xFFFFFFFFu : static_cast<uint32_t>(totUs);
-        if (m.isComp) {
+        const bool isComp = ((m.flags & kA825StampFlagComp) != 0u);
+        if (perfOn && validSpan) {
+            tb376fcPerfTraceRecord(
+                kA825PerfEvtGpuExecSpan,
+                m.submitPid,
+                tb376fcA825PackGpuExecFlags(cpuId, isComp),
+                m.fence,
+                gpuU32,
+                dur19p2);
+        }
+        if (isComp) {
             gA825.wBbN++;
             gA825.wBbUs += gpuUs;
             if (gpuU32 > 8333u) gA825.wBbSlow8++;
@@ -356,6 +447,9 @@ static void a825RetireStampsLocked(uint32_t obsFence) {
                 while (gpuU32 > prev && !__atomic_compare_exchange_n(
                     &gA825.recentBbGpuMaxUs, &prev, gpuU32, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
             }
+            if (validSpan && gpuU32 > 0u) {
+                a825AccumRecentGpuSumUs(gpuU32);
+            }
             gA825.xrayBbSub++;
             gA825.xrayBbGpuUs += gpuUs;
             if (gpuU32 > gA825.xrayBbGpuMaxUs) gA825.xrayBbGpuMaxUs = gpuU32;
@@ -369,6 +463,9 @@ static void a825RetireStampsLocked(uint32_t obsFence) {
                 uint32_t prev = __atomic_load_n(&gA825.recentBbGpuMaxUs, __ATOMIC_RELAXED);
                 while (gpuU32 > prev && !__atomic_compare_exchange_n(
                     &gA825.recentBbGpuMaxUs, &prev, gpuU32, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+            }
+            if (validSpan && gpuU32 >= kA825GovSumBgMinUs) {
+                a825AccumRecentGpuSumUs(gpuU32);
             }
             gA825.xrayBgSub++;
             gA825.xrayBgGpuUs += gpuUs;
@@ -464,22 +561,34 @@ static int submitIb1Locked(uint32_t ownerClientId, const Tb376fcA825IbDesc *ibs,
     stSlot[0] = 0ull; stSlot[1] = 0ull;
     a825DcacheCleanInv(gA825.gfxBuf.virt + 0x40400u + slot * 16u, 16u);
     const uint32_t compCid = __atomic_load_n(&gA825.compositorClientId, __ATOMIC_ACQUIRE);
-    gA825.stampMeta[slot].fence = fence;
     const bool isCompSlot = (ownerClientId != 0u && ownerClientId == compCid);
-    gA825.stampMeta[slot].isComp = isCompSlot ? 1u : 0u;
+    const uint32_t submitPid = (ownerClientId != 0u && ownerClientId <= kV8MaxClients)
+        ? gA825.clientOwnerPid[ownerClientId] : 0u;
+    const uint32_t prevCid = gA825.lastSubmitClient;
+    const uint32_t prevFence = gA825.lastSubmitFence;
+    const bool prevUnretired = (prevFence != 0u) && tb376fcA825SchedFenceNeedsWait(obs, prevFence);
+    const uint32_t precedingPid = (prevUnretired && prevCid != 0u && prevCid <= kV8MaxClients)
+        ? gA825.clientOwnerPid[prevCid] : 0u;
+    const bool perfOn = (__builtin_expect(tb376fcPerfTraceEnabled() != 0u, 0) != 0);
+    uint64_t subDwords = 0ull;
+    if ((isCompSlot || perfOn) && count > 0u && ibs) {
+        for (uint32_t ii = 0u; ii < count; ++ii) subDwords += static_cast<uint64_t>(ibs[ii].dwords);
+    }
     if (isCompSlot) {
         gA825.wBbIbs += count;
-        uint64_t subDwords = 0ull;
-        for (uint32_t ii = 0u; ii < count; ++ii) subDwords += static_cast<uint64_t>(ibs[ii].dwords);
         gA825.wBbDwords += subDwords;
         if (tb376fcA825IsHeavyCompSubmit(true, count, subDwords)) {
             __atomic_store_n(&gA825.compHeavyHint, 1u, __ATOMIC_RELEASE);
         }
     }
     const uint64_t subNs = a825NowNs();
+    const uint32_t curOpp = __atomic_load_n(&gA825.dcvsOpp, __ATOMIC_RELAXED);
+    gA825.stampMeta[slot].fence = fence;
+    gA825.stampMeta[slot].submitPid = submitPid;
     gA825.stampMeta[slot].submitNs = subNs;
-    gA825.stampMeta[slot].retired = 0u;
-    gA825.stampMeta[slot].submitOpp = __atomic_load_n(&gA825.dcvsOpp, __ATOMIC_RELAXED);
+    gA825.stampMeta[slot].flags = isCompSlot ? kA825StampFlagComp : 0u;
+    gA825.stampMeta[slot].submitOpp = static_cast<uint16_t>(curOpp & 0xFFFFu);
+    gA825.stampMeta[slot].clientId = ownerClientId;
     if (isCompSlot && count > 0u) {
         __atomic_store_n(&gA825.compInFlightStartNs, subNs, __ATOMIC_RELEASE);
         __atomic_store_n(&gA825.compInFlightFence, fence, __ATOMIC_RELEASE);
@@ -511,6 +620,15 @@ static int submitIb1Locked(uint32_t ownerClientId, const Tb376fcA825IbDesc *ibs,
         a825DcacheCleanInv(rbBase, bytesWritten - firstPart);
     }
     a825GpuWr(gA825.gpuSubsys.virt, 0x00807u, gA825.rbWptr);
+    if (perfOn) {
+        tb376fcPerfTraceRecord(
+            kA825PerfEvtRbWrite,
+            submitPid,
+            tb376fcA825PackRbWriteFlags(a825CpuIdLow4(), isCompSlot, curOpp),
+            fence,
+            tb376fcA825PackRbWriteArg1(count, curOpp),
+            tb376fcA825PackRbWriteAux(subDwords, precedingPid));
+    }
     gA825.submits++;
     *outFence = fence;
     return 0;
@@ -545,7 +663,6 @@ uint32_t a825RefreshObservedFence(void) {
 // ============================================================================
 extern "C" {
 volatile uint64_t native_adreno_pool_scrubbing[16][2];
-extern int cpu_number(void);
 }
 
 void *NativeAdrenoPoolMapRange(uint64_t physical, size_t bytes, void **owner) {
@@ -938,10 +1055,11 @@ int a825BoImportForClient(void *task, uint64_t address, uint64_t bytes, uint32_t
     // Keep > 4 MiB display IOSurfaces NC (attrIdx=1) for DPU APPS_SMMU CB2 NC direct scanout!
     IOByteCount seg0Len = 0u;
     const uint64_t pa0 = static_cast<uint64_t>(d->getPhysicalSegment(0u, &seg0Len, kIOMemoryMapperNone));
-    bool isDpuScan = false;
+    Tb376fcA825DpuScanMode scanMode = kA825DpuScanNone;
     IOLockLock(gA825.lock);
-    isDpuScan = tb376fcA825HasDpuScanPa0(gA825.dpuScanPa0, gA825.dpuScanPa0Count, pa0);
+    scanMode = tb376fcA825LookupDpuScanMode(gA825.dpuScanPa0, gA825.dpuScanPa0Count, pa0);
     IOLockUnlock(gA825.lock);
+    const bool isAnyDpuScan = (scanMode != kA825DpuScanNone);
 
     const bool hasCacheable = a825DescHasCacheableDram(d, bytes);
     // LLCC snoop rule: SM8735P Adreno 825 TPL1/UCHE only snoops LLCC (SCID=9), NEVER Cortex-X4/A720 DSU L1/L2/L3!
@@ -950,7 +1068,7 @@ int a825BoImportForClient(void *task, uint64_t address, uint64_t bytes, uint32_t
     const bool coherentImport = false;
     if (hasCacheable) {
         const uint64_t t0 = mach_absolute_time();
-        const bool inv = (!readOnly || isDpuScan);
+        const bool inv = (!readOnly || isAnyDpuScan);
         const uint64_t cln = a825MaintPhysDescRange(d, 0ull, bytes, true, inv);
         uint64_t ns = 0ull;
         absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
@@ -960,7 +1078,7 @@ int a825BoImportForClient(void *task, uint64_t address, uint64_t bytes, uint32_t
     }
     const bool clientPrec = (ownerClientId != 0u && ownerClientId <= kV8MaxClients &&
                              __atomic_load_n(&gA825.clientPrecisionFlush[ownerClientId], __ATOMIC_ACQUIRE));
-    const bool cacheableDram = hasCacheable && !readOnly && !isDpuScan && !clientPrec;
+    const bool cacheableDram = hasCacheable && !readOnly && !isAnyDpuScan && !clientPrec;
 
     IOLockLock(gA825.lock);
     const int slotIdx = allocBoSlotRoundRobinLocked();
@@ -968,7 +1086,7 @@ int a825BoImportForClient(void *task, uint64_t address, uint64_t bytes, uint32_t
     A825BoSlot &s = gA825.bos[slotIdx];
     tb376fcA825ZeroBytes(&s, sizeof(s));
     s.inUse = true; s.isImport = true; s.readOnly = readOnly; s.cacheableDram = cacheableDram;
-    s.coherentImport = coherentImport; s.hasCacheable = (hasCacheable && !isDpuScan); s.ownerUncached = !hasCacheable; s.pa0 = pa0; s.userAddr = address; s.mappedAttr = 0xffu;
+    s.coherentImport = coherentImport; s.hasCacheable = (hasCacheable && !isAnyDpuScan); s.ownerUncached = !hasCacheable; s.isDpuScanout = isAnyDpuScan; s.pa0 = pa0; s.userAddr = address; s.mappedAttr = 0xffu;
     if (cacheableDram) { s.cachePos = static_cast<uint16_t>(gA825.cacheCount); gA825.cacheIdx[gA825.cacheCount++] = static_cast<uint16_t>(slotIdx); }
     a825ImpListAddLocked(static_cast<uint32_t>(slotIdx));
     s.token = static_cast<uint32_t>(slotIdx + 1u);
@@ -1106,13 +1224,14 @@ int a825BoMapForClientEx(
     }
     const uint32_t effPerms = s.readOnly ? (permissions & ~2u) : permissions;
     const uint32_t permMode = (effPerms == 1u) ? kA825PtUserRx : kA825PtUserRw;
-    bool isDpuScan = false;
+    Tb376fcA825DpuScanMode scanMode = kA825DpuScanNone;
     if (s.isImport && s.pa0 != 0ull) {
-        isDpuScan = tb376fcA825HasDpuScanPa0(gA825.dpuScanPa0, gA825.dpuScanPa0Count, s.pa0);
+        scanMode = tb376fcA825LookupDpuScanMode(gA825.dpuScanPa0, gA825.dpuScanPa0Count, s.pa0);
     }
-    const bool coherentAttr = (!isDpuScan && writeback != 0u);
+    const bool isDpuScanNc = (scanMode == kA825DpuScanNc);
+    const bool coherentAttr = (!isDpuScanNc && writeback != 0u);
     const uint32_t attrIdx = tb376fcA825CalcImportAttrIdx(
-        s.isImport, isDpuScan, writeback, gA825.mairLlccPool, gA825.llccImports);
+        s.isImport, isDpuScanNc, writeback, gA825.mairLlccPool, gA825.llccImports);
     if (s.isImport && s.bytes > (4u * 1024u * 1024u)) {
         static uint32_t sGt4Log = 0u;
         if (sGt4Log < 24u) {
@@ -1120,7 +1239,7 @@ int a825BoMapForClientEx(
             IOLog("[tb376fc-imp-gt4] #%u cid=%u bytes=%llu pa0=0x%llx hc=%u scan=%u ro=%u perms=0x%x wb=%u coh=%u attr=%u\n",
                   sGt4Log, ownerClientId, static_cast<unsigned long long>(s.bytes),
                   static_cast<unsigned long long>(s.pa0), s.hasCacheable ? 1u : 0u,
-                  isDpuScan ? 1u : 0u, s.readOnly ? 1u : 0u, effPerms, writeback,
+                  static_cast<unsigned>(scanMode), s.readOnly ? 1u : 0u, effPerms, writeback,
                   coherentAttr ? 1u : 0u, attrIdx);
         }
     }
@@ -1205,6 +1324,7 @@ extern "C" void tb376fc_a825_mark_dpu_scanout_pa(uint64_t pa0) {
         // DPU scanout BO is downgraded to NC (attr=1) and cleaned+invalidated below; clear
         // hasCacheable so 0x7102 stops wasting ~1s / 24.5 GiB of per-frame dc civac on scanout #2!
         s.hasCacheable = false;
+        s.isDpuScanout = true;
         if (s.cacheableDram) {
             a825CacheListRemoveLocked(i);
             s.cacheableDram = false;
@@ -1245,6 +1365,78 @@ extern "C" void tb376fc_a825_mark_dpu_scanout_pa(uint64_t pa0) {
     IOLog("[tb376fc-dpu-llcc] scanout#%u pa0=0x%llx downgraded=%u (wasAttr=%u -> 1 NC) flush=%lluB\n",
           scanCnt, static_cast<unsigned long long>(pa0), downgraded, wasAttr,
           static_cast<unsigned long long>(flushBytes));
+}
+
+extern "C" bool tb376fc_a825_mark_dpu_scanout_llcc_pa(uint64_t pa0) {
+    if (!pa0 || (pa0 & UINT64_C(0xfff)) != 0ull || !gA825.lock) return false;
+    IOMemoryDescriptor *flushDesc = nullptr;
+    uint64_t flushBytes = 0ull;
+    uint32_t marked = 0u;
+    uint32_t clearedHc = 0u;
+    uint32_t keptAttr = 0xffu;
+
+    IOLockLock(gA825.lock);
+    if (!tb376fcA825RecordDpuScanLlccPa0(gA825.dpuScanPa0, &gA825.dpuScanPa0Count, pa0)) {
+        IOLockUnlock(gA825.lock);
+        return true;
+    }
+    if (!gA825.started || !gA825.cb0Ok || !gA825.bos) {
+        IOLockUnlock(gA825.lock);
+        return true;
+    }
+    bool anyNeedFlush = false;
+    for (uint32_t i = 0u; i < kV8MaxBos; ++i) {
+        const A825BoSlot &s = gA825.bos[i];
+        if (!s.inUse || !s.isImport || !s.desc || s.pa0 != pa0) continue;
+        if (s.hasCacheable || s.cacheableDram) {
+            anyNeedFlush = true;
+            break;
+        }
+    }
+    if (anyNeedFlush) {
+        const uint32_t lastF = (gA825.nextFence > 1u) ? (gA825.nextFence - 1u) : 0u;
+        if (tb376fcA825FenceNeedsWait(readObservedFenceLocked(), lastF)) {
+            IOLockUnlock(gA825.lock);
+            (void)a825SilentWaitFence(lastF, 25u);
+            IOLockLock(gA825.lock);
+            if (!gA825.started || !gA825.cb0Ok || !gA825.bos) {
+                IOLockUnlock(gA825.lock);
+                return true;
+            }
+        }
+    }
+    for (uint32_t i = 0u; i < kV8MaxBos; ++i) {
+        A825BoSlot &s = gA825.bos[i];
+        if (!s.inUse || !s.isImport || !s.desc || s.pa0 != pa0) continue;
+        bool removeCache = false;
+        const bool needFlush = tb376fcA825ApplyDpuScanoutLlccToBo(
+            &s.hasCacheable, &s.cacheableDram, &s.coherentImport, &s.isDpuScanout, &removeCache);
+        if (removeCache) {
+            a825CacheListRemoveLocked(i);
+        }
+        ++marked;
+        if (s.mapped) keptAttr = s.mappedAttr;
+        // Preserve GPU PTE attr (attrIdx=2 WBWA-LLCC): NEVER downgrade PTEs to NC or call pmap_batch!
+        if (needFlush) {
+            ++clearedHc;
+            if (!flushDesc) {
+                s.desc->retain();
+                flushDesc = s.desc;
+                flushBytes = s.bytes;
+            }
+        }
+    }
+    const uint32_t scanCnt = gA825.dpuScanPa0Count;
+    IOLockUnlock(gA825.lock);
+
+    if (flushDesc) {
+        a825CleanInvPhysDesc(flushDesc, flushBytes, false);
+        flushDesc->release();
+    }
+    IOLog("[tb376fc-dpu-llcc] scanout-llcc#%u pa0=0x%llx marked=%u cleared_hc=%u kept_attr=%u flush=%lluB\n",
+          scanCnt, static_cast<unsigned long long>(pa0), marked, clearedHc, keptAttr,
+          static_cast<unsigned long long>(flushBytes));
+    return true;
 }
 
 void a825ReapGraveyard(bool forceAll) {
@@ -1957,7 +2149,7 @@ int a825CleanImportRangeForClient(
 
     if (boHit) {
         __atomic_fetch_add(&gA825.perfSeedBoHits, 1u, __ATOMIC_RELAXED);
-        if (!boCacheable) {
+        if (!tb376fcA825CleanImportBoHitNeedsFlush(boCacheable)) {
             __atomic_fetch_add(&gA825.perfSeedWcSkips, 1u, __ATOMIC_RELAXED);
             if (outResultFlags) *outResultFlags = kA825CleanResBoHit;
             return 0;
@@ -2018,13 +2210,121 @@ int a825CleanImportRangeForClient(
     return 0;
 }
 
-int a825SubmitIb1ForClient(uint32_t ownerClientId, const Tb376fcA825IbDesc *ibs, uint32_t count, uint32_t *outFence) {
+void a825SchedInitMode(uint32_t mode) {
+    A825SchedRuntime *rt = __atomic_load_n(&gA825.sched, __ATOMIC_ACQUIRE);
+    if (!rt || !rt->lock) return;
+    const uint32_t clamped = (mode > kA825SchedModeStrictTail) ? kA825SchedModeStrictTail : mode;
+    IOLockLock(rt->lock);
+    rt->sched.initForMode(clamped);
+    __atomic_store_n(&rt->activeWork, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&rt->pendingSnapshot, 0u, __ATOMIC_RELEASE);
+    IOLockWakeup(rt->lock, &rt->sched, false);
+    IOLockUnlock(rt->lock);
+}
+
+void a825SchedNotifyFence(uint32_t observedFence) {
+    A825SchedRuntime *rt = __atomic_load_n(&gA825.sched, __ATOMIC_ACQUIRE);
+    if (!rt || !rt->lock) return;
+    if (__atomic_load_n(&rt->activeWork, __ATOMIC_ACQUIRE) == 0u) return;
+    IOLockLock(rt->lock);
+    (void)rt->sched.retireFence(observedFence, a825NowUs());
+    __atomic_store_n(&rt->activeWork, rt->sched.hasWork() ? 1u : 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&rt->pendingSnapshot, rt->sched.queuedCount, __ATOMIC_RELEASE);
+    if (rt->sched.queuedCount > 0u) {
+        IOLockWakeup(rt->lock, &rt->sched, false);
+    }
+    IOLockUnlock(rt->lock);
+}
+
+void a825SchedResetAndWakeAll(uint32_t observedFence) {
+    A825SchedRuntime *rt = __atomic_load_n(&gA825.sched, __ATOMIC_ACQUIRE);
+    if (!rt || !rt->lock) return;
+    IOLockLock(rt->lock);
+    rt->sched.reset(observedFence);
+    __atomic_store_n(&rt->activeWork, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&rt->pendingSnapshot, 0u, __ATOMIC_RELEASE);
+    IOLockWakeup(rt->lock, &rt->sched, false);
+    IOLockUnlock(rt->lock);
+}
+
+void a825SchedSetClientPriority(uint32_t clientId, uint32_t prioFg, uint32_t prioBg) {
+    A825SchedRuntime *rt = __atomic_load_n(&gA825.sched, __ATOMIC_ACQUIRE);
+    if (!rt || clientId == 0u || clientId > kV8MaxClients) return;
+    __atomic_store_n(&rt->clientPrioFg[clientId], prioFg, __ATOMIC_RELAXED);
+    __atomic_store_n(&rt->clientPrioBg[clientId], prioBg, __ATOMIC_RELAXED);
+    __atomic_store_n(&rt->clientPrioSet[clientId], 1u, __ATOMIC_RELEASE);
+}
+
+void a825SchedClearClient(uint32_t clientId) {
+    A825SchedRuntime *rt = __atomic_load_n(&gA825.sched, __ATOMIC_ACQUIRE);
+    if (!rt || clientId == 0u || clientId > kV8MaxClients) return;
+    __atomic_store_n(&rt->clientPrioSet[clientId], 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&rt->clientPrioFg[clientId], kA825MetalPrioNormal, __ATOMIC_RELAXED);
+    __atomic_store_n(&rt->clientPrioBg[clientId], kA825MetalPrioDisabled, __ATOMIC_RELAXED);
+}
+
+void a825SchedBoostForFenceWait(uint32_t callerClientId, int32_t callerGpuRole, uint32_t waitFence) {
+    A825SchedRuntime *rt = __atomic_load_n(&gA825.sched, __ATOMIC_ACQUIRE);
+    if (!rt || !rt->lock || waitFence == 0u) return;
+    if (__atomic_load_n(&rt->activeWork, __ATOMIC_ACQUIRE) == 0u) return;
+    const bool isComp = (callerClientId != 0u &&
+                         callerClientId == __atomic_load_n(&gA825.compositorClientId, __ATOMIC_ACQUIRE));
+    const uint8_t waiterTier = a825ClassifyClientTierUnlocked(callerClientId, isComp, callerGpuRole);
+    if (waiterTier >= kA825SchedTierNormal) return;
+    IOLockLock(rt->lock);
+    const uint32_t boosted = rt->sched.boostForFenceWait(waitFence, waiterTier);
+    if (boosted > 0u) {
+        IOLockWakeup(rt->lock, &rt->sched, false);
+    }
+    IOLockUnlock(rt->lock);
+}
+
+void a825TryRetireStampsFromIrq(uint32_t obsFence) {
+    if (__builtin_expect(tb376fcPerfTraceEnabled() == 0u, 1)) return;
+    if (!gA825.lock || !__atomic_load_n(&gA825.started, __ATOMIC_ACQUIRE) || obsFence == 0u) return;
+    if (IOLockTryLock(gA825.lock)) {
+        if (gA825.started && gA825.gfxBuf.virt) {
+            a825RetireStampsLocked(obsFence);
+        }
+        IOLockUnlock(gA825.lock);
+    }
+}
+
+int a825SubmitIb1ForClientEx(
+    uint32_t ownerClientId,
+    uint64_t queueId,
+    int32_t gpuRole,
+    const Tb376fcA825IbDesc *ibs,
+    uint32_t count,
+    uint32_t *outFence) {
     if (!gA825.lock || !outFence || (count > 0u && !ibs)) return -1;
+    const bool isCompSub = (ownerClientId != 0u &&
+                            ownerClientId == __atomic_load_n(&gA825.compositorClientId, __ATOMIC_ACQUIRE));
+    const uint32_t clientPid = (ownerClientId != 0u && ownerClientId <= kV8MaxClients)
+        ? __atomic_load_n(&gA825.clientOwnerPid[ownerClientId], __ATOMIC_ACQUIRE) : 0u;
+    A825SchedRuntime *schedRt = __atomic_load_n(&gA825.sched, __ATOMIC_ACQUIRE);
+    const bool perfOn = (__builtin_expect(tb376fcPerfTraceEnabled() != 0u, 0) != 0);
+    const uint8_t submitTier = a825ClassifyClientTierUnlocked(ownerClientId, isCompSub, gpuRole);
+
+    if (perfOn) {
+        const uint32_t obsSnap = (__atomic_load_n(&gA825.started, __ATOMIC_ACQUIRE) && gA825.gfxBuf.virt && gA825.scratch)
+            ? readFenceFastUnlocked() : 0u;
+        const uint32_t nextF = __atomic_load_n(&gA825.nextFence, __ATOMIC_ACQUIRE);
+        const uint32_t lastF = (nextF > 1u) ? (nextF - 1u) : 0u;
+        const uint32_t rbInflight = tb376fcA825FenceUnretired(obsSnap, lastF);
+        const uint32_t swPend = schedRt ? __atomic_load_n(&schedRt->pendingSnapshot, __ATOMIC_RELAXED) : 0u;
+        tb376fcPerfTraceRecord(
+            kA825PerfEvtSubmitEnter,
+            clientPid,
+            tb376fcA825PackSubmitEnterFlags(a825CpuIdLow4(), isCompSub, submitTier),
+            tb376fcA825PackSubmitEnterArg0(ownerClientId, isCompSub, submitTier),
+            rbInflight + swPend,
+            tb376fcA825PackSubmitEnterAux(swPend, rbInflight));
+    }
+
     if (ownerClientId != 0u && __atomic_load_n(&gA825.cacheCount, __ATOMIC_RELAXED) > 0u) {
         a825MaintainClientImports(ownerClientId, false);
     }
-    const bool isCompSub = (ownerClientId != 0u &&
-                            ownerClientId == __atomic_load_n(&gA825.compositorClientId, __ATOMIC_ACQUIRE));
     // Pre-compute submit IB complexity lock-free so heavy compositor/app Metal submits can wake
     // DCVS BEFORE taking gA825.lock and writing rbWptr (GMU ramps in parallel with RB0 encoding!).
     uint64_t preDwords = 0ull;
@@ -2078,14 +2378,75 @@ int a825SubmitIb1ForClient(uint32_t ownerClientId, const Tb376fcA825IbDesc *ibs,
             }
         }
     }
+
+    // Dependency-preserving SW priority scheduler + inflight depth bounder
+    // (runs strictly BEFORE gA825.lock; zero lock inversion, monotonic HW fences).
+    uint32_t schedJobId = 0u;
+    bool schedWaited = false;
+    if (schedRt && schedRt->lock &&
+        ownerClientId != 0u && count > 0u &&
+        __atomic_load_n(&gA825.started, __ATOMIC_ACQUIRE) && gA825.gfxBuf.virt && gA825.scratch) {
+        Tb376fcA825SchedSubmitReq sreq A825_UNINIT;
+        tb376fcA825SchedZeroBytes(&sreq, sizeof(sreq));
+        sreq.clientId = ownerClientId;
+        sreq.queueId = queueId;
+        sreq.pid = clientPid;
+        sreq.baseTier = submitTier;
+
+        IOLockLock(schedRt->lock);
+        const uint64_t enterUs = a825NowUs();
+        const uint32_t initObs = readFenceFastUnlocked();
+        (void)schedRt->sched.retireFence(initObs, enterUs);
+        if (schedRt->sched.enqueueJob(sreq, enterUs, &schedJobId)) {
+            __atomic_store_n(&schedRt->activeWork, 1u, __ATOMIC_RELEASE);
+            __atomic_store_n(&schedRt->pendingSnapshot, schedRt->sched.queuedCount, __ATOMIC_RELEASE);
+            // If compositor/high-prio arrived while lower tiers were waiting, wake
+            // any sleeping threads after we check immediate admission.
+            for (;;) {
+                const uint64_t nowUs = a825NowUs();
+                const uint32_t obs = (__atomic_load_n(&gA825.started, __ATOMIC_ACQUIRE) && gA825.gfxBuf.virt && gA825.scratch)
+                    ? readFenceFastUnlocked() : schedRt->sched.lastObservedFence;
+                if (schedRt->sched.tryAdmitSpecific(schedJobId, obs, nowUs)) {
+                    break;
+                }
+                const bool stopped = !__atomic_load_n(&gA825.started, __ATOMIC_ACQUIRE);
+                const bool escaped = (nowUs > enterUs) &&
+                                     ((nowUs - enterUs) >= static_cast<uint64_t>(kA825SchedHardEscapeMs) * 1000ull);
+                if (stopped || escaped) {
+                    (void)schedRt->sched.forceAdmitSpecific(schedJobId, nowUs);
+                    break;
+                }
+                schedWaited = true;
+                const uint32_t stepUs = schedRt->sched.nextWakeDelayUs(schedJobId, nowUs);
+                uint64_t dl = 0ull;
+                clock_interval_to_deadline(stepUs, kMicrosecondScale, &dl);
+                (void)IOLockSleepDeadline(schedRt->lock, &schedRt->sched, dl, THREAD_UNINT);
+            }
+            __atomic_store_n(&schedRt->pendingSnapshot, schedRt->sched.queuedCount, __ATOMIC_RELEASE);
+        }
+        IOLockUnlock(schedRt->lock);
+    }
+
     const uint64_t lw0 = mach_absolute_time();
     IOLockLock(gA825.lock);
+    const uint64_t lw1 = mach_absolute_time();
     if (isCompSub) {
         uint64_t lwNs = 0ull;
-        absolutetime_to_nanoseconds(mach_absolute_time() - lw0, &lwNs);
+        absolutetime_to_nanoseconds((lw1 >= lw0) ? (lw1 - lw0) : 0ull, &lwNs);
         const uint32_t lwUs = static_cast<uint32_t>(lwNs / 1000ull);
         if (lwUs > gA825.wBbLockMaxUs) gA825.wBbLockMaxUs = lwUs;
         if (lwUs >= 1000u) gA825.wBbLockSlow++;
+    }
+    if (perfOn) {
+        const uint64_t lwTicks = (lw1 >= lw0) ? (lw1 - lw0) : 0ull;
+        const uint32_t lwTicks32 = (lwTicks > UINT32_MAX) ? UINT32_MAX : static_cast<uint32_t>(lwTicks);
+        tb376fcPerfTraceRecord(
+            kA825PerfEvtLockAcquired,
+            clientPid,
+            tb376fcA825PackLockAcqFlags(a825CpuIdLow4(), isCompSub),
+            tb376fcA825PackLockAcqArg0(ownerClientId, schedWaited),
+            lwTicks32,
+            lwTicks);
     }
     const int rc = submitIb1Locked(ownerClientId, ibs, count, outFence);
     if (rc == 0 && ownerClientId != 0u && ownerClientId <= kV8MaxClients) {
@@ -2099,6 +2460,24 @@ int a825SubmitIb1ForClient(uint32_t ownerClientId, const Tb376fcA825IbDesc *ibs,
     const uint32_t gCnt = gA825.graveCount;
     const uint64_t gBytes = gA825.graveBytes;
     IOLockUnlock(gA825.lock);
+
+    if (schedJobId != 0u && schedRt && schedRt->lock) {
+        const uint32_t obsPost = (__atomic_load_n(&gA825.started, __ATOMIC_ACQUIRE) && gA825.gfxBuf.virt && gA825.scratch)
+            ? readFenceFastUnlocked() : 0u;
+        const uint64_t postUs = a825NowUs();
+        IOLockLock(schedRt->lock);
+        if (rc == 0) {
+            (void)schedRt->sched.markDispatched(schedJobId, *outFence, obsPost, postUs);
+        } else {
+            (void)schedRt->sched.cancelJob(schedJobId, obsPost, postUs);
+        }
+        __atomic_store_n(&schedRt->activeWork, schedRt->sched.hasWork() ? 1u : 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&schedRt->pendingSnapshot, schedRt->sched.queuedCount, __ATOMIC_RELEASE);
+        if (schedRt->sched.queuedCount > 0u) {
+            IOLockWakeup(schedRt->lock, &schedRt->sched, false);
+        }
+        IOLockUnlock(schedRt->lock);
+    }
     if (gA825.grave && gCnt > 0u) {
         // Under fastSubMode>=1 with GPU IRQ active, defer routine graveyard TLBI to a825FenceWakeCall
         // off the compositor's submit thread; reap inline under high watermark or tight pool (<128 MiB).
@@ -2110,13 +2489,23 @@ int a825SubmitIb1ForClient(uint32_t ownerClientId, const Tb376fcA825IbDesc *ibs,
     if (rc == 0 && gA825.dcvsEnabled) {
         const uint32_t curOpp = __atomic_load_n(&gA825.dcvsOpp, __ATOMIC_RELAXED);
         const uint32_t recentUs = __atomic_load_n(&gA825.recentBbGpuMaxUs, __ATOMIC_RELAXED);
+        const uint32_t recentSumUs = __atomic_load_n(&gA825.recentGpuSumUs, __ATOMIC_RELAXED);
         const uint32_t curCpuTier = __atomic_load_n(&gA825.cpuTier, __ATOMIC_RELAXED);
         const uint8_t heavyHint = __atomic_load_n(&gA825.compHeavyHint, __ATOMIC_ACQUIRE);
-        if (tb376fcA825ShouldWakeDcvsOnSubmit(curOpp, curCpuTier, recentUs, heavyHint != 0u, preHeavyBg)) {
+        const uint32_t oppCeil = tb376fcA825ThermalCapOppCeil(
+            __atomic_load_n(&gA825.thermalCapped, __ATOMIC_RELAXED));
+        const bool touchHint = (curOpp < 10u && curOpp < oppCeil) ? a825HasActiveTouchHint() : false;
+        if (tb376fcA825ShouldWakeDcvsOnSubmit(
+                curOpp, curCpuTier, recentUs, recentSumUs,
+                heavyHint != 0u, preHeavyBg, touchHint, oppCeil)) {
             a825WakeDcvs();
         }
     }
     return rc;
+}
+
+int a825SubmitIb1ForClient(uint32_t ownerClientId, const Tb376fcA825IbDesc *ibs, uint32_t count, uint32_t *outFence) {
+    return a825SubmitIb1ForClientEx(ownerClientId, 0ull, kA825GpuRoleUnknown, ibs, count, outFence);
 }
 
 extern "C" {
@@ -2142,6 +2531,22 @@ int tb376fc_a825_register_bridge(uintptr_t gccVirt, void *rpmhCookie, Tb376fcA82
     if (!gA825.mappedRanges) {
         gA825.mappedRanges = static_cast<A825MappedRange *>(IOMallocZero(sizeof(A825MappedRange) * kV8MaxBos));
         if (!gA825.mappedRanges) return -3;
+    }
+    if (!gA825.sched) {
+        auto *rt = static_cast<A825SchedRuntime *>(IOMallocZero(sizeof(A825SchedRuntime)));
+        if (!rt) return -3;
+        rt->lock = IOLockAlloc();
+        if (!rt->lock) {
+            IOFree(rt, sizeof(A825SchedRuntime));
+            return -2;
+        }
+        for (uint32_t i = 0u; i <= kV8MaxClients; ++i) {
+            rt->clientPrioFg[i] = kA825MetalPrioNormal;
+            rt->clientPrioBg[i] = kA825MetalPrioDisabled;
+            rt->clientPrioSet[i] = 0u;
+        }
+        rt->sched.initForMode(kA825SchedModeBalanced);
+        __atomic_store_n(&gA825.sched, rt, __ATOMIC_RELEASE);
     }
     if (!gA825.lock) { gA825.lock = IOLockAlloc(); if (!gA825.lock) return -2; }
     if (!gA825.waitLock) gA825.waitLock = IOLockAlloc();
@@ -2342,6 +2747,9 @@ int tb376fc_a825_wait_fence(uint32_t targetFence, uint32_t timeoutMs, uint32_t *
         IOLockLock(gA825.waitLock);
         IOLockWakeup(gA825.waitLock, &gA825.waitLock, false);
         IOLockUnlock(gA825.waitLock);
+    }
+    if (didRecover) {
+        a825SchedResetAndWakeAll(obs);
     }
     IOLog("[tb376fc-a825-kmd] FENCE TIMEOUT tgt=%u obs=%u bv=%u rptr=%u/%u w=%u intG=0x%x br=(0x%x,0x%x) bv=(0x%x,0x%x) sg=0x%x cb0=0x%x far=0x%llx syn=0x%x\n",
           targetFence, obs, bvF, rptr, bvRptr, wptrSnap, cpIntG, brHwf, brInt, bvHwf, bvInt, sg, cb0,

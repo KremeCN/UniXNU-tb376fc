@@ -20,13 +20,11 @@ static const uint16_t kCxArcLvls[10] = {
     0x100u, 0x140u, 0x180u, 0x1a0u, 0x1b0u,
 };
 
-struct GpuOppSpec { uint32_t khz; uint16_t vlvl; };
-static const GpuOppSpec kOppsAsc[11] = {
-    {  264000u, 0x038u }, {  362000u, 0x040u }, {  510000u, 0x080u },
-    {  644000u, 0x0c0u }, {  688000u, 0x0e0u }, {  763000u, 0x100u },
-    {  873000u, 0x140u }, {  937000u, 0x180u }, { 1050000u, 0x190u },
-    { 1100000u, 0x1a0u }, { 1150000u, 0x1b0u },
-};
+static_assert(kA825OppCount == 12u, "Adreno 825 GMU HFI perf table has 12 slots (0=off, 1..11=OPP)");
+static_assert(kA825OppTable[6].khz == 763000u && kA825OppTable[6].vlvl == 0x100u,
+              "OPP 6 must match 763 MHz / vlvl 0x100 (NOM_L1)");
+static_assert(kA825OppTable[7].khz == 873000u && kA825OppTable[7].vlvl == 0x140u,
+              "OPP 7 must match 873 MHz / vlvl 0x140 (NOM_L2)");
 
 static const uint32_t kDdrKbps[12] = {
     0x0000000u, 0x00bebc2u, 0x0209a8eu, 0x050a524u,
@@ -219,12 +217,13 @@ bool a825RunGmuHfiBringup(A825GmuHfiDiag *d) {
     perf[6] = 0xffffffffu;
     perf[7] = 0u;
     for (uint32_t i = 0u; i < 11u; ++i) {
-        const uint32_t gIdx = arcIdx(kGfxArcLvls, 12u, kOppsAsc[i].vlvl);
+        const Tb376fcA825OppSpec &opp = kA825OppTable[i + 1u];
+        const uint32_t gIdx = arcIdx(kGfxArcLvls, 12u, opp.vlvl);
         const uint32_t mIdx = arcIdx(kMxArcLvls, 13u, kGfxArcLvls[gIdx]);
         const uint32_t base = 5u + (i + 1u) * 3u;
         perf[base + 0u] = (static_cast<uint32_t>(kGfxArcLvls[gIdx]) << 16) | (mIdx << 8) | gIdx;
         perf[base + 1u] = UINT32_C(0xffffc000) | ((mIdx & 0x3fu) << 8) | 0xffu;
-        perf[base + 2u] = kOppsAsc[i].khz;
+        perf[base + 2u] = opp.khz;
     }
     const uint32_t gmuOff = 5u + 12u * 3u;
     perf[gmuOff + 0u] = 3u;

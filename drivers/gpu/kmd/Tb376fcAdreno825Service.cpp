@@ -47,14 +47,17 @@ extern volatile uint32_t tb376fc_usb_reboot_req;
 extern volatile uint32_t tb376fc_usb_swipe_done;
 extern int tb376fc_dwc3_usb_poll(void);
 extern kern_return_t kernel_thread_start(void (*continuation)(void *, int), void *parameter, thread_t *new_thread);
+extern kern_return_t kernel_thread_start_priority(void (*continuation)(void *, int), void *parameter, integer_t priority, thread_t *new_thread);
 extern void thread_deallocate(thread_t thread);
 extern kern_return_t thread_terminate(thread_t thread);
 extern thread_t current_thread(void);
 }
 
 #include <kern/clock.h>
+#include <kern/task.h>
 #include <kern/thread_call.h>
 extern "C" {
+extern int cpu_number(void);
 extern IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
                                   uint32_t *readback, uint64_t *router);
 extern uint64_t armcpu_spi_count(uint32_t intid);
@@ -940,8 +943,8 @@ private:
     uint32_t slot_ = 0xFFFFFFFFu;
     uint32_t clientId_ = 0u;
     uint32_t nextQueueId_ = 1u;
-    uint32_t prioFg_ = 0u;
-    uint32_t prioBg_ = 0u;
+    uint32_t prioFg_ = kA825MetalPrioNormal;
+    uint32_t prioBg_ = kA825MetalPrioDisabled;
     void teardownDescriptorMappings(IOMemoryDescriptor *desc);
     void releaseClientSlot(void);
     bool enterClientOp(void) {
@@ -1020,7 +1023,8 @@ bool AGXDeviceUserClient::initWithTask(task_t t, void *sec, UInt32 type, OSDicti
     }
     IOLockUnlock(gA825.lock);
     if (gotSlot) {
-        if (strncmp(pname, "backboardd", 10) == 0) {
+        a825SchedClearClient(clientId_);
+        if (tb376fcA825SchedIsCompositorProc(pname)) {
             __atomic_store_n(&gA825.compositorClientId, clientId_, __ATOMIC_RELEASE);
         }
     }
@@ -1036,6 +1040,7 @@ void AGXDeviceUserClient::releaseClientSlot(void) {
     const uint32_t sl = slot_;
     if (cid != 0u && cid <= kV8MaxClients) {
         closingPid = gA825.clientOwnerPid[cid];
+        a825SchedClearClient(cid);
         __atomic_store_n(&gA825.clientOwnerPid[cid], 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&gA825.clientLastFence[cid], 0u, __ATOMIC_RELEASE);
         gA825.clientProcName[cid][0] = '\0';
@@ -1402,9 +1407,12 @@ IOReturn AGXDeviceUserClient::dispatchAbi(uint32_t method, const void *inBuf, si
             const auto *q = static_cast<const NativeAdrenoAbiSubmit *>(inBuf);
             auto *r = static_cast<NativeAdrenoAbiSubmitReply *>(outBuf);
             if (q->buffer_count == 0u || q->buffer_count > NativeAdrenoAbiMaxBuffers) return kIOReturnBadArgument;
+            const int32_t gpuRole = static_cast<int32_t>(task_get_gpu_role(current_task()));
             if (q->wait_fence != 0ull) {
+                const uint32_t wf = static_cast<uint32_t>(q->wait_fence);
+                a825SchedBoostForFenceWait(clientId_, gpuRole, wf);
                 const uint32_t wms = tb376fcA825ClampWaitTimeoutMs(q->wait_timeout_ns);
-                if (tb376fc_a825_wait_fence(static_cast<uint32_t>(q->wait_fence), wms, nullptr) != 0) return kIOReturnTimeout;
+                if (tb376fc_a825_wait_fence(wf, wms, nullptr) != 0) return kIOReturnTimeout;
                 if (!__atomic_load_n(&live_, __ATOMIC_ACQUIRE)) return kIOReturnNotReady;
                 a825AcquireClientImports(clientId_);
             }
@@ -1423,7 +1431,7 @@ IOReturn AGXDeviceUserClient::dispatchAbi(uint32_t method, const void *inBuf, si
                 ibs[i] = { q->buffers[i].handle, q->buffers[i].iova, static_cast<uint32_t>(q->buffers[i].bytes >> 2), 0u };
             }
             uint32_t fence = 0u;
-            const int sRc = a825SubmitIb1ForClient(clientId_, ibs, q->buffer_count, &fence);
+            const int sRc = a825SubmitIb1ForClientEx(clientId_, q->queue, gpuRole, ibs, q->buffer_count, &fence);
             if (sRc == -7) return kIOReturnBusy;
             if (sRc != 0) {
                 logClientErr("Submit", sRc, q->buffer_count, clientId_);
@@ -1438,8 +1446,13 @@ IOReturn AGXDeviceUserClient::dispatchAbi(uint32_t method, const void *inBuf, si
         case NativeAdrenoMethodWaitFence: {
             if (!inBuf || inSz != sizeof(NativeAdrenoAbiWaitFence)) return kIOReturnBadArgument;
             const auto *q = static_cast<const NativeAdrenoAbiWaitFence *>(inBuf);
+            const uint32_t wf = static_cast<uint32_t>(q->fence);
+            if (wf != 0u) {
+                const int32_t gpuRole = static_cast<int32_t>(task_get_gpu_role(current_task()));
+                a825SchedBoostForFenceWait(clientId_, gpuRole, wf);
+            }
             const uint32_t ms = tb376fcA825ClampWaitTimeoutMs(q->timeout_ns);
-            if (tb376fc_a825_wait_fence(static_cast<uint32_t>(q->fence), ms, nullptr) != 0) return kIOReturnTimeout;
+            if (tb376fc_a825_wait_fence(wf, ms, nullptr) != 0) return kIOReturnTimeout;
             if (!__atomic_load_n(&live_, __ATOMIC_ACQUIRE)) return kIOReturnNotReady;
             a825AcquireClientImports(clientId_);
             return kIOReturnSuccess;
@@ -1504,6 +1517,7 @@ IOReturn AGXDeviceUserClient::dispatchAbi(uint32_t method, const void *inBuf, si
             const auto *p = static_cast<const NativeAdrenoAbiPriority *>(inBuf);
             if (p->foreground > 5u || p->foreground == 3u || p->background > 5u) return kIOReturnBadArgument;
             prioFg_ = p->foreground; prioBg_ = p->background;
+            a825SchedSetClientPriority(clientId_, prioFg_, prioBg_);
             return kIOReturnSuccess;
         }
         case NativeAdrenoMethodNote: {
@@ -1757,6 +1771,9 @@ static bool a825VerifyPoolPageGpu(uint64_t physPage, uint32_t tagVal, bool *outP
 }
 
 static volatile uint32_t gScrubberWakePending = 0u;
+static uint32_t gScrubberDeferEvent = 0u;
+static volatile uint64_t gScrubLastTouchNs = 0ull;
+static volatile uint64_t gScrubLastGpuActiveNs = 0ull;
 
 void a825WakeScrubber(void) {
     __atomic_store_n(&gScrubberWakePending, 1u, __ATOMIC_RELEASE);
@@ -1771,6 +1788,12 @@ void a825WakeScrubber(void) {
 void a825StopScrubber(void) {
     __atomic_store_n(&gA825.scrubberStop, 1u, __ATOMIC_RELEASE);
     a825WakeScrubber();
+    IOLock *lk = __atomic_load_n(&gA825.scrubberLock, __ATOMIC_ACQUIRE);
+    if (lk) {
+        IOLockLock(lk);
+        IOLockWakeup(lk, &gScrubberDeferEvent, false);
+        IOLockUnlock(lk);
+    }
     a825WakeWatch();
     for (uint32_t ms = 0u; ms < 250u; ++ms) {
         if (__atomic_load_n(&gA825.scrubberRunning, __ATOMIC_ACQUIRE) == 0u) break;
@@ -1778,14 +1801,30 @@ void a825StopScrubber(void) {
     }
 }
 
+static void a825ScrubberDeferSleep(uint32_t sleepMs) {
+    IOLock *lk = __atomic_load_n(&gA825.scrubberLock, __ATOMIC_ACQUIRE);
+    if (lk) {
+        uint64_t dl = 0ull;
+        clock_interval_to_deadline(sleepMs, kMillisecondScale, &dl);
+        IOLockLock(lk);
+        if (__atomic_load_n(&gA825.scrubberStop, __ATOMIC_ACQUIRE) == 0u) {
+            (void)IOLockSleepDeadline(lk, &gScrubberDeferEvent, dl, THREAD_UNINT);
+        }
+        IOLockUnlock(lk);
+    } else {
+        IOSleep(sleepMs);
+    }
+}
+
 static void a825PoolScrubberEntry(void *, wait_result_t) {
     __atomic_store_n(&gA825.scrubberRunning, 1u, __ATOMIC_RELEASE);
-    // BOOT-02: defer 2.4 GiB cold-DRAM background zeroing until post-SpringBoard (or 120s Mach failsafe)
-    // while keeping recycled BOs + 64 MiB (pre-UI) / 512 MiB (boot UI) / 384 MiB (steady) pre-zeroed!
+    // Defer 2.4 GiB cold-DRAM background zeroing until post-SpringBoard (or 120s Mach failsafe)
+    // and pause non-emergency scrubbing while touch is active/recent or GPU is busy.
     // NativeAdrenoPoolAllocateForOwner unconditionally scrubs any dirty page on demand (100% zero-init!).
     static constexpr size_t kChunkPages = 512u;  // 2 MiB (~0.26 ms WC zero-fill @ 7.68 GB/s)
     uint32_t poolDefer = 1u;
     (void)PE_parse_boot_argn("tb376fc-pool-defer", &poolDefer, sizeof(poolDefer));
+    uint32_t lastScrubSubs = __atomic_load_n(&gA825.submits, __ATOMIC_RELAXED);
     bool sawBootDefer = false;
     bool loggedRelease = false;
     while (__atomic_load_n(&gA825.scrubberStop, __ATOMIC_ACQUIRE) == 0u) {
@@ -1800,24 +1839,56 @@ static void a825PoolScrubberEntry(void *, wait_result_t) {
         const bool bootActive = (__atomic_load_n(&gA825.bootTurboActive, __ATOMIC_ACQUIRE) != 0u);
         const bool agxOpened = (__atomic_load_n(&gOpenCount, __ATOMIC_ACQUIRE) != 0u);
         size_t reservePages = kA825ScrubSteadyReservePages;
-        bool allowColdPrezero = true;
+        bool policyAllowColdPrezero = true;
         const bool bootDeferred = tb376fcA825ScrubberPolicy(
             poolDefer != 0u, bootActive, agxOpened, isAsleep, nowNs,
-            &reservePages, &allowColdPrezero);
+            &reservePages, &policyAllowColdPrezero);
         if (bootDeferred) {
             sawBootDefer = true;
-        } else if (sawBootDefer && allowColdPrezero && !loggedRelease) {
+        } else if (sawBootDefer && policyAllowColdPrezero && !loggedRelease) {
             loggedRelease = true;
             IOLog("[tb376fc-gpu-pool] boot-defer released -> cold-prezero active\n");
         }
-        if (a825ScrubNextOverflowSlot()) {
+        const bool touchNow = !isAsleep && a825HasActiveTouchHint();
+        if (touchNow) {
+            __atomic_store_n(&gScrubLastTouchNs, nowNs, __ATOMIC_RELEASE);
+        }
+        const uint64_t lastTouchNs = __atomic_load_n(&gScrubLastTouchNs, __ATOMIC_ACQUIRE);
+        const uint32_t curSubs = __atomic_load_n(&gA825.submits, __ATOMIC_RELAXED);
+        const uint32_t nextF = __atomic_load_n(&gA825.nextFence, __ATOMIC_RELAXED);
+        const uint32_t obsF = __atomic_load_n(&gA825.observedFence, __ATOMIC_RELAXED);
+        const bool inflightNow = (curSubs != lastScrubSubs) ||
+            (nextF > 1u && static_cast<int32_t>((nextF - 1u) - obsF) > 0);
+        lastScrubSubs = curSubs;
+        if (inflightNow) {
+            __atomic_store_n(&gScrubLastGpuActiveNs, nowNs, __ATOMIC_RELEASE);
+        }
+        const uint64_t lastGpuNs = __atomic_load_n(&gScrubLastGpuActiveNs, __ATOMIC_ACQUIRE);
+        const bool gpuBusy = !isAsleep && tb376fcA825IsRecentWindow(
+            inflightNow, nowNs, lastGpuNs, kA825ScrubGpuBusyGraceNs);
+        uint64_t cleanFreeKiB = 0ull, dirtyFreeKiB = 0ull, recycledDirtyKiB = 0ull;
+        NativeAdrenoPoolGetCleanStats(&cleanFreeKiB, &dirtyFreeKiB, &recycledDirtyKiB);
+        const bool hasOvf = (__atomic_load_n(&gA825.ovfCount, __ATOMIC_ACQUIRE) > 0u);
+        const Tb376fcA825ScrubPlan plan = tb376fcA825PlanScrubAction(
+            isAsleep, touchNow, nowNs, lastTouchNs,
+            cleanFreeKiB, dirtyFreeKiB, hasOvf,
+            reservePages, policyAllowColdPrezero, gpuBusy);
+        if (plan.allowOverflow && hasOvf && a825ScrubNextOverflowSlot()) {
+            if (plan.batchYieldMs > 0u) IOSleep(plan.batchYieldMs);
             continue;
         }
-        if (NativeAdrenoPoolScrubBackgroundBatch(kChunkPages, true, reservePages) > 0u) {
+        if (plan.allowUrgent &&
+            NativeAdrenoPoolScrubBackgroundBatch(kChunkPages, true, plan.urgentReservePages) > 0u) {
+            if (plan.batchYieldMs > 0u) IOSleep(plan.batchYieldMs);
             continue;
         }
-        if (allowColdPrezero && NativeAdrenoPoolScrubBackgroundBatch(kChunkPages, false, 0u) > 0u) {
-            IOSleep(8);  // gentle lazy pre-zeroing of remaining cold DRAM with minimal thermal impact
+        if (plan.allowColdPrezero &&
+            NativeAdrenoPoolScrubBackgroundBatch(kChunkPages, false, 0u) > 0u) {
+            IOSleep(plan.coldSleepMs);  // gentle lazy pre-zeroing of remaining cold DRAM with minimal thermal impact
+            continue;
+        }
+        if (plan.deferSleepMs > 0u) {
+            a825ScrubberDeferSleep(plan.deferSleepMs);
             continue;
         }
         IOLock *lk = __atomic_load_n(&gA825.scrubberLock, __ATOMIC_ACQUIRE);
@@ -1880,20 +1951,23 @@ static void a825InitGpuPool(void) {
         }
     }
     gA825.poolEnabled = (added > 0u && rtOk);
+    bool scrubberStarted = false;
     if (gA825.poolEnabled) {
         if (!gA825.scrubberLock) gA825.scrubberLock = IOLockAlloc();
         __atomic_store_n(&gA825.scrubberStop, 0u, __ATOMIC_RELEASE);
         NativeAdrenoPoolRegisterDirtyNotifier(a825WakeScrubber);
         thread_t scrubThr = nullptr;
-        if (kernel_thread_start(a825PoolScrubberEntry, nullptr, &scrubThr) == KERN_SUCCESS && scrubThr) {
+        if (kernel_thread_start_priority(
+                a825PoolScrubberEntry, nullptr, kA825ScrubberThreadPriority, &scrubThr) == KERN_SUCCESS && scrubThr) {
+            scrubberStarted = true;
             thread_deallocate(scrubThr);
         }
     }
-    IOLog("[tb376fc-gpu-pool] READY enabled=%u ranges=%u total=%uMiB free=%uMiB mode=%u served=%u freed=%u scrubber=%u wcomb=%u\n",
+    IOLog("[tb376fc-gpu-pool] READY enabled=%u ranges=%u total=%uMiB free=%uMiB mode=%u served=%u freed=%u scrubber=%u pri=%d wcomb=%u\n",
           gA825.poolEnabled ? 1u : 0u, native_adreno_pool_state[0],
           native_adreno_pool_state[1] >> 10, native_adreno_pool_state[2] >> 10,
           native_adreno_pool_state[10], native_adreno_pool_state[6], native_adreno_pool_state[7],
-          gA825.poolEnabled ? 1u : 0u, gA825.poolPmapWcombOk ? 1u : 0u);
+          scrubberStarted ? 1u : 0u, kA825ScrubberThreadPriority, gA825.poolPmapWcombOk ? 1u : 0u);
 }
 
 static void a825ProbeIoCoherence(void) {
@@ -2068,6 +2142,20 @@ extern "C" void tb376fc_a825_notify_wake(void) {
 static void a825FenceWakeCall(thread_call_param_t, thread_call_param_t) {
     if (!gA825.waitLock || !__atomic_load_n(&gA825.started, __ATOMIC_ACQUIRE)) return;
     const uint32_t obs = a825RefreshObservedFence();
+    if (__builtin_expect(tb376fcPerfTraceEnabled() != 0u, 0)) {
+        const uint64_t nowTicks = mach_absolute_time();
+        const uint64_t irqTicks = __atomic_exchange_n(&gA825.lastFenceIrqTicks, 0ull, __ATOMIC_ACQ_REL);
+        const uint64_t delayTicks = (irqTicks != 0ull && nowTicks >= irqTicks) ? (nowTicks - irqTicks) : 0ull;
+        const int c = cpu_number();
+        const uint32_t cpuId = (c >= 0) ? (static_cast<uint32_t>(c) & 0xFu) : 0u;
+        tb376fcPerfTraceRecord(
+            kA825PerfEvtFenceIrq,
+            0u,
+            tb376fcA825PackFenceIrqFlags(cpuId),
+            obs,
+            tb376fcA825Ticks24mToUsClamped(delayTicks),
+            delayTicks);
+    }
     IOLockLock(gA825.waitLock);
     __atomic_fetch_add(&gA825.perfIrqWakes, 1u, __ATOMIC_RELAXED);
     IOLockWakeup(gA825.waitLock, &gA825.waitLock, false);
@@ -2075,8 +2163,11 @@ static void a825FenceWakeCall(thread_call_param_t, thread_call_param_t) {
     // Direct <10us GPU->DPU fence completion wake (thread_call context, lock-free!)
     __atomic_fetch_add(&gA825.perfDispKicks, 1u, __ATOMIC_RELAXED);
     tb376fc_display_gpu_fence_signal(obs);
+    a825SchedNotifyFence(obs);
+    a825TryRetireStampsFromIrq(obs);
     // Lock-free once-per-fence compositor HW GPU-time sample so DCVS sees slow frames in <20us
     // instead of waiting for the next submit!
+    uint32_t irqSampledUs = 0u;
     const uint32_t cf = __atomic_load_n(&gA825.compInFlightFence, __ATOMIC_ACQUIRE);
     if (cf != 0u && cf != __atomic_load_n(&gA825.compInFlightSampledFence, __ATOMIC_RELAXED) &&
         static_cast<int32_t>(obs - cf) >= 0 && gA825.gfxBuf.virt) {
@@ -2090,17 +2181,19 @@ static void a825FenceWakeCall(thread_call_param_t, thread_call_param_t) {
             s0 != 0ull && s1 >= s0 && (s1 - s0) < UINT64_C(192000000)) {
             const uint64_t gUs64 = ((s1 - s0) * 10ull) / 192ull;
             const uint32_t gUs = (gUs64 > 0xFFFFFFFFull) ? 0xFFFFFFFFu : static_cast<uint32_t>(gUs64);
+            irqSampledUs = gUs;
             uint32_t prev = __atomic_load_n(&gA825.recentBbGpuMaxUs, __ATOMIC_RELAXED);
             while (gUs > prev && !__atomic_compare_exchange_n(
                 &gA825.recentBbGpuMaxUs, &prev, gUs, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
-            if (gA825.dcvsEnabled) {
-                const uint32_t curOpp = __atomic_load_n(&gA825.dcvsOpp, __ATOMIC_RELAXED);
-                if ((gUs > 5600u && curOpp < 11u) ||
-                    (gUs > 4400u && curOpp < 10u) ||
-                    (gUs > 3000u && curOpp < 8u)) {
-                    a825WakeDcvs();
-                }
-            }
+        }
+    }
+    if (gA825.dcvsEnabled) {
+        const uint32_t curOpp = __atomic_load_n(&gA825.dcvsOpp, __ATOMIC_RELAXED);
+        const uint32_t recentSumUs = __atomic_load_n(&gA825.recentGpuSumUs, __ATOMIC_RELAXED);
+        const uint32_t oppCeil = tb376fcA825ThermalCapOppCeil(
+            __atomic_load_n(&gA825.thermalCapped, __ATOMIC_RELAXED));
+        if (tb376fcA825ShouldWakeDcvsOnRetire(curOpp, irqSampledUs, recentSumUs, oppCeil)) {
+            a825WakeDcvs();
         }
     }
     // Off-hot-path BO graveyard reaping (moves SMMU TLBIALL off backboardd submit thread)
@@ -2126,6 +2219,9 @@ static void a825GpuIrqHandler(void *) {
         __atomic_fetch_add(&gA825.perfIrqs, 1u, __ATOMIC_RELAXED);
         if ((st & (1u << 20)) != 0u) {           // CP_CACHE_FLUSH_TS
             __atomic_fetch_add(&gA825.perfFenceIrqs, 1u, __ATOMIC_RELAXED);
+            if (__builtin_expect(tb376fcPerfTraceEnabled() != 0u, 0)) {
+                __atomic_store_n(&gA825.lastFenceIrqTicks, mach_absolute_time(), __ATOMIC_RELEASE);
+            }
             if (gA825.fenceWakeCall) {
                 (void)thread_call_enter(gA825.fenceWakeCall);
             }
@@ -2226,6 +2322,15 @@ static uint32_t a825ReadTouchSnapshot(uint32_t *outSeq, int *outFirstX, int *out
     return active;
 }
 
+extern void a825ApplyCpuEpssTierWithReason(uint32_t tier, uint32_t reason, uint64_t startTicks);
+extern "C" void tb376fc_epss_apply_responsiveness_hooks(
+    uint64_t nowNs, uint32_t s2idleState, bool touchActive, bool gpuBusy,
+    uint32_t recentGpuUs, bool launchTurboActive, bool tsensValid,
+    int32_t tsensCpuDeciC, int32_t tsensGpuDeciC, int32_t tsensMaxDeciC,
+    bool turboThermalBlocked, bool thermalCapped, bool cpuSevereThermal,
+    bool severeThermal, uint32_t *ioCpuTier, uint32_t *ioTgtOpp,
+    uint32_t *ioTgtBw, uint32_t *outReason);
+
 static void a825DcvsEntry(void *, wait_result_t) {
     uint32_t lastSubs = __atomic_load_n(&gA825.submits, __ATOMIC_RELAXED);
     uint32_t lastTouch = (&native_touch_seq != nullptr)
@@ -2241,10 +2346,13 @@ static void a825DcvsEntry(void *, wait_result_t) {
     uint32_t ifpcIdleMs = 0u;
     uint32_t gpuThmHi = 1u;
     (void)PE_parse_boot_argn("tb376fc-gpu-thm-hi", &gpuThmHi, sizeof(gpuThmHi));
+    __atomic_store_n(&gA825.recentGpuSumUs, 0u, __ATOMIC_RELAXED);
     uint32_t poolDefer = 1u;
     (void)PE_parse_boot_argn("tb376fc-pool-defer", &poolDefer, sizeof(poolDefer));
-    IOLog("[tb376fc-gpu-dcvs] smooth-pacing thm_hi=%u (opp11<72/78C opp10<76/80C gpu<78C cpu<76C sev<82C hold=800ms) pool_defer=%u\n",
-          gpuThmHi, poolDefer);
+    IOLog("[tb376fc-gpu-dcvs] smooth-pacing thm_hi=%u (opp11<69/75C opp10<73/77C opp8<74.5C opp7<76C opp6<77.5C cpu<75C sev<79C hold=%ums) pool_defer=%u\n",
+          gpuThmHi,
+          kA825GovHeavyHoldMs,
+          poolDefer);
     A825GovState govSt;
     tb376fcA825ZeroBytes(&govSt, sizeof(govSt));
     govSt.curOpp = __atomic_load_n(&gA825.dcvsOpp, __ATOMIC_RELAXED);
@@ -2324,11 +2432,17 @@ static void a825DcvsEntry(void *, wait_result_t) {
         int tx = -1, ty = -1;
         const uint32_t activeFingers = a825ReadTouchSnapshot(&curTouch, &tx, &ty);
         const bool touchActive = tb376fcA825IsTouchActive(curTouch, lastTouch, activeFingers);
+        if (touchActive) {
+            __atomic_store_n(&gScrubLastTouchNs, nowNs, __ATOMIC_RELEASE);
+        }
         if (curTouch != lastTouch) {
             lastTouch = curTouch;
             __atomic_fetch_add(&gA825.dcvsTouchBoosts, 1u, __ATOMIC_RELAXED);
         }
         const bool gpuBusy = (curSubs != lastSubs) || (nextF > 1u && obsF < (nextF - 1u));
+        if (gpuBusy) {
+            __atomic_store_n(&gScrubLastGpuActiveNs, nowNs, __ATOMIC_RELEASE);
+        }
         lastSubs = curSubs;
 
         // Finger-moving frame pacing (the user-visible stutter metric)
@@ -2404,9 +2518,11 @@ static void a825DcvsEntry(void *, wait_result_t) {
             inFlightUs = (ageUs > 1000000ull) ? 1000000u : static_cast<uint32_t>(ageUs);
         }
         const uint32_t recentUs = __atomic_exchange_n(&gA825.recentBbGpuMaxUs, 0u, __ATOMIC_RELAXED);
+        const uint32_t recentSumUs = __atomic_exchange_n(&gA825.recentGpuSumUs, 0u, __ATOMIC_RELAXED);
         const bool heavyCompHint = (__atomic_exchange_n(&gA825.compHeavyHint, 0u, __ATOMIC_ACQ_REL) != 0u);
         const uint32_t effGpuUs = (inFlightUs > recentUs) ? inFlightUs : recentUs;
-        wasActive = touchActive || gpuBusy || (effGpuUs > 0u) || heavyCompHint;
+        wasActive = touchActive || gpuBusy || (effGpuUs > 0u) ||
+                    (recentSumUs > 0u) || heavyCompHint;
 
         // Standby Tier-2C + GMU GX IFPC OOB_GPU, Mode 2A BW=0, Mode 2B CX Slumber
         const bool wakingFromSleep = (!isAsleep && prevAsleep);
@@ -2456,6 +2572,7 @@ static void a825DcvsEntry(void *, wait_result_t) {
         tb376fcA825ZeroBytes(&govOut, sizeof(govOut));
         bool smoothCpuSevere = false;
         bool smoothGpuMidCap = false;
+        uint32_t smoothGpuCeilOpp = 0u;
         if (gpuThmHi != 0u) {
             // DISP-PACING-01 / keep standby Stage 2B S2Idle EPSS row0 sync & real peak telemetry active
             // via tb376fc_epss_eval_governor_v2(), then apply decoupled cpuSevere/gpuSevere thermal ladder (<85C safety!).
@@ -2479,6 +2596,7 @@ static void a825DcvsEntry(void *, wait_result_t) {
                 smoothIn.tsensGpuDeciC = govIn.tsensGpuDeciC;
                 smoothIn.idleOppFloor = govIn.idleOppFloor;
                 smoothIn.idleBwFloor = govIn.idleBwFloor;
+                smoothIn.recentGpuSumUs = recentSumUs;
                 Tb376fcA825SmoothGovOutput smoothOut;
                 tb376fcA825ZeroBytes(&smoothOut, sizeof(smoothOut));
                 tb376fcA825EvalSmoothGovP14(&smoothSt, &smoothIn, s2State, fl, &smoothOut);
@@ -2492,7 +2610,8 @@ static void a825DcvsEntry(void *, wait_result_t) {
                 govOut.gpuThermalCapped = smoothOut.gpuThermalCapped;
                 govOut.severeThermal = smoothOut.severeThermal;
                 smoothCpuSevere = smoothOut.cpuSevereThermal;
-                smoothGpuMidCap = smoothOut.gpuThermalMid;
+                smoothGpuMidCap = smoothOut.gpuThermalMid || smoothOut.gpuThermalStep7;
+                smoothGpuCeilOpp = smoothOut.gpuThermalCeilOpp;
             } else {
                 tb376fcA825EvalGovernor(&govSt, &govIn, &govOut);
             }
@@ -2505,11 +2624,23 @@ static void a825DcvsEntry(void *, wait_result_t) {
                              smoothCpuSevere,
                              smoothGpuMidCap,
                              govOut.gpuThermalCapped,
-                             govOut.severeThermal),
+                             govOut.severeThermal,
+                             smoothGpuCeilOpp),
                          __ATOMIC_RELAXED);
 
+        // Responsiveness overlay: UI/CPU-busy floor independent of GPU busy, 200 ms touch-tail hold,
+        // latched OPP 11/10 thermal hysteresis, and SM8735P heterogeneous core preference steering.
+        uint32_t epssReason = 0u;
+        tb376fc_epss_apply_responsiveness_hooks(
+            nowNs, s2State,
+            touchActive, gpuBusy, effGpuUs,
+            (nowNs < turboUntil),
+            govIn.tsensValid, govIn.tsensCpuDeciC, govIn.tsensGpuDeciC, govIn.tsensMaxDeciC,
+            govOut.turboThermalBlocked, govOut.thermalCapped, smoothCpuSevere, govOut.severeThermal,
+            &govOut.cpuTier, &govOut.tgtOpp, &govOut.tgtBw, &epssReason);
+
         // Apply dynamic CPU EPSS tier (only writes MMIO on tier transitions!)
-        a825ApplyCpuEpssTier(govOut.cpuTier);
+        a825ApplyCpuEpssTierWithReason(govOut.cpuTier, epssReason, 0ull);
 
         // Never clobber Mode 1/2A/2B IFPC sleep, BW=0 slumber, or CX collapse with active DCVS votes!
         if (__atomic_load_n(&gA825.oobHeld, __ATOMIC_ACQUIRE) &&
@@ -2520,10 +2651,15 @@ static void a825DcvsEntry(void *, wait_result_t) {
                 uint32_t fwErr = 0u;
                 const int rc = a825GmuVotePerfBw(govOut.tgtOpp, govOut.tgtBw, &fwErr);
                 if (rc == 0) {
-                    if (govOut.tgtOpp > curOpp) __atomic_fetch_add(&gA825.dcvsUps, 1u, __ATOMIC_RELAXED);
-                    else __atomic_fetch_add(&gA825.dcvsDowns, 1u, __ATOMIC_RELAXED);
+                    if (govOut.tgtOpp > curOpp || (govOut.tgtOpp == curOpp && govOut.tgtBw > curBw)) {
+                        __atomic_fetch_add(&gA825.dcvsUps, 1u, __ATOMIC_RELAXED);
+                    } else {
+                        __atomic_fetch_add(&gA825.dcvsDowns, 1u, __ATOMIC_RELAXED);
+                    }
                     __atomic_store_n(&gA825.dcvsOpp, govOut.tgtOpp, __ATOMIC_RELEASE);
                     __atomic_store_n(&gA825.dcvsBw, govOut.tgtBw, __ATOMIC_RELEASE);
+                    smoothSt.curOpp = govOut.tgtOpp;
+                    smoothSt.curBw = govOut.tgtBw;
                 } else {
                     const uint32_t errs = __atomic_add_fetch(&gA825.dcvsErrs, 1u, __ATOMIC_RELAXED);
                     if (errs <= 4u) {
@@ -2563,6 +2699,10 @@ static void a825DcvsEntry(void *, wait_result_t) {
     }
     __atomic_store_n(&gA825.dcvsRunning, 0u, __ATOMIC_RELEASE);
     (void)thread_terminate(current_thread());
+}
+
+bool a825HasActiveTouchHint(void) {
+    return a825ReadTouchSnapshot(nullptr, nullptr, nullptr) > 0u;
 }
 
 static IOLock *a825EnsureLock(IOLock **slot) {

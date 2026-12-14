@@ -263,7 +263,7 @@ uint32_t tb376fcA825PickEpssRow(
     return best;
 }
 
-// Stage 2B: Weak C-ABI hooks overridden by Tb376fcBacklight
+// Stage 2B: Weak C-ABI hooks overridden by libtb376fc_power.a
 // (Tb376fcEpssSmooth.h). Layout parity verified by static_assert in test_gpu_thermal_gov.cpp.
 // When unlinked or tb376fc-smooth=0, returns 0 so KMD runs the fallback seamlessly.
 extern "C" {
@@ -277,6 +277,55 @@ __attribute__((weak)) uint32_t tb376fc_epss_tier_mhz(uint32_t tier, uint32_t dom
 }
 __attribute__((weak)) uint64_t tb376fc_epss_boot_turbo_limit_ns(void) {
     return 0ull;
+}
+__attribute__((weak)) void tb376fc_epss_tier_lock(void) {}
+__attribute__((weak)) void tb376fc_epss_tier_unlock(void) {}
+__attribute__((weak)) void tb376fc_epss_trace_freq_change(
+    uint32_t cluster,
+    uint32_t oppRow,
+    uint32_t freqMhz,
+    uint32_t prevFreqMhz,
+    uint32_t reason,
+    uint32_t rampLatUs) {
+    (void)cluster; (void)oppRow; (void)freqMhz; (void)prevFreqMhz; (void)reason; (void)rampLatUs;
+}
+__attribute__((weak)) uint32_t tb376fc_epss_compute_touch_fast_tier(
+    uint32_t panelOn,
+    uint32_t s2idleState,
+    uint32_t activeContacts,
+    bool tsensValid,
+    int32_t tsensCpuDeciC,
+    int32_t tsensMaxDeciC,
+    uint32_t packedThermalCapState) {
+    (void)panelOn; (void)s2idleState; (void)activeContacts;
+    (void)tsensValid; (void)tsensCpuDeciC; (void)tsensMaxDeciC; (void)packedThermalCapState;
+    return 0u;
+}
+__attribute__((weak)) void tb376fc_epss_apply_responsiveness_hooks(
+    uint64_t nowNs,
+    uint32_t s2idleState,
+    bool touchActive,
+    bool gpuBusy,
+    uint32_t recentGpuUs,
+    bool launchTurboActive,
+    bool tsensValid,
+    int32_t tsensCpuDeciC,
+    int32_t tsensGpuDeciC,
+    int32_t tsensMaxDeciC,
+    bool turboThermalBlocked,
+    bool thermalCapped,
+    bool cpuSevereThermal,
+    bool severeThermal,
+    uint32_t *ioCpuTier,
+    uint32_t *ioTgtOpp,
+    uint32_t *ioTgtBw,
+    uint32_t *outReason) {
+    (void)nowNs; (void)s2idleState; (void)touchActive; (void)gpuBusy;
+    (void)recentGpuUs; (void)launchTurboActive; (void)tsensValid;
+    (void)tsensCpuDeciC; (void)tsensGpuDeciC; (void)tsensMaxDeciC;
+    (void)turboThermalBlocked; (void)thermalCapped; (void)cpuSevereThermal; (void)severeThermal;
+    (void)ioCpuTier; (void)ioTgtOpp; (void)ioTgtBw;
+    if (outReason) *outReason = 0u;
 }
 }
 
@@ -329,8 +378,8 @@ void tb376fcA825EvalGovernor(A825GovState *st, const A825GovInput *in, A825GovOu
         cpuTier = in->launchTurboActive ? turboTier : kA825CpuTierActiveEff;
 
         // 120 Hz (8333 us) frame-budget protection with 1200 ms monotonic hold & 1-tier step-down:
-        //   <= 3600 us: stay cool at OPP 5 (688 MHz, BW 7)
-        //   >  3600 us: OPP 8  ( 937 MHz, BW 9)
+        //   <= 3600 us (no touch): stay cool at OPP 5 (688 MHz, BW 7)
+        //   >  3600 us or active touch: OPP 8  ( 937 MHz, BW 9)
         //   >  5200 us: OPP 10 (1100 MHz, BW 11 = full LPDDR5X-8533)
         //   >  7000 us: OPP 11 (1150 MHz, BW 11, gated to GPU die < 75.0 C)
         uint32_t reqOpp = 5u;
@@ -339,7 +388,7 @@ void tb376fcA825EvalGovernor(A825GovState *st, const A825GovInput *in, A825GovOu
             reqOpp = 11u; reqBw = 11u;
         } else if (in->recentGpuUs > 5200u) {
             reqOpp = 10u; reqBw = 11u;
-        } else if (in->recentGpuUs > 3600u) {
+        } else if (in->recentGpuUs > 3600u || in->touchActive) {
             reqOpp = 8u; reqBw = 9u;
         }
 
@@ -1638,6 +1687,8 @@ void a825SmmuTlbSyncCb0(void) {
 // Dynamic 4-Domain CPU EPSS Governor + Strictly Read-Only TSENS v2.8.0
 // (Verified live Android 16 TB376FC hw-facts/android16-thermal-battery.json)
 // ============================================================================
+void a825ApplyCpuEpssTierWithReason(uint32_t tier, uint32_t reason, uint64_t startTicks);
+
 void a825InitCpuEpssDynamic(void) {
     uint32_t want = 1u;
     (void)PE_parse_boot_argn("tb376fc-epss", &want, sizeof(want));
@@ -1721,25 +1772,38 @@ void a825InitCpuEpssDynamic(void) {
         const uint64_t bootLimNs = (epssLim != 0ull) ? epssLim : UINT64_C(115000000000);
         __atomic_store_n(&gA825.cpuTurboUntilNs, nowNs + bootLimNs, __ATOMIC_RELEASE);
         __atomic_store_n(&gA825.bootTurboActive, 1u, __ATOMIC_RELEASE);
-        a825ApplyCpuEpssTier(kA825CpuTierLaunchTurbo);
+        a825ApplyCpuEpssTierWithReason(kA825CpuTierLaunchTurbo, 1u /* INIT */, 0ull);
     } else {
         __atomic_store_n(&gA825.bootTurboActive, 0u, __ATOMIC_RELEASE);
-        a825ApplyCpuEpssTier(initTier);
+        a825ApplyCpuEpssTierWithReason(initTier, 1u /* INIT */, 0ull);
     }
 }
 
-void a825ApplyCpuEpssTier(uint32_t tier) {
+void a825ApplyCpuEpssTierWithReason(uint32_t tier, uint32_t reason, uint64_t startTicks) {
     if (gA825.epssMode == 0u || tier >= kA825CpuTierCount) return;
     if (gA825.epssMode >= 2u) tier = kA825CpuTierLaunchTurbo;
+
+    uint32_t recMask = 0u;
+    uint32_t recRow[4] = { 0u, 0u, 0u, 0u };
+    uint32_t recMhz[4] = { 0u, 0u, 0u, 0u };
+    uint32_t recPrevMhz[4] = { 0u, 0u, 0u, 0u };
+    uint32_t effReason = reason;
+    uint32_t rampLatUs = 0u;
+
+    tb376fc_epss_tier_lock();
     const bool bootAct = (__atomic_load_n(&gA825.bootTurboActive, __ATOMIC_ACQUIRE) != 0u);
     const bool tsValid = __atomic_load_n(&gA825.tsensValid, __ATOMIC_ACQUIRE);
     const int32_t tsCpu = __atomic_load_n(&gA825.tsensCpuDeciC, __ATOMIC_RELAXED);
     const uint8_t prevLift = __atomic_load_n(&gA825.epssBootLiftActive, __ATOMIC_RELAXED);
     const uint8_t wantLift = tb376fcA825ShouldUseBootEpssLift(
         gA825.epssMode, tier, bootAct, tsValid, tsCpu, prevLift != 0u) ? 1u : 0u;
-    if (__atomic_load_n(&gA825.cpuTier, __ATOMIC_RELAXED) == tier &&
-        prevLift == wantLift) {
+    const uint32_t prevTier = __atomic_load_n(&gA825.cpuTier, __ATOMIC_RELAXED);
+    if (prevTier == tier && prevLift == wantLift) {
+        tb376fc_epss_tier_unlock();
         return;
+    }
+    if (effReason == 0u && prevLift != wantLift) {
+        effReason = 10u; // TB376FC_EPSS_REASON_BOOT_LIFT
     }
     bool changed = false;
     for (uint32_t d = 0u; d < 4u; ++d) {
@@ -1748,14 +1812,85 @@ void a825ApplyCpuEpssTier(uint32_t tier) {
         const uint32_t tgt = tb376fcA825SelectEpssDomainRow(
             dom.tierRow[tier], dom.bootTurboRow, dom.rows, wantLift != 0u);
         if (tgt < dom.rows && tgt != dom.curRow) {
+            const uint32_t prevRow = dom.curRow;
             a825Wr32(dom.win.virt, 0x320u, tgt);
             dom.curRow = tgt;
             changed = true;
+            recMask |= (1u << d);
+            recRow[d] = tgt;
+            recMhz[d] = dom.mhz[tgt];
+            recPrevMhz[d] = (prevRow < dom.rows) ? dom.mhz[prevRow] : 0u;
         }
     }
     __atomic_store_n(&gA825.epssBootLiftActive, wantLift, __ATOMIC_RELEASE);
     __atomic_store_n(&gA825.cpuTier, tier, __ATOMIC_RELEASE);
     if (changed) __atomic_fetch_add(&gA825.epssSwitches, 1u, __ATOMIC_RELAXED);
+    tb376fc_epss_tier_unlock();
+
+    if (recMask != 0u) {
+        if (startTicks != 0ull) {
+            const uint64_t endTicks = mach_absolute_time();
+            if (endTicks > startTicks) {
+                uint64_t deltaNs = 0ull;
+                absolutetime_to_nanoseconds(endTicks - startTicks, &deltaNs);
+                const uint64_t us = deltaNs / 1000ull;
+                rampLatUs = (us > 0xFFFFFFFFull) ? 0xFFFFFFFFu : static_cast<uint32_t>(us);
+            }
+        }
+        for (uint32_t d = 0u; d < 4u; ++d) {
+            if ((recMask & (1u << d)) != 0u) {
+                tb376fc_epss_trace_freq_change(d, recRow[d], recMhz[d], recPrevMhz[d], effReason, rampLatUs);
+            }
+        }
+    }
+}
+
+void a825ApplyCpuEpssTier(uint32_t tier) {
+    a825ApplyCpuEpssTierWithReason(tier, 0u, 0ull);
+}
+
+extern "C" {
+extern volatile uint32_t tb376fc_display_panel_powered __attribute__((weak_import));
+extern volatile uint32_t tb376fc_s2idle_current_state __attribute__((weak_import));
+extern volatile uint32_t tb376fc_epss_touch_fast_ramps __attribute__((weak_import));
+
+void tb376fc_epss_notify_touch_boost(uint32_t activeContacts) {
+    if (activeContacts == 0u) return;
+    if (!__atomic_load_n(&gA825.started, __ATOMIC_ACQUIRE) || gA825.epssMode == 0u) return;
+
+    const uint32_t panelOn = (&tb376fc_display_panel_powered != nullptr)
+        ? __atomic_load_n(&tb376fc_display_panel_powered, __ATOMIC_ACQUIRE) : 1u;
+    const uint32_t s2State = (&tb376fc_s2idle_current_state != nullptr)
+        ? __atomic_load_n(&tb376fc_s2idle_current_state, __ATOMIC_ACQUIRE) : 0u;
+    const bool tsValid = __atomic_load_n(&gA825.tsensValid, __ATOMIC_ACQUIRE);
+    const int32_t tsCpu = __atomic_load_n(&gA825.tsensCpuDeciC, __ATOMIC_RELAXED);
+    const int32_t tsMax = __atomic_load_n(&gA825.tsensMaxDeciC, __ATOMIC_RELAXED);
+    const uint32_t packedCap = __atomic_load_n(&gA825.thermalCapped, __ATOMIC_RELAXED);
+
+    const uint32_t wantTier = tb376fc_epss_compute_touch_fast_tier(
+        panelOn, s2State, activeContacts, tsValid, tsCpu, tsMax, packedCap);
+    if (wantTier == kA825CpuTierIdle) {
+        return; // S2Idle / display blanked / unlinked fallback -> never wake!
+    }
+
+    const uint32_t curTier = __atomic_load_n(&gA825.cpuTier, __ATOMIC_RELAXED);
+    const bool needCpuRamp = (curTier < wantTier);
+    const bool needGpuWake = !__atomic_load_n(&gA825.oobHeld, __ATOMIC_ACQUIRE) ||
+                             (__atomic_load_n(&gA825.dcvsOpp, __ATOMIC_RELAXED) < 5u);
+    if (!needCpuRamp && !needGpuWake) {
+        return; // Already boosted & GPU awake -> lock-free fast skip!
+    }
+
+    if (needCpuRamp) {
+        const uint64_t t0 = mach_absolute_time();
+        a825ApplyCpuEpssTierWithReason(wantTier, 2u /* TOUCH_BOOST */, t0);
+        if (&tb376fc_epss_touch_fast_ramps != nullptr) {
+            __atomic_fetch_add(&tb376fc_epss_touch_fast_ramps, 1u, __ATOMIC_RELAXED);
+        }
+    }
+    // Wake DCVS thread immediately (<0.1 ms vs 20 ms idle poll) for GPU/scheduler-pref sync.
+    a825WakeDcvs();
+}
 }
 
 void a825InitTsensRo(void) {
@@ -1788,7 +1923,7 @@ void a825InitTsensRo(void) {
           cpuD / 10, (cpuD >= 0 ? (cpuD % 10) : ((-cpuD) % 10)),
           gpuD / 10, (gpuD >= 0 ? (gpuD % 10) : ((-gpuD) % 10)),
           maxD / 10, (maxD >= 0 ? (maxD % 10) : ((-maxD) % 10)));
-    // F2-02 hot-reboot thermal guard: if initial TSENS is already >= 68.0 C, clamp boot lift immediately!
+    // Cold-boot EPSS hot-reboot thermal guard: if initial TSENS is already >= 68.0 C, clamp boot lift immediately!
     if (valid && cpuD >= kA825EpssBootLiftMaxCpuDc &&
         gA825.epssMode == 1u && __atomic_load_n(&gA825.bootTurboActive, __ATOMIC_ACQUIRE) != 0u) {
         a825ApplyCpuEpssTier(kA825CpuTierLaunchTurbo);
@@ -1865,6 +2000,8 @@ int a825CoreStartLocked(void) {
     (void)PE_parse_boot_argn("tb376fc-gpu-cam-pace", &camPace, sizeof(camPace));
     __atomic_store_n(&gA825.camPaceEnabled, (camPace > 2u) ? 2u : static_cast<uint8_t>(camPace), __ATOMIC_RELEASE);
     __atomic_store_n(&gA825.lastBgSubmitNs, 0ull, __ATOMIC_RELEASE);
+    a825SchedInitMode(kA825SchedModeBalanced);
+    __atomic_store_n(&gA825.lastFenceIrqTicks, 0ull, __ATOMIC_RELEASE);
     const bool isMode2B = (gA825.ifpc.mode >= kA825IfpcModeCxSlumber);
 
     const uint32_t arcAddrs[2] = { 0x000300a0u, 0x00030050u };
@@ -2128,9 +2265,11 @@ int a825CoreStopLocked(void) {
         (__atomic_load_n(&gA825.scrubberRunning, __ATOMIC_ACQUIRE) != 0u) ||
         (__atomic_load_n(&gA825.dcvsRunning, __ATOMIC_ACQUIRE) != 0u) ||
         (wakeCall != nullptr) ||
-        (wasStarted && waitLk != nullptr);
+        (wasStarted && waitLk != nullptr) ||
+        (__atomic_load_n(&gA825.sched, __ATOMIC_ACQUIRE) != nullptr);
     if (needDrain) {
         if (gA825.lock) IOLockUnlock(gA825.lock);
+        a825SchedResetAndWakeAll(0u);
         if (waitLk) {
             IOLockLock(waitLk);
             IOLockWakeup(waitLk, &gA825.waitLock, false);

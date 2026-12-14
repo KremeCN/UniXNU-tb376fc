@@ -1559,60 +1559,215 @@ static inline bool tb376fcA825ScrubberPolicy(
     return false;
 }
 
+// Interactive GPU Pool Scrubber Scheduling Policy:
+// Keeps background DRAM zeroing out of active UI touch and GPU render bursts:
+//   - Scrubber runs at XNU BASEPRI_UTILITY (20, TH_BUCKET_SHARE_UT), strictly
+//     below foreground UI (46-47) and default user threads (31).
+//   - While touch is active or within 500 ms post-touch-up:
+//       * Cold-DRAM pre-zeroing (Pass 2) is paused unconditionally.
+//       * Overflow and recycled-page scrubbing (Pass 1) are deferred whenever
+//         clean free pool is at or above the 128 MiB emergency low watermark.
+//       * If clean free pool drops below the low watermark during touch,
+//         emergency Pass 1 scrubbing runs strictly up to 128 MiB (capped by
+//         policyReservePages) with a 2 ms yield between 2 MiB batches so
+//         allocation-time synchronous zeroing stays 0 MiB without stalling UI.
+//   - Outside the touch window while GPU is actively rendering:
+//       * Pass 1 urgent scrubbing yields 2 ms between 2 MiB batches instead of
+//         spinning back-to-back.
+//       * Pass 2 cold-DRAM pre-zeroing defers until GPU goes idle (bounded
+//         re-check only while dirty free pages remain; parks indefinitely once
+//         the pool is clean).
+static constexpr int      kA825ScrubberThreadPriority     = 20;                    // XNU BASEPRI_UTILITY
+static constexpr uint64_t kA825ScrubTouchGraceNs          = UINT64_C(500000000);   // 500 ms post-touch-up deferral
+static constexpr uint64_t kA825ScrubGpuBusyGraceNs        = UINT64_C(100000000);   // 100 ms GPU-busy inertia
+static constexpr size_t   kA825ScrubEmergencyReservePages = 32768u;                // 128 MiB low-watermark reserve
+static constexpr uint64_t kA825ScrubEmergencyCleanKiB     =
+    static_cast<uint64_t>(kA825ScrubEmergencyReservePages) << 2;                   // 131072 KiB (128 MiB)
+static constexpr uint32_t kA825ScrubActiveYieldMs         = 2u;                    // yield between 2 MiB batches when busy
+static constexpr uint32_t kA825ScrubColdPrezeroSleepMs    = 8u;                    // gentle lazy cold-DRAM pace when idle
+static constexpr uint32_t kA825ScrubTouchDeferSleepMs     = 50u;                   // bounded re-check during touch deferral
+static constexpr uint32_t kA825ScrubBusyColdDeferSleepMs  = 100u;                  // bounded re-check for deferred cold pre-zero
+
+struct Tb376fcA825ScrubPlan {
+    bool     touchRecent;
+    bool     emergencyTouchScrub;
+    bool     deferForTouch;
+    bool     allowOverflow;
+    bool     allowUrgent;
+    bool     allowColdPrezero;
+    size_t   urgentReservePages;
+    uint32_t batchYieldMs;
+    uint32_t coldSleepMs;
+    uint32_t deferSleepMs;
+};
+
+static inline bool tb376fcA825IsRecentWindow(
+    bool activeNow, uint64_t nowNs, uint64_t lastEventNs, uint64_t graceNs) {
+    if (activeNow) return true;
+    return (lastEventNs != 0ull) && (nowNs >= lastEventNs) && ((nowNs - lastEventNs) < graceNs);
+}
+
+static inline Tb376fcA825ScrubPlan tb376fcA825PlanScrubAction(
+    bool isAsleep,
+    bool touchActive,
+    uint64_t nowNs,
+    uint64_t lastTouchNs,
+    uint64_t cleanFreeKiB,
+    uint64_t dirtyFreeKiB,
+    bool hasOverflowPending,
+    size_t policyReservePages,
+    bool policyAllowColdPrezero,
+    bool gpuBusy) {
+    Tb376fcA825ScrubPlan plan = {};
+    plan.urgentReservePages = policyReservePages;
+    plan.coldSleepMs = kA825ScrubColdPrezeroSleepMs;
+
+    if (isAsleep) {
+        // S2Idle standby: preserve bounded sleep reserve (256 MiB, no cold pre-zero)
+        // and finish any recycled scrub cleanly without extra deferral wakeups.
+        plan.allowOverflow = true;
+        plan.allowUrgent = true;
+        plan.allowColdPrezero = false;
+        plan.batchYieldMs = 0u;
+        plan.deferSleepMs = 0u;
+        return plan;
+    }
+
+    const bool touchRecent = tb376fcA825IsRecentWindow(
+        touchActive, nowNs, lastTouchNs, kA825ScrubTouchGraceNs);
+    plan.touchRecent = touchRecent;
+
+    if (touchRecent) {
+        // Active touch or within 500 ms post-touch-up: never run cold-DRAM pre-zeroing.
+        plan.allowColdPrezero = false;
+        const size_t emergencyReservePages =
+            (policyReservePages < kA825ScrubEmergencyReservePages)
+                ? policyReservePages : kA825ScrubEmergencyReservePages;
+        const uint64_t emergencyCleanKiB = static_cast<uint64_t>(emergencyReservePages) << 2;
+        if (cleanFreeKiB >= emergencyCleanKiB) {
+            // Healthy clean pool (>= 128 MiB steady, or >= boot pre-UI reserve):
+            // defer all background scrubbing while touch is active/recent.
+            // Re-check every 50 ms only while dirty pages or overflow slots remain;
+            // if everything is already clean, park indefinitely until a BO is freed.
+            plan.deferForTouch = true;
+            plan.deferSleepMs = (dirtyFreeKiB > 0ull || hasOverflowPending)
+                ? kA825ScrubTouchDeferSleepMs : 0u;
+            return plan;
+        }
+        // Emergency low watermark (< 128 MiB clean free): scrub strictly up to the
+        // emergency reserve with a 2 ms yield between 2 MiB batches so alloc-time
+        // synchronous zeroing stays 0 MiB without stalling foreground UI.
+        plan.emergencyTouchScrub = true;
+        plan.allowOverflow = true;
+        plan.allowUrgent = true;
+        plan.urgentReservePages = emergencyReservePages;
+        plan.batchYieldMs = kA825ScrubActiveYieldMs;
+        plan.deferSleepMs = 0u;
+        return plan;
+    }
+
+    // Outside the touch window: permit overflow and Pass 1 urgent scrubbing.
+    plan.allowOverflow = true;
+    plan.allowUrgent = true;
+    if (gpuBusy) {
+        // Active non-touch GPU rendering (momentum scroll, animation, video):
+        // yield 2 ms between Pass 1 2 MiB batches and defer Pass 2 cold pre-zero
+        // until GPU goes idle (bounded re-check only while dirty pages exist).
+        plan.batchYieldMs = kA825ScrubActiveYieldMs;
+        plan.allowColdPrezero = false;
+        plan.deferSleepMs = (policyAllowColdPrezero && dirtyFreeKiB > 0ull)
+            ? kA825ScrubBusyColdDeferSleepMs : 0u;
+        return plan;
+    }
+
+    // True idle (neither touch-recent nor GPU-busy): full Pass 1 + gentle 8 ms Pass 2.
+    plan.batchYieldMs = 0u;
+    plan.allowColdPrezero = policyAllowColdPrezero;
+    plan.deferSleepMs = 0u;
+    return plan;
+}
+
 // ============================================================================
-// 8. DISP-PACING-01 / / / Multi-Tier Thermal-Headroom Smooth Governor
-//    smoothly steps GPU through OPP 10/11 -> Tier 1 OPP 8 (937 MHz, BW 11)
-//    -> Tier 2 OPP 5 (688 MHz, BW 11 on heavy/DRAM-bound frames; preserves
-//    full BW 11 on Tier-2 OPP 5 so DRAM-bound backboardd stays ~24 ms instead
-//    of regressing to 40 ms at BW 7!) -> Severe OPP 3 (510 MHz, BW 6) while
-//    preserving the hard < 85 C safety envelope, and raises CPU t2->t1 soft
-//    cap to 80/75 C.
-//    decouples cpuSevere (cpuD >= 83 C, clear <= 78 C) from gpuSevere
-//    (gpuD >= 83 C, clear <= 78 C): a CPU-only 83-84 C spike (e.g. FaceTime
-//    VTDecoderXPCService/avconferenced while GPU is 74 C) hard-caps CPU to t1
-//    while keeping GPU at OPP 8 (937 MHz, BW 11) when gpuD < 80 C or OPP 5
-//    (688 MHz, BW 11 on heavy frames) when gpuD >= 80 C — eliminating 77 ms
-//    @ opp3 stalls!
-//    gpuSevere (gpuD >= 83 C) retains hard GPU OPP 3 (510 MHz, BW 6) + CPU t1.
+// 8. Multi-Tier Thermal-Headroom Smooth Governor & Hardware OPP Stair-Step
+//    Smoothly steps GPU across verified Adreno 825 (SM8735P) hardware OPPs:
+//      OPP 11 (1150 MHz, 0x1b0) -> OPP 10 (1100 MHz, 0x1a0) ->
+//      Tier 1  OPP 8 (937 MHz, 0x180, BW 11) >= 78.0 C (clr <= 75.0 C) ->
+//      Tier 1b OPP 7 (873 MHz, 0x140, BW 11) >= 79.5 C (clr <= 77.0 C) ->
+//      Tier 2  OPP 6 (763 MHz, 0x100, BW 11) >= 81.0 C (clr <= 78.5 C) ->
+//      Tier 2b OPP 5 (688 MHz, 0x0e0, BW 11) >= 82.5 C (clr <= 80.0 C) ->
+//      Severe  OPP 3 (510 MHz, 0x080, BW  6) >= 83.0 C (clr <= 78.0 C)
+//    while preserving the hard < 85 C safety envelope and decoupled cpuSevere
+//    (cpuD >= 83 C, clear <= 78 C: CPU <= t1, GPU stair-steps 0.5 C earlier at
+//    79.0 / 80.5 / 82.0 C with >= 2.0 C hysteresis on every step).
 // ============================================================================
-static constexpr int32_t  kA825ThmTurboBlockCpuDc     = 720;  // 72.0 C CPU -> t3 -> t2
-static constexpr int32_t  kA825ThmTurboBlockPkgDc     = 760;  // 76.0 C pkg -> t3 -> t2 (post-boot)
-static constexpr int32_t  kA825ThmTurboBlockPkgBootDc = 780;  // 78.0 C pkg -> t3 -> t2 (bootTurboActive == 1 ONLY)
-static constexpr int32_t  kA825ThmTurboClearCpuDc     = 660;  // 66.0 C CPU clear
-static constexpr int32_t  kA825ThmTurboClearPkgDc     = 700;  // 70.0 C pkg clear
-static constexpr int32_t  kA825ThmCpuCapOnDc          = 800;  // 80.0 C CPU -> <= t1 (keeps t2 ActiveEff through 75-79 C)
-static constexpr int32_t  kA825ThmCpuCapOffDc         = 750;  // 75.0 C CPU clear
-static constexpr int32_t  kA825ThmCpuSevereOnDc       = 830;  // 83.0 C CPU -> cpuSevere: CPU <= t1, GPU <= OPP 8 (<80C) / OPP 5 (>=80C)
-static constexpr int32_t  kA825ThmCpuSevereOffDc      = 780;  // 78.0 C CPU severe clear (-5 C hysteresis)
-static constexpr int32_t  kA825ThmCpuSevereGpuStepDc  = 800;  // 80.0 C GPU step-down under cpuSevere (OPP 8 -> OPP 5)
-static constexpr int32_t  kA825ThmGpuOpp11GpuDc       = 740;  // 74.0 C GPU max for OPP 11 (1150 MHz, BW 11)
-static constexpr int32_t  kA825ThmGpuOpp11PkgDc       = 800;  // 80.0 C pkg max for OPP 11 (decoupled from CPU-only heat)
-static constexpr int32_t  kA825ThmGpuOpp10GpuDc       = 780;  // 78.0 C GPU max for OPP 10 (1100 MHz, BW 11)
-static constexpr int32_t  kA825ThmGpuOpp10PkgDc       = 820;  // 82.0 C pkg max for OPP 10 (decoupled from CPU-only heat)
-static constexpr int32_t  kA825ThmGpuMidOnDc          = 780;  // 78.0 C GPU -> Tier 1 <= OPP 8 (937 MHz, BW 11)
-static constexpr int32_t  kA825ThmGpuMidOffDc         = 750;  // 75.0 C GPU Tier 1 clear (-3 C hysteresis)
-static constexpr int32_t  kA825ThmGpuCapOnDc          = 810;  // 81.0 C GPU -> Tier 2 <= OPP 5 (688 MHz, BW 11 heavy / BW 7 light)
-static constexpr int32_t  kA825ThmGpuCapOffDc         = 780;  // 78.0 C GPU Tier 2 clear (-3 C hysteresis)
-static constexpr int32_t  kA825ThmSevereOnDc          = 830;  // 83.0 C gpuSevere -> GPU <= OPP 3, CPU <= t1 (hard <85 C!)
-static constexpr int32_t  kA825ThmSevereOffDc         = 780;  // 78.0 C gpuSevere clear
+struct Tb376fcA825OppSpec {
+    uint32_t khz;
+    uint16_t vlvl;
+};
+
+static constexpr uint32_t kA825OppCount = 12u;  // index 0=off, 1..11=GMU HFI OPP levels
+static constexpr Tb376fcA825OppSpec kA825OppTable[kA825OppCount] = {
+    {       0u, 0x000u },  // OPP 0: off
+    {  264000u, 0x038u },  // OPP 1: LOW_SVS_D1
+    {  362000u, 0x040u },  // OPP 2: LOW_SVS
+    {  510000u, 0x080u },  // OPP 3: SVS (hard severe thermal cap)
+    {  644000u, 0x0c0u },  // OPP 4: SVS_L1
+    {  688000u, 0x0e0u },  // OPP 5: NOM (pre-severe thermal cushion)
+    {  763000u, 0x100u },  // OPP 6: NOM_L1 (Tier 2 thermal stair-step)
+    {  873000u, 0x140u },  // OPP 7: NOM_L2 (Tier 1b thermal stair-step)
+    {  937000u, 0x180u },  // OPP 8: TURBO  (Tier 1 thermal step)
+    { 1050000u, 0x190u },  // OPP 9: TURBO_L0
+    { 1100000u, 0x1a0u },  // OPP 10: TURBO_L1
+    { 1150000u, 0x1b0u },  // OPP 11: TURBO_L2
+};
+
+static constexpr int32_t  kA825ThmTurboBlockCpuDc      = 660;  // 66.0 C CPU -> t3 -> t2
+static constexpr int32_t  kA825ThmTurboBlockPkgDc      = 700;  // 70.0 C pkg -> t3 -> t2 (post-boot)
+static constexpr int32_t  kA825ThmTurboBlockPkgBootDc  = 740;  // 74.0 C pkg -> t3 -> t2 (bootTurboActive == 1 ONLY)
+static constexpr int32_t  kA825ThmTurboClearCpuDc      = 610;  // 61.0 C CPU clear
+static constexpr int32_t  kA825ThmTurboClearPkgDc      = 650;  // 65.0 C pkg clear
+static constexpr int32_t  kA825ThmCpuCapOnDc           = 750;  // 75.0 C CPU -> <= t1 (keeps t2 ActiveEff through 66-74 C)
+static constexpr int32_t  kA825ThmCpuCapOffDc          = 700;  // 70.0 C CPU clear
+static constexpr int32_t  kA825ThmCpuSevereOnDc        = 790;  // 79.0 C CPU -> cpuSevere: CPU <= t1, GPU <= OPP 8/7/6/5 stair-step
+static constexpr int32_t  kA825ThmCpuSevereOffDc       = 740;  // 74.0 C CPU severe clear (-5 C hysteresis)
+static constexpr int32_t  kA825ThmCpuSevereGpuStep7Dc  = 740;  // 74.0 C GPU -> OPP 7 (873 MHz, 0x140) under cpuSevere
+static constexpr int32_t  kA825ThmCpuSevereGpuStep6Dc  = 755;  // 75.5 C GPU -> OPP 6 (763 MHz, 0x100) under cpuSevere
+static constexpr int32_t  kA825ThmCpuSevereGpuStep5Dc  = 770;  // 77.0 C GPU -> OPP 5 (688 MHz, 0x0e0) under cpuSevere
+static constexpr int32_t  kA825ThmGpuOpp11GpuDc        = 690;  // 69.0 C GPU max for OPP 11 (1150 MHz, BW 11)
+static constexpr int32_t  kA825ThmGpuOpp11PkgDc        = 750;  // 75.0 C pkg max for OPP 11 (decoupled from CPU-only heat)
+static constexpr int32_t  kA825ThmGpuOpp10GpuDc        = 730;  // 73.0 C GPU max for OPP 10 (1100 MHz, BW 11)
+static constexpr int32_t  kA825ThmGpuOpp10PkgDc        = 770;  // 77.0 C pkg max for OPP 10 (decoupled from CPU-only heat)
+static constexpr int32_t  kA825ThmGpuMidOnDc           = 730;  // 73.0 C GPU -> Tier 1  <= OPP 8 (937 MHz, 0x180, BW 11)
+static constexpr int32_t  kA825ThmGpuMidOffDc          = 700;  // 70.0 C GPU Tier 1 clear (-3.0 C hysteresis)
+static constexpr int32_t  kA825ThmGpuStep7OnDc         = 745;  // 74.5 C GPU -> Tier 1b <= OPP 7 (873 MHz, 0x140, BW 11)
+static constexpr int32_t  kA825ThmGpuStep7OffDc        = 720;  // 72.0 C GPU Tier 1b clear (-2.5 C hysteresis)
+static constexpr int32_t  kA825ThmGpuCapOnDc           = 760;  // 76.0 C GPU -> Tier 2  <= OPP 6 (763 MHz, 0x100, BW 11 heavy / BW 7 light)
+static constexpr int32_t  kA825ThmGpuCapOffDc          = 735;  // 73.5 C GPU Tier 2 clear (-2.5 C hysteresis)
+static constexpr int32_t  kA825ThmGpuStep5OnDc         = 775;  // 77.5 C GPU -> Tier 2b <= OPP 5 (688 MHz, 0x0e0, pre-severe cushion)
+static constexpr int32_t  kA825ThmGpuStep5OffDc        = 750;  // 75.0 C GPU Tier 2b clear (-2.5 C hysteresis)
+static constexpr int32_t  kA825ThmSevereOnDc           = 790;  // 79.0 C gpuSevere -> GPU <= OPP 3, CPU <= t1 (balanced daily chassis temp!)
+static constexpr int32_t  kA825ThmSevereOffDc          = 740;  // 74.0 C gpuSevere clear
 
 // Compact 32-bit packing for gA825.thermalCapped (+0 B __DATA, printed as cap=%u(c=%u,g=%u)):
-//   [ 7: 0] top:   0=none, 1=soft cap, 2=severe (cpuSevere or gpuSevere)
-//   [15: 8] cTier: 0=none, 1=cpuCap (>=80C), 2=cpuSevere (>=83C)
-//   [23:16] gTier: 0=none, 1=gpuMid (OPP8), 2=gpuCap (OPP5), 3=gpuSevere (OPP3)
+//   [ 7: 0] top:       0=none, 1=soft cap, 2=severe (cpuSevere or gpuSevere)
+//   [15: 8] cTier:     0=none, 1=cpuCap (>=75C), 2=cpuSevere (>=79C)
+//   [23:16] gTier:     0=none, 1=gpuMid (OPP 8/7), 2=gpuCap (OPP 6/5), 3=gpuSevere (OPP 3)
+//   [31:24] gpuCeil:   0=derive from gTier/cTier (uncapped -> 11), or exact OPP ceiling (1..10)
 static inline uint32_t tb376fcA825PackThermalCapState(
     bool cpuCap,
     bool cpuSevere,
     bool gpuMid,
     bool gpuCap,
-    bool gpuSevere) {
+    bool gpuSevere,
+    uint32_t gpuCeilOpp = 0u) {
     const uint32_t gTier = gpuSevere ? 3u : (gpuCap ? 2u : (gpuMid ? 1u : 0u));
     const uint32_t cTier = cpuSevere ? 2u : (cpuCap ? 1u : 0u);
     const uint32_t top   = (gpuSevere || cpuSevere) ? 2u : ((cpuCap || gpuCap || gpuMid) ? 1u : 0u);
-    return (top & 0xffu) | ((cTier & 0xffu) << 8) | ((gTier & 0xffu) << 16);
+    const uint32_t ceilByte = (gpuCeilOpp >= 1u && gpuCeilOpp < 11u) ? gpuCeilOpp : 0u;
+    return (top & 0xffu) | ((cTier & 0xffu) << 8) | ((gTier & 0xffu) << 16) | ((ceilByte & 0xffu) << 24);
 }
 
-static constexpr uint32_t kA825GovHeavyHoldMs          = 800u;  // Hold OPP10/11 across <800ms light frames (still cools at >=500ms idle)
+static constexpr uint32_t kA825GovHeavyHoldMs          = 550u;  // Hold boosted OPP across brief light sub-frames without baking chassis (still cools at >=500 ms idle)
 static constexpr uint32_t kA825GovStepdownHoldMs       = 200u;
 static constexpr uint32_t kA825GovIdleTransMs          = 250u;
 static constexpr uint32_t kA825GovIdleCoolMs           = 500u;
@@ -1622,8 +1777,53 @@ static constexpr uint32_t kA825GovHeavyCompMinIbs      = 4u;    // Heavy composi
 static constexpr uint32_t kA825GovHeavyCompMinDwords   = 4096u; // Heavy compositor submit dwords pre-boost (hwctr Maps/Freeform/Photos 4.3-7.5K vs light <=2.8K)
 static constexpr uint32_t kA825GovHeavyBgMinIbs        = 4u;    // Heavy app Metal (bg) submit IB1 count pre-boost threshold
 static constexpr uint32_t kA825GovHeavyBgMinDwords     = 8192u; // Heavy app Metal (bg) submit total dwords pre-boost threshold
-static constexpr uint32_t kA825GovBgPreboostSeedUs     = 3200u; // Seed (>thOpp8 3000, <thOpp10 4000) to pre-lift heavy bg to OPP 8 / BW 11
+static constexpr uint32_t kA825GovBgPreboostSeedUs     = 3200u; // Seed (>thOpp8 2200, <=thOpp10 3200) to pre-lift heavy bg to OPP 8 / BW 11
 static constexpr uint32_t kA825GovBgFeedMinUs          = 3500u; // Retired bg Metal >=3.5ms feeds DCVS (ignores <2ms camera/icon blits)
+
+// Interactive 120 Hz (8333 us frame budget) GPU DCVS responsiveness policy
+// (strictly bounded by existing thermal safety ceilings, idle downclock to
+// OPP 1/3, IFPC slumber, and S2Idle park):
+static constexpr uint32_t kA825GovFrameBudgetUs        = 8333u; // 120 Hz VBlank period
+static constexpr uint32_t kA825GovOpp11Us              = 5400u; // ~65% of 8333 us budget -> OPP 11 (1150 MHz, BW 11)
+static constexpr uint32_t kA825GovOpp10Us              = 3200u; // ~38% of 8333 us budget -> OPP 10 (1100 MHz, BW 11)
+static constexpr uint32_t kA825GovOpp8Us               = 2200u; // ~26% of 8333 us budget -> OPP 8  ( 937 MHz, BW 11)
+static constexpr uint32_t kA825GovHoldRefresh10Us      = 2400u; // Hold OPP 10/11 while active frames stay >= 2.4 ms
+static constexpr uint32_t kA825GovHoldRefresh8Us       = 1800u; // Hold OPP 8 while active frames stay >= 1.8 ms
+static constexpr uint32_t kA825GovTouchHoldMs          = 250u;  // Hold interactive touch OPP 8 (937 MHz, BW 11) floor across gesture inertia
+static constexpr uint32_t kA825GovSumBgMinUs           = 250u;  // Accumulate non-trivial (>=250 us) app submits into frame busy sum
+
+// Decode upper GPU OPP ceiling implied by packed gA825.thermalCapped (0 = uncapped -> 11).
+// When [31:24] carries an explicit stair-step ceiling (1..10), returns the exact ceiling
+// (still bounded above by severe/cpuSevere rails) so submit/IRQ wakeups never spam past
+// an active OPP 7 / OPP 6 / OPP 5 thermal clamp.
+static inline uint32_t tb376fcA825ThermalCapOppCeil(uint32_t packedThermalCapState) {
+    const uint32_t cTier = (packedThermalCapState >> 8) & 0xffu;
+    const uint32_t gTier = (packedThermalCapState >> 16) & 0xffu;
+    const uint32_t exactCeil = (packedThermalCapState >> 24) & 0xffu;
+    if (gTier >= 3u) return 3u;
+    if (exactCeil >= 1u && exactCeil <= 11u) {
+        uint32_t ceilOpp = exactCeil;
+        if (cTier >= 2u && ceilOpp > 8u) ceilOpp = 8u;
+        return ceilOpp;
+    }
+    uint32_t ceilOpp = 11u;
+    if (gTier >= 2u) ceilOpp = 6u;
+    else if (gTier >= 1u) ceilOpp = 8u;
+    if (cTier >= 2u && ceilOpp > 8u) ceilOpp = 8u;
+    return ceilOpp;
+}
+
+// Normalize accumulated retired GPU execution time across a DCVS tick window
+// into an equivalent per-120-Hz-frame (8333 us) busy duration (pure integer math).
+static inline uint32_t tb376fcA825CalcFrameBusyUs(uint32_t recentGpuSumUs, uint32_t dtMs) {
+    if (recentGpuSumUs == 0u) return 0u;
+    const uint32_t winMs = (dtMs < 8u) ? 8u : ((dtMs > 100u) ? 100u : dtMs);
+    const uint32_t clampedSum = (recentGpuSumUs > 1000000u) ? 1000000u : recentGpuSumUs;
+    const uint64_t scaled =
+        (static_cast<uint64_t>(clampedSum) * static_cast<uint64_t>(kA825GovFrameBudgetUs)) /
+        (static_cast<uint64_t>(winMs) * 1000ull);
+    return (scaled > 1000000ull) ? 1000000u : static_cast<uint32_t>(scaled);
+}
 
 // 120 Hz Metal tuning: Detect heavy compositor (backboardd) frame at submit time so DCVS jumps directly
 // to OPP 10 (1100 MHz) / BW 11 instead of stalling 8-17 ms at OPP 1/5 before reacting to inFlightUs.
@@ -1649,19 +1849,41 @@ static inline bool tb376fcA825BgRetireFeedsDcvs(uint32_t gpuUs) {
     return gpuUs >= kA825GovBgFeedMinUs;
 }
 
+// Submit-time DCVS wake predicate incorporating multi-submit frame busy sum,
+// active touch floor, and thermal OPP ceiling gating.
 static inline bool tb376fcA825ShouldWakeDcvsOnSubmit(
     uint32_t curOpp,
     uint32_t curCpuTier,
     uint32_t recentUs,
+    uint32_t recentSumUs,
     bool heavyHint,
-    bool heavyBgHint) {
-    return (curOpp < 5u) ||
-           (curCpuTier == 0u) ||
-           (heavyHint && curOpp < 10u) ||
-           (heavyBgHint && curOpp < 8u) ||
-           (recentUs > 5600u && curOpp < 11u) ||
-           (recentUs > 4400u && curOpp < 10u) ||
-           (recentUs > 3000u && curOpp < 8u);
+    bool heavyBgHint,
+    bool touchActive,
+    uint32_t thermalOppCeil) {
+    if (curCpuTier == 0u) return true;
+    const uint32_t ceilOpp = (thermalOppCeil > 11u) ? 11u : thermalOppCeil;
+    if (curOpp >= ceilOpp) return false;
+    if (curOpp < 5u) return true;
+    const uint32_t loadUs = (recentSumUs > recentUs) ? recentSumUs : recentUs;
+    if (loadUs > kA825GovOpp11Us && curOpp < 11u) return true;
+    if ((heavyHint || loadUs > kA825GovOpp10Us) && curOpp < 10u) return true;
+    if ((touchActive || heavyBgHint || loadUs > kA825GovOpp8Us) && curOpp < 8u) return true;
+    return false;
+}
+
+// Fast IRQ/retire-time DCVS wake predicate so heavy single frames or multi-submit
+// frames (e.g. app + compositor exceeding 65% of 8.33 ms budget) ramp immediately.
+static inline bool tb376fcA825ShouldWakeDcvsOnRetire(
+    uint32_t curOpp,
+    uint32_t retiredUs,
+    uint32_t recentSumUs,
+    uint32_t thermalOppCeil) {
+    const uint32_t ceilOpp = (thermalOppCeil > 11u) ? 11u : thermalOppCeil;
+    if (curOpp >= ceilOpp) return false;
+    const uint32_t loadUs = (recentSumUs > retiredUs) ? recentSumUs : retiredUs;
+    return (loadUs > kA825GovOpp11Us && curOpp < 11u) ||
+           (loadUs > kA825GovOpp10Us && curOpp < 10u) ||
+           (loadUs > kA825GovOpp8Us  && curOpp < 8u);
 }
 
 // Fast GMU HFI ACK polling schedule (25 x 20 us = 500 us micro-poll before 1 ms sleep fallback).
@@ -1783,6 +2005,7 @@ struct Tb376fcA825SmoothGovInput {
     uint32_t idleOppFloor;
     uint32_t idleBwFloor;
     uint32_t appExecSeq;
+    uint32_t recentGpuSumUs;
 };
 
 struct Tb376fcA825SmoothGovState {
@@ -1796,23 +2019,48 @@ struct Tb376fcA825SmoothGovState {
     bool     thermalCapped;
     bool     cpuSevereThermal;
     bool     gpuThermalMid;
+    bool     gpuThermalStep7;
     bool     gpuThermalCapped;
+    bool     gpuThermalStep5;
     bool     severeThermal;
     uint32_t lastAppExecSeq;
     uint32_t appExecBoostMs;
+    uint32_t touchGpuHoldMs;
+    uint32_t rollingBusyUs;
 };
 
 struct Tb376fcA825SmoothGovOutput {
     uint32_t tgtOpp;
     uint32_t tgtBw;
     uint32_t cpuTier;
+    uint32_t gpuThermalCeilOpp;
     bool     turboThermalBlocked;
     bool     thermalCapped;
     bool     cpuSevereThermal;
     bool     gpuThermalMid;
+    bool     gpuThermalStep7;
     bool     gpuThermalCapped;
+    bool     gpuThermalStep5;
     bool     severeThermal;
 };
+
+static inline uint32_t tb376fcA825ComputeGpuThermalCeilOpp(
+    const Tb376fcA825SmoothGovState *st,
+    bool tsensValid,
+    int32_t gpuD,
+    int32_t pkgD) {
+    if (!st) return 11u;
+    if (st->severeThermal) return 3u;
+    if (st->gpuThermalStep5) return 5u;
+    if (st->gpuThermalCapped) return 6u;
+    if (st->gpuThermalStep7) return 7u;
+    if (st->gpuThermalMid || st->cpuSevereThermal) return 8u;
+    if (tsensValid) {
+        if (gpuD >= kA825ThmGpuOpp10GpuDc || pkgD >= kA825ThmGpuOpp10PkgDc) return 8u;
+        if (gpuD >= kA825ThmGpuOpp11GpuDc || pkgD >= kA825ThmGpuOpp11PkgDc) return 10u;
+    }
+    return 11u;
+}
 
 static inline void tb376fcA825EvalSmoothGovP14(
     Tb376fcA825SmoothGovState *st,
@@ -1864,10 +2112,25 @@ static inline void tb376fcA825EvalSmoothGovP14(
             st->gpuThermalMid = false;
         }
 
-        if (gpuD >= kA825ThmGpuCapOnDc) {
+        const int32_t step7OnDc = st->cpuSevereThermal ? kA825ThmCpuSevereGpuStep7Dc : kA825ThmGpuStep7OnDc;
+        if (gpuD >= step7OnDc) {
+            st->gpuThermalStep7 = true;
+        } else if (gpuD <= kA825ThmGpuStep7OffDc) {
+            st->gpuThermalStep7 = false;
+        }
+
+        const int32_t step6OnDc = st->cpuSevereThermal ? kA825ThmCpuSevereGpuStep6Dc : kA825ThmGpuCapOnDc;
+        if (gpuD >= step6OnDc) {
             st->gpuThermalCapped = true;
         } else if (gpuD <= kA825ThmGpuCapOffDc) {
             st->gpuThermalCapped = false;
+        }
+
+        const int32_t step5OnDc = st->cpuSevereThermal ? kA825ThmCpuSevereGpuStep5Dc : kA825ThmGpuStep5OnDc;
+        if (gpuD >= step5OnDc) {
+            st->gpuThermalStep5 = true;
+        } else if (gpuD <= kA825ThmGpuStep5OffDc) {
+            st->gpuThermalStep5 = false;
         }
 
         // Decouple gpuSevere (gpuD >= 83 C) from CPU-only spikes (where pkgD == cpuD >= 83 C
@@ -1880,6 +2143,8 @@ static inline void tb376fcA825EvalSmoothGovP14(
             st->severeThermal = false;
         }
     }
+
+    const uint32_t gpuThmCeilOpp = tb376fcA825ComputeGpuThermalCeilOpp(st, in->tsensValid, gpuD, pkgD);
 
     const uint32_t idleOpp = (in->idleOppFloor >= 1u && in->idleOppFloor <= 5u) ? in->idleOppFloor : 1u;
     const uint32_t idleBw  = (in->idleBwFloor  >= 1u && in->idleBwFloor  <= 6u) ? in->idleBwFloor  : 3u;
@@ -1898,16 +2163,21 @@ static inline void tb376fcA825EvalSmoothGovP14(
         st->wakeBoostMs = 0u;
         st->lastAppExecSeq = curExecSeq;
         st->appExecBoostMs = 0u;
+        st->touchGpuHoldMs = 0u;
+        st->rollingBusyUs = 0u;
         st->curOpp = idleOpp;
         st->curBw = idleBw;
         out->tgtOpp = idleOpp;
         out->tgtBw = idleBw;
         out->cpuTier = 0u;  // kA825CpuTierIdle
+        out->gpuThermalCeilOpp = gpuThmCeilOpp;
         out->turboThermalBlocked = st->turboThermalBlocked;
         out->thermalCapped = st->thermalCapped;
         out->cpuSevereThermal = st->cpuSevereThermal;
         out->gpuThermalMid = st->gpuThermalMid;
+        out->gpuThermalStep7 = st->gpuThermalStep7;
         out->gpuThermalCapped = st->gpuThermalCapped;
+        out->gpuThermalStep5 = st->gpuThermalStep5;
         out->severeThermal = st->severeThermal;
         return;
     }
@@ -1932,47 +2202,65 @@ static inline void tb376fcA825EvalSmoothGovP14(
     uint32_t tgtBw  = st->curBw  ? st->curBw  : 7u;
     uint32_t cpuTier = 2u;  // kA825CpuTierActiveEff
 
-    const bool active = in->touchActive || in->gpuBusy || (in->recentGpuUs > 0u) || in->heavyCompHint;
+    const bool active = in->touchActive || in->gpuBusy || (in->recentGpuUs > 0u) ||
+                        (in->recentGpuSumUs > 0u) || in->heavyCompHint;
     if (active) {
         st->idleMs = 0u;
-        cpuTier = (in->touchActive || cpuLaunchBoost) ? turboTier : 2u;
+        cpuTier = cpuLaunchBoost ? turboTier : 2u;
 
-        const uint32_t thOpp8  = in->touchActive ? 2600u : 3000u;
-        const uint32_t thOpp10 = in->touchActive ? 4000u : 4400u;
-        const uint32_t thOpp11 = 5600u;
+        uint32_t instantLoadUs = in->recentGpuUs;
+        if (in->touchActive) {
+            st->touchGpuHoldMs = kA825GovTouchHoldMs;
+        } else if (st->touchGpuHoldMs > 0u) {
+            st->touchGpuHoldMs = (st->touchGpuHoldMs > dtMs) ? (st->touchGpuHoldMs - dtMs) : 0u;
+        }
+        const uint32_t frameBusyUs = tb376fcA825CalcFrameBusyUs(in->recentGpuSumUs, dtMs);
+        if (frameBusyUs > instantLoadUs) {
+            instantLoadUs = frameBusyUs;
+        }
+        if (instantLoadUs > 0u) {
+            if (st->rollingBusyUs == 0u || instantLoadUs >= kA825GovOpp11Us) {
+                st->rollingBusyUs = instantLoadUs;
+            } else if (instantLoadUs > st->rollingBusyUs) {
+                st->rollingBusyUs = (st->rollingBusyUs + instantLoadUs * 3u) >> 2;
+            } else {
+                st->rollingBusyUs = (st->rollingBusyUs * 3u + instantLoadUs) >> 2;
+            }
+        } else if (!in->gpuBusy) {
+            st->rollingBusyUs = (st->rollingBusyUs * 3u) >> 2;
+        }
 
-        const bool allowOpp11 = !in->tsensValid ||
-            (gpuD < kA825ThmGpuOpp11GpuDc && pkgD < kA825ThmGpuOpp11PkgDc && !st->gpuThermalMid && !st->gpuThermalCapped);
-        const bool allowOpp10 = !in->tsensValid ||
-            (gpuD < kA825ThmGpuOpp10GpuDc && pkgD < kA825ThmGpuOpp10PkgDc && !st->gpuThermalMid && !st->gpuThermalCapped);
-        const bool allowOpp8  = !in->tsensValid || (gpuD < kA825ThmGpuCapOnDc && !st->gpuThermalCapped);
+        const bool touchFloor = in->touchActive || (st->touchGpuHoldMs > 0u);
+        const uint32_t loadUs = (instantLoadUs > st->rollingBusyUs) ? instantLoadUs : st->rollingBusyUs;
+
+        const bool wantOpp11 = (loadUs > kA825GovOpp11Us);
+        const bool wantOpp10 = (loadUs > kA825GovOpp10Us) || in->heavyCompHint;
+        const bool wantOpp8  = (loadUs > kA825GovOpp8Us) || touchFloor;
 
         uint32_t reqOpp = 5u;
         uint32_t reqBw  = 7u;
-        if (in->recentGpuUs > thOpp11 && allowOpp11) {
-            reqOpp = 11u; reqBw = 11u;
-        } else if ((in->recentGpuUs > thOpp10 || in->heavyCompHint) && allowOpp10) {
-            reqOpp = 10u; reqBw = 11u;
-        } else if ((in->recentGpuUs > thOpp10 || in->heavyCompHint) && allowOpp8) {
-            // Heavy frame thermally stepped to OPP 8 (937 MHz): retain full BW 11 for DRAM-bound workloads!
-            reqOpp = 8u; reqBw = 11u;
-        } else if (in->recentGpuUs > thOpp10 || in->heavyCompHint) {
-            // Heavy DRAM-bound frame thermally stepped to Tier 2 OPP 5 (688 MHz): retain full BW 11
-            // so backboardd (~957 MB/frame) avoids dropping from 24 ms -> 40 ms while GX runs cool 688 MHz!
-            reqOpp = 5u; reqBw = 11u;
-        } else if (in->recentGpuUs > thOpp8 && allowOpp8) {
-            // 120 Hz active compositor/Metal workloads pull 24-34 GB/s DDR (hwctr); pair OPP 8 with full BW 11!
-            reqOpp = 8u; reqBw = 11u;
+        if (wantOpp11 || wantOpp10 || wantOpp8) {
+            const uint32_t desiredOpp = wantOpp11 ? 11u : (wantOpp10 ? 10u : 8u);
+            if (gpuThmCeilOpp >= 6u) {
+                // Smooth hardware-table stair-step across OPP 11 / 10 / 8 / 7 / 6: retain full BW 11!
+                reqOpp = (desiredOpp < gpuThmCeilOpp) ? desiredOpp : gpuThmCeilOpp;
+                reqBw  = 11u;
+            } else if (gpuThmCeilOpp >= 5u && (wantOpp11 || wantOpp10)) {
+                // Heavy/interactive frame at pre-severe OPP 5 (688 MHz): retain full BW 11!
+                reqOpp = 5u;
+                reqBw  = 11u;
+            }
         }
 
-        // 120 Hz anti-oscillation hold: a 3.0-4.3 ms frame at OPP 10/11 (1100-1150 MHz, BW 11)
-        // would spike past 8.33 ms if dropped to OPP 5 (688 MHz, BW 7); keep refreshing heavyHoldMs!
-        const uint32_t holdRefreshUs = (st->curOpp >= 10u) ? 2800u : 2400u;
+        // 120 Hz anti-oscillation hold: keep boosted OPP steady across brief light sub-frames
+        // and prevent 125 Hz BW 11 <-> BW 7 HFI vote storms when thermally capped at OPP 5.
+        const uint32_t holdRefreshUs = (st->curOpp >= 10u) ? kA825GovHoldRefresh10Us : kA825GovHoldRefresh8Us;
         if (reqOpp > 5u && reqOpp >= st->curOpp) {
             st->heavyHoldMs = kA825GovHeavyHoldMs;
             tgtOpp = reqOpp;
             tgtBw  = reqBw;
-        } else if (st->curOpp > 5u && (in->recentGpuUs > holdRefreshUs || in->heavyCompHint)) {
+        } else if (st->curOpp > 5u &&
+                   (loadUs > holdRefreshUs || in->heavyCompHint || (touchFloor && st->curOpp <= 8u))) {
             st->heavyHoldMs = kA825GovHeavyHoldMs;
             tgtOpp = st->curOpp;
             tgtBw  = st->curBw;
@@ -1982,18 +2270,32 @@ static inline void tb376fcA825EvalSmoothGovP14(
                 tgtBw  = st->curBw;
                 st->heavyHoldMs = (st->heavyHoldMs > dtMs) ? (st->heavyHoldMs - dtMs) : 0u;
             } else if (st->curOpp > 8u) {
-                tgtOpp = 8u;
-                tgtBw  = 11u;
-                st->heavyHoldMs = kA825GovStepdownHoldMs;
+                if (reqOpp >= 10u) {
+                    tgtOpp = 10u;
+                    tgtBw  = 11u;
+                    st->heavyHoldMs = kA825GovHeavyHoldMs;
+                } else {
+                    tgtOpp = 8u;
+                    tgtBw  = 11u;
+                    st->heavyHoldMs = kA825GovStepdownHoldMs;
+                }
             } else {
                 tgtOpp = 5u;
                 tgtBw  = reqBw;
-                st->heavyHoldMs = 0u;
+                st->heavyHoldMs = (reqBw > 7u) ? kA825GovHeavyHoldMs : 0u;
             }
         } else {
             tgtOpp = 5u;
-            tgtBw  = reqBw;
-            st->heavyHoldMs = 0u;
+            if (reqBw > 7u) {
+                st->heavyHoldMs = kA825GovHeavyHoldMs;
+                tgtBw = reqBw;
+            } else if (st->curBw > 7u && st->heavyHoldMs > 0u) {
+                tgtBw = st->curBw;
+                st->heavyHoldMs = (st->heavyHoldMs > dtMs) ? (st->heavyHoldMs - dtMs) : 0u;
+            } else {
+                tgtBw = reqBw;
+                st->heavyHoldMs = 0u;
+            }
         }
     } else {
         if (st->idleMs < 60000u) {
@@ -2001,10 +2303,14 @@ static inline void tb376fcA825EvalSmoothGovP14(
             st->idleMs = (nxt > 60000u) ? 60000u : nxt;
         }
         st->heavyHoldMs = (st->heavyHoldMs > dtMs) ? (st->heavyHoldMs - dtMs) : 0u;
+        st->touchGpuHoldMs = (st->touchGpuHoldMs > dtMs) ? (st->touchGpuHoldMs - dtMs) : 0u;
+        st->rollingBusyUs = (st->rollingBusyUs * 3u) >> 2;
         const bool coldBootFloor = (!in->launchTurboActive && in->nowNs < UINT64_C(240000000000) && dispFlips < 60u);
 
         if (st->idleMs >= kA825GovIdleCoolMs) {
             st->heavyHoldMs = 0u;
+            st->touchGpuHoldMs = 0u;
+            st->rollingBusyUs = 0u;
             if (cpuLaunchBoost) {
                 cpuTier = turboTier;
             } else if (coldBootFloor) {
@@ -2015,6 +2321,8 @@ static inline void tb376fcA825EvalSmoothGovP14(
             tgtOpp = idleOpp;
             tgtBw  = idleBw;
         } else if (st->idleMs >= kA825GovIdleTransMs) {
+            st->touchGpuHoldMs = 0u;
+            st->rollingBusyUs = 0u;
             cpuTier = cpuLaunchBoost ? turboTier : 2u;
             if (st->heavyHoldMs > 0u && st->curOpp > 5u) {
                 tgtOpp = (st->curOpp > 8u) ? 8u : st->curOpp;
@@ -2028,6 +2336,9 @@ static inline void tb376fcA825EvalSmoothGovP14(
             cpuTier = cpuLaunchBoost ? turboTier : 2u;
             if (st->heavyHoldMs > 0u && st->curOpp > 5u) {
                 tgtOpp = st->curOpp;
+                tgtBw  = st->curBw;
+            } else if (st->heavyHoldMs > 0u && st->curOpp == 5u && st->curBw > 7u) {
+                tgtOpp = 5u;
                 tgtBw  = st->curBw;
             } else {
                 tgtOpp = (st->curOpp > 5u) ? 5u : (st->curOpp ? st->curOpp : 5u);
@@ -2061,20 +2372,9 @@ static inline void tb376fcA825EvalSmoothGovP14(
         if ((st->thermalCapped || st->cpuSevereThermal) && cpuTier > 1u) {
             cpuTier = 1u;
         }
-        if (st->gpuThermalCapped || (st->cpuSevereThermal && gpuD >= kA825ThmCpuSevereGpuStepDc)) {
-            if (tgtOpp > 5u) tgtOpp = 5u;
-            if (tgtBw > 11u) tgtBw  = 11u;
-        } else if (st->gpuThermalMid || st->cpuSevereThermal) {
-            if (tgtOpp > 8u) tgtOpp = 8u;
-            if (tgtBw > 11u) tgtBw  = 11u;
-        } else if (in->tsensValid) {
-            if ((gpuD >= kA825ThmGpuOpp10GpuDc || pkgD >= kA825ThmGpuOpp10PkgDc) && tgtOpp > 8u) {
-                tgtOpp = 8u;
-                if (tgtBw > 11u) tgtBw = 11u;
-            } else if ((gpuD >= kA825ThmGpuOpp11GpuDc || pkgD >= kA825ThmGpuOpp11PkgDc) && tgtOpp > 10u) {
-                tgtOpp = 10u;
-                tgtBw  = 11u;
-            }
+        if (tgtOpp > gpuThmCeilOpp) {
+            tgtOpp = gpuThmCeilOpp;
+            if (tgtBw > 11u) tgtBw = 11u;
         }
     }
 
@@ -2083,11 +2383,14 @@ static inline void tb376fcA825EvalSmoothGovP14(
     out->tgtOpp = tgtOpp;
     out->tgtBw  = tgtBw;
     out->cpuTier = cpuTier;
+    out->gpuThermalCeilOpp = gpuThmCeilOpp;
     out->turboThermalBlocked = st->turboThermalBlocked;
     out->thermalCapped = st->thermalCapped;
     out->cpuSevereThermal = st->cpuSevereThermal;
     out->gpuThermalMid = st->gpuThermalMid;
+    out->gpuThermalStep7 = st->gpuThermalStep7;
     out->gpuThermalCapped = st->gpuThermalCapped;
+    out->gpuThermalStep5 = st->gpuThermalStep5;
     out->severeThermal = st->severeThermal;
 }
 
@@ -2398,7 +2701,7 @@ static inline uint32_t tb376fcA825SelectOverflowTrimMask(
 }
 
 // ============================================================================
-// 10. F2-02: Cold-Boot EPSS t3 Headroom Lift (0 __DATA, 0 FP/SIMD)
+// 10. Cold-Boot EPSS t3 Headroom Lift (0 __DATA, 0 FP/SIMD)
 //     Strictly boot-only, thermally guarded lift with hysteresis while
 //     bootTurboActive == 1 (before SpringBoard clamps boot-turbo):
 //       - Trips OFF when CPU die >= 68.0 C (680 dC)

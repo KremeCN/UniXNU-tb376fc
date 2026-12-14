@@ -7,6 +7,7 @@
 
 #include "Tb376fcAdreno825Runtime.h"
 #include "Tb376fcAdreno825Ifpc.h"
+#include "Tb376fcAdreno825Scheduler.h"
 
 #ifndef TB376FC_A825_HOST_TEST
 #include "Tb376fcIoGpuProvider.h"
@@ -404,6 +405,13 @@ constexpr uint32_t kA825CleanFlagWrapped          = (1u << 2);  // telemetry tag
 constexpr uint32_t kA825CleanResCacheable         = (1u << 0);  // range had cacheable DRAM pages (hc=1)
 constexpr uint32_t kA825CleanResBoHit             = (1u << 1);  // matched existing wired BO slot (zero prepare)
 constexpr uint32_t kA825MaxDpuScanPa0             = 8u;         // 8-entry ring (4 internal + 4 external active scanouts)
+constexpr uint64_t kA825DpuScanFlagLlcc          = UINT64_C(1); // Bit 0 in page-aligned dpuScanPa0[]: preserve attrIdx=2 LLCC
+
+enum Tb376fcA825DpuScanMode : uint32_t {
+    kA825DpuScanNone = 0u,
+    kA825DpuScanNc   = 1u, // Legacy NC DPU/DP scanout: downgrade GPU PTE -> attrIdx=1 NC, clear hasCacheable
+    kA825DpuScanLlcc = 2u, // LLCC DPU scanout (dpu-llcc=1): preserve GPU PTE attrIdx=2 WBWA-LLCC, clear hasCacheable
+};
 
 uint32_t tb376fcA825CalcImportAttrIdx(
     bool isImport,
@@ -412,28 +420,94 @@ uint32_t tb376fcA825CalcImportAttrIdx(
     bool mairLlccPool,
     bool llccImports);
 
+static inline Tb376fcA825DpuScanMode tb376fcA825LookupDpuScanMode(
+    const uint64_t *table,
+    uint32_t count,
+    uint64_t pa0) {
+    if (!table || pa0 == 0ull || (pa0 & UINT64_C(0xfff)) != 0ull || count == 0u) {
+        return kA825DpuScanNone;
+    }
+    const uint32_t n = (count < kA825MaxDpuScanPa0) ? count : kA825MaxDpuScanPa0;
+    for (uint32_t i = 0u; i < n; ++i) {
+        if ((table[i] & ~UINT64_C(0xfff)) == pa0) {
+            return ((table[i] & kA825DpuScanFlagLlcc) != 0ull) ? kA825DpuScanLlcc : kA825DpuScanNc;
+        }
+    }
+    return kA825DpuScanNone;
+}
+
 static inline bool tb376fcA825HasDpuScanPa0(
     const uint64_t *table,
     uint32_t count,
     uint64_t pa0) {
-    if (!table || pa0 == 0ull || count == 0u) return false;
-    const uint32_t n = (count < kA825MaxDpuScanPa0) ? count : kA825MaxDpuScanPa0;
-    for (uint32_t i = 0u; i < n; ++i) {
-        if (table[i] == pa0) return true;
-    }
-    return false;
+    return tb376fcA825LookupDpuScanMode(table, count, pa0) == kA825DpuScanNc;
 }
 
 static inline bool tb376fcA825RecordDpuScanPa0(
     uint64_t *table,
     uint32_t *ioCount,
     uint64_t pa0) {
-    if (!table || !ioCount || pa0 == 0ull) return false;
-    if (tb376fcA825HasDpuScanPa0(table, *ioCount, pa0)) return false;
+    if (!table || !ioCount || pa0 == 0ull || (pa0 & UINT64_C(0xfff)) != 0ull) return false;
+    const uint32_t n = (*ioCount < kA825MaxDpuScanPa0) ? *ioCount : kA825MaxDpuScanPa0;
+    for (uint32_t i = 0u; i < n; ++i) {
+        if ((table[i] & ~UINT64_C(0xfff)) == pa0) {
+            if ((table[i] & kA825DpuScanFlagLlcc) != 0ull) {
+                // Upgrade LLCC entry to strict NC when an NC reader (e.g. external DP or dpu-llcc=0) maps it.
+                table[i] = pa0;
+                return true;
+            }
+            return false;
+        }
+    }
     const uint32_t idx = (*ioCount) & (kA825MaxDpuScanPa0 - 1u);
     table[idx] = pa0;
     *ioCount = (*ioCount == UINT32_MAX) ? kA825MaxDpuScanPa0 : (*ioCount + 1u);
     return true;
+}
+
+static inline bool tb376fcA825RecordDpuScanLlccPa0(
+    uint64_t *table,
+    uint32_t *ioCount,
+    uint64_t pa0) {
+    if (!table || !ioCount || pa0 == 0ull || (pa0 & UINT64_C(0xfff)) != 0ull) return false;
+    const uint32_t n = (*ioCount < kA825MaxDpuScanPa0) ? *ioCount : kA825MaxDpuScanPa0;
+    for (uint32_t i = 0u; i < n; ++i) {
+        if ((table[i] & ~UINT64_C(0xfff)) == pa0) {
+            // Already tracked (preserve existing NC entry if present; dedup existing LLCC entry).
+            return false;
+        }
+    }
+    const uint32_t idx = (*ioCount) & (kA825MaxDpuScanPa0 - 1u);
+    table[idx] = pa0 | kA825DpuScanFlagLlcc;
+    *ioCount = (*ioCount == UINT32_MAX) ? kA825MaxDpuScanPa0 : (*ioCount + 1u);
+    return true;
+}
+
+// Pure-core state transition for tb376fc_a825_mark_dpu_scanout_llcc_pa():
+// Clears CPU-cacheable tracking (turning subsequent 0x7102 flushes into no-ops)
+// and sets isDpuScanout=true without downgrading GPU PTE attrIdx=2 (WBWA-LLCC).
+// Returns true iff ONE initial clean+invalidate is needed.
+static inline bool tb376fcA825ApplyDpuScanoutLlccToBo(
+    bool *ioHasCacheable,
+    bool *ioCacheableDram,
+    bool *ioCoherentImport,
+    bool *ioIsDpuScanout,
+    bool *outRemovedFromCacheList) {
+    if (outRemovedFromCacheList) *outRemovedFromCacheList = false;
+    const bool hadCacheable = ioHasCacheable ? *ioHasCacheable : false;
+    const bool hadCacheDram = ioCacheableDram ? *ioCacheableDram : false;
+    if (ioCoherentImport) *ioCoherentImport = false;
+    if (ioHasCacheable) *ioHasCacheable = false;
+    if (ioCacheableDram) *ioCacheableDram = false;
+    if (ioIsDpuScanout) *ioIsDpuScanout = true;
+    if (outRemovedFromCacheList) *outRemovedFromCacheList = hadCacheDram;
+    return hadCacheable || hadCacheDram;
+}
+
+// Pure-core 0x7102 CleanImportRange BO-hit predicate:
+// returns true iff CPU cache maintenance (dc cvac/civac) must run.
+static inline bool tb376fcA825CleanImportBoHitNeedsFlush(bool boHasCacheable) {
+    return boHasCacheable;
 }
 bool tb376fcA825PageAlignRange(
     uint64_t addr,
@@ -804,6 +878,7 @@ struct A825BoSlot {
     bool isPool;
     bool isPageable;
     uint8_t mappedAttr;
+    bool isDpuScanout;   // Packed into existing 1-byte pad before pa0 (+0 B sizeof(A825BoSlot))
     uint64_t pa0;
     uint64_t userAddr;
     uint32_t pendFence;
@@ -854,7 +929,7 @@ static_assert(kV8MaxClients <= UINT16_MAX, "Overflow ownerClientId must fit uint
 struct A825EpssDomain {
     A825MmioWin win;
     bool ok;
-    uint8_t bootTurboRow;  // F2-02: packed into existing 3-byte pad before rows (+0 B __DATA)
+    uint8_t bootTurboRow;  // Packed into existing 3-byte pad before rows (+0 B __DATA)
     uint32_t rows;
     uint32_t mhz[40];
     uint32_t cores[40];
@@ -951,11 +1026,13 @@ struct A825CoreState {
     uint32_t perfCtxResets;
     struct StampMeta {
         uint32_t fence;
-        uint32_t isComp;
+        uint32_t submitPid;  // Submitting client PID (repacked into exact 24 B, +0 B __DATA)
         uint64_t submitNs;
-        uint32_t retired;
-        uint32_t submitOpp;  // Latched submit-time dcvsOpp (reuses former 4-byte pad, +0 B __DATA)
+        uint16_t flags;      // bit0=isComp, bit1=retired
+        uint16_t submitOpp;  // Latched submit-time dcvsOpp
+        uint32_t clientId;   // Submitting ownerClientId
     } stampMeta[64];
+    static_assert(sizeof(StampMeta) == 24u, "Keep StampMeta 24 B (+0 B __DATA)");
     uint32_t xrayBbSub;
     uint64_t xrayBbGpuUs;
     uint32_t xrayBbGpuMaxUs;
@@ -1041,7 +1118,7 @@ struct A825CoreState {
     bool tsensReady;
     bool tsensValid;
     uint8_t compHeavyHint;       // Packed into existing 2-byte padding before tsensCpuDeciC (+0 B __DATA)
-    uint8_t epssBootLiftActive;  // F2-02: packed into final 1-byte pad before tsensCpuDeciC (+0 B __DATA)
+    uint8_t epssBootLiftActive;  // Packed into final 1-byte pad before tsensCpuDeciC (+0 B __DATA)
     int32_t tsensCpuDeciC;
     int32_t tsensGpuDeciC;
     int32_t tsensMaxDeciC;
@@ -1058,12 +1135,16 @@ struct A825CoreState {
     bool recovering;
     uint8_t camPaceEnabled;      // packed in pad after recovering (tb376fc-gpu-cam-pace=0 kill-switch, default 1)
     volatile uint8_t dcvsRunning; // packed in existing pad before lastBgSubmitNs (+0 B __DATA)
+    uint32_t recentGpuSumUs;     // Rolling retired GPU exec sum for 120 Hz DCVS window (packed into pad, +0 B __DATA)
     uint64_t lastBgSubmitNs;     // monotonic ns of last non-compositor GPU client submit (atomic relaxed)
     // Standby Tier-2C + GMU GX IFPC + OOB_GPU + Mode 2A BW=0 + Mode 2B CX Slumber
     Tb376fcA825IfpcState ifpc;
     int (*gmuPrepSlumberFn)(uint32_t bwIdx, uint32_t perfLvl, uint32_t *outFwErr);
     bool (*gmuCxClksGdscOffFn)(uint32_t *outCxGdsc, uint32_t *outHwCtrl);
     int (*gmuWarmRebootFn)(void);
+    // Heap-allocated SW priority scheduler runtime (+8 B __DATA) & IRQ delay timestamp (+8 B __DATA)
+    struct A825SchedRuntime *sched;
+    volatile uint64_t lastFenceIrqTicks;
 };
 
 extern A825CoreState gA825;
@@ -1161,6 +1242,7 @@ void a825WakeScrubber(void);
 void a825StopScrubber(void);
 void a825WakeDcvs(void);
 void a825WakeWatch(void);
+bool a825HasActiveTouchHint(void);
 void a825InitCpuEpssDynamic(void);
 void a825ApplyCpuEpssTier(uint32_t tier);
 void a825InitTsensRo(void);
@@ -1173,6 +1255,33 @@ IOMemoryDescriptor *a825CreatePoolViewDesc(NativeAdrenoPoolGrant *grant);
 int a825BoSetMetaForClient(uint64_t handle, uint32_t ownerClientId, const void *data, uint32_t bytes);
 int a825BoGetMetaForClient(uint64_t handle, uint32_t ownerClientId, void *outData, uint32_t cap, uint32_t *outBytes);
 int a825SubmitIb1ForClient(uint32_t ownerClientId, const Tb376fcA825IbDesc *ibs, uint32_t count, uint32_t *outFence);
+int a825SubmitIb1ForClientEx(
+    uint32_t ownerClientId,
+    uint64_t queueId,
+    int32_t gpuRole,
+    const Tb376fcA825IbDesc *ibs,
+    uint32_t count,
+    uint32_t *outFence);
+void a825SchedInitMode(uint32_t mode);
+void a825SchedNotifyFence(uint32_t observedFence);
+void a825SchedResetAndWakeAll(uint32_t observedFence);
+void a825SchedSetClientPriority(uint32_t clientId, uint32_t prioFg, uint32_t prioBg);
+void a825SchedClearClient(uint32_t clientId);
+void a825SchedBoostForFenceWait(uint32_t callerClientId, int32_t callerGpuRole, uint32_t waitFence);
+void a825TryRetireStampsFromIrq(uint32_t obsFence);
+
+extern "C" {
+extern uint32_t tb376fcPerfTraceEnabled(void);
+extern void tb376fcPerfTraceRecord(
+    uint16_t type,
+    uint32_t pid,
+    uint16_t cpuFlags,
+    uint32_t arg0,
+    uint32_t arg1,
+    uint64_t aux);
+extern void tb376fc_a825_mark_dpu_scanout_pa(uint64_t pa0);
+extern bool tb376fc_a825_mark_dpu_scanout_llcc_pa(uint64_t pa0);
+}
 void a825BoReleaseAllForClient(uint32_t ownerClientId);
 void a825ReapGraveyard(bool forceAll);
 void a825PublishClientImports(uint32_t ownerClientId);

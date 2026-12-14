@@ -1180,77 +1180,93 @@ void testDispPacing01SmoothGovP14() {
         return in;
     };
 
-    // 1. Normal SpringBoard/Files interactive temp (cpu=70C, gpu=66C, pk=72C):
-    //    MUST NOT thermal-cap! Full t3 on touch + full OPP 11 (1150 MHz) on >6500 us frame!
+    // 1. Normal SpringBoard/Files interactive temp (cpu=64C, gpu=62C, pk=66C):
+    //    MUST NOT thermal-cap! Touch uses cool ActiveEff (t2); launchTurbo unlocks t3; >5400 us frame gets OPP 11!
     {
         Tb376fcA825SmoothGovState st{};
         Tb376fcA825SmoothGovOutput out{};
-        auto in = mkIn(1000u, true, true, 7000u, false, 700, 660, 720);
+        auto in = mkIn(1000u, true, true, 7000u, false, 640, 620, 660);
         tb376fcA825EvalSmoothGovP14(&st, &in, 0u, 200u, &out);
         assert(!out.turboThermalBlocked && !out.thermalCapped && !out.gpuThermalCapped && !out.severeThermal);
-        assert(out.cpuTier == 3u);  // LaunchTurbo unblocked at 70/72C!
-        assert(out.tgtOpp == 11u && out.tgtBw == 11u);  // Full OPP 11 at 66/72C!
+        assert(out.cpuTier == 2u);  // Cool ActiveEff on touch (reserves t3 for launch/heavy burst!)
+        assert(out.tgtOpp == 11u && out.tgtBw == 11u);  // Full OPP 11 at 62/66C!
+
+        auto inLaunch = mkIn(1020u, true, true, 7000u, true, 640, 620, 660);
+        tb376fcA825EvalSmoothGovP14(&st, &inLaunch, 0u, 200u, &out);
+        assert(!out.turboThermalBlocked && out.cpuTier == 3u && out.tgtOpp == 11u && out.tgtBw == 11u);
     }
 
-    // 2. 76 C pkg ceiling (post-boot): yields CPU t3 -> t2 while cool GPU (<74C GPU, <80C pkg) keeps full OPP 11!
+    // 2. 70 C pkg ceiling (post-boot): yields CPU t3 -> t2 while cool GPU (<69C GPU, <75C pkg) keeps full OPP 11!
     {
         Tb376fcA825SmoothGovState st{};
         Tb376fcA825SmoothGovOutput out{};
-        auto in = mkIn(1000u, true, true, 7000u, false, 710, 700, 760);
+        auto in = mkIn(1000u, true, true, 7000u, true, 650, 660, 700);
         tb376fcA825EvalSmoothGovP14(&st, &in, 0u, 200u, &out);
         assert(out.turboThermalBlocked && !out.thermalCapped && !out.gpuThermalMid && !out.gpuThermalCapped && !out.severeThermal);
         assert(out.cpuTier == 2u);  // ActiveEff (NOT strangled to t1!)
-        assert(out.tgtOpp == 11u && out.tgtBw == 11u);  // GPU decoupled from CPU-only 76 C pkg!
+        assert(out.tgtOpp == 11u && out.tgtBw == 11u);  // GPU decoupled from CPU-only 70 C pkg!
 
-        // Hysteresis holds at 72 C, clears at cpu<=66 C && pkg<=70 C
-        auto inHold = mkIn(1020u, true, true, 7000u, false, 680, 680, 720);
+        // Hysteresis holds at 67 C, clears at cpu<=61 C && pkg<=65 C
+        auto inHold = mkIn(1020u, true, true, 7000u, true, 630, 630, 670);
         tb376fcA825EvalSmoothGovP14(&st, &inHold, 0u, 200u, &out);
         assert(out.turboThermalBlocked);
-        auto inClr = mkIn(1040u, true, true, 7000u, false, 660, 660, 700);
+        auto inClr = mkIn(1040u, true, true, 7000u, true, 610, 610, 650);
         tb376fcA825EvalSmoothGovP14(&st, &inClr, 0u, 200u, &out);
         assert(!out.turboThermalBlocked && out.cpuTier == 3u && out.tgtOpp == 11u);
     }
 
-    // 3. 80 C CPU soft cap & decoupled multi-tier GPU thermal ladder (74/78/81 C GPU, 80/82 C pkg)
+    // 3. 75 C CPU soft cap & decoupled multi-tier GPU thermal ladder (69/73/74.5/76/77.5 C GPU, 75/77 C pkg)
     {
         Tb376fcA825SmoothGovState st{};
         Tb376fcA825SmoothGovOutput out{};
-        // CPU=80C, GPU=60C, pkg=79C: CPU caps t1, GPU stays full OPP 11!
-        auto inCpuHotGpuCool = mkIn(1000u, true, true, 7000u, false, 800, 600, 790);
+        // CPU=75C, GPU=60C, pkg=74C: CPU caps t1, GPU stays full OPP 11!
+        auto inCpuHotGpuCool = mkIn(1000u, true, true, 7000u, false, 750, 600, 740);
         tb376fcA825EvalSmoothGovP14(&st, &inCpuHotGpuCool, 0u, 200u, &out);
         assert(out.thermalCapped && !out.gpuThermalMid && !out.gpuThermalCapped && !out.severeThermal);
         assert(out.cpuTier == 1u && out.tgtOpp == 11u && out.tgtBw == 11u);
 
-        // pkg=80C (or GPU=74C) -> OPP 10 (1100 MHz, BW 11)
-        auto inPkg80 = mkIn(1020u, true, true, 7000u, false, 770, 740, 800);
-        tb376fcA825EvalSmoothGovP14(&st, &inPkg80, 0u, 200u, &out);
+        // pkg=75C (or GPU=69C) -> OPP 10 (1100 MHz, BW 11)
+        auto inPkg75 = mkIn(1020u, true, true, 7000u, false, 720, 690, 750);
+        tb376fcA825EvalSmoothGovP14(&st, &inPkg75, 0u, 200u, &out);
         assert(out.tgtOpp == 10u && out.tgtBw == 11u);
 
-        // pkg=82C (GPU=74C < 78C) -> OPP 8 (937 MHz, BW 11 on heavy frame)
-        auto inPkg82 = mkIn(1040u, true, true, 7000u, false, 770, 740, 820);
-        tb376fcA825EvalSmoothGovP14(&st, &inPkg82, 0u, 200u, &out);
+        // pkg=77C (GPU=69C < 73C) -> OPP 8 (937 MHz, BW 11 on heavy frame)
+        auto inPkg77 = mkIn(1040u, true, true, 7000u, false, 720, 690, 770);
+        tb376fcA825EvalSmoothGovP14(&st, &inPkg77, 0u, 200u, &out);
         assert(!out.gpuThermalMid && !out.gpuThermalCapped && out.tgtOpp == 8u && out.tgtBw == 11u);
 
-        // GPU=78C -> Tier 1 gpuThermalMid -> OPP 8 (937 MHz, BW 11), NOT OPP 5!
-        auto inGpu78 = mkIn(1060u, true, true, 7000u, false, 740, 780, 780);
-        tb376fcA825EvalSmoothGovP14(&st, &inGpu78, 0u, 200u, &out);
-        assert(out.gpuThermalMid && !out.gpuThermalCapped && out.tgtOpp == 8u && out.tgtBw == 11u);
+        // GPU=73C -> Tier 1 gpuThermalMid -> OPP 8 (937 MHz, BW 11), NOT OPP 5!
+        auto inGpu73 = mkIn(1060u, true, true, 7000u, false, 690, 730, 730);
+        tb376fcA825EvalSmoothGovP14(&st, &inGpu73, 0u, 200u, &out);
+        assert(out.gpuThermalMid && !out.gpuThermalStep7 && !out.gpuThermalCapped && out.tgtOpp == 8u && out.tgtBw == 11u);
 
-        // GPU=81C -> Tier 2 gpuThermalCapped -> OPP 5 (688 MHz), retains BW 11 on heavy frames!
-        auto inGpu81 = mkIn(1080u, true, true, 7000u, false, 740, 810, 810);
-        tb376fcA825EvalSmoothGovP14(&st, &inGpu81, 0u, 200u, &out);
-        assert(out.gpuThermalMid && out.gpuThermalCapped && out.tgtOpp == 5u && out.tgtBw == 11u);
+        // GPU=74.5C -> Tier 1b gpuThermalStep7 -> OPP 7 (873 MHz, vlvl 0x140, BW 11)
+        auto inGpu745 = mkIn(1070u, true, true, 7000u, false, 690, 745, 745);
+        tb376fcA825EvalSmoothGovP14(&st, &inGpu745, 0u, 200u, &out);
+        assert(out.gpuThermalMid && out.gpuThermalStep7 && !out.gpuThermalCapped && out.tgtOpp == 7u && out.tgtBw == 11u);
+
+        // GPU=76C -> Tier 2 gpuThermalCapped -> OPP 6 (763 MHz, vlvl 0x100, BW 11 on heavy frames!)
+        auto inGpu76 = mkIn(1080u, true, true, 7000u, false, 690, 760, 760);
+        tb376fcA825EvalSmoothGovP14(&st, &inGpu76, 0u, 200u, &out);
+        assert(out.gpuThermalMid && out.gpuThermalStep7 && out.gpuThermalCapped && !out.gpuThermalStep5 &&
+               out.tgtOpp == 6u && out.tgtBw == 11u);
+
+        // GPU=77.5C -> Tier 2b gpuThermalStep5 -> OPP 5 (688 MHz, vlvl 0x0e0, pre-severe cushion!)
+        auto inGpu775 = mkIn(1090u, true, true, 7000u, false, 690, 775, 775);
+        tb376fcA825EvalSmoothGovP14(&st, &inGpu775, 0u, 200u, &out);
+        assert(out.gpuThermalCapped && out.gpuThermalStep5 && !out.severeThermal &&
+               out.tgtOpp == 5u && out.tgtBw == 11u);
     }
 
-    // 4. 83 C hard severe thermal ceiling (< 85 C safety!) -> GPU <= OPP 3, CPU <= t1, clears <= 78 C
+    // 4. 79 C hard severe thermal ceiling -> GPU <= OPP 3, CPU <= t1, clears <= 74 C
     {
         Tb376fcA825SmoothGovState st{};
         Tb376fcA825SmoothGovOutput out{};
-        auto inSev = mkIn(1000u, true, true, 8000u, true, 800, 790, 830);
+        auto inSev = mkIn(1000u, true, true, 8000u, true, 750, 740, 790);
         tb376fcA825EvalSmoothGovP14(&st, &inSev, 0u, 200u, &out);
         assert(out.severeThermal && out.tgtOpp == 3u && out.tgtBw == 6u && out.cpuTier == 1u);
 
-        auto inClr = mkIn(1020u, true, true, 5500u, false, 740, 740, 780);
+        auto inClr = mkIn(1020u, true, true, 5500u, false, 690, 690, 740);
         tb376fcA825EvalSmoothGovP14(&st, &inClr, 0u, 200u, &out);
         assert(!out.severeThermal && !out.thermalCapped && !out.gpuThermalMid && !out.gpuThermalCapped && out.tgtOpp == 10u);
     }
@@ -1287,7 +1303,7 @@ void testDispPacing01SmoothGovP14() {
         assert(tb376fcA825IsHeavyCompSubmit(true, 4u, 100ull));
         assert(tb376fcA825IsHeavyCompSubmit(true, 1u, 4096ull));
 
-        // 6a. Cold start from OPP 1 (recentGpuUs==0) with heavyCompHint -> instant OPP 10 / BW 11, heavyHoldMs=800!
+        // 6a. Cold start from OPP 1 (recentGpuUs==0) with heavyCompHint -> instant OPP 10 / BW 11, heavyHoldMs=550!
         Tb376fcA825SmoothGovState st{};
         st.curOpp = 1u;
         st.curBw = 3u;
@@ -1297,13 +1313,13 @@ void testDispPacing01SmoothGovP14() {
         inHint.heavyCompHint = true;
         tb376fcA825EvalSmoothGovP14(&st, &inHint, 0u, 200u, &out);
         assert(out.tgtOpp == 10u && out.tgtBw == 11u);
-        assert(st.heavyHoldMs == kA825GovHeavyHoldMs && kA825GovHeavyHoldMs == 800u);
+        assert(st.heavyHoldMs == kA825GovHeavyHoldMs && kA825GovHeavyHoldMs == 550u);
 
         // 6b. 300ms idle pause (250..499ms): preserves heavyHoldMs and holds OPP 8 / BW 9 (not OPP 3!)
         auto inPause300 = mkIn(60320u, false, false, 0u, false, 600, 550, 600);
         tb376fcA825EvalSmoothGovP14(&st, &inPause300, 0u, 200u, &out);
         assert(out.tgtOpp == 8u && out.tgtBw == 9u);
-        assert(st.heavyHoldMs == 500u);
+        assert(st.heavyHoldMs == 250u);
 
         // 6c. >=500ms idle pause: unconditionally zeroes heavyHoldMs & cools to OPP 1 / BW 3 (0 S2Idle regression!)
         auto inCool500 = mkIn(60540u, false, false, 0u, false, 600, 550, 600);
@@ -1311,24 +1327,24 @@ void testDispPacing01SmoothGovP14() {
         assert(out.tgtOpp == 1u && out.tgtBw == 3u && out.cpuTier == 0u);
         assert(st.heavyHoldMs == 0u);
 
-        // 6d. Already at OPP 11 + heavyCompHint -> refreshes heavyHoldMs=800 and holds OPP 11!
+        // 6d. Already at OPP 11 + heavyCompHint -> refreshes heavyHoldMs=550 and holds OPP 11!
         st.curOpp = 11u;
         st.curBw = 11u;
         st.heavyHoldMs = 100u;
-        auto inHold11 = mkIn(60560u, false, true, 1000u, false, 650, 600, 650);
+        auto inHold11 = mkIn(60560u, false, true, 1000u, false, 620, 600, 620);
         inHold11.heavyCompHint = true;
         tb376fcA825EvalSmoothGovP14(&st, &inHold11, 0u, 200u, &out);
-        assert(out.tgtOpp == 11u && out.tgtBw == 11u && st.heavyHoldMs == 800u);
+        assert(out.tgtOpp == 11u && out.tgtBw == 11u && st.heavyHoldMs == 550u);
 
-        // 6e. Thermal safety: heavyCompHint NEVER bypasses 82C OPor 83C severe cap or S2Idle park!
-        auto inPkg82Hint = mkIn(60580u, false, true, 0u, false, 770, 740, 820);
-        inPkg82Hint.heavyCompHint = true;
-        tb376fcA825EvalSmoothGovP14(&st, &inPkg82Hint, 0u, 200u, &out);
+        // 6e. Thermal safety: heavyCompHint NEVER bypasses 77C OPP10 or 79C severe cap or S2Idle park!
+        auto inPkg77Hint = mkIn(60580u, false, true, 0u, false, 720, 690, 770);
+        inPkg77Hint.heavyCompHint = true;
+        tb376fcA825EvalSmoothGovP14(&st, &inPkg77Hint, 0u, 200u, &out);
         assert(out.tgtOpp == 8u && out.tgtBw == 11u);
 
-        auto inSev83Hint = mkIn(60600u, false, true, 0u, false, 800, 790, 830);
-        inSev83Hint.heavyCompHint = true;
-        tb376fcA825EvalSmoothGovP14(&st, &inSev83Hint, 0u, 200u, &out);
+        auto inSev79Hint = mkIn(60600u, false, true, 0u, false, 750, 740, 790);
+        inSev79Hint.heavyCompHint = true;
+        tb376fcA825EvalSmoothGovP14(&st, &inSev79Hint, 0u, 200u, &out);
         assert(out.severeThermal && out.tgtOpp == 3u && out.tgtBw == 6u && out.cpuTier == 1u);
 
         auto inS2Hint = mkIn(60620u, false, true, 0u, false, 500, 500, 500);
@@ -1350,82 +1366,86 @@ void testDispPacing01SmoothGovP14() {
         assert(carryAct == 0ull && carryBb == 0u);
     }
 
-    // 7. B2 + Boot-only turboBlockPkg relaxation (760 -> 780 dC while bootTurboActive == 1 ONLY),
-    //    reverting immediately to 760 dC the instant bootTurboActive == 0 (SpringBoard opens)!
+    // 7. B2 + Boot-only turboBlockPkg relaxation (700 -> 740 dC while bootTurboActive == 1 ONLY),
+    //    reverting immediately to 700 dC the instant bootTurboActive == 0 (SpringBoard opens)!
     {
-        static_assert(kA825ThmTurboBlockPkgDc == 760, "post-boot turboBlockPkg must be 760 dC");
-        static_assert(kA825ThmTurboBlockPkgBootDc == 780, "boot-only turboBlockPkg must be 780 dC");
-        static_assert(kA825ThmTurboBlockCpuDc == 720, "CPU turbo block must stay 720 dC");
-        static_assert(kA825ThmCpuCapOnDc == 800, "CPU soft cap must be 800 dC");
-        static_assert(kA825ThmCpuCapOffDc == 750, "CPU soft cap clear must be 750 dC");
-        static_assert(kA825ThmGpuMidOnDc == 780, "GPU Tier 1 (OPP 8) must engage at 780 dC");
-        static_assert(kA825ThmGpuMidOffDc == 750, "GPU Tier 1 must clear at 750 dC");
-        static_assert(kA825ThmGpuCapOnDc == 810, "GPU Tier 2 (OPP 5) must engage at 810 dC");
-        static_assert(kA825ThmGpuCapOffDc == 780, "GPU Tier 2 must clear at 780 dC");
-        static_assert(kA825ThmSevereOnDc == 830, "Severe cap must be 830 dC (<85 C hard safety)");
-        static_assert(kA825ThmSevereOffDc == 780, "Severe cap clear must be 780 dC");
+        static_assert(kA825ThmTurboBlockPkgDc == 700, "post-boot turboBlockPkg must be 700 dC");
+        static_assert(kA825ThmTurboBlockPkgBootDc == 740, "boot-only turboBlockPkg must be 740 dC");
+        static_assert(kA825ThmTurboBlockCpuDc == 660, "CPU turbo block must stay 660 dC");
+        static_assert(kA825ThmCpuCapOnDc == 750, "CPU soft cap must be 750 dC");
+        static_assert(kA825ThmCpuCapOffDc == 700, "CPU soft cap clear must be 700 dC");
+        static_assert(kA825ThmGpuMidOnDc == 730, "GPU Tier 1 (OPP 8) must engage at 730 dC");
+        static_assert(kA825ThmGpuMidOffDc == 700, "GPU Tier 1 must clear at 700 dC");
+        static_assert(kA825ThmGpuStep7OnDc == 745, "GPU Tier 1b (OPP 7) must engage at 745 dC");
+        static_assert(kA825ThmGpuStep7OffDc == 720, "GPU Tier 1b must clear at 720 dC");
+        static_assert(kA825ThmGpuCapOnDc == 760, "GPU Tier 2 (OPP 6) must engage at 760 dC");
+        static_assert(kA825ThmGpuCapOffDc == 735, "GPU Tier 2 must clear at 735 dC");
+        static_assert(kA825ThmGpuStep5OnDc == 775, "GPU Tier 2b (OPP 5) must engage at 775 dC");
+        static_assert(kA825ThmGpuStep5OffDc == 750, "GPU Tier 2b must clear at 750 dC");
+        static_assert(kA825ThmSevereOnDc == 790, "Severe cap must be 790 dC (balanced daily thermal envelope)");
+        static_assert(kA825ThmSevereOffDc == 740, "Severe cap clear must be 740 dC");
 
         Tb376fcA825SmoothGovState st{};
         Tb376fcA825SmoothGovOutput out{};
 
-        // 7a. Boot active (bootTurboActive=1, launchTurboActive=1), cpu=67C, gpu=76C, pkg=76C (hot boot-turbo scenario):
+        // 7a. Boot active (bootTurboActive=1, launchTurboActive=1), cpu=63C, gpu=72C, pkg=72C:
         //     MUST stay on t3 (turboThermalBlocked == false) instead of prematurely dropping to t2!
-        auto inBoot76 = mkIn(45000u, false, true, 4000u, true, 670, 760, 760);
-        inBoot76.bootTurboActive = true;
-        tb376fcA825EvalSmoothGovP14(&st, &inBoot76, 0u, 10u, &out);
+        auto inBoot72 = mkIn(45000u, false, true, 4000u, true, 630, 720, 720);
+        inBoot72.bootTurboActive = true;
+        tb376fcA825EvalSmoothGovP14(&st, &inBoot72, 0u, 10u, &out);
         assert(!out.turboThermalBlocked && !out.thermalCapped && !out.severeThermal);
         assert(out.cpuTier == 3u);
 
-        // 7b. Boot active at 77.9 C pkg (cpu=71.9 C): still unblocked (t3)
-        auto inBoot779 = mkIn(45020u, false, true, 4000u, true, 719, 779, 779);
-        inBoot779.bootTurboActive = true;
-        tb376fcA825EvalSmoothGovP14(&st, &inBoot779, 0u, 10u, &out);
+        // 7b. Boot active at 73.9 C pkg (cpu=65.9 C): still unblocked (t3)
+        auto inBoot739 = mkIn(45020u, false, true, 4000u, true, 659, 739, 739);
+        inBoot739.bootTurboActive = true;
+        tb376fcA825EvalSmoothGovP14(&st, &inBoot739, 0u, 10u, &out);
         assert(!out.turboThermalBlocked && out.cpuTier == 3u);
 
-        // 7c. Boot active at 78.0 C pkg (cpu=67.0 C): hits relaxed boot ceiling -> drops t3 -> t2!
-        auto inBoot780 = mkIn(45040u, false, true, 4000u, true, 670, 775, 780);
-        inBoot780.bootTurboActive = true;
-        tb376fcA825EvalSmoothGovP14(&st, &inBoot780, 0u, 10u, &out);
+        // 7c. Boot active at 74.0 C pkg (cpu=63.0 C): hits relaxed boot ceiling -> drops t3 -> t2!
+        auto inBoot740 = mkIn(45040u, false, true, 4000u, true, 630, 735, 740);
+        inBoot740.bootTurboActive = true;
+        tb376fcA825EvalSmoothGovP14(&st, &inBoot740, 0u, 10u, &out);
         assert(out.turboThermalBlocked && out.cpuTier == 2u);
 
-        // Hysteresis holds blocked at 72.0 C pkg, clears at cpu<=66C && pkg<=70C
-        auto inBootHold = mkIn(45060u, false, true, 4000u, true, 670, 720, 720);
+        // Hysteresis holds blocked at 67.0 C pkg, clears at cpu<=61C && pkg<=65C
+        auto inBootHold = mkIn(45060u, false, true, 4000u, true, 630, 670, 670);
         inBootHold.bootTurboActive = true;
         tb376fcA825EvalSmoothGovP14(&st, &inBootHold, 0u, 10u, &out);
         assert(out.turboThermalBlocked && out.cpuTier == 2u);
 
-        auto inBootClr = mkIn(45080u, false, true, 4000u, true, 660, 700, 700);
+        auto inBootClr = mkIn(45080u, false, true, 4000u, true, 610, 650, 650);
         inBootClr.bootTurboActive = true;
         tb376fcA825EvalSmoothGovP14(&st, &inBootClr, 0u, 10u, &out);
         assert(!out.turboThermalBlocked && out.cpuTier == 3u);
 
         // 7d. Instant bootTurboActive drops 1 -> 0 (SpringBoard opens):
-        //     76.0 C pkg MUST immediately trip turboThermalBlocked -> t2!
-        auto inBootWarm76 = mkIn(45100u, false, true, 4000u, true, 670, 750, 760);
-        inBootWarm76.bootTurboActive = true;
-        tb376fcA825EvalSmoothGovP14(&st, &inBootWarm76, 0u, 15u, &out);
+        //     70.0 C pkg MUST immediately trip turboThermalBlocked -> t2!
+        auto inBootWarm70 = mkIn(45100u, false, true, 4000u, true, 630, 690, 700);
+        inBootWarm70.bootTurboActive = true;
+        tb376fcA825EvalSmoothGovP14(&st, &inBootWarm70, 0u, 15u, &out);
         assert(!out.turboThermalBlocked && out.cpuTier == 3u);
 
-        auto inPostSb76 = mkIn(45120u, false, true, 4000u, true, 670, 750, 760);
-        inPostSb76.bootTurboActive = false;
-        tb376fcA825EvalSmoothGovP14(&st, &inPostSb76, 0u, 20u, &out);
+        auto inPostSb70 = mkIn(45120u, false, true, 4000u, true, 630, 690, 700);
+        inPostSb70.bootTurboActive = false;
+        tb376fcA825EvalSmoothGovP14(&st, &inPostSb70, 0u, 20u, &out);
         assert(out.turboThermalBlocked && out.cpuTier == 2u);
 
         // 7e. Hard CPU/severe safety ceilings remain 100% active during bootTurboActive == 1!
         Tb376fcA825SmoothGovState stBootSafe{};
-        auto inBootCpu72 = mkIn(46000u, false, true, 4000u, true, 720, 650, 720);
-        inBootCpu72.bootTurboActive = true;
-        tb376fcA825EvalSmoothGovP14(&stBootSafe, &inBootCpu72, 0u, 10u, &out);
+        auto inBootCpu66 = mkIn(46000u, false, true, 4000u, true, 660, 610, 660);
+        inBootCpu66.bootTurboActive = true;
+        tb376fcA825EvalSmoothGovP14(&stBootSafe, &inBootCpu66, 0u, 10u, &out);
         assert(out.turboThermalBlocked && !out.thermalCapped && out.cpuTier == 2u);
 
-        auto inBootCpu80 = mkIn(46020u, false, true, 4000u, true, 800, 650, 800);
-        inBootCpu80.bootTurboActive = true;
-        tb376fcA825EvalSmoothGovP14(&stBootSafe, &inBootCpu80, 0u, 10u, &out);
+        auto inBootCpu75 = mkIn(46020u, false, true, 4000u, true, 750, 610, 750);
+        inBootCpu75.bootTurboActive = true;
+        tb376fcA825EvalSmoothGovP14(&stBootSafe, &inBootCpu75, 0u, 10u, &out);
         assert(out.thermalCapped && out.cpuTier == 1u);
 
-        auto inBootSev83 = mkIn(46040u, false, true, 8000u, true, 750, 750, 830);
-        inBootSev83.bootTurboActive = true;
-        tb376fcA825EvalSmoothGovP14(&stBootSafe, &inBootSev83, 0u, 10u, &out);
+        auto inBootSev79 = mkIn(46040u, false, true, 8000u, true, 710, 710, 790);
+        inBootSev79.bootTurboActive = true;
+        tb376fcA825EvalSmoothGovP14(&stBootSafe, &inBootSev79, 0u, 10u, &out);
         assert(out.severeThermal && out.cpuTier == 1u && out.tgtOpp == 3u && out.tgtBw == 6u);
     }
 
@@ -1434,17 +1454,17 @@ void testDispPacing01SmoothGovP14() {
         Tb376fcA825SmoothGovState st{};
         Tb376fcA825SmoothGovOutput out{};
 
-        // 8a. #9/#10 exact steady-state (cpu=77C, gpu=74C, pk=80C, heavy 50ms FT frame):
+        // 8a. Steady-state (cpu=72C, gpu=69C, pk=75C, heavy 50ms FT frame):
         //     CPU stays t2 (NOT t1!), GPU runs OPP 10 (1100 MHz, BW 11, NOT OPP 5/BW 7!).
-        auto inFtSteady = mkIn(100000u, false, true, 50000u, false, 770, 740, 800);
+        auto inFtSteady = mkIn(100000u, false, true, 50000u, false, 720, 690, 750);
         inFtSteady.heavyCompHint = true;
         tb376fcA825EvalSmoothGovP14(&st, &inFtSteady, 0u, 200u, &out);
         assert(!out.thermalCapped && !out.cpuSevereThermal && !out.gpuThermalMid && !out.gpuThermalCapped && !out.severeThermal);
         assert(out.cpuTier == 2u && out.tgtOpp == 10u && out.tgtBw == 11u);
         assert(tb376fcA825PackThermalCapState(out.thermalCapped, out.cpuSevereThermal, out.gpuThermalMid, out.gpuThermalCapped, out.severeThermal) == 0u);
 
-        // 8b. Brief BCS GPU spike to 78.5 C -> latches Tier 1 (OPP 8 / 937 MHz, BW 11), NOT OPP 5!
-        auto inBcsSpike = mkIn(100020u, false, true, 50000u, false, 770, 785, 800);
+        // 8b. Brief BCS GPU spike to 73.5 C -> latches Tier 1 (OPP 8 / 937 MHz, BW 11), NOT OPP 5!
+        auto inBcsSpike = mkIn(100020u, false, true, 50000u, false, 720, 735, 750);
         inBcsSpike.heavyCompHint = true;
         tb376fcA825EvalSmoothGovP14(&st, &inBcsSpike, 0u, 200u, &out);
         assert(!out.thermalCapped && !out.cpuSevereThermal && out.gpuThermalMid && !out.gpuThermalCapped && !out.severeThermal);
@@ -1452,128 +1472,148 @@ void testDispPacing01SmoothGovP14() {
         const uint32_t pkMid = tb376fcA825PackThermalCapState(out.thermalCapped, out.cpuSevereThermal, out.gpuThermalMid, out.gpuThermalCapped, out.severeThermal);
         assert((pkMid & 0xffu) == 1u && ((pkMid >> 8) & 0xffu) == 0u && ((pkMid >> 16) & 0xffu) == 1u);
 
-        // Hysteresis holds Tier 1 at 76.0 C (> 75.0 C clear), then clears at 75.0 C -> back to OPP 10 / BW 11!
-        auto inMidHold = mkIn(100040u, false, true, 50000u, false, 760, 760, 800);
+        // Hysteresis holds Tier 1 at 71.0 C (> 70.0 C clear), then clears at 70.0 C -> back to OPP 10 / BW 11!
+        auto inMidHold = mkIn(100040u, false, true, 50000u, false, 710, 710, 750);
         inMidHold.heavyCompHint = true;
         tb376fcA825EvalSmoothGovP14(&st, &inMidHold, 0u, 200u, &out);
         assert(out.gpuThermalMid && out.tgtOpp == 8u && out.tgtBw == 11u);
 
-        auto inMidClr = mkIn(100060u, false, true, 50000u, false, 760, 750, 800);
+        auto inMidClr = mkIn(100060u, false, true, 50000u, false, 710, 700, 750);
         inMidClr.heavyCompHint = true;
         tb376fcA825EvalSmoothGovP14(&st, &inMidClr, 0u, 200u, &out);
         assert(!out.gpuThermalMid && !out.gpuThermalCapped && out.tgtOpp == 10u && out.tgtBw == 11u);
 
-        // 8c. Sustained GPU heat 81.0 C -> latches Tier 2 (OPP 5 / 688 MHz; preserves BW 11 on heavy DRAM-bound frames!)
-        auto inGpu81 = mkIn(100080u, false, true, 50000u, false, 795, 810, 815);
-        inGpu81.heavyCompHint = true;
-        tb376fcA825EvalSmoothGovP14(&st, &inGpu81, 0u, 200u, &out);
-        assert(!out.thermalCapped && !out.cpuSevereThermal && out.gpuThermalMid && out.gpuThermalCapped && !out.severeThermal);
-        assert(out.cpuTier == 2u && out.tgtOpp == 5u && out.tgtBw == 11u);
-        const uint32_t pkT2 = tb376fcA825PackThermalCapState(out.thermalCapped, out.cpuSevereThermal, out.gpuThermalMid, out.gpuThermalCapped, out.severeThermal);
-        assert((pkT2 & 0xffu) == 1u && ((pkT2 >> 8) & 0xffu) == 0u && ((pkT2 >> 16) & 0xffu) == 2u);
+        // 8c. Sustained GPU heat 76.0 C -> latches Tier 2 (OPP 6 / 763 MHz; preserves BW 11 on heavy DRAM-bound frames!)
+        auto inGpu76 = mkIn(100080u, false, true, 50000u, false, 745, 760, 765);
+        inGpu76.heavyCompHint = true;
+        tb376fcA825EvalSmoothGovP14(&st, &inGpu76, 0u, 200u, &out);
+        assert(!out.thermalCapped && !out.cpuSevereThermal && out.gpuThermalMid && out.gpuThermalStep7 &&
+               out.gpuThermalCapped && !out.gpuThermalStep5 && !out.severeThermal);
+        assert(out.cpuTier == 2u && out.tgtOpp == 6u && out.tgtBw == 11u);
+        const uint32_t pkT2 = tb376fcA825PackThermalCapState(
+            out.thermalCapped, out.cpuSevereThermal, out.gpuThermalMid || out.gpuThermalStep7,
+            out.gpuThermalCapped, out.severeThermal, out.gpuThermalCeilOpp);
+        assert((pkT2 & 0xffu) == 1u && ((pkT2 >> 8) & 0xffu) == 0u && ((pkT2 >> 16) & 0xffu) == 2u &&
+               tb376fcA825ThermalCapOppCeil(pkT2) == 6u);
 
-        // Tier 2 holds at 79.0 C (retaining BW 11 across sustained heavy frames!), clears at 78.0 C -> gracefully steps to Tier 1 (OPP 8 / BW 11)!
-        auto inT2Hold = mkIn(100100u, false, true, 50000u, false, 780, 790, 800);
+        // Tier 2 holds OPP 6 at 74.0 C, clears at 73.5 C -> steps to Tier 1b (OPP 7 / BW 11),
+        // then clears Tier 1b at 72.0 C -> steps to Tier 1 (OPP 8 / BW 11)!
+        auto inT2Hold = mkIn(100100u, false, true, 50000u, false, 730, 740, 750);
         inT2Hold.heavyCompHint = true;
         tb376fcA825EvalSmoothGovP14(&st, &inT2Hold, 0u, 200u, &out);
-        assert(out.gpuThermalCapped && out.tgtOpp == 5u && out.tgtBw == 11u);
+        assert(out.gpuThermalCapped && out.tgtOpp == 6u && out.tgtBw == 11u);
 
-        auto inT2StepUp = mkIn(100120u, false, true, 50000u, false, 780, 780, 800);
+        auto inT2StepUp7 = mkIn(100110u, false, true, 50000u, false, 730, 735, 750);
+        inT2StepUp7.heavyCompHint = true;
+        tb376fcA825EvalSmoothGovP14(&st, &inT2StepUp7, 0u, 200u, &out);
+        assert(!out.gpuThermalCapped && out.gpuThermalStep7 && out.gpuThermalMid && out.tgtOpp == 7u && out.tgtBw == 11u);
+
+        auto inT2StepUp = mkIn(100120u, false, true, 50000u, false, 730, 720, 750);
         inT2StepUp.heavyCompHint = true;
         tb376fcA825EvalSmoothGovP14(&st, &inT2StepUp, 0u, 200u, &out);
-        assert(!out.gpuThermalCapped && out.gpuThermalMid && out.tgtOpp == 8u && out.tgtBw == 11u);
+        assert(!out.gpuThermalCapped && !out.gpuThermalStep7 && out.gpuThermalMid && out.tgtOpp == 8u && out.tgtBw == 11u);
 
-        // 8d. CPU 80.0 C -> trips t1 cap, holds at 76.0 C, clears at 75.0 C -> back to t2!
-        auto inCpu80 = mkIn(100140u, false, true, 50000u, false, 800, 740, 800);
-        tb376fcA825EvalSmoothGovP14(&st, &inCpu80, 0u, 200u, &out);
+        // 8d. CPU 75.0 C -> trips t1 cap, holds at 71.0 C, clears at 70.0 C -> back to t2!
+        auto inCpu75 = mkIn(100140u, false, true, 50000u, false, 750, 690, 750);
+        tb376fcA825EvalSmoothGovP14(&st, &inCpu75, 0u, 200u, &out);
         assert(out.thermalCapped && !out.cpuSevereThermal && out.cpuTier == 1u && !out.gpuThermalMid && out.tgtOpp == 10u);
         const uint32_t pkCpu = tb376fcA825PackThermalCapState(out.thermalCapped, out.cpuSevereThermal, out.gpuThermalMid, out.gpuThermalCapped, out.severeThermal);
         assert((pkCpu & 0xffu) == 1u && ((pkCpu >> 8) & 0xffu) == 1u && ((pkCpu >> 16) & 0xffu) == 0u);
 
-        auto inCpuHold = mkIn(100160u, false, true, 50000u, false, 760, 740, 760);
+        auto inCpuHold = mkIn(100160u, false, true, 50000u, false, 710, 690, 710);
         tb376fcA825EvalSmoothGovP14(&st, &inCpuHold, 0u, 200u, &out);
         assert(out.thermalCapped && out.cpuTier == 1u);
 
-        auto inCpuClr = mkIn(100180u, false, true, 50000u, false, 750, 740, 750);
+        auto inCpuClr = mkIn(100180u, false, true, 50000u, false, 700, 690, 700);
         tb376fcA825EvalSmoothGovP14(&st, &inCpuClr, 0u, 200u, &out);
         assert(!out.thermalCapped && out.cpuTier == 2u);
 
-        // 8e. Hard <85 C safety: GPU-only 83.0 C triggers gpuSevere (severeThermal) even if pkg==82C!
-        auto inGpuSev = mkIn(100200u, true, true, 50000u, true, 750, 830, 820);
+        // 8e. Hard balanced thermal ceiling: GPU-only 79.0 C triggers gpuSevere (severeThermal) even if pkg==78C!
+        auto inGpuSev = mkIn(100200u, true, true, 50000u, true, 700, 790, 780);
         inGpuSev.heavyCompHint = true;
         tb376fcA825EvalSmoothGovP14(&st, &inGpuSev, 0u, 200u, &out);
         assert(out.severeThermal && !out.cpuSevereThermal && out.tgtOpp == 3u && out.tgtBw == 6u && out.cpuTier == 1u);
         const uint32_t pkSev = tb376fcA825PackThermalCapState(out.thermalCapped, out.cpuSevereThermal, out.gpuThermalMid, out.gpuThermalCapped, out.severeThermal);
         assert((pkSev & 0xffu) == 2u && ((pkSev >> 8) & 0xffu) == 0u && ((pkSev >> 16) & 0xffu) == 3u);
 
-        // gpuSevere holds while gpu=79 C (> 78 C), clears at gpu=78 C (even if cpu=80 C / pkg=80 C!)
-        auto inSevHold = mkIn(100220u, false, true, 50000u, false, 740, 790, 780);
+        // gpuSevere holds while gpu=75 C (> 74 C), clears at gpu=74 C (even if cpu=75 C / pkg=75 C!)
+        auto inSevHold = mkIn(100220u, false, true, 50000u, false, 690, 750, 740);
         tb376fcA825EvalSmoothGovP14(&st, &inSevHold, 0u, 200u, &out);
         assert(out.severeThermal && out.tgtOpp == 3u && out.tgtBw == 6u);
 
-        auto inSevClr = mkIn(100240u, false, true, 50000u, false, 740, 780, 780);
+        auto inSevClr = mkIn(100240u, false, true, 50000u, false, 690, 740, 740);
         tb376fcA825EvalSmoothGovP14(&st, &inSevClr, 0u, 200u, &out);
-        assert(!out.severeThermal && !out.gpuThermalCapped && out.gpuThermalMid && out.tgtOpp == 8u && out.tgtBw == 11u);
+        assert(!out.severeThermal && out.gpuThermalCapped && out.gpuThermalStep7 && out.gpuThermalMid &&
+               out.tgtOpp == 6u && out.tgtBw == 11u);
 
-        // 8f. Decoupled cpuSevere vs gpuSevere (#8/#11 repro!):
-        //     - cpu=84 C, gpu=74 C, pkg=84 C -> cpuSevere ONLY: CPU hard-capped to t1, GPU stays OPP 8 (937 MHz, BW 11), NOT OPP 3!
-        //     - Post-spike cpu=80 C, gpu=74 C, pkg=80 C -> cpuSevere holds until <=78 C, GPU stays OPP 8 / BW 11!
-        //     - cpu=84 C, gpu=80 C, pkg=84 C -> cpuSevere + warm GPU (>=80 C) -> GPU steps to OPP 5 (688 MHz, BW 7) + CPU t1!
-        //     - cpu=75 C, gpu=83 C, pkg=83 C -> gpuSevere -> GPU hard-capped to OPP 3 (510 MHz, BW 6) + CPU t1!
+        auto inCapClr = mkIn(100250u, false, true, 50000u, false, 690, 735, 735);
+        tb376fcA825EvalSmoothGovP14(&st, &inCapClr, 0u, 200u, &out);
+        assert(!out.severeThermal && !out.gpuThermalCapped && out.gpuThermalStep7 && out.gpuThermalMid &&
+               out.tgtOpp == 7u && out.tgtBw == 11u);
+
+        // 8f. Decoupled cpuSevere vs gpuSevere:
+        //     - cpu=80 C, gpu=69 C, pkg=80 C -> cpuSevere ONLY: CPU hard-capped to t1, GPU stays OPP 8 (937 MHz, BW 11), NOT OPP 3!
+        //     - Post-spike cpu=76 C, gpu=69 C, pkg=76 C -> cpuSevere holds until <=74 C, GPU stays OPP 8 / BW 11!
+        //     - cpu=80 C, gpu=75 C, pkg=80 C -> cpuSevere + warm GPU (>=74 C) -> GPU steps to OPP 7 (873 MHz, BW 11) + CPU t1!
+        //     - cpu=70 C, gpu=79 C, pkg=79 C -> gpuSevere -> GPU hard-capped to OPP 3 (510 MHz, BW 6) + CPU t1!
         {
             Tb376fcA825SmoothGovState st24{};
             Tb376fcA825SmoothGovOutput out24{};
 
-            // Exact #8/#11 CPU-only spike (cpu=84C, gpu=74C, pkg=84C)
-            auto inCpu84Gpu74 = mkIn(200000u, false, true, 50000u, false, 840, 740, 840);
-            inCpu84Gpu74.heavyCompHint = true;
-            tb376fcA825EvalSmoothGovP14(&st24, &inCpu84Gpu74, 0u, 200u, &out24);
+            // CPU-only spike (cpu=80C, gpu=69C, pkg=80C)
+            auto inCpu80Gpu69 = mkIn(200000u, false, true, 50000u, false, 800, 690, 800);
+            inCpu80Gpu69.heavyCompHint = true;
+            tb376fcA825EvalSmoothGovP14(&st24, &inCpu80Gpu69, 0u, 200u, &out24);
             assert(out24.cpuSevereThermal && !out24.severeThermal && out24.thermalCapped);
             assert(out24.cpuTier == 1u && out24.tgtOpp == 8u && out24.tgtBw == 11u);
             const uint32_t pkCpuSev = tb376fcA825PackThermalCapState(
                 out24.thermalCapped, out24.cpuSevereThermal, out24.gpuThermalMid, out24.gpuThermalCapped, out24.severeThermal);
             assert((pkCpuSev & 0xffu) == 2u && ((pkCpuSev >> 8) & 0xffu) == 2u && ((pkCpuSev >> 16) & 0xffu) == 0u);
 
-            // Hysteresis hold at cpu=80 C, gpu=74 C, pkg=80 C (still > 78 C clear) -> OPP 8 / BW 11, NOT OPP 3!
-            auto inCpu80Hold = mkIn(200020u, false, true, 50000u, false, 800, 740, 800);
-            inCpu80Hold.heavyCompHint = true;
-            tb376fcA825EvalSmoothGovP14(&st24, &inCpu80Hold, 0u, 200u, &out24);
+            // Hysteresis hold at cpu=76 C, gpu=69 C, pkg=76 C (still > 74 C clear) -> OPP 8 / BW 11, NOT OPP 3!
+            auto inCpu76Hold = mkIn(200020u, false, true, 50000u, false, 760, 690, 760);
+            inCpu76Hold.heavyCompHint = true;
+            tb376fcA825EvalSmoothGovP14(&st24, &inCpu76Hold, 0u, 200u, &out24);
             assert(out24.cpuSevereThermal && !out24.severeThermal);
             assert(out24.cpuTier == 1u && out24.tgtOpp == 8u && out24.tgtBw == 11u);
 
-            // cpu=84 C, gpu=80 C, pkg=84 C -> cpuSevere + gpuD >= 800 -> steps GPU to OPP 5 while retaining BW 11 + CPU t1!
-            auto inCpu84Gpu80 = mkIn(200040u, false, true, 50000u, false, 840, 800, 840);
-            inCpu84Gpu80.heavyCompHint = true;
-            tb376fcA825EvalSmoothGovP14(&st24, &inCpu84Gpu80, 0u, 200u, &out24);
-            assert(out24.cpuSevereThermal && !out24.severeThermal && out24.gpuThermalMid && !out24.gpuThermalCapped);
-            assert(out24.cpuTier == 1u && out24.tgtOpp == 5u && out24.tgtBw == 11u);
+            // cpu=80 C, gpu=75 C, pkg=80 C -> cpuSevere + gpuD >= 740 -> stair-steps GPU to OPP 7 (873 MHz, BW 11) + CPU t1!
+            auto inCpu80Gpu75 = mkIn(200040u, false, true, 50000u, false, 800, 750, 800);
+            inCpu80Gpu75.heavyCompHint = true;
+            tb376fcA825EvalSmoothGovP14(&st24, &inCpu80Gpu75, 0u, 200u, &out24);
+            assert(out24.cpuSevereThermal && !out24.severeThermal && out24.gpuThermalMid &&
+                   out24.gpuThermalStep7 && !out24.gpuThermalCapped);
+            assert(out24.cpuTier == 1u && out24.tgtOpp == 7u && out24.tgtBw == 11u);
             const uint32_t pkCpuSevWarm = tb376fcA825PackThermalCapState(
-                out24.thermalCapped, out24.cpuSevereThermal, out24.gpuThermalMid, out24.gpuThermalCapped, out24.severeThermal);
-            assert((pkCpuSevWarm & 0xffu) == 2u && ((pkCpuSevWarm >> 8) & 0xffu) == 2u && ((pkCpuSevWarm >> 16) & 0xffu) == 1u);
+                out24.thermalCapped, out24.cpuSevereThermal, out24.gpuThermalMid || out24.gpuThermalStep7,
+                out24.gpuThermalCapped, out24.severeThermal, out24.gpuThermalCeilOpp);
+            assert((pkCpuSevWarm & 0xffu) == 2u && ((pkCpuSevWarm >> 8) & 0xffu) == 2u &&
+                   ((pkCpuSevWarm >> 16) & 0xffu) == 1u && tb376fcA825ThermalCapOppCeil(pkCpuSevWarm) == 7u);
 
-            // Clear cpuSevere at cpu=78 C (gpu=74 C -> clears gpuThermalMid too -> OPP 10 / BW 11!)
-            auto inCpu78Clr = mkIn(200060u, false, true, 50000u, false, 780, 740, 780);
-            inCpu78Clr.heavyCompHint = true;
-            tb376fcA825EvalSmoothGovP14(&st24, &inCpu78Clr, 0u, 200u, &out24);
+            // Clear cpuSevere at cpu=74 C (gpu=69 C -> clears gpuThermalMid & gpuThermalStep7 too -> OPP 10 / BW 11!)
+            auto inCpu74Clr = mkIn(200060u, false, true, 50000u, false, 740, 690, 740);
+            inCpu74Clr.heavyCompHint = true;
+            tb376fcA825EvalSmoothGovP14(&st24, &inCpu74Clr, 0u, 200u, &out24);
             assert(!out24.cpuSevereThermal && !out24.severeThermal && out24.thermalCapped);
             assert(out24.cpuTier == 1u && out24.tgtOpp == 10u && out24.tgtBw == 11u);
 
-            // gpu=83 C, cpu=75 C, pkg=83 C -> gpuSevere -> hard-caps GPU to OPP 3 / BW 6 + CPU t1 (< 85 C safety!)
-            auto inGpu83Sev = mkIn(200080u, true, true, 50000u, true, 750, 830, 830);
-            inGpu83Sev.heavyCompHint = true;
-            tb376fcA825EvalSmoothGovP14(&st24, &inGpu83Sev, 0u, 200u, &out24);
+            // gpu=79 C, cpu=70 C, pkg=79 C -> gpuSevere -> hard-caps GPU to OPP 3 / BW 6 + CPU t1!
+            auto inGpu79Sev = mkIn(200080u, true, true, 50000u, true, 700, 790, 790);
+            inGpu79Sev.heavyCompHint = true;
+            tb376fcA825EvalSmoothGovP14(&st24, &inGpu79Sev, 0u, 200u, &out24);
             assert(out24.severeThermal && !out24.cpuSevereThermal && !out24.thermalCapped);
             assert(out24.cpuTier == 1u && out24.tgtOpp == 3u && out24.tgtBw == 6u);
             const uint32_t pkGpuSev = tb376fcA825PackThermalCapState(
                 out24.thermalCapped, out24.cpuSevereThermal, out24.gpuThermalMid, out24.gpuThermalCapped, out24.severeThermal);
             assert((pkGpuSev & 0xffu) == 2u && ((pkGpuSev >> 8) & 0xffu) == 0u && ((pkGpuSev >> 16) & 0xffu) == 3u);
 
-            // gpu cools to 78 C while cpu=80 C, pkg=80 C -> gpuSevere clears cleanly (pkgD == cpuD)!
-            auto inGpu78ClrCpu80 = mkIn(200100u, false, true, 50000u, false, 800, 780, 800);
-            inGpu78ClrCpu80.heavyCompHint = true;
-            tb376fcA825EvalSmoothGovP14(&st24, &inGpu78ClrCpu80, 0u, 200u, &out24);
-            assert(!out24.severeThermal && !out24.cpuSevereThermal && out24.thermalCapped && out24.gpuThermalMid);
-            assert(out24.cpuTier == 1u && out24.tgtOpp == 8u && out24.tgtBw == 11u);
+            // gpu cools to 73 C while cpu=75 C, pkg=75 C -> gpuSevere clears cleanly to OPP 7 (73 > 72 C step7 clear)!
+            auto inGpu73ClrCpu75 = mkIn(200100u, false, true, 50000u, false, 750, 730, 750);
+            inGpu73ClrCpu75.heavyCompHint = true;
+            tb376fcA825EvalSmoothGovP14(&st24, &inGpu73ClrCpu75, 0u, 200u, &out24);
+            assert(!out24.severeThermal && !out24.cpuSevereThermal && out24.thermalCapped &&
+                   out24.gpuThermalMid && out24.gpuThermalStep7);
+            assert(out24.cpuTier == 1u && out24.tgtOpp == 7u && out24.tgtBw == 11u);
         }
     }
 }
@@ -1899,14 +1939,14 @@ void testMode2BWarmWakeSecureExitAndAoFence() {
         tb376fcA825EvalSmoothGovP14(&st, &inPost, 0u, 200u, &out);
         assert(out.tgtOpp == 1u && out.tgtBw == 3u && out.cpuTier == 0u);
 
-        // Thermal envelope allows wake-boost OPP 10 at 80 C pkg (gpu<78C), strictly caps at 82 C pkg (-> OPP 8/BW 11) & 83 C severe (-> OPP 3, t1)
-        auto inWarm80 = mkWake(2980u, true, 750, 750, 800);
-        tb376fcA825EvalSmoothGovP14(&st, &inWarm80, 0u, 200u, &out);
+        // Thermal envelope allows wake-boost OPP 10 at 75 C pkg (gpu<73C), strictly caps at 77 C pkg (-> OPP 8/BW 11) & 79 C severe (-> OPP 3, t1)
+        auto inWarm75 = mkWake(2980u, true, 700, 700, 750);
+        tb376fcA825EvalSmoothGovP14(&st, &inWarm75, 0u, 200u, &out);
         assert(out.tgtOpp == 10u && out.tgtBw == 11u);
-        auto inHot = mkWake(3000u, true, 750, 750, 820);
+        auto inHot = mkWake(3000u, true, 700, 700, 770);
         tb376fcA825EvalSmoothGovP14(&st, &inHot, 0u, 200u, &out);
         assert(out.tgtOpp == 8u && out.tgtBw == 11u);
-        auto inSev = mkWake(3020u, true, 800, 790, 830);
+        auto inSev = mkWake(3020u, true, 750, 740, 790);
         tb376fcA825EvalSmoothGovP14(&st, &inSev, 0u, 200u, &out);
         assert(out.severeThermal && out.tgtOpp == 3u && out.tgtBw == 6u && out.cpuTier == 1u);
 
@@ -3367,33 +3407,41 @@ void testCamPaceAndTier2Bw11() {
             return in;
         };
 
-        // Sustained 5 ticks at gpu=81 C (heavy FaceTime compositor) -> MUST hold OPP 5 / BW 11 every single tick!
+        // Sustained 5 ticks at gpu=76 C (heavy FaceTime compositor) -> MUST hold OPP 6 / BW 11 every single tick!
         for (uint64_t tick = 0u; tick < 5u; ++tick) {
-            const auto in = mk(1000u + tick * 20u, 24000u, true, 790, 810, 810);
+            const auto in = mk(1000u + tick * 20u, 24000u, true, 740, 760, 760);
             tb376fcA825EvalSmoothGovP14(&st, &in, 0u, 200u, &out);
-            assert(out.gpuThermalCapped && !out.severeThermal);
-            assert(out.tgtOpp == 5u && out.tgtBw == 11u && out.cpuTier == 2u);
+            assert(out.gpuThermalCapped && !out.gpuThermalStep5 && !out.severeThermal);
+            assert(out.tgtOpp == 6u && out.tgtBw == 11u && out.cpuTier == 2u);
         }
 
-        // Light frame at gpu=81 C -> drops cleanly to cool OPP 5 / BW 7 (no wasted DDR power when light!)
+        // Transient light tick at gpu=76 C holds steady OPP 6 / BW 11 (zero HFI vote storm),
+        // then sustained light frames (rollingBusyUs decay + 550 ms hold) drop cleanly
+        // to cool OPP 5 / BW 7 (no wasted DDR power!).
         {
-            const auto inLight = mk(1100u, 1500u, false, 790, 810, 810);
+            const auto inLight = mk(1100u, 1500u, false, 740, 760, 760);
             tb376fcA825EvalSmoothGovP14(&st, &inLight, 0u, 200u, &out);
+            assert(out.gpuThermalCapped && !out.severeThermal);
+            assert(out.tgtOpp == 6u && out.tgtBw == 11u);
+            for (uint64_t step = 1u; step <= 80u; ++step) {
+                const auto inSustLight = mk(1100u + step * 20u, 1500u, false, 740, 760, 760);
+                tb376fcA825EvalSmoothGovP14(&st, &inSustLight, 0u, 200u, &out);
+            }
             assert(out.gpuThermalCapped && !out.severeThermal);
             assert(out.tgtOpp == 5u && out.tgtBw == 7u);
         }
 
-        // cpu=84 C, gpu=80 C, pkg=84 C (fg ft2 exact temps!) -> OPP 5 / BW 11 + CPU t1!
+        // cpu=80 C, gpu=75 C, pkg=80 C -> OPP 7 (873 MHz) / BW 11 + CPU t1; gpu=79 C -> OPP 3 / BW 6!
         {
             Tb376fcA825SmoothGovState stFt{};
             for (uint64_t tick = 0u; tick < 3u; ++tick) {
-                const auto inFt = mk(2000u + tick * 20u, 24000u, true, 840, 800, 840);
+                const auto inFt = mk(2000u + tick * 20u, 24000u, true, 800, 750, 800);
                 tb376fcA825EvalSmoothGovP14(&stFt, &inFt, 0u, 200u, &out);
-                assert(out.cpuSevereThermal && !out.severeThermal);
-                assert(out.tgtOpp == 5u && out.tgtBw == 11u && out.cpuTier == 1u);
+                assert(out.cpuSevereThermal && out.gpuThermalStep7 && !out.severeThermal);
+                assert(out.tgtOpp == 7u && out.tgtBw == 11u && out.cpuTier == 1u);
             }
-            // Hard <85 C safety envelope: gpu=83 C MUST still hard-cap to OPP 3 / BW 6 + CPU t1!
-            const auto inSev = mk(2060u, 24000u, true, 780, 830, 830);
+            // Balanced hard severe envelope: gpu=79 C MUST hard-cap to OPP 3 / BW 6 + CPU t1!
+            const auto inSev = mk(2060u, 24000u, true, 730, 790, 790);
             tb376fcA825EvalSmoothGovP14(&stFt, &inSev, 0u, 200u, &out);
             assert(out.severeThermal && out.tgtOpp == 3u && out.tgtBw == 6u && out.cpuTier == 1u);
         }
@@ -3474,21 +3522,23 @@ void testTouchActiveIdGuard() {
     uint32_t lastSeq = 10u;
     uint32_t ifpcIdleMs = 0u;
 
-    // Touch down + stationary hold keeps OPP 5 and OOB_GPU=1
+    // Touch down + stationary hold at cool temps climbs to balanced OPP 8 / BW 11 and holds OOB_GPU=1
     step(1000u, 12u, lastSeq, 1u, downIds, ifpcIdleMs, 20u);
-    assert(govOut.tgtOpp == 5u && ifpc.oobHeld == 1u);
+    assert(govOut.tgtOpp == 8u && govOut.tgtBw == 11u && ifpc.oobHeld == 1u);
     step(1020u, 12u, lastSeq, 1u, downIds, ifpcIdleMs, 20u);
-    assert(govOut.tgtOpp == 5u && ifpc.oobHeld == 1u);
+    assert(govOut.tgtOpp == 8u && govOut.tgtBw == 11u && ifpc.oobHeld == 1u);
 
     // Novatek finger-up: seq advances to 14, rawCount stays 1, ids[0] becomes 0
     step(1040u, 14u, lastSeq, 1u, liftedIds, ifpcIdleMs, 20u);
-    assert(govOut.tgtOpp == 5u && ifpcIdleMs == 0u);  // lift-edge tick stays active
+    assert(govOut.tgtOpp == 8u && ifpcIdleMs == 0u);  // lift-edge tick stays active
 
-    // Subsequent awake idle ticks with stale native_touch_count == 1, ids[0] == 0
+    // Subsequent awake idle ticks with stale native_touch_count == 1, ids[0] == 0:
+    // transitions down cleanly at 250..499 ms (OPP 8 / BW 9), cools unconditionally to OPP 1 / BW 3
+    // at >= 500 ms, and releases OOB_GPU after awake IFPC grace!
     for (uint32_t t = 1060u; t <= 1300u; t += 20u) {
         step(t, 14u, lastSeq, 1u, liftedIds, ifpcIdleMs, 20u);
     }
-    assert(govOut.tgtOpp == 3u && govOut.tgtBw == 6u && ifpc.oobHeld == 1u);
+    assert(govOut.tgtOpp == 8u && govOut.tgtBw == 9u && ifpc.oobHeld == 1u);
 
     for (uint32_t t = 1320u; t <= 1560u; t += 20u) {
         step(t, 14u, lastSeq, 1u, liftedIds, ifpcIdleMs, 20u);
@@ -3500,9 +3550,9 @@ void testTouchActiveIdGuard() {
     }
     assert(ifpc.oobHeld == 0u && !hw.atomicOobHeld && ifpc.oobReleaseCount == 1u);
 
-    // Next touch-down wakes GPU immediately and boosts back to OPP 5
+    // Next touch-down wakes GPU immediately and boosts back to OPP 8 / BW 11
     step(2620u, 16u, lastSeq, 1u, downIds, ifpcIdleMs, 20u);
-    assert(ifpc.oobHeld == 1u && hw.atomicOobHeld && govOut.tgtOpp == 5u && ifpcIdleMs == 0u);
+    assert(ifpc.oobHeld == 1u && hw.atomicOobHeld && govOut.tgtOpp == 8u && govOut.tgtBw == 11u && ifpcIdleMs == 0u);
 }
 
 void testAppExecCpuLaunchBoost() {
@@ -3617,19 +3667,19 @@ void testMetal120HzTuning() {
     assert(tb376fcA825BgRetireFeedsDcvs(15779u));
     assert(tb376fcA825BgRetireFeedsDcvs(204677u));
 
-    // Submit-time DCVS wake predicate
-    assert(tb376fcA825ShouldWakeDcvsOnSubmit(1u, 2u, 0u, false, false));
-    assert(tb376fcA825ShouldWakeDcvsOnSubmit(5u, 0u, 0u, false, false));
-    assert(tb376fcA825ShouldWakeDcvsOnSubmit(5u, 2u, 0u, true, false));
-    assert(tb376fcA825ShouldWakeDcvsOnSubmit(8u, 2u, 0u, true, false));
-    assert(!tb376fcA825ShouldWakeDcvsOnSubmit(10u, 2u, 0u, true, false));
-    assert(tb376fcA825ShouldWakeDcvsOnSubmit(5u, 2u, 0u, false, true));
-    assert(!tb376fcA825ShouldWakeDcvsOnSubmit(8u, 2u, 0u, false, true));
-    assert(tb376fcA825ShouldWakeDcvsOnSubmit(5u, 2u, 3001u, false, false));
-    assert(!tb376fcA825ShouldWakeDcvsOnSubmit(5u, 2u, 3000u, false, false));
-    assert(tb376fcA825ShouldWakeDcvsOnSubmit(8u, 2u, 4401u, false, false));
-    assert(tb376fcA825ShouldWakeDcvsOnSubmit(10u, 2u, 5601u, false, false));
-    assert(!tb376fcA825ShouldWakeDcvsOnSubmit(11u, 2u, 9000u, true, true));
+    // Submit-time DCVS wake predicate (unified 120 Hz budget + touch + thermal ceiling)
+    assert(tb376fcA825ShouldWakeDcvsOnSubmit(1u, 2u, 0u, 0u, false, false, false, 11u));
+    assert(tb376fcA825ShouldWakeDcvsOnSubmit(5u, 0u, 0u, 0u, false, false, false, 11u));
+    assert(tb376fcA825ShouldWakeDcvsOnSubmit(5u, 2u, 0u, 0u, true, false, false, 11u));
+    assert(tb376fcA825ShouldWakeDcvsOnSubmit(8u, 2u, 0u, 0u, true, false, false, 11u));
+    assert(!tb376fcA825ShouldWakeDcvsOnSubmit(10u, 2u, 0u, 0u, true, false, false, 11u));
+    assert(tb376fcA825ShouldWakeDcvsOnSubmit(5u, 2u, 0u, 0u, false, true, false, 11u));
+    assert(!tb376fcA825ShouldWakeDcvsOnSubmit(8u, 2u, 0u, 0u, false, true, false, 11u));
+    assert(tb376fcA825ShouldWakeDcvsOnSubmit(5u, 2u, 2201u, 0u, false, false, false, 11u));
+    assert(!tb376fcA825ShouldWakeDcvsOnSubmit(5u, 2u, 2200u, 0u, false, false, false, 11u));
+    assert(tb376fcA825ShouldWakeDcvsOnSubmit(8u, 2u, 3201u, 0u, false, false, false, 11u));
+    assert(tb376fcA825ShouldWakeDcvsOnSubmit(10u, 2u, 5401u, 0u, false, false, false, 11u));
+    assert(!tb376fcA825ShouldWakeDcvsOnSubmit(11u, 2u, 9000u, 9000u, true, true, true, 11u));
 
     // 2. Anti-oscillation holdRefreshUs & OPP 8 + BW 11 pairing for 120 Hz Metal workloads
     {
@@ -3650,37 +3700,37 @@ void testMetal120HzTuning() {
             return in;
         };
 
-        // 2a. Mid-tier active frame (>3000 us) jumps to OPP 8 / BW 11 (LPDDR5X-8533), NOT BW 9!
+    // 2a. Mid-tier active frame (>3000 us) jumps to OPP 8 / BW 11 (LPDDR5X-8533), NOT BW 9!
         Tb376fcA825SmoothGovState st{};
         st.curOpp = 5u;
         st.curBw = 7u;
         st.lastTickNs = 10000ull * kMs;
         Tb376fcA825SmoothGovOutput out{};
-        auto inMid = mkIn(10020u, false, true, 3200u, false, 680, 640, 690);
+        auto inMid = mkIn(10020u, false, true, 3200u, false, 640, 620, 660);
         tb376fcA825EvalSmoothGovP14(&st, &inMid, 0u, 200u, &out);
         assert(out.tgtOpp == 8u && out.tgtBw == 11u);
 
-        // 2b. Ramp to OPP 11 on >5600 us frame, then sustain 2.4 s of 3.6 ms frames at OPP 11:
+        // 2b. Ramp to OPP 11 on >5400 us frame, then sustain 2.4 s of 3.6 ms frames at OPP 11:
         //     ZERO bang-bang step-downs to OPP 5/BW 7!
-        auto inPeak = mkIn(10040u, true, true, 6000u, true, 700, 660, 710);
+        auto inPeak = mkIn(10040u, true, true, 6000u, true, 650, 640, 670);
         tb376fcA825EvalSmoothGovP14(&st, &inPeak, 0u, 200u, &out);
         assert(out.tgtOpp == 11u && out.tgtBw == 11u);
         uint64_t tMs = 10040u;
         for (uint32_t i = 0u; i < 120u; ++i) {
             tMs += 20u;
-            auto inSust = mkIn(tMs, false, true, 3600u, false, 700, 660, 710);
+            auto inSust = mkIn(tMs, false, true, 3600u, false, 650, 640, 670);
             tb376fcA825EvalSmoothGovP14(&st, &inSust, 0u, 200u, &out);
             assert(out.tgtOpp == 11u && out.tgtBw == 11u);
             assert(st.heavyHoldMs == kA825GovHeavyHoldMs);
         }
 
-        // 2c. Load drops to light 2.0 ms frames: holds OPP 11 for 800 ms, steps to OPP 8 / BW 11
-        //     for 400 ms, then steps cleanly to OPP 5 / BW 7.
+        // 2c. Load drops to light 1.5 ms frames: holds OPP 11 for 550 ms, steps to OPP 8 / BW 11
+        //     for 200 ms, then steps cleanly to OPP 5 / BW 7.
         bool sawStepToOpp8Bw11 = false;
         bool sawStepToOpp5Bw7 = false;
-        for (uint32_t i = 0u; i < 80u; ++i) {
+        for (uint32_t i = 0u; i < 90u; ++i) {
             tMs += 20u;
-            auto inLight = mkIn(tMs, false, true, 2000u, false, 660, 620, 670);
+            auto inLight = mkIn(tMs, false, true, 1500u, false, 640, 610, 650);
             tb376fcA825EvalSmoothGovP14(&st, &inLight, 0u, 200u, &out);
             if (out.tgtOpp == 8u) {
                 assert(out.tgtBw == 11u);
@@ -3699,10 +3749,10 @@ void testMetal120HzTuning() {
         tb376fcA825EvalSmoothGovP14(&st, &inIdle, 0u, 200u, &out);
         assert(out.tgtOpp == 1u && out.tgtBw == 3u && out.cpuTier == 0u && st.heavyHoldMs == 0u);
 
-        // 2e. Thermal safety invariant (<85 C hard envelope) holds even under sustained heavy Metal!
+        // 2e. Thermal safety invariant holds even under sustained heavy Metal!
         tMs += 20u;
-        auto inHot83 = mkIn(tMs, true, true, 15000u, true, 800, 830, 830);
-        tb376fcA825EvalSmoothGovP14(&st, &inHot83, 0u, 200u, &out);
+        auto inHot79 = mkIn(tMs, true, true, 15000u, true, 760, 790, 790);
+        tb376fcA825EvalSmoothGovP14(&st, &inHot79, 0u, 200u, &out);
         assert(out.severeThermal && out.tgtOpp == 3u && out.tgtBw == 6u && out.cpuTier == 1u);
     }
 
@@ -3965,6 +4015,362 @@ void testDcvsAndWatchZeroHzS2IdlePark() {
     }
 }
 
+static void testGpuDcvsResponsiveness() {
+    constexpr uint64_t kMs = 1000000ull;
+
+    // 1. Frame busy normalization (pure integer math, boundary & saturation safety)
+    assert(tb376fcA825CalcFrameBusyUs(0u, 8u) == 0u);
+    assert(tb376fcA825CalcFrameBusyUs(5980u, 8u) == 6228u);   // SpringBoard 2.88ms + backboardd 3.10ms in 8ms tick -> >65% budget
+    assert(tb376fcA825CalcFrameBusyUs(8890u, 8u) == 9260u);   // 8.89ms combined in 8ms tick -> saturates >100% budget
+    assert(tb376fcA825CalcFrameBusyUs(4000u, 16u) == 2083u);  // Two light 2ms frames across 16ms -> ~25% busy (no false OPP 11)
+    assert(tb376fcA825CalcFrameBusyUs(5000u, 0u) == 5208u);   // dtMs=0 clamped to 8ms (no div-by-zero / no spike inflation)
+    assert(tb376fcA825CalcFrameBusyUs(0xFFFFFFFFu, 8u) == 1000000u);
+
+    // 2. Thermal cap OPP ceiling decoder & submit/retire wake gating
+    assert(tb376fcA825ThermalCapOppCeil(0u) == 11u);
+    assert(tb376fcA825ThermalCapOppCeil(tb376fcA825PackThermalCapState(true, false, false, false, false)) == 11u);
+    assert(tb376fcA825ThermalCapOppCeil(tb376fcA825PackThermalCapState(false, false, true, false, false)) == 8u);
+    assert(tb376fcA825ThermalCapOppCeil(tb376fcA825PackThermalCapState(false, true, false, false, false)) == 8u);
+    assert(tb376fcA825ThermalCapOppCeil(tb376fcA825PackThermalCapState(false, false, true, false, false, 7u)) == 7u);
+    assert(tb376fcA825ThermalCapOppCeil(tb376fcA825PackThermalCapState(false, false, true, true, false)) == 6u);
+    assert(tb376fcA825ThermalCapOppCeil(tb376fcA825PackThermalCapState(false, false, true, true, false, 5u)) == 5u);
+    assert(tb376fcA825ThermalCapOppCeil(tb376fcA825PackThermalCapState(false, false, true, true, true)) == 3u);
+
+    // Wakes immediately on touch (<OPP 8), heavyHint (<OPP 10), or multi-submit budget (>5400 us -> OPP 11)
+    assert(tb376fcA825ShouldWakeDcvsOnSubmit(5u, 2u, 0u, 0u, false, false, true, 11u));
+    assert(!tb376fcA825ShouldWakeDcvsOnSubmit(8u, 2u, 0u, 0u, false, false, true, 11u));
+    assert(tb376fcA825ShouldWakeDcvsOnSubmit(8u, 2u, 0u, 0u, true, false, true, 11u));
+    assert(!tb376fcA825ShouldWakeDcvsOnSubmit(10u, 2u, 0u, 0u, false, false, true, 11u));
+    assert(tb376fcA825ShouldWakeDcvsOnSubmit(10u, 2u, 3000u, 5500u, false, false, false, 11u));
+    assert(tb376fcA825ShouldWakeDcvsOnRetire(10u, 3100u, 5980u, 11u));
+    // Thermally capped at OPP 8 -> does NOT spam wakes trying to reach OPP 10/11
+    assert(!tb376fcA825ShouldWakeDcvsOnSubmit(8u, 2u, 6000u, 9000u, true, true, true, 8u));
+    assert(!tb376fcA825ShouldWakeDcvsOnRetire(8u, 6000u, 9000u, 8u));
+    // Thermally capped at OPP 8 while currently at OPP 5 -> still wakes to climb 5 -> 8
+    assert(tb376fcA825ShouldWakeDcvsOnSubmit(5u, 2u, 0u, 0u, false, false, true, 8u));
+
+    auto mkIn = [](uint64_t ms, bool touch, bool busy, uint32_t maxUs, uint32_t sumUs,
+                   bool heavy, int32_t cD, int32_t gD, int32_t pD) {
+        Tb376fcA825SmoothGovInput in{};
+        in.nowNs = ms * kMs;
+        in.touchActive = touch;
+        in.gpuBusy = busy;
+        in.recentGpuUs = maxUs;
+        in.recentGpuSumUs = sumUs;
+        in.heavyCompHint = heavy;
+        in.tsensValid = true;
+        in.tsensCpuDeciC = cD;
+        in.tsensGpuDeciC = gD;
+        in.tsensMaxDeciC = pD;
+        in.idleOppFloor = 1u;
+        in.idleBwFloor = 3u;
+        return in;
+    };
+
+    // 3. Cool touch-down from OPP 5 climbs directly to balanced OPP 8 (937 MHz) / BW 11
+    {
+        Tb376fcA825SmoothGovState st{};
+        st.curOpp = 5u;
+        st.curBw = 7u;
+        st.lastTickNs = 10000ull * kMs;
+        Tb376fcA825SmoothGovOutput out{};
+        auto in = mkIn(10008u, true, false, 0u, 0u, false, 450, 350, 450);
+        tb376fcA825EvalSmoothGovP14(&st, &in, 0u, 200u, &out);
+        assert(out.tgtOpp == 8u && out.tgtBw == 11u && out.cpuTier == 2u);
+    }
+
+    // 4. Cool interactive touch scrolling: steady balanced OPP 8 (937 MHz, BW 11),
+    //    multi-submit budget ramp to OPP 11, graceful 11 -> 8 decay on light touch,
+    //    and 250 ms post-lift gesture inertia hold before clean idle step-down!
+    {
+        Tb376fcA825SmoothGovState st{};
+        st.curOpp = 1u;
+        st.curBw = 3u;
+        st.lastTickNs = 20000ull * kMs;
+        Tb376fcA825SmoothGovOutput out{};
+        uint64_t tMs = 20000u;
+
+        // 4a. Finger down from cold idle OPP 1 -> immediate OPP 8 / BW 11 before frame 1 submits
+        tMs += 8u;
+        auto inTouch = mkIn(tMs, true, false, 0u, 0u, false, 480, 340, 480);
+        tb376fcA825EvalSmoothGovP14(&st, &inTouch, 0u, 200u, &out);
+        assert(out.tgtOpp == 8u && out.tgtBw == 11u && out.cpuTier == 2u);
+
+        // 4b. 3 seconds of light 2.1 ms active touch scrolling -> steady OPP 8 / BW 11 (zero sawtooth!)
+        for (uint32_t i = 0u; i < 375u; ++i) {
+            tMs += 8u;
+            auto inScroll = mkIn(tMs, true, true, 2100u, 2100u, false, 560, 500, 560);
+            tb376fcA825EvalSmoothGovP14(&st, &inScroll, 0u, 200u, &out);
+            assert(out.tgtOpp == 8u && out.tgtBw == 11u);
+        }
+
+        // 4c. Multi-submit swipe frame: app 2.88 ms + compositor 3.10 ms = 5.98 ms (>65% of 8.33 ms)
+        //     ramps immediately to OPP 11 / BW 11 even though max single submit is 3.10 ms!
+        tMs += 8u;
+        auto inSwipe = mkIn(tMs, true, true, 3100u, 5980u, false, 620, 580, 620);
+        tb376fcA825EvalSmoothGovP14(&st, &inSwipe, 0u, 200u, &out);
+        assert(out.tgtOpp == 11u && out.tgtBw == 11u);
+
+        // 4d. Load returns to light 1.5 ms while still touching -> after 550 ms hold decays cleanly
+        //     from OPP 11 -> OPP 8 / BW 11 (cool interactive touch floor, zero OPP 5 drops!)
+        bool steppedToOpp8 = false;
+        for (uint32_t i = 0u; i < 120u; ++i) {
+            tMs += 8u;
+            auto inLightTouch = mkIn(tMs, true, true, 1500u, 1500u, false, 600, 560, 600);
+            tb376fcA825EvalSmoothGovP14(&st, &inLightTouch, 0u, 200u, &out);
+            assert(out.tgtOpp >= 8u && out.tgtBw == 11u);
+            if (out.tgtOpp == 8u) steppedToOpp8 = true;
+        }
+        assert(steppedToOpp8 && out.tgtOpp == 8u && out.tgtBw == 11u);
+
+        // 4e. Finger lifts during momentum deceleration: holds OPP 8 / BW 11 across 250 ms inertia
+        for (uint32_t i = 0u; i < 30u; ++i) {
+            tMs += 8u;
+            auto inDecel = mkIn(tMs, false, true, 1800u, 1800u, false, 580, 540, 580);
+            tb376fcA825EvalSmoothGovP14(&st, &inDecel, 0u, 200u, &out);
+            assert(out.tgtOpp == 8u && out.tgtBw == 11u);
+        }
+
+        // 4f. Animation stops completely -> >= 500 ms idle drops unconditionally to OPP 1 / BW 3 / CPU t0!
+        for (uint32_t i = 0u; i < 30u; ++i) {
+            tMs += 20u;
+            auto inIdle = mkIn(tMs, false, false, 0u, 0u, false, 520, 480, 520);
+            tb376fcA825EvalSmoothGovP14(&st, &inIdle, 0u, 200u, &out);
+        }
+        assert(out.tgtOpp == 1u && out.tgtBw == 3u && out.cpuTier == 0u);
+        assert(st.heavyHoldMs == 0u && st.touchGpuHoldMs == 0u && st.rollingBusyUs == 0u);
+    }
+
+    // 5. Balanced thermal ceilings 100% preserved (69/75C, 73/77C, 74.5C, 76C, 77.5C, 79C)
+    //    AND zero 125 Hz BW 11 <-> BW 7 HFI vote storm when thermally capped!
+    {
+        Tb376fcA825SmoothGovState st{};
+        st.curOpp = 10u;
+        st.curBw = 11u;
+        st.lastTickNs = 50000ull * kMs;
+        Tb376fcA825SmoothGovOutput out{};
+        uint64_t tMs = 50000u;
+
+        // 5a. gpu=69.0 C blocks OPP 11 -> holds OPP 10 / BW 11 even with 9 ms touch frame
+        tMs += 8u;
+        auto inGpu69 = mkIn(tMs, true, true, 9000u, 9000u, true, 650, 690, 690);
+        tb376fcA825EvalSmoothGovP14(&st, &inGpu69, 0u, 200u, &out);
+        assert(out.tgtOpp == 10u && out.tgtBw == 11u);
+
+        // 5b. pkg=75.0 C blocks OPP 11 -> holds OPP 10 / BW 11
+        tMs += 8u;
+        auto inPkg75 = mkIn(tMs, true, true, 9000u, 9000u, true, 730, 670, 750);
+        tb376fcA825EvalSmoothGovP14(&st, &inPkg75, 0u, 200u, &out);
+        assert(out.tgtOpp == 10u && out.tgtBw == 11u);
+
+        // 5c. gpu=73.0 C trips gpuThermalMid -> hard-clamps <= OPP 8 / BW 11 even on active touch,
+        //     and sustained 2 s of light 1.8 ms active-touch frames HOLD OPP 8 / BW 11 (never dip to OPP 5)!
+        tMs += 8u;
+        auto inGpu73 = mkIn(tMs, true, true, 9000u, 9000u, true, 700, 730, 730);
+        tb376fcA825EvalSmoothGovP14(&st, &inGpu73, 0u, 200u, &out);
+        assert(out.gpuThermalMid && out.tgtOpp == 8u && out.tgtBw == 11u);
+        for (uint32_t i = 0u; i < 250u; ++i) {
+            tMs += 8u;
+            auto inWarmTouch = mkIn(tMs, true, true, 1800u, 1800u, false, 700, 720, 725);
+            tb376fcA825EvalSmoothGovP14(&st, &inWarmTouch, 0u, 200u, &out);
+            assert(out.gpuThermalMid && !out.gpuThermalCapped && out.tgtOpp == 8u && out.tgtBw == 11u);
+        }
+
+        // 5d. gpu=74.5 C -> OPP 7, gpu=76.0 C -> OPP 6 / BW 11, AND alternating heavy/mid-frame
+        //     8 ms ticks keep steady OPP 6 / BW 11 (ZERO 125 Hz BW 11 <-> BW 7 HFI vote storm!),
+        //     followed by gpu=77.5 C -> OPP 5 pre-severe cushion before 79.0 C -> OPP 3!
+        tMs += 8u;
+        auto inGpu745 = mkIn(tMs, true, true, 9000u, 9000u, true, 720, 745, 745);
+        tb376fcA825EvalSmoothGovP14(&st, &inGpu745, 0u, 200u, &out);
+        assert(out.gpuThermalStep7 && !out.gpuThermalCapped && out.tgtOpp == 7u && out.tgtBw == 11u);
+
+        tMs += 8u;
+        auto inGpu76 = mkIn(tMs, true, true, 9000u, 9000u, true, 740, 760, 760);
+        tb376fcA825EvalSmoothGovP14(&st, &inGpu76, 0u, 200u, &out);
+        assert(out.gpuThermalCapped && !out.gpuThermalStep5 && out.tgtOpp == 6u && out.tgtBw == 11u);
+        uint32_t bwFlips = 0u;
+        uint32_t prevBw = out.tgtBw;
+        for (uint32_t i = 0u; i < 60u; ++i) {
+            tMs += 8u;
+            const bool retireTick = ((i & 1u) == 0u);
+            auto inCapTick = mkIn(tMs, false, true, retireTick ? 7000u : 0u, retireTick ? 7000u : 0u,
+                                  retireTick, 740, 745, 750);
+            tb376fcA825EvalSmoothGovP14(&st, &inCapTick, 0u, 200u, &out);
+            assert(out.gpuThermalCapped && out.tgtOpp == 6u && out.tgtBw == 11u);
+            if (out.tgtBw != prevBw) bwFlips++;
+            prevBw = out.tgtBw;
+        }
+        assert(bwFlips == 0u);
+
+        tMs += 8u;
+        auto inGpu775 = mkIn(tMs, true, true, 9000u, 9000u, true, 740, 775, 775);
+        tb376fcA825EvalSmoothGovP14(&st, &inGpu775, 0u, 200u, &out);
+        assert(out.gpuThermalStep5 && !out.severeThermal && out.tgtOpp == 5u && out.tgtBw == 11u);
+
+        // 5e. gpu=79.0 C trips severeThermal -> hard-clamps GPU <= OPP 3 / BW 6 + CPU t1
+        tMs += 8u;
+        auto inSev79 = mkIn(tMs, true, true, 20000u, 20000u, true, 750, 790, 790);
+        tb376fcA825EvalSmoothGovP14(&st, &inSev79, 0u, 200u, &out);
+        assert(out.severeThermal && out.tgtOpp == 3u && out.tgtBw == 6u && out.cpuTier == 1u);
+
+        // 5f. S2Idle park overrides everything immediately (even with touch + heavy!)
+        tMs += 8u;
+        auto inS2 = mkIn(tMs, true, true, 20000u, 20000u, true, 500, 450, 500);
+        tb376fcA825EvalSmoothGovP14(&st, &inS2, 2u, 200u, &out);
+        assert(out.tgtOpp == 1u && out.tgtBw == 3u && out.cpuTier == 0u);
+        assert(st.heavyHoldMs == 0u && st.touchGpuHoldMs == 0u && st.rollingBusyUs == 0u);
+    }
+}
+
+void testScrubberTouchDeferralAndEmergencyWatermark() {
+    static_assert(kA825ScrubberThreadPriority == 20, "scrubber must run at XNU BASEPRI_UTILITY (20)");
+    static_assert(kA825ScrubberThreadPriority < 31 && kA825ScrubberThreadPriority > 4,
+                  "scrubber priority must be strictly below default/FG UI and above MAXPRI_THROTTLE");
+    static_assert(kA825ScrubTouchGraceNs == UINT64_C(500000000), "post-touch grace must be 500 ms");
+    static_assert(kA825ScrubEmergencyReservePages == 32768u, "emergency low watermark must be 128 MiB");
+    static_assert(kA825ScrubEmergencyCleanKiB == UINT64_C(131072), "emergency low watermark KiB");
+    static_assert(kA825ScrubActiveYieldMs == 2u, "active/busy batch yield must be 2 ms");
+
+    const uint64_t k128MiB = UINT64_C(128) << 10;
+    const uint64_t k512MiB = UINT64_C(512) << 10;
+    const uint64_t kBaseNs = UINT64_C(10000000000);  // 10 s
+
+    // 1. Active touch with healthy clean pool (>= 128 MiB) pauses overflow, Pass 1, and cold pre-zero.
+    {
+        const auto pExact = tb376fcA825PlanScrubAction(
+            /*isAsleep=*/false, /*touchActive=*/true, kBaseNs, kBaseNs,
+            k128MiB, k512MiB, /*hasOvf=*/true,
+            kA825ScrubSteadyReservePages, /*policyAllowCold=*/true, /*gpuBusy=*/true);
+        assert(pExact.touchRecent && pExact.deferForTouch && !pExact.emergencyTouchScrub);
+        assert(!pExact.allowOverflow && !pExact.allowUrgent && !pExact.allowColdPrezero);
+        assert(pExact.deferSleepMs == kA825ScrubTouchDeferSleepMs);
+
+        const auto pAbundant = tb376fcA825PlanScrubAction(
+            false, true, kBaseNs, kBaseNs,
+            k512MiB, k512MiB, false,
+            kA825ScrubSteadyReservePages, true, false);
+        assert(pAbundant.deferForTouch && !pAbundant.allowUrgent && !pAbundant.allowColdPrezero);
+        assert(pAbundant.deferSleepMs == kA825ScrubTouchDeferSleepMs);
+
+        // Pool already 100% clean + no overflow during touch -> defer with 0 ms (park indefinitely).
+        const auto pClean = tb376fcA825PlanScrubAction(
+            false, true, kBaseNs, kBaseNs,
+            k512MiB, 0ull, false,
+            kA825ScrubSteadyReservePages, true, true);
+        assert(pClean.deferForTouch && !pClean.allowUrgent && !pClean.allowColdPrezero);
+        assert(pClean.deferSleepMs == 0u);
+    }
+
+    // 2. Post-touch-up 500 ms grace window boundary and unsigned-safe timestamp handling.
+    {
+        const uint64_t t499 = kBaseNs + UINT64_C(499000000);
+        const auto p499 = tb376fcA825PlanScrubAction(
+            false, false, t499, kBaseNs,
+            k512MiB, k512MiB, false,
+            kA825ScrubSteadyReservePages, true, false);
+        assert(p499.touchRecent && p499.deferForTouch && !p499.allowUrgent && !p499.allowColdPrezero);
+        assert(p499.deferSleepMs == kA825ScrubTouchDeferSleepMs);
+
+        const uint64_t t500 = kBaseNs + UINT64_C(500000000);
+        const auto p500 = tb376fcA825PlanScrubAction(
+            false, false, t500, kBaseNs,
+            k512MiB, k512MiB, false,
+            kA825ScrubSteadyReservePages, true, false);
+        assert(!p500.touchRecent && !p500.deferForTouch);
+        assert(p500.allowOverflow && p500.allowUrgent && p500.allowColdPrezero);
+        assert(p500.urgentReservePages == kA825ScrubSteadyReservePages);
+        assert(p500.batchYieldMs == 0u && p500.coldSleepMs == kA825ScrubColdPrezeroSleepMs);
+        assert(p500.deferSleepMs == 0u);
+
+        // lastTouchNs == 0 or nowNs < lastTouchNs must never underflow or stick in touchRecent.
+        assert(!tb376fcA825IsRecentWindow(false, kBaseNs, 0ull, kA825ScrubTouchGraceNs));
+        assert(!tb376fcA825IsRecentWindow(false, kBaseNs - 1ull, kBaseNs, kA825ScrubTouchGraceNs));
+    }
+
+    // 3. Emergency low-watermark (< 128 MiB clean free) during touch scrubs strictly up to 128 MiB
+    //    with a 2 ms batch yield and NEVER runs cold pre-zero; stops as soon as clean >= 128 MiB.
+    {
+        uint64_t cleanKiB = UINT64_C(100) << 10;  // 100 MiB clean
+        uint32_t batches = 0u;
+        for (uint32_t step = 0u; step < 32u; ++step) {
+            const auto p = tb376fcA825PlanScrubAction(
+                false, true, kBaseNs + step * UINT64_C(2000000), kBaseNs + step * UINT64_C(2000000),
+                cleanKiB, k512MiB, false,
+                kA825ScrubSteadyReservePages, true, true);
+            if (cleanKiB < k128MiB) {
+                assert(p.touchRecent && p.emergencyTouchScrub && !p.deferForTouch);
+                assert(p.allowOverflow && p.allowUrgent && !p.allowColdPrezero);
+                assert(p.urgentReservePages == kA825ScrubEmergencyReservePages);
+                assert(p.batchYieldMs == kA825ScrubActiveYieldMs);
+                assert(p.deferSleepMs == 0u);
+                cleanKiB += (UINT64_C(2) << 10);  // 2 MiB batch scrubbed
+                batches++;
+            } else {
+                assert(p.touchRecent && p.deferForTouch && !p.emergencyTouchScrub);
+                assert(!p.allowUrgent && !p.allowColdPrezero);
+                assert(p.deferSleepMs == kA825ScrubTouchDeferSleepMs);
+                break;
+            }
+        }
+        assert(batches == 14u && cleanKiB == k128MiB);
+
+        // Pre-UI boot reserve (64 MiB < 128 MiB) must not be inflated to 128 MiB during touch.
+        const uint64_t k64MiB = UINT64_C(64) << 10;
+        const auto pPreUiOk = tb376fcA825PlanScrubAction(
+            false, true, kBaseNs, kBaseNs,
+            k64MiB, k512MiB, false,
+            kA825ScrubPreUiReservePages, false, false);
+        assert(pPreUiOk.deferForTouch && !pPreUiOk.emergencyTouchScrub);
+
+        const auto pPreUiLow = tb376fcA825PlanScrubAction(
+            false, true, kBaseNs, kBaseNs,
+            k64MiB - 4ull, k512MiB, false,
+            kA825ScrubPreUiReservePages, false, false);
+        assert(pPreUiLow.emergencyTouchScrub && pPreUiLow.urgentReservePages == kA825ScrubPreUiReservePages);
+        assert(pPreUiLow.batchYieldMs == kA825ScrubActiveYieldMs && !pPreUiLow.allowColdPrezero);
+    }
+
+    // 4. Non-touch GPU-busy rendering (momentum scroll / video) yields 2 ms on Pass 1
+    //    and defers cold-DRAM pre-zero until GPU goes idle.
+    {
+        const uint64_t tPostTouch = kBaseNs + UINT64_C(1000000000);
+        const auto pBusy = tb376fcA825PlanScrubAction(
+            false, false, tPostTouch, kBaseNs,
+            k512MiB, k512MiB, false,
+            kA825ScrubSteadyReservePages, true, /*gpuBusy=*/true);
+        assert(!pBusy.touchRecent && !pBusy.deferForTouch);
+        assert(pBusy.allowOverflow && pBusy.allowUrgent && !pBusy.allowColdPrezero);
+        assert(pBusy.urgentReservePages == kA825ScrubSteadyReservePages);
+        assert(pBusy.batchYieldMs == kA825ScrubActiveYieldMs);
+        assert(pBusy.deferSleepMs == kA825ScrubBusyColdDeferSleepMs);
+
+        // Once all dirty pages are clean (or boot-defer disallows cold pre-zero), no periodic busy wakeups.
+        const auto pBusyClean = tb376fcA825PlanScrubAction(
+            false, false, tPostTouch, kBaseNs,
+            k512MiB, 0ull, false,
+            kA825ScrubSteadyReservePages, true, true);
+        assert(!pBusyClean.allowColdPrezero && pBusyClean.deferSleepMs == 0u);
+
+        const auto pBusyBootDef = tb376fcA825PlanScrubAction(
+            false, false, tPostTouch, kBaseNs,
+            k512MiB, k512MiB, false,
+            kA825ScrubBootUiReservePages, false, true);
+        assert(!pBusyBootDef.allowColdPrezero && pBusyBootDef.deferSleepMs == 0u);
+    }
+
+    // 5. S2Idle standby preserves sleep reserve (256 MiB, no cold pre-zero, 0 defer wakeups).
+    {
+        const auto pSleep = tb376fcA825PlanScrubAction(
+            /*isAsleep=*/true, /*touchActive=*/true, kBaseNs, kBaseNs,
+            k512MiB, k512MiB, true,
+            kA825ScrubSleepReservePages, false, true);
+        assert(!pSleep.deferForTouch && !pSleep.allowColdPrezero);
+        assert(pSleep.allowOverflow && pSleep.allowUrgent);
+        assert(pSleep.urgentReservePages == kA825ScrubSleepReservePages);
+        assert(pSleep.batchYieldMs == 0u && pSleep.deferSleepMs == 0u);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -3993,6 +4399,8 @@ int main() {
     testMetal120HzTuning();
     testAutoloopZeroHzParkAndDirectWake();
     testDcvsAndWatchZeroHzS2IdlePark();
-    std::printf("PASS: Adreno 825 GPU IFPC (modes 0/1/2A/2B Non-IFPC CX Slumber + Warm-Wake No-SECVID-TSB/HFI-Check/gmuBuf-Zero/cx_st=930..936, GPU-WAKE-BOOST-01, AppExecCpuLaunchBoost, Metal120HzTuning, Autoloop-0Hz-Park+DirectWake, DCVS+Watch-0Hz-S2IdlePark, BOOT-02 512M-BootScrub, Multi-Tier 74/78/81/83C + Decoupled cpuSevere/gpuSevere + Tier2-BW11 + CamPace 250ms/45ms + TouchActiveIdGuard + CPU80/75C + BootPkg78C + PackedCap, OVF-TRIM-30s/512M/S2Idle+Concurrent, F2-02 Cold-Boot EPSS<68C/64C-Hyst + Autoloop 5s + MultiRun-PMAP-WCOMB + PoolBeforeOvf + SecondaryOpenWait, 100x+50x soak) ASan+UBSan\n");
+    testGpuDcvsResponsiveness();
+    testScrubberTouchDeferralAndEmergencyWatermark();
+    std::printf("PASS: Adreno 825 GPU IFPC (modes 0/1/2A/2B Non-IFPC CX Slumber + Warm-Wake No-SECVID-TSB/HFI-Check/gmuBuf-Zero/cx_st=930..936, GPU-WAKE-BOOST-01, AppExecCpuLaunchBoost, Metal120HzTuning, GpuDcvsResponsiveness, ScrubberTouchDeferral, Autoloop-0Hz-Park+DirectWake, DCVS+Watch-0Hz-S2IdlePark, BOOT-02 512M-BootScrub, Multi-Tier 74/78/81/83C + Decoupled cpuSevere/gpuSevere + Tier2-BW11 + CamPace 250ms/45ms + TouchActiveIdGuard + CPU80/75C + BootPkg78C + PackedCap, OVF-TRIM-30s/512M/S2Idle+Concurrent, Cold-Boot EPSS<68C/64C-Hyst + Autoloop 5s + MultiRun-PMAP-WCOMB + PoolBeforeOvf + SecondaryOpenWait, 100x+50x soak) ASan+UBSan\n");
     return 0;
 }
