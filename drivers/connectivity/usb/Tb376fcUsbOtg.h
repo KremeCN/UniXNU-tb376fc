@@ -374,10 +374,12 @@ enum {
 #define TB376FC_XHCI_CC_SUCCESS            UINT32_C(1)
 #define TB376FC_XHCI_CC_BABBLE             UINT32_C(3)
 #define TB376FC_XHCI_CC_XACT_ERR           UINT32_C(4)
+#define TB376FC_XHCI_CC_TRB_ERR            UINT32_C(5)
 #define TB376FC_XHCI_CC_STALL              UINT32_C(6)
 #define TB376FC_XHCI_CC_SHORT_PACKET       UINT32_C(13)
 #define TB376FC_XHCI_CC_RING_UNDERRUN      UINT32_C(15)
 #define TB376FC_XHCI_CC_RING_OVERRUN       UINT32_C(16)
+#define TB376FC_XHCI_CC_SPLIT_XACT_ERR     UINT32_C(36)
 
 // xHCI Ring & Arena Dimensions (all packed cleanly in a 64 KiB 32-bit DMA arena)
 #define TB376FC_XHCI_MAX_SLOTS             UINT32_C(8)

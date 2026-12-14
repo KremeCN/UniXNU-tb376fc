@@ -799,10 +799,18 @@ typedef struct Tb376fcSdRemountInputs {
     uint64_t last_io_ns;           /* timestamp of most recent read/write */
     uint64_t first_io_burst_ns;    /* timestamp when total_reads first reached >=100 */
     uint64_t fp_setup_ns;          /* timestamp when fp_setup_seen was first observed */
+    uint32_t active_io_count;      /* in-flight multi-chunk I/O count (must be 0 before remount) */
 } Tb376fcSdRemountInputs;
 
 /* Strong XNU kernel entrypoints */
 bool tb376fc_sd_should_post_boot_remount(const Tb376fcSdRemountInputs *in);
+bool tb376fc_sd_should_resuspend_in_sleep(
+    uint32_t sleeping_flag,
+    uint32_t bdev_suspended,
+    uint32_t bdev_initialized,
+    uint32_t active_io_count,
+    uint64_t now_ns,
+    uint64_t last_io_ns);
 int tb376fc_sdcard_start(void);
 int tb376fc_sdcard_notify_sleep(bool sleeping);
 

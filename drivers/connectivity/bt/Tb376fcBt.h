@@ -8,7 +8,7 @@
 //   - board runtime captures: {cmd-db.txt,clk-summary.txt,regulator-summary.txt,gpio-debug.txt,proc-interrupts.txt,wcn7750-and-bt.txt}
 //   - backup/device/lun4_vendor_boot_b.img (gcc-tuna.ko, spmi-pmic-arb.ko, msm_geni_serial.ko)
 //   - firmware bundle: bluetooth/{ornbtfw10.tlv,ornbtfw10.mbn,ornbtfw10.ver,ornnv10.bin}
-//   - UniXNU-tb376fc/package/Tb376fcSpmiKeys.h (SM8735 SPMI v7.0.2 observer conventions)
+//   - drivers/input/keys/Tb376fcSpmiKeys.h (SM8735 SPMI v7.0.2 observer conventions)
 #ifndef TB376FC_ORNE_BT_H
 #define TB376FC_ORNE_BT_H
 
@@ -63,7 +63,7 @@ enum {
 };
 
 // ===========================================================================
-// Hard Silicon Safety Boundaries (SWARM-ARCHITECTURE-CONTRACT.md §2)
+// Hard Silicon Safety Boundaries (SM8735P reserved DRAM & 36-bit DMA limits)
 // ===========================================================================
 #define TB376FC_BT_DISP_RDUMP_BEGIN          UINT64_C(0xfc800000)
 #define TB376FC_BT_DISP_RDUMP_END            UINT64_C(0xfd000000)

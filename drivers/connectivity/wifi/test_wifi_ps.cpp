@@ -2330,6 +2330,108 @@ void testTxcSkipTeardownEapolDeauthAndCeGather() {
     assert(tb376fc_wifi_ps_should_log_evpipe_tx(5u, 1u, false, true));
 }
 
+static void testUnassocBgScanTouchDeferral() {
+    Tb376fcWifiPsTouchGate gate;
+    std::memset(&gate, 0, sizeof(gate));
+
+    /* 1) Initial sample with pre-existing seq=42 and 0 active fingers MUST NOT false-trigger */
+    assert(!tb376fc_wifi_ps_touch_gate_sample(&gate, 42u, 0u, 10000ull));
+    assert(gate.initialized == 1u && gate.last_touch_seq == 42u && gate.last_touch_ms == 0ull);
+
+    /* Unassociated BG rescan proceeds immediately when touch is idle */
+    uint64_t afterMs = 10000ull;
+    assert(!tb376fc_wifi_ps_should_defer_bg_scan_for_touch(
+        &gate, false, false, false, false, 10000ull, &afterMs));
+    assert(afterMs == 10000ull && gate.touch_deferred_count == 0u);
+
+    /* 2) Active finger OR seq increment marks touch recent and defers unassociated BG rescan by 5s */
+    assert(tb376fc_wifi_ps_touch_gate_sample(&gate, 44u, 1u, 20000ull));
+    afterMs = 20000ull;
+    assert(tb376fc_wifi_ps_should_defer_bg_scan_for_touch(
+        &gate, false, false, false, true, 20000ull, &afterMs));
+    assert(afterMs == 20000ull + TB376FC_WIFI_PS_BG_SCAN_TOUCH_DEFER_MS);
+    assert(gate.touch_deferred_count == 1u);
+
+    /* Finger lifted at t=20000ms: remains within 2s grace window at t=21999ms -> still deferred */
+    assert(tb376fc_wifi_ps_touch_gate_sample(&gate, 44u, 0u, 21999ull));
+    afterMs = 21999ull;
+    assert(tb376fc_wifi_ps_should_defer_bg_scan_for_touch(
+        &gate, false, false, false, true, 21999ull, &afterMs));
+    assert(afterMs == 21999ull + TB376FC_WIFI_PS_BG_SCAN_TOUCH_DEFER_MS);
+    assert(gate.touch_deferred_count == 2u);
+
+    /* At t=22000ms (exactly 2s after last touch, 0 active fingers) -> grace window expires, scan runs! */
+    assert(!tb376fc_wifi_ps_touch_gate_sample(&gate, 44u, 0u, 22000ull));
+    afterMs = 22000ull;
+    assert(!tb376fc_wifi_ps_should_defer_bg_scan_for_touch(
+        &gate, false, false, false, false, 22000ull, &afterMs));
+    assert(afterMs == 22000ull && gate.touch_deferred_count == 2u);
+
+    /* 3) NEVER defer foreground (empty cache), associated (roaming), or explicit Settings/interactive scans
+     *    even while the user is actively touching the screen! */
+    assert(tb376fc_wifi_ps_touch_gate_sample(&gate, 46u, 1u, 30000ull));
+    afterMs = 30000ull;
+    assert(!tb376fc_wifi_ps_should_defer_bg_scan_for_touch(
+        &gate, true /* associated */, false, false, true, 30000ull, &afterMs));
+    assert(!tb376fc_wifi_ps_should_defer_bg_scan_for_touch(
+        &gate, false, true /* foreground */, false, true, 30000ull, &afterMs));
+    assert(!tb376fc_wifi_ps_should_defer_bg_scan_for_touch(
+        &gate, false, false, true /* interactive/Settings */, true, 30000ull, &afterMs));
+    assert(afterMs == 30000ull && gate.touch_deferred_count == 2u);
+
+    /* 4) Already-further afterMs (e.g. from sleep deferral) is never pulled backward */
+    afterMs = 50000ull;
+    assert(tb376fc_wifi_ps_should_defer_bg_scan_for_touch(
+        &gate, false, false, false, true, 30000ull, &afterMs));
+    assert(afterMs == 50000ull && gate.touch_deferred_count == 3u);
+
+    /* 5) Explicit init helper seeds seq cleanly */
+    tb376fc_wifi_ps_touch_gate_init(&gate, 99u);
+    assert(gate.initialized == 1u && gate.last_touch_seq == 99u && gate.touch_deferred_count == 0u);
+    assert(!tb376fc_wifi_ps_touch_gate_sample(&gate, 99u, 0u, 40000ull));
+    assert(tb376fc_wifi_ps_touch_gate_sample(&gate, 101u, 0u, 40500ull));
+    assert(!tb376fc_wifi_ps_touch_gate_sample(&gate, 101u, 0u, 42500ull));
+
+    /* 6) CAS log-budget consumer: strictly saturates at 0 (never wraps to UINT32_MAX) */
+    assert(!tb376fc_wifi_consume_log_budget(nullptr));
+    volatile uint32_t budget = 3u;
+    assert(tb376fc_wifi_consume_log_budget(&budget) && budget == 2u);
+    assert(tb376fc_wifi_consume_log_budget(&budget) && budget == 1u);
+    assert(tb376fc_wifi_consume_log_budget(&budget) && budget == 0u);
+    assert(!tb376fc_wifi_consume_log_budget(&budget) && budget == 0u);
+    assert(!tb376fc_wifi_consume_log_budget(&budget) && budget == 0u);
+
+    /* 7) Associated S2Idle DHCP poll gate: skip 2 Hz ifnet alloc once IPv4 is already logged */
+    assert(!tb376fc_wifi_ps_should_poll_dhcp(false, true, false, false, 1000ull, 0ull));
+    assert(!tb376fc_wifi_ps_should_poll_dhcp(true, false, false, false, 1000ull, 0ull));
+    assert(!tb376fc_wifi_ps_should_poll_dhcp(true, true, true, true, 5000ull, 0ull));
+    assert(tb376fc_wifi_ps_should_poll_dhcp(true, true, false, true, 5000ull, 4500ull));
+    assert(!tb376fc_wifi_ps_should_poll_dhcp(true, true, true, false, 4999ull, 4500ull));
+    assert(tb376fc_wifi_ps_should_poll_dhcp(true, true, true, false, 5000ull, 4500ull));
+
+    /* 8) RX buffer paddr alignment & tail-OOB guard + RXDMA refill ring-full guard */
+    uint64_t off = 0ull;
+    const uint64_t poolBase = UINT64_C(0x8a0000000);
+    const uint64_t rxdmaBytes = 256ull * 2048ull;
+    assert(tb376fc_wifi_dp_validate_rx_paddr(poolBase, poolBase, rxdmaBytes, 2048u, 1664u, &off) && off == 0ull);
+    assert(tb376fc_wifi_dp_validate_rx_paddr(poolBase + 255ull * 2048ull, poolBase, rxdmaBytes, 2048u, 1664u, &off) &&
+           off == 255ull * 2048ull);
+    assert(!tb376fc_wifi_dp_validate_rx_paddr(poolBase + 16ull, poolBase, rxdmaBytes, 2048u, 1664u, &off));
+    assert(!tb376fc_wifi_dp_validate_rx_paddr(poolBase + rxdmaBytes - 512ull, poolBase, rxdmaBytes, 2048u, 1664u, &off));
+    assert(!tb376fc_wifi_dp_validate_rx_paddr(poolBase - 2048ull, poolBase, rxdmaBytes, 2048u, 1664u, &off));
+    /* CE pool (unstrided) rejects any offset leaving < 1664 B before pool end */
+    assert(tb376fc_wifi_dp_validate_rx_paddr(poolBase + 4096ull - 1664ull, poolBase, 4096ull, 0u, 1664u, &off) &&
+           off == 4096ull - 1664ull);
+    assert(!tb376fc_wifi_dp_validate_rx_paddr(poolBase + 4096ull - 1663ull, poolBase, 4096ull, 0u, 1664u, &off));
+    /* RXDMA refill ring-full check (2 words per entry) */
+    assert(!tb376fc_wifi_rxdma_can_replenish(255u, 0u, 256u));   /* full at init: next_hp(0) == tp(0) */
+    assert(tb376fc_wifi_rxdma_can_replenish(255u, 2u, 256u));    /* FW consumed 1 desc -> tp_idx=1 */
+    assert(!tb376fc_wifi_rxdma_can_replenish(10u, 22u, 256u));   /* next_hp(11) == tp_idx(11) -> full */
+    assert(tb376fc_wifi_rxdma_can_replenish(10u, 24u, 256u));    /* tp_idx=12 -> room available */
+    assert(!tb376fc_wifi_rxdma_can_replenish(0u, 0u, 1u));
+    assert(!tb376fc_wifi_rxdma_can_replenish(256u, 4u, 256u));
+}
+
 }  // namespace
 
 int main() {
@@ -2350,6 +2452,7 @@ int main() {
     testWmiRoamEvent0xb001BmissSilentDisconnect();
     testS2IdleHeartbeatLogFilter();
     testTxcSkipTeardownEapolDeauthAndCeGather();
-    std::printf("[test_wifi_ps] PASS: all 17 suites (bootargs, isAsleep, WMI 0x9001/0x9002/0x29003/0x5021/0xb001, QMI 0x0050, ensureSocAwake guard, =0/=1/=2/=3 S2Idle FSM, PWR1 hook, IOC 29/47/103, assoc WMI retry & deauth/BMISS recovery, SLEEP-02 scan pacer, wake/scan-abort polish, Step1 SW2TCL1 N-1 cap + 30s probe limiter + CRC-32 WFR1 ring, WBM2SW0 shadow-HP & bounded cookie==0 guard, S2Idle HB log filter, TXC-SKIP/teardown reconcile + EAPOL cookie wait + 4-way deauth gate + CE gather drop)\n");
+    testUnassocBgScanTouchDeferral();
+    std::printf("[test_wifi_ps] PASS: all 18 suites (bootargs, isAsleep, WMI 0x9001/0x9002/0x29003/0x5021/0xb001, QMI 0x0050, ensureSocAwake guard, =0/=1/=2/=3 S2Idle FSM, PWR1 hook, IOC 29/47/103, assoc WMI retry & deauth/BMISS recovery, SLEEP-02 scan pacer, wake/scan-abort polish, Step1 SW2TCL1 N-1 cap + 30s probe limiter + CRC-32 WFR1 ring, WBM2SW0 shadow-HP & bounded cookie==0 guard, S2Idle HB log filter, TXC-SKIP/teardown reconcile + EAPOL cookie wait + 4-way deauth gate + CE gather drop, unassoc BG scan touch deferral)\n");
     return 0;
 }

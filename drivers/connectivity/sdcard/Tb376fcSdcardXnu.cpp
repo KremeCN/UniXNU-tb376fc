@@ -998,6 +998,8 @@ IOReturn Tb376fcSdcardBlockDevice::doAsyncReadWrite(
         }
     }
 
+    const uint64_t ioNowNs = xnuNowNs(nullptr);
+    rt->diagLastIoNs = ioNowNs;
     if (!isWrite) {
         rt->diagTotalReads += 1ULL;
         if (rc == TB376FC_SD_OK) {
@@ -1007,8 +1009,6 @@ IOReturn Tb376fcSdcardBlockDevice::doAsyncReadWrite(
         } else {
             rt->diagIoErrCount += 1U;
         }
-        const uint64_t ioNowNs = xnuNowNs(nullptr);
-        rt->diagLastIoNs = ioNowNs;
         if (rt->diagFirstIoBurstNs == 0ULL && rt->diagTotalReads >= TB376FC_SD_REMOUNT_MIN_READS) {
             rt->diagFirstIoBurstNs = ioNowNs;
         }
@@ -1167,19 +1167,22 @@ static void sdHotplugWorkerThread(void *arg, wait_result_t) {
             if (__atomic_load_n(&rt->bdev.suspended, __ATOMIC_ACQUIRE) != 0U) {
                 continue;
             }
-            /* If demand-resumed during S2Idle, re-suspend cleanly once I/O is quiet >= 2s. */
+            /* If demand-resumed (or deferred/ejected) during S2Idle, re-suspend cleanly:
+             * - initialized == 0 (card gone/failed): re-arm suspended=1 immediately for 0 Hz park.
+             * - initialized != 0: re-suspend once activeIoCount == 0 and I/O is quiet >= 2s. */
             bool reSuspLogged = false;
             int reSuspRc = TB376FC_SD_OK;
             IOLockLock(rt->hwLock);
-            if (__atomic_load_n(&rt->sleepingFlag, __ATOMIC_ACQUIRE) != 0U &&
-                rt->bdev.suspended == 0U && rt->bdev.initialized != 0U &&
-                rt->activeIoCount == 0U) {
-                const uint64_t nowNs = xnuNowNs(nullptr);
-                if (rt->diagLastIoNs == 0ULL ||
-                    (nowNs >= rt->diagLastIoNs && (nowNs - rt->diagLastIoNs) >= 2000000000ULL)) {
-                    reSuspRc = tb376fc_sd_suspend_dev(&rt->bdev);
-                    reSuspLogged = true;
-                }
+            const uint64_t nowNs = xnuNowNs(nullptr);
+            if (tb376fc_sd_should_resuspend_in_sleep(
+                    __atomic_load_n(&rt->sleepingFlag, __ATOMIC_ACQUIRE),
+                    rt->bdev.suspended,
+                    rt->bdev.initialized,
+                    rt->activeIoCount,
+                    nowNs,
+                    rt->diagLastIoNs)) {
+                reSuspRc = tb376fc_sd_suspend_dev(&rt->bdev);
+                reSuspLogged = true;
             }
             IOLockUnlock(rt->hwLock);
             if (reSuspLogged) {
@@ -1313,6 +1316,7 @@ static void sdHotplugWorkerThread(void *arg, wait_result_t) {
                 preIn.last_io_ns        = rt->diagLastIoNs;
                 preIn.first_io_burst_ns = rt->diagFirstIoBurstNs;
                 preIn.fp_setup_ns       = rt->diagFpSetupNs;
+                preIn.active_io_count   = rt->activeIoCount;
                 if (tb376fc_sd_should_post_boot_remount(&preIn)) {
                     rt->diagLastRemountCheckNs = nowNs;
                     probeRemountLifs = true;
@@ -1362,6 +1366,7 @@ static void sdHotplugWorkerThread(void *arg, wait_result_t) {
                     realIn.last_io_ns        = rt->diagLastIoNs;
                     realIn.first_io_burst_ns = rt->diagFirstIoBurstNs;
                     realIn.fp_setup_ns       = rt->diagFpSetupNs;
+                    realIn.active_io_count   = rt->activeIoCount;
                     if (tb376fc_sd_should_post_boot_remount(&realIn)) {
                         rt->remountAttempted = true;
                         rt->mediaOnline = false;
@@ -1436,6 +1441,13 @@ extern "C" int tb376fc_sdcard_notify_sleep(bool sleeping) {
         }
         if (__atomic_load_n(&rt->sleepingFlag, __ATOMIC_ACQUIRE) == 0U) {
             IOLockUnlock(rt->hwLock);
+            return TB376FC_SD_OK;
+        }
+        if (rt->activeIoCount != 0U) {
+            const uint32_t pendingIo = rt->activeIoCount;
+            IOLockUnlock(rt->hwLock);
+            sdWakeWorker(rt);
+            IOLog("[tb376fc-sdcard] S2Idle sleep deferred active_io=%u\n", pendingIo);
             return TB376FC_SD_OK;
         }
         const int rc = tb376fc_sd_suspend_dev(&rt->bdev);

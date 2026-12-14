@@ -2910,6 +2910,158 @@ static inline bool tb376fc_wifi_ps_should_log_evpipe_tx(
     return (delivered > 0u) || is_key_ev;
 }
 
+/*
+ * Touch-active deferral for unassociated periodic background RF rescans:
+ *   - While touch is active or occurred within TB376FC_WIFI_PS_BG_SCAN_TOUCH_WINDOW_MS (2s),
+ *     defer unassociated periodic background RF rescans by TB376FC_WIFI_PS_BG_SCAN_TOUCH_DEFER_MS
+ *     (5s) so 4.5s WCN7750 RF sweeps do not contend with live UI gestures.
+ *   - NEVER defers foreground scans (empty cache waiting on M_SCAN_DONE), associated scans
+ *     (roaming/beacon maintenance), or explicit interactive/Settings scan requests.
+ */
+#define TB376FC_WIFI_PS_BG_SCAN_TOUCH_WINDOW_MS  UINT64_C(2000)
+#define TB376FC_WIFI_PS_BG_SCAN_TOUCH_DEFER_MS   UINT64_C(5000)
+
+typedef struct Tb376fcWifiPsTouchGate {
+    uint32_t initialized;
+    uint32_t last_touch_seq;
+    uint64_t last_touch_ms;
+    uint32_t touch_deferred_count;
+} Tb376fcWifiPsTouchGate;
+
+static inline void tb376fc_wifi_ps_touch_gate_init(
+    Tb376fcWifiPsTouchGate *g,
+    uint32_t initial_seq) {
+    if (!g) {
+        return;
+    }
+    tb376fc_wifi_ps_zero(g, sizeof(*g));
+    g->initialized = 1u;
+    g->last_touch_seq = initial_seq;
+}
+
+static inline bool tb376fc_wifi_ps_touch_gate_sample(
+    Tb376fcWifiPsTouchGate *g,
+    uint32_t cur_seq,
+    uint32_t active_fingers,
+    uint64_t now_ms) {
+    if (!g) {
+        return active_fingers > 0u;
+    }
+    const uint64_t stamp_ms = (now_ms != 0ull) ? now_ms : 1ull;
+    if (g->initialized == 0u) {
+        g->initialized = 1u;
+        g->last_touch_seq = cur_seq;
+        if (active_fingers > 0u) {
+            g->last_touch_ms = stamp_ms;
+            return true;
+        }
+        return false;
+    }
+    if (cur_seq != g->last_touch_seq || active_fingers > 0u) {
+        g->last_touch_seq = cur_seq;
+        g->last_touch_ms = stamp_ms;
+        return true;
+    }
+    return (g->last_touch_ms != 0ull) &&
+           (now_ms >= g->last_touch_ms) &&
+           ((now_ms - g->last_touch_ms) < TB376FC_WIFI_PS_BG_SCAN_TOUCH_WINDOW_MS);
+}
+
+static inline bool tb376fc_wifi_ps_should_defer_bg_scan_for_touch(
+    Tb376fcWifiPsTouchGate *g,
+    bool associated,
+    bool is_foreground,
+    bool is_interactive,
+    bool touch_recent,
+    uint64_t now_ms,
+    uint64_t *io_after_ms) {
+    if (associated || is_foreground || is_interactive || !touch_recent) {
+        return false;
+    }
+    if (io_after_ms) {
+        const uint64_t defer_until = now_ms + TB376FC_WIFI_PS_BG_SCAN_TOUCH_DEFER_MS;
+        if (defer_until > *io_after_ms) {
+            *io_after_ms = defer_until;
+        }
+    }
+    if (g) {
+        g->touch_deferred_count += 1u;
+    }
+    return true;
+}
+
+/* Lock-free CAS log-budget consumer: prevents concurrent uint32_t underflow to UINT32_MAX. */
+static inline bool tb376fc_wifi_consume_log_budget(volatile uint32_t *budget) {
+    if (!budget) {
+        return false;
+    }
+    uint32_t cur = __atomic_load_n(budget, __ATOMIC_RELAXED);
+    while (cur > 0u) {
+        if (__atomic_compare_exchange_n(
+                budget, &cur, cur - 1u, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Associated DHCP poll gate: skip 2 Hz ifnet address-list alloc/free during S2Idle once IPv4 is logged. */
+static inline bool tb376fc_wifi_ps_should_poll_dhcp(
+    bool connected,
+    bool authorized,
+    bool dhcp_ip_logged,
+    bool is_asleep,
+    uint64_t now_ms,
+    uint64_t last_dhcp_poll_ms) {
+    if (!connected || !authorized) {
+        return false;
+    }
+    if (is_asleep && dhcp_ip_logged) {
+        return false;
+    }
+    return (now_ms >= last_dhcp_poll_ms + UINT64_C(500));
+}
+
+/* RX buffer paddr validator: enforces pool bounds, optional stride alignment, and tail room. */
+static inline bool tb376fc_wifi_dp_validate_rx_paddr(
+    uint64_t paddr,
+    uint64_t pool_iova,
+    uint64_t pool_bytes,
+    uint32_t stride,
+    uint32_t min_tail_bytes,
+    uint64_t *out_off) {
+    if (min_tail_bytes == 0u || pool_bytes < (uint64_t)min_tail_bytes) {
+        return false;
+    }
+    if (paddr < pool_iova) {
+        return false;
+    }
+    const uint64_t off = paddr - pool_iova;
+    if (off > (pool_bytes - (uint64_t)min_tail_bytes)) {
+        return false;
+    }
+    if (stride > 0u && (off % (uint64_t)stride) != 0ull) {
+        return false;
+    }
+    if (out_off) {
+        *out_off = off;
+    }
+    return true;
+}
+
+/* RXDMA refill ring-full guard: tp_words is hardware tail in 32-bit words (2 words/entry). */
+static inline bool tb376fc_wifi_rxdma_can_replenish(
+    uint32_t hp_idx,
+    uint32_t tp_words,
+    uint32_t nentries) {
+    if (nentries < 2u || hp_idx >= nentries) {
+        return false;
+    }
+    const uint32_t next_hp = (hp_idx + 1u) % nentries;
+    const uint32_t tp_idx = (tp_words >> 1u) % nentries;
+    return next_hp != tp_idx;
+}
+
 #ifdef __cplusplus
 }
 #endif

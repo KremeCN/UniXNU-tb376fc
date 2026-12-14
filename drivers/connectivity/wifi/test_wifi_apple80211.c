@@ -474,7 +474,7 @@ static void test_unassoc_scan_ttl_interactive_and_abort_cooldown(void) {
     int32_t val = 0;
     uint32_t act = 0u;
 
-    /* 1) Sustained unassociated background scans (streak >= 3) switch OTA TTL to 90s */
+    /* 1) Sustained unassociated background scans (streak >= 3) switch OTA TTL to 180s */
     for (uint32_t i = 0u; i < 3u; ++i) {
         act = 0u;
         assert(tb376fc_wifi_a11_handle_ioctl(
@@ -483,19 +483,24 @@ static void test_unassoc_scan_ttl_interactive_and_abort_cooldown(void) {
         assert((act & TB376FC_A11_ACT_START_HW_SCAN) == 0u);
     }
     assert(st.interactive_scan_hint == 0u);
-    /* At age=35s and age=89.999s -> cached only, no background 4.5s RF rescan */
+    /* At age=35s, age=90s, and age=179.999s -> cached only, no background 4.5s RF rescan */
     act = 0u;
     assert(tb376fc_wifi_a11_handle_ioctl(&st, 1, TB376FC_A11_IOC_SCAN_REQ, &val, sreq, &slen, sizeof(sreq), 45000ull, &act) == 0);
     assert((act & TB376FC_A11_ACT_POST_SCAN_DONE_NOW) != 0u && (act & TB376FC_A11_ACT_START_HW_SCAN) == 0u);
     act = 0u;
-    assert(tb376fc_wifi_a11_handle_ioctl(&st, 1, TB376FC_A11_IOC_SCAN_REQ, &val, sreq, &slen, sizeof(sreq), 99999ull, &act) == 0);
-    assert((act & TB376FC_A11_ACT_START_HW_SCAN) == 0u);
-    /* At age=90s -> background OTA rescan fires cleanly */
-    act = 0u;
     assert(tb376fc_wifi_a11_handle_ioctl(&st, 1, TB376FC_A11_IOC_SCAN_REQ, &val, sreq, &slen, sizeof(sreq), 100000ull, &act) == 0);
-    assert((act & TB376FC_A11_ACT_POST_SCAN_DONE_NOW) != 0u && (act & TB376FC_A11_ACT_START_HW_SCAN) != 0u);
+    assert((act & TB376FC_A11_ACT_START_HW_SCAN) == 0u);
+    act = 0u;
+    assert(tb376fc_wifi_a11_handle_ioctl(&st, 1, TB376FC_A11_IOC_SCAN_REQ, &val, sreq, &slen, sizeof(sreq), 189999ull, &act) == 0);
+    assert((act & TB376FC_A11_ACT_START_HW_SCAN) == 0u);
+    /* At age=180s -> unassociated periodic background OTA rescan fires (WITHOUT ACT_HW_SCAN_INTERACTIVE) */
+    act = 0u;
+    assert(tb376fc_wifi_a11_handle_ioctl(&st, 1, TB376FC_A11_IOC_SCAN_REQ, &val, sreq, &slen, sizeof(sreq), 190000ull, &act) == 0);
+    assert((act & TB376FC_A11_ACT_POST_SCAN_DONE_NOW) != 0u &&
+           (act & TB376FC_A11_ACT_START_HW_SCAN) != 0u &&
+           (act & TB376FC_A11_ACT_HW_SCAN_INTERACTIVE) == 0u);
 
-    /* 2) Interactive triggers emit ACT_SCAN_INTERACTIVE and restore 30s OTA TTL */
+    /* 2) Interactive triggers emit ACT_SCAN_INTERACTIVE and restore 30s OTA TTL + ACT_HW_SCAN_INTERACTIVE */
     tb376fc_wifi_a11_set_aps(&st, &ap, 1u, 100000ull);
     st.interactive_scan_hint = 0u;
     uint8_t app_state[2] = {1u, 0u};
@@ -505,7 +510,9 @@ static void test_unassoc_scan_ttl_interactive_and_abort_cooldown(void) {
     assert((act & TB376FC_A11_ACT_SCAN_INTERACTIVE) != 0u && st.interactive_scan_hint == 1u);
     act = 0u;
     assert(tb376fc_wifi_a11_handle_ioctl(&st, 1, TB376FC_A11_IOC_SCAN_REQ, &val, sreq, &slen, sizeof(sreq), 130000ull, &act) == 0);
-    assert((act & TB376FC_A11_ACT_POST_SCAN_DONE_NOW) != 0u && (act & TB376FC_A11_ACT_START_HW_SCAN) != 0u);
+    assert((act & TB376FC_A11_ACT_POST_SCAN_DONE_NOW) != 0u &&
+           (act & TB376FC_A11_ACT_START_HW_SCAN) != 0u &&
+           (act & TB376FC_A11_ACT_HW_SCAN_INTERACTIVE) != 0u);
     assert(st.interactive_scan_hint == 0u);
 
     /* SCANCACHE_CLEAR, DISPLAY_STATE (val!=0 ONLY!), and POWER 0->1 emit ACT_SCAN_INTERACTIVE */
@@ -527,24 +534,26 @@ static void test_unassoc_scan_ttl_interactive_and_abort_cooldown(void) {
     assert(tb376fc_wifi_a11_handle_ioctl(&st, 1, TB376FC_A11_IOC_DISPLAY_STATE, &disp1, disp_buf_off, &disp_buf_len, sizeof(disp_buf_off), 131600ull, &act) == 0);
     assert((act & TB376FC_A11_ACT_SCAN_INTERACTIVE) == 0u && st.interactive_scan_hint == 0u && st.unassoc_scan_streak == 4u);
     /* Display ON (SET IOC_365 val=1 / buf=1) emits ACT_SCAN_INTERACTIVE (resets scan pacer to 45 ms cached APs)
-     * while PRESERVING interactive_scan_hint==0 & 90s unassociated OTA RF TTL (kills post-wake sleep-scan-aborted!) */
+     * while PRESERVING interactive_scan_hint==0 & 180s unassociated OTA RF TTL (kills post-wake sleep-scan-aborted!) */
     tb376fc_wifi_a11_set_aps(&st, &ap, 1u, 100000ull);
     st.interactive_scan_hint = 0u;
     st.unassoc_scan_streak = 4u;
     act = 0u;
-    assert(tb376fc_wifi_a11_handle_ioctl(&st, 1, TB376FC_A11_IOC_DISPLAY_STATE, &disp1, NULL, &zero_len, 0u, 178000ull, &act) == 0);
+    assert(tb376fc_wifi_a11_handle_ioctl(&st, 1, TB376FC_A11_IOC_DISPLAY_STATE, &disp1, NULL, &zero_len, 0u, 278000ull, &act) == 0);
     assert((act & TB376FC_A11_ACT_SCAN_INTERACTIVE) != 0u && st.interactive_scan_hint == 0u && st.unassoc_scan_streak == 4u);
     act = 0u;
-    assert(tb376fc_wifi_a11_handle_ioctl(&st, 1, TB376FC_A11_IOC_DISPLAY_STATE, &disp0, disp_buf_on, &disp_buf_len, sizeof(disp_buf_on), 178000ull, &act) == 0);
+    assert(tb376fc_wifi_a11_handle_ioctl(&st, 1, TB376FC_A11_IOC_DISPLAY_STATE, &disp0, disp_buf_on, &disp_buf_len, sizeof(disp_buf_on), 278000ull, &act) == 0);
     assert((act & TB376FC_A11_ACT_SCAN_INTERACTIVE) != 0u && st.interactive_scan_hint == 0u && st.unassoc_scan_streak == 4u);
-    /* Post-wake SCAN_REQ at age=78s (< 90s): instant cached APs ONLY, NO redundant 4.5s RF scan! */
+    /* Post-wake SCAN_REQ at age=178s (< 180s): instant cached APs ONLY, NO redundant 4.5s RF scan! */
     act = 0u;
-    assert(tb376fc_wifi_a11_handle_ioctl(&st, 1, TB376FC_A11_IOC_SCAN_REQ, &val, sreq, &slen, sizeof(sreq), 178000ull, &act) == 0);
+    assert(tb376fc_wifi_a11_handle_ioctl(&st, 1, TB376FC_A11_IOC_SCAN_REQ, &val, sreq, &slen, sizeof(sreq), 278000ull, &act) == 0);
     assert((act & TB376FC_A11_ACT_POST_SCAN_DONE_NOW) != 0u && (act & TB376FC_A11_ACT_START_HW_SCAN) == 0u);
-    /* Once age reaches 90s, background OTA RF rescan fires cleanly */
+    /* Once age reaches 180s, background OTA RF rescan fires cleanly (non-interactive) */
     act = 0u;
-    assert(tb376fc_wifi_a11_handle_ioctl(&st, 1, TB376FC_A11_IOC_SCAN_REQ, &val, sreq, &slen, sizeof(sreq), 190000ull, &act) == 0);
-    assert((act & TB376FC_A11_ACT_POST_SCAN_DONE_NOW) != 0u && (act & TB376FC_A11_ACT_START_HW_SCAN) != 0u);
+    assert(tb376fc_wifi_a11_handle_ioctl(&st, 1, TB376FC_A11_IOC_SCAN_REQ, &val, sreq, &slen, sizeof(sreq), 280000ull, &act) == 0);
+    assert((act & TB376FC_A11_ACT_POST_SCAN_DONE_NOW) != 0u &&
+           (act & TB376FC_A11_ACT_START_HW_SCAN) != 0u &&
+           (act & TB376FC_A11_ACT_HW_SCAN_INTERACTIVE) == 0u);
     /* Explicit Settings -> Wi-Fi (IOC_APP_STATE) after panel wake STILL restores 30s OTA RF TTL immediately */
     tb376fc_wifi_a11_set_aps(&st, &ap, 1u, 100000ull);
     st.interactive_scan_hint = 0u;
@@ -557,7 +566,9 @@ static void test_unassoc_scan_ttl_interactive_and_abort_cooldown(void) {
     assert((act & TB376FC_A11_ACT_SCAN_INTERACTIVE) != 0u && st.interactive_scan_hint == 1u && st.unassoc_scan_streak == 0u);
     act = 0u;
     assert(tb376fc_wifi_a11_handle_ioctl(&st, 1, TB376FC_A11_IOC_SCAN_REQ, &val, sreq, &slen, sizeof(sreq), 132000ull, &act) == 0);
-    assert((act & TB376FC_A11_ACT_POST_SCAN_DONE_NOW) != 0u && (act & TB376FC_A11_ACT_START_HW_SCAN) != 0u);
+    assert((act & TB376FC_A11_ACT_POST_SCAN_DONE_NOW) != 0u &&
+           (act & TB376FC_A11_ACT_START_HW_SCAN) != 0u &&
+           (act & TB376FC_A11_ACT_HW_SCAN_INTERACTIVE) != 0u);
     int32_t pwr0 = 0, pwr1 = 1;
     assert(tb376fc_wifi_a11_handle_ioctl(&st, 1, TB376FC_A11_IOC_POWER, &pwr0, NULL, &zero_len, 0u, 133000ull, &act) == 0);
     st.interactive_scan_hint = 0u;
@@ -567,38 +578,41 @@ static void test_unassoc_scan_ttl_interactive_and_abort_cooldown(void) {
 
     /* 3) sleep-scan-aborted enforces 15s cooldown (survives DISPLAY_STATE wake, cleared on expiry or APP_STATE) */
     tb376fc_wifi_a11_set_aps(&st, &ap, 1u, 100000ull);
-    tb376fc_wifi_a11_note_hw_scan_aborted(&st, 200000ull);
-    assert(st.scan_abort_cooldown_until_ms == 215000ull);
+    st.interactive_scan_hint = 0u;
+    tb376fc_wifi_a11_note_hw_scan_aborted(&st, 280000ull);
+    assert(st.scan_abort_cooldown_until_ms == 295000ull);
     /* Panel wake (IOC_DISPLAY_STATE val=1) preserves 15s abort cooldown so rapid sleep->wake->sleep won't abort-loop */
     act = 0u;
-    assert(tb376fc_wifi_a11_handle_ioctl(&st, 1, TB376FC_A11_IOC_DISPLAY_STATE, &disp1, NULL, &zero_len, 0u, 205000ull, &act) == 0);
-    assert((act & TB376FC_A11_ACT_SCAN_INTERACTIVE) != 0u && st.scan_abort_cooldown_until_ms == 215000ull);
+    assert(tb376fc_wifi_a11_handle_ioctl(&st, 1, TB376FC_A11_IOC_DISPLAY_STATE, &disp1, NULL, &zero_len, 0u, 285000ull, &act) == 0);
+    assert((act & TB376FC_A11_ACT_SCAN_INTERACTIVE) != 0u && st.scan_abort_cooldown_until_ms == 295000ull);
     act = 0u;
-    assert(tb376fc_wifi_a11_handle_ioctl(&st, 1, TB376FC_A11_IOC_SCAN_REQ, &val, sreq, &slen, sizeof(sreq), 214999ull, &act) == 0);
+    assert(tb376fc_wifi_a11_handle_ioctl(&st, 1, TB376FC_A11_IOC_SCAN_REQ, &val, sreq, &slen, sizeof(sreq), 294999ull, &act) == 0);
     assert((act & TB376FC_A11_ACT_POST_SCAN_DONE_NOW) != 0u && (act & TB376FC_A11_ACT_START_HW_SCAN) == 0u);
-    /* After 15s cooldown expires (and age >= 90s) -> HW rescan allowed again */
+    /* After 15s cooldown expires (and age >= 180s) -> HW rescan allowed again */
     act = 0u;
-    assert(tb376fc_wifi_a11_handle_ioctl(&st, 1, TB376FC_A11_IOC_SCAN_REQ, &val, sreq, &slen, sizeof(sreq), 215000ull, &act) == 0);
-    assert((act & TB376FC_A11_ACT_START_HW_SCAN) != 0u);
+    assert(tb376fc_wifi_a11_handle_ioctl(&st, 1, TB376FC_A11_IOC_SCAN_REQ, &val, sreq, &slen, sizeof(sreq), 295000ull, &act) == 0);
+    assert((act & TB376FC_A11_ACT_START_HW_SCAN) != 0u && (act & TB376FC_A11_ACT_HW_SCAN_INTERACTIVE) == 0u);
 
     /* Explicit Settings -> Wi-Fi (IOC_APP_STATE) overrides abort cooldown immediately */
-    tb376fc_wifi_a11_note_hw_scan_aborted(&st, 220000ull);
+    tb376fc_wifi_a11_note_hw_scan_aborted(&st, 300000ull);
     act = 0u;
-    assert(tb376fc_wifi_a11_handle_ioctl(&st, 1, TB376FC_A11_IOC_APP_STATE, &val, app_state, &as_len, sizeof(app_state), 221000ull, &act) == 0);
+    assert(tb376fc_wifi_a11_handle_ioctl(&st, 1, TB376FC_A11_IOC_APP_STATE, &val, app_state, &as_len, sizeof(app_state), 301000ull, &act) == 0);
     assert(st.scan_abort_cooldown_until_ms == 0ull);
     act = 0u;
-    assert(tb376fc_wifi_a11_handle_ioctl(&st, 1, TB376FC_A11_IOC_SCAN_REQ, &val, sreq, &slen, sizeof(sreq), 221000ull, &act) == 0);
-    assert((act & TB376FC_A11_ACT_START_HW_SCAN) != 0u);
+    assert(tb376fc_wifi_a11_handle_ioctl(&st, 1, TB376FC_A11_IOC_SCAN_REQ, &val, sreq, &slen, sizeof(sreq), 301000ull, &act) == 0);
+    assert((act & TB376FC_A11_ACT_START_HW_SCAN) != 0u && (act & TB376FC_A11_ACT_HW_SCAN_INTERACTIVE) != 0u);
 
-    /* 4) Associated state keeps 30s OTA TTL even after streak >= 3 */
+    /* 4) Associated state keeps 30s OTA TTL + ACT_HW_SCAN_INTERACTIVE even after streak >= 3 */
     tb376fc_wifi_a11_set_aps(&st, &ap, 1u, 300000ull);
     tb376fc_wifi_a11_complete_assoc(&st, TB376FC_A11_ASSOC_RES_SUCCESS, 0u, &ap, 1u, 8u, 433u);
     st.interactive_scan_hint = 0u;
     act = 0u;
     assert(tb376fc_wifi_a11_handle_ioctl(&st, 1, TB376FC_A11_IOC_SCAN_REQ, &val, sreq, &slen, sizeof(sreq), 330000ull, &act) == 0);
-    assert((act & TB376FC_A11_ACT_POST_SCAN_DONE_NOW) != 0u && (act & TB376FC_A11_ACT_START_HW_SCAN) != 0u);
+    assert((act & TB376FC_A11_ACT_POST_SCAN_DONE_NOW) != 0u &&
+           (act & TB376FC_A11_ACT_START_HW_SCAN) != 0u &&
+           (act & TB376FC_A11_ACT_HW_SCAN_INTERACTIVE) != 0u);
 
-    /* 5) Empty AP cache (ap_count == 0) NEVER suppresses immediate HW scan even after abort */
+    /* 5) Empty AP cache (ap_count == 0) NEVER suppresses immediate foreground HW scan even after abort */
     Tb376fcWifiA11State st0;
     tb376fc_wifi_a11_init(&st0, NULL, test_log_cb, NULL);
     tb376fc_wifi_a11_set_aps(&st0, NULL, 0u, 10000ull);
@@ -606,7 +620,9 @@ static void test_unassoc_scan_ttl_interactive_and_abort_cooldown(void) {
     assert(st0.scan_abort_cooldown_until_ms == 0ull);
     act = 0u;
     assert(tb376fc_wifi_a11_handle_ioctl(&st0, 1, TB376FC_A11_IOC_SCAN_REQ, &val, sreq, &slen, sizeof(sreq), 21000ull, &act) == 0);
-    assert((act & TB376FC_A11_ACT_POST_SCAN_DONE_NOW) == 0u && (act & TB376FC_A11_ACT_START_HW_SCAN) != 0u);
+    assert((act & TB376FC_A11_ACT_POST_SCAN_DONE_NOW) == 0u &&
+           (act & TB376FC_A11_ACT_START_HW_SCAN) != 0u &&
+           (act & TB376FC_A11_ACT_HW_SCAN_INTERACTIVE) != 0u);
 }
 
 int main(void) {

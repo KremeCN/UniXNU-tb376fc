@@ -689,6 +689,7 @@ typedef struct {
     uint64_t ncmIntTrbPhys;
     uint8_t *ncmIntBufVirt;
     uint64_t ncmIntBufPhys;
+    uint32_t configGeneration;
 } Tb376fcDwc3Engine;
 
 // ---------------------------------------------------------------------------

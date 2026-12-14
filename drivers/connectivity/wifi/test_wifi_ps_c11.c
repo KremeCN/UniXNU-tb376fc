@@ -384,6 +384,21 @@ int main(void) {
                 assert(!tb376fc_wifi_ce_reassemble_one(NULL, NULL, NULL, dummy, sizeof(dummy), &out_len, 4u));
                 assert(out_len == 0u);
             }
+            /* Unassociated BG scan touch-active deferral gate (ISO C11 -pedantic) */
+            {
+                Tb376fcWifiPsTouchGate tg;
+                uint64_t after_ms = 50000ull;
+                tb376fc_wifi_ps_touch_gate_init(&tg, 10u);
+                assert(!tb376fc_wifi_ps_touch_gate_sample(&tg, 10u, 0u, 50000ull));
+                assert(tb376fc_wifi_ps_touch_gate_sample(&tg, 12u, 1u, 50100ull));
+                assert(tb376fc_wifi_ps_should_defer_bg_scan_for_touch(
+                    &tg, false, false, false, true, 50100ull, &after_ms));
+                assert(after_ms == 50100ull + TB376FC_WIFI_PS_BG_SCAN_TOUCH_DEFER_MS);
+                assert(!tb376fc_wifi_ps_should_defer_bg_scan_for_touch(
+                    &tg, true, false, false, true, 50100ull, &after_ms));
+                assert(!tb376fc_wifi_ps_should_defer_bg_scan_for_touch(
+                    &tg, false, false, true, true, 50100ull, &after_ms));
+            }
         }
     }
 

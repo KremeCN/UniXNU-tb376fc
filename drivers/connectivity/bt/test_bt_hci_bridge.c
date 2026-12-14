@@ -2000,6 +2000,132 @@ static void test_2043_foreground_burst_vs_background_coex_and_fal_adv(void) {
     assert(g_fal_adv_hits == 4u); /* strictly bounded to 4 logs per 0x2011 tap */
 }
 
+static void test_deferred_2043_err_sc_gamepad_rpa_and_non_smp_acl_guards(void) {
+    static Tb376fcBtHciBridge br;
+    const uint8_t pub_bd[6] = {0xC0, 0x6F, 0x37, 0x00, 0x00, 0x02};
+    const uint8_t bt_rpa[6] = {0xDD, 0xFD, 0xB6, 0x5A, 0xB2, 0x6C};
+    const uint8_t pad1[6]   = {0x11, 0x22, 0x33, 0x44, 0x55, 0xA1};
+    const uint8_t pad2[6]   = {0x11, 0x22, 0x33, 0x44, 0x55, 0xA2};
+    uint8_t tx[64], rx[64], own_sent = 0xFFu;
+
+    tb376fc_bt_diag_flags = 0u;
+    tb376fc_bt_hci_bridge_init(&br, pub_bd, TB376FC_BT_VSC_MODE_SMART, bt_diag_log_cb, NULL);
+
+    /* Seed host RPA (0x2005) and LE Event Mask with bit 9 (Enhanced Conn Complete) enabled */
+    uint8_t c2005[10] = {0x01, 0x05, 0x20, 6u};
+    memcpy(c2005 + 4u, bt_rpa, 6u);
+    assert(tb376fc_bt_hci_bridge_feed_host_tx(&br, c2005, sizeof(c2005)) == 0u);
+    assert(tb376fc_bt_hci_bridge_pop_uart_tx(&br, tx, sizeof(tx)) == 10u);
+
+    const uint8_t c2001_enh[12] = {0x01, 0x01, 0x20, 8u, 0xFF, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+    assert(tb376fc_bt_hci_bridge_feed_host_tx(&br, c2001_enh, sizeof(c2001_enh)) == 0u);
+    assert(tb376fc_bt_hci_bridge_pop_uart_tx(&br, tx, sizeof(tx)) == 12u);
+
+    /* 1a. Deferred 0x2043 flushed post-establish rejected with CS(st=0x0C) -> synthetic LE Enhanced CC error */
+    uint8_t enh_cc[34];
+    memset(enh_cc, 0, sizeof(enh_cc));
+    enh_cc[0] = 0x04u; enh_cc[1] = 0x3Eu; enh_cc[2] = 31u; enh_cc[3] = 0x0Au;
+    test_wr_le16(enh_cc + 5u, 0x000Cu);
+    assert(tb376fc_bt_hci_bridge_feed_uart_rx(&br, enh_cc, sizeof(enh_cc)) == sizeof(enh_cc));
+    assert(tb376fc_bt_hci_bridge_pop_host_rx(&br, rx, sizeof(rx)) == sizeof(enh_cc));
+    assert(br.le_establishing_hdl == 0x000Cu);
+
+    uint8_t c2043[46];
+    memset(c2043, 0, sizeof(c2043));
+    c2043[0] = 0x01u; test_wr_le16(c2043 + 1u, 0x2043u); c2043[3] = 42u;
+    c2043[4] = 0x01u; c2043[5] = 0x00u; c2043[13] = 0x03u;
+    test_wr_le16(c2043 + 14u, 0x0040u); test_wr_le16(c2043 + 16u, 0x0020u);
+    test_wr_le16(c2043 + 18u, 0x0008u); test_wr_le16(c2043 + 20u, 0x0018u);
+    test_wr_le16(c2043 + 24u, 72u);
+    /* Deferred while 0x000C is establishing -> host gets synthetic CS(st=0x00) immediately */
+    assert(tb376fc_bt_hci_bridge_feed_host_tx(&br, c2043, sizeof(c2043)) == 7u);
+    assert(tb376fc_bt_hci_bridge_pop_host_rx(&br, rx, sizeof(rx)) == 7u);
+    assert(rx[1] == 0x0Fu && rx[3] == 0x00u && test_rd_le16(rx + 5u) == 0x2043u);
+    assert(tb376fc_bt_hci_bridge_uart_tx_avail(&br) == 0u);
+
+    /* Finish establishing 0x000C -> deferred 0x2043 flushes to controller with MAP_SWALLOW */
+    const uint8_t evt0c[11] = {0x04, 0x0C, 8u, 0x00, 0x0C, 0x00, 0x0A, 0x59, 0x00, 0x01, 0x00};
+    assert(tb376fc_bt_hci_bridge_feed_uart_rx(&br, evt0c, sizeof(evt0c)) == sizeof(evt0c));
+    assert(tb376fc_bt_hci_bridge_pop_host_rx(&br, rx, sizeof(rx)) == sizeof(evt0c));
+    assert(tb376fc_bt_hci_bridge_pop_uart_tx(&br, tx, sizeof(tx)) == 30u);
+
+    /* Controller rejects flushed 0x2043 with CS(st=0x0C) -> MUST emit synthetic LE Enhanced CC(st=0x0C)! */
+    const uint8_t cs_err[7] = {0x04, 0x0F, 4u, 0x0Cu, 1u, 0x43, 0x20};
+    assert(tb376fc_bt_hci_bridge_feed_uart_rx(&br, cs_err, sizeof(cs_err)) == 34u);
+    assert(tb376fc_bt_hci_bridge_pop_host_rx(&br, rx, sizeof(rx)) == 34u);
+    assert(rx[0] == 0x04u && rx[1] == 0x3Eu && rx[2] == 31u && rx[3] == 0x0Au && rx[4] == 0x0Cu);
+
+    /* 1b. Same with bit 9 of le_event_mask cleared -> CC(0x2043, st=0x09) synthesizes legacy LE CC(0x01, st=0x09) */
+    const uint8_t c2001_leg[12] = {0x01, 0x01, 0x20, 8u, 0xFF, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+    assert(tb376fc_bt_hci_bridge_feed_host_tx(&br, c2001_leg, sizeof(c2001_leg)) == 0u);
+    assert(tb376fc_bt_hci_bridge_pop_uart_tx(&br, tx, sizeof(tx)) == 12u);
+
+    test_wr_le16(enh_cc + 5u, 0x000Du);
+    assert(tb376fc_bt_hci_bridge_feed_uart_rx(&br, enh_cc, sizeof(enh_cc)) == sizeof(enh_cc));
+    (void)tb376fc_bt_hci_bridge_pop_host_rx(&br, rx, sizeof(rx));
+    assert(tb376fc_bt_hci_bridge_feed_host_tx(&br, c2043, sizeof(c2043)) == 7u);
+    (void)tb376fc_bt_hci_bridge_pop_host_rx(&br, rx, sizeof(rx));
+    const uint8_t evt0c_d[11] = {0x04, 0x0C, 8u, 0x00, 0x0D, 0x00, 0x0A, 0x59, 0x00, 0x01, 0x00};
+    assert(tb376fc_bt_hci_bridge_feed_uart_rx(&br, evt0c_d, sizeof(evt0c_d)) == sizeof(evt0c_d));
+    (void)tb376fc_bt_hci_bridge_pop_host_rx(&br, rx, sizeof(rx));
+    assert(tb376fc_bt_hci_bridge_pop_uart_tx(&br, tx, sizeof(tx)) == 30u);
+
+    const uint8_t cc_err[7] = {0x04, 0x0E, 4u, 1u, 0x43, 0x20, 0x09u};
+    assert(tb376fc_bt_hci_bridge_feed_uart_rx(&br, cc_err, sizeof(cc_err)) == 22u);
+    assert(tb376fc_bt_hci_bridge_pop_host_rx(&br, rx, sizeof(rx)) == 22u);
+    assert(rx[0] == 0x04u && rx[1] == 0x3Eu && rx[2] == 19u && rx[3] == 0x01u && rx[4] == 0x09u);
+
+    /* 2. SC-only BLE Gamepads (IO=0x03) rejecting stripped SC with 0x05 or 0x0D -> RPA fallback cached! */
+    helper_fail_passkey_smp_on_pub(&br, 0x0021u, pad1, 0x05u, 0, 1, 0x03u); /* Pairing Not Supported */
+    assert(br.rpa_peer_count == 1u && memcmp(br.rpa_peer_bd[0], pad1, 6u) == 0);
+    helper_send_2043_direct(&br, pad1, &own_sent);
+    assert(own_sent == 0x01u && br.init_own_forced_public == 0u);
+
+    helper_fail_passkey_smp_on_pub(&br, 0x0022u, pad2, 0x0Du, 0, 1, 0x03u); /* Key Rejected */
+    assert(br.rpa_peer_count == 2u && memcmp(br.rpa_peer_bd[0], pad2, 6u) == 0);
+    helper_send_2043_direct(&br, pad2, &own_sent);
+    assert(own_sent == 0x01u && br.init_own_forced_public == 0u);
+
+    /* 3. LE ACL PB=1 continuation fragment (e.g. long BLE HOGP gamepad report) carrying 0x06 0x00
+     *    at bytes 7..8 and 0x05 0x04 at bytes 9..10 MUST NOT enter SMP bridge or pollute RPA cache! */
+    const uint8_t pad3[6] = {0x99, 0x88, 0x77, 0x66, 0x55, 0xA3};
+    helper_send_2043_direct(&br, pad3, &own_sent);
+    assert(own_sent == 0x00u);
+    test_wr_le16(enh_cc + 5u, 0x0023u); enh_cc[8] = 0x01u;
+    memcpy(enh_cc + 9u, pad3, 6u);
+    assert(tb376fc_bt_hci_bridge_feed_uart_rx(&br, enh_cc, sizeof(enh_cc)) == sizeof(enh_cc));
+    (void)tb376fc_bt_hci_bridge_pop_host_rx(&br, rx, sizeof(rx));
+    const uint8_t evt0c_23[11] = {0x04, 0x0C, 8u, 0x00, 0x23, 0x00, 0x0A, 0x59, 0x00, 0x01, 0x00};
+    assert(tb376fc_bt_hci_bridge_feed_uart_rx(&br, evt0c_23, sizeof(evt0c_23)) == sizeof(evt0c_23));
+    (void)tb376fc_bt_hci_bridge_pop_host_rx(&br, rx, sizeof(rx));
+    const uint8_t rpa_before = br.rpa_peer_count;
+    /* PB=1 (0x1000) continuation fragment with accidental bytes 0x06,0x00 at offset 7..8 and 0x05,0x04 at 9..10 */
+    const uint8_t le_cont_rx[11] = {0x02u, 0x23u, 0x10u, 6u, 0u, 2u, 0u, 0x06u, 0x00u, 0x05u, 0x04u};
+    assert(tb376fc_bt_hci_bridge_feed_uart_rx(&br, le_cont_rx, sizeof(le_cont_rx)) == sizeof(le_cont_rx));
+    assert(tb376fc_bt_hci_bridge_pop_host_rx(&br, rx, sizeof(rx)) == sizeof(le_cont_rx));
+    assert(memcmp(rx, le_cont_rx, sizeof(le_cont_rx)) == 0);
+    assert(br.rpa_peer_count == rpa_before); /* NOT misclassified as SMP Pairing Failed! */
+
+    /* 4. Classic BR/EDR ACL handle carrying 0x06 0x00 at bytes 7..8 MUST NOT burn SMP diag budget */
+    uint8_t cl_cc[14];
+    memset(cl_cc, 0, sizeof(cl_cc));
+    cl_cc[0] = 0x04u; cl_cc[1] = 0x03u; cl_cc[2] = 11u; cl_cc[3] = 0x00u;
+    test_wr_le16(cl_cc + 4u, 0x0030u); cl_cc[12] = 0x01u;
+    assert(tb376fc_bt_hci_bridge_feed_uart_rx(&br, cl_cc, sizeof(cl_cc)) == sizeof(cl_cc));
+    (void)tb376fc_bt_hci_bridge_pop_host_rx(&br, rx, sizeof(rx));
+    const uint32_t budget_before = br.diag_log_budget;
+    br.acl_tx_diag_cnt = 32u; /* Suppress routine first-32 ACL diag; only SMP would spend budget */
+    br.acl_rx_diag_cnt = 32u;
+    const uint8_t cl_acl[12] = {0x02u, 0x30u, 0x20u, 7u, 0u, 3u, 0u, 0x06u, 0x00u, 0x05u, 0x04u, 0x99u};
+    assert(tb376fc_bt_hci_bridge_feed_host_tx(&br, cl_acl, sizeof(cl_acl)) == 0u);
+    assert(tb376fc_bt_hci_bridge_pop_uart_tx(&br, tx, sizeof(tx)) == sizeof(cl_acl));
+    assert(memcmp(tx, cl_acl, sizeof(cl_acl)) == 0);
+    assert(tb376fc_bt_hci_bridge_feed_uart_rx(&br, cl_acl, sizeof(cl_acl)) == sizeof(cl_acl));
+    assert(tb376fc_bt_hci_bridge_pop_host_rx(&br, rx, sizeof(rx)) == sizeof(cl_acl));
+    assert(memcmp(rx, cl_acl, sizeof(cl_acl)) == 0);
+    assert(br.diag_log_budget == budget_before);
+}
+
 int main(void) {
     test_vsc_interception();
     test_standard_hci_and_acl_passthrough_fragmented();
@@ -2021,6 +2147,7 @@ int main(void) {
     test_smp_init_forced_public_deferred_2043_and_le_est_guards();
     test_smp_sc_capability_pairing_response_legacy_bridge();
     test_2043_foreground_burst_vs_background_coex_and_fal_adv();
+    test_deferred_2043_err_sc_gamepad_rpa_and_non_smp_acl_guards();
     assert(g_log_lines > 0u);
     printf("PASS [test_bt_hci_bridge]: BT HCI BRIDGE UNIT TESTS PASSED (logs=%u diag=%u)\n", g_log_lines, g_diag_hits);
     return 0;

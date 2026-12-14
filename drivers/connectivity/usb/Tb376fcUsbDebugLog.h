@@ -2,8 +2,7 @@
 // Lenovo Xiaoxin Pad Pro 13 (Lenovo TB376FC, Qualcomm SM8735 / TUNAP)
 // Live USB Debuglog over SM8735 DWC3.1 Interface 1 Bulk EP 0x02 (OUT) / 0x82 (IN)
 //
-// Layers cleanly on top of the device-verified UniXNU-tb376fc/package/Tb376fcDwc3Usb.{h,cpp}
-// engine (05ac:12a8, 480 Mbps HS / 5 Gbps SS) without modifying UniXNU-tb376fc/.
+// Layers cleanly on top of Tb376fcDwc3Usb.{h,cpp} (05ac:12a8, 480 Mbps HS / 5 Gbps SS).
 //
 // Safety posture:
 //   - Fail-closed OFF by default.
@@ -84,6 +83,19 @@ enum {
     TB376FC_USBDBG_CMD_FLUSH = 0x83,
     TB376FC_USBDBG_CMD_SET_LEVEL = 0x84
 };
+
+#ifndef TB376FC_USBDBG_SWIPE_MAX_PROFILE
+#define TB376FC_USBDBG_SWIPE_MAX_PROFILE       UINT8_C(15)
+#endif
+#ifndef TB376FC_USBDBG_CMD_PERF_CTRL
+#define TB376FC_USBDBG_CMD_PERF_CTRL           UINT8_C(0x8E)
+#endif
+#ifndef TB376FC_USBDBG_CMD_PERF_PULL
+#define TB376FC_USBDBG_CMD_PERF_PULL           UINT8_C(0x8F)
+#endif
+#ifndef TB376FC_USBDBG_PKT_PERF_DATA
+#define TB376FC_USBDBG_PKT_PERF_DATA           UINT8_C(0x0B)
+#endif
 
 // Severity levels (syslog-compatible)
 enum {
@@ -204,6 +216,7 @@ typedef struct {
     uint64_t rxCmdsProcessed;
     uint64_t rxMalformed;
     uint32_t smmuFaultCount;
+    uint32_t boundConfigGen;
 } Tb376fcUsbDbgSession;
 
 // ---------------------------------------------------------------------------

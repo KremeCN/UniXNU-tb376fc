@@ -90,6 +90,7 @@ struct MockSdHw {
     uint32_t pendingApp = 0;
     uint32_t resp[4] = {};
     uint32_t dat0BusyPolls = 0;
+    uint32_t postWriteDat0BusyPolls = 0;
     uint32_t cmd13BusyPolls = 0;
     uint32_t cidPsn = 0x11223344U;
     uint32_t rscId = 0x00030000U; /* SM8735P Apps RSC v3.0 */
@@ -586,6 +587,10 @@ int mockWr(void *raw, uint64_t pa, uint32_t val) {
                     }
                 }
                 hw->pioWriteActive = false;
+                if (hw->postWriteDat0BusyPolls > 0U) {
+                    hw->dat0BusyPolls = hw->postWriteDat0BusyPolls;
+                    hw->postWriteDat0BusyPolls = 0U;
+                }
                 hw->regs[TB376FC_SD_SDHC2_BASE + TB376FC_SDHCI_PRESENT_STATE] &= ~TB376FC_SDHCI_PSTATE_BUF_WR_EN;
                 hw->regs[TB376FC_SD_SDHC2_BASE + TB376FC_SDHCI_INT_STATUS] |= TB376FC_SDHCI_INT_XFER_COMPLETE;
             }
@@ -1563,6 +1568,64 @@ static void testCardSwapIsolationAndHotplugSleepRollback() {
     /* After wake, card still inserted -> MUST fire HP_INSERTED again cleanly */
     CHK(tb376fc_sd_hotplug_step(&hp, 1U) == TB376FC_SD_HP_NONE, "post-wake tick 1 debouncing");
     CHK(tb376fc_sd_hotplug_step(&hp, 1U) == TB376FC_SD_HP_INSERTED, "post-wake tick 2 re-detects insert");
+
+    /* 3. S2Idle deferred suspend & WAKE_EJECTED 0 Hz re-park + active_io_count remount guard */
+    const uint64_t t0 = UINT64_C(50000000000);
+    CHK(!tb376fc_sd_should_resuspend_in_sleep(1U, 0U, 1U, 1U, t0 + UINT64_C(5000000000), t0),
+        "active_io_count > 0 blocks S2Idle re-suspend");
+    CHK(!tb376fc_sd_should_resuspend_in_sleep(1U, 0U, 1U, 0U, t0 + UINT64_C(1500000000), t0),
+        "recent write/read (<2s quiet) blocks S2Idle re-suspend");
+    CHK(tb376fc_sd_should_resuspend_in_sleep(1U, 0U, 1U, 0U, t0 + UINT64_C(2000000000), t0),
+        "quiet >=2s with active_io_count==0 permits S2Idle re-suspend");
+    CHK(tb376fc_sd_should_resuspend_in_sleep(1U, 0U, 0U, 0U, t0 + UINT64_C(1000000), t0),
+        "WAKE_EJECTED (initialized==0) re-arms suspended=1 immediately to restore 0 Hz park");
+    CHK(!tb376fc_sd_should_resuspend_in_sleep(0U, 0U, 0U, 0U, t0, t0),
+        "awake (sleeping_flag==0) never re-suspends");
+    CHK(!tb376fc_sd_should_resuspend_in_sleep(1U, 1U, 0U, 0U, t0, t0),
+        "already suspended skips duplicate re-suspend");
+
+    Tb376fcSdRemountInputs remIn{};
+    remIn.remount_enabled   = 1U;
+    remIn.media_online      = 1U;
+    remIn.lifs_count        = 1U;
+    remIn.fp_setup_seen     = 1U;
+    remIn.total_reads       = TB376FC_SD_REMOUNT_MIN_READS;
+    remIn.last_io_ns        = t0;
+    remIn.first_io_burst_ns = t0;
+    remIn.fp_setup_ns       = t0;
+    remIn.now_ns            = t0 + TB376FC_SD_REMOUNT_FP_SETTLE_NS;
+    remIn.active_io_count   = 1U;
+    CHK(!tb376fc_sd_should_post_boot_remount(&remIn), "active_io_count > 0 blocks post-boot remount");
+    remIn.active_io_count   = 0U;
+    CHK(tb376fc_sd_should_post_boot_remount(&remIn), "active_io_count == 0 allows post-boot remount");
+
+    /* 4. Adaptive msleep yield in sdhciWaitCardNotBusy (DAT0 + CMD13) & ACMD41 */
+    {
+        const uint32_t msleepInitBefore = hw.totalMsleepMs;
+        hw.postWriteDat0BusyPolls = 105U;
+        hw.cmd13BusyPolls = 15U;
+        uint8_t wrBlk[512];
+        std::memset(wrBlk, 0xA5, sizeof(wrBlk));
+        CHK(tb376fc_sd_write_blocks(&bdev, 5ULL, 1U, wrBlk, sizeof(wrBlk)) == TB376FC_SD_OK,
+            "write with >1ms DAT0 + CMD13 busy completes cleanly");
+        CHK(hw.dat0BusyPolls == 0U && hw.cmd13BusyPolls == 0U,
+            "both post-write DAT0 and CMD13 busy loops drained completely");
+        CHK(hw.totalMsleepMs >= msleepInitBefore + 10U,
+            "sdhciWaitCardNotBusy yielded via ops->msleep on slow DAT0/CMD13 busy");
+    }
+    {
+        MockSdHw hw2;
+        hw2.setupMockCardBlocks();
+        hw2.regs[TB376FC_SD_GPIO39_IO_PA] = 1U;
+        Tb376fcSdHwOps ops2{&hw2, mockRd, mockWr, mockBarrier, mockUdelay, mockMsleep, mockNow,
+                            mockWr16, mockWr8, mockReadFifo32, 0U};
+        Tb376fcSdBlockDev bdev2;
+        tb376fc_sd_zero_volatile(&bdev2, sizeof(bdev2));
+        Tb376fcSdActiveResult act2;
+        CHK(tb376fc_sd_reinit_card(&ops2, true, &bdev2, &act2) == TB376FC_SD_OK,
+            "ACMD41 msleep init PASS");
+        CHK(hw2.totalMsleepMs >= 110U, "ACMD41 poll yielded 10ms via ops->msleep (100ms POR + >=10ms ACMD41)");
+    }
 }
 
 }  // namespace

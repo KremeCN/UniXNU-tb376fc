@@ -1062,7 +1062,7 @@ int tb376fc_wifi_a11_handle_ioctl(
         /* When live WCN7750 APs are already cached, deliver SCAN_DONE quickly (~45ms after
          * SET IOC_10 returns so Apple80211ScanAsync has armed [handle+232]=1) so Settings ->
          * Wi-Fi populates immediately without blocking 4s; schedule an async background OTA
-         * rescan after 30s (interactive/associated) or 90s (sustained unassociated background),
+         * rescan after 30s (interactive/associated) or 180s (sustained unassociated background),
          * honoring any 15s cooldown following a sleep-aborted RF scan. */
         if (st->hw_ready && st->ap_count > 0u) {
             const uint32_t interactive = (st->associated != 0u || st->interactive_scan_hint != 0u) ? 1u : 0u;
@@ -1081,6 +1081,9 @@ int tb376fc_wifi_a11_handle_ioctl(
                 *out_actions |= TB376FC_A11_ACT_POST_SCAN_DONE_NOW;
                 if (trig_hw != 0u) {
                     *out_actions |= TB376FC_A11_ACT_START_HW_SCAN;
+                    if (interactive != 0u) {
+                        *out_actions |= TB376FC_A11_ACT_HW_SCAN_INTERACTIVE;
+                    }
                 }
             }
             if (st->associated == 0u) {
@@ -1095,7 +1098,9 @@ int tb376fc_wifi_a11_handle_ioctl(
             st->scan_in_progress = 1u;
             st->state = TB376FC_A11_S_SCAN;
             st->interactive_scan_hint = 0u;
-            if (out_actions) *out_actions |= TB376FC_A11_ACT_START_HW_SCAN;
+            if (out_actions) {
+                *out_actions |= (TB376FC_A11_ACT_START_HW_SCAN | TB376FC_A11_ACT_HW_SCAN_INTERACTIVE);
+            }
         }
         return TB376FC_A11_ERR_OK;
 
@@ -1254,7 +1259,7 @@ int tb376fc_wifi_a11_handle_ioctl(
         }
         if (disp_on != 0u) {
             /* Reset scan pacer on panel wake (instant 45 ms cached APs) while preserving the
-             * 90 s unassociated background OTA RF TTL unless an explicit UI/control trigger
+             * 180 s unassociated background OTA RF TTL unless an explicit UI/control trigger
              * fires (APP_STATE, SCANCACHE_CLEAR, POWER 0->1, ASSOCIATE/DISASSOCIATE/DEAUTH). */
             if (out_actions) *out_actions |= TB376FC_A11_ACT_SCAN_INTERACTIVE;
         }

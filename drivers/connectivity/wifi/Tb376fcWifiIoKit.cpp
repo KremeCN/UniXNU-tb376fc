@@ -482,8 +482,7 @@ IOReturn IO80211APIUserClient::externalMethod(
         mEventSeq = 0u;
         mPipeInited = 1u;
         IOLockUnlock(gEventPipeLock);
-        if (__atomic_load_n(&gEvPipeLogBudget, __ATOMIC_RELAXED) > 0u) {
-            __atomic_fetch_sub(&gEvPipeLogBudget, 1u, __ATOMIC_RELAXED);
+        if (tb376fc_wifi_consume_log_budget(&gEvPipeLogBudget)) {
             char pname[20];
             ioucZero(pname, sizeof(pname));
             proc_selfname(pname, static_cast<int>(sizeof(pname)));
@@ -571,8 +570,7 @@ IOReturn IO80211APIUserClient::externalMethod(
             (void)IOUserClient::releaseAsyncReference64(newRef);
             return kIOReturnNoResources;
         }
-        if (__atomic_load_n(&gEvPipeLogBudget, __ATOMIC_RELAXED) > 0u) {
-            __atomic_fetch_sub(&gEvPipeLogBudget, 1u, __ATOMIC_RELAXED);
+        if (tb376fc_wifi_consume_log_budget(&gEvPipeLogBudget)) {
             char pname[20];
             ioucZero(pname, sizeof(pname));
             proc_selfname(pname, static_cast<int>(sizeof(pname)));
@@ -587,9 +585,7 @@ IOReturn IO80211APIUserClient::externalMethod(
     }
 
     if (selector != 0u && selector != 6u) {
-        const uint32_t rem = __atomic_load_n(&gIocDiagBudget, __ATOMIC_RELAXED);
-        if (rem > 0u) {
-            __atomic_fetch_sub(&gIocDiagBudget, 1u, __ATOMIC_RELAXED);
+        if (tb376fc_wifi_consume_log_budget(&gIocDiagBudget)) {
             IOLog("[tb376fc-wifi-iouc] unsupported sel=%u in=%u out=%u\n",
                   selector, ioucInputTotalBytes(args), ioucOutputCapacity(args));
         }
@@ -725,15 +721,9 @@ IOReturn IO80211APIUserClient::externalMethod(
 
     bool do_log = false;
     if (crit_trace) {
-        if (__atomic_load_n(&gIocDiagCritBudget, __ATOMIC_RELAXED) > 0u) {
-            __atomic_fetch_sub(&gIocDiagCritBudget, 1u, __ATOMIC_RELAXED);
-            do_log = true;
-        }
+        do_log = tb376fc_wifi_consume_log_budget(&gIocDiagCritBudget);
     } else if (first_seen || repeat_or_err || scan_res_trace) {
-        if (__atomic_load_n(&gIocDiagBudget, __ATOMIC_RELAXED) > 0u) {
-            __atomic_fetch_sub(&gIocDiagBudget, 1u, __ATOMIC_RELAXED);
-            do_log = true;
-        }
+        do_log = tb376fc_wifi_consume_log_budget(&gIocDiagBudget);
     }
     if (do_log) {
         char pname[20];
@@ -1052,8 +1042,7 @@ extern "C" uint32_t tb376fc_wifi_iouc_broadcast_event(
         : 0u;
     const bool is_asleep = tb376fc_wifi_ps_is_asleep(panel_on, s2_state);
     if (tb376fc_wifi_ps_should_log_evpipe_tx(event_code, delivered, key_ev, is_asleep) &&
-        __atomic_load_n(&gEvPipeLogBudget, __ATOMIC_RELAXED) > 0u) {
-        __atomic_fetch_sub(&gEvPipeLogBudget, 1u, __ATOMIC_RELAXED);
+        tb376fc_wifi_consume_log_budget(&gEvPipeLogBudget)) {
         IOLog("[tb376fc-wifi-iouc] evpipe tx ev=%u len=%u clients=%u\n",
               event_code, payload_len, delivered);
     }

@@ -785,7 +785,7 @@ bool queueL2capPdu(Tb376fcBtEngine *eng, uint16_t cid, const uint8_t *pdu, uint1
         wrLe16(wire + 3U, chunk);
         btCopy(wire + 5U, sdu + off, chunk);
         if (!pushRawTx(eng, wire, static_cast<uint16_t>(5U + chunk))) return false;
-        eng->aclInFlight++;
+        if (eng->aclInFlight < 0xFFU) eng->aclInFlight++;
         off += chunk;
         first = false;
     }
@@ -1579,6 +1579,8 @@ void handleAttPdu(Tb376fcBtEngine *eng, const uint8_t *pdu, uint16_t len, uint64
     }
 
     if (op == kAttExchangeMtuReq && len >= 3U) {
+        const uint16_t peerMtu = rdLe16(pdu + 1U);
+        eng->attMtu = (peerMtu < 23U) ? 23U : ((peerMtu > 247U) ? 247U : peerMtu);
         const uint8_t rsp[3] = { kAttExchangeMtuRsp, 0xF7U, 0x00U };
         queueL2capPdu(eng, kL2capCidAtt, rsp, sizeof(rsp));
         return;
@@ -1957,6 +1959,15 @@ void handleClassicL2capSigPdu(Tb376fcBtEngine *eng, const uint8_t *pdu, uint16_t
         } else if (code == 0x06U && dlen >= 4U) { // Disconnection Req
             const uint16_t dcid = rdLe16(d + 0U);
             const uint16_t scid = rdLe16(d + 2U);
+            if (dcid == kLocalCidHidCtrl) {
+                eng->hidCtrlRemoteCid     = 0U;
+                eng->hidCtrlCfgLocalDone  = 0U;
+                eng->hidCtrlCfgRemoteDone = 0U;
+            } else if (dcid == kLocalCidHidIntr) {
+                eng->hidIntrRemoteCid     = 0U;
+                eng->hidIntrCfgLocalDone  = 0U;
+                eng->hidIntrCfgRemoteDone = 0U;
+            }
             uint8_t rsp[8];
             rsp[0] = 0x07U;
             rsp[1] = ident;
@@ -2187,10 +2198,17 @@ void handleHciEvent(Tb376fcBtEngine *eng, const uint8_t *wire, uint16_t wireLen,
     }
 
     if (evtCode == kHciEvtNumCompPkts && plen >= 1U) {
+        // BT Core Spec Vol 4 Part E §7.7.19: parallel arrays
+        // Connection_Handle[0..numH-1] followed by Num_Completed_Packets[0..numH-1].
         const uint8_t numH = p[0];
-        for (uint8_t i = 0U; i < numH && (1U + (i + 1U) * 4U) <= plen; ++i) {
-            const uint16_t done = rdLe16(p + 1U + i * 4U + 2U);
-            eng->aclInFlight = (eng->aclInFlight > done) ? static_cast<uint8_t>(eng->aclInFlight - done) : 0U;
+        if (static_cast<size_t>(1U + static_cast<size_t>(numH) * 4U) <= plen) {
+            for (uint8_t i = 0U; i < numH; ++i) {
+                const uint16_t hdl  = static_cast<uint16_t>(rdLe16(p + 1U + static_cast<size_t>(i) * 2U) & 0x0FFFU);
+                const uint16_t done = rdLe16(p + 1U + static_cast<size_t>(numH) * 2U + static_cast<size_t>(i) * 2U);
+                if (hdl == eng->connHandle) {
+                    eng->aclInFlight = (eng->aclInFlight > done) ? static_cast<uint8_t>(eng->aclInFlight - done) : 0U;
+                }
+            }
         }
         return;
     }
@@ -2424,11 +2442,18 @@ void handleHciEvent(Tb376fcBtEngine *eng, const uint8_t *wire, uint16_t wireLen,
             sb.puts(" reason=0x");
             sb.putHexByte(p[3], false);
             emitLog(eng, line);
-            eng->connHandle    = TB376FC_BT_ENG_CONN_HANDLE_NONE;
-            eng->connEncrypted = 0U;
-            eng->connState     = TB376FC_BT_ENG_CONN_IDLE;
-            eng->aclReasmLen   = 0U;
-            eng->aclReasmHave  = 0U;
+            eng->connHandle           = TB376FC_BT_ENG_CONN_HANDLE_NONE;
+            eng->connEncrypted        = 0U;
+            eng->connState            = TB376FC_BT_ENG_CONN_IDLE;
+            eng->aclInFlight          = 0U;
+            eng->aclReasmLen          = 0U;
+            eng->aclReasmHave         = 0U;
+            eng->hidCtrlRemoteCid     = 0U;
+            eng->hidIntrRemoteCid     = 0U;
+            eng->hidCtrlCfgLocalDone  = 0U;
+            eng->hidCtrlCfgRemoteDone = 0U;
+            eng->hidIntrCfgLocalDone  = 0U;
+            eng->hidIntrCfgRemoteDone = 0U;
             btZero(&eng->hidLayout, sizeof(eng->hidLayout));
         }
         return;

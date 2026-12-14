@@ -1235,6 +1235,9 @@ static void sco_hdl_add(
     }
     for (uint8_t i = 0u; i < br->sco_active_count; ++i) {
         if (br->sco_active_hdls[i] == hdl) {
+            if (sw_msbc && br->sco_rx_air_len[i] != rx_air_len) {
+                br->sco_msbc.rx_air_accum = 0u;
+            }
             br->sco_tx_air_len[i] = tx_air_len;
             br->sco_rx_air_len[i] = rx_air_len;
             br->sco_tx_host_len[i] = tx_host_len;
@@ -2375,7 +2378,9 @@ static void smp_note_pairing_failed(
          (reason == 0x04u || reason == 0x08u || reason == 0x03u ||
           reason == 0x07u || reason == 0x0Au || reason == 0x0Bu));
     const int sc_stripped_rej =
-        (is_rx && (reason == 0x03u || reason == 0x07u || reason == 0x0Au) &&
+        (is_rx &&
+         (reason == 0x03u || reason == 0x05u || reason == 0x07u ||
+          reason == 0x0Au || reason == 0x0Du) &&
          slot->smp_state >= 1u && (slot->preq_bt[3] & 0x08u) != 0u);
     if (confirm_fail || non_jw_fail || sc_stripped_rej) {
         rpa_peer_cache_record(br, slot->peer_addr);
@@ -2462,7 +2467,8 @@ static uint32_t handle_host_tx_packet(Tb376fcBtHciBridge *br, const uint8_t *pkt
             } else if (!is_le) {
                 log_classic_a2dp_snoop(br, pkt, len, 0);
             }
-            const int is_smp = (len >= 9u && br_rd_le16(pkt + 7u) == 0x0006u);
+            const int is_smp = (is_le && (pb == 0u || pb == 2u) &&
+                                len >= 9u && br_rd_le16(pkt + 7u) == 0x0006u);
             if ((br->acl_tx_diag_cnt < 32u || is_smp) && br->diag_log_budget > 0u) {
                 br->acl_tx_diag_cnt++;
                 br->diag_log_budget--;
@@ -3875,8 +3881,8 @@ static uint32_t handle_host_tx_packet(Tb376fcBtHciBridge *br, const uint8_t *pkt
                 uint8_t ecmd[63]; /* 4B H4 + 59B params */
                 const uint16_t vs = br_rd_le16(p + 12u);
                 const uint8_t is_trans = ((vs & 0x0003u) == 0x0003u) ? 1u : 0u;
-                br->sco_pending_sw_msbc = (is_trans && ((tb376fc_bt_diag_flags & 0x1800u) == 0u)) ? 1u : 0u;
-                br->sco_pending_cvsd_pcm = (!is_trans && sco_vs_is_cvsd_pcm16(vs)) ? 1u : 0u;
+                const uint8_t pend_sw_msbc = (is_trans && ((tb376fc_bt_diag_flags & 0x1800u) == 0u)) ? 1u : 0u;
+                const uint8_t pend_cvsd_pcm = (!is_trans && sco_vs_is_cvsd_pcm16(vs)) ? 1u : 0u;
                 ecmd[0] = TB376FC_BT_BRIDGE_H4_CMD;
                 br_wr_le16(ecmd + 1u, HCI_OP_ENH_SETUP_SYNC_CONN);
                 ecmd[3] = 59u;
@@ -3884,6 +3890,8 @@ static uint32_t handle_host_tx_packet(Tb376fcBtHciBridge *br, const uint8_t *pkt
                 ecmd[5] = p[1];
                 fill_enhanced_sync_params(ecmd + 6u, p + 2u);
                 if (rb_push_all(&br->uart_tx_q, ecmd, sizeof(ecmd)) == sizeof(ecmd)) {
+                    br->sco_pending_sw_msbc = pend_sw_msbc;
+                    br->sco_pending_cvsd_pcm = pend_cvsd_pcm;
                     br->uart_tx_pkts++;
                     br->sco_translated++;
                     cc_map_push(br->map_sync_conn_q,
@@ -3916,14 +3924,16 @@ static uint32_t handle_host_tx_packet(Tb376fcBtHciBridge *br, const uint8_t *pkt
                 uint8_t ecmd[67]; /* 4B H4 + 63B params */
                 const uint16_t vs = br_rd_le16(p + 16u);
                 const uint8_t is_trans = ((vs & 0x0003u) == 0x0003u) ? 1u : 0u;
-                br->sco_pending_sw_msbc = (is_trans && ((tb376fc_bt_diag_flags & 0x1800u) == 0u)) ? 1u : 0u;
-                br->sco_pending_cvsd_pcm = (!is_trans && sco_vs_is_cvsd_pcm16(vs)) ? 1u : 0u;
+                const uint8_t pend_sw_msbc = (is_trans && ((tb376fc_bt_diag_flags & 0x1800u) == 0u)) ? 1u : 0u;
+                const uint8_t pend_cvsd_pcm = (!is_trans && sco_vs_is_cvsd_pcm16(vs)) ? 1u : 0u;
                 ecmd[0] = TB376FC_BT_BRIDGE_H4_CMD;
                 br_wr_le16(ecmd + 1u, HCI_OP_ENH_ACCEPT_SYNC_CONN);
                 ecmd[3] = 63u;
                 br_copy(ecmd + 4u, p, 6u); /* BD_ADDR */
                 fill_enhanced_sync_params(ecmd + 10u, p + 6u);
                 if (rb_push_all(&br->uart_tx_q, ecmd, sizeof(ecmd)) == sizeof(ecmd)) {
+                    br->sco_pending_sw_msbc = pend_sw_msbc;
+                    br->sco_pending_cvsd_pcm = pend_cvsd_pcm;
                     br->uart_tx_pkts++;
                     br->sco_translated++;
                     cc_map_push(br->map_sync_conn_q,
@@ -3959,8 +3969,8 @@ static uint32_t handle_host_tx_packet(Tb376fcBtHciBridge *br, const uint8_t *pkt
                     ((air_cf == 0x03u || air_cf == 0x05u) &&
                      host_cf == 0x04u && host_bits == 16u &&
                      ((tb376fc_bt_diag_flags & 0x1800u) == 0u)) ? 1 : 0;
-                br->sco_pending_sw_msbc = want_direct_sw_msbc ? 1u : 0u;
-                br->sco_pending_cvsd_pcm = (air_cf == 0x02u && host_cf == 0x04u && host_bits == 16u) ? 1u : 0u;
+                const uint8_t pend_sw_msbc = want_direct_sw_msbc ? 1u : 0u;
+                const uint8_t pend_cvsd_pcm = (air_cf == 0x02u && host_cf == 0x04u && host_bits == 16u) ? 1u : 0u;
                 if (want_direct_sw_msbc) {
                     /* Host sends 16-bit Linear PCM over HCI for WBS mSBC: bridge in SW over Transparent air */
                     fix[base_off + 8u]  = 0x03u;
@@ -3981,6 +3991,8 @@ static uint32_t handle_host_tx_packet(Tb376fcBtHciBridge *br, const uint8_t *pkt
                 fix[dp_off + 2u] = 0x00u; /* Input_Transport_Unit_Size = 0 */
                 fix[dp_off + 3u] = 0x00u; /* Output_Transport_Unit_Size = 0 */
                 if (rb_push_all(&br->uart_tx_q, fix, len) == len) {
+                    br->sco_pending_sw_msbc = pend_sw_msbc;
+                    br->sco_pending_cvsd_pcm = pend_cvsd_pcm;
                     br->uart_tx_pkts++;
                     cc_map_push(br->map_sync_conn_q,
                                 &br->map_sync_conn_head,
@@ -4487,10 +4499,14 @@ static uint32_t handle_uart_rx_packet(Tb376fcBtHciBridge *br, uint8_t *pkt, uint
         if (br->pen_snoop_enabled) {
             pen_snoop_feed_l2cap_att(br, pkt, len, 1);
         }
-        if (!le_conn_contains(br, br_rd_le16(pkt + 1u) & 0x0FFFu)) {
+        const uint16_t rx_hf = br_rd_le16(pkt + 1u);
+        const uint8_t rx_pb = (uint8_t)((rx_hf >> 12u) & 0x3u);
+        const int rx_is_le = le_conn_contains(br, rx_hf & 0x0FFFu);
+        if (!rx_is_le) {
             log_classic_a2dp_snoop(br, pkt, len, 1);
         }
-        const int is_smp_rx = (len >= 9u && br_rd_le16(pkt + 7u) == 0x0006u);
+        const int is_smp_rx = (rx_is_le && (rx_pb == 0u || rx_pb == 2u) &&
+                               len >= 9u && br_rd_le16(pkt + 7u) == 0x0006u);
         if ((br->acl_rx_diag_cnt < 32u || is_smp_rx) && br->diag_log_budget > 0u) {
             const uint16_t hf = br_rd_le16(pkt + 1u);
             br->acl_rx_diag_cnt++;
@@ -4787,6 +4803,35 @@ static uint32_t handle_uart_rx_packet(Tb376fcBtHciBridge *br, uint8_t *pkt, uint
                                                &br->map_le_create_conn_head,
                                                &br->map_le_create_conn_count);
             if (mapped == TB376FC_BT_MAP_SWALLOW) {
+                if (st != 0x00u) {
+                    /* Host already received a synthetic CS(status=0x00) when 0x2043 was deferred;
+                     * synthesize an LE [Enhanced] Connection Complete error so bluetoothd does
+                     * not hang waiting for a connection complete event that will never arrive. */
+                    br->hci_err_evts++;
+                    if ((br->le_event_mask & (1ull << 9u)) != 0ull) {
+                        uint8_t ev[34];
+                        br_zero(ev, sizeof(ev));
+                        ev[0] = TB376FC_BT_BRIDGE_H4_EVT;
+                        ev[1] = HCI_EVT_LE_META;
+                        ev[2] = 31u;
+                        ev[3] = HCI_LE_SUBEVT_ENH_CONN_COMPLETE;
+                        ev[4] = st;
+                        const uint32_t ep = rb_push_all(&br->host_rx_q, ev, sizeof(ev));
+                        if (ep > 0u) br->host_rx_pkts++;
+                        return ep;
+                    } else {
+                        uint8_t ev[22];
+                        br_zero(ev, sizeof(ev));
+                        ev[0] = TB376FC_BT_BRIDGE_H4_EVT;
+                        ev[1] = HCI_EVT_LE_META;
+                        ev[2] = 19u;
+                        ev[3] = HCI_LE_SUBEVT_CONN_COMPLETE;
+                        ev[4] = st;
+                        const uint32_t ep = rb_push_all(&br->host_rx_q, ev, sizeof(ev));
+                        if (ep > 0u) br->host_rx_pkts++;
+                        return ep;
+                    }
+                }
                 return 0u;
             }
             if (mapped != 0u) {
@@ -4935,6 +4980,35 @@ static uint32_t handle_uart_rx_packet(Tb376fcBtHciBridge *br, uint8_t *pkt, uint
                                                &br->map_le_create_conn_head,
                                                &br->map_le_create_conn_count);
             if (mapped == TB376FC_BT_MAP_SWALLOW) {
+                if (st != 0x00u) {
+                    /* Host already received a synthetic CS(status=0x00) when 0x2043 was deferred;
+                     * synthesize an LE [Enhanced] Connection Complete error so bluetoothd does
+                     * not hang waiting for a connection complete event that will never arrive. */
+                    br->hci_err_evts++;
+                    if ((br->le_event_mask & (1ull << 9u)) != 0ull) {
+                        uint8_t ev[34];
+                        br_zero(ev, sizeof(ev));
+                        ev[0] = TB376FC_BT_BRIDGE_H4_EVT;
+                        ev[1] = HCI_EVT_LE_META;
+                        ev[2] = 31u;
+                        ev[3] = HCI_LE_SUBEVT_ENH_CONN_COMPLETE;
+                        ev[4] = st;
+                        const uint32_t ep = rb_push_all(&br->host_rx_q, ev, sizeof(ev));
+                        if (ep > 0u) br->host_rx_pkts++;
+                        return ep;
+                    } else {
+                        uint8_t ev[22];
+                        br_zero(ev, sizeof(ev));
+                        ev[0] = TB376FC_BT_BRIDGE_H4_EVT;
+                        ev[1] = HCI_EVT_LE_META;
+                        ev[2] = 19u;
+                        ev[3] = HCI_LE_SUBEVT_CONN_COMPLETE;
+                        ev[4] = st;
+                        const uint32_t ep = rb_push_all(&br->host_rx_q, ev, sizeof(ev));
+                        if (ep > 0u) br->host_rx_pkts++;
+                        return ep;
+                    }
+                }
                 return 0u;
             }
             if (mapped != 0u) {
@@ -5044,7 +5118,16 @@ static uint32_t handle_uart_rx_packet(Tb376fcBtHciBridge *br, uint8_t *pkt, uint
                 }
                 const int sidx = sco_hdl_find(br, h);
                 if (sidx >= 0) {
+                    const int was_bypassed = (!br->sco_nocp_seen && br->sco_rx_diag_cnt >= 6u);
                     br->sco_nocp_seen = 1u;
+                    if (was_bypassed) {
+                        const uint16_t max_bufs = sco_max_ctrl_bufs(br);
+                        if (br->sco_air_in_flight > max_bufs) {
+                            /* Re-sync in-flight count when a delayed SCO NOCP re-engages the
+                             * credit gate after auto-bypass, preventing permanent TX stall. */
+                            br->sco_air_in_flight = max_bufs;
+                        }
+                    }
                     if (c >= br->sco_air_in_flight) br->sco_air_in_flight = 0u;
                     else br->sco_air_in_flight = (uint16_t)(br->sco_air_in_flight - c);
                     if (br->sco_nocp_diag_cnt < 12u && br->diag_log_budget > 0u) {
@@ -5192,7 +5275,9 @@ static uint32_t handle_uart_rx_packet(Tb376fcBtHciBridge *br, uint8_t *pkt, uint
                 if (br->sco_cts_tripped != 0u) {
                     (void)sco_cts_try_recover_internal(br, "sco-up");
                 }
-                sco_reset_runtime(br);
+                if (br->sco_active_count == 0u) {
+                    sco_reset_runtime(br);
+                }
                 sco_hdl_add(br, shdl, tx_len, rx_len, sw_msbc, cvsd_pcm, pkt + 6u);
                 const int sidx = sco_hdl_find(br, shdl);
                 const uint16_t htx = (sidx >= 0) ? br->sco_tx_host_len[sidx] : tx_len;

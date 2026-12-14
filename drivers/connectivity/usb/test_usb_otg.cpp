@@ -536,11 +536,20 @@ struct SimXhciHw {
         uint8_t portNum = 0U;
         uint64_t epDeqPhys[32] = {};
         uint8_t epCycle[32] = {};
+        bool epHalted[32] = {};
     } slots[9] = {};
 
     SimUsbDevice ports[4];
     uint32_t totalWrites = 0U;
     uint32_t coreResetWrites = 0U;
+    uint32_t resetEpCount = 0U;
+    uint32_t setTrDeqCount = 0U;
+    uint32_t botResetCount = 0U;
+    uint32_t clearHaltCount = 0U;
+    uint32_t injectNextXferCc = 0U;
+    uint8_t  injectTargetDci = 0U;
+    bool     injectBadCswSig = false;
+    bool     injectBadCswTag = false;
 
     uint8_t *physToPtr(uint64_t pa, size_t len) {
         if (pa < dmaPhys || pa + len > dmaPhys + dmaSize) return nullptr;
@@ -625,12 +634,34 @@ struct SimXhciHw {
                 REQUIRE(outDev != nullptr);
                 std::memcpy(outDev, slotCtx, ctxSz);
                 pushEvent(trbPa, TB376FC_XHCI_CC_SUCCESS << 24U, (TB376FC_XHCI_TRB_EVT_CMD_COMP << 10U) | (static_cast<uint32_t>(sid) << 24U));
+            } else if (type == TB376FC_XHCI_TRB_RESET_EP) {
+                const uint8_t sid = static_cast<uint8_t>((ctrl >> 24U) & 0xffU);
+                const uint8_t dci = static_cast<uint8_t>((ctrl >> 16U) & 0x1fU);
+                REQUIRE(sid >= 1U && sid <= 8U && slots[sid].enabled && dci >= 1U && dci < 32U);
+                slots[sid].epHalted[dci] = false;
+                resetEpCount += 1U;
+                pushEvent(trbPa, TB376FC_XHCI_CC_SUCCESS << 24U,
+                          (TB376FC_XHCI_TRB_EVT_CMD_COMP << 10U) | (static_cast<uint32_t>(sid) << 24U));
+            } else if (type == TB376FC_XHCI_TRB_SET_TR_DEQ) {
+                const uint8_t sid = static_cast<uint8_t>((ctrl >> 24U) & 0xffU);
+                const uint8_t dci = static_cast<uint8_t>((ctrl >> 16U) & 0x1fU);
+                REQUIRE(sid >= 1U && sid <= 8U && slots[sid].enabled && dci >= 1U && dci < 32U);
+                const uint64_t deq = static_cast<uint64_t>(getLe32(trb + 0U)) |
+                                     (static_cast<uint64_t>(getLe32(trb + 4U)) << 32U);
+                slots[sid].epDeqPhys[dci] = deq & ~UINT64_C(0xf);
+                slots[sid].epCycle[dci]   = static_cast<uint8_t>(deq & 1U);
+                setTrDeqCount += 1U;
+                pushEvent(trbPa, TB376FC_XHCI_CC_SUCCESS << 24U,
+                          (TB376FC_XHCI_TRB_EVT_CMD_COMP << 10U) | (static_cast<uint32_t>(sid) << 24U));
             }
         }
     }
 
     void processEpDoorbell(uint8_t sid, uint8_t dci) {
         REQUIRE(sid >= 1U && sid <= 8U && slots[sid].enabled && dci >= 1U && dci < 32U);
+        if (slots[sid].epHalted[dci]) {
+            return;
+        }
         const uint8_t pIdx = static_cast<uint8_t>(slots[sid].portNum - 1U);
         REQUIRE(pIdx < maxPorts && ports[pIdx].attached);
         SimUsbDevice &dev = ports[pIdx];
@@ -697,6 +728,24 @@ struct SimXhciHw {
                     uint8_t *dst = physToPtr(dataPa, 1U);
                     REQUIRE(dst != nullptr);
                     dst[0] = 0U; // Max LUN = 0
+                } else if (setup[0] == 0x21U && setup[1] == 0xffU) {
+                    botResetCount += 1U;
+                    dev.mscStage = 0U;
+                } else if (setup[0] == 0x02U && setup[1] == 0x01U) {
+                    clearHaltCount += 1U;
+                }
+                if (injectNextXferCc != 0U && (injectTargetDci == 0U || injectTargetDci == dci)) {
+                    const uint32_t fcc = injectNextXferCc;
+                    injectNextXferCc = 0U;
+                    injectTargetDci = 0U;
+                    if (fcc == TB376FC_XHCI_CC_STALL || fcc == TB376FC_XHCI_CC_XACT_ERR ||
+                        fcc == TB376FC_XHCI_CC_BABBLE || fcc == TB376FC_XHCI_CC_TRB_ERR ||
+                        fcc == TB376FC_XHCI_CC_SPLIT_XACT_ERR) {
+                        slots[sid].epHalted[dci] = true;
+                    }
+                    pushEvent(curPa, (fcc << 24U) | dataLen,
+                              (TB376FC_XHCI_TRB_EVT_TRANSFER << 10U) | (static_cast<uint32_t>(dci) << 16U) | (static_cast<uint32_t>(sid) << 24U));
+                    break;
                 }
                 pushEvent(curPa, (TB376FC_XHCI_CC_SUCCESS << 24U) | residual,
                           (TB376FC_XHCI_TRB_EVT_TRANSFER << 10U) | (static_cast<uint32_t>(dci) << 16U) | (static_cast<uint32_t>(sid) << 24U));
@@ -705,6 +754,19 @@ struct SimXhciHw {
                 const uint32_t reqLen = getLe32(trb + 8U) & 0x1ffffU;
                 uint8_t *buf = physToPtr(bufPa, reqLen);
                 REQUIRE(buf != nullptr);
+                if (injectNextXferCc != 0U && (injectTargetDci == 0U || injectTargetDci == dci)) {
+                    const uint32_t fcc = injectNextXferCc;
+                    injectNextXferCc = 0U;
+                    injectTargetDci = 0U;
+                    if (fcc == TB376FC_XHCI_CC_STALL || fcc == TB376FC_XHCI_CC_XACT_ERR ||
+                        fcc == TB376FC_XHCI_CC_BABBLE || fcc == TB376FC_XHCI_CC_TRB_ERR ||
+                        fcc == TB376FC_XHCI_CC_SPLIT_XACT_ERR) {
+                        slots[sid].epHalted[dci] = true;
+                    }
+                    pushEvent(curPa, (fcc << 24U) | reqLen,
+                              (TB376FC_XHCI_TRB_EVT_TRANSFER << 10U) | (static_cast<uint32_t>(dci) << 16U) | (static_cast<uint32_t>(sid) << 24U));
+                    break;
+                }
                 uint32_t residual = 0U;
                 if (!dev.isMsc) {
                     const uint32_t n = (reqLen < dev.hidReport.size()) ? reqLen : static_cast<uint32_t>(dev.hidReport.size());
@@ -751,8 +813,12 @@ struct SimXhciHw {
                     // Bulk IN: CSW
                     REQUIRE(reqLen >= 13U);
                     std::memset(buf, 0, 13U);
-                    putLe32(buf + 0U, TB376FC_USB_MSC_CSW_SIG);
-                    putLe32(buf + 4U, dev.lastCbwTag);
+                    const uint32_t sig = injectBadCswSig ? UINT32_C(0xdeadbeef) : TB376FC_USB_MSC_CSW_SIG;
+                    const uint32_t tag = injectBadCswTag ? (dev.lastCbwTag ^ UINT32_C(0x55aa)) : dev.lastCbwTag;
+                    injectBadCswSig = false;
+                    injectBadCswTag = false;
+                    putLe32(buf + 0U, sig);
+                    putLe32(buf + 4U, tag);
                     putLe32(buf + 8U, 0U);
                     buf[12] = 0U;
                     dev.mscStage = 0U;
@@ -1432,6 +1498,285 @@ void testS2IdleIndefiniteSleepPredicate() {
     std::printf("[PASS] Test 9: S2Idle 0 Hz indefinite park predicate\n");
 }
 
+// ============================================================================
+// Test 10: Dock Split/TRB Halt Recovery, Mouse Burst Guard, Event Ring Drain,
+//          UCSI Role-Swap PPM Handshake & MSC BOT Invalid-CSW Reset Recovery
+// ============================================================================
+struct SimStrictUcsiPpm {
+    bool ready = true;
+    uint16_t assignedLcid = 5U;
+    std::vector<uint8_t> sentCmds;
+    std::vector<std::vector<uint8_t>> rxQueue;
+    bool injectUorError = false;
+
+    static void pushPkt(std::vector<std::vector<uint8_t>> &q, uint32_t op, uint32_t cci, uint8_t cmd, uint32_t rc) {
+        const size_t sz = (op == TB376FC_OTG_UCSI_OP_READ_BUF) ? 64U : 16U;
+        std::vector<uint8_t> pkt(sz, 0U);
+        putLe32(pkt.data() + 0U, TB376FC_OTG_GLINK_OWNER_UCSI);
+        putLe32(pkt.data() + 4U, (op == TB376FC_OTG_UCSI_OP_NOTIFY_IND)
+                                     ? TB376FC_OTG_GLINK_TYPE_NOTIFY
+                                     : TB376FC_OTG_GLINK_TYPE_REQ_RESP);
+        putLe32(pkt.data() + 8U, op);
+        if (op == TB376FC_OTG_UCSI_OP_WRITE_BUF) {
+            putLe32(pkt.data() + 12U, rc);
+        } else if (op == TB376FC_OTG_UCSI_OP_NOTIFY_IND) {
+            putLe32(pkt.data() + 12U, cci);
+        } else {
+            putLe16(pkt.data() + 12U, 0x0200U);
+            putLe32(pkt.data() + 16U, cci);
+            pkt[20] = cmd;
+            putLe32(pkt.data() + 60U, rc);
+        }
+        q.push_back(pkt);
+    }
+
+    static bool isReady(void *raw) { return static_cast<SimStrictUcsiPpm *>(raw)->ready; }
+    static int openFn(void *raw, const char *, uint32_t, uint16_t *outLcid) {
+        *outLcid = static_cast<SimStrictUcsiPpm *>(raw)->assignedLcid;
+        return 0;
+    }
+    static int sendFn(void *raw, uint16_t lcid, const void *payload, uint32_t len) {
+        auto *m = static_cast<SimStrictUcsiPpm *>(raw);
+        if (lcid != m->assignedLcid || len < 12U) return -1;
+        const uint8_t *p = static_cast<const uint8_t *>(payload);
+        const uint32_t op = getLe32(p + 8U);
+        if (op == TB376FC_OTG_UCSI_OP_WRITE_BUF && len >= 64U) {
+            const uint8_t cmd = p[20];
+            m->sentCmds.push_back(cmd);
+            // Strict ADSP PPM sequence: WRITE_BUF ACK -> UC_NOTIFY_IND (0x13)
+            pushPkt(m->rxQueue, TB376FC_OTG_UCSI_OP_WRITE_BUF, 0U, cmd, 0U);
+            pushPkt(m->rxQueue, TB376FC_OTG_UCSI_OP_NOTIFY_IND, 0U, cmd, 0U);
+        } else if (op == TB376FC_OTG_UCSI_OP_READ_BUF) {
+            const uint8_t last = m->sentCmds.empty() ? 0U : m->sentCmds.back();
+            uint32_t cci = UINT32_C(1) << 31U; // Command Completed
+            if (m->injectUorError && last == TB376FC_OTG_UCSI_CMD_SET_UOR) {
+                cci |= (UINT32_C(1) << 30U); // Error Indicator
+            }
+            pushPkt(m->rxQueue, TB376FC_OTG_UCSI_OP_READ_BUF, cci, last, 0U);
+        }
+        return 0;
+    }
+    static int recvFn(void *raw, uint16_t lcid, uint32_t ownerFilter, void *outBuf, uint32_t outCap, uint32_t *outLen) {
+        auto *m = static_cast<SimStrictUcsiPpm *>(raw);
+        if (lcid != m->assignedLcid || ownerFilter != TB376FC_OTG_GLINK_OWNER_UCSI || m->rxQueue.empty()) {
+            return -2;
+        }
+        const auto pkt = m->rxQueue.front();
+        m->rxQueue.erase(m->rxQueue.begin());
+        if (outCap < pkt.size()) return -1;
+        std::memcpy(outBuf, pkt.data(), pkt.size());
+        *outLen = static_cast<uint32_t>(pkt.size());
+        return 0;
+    }
+};
+
+void testDockSplitErrorsMouseBurstEventDrainUcsiSwapAndBotInvalidCsw() {
+    // 1. UCSI SET_UOR + SET_PDR full ADSP PPM handshake (WRITE_BUF -> NOTIFY -> READ_BUF -> ACK_CC_CI)
+    {
+        SimStrictUcsiPpm ppm;
+        Tb376fcOtgGlinkOps glOps = { &ppm, &SimStrictUcsiPpm::isReady, &SimStrictUcsiPpm::openFn,
+                                     &SimStrictUcsiPpm::sendFn, &SimStrictUcsiPpm::recvFn };
+        Tb376fcOtgUcsiState ucsi;
+        tb376fc_usb_otg_ucsi_init(&ucsi);
+        Tb376fcOtgController ctrl;
+        Tb376fcOtgBootConfig cfg = {false, false, true, false, 1000U};
+        tb376fc_usb_otg_controller_init(&ctrl, &cfg);
+        uint16_t lcid = 0U;
+
+        // Locked mode MUST refuse with ZERO GLink sends
+        REQUIRE(tb376fc_usb_otg_request_host_role_ucsi(&glOps, &lcid, &ucsi, &ctrl, true) ==
+                TB376FC_OTG_ERR_DEVICE_LOCKED);
+        REQUIRE(ppm.sentCmds.empty());
+
+        // Unlock via Rd attach and verify full SET_UOR -> ACK_CC_CI -> SET_PDR -> ACK_CC_CI sequence
+        ctrl.deviceModeLocked = false;
+        ctrl.hostSwapAuthorized = true;
+        REQUIRE(tb376fc_usb_otg_request_host_role_ucsi(&glOps, &lcid, &ucsi, &ctrl, true) == TB376FC_OTG_OK);
+        REQUIRE(ucsi.lastPendingCmd == 0U);
+        REQUIRE(ppm.sentCmds.size() == 4U);
+        REQUIRE(ppm.sentCmds[0] == TB376FC_OTG_UCSI_CMD_SET_UOR);
+        REQUIRE(ppm.sentCmds[1] == TB376FC_OTG_UCSI_CMD_ACK_CC_CI);
+        REQUIRE(ppm.sentCmds[2] == TB376FC_OTG_UCSI_CMD_SET_PDR);
+        REQUIRE(ppm.sentCmds[3] == TB376FC_OTG_UCSI_CMD_ACK_CC_CI);
+
+        // Error CCI on SET_UOR MUST still ACK_CC_CI, return ERR_PROTO, and NOT issue SET_PDR!
+        ppm.sentCmds.clear();
+        ppm.rxQueue.clear();
+        ppm.injectUorError = true;
+        REQUIRE(tb376fc_usb_otg_request_host_role_ucsi(&glOps, &lcid, &ucsi, &ctrl, true) == TB376FC_OTG_ERR_PROTO);
+        REQUIRE(ucsi.lastPendingCmd == 0U);
+        REQUIRE(ppm.sentCmds.size() == 2U);
+        REQUIRE(ppm.sentCmds[0] == TB376FC_OTG_UCSI_CMD_SET_UOR);
+        REQUIRE(ppm.sentCmds[1] == TB376FC_OTG_UCSI_CMD_ACK_CC_CI);
+    }
+
+    // 2. xHCI Split Transaction Error (36), TRB Error (5), Mouse Burst Guard, Event Ring Drain & BOT Invalid CSW
+    SimXhciHw hw;
+    alignas(64) std::vector<uint8_t> arena(TB376FC_XHCI_DMA_ARENA_BYTES, 0U);
+    hw.dmaVirt = arena.data();
+    hw.dmaPhys = UINT64_C(0x80000000);
+    hw.dmaSize = TB376FC_XHCI_DMA_ARENA_BYTES;
+
+    // Port 0: FS Mouse (simulating mouse behind HS dock hub TT)
+    hw.ports[0].attached = true;
+    hw.ports[0].speed = TB376FC_XHCI_SPEED_FS;
+    {
+        uint8_t dd[18] = {18, 1, 0x00, 0x02, 0, 0, 0, 64, 0x6d, 0x04, 0x77, 0xc0, 0x00, 0x01, 0, 0, 0, 1};
+        std::memcpy(hw.ports[0].devDesc, dd, 18U);
+        hw.ports[0].cfgDesc = {
+            9, 2, 34, 0, 1, 1, 0, 0xa0, 50,
+            9, 4, 0, 0, 1, TB376FC_USB_CLASS_HID, TB376FC_USB_HID_SUBCLASS_BOOT, TB376FC_USB_HID_PROTO_MOUSE, 0,
+            9, 0x21, 0x11, 0x01, 0, 1, 0x22, 0, 0,
+            7, 5, 0x81, 0x03, 8, 0, 1
+        };
+        hw.ports[0].hidReport = {0x01U, 0x06U, 0xFCU, 0x01U};
+    }
+    // Port 1: HS MSC Flash Drive
+    hw.ports[1].attached = true;
+    hw.ports[1].speed = TB376FC_XHCI_SPEED_HS;
+    {
+        uint8_t dd[18] = {18, 1, 0x00, 0x02, 0, 0, 0, 64, 0x81, 0x07, 0x55, 0x55, 0x00, 0x01, 0, 0, 0, 1};
+        std::memcpy(hw.ports[1].devDesc, dd, 18U);
+        hw.ports[1].cfgDesc = {
+            9, 2, 32, 0, 1, 1, 0, 0x80, 100,
+            9, 4, 0, 0, 2, TB376FC_USB_CLASS_MSC, TB376FC_USB_MSC_SUBCLASS_SCSI, TB376FC_USB_MSC_PROTO_BOT, 0,
+            7, 5, 0x81, 0x02, 0x00, 0x02, 0,
+            7, 5, 0x02, 0x02, 0x00, 0x02, 0
+        };
+        hw.ports[1].isMsc = true;
+        hw.ports[1].mscStorage.assign(4096U, 0U);
+        for (size_t i = 0; i < hw.ports[1].mscStorage.size(); ++i) {
+            hw.ports[1].mscStorage[i] = static_cast<uint8_t>((i * 29U + 7U) & 0xffU);
+        }
+    }
+    hw.portsc[0] = TB376FC_XHCI_PORTSC_CCS | TB376FC_XHCI_PORTSC_PP;
+    hw.portsc[1] = TB376FC_XHCI_PORTSC_CCS | TB376FC_XHCI_PORTSC_PP;
+
+    Tb376fcOtgMmioOps mmioOps = { &hw, simXhciRead32, simXhciWrite32, nullptr, nullptr, nullptr };
+    Tb376fcOtgDmaArena dma = { arena.data(), hw.dmaPhys, TB376FC_XHCI_DMA_ARENA_BYTES };
+    Tb376fcOtgBootConfig cfg = {false, false, true, false, 1000U};
+    Tb376fcOtgController ctrl;
+    tb376fc_usb_otg_controller_init(&ctrl, &cfg);
+    ctrl.deviceModeLocked = false;
+    ctrl.hostSwapAuthorized = true;
+
+    REQUIRE(tb376fc_usb_otg_enter_host_mode(&ctrl, &mmioOps, &dma) == TB376FC_OTG_OK);
+    REQUIRE(tb376fc_usb_otg_xhci_enumerate_ports(&ctrl, &mmioOps) == TB376FC_OTG_OK);
+    REQUIRE(ctrl.enumDeviceCount == 2U);
+
+    // 2a. Control EP0 CC_SPLIT_XACT_ERR (36) -> RESET_EP + SET_TR_DEQ unhalts EP0 so next GET_DESC succeeds!
+    const uint8_t getDevDesc[8] = {0x80U, 0x06U, 0x00U, 0x01U, 0x00U, 0x00U, 18U, 0x00U};
+    uint8_t descOut[18] = {};
+    uint32_t actual = 0U;
+    hw.injectNextXferCc = TB376FC_XHCI_CC_SPLIT_XACT_ERR;
+    hw.injectTargetDci  = 1U;
+    const uint32_t rstBefore = hw.resetEpCount;
+    REQUIRE(tb376fc_usb_otg_xhci_control_xfer(&ctrl, &mmioOps, 0U, getDevDesc, descOut, 18U, true, &actual) ==
+            TB376FC_OTG_ERR_XHCI_XFER);
+    REQUIRE(ctrl.lastEvtCc == TB376FC_XHCI_CC_SPLIT_XACT_ERR);
+    REQUIRE(hw.resetEpCount == rstBefore + 1U && hw.setTrDeqCount == rstBefore + 1U);
+    REQUIRE(!hw.slots[ctrl.devices[0].slotId].epHalted[1]);
+    REQUIRE(tb376fc_usb_otg_xhci_control_xfer(&ctrl, &mmioOps, 0U, getDevDesc, descOut, 18U, true, &actual) ==
+            TB376FC_OTG_OK && actual == 18U);
+
+    // 2b. Non-blocking HID Interrupt IN CC_SPLIT_XACT_ERR (36) -> recovers Halted EP and resumes reports!
+    uint8_t hidOut[8] = {};
+    uint32_t hidLen = 0U;
+    hw.injectNextXferCc = TB376FC_XHCI_CC_SPLIT_XACT_ERR;
+    hw.injectTargetDci  = 3U; // EP 0x81 -> DCI 3
+    const uint32_t rstHidBefore = hw.resetEpCount;
+    REQUIRE(tb376fc_usb_otg_xhci_poll_hid_nonblocking(&ctrl, &mmioOps, 0U, hidOut, sizeof(hidOut), &hidLen) ==
+            TB376FC_OTG_ERR_NOT_READY);
+    REQUIRE(hw.resetEpCount == rstHidBefore + 1U && !hw.slots[ctrl.devices[0].slotId].epHalted[3]);
+    REQUIRE(tb376fc_usb_otg_xhci_poll_hid_nonblocking(&ctrl, &mmioOps, 0U, hidOut, sizeof(hidOut), &hidLen) ==
+            TB376FC_OTG_OK && hidLen == 4U && hidOut[1] == 0x06U);
+
+    // 2c. Mouse Burst CC_SPLIT_XACT_ERR (36) recovery + unread hidMouseReadyCount overwrite guard
+    Tb376fcOtgMouseSample samples[4] = {};
+    uint32_t sampleCount = 0U;
+    // Activate burst mode (Call #1 arms 4 TRBs), drain leftover 2b event + 1 full burst,
+    // then inject SPLIT_XACT_ERR on re-arm so the Event Ring has ONLY the error event next!
+    REQUIRE(tb376fc_usb_otg_xhci_poll_hid_mouse_burst(&ctrl, &mmioOps, 0U, false, samples, 4U, &sampleCount) ==
+            TB376FC_OTG_ERR_NOT_READY);
+    REQUIRE(tb376fc_usb_otg_xhci_poll_hid_mouse_burst(&ctrl, &mmioOps, 0U, false, samples, 4U, &sampleCount) ==
+            TB376FC_OTG_OK);
+    // Drain the 1 leftover event from 2b's re-armed TRB so burst events are 1:1 aligned
+    hw.injectNextXferCc = TB376FC_XHCI_CC_SPLIT_XACT_ERR;
+    hw.injectTargetDci  = 3U;
+    REQUIRE(tb376fc_usb_otg_xhci_poll_hid_mouse_burst(&ctrl, &mmioOps, 0U, false, samples, 4U, &sampleCount) ==
+            TB376FC_OTG_OK);
+    // Re-arm hit SPLIT_XACT_ERR -> EP3 is now Halted; next poll MUST reap & recover it!
+    REQUIRE(hw.slots[ctrl.devices[0].slotId].epHalted[3]);
+    const uint32_t rstBurstBefore = hw.resetEpCount;
+    const int burstRecRc = tb376fc_usb_otg_xhci_poll_hid_mouse_burst(&ctrl, &mmioOps, 0U, false, samples, 4U, &sampleCount);
+    REQUIRE(burstRecRc == TB376FC_OTG_ERR_NOT_READY || burstRecRc == TB376FC_OTG_OK);
+    REQUIRE(hw.resetEpCount == rstBurstBefore + 1U && !hw.slots[ctrl.devices[0].slotId].epHalted[3]);
+    // Re-armed immediately -> Call #4 delivers coalesced mouse motion cleanly!
+    REQUIRE(tb376fc_usb_otg_xhci_poll_hid_mouse_burst(&ctrl, &mmioOps, 0U, false, samples, 4U, &sampleCount) ==
+            TB376FC_OTG_OK && sampleCount >= 1U);
+
+    // Verify armed + ready invariant never exceeds TB376FC_OTG_HID_MOUSE_BURST_MAX (4)
+    ctrl.devices[0].hidMouseArmedCount = 0U;
+    ctrl.devices[0].hidMouseReadyCount = 2U;
+    ctrl.devices[0].hidMouseReadyHead  = 0U;
+    ctrl.devices[0].hidMouseReadyBufSlot[0] = 0U;
+    ctrl.devices[0].hidMouseReadyCc[0]   = TB376FC_XHCI_CC_SUCCESS;
+    ctrl.devices[0].hidMouseReadyLen[0]  = 4U;
+    ctrl.devices[0].hidMouseReadyBufSlot[1] = 1U;
+    ctrl.devices[0].hidMouseReadyCc[1]   = TB376FC_XHCI_CC_SUCCESS;
+    ctrl.devices[0].hidMouseReadyLen[1]  = 4U;
+    REQUIRE(tb376fc_usb_otg_xhci_poll_hid_mouse_burst(&ctrl, &mmioOps, 0U, false, samples, 1U, &sampleCount) ==
+            TB376FC_OTG_OK);
+    REQUIRE((static_cast<uint32_t>(ctrl.devices[0].hidMouseArmedCount) +
+             static_cast<uint32_t>(ctrl.devices[0].hidMouseReadyCount)) <= TB376FC_OTG_HID_MOUSE_BURST_MAX);
+
+    // 2d. 64-TRB Event Ring drain: 40 non-matching sibling PSC events ahead of NOOP_CMD completion MUST NOT timeout!
+    for (uint32_t i = 0U; i < 40U; ++i) {
+        hw.pushEvent(UINT64_C(0x1000000), TB376FC_XHCI_CC_SUCCESS << 24U,
+                     TB376FC_XHCI_TRB_EVT_PORT_CHANGE << 10U);
+    }
+    REQUIRE(tb376fc_usb_otg_xhci_noop(&ctrl, &mmioOps) == TB376FC_OTG_OK);
+
+    // 2e. MSC Bulk TRB_ERR (5) Halt recovery + Invalid CSW (bad signature & tag mismatch) BOT Reset Recovery!
+    Tb376fcOtgMscInfo mscInfo;
+    REQUIRE(tb376fc_usb_otg_xhci_msc_probe_bot(&ctrl, &mmioOps, 1U, &mscInfo) == TB376FC_OTG_OK);
+
+    // Inject TRB_ERR on Bulk IN during READ(10) -> must RESET_EP + SET_TR_DEQ so EP isn't left halted
+    uint8_t secBuf[512] = {};
+    hw.injectNextXferCc = TB376FC_XHCI_CC_TRB_ERR;
+    hw.injectTargetDci  = 3U; // Bulk IN EP 0x81 -> DCI 3
+    const uint32_t rstBulkBefore = hw.resetEpCount;
+    REQUIRE(tb376fc_usb_otg_xhci_msc_read10(&ctrl, &mmioOps, 1U, 0U, 1U, 512U, secBuf, sizeof(secBuf)) ==
+            TB376FC_OTG_ERR_XHCI_XFER);
+    REQUIRE(ctrl.lastEvtCc == TB376FC_XHCI_CC_TRB_ERR);
+    REQUIRE(hw.resetEpCount == rstBulkBefore + 1U && !hw.slots[ctrl.devices[1].slotId].epHalted[3]);
+    hw.ports[1].mscStage = 0U; // Simulate drive ready for next CBW
+
+    // Inject bad CSW signature on READ(10) -> MUST trigger BOT Reset Recovery (botReset + 2x CLEAR_HALT)!
+    hw.injectBadCswSig = true;
+    const uint32_t botRstBefore = hw.botResetCount;
+    const uint32_t clrHaltBefore = hw.clearHaltCount;
+    REQUIRE(tb376fc_usb_otg_xhci_msc_read10(&ctrl, &mmioOps, 1U, 0U, 1U, 512U, secBuf, sizeof(secBuf)) ==
+            TB376FC_OTG_ERR_PROTO);
+    REQUIRE(hw.botResetCount == botRstBefore + 1U);
+    REQUIRE(hw.clearHaltCount == clrHaltBefore + 2U);
+
+    // Following READ(10) succeeds with exact storage contents!
+    REQUIRE(tb376fc_usb_otg_xhci_msc_read10(&ctrl, &mmioOps, 1U, 0U, 1U, 512U, secBuf, sizeof(secBuf)) ==
+            TB376FC_OTG_OK);
+    REQUIRE(std::memcmp(secBuf, hw.ports[1].mscStorage.data(), 512U) == 0);
+
+    // Inject tag mismatch on READ_CAPACITY(10) during probe -> MUST trigger BOT Reset Recovery!
+    hw.injectBadCswTag = true;
+    const uint32_t botRstProbeBefore = hw.botResetCount;
+    REQUIRE(tb376fc_usb_otg_xhci_msc_probe_bot(&ctrl, &mmioOps, 1U, &mscInfo) == TB376FC_OTG_ERR_PROTO);
+    REQUIRE(hw.botResetCount == botRstProbeBefore + 1U);
+    REQUIRE(tb376fc_usb_otg_xhci_msc_probe_bot(&ctrl, &mmioOps, 1U, &mscInfo) == TB376FC_OTG_OK);
+
+    REQUIRE(tb376fc_usb_otg_exit_host_mode(&ctrl, &mmioOps) == TB376FC_OTG_OK);
+    std::printf("[PASS] Test 10: Dock split/TRB halt recovery, burst guard, 64-TRB drain, UCSI PPM swap & BOT invalid-CSW reset\n");
+}
+
 } // namespace
 
 int main() {
@@ -1444,6 +1789,7 @@ int main() {
     testXhciScratchpadCacheFlush();
     testMscPerChunkLockAndSurpriseUnplug();
     testS2IdleIndefiniteSleepPredicate();
+    testDockSplitErrorsMouseBurstEventDrainUcsiSwapAndBotInvalidCsw();
     std::printf("[ALL PASS] test_usb_otg complete (%d assertions, 0 failures)\n", gAssertions);
     return 0;
 }

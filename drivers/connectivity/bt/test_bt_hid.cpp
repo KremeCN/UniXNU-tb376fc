@@ -671,6 +671,96 @@ static void testReportIdLessHogpCmdCreditsHandleZeroAndTxQueueCap() {
     std::printf("[PASS] Report-ID-less HOGP Kbd/Consumer, HCI credit failsafe, handle 0x0000 & L2CAP txQueue cap\n");
 }
 
+static void testAclCreditsMultiHandleAttMtuAndClassicL2capDisconnect() {
+    TestHarness th{};
+    Tb376fcBtEngine eng{};
+    const uint8_t localBd[6] = { 0xC0, 0x6F, 0x37, 0x00, 0x00, 0x02 };
+    const uint8_t peerMac[6] = { 0x22, 0x33, 0x44, 0x55, 0x66, 0xC7 };
+    const Tb376fcBtCallbacks cb = th.callbacks();
+    tb376fc_bt_eng_engine_init(&eng, localBd, 0xAABBCCDDU, &cb);
+    eng.initDone = 1U;
+    eng.scanState = TB376FC_BT_ENG_SCAN_IDLE;
+    uint64_t t = 5000ULL;
+
+    /* 1. Multi-handle HCI_EVT_NUM_COMPLETED_PKTS (0x13) parallel handle/count arrays */
+    std::vector<uint8_t> enhConn(30U, 0U);
+    enhConn[0] = 0x0AU; enhConn[1] = 0x00U; enhConn[2] = 0x42U; enhConn[3] = 0x00U; enhConn[5] = 0x01U;
+    std::memcpy(enhConn.data() + 6U, peerMac, 6U);
+    feedEvt(&eng, 0x3EU, enhConn, t += 10ULL);
+    assert(eng.connHandle == 0x0042U && eng.aclInFlight == 1U);
+
+    /* Peer-initiated ATT_EXCHANGE_MTU_REQ updates eng.attMtu (clamped [23, 247]) and queues 2 more ACLs */
+    uint16_t cid = 0U;
+    (void)drainNextAclL2cap(&eng, &cid); /* drain SMP Pairing Req */
+    feedAclL2cap(&eng, 0x0042U, 0x0004U, {0x02U, 0xB9U, 0x00U}, t += 5ULL); /* 185 */
+    assert(eng.attMtu == 185U && eng.aclInFlight == 2U);
+    (void)drainNextAclL2cap(&eng, &cid);
+
+    feedAclL2cap(&eng, 0x0042U, 0x0004U, {0x02U, 0x00U, 0x02U}, t += 5ULL); /* 512 -> clamped 247 */
+    assert(eng.attMtu == 247U && eng.aclInFlight == 3U);
+    (void)drainNextAclL2cap(&eng, &cid);
+
+    feedAclL2cap(&eng, 0x0042U, 0x0004U, {0x02U, 0x0CU, 0x00U}, t += 5ULL); /* 12 -> clamped 23 */
+    assert(eng.attMtu == 23U && eng.aclInFlight == 4U);
+    (void)drainNextAclL2cap(&eng, &cid);
+
+    /* BT Core Spec Vol 4 Part E §7.7.19 parallel arrays:
+     * numH=3, handles=[0x0010, 0x0042, 0x0099], counts=[5, 3, 7] -> ONLY 0x0042 credits (-3 -> 1) */
+    const std::vector<uint8_t> nocp3 = {
+        3U,
+        0x10U, 0x00U,  0x42U, 0x00U,  0x99U, 0x00U,
+        0x05U, 0x00U,  0x03U, 0x00U,  0x07U, 0x00U
+    };
+    feedEvt(&eng, 0x13U, nocp3, t += 5ULL);
+    assert(eng.aclInFlight == 1U);
+
+    /* Unrelated handle NOCP MUST NOT modify eng.aclInFlight */
+    const std::vector<uint8_t> nocpOther = { 1U, 0x10U, 0x00U, 0x0AU, 0x00U };
+    feedEvt(&eng, 0x13U, nocpOther, t += 5ULL);
+    assert(eng.aclInFlight == 1U);
+
+    /* Disconnection Complete resets aclInFlight & Classic HID L2CAP channel state */
+    eng.hidCtrlRemoteCid = 0x0050U;
+    eng.hidIntrRemoteCid = 0x0051U;
+    eng.hidCtrlCfgLocalDone = 1U;
+    eng.hidIntrCfgRemoteDone = 1U;
+    feedEvt(&eng, 0x05U, {0x00U, 0x42U, 0x00U, 0x13U}, t += 5ULL);
+    assert(eng.connHandle == TB376FC_BT_ENG_CONN_HANDLE_NONE);
+    assert(eng.aclInFlight == 0U);
+    assert(eng.hidCtrlRemoteCid == 0U && eng.hidIntrRemoteCid == 0U);
+    assert(eng.hidCtrlCfgLocalDone == 0U && eng.hidIntrCfgRemoteDone == 0U);
+
+    /* 2. Classic L2CAP Disconnection_Req (0x06) clears hidIntr / hidCtrl remote CID & cfg flags */
+    std::vector<uint8_t> clConn = {
+        0x00U, 0x55U, 0x00U,
+        peerMac[0], peerMac[1], peerMac[2], peerMac[3], peerMac[4], peerMac[5],
+        0x01U, 0x00U
+    };
+    feedEvt(&eng, 0x03U, clConn, t += 10ULL);
+    assert(eng.connHandle == 0x0055U);
+    /* Drain any initial HCI/L2CAP setup packets queued on Classic connection complete */
+    uint8_t drainBuf[260] = {};
+    uint16_t drainLen = 0U;
+    while (tb376fc_bt_eng_pop_tx(&eng, drainBuf, sizeof(drainBuf), &drainLen)) {}
+    eng.hidCtrlRemoteCid = 0x0060U; eng.hidCtrlCfgLocalDone = 1U; eng.hidCtrlCfgRemoteDone = 1U;
+    eng.hidIntrRemoteCid = 0x0061U; eng.hidIntrCfgLocalDone = 1U; eng.hidIntrCfgRemoteDone = 1U;
+
+    /* Peer disconnects Interrupt channel (dcid=0x0041, scid=0x0061) */
+    feedAclL2cap(&eng, 0x0055U, 0x0001U, {0x06U, 0x09U, 0x04U, 0x00U, 0x41U, 0x00U, 0x61U, 0x00U}, t += 5ULL);
+    auto drsp = drainNextAclL2cap(&eng, &cid);
+    assert(cid == 0x0001U && drsp.size() == 8U && drsp[0] == 0x07U && drsp[1] == 0x09U);
+    assert(eng.hidIntrRemoteCid == 0U && eng.hidIntrCfgLocalDone == 0U && eng.hidIntrCfgRemoteDone == 0U);
+    assert(eng.hidCtrlRemoteCid == 0x0060U && eng.hidCtrlCfgLocalDone == 1U);
+
+    /* Peer disconnects Control channel (dcid=0x0040, scid=0x0060) */
+    feedAclL2cap(&eng, 0x0055U, 0x0001U, {0x06U, 0x0AU, 0x04U, 0x00U, 0x40U, 0x00U, 0x60U, 0x00U}, t += 5ULL);
+    drsp = drainNextAclL2cap(&eng, &cid);
+    assert(cid == 0x0001U && drsp.size() == 8U && drsp[0] == 0x07U && drsp[1] == 0x0AU);
+    assert(eng.hidCtrlRemoteCid == 0U && eng.hidCtrlCfgLocalDone == 0U && eng.hidCtrlCfgRemoteDone == 0U);
+
+    std::printf("[PASS] Multi-handle NOCP parallel arrays, ATT MTU clamp & Classic L2CAP disconnect cleanup\n");
+}
+
 } // namespace
 
 int main() {
@@ -679,6 +769,7 @@ int main() {
     testBtHidServiceTeardownLifecycleGuard();
     testAclWrapAndReportMapBounds();
     testReportIdLessHogpCmdCreditsHandleZeroAndTxQueueCap();
+    testAclCreditsMultiHandleAttMtuAndClassicL2capDisconnect();
     std::printf("PASS [test_bt_hid]: BT HID UNIT TESTS PASSED (ASan+UBSan clean)\n");
     return 0;
 }

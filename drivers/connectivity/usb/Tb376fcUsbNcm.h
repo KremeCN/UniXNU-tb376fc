@@ -2,8 +2,7 @@
 // Lenovo Xiaoxin Pad Pro 13 (Lenovo TB376FC, Qualcomm SM8735 / TUNAP)
 // USB-NCM (CDC-NCM 1.0 NTB16) & iPadOS 27.0.1 (24A446) AppleUSBDeviceNCM Bridge
 //
-// Layers cleanly on top of device-verified UniXNU-tb376fc/package/Tb376fcDwc3Usb.{h,cpp}
-// Bulk EP 0x01 (OUT) / 0x81 (IN) without modifying UniXNU-tb376fc/.
+// Layers cleanly on top of Tb376fcDwc3Usb.{h,cpp} Bulk EP 0x01 (OUT) / 0x81 (IN).
 //
 // Safety posture:
 //   - Fail-closed OFF by default.

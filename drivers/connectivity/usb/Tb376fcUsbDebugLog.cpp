@@ -3,6 +3,7 @@
 // Live USB Debuglog over SM8735 DWC3.1 Interface 1 Bulk EP 0x02 (OUT) / 0x82 (IN)
 #include "Tb376fcUsbDebugLog.h"
 #include "Tb376fcAudioTap.h"
+#include "Tb376fcPerfTrace.h"
 #include "Tb376fcStandbyTier1.h"
 #include "Tb376fcStandbyAudioPower.h"
 
@@ -58,6 +59,9 @@ __attribute__((weak)) uint32_t tb376fc_audio_tap_pull(uint8_t *outBuf, uint32_t 
 /* Weak stub for direct GPU autoloop 0 Hz wake on USB CMD_REBOOT (strongly overridden by
  * Tb376fcAdreno825Service when linked; keeps standalone USB archive & host links clean). */
 __attribute__((weak)) void tb376fc_a825_wake_autoloop(void) {}
+/* Weak stub for touch poll 0 Hz S2Idle wake on USB CMD_SWIPE (strongly overridden by
+ * Tb376fcNovatekTouch when linked; keeps standalone USB archive & host links clean). */
+__attribute__((weak)) void tb376fc_touch_wake_poll(void) {}
 /* Weak stub for E2E 128-entry CRC-32 ring pull (strongly overridden by
  * boot-exec-opt/overlays/kern_exec.o when linked; keeps standalone archive links clean). */
 __attribute__((weak)) uint32_t tb376fc_e2e_ring_pull(uint8_t *outBuf, uint32_t outCap) {
@@ -65,22 +69,50 @@ __attribute__((weak)) uint32_t tb376fc_e2e_ring_pull(uint8_t *outBuf, uint32_t o
     (void)outCap;
     return 0u;
 }
+/* Weak stubs for PRF1 end-to-end performance trace ring (strongly overridden by
+ * drivers/common/Tb376fcPerfTrace.c when linked; keeps standalone archive links clean). */
+__attribute__((weak)) int tb376fc_perf_set_enabled(uint32_t enable) {
+    (void)enable;
+    return TB376FC_PERF_ERR_UNSUPPORTED;
+}
+__attribute__((weak)) void tb376fc_perf_reset(void) {}
+__attribute__((weak)) int tb376fc_perf_snapshot_header(Tb376fcPerfHeader *outHdr) {
+    if (!outHdr) {
+        return TB376FC_PERF_ERR_ARG;
+    }
+    tb376fc_perf_init_empty_header(outHdr);
+    return TB376FC_PERF_OK;
+}
+__attribute__((weak)) int tb376fc_perf_pull_prepare(uint32_t startOffset, uint32_t *outTotalBytes) {
+    if (!outTotalBytes) {
+        return TB376FC_PERF_ERR_ARG;
+    }
+    *outTotalBytes = TB376FC_PERF_TRACE_HEADER_BYTES;
+    return (startOffset < TB376FC_PERF_TRACE_HEADER_BYTES)
+        ? TB376FC_PERF_OK
+        : TB376FC_PERF_ERR_ARG;
+}
+__attribute__((weak)) uint32_t tb376fc_perf_read_chunk(uint32_t byteOffset, uint8_t *dst, uint32_t cap) {
+    if (!dst || cap == 0u || byteOffset >= TB376FC_PERF_TRACE_HEADER_BYTES) {
+        return 0u;
+    }
+    Tb376fcPerfHeader hdr;
+    uint8_t wire[TB376FC_PERF_TRACE_HEADER_BYTES];
+    tb376fc_perf_init_empty_header(&hdr);
+    tb376fc_perf_encode_header(&hdr, wire);
+    const uint32_t avail = TB376FC_PERF_TRACE_HEADER_BYTES - byteOffset;
+    const uint32_t take = (cap < avail) ? cap : avail;
+    for (uint32_t i = 0u; i < take; ++i) {
+        dst[i] = wire[byteOffset + i];
+    }
+    return take;
+}
 }
 static uint32_t gUsbCachePullActive = 0u;
 static uint32_t gUsbCachePullOff = 0u;
 static uint32_t gUsbCachePullTotal = 0u;
 static uint8_t *gUsbCachePullBuf = nullptr;
 static uint8_t gUsbCacheChunkBuf[3544];
-
-static void resetCachePullState(void) {
-    gUsbCachePullActive = 0u;
-    gUsbCachePullOff = 0u;
-    gUsbCachePullTotal = 0u;
-    gUsbCachePullBuf = nullptr;
-    if (&tb376fc_cache_pull_busy != nullptr) {
-        __atomic_store_n(&tb376fc_cache_pull_busy, 0u, __ATOMIC_RELEASE);
-    }
-}
 static constexpr uint32_t kUsbPwrChunkBufBytes = 3544u;
 static Tb376fcPwrRingPullCursor gUsbPwrPullCur = { 0u, 0u, 0u, 0u };
 static uint8_t *gUsbPwrRingBuf = nullptr;
@@ -94,6 +126,29 @@ struct Tb376fcUsbE2ePullCtx {
     uint8_t buf[TB376FC_E2E_RING_PULL_BUF_CAP];
 };
 static Tb376fcUsbE2ePullCtx *gUsbE2ePull = nullptr;
+struct Tb376fcUsbPerfPullCtx {
+    Tb376fcPerfPullCursor cur;
+};
+static Tb376fcUsbPerfPullCtx *gUsbPerfPull = nullptr;
+
+static void resetCachePullState(void) {
+    gUsbCachePullActive = 0u;
+    gUsbCachePullOff = 0u;
+    gUsbCachePullTotal = 0u;
+    gUsbCachePullBuf = nullptr;
+    gUsbPwrPullCur.active = 0u;
+    gUsbOtgPullCur.active = 0u;
+    gUsbAudPullCur.active = 0u;
+    if (gUsbE2ePull != nullptr) {
+        gUsbE2ePull->cur.active = 0u;
+    }
+    if (gUsbPerfPull != nullptr) {
+        gUsbPerfPull->cur.active = 0u;
+    }
+    if (&tb376fc_cache_pull_busy != nullptr) {
+        __atomic_store_n(&tb376fc_cache_pull_busy, 0u, __ATOMIC_RELEASE);
+    }
+}
 extern "C" {
 }
 
@@ -246,6 +301,39 @@ static bool ensureUsbE2ePullBufs(void) {
     return (gUsbE2ePull != nullptr) && (gUsbPwrChunkBuf != nullptr);
 }
 
+/* Lazy heap allocation for CMD_PERF_PULL (0x8F) cursor; packs cursor inside
+ * heap ctx and shares gUsbPwrChunkBuf so __DATA delta is +8 B (104 B <= 128 B). */
+static bool ensureUsbPerfPullBufs(void) {
+#if !defined(TB376FC_USB_HOST_TEST) || !TB376FC_USB_HOST_TEST
+    if (gUsbPerfPull == nullptr) {
+        Tb376fcUsbPerfPullCtx *ctx = static_cast<Tb376fcUsbPerfPullCtx *>(IOMallocData(sizeof(Tb376fcUsbPerfPullCtx)));
+        if (ctx == nullptr) {
+            return false;
+        }
+        zeroBytes(ctx, sizeof(Tb376fcUsbPerfPullCtx));
+        gUsbPerfPull = ctx;
+    }
+    if (gUsbPwrChunkBuf == nullptr) {
+        uint8_t *buf = static_cast<uint8_t *>(IOMallocData(kUsbPwrChunkBufBytes));
+        if (buf == nullptr) {
+            return false;
+        }
+        zeroBytes(buf, kUsbPwrChunkBufBytes);
+        gUsbPwrChunkBuf = buf;
+    }
+#else
+    static Tb376fcUsbPerfPullCtx sHostPerfPull;
+    static uint8_t sHostPerfChunkBuf[kUsbPwrChunkBufBytes];
+    if (gUsbPerfPull == nullptr) {
+        gUsbPerfPull = &sHostPerfPull;
+    }
+    if (gUsbPwrChunkBuf == nullptr) {
+        gUsbPwrChunkBuf = sHostPerfChunkBuf;
+    }
+#endif
+    return (gUsbPerfPull != nullptr) && (gUsbPwrChunkBuf != nullptr);
+}
+
 static inline void writeLe16(uint8_t *p, uint16_t v) {
     p[0] = static_cast<uint8_t>(v & 0xffu);
     p[1] = static_cast<uint8_t>((v >> 8) & 0xffu);
@@ -396,9 +484,11 @@ static void handleIncomingCommand(
             }
             break;
         }
-        case 0x86u: {  // CMD_SWIPE (1-byte profile 1..4)
-            if (hdr->payloadLen == 1u && payload && payload[0] >= 1u && payload[0] <= 4u) {
+        case 0x86u: {  // CMD_SWIPE (1-byte profile 1..15)
+            if (hdr->payloadLen == 1u && payload &&
+                payload[0] >= 1u && payload[0] <= TB376FC_USBDBG_SWIPE_MAX_PROFILE) {
                 __atomic_store_n(&tb376fc_usb_swipe_req, static_cast<uint32_t>(payload[0]), __ATOMIC_RELEASE);
+                tb376fc_touch_wake_poll();
                 uint8_t okSw[5] = { 'O', 'K', 'S', 'W', payload[0] };
                 queueCmdReply(session, 0u, okSw, 5u);
             } else {
@@ -546,6 +636,90 @@ static void handleIncomingCommand(
                 } else {
                     if (gUsbE2ePull != nullptr) {
                         tb376fc_e2e_ring_pull_begin(&gUsbE2ePull->cur, 0u);
+                    }
+                    queueCmdReply(session, TB376FC_USBDBG_FLAG_REPLY_ERROR, rep, 8u);
+                }
+            } else {
+                static const uint8_t kErr[3] = { 'E', 'R', 'R' };
+                queueCmdReply(session, TB376FC_USBDBG_FLAG_REPLY_ERROR, kErr, 3u);
+            }
+            break;
+        }
+        case TB376FC_USBDBG_CMD_PERF_CTRL: {  // 0x8E CMD_PERF_CTRL (PRF0/PRFR/PRFE/PRFD)
+            const uint32_t sub = tb376fc_perf_ctrl_parse_cmd(payload, hdr->payloadLen);
+            if (sub == TB376FC_PERF_CTRL_HEADER) {
+                Tb376fcPerfHeader perfHdr;
+                if (tb376fc_perf_snapshot_header(&perfHdr) == TB376FC_PERF_OK) {
+                    uint8_t rep[4u + TB376FC_PERF_TRACE_HEADER_BYTES];
+                    rep[0] = 'O'; rep[1] = 'K'; rep[2] = 'P'; rep[3] = '0';
+                    tb376fc_perf_encode_header(&perfHdr, rep + 4u);
+                    queueCmdReply(session, 0u, rep, static_cast<uint16_t>(sizeof(rep)));
+                } else {
+                    static const uint8_t kNoP0[4] = { 'N', 'O', 'P', '0' };
+                    queueCmdReply(session, TB376FC_USBDBG_FLAG_REPLY_ERROR, kNoP0, 4u);
+                }
+            } else if (sub == TB376FC_PERF_CTRL_RESET) {
+                if (gUsbPerfPull != nullptr) {
+                    gUsbPerfPull->cur.active = 0u;
+                }
+                tb376fc_perf_reset();
+                Tb376fcPerfHeader perfHdr;
+                if (tb376fc_perf_snapshot_header(&perfHdr) != TB376FC_PERF_OK) {
+                    tb376fc_perf_init_empty_header(&perfHdr);
+                }
+                uint8_t rep[4u + TB376FC_PERF_TRACE_HEADER_BYTES];
+                rep[0] = 'O'; rep[1] = 'K'; rep[2] = 'P'; rep[3] = 'R';
+                tb376fc_perf_encode_header(&perfHdr, rep + 4u);
+                queueCmdReply(session, 0u, rep, static_cast<uint16_t>(sizeof(rep)));
+            } else if (sub == TB376FC_PERF_CTRL_ENABLE) {
+                const int rc = tb376fc_perf_set_enabled(1u);
+                if (rc == TB376FC_PERF_OK) {
+                    Tb376fcPerfHeader perfHdr;
+                    if (tb376fc_perf_snapshot_header(&perfHdr) != TB376FC_PERF_OK) {
+                        tb376fc_perf_init_empty_header(&perfHdr);
+                    }
+                    uint8_t rep[4u + TB376FC_PERF_TRACE_HEADER_BYTES];
+                    rep[0] = 'O'; rep[1] = 'K'; rep[2] = 'P'; rep[3] = 'E';
+                    tb376fc_perf_encode_header(&perfHdr, rep + 4u);
+                    queueCmdReply(session, 0u, rep, static_cast<uint16_t>(sizeof(rep)));
+                } else {
+                    uint8_t rep[8] = { 'N', 'O', 'P', 'E', 0u, 0u, 0u, 0u };
+                    writeLe32(rep + 4u, static_cast<uint32_t>(rc));
+                    queueCmdReply(session, TB376FC_USBDBG_FLAG_REPLY_ERROR, rep, 8u);
+                }
+            } else if (sub == TB376FC_PERF_CTRL_DISABLE) {
+                (void)tb376fc_perf_set_enabled(0u);
+                Tb376fcPerfHeader perfHdr;
+                if (tb376fc_perf_snapshot_header(&perfHdr) != TB376FC_PERF_OK) {
+                    tb376fc_perf_init_empty_header(&perfHdr);
+                }
+                uint8_t rep[4u + TB376FC_PERF_TRACE_HEADER_BYTES];
+                rep[0] = 'O'; rep[1] = 'K'; rep[2] = 'P'; rep[3] = 'D';
+                tb376fc_perf_encode_header(&perfHdr, rep + 4u);
+                queueCmdReply(session, 0u, rep, static_cast<uint16_t>(sizeof(rep)));
+            } else {
+                static const uint8_t kErr[3] = { 'E', 'R', 'R' };
+                queueCmdReply(session, TB376FC_USBDBG_FLAG_REPLY_ERROR, kErr, 3u);
+            }
+            break;
+        }
+        case TB376FC_USBDBG_CMD_PERF_PULL: {  // 0x8F CMD_PERF_PULL ("PRFP" [+ optional le32 startOffset])
+            uint32_t startOff = 0u;
+            if (tb376fc_perf_pull_parse_req(payload, hdr->payloadLen, &startOff) != 0) {
+                uint32_t totalBytes = 0u;
+                int prepOk = 0;
+                if (ensureUsbPerfPullBufs()) {
+                    prepOk = (tb376fc_perf_pull_prepare(startOff, &totalBytes) == TB376FC_PERF_OK) ? 1 : 0;
+                }
+                uint8_t rep[8];
+                uint8_t isErr = 0u;
+                tb376fc_perf_pull_encode_reply(prepOk, totalBytes, rep, &isErr);
+                if (isErr == 0u && gUsbPerfPull != nullptr) {
+                    tb376fc_perf_pull_begin(&gUsbPerfPull->cur, startOff, totalBytes);
+                    queueCmdReply(session, 0u, rep, 8u);
+                } else {
+                    if (gUsbPerfPull != nullptr) {
+                        tb376fc_perf_pull_begin(&gUsbPerfPull->cur, 0u, 0u);
                     }
                     queueCmdReply(session, TB376FC_USBDBG_FLAG_REPLY_ERROR, rep, 8u);
                 }
@@ -805,6 +979,31 @@ static int submitNextTxIfIdle(Tb376fcUsbDbgSession *session) {
                     gUsbPwrChunkBuf, kUsbPwrChunkBufBytes,
                     &chunkLen, &chunkFlags) != 0) {
                 hdr.type = TB376FC_USBDBG_PKT_E2E_RING_DATA;  // 0x0A PKT_E2E_RING_DATA
+                hdr.level = TB376FC_USBDBG_LVL_INFO;
+                hdr.flags = chunkFlags;
+                payloadPtr = gUsbPwrChunkBuf;
+                payloadLen = chunkLen;
+                havePacket = true;
+            }
+        }
+    }
+    if (!havePacket && gUsbPerfPull != nullptr && gUsbPerfPull->cur.active != 0u) {
+        if (gUsbPwrChunkBuf == nullptr || session->txBufBytes <= TB376FC_USBDBG_HEADER_BYTES + 4u) {
+            gUsbPerfPull->cur.active = 0u;
+        } else {
+            uint32_t chunkLen = 0u;
+            uint8_t chunkFlags = 0u;
+            const uint32_t txAvailPayload = session->txBufBytes - TB376FC_USBDBG_HEADER_BYTES;
+            if (tb376fc_perf_pull_next_chunk(
+                    &gUsbPerfPull->cur,
+                    tb376fc_perf_read_chunk,
+                    TB376FC_USBDBG_HEADER_BYTES,
+                    txAvailPayload,
+                    gUsbPwrChunkBuf,
+                    kUsbPwrChunkBufBytes,
+                    &chunkLen,
+                    &chunkFlags) != 0) {
+                hdr.type = TB376FC_USBDBG_PKT_PERF_DATA;  // 0x0B PKT_PERF_DATA
                 hdr.level = TB376FC_USBDBG_LVL_INFO;
                 hdr.flags = chunkFlags;
                 payloadPtr = gUsbPwrChunkBuf;
@@ -1295,6 +1494,7 @@ extern "C" int tb376fcUsbDbgAttachEngine(
     session->txInFlight = false;
     session->rxArmed = false;
     session->txPendingFrameBytes = 0u;
+    session->boundConfigGen = engine->configGeneration;
 
     if (router) {
         (void)tb376fcUsbBulkRouterSetHandler(router, TB376FC_USB_PHY_EP_DBG_OUT, tb376fcUsbDbgOnBulkComplete, session);
@@ -1391,6 +1591,13 @@ extern "C" int tb376fcUsbDbgPoll(Tb376fcUsbDbgSession *session) {
         session->smmuFaultCount += 1u;
         return TB376FC_USBDBG_ERR_SMMU_FAULT;
     }
+    if (session->boundConfigGen != session->engine->configGeneration) {
+        resetCachePullState();
+        session->txPendingFrameBytes = 0u;
+        session->txInFlight = false;
+        session->rxArmed = false;
+        session->boundConfigGen = session->engine->configGeneration;
+    }
     if (!session->engine->configured) {
         resetCachePullState();
         session->txPendingFrameBytes = 0u;
@@ -1421,6 +1628,7 @@ extern "C" void tb376fcUsbDbgDetach(Tb376fcUsbDbgSession *session) {
     session->txInFlight = false;
     session->rxArmed = false;
     session->txPendingFrameBytes = 0u;
+    session->boundConfigGen = 0u;
 }
 
 // ============================================================================

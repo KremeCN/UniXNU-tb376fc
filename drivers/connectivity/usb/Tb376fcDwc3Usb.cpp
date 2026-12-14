@@ -1177,6 +1177,7 @@ static int disableBulkEndpoints(Tb376fcDwc3Engine *engine) {
     tb376fc_usb_ncm_on_alt_setting(0u);
     engine->configured = false;
     engine->configValue = 0u;
+    engine->configGeneration += 1u;
     if (!engine->faulted) {
         const uint32_t ep0Mask = (1u << TB376FC_USB_PHY_EP0_OUT) | (1u << TB376FC_USB_PHY_EP0_IN);
         (void)writeDwc3(&engine->ops, TB376FC_DWC3_DALEPENA, ep0Mask);
@@ -2370,6 +2371,7 @@ extern "C" int tb376fcDwc3SoftReset(Tb376fcDwc3Engine *engine) {
     engine->configured = false;
     engine->deviceAddress = 0u;
     engine->configValue = 0u;
+    engine->configGeneration += 1u;
     engine->ep0OutActive = false;
     engine->ep0InActive = false;
     return initPeripheralRegisters(engine);
@@ -2436,6 +2438,7 @@ static int dwc3VbusSuspendEngine(Tb376fcDwc3Engine *engine, Tb376fcUsbVbusRegSna
     engine->configured = false;
     engine->deviceAddress = 0u;
     engine->configValue = 0u;
+    engine->configGeneration += 1u;
     engine->ep0OutActive = false;
     engine->ep0InActive = false;
     engine->ep0State = TB376FC_EP0_SETUP;
@@ -2487,6 +2490,7 @@ static int dwc3VbusResumeEngine(Tb376fcDwc3Engine *engine, Tb376fcUsbVbusRegSnap
     engine->configured = false;
     engine->deviceAddress = 0u;
     engine->configValue = 0u;
+    engine->configGeneration += 1u;
     engine->ep0OutActive = false;
     engine->ep0InActive = false;
     engine->ep0State = TB376FC_EP0_SETUP;

@@ -885,9 +885,12 @@ static int sdhciWritePioData(const Tb376fcSdHwOps *ops, const uint8_t *buf, uint
 }
 
 static int sdhciWaitCardNotBusy(const Tb376fcSdHwOps *ops, uint16_t rca) {
-    /* 1. Wait for DAT_INHIBIT == 0 and DAT0 line HIGH (card released flash programming busy) */
+    /* 1. Wait for DAT_INHIBIT == 0 and DAT0 line HIGH (card released flash programming busy).
+     *    Adaptive wait: 100 x 10 us = 1 ms fast path, then 1 ms msleep yields up to 500 ms. */
     bool dat0_ready = false;
-    for (uint32_t i = 0U; i < 50000U; ++i) {
+    uint32_t waited_us = 0U;
+    uint32_t polls = 0U;
+    while (waited_us < 500000U) {
         uint32_t ps = 0U;
         if (safeRd32(ops, TB376FC_SD_SDHC2_BASE + TB376FC_SDHCI_PRESENT_STATE, &ps) != 0) {
             return TB376FC_SD_ERR_MMIO;
@@ -897,7 +900,17 @@ static int sdhciWaitCardNotBusy(const Tb376fcSdHwOps *ops, uint16_t rca) {
             dat0_ready = true;
             break;
         }
-        safeDelayUs(ops, 10U);
+        if (polls < 100U) {
+            safeDelayUs(ops, 10U);
+            waited_us += 10U;
+        } else if (ops->msleep) {
+            safeMsleep(ops, 1U);
+            waited_us += 1000U;
+        } else {
+            safeDelayUs(ops, 100U);
+            waited_us += 100U;
+        }
+        polls++;
     }
     if (!dat0_ready) {
         return TB376FC_SD_ERR_BUSY_TIMEOUT;
@@ -905,10 +918,13 @@ static int sdhciWaitCardNotBusy(const Tb376fcSdHwOps *ops, uint16_t rca) {
     if (rca == 0U) {
         return TB376FC_SD_OK;
     }
-    /* 2. Poll CMD13 SEND_STATUS until card reports READY_FOR_DATA + TRAN state */
+    /* 2. Poll CMD13 SEND_STATUS until card reports READY_FOR_DATA + TRAN state.
+     *    Adaptive wait: 10 x 100 us = 1 ms fast path, then 1 ms msleep yields up to 500 ms. */
     const uint32_t rca_arg = static_cast<uint32_t>(rca) << 16U;
     const uint32_t flags = TB376FC_SDHCI_CMD_RESP_SHORT | TB376FC_SDHCI_CMD_CRC | TB376FC_SDHCI_CMD_INDEX;
-    for (uint32_t i = 0U; i < 5000U; ++i) {
+    waited_us = 0U;
+    polls = 0U;
+    while (waited_us < 500000U) {
         uint32_t resp[4] = {0U, 0U, 0U, 0U};
         const int rc = sdhciSendCmd(ops, TB376FC_SD_CMD13_SEND_STATUS, rca_arg, flags, 0U, 0U, 0U, resp, nullptr);
         if (rc != TB376FC_SD_OK) {
@@ -921,7 +937,14 @@ static int sdhciWaitCardNotBusy(const Tb376fcSdHwOps *ops, uint16_t rca) {
             (resp[0] & TB376FC_SD_R1_STATE_MASK) == TB376FC_SD_R1_STATE_TRAN) {
             return TB376FC_SD_OK;
         }
-        safeDelayUs(ops, 100U);
+        if (polls < 10U || !ops->msleep) {
+            safeDelayUs(ops, 100U);
+            waited_us += 100U;
+        } else {
+            safeMsleep(ops, 1U);
+            waited_us += 1000U;
+        }
+        polls++;
     }
     return TB376FC_SD_ERR_BUSY_TIMEOUT;
 }
@@ -1970,7 +1993,7 @@ int tb376fc_sd_run_active_init(const Tb376fcSdHwOps *ops, Tb376fcSdActiveResult 
                           0U, 0U, 0U, resp, &trace);
         if (rc == TB376FC_SD_ERR_CMD_TIMEOUT && cmd55_timeouts < 2U) {
             cmd55_timeouts++;
-            safeDelayUs(ops, 5000U);
+            safeMsleep(ops, 5U);
             continue;
         }
         if (rc != TB376FC_SD_OK) break;
@@ -1980,7 +2003,7 @@ int tb376fc_sd_run_active_init(const Tb376fcSdHwOps *ops, Tb376fcSdActiveResult 
                           TB376FC_SDHCI_CMD_RESP_SHORT, 0U, 0U, 0U, resp, &trace);
         if (rc == TB376FC_SD_ERR_CMD_TIMEOUT && acmd41_timeouts < 2U) {
             acmd41_timeouts++;
-            safeDelayUs(ops, 5000U);
+            safeMsleep(ops, 5U);
             continue;
         }
         if (rc != TB376FC_SD_OK) break;
@@ -1990,7 +2013,7 @@ int tb376fc_sd_run_active_init(const Tb376fcSdHwOps *ops, Tb376fcSdActiveResult 
             ocr_ready = true;
             break;
         }
-        safeDelayUs(ops, 10000U);
+        safeMsleep(ops, 10U);
     }
     if (!ocr_ready) {
         captureFailDiag(ops, last_rpmh_rc, &rdiag, &trace, &out->fail);
@@ -2357,7 +2380,8 @@ bool tb376fc_sd_should_post_boot_remount(const Tb376fcSdRemountInputs *in) {
         in->media_online == 0U ||
         in->sleeping != 0U ||
         in->screen_off != 0U ||
-        in->software_ejected != 0U) {
+        in->software_ejected != 0U ||
+        in->active_io_count != 0U) {
         return false;
     }
     /* Only trigger when base /LiveFiles is mounted (1), NEVER when 0 (not ready) or >=2 (mounted!) */
@@ -2389,6 +2413,26 @@ bool tb376fc_sd_should_post_boot_remount(const Tb376fcSdRemountInputs *in) {
         return true;
     }
     return false;
+}
+
+bool tb376fc_sd_should_resuspend_in_sleep(
+    uint32_t sleeping_flag,
+    uint32_t bdev_suspended,
+    uint32_t bdev_initialized,
+    uint32_t active_io_count,
+    uint64_t now_ns,
+    uint64_t last_io_ns) {
+    if (sleeping_flag == 0U || bdev_suspended != 0U || active_io_count != 0U) {
+        return false;
+    }
+    /* Card removed or failed during S2Idle demand-resume: re-arm suspended=1 immediately for 0 Hz park. */
+    if (bdev_initialized == 0U) {
+        return true;
+    }
+    if (last_io_ns == 0ULL) {
+        return true;
+    }
+    return (now_ns >= last_io_ns) && ((now_ns - last_io_ns) >= UINT64_C(2000000000));
 }
 
 }  // extern "C"

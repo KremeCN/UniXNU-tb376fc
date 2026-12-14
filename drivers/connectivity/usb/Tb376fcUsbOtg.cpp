@@ -652,7 +652,7 @@ int pollEventRingMatch(
     uint8_t *evtBaseVirt = ctrl->dma.virtBase + kDmaOffEvtRing;
     uint32_t iter = 0U;
     uint32_t nonMatchDrained = 0U;
-    constexpr uint32_t kMaxNonMatchDrain = UINT32_C(32);
+    constexpr uint32_t kMaxNonMatchDrain = TB376FC_XHCI_EVT_RING_TRBS;
 
     while (iter < loops) {
         const uint32_t idx = ctrl->evtDeqIdx;
@@ -1732,7 +1732,8 @@ int ucsiExecCmd(
     uint8_t cmd,
     uint8_t connectorNum,
     uint64_t controlPayload48,
-    bool deviceModeLocked) {
+    bool deviceModeLocked,
+    bool allowMutating) {
     uint8_t txBuf[64];
     uint8_t rxBuf[96];
     size_t txLen = 0U;
@@ -1740,7 +1741,7 @@ int ucsiExecCmd(
 
     int rc = tb376fc_usb_otg_ucsi_build_cmd_req(
         ucsiState, cmd, connectorNum, controlPayload48,
-        deviceModeLocked, false, txBuf, sizeof(txBuf), &txLen);
+        deviceModeLocked, allowMutating, txBuf, sizeof(txBuf), &txLen);
     if (rc != TB376FC_OTG_OK) {
         return rc;
     }
@@ -2175,44 +2176,29 @@ extern "C" int tb376fc_usb_otg_request_host_role_ucsi(
         }
     }
 
-    uint8_t txBuf[64];
-    uint8_t rxBuf[96];
-    size_t txLen = 0U;
-    uint32_t rxLen = 0U;
-
-    // 1. SET_UOR -> DFP (USB Host data role)
-    int rc = tb376fc_usb_otg_ucsi_build_cmd_req(
-        ucsiState, TB376FC_OTG_UCSI_CMD_SET_UOR, 1U,
+    // 1. SET_UOR -> DFP (USB Host data role) using full ADSP PPM WRITE_BUF -> NOTIFY -> READ_BUF -> ACK_CC_CI
+    int rc = ucsiExecCmd(
+        glinkOps, *ioLcid, ucsiState, TB376FC_OTG_UCSI_CMD_SET_UOR, 1U,
         TB376FC_OTG_UCSI_UOR_DFP | TB376FC_OTG_UCSI_UOR_ACCEPT_SWAP,
-        ctrl->deviceModeLocked, true, txBuf, sizeof(txBuf), &txLen);
+        ctrl->deviceModeLocked, true);
     if (rc != TB376FC_OTG_OK) {
+        tb376fc_otg_ring_log(
+            TB376FC_OTGR_SRC_OTG, TB376FC_OTGR_EVT_OTG_UCSI_ROLE,
+            ucsiState->lastCci, requestVbusSource ? 1U : 0U, 0U, static_cast<uint32_t>(rc));
         return rc;
-    }
-    if (glinkOps->glinkSend(glinkOps->ctx, *ioLcid, txBuf, static_cast<uint32_t>(txLen)) != 0) {
-        return TB376FC_OTG_ERR_MMIO;
-    }
-    rxLen = 0U;
-    if (glinkOps->glinkRecv(glinkOps->ctx, *ioLcid, TB376FC_OTG_GLINK_OWNER_UCSI,
-                            rxBuf, sizeof(rxBuf), &rxLen) == 0 && rxLen >= 16U) {
-        (void)tb376fc_usb_otg_ucsi_decode_packet(ucsiState, rxBuf, rxLen);
     }
 
     // 2. Optional SET_PDR -> VBUS Source (only when caller explicitly requests VBUS source)
     if (requestVbusSource) {
-        rc = tb376fc_usb_otg_ucsi_build_cmd_req(
-            ucsiState, TB376FC_OTG_UCSI_CMD_SET_PDR, 1U,
+        rc = ucsiExecCmd(
+            glinkOps, *ioLcid, ucsiState, TB376FC_OTG_UCSI_CMD_SET_PDR, 1U,
             TB376FC_OTG_UCSI_PDR_SOURCE | TB376FC_OTG_UCSI_PDR_ACCEPT_SWAP,
-            ctrl->deviceModeLocked, true, txBuf, sizeof(txBuf), &txLen);
+            ctrl->deviceModeLocked, true);
         if (rc != TB376FC_OTG_OK) {
+            tb376fc_otg_ring_log(
+                TB376FC_OTGR_SRC_OTG, TB376FC_OTGR_EVT_OTG_UCSI_ROLE,
+                ucsiState->lastCci, 1U, 0U, static_cast<uint32_t>(rc));
             return rc;
-        }
-        if (glinkOps->glinkSend(glinkOps->ctx, *ioLcid, txBuf, static_cast<uint32_t>(txLen)) != 0) {
-            return TB376FC_OTG_ERR_MMIO;
-        }
-        rxLen = 0U;
-        if (glinkOps->glinkRecv(glinkOps->ctx, *ioLcid, TB376FC_OTG_GLINK_OWNER_UCSI,
-                                rxBuf, sizeof(rxBuf), &rxLen) == 0 && rxLen >= 16U) {
-            (void)tb376fc_usb_otg_ucsi_decode_packet(ucsiState, rxBuf, rxLen);
         }
     }
     tb376fc_otg_ring_log(
@@ -2257,7 +2243,7 @@ extern "C" int tb376fc_usb_otg_ucsi_poll_via_mux(
     if (!ucsiState->hasCapability) {
         const int capRc = ucsiExecCmd(
             glinkOps, *ioLcid, ucsiState,
-            TB376FC_OTG_UCSI_CMD_GET_CAPABILITY, 1U, 0ULL, deviceModeLocked);
+            TB376FC_OTG_UCSI_CMD_GET_CAPABILITY, 1U, 0ULL, deviceModeLocked, false);
         logUcsiDiagIfChanged(ucsiState, 0U, TB376FC_OTG_UCSI_CMD_GET_CAPABILITY,
                              capRc, ucsiState->hasCapability);
     }
@@ -2274,7 +2260,7 @@ extern "C" int tb376fc_usb_otg_ucsi_poll_via_mux(
         const int neRc = ucsiExecCmd(
             glinkOps, *ioLcid, ucsiState,
             TB376FC_OTG_UCSI_CMD_SET_NOTIFICATION_ENABLE, 0U,
-            static_cast<uint64_t>(TB376FC_OTG_UCSI_NOTIFY_EN_DP_MASK), deviceModeLocked);
+            static_cast<uint64_t>(TB376FC_OTG_UCSI_NOTIFY_EN_DP_MASK), deviceModeLocked, false);
         if (neRc == TB376FC_OTG_OK && ucsiState->notificationEnableSet &&
             ucsiState->altmodePanAcked && (ucsiState->altmodePanAckCount > 0U)) {
             ucsiState->ucsiNotifEnAfterPanDone = true;
@@ -2284,7 +2270,7 @@ extern "C" int tb376fc_usb_otg_ucsi_poll_via_mux(
         if (neRc == TB376FC_OTG_OK && !ucsiState->hasCapability) {
             const int retryCapRc = ucsiExecCmd(
                 glinkOps, *ioLcid, ucsiState,
-                TB376FC_OTG_UCSI_CMD_GET_CAPABILITY, 1U, 0ULL, deviceModeLocked);
+                TB376FC_OTG_UCSI_CMD_GET_CAPABILITY, 1U, 0ULL, deviceModeLocked, false);
             logUcsiDiagIfChanged(ucsiState, 0U, TB376FC_OTG_UCSI_CMD_GET_CAPABILITY,
                                  retryCapRc, ucsiState->hasCapability);
         }
@@ -2292,7 +2278,7 @@ extern "C" int tb376fc_usb_otg_ucsi_poll_via_mux(
 
     const int connRc = ucsiExecCmd(
         glinkOps, *ioLcid, ucsiState,
-        TB376FC_OTG_UCSI_CMD_GET_CONNECTOR_STATUS, 1U, 0ULL, deviceModeLocked);
+        TB376FC_OTG_UCSI_CMD_GET_CONNECTOR_STATUS, 1U, 0ULL, deviceModeLocked, false);
     logUcsiDiagIfChanged(ucsiState, (connRc == TB376FC_OTG_OK) ? 2U : 4U,
                          TB376FC_OTG_UCSI_CMD_GET_CONNECTOR_STATUS, connRc, false);
 
@@ -3569,6 +3555,15 @@ int xhciConfigureDataEndpoints(
                              0U, cmdCtrl, nullptr, false);
 }
 
+inline bool isXhciHaltingXferCc(uint32_t cc) {
+    // xHCI 1.2 §4.10.2.3 & Table 6-90: completion codes that transition an endpoint to Halted
+    return cc == TB376FC_XHCI_CC_STALL ||
+           cc == TB376FC_XHCI_CC_XACT_ERR ||
+           cc == TB376FC_XHCI_CC_BABBLE ||
+           cc == TB376FC_XHCI_CC_TRB_ERR ||
+           cc == TB376FC_XHCI_CC_SPLIT_XACT_ERR;
+}
+
 int xhciNormalTransfer(
     Tb376fcOtgController *ctrl,
     const Tb376fcOtgMmioOps *ops,
@@ -3584,8 +3579,10 @@ int xhciNormalTransfer(
     Tb376fcOtgUsbDevice *dev = &ctrl->devices[devIndex];
     const uint8_t dci = epAddrToDci(epAddr);
     const uint32_t ringOff = ringPhysOffsetForSlot(devIndex, ringKind);
-    uint32_t *enqPtr = (ringKind == 1U) ? &dev->dataInEnqIdx : &dev->dataOutEnqIdx;
-    uint8_t *cycPtr  = (ringKind == 1U) ? &dev->dataInCycle  : &dev->dataOutCycle;
+    uint32_t *enqPtr = (ringKind == 1U) ? &dev->dataInEnqIdx
+                     : ((ringKind == 2U) ? &dev->dataOutEnqIdx : &dev->hid2InEnqIdx);
+    uint8_t *cycPtr  = (ringKind == 1U) ? &dev->dataInCycle
+                     : ((ringKind == 2U) ? &dev->dataOutCycle : &dev->hid2InCycle);
 
     const uint64_t bufPhys = ctrl->dma.physBase + dmaBufOff;
     uint8_t *bufVirt = ctrl->dma.virtBase + dmaBufOff;
@@ -3623,7 +3620,7 @@ int xhciNormalTransfer(
         // preserving lastEvt / lastEvtCc so callers (MSC BOT §6.7.2) know a STALL occurred!
         const Tb376fcXhciTrb failEvt = evt;
         const uint8_t failCc = static_cast<uint8_t>(cc);
-        if (cc == TB376FC_XHCI_CC_STALL || cc == TB376FC_XHCI_CC_XACT_ERR || cc == TB376FC_XHCI_CC_BABBLE) {
+        if (isXhciHaltingXferCc(cc)) {
             (void)xhciResetAndAdvanceEndpoint(ctrl, ops, devIndex, epAddr, ringKind);
             if (cc == TB376FC_XHCI_CC_STALL) {
                 const uint8_t clrHalt[8] = {0x02U, 0x01U, 0x00U, 0x00U, epAddr, 0x00U, 0x00U, 0x00U};
@@ -4013,7 +4010,7 @@ extern "C" int tb376fc_usb_otg_xhci_control_xfer(
         if (cc != TB376FC_XHCI_CC_SUCCESS && cc != TB376FC_XHCI_CC_SHORT_PACKET) {
             const Tb376fcXhciTrb failEvt = stsEvt;
             const uint8_t failCc = static_cast<uint8_t>(cc);
-            if (cc == TB376FC_XHCI_CC_STALL || cc == TB376FC_XHCI_CC_XACT_ERR || cc == TB376FC_XHCI_CC_BABBLE) {
+            if (isXhciHaltingXferCc(cc)) {
                 (void)xhciResetAndAdvanceEndpoint(ctrl, ops, devIndex, 0U, 0U);
             }
             ctrl->lastEvt   = failEvt;
@@ -4024,11 +4021,11 @@ extern "C" int tb376fc_usb_otg_xhci_control_xfer(
         const uint32_t residual = evt.status & UINT32_C(0x00ffffff);
         actual = (dataLen > 0U && residual <= dataLen) ? (dataLen - residual) : 0U;
     } else {
-        // Recover Halted EP0 on STALL/XACT_ERR/BABBLE so e.g. unsupported SET_IDLE never kills EP0!
-        // Preserve the failing transfer event & CC across EP0 reset so OTGR logs the true failing CC!
+        // Recover Halted EP0 on halting completion codes so e.g. unsupported SET_IDLE or hub TT
+        // split errors never wedge EP0. Preserve failing event & CC across EP0 reset for logging.
         const Tb376fcXhciTrb failEvt = evt;
         const uint8_t failCc = static_cast<uint8_t>(cc);
-        if (cc == TB376FC_XHCI_CC_STALL || cc == TB376FC_XHCI_CC_XACT_ERR || cc == TB376FC_XHCI_CC_BABBLE) {
+        if (isXhciHaltingXferCc(cc)) {
             (void)xhciResetAndAdvanceEndpoint(ctrl, ops, devIndex, 0U, 0U);
         }
         ctrl->lastEvt   = failEvt;
@@ -4795,6 +4792,9 @@ int xhciMscBotReadCsw(
         actual = 0U;
         rc = xhciNormalTransfer(ctrl, ops, devIndex, dev->mscBulkInEp, 1U, kDmaOffBotCsw, 13U, &actual);
     }
+    if (rc == TB376FC_OTG_ERR_TIMEOUT) {
+        return rc;
+    }
     if (rc != TB376FC_OTG_OK || actual < 13U) {
         return TB376FC_OTG_ERR_XHCI_XFER;
     }
@@ -4906,16 +4906,16 @@ int xhciMscBotExec10(
     bool cswSigOk = false;
     rc = xhciMscBotReadCsw(ctrl, ops, devIndex, tag, &cswSts, &cswRes, &cswSigOk);
     if (dataFailed) {
-        if (cswSts == 2U) {
+        if (rc != TB376FC_OTG_ERR_TIMEOUT && (!cswSigOk || cswSts >= 2U)) {
             xhciMscBotResetRecovery(ctrl, ops, devIndex);
         }
         return TB376FC_OTG_ERR_XHCI_XFER;
     }
     if (rc != TB376FC_OTG_OK || !cswSigOk || cswSts != 0U) {
-        if (cswSts == 2U) {
+        if (rc != TB376FC_OTG_ERR_TIMEOUT && (!cswSigOk || cswSts >= 2U)) {
             xhciMscBotResetRecovery(ctrl, ops, devIndex);
         }
-        return TB376FC_OTG_ERR_PROTO;
+        return (rc == TB376FC_OTG_ERR_TIMEOUT) ? rc : TB376FC_OTG_ERR_PROTO;
     }
     return TB376FC_OTG_OK;
 }
@@ -5743,9 +5743,7 @@ int xhciPollHidEndpointNonblocking(
                 const uint32_t residual = evt.status & UINT32_C(0x00ffffff);
                 *actualPtr = (residual <= reqLen) ? (reqLen - residual) : 0U;
                 *readyPtr = true;
-            } else if (cc == TB376FC_XHCI_CC_STALL ||
-                       cc == TB376FC_XHCI_CC_XACT_ERR ||
-                       cc == TB376FC_XHCI_CC_BABBLE) {
+            } else if (isXhciHaltingXferCc(cc)) {
                 *evtCcPtr = 0U;
                 if (*errCntPtr < 255U) {
                     *errCntPtr += 1U;
@@ -5868,7 +5866,8 @@ int armHidMouseBurstTrbs(
     const uint32_t slotBase = kDmaOffHidMouseBurstBase + (devIndex * kDmaHidMouseBurstStride);
     uint32_t newlyArmed     = 0U;
 
-    while (dev->hidMouseArmedCount < TB376FC_OTG_HID_MOUSE_BURST_MAX) {
+    while ((static_cast<uint32_t>(dev->hidMouseArmedCount) +
+            static_cast<uint32_t>(dev->hidMouseReadyCount)) < TB376FC_OTG_HID_MOUSE_BURST_MAX) {
         const uint8_t bufSlot = dev->hidMouseArmIdx;
         const uint32_t dmaOff = slotBase + (static_cast<uint32_t>(bufSlot) * kDmaHidBufStride);
         const uint64_t bufPhys = ctrl->dma.physBase + dmaOff;
@@ -6490,9 +6489,7 @@ extern "C" int tb376fc_usb_otg_xhci_poll_hid_mouse_burst(
                 rawCount < TB376FC_OTG_HID_MOUSE_BURST_MAX) {
                 rawSamples[rawCount++] = s;
             }
-        } else if (cc == TB376FC_XHCI_CC_STALL ||
-                   cc == TB376FC_XHCI_CC_XACT_ERR ||
-                   cc == TB376FC_XHCI_CC_BABBLE) {
+        } else if (isXhciHaltingXferCc(cc)) {
             if (*errCntPtr < 255U) {
                 *errCntPtr += 1U;
             }
@@ -6658,7 +6655,10 @@ extern "C" int tb376fc_usb_otg_xhci_msc_probe_bot(
             uint8_t st = 0U;
             uint32_t res = 0U;
             bool sigOk = false;
-            (void)xhciMscBotReadCsw(ctrl, ops, devIndex, inqTag, &st, &res, &sigOk);
+            const int cswRc = xhciMscBotReadCsw(ctrl, ops, devIndex, inqTag, &st, &res, &sigOk);
+            if (cswRc != TB376FC_OTG_ERR_TIMEOUT && (!sigOk || st >= 2U)) {
+                xhciMscBotResetRecovery(ctrl, ops, devIndex);
+            }
         }
         return TB376FC_OTG_ERR_XHCI_XFER;
     }
@@ -6667,7 +6667,10 @@ extern "C" int tb376fc_usb_otg_xhci_msc_probe_bot(
     bool inqSigOk = false;
     rc = xhciMscBotReadCsw(ctrl, ops, devIndex, inqTag, &inqSts, &inqRes, &inqSigOk);
     if (rc != TB376FC_OTG_OK || !inqSigOk || inqSts != 0U) {
-        return TB376FC_OTG_ERR_PROTO;
+        if (rc != TB376FC_OTG_ERR_TIMEOUT && (!inqSigOk || inqSts >= 2U)) {
+            xhciMscBotResetRecovery(ctrl, ops, devIndex);
+        }
+        return (rc == TB376FC_OTG_ERR_TIMEOUT) ? rc : TB376FC_OTG_ERR_PROTO;
     }
     outInfo->peripheralType = static_cast<uint8_t>(dat[0] & 0x1fU);
     outInfo->removable      = (dat[1] & 0x80U) != 0U;
@@ -6701,12 +6704,15 @@ extern "C" int tb376fc_usb_otg_xhci_msc_probe_bot(
         bool turSigOk = false;
         const int cswRc = xhciMscBotReadCsw(ctrl, ops, devIndex, turTag, &turSts, &turRes, &turSigOk);
         if (cswRc != TB376FC_OTG_OK || !turSigOk) {
+            if (cswRc != TB376FC_OTG_ERR_TIMEOUT) {
+                xhciMscBotResetRecovery(ctrl, ops, devIndex);
+            }
             break;
         }
         if (turSts == 0U) {
             break; // Unit Ready!
         }
-        if (turSts == 2U) {
+        if (turSts >= 2U) {
             xhciMscBotResetRecovery(ctrl, ops, devIndex);
         } else {
             xhciMscRequestSense(ctrl, ops, devIndex);
@@ -6745,7 +6751,12 @@ extern "C" int tb376fc_usb_otg_xhci_msc_probe_bot(
         bool capSigOk = false;
         const int cswRc = xhciMscBotReadCsw(ctrl, ops, devIndex, capTag, &capSts, &capRes, &capSigOk);
         if (cswRc != TB376FC_OTG_OK || !capSigOk) {
-            return (cswRc == TB376FC_OTG_ERR_XHCI_XFER) ? TB376FC_OTG_ERR_XHCI_XFER : TB376FC_OTG_ERR_PROTO;
+            if (cswRc != TB376FC_OTG_ERR_TIMEOUT) {
+                xhciMscBotResetRecovery(ctrl, ops, devIndex);
+            }
+            return (cswRc == TB376FC_OTG_ERR_XHCI_XFER || cswRc == TB376FC_OTG_ERR_TIMEOUT)
+                ? cswRc
+                : TB376FC_OTG_ERR_PROTO;
         }
         outInfo->cswResidue = capRes;
         outInfo->cswStatus  = capSts;
@@ -6762,12 +6773,12 @@ extern "C" int tb376fc_usb_otg_xhci_msc_probe_bot(
                                  ctrl->readOnlyMsc ? 1U : 0U);
             return TB376FC_OTG_OK;
         }
+        if (capSts >= 2U) {
+            xhciMscBotResetRecovery(ctrl, ops, devIndex);
+        } else if (capTry + 1U < 3U) {
+            xhciMscRequestSense(ctrl, ops, devIndex);
+        }
         if (capTry + 1U < 3U) {
-            if (capSts == 2U) {
-                xhciMscBotResetRecovery(ctrl, ops, devIndex);
-            } else {
-                xhciMscRequestSense(ctrl, ops, devIndex);
-            }
             doUdelay(ops, 100000U);
         }
     }

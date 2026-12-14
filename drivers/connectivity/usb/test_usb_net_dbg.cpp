@@ -2,6 +2,8 @@
 // Host ASan+UBSan Unit Test Suite for TB376FC P3 Live USB Debuglog + USB-NCM Bridge
 // Target Device: Lenovo Xiaoxin Pad Pro 13 (Lenovo TB376FC, Qualcomm SM8735)
 #include "Tb376fcDwc3Usb.h"
+#include "Tb376fcPerfTrace.h"
+#include "Tb376fcStandbyTier1.h"
 #include "Tb376fcUsbDebugLog.h"
 #include "Tb376fcUsbNcm.h"
 
@@ -1586,6 +1588,355 @@ static bool testCmdRebootWakesGpuAutoloopDirectly() {
     return true;
 }
 
+extern "C" volatile uint32_t tb376fc_usb_swipe_req;
+static uint32_t gTouchWakeCalls = 0u;
+static uint32_t gTouchWakeSeenSwipeReq = 0u;
+extern "C" void tb376fc_touch_wake_poll(void) {
+    gTouchWakeSeenSwipeReq = __atomic_load_n(&tb376fc_usb_swipe_req, __ATOMIC_ACQUIRE);
+    gTouchWakeCalls++;
+}
+
+static uint32_t gMockPwrPullBytes = 0u;
+extern "C" uint32_t tb376fc_pwr_ring_pull(uint8_t *outBuf, uint32_t outCap) {
+    if (!outBuf || gMockPwrPullBytes == 0u || gMockPwrPullBytes > outCap) {
+        return 0u;
+    }
+    for (uint32_t i = 0u; i < gMockPwrPullBytes; ++i) {
+        outBuf[i] = static_cast<uint8_t>(0x5Au ^ (i & 0xFFu));
+    }
+    return gMockPwrPullBytes;
+}
+
+// ============================================================================
+// Test 15: USB CMD_SWIPE (0x86) Accepts Profiles 1..15 and Rejects Out-of-Range
+// ============================================================================
+static bool testCmdSwipeWidenedProfiles() {
+    ActiveDwc3Fixture f;
+    CHECK(f.bringUpConfigured());
+
+    alignas(64) uint8_t dbgTx[512] = {};
+    alignas(64) uint8_t dbgRx[512] = {};
+    uint8_t ringStorage[512] = {};
+    const uint64_t kDbgTxPhys = UINT64_C(0x8c1010000);
+    const uint64_t kDbgRxPhys = UINT64_C(0x8c1010400);
+    f.hw.addDma(kDbgTxPhys, dbgTx, sizeof(dbgTx));
+    f.hw.addDma(kDbgRxPhys, dbgRx, sizeof(dbgRx));
+
+    Tb376fcUsbDbgSession dbg;
+    CHECK(tb376fcUsbDbgInit(&dbg, ringStorage, sizeof(ringStorage),
+                            dbgTx, kDbgTxPhys, sizeof(dbgTx),
+                            dbgRx, kDbgRxPhys, sizeof(dbgRx)) == TB376FC_USBDBG_OK);
+    CHECK(tb376fcUsbDbgAttachEngine(&dbg, &f.engine, nullptr) == TB376FC_USBDBG_OK);
+    CHECK(tb376fcUsbDbgPoll(&dbg) == TB376FC_USBDBG_OK);
+
+    auto sendSwipe = [&](const uint8_t *pay, uint16_t payLen, uint32_t seq,
+                         Tb376fcUsbDbgFrameHeader *outHdr, std::vector<uint8_t> *outPay) -> bool {
+        uint8_t cmdBuf[64] = {};
+        uint32_t cmdLen = 0u;
+        uint32_t proc = 0u;
+        Tb376fcUsbDbgFrameHeader hdr = {};
+        hdr.magic = TB376FC_USBDBG_MAGIC;
+        hdr.version = TB376FC_USBDBG_PROTO_VERSION;
+        hdr.type = 0x86u;
+        hdr.seq = seq;
+        hdr.payloadLen = payLen;
+        if (tb376fcUsbDbgEncodeFrame(&hdr, pay, cmdBuf, sizeof(cmdBuf), &cmdLen) != TB376FC_USBDBG_OK) {
+            return false;
+        }
+        if (!f.hw.completeBulkOut(TB376FC_USB_PHY_EP_DBG_OUT, cmdBuf, cmdLen)) {
+            return false;
+        }
+        if (tb376fcDwc3PollEvents(&f.engine, &proc) != TB376FC_USB_OK) {
+            return false;
+        }
+        std::vector<uint8_t> rep;
+        if (!f.hw.completeBulkIn(TB376FC_USB_PHY_EP_DBG_IN, &rep)) {
+            return false;
+        }
+        if (tb376fcDwc3PollEvents(&f.engine, &proc) != TB376FC_USB_OK) {
+            return false;
+        }
+        const uint8_t *decPay = nullptr;
+        if (tb376fcUsbDbgDecodeFrame(rep.data(), static_cast<uint32_t>(rep.size()),
+                                     outHdr, &decPay, nullptr) != TB376FC_USBDBG_OK) {
+            return false;
+        }
+        outPay->assign(decPay, decPay + outHdr->payloadLen);
+        return true;
+    };
+
+    __atomic_store_n(&tb376fc_usb_swipe_req, 0u, __ATOMIC_RELEASE);
+    gTouchWakeCalls = 0u;
+    gTouchWakeSeenSwipeReq = 0u;
+    uint32_t seq = 1u;
+    for (uint8_t p = 1u; p <= 15u; ++p) {
+        Tb376fcUsbDbgFrameHeader repHdr = {};
+        std::vector<uint8_t> repPay;
+        CHECK(sendSwipe(&p, 1u, seq++, &repHdr, &repPay));
+        CHECK(repHdr.type == TB376FC_USBDBG_PKT_CMD_REPLY && (repHdr.flags & TB376FC_USBDBG_FLAG_REPLY_ERROR) == 0u);
+        CHECK(repPay.size() == 5u && std::memcmp(repPay.data(), "OKSW", 4u) == 0 && repPay[4] == p);
+        CHECK(__atomic_load_n(&tb376fc_usb_swipe_req, __ATOMIC_ACQUIRE) == p);
+        CHECK(gTouchWakeCalls == p && gTouchWakeSeenSwipeReq == p);
+    }
+
+    const uint8_t badProfiles[] = { 0u, 16u, 255u };
+    for (uint8_t p : badProfiles) {
+        Tb376fcUsbDbgFrameHeader repHdr = {};
+        std::vector<uint8_t> repPay;
+        CHECK(sendSwipe(&p, 1u, seq++, &repHdr, &repPay));
+        CHECK((repHdr.flags & TB376FC_USBDBG_FLAG_REPLY_ERROR) != 0u);
+        CHECK(repPay.size() == 3u && std::memcmp(repPay.data(), "ERR", 3u) == 0);
+        CHECK(gTouchWakeCalls == 15u);
+    }
+
+    __atomic_store_n(&tb376fc_usb_swipe_req, 0u, __ATOMIC_RELEASE);
+    tb376fcUsbDbgDetach(&dbg);
+    return true;
+}
+
+// ============================================================================
+// Test 16: USB CMD_PERF_CTRL (0x8E) & CMD_PERF_PULL (0x8F) Full Roundtrip
+// ============================================================================
+static bool testCmdPerfCtrlAndPullRoundtrip() {
+    tb376fc_perf_host_shutdown();
+
+    ActiveDwc3Fixture f;
+    CHECK(f.bringUpConfigured());
+
+    alignas(64) uint8_t dbgTx[3584] = {};
+    alignas(64) uint8_t dbgRx[512] = {};
+    uint8_t ringStorage[512] = {};
+    const uint64_t kDbgTxPhys = UINT64_C(0x8c1020000);
+    const uint64_t kDbgRxPhys = UINT64_C(0x8c1021000);
+    f.hw.addDma(kDbgTxPhys, dbgTx, sizeof(dbgTx));
+    f.hw.addDma(kDbgRxPhys, dbgRx, sizeof(dbgRx));
+
+    Tb376fcUsbDbgSession dbg;
+    CHECK(tb376fcUsbDbgInit(&dbg, ringStorage, sizeof(ringStorage),
+                            dbgTx, kDbgTxPhys, sizeof(dbgTx),
+                            dbgRx, kDbgRxPhys, sizeof(dbgRx)) == TB376FC_USBDBG_OK);
+    CHECK(tb376fcUsbDbgAttachEngine(&dbg, &f.engine, nullptr) == TB376FC_USBDBG_OK);
+    CHECK(tb376fcUsbDbgPoll(&dbg) == TB376FC_USBDBG_OK);
+
+    auto sendCmd = [&](uint8_t cmdType, const uint8_t *pay, uint16_t payLen, uint32_t seq,
+                       Tb376fcUsbDbgFrameHeader *outHdr, std::vector<uint8_t> *outPay) -> bool {
+        uint8_t cmdBuf[64] = {};
+        uint32_t cmdLen = 0u;
+        uint32_t proc = 0u;
+        Tb376fcUsbDbgFrameHeader hdr = {};
+        hdr.magic = TB376FC_USBDBG_MAGIC;
+        hdr.version = TB376FC_USBDBG_PROTO_VERSION;
+        hdr.type = cmdType;
+        hdr.seq = seq;
+        hdr.payloadLen = payLen;
+        if (tb376fcUsbDbgEncodeFrame(&hdr, pay, cmdBuf, sizeof(cmdBuf), &cmdLen) != TB376FC_USBDBG_OK) {
+            return false;
+        }
+        if (!f.hw.completeBulkOut(TB376FC_USB_PHY_EP_DBG_OUT, cmdBuf, cmdLen)) {
+            return false;
+        }
+        if (tb376fcDwc3PollEvents(&f.engine, &proc) != TB376FC_USB_OK) {
+            return false;
+        }
+        std::vector<uint8_t> rep;
+        if (!f.hw.completeBulkIn(TB376FC_USB_PHY_EP_DBG_IN, &rep)) {
+            return false;
+        }
+        if (tb376fcDwc3PollEvents(&f.engine, &proc) != TB376FC_USB_OK) {
+            return false;
+        }
+        const uint8_t *decPay = nullptr;
+        if (tb376fcUsbDbgDecodeFrame(rep.data(), static_cast<uint32_t>(rep.size()),
+                                     outHdr, &decPay, nullptr) != TB376FC_USBDBG_OK) {
+            return false;
+        }
+        outPay->assign(decPay, decPay + outHdr->payloadLen);
+        return true;
+    };
+
+    Tb376fcUsbDbgFrameHeader repHdr = {};
+    std::vector<uint8_t> repPay;
+    uint32_t seq = 1u;
+
+    // 1. PRF0 while disabled -> OKP0 + valid 64B header (count=0, not allocated)
+    const uint8_t kPrf0[4] = { 'P', 'R', 'F', '0' };
+    CHECK(sendCmd(TB376FC_USBDBG_CMD_PERF_CTRL, kPrf0, 4u, seq++, &repHdr, &repPay));
+    CHECK((repHdr.flags & TB376FC_USBDBG_FLAG_REPLY_ERROR) == 0u && repPay.size() == 68u);
+    CHECK(std::memcmp(repPay.data(), "OKP0", 4u) == 0);
+    Tb376fcPerfHeader pHdr = {};
+    CHECK(tb376fc_perf_decode_header(repPay.data() + 4u, &pHdr) == TB376FC_PERF_OK);
+    CHECK(pHdr.count == 0u && (pHdr.flags & TB376FC_PERF_HDR_FLAG_ENABLED) == 0u);
+
+    // 2. PRFE -> enables tracing & lazily allocates ring
+    const uint8_t kPrfe[4] = { 'P', 'R', 'F', 'E' };
+    CHECK(sendCmd(TB376FC_USBDBG_CMD_PERF_CTRL, kPrfe, 4u, seq++, &repHdr, &repPay));
+    CHECK((repHdr.flags & TB376FC_USBDBG_FLAG_REPLY_ERROR) == 0u && repPay.size() == 68u);
+    CHECK(std::memcmp(repPay.data(), "OKPE", 4u) == 0);
+    CHECK(tb376fc_perf_decode_header(repPay.data() + 4u, &pHdr) == TB376FC_PERF_OK);
+    CHECK((pHdr.flags & (TB376FC_PERF_HDR_FLAG_ENABLED | TB376FC_PERF_HDR_FLAG_ALLOCATED)) ==
+          (TB376FC_PERF_HDR_FLAG_ENABLED | TB376FC_PERF_HDR_FLAG_ALLOCATED));
+
+    // Emit 250 events (64 + 250*32 = 8064 B -> spans 3 streaming PKT_PERF_DATA chunks!)
+    constexpr uint32_t kNumEvents = 250u;
+    for (uint32_t i = 0u; i < kNumEvents; ++i) {
+        tb376fcPerfTraceRecordAt(2400000ULL + i * 24000ULL,
+                                 static_cast<uint16_t>(1u + (i % TB376FC_PERF_EVT_MAX)),
+                                 77u, static_cast<uint16_t>(i & 7u), i, i + 10u,
+                                 UINT64_C(0x100000000) + i);
+    }
+
+    // 3. PRFD -> disables tracing while preserving all 250 events
+    const uint8_t kPrfd[4] = { 'P', 'R', 'F', 'D' };
+    CHECK(sendCmd(TB376FC_USBDBG_CMD_PERF_CTRL, kPrfd, 4u, seq++, &repHdr, &repPay));
+    CHECK((repHdr.flags & TB376FC_USBDBG_FLAG_REPLY_ERROR) == 0u && repPay.size() == 68u);
+    CHECK(std::memcmp(repPay.data(), "OKPD", 4u) == 0);
+    CHECK(tb376fc_perf_decode_header(repPay.data() + 4u, &pHdr) == TB376FC_PERF_OK);
+    CHECK(pHdr.count == kNumEvents && (pHdr.flags & TB376FC_PERF_HDR_FLAG_ENABLED) == 0u);
+
+    // 4. CMD_PERF_PULL (0x8F "PRFP") -> OKPP + le32(8064) followed by streaming PKT_PERF_DATA (0x0B)
+    const uint8_t kPrfp[4] = { 'P', 'R', 'F', 'P' };
+    CHECK(sendCmd(TB376FC_USBDBG_CMD_PERF_PULL, kPrfp, 4u, seq++, &repHdr, &repPay));
+    CHECK((repHdr.flags & TB376FC_USBDBG_FLAG_REPLY_ERROR) == 0u && repPay.size() == 8u);
+    CHECK(std::memcmp(repPay.data(), "OKPP", 4u) == 0);
+    const uint32_t expectedBytes = 64u + kNumEvents * 32u;
+    CHECK(readLe32(repPay.data() + 4u) == expectedBytes);
+
+    std::vector<uint8_t> streamed;
+    uint32_t chunks = 0u;
+    bool sawLast = false;
+    while (!sawLast && chunks < 32u) {
+        std::vector<uint8_t> pkt;
+        uint32_t proc = 0u;
+        CHECK(f.hw.completeBulkIn(TB376FC_USB_PHY_EP_DBG_IN, &pkt));
+        CHECK((pkt.size() & 511u) != 0u);
+        CHECK(tb376fcDwc3PollEvents(&f.engine, &proc) == TB376FC_USB_OK);
+        Tb376fcUsbDbgFrameHeader dh = {};
+        const uint8_t *dp = nullptr;
+        CHECK(tb376fcUsbDbgDecodeFrame(pkt.data(), static_cast<uint32_t>(pkt.size()), &dh, &dp, nullptr) ==
+              TB376FC_USBDBG_OK);
+        CHECK(dh.type == TB376FC_USBDBG_PKT_PERF_DATA && dh.payloadLen > 4u);
+        CHECK(readLe32(dp) == streamed.size());
+        streamed.insert(streamed.end(), dp + 4u, dp + dh.payloadLen);
+        sawLast = ((dh.flags & TB376FC_USBDBG_PERF_PULL_FLAG_LAST) != 0u);
+        ++chunks;
+    }
+    CHECK(sawLast && chunks >= 3u && streamed.size() == expectedBytes);
+    CHECK(tb376fc_perf_decode_header(streamed.data(), &pHdr) == TB376FC_PERF_OK);
+    CHECK(pHdr.count == kNumEvents);
+    for (uint32_t i = 0u; i < kNumEvents; ++i) {
+        Tb376fcPerfEvent ev = {};
+        tb376fc_perf_decode_event(streamed.data() + 64u + i * 32u, &ev);
+        CHECK(ev.arg0 == i && ev.arg1 == i + 10u && ev.aux == UINT64_C(0x100000000) + i);
+    }
+
+    // 5. Resume pull from explicit offset (8B "PRFP" + le32(4096))
+    uint8_t prfpResume[8] = { 'P', 'R', 'F', 'P', 0, 0, 0, 0 };
+    tb376fc_perf_put_le32(prfpResume + 4u, 4096u);
+    CHECK(sendCmd(TB376FC_USBDBG_CMD_PERF_PULL, prfpResume, 8u, seq++, &repHdr, &repPay));
+    CHECK((repHdr.flags & TB376FC_USBDBG_FLAG_REPLY_ERROR) == 0u && repPay.size() == 8u);
+    CHECK(std::memcmp(repPay.data(), "OKPP", 4u) == 0 && readLe32(repPay.data() + 4u) == expectedBytes);
+    std::vector<uint8_t> resumed;
+    sawLast = false;
+    while (!sawLast) {
+        std::vector<uint8_t> pkt;
+        uint32_t proc = 0u;
+        CHECK(f.hw.completeBulkIn(TB376FC_USB_PHY_EP_DBG_IN, &pkt));
+        CHECK(tb376fcDwc3PollEvents(&f.engine, &proc) == TB376FC_USB_OK);
+        Tb376fcUsbDbgFrameHeader dh = {};
+        const uint8_t *dp = nullptr;
+        CHECK(tb376fcUsbDbgDecodeFrame(pkt.data(), static_cast<uint32_t>(pkt.size()), &dh, &dp, nullptr) ==
+              TB376FC_USBDBG_OK);
+        CHECK(dh.type == TB376FC_USBDBG_PKT_PERF_DATA);
+        CHECK(readLe32(dp) == 4096u + resumed.size());
+        resumed.insert(resumed.end(), dp + 4u, dp + dh.payloadLen);
+        sawLast = ((dh.flags & TB376FC_USBDBG_PERF_PULL_FLAG_LAST) != 0u);
+    }
+    CHECK(resumed.size() == expectedBytes - 4096u);
+    CHECK(std::memcmp(resumed.data(), streamed.data() + 4096u, resumed.size()) == 0);
+
+    // 6. Out-of-range offset -> NOPP with REPLY_ERROR
+    tb376fc_perf_put_le32(prfpResume + 4u, expectedBytes);
+    CHECK(sendCmd(TB376FC_USBDBG_CMD_PERF_PULL, prfpResume, 8u, seq++, &repHdr, &repPay));
+    CHECK((repHdr.flags & TB376FC_USBDBG_FLAG_REPLY_ERROR) != 0u);
+    CHECK(repPay.size() == 8u && std::memcmp(repPay.data(), "NOPP", 4u) == 0);
+
+    // 7. PRFR resets ring count to 0
+    const uint8_t kPrfr[4] = { 'P', 'R', 'F', 'R' };
+    CHECK(sendCmd(TB376FC_USBDBG_CMD_PERF_CTRL, kPrfr, 4u, seq++, &repHdr, &repPay));
+    CHECK((repHdr.flags & TB376FC_USBDBG_FLAG_REPLY_ERROR) == 0u && repPay.size() == 68u);
+    CHECK(std::memcmp(repPay.data(), "OKPR", 4u) == 0);
+    CHECK(tb376fc_perf_decode_header(repPay.data() + 4u, &pHdr) == TB376FC_PERF_OK);
+    CHECK(pHdr.count == 0u && pHdr.totalWritten == 0ULL);
+
+    // 8. Bad subcommand -> ERR
+    const uint8_t kBad[4] = { 'B', 'A', 'D', '!' };
+    CHECK(sendCmd(TB376FC_USBDBG_CMD_PERF_CTRL, kBad, 4u, seq++, &repHdr, &repPay));
+    CHECK((repHdr.flags & TB376FC_USBDBG_FLAG_REPLY_ERROR) != 0u &&
+          repPay.size() == 3u && std::memcmp(repPay.data(), "ERR", 3u) == 0);
+
+    // 9. Repeated SET_CONFIGURATION(1) while rxArmed & txInFlight & PWR_RING_PULL active:
+    //    MUST bump configGeneration, unwedge DebugLog EP 0x02/0x82, and cancel stale pull cursor!
+    gMockPwrPullBytes = 8192u;
+    const uint8_t kPwr1[4] = { 'P', 'W', 'R', '1' };
+    CHECK(sendCmd(TB376FC_USBDBG_CMD_PWR_RING_PULL, kPwr1, 4u, seq++, &repHdr, &repPay));
+    CHECK((repHdr.flags & TB376FC_USBDBG_FLAG_REPLY_ERROR) == 0u &&
+          repPay.size() == 8u && std::memcmp(repPay.data(), "OKPW", 4u) == 0);
+    // Chunk 1 of PWR_RING_PULL is now in flight on EP_DBG_IN and EP_DBG_OUT is rxArmed.
+    CHECK(dbg.rxArmed && dbg.txInFlight);
+    const uint32_t genBeforeReCfg = f.engine.configGeneration;
+    {
+        uint8_t setup[8] = { 0x00u, TB376FC_USB_REQ_SET_CONFIGURATION, 1u, 0u, 0u, 0u, 0u, 0u };
+        std::memcpy(f.engine.ep0SetupVirt, setup, 8u);
+        f.hw.pushEpEvent(TB376FC_USB_PHY_EP0_OUT, TB376FC_DWC3_DEPEVT_XFERCOMPLETE);
+        f.hw.pushEpEvent(TB376FC_USB_PHY_EP0_IN, TB376FC_DWC3_DEPEVT_XFERNOTREADY,
+                         TB376FC_DWC3_DEPEVT_STATUS_CTRL_STATUS);
+        f.hw.pushEpEvent(TB376FC_USB_PHY_EP0_IN, TB376FC_DWC3_DEPEVT_XFERCOMPLETE);
+        uint32_t proc = 0u;
+        CHECK(tb376fcDwc3PollEvents(&f.engine, &proc) == TB376FC_USB_OK);
+        CHECK(f.engine.configured && f.engine.configGeneration == genBeforeReCfg + 1u);
+    }
+    // Poll MUST detect configGeneration bump, clear stale PWR_RING_PULL cursor, re-arm RX OUT, and stay idle on TX IN!
+    CHECK(tb376fcUsbDbgPoll(&dbg) == TB376FC_USBDBG_OK);
+    CHECK(dbg.rxArmed && !dbg.txInFlight && dbg.boundConfigGen == f.engine.configGeneration);
+    // Verify NO unsolicited stale PWR_RING_DATA packet was submitted on EP_DBG_IN!
+    {
+        std::vector<uint8_t> stalePkt;
+        CHECK(!f.hw.completeBulkIn(TB376FC_USB_PHY_EP_DBG_IN, &stalePkt));
+    }
+    // Verify PING command works immediately after repeated SET_CONFIGURATION(1)!
+    const uint8_t kPingPay[2] = { 'H', 'I' };
+    CHECK(sendCmd(TB376FC_USBDBG_CMD_PING, kPingPay, 2u, seq++, &repHdr, &repPay));
+    CHECK(repPay.size() == 6u && std::memcmp(repPay.data(), "PONGHI", 6u) == 0);
+
+    // 10. Same-tick USBRST -> CONNECTDONE -> SET_CONFIGURATION(1) while rxArmed & txInFlight:
+    CHECK(tb376fcUsbDbgWrite(&dbg, TB376FC_USBDBG_LVL_INFO, "inflight", 8u) == TB376FC_USBDBG_OK);
+    CHECK(tb376fcUsbDbgPoll(&dbg) == TB376FC_USBDBG_OK);
+    CHECK(dbg.rxArmed && dbg.txInFlight);
+    const uint32_t genBeforeRst = f.engine.configGeneration;
+    {
+        f.hw.pushDeviceEvent(TB376FC_DWC3_DEVT_USBRST);
+        f.hw.pushDeviceEvent(TB376FC_DWC3_DEVT_CONNECTDONE);
+        uint8_t setup[8] = { 0x00u, TB376FC_USB_REQ_SET_CONFIGURATION, 1u, 0u, 0u, 0u, 0u, 0u };
+        std::memcpy(f.engine.ep0SetupVirt, setup, 8u);
+        f.hw.pushEpEvent(TB376FC_USB_PHY_EP0_OUT, TB376FC_DWC3_DEPEVT_XFERCOMPLETE);
+        f.hw.pushEpEvent(TB376FC_USB_PHY_EP0_IN, TB376FC_DWC3_DEPEVT_XFERNOTREADY,
+                         TB376FC_DWC3_DEPEVT_STATUS_CTRL_STATUS);
+        f.hw.pushEpEvent(TB376FC_USB_PHY_EP0_IN, TB376FC_DWC3_DEPEVT_XFERCOMPLETE);
+        uint32_t proc = 0u;
+        CHECK(tb376fcDwc3PollEvents(&f.engine, &proc) == TB376FC_USB_OK);
+        CHECK(f.engine.configured && f.engine.configGeneration > genBeforeRst);
+    }
+    CHECK(tb376fcUsbDbgPoll(&dbg) == TB376FC_USBDBG_OK);
+    CHECK(dbg.rxArmed && !dbg.txInFlight);
+    CHECK(sendCmd(TB376FC_USBDBG_CMD_PING, kPingPay, 2u, seq++, &repHdr, &repPay));
+    CHECK(repPay.size() == 6u && std::memcmp(repPay.data(), "PONGHI", 6u) == 0);
+    gMockPwrPullBytes = 0u;
+
+    tb376fcUsbDbgDetach(&dbg);
+    tb376fc_perf_host_shutdown();
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -1608,6 +1959,8 @@ int main() {
         { "cache_pull_safety_and_ncm_busy_retry", testCachePullSafetyAndNcmBusyRetry },
         { "dbg_tx_busy_retry_and_ncm_init_linkup", testDbgTxBusyRetryAndNcmInitLinkUp },
         { "cmd_reboot_wakes_gpu_autoloop_directly", testCmdRebootWakesGpuAutoloopDirectly },
+        { "cmd_swipe_profiles_1_to_15_and_bounds", testCmdSwipeWidenedProfiles },
+        { "cmd_perf_ctrl_and_pull_roundtrip", testCmdPerfCtrlAndPullRoundtrip },
     };
 
     int passed = 0;
