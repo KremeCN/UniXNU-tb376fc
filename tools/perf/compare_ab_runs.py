@@ -34,6 +34,7 @@ sys.dont_write_bytecode = True
 SCHEMA_VERSION = 1
 DEFAULT_MIN_FRAMES = 10
 CANONICAL_FRAME_SOURCE = "DPU_LATCH"
+CAUSAL_MISBIND_WARN_THRESHOLD_PCT = 5.0
 
 
 class InvalidBaselineError(ValueError):
@@ -51,6 +52,9 @@ STAGE_KEYS = (
     "m2v_encode_ms",
     "metal_encode_cpu_ms",
     "metal_caller_cpu_ms",
+    "encode_thread_wall_ms",
+    "caller_wall_ms",
+    "caller_preempt_or_wait_ms",
     "metal_queue_wait_ms",
     "metal_commit_wall_ms",
     "metal_cb_lifetime_ms",
@@ -611,6 +615,49 @@ def compare_variants(
             "frame_sources": v_frame_sources,
         }
 
+        binding_sources_set: set[str] = set()
+        cpu_time_sources_set: set[str] = set()
+        causal_ok_pcts: list[float] = []
+        misbind_1ms_pcts: list[float] = []
+        misbind_run_count = 0
+        max_misbind_pct = 0.0
+        for _, doc in runs:
+            h_doc = doc.get("header")
+            if isinstance(h_doc, dict) and h_doc.get("cpu_time_source"):
+                cpu_time_sources_set.add(str(h_doc["cpu_time_source"]))
+            else:
+                ov_doc = doc.get("overall")
+                if isinstance(ov_doc, dict):
+                    mcb_doc = ov_doc.get("metal_cb_stats")
+                    if isinstance(mcb_doc, dict) and mcb_doc.get("cpu_time_source"):
+                        cpu_time_sources_set.add(str(mcb_doc["cpu_time_source"]))
+            mc = doc.get("metal_correlation")
+            if isinstance(mc, dict):
+                if mc.get("binding_source"):
+                    binding_sources_set.add(str(mc["binding_source"]))
+                if mc.get("cpu_time_source"):
+                    cpu_time_sources_set.add(str(mc["cpu_time_source"]))
+                checked = int(mc.get("cb_fence_causal_checked", 0))
+                if checked > 0:
+                    ok_pct = float(mc.get("cb_fence_causal_ok_pct", 0.0))
+                    bad_pct = float(mc.get("cb_fence_rb_before_create_1ms_pct", 0.0))
+                    causal_ok_pcts.append(ok_pct)
+                    misbind_1ms_pcts.append(bad_pct)
+                    if bad_pct > CAUSAL_MISBIND_WARN_THRESHOLD_PCT or bool(mc.get("causal_fence_misbind", False)):
+                        misbind_run_count += 1
+                        if bad_pct > max_misbind_pct:
+                            max_misbind_pct = bad_pct
+
+        binding_sources = sorted(binding_sources_set)
+        cpu_time_sources = sorted(cpu_time_sources_set)
+        metal_corr_agg: dict[str, Any] = {
+            "binding_sources": binding_sources,
+            "cpu_time_sources": cpu_time_sources,
+            "causal_ok_pct": compute_series_stats(causal_ok_pcts),
+            "rb_before_create_1ms_pct": compute_series_stats(misbind_1ms_pcts),
+            "misbind_run_count": misbind_run_count,
+        }
+
         warnings: list[dict[str, Any]] = []
         if hdr_stats["dropped"]["max"] > 0:
             warnings.append(
@@ -620,6 +667,22 @@ def compare_variants(
                     "metric": "header.dropped",
                     "max_dropped": hdr_stats["dropped"]["max"],
                     "reason": f"PerfTrace ring dropped up to {int(hdr_stats['dropped']['max'])} events",
+                }
+            )
+        if misbind_run_count > 0:
+            warnings.append(
+                {
+                    "code": "CAUSAL_FENCE_MISBIND",
+                    "scope": "metal_correlation",
+                    "metric": "metal_correlation.cb_fence_rb_before_create_1ms_pct",
+                    "max_misbind_pct": round(max_misbind_pct, 2),
+                    "affected_runs": misbind_run_count,
+                    "reason": (
+                        f"CAUSAL_FENCE_MISBIND: {misbind_run_count}/{len(runs)} run(s) have "
+                        f"KMD_RB_WRITE >1.0ms before cb_created_ts up to {max_misbind_pct:.2f}% "
+                        f"(>{CAUSAL_MISBIND_WARN_THRESHOLD_PCT:.1f}% threshold; "
+                        f"binding_source={','.join(binding_sources) or 'unknown'})"
+                    ),
                 }
             )
         if len(runs) < 3:
@@ -657,6 +720,7 @@ def compare_variants(
             "invalid_reasons": flat_invalid_reasons,
             "source_files": source_files,
             "header_stats": hdr_stats,
+            "metal_correlation": metal_corr_agg,
             "overall": aggregate_scope(overall_entries),
             "scenarios": scen_aggs,
             "warnings": warnings,
@@ -936,6 +1000,30 @@ def render_markdown(report: dict[str, Any]) -> str:
                 else:
                     cells.append(f"{mean_v:.2f} / {p99_v:.2f}ms ({_fmt_delta(sd['p99'], 'ms', False)})")
             lines.append(f"| `{vname}` | " + " | ".join(cells) + " |")
+        lines.append("")
+
+    # 2b. Metal Correlation & CPU Time Source Table (when present)
+    has_metal_corr = any(
+        vd.get("metal_correlation", {}).get("binding_sources")
+        or vd.get("metal_correlation", {}).get("cpu_time_sources")
+        or int(vd.get("metal_correlation", {}).get("causal_ok_pct", {}).get("n", 0)) > 0
+        for vd in variants.values()
+    )
+    if has_metal_corr:
+        lines.append("## Metal Correlation & CPU Timing Source")
+        lines.append("")
+        lines.append("| Variant | Binding Source | CPU Time Source | Causal OK (%) | RB < Create - 1ms (%) | Misbind Flag |")
+        lines.append("|---|---|---|---|---:|---|")
+        for vname, vd in variants.items():
+            mc = vd.get("metal_correlation", {})
+            bsrc = ", ".join(mc.get("binding_sources", [])) or "N/A"
+            csrc = ", ".join(mc.get("cpu_time_sources", [])) or "N/A"
+            ok_st = mc.get("causal_ok_pct", {})
+            bad_st = mc.get("rb_before_create_1ms_pct", {})
+            ok_s = f"{ok_st['median']:.2f}%" if int(ok_st.get("n", 0)) > 0 else "N/A"
+            bad_s = f"{bad_st['max']:.2f}%" if int(bad_st.get("n", 0)) > 0 else "N/A"
+            flag_s = "**CAUSAL_FENCE_MISBIND**" if int(mc.get("misbind_run_count", 0)) > 0 else "OK"
+            lines.append(f"| `{vname}` | `{bsrc}` | `{csrc}` | {ok_s} | {bad_s} | {flag_s} |")
         lines.append("")
 
     # 3. Per-Scenario Comparison Tables
@@ -1452,6 +1540,55 @@ def run_self_test() -> int:
         assert rep_mm["any_invalid"] is True
         assert rep_mm["variants"]["FENCE_VAR"]["verdict"] == "INVALID"
         assert any("mismatched_frame_source=FENCE_IRQ" in r for r in rep_mm["variants"]["FENCE_VAR"]["invalid_reasons"])
+
+        # CAUSAL_FENCE_MISBIND warning propagation (>5% rb_before_create_1ms_pct surfaces warning without INVALID!)
+        misbind_doc = json.loads(json.dumps(loaded["A"][0][1]))
+        misbind_doc["header"]["cpu_time_source"] = "WALL_CLOCK_FALLBACK"
+        misbind_doc["metal_correlation"] = {
+            "binding_source": "legacy_inline_fence",
+            "cb_total": 1000,
+            "cb_fence_bound_count": 1000,
+            "cb_fence_bound_pct": 100.0,
+            "cb_fence_causal_checked": 1000,
+            "cb_fence_causal_ok_count": 120,
+            "cb_fence_causal_ok_pct": 12.0,
+            "cb_fence_rb_before_create_1ms_count": 850,
+            "cb_fence_rb_before_create_1ms_pct": 85.0,
+            "cb_fence_rb_before_create_10us_count": 880,
+            "coalesced_submit_binds": 0,
+            "multi_fence_cb_count": 0,
+            "causal_fence_misbind": True,
+            "warnings": ["CAUSAL_FENCE_MISBIND"],
+        }
+        exact_doc = json.loads(json.dumps(loaded["B"][0][1]))
+        exact_doc["header"]["cpu_time_source"] = "THREAD_EXTENDED_INFO"
+        exact_doc["metal_correlation"] = {
+            "binding_source": "turnip_queue_submit_exact",
+            "cb_total": 1000,
+            "cb_fence_bound_count": 1000,
+            "cb_fence_bound_pct": 100.0,
+            "cb_fence_causal_checked": 1000,
+            "cb_fence_causal_ok_count": 1000,
+            "cb_fence_causal_ok_pct": 100.0,
+            "cb_fence_rb_before_create_1ms_count": 0,
+            "cb_fence_rb_before_create_1ms_pct": 0.0,
+            "cb_fence_rb_before_create_10us_count": 0,
+            "coalesced_submit_binds": 10,
+            "multi_fence_cb_count": 2,
+            "causal_fence_misbind": False,
+            "warnings": [],
+        }
+        rep_mc = compare_variants(
+            {"LEGACY": [("l1.json", misbind_doc)], "EXACT": [("e1.json", exact_doc)]},
+            baseline_name="LEGACY",
+        )
+        assert rep_mc["variants"]["LEGACY"]["verdict"] == "BASELINE"
+        assert rep_mc["variants"]["EXACT"]["verdict"] == "IMPROVED"
+        assert any(w["code"] == "CAUSAL_FENCE_MISBIND" for w in rep_mc["variants"]["LEGACY"]["warnings"])
+        assert not any(w["code"] == "CAUSAL_FENCE_MISBIND" for w in rep_mc["variants"]["EXACT"]["warnings"])
+        md_mc = render_markdown(rep_mc)
+        assert "CAUSAL_FENCE_MISBIND" in md_mc
+        assert "## Metal Correlation & CPU Timing Source" in md_mc
 
     print(
         "[PASS] compare_ab_runs.py --self-test: 3x A/B/C/D/E aggregation, "

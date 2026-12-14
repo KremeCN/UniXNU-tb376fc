@@ -19,7 +19,7 @@ import argparse
 from bisect import bisect_left
 from collections import Counter, defaultdict
 import csv
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 import json
 import math
 from pathlib import Path
@@ -57,6 +57,21 @@ RP_FLAG_AGGREGATED = 0x1000
 M2V_FLAG_SPLIT_V2 = 0x0100
 M2V_FLAG_COMPOSITOR = 0x0200
 M2V_FLAG_ASYNC_ENC = 0x0400
+M2V_FLAG_TRUE_THREAD_CPU = 0x0800
+M2V_FLAG_WALL_DETAIL = 0x1000
+
+BIND_FLAG_COALESCED = 0x0100
+
+SHADER_META_FLAG_GMEM = 0x0100
+SHADER_META_FLAG_HAS_DEPTH = 0x0200
+SHADER_META_FLAG_BLEND_EN = 0x0400
+SHADER_META_FLAG_HAS_SPILLS = 0x0800
+SHADER_META_FLAG_LOAD_OP_LOAD = 0x1000
+SHADER_META_FLAG_STORE_OP_STORE = 0x2000
+SHADER_META_FLAG_IS_COMPUTE = 0x4000
+SHADER_META_FLAG_UBWC_COLOR = 0x8000
+
+CAUSAL_MISBIND_WARN_THRESHOLD_PCT = 5.0
 
 EVT_TOUCH_REPORT = 1
 EVT_HID_DISPATCH = 2
@@ -77,6 +92,8 @@ EVT_SCENARIO_MARKER = 16
 EVT_METAL_CPU_DETAIL = 17
 EVT_RENDER_PASS_GPU_SPAN = 18
 EVT_THERMAL_SAMPLE = 19
+EVT_METAL_CB_FENCE_BIND = 20
+EVT_SHADER_META = 21
 
 EVENT_TYPE_NAMES: dict[int, str] = {
     EVT_TOUCH_REPORT: "TOUCH_REPORT",
@@ -98,6 +115,8 @@ EVENT_TYPE_NAMES: dict[int, str] = {
     EVT_METAL_CPU_DETAIL: "METAL_CPU_DETAIL",
     EVT_RENDER_PASS_GPU_SPAN: "RENDER_PASS_GPU_SPAN",
     EVT_THERMAL_SAMPLE: "THERMAL_SAMPLE",
+    EVT_METAL_CB_FENCE_BIND: "METAL_CB_FENCE_BIND",
+    EVT_SHADER_META: "SHADER_META",
 }
 
 VK_FORMAT_NAMES: dict[int, str] = {
@@ -200,19 +219,41 @@ class MetalCbRecord:
     pid: int
     commit_index: int
     kmd_fence_id: int = 0
+    kmd_fence_ids: list[int] = field(default_factory=list)
     surface_id: int = 0
     is_compositor: bool = False
     is_async: bool = False
     is_split_v2: bool = False
+    is_true_thread_cpu: bool = False
     commit_ts_ms: float | None = None
     encode_done_ts_ms: float | None = None
     encode_cpu_ms: float = 0.0
     caller_cpu_ms: float = 0.0
+    encode_wall_ms: float = 0.0
+    caller_wall_ms: float = 0.0
+    caller_preempt_or_wait_ms: float = 0.0
     queue_wait_ms: float = 0.0
     commit_wall_ms: float = 0.0
     cb_lifetime_ms: float = 0.0
     has_encode_done: bool = False
     has_cpu_detail: bool = False
+    has_wall_detail: bool = False
+
+    def critical_cpu_ms(self) -> float:
+        if self.is_async:
+            return max(self.encode_cpu_ms, self.caller_cpu_ms)
+        return self.encode_cpu_ms + self.caller_cpu_ms
+
+    def created_ts_ms(self) -> float | None:
+        if (
+            self.encode_done_ts_ms is not None
+            and self.cb_lifetime_ms > 0.0
+            and (self.has_cpu_detail or not self.is_split_v2)
+        ):
+            return self.encode_done_ts_ms - self.cb_lifetime_ms
+        if self.commit_ts_ms is not None:
+            return self.commit_ts_ms
+        return None
 
 
 @dataclass
@@ -236,6 +277,10 @@ class FrameRecord:
     metal_commit_wall_ms: float
     metal_cb_lifetime_ms: float
     m2v_split_v2: bool
+    m2v_true_thread_cpu: bool
+    encode_thread_wall_ms: float
+    caller_wall_ms: float
+    caller_preempt_or_wait_ms: float
     hid_to_metal_ms: float
     fence_irq_delay_ms: float
     dpu_latch_wait_ms: float
@@ -380,6 +425,13 @@ def _decode_cpu_freq_change(ev: PerfEvent) -> tuple[int, int, float, int, float]
     return cluster, opp, freq_mhz, reason, ramp_ms
 
 
+def _fence_is_newer(cand: int, ref: int) -> bool:
+    """Wrap-safe 32-bit fence ordering: True iff cand was submitted strictly after ref."""
+    if cand == ref or cand == 0 or ref == 0:
+        return False
+    return ((cand - ref) & 0xFFFFFFFF) < 0x80000000
+
+
 def _classify_frame_stall(
     frame_time_ms: float,
     gpu_exec_ms: float,
@@ -393,12 +445,26 @@ def _classify_frame_stall(
     hid_to_metal_ms: float = 0.0,
     metal_queue_wait_ms: float = 0.0,
     metal_cb_lifetime_ms: float = 0.0,
+    metal_caller_preempt_or_wait_ms: float = 0.0,
+    metal_encode_wall_ms: float = 0.0,
+    metal_encode_cpu_ms: float = 0.0,
     has_split_v2_m2v: bool = True,
+    has_true_thread_cpu: bool = False,
     has_legacy_unsplit_m2v: bool = False,
     has_userspace_events: bool = False,
 ) -> tuple[str, str]:
     effective_metal_cpu_ms = m2v_encode_ms if has_split_v2_m2v else 0.0
     effective_metal_qwait_ms = metal_queue_wait_ms if has_split_v2_m2v else 0.0
+    enc_preempt_ms = (
+        max(0.0, metal_encode_wall_ms - metal_encode_cpu_ms)
+        if (has_true_thread_cpu and metal_encode_wall_ms > 0.0)
+        else 0.0
+    )
+    effective_preempt_wait_ms = (
+        max(metal_caller_preempt_or_wait_ms, enc_preempt_ms)
+        if has_split_v2_m2v
+        else 0.0
+    )
 
     if frame_time_ms <= 8.3334:
         return "ON_BUDGET", f"120Hz budget met ({frame_time_ms:.2f}ms)"
@@ -411,6 +477,7 @@ def _classify_frame_stall(
                 ("wus_wait", wus_wait_ms),
                 ("dpu_latch_wait", dpu_latch_wait_ms),
                 ("kmd_lock_wait", kmd_lock_wait_ms),
+                ("cpu_preempt_or_wait", effective_preempt_wait_ms),
                 ("metal_cpu", effective_metal_cpu_ms),
                 ("metal_queue_wait", effective_metal_qwait_ms),
                 ("hid_to_metal", hid_to_metal_ms),
@@ -423,8 +490,9 @@ def _classify_frame_stall(
         )
 
     # Significant stall (>16.67ms): fair dominant-stage classification.
-    # Never let a smaller CPU stage preempt a larger measured GPU/queue/latch stage,
+    # Never let a smaller CPU stage preempt a larger measured GPU/preempt/queue/latch stage,
     # and never blame M2V_ENCODE_CPU when only legacy unsplit CB-lifetime events exist.
+    cpu_src_tag = "true_thread_cpu" if has_true_thread_cpu else "wall_fallback"
     stage_budgets: list[tuple[float, int, str, float, float, str]] = [
         (
             gpu_exec_ms,
@@ -451,16 +519,27 @@ def _classify_frame_stall(
             f"wus_wait={wus_wait_ms:.2f}ms ({100.0 * wus_wait_ms / frame_time_ms:.0f}% of frame)",
         ),
         (
-            effective_metal_cpu_ms,
+            effective_preempt_wait_ms,
             3,
+            "CPU_PREEMPT_OR_WAIT",
+            4.0,
+            0.25,
+            f"preempt_or_wait={effective_preempt_wait_ms:.2f}ms "
+            f"({100.0 * effective_preempt_wait_ms / frame_time_ms:.0f}% of frame; "
+            f"metal_cpu={effective_metal_cpu_ms:.2f}ms)",
+        ),
+        (
+            effective_metal_cpu_ms,
+            4,
             "M2V_ENCODE_CPU",
             4.0,
             0.25,
-            f"metal_cpu={effective_metal_cpu_ms:.2f}ms ({100.0 * effective_metal_cpu_ms / frame_time_ms:.0f}% of frame)",
+            f"metal_cpu={effective_metal_cpu_ms:.2f}ms "
+            f"({100.0 * effective_metal_cpu_ms / frame_time_ms:.0f}% of frame; {cpu_src_tag})",
         ),
         (
             effective_metal_qwait_ms,
-            4,
+            5,
             "METAL_ENCODE_QUEUE_WAIT",
             4.0,
             0.25,
@@ -468,7 +547,7 @@ def _classify_frame_stall(
         ),
         (
             dpu_latch_wait_ms,
-            5,
+            6,
             "DPU_LATCH_OVERSHOOT",
             8.0,
             0.25,
@@ -476,7 +555,7 @@ def _classify_frame_stall(
         ),
         (
             hid_to_metal_ms,
-            6,
+            7,
             "HID_TO_METAL_CPU",
             6.0,
             0.30,
@@ -484,7 +563,7 @@ def _classify_frame_stall(
         ),
         (
             kmd_lock_wait_ms,
-            7,
+            8,
             "KMD_LOCK_CONTENTION",
             3.0,
             0.25,
@@ -492,7 +571,7 @@ def _classify_frame_stall(
         ),
         (
             fence_irq_delay_ms,
-            8,
+            9,
             "FENCE_IRQ_DELAY",
             3.0,
             0.25,
@@ -519,6 +598,7 @@ def _classify_frame_stall(
         + kmd_queue_wait_ms
         + kmd_lock_wait_ms
         + wus_wait_ms
+        + effective_preempt_wait_ms
         + effective_metal_cpu_ms
         + effective_metal_qwait_ms
         + hid_to_metal_ms
@@ -543,14 +623,14 @@ def _classify_frame_stall(
             "CPU_ENCODE_OR_APP_BOUND",
             f"cpu/app_gap={cpu_gap_ms:.2f}ms ({100.0 * cpu_gap_ms / frame_time_ms:.0f}% of frame; "
             f"gpu={gpu_exec_ms:.2f}ms queue={kmd_queue_wait_ms:.2f}ms wus={wus_wait_ms:.2f}ms "
-            f"metal_cpu={effective_metal_cpu_ms:.2f}ms mtl_qwait={effective_metal_qwait_ms:.2f}ms "
-            f"hid2mtl={hid_to_metal_ms:.2f}ms latch={dpu_latch_wait_ms:.2f}ms)",
+            f"preempt={effective_preempt_wait_ms:.2f}ms metal_cpu={effective_metal_cpu_ms:.2f}ms "
+            f"mtl_qwait={effective_metal_qwait_ms:.2f}ms hid2mtl={hid_to_metal_ms:.2f}ms latch={dpu_latch_wait_ms:.2f}ms)",
         )
     return (
         "MULTI_FACTOR_STALL",
         f"gpu={gpu_exec_ms:.2f}ms queue={kmd_queue_wait_ms:.2f}ms wus={wus_wait_ms:.2f}ms "
-        f"metal_cpu={effective_metal_cpu_ms:.2f}ms mtl_qwait={effective_metal_qwait_ms:.2f}ms "
-        f"latch={dpu_latch_wait_ms:.2f}ms",
+        f"preempt={effective_preempt_wait_ms:.2f}ms metal_cpu={effective_metal_cpu_ms:.2f}ms "
+        f"mtl_qwait={effective_metal_qwait_ms:.2f}ms latch={dpu_latch_wait_ms:.2f}ms",
     )
 
 
@@ -629,19 +709,81 @@ def _summarize_gpu_opp_dist(counts: Counter[int]) -> dict[str, Any]:
     }
 
 
+def _m2v_cpu_time_source(
+    true_cpu_count: int,
+    split_v2_enc_count: int,
+    split_v2_count: int,
+    legacy_unsplit_count: int,
+) -> str:
+    if true_cpu_count > 0:
+        if split_v2_enc_count > 0 and true_cpu_count < split_v2_enc_count:
+            return "MIXED_THREAD_AND_WALL"
+        return "THREAD_EXTENDED_INFO"
+    if split_v2_count > 0 or legacy_unsplit_count > 0:
+        return "WALL_CLOCK_FALLBACK"
+    return "NONE"
+
+
+def _format_shader_flags(sm: dict[str, Any] | None) -> str:
+    if not sm:
+        return "-"
+    toks: list[str] = []
+    if sm.get("has_depth"):
+        toks.append("DEPTH")
+    if sm.get("blend_en"):
+        toks.append("BLEND")
+    if sm.get("load_op_load"):
+        toks.append("LOAD")
+    if sm.get("store_op_store"):
+        toks.append("STORE")
+    if sm.get("ubwc_color"):
+        toks.append("UBWC")
+    if sm.get("is_compute"):
+        toks.append("COMP")
+    if sm.get("has_spills"):
+        toks.append("SPILL")
+    return ",".join(toks) if toks else "NONE"
+
+
 def _summarize_metal_cb_role(bucket: dict[str, Any]) -> dict[str, Any]:
+    cpu_src = _m2v_cpu_time_source(
+        int(bucket["true_thread_cpu_count"]),
+        int(bucket["split_v2_enc_count"]),
+        int(bucket["split_v2_count"]),
+        int(bucket["legacy_unsplit_count"]),
+    )
     return {
         "cb_count": int(bucket["cb_count"]),
         "split_v2_count": int(bucket["split_v2_count"]),
+        "split_v2_enc_count": int(bucket["split_v2_enc_count"]),
+        "true_thread_cpu_count": int(bucket["true_thread_cpu_count"]),
+        "wall_detail_count": int(bucket["wall_detail_count"]),
         "legacy_unsplit_count": int(bucket["legacy_unsplit_count"]),
         "async_count": int(bucket["async_count"]),
+        "cpu_time_source": cpu_src,
         "pids": sorted(int(p) for p in bucket["pids"]),
         "m2v_encode_ms": _stage_stats(bucket["m2v_encode_ms"]),
         "metal_encode_cpu_ms": _stage_stats(bucket["metal_encode_cpu_ms"]),
         "metal_caller_cpu_ms": _stage_stats(bucket["metal_caller_cpu_ms"]),
+        "encode_thread_wall_ms": _stage_stats(bucket["encode_thread_wall_ms"]),
+        "caller_wall_ms": _stage_stats(bucket["caller_wall_ms"]),
+        "caller_preempt_or_wait_ms": _stage_stats(bucket["caller_preempt_or_wait_ms"]),
         "metal_queue_wait_ms": _stage_stats(bucket["metal_queue_wait_ms"]),
         "metal_commit_wall_ms": _stage_stats(bucket["metal_commit_wall_ms"]),
         "metal_cb_lifetime_ms": _stage_stats(bucket["metal_cb_lifetime_ms"]),
+        "true_cpu_ms": {
+            "encode_thread_cpu_ms": _stage_stats(bucket["true_encode_thread_cpu_ms"]),
+            "caller_cpu_ms": _stage_stats(bucket["true_caller_cpu_ms"]),
+            "async_critical_cpu_ms": _stage_stats(bucket["true_async_critical_cpu_ms"]),
+        },
+        "wall_clock_ms": {
+            "encode_thread_wall_ms": _stage_stats(bucket["encode_thread_wall_ms"]),
+            "caller_wall_ms": _stage_stats(bucket["caller_wall_ms"]),
+            "caller_preempt_or_wait_ms": _stage_stats(bucket["caller_preempt_or_wait_ms"]),
+            "cb_lifetime_ms": _stage_stats(bucket["metal_cb_lifetime_ms"]),
+            "encode_queue_wait_ms": _stage_stats(bucket["metal_queue_wait_ms"]),
+            "commit_wall_ms": _stage_stats(bucket["metal_commit_wall_ms"]),
+        },
     }
 
 
@@ -673,7 +815,7 @@ def analyze_trace(
     has_userspace_events = any(
         user_event_counts[name] > 0
         for name in ("HID_DISPATCH", "METAL_COMMIT", "METAL_WUS_WAIT", "M2V_ENCODE_DONE")
-    ) or int(type_counts.get("METAL_CPU_DETAIL", 0)) > 0
+    ) or int(type_counts.get("METAL_CPU_DETAIL", 0)) > 0 or int(type_counts.get("METAL_CB_FENCE_BIND", 0)) > 0
 
     # Choose canonical frame completion event
     has_dpu_latch = any(e.ev_type == EVT_DPU_LATCH for e in events)
@@ -708,6 +850,9 @@ def analyze_trace(
             "m2v_encode_ms": [],
             "metal_encode_cpu_ms": [],
             "metal_caller_cpu_ms": [],
+            "encode_thread_wall_ms": [],
+            "caller_wall_ms": [],
+            "caller_preempt_or_wait_ms": [],
             "metal_queue_wait_ms": [],
             "metal_commit_wall_ms": [],
             "metal_cb_lifetime_ms": [],
@@ -719,12 +864,21 @@ def analyze_trace(
         return {
             "cb_count": 0,
             "split_v2_count": 0,
+            "split_v2_enc_count": 0,
+            "true_thread_cpu_count": 0,
+            "wall_detail_count": 0,
             "legacy_unsplit_count": 0,
             "async_count": 0,
             "pids": set(),
             "m2v_encode_ms": [],
             "metal_encode_cpu_ms": [],
             "metal_caller_cpu_ms": [],
+            "true_encode_thread_cpu_ms": [],
+            "true_caller_cpu_ms": [],
+            "true_async_critical_cpu_ms": [],
+            "encode_thread_wall_ms": [],
+            "caller_wall_ms": [],
+            "caller_preempt_or_wait_ms": [],
             "metal_queue_wait_ms": [],
             "metal_commit_wall_ms": [],
             "metal_cb_lifetime_ms": [],
@@ -774,6 +928,10 @@ def analyze_trace(
     scenario_has_touch: set[str] = set()
     compositor_pids: set[int] = set()
     flip_target_fences: set[int] = set()
+    bind_fences_by_cb: dict[tuple[int, int], list[int]] = defaultdict(list)
+    bind_cbs_by_fence: dict[tuple[int, int], list[int]] = defaultdict(list)
+    bind_meta_by_key: dict[tuple[int, int, int], tuple[bool, int, int, int]] = {}
+    has_any_fence_bind_event = False
 
     for ev in events:
         if ev.ev_type == EVT_TOUCH_REPORT:
@@ -815,6 +973,32 @@ def analyze_trace(
         elif ev.ev_type == EVT_DPU_FLIP_SUBMIT:
             if ev.arg1 != 0:
                 flip_target_fences.add(ev.arg1)
+        elif ev.ev_type == EVT_METAL_CB_FENCE_BIND:
+            has_any_fence_bind_event = True
+            cb_id = ev.arg0
+            fid = ev.arg1
+            if cb_id != 0 and fid != 0:
+                f_list = bind_fences_by_cb[(ev.pid, cb_id)]
+                if fid not in f_list:
+                    f_list.append(fid)
+                c_list = bind_cbs_by_fence[(ev.pid, fid)]
+                if cb_id not in c_list:
+                    c_list.append(cb_id)
+                flag_coal = bool(ev.cpu_flags & BIND_FLAG_COALESCED)
+                vk_cnt = ev.aux & 0xFFFFFFFF
+                cb_idx = (ev.aux >> 32) & 0xFFFF
+                uniq_cnt = (ev.aux >> 48) & 0xFFFF
+                bkey = (ev.pid, cb_id, fid)
+                prev_meta = bind_meta_by_key.get(bkey)
+                if prev_meta is None:
+                    bind_meta_by_key[bkey] = (flag_coal, vk_cnt, cb_idx, uniq_cnt)
+                else:
+                    bind_meta_by_key[bkey] = (
+                        prev_meta[0] or flag_coal,
+                        max(prev_meta[1], vk_cnt),
+                        prev_meta[2],
+                        max(prev_meta[3], uniq_cnt),
+                    )
         elif ev.ev_type in (
             EVT_METAL_COMMIT,
             EVT_METAL_WUS_WAIT,
@@ -892,14 +1076,17 @@ def analyze_trace(
             stage_samples[sc_name][key].append(val_ms)
 
     # -------------------------------------------------------------------------
-    # Pass 1b: Pair METAL_COMMIT / M2V_ENCODE_DONE / METAL_CPU_DETAIL per
-    # (pid, commitIndex) and index 1:1 by kmdFenceId (never cross-PID summed!).
+    # Pass 1b: Pair METAL_COMMIT / M2V_ENCODE_DONE / METAL_CPU_DETAIL (regular
+    # and M2V_FLAG_WALL_DETAIL companion) per (pid, commitIndex), then bind
+    # CB <-> KMD fence authoritatively from EVT_METAL_CB_FENCE_BIND (20) when
+    # present (falling back to legacy inline kmdFenceId only when absent).
     # -------------------------------------------------------------------------
     def _is_comp_metal(ev: PerfEvent) -> bool:
         return bool(ev.cpu_flags & M2V_FLAG_COMPOSITOR) or (
             ev.pid != 0 and ev.pid in compositor_pids
         )
 
+    has_exact_fence_binds = has_any_fence_bind_event and bool(bind_meta_by_key)
     active_cb_by_key: dict[tuple[int, int], MetalCbRecord] = {}
     cb_by_fence: dict[int, list[MetalCbRecord]] = defaultdict(list)
     cb_by_ev_seq: dict[int, MetalCbRecord] = {}
@@ -908,13 +1095,15 @@ def analyze_trace(
     def _bind_cb_fence(rec: MetalCbRecord, fid: int) -> None:
         if fid == 0:
             return
-        if rec.kmd_fence_id == 0:
-            rec.kmd_fence_id = fid
+        if fid not in rec.kmd_fence_ids:
+            rec.kmd_fence_ids.append(fid)
+            if rec.kmd_fence_id == 0:
+                rec.kmd_fence_id = fid
             cb_by_fence[fid].append(rec)
 
     for ev in events:
         if ev.ev_type == EVT_METAL_COMMIT:
-            kmd_fence = (ev.aux >> 32) & 0xFFFFFFFF
+            kmd_fence = 0 if has_exact_fence_binds else ((ev.aux >> 32) & 0xFFFFFFFF)
             surf_id = ev.arg1 if (ev.arg1 != 0 and (ev.arg1 & 0x80000000) == 0) else 0
             is_comp = _is_comp_metal(ev)
             is_async = bool(ev.cpu_flags & M2V_FLAG_ASYNC_ENC)
@@ -933,13 +1122,15 @@ def analyze_trace(
                 rec.surface_id = surf_id
             rec.is_compositor = rec.is_compositor or is_comp
             rec.is_async = rec.is_async or is_async
-            _bind_cb_fence(rec, kmd_fence)
+            if not has_exact_fence_binds:
+                _bind_cb_fence(rec, kmd_fence)
             cb_by_ev_seq[ev.seq] = rec
         elif ev.ev_type == EVT_M2V_ENCODE_DONE:
             is_v2 = bool(ev.cpu_flags & M2V_FLAG_SPLIT_V2)
-            kmd_fence = ev.arg1 if is_v2 else 0
+            kmd_fence = 0 if has_exact_fence_binds else (ev.arg1 if is_v2 else 0)
             is_comp = _is_comp_metal(ev)
             is_async = bool(ev.cpu_flags & M2V_FLAG_ASYNC_ENC)
+            is_true_cpu = bool(ev.cpu_flags & M2V_FLAG_TRUE_THREAD_CPU)
             key = (ev.pid, ev.arg0)
             rec = active_cb_by_key.get(key)
             if not (
@@ -956,41 +1147,167 @@ def analyze_trace(
             rec.is_async = rec.is_async or is_async
             if is_v2:
                 rec.is_split_v2 = True
+                rec.is_true_thread_cpu = rec.is_true_thread_cpu or is_true_cpu
                 rec.encode_cpu_ms = float(ev.aux & 0xFFFFFFFF) / 1000.0
                 rec.caller_cpu_ms = float((ev.aux >> 32) & 0xFFFFFFFF) / 1000.0
-                _bind_cb_fence(rec, kmd_fence)
+                if not has_exact_fence_binds:
+                    _bind_cb_fence(rec, kmd_fence)
             else:
                 rec.cb_lifetime_ms = _ticks_or_us_to_ms(ev, hdr.timebase_hz, hdr.gpu_clk_hz)
             cb_by_ev_seq[ev.seq] = rec
         elif ev.ev_type == EVT_METAL_CPU_DETAIL:
             is_comp = _is_comp_metal(ev)
             is_async = bool(ev.cpu_flags & M2V_FLAG_ASYNC_ENC)
+            is_true_cpu = bool(ev.cpu_flags & M2V_FLAG_TRUE_THREAD_CPU)
+            is_wall_detail = bool(ev.cpu_flags & M2V_FLAG_WALL_DETAIL)
             key = (ev.pid, ev.arg0)
             rec = active_cb_by_key.get(key)
-            if not (rec is not None and not rec.has_cpu_detail):
-                rec = MetalCbRecord(pid=ev.pid, commit_index=ev.arg0)
-                active_cb_by_key[key] = rec
-                all_metal_cbs.append(rec)
-            rec.has_cpu_detail = True
-            rec.is_split_v2 = True
-            rec.is_compositor = rec.is_compositor or is_comp
-            rec.is_async = rec.is_async or is_async
-            if rec.encode_done_ts_ms is None:
-                rec.encode_done_ts_ms = ev.ts_ms
-            rec.cb_lifetime_ms = float(ev.arg1) / 1000.0
-            rec.queue_wait_ms = float(ev.aux & 0xFFFFFFFF) / 1000.0
-            rec.commit_wall_ms = float((ev.aux >> 32) & 0xFFFFFFFF) / 1000.0
+            if is_wall_detail:
+                if not (rec is not None and not rec.has_wall_detail):
+                    rec = MetalCbRecord(pid=ev.pid, commit_index=ev.arg0)
+                    active_cb_by_key[key] = rec
+                    all_metal_cbs.append(rec)
+                rec.has_wall_detail = True
+                rec.is_split_v2 = True
+                rec.is_compositor = rec.is_compositor or is_comp
+                rec.is_async = rec.is_async or is_async
+                rec.is_true_thread_cpu = rec.is_true_thread_cpu or is_true_cpu
+                if rec.encode_done_ts_ms is None:
+                    rec.encode_done_ts_ms = ev.ts_ms
+                rec.caller_wall_ms = float(ev.arg1) / 1000.0
+                rec.encode_wall_ms = float(ev.aux & 0xFFFFFFFF) / 1000.0
+                rec.caller_preempt_or_wait_ms = float((ev.aux >> 32) & 0xFFFFFFFF) / 1000.0
+            else:
+                if not (rec is not None and not rec.has_cpu_detail):
+                    rec = MetalCbRecord(pid=ev.pid, commit_index=ev.arg0)
+                    active_cb_by_key[key] = rec
+                    all_metal_cbs.append(rec)
+                rec.has_cpu_detail = True
+                rec.is_split_v2 = True
+                rec.is_compositor = rec.is_compositor or is_comp
+                rec.is_async = rec.is_async or is_async
+                rec.is_true_thread_cpu = rec.is_true_thread_cpu or is_true_cpu
+                if rec.encode_done_ts_ms is None:
+                    rec.encode_done_ts_ms = ev.ts_ms
+                rec.cb_lifetime_ms = float(ev.arg1) / 1000.0
+                rec.queue_wait_ms = float(ev.aux & 0xFFFFFFFF) / 1000.0
+                rec.commit_wall_ms = float((ev.aux >> 32) & 0xFFFFFFFF) / 1000.0
             cb_by_ev_seq[ev.seq] = rec
 
+    if has_exact_fence_binds:
+        for rec in all_metal_cbs:
+            for fid in bind_fences_by_cb.get((rec.pid, rec.commit_index), ()):
+                _bind_cb_fence(rec, fid)
+
     for rec in all_metal_cbs:
-        if rec.kmd_fence_id != 0 and rec.kmd_fence_id in rb_write_ev_by_fence:
-            rb_ev = rb_write_ev_by_fence[rec.kmd_fence_id]
-            if bool(rb_ev.cpu_flags & 0x100) or (rb_ev.pid != 0 and rb_ev.pid in compositor_pids):
-                rec.is_compositor = True
+        for fid in rec.kmd_fence_ids:
+            rb_ev = rb_write_ev_by_fence.get(fid)
+            if rb_ev is not None:
+                if bool(rb_ev.cpu_flags & 0x100) or (rb_ev.pid != 0 and rb_ev.pid in compositor_pids):
+                    rec.is_compositor = True
+                    break
+
+    # Causal CB <-> KMD Fence validation telemetry
+    cb_total = len(all_metal_cbs)
+    cb_fence_bound_count = sum(1 for rec in all_metal_cbs if rec.kmd_fence_ids)
+    cb_fence_bound_pct = round(100.0 * cb_fence_bound_count / cb_total, 2) if cb_total > 0 else 0.0
+    if has_exact_fence_binds:
+        binding_source = "turnip_queue_submit_exact"
+    elif cb_fence_bound_count > 0:
+        binding_source = "legacy_inline_fence"
+    else:
+        binding_source = "none"
+
+    cb_fence_causal_checked = 0
+    cb_fence_causal_ok_count = 0
+    cb_fence_rb_before_create_1ms_count = 0
+    cb_fence_rb_before_create_10us_count = 0
+    multi_fence_cb_count = 0
+
+    for rec in all_metal_cbs:
+        if len(rec.kmd_fence_ids) > 1:
+            multi_fence_cb_count += 1
+        if not rec.kmd_fence_ids:
+            continue
+        rb_ts_list = [
+            rb_write_ev_by_fence[fid].ts_ms
+            for fid in rec.kmd_fence_ids
+            if fid in rb_write_ev_by_fence
+        ]
+        if not rb_ts_list:
+            continue
+        created_ts = rec.created_ts_ms()
+        if created_ts is None:
+            continue
+        cb_fence_causal_checked += 1
+        earliest_rb_ts = min(rb_ts_list)
+        delta_ms = earliest_rb_ts - created_ts
+        if delta_ms >= -0.05:
+            cb_fence_causal_ok_count += 1
+        if delta_ms < -1.0:
+            cb_fence_rb_before_create_1ms_count += 1
+        if delta_ms < -0.01:
+            cb_fence_rb_before_create_10us_count += 1
+
+    cb_fence_causal_ok_pct = (
+        round(100.0 * cb_fence_causal_ok_count / cb_fence_causal_checked, 2)
+        if cb_fence_causal_checked > 0
+        else 0.0
+    )
+    cb_fence_rb_before_create_1ms_pct = (
+        round(100.0 * cb_fence_rb_before_create_1ms_count / cb_fence_causal_checked, 2)
+        if cb_fence_causal_checked > 0
+        else 0.0
+    )
+    coalesced_submit_binds = 0
+    if has_exact_fence_binds:
+        for (b_pid, _b_cid, b_fid), (flag_coal, _vk_cnt, _cb_idx, uniq_cnt) in bind_meta_by_key.items():
+            if flag_coal or uniq_cnt > 1 or len(bind_cbs_by_fence.get((b_pid, b_fid), ())) > 1:
+                coalesced_submit_binds += 1
+
+    causal_fence_misbind = (
+        cb_fence_causal_checked > 0
+        and cb_fence_rb_before_create_1ms_pct > CAUSAL_MISBIND_WARN_THRESHOLD_PCT
+    )
+    trace_warnings: list[dict[str, Any]] = []
+    if causal_fence_misbind:
+        trace_warnings.append(
+            {
+                "code": "CAUSAL_FENCE_MISBIND",
+                "scope": "metal_correlation",
+                "metric": "cb_fence_rb_before_create_1ms_pct",
+                "value_pct": cb_fence_rb_before_create_1ms_pct,
+                "threshold_pct": CAUSAL_MISBIND_WARN_THRESHOLD_PCT,
+                "reason": (
+                    f"CAUSAL_FENCE_MISBIND: {cb_fence_rb_before_create_1ms_count}/"
+                    f"{cb_fence_causal_checked} ({cb_fence_rb_before_create_1ms_pct:.2f}%) "
+                    f"bound Metal CBs have KMD_RB_WRITE >1.0ms before cb_created_ts "
+                    f"(threshold >{CAUSAL_MISBIND_WARN_THRESHOLD_PCT:.1f}%; "
+                    f"binding_source={binding_source})"
+                ),
+            }
+        )
+
+    metal_correlation: dict[str, Any] = {
+        "binding_source": binding_source,
+        "cb_total": cb_total,
+        "cb_fence_bound_count": cb_fence_bound_count,
+        "cb_fence_bound_pct": cb_fence_bound_pct,
+        "cb_fence_causal_checked": cb_fence_causal_checked,
+        "cb_fence_causal_ok_count": cb_fence_causal_ok_count,
+        "cb_fence_causal_ok_pct": cb_fence_causal_ok_pct,
+        "cb_fence_rb_before_create_1ms_count": cb_fence_rb_before_create_1ms_count,
+        "cb_fence_rb_before_create_1ms_pct": cb_fence_rb_before_create_1ms_pct,
+        "cb_fence_rb_before_create_10us_count": cb_fence_rb_before_create_10us_count,
+        "coalesced_submit_binds": coalesced_submit_binds,
+        "multi_fence_cb_count": multi_fence_cb_count,
+        "causal_fence_misbind": causal_fence_misbind,
+        "warnings": [w["code"] for w in trace_warnings if w["scope"] == "metal_correlation"],
+    }
 
     any_compositor_cb = any(rec.is_compositor for rec in all_metal_cbs)
     trace_has_split_v2_m2v = any(
-        rec.is_split_v2 and (rec.has_encode_done or rec.has_cpu_detail)
+        rec.is_split_v2 and (rec.has_encode_done or rec.has_cpu_detail or rec.has_wall_detail)
         for rec in all_metal_cbs
     )
     trace_has_legacy_m2v = any(
@@ -999,9 +1316,13 @@ def analyze_trace(
     )
 
     for rec in all_metal_cbs:
-        if not (rec.has_encode_done or rec.has_cpu_detail):
+        if not (rec.has_encode_done or rec.has_cpu_detail or rec.has_wall_detail):
             continue
-        rb_ev = rb_write_ev_by_fence.get(rec.kmd_fence_id) if rec.kmd_fence_id != 0 else None
+        rb_ev = None
+        for fid in rec.kmd_fence_ids:
+            rb_ev = rb_write_ev_by_fence.get(fid)
+            if rb_ev is not None:
+                break
         if rb_ev is not None:
             anchor_ts_ms = rb_ev.ts_ms
         elif rec.commit_ts_ms is not None:
@@ -1016,6 +1337,7 @@ def analyze_trace(
         target_buckets = ["__OVERALL__"]
         if cb_sc != "__OVERALL__":
             target_buckets.append(cb_sc)
+        cb_crit_ms = rec.critical_cpu_ms()
         for bkey in target_buckets:
             rb = metal_cb_role_data[bkey][role_key]
             rb["cb_count"] += 1
@@ -1026,9 +1348,23 @@ def analyze_trace(
             if rec.is_split_v2:
                 rb["split_v2_count"] += 1
                 if rec.has_encode_done:
+                    rb["split_v2_enc_count"] += 1
                     rb["metal_encode_cpu_ms"].append(rec.encode_cpu_ms)
                     rb["metal_caller_cpu_ms"].append(rec.caller_cpu_ms)
-                    rb["m2v_encode_ms"].append(rec.encode_cpu_ms + rec.caller_cpu_ms)
+                    rb["m2v_encode_ms"].append(cb_crit_ms)
+                    if rec.is_true_thread_cpu:
+                        rb["true_thread_cpu_count"] += 1
+                        rb["true_encode_thread_cpu_ms"].append(rec.encode_cpu_ms)
+                        rb["true_caller_cpu_ms"].append(rec.caller_cpu_ms)
+                        rb["true_async_critical_cpu_ms"].append(cb_crit_ms)
+                    elif not rec.has_wall_detail:
+                        rb["encode_thread_wall_ms"].append(rec.encode_cpu_ms)
+                        rb["caller_wall_ms"].append(rec.caller_cpu_ms)
+                if rec.has_wall_detail:
+                    rb["wall_detail_count"] += 1
+                    rb["encode_thread_wall_ms"].append(rec.encode_wall_ms)
+                    rb["caller_wall_ms"].append(rec.caller_wall_ms)
+                    rb["caller_preempt_or_wait_ms"].append(rec.caller_preempt_or_wait_ms)
                 if rec.has_cpu_detail:
                     rb["metal_queue_wait_ms"].append(rec.queue_wait_ms)
                     rb["metal_commit_wall_ms"].append(rec.commit_wall_ms)
@@ -1045,7 +1381,11 @@ def analyze_trace(
                 if rec.has_encode_done:
                     _record_stage(cb_sc, "metal_encode_cpu_ms", rec.encode_cpu_ms)
                     _record_stage(cb_sc, "metal_caller_cpu_ms", rec.caller_cpu_ms)
-                    _record_stage(cb_sc, "m2v_encode_ms", rec.encode_cpu_ms + rec.caller_cpu_ms)
+                    _record_stage(cb_sc, "m2v_encode_ms", cb_crit_ms)
+                if rec.has_wall_detail:
+                    _record_stage(cb_sc, "encode_thread_wall_ms", rec.encode_wall_ms)
+                    _record_stage(cb_sc, "caller_wall_ms", rec.caller_wall_ms)
+                    _record_stage(cb_sc, "caller_preempt_or_wait_ms", rec.caller_preempt_or_wait_ms)
                 if rec.has_cpu_detail:
                     _record_stage(cb_sc, "metal_queue_wait_ms", rec.queue_wait_ms)
                     _record_stage(cb_sc, "metal_commit_wall_ms", rec.commit_wall_ms)
@@ -1054,12 +1394,20 @@ def analyze_trace(
                 _record_stage(cb_sc, "metal_cb_lifetime_ms", rec.cb_lifetime_ms)
 
     # -------------------------------------------------------------------------
-    # Pass 1c: Parse RENDER_PASS_GPU_SPAN (18) & THERMAL_SAMPLE (19) across
-    # the full trace (joining RP GPU spans to scenarios via kmdFenceId + ts).
+    # Pass 1c: Parse RENDER_PASS_GPU_SPAN (18), THERMAL_SAMPLE (19) &
+    # SHADER_META (21) across the full trace (joining RP GPU spans to scenarios
+    # via kmdFenceId + ts and joining per-sig12 shader metadata).
     # -------------------------------------------------------------------------
     rp_gpu_groups: dict[tuple[str, str, int, str, int], dict[str, Any]] = {}
     rp_gpu_total_ms = 0.0
     rp_gpu_span_count = 0
+    shader_meta_event_count = 0
+    shader_meta_by_pid_sig_fmt: dict[tuple[int, int, int], dict[str, Any]] = {}
+    shader_meta_by_pid_sig: dict[tuple[int, int], dict[str, Any]] = {}
+    shader_meta_by_comp_sig_fmt: dict[tuple[int, int], dict[str, Any]] = {}
+    shader_meta_by_comp_sig: dict[int, dict[str, Any]] = {}
+    shader_meta_by_sig_fmt: dict[tuple[int, int], dict[str, Any]] = {}
+    shader_meta_by_sig: dict[int, dict[str, Any]] = {}
 
     thm_cpu_vals: list[float] = []
     thm_gpu_vals: list[float] = []
@@ -1071,7 +1419,53 @@ def analyze_trace(
     thm_sample_count = 0
 
     for ev in events:
-        if ev.ev_type == EVT_RENDER_PASS_GPU_SPAN:
+        if ev.ev_type == EVT_SHADER_META:
+            shader_meta_event_count += 1
+            sm_sig12 = ev.arg0 & 0xFFF
+            sm_fs_instrs = (ev.arg0 >> 12) & 0xFFF
+            sm_fs_tex_cat5 = (ev.arg0 >> 24) & 0xFF
+            sm_fs_max_reg = ev.arg1 & 0xFF
+            sm_fs_max_half_reg = (ev.arg1 >> 8) & 0xFF
+            sm_fs_max_waves = (ev.arg1 >> 16) & 0xFF
+            sm_color_fmt8 = (ev.arg1 >> 24) & 0xFF
+            sm_fs_sstall = ev.aux & 0xFFF
+            sm_fs_systall = (ev.aux >> 12) & 0xFFF
+            sm_pvtmem_bytes = (ev.aux >> 24) & 0xFFFF
+            sm_num_samp = (ev.aux >> 40) & 0xFF
+            sm_blake3_hash16 = (ev.aux >> 48) & 0xFFFF
+            sm_entry: dict[str, Any] = {
+                "pid": ev.pid,
+                "sig12": sm_sig12,
+                "fs_instrs": sm_fs_instrs,
+                "fs_tex_cat5": sm_fs_tex_cat5,
+                "fs_max_reg": sm_fs_max_reg,
+                "fs_max_half_reg": sm_fs_max_half_reg,
+                "fs_max_waves": sm_fs_max_waves,
+                "color_fmt": sm_color_fmt8,
+                "color_fmt_name": vk_format_name(sm_color_fmt8),
+                "fs_sstall": sm_fs_sstall,
+                "fs_systall": sm_fs_systall,
+                "pvtmem_bytes": sm_pvtmem_bytes,
+                "num_samp": sm_num_samp,
+                "gmem": bool(ev.cpu_flags & SHADER_META_FLAG_GMEM),
+                "has_depth": bool(ev.cpu_flags & SHADER_META_FLAG_HAS_DEPTH),
+                "blend_en": bool(ev.cpu_flags & SHADER_META_FLAG_BLEND_EN),
+                "has_spills": bool(ev.cpu_flags & SHADER_META_FLAG_HAS_SPILLS),
+                "load_op_load": bool(ev.cpu_flags & SHADER_META_FLAG_LOAD_OP_LOAD),
+                "store_op_store": bool(ev.cpu_flags & SHADER_META_FLAG_STORE_OP_STORE),
+                "is_compute": bool(ev.cpu_flags & SHADER_META_FLAG_IS_COMPUTE),
+                "ubwc_color": bool(ev.cpu_flags & SHADER_META_FLAG_UBWC_COLOR),
+                "blake3_hash16": sm_blake3_hash16,
+                "blake3_hash16_hex": f"0x{sm_blake3_hash16:04x}",
+            }
+            shader_meta_by_pid_sig_fmt[(ev.pid, sm_sig12, sm_color_fmt8)] = sm_entry
+            shader_meta_by_pid_sig[(ev.pid, sm_sig12)] = sm_entry
+            if ev.pid != 0 and ev.pid in compositor_pids:
+                shader_meta_by_comp_sig_fmt[(sm_sig12, sm_color_fmt8)] = sm_entry
+                shader_meta_by_comp_sig[sm_sig12] = sm_entry
+            shader_meta_by_sig_fmt[(sm_sig12, sm_color_fmt8)] = sm_entry
+            shader_meta_by_sig[sm_sig12] = sm_entry
+        elif ev.ev_type == EVT_RENDER_PASS_GPU_SPAN:
             w16 = (ev.arg0 >> 16) & 0xFFFF
             h16 = ev.arg0 & 0xFFFF
             dims_str = f"{w16}x{h16}" if (w16 > 0 and h16 > 0) else "unknown"
@@ -1101,11 +1495,16 @@ def analyze_trace(
                     "gpu_ms": [],
                     "draws_sum": 0,
                     "tiles_sum": 0,
+                    "pids": Counter(),
                 }
                 rp_gpu_groups[gkey] = grp
             grp["gpu_ms"].append(gpu_ms)
             grp["draws_sum"] += draws12
             grp["tiles_sum"] += tiles8
+            if ev.pid != 0:
+                grp["pids"][ev.pid] += 1
+            elif rb_ev is not None and rb_ev.pid != 0:
+                grp["pids"][rb_ev.pid] += 1
             rp_gpu_total_ms += gpu_ms
             rp_gpu_span_count += 1
 
@@ -1174,6 +1573,24 @@ def analyze_trace(
                 }
             )
 
+    def _resolve_shader_meta(sig12_val: int, fmt8_val: int, pid_counts: Counter[int]) -> dict[str, Any] | None:
+        comp_group_pids = [p for p, _ in pid_counts.most_common() if p != 0 and p in compositor_pids]
+        for p in comp_group_pids:
+            hit = shader_meta_by_pid_sig_fmt.get((p, sig12_val, fmt8_val)) or shader_meta_by_pid_sig.get((p, sig12_val))
+            if hit is not None:
+                return dict(hit)
+        hit = shader_meta_by_comp_sig_fmt.get((sig12_val, fmt8_val)) or shader_meta_by_comp_sig.get(sig12_val)
+        if hit is not None:
+            return dict(hit)
+        for p, _ in pid_counts.most_common():
+            if p == 0:
+                continue
+            hit = shader_meta_by_pid_sig_fmt.get((p, sig12_val, fmt8_val)) or shader_meta_by_pid_sig.get((p, sig12_val))
+            if hit is not None:
+                return dict(hit)
+        hit = shader_meta_by_sig_fmt.get((sig12_val, fmt8_val)) or shader_meta_by_sig.get(sig12_val)
+        return dict(hit) if hit is not None else None
+
     top_gpu_render_passes: list[dict[str, Any]] = []
     if rp_gpu_groups:
         ranked_rp: list[tuple[float, float, int, tuple[str, str, int, str, int], dict[str, Any]]] = []
@@ -1187,6 +1604,7 @@ def analyze_trace(
             rp_sc, dims_str, color_fmt8, mode_str, sig12 = gkey
             s_vals = sorted(grp["gpu_ms"])
             share_pct = (100.0 * tot_ms / rp_gpu_total_ms) if rp_gpu_total_ms > 0.0 else 0.0
+            sm = _resolve_shader_meta(sig12, color_fmt8, grp["pids"])
             top_gpu_render_passes.append(
                 {
                     "rank": rank_idx,
@@ -1206,6 +1624,7 @@ def analyze_trace(
                     "max_gpu_ms": round(max_ms, 4),
                     "avg_draws": round(grp["draws_sum"] / float(cnt), 2),
                     "avg_tiles": round(grp["tiles_sum"] / float(cnt), 2),
+                    "shader_meta": sm,
                 }
             )
 
@@ -1305,6 +1724,8 @@ def analyze_trace(
     win_fallback_cbs: list[MetalCbRecord] = []
     win_fallback_cb_ids: set[int] = set()
     claimed_fallback_cb_ids: set[int] = set()
+    claimed_bound_cb_ids: set[int] = set()
+    attributed_fences: set[int] = set()
     win_hid_to_metal: list[float] = []
     win_irq_delay: list[float] = []
 
@@ -1439,14 +1860,15 @@ def analyze_trace(
                 )
         elif ev.ev_type == EVT_M2V_ENCODE_DONE:
             rec = cb_by_ev_seq.get(ev.seq)
-            if rec is not None and rec.kmd_fence_id == 0 and id(rec) not in win_fallback_cb_ids:
+            if rec is not None and not rec.kmd_fence_ids and id(rec) not in win_fallback_cb_ids:
                 win_fallback_cb_ids.add(id(rec))
                 win_fallback_cbs.append(rec)
             is_v2 = bool(ev.cpu_flags & M2V_FLAG_SPLIT_V2)
             if is_v2:
                 enc_cpu_ms = float(ev.aux & 0xFFFFFFFF) / 1000.0
                 caller_cpu_ms = float((ev.aux >> 32) & 0xFFFFFFFF) / 1000.0
-                tot_cpu_ms = enc_cpu_ms + caller_cpu_ms
+                is_async_ev = bool(ev.cpu_flags & M2V_FLAG_ASYNC_ENC)
+                tot_cpu_ms = max(enc_cpu_ms, caller_cpu_ms) if is_async_ev else (enc_cpu_ms + caller_cpu_ms)
                 if tot_cpu_ms > 0.0:
                     perfetto_events.append(
                         {
@@ -1460,11 +1882,13 @@ def analyze_trace(
                             "args": {
                                 "pid": ev.pid,
                                 "commit_index": ev.arg0,
-                                "kmd_fence_id": ev.arg1,
+                                "kmd_fence_id": rec.kmd_fence_id if rec is not None else ev.arg1,
                                 "encode_cpu_ms": round(enc_cpu_ms, 3),
                                 "caller_cpu_ms": round(caller_cpu_ms, 3),
+                                "critical_cpu_ms": round(tot_cpu_ms, 3),
+                                "true_thread_cpu": bool(ev.cpu_flags & M2V_FLAG_TRUE_THREAD_CPU),
                                 "compositor": _is_comp_metal(ev),
-                                "async": bool(ev.cpu_flags & M2V_FLAG_ASYNC_ENC),
+                                "async": is_async_ev,
                             },
                         }
                     )
@@ -1490,32 +1914,78 @@ def analyze_trace(
                     )
         elif ev.ev_type == EVT_METAL_CPU_DETAIL:
             rec = cb_by_ev_seq.get(ev.seq)
-            if rec is not None and rec.kmd_fence_id == 0 and id(rec) not in win_fallback_cb_ids:
+            if rec is not None and not rec.kmd_fence_ids and id(rec) not in win_fallback_cb_ids:
                 win_fallback_cb_ids.add(id(rec))
                 win_fallback_cbs.append(rec)
-            qwait_ms = float(ev.aux & 0xFFFFFFFF) / 1000.0
-            commit_wall_ms = float((ev.aux >> 32) & 0xFFFFFFFF) / 1000.0
-            cb_life_ms = float(ev.arg1) / 1000.0
-            if qwait_ms > 0.0:
-                perfetto_events.append(
-                    {
-                        "name": "METAL_ENCODE_QUEUE_WAIT",
-                        "cat": "metal",
-                        "ph": "X",
-                        "pid": 2,
-                        "tid": max(1, ev.pid),
-                        "ts": max(0.0, round(ts_us - qwait_ms * 1000.0, 2)),
-                        "dur": round(qwait_ms * 1000.0, 2),
-                        "args": {
-                            "pid": ev.pid,
-                            "commit_index": ev.arg0,
-                            "cb_lifetime_ms": round(cb_life_ms, 3),
-                            "queue_wait_ms": round(qwait_ms, 3),
-                            "commit_wall_ms": round(commit_wall_ms, 3),
-                            "compositor": _is_comp_metal(ev),
-                        },
-                    }
-                )
+            if ev.cpu_flags & M2V_FLAG_WALL_DETAIL:
+                caller_wall_ms = float(ev.arg1) / 1000.0
+                enc_wall_ms = float(ev.aux & 0xFFFFFFFF) / 1000.0
+                preempt_ms = float((ev.aux >> 32) & 0xFFFFFFFF) / 1000.0
+                if preempt_ms > 0.0:
+                    perfetto_events.append(
+                        {
+                            "name": "METAL_CALLER_PREEMPT_OR_WAIT",
+                            "cat": "metal",
+                            "ph": "X",
+                            "pid": 2,
+                            "tid": max(1, ev.pid),
+                            "ts": max(0.0, round(ts_us - preempt_ms * 1000.0, 2)),
+                            "dur": round(preempt_ms * 1000.0, 2),
+                            "args": {
+                                "pid": ev.pid,
+                                "commit_index": ev.arg0,
+                                "caller_wall_ms": round(caller_wall_ms, 3),
+                                "encode_wall_ms": round(enc_wall_ms, 3),
+                                "caller_preempt_or_wait_ms": round(preempt_ms, 3),
+                                "compositor": _is_comp_metal(ev),
+                            },
+                        }
+                    )
+            else:
+                qwait_ms = float(ev.aux & 0xFFFFFFFF) / 1000.0
+                commit_wall_ms = float((ev.aux >> 32) & 0xFFFFFFFF) / 1000.0
+                cb_life_ms = float(ev.arg1) / 1000.0
+                if qwait_ms > 0.0:
+                    perfetto_events.append(
+                        {
+                            "name": "METAL_ENCODE_QUEUE_WAIT",
+                            "cat": "metal",
+                            "ph": "X",
+                            "pid": 2,
+                            "tid": max(1, ev.pid),
+                            "ts": max(0.0, round(ts_us - qwait_ms * 1000.0, 2)),
+                            "dur": round(qwait_ms * 1000.0, 2),
+                            "args": {
+                                "pid": ev.pid,
+                                "commit_index": ev.arg0,
+                                "cb_lifetime_ms": round(cb_life_ms, 3),
+                                "queue_wait_ms": round(qwait_ms, 3),
+                                "commit_wall_ms": round(commit_wall_ms, 3),
+                                "compositor": _is_comp_metal(ev),
+                            },
+                        }
+                    )
+        elif ev.ev_type == EVT_METAL_CB_FENCE_BIND:
+            perfetto_events.append(
+                {
+                    "name": "METAL_CB_FENCE_BIND",
+                    "cat": "metal",
+                    "ph": "i",
+                    "s": "t",
+                    "pid": 2,
+                    "tid": max(1, ev.pid),
+                    "ts": ts_us,
+                    "args": {
+                        "pid": ev.pid,
+                        "metal_cb_id": ev.arg0,
+                        "kmd_fence_id": ev.arg1,
+                        "coalesced": bool(ev.cpu_flags & BIND_FLAG_COALESCED),
+                        "vk_cmdbuf_count": ev.aux & 0xFFFFFFFF,
+                        "cb_idx_in_submit": (ev.aux >> 32) & 0xFFFF,
+                        "unique_cb_count_in_submit": (ev.aux >> 48) & 0xFFFF,
+                    },
+                }
+            )
         elif ev.ev_type == EVT_KMD_SUBMIT_ENTER:
             cpu_id = ev.cpu_flags & 0xF
             is_comp = bool((ev.arg0 >> 16) & 1) or bool(ev.cpu_flags & 0x100)
@@ -1590,7 +2060,7 @@ def analyze_trace(
                     },
                 }
             )
-        elif ev.ev_type in (EVT_GPU_EXEC_SPAN, EVT_RENDER_PASS_GPU_SPAN, EVT_THERMAL_SAMPLE):
+        elif ev.ev_type in (EVT_GPU_EXEC_SPAN, EVT_RENDER_PASS_GPU_SPAN, EVT_THERMAL_SAMPLE, EVT_SHADER_META):
             # Handled in Pass 1 (anchored to submit/completion timestamps).
             pass
         elif ev.ev_type == EVT_FENCE_IRQ:
@@ -1721,7 +2191,9 @@ def analyze_trace(
             latch_wait_ms = 0.0
             flip_submit_ts_ms: float | None = None
             fence_id = ev.arg1
+            target_kmd_fence = 0
             surface_id = 0
+            carry_fences: list[int] = []
 
             if frame_ev_type == EVT_DPU_LATCH:
                 surface_id = surface_by_swap.pop(swap_id, 0)
@@ -1736,6 +2208,7 @@ def analyze_trace(
                     latch_wait_ms = max(0.0, ev.ts_ms - submit_ts_ms)
                     if m_fence != 0:
                         fence_id = m_fence
+                        target_kmd_fence = m_fence
                     if m_surf != 0:
                         surface_id = m_surf
                     if matched == last_flip_submit:
@@ -1764,8 +2237,13 @@ def analyze_trace(
                 elif aux_wait_us > 0:
                     latch_wait_ms = float(aux_wait_us) / 1000.0
                     _record_stage(sc_name, "dpu_latch_wait_ms", latch_wait_ms)
+            elif frame_ev_type == EVT_DPU_FLIP_SUBMIT:
+                if fence_id != 0:
+                    target_kmd_fence = fence_id
             elif frame_ev_type == EVT_FENCE_IRQ:
                 fence_id = ev.arg0
+                if fence_id != 0:
+                    target_kmd_fence = fence_id
 
             dt_since_touch = (ev.ts_ms - last_touch_ts_ms) if last_touch_ts_ms is not None else None
             touch_to_latch = 0.0
@@ -1787,6 +2265,7 @@ def analyze_trace(
             # Genuine mid-drag >500ms freezes remain visible in Raw + Active-Gesture, while a
             # finger-lift inter-gesture rest (>40ms quiet before a new touch-down) is ONLY an
             # active freeze if the response AFTER the new touch-down itself exceeds 500ms.
+            emitted_frame = False
             if prev_frame_ts_ms is not None and win_idx == prev_window_idx:
                 dt_ms = ev.ts_ms - prev_frame_ts_ms
                 has_active_input = (
@@ -1867,24 +2346,38 @@ def analyze_trace(
                             return (pid_val in compositor_pids) or comp_flag
                         return True
 
-                    # Build rel_fences strictly belonging to compositor's DPU_LATCH fence chain
+                    # Build rel_fences strictly belonging to compositor's DPU_LATCH fence chain.
+                    # Never pull fences belonging to a previous (already-attributed) or future
+                    # (post-flip / newer-fence) frame into this frame; carry future fences forward.
+                    target_rb_ev = rb_write_ev_by_fence.get(target_kmd_fence) if target_kmd_fence != 0 else None
                     frame_fences: list[int] = list(win_fences)
-                    if fence_id != 0 and fence_id not in frame_fences:
+                    if target_kmd_fence != 0 and target_kmd_fence not in frame_fences:
+                        frame_fences.append(target_kmd_fence)
+                    elif target_kmd_fence == 0 and fence_id != 0 and fence_id not in frame_fences:
                         frame_fences.append(fence_id)
                     rel_fences: list[int] = []
                     for fid in frame_fences:
-                        if fid == 0 or fid in rel_fences:
+                        if fid == 0 or fid in rel_fences or fid in attributed_fences:
                             continue
-                        if fid == fence_id:
+                        if fid == target_kmd_fence or (target_kmd_fence == 0 and fid == fence_id):
                             rel_fences.append(fid)
                             continue
                         rb_ev = rb_write_ev_by_fence.get(fid)
                         if rb_ev is None:
                             continue
-                        if flip_submit_ts_ms is not None and rb_ev.ts_ms > flip_submit_ts_ms:
+                        if not _pid_matches_compositor(rb_ev.pid, bool(rb_ev.cpu_flags & 0x100)):
                             continue
-                        if _pid_matches_compositor(rb_ev.pid, bool(rb_ev.cpu_flags & 0x100)):
-                            rel_fences.append(fid)
+                        is_future_fence = (
+                            (flip_submit_ts_ms is not None and rb_ev.ts_ms > flip_submit_ts_ms)
+                            or (target_rb_ev is not None and rb_ev.ts_ms > target_rb_ev.ts_ms)
+                            or (target_kmd_fence != 0 and _fence_is_newer(fid, target_kmd_fence))
+                        )
+                        if is_future_fence:
+                            if fid not in carry_fences:
+                                carry_fences.append(fid)
+                            continue
+                        rel_fences.append(fid)
+                    attributed_fences.update(rel_fences)
 
                     cb_count = len(rel_fences)
                     if len(rel_fences) > 1:
@@ -1908,7 +2401,8 @@ def analyze_trace(
                         f_rb_qwait = gpu_rb_qwait_by_fence.get(fence_id, max(win_gpu_rb_qwait) if win_gpu_rb_qwait else 0.0)
                         first_ent_ts = enter_ts_by_fence.get(fence_id)
 
-                    # Exact 1:1 fence correlation for Metal/M2V CBs (NEVER cross-PID summed!)
+                    # Authoritative fence correlation for Metal/M2V CBs (1:1, coalesced many:1,
+                    # and split 1:many; never cross-PID summed and never double-counted across frames!)
                     matched_cbs: list[MetalCbRecord] = []
                     seen_matched_cb_ids: set[int] = set()
                     unmatched_fence_count = 0
@@ -1918,19 +2412,21 @@ def analyze_trace(
                         if fence_cbs:
                             rb_ev = rb_write_ev_by_fence.get(fid)
                             for rec in fence_cbs:
-                                if id(rec) in seen_matched_cb_ids:
-                                    continue
                                 if rb_ev is not None and rb_ev.pid != 0 and rec.pid != 0 and rb_ev.pid != rec.pid:
                                     continue
+                                if id(rec) in seen_matched_cb_ids or id(rec) in claimed_bound_cb_ids:
+                                    matched_for_fid = True
+                                    continue
                                 seen_matched_cb_ids.add(id(rec))
+                                claimed_bound_cb_ids.add(id(rec))
                                 matched_cbs.append(rec)
                                 matched_for_fid = True
                         if not matched_for_fid:
                             unmatched_fence_count += 1
 
-                    # Fallback ONLY when kmdFenceId == 0 (legacy archives): strictly compositor-PID-filtered
-                    # inside this frame's own submit window, deduplicated by (pid, commitIndex).
-                    if (unmatched_fence_count > 0 or not rel_fences) and win_fallback_cbs:
+                    # Fallback ONLY when exact Turnip bindings are absent and kmdFenceId == 0
+                    # (legacy archives): strictly compositor-PID-filtered inside this frame's window.
+                    if (not has_exact_fence_binds) and (unmatched_fence_count > 0 or not rel_fences) and win_fallback_cbs:
                         fb_candidates: list[MetalCbRecord] = []
                         seen_pid_commit: set[tuple[int, int]] = {
                             (c.pid, c.commit_index) for c in matched_cbs
@@ -1962,9 +2458,11 @@ def analyze_trace(
 
                     v2_enc_cbs = [c for c in matched_cbs if c.is_split_v2 and c.has_encode_done]
                     v2_det_cbs = [c for c in matched_cbs if c.is_split_v2 and c.has_cpu_detail]
+                    v2_wall_cbs = [c for c in matched_cbs if c.has_wall_detail]
                     leg_cbs = [c for c in matched_cbs if (not c.is_split_v2) and c.has_encode_done]
 
-                    frame_has_split_v2 = bool(v2_enc_cbs or v2_det_cbs)
+                    frame_has_split_v2 = bool(v2_enc_cbs or v2_det_cbs or v2_wall_cbs)
+                    frame_has_true_cpu = bool(v2_enc_cbs) and all(c.is_true_thread_cpu for c in v2_enc_cbs)
                     frame_has_legacy_unsplit = (not frame_has_split_v2) and bool(leg_cbs)
 
                     f_enc_cpu = sum(c.encode_cpu_ms for c in v2_enc_cbs)
@@ -1972,15 +2470,13 @@ def analyze_trace(
                     # Async CBs run caller + EncodeThread concurrently; sum their per-CB
                     # critical path max(enc, caller) rather than double-counting parallel threads.
                     f_m2v = (
-                        sum(
-                            max(c.encode_cpu_ms, c.caller_cpu_ms)
-                            if c.is_async
-                            else (c.encode_cpu_ms + c.caller_cpu_ms)
-                            for c in v2_enc_cbs
-                        )
+                        sum(c.critical_cpu_ms() for c in v2_enc_cbs)
                         if v2_enc_cbs
                         else 0.0
                     )
+                    f_enc_wall = sum(c.encode_wall_ms for c in v2_wall_cbs)
+                    f_caller_wall = sum(c.caller_wall_ms for c in v2_wall_cbs)
+                    f_caller_preempt = sum(c.caller_preempt_or_wait_ms for c in v2_wall_cbs)
                     f_mtl_qwait = sum(c.queue_wait_ms for c in v2_det_cbs)
                     f_commit_wall = sum(c.commit_wall_ms for c in v2_det_cbs)
                     life_vals = [c.cb_lifetime_ms for c in v2_det_cbs if c.cb_lifetime_ms > 0.0]
@@ -2029,7 +2525,11 @@ def analyze_trace(
                         hid_to_metal_ms=f_h2m,
                         metal_queue_wait_ms=f_mtl_qwait,
                         metal_cb_lifetime_ms=f_cb_life,
+                        metal_caller_preempt_or_wait_ms=f_caller_preempt,
+                        metal_encode_wall_ms=f_enc_wall,
+                        metal_encode_cpu_ms=f_enc_cpu,
                         has_split_v2_m2v=frame_has_split_v2,
+                        has_true_thread_cpu=frame_has_true_cpu,
                         has_legacy_unsplit_m2v=(
                             frame_has_legacy_unsplit
                             or (trace_has_legacy_m2v and not trace_has_split_v2_m2v)
@@ -2056,6 +2556,10 @@ def analyze_trace(
                         metal_commit_wall_ms=round(f_commit_wall, 4),
                         metal_cb_lifetime_ms=round(f_cb_life, 4),
                         m2v_split_v2=frame_has_split_v2,
+                        m2v_true_thread_cpu=frame_has_true_cpu,
+                        encode_thread_wall_ms=round(f_enc_wall, 4),
+                        caller_wall_ms=round(f_caller_wall, 4),
+                        caller_preempt_or_wait_ms=round(f_caller_preempt, 4),
                         hid_to_metal_ms=round(f_h2m, 4),
                         fence_irq_delay_ms=round(f_irq, 4),
                         dpu_latch_wait_ms=round(latch_wait_ms, 4),
@@ -2072,6 +2576,7 @@ def analyze_trace(
                         root_cause_detail=detail,
                     )
                     frame_records.append(fr)
+                    emitted_frame = True
                     perfetto_events.append(
                         {
                             "name": "FrameTime_ms",
@@ -2084,6 +2589,41 @@ def analyze_trace(
                         }
                     )
 
+            if not emitted_frame:
+                # Anchor latch (first frame in window) or idle-excluded boundary: mark its own
+                # target/earlier fences consumed while carrying strictly newer pipelined fences
+                # forward to the next frame so they are never lost or misattributed.
+                anchor_target_rb = (
+                    rb_write_ev_by_fence.get(target_kmd_fence) if target_kmd_fence != 0 else None
+                )
+                if target_kmd_fence != 0:
+                    attributed_fences.add(target_kmd_fence)
+                    for rec in cb_by_fence.get(target_kmd_fence, ()):
+                        claimed_bound_cb_ids.add(id(rec))
+                for fid in win_fences:
+                    if fid == 0 or fid == target_kmd_fence or fid in attributed_fences:
+                        continue
+                    rb_ev = rb_write_ev_by_fence.get(fid)
+                    if rb_ev is None:
+                        continue
+                    is_comp_rb = bool(rb_ev.cpu_flags & 0x100) or (
+                        rb_ev.pid != 0 and rb_ev.pid in compositor_pids
+                    )
+                    if not is_comp_rb and compositor_pids:
+                        continue
+                    is_future = (
+                        (flip_submit_ts_ms is not None and rb_ev.ts_ms > flip_submit_ts_ms)
+                        or (anchor_target_rb is not None and rb_ev.ts_ms > anchor_target_rb.ts_ms)
+                        or (target_kmd_fence != 0 and _fence_is_newer(fid, target_kmd_fence))
+                    )
+                    if is_future:
+                        if fid not in carry_fences:
+                            carry_fences.append(fid)
+                    else:
+                        attributed_fences.add(fid)
+                        for rec in cb_by_fence.get(fid, ()):
+                            claimed_bound_cb_ids.add(id(rec))
+
             prev_frame_ts_ms = ev.ts_ms
             prev_window_idx = win_idx
             prev_was_in_gesture = in_gesture_now
@@ -2092,7 +2632,7 @@ def analyze_trace(
             new_down_in_gap_ts_ms = None
             touches_since_prev_frame = 0
             active_touches_since_prev_frame = 0
-            win_fences.clear()
+            win_fences[:] = carry_fences
             win_gpu_exec.clear()
             win_kmd_qwait.clear()
             win_kmd_sw_wait.clear()
@@ -2262,9 +2802,12 @@ def analyze_trace(
         mcb_comp = _summarize_metal_cb_role(metal_cb_role_data[bucket_key]["compositor"])
         mcb_noncomp = _summarize_metal_cb_role(metal_cb_role_data[bucket_key]["non_compositor"])
         b_v2_cnt = mcb_comp["split_v2_count"] + mcb_noncomp["split_v2_count"]
+        b_v2_enc_cnt = mcb_comp["split_v2_enc_count"] + mcb_noncomp["split_v2_enc_count"]
+        b_true_cpu_cnt = mcb_comp["true_thread_cpu_count"] + mcb_noncomp["true_thread_cpu_count"]
         b_leg_cnt = mcb_comp["legacy_unsplit_count"] + mcb_noncomp["legacy_unsplit_count"]
         metal_cb_summary = {
             "timing_mode": _m2v_timing_mode(b_v2_cnt, b_leg_cnt),
+            "cpu_time_source": _m2v_cpu_time_source(b_true_cpu_cnt, b_v2_enc_cnt, b_v2_cnt, b_leg_cnt),
             "compositor": mcb_comp,
             "non_compositor": mcb_noncomp,
         }
@@ -2370,9 +2913,19 @@ def analyze_trace(
     }
 
     trace_dur_s = round((events[-1].ts_ms - events[0].ts_ms) / 1000.0, 4) if len(events) >= 2 else 0.0
+    metal_correlation["cpu_time_source"] = overall["metal_cb_stats"]["cpu_time_source"]
+    rp_gpu_profile = {
+        "span_count": rp_gpu_span_count,
+        "total_measured_gpu_ms": round(rp_gpu_total_ms, 4),
+        "unique_groups": len(rp_gpu_groups),
+        "shader_meta_events": shader_meta_event_count,
+        "shader_meta_unique_sigs": len(shader_meta_by_sig),
+        "top_passes": top_gpu_render_passes,
+    }
     summary = {
         "schema_version": SCHEMA_VERSION,
         "validity": validity,
+        "warnings": trace_warnings,
         "header": {
             "magic": f"0x{hdr.magic:08x}",
             "version": hdr.version,
@@ -2388,6 +2941,7 @@ def analyze_trace(
             "flags": hdr.flags,
             "frame_source": frame_source,
             "m2v_timing_mode": overall["metal_cb_stats"]["timing_mode"],
+            "cpu_time_source": overall["metal_cb_stats"]["cpu_time_source"],
             "idle_gap_threshold_ms": idle_gap_ms,
             "trace_duration_s": trace_dur_s,
             "active_duration_s": overall["duration_s"],
@@ -2395,6 +2949,7 @@ def analyze_trace(
             "event_type_counts": dict(sorted(type_counts.items())),
             "user_event_counts": user_event_counts,
         },
+        "metal_correlation": metal_correlation,
         "overall": overall,
         "scenarios": scenarios_out,
         "top_gpu_render_passes": top_gpu_render_passes,
@@ -2402,7 +2957,10 @@ def analyze_trace(
             "span_count": rp_gpu_span_count,
             "total_measured_gpu_ms": round(rp_gpu_total_ms, 4),
             "unique_groups": len(rp_gpu_groups),
+            "shader_meta_events": shader_meta_event_count,
+            "shader_meta_unique_sigs": len(shader_meta_by_sig),
         },
+        "render_pass_gpu_profile": rp_gpu_profile,
         "thermal_telemetry": thermal_telemetry,
         "slowest_frames": slowest_30,
         "stall_root_cause_summary": {
@@ -2442,6 +3000,10 @@ def write_csv(path: Path, frames: list[FrameRecord]) -> None:
         "metal_commit_wall_ms",
         "metal_cb_lifetime_ms",
         "m2v_split_v2",
+        "m2v_true_thread_cpu",
+        "encode_thread_wall_ms",
+        "caller_wall_ms",
+        "caller_preempt_or_wait_ms",
         "hid_to_metal_ms",
         "fence_irq_delay_ms",
         "dpu_latch_wait_ms",
@@ -2491,8 +3053,11 @@ def render_markdown(summary: dict[str, Any]) -> str:
     ue_counts = val.get("user_event_counts") or hdr.get("user_event_counts") or {}
     wus_present = int(ue_counts.get("METAL_WUS_WAIT", 0)) > 0
     m2v_v2_present = int(ov.get("stage_latencies_ms", {}).get("m2v_encode_ms", {}).get("count", 0)) > 0
+    preempt_present = int(ov.get("stage_latencies_ms", {}).get("caller_preempt_or_wait_ms", {}).get("count", 0)) > 0
     gpu_present = int(ov.get("stage_latencies_ms", {}).get("gpu_exec_ms", {}).get("count", 0)) > 0
     m2v_mode = hdr.get("m2v_timing_mode") or ov.get("metal_cb_stats", {}).get("timing_mode", "none")
+    cpu_time_src = hdr.get("cpu_time_source") or ov.get("metal_cb_stats", {}).get("cpu_time_source", "NONE")
+    mc = summary.get("metal_correlation", {})
 
     status_str = val.get("status", "VALID" if ov["frame_count"] > 0 else "INVALID")
     invalid_reasons = val.get("invalid_reasons", [])
@@ -2505,6 +3070,12 @@ def render_markdown(summary: dict[str, Any]) -> str:
         m2v_mode_note = "`legacy_unsplit` (CB lifetime only; pure CPU encode requires SPLIT_V2)"
     else:
         m2v_mode_note = f"`{m2v_mode}`"
+    if cpu_time_src == "THREAD_EXTENDED_INFO":
+        cpu_src_note = "`THREAD_EXTENDED_INFO` (kernel-accounted true per-thread CPU)"
+    elif cpu_time_src == "WALL_CLOCK_FALLBACK":
+        cpu_src_note = "`WALL_CLOCK_FALLBACK` (legacy wall-clock active time; includes preemption/lock wait)"
+    else:
+        cpu_src_note = f"`{cpu_time_src}`"
     if ov["frame_count"] > 0:
         overall_line = (
             f"- **Overall**: {ov['frame_count']} frames, **FPS avg={ov['fps_avg']:.2f}**, **1% Low={ov['fps_1pct_low']:.2f}**, "
@@ -2525,13 +3096,36 @@ def render_markdown(summary: dict[str, Any]) -> str:
         overall_line,
         f"- **Jank frames**: >8.33ms={ov['jank_counts']['gt_8_33ms']}, >16.67ms={ov['jank_counts']['gt_16_67ms']}, "
         f">33.33ms={ov['jank_counts']['gt_33_33ms']}, >50ms={ov['jank_counts']['gt_50ms']}, >100ms={ov['jank_counts']['gt_100ms']}",
-        f"- **Userspace events**: {ue_summary} (M2V timing: {m2v_mode_note})",
-        "",
-        "## Per-Scenario Breakdown",
-        "",
-        "| Scenario | Frames | Avg FPS | 1% Low | P50 (ms) | P95 (ms) | P99 (ms) | >16.67ms | >33.33ms | GPU P95 | Queue P95 | WUS P95 | M2V P95 | Latch P95 |",
-        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        f"- **Userspace events**: {ue_summary} (M2V timing: {m2v_mode_note}; CPU source: {cpu_src_note})",
     ]
+    if mc and (int(mc.get("cb_total", 0)) > 0 or mc.get("binding_source", "none") != "none"):
+        lines.append(
+            f"- **Metal CB<->Fence correlation**: source=`{mc.get('binding_source', 'none')}`, "
+            f"bound={mc.get('cb_fence_bound_count', 0)}/{mc.get('cb_total', 0)} ({mc.get('cb_fence_bound_pct', 0.0):.1f}%), "
+            f"causal_ok={mc.get('cb_fence_causal_ok_count', 0)}/{mc.get('cb_fence_causal_checked', 0)} "
+            f"({mc.get('cb_fence_causal_ok_pct', 0.0):.1f}%), "
+            f"rb_before_create>1ms={mc.get('cb_fence_rb_before_create_1ms_count', 0)} "
+            f"({mc.get('cb_fence_rb_before_create_1ms_pct', 0.0):.2f}%), "
+            f"coalesced_binds={mc.get('coalesced_submit_binds', 0)}, "
+            f"multi_fence_cbs={mc.get('multi_fence_cb_count', 0)}"
+        )
+    if mc.get("causal_fence_misbind"):
+        lines.append(
+            f"- **WARNING (`CAUSAL_FENCE_MISBIND`)**: "
+            f"{mc.get('cb_fence_rb_before_create_1ms_count', 0)}/{mc.get('cb_fence_causal_checked', 0)} "
+            f"({mc.get('cb_fence_rb_before_create_1ms_pct', 0.0):.2f}%) bound Metal CBs have "
+            f"`KMD_RB_WRITE` >1.0ms before `cb_created_ts` (exceeds >{CAUSAL_MISBIND_WARN_THRESHOLD_PCT:.1f}% threshold; "
+            f"binding_source=`{mc.get('binding_source', 'none')}`)"
+        )
+    lines.extend(
+        [
+            "",
+            "## Per-Scenario Breakdown",
+            "",
+            "| Scenario | Frames | Avg FPS | 1% Low | P50 (ms) | P95 (ms) | P99 (ms) | >16.67ms | >33.33ms | GPU P95 | Queue P95 | WUS P95 | M2V P95 | Latch P95 |",
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ]
+    )
     for name, sc in summary["scenarios"].items():
         ft = sc["frame_time_ms"]
         st = sc["stage_latencies_ms"]
@@ -2623,8 +3217,9 @@ def render_markdown(summary: dict[str, Any]) -> str:
             )
 
     # Top-20 Heaviest GPU Render Passes (19.2 MHz HW Timestamps)
-    top_rp_gpu = summary.get("top_gpu_render_passes", [])
-    rp_gpu_meta = summary.get("gpu_render_pass_span_summary", {})
+    rp_profile = summary.get("render_pass_gpu_profile", {})
+    top_rp_gpu = rp_profile.get("top_passes", summary.get("top_gpu_render_passes", []))
+    rp_gpu_meta = summary.get("gpu_render_pass_span_summary", rp_profile)
     lines.extend(
         [
             "",
@@ -2635,23 +3230,64 @@ def render_markdown(summary: dict[str, Any]) -> str:
     if not top_rp_gpu:
         lines.append("- N/A (0 `RENDER_PASS_GPU_SPAN` events captured)")
     else:
+        sm_ev_cnt = int(rp_gpu_meta.get("shader_meta_events", 0))
+        sm_uniq = int(rp_gpu_meta.get("shader_meta_unique_sigs", 0))
+        sm_note = f"; shader_meta={sm_ev_cnt} events ({sm_uniq} unique sigs)" if sm_ev_cnt > 0 else ""
         lines.extend(
             [
                 f"- **Measured spans**: {rp_gpu_meta.get('span_count', 0)} spans across "
                 f"{rp_gpu_meta.get('unique_groups', len(top_rp_gpu))} unique pass signatures "
-                f"(total measured pass GPU time={rp_gpu_meta.get('total_measured_gpu_ms', 0.0):.2f} ms)",
+                f"(total measured pass GPU time={rp_gpu_meta.get('total_measured_gpu_ms', 0.0):.2f} ms{sm_note})",
                 "",
-                "| # | Scenario | Dims | Format | Mode | Pipeline | Count | Total GPU (ms) | Share (%) | Mean (ms) | P50 (ms) | P95 (ms) | Max (ms) | Avg Draws | Avg Tiles |",
-                "| ---: | --- | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+                "| # | Scenario | Dims | Format | Mode | Pipeline | Count | Total GPU (ms) | Share (%) | Mean (ms) | P50 (ms) | P95 (ms) | Max (ms) | Avg Draws | Avg Tiles | Instrs | Tex | Reg/HReg | Waves | SS/SY | Spill | Flags |",
+                "| ---: | --- | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | --- | ---: | --- |",
             ]
         )
         for row in top_rp_gpu:
+            sm = row.get("shader_meta")
+            if isinstance(sm, dict):
+                instrs_s = str(sm.get("fs_instrs", 0))
+                tex_s = str(sm.get("fs_tex_cat5", 0))
+                reg_s = f"{sm.get('fs_max_reg', 0)}/{sm.get('fs_max_half_reg', 0)}"
+                waves_s = str(sm.get("fs_max_waves", 0))
+                stall_s = f"{sm.get('fs_sstall', 0)}/{sm.get('fs_systall', 0)}"
+                pvt_b = int(sm.get("pvtmem_bytes", 0))
+                spill_s = f"{pvt_b}B" if pvt_b > 0 else ("SPILL" if sm.get("has_spills") else "0")
+                flags_s = _format_shader_flags(sm)
+            else:
+                instrs_s = tex_s = reg_s = waves_s = stall_s = spill_s = flags_s = "-"
             lines.append(
                 f"| {row['rank']} | {row['scenario']} | `{row['dims']}` | `{row['color_fmt_name']}` | "
                 f"{row['mode']} | `{row['pipeline_sig_hex']}` | {row['count']} | "
                 f"{row['total_gpu_ms']:.2f} | {row['share_pct']:.1f}% | {row['mean_gpu_ms']:.2f} | "
                 f"{row['p50_gpu_ms']:.2f} | {row['p95_gpu_ms']:.2f} | {row['max_gpu_ms']:.2f} | "
-                f"{row['avg_draws']:.1f} | {row['avg_tiles']:.1f} |"
+                f"{row['avg_draws']:.1f} | {row['avg_tiles']:.1f} | "
+                f"{instrs_s} | {tex_s} | {reg_s} | {waves_s} | {stall_s} | {spill_s} | {flags_s} |"
+            )
+
+    # Metal CB <-> KMD Fence Causal Correlation Section
+    if mc and int(mc.get("cb_total", 0)) > 0:
+        lines.extend(
+            [
+                "",
+                "## Metal CB <-> KMD Fence Causal Correlation",
+                "",
+                f"- **Binding source**: `{mc.get('binding_source', 'none')}` | "
+                f"**Bound CBs**: {mc.get('cb_fence_bound_count', 0)}/{mc.get('cb_total', 0)} ({mc.get('cb_fence_bound_pct', 0.0):.2f}%)",
+                f"- **Causal invariant (`rb_write_ts >= cb_created_ts - 0.05ms`)**: "
+                f"{mc.get('cb_fence_causal_ok_count', 0)}/{mc.get('cb_fence_causal_checked', 0)} ({mc.get('cb_fence_causal_ok_pct', 0.0):.2f}%)",
+                f"- **Causal violations**: `rb < create - 1.0ms` = {mc.get('cb_fence_rb_before_create_1ms_count', 0)} "
+                f"({mc.get('cb_fence_rb_before_create_1ms_pct', 0.0):.2f}%), "
+                f"`rb < create - 10us` = {mc.get('cb_fence_rb_before_create_10us_count', 0)}",
+                f"- **Multi-CB / Multi-Fence submits**: coalesced_submit_binds={mc.get('coalesced_submit_binds', 0)}, "
+                f"multi_fence_cb_count={mc.get('multi_fence_cb_count', 0)}",
+            ]
+        )
+        if mc.get("causal_fence_misbind"):
+            lines.append(
+                f"- **WARNING (`CAUSAL_FENCE_MISBIND`)**: `cb_fence_rb_before_create_1ms_pct="
+                f"{mc.get('cb_fence_rb_before_create_1ms_pct', 0.0):.2f}%` exceeds "
+                f">{CAUSAL_MISBIND_WARN_THRESHOLD_PCT:.1f}%; inline fence correlation is stale/non-causal."
             )
 
     # Metal / M2V CB Timing Breakdown (Compositor vs Non-Compositor Apps)
@@ -2659,28 +3295,61 @@ def render_markdown(summary: dict[str, Any]) -> str:
     mcb_comp = mcb_stats.get("compositor", {})
     mcb_app = mcb_stats.get("non_compositor", {})
     if int(mcb_comp.get("cb_count", 0)) > 0 or int(mcb_app.get("cb_count", 0)) > 0:
+        cpu_hdr = (
+            "### True Per-Thread CPU Timing (`THREAD_EXTENDED_INFO`)"
+            if cpu_time_src == "THREAD_EXTENDED_INFO"
+            else f"### M2V Encode Timing (`{cpu_time_src}`)"
+        )
         lines.extend(
             [
                 "",
                 "## Metal / M2V Command Buffer Timing (Compositor vs App)",
                 "",
-                f"- **Timing mode**: {m2v_mode_note}",
+                f"- **Timing mode**: {m2v_mode_note} | **CPU time source**: {cpu_src_note}",
                 "",
-                "| Role | CBs | Split V2 | Legacy | Async | Enc CPU P95 | Caller CPU P95 | Queue Wait P95 | Commit Wall P95 | CB Lifetime P95 |",
-                "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+                cpu_hdr,
+                "",
+                "| Role | CBs | Split V2 | True CPU | Legacy | Async | Enc Thread CPU P95 | Caller CPU P95 | Async Crit CPU P95 |",
+                "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
             ]
         )
         for role_label, rdata in (("Compositor", mcb_comp), ("Non-Compositor Apps", mcb_app)):
             if int(rdata.get("cb_count", 0)) <= 0:
                 continue
+            tcpu = rdata.get("true_cpu_ms", {})
+            use_true = int(rdata.get("true_thread_cpu_count", 0)) > 0
+            enc_st = tcpu.get("encode_thread_cpu_ms") if use_true else rdata.get("metal_encode_cpu_ms")
+            cal_st = tcpu.get("caller_cpu_ms") if use_true else rdata.get("metal_caller_cpu_ms")
+            crit_st = tcpu.get("async_critical_cpu_ms") if use_true else rdata.get("m2v_encode_ms")
             lines.append(
                 f"| {role_label} | {rdata['cb_count']} | {rdata['split_v2_count']} | "
-                f"{rdata['legacy_unsplit_count']} | {rdata['async_count']} | "
-                f"{_fmt_stage_val(rdata.get('metal_encode_cpu_ms'), 'p95')} | "
-                f"{_fmt_stage_val(rdata.get('metal_caller_cpu_ms'), 'p95')} | "
-                f"{_fmt_stage_val(rdata.get('metal_queue_wait_ms'), 'p95')} | "
-                f"{_fmt_stage_val(rdata.get('metal_commit_wall_ms'), 'p95')} | "
-                f"{_fmt_stage_val(rdata.get('metal_cb_lifetime_ms'), 'p95')} |"
+                f"{rdata.get('true_thread_cpu_count', 0)} | {rdata['legacy_unsplit_count']} | "
+                f"{rdata['async_count']} | "
+                f"{_fmt_stage_val(enc_st, 'p95')} | "
+                f"{_fmt_stage_val(cal_st, 'p95')} | "
+                f"{_fmt_stage_val(crit_st, 'p95')} |"
+            )
+        lines.extend(
+            [
+                "",
+                "### Wall-Clock, Preemption & Queue Timing",
+                "",
+                "| Role | Enc Thread Wall P95 | Caller Wall P95 | Caller Preempt/Wait P95 | Encode Queue Wait P95 | Commit Wall P95 | CB Lifetime P95 |",
+                "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+            ]
+        )
+        for role_label, rdata in (("Compositor", mcb_comp), ("Non-Compositor Apps", mcb_app)):
+            if int(rdata.get("cb_count", 0)) <= 0:
+                continue
+            wclk = rdata.get("wall_clock_ms", {})
+            lines.append(
+                f"| {role_label} | "
+                f"{_fmt_stage_val(wclk.get('encode_thread_wall_ms', rdata.get('encode_thread_wall_ms')), 'p95')} | "
+                f"{_fmt_stage_val(wclk.get('caller_wall_ms', rdata.get('caller_wall_ms')), 'p95')} | "
+                f"{_fmt_stage_val(wclk.get('caller_preempt_or_wait_ms', rdata.get('caller_preempt_or_wait_ms')), 'p95')} | "
+                f"{_fmt_stage_val(wclk.get('encode_queue_wait_ms', rdata.get('metal_queue_wait_ms')), 'p95')} | "
+                f"{_fmt_stage_val(wclk.get('commit_wall_ms', rdata.get('metal_commit_wall_ms')), 'p95')} | "
+                f"{_fmt_stage_val(wclk.get('cb_lifetime_ms', rdata.get('metal_cb_lifetime_ms')), 'p95')} |"
             )
 
     # Full-Trace Thermal Telemetry (EVT_THERMAL_SAMPLE)
@@ -2752,18 +3421,19 @@ def render_markdown(summary: dict[str, Any]) -> str:
             "",
             "## Slowest 30 Frames",
             "",
-            "| # | Scenario | ts (ms) | Frame (ms) | GPU (ms) | Queue (ms) | WUS (ms) | M2V (ms) | Latch (ms) | Root Cause | Detail |",
-            "| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |",
+            "| # | Scenario | ts (ms) | Frame (ms) | GPU (ms) | Queue (ms) | WUS (ms) | M2V (ms) | Preempt (ms) | Latch (ms) | Root Cause | Detail |",
+            "| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |",
         ]
     )
     for fr in summary["slowest_frames"]:
         gpu_s = f"{fr['gpu_exec_ms']:.2f}" if gpu_present else "N/A"
         wus_s = f"{fr['wus_wait_ms']:.2f}" if wus_present else "N/A"
         m2v_s = f"{fr['m2v_encode_ms']:.2f}" if (m2v_v2_present or fr.get("m2v_split_v2")) else "N/A"
+        pre_s = f"{fr.get('caller_preempt_or_wait_ms', 0.0):.2f}" if (preempt_present or fr.get("m2v_true_thread_cpu")) else "N/A"
         lines.append(
             f"| {fr['frame_idx']} | {fr['scenario_name']} | {fr['latch_ts_ms']:.1f} | "
             f"{fr['frame_time_ms']:.2f} | {gpu_s} | {fr['kmd_queue_wait_ms']:.2f} | "
-            f"{wus_s} | {m2v_s} | {fr['dpu_latch_wait_ms']:.2f} | "
+            f"{wus_s} | {m2v_s} | {pre_s} | {fr['dpu_latch_wait_ms']:.2f} | "
             f"`{fr['root_cause']}` | {fr['root_cause_detail']} |"
         )
     return "\n".join(lines) + "\n"
@@ -2840,7 +3510,7 @@ def _build_synthetic_prf1() -> bytes:
             M2V_FLAG_COMPOSITOR | M2V_FLAG_ASYNC_ENC,
             swap,
             0x100 + (i & 3),
-            1 | (fence << 32),
+            1,
         )
         if wus_ms > 0.0:
             emit(
@@ -2856,19 +3526,28 @@ def _build_synthetic_prf1() -> bytes:
             t + 1.5,
             EVT_M2V_ENCODE_DONE,
             200,
-            M2V_FLAG_SPLIT_V2 | M2V_FLAG_COMPOSITOR | M2V_FLAG_ASYNC_ENC,
+            M2V_FLAG_SPLIT_V2 | M2V_FLAG_COMPOSITOR | M2V_FLAG_ASYNC_ENC | M2V_FLAG_TRUE_THREAD_CPU,
             swap,
-            fence,
+            0,
             400 | (200 << 32),
         )
         emit(
             t + 1.5,
             EVT_METAL_CPU_DETAIL,
             200,
-            M2V_FLAG_SPLIT_V2 | M2V_FLAG_COMPOSITOR | M2V_FLAG_ASYNC_ENC,
+            M2V_FLAG_SPLIT_V2 | M2V_FLAG_COMPOSITOR | M2V_FLAG_ASYNC_ENC | M2V_FLAG_TRUE_THREAD_CPU,
             swap,
             1800,
             150 | (700 << 32),
+        )
+        emit(
+            t + 1.5,
+            EVT_METAL_CPU_DETAIL,
+            200,
+            M2V_FLAG_SPLIT_V2 | M2V_FLAG_COMPOSITOR | M2V_FLAG_ASYNC_ENC | M2V_FLAG_TRUE_THREAD_CPU | M2V_FLAG_WALL_DETAIL,
+            swap,
+            320,
+            460 | (120 << 32),
         )
         if i == 5:
             # Non-compositor app CB (PID 350) with long CB lifetime — must NOT pollute compositor frame!
@@ -2876,24 +3555,44 @@ def _build_synthetic_prf1() -> bytes:
                 t + 1.6,
                 EVT_M2V_ENCODE_DONE,
                 350,
-                M2V_FLAG_SPLIT_V2,
+                M2V_FLAG_SPLIT_V2 | M2V_FLAG_TRUE_THREAD_CPU,
                 9001,
-                99999,
+                0,
                 300 | (150 << 32),
             )
             emit(
                 t + 1.6,
                 EVT_METAL_CPU_DETAIL,
                 350,
-                M2V_FLAG_SPLIT_V2,
+                M2V_FLAG_SPLIT_V2 | M2V_FLAG_TRUE_THREAD_CPU,
                 9001,
                 45000,
                 200 | (500 << 32),
+            )
+            emit(
+                t + 1.65,
+                EVT_METAL_CB_FENCE_BIND,
+                350,
+                0,
+                9001,
+                99999,
+                1 | (0 << 32) | (1 << 48),
             )
         t_rb = t_frame_end - latch_wait_ms - gpu_ms - qwait_ms
         emit(t_rb - 0.1, EVT_KMD_SUBMIT_ENTER, 200, 0x100 | (i & 7), (1 | (1 << 16)), 4, (2 << 32) | 2)
         emit(t_rb - 0.05, EVT_KMD_LOCK_ACQUIRED, 200, 0x100 | (i & 7), 1, ms_to_tb(0.05), ms_to_tb(0.05))
         emit(t_rb, EVT_KMD_RB_WRITE, 200, 0x100 | (i & 7), fence, (1 | (8 << 16)), (256 << 32) | 199)
+        emit(t_rb + 0.02, EVT_METAL_CB_FENCE_BIND, 200, 0, swap, fence, 1 | (0 << 32) | (1 << 48))
+        if i == 0:
+            emit(
+                t_rb + 0.03,
+                EVT_SHADER_META,
+                200,
+                SHADER_META_FLAG_GMEM | SHADER_META_FLAG_BLEND_EN | SHADER_META_FLAG_STORE_OP_STORE | SHADER_META_FLAG_UBWC_COLOR,
+                0x3A7 | (128 << 12) | (4 << 24),
+                12 | (8 << 8) | (16 << 16) | (44 << 24),
+                10 | (6 << 12) | (0 << 24) | (2 << 40) | (0xBEEF << 48),
+            )
         t_gpu_done = t_frame_end - latch_wait_ms
         # Real KMD behavior: FENCE_IRQ arrives immediately at t_gpu_done, whereas GPU_EXEC_SPAN
         # is retired lazily 250ms later on a subsequent submit! Queue wait MUST ignore lazy GPU_EXEC.ts.
@@ -2988,6 +3687,16 @@ def _build_synthetic_prf1() -> bytes:
             fence,
             (ms_to_gpu(gpu_ms) & 0xFFFFFF) | (97 << 24) | (40 << 32) | (160 << 44) | (0x7B2 << 52),
         )
+        if i == 0:
+            emit(
+                t_rb + 0.03,
+                EVT_SHADER_META,
+                200,
+                SHADER_META_FLAG_GMEM | SHADER_META_FLAG_HAS_DEPTH | SHADER_META_FLAG_BLEND_EN | SHADER_META_FLAG_LOAD_OP_LOAD | SHADER_META_FLAG_STORE_OP_STORE,
+                0x7B2 | (420 << 12) | (16 << 24),
+                24 | (16 << 8) | (8 << 16) | (97 << 24),
+                48 | (32 << 12) | (64 << 24) | (4 << 40) | (0xCAFE << 48),
+            )
         if i in (5, 15):
             emit(
                 t_frame_end,
@@ -3077,6 +3786,9 @@ def run_self_test() -> int:
         "m2v_encode_ms",
         "metal_encode_cpu_ms",
         "metal_caller_cpu_ms",
+        "encode_thread_wall_ms",
+        "caller_wall_ms",
+        "caller_preempt_or_wait_ms",
         "metal_queue_wait_ms",
         "metal_commit_wall_ms",
         "metal_cb_lifetime_ms",
@@ -3084,18 +3796,32 @@ def run_self_test() -> int:
     ):
         st = summary["overall"]["stage_latencies_ms"][key]
         assert set(st.keys()) == {"count", "mean", "p50", "p95", "p99", "max"}
-    # Verify Metal split v2 & compositor vs non-compositor separation
+    # Verify Metal split v2, TRUE_THREAD_CPU, async stage critical-path, and causal correlation
     assert summary["header"]["m2v_timing_mode"] == "split_v2"
+    assert summary["header"]["cpu_time_source"] == "THREAD_EXTENDED_INFO"
+    mc_ov = summary["metal_correlation"]
+    assert mc_ov["binding_source"] == "turnip_queue_submit_exact"
+    assert mc_ov["cb_fence_causal_checked"] == 40
+    assert mc_ov["cb_fence_causal_ok_pct"] == 100.0
+    assert mc_ov["cb_fence_rb_before_create_1ms_count"] == 0
+    assert mc_ov["causal_fence_misbind"] is False
+    # Async CB (enc=0.4ms, caller=0.2ms) stage latency MUST be max(0.4, 0.2)=0.4ms, NOT 0.6ms!
+    assert abs(summary["overall"]["stage_latencies_ms"]["m2v_encode_ms"]["p50"] - 0.4) < 1e-4
+    assert abs(summary["overall"]["stage_latencies_ms"]["caller_preempt_or_wait_ms"]["p50"] - 0.12) < 1e-4
     mcb_ov = summary["overall"]["metal_cb_stats"]
+    assert mcb_ov["cpu_time_source"] == "THREAD_EXTENDED_INFO"
     assert mcb_ov["compositor"]["cb_count"] == 40
     assert mcb_ov["non_compositor"]["cb_count"] == 1
     assert mcb_ov["non_compositor"]["pids"] == [350]
     assert summary["overall"]["stage_latencies_ms"]["metal_cb_lifetime_ms"]["max"] < 5.0
-    # Verify Top-20 GPU render passes & thermal telemetry
+    # Verify Top-20 GPU render passes, shader_meta join & thermal telemetry
     assert len(summary["top_gpu_render_passes"]) >= 3
-    top_rp0 = summary["top_gpu_render_passes"][0]
+    assert len(summary["render_pass_gpu_profile"]["top_passes"]) == len(summary["top_gpu_render_passes"])
+    top_rp0 = summary["render_pass_gpu_profile"]["top_passes"][0]
     assert top_rp0["color_fmt_name"] in ("BGRA8_UNORM", "RGBA16F")
     assert top_rp0["pipeline_sig_hex"].startswith("sig=0x")
+    assert top_rp0["shader_meta"] is not None
+    assert top_rp0["shader_meta"]["fs_instrs"] in (128, 420)
     thm_ov = summary["thermal_telemetry"]
     assert thm_ov["samples"] == 5
     assert thm_ov["cap_samples"] == 2

@@ -1166,5 +1166,199 @@ class TestExactCorrelationFairStallsAndNewTelemetry(unittest.TestCase):
         self.assertEqual(sample.root_cause, "GPU_EXEC_BOUND")
 
 
+class TestCausalFenceTrueCpuAndShaderMeta(unittest.TestCase):
+    def test_async_submit_lag_legacy_misbind_vs_exact_cb_fence_bind(self) -> None:
+        # Simulate real metal2vulkan async submit lag: nmb_command_buffer_commit returns
+        # 0.15ms BEFORE vkQueueSubmit runs.
+        # Case A (legacy inline fence): CB i reads previous fence i-1 -> rb_write < cb_created - 1ms!
+        ev_legacy: list[tuple[int, int, int, int, int, int, int]] = []
+        t = 100.0
+        ev_legacy.append((_ms_to_tb(t), 0, apt.EVT_SCENARIO_MARKER, 0, 2, apt.SCENARIO_PHASE_START, 0))
+        t += 5.0
+        flags_legacy = apt.M2V_FLAG_SPLIT_V2 | apt.M2V_FLAG_COMPOSITOR | apt.M2V_FLAG_ASYNC_ENC
+        # Emit an initial fence 1 before CB 101 even exists
+        t = _emit_simple_frame(ev_legacy, t_start_ms=t, dt_ms=16.67, fence=1, swap=1, gpu_ms=3.0)
+        for i in range(12):
+            cb_id = 101 + i
+            prev_fence = 1 + i
+            own_fence = 2 + i
+            # CB created at t+1.0, commits at t+2.0 (lifetime=1.0ms), erroneously carries prev_fence!
+            ev_legacy.append((_ms_to_tb(t + 1.8), 200, apt.EVT_METAL_COMMIT, flags_legacy, cb_id, 0x1234, (prev_fence << 32) | 4))
+            ev_legacy.append((_ms_to_tb(t + 2.0), 200, apt.EVT_M2V_ENCODE_DONE, flags_legacy, cb_id, prev_fence, (1500 & 0xFFFFFFFF) | (2000 << 32)))
+            ev_legacy.append((_ms_to_tb(t + 2.0), 200, apt.EVT_METAL_CPU_DETAIL, flags_legacy, cb_id, 1000, (100 & 0xFFFFFFFF) | (200 << 32)))
+            # Actual vkQueueSubmit for own_fence arrives 0.15ms after encode_done (at t+2.15)
+            t = _emit_simple_frame(ev_legacy, t_start_ms=t + 2.15, dt_ms=16.67, fence=own_fence, swap=2 + i, gpu_ms=3.5)
+        ev_legacy.append((_ms_to_tb(t + 2.0), 0, apt.EVT_SCENARIO_MARKER, 0, 2, apt.SCENARIO_PHASE_STOP, 0))
+
+        hdr_l, evs_l = apt.parse_prf1_bytes(_pack_prf1(ev_legacy))
+        sum_l, _, _ = apt.analyze_trace(hdr_l, evs_l)
+        mc_l = sum_l["metal_correlation"]
+        self.assertEqual(mc_l["binding_source"], "legacy_inline_fence")
+        self.assertEqual(mc_l["cpu_time_source"], "WALL_CLOCK_FALLBACK")
+        self.assertGreater(mc_l["cb_fence_rb_before_create_1ms_count"], 10)
+        self.assertTrue(mc_l["causal_fence_misbind"])
+        self.assertIn("CAUSAL_FENCE_MISBIND", mc_l["warnings"])
+
+        # Case B (authoritative EVT_METAL_CB_FENCE_BIND): inline fence=0, Turnip emits bind strictly
+        # after darwin_queue_submit() returns own_fence!
+        ev_exact: list[tuple[int, int, int, int, int, int, int]] = []
+        t = 100.0
+        ev_exact.append((_ms_to_tb(t), 0, apt.EVT_SCENARIO_MARKER, 0, 2, apt.SCENARIO_PHASE_START, 0))
+        t += 5.0
+        flags_true = apt.M2V_FLAG_SPLIT_V2 | apt.M2V_FLAG_COMPOSITOR | apt.M2V_FLAG_ASYNC_ENC | apt.M2V_FLAG_TRUE_THREAD_CPU
+        for i in range(12):
+            cb_id = 500 + i
+            own_fence = 10 + i
+            ev_exact.append((_ms_to_tb(t + 1.8), 200, apt.EVT_METAL_COMMIT, flags_true, cb_id, 0x1234, 4))
+            ev_exact.append((_ms_to_tb(t + 2.0), 200, apt.EVT_M2V_ENCODE_DONE, flags_true, cb_id, 0, (1800 & 0xFFFFFFFF) | (2400 << 32)))
+            ev_exact.append((_ms_to_tb(t + 2.0), 200, apt.EVT_METAL_CPU_DETAIL, flags_true, cb_id, 1500, (120 & 0xFFFFFFFF) | (200 << 32)))
+            # Actual KMD submit happens at t+2.15ms, then Turnip emits EVT_METAL_CB_FENCE_BIND at t+2.25ms
+            t_submit = t + 2.15
+            ev_exact.append((_ms_to_tb(t_submit + 0.10), 200, apt.EVT_METAL_CB_FENCE_BIND, 0, cb_id, own_fence, 2 | (0 << 32) | (1 << 48)))
+            t = _emit_simple_frame(ev_exact, t_start_ms=t_submit, dt_ms=16.67, fence=own_fence, swap=1 + i, gpu_ms=3.5)
+        ev_exact.append((_ms_to_tb(t + 2.0), 0, apt.EVT_SCENARIO_MARKER, 0, 2, apt.SCENARIO_PHASE_STOP, 0))
+
+        hdr_e, evs_e = apt.parse_prf1_bytes(_pack_prf1(ev_exact))
+        sum_e, frames_e, _ = apt.analyze_trace(hdr_e, evs_e)
+        mc_e = sum_e["metal_correlation"]
+        self.assertEqual(mc_e["binding_source"], "turnip_queue_submit_exact")
+        self.assertEqual(mc_e["cpu_time_source"], "THREAD_EXTENDED_INFO")
+        self.assertEqual(mc_e["cb_fence_bound_count"], 12)
+        self.assertAlmostEqual(mc_e["cb_fence_causal_ok_pct"], 100.0, places=2)
+        self.assertEqual(mc_e["cb_fence_rb_before_create_1ms_count"], 0)
+        self.assertFalse(mc_e["causal_fence_misbind"])
+        self.assertGreaterEqual(len(frames_e), 10)
+        self.assertAlmostEqual(frames_e[5].m2v_encode_ms, 2.4, places=2)
+
+    def test_coalesced_multi_cb_and_split_multi_fence_binds(self) -> None:
+        ev_list: list[tuple[int, int, int, int, int, int, int]] = []
+        t = 100.0
+        ev_list.append((_ms_to_tb(t), 0, apt.EVT_SCENARIO_MARKER, 0, 2, apt.SCENARIO_PHASE_START, 0))
+        t += 5.0
+        flags_true = apt.M2V_FLAG_SPLIT_V2 | apt.M2V_FLAG_COMPOSITOR | apt.M2V_FLAG_ASYNC_ENC | apt.M2V_FLAG_TRUE_THREAD_CPU
+        # 10 normal frames + 1 coalesced (CB 700 + CB 701 -> fence 20) + 1 split (CB 702 -> fences 21, 22)
+        for i in range(10):
+            cb_id = 600 + i
+            fence = 1 + i
+            ev_list.append((_ms_to_tb(t + 0.5), 200, apt.EVT_METAL_COMMIT, flags_true, cb_id, 0x100, 2))
+            ev_list.append((_ms_to_tb(t + 0.8), 200, apt.EVT_M2V_ENCODE_DONE, flags_true, cb_id, 0, (1000 & 0xFFFFFFFF) | (1500 << 32)))
+            ev_list.append((_ms_to_tb(t + 0.8), 200, apt.EVT_METAL_CPU_DETAIL, flags_true, cb_id, 700, (50 & 0xFFFFFFFF) | (100 << 32)))
+            ev_list.append((_ms_to_tb(t + 1.0), 200, apt.EVT_METAL_CB_FENCE_BIND, 0, cb_id, fence, 1 | (0 << 32) | (1 << 48)))
+            t = _emit_simple_frame(ev_list, t_start_ms=t + 0.9, dt_ms=16.67, fence=fence, swap=1 + i, gpu_ms=2.5)
+        # Coalesced: CB 700 & CB 701 -> fence 20
+        for idx, cid in enumerate((700, 701)):
+            ev_list.append((_ms_to_tb(t + 0.3 + idx * 0.2), 200, apt.EVT_METAL_COMMIT, flags_true, cid, 0x100, 1))
+            ev_list.append((_ms_to_tb(t + 0.5 + idx * 0.2), 200, apt.EVT_M2V_ENCODE_DONE, flags_true, cid, 0, (800 & 0xFFFFFFFF) | (1200 << 32)))
+            ev_list.append((_ms_to_tb(t + 0.5 + idx * 0.2), 200, apt.EVT_METAL_CPU_DETAIL, flags_true, cid, 400, (30 & 0xFFFFFFFF) | (60 << 32)))
+            ev_list.append((_ms_to_tb(t + 1.1), 200, apt.EVT_METAL_CB_FENCE_BIND, apt.BIND_FLAG_COALESCED, cid, 20, 2 | (idx << 32) | (2 << 48)))
+        t = _emit_simple_frame(ev_list, t_start_ms=t + 1.0, dt_ms=16.67, fence=20, swap=11, gpu_ms=3.0)
+        # Split: CB 702 -> fences 21 and 22
+        ev_list.append((_ms_to_tb(t + 0.3), 200, apt.EVT_METAL_COMMIT, flags_true, 702, 0x100, 3))
+        ev_list.append((_ms_to_tb(t + 0.6), 200, apt.EVT_M2V_ENCODE_DONE, flags_true, 702, 0, (1100 & 0xFFFFFFFF) | (1600 << 32)))
+        ev_list.append((_ms_to_tb(t + 0.6), 200, apt.EVT_METAL_CPU_DETAIL, flags_true, 702, 500, (40 & 0xFFFFFFFF) | (80 << 32)))
+        ev_list.append((_ms_to_tb(t + 0.8), 200, apt.EVT_METAL_CB_FENCE_BIND, 0, 702, 21, 1 | (0 << 32) | (1 << 48)))
+        ev_list.append((_ms_to_tb(t + 3.5), 200, apt.EVT_METAL_CB_FENCE_BIND, 0, 702, 22, 1 | (0 << 32) | (1 << 48)))
+        t = _emit_simple_frame(ev_list, t_start_ms=t + 0.7, dt_ms=16.67, fence=21, swap=12, gpu_ms=2.0)
+        t = _emit_simple_frame(ev_list, t_start_ms=t + 0.2, dt_ms=16.67, fence=22, swap=13, gpu_ms=2.0)
+        ev_list.append((_ms_to_tb(t + 2.0), 0, apt.EVT_SCENARIO_MARKER, 0, 2, apt.SCENARIO_PHASE_STOP, 0))
+
+        hdr, evs = apt.parse_prf1_bytes(_pack_prf1(ev_list))
+        summary, _, _ = apt.analyze_trace(hdr, evs)
+        mc = summary["metal_correlation"]
+        self.assertEqual(mc["binding_source"], "turnip_queue_submit_exact")
+        self.assertEqual(mc["coalesced_submit_binds"], 2)
+        self.assertEqual(mc["multi_fence_cb_count"], 1)
+        self.assertAlmostEqual(mc["cb_fence_causal_ok_pct"], 100.0, places=2)
+
+    def test_stage_latency_async_max_vs_sync_sum_and_wall_preempt_separation(self) -> None:
+        # Verify stage-level M2V P95 uses max(enc, caller) for async CBs (NOT enc+caller sum!)
+        # and separates true thread CPU time from wall-clock preemption/wait (WALL_DETAIL).
+        ev_list: list[tuple[int, int, int, int, int, int, int]] = []
+        t = 100.0
+        ev_list.append((_ms_to_tb(t), 0, apt.EVT_SCENARIO_MARKER, 0, 2, apt.SCENARIO_PHASE_START, 0))
+        t += 5.0
+        flags_async = apt.M2V_FLAG_SPLIT_V2 | apt.M2V_FLAG_COMPOSITOR | apt.M2V_FLAG_ASYNC_ENC | apt.M2V_FLAG_TRUE_THREAD_CPU
+        flags_wall = flags_async | apt.M2V_FLAG_WALL_DETAIL
+        for i in range(12):
+            cb_id = 800 + i
+            fence = 1 + i
+            # True thread CPU: caller=3.0ms, enc=2.0ms -> critical path = max(3.0, 2.0) = 3.0ms!
+            # Wall active: caller_wall=19.0ms (16.0ms preempted!), enc_wall=2.5ms
+            ev_list.append((_ms_to_tb(t + 0.5), 200, apt.EVT_METAL_COMMIT, flags_async, cb_id, 0x200, 4))
+            ev_list.append((_ms_to_tb(t + 0.8), 200, apt.EVT_M2V_ENCODE_DONE, flags_async, cb_id, 0, (2000 & 0xFFFFFFFF) | (3000 << 32)))
+            ev_list.append((_ms_to_tb(t + 0.8), 200, apt.EVT_METAL_CPU_DETAIL, flags_async, cb_id, 19500, (100 & 0xFFFFFFFF) | (200 << 32)))
+            ev_list.append((_ms_to_tb(t + 0.8), 200, apt.EVT_METAL_CPU_DETAIL, flags_wall, cb_id, 19000, (2500 & 0xFFFFFFFF) | (16000 << 32)))
+            ev_list.append((_ms_to_tb(t + 1.0), 200, apt.EVT_METAL_CB_FENCE_BIND, 0, cb_id, fence, 1 | (0 << 32) | (1 << 48)))
+            t = _emit_simple_frame(ev_list, t_start_ms=t + 0.9, dt_ms=25.0, fence=fence, swap=1 + i, gpu_ms=4.0)
+        ev_list.append((_ms_to_tb(t + 2.0), 0, apt.EVT_SCENARIO_MARKER, 0, 2, apt.SCENARIO_PHASE_STOP, 0))
+
+        hdr, evs = apt.parse_prf1_bytes(_pack_prf1(ev_list))
+        summary, frames, _ = apt.analyze_trace(hdr, evs)
+        cc = summary["scenarios"]["CONTROL_CENTER"]
+        # Stage M2V P95 MUST be ~3.0ms (max of 3.0 & 2.0), NEVER 5.0ms (sum) and NEVER 19.0ms (wall)!
+        self.assertAlmostEqual(cc["stage_latencies_ms"]["m2v_encode_ms"]["p95"], 3.0, places=2)
+        self.assertAlmostEqual(cc["stage_latencies_ms"]["caller_preempt_or_wait_ms"]["p95"], 16.0, places=2)
+        self.assertTrue(frames[5].m2v_true_thread_cpu)
+        self.assertAlmostEqual(frames[5].metal_caller_cpu_ms, 3.0, places=2)
+        self.assertAlmostEqual(frames[5].caller_wall_ms, 19.0, places=2)
+        self.assertAlmostEqual(frames[5].caller_preempt_or_wait_ms, 16.0, places=2)
+        # Preemption (16ms) dominates over true CPU (3ms) and GPU (4ms), so NEVER blame M2V_ENCODE_CPU!
+        self.assertNotEqual(frames[5].root_cause, "M2V_ENCODE_CPU")
+
+    def test_shader_meta_join_into_top20_gpu_render_passes(self) -> None:
+        ev_list: list[tuple[int, int, int, int, int, int, int]] = []
+        t = 100.0
+        ev_list.append((_ms_to_tb(t), 0, apt.EVT_SCENARIO_MARKER, 0, 2, apt.SCENARIO_PHASE_START, 0))
+        t += 5.0
+        for i in range(12):
+            t = _emit_simple_frame(ev_list, t_start_ms=t, dt_ms=16.67, fence=i + 1, swap=i + 1, gpu_ms=4.0)
+        # Emit EVT_SHADER_META (21) for sig12=0xaec
+        sig12 = 0xAEC
+        sm_flags = (
+            apt.SHADER_META_FLAG_GMEM
+            | apt.SHADER_META_FLAG_BLEND_EN
+            | apt.SHADER_META_FLAG_LOAD_OP_LOAD
+            | apt.SHADER_META_FLAG_STORE_OP_STORE
+            | apt.SHADER_META_FLAG_UBWC_COLOR
+        )
+        sm_arg0 = (sig12 & 0xFFF) | ((420 & 0xFFF) << 12) | ((18 & 0xFF) << 24)
+        sm_arg1 = (24 & 0xFF) | ((12 & 0xFF) << 8) | ((8 & 0xFF) << 16) | ((44 & 0xFF) << 24)
+        sm_aux = (30 & 0xFFF) | ((14 & 0xFFF) << 12) | ((256 & 0xFFFF) << 24) | ((6 & 0xFF) << 40) | ((0xBEEF & 0xFFFF) << 48)
+        ev_list.append((_ms_to_tb(110.0), 200, apt.EVT_SHADER_META, sm_flags, sm_arg0, sm_arg1, sm_aux))
+        for k in range(5):
+            ev_list.append((
+                _ms_to_tb(120.0 + k * 5.0),
+                200,
+                apt.EVT_RENDER_PASS_GPU_SPAN,
+                apt.RP_FLAG_GMEM | apt.RP_FLAG_STORE | apt.FLAG_GPU_CLK,
+                (3504 << 16) | 2190,
+                k + 1,
+                (_ms_to_gpu(4.5) & 0xFFFFFF) | (44 << 24) | (6 << 32) | (33 << 44) | (sig12 << 52),
+            ))
+        ev_list.append((_ms_to_tb(t + 2.0), 0, apt.EVT_SCENARIO_MARKER, 0, 2, apt.SCENARIO_PHASE_STOP, 0))
+
+        hdr, evs = apt.parse_prf1_bytes(_pack_prf1(ev_list))
+        summary, _, _ = apt.analyze_trace(hdr, evs)
+        top0 = summary["top_gpu_render_passes"][0]
+        self.assertEqual(top0["pipeline_sig_hex"], "sig=0xaec")
+        sm = top0["shader_meta"]
+        self.assertIsNotNone(sm)
+        self.assertEqual(sm["fs_instrs"], 420)
+        self.assertEqual(sm["fs_tex_cat5"], 18)
+        self.assertEqual(sm["fs_max_reg"], 24)
+        self.assertEqual(sm["fs_max_half_reg"], 12)
+        self.assertEqual(sm["fs_max_waves"], 8)
+        self.assertEqual(sm["fs_sstall"], 30)
+        self.assertEqual(sm["fs_systall"], 14)
+        self.assertEqual(sm["pvtmem_bytes"], 256)
+        self.assertEqual(sm["num_samp"], 6)
+        self.assertTrue(sm["blend_en"])
+        self.assertTrue(sm["ubwc_color"])
+        md = apt.render_markdown(summary)
+        self.assertIn("`sig=0xaec`", md)
+        self.assertIn("420", md)
+        self.assertIn("24/12", md)
+
+
 if __name__ == "__main__":
     unittest.main()
