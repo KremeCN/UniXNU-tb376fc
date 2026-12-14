@@ -19,9 +19,12 @@
 // ============================================================================
 // 1. Constants, Tiers, Modes & Priority/Role Definitions
 // ============================================================================
-static constexpr uint32_t kA825SchedMaxPending    = 64u;
-static constexpr uint32_t kA825SchedMaxInflight   = 32u;
-static constexpr uint32_t kA825SchedHardEscapeMs  = 60u;
+static constexpr uint32_t kA825SchedMaxPending       = 128u;
+static constexpr uint32_t kA825SchedMaxInflight      = 32u;
+static constexpr uint32_t kA825SchedHardEscapeMs     = 60u;
+static constexpr uint32_t kA825SchedEnqueueTimeoutMs = 2000u;
+static constexpr uint32_t kA825SchedVisitedWords     = (kA825SchedMaxPending + 63u) / 64u;
+static_assert(kA825SchedMaxPending <= 255u, "Pending slot index must fit in uint8_t");
 
 enum Tb376fcA825SchedMode : uint32_t {
     kA825SchedModeFifo       = 0u,  // FIFO passthrough (unit-test baseline reference)
@@ -388,7 +391,7 @@ struct Tb376fcA825Scheduler {
     }
 
     int findPendingIdx(uint32_t jobId) const {
-        if (jobId == 0u) return -1;
+        if (jobId == 0u || (queuedCount == 0u && admittedCount == 0u)) return -1;
         for (uint32_t i = 0u; i < kA825SchedMaxPending; ++i) {
             if (pending[i].state != kA825SchedJobFree && pending[i].jobId == jobId) {
                 return static_cast<int>(i);
@@ -398,7 +401,7 @@ struct Tb376fcA825Scheduler {
     }
 
     bool isJobInflight(uint32_t jobId) const {
-        if (jobId == 0u) return false;
+        if (jobId == 0u || inflightCount == 0u) return false;
         for (uint32_t i = 0u; i < kA825SchedMaxInflight; ++i) {
             if (inflight[i].active && inflight[i].jobId == jobId) {
                 return true;
@@ -432,36 +435,51 @@ struct Tb376fcA825Scheduler {
     // Iterative, cycle-safe transitive priority inheritance closure.
     // Promotes target pending slot plus all earlier FIFO predecessors on its
     // (clientId, queueId) and any upstream depJobId or surfaceKey writers.
-    uint32_t boostPendingSlotClosure(uint32_t rootIdx, uint8_t targetTier, uint8_t boostFlag) {
+    // When forceFlag is true, also latches boostFlag onto already-promoted slots
+    // (used by timeout chain escalation without inflating priorityInheritBoosts).
+    uint32_t boostPendingSlotClosure(
+        uint32_t rootIdx,
+        uint8_t targetTier,
+        uint8_t boostFlag,
+        bool forceFlag = false) {
         if (rootIdx >= kA825SchedMaxPending || pending[rootIdx].state == kA825SchedJobFree) {
             return 0u;
         }
         const uint8_t goal = clampTier(targetTier);
-        uint32_t stack[kA825SchedMaxPending];
+        uint8_t stack[kA825SchedMaxPending];
         uint32_t sp = 0u;
-        uint64_t visited = 0ull;
+        uint64_t visited[kA825SchedVisitedWords];
+        for (uint32_t w = 0u; w < kA825SchedVisitedWords; ++w) {
+            visited[w] = 0ull;
+        }
         uint32_t promoted = 0u;
 
         auto pushIdx = [&](uint32_t idx) {
             if (idx >= kA825SchedMaxPending) return;
-            const uint64_t bit = UINT64_C(1) << idx;
-            if ((visited & bit) != 0ull) return;
+            const uint32_t word = idx >> 6;
+            const uint64_t bit = UINT64_C(1) << (idx & 63u);
+            if ((visited[word] & bit) != 0ull) return;
             if (pending[idx].state == kA825SchedJobFree) return;
-            visited |= bit;
+            visited[word] |= bit;
             if (sp < kA825SchedMaxPending) {
-                stack[sp++] = idx;
+                stack[sp++] = static_cast<uint8_t>(idx);
             }
         };
 
         pushIdx(rootIdx);
         while (sp > 0u) {
-            const uint32_t idx = stack[--sp];
+            const uint32_t idx = static_cast<uint32_t>(stack[--sp]);
             Tb376fcA825SchedJob &j = pending[idx];
-            if (goal < j.effectiveTier) {
+            const bool loweredTier = (goal < j.effectiveTier);
+            const bool addedFlag = forceFlag && ((j.boostFlags & boostFlag) == 0u);
+            if (loweredTier) {
                 j.effectiveTier = goal;
                 j.boostFlags = static_cast<uint8_t>(j.boostFlags | boostFlag);
                 promoted++;
                 stats.priorityInheritBoosts++;
+            } else if (addedFlag) {
+                j.boostFlags = static_cast<uint8_t>(j.boostFlags | boostFlag);
+                promoted++;
             }
             // 1. Every earlier job on the same (clientId, queueId) FIFO queue
             //    must run before j -> inherit goal priority to eliminate intra-queue PI.
@@ -495,6 +513,26 @@ struct Tb376fcA825Scheduler {
             }
         }
         return promoted;
+    }
+
+    // Timeout escalation for a job that hit kA825SchedHardEscapeMs while blocked
+    // behind older pending same-queue/dep/surface work: propagates Compositor
+    // tier + Deadline boost flag across the entire blocking chain so the earliest
+    // head(s) drain first without breaking FIFO or hazard invariants.
+    uint32_t boostBlockingChainForTimeout(uint32_t jobId, uint64_t nowUs) {
+        (void)nowUs;
+        const int idx = findPendingIdx(jobId);
+        if (idx < 0) return 0u;
+        uint32_t boosted = boostPendingSlotClosure(
+            static_cast<uint32_t>(idx),
+            kA825SchedTierCompositor,
+            kA825SchedBoostDeadline,
+            /*forceFlag=*/true);
+        const uint32_t wf = pending[idx].waitFence;
+        if (wf != 0u) {
+            boosted += boostForFenceWait(wf, kA825SchedTierCompositor);
+        }
+        return boosted;
     }
 
     uint32_t boostJob(uint32_t jobId, uint8_t targetTier, uint8_t boostFlag = kA825SchedBoostDep) {
@@ -592,16 +630,18 @@ struct Tb376fcA825Scheduler {
         // 1) Earlier queued jobs on the same (clientId, queueId) FIFO queue
         // 2) Explicit upstream depJobId chain
         // 3) Earlier queued jobs with a RAW/WAW/WAR hazard on surfaceKey
-        for (uint32_t k = 0u; k < kA825SchedMaxPending; ++k) {
-            if (k == static_cast<uint32_t>(freeIdx) || pending[k].state == kA825SchedJobFree) continue;
-            const Tb376fcA825SchedJob &other = pending[k];
-            if (other.enqueueSeq >= j.enqueueSeq) continue;
-            if (other.clientId == j.clientId && other.queueId == j.queueId) {
-                (void)boostPendingSlotClosure(k, j.effectiveTier, kA825SchedBoostFifo);
-            } else if (j.surfaceKey != 0ull &&
-                       other.surfaceKey == j.surfaceKey &&
-                       (other.surfaceWrite || j.surfaceWrite)) {
-                (void)boostPendingSlotClosure(k, j.effectiveTier, kA825SchedBoostDep);
+        if (totalPend > 1u) {
+            for (uint32_t k = 0u; k < kA825SchedMaxPending; ++k) {
+                if (k == static_cast<uint32_t>(freeIdx) || pending[k].state == kA825SchedJobFree) continue;
+                const Tb376fcA825SchedJob &other = pending[k];
+                if (other.enqueueSeq >= j.enqueueSeq) continue;
+                if (other.clientId == j.clientId && other.queueId == j.queueId) {
+                    (void)boostPendingSlotClosure(k, j.effectiveTier, kA825SchedBoostFifo);
+                } else if (j.surfaceKey != 0ull &&
+                           other.surfaceKey == j.surfaceKey &&
+                           (other.surfaceWrite || j.surfaceWrite)) {
+                    (void)boostPendingSlotClosure(k, j.effectiveTier, kA825SchedBoostDep);
+                }
             }
         }
         if (j.depJobId != 0u) {
@@ -614,10 +654,11 @@ struct Tb376fcA825Scheduler {
 
     uint32_t retireFence(uint32_t observedFence, uint64_t nowUs) {
         (void)nowUs;
-        if (tb376fcA825SchedFenceNewer(observedFence, lastObservedFence)) {
+        if (observedFence != 0u && tb376fcA825SchedFenceNewer(observedFence, lastObservedFence)) {
             lastObservedFence = observedFence;
         }
         const uint32_t obs = lastObservedFence;
+        if (inflightCount == 0u) return 0u;
         uint32_t retired = 0u;
         for (uint32_t i = 0u; i < kA825SchedMaxInflight; ++i) {
             if (inflight[i].active && tb376fcA825SchedFenceReached(obs, inflight[i].fence)) {
@@ -630,45 +671,56 @@ struct Tb376fcA825Scheduler {
         return retired;
     }
 
-    bool isJobDependencyReady(uint32_t idx, uint32_t observedFence) const {
-        const Tb376fcA825SchedJob &j = pending[idx];
-        // 1. Strict per-(clientId, queueId) FIFO head check:
-        //    No earlier queued OR admitted job on the same queue may still be pending.
-        for (uint32_t k = 0u; k < kA825SchedMaxPending; ++k) {
-            if (k == idx || pending[k].state == kA825SchedJobFree) continue;
-            const Tb376fcA825SchedJob &other = pending[k];
-            if (other.clientId == j.clientId &&
-                other.queueId == j.queueId &&
-                other.enqueueSeq < j.enqueueSeq) {
-                return false;
-            }
-        }
-        // 2. Explicit hardware fence wait.
-        if (j.waitFence != 0u && tb376fcA825SchedFenceNeedsWait(observedFence, j.waitFence)) {
+    // Returns true iff pending[idx] MUST NOT be admitted/dispatched yet due to a
+    // strict ordering invariant that even timeout escape cannot violate:
+    //   (a) Any earlier pending[k] (Queued OR Admitted) on the same (clientId, queueId)
+    //   (b) Explicit upstream depJobId still pending (or inflight when depRequiresCompletion)
+    //   (c) Any earlier pending[k] (Queued OR Admitted) with a surfaceKey RAW/WAW/WAR hazard
+    bool hasPendingOrderingDep(uint32_t idx) const {
+        if (idx >= kA825SchedMaxPending || pending[idx].state == kA825SchedJobFree) {
             return false;
         }
-        // 3. Explicit upstream SW job dependency.
-        if (j.depJobId != 0u) {
-            if (findPendingIdx(j.depJobId) >= 0) {
-                return false;
-            }
-            if (j.depRequiresCompletion && isJobInflight(j.depJobId)) {
-                return false;
-            }
-        }
-        // 4. Shared-surface hazard ordering across queues:
-        //    Do not dispatch consumer/writer ahead of an earlier pending producer/consumer
-        //    on the same surfaceKey.
-        if (j.surfaceKey != 0ull) {
+        const Tb376fcA825SchedJob &j = pending[idx];
+        // (a) Strict per-(clientId, queueId) FIFO head check and
+        // (c) Shared-surface RAW/WAW/WAR hazard check across earlier pending jobs.
+        if ((queuedCount + admittedCount) > 1u) {
             for (uint32_t k = 0u; k < kA825SchedMaxPending; ++k) {
                 if (k == idx || pending[k].state == kA825SchedJobFree) continue;
                 const Tb376fcA825SchedJob &other = pending[k];
-                if (other.surfaceKey == j.surfaceKey &&
-                    other.enqueueSeq < j.enqueueSeq &&
+                if (other.enqueueSeq >= j.enqueueSeq) continue;
+                if (other.clientId == j.clientId && other.queueId == j.queueId) {
+                    return true;
+                }
+                if (j.surfaceKey != 0ull &&
+                    other.surfaceKey == j.surfaceKey &&
                     (other.surfaceWrite || j.surfaceWrite)) {
-                    return false;
+                    return true;
                 }
             }
+        }
+        // (b) Explicit upstream SW job dependency.
+        if (j.depJobId != 0u) {
+            if (findPendingIdx(j.depJobId) >= 0) {
+                return true;
+            }
+            if (j.depRequiresCompletion && isJobInflight(j.depJobId)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool isJobDependencyReady(uint32_t idx, uint32_t observedFence) const {
+        if (idx >= kA825SchedMaxPending || pending[idx].state == kA825SchedJobFree) {
+            return false;
+        }
+        if (hasPendingOrderingDep(idx)) {
+            return false;
+        }
+        const Tb376fcA825SchedJob &j = pending[idx];
+        // Explicit hardware fence wait.
+        if (j.waitFence != 0u && tb376fcA825SchedFenceNeedsWait(observedFence, j.waitFence)) {
+            return false;
         }
         return true;
     }
@@ -681,17 +733,21 @@ struct Tb376fcA825Scheduler {
 
     InflightCounts countInflightAndAdmitted(void) const {
         InflightCounts c{ 0u, 0u, 0u };
-        for (uint32_t i = 0u; i < kA825SchedMaxInflight; ++i) {
-            if (!inflight[i].active) continue;
-            c.total++;
-            if (inflight[i].effectiveTier == kA825SchedTierCompositor) c.comp++;
-            else c.nonComp++;
+        if (inflightCount > 0u) {
+            for (uint32_t i = 0u; i < kA825SchedMaxInflight; ++i) {
+                if (!inflight[i].active) continue;
+                c.total++;
+                if (inflight[i].effectiveTier == kA825SchedTierCompositor) c.comp++;
+                else c.nonComp++;
+            }
         }
-        for (uint32_t i = 0u; i < kA825SchedMaxPending; ++i) {
-            if (pending[i].state != kA825SchedJobAdmitted) continue;
-            c.total++;
-            if (pending[i].effectiveTier == kA825SchedTierCompositor) c.comp++;
-            else c.nonComp++;
+        if (admittedCount > 0u) {
+            for (uint32_t i = 0u; i < kA825SchedMaxPending; ++i) {
+                if (pending[i].state != kA825SchedJobAdmitted) continue;
+                c.total++;
+                if (pending[i].effectiveTier == kA825SchedTierCompositor) c.comp++;
+                else c.nonComp++;
+            }
         }
         return c;
     }
@@ -733,7 +789,8 @@ struct Tb376fcA825Scheduler {
         if (outCapBlocked) *outCapBlocked = false;
         if (queuedCount == 0u) return false;
 
-        const uint32_t obs = tb376fcA825SchedFenceNewer(observedFence, lastObservedFence)
+        const uint32_t obs = (observedFence != 0u &&
+                              tb376fcA825SchedFenceNewer(observedFence, lastObservedFence))
             ? observedFence : lastObservedFence;
         const InflightCounts c = countInflightAndAdmitted();
 
@@ -854,14 +911,27 @@ struct Tb376fcA825Scheduler {
         return true;
     }
 
-    // Hard timeout / teardown escape hatch: forces jobId into kAdmitted so a
-    // submit thread can never stall indefinitely if hardware wedges.
-    bool forceAdmitSpecific(uint32_t jobId, uint64_t nowUs) {
+    // Hard timeout escape hatch: may ONLY bypass inflight cap throttling
+    // (canAdmitTier) when no pending ordering dependency exists. NEVER bypasses
+    // same-(clientId, queueId) FIFO, pending depJobId, or surfaceKey hazards.
+    // Respects explicit waitFence unless allowFenceEscape is explicitly set
+    // after a hardware-wedge timeout.
+    bool forceAdmitSpecific(uint32_t jobId, uint64_t nowUs, bool allowFenceEscape = false) {
         const int idx = findPendingIdx(jobId);
         if (idx < 0) return false;
-        if (pending[idx].state == kA825SchedJobAdmitted) return true;
-        if (pending[idx].state != kA825SchedJobQueued) return false;
-        commitAdmitIdx(static_cast<uint32_t>(idx), kA825SchedTierCompositor, nowUs);
+        const uint32_t uidx = static_cast<uint32_t>(idx);
+        if (pending[uidx].state == kA825SchedJobAdmitted) return true;
+        if (pending[uidx].state != kA825SchedJobQueued) return false;
+        if (hasPendingOrderingDep(uidx)) {
+            return false;
+        }
+        const Tb376fcA825SchedJob &j = pending[uidx];
+        if (!allowFenceEscape &&
+            j.waitFence != 0u &&
+            tb376fcA825SchedFenceNeedsWait(lastObservedFence, j.waitFence)) {
+            return false;
+        }
+        commitAdmitIdx(uidx, kA825SchedTierCompositor, nowUs);
         return true;
     }
 

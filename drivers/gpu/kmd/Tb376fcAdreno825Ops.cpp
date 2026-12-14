@@ -39,6 +39,7 @@ struct A825SchedRuntime {
     IOLock *lock;
     volatile uint32_t activeWork;
     volatile uint32_t pendingSnapshot;
+    uint32_t slotWaiters;
     uint32_t clientPrioFg[kV8MaxClients + 1u];
     uint32_t clientPrioBg[kV8MaxClients + 1u];
     uint8_t  clientPrioSet[kV8MaxClients + 1u];
@@ -2216,7 +2217,7 @@ void a825SchedInitMode(uint32_t mode) {
     const uint32_t clamped = (mode > kA825SchedModeStrictTail) ? kA825SchedModeStrictTail : mode;
     IOLockLock(rt->lock);
     rt->sched.initForMode(clamped);
-    __atomic_store_n(&rt->activeWork, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&rt->activeWork, (rt->slotWaiters > 0u) ? 1u : 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&rt->pendingSnapshot, 0u, __ATOMIC_RELEASE);
     IOLockWakeup(rt->lock, &rt->sched, false);
     IOLockUnlock(rt->lock);
@@ -2228,9 +2229,11 @@ void a825SchedNotifyFence(uint32_t observedFence) {
     if (__atomic_load_n(&rt->activeWork, __ATOMIC_ACQUIRE) == 0u) return;
     IOLockLock(rt->lock);
     (void)rt->sched.retireFence(observedFence, a825NowUs());
-    __atomic_store_n(&rt->activeWork, rt->sched.hasWork() ? 1u : 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&rt->activeWork,
+                     (rt->sched.hasWork() || rt->slotWaiters > 0u) ? 1u : 0u,
+                     __ATOMIC_RELEASE);
     __atomic_store_n(&rt->pendingSnapshot, rt->sched.queuedCount, __ATOMIC_RELEASE);
-    if (rt->sched.queuedCount > 0u) {
+    if (rt->sched.queuedCount > 0u || rt->slotWaiters > 0u) {
         IOLockWakeup(rt->lock, &rt->sched, false);
     }
     IOLockUnlock(rt->lock);
@@ -2241,7 +2244,7 @@ void a825SchedResetAndWakeAll(uint32_t observedFence) {
     if (!rt || !rt->lock) return;
     IOLockLock(rt->lock);
     rt->sched.reset(observedFence);
-    __atomic_store_n(&rt->activeWork, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&rt->activeWork, (rt->slotWaiters > 0u) ? 1u : 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&rt->pendingSnapshot, 0u, __ATOMIC_RELEASE);
     IOLockWakeup(rt->lock, &rt->sched, false);
     IOLockUnlock(rt->lock);
@@ -2394,35 +2397,128 @@ int a825SubmitIb1ForClientEx(
         sreq.baseTier = submitTier;
 
         IOLockLock(schedRt->lock);
-        const uint64_t enterUs = a825NowUs();
-        const uint32_t initObs = readFenceFastUnlocked();
-        (void)schedRt->sched.retireFence(initObs, enterUs);
-        if (schedRt->sched.enqueueJob(sreq, enterUs, &schedJobId)) {
+        const uint64_t waitStartUs = a825NowUs();
+        static constexpr uint64_t kSchedEnqueueTimeoutUs =
+            static_cast<uint64_t>(kA825SchedEnqueueTimeoutMs) * 1000ull;
+        static constexpr uint32_t kSchedSlotWakeUs = 1000u;
+        static constexpr uint32_t kSchedEscapeWakeUs = 1000u;
+
+        // Phase 1: Bounded pending-slot acquisition. If all pending slots are
+        // full, wait for markDispatched()/cancelJob() to free a slot rather than
+        // EVER bypassing the scheduler and jumping ahead of queued work.
+        bool enqueued = false;
+        bool slotWaiterRegistered = false;
+        int schedFailRc = 0;
+        uint64_t enterUs = waitStartUs;
+        uint64_t prevPiBoosts = schedRt->sched.stats.priorityInheritBoosts;
+        for (;;) {
+            if (!__atomic_load_n(&gA825.started, __ATOMIC_ACQUIRE)) {
+                schedFailRc = -1;
+                break;
+            }
+            const uint64_t nowUs = a825NowUs();
+            const uint32_t obs = (gA825.gfxBuf.virt && gA825.scratch)
+                ? readFenceFastUnlocked() : schedRt->sched.lastObservedFence;
+            (void)schedRt->sched.retireFence(obs, nowUs);
+            prevPiBoosts = schedRt->sched.stats.priorityInheritBoosts;
+            if (schedRt->sched.enqueueJob(sreq, nowUs, &schedJobId)) {
+                enterUs = nowUs;
+                enqueued = true;
+                break;
+            }
+            if (nowUs > waitStartUs && (nowUs - waitStartUs) >= kSchedEnqueueTimeoutUs) {
+                // Hard backpressure timeout: fail closed -> kIOReturnBusy (-7).
+                schedFailRc = -7;
+                break;
+            }
+            if (!slotWaiterRegistered) {
+                schedRt->slotWaiters++;
+                slotWaiterRegistered = true;
+            }
+            schedWaited = true;
             __atomic_store_n(&schedRt->activeWork, 1u, __ATOMIC_RELEASE);
+            uint64_t dl = 0ull;
+            clock_interval_to_deadline(kSchedSlotWakeUs, kMicrosecondScale, &dl);
+            (void)IOLockSleepDeadline(schedRt->lock, &schedRt->sched, dl, THREAD_UNINT);
+        }
+        if (slotWaiterRegistered && schedRt->slotWaiters > 0u) {
+            schedRt->slotWaiters--;
+        }
+        if (!enqueued) {
+            __atomic_store_n(&schedRt->activeWork,
+                             (schedRt->sched.hasWork() || schedRt->slotWaiters > 0u) ? 1u : 0u,
+                             __ATOMIC_RELEASE);
             __atomic_store_n(&schedRt->pendingSnapshot, schedRt->sched.queuedCount, __ATOMIC_RELEASE);
-            // If compositor/high-prio arrived while lower tiers were waiting, wake
-            // any sleeping threads after we check immediate admission.
-            for (;;) {
-                const uint64_t nowUs = a825NowUs();
-                const uint32_t obs = (__atomic_load_n(&gA825.started, __ATOMIC_ACQUIRE) && gA825.gfxBuf.virt && gA825.scratch)
-                    ? readFenceFastUnlocked() : schedRt->sched.lastObservedFence;
-                if (schedRt->sched.tryAdmitSpecific(schedJobId, obs, nowUs)) {
+            if (schedRt->sched.queuedCount > 0u || schedRt->slotWaiters > 0u) {
+                IOLockWakeup(schedRt->lock, &schedRt->sched, false);
+            }
+            IOLockUnlock(schedRt->lock);
+            return (schedFailRc != 0) ? schedFailRc : -7;
+        }
+
+        // Phase 2: Priority + strict per-queue FIFO admission loop.
+        __atomic_store_n(&schedRt->activeWork, 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&schedRt->pendingSnapshot, schedRt->sched.queuedCount, __ATOMIC_RELEASE);
+        if (schedRt->sched.stats.priorityInheritBoosts > prevPiBoosts) {
+            IOLockWakeup(schedRt->lock, &schedRt->sched, false);
+        }
+        bool admitted = false;
+        int admitFailRc = 0;
+        for (;;) {
+            if (!__atomic_load_n(&gA825.started, __ATOMIC_ACQUIRE)) {
+                (void)schedRt->sched.cancelJob(schedJobId, schedRt->sched.lastObservedFence, a825NowUs());
+                admitFailRc = -1;
+                break;
+            }
+            if (schedRt->sched.findPendingIdx(schedJobId) < 0) {
+                // Purged by concurrent scheduler reset (e.g. GPU recovery);
+                // fail closed cleanly instead of bypassing FIFO or spinning.
+                admitFailRc = -7;
+                break;
+            }
+            const uint64_t nowUs = a825NowUs();
+            const uint32_t obs = (gA825.gfxBuf.virt && gA825.scratch)
+                ? readFenceFastUnlocked() : schedRt->sched.lastObservedFence;
+            if (schedRt->sched.tryAdmitSpecific(schedJobId, obs, nowUs)) {
+                admitted = true;
+                break;
+            }
+            const bool escaped = (nowUs > enterUs) &&
+                                 ((nowUs - enterUs) >= static_cast<uint64_t>(kA825SchedHardEscapeMs) * 1000ull);
+            if (escaped) {
+                if (schedRt->sched.forceAdmitSpecific(schedJobId, nowUs, true)) {
+                    admitted = true;
                     break;
                 }
-                const bool stopped = !__atomic_load_n(&gA825.started, __ATOMIC_ACQUIRE);
-                const bool escaped = (nowUs > enterUs) &&
-                                     ((nowUs - enterUs) >= static_cast<uint64_t>(kA825SchedHardEscapeMs) * 1000ull);
-                if (stopped || escaped) {
-                    (void)schedRt->sched.forceAdmitSpecific(schedJobId, nowUs);
-                    break;
+                // Blocked by an older pending same-queue/dep/surface job:
+                // escalate the blocking chain to Tier 0 + deadline priority,
+                // wake the scheduler once on new boost, and wait in 1 ms steps.
+                const uint32_t boosted = schedRt->sched.boostBlockingChainForTimeout(schedJobId, nowUs);
+                if (boosted > 0u) {
+                    IOLockWakeup(schedRt->lock, &schedRt->sched, false);
                 }
                 schedWaited = true;
-                const uint32_t stepUs = schedRt->sched.nextWakeDelayUs(schedJobId, nowUs);
                 uint64_t dl = 0ull;
-                clock_interval_to_deadline(stepUs, kMicrosecondScale, &dl);
+                clock_interval_to_deadline(kSchedEscapeWakeUs, kMicrosecondScale, &dl);
                 (void)IOLockSleepDeadline(schedRt->lock, &schedRt->sched, dl, THREAD_UNINT);
+                continue;
             }
-            __atomic_store_n(&schedRt->pendingSnapshot, schedRt->sched.queuedCount, __ATOMIC_RELEASE);
+            schedWaited = true;
+            const uint32_t stepUs = schedRt->sched.nextWakeDelayUs(schedJobId, nowUs);
+            uint64_t dl = 0ull;
+            clock_interval_to_deadline(stepUs, kMicrosecondScale, &dl);
+            (void)IOLockSleepDeadline(schedRt->lock, &schedRt->sched, dl, THREAD_UNINT);
+        }
+        __atomic_store_n(&schedRt->activeWork,
+                         (schedRt->sched.hasWork() || schedRt->slotWaiters > 0u) ? 1u : 0u,
+                         __ATOMIC_RELEASE);
+        __atomic_store_n(&schedRt->pendingSnapshot, schedRt->sched.queuedCount, __ATOMIC_RELEASE);
+        if (!admitted) {
+            if (schedRt->sched.queuedCount > 0u || schedRt->slotWaiters > 0u) {
+                IOLockWakeup(schedRt->lock, &schedRt->sched, false);
+            }
+            IOLockUnlock(schedRt->lock);
+            return (admitFailRc != 0) ? admitFailRc : -1;
         }
         IOLockUnlock(schedRt->lock);
     }
@@ -2462,18 +2558,20 @@ int a825SubmitIb1ForClientEx(
     IOLockUnlock(gA825.lock);
 
     if (schedJobId != 0u && schedRt && schedRt->lock) {
-        const uint32_t obsPost = (__atomic_load_n(&gA825.started, __ATOMIC_ACQUIRE) && gA825.gfxBuf.virt && gA825.scratch)
-            ? readFenceFastUnlocked() : 0u;
         const uint64_t postUs = a825NowUs();
         IOLockLock(schedRt->lock);
+        const uint32_t obsPost = (__atomic_load_n(&gA825.started, __ATOMIC_ACQUIRE) && gA825.gfxBuf.virt && gA825.scratch)
+            ? readFenceFastUnlocked() : schedRt->sched.lastObservedFence;
         if (rc == 0) {
             (void)schedRt->sched.markDispatched(schedJobId, *outFence, obsPost, postUs);
         } else {
             (void)schedRt->sched.cancelJob(schedJobId, obsPost, postUs);
         }
-        __atomic_store_n(&schedRt->activeWork, schedRt->sched.hasWork() ? 1u : 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&schedRt->activeWork,
+                         (schedRt->sched.hasWork() || schedRt->slotWaiters > 0u) ? 1u : 0u,
+                         __ATOMIC_RELEASE);
         __atomic_store_n(&schedRt->pendingSnapshot, schedRt->sched.queuedCount, __ATOMIC_RELEASE);
-        if (schedRt->sched.queuedCount > 0u) {
+        if (schedRt->sched.queuedCount > 0u || schedRt->slotWaiters > 0u) {
             IOLockWakeup(schedRt->lock, &schedRt->sched, false);
         }
         IOLockUnlock(schedRt->lock);
