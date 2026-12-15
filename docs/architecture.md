@@ -141,26 +141,31 @@ Enforced automatically by `tools/build.py` and `tools/pack.py` on every build:
     Gen8.6.0 multi-RB preemption's `24.6–49.2 MiB` context-record overhead),
     stair-steps warm GPU thermal caps smoothly across `OPP 8 (937 MHz)` ->
     `OPP 7 (873 MHz)` -> `OPP 6 (763 MHz)` -> `OPP 5 (688 MHz)` while keeping
-    the `>= 83 C` `OPP 3` hard thermal rail intact, and marks DPU-scanned
+    the `>= 79 C` `OPP 3` daily thermal cap intact, and marks DPU-scanned
     buffers via `tb376fc_a825_mark_dpu_scanout_llcc_pa` so LLCC-coherent
-    scanout surfaces bypass redundant `0x7102` CPU cache-clean flushes (`-99%`
-    flush traffic: `289.4 GiB -> ~1.2–1.6 GiB/run`).
+    scanout surfaces bypass redundant `0x7102` CPU cache-clean flushes (`-98.2%`
+    flush traffic: `289.4 GiB -> 5.2 GiB` / 3 runs).
   - `NativeAdrenoPool` scrubs freed GPU pages on a utility-priority (`pri=20`)
     touch-deferred worker (`500 ms` post-touch grace, `128 MiB` emergency
     watermark) so background zeroing never preempts `backboardd` during active
     gestures.
   - Userspace rendering routes through `NativeAdrenoMetal`
-    (`patches/adreno-metal/0001..0018`: RB0-ordered sync policy, prod Mach-trap
+    (`patches/adreno-metal/0001..0022`: RB0-ordered sync policy, prod Mach-trap
     scrub, `128`-slot / `288 MiB` RenderServer held-import hit fast path,
     deferred `nmb_buffer_imported_alias` FFI in `flushSurfacesTb()`, zero-ARC
-    `@package _commandBuffer` + 256-slot `OwnMemo`, encoder hot-path dedup,
-    Rust dependency batching, async RenderServer encoding default, explicit
-    MSAA resolve guard, and `KERN_DENIED` fallback) and Mesa Freedreno Turnip
-    (`patches/turnip/0001..0006`: `tum=n` NoBin GMEM policy, A825 `AVOID_CCU`
-    Depth-CCU overlap clamp [`992 KiB`] + O(1) tiling reuse, `StoreDontCare`,
-    `TILE6_3+UBWC 5.0`, FP16 + vector
-    fragment-output lowering, single-reap monotonic FIFO fence pruning, and
-    mode-aware BO cache).
+    `@package _commandBuffer` + 512-slot inline `TbMetalOwnerTable`,
+    `_tbPurgeFixed`, 16-slot TLS encoder magazine, busy-coalescing
+    `encodeFlush()`, encoder hot-path dedup, Rust dependency batching, async
+    RenderServer encoding default, explicit MSAA resolve guard, and
+    `KERN_DENIED` fallback) and Mesa Freedreno Turnip
+    (`patches/turnip/0001..0011`: `tum=n` NoBin GMEM policy, exact-height
+    linear RT GMEM + predicated A8xx hybrid interior-row `BLIT_EVENT` + 1.5x
+    linear SYSMEM RMW bandwidth weighting, fragment-hash autotune prior table,
+    A825 `AVOID_CCU` Depth-CCU overlap clamp [`992 KiB`] + 8-entry tiling
+    cache, lazy `patchpoints_ctx` & dynamic input-attachment draw states,
+    `StoreDontCare`, `TILE6_3+UBWC 5.0`, FP16 + vector fragment-output
+    lowering, single-reap monotonic FIFO fence pruning, and mode-aware BO
+    cache).
   - Internal Dual-DSI panel (`3504x2190`) runs adaptive 60/120 Hz ProMotion
     with post-latch `60/30 -> 120 Hz` boost stepping and lock-free finger-down
     touch/stylus wakeup (preventing continuous `tb376fc-dpu-early=1` 60 Hz ramp
@@ -197,9 +202,9 @@ Enforced automatically by `tools/build.py` and `tools/pack.py` on every build:
     tier, `2323 MHz` cold turbo tier) with warm-band `0x83` `migrationMask`
     Eff-core avoidance (`93.2%` compositor A720-Big residency, `2.2–3.0%` Eff
     leakage), touch-to-EPSS/GPU fast-path ramp, and decoupled GPU thermal
-    stair-step (`OPP 8 -> 7 -> 6 -> 5`, hard `OPP 3` at `>= 83 C`) holds
-    steady-state thermals at `75–79 C` (`<= 85 C` target) across sustained
-    10-minute 120 Hz operation.
+    stair-step (`OPP 8 -> 7 -> 6 -> 5`, daily `OPP 3` cap at `>= 79 C`) holds
+    steady-state thermals around `74–76 C` across sustained 15-minute 120 Hz
+    operation.
 - **Video Decode, Camera, Audio, Connectivity & Diagnostic Telemetry**:
   - **Iris 3.3 VPU & `VideoToolbox`**: `VIDEO_CC_PLL0` Lucid Evo `576 MHz`
     clock lock, dynamic Iris 3.3 scratch sizing (`10–96 MiB`), `HFI_PROP_CROP_OFFSETS`
@@ -228,7 +233,7 @@ Enforced automatically by `tools/build.py` and `tools/pack.py` on every build:
     SCO/SMP/ACL/HID and USB-C dock xHCI/UCSI/DP transitions are hardened for
     clean hotplug and S2Idle recovery.
   - **Opt-In Diagnostic PerfTrace (`PRF1`)**: `drivers/common/Tb376fcPerfTrace.{h,c}`
-    provides a lock-free 2 MiB (`65,536 x 32 B`) binary trace ring allocated
+    provides a lock-free 8 MiB (`262,144 x 32 B`) binary trace ring allocated
     lazily only when diagnostic `tb376fc-perf-trace=1` is passed (0 RAM and a
     single relaxed atomic load when disabled, explicitly rejected by
     `tools/pack.py --mode prod`), pulled over USB debug commands `0x8E`/`0x8F`

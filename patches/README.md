@@ -62,8 +62,8 @@ Apply cumulatively in `patches/xnu/series` order (`patch -p1 --fuzz=0`) on top o
 
 ---
 
-## `patches/adreno-metal/` (18 patches)
-Apply in `patches/adreno-metal/series` order (`patch -p1 --fuzz=0`) on top of `UniXNU` `drivers/AdrenoMetal`, paired with `drivers/gpu/metal/{Tb376fcIos27MetalShim.mm,Tb376fcLockScreenClockFix.h,Tb376fcExternalWallpaperFix.h,Tb376fcMetalSyncPolicy.h}`. (Patches `0007`, `0009`, `0010`, `0011`, `0013`, `0015`, `0016`, and `0018` modify `drivers/AdrenoMetal/bridge/` and `shaders/scanout_convert.ll` and must also be applied when rebuilding `libNativeMetalBridge_pac.a`.)
+## `patches/adreno-metal/` (22 patches)
+Apply in `patches/adreno-metal/series` order (`patch -p1 --fuzz=0`) on top of `UniXNU` `drivers/AdrenoMetal`, paired with `drivers/gpu/metal/{Tb376fcIos27MetalShim.mm,Tb376fcLockScreenClockFix.h,Tb376fcExternalWallpaperFix.h,Tb376fcMetalSyncPolicy.h,Tb376fcMetalPerfTrace.h,Tb376fcMetalHotPath.h,Tb376fcBackdropOpt.h,Tb376fcTurnipCcOptPolicy.h}`. (Patches `0007`, `0009`, `0010`, `0011`, `0013`, `0015`, `0016`, and `0018` modify `drivers/AdrenoMetal/bridge/` and `shaders/scanout_convert.ll` and must also be applied when rebuilding `libNativeMetalBridge_pac.a`.)
 
 | Patch | Description |
 |---|---|
@@ -85,10 +85,14 @@ Apply in `patches/adreno-metal/series` order (`patch -p1 --fuzz=0`) on top of `U
 | `patches/adreno-metal/0016-bridge-ycbcr-render-target-attachment.patch` | Allow render-pass color attachment on YCbCr RGBA backing textures in `NativeMetalBridge`, eliminating `cameracaptured` Metal render-pass refusals during live capture |
 | `patches/adreno-metal/0017-metal-sync-policy-and-telemetry.patch` | Pure-C++ `Tb376fcMetalSyncPolicy.h` `waitUntilScheduled` sync classifier, RenderServer scanout seed-bump skip, cacheable-surface seed-skip & post-GPU seed advance, `didModifyRange:` sub-range D-cache cleaning, `NBBuffer` atomic cache-kind tracking, and `diagOn()`-gated WUS diagnostic counters |
 | `patches/adreno-metal/0018-encoder-hot-path-dedup-and-dep-batching.patch` | Per-encoder `TbMetalEncoderBindCache` resource/state dedup, `encodeLaterPinned` trivially-destructible compute/render closures, `skipDraw`/`endEncoding` fast paths, pass-level `endEncoding` + 48-entry `EncodeBatch` flush with default RenderServer async encoding (`m2v-inline-encode=1` rollback), bounded Mach RT adoption retry, Rust `EncoderDepCache` + `FastU64Hasher` + single-lock `live()` dependency batching, and frontend hot-path Mach-trap/ARC scrub (gated `NBCost::now()`/`threadCpuUs()`/`traceNote()`, `128`-entry / `288 MiB` RenderServer `gHeldImports` cap with fast hits and 75% watermark throttle, deferred `nmb_buffer_imported_alias()` in `flushSurfacesTb()`, `@package _commandBuffer`, `256`-slot `OwnMemo`, and pre-`isKindOfClass:` state dedup) |
+| `patches/adreno-metal/0019-perf-trace-userspace-events.patch` | Opt-in zero-prod-overhead `0x7104` userspace `PRF1` tracing with sticky Lean (`PRFL`) pause, per-CB `EncodeThread` `THREAD_EXTENDED_INFO` vs wall/preemption CPU accounting, and TLS CommandBuffer ID handoff to Turnip |
+| `patches/adreno-metal/0020-compositor-encode-pipelining-and-hot-path.patch` | Compositor offscreen CB encode pipelining, burst `EncodeThread` drain, lock-free cleaned-seed fast-skip, and opt-in `tb376fc-backdrop-opt` hook (default `0`) |
+| `patches/adreno-metal/0021-autotune-bandwidth-and-exact-height-gmem.patch` | Default `TU_AUTOTUNE_ALGO=bandwidth` (`tu-autotune=1` legacy rollback) and coupled `TU_EXPLICIT_LINEAR_EXACT_HEIGHT_RT_GMEM=1` enablement alongside `TU_EXPLICIT_LINEAR_EXACT_HEIGHT_RT=1` with zero new boot-args |
+| `patches/adreno-metal/0022-cpu-hotpath-own-defer-and-flush-coalesce.patch` | Lifetime-immutable `_tbPurgeFixed` purge-hold skip, 512-slot inline `TbMetalOwnerTable` + deferred `nmb_command_buffer_keep`, 16-slot TLS encoder magazine + bitmask `_bindCache` reset, 2-slot MRU `EncodeBatch::pin()`, `RenderPassLayout` ivar fast-read, and busy-coalescing `encodeFlush()` |
 
 ---
 
-## `patches/turnip/` (6 patches)
+## `patches/turnip/` (11 patches)
 Apply in `patches/turnip/series` order (`patch -p1 --fuzz=0`) on top of Mesa A8xx Turnip (`src/freedreno/vulkan/`).
 
 | Patch | Description |
@@ -99,6 +103,11 @@ Apply in `patches/turnip/series` order (`patch -p1 --fuzz=0`) on top of Mesa A8x
 | `patches/turnip/0004-gmem-nobin-and-scissor-tile-culling.patch` | GMEM-NoBin fallback and scissor-tile culling geometry |
 | `patches/turnip/0005-gmem-store-dontcare-and-nobin-policy.patch` | Deferred `StoreDontCare` demotion (`tu_darwin_set_renderpass_store_dontcare`), NoBin tile-reexecution GMEM/SYSMEM autotune policy, O(1) single-attachment GMEM config, Adreno 825 `AVOID_CCU` Depth-CCU clamp + O(1) tiling reuse + NoBin VSC pipe skip, and always-on lock-free render-pass cost telemetry (`tu_render_pass_cost_stats`) |
 | `patches/turnip/0006-a825-fp16-and-bo-cache-tuning.patch` | Mode-aware `backboardd` BO cache (`256 MiB / 5s` GMEM, `192 MiB / 3s` SYSMEM, `24 MiB / 1s` clients) and cache-UUID-isolated Adreno 825 FP16 FTZ relaxation + vector fragment-output `mediump` lowering (`tu_nir_lower_mediump_vec_frag_outputs`, `tu_darwin_shader_tuning_mask`) |
+| `patches/turnip/0007-perf-trace-render-pass-stats.patch` | Batched per-CB `RENDER_PASS_STATS`, opt-in 19.2 MHz hardware `RENDER_PASS_GPU_SPAN` V2 with per-pass flags, post-submit causal `EVT_METAL_CB_FENCE_BIND`, static IR3 `EVT_SHADER_META` V2, and sticky Lean (`PRFL`) pause |
+| `patches/turnip/0008-a825-cc-multitask-execution-opt.patch` | Fragment-shader-hash + draw-bandwidth keyed 256-slot autotune prior table, ABI-locked UCHE dirty tracking, A8xx WFI/CCU-clean elision, steady-state `ZPASS_DONE` throttle, and GMEM-NoBin clear-only tile fast path |
+| `patches/turnip/0009-explicit-linear-exact-height.patch` | Exact-height linear RT GMEM (`2190 % 4 == 2` `Form::InPlace` zero-`OverCopy`) with predicated A8xx interior-row `BLIT_EVENT_LOAD/STORE`, Color CCU invalidation after GMEM stores, A8xx `load_3d_blit` WFI, and native `tu7_generic_clear_attachment` GMEM clears |
+| `patches/turnip/0010-autotune-bandwidth-and-small-rp.patch` | 1.5x linear non-UBWC SYSMEM RMW bandwidth weighting and large linear/no-load small-render-pass autotune relaxation |
+| `patches/turnip/0011-cpu-hotpath-lazy-ralloc-and-tiling-cache.patch` | Lazy `patchpoints_ctx` ralloc, 8-entry tiling config cache, deferred single-layout GMEM setup, lazy dynamic input-attachment draw states, redundant-bind fast path with dynamic-state restore, and per-CB render-pass stats batching |
 
 ---
 

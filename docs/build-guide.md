@@ -95,7 +95,7 @@ two external directories to `tools/pack.py`:
 ### Step 1: Run All Host Unit Tests & Hygiene Gates
 
 ```bash
-# Run all 77 targets (58 ASan+UBSan suites, 10 header checks, 9 hygiene/tooling/packaging checks)
+# Run all 85 targets (64 ASan+UBSan suites, 11 header checks, 10 hygiene/tooling/packaging checks)
 python3 -B tools/test.py
 
 # Filter by subsystem if iterating on one driver area
@@ -145,7 +145,7 @@ python3 -B tools/build_gpu_addon.py \
 `tools/build_gpu_addon.py` runs the 25-suite host ASan+UBSan GPU addon test
 suite, audits `--bridge-archive` (`OUTLINED_FUNCTION=0`, 0 raw PAC callback
 undefs, and required Rust bridge patch markers), applies
-`patches/adreno-metal/0001..0018` and `patches/turnip/0001..0006` at
+`patches/adreno-metal/0001..0022` and `patches/turnip/0001..0011` at
 `--fuzz=0`, runs `rust-pac-rewrite.py` and asserts `raw_blr=0` and
 `quartzcore_linked=False`, signs both Mach-O binaries with 4 KiB pages (with
 full page- and special-slot SHA-256 verification), transparently unwraps DER
@@ -208,7 +208,7 @@ python3 -B tools/pack.py \
 #### Diagnostic Performance Profiling (`tools/perf/`, Verify-Only)
 
 When booting a `--mode verify` image with `--extra tb376fc-perf-trace=1`, the
-kernel lazily allocates the 2 MiB `PRF1` trace ring (`0 B` allocated when unset
+kernel lazily allocates the 8 MiB `PRF1` trace ring (`0 B` allocated when unset
 or `0`, and forbidden in `--mode prod`). Traces can be pulled over the USB debug
 endpoint (`0x8E`/`0x8F`) and analyzed offline:
 
@@ -236,7 +236,7 @@ python3 -B tools/perf/compare_ab_runs.py \
 
 | Gate | Enforced By | Requirement |
 |---|---|---|
-| Host unit tests | `tools/test.py` | 77/77 PASS (58 ASan+UBSan suites, 10 header checks, 9 hygiene/pack/codesign/guard/metallib/VPU-pack/trace-tooling checks, including `usb_perf_client` & `compare_ab_runs` self-tests) |
+| Host unit tests | `tools/test.py` | 85/85 PASS (64 ASan+UBSan suites, 11 header checks, 10 hygiene/pack/codesign/guard/metallib/VPU-pack/trace-tooling checks, including `usb_perf_client`, `compare_ab_runs` & `test_perf_tools`) |
 | Repository hygiene | `tools/check_hygiene.py` | 0 binary blobs, 0 privacy/path/serial leaks, 0 non-release tag filenames |
 | Kernel safety | `tools/build.py` | 0 FP/SIMD, 0 `dc zva`, 0 stack-chk, 0 `__mod_init_func`, `-Wall -Wextra -Werror` |
 | GPU KMD WC safety | `tools/pack.py` | 0 `_bzero`/`_memset`/`_memcpy`/`_memmove`/`_bcopy` imports in `libtb376fc_gpu_kmd.a` |

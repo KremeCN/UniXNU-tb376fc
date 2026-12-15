@@ -14,15 +14,15 @@ This directory contains the freestanding XNU kernel mode driver (`AGXAccelerator
 - **120 Hz GPU DCVS, GMU HFI/IFPC & Multi-Tier Thermal Ladder (`Tb376fcAdreno825GmuHfi.cpp`, `Tb376fcAdreno825Ifpc.h`)**:
   - GMU HFI transport, staged GX IFPC, guarded `OOB_GPU` release (`0x1f994`), Gen8.6.0 `pwrup_reglist`, Mode 2 HFI `opp=0 / bwIdx=0` S2Idle CX slumber & warm-wake restore, and camera-active compositor pacing.
   - Always-on 120 Hz (`8333 us` budget) interactive DCVS responsiveness policy: `2200 / 3200 / 5400 us` OPP `8 / 10 / 11` thresholds, multi-submit rolling frame-busy accumulation (`recentGpuSumUs`), immediate cool active-touch OPP 10 (`1100 MHz`, `BW 11`) floor with `250 ms` post-lift inertia (and OPP 8 floor in fallback governor), `1000 ms` active anti-oscillation hold, steady warm `BW 11` hold (preventing `BW 11 <-> BW 7` HFI vote storms), exact thermal OPP ceiling packing in `gA825.thermalCapped[31:24]` (`+0 B __DATA`) for zero-spam submit/IRQ wake gating, and unconditional `>= 500 ms` idle cool-down + S2Idle park.
-  - Multi-tier decoupled CPU/GPU thermal ladder using shared `kA825OppTable[12]` hardware OPP entries (`< 85 C` hard safety envelope, `>= 2.0 C` hysteresis on every step):
-    - CPU turbo block: `72.0 C` CPU / `76.0 C` pkg (`78.0 C` during boot turbo), clear `66.0 C` / `70.0 C`.
-    - CPU soft cap (`<= t1`): `80.0 C` / clear `75.0 C`; decoupled `cpuSevere` at `83.0 C` / clear `78.0 C`.
-    - GPU OPP 11 (`1150 MHz`, `vlvl 0x1b0`, `BW 11`) `< 74.0 C` GPU & `< 80.0 C` pkg; OPP 10 (`1100 MHz`, `vlvl 0x1a0`, `BW 11`) `< 78.0 C` GPU & `< 82.0 C` pkg.
-    - GPU Tier 1 (`<= OPP 8`, `937 MHz`, `vlvl 0x180`, `BW 11`): `78.0 C` / clear `75.0 C`.
-    - GPU Tier 1b (`<= OPP 7`, `873 MHz`, `vlvl 0x140`, `BW 11`): `79.5 C` / clear `77.0 C` (`79.0 C` under `cpuSevere`).
-    - GPU Tier 2 (`<= OPP 6`, `763 MHz`, `vlvl 0x100`, `BW 11` heavy / `BW 7` sustained light): `81.0 C` / clear `78.5 C` (`80.5 C` under `cpuSevere`).
-    - GPU Tier 2b (`<= OPP 5`, `688 MHz`, `vlvl 0x0e0`, `BW 11` pre-severe cushion): `82.5 C` / clear `80.0 C` (`82.0 C` under `cpuSevere`).
-    - Hard `< 85 C` severe safety cap (`gpuSevere`: `<= OPP 3`, `510 MHz`, `vlvl 0x080`, `BW 6`, CPU `<= t1`): `83.0 C` / clear `78.0 C`.
+  - Multi-tier decoupled CPU/GPU thermal ladder using shared `kA825OppTable[12]` hardware OPP entries (daily `79 C` cap, `>= 2.5 C` hysteresis on every step):
+    - CPU turbo block: `66.0 C` CPU / `70.0 C` pkg (`74.0 C` during boot turbo), clear `61.0 C` / `65.0 C`.
+    - CPU soft cap (`<= t1`): `75.0 C` / clear `70.0 C`; decoupled `cpuSevere` at `79.0 C` / clear `74.0 C`.
+    - GPU OPP 11 (`1150 MHz`, `vlvl 0x1b0`, `BW 11`) `< 69.0 C` GPU & `< 75.0 C` pkg; OPP 10 (`1100 MHz`, `vlvl 0x1a0`, `BW 11`) `< 73.0 C` GPU & `< 77.0 C` pkg.
+    - GPU Tier 1 (`<= OPP 8`, `937 MHz`, `vlvl 0x180`, `BW 11`): `73.0 C` / clear `70.0 C`.
+    - GPU Tier 1b (`<= OPP 7`, `873 MHz`, `vlvl 0x140`, `BW 11`): `74.5 C` / clear `72.0 C` (`74.0 C` under `cpuSevere`).
+    - GPU Tier 2 (`<= OPP 6`, `763 MHz`, `vlvl 0x100`, `BW 11` heavy / `BW 7` sustained light): `76.0 C` / clear `73.5 C` (`75.5 C` under `cpuSevere`).
+    - GPU Tier 2b (`<= OPP 5`, `688 MHz`, `vlvl 0x0e0`, `BW 11` pre-severe cushion): `77.5 C` / clear `75.0 C` (`77.0 C` under `cpuSevere`).
+    - Daily severe safety cap (`gpuSevere`: `<= OPP 3`, `510 MHz`, `vlvl 0x080`, `BW 6`, CPU `<= t1`): `79.0 C` / clear `74.0 C`.
 - **Scanout Bridge & Utility-Priority Touch-Deferred GPU Pool (`Tb376fcAdreno825ScanoutBridge.cpp`, `Tb376fcAdreno825ZapScanout.cpp`, `NativeAdrenoPool.{h,cpp}`)**:
   - Direct-scanout fence/surface bridge and zero-initialized cross-PID-safe GPU memory pool (`NativeAdrenoPoolAllocateForOwner` unconditionally zeroes any un-scrubbed page on demand).
   - Background pool scrubber (`a825PoolScrubberEntry`) runs at XNU `BASEPRI_UTILITY` (`pri=20`, `TH_BUCKET_SHARE_UT`) via `kernel_thread_start_priority` so it never preempts foreground UI (`46-47`) or default user threads (`31`).
@@ -35,14 +35,16 @@ This directory contains the freestanding XNU kernel mode driver (`AGXAccelerator
   - `Tb376fcMetalSyncPolicy.h`: Pure-C++ RB0-ordered `waitUntilScheduled` sync classifier used by Metal patch `0017`.
   - `Tb376fcLockScreenClockFix.h`: Landscape/portrait adaptive Lock Screen clock normalization across `SpringBoard`, `PosterKit`, and `PosterBoard`.
   - `Tb376fcExternalWallpaperFix.h`: `PaperBoardUI` external display faux-scene snapshot retry fix for `SpringBoard` (`_isSnapshotting` scheduling deadlock recovery).
-  - `test_gpu_addon.cpp`: 25-suite host ASan+UBSan verifier covering AdrenoMetal patches (`0001..0018`), Turnip patches (`0001..0006`), `metal2vulkan` coherent fallback, Lock Screen / `PosterBoard` clock math, WindowServer assembly scaling, external wallpaper retries, Metal sync policy, and encoder bind-cache dedup.
-- **Metal Bridge & Frontend Tuning (`patches/adreno-metal/0017..0018`)**:
+  - `test_gpu_addon.cpp`: 25-suite host ASan+UBSan verifier covering AdrenoMetal patches (`0001..0022`), Turnip patches (`0001..0011`), `metal2vulkan` coherent fallback, Lock Screen / `PosterBoard` clock math, WindowServer assembly scaling, external wallpaper retries, Metal sync policy, and encoder bind-cache dedup (paired with `test_metal_perf_trace`, `test_metal_hot_path`, `test_backdrop_opt`, `test_turnip_cc_opt`, and `test_turnip_exact_height`).
+- **Metal Bridge & Frontend Tuning (`patches/adreno-metal/0017..0022`)**:
   - `0017`: RB0-ordered `waitUntilScheduled` sync policy (`Tb376fcMetalSyncPolicy.h`), RenderServer scanout seed-bump skip, cacheable-surface seed-skip & post-GPU seed advance, `didModifyRange:` sub-range D-cache cleaning, and atomic `NBBuffer` cache-kind tracking.
   - `0018`: Per-encoder `TbMetalEncoderBindCache` resource/state dedup, trivially-destructible `encodeLaterPinned` closures, `skipDraw`/`endEncoding` fast paths, 48-entry pass-level `EncodeBatch` flush with async RenderServer encoding enabled by default (`m2v-inline-encode=1` rollback), bounded Mach RT adoption retry, Rust `EncoderDepCache` + `FastU64Hasher` + single-lock dependency batching, and frontend hot-path Mach-trap / ARC scrub (journal/trace/diag gating on `NBCost::now()`/`threadCpuUs()`/`traceNote()`, `128`-entry / `288 MiB` RenderServer `gHeldImports` cap with fast cache hits and 75% watermark trim throttling via `tbMetalShouldTrimHeldImports()`, deferred `nmb_buffer_imported_alias()` FFI in `flushSurfacesTb()`, `@package NBEncoder->_commandBuffer`, `256`-slot `OwnMemo`, and pre-`isKindOfClass:` state dedup).
-- **Turnip A825 Policy, CCU/Reap & Compiler Tuning (`patches/turnip/0002, 0005..0006`)**:
+  - `0019..0022`: Zero-prod-overhead opt-in `0x7104` userspace `PRF1` trace with sticky Lean (`PRFL`) pause and per-CB `EncodeThread` CPU accounting (`0019`); compositor offscreen CB pipelining and burst `EncodeThread` drain (`0020`); default `TU_AUTOTUNE_ALGO=bandwidth` + coupled exact-height linear RT GMEM enablement (`0021`); lifetime-immutable `_tbPurgeFixed`, 512-slot inline `TbMetalOwnerTable` + deferred `keep`, 16-slot TLS encoder magazine, 2-slot MRU `EncodeBatch::pin()`, `RenderPassLayout` ivar fast-read, and busy-coalescing `encodeFlush()` (`0022`).
+- **Turnip A825 Policy, CCU/Reap, Exact-Height GMEM & CPU Hot-Path (`patches/turnip/0002, 0005..0011`)**:
   - `0002`: Adreno 825 hardware parameters, SMMU alignment hardening, single-reap `darwin_bo_finish()`, and wrap-safe 32-bit monotonic FIFO fence pruning in `darwin_reap_locked()`.
   - `0005`: Deferred `StoreDontCare` demotion (`tu_darwin_set_renderpass_store_dontcare`), NoBin tile-reexecution GMEM/SYSMEM autotune policy (`tu_gmem_policy.h`), O(1) single-attachment GMEM config, Adreno 825 `TU_GMEM_LAYOUT_AVOID_CCU` Depth-CCU clamp (`<= 992 KiB` via `tu_gmem_policy_layout_gmem_size()`), O(1) `FULL` -> `AVOID_CCU` tiling reuse, NoBin 32-pipe VSC setup skip, and always-on lock-free render-pass telemetry (`tu_render_pass_cost_stats`).
   - `0006`: Mode-aware `backboardd` BO cache (`256 MiB / 5s` GMEM, `192 MiB / 3s` SYSMEM, `24 MiB / 1s` clients) and cache-UUID-isolated Adreno 825 FP16 FTZ relaxation + vector fragment-output `mediump` lowering (`tu_nir_lower_mediump_vec_frag_outputs`, `tu_darwin_shader_tuning_mask`).
+  - `0007..0011`: Batched per-CB `RENDER_PASS_STATS`, 19.2 MHz `RENDER_PASS_GPU_SPAN` V2, causal `EVT_METAL_CB_FENCE_BIND` & static IR3 `EVT_SHADER_META` (`0007`); fragment-hash + draw-BW 256-slot autotune prior table, UCHE dirty tracking, A8xx WFI/CCU-clean elision & clear-only tile fast path (`0008`); exact-height linear RT GMEM with predicated A8xx interior-row `BLIT_EVENT_LOAD/STORE`, Color CCU invalidation after GMEM stores, A8xx `load_3d_blit` WFI & native `tu7_generic_clear_attachment` GMEM clears (`0009`); 1.5x linear SYSMEM RMW bandwidth weighting (`0010`); lazy `patchpoints_ctx`, 8-entry tiling cache, lazy dynamic input-attachment draw states & redundant-bind fast path (`0011`).
 
 ## Gen8.6.0 Architecture Defaults (`tum=n` & Single-RB SW Scheduling)
 
@@ -59,7 +61,7 @@ This directory contains the freestanding XNU kernel mode driver (`AGXAccelerator
 
 ## Host ASan + UBSan Unit Tests
 
-Run all 9 GPU suites directly via the unified test runner:
+Run all 14 GPU suites directly via the unified test runner:
 
 ```bash
 python3 -B tools/test.py --suite gpu
