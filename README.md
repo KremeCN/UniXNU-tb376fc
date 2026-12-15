@@ -46,17 +46,19 @@ UniXNU checkout, Mesa checkout, iOS SDK, and user-supplied stock/device assets.
     `128`-slot / `288 MiB` RenderServer held-import fast path, deferred
     alias-VA FFI, zero-ARC `@package _commandBuffer` + 512-slot inline
     `TbMetalOwnerTable` + lifetime-immutable `_tbPurgeFixed`, 16-slot TLS
-    encoder magazine, busy-coalescing `encodeFlush()`, encoder hot-path dedup,
-    Rust dependency batching, and async RenderServer encoding default) and
-    Mesa Freedreno Turnip (`patches/turnip/0001..0011`, with NoBin GMEM
-    policy, exact-height linear RT GMEM + predicated A8xx hybrid interior-row
-    `BLIT_EVENT` + 1.5x linear SYSMEM RMW bandwidth weighting, fragment-hash
-    autotune prior table, A825 `AVOID_CCU` Depth-CCU clamp [`992 KiB`] +
-    8-entry tiling cache, lazy `patchpoints_ctx` & dynamic input-attachment
-    draw states, `StoreDontCare`, `TILE6_3+UBWC 5.0`, FP16 + vector
-    fragment-output lowering, single-reap monotonic FIFO fence pruning, and
-    mode-aware BO cache) built by `tools/build_gpu_addon.py` with 4K Mach-O
-    signing and 2x bit-exact determinism verification.
+    encoder magazine, busy-coalescing `encodeFlush()` with per-CB
+    `os_unfair_lock`-ordered cross-thread `EncodeBatch` handoff, encoder
+    hot-path dedup, Rust dependency batching, and async RenderServer encoding
+    default) and Mesa Freedreno Turnip (`patches/turnip/0001..0011`, with NoBin
+    GMEM policy, exact-height linear RT GMEM + predicated A8xx hybrid
+    interior-row `BLIT_EVENT` + CCU-invalidation/WFI/native-clear hardening +
+    1.5x linear SYSMEM RMW bandwidth weighting, fragment-hash autotune prior
+    table, A825 `AVOID_CCU` Depth-CCU clamp [`992 KiB`] + 8-entry tiling cache,
+    lazy `patchpoints_ctx` & dynamic input-attachment draw states,
+    `StoreDontCare`, `TILE6_3+UBWC 5.0`, FP16 + vector fragment-output lowering,
+    single-reap monotonic FIFO fence pruning, and mode-aware BO cache) built by
+    `tools/build_gpu_addon.py` with 4K Mach-O signing and 2x bit-exact
+    determinism verification.
   - `UVCAssistant` (`CMIOExtensionProvider`, 12x faster Adreno 825 Metal GPU ISP
     demosaic for `420v` and `420f`, rear 4K `3840x2160` + BT.709 color metadata
     + GT9772 VCM CAF, OOM-safe live format switching, reproducible AIR64
@@ -69,20 +71,22 @@ UniXNU checkout, Mesa checkout, iOS SDK, and user-supplied stock/device assets.
     `6.44 ms/frame` [`~155 FPS`], `1920x1080` Main CABAC with exact display
     crop [`23.45 ms`], 8-bit Main HEVC [`9.81 ms`], 0 leaks, 0 SMMU faults).
 - **Verified 120 Hz smoothness & reliability**:
-  - Counterbalanced 3x `AB/BA/AB` native `3504x2190` profiling (`DPU_LATCH`,
-    `0` dropped events, untouched daily `79 C` thermal ladder) records
-    **`78.55` 4-Scene Pooled Active-Gesture FPS** (`P99 58.28 ms`, Overall Raw
-    `79.80 FPS` / `P99 50.03 ms`, `HOME_SWIPE 103.95`, `CONTROL_CENTER 49.08`,
-    `TODAY_VIEW 55.67`, `MULTITASK_SWITCH 87.56`, verified `Preferences.app`
-    `VERTICAL_SCROLL 89.01`), sustained across a matched 10x (~15-minute)
-    thermal soak (`77.50` steady-state 4-Scene AG FPS, `+11.5%` vs baseline,
-    `CONTROL_CENTER 54.70 AG FPS` / `P99 41.67 ms`, `gpu_exec P99 -31.7%`,
-    `kmd_queue_wait P99 -40.1%`, `0` hangs, `0` SMMU faults), `backboardd`
-    A720-Big residency **`85.5-92.0%`**, `0x7102` CPU cache-flush traffic
-    **`-98.2%`**, instant first-touch `60 -> 120 Hz` ProMotion ramp
+  - Final post-hardening counterbalanced 3x `AB/BA/AB` native `3504x2190`
+    profiling (`33.3 C` cold-matched, `DPU_LATCH`, `0` dropped events, `100.00%`
+    causal CB<->Fence, untouched daily `79 C` thermal ladder) sweeps **9/9**
+    runs (`66.58 -> 71.16` 4-Scene Pooled AG FPS [`+6.9%`], Lean `gpu_exec`
+    Mean/P99 `-28.3%/-17.3%`, `kmd_queue_wait` P99 `-34.4%`, causal
+    `touch_to_latch` P50 `-2.14 ms`; Full `5/5` named scenarios `OK`,
+    `metal_encode_cpu` P99 `-29.7%`, `metal_queue_wait` P99 `-63.3%`),
+    sustained across a matched 15x (>17-minute) thermal soak (**15/15** wins,
+    hot steady-state 4-Scene AG `63.94 -> 68.28 FPS` [`+6.8%`], `4/4`
+    continuity scenarios `OK`, `CONTROL_CENTER` P99 `-14.4%`, `-1.5 C` CPU /
+    `-1.1 C` GPU cooler, `+0.71` GPU OPP, `0` hangs, `0` SMMU faults),
+    `backboardd` A720-Big residency **`85.5-93.9%`**, `0x7102` CPU cache-flush
+    traffic **`-98.2%`**, instant first-touch `60 -> 120 Hz` ProMotion ramp
     (`rsn=1 sk=0 uf=(0,0)`), DPU `>= 80`-line latch overshoots
-    **`17.5% -> 0.00-0.05%`**, and `31/31` lossless `FBCAP001` `3504x2190`
-    visual regression frames (`mismatch=0`, `blk16=0`).
+    **`17.5% -> 0.00-0.05%`**, and `7/7` final lossless `FBCAP001` `3504x2190`
+    scene-progression frames (`validate_fbcap=VALID`, `blk16=0`, `hrow=0`).
 - **Zero-legacy standalone build, CI, diagnostics & packaging**:
   - `tools/test.py` runs **85 host verification targets** (64 ASan+UBSan C/C++
     driver & XNU helper test suites, 11 strict C11/C++17 header syntax checks,
