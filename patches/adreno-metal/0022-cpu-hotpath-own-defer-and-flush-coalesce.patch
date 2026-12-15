@@ -114,15 +114,24 @@ diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
  @property(nonatomic) NmbSampler *handle;
  @property(nonatomic) NmbSamplerDescriptor descriptor;   // what made it, for a binding that replaces its LOD clamps
  @end
-@@ -3281,6 +3304,7 @@
+@@ -3273,6 +3296,7 @@
+ @property(nonatomic) MTLHeapType heapType;
+ @end
+ 
++class EncodeBatch;
+ @interface NBCommandBuffer : NBObject {
+ @private
+  // Consumers may hold @synchronized(commandBuffer) across a completion wait.
+@@ -3281,6 +3305,8 @@
   std::mutex _surfaceUseLock;
   std::atomic<bool> _schedulingDelivered;
  @public
 + pthread_t _ownerThread;
++ TbMetalCommandBufferBatchLink<EncodeBatch> _batchLink;
   EncodedWork encodedWork;   // the command buffer's single encoder thread, not global counter deltas
   uint64_t createdUs;
   TbMetalPerfCbTiming perfTiming;
-@@ -3358,6 +3382,7 @@
+@@ -3358,6 +3384,7 @@
   DrawStateNote *_drawNote;
   bool _rotPending;
   TbRotDeferredQueue *_rotDeferred;
@@ -130,7 +139,7 @@ diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
   TbMetalEncoderBindCache _bindCache;
  @package
   NBCommandBuffer *_commandBuffer;
-@@ -3770,21 +3795,104 @@
+@@ -3770,21 +3797,104 @@
  }
  struct RenderPassLayout {
   bool ok = false;
@@ -238,7 +247,7 @@ diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
   return true;
  }
  static RenderPassLayout probeRenderPassLayout() {
-@@ -3796,8 +3904,7 @@
+@@ -3796,8 +3906,7 @@
    if (!kinds[0] || !kinds[1] || !kinds[2]) return l;
    l.descriptor = object_getClass(d);
    if (!privateFieldAt(l.descriptor, "attachments", '@', l.attachmentsAt)) return l;
@@ -248,7 +257,7 @@ diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
    if (!arr) return l;
    l.array = object_getClass((__bridge id)arr);
    Ivar ivColors = class_getInstanceVariable(l.array, "_color_descriptors");
-@@ -3809,13 +3916,75 @@
+@@ -3809,13 +3918,75 @@
    l.slotAt[8] = ivar_getOffset(ivDepth);
    l.slotAt[9] = ivar_getOffset(ivStencil);
    for (size_t k = 0; k < 3; ++k) {
@@ -326,7 +335,7 @@ diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
   }
   return l;
  }
-@@ -3835,7 +4004,7 @@
+@@ -3835,7 +4006,7 @@
   static constexpr size_t rounded(size_t n) {return (n+kAlign-1)&~(kAlign-1);}
   std::vector<Chunk> chunks;
   size_t at=0;
@@ -335,7 +344,7 @@ diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
   std::vector<__strong id> pinned;
   uint8_t *allocRaw(size_t need) {
    while(at<chunks.size() && chunks[at].used+need>chunks[at].capacity)at++;
-@@ -3853,8 +4022,7 @@
+@@ -3853,8 +4024,7 @@
   size_t count=0;
   std::atomic<bool> *drainSignal=nullptr;
   inline void pin(__unsafe_unretained id obj) {
@@ -345,7 +354,7 @@ diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
     pinned.push_back(obj);
    }
   }
-@@ -3898,7 +4066,7 @@
+@@ -3898,7 +4068,7 @@
     chunk.used=0;
    }
    at=0;count=0;
@@ -354,35 +363,233 @@ diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
    if(__builtin_expect(perfOn,0) && tTbMetalPerfEncAcc.activeOwnerCbId()!=0u)
     tTbMetalPerfEncAcc.switchOwner(0u,tbMetalPerfSampleNow());
    if(!pinned.empty())pinned.clear();
-@@ -4089,15 +4257,14 @@
+@@ -3914,8 +4084,24 @@
+  std::vector<EncodeBatch *> spare;
+  std::atomic<uint64_t> queued{0}, inFlight{0};
+ };
++using TbEncodeSlot = TbMetalThreadBatchSlot<EncodeBatch>;
++static void encodeFlushSlot(TbEncodeSlot *slot,bool force);
++struct ThreadBatchGuard {
++ TbEncodeSlot *slot=nullptr;
++ inline TbEncodeSlot *get() {
++  if(!slot)slot=new TbEncodeSlot();
++  return slot;
++ }
++ ~ThreadBatchGuard() {
++  if(slot) {
++   encodeFlushSlot(slot,false);
++   slot->release();
++   slot=nullptr;
++  }
++ }
++};
+ static thread_local bool tOnEncodeThread;
+-static thread_local EncodeBatch *tBatch;
++static thread_local ThreadBatchGuard tBatchGuard;
+ // M4.7 Switch S1: Adopt CoreAnimation's real-time Mach THREAD_TIME_CONSTRAINT_POLICY first
+ // (pthread_getschedparam reports SCHED_OTHER for Mach RT threads and previously no-op'd!),
+ // falling back to POSIX schedparam for non-RT fixed-priority threads.
+@@ -4060,22 +4246,23 @@
+  return *thread;
+ }
+ static bool onEncodeQueue() {return tOnEncodeThread;}
+-static inline EncodeBatch *ensureBatch() {
+- if(!tBatch) {
++static inline EncodeBatch *ensureBatchLocked(TbEncodeSlot *slot) {
++ if(!slot->batch) {
+   EncodeThread &t=encodeThread();
+   os_unfair_lock_lock(&t.spareLock);
+-  if(!t.spare.empty()){tBatch=t.spare.back();t.spare.pop_back();}
++  if(!t.spare.empty()){slot->batch=t.spare.back();t.spare.pop_back();}
+   os_unfair_lock_unlock(&t.spareLock);
+-  if(!tBatch)tBatch=new EncodeBatch;
++  if(!slot->batch)slot->batch=new EncodeBatch;
+  }
+- return tBatch;
++ return slot->batch;
+ }
+-static void encodeFlush(bool force=false) {
+- if(!tBatch || (!tBatch->count && !force))return;
++static void encodeFlushSlotLocked(TbEncodeSlot *slot,bool force) {
++ EncodeBatch *batch=slot->batch;
++ if(!batch || (!batch->count && !force))return;
++ slot->batch=nullptr;
+  const bool prof=cpuProfOn();
+  const uint64_t t0=prof?cpuProfNowNs():0;
+  EncodeThread &t=encodeThread();
+- EncodeBatch *batch=tBatch;tBatch=nullptr;
+  const uint64_t serial=t.queued.fetch_add(1,std::memory_order_acq_rel)+1;
+  const uint64_t queuedUs=__builtin_expect(diagOn(),0)?nowUs():0;
+  batch->serial=serial;batch->enqueuedUs=queuedUs;
+@@ -4083,30 +4270,77 @@
+  const uint32_t tasks=(uint32_t)batch->count,depth=(uint32_t)t.queue.size();
+  t.inFlight.fetch_add(1,std::memory_order_acq_rel);
+  t.queue.push(std::move(batch));
++ slot->epoch+=1u;
+  batchStage(serial,1,queuedUs,tasks,depth);
+  if(prof) {
+   tCpuProfFlushNs+=(cpuProfNowNs()-t0);
    tCpuProfFlushCalls+=1;
   }
  }
 -// Auto-flush EncodeBatch every 48 closures (and at encoder endEncoding) so native-metal-encode
 -// overlaps Pass k Turnip recording with QuartzCore Pass k+1 traversal on a second A720-Big core.
 -static constexpr size_t kEncodeBatchAutoFlush=48;
++static void encodeFlushSlot(TbEncodeSlot *slot,bool force) {
++ if(!slot)return;
++ slot->lock.lock();
++ encodeFlushSlotLocked(slot,force);
++ slot->lock.unlock();
++}
++static void encodeFlushSlotIfEpoch(TbEncodeSlot *slot,uint64_t expectedEpoch) {
++ if(!slot)return;
++ slot->lock.lock();
++ if(slot->epoch==expectedEpoch && slot->batch && slot->batch->count)
++  encodeFlushSlotLocked(slot,false);
++ slot->lock.unlock();
++}
++static void encodeFlush(bool force=false) {
++ encodeFlushSlot(tBatchGuard.slot,force);
++}
++static inline size_t encodeSlotPendingCount() {
++ TbEncodeSlot *slot=tBatchGuard.slot;
++ if(!slot)return 0u;
++ slot->lock.lock();
++ const size_t n=slot->batch?slot->batch->count:0u;
++ slot->lock.unlock();
++ return n;
++}
++template<class AddFn> static inline void encodeEnqueueOnSlot(__unsafe_unretained NBCommandBuffer *cb,AddFn &&addFn) {
++ TbEncodeSlot *curSlot=tBatchGuard.get();
++ auto runLocked=[&](TbEncodeSlot *slot)->bool {
++  EncodeBatch *b=ensureBatchLocked(slot);
++  addFn(b);
++  if(tbMetalShouldAutoFlushMidEncoder(b->count,encodeThread().inFlight.load(std::memory_order_relaxed))) {
++   encodeFlushSlotLocked(slot,false);
++   return false;
++  }
++  return b->count!=0u;
++ };
++ if(cb) {
++  cb->_batchLink.enqueueOnSlot(curSlot,encodeFlushSlotIfEpoch,runLocked);
++ } else {
++  curSlot->lock.lock();
++  (void)runLocked(curSlot);
++  curSlot->lock.unlock();
++ }
++}
 +// Busy-coalescing auto-flush thresholds live in Tb376fcMetalHotPath.h
 +// (idle wake at 48 / immediate endEncoding; busy coalesce up to 96 closures).
  // A closure takes what it uses by value (C arrays as std::array) or strongly (the objects whose handles it passes), as the call made it.
- template<class F> static void encodeLaterRaw(F &&work) {
+-template<class F> static void encodeLaterRaw(F &&work) {
++template<class F> static void encodeLaterRaw(F &&work,__unsafe_unretained NBCommandBuffer *cb=nullptr) {
   if(!encodeThreadEnabled() || onEncodeQueue()){work();return;}
-  EncodeBatch *b=ensureBatch();
-  b->add(std::forward<F>(work));
+- EncodeBatch *b=ensureBatch();
+- b->add(std::forward<F>(work));
 - if(b->count>=kEncodeBatchAutoFlush)encodeFlush();
-+ if(tbMetalShouldAutoFlushMidEncoder(b->count,encodeThread().inFlight.load(std::memory_order_relaxed)))encodeFlush();
++ encodeEnqueueOnSlot(cb,[&](EncodeBatch *b){b->add(std::forward<F>(work));});
  }
  static void encodeDrain() {
   if(!encodeThreadEnabled() || onEncodeQueue())return;
-@@ -4190,7 +4357,7 @@
-   TbMetalPerfEnqueueOwnerScope tbPerfOwner(gTbMetalPerf,&tTbMetalPerfEnqueueCbId,(owner && owner->_commandBuffer)?tbMetalPerfCbId(owner->_commandBuffer->traceNumber):0u);
-   b->add(std::forward<F>(work));
+  EncodeThread &t=encodeThread();
+- if((!tBatch || !tBatch->count) && t.inFlight.load(std::memory_order_acquire)==0)return;
++ TbEncodeSlot *slot=tBatchGuard.get();
+  std::atomic<bool> drained{false};
+- EncodeBatch *b=ensureBatch();
++ slot->lock.lock();
++ if((!slot->batch || !slot->batch->count) && t.inFlight.load(std::memory_order_acquire)==0) {
++  slot->lock.unlock();
++  return;
++ }
++ EncodeBatch *b=ensureBatchLocked(slot);
+  b->drainSignal=&drained;
+- encodeFlush(true);
++ encodeFlushSlotLocked(slot,true);
++ slot->lock.unlock();
+  auto isDone=[&]{return drained.load(std::memory_order_acquire);};
+  uint32_t failedOwner=0;
+  while(!isDone()) {
+@@ -4133,11 +4367,11 @@
+   if(released-releasing>=250)detailPoint(id,2,2,command,tEncodeBatchId,(uintptr_t)label,releasing,parent,queued,line,released);
   }
+ };
+-template<class F> static void encodeLater(F &&work,const char *label,uint32_t line,uint64_t command) {
+- if(!diagOn()){encodeLaterRaw(std::forward<F>(work));return;}
++template<class F> static void encodeLater(F &&work,const char *label,uint32_t line,uint64_t command,__unsafe_unretained NBCommandBuffer *cb=nullptr) {
++ if(!diagOn()){encodeLaterRaw(std::forward<F>(work),cb);return;}
+  using Closure=std::decay_t<F>;
+  encodeLaterRaw(TracedEncodeCall<Closure>{std::optional<Closure>(std::forward<F>(work)),label,line,
+-                ++gDetailSequence,command,0,nowUs()});
++                ++gDetailSequence,command,0,nowUs()},cb);
+ }
+ template<class F>
+ static inline void encodeDispatch(NBEncoder *enc,F &&work,const char *label,uint32_t line,uint64_t command) {
+@@ -4145,8 +4379,9 @@
+   enc->_rotDeferred->add(std::forward<F>(work));
+   return;
+  }
++ NBCommandBuffer *cb=enc?enc->_commandBuffer:nil;
+  if(__builtin_expect(gTbMetalPerf.isEnabled(),0)) {
+-  const uint32_t cbId=(enc && enc->_commandBuffer)?tbMetalPerfCbId(enc->_commandBuffer->traceNumber):0u;
++  const uint32_t cbId=cb?tbMetalPerfCbId(cb->traceNumber):0u;
+   if(cbId!=0u) {
+    TbMetalPerfEnqueueOwnerScope tbPerfOwner(gTbMetalPerf,&tTbMetalPerfEnqueueCbId,cbId);
+    using Closure=std::decay_t<F>;
+@@ -4154,20 +4389,20 @@
+    encodeLater([cbId,fn=std::move(fn)]() mutable {
+     TbMetalPerfTlsCbScope tbPerfTlsCb(gTbMetalPerf,cbId);
+     fn();
+-   },label,line,command);
++   },label,line,command,cb);
+    return;
+   }
+  }
+- encodeLater(std::forward<F>(work),label,line,command);
++ encodeLater(std::forward<F>(work),label,line,command,cb);
+ }
+ template<class F>
+ static inline void encodeDispatch(NBCommandBuffer *cb,F &&work,const char *label,uint32_t line,uint64_t command) {
+  TbMetalPerfEnqueueOwnerScope tbPerfOwner(gTbMetalPerf,&tTbMetalPerfEnqueueCbId,cb?tbMetalPerfCbId(cb->traceNumber):0u);
+- encodeLater(std::forward<F>(work),label,line,command);
++ encodeLater(std::forward<F>(work),label,line,command,cb);
+ }
+ template<class F>
+ static inline void encodeDispatch(id,F &&work,const char *label,uint32_t line,uint64_t command) {
+- encodeLater(std::forward<F>(work),label,line,command);
++ encodeLater(std::forward<F>(work),label,line,command,nil);
+ }
+ #define ENCODE(...) encodeDispatch(self,[=]{__VA_ARGS__;},__func__,__LINE__,diagOn()?encodeCommandOf(self):0)
+ template<class F> static inline void encodeLaterPinned(__unsafe_unretained NBEncoder *owner,F &&work,const char *label,uint32_t line,uint64_t command) {
+@@ -4176,21 +4411,20 @@
+   return;
+  }
+  if(!encodeThreadEnabled() || onEncodeQueue()){work();return;}
++ NBCommandBuffer *cb=owner?owner->_commandBuffer:nil;
+  if(__builtin_expect(diagOn(),0)) {
+   __strong id strongOwner=owner;
+   using Closure=std::decay_t<F>;
+   Closure fn(std::forward<F>(work));
+-  TbMetalPerfEnqueueOwnerScope tbPerfOwner(gTbMetalPerf,&tTbMetalPerfEnqueueCbId,(owner && owner->_commandBuffer)?tbMetalPerfCbId(owner->_commandBuffer->traceNumber):0u);
+-  encodeLater([strongOwner,fn=std::move(fn)]() mutable {(void)strongOwner;fn();},label,line,command);
++  TbMetalPerfEnqueueOwnerScope tbPerfOwner(gTbMetalPerf,&tTbMetalPerfEnqueueCbId,cb?tbMetalPerfCbId(cb->traceNumber):0u);
++  encodeLater([strongOwner,fn=std::move(fn)]() mutable {(void)strongOwner;fn();},label,line,command,cb);
+   return;
+  }
+- EncodeBatch *b=ensureBatch();
+- b->pin(owner);
+- {
+-  TbMetalPerfEnqueueOwnerScope tbPerfOwner(gTbMetalPerf,&tTbMetalPerfEnqueueCbId,(owner && owner->_commandBuffer)?tbMetalPerfCbId(owner->_commandBuffer->traceNumber):0u);
++ encodeEnqueueOnSlot(cb,[&](EncodeBatch *b) {
++  b->pin(owner);
++  TbMetalPerfEnqueueOwnerScope tbPerfOwner(gTbMetalPerf,&tTbMetalPerfEnqueueCbId,cb?tbMetalPerfCbId(cb->traceNumber):0u);
+   b->add(std::forward<F>(work));
+- }
 - if(b->count>=kEncodeBatchAutoFlush)encodeFlush();
-+ if(tbMetalShouldAutoFlushMidEncoder(b->count,encodeThread().inFlight.load(std::memory_order_relaxed)))encodeFlush();
++ });
  }
  static inline void encCheck(__unsafe_unretained NBEncoder *enc,bool ok,const char *what) {
   if(__builtin_expect(!ok,0))[enc check:false what:what];
-@@ -4282,6 +4449,7 @@
+@@ -4282,6 +4516,7 @@
  static inline void nbEncoderCleanup(__unsafe_unretained NBEncoder *e) {
   DetailSpan timing(16,(uintptr_t)e->_handle);
   if(e->_rotDeferred){delete e->_rotDeferred;e->_rotDeferred=nullptr;}
@@ -390,18 +597,18 @@ diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
   if(e->_handle){nmb_encoder_discard(e->_handle);e->_handle=nullptr;}
   if(e->_resolveCopies){delete e->_resolveCopies;e->_resolveCopies=nullptr;}
   if(e->_drawNote){delete e->_drawNote;e->_drawNote=nullptr;}
-@@ -4429,7 +4597,9 @@
+@@ -4429,7 +4664,9 @@
     delete enc->_resolveCopies;enc->_resolveCopies=nullptr;
    }
   },__func__,__LINE__,diagOn()?encodeCommandOf(self):0);
 - if(encodeThreadEnabled() && !onEncodeQueue() && tBatch && tBatch->count) {
 + const bool sameOwner=(_commandBuffer && pthread_equal(pthread_self(),_commandBuffer->_ownerThread));
-+ if(tBatch && tbMetalShouldFlushAtEndEncoding(encodeThreadEnabled(),onEncodeQueue(),sameOwner,tBatch->count,
-+                                              encodeThread().inFlight.load(std::memory_order_relaxed))) {
++ if(tbMetalShouldFlushAtEndEncoding(encodeThreadEnabled(),onEncodeQueue(),sameOwner,encodeSlotPendingCount(),
++                                    encodeThread().inFlight.load(std::memory_order_relaxed))) {
    encodeFlush();
    if(__builtin_expect(cpuProfOn(),0))tCpuProfEndEncFlushes++;
   }
-@@ -4502,13 +4672,14 @@
+@@ -4502,13 +4739,14 @@
   if(__builtin_expect(dedup,1)) {
    if(enc->_bindCache.checkOrRecordBuffer(stage,(size_t)index,ptr,(uint64_t)offset) && !dumping)return;
   }
@@ -419,7 +626,7 @@ diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
   const uint32_t idx=(uint32_t)index;
   encodeLaterPinned(enc,[enc,stage,bHandle,offset,idx]{
    encCheck(enc,nmb_encoder_set_buffer(enc->_handle,stage,bHandle,offset,idx),"setBuffer");
-@@ -4528,10 +4699,11 @@
+@@ -4528,10 +4766,11 @@
    if(enc->_bindCache.matchesTexture(stage,(size_t)index,ptr)) {
     if(!texture)return;
     NBTexture *nt=(NBTexture *)texture;
@@ -433,7 +640,7 @@ diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
   enc->_bindCache.recordTexture(stage,(size_t)index,ptr);
   static const bool captureInputs=getenv("NATIVE_METAL_DUMP_INPUTS")!=nullptr;
   const bool captureInput=stage==2 && captureInputs;
-@@ -4549,11 +4721,12 @@
+@@ -4549,11 +4788,12 @@
   uint32_t newSeed=0;
   if(texture){
    NBTexture *nt=(NBTexture *)texture;
@@ -449,7 +656,7 @@ diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
     const BOOL seenInCb=[enc->_commandBuffer tbNoteSurfaceUse:nt];
     if(!seenInCb || !nt.hasSurfaceSeed) {
      const uint32_t seed=IOSurfaceGetSeed(surf);
-@@ -4585,13 +4758,14 @@
+@@ -4585,13 +4825,14 @@
   if(__builtin_expect(dedup,1)) {
    if(enc->_bindCache.checkOrRecordSampler(stage,(size_t)index,ptr) && !dumping)return;
   }
@@ -466,16 +673,30 @@ diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
   const uint32_t idx=(uint32_t)index;
   encodeLaterPinned(enc,[enc,stage,sHandle,idx]{
    encCheck(enc,nmb_encoder_set_sampler(enc->_handle,stage,sHandle,idx),"setSamplerState");
-@@ -4633,7 +4807,7 @@
-    b->add([enc,stage,copied,length,idx]{
-     encCheck(enc,nmb_encoder_set_bytes(enc->_handle,stage,copied,length,idx),"setBytes");
+@@ -4625,15 +4866,15 @@
+  if(__builtin_expect(!_rotPending,1)) {
+   if(!encodeThreadEnabled() || onEncodeQueue()){encCheck(self,nmb_encoder_set_bytes(_handle,stage,bytes,length,idx),"setBytes");return;}
+   if(__builtin_expect(!diagOn(),1)) {
+-   EncodeBatch *b=ensureBatch();
+-   b->pin(self);
+-   const void *copied=b->allocData(bytes,length);
+    __unsafe_unretained NBEncoder *enc=self;
+-   TbMetalPerfEnqueueOwnerScope tbPerfOwner(gTbMetalPerf,&tTbMetalPerfEnqueueCbId,_commandBuffer?tbMetalPerfCbId(_commandBuffer->traceNumber):0u);
+-   b->add([enc,stage,copied,length,idx]{
+-    encCheck(enc,nmb_encoder_set_bytes(enc->_handle,stage,copied,length,idx),"setBytes");
++   encodeEnqueueOnSlot(_commandBuffer,[&](EncodeBatch *b) {
++    b->pin(self);
++    const void *copied=b->allocData(bytes,length);
++    TbMetalPerfEnqueueOwnerScope tbPerfOwner(gTbMetalPerf,&tTbMetalPerfEnqueueCbId,_commandBuffer?tbMetalPerfCbId(_commandBuffer->traceNumber):0u);
++    b->add([enc,stage,copied,length,idx]{
++     encCheck(enc,nmb_encoder_set_bytes(enc->_handle,stage,copied,length,idx),"setBytes");
++    });
     });
 -   if(b->count>=kEncodeBatchAutoFlush)encodeFlush();
-+   if(tbMetalShouldAutoFlushMidEncoder(b->count,encodeThread().inFlight.load(std::memory_order_relaxed)))encodeFlush();
     return;
    }
   }
-@@ -4803,7 +4977,6 @@
+@@ -4803,7 +5044,6 @@
   const void *_lastPipeline;
   const void *_lastDepthStencil;
   bool _hasViewport1,_hasScissor1,_hasPipeline,_hasDepthStencil;
@@ -483,7 +704,7 @@ diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
   uint8_t _rotSibSlots[9];
   uint8_t _rotSibCount;
   bool _rotScissorExplicit;
-@@ -4820,11 +4993,14 @@
+@@ -4820,11 +5060,14 @@
   _drawn[0]=std::min(_drawn[0],_scissor[0]);_drawn[1]=std::min(_drawn[1],_scissor[1]);
   _drawn[2]=std::max(_drawn[2],_scissor[2]);_drawn[3]=std::max(_drawn[3],_scissor[3]);
  }
@@ -499,7 +720,7 @@ diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
   NBTexture *t0=_rotColor0;
   _rotColor0=nil;
   NSMutableArray<NBTexture *> *sibs=_rotSibTextures;
-@@ -4836,7 +5012,7 @@
+@@ -4836,7 +5079,7 @@
   for(uint8_t k=0;k<nSib;++k)sibArr[k]=sibs[k];
   bool usingTwin=false;
   if(useUnrotated && t0) {
@@ -508,7 +729,7 @@ diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
     usingTwin=true;
     if(_targetW) {
      _targetW=(uint32_t)t0.unrotatedTwinW;
-@@ -4851,7 +5027,7 @@
+@@ -4851,7 +5094,7 @@
   else gTbRotOrigPasses.fetch_add(1,std::memory_order_relaxed);
   NBCommandBuffer *cb=_commandBuffer;
   NmbCommandBuffer *cbHandle=cb.handle;
@@ -517,7 +738,16 @@ diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
   NBRenderEncoder *enc=self;
   TbMetalPerfEnqueueOwnerScope tbPerfOwner(gTbMetalPerf,&tTbMetalPerfEnqueueCbId,cb?tbMetalPerfCbId(cb->traceNumber):0u);
   encodeLater([cb,enc,cbHandle,passCopy,deferred]() mutable {
-@@ -4900,7 +5076,8 @@
+@@ -4860,7 +5103,7 @@
+   if(!h)[cb refuse:[NSString stringWithFormat:@"renderCommandEncoder: %@",lastError()]];
+   enc->_handle=h;
+   if(deferred)deferred->run();
+- },__func__,__LINE__,diagOn()?encodeCommandOf(self):0);
++ },__func__,__LINE__,diagOn()?encodeCommandOf(self):0,cb);
+ }
+ - (void)applyRotDecision:(int)decision {
+  if(!_rotPending || decision==0)return;
+@@ -4900,7 +5143,8 @@
   const void *ptr=(__bridge const void *)state;
   if(__builtin_expect(feDedupEnabled(),1) && _hasPipeline && _lastPipeline==ptr &&
      __builtin_expect(!drawStatsOn(),1) && __builtin_expect(!dumpRange().first,1))return;
@@ -527,7 +757,7 @@ diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
   if(dumpRange().first)self.dumpPipeline=state;
   if(drawStatsOn())[self noteState:kDSPipeline key:0 object:ptr value:0];
   if(feDedupEnabled() && _hasPipeline && _lastPipeline==ptr)return;
-@@ -4908,7 +5085,7 @@
+@@ -4908,7 +5152,7 @@
   _hasPipeline=true;_lastPipeline=ptr;
   [_commandBuffer own:state];
   __unsafe_unretained NBEncoder *enc=self;
@@ -536,7 +766,7 @@ diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
   encodeLaterPinned(enc,[enc,pHandle]{
    encCheck(enc,nmb_render_set_pipeline(enc->_handle,pHandle),"setRenderPipelineState");
   },__func__,__LINE__,diagOn()?encodeCommandOf(self):0);
-@@ -5750,41 +5927,58 @@
+@@ -5750,41 +5994,58 @@
  static DestructFn gDestruct = nullptr;
  static Class gEncClass = nil;
  static size_t gEncSize = 0;
@@ -596,24 +826,24 @@ diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
    return raw ? gConstruct(cls, raw) : nullptr;
   }
 - void *block = tSlot.block;
-+ void *block = tSlot.mag.pop(takeBatchFromGlobal);
-  if (block) {
+- if (block) {
 -  tSlot.block = nullptr;
-   gHits.fetch_add(1, std::memory_order_relaxed);
+-  gHits.fetch_add(1, std::memory_order_relaxed);
 -  memset(block, 0, gEncSize);
 -  return gConstruct(cls, block);
 - }
 - os_unfair_lock_lock(&gLock);
 - if (gFreeCount > 0) block = gFree[--gFreeCount];
 - os_unfair_lock_unlock(&gLock);
-- if (block) {
--  gHits.fetch_add(1, std::memory_order_relaxed);
++ void *block = tSlot.mag.pop(takeBatchFromGlobal);
+  if (block) {
+   gHits.fetch_add(1, std::memory_order_relaxed);
 -  memset(block, 0, gEncSize);
 +  resetRecycledEncoder(block);
   } else {
    block = calloc(1, gEncSize);
    if (!block) return nullptr;
-@@ -5798,11 +5992,7 @@
+@@ -5798,11 +6059,7 @@
   Class cls = object_getClass((__bridge id)self);
   gDestruct(self);
   if (__builtin_expect(cls != gEncClass, 0)) { free(self); return; }
@@ -626,7 +856,7 @@ diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
  }
  static void initOnce() {
   static std::once_flag once;
-@@ -5815,6 +6005,14 @@
+@@ -5815,6 +6072,14 @@
    gDestruct = dFn;
    gEncClass = cls;
    gEncSize = class_getInstanceSize(cls);
@@ -641,7 +871,7 @@ diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
    class_addMethod(cls, sel_registerName("dealloc"), reinterpret_cast<IMP>(pooledDealloc), "v@:");
    class_addMethod(object_getClass((id)cls), sel_registerName("allocWithZone:"),
                    reinterpret_cast<IMP>(pooledAlloc), "@@:^{_NSZone=}");
-@@ -5829,7 +6027,9 @@
+@@ -5829,7 +6094,9 @@
   bool _writtenSeedsBumped;
   std::vector<IOSurfaceRef> _writtenSeedSurfaces;
   std::atomic<uint32_t> _tbWriteFlags;
@@ -652,7 +882,7 @@ diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
   m47_sync::OwnMemo _surfaceMemo;
   m47_sync::OwnMemo _writtenSurfaceMemo;
   CpuProfFront _cpuProf;
-@@ -5853,6 +6053,7 @@
+@@ -5853,6 +6120,7 @@
   if(texture.surface) {
    if(__builtin_expect(_writtenSurfaceMemo.hitOrInsert((__bridge const void *)texture),0))return;
    self.nativePresentation=YES;
@@ -660,7 +890,7 @@ diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
    [_writtenSurfaces addObject:texture];
    self.hasExternalWrite=YES;
    IOSurfaceRef s=texture.surface;
-@@ -5887,7 +6088,7 @@
+@@ -5887,7 +6155,7 @@
  // iPadOS 27: QuartzCore names the tasks a command buffer works for (GPU time attribution), on every buffer; there is no such accounting here.
  - (void)setResponsibleTaskIDs:(const void *)ids count:(NSUInteger)count {(void)ids;(void)count;}
  - (instancetype)init {
@@ -669,7 +899,7 @@ diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
   if(self){traceNumber=++gFrameNumber;createdUs=nowUs();if(__builtin_expect(gTbMetalPerf.isEnabled(),0))perfTiming.onInit(mach_absolute_time());if(__builtin_expect(traceWanted(),0)){createCpu=threadCpuUs();createTid=threadIdLow();}earlyEligible=onRenderServerThread();if(earlyEligible){pthread_t none=nullptr;gEncodeReference.compare_exchange_strong(none,pthread_self());traceThread(1);}frontStage(traceNumber,0,1);}
   if(self && cpuProfOn()) {
    _cpuProf.active=true;
-@@ -5905,38 +6106,97 @@
+@@ -5905,38 +6173,95 @@
  - (void)own:(id)resource {
   const bool prof=_cpuProf.active;
   const uint64_t t0=prof?cpuProfNowNs():0;
@@ -725,7 +955,7 @@ diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
 +  if(b && b->_wrapped) {
 +   if(!_wrappedBuffers)_wrappedBuffers=[NSMutableSet set];
 +   [_wrappedBuffers addObject:b];
-+  }
+   }
 + };
 + auto noteBufferOwned=[&](NBBuffer *buf) {
 +  kind=kTbMetalKindBuffer;
@@ -769,28 +999,27 @@ diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
 + const bool sameOwner=pthread_equal(pthread_self(),_ownerThread);
 + if(rustHandle && sameOwner && !self.committed &&
 +    tbMetalShouldDeferKeep(encodeThreadEnabled(),onEncodeQueue(),diagOn(),kind)) {
-+  EncodeBatch *b=ensureBatch();
-+  b->pin(self);
 +  __unsafe_unretained NBCommandBuffer *cb=self;
 +  NmbCommandBuffer *cbHandle=_handle;
-+  {
++  encodeEnqueueOnSlot(self,[&](EncodeBatch *b) {
++   b->pin(self);
 +   TbMetalPerfEnqueueOwnerScope tbPerfOwner(gTbMetalPerf,&tTbMetalPerfEnqueueCbId,tbMetalPerfCbId(self->traceNumber));
 +   b->add([cb,cbHandle,rustHandle,kind]{
 +    if(__builtin_expect(!nmb_command_buffer_keep(cbHandle,rustHandle,kind),0))
 +     [cb refuse:lastError()];
 +   });
-   }
-+  if(tbMetalShouldAutoFlushMidEncoder(b->count,encodeThread().inFlight.load(std::memory_order_relaxed)))encodeFlush();
++  });
 + } else {
 +  if(![(NBObject *)resource keepForCommand:_handle])[self refuse:lastError()];
   }
   if(prof) {
    _cpuProf.objcOwnNs+=(cpuProfNowNs()-t0);
-@@ -5963,11 +6223,12 @@
+@@ -5963,11 +6288,13 @@
  }
  // The resources go: the command buffer completed, was refused, or was released without a commit.
  - (void)disown {
 - _ownMemo.clear();
++ _batchLink.clear();
 + _ownerTable.clear();
   _surfaceMemo.clear();
   _writtenSurfaceMemo.clear();
@@ -802,7 +1031,7 @@ diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
   std::vector<IOSurfaceRef> releaseSurfaces,unpinSurfaces,seedSurfaces;
   {std::lock_guard<std::mutex> lock(_surfaceUseLock);releaseSurfaces.swap(_countedSurfaces);unpinSurfaces.swap(_pinnedSurfaces);}
   {std::lock_guard<std::mutex> lock(_writtenSeedLock);_writtenSeedsBumped=true;seedSurfaces.swap(_writtenSeedSurfaces);}
-@@ -6096,10 +6357,18 @@
+@@ -6096,10 +6423,18 @@
  - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d {
   MetalTimeScope mtlScope;
   TbMetalPerfMakeEncoderScope tbPerfMakeEnc(gTbMetalPerf,&perfTiming,tbMetalPerfSampleNow);
@@ -823,7 +1052,7 @@ diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
    if(!_dumpTargets)_dumpTargets=[NSMutableArray array];
    _dumpPending=[NSMutableArray array];
    for(unsigned i=0;i<8;i++) {
-@@ -6128,81 +6397,89 @@
+@@ -6128,81 +6463,89 @@
    describe(@"stencil",d.stencilAttachment,[NSString stringWithFormat:@" clear %u",d.stencilAttachment.clearStencil]);
    dumpLine(self,line);
   }
@@ -860,7 +1089,8 @@ diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
 -     NmbTexture *tHandle=texture.handle;
 +     NmbTexture *tHandle=texture->_handle;
       if(!encodeThreadEnabled() || onEncodeQueue()) nmb_texture_set_surface_seed(tHandle,seed);
-      else encodeLater([texture,tHandle,seed]{(void)texture;nmb_texture_set_surface_seed(tHandle,seed);},__func__,__LINE__,0);
+-     else encodeLater([texture,tHandle,seed]{(void)texture;nmb_texture_set_surface_seed(tHandle,seed);},__func__,__LINE__,0);
++     else encodeLater([texture,tHandle,seed]{(void)texture;nmb_texture_set_surface_seed(tHandle,seed);},__func__,__LINE__,0,self);
      }
     }
    }
@@ -954,7 +1184,7 @@ diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
    }
    return true;
   };
-@@ -6210,100 +6487,151 @@
+@@ -6210,100 +6553,151 @@
   // without lazily allocating up to 9 MTLRenderPass*AttachmentDescriptorInternal ObjC objects per pass.
   id<MTLTexture> t0=nil;
   uint64_t color0Load=0;
@@ -1150,7 +1380,7 @@ diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
    const uint64_t twinW=rotTex.unrotatedTwinW,twinH=rotTex.unrotatedTwinH;
    int hint=0;
    if(pass.width && pass.height) {
-@@ -6315,7 +6643,7 @@
+@@ -6315,7 +6709,7 @@
     if(!sib)return;
     const uint64_t sw=std::max<uint64_t>(1,sib.width>>att.level),sh=std::max<uint64_t>(1,sib.height>>att.level);
     if(sw==rotW && sh==rotH) {
@@ -1159,7 +1389,7 @@ diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
      if(snb && tbRotSiblingCanTranspose(snb,att,rotW,rotH) && rotSibCount<9) {
       rotSibTex[rotSibCount]=snb;rotSibSlot[rotSibCount]=slot;rotSibCount++;
      } else {
-@@ -6351,14 +6679,15 @@
+@@ -6351,14 +6745,15 @@
    }
   }
   NBRenderEncoder *encoder=[NBRenderEncoder new];
@@ -1177,7 +1407,7 @@ diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
    encoder.rotColor0=rotTex;
    if(rotSibCount) {
     NSMutableArray<NBTexture *> *arr=[NSMutableArray arrayWithCapacity:rotSibCount];
-@@ -6367,49 +6696,78 @@
+@@ -6367,49 +6762,79 @@
     encoder->_rotSibCount=rotSibCount;
    }
   } else if(!encodeThreadEnabled() || onEncodeQueue()) {
@@ -1186,53 +1416,56 @@ diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
    if(!eh)[self refuse:[NSString stringWithFormat:@"renderCommandEncoder: %@",lastError()]];
    encoder->_handle=eh;
   } else if(__builtin_expect(!diagOn(),1)) {
-   EncodeBatch *b=ensureBatch();
-   b->pin(encoder);
+-  EncodeBatch *b=ensureBatch();
+-  b->pin(encoder);
 -  const NmbRenderPassDescriptor *passCopy=(const NmbRenderPassDescriptor *)b->allocData(&pass,sizeof pass);
    __unsafe_unretained NBCommandBuffer *cb=self;
    __unsafe_unretained NBRenderEncoder *enc=encoder;
    const uint32_t cbId=tbMetalPerfCbId(self->traceNumber);
-   TbMetalPerfEnqueueOwnerScope tbPerfOwner(gTbMetalPerf,&tTbMetalPerfEnqueueCbId,cbId);
+-  TbMetalPerfEnqueueOwnerScope tbPerfOwner(gTbMetalPerf,&tTbMetalPerfEnqueueCbId,cbId);
 -  b->add([cb,enc,handle,passCopy,cbId]{
 -   TbMetalPerfTlsCbScope tbPerfTlsCb(gTbMetalPerf,cbId);
 -   NmbEncoder *eh=nmb_render_encoder_new(handle,passCopy);
 -   if(__builtin_expect(!eh,0))[cb refuse:[NSString stringWithFormat:@"renderCommandEncoder: %@",lastError()]];
 -   enc->_handle=eh;
--  });
++  const bool compactPass=__builtin_expect(tbMetalCanUseCompactSingleColorPass(activeMask),1);
++  if(!compactPass)ensureFullPassZeroed();
++  encodeEnqueueOnSlot(self,[&](EncodeBatch *b) {
++   b->pin(encoder);
++   TbMetalPerfEnqueueOwnerScope tbPerfOwner(gTbMetalPerf,&tTbMetalPerfEnqueueCbId,cbId);
++   if(compactPass) {
++    const TbCompactPass1 compact{
++     pass.colors[0],pass.width,pass.height,pass.array_length,pass.samples,
++     pass.visibility,pass.tile_width,pass.tile_height,
++     pass.imageblock_sample_length,pass.threadgroup_memory_length
++    };
++    const TbCompactPass1 *compactCopy=(const TbCompactPass1 *)b->allocData(&compact,sizeof compact);
++    b->add([cb,enc,handle,compactCopy,cbId]{
++     TbMetalPerfTlsCbScope tbPerfTlsCb(gTbMetalPerf,cbId);
++     static thread_local NmbRenderPassDescriptor tPass1={};
++     tPass1.colors[0]=compactCopy->color0;
++     tPass1.width=compactCopy->width;tPass1.height=compactCopy->height;
++     tPass1.array_length=compactCopy->array_length;tPass1.samples=compactCopy->samples;
++     tPass1.visibility=compactCopy->visibility;
++     tPass1.tile_width=compactCopy->tile_width;tPass1.tile_height=compactCopy->tile_height;
++     tPass1.imageblock_sample_length=compactCopy->imageblock_sample_length;
++     tPass1.threadgroup_memory_length=compactCopy->threadgroup_memory_length;
++     NmbEncoder *eh=nmb_render_encoder_new(handle,&tPass1);
++     tPass1.colors[0]={};
++     if(__builtin_expect(!eh,0))[cb refuse:[NSString stringWithFormat:@"renderCommandEncoder: %@",lastError()]];
++     enc->_handle=eh;
++    });
++   } else {
++    const NmbRenderPassDescriptor *passCopy=(const NmbRenderPassDescriptor *)b->allocData(&pass,sizeof pass);
++    b->add([cb,enc,handle,passCopy,cbId]{
++     TbMetalPerfTlsCbScope tbPerfTlsCb(gTbMetalPerf,cbId);
++     NmbEncoder *eh=nmb_render_encoder_new(handle,passCopy);
++     if(__builtin_expect(!eh,0))[cb refuse:[NSString stringWithFormat:@"renderCommandEncoder: %@",lastError()]];
++     enc->_handle=eh;
++    });
++   }
+   });
 -  if(b->count>=kEncodeBatchAutoFlush)encodeFlush();
-+  if(__builtin_expect(tbMetalCanUseCompactSingleColorPass(activeMask),1)) {
-+   const TbCompactPass1 compact{
-+    pass.colors[0],pass.width,pass.height,pass.array_length,pass.samples,
-+    pass.visibility,pass.tile_width,pass.tile_height,
-+    pass.imageblock_sample_length,pass.threadgroup_memory_length
-+   };
-+   const TbCompactPass1 *compactCopy=(const TbCompactPass1 *)b->allocData(&compact,sizeof compact);
-+   b->add([cb,enc,handle,compactCopy,cbId]{
-+    TbMetalPerfTlsCbScope tbPerfTlsCb(gTbMetalPerf,cbId);
-+    static thread_local NmbRenderPassDescriptor tPass1={};
-+    tPass1.colors[0]=compactCopy->color0;
-+    tPass1.width=compactCopy->width;tPass1.height=compactCopy->height;
-+    tPass1.array_length=compactCopy->array_length;tPass1.samples=compactCopy->samples;
-+    tPass1.visibility=compactCopy->visibility;
-+    tPass1.tile_width=compactCopy->tile_width;tPass1.tile_height=compactCopy->tile_height;
-+    tPass1.imageblock_sample_length=compactCopy->imageblock_sample_length;
-+    tPass1.threadgroup_memory_length=compactCopy->threadgroup_memory_length;
-+    NmbEncoder *eh=nmb_render_encoder_new(handle,&tPass1);
-+    tPass1.colors[0]={};
-+    if(__builtin_expect(!eh,0))[cb refuse:[NSString stringWithFormat:@"renderCommandEncoder: %@",lastError()]];
-+    enc->_handle=eh;
-+   });
-+  } else {
-+   ensureFullPassZeroed();
-+   const NmbRenderPassDescriptor *passCopy=(const NmbRenderPassDescriptor *)b->allocData(&pass,sizeof pass);
-+   b->add([cb,enc,handle,passCopy,cbId]{
-+    TbMetalPerfTlsCbScope tbPerfTlsCb(gTbMetalPerf,cbId);
-+    NmbEncoder *eh=nmb_render_encoder_new(handle,passCopy);
-+    if(__builtin_expect(!eh,0))[cb refuse:[NSString stringWithFormat:@"renderCommandEncoder: %@",lastError()]];
-+    enc->_handle=eh;
-+   });
-+  }
-+  if(tbMetalShouldAutoFlushMidEncoder(b->count,encodeThread().inFlight.load(std::memory_order_relaxed)))encodeFlush();
   } else {
 +  ensureFullPassZeroed();
    ENCODE(TbMetalPerfTlsCbScope tbPerfTlsCb(gTbMetalPerf,tbMetalPerfCbId(self->traceNumber));
@@ -1271,7 +1504,7 @@ diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
   tbPerfMakeEnc.commitEncoder();
   return (id<MTLRenderCommandEncoder>)encoder;
  }
-@@ -6420,7 +6778,7 @@
+@@ -6420,7 +6845,7 @@
   {
    std::lock_guard<std::mutex> lock(_callbackLock);
    if(_schedulingDelivered)already=true;
@@ -1280,7 +1513,7 @@ diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
   }
   if(already)dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT,0),^{copy((id<MTLCommandBuffer>)self);});
  }
-@@ -6431,7 +6789,7 @@
+@@ -6431,7 +6856,7 @@
   {
    std::lock_guard<std::mutex> lock(_callbackLock);
    if(_completionDelivered)already=true;
@@ -1289,7 +1522,15 @@ diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
   }
   if(already){
    dispatch_queue_t queue=_queue.completionQueue?:dispatch_get_global_queue(QOS_CLASS_DEFAULT,0);
-@@ -6784,7 +7142,11 @@
+@@ -6697,6 +7122,7 @@
+   perfTiming.onBeforeSubmitEnqueue(mach_absolute_time(),tbMetalPerfSampleNow());
+  ENCODE([self submit]);
+  encodeFlush();
++ _batchLink.clear();
+  // Bounded 2 ms GPU wait on camera client IOSurface writers so camera frames finish
+  // and bump IOSurfaceGetSeed before cross-process CAImageQueue delivery.
+  if(!isRenderServer() && tbCamGpuSyncOn() && tbIsCameraClientProc() && gTbInHandlerDepth==0 &&
+@@ -6784,7 +7210,11 @@
     }
    }
    frontStage(traceNumber,self.commitIndex,5,flushed,(uint32_t)_surfaces.count);
@@ -1302,7 +1543,31 @@ diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
    for(WatchedSource &source:watched){source.hash=hashSource(source.bytes,source.length);gSourcesWatched[source.surface]++;}
    // Completion owns this reference; the runtime orders the non-owning scheduled callback before it.
    void *context=(__bridge_retained void *)self;
-@@ -7615,7 +7977,7 @@
+@@ -6850,6 +7280,7 @@
+ }
+ - (void)waitUntilCompleted {
+  if(!self.committed)return;
++ _batchLink.flushAnyPending(encodeFlushSlotIfEpoch);
+  encodeDrain();
+  const uint64_t began=nowUs();
+  // As Metal's waitUntilCompleted: until the command buffer completes, with an error when the GPU was restarted under it (the kernel's
+@@ -6870,6 +7301,7 @@
+ }
+ - (void)waitUntilScheduledRaw {
+  if(!self.committed)return;
++ _batchLink.flushAnyPending(encodeFlushSlotIfEpoch);
+  encodeDrain();
+  const bool perfOn=gTbMetalPerf.isEnabled();
+  const uint64_t perfWusT0=perfOn?mach_absolute_time():0ull;
+@@ -6897,6 +7329,7 @@
+ }
+ - (void)waitUntilScheduled {
+  if(!self.committed)return;
++ _batchLink.flushAnyPending(encodeFlushSlotIfEpoch);
+  encodeDrain();
+  TbMetalWusInput wusIn{};
+  wusIn.processRole=tbProcessRole();
+@@ -7615,7 +8048,7 @@
  - (id<MTLBuffer>)bufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options offset:(uint64_t)offset {
   NmbBuffer *handle=nmb_heap_new_buffer(_handle,length,tbSanitizeResourceOptions(options),offset);
   if(!handle){NBLOG(@"native-metal: heap buffer refused: %@",lastError());return nil;}
@@ -1311,7 +1576,7 @@ diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
   buffer.heapOffset=offset==UINT64_MAX?0:offset;return (id<MTLBuffer>)buffer;
  }
  - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options {return [self bufferWithLength:length options:options offset:UINT64_MAX];}
-@@ -7625,6 +7987,7 @@
+@@ -7625,6 +8058,7 @@
  - (id<MTLTexture>)textureWithDescriptor:(MTLTextureDescriptor *)d offset:(uint64_t)offset {
   NmbTextureDescriptor descriptor;if(!textureDescriptor(d,&descriptor))return nil;
   NmbTexture *handle=nmb_heap_new_texture(_handle,&descriptor,offset);
@@ -1319,7 +1584,7 @@ diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
   // An automatic heap promises its textures no shared memory, only a place: one the heap cannot take is made on its own, so the caller
   // (Core Image's intermediate images, iconservicesagent, i-33765e1ad) gets a texture instead of nil, which it dereferenced. A placement
   // heap's texture aliases the memory at its offset; that one stays refused.
-@@ -7643,7 +8006,8 @@
+@@ -7643,7 +8077,8 @@
    handle=nmb_texture_new(gDevice,&descriptor);
    if(!handle){NBLOG(@"native-metal: texture (fmt %lu %lux%lu, %lu levels) refused: %@",(unsigned long)d.pixelFormat,(unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.mipmapLevelCount,lastError());return nil;}
   }
@@ -1329,7 +1594,7 @@ diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
   if(isPvrtc(d.pixelFormat))texture.pvrtc=(uint32_t)d.pixelFormat;
   texture.parentHeap=(id<MTLHeap>)self;texture.heapOffset=offset==UINT64_MAX?0:offset;return (id<MTLTexture>)texture;
  }
-@@ -7950,7 +8314,7 @@
+@@ -7950,7 +8385,7 @@
    NBLOG(@"native-metal: no-copy buffer refused: %@",lastError());return nil;
   }
   gNoCopyAll++;if(context)gNoCopyMade++;
@@ -1338,7 +1603,7 @@ diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
   return (id<MTLBuffer>)buffer;
  }
  - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d {
-@@ -7962,7 +8326,8 @@
+@@ -7962,7 +8397,8 @@
          (unsigned long long)descriptor.format,(unsigned long long)descriptor.type,(unsigned long long)descriptor.levels,
          (unsigned long long)descriptor.usage,(unsigned long long)descriptor.options,handle?"made":"REFUSED");
   if(!handle){NBLOG(@"native-metal: texture (fmt %lu %lux%lu, %lu levels) refused: %@",(unsigned long)d.pixelFormat,(unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.mipmapLevelCount,lastError());return nil;}

@@ -933,8 +933,8 @@ def _build_registry() -> list[SuiteSpec]:
             name="test_metal_hot_path",
             subsystem="gpu",
             kind="test",
-            description="AdrenoMetal OwnerTable, deferred keep, flush coalescer & Turnip tiling cache (7 suites)",
-            extra_flags=("-O2",),
+            description="AdrenoMetal OwnerTable, deferred keep, cross-thread batch link & Turnip tiling cache",
+            extra_flags=("-O2", "-pthread"),
             pedantic=True,
             includes=("drivers/gpu/metal",),
             patch_headers=(

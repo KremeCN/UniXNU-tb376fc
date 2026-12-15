@@ -17,10 +17,16 @@
 #ifndef TB376FC_METAL_HOT_PATH_H
 #define TB376FC_METAL_HOT_PATH_H
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <vector>
+#if defined(__APPLE__)
+#include <os/lock.h>
+#else
+#include <mutex>
+#endif
 
 // ============================================================================
 // 1. Zero-Alloc Inline Open-Addressing Owner Table (NBCommandBuffer)
@@ -174,8 +180,11 @@ static inline bool tbMetalShouldDeferKeep(
 // consecutive passes up to kTbMetalBatchBusyCoalesce (96) closures before
 // flushing, cutting HandoffQueue / spareLock / __ulock_wake / pinned-ARC churn
 // by 60-70% without stalling EncodeThread.
-// Cross-thread encoding (!sameOwnerThread) ALWAYS flushes immediately so a
-// different thread calling [cb commit] never observes stranded thread_local work.
+// Cross-thread encoding (!sameOwnerThread) ALWAYS flushes eagerly for low
+// handoff latency; cross-thread commit handoff (Thread A creates+ends while
+// busy, then hands CB to Thread B to commit or continue encoding) is ordered
+// strictly by TbMetalCommandBufferBatchLink below so no closures are ever
+// stranded in Thread A's slot.
 static constexpr size_t kTbMetalBatchIdleAutoFlush = 48u;
 static constexpr size_t kTbMetalBatchBusyCoalesce = 96u;
 
@@ -284,6 +293,141 @@ struct TbMetalEncoderPoolMagazine {
             drainFn(slots, count);
             count = 0u;
         }
+    }
+};
+
+// ============================================================================
+// 7. Cross-Thread Safe EncodeBatch Slot & Per-CommandBuffer Ordering Link
+// ============================================================================
+// Busy-coalescing keeps consecutive same-thread passes inside the caller's
+// thread-local EncodeBatch while EncodeThread is busy. If Thread A creates a
+// CommandBuffer, encodes, and calls endEncoding (deferred because inFlight > 0),
+// then hands the finished CommandBuffer to Thread B to commit or open another
+// encoder, Thread B MUST flush Thread A's slot into EncodeThread::queue
+// strictly before Thread B enqueues its own work or commit.
+//
+// Strict acyclic lock order across all threads:
+//   Level 1: TbMetalCommandBufferBatchLink::lock (per-CB)
+//   Level 2: TbMetalThreadBatchSlot::lock        (at most ONE slot at a time)
+//   Level 3: EncodeThread::spareLock / lock-free HandoffQueue::push (leaf)
+//
+// Thread-exit safety: each thread holds a ref to its TbMetalThreadBatchSlot and
+// flushes + releases on thread exit; each CB holding a pending link retains a
+// ref until flushed or cleared, preventing use-after-free if Thread A exits
+// before Thread B commits.
+struct TbMetalBatchLock {
+#if defined(__APPLE__)
+    os_unfair_lock raw_ = OS_UNFAIR_LOCK_INIT;
+    inline void lock() noexcept { os_unfair_lock_lock(&raw_); }
+    inline void unlock() noexcept { os_unfair_lock_unlock(&raw_); }
+#else
+    std::mutex raw_;
+    inline void lock() { raw_.lock(); }
+    inline void unlock() { raw_.unlock(); }
+#endif
+};
+
+template <typename BatchT>
+struct TbMetalThreadBatchSlot {
+    TbMetalBatchLock lock;
+    BatchT *batch = nullptr;
+    uint64_t epoch = 1u;
+    std::atomic<uint32_t> refs{1u};
+
+    inline void retain() noexcept {
+        refs.fetch_add(1u, std::memory_order_relaxed);
+    }
+
+    inline void release() noexcept {
+        if (refs.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
+            delete this;
+        }
+    }
+};
+
+template <typename BatchT>
+struct TbMetalCommandBufferBatchLink {
+    TbMetalBatchLock lock;
+    TbMetalThreadBatchSlot<BatchT> *slot = nullptr;
+    uint64_t epoch = 0u;
+
+    TbMetalCommandBufferBatchLink() = default;
+    TbMetalCommandBufferBatchLink(const TbMetalCommandBufferBatchLink &) = delete;
+    TbMetalCommandBufferBatchLink &operator=(const TbMetalCommandBufferBatchLink &) = delete;
+
+    ~TbMetalCommandBufferBatchLink() {
+        clear();
+    }
+
+    inline void clear() noexcept {
+        TbMetalThreadBatchSlot<BatchT> *old = nullptr;
+        lock.lock();
+        old = slot;
+        slot = nullptr;
+        epoch = 0u;
+        lock.unlock();
+        if (old) old->release();
+    }
+
+    // Flush any unflushed work for this CB residing in a slot different from
+    // curSlot (or in ANY slot when curSlot == nullptr). flushIfEpoch(slot, ep)
+    // must acquire slot->lock, push slot->batch into EncodeThread::queue if
+    // slot->epoch == ep, and increment slot->epoch BEFORE releasing slot->lock.
+    template <typename FlushIfEpochFn>
+    inline void flushForeignIfNeeded(TbMetalThreadBatchSlot<BatchT> *curSlot,
+                                     FlushIfEpochFn &&flushIfEpoch) {
+        TbMetalThreadBatchSlot<BatchT> *old = nullptr;
+        lock.lock();
+        if (slot != nullptr && slot != curSlot) {
+            flushIfEpoch(slot, epoch);
+            old = slot;
+            slot = nullptr;
+            epoch = 0u;
+        }
+        lock.unlock();
+        if (old) old->release();
+    }
+
+    template <typename FlushIfEpochFn>
+    inline void flushAnyPending(FlushIfEpochFn &&flushIfEpoch) {
+        flushForeignIfNeeded(nullptr, std::forward<FlushIfEpochFn>(flushIfEpoch));
+    }
+
+    // Atomically orders any prior foreign-thread batch for this CB ahead of
+    // curSlot, runs addToSlotLocked(curSlot) under curSlot->lock, and updates
+    // this CB's pending link while holding both locks so no concurrent handoff
+    // can overtake it. addToSlotLocked(curSlot) returns true iff curSlot still
+    // holds unflushed closures after the append.
+    template <typename FlushIfEpochFn, typename AddToSlotLockedFn>
+    inline void enqueueOnSlot(TbMetalThreadBatchSlot<BatchT> *curSlot,
+                              FlushIfEpochFn &&flushIfEpoch,
+                              AddToSlotLockedFn &&addToSlotLocked) {
+        TbMetalThreadBatchSlot<BatchT> *oldToRelease = nullptr;
+        lock.lock();
+        if (slot != nullptr && slot != curSlot) {
+            flushIfEpoch(slot, epoch);
+            oldToRelease = slot;
+            slot = nullptr;
+            epoch = 0u;
+        }
+        curSlot->lock.lock();
+        const bool remainsPending = addToSlotLocked(curSlot);
+        if (remainsPending) {
+            if (slot != curSlot) {
+                curSlot->retain();
+                slot = curSlot;
+            }
+            epoch = curSlot->epoch;
+        } else {
+            if (slot == curSlot) {
+                oldToRelease = slot;
+                slot = nullptr;
+                epoch = 0u;
+            }
+        }
+        curSlot->lock.unlock();
+        lock.unlock();
+        if (oldToRelease) oldToRelease->release();
     }
 };
 
