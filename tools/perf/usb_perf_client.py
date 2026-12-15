@@ -850,6 +850,183 @@ def check_userspace_events(
     }
 
 
+FBCAP_STREAM_MAGIC = b"FBCAP001"
+FBCAP_FRAME_MAGIC = b"FRM1"
+FBCAP_STREAM_HDR_BYTES = 16
+FBCAP_FRAME_HDR_BYTES = 48
+FBCAP_PRECLEAN_TAG = 15
+FBCAP_NO_SLOT = 0xFFFFFFFF
+
+
+def parse_fbcap_stream(raw: bytes) -> dict[str, Any]:
+    """Parse an FBCAP001 binary stream into frame metadata records without decoding PNGs."""
+    if len(raw) < FBCAP_STREAM_HDR_BYTES or raw[:8] != FBCAP_STREAM_MAGIC:
+        raise ValueError("Invalid FBCAP001 stream magic or truncated header")
+    total_bytes, expected_frames = struct.unpack_from("<II", raw, 8)
+    frames: list[dict[str, Any]] = []
+    off = FBCAP_STREAM_HDR_BYTES
+    truncated = len(raw) < total_bytes
+    for idx in range(expected_frames):
+        if off + FBCAP_FRAME_HDR_BYTES > len(raw):
+            truncated = True
+            break
+        if raw[off : off + 4] != FBCAP_FRAME_MAGIC:
+            raise ValueError(f"Invalid FRM1 magic at frame {idx} offset {off}")
+        (
+            tag,
+            width,
+            height,
+            src_stride,
+            surf_format,
+            flips,
+            shown_slot,
+            comp_bytes,
+            fnv_lo,
+            fnv_hi,
+            encode_us,
+        ) = struct.unpack_from("<11I", raw, off + 4)
+        payload_end = off + FBCAP_FRAME_HDR_BYTES + comp_bytes
+        if payload_end > len(raw):
+            truncated = True
+            break
+        fnv64 = fnv_lo | (fnv_hi << 32)
+        frames.append(
+            {
+                "index": idx,
+                "tag": tag,
+                "width": width,
+                "height": height,
+                "src_stride": src_stride,
+                "surf_format": surf_format,
+                "flips": flips,
+                "shown_slot": shown_slot,
+                "comp_bytes": comp_bytes,
+                "fnv1a64": f"0x{fnv64:016x}",
+                "encode_us": encode_us,
+            }
+        )
+        off += (FBCAP_FRAME_HDR_BYTES + comp_bytes + 3) & ~3
+    return {
+        "stream_bytes": len(raw),
+        "expected_bytes": total_bytes,
+        "expected_frames": expected_frames,
+        "parsed_frames": len(frames),
+        "complete": (not truncated) and len(frames) == expected_frames,
+        "frames": frames,
+    }
+
+
+def validate_fbcap_frames(
+    frames: Sequence[dict[str, Any]],
+    *,
+    complete: bool = True,
+    min_ui_frames: int = 2,
+    min_initial_flips: int = 10,
+    require_flip_progression: bool = True,
+    require_distinct_scene_hashes: bool = True,
+    low_complexity_comp_bytes: int = 16384,
+) -> dict[str, Any]:
+    """Validate FBCAP visual capture scene progression and reject boot-logo/stuck captures."""
+    reasons: list[str] = []
+    warnings: list[str] = []
+    if not complete:
+        reasons.append("incomplete_or_truncated_stream")
+
+    ui_frames = [
+        f
+        for f in frames
+        if int(f.get("tag", 0)) != FBCAP_PRECLEAN_TAG
+        and int(f.get("shown_slot", FBCAP_NO_SLOT)) != FBCAP_NO_SLOT
+    ]
+    if len(ui_frames) < min_ui_frames:
+        reasons.append(f"insufficient_ui_frames({len(ui_frames)}<{min_ui_frames})")
+
+    if ui_frames:
+        first_flips = int(ui_frames[0].get("flips", 0))
+        if first_flips < min_initial_flips:
+            reasons.append(
+                f"pre_springboard_low_flips(tag={ui_frames[0].get('tag')} flips={first_flips}<{min_initial_flips})"
+            )
+
+    if require_flip_progression and len(ui_frames) >= 2:
+        stalled_pairs: list[str] = []
+        for prev_f, cur_f in zip(ui_frames, ui_frames[1:]):
+            p_fl = int(prev_f.get("flips", 0))
+            c_fl = int(cur_f.get("flips", 0))
+            if c_fl <= p_fl:
+                stalled_pairs.append(
+                    f"tag{prev_f.get('tag')}({p_fl})->tag{cur_f.get('tag')}({c_fl})"
+                )
+        if stalled_pairs:
+            reasons.append(f"static_flips_no_progression({','.join(stalled_pairs)})")
+
+    if require_distinct_scene_hashes and len(ui_frames) >= 2:
+        by_hash: dict[str, list[int]] = {}
+        for f in ui_frames:
+            h = str(f.get("fnv1a64", ""))
+            tag = int(f.get("tag", 0))
+            if h:
+                by_hash.setdefault(h, []).append(tag)
+        dup_groups = [
+            f"{h}:tags={sorted(set(tags))}"
+            for h, tags in by_hash.items()
+            if len(set(tags)) > 1
+        ]
+        if dup_groups:
+            reasons.append(f"duplicate_scene_hash({';'.join(dup_groups)})")
+
+    low_complexity_tags: list[int] = []
+    for f in ui_frames:
+        w = int(f.get("width", 0))
+        h = int(f.get("height", 0))
+        comp_b = int(f.get("comp_bytes", 0))
+        non_black = f.get("non_black_pct")
+        if w * h >= 1_000_000 and comp_b > 0 and comp_b < low_complexity_comp_bytes:
+            low_complexity_tags.append(int(f.get("tag", 0)))
+        if non_black is not None and float(non_black) < 5.0:
+            reasons.append(
+                f"suspected_boot_logo_or_blank_frame(tag={f.get('tag')} non_black_pct={float(non_black):.2f})"
+            )
+    if low_complexity_tags:
+        warnings.append(
+            f"low_complexity_ui_frames(tags={low_complexity_tags},comp_bytes<{low_complexity_comp_bytes})"
+        )
+
+    return {
+        "valid": len(reasons) == 0,
+        "status": "VALID" if len(reasons) == 0 else "INVALID",
+        "reasons": reasons,
+        "warnings": warnings,
+        "total_frames": len(frames),
+        "ui_frame_count": len(ui_frames),
+        "ui_flips": [int(f.get("flips", 0)) for f in ui_frames],
+        "unique_ui_hashes": len({str(f.get("fnv1a64", "")) for f in ui_frames if f.get("fnv1a64")}),
+    }
+
+
+def validate_fbcap_stream(
+    raw: bytes,
+    *,
+    min_ui_frames: int = 2,
+    min_initial_flips: int = 10,
+    require_flip_progression: bool = True,
+    require_distinct_scene_hashes: bool = True,
+    low_complexity_comp_bytes: int = 16384,
+) -> dict[str, Any]:
+    parsed = parse_fbcap_stream(raw)
+    ver = validate_fbcap_frames(
+        parsed["frames"],
+        complete=parsed["complete"],
+        min_ui_frames=min_ui_frames,
+        min_initial_flips=min_initial_flips,
+        require_flip_progression=require_flip_progression,
+        require_distinct_scene_hashes=require_distinct_scene_hashes,
+        low_complexity_comp_bytes=low_complexity_comp_bytes,
+    )
+    ver["parsed"] = parsed
+    return ver
+
+
 def build_run_manifest(
     *,
     profile: int,
@@ -3041,6 +3218,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=10,
         help="Minimum overall active frame count per soak run for VALID status (default: 10)",
     )
+    p_fbcap = sub.add_parser(
+        "validate-fbcap",
+        help="Offline validator for FBCAP001 binary stream or visual_summary.json scene progression",
+    )
+    p_fbcap.add_argument("input_path", help="Path to .fbcap/.bin stream or visual_summary.json")
+    p_fbcap.add_argument("--min-ui-frames", type=int, default=2, help="Minimum UI frames excluding preclean (default: 2)")
+    p_fbcap.add_argument("--min-initial-flips", type=int, default=10, help="Minimum flips on first UI frame (default: 10)")
     return p
 
 
@@ -3052,6 +3236,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if not args.cmd:
         parser.print_help()
         return 2
+    if args.cmd == "validate-fbcap":
+        in_p = Path(args.input_path)
+        raw = in_p.read_bytes()
+        if raw.startswith(FBCAP_STREAM_MAGIC):
+            res = validate_fbcap_stream(
+                raw,
+                min_ui_frames=args.min_ui_frames,
+                min_initial_flips=args.min_initial_flips,
+            )
+        else:
+            doc = json.loads(raw.decode("utf-8"))
+            fb = doc.get("fbcap", doc)
+            res = validate_fbcap_frames(
+                fb.get("frames", []),
+                complete=bool(fb.get("complete", True)),
+                min_ui_frames=args.min_ui_frames,
+                min_initial_flips=args.min_initial_flips,
+            )
+        print(json.dumps(res, indent=2 if args.json else None, sort_keys=True))
+        return 0 if res["valid"] else 1
 
     exit_code = 0
     with open_live_transport(args.transport, dev_path=args.dev_path) as tp:

@@ -20,6 +20,7 @@ import contextlib
 import io
 import json
 from pathlib import Path
+import struct
 import sys
 import tempfile
 import unittest
@@ -1910,6 +1911,158 @@ class TestLeanModeAndCausalAttribution(unittest.TestCase):
             self.assertTrue(perf_path.exists())
             loaded_perf = json.loads(perf_path.read_text(encoding="utf-8"))
             self.assertGreater(len(loaded_perf["traceEvents"]), 10)
+
+    def test_causal_touch_to_latch_excludes_post_flip_and_post_submit_touches(self) -> None:
+        # Replays the exact causality hazard where a touch arrives AFTER KMD_RB_WRITE
+        # and AFTER DPU_FLIP_SUBMIT (before DPU_LATCH). touch_to_latch_ms MUST anchor
+        # strictly to the prior touch <= min(commit, KMD submit, RB write, flip submit)
+        # and never attribute the post-flip touch as the cause of the already-submitted frame.
+        ev_list: list[tuple[int, int, int, int, int, int, int]] = []
+        t0 = 56700.0
+        ev_list.append((_ms_to_tb(t0), 0, apt.EVT_SCENARIO_MARKER, 0, 5, apt.SCENARIO_PHASE_START, 0))
+        # Anchor frame at t=56760.0 ms with initial touch down at t=56750.0 ms
+        ev_list.append((_ms_to_tb(56750.0), 0, apt.EVT_TOUCH_REPORT, 0, (400 << 16) | 900, (1 << 24) | (1 << 16) | (1 << 8), 0))
+        ev_list.append((_ms_to_tb(56752.0), 64, apt.EVT_KMD_SUBMIT_ENTER, 0x100, (1 << 16) | 1, 1, 0))
+        ev_list.append((_ms_to_tb(56752.2), 64, apt.EVT_KMD_RB_WRITE, 0x100, 100, (1 << 16) | 1, 1))
+        ev_list.append((_ms_to_tb(56755.0), 64, apt.EVT_GPU_EXEC_SPAN, 0x100, 100, 3000, 2000))
+        ev_list.append((_ms_to_tb(56755.1), 0, apt.EVT_FENCE_IRQ, 0, 100, 50, 0))
+        ev_list.append((_ms_to_tb(56755.5), 0, apt.EVT_DPU_FLIP_SUBMIT, 0, 1, 100, 10))
+        ev_list.append((_ms_to_tb(56760.0), 0, apt.EVT_DPU_LATCH, 0, 1, 1, 0))
+
+        # Frame under test (post-flip touch timing structure):
+        #   prior causal touch: 56772.887 ms
+        #   KMD submit / RB:    56774.205 ms
+        #   DPU flip submit:    56778.538 ms
+        #   POST-FLIP touch:    56781.220 ms (MUST NOT be used for causal touch_to_latch_ms!)
+        #   DPU latch:          56786.977 ms
+        ev_list.append((_ms_to_tb(56772.887), 0, apt.EVT_TOUCH_REPORT, 0, (400 << 16) | 920, (1 << 24) | (1 << 16) | (2 << 8), 0))
+        ev_list.append((_ms_to_tb(56774.000), 64, apt.EVT_KMD_SUBMIT_ENTER, 0x100, (1 << 16) | 1, 1, 0))
+        ev_list.append((_ms_to_tb(56774.205), 64, apt.EVT_KMD_RB_WRITE, 0x100, 101, (1 << 16) | 1, 1))
+        ev_list.append((_ms_to_tb(56778.100), 64, apt.EVT_GPU_EXEC_SPAN, 0x100, 101, 3500, 3500))
+        ev_list.append((_ms_to_tb(56778.200), 0, apt.EVT_FENCE_IRQ, 0, 101, 50, 0))
+        ev_list.append((_ms_to_tb(56778.538), 0, apt.EVT_DPU_FLIP_SUBMIT, 0, 2, 101, 10))
+        ev_list.append((_ms_to_tb(56781.220), 0, apt.EVT_TOUCH_REPORT, 0, (400 << 16) | 940, (1 << 24) | (1 << 16) | (2 << 8), 0))
+        ev_list.append((_ms_to_tb(56786.977), 0, apt.EVT_DPU_LATCH, 0, 2, 2, 0))
+        ev_list.append((_ms_to_tb(56795.0), 0, apt.EVT_SCENARIO_MARKER, 0, 5, apt.SCENARIO_PHASE_STOP, 0))
+
+        hdr, events = apt.parse_prf1_bytes(_pack_prf1(ev_list))
+        summary, frames, _ = apt.analyze_trace(hdr, events, min_frames=1, build_perfetto=False)
+        self.assertEqual(len(frames), 1)
+        fr = frames[0]
+        # Causal latency must be 56786.977 - 56772.887 = 14.090 ms, NOT 5.757 ms!
+        self.assertAlmostEqual(fr.touch_to_latch_ms, 56786.977 - 56772.887, delta=0.05)
+        self.assertAlmostEqual(fr.last_touch_to_latch_ms, 56786.977 - 56781.220, delta=0.05)
+        self.assertGreater(fr.touch_to_latch_ms, 13.5)
+        ic = summary["input_latency_causality"]
+        self.assertEqual(ic["frames_with_causal_touch"], 1)
+        self.assertEqual(ic["frames_post_submit_touch_excluded"], 1)
+        self.assertEqual(ic["frames_post_flip_touch_excluded"], 1)
+
+    def test_causal_touch_to_latch_rejects_only_post_cutoff_touch(self) -> None:
+        # When the ONLY touch in the trace arrives AFTER KMD submit and DPU flip submit,
+        # touch_to_latch_ms MUST remain 0.0 and NOT enter stage_latencies_ms["touch_to_latch_ms"].
+        ev_list: list[tuple[int, int, int, int, int, int, int]] = []
+        ev_list.append((_ms_to_tb(1000.0), 0, apt.EVT_SCENARIO_MARKER, 0, 5, apt.SCENARIO_PHASE_START, 0))
+        # Anchor frame with no touch
+        ev_list.append((_ms_to_tb(1005.0), 64, apt.EVT_KMD_SUBMIT_ENTER, 0x100, (1 << 16) | 1, 1, 0))
+        ev_list.append((_ms_to_tb(1005.1), 64, apt.EVT_KMD_RB_WRITE, 0x100, 1, (1 << 16) | 1, 1))
+        ev_list.append((_ms_to_tb(1007.0), 0, apt.EVT_DPU_FLIP_SUBMIT, 0, 1, 1, 10))
+        ev_list.append((_ms_to_tb(1010.0), 0, apt.EVT_DPU_LATCH, 0, 1, 1, 0))
+        # Second frame: GPU submit at 1012.0, flip at 1015.0, FIRST touch at 1017.0 (post-flip!), latch at 1018.33
+        ev_list.append((_ms_to_tb(1012.0), 64, apt.EVT_KMD_SUBMIT_ENTER, 0x100, (1 << 16) | 1, 1, 0))
+        ev_list.append((_ms_to_tb(1012.1), 64, apt.EVT_KMD_RB_WRITE, 0x100, 2, (1 << 16) | 1, 1))
+        ev_list.append((_ms_to_tb(1015.0), 0, apt.EVT_DPU_FLIP_SUBMIT, 0, 2, 2, 10))
+        ev_list.append((_ms_to_tb(1017.0), 0, apt.EVT_TOUCH_REPORT, 0, (400 << 16) | 900, (1 << 24) | (1 << 16) | (1 << 8), 0))
+        ev_list.append((_ms_to_tb(1018.33), 0, apt.EVT_DPU_LATCH, 0, 2, 2, 0))
+        ev_list.append((_ms_to_tb(1025.0), 0, apt.EVT_SCENARIO_MARKER, 0, 5, apt.SCENARIO_PHASE_STOP, 0))
+
+        hdr, events = apt.parse_prf1_bytes(_pack_prf1(ev_list))
+        summary, frames, _ = apt.analyze_trace(hdr, events, min_frames=1, build_perfetto=False)
+        self.assertEqual(len(frames), 1)
+        self.assertEqual(frames[0].touch_to_latch_ms, 0.0)
+        self.assertAlmostEqual(frames[0].last_touch_to_latch_ms, 1.33, delta=0.05)
+        self.assertEqual(summary["overall"]["stage_latencies_ms"]["touch_to_latch_ms"]["count"], 0)
+        self.assertEqual(summary["input_latency_causality"]["frames_only_post_cutoff_touch_rejected"], 1)
+
+    def test_causal_touch_to_latch_excludes_post_lift_inertia_coasting(self) -> None:
+        # Post-lift coasting frames (finger_down=False, no new touch in window) must NOT
+        # pollute touch_to_latch_ms with 100..250 ms finger-lift age.
+        ev_list: list[tuple[int, int, int, int, int, int, int]] = []
+        ev_list.append((_ms_to_tb(2000.0), 0, apt.EVT_SCENARIO_MARKER, 0, 5, apt.SCENARIO_PHASE_START, 0))
+        # Down + release at 2005..2010 ms, anchor latch at 2015 ms
+        ev_list.append((_ms_to_tb(2005.0), 0, apt.EVT_TOUCH_REPORT, 0, (400 << 16) | 900, (1 << 24) | (1 << 16) | (1 << 8), 0))
+        ev_list.append((_ms_to_tb(2010.0), 0, apt.EVT_TOUCH_REPORT, 0, (400 << 16) | 850, (1 << 24) | (0 << 16) | (3 << 8), 0))
+        ev_list.append((_ms_to_tb(2011.0), 64, apt.EVT_KMD_SUBMIT_ENTER, 0x100, (1 << 16) | 1, 1, 0))
+        ev_list.append((_ms_to_tb(2011.2), 64, apt.EVT_KMD_RB_WRITE, 0x100, 1, (1 << 16) | 1, 1))
+        ev_list.append((_ms_to_tb(2013.0), 0, apt.EVT_DPU_FLIP_SUBMIT, 0, 1, 1, 10))
+        ev_list.append((_ms_to_tb(2015.0), 0, apt.EVT_DPU_LATCH, 0, 1, 1, 0))
+        # Post-lift inertia frame 150 ms later (within 250 ms active-gesture tail, but finger is UP!)
+        ev_list.append((_ms_to_tb(2160.0), 64, apt.EVT_KMD_SUBMIT_ENTER, 0x100, (1 << 16) | 1, 1, 0))
+        ev_list.append((_ms_to_tb(2160.2), 64, apt.EVT_KMD_RB_WRITE, 0x100, 2, (1 << 16) | 1, 1))
+        ev_list.append((_ms_to_tb(2162.0), 0, apt.EVT_DPU_FLIP_SUBMIT, 0, 2, 2, 10))
+        ev_list.append((_ms_to_tb(2165.0), 0, apt.EVT_DPU_LATCH, 0, 2, 2, 0))
+        ev_list.append((_ms_to_tb(2175.0), 0, apt.EVT_SCENARIO_MARKER, 0, 5, apt.SCENARIO_PHASE_STOP, 0))
+
+        hdr, events = apt.parse_prf1_bytes(_pack_prf1(ev_list))
+        summary, frames, _ = apt.analyze_trace(hdr, events, min_frames=1, build_perfetto=False)
+        self.assertEqual(len(frames), 1)
+        self.assertEqual(frames[0].touch_to_latch_ms, 0.0)
+        self.assertEqual(summary["overall"]["stage_latencies_ms"]["touch_to_latch_ms"]["count"], 0)
+
+    def test_fbcap_stream_validator_rejects_stuck_boot_logo_and_accepts_live_scenes(self) -> None:
+        def _pack_fbcap(frame_specs: list[tuple[int, int, int, int, int, int, int]]) -> bytes:
+            # (tag, w, h, flips, slot, comp_bytes, fnv64)
+            chunks = []
+            for tag, w, h, flips, slot, comp_b, fnv64 in frame_specs:
+                hdr = struct.pack(
+                    "<4s11I",
+                    b"FRM1",
+                    tag,
+                    w,
+                    h,
+                    w * 4,
+                    0,
+                    flips,
+                    slot,
+                    comp_b,
+                    fnv64 & 0xFFFFFFFF,
+                    (fnv64 >> 32) & 0xFFFFFFFF,
+                    1000,
+                )
+                payload = b"\x00" * comp_b
+                pad = (-len(payload)) & 3
+                chunks.append(hdr + payload + (b"\x00" * pad))
+            body = b"".join(chunks)
+            stream_hdr = struct.pack("<8sII", b"FBCAP001", 16 + len(body), len(frame_specs))
+            return stream_hdr + body
+
+        # Stuck boot-logo capture (flips=[4,4,4], duplicate hash across Home/CC/Today) MUST FAIL
+        bad_raw = _pack_fbcap([
+            (15, 3504, 2190, 0, 0xFFFFFFFF, 4000, 0x1111),
+            (61, 3504, 2190, 4, 2, 11451, 0x076ADB5D5D5D2E7A),
+            (62, 3504, 2190, 4, 2, 11451, 0x076ADB5D5D5D2E7A),
+            (63, 3504, 2190, 4, 2, 11451, 0x076ADB5D5D5D2E7A),
+        ])
+        bad_res = upc.validate_fbcap_stream(bad_raw)
+        self.assertFalse(bad_res["valid"])
+        joined_reasons = " ".join(bad_res["reasons"])
+        self.assertIn("pre_springboard_low_flips", joined_reasons)
+        self.assertIn("static_flips_no_progression", joined_reasons)
+        self.assertIn("duplicate_scene_hash", joined_reasons)
+
+        # Valid progressing multi-scene capture MUST PASS
+        good_raw = _pack_fbcap([
+            (15, 3504, 2190, 0, 0xFFFFFFFF, 4380, 0x1111),
+            (61, 3504, 2190, 470, 1, 200000, 0xAAA1),
+            (62, 3504, 2190, 1991, 3, 220000, 0xBBB2),
+            (63, 3504, 2190, 2540, 1, 240000, 0xCCC3),
+            (66, 3504, 2190, 4781, 1, 150000, 0xDDD4),
+        ])
+        good_res = upc.validate_fbcap_stream(good_raw)
+        self.assertTrue(good_res["valid"], good_res)
+        self.assertEqual(good_res["ui_frame_count"], 4)
+        self.assertEqual(good_res["unique_ui_hashes"], 4)
+        self.assertEqual(good_res["warnings"], [])
 
 
 if __name__ == "__main__":

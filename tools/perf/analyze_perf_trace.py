@@ -16,7 +16,7 @@ CMD_PERF_PULL 0x8F) from `drivers/common/Tb376fcPerfTrace.{h,c}` and emits:
 from __future__ import annotations
 
 import argparse
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
 import csv
 from dataclasses import asdict, dataclass, field
@@ -345,6 +345,7 @@ class FrameRecord:
     fence_irq_delay_ms: float
     dpu_latch_wait_ms: float
     touch_to_latch_ms: float
+    last_touch_to_latch_ms: float
     prev_latch_to_kmd_ms: float
     irq_to_flip_ms: float
     cb_count: int
@@ -1169,6 +1170,7 @@ def analyze_trace(
             "wus_wait_ms": [],
             "dpu_latch_wait_ms": [],
             "touch_to_latch_ms": [],
+            "last_touch_to_latch_ms": [],
             "hid_dispatch_ms": [],
             "hid_to_metal_ms": [],
             "m2v_encode_ms": [],
@@ -2230,6 +2232,14 @@ def analyze_trace(
     flip_submit_by_swap: dict[int, tuple[float, int, int]] = {}  # swapId -> (ts_ms, fenceId, surfaceId)
     last_flip_submit: tuple[float, int, int] | None = None
     last_touch_ts_ms: float | None = None
+    all_touch_ts_ms: list[float] = []
+    input_causality_stats: dict[str, int] = {
+        "frames_with_causal_touch": 0,
+        "frames_with_any_touch_no_causal_anchor": 0,
+        "frames_post_submit_touch_excluded": 0,
+        "frames_post_flip_touch_excluded": 0,
+        "frames_only_post_cutoff_touch_rejected": 0,
+    }
     last_hid_dispatch_ts_ms: float | None = None
     last_hid_dispatch_win_idx: int = -2
     finger_down = False
@@ -2376,6 +2386,7 @@ def analyze_trace(
                         if has_xy:
                             prev_contact_xy = (tx, ty)
             last_touch_ts_ms = ev.ts_ms
+            all_touch_ts_ms.append(ev.ts_ms)
             touches_since_prev_frame += 1
             if build_perfetto:
                 perfetto_events.append(
@@ -2870,10 +2881,9 @@ def analyze_trace(
                     target_kmd_fence = fence_id
 
             dt_since_touch = (ev.ts_ms - last_touch_ts_ms) if last_touch_ts_ms is not None else None
-            touch_to_latch = 0.0
+            last_touch_to_latch = 0.0
             if dt_since_touch is not None and 0.0 <= dt_since_touch <= 250.0 and touches_since_prev_frame > 0:
-                touch_to_latch = dt_since_touch
-                _record_stage(sc_name, "touch_to_latch_ms", touch_to_latch)
+                last_touch_to_latch = dt_since_touch
             is_active_touch = (
                 touches_since_prev_frame > 0
                 or finger_down
@@ -3141,6 +3151,60 @@ def analyze_trace(
                     f_h2m = max(win_hid_to_metal) if win_hid_to_metal else 0.0
                     f_irq = max(win_irq_delay) if win_irq_delay else 0.0
 
+                    # Causal input-to-latch latency: strictly anchor to the latest touch
+                    # arriving AT OR BEFORE this frame's earliest generation/submission event
+                    # (min of Metal commit, KMD submit enter, KMD RB write, and DPU flip submit).
+                    # Never attribute a post-submit or post-flip touch to a frame that was
+                    # already rendered/submitted before that touch arrived.
+                    if last_touch_to_latch > 0.0:
+                        _record_stage(sc_name, "last_touch_to_latch_ms", last_touch_to_latch)
+                    commit_ts_list = [c.commit_ts_ms for c in matched_cbs if c.commit_ts_ms is not None]
+                    rb_ts_list = [
+                        rb_write_ev_by_fence[fid].ts_ms
+                        for fid in rel_fences
+                        if fid in rb_write_ev_by_fence
+                    ]
+                    submit_candidates: list[float] = []
+                    if commit_ts_list:
+                        submit_candidates.append(min(commit_ts_list))
+                    if first_ent_ts is not None:
+                        submit_candidates.append(first_ent_ts)
+                    if rb_ts_list:
+                        submit_candidates.append(min(rb_ts_list))
+                    earliest_submit_ts = min(submit_candidates) if submit_candidates else None
+                    cutoff_candidates = list(submit_candidates)
+                    if flip_submit_ts_ms is not None:
+                        cutoff_candidates.append(flip_submit_ts_ms)
+                    causal_cutoff_ts_ms = min(cutoff_candidates) if cutoff_candidates else None
+
+                    if last_touch_to_latch > 0.0 and last_touch_ts_ms is not None:
+                        if earliest_submit_ts is not None and last_touch_ts_ms > earliest_submit_ts:
+                            input_causality_stats["frames_post_submit_touch_excluded"] += 1
+                        if flip_submit_ts_ms is not None and last_touch_ts_ms > flip_submit_ts_ms:
+                            input_causality_stats["frames_post_flip_touch_excluded"] += 1
+
+                    touch_to_latch = 0.0
+                    if causal_cutoff_ts_ms is not None and all_touch_ts_ms:
+                        idx_t = bisect_right(all_touch_ts_ms, causal_cutoff_ts_ms) - 1
+                        if idx_t >= 0:
+                            cand_t = all_touch_ts_ms[idx_t]
+                            dt_causal = ev.ts_ms - cand_t
+                            # Only attribute causal touch-to-latch while a contact is actively
+                            # touching or a touch report arrived in this frame window; exclude
+                            # post-lift coasting inertia frames where no new finger input occurs.
+                            if 0.0 <= dt_causal <= 250.0 and (
+                                touches_since_prev_frame > 0 or finger_down
+                            ):
+                                touch_to_latch = dt_causal
+                                _record_stage(sc_name, "touch_to_latch_ms", touch_to_latch)
+                                input_causality_stats["frames_with_causal_touch"] += 1
+                            elif last_touch_to_latch > 0.0:
+                                input_causality_stats["frames_only_post_cutoff_touch_rejected"] += 1
+                        elif last_touch_to_latch > 0.0:
+                            input_causality_stats["frames_only_post_cutoff_touch_rejected"] += 1
+                    elif last_touch_to_latch > 0.0:
+                        input_causality_stats["frames_with_any_touch_no_causal_anchor"] += 1
+
                     cause, detail = _classify_frame_stall(
                         dt_ms,
                         f_gpu,
@@ -3255,6 +3319,7 @@ def analyze_trace(
                         fence_irq_delay_ms=round(f_irq, 4),
                         dpu_latch_wait_ms=round(latch_wait_ms, 4),
                         touch_to_latch_ms=round(touch_to_latch, 4),
+                        last_touch_to_latch_ms=round(last_touch_to_latch, 4),
                         prev_latch_to_kmd_ms=round(prev_to_kmd_ms, 4),
                         irq_to_flip_ms=round(irq_to_flip_ms, 4),
                         cb_count=cb_count,
@@ -3835,6 +3900,7 @@ def analyze_trace(
             "user_event_counts": user_event_counts,
         },
         "metal_correlation": metal_correlation,
+        "input_latency_causality": input_causality_stats,
         "four_scene_pooled_continuity": four_scene_pooled_continuity,
         "overall": overall,
         "scenarios": scenarios_out,
@@ -3896,6 +3962,7 @@ def write_csv(path: Path, frames: list[FrameRecord]) -> None:
         "fence_irq_delay_ms",
         "dpu_latch_wait_ms",
         "touch_to_latch_ms",
+        "last_touch_to_latch_ms",
         "prev_latch_to_kmd_ms",
         "irq_to_flip_ms",
         "cb_count",
