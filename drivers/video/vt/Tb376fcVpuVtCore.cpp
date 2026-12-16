@@ -659,6 +659,26 @@ static int pending_input_push(
     return static_cast<int>(oldest);
 }
 
+static int pending_input_find_oldest(const Tb376fcVtDecoder *dec) {
+    if (!dec) return -1;
+    int best = -1;
+    for (uint32_t i = 0u; i < TB376FC_VT_MAX_PENDING_INPUTS; ++i) {
+        if (!dec->pending_inputs[i].in_use) continue;
+        if (best < 0 ||
+            dec->pending_inputs[i].decode_seq < dec->pending_inputs[best].decode_seq) {
+            best = static_cast<int>(i);
+        }
+    }
+    return best;
+}
+
+static bool decoder_can_recover(const Tb376fcVtDecoder *dec) {
+    return dec != nullptr &&
+           dec->needs_hw_session_reset &&
+           dec->vpu_codec != TB376FC_VPU_CODEC_NONE &&
+           emit_ops_valid(&dec->emit_ops);
+}
+
 static bool pending_input_pop_by_pts(
     Tb376fcVtDecoder *dec,
     uint64_t pts_ns,
@@ -928,7 +948,7 @@ int tb376fc_vt_decoder_update_param_sets(
     }
     if (!param_sets) return -EINVAL;
 
-    if (dec->active) {
+    if (dec->active || dec->needs_hw_session_reset) {
         Tb376fcVtStreamInfo newInfo{};
         const int vrc = tb376fc_vt_validate_param_sets(
             dec->codec_fourcc, param_sets, count, dec->width, dec->height, &newInfo);
@@ -1026,15 +1046,16 @@ static bool param_sets_equal_annexb(
 int tb376fc_vt_decoder_reconfigure(
     Tb376fcVtDecoder *dec,
     const Tb376fcVtDecoderConfig *new_cfg) {
-    if (!dec || !new_cfg || !dec->active || !emit_ops_valid(&dec->emit_ops)) {
+    if (!dec || !new_cfg || (!dec->active && !decoder_can_recover(dec)) || !emit_ops_valid(&dec->emit_ops)) {
         return -EINVAL;
     }
     if ((new_cfg->profile_flags & TB376FC_VPU_SESS_FLAG_HEVC_MAIN10) != 0u ||
         new_cfg->profile_flags != 0u) {
         return -ENOTSUP;
     }
-    if (!tb376fc_vt_decoder_can_accept_format_change(
-            dec, new_cfg->codec_fourcc, new_cfg->width, new_cfg->height, new_cfg->nal_length_size)) {
+    if (tb376fc_vt_codec_fourcc_to_vpu(new_cfg->codec_fourcc) != dec->vpu_codec ||
+        !tb376fc_vt_dims_supported(new_cfg->width, new_cfg->height) ||
+        (new_cfg->nal_length_size != 1u && new_cfg->nal_length_size != 2u && new_cfg->nal_length_size != 4u)) {
         return -ENOTSUP;
     }
     const uint32_t newPixFmt = (new_cfg->output_pixel_format == 0u)
@@ -1056,19 +1077,50 @@ int tb376fc_vt_decoder_reconfigure(
     const bool pixFmtChanged = (newPixFmt != dec->output_pixel_format);
     const bool psChanged = !param_sets_equal_annexb(dec, new_cfg->param_sets, new_cfg->param_set_count);
 
-    if (!dimsChanged && !pixFmtChanged && !psChanged) {
+    if (!dimsChanged && !pixFmtChanged && !psChanged && !dec->needs_hw_session_reset) {
         dec->nal_length_size = new_cfg->nal_length_size;
         dec->stream_info = newInfo;
         return 0;
     }
 
     /* Flush any buffered frames under the old geometry/format before mutating session state. */
-    (void)tb376fc_vt_decoder_flush(dec);
+    if (dec->active) {
+        (void)tb376fc_vt_decoder_flush(dec);
+    }
 
     const uint32_t prevW = dec->width;
     const uint32_t prevH = dec->height;
     const uint32_t prevFmt = dec->output_pixel_format;
     const uint32_t prevNalLen = dec->nal_length_size;
+    const Tb376fcVtStreamInfo prevStreamInfo = dec->stream_info;
+    const bool prevForbidsB = dec->sps_forbids_b_frames;
+    const uint32_t prevReorderDepth = dec->reorder_depth;
+    const size_t prevPsBytes = dec->param_sets_bytes;
+    uint8_t *prevPsCopy = nullptr;
+    if (prevPsBytes > 0u && dec->param_sets_buf != nullptr) {
+        prevPsCopy = static_cast<uint8_t *>(malloc(prevPsBytes));
+        if (!prevPsCopy) {
+            return -ENOMEM;
+        }
+        memcpy(prevPsCopy, dec->param_sets_buf, prevPsBytes);
+    }
+
+    auto rollbackReconfigureState = [&]() {
+        dec->width = prevW;
+        dec->height = prevH;
+        dec->output_pixel_format = prevFmt;
+        dec->nal_length_size = prevNalLen;
+        dec->stream_info = prevStreamInfo;
+        dec->sps_forbids_b_frames = prevForbidsB;
+        dec->reorder_depth = prevReorderDepth;
+        if (prevPsCopy != nullptr && dec->param_sets_buf != nullptr && dec->param_sets_cap >= prevPsBytes) {
+            memcpy(dec->param_sets_buf, prevPsCopy, prevPsBytes);
+            dec->param_sets_bytes = prevPsBytes;
+        } else if (prevPsBytes == 0u) {
+            dec->param_sets_bytes = 0u;
+        }
+        dec->sent_param_sets = false;
+    };
 
     dec->width = new_cfg->width;
     dec->height = new_cfg->height;
@@ -1077,10 +1129,8 @@ int tb376fc_vt_decoder_reconfigure(
 
     rc = tb376fc_vt_decoder_update_param_sets(dec, new_cfg->param_sets, new_cfg->param_set_count);
     if (rc != 0) {
-        dec->width = prevW;
-        dec->height = prevH;
-        dec->output_pixel_format = prevFmt;
-        dec->nal_length_size = prevNalLen;
+        rollbackReconfigureState();
+        free(prevPsCopy);
         return rc;
     }
 
@@ -1089,8 +1139,11 @@ int tb376fc_vt_decoder_reconfigure(
      * so DPB, scratch, stride, and sequence state start cleanly for the new stream. */
     rc = tb376fc_vt_decoder_reset(dec);
     if (rc != 0) {
+        rollbackReconfigureState();
+        free(prevPsCopy);
         return rc;
     }
+    free(prevPsCopy);
     if (dimsChanged || pixFmtChanged) {
         (void)dec->emit_ops.configure_pixel_buffer_attrs(
             dec->emit_ops.ctx, dec->width, dec->height,
@@ -1399,7 +1452,7 @@ static int deliver_decoded_output_frame(
 int tb376fc_vt_decoder_decode_sample(
     Tb376fcVtDecoder *dec,
     const Tb376fcVtSampleInput *sample) {
-    if (!dec || !sample || !dec->active || !emit_ops_valid(&dec->emit_ops)) {
+    if (!dec || !sample || (!dec->active && !decoder_can_recover(dec)) || !emit_ops_valid(&dec->emit_ops)) {
         return -EINVAL;
     }
     if (!sample->sample_data || sample->sample_bytes == 0u) {
@@ -1555,19 +1608,32 @@ int tb376fc_vt_decoder_flush(Tb376fcVtDecoder *dec) {
             if (dec->hw_buffered_frames > 0u) {
                 dec->hw_buffered_frames -= 1u;
             }
-            const int emitRc = deliver_decoded_output_frame(
-                dec, &outInfo, -1, nullptr, false, ++dec->next_decode_seq, false);
-            if (emitRc != 0) {
-                rc = emitRc;
+            const bool terminalDrain =
+                ((res.flags | outInfo.flags) &
+                 (TB376FC_VPU_HFI_BUF_FLAG_WIRE_EOS | TB376FC_VPU_HFI_BUF_FLAG_FW_LAST)) != 0u;
+            const int oldestSlot = pending_input_find_oldest(dec);
+            if (oldestSlot >= 0) {
+                const Tb376fcVtPendingInput &oldest = dec->pending_inputs[oldestSlot];
+                const int emitRc = deliver_decoded_output_frame(
+                    dec, &outInfo, oldestSlot, oldest.frame_refcon, oldest.do_not_output,
+                    oldest.decode_seq, false);
+                if (emitRc != 0) {
+                    rc = emitRc;
+                    break;
+                }
+            }
+            if (terminalDrain) {
+                dec->hw_buffered_frames = 0u;
                 break;
             }
         }
     }
     /* 2. Emit all delayed/reordered frames in ascending PTS order, notify dropped for any
-     *    unmatched pending refcons, and force VPS/SPS/PPS re-prepend on the next access unit. */
+     *    unmatched pending refcons (even when hw_buffered_frames == 0), and force VPS/SPS/PPS
+     *    re-prepend on the next access unit. */
     const int swRc = reorder_drain_all(dec);
     if (rc == 0) rc = swRc;
-    pending_inputs_drop_unmatched(dec, dec->needs_hw_session_reset);
+    pending_inputs_drop_unmatched(dec, true);
     dec->hw_buffered_frames = 0u;
     dec->sent_param_sets = false;
     dec->stats.flushes += 1u;
@@ -1575,19 +1641,45 @@ int tb376fc_vt_decoder_flush(Tb376fcVtDecoder *dec) {
 }
 
 int tb376fc_vt_decoder_reset(Tb376fcVtDecoder *dec) {
-    if (!dec || !dec->active) return -EINVAL;
+    if (!dec || (!dec->active && !decoder_can_recover(dec))) return -EINVAL;
     /* Discard all queued pre-seek frames without emitting stale pixels,
      * reset the hardware VPU session DPB cleanly, and force param-set resend. */
     reorder_discard_all(dec, true);
     pending_inputs_drop_unmatched(dec, true);
     dec->hw_buffered_frames = 0u;
-    dec->needs_hw_session_reset = false;
     dec->sent_param_sets = false;
     dec->has_submitted_frame = false;
 
-    int rc = tb376fc_vpu_ipc_destroy_session(&dec->ipc);
-    if (rc != 0) {
-        return rc;
+    if (dec->ipc.session_id != 0u) {
+        int drc = tb376fc_vpu_ipc_destroy_session(&dec->ipc);
+        if (drc != 0) {
+            dec->active = false;
+            dec->needs_hw_session_reset = true;
+            return drc;
+        }
+    }
+    if (dec->ipc.conn == 0u) {
+        int orc = tb376fc_vpu_ipc_open(&dec->ipc);
+        if (orc != 0) {
+            dec->active = false;
+            dec->needs_hw_session_reset = true;
+            return orc;
+        }
+        Tb376fcVpuCapsStatus caps;
+        int crc = tb376fc_vpu_ipc_get_caps(&dec->ipc, &caps);
+        if (crc != 0) {
+            dec->active = false;
+            dec->needs_hw_session_reset = true;
+            return crc;
+        }
+        if (caps.fw_booted == 0u) {
+            int brc = tb376fc_vpu_ipc_boot_firmware(&dec->ipc);
+            if (brc != 0) {
+                dec->active = false;
+                dec->needs_hw_session_reset = true;
+                return brc;
+            }
+        }
     }
 
     Tb376fcVpuSessionConfig scfg;
@@ -1600,11 +1692,14 @@ int tb376fc_vt_decoder_reset(Tb376fcVtDecoder *dec) {
     scfg.reserved = 0u;
 
     Tb376fcVpuSessionInfo sinfo;
-    rc = tb376fc_vpu_ipc_create_session(&dec->ipc, &scfg, &sinfo);
+    int rc = tb376fc_vpu_ipc_create_session(&dec->ipc, &scfg, &sinfo);
     if (rc != 0) {
         dec->active = false;
+        dec->needs_hw_session_reset = true;
         return rc;
     }
+    dec->active = true;
+    dec->needs_hw_session_reset = false;
     dec->width = sinfo.width;
     dec->height = sinfo.height;
     dec->stats.current_width = sinfo.width;
@@ -1625,6 +1720,10 @@ void tb376fc_vt_decoder_end_session(Tb376fcVtDecoder *dec) {
     dec->staging_buf = nullptr;
     dec->staging_cap = 0u;
     dec->active = false;
+    dec->needs_hw_session_reset = false;
+    dec->vpu_codec = TB376FC_VPU_CODEC_NONE;
+    dec->hw_buffered_frames = 0u;
+    dec->has_submitted_frame = false;
     dec->sent_param_sets = false;
 }
 

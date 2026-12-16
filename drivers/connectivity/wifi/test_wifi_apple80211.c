@@ -625,12 +625,90 @@ static void test_unassoc_scan_ttl_interactive_and_abort_cooldown(void) {
            (act & TB376FC_A11_ACT_HW_SCAN_INTERACTIVE) != 0u);
 }
 
+static void test_bmiss_eviction_immediate_rescan(void) {
+    Tb376fcWifiA11State st;
+    tb376fc_wifi_a11_init(&st, NULL, test_log_cb, NULL);
+
+    Tb376fcWifiA11Ap aps[2];
+    memset(aps, 0, sizeof(aps));
+    aps[0].bssid[0] = 0x10u; aps[0].bssid[5] = 0x01u;
+    memcpy(aps[0].ssid, "HomeAP", 6u);
+    aps[0].ssid_len = 6u;
+    aps[0].channel = 36u;
+    aps[0].band_5ghz = 1u;
+    aps[0].rssi_dbm = -50;
+
+    aps[1].bssid[0] = 0x10u; aps[1].bssid[5] = 0x02u;
+    memcpy(aps[1].ssid, "NeighborAP", 10u);
+    aps[1].ssid_len = 10u;
+    aps[1].channel = 6u;
+    aps[1].band_5ghz = 0u;
+    aps[1].rssi_dbm = -68;
+
+    /* Initial real OTA scan populates both APs and associates to HomeAP */
+    tb376fc_wifi_a11_set_aps(&st, aps, 2u, 100000ull);
+    tb376fc_wifi_a11_complete_assoc(
+        &st, TB376FC_A11_ASSOC_RES_SUCCESS, 0u, &aps[0],
+        TB376FC_A11_AUTH_LOWER_OPEN, TB376FC_A11_AUTH_UPPER_WPA2_PSK, 433u);
+    /* Simulate background state where interactive hint had decayed and abort cooldown existed */
+    st.interactive_scan_hint = 0u;
+    st.unassoc_scan_streak = 4u;
+    st.scan_abort_cooldown_until_ms = 120000ull;
+
+    /* Unexpected BMISS teardown: cache-only eviction of HomeAP (leaving NeighborAP) + markDisconnected + interactive hint */
+    tb376fc_wifi_a11_set_aps_ex(&st, &aps[1], 1u, 105000ull, 0u);
+    assert(st.ap_count == 1u);
+    assert(memcmp(st.aps[0].bssid, aps[1].bssid, 6u) == 0);
+    assert(st.hw_ready == 1u);
+    assert(st.last_hw_scan_ms == 0ull); /* Must NOT stamp 105000ms as an OTA RF scan! */
+
+    tb376fc_wifi_a11_mark_disconnected(&st);
+    tb376fc_wifi_a11_note_interactive_scan(&st, 1u);
+    assert(st.associated == 0u && st.state == TB376FC_A11_S_INIT);
+    assert(st.interactive_scan_hint == 1u && st.unassoc_scan_streak == 0u);
+    assert(st.scan_abort_cooldown_until_ms == 0ull);
+
+    /* wifid immediately responds to M_LINK_CHANGED(down) with SET IOC_10 (+50ms):
+     * MUST trigger a fresh interactive OTA RF scan instead of locking out for 180s! */
+    uint8_t sreq[TB376FC_A11_SCAN_REQ_BYTES];
+    memset(sreq, 0, sizeof(sreq));
+    uint32_t slen = sizeof(sreq);
+    int32_t val = 0;
+    uint32_t act = 0u;
+    assert(tb376fc_wifi_a11_handle_ioctl(
+        &st, 1, TB376FC_A11_IOC_SCAN_REQ, &val, sreq, &slen, sizeof(sreq), 105050ull, &act) == 0);
+    assert((act & TB376FC_A11_ACT_START_HW_SCAN) != 0u);
+    assert((act & TB376FC_A11_ACT_HW_SCAN_INTERACTIVE) != 0u);
+
+    /* Early-uptime regression check (now_ms < 30s TTL): last_hw_scan_ms == 0 still triggers immediately */
+    tb376fc_wifi_a11_set_aps(&st, aps, 2u, 4000ull);
+    tb376fc_wifi_a11_set_aps_ex(&st, &aps[1], 1u, 5000ull, 0u);
+    assert(st.last_hw_scan_ms == 0ull);
+    tb376fc_wifi_a11_mark_disconnected(&st);
+    tb376fc_wifi_a11_note_interactive_scan(&st, 1u);
+    act = 0u;
+    assert(tb376fc_wifi_a11_handle_ioctl(
+        &st, 1, TB376FC_A11_IOC_SCAN_REQ, &val, sreq, &slen, sizeof(sreq), 5050ull, &act) == 0);
+    assert((act & TB376FC_A11_ACT_START_HW_SCAN) != 0u);
+    assert((act & TB376FC_A11_ACT_HW_SCAN_INTERACTIVE) != 0u);
+
+    /* Once the real OTA RF scan completes (from_hw_scan=1), last_hw_scan_ms is stamped and normal TTL applies */
+    tb376fc_wifi_a11_set_aps_ex(&st, aps, 2u, 109000ull, 1u);
+    assert(st.ap_count == 2u && st.last_hw_scan_ms == 109000ull);
+    act = 0u;
+    assert(tb376fc_wifi_a11_handle_ioctl(
+        &st, 1, TB376FC_A11_IOC_SCAN_REQ, &val, sreq, &slen, sizeof(sreq), 110000ull, &act) == 0);
+    assert((act & TB376FC_A11_ACT_POST_SCAN_DONE_NOW) != 0u);
+    assert((act & TB376FC_A11_ACT_START_HW_SCAN) == 0u);
+}
+
 int main(void) {
     test_struct_sizes_and_power();
     test_scan_result_24a446_wire_layout();
     test_caps_chans_state_and_assoc();
     test_event_ring_24a446_abi();
     test_unassoc_scan_ttl_interactive_and_abort_cooldown();
+    test_bmiss_eviction_immediate_rescan();
     printf("PASS [test_wifi_apple80211]: WIFI APPLE80211 UNIT TESTS PASSED (logs=%u)\n", gLogCount);
     return 0;
 }

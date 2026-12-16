@@ -1768,18 +1768,22 @@ IOReturn Tb376fcIrisVpuUserClient::externalMethod(
                                 logVpuDbgQueueBoundedLocked();
                                 logVpuSmmuFaultsLocked();
                             }
-                            if (gVpuRt->ctrl.dma_quiesce_required) {
-                                /* FW failed to ACK STOP while holding outIova/nalIova: hard-reset VPU
-                                 * (PAS_SHUTDOWN(9) + VideoCC collapse) and unmap before outDma_/nalDma_
-                                 * can ever be resized or freed. */
-                                IOLog("[tb376fc-vpu] decode_abort force_reset sid=%u rc=%d\n", sid, rc);
-                                (void)tb376fc_iris_vpu_ctrl_force_reset(&gVpuRt->ctrl);
-                                releaseAllDpbLocked();
-                                releaseIdleScratchLocked();
-                                gVpuRt->s2idleSkipCount = 0u;
-                                gVpuRt->idleFsm.active_sessions = 0u;
-                                tb376fc_vpu_idle_on_collapsed(&gVpuRt->idleFsm);
-                                __atomic_store_n(&tb376fc_vpu_idle_collapses, gVpuRt->idleFsm.collapse_count, __ATOMIC_RELEASE);
+                            if (rc != TB376FC_VPU_OK && gVpuRt->ctrl.dma_quiesce_required) {
+                                if (tb376fc_iris_vpu_ctrl_should_force_reset_on_quiesce(&gVpuRt->ctrl, clientId_)) {
+                                    /* FW failed to ACK STOP while holding outIova/nalIova and no other client is live:
+                                     * hard-reset VPU (PAS_SHUTDOWN(9) + VideoCC collapse) and unmap before outDma_/nalDma_
+                                     * can ever be resized or freed. */
+                                    IOLog("[tb376fc-vpu] decode_abort force_reset sid=%u rc=%d\n", sid, rc);
+                                    (void)tb376fc_iris_vpu_ctrl_force_reset(&gVpuRt->ctrl);
+                                    releaseAllDpbLocked();
+                                    releaseIdleScratchLocked();
+                                    gVpuRt->s2idleSkipCount = 0u;
+                                    gVpuRt->idleFsm.active_sessions = 0u;
+                                    tb376fc_vpu_idle_on_collapsed(&gVpuRt->idleFsm);
+                                    __atomic_store_n(&tb376fc_vpu_idle_collapses, gVpuRt->idleFsm.collapse_count, __ATOMIC_RELEASE);
+                                } else {
+                                    IOLog("[tb376fc-vpu] decode_abort defer force_reset sid=%u rc=%d (other client live)\n", sid, rc);
+                                }
                             }
                             if (rc == TB376FC_VPU_OK) {
                                 vpuCopy(&lastRes_, &res, sizeof(res));

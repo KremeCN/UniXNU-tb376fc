@@ -365,6 +365,18 @@ void tb376fc_wifi_a11_set_aps(
     uint32_t count,
     uint64_t now_ms);
 
+/* Update cached AP list with explicit OTA-scan provenance.
+ * When from_hw_scan != 0, behaves identically to tb376fc_wifi_a11_set_aps().
+ * When from_hw_scan == 0 (cache-only mutation such as BSSID eviction on teardown),
+ * replaces the cached AP list without stamping last_hw_scan_ms = now_ms and clears
+ * last_hw_scan_ms = 0 so the next SCAN_REQ schedules a fresh OTA RF scan immediately. */
+void tb376fc_wifi_a11_set_aps_ex(
+    Tb376fcWifiA11State *st,
+    const Tb376fcWifiA11Ap *aps,
+    uint32_t count,
+    uint64_t now_ms,
+    uint32_t from_hw_scan);
+
 /* Mark the next scan as interactive (30s OTA TTL); optionally clear sleep-abort cooldown. */
 void tb376fc_wifi_a11_note_interactive_scan(
     Tb376fcWifiA11State *st,

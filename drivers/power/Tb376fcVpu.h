@@ -736,6 +736,7 @@ typedef struct Tb376fcVpuSession {
     uint32_t raw_bytes;
     bool raw_inflight;
     bool drain_active;
+    bool drain_eos_seen;
     bool started;
     Tb376fcVpu420vLayout layout;
 } Tb376fcVpuSession;
@@ -1256,6 +1257,9 @@ int tb376fc_iris_vpu_ctrl_close_client_sessions(
     bool *out_force_reset);
 int tb376fc_iris_vpu_ctrl_shutdown(Tb376fcVpuController *ctrl);
 int tb376fc_iris_vpu_ctrl_force_reset(Tb376fcVpuController *ctrl);
+bool tb376fc_iris_vpu_ctrl_should_force_reset_on_quiesce(
+    const Tb376fcVpuController *ctrl,
+    uint32_t owner_client_id);
 int tb376fc_vpu_validate_fw_chunk(
     Tb376fcVpuFwUploadState *state,
     bool fw_booted,

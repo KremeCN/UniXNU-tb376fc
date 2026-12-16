@@ -499,6 +499,14 @@ int tb376fc_vpu_ipc_destroy_session(Tb376fcVpuIpcClient *c) {
         rc = c->ops.call_method(
             c->ops.ctx, c->conn, TB376FC_VPU_UC_DRAIN_AND_DESTROY_SESSION,
             &sidScalar, 1u, nullptr, 0u, nullptr, nullptr, nullptr, nullptr);
+        if (rc != 0 && c->ops.service_close != nullptr) {
+            /* Failed destroy may leave the kernel UserClient holding a stuck
+             * session slot (causing subsequent CREATE_SESSION to fail with -EBUSY).
+             * Close the stale connection so clientClose() tears down any orphaned
+             * session and recovery opens a clean UserClient connection. */
+            c->ops.service_close(c->ops.ctx, c->conn);
+            c->conn = 0u;
+        }
     }
     c->session_id = 0u;
     memset(&c->session_info, 0, sizeof(c->session_info));

@@ -1893,10 +1893,27 @@ static void testWmiRoamEvent0xb001BmissSilentDisconnect() {
                    sizeof(Tb376fcWifiApEntry), offsetof(Tb376fcWifiApEntry, bssid), prevBssid) == 0u);
         assert(scanTbl.count == 2u);
 
-        /* Sync evicted scan table into Tb376fcWifiA11State & verify M_LINK_CHANGED(down, reason=4) wire bytes */
+        /* Sync evicted scan table into Tb376fcWifiA11State & verify immediate post-BMISS OTA rescan */
         Tb376fcWifiA11State a11;
         const uint8_t staMac[6] = {0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee};
         tb376fc_wifi_a11_init(&a11, staMac, nullptr, nullptr);
+        Tb376fcWifiA11Ap origAps[3];
+        std::memset(origAps, 0, sizeof(origAps));
+        std::memcpy(origAps[0].bssid, macA, 6u); origAps[0].channel = 36u; origAps[0].band_5ghz = 1u; origAps[0].rssi_dbm = -50;
+        std::memcpy(origAps[1].bssid, prevBssid, 6u); origAps[1].channel = 6u; origAps[1].band_5ghz = 0u; origAps[1].rssi_dbm = -60;
+        std::memcpy(origAps[2].bssid, macC, 6u); origAps[2].channel = 149u; origAps[2].band_5ghz = 1u; origAps[2].rssi_dbm = -65;
+        tb376fc_wifi_a11_set_aps(&a11, origAps, 3u, 20000ull);
+        tb376fc_wifi_a11_complete_assoc(
+            &a11, TB376FC_A11_ASSOC_RES_SUCCESS, 0u, &origAps[1],
+            TB376FC_A11_AUTH_LOWER_OPEN, TB376FC_A11_AUTH_UPPER_WPA2_PSK, 72u);
+        a11.interactive_scan_hint = 0u;
+        a11.unassoc_scan_streak = 4u;
+
+        Tb376fcWifiPsScanPacer bmissPacer;
+        tb376fc_wifi_ps_scan_pacer_init(&bmissPacer);
+        bmissPacer.burst_count = 6u;
+        bmissPacer.last_done_ms = 20900ull;
+
         Tb376fcWifiA11Ap a11Aps[2];
         std::memset(a11Aps, 0, sizeof(a11Aps));
         for (uint32_t i = 0u; i < scanTbl.count; ++i) {
@@ -1905,12 +1922,44 @@ static void testWmiRoamEvent0xb001BmissSilentDisconnect() {
             a11Aps[i].band_5ghz = scanTbl.aps[i].band_5ghz;
             a11Aps[i].rssi_dbm = scanTbl.aps[i].rssi_dbm;
         }
-        tb376fc_wifi_a11_set_aps(&a11, a11Aps, scanTbl.count, 21000ull);
+        /* Cache-only eviction sync MUST NOT stamp last_hw_scan_ms = 21000ms */
+        tb376fc_wifi_a11_set_aps_ex(&a11, a11Aps, scanTbl.count, 21000ull, 0u);
         assert(a11.ap_count == 2u);
+        assert(a11.last_hw_scan_ms == 0ull);
         assert(std::memcmp(a11.aps[0].bssid, macA, 6u) == 0);
         assert(std::memcmp(a11.aps[1].bssid, macC, 6u) == 0);
+
+        /* Awake markDisconnectedToA11 path: disconnect + interactive hint + scan pacer reset */
         tb376fc_wifi_a11_mark_disconnected(&a11);
+        tb376fc_wifi_a11_note_interactive_scan(&a11, 1u);
+        tb376fc_wifi_ps_scan_pacer_reset_interactive(&bmissPacer, 21000ull);
         assert(a11.associated == 0u && a11.state == TB376FC_A11_S_INIT);
+        assert(a11.interactive_scan_hint == 1u && a11.unassoc_scan_streak == 0u);
+        assert(bmissPacer.burst_count == 0u && bmissPacer.last_done_ms == 0ull);
+
+        /* Immediate post-BMISS wifid SET IOC_10 (+50ms): MUST trigger interactive HW rescan + fast 45ms pacer */
+        uint8_t sreq[TB376FC_A11_SCAN_REQ_BYTES];
+        std::memset(sreq, 0, sizeof(sreq));
+        uint32_t slen = sizeof(sreq);
+        int32_t sval = 0;
+        uint32_t sact = 0u;
+        assert(tb376fc_wifi_a11_handle_ioctl(
+            &a11, 1, TB376FC_A11_IOC_SCAN_REQ, &sval, sreq, &slen, sizeof(sreq), 21050ull, &sact) == 0);
+        assert((sact & TB376FC_A11_ACT_START_HW_SCAN) != 0u);
+        assert((sact & TB376FC_A11_ACT_HW_SCAN_INTERACTIVE) != 0u);
+        uint64_t readyAt = 0ull;
+        assert(!tb376fc_wifi_ps_scan_pacer_on_req_ex(
+            &bmissPacer, TB376FC_WIFI_PS_MODE_FULL, false, false, a11.ap_count, 21050ull, &readyAt));
+        assert(readyAt == 21050ull + TB376FC_WIFI_PS_SCAN_DONE_FAST_MS);
+
+        /* S2Idle invariant: while asleep, HW scan remains suppressed and pacer still defers by 20s */
+        assert(!tb376fc_wifi_ps_should_queue_hw_scan(true, false, false));
+        Tb376fcWifiPsScanPacer sleepPacer;
+        tb376fc_wifi_ps_scan_pacer_init(&sleepPacer);
+        uint64_t sleepReadyAt = 0ull;
+        assert(!tb376fc_wifi_ps_scan_pacer_on_req_ex(
+            &sleepPacer, TB376FC_WIFI_PS_MODE_FULL, true, false, a11.ap_count, 21050ull, &sleepReadyAt));
+        assert(sleepReadyAt == 21050ull + TB376FC_WIFI_PS_SCAN_DONE_SLEEP_DEFER_MS);
 
         uint8_t linkDown[TB376FC_A11_LINK_CHANGED_BYTES];
         tb376fc_wifi_a11_encode_link_changed(1u, -90, -95, tdPlan.link_down_reason, linkDown);

@@ -156,11 +156,12 @@ void tb376fc_wifi_a11_set_mac(Tb376fcWifiA11State *st, const uint8_t sta_mac[6])
     a11_copy(st->sta_mac, sta_mac, 6u);
 }
 
-void tb376fc_wifi_a11_set_aps(
+void tb376fc_wifi_a11_set_aps_ex(
     Tb376fcWifiA11State *st,
     const Tb376fcWifiA11Ap *aps,
     uint32_t count,
-    uint64_t now_ms) {
+    uint64_t now_ms,
+    uint32_t from_hw_scan) {
     if (!st) return;
     if (count > TB376FC_A11_MAX_APS) {
         count = TB376FC_A11_MAX_APS;
@@ -185,14 +186,29 @@ void tb376fc_wifi_a11_set_aps(
     st->ap_count = kept;
     st->scan_cursor = 0u;
     st->beacon_scan_cursor = 0u;
-    st->scan_in_progress = 0u;
     st->scan_generation += 1u;
-    st->last_hw_scan_ms = now_ms;
-    st->scan_abort_cooldown_until_ms = 0ull;
-    st->hw_ready = 1u;
-    if (st->state == TB376FC_A11_S_SCAN) {
-        st->state = st->associated ? TB376FC_A11_S_RUN : TB376FC_A11_S_INIT;
+    if (from_hw_scan != 0u) {
+        st->scan_in_progress = 0u;
+        st->last_hw_scan_ms = now_ms;
+        st->scan_abort_cooldown_until_ms = 0ull;
+        st->hw_ready = 1u;
+        if (st->state == TB376FC_A11_S_SCAN) {
+            st->state = st->associated ? TB376FC_A11_S_RUN : TB376FC_A11_S_INIT;
+        }
+    } else {
+        /* Cache-only mutation (e.g. teardown BSSID eviction): never stamp
+         * last_hw_scan_ms as if an OTA RF scan just occurred; clear it so
+         * the next SCAN_REQ triggers a fresh OTA refresh immediately. */
+        st->last_hw_scan_ms = 0ull;
     }
+}
+
+void tb376fc_wifi_a11_set_aps(
+    Tb376fcWifiA11State *st,
+    const Tb376fcWifiA11Ap *aps,
+    uint32_t count,
+    uint64_t now_ms) {
+    tb376fc_wifi_a11_set_aps_ex(st, aps, count, now_ms, 1u);
 }
 
 void tb376fc_wifi_a11_note_interactive_scan(
@@ -1073,8 +1089,9 @@ int tb376fc_wifi_a11_handle_ioctl(
                 (st->scan_abort_cooldown_until_ms != 0ull && now_ms < st->scan_abort_cooldown_until_ms) ? 1u : 0u;
             uint32_t trig_hw = 0u;
             if (!in_abort_cooldown &&
-                now_ms >= st->last_hw_scan_ms &&
-                (now_ms - st->last_hw_scan_ms) >= hw_ttl_ms) {
+                (st->last_hw_scan_ms == 0ull ||
+                 (now_ms >= st->last_hw_scan_ms &&
+                  (now_ms - st->last_hw_scan_ms) >= hw_ttl_ms))) {
                 trig_hw = 1u;
             }
             if (out_actions) {

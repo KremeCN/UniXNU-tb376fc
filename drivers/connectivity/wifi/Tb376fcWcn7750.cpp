@@ -2107,7 +2107,7 @@ static bool ceReapRxOne(uintptr_t bar_va, WcnCeRxPipe *p, uint8_t *out_buf, size
 static uint32_t getWifiSettingsEnabled(void);
 static ifnet_t getWifiEn1Ifp(void);
 static void attachWifiEn1Interface(const uint8_t mac[6]);
-static void syncScanTblToA11(const uint8_t *live_mac);
+static void syncScanTblToA11(const uint8_t *live_mac, bool from_hw_scan);
 static void clearA11ScanStateOnFatal(void);
 static void postWifiKevEvent(uint32_t event_code, const void *payload, uint32_t payload_len);
 static void servicePendingWifiEventsNoHw(bool hw_live);
@@ -3948,7 +3948,7 @@ static int runStageW2ScanOnBar(
           gWmi.sta_mac[3], gWmi.sta_mac[4], gWmi.sta_mac[5]);
     if (getWifiSettingsEnabled() != 0u) {
         tb376fc_wifi_iokit_update_mac(gWmi.sta_mac);
-        syncScanTblToA11(gWmi.sta_mac);
+        syncScanTblToA11(gWmi.sta_mac, false);
     }
     if (ifnet_t en1 = getWifiEn1Ifp()) {
         const errno_t llRc = ifnet_set_lladdr(en1, gWmi.sta_mac, ETHER_ADDR_LEN);
@@ -4518,7 +4518,7 @@ static int runStageW2ScanOnBar(
         gAssoc.state = TB376FC_WIFI_ASSOC_IDLE;
         if (tdPlan.evict_scan_bssid) {
             const uint32_t evicted = evictBssidFromScanTbl(prevBssid);
-            syncScanTblToA11(nullptr);
+            syncScanTblToA11(nullptr, false);
             IOLog("[tb376fc-wifi-dp] bmiss teardown evict=%u aps=%u rsn=%u\n",
                   evicted, gScanTbl.count, tdPlan.link_down_reason);
         }
@@ -4610,7 +4610,7 @@ static int runStageW2ScanOnBar(
                 gFormattedScanLen = 0u;
                 __atomic_store_n(&tb376fc_wifi_scan_ap_count, gScanTbl.count, __ATOMIC_RELEASE);
                 unlockStateSpin();
-                syncScanTblToA11(nullptr);
+                syncScanTblToA11(nullptr, true);
                 dropStaleBgHwScanReq();
             }
         } else {
@@ -5022,7 +5022,7 @@ static int runStageW2ScanOnBar(
             }
         }
         if (getWifiSettingsEnabled() != 0u) {
-            syncScanTblToA11(macValid ? gWmi.sta_mac : nullptr);
+            syncScanTblToA11(macValid ? gWmi.sta_mac : nullptr, true);
             const uint32_t initScanSt = 0u;
             postWifiKevEvent(TB376FC_A11_M_POWER_CHANGED, nullptr, 0u);
             postWifiKevEvent(TB376FC_A11_M_SCAN_DONE, &initScanSt, sizeof(initScanSt));
@@ -6123,6 +6123,9 @@ static void clearA11ScanStateOnFatal(void) {
 
 static void markDisconnectedToA11(bool ap_initiated, uint32_t reason, const uint8_t bssid[6]) {
     if (!gA11 || !gA11StateLock) return;
+    const bool asleep = isWifiSleepScanSuppressedNow();
+    const bool fatalNow = (__atomic_load_n(&gWifiPsRt.ps.wpss_fatal, __ATOMIC_ACQUIRE) != 0u);
+    const uint64_t nowMs = wifiNowMs();
     IOLockLock(gA11StateLock);
     if (ap_initiated || gA11->last_deauth_valid == 0u) {
         gA11->last_deauth_reason = static_cast<int32_t>(reason);
@@ -6134,6 +6137,18 @@ static void markDisconnectedToA11(bool ap_initiated, uint32_t reason, const uint
         gA11->last_deauth_valid = 1u;
     }
     tb376fc_wifi_a11_mark_disconnected(gA11);
+    if (!asleep && !fatalNow) {
+        tb376fc_wifi_a11_note_interactive_scan(gA11, 1u);
+        tb376fc_wifi_ps_scan_pacer_reset_interactive(&gWifiScanPacer, nowMs);
+        if (gWifiScanPacer.pending != 0u && gWifiScanPacer.deferred_in_sleep == 0u) {
+            __atomic_store_n(&gPendingScanDoneAtMs, gWifiScanPacer.ready_at_ms, __ATOMIC_RELEASE);
+            __atomic_store_n(&gBgRescanAfterMs,
+                             gWifiScanPacer.ready_at_ms + TB376FC_WIFI_PS_BG_RESCAN_DELAY_MS,
+                             __ATOMIC_RELEASE);
+        } else {
+            clampBgRescanAfterMsLocked(nowMs);
+        }
+    }
     IOLockUnlock(gA11StateLock);
 }
 static uint32_t isA11PowerOn(void) {
@@ -6241,7 +6256,7 @@ static void maybeLogWifiA11Stats(bool force_first) {
           pwr, aps);
 }
 
-static void syncScanTblToA11(const uint8_t *live_mac) {
+static void syncScanTblToA11(const uint8_t *live_mac, bool from_hw_scan) {
     if (!gA11 || !gA11StateLock) return;
     Tb376fcWifiA11Ap *tmpAps = static_cast<Tb376fcWifiA11Ap *>(
         IOMallocData(sizeof(Tb376fcWifiA11Ap) * TB376FC_A11_MAX_APS));
@@ -6273,7 +6288,8 @@ static void syncScanTblToA11(const uint8_t *live_mac) {
     if (live_mac && (live_mac[0] | live_mac[1] | live_mac[2] | live_mac[3] | live_mac[4] | live_mac[5]) != 0u) {
         tb376fc_wifi_a11_set_mac(gA11, live_mac);
     }
-    tb376fc_wifi_a11_set_aps(gA11, tmpAps, cnt, wifiNowMs());
+    tb376fc_wifi_a11_set_aps_ex(
+        gA11, tmpAps, cnt, from_hw_scan ? wifiNowMs() : 0ull, from_hw_scan ? 1u : 0u);
     IOLockUnlock(gA11StateLock);
     IOFreeData(tmpAps, sizeof(Tb376fcWifiA11Ap) * TB376FC_A11_MAX_APS);
 }

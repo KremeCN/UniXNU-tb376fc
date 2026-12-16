@@ -3235,6 +3235,298 @@ static void testSuite16DecodeOrderSplitPscAndErrorDiagnostics() {
     tb376fc_iris_vpu_ctrl_set_dpb_ops(nullptr);
 }
 
+/* Suite 17: Concurrent HFI MSGQ isolation, teardown preservation, drain_frame EOF/has_drain_done
+ * reconciliation, and otherClientLive quiesce guard. */
+static void testSuite17ConcurrentMsgqIsolationDrainEofAndQuiesceGuard() {
+    std::vector<uint8_t> fw(8192u, 0u);
+    auto wr16 = [&](size_t off, uint16_t v) {
+        fw[off] = static_cast<uint8_t>(v & 0xffu);
+        fw[off + 1u] = static_cast<uint8_t>((v >> 8u) & 0xffu);
+    };
+    auto wr32 = [&](size_t off, uint32_t v) {
+        for (size_t i = 0u; i < 4u; ++i) fw[off + i] = static_cast<uint8_t>((v >> (i * 8u)) & 0xffu);
+    };
+    fw[0] = 0x7fu; fw[1] = 'E'; fw[2] = 'L'; fw[3] = 'F';
+    fw[4] = 1u; fw[5] = 1u; fw[6] = 1u;
+    wr16(16u, 2u); wr16(18u, 40u); wr32(20u, 1u); wr32(24u, 0x00100000u);
+    wr32(28u, 52u); wr16(40u, 52u); wr16(42u, 32u); wr16(44u, 2u);
+    wr32(52u + 4u, 0x1000u); wr32(52u + 8u, 0x000ff000u); wr32(52u + 12u, 0x000ff000u);
+    wr32(52u + 16u, 0x100u); wr32(52u + 20u, 0x100u); wr32(52u + 24u, 0x02000000u); wr32(52u + 28u, 0x1000u);
+    const size_t ph1 = 84u;
+    wr32(ph1 + 0u, 1u); wr32(ph1 + 4u, 0x1100u); wr32(ph1 + 8u, 0x00100000u); wr32(ph1 + 12u, 0x00100000u);
+    wr32(ph1 + 16u, 0x400u); wr32(ph1 + 20u, 0x1000u); wr32(ph1 + 24u, 5u); wr32(ph1 + 28u, 0x1000u);
+
+    struct IsoScratchMgr {
+        uint32_t live = 0u;
+        uint64_t nextIova = UINT64_C(0x3d000000);
+        static int acquireFn(void *raw, uint32_t, uint32_t bytes, uint64_t *outIova) {
+            auto *m = static_cast<IsoScratchMgr *>(raw);
+            m->live += 1u;
+            *outIova = m->nextIova;
+            m->nextIova += (static_cast<uint64_t>(bytes) + UINT64_C(0xfffff)) & ~UINT64_C(0xfffff);
+            return TB376FC_VPU_OK;
+        }
+        static void releaseFn(void *raw, uint32_t) {
+            auto *m = static_cast<IsoScratchMgr *>(raw);
+            if (m && m->live > 0u) m->live -= 1u;
+        }
+    };
+    struct IsoDpbMgr {
+        uint32_t liveSessions = 0u;
+        uint64_t nextIova = UINT64_C(0x58000000);
+        static int acquireFn(void *raw, uint32_t, uint32_t cnt, uint32_t bytes, Tb376fcVpuDpbSlot *out) {
+            auto *m = static_cast<IsoDpbMgr *>(raw);
+            m->liveSessions += 1u;
+            for (uint32_t d = 0u; d < cnt; ++d) {
+                out[d].iova = m->nextIova;
+                out[d].bytes = bytes;
+                out[d].reserved = 0u;
+                m->nextIova += (static_cast<uint64_t>(bytes) + 0xffffull) & ~0xffffull;
+            }
+            return TB376FC_VPU_OK;
+        }
+        static void releaseFn(void *raw, uint32_t) {
+            auto *m = static_cast<IsoDpbMgr *>(raw);
+            if (m && m->liveSessions > 0u) m->liveSessions -= 1u;
+        }
+    };
+
+    FakeVpuHw hw;
+    hw.injectPscOnDecode = false;
+    Tb376fcVpuMmioOps mmio{};
+    mmio.ctx = &hw; mmio.read32 = simRead32; mmio.write32 = simWrite32; mmio.allow_writes = true;
+    mmio.smmu_hw_map = simSmmuHwMap; mmio.smmu_hw_unmap = simSmmuHwUnmap;
+    Tb376fcVpuSmcOps smc{};
+    smc.ctx = &hw; smc.pas_is_supported = simPasSup; smc.pas_init_image = simPasInit;
+    smc.pas_mem_setup = simPasMem; smc.pas_auth_and_reset = simPasAuth; smc.pas_shutdown = simPasShut;
+    smc.mem_protect_video_var = simMemProtectVideoVar; smc.allow_mutating = true;
+
+    IsoScratchMgr scMgr;
+    IsoDpbMgr dpbMgr;
+    Tb376fcVpuScratchOps scOps = {&scMgr, &IsoScratchMgr::acquireFn, &IsoScratchMgr::releaseFn};
+    Tb376fcVpuDpbOps dpbOps = {&dpbMgr, &IsoDpbMgr::acquireFn, &IsoDpbMgr::releaseFn, nullptr};
+    tb376fc_iris_vpu_ctrl_set_scratch_ops(&scOps);
+    tb376fc_iris_vpu_ctrl_set_dpb_ops(&dpbOps);
+
+    Tb376fcVpuController ctrl{};
+    assert(tb376fc_iris_vpu_ctrl_init(&ctrl, TB376FC_VPU_BOOT_ACTIVE, &mmio, &smc) == TB376FC_VPU_OK);
+    std::vector<uint8_t> meta(65536u, 0u);
+    std::vector<uint8_t> carve(TB376FC_VPU_CARVEOUT_SIZE, 0u);
+    std::vector<uint8_t> uc(256u * 1024u, 0u);
+    hw.simRings = &ctrl.rings;
+    hw.simMmio = &ctrl.mmio;
+    assert(tb376fc_iris_vpu_ctrl_boot_fw(
+               &ctrl, fw.data(), fw.size(),
+               meta.data(), 0xa0000000ull, meta.size(),
+               carve.data(), TB376FC_VPU_CARVEOUT_BASE, carve.size(),
+               uc.data(), 0xa2000000ull, uc.size()) == TB376FC_VPU_OK);
+
+    auto pushRawMsg = [&](uint32_t sid, uint32_t dataBytes, uint64_t pts, uint32_t flags) {
+        uint8_t pkt[256];
+        Tb376fcVpuHfiBuffer b{};
+        b.type = TB376FC_VPU_HFI_BUF_RAW;
+        b.data_size = dataBytes;
+        b.timestamp = pts;
+        b.flags = flags;
+        assert(tb376fc_iris_vpu_hfi_build_buffer(
+                   pkt, sizeof(pkt), sid, hw.simRespSeq++, hw.simRespSeq++,
+                   TB376FC_VPU_HFI_PORT_RAW, &b) == TB376FC_VPU_OK);
+        auto *h = reinterpret_cast<Tb376fcVpuHfiHeader *>(pkt);
+        assert(tb376fc_iris_vpu_hfi_queue_push(
+                   &ctrl.rings, TB376FC_VPU_HFI_QID_MSGQ, pkt, h->size, nullptr) == TB376FC_VPU_OK);
+    };
+    auto pushBsDoneMsg = [&](uint32_t sid, uint64_t pts) {
+        uint8_t pkt[256];
+        Tb376fcVpuHfiBuffer b{};
+        b.type = TB376FC_VPU_HFI_BUF_BITSTREAM;
+        b.data_size = 16u;
+        b.timestamp = pts;
+        assert(tb376fc_iris_vpu_hfi_build_buffer(
+                   pkt, sizeof(pkt), sid, hw.simRespSeq++, hw.simRespSeq++,
+                   TB376FC_VPU_HFI_PORT_BITSTREAM, &b) == TB376FC_VPU_OK);
+        auto *h = reinterpret_cast<Tb376fcVpuHfiHeader *>(pkt);
+        assert(tb376fc_iris_vpu_hfi_queue_push(
+                   &ctrl.rings, TB376FC_VPU_HFI_QID_MSGQ, pkt, h->size, nullptr) == TB376FC_VPU_OK);
+    };
+    auto pushCmdAckMsg = [&](uint32_t sid, uint32_t cmdType, uint32_t port) {
+        uint8_t pkt[256];
+        assert(tb376fc_iris_vpu_hfi_hdr_init(pkt, sizeof(pkt), sid, hw.simRespSeq++) == TB376FC_VPU_OK);
+        assert(tb376fc_iris_vpu_hfi_pkt_append(
+                   pkt, sizeof(pkt), cmdType, TB376FC_VPU_HFI_FLAG_FW_SUCCESS,
+                   TB376FC_VPU_HFI_PAYLOAD_NONE, port, hw.simRespSeq++, nullptr, 0u) == TB376FC_VPU_OK);
+        auto *h = reinterpret_cast<Tb376fcVpuHfiHeader *>(pkt);
+        assert(tb376fc_iris_vpu_hfi_queue_push(
+                   &ctrl.rings, TB376FC_VPU_HFI_QID_MSGQ, pkt, h->size, nullptr) == TB376FC_VPU_OK);
+    };
+
+    const uint8_t au[] = {0, 0, 0, 1, 0x67, 0x64, 0x00, 0x1f, 0, 0, 0, 1, 0x65, 0x88, 0x84, 0x00};
+    std::vector<uint8_t> outBuf1(2u * 1024u * 1024u, 0u);
+    std::vector<uint8_t> outBuf2(2u * 1024u * 1024u, 0u);
+
+    Tb376fcVpuSessionConfig cfg{
+        TB376FC_VPU_CODEC_H264, 1280u, 720u, TB376FC_VPU_COLOR_NV12_LINEAR, TB376FC_VPU_WORK_MODE_2STAGE, 0u
+    };
+    Tb376fcVpuSessionInfo s1{}, s2{};
+    assert(tb376fc_iris_vpu_ctrl_create_session(&ctrl, 101u, &cfg, &s1) == TB376FC_VPU_OK);
+    assert(tb376fc_iris_vpu_ctrl_create_session(&ctrl, 102u, &cfg, &s2) == TB376FC_VPU_OK);
+
+    /* 1. Interleaved MSGQ packets across Session 1 & Session 2 + Session 1 teardown isolation:
+     *    Push Session 2's RAW(7777) + BS_DONE ahead of Session 1's RAW(1111) + BS_DONE. */
+    hw.dropDecodeReply = true;
+    pushRawMsg(s2.session_id, 1382400u, 7777ull, TB376FC_VPU_HFI_BUF_FLAG_KEYFRAME);
+    pushBsDoneMsg(s2.session_id, 7777ull);
+    pushRawMsg(s1.session_id, 1382400u, 1111ull, TB376FC_VPU_HFI_BUF_FLAG_KEYFRAME);
+    pushBsDoneMsg(s1.session_id, 1111ull);
+
+    Tb376fcVpuDecodeResult r1{};
+    assert(tb376fc_iris_vpu_ctrl_decode_frame(
+               &ctrl, s1.session_id, au, 0xa3000000ull, sizeof(au),
+               outBuf1.data(), 0xa4000000ull, static_cast<uint32_t>(outBuf1.size()),
+               1111ull, 0u, &r1) == TB376FC_VPU_OK);
+    assert(r1.pts_ns == 1111ull && r1.bytes_written == 1382400u);
+
+    /* Push another Session 2 RAW(8888) + BS_DONE into MSGQ BEFORE destroying Session 1:
+     * Session 1 teardown (STOP/CLOSE ACKs + trailing MSGQ drain) MUST NOT discard Session 2's packets! */
+    pushRawMsg(s2.session_id, 1382400u, 8888ull, TB376FC_VPU_HFI_BUF_FLAG_KEYFRAME);
+    pushBsDoneMsg(s2.session_id, 8888ull);
+    assert(tb376fc_iris_vpu_ctrl_drain_destroy_session(&ctrl, s1.session_id) == TB376FC_VPU_OK);
+
+    /* Open Session 3 while Session 2's packets are parked + push a 3rd packet for Session 2 in HW MSGQ:
+     * Session 3 create_session() (pollMsgQueue + drainAsyncErrors) MUST preserve Session 2's packets! */
+    pushRawMsg(s2.session_id, 1382400u, 9999ull, TB376FC_VPU_HFI_BUF_FLAG_KEYFRAME);
+    pushBsDoneMsg(s2.session_id, 9999ull);
+    Tb376fcVpuSessionInfo s3{};
+    assert(tb376fc_iris_vpu_ctrl_create_session(&ctrl, 103u, &cfg, &s3) == TB376FC_VPU_OK);
+
+    /* Session 2 MUST still retrieve ALL 3 parked frames (7777, 8888, 9999) in exact FIFO order! */
+    const uint64_t expectedS2Pts[3] = {7777ull, 8888ull, 9999ull};
+    for (uint32_t k = 0u; k < 3u; ++k) {
+        Tb376fcVpuDecodeResult r2{};
+        assert(tb376fc_iris_vpu_ctrl_decode_frame(
+                   &ctrl, s2.session_id, au, 0xa3100000ull, sizeof(au),
+                   outBuf2.data(), 0xa5000000ull, static_cast<uint32_t>(outBuf2.size()),
+                   expectedS2Pts[k], 0u, &r2) == TB376FC_VPU_OK);
+        assert(r2.pts_ns == expectedS2Pts[k] && r2.bytes_written == 1382400u);
+    }
+    hw.dropDecodeReply = false;
+    assert(tb376fc_iris_vpu_ctrl_drain_destroy_session(&ctrl, s3.session_id) == TB376FC_VPU_OK);
+
+    /* 2a. drain_frame(): terminal output carrying data_size > 0 + WIRE_EOS clears drain_active
+     *     and marks drain_eos_seen so the next drain_frame() returns clean 0B EOF without queuing
+     *     a stray RAW buffer or timing out! */
+    pushRawMsg(
+        s2.session_id, 1382400u, 4200ull,
+        TB376FC_VPU_HFI_BUF_FLAG_KEYFRAME | TB376FC_VPU_HFI_BUF_FLAG_WIRE_EOS);
+    Tb376fcVpuDecodeResult dr1{};
+    assert(tb376fc_iris_vpu_ctrl_drain_frame(
+               &ctrl, s2.session_id, outBuf2.data(), 0xa5000000ull,
+               static_cast<uint32_t>(outBuf2.size()), &dr1) == TB376FC_VPU_OK);
+    assert(dr1.bytes_written == 1382400u && dr1.pts_ns == 4200ull);
+    assert((dr1.flags & TB376FC_VPU_HFI_BUF_FLAG_WIRE_EOS) != 0u);
+    int s2Idx = -1;
+    for (uint32_t i = 0u; i < TB376FC_VPU_MAX_SESSIONS; ++i) {
+        if (ctrl.sessions[i].active && ctrl.sessions[i].session_id == s2.session_id) s2Idx = static_cast<int>(i);
+    }
+    assert(s2Idx >= 0);
+    assert(!ctrl.sessions[s2Idx].drain_active && ctrl.sessions[s2Idx].drain_eos_seen && !ctrl.sessions[s2Idx].raw_inflight);
+    const uint32_t rawQueuedBefore = hw.rawBufQueuedCount;
+    const uint32_t stopRawBefore = hw.stopRawCmds;
+    Tb376fcVpuDecodeResult dr2{};
+    assert(tb376fc_iris_vpu_ctrl_drain_frame(
+               &ctrl, s2.session_id, outBuf2.data(), 0xa5000000ull,
+               static_cast<uint32_t>(outBuf2.size()), &dr2) == TB376FC_VPU_OK);
+    assert(dr2.bytes_written == 0ull && (dr2.flags & TB376FC_VPU_HFI_BUF_FLAG_WIRE_EOS) != 0u);
+    assert(hw.rawBufQueuedCount == rawQueuedBefore);
+    assert(hw.stopRawCmds == stopRawBefore && ctrl.sessions[s2Idx].started);
+    assert(tb376fc_iris_vpu_ctrl_drain_destroy_session(&ctrl, s2.session_id) == TB376FC_VPU_OK);
+
+    /* 2b. drain_frame(): terminal output carrying data_size > 0 + FW_LAST behaves identically */
+    Tb376fcVpuSessionInfo s4{};
+    assert(tb376fc_iris_vpu_ctrl_create_session(&ctrl, 104u, &cfg, &s4) == TB376FC_VPU_OK);
+    pushRawMsg(
+        s4.session_id, 1382400u, 4300ull,
+        TB376FC_VPU_HFI_BUF_FLAG_KEYFRAME | TB376FC_VPU_HFI_BUF_FLAG_FW_LAST);
+    Tb376fcVpuDecodeResult drFw{};
+    assert(tb376fc_iris_vpu_ctrl_drain_frame(
+               &ctrl, s4.session_id, outBuf2.data(), 0xa5000000ull,
+               static_cast<uint32_t>(outBuf2.size()), &drFw) == TB376FC_VPU_OK);
+    assert(drFw.bytes_written == 1382400u && drFw.pts_ns == 4300ull);
+    const uint32_t rawQueuedBeforeFw = hw.rawBufQueuedCount;
+    Tb376fcVpuDecodeResult drFwEof{};
+    assert(tb376fc_iris_vpu_ctrl_drain_frame(
+               &ctrl, s4.session_id, outBuf2.data(), 0xa5000000ull,
+               static_cast<uint32_t>(outBuf2.size()), &drFwEof) == TB376FC_VPU_OK);
+    assert(drFwEof.bytes_written == 0ull && hw.rawBufQueuedCount == rawQueuedBeforeFw);
+    assert(tb376fc_iris_vpu_ctrl_drain_destroy_session(&ctrl, s4.session_id) == TB376FC_VPU_OK);
+
+    /* 2c. drain_frame(): HFI_INFO_DRAIN_LAST arriving while raw_inflight == true (with no RAW reply)
+     *     cleanly reconciles raw_inflight = false without leaving an orphaned buffer! */
+    Tb376fcVpuSessionInfo s5{};
+    assert(tb376fc_iris_vpu_ctrl_create_session(&ctrl, 105u, &cfg, &s5) == TB376FC_VPU_OK);
+    Tb376fcVpuDecodeResult dr5{};
+    assert(tb376fc_iris_vpu_ctrl_drain_frame(
+               &ctrl, s5.session_id, outBuf2.data(), 0xa5000000ull,
+               static_cast<uint32_t>(outBuf2.size()), &dr5) == TB376FC_VPU_OK);
+    assert(dr5.bytes_written == 0ull && (dr5.flags & TB376FC_VPU_HFI_BUF_FLAG_WIRE_EOS) != 0u);
+    int s5Idx = -1;
+    for (uint32_t i = 0u; i < TB376FC_VPU_MAX_SESSIONS; ++i) {
+        if (ctrl.sessions[i].active && ctrl.sessions[i].session_id == s5.session_id) s5Idx = static_cast<int>(i);
+    }
+    assert(s5Idx >= 0 && !ctrl.sessions[s5Idx].raw_inflight && !ctrl.sessions[s5Idx].drain_active);
+    assert(tb376fc_iris_vpu_ctrl_drain_destroy_session(&ctrl, s5.session_id) == TB376FC_VPU_OK);
+
+    /* 2d. drain_frame(): HFI_CMD_DRAIN ACK arriving BEFORE accompanying RAW BUFFER_DONE while
+     *     raw_inflight == true still captures the decoded frame instead of returning premature EOF! */
+    Tb376fcVpuSessionInfo s6{};
+    assert(tb376fc_iris_vpu_ctrl_create_session(&ctrl, 106u, &cfg, &s6) == TB376FC_VPU_OK);
+    pushCmdAckMsg(s6.session_id, TB376FC_VPU_HFI_CMD_DRAIN, TB376FC_VPU_HFI_PORT_BITSTREAM);
+    pushRawMsg(
+        s6.session_id, 1382400u, 5500ull,
+        TB376FC_VPU_HFI_BUF_FLAG_KEYFRAME | TB376FC_VPU_HFI_BUF_FLAG_WIRE_EOS);
+    Tb376fcVpuDecodeResult dr6{};
+    assert(tb376fc_iris_vpu_ctrl_drain_frame(
+               &ctrl, s6.session_id, outBuf2.data(), 0xa5000000ull,
+               static_cast<uint32_t>(outBuf2.size()), &dr6) == TB376FC_VPU_OK);
+    assert(dr6.bytes_written == 1382400u && dr6.pts_ns == 5500ull);
+    assert(tb376fc_iris_vpu_ctrl_drain_destroy_session(&ctrl, s6.session_id) == TB376FC_VPU_OK);
+
+    /* 3. otherClientLive guard on DECODE_FRAME dma_quiesce_required:
+     *    When client 201 times out with STOP ACK failure while client 202 is live,
+     *    tb376fc_iris_vpu_ctrl_should_force_reset_on_quiesce() MUST return false so client 202
+     *    keeps decoding undisturbed; once client 202 closes, force_reset is permitted! */
+    Tb376fcVpuSessionInfo sA{}, sB{};
+    assert(tb376fc_iris_vpu_ctrl_create_session(&ctrl, 201u, &cfg, &sA) == TB376FC_VPU_OK);
+    assert(tb376fc_iris_vpu_ctrl_create_session(&ctrl, 202u, &cfg, &sB) == TB376FC_VPU_OK);
+
+    hw.dropDecodeReply = true;
+    hw.failStopAck = true;
+    Tb376fcVpuDecodeResult failA{};
+    assert(tb376fc_iris_vpu_ctrl_decode_frame(
+               &ctrl, sA.session_id, au, 0xa3200000ull, sizeof(au),
+               outBuf1.data(), 0xa4100000ull, static_cast<uint32_t>(outBuf1.size()),
+               6000ull, 0u, &failA) == TB376FC_VPU_ERR_TIMEOUT);
+    assert(ctrl.dma_quiesce_required);
+    assert(!tb376fc_iris_vpu_ctrl_should_force_reset_on_quiesce(&ctrl, 201u));
+
+    /* Client 202 continues decoding and closes cleanly without force_reset killing it */
+    hw.dropDecodeReply = false;
+    hw.failStopAck = false;
+    Tb376fcVpuDecodeResult okB{};
+    assert(tb376fc_iris_vpu_ctrl_decode_frame(
+               &ctrl, sB.session_id, au, 0xa3300000ull, sizeof(au),
+               outBuf2.data(), 0xa5100000ull, static_cast<uint32_t>(outBuf2.size()),
+               6100ull, TB376FC_VPU_HFI_BUF_FLAG_KEYFRAME, &okB) == TB376FC_VPU_OK);
+    assert(okB.bytes_written > 0ull);
+    assert(tb376fc_iris_vpu_ctrl_drain_destroy_session(&ctrl, sB.session_id) == TB376FC_VPU_OK);
+
+    /* Now no other client is live -> force_reset is permitted and reclaims everything cleanly */
+    assert(tb376fc_iris_vpu_ctrl_should_force_reset_on_quiesce(&ctrl, 201u));
+    assert(tb376fc_iris_vpu_ctrl_force_reset(&ctrl) == TB376FC_VPU_OK);
+    assert(!ctrl.dma_quiesce_required && scMgr.live == 0u && dpbMgr.liveSessions == 0u);
+    tb376fc_iris_vpu_ctrl_set_scratch_ops(nullptr);
+    tb376fc_iris_vpu_ctrl_set_dpb_ops(nullptr);
+}
+
 int main(int argc, char **argv) {
     const char *fwPath = (argc > 1) ? argv[1] : "";
     testSuite1SafetyAndUnclockedBarrier();
@@ -3253,6 +3545,7 @@ int main(int argc, char **argv) {
     testSuite14PscCropOffsetsAndDisplayDims();
     testSuite15StreamingBFramePipelineAndDrain();
     testSuite16DecodeOrderSplitPscAndErrorDiagnostics();
-    std::printf("PASS [test_vpu]: 16/16 suites PASS (unclocked barrier, real vpu30_2v.mbn PAS ELF, SMMU 0x1940/0x1947, 420v+UBWC roundtrip, HFI v4 H.264 decode+PSC+shutdown, standby-tier/a1-tier boot-arg compat, session abort & PSC SMMU safety, boot rollback & timeout force-reset & contiguous FW upload, single-session scratch guard & failed clientClose recovery & multi-PSC DPB pool growth, VideoToolbox AVCC/HVCC->Annex-B & 420v bridge & sandbox grant parity, 4-session per-session scratch & HEVC Main/Main10 HFI profile/level/tier, idle-collapse re-wake & AON MVP NoC LPI recovery, MVS0 retained-reset & pre-PAS preset ordering & UC/carveout scrub & FW_LAST, real-world HEVC wire enums/dynamic scratch/Lucid Evo 576MHz PLL0/10-frame BS+RAW drain & DPB top-up/1080p fast copy, PSC HFI_PROP_CROP_OFFSETS 1920x1088->1920x1080 & non-zero crop, streaming B-frame DPB buffering & HFI_CMD_DRAIN, decode-order output & split-PSC single-RESUME & preserved error/DBGQ diagnostics)\n");
+    testSuite17ConcurrentMsgqIsolationDrainEofAndQuiesceGuard();
+    std::printf("PASS [test_vpu]: 17/17 suites PASS (unclocked barrier, real vpu30_2v.mbn PAS ELF, SMMU 0x1940/0x1947, 420v+UBWC roundtrip, HFI v4 H.264 decode+PSC+shutdown, standby-tier/a1-tier boot-arg compat, session abort & PSC SMMU safety, boot rollback & timeout force-reset & contiguous FW upload, single-session scratch guard & failed clientClose recovery & multi-PSC DPB pool growth, VideoToolbox AVCC/HVCC->Annex-B & 420v bridge & sandbox grant parity, 4-session per-session scratch & HEVC Main/Main10 HFI profile/level/tier, idle-collapse re-wake & AON MVP NoC LPI recovery, MVS0 retained-reset & pre-PAS preset ordering & UC/carveout scrub & FW_LAST, real-world HEVC wire enums/dynamic scratch/Lucid Evo 576MHz PLL0/10-frame BS+RAW drain & DPB top-up/1080p fast copy, PSC HFI_PROP_CROP_OFFSETS 1920x1088->1920x1080 & non-zero crop, streaming B-frame DPB buffering & HFI_CMD_DRAIN, decode-order output & split-PSC single-RESUME & preserved error/DBGQ diagnostics, concurrent MSGQ isolation & drain EOF/has_drain_done & otherClientLive quiesce guard)\n");
     return 0;
 }

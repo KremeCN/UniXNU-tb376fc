@@ -186,6 +186,9 @@ struct MockConn {
     uint32_t hwReorderDelay = 0u;
     std::vector<uint64_t> hwDpbPts;
     uint32_t drainCalls = 0u;
+    bool drainTagLastWithWireEos = false;
+    bool drainForcePtsMismatch = false;
+    bool drainEmitExtraOrphan = false;
 };
 
 struct MockVpuKernel {
@@ -205,6 +208,7 @@ struct MockVpuKernel {
     uint32_t createCalls = 0u;
     uint32_t destroyCalls = 0u;
     bool failCreateSession = false;
+    bool failDestroySession = false;
     MockConn conns[8];
 
     MockConn *lookup(uintptr_t handle) {
@@ -367,7 +371,16 @@ struct MockVpuKernel {
                         mc->hwDpbPts.erase(mc->hwDpbPts.begin() + static_cast<ptrdiff_t>(minIdx));
                         k->fillPattern(mc, 0u, emitPts);
                         res.bytes_written = lay.total_bytes;
-                        res.pts_ns = emitPts;
+                        res.pts_ns = mc->drainForcePtsMismatch ? (emitPts + 999999ull) : emitPts;
+                        if (mc->drainTagLastWithWireEos && mc->hwDpbPts.empty()) {
+                            res.flags = TB376FC_VPU_HFI_BUF_FLAG_WIRE_EOS;
+                        }
+                    } else if (mc->drainEmitExtraOrphan) {
+                        mc->drainEmitExtraOrphan = false;
+                        k->fillPattern(mc, 0u, 888888ull);
+                        res.bytes_written = lay.total_bytes;
+                        res.pts_ns = 888888ull;
+                        res.flags = TB376FC_VPU_HFI_BUF_FLAG_FW_LAST;
                     } else {
                         res.bytes_written = 0ull;
                         res.flags = TB376FC_VPU_HFI_BUF_FLAG_WIRE_EOS;
@@ -481,6 +494,9 @@ struct MockVpuKernel {
             }
             case TB376FC_VPU_UC_DRAIN_AND_DESTROY_SESSION:
                 assert(scalarIn && scalarInCnt >= 1u && static_cast<uint32_t>(scalarIn[0]) == mc->sessionId);
+                if (k->failDestroySession) {
+                    return -ETIMEDOUT;
+                }
                 k->destroyCalls += 1u;
                 mc->sessionId = 0u;
                 return 0;
@@ -1733,6 +1749,197 @@ static void testSuite16AutoNextReconfigureKeepsImmediateEmission() {
     assert(kern.createCalls == kern.destroyCalls && kern.mapCalls == kern.unmapCalls);
 }
 
+/* Suite 17: Failed destroy/reset/reconfigure recovery (no poisoned -ENOTCONN state,
+ * full metadata/param-set rollback) and EOF flush refcon safety edge cases. */
+static void testSuite17FailedResetReconfigureRecoveryAndFlushSafety() {
+    MockVpuKernel kern;
+    kern.fwBooted = true;
+    MockVtSession vt;
+    Tb376fcVpuIpcOps iops = kern.ops();
+    Tb376fcVtEmitOps eops = vt.ops();
+
+    Tb376fcVtDecoder dec;
+    tb376fc_vt_decoder_init(&dec, &iops, &eops);
+
+    const uint8_t vps1[] = {0x40, 0x01, 0x0c, 0x01};
+    const uint8_t pps1[] = {0x44, 0x01, 0xc0, 0xf2};
+    const uint8_t pps2[] = {0x44, 0x01, 0xc1, 0xe0};
+    auto sps1080 = makeHevcSps(1u, 120u, 1u, 1920u, 1080u, 0u, 0u, 2u);
+    auto sps360 = makeHevcSps(1u, 93u, 1u, 640u, 360u, 0u, 0u, 2u);
+    auto sps720 = makeHevcSps(1u, 120u, 1u, 1280u, 720u, 0u, 0u, 2u);
+    Tb376fcVtParamSetSlice ps1080[3] = {{vps1, sizeof(vps1)}, {sps1080.data(), sps1080.size()}, {pps1, sizeof(pps1)}};
+    Tb376fcVtParamSetSlice ps360[3] = {{vps1, sizeof(vps1)}, {sps360.data(), sps360.size()}, {pps2, sizeof(pps2)}};
+    Tb376fcVtParamSetSlice ps720[3] = {{vps1, sizeof(vps1)}, {sps720.data(), sps720.size()}, {pps1, sizeof(pps1)}};
+    Tb376fcVtDecoderConfig cfg1080{
+        TB376FC_VT_CODEC_HVC1, 1920u, 1080u, 4u, TB376FC_VT_PIXEL_FMT_420V, 0u, ps1080, 3u, 0u
+    };
+    Tb376fcVtDecoderConfig cfg360{
+        TB376FC_VT_CODEC_HVC1, 640u, 360u, 4u, TB376FC_VT_PIXEL_FMT_420V, 0u, ps360, 3u, 0u
+    };
+    Tb376fcVtDecoderConfig cfg720f{
+        TB376FC_VT_CODEC_HVC1, 1280u, 720u, 4u, TB376FC_VT_PIXEL_FMT_420F, 0u, ps720, 3u, 0u
+    };
+
+    const uint8_t hevcIdr[] = {0x26, 0x01, 0xaf, 0x08};
+    auto hvccIdr = wrapLen4(hevcIdr, sizeof(hevcIdr));
+
+    assert(tb376fc_vt_decoder_begin_session(&dec, &cfg1080) == 0);
+    Tb376fcVtSampleInput f0{hvccIdr.data(), hvccIdr.size(), 1000ull, reinterpret_cast<void *>(0x6100u), 0u};
+    assert(tb376fc_vt_decoder_decode_sample(&dec, &f0) == 0);
+    assert(vt.emitted.size() == 1u);
+
+    /* 1. Failed destroy_session() inside reset() MUST NOT leave active==true with session_id==0;
+     *    next decode transparently reopens IPC + creates fresh HW session instead of returning -ENOTCONN! */
+    kern.failDestroySession = true;
+    assert(tb376fc_vt_decoder_reset(&dec) == -ETIMEDOUT);
+    assert(!dec.active && dec.needs_hw_session_reset && dec.ipc.session_id == 0u && dec.ipc.conn == 0u);
+    assert(kern.mapCalls == kern.unmapCalls);
+    kern.failDestroySession = false;
+
+    Tb376fcVtSampleInput f1{hvccIdr.data(), hvccIdr.size(), 2000ull, reinterpret_cast<void *>(0x6101u), 0u};
+    assert(tb376fc_vt_decoder_decode_sample(&dec, &f1) == 0);
+    assert(dec.active && !dec.needs_hw_session_reset && dec.ipc.session_id != 0u);
+    assert(vt.emitted.size() == 2u && vt.emitted[1].refcon == reinterpret_cast<void *>(0x6101u));
+    assert(vt.emitted[1].pb != nullptr && vt.emitted[1].pb->width == 1920u && vt.emitted[1].pb->height == 1080u);
+
+    /* 2. Failed create_session() inside reset() also marks active=false + needs_hw_session_reset=true
+     *    and cleanly recovers on the next decode_sample(). */
+    kern.failCreateSession = true;
+    assert(tb376fc_vt_decoder_reset(&dec) == -EBUSY);
+    assert(!dec.active && dec.needs_hw_session_reset && dec.ipc.session_id == 0u);
+    kern.failCreateSession = false;
+
+    Tb376fcVtSampleInput f2{hvccIdr.data(), hvccIdr.size(), 3000ull, reinterpret_cast<void *>(0x6102u), 0u};
+    assert(tb376fc_vt_decoder_decode_sample(&dec, &f2) == 0);
+    assert(dec.active && !dec.needs_hw_session_reset && dec.ipc.session_id != 0u);
+    assert(vt.emitted.size() == 3u && vt.emitted[2].refcon == reinterpret_cast<void *>(0x6102u));
+
+    /* 3a. Failed reconfigure() during destroy_session() rolls back width/height/format/param_sets
+     *     and lets a retry of reconfigure() succeed cleanly! */
+    const std::vector<uint8_t> saved1080Ps(dec.param_sets_buf, dec.param_sets_buf + dec.param_sets_bytes);
+    const uint32_t cfgCallsBefore = vt.configureCalls;
+    kern.failDestroySession = true;
+    assert(tb376fc_vt_decoder_reconfigure(&dec, &cfg360) == -ETIMEDOUT);
+    assert(!dec.active && dec.needs_hw_session_reset && dec.ipc.session_id == 0u);
+    assert(dec.width == 1920u && dec.height == 1080u && dec.output_pixel_format == TB376FC_VT_PIXEL_FMT_420V);
+    assert(dec.param_sets_bytes == saved1080Ps.size() &&
+           std::memcmp(dec.param_sets_buf, saved1080Ps.data(), saved1080Ps.size()) == 0);
+    assert(vt.configureCalls == cfgCallsBefore);
+    kern.failDestroySession = false;
+
+    assert(tb376fc_vt_decoder_reconfigure(&dec, &cfg360) == 0);
+    assert(dec.active && !dec.needs_hw_session_reset && dec.width == 640u && dec.height == 360u);
+    assert(vt.configureCalls == cfgCallsBefore + 1u && vt.lastCfgW == 640u && vt.lastCfgH == 360u);
+    Tb376fcVtSampleInput f3{hvccIdr.data(), hvccIdr.size(), 4000ull, reinterpret_cast<void *>(0x6103u), 0u};
+    assert(tb376fc_vt_decoder_decode_sample(&dec, &f3) == 0);
+    assert(vt.emitted.size() == 4u && vt.emitted[3].pb != nullptr &&
+           vt.emitted[3].pb->width == 640u && vt.emitted[3].pb->height == 360u);
+
+    /* 3b. Failed reconfigure() during create_session() rolls back to 640x360 '420v' and recovers
+     *     transparently on a direct decode_sample() call! */
+    kern.failCreateSession = true;
+    assert(tb376fc_vt_decoder_reconfigure(&dec, &cfg720f) == -EBUSY);
+    assert(!dec.active && dec.needs_hw_session_reset && dec.ipc.session_id == 0u);
+    assert(dec.width == 640u && dec.height == 360u && dec.output_pixel_format == TB376FC_VT_PIXEL_FMT_420V);
+    kern.failCreateSession = false;
+
+    Tb376fcVtSampleInput f4{hvccIdr.data(), hvccIdr.size(), 5000ull, reinterpret_cast<void *>(0x6104u), 0u};
+    assert(tb376fc_vt_decoder_decode_sample(&dec, &f4) == 0);
+    assert(dec.active && !dec.needs_hw_session_reset && dec.width == 640u && dec.height == 360u);
+    assert(vt.emitted.size() == 5u && vt.emitted[4].refcon == reinterpret_cast<void *>(0x6104u));
+
+    /* 4. end_session() from failed-reset recovery state fails closed cleanly with zero leaks */
+    kern.failCreateSession = true;
+    assert(tb376fc_vt_decoder_reset(&dec) == -EBUSY);
+    assert(!dec.active && dec.needs_hw_session_reset);
+    kern.failCreateSession = false;
+    tb376fc_vt_decoder_end_session(&dec);
+    assert(!dec.active && !dec.needs_hw_session_reset);
+    assert(kern.mapCalls == kern.unmapCalls);
+    assert(tb376fc_vt_decoder_decode_sample(&dec, &f4) == -EINVAL);
+    assert(tb376fc_vt_decoder_reset(&dec) == -EINVAL);
+    assert(tb376fc_vt_decoder_reconfigure(&dec, &cfg360) == -EINVAL);
+
+    /* 5. EOF flush() edge cases:
+     *    5a) Terminal WIRE_EOS on last non-empty drained frame stops drain loop without extra IPC.
+     *    5b) PTS-mismatched drained frame still pairs with oldest pending refcon (never NULL),
+     *        and extra orphan drained frame with no pending inputs is not emitted with NULL refcon.
+     *    5c) hw_buffered_frames == 0 with leftover unmatched pending_inputs still emits FRAME_DROPPED. */
+    vt.emitted.clear();
+    auto avcSps = makeH264Sps(100u, 40u, 1u, 0u, 0u, 1280u, 720u, true, true, 2u);
+    const uint8_t avcPps[] = {0x68u, 0xeeu, 0x3cu, 0x80u};
+    const Tb376fcVtParamSetSlice avcPs[2] = {{avcSps.data(), avcSps.size()}, {avcPps, sizeof(avcPps)}};
+    Tb376fcVtDecoderConfig avcCfg{
+        TB376FC_VT_CODEC_AVC1, 1280u, 720u, 4u, TB376FC_VT_PIXEL_FMT_420V, 0u, avcPs, 2u, 0u
+    };
+    const uint8_t idrNal[] = {0x65u, 0x88u, 0x84u, 0x00u};
+    const uint8_t pNal[] = {0x41u, 0x9au, 0x22u, 0x11u};
+    auto avccIdr = wrapLen4(idrNal, sizeof(idrNal));
+    auto avccP = wrapLen4(pNal, sizeof(pNal));
+
+    assert(tb376fc_vt_decoder_begin_session(&dec, &avcCfg) == 0);
+    MockConn *mc = kern.lookup(dec.ipc.conn);
+    assert(mc != nullptr);
+    mc->hwReorderDelay = 2u;
+    mc->drainTagLastWithWireEos = true;
+    const uint64_t ptsA[3] = {100ull, 300ull, 200ull};
+    for (uint32_t i = 0u; i < 3u; ++i) {
+        const auto &b = (i == 0u) ? avccIdr : avccP;
+        Tb376fcVtSampleInput s{
+            b.data(), b.size(), ptsA[i],
+            reinterpret_cast<void *>(static_cast<uintptr_t>(0x7100u + i)),
+            TB376FC_VT_DECODE_FLAG_ENABLE_REORDER
+        };
+        assert(tb376fc_vt_decoder_decode_sample(&dec, &s) == 0);
+    }
+    assert(dec.hw_buffered_frames == 2u);
+    assert(tb376fc_vt_decoder_flush(&dec) == 0);
+    assert(mc->drainCalls == 2u); /* Stopped on terminal WIRE_EOS without redundant 3rd drain! */
+    assert(vt.emitted.size() == 3u);
+    for (uint32_t i = 0u; i < 3u; ++i) {
+        assert(vt.emitted[i].refcon != nullptr && vt.emitted[i].pb != nullptr);
+    }
+
+    /* 5b) Mismatched PTS drained frame + extra orphan drained frame with no pending inputs */
+    vt.emitted.clear();
+    assert(tb376fc_vt_decoder_reset(&dec) == 0);
+    mc = kern.lookup(dec.ipc.conn);
+    assert(mc != nullptr);
+    mc->hwReorderDelay = 1u;
+    mc->drainTagLastWithWireEos = false;
+    mc->drainForcePtsMismatch = true;
+    mc->drainEmitExtraOrphan = true;
+    mc->drainCalls = 0u;
+    Tb376fcVtSampleInput m0{avccIdr.data(), avccIdr.size(), 1000ull, reinterpret_cast<void *>(0x7201u), 0u};
+    Tb376fcVtSampleInput m1{avccP.data(), avccP.size(), 2000ull, reinterpret_cast<void *>(0x7202u), 0u};
+    assert(tb376fc_vt_decoder_decode_sample(&dec, &m0) == 0);
+    assert(tb376fc_vt_decoder_decode_sample(&dec, &m1) == 0);
+    assert(dec.hw_buffered_frames == 1u);
+    assert(tb376fc_vt_decoder_flush(&dec) == 0);
+    /* Exactly 2 emitted frames (m0 + m1 with real non-NULL refcons); extra orphan frame NOT emitted with NULL! */
+    assert(vt.emitted.size() == 2u);
+    assert(vt.emitted[0].refcon != nullptr && vt.emitted[1].refcon != nullptr);
+    assert(vt.emitted[1].refcon == reinterpret_cast<void *>(0x7202u));
+
+    /* 5c) hw_buffered_frames == 0 with leftover unmatched pending_inputs -> emits FRAME_DROPPED */
+    vt.emitted.clear();
+    assert(tb376fc_vt_decoder_reset(&dec) == 0);
+    dec.pending_inputs[0].in_use = true;
+    dec.pending_inputs[0].pts_ns = 9000ull;
+    dec.pending_inputs[0].decode_seq = 1ull;
+    dec.pending_inputs[0].frame_refcon = reinterpret_cast<void *>(0x7300u);
+    dec.pending_inputs[0].do_not_output = false;
+    assert(dec.hw_buffered_frames == 0u);
+    assert(tb376fc_vt_decoder_flush(&dec) == 0);
+    assert(!dec.pending_inputs[0].in_use);
+    assert(vt.emitted.size() == 1u);
+    assert(vt.emitted[0].refcon == reinterpret_cast<void *>(0x7300u));
+    assert(vt.emitted[0].pb == nullptr && (vt.emitted[0].infoFlags & TB376FC_VT_EMIT_FLAG_FRAME_DROPPED) != 0u);
+
+    tb376fc_vt_decoder_end_session(&dec);
+    assert(kern.mapCalls == kern.unmapCalls);
+}
+
 }  // namespace
 
 int main() {
@@ -1752,6 +1959,7 @@ int main() {
     testSuite14HwBufferedBFrameStreamingAndDrain();
     testSuite15DefaultImmediateEmissionForHevc();
     testSuite16AutoNextReconfigureKeepsImmediateEmission();
-    std::printf("PASS [test_vpu_vt]: 16/16 suites PASS (H.264/HEVC lifecycle, 64KiB OOB, SPS/PPS/VPS 10-bit/4:2:2/4:4:4/interlaced/>4K fail-closed, B-frame PTS reorder & refcon pairing, seek/discontinuity DPB reset, PSC remap, concurrent sessions, direct IPC, real 10-frame/1080p/HEVC streams, 1080p coded-1088 crop & sync invalidate, HW-buffered B-frame streaming & drain, default 1-for-1 immediate emission, MSE auto-next reconfigure & downscale/upscale)\n");
+    testSuite17FailedResetReconfigureRecoveryAndFlushSafety();
+    std::printf("PASS [test_vpu_vt]: 17/17 suites PASS (H.264/HEVC lifecycle, 64KiB OOB, SPS/PPS/VPS 10-bit/4:2:2/4:4:4/interlaced/>4K fail-closed, B-frame PTS reorder & refcon pairing, seek/discontinuity DPB reset, PSC remap, concurrent sessions, direct IPC, real 10-frame/1080p/HEVC streams, 1080p coded-1088 crop & sync invalidate, HW-buffered B-frame streaming & drain, default 1-for-1 immediate emission, MSE auto-next reconfigure & downscale/upscale, failed reset/reconfigure recovery & EOF flush refcon safety)\n");
     return 0;
 }
