@@ -86,14 +86,14 @@ namespace {
 //   - t2 ActiveEff runs 5x A720-Big (dom1/dom3, dpc=121) at the cool 1824 MHz knee (row 11) while
 //     clamping hot Prime X4 (dom2, dpc=295) down to 1478 MHz (row 7, -45% X4 power on tsens0 s1..3)
 //     and Eff (dom0) to ~1075-1190 MHz -> keeps die cool (cap=0) and GPU OPP avg >= 9.7!
-//   - t1 ThermalCap (80-82.9 C soft cap) steps A720-Big to 1401 MHz (row 7, +9% over 1286M while
-//     shedding ~30% less power than 1632M so t1 reliably cools) and Prime X4 to 1228 MHz (row 5),
-//     keeping (0x7C, 0x80) Big placement on soft cap and (0x03, 0x80) 979 MHz Eff on >=83 C severe.
+//   - t1 ThermalCap (75-81.9 C soft cap) steps 5x A720-Big symmetrically to 1401 MHz (row 7) and caps
+//     avoided Prime X4 (dom2, dpc=295) down to 787 MHz (row 2) to free shared-die thermal headroom,
+//     keeping (0x7C, 0x83) 5-Big placement through 81.9 C and (0x03, 0x80) Eff only on >=82 C hard rail.
 //   - t3 LaunchTurbo (< 68 C cold boot / fg+in >= 3 burst) caps <= 2323 MHz Big / <= 2300 MHz Prime
 //     so boot never spikes shared-die thermal peaks.
 constexpr uint32_t kSmoothEpssTierMhz[TB376FC_SMOOTH_CPU_TIER_COUNT][4] = {
     {  700U,  800U,  800U,  800U }, // t0 Idle (>= 500ms or S2Idle): 614 / 787 / 787 / 787 MHz
-    { 1050U, 1420U, 1250U, 1420U }, // t1 ThermalCap (80 C soft cap): 979 / 1401 / 1228 / 1401 MHz
+    { 1050U, 1420U,  850U, 1420U }, // t1 ThermalCap (75..81.9 C): 979 / 1401 / 787 / 1401 MHz
     { 1200U, 1850U, 1550U, 1850U }, // t2 ActiveEff (120 Hz cool UI): ~1075-1190 / 1824 / 1478 / 1824 MHz
     { 1650U, 2350U, 2300U, 2350U }, // t3 LaunchTurbo (< 68 C burst): 1632 / 2323 / ~2169-2284 / 2323 MHz
 };
@@ -576,11 +576,16 @@ void tb376fc_epss_eval_responsiveness_core(
     out->touchTailActive = touchTailActive;
     out->opp11ThermalBlocked = st->opp11ThermalBlocked;
     out->opp10ThermalBlocked = st->opp10ThermalBlocked;
+    // Gate Eff-core eviction (preferredMask=0x03) strictly to the true hard CPU safety rail (>= 82.0 C)
+    // so soft 79 C cpuSevereThermal (cleared at 76.5 C) and GPU-only severeThermal retain symmetric
+    // 5x A720-Big placement (0x7C, migrationMask=0x83) without stalling backboardd onto 979 MHz Eff cores.
+    const bool hardCpuThermal = in->tsensValid && (cpuD >= TB376FC_EPSS_HARD_CPU_THERMAL_DC);
     out->cpuPref = tb376fc_epss_plan_cpu_preference(
         in->s2idleState, cpuTier,
         dieWarmForTurbo, coolPrimeBurst,
-        in->thermalCapped, in->cpuSevereThermal,
-        in->severeThermal);
+        in->thermalCapped || in->cpuSevereThermal || in->severeThermal,
+        hardCpuThermal,
+        false);
 }
 
 void tb376fc_epss_apply_responsiveness_hooks(

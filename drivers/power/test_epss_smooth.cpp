@@ -174,14 +174,14 @@ void testAbiAndTierLut() {
           tb376fc_epss_tier_mhz(TB376FC_SMOOTH_CPU_TIER_LAUNCH_TURBO, 0U));
     // Cool sweet-spot ActiveEff (t2) & ThermalCap (t1):
     // 5x A720-Big (dom1/dom3, dpc=121) runs at 1824 MHz (t2) / 1401 MHz (t1) while clamping hot
-    // Prime X4 (dom2, dpc=295) down to 1478 MHz (t2) / 1228 MHz (t1) so GPU retains OPP 10-11 headroom!
+    // Prime X4 (dom2, dpc=295) down to 1478 MHz (t2) / 787 MHz (t1) so GPU retains OPP headroom!
     CHECK(tb376fc_epss_tier_mhz(TB376FC_SMOOTH_CPU_TIER_ACTIVE_EFF, 3U) == 1850U);
     CHECK(tb376fc_epss_tier_mhz(TB376FC_SMOOTH_CPU_TIER_ACTIVE_EFF, 1U) == 1850U);
     CHECK(tb376fc_epss_tier_mhz(TB376FC_SMOOTH_CPU_TIER_ACTIVE_EFF, 2U) == 1550U);
     CHECK(tb376fc_epss_tier_mhz(TB376FC_SMOOTH_CPU_TIER_ACTIVE_EFF, 0U) == 1200U);
     CHECK(tb376fc_epss_tier_mhz(TB376FC_SMOOTH_CPU_TIER_THERMAL_CAP, 3U) == 1420U);
     CHECK(tb376fc_epss_tier_mhz(TB376FC_SMOOTH_CPU_TIER_THERMAL_CAP, 1U) == 1420U);
-    CHECK(tb376fc_epss_tier_mhz(TB376FC_SMOOTH_CPU_TIER_THERMAL_CAP, 2U) == 1250U);
+    CHECK(tb376fc_epss_tier_mhz(TB376FC_SMOOTH_CPU_TIER_THERMAL_CAP, 2U) == 850U);
     CHECK(tb376fc_epss_tier_mhz(TB376FC_SMOOTH_CPU_TIER_THERMAL_CAP, 0U) == 1050U);
 
     // Bounds checks
@@ -740,6 +740,49 @@ void testHeterogeneousCpuPlacement() {
     CHECK((pSevGpu.preferredMask & pSevGpu.migrationMask) == 0ULL);
     CHECK(pSevGpu.preferredMask == TB376FC_SM8735_CPU_MASK_EFF);
     CHECK(pSevGpu.migrationMask == TB376FC_SM8735_CPU_MASK_PRIME_X4);
+
+    // Verify responsiveness core gates Eff-core eviction (0x03) strictly to cpuD >= 82.0 C:
+    // soft 79.5 C cpuSevereThermal & GPU-only severeThermal (cpu=74 C) MUST keep 5x A720-Big (0x7C, 0x83)!
+    {
+        Tb376fcEpssRespState rst{};
+        Tb376fcEpssRespInput rin{};
+        Tb376fcEpssRespOutput rout{};
+        rin.nowNs = 70000ULL * kMs;
+        rin.s2idleState = TB376FC_S2IDLE_STATE_ACTIVE;
+        rin.touchActive = true;
+        rin.gpuBusy = true;
+        rin.tsensValid = true;
+        rin.tsensCpuDeciC = 795;
+        rin.tsensGpuDeciC = 735;
+        rin.tsensMaxDeciC = 795;
+        rin.thermalCapped = true;
+        rin.cpuSevereThermal = true;
+        tb376fc_epss_eval_responsiveness_core(&rst, &rin, TB376FC_SMOOTH_CPU_TIER_THERMAL_CAP, 8U, 11U, &rout);
+        CHECK(rout.cpuPref.preferredMask == TB376FC_SM8735_CPU_MASK_PERF_A720);
+        CHECK(rout.cpuPref.migrationMask == (TB376FC_SM8735_CPU_MASK_PRIME_X4 | TB376FC_SM8735_CPU_MASK_EFF));
+
+        // GPU-only severe (gpu=79 C, cpu=74 C) keeps symmetric 5x Big (0x7C, 0x83)
+        rin.nowNs += 20ULL * kMs;
+        rin.tsensCpuDeciC = 740;
+        rin.tsensGpuDeciC = 790;
+        rin.tsensMaxDeciC = 790;
+        rin.cpuSevereThermal = false;
+        rin.severeThermal = true;
+        tb376fc_epss_eval_responsiveness_core(&rst, &rin, TB376FC_SMOOTH_CPU_TIER_THERMAL_CAP, 3U, 6U, &rout);
+        CHECK(rout.cpuPref.preferredMask == TB376FC_SM8735_CPU_MASK_PERF_A720);
+        CHECK(rout.cpuPref.migrationMask == (TB376FC_SM8735_CPU_MASK_PRIME_X4 | TB376FC_SM8735_CPU_MASK_EFF));
+
+        // True hard CPU thermal rail (cpu >= 82.0 C) engages Eff-core (0x03) safety steering
+        rin.nowNs += 20ULL * kMs;
+        rin.tsensCpuDeciC = TB376FC_EPSS_HARD_CPU_THERMAL_DC;
+        rin.tsensGpuDeciC = 740;
+        rin.tsensMaxDeciC = TB376FC_EPSS_HARD_CPU_THERMAL_DC;
+        rin.cpuSevereThermal = true;
+        rin.severeThermal = false;
+        tb376fc_epss_eval_responsiveness_core(&rst, &rin, TB376FC_SMOOTH_CPU_TIER_THERMAL_CAP, 8U, 11U, &rout);
+        CHECK(rout.cpuPref.preferredMask == TB376FC_SM8735_CPU_MASK_EFF);
+        CHECK(rout.cpuPref.migrationMask == TB376FC_SM8735_CPU_MASK_PRIME_X4);
+    }
 
     // Simulate XNU choose_processor() with default Cool Active A720-first plan (0x7C, 0x03) on 8 idle cores:
     //   1. Boot-stranded backboardd/UI thread with last_processor == CPU 0 -> EVICTED to CPU 2..6 (A720 Big)!

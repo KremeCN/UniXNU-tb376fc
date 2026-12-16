@@ -1373,7 +1373,8 @@ void testDispPacing01SmoothGovP14() {
         static_assert(kA825ThmTurboBlockPkgBootDc == 740, "boot-only turboBlockPkg must be 740 dC");
         static_assert(kA825ThmTurboBlockCpuDc == 660, "CPU turbo block must stay 660 dC");
         static_assert(kA825ThmCpuCapOnDc == 750, "CPU soft cap must be 750 dC");
-        static_assert(kA825ThmCpuCapOffDc == 700, "CPU soft cap clear must be 700 dC");
+        static_assert(kA825ThmCpuCapOffDc == 725, "CPU soft cap clear must be 725 dC");
+        static_assert(kA825ThmCpuSevereOffDc == 765, "CPU severe clear must be 765 dC");
         static_assert(kA825ThmGpuMidOnDc == 730, "GPU Tier 1 (OPP 8) must engage at 730 dC");
         static_assert(kA825ThmGpuMidOffDc == 700, "GPU Tier 1 must clear at 700 dC");
         static_assert(kA825ThmGpuStep7OnDc == 745, "GPU Tier 1b (OPP 7) must engage at 745 dC");
@@ -1513,18 +1514,18 @@ void testDispPacing01SmoothGovP14() {
         tb376fcA825EvalSmoothGovP14(&st, &inT2StepUp, 0u, 200u, &out);
         assert(!out.gpuThermalCapped && !out.gpuThermalStep7 && out.gpuThermalMid && out.tgtOpp == 8u && out.tgtBw == 11u);
 
-        // 8d. CPU 75.0 C -> trips t1 cap, holds at 71.0 C, clears at 70.0 C -> back to t2!
+        // 8d. CPU 75.0 C -> trips t1 cap, holds at 73.0 C, clears at 72.5 C -> back to t2!
         auto inCpu75 = mkIn(100140u, false, true, 50000u, false, 750, 690, 750);
         tb376fcA825EvalSmoothGovP14(&st, &inCpu75, 0u, 200u, &out);
         assert(out.thermalCapped && !out.cpuSevereThermal && out.cpuTier == 1u && !out.gpuThermalMid && out.tgtOpp == 10u);
         const uint32_t pkCpu = tb376fcA825PackThermalCapState(out.thermalCapped, out.cpuSevereThermal, out.gpuThermalMid, out.gpuThermalCapped, out.severeThermal);
         assert((pkCpu & 0xffu) == 1u && ((pkCpu >> 8) & 0xffu) == 1u && ((pkCpu >> 16) & 0xffu) == 0u);
 
-        auto inCpuHold = mkIn(100160u, false, true, 50000u, false, 710, 690, 710);
+        auto inCpuHold = mkIn(100160u, false, true, 50000u, false, 730, 690, 730);
         tb376fcA825EvalSmoothGovP14(&st, &inCpuHold, 0u, 200u, &out);
         assert(out.thermalCapped && out.cpuTier == 1u);
 
-        auto inCpuClr = mkIn(100180u, false, true, 50000u, false, 700, 690, 700);
+        auto inCpuClr = mkIn(100180u, false, true, 50000u, false, 725, 690, 725);
         tb376fcA825EvalSmoothGovP14(&st, &inCpuClr, 0u, 200u, &out);
         assert(!out.thermalCapped && out.cpuTier == 2u);
 
@@ -1570,10 +1571,10 @@ void testDispPacing01SmoothGovP14() {
                 out24.thermalCapped, out24.cpuSevereThermal, out24.gpuThermalMid, out24.gpuThermalCapped, out24.severeThermal);
             assert((pkCpuSev & 0xffu) == 2u && ((pkCpuSev >> 8) & 0xffu) == 2u && ((pkCpuSev >> 16) & 0xffu) == 0u);
 
-            // Hysteresis hold at cpu=76 C, gpu=69 C, pkg=76 C (still > 74 C clear) -> OPP 8 / BW 11, NOT OPP 3!
-            auto inCpu76Hold = mkIn(200020u, false, true, 50000u, false, 760, 690, 760);
-            inCpu76Hold.heavyCompHint = true;
-            tb376fcA825EvalSmoothGovP14(&st24, &inCpu76Hold, 0u, 200u, &out24);
+            // Hysteresis hold at cpu=77 C, gpu=69 C, pkg=77 C (still > 76.5 C clear) -> OPP 8 / BW 11, NOT OPP 3!
+            auto inCpu77Hold = mkIn(200020u, false, true, 50000u, false, 770, 690, 770);
+            inCpu77Hold.heavyCompHint = true;
+            tb376fcA825EvalSmoothGovP14(&st24, &inCpu77Hold, 0u, 200u, &out24);
             assert(out24.cpuSevereThermal && !out24.severeThermal);
             assert(out24.cpuTier == 1u && out24.tgtOpp == 8u && out24.tgtBw == 11u);
 
@@ -1590,10 +1591,10 @@ void testDispPacing01SmoothGovP14() {
             assert((pkCpuSevWarm & 0xffu) == 2u && ((pkCpuSevWarm >> 8) & 0xffu) == 2u &&
                    ((pkCpuSevWarm >> 16) & 0xffu) == 1u && tb376fcA825ThermalCapOppCeil(pkCpuSevWarm) == 7u);
 
-            // Clear cpuSevere at cpu=74 C (gpu=69 C -> clears gpuThermalMid & gpuThermalStep7 too -> OPP 10 / BW 11!)
-            auto inCpu74Clr = mkIn(200060u, false, true, 50000u, false, 740, 690, 740);
-            inCpu74Clr.heavyCompHint = true;
-            tb376fcA825EvalSmoothGovP14(&st24, &inCpu74Clr, 0u, 200u, &out24);
+            // Clear cpuSevere at cpu=76.5 C (gpu=69 C -> clears gpuThermalMid & gpuThermalStep7 too -> OPP 10 / BW 11!)
+            auto inCpu765Clr = mkIn(200060u, false, true, 50000u, false, 765, 690, 765);
+            inCpu765Clr.heavyCompHint = true;
+            tb376fcA825EvalSmoothGovP14(&st24, &inCpu765Clr, 0u, 200u, &out24);
             assert(!out24.cpuSevereThermal && !out24.severeThermal && out24.thermalCapped);
             assert(out24.cpuTier == 1u && out24.tgtOpp == 10u && out24.tgtBw == 11u);
 

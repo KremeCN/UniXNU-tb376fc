@@ -1726,10 +1726,10 @@ static constexpr int32_t  kA825ThmTurboBlockPkgDc      = 700;  // 70.0 C pkg -> 
 static constexpr int32_t  kA825ThmTurboBlockPkgBootDc  = 740;  // 74.0 C pkg -> t3 -> t2 (bootTurboActive == 1 ONLY)
 static constexpr int32_t  kA825ThmTurboClearCpuDc      = 610;  // 61.0 C CPU clear
 static constexpr int32_t  kA825ThmTurboClearPkgDc      = 650;  // 65.0 C pkg clear
-static constexpr int32_t  kA825ThmCpuCapOnDc           = 750;  // 75.0 C CPU -> <= t1 (keeps t2 ActiveEff through 66-74 C)
-static constexpr int32_t  kA825ThmCpuCapOffDc          = 700;  // 70.0 C CPU clear
+static constexpr int32_t  kA825ThmCpuCapOnDc           = 750;  // 75.0 C CPU -> <= t1 (keeps t2 ActiveEff through 66-74.9 C)
+static constexpr int32_t  kA825ThmCpuCapOffDc          = 725;  // 72.5 C CPU clear (-2.5 C hysteresis; avoids 70 C trap)
 static constexpr int32_t  kA825ThmCpuSevereOnDc        = 790;  // 79.0 C CPU -> cpuSevere: CPU <= t1, GPU <= OPP 8/7/6/5 stair-step
-static constexpr int32_t  kA825ThmCpuSevereOffDc       = 740;  // 74.0 C CPU severe clear (-5 C hysteresis)
+static constexpr int32_t  kA825ThmCpuSevereOffDc       = 765;  // 76.5 C CPU severe clear (-2.5 C hysteresis; clears cleanly at ~75 C soak)
 static constexpr int32_t  kA825ThmCpuSevereGpuStep7Dc  = 740;  // 74.0 C GPU -> OPP 7 (873 MHz, 0x140) under cpuSevere
 static constexpr int32_t  kA825ThmCpuSevereGpuStep6Dc  = 755;  // 75.5 C GPU -> OPP 6 (763 MHz, 0x100) under cpuSevere
 static constexpr int32_t  kA825ThmCpuSevereGpuStep5Dc  = 770;  // 77.0 C GPU -> OPP 5 (688 MHz, 0x0e0) under cpuSevere

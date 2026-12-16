@@ -232,6 +232,9 @@ uint32_t tb376fc_epss_compute_touch_fast_tier(
     int32_t  tsensMaxDeciC,
     uint32_t packedThermalCapState);
 
+/* Hard CPU die thermal rail (deci-C) above which wakeups are steered to cool Eff cores (0x03). */
+#define TB376FC_EPSS_HARD_CPU_THERMAL_DC        820
+
 /* Pure-core SM8735P thermal-budget-aware heterogeneous CPU preference planner */
 Tb376fcEpssCpuPrefPlan tb376fc_epss_plan_cpu_preference(
     uint32_t s2idleState,
