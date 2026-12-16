@@ -1,18 +1,24 @@
 // SPDX-License-Identifier: MIT
 // Pure C++17 hot-path data structures and policies for AdrenoMetal CPU overhead
 // reduction on TB376FC (SM8735P / Adreno 825):
-//   1. TbMetalOwnerTable: zero-alloc 512-slot inline open-addressing owner set
-//      (replaces NSMutableSet + 2-way OwnMemo on NBCommandBuffer; zero eviction
-//      false-misses and sparse clear for small CBs).
+//   1. TbMetalOwnerTable + tbMetalOwnFast: zero-alloc 512-slot inline
+//      open-addressing owner set (replaces NSMutableSet + 2-way OwnMemo on
+//      NBCommandBuffer; zero eviction false-misses, inline fast-probe, and
+//      sparse clear for small CBs).
 //   2. Resource classification & deferred keepForCommand: policy (skips no-op
 //      purgeHold: on immutable pipelines/samplers and offloads synchronous Rust
 //      nmb_command_buffer_keep + cb.11 mutex from Caller Thread to EncodeThread).
-//   3. Busy-coalescing EncodeBatch flush policy (immediate zero-latency wake
-//      when EncodeThread is idle; coalesces consecutive small passes up to 96
-//      closures while EncodeThread is busy; always flushes cross-thread).
+//   3. Busy-coalescing EncodeBatch flush policy & lazy mid-encoder threshold
+//      gate (immediate zero-latency wake when EncodeThread is idle; coalesces
+//      consecutive small passes up to 96 closures while EncodeThread is busy;
+//      avoids cross-core inFlight loads on closures 1..47).
 //   4. Compact single-color render pass descriptor predicate.
+//   5. 2-slot MRU owner pinning deduplicator (TbMetalPinMru2).
+//   6. 16-slot thread-local encoder pool magazine (TbMetalEncoderPoolMagazine).
+//   7. Zero-lock per-CB pending EncodeBatch holder & TLS spare batch cache
+//      (TbMetalPendingBatch / TbMetalBatchSpareCache).
 //
-// Compiles cleanly in both arm64e Objective-C++ and host ASan+UBSan -pedantic tests.
+// Compiles cleanly in both arm64e Objective-C++ and host ASan+UBSan/TSan -pedantic tests.
 
 #ifndef TB376FC_METAL_HOT_PATH_H
 #define TB376FC_METAL_HOT_PATH_H
@@ -22,11 +28,6 @@
 #include <cstdint>
 #include <cstring>
 #include <vector>
-#if defined(__APPLE__)
-#include <os/lock.h>
-#else
-#include <mutex>
-#endif
 
 // ============================================================================
 // 1. Zero-Alloc Inline Open-Addressing Owner Table (NBCommandBuffer)
@@ -130,6 +131,21 @@ struct TbMetalOwnerTable {
     }
 };
 
+// Fast inline probe for hot encoder resource ownership checks. Probes
+// table.insert(resource) inline and invokes onMiss() only on the first
+// sighting in a command buffer (~10% of calls), avoiding ObjC dispatch on
+// hits. Returns true iff resource was newly inserted (slow path ran).
+template <typename MissFn>
+static inline bool tbMetalOwnFast(
+    TbMetalOwnerTable &table,
+    const void *resource,
+    MissFn &&onMiss) {
+    if (__builtin_expect(!resource, 0)) return false;
+    if (__builtin_expect(!table.insert(resource), 1)) return false;
+    onMiss();
+    return true;
+}
+
 // ============================================================================
 // 2. Resource Classification & Deferred keepForCommand: Policy
 // ============================================================================
@@ -183,8 +199,8 @@ static inline bool tbMetalShouldDeferKeep(
 // Cross-thread encoding (!sameOwnerThread) ALWAYS flushes eagerly for low
 // handoff latency; cross-thread commit handoff (Thread A creates+ends while
 // busy, then hands CB to Thread B to commit or continue encoding) is ordered
-// strictly by TbMetalCommandBufferBatchLink below so no closures are ever
-// stranded in Thread A's slot.
+// directly via per-CB TbMetalPendingBatch below so no closures are ever
+// stranded in a thread-local slot.
 static constexpr size_t kTbMetalBatchIdleAutoFlush = 48u;
 static constexpr size_t kTbMetalBatchBusyCoalesce = 96u;
 
@@ -205,6 +221,22 @@ static inline bool tbMetalShouldAutoFlushMidEncoder(
     uint64_t encodeInFlight) {
     if (encodeInFlight == 0u) return batchCount >= kTbMetalBatchIdleAutoFlush;
     return batchCount >= kTbMetalBatchBusyCoalesce;
+}
+
+// Gated mid-encoder auto-flush predicate: short-circuits without invoking
+// readInFlight() for closures 1..47 (and >= 96), avoiding cross-core cache
+// line reads of EncodeThread::inFlight on the hot append path.
+template <typename InFlightFn>
+static inline bool tbMetalShouldAutoFlushMidEncoderLazy(
+    size_t batchCount,
+    InFlightFn &&readInFlight) {
+    if (__builtin_expect(batchCount < kTbMetalBatchIdleAutoFlush, 1)) {
+        return false;
+    }
+    if (batchCount >= kTbMetalBatchBusyCoalesce) {
+        return true;
+    }
+    return readInFlight() == 0u;
 }
 
 // ============================================================================
@@ -297,137 +329,104 @@ struct TbMetalEncoderPoolMagazine {
 };
 
 // ============================================================================
-// 7. Cross-Thread Safe EncodeBatch Slot & Per-CommandBuffer Ordering Link
+// 7. Zero-Lock Per-CommandBuffer Pending EncodeBatch & TLS Spare Cache
 // ============================================================================
-// Busy-coalescing keeps consecutive same-thread passes inside the caller's
-// thread-local EncodeBatch while EncodeThread is busy. If Thread A creates a
-// CommandBuffer, encodes, and calls endEncoding (deferred because inFlight > 0),
-// then hands the finished CommandBuffer to Thread B to commit or open another
-// encoder, Thread B MUST flush Thread A's slot into EncodeThread::queue
-// strictly before Thread B enqueues its own work or commit.
+// Stores the unflushed EncodeBatch directly on NBCommandBuffer instead of a
+// thread-local slot. Metal forbids concurrent encoding on the same command
+// buffer, so hot-path appends read and write the per-CB pointer with ZERO
+// locks and ZERO atomic RMWs.
 //
-// Strict acyclic lock order across all threads:
-//   Level 1: TbMetalCommandBufferBatchLink::lock (per-CB)
-//   Level 2: TbMetalThreadBatchSlot::lock        (at most ONE slot at a time)
-//   Level 3: EncodeThread::spareLock / lock-free HandoffQueue::push (leaf)
-//
-// Thread-exit safety: each thread holds a ref to its TbMetalThreadBatchSlot and
-// flushes + releases on thread exit; each CB holding a pending link retains a
-// ref until flushed or cleared, preventing use-after-free if Thread A exits
-// before Thread B commits.
-struct TbMetalBatchLock {
-#if defined(__APPLE__)
-    os_unfair_lock raw_ = OS_UNFAIR_LOCK_INIT;
-    inline void lock() noexcept { os_unfair_lock_lock(&raw_); }
-    inline void unlock() noexcept { os_unfair_lock_unlock(&raw_); }
-#else
-    std::mutex raw_;
-    inline void lock() { raw_.lock(); }
-    inline void unlock() { raw_.unlock(); }
-#endif
+// Cross-thread handoff (Thread A encodes & ends while EncodeThread is busy,
+// then hands the CB to Thread B to continue encoding or commit) preserves
+// exact FIFO order with zero TLS stalls: Thread B's acquire load or acq_rel
+// detach() claims Thread A's pending batch directly on the CB and pushes it
+// ahead of any later work or submit. Uncommitted command buffers detach and
+// discard/recycle their pending batch safely on dealloc with zero leaks.
+template <typename BatchT>
+struct TbMetalPendingBatch {
+    std::atomic<BatchT *> ptr_{nullptr};
+
+    TbMetalPendingBatch() = default;
+    TbMetalPendingBatch(const TbMetalPendingBatch &) = delete;
+    TbMetalPendingBatch &operator=(const TbMetalPendingBatch &) = delete;
+
+    // Hot-path accessor for the serialized active encoder thread.
+    // Acquire load ensures visibility across an external cross-thread handoff
+    // (single load-acquire on arm64, zero locks and zero RMW/CAS). Allocates
+    // via acquireBatchFn() only on the first closure after init or flush and
+    // publishes with release store.
+    template <typename AcquireBatchFn>
+    inline BatchT *ensure(AcquireBatchFn &&acquireBatchFn) {
+        BatchT *b = ptr_.load(std::memory_order_acquire);
+        if (__builtin_expect(b == nullptr, 0)) {
+            b = acquireBatchFn();
+            ptr_.store(b, std::memory_order_release);
+        }
+        return b;
+    }
+
+    inline BatchT *peek() const noexcept {
+        return ptr_.load(std::memory_order_acquire);
+    }
+
+    // Atomically detaches and returns the pending batch (or nullptr if none).
+    // Used on mid-encoder auto-flush, endEncoding flush, commit, enqueue, and
+    // uncommitted command-buffer disown/dealloc.
+    inline BatchT *detach() noexcept {
+        return ptr_.exchange(nullptr, std::memory_order_acq_rel);
+    }
+
+    // Detaches any unflushed batch and hands it to discardAndRecycleFn.
+    // Returns true iff a pending batch was detached.
+    template <typename DiscardAndRecycleFn>
+    inline bool detachAndDiscard(DiscardAndRecycleFn &&discardAndRecycleFn) {
+        BatchT *b = detach();
+        if (!b) return false;
+        discardAndRecycleFn(b);
+        return true;
+    }
 };
 
-template <typename BatchT>
-struct TbMetalThreadBatchSlot {
-    TbMetalBatchLock lock;
-    BatchT *batch = nullptr;
-    uint64_t epoch = 1u;
-    std::atomic<uint32_t> refs{1u};
+// Small thread-local spare EncodeBatch cache to amortize EncodeThread::spareLock
+// across consecutive batches/command buffers while draining 100% cleanly on
+// thread exit.
+template <typename BatchT, uint32_t kLocalCap = 4u, uint32_t kRefillBatch = 2u>
+struct TbMetalBatchSpareCache {
+    static_assert(kLocalCap >= 1u, "kLocalCap must be >= 1");
+    static_assert(kRefillBatch + 1u <= kLocalCap, "kRefillBatch + 1 must fit in kLocalCap");
 
-    inline void retain() noexcept {
-        refs.fetch_add(1u, std::memory_order_relaxed);
-    }
+    BatchT *slots[kLocalCap] = {};
+    uint32_t count = 0u;
 
-    inline void release() noexcept {
-        if (refs.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
-            delete this;
+    template <typename RefillFn, typename AllocFn>
+    inline BatchT *acquire(RefillFn &&refillFn, AllocFn &&allocFn) {
+        if (count > 0u) {
+            return slots[--count];
         }
-    }
-};
-
-template <typename BatchT>
-struct TbMetalCommandBufferBatchLink {
-    TbMetalBatchLock lock;
-    TbMetalThreadBatchSlot<BatchT> *slot = nullptr;
-    uint64_t epoch = 0u;
-
-    TbMetalCommandBufferBatchLink() = default;
-    TbMetalCommandBufferBatchLink(const TbMetalCommandBufferBatchLink &) = delete;
-    TbMetalCommandBufferBatchLink &operator=(const TbMetalCommandBufferBatchLink &) = delete;
-
-    ~TbMetalCommandBufferBatchLink() {
-        clear();
-    }
-
-    inline void clear() noexcept {
-        TbMetalThreadBatchSlot<BatchT> *old = nullptr;
-        lock.lock();
-        old = slot;
-        slot = nullptr;
-        epoch = 0u;
-        lock.unlock();
-        if (old) old->release();
-    }
-
-    // Flush any unflushed work for this CB residing in a slot different from
-    // curSlot (or in ANY slot when curSlot == nullptr). flushIfEpoch(slot, ep)
-    // must acquire slot->lock, push slot->batch into EncodeThread::queue if
-    // slot->epoch == ep, and increment slot->epoch BEFORE releasing slot->lock.
-    template <typename FlushIfEpochFn>
-    inline void flushForeignIfNeeded(TbMetalThreadBatchSlot<BatchT> *curSlot,
-                                     FlushIfEpochFn &&flushIfEpoch) {
-        TbMetalThreadBatchSlot<BatchT> *old = nullptr;
-        lock.lock();
-        if (slot != nullptr && slot != curSlot) {
-            flushIfEpoch(slot, epoch);
-            old = slot;
-            slot = nullptr;
-            epoch = 0u;
+        const uint32_t got = refillFn(slots, kRefillBatch + 1u);
+        if (got > 0u) {
+            count = got - 1u;
+            return slots[count];
         }
-        lock.unlock();
-        if (old) old->release();
+        return allocFn();
     }
 
-    template <typename FlushIfEpochFn>
-    inline void flushAnyPending(FlushIfEpochFn &&flushIfEpoch) {
-        flushForeignIfNeeded(nullptr, std::forward<FlushIfEpochFn>(flushIfEpoch));
+    template <typename DrainFn>
+    inline void recycle(BatchT *b, DrainFn &&drainFn) {
+        if (!b) return;
+        if (count < kLocalCap) {
+            slots[count++] = b;
+            return;
+        }
+        drainFn(&b, 1u);
     }
 
-    // Atomically orders any prior foreign-thread batch for this CB ahead of
-    // curSlot, runs addToSlotLocked(curSlot) under curSlot->lock, and updates
-    // this CB's pending link while holding both locks so no concurrent handoff
-    // can overtake it. addToSlotLocked(curSlot) returns true iff curSlot still
-    // holds unflushed closures after the append.
-    template <typename FlushIfEpochFn, typename AddToSlotLockedFn>
-    inline void enqueueOnSlot(TbMetalThreadBatchSlot<BatchT> *curSlot,
-                              FlushIfEpochFn &&flushIfEpoch,
-                              AddToSlotLockedFn &&addToSlotLocked) {
-        TbMetalThreadBatchSlot<BatchT> *oldToRelease = nullptr;
-        lock.lock();
-        if (slot != nullptr && slot != curSlot) {
-            flushIfEpoch(slot, epoch);
-            oldToRelease = slot;
-            slot = nullptr;
-            epoch = 0u;
+    template <typename DrainFn>
+    inline void drainAll(DrainFn &&drainFn) {
+        if (count != 0u) {
+            drainFn(slots, count);
+            count = 0u;
         }
-        curSlot->lock.lock();
-        const bool remainsPending = addToSlotLocked(curSlot);
-        if (remainsPending) {
-            if (slot != curSlot) {
-                curSlot->retain();
-                slot = curSlot;
-            }
-            epoch = curSlot->epoch;
-        } else {
-            if (slot == curSlot) {
-                oldToRelease = slot;
-                slot = nullptr;
-                epoch = 0u;
-            }
-        }
-        curSlot->lock.unlock();
-        lock.unlock();
-        if (oldToRelease) oldToRelease->release();
     }
 };
 

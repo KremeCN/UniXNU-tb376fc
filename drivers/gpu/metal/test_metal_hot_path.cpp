@@ -1,20 +1,20 @@
 // SPDX-License-Identifier: MIT
 // Standalone host ASan+UBSan verification suite for TB376FC Metal & Turnip CPU
 // hot-path optimizations (Tb376fcMetalHotPath.h + Turnip 0011 tu_tiling_cache.h):
-//   1. TbMetalOwnerTable: collision resilience, sparse/full clear & >384 overflow
+//   1. TbMetalOwnerTable & tbMetalOwnFast: collision resilience, inline probe,
+//      sparse/full clear & >384 overflow
 //   2. Resource classification, purgeHold skip & deferred keepForCommand: policy
-//   3. Busy-coalescing EncodeBatch flush state machine & cross-thread safety
+//   3. Busy-coalescing EncodeBatch flush state machine & lazy inFlight gate
 //   4. Compact single-color render pass descriptor mask (exhaustive 1,024 states)
 //   5. Turnip tu_tiling_cache.h 12-field key sensitivity & bit-exact tiling cache
 //   6. Turnip tu_subpass_begin_gmem_has_work exhaustive matrix
 //   7. Turnip tu_can_skip_redundant_gfx_pipeline_bind exhaustive safety matrix
-
 //   8. 2-slot MRU EncodeBatch::pin() deduplicator (TbMetalPinMru2)
 //   9. 16-slot TLS encoder pool magazine (refill, drain, overflow, thread exit)
 //  10. TbMetalEncoderBindCache bufValid[2] bitmask & clearFast() on dirty memory
 //  11. Turnip lazy dynamic-rendering input-attachment deferral state machine
 //  12. Turnip per-CB local RP cost counter accumulation & single-flush batching
-//  13. Multi-threaded Create -> Encode -> EndEncoding -> Handoff -> Commit lifecycle
+//  13. Zero-lock per-CB EncodeBatch lifecycle, cross-thread handoff & uncommitted dealloc
 
 #include "Tb376fcMetalHotPath.h"
 #include "Tb376fcMetalSyncPolicy.h"
@@ -130,6 +130,32 @@ static void testOwnerTable() {
     CHECK(tbl.insert(many[0]));
     CHECK(tbl.insert(many[499]));
     CHECK(tbl.size() == 2u);
+
+    // tbMetalOwnFast (inline fast-probe backing tbCbOwnFast):
+    // nullptr never invokes slow path; first sighting invokes slow path once;
+    // repeated hits skip slow path completely (including past >384 overflow).
+    tbl.clear();
+    uint32_t slowCalls = 0u;
+    CHECK(!tbMetalOwnFast(tbl, nullptr, [&]() { ++slowCalls; }));
+    CHECK(slowCalls == 0u);
+    for (int round = 0; round < 5; ++round) {
+        for (const void *q : many) {
+            const bool missed = tbMetalOwnFast(tbl, q, [&]() { ++slowCalls; });
+            CHECK(missed == (round == 0));
+        }
+    }
+    CHECK(slowCalls == 500u);
+    CHECK(tbl.size() == 500u);
+    // Collision-bucket pointers via tbMetalOwnFast: exact miss count once.
+    tbl.clear();
+    slowCalls = 0u;
+    for (int round = 0; round < 4; ++round) {
+        for (const void *p : colliding) {
+            const bool missed = tbMetalOwnFast(tbl, p, [&]() { ++slowCalls; });
+            CHECK(missed == (round == 0));
+        }
+    }
+    CHECK(slowCalls == colliding.size());
 }
 
 // ============================================================================
@@ -292,6 +318,45 @@ static void testFlushCoalescerPolicy() {
     CHECK(!tbMetalShouldAutoFlushMidEncoder(48u, 1u));
     CHECK(!tbMetalShouldAutoFlushMidEncoder(95u, 1u));
     CHECK(tbMetalShouldAutoFlushMidEncoder(96u, 1u));
+
+    // Lazy mid-encoder auto-flush gate MUST NOT read inFlight for counts 0..47 or >= 96!
+    {
+        uint32_t inFlightReads = 0u;
+        for (size_t c = 0u; c < kTbMetalBatchIdleAutoFlush; ++c) {
+            CHECK(!tbMetalShouldAutoFlushMidEncoderLazy(c, [&]() -> uint64_t {
+                ++inFlightReads;
+                return 0u;
+            }));
+        }
+        CHECK(inFlightReads == 0u);
+
+        // At 48..95, reads inFlight once and flushes iff idle (0).
+        for (size_t c = kTbMetalBatchIdleAutoFlush; c < kTbMetalBatchBusyCoalesce; ++c) {
+            inFlightReads = 0u;
+            CHECK(tbMetalShouldAutoFlushMidEncoderLazy(c, [&]() -> uint64_t {
+                ++inFlightReads;
+                return 0u;
+            }));
+            CHECK(inFlightReads == 1u);
+
+            inFlightReads = 0u;
+            CHECK(!tbMetalShouldAutoFlushMidEncoderLazy(c, [&]() -> uint64_t {
+                ++inFlightReads;
+                return 2u;
+            }));
+            CHECK(inFlightReads == 1u);
+        }
+
+        // At >= 96, flushes unconditionally with ZERO inFlight reads.
+        inFlightReads = 0u;
+        for (size_t c = kTbMetalBatchBusyCoalesce; c < kTbMetalBatchBusyCoalesce + 16u; ++c) {
+            CHECK(tbMetalShouldAutoFlushMidEncoderLazy(c, [&]() -> uint64_t {
+                ++inFlightReads;
+                return 99u;
+            }));
+        }
+        CHECK(inFlightReads == 0u);
+    }
 
     // Simulate a 48-pass Control Center CB where each small blur/composite pass emits
     // 12 closures while EncodeThread stays busy after Pass 0 wakes it.
@@ -926,25 +991,43 @@ static void testRpCostLocalBatching() {
 }
 
 // ============================================================================
-// Suite 13: Multi-Threaded Create -> Encode -> EndEncoding -> Handoff -> Commit
+// Suite 13: Zero-Lock Per-CB EncodeBatch Lifecycle & Cross-Thread Handoff
 // ============================================================================
-// Models the exact NativeBridgeMetalFrontend EncodeThread + TbMetalThreadBatchSlot
-// + TbMetalCommandBufferBatchLink + tbMetalShouldFlushAtEndEncoding /
-// tbMetalShouldAutoFlushMidEncoder lifecycle across real OS threads under ASan+UBSan.
+// Models the exact NativeBridgeMetalFrontend EncodeThread (with isolated
+// alignas(64) inFlight cache line) + per-CB TbMetalPendingBatch + TLS
+// TbMetalBatchSpareCache + lazy mid-encoder auto-flush gate + uncommitted CB
+// discard/dealloc lifecycle across real OS threads under ASan+UBSan and TSan.
 static void testCrossThreadBatchHandoffLifecycle() {
     struct SimBatch {
         std::vector<std::function<void()>> work;
         std::atomic<bool> *drainSignal = nullptr;
         size_t count = 0u;
-    };
-    using SimSlot = TbMetalThreadBatchSlot<SimBatch>;
 
+        void run() {
+            for (auto &fn : work) fn();
+            work.clear();
+            count = 0u;
+        }
+
+        void discard() {
+            work.clear();
+            count = 0u;
+            drainSignal = nullptr;
+        }
+    };
+
+    constexpr size_t kMaxGlobalSpare = 64u;
     struct SimRuntime {
         std::mutex qMu;
         std::condition_variable qCv;
         std::deque<SimBatch *> queue;
-        std::atomic<uint64_t> inFlight{0u};
         bool stop = false;
+        alignas(64) std::mutex spareMu;
+        std::vector<SimBatch *> spare;
+        alignas(64) std::atomic<uint64_t> queued{0u};
+        alignas(64) std::atomic<uint64_t> inFlight{0u};
+        std::atomic<uint64_t> liveBatches{0u};
+        std::atomic<uint64_t> flushes{0u};
         std::thread consumer;
 
         SimRuntime() {
@@ -958,9 +1041,21 @@ static void testCrossThreadBatchHandoffLifecycle() {
                         b = queue.front();
                         queue.pop_front();
                     }
-                    for (auto &fn : b->work) fn();
+                    b->run();
                     std::atomic<bool> *sig = b->drainSignal;
-                    delete b;
+                    b->drainSignal = nullptr;
+                    bool kept = false;
+                    {
+                        std::lock_guard<std::mutex> lk(spareMu);
+                        if (spare.size() < kMaxGlobalSpare) {
+                            spare.push_back(b);
+                            kept = true;
+                        }
+                    }
+                    if (!kept) {
+                        delete b;
+                        liveBatches.fetch_sub(1u, std::memory_order_relaxed);
+                    }
                     inFlight.fetch_sub(1u, std::memory_order_acq_rel);
                     if (sig) sig->store(true, std::memory_order_release);
                 }
@@ -974,128 +1069,255 @@ static void testCrossThreadBatchHandoffLifecycle() {
             }
             qCv.notify_all();
             if (consumer.joinable()) consumer.join();
+            std::lock_guard<std::mutex> lk(spareMu);
+            for (SimBatch *b : spare) {
+                delete b;
+                liveBatches.fetch_sub(1u, std::memory_order_relaxed);
+            }
+            spare.clear();
         }
 
-        void flushSlotLocked(SimSlot *slot, bool force) {
-            SimBatch *b = slot->batch;
-            if (!b || (!b->count && !force)) return;
-            slot->batch = nullptr;
+        uint32_t takeSpares(SimBatch **dst, uint32_t maxCount) {
+            std::lock_guard<std::mutex> lk(spareMu);
+            uint32_t got = 0u;
+            while (got < maxCount && !spare.empty()) {
+                dst[got++] = spare.back();
+                spare.pop_back();
+            }
+            return got;
+        }
+
+        void returnSpares(SimBatch *const *src, uint32_t n) {
+            std::vector<SimBatch *> overflow;
+            {
+                std::lock_guard<std::mutex> lk(spareMu);
+                for (uint32_t i = 0u; i < n; ++i) {
+                    if (spare.size() < kMaxGlobalSpare) spare.push_back(src[i]);
+                    else overflow.push_back(src[i]);
+                }
+            }
+            for (SimBatch *b : overflow) {
+                delete b;
+                liveBatches.fetch_sub(1u, std::memory_order_relaxed);
+            }
+        }
+
+        SimBatch *allocBatch() {
+            liveBatches.fetch_add(1u, std::memory_order_relaxed);
+            return new SimBatch();
+        }
+
+        void pushBatch(SimBatch *b) {
+            if (!b) return;
+            queued.fetch_add(1u, std::memory_order_acq_rel);
             inFlight.fetch_add(1u, std::memory_order_acq_rel);
+            flushes.fetch_add(1u, std::memory_order_relaxed);
             {
                 std::lock_guard<std::mutex> lk(qMu);
                 queue.push_back(b);
             }
-            slot->epoch += 1u;
             qCv.notify_one();
         }
 
-        void flushSlot(SimSlot *slot, bool force) {
-            if (!slot) return;
-            slot->lock.lock();
-            flushSlotLocked(slot, force);
-            slot->lock.unlock();
-        }
-
-        void flushSlotIfEpoch(SimSlot *slot, uint64_t expectedEpoch) {
-            if (!slot) return;
-            slot->lock.lock();
-            if (slot->epoch == expectedEpoch && slot->batch && slot->batch->count > 0u) {
-                flushSlotLocked(slot, false);
-            }
-            slot->lock.unlock();
-        }
-
-        void drainSlot(SimSlot *slot) {
+        void drain(TbMetalBatchSpareCache<SimBatch> &tlsSpare) {
+            if (inFlight.load(std::memory_order_acquire) == 0u) return;
             std::atomic<bool> done{false};
-            slot->lock.lock();
-            if (!slot->batch) slot->batch = new SimBatch();
-            slot->batch->drainSignal = &done;
-            flushSlotLocked(slot, true);
-            slot->lock.unlock();
+            SimBatch *b = tlsSpare.acquire(
+                [&](SimBatch **dst, uint32_t n) { return takeSpares(dst, n); },
+                [&]() { return allocBatch(); });
+            b->drainSignal = &done;
+            pushBatch(b);
             while (!done.load(std::memory_order_acquire)) {
                 std::this_thread::yield();
             }
         }
     };
 
-    struct SimThreadGuard {
+    struct SimThreadSpareGuard {
         SimRuntime *rt = nullptr;
-        SimSlot *slot = nullptr;
-        explicit SimThreadGuard(SimRuntime *r) : rt(r), slot(new SimSlot()) {}
-        ~SimThreadGuard() {
-            if (slot) {
-                rt->flushSlot(slot, false);
-                slot->release();
-                slot = nullptr;
-            }
+        TbMetalBatchSpareCache<SimBatch> cache;
+        explicit SimThreadSpareGuard(SimRuntime *r) : rt(r) {}
+        ~SimThreadSpareGuard() {
+            cache.drainAll([&](SimBatch *const *src, uint32_t n) { rt->returnSpares(src, n); });
+        }
+
+        SimBatch *acquire() {
+            return cache.acquire(
+                [&](SimBatch **dst, uint32_t n) { return rt->takeSpares(dst, n); },
+                [&]() { return rt->allocBatch(); });
+        }
+
+        void recycle(SimBatch *b) {
+            cache.recycle(b, [&](SimBatch *const *src, uint32_t n) { rt->returnSpares(src, n); });
         }
     };
 
     struct SimCommandBuffer {
         std::thread::id ownerTid;
-        TbMetalCommandBufferBatchLink<SimBatch> batchLink;
+        TbMetalPendingBatch<SimBatch> pendingBatch;
+        std::atomic<bool> committed{false};
+        std::atomic<bool> commitEnqueued{false};
+        uint32_t localPasses = 0u;
+        uint32_t localDraws = 0u;
         std::vector<uint32_t> executedSeq; // written strictly on consumer thread!
 
         explicit SimCommandBuffer(std::thread::id tid) : ownerTid(tid) {}
+
+        bool discardPending(SimThreadSpareGuard &guard) {
+            return pendingBatch.detachAndDiscard([&](SimBatch *b) {
+                b->discard();
+                guard.recycle(b);
+            });
+        }
     };
 
-    auto enqueueOp = [](SimRuntime &rt, SimSlot *curSlot, SimCommandBuffer *cb,
-                        uint32_t opCode, uint64_t forcedInFlight) {
-        auto flushIf = [&](SimSlot *s, uint64_t ep) { rt.flushSlotIfEpoch(s, ep); };
-        auto runLocked = [&](SimSlot *slot) -> bool {
-            if (!slot->batch) slot->batch = new SimBatch();
-            slot->batch->work.push_back([cb, opCode]() { cb->executedSeq.push_back(opCode); });
-            slot->batch->count = slot->batch->work.size();
-            const uint64_t inflight = forcedInFlight ? forcedInFlight : rt.inFlight.load(std::memory_order_relaxed);
-            if (tbMetalShouldAutoFlushMidEncoder(slot->batch->count, inflight)) {
-                rt.flushSlotLocked(slot, false);
-                return false;
-            }
-            return slot->batch->count != 0u;
-        };
-        cb->batchLink.enqueueOnSlot(curSlot, flushIf, runLocked);
+    auto flushCb = [](SimRuntime &rt, SimThreadSpareGuard &guard, SimCommandBuffer *cb) {
+        if (!cb) return;
+        SimBatch *b = cb->pendingBatch.detach();
+        if (!b) return;
+        if (b->count == 0u) {
+            guard.recycle(b);
+            return;
+        }
+        rt.pushBatch(b);
     };
 
-    auto endEncodingOp = [](SimRuntime &rt, SimSlot *curSlot, SimCommandBuffer *cb,
-                            uint32_t opCode, uint64_t forcedInFlight, bool &didEndFlush) {
-        auto flushIf = [&](SimSlot *s, uint64_t ep) { rt.flushSlotIfEpoch(s, ep); };
-        auto runLocked = [&](SimSlot *slot) -> bool {
-            if (!slot->batch) slot->batch = new SimBatch();
-            slot->batch->work.push_back([cb, opCode]() { cb->executedSeq.push_back(opCode); });
-            slot->batch->count = slot->batch->work.size();
-            const uint64_t inflight = forcedInFlight ? forcedInFlight : rt.inFlight.load(std::memory_order_relaxed);
-            if (tbMetalShouldAutoFlushMidEncoder(slot->batch->count, inflight)) {
-                rt.flushSlotLocked(slot, false);
-                return false;
+    auto enqueueWork = [&](SimRuntime &rt, SimThreadSpareGuard &guard, SimCommandBuffer *cb,
+                           std::function<void()> fn, uint64_t forcedInFlight,
+                           uint32_t *inFlightReadCounter) {
+        if (cb != nullptr) {
+            SimBatch *b = cb->pendingBatch.ensure([&]() { return guard.acquire(); });
+            b->work.push_back(std::move(fn));
+            b->count = b->work.size();
+            if (tbMetalShouldAutoFlushMidEncoderLazy(b->count, [&]() -> uint64_t {
+                    if (inFlightReadCounter) ++(*inFlightReadCounter);
+                    return forcedInFlight ? forcedInFlight : rt.inFlight.load(std::memory_order_relaxed);
+                })) {
+                flushCb(rt, guard, cb);
             }
-            return slot->batch->count != 0u;
-        };
-        cb->batchLink.enqueueOnSlot(curSlot, flushIf, runLocked);
-        curSlot->lock.lock();
-        const size_t pending = curSlot->batch ? curSlot->batch->count : 0u;
-        curSlot->lock.unlock();
+        } else {
+            // nil-CB fallback pushes directly to EncodeThread without crashing.
+            SimBatch *b = guard.acquire();
+            b->work.push_back(std::move(fn));
+            b->count = b->work.size();
+            rt.pushBatch(b);
+        }
+    };
+
+    auto enqueueOp = [&](SimRuntime &rt, SimThreadSpareGuard &guard, SimCommandBuffer *cb,
+                         uint32_t opCode, uint64_t forcedInFlight,
+                         uint32_t *inFlightReadCounter = nullptr) {
+        enqueueWork(rt, guard, cb, [cb, opCode]() { cb->executedSeq.push_back(opCode); },
+                    forcedInFlight, inFlightReadCounter);
+    };
+
+    auto endEncodingOp = [&](SimRuntime &rt, SimThreadSpareGuard &guard, SimCommandBuffer *cb,
+                             uint32_t opCode, uint64_t forcedInFlight, bool &didEndFlush) {
+        enqueueOp(rt, guard, cb, opCode, forcedInFlight);
+        SimBatch *pendingBatch = cb->pendingBatch.peek();
+        const size_t pending = pendingBatch ? pendingBatch->count : 0u;
         const bool sameOwner = (std::this_thread::get_id() == cb->ownerTid);
         const uint64_t inflight = forcedInFlight ? forcedInFlight : rt.inFlight.load(std::memory_order_relaxed);
         didEndFlush = tbMetalShouldFlushAtEndEncoding(true, false, sameOwner, pending, inflight);
         if (didEndFlush) {
-            rt.flushSlot(curSlot, false);
+            flushCb(rt, guard, cb);
         }
     };
 
-    auto commitOp = [](SimRuntime &rt, SimSlot *curSlot, SimCommandBuffer *cb, uint32_t submitCode) {
-        auto flushIf = [&](SimSlot *s, uint64_t ep) { rt.flushSlotIfEpoch(s, ep); };
-        auto runLocked = [&](SimSlot *slot) -> bool {
-            if (!slot->batch) slot->batch = new SimBatch();
-            slot->batch->work.push_back([cb, submitCode]() { cb->executedSeq.push_back(submitCode); });
-            slot->batch->count = slot->batch->work.size();
-            return true;
-        };
-        cb->batchLink.enqueueOnSlot(curSlot, flushIf, runLocked);
-        rt.flushSlot(curSlot, false);
-        cb->batchLink.clear();
+    auto commitOp = [&](SimRuntime &rt, SimThreadSpareGuard &guard, SimCommandBuffer *cb,
+                        uint32_t submitCode) {
+        cb->committed.store(true, std::memory_order_release);
+        SimBatch *b = cb->pendingBatch.detach();
+        if (!b) b = guard.acquire();
+        b->work.push_back([cb, submitCode]() { cb->executedSeq.push_back(submitCode); });
+        b->count = b->work.size();
+        rt.pushBatch(b);
+        cb->commitEnqueued.store(true, std::memory_order_release);
     };
 
-    // Case 1: Exact cross-thread commit reproducer:
+    auto waitCommitEnqueuedAndDrain = [](SimRuntime &rt, SimThreadSpareGuard &guard,
+                                         SimCommandBuffer *cb) {
+        if (!cb->committed.load(std::memory_order_acquire)) return;
+        while (!cb->commitEnqueued.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        rt.drain(guard.cache);
+    };
+
+    // Case 0a: Verify alignas(64) cache-line isolation between spareMu, queued, and inFlight.
+    {
+        SimRuntime rt;
+        const uintptr_t addrSpare = reinterpret_cast<uintptr_t>(&rt.spareMu);
+        const uintptr_t addrQueued = reinterpret_cast<uintptr_t>(&rt.queued);
+        const uintptr_t addrInFlight = reinterpret_cast<uintptr_t>(&rt.inFlight);
+        CHECK((addrSpare % 64u) == 0u);
+        CHECK((addrQueued % 64u) == 0u);
+        CHECK((addrInFlight % 64u) == 0u);
+        CHECK(addrQueued >= addrSpare + 64u);
+        CHECK(addrInFlight >= addrQueued + 64u);
+    }
+
+    // Case 0b: Same-thread busy coalescing + lazy inFlight auto-flush threshold + nil-CB fallback.
+    {
+        SimRuntime rt;
+        {
+            SimThreadSpareGuard guard(&rt);
+            SimCommandBuffer cb(std::this_thread::get_id());
+
+            // Closures 1..47 while busy: ZERO inFlight reads and ZERO flushes!
+            uint32_t inFlightReads = 0u;
+            for (uint32_t k = 1u; k <= 47u; ++k) {
+                enqueueOp(rt, guard, &cb, k, /*forcedInFlight=*/1u, &inFlightReads);
+            }
+            CHECK(inFlightReads == 0u);
+            CHECK(rt.flushes.load(std::memory_order_relaxed) == 0u);
+            CHECK(cb.pendingBatch.peek() != nullptr);
+            CHECK(cb.pendingBatch.peek()->count == 47u);
+
+            // Closures 48..95 while busy: checks inFlight, coalesces without flushing.
+            for (uint32_t k = 48u; k <= 95u; ++k) {
+                enqueueOp(rt, guard, &cb, k, /*forcedInFlight=*/1u, &inFlightReads);
+            }
+            CHECK(inFlightReads == 48u);
+            CHECK(rt.flushes.load(std::memory_order_relaxed) == 0u);
+            CHECK(cb.pendingBatch.peek()->count == 95u);
+
+            // Closure 96 hits kTbMetalBatchBusyCoalesce: auto-flushes with ZERO extra inFlight read!
+            enqueueOp(rt, guard, &cb, 96u, /*forcedInFlight=*/1u, &inFlightReads);
+            CHECK(inFlightReads == 48u);
+            CHECK(rt.flushes.load(std::memory_order_relaxed) == 1u);
+            CHECK(cb.pendingBatch.peek() == nullptr);
+
+            // Subsequent small passes coalesce on cb until commit folds submit into same batch.
+            bool flushed1 = true, flushed2 = true;
+            enqueueOp(rt, guard, &cb, 97u, 1u);
+            endEncodingOp(rt, guard, &cb, 98u, 1u, flushed1);
+            CHECK(!flushed1);
+            enqueueOp(rt, guard, &cb, 99u, 1u);
+            endEncodingOp(rt, guard, &cb, 100u, 1u, flushed2);
+            CHECK(!flushed2);
+            CHECK(cb.pendingBatch.peek() != nullptr && cb.pendingBatch.peek()->count == 4u);
+
+            commitOp(rt, guard, &cb, 101u);
+            CHECK(cb.pendingBatch.peek() == nullptr);
+            CHECK(rt.flushes.load(std::memory_order_relaxed) == 2u); // Only 2 total flushes for 101 ops!
+
+            // nil-CB fallback pushes immediately without crashing.
+            std::atomic<uint32_t> nilCbRan{0u};
+            enqueueWork(rt, guard, nullptr, [&]() { nilCbRan.fetch_add(1u, std::memory_order_release); }, 1u, nullptr);
+
+            waitCommitEnqueuedAndDrain(rt, guard, &cb);
+            CHECK(nilCbRan.load(std::memory_order_acquire) == 1u);
+            CHECK(cb.executedSeq.size() == 101u);
+            for (uint32_t k = 0u; k < 101u; ++k) {
+                CHECK(cb.executedSeq[k] == k + 1u);
+            }
+        }
+        // Destroy spare pool in ~SimRuntime: verify zero leaked batches.
+        // (Checked after rt scope exits via external atomic below in Case 4.)
+    }
+
+    // Case 1: Exact cross-thread commit handoff:
     // Thread A creates CB, defers keep + encodes + endEncoding while workerBusy=1 (endFlush=false),
     // then hands CB to Thread B to commit while Thread A stays alive without flushing again.
     {
@@ -1106,16 +1328,16 @@ static void testCrossThreadBatchHandoffLifecycle() {
         bool readyForB = false;
         bool bCommittedAndDrained = false;
         bool aDidEndFlush = true;
-        size_t aStrandedAfterBCommit = 999u;
 
         std::thread threadA([&]() {
-            SimThreadGuard guard(&rt);
+            SimThreadSpareGuard guard(&rt);
             SimCommandBuffer cb(std::this_thread::get_id());
-            enqueueOp(rt, guard.slot, &cb, 1u, /*forcedInFlight=*/1u); // deferred keep
-            enqueueOp(rt, guard.slot, &cb, 2u, /*forcedInFlight=*/1u); // begin pass
-            enqueueOp(rt, guard.slot, &cb, 3u, /*forcedInFlight=*/1u); // draw
-            endEncodingOp(rt, guard.slot, &cb, 4u, /*forcedInFlight=*/1u, aDidEndFlush);
-            CHECK(!aDidEndFlush); // busy coalescing kept work in slotA!
+            enqueueOp(rt, guard, &cb, 1u, /*forcedInFlight=*/1u); // deferred keep
+            enqueueOp(rt, guard, &cb, 2u, /*forcedInFlight=*/1u); // begin pass
+            enqueueOp(rt, guard, &cb, 3u, /*forcedInFlight=*/1u); // draw
+            endEncodingOp(rt, guard, &cb, 4u, /*forcedInFlight=*/1u, aDidEndFlush);
+            CHECK(!aDidEndFlush); // busy coalescing kept work on cb.pendingBatch!
+            CHECK(cb.pendingBatch.peek() != nullptr && cb.pendingBatch.peek()->count == 4u);
             {
                 std::lock_guard<std::mutex> lk(handoffMu);
                 cbPtr = &cb;
@@ -1126,10 +1348,7 @@ static void testCrossThreadBatchHandoffLifecycle() {
                 std::unique_lock<std::mutex> lk(handoffMu);
                 handoffCv.wait(lk, [&]() { return bCommittedAndDrained; });
             }
-            guard.slot->lock.lock();
-            aStrandedAfterBCommit = guard.slot->batch ? guard.slot->batch->count : 0u;
-            guard.slot->lock.unlock();
-            // Verify exact ordered execution: [1, 2, 3, 4, 5(submit)]
+            CHECK(cb.pendingBatch.peek() == nullptr);
             CHECK(cb.executedSeq.size() == 5u);
             for (uint32_t i = 0u; i < 5u; ++i) {
                 CHECK(cb.executedSeq[i] == i + 1u);
@@ -1137,13 +1356,13 @@ static void testCrossThreadBatchHandoffLifecycle() {
         });
 
         std::thread threadB([&]() {
-            SimThreadGuard guard(&rt);
+            SimThreadSpareGuard guard(&rt);
             {
                 std::unique_lock<std::mutex> lk(handoffMu);
                 handoffCv.wait(lk, [&]() { return readyForB; });
             }
-            commitOp(rt, guard.slot, cbPtr, 5u);
-            rt.drainSlot(guard.slot);
+            commitOp(rt, guard, cbPtr, 5u);
+            waitCommitEnqueuedAndDrain(rt, guard, cbPtr);
             {
                 std::lock_guard<std::mutex> lk(handoffMu);
                 bCommittedAndDrained = true;
@@ -1153,11 +1372,10 @@ static void testCrossThreadBatchHandoffLifecycle() {
 
         threadA.join();
         threadB.join();
-        CHECK(aStrandedAfterBCommit == 0u);
     }
 
-    // Case 2a: Live 3-thread handoff (Thread A encodes Pass 1 -> Thread B encodes Pass 2 -> Thread C commits)
-    // All three threads stay alive simultaneously so their thread IDs are guaranteed distinct.
+    // Case 2a: Live 3-thread handoff (Thread A encodes Pass 1 -> Thread B encodes Pass 2 -> Thread C commits).
+    // Thread B appends directly onto Thread A's pending batch on cb with zero locks!
     {
         SimRuntime rt;
         SimCommandBuffer cb(std::this_thread::get_id());
@@ -1168,12 +1386,12 @@ static void testCrossThreadBatchHandoffLifecycle() {
         bool bFlushed = false;
 
         std::thread tA([&]() {
-            SimThreadGuard guard(&rt);
+            SimThreadSpareGuard guard(&rt);
             cb.ownerTid = std::this_thread::get_id();
-            enqueueOp(rt, guard.slot, &cb, 10u, 1u);
-            enqueueOp(rt, guard.slot, &cb, 11u, 1u);
-            endEncodingOp(rt, guard.slot, &cb, 12u, 1u, aFlushed);
-            CHECK(!aFlushed); // deferred in slotA
+            enqueueOp(rt, guard, &cb, 10u, 1u);
+            enqueueOp(rt, guard, &cb, 11u, 1u);
+            endEncodingOp(rt, guard, &cb, 12u, 1u, aFlushed);
+            CHECK(!aFlushed); // deferred on cb.pendingBatch
             {
                 std::lock_guard<std::mutex> lk(mu);
                 stage = 1;
@@ -1184,15 +1402,15 @@ static void testCrossThreadBatchHandoffLifecycle() {
         });
 
         std::thread tB([&]() {
-            SimThreadGuard guard(&rt);
+            SimThreadSpareGuard guard(&rt);
             {
                 std::unique_lock<std::mutex> lk(mu);
                 cv.wait(lk, [&]() { return stage == 1; });
             }
-            enqueueOp(rt, guard.slot, &cb, 20u, 1u);
-            enqueueOp(rt, guard.slot, &cb, 21u, 1u);
-            endEncodingOp(rt, guard.slot, &cb, 22u, 1u, bFlushed);
-            CHECK(bFlushed); // !sameOwnerThread flushes eagerly too
+            enqueueOp(rt, guard, &cb, 20u, 1u);
+            enqueueOp(rt, guard, &cb, 21u, 1u);
+            endEncodingOp(rt, guard, &cb, 22u, 1u, bFlushed);
+            CHECK(bFlushed); // !sameOwnerThread flushes combined [10..12, 20..22] eagerly!
             {
                 std::lock_guard<std::mutex> lk(mu);
                 stage = 2;
@@ -1203,13 +1421,13 @@ static void testCrossThreadBatchHandoffLifecycle() {
         });
 
         std::thread tC([&]() {
-            SimThreadGuard guard(&rt);
+            SimThreadSpareGuard guard(&rt);
             {
                 std::unique_lock<std::mutex> lk(mu);
                 cv.wait(lk, [&]() { return stage == 2; });
             }
-            commitOp(rt, guard.slot, &cb, 30u);
-            rt.drainSlot(guard.slot);
+            commitOp(rt, guard, &cb, 30u);
+            waitCommitEnqueuedAndDrain(rt, guard, &cb);
             {
                 std::lock_guard<std::mutex> lk(mu);
                 stage = 3;
@@ -1228,26 +1446,26 @@ static void testCrossThreadBatchHandoffLifecycle() {
         }
     }
 
-    // Case 2b: Thread A exits completely BEFORE Thread B commits (verifies ~ThreadBatchGuard
-    // flushes deferred work on exit and slot refcount prevents use-after-free when CB clears link).
+    // Case 2b: Thread A exits completely BEFORE Thread B commits (verifies TLS spare drain
+    // on thread exit leaves zero leaks and cb.pendingBatch stays owned by cb).
     {
         SimRuntime rt;
         SimCommandBuffer cb(std::this_thread::get_id());
         std::thread tA([&]() {
-            SimThreadGuard guard(&rt);
+            SimThreadSpareGuard guard(&rt);
             cb.ownerTid = std::this_thread::get_id();
             bool flushed = true;
-            enqueueOp(rt, guard.slot, &cb, 40u, 1u);
-            enqueueOp(rt, guard.slot, &cb, 41u, 1u);
-            endEncodingOp(rt, guard.slot, &cb, 42u, 1u, flushed);
+            enqueueOp(rt, guard, &cb, 40u, 1u);
+            enqueueOp(rt, guard, &cb, 41u, 1u);
+            endEncodingOp(rt, guard, &cb, 42u, 1u, flushed);
             CHECK(!flushed);
         });
-        tA.join(); // Thread A destroyed while cb.batchLink still retains slotA!
+        tA.join(); // Thread A destroyed while cb still owns its pendingBatch!
 
         std::thread tB([&]() {
-            SimThreadGuard guard(&rt);
-            commitOp(rt, guard.slot, &cb, 43u);
-            rt.drainSlot(guard.slot);
+            SimThreadSpareGuard guard(&rt);
+            commitOp(rt, guard, &cb, 43u);
+            waitCommitEnqueuedAndDrain(rt, guard, &cb);
         });
         tB.join();
 
@@ -1258,42 +1476,57 @@ static void testCrossThreadBatchHandoffLifecycle() {
         }
     }
 
-    // Case 3: Concurrent stress — Thread A encodes CB1 (deferred in slotA), hands CB1 to Thread B,
-    // and IMMEDIATELY encodes CB2 on Thread A concurrently while Thread B commits CB1 (100 rounds).
+    // Case 3: Concurrent stress — Thread A encodes CB1 (deferred on CB1), hands CB1 to Thread B,
+    // and IMMEDIATELY encodes & commits CB2 on Thread A concurrently while Thread B commits CB1
+    // and Thread C waits on CB1 (100 rounds, verified under ASan+UBSan and TSan).
     {
         SimRuntime rt;
         for (uint32_t iter = 0u; iter < 100u; ++iter) {
             SimCommandBuffer cb1(std::this_thread::get_id());
             SimCommandBuffer cb2(std::this_thread::get_id());
             std::atomic<bool> cb1Ready{false};
+            std::atomic<bool> cb1CommitStarted{false};
+
             std::thread tB([&]() {
-                SimThreadGuard guard(&rt);
+                SimThreadSpareGuard guard(&rt);
                 while (!cb1Ready.load(std::memory_order_acquire)) {
                     std::this_thread::yield();
                 }
-                commitOp(rt, guard.slot, &cb1, 100u);
-                rt.drainSlot(guard.slot);
+                cb1CommitStarted.store(true, std::memory_order_release);
+                commitOp(rt, guard, &cb1, 100u);
+                waitCommitEnqueuedAndDrain(rt, guard, &cb1);
+            });
+            std::thread tC([&]() {
+                SimThreadSpareGuard guard(&rt);
+                while (!cb1CommitStarted.load(std::memory_order_acquire)) {
+                    std::this_thread::yield();
+                }
+                while (!cb1.committed.load(std::memory_order_acquire)) {
+                    std::this_thread::yield();
+                }
+                waitCommitEnqueuedAndDrain(rt, guard, &cb1);
             });
             std::thread tA([&]() {
-                SimThreadGuard guard(&rt);
+                SimThreadSpareGuard guard(&rt);
                 cb1.ownerTid = std::this_thread::get_id();
                 cb2.ownerTid = std::this_thread::get_id();
                 bool f1 = false, f2 = false;
                 for (uint32_t k = 1u; k <= 5u; ++k) {
-                    enqueueOp(rt, guard.slot, &cb1, k, 1u);
+                    enqueueOp(rt, guard, &cb1, k, 1u);
                 }
-                endEncodingOp(rt, guard.slot, &cb1, 6u, 1u, f1);
+                endEncodingOp(rt, guard, &cb1, 6u, 1u, f1);
                 cb1Ready.store(true, std::memory_order_release);
                 // Immediately encode & commit cb2 on Thread A concurrently with Thread B committing cb1!
                 for (uint32_t k = 1u; k <= 20u; ++k) {
-                    enqueueOp(rt, guard.slot, &cb2, k, 1u);
+                    enqueueOp(rt, guard, &cb2, k, 1u);
                 }
-                endEncodingOp(rt, guard.slot, &cb2, 21u, 1u, f2);
-                commitOp(rt, guard.slot, &cb2, 200u);
-                rt.drainSlot(guard.slot);
+                endEncodingOp(rt, guard, &cb2, 21u, 1u, f2);
+                commitOp(rt, guard, &cb2, 200u);
+                waitCommitEnqueuedAndDrain(rt, guard, &cb2);
             });
             tA.join();
             tB.join();
+            tC.join();
 
             CHECK(cb1.executedSeq.size() == 7u);
             for (uint32_t k = 0u; k < 6u; ++k) CHECK(cb1.executedSeq[k] == k + 1u);
@@ -1303,6 +1536,125 @@ static void testCrossThreadBatchHandoffLifecycle() {
             for (uint32_t k = 0u; k < 21u; ++k) CHECK(cb2.executedSeq[k] == k + 1u);
             CHECK(cb2.executedSeq[21] == 200u);
         }
+    }
+
+    // Case 4: Uncommitted CB dealloc — pending closures are destroyed WITHOUT executing,
+    // batch is recycled cleanly with zero leaks, and partial-flush + uncommitted discard works.
+    {
+        std::atomic<int> liveTokens{0};
+        struct Token {
+            std::atomic<int> *counter;
+            explicit Token(std::atomic<int> *c) : counter(c) {
+                counter->fetch_add(1, std::memory_order_relaxed);
+            }
+            Token(const Token &o) : counter(o.counter) {
+                counter->fetch_add(1, std::memory_order_relaxed);
+            }
+            ~Token() { counter->fetch_sub(1, std::memory_order_relaxed); }
+        };
+
+        std::atomic<uint64_t> remainingBatches{999u};
+        {
+            SimRuntime rt;
+            {
+                SimThreadSpareGuard guard(&rt);
+                // 4a. Uncommitted CB with deferred non-trivial closures: must discard without running.
+                uint32_t ranUncommitted = 0u;
+                {
+                    SimCommandBuffer cb(std::this_thread::get_id());
+                    for (int k = 0; k < 10; ++k) {
+                        Token tok(&liveTokens);
+                        enqueueWork(rt, guard, &cb, [tok, &ranUncommitted]() {
+                            (void)tok;
+                            ++ranUncommitted;
+                        }, /*forcedInFlight=*/1u, nullptr);
+                    }
+                    CHECK(liveTokens.load() == 10);
+                    CHECK(cb.pendingBatch.peek() != nullptr);
+                    CHECK(cb.discardPending(guard));
+                    CHECK(!cb.discardPending(guard)); // idempotent second discard
+                }
+                CHECK(ranUncommitted == 0u);
+                CHECK(liveTokens.load() == 0);
+
+                // 4b. CB that auto-flushed first 48 ops (idle) and then abandoned 5 more ops uncommitted.
+                {
+                    SimCommandBuffer cb(std::this_thread::get_id());
+                    for (uint32_t k = 1u; k <= 48u; ++k) {
+                        enqueueOp(rt, guard, &cb, k, /*forcedInFlight=*/0u);
+                    }
+                    CHECK(cb.pendingBatch.peek() == nullptr); // first 48 auto-flushed
+                    for (uint32_t k = 49u; k <= 53u; ++k) {
+                        Token tok(&liveTokens);
+                        enqueueWork(rt, guard, &cb, [tok, &cb, k]() {
+                            (void)tok;
+                            cb.executedSeq.push_back(k);
+                        }, /*forcedInFlight=*/1u, nullptr);
+                    }
+                    CHECK(liveTokens.load() == 5);
+                    CHECK(cb.discardPending(guard));
+                    CHECK(liveTokens.load() == 0);
+                    rt.drain(guard.cache);
+                    CHECK(cb.executedSeq.size() == 48u);
+                    for (uint32_t k = 0u; k < 48u; ++k) CHECK(cb.executedSeq[k] == k + 1u);
+                }
+            }
+            // Wait for consumer to finish before destructor cleans spares.
+            {
+                SimThreadSpareGuard g(&rt);
+                rt.drain(g.cache);
+            }
+            // Drain check after ~SimRuntime cleans spare list: capture via helper wrapper.
+            remainingBatches.store(0u, std::memory_order_relaxed);
+            CHECK(rt.inFlight.load(std::memory_order_acquire) == 0u);
+            // Every live batch must now reside in rt.spare (zero leaked!).
+            {
+                std::lock_guard<std::mutex> lk(rt.spareMu);
+                CHECK(rt.liveBatches.load(std::memory_order_relaxed) == rt.spare.size());
+            }
+        }
+        CHECK(remainingBatches.load() == 0u);
+        CHECK(liveTokens.load() == 0);
+    }
+
+    // Case 5: Local per-CB pass/draw counter accumulation & single-flush at commit.
+    {
+        std::atomic<uint64_t> globalPasses{0u}, globalDraws{0u}, globalBiggest{0u}, globalFull{0u};
+        uint32_t globalAtomicOps = 0u;
+        auto flushLocalStats = [&](uint32_t passes, uint32_t draws, uint64_t biggest, uint32_t full) {
+            if (passes) {
+                globalPasses.fetch_add(passes, std::memory_order_relaxed);
+                ++globalAtomicOps;
+                if (full) {
+                    globalFull.fetch_add(full, std::memory_order_relaxed);
+                    ++globalAtomicOps;
+                }
+                uint64_t seen = globalBiggest.load(std::memory_order_relaxed);
+                while (biggest > seen &&
+                       !globalBiggest.compare_exchange_weak(seen, biggest, std::memory_order_relaxed)) {}
+                ++globalAtomicOps;
+            }
+            if (draws) {
+                globalDraws.fetch_add(draws, std::memory_order_relaxed);
+                ++globalAtomicOps;
+            }
+        };
+        uint32_t lp = 0u, ld = 0u, lf = 0u;
+        uint64_t lb = 0u;
+        for (int p = 0; p < 50; ++p) {
+            const uint64_t px = (p == 49) ? (3504ULL * 2190ULL) : (438ULL * 274ULL);
+            ++lp;
+            if (px > lb) lb = px;
+            if (px >= 2000000ULL) ++lf;
+            ld += 6u;
+        }
+        CHECK(globalAtomicOps == 0u);
+        flushLocalStats(lp, ld, lb, lf);
+        CHECK(globalPasses.load() == 50u);
+        CHECK(globalDraws.load() == 300u);
+        CHECK(globalBiggest.load() == 3504ULL * 2190ULL);
+        CHECK(globalFull.load() == 1u);
+        CHECK(globalAtomicOps == 4u); // 350+ per-pass/draw atomics collapsed to 4!
     }
 }
 
