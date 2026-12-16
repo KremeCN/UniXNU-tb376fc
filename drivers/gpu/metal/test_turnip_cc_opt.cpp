@@ -435,6 +435,171 @@ static void test_autotune_prior_and_steady_throttle() {
     assert(tu_cc_opt_steady_should_sample(nullptr, true, true, false, 40u));
 }
 
+static void test_linear_scanout_key_isolation_and_stride() {
+    static_assert(sizeof(tu_cc_opt_steady_state) == 16u,
+                  "tu_cc_opt_steady_state size must remain 16 B");
+
+    // 1. Eligibility matrix for slot-independent linear scanout primary keying.
+    assert(!tu_cc_opt_linear_scanout_key_eligible(nullptr));
+    tu_cc_opt_linear_scanout_key_input kin{};
+    kin.cc_opt_enabled = true;
+    kin.bandwidth_algo_only = true;
+    kin.has_preempt_key_opt = false;
+    kin.is_linear_non_ubwc = true;
+    kin.per_layer_render_area = false;
+    kin.subpass_count = 1u;
+    kin.attachment_count = 1u;
+    kin.samples = 1u;
+    kin.layers = 1u;
+    kin.is_depth_stencil = false;
+    kin.store = true;
+    kin.will_be_resolved = false;
+    kin.fs_hash = 0xCCCC0AECu;
+    kin.pass_pixel_count = 3504ull * 2190ull;
+    assert(tu_cc_opt_linear_scanout_key_eligible(&kin));
+
+    // Exact 1,000,000 px boundary accepted; 999,999 px rejected.
+    {
+        auto b = kin;
+        b.pass_pixel_count = TU_CC_OPT_LINEAR_SCANOUT_MIN_PIXELS;
+        assert(tu_cc_opt_linear_scanout_key_eligible(&b));
+        b.pass_pixel_count = TU_CC_OPT_LINEAR_SCANOUT_MIN_PIXELS - 1u;
+        assert(!tu_cc_opt_linear_scanout_key_eligible(&b));
+    }
+
+    // Every single safety guard rejects independently.
+    { auto x = kin; x.cc_opt_enabled = false; assert(!tu_cc_opt_linear_scanout_key_eligible(&x)); }
+    { auto x = kin; x.bandwidth_algo_only = false; assert(!tu_cc_opt_linear_scanout_key_eligible(&x)); }
+    { auto x = kin; x.has_preempt_key_opt = true; assert(!tu_cc_opt_linear_scanout_key_eligible(&x)); }
+    { auto x = kin; x.is_linear_non_ubwc = false; assert(!tu_cc_opt_linear_scanout_key_eligible(&x)); }
+    { auto x = kin; x.per_layer_render_area = true; assert(!tu_cc_opt_linear_scanout_key_eligible(&x)); }
+    { auto x = kin; x.subpass_count = 2u; assert(!tu_cc_opt_linear_scanout_key_eligible(&x)); }
+    { auto x = kin; x.attachment_count = 2u; assert(!tu_cc_opt_linear_scanout_key_eligible(&x)); }
+    { auto x = kin; x.samples = 4u; assert(!tu_cc_opt_linear_scanout_key_eligible(&x)); }
+    { auto x = kin; x.layers = 2u; assert(!tu_cc_opt_linear_scanout_key_eligible(&x)); }
+    { auto x = kin; x.is_depth_stencil = true; assert(!tu_cc_opt_linear_scanout_key_eligible(&x)); }
+    { auto x = kin; x.store = false; assert(!tu_cc_opt_linear_scanout_key_eligible(&x)); }
+    { auto x = kin; x.will_be_resolved = true; assert(!tu_cc_opt_linear_scanout_key_eligible(&x)); }
+    { auto x = kin; x.fs_hash = 0u; assert(!tu_cc_opt_linear_scanout_key_eligible(&x)); }
+
+    // 2. Pass isolation on 3504x2190 linear scanout RT:
+    //    sparse sig=0x853 (drw=3-4) and sig=0x7ab (drw=3) MUST NOT collide with
+    //    full-screen sig=0xaec (drw=6), sig=0x39b (drw=4), or sig=0xe33 (drw=14).
+    assert(tu_cc_opt_hash_linear_scanout_rp_key(nullptr) == 0u);
+    const tu_cc_opt_rp_signature sig_853_3{
+        3504u, 2190u, 1u, 1u, 44u, 5u, tu_cc_opt_draw_bucket(3u), 0x11110853u, tu_cc_opt_draw_bw_bucket(8u)};
+    const tu_cc_opt_rp_signature sig_853_4{
+        3504u, 2190u, 1u, 1u, 44u, 5u, tu_cc_opt_draw_bucket(4u), 0x11110853u, tu_cc_opt_draw_bw_bucket(8u)};
+    const tu_cc_opt_rp_signature sig_7ab_3{
+        3504u, 2190u, 1u, 1u, 44u, 5u, tu_cc_opt_draw_bucket(3u), 0x222207ABu, tu_cc_opt_draw_bw_bucket(8u)};
+    const tu_cc_opt_rp_signature sig_39b_4{
+        3504u, 2190u, 1u, 1u, 44u, 5u, tu_cc_opt_draw_bucket(4u), 0x3333039Bu, tu_cc_opt_draw_bw_bucket(8u)};
+    const tu_cc_opt_rp_signature sig_aec_6{
+        3504u, 2190u, 1u, 1u, 44u, 5u, tu_cc_opt_draw_bucket(6u), 0x44440AECu, tu_cc_opt_draw_bw_bucket(8u)};
+    const tu_cc_opt_rp_signature sig_e33_14{
+        3504u, 2190u, 1u, 1u, 44u, 5u, tu_cc_opt_draw_bucket(14u), 0x55550E33u, tu_cc_opt_draw_bw_bucket(8u)};
+
+    const uint64_t k_853_3 = tu_cc_opt_hash_linear_scanout_rp_key(&sig_853_3);
+    const uint64_t k_853_4 = tu_cc_opt_hash_linear_scanout_rp_key(&sig_853_4);
+    const uint64_t k_7ab_3 = tu_cc_opt_hash_linear_scanout_rp_key(&sig_7ab_3);
+    const uint64_t k_39b_4 = tu_cc_opt_hash_linear_scanout_rp_key(&sig_39b_4);
+    const uint64_t k_aec_6 = tu_cc_opt_hash_linear_scanout_rp_key(&sig_aec_6);
+    const uint64_t k_e33_14 = tu_cc_opt_hash_linear_scanout_rp_key(&sig_e33_14);
+
+    // Non-zero and domain-separated from structural prior table hash.
+    assert(k_aec_6 != 0u);
+    assert(k_aec_6 != tu_cc_opt_hash_rp_signature(&sig_aec_6));
+
+    // sig=0x853 stays unified across 3-4 draws (same bucket), isolated from every other shader.
+    assert(k_853_3 == k_853_4);
+    const std::set<uint64_t> distinct_keys{k_853_3, k_7ab_3, k_39b_4, k_aec_6, k_e33_14};
+    assert(distinct_keys.size() == 5u);
+
+    // 3. Triple-buffered swapchain slot sharing: sig=0xaec (drw=6) carries NO attachment IOVA,
+    //    so all 3 swapchain slots share ONE primary rp_history key (and tolerate minor draw/blend jitter).
+    const tu_cc_opt_rp_signature sig_aec_slot2 = sig_aec_6;
+    tu_cc_opt_rp_signature sig_aec_slot3 = sig_aec_6;
+    sig_aec_slot3.draw_bucket = tu_cc_opt_draw_bucket(7u);
+    sig_aec_slot3.draw_bw_bucket = tu_cc_opt_draw_bw_bucket(7u);
+    assert(tu_cc_opt_hash_linear_scanout_rp_key(&sig_aec_slot2) == k_aec_6);
+    assert(tu_cc_opt_hash_linear_scanout_rp_key(&sig_aec_slot3) == k_aec_6);
+
+    // Distinct render area, format, load/store flags, or opaque vs blended MUST separate.
+    { auto x = sig_aec_6; x.width = 2560u; assert(tu_cc_opt_hash_linear_scanout_rp_key(&x) != k_aec_6); }
+    { auto x = sig_aec_6; x.att0_format = 97u; assert(tu_cc_opt_hash_linear_scanout_rp_key(&x) != k_aec_6); }
+    { auto x = sig_aec_6; x.att0_flags = 4u; assert(tu_cc_opt_hash_linear_scanout_rp_key(&x) != k_aec_6); }
+    { auto x = sig_aec_6; x.draw_bw_bucket = tu_cc_opt_draw_bw_bucket(4u); assert(tu_cc_opt_hash_linear_scanout_rp_key(&x) != k_aec_6); }
+
+    // 4. Steady-state ZPASS_DONE stride tightening:
+    //    - Large linear non-UBWC SYSMEM with >=5 draws (sig=0xaec drw=6) -> stride=4.
+    //    - Large linear non-UBWC GMEM with >=5 draws -> stride=16.
+    //    - Large linear non-UBWC SYSMEM with <5 draws (sig=0x853 drw=3-4) -> stride=16.
+    //    - Small / UBWC / tiled SYSMEM with >=5 draws -> stride=16.
+    tu_cc_opt_steady_state st_aec{};
+    for (uint32_t i = 0u; i < TU_CC_OPT_STEADY_MIN_SAMPLES; ++i) {
+        assert(tu_cc_opt_steady_should_sample_for_pass(&st_aec, true, true, false, 6u, true));
+        // Decisive low-coverage SYSMEM (10 MB sysmem <= 70 MB gmem).
+        tu_cc_opt_steady_note_decision(&st_aec, 6u, 10000000ull, 70000000ull);
+        tu_cc_opt_steady_note_real_sample(&st_aec);
+    }
+    assert(st_aec.last_mode_sysmem == 1u);
+    assert(tu_cc_opt_steady_effective_stride(&st_aec, true, 6u) == TU_CC_OPT_STEADY_LINEAR_SYSMEM_STRIDE);
+    assert(tu_cc_opt_steady_effective_stride(&st_aec, true, 5u) == TU_CC_OPT_STEADY_LINEAR_SYSMEM_STRIDE);
+    assert(tu_cc_opt_steady_effective_stride(&st_aec, true, 4u) == TU_CC_OPT_STEADY_STRIDE);
+    assert(tu_cc_opt_steady_effective_stride(&st_aec, true, 3u) == TU_CC_OPT_STEADY_STRIDE);
+    assert(tu_cc_opt_steady_effective_stride(&st_aec, false, 6u) == TU_CC_OPT_STEADY_STRIDE);
+    assert(tu_cc_opt_steady_effective_stride(nullptr, true, 6u) == TU_CC_OPT_STEADY_STRIDE);
+
+    // Verify 3 skipped frames + 4th re-sample across 2 steady cycles on large linear SYSMEM (drw=6).
+    for (uint32_t cycle = 0u; cycle < 2u; ++cycle) {
+        for (uint32_t k = 1u; k < TU_CC_OPT_STEADY_LINEAR_SYSMEM_STRIDE; ++k) {
+            assert(!tu_cc_opt_steady_should_sample_for_pass(&st_aec, true, true, false, 6u, true));
+        }
+        assert(tu_cc_opt_steady_should_sample_for_pass(&st_aec, true, true, false, 6u, true));
+        tu_cc_opt_steady_note_decision(&st_aec, 6u, 10000000ull, 70000000ull);
+    }
+
+    // Coverage ramp breaks decisive 2x margin -> immediately samples every frame until GMEM settles!
+    tu_cc_opt_steady_note_decision(&st_aec, 6u, 50000000ull, 72000000ull);
+    assert(st_aec.last_decision_decisive == 0u);
+    assert(tu_cc_opt_steady_should_sample_for_pass(&st_aec, true, true, false, 6u, true));
+    assert(tu_cc_opt_steady_should_sample_for_pass(&st_aec, true, true, false, 6u, true));
+
+    // Once decisively in GMEM (200 MB sysmem > 88 MB gmem): returns to stride=16!
+    tu_cc_opt_steady_note_decision(&st_aec, 6u, 200000000ull, 88000000ull);
+    assert(st_aec.last_mode_sysmem == 0u);
+    assert(st_aec.last_decision_decisive == 1u);
+    assert(tu_cc_opt_steady_effective_stride(&st_aec, true, 6u) == TU_CC_OPT_STEADY_STRIDE);
+    for (uint32_t k = 1u; k < TU_CC_OPT_STEADY_STRIDE; ++k) {
+        assert(!tu_cc_opt_steady_should_sample_for_pass(&st_aec, true, true, false, 6u, true));
+    }
+    assert(tu_cc_opt_steady_should_sample_for_pass(&st_aec, true, true, false, 6u, true));
+
+    // Sparse <5-draw linear SYSMEM pass (sig=0x853 drw=3) stays at stride=16!
+    tu_cc_opt_steady_state st_853{};
+    for (uint32_t i = 0u; i < TU_CC_OPT_STEADY_MIN_SAMPLES; ++i) {
+        assert(tu_cc_opt_steady_should_sample_for_pass(&st_853, true, true, false, 3u, true));
+        tu_cc_opt_steady_note_decision(&st_853, 3u, 500000ull, 68000000ull);
+        tu_cc_opt_steady_note_real_sample(&st_853);
+    }
+    for (uint32_t k = 1u; k < TU_CC_OPT_STEADY_STRIDE; ++k) {
+        assert(!tu_cc_opt_steady_should_sample_for_pass(&st_853, true, true, false, 3u, true));
+    }
+    assert(tu_cc_opt_steady_should_sample_for_pass(&st_853, true, true, false, 3u, true));
+
+    // Small or UBWC SYSMEM pass with >=5 draws stays at stride=16!
+    tu_cc_opt_steady_state st_ubwc{};
+    for (uint32_t i = 0u; i < TU_CC_OPT_STEADY_MIN_SAMPLES; ++i) {
+        assert(tu_cc_opt_steady_should_sample_for_pass(&st_ubwc, true, true, false, 6u, false));
+        tu_cc_opt_steady_note_decision(&st_ubwc, 6u, 10000000ull, 70000000ull);
+        tu_cc_opt_steady_note_real_sample(&st_ubwc);
+    }
+    for (uint32_t k = 1u; k < TU_CC_OPT_STEADY_STRIDE; ++k) {
+        assert(!tu_cc_opt_steady_should_sample_for_pass(&st_ubwc, true, true, false, 6u, false));
+    }
+    assert(tu_cc_opt_steady_should_sample_for_pass(&st_ubwc, true, true, false, 6u, false));
+}
+
 static void test_clear_only_tile_fast_path() {
     assert(!tu_cc_opt_clear_only_pass_eligible(nullptr));
 
@@ -558,6 +723,16 @@ static void test_patch_embedded_header_identity() {
     }
     assert(saw_header);
     assert(extracted == expected);
+
+    // Verify 0008 wires linear scanout primary keying and stride-aware sampling in tu_autotune.cc.
+    std::ifstream pf_all(patch_path, std::ios::binary);
+    assert(pf_all.good());
+    std::ostringstream pss;
+    pss << pf_all.rdbuf();
+    const std::string patch_text = pss.str();
+    assert(patch_text.find("tu_cc_opt_linear_scanout_key_eligible") != std::string::npos);
+    assert(patch_text.find("tu_cc_opt_hash_linear_scanout_rp_key") != std::string::npos);
+    assert(patch_text.find("tu_cc_opt_steady_should_sample_for_pass") != std::string::npos);
 }
 
 // ============================================================================
@@ -2027,6 +2202,7 @@ int main() {
     test_sam_f16_and_mediump_input_gates();
     test_barrier_stall_and_flush_elision();
     test_autotune_prior_and_steady_throttle();
+    test_linear_scanout_key_isolation_and_stride();
     test_clear_only_tile_fast_path();
     test_patch_embedded_header_identity();
     test_rp_gpu_span_19p2m_ticks_and_env();
@@ -2036,7 +2212,7 @@ int main() {
     test_cb_fence_bind_collection_dedup_and_packing();
     test_shader_meta_packing_clamping_and_dedup_bitmap();
     test_perf_v2_live_gen_sync_and_sig12_collision();
-    std::printf("[PASS] test_turnip_cc_opt: all 15 suites passed (stat_count=%u)\n",
+    std::printf("[PASS] test_turnip_cc_opt: all 16 suites passed (stat_count=%u)\n",
                 static_cast<unsigned>(TU_CC_OPT_STAT_COUNT));
     return 0;
 }

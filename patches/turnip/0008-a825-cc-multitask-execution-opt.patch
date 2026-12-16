@@ -1,8 +1,8 @@
 diff --git a/src/freedreno/vulkan/tu_autotune.cc b/src/freedreno/vulkan/tu_autotune.cc
-index a63dd8d..2e4a88a 100644
+index a63dd8d..2313eda 100644
 --- a/src/freedreno/vulkan/tu_autotune.cc
 +++ b/src/freedreno/vulkan/tu_autotune.cc
-@@ -20,10 +20,60 @@
+@@ -20,10 +20,106 @@
  #include "tu_cmd_buffer.h"
  #include "tu_cs.h"
  #include "tu_device.h"
@@ -17,15 +17,61 @@ index a63dd8d..2e4a88a 100644
 +static std::mutex tu_cc_opt_prior_mtx;
 +static struct tu_cc_opt_prior_table tu_cc_opt_priors = {};
 +
++static bool
++tu_cc_opt_has_linear_non_ubwc_color_att(const struct tu_cmd_state *cmd_state,
++                                        const struct tu_render_pass *pass)
++{
++   if (!cmd_state || !cmd_state->attachments || !pass)
++      return false;
++   for (uint32_t i = 0; i < pass->attachment_count; i++) {
++      const struct tu_render_pass_attachment *att = &pass->attachments[i];
++      if (vk_format_is_depth_or_stencil(att->format))
++         continue;
++      const struct tu_image_view *iview = cmd_state->attachments[i];
++      if (iview && iview->image &&
++          iview->image->layout[0].tile_mode == TILE6_LINEAR &&
++          !iview->image->layout[0].ubwc)
++         return true;
++   }
++   return false;
++}
++
 +static uint64_t
-+tu_autotune_rp_sig_hash(const struct tu_render_pass *pass,
++tu_cc_opt_pass_pixel_count(const struct tu_cmd_state *cmd_state,
++                           const struct tu_render_pass *pass,
++                           const struct tu_framebuffer *framebuffer)
++{
++   if (!cmd_state || !pass || !framebuffer)
++      return 0u;
++   if (cmd_state->per_layer_render_area) {
++      uint64_t pixels = 0u;
++      for (unsigned i = 0; i < pass->num_views; i++) {
++         const VkExtent2D &extent = cmd_state->render_areas[i].extent;
++         pixels += (uint64_t)extent.width * extent.height;
++      }
++      return pixels;
++   }
++   const VkExtent2D &extent = cmd_state->render_areas[0].extent;
++   return (uint64_t)extent.width * extent.height * MAX2(pass->num_views, framebuffer->layers);
++}
++
++static struct tu_cc_opt_rp_signature
++tu_autotune_make_rp_sig(const struct tu_cmd_state *cmd_state,
++                        const struct tu_render_pass *pass,
 +                        const struct tu_framebuffer *framebuffer,
 +                        const struct tu_render_pass_state *rp_state)
 +{
 +   struct tu_cc_opt_rp_signature sig = {};
-+   sig.width = framebuffer ? framebuffer->width : 0u;
-+   sig.height = framebuffer ? framebuffer->height : 0u;
-+   sig.layers = framebuffer ? framebuffer->layers : 0u;
++   if (cmd_state && !cmd_state->per_layer_render_area) {
++      sig.width = cmd_state->render_areas[0].extent.width;
++      sig.height = cmd_state->render_areas[0].extent.height;
++   } else {
++      sig.width = framebuffer ? framebuffer->width : 0u;
++      sig.height = framebuffer ? framebuffer->height : 0u;
++   }
++   sig.layers = (pass && framebuffer)
++      ? MAX2(pass->num_views, framebuffer->layers)
++      : (framebuffer ? framebuffer->layers : 0u);
 +   sig.attachment_count = pass ? pass->attachment_count : 0u;
 +   if (pass && pass->attachment_count > 0u) {
 +      const struct tu_render_pass_attachment *att0 = &pass->attachments[0];
@@ -43,7 +89,7 @@ index a63dd8d..2e4a88a 100644
 +   sig.draw_bucket = tu_cc_opt_draw_bucket(draws);
 +   sig.fs_hash = rp_state ? rp_state->fs_hash : 0u;
 +   sig.draw_bw_bucket = tu_cc_opt_draw_bw_bucket(mean_bw);
-+   return tu_cc_opt_hash_rp_signature(&sig);
++   return sig;
 +}
 +
 +static uint64_t
@@ -63,7 +109,7 @@ index a63dd8d..2e4a88a 100644
  static uint32_t
  tu_autotune_effective_tiles(const struct tu_cmd_state *cmd_state,
                              const struct tu_render_pass *pass,
-@@ -1048,6 +1098,7 @@ struct tu_autotune::rp_history {
+@@ -1048,6 +1144,7 @@ struct tu_autotune::rp_history {
  
     std::atomic<uint32_t> refcount = 0; /* Reference count to prevent deletion when active. */
     std::atomic<uint64_t> last_use_ts;  /* Last time the reference count was updated, in monotonic nanoseconds. */
@@ -71,7 +117,7 @@ index a63dd8d..2e4a88a 100644
  
     rp_history(uint64_t hash): hash(hash), last_use_ts(os_time_get_nano()), profiled(hash)
     {
-@@ -1057,11 +1108,33 @@ struct tu_autotune::rp_history {
+@@ -1057,11 +1154,35 @@ struct tu_autotune::rp_history {
     struct bandwidth_algo {
      private:
        exponential_average<uint32_t> mean_samples_passed;
@@ -89,11 +135,13 @@ index a63dd8d..2e4a88a 100644
 +      bool should_sample(bool cc_opt_en,
 +                         bool bw_only,
 +                         bool preempt_opt,
-+                         uint32_t drawcall_count)
++                         uint32_t drawcall_count,
++                         bool is_large_linear_non_ubwc)
 +      {
 +         std::scoped_lock lock(steady_mtx);
-+         return tu_cc_opt_steady_should_sample(
-+            &steady, cc_opt_en, bw_only, preempt_opt, drawcall_count);
++         return tu_cc_opt_steady_should_sample_for_pass(
++            &steady, cc_opt_en, bw_only, preempt_opt, drawcall_count,
++            is_large_linear_non_ubwc);
 +      }
 +
 +      void note_decision(uint32_t drawcall_count,
@@ -105,7 +153,7 @@ index a63dd8d..2e4a88a 100644
        }
  
        render_mode get_optimal_mode(rp_history &history,
-@@ -1086,8 +1159,18 @@ struct tu_autotune::rp_history {
+@@ -1086,8 +1207,18 @@ struct tu_autotune::rp_history {
           uint64_t gmem_bandwidth = (uint64_t) pass->gmem_bandwidth_per_pixel * pass_pixel_count;
  
           uint64_t total_draw_call_bandwidth = 0;
@@ -126,7 +174,7 @@ index a63dd8d..2e4a88a 100644
              /* The total draw call bandwidth is estimated as the average samples (collected via tracking samples passed
               * within the CS) multiplied by the drawcall bandwidth per sample, divided by the amount of draw calls.
               *
-@@ -1131,6 +1214,7 @@ struct tu_autotune::rp_history {
+@@ -1131,6 +1262,7 @@ struct tu_autotune::rp_history {
              select_sysmem = sysmem_bandwidth <= gmem_bandwidth;
           }
           render_mode mode = select_sysmem ? render_mode::SYSMEM : render_mode::GMEM;
@@ -134,7 +182,7 @@ index a63dd8d..2e4a88a 100644
  
           UNUSED const VkExtent2D &extent = cmd_state->render_areas[0].extent;
           at_log_bandwidth_h(
-@@ -1403,8 +1487,15 @@ struct tu_autotune::rp_history {
+@@ -1403,8 +1535,15 @@ struct tu_autotune::rp_history {
        config_t entry_config = entry.config;
        config_t at_config = at.active_config.load();
  
@@ -152,12 +200,67 @@ index a63dd8d..2e4a88a 100644
        if (entry_config.test(metric_flag::TS)) {
           if (entry.sysmem) {
              uint64_t rp_duration = entry.get_rp_duration();
-@@ -1989,7 +2080,23 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
+@@ -1963,11 +2102,52 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
+       return *early_return_mode;
+    }
+ 
++   const uint64_t pass_pixels = tu_cc_opt_pass_pixel_count(cmd_state, pass, framebuffer);
++   const bool has_linear_non_ubwc_color =
++      tu_cc_opt_has_linear_non_ubwc_color_att(cmd_state, pass);
++   const bool is_large_linear_non_ubwc =
++      has_linear_non_ubwc_color && pass_pixels >= TU_CC_OPT_LINEAR_SCANOUT_MIN_PIXELS;
++
++   const struct tu_cc_opt_rp_signature rp_sig =
++      tu_autotune_make_rp_sig(cmd_state, pass, framebuffer, rp_state);
++   const struct tu_render_pass_attachment *key_att0 =
++      (pass->attachment_count == 1u) ? &pass->attachments[0] : nullptr;
++   const struct tu_cc_opt_linear_scanout_key_input key_in = {
++      .cc_opt_enabled = tu_cc_opt_enabled(),
++      .bandwidth_algo_only =
++         config.is_enabled(algorithm::BANDWIDTH) &&
++         !config.is_enabled(algorithm::PROFILED) &&
++         !config.is_enabled(algorithm::PROFILED_IMM) &&
++         !config.test(mod_flag::PREEMPT_OPTIMIZE),
++      .has_preempt_key_opt = key_opt.has_value(),
++      .is_linear_non_ubwc = has_linear_non_ubwc_color,
++      .per_layer_render_area = cmd_state->per_layer_render_area,
++      .subpass_count = pass->subpass_count,
++      .attachment_count = pass->attachment_count,
++      .samples = key_att0 ? (uint32_t)key_att0->samples : 0u,
++      .layers = MAX2(pass->num_views, framebuffer->layers),
++      .is_depth_stencil = key_att0 ? vk_format_is_depth_or_stencil(key_att0->format) : true,
++      .store = key_att0 ? key_att0->store : false,
++      .will_be_resolved = key_att0 ? key_att0->will_be_resolved : true,
++      .fs_hash = rp_sig.fs_hash,
++      .pass_pixel_count = pass_pixels,
++   };
++
+    rp_key key(0);
+-   if (key_opt)
++   if (key_opt) {
+       key = *key_opt;
+-   else
++   } else if (tu_cc_opt_linear_scanout_key_eligible(&key_in)) {
++      key = rp_key(tu_cc_opt_hash_linear_scanout_rp_key(&rp_sig));
++      auto it = cb_ctx.batch->all_renderpasses.find(key.hash);
++      if (it != cb_ctx.batch->all_renderpasses.end()) {
++         key = rp_key(key, it->second);
++         it->second++;
++      } else {
++         cb_ctx.batch->all_renderpasses[key.hash] = 1;
++      }
++   } else {
+       key = cb_ctx.generate_rp_key(pass, framebuffer, cmd_buffer);
++   }
+ 
+    rp_history &history = *find_or_create_rp_history(key);
+    if (config.test(mod_flag::PREEMPT_OPTIMIZE)) {
+@@ -1989,7 +2169,24 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
           history.preempt_optimize.mark_as_latency_sensitive();
        }
     }
 -   *rp_ctx = cb_ctx.attach_rp_entry(device, history, config, rp_state->drawcall_count);
-+   const uint64_t sig_hash = tu_autotune_rp_sig_hash(pass, framebuffer, rp_state);
++   const uint64_t sig_hash = tu_cc_opt_hash_rp_signature(&rp_sig);
 +   history.struct_sig_hash.store(sig_hash, std::memory_order_relaxed);
 +
 +   const bool bw_only =
@@ -168,7 +271,8 @@ index a63dd8d..2e4a88a 100644
 +      !early_return_mode.has_value();
 +   if (history.bandwidth.should_sample(tu_cc_opt_enabled(), bw_only,
 +                                       config.test(mod_flag::PREEMPT_OPTIMIZE),
-+                                       rp_state->drawcall_count)) {
++                                       rp_state->drawcall_count,
++                                       is_large_linear_non_ubwc)) {
 +      *rp_ctx = cb_ctx.attach_rp_entry(device, history, config, rp_state->drawcall_count);
 +   } else {
 +      *rp_ctx = nullptr;
@@ -179,10 +283,10 @@ index a63dd8d..2e4a88a 100644
        /* Try to mitigate the risk of high preemption latency by always using GMEM, which should break up any larger
 diff --git a/src/freedreno/vulkan/tu_cc_opt_policy.h b/src/freedreno/vulkan/tu_cc_opt_policy.h
 new file mode 100644
-index 0000000..fb4d1d7
+index 0000000..fb0d2c0
 --- /dev/null
 +++ b/src/freedreno/vulkan/tu_cc_opt_policy.h
-@@ -0,0 +1,707 @@
+@@ -0,0 +1,825 @@
 +/*
 + * Copyright (c) 2026 KremeCN and UniXNU-tb376fc Contributors
 + * SPDX-License-Identifier: MIT
@@ -196,8 +300,8 @@ index 0000000..fb4d1d7
 + *      - Scoped ubwc_coherency_quirk UCHE dirty tracking.
 + *      - Back-to-back CCHE_INVALIDATE + WAIT_FOR_IDLE double-WFI elision.
 + *      - GMEM-mode oldLayout==UNDEFINED CCU-clean elision.
-+ *   3. Autotune cold-IOVA structural fallback prior table & steady-state
-+ *      ZPASS_DONE sampling throttle.
++ *   3. Autotune linear scanout primary history keying, cold-IOVA structural
++ *      fallback prior table & steady-state ZPASS_DONE sampling throttle.
 + *   4. GMEM-NoBin Clear+Store scissor-disjoint clear-only tile fast path.
 + *
 + * Self-contained header compiled identically inside Mesa Turnip
@@ -518,15 +622,19 @@ index 0000000..fb4d1d7
 +}
 +
 +/* -------------------------------------------------------------------------
-+ * 3. Autotune Structural Prior & Steady-State ZPASS_DONE Sampling Throttle
++ * 3. Autotune Linear Scanout Keying, Structural Prior & ZPASS_DONE Throttle
 + * ------------------------------------------------------------------------- */
 +
-+#define TU_CC_OPT_PRIOR_TABLE_SIZE        UINT32_C(256)
-+#define TU_CC_OPT_PRIOR_TABLE_MASK        (TU_CC_OPT_PRIOR_TABLE_SIZE - 1u)
-+#define TU_CC_OPT_STEADY_MIN_SAMPLES      UINT32_C(8)
-+#define TU_CC_OPT_STEADY_STRIDE           UINT32_C(16)
-+#define TU_CC_OPT_STEADY_MARGIN_NUM       UINT64_C(2)
-+#define TU_CC_OPT_STEADY_DRIFT_PCT        UINT32_C(25)
++#define TU_CC_OPT_PRIOR_TABLE_SIZE             UINT32_C(256)
++#define TU_CC_OPT_PRIOR_TABLE_MASK             (TU_CC_OPT_PRIOR_TABLE_SIZE - 1u)
++#define TU_CC_OPT_STEADY_MIN_SAMPLES           UINT32_C(8)
++#define TU_CC_OPT_STEADY_STRIDE                UINT32_C(16)
++#define TU_CC_OPT_STEADY_LINEAR_SYSMEM_STRIDE  UINT32_C(4)
++#define TU_CC_OPT_STEADY_LINEAR_MIN_DRAWS      UINT32_C(5)
++#define TU_CC_OPT_STEADY_MARGIN_NUM            UINT64_C(2)
++#define TU_CC_OPT_STEADY_DRIFT_PCT             UINT32_C(25)
++#define TU_CC_OPT_LINEAR_SCANOUT_MIN_PIXELS    UINT64_C(1000000)
++#define TU_CC_OPT_LINEAR_SCANOUT_KEY_DOMAIN    UINT64_C(0xD1B54A32D192ED03)
 +
 +struct tu_cc_opt_rp_signature {
 +   uint32_t width;
@@ -579,6 +687,83 @@ index 0000000..fb4d1d7
 +   if (!sig)
 +      return 0u;
 +   uint64_t h = UINT64_C(0x9E3779B97F4A7C15);
++   const uint64_t words[5] = {
++      ((uint64_t)sig->width << 32) | (uint64_t)sig->height,
++      ((uint64_t)sig->layers << 32) | (uint64_t)sig->attachment_count,
++      ((uint64_t)sig->att0_format << 32) | (uint64_t)sig->att0_flags,
++      ((uint64_t)sig->draw_bucket << 32) | (uint64_t)sig->draw_bw_bucket,
++      (uint64_t)sig->fs_hash,
++   };
++   for (uint32_t i = 0u; i < 5u; i++) {
++      uint64_t z = h ^ (words[i] + UINT64_C(0x9E3779B97F4A7C15));
++      z = (z ^ (z >> 30)) * UINT64_C(0xBF58476D1CE4E5B9);
++      z = (z ^ (z >> 27)) * UINT64_C(0x94D049BB133111EB);
++      h = z ^ (z >> 31);
++   }
++   return h ? h : UINT64_C(1);
++}
++
++struct tu_cc_opt_linear_scanout_key_input {
++   bool cc_opt_enabled;
++   bool bandwidth_algo_only;
++   bool has_preempt_key_opt;
++   bool is_linear_non_ubwc;
++   bool per_layer_render_area;
++   uint32_t subpass_count;
++   uint32_t attachment_count;
++   uint32_t samples;
++   uint32_t layers;
++   bool is_depth_stencil;
++   bool store;
++   bool will_be_resolved;
++   uint32_t fs_hash;
++   uint64_t pass_pixel_count;
++};
++
++/* Return true iff a render pass should use a slot-independent, pass-discriminated
++ * primary rp_history key instead of the upstream per-attachment-IOVA key.
++ *
++ * Scoped strictly to large (>= 1M px) single-color, 1-sample, 1-layer, stored,
++ * non-resolved, uncompressed TILE6_LINEAR (!ubwc) scanout passes in BANDWIDTH
++ * autotune mode (without preemption latency key tracking):
++ *   1. Isolates sparse passes (distinct fs_hash / draw_bucket / blend bucket)
++ *      so they never inherit full-screen sample counts on the same scanout RT.
++ *   2. Unifies triple-buffered swapchain slots (distinct attachment IOVAs) into
++ *      a single shared rp_history, eliminating cross-slot GMEM/SYSMEM divergence.
++ */
++static inline bool
++tu_cc_opt_linear_scanout_key_eligible(
++   const struct tu_cc_opt_linear_scanout_key_input *in)
++{
++   if (!in)
++      return false;
++   return in->cc_opt_enabled &&
++          in->bandwidth_algo_only &&
++          !in->has_preempt_key_opt &&
++          in->is_linear_non_ubwc &&
++          !in->per_layer_render_area &&
++          in->subpass_count == 1u &&
++          in->attachment_count == 1u &&
++          in->samples == 1u &&
++          in->layers == 1u &&
++          !in->is_depth_stencil &&
++          in->store &&
++          !in->will_be_resolved &&
++          in->fs_hash != 0u &&
++          in->pass_pixel_count >= TU_CC_OPT_LINEAR_SCANOUT_MIN_PIXELS;
++}
++
++/* Domain-separated SplitMix64 primary rp_history key hash for large linear
++ * non-UBWC scanout passes. Replaces per-swapchain-slot attachment IOVA while
++ * discriminating passes by render-area dimensions, format, load/clear/store
++ * flags, draw-count bucket, opaque-vs-blended bandwidth bucket, and fs_hash.
++ */
++static inline uint64_t
++tu_cc_opt_hash_linear_scanout_rp_key(const struct tu_cc_opt_rp_signature *sig)
++{
++   if (!sig)
++      return 0u;
++   uint64_t h = TU_CC_OPT_LINEAR_SCANOUT_KEY_DOMAIN;
 +   const uint64_t words[5] = {
 +      ((uint64_t)sig->width << 32) | (uint64_t)sig->height,
 +      ((uint64_t)sig->layers << 32) | (uint64_t)sig->attachment_count,
@@ -678,7 +863,8 @@ index 0000000..fb4d1d7
 +   uint32_t last_drawcall_count;
 +   uint32_t skip_counter;
 +   uint8_t  last_decision_decisive;
-+   uint8_t  _pad[3];
++   uint8_t  last_mode_sysmem;
++   uint8_t  _pad[2];
 +};
 +
 +static inline bool
@@ -705,18 +891,39 @@ index 0000000..fb4d1d7
 +          ((uint64_t)prev_draws * (uint64_t)TU_CC_OPT_STEADY_DRIFT_PCT);
 +}
 +
++/* Return the steady-state ZPASS_DONE sampling stride for this render pass.
++ * Large (>= 1M px) uncompressed linear non-UBWC passes currently in SYSMEM
++ * with >= 5 draws use a tighter stride (4 instead of 16) so rapid low-to-high
++ * coverage ramps are detected within 3-4 frames without adding any ZPASS_DONE
++ * overhead to small passes, UBWC passes, sparse <5-draw passes, or GMEM passes.
++ */
++static inline uint32_t
++tu_cc_opt_steady_effective_stride(const struct tu_cc_opt_steady_state *st,
++                                  bool is_large_linear_non_ubwc,
++                                  uint32_t cur_drawcall_count)
++{
++   if (st &&
++       is_large_linear_non_ubwc &&
++       st->last_mode_sysmem != 0u &&
++       cur_drawcall_count >= TU_CC_OPT_STEADY_LINEAR_MIN_DRAWS) {
++      return TU_CC_OPT_STEADY_LINEAR_SYSMEM_STRIDE;
++   }
++   return TU_CC_OPT_STEADY_STRIDE;
++}
++
 +/* Decide whether to attach an autotune rp_entry (emitting ZPASS_DONE events
 + * and a trailing submit fence IB) for this render pass invocation.
 + * Returns true when GPU sampling should run; false when steady-state sampling
-+ * can be skipped cleanly (re-sampling 1 in every TU_CC_OPT_STEADY_STRIDE
-+ * frames or immediately upon draw-count drift / non-decisive margin).
++ * can be skipped cleanly (re-sampling 1 in every effective stride frames, or
++ * immediately upon draw-count drift / non-decisive margin).
 + */
 +static inline bool
-+tu_cc_opt_steady_should_sample(struct tu_cc_opt_steady_state *st,
-+                               bool cc_opt_enabled,
-+                               bool bandwidth_algo_only,
-+                               bool preempt_optimize_enabled,
-+                               uint32_t cur_drawcall_count)
++tu_cc_opt_steady_should_sample_for_pass(struct tu_cc_opt_steady_state *st,
++                                        bool cc_opt_enabled,
++                                        bool bandwidth_algo_only,
++                                        bool preempt_optimize_enabled,
++                                        uint32_t cur_drawcall_count,
++                                        bool is_large_linear_non_ubwc)
 +{
 +   if (!st || !cc_opt_enabled || !bandwidth_algo_only || preempt_optimize_enabled)
 +      return true;
@@ -728,12 +935,26 @@ index 0000000..fb4d1d7
 +      return true;
 +   }
 +
++   const uint32_t stride = tu_cc_opt_steady_effective_stride(
++      st, is_large_linear_non_ubwc, cur_drawcall_count);
 +   st->skip_counter++;
-+   if (st->skip_counter >= TU_CC_OPT_STEADY_STRIDE) {
++   if (st->skip_counter >= stride) {
 +      st->skip_counter = 0u;
 +      return true;
 +   }
 +   return false;
++}
++
++static inline bool
++tu_cc_opt_steady_should_sample(struct tu_cc_opt_steady_state *st,
++                               bool cc_opt_enabled,
++                               bool bandwidth_algo_only,
++                               bool preempt_optimize_enabled,
++                               uint32_t cur_drawcall_count)
++{
++   return tu_cc_opt_steady_should_sample_for_pass(
++      st, cc_opt_enabled, bandwidth_algo_only, preempt_optimize_enabled,
++      cur_drawcall_count, false);
 +}
 +
 +static inline void
@@ -756,6 +977,7 @@ index 0000000..fb4d1d7
 +   st->last_drawcall_count = drawcall_count;
 +   st->last_decision_decisive =
 +      tu_cc_opt_bandwidth_is_decisive(sysmem_bw, gmem_bw) ? UINT8_C(1) : UINT8_C(0);
++   st->last_mode_sysmem = (sysmem_bw <= gmem_bw) ? UINT8_C(1) : UINT8_C(0);
 +}
 +
 +/* -------------------------------------------------------------------------

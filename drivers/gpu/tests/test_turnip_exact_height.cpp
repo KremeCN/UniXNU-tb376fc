@@ -302,6 +302,164 @@ static void test_linear_rt_sysmem_rmw_multiplier() {
     assert(tu_gmem_policy_bandwidth_select_sysmem(&sparse_opaque, &nobin_tipped));
 }
 
+static void test_linear_multidraw_blended_storm_crossover() {
+    const uint64_t pixels = 3504ull * 2190ull; // 7,673,760 px -> 30.70 MB BGRA8
+    assert(!tu_autotune_is_linear_multidraw_blend_storm(nullptr));
+    assert(tu_autotune_adjust_draw_bw_for_linear_rt_ex(nullptr) == 0u);
+
+    // Base sig=0xe33-like 3504x2190 BGRA8 LOAD+STORE 14-draw blended uncompressed linear pass.
+    tu_autotune_linear_bw_input base{};
+    base.total_draw_call_bw = 1000u;
+    base.pass_pixel_count = pixels;
+    base.drawcall_count = 14u;
+    base.drawcall_bw_per_sample_sum = 14u * 8u; // all blended (8 B/px)
+    base.single_color_cpp = 4u;
+    base.relax_enabled = true;
+    base.has_linear_non_ubwc_color_att = true;
+    base.is_single_color_load_store = true;
+
+    assert(tu_autotune_is_linear_multidraw_blend_storm(&base));
+    assert(tu_autotune_adjust_draw_bw_for_linear_rt_ex(&base) == 2500u); // exact 5/2 (2.5x)
+
+    // Overflow saturation on 2.5x path.
+    {
+        auto ov = base;
+        ov.total_draw_call_bw = std::numeric_limits<uint64_t>::max();
+        assert(tu_autotune_adjust_draw_bw_for_linear_rt_ex(&ov) == std::numeric_limits<uint64_t>::max());
+        ov.total_draw_call_bw = (std::numeric_limits<uint64_t>::max() / 2ull) + 10ull;
+        assert(tu_autotune_adjust_draw_bw_for_linear_rt_ex(&ov) == std::numeric_limits<uint64_t>::max());
+        ov.total_draw_call_bw = 0u;
+        assert(tu_autotune_adjust_draw_bw_for_linear_rt_ex(&ov) == 0u);
+    }
+
+    // Every single guard must fall back cleanly to 1.5x (linear) or 1.0x (UBWC / disabled).
+    {
+        auto x = base;
+        x.relax_enabled = false;
+        assert(!tu_autotune_is_linear_multidraw_blend_storm(&x));
+        assert(tu_autotune_adjust_draw_bw_for_linear_rt_ex(&x) == 1000u);
+    }
+    {
+        auto x = base;
+        x.has_linear_non_ubwc_color_att = false; // UBWC/tiled stays 1.0x
+        assert(!tu_autotune_is_linear_multidraw_blend_storm(&x));
+        assert(tu_autotune_adjust_draw_bw_for_linear_rt_ex(&x) == 1000u);
+    }
+    {
+        auto x = base;
+        x.is_single_color_load_store = false; // no-load / multi-att / DS falls back to 1.5x
+        assert(!tu_autotune_is_linear_multidraw_blend_storm(&x));
+        assert(tu_autotune_adjust_draw_bw_for_linear_rt_ex(&x) == 1500u);
+    }
+    {
+        auto x = base;
+        x.single_color_cpp = 0u;
+        assert(!tu_autotune_is_linear_multidraw_blend_storm(&x));
+        assert(tu_autotune_adjust_draw_bw_for_linear_rt_ex(&x) == 1500u);
+    }
+    {
+        // < 8 draws (e.g. sig=0x853 drw=3-4, sig=0x7ab drw=3, sig=0xaec drw=6, drw=7) stay 1.5x.
+        auto x = base;
+        x.drawcall_count = 7u;
+        x.drawcall_bw_per_sample_sum = 7u * 8u;
+        assert(!tu_autotune_is_linear_multidraw_blend_storm(&x));
+        assert(tu_autotune_adjust_draw_bw_for_linear_rt_ex(&x) == 1500u);
+        x.drawcall_count = 8u;
+        x.drawcall_bw_per_sample_sum = 8u * 8u;
+        assert(tu_autotune_is_linear_multidraw_blend_storm(&x));
+        assert(tu_autotune_adjust_draw_bw_for_linear_rt_ex(&x) == 2500u);
+    }
+    {
+        // Small (< 1M px) linear RT stays 1.5x.
+        auto x = base;
+        x.pass_pixel_count = TU_AUTOTUNE_LARGE_NOLOAD_MIN_PIXELS - 1u;
+        assert(!tu_autotune_is_linear_multidraw_blend_storm(&x));
+        assert(tu_autotune_adjust_draw_bw_for_linear_rt_ex(&x) == 1500u);
+    }
+    {
+        // Pure opaque 14-draw linear pass (4 B/px) and overwhelmingly opaque (13*4 + 1*8 = 60 < 70)
+        // stay 1.5x; >= 25% blended (sum >= 1.25 * draws * cpp = 70) qualifies for 2.5x.
+        auto x = base;
+        x.drawcall_bw_per_sample_sum = 14u * 4u; // 56 (all opaque)
+        assert(!tu_autotune_is_linear_multidraw_blend_storm(&x));
+        assert(tu_autotune_adjust_draw_bw_for_linear_rt_ex(&x) == 1500u);
+        x.drawcall_bw_per_sample_sum = 13u * 4u + 8u; // 60 < 70
+        assert(!tu_autotune_is_linear_multidraw_blend_storm(&x));
+        assert(tu_autotune_adjust_draw_bw_for_linear_rt_ex(&x) == 1500u);
+        x.drawcall_bw_per_sample_sum = 70u; // exact 1.25 * cpp boundary
+        assert(tu_autotune_is_linear_multidraw_blend_storm(&x));
+        assert(tu_autotune_adjust_draw_bw_for_linear_rt_ex(&x) == 2500u);
+    }
+    {
+        // Adversarial u32*u32 overflow check on draws * cpp * 5.
+        auto x = base;
+        x.drawcall_count = std::numeric_limits<uint32_t>::max();
+        x.single_color_cpp = std::numeric_limits<uint32_t>::max();
+        x.drawcall_bw_per_sample_sum = std::numeric_limits<uint32_t>::max();
+        assert(!tu_autotune_is_linear_multidraw_blend_storm(&x));
+    }
+
+    // End-to-end 3504x2190 BGRA8 (33 tiles NoBin, 14 draws, LOAD+STORE) bandwidth crossover:
+    // raw_gmem = 61,390,080 B, nobin_penalty(33, 14) = 593,920 B, D_eff threshold = 75,692,231 B.
+    assert(tu_gmem_policy_nobin_penalty_bytes(false, 33u, 14u) == 593920ull);
+    tu_gmem_policy_bw_input gmem_in{};
+    gmem_in.pass_pixel_count = pixels;
+    gmem_in.gmem_bw_per_pixel = 8u;   // LOAD + STORE
+    gmem_in.sysmem_bw_per_pixel = 0u;
+    gmem_in.effective_tiles = 33u;
+    gmem_in.drawcall_count = 14u;
+    gmem_in.hw_binning = false;
+    bool nobin_tipped = false;
+
+    auto eval_14_draw = [&](uint32_t mean_bw_per_sample, uint64_t cov_pct, bool linear_non_ubwc) -> bool {
+        tu_autotune_linear_bw_input lin = base;
+        lin.has_linear_non_ubwc_color_att = linear_non_ubwc;
+        lin.drawcall_bw_per_sample_sum = 14u * mean_bw_per_sample;
+        lin.total_draw_call_bw = (pixels * static_cast<uint64_t>(mean_bw_per_sample) * cov_pct) / 100ull;
+        auto bw = gmem_in;
+        bw.total_draw_call_bw = tu_autotune_adjust_draw_bw_for_linear_rt_ex(&lin);
+        return tu_gmem_policy_bandwidth_select_sysmem(&bw, &nobin_tipped);
+    };
+
+    // sig=0xe33 all-blended (8 B/px): crossover ~49.3% -> 45% SYSMEM, 50%/70%/95% GMEM.
+    assert(eval_14_draw(8u, 45ull, true));
+    assert(!eval_14_draw(8u, 50ull, true));
+    assert(!eval_14_draw(8u, 70ull, true));
+    assert(!eval_14_draw(8u, 95ull, true));
+
+    // sig=0xe33 75%-blended (7 B/px): crossover ~56.4% -> 55% SYSMEM, 60% GMEM.
+    assert(eval_14_draw(7u, 55ull, true));
+    assert(!eval_14_draw(7u, 60ull, true));
+
+    // sig=0xe33 50%-blended (6 B/px): crossover ~65.8% -> 65% SYSMEM, 66% GMEM.
+    assert(eval_14_draw(6u, 65ull, true));
+    assert(!eval_14_draw(6u, 66ull, true));
+
+    // Sparse passes (sig=0xaae / sig=0xbf0 at 15%-40% coverage) stay SYSMEM even with 14 blended draws.
+    assert(eval_14_draw(8u, 15ull, true));
+    assert(eval_14_draw(8u, 35ull, true));
+    assert(eval_14_draw(8u, 40ull, true));
+
+    // Opaque 14-draw linear pass (4 B/px, even 100% full screen) stays SYSMEM (1.5x only).
+    assert(eval_14_draw(4u, 100ull, true));
+
+    // UBWC 14-draw blended pass (95% coverage) stays SYSMEM (1.0x untouched).
+    assert(eval_14_draw(8u, 95ull, false));
+
+    // Sparse 3-4-draw linear passes (sig=0x853 / sig=0x7ab / sig=0xed1) stay on 1.5x -> SYSMEM.
+    {
+        tu_autotune_linear_bw_input lin_sparse = base;
+        lin_sparse.drawcall_count = 4u;
+        lin_sparse.drawcall_bw_per_sample_sum = 4u * 8u;
+        lin_sparse.total_draw_call_bw = (pixels * 8ull * 60ull) / 100ull; // 60% < 81% crossover
+        assert(!tu_autotune_is_linear_multidraw_blend_storm(&lin_sparse));
+        auto bw = gmem_in;
+        bw.drawcall_count = 4u;
+        bw.total_draw_call_bw = tu_autotune_adjust_draw_bw_for_linear_rt_ex(&lin_sparse);
+        assert(tu_gmem_policy_bandwidth_select_sysmem(&bw, &nobin_tipped));
+    }
+}
+
 static void test_hybrid_interior_blit_policy() {
     assert(!tu_exact_height_hybrid_linear_blit_eligible(nullptr));
 
@@ -429,6 +587,8 @@ static void test_patch_markers_and_series() {
     const std::string patch_autotune = read_file_all("patches/turnip/0010-autotune-bandwidth-and-small-rp.patch");
     assert(patch_autotune.find("tu_autotune_small_rp_should_ignore") != std::string::npos);
     assert(patch_autotune.find("tu_autotune_adjust_draw_bw_for_linear_rt") != std::string::npos);
+    assert(patch_autotune.find("tu_autotune_adjust_draw_bw_for_linear_rt_ex") != std::string::npos);
+    assert(patch_autotune.find("tu_autotune_is_linear_multidraw_blend_storm") != std::string::npos);
     assert(patch_autotune.find("tu_autotune_has_linear_non_ubwc_color_att") != std::string::npos);
     assert(patch_autotune.find("TU_AUTOTUNE_SMALL_NO_LOAD") != std::string::npos);
 
@@ -452,8 +612,9 @@ int main() {
     test_small_rp_autotune_relaxation();
     test_bandwidth_model_integration_3504_39b();
     test_linear_rt_sysmem_rmw_multiplier();
+    test_linear_multidraw_blended_storm_crossover();
     test_hybrid_interior_blit_policy();
     test_patch_markers_and_series();
-    std::printf("PASS: 8/8 Turnip exact-height linear RT, hybrid interior BLIT_EVENT & linear RMW autotune suites verified.\n");
+    std::printf("PASS: 9/9 Turnip exact-height linear RT, hybrid interior BLIT_EVENT & linear RMW autotune suites verified.\n");
     return 0;
 }
