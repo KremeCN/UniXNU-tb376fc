@@ -1719,74 +1719,93 @@ class TestLeanModeAndCausalAttribution(unittest.TestCase):
     def test_settings_foreground_verification_negative_and_positive_fixtures(self) -> None:
         hdr, evs, _ = self._build_five_scene_trace()
 
-        # 1. Positive fixture: verified foreground Settings
-        ok_manifest = {
-            "foreground_settings": {
-                "applicable": True,
-                "status": "verified",
-                "verified": True,
-                "valid_for_vertical_scroll": True,
-                "safari_suspected": False,
-                "evidence": "prefs_frontmost_probe",
+        with tempfile.TemporaryDirectory(prefix="tb376fc-fg-ev-") as td:
+            tdir = Path(td)
+            valid_ev = tdir / "visual_summary.json"
+            valid_ev.write_text(
+                json.dumps(
+                    {
+                        "status": None,
+                        "validation": {"valid": True, "status": "VALID", "reasons": []},
+                        "frames": [
+                            {"tag": 61, "name": "tag61_home_start", "flips": 200},
+                            {"tag": 65, "name": "tag65_settings_start", "flips": 1200},
+                            {"tag": 66, "name": "tag66_settings_end", "flips": 2400},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # 1. Positive fixture: verified foreground Settings with real on-disk VALID visual_summary.json
+            ok_manifest = {
+                "foreground_settings": {
+                    "applicable": True,
+                    "status": "verified",
+                    "verified": True,
+                    "valid_for_vertical_scroll": True,
+                    "safari_suspected": False,
+                    "evidence": str(valid_ev),
+                }
             }
-        }
-        sum_ok, _, _ = apt.analyze_trace(hdr, evs, manifest=ok_manifest, require_settings_foreground=True)
-        self.assertTrue(sum_ok["validity"]["valid"])
-        self.assertTrue(sum_ok["validity"]["vertical_scroll_valid"])
-        self.assertTrue(sum_ok["validity"]["four_scene_valid"])
-        self.assertTrue(sum_ok["validity"]["five_scene_valid"])
-        self.assertEqual(sum_ok["scenarios"]["VERTICAL_SCROLL"]["validity"]["status"], "VALID")
+            sum_ok, _, _ = apt.analyze_trace(hdr, evs, manifest=ok_manifest, require_settings_foreground=True)
+            self.assertTrue(sum_ok["validity"]["valid"])
+            self.assertTrue(sum_ok["validity"]["vertical_scroll_valid"])
+            self.assertTrue(sum_ok["validity"]["four_scene_valid"])
+            self.assertTrue(sum_ok["validity"]["five_scene_valid"])
+            self.assertEqual(sum_ok["scenarios"]["VERTICAL_SCROLL"]["validity"]["status"], "VALID")
+            self.assertTrue(sum_ok["settings_foreground_verification"]["evidence_valid"])
 
-        # 2. Negative fixture: Safari in foreground -> INVALID for VERTICAL_SCROLL & 5-scene!
-        safari_manifest = {
-            "foreground_settings": {
-                "applicable": True,
-                "status": "safari",
-                "verified": False,
-                "valid_for_vertical_scroll": False,
-                "safari_suspected": True,
-                "evidence": "safari_tab_bar_detected",
+            # 2. Negative fixture: Safari in foreground -> INVALID for VERTICAL_SCROLL & 5-scene!
+            safari_manifest = {
+                "foreground_settings": {
+                    "applicable": True,
+                    "status": "safari",
+                    "verified": False,
+                    "valid_for_vertical_scroll": False,
+                    "safari_suspected": True,
+                    "evidence": "safari_tab_bar_detected",
+                }
             }
-        }
-        sum_safari, _, _ = apt.analyze_trace(hdr, evs, manifest=safari_manifest, require_settings_foreground=True)
-        self.assertFalse(sum_safari["validity"]["valid"])
-        self.assertEqual(sum_safari["validity"]["status"], "INVALID")
-        self.assertFalse(sum_safari["validity"]["vertical_scroll_valid"])
-        self.assertFalse(sum_safari["validity"]["five_scene_valid"])
-        self.assertTrue(sum_safari["validity"]["four_scene_valid"])
-        self.assertEqual(sum_safari["scenarios"]["VERTICAL_SCROLL"]["validity"]["status"], "INVALID")
-        self.assertTrue(any("safari" in r.lower() for r in sum_safari["validity"]["invalid_reasons"]))
+            sum_safari, _, _ = apt.analyze_trace(hdr, evs, manifest=safari_manifest, require_settings_foreground=True)
+            self.assertFalse(sum_safari["validity"]["valid"])
+            self.assertEqual(sum_safari["validity"]["status"], "INVALID")
+            self.assertFalse(sum_safari["validity"]["vertical_scroll_valid"])
+            self.assertFalse(sum_safari["validity"]["five_scene_valid"])
+            self.assertTrue(sum_safari["validity"]["four_scene_valid"])
+            self.assertEqual(sum_safari["scenarios"]["VERTICAL_SCROLL"]["validity"]["status"], "INVALID")
+            self.assertTrue(any("safari" in r.lower() for r in sum_safari["validity"]["invalid_reasons"]))
 
-        # 3. Negative fixture: unknown / missing manifest with require_settings_foreground=True
-        sum_unk, _, _ = apt.analyze_trace(hdr, evs, manifest=None, require_settings_foreground=True)
-        self.assertFalse(sum_unk["validity"]["valid"])
-        self.assertFalse(sum_unk["validity"]["vertical_scroll_valid"])
-        self.assertFalse(sum_unk["validity"]["five_scene_valid"])
+            # 3. Negative fixture: unknown / missing manifest with require_settings_foreground=True
+            sum_unk, _, _ = apt.analyze_trace(hdr, evs, manifest=None, require_settings_foreground=True)
+            self.assertFalse(sum_unk["validity"]["valid"])
+            self.assertFalse(sum_unk["validity"]["vertical_scroll_valid"])
+            self.assertFalse(sum_unk["validity"]["five_scene_valid"])
 
-        # 4. Negative fixture: process_exists_only=True is NOT sufficient proof of foreground Settings
-        proc_only_manifest = {
-            "foreground_settings": {
-                "status": "verified",
-                "verified": True,
-                "process_exists_only": True,
-                "evidence": "ps_aux_only",
+            # 4. Negative fixture: process_exists_only=True is NOT sufficient proof of foreground Settings
+            proc_only_manifest = {
+                "foreground_settings": {
+                    "status": "verified",
+                    "verified": True,
+                    "process_exists_only": True,
+                    "evidence": str(valid_ev),
+                }
             }
-        }
-        sum_proc, _, _ = apt.analyze_trace(hdr, evs, manifest=proc_only_manifest, require_settings_foreground=True)
-        self.assertFalse(sum_proc["validity"]["valid"])
-        self.assertFalse(sum_proc["validity"]["vertical_scroll_valid"])
+            sum_proc, _, _ = apt.analyze_trace(hdr, evs, manifest=proc_only_manifest, require_settings_foreground=True)
+            self.assertFalse(sum_proc["validity"]["valid"])
+            self.assertFalse(sum_proc["validity"]["vertical_scroll_valid"])
 
-        # 5. End-to-end A/B comparator check: Safari-foreground variant MUST be INVALID (never a Settings win!)
-        report = cab.compare_variants(
-            {
-                "A": [("a1.json", sum_ok), ("a2.json", sum_ok)],
-                "B_safari": [("b1.json", sum_safari), ("b2.json", sum_safari)],
-            },
-            baseline_name="A",
-        )
-        self.assertEqual(report["variants"]["B_safari"]["verdict"], "INVALID")
-        with self.assertRaises(cab.InvalidBaselineError):
-            cab.compare_variants({"A": [("a1.json", sum_safari)]}, baseline_name="A")
+            # 5. End-to-end A/B comparator check: Safari-foreground variant MUST be INVALID (never a Settings win!)
+            report = cab.compare_variants(
+                {
+                    "A": [("a1.json", sum_ok), ("a2.json", sum_ok)],
+                    "B_safari": [("b1.json", sum_safari), ("b2.json", sum_safari)],
+                },
+                baseline_name="A",
+            )
+            self.assertEqual(report["variants"]["B_safari"]["verdict"], "INVALID")
+            with self.assertRaises(cab.InvalidBaselineError):
+                cab.compare_variants({"A": [("a1.json", sum_safari)]}, baseline_name="A")
 
     def test_scoped_shader_meta_v2_separation_and_collision_detection(self) -> None:
         ev_list: list[tuple[int, int, int, int, int, int, int]] = []
@@ -1881,8 +1900,32 @@ class TestLeanModeAndCausalAttribution(unittest.TestCase):
             mf_path = tdir / "manifest.json"
             perf_path = tdir / "trace.perfetto.json"
             prf_path.write_bytes(raw_lean)
+            ev_path = tdir / "visual_summary.json"
+            ev_path.write_text(
+                json.dumps(
+                    {
+                        "status": None,
+                        "validation": {"valid": True, "status": "VALID", "reasons": []},
+                        "frames": [
+                            {"tag": 61, "name": "tag61_home_start", "flips": 200},
+                            {"tag": 65, "name": "tag65_settings_start", "flips": 1200},
+                            {"tag": 66, "name": "tag66_settings_end", "flips": 2400},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
             mf_path.write_text(
-                json.dumps({"foreground_settings": {"status": "verified", "verified": True, "evidence": "ui_probe"}}),
+                json.dumps(
+                    {
+                        "foreground_settings": {
+                            "status": "verified",
+                            "verified": True,
+                            "valid_for_vertical_scroll": True,
+                            "evidence": "visual_summary.json",
+                        }
+                    }
+                ),
                 encoding="utf-8",
             )
 
@@ -2063,6 +2106,451 @@ class TestLeanModeAndCausalAttribution(unittest.TestCase):
         self.assertEqual(good_res["ui_frame_count"], 4)
         self.assertEqual(good_res["unique_ui_hashes"], 4)
         self.assertEqual(good_res["warnings"], [])
+
+    def test_strict_foreground_settings_evidence_validation_and_evidence_root(self) -> None:
+        hdr, evs, raw_trace = self._build_five_scene_trace()
+        info = upc.inspect_prf1_blob(raw_trace)
+        ue_check = upc.check_userspace_events(info["user_event_counts"], required_events=())
+
+        with tempfile.TemporaryDirectory(prefix="tb376fc-strict-ev-") as td:
+            root = Path(td)
+            run_dir = root / "run_01"
+            ev_dir = root / "visual_capture"
+            run_dir.mkdir(parents=True, exist_ok=True)
+            ev_dir.mkdir(parents=True, exist_ok=True)
+            out_prf = run_dir / "trace.prf1"
+            out_prf.write_bytes(raw_trace)
+
+            def _mk_manifest(ev_ref: str | None, *, evidence_root: Path | None = None) -> dict[str, Any]:
+                return upc.build_run_manifest(
+                    profile=5,
+                    out_path=out_prf,
+                    blob=raw_trace,
+                    info=info,
+                    lean_requested=False,
+                    log_text="",
+                    start_status=None,
+                    end_status=None,
+                    ue_check=ue_check,
+                    readiness=None,
+                    foreground_settings_status="verified",
+                    foreground_settings_evidence=ev_ref,
+                    evidence_root=evidence_root,
+                    manifest_dir=run_dir,
+                )
+
+            # 1. Missing evidence file (e.g. nonexistent fbcap_validation.json) -> forced downgrade!
+            m_missing = _mk_manifest("fbcap_validation.json")
+            fg_m = m_missing["foreground_settings"]
+            self.assertEqual(fg_m["status"], "unverified")
+            self.assertFalse(fg_m["verified"])
+            self.assertFalse(fg_m["valid_for_vertical_scroll"])
+            self.assertEqual(fg_m["rejection_reason"], "evidence_file_missing")
+
+            # Even if a stale manifest on disk claims verified=True with a missing path,
+            # analyze_perf_trace MUST re-validate and force downgrade!
+            stale_manifest = {
+                "foreground_settings": {
+                    "applicable": True,
+                    "status": "verified",
+                    "verified": True,
+                    "valid_for_vertical_scroll": True,
+                    "evidence": "fbcap_validation.json",
+                }
+            }
+            s_missing, _, _ = apt.analyze_trace(
+                hdr, evs, manifest=stale_manifest, manifest_dir=run_dir, require_settings_foreground=True
+            )
+            self.assertFalse(s_missing["validity"]["valid"])
+            self.assertFalse(s_missing["validity"]["vertical_scroll_valid"])
+            self.assertEqual(s_missing["settings_foreground_verification"]["effective_status"], "unverified")
+            self.assertEqual(s_missing["settings_foreground_verification"]["rejection_reason"], "evidence_file_missing")
+
+            # 2. Empty evidence path -> evidence_path_missing
+            m_empty = _mk_manifest("")
+            self.assertEqual(m_empty["foreground_settings"]["status"], "unverified")
+            self.assertFalse(m_empty["foreground_settings"]["valid_for_vertical_scroll"])
+            self.assertEqual(m_empty["foreground_settings"]["rejection_reason"], "evidence_path_missing")
+
+            # 3. Malformed JSON -> evidence_invalid_json
+            bad_json = ev_dir / "malformed.json"
+            bad_json.write_text("{not valid json", encoding="utf-8")
+            m_badjson = _mk_manifest(str(bad_json))
+            self.assertEqual(m_badjson["foreground_settings"]["status"], "unverified")
+            self.assertFalse(m_badjson["foreground_settings"]["valid_for_vertical_scroll"])
+            self.assertEqual(m_badjson["foreground_settings"]["rejection_reason"], "evidence_invalid_json")
+            s_badjson, _, _ = apt.analyze_trace(
+                hdr,
+                evs,
+                manifest={"foreground_settings": {"status": "verified", "verified": True, "evidence": str(bad_json)}},
+                require_settings_foreground=True,
+            )
+            self.assertFalse(s_badjson["validity"]["valid"])
+            self.assertEqual(s_badjson["settings_foreground_verification"]["rejection_reason"], "evidence_invalid_json")
+
+            # 4. INVALID visual_summary.json -> evidence_validation_not_valid
+            inv_vs = ev_dir / "invalid_visual_summary.json"
+            inv_vs.write_text(
+                json.dumps(
+                    {
+                        "status": None,
+                        "validation": {
+                            "valid": False,
+                            "status": "INVALID",
+                            "reasons": ["duplicate_scene_hash"],
+                        },
+                        "frames": [{"tag": 65, "name": "tag65_settings_start"}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            m_inv = _mk_manifest(str(inv_vs))
+            self.assertEqual(m_inv["foreground_settings"]["status"], "unverified")
+            self.assertFalse(m_inv["foreground_settings"]["valid_for_vertical_scroll"])
+            self.assertEqual(m_inv["foreground_settings"]["rejection_reason"], "evidence_validation_not_valid")
+
+            # 5. VALID visual_summary.json without Settings frames -> evidence_settings_frame_missing
+            no_settings_vs = ev_dir / "no_settings_frames.json"
+            no_settings_vs.write_text(
+                json.dumps(
+                    {
+                        "status": None,
+                        "validation": {"valid": True, "status": "VALID", "reasons": []},
+                        "frames": [
+                            {"tag": 61, "name": "tag61_home_start", "flips": 200},
+                            {"tag": 62, "name": "tag62_control_center", "flips": 800},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            m_noset = _mk_manifest(str(no_settings_vs))
+            self.assertEqual(m_noset["foreground_settings"]["status"], "unverified")
+            self.assertEqual(m_noset["foreground_settings"]["rejection_reason"], "evidence_settings_frame_missing")
+
+            # 6. validate_fbcap JSON with failed Settings check -> evidence_settings_check_failed
+            bad_settings_chk = ev_dir / "bad_settings_check.json"
+            bad_settings_chk.write_text(
+                json.dumps({"validate_fbcap": "VALID", "settings_check": "FAIL"}),
+                encoding="utf-8",
+            )
+            m_badchk = _mk_manifest(str(bad_settings_chk))
+            self.assertEqual(m_badchk["foreground_settings"]["status"], "unverified")
+            self.assertEqual(m_badchk["foreground_settings"]["rejection_reason"], "evidence_settings_check_failed")
+
+            # 7. Valid visual_summary.json resolved via relative path + --evidence-root -> verified!
+            good_vs = ev_dir / "visual_summary.json"
+            good_vs.write_text(
+                json.dumps(
+                    {
+                        "status": None,
+                        "validation": {
+                            "valid": True,
+                            "status": "VALID",
+                            "reasons": [],
+                            "warnings": [],
+                            "total_frames": 7,
+                            "ui_frame_count": 6,
+                        },
+                        "frames": [
+                            {"tag": 15, "name": "tag15", "flips": 0},
+                            {"tag": 61, "name": "tag61_home_start", "flips": 204},
+                            {"tag": 65, "name": "tag65_settings_start", "flips": 2977},
+                            {"tag": 66, "name": "tag66_settings_end", "flips": 4051},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            m_good_root = _mk_manifest("visual_capture/visual_summary.json", evidence_root=root)
+            self.assertEqual(m_good_root["foreground_settings"]["status"], "verified")
+            self.assertTrue(m_good_root["foreground_settings"]["verified"])
+            self.assertTrue(m_good_root["foreground_settings"]["valid_for_vertical_scroll"])
+            self.assertIsNone(m_good_root["foreground_settings"]["rejection_reason"])
+
+            # Verify CLI --manifest + --evidence-root succeeds for relative archived evidence path
+            mf_path = run_dir / "trace.manifest.json"
+            mf_path.write_text(json.dumps(m_good_root), encoding="utf-8")
+            json_out = run_dir / "summary.json"
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = apt.main([
+                    str(out_prf),
+                    "--manifest", str(mf_path),
+                    "--evidence-root", str(root),
+                    "--require-settings-foreground",
+                    "--json-out", str(json_out),
+                ])
+            self.assertEqual(rc, 0)
+            loaded_sum = json.loads(json_out.read_text(encoding="utf-8"))
+            self.assertTrue(loaded_sum["validity"]["valid"])
+            self.assertTrue(loaded_sum["validity"]["vertical_scroll_valid"])
+            self.assertEqual(loaded_sum["settings_foreground_verification"]["effective_status"], "verified")
+
+            # 8. Valid validate_fbcap JSON schema (`{"validate_fbcap": "VALID", "settings_check": "PASS"}`)
+            good_vf = run_dir / "fbcap_validation.json"
+            good_vf.write_text(
+                json.dumps({"validate_fbcap": "VALID", "settings_check": "PASS"}),
+                encoding="utf-8",
+            )
+            m_good_vf = _mk_manifest("fbcap_validation.json")
+            self.assertEqual(m_good_vf["foreground_settings"]["status"], "verified")
+            self.assertTrue(m_good_vf["foreground_settings"]["valid_for_vertical_scroll"])
+            s_good_vf, _, _ = apt.analyze_trace(
+                hdr, evs, manifest=m_good_vf, manifest_dir=run_dir, require_settings_foreground=True
+            )
+            self.assertTrue(s_good_vf["validity"]["valid"])
+            self.assertTrue(s_good_vf["validity"]["vertical_scroll_valid"])
+
+    def test_cross_gesture_touch_to_latch_blocks_prior_episode_and_keeps_same_episode_lift(self) -> None:
+        # Replays the exact cross-gesture hazard:
+        #   Episode 1: down -> move -> lift at 5874.68 ms
+        #   Coasting inertia frames from 5883 ms .. 6075.21 ms (finger UP)
+        #   Next frame submits at 6076.49 ms (RB write 6076.51 ms), then Episode 2 finger-down
+        #   arrives at 6076.76 ms (post-submit!), flip at 6079.81 ms, latch at 6083.53 ms.
+        # Prior Episode 1's lift (~208.85 ms earlier) MUST NOT be attributed to this latch,
+        # while genuine same-episode lift and same-episode drag frames MUST remain attributed.
+        ev_list: list[tuple[int, int, int, int, int, int, int]] = []
+        ev_list.append((_ms_to_tb(5840.0), 0, apt.EVT_SCENARIO_MARKER, 0, 1, apt.SCENARIO_PHASE_START, 0))
+
+        # Anchor frame during Episode 1 drag (latch at 5866.87 ms)
+        ev_list.append((_ms_to_tb(5850.0), 0, apt.EVT_TOUCH_REPORT, 0, (1000 << 16) | 1095, _touch_arg1(1, 1), 0))
+        ev_list.append((_ms_to_tb(5858.0), 0, apt.EVT_TOUCH_REPORT, 0, (920 << 16) | 1095, _touch_arg1(1, 2), 0))
+        ev_list.append((_ms_to_tb(5860.0), 64, apt.EVT_KMD_SUBMIT_ENTER, 0x100, (1 << 16) | 1, 1, 0))
+        ev_list.append((_ms_to_tb(5860.1), 64, apt.EVT_KMD_RB_WRITE, 0x100, 100, (1 << 16) | 1, 1))
+        ev_list.append((_ms_to_tb(5863.0), 0, apt.EVT_DPU_FLIP_SUBMIT, 0, 1, 100, 10))
+        ev_list.append((_ms_to_tb(5866.87), 0, apt.EVT_DPU_LATCH, 0, 1, 1, 0))
+
+        # Frame 0: genuine same-episode lift frame (lift at 5874.68 ms <= KMD submit at 5876.0 ms, latch at 5883.53 ms)
+        ev_list.append((_ms_to_tb(5874.683), 0, apt.EVT_TOUCH_REPORT, 0, (840 << 16) | 1095, _touch_arg1(0, 3), 0))
+        ev_list.append((_ms_to_tb(5876.0), 64, apt.EVT_KMD_SUBMIT_ENTER, 0x100, (1 << 16) | 1, 1, 0))
+        ev_list.append((_ms_to_tb(5876.1), 64, apt.EVT_KMD_RB_WRITE, 0x100, 101, (1 << 16) | 1, 1))
+        ev_list.append((_ms_to_tb(5879.0), 0, apt.EVT_DPU_FLIP_SUBMIT, 0, 2, 101, 10))
+        ev_list.append((_ms_to_tb(5883.534), 0, apt.EVT_DPU_LATCH, 0, 2, 2, 0))
+
+        # Coasting inertia frames (finger UP) up to 6075.208 ms
+        t_cur = 5883.534
+        fence = 102
+        swap = 3
+        for _ in range(23):
+            t_next = t_cur + 8.3336
+            ev_list.append((_ms_to_tb(t_next - 7.0), 64, apt.EVT_KMD_SUBMIT_ENTER, 0x100, (1 << 16) | 1, 1, 0))
+            ev_list.append((_ms_to_tb(t_next - 6.9), 64, apt.EVT_KMD_RB_WRITE, 0x100, fence, (1 << 16) | 1, 1))
+            ev_list.append((_ms_to_tb(t_next - 3.7), 0, apt.EVT_DPU_FLIP_SUBMIT, 0, swap, fence, 10))
+            ev_list.append((_ms_to_tb(t_next), 0, apt.EVT_DPU_LATCH, 0, swap, swap, 0))
+            t_cur = t_next
+            fence += 1
+            swap += 1
+
+        # Cross-gesture hazard frame (latch at 6083.534 ms):
+        #   KMD submit / RB write at 6076.489 / 6076.514 ms
+        #   Episode 2 finger-down arrives at 6076.760 ms (post-submit!)
+        #   Flip at 6079.813 ms, Latch at 6083.534 ms
+        ev_list.append((_ms_to_tb(6076.489), 64, apt.EVT_KMD_SUBMIT_ENTER, 0x100, (1 << 16) | 1, 1, 0))
+        ev_list.append((_ms_to_tb(6076.514), 64, apt.EVT_KMD_RB_WRITE, 0x100, fence, (1 << 16) | 1, 1))
+        ev_list.append((_ms_to_tb(6076.760), 0, apt.EVT_TOUCH_REPORT, 0, (2873 << 16) | 1095, _touch_arg1(1, 1), 0))
+        ev_list.append((_ms_to_tb(6079.813), 0, apt.EVT_DPU_FLIP_SUBMIT, 0, swap, fence, 10))
+        ev_list.append((_ms_to_tb(6083.534), 0, apt.EVT_DPU_LATCH, 0, swap, swap, 0))
+        fence += 1
+        swap += 1
+
+        # Next frame in Episode 2 (latch at 6091.893 ms):
+        #   KMD submit at 6084.669 ms -> causally anchored to Episode 2 down at 6076.760 ms!
+        #   Post-submit move at 6086.113 ms (same episode, excluded by cutoff)
+        ev_list.append((_ms_to_tb(6084.669), 64, apt.EVT_KMD_SUBMIT_ENTER, 0x100, (1 << 16) | 1, 1, 0))
+        ev_list.append((_ms_to_tb(6084.680), 64, apt.EVT_KMD_RB_WRITE, 0x100, fence, (1 << 16) | 1, 1))
+        ev_list.append((_ms_to_tb(6086.113), 0, apt.EVT_TOUCH_REPORT, 0, (2817 << 16) | 1095, _touch_arg1(1, 2), 0))
+        ev_list.append((_ms_to_tb(6087.928), 0, apt.EVT_DPU_FLIP_SUBMIT, 0, swap, fence, 10))
+        ev_list.append((_ms_to_tb(6091.893), 0, apt.EVT_DPU_LATCH, 0, swap, swap, 0))
+        ev_list.append((_ms_to_tb(6100.0), 0, apt.EVT_SCENARIO_MARKER, 0, 1, apt.SCENARIO_PHASE_STOP, 0))
+
+        hdr, events = apt.parse_prf1_bytes(_pack_prf1(ev_list))
+        summary, frames, _ = apt.analyze_trace(hdr, events, min_frames=1, build_perfetto=False)
+
+        # Frame 0: genuine Episode 1 lift-to-latch frame MUST stay attributed (~8.85 ms)
+        lift_frame = frames[0]
+        self.assertAlmostEqual(lift_frame.touch_to_latch_ms, 5883.534 - 5874.683, delta=0.05)
+        self.assertEqual(lift_frame.contact_episode_id, 1)
+
+        # Cross-gesture frame (second-to-last frame): MUST NOT jump ~208.85 ms back to Episode 1 lift!
+        # (parse_prf1_bytes normalizes timestamps relative to first event t0=5840.0 ms)
+        cross_frame = frames[-2]
+        self.assertAlmostEqual(cross_frame.latch_ts_ms, 6083.534 - 5840.0, delta=0.05)
+        self.assertEqual(cross_frame.touch_to_latch_ms, 0.0)
+        self.assertEqual(cross_frame.contact_episode_id, 0)
+        self.assertAlmostEqual(cross_frame.last_touch_to_latch_ms, 6083.534 - 6076.760, delta=0.05)
+
+        # Following Episode 2 drag frame (last frame): MUST be causally attributed to Episode 2 down (~15.13 ms)
+        ep2_frame = frames[-1]
+        self.assertAlmostEqual(ep2_frame.touch_to_latch_ms, 6091.893 - 6076.760, delta=0.05)
+        self.assertEqual(ep2_frame.contact_episode_id, 2)
+
+        # Also verify genuine same-episode lift-after-cutoff (drag active at submit, lift before latch)
+        ev_lift_after: list[tuple[int, int, int, int, int, int, int]] = [
+            (_ms_to_tb(1000.0), 0, apt.EVT_SCENARIO_MARKER, 0, 5, apt.SCENARIO_PHASE_START, 0),
+            (_ms_to_tb(1002.0), 0, apt.EVT_TOUCH_REPORT, 0, (490 << 16) | 1200, _touch_arg1(1, 1), 0),
+            (_ms_to_tb(1004.0), 64, apt.EVT_KMD_SUBMIT_ENTER, 0x100, (1 << 16) | 1, 1, 0),
+            (_ms_to_tb(1004.1), 64, apt.EVT_KMD_RB_WRITE, 0x100, 1, (1 << 16) | 1, 1),
+            (_ms_to_tb(1007.0), 0, apt.EVT_DPU_FLIP_SUBMIT, 0, 1, 1, 10),
+            (_ms_to_tb(1010.0), 0, apt.EVT_DPU_LATCH, 0, 1, 1, 0),
+            # Move at 1011.0, KMD submit at 1013.0, lift at 1016.0 (after cutoff!), latch at 1018.33
+            (_ms_to_tb(1011.0), 0, apt.EVT_TOUCH_REPORT, 0, (490 << 16) | 1150, _touch_arg1(1, 2), 0),
+            (_ms_to_tb(1013.0), 64, apt.EVT_KMD_SUBMIT_ENTER, 0x100, (1 << 16) | 1, 1, 0),
+            (_ms_to_tb(1013.1), 64, apt.EVT_KMD_RB_WRITE, 0x100, 2, (1 << 16) | 1, 1),
+            (_ms_to_tb(1015.0), 0, apt.EVT_DPU_FLIP_SUBMIT, 0, 2, 2, 10),
+            (_ms_to_tb(1016.0), 0, apt.EVT_TOUCH_REPORT, 0, (490 << 16) | 1150, _touch_arg1(0, 3), 0),
+            (_ms_to_tb(1018.33), 0, apt.EVT_DPU_LATCH, 0, 2, 2, 0),
+            (_ms_to_tb(1025.0), 0, apt.EVT_SCENARIO_MARKER, 0, 5, apt.SCENARIO_PHASE_STOP, 0),
+        ]
+        hdr_la, evs_la = apt.parse_prf1_bytes(_pack_prf1(ev_lift_after))
+        sum_la, frames_la, _ = apt.analyze_trace(hdr_la, evs_la, min_frames=1, build_perfetto=False)
+        self.assertEqual(len(frames_la), 1)
+        self.assertAlmostEqual(frames_la[0].touch_to_latch_ms, 1018.33 - 1011.0, delta=0.05)
+        self.assertEqual(frames_la[0].contact_episode_id, 1)
+        self.assertEqual(sum_la["input_latency_causality"]["frames_cross_gesture_touch_rejected"], 0)
+
+        # Causality stats & proxy documentation in JSON + Markdown
+        ic = summary["input_latency_causality"]
+        self.assertEqual(ic["contact_episodes_total"], 2)
+        self.assertEqual(ic["frames_with_causal_touch"], 2)
+        self.assertEqual(ic["frames_cross_gesture_touch_rejected"], 1)
+        self.assertEqual(ic["proxy_semantics"], "causal_upper_bound_proxy")
+        self.assertIn("causal upper-bound proxy", ic["metric_note"])
+        self.assertLess(summary["scenarios"]["HOME_SWIPE"]["stage_latencies_ms"]["touch_to_latch_ms"]["max"], 20.0)
+        md = apt.render_markdown(summary)
+        self.assertIn("causal upper-bound proxy", md)
+
+    def test_header_flags_allocated_wrapped_and_lean_decoding(self) -> None:
+        # Verify canonical Tb376fcPerfTrace.h bit layout across both analyzer and USB client:
+        #   0x01=ENABLED, 0x02=ALLOCATED, 0x04=WRAPPED, 0x08=BOOT_ARG, 0x10=LEAN
+        self.assertEqual(apt.HDR_FLAG_ALLOCATED, 0x02)
+        self.assertEqual(apt.HDR_FLAG_WRAPPED, 0x04)
+        self.assertEqual(apt.HDR_FLAG_LEAN, 0x10)
+        self.assertEqual(upc.PERF_HDR_FLAG_ALLOCATED, 0x02)
+        self.assertEqual(upc.PERF_HDR_FLAG_WRAPPED, 0x04)
+        self.assertEqual(upc.PERF_HDR_FLAG_LEAN, 0x10)
+
+        cases = [
+            (0x02, False, False, "full"),   # ALLOCATED only (not wrapped, not lean)
+            (0x06, True, False, "full"),    # ALLOCATED | WRAPPED (wrapped, not lean)
+            (0x12, False, True, "lean"),    # ALLOCATED | LEAN (lean, not wrapped)
+            (0x16, True, True, "lean"),     # ALLOCATED | WRAPPED | LEAN (lean + wrapped)
+            (0x1A, False, True, "lean"),    # ALLOCATED | BOOT_ARG | LEAN (not wrapped, lean)
+        ]
+        with tempfile.TemporaryDirectory(prefix="tb376fc-hdr-flags-") as td:
+            tdir = Path(td)
+            for flags, want_wrapped, want_lean, want_mode in cases:
+                hdr, evs, raw = self._build_five_scene_trace(hdr_flags=flags)
+                summary, _, _ = apt.analyze_trace(hdr, evs)
+                self.assertEqual(summary["header"]["flags"], flags)
+                self.assertEqual(summary["header"]["wrapped"], want_wrapped, f"flags=0x{flags:x}")
+                self.assertEqual(summary["header"]["lean_mode"], want_lean, f"flags=0x{flags:x}")
+                self.assertEqual(summary["header"]["trace_mode"], want_mode, f"flags=0x{flags:x}")
+
+                info = upc.inspect_prf1_blob(raw)
+                self.assertEqual(info["header_wrapped"], want_wrapped, f"flags=0x{flags:x}")
+                self.assertEqual(info["header_lean"], want_lean, f"flags=0x{flags:x}")
+
+                mf = upc.build_run_manifest(
+                    profile=5,
+                    out_path=tdir / f"f_{flags:x}.prf1",
+                    blob=raw,
+                    info=info,
+                    lean_requested=False,
+                    log_text="",
+                    start_status=None,
+                    end_status=None,
+                    ue_check=upc.check_userspace_events(info["user_event_counts"], required_events=()),
+                    readiness=None,
+                )
+                self.assertEqual(mf["health"]["ring_wrapped"], want_wrapped, f"flags=0x{flags:x}")
+                self.assertEqual(mf["header_lean_flag_set"], want_lean, f"flags=0x{flags:x}")
+                self.assertEqual(mf["trace_mode"], want_mode, f"flags=0x{flags:x}")
+
+    def test_vertical_scroll_launch_splash_vs_steady_scroll_breakdown(self) -> None:
+        # 1. Cold-launch splash prefix (6 slow frames @ 50..100ms) followed by 12 steady 120Hz frames
+        ev_list: list[tuple[int, int, int, int, int, int, int]] = []
+        t = 1000.0
+        fence = 1
+        swap = 1
+        ev_list.append((_ms_to_tb(t), 0, apt.EVT_SCENARIO_MARKER, 0, 5, apt.SCENARIO_PHASE_START, 0))
+        t += 5.0
+        ev_list.append((_ms_to_tb(t + 1.0), 0, apt.EVT_TOUCH_REPORT, 0, (490 << 16) | 1795, _touch_arg1(1, 1), 0))
+        t = _emit_simple_frame(ev_list, t_start_ms=t, dt_ms=16.67, fence=fence, swap=swap, gpu_ms=2.0)
+        fence += 1
+        swap += 1
+
+        splash_dts = [66.67, 83.33, 50.0, 100.0, 58.33, 75.0]
+        steady_dts = [8.33] * 12
+        for k, dt in enumerate(splash_dts + steady_dts):
+            ev_list.append((_ms_to_tb(t + 1.0), 0, apt.EVT_TOUCH_REPORT, 0, (490 << 16) | (1780 - k * 10), _touch_arg1(1, 2), 0))
+            t = _emit_simple_frame(ev_list, t_start_ms=t, dt_ms=dt, fence=fence, swap=swap, gpu_ms=2.0)
+            fence += 1
+            swap += 1
+        ev_list.append((_ms_to_tb(t + 0.5), 0, apt.EVT_TOUCH_REPORT, 0, (490 << 16) | 1600, _touch_arg1(0, 3), 0))
+        ev_list.append((_ms_to_tb(t + 2.0), 0, apt.EVT_SCENARIO_MARKER, 0, 5, apt.SCENARIO_PHASE_STOP, 0))
+
+        hdr, events = apt.parse_prf1_bytes(_pack_prf1(ev_list))
+        summary, _, _ = apt.analyze_trace(hdr, events, min_frames=1, build_perfetto=False)
+        vs = summary["scenarios"]["VERTICAL_SCROLL"]
+        # Aggregate VERTICAL_SCROLL metrics remain untouched (all 18 frames)
+        self.assertEqual(vs["frame_count"], 18)
+        all_dur_s = (sum(splash_dts) + sum(steady_dts)) / 1000.0
+        self.assertAlmostEqual(vs["fps_avg"], round(18.0 / all_dur_s, 2), delta=0.1)
+
+        sp = vs["scroll_subphases"]
+        self.assertEqual(sp["classification_source"], "touch_timeline_and_cadence")
+        self.assertIsNotNone(sp["steady_onset_rel_ms"])
+        self.assertEqual(sp["launch_splash"]["frame_count"], 6)
+        self.assertEqual(sp["steady_scroll"]["frame_count"], 12)
+        self.assertEqual(
+            sp["launch_splash"]["frame_count"] + sp["steady_scroll"]["frame_count"],
+            vs["frame_count"],
+        )
+        self.assertLess(sp["launch_splash"]["fps_avg"], 20.0)
+        self.assertGreater(sp["steady_scroll"]["fps_avg"], 115.0)
+        self.assertLess(sp["steady_scroll"]["p99_ms"], 9.0)
+        self.assertGreater(sp["launch_splash"]["p99_ms"], 90.0)
+        md = apt.render_markdown(summary)
+        self.assertIn("## VERTICAL_SCROLL Sub-Phase Breakdown", md)
+        self.assertIn("`launch_splash`", md)
+        self.assertIn("`steady_scroll`", md)
+
+        # 2. Explicit TRANSITION phase prefix followed by DRAG steady scroll
+        ev_exp: list[tuple[int, int, int, int, int, int, int]] = []
+        t2 = 2000.0
+        f2 = 1
+        s2 = 1
+        ev_exp.append((_ms_to_tb(t2), 0, apt.EVT_SCENARIO_MARKER, 0, 5, apt.SCENARIO_PHASE_START, 0))
+        ev_exp.append((_ms_to_tb(t2 + 0.5), 0, apt.EVT_SCENARIO_MARKER, 0, 5, apt.SCENARIO_PHASE_TRANSITION, apt.PHASE_ID_TRANSITION))
+        t2 = _emit_simple_frame(ev_exp, t_start_ms=t2 + 1.0, dt_ms=16.67, fence=f2, swap=s2, gpu_ms=1.0)
+        f2 += 1
+        s2 += 1
+        for _ in range(3):
+            t2 = _emit_simple_frame(ev_exp, t_start_ms=t2, dt_ms=16.67, fence=f2, swap=s2, gpu_ms=1.0)
+            f2 += 1
+            s2 += 1
+        ev_exp.append((_ms_to_tb(t2 + 0.2), 0, apt.EVT_SCENARIO_MARKER, 0, 5, apt.SCENARIO_PHASE_TRANSITION, apt.PHASE_ID_DRAG | (1 << 8)))
+        ev_exp.append((_ms_to_tb(t2 + 0.3), 0, apt.EVT_TOUCH_REPORT, 0, (490 << 16) | 1795, _touch_arg1(1, 1), 0))
+        for k in range(8):
+            ev_exp.append((_ms_to_tb(t2 + 1.0), 0, apt.EVT_TOUCH_REPORT, 0, (490 << 16) | (1780 - k * 15), _touch_arg1(1, 2), 0))
+            t2 = _emit_simple_frame(ev_exp, t_start_ms=t2, dt_ms=8.33, fence=f2, swap=s2, gpu_ms=2.0)
+            f2 += 1
+            s2 += 1
+        ev_exp.append((_ms_to_tb(t2 + 2.0), 0, apt.EVT_SCENARIO_MARKER, 0, 5, apt.SCENARIO_PHASE_STOP, 0))
+        hdr2, evs2 = apt.parse_prf1_bytes(_pack_prf1(ev_exp))
+        sum2, _, _ = apt.analyze_trace(hdr2, evs2, min_frames=1, build_perfetto=False)
+        sp2 = sum2["scenarios"]["VERTICAL_SCROLL"]["scroll_subphases"]
+        self.assertEqual(sp2["classification_source"], "explicit_phase_or_pretouch")
+        self.assertEqual(sp2["launch_splash"]["frame_count"], 3)
+        self.assertEqual(sp2["steady_scroll"]["frame_count"], 8)
+
+        # 3. Already-steady scroll from frame 0 (no splash) -> launch_splash has 0 frames
+        hdr3, evs3, _ = self._build_five_scene_trace()
+        sum3, _, _ = apt.analyze_trace(hdr3, evs3)
+        sp3 = sum3["scenarios"]["VERTICAL_SCROLL"]["scroll_subphases"]
+        self.assertEqual(sp3["launch_splash"]["frame_count"], 0)
+        self.assertEqual(sp3["steady_scroll"]["frame_count"], 5)
 
 
 if __name__ == "__main__":

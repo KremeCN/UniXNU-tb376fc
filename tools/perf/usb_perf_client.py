@@ -152,7 +152,13 @@ FNV1A64_INIT = 0xCBF29CE484222325
 FNV1A64_PRIME = 0x00000100000001B3
 FNV1A64_MASK = 0xFFFFFFFFFFFFFFFF
 
-FOREGROUND_SETTINGS_STATES: tuple[str, ...] = ("verified", "safari", "home", "unknown")
+FOREGROUND_SETTINGS_STATES: tuple[str, ...] = ("verified", "unverified", "safari", "home", "unknown")
+SETTINGS_APP_TOKENS: frozenset[str] = frozenset({
+    "settings",
+    "preferences",
+    "com.apple.preferences",
+    "com.apple.settings",
+})
 
 USERSPACE_EVENT_NAMES: dict[int, str] = {
     EVT_HID_DISPATCH: "HID_DISPATCH",
@@ -811,6 +817,7 @@ def inspect_prf1_blob(blob: bytes) -> dict[str, Any]:
     return {
         "header": hdr.to_dict(),
         "header_lean": (hdr.flags & PERF_HDR_FLAG_LEAN) != 0,
+        "header_wrapped": (hdr.flags & PERF_HDR_FLAG_WRAPPED) != 0,
         "dpu_latches": dpu_latches,
         "dpu_flips": dpu_flips,
         "fence_irqs": fence_irqs,
@@ -1027,6 +1034,374 @@ def validate_fbcap_stream(
     return ver
 
 
+_EVIDENCE_ERROR_STATUS_TOKENS: frozenset[str] = frozenset({
+    "error",
+    "err",
+    "fail",
+    "failed",
+    "invalid",
+    "unverified",
+    "safari",
+    "home",
+    "unknown",
+    "aborted",
+    "timeout",
+})
+_EVIDENCE_PASS_STATUS_TOKENS: frozenset[str] = frozenset({
+    "pass",
+    "passed",
+    "ok",
+    "valid",
+    "verified",
+    "settings",
+    "preferences",
+    "true",
+})
+
+
+def _evidence_frames_confirm_settings(
+    frames: Any,
+    doc: dict[str, Any],
+) -> bool:
+    """When structured scene frames are present, confirm Settings capture is included."""
+    if not isinstance(frames, list) or len(frames) == 0:
+        return True
+    has_tag_or_name = any(
+        isinstance(f, dict) and ("tag" in f or "name" in f)
+        for f in frames
+    )
+    if not has_tag_or_name:
+        return True
+    for f in frames:
+        if not isinstance(f, dict):
+            continue
+        raw_tag = f.get("tag")
+        if raw_tag is not None:
+            try:
+                if int(raw_tag) in (65, 66):
+                    return True
+            except (TypeError, ValueError):
+                pass
+        fname = str(f.get("name", "") or "").strip().lower()
+        if "settings" in fname or "preferences" in fname:
+            return True
+    if (
+        doc.get("settings_verified") is True
+        or doc.get("settings_ok") is True
+        or doc.get("settings_passed") is True
+        or str(doc.get("foreground_app", "") or "").strip().lower() in SETTINGS_APP_TOKENS
+        or str(doc.get("observed_app", "") or "").strip().lower() in SETTINGS_APP_TOKENS
+    ):
+        return True
+    return False
+
+
+def validate_foreground_settings_evidence(
+    evidence: Optional[str | Path],
+    *,
+    base_dirs: Sequence[Path] = (),
+) -> dict[str, Any]:
+    """Strictly validate on-disk JSON visual/app-state evidence for foreground Settings.
+
+    Supports both `visual_summary.json` (with `validation: {valid, status, reasons}` and
+    `frames`) and `validate_fbcap` JSON outputs (`valid: true`/`status: "VALID"` or
+    `validate_fbcap: "VALID"`), while rejecting missing/unreadable/malformed files,
+    non-VALID results, error statuses, and failed Settings checks.
+    """
+    def _fail(
+        reason: str,
+        detail: str,
+        *,
+        resolved_path: Optional[str] = None,
+        schema: Optional[str] = None,
+        fbcap_status: Optional[str] = None,
+    ) -> dict[str, Any]:
+        return {
+            "valid": False,
+            "reason": reason,
+            "detail": detail,
+            "resolved_path": resolved_path,
+            "schema": schema,
+            "fbcap_status": fbcap_status,
+        }
+
+    if evidence is None or not isinstance(evidence, (str, Path)):
+        return _fail("evidence_path_missing", "foreground_settings_evidence is missing or empty")
+    raw_ev = str(evidence).strip()
+    if not raw_ev:
+        return _fail("evidence_path_missing", "foreground_settings_evidence is empty")
+
+    ev_path = Path(raw_ev)
+    candidates: list[Path] = []
+    if ev_path.is_absolute():
+        candidates.append(ev_path)
+    else:
+        for bd in base_dirs:
+            if bd is not None:
+                candidates.append(Path(bd) / ev_path)
+        candidates.append(ev_path)
+
+    resolved: Optional[Path] = None
+    seen: set[str] = set()
+    for cand in candidates:
+        key = str(cand)
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            if cand.exists() and cand.is_file():
+                resolved = cand.resolve()
+                break
+        except OSError:
+            continue
+
+    if resolved is None:
+        return _fail(
+            "evidence_file_missing",
+            f"evidence file does not exist: {raw_ev}",
+        )
+
+    try:
+        raw_text = resolved.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        return _fail(
+            "evidence_file_unreadable",
+            f"failed to read evidence file '{resolved}': {exc}",
+            resolved_path=str(resolved),
+        )
+
+    try:
+        doc = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        return _fail(
+            "evidence_invalid_json",
+            f"malformed JSON in '{resolved}': {exc}",
+            resolved_path=str(resolved),
+        )
+
+    if not isinstance(doc, dict):
+        return _fail(
+            "evidence_invalid_json",
+            f"evidence JSON root must be an object in '{resolved}'",
+            resolved_path=str(resolved),
+        )
+
+    if doc.get("error"):
+        return _fail(
+            "evidence_error_status",
+            f"evidence JSON reports error: {doc.get('error')}",
+            resolved_path=str(resolved),
+        )
+
+    top_status = doc.get("status")
+    if isinstance(top_status, str):
+        st_low = top_status.strip().lower()
+        if st_low in _EVIDENCE_ERROR_STATUS_TOKENS:
+            return _fail(
+                "evidence_error_status",
+                f"evidence JSON has non-passing top-level status='{top_status}'",
+                resolved_path=str(resolved),
+                fbcap_status=top_status.strip().upper(),
+            )
+    elif isinstance(top_status, dict):
+        if (
+            int(top_status.get("panic_flag", 0) or 0) != 0
+            or bool(top_status.get("error"))
+            or top_status.get("ok") is False
+        ):
+            return _fail(
+                "evidence_error_status",
+                "evidence JSON status object indicates error or panic",
+                resolved_path=str(resolved),
+            )
+
+    if doc.get("safari_suspected") is True:
+        return _fail(
+            "evidence_settings_check_failed",
+            "evidence JSON flags safari_suspected=true",
+            resolved_path=str(resolved),
+        )
+    for bkey in ("settings_verified", "settings_ok", "settings_passed", "foreground_settings_verified"):
+        if doc.get(bkey) is False:
+            return _fail(
+                "evidence_settings_check_failed",
+                f"evidence JSON flags {bkey}=false",
+                resolved_path=str(resolved),
+            )
+
+    settings_chk = doc.get("settings_check")
+    if settings_chk is False:
+        return _fail(
+            "evidence_settings_check_failed",
+            "evidence JSON flags settings_check=false",
+            resolved_path=str(resolved),
+        )
+    elif isinstance(settings_chk, str):
+        if settings_chk.strip().lower() not in _EVIDENCE_PASS_STATUS_TOKENS:
+            return _fail(
+                "evidence_settings_check_failed",
+                f"evidence JSON has settings_check='{settings_chk}'",
+                resolved_path=str(resolved),
+            )
+    elif isinstance(settings_chk, dict):
+        sc_st = str(settings_chk.get("status", "") or "").strip().lower()
+        if (
+            settings_chk.get("valid") is False
+            or settings_chk.get("passed") is False
+            or settings_chk.get("ok") is False
+            or settings_chk.get("verified") is False
+            or (sc_st and sc_st not in _EVIDENCE_PASS_STATUS_TOKENS)
+        ):
+            return _fail(
+                "evidence_settings_check_failed",
+                f"evidence JSON settings_check object failed ({settings_chk})",
+                resolved_path=str(resolved),
+            )
+
+    for akey in ("foreground_app", "observed_app", "bundle_id", "app"):
+        aval = doc.get(akey)
+        if isinstance(aval, str) and aval.strip():
+            if aval.strip().lower() not in SETTINGS_APP_TOKENS:
+                return _fail(
+                    "evidence_settings_check_failed",
+                    f"evidence JSON reports non-Settings {akey}='{aval}'",
+                    resolved_path=str(resolved),
+                )
+
+    nested_fg = doc.get("foreground_settings")
+    if isinstance(nested_fg, dict):
+        n_st = str(nested_fg.get("status", "") or "").strip().lower()
+        if (
+            nested_fg.get("safari_suspected") is True
+            or nested_fg.get("verified") is False
+            or nested_fg.get("valid_for_vertical_scroll") is False
+            or n_st in _EVIDENCE_ERROR_STATUS_TOKENS
+        ):
+            return _fail(
+                "evidence_settings_check_failed",
+                f"evidence JSON nested foreground_settings failed (status='{n_st}')",
+                resolved_path=str(resolved),
+            )
+
+    # Schema 1: visual_summary.json (`validation: {valid, status, reasons, parsed}` + `frames`)
+    if isinstance(doc.get("validation"), dict):
+        val = doc["validation"]
+        val_valid = val.get("valid")
+        val_status = str(val.get("status", "") or "").strip().upper()
+        val_reasons = val.get("reasons")
+        reasons_ok = val_reasons is None or (isinstance(val_reasons, list) and len(val_reasons) == 0)
+        status_ok = (val_status == "VALID") or ("status" not in val and val_valid is True)
+        if val_valid is not True or not status_ok or not reasons_ok:
+            return _fail(
+                "evidence_validation_not_valid",
+                f"visual_summary validation failed (valid={val_valid!r}, status={val_status!r}, reasons={val_reasons!r})",
+                resolved_path=str(resolved),
+                schema="visual_summary",
+                fbcap_status=val_status or "INVALID",
+            )
+        frames = doc.get("frames")
+        if not frames and isinstance(val.get("parsed"), dict):
+            frames = val["parsed"].get("frames")
+        if not _evidence_frames_confirm_settings(frames, doc):
+            return _fail(
+                "evidence_settings_frame_missing",
+                "visual_summary contains scene frames but no Settings capture frame (tag 65/66 or settings name)",
+                resolved_path=str(resolved),
+                schema="visual_summary",
+                fbcap_status="VALID",
+            )
+        return {
+            "valid": True,
+            "reason": None,
+            "detail": None,
+            "resolved_path": str(resolved),
+            "schema": "visual_summary",
+            "fbcap_status": "VALID",
+        }
+
+    # Schema 2: wrapper containing `validate_fbcap` ("VALID" or dict)
+    if "validate_fbcap" in doc:
+        vf = doc["validate_fbcap"]
+        vf_ok = False
+        vf_st = "INVALID"
+        if isinstance(vf, str):
+            vf_st = vf.strip().upper()
+            vf_ok = vf_st == "VALID"
+        elif isinstance(vf, dict):
+            vf_st = str(vf.get("status", "") or "").strip().upper()
+            vf_reasons = vf.get("reasons")
+            reasons_ok = vf_reasons is None or (isinstance(vf_reasons, list) and len(vf_reasons) == 0)
+            vf_ok = (vf.get("valid") is True) and (vf_st in ("", "VALID")) and reasons_ok
+        if not vf_ok:
+            return _fail(
+                "evidence_validation_not_valid",
+                f"validate_fbcap check is not VALID (value={vf!r})",
+                resolved_path=str(resolved),
+                schema="validate_fbcap",
+                fbcap_status=vf_st or "INVALID",
+            )
+        frames = doc.get("frames")
+        if not frames and isinstance(vf, dict) and isinstance(vf.get("parsed"), dict):
+            frames = vf["parsed"].get("frames")
+        if not _evidence_frames_confirm_settings(frames, doc):
+            return _fail(
+                "evidence_settings_frame_missing",
+                "validate_fbcap evidence contains scene frames but no Settings capture frame",
+                resolved_path=str(resolved),
+                schema="validate_fbcap",
+                fbcap_status="VALID",
+            )
+        return {
+            "valid": True,
+            "reason": None,
+            "detail": None,
+            "resolved_path": str(resolved),
+            "schema": "validate_fbcap",
+            "fbcap_status": "VALID",
+        }
+
+    # Schema 3: direct `validate_fbcap` JSON output (`{valid: true, status: "VALID", reasons: [], ...}`)
+    if "valid" in doc:
+        d_valid = doc.get("valid")
+        d_status = str(doc.get("status", "") or "").strip().upper() if isinstance(doc.get("status"), str) else ""
+        d_reasons = doc.get("reasons")
+        reasons_ok = d_reasons is None or (isinstance(d_reasons, list) and len(d_reasons) == 0)
+        status_ok = d_status in ("", "VALID")
+        if d_valid is not True or not status_ok or not reasons_ok:
+            return _fail(
+                "evidence_validation_not_valid",
+                f"fbcap validation JSON is not VALID (valid={d_valid!r}, status={d_status!r}, reasons={d_reasons!r})",
+                resolved_path=str(resolved),
+                schema="validate_fbcap",
+                fbcap_status=d_status or "INVALID",
+            )
+        frames = doc.get("frames")
+        if not frames and isinstance(doc.get("parsed"), dict):
+            frames = doc["parsed"].get("frames")
+        if not _evidence_frames_confirm_settings(frames, doc):
+            return _fail(
+                "evidence_settings_frame_missing",
+                "fbcap validation JSON contains scene frames but no Settings capture frame",
+                resolved_path=str(resolved),
+                schema="validate_fbcap",
+                fbcap_status="VALID",
+            )
+        return {
+            "valid": True,
+            "reason": None,
+            "detail": None,
+            "resolved_path": str(resolved),
+            "schema": "validate_fbcap",
+            "fbcap_status": "VALID",
+        }
+
+    return _fail(
+        "evidence_validation_not_valid",
+        f"evidence JSON '{resolved}' does not contain a passing visual_summary or validate_fbcap result",
+        resolved_path=str(resolved),
+    )
+
+
 def build_run_manifest(
     *,
     profile: int,
@@ -1043,6 +1418,8 @@ def build_run_manifest(
     perfetto_path: Optional[Path] = None,
     foreground_settings_status: str = "unknown",
     foreground_settings_evidence: Optional[str] = None,
+    evidence_root: Optional[Path] = None,
+    manifest_dir: Optional[Path] = None,
 ) -> dict[str, Any]:
     """Build structured per-capture run manifest JSON with digest, thermal, health & Settings gate."""
     if foreground_settings_status not in FOREGROUND_SETTINGS_STATES:
@@ -1064,11 +1441,37 @@ def build_run_manifest(
 
     applicable_settings = profile in (5, 14)
     safari_suspected = bool(info.get("safari_suspected", False))
-    verified_settings = (foreground_settings_status == "verified") and (not safari_suspected)
-    effective_fg_status = (
-        "safari_suspected"
-        if (safari_suspected and foreground_settings_status == "verified")
-        else foreground_settings_status
+    evidence_validation: Optional[dict[str, Any]] = None
+    rejection_reason: Optional[str] = None
+    if foreground_settings_status == "verified":
+        base_dirs = [
+            d for d in (evidence_root, manifest_dir, out_path.parent) if d is not None
+        ]
+        evidence_validation = validate_foreground_settings_evidence(
+            foreground_settings_evidence,
+            base_dirs=base_dirs,
+        )
+        if safari_suspected:
+            effective_fg_status = "safari_suspected"
+            verified_settings = False
+            rejection_reason = "safari_suspected_in_trace"
+        elif not evidence_validation["valid"]:
+            effective_fg_status = "unverified"
+            verified_settings = False
+            rejection_reason = str(evidence_validation["reason"])
+        else:
+            effective_fg_status = "verified"
+            verified_settings = True
+    else:
+        effective_fg_status = foreground_settings_status
+        verified_settings = False
+        if safari_suspected and applicable_settings:
+            rejection_reason = "safari_suspected_in_trace"
+
+    valid_for_vertical_scroll = (
+        verified_settings
+        if (applicable_settings or foreground_settings_status == "verified")
+        else True
     )
     dock0_xy = info.get("dock0_tap_xy")
     if dock0_xy is None and bench_done is not None and "dock0_panel_xy" in bench_done:
@@ -1120,16 +1523,20 @@ def build_run_manifest(
             "status": effective_fg_status,
             "requested_status": foreground_settings_status,
             "verified": verified_settings,
-            "valid_for_vertical_scroll": (not applicable_settings) or verified_settings,
+            "valid_for_vertical_scroll": valid_for_vertical_scroll,
             "safari_suspected": safari_suspected,
             "evidence": foreground_settings_evidence,
+            "evidence_valid": bool(evidence_validation["valid"]) if evidence_validation is not None else False,
+            "evidence_resolved_path": evidence_validation["resolved_path"] if evidence_validation is not None else None,
+            "rejection_reason": rejection_reason,
+            "evidence_validation": evidence_validation,
             "dock0_target_panel_xy": dock0_xy,
             "prefs_launched_pre": bench_done.get("prefs_launched_pre") if bench_done else None,
             "prefs_launched_post": bench_done.get("prefs_launched_post") if bench_done else None,
             "prefs_launched_delta": bench_done.get("prefs_launched_delta") if bench_done else None,
             "note": (
                 "prefs_launched_delta is telemetry only; foreground Settings requires "
-                "explicit app-state or untimed visual evidence."
+                "explicit app-state or untimed visual JSON evidence validated on disk."
             ),
         },
     }
@@ -1777,6 +2184,7 @@ class UsbPerfClient:
         write_manifest: bool = True,
         foreground_settings_status: str = "unknown",
         foreground_settings_evidence: Optional[str] = None,
+        evidence_root: Optional[Path] = None,
         wait_ready: bool = False,
         ready_timeout_s: float = 60.0,
         ready_poll_s: float = 1.0,
@@ -1863,6 +2271,9 @@ class UsbPerfClient:
 
         log_text = b"".join(log_chunks).decode("utf-8", errors="replace")
         thermal = parse_thermal_telemetry(log_text)
+        target_manifest_path = (
+            manifest_path if manifest_path is not None else out_path.with_suffix(".manifest.json")
+        )
         manifest = build_run_manifest(
             profile=prof,
             out_path=out_path,
@@ -1878,12 +2289,12 @@ class UsbPerfClient:
             perfetto_path=perfetto_path,
             foreground_settings_status=foreground_settings_status,
             foreground_settings_evidence=foreground_settings_evidence,
+            evidence_root=evidence_root,
+            manifest_dir=target_manifest_path.parent,
         )
         written_manifest_path: Optional[Path] = None
         if write_manifest:
-            written_manifest_path = (
-                manifest_path if manifest_path is not None else out_path.with_suffix(".manifest.json")
-            )
+            written_manifest_path = target_manifest_path
             written_manifest_path.parent.mkdir(parents=True, exist_ok=True)
             written_manifest_path.write_text(
                 json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
@@ -1918,6 +2329,7 @@ class UsbPerfClient:
         export_perfetto: bool = False,
         foreground_settings_status: str = "unknown",
         foreground_settings_evidence: Optional[str] = None,
+        evidence_root: Optional[Path] = None,
         wait_ready: bool = True,
         ready_timeout_s: float = 60.0,
         ready_poll_s: float = 1.0,
@@ -1979,6 +2391,7 @@ class UsbPerfClient:
                 write_manifest=True,
                 foreground_settings_status=foreground_settings_status,
                 foreground_settings_evidence=foreground_settings_evidence,
+                evidence_root=evidence_root,
                 wait_ready=False,
                 require_userspace_events=False,
                 required_userspace_events=required_userspace_events,
@@ -2990,6 +3403,21 @@ def run_self_test() -> int:
     # 13. Run manifest JSON: exact coordinate digest determinism, phase counts, thermal/health, Settings gate
     with tempfile.TemporaryDirectory(prefix="tb376fc_manifest_test_") as td:
         tdir = Path(td)
+        valid_ev_path = tdir / "visual_summary.json"
+        valid_ev_path.write_text(
+            json.dumps(
+                {
+                    "status": None,
+                    "validation": {"valid": True, "status": "VALID", "reasons": []},
+                    "frames": [
+                        {"tag": 61, "name": "tag61_home_start", "flips": 200},
+                        {"tag": 65, "name": "tag65_settings_start", "flips": 1200},
+                        {"tag": 66, "name": "tag66_settings_end", "flips": 2200},
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
         m1 = UsbPerfClient(MockTdbgTransport(emit_rich_swipe_trace=True, emit_userspace_events=True)).run_benchmark(
             "full",
             tdir / "run_a.prf1",
@@ -3003,7 +3431,16 @@ def run_self_test() -> int:
             wait_s=0.0,
             settle_s=0.0,
             foreground_settings_status="verified",
-            foreground_settings_evidence="fbcap_tag02_settings_verified",
+            foreground_settings_evidence="visual_summary.json",
+            sleep_fn=lambda _: None,
+        )["manifest"]
+        m_missing = UsbPerfClient(MockTdbgTransport(emit_rich_swipe_trace=True, emit_userspace_events=True)).run_benchmark(
+            5,
+            tdir / "run_missing_ev.prf1",
+            wait_s=0.0,
+            settle_s=0.0,
+            foreground_settings_status="verified",
+            foreground_settings_evidence="fbcap_validation.json",
             sleep_fn=lambda _: None,
         )["manifest"]
         assert (tdir / "run_a.manifest.json").exists()
@@ -3022,10 +3459,19 @@ def run_self_test() -> int:
         assert m1["foreground_settings"]["prefs_launched_delta"] == 1
         assert m1["foreground_settings"]["verified"] is False
         assert m1["foreground_settings"]["valid_for_vertical_scroll"] is False
-        # Verified Settings without Safari signature passes
+        # Verified Settings with real VALID visual_summary.json passes
+        assert m2["foreground_settings"]["status"] == "verified"
         assert m2["foreground_settings"]["verified"] is True
+        assert m2["foreground_settings"]["evidence_valid"] is True
         assert m2["foreground_settings"]["valid_for_vertical_scroll"] is True
-        # Negative fixture: Safari signature in trace vetoes even an explicit "verified" claim!
+        assert m2["foreground_settings"]["rejection_reason"] is None
+        # Missing evidence file MUST force downgrade to unverified even when status="verified" requested!
+        assert m_missing["foreground_settings"]["status"] == "unverified"
+        assert m_missing["foreground_settings"]["verified"] is False
+        assert m_missing["foreground_settings"]["evidence_valid"] is False
+        assert m_missing["foreground_settings"]["valid_for_vertical_scroll"] is False
+        assert m_missing["foreground_settings"]["rejection_reason"] == "evidence_file_missing"
+        # Negative fixture: Safari signature in trace vetoes even a valid visual_summary.json!
         m_saf = UsbPerfClient(
             MockTdbgTransport(
                 emit_rich_swipe_trace=True,
@@ -3038,7 +3484,7 @@ def run_self_test() -> int:
             wait_s=0.0,
             settle_s=0.0,
             foreground_settings_status="verified",
-            foreground_settings_evidence="stale_claim",
+            foreground_settings_evidence=str(valid_ev_path),
             sleep_fn=lambda _: None,
         )["manifest"]
         assert m_saf["foreground_settings"]["safari_suspected"] is True
@@ -3168,7 +3614,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_bench.add_argument(
         "--foreground-settings-evidence",
         default=None,
-        help="Optional reference to untimed visual/app-state evidence supporting foreground Settings check",
+        help="Path to untimed visual/app-state JSON evidence supporting foreground Settings check",
+    )
+    p_bench.add_argument(
+        "--evidence-root",
+        default=None,
+        help="Optional root directory used to resolve relative --foreground-settings-evidence paths",
     )
     p_bench.add_argument(
         "--wait-ready",
@@ -3330,6 +3781,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     export_perfetto=args.export_perfetto,
                     foreground_settings_status=args.foreground_settings_status,
                     foreground_settings_evidence=args.foreground_settings_evidence,
+                    evidence_root=Path(args.evidence_root) if args.evidence_root else None,
                     wait_ready=do_wait_ready,
                     ready_timeout_s=args.ready_timeout_s,
                     ready_poll_s=args.ready_poll_s,
@@ -3360,6 +3812,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     manifest_path=Path(args.manifest_out) if args.manifest_out else None,
                     foreground_settings_status=args.foreground_settings_status,
                     foreground_settings_evidence=args.foreground_settings_evidence,
+                    evidence_root=Path(args.evidence_root) if args.evidence_root else None,
                     wait_ready=args.wait_ready,
                     ready_timeout_s=args.ready_timeout_s,
                     ready_poll_s=args.ready_poll_s,

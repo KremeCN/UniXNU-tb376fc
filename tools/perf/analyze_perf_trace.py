@@ -26,7 +26,7 @@ from pathlib import Path
 import struct
 import sys
 import tempfile
-from typing import Any
+from typing import Any, Sequence
 
 sys.dont_write_bytecode = True
 
@@ -216,7 +216,12 @@ SCENARIO_SUBSTEP_NAMES: dict[int, dict[int, str]] = {
     2: {1: "open_drag", 2: "live_scrub", 3: "dismiss"},
     3: {1: "open", 2: "scrub", 3: "flick_up", 4: "flick_down", 5: "return_left"},
     4: {1: "ascent", 2: "ease_out", 3: "hold", 4: "scrub", 5: "dismiss_tap", 6: "dismiss_swipe"},
+    5: {1: "osc_up", 2: "osc_down", 3: "flick_up", 4: "flick_down"},
 }
+
+VERTICAL_SCROLL_SPLASH_MAX_WINDOW_MS = 6000.0
+VERTICAL_SCROLL_STEADY_FRAME_MS = 20.0
+VERTICAL_SCROLL_STEADY_STREAK = 5
 
 SETTINGS_APP_TOKENS: frozenset[str] = frozenset({
     "settings",
@@ -317,6 +322,13 @@ class MetalCbRecord:
 
 
 @dataclass
+class ContactEpisode:
+    episode_id: int
+    down_ts_ms: float
+    up_ts_ms: float | None = None
+
+
+@dataclass
 class FrameRecord:
     frame_idx: int
     scenario_id: int
@@ -364,6 +376,7 @@ class FrameRecord:
     touch_stationary_moves: int = 0
     touch_displacement_px: float = 0.0
     rejected_cb_edges: int = 0
+    contact_episode_id: int = 0
 
 
 def phase_name_for(phase_id: int) -> str:
@@ -450,16 +463,379 @@ def _resolve_explicit_phase_for_interval(
     return phase_name_for(best_key[0]), substep_name_for(scenario_id, best_key[1])
 
 
+_EVIDENCE_ERROR_STATUS_TOKENS: frozenset[str] = frozenset({
+    "error",
+    "err",
+    "fail",
+    "failed",
+    "invalid",
+    "unverified",
+    "safari",
+    "home",
+    "unknown",
+    "aborted",
+    "timeout",
+})
+_EVIDENCE_PASS_STATUS_TOKENS: frozenset[str] = frozenset({
+    "pass",
+    "passed",
+    "ok",
+    "valid",
+    "verified",
+    "settings",
+    "preferences",
+    "true",
+})
+
+
+def _evidence_frames_confirm_settings(frames: Any, doc: dict[str, Any]) -> bool:
+    """When structured scene frames are present, confirm Settings capture is included."""
+    if not isinstance(frames, list) or len(frames) == 0:
+        return True
+    has_tag_or_name = any(
+        isinstance(f, dict) and ("tag" in f or "name" in f)
+        for f in frames
+    )
+    if not has_tag_or_name:
+        return True
+    for f in frames:
+        if not isinstance(f, dict):
+            continue
+        raw_tag = f.get("tag")
+        if raw_tag is not None:
+            try:
+                if int(raw_tag) in (65, 66):
+                    return True
+            except (TypeError, ValueError):
+                pass
+        fname = str(f.get("name", "") or "").strip().lower()
+        if "settings" in fname or "preferences" in fname:
+            return True
+    if (
+        doc.get("settings_verified") is True
+        or doc.get("settings_ok") is True
+        or doc.get("settings_passed") is True
+        or str(doc.get("foreground_app", "") or "").strip().lower() in SETTINGS_APP_TOKENS
+        or str(doc.get("observed_app", "") or "").strip().lower() in SETTINGS_APP_TOKENS
+    ):
+        return True
+    return False
+
+
+def validate_foreground_settings_evidence(
+    evidence: str | Path | None,
+    *,
+    base_dirs: Sequence[Path] = (),
+) -> dict[str, Any]:
+    """Strictly validate on-disk JSON visual/app-state evidence for foreground Settings.
+
+    Supports both `visual_summary.json` (with `validation: {valid, status, reasons}` and
+    `frames`) and `validate_fbcap` JSON outputs (`valid: true`/`status: "VALID"` or
+    `validate_fbcap: "VALID"`), while rejecting missing/unreadable/malformed files,
+    non-VALID results, error statuses, and failed Settings checks.
+    """
+    def _fail(
+        reason: str,
+        detail: str,
+        *,
+        resolved_path: str | None = None,
+        schema: str | None = None,
+        fbcap_status: str | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "valid": False,
+            "reason": reason,
+            "detail": detail,
+            "resolved_path": resolved_path,
+            "schema": schema,
+            "fbcap_status": fbcap_status,
+        }
+
+    if evidence is None or not isinstance(evidence, (str, Path)):
+        return _fail("evidence_path_missing", "foreground_settings_evidence is missing or empty")
+    raw_ev = str(evidence).strip()
+    if not raw_ev:
+        return _fail("evidence_path_missing", "foreground_settings_evidence is empty")
+
+    ev_path = Path(raw_ev)
+    candidates: list[Path] = []
+    if ev_path.is_absolute():
+        candidates.append(ev_path)
+    else:
+        for bd in base_dirs:
+            if bd is not None:
+                candidates.append(Path(bd) / ev_path)
+        candidates.append(ev_path)
+
+    resolved: Path | None = None
+    seen: set[str] = set()
+    for cand in candidates:
+        key = str(cand)
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            if cand.exists() and cand.is_file():
+                resolved = cand.resolve()
+                break
+        except OSError:
+            continue
+
+    if resolved is None:
+        return _fail("evidence_file_missing", f"evidence file does not exist: {raw_ev}")
+
+    try:
+        raw_text = resolved.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        return _fail(
+            "evidence_file_unreadable",
+            f"failed to read evidence file '{resolved}': {exc}",
+            resolved_path=str(resolved),
+        )
+
+    try:
+        doc = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        return _fail(
+            "evidence_invalid_json",
+            f"malformed JSON in '{resolved}': {exc}",
+            resolved_path=str(resolved),
+        )
+
+    if not isinstance(doc, dict):
+        return _fail(
+            "evidence_invalid_json",
+            f"evidence JSON root must be an object in '{resolved}'",
+            resolved_path=str(resolved),
+        )
+
+    if doc.get("error"):
+        return _fail(
+            "evidence_error_status",
+            f"evidence JSON reports error: {doc.get('error')}",
+            resolved_path=str(resolved),
+        )
+
+    top_status = doc.get("status")
+    if isinstance(top_status, str):
+        st_low = top_status.strip().lower()
+        if st_low in _EVIDENCE_ERROR_STATUS_TOKENS:
+            return _fail(
+                "evidence_error_status",
+                f"evidence JSON has non-passing top-level status='{top_status}'",
+                resolved_path=str(resolved),
+                fbcap_status=top_status.strip().upper(),
+            )
+    elif isinstance(top_status, dict):
+        if (
+            int(top_status.get("panic_flag", 0) or 0) != 0
+            or bool(top_status.get("error"))
+            or top_status.get("ok") is False
+        ):
+            return _fail(
+                "evidence_error_status",
+                "evidence JSON status object indicates error or panic",
+                resolved_path=str(resolved),
+            )
+
+    if doc.get("safari_suspected") is True:
+        return _fail(
+            "evidence_settings_check_failed",
+            "evidence JSON flags safari_suspected=true",
+            resolved_path=str(resolved),
+        )
+    for bkey in ("settings_verified", "settings_ok", "settings_passed", "foreground_settings_verified"):
+        if doc.get(bkey) is False:
+            return _fail(
+                "evidence_settings_check_failed",
+                f"evidence JSON flags {bkey}=false",
+                resolved_path=str(resolved),
+            )
+
+    settings_chk = doc.get("settings_check")
+    if settings_chk is False:
+        return _fail(
+            "evidence_settings_check_failed",
+            "evidence JSON flags settings_check=false",
+            resolved_path=str(resolved),
+        )
+    elif isinstance(settings_chk, str):
+        if settings_chk.strip().lower() not in _EVIDENCE_PASS_STATUS_TOKENS:
+            return _fail(
+                "evidence_settings_check_failed",
+                f"evidence JSON has settings_check='{settings_chk}'",
+                resolved_path=str(resolved),
+            )
+    elif isinstance(settings_chk, dict):
+        sc_st = str(settings_chk.get("status", "") or "").strip().lower()
+        if (
+            settings_chk.get("valid") is False
+            or settings_chk.get("passed") is False
+            or settings_chk.get("ok") is False
+            or settings_chk.get("verified") is False
+            or (sc_st and sc_st not in _EVIDENCE_PASS_STATUS_TOKENS)
+        ):
+            return _fail(
+                "evidence_settings_check_failed",
+                f"evidence JSON settings_check object failed ({settings_chk})",
+                resolved_path=str(resolved),
+            )
+
+    for akey in ("foreground_app", "observed_app", "bundle_id", "app"):
+        aval = doc.get(akey)
+        if isinstance(aval, str) and aval.strip():
+            if aval.strip().lower() not in SETTINGS_APP_TOKENS:
+                return _fail(
+                    "evidence_settings_check_failed",
+                    f"evidence JSON reports non-Settings {akey}='{aval}'",
+                    resolved_path=str(resolved),
+                )
+
+    nested_fg = doc.get("foreground_settings")
+    if isinstance(nested_fg, dict):
+        n_st = str(nested_fg.get("status", "") or "").strip().lower()
+        if (
+            nested_fg.get("safari_suspected") is True
+            or nested_fg.get("verified") is False
+            or nested_fg.get("valid_for_vertical_scroll") is False
+            or n_st in _EVIDENCE_ERROR_STATUS_TOKENS
+        ):
+            return _fail(
+                "evidence_settings_check_failed",
+                f"evidence JSON nested foreground_settings failed (status='{n_st}')",
+                resolved_path=str(resolved),
+            )
+
+    if isinstance(doc.get("validation"), dict):
+        val = doc["validation"]
+        val_valid = val.get("valid")
+        val_status = str(val.get("status", "") or "").strip().upper()
+        val_reasons = val.get("reasons")
+        reasons_ok = val_reasons is None or (isinstance(val_reasons, list) and len(val_reasons) == 0)
+        status_ok = (val_status == "VALID") or ("status" not in val and val_valid is True)
+        if val_valid is not True or not status_ok or not reasons_ok:
+            return _fail(
+                "evidence_validation_not_valid",
+                f"visual_summary validation failed (valid={val_valid!r}, status={val_status!r}, reasons={val_reasons!r})",
+                resolved_path=str(resolved),
+                schema="visual_summary",
+                fbcap_status=val_status or "INVALID",
+            )
+        frames = doc.get("frames")
+        if not frames and isinstance(val.get("parsed"), dict):
+            frames = val["parsed"].get("frames")
+        if not _evidence_frames_confirm_settings(frames, doc):
+            return _fail(
+                "evidence_settings_frame_missing",
+                "visual_summary contains scene frames but no Settings capture frame (tag 65/66 or settings name)",
+                resolved_path=str(resolved),
+                schema="visual_summary",
+                fbcap_status="VALID",
+            )
+        return {
+            "valid": True,
+            "reason": None,
+            "detail": None,
+            "resolved_path": str(resolved),
+            "schema": "visual_summary",
+            "fbcap_status": "VALID",
+        }
+
+    if "validate_fbcap" in doc:
+        vf = doc["validate_fbcap"]
+        vf_ok = False
+        vf_st = "INVALID"
+        if isinstance(vf, str):
+            vf_st = vf.strip().upper()
+            vf_ok = vf_st == "VALID"
+        elif isinstance(vf, dict):
+            vf_st = str(vf.get("status", "") or "").strip().upper()
+            vf_reasons = vf.get("reasons")
+            reasons_ok = vf_reasons is None or (isinstance(vf_reasons, list) and len(vf_reasons) == 0)
+            vf_ok = (vf.get("valid") is True) and (vf_st in ("", "VALID")) and reasons_ok
+        if not vf_ok:
+            return _fail(
+                "evidence_validation_not_valid",
+                f"validate_fbcap check is not VALID (value={vf!r})",
+                resolved_path=str(resolved),
+                schema="validate_fbcap",
+                fbcap_status=vf_st or "INVALID",
+            )
+        frames = doc.get("frames")
+        if not frames and isinstance(vf, dict) and isinstance(vf.get("parsed"), dict):
+            frames = vf["parsed"].get("frames")
+        if not _evidence_frames_confirm_settings(frames, doc):
+            return _fail(
+                "evidence_settings_frame_missing",
+                "validate_fbcap evidence contains scene frames but no Settings capture frame",
+                resolved_path=str(resolved),
+                schema="validate_fbcap",
+                fbcap_status="VALID",
+            )
+        return {
+            "valid": True,
+            "reason": None,
+            "detail": None,
+            "resolved_path": str(resolved),
+            "schema": "validate_fbcap",
+            "fbcap_status": "VALID",
+        }
+
+    if "valid" in doc:
+        d_valid = doc.get("valid")
+        d_status = str(doc.get("status", "") or "").strip().upper() if isinstance(doc.get("status"), str) else ""
+        d_reasons = doc.get("reasons")
+        reasons_ok = d_reasons is None or (isinstance(d_reasons, list) and len(d_reasons) == 0)
+        status_ok = d_status in ("", "VALID")
+        if d_valid is not True or not status_ok or not reasons_ok:
+            return _fail(
+                "evidence_validation_not_valid",
+                f"fbcap validation JSON is not VALID (valid={d_valid!r}, status={d_status!r}, reasons={d_reasons!r})",
+                resolved_path=str(resolved),
+                schema="validate_fbcap",
+                fbcap_status=d_status or "INVALID",
+            )
+        frames = doc.get("frames")
+        if not frames and isinstance(doc.get("parsed"), dict):
+            frames = doc["parsed"].get("frames")
+        if not _evidence_frames_confirm_settings(frames, doc):
+            return _fail(
+                "evidence_settings_frame_missing",
+                "fbcap validation JSON contains scene frames but no Settings capture frame",
+                resolved_path=str(resolved),
+                schema="validate_fbcap",
+                fbcap_status="VALID",
+            )
+        return {
+            "valid": True,
+            "reason": None,
+            "detail": None,
+            "resolved_path": str(resolved),
+            "schema": "validate_fbcap",
+            "fbcap_status": "VALID",
+        }
+
+    return _fail(
+        "evidence_validation_not_valid",
+        f"evidence JSON '{resolved}' does not contain a passing visual_summary or validate_fbcap result",
+        resolved_path=str(resolved),
+    )
+
+
 def _evaluate_settings_foreground(
     manifest: dict[str, Any] | None,
     scenarios_present: set[str],
     require_settings_foreground: bool,
+    *,
+    manifest_dir: Path | None = None,
+    evidence_root: Path | None = None,
 ) -> dict[str, Any]:
     """Verify foreground Settings app evidence for VERTICAL_SCROLL & 5-scene aggregate.
 
     Accepts usb_perf_client.py's manifest['foreground_settings'] schema and common aliases.
-    A process that merely exists is insufficient; Safari, Home, or unknown foreground is
-    strictly marked INVALID for VERTICAL_SCROLL and the 5-scene aggregate.
+    A process that merely exists or an unverified/missing evidence path is insufficient;
+    whenever status=='verified', the referenced evidence JSON file is strictly validated
+    on disk and downgraded to 'unverified' / valid_for_vertical_scroll=False on failure.
     """
     has_vs = "VERTICAL_SCROLL" in scenarios_present
     if not has_vs:
@@ -468,8 +844,13 @@ def _evaluate_settings_foreground(
             "checked": False,
             "valid": True,
             "status": "NOT_APPLICABLE",
+            "effective_status": "not_applicable",
+            "valid_for_vertical_scroll": True,
             "observed_app": None,
             "evidence": None,
+            "evidence_valid": False,
+            "evidence_resolved_path": None,
+            "rejection_reason": None,
             "reason": None,
         }
 
@@ -479,10 +860,17 @@ def _evaluate_settings_foreground(
             "checked": False,
             "valid": None,
             "status": "UNCHECKED",
+            "effective_status": "unchecked",
+            "valid_for_vertical_scroll": None,
             "observed_app": None,
             "evidence": None,
+            "evidence_valid": False,
+            "evidence_resolved_path": None,
+            "rejection_reason": None,
             "reason": "no manifest/app-state foreground Settings evidence supplied",
         }
+
+    base_dirs = [d for d in (evidence_root, manifest_dir) if d is not None]
 
     fs_obj: Any = None
     if isinstance(manifest, dict):
@@ -503,8 +891,13 @@ def _evaluate_settings_foreground(
             "checked": True,
             "valid": False,
             "status": "INVALID",
+            "effective_status": "unverified",
+            "valid_for_vertical_scroll": False,
             "observed_app": "unknown",
             "evidence": None,
+            "evidence_valid": False,
+            "evidence_resolved_path": None,
+            "rejection_reason": "manifest_foreground_settings_missing",
             "reason": "unknown foreground app (VERTICAL_SCROLL and 5-scene aggregate require verified foreground Settings)",
         }
 
@@ -515,19 +908,29 @@ def _evaluate_settings_foreground(
             return {
                 "applicable": True,
                 "checked": True,
-                "valid": True,
-                "status": "VALID",
+                "valid": False,
+                "status": "INVALID",
+                "effective_status": "unverified",
+                "valid_for_vertical_scroll": False,
                 "observed_app": tok,
-                "evidence": "manifest_string",
-                "reason": None,
+                "evidence": None,
+                "evidence_valid": False,
+                "evidence_resolved_path": None,
+                "rejection_reason": "evidence_path_missing",
+                "reason": "bare foreground Settings string lacks validated on-disk visual/app-state evidence JSON",
             }
         return {
             "applicable": True,
             "checked": True,
             "valid": False,
             "status": "INVALID",
+            "effective_status": "unverified",
+            "valid_for_vertical_scroll": False,
             "observed_app": tok or "unknown",
-            "evidence": "manifest_string",
+            "evidence": None,
+            "evidence_valid": False,
+            "evidence_resolved_path": None,
+            "rejection_reason": "wrong_foreground_app",
             "reason": f"foreground app '{tok or 'unknown'}' is not Settings (VERTICAL_SCROLL and 5-scene aggregate INVALID)",
         }
 
@@ -537,8 +940,13 @@ def _evaluate_settings_foreground(
             "checked": True,
             "valid": False,
             "status": "INVALID",
+            "effective_status": "unverified",
+            "valid_for_vertical_scroll": False,
             "observed_app": "unknown",
             "evidence": None,
+            "evidence_valid": False,
+            "evidence_resolved_path": None,
+            "rejection_reason": "malformed_foreground_settings",
             "reason": "malformed foreground_settings manifest entry",
         }
 
@@ -556,6 +964,7 @@ def _evaluate_settings_foreground(
     safari_suspected = bool(fs_obj.get("safari_suspected", False))
     process_exists_only = bool(fs_obj.get("process_exists_only", False))
     evidence = fs_obj.get("evidence") or fs_obj.get("evidence_source")
+    manifest_rej = fs_obj.get("rejection_reason")
 
     if process_exists_only:
         return {
@@ -563,44 +972,82 @@ def _evaluate_settings_foreground(
             "checked": True,
             "valid": False,
             "status": "INVALID",
+            "effective_status": "unverified",
+            "valid_for_vertical_scroll": False,
             "observed_app": raw_app or raw_status or "unknown",
             "evidence": evidence,
+            "evidence_valid": False,
+            "evidence_resolved_path": None,
+            "rejection_reason": "process_exists_only",
             "reason": "process_exists_only is insufficient (foreground Settings not proven)",
         }
 
-    if safari_suspected or raw_status == "safari" or "safari" in app_low:
+    if safari_suspected or raw_status in ("safari", "safari_suspected") or "safari" in app_low:
         return {
             "applicable": True,
             "checked": True,
             "valid": False,
             "status": "INVALID",
+            "effective_status": "safari_suspected",
+            "valid_for_vertical_scroll": False,
             "observed_app": raw_app or "safari",
             "evidence": evidence,
+            "evidence_valid": False,
+            "evidence_resolved_path": None,
+            "rejection_reason": "safari_suspected",
             "reason": "wrong foreground app 'safari' (VERTICAL_SCROLL and 5-scene aggregate INVALID)",
         }
 
     if raw_status in ("home", "unknown", "unverified", "invalid", "wrong_app") or verified_flag is False or valid_vs_flag is False:
         obs = raw_app or raw_status or "unknown"
+        rej = str(manifest_rej) if manifest_rej else f"status_{raw_status or 'unverified'}"
         return {
             "applicable": True,
             "checked": True,
             "valid": False,
             "status": "INVALID",
+            "effective_status": "unverified",
+            "valid_for_vertical_scroll": False,
             "observed_app": obs,
             "evidence": evidence,
-            "reason": f"foreground Settings unverified/invalid (status='{raw_status or 'unknown'}', observed_app='{obs}')",
+            "evidence_valid": False,
+            "evidence_resolved_path": None,
+            "rejection_reason": rej,
+            "reason": f"foreground Settings unverified/invalid ({rej}; status='{raw_status or 'unknown'}', observed_app='{obs}')",
         }
 
     is_settings_status = raw_status in ("verified", "valid", "settings", "preferences")
     is_settings_app = (app_low in SETTINGS_APP_TOKENS) if app_low else True
     if verified_flag is True and (is_settings_status or (not raw_status and app_low in SETTINGS_APP_TOKENS)) and is_settings_app:
+        ev_check = validate_foreground_settings_evidence(evidence, base_dirs=base_dirs)
+        if not ev_check["valid"]:
+            rej = str(ev_check["reason"])
+            return {
+                "applicable": True,
+                "checked": True,
+                "valid": False,
+                "status": "INVALID",
+                "effective_status": "unverified",
+                "valid_for_vertical_scroll": False,
+                "observed_app": raw_app or "unverified",
+                "evidence": evidence,
+                "evidence_valid": False,
+                "evidence_resolved_path": ev_check["resolved_path"],
+                "rejection_reason": rej,
+                "reason": f"{rej}: {ev_check['detail']}",
+            }
         return {
             "applicable": True,
             "checked": True,
             "valid": True,
             "status": "VALID",
+            "effective_status": "verified",
+            "valid_for_vertical_scroll": True,
             "observed_app": raw_app or "Settings",
             "evidence": evidence,
+            "evidence_valid": True,
+            "evidence_resolved_path": ev_check["resolved_path"],
+            "rejection_reason": None,
             "reason": None,
         }
 
@@ -610,10 +1057,103 @@ def _evaluate_settings_foreground(
         "checked": True,
         "valid": False,
         "status": "INVALID",
+        "effective_status": "unverified",
+        "valid_for_vertical_scroll": False,
         "observed_app": obs,
         "evidence": evidence,
+        "evidence_valid": False,
+        "evidence_resolved_path": None,
+        "rejection_reason": f"status_{raw_status or 'unverified'}",
         "reason": f"foreground Settings not explicitly verified (status='{raw_status or 'unknown'}', observed_app='{obs}')",
     }
+
+
+def _split_vertical_scroll_subphases(
+    vs_frames: list[FrameRecord],
+    vs_win_start_ms: float | None,
+    vs_first_touch_ms: float | None,
+) -> tuple[str, float | None, list[FrameRecord], list[FrameRecord]]:
+    """Partition VERTICAL_SCROLL frames into `launch_splash` vs `steady_scroll`.
+
+    Uses explicit phase/substep tags and the scenario touch timeline first (leading
+    `transition`/`idle`/`launch_splash` or pre-touch frames), then detects the initial
+    launch/resume splash tail within the opening window until sustained steady-scroll
+    cadence engages. Preserves an exact partition without altering aggregate metrics.
+    """
+    if not vs_frames:
+        return "none", None, [], []
+
+    window_start = (
+        vs_win_start_ms
+        if vs_win_start_ms is not None
+        else (vs_frames[0].latch_ts_ms - vs_frames[0].frame_time_ms)
+    )
+
+    explicit_prefix_end = 0
+    while explicit_prefix_end < len(vs_frames):
+        fr = vs_frames[explicit_prefix_end]
+        is_explicit_splash = (
+            fr.phase in ("transition", "idle")
+            or fr.substep == "launch_splash"
+            or (vs_first_touch_ms is not None and fr.latch_ts_ms < vs_first_touch_ms)
+        )
+        if not is_explicit_splash:
+            break
+        explicit_prefix_end += 1
+
+    remaining_n = len(vs_frames) - explicit_prefix_end
+    if remaining_n <= 0:
+        return "explicit_phase_or_pretouch", None, list(vs_frames), []
+
+    if remaining_n >= 10:
+        steady_k = VERTICAL_SCROLL_STEADY_STREAK
+    elif remaining_n >= 3:
+        steady_k = min(VERTICAL_SCROLL_STEADY_STREAK, max(3, remaining_n // 2))
+    else:
+        steady_k = remaining_n
+
+    cadence_onset_idx: int | None = None
+    streak = 0
+    for idx in range(explicit_prefix_end, len(vs_frames)):
+        fr = vs_frames[idx]
+        if (fr.latch_ts_ms - window_start) > VERTICAL_SCROLL_SPLASH_MAX_WINDOW_MS and streak == 0:
+            break
+        if (
+            fr.frame_time_ms <= VERTICAL_SCROLL_STEADY_FRAME_MS
+            and fr.phase not in ("transition", "idle")
+            and fr.substep != "launch_splash"
+        ):
+            streak += 1
+            if streak >= steady_k:
+                cadence_onset_idx = idx - (steady_k - 1)
+                break
+        else:
+            streak = 0
+
+    if cadence_onset_idx is not None:
+        split_idx = cadence_onset_idx
+        if split_idx == explicit_prefix_end and explicit_prefix_end > 0:
+            source = "explicit_phase_or_pretouch"
+        elif split_idx > explicit_prefix_end and explicit_prefix_end > 0:
+            source = "explicit_phase_and_cadence"
+        else:
+            source = "touch_timeline_and_cadence"
+    else:
+        split_idx = explicit_prefix_end
+        source = (
+            "explicit_phase_or_pretouch"
+            if explicit_prefix_end > 0
+            else "touch_timeline_fallback_all_steady"
+        )
+
+    launch_frames = vs_frames[:split_idx]
+    steady_frames = vs_frames[split_idx:]
+    steady_onset_rel_ms = (
+        round(max(0.0, steady_frames[0].latch_ts_ms - window_start), 2)
+        if steady_frames
+        else None
+    )
+    return source, steady_onset_rel_ms, launch_frames, steady_frames
 
 
 def scenario_name_for(scenario_id: int) -> str:
@@ -1127,6 +1667,8 @@ def analyze_trace(
     min_frames: int = DEFAULT_MIN_FRAMES,
     allow_diagnostic_frame_source: bool = False,
     manifest: dict[str, Any] | None = None,
+    manifest_dir: Path | None = None,
+    evidence_root: Path | None = None,
     require_settings_foreground: bool = False,
     build_perfetto: bool = False,
 ) -> tuple[dict[str, Any], list[FrameRecord], list[dict[str, Any]]]:
@@ -2233,12 +2775,25 @@ def analyze_trace(
     last_flip_submit: tuple[float, int, int] | None = None
     last_touch_ts_ms: float | None = None
     all_touch_ts_ms: list[float] = []
-    input_causality_stats: dict[str, int] = {
+    all_touch_events: list[tuple[float, int, str]] = []  # (ts_ms, contact_episode_id, kind)
+    contact_episodes: dict[int, ContactEpisode] = {}
+    next_contact_episode_id = 1
+    current_contact_episode_id: int | None = None
+    last_touch_episode_id: int | None = None
+    input_causality_stats: dict[str, Any] = {
         "frames_with_causal_touch": 0,
         "frames_with_any_touch_no_causal_anchor": 0,
         "frames_post_submit_touch_excluded": 0,
         "frames_post_flip_touch_excluded": 0,
         "frames_only_post_cutoff_touch_rejected": 0,
+        "frames_cross_gesture_touch_rejected": 0,
+        "contact_episodes_total": 0,
+        "proxy_semantics": "causal_upper_bound_proxy",
+        "metric_note": (
+            "touch_to_latch_ms is a causal upper-bound proxy anchored to the latest touch "
+            "report at or before earliest submission/flip within the active contact episode "
+            "(never crossing a completed finger-up gap into a prior episode)."
+        ),
     }
     last_hid_dispatch_ts_ms: float | None = None
     last_hid_dispatch_win_idx: int = -2
@@ -2280,6 +2835,10 @@ def analyze_trace(
     win_irq_delay: list[float] = []
 
     frame_records: list[FrameRecord] = []
+    first_touch_ts_by_scenario: dict[str, float] = {}
+    scenario_start_ts_by_name: dict[str, float] = {}
+    for w_sid, w_start_ms, _ in windows:
+        scenario_start_ts_by_name.setdefault(scenario_name_for(w_sid), w_start_ms)
     scenario_idle_excluded_ms: dict[str, float] = defaultdict(float)
     scenario_inter_gesture_pauses: Counter[str] = Counter()
     active_freeze_counts: Counter[str] = Counter()
@@ -2294,6 +2853,8 @@ def analyze_trace(
         ts_us = round(ev.ts_ms * 1000.0, 2)
 
         if ev.ev_type == EVT_TOUCH_REPORT:
+            if sc_name not in first_touch_ts_by_scenario:
+                first_touch_ts_by_scenario[sc_name] = ev.ts_ms
             if win_idx != prev_touch_win_idx:
                 prev_contact_xy = None
                 contact_stationary_streak = 0
@@ -2310,6 +2871,24 @@ def analyze_trace(
                 touch_st = (ev.arg1 >> 8) & 0xFF
                 if act_cnt > 0:
                     is_down_ev = (touch_st == 1) or (not finger_down)
+                    if current_contact_episode_id is None:
+                        touch_ep_id = next_contact_episode_id
+                        next_contact_episode_id += 1
+                        contact_episodes[touch_ep_id] = ContactEpisode(touch_ep_id, ev.ts_ms, None)
+                        current_contact_episode_id = touch_ep_id
+                        touch_ep_kind = "down"
+                    elif touch_st == 1:
+                        contact_episodes[current_contact_episode_id].up_ts_ms = (
+                            last_touch_ts_ms if last_touch_ts_ms is not None else ev.ts_ms
+                        )
+                        touch_ep_id = next_contact_episode_id
+                        next_contact_episode_id += 1
+                        contact_episodes[touch_ep_id] = ContactEpisode(touch_ep_id, ev.ts_ms, None)
+                        current_contact_episode_id = touch_ep_id
+                        touch_ep_kind = "down"
+                    else:
+                        touch_ep_id = current_contact_episode_id
+                        touch_ep_kind = "move"
                     if not finger_down:
                         if new_down_in_gap_ts_ms is None:
                             new_down_in_gap_ts_ms = ev.ts_ms
@@ -2342,6 +2921,15 @@ def analyze_trace(
                             if has_xy:
                                 prev_contact_xy = (tx, ty)
                 else:
+                    if current_contact_episode_id is not None:
+                        touch_ep_id = current_contact_episode_id
+                        contact_episodes[touch_ep_id].up_ts_ms = ev.ts_ms
+                        current_contact_episode_id = None
+                    else:
+                        touch_ep_id = next_contact_episode_id
+                        next_contact_episode_id += 1
+                        contact_episodes[touch_ep_id] = ContactEpisode(touch_ep_id, ev.ts_ms, ev.ts_ms)
+                    touch_ep_kind = "up"
                     if finger_down:
                         last_touch_up_ts_ms = ev.ts_ms
                         if first_lift_in_gap_ts_ms is None:
@@ -2354,6 +2942,15 @@ def analyze_trace(
             else:
                 # Untagged synthetic touch report: treat as active contact
                 was_down = finger_down
+                if current_contact_episode_id is None:
+                    touch_ep_id = next_contact_episode_id
+                    next_contact_episode_id += 1
+                    contact_episodes[touch_ep_id] = ContactEpisode(touch_ep_id, ev.ts_ms, None)
+                    current_contact_episode_id = touch_ep_id
+                    touch_ep_kind = "down"
+                else:
+                    touch_ep_id = current_contact_episode_id
+                    touch_ep_kind = "move"
                 if not finger_down:
                     if new_down_in_gap_ts_ms is None:
                         new_down_in_gap_ts_ms = ev.ts_ms
@@ -2386,7 +2983,9 @@ def analyze_trace(
                         if has_xy:
                             prev_contact_xy = (tx, ty)
             last_touch_ts_ms = ev.ts_ms
+            last_touch_episode_id = touch_ep_id
             all_touch_ts_ms.append(ev.ts_ms)
+            all_touch_events.append((ev.ts_ms, touch_ep_id, touch_ep_kind))
             touches_since_prev_frame += 1
             if build_perfetto:
                 perfetto_events.append(
@@ -3184,20 +3783,46 @@ def analyze_trace(
                             input_causality_stats["frames_post_flip_touch_excluded"] += 1
 
                     touch_to_latch = 0.0
+                    attributed_episode_id = 0
+                    frame_episode_id = (
+                        current_contact_episode_id if finger_down else last_touch_episode_id
+                    )
                     if causal_cutoff_ts_ms is not None and all_touch_ts_ms:
                         idx_t = bisect_right(all_touch_ts_ms, causal_cutoff_ts_ms) - 1
                         if idx_t >= 0:
-                            cand_t = all_touch_ts_ms[idx_t]
+                            cand_t, cand_ep_id, _cand_kind = all_touch_events[idx_t]
+                            cand_ep = contact_episodes[cand_ep_id]
                             dt_causal = ev.ts_ms - cand_t
-                            # Only attribute causal touch-to-latch while a contact is actively
-                            # touching or a touch report arrived in this frame window; exclude
-                            # post-lift coasting inertia frames where no new finger input occurs.
+                            ep_active_at_cutoff = (
+                                cand_ep.up_ts_ms is None
+                                or cand_ep.up_ts_ms > causal_cutoff_ts_ms
+                            )
+                            ep_lifted_in_frame_before_cutoff = (
+                                cand_ep.up_ts_ms is not None
+                                and prev_frame_ts_ms < cand_ep.up_ts_ms <= causal_cutoff_ts_ms
+                            )
+                            same_episode = (
+                                frame_episode_id is not None
+                                and cand_ep_id == frame_episode_id
+                            )
+                            # Causal upper-bound proxy: only attribute a touch <= causal_cutoff
+                            # while a contact is active or a touch report arrived in this frame
+                            # window, AND strictly within the current active contact episode
+                            # (never crossing a completed finger-up gap into a prior gesture).
                             if 0.0 <= dt_causal <= 250.0 and (
                                 touches_since_prev_frame > 0 or finger_down
                             ):
-                                touch_to_latch = dt_causal
-                                _record_stage(sc_name, "touch_to_latch_ms", touch_to_latch)
-                                input_causality_stats["frames_with_causal_touch"] += 1
+                                if same_episode and (
+                                    ep_active_at_cutoff or ep_lifted_in_frame_before_cutoff
+                                ):
+                                    touch_to_latch = dt_causal
+                                    attributed_episode_id = cand_ep_id
+                                    _record_stage(sc_name, "touch_to_latch_ms", touch_to_latch)
+                                    input_causality_stats["frames_with_causal_touch"] += 1
+                                else:
+                                    input_causality_stats["frames_cross_gesture_touch_rejected"] += 1
+                                    if last_touch_to_latch > 0.0:
+                                        input_causality_stats["frames_only_post_cutoff_touch_rejected"] += 1
                             elif last_touch_to_latch > 0.0:
                                 input_causality_stats["frames_only_post_cutoff_touch_rejected"] += 1
                         elif last_touch_to_latch > 0.0:
@@ -3338,6 +3963,7 @@ def analyze_trace(
                         touch_stationary_moves=win_touch_stationary_moves,
                         touch_displacement_px=round(win_touch_displacement_px, 2),
                         rejected_cb_edges=frame_rejected_cb_edges,
+                        contact_episode_id=attributed_episode_id,
                     )
                     frame_records.append(fr)
                     emitted_frame = True
@@ -3639,7 +4265,7 @@ def analyze_trace(
             "non_compositor": mcb_noncomp,
         }
 
-        return {
+        bucket_out: dict[str, Any] = {
             "scenario_id": sc_id,
             "scenario_name": sc_name,
             "duration_s": active_s,
@@ -3672,6 +4298,31 @@ def analyze_trace(
             "render_pass_stats": rp_summary,
             "stall_causes": dict(sorted(stall_counts.items(), key=lambda kv: (-kv[1], kv[0]))),
         }
+        if sc_name == "VERTICAL_SCROLL":
+            sub_src, onset_rel_ms, splash_fr, steady_fr = _split_vertical_scroll_subphases(
+                frames,
+                scenario_start_ts_by_name.get("VERTICAL_SCROLL"),
+                first_touch_ts_by_scenario.get("VERTICAL_SCROLL"),
+            )
+            splash_sum = _subset_frame_summary(splash_fr)
+            steady_sum = _subset_frame_summary(steady_fr)
+            splash_ms = sum(f.frame_time_ms for f in splash_fr)
+            steady_ms = sum(f.frame_time_ms for f in steady_fr)
+            splash_sum["share_of_frames_pct"] = round(100.0 * len(splash_fr) / n, 2) if n > 0 else 0.0
+            splash_sum["share_of_duration_pct"] = (
+                round(100.0 * splash_ms / active_ms, 2) if active_ms > 0.0 else 0.0
+            )
+            steady_sum["share_of_frames_pct"] = round(100.0 * len(steady_fr) / n, 2) if n > 0 else 0.0
+            steady_sum["share_of_duration_pct"] = (
+                round(100.0 * steady_ms / active_ms, 2) if active_ms > 0.0 else 0.0
+            )
+            bucket_out["scroll_subphases"] = {
+                "classification_source": sub_src,
+                "steady_onset_rel_ms": onset_rel_ms,
+                "launch_splash": splash_sum,
+                "steady_scroll": steady_sum,
+            }
+        return bucket_out
 
     overall = _summarize_bucket(0, "OVERALL", "__OVERALL__", frame_records, total_idle_excluded_ms)
 
@@ -3767,14 +4418,23 @@ def analyze_trace(
     }
 
     settings_fg_ver = _evaluate_settings_foreground(
-        manifest, set(scenarios_out.keys()), require_settings_foreground
+        manifest,
+        set(scenarios_out.keys()),
+        require_settings_foreground,
+        manifest_dir=manifest_dir,
+        evidence_root=evidence_root,
     )
     if settings_fg_ver["applicable"] and "VERTICAL_SCROLL" in scenarios_out:
         scenarios_out["VERTICAL_SCROLL"]["validity"] = {
             "valid": settings_fg_ver["valid"],
             "status": settings_fg_ver["status"],
+            "effective_status": settings_fg_ver.get("effective_status"),
+            "valid_for_vertical_scroll": settings_fg_ver.get("valid_for_vertical_scroll"),
             "observed_app": settings_fg_ver["observed_app"],
             "evidence": settings_fg_ver["evidence"],
+            "evidence_valid": settings_fg_ver.get("evidence_valid", False),
+            "evidence_resolved_path": settings_fg_ver.get("evidence_resolved_path"),
+            "rejection_reason": settings_fg_ver.get("rejection_reason"),
             "reason": settings_fg_ver["reason"],
         }
 
@@ -3854,6 +4514,7 @@ def analyze_trace(
         "settings_foreground_status": settings_fg_ver["status"],
     }
 
+    input_causality_stats["contact_episodes_total"] = len(contact_episodes)
     trace_dur_s = round((events[-1].ts_ms - events[0].ts_ms) / 1000.0, 4) if len(events) >= 2 else 0.0
     metal_correlation["cpu_time_source"] = overall["metal_cb_stats"]["cpu_time_source"]
     shader_meta_unique_sigs = len({sig for (_p, sig) in shader_meta_by_pid_sig})
@@ -3981,6 +4642,7 @@ def write_csv(path: Path, frames: list[FrameRecord]) -> None:
         "touch_stationary_moves",
         "touch_displacement_px",
         "rejected_cb_edges",
+        "contact_episode_id",
     ]
     with path.open("w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
@@ -4064,9 +4726,15 @@ def render_markdown(summary: dict[str, Any]) -> str:
     ]
     fg_ver = summary.get("settings_foreground_verification")
     if isinstance(fg_ver, dict) and fg_ver.get("applicable"):
+        rej_s = (
+            f", rejection_reason=`{fg_ver['rejection_reason']}`"
+            if fg_ver.get("rejection_reason")
+            else ""
+        )
         lines.append(
             f"- **Settings foreground verification (`VERTICAL_SCROLL`)**: `{fg_ver.get('status', 'UNCHECKED')}` "
-            f"(observed=`{fg_ver.get('observed_app')}`, evidence=`{fg_ver.get('evidence')}`"
+            f"(effective=`{fg_ver.get('effective_status', 'unknown')}`, observed=`{fg_ver.get('observed_app')}`, "
+            f"evidence=`{fg_ver.get('evidence')}`{rej_s}"
             + (f", reason={fg_ver['reason']}" if fg_ver.get("reason") else "")
             + ")"
         )
@@ -4078,6 +4746,27 @@ def render_markdown(summary: dict[str, Any]) -> str:
             f"AG **pooled_fps={fsc['pooled_fps']:.2f}**, P99={fsc['p99_ms']:.2f}ms, "
             f"excess={fsc.get('excess_time_ms_per_min', 0.0):.1f} ms/min "
             f"(raw pooled_fps={fsc_raw.get('pooled_fps', 0.0):.2f}, P99={fsc_raw.get('p99_ms', 0.0):.2f}ms)"
+        )
+    ic = summary.get("input_latency_causality")
+    if isinstance(ic, dict) and (
+        int(ic.get("frames_with_causal_touch", 0)) > 0
+        or int(ic.get("contact_episodes_total", 0)) > 0
+        or int(ic.get("frames_cross_gesture_touch_rejected", 0)) > 0
+    ):
+        ov_ttl = ov.get("stage_latencies_ms", {}).get("touch_to_latch_ms", {})
+        ttl_s = (
+            f"P50={ov_ttl['p50']:.2f}ms, P95={ov_ttl['p95']:.2f}ms, P99={ov_ttl['p99']:.2f}ms, max={ov_ttl['max']:.2f}ms"
+            if int(ov_ttl.get("count", 0)) > 0
+            else "N/A"
+        )
+        lines.append(
+            f"- **Touch-to-latch (`touch_to_latch_ms`, causal upper-bound proxy)**: {ttl_s} "
+            f"(causal_frames={ic.get('frames_with_causal_touch', 0)}, episodes={ic.get('contact_episodes_total', 0)}, "
+            f"post_submit_excluded={ic.get('frames_post_submit_touch_excluded', 0)}, "
+            f"post_flip_excluded={ic.get('frames_post_flip_touch_excluded', 0)}, "
+            f"cross_gesture_rejected={ic.get('frames_cross_gesture_touch_rejected', 0)}, "
+            f"only_post_cutoff_rejected={ic.get('frames_only_post_cutoff_touch_rejected', 0)}; "
+            f"*causal upper-bound proxy anchored to latest same-episode touch <= earliest submit/flip*)"
         )
     if mc and (int(mc.get("cb_total", 0)) > 0 or mc.get("binding_source", "none") != "none"):
         rej_reasons = mc.get("cb_fence_rejected_reasons") or {}
@@ -4186,6 +4875,41 @@ def render_markdown(summary: dict[str, Any]) -> str:
                 *phase_rows,
             ]
         )
+
+    vs_sc = summary["scenarios"].get("VERTICAL_SCROLL")
+    vs_sub = vs_sc.get("scroll_subphases") if isinstance(vs_sc, dict) else None
+    if isinstance(vs_sub, dict) and int(vs_sc.get("frame_count", 0)) > 0:
+        onset_ms = vs_sub.get("steady_onset_rel_ms")
+        onset_s = f"+{float(onset_ms):.1f} ms" if onset_ms is not None else "N/A"
+        lines.extend(
+            [
+                "",
+                "## VERTICAL_SCROLL Sub-Phase Breakdown (`launch_splash` vs `steady_scroll`)",
+                "",
+                f"- **Classification**: `{vs_sub.get('classification_source', 'none')}` "
+                f"(steady_scroll onset: {onset_s} after scenario start; aggregate `VERTICAL_SCROLL` metrics unchanged)",
+                "",
+                "| Sub-Phase | Frames | Share (%) | Duration (s) | Avg FPS | 1% Low | P50 (ms) | P95 (ms) | P99 (ms) | Max (ms) | >16.67ms | >33.33ms |",
+                "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+            ]
+        )
+        for sp_key in ("launch_splash", "steady_scroll"):
+            sp = vs_sub.get(sp_key) or {}
+            sp_n = int(sp.get("frame_count", 0))
+            if sp_n > 0:
+                fps_s = f"{sp['fps_avg']:.2f}"
+                low_s = f"{sp['fps_1pct_low']:.2f}"
+                p50_s = f"{sp['p50_ms']:.2f}"
+                p95_s = f"{sp['p95_ms']:.2f}"
+                p99_s = f"{sp['p99_ms']:.2f}"
+                max_s = f"{sp['max_ms']:.2f}"
+            else:
+                fps_s = low_s = p50_s = p95_s = p99_s = max_s = "N/A"
+            lines.append(
+                f"| `{sp_key}` | {sp_n} | {sp.get('share_of_frames_pct', 0.0):.1f}% | "
+                f"{sp.get('duration_s', 0.0):.3f} | {fps_s} | {low_s} | {p50_s} | {p95_s} | {p99_s} | {max_s} | "
+                f"{sp.get('gt_16_67ms', 0)} | {sp.get('gt_33_33ms', 0)} |"
+            )
 
     # RenderPass GMEM vs SYSMEM summary section
     ov_rp = ov.get("render_pass_stats", {})
@@ -4958,6 +5682,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Optional benchmark manifest JSON path (used for foreground Settings verification and run metadata)",
     )
     ap.add_argument(
+        "--evidence-root",
+        type=Path,
+        default=None,
+        help="Optional root directory used to resolve relative foreground_settings evidence JSON paths",
+    )
+    ap.add_argument(
         "--require-settings-foreground",
         action="store_true",
         default=False,
@@ -4974,7 +5704,9 @@ def main(argv: list[str] | None = None) -> int:
         ap.error("input .prf1 trace path is required unless --self-test is passed")
 
     manifest_data: dict[str, Any] | None = None
+    manifest_dir: Path | None = None
     if args.manifest is not None:
+        manifest_dir = args.manifest.resolve().parent
         manifest_data = json.loads(args.manifest.read_text(encoding="utf-8"))
 
     raw = args.input.read_bytes()
@@ -4987,6 +5719,8 @@ def main(argv: list[str] | None = None) -> int:
         min_frames=args.min_frames,
         allow_diagnostic_frame_source=args.allow_diagnostic_frame_source,
         manifest=manifest_data,
+        manifest_dir=manifest_dir,
+        evidence_root=args.evidence_root,
         require_settings_foreground=args.require_settings_foreground,
         build_perfetto=(args.perfetto_out is not None),
     )
