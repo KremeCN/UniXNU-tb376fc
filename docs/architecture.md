@@ -56,8 +56,9 @@ During early XNU bring-up:
      - Storage extent manifests (`shngext1`, `shngdat1`, `shngfw01`) ->
        `__DATA_CONST,__const`.
    - Hard link-time gates verify `0` undefined symbols, `__DATA < 0x1e8000`
-     (actual `0x1e0000`), and `__TEXT_EXEC + __KLD <= 0xb90000` (with >300 KiB
-     headroom below the `24A446` fileset ceiling).
+     (actual `0x1dc000`, `48 KiB` headroom), and `__TEXT_EXEC + __KLD <= 0xb90000`
+     (actual `0xb58000`, `0x38000` / `224 KiB` headroom below the `24A446`
+     fileset ceiling).
 
 3. **Late `OSMetaClass` Registration (`drivers/common/Tb376fcLateRegistration.cpp`)**:
    - All TB376FC C++ kernel drivers are stripped of `__DATA,__mod_init_func`

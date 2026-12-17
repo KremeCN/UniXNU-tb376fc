@@ -236,7 +236,7 @@ python3 -B tools/perf/compare_ab_runs.py \
 
 | Gate | Enforced By | Requirement |
 |---|---|---|
-| Host unit tests | `tools/test.py` | 85/85 PASS (64 ASan+UBSan suites, 11 header checks, 10 hygiene/pack/codesign/guard/metallib/VPU-pack/trace-tooling checks, including `usb_perf_client`, `compare_ab_runs` & `test_perf_tools`) |
+| Host unit tests | `tools/test.py` | 86/86 PASS (65 ASan+UBSan suites, 11 header checks, 10 hygiene/pack/codesign/guard/metallib/VPU-pack/trace-tooling checks, including `usb_perf_client`, `compare_ab_runs` & `test_perf_tools`) |
 | Repository hygiene | `tools/check_hygiene.py` | 0 binary blobs, 0 privacy/path/serial leaks, 0 non-release tag filenames |
 | Kernel safety | `tools/build.py` | 0 FP/SIMD, 0 `dc zva`, 0 stack-chk, 0 `__mod_init_func`, `-Wall -Wextra -Werror` |
 | GPU KMD WC safety | `tools/pack.py` | 0 `_bzero`/`_memset`/`_memcpy`/`_memmove`/`_bcopy` imports in `libtb376fc_gpu_kmd.a` |
