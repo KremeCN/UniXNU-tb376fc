@@ -340,12 +340,17 @@ tu_cc_opt_elide_undef_ccu_clean(bool cc_opt_enabled, bool gmem)
 #define TU_CC_OPT_PRIOR_TABLE_MASK             (TU_CC_OPT_PRIOR_TABLE_SIZE - 1u)
 #define TU_CC_OPT_STEADY_MIN_SAMPLES           UINT32_C(8)
 #define TU_CC_OPT_STEADY_STRIDE                UINT32_C(16)
-#define TU_CC_OPT_STEADY_LINEAR_SYSMEM_STRIDE  UINT32_C(4)
+#define TU_CC_OPT_STEADY_LINEAR_STRIDE         UINT32_C(4)
+#define TU_CC_OPT_STEADY_LINEAR_SYSMEM_STRIDE  TU_CC_OPT_STEADY_LINEAR_STRIDE
 #define TU_CC_OPT_STEADY_LINEAR_MIN_DRAWS      UINT32_C(5)
 #define TU_CC_OPT_STEADY_MARGIN_NUM            UINT64_C(2)
 #define TU_CC_OPT_STEADY_DRIFT_PCT             UINT32_C(25)
+#define TU_CC_OPT_STEADY_REGIME_SHIFT_PCT      UINT32_C(40)
+#define TU_CC_OPT_STEADY_IDLE_BREAKOUT_NS      UINT64_C(500000000)
+#define TU_CC_OPT_STEADY_FAST_ADAPT_SAMPLES    UINT8_C(4)
 #define TU_CC_OPT_LINEAR_SCANOUT_MIN_PIXELS    UINT64_C(1000000)
 #define TU_CC_OPT_LINEAR_SCANOUT_KEY_DOMAIN    UINT64_C(0xD1B54A32D192ED03)
+#define TU_CC_OPT_ATT0_FLAG_SMALL_SCISSOR      UINT32_C(1u << 5)
 
 struct tu_cc_opt_rp_signature {
    uint32_t width;
@@ -353,24 +358,65 @@ struct tu_cc_opt_rp_signature {
    uint32_t layers;
    uint32_t attachment_count;
    uint32_t att0_format;
-   uint32_t att0_flags;       /* bit0=load, bit1=clear, bit2=store, bit3=stencil_load, bit4=stencil_store */
-   uint32_t draw_bucket;      /* coarse draw-count bucket */
+   uint32_t att0_flags;       /* bit0=load, bit1=clear, bit2=store, bit3=stencil_load, bit4=stencil_store, bit5=small_scissor */
+   uint32_t draw_bucket;      /* draw-count bucket (fine-grained for 5..15 draws) */
    uint32_t fs_hash;          /* heaviest fragment shader hash (tu_hash32), 0 if none */
    uint32_t draw_bw_bucket;   /* coarse mean drawcall bandwidth-per-sample bucket */
 };
 
+/* Fine-grained draw-count bucketing for 5..15 draws (5..6 / 7..9 / 10..11 /
+ * 12..15 / 16..23 / 24..63 / 64+) so sparse low-coverage overlays (e.g. d=7
+ * or d=12) never share linear scanout rp_history with full-screen passes
+ * (e.g. d=6 or d=10) while keeping minor swapchain draw jitter unified.
+ */
 static inline uint32_t
 tu_cc_opt_draw_bucket(uint32_t drawcall_count)
 {
    if (drawcall_count < 5u)
       return 0u;
-   if (drawcall_count < 10u)
+   if (drawcall_count < 7u)
       return 1u;
-   if (drawcall_count < 24u)
+   if (drawcall_count < 10u)
       return 2u;
-   if (drawcall_count < 64u)
+   if (drawcall_count < 12u)
       return 3u;
-   return 4u;
+   if (drawcall_count < 16u)
+      return 4u;
+   if (drawcall_count < 24u)
+      return 5u;
+   if (drawcall_count < 64u)
+      return 6u;
+   return 7u;
+}
+
+/* Return true iff a valid, non-invalidated draw scissor union covers strictly
+ * less than 25% of the render area (e.g. tiny status-bar / corner / indicator
+ * overlays). Mixed into att0_flags (TU_CC_OPT_ATT0_FLAG_SMALL_SCISSOR) so tiny
+ * sparse passes never pollute full-screen passes sharing the same shader and
+ * draw bucket.
+ */
+static inline bool
+tu_cc_opt_scissor_is_small_coverage(uint8_t tb_scissor_flags,
+                                    uint32_t ra_x1, uint32_t ra_y1,
+                                    uint32_t ra_w, uint32_t ra_h,
+                                    uint32_t sc_min_x, uint32_t sc_min_y,
+                                    uint32_t sc_max_x, uint32_t sc_max_y)
+{
+   if ((tb_scissor_flags & UINT8_C(1)) != 0u ||
+       (tb_scissor_flags & UINT8_C(2)) == 0u ||
+       ra_w == 0u || ra_h == 0u)
+      return false;
+   const uint64_t ra_x2 = (uint64_t)ra_x1 + (uint64_t)ra_w;
+   const uint64_t ra_y2 = (uint64_t)ra_y1 + (uint64_t)ra_h;
+   const uint64_t ix1 = ((uint64_t)sc_min_x > (uint64_t)ra_x1) ? (uint64_t)sc_min_x : (uint64_t)ra_x1;
+   const uint64_t iy1 = ((uint64_t)sc_min_y > (uint64_t)ra_y1) ? (uint64_t)sc_min_y : (uint64_t)ra_y1;
+   const uint64_t ix2 = ((uint64_t)sc_max_x < ra_x2) ? (uint64_t)sc_max_x : ra_x2;
+   const uint64_t iy2 = ((uint64_t)sc_max_y < ra_y2) ? (uint64_t)sc_max_y : ra_y2;
+   if (ix1 >= ix2 || iy1 >= iy2)
+      return true;
+   const uint64_t sc_area = (ix2 - ix1) * (iy2 - iy1);
+   const uint64_t ra_area = (uint64_t)ra_w * (uint64_t)ra_h;
+   return sc_area < (ra_area >> 2);
 }
 
 /* Coarse bucket for mean per-sample draw bandwidth (bytes/sample) so opaque
@@ -575,7 +621,9 @@ struct tu_cc_opt_steady_state {
    uint32_t skip_counter;
    uint8_t  last_decision_decisive;
    uint8_t  last_mode_sysmem;
-   uint8_t  _pad[2];
+   uint8_t  fast_adapt_remaining;
+   uint8_t  last_is_large_linear;
+   uint64_t last_eval_ts_ns;
 };
 
 static inline bool
@@ -602,11 +650,47 @@ tu_cc_opt_drawcount_stable(uint32_t prev_draws, uint32_t cur_draws)
           ((uint64_t)prev_draws * (uint64_t)TU_CC_OPT_STEADY_DRIFT_PCT);
 }
 
+/* Return true iff an observed real sample count diverges strictly beyond
+ * TU_CC_OPT_STEADY_REGIME_SHIFT_PCT (40%) from the tracked EMA mean,
+ * indicating a coverage regime shift (e.g. full-screen swipe settling into a
+ * sparse overlay or vice versa). Uses overflow-safe 64-bit integer math.
+ */
+static inline bool
+tu_cc_opt_sample_regime_shifted(uint64_t prev_mean_samples,
+                                uint64_t new_samples)
+{
+   if (prev_mean_samples == 0u)
+      return false;
+   const uint64_t diff = (new_samples >= prev_mean_samples)
+      ? (new_samples - prev_mean_samples)
+      : (prev_mean_samples - new_samples);
+   /* diff / prev_mean > 40 / 100 <=> diff * 5 > prev_mean * 2. */
+   if (diff > (UINT64_MAX / UINT64_C(5)))
+      return true;
+   if (prev_mean_samples > (UINT64_MAX / UINT64_C(2)))
+      return (diff / UINT64_C(2)) > (prev_mean_samples / UINT64_C(5));
+   return (diff * UINT64_C(5)) > (prev_mean_samples * UINT64_C(2));
+}
+
+/* Return true iff strictly more than TU_CC_OPT_STEADY_IDLE_BREAKOUT_NS
+ * (500 ms) elapsed since the previous evaluation of this rp_history, so the
+ * next invocation breaks out of steady-state sampling immediately.
+ */
+static inline bool
+tu_cc_opt_steady_idle_gap_exceeded(uint64_t prev_eval_ts_ns,
+                                   uint64_t now_ts_ns)
+{
+   return prev_eval_ts_ns != 0u &&
+          now_ts_ns > prev_eval_ts_ns &&
+          (now_ts_ns - prev_eval_ts_ns) > TU_CC_OPT_STEADY_IDLE_BREAKOUT_NS;
+}
+
 /* Return the steady-state ZPASS_DONE sampling stride for this render pass.
- * Large (>= 1M px) uncompressed linear non-UBWC passes currently in SYSMEM
- * with >= 5 draws use a tighter stride (4 instead of 16) so rapid low-to-high
- * coverage ramps are detected within 3-4 frames without adding any ZPASS_DONE
- * overhead to small passes, UBWC passes, sparse <5-draw passes, or GMEM passes.
+ * Large (>= 1M px) uncompressed linear non-UBWC passes with >= 5 draws use a
+ * symmetric tight stride (4 instead of 16) in BOTH GMEM and SYSMEM so rapid
+ * coverage ramps and cooldowns are detected within <= 4 frames without adding
+ * ZPASS_DONE overhead to small passes, UBWC/tiled passes, or sparse <5-draw
+ * passes.
  */
 static inline uint32_t
 tu_cc_opt_steady_effective_stride(const struct tu_cc_opt_steady_state *st,
@@ -615,9 +699,8 @@ tu_cc_opt_steady_effective_stride(const struct tu_cc_opt_steady_state *st,
 {
    if (st &&
        is_large_linear_non_ubwc &&
-       st->last_mode_sysmem != 0u &&
        cur_drawcall_count >= TU_CC_OPT_STEADY_LINEAR_MIN_DRAWS) {
-      return TU_CC_OPT_STEADY_LINEAR_SYSMEM_STRIDE;
+      return TU_CC_OPT_STEADY_LINEAR_STRIDE;
    }
    return TU_CC_OPT_STEADY_STRIDE;
 }
@@ -626,20 +709,38 @@ tu_cc_opt_steady_effective_stride(const struct tu_cc_opt_steady_state *st,
  * and a trailing submit fence IB) for this render pass invocation.
  * Returns true when GPU sampling should run; false when steady-state sampling
  * can be skipped cleanly (re-sampling 1 in every effective stride frames, or
- * immediately upon draw-count drift / non-decisive margin).
+ * immediately upon >500 ms idle gap, active fast-adapt regime shift, draw-count
+ * drift, or non-decisive bandwidth margin).
  */
 static inline bool
-tu_cc_opt_steady_should_sample_for_pass(struct tu_cc_opt_steady_state *st,
-                                        bool cc_opt_enabled,
-                                        bool bandwidth_algo_only,
-                                        bool preempt_optimize_enabled,
-                                        uint32_t cur_drawcall_count,
-                                        bool is_large_linear_non_ubwc)
+tu_cc_opt_steady_should_sample_for_pass_at(struct tu_cc_opt_steady_state *st,
+                                           bool cc_opt_enabled,
+                                           bool bandwidth_algo_only,
+                                           bool preempt_optimize_enabled,
+                                           uint32_t cur_drawcall_count,
+                                           bool is_large_linear_non_ubwc,
+                                           uint64_t now_ts_ns)
 {
    if (!st || !cc_opt_enabled || !bandwidth_algo_only || preempt_optimize_enabled)
       return true;
 
-   if (st->real_sample_count < TU_CC_OPT_STEADY_MIN_SAMPLES ||
+   st->last_is_large_linear = is_large_linear_non_ubwc ? UINT8_C(1) : UINT8_C(0);
+
+   const bool idle_breakout =
+      is_large_linear_non_ubwc &&
+      (now_ts_ns != 0u) &&
+      tu_cc_opt_steady_idle_gap_exceeded(st->last_eval_ts_ns, now_ts_ns);
+   if (now_ts_ns != 0u)
+      st->last_eval_ts_ns = now_ts_ns;
+
+   if (idle_breakout) {
+      st->skip_counter = 0u;
+      st->fast_adapt_remaining = TU_CC_OPT_STEADY_FAST_ADAPT_SAMPLES;
+      return true;
+   }
+
+   if ((is_large_linear_non_ubwc && st->fast_adapt_remaining > 0u) ||
+       st->real_sample_count < TU_CC_OPT_STEADY_MIN_SAMPLES ||
        st->last_decision_decisive == 0u ||
        !tu_cc_opt_drawcount_stable(st->last_drawcall_count, cur_drawcall_count)) {
       st->skip_counter = 0u;
@@ -657,15 +758,59 @@ tu_cc_opt_steady_should_sample_for_pass(struct tu_cc_opt_steady_state *st,
 }
 
 static inline bool
+tu_cc_opt_steady_should_sample_for_pass(struct tu_cc_opt_steady_state *st,
+                                        bool cc_opt_enabled,
+                                        bool bandwidth_algo_only,
+                                        bool preempt_optimize_enabled,
+                                        uint32_t cur_drawcall_count,
+                                        bool is_large_linear_non_ubwc)
+{
+   return tu_cc_opt_steady_should_sample_for_pass_at(
+      st, cc_opt_enabled, bandwidth_algo_only, preempt_optimize_enabled,
+      cur_drawcall_count, is_large_linear_non_ubwc, UINT64_C(0));
+}
+
+static inline bool
 tu_cc_opt_steady_should_sample(struct tu_cc_opt_steady_state *st,
                                bool cc_opt_enabled,
                                bool bandwidth_algo_only,
                                bool preempt_optimize_enabled,
                                uint32_t cur_drawcall_count)
 {
-   return tu_cc_opt_steady_should_sample_for_pass(
+   return tu_cc_opt_steady_should_sample_for_pass_at(
       st, cc_opt_enabled, bandwidth_algo_only, preempt_optimize_enabled,
-      cur_drawcall_count, false);
+      cur_drawcall_count, false, UINT64_C(0));
+}
+
+/* Record arrival of a real GPU ZPASS_DONE sample. Returns true when fast EMA
+ * adaptation (alpha = 0.5 instead of 0.1) should be applied for this sample:
+ * either a >40% regime shift just occurred (which also resets skip_counter = 0
+ * and arms TU_CC_OPT_STEADY_FAST_ADAPT_SAMPLES consecutive stride-1 samples),
+ * or an active idle-gap / regime-shift breakout still has remaining fast-adapt
+ * samples.
+ */
+static inline bool
+tu_cc_opt_steady_note_real_sample_ex(struct tu_cc_opt_steady_state *st,
+                                     bool cc_opt_enabled,
+                                     uint64_t prev_mean_samples,
+                                     uint64_t new_samples)
+{
+   if (!st)
+      return false;
+   if (st->real_sample_count < UINT32_MAX)
+      st->real_sample_count++;
+   if (!cc_opt_enabled || st->last_is_large_linear == 0u)
+      return false;
+   if (tu_cc_opt_sample_regime_shifted(prev_mean_samples, new_samples)) {
+      st->skip_counter = 0u;
+      st->fast_adapt_remaining = TU_CC_OPT_STEADY_FAST_ADAPT_SAMPLES;
+      return true;
+   }
+   if (st->fast_adapt_remaining > 0u) {
+      st->fast_adapt_remaining--;
+      return true;
+   }
+   return false;
 }
 
 static inline void

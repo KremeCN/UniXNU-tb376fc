@@ -1,8 +1,8 @@
 diff --git a/src/freedreno/vulkan/tu_autotune.cc b/src/freedreno/vulkan/tu_autotune.cc
-index a63dd8d..2313eda 100644
+index a63dd8d..214873f 100644
 --- a/src/freedreno/vulkan/tu_autotune.cc
 +++ b/src/freedreno/vulkan/tu_autotune.cc
-@@ -20,10 +20,106 @@
+@@ -20,10 +20,119 @@
  #include "tu_cmd_buffer.h"
  #include "tu_cs.h"
  #include "tu_device.h"
@@ -83,6 +83,19 @@ index a63dd8d..2313eda 100644
 +         (att0->load_stencil ? 8u : 0u) |
 +         (att0->store_stencil ? 16u : 0u);
 +   }
++   if (cmd_state && !cmd_state->per_layer_render_area && rp_state &&
++       cmd_state->render_areas[0].offset.x >= 0 &&
++       cmd_state->render_areas[0].offset.y >= 0 &&
++       tu_cc_opt_scissor_is_small_coverage(
++          rp_state->tb_scissor_flags,
++          (uint32_t)cmd_state->render_areas[0].offset.x,
++          (uint32_t)cmd_state->render_areas[0].offset.y,
++          cmd_state->render_areas[0].extent.width,
++          cmd_state->render_areas[0].extent.height,
++          rp_state->tb_sc_min_x, rp_state->tb_sc_min_y,
++          rp_state->tb_sc_max_x, rp_state->tb_sc_max_y)) {
++      sig.att0_flags |= TU_CC_OPT_ATT0_FLAG_SMALL_SCISSOR;
++   }
 +   const uint32_t draws = rp_state ? rp_state->drawcall_count : 0u;
 +   const uint32_t mean_bw =
 +      (rp_state && draws > 0u) ? (rp_state->drawcall_bandwidth_per_sample_sum / draws) : 0u;
@@ -109,7 +122,26 @@ index a63dd8d..2313eda 100644
  static uint32_t
  tu_autotune_effective_tiles(const struct tu_cmd_state *cmd_state,
                              const struct tu_render_pass *pass,
-@@ -1048,6 +1144,7 @@ struct tu_autotune::rp_history {
+@@ -961,12 +1070,17 @@ template <typename T = double> class exponential_average {
+    }
+ 
+    void add(T value) noexcept
++   {
++      add_with_alpha(value, alpha);
++   }
++
++   void add_with_alpha(T value, double custom_alpha) noexcept
+    {
+       double v = static_cast<double>(value);
+       double current = average.load(std::memory_order_relaxed);
+       double new_avg;
+       do {
+-         new_avg = std::isnan(current) ? v : (1.0 - alpha) * current + alpha * v;
++         new_avg = std::isnan(current) ? v : (1.0 - custom_alpha) * current + custom_alpha * v;
+       } while (!average.compare_exchange_weak(current, new_avg, std::memory_order_relaxed, std::memory_order_relaxed));
+    }
+ 
+@@ -1048,6 +1162,7 @@ struct tu_autotune::rp_history {
  
     std::atomic<uint32_t> refcount = 0; /* Reference count to prevent deletion when active. */
     std::atomic<uint64_t> last_use_ts;  /* Last time the reference count was updated, in monotonic nanoseconds. */
@@ -117,7 +149,7 @@ index a63dd8d..2313eda 100644
  
     rp_history(uint64_t hash): hash(hash), last_use_ts(os_time_get_nano()), profiled(hash)
     {
-@@ -1057,11 +1154,35 @@ struct tu_autotune::rp_history {
+@@ -1057,11 +1172,44 @@ struct tu_autotune::rp_history {
     struct bandwidth_algo {
      private:
        exponential_average<uint32_t> mean_samples_passed;
@@ -127,21 +159,31 @@ index a63dd8d..2313eda 100644
      public:
        void update(uint32_t samples)
        {
-          mean_samples_passed.add(samples);
-+         std::scoped_lock lock(steady_mtx);
-+         tu_cc_opt_steady_note_real_sample(&steady);
+-         mean_samples_passed.add(samples);
++         const uint64_t prev_mean = mean_samples_passed.get();
++         bool fast_adapt = false;
++         {
++            std::scoped_lock lock(steady_mtx);
++            fast_adapt = tu_cc_opt_steady_note_real_sample_ex(
++               &steady, tu_cc_opt_enabled(), prev_mean, samples);
++         }
++         if (fast_adapt)
++            mean_samples_passed.add_with_alpha(samples, 0.5);
++         else
++            mean_samples_passed.add(samples);
 +      }
 +
 +      bool should_sample(bool cc_opt_en,
 +                         bool bw_only,
 +                         bool preempt_opt,
 +                         uint32_t drawcall_count,
-+                         bool is_large_linear_non_ubwc)
++                         bool is_large_linear_non_ubwc,
++                         uint64_t now_ts_ns)
 +      {
 +         std::scoped_lock lock(steady_mtx);
-+         return tu_cc_opt_steady_should_sample_for_pass(
++         return tu_cc_opt_steady_should_sample_for_pass_at(
 +            &steady, cc_opt_en, bw_only, preempt_opt, drawcall_count,
-+            is_large_linear_non_ubwc);
++            is_large_linear_non_ubwc, now_ts_ns);
 +      }
 +
 +      void note_decision(uint32_t drawcall_count,
@@ -153,7 +195,7 @@ index a63dd8d..2313eda 100644
        }
  
        render_mode get_optimal_mode(rp_history &history,
-@@ -1086,8 +1207,18 @@ struct tu_autotune::rp_history {
+@@ -1086,8 +1234,18 @@ struct tu_autotune::rp_history {
           uint64_t gmem_bandwidth = (uint64_t) pass->gmem_bandwidth_per_pixel * pass_pixel_count;
  
           uint64_t total_draw_call_bandwidth = 0;
@@ -174,7 +216,7 @@ index a63dd8d..2313eda 100644
              /* The total draw call bandwidth is estimated as the average samples (collected via tracking samples passed
               * within the CS) multiplied by the drawcall bandwidth per sample, divided by the amount of draw calls.
               *
-@@ -1131,6 +1262,7 @@ struct tu_autotune::rp_history {
+@@ -1131,6 +1289,7 @@ struct tu_autotune::rp_history {
              select_sysmem = sysmem_bandwidth <= gmem_bandwidth;
           }
           render_mode mode = select_sysmem ? render_mode::SYSMEM : render_mode::GMEM;
@@ -182,7 +224,7 @@ index a63dd8d..2313eda 100644
  
           UNUSED const VkExtent2D &extent = cmd_state->render_areas[0].extent;
           at_log_bandwidth_h(
-@@ -1403,8 +1535,15 @@ struct tu_autotune::rp_history {
+@@ -1403,8 +1562,15 @@ struct tu_autotune::rp_history {
        config_t entry_config = entry.config;
        config_t at_config = at.active_config.load();
  
@@ -200,7 +242,7 @@ index a63dd8d..2313eda 100644
        if (entry_config.test(metric_flag::TS)) {
           if (entry.sysmem) {
              uint64_t rp_duration = entry.get_rp_duration();
-@@ -1963,11 +2102,52 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
+@@ -1963,11 +2129,52 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
        return *early_return_mode;
     }
  
@@ -255,7 +297,7 @@ index a63dd8d..2313eda 100644
  
     rp_history &history = *find_or_create_rp_history(key);
     if (config.test(mod_flag::PREEMPT_OPTIMIZE)) {
-@@ -1989,7 +2169,24 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
+@@ -1989,7 +2196,26 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
           history.preempt_optimize.mark_as_latency_sensitive();
        }
     }
@@ -269,10 +311,12 @@ index a63dd8d..2313eda 100644
 +      !config.is_enabled(algorithm::PROFILED_IMM) &&
 +      !config.test(mod_flag::PREEMPT_OPTIMIZE) &&
 +      !early_return_mode.has_value();
++   const uint64_t now_ts_ns = history.last_use_ts.load(std::memory_order_relaxed);
 +   if (history.bandwidth.should_sample(tu_cc_opt_enabled(), bw_only,
 +                                       config.test(mod_flag::PREEMPT_OPTIMIZE),
 +                                       rp_state->drawcall_count,
-+                                       is_large_linear_non_ubwc)) {
++                                       is_large_linear_non_ubwc,
++                                       now_ts_ns)) {
 +      *rp_ctx = cb_ctx.attach_rp_entry(device, history, config, rp_state->drawcall_count);
 +   } else {
 +      *rp_ctx = nullptr;
@@ -283,10 +327,10 @@ index a63dd8d..2313eda 100644
        /* Try to mitigate the risk of high preemption latency by always using GMEM, which should break up any larger
 diff --git a/src/freedreno/vulkan/tu_cc_opt_policy.h b/src/freedreno/vulkan/tu_cc_opt_policy.h
 new file mode 100644
-index 0000000..fb0d2c0
+index 0000000..156277e
 --- /dev/null
 +++ b/src/freedreno/vulkan/tu_cc_opt_policy.h
-@@ -0,0 +1,825 @@
+@@ -0,0 +1,970 @@
 +/*
 + * Copyright (c) 2026 KremeCN and UniXNU-tb376fc Contributors
 + * SPDX-License-Identifier: MIT
@@ -629,12 +673,17 @@ index 0000000..fb0d2c0
 +#define TU_CC_OPT_PRIOR_TABLE_MASK             (TU_CC_OPT_PRIOR_TABLE_SIZE - 1u)
 +#define TU_CC_OPT_STEADY_MIN_SAMPLES           UINT32_C(8)
 +#define TU_CC_OPT_STEADY_STRIDE                UINT32_C(16)
-+#define TU_CC_OPT_STEADY_LINEAR_SYSMEM_STRIDE  UINT32_C(4)
++#define TU_CC_OPT_STEADY_LINEAR_STRIDE         UINT32_C(4)
++#define TU_CC_OPT_STEADY_LINEAR_SYSMEM_STRIDE  TU_CC_OPT_STEADY_LINEAR_STRIDE
 +#define TU_CC_OPT_STEADY_LINEAR_MIN_DRAWS      UINT32_C(5)
 +#define TU_CC_OPT_STEADY_MARGIN_NUM            UINT64_C(2)
 +#define TU_CC_OPT_STEADY_DRIFT_PCT             UINT32_C(25)
++#define TU_CC_OPT_STEADY_REGIME_SHIFT_PCT      UINT32_C(40)
++#define TU_CC_OPT_STEADY_IDLE_BREAKOUT_NS      UINT64_C(500000000)
++#define TU_CC_OPT_STEADY_FAST_ADAPT_SAMPLES    UINT8_C(4)
 +#define TU_CC_OPT_LINEAR_SCANOUT_MIN_PIXELS    UINT64_C(1000000)
 +#define TU_CC_OPT_LINEAR_SCANOUT_KEY_DOMAIN    UINT64_C(0xD1B54A32D192ED03)
++#define TU_CC_OPT_ATT0_FLAG_SMALL_SCISSOR      UINT32_C(1u << 5)
 +
 +struct tu_cc_opt_rp_signature {
 +   uint32_t width;
@@ -642,24 +691,65 @@ index 0000000..fb0d2c0
 +   uint32_t layers;
 +   uint32_t attachment_count;
 +   uint32_t att0_format;
-+   uint32_t att0_flags;       /* bit0=load, bit1=clear, bit2=store, bit3=stencil_load, bit4=stencil_store */
-+   uint32_t draw_bucket;      /* coarse draw-count bucket */
++   uint32_t att0_flags;       /* bit0=load, bit1=clear, bit2=store, bit3=stencil_load, bit4=stencil_store, bit5=small_scissor */
++   uint32_t draw_bucket;      /* draw-count bucket (fine-grained for 5..15 draws) */
 +   uint32_t fs_hash;          /* heaviest fragment shader hash (tu_hash32), 0 if none */
 +   uint32_t draw_bw_bucket;   /* coarse mean drawcall bandwidth-per-sample bucket */
 +};
 +
++/* Fine-grained draw-count bucketing for 5..15 draws (5..6 / 7..9 / 10..11 /
++ * 12..15 / 16..23 / 24..63 / 64+) so sparse low-coverage overlays (e.g. d=7
++ * or d=12) never share linear scanout rp_history with full-screen passes
++ * (e.g. d=6 or d=10) while keeping minor swapchain draw jitter unified.
++ */
 +static inline uint32_t
 +tu_cc_opt_draw_bucket(uint32_t drawcall_count)
 +{
 +   if (drawcall_count < 5u)
 +      return 0u;
-+   if (drawcall_count < 10u)
++   if (drawcall_count < 7u)
 +      return 1u;
-+   if (drawcall_count < 24u)
++   if (drawcall_count < 10u)
 +      return 2u;
-+   if (drawcall_count < 64u)
++   if (drawcall_count < 12u)
 +      return 3u;
-+   return 4u;
++   if (drawcall_count < 16u)
++      return 4u;
++   if (drawcall_count < 24u)
++      return 5u;
++   if (drawcall_count < 64u)
++      return 6u;
++   return 7u;
++}
++
++/* Return true iff a valid, non-invalidated draw scissor union covers strictly
++ * less than 25% of the render area (e.g. tiny status-bar / corner / indicator
++ * overlays). Mixed into att0_flags (TU_CC_OPT_ATT0_FLAG_SMALL_SCISSOR) so tiny
++ * sparse passes never pollute full-screen passes sharing the same shader and
++ * draw bucket.
++ */
++static inline bool
++tu_cc_opt_scissor_is_small_coverage(uint8_t tb_scissor_flags,
++                                    uint32_t ra_x1, uint32_t ra_y1,
++                                    uint32_t ra_w, uint32_t ra_h,
++                                    uint32_t sc_min_x, uint32_t sc_min_y,
++                                    uint32_t sc_max_x, uint32_t sc_max_y)
++{
++   if ((tb_scissor_flags & UINT8_C(1)) != 0u ||
++       (tb_scissor_flags & UINT8_C(2)) == 0u ||
++       ra_w == 0u || ra_h == 0u)
++      return false;
++   const uint64_t ra_x2 = (uint64_t)ra_x1 + (uint64_t)ra_w;
++   const uint64_t ra_y2 = (uint64_t)ra_y1 + (uint64_t)ra_h;
++   const uint64_t ix1 = ((uint64_t)sc_min_x > (uint64_t)ra_x1) ? (uint64_t)sc_min_x : (uint64_t)ra_x1;
++   const uint64_t iy1 = ((uint64_t)sc_min_y > (uint64_t)ra_y1) ? (uint64_t)sc_min_y : (uint64_t)ra_y1;
++   const uint64_t ix2 = ((uint64_t)sc_max_x < ra_x2) ? (uint64_t)sc_max_x : ra_x2;
++   const uint64_t iy2 = ((uint64_t)sc_max_y < ra_y2) ? (uint64_t)sc_max_y : ra_y2;
++   if (ix1 >= ix2 || iy1 >= iy2)
++      return true;
++   const uint64_t sc_area = (ix2 - ix1) * (iy2 - iy1);
++   const uint64_t ra_area = (uint64_t)ra_w * (uint64_t)ra_h;
++   return sc_area < (ra_area >> 2);
 +}
 +
 +/* Coarse bucket for mean per-sample draw bandwidth (bytes/sample) so opaque
@@ -864,7 +954,9 @@ index 0000000..fb0d2c0
 +   uint32_t skip_counter;
 +   uint8_t  last_decision_decisive;
 +   uint8_t  last_mode_sysmem;
-+   uint8_t  _pad[2];
++   uint8_t  fast_adapt_remaining;
++   uint8_t  last_is_large_linear;
++   uint64_t last_eval_ts_ns;
 +};
 +
 +static inline bool
@@ -891,11 +983,47 @@ index 0000000..fb0d2c0
 +          ((uint64_t)prev_draws * (uint64_t)TU_CC_OPT_STEADY_DRIFT_PCT);
 +}
 +
++/* Return true iff an observed real sample count diverges strictly beyond
++ * TU_CC_OPT_STEADY_REGIME_SHIFT_PCT (40%) from the tracked EMA mean,
++ * indicating a coverage regime shift (e.g. full-screen swipe settling into a
++ * sparse overlay or vice versa). Uses overflow-safe 64-bit integer math.
++ */
++static inline bool
++tu_cc_opt_sample_regime_shifted(uint64_t prev_mean_samples,
++                                uint64_t new_samples)
++{
++   if (prev_mean_samples == 0u)
++      return false;
++   const uint64_t diff = (new_samples >= prev_mean_samples)
++      ? (new_samples - prev_mean_samples)
++      : (prev_mean_samples - new_samples);
++   /* diff / prev_mean > 40 / 100 <=> diff * 5 > prev_mean * 2. */
++   if (diff > (UINT64_MAX / UINT64_C(5)))
++      return true;
++   if (prev_mean_samples > (UINT64_MAX / UINT64_C(2)))
++      return (diff / UINT64_C(2)) > (prev_mean_samples / UINT64_C(5));
++   return (diff * UINT64_C(5)) > (prev_mean_samples * UINT64_C(2));
++}
++
++/* Return true iff strictly more than TU_CC_OPT_STEADY_IDLE_BREAKOUT_NS
++ * (500 ms) elapsed since the previous evaluation of this rp_history, so the
++ * next invocation breaks out of steady-state sampling immediately.
++ */
++static inline bool
++tu_cc_opt_steady_idle_gap_exceeded(uint64_t prev_eval_ts_ns,
++                                   uint64_t now_ts_ns)
++{
++   return prev_eval_ts_ns != 0u &&
++          now_ts_ns > prev_eval_ts_ns &&
++          (now_ts_ns - prev_eval_ts_ns) > TU_CC_OPT_STEADY_IDLE_BREAKOUT_NS;
++}
++
 +/* Return the steady-state ZPASS_DONE sampling stride for this render pass.
-+ * Large (>= 1M px) uncompressed linear non-UBWC passes currently in SYSMEM
-+ * with >= 5 draws use a tighter stride (4 instead of 16) so rapid low-to-high
-+ * coverage ramps are detected within 3-4 frames without adding any ZPASS_DONE
-+ * overhead to small passes, UBWC passes, sparse <5-draw passes, or GMEM passes.
++ * Large (>= 1M px) uncompressed linear non-UBWC passes with >= 5 draws use a
++ * symmetric tight stride (4 instead of 16) in BOTH GMEM and SYSMEM so rapid
++ * coverage ramps and cooldowns are detected within <= 4 frames without adding
++ * ZPASS_DONE overhead to small passes, UBWC/tiled passes, or sparse <5-draw
++ * passes.
 + */
 +static inline uint32_t
 +tu_cc_opt_steady_effective_stride(const struct tu_cc_opt_steady_state *st,
@@ -904,9 +1032,8 @@ index 0000000..fb0d2c0
 +{
 +   if (st &&
 +       is_large_linear_non_ubwc &&
-+       st->last_mode_sysmem != 0u &&
 +       cur_drawcall_count >= TU_CC_OPT_STEADY_LINEAR_MIN_DRAWS) {
-+      return TU_CC_OPT_STEADY_LINEAR_SYSMEM_STRIDE;
++      return TU_CC_OPT_STEADY_LINEAR_STRIDE;
 +   }
 +   return TU_CC_OPT_STEADY_STRIDE;
 +}
@@ -915,20 +1042,38 @@ index 0000000..fb0d2c0
 + * and a trailing submit fence IB) for this render pass invocation.
 + * Returns true when GPU sampling should run; false when steady-state sampling
 + * can be skipped cleanly (re-sampling 1 in every effective stride frames, or
-+ * immediately upon draw-count drift / non-decisive margin).
++ * immediately upon >500 ms idle gap, active fast-adapt regime shift, draw-count
++ * drift, or non-decisive bandwidth margin).
 + */
 +static inline bool
-+tu_cc_opt_steady_should_sample_for_pass(struct tu_cc_opt_steady_state *st,
-+                                        bool cc_opt_enabled,
-+                                        bool bandwidth_algo_only,
-+                                        bool preempt_optimize_enabled,
-+                                        uint32_t cur_drawcall_count,
-+                                        bool is_large_linear_non_ubwc)
++tu_cc_opt_steady_should_sample_for_pass_at(struct tu_cc_opt_steady_state *st,
++                                           bool cc_opt_enabled,
++                                           bool bandwidth_algo_only,
++                                           bool preempt_optimize_enabled,
++                                           uint32_t cur_drawcall_count,
++                                           bool is_large_linear_non_ubwc,
++                                           uint64_t now_ts_ns)
 +{
 +   if (!st || !cc_opt_enabled || !bandwidth_algo_only || preempt_optimize_enabled)
 +      return true;
 +
-+   if (st->real_sample_count < TU_CC_OPT_STEADY_MIN_SAMPLES ||
++   st->last_is_large_linear = is_large_linear_non_ubwc ? UINT8_C(1) : UINT8_C(0);
++
++   const bool idle_breakout =
++      is_large_linear_non_ubwc &&
++      (now_ts_ns != 0u) &&
++      tu_cc_opt_steady_idle_gap_exceeded(st->last_eval_ts_ns, now_ts_ns);
++   if (now_ts_ns != 0u)
++      st->last_eval_ts_ns = now_ts_ns;
++
++   if (idle_breakout) {
++      st->skip_counter = 0u;
++      st->fast_adapt_remaining = TU_CC_OPT_STEADY_FAST_ADAPT_SAMPLES;
++      return true;
++   }
++
++   if ((is_large_linear_non_ubwc && st->fast_adapt_remaining > 0u) ||
++       st->real_sample_count < TU_CC_OPT_STEADY_MIN_SAMPLES ||
 +       st->last_decision_decisive == 0u ||
 +       !tu_cc_opt_drawcount_stable(st->last_drawcall_count, cur_drawcall_count)) {
 +      st->skip_counter = 0u;
@@ -946,15 +1091,59 @@ index 0000000..fb0d2c0
 +}
 +
 +static inline bool
++tu_cc_opt_steady_should_sample_for_pass(struct tu_cc_opt_steady_state *st,
++                                        bool cc_opt_enabled,
++                                        bool bandwidth_algo_only,
++                                        bool preempt_optimize_enabled,
++                                        uint32_t cur_drawcall_count,
++                                        bool is_large_linear_non_ubwc)
++{
++   return tu_cc_opt_steady_should_sample_for_pass_at(
++      st, cc_opt_enabled, bandwidth_algo_only, preempt_optimize_enabled,
++      cur_drawcall_count, is_large_linear_non_ubwc, UINT64_C(0));
++}
++
++static inline bool
 +tu_cc_opt_steady_should_sample(struct tu_cc_opt_steady_state *st,
 +                               bool cc_opt_enabled,
 +                               bool bandwidth_algo_only,
 +                               bool preempt_optimize_enabled,
 +                               uint32_t cur_drawcall_count)
 +{
-+   return tu_cc_opt_steady_should_sample_for_pass(
++   return tu_cc_opt_steady_should_sample_for_pass_at(
 +      st, cc_opt_enabled, bandwidth_algo_only, preempt_optimize_enabled,
-+      cur_drawcall_count, false);
++      cur_drawcall_count, false, UINT64_C(0));
++}
++
++/* Record arrival of a real GPU ZPASS_DONE sample. Returns true when fast EMA
++ * adaptation (alpha = 0.5 instead of 0.1) should be applied for this sample:
++ * either a >40% regime shift just occurred (which also resets skip_counter = 0
++ * and arms TU_CC_OPT_STEADY_FAST_ADAPT_SAMPLES consecutive stride-1 samples),
++ * or an active idle-gap / regime-shift breakout still has remaining fast-adapt
++ * samples.
++ */
++static inline bool
++tu_cc_opt_steady_note_real_sample_ex(struct tu_cc_opt_steady_state *st,
++                                     bool cc_opt_enabled,
++                                     uint64_t prev_mean_samples,
++                                     uint64_t new_samples)
++{
++   if (!st)
++      return false;
++   if (st->real_sample_count < UINT32_MAX)
++      st->real_sample_count++;
++   if (!cc_opt_enabled || st->last_is_large_linear == 0u)
++      return false;
++   if (tu_cc_opt_sample_regime_shifted(prev_mean_samples, new_samples)) {
++      st->skip_counter = 0u;
++      st->fast_adapt_remaining = TU_CC_OPT_STEADY_FAST_ADAPT_SAMPLES;
++      return true;
++   }
++   if (st->fast_adapt_remaining > 0u) {
++      st->fast_adapt_remaining--;
++      return true;
++   }
++   return false;
 +}
 +
 +static inline void
@@ -1545,7 +1734,7 @@ index dbd7791..5cde12c 100644
  struct tu_vis_stream_patchpoint {
     unsigned render_pass_idx;
 diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
-index fddb52f..93fd949 100644
+index 2985c57..e71f76e 100644
 --- a/src/freedreno/vulkan/tu_device.cc
 +++ b/src/freedreno/vulkan/tu_device.cc
 @@ -33,6 +33,7 @@

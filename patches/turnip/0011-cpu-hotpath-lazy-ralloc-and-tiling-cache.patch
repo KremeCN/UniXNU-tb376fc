@@ -1,17 +1,1727 @@
+diff --git a/src/freedreno/vulkan/tu_autotune.cc b/src/freedreno/vulkan/tu_autotune.cc
+index 4c1c565..76aa4ca 100644
+--- a/src/freedreno/vulkan/tu_autotune.cc
++++ b/src/freedreno/vulkan/tu_autotune.cc
+@@ -2020,6 +2020,19 @@ tu_autotune::cmd_buf_ctx::snapshot_preempt_data(struct tu_cs *cs)
+ void
+ tu_autotune::cmd_buf_ctx::reset(struct tu_autotune &autotune)
+ {
++   const bool want_preempt =
++      autotune.active_config.load().test(mod_flag::PREEMPT_OPTIMIZE);
++   if (tu_autotune_can_reuse_batch(batch != nullptr,
++                                   batch ? batch.use_count() : 0L,
++                                   batch ? batch->active : false,
++                                   batch ? batch->entries.empty() : false,
++                                   batch ? batch->preempt_latency.allocated : false,
++                                   want_preempt)) {
++      if (!batch->all_renderpasses.empty())
++         batch->all_renderpasses.clear();
++      batch->fence = 0;
++      return;
++   }
+    batch = autotune.create_batch();
+ }
+ 
+@@ -2205,6 +2218,13 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
+       return *early_return_mode;
+    }
+ 
++   /* Resolve deferred tiling now that this pass cleared the small-RP / early
++    * SYSMEM fast exits and needs tile geometry for bandwidth estimation. */
++   const struct tu_tiling_config *tiling = tu_cmd_ensure_tiling(cmd_buffer);
++   if (!tiling->possible ||
++       (!tiling->vsc.binning_possible && tiling->vsc.binning_useful))
++      return render_mode::SYSMEM;
++
+    const uint64_t pass_pixels = tu_cc_opt_pass_pixel_count(cmd_state, pass, framebuffer);
+    const bool has_linear_non_ubwc_color =
+       tu_cc_opt_has_linear_non_ubwc_color_att(cmd_state, pass);
+diff --git a/src/freedreno/vulkan/tu_clear_blit.cc b/src/freedreno/vulkan/tu_clear_blit.cc
+index 142f48b..9a451c0 100644
+--- a/src/freedreno/vulkan/tu_clear_blit.cc
++++ b/src/freedreno/vulkan/tu_clear_blit.cc
+@@ -1744,6 +1744,8 @@ r3d_src_gmem(struct tu_cmd_buffer *cmd,
+    tu_note_gmem_side(cmd, iview, 0, iview->image->layout[0].tile_mode == TILE6_LINEAR, false,
+                      iview->view.is_mutable ? iview->view.color_swap : WZYX);
+ 
++   const struct tu_tiling_config *tiling = tu_cmd_ensure_tiling(cmd);
++
+    /* If FDM offset is used, the last row and column extend beyond the
+     * framebuffer but are shifted over when storing. Expand the width and
+     * height to account for that.
+@@ -1752,15 +1754,15 @@ r3d_src_gmem(struct tu_cmd_buffer *cmd,
+       uint32_t width, height;
+ 
+       tu_desc_get_dim<CHIP>(desc, &width, &height);
+-      width += cmd->state.tiling->tile0.width;
+-      height += cmd->state.tiling->tile0.height;
++      width += tiling->tile0.width;
++      height += tiling->tile0.height;
+       tu_desc_set_dim<CHIP>(desc, width, height);
+    }
+ 
+    tu_desc_set_tile_all<CHIP>(desc, false);
+    tu_desc_set_ubwc<CHIP>(desc, 0);
+    tu_desc_set_min_line_offset<CHIP>(desc, 0);
+-   tu_desc_set_tex_line_offset<CHIP>(desc, cmd->state.tiling->tile0.width * cpp);
++   tu_desc_set_tex_line_offset<CHIP>(desc, tiling->tile0.width * cpp);
+    tu_desc_set_array_slice_offset<CHIP>(desc, 0);
+    tu_desc_set_depth<CHIP>(desc, 1);
+ 
+@@ -2066,6 +2068,7 @@ r3d_setup(struct tu_cmd_buffer *cmd,
+                         .color_format = fmt,
+                         .color_sint = util_format_is_pure_sint(dst_format),
+                         .color_uint = util_format_is_pure_uint(dst_format)));
++   cmd->tb_mrt_nonzero_mask |= UINT8_C(1);
+ 
+    tu_cs_emit_regs(cs, A6XX_RB_MRT_CONTROL(0,
+       .component_enable = aspect_write_mask(dst_format, aspect_mask)));
+@@ -6220,12 +6223,13 @@ store_cp_blit(struct tu_cmd_buffer *cmd,
+    uint32_t src_width = dst_iview->vk.extent.width;
+    uint32_t src_height = dst_iview->vk.extent.height;
+ 
++   const struct tu_tiling_config *tiling = tu_cmd_ensure_tiling(cmd);
++
+    /* With FDM offset, we may blit from an extra row/column of tiles whose
+     * source coordinates are outside of the attachment. Add an extra tile
+     * width/height to the size to avoid clipping the source.
+     */
+    if (tu_enable_fdm_offset(cmd)) {
+-      const struct tu_tiling_config *tiling = cmd->state.tiling;
+       src_width += tiling->tile0.width;
+       src_height += tiling->tile0.height;
+    }
+@@ -6256,7 +6260,7 @@ store_cp_blit(struct tu_cmd_buffer *cmd,
+                       .width = src_width,
+                       .height = src_height),
+                    TPL1_A2D_SRC_TEXTURE_BASE(CHIP, .qword = va),
+-                   TPL1_A2D_SRC_TEXTURE_PITCH(CHIP, .pitch = cmd->state.tiling->tile0.width * cpp));
++                   TPL1_A2D_SRC_TEXTURE_PITCH(CHIP, .pitch = tiling->tile0.width * cpp));
+ 
+    /* sync GMEM writes with CACHE. */
+    tu_emit_event_write<CHIP>(cmd, cs, FD_CACHE_INVALIDATE);
+@@ -6433,6 +6437,35 @@ tu_attachment_store_mismatched_mutability(struct tu_cmd_buffer *cmd, uint32_t a,
+  * are only available at that point.  This should match the logic for the
+  * !use_fast_path case in tu_store_gmem_attachment().
+  */
++static bool
++tu_darwin_linear_wide_tiles_enabled(void)
++{
++   static int cached = -1;
++   int val = __atomic_load_n(&cached, __ATOMIC_RELAXED);
++   if (val < 0) {
++      val = tu_exact_height_parse_env_default_on(getenv("TU_LINEAR_WIDE_TILES")) ? 1 : 0;
++      __atomic_store_n(&cached, val, __ATOMIC_RELAXED);
++   }
++   return val != 0;
++}
++
++static bool
++tu_cmd_prefer_wide_linear_tiles(const struct tu_cmd_buffer *cmd)
++{
++   const struct tu_render_pass *pass = cmd->state.pass;
++   if (!pass || pass->has_fdm || pass->subpass_count != 1u ||
++       pass->attachment_count != 1u || !cmd->state.attachments ||
++       !cmd->state.attachments[0] || !cmd->state.attachments[0]->image)
++      return false;
++   const struct tu_render_pass_attachment *att = &pass->attachments[0];
++   if (vk_format_is_depth_or_stencil(att->format))
++      return false;
++   const struct fdl_layout *layout = &cmd->state.attachments[0]->image->layout[0];
++   if (layout->tile_mode != TILE6_LINEAR || layout->ubwc)
++      return false;
++   return tu_darwin_linear_wide_tiles_enabled();
++}
++
+ void
+ tu_choose_gmem_layout(struct tu_cmd_buffer *cmd)
+ {
+@@ -6476,10 +6509,67 @@ tu_choose_gmem_layout(struct tu_cmd_buffer *cmd)
+       }
+    }
+ 
++   const struct tu_render_pass *pass = cmd->state.pass;
++   const struct tu_framebuffer *fb = cmd->state.framebuffer;
++   const bool tracks_preempt =
++      cmd->device->autotune &&
++      cmd->device->autotune->get_switch_away_amble_size() != 0u;
++   const bool defer_tiling = tu_can_defer_tiling_lookup(
++      pass->has_fdm,
++      pass->subpass_count,
++      MAX2(fb->layers, pass->num_views),
++      pass->subpass_count ? pass->subpasses[0].input_count : 0u,
++      pass->subpass_count ? pass->subpasses[0].custom_resolve : false,
++      cmd->state.suspending || cmd->state.resuming ||
++         cmd->state.suspend_resume != SR_NONE,
++      tracks_preempt);
++
++   if (defer_tiling) {
++      cmd->state.gmem_layout_divisor = 1u;
++      cmd->state.tiling = NULL;
++      return;
++   }
++
+    cmd->state.gmem_layout_divisor = cmd->device->autotune->get_tile_size_divisor(cmd);
++   cmd->state.tiling = tu_cmd_lookup_tiling_config(cmd);
++}
+ 
+-   cmd->state.tiling = tu_framebuffer_get_tiling_config(cmd->state.framebuffer, cmd->device, cmd->state.pass,
+-                                                        cmd->state.gmem_layout, cmd->state.gmem_layout_divisor);
++const struct tu_tiling_config *
++tu_cmd_lookup_tiling_config(struct tu_cmd_buffer *cmd)
++{
++   const struct tu_framebuffer *fb = cmd->state.framebuffer;
++   const struct tu_render_pass *pass = cmd->state.pass;
++   const int layout = cmd->state.gmem_layout;
++   const uint32_t divisor = cmd->state.gmem_layout_divisor;
++   const bool wide_linear = tu_cmd_prefer_wide_linear_tiles(cmd);
++   const struct tu_tiling_cache_key key = tu_tiling_cache_make_key_ex(
++      fb->width,
++      fb->height,
++      MAX2(fb->layers, pass->num_views),
++      pass->gmem_pixels[layout],
++      pass->tile_align_w,
++      pass->min_cpp,
++      fb->max_tile_w_constraint,
++      fb->max_tile_h_constraint,
++      pass->has_fdm,
++      (uint32_t) layout,
++      divisor,
++      tu_sheng_render_mode(),
++      wide_linear);
++   for (unsigned i = 0; i < TU_TILING_CACHE_SIZE; ++i) {
++      if (cmd->tb_tiling_cache[i].valid &&
++          tu_tiling_cache_key_equal(&cmd->tb_tiling_cache[i].key, &key)) {
++         return &cmd->tb_tiling_cache[i].tiling;
++      }
++   }
++   const uint8_t idx =
++      (uint8_t) (cmd->tb_tiling_cache_next & (TU_TILING_CACHE_SIZE - 1u));
++   tu_tiling_config_compute(&cmd->tb_tiling_cache[idx].tiling,
++                            fb, cmd->device, pass, layout, divisor, wide_linear);
++   cmd->tb_tiling_cache[idx].key = key;
++   cmd->tb_tiling_cache[idx].valid = true;
++   cmd->tb_tiling_cache_next = tu_tiling_cache_next_slot(idx);
++   return &cmd->tb_tiling_cache[idx].tiling;
+ }
+ 
+ struct apply_store_coords_state {
+diff --git a/src/freedreno/vulkan/tu_clear_blit.h b/src/freedreno/vulkan/tu_clear_blit.h
+index 5065704..4b5ebc9 100644
+--- a/src/freedreno/vulkan/tu_clear_blit.h
++++ b/src/freedreno/vulkan/tu_clear_blit.h
+@@ -97,6 +97,9 @@ tu_store_gmem_attachment(struct tu_cmd_buffer *cmd,
+                          bool per_layer_render_area,
+                          bool cond_exec_allowed);
+ 
++const struct tu_tiling_config *
++tu_cmd_lookup_tiling_config(struct tu_cmd_buffer *cmd);
++
+ void
+ tu_choose_gmem_layout(struct tu_cmd_buffer *cmd);
+ 
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+index 08b2900..478a569 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -788,10 +788,20 @@ template <chip CHIP>
+ static void
+ tu6_emit_zs(struct tu_cmd_buffer *cmd,
+             const struct tu_subpass *subpass,
+-            struct tu_cs *cs)
++            struct tu_cs *cs,
++            bool has_secondary_contents = false)
+ {
+    const uint32_t a = subpass->depth_stencil_attachment.attachment;
++   const bool is_primary = cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY;
++   const bool is_sr = cmd->state.suspending || cmd->state.resuming ||
++                      cmd->state.suspend_resume != SR_NONE;
+    if (a == VK_ATTACHMENT_UNUSED) {
++      if (tu_zs_can_skip_none_emit(is_primary, cmd->state.pass->subpass_count,
++                                   is_sr, has_secondary_contents, true,
++                                   cmd->tb_zs_hw_none)) {
++         return;
++      }
++
+       tu_cs_emit_regs(cs,
+                       RB_DEPTH_BUFFER_INFO(CHIP, .depth_format = DEPTH6_NONE),
+                       A6XX_RB_DEPTH_BUFFER_PITCH(0),
+@@ -804,9 +814,14 @@ tu6_emit_zs(struct tu_cmd_buffer *cmd,
+ 
+       tu_cs_emit_regs(cs, RB_STENCIL_BUFFER_INFO(CHIP, 0));
+ 
++      cmd->tb_zs_hw_none =
++         is_primary && cmd->state.pass->subpass_count == 1u &&
++         !is_sr && !has_secondary_contents;
+       return;
+    }
+ 
++   cmd->tb_zs_hw_none = false;
++
+    const struct tu_image_view *iview = cmd->state.attachments[a];
+    const struct tu_render_pass_attachment *attachment =
+       &cmd->state.pass->attachments[a];
+@@ -882,13 +897,24 @@ template <chip CHIP>
+ static void
+ tu6_emit_mrt(struct tu_cmd_buffer *cmd,
+              const struct tu_subpass *subpass,
+-             struct tu_cs *cs)
++             struct tu_cs *cs,
++             bool allow_mrt_elide = true,
++             bool has_secondary_contents = false)
+ {
+    const struct tu_framebuffer *fb = cmd->state.framebuffer;
++   const bool tracking_allowed =
++      allow_mrt_elide &&
++      tu_mrt_can_track_nonzero(
++         cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY,
++         cmd->state.pass->subpass_count,
++         cmd->state.suspending || cmd->state.resuming ||
++            cmd->state.suspend_resume != SR_NONE,
++         has_secondary_contents);
+ 
+    enum a6xx_format mrt0_format = FMT6_NONE;
+ 
+-   tu_crb crb = cs->crb(10 * MAX_RTS + 6);
++   tu_crb crb = cs->crb(tu_mrt_crb_reg_budget(
++      subpass->color_count, cmd->tb_mrt_nonzero_mask, tracking_allowed));
+ 
+    uint32_t written = 0;
+    for (uint32_t i = 0; i < subpass->color_count; ++i) {
+@@ -922,7 +948,16 @@ tu6_emit_mrt(struct tu_cmd_buffer *cmd,
+       written |= 1u << remapped;
+    }
+ 
+-   u_foreach_bit (i, ~written) {
++   uint8_t next_nonzero = TU_MRT_ALL_MASK;
++   bool elided_any = false;
++   const uint32_t zero_mask = tu_mrt_compute_zero_mask(
++      (uint8_t) (written & TU_MRT_ALL_MASK), cmd->tb_mrt_nonzero_mask,
++      tracking_allowed, &next_nonzero, &elided_any);
++   cmd->tb_mrt_nonzero_mask = next_nonzero;
++   if (elided_any)
++      cmd->tb_mrt_zeroing_elided = true;
++
++   u_foreach_bit (i, zero_mask) {
+       if (i >= MAX_RTS)
+          break;
+ 
+@@ -1386,9 +1421,7 @@ tu_vsc_config(struct tu_cmd_buffer *cmd, const struct tu_tiling_config *tiling)
+ static bool
+ use_hw_binning(struct tu_cmd_buffer *cmd)
+ {
+-   struct tu_framebuffer *fb = cmd->state.framebuffer;
+-   const struct tu_tiling_config *tiling =
+-      tu_framebuffer_get_tiling_config(fb, cmd->device, cmd->state.pass, cmd->state.gmem_layout, cmd->state.gmem_layout_divisor);
++   const struct tu_tiling_config *tiling = cmd->state.tiling;
+    const struct tu_vsc_config *vsc = tu_vsc_config(cmd, tiling);
+ 
+    /* XFB commands are emitted for BINNING || SYSMEM, which makes it
+@@ -1473,6 +1506,8 @@ tu_pass_hybrid_linear_safe_height(const struct tu_cmd_buffer *cmd,
+    return found;
+ }
+ 
++static const char tu_autotune_sysmem_reason[] = "Autotune selected sysmem";
++
+ static bool
+ use_sysmem_rendering(struct tu_cmd_buffer *cmd,
+                      tu_autotune::rp_ctx_t *rp_ctx,
+@@ -1484,8 +1519,11 @@ use_sysmem_rendering(struct tu_cmd_buffer *cmd,
+    const char sheng_mode = tu_thread_render_mode ? tu_thread_render_mode : tu_sheng_render_mode();
+    const bool forced_sysmem = (sheng_mode == 'g' || sheng_mode == 'n') ? false : (sheng_mode == 's' || sheng_mode == 'h' || sheng_mode == 'm') ? true : TU_DEBUG(SYSMEM);
+ 
+-   /* can't fit attachments into gmem */
+-   if (!cmd->state.tiling->possible) {
++   /* Fast O(1) feasibility check before resolving deferred tiling: when
++    * gmem_pixels == 0, tu_tiling_config_update_tile_layout() always returns
++    * possible == false. */
++   if (!cmd->state.pass->gmem_pixels[cmd->state.gmem_layout] ||
++       (cmd->state.tiling && !cmd->state.tiling->possible)) {
+       cmd->state.rp.gmem_disable_reason = "Can't fit attachments into gmem";
+       return true;
+    }
+@@ -1523,37 +1561,47 @@ use_sysmem_rendering(struct tu_cmd_buffer *cmd,
+       return true;
+    }
+ 
+-   const struct tu_vsc_config *vsc = tu_vsc_config(cmd, cmd->state.tiling);
+-
+    /* XFB is incompatible with non-hw binning GMEM rendering, see use_hw_binning */
+-   if (cmd->state.rp.xfb_used && !vsc->binning_possible) {
+-      cmd->state.rp.gmem_disable_reason =
+-         "XFB is incompatible with non-hw binning GMEM rendering";
+-      return true;
++   if (unlikely(cmd->state.rp.xfb_used)) {
++      const struct tu_tiling_config *tiling = tu_cmd_ensure_tiling(cmd);
++      if (!tiling->possible) {
++         cmd->state.rp.gmem_disable_reason = "Can't fit attachments into gmem";
++         return true;
++      }
++      if (!tu_vsc_config(cmd, tiling)->binning_possible) {
++         cmd->state.rp.gmem_disable_reason =
++            "XFB is incompatible with non-hw binning GMEM rendering";
++         return true;
++      }
+    }
+ 
+    /* QUERY_TYPE_PRIMITIVES_GENERATED is incompatible with non-hw binning
+     * GMEM rendering, see use_hw_binning.
+     */
+-   if ((cmd->state.rp.has_prim_generated_query_in_rp ||
+-        cmd->state.prim_generated_query_running_before_rp) &&
+-       !vsc->binning_possible) {
+-      cmd->state.rp.gmem_disable_reason =
+-         "QUERY_TYPE_PRIMITIVES_GENERATED is incompatible with non-hw binning GMEM rendering";
+-      return true;
++   if (unlikely(cmd->state.rp.has_prim_generated_query_in_rp ||
++                cmd->state.prim_generated_query_running_before_rp)) {
++      const struct tu_tiling_config *tiling = tu_cmd_ensure_tiling(cmd);
++      if (!tiling->possible) {
++         cmd->state.rp.gmem_disable_reason = "Can't fit attachments into gmem";
++         return true;
++      }
++      if (!tu_vsc_config(cmd, tiling)->binning_possible) {
++         cmd->state.rp.gmem_disable_reason =
++            "QUERY_TYPE_PRIMITIVES_GENERATED is incompatible with non-hw binning GMEM rendering";
++         return true;
++      }
+    }
+ 
+    if ((TU_DEBUG(GMEM) || sheng_mode == 'g') && !forced_sysmem) {
++      const struct tu_tiling_config *tiling = tu_cmd_ensure_tiling(cmd);
++      if (!tiling->possible) {
++         cmd->state.rp.gmem_disable_reason = "Can't fit attachments into gmem";
++         return true;
++      }
+       cmd->state.rp.gmem_disable_reason = "TU_DEBUG(GMEM)";
+       return false;
+    }
+ 
+-   /* This is a case where it's better to avoid GMEM, too many tiles but no HW binning possible. */
+-   if (!vsc->binning_possible && vsc->binning_useful) {
+-      cmd->state.rp.gmem_disable_reason = "Too many tiles and HW binning is not possible";
+-      return true;
+-   }
+-
+    /* An attachment in lazily allocated memory that has none yet (a transient attachment, Metal's memoryless texture) keeps none in
+     * GMEM rendering, where it lives in tile memory alone, while SYSMEM rendering makes its memory for good
+     * (tu_allocate_transient_attachments). The autotuner's choice, SYSMEM by default for passes of few draws, is a matter of bandwidth,
+@@ -1561,11 +1609,27 @@ use_sysmem_rendering(struct tu_cmd_buffer *cmd,
+    /* tum=s (tu_sheng_render_mode) renders even those passes in system memory, backing their transient attachments at the
+     * pass: the colour reference for the GMEM swap trace. */
+    const bool strict_sysmem = sheng_mode == 's';
++   bool has_unbacked_lazy = false;
+    for (unsigned i = 0; !(forced_sysmem && strict_sysmem) && i < cmd->state.pass->attachment_count; i++) {
+       const struct tu_image_view *iview = cmd->state.attachments[i];
+       if (iview && !(iview->image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) && iview->image->mem &&
+-          iview->image->mem->lazy && !iview->image->mem->bo)
+-         return false;
++          iview->image->mem->lazy && !iview->image->mem->bo) {
++         has_unbacked_lazy = true;
++         break;
++      }
++   }
++   if (has_unbacked_lazy) {
++      const struct tu_tiling_config *tiling = tu_cmd_ensure_tiling(cmd);
++      if (!tiling->possible) {
++         cmd->state.rp.gmem_disable_reason = "Can't fit attachments into gmem";
++         return true;
++      }
++      const struct tu_vsc_config *vsc = tu_vsc_config(cmd, tiling);
++      if (!vsc->binning_possible && vsc->binning_useful) {
++         cmd->state.rp.gmem_disable_reason = "Too many tiles and HW binning is not possible";
++         return true;
++      }
++      return false;
+    }
+ 
+    if (forced_sysmem) {
+@@ -1578,10 +1642,24 @@ use_sysmem_rendering(struct tu_cmd_buffer *cmd,
+    tu_autotune::render_mode optimal_mode =
+       cmd->device->autotune->get_optimal_mode(cmd, rp_ctx, rp_key);
+    bool use_sysmem = optimal_mode == tu_autotune::render_mode::SYSMEM;
+-   if (use_sysmem)
+-      cmd->state.rp.gmem_disable_reason = "Autotune selected sysmem";
++   if (use_sysmem) {
++      cmd->state.rp.gmem_disable_reason = tu_autotune_sysmem_reason;
++      return true;
++   }
++
++   const struct tu_tiling_config *tiling = tu_cmd_ensure_tiling(cmd);
++   if (!tiling->possible) {
++      cmd->state.rp.gmem_disable_reason = "Can't fit attachments into gmem";
++      return true;
++   }
++   /* This is a case where it's better to avoid GMEM, too many tiles but no HW binning possible. */
++   const struct tu_vsc_config *vsc = tu_vsc_config(cmd, tiling);
++   if (!vsc->binning_possible && vsc->binning_useful) {
++      cmd->state.rp.gmem_disable_reason = "Too many tiles and HW binning is not possible";
++      return true;
++   }
+ 
+-   return use_sysmem;
++   return false;
+ }
+ 
+ /* Optimization: there is no reason to load gmem if there is no
+@@ -2263,6 +2341,8 @@ tu_disable_draw_states(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
+    tu_cs_emit(cs, CP_SET_DRAW_STATE__2_ADDR_HI(0));
+ 
+    cmd->state.dirty |= TU_CMD_DIRTY_DRAW_STATE;
++   cmd->tb_bound_gfx_pipeline = NULL;
++   cmd->tb_bound_gfx_rp_attachments = 0u;
+ }
+ 
+ template <chip CHIP>
+@@ -2934,10 +3014,6 @@ tu_emit_input_attachments(struct tu_cmd_buffer *cmd,
+                           const struct tu_subpass *subpass,
+                           bool gmem)
+ {
+-   const struct tu_tiling_config *tiling = cmd->state.tiling;
+-   uint32_t layers = MAX2(cmd->state.framebuffer->layers,
+-                          cmd->state.pass->num_views);
+-
+    /* note: we can probably emit input attachments just once for the whole
+     * renderpass, this would avoid emitting both sysmem/gmem versions
+     *
+@@ -2951,6 +3027,10 @@ tu_emit_input_attachments(struct tu_cmd_buffer *cmd,
+    if (!subpass->input_count)
+       return (struct tu_draw_state) {};
+ 
++   const struct tu_tiling_config *tiling = tu_cmd_ensure_tiling(cmd);
++   uint32_t layers = MAX2(cmd->state.framebuffer->layers,
++                          cmd->state.pass->num_views);
++
+    struct tu_cs_memory texture;
+    VkResult result = tu_cs_alloc(&cmd->sub_cs, subpass->input_count * 2,
+                                  FDL6_TEX_CONST_DWORDS, &texture);
+@@ -3107,6 +3187,18 @@ tu_set_input_attachments(struct tu_cmd_buffer *cmd, const struct tu_subpass *sub
+                          tu_emit_input_attachments<CHIP>(cmd, subpass, false));
+ }
+ 
++template <chip CHIP>
++static void
++tu_flush_pending_input_attachments(struct tu_cmd_buffer *cmd)
++{
++   if (!cmd->tb_dynamic_input_att_pending)
++      return;
++   if (cmd->state.pass && cmd->state.subpass)
++      tu_set_input_attachments<CHIP>(cmd, cmd->state.subpass);
++   cmd->tb_dynamic_input_att_pending = false;
++}
++TU_GENX(tu_flush_pending_input_attachments);
++
+ static void
+ tu_trace_start_render_pass(struct tu_cmd_buffer *cmd)
+ {
+@@ -3161,7 +3253,7 @@ tu_trace_start_render_pass(struct tu_cmd_buffer *cmd)
+    }
+ 
+    trace_start_render_pass(&cmd->trace, &cmd->cs, cmd, cmd->state.framebuffer,
+-                           cmd->state.tiling, max_samples, clear_cpp,
++                           tu_cmd_ensure_tiling(cmd), max_samples, clear_cpp,
+                            load_cpp, store_cpp, has_depth, ubwc,
+                            cmd->state.rp.cb_disable_reason ? cmd->state.rp.cb_disable_reason : "");
+ }
+@@ -3246,17 +3338,31 @@ tu_renderpass_begin(struct tu_cmd_buffer *cmd)
+ 
+    cmd->state.fdm_subsampled = false;
+ 
+-   for (unsigned i = 0; i < cmd->state.framebuffer->attachment_count; i++) {
+-      const struct tu_image_view *iview = cmd->state.attachments[i];
+-      if (iview && (iview->image->vk.create_flags &
+-                    VK_IMAGE_CREATE_SUBSAMPLED_BIT_EXT)) {
+-         cmd->state.fdm_subsampled = true;
+-      }
+-      if (iview && tu_exact_height_should_force_sysmem(
+-                      tu_image_no_linear_height4_pad(iview->image),
+-                      tu_darwin_explicit_linear_exact_height_rt_gmem())) {
+-         cmd->state.rp.disable_gmem = true;
+-         cmd->state.rp.gmem_disable_reason = "no_linear_height4_pad attachment";
++   const bool check_subsampled =
++      unlikely(cmd->state.pass->has_fdm ||
++               cmd->device->vk.enabled_features.fragmentDensityMap);
++   const bool exact_height_rt_gmem =
++      tu_darwin_explicit_linear_exact_height_rt_gmem();
++   if (unlikely(tu_renderpass_begin_needs_att_scan(
++          cmd->state.pass->has_fdm,
++          cmd->device->vk.enabled_features.fragmentDensityMap,
++          exact_height_rt_gmem))) {
++      for (unsigned i = 0; i < cmd->state.framebuffer->attachment_count; i++) {
++         const struct tu_image_view *iview = cmd->state.attachments[i];
++         if (!iview)
++            continue;
++         if (check_subsampled &&
++             (iview->image->vk.create_flags &
++              VK_IMAGE_CREATE_SUBSAMPLED_BIT_EXT)) {
++            cmd->state.fdm_subsampled = true;
++         }
++         if (!exact_height_rt_gmem &&
++             tu_exact_height_should_force_sysmem(
++                tu_image_no_linear_height4_pad(iview->image),
++                exact_height_rt_gmem)) {
++            cmd->state.rp.disable_gmem = true;
++            cmd->state.rp.gmem_disable_reason = "no_linear_height4_pad attachment";
++         }
+       }
+    }
+ }
+@@ -4164,7 +4270,7 @@ tu_cmd_render_tiles(struct tu_cmd_buffer *cmd,
+                     tu_autotune::rp_ctx_t rp_ctx,
+                     const VkOffset2D *fdm_offsets)
+ {
+-   const struct tu_tiling_config *tiling = cmd->state.tiling;
++   const struct tu_tiling_config *tiling = tu_cmd_ensure_tiling(cmd);
+    const struct tu_vsc_config *vsc = tu_vsc_config(cmd, tiling);
+    const struct tu_image_view *fdm = NULL;
+ 
+@@ -4172,6 +4278,13 @@ tu_cmd_render_tiles(struct tu_cmd_buffer *cmd,
+     * assume that PC_TESS_BASE is invalid after any GMEM pass.
+     */
+    cmd->state.tessfactor_addr_set = false;
++   /* Conservatively invalidate per-CB MRT/ZS/LRZ HW caches after any GMEM pass
++    * so tile replay, binning, or 3D load/store blits can never leave stale state
++    * for a subsequent pass. */
++   cmd->tb_mrt_nonzero_mask = TU_MRT_ALL_MASK;
++   cmd->tb_mrt_zeroing_elided = false;
++   cmd->tb_zs_hw_none = false;
++   cmd->tb_lrz_hw_disabled = false;
+ 
+    VkResult result = tu_allocate_transient_attachments(cmd, false);
+    if (result != VK_SUCCESS) {
+@@ -4681,7 +4794,7 @@ tu_note_render_mode(struct tu_cmd_buffer *cmd, bool sysmem)
+    const uint64_t kpx = (uint64_t) extent.width * extent.height / 1000;
+    const char *reason = cmd->state.rp.gmem_disable_reason;
+    const unsigned slot =
+-      !sysmem ? 0 : reason && !strcmp(reason, "Autotune selected sysmem") ? 2 : 4;
++      !sysmem ? 0 : (reason == tu_autotune_sysmem_reason) ? 2 : 4;
+    p_atomic_inc(&tu_render_mode_counts[slot]);
+    p_atomic_add(&tu_render_mode_counts[slot + 1], kpx);
+    const uint32_t seq = tu_note_pass(cmd, sysmem, slot, kpx);
+@@ -4707,6 +4820,23 @@ tu_render_mode_stats(uint64_t out[8])
+ 
+ /* Always-on lock-free render-pass cost counters (zero locks, zero GPU timestamps). */
+ static uint64_t tu_render_pass_cost_counts[TU_RP_STAT_COUNT];
++static_assert(TU_RP_STAT_COUNT == TU_RP_COST_LOCAL_COUNT,
++              "tu_rp_cost_local_batch size must match TU_RP_STAT_COUNT");
++
++static inline void
++tu_flush_rp_cost_local(struct tu_cmd_buffer *cmd)
++{
++   if (!cmd->tb_rp_cost_local.dirty)
++      return;
++   for (uint32_t i = 0u; i < TU_RP_STAT_COUNT; ++i) {
++      const uint64_t v = cmd->tb_rp_cost_local.counts[i];
++      if (v) {
++         p_atomic_add(&tu_render_pass_cost_counts[i], v);
++         cmd->tb_rp_cost_local.counts[i] = 0u;
++      }
++   }
++   cmd->tb_rp_cost_local.dirty = false;
++}
+ 
+ void
+ tu_render_pass_cost_note_nobin_sysmem(void)
+@@ -4721,15 +4851,15 @@ tu_note_render_pass_cost(struct tu_cmd_buffer *cmd, bool sysmem)
+    if (!pass)
+       return 0ull;
+ 
+-   p_atomic_inc(&tu_render_pass_cost_counts[TU_RP_STAT_PASSES_TOTAL]);
++   tu_rp_cost_local_add(&cmd->tb_rp_cost_local, TU_RP_STAT_PASSES_TOTAL, 1u);
+    if (!sysmem) {
+-      p_atomic_inc(&tu_render_pass_cost_counts[TU_RP_STAT_PASSES_GMEM]);
++      tu_rp_cost_local_add(&cmd->tb_rp_cost_local, TU_RP_STAT_PASSES_GMEM, 1u);
+    } else {
+       const char *reason = cmd->state.rp.gmem_disable_reason;
+-      if (reason && strcmp(reason, "Autotune selected sysmem") == 0)
+-         p_atomic_inc(&tu_render_pass_cost_counts[TU_RP_STAT_PASSES_SYSMEM_AUTOTUNE]);
++      if (reason == tu_autotune_sysmem_reason)
++         tu_rp_cost_local_add(&cmd->tb_rp_cost_local, TU_RP_STAT_PASSES_SYSMEM_AUTOTUNE, 1u);
+       else
+-         p_atomic_inc(&tu_render_pass_cost_counts[TU_RP_STAT_PASSES_SYSMEM_FORCED]);
++         tu_rp_cost_local_add(&cmd->tb_rp_cost_local, TU_RP_STAT_PASSES_SYSMEM_FORCED, 1u);
+    }
+ 
+    uint64_t pass_pixels = 0;
+@@ -4780,21 +4910,14 @@ tu_note_render_pass_cost(struct tu_cmd_buffer *cmd, bool sysmem)
+    }
+ 
+    if (!sysmem && has_transient_unbacked)
+-      p_atomic_inc(&tu_render_pass_cost_counts[TU_RP_STAT_PASSES_GMEM_TRANSIENT]);
+-   if (ubwc_cnt)
+-      p_atomic_add(&tu_render_pass_cost_counts[TU_RP_STAT_RT_ATT_UBWC], ubwc_cnt);
+-   if (tiled_no_ubwc_cnt)
+-      p_atomic_add(&tu_render_pass_cost_counts[TU_RP_STAT_RT_ATT_TILED_NO_UBWC], tiled_no_ubwc_cnt);
+-   if (linear_cnt)
+-      p_atomic_add(&tu_render_pass_cost_counts[TU_RP_STAT_RT_ATT_LINEAR], linear_cnt);
+-   if (loads_cnt)
+-      p_atomic_add(&tu_render_pass_cost_counts[TU_RP_STAT_ATT_LOADS], loads_cnt);
+-   if (clears_cnt)
+-      p_atomic_add(&tu_render_pass_cost_counts[TU_RP_STAT_ATT_CLEARS], clears_cnt);
+-   if (stores_cnt)
+-      p_atomic_add(&tu_render_pass_cost_counts[TU_RP_STAT_ATT_STORES], stores_cnt);
+-   if (resolves_cnt)
+-      p_atomic_add(&tu_render_pass_cost_counts[TU_RP_STAT_ATT_RESOLVES], resolves_cnt);
++      tu_rp_cost_local_add(&cmd->tb_rp_cost_local, TU_RP_STAT_PASSES_GMEM_TRANSIENT, 1u);
++   tu_rp_cost_local_add(&cmd->tb_rp_cost_local, TU_RP_STAT_RT_ATT_UBWC, ubwc_cnt);
++   tu_rp_cost_local_add(&cmd->tb_rp_cost_local, TU_RP_STAT_RT_ATT_TILED_NO_UBWC, tiled_no_ubwc_cnt);
++   tu_rp_cost_local_add(&cmd->tb_rp_cost_local, TU_RP_STAT_RT_ATT_LINEAR, linear_cnt);
++   tu_rp_cost_local_add(&cmd->tb_rp_cost_local, TU_RP_STAT_ATT_LOADS, loads_cnt);
++   tu_rp_cost_local_add(&cmd->tb_rp_cost_local, TU_RP_STAT_ATT_CLEARS, clears_cnt);
++   tu_rp_cost_local_add(&cmd->tb_rp_cost_local, TU_RP_STAT_ATT_STORES, stores_cnt);
++   tu_rp_cost_local_add(&cmd->tb_rp_cost_local, TU_RP_STAT_ATT_RESOLVES, resolves_cnt);
+ 
+    uint32_t total_tiles = 0;
+    uint32_t effective_tiles = 0;
+@@ -4855,8 +4978,8 @@ tu_note_render_pass_cost(struct tu_cmd_buffer *cmd, bool sysmem)
+          cull_active, cx1, cy1, cx2, cy2);
+ 
+       if (!hw_bin && effective_tiles > 0 && cmd->state.rp.drawcall_count > 0) {
+-         p_atomic_add(&tu_render_pass_cost_counts[TU_RP_STAT_NOBIN_TILE_DRAWS],
+-                      (uint64_t)effective_tiles * cmd->state.rp.drawcall_count);
++         tu_rp_cost_local_add(&cmd->tb_rp_cost_local, TU_RP_STAT_NOBIN_TILE_DRAWS,
++                              (uint64_t)effective_tiles * cmd->state.rp.drawcall_count);
+       }
+    }
+ 
+@@ -4871,8 +4994,7 @@ tu_note_render_pass_cost(struct tu_cmd_buffer *cmd, bool sysmem)
+       .sysmem = sysmem,
+    };
+    const uint64_t est_bytes = tu_gmem_policy_estimate_pass_dram_bytes(&cost_in);
+-   if (est_bytes)
+-      p_atomic_add(&tu_render_pass_cost_counts[TU_RP_STAT_EST_DRAM_BYTES], est_bytes);
++   tu_rp_cost_local_add(&cmd->tb_rp_cost_local, TU_RP_STAT_EST_DRAM_BYTES, est_bytes);
+ 
+    uint64_t perf_ts_iova = 0ull;
+ #ifdef __APPLE__
+@@ -5077,6 +5199,7 @@ static void tu_reset_render_pass(struct tu_cmd_buffer *cmd_buffer)
+    cmd_buffer->state.pass = NULL;
+    cmd_buffer->state.subpass = NULL;
+    cmd_buffer->state.framebuffer = NULL;
++   cmd_buffer->state.tiling = NULL;
+    cmd_buffer->state.attachments = NULL;
+    cmd_buffer->state.clear_values = NULL;
+    cmd_buffer->state.gmem_layout = TU_GMEM_LAYOUT_COUNT; /* invalid value to prevent looking up gmem offsets */
+@@ -5097,8 +5220,14 @@ static void tu_reset_render_pass(struct tu_cmd_buffer *cmd_buffer)
+ 
+    /* Patchpoints have been executed */
+    util_dynarray_clear(&cmd_buffer->fdm_bin_patchpoints);
+-   ralloc_free(cmd_buffer->patchpoints_ctx);
+-   cmd_buffer->patchpoints_ctx = NULL;
++   if (cmd_buffer->patchpoints_ctx) {
++      ralloc_free(cmd_buffer->patchpoints_ctx);
++      cmd_buffer->patchpoints_ctx = NULL;
++   }
++   cmd_buffer->tb_bound_gfx_pipeline = NULL;
++   cmd_buffer->tb_bound_gfx_rp_attachments = 0u;
++   cmd_buffer->tb_dynamic_input_att_pending = false;
++   cmd_buffer->tb_mrt_zeroing_elided = false;
+ 
+    /* Discard RP trace contents */
+    u_trace_disable_event_range(cmd_buffer->trace_renderpass_start,
+@@ -5131,6 +5260,7 @@ tu_create_cmd_buffer(struct vk_command_pool *pool,
+    }
+ 
+    cmd_buffer->device = device;
++   cmd_buffer->tb_mrt_nonzero_mask = TU_MRT_ALL_MASK;
+ #ifdef __APPLE__
+    cmd_buffer->tb_perf_metal_cb_id = 0u;
+    cmd_buffer->tb_perf_fs_pvtmem = 0u;
+@@ -5306,13 +5436,17 @@ tu_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer,
+    }
+    util_dynarray_clear(&cmd_buffer->msrtss_depth_temporaries);
+ 
+-   u_trace_fini(&cmd_buffer->trace);
+-   u_trace_init(&cmd_buffer->trace, &cmd_buffer->device->trace_context);
+-   u_trace_fini(&cmd_buffer->rp_trace);
+-   u_trace_init(&cmd_buffer->rp_trace, &cmd_buffer->device->trace_context);
+-   u_trace_fini(&cmd_buffer->pre_chain.rp_trace);
+-   u_trace_init(&cmd_buffer->pre_chain.rp_trace,
+-                &cmd_buffer->device->trace_context);
++   auto reset_u_trace_if_used = [&](struct u_trace *ut) {
++      if (unlikely(u_trace_has_points(ut) || ut->linear_alloc != NULL ||
++                   ut->buffers[0].size != 0 || ut->buffers[1].size != 0 ||
++                   ut->utctx != &cmd_buffer->device->trace_context)) {
++         u_trace_fini(ut);
++         u_trace_init(ut, &cmd_buffer->device->trace_context);
++      }
++   };
++   reset_u_trace_if_used(&cmd_buffer->trace);
++   reset_u_trace_if_used(&cmd_buffer->rp_trace);
++   reset_u_trace_if_used(&cmd_buffer->pre_chain.rp_trace);
+    cmd_buffer->trace_renderpass_start =
+       u_trace_begin_iterator(&cmd_buffer->rp_trace);
+ 
+@@ -5329,10 +5463,22 @@ tu_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer,
+    cmd_buffer->tb_perf_fs_meta_valid = 0u;
+ #endif
+ 
+-   ralloc_free(cmd_buffer->patchpoints_ctx);
+-   ralloc_free(cmd_buffer->pre_chain.patchpoints_ctx);
+-   cmd_buffer->patchpoints_ctx = NULL;
+-   cmd_buffer->pre_chain.patchpoints_ctx = NULL;
++   if (cmd_buffer->patchpoints_ctx) {
++      ralloc_free(cmd_buffer->patchpoints_ctx);
++      cmd_buffer->patchpoints_ctx = NULL;
++   }
++   if (cmd_buffer->pre_chain.patchpoints_ctx) {
++      ralloc_free(cmd_buffer->pre_chain.patchpoints_ctx);
++      cmd_buffer->pre_chain.patchpoints_ctx = NULL;
++   }
++   tu_flush_rp_cost_local(cmd_buffer);
++   cmd_buffer->tb_bound_gfx_pipeline = NULL;
++   cmd_buffer->tb_bound_gfx_rp_attachments = 0u;
++   cmd_buffer->tb_dynamic_input_att_pending = false;
++   cmd_buffer->tb_mrt_nonzero_mask = TU_MRT_ALL_MASK;
++   cmd_buffer->tb_mrt_zeroing_elided = false;
++   cmd_buffer->tb_zs_hw_none = false;
++   cmd_buffer->tb_lrz_hw_disabled = false;
+    util_dynarray_clear(&cmd_buffer->fdm_bin_patchpoints);
+    util_dynarray_clear(&cmd_buffer->pre_chain.fdm_bin_patchpoints);
+    util_dynarray_clear(&cmd_buffer->vis_stream_patchpoints);
+@@ -5343,19 +5489,21 @@ tu_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer,
+       tu_bo_finish(cmd_buffer->device, *bo);
+    }
+ 
+-   mtx_lock(&cmd_buffer->device->vis_stream_suballocator_mtx);
+-   util_dynarray_foreach (&cmd_buffer->vis_stream_cs_bos,
+-                          struct tu_vis_stream_patchpoint_cs,
+-                          bo) {
+-      tu_suballoc_bo_free(&cmd_buffer->device->vis_stream_suballocator,
+-                          &bo->cs_bo);
+-      tu_suballoc_bo_free(&cmd_buffer->device->vis_stream_suballocator,
+-                          &bo->fence_bo);
++   if (cmd_buffer->vis_stream_cs_bos.size > 0) {
++      mtx_lock(&cmd_buffer->device->vis_stream_suballocator_mtx);
++      util_dynarray_foreach (&cmd_buffer->vis_stream_cs_bos,
++                             struct tu_vis_stream_patchpoint_cs,
++                             bo) {
++         tu_suballoc_bo_free(&cmd_buffer->device->vis_stream_suballocator,
++                             &bo->cs_bo);
++         tu_suballoc_bo_free(&cmd_buffer->device->vis_stream_suballocator,
++                             &bo->fence_bo);
++      }
++      mtx_unlock(&cmd_buffer->device->vis_stream_suballocator_mtx);
++      util_dynarray_clear(&cmd_buffer->vis_stream_cs_bos);
+    }
+-   mtx_unlock(&cmd_buffer->device->vis_stream_suballocator_mtx);
+ 
+    util_dynarray_clear(&cmd_buffer->vis_stream_bos);
+-   util_dynarray_clear(&cmd_buffer->vis_stream_cs_bos);
+ }
+ 
+ const struct vk_command_buffer_ops tu_cmd_buffer_ops = {
+@@ -5393,6 +5541,14 @@ tu_cmd_buffer_begin(struct tu_cmd_buffer *cmd_buffer,
+    cmd_buffer->vk.dynamic_graphics_state.ms.sample_locations = &cmd_buffer->state.sl;
+    cmd_buffer->state.index_size = 0xff; /* dirty restart index */
+    cmd_buffer->state.gmem_layout = TU_GMEM_LAYOUT_COUNT; /* dirty value */
++   tu_flush_rp_cost_local(cmd_buffer);
++   cmd_buffer->tb_bound_gfx_pipeline = NULL;
++   cmd_buffer->tb_bound_gfx_rp_attachments = 0u;
++   cmd_buffer->tb_dynamic_input_att_pending = false;
++   cmd_buffer->tb_mrt_nonzero_mask = TU_MRT_ALL_MASK;
++   cmd_buffer->tb_mrt_zeroing_elided = false;
++   cmd_buffer->tb_zs_hw_none = false;
++   cmd_buffer->tb_lrz_hw_disabled = false;
+ 
+    tu_cache_init(&cmd_buffer->state.cache);
+    tu_cache_init(&cmd_buffer->state.renderpass_cache);
+@@ -5521,7 +5677,7 @@ tu_BeginCommandBuffer(VkCommandBuffer commandBuffer,
+                                         cmd_buffer->state.subpass->color_count);
+          cmd_buffer->state.dirty |= TU_CMD_DIRTY_SUBPASS;
+ 
+-         cmd_buffer->patchpoints_ctx = ralloc_context(NULL);
++         /* patchpoints_ctx is lazily allocated in _tu_create_fdm_bin_patchpoint(). */
+ 
+          /* We can't set the gmem layout here, because the state.pass only has
+           * to be compatible (same formats/sample counts) with the primary's
+@@ -6403,6 +6559,8 @@ tu_EndCommandBuffer(VkCommandBuffer commandBuffer)
+    if (TU_DEBUG_START(CHECK_CMD_BUFFER_STATUS))
+       tu_cmd_buffer_status_gpu_write(cmd_buffer, TU_CMD_BUFFER_STATUS_IDLE);
+ 
++   tu_flush_rp_cost_local(cmd_buffer);
++
+    tu_cs_end(&cmd_buffer->cs);
+    tu_cs_end(&cmd_buffer->draw_cs);
+    tu_cs_end(&cmd_buffer->draw_epilogue_cs);
+@@ -6520,6 +6678,8 @@ tu_CmdBindPipeline(VkCommandBuffer commandBuffer,
+    VK_FROM_HANDLE(tu_pipeline, pipeline, _pipeline);
+ 
+    if (pipelineBindPoint == VK_PIPELINE_BIND_POINT_COMPUTE) {
++      cmd->tb_bound_gfx_pipeline = NULL;
++      cmd->tb_bound_gfx_rp_attachments = 0u;
+       cmd->state.shaders[MESA_SHADER_COMPUTE] =
+          pipeline->shaders[MESA_SHADER_COMPUTE];
+       tu_cs_emit_state_ib(&cmd->cs,
+@@ -6531,6 +6691,32 @@ tu_CmdBindPipeline(VkCommandBuffer commandBuffer,
+    assert(pipelineBindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS);
+ 
+    struct tu_graphics_pipeline *gfx_pipeline = tu_pipeline_to_graphics(pipeline);
++   if (cmd->tb_bound_gfx_pipeline == gfx_pipeline) {
++      bool any_static_overwritten = false;
++      for (unsigned w = 0; w < BITSET_WORDS(MESA_VK_DYNAMIC_GRAPHICS_STATE_ENUM_MAX); ++w) {
++         if (cmd->vk.dynamic_graphics_state.set[w] & pipeline->static_state_mask[w]) {
++            any_static_overwritten = true;
++            break;
++         }
++      }
++      if (tu_can_skip_redundant_gfx_pipeline_bind(
++             cmd->tb_bound_gfx_pipeline,
++             gfx_pipeline,
++             cmd->state.pass != NULL,
++             (cmd->state.dirty & TU_CMD_DIRTY_DRAW_STATE) != 0,
++             (cmd->state.dirty & TU_CMD_DIRTY_SUBPASS) != 0,
++             cmd->tb_bound_gfx_rp_attachments,
++             cmd->state.pass ? cmd->state.vk_rp.attachments : 0u,
++             any_static_overwritten)) {
++         /* Restore any pipeline 'keep' static dynamic-state bits omitted from
++          * pipeline->static_state_mask (e.g. DS_*, VI_BINDINGS_VALID,
++          * RS_LINE_MODE) if modified dynamically; no-op when values match.
++          */
++         vk_cmd_set_dynamic_graphics_state(&cmd->vk,
++                                           &gfx_pipeline->dynamic_state);
++         return;
++      }
++   }
+    cmd->state.dirty |= TU_CMD_DIRTY_DESC_SETS | TU_CMD_DIRTY_SHADER_CONSTS |
+                        TU_CMD_DIRTY_VS_PARAMS | TU_CMD_DIRTY_PROGRAM;
+ 
+@@ -6674,6 +6860,10 @@ tu_CmdBindPipeline(VkCommandBuffer commandBuffer,
+       cmd->state.dirty |= TU_CMD_DIRTY_RAST_ORDER;
+       cmd->state.raster_order_attachment_access_valid = true;
+    }
++
++   cmd->tb_bound_gfx_pipeline = cmd->state.pass ? gfx_pipeline : NULL;
++   cmd->tb_bound_gfx_rp_attachments =
++      cmd->state.pass ? cmd->state.vk_rp.attachments : 0u;
+ }
+ 
+ void
+@@ -7258,8 +7448,7 @@ tu_restore_suspended_pass(struct tu_cmd_buffer *cmd,
+    cmd->state.fdm_subsampled = suspended->state.suspended_pass.fdm_subsampled;
+    cmd->state.gmem_layout = suspended->state.suspended_pass.gmem_layout;
+    cmd->state.gmem_layout_divisor = suspended->state.suspended_pass.gmem_layout_divisor;
+-   cmd->state.tiling = tu_framebuffer_get_tiling_config(cmd->state.framebuffer, cmd->device, cmd->state.pass,
+-                                                        cmd->state.gmem_layout, cmd->state.gmem_layout_divisor);
++   cmd->state.tiling = tu_cmd_lookup_tiling_config(cmd);
+    cmd->state.lrz = suspended->state.suspended_pass.lrz;
+ }
+ 
+@@ -7370,6 +7559,14 @@ tu_CmdExecuteCommands(VkCommandBuffer commandBuffer,
+    VkResult result;
+ 
+    assert(commandBufferCount > 0);
++   cmd->tb_bound_gfx_pipeline = NULL;
++   cmd->tb_bound_gfx_rp_attachments = 0u;
++   cmd->tb_mrt_nonzero_mask = TU_MRT_ALL_MASK;
++   cmd->tb_mrt_zeroing_elided = false;
++   cmd->tb_zs_hw_none = false;
++   cmd->tb_lrz_hw_disabled = false;
++   if (unlikely(cmd->tb_dynamic_input_att_pending))
++      TU_CALLX(cmd->device, tu_flush_pending_input_attachments)(cmd);
+ 
+    /* Emit any pending flushes. */
+    if (cmd->state.pass) {
+@@ -7627,6 +7824,13 @@ tu_subpass_barrier(struct tu_cmd_buffer *cmd_buffer,
+                    const struct tu_subpass_barrier *barrier,
+                    bool external)
+ {
++   if (tu_subpass_barrier_is_noop(barrier->src_stage_mask,
++                                  barrier->dst_stage_mask,
++                                  barrier->incoherent_ccu_color,
++                                  barrier->incoherent_ccu_depth)) {
++      return;
++   }
++
+    /* Note: we don't know until the end of the subpass whether we'll use
+     * sysmem, so assume sysmem here to be safe.
+     */
+@@ -7664,13 +7868,38 @@ tu_emit_subpass_begin_gmem(struct tu_cmd_buffer *cmd, struct tu_resolve_group *r
+    struct tu_cs *cs = &cmd->draw_cs;
+    const struct tu_subpass *subpass = cmd->state.subpass;
+    uint32_t subpass_idx = subpass - cmd->state.pass->subpasses;
+-   const struct tu_vsc_config *vsc = tu_vsc_config(cmd, cmd->state.tiling);
+    bool per_layer_render_area = cmd->state.per_layer_render_area;
+ 
+    /* Shader resolve subpasses don't use GMEM */
+    if (subpass->custom_resolve)
+       return;
+ 
++   const bool has_generic_clear =
++      cmd->device->physical_device->info->props.has_generic_clear;
++   bool has_any_load = false;
++   bool has_any_clear = false;
++   bool has_unpadded_clear = false;
++   for (uint32_t i = 0; i < cmd->state.pass->attachment_count; ++i) {
++      const struct tu_render_pass_attachment *att = &cmd->state.pass->attachments[i];
++      if (att->first_subpass_idx != subpass_idx)
++         continue;
++      if (att->load || att->load_stencil)
++         has_any_load = true;
++      if (att->clear_mask) {
++         if (!has_generic_clear)
++            has_any_clear = true;
++         else if (cmd->state.attachments[i] &&
++                  tu_exact_height_bypass_generic_clear(
++                     tu_image_no_linear_height4_pad(cmd->state.attachments[i]->image)))
++            has_unpadded_clear = true;
++      }
++   }
++   if (!tu_subpass_begin_gmem_has_work_exact_height(false, subpass_idx,
++                                             cmd->state.subpass->unresolve_count,
++                                             has_any_load, has_generic_clear,
++                                             has_any_clear, has_unpadded_clear))
++      return;
++
+    /* If we might choose to bin, then put the loads under a check for geometry
+     * having been binned to this tile.  If we don't choose to bin in the end,
+     * then we will have manually set those registers to say geometry is present.
+@@ -7679,9 +7908,13 @@ tu_emit_subpass_begin_gmem(struct tu_cmd_buffer *cmd, struct tu_resolve_group *r
+     * (perf queries), then we can't do this optimization since the
+     * start-of-the-CS geometry condition will have been overwritten.
+     */
+-   bool cond_load_allowed = vsc->binning_possible &&
+-                            cmd->state.pass->has_cond_load_store &&
+-                            !cmd->state.rp.draw_cs_writes_to_cond_pred;
++   bool cond_load_allowed = false;
++   if (cmd->state.pass->has_cond_load_store &&
++       !cmd->state.rp.draw_cs_writes_to_cond_pred) {
++      const struct tu_vsc_config *vsc =
++         tu_vsc_config(cmd, tu_cmd_ensure_tiling(cmd));
++      cond_load_allowed = vsc->binning_possible;
++   }
+ 
+    if (cmd->state.pass->has_fdm)
+       tu_cs_set_writeable(cs, true);
+@@ -7738,8 +7971,6 @@ tu_emit_subpass_begin_gmem(struct tu_cmd_buffer *cmd, struct tu_resolve_group *r
+                                     cond_load_allowed, true);
+    }
+ 
+-   const bool has_generic_clear =
+-      cmd->device->physical_device->info->props.has_generic_clear;
+    /* Emit gmem clears that are first used in this subpass (also covering any
+     * no_linear_height4_pad attachment skipped by tu7_emit_subpass_clear when
+     * exact-height linear RT GMEM (TU_EXPLICIT_LINEAR_EXACT_HEIGHT_RT_GMEM=1) is active). */
+@@ -7916,11 +8147,12 @@ tu_emit_subpass_custom_resolve(struct tu_cmd_buffer *cmd)
+    struct tu_cs *cs = &cmd->draw_cs;
+    const struct tu_subpass *subpass = cmd->state.subpass;
+    const struct tu_framebuffer *fb = cmd->state.framebuffer;
+-   const struct tu_tiling_config *tiling = cmd->state.tiling;
+ 
+    if (!subpass->custom_resolve)
+       return;
+ 
++   const struct tu_tiling_config *tiling = tu_cmd_ensure_tiling(cmd);
++
+    trace_start_custom_resolve(&cmd->rp_trace, cs, cmd);
+ 
+    /* Since a7xx, buffer location can be controlled per-buffer. We also have
+@@ -7999,7 +8231,9 @@ tu_emit_custom_resolve_end(struct tu_cmd_buffer *cmd)
+  */
+ template <chip CHIP>
+ static void
+-tu_emit_subpass_begin(struct tu_cmd_buffer *cmd)
++tu_emit_subpass_begin(struct tu_cmd_buffer *cmd,
++                      bool defer_input_att = false,
++                      bool has_secondary_contents = false)
+ {
+    struct tu_resolve_group resolve_group = {};
+ 
+@@ -8012,15 +8246,20 @@ tu_emit_subpass_begin(struct tu_cmd_buffer *cmd)
+ 
+    tu_emit_resolve_group<CHIP>(cmd, &cmd->draw_cs, &resolve_group);
+ 
+-   tu6_emit_zs<CHIP>(cmd, cmd->state.subpass, &cmd->draw_cs);
+-   tu6_emit_mrt<CHIP>(cmd, cmd->state.subpass, &cmd->draw_cs);
++   tu6_emit_zs<CHIP>(cmd, cmd->state.subpass, &cmd->draw_cs, has_secondary_contents);
++   tu6_emit_mrt<CHIP>(cmd, cmd->state.subpass, &cmd->draw_cs, true, has_secondary_contents);
+    tu6_emit_render_cntl<CHIP>(cmd, cmd->state.subpass, &cmd->draw_cs, false);
+ 
+    if (CHIP >= A7XX) {
+       tu7_emit_subpass_shading_rate<CHIP>(cmd, cmd->state.subpass, &cmd->draw_cs);
+    }
+ 
+-   tu_set_input_attachments<CHIP>(cmd, cmd->state.subpass);
++   if (defer_input_att) {
++      cmd->tb_dynamic_input_att_pending = true;
++   } else {
++      tu_set_input_attachments<CHIP>(cmd, cmd->state.subpass);
++      cmd->tb_dynamic_input_att_pending = false;
++   }
+ 
+    vk_cmd_set_cb_attachment_count(&cmd->vk, cmd->state.subpass->color_count);
+ 
+@@ -8033,8 +8272,10 @@ tu_set_render_area(struct tu_cmd_buffer *cmd,
+                    const void *pNext)
+ {
+    const struct VkMultiviewPerViewRenderAreasRenderPassBeginInfoQCOM *info =
+-      vk_find_struct_const(pNext,
+-                           MULTIVIEW_PER_VIEW_RENDER_AREAS_RENDER_PASS_BEGIN_INFO_QCOM);
++      pNext
++         ? vk_find_struct_const(pNext,
++                                MULTIVIEW_PER_VIEW_RENDER_AREAS_RENDER_PASS_BEGIN_INFO_QCOM)
++         : NULL;
+ 
+    if (info && info->perViewRenderAreaCount != 0) {
+       memcpy(cmd->state.render_areas, info->pPerViewRenderAreas,
+@@ -8075,8 +8316,10 @@ tu_CmdBeginRenderPass2(VkCommandBuffer commandBuffer,
+    VK_FROM_HANDLE(tu_framebuffer, fb, pRenderPassBegin->framebuffer);
+ 
+    const struct VkRenderPassAttachmentBeginInfo *pAttachmentInfo =
+-      vk_find_struct_const(pRenderPassBegin->pNext,
+-                           RENDER_PASS_ATTACHMENT_BEGIN_INFO);
++      pRenderPassBegin->pNext
++         ? vk_find_struct_const(pRenderPassBegin->pNext,
++                                RENDER_PASS_ATTACHMENT_BEGIN_INFO)
++         : NULL;
+ 
+    cmd->state.pass = pass;
+    cmd->state.subpass = pass->subpasses;
+@@ -8086,15 +8329,20 @@ tu_CmdBeginRenderPass2(VkCommandBuffer commandBuffer,
+    cmd->state.fdm_per_layer = pass->has_layered_fdm;
+ 
+    if (pass->attachment_count > 0) {
+-      VK_MULTIALLOC(ma);
+-      vk_multialloc_add(&ma, &cmd->state.attachments,
+-                        const struct tu_image_view *, pass->attachment_count);
+-      vk_multialloc_add(&ma, &cmd->state.clear_values, VkClearValue,
+-                        pass->attachment_count);
+-      if (!vk_multialloc_alloc(&ma, &cmd->vk.pool->alloc,
+-                               VK_SYSTEM_ALLOCATION_SCOPE_OBJECT)) {
+-         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+-         return;
++      if (tu_rp_can_use_inline_attachments(pass->attachment_count)) {
++         cmd->state.attachments = cmd->tb_inline_attachments;
++         cmd->state.clear_values = cmd->tb_inline_clear_values;
++      } else {
++         VK_MULTIALLOC(ma);
++         vk_multialloc_add(&ma, &cmd->state.attachments,
++                           const struct tu_image_view *, pass->attachment_count);
++         vk_multialloc_add(&ma, &cmd->state.clear_values, VkClearValue,
++                           pass->attachment_count);
++         if (!vk_multialloc_alloc(&ma, &cmd->vk.pool->alloc,
++                                  VK_SYSTEM_ALLOCATION_SCOPE_OBJECT)) {
++            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
++            return;
++         }
+       }
+    }
+ 
+@@ -8150,15 +8398,29 @@ tu_CmdBeginRenderPass2(VkCommandBuffer commandBuffer,
+          TU_CMD_FLAG_WAIT_FOR_IDLE;
+    }
+ 
++   const bool has_secondary_contents =
++      pSubpassBeginInfo->contents != VK_SUBPASS_CONTENTS_INLINE;
++   if (unlikely(has_secondary_contents)) {
++      cmd->tb_mrt_nonzero_mask = TU_MRT_ALL_MASK;
++      cmd->tb_zs_hw_none = false;
++      cmd->tb_lrz_hw_disabled = false;
++   }
++
+    tu_lrz_begin_renderpass<CHIP>(cmd);
++   if (unlikely(has_secondary_contents))
++      cmd->tb_lrz_hw_disabled = false;
+ 
+    tu_fill_render_pass_state(&cmd->state.vk_rp,
+                              &cmd->state.vk_mv,
+                              pass, cmd->state.subpass);
+    tu_renderpass_begin(cmd);
+-   tu_emit_subpass_begin<CHIP>(cmd);
+-
+-   cmd->patchpoints_ctx = ralloc_context(NULL);
++   const bool defer_input_att = tu_can_defer_legacy_input_attachments(
++      pass->subpass_count,
++      pass->subpasses[0].input_count,
++      !has_secondary_contents,
++      pass->subpasses[0].custom_resolve,
++      cmd->device->autotune && cmd->device->autotune->get_switch_away_amble_size() != 0u);
++   tu_emit_subpass_begin<CHIP>(cmd, defer_input_att, has_secondary_contents);
+ }
+ TU_GENX(tu_CmdBeginRenderPass2);
+ 
+@@ -8315,11 +8577,20 @@ tu_CmdBeginRendering(VkCommandBuffer commandBuffer,
+       cmd->state.dirty |= TU_CMD_DIRTY_COMPUTE_DESC_SETS;
+    }
+ 
++   const bool has_secondary_contents =
++      (pRenderingInfo->flags & VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT) != 0;
++   if (unlikely(has_secondary_contents)) {
++      cmd->tb_mrt_nonzero_mask = TU_MRT_ALL_MASK;
++      cmd->tb_zs_hw_none = false;
++      cmd->tb_lrz_hw_disabled = false;
++   }
++
+    /* We can't track LRZ across command buffer boundaries, so we have to
+     * disable LRZ when resuming/suspending unless we can track on the GPU.
+     */
+    if ((resuming || suspending) &&
+        !cmd->device->physical_device->info->props.has_lrz_dir_tracking) {
++      cmd->tb_lrz_hw_disabled = false;
+       cmd->state.lrz.valid = false;
+    } else {
+       if (resuming)
+@@ -8327,6 +8598,8 @@ tu_CmdBeginRendering(VkCommandBuffer commandBuffer,
+       else
+          tu_lrz_begin_renderpass<CHIP>(cmd);
+    }
++   if (unlikely(has_secondary_contents))
++      cmd->tb_lrz_hw_disabled = false;
+ 
+    tu_renderpass_begin(cmd);
+ 
+@@ -8351,8 +8624,21 @@ tu_CmdBeginRendering(VkCommandBuffer commandBuffer,
+                              cmd->state.pass, cmd->state.subpass);
+ 
+    if (!resuming) {
+-      cmd->patchpoints_ctx = ralloc_context(NULL);
+-      tu_emit_subpass_begin<CHIP>(cmd);
++      const uint32_t disallow_flags =
++         VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT |
++         VK_RENDERING_SUSPENDING_BIT |
++         VK_RENDERING_RESUMING_BIT |
++         VK_RENDERING_CUSTOM_RESOLVE_BIT_EXT;
++      const bool defer_input_att = tu_can_defer_dynamic_input_attachments(
++         cmd->state.pass == &cmd->dynamic_pass,
++         pRenderingInfo->flags,
++         disallow_flags,
++         cmd->state.pass->subpass_count,
++         cmd->state.subpass->custom_resolve,
++         cmd->device->autotune && cmd->device->autotune->get_switch_away_amble_size() != 0u);
++      tu_emit_subpass_begin<CHIP>(cmd, defer_input_att, has_secondary_contents);
++   } else {
++      cmd->tb_dynamic_input_att_pending = false;
+    }
+ 
+    if (suspending && !resuming) {
+@@ -8387,7 +8673,13 @@ tu_CmdSetRenderingAttachmentLocationsKHR(
+ 
+    vk_common_CmdSetRenderingAttachmentLocationsKHR(commandBuffer, pLocationInfo);
+ 
+-   tu6_emit_mrt<CHIP>(cmd, cmd->state.subpass, &cmd->draw_cs);
++   if (cmd->tb_mrt_zeroing_elided) {
++      /* Prevent multi-tile GMEM replay from observing mid-pass remapped MRTs
++       * when subpass begin skipped zeroing previously-zero MRT slots. */
++      cmd->state.rp.disable_gmem = true;
++   }
++   cmd->tb_mrt_nonzero_mask = TU_MRT_ALL_MASK;
++   tu6_emit_mrt<CHIP>(cmd, cmd->state.subpass, &cmd->draw_cs, false, false);
+    tu6_emit_render_cntl<CHIP>(cmd, cmd->state.subpass, &cmd->draw_cs, false);
+ 
+    /* Same case as a drawcall not writing to some color attachments, but not
+@@ -8467,6 +8759,7 @@ tu_CmdSetRenderingInputAttachmentIndicesKHR(
+    subpass->input_count = input_count;
+ 
+    tu_set_input_attachments<CHIP>(cmd, subpass);
++   cmd->tb_dynamic_input_att_pending = false;
+ }
+ TU_GENX(tu_CmdSetRenderingInputAttachmentIndicesKHR);
+ 
+@@ -8507,7 +8800,8 @@ tu_CmdNextSubpass2(VkCommandBuffer commandBuffer,
+ 
+    tu_next_subpass_lrz(cmd, subpass, new_subpass);
+ 
+-   if (cmd->state.tiling->possible) {
++   const struct tu_tiling_config *tiling = tu_cmd_ensure_tiling(cmd);
++   if (tiling->possible) {
+       if (cmd->state.pass->has_fdm)
+          tu_cs_set_writeable(cs, true);
+ 
+@@ -8529,7 +8823,7 @@ tu_CmdNextSubpass2(VkCommandBuffer commandBuffer,
+ 
+    tu6_emit_sysmem_resolves<CHIP>(cmd, cs, subpass);
+ 
+-   if (cmd->state.tiling->possible)
++   if (tiling->possible)
+       tu_cond_exec_end(cs);
+ 
+    /* Handle dependencies for the next subpass */
+@@ -9614,6 +9908,14 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
+    if (cmd->vk.dynamic_graphics_state.ds.stencil.test_enable)
+       rp->drawcall_bandwidth_per_sample_sum += stencil_bandwidth * 2;
+ 
++   if (unlikely(cmd->tb_dynamic_input_att_pending)) {
++      const struct tu_shader *fs = cmd->state.shaders[MESA_SHADER_FRAGMENT];
++      if (fs && fs->fs.dynamic_input_attachments_used) {
++         tu_set_input_attachments<CHIP>(cmd, cmd->state.subpass);
++         cmd->tb_dynamic_input_att_pending = false;
++      }
++   }
++
+    if (cmd->state.dirty & TU_CMD_DIRTY_FS)
+       tu_flush_dynamic_input_attachments(cmd);
+ 
+@@ -11003,7 +11305,9 @@ tu_CmdEndRenderPass2(VkCommandBuffer commandBuffer,
+       cmd_buffer->state.renderpass_cache.pending_flush_bits;
+    TU_CALLX(cmd_buffer->device, tu_subpass_barrier)(cmd_buffer, &cmd_buffer->state.pass->end_barrier, true);
+ 
+-   vk_free(&cmd_buffer->vk.pool->alloc, cmd_buffer->state.attachments);
++   if (cmd_buffer->state.attachments &&
++       cmd_buffer->state.attachments != cmd_buffer->tb_inline_attachments)
++      vk_free(&cmd_buffer->vk.pool->alloc, cmd_buffer->state.attachments);
+ 
+    tu_reset_render_pass(cmd_buffer);
+ 
+@@ -11121,8 +11425,7 @@ tu_darwin_set_renderpass_store_dontcare(VkCommandBuffer cmd_buf,
+       }
+    }
+ 
+-   if (demoted > 0)
+-      p_atomic_add(&tu_render_pass_cost_counts[TU_RP_STAT_DONTCARE_STORES_DEMOTED], demoted);
++   tu_rp_cost_local_add(&cmd->tb_rp_cost_local, TU_RP_STAT_DONTCARE_STORES_DEMOTED, demoted);
+    if (changed)
+       tu_render_pass_update_store_state(cmd->device, pass);
+ }
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.h b/src/freedreno/vulkan/tu_cmd_buffer.h
+index 5cde12c..8df9d42 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.h
++++ b/src/freedreno/vulkan/tu_cmd_buffer.h
+@@ -20,6 +20,19 @@
+ #include "tu_pass.h"
+ #include "tu_pipeline.h"
+ #include "tu_tile_config.h"
++#include "tu_tiling_cache.h"
++
++void
++tu_tiling_config_compute(struct tu_tiling_config *out,
++                         const struct tu_framebuffer *fb,
++                         const struct tu_device *device,
++                         const struct tu_render_pass *pass,
++                         int gmem_layout,
++                         uint32_t divisor,
++                         bool prefer_wide_linear = false);
++
++const struct tu_tiling_config *
++tu_cmd_lookup_tiling_config(struct tu_cmd_buffer *cmd);
+ 
+ enum tu_draw_state_group_id
+ {
+@@ -794,6 +807,26 @@ struct tu_cmd_buffer
+    uint8_t tb_perf_fs_blend_en;
+    uint8_t tb_perf_fs_meta_valid;
+ #endif
++   /* TB376FC: Per-command-buffer dynamic tiling cache (survives CB reset for
++    * the same device) and conservative bound graphics pipeline tracker.
++    * Strictly appended at the tail of tu_cmd_buffer to preserve all offsets. */
++   struct {
++      struct tu_tiling_cache_key key;
++      struct tu_tiling_config tiling;
++      bool valid;
++   } tb_tiling_cache[TU_TILING_CACHE_SIZE];
++   uint8_t tb_tiling_cache_next;
++   const struct tu_graphics_pipeline *tb_bound_gfx_pipeline;
++   uint32_t tb_bound_gfx_rp_attachments;
++   bool tb_dynamic_input_att_pending;
++   struct tu_rp_cost_local_batch tb_rp_cost_local;
++   const struct tu_image_view *tb_inline_attachments[TU_INLINE_RENDER_PASS_ATTACHMENTS];
++   VkClearValue tb_inline_clear_values[TU_INLINE_RENDER_PASS_ATTACHMENTS];
++   /* Per-CB HW state caches strictly appended at the tail to preserve ABI. */
++   uint8_t tb_mrt_nonzero_mask;
++   bool tb_mrt_zeroing_elided;
++   bool tb_zs_hw_none;
++   bool tb_lrz_hw_disabled;
+ };
+ VK_DEFINE_HANDLE_CASTS(tu_cmd_buffer, vk.base, VkCommandBuffer,
+                        VK_OBJECT_TYPE_COMMAND_BUFFER)
+@@ -818,14 +851,25 @@ tu_darwin_perf_note_cmd_cb(struct tu_cmd_buffer *cmd)
+ 
+ extern const struct vk_command_buffer_ops tu_cmd_buffer_ops;
+ 
++static inline const struct tu_tiling_config *
++tu_cmd_ensure_tiling(struct tu_cmd_buffer *cmd)
++{
++   if (unlikely(!cmd->state.tiling))
++      cmd->state.tiling = tu_cmd_lookup_tiling_config(cmd);
++   return cmd->state.tiling;
++}
++
+ static inline uint32_t
+ tu_attachment_gmem_offset(struct tu_cmd_buffer *cmd,
+                           const struct tu_render_pass_attachment *att,
+                           uint32_t layer)
+ {
+    assert(cmd->state.gmem_layout < TU_GMEM_LAYOUT_COUNT);
++   if (!layer)
++      return att->gmem_offset[cmd->state.gmem_layout];
++   const struct tu_tiling_config *tiling = tu_cmd_ensure_tiling(cmd);
+    return att->gmem_offset[cmd->state.gmem_layout] +
+-      layer * cmd->state.tiling->tile0.width * cmd->state.tiling->tile0.height *
++      layer * tiling->tile0.width * tiling->tile0.height *
+       att->cpp;
+ }
+ 
+@@ -835,8 +879,11 @@ tu_attachment_gmem_offset_stencil(struct tu_cmd_buffer *cmd,
+                                   uint32_t layer)
+ {
+    assert(cmd->state.gmem_layout < TU_GMEM_LAYOUT_COUNT);
++   if (!layer)
++      return att->gmem_offset_stencil[cmd->state.gmem_layout];
++   const struct tu_tiling_config *tiling = tu_cmd_ensure_tiling(cmd);
+    return att->gmem_offset_stencil[cmd->state.gmem_layout] +
+-      layer * cmd->state.tiling->tile0.width * cmd->state.tiling->tile0.height *
++      layer * tiling->tile0.width * tiling->tile0.height *
+       att->samples;
+ }
+ 
+@@ -988,6 +1035,8 @@ _tu_create_fdm_bin_patchpoint(struct tu_cmd_buffer *cmd,
+                               void *state,
+                               unsigned state_size)
+ {
++   if (!cmd->patchpoints_ctx)
++      cmd->patchpoints_ctx = ralloc_context(NULL);
+    void *data = ralloc_size(cmd->patchpoints_ctx, state_size);
+    memcpy(data, state, state_size);
+    assert(cs->writeable);
+diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
+index e71f76e..0721227 100644
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -3406,6 +3406,8 @@ fail_queues:
+    return result;
+ }
+ 
++static void tu_fb_pool_drain(void);
++
+ VKAPI_ATTR void VKAPI_CALL
+ tu_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
+ {
+@@ -3451,6 +3453,7 @@ tu_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
+    tu_cs_finish(&device->sub_cs);
+ 
+    free(device->perfcntrs_pass_cs_entries);
++   tu_fb_pool_drain();
+ 
+    if (device->dbg_cmdbuf_stomp_cs) {
+       tu_cs_finish(device->dbg_cmdbuf_stomp_cs);
+@@ -4310,6 +4313,48 @@ tu_init_msrtss_attachments(struct tu_device *device,
+    return VK_SUCCESS;
+ }
+ 
++static struct tu_framebuffer *tb_fb_pool[TU_FB_POOL_SIZE];
++
++static struct tu_framebuffer *
++tu_fb_pool_acquire(void)
++{
++   for (unsigned i = 0; i < TU_FB_POOL_SIZE; ++i) {
++      if (__atomic_load_n(&tb_fb_pool[i], __ATOMIC_RELAXED) != NULL) {
++         struct tu_framebuffer *fb =
++            __atomic_exchange_n(&tb_fb_pool[i], NULL, __ATOMIC_ACQ_REL);
++         if (fb)
++            return fb;
++      }
++   }
++   return (struct tu_framebuffer *) malloc(
++      sizeof(struct tu_framebuffer) +
++      TU_FB_POOL_MAX_ATTACHMENTS * sizeof(struct tu_image_view *));
++}
++
++static void
++tu_fb_pool_release(struct tu_framebuffer *fb)
++{
++   for (unsigned i = 0; i < TU_FB_POOL_SIZE; ++i) {
++      if (__atomic_load_n(&tb_fb_pool[i], __ATOMIC_RELAXED) == NULL) {
++         struct tu_framebuffer *expected = NULL;
++         if (__atomic_compare_exchange_n(&tb_fb_pool[i], &expected, fb, false,
++                                         __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
++            return;
++      }
++   }
++   free(fb);
++}
++
++static void
++tu_fb_pool_drain(void)
++{
++   for (unsigned i = 0; i < TU_FB_POOL_SIZE; ++i) {
++      struct tu_framebuffer *fb =
++         __atomic_exchange_n(&tb_fb_pool[i], NULL, __ATOMIC_ACQ_REL);
++      free(fb);
++   }
++}
++
+ VKAPI_ATTR VkResult VKAPI_CALL
+ tu_CreateFramebuffer(VkDevice _device,
+                      const VkFramebufferCreateInfo *pCreateInfo,
+@@ -4334,20 +4379,42 @@ tu_CreateFramebuffer(VkDevice _device,
+    struct tu_image_view **attachments;
+    struct tu_image *images;
+    struct tu_image_view *iviews;
+-   VK_MULTIALLOC(ma);
+-   vk_multialloc_add(&ma, &framebuffer, struct tu_framebuffer, 1);
+-   vk_multialloc_add(&ma, &attachments, struct tu_image_view *,
+-                     (imageless ? 0 : pCreateInfo->attachmentCount) +
+-                     msrtss_attachment_count);
+-   if (msrtss_attachment_count) {
+-      vk_multialloc_add(&ma, &images, struct tu_image,
+-                        msrtss_attachment_count);
+-      vk_multialloc_add(&ma, &iviews, struct tu_image_view,
++
++   if (tu_fb_pool_eligible(pAllocator != NULL, imageless,
++                           msrtss_attachment_count,
++                           pCreateInfo->attachmentCount,
++                           pass->attachment_count)) {
++      framebuffer = tu_fb_pool_acquire();
++      if (!framebuffer)
++         return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
++      vk_object_base_init(&device->vk, &framebuffer->base,
++                          VK_OBJECT_TYPE_FRAMEBUFFER);
++      framebuffer->depth_mem = NULL;
++      framebuffer->color_mem = NULL;
++      framebuffer->initd_divisor = TU_FB_POOL_MAGIC;
++   } else {
++      VK_MULTIALLOC(ma);
++      vk_multialloc_add(&ma, &framebuffer, struct tu_framebuffer, 1);
++      vk_multialloc_add(&ma, &attachments, struct tu_image_view *,
++                        (imageless ? 0 : pCreateInfo->attachmentCount) +
+                         msrtss_attachment_count);
++      if (msrtss_attachment_count) {
++         vk_multialloc_add(&ma, &images, struct tu_image,
++                           msrtss_attachment_count);
++         vk_multialloc_add(&ma, &iviews, struct tu_image_view,
++                           msrtss_attachment_count);
++         if (!vk_object_multizalloc(
++                &device->vk, &ma, pAllocator, VK_OBJECT_TYPE_FRAMEBUFFER))
++            return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
++      } else {
++         if (!vk_object_multialloc(
++                &device->vk, &ma, pAllocator, VK_OBJECT_TYPE_FRAMEBUFFER))
++            return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
++         framebuffer->depth_mem = NULL;
++         framebuffer->color_mem = NULL;
++      }
++      framebuffer->initd_divisor = 0u;
+    }
+-   if (!vk_object_multizalloc(
+-      &device->vk, &ma, pAllocator, VK_OBJECT_TYPE_FRAMEBUFFER))
+-      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+ 
+    framebuffer->attachment_count = pass->attachment_count;
+    framebuffer->width = pCreateInfo->width;
+@@ -4404,7 +4471,10 @@ tu_CreateFramebuffer(VkDevice _device,
+       }
+    }
+ 
+-   tu_framebuffer_init_tiling_config(framebuffer, device, pass);
++   /* Tiling configuration is resolved lazily via per-CB cmd->tb_tiling_cache
++    * so transient VkFramebuffers stay compact (~96 B) and shared VkFramebuffers
++    * remain completely immutable across threads.
++    */
+ 
+    /* For MSRTSS, allocate extra images that are tied to the VkFramebuffer */
+    if (msrtss_attachment_count > 0) {
+@@ -4466,7 +4536,7 @@ tu_setup_dynamic_framebuffer(struct tu_cmd_buffer *cmd_buffer,
+          view->image->max_tile_h_constraint_fdm;
+    }
+ 
+-   tu_framebuffer_init_tiling_config(framebuffer, cmd_buffer->device, pass);
++   framebuffer->initd_divisor = 0u;
+ }
+ 
+ VkResult
+@@ -4531,6 +4601,13 @@ tu_DestroyFramebuffer(VkDevice _device,
+    if (fb->color_mem)
+       tu_destroy_memory(device, fb->color_mem);
+ 
++   if (fb->initd_divisor == TU_FB_POOL_MAGIC) {
++      vk_object_base_finish(&fb->base);
++      fb->initd_divisor = 0u;
++      tu_fb_pool_release(fb);
++      return;
++   }
++
+    vk_object_free(&device->vk, pAllocator, fb);
+ }
+ 
+diff --git a/src/freedreno/vulkan/tu_lrz.cc b/src/freedreno/vulkan/tu_lrz.cc
+index 1daad1e..c08c089 100644
+--- a/src/freedreno/vulkan/tu_lrz.cc
++++ b/src/freedreno/vulkan/tu_lrz.cc
+@@ -332,6 +332,7 @@ template <chip CHIP>
+ void
+ tu_lrz_begin_resumed_renderpass(struct tu_cmd_buffer *cmd)
+ {
++   cmd->tb_lrz_hw_disabled = false;
+     /* Track LRZ valid state */
+    memset(&cmd->state.lrz, 0, sizeof(cmd->state.lrz));
+ 
+@@ -375,6 +376,30 @@ tu_lrz_begin_renderpass(struct tu_cmd_buffer *cmd)
+    cmd->state.rp.lrz_write_disable_reason = NULL;
+    cmd->state.rp.lrz_write_disabled_at_draw = 0;
+ 
++   const bool is_primary = cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY;
++   const bool is_sr = cmd->state.suspending || cmd->state.resuming ||
++                      cmd->state.suspend_resume != SR_NONE;
++   const bool depth_unused =
++      pass->subpass_count == 1u &&
++      pass->subpasses[0].depth_stencil_attachment.attachment == VK_ATTACHMENT_UNUSED;
++
++   if (depth_unused && is_primary && !is_sr) {
++      const bool skip_emit = tu_lrz_can_skip_color_only_begin(
++         is_primary, pass->subpass_count, is_sr, false, depth_unused,
++         cmd->tb_lrz_hw_disabled);
++      memset(&cmd->state.lrz, 0, sizeof(cmd->state.lrz));
++      if (unlikely(TU_DEBUG(NOLRZ)))
++         cmd->state.dirty |= TU_CMD_DIRTY_LRZ;
++      if (!skip_emit) {
++         tu6_write_lrz_cntl<CHIP>(cmd, &cmd->cs, {});
++         tu6_emit_lrz_buffer<CHIP>(&cmd->cs, NULL);
++         cmd->tb_lrz_hw_disabled = true;
++      }
++      return;
++   }
++
++   cmd->tb_lrz_hw_disabled = false;
++
+    bool multiple_lrz_attachments = false;
+    uint32_t prev_depth_a = VK_ATTACHMENT_UNUSED;
+    for (uint32_t subpass_idx = 0; subpass_idx < cmd->state.pass->subpass_count; subpass_idx++) {
+@@ -438,6 +463,7 @@ TU_GENX(tu_lrz_begin_renderpass);
+ void
+ tu_lrz_begin_secondary_cmdbuf(struct tu_cmd_buffer *cmd)
+ {
++   cmd->tb_lrz_hw_disabled = false;
+    memset(&cmd->state.lrz, 0, sizeof(cmd->state.lrz));
+    uint32_t a = cmd->state.subpass->depth_stencil_attachment.attachment;
+    if (a != VK_ATTACHMENT_UNUSED) {
+@@ -503,6 +529,7 @@ tu_lrz_tiling_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
+    if (!cmd->state.lrz.image_view)
+       return;
+ 
++   cmd->tb_lrz_hw_disabled = false;
+    struct tu_lrz_state *lrz = &cmd->state.lrz;
+ 
+    tu6_emit_lrz_buffer<CHIP>(cs, lrz->image_view->image);
+@@ -680,6 +707,7 @@ tu_lrz_before_tile(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
+    if (!lrz->image_view) {
+       tu6_emit_lrz_buffer<CHIP>(cs, NULL);
+    } else {
++      cmd->tb_lrz_hw_disabled = false;
+       tu6_emit_lrz_buffer<CHIP>(cs, lrz->image_view->image);
+ 
+       if (CHIP >= A7XX) {
+@@ -714,6 +742,7 @@ tu_lrz_before_sysmem_br(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
+    if (!lrz->image_view) {
+       tu6_emit_lrz_buffer<CHIP>(cs, NULL);
+    } else {
++      cmd->tb_lrz_hw_disabled = false;
+       tu_lrz_clear_resource(cmd, cs);
+ 
+       tu6_emit_lrz_buffer<CHIP>(cs, lrz->image_view->image);
+@@ -785,6 +814,7 @@ void
+ tu_lrz_tiling_end(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
+ {
+    if (cmd->state.lrz.fast_clear || cmd->state.lrz.gpu_dir_tracking) {
++      cmd->tb_lrz_hw_disabled = false;
+       tu6_emit_lrz_buffer<CHIP>(cs, cmd->state.lrz.image_view->image);
+ 
+       if (cmd->state.lrz.gpu_dir_tracking) {
+@@ -843,6 +873,7 @@ tu_lrz_sysmem_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
+    if (!cmd->state.lrz.image_view)
+       return;
+ 
++   cmd->tb_lrz_hw_disabled = false;
+    /* Actually, LRZ buffer could be filled in sysmem, in theory to
+     * be used in another renderpass, but the benefit is rather dubious.
+     */
+@@ -901,6 +932,7 @@ tu_disable_lrz(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
+    if (!image->lrz_layout.lrz_total_size)
+       return;
+ 
++   cmd->tb_lrz_hw_disabled = false;
+    trace_start_disable_lrz(&cmd->trace, &cmd->cs, cmd, image->vk.format,
+                            image->vk.extent.width, image->vk.extent.height);
+ 
+@@ -982,6 +1014,7 @@ tu_lrz_clear_depth_image(struct tu_cmd_buffer *cmd,
+    if (!range)
+       return;
+ 
++   cmd->tb_lrz_hw_disabled = false;
+    bool fast_clear = image->lrz_layout.lrz_fc_size &&
+                      tu_lrzfc_depth_supported<CHIP>(pDepthStencil->depth) &&
+                      !TU_DEBUG(NOLRZFC);
+@@ -1371,6 +1404,8 @@ tu6_emit_lrz(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
+ {
+    const uint32_t a = cmd->state.subpass->depth_stencil_attachment.attachment;
+    struct __GRAS_LRZ_CNTL gras_lrz_cntl = tu6_calculate_lrz_state<CHIP>(cmd, a);
++   if (gras_lrz_cntl.enable)
++      cmd->tb_lrz_hw_disabled = false;
+ 
+    tu6_write_lrz_cntl<CHIP>(cmd, cs, gras_lrz_cntl);
+    tu_cs_emit_regs(cs, A6XX_RB_LRZ_CNTL(.enable = gras_lrz_cntl.enable));
+diff --git a/src/freedreno/vulkan/tu_pass.cc b/src/freedreno/vulkan/tu_pass.cc
+index af25145..87746e3 100644
+--- a/src/freedreno/vulkan/tu_pass.cc
++++ b/src/freedreno/vulkan/tu_pass.cc
+@@ -1458,8 +1458,10 @@ tu_setup_dynamic_render_pass(struct tu_cmd_buffer *cmd_buffer,
+    struct tu_subpass *subpass = &cmd_buffer->dynamic_subpasses[0];
+    struct tu_subpass *resolve_subpass = &cmd_buffer->dynamic_subpasses[1];
+    const VkMultisampledRenderToSingleSampledInfoEXT *msrtss =
+-      vk_find_struct_const(info->pNext,
+-                           MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_INFO_EXT);
++      info->pNext
++         ? vk_find_struct_const(info->pNext,
++                                MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_INFO_EXT)
++         : NULL;
+ 
+    *pass = {};
+    *subpass = {};
+@@ -1510,8 +1512,10 @@ tu_setup_dynamic_render_pass(struct tu_cmd_buffer *cmd_buffer,
+     * tu_render_pass_patch_input_gmem(). Initialize this for all possible
+     * attachments now so we don't have to update it later.
+     */
+-   for (unsigned i = 0; i < ARRAY_SIZE(cmd_buffer->dynamic_input_attachments);
+-        i++) {
++   const unsigned input_init_count =
++      MIN2(subpass->input_count,
++           (uint32_t) ARRAY_SIZE(cmd_buffer->dynamic_input_attachments));
++   for (unsigned i = 0; i < input_init_count; i++) {
+       subpass->input_attachments[i].patch_input_gmem = true;
+    }
+ 
+@@ -1727,8 +1731,10 @@ tu_setup_dynamic_render_pass(struct tu_cmd_buffer *cmd_buffer,
+    pass->user_attachment_count = a;
+ 
+    const VkRenderingFragmentDensityMapAttachmentInfoEXT *fdm_info =
+-      vk_find_struct_const(info->pNext,
+-                           RENDERING_FRAGMENT_DENSITY_MAP_ATTACHMENT_INFO_EXT);
++      info->pNext
++         ? vk_find_struct_const(info->pNext,
++                                RENDERING_FRAGMENT_DENSITY_MAP_ATTACHMENT_INFO_EXT)
++         : NULL;
+    if (fdm_info && fdm_info->imageView != VK_NULL_HANDLE &&
+        !tu_render_pass_disable_fdm(device, pass)) {
+       VK_FROM_HANDLE(tu_image_view, view, fdm_info->imageView);
+@@ -1750,8 +1756,10 @@ tu_setup_dynamic_render_pass(struct tu_cmd_buffer *cmd_buffer,
+    }
+ 
+    const VkRenderingFragmentShadingRateAttachmentInfoKHR *fsr_info =
+-      vk_find_struct_const(info->pNext,
+-                           RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_INFO_KHR);
++      info->pNext
++         ? vk_find_struct_const(info->pNext,
++                                RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_INFO_KHR)
++         : NULL;
+    if (fsr_info && fsr_info->imageView != VK_NULL_HANDLE) {
+       VK_FROM_HANDLE(tu_image_view, view, fsr_info->imageView);
+ 
 diff --git a/src/freedreno/vulkan/tu_tiling_cache.h b/src/freedreno/vulkan/tu_tiling_cache.h
 new file mode 100644
+index 0000000..fefa2c2
 --- /dev/null
 +++ b/src/freedreno/vulkan/tu_tiling_cache.h
-@@ -0,0 +1,207 @@
+@@ -0,0 +1,455 @@
 +/*
 + * SPDX-License-Identifier: MIT
 + *
 + * Pure C11/C++17 Turnip CPU hot-path helpers for TB376FC (Adreno 825):
-+ *   1. Exact 8-entry tiling configuration cache key & ring lookup for dynamic
-+ *      rendering (avoids redundant tile-width search + VSC pipe assignment
-+ *      loops across repeated compositor render target sizes and CB resets).
-+ *   2. Exact empty-block predicate for tu_emit_subpass_begin_gmem().
-+ *   3. Conservative Vulkan-spec-sound redundant graphics pipeline bind guard.
++ *   1. Exact 8-entry per-command-buffer tiling configuration cache key & ring
++ *      lookup for both legacy VkFramebuffer and dynamic rendering (avoids
++ *      redundant tile-width search + VSC pipe assignment loops across repeated
++ *      compositor render target sizes and CB resets without mutating shared
++ *      VkFramebuffer storage).
++ *   2. Inline render-pass attachment/clear-value storage predicate (<= 8 atts).
++ *   3. Exact empty-block predicate for tu_emit_subpass_begin_gmem().
++ *   4. Conservative Vulkan-spec-sound redundant graphics pipeline bind guard.
 + */
 +
 +#ifndef TU_TILING_CACHE_H
@@ -21,7 +1731,38 @@ new file mode 100644
 +#include <stddef.h>
 +#include <stdint.h>
 +
-+#define TU_TILING_CACHE_SIZE 8u
++#define TU_TILING_CACHE_SIZE 16u
++#define TU_INLINE_RENDER_PASS_ATTACHMENTS 8u
++#define TU_FB_POOL_SIZE 16u
++#define TU_FB_POOL_MAX_ATTACHMENTS 8u
++#define TU_FB_POOL_MAGIC UINT32_C(0x54424650)
++
++static inline bool
++tu_fb_pool_eligible(bool has_custom_allocator,
++                    bool imageless,
++                    uint32_t msrtss_attachment_count,
++                    uint32_t create_attachment_count,
++                    uint32_t pass_attachment_count)
++{
++   return !has_custom_allocator &&
++          !imageless &&
++          msrtss_attachment_count == 0u &&
++          create_attachment_count == pass_attachment_count &&
++          pass_attachment_count <= TU_FB_POOL_MAX_ATTACHMENTS;
++}
++
++static inline bool
++tu_rp_can_use_inline_attachments(uint32_t attachment_count)
++{
++   return attachment_count > 0u &&
++          attachment_count <= TU_INLINE_RENDER_PASS_ATTACHMENTS;
++}
++
++static inline uint8_t
++tu_tiling_cache_next_slot(uint8_t cur_idx)
++{
++   return (uint8_t) ((cur_idx + 1u) & (TU_TILING_CACHE_SIZE - 1u));
++}
 +
 +struct tu_tiling_cache_key {
 +   uint32_t width;
@@ -36,7 +1777,40 @@ new file mode 100644
 +   uint8_t  gmem_layout;   /* (uint8_t)gmem_layout */
 +   uint8_t  divisor;       /* (uint8_t)divisor */
 +   uint8_t  rmode;         /* (uint8_t)tu_sheng_render_mode() */
++   uint8_t  wide_linear;   /* prefer wide horizontal-stripe linear tiles ? 1u : 0u */
 +};
++
++static inline struct tu_tiling_cache_key
++tu_tiling_cache_make_key_ex(uint32_t width,
++                            uint32_t height,
++                            uint32_t layers,
++                            uint32_t gmem_pixels,
++                            uint32_t tile_align_w,
++                            uint32_t min_cpp,
++                            uint32_t max_tile_w,
++                            uint32_t max_tile_h,
++                            bool has_fdm,
++                            uint32_t gmem_layout,
++                            uint32_t divisor,
++                            char rmode,
++                            bool wide_linear)
++{
++   struct tu_tiling_cache_key k;
++   k.width = width;
++   k.height = height;
++   k.layers = layers;
++   k.gmem_pixels = gmem_pixels;
++   k.tile_align_w = tile_align_w;
++   k.min_cpp = min_cpp;
++   k.max_tile_w = max_tile_w;
++   k.max_tile_h = max_tile_h;
++   k.has_fdm = has_fdm ? 1u : 0u;
++   k.gmem_layout = (uint8_t) gmem_layout;
++   k.divisor = (uint8_t) divisor;
++   k.rmode = (uint8_t) rmode;
++   k.wide_linear = wide_linear ? 1u : 0u;
++   return k;
++}
 +
 +static inline struct tu_tiling_cache_key
 +tu_tiling_cache_make_key(uint32_t width,
@@ -52,20 +1826,10 @@ new file mode 100644
 +                         uint32_t divisor,
 +                         char rmode)
 +{
-+   struct tu_tiling_cache_key k;
-+   k.width = width;
-+   k.height = height;
-+   k.layers = layers;
-+   k.gmem_pixels = gmem_pixels;
-+   k.tile_align_w = tile_align_w;
-+   k.min_cpp = min_cpp;
-+   k.max_tile_w = max_tile_w;
-+   k.max_tile_h = max_tile_h;
-+   k.has_fdm = has_fdm ? 1u : 0u;
-+   k.gmem_layout = (uint8_t) gmem_layout;
-+   k.divisor = (uint8_t) divisor;
-+   k.rmode = (uint8_t) rmode;
-+   return k;
++   return tu_tiling_cache_make_key_ex(width, height, layers, gmem_pixels,
++                                      tile_align_w, min_cpp, max_tile_w,
++                                      max_tile_h, has_fdm, gmem_layout,
++                                      divisor, rmode, false);
 +}
 +
 +static inline bool
@@ -83,7 +1847,8 @@ new file mode 100644
 +          a->has_fdm == b->has_fdm &&
 +          a->gmem_layout == b->gmem_layout &&
 +          a->divisor == b->divisor &&
-+          a->rmode == b->rmode;
++          a->rmode == b->rmode &&
++          a->wide_linear == b->wide_linear;
 +}
 +
 +/* Returns true iff tu_emit_subpass_begin_gmem() will emit at least one GPU
@@ -177,6 +1942,65 @@ new file mode 100644
 +          !tracks_preempt_latency;
 +}
 +
++/* Returns true iff tu_choose_gmem_layout() may defer cmd->state.tiling lookup
++ * until a GMEM / autotune-bandwidth / input-attachment consumer actually needs
++ * tile geometry. Skips tiling cache lookup and tile computation entirely on
++ * single-subpass, single-layer SYSMEM passes (~95%+ of Control Center passes).
++ */
++static inline bool
++tu_can_defer_tiling_lookup(bool has_fdm,
++                           uint32_t subpass_count,
++                           uint32_t layers,
++                           uint32_t input_count,
++                           bool has_custom_resolve,
++                           bool is_suspending_or_resuming,
++                           bool tracks_preempt_latency)
++{
++   return !has_fdm &&
++          subpass_count == 1u &&
++          layers <= 1u &&
++          input_count == 0u &&
++          !has_custom_resolve &&
++          !is_suspending_or_resuming &&
++          !tracks_preempt_latency;
++}
++
++/* Returns true iff a legacy VkRenderPass in tu_CmdBeginRenderPass2() may defer
++ * tu_set_input_attachments(). For primary inline single-subpass passes with
++ * immutable input_count == 0 and no preempt-latency draw-state borrowing, both
++ * input-attachment draw state groups are already disabled by tu_init_hw /
++ * tu_disable_draw_states. */
++static inline bool
++tu_can_defer_legacy_input_attachments(uint32_t subpass_count,
++                                      uint32_t input_count,
++                                      bool inline_contents,
++                                      bool has_custom_resolve,
++                                      bool tracks_preempt_latency)
++{
++   return subpass_count == 1u &&
++          input_count == 0u &&
++          inline_contents &&
++          !has_custom_resolve &&
++          !tracks_preempt_latency;
++}
++
++/* Returns true iff tu_autotune::cmd_buf_ctx::reset() may reuse its existing
++ * rp_entry_batch in-place instead of heap-allocating a new shared_ptr batch. */
++static inline bool
++tu_autotune_can_reuse_batch(bool has_batch,
++                            long use_count,
++                            bool is_active,
++                            bool entries_empty,
++                            bool batch_tracks_preempt,
++                            bool want_tracks_preempt)
++{
++   return has_batch &&
++          use_count == 1L &&
++          !is_active &&
++          entries_empty &&
++          batch_tracks_preempt == want_tracks_preempt;
++}
++
 +/* Per-command-buffer non-atomic accumulator for TU_RP_STAT_* counters.
 + * Eliminates 6-8 seq_cst global atomics per render pass on high-pass-count
 + * compositor CBs (100-148 passes/frame in Control Center), flushing nonzero
@@ -209,650 +2033,343 @@ new file mode 100644
 +   batch->dirty = false;
 +}
 +
++/* -------------------------------------------------------------------------
++ * Per-CB Redundant Render-Pass State Elision Helpers (MRT / ZS / LRZ / Barriers)
++ * ------------------------------------------------------------------------- */
++
++#define TU_MRT_ALL_MASK UINT8_C(0xFF)
++
++/* Return true iff tu6_emit_mrt() may elide zero-writes for unused MRT slots
++ * that are already known to be zero from prior passes in the same primary CB.
++ * Strictly disabled for secondary CBs, multi-subpass passes (tile replay could
++ * otherwise observe a later subpass's MRT on tile 1+), suspend/resume chains,
++ * passes with secondary contents, and dynamic attachment location remapping. */
++static inline bool
++tu_mrt_can_track_nonzero(bool is_primary_cb,
++                         uint32_t subpass_count,
++                         bool is_suspending_or_resuming,
++                         bool has_secondary_contents)
++{
++   return is_primary_cb &&
++          subpass_count == 1u &&
++          !is_suspending_or_resuming &&
++          !has_secondary_contents;
++}
++
++/* Compute the bitmask of unused MRT slots [0..7] that MUST be zeroed in
++ * tu6_emit_mrt(), plus the updated potentially-nonzero mask and whether any
++ * unused MRT zero-write was elided. */
++static inline uint8_t
++tu_mrt_compute_zero_mask(uint8_t written_mask,
++                         uint8_t prev_nonzero_mask,
++                         bool tracking_allowed,
++                         uint8_t *out_next_nonzero_mask,
++                         bool *out_elided_any)
++{
++   const uint8_t unused = (uint8_t) (~written_mask);
++   if (!tracking_allowed) {
++      if (out_next_nonzero_mask)
++         *out_next_nonzero_mask = TU_MRT_ALL_MASK;
++      if (out_elided_any)
++         *out_elided_any = false;
++      return unused;
++   }
++   const uint8_t to_zero = (uint8_t) (unused & prev_nonzero_mask);
++   if (out_next_nonzero_mask)
++      *out_next_nonzero_mask = written_mask;
++   if (out_elided_any)
++      *out_elided_any = (to_zero != unused);
++   return to_zero;
++}
++
++/* Tight upper bound on tu_crb register slots needed by tu6_emit_mrt() so
++ * single-RT passes reserve ~23 slots instead of 86 (reducing draw_cs spills). */
++static inline uint32_t
++tu_mrt_crb_reg_budget(uint32_t color_count,
++                      uint8_t prev_nonzero_mask,
++                      bool tracking_allowed)
++{
++   const uint32_t max_budget = 10u * 8u + 6u;
++   if (!tracking_allowed)
++      return max_budget;
++   uint32_t prev_bits = 0u;
++   for (uint8_t m = prev_nonzero_mask; m != 0u; m &= (uint8_t) (m - 1u))
++      prev_bits++;
++   const uint32_t budget = 10u * color_count + 7u * prev_bits + 6u;
++   return (budget < max_budget) ? budget : max_budget;
++}
++
++/* Return true iff tu6_emit_zs() may skip re-emitting DEPTH6_NONE / STENCIL(0)
++ * on a color-only pass because prior HW state in this primary CB is already
++ * DEPTH6_NONE and no depth/stencil pass, secondary CB, or GMEM pass intervened. */
++static inline bool
++tu_zs_can_skip_none_emit(bool is_primary_cb,
++                         uint32_t subpass_count,
++                         bool is_suspending_or_resuming,
++                         bool has_secondary_contents,
++                         bool depth_attachment_unused,
++                         bool prev_zs_hw_none)
++{
++   return is_primary_cb &&
++          subpass_count == 1u &&
++          !is_suspending_or_resuming &&
++          !has_secondary_contents &&
++          depth_attachment_unused &&
++          prev_zs_hw_none;
++}
++
++/* Return true iff tu_lrz_begin_renderpass() may take the color-only fast path
++ * skipping both subpass scans and redundant GRAS_LRZ_CNTL(0)/LRZ_BUFFER(NULL)
++ * writes because LRZ is already disabled in HW on this primary CB. */
++static inline bool
++tu_lrz_can_skip_color_only_begin(bool is_primary_cb,
++                                 uint32_t subpass_count,
++                                 bool is_suspending_or_resuming,
++                                 bool has_secondary_contents,
++                                 bool depth_attachment_unused,
++                                 bool prev_lrz_hw_disabled)
++{
++   return is_primary_cb &&
++          subpass_count == 1u &&
++          !is_suspending_or_resuming &&
++          !has_secondary_contents &&
++          depth_attachment_unused &&
++          prev_lrz_hw_disabled;
++}
++
++/* Return true iff a tu_subpass_barrier() invocation has zero stage masks and
++ * zero incoherent CCU write flags, making both tu_flush_for_access() and
++ * tu_flush_for_stage() provable no-ops. */
++static inline bool
++tu_subpass_barrier_is_noop(uint64_t src_stage_mask,
++                           uint64_t dst_stage_mask,
++                           bool incoherent_ccu_color,
++                           bool incoherent_ccu_depth)
++{
++   return src_stage_mask == UINT64_C(0) &&
++          dst_stage_mask == UINT64_C(0) &&
++          !incoherent_ccu_color &&
++          !incoherent_ccu_depth;
++}
++
++/* Return true iff tu_renderpass_begin() needs to scan attachments for either
++ * VK_IMAGE_CREATE_SUBSAMPLED_BIT_EXT (only legal when FDM is enabled) or the
++ * exact-height linear RT SYSMEM fallback toggle (only active when the default-on
++ * exact-height RT GMEM path is explicitly disabled). */
++static inline bool
++tu_renderpass_begin_needs_att_scan(bool pass_has_fdm,
++                                   bool dev_fdm_enabled,
++                                   bool exact_height_rt_gmem_enabled)
++{
++   return pass_has_fdm || dev_fdm_enabled || !exact_height_rt_gmem_enabled;
++}
++
 +#endif /* TU_TILING_CACHE_H */
-diff --git a/src/freedreno/vulkan/tu_cmd_buffer.h b/src/freedreno/vulkan/tu_cmd_buffer.h
---- a/src/freedreno/vulkan/tu_cmd_buffer.h
-+++ b/src/freedreno/vulkan/tu_cmd_buffer.h
-@@ -20,6 +20,13 @@
- #include "tu_pass.h"
- #include "tu_pipeline.h"
- #include "tu_tile_config.h"
-+#include "tu_tiling_cache.h"
-+
-+void
-+tu_framebuffer_init_tiling_config_layout(struct tu_framebuffer *fb,
-+                                         const struct tu_device *device,
-+                                         const struct tu_render_pass *pass,
-+                                         int gmem_layout);
- 
- enum tu_draw_state_group_id
- {
-@@ -794,6 +801,19 @@
-    uint8_t tb_perf_fs_blend_en;
-    uint8_t tb_perf_fs_meta_valid;
- #endif
-+   /* TB376FC: Per-command-buffer dynamic tiling cache (survives CB reset for
-+    * the same device) and conservative bound graphics pipeline tracker.
-+    * Strictly appended at the tail of tu_cmd_buffer to preserve all offsets. */
-+   struct {
-+      struct tu_tiling_cache_key key;
-+      struct tu_tiling_config tiling;
-+      bool valid;
-+   } tb_tiling_cache[TU_TILING_CACHE_SIZE];
-+   uint8_t tb_tiling_cache_next;
-+   const struct tu_graphics_pipeline *tb_bound_gfx_pipeline;
-+   uint32_t tb_bound_gfx_rp_attachments;
-+   bool tb_dynamic_input_att_pending;
-+   struct tu_rp_cost_local_batch tb_rp_cost_local;
- };
- VK_DEFINE_HANDLE_CASTS(tu_cmd_buffer, vk.base, VkCommandBuffer,
-                        VK_OBJECT_TYPE_COMMAND_BUFFER)
-@@ -988,6 +1008,8 @@
-                               void *state,
-                               unsigned state_size)
- {
-+   if (!cmd->patchpoints_ctx)
-+      cmd->patchpoints_ctx = ralloc_context(NULL);
-    void *data = ralloc_size(cmd->patchpoints_ctx, state_size);
-    memcpy(data, state, state_size);
-    assert(cs->writeable);
-diff --git a/src/freedreno/vulkan/tu_util.h b/src/freedreno/vulkan/tu_util.h
---- a/src/freedreno/vulkan/tu_util.h
-+++ b/src/freedreno/vulkan/tu_util.h
-@@ -140,6 +140,12 @@
-                                   const struct tu_device *device,
-                                   const struct tu_render_pass *pass);
- 
-+void
-+tu_framebuffer_init_tiling_config_layout(struct tu_framebuffer *fb,
-+                                         const struct tu_device *device,
-+                                         const struct tu_render_pass *pass,
-+                                         int gmem_layout);
-+
- const struct tu_tiling_config *
- tu_framebuffer_get_tiling_config(struct tu_framebuffer *fb,
-                                  const struct tu_device *device,
 diff --git a/src/freedreno/vulkan/tu_util.cc b/src/freedreno/vulkan/tu_util.cc
+index 800c2ad..4bb6637 100644
 --- a/src/freedreno/vulkan/tu_util.cc
 +++ b/src/freedreno/vulkan/tu_util.cc
-@@ -528,6 +528,34 @@
+@@ -18,6 +18,7 @@
+ #include "tu_device.h"
+ #include "tu_pass.h"
+ #include "tu_frame_diagnostic.h"
++#include "tu_exact_height_linear.h"
+ #include "tu_gmem_policy.h"
+ 
+ static const struct debug_control tu_debug_options[] = {
+@@ -228,14 +229,15 @@ __vk_startup_errorf(struct tu_instance *instance,
+ }
+ 
+ static void
+-tu_tiling_config_update_tile_layout(struct tu_framebuffer *fb,
++tu_tiling_config_update_tile_layout(struct tu_tiling_config *tiling,
++                                    const struct tu_framebuffer *fb,
+                                     const struct tu_device *dev,
+                                     const struct tu_render_pass *pass,
+-                                    enum tu_gmem_layout gmem_layout)
++                                    enum tu_gmem_layout gmem_layout,
++                                    bool prefer_wide_linear)
+ {
+    const uint32_t tile_align_w = pass->tile_align_w;
+    uint32_t tile_align_h = dev->physical_device->info->tile_align_h;
+-   struct tu_tiling_config *tiling = &fb->tiling[gmem_layout];
+ 
+    *tiling = (struct tu_tiling_config) {
+       /* Put in dummy values that will assertion fail in register setup using
+@@ -298,6 +300,30 @@ tu_tiling_config_update_tile_layout(struct tu_framebuffer *fb,
+    const uint32_t max_tile_height =
+       MIN3(dev->physical_device->info->tile_max_h,
+            align(fb->height, tile_align_h), fb->max_tile_h_constraint);
++
++   if (prefer_wide_linear) {
++      const struct tu_linear_wide_tile_input wide_in = {
++         .env_enabled = true,
++         .chip_gen = dev->physical_device->info->chip,
++         .has_fdm = pass->has_fdm,
++         .layers = layers,
++         .fb_width = fb->width,
++         .fb_height = fb->height,
++         .gmem_pixels = pass->gmem_pixels[gmem_layout],
++         .tile_align_w = tile_align_w,
++         .tile_align_h = tile_align_h,
++         .max_tile_width = max_tile_width,
++         .max_tile_height = max_tile_height,
++      };
++      struct tu_linear_wide_tile_result wide_res = {};
++      if (tu_linear_wide_tile_compute(&wide_in, &wide_res)) {
++         tiling->possible = true;
++         tiling->tile0 = (VkExtent2D) { wide_res.tile_w, wide_res.tile_h };
++         tiling->vsc.tile_count = (VkExtent2D) { wide_res.tiles_x, wide_res.tiles_y };
++         goto post_tile_select;
++      }
++   }
++
+    for (tile_size.width = tile_align_w; tile_size.width <= max_tile_width;
+         tile_size.width += tile_align_w) {
+       tile_size.height = pass->gmem_pixels[gmem_layout] / (tile_size.width * layers);
+@@ -344,6 +370,7 @@ tu_tiling_config_update_tile_layout(struct tu_framebuffer *fb,
+       }
+    }
+ 
++post_tile_select:
+    /* If forcing binning, try to get at least 2 tiles in each direction. */
+    if (TU_DEBUG(FORCEBIN) && tiling->possible) {
+       if (tiling->vsc.tile_count.width == 1 && tiling->tile0.width != tile_align_w) {
+@@ -528,31 +555,29 @@ tu_tiling_config_update_binning(struct tu_vsc_config *vsc, const struct tu_devic
  }
  
  void
-+tu_framebuffer_init_tiling_config_layout(struct tu_framebuffer *fb,
-+                                         const struct tu_device *device,
-+                                         const struct tu_render_pass *pass,
-+                                         int gmem_layout)
-+{
-+   struct tu_tiling_config *tiling = &fb->tiling[gmem_layout];
-+   tu_tiling_config_update_tile_layout(fb, device, pass,
-+                                       (enum tu_gmem_layout) gmem_layout);
-+   if (!tiling->possible)
-+      return;
-+
-+   struct tu_vsc_config *vsc = &tiling->vsc;
-+   tu_tiling_config_update_pipe_layout(vsc, device, pass->has_fdm);
-+   tu_tiling_config_update_binning(vsc, device);
-+   tu_tiling_config_update_pipes(vsc, device);
-+
-+   if (pass->has_fdm) {
-+      struct tu_vsc_config *fdm_offset_vsc = &tiling->fdm_offset_vsc;
-+      fdm_offset_vsc->tile_count = (VkExtent2D) {
-+         vsc->tile_count.width + 1, vsc->tile_count.height + 1
-+      };
-+      tu_tiling_config_update_pipe_layout(fdm_offset_vsc, device, true);
-+      tu_tiling_config_update_binning(fdm_offset_vsc, device);
-+      tu_tiling_config_update_pipes(fdm_offset_vsc, device);
-+   }
-+}
-+
-+void
- tu_framebuffer_init_tiling_config(struct tu_framebuffer *fb,
-                                   const struct tu_device *device,
-                                   const struct tu_render_pass *pass)
-@@ -541,25 +569,7 @@
-          *tiling = fb->tiling[TU_GMEM_LAYOUT_FULL];
-          continue;
-       }
+-tu_framebuffer_init_tiling_config(struct tu_framebuffer *fb,
+-                                  const struct tu_device *device,
+-                                  const struct tu_render_pass *pass)
++tu_tiling_config_compute(struct tu_tiling_config *out,
++                         const struct tu_framebuffer *fb,
++                         const struct tu_device *device,
++                         const struct tu_render_pass *pass,
++                         int gmem_layout,
++                         uint32_t divisor,
++                         bool prefer_wide_linear)
+ {
+-   for (int gmem_layout = 0; gmem_layout < TU_GMEM_LAYOUT_COUNT; gmem_layout++) {
+-      struct tu_tiling_config *tiling = &fb->tiling[gmem_layout];
+-      if (tu_gmem_policy_can_reuse_full_tiling(
+-             gmem_layout == TU_GMEM_LAYOUT_AVOID_CCU,
+-             pass->gmem_pixels[TU_GMEM_LAYOUT_FULL],
+-             pass->gmem_pixels[TU_GMEM_LAYOUT_AVOID_CCU])) {
+-         *tiling = fb->tiling[TU_GMEM_LAYOUT_FULL];
+-         continue;
+-      }
 -      tu_tiling_config_update_tile_layout(fb, device, pass,
 -                                          (enum tu_gmem_layout) gmem_layout);
 -      if (!tiling->possible)
 -         continue;
 -
 -      struct tu_vsc_config *vsc = &tiling->vsc;
--      tu_tiling_config_update_pipe_layout(vsc, device, pass->has_fdm);
--      tu_tiling_config_update_binning(vsc, device);
--      tu_tiling_config_update_pipes(vsc, device);
--
--      if (pass->has_fdm) {
++   assert(divisor >= 1 && divisor <= TU_GMEM_LAYOUT_DIVISOR_MAX);
++   assert(divisor == 1 || !pass->has_fdm);
++
++   struct tu_tiling_config cur;
++   tu_tiling_config_update_tile_layout(&cur, fb, device, pass,
++                                       (enum tu_gmem_layout) gmem_layout,
++                                       prefer_wide_linear);
++   if (cur.possible) {
++      struct tu_vsc_config *vsc = &cur.vsc;
+       tu_tiling_config_update_pipe_layout(vsc, device, pass->has_fdm);
+       tu_tiling_config_update_binning(vsc, device);
+       tu_tiling_config_update_pipes(vsc, device);
+ 
+       if (pass->has_fdm) {
 -         struct tu_vsc_config *fdm_offset_vsc = &tiling->fdm_offset_vsc;
--         fdm_offset_vsc->tile_count = (VkExtent2D) {
--            vsc->tile_count.width + 1, vsc->tile_count.height + 1
--         };
--         tu_tiling_config_update_pipe_layout(fdm_offset_vsc, device, true);
--         tu_tiling_config_update_binning(fdm_offset_vsc, device);
--         tu_tiling_config_update_pipes(fdm_offset_vsc, device);
--      }
-+      tu_framebuffer_init_tiling_config_layout(fb, device, pass, gmem_layout);
-    }
- 
-    fb->initd_divisor = 1;
-diff --git a/src/freedreno/vulkan/tu_pass.cc b/src/freedreno/vulkan/tu_pass.cc
---- a/src/freedreno/vulkan/tu_pass.cc
-+++ b/src/freedreno/vulkan/tu_pass.cc
-@@ -1458,8 +1458,10 @@
-    struct tu_subpass *subpass = &cmd_buffer->dynamic_subpasses[0];
-    struct tu_subpass *resolve_subpass = &cmd_buffer->dynamic_subpasses[1];
-    const VkMultisampledRenderToSingleSampledInfoEXT *msrtss =
--      vk_find_struct_const(info->pNext,
--                           MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_INFO_EXT);
-+      info->pNext
-+         ? vk_find_struct_const(info->pNext,
-+                                MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_INFO_EXT)
-+         : NULL;
- 
-    *pass = {};
-    *subpass = {};
-@@ -1510,8 +1512,10 @@
-     * tu_render_pass_patch_input_gmem(). Initialize this for all possible
-     * attachments now so we don't have to update it later.
-     */
--   for (unsigned i = 0; i < ARRAY_SIZE(cmd_buffer->dynamic_input_attachments);
--        i++) {
-+   const unsigned input_init_count =
-+      MIN2(subpass->input_count,
-+           (uint32_t) ARRAY_SIZE(cmd_buffer->dynamic_input_attachments));
-+   for (unsigned i = 0; i < input_init_count; i++) {
-       subpass->input_attachments[i].patch_input_gmem = true;
-    }
- 
-@@ -1727,8 +1731,10 @@
-    pass->user_attachment_count = a;
- 
-    const VkRenderingFragmentDensityMapAttachmentInfoEXT *fdm_info =
--      vk_find_struct_const(info->pNext,
--                           RENDERING_FRAGMENT_DENSITY_MAP_ATTACHMENT_INFO_EXT);
-+      info->pNext
-+         ? vk_find_struct_const(info->pNext,
-+                                RENDERING_FRAGMENT_DENSITY_MAP_ATTACHMENT_INFO_EXT)
-+         : NULL;
-    if (fdm_info && fdm_info->imageView != VK_NULL_HANDLE &&
-        !tu_render_pass_disable_fdm(device, pass)) {
-       VK_FROM_HANDLE(tu_image_view, view, fdm_info->imageView);
-@@ -1750,8 +1756,10 @@
-    }
- 
-    const VkRenderingFragmentShadingRateAttachmentInfoKHR *fsr_info =
--      vk_find_struct_const(info->pNext,
--                           RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_INFO_KHR);
-+      info->pNext
-+         ? vk_find_struct_const(info->pNext,
-+                                RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_INFO_KHR)
-+         : NULL;
-    if (fsr_info && fsr_info->imageView != VK_NULL_HANDLE) {
-       VK_FROM_HANDLE(tu_image_view, view, fsr_info->imageView);
- 
-diff --git a/src/freedreno/vulkan/tu_clear_blit.cc b/src/freedreno/vulkan/tu_clear_blit.cc
---- a/src/freedreno/vulkan/tu_clear_blit.cc
-+++ b/src/freedreno/vulkan/tu_clear_blit.cc
-@@ -6421,8 +6421,56 @@
- 
-    cmd->state.gmem_layout_divisor = cmd->device->autotune->get_tile_size_divisor(cmd);
- 
--   cmd->state.tiling = tu_framebuffer_get_tiling_config(cmd->state.framebuffer, cmd->device, cmd->state.pass,
--                                                        cmd->state.gmem_layout, cmd->state.gmem_layout_divisor);
-+   if (cmd->state.framebuffer == &cmd->dynamic_framebuffer) {
-+      struct tu_framebuffer *fb = cmd->state.framebuffer;
-+      const struct tu_render_pass *pass = cmd->state.pass;
-+      const int layout = cmd->state.gmem_layout;
-+      const uint32_t divisor = cmd->state.gmem_layout_divisor;
-+      const struct tu_tiling_cache_key key = tu_tiling_cache_make_key(
-+         fb->width,
-+         fb->height,
-+         MAX2(fb->layers, pass->num_views),
-+         pass->gmem_pixels[layout],
-+         pass->tile_align_w,
-+         pass->min_cpp,
-+         fb->max_tile_w_constraint,
-+         fb->max_tile_h_constraint,
-+         pass->has_fdm,
-+         (uint32_t) layout,
-+         divisor,
-+         tu_sheng_render_mode());
-+      struct tu_tiling_config *slot =
-+         &fb->tiling[(TU_GMEM_LAYOUT_COUNT * (divisor - 1)) + layout];
-+      bool hit = false;
-+      for (unsigned i = 0; i < TU_TILING_CACHE_SIZE; ++i) {
-+         if (cmd->tb_tiling_cache[i].valid &&
-+             tu_tiling_cache_key_equal(&cmd->tb_tiling_cache[i].key, &key)) {
-+            *slot = cmd->tb_tiling_cache[i].tiling;
-+            fb->initd_divisor = divisor;
-+            cmd->state.tiling = slot;
-+            hit = true;
-+            break;
-+         }
-+      }
-+      if (!hit) {
-+         tu_framebuffer_init_tiling_config_layout(fb, cmd->device, pass, layout);
-+         fb->initd_divisor = 1;
-+         const struct tu_tiling_config *res = tu_framebuffer_get_tiling_config(
-+            fb, cmd->device, pass, layout, divisor);
-+         const uint8_t idx =
-+            (uint8_t) (cmd->tb_tiling_cache_next & (TU_TILING_CACHE_SIZE - 1u));
-+         cmd->tb_tiling_cache[idx].key = key;
-+         cmd->tb_tiling_cache[idx].tiling = *res;
-+         cmd->tb_tiling_cache[idx].valid = true;
-+         cmd->tb_tiling_cache_next =
-+            (uint8_t) ((idx + 1u) & (TU_TILING_CACHE_SIZE - 1u));
-+         cmd->state.tiling = res;
-+      }
-+   } else {
-+      cmd->state.tiling = tu_framebuffer_get_tiling_config(
-+         cmd->state.framebuffer, cmd->device, cmd->state.pass,
-+         cmd->state.gmem_layout, cmd->state.gmem_layout_divisor);
-+   }
- }
- 
- struct apply_store_coords_state {
-diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
---- a/src/freedreno/vulkan/tu_cmd_buffer.cc
-+++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
-@@ -2263,6 +2263,8 @@
-    tu_cs_emit(cs, CP_SET_DRAW_STATE__2_ADDR_HI(0));
- 
-    cmd->state.dirty |= TU_CMD_DIRTY_DRAW_STATE;
-+   cmd->tb_bound_gfx_pipeline = NULL;
-+   cmd->tb_bound_gfx_rp_attachments = 0u;
- }
- 
- template <chip CHIP>
-@@ -3107,6 +3109,18 @@
-                          tu_emit_input_attachments<CHIP>(cmd, subpass, false));
- }
- 
-+template <chip CHIP>
-+static void
-+tu_flush_pending_input_attachments(struct tu_cmd_buffer *cmd)
-+{
-+   if (!cmd->tb_dynamic_input_att_pending)
-+      return;
-+   if (cmd->state.pass && cmd->state.subpass)
-+      tu_set_input_attachments<CHIP>(cmd, cmd->state.subpass);
-+   cmd->tb_dynamic_input_att_pending = false;
-+}
-+TU_GENX(tu_flush_pending_input_attachments);
-+
- static void
- tu_trace_start_render_pass(struct tu_cmd_buffer *cmd)
- {
-@@ -4713,6 +4727,23 @@
- 
- /* Always-on lock-free render-pass cost counters (zero locks, zero GPU timestamps). */
- static uint64_t tu_render_pass_cost_counts[TU_RP_STAT_COUNT];
-+static_assert(TU_RP_STAT_COUNT == TU_RP_COST_LOCAL_COUNT,
-+              "tu_rp_cost_local_batch size must match TU_RP_STAT_COUNT");
-+
-+static inline void
-+tu_flush_rp_cost_local(struct tu_cmd_buffer *cmd)
-+{
-+   if (!cmd->tb_rp_cost_local.dirty)
-+      return;
-+   for (uint32_t i = 0u; i < TU_RP_STAT_COUNT; ++i) {
-+      const uint64_t v = cmd->tb_rp_cost_local.counts[i];
-+      if (v) {
-+         p_atomic_add(&tu_render_pass_cost_counts[i], v);
-+         cmd->tb_rp_cost_local.counts[i] = 0u;
-+      }
-+   }
-+   cmd->tb_rp_cost_local.dirty = false;
-+}
- 
- void
- tu_render_pass_cost_note_nobin_sysmem(void)
-@@ -4727,15 +4758,15 @@
-    if (!pass)
-       return 0ull;
- 
--   p_atomic_inc(&tu_render_pass_cost_counts[TU_RP_STAT_PASSES_TOTAL]);
-+   tu_rp_cost_local_add(&cmd->tb_rp_cost_local, TU_RP_STAT_PASSES_TOTAL, 1u);
-    if (!sysmem) {
--      p_atomic_inc(&tu_render_pass_cost_counts[TU_RP_STAT_PASSES_GMEM]);
-+      tu_rp_cost_local_add(&cmd->tb_rp_cost_local, TU_RP_STAT_PASSES_GMEM, 1u);
-    } else {
-       const char *reason = cmd->state.rp.gmem_disable_reason;
-       if (reason && strcmp(reason, "Autotune selected sysmem") == 0)
--         p_atomic_inc(&tu_render_pass_cost_counts[TU_RP_STAT_PASSES_SYSMEM_AUTOTUNE]);
-+         tu_rp_cost_local_add(&cmd->tb_rp_cost_local, TU_RP_STAT_PASSES_SYSMEM_AUTOTUNE, 1u);
-       else
--         p_atomic_inc(&tu_render_pass_cost_counts[TU_RP_STAT_PASSES_SYSMEM_FORCED]);
-+         tu_rp_cost_local_add(&cmd->tb_rp_cost_local, TU_RP_STAT_PASSES_SYSMEM_FORCED, 1u);
-    }
- 
-    uint64_t pass_pixels = 0;
-@@ -4786,21 +4817,14 @@
-    }
- 
-    if (!sysmem && has_transient_unbacked)
--      p_atomic_inc(&tu_render_pass_cost_counts[TU_RP_STAT_PASSES_GMEM_TRANSIENT]);
--   if (ubwc_cnt)
--      p_atomic_add(&tu_render_pass_cost_counts[TU_RP_STAT_RT_ATT_UBWC], ubwc_cnt);
--   if (tiled_no_ubwc_cnt)
--      p_atomic_add(&tu_render_pass_cost_counts[TU_RP_STAT_RT_ATT_TILED_NO_UBWC], tiled_no_ubwc_cnt);
--   if (linear_cnt)
--      p_atomic_add(&tu_render_pass_cost_counts[TU_RP_STAT_RT_ATT_LINEAR], linear_cnt);
--   if (loads_cnt)
--      p_atomic_add(&tu_render_pass_cost_counts[TU_RP_STAT_ATT_LOADS], loads_cnt);
--   if (clears_cnt)
--      p_atomic_add(&tu_render_pass_cost_counts[TU_RP_STAT_ATT_CLEARS], clears_cnt);
--   if (stores_cnt)
--      p_atomic_add(&tu_render_pass_cost_counts[TU_RP_STAT_ATT_STORES], stores_cnt);
--   if (resolves_cnt)
--      p_atomic_add(&tu_render_pass_cost_counts[TU_RP_STAT_ATT_RESOLVES], resolves_cnt);
-+      tu_rp_cost_local_add(&cmd->tb_rp_cost_local, TU_RP_STAT_PASSES_GMEM_TRANSIENT, 1u);
-+   tu_rp_cost_local_add(&cmd->tb_rp_cost_local, TU_RP_STAT_RT_ATT_UBWC, ubwc_cnt);
-+   tu_rp_cost_local_add(&cmd->tb_rp_cost_local, TU_RP_STAT_RT_ATT_TILED_NO_UBWC, tiled_no_ubwc_cnt);
-+   tu_rp_cost_local_add(&cmd->tb_rp_cost_local, TU_RP_STAT_RT_ATT_LINEAR, linear_cnt);
-+   tu_rp_cost_local_add(&cmd->tb_rp_cost_local, TU_RP_STAT_ATT_LOADS, loads_cnt);
-+   tu_rp_cost_local_add(&cmd->tb_rp_cost_local, TU_RP_STAT_ATT_CLEARS, clears_cnt);
-+   tu_rp_cost_local_add(&cmd->tb_rp_cost_local, TU_RP_STAT_ATT_STORES, stores_cnt);
-+   tu_rp_cost_local_add(&cmd->tb_rp_cost_local, TU_RP_STAT_ATT_RESOLVES, resolves_cnt);
- 
-    uint32_t total_tiles = 0;
-    uint32_t effective_tiles = 0;
-@@ -4861,8 +4885,8 @@
-          cull_active, cx1, cy1, cx2, cy2);
- 
-       if (!hw_bin && effective_tiles > 0 && cmd->state.rp.drawcall_count > 0) {
--         p_atomic_add(&tu_render_pass_cost_counts[TU_RP_STAT_NOBIN_TILE_DRAWS],
--                      (uint64_t)effective_tiles * cmd->state.rp.drawcall_count);
-+         tu_rp_cost_local_add(&cmd->tb_rp_cost_local, TU_RP_STAT_NOBIN_TILE_DRAWS,
-+                              (uint64_t)effective_tiles * cmd->state.rp.drawcall_count);
++         struct tu_vsc_config *fdm_offset_vsc = &cur.fdm_offset_vsc;
+          fdm_offset_vsc->tile_count = (VkExtent2D) {
+             vsc->tile_count.width + 1, vsc->tile_count.height + 1
+          };
+@@ -562,48 +587,30 @@ tu_framebuffer_init_tiling_config(struct tu_framebuffer *fb,
        }
     }
  
-@@ -4877,8 +4901,7 @@
-       .sysmem = sysmem,
-    };
-    const uint64_t est_bytes = tu_gmem_policy_estimate_pass_dram_bytes(&cost_in);
--   if (est_bytes)
--      p_atomic_add(&tu_render_pass_cost_counts[TU_RP_STAT_EST_DRAM_BYTES], est_bytes);
-+   tu_rp_cost_local_add(&cmd->tb_rp_cost_local, TU_RP_STAT_EST_DRAM_BYTES, est_bytes);
- 
-    uint64_t perf_ts_iova = 0ull;
- #ifdef __APPLE__
-@@ -5103,8 +5126,13 @@
- 
-    /* Patchpoints have been executed */
-    util_dynarray_clear(&cmd_buffer->fdm_bin_patchpoints);
--   ralloc_free(cmd_buffer->patchpoints_ctx);
--   cmd_buffer->patchpoints_ctx = NULL;
-+   if (cmd_buffer->patchpoints_ctx) {
-+      ralloc_free(cmd_buffer->patchpoints_ctx);
-+      cmd_buffer->patchpoints_ctx = NULL;
-+   }
-+   cmd_buffer->tb_bound_gfx_pipeline = NULL;
-+   cmd_buffer->tb_bound_gfx_rp_attachments = 0u;
-+   cmd_buffer->tb_dynamic_input_att_pending = false;
- 
-    /* Discard RP trace contents */
-    u_trace_disable_event_range(cmd_buffer->trace_renderpass_start,
-@@ -5335,10 +5363,18 @@
-    cmd_buffer->tb_perf_fs_meta_valid = 0u;
- #endif
- 
--   ralloc_free(cmd_buffer->patchpoints_ctx);
--   ralloc_free(cmd_buffer->pre_chain.patchpoints_ctx);
--   cmd_buffer->patchpoints_ctx = NULL;
--   cmd_buffer->pre_chain.patchpoints_ctx = NULL;
-+   if (cmd_buffer->patchpoints_ctx) {
-+      ralloc_free(cmd_buffer->patchpoints_ctx);
-+      cmd_buffer->patchpoints_ctx = NULL;
-+   }
-+   if (cmd_buffer->pre_chain.patchpoints_ctx) {
-+      ralloc_free(cmd_buffer->pre_chain.patchpoints_ctx);
-+      cmd_buffer->pre_chain.patchpoints_ctx = NULL;
-+   }
-+   tu_flush_rp_cost_local(cmd_buffer);
-+   cmd_buffer->tb_bound_gfx_pipeline = NULL;
-+   cmd_buffer->tb_bound_gfx_rp_attachments = 0u;
-+   cmd_buffer->tb_dynamic_input_att_pending = false;
-    util_dynarray_clear(&cmd_buffer->fdm_bin_patchpoints);
-    util_dynarray_clear(&cmd_buffer->pre_chain.fdm_bin_patchpoints);
-    util_dynarray_clear(&cmd_buffer->vis_stream_patchpoints);
-@@ -5399,6 +5435,10 @@
-    cmd_buffer->vk.dynamic_graphics_state.ms.sample_locations = &cmd_buffer->state.sl;
-    cmd_buffer->state.index_size = 0xff; /* dirty restart index */
-    cmd_buffer->state.gmem_layout = TU_GMEM_LAYOUT_COUNT; /* dirty value */
-+   tu_flush_rp_cost_local(cmd_buffer);
-+   cmd_buffer->tb_bound_gfx_pipeline = NULL;
-+   cmd_buffer->tb_bound_gfx_rp_attachments = 0u;
-+   cmd_buffer->tb_dynamic_input_att_pending = false;
- 
-    tu_cache_init(&cmd_buffer->state.cache);
-    tu_cache_init(&cmd_buffer->state.renderpass_cache);
-@@ -5527,7 +5567,7 @@
-                                         cmd_buffer->state.subpass->color_count);
-          cmd_buffer->state.dirty |= TU_CMD_DIRTY_SUBPASS;
- 
--         cmd_buffer->patchpoints_ctx = ralloc_context(NULL);
-+         /* patchpoints_ctx is lazily allocated in _tu_create_fdm_bin_patchpoint(). */
- 
-          /* We can't set the gmem layout here, because the state.pass only has
-           * to be compatible (same formats/sample counts) with the primary's
-@@ -6409,6 +6449,8 @@
-    if (TU_DEBUG_START(CHECK_CMD_BUFFER_STATUS))
-       tu_cmd_buffer_status_gpu_write(cmd_buffer, TU_CMD_BUFFER_STATUS_IDLE);
- 
-+   tu_flush_rp_cost_local(cmd_buffer);
-+
-    tu_cs_end(&cmd_buffer->cs);
-    tu_cs_end(&cmd_buffer->draw_cs);
-    tu_cs_end(&cmd_buffer->draw_epilogue_cs);
-@@ -6526,6 +6568,8 @@
-    VK_FROM_HANDLE(tu_pipeline, pipeline, _pipeline);
- 
-    if (pipelineBindPoint == VK_PIPELINE_BIND_POINT_COMPUTE) {
-+      cmd->tb_bound_gfx_pipeline = NULL;
-+      cmd->tb_bound_gfx_rp_attachments = 0u;
-       cmd->state.shaders[MESA_SHADER_COMPUTE] =
-          pipeline->shaders[MESA_SHADER_COMPUTE];
-       tu_cs_emit_state_ib(&cmd->cs,
-@@ -6537,6 +6581,32 @@
-    assert(pipelineBindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS);
- 
-    struct tu_graphics_pipeline *gfx_pipeline = tu_pipeline_to_graphics(pipeline);
-+   if (cmd->tb_bound_gfx_pipeline == gfx_pipeline) {
-+      bool any_static_overwritten = false;
-+      for (unsigned w = 0; w < BITSET_WORDS(MESA_VK_DYNAMIC_GRAPHICS_STATE_ENUM_MAX); ++w) {
-+         if (cmd->vk.dynamic_graphics_state.set[w] & pipeline->static_state_mask[w]) {
-+            any_static_overwritten = true;
-+            break;
-+         }
-+      }
-+      if (tu_can_skip_redundant_gfx_pipeline_bind(
-+             cmd->tb_bound_gfx_pipeline,
-+             gfx_pipeline,
-+             cmd->state.pass != NULL,
-+             (cmd->state.dirty & TU_CMD_DIRTY_DRAW_STATE) != 0,
-+             (cmd->state.dirty & TU_CMD_DIRTY_SUBPASS) != 0,
-+             cmd->tb_bound_gfx_rp_attachments,
-+             cmd->state.pass ? cmd->state.vk_rp.attachments : 0u,
-+             any_static_overwritten)) {
-+         /* Restore any pipeline 'keep' static dynamic-state bits omitted from
-+          * pipeline->static_state_mask (e.g. DS_*, VI_BINDINGS_VALID,
-+          * RS_LINE_MODE) if modified dynamically; no-op when values match.
-+          */
-+         vk_cmd_set_dynamic_graphics_state(&cmd->vk,
-+                                           &gfx_pipeline->dynamic_state);
-+         return;
-+      }
-+   }
-    cmd->state.dirty |= TU_CMD_DIRTY_DESC_SETS | TU_CMD_DIRTY_SHADER_CONSTS |
-                        TU_CMD_DIRTY_VS_PARAMS | TU_CMD_DIRTY_PROGRAM;
- 
-@@ -6680,6 +6750,10 @@
-       cmd->state.dirty |= TU_CMD_DIRTY_RAST_ORDER;
-       cmd->state.raster_order_attachment_access_valid = true;
-    }
-+
-+   cmd->tb_bound_gfx_pipeline = cmd->state.pass ? gfx_pipeline : NULL;
-+   cmd->tb_bound_gfx_rp_attachments =
-+      cmd->state.pass ? cmd->state.vk_rp.attachments : 0u;
- }
- 
- void
-@@ -7376,6 +7450,10 @@
-    VkResult result;
- 
-    assert(commandBufferCount > 0);
-+   cmd->tb_bound_gfx_pipeline = NULL;
-+   cmd->tb_bound_gfx_rp_attachments = 0u;
-+   if (unlikely(cmd->tb_dynamic_input_att_pending))
-+      TU_CALLX(cmd->device, tu_flush_pending_input_attachments)(cmd);
- 
-    /* Emit any pending flushes. */
-    if (cmd->state.pass) {
-@@ -7677,6 +7755,32 @@
-    if (subpass->custom_resolve)
-       return;
- 
-+   const bool has_generic_clear =
-+      cmd->device->physical_device->info->props.has_generic_clear;
-+   bool has_any_load = false;
-+   bool has_any_clear = false;
-+   bool has_unpadded_clear = false;
-+   for (uint32_t i = 0; i < cmd->state.pass->attachment_count; ++i) {
-+      const struct tu_render_pass_attachment *att = &cmd->state.pass->attachments[i];
-+      if (att->first_subpass_idx != subpass_idx)
-+         continue;
-+      if (att->load || att->load_stencil)
-+         has_any_load = true;
-+      if (att->clear_mask) {
-+         if (!has_generic_clear)
-+            has_any_clear = true;
-+         else if (cmd->state.attachments[i] &&
-+                  tu_exact_height_bypass_generic_clear(
-+                     tu_image_no_linear_height4_pad(cmd->state.attachments[i]->image)))
-+            has_unpadded_clear = true;
-+      }
-+   }
-+   if (!tu_subpass_begin_gmem_has_work_exact_height(false, subpass_idx,
-+                                             cmd->state.subpass->unresolve_count,
-+                                             has_any_load, has_generic_clear,
-+                                             has_any_clear, has_unpadded_clear))
-+      return;
-+
-    /* If we might choose to bin, then put the loads under a check for geometry
-     * having been binned to this tile.  If we don't choose to bin in the end,
-     * then we will have manually set those registers to say geometry is present.
-@@ -7744,8 +7848,6 @@
-                                     cond_load_allowed, true);
-    }
- 
--   const bool has_generic_clear =
--      cmd->device->physical_device->info->props.has_generic_clear;
-    /* Emit gmem clears that are first used in this subpass (also covering any
-     * no_linear_height4_pad attachment skipped by tu7_emit_subpass_clear when
-     * exact-height linear RT GMEM (TU_EXPLICIT_LINEAR_EXACT_HEIGHT_RT_GMEM=1) is active). */
-@@ -8000,7 +8102,7 @@
-  */
- template <chip CHIP>
- static void
--tu_emit_subpass_begin(struct tu_cmd_buffer *cmd)
-+tu_emit_subpass_begin(struct tu_cmd_buffer *cmd, bool defer_input_att = false)
- {
-    struct tu_resolve_group resolve_group = {};
- 
-@@ -8021,7 +8123,12 @@
-       tu7_emit_subpass_shading_rate<CHIP>(cmd, cmd->state.subpass, &cmd->draw_cs);
-    }
- 
--   tu_set_input_attachments<CHIP>(cmd, cmd->state.subpass);
-+   if (defer_input_att) {
-+      cmd->tb_dynamic_input_att_pending = true;
-+   } else {
-+      tu_set_input_attachments<CHIP>(cmd, cmd->state.subpass);
-+      cmd->tb_dynamic_input_att_pending = false;
-+   }
- 
-    vk_cmd_set_cb_attachment_count(&cmd->vk, cmd->state.subpass->color_count);
- 
-@@ -8034,8 +8141,10 @@
-                    const void *pNext)
- {
-    const struct VkMultiviewPerViewRenderAreasRenderPassBeginInfoQCOM *info =
--      vk_find_struct_const(pNext,
--                           MULTIVIEW_PER_VIEW_RENDER_AREAS_RENDER_PASS_BEGIN_INFO_QCOM);
-+      pNext
-+         ? vk_find_struct_const(pNext,
-+                                MULTIVIEW_PER_VIEW_RENDER_AREAS_RENDER_PASS_BEGIN_INFO_QCOM)
-+         : NULL;
- 
-    if (info && info->perViewRenderAreaCount != 0) {
-       memcpy(cmd->state.render_areas, info->pPerViewRenderAreas,
-@@ -8158,8 +8267,6 @@
-                              pass, cmd->state.subpass);
-    tu_renderpass_begin(cmd);
-    tu_emit_subpass_begin<CHIP>(cmd);
+-   fb->initd_divisor = 1;
+-}
 -
--   cmd->patchpoints_ctx = ralloc_context(NULL);
- }
- TU_GENX(tu_CmdBeginRenderPass2);
+-const struct tu_tiling_config *
+-tu_framebuffer_get_tiling_config(struct tu_framebuffer *fb,
+-                                 const struct tu_device *device,
+-                                 const struct tu_render_pass *pass,
+-                                 int gmem_layout,
+-                                 uint32_t divisor)
+-{
+-   assert(divisor >= 1 && divisor <= TU_GMEM_LAYOUT_DIVISOR_MAX);
+-   assert(divisor == 1 || !pass->has_fdm); /* For FDM, it's expected that FDM alone will be sufficient to
+-                                              appropriately size the tiles for the framebuffer.*/
+-   struct tu_tiling_config *tiling = &fb->tiling[(TU_GMEM_LAYOUT_COUNT * (divisor - 1)) + gmem_layout];
++   for (uint32_t d = 2; d <= divisor; d++) {
++      struct tu_tiling_config next;
++      tu_tiling_config_divide_tile(device, pass, fb, &cur, &next, d);
  
-@@ -8352,8 +8459,21 @@
-                              cmd->state.pass, cmd->state.subpass);
+-   if (divisor > fb->initd_divisor) {
+-      const struct tu_tiling_config *base_tiling =
+-         tu_framebuffer_get_tiling_config(fb, device, pass, gmem_layout, divisor - 1);
+-      tu_tiling_config_divide_tile(device, pass, fb, base_tiling, tiling, divisor);
+-
+-      struct tu_vsc_config *vsc = &tiling->vsc;
+-      if (tiling->possible) {
++      struct tu_vsc_config *vsc = &next.vsc;
++      if (next.possible) {
+          tu_tiling_config_update_pipe_layout(vsc, device, false);
+          tu_tiling_config_update_binning(vsc, device);
+          tu_tiling_config_update_pipes(vsc, device);
  
-    if (!resuming) {
--      cmd->patchpoints_ctx = ralloc_context(NULL);
--      tu_emit_subpass_begin<CHIP>(cmd);
-+      const uint32_t disallow_flags =
-+         VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT |
-+         VK_RENDERING_SUSPENDING_BIT |
-+         VK_RENDERING_RESUMING_BIT |
-+         VK_RENDERING_CUSTOM_RESOLVE_BIT_EXT;
-+      const bool defer_input_att = tu_can_defer_dynamic_input_attachments(
-+         cmd->state.pass == &cmd->dynamic_pass,
-+         pRenderingInfo->flags,
-+         disallow_flags,
-+         cmd->state.pass->subpass_count,
-+         cmd->state.subpass->custom_resolve,
-+         cmd->device->autotune && cmd->device->autotune->get_switch_away_amble_size() != 0u);
-+      tu_emit_subpass_begin<CHIP>(cmd, defer_input_att);
-+   } else {
-+      cmd->tb_dynamic_input_att_pending = false;
-    }
- 
-    if (suspending && !resuming) {
-@@ -8468,6 +8588,7 @@
-    subpass->input_count = input_count;
- 
-    tu_set_input_attachments<CHIP>(cmd, subpass);
-+   cmd->tb_dynamic_input_att_pending = false;
- }
- TU_GENX(tu_CmdSetRenderingInputAttachmentIndicesKHR);
- 
-@@ -9615,6 +9736,14 @@
-    if (cmd->vk.dynamic_graphics_state.ds.stencil.test_enable)
-       rp->drawcall_bandwidth_per_sample_sum += stencil_bandwidth * 2;
- 
-+   if (unlikely(cmd->tb_dynamic_input_att_pending)) {
-+      const struct tu_shader *fs = cmd->state.shaders[MESA_SHADER_FRAGMENT];
-+      if (fs && fs->fs.dynamic_input_attachments_used) {
-+         tu_set_input_attachments<CHIP>(cmd, cmd->state.subpass);
-+         cmd->tb_dynamic_input_att_pending = false;
-+      }
-+   }
-+
-    if (cmd->state.dirty & TU_CMD_DIRTY_FS)
-       tu_flush_dynamic_input_attachments(cmd);
- 
-@@ -11122,8 +11251,7 @@
+-         struct tu_vsc_config *fdm_offset_vsc = &tiling->fdm_offset_vsc;
++         struct tu_vsc_config *fdm_offset_vsc = &next.fdm_offset_vsc;
+          fdm_offset_vsc->tile_count = (VkExtent2D) { ~1, ~1 };
        }
+ 
+-      if (!tiling->possible ||                               /* If tiling is no longer possible, this is pointless. */
+-          (vsc->binning_useful && !vsc->binning_possible) || /* Dividing further without HW binning is a bad idea.  */
+-          (vsc->tile_count.width * vsc->tile_count.height > 100) /* 100 tiles are too many, even with HW binning.   */
+-      ) {
++      if (!next.possible ||
++          (vsc->binning_useful && !vsc->binning_possible) ||
++          (vsc->tile_count.width * vsc->tile_count.height > 100)) {
+          /* Revert to the previous level's tiling configuration. */
+-         *tiling = *base_tiling;
++         next = cur;
+       }
+-
+-      fb->initd_divisor = divisor;
++      cur = next;
     }
  
--   if (demoted > 0)
--      p_atomic_add(&tu_render_pass_cost_counts[TU_RP_STAT_DONTCARE_STORES_DEMOTED], demoted);
-+   tu_rp_cost_local_add(&cmd->tb_rp_cost_local, TU_RP_STAT_DONTCARE_STORES_DEMOTED, demoted);
-    if (changed)
-       tu_render_pass_update_store_state(cmd->device, pass);
+-   return tiling;
++   *out = cur;
  }
+ 
+ void
+diff --git a/src/freedreno/vulkan/tu_util.h b/src/freedreno/vulkan/tu_util.h
+index f73c1f9..c02d854 100644
+--- a/src/freedreno/vulkan/tu_util.h
++++ b/src/freedreno/vulkan/tu_util.h
+@@ -136,16 +136,13 @@ __tu_finishme(const char *file, int line, const char *format, ...)
+    } while (0)
+ 
+ void
+-tu_framebuffer_init_tiling_config(struct tu_framebuffer *fb,
+-                                  const struct tu_device *device,
+-                                  const struct tu_render_pass *pass);
+-
+-const struct tu_tiling_config *
+-tu_framebuffer_get_tiling_config(struct tu_framebuffer *fb,
+-                                 const struct tu_device *device,
+-                                 const struct tu_render_pass *pass,
+-                                 int gmem_layout,
+-                                 uint32_t divisor);
++tu_tiling_config_compute(struct tu_tiling_config *out,
++                         const struct tu_framebuffer *fb,
++                         const struct tu_device *device,
++                         const struct tu_render_pass *pass,
++                         int gmem_layout,
++                         uint32_t divisor,
++                         bool prefer_wide_linear = false);
+ 
+ #define TU_STAGE_MASK ((1 << MESA_SHADER_STAGES) - 1)
+ 

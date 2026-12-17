@@ -557,10 +557,262 @@ static void test_hybrid_interior_blit_policy() {
     assert(!tu_exact_height_tile_safe_for_fast_blit(0u, 736u, 2190u, 3u));
 }
 
+static void test_bottom_strip_split_plan() {
+    tu_exact_height_strip_plan plan{};
+    assert(!tu_exact_height_compute_strip_plan(nullptr, &plan));
+
+    tu_exact_height_hybrid_input base{};
+    base.hybrid_env_enabled = true;
+    base.chip_gen = 8u;
+    base.has_fdm = false;
+    base.per_layer_render_area = false;
+    base.no_linear_height4_pad = true;
+    base.is_tile_linear = true;
+    base.ubwc_enabled = false;
+    base.gmem_align_w = 16u;
+    base.gmem_align_h = 4u;
+    base.width = 3504u;
+    base.height = 2190u;
+    base.cpp = 4u;
+    base.pitch = 3504u * 4u;
+    base.ra_x1 = 0u;
+    base.ra_y1 = 0u;
+    base.ra_x2 = 3504u;
+    base.ra_y2 = 2190u;
+    assert(!tu_exact_height_compute_strip_plan(&base, nullptr));
+
+    // 1. Native 3504x2190 full screen:
+    //    fast  = [0..3503] x [0..2187] (4-row aligned, 99.91% of surface, zero overrun)
+    //    strip = {0, 2188, 3504, 2}    (exact 2-row bottom strip, disjoint from fast)
+    assert(tu_exact_height_compute_strip_plan(&base, &plan));
+    assert(plan.has_fast_region);
+    assert(plan.fast_x1 == 0u && plan.fast_y1 == 0u);
+    assert(plan.fast_x2 == 3503u && plan.fast_y2 == 2187u);
+    assert(((plan.fast_y2 + 1u) % 4u) == 0u);
+    assert(plan.has_strip_region);
+    assert(plan.strip_x == 0u && plan.strip_y == 2188u);
+    assert(plan.strip_w == 3504u && plan.strip_h == 2u);
+    assert(plan.fast_y2 + 1u == plan.strip_y);
+    assert(plan.strip_y + plan.strip_h == 2190u);
+
+    // 2. 4-row-aligned heights (3504x2192, 2880x1800) need NO strip split (use standard fast path).
+    {
+        auto h2192 = base;
+        h2192.height = 2192u;
+        h2192.ra_y2 = 2192u;
+        assert(!tu_exact_height_compute_strip_plan(&h2192, &plan));
+        assert(!plan.has_fast_region && !plan.has_strip_region);
+    }
+    {
+        auto h1800 = base;
+        h1800.width = 2880u;
+        h1800.height = 1800u;
+        h1800.pitch = 2880u * 4u;
+        h1800.ra_x2 = 2880u;
+        h1800.ra_y2 = 1800u;
+        assert(!tu_exact_height_compute_strip_plan(&h1800, &plan));
+        assert(!plan.has_fast_region && !plan.has_strip_region);
+    }
+
+    // 3. Odd heights: 2189 (mod 4 == 1 -> strip_h=1) and 2191 (mod 4 == 3 -> strip_h=3).
+    {
+        auto h2189 = base;
+        h2189.height = 2189u;
+        h2189.ra_y2 = 2189u;
+        assert(tu_exact_height_compute_strip_plan(&h2189, &plan));
+        assert(plan.has_fast_region && plan.fast_y1 == 0u && plan.fast_y2 == 2187u);
+        assert(plan.has_strip_region && plan.strip_y == 2188u && plan.strip_h == 1u);
+    }
+    {
+        auto h2191 = base;
+        h2191.height = 2191u;
+        h2191.ra_y2 = 2191u;
+        assert(tu_exact_height_compute_strip_plan(&h2191, &plan));
+        assert(plan.has_fast_region && plan.fast_y1 == 0u && plan.fast_y2 == 2187u);
+        assert(plan.has_strip_region && plan.strip_y == 2188u && plan.strip_h == 3u);
+    }
+    {
+        auto h5 = base;
+        h5.height = 5u;
+        h5.ra_y2 = 5u;
+        assert(tu_exact_height_compute_strip_plan(&h5, &plan));
+        assert(plan.has_fast_region && plan.fast_y1 == 0u && plan.fast_y2 == 3u);
+        assert(plan.has_strip_region && plan.strip_y == 4u && plan.strip_h == 1u);
+    }
+
+    // 4. Partial renderArea strictly within aligned interior (ra_y2 <= safe_y_max):
+    //    fast region only, ZERO bottom strip emitted.
+    {
+        auto interior = base;
+        interior.ra_x1 = 16u;
+        interior.ra_y1 = 4u;
+        interior.ra_x2 = 3488u;
+        interior.ra_y2 = 1472u;
+        assert(tu_exact_height_compute_strip_plan(&interior, &plan));
+        assert(plan.has_fast_region);
+        assert(plan.fast_x1 == 16u && plan.fast_y1 == 4u);
+        assert(plan.fast_x2 == 3487u && plan.fast_y2 == 1471u);
+        assert(!plan.has_strip_region);
+
+        interior.ra_y2 = 2188u; // exact safe_y_max boundary
+        assert(tu_exact_height_compute_strip_plan(&interior, &plan));
+        assert(plan.has_fast_region && plan.fast_y2 == 2187u);
+        assert(!plan.has_strip_region);
+    }
+
+    // 5. Partial renderArea strictly inside bottom strip (ra_y1 == safe_y_max == 2188):
+    //    strip region only, ZERO fast region emitted.
+    {
+        auto strip_only = base;
+        strip_only.ra_y1 = 2188u;
+        strip_only.ra_y2 = 2190u;
+        assert(tu_exact_height_compute_strip_plan(&strip_only, &plan));
+        assert(!plan.has_fast_region);
+        assert(plan.has_strip_region);
+        assert(plan.strip_x == 0u && plan.strip_y == 2188u);
+        assert(plan.strip_w == 3504u && plan.strip_h == 2u);
+    }
+
+    // 6. Partial renderArea spanning Row 2 (y = 1472..2190) + padded non-16px width (3500):
+    {
+        auto row2 = base;
+        row2.width = 3500u;
+        row2.pitch = 3504u * 4u;
+        row2.ra_x1 = 0u;
+        row2.ra_y1 = 1472u;
+        row2.ra_x2 = 3500u;
+        row2.ra_y2 = 2190u;
+        assert(tu_exact_height_compute_strip_plan(&row2, &plan));
+        assert(plan.has_fast_region);
+        assert(plan.fast_x1 == 0u && plan.fast_y1 == 1472u);
+        assert(plan.fast_x2 == 3503u && plan.fast_y2 == 2187u);
+        assert(plan.has_strip_region);
+        assert(plan.strip_x == 0u && plan.strip_y == 2188u);
+        assert(plan.strip_w == 3500u && plan.strip_h == 2u);
+    }
+
+    // 7. Kill-switch TU_EXPLICIT_LINEAR_HYBRID_BLIT=0 disables split plan cleanly.
+    {
+        auto off = base;
+        off.hybrid_env_enabled = false;
+        assert(!tu_exact_height_compute_strip_plan(&off, &plan));
+        assert(!plan.has_fast_region && !plan.has_strip_region);
+    }
+}
+
+static void test_a825_color_ccu_eighth_and_wide_linear_tiling() {
+    constexpr uint32_t kKiB = 1024u;
+
+    // 1. Adreno 825 (2432 KiB GMEM, 4 CCUs): VPC=416 KiB, Color=EIGHTH (64 KiB),
+    //    Depth=HALF (512 KiB) -> usable GMEM = 1440 KiB, zero CCU overlap.
+    tu_a8xx_gmem_ccu_layout lay{};
+    assert(tu_a8xx_compute_gmem_ccu_layout(
+        2432u * kKiB, 4u, 32u * kKiB, 48u * kKiB, 24u * kKiB, 16u * kKiB, 128u * kKiB, &lay));
+    assert(lay.vpc_base == 2016u * kKiB);
+    assert(lay.color_ccu_offset == 1952u * kKiB);
+    assert(lay.depth_ccu_offset == 1440u * kKiB);
+    assert(lay.usable_gmem_bytes == 1440u * kKiB);
+    assert(lay.usable_gmem_bytes <= lay.depth_ccu_offset);
+    assert(lay.depth_ccu_offset < lay.color_ccu_offset);
+    assert(lay.color_ccu_offset < lay.vpc_base);
+    // AVOID_CCU layout matches 1440 KiB cleanly with zero CCU alias.
+    assert(tu_gmem_policy_layout_gmem_size(true, lay.usable_gmem_bytes, lay.color_ccu_offset) ==
+           1440u * kKiB);
+    assert(tu_gmem_policy_layout_gmem_size(false, lay.usable_gmem_bytes, lay.color_ccu_offset) ==
+           1440u * kKiB);
+
+    // Reject overflowing or unaligned CCU budgets cleanly.
+    assert(!tu_a8xx_compute_gmem_ccu_layout(
+        2432u * kKiB, 4u, 32u * kKiB, 48u * kKiB, 24u * kKiB, 256u * kKiB, 256u * kKiB, &lay));
+    assert(!tu_a8xx_compute_gmem_ccu_layout(
+        2432u * kKiB, 4u, 32u * kKiB, 48u * kKiB, 24u * kKiB, 512u, 128u * kKiB, &lay));
+
+    // 2. Native 3504x2190 BGRA8 linear GMEM at 1440 KiB -> 3520x96 (1x23 tiles, 1320 KiB).
+    tu_linear_wide_tile_input wide{};
+    wide.env_enabled = true;
+    wide.chip_gen = 8u;
+    wide.has_fdm = false;
+    wide.layers = 1u;
+    wide.fb_width = 3504u;
+    wide.fb_height = 2190u;
+    wide.gmem_pixels = (1440u * kKiB) / 4u; // 368,640 px
+    wide.tile_align_w = 64u;
+    wide.tile_align_h = 32u;
+    wide.max_tile_width = 3520u;
+    wide.max_tile_height = 2208u;
+
+    tu_linear_wide_tile_result res{};
+    assert(tu_linear_wide_tile_compute(&wide, &res));
+    assert(res.tile_w == 3520u && res.tile_h == 96u);
+    assert(res.tiles_x == 1u && res.tiles_y == 23u);
+    assert(res.tile_w * res.tile_h * 4u == 1320u * kKiB);
+    assert(res.tile_w * res.tile_h <= wide.gmem_pixels);
+    // Verify 22 interior tiles [0..21] are 100% pure BLIT_EVENT and ONLY 1 bottom tile [22]
+    // overlaps the 2-scanline bottom strip y = 2188..2189!
+    uint32_t fast_tiles = 0u, bottom_tiles = 0u;
+    for (uint32_t ty = 0u; ty < res.tiles_y; ++ty) {
+        const uint32_t y1 = ty * res.tile_h;
+        const uint32_t y2 = y1 + res.tile_h;
+        if (tu_exact_height_tile_safe_for_fast_blit(y1, y2, 2190u, 4u))
+            ++fast_tiles;
+        else
+            ++bottom_tiles;
+    }
+    assert(fast_tiles == 22u && bottom_tiles == 1u);
+
+    // 3. 3504x2190 BGRA8 at 992 KiB fallback -> 3520x64 (1x35 tiles, 880 KiB).
+    {
+        auto w992 = wide;
+        w992.gmem_pixels = (992u * kKiB) / 4u;
+        assert(tu_linear_wide_tile_compute(&w992, &res));
+        assert(res.tile_w == 3520u && res.tile_h == 64u);
+        assert(res.tiles_x == 1u && res.tiles_y == 35u);
+        assert(res.tile_w * res.tile_h <= w992.gmem_pixels);
+    }
+
+    // 4. 2880x1800 BGRA8 at 1440 KiB -> 2880x128 (1x15 tiles, 1440 KiB exact).
+    {
+        auto w2880 = wide;
+        w2880.fb_width = 2880u;
+        w2880.fb_height = 1800u;
+        w2880.max_tile_width = 2880u;
+        w2880.max_tile_height = 1824u;
+        assert(tu_linear_wide_tile_compute(&w2880, &res));
+        assert(res.tile_w == 2880u && res.tile_h == 128u);
+        assert(res.tiles_x == 1u && res.tiles_y == 15u);
+        assert(res.tile_w * res.tile_h <= w2880.gmem_pixels);
+    }
+
+    // 5. 3504x2190 RGBA16F (cpp=8, 184,320 px) would need 69 > 64 stripes -> rejects cleanly.
+    {
+        auto fp16 = wide;
+        fp16.gmem_pixels = (1440u * kKiB) / 8u;
+        assert(!tu_linear_wide_tile_compute(&fp16, &res));
+    }
+
+    // 6. Kill-switch TU_LINEAR_WIDE_TILES=0 & safety gates (chip < 8, FDM, layers > 1, narrow max_w).
+    { auto x = wide; x.env_enabled = false; assert(!tu_linear_wide_tile_compute(&x, &res)); }
+    { auto x = wide; x.chip_gen = 7u; assert(!tu_linear_wide_tile_compute(&x, &res)); }
+    { auto x = wide; x.has_fdm = true; assert(!tu_linear_wide_tile_compute(&x, &res)); }
+    { auto x = wide; x.layers = 2u; assert(!tu_linear_wide_tile_compute(&x, &res)); }
+    { auto x = wide; x.max_tile_width = 1024u; assert(!tu_linear_wide_tile_compute(&x, &res)); }
+    { auto x = wide; x.gmem_pixels = 0u; assert(!tu_linear_wide_tile_compute(&x, &res)); }
+}
+
 static void test_patch_markers_and_series() {
     const std::string tu_series = read_file_all("patches/turnip/series");
     assert(tu_series.find("0009-explicit-linear-exact-height.patch") != std::string::npos);
     assert(tu_series.find("0010-autotune-bandwidth-and-small-rp.patch") != std::string::npos);
+
+    const std::string patch_0002 = read_file_all("patches/turnip/0002-a825-hardware-and-smmu-hardening.patch");
+    assert(patch_0002.find("info.props.gmem_ccu_color_cache_fraction = CCU_CACHE_SIZE_EIGHTH;") != std::string::npos);
+    assert(patch_0002.find("info.props.gmem_per_ccu_color_cache_size = 16 * 1024;") != std::string::npos);
+    assert(patch_0002.find("info.props.gmem_ccu_depth_cache_fraction = CCU_CACHE_SIZE_HALF;") != std::string::npos);
+    assert(patch_0002.find("info.props.gmem_per_ccu_depth_cache_size = 128 * 1024;") != std::string::npos);
+
+    const std::string patch_0011 = read_file_all("patches/turnip/0011-cpu-hotpath-lazy-ralloc-and-tiling-cache.patch");
+    assert(patch_0011.find("TU_LINEAR_WIDE_TILES") != std::string::npos);
+    assert(patch_0011.find("tu_linear_wide_tile_compute(") != std::string::npos);
 
     const std::string patch_exact_h = read_file_all("patches/turnip/0009-explicit-linear-exact-height.patch");
     assert(patch_exact_h.find("tu_image_no_linear_height4_pad") != std::string::npos);
@@ -568,7 +820,12 @@ static void test_patch_markers_and_series() {
     assert(patch_exact_h.find("tu_exact_height_parse_env_default_on(getenv(\"TU_EXPLICIT_LINEAR_HYBRID_BLIT\"))") != std::string::npos);
     assert(patch_exact_h.find("tu_attachment_hybrid_linear_blit_eligible") != std::string::npos);
     assert(patch_exact_h.find("tu_exact_height_tile_safe_for_fast_blit") != std::string::npos);
+    assert(patch_exact_h.find("tu_exact_height_compute_strip_plan") != std::string::npos);
+    assert(patch_exact_h.find("A6XX_RB_RESOLVE_CNTL_2(.x = strip_plan.fast_x2") != std::string::npos);
+    assert(patch_exact_h.find("tu_emit_resolve_group<CHIP>(cmd, cs, resolve_group);") != std::string::npos);
+    assert(patch_exact_h.find("FD_CCU_CLEAN_BLIT_CACHE") != std::string::npos);
     assert(patch_exact_h.find("TU_PREDICATE_FAST_STORE") != std::string::npos);
+    assert(patch_exact_h.find("TU_PREDICATE_NO_FAST_STORE") != std::string::npos);
     // Adreno 825 exact-height linear RT GMEM correctness guards:
     //   1. store_cp_blit() and store_3d_blit() must invalidate color CCU after cleaning under TU_CMD_CCU_GMEM.
     const size_t inv1 = patch_exact_h.find("tu_emit_event_write<CHIP>(cmd, cs, FD_CCU_INVALIDATE_COLOR);");
@@ -614,7 +871,9 @@ int main() {
     test_linear_rt_sysmem_rmw_multiplier();
     test_linear_multidraw_blended_storm_crossover();
     test_hybrid_interior_blit_policy();
+    test_bottom_strip_split_plan();
+    test_a825_color_ccu_eighth_and_wide_linear_tiling();
     test_patch_markers_and_series();
-    std::printf("PASS: 9/9 Turnip exact-height linear RT, hybrid interior BLIT_EVENT & linear RMW autotune suites verified.\n");
+    std::printf("PASS: 11/11 Turnip exact-height linear RT, 2-scanline bottom-strip split, A825 CCU/wide-tile & autotune suites verified.\n");
     return 0;
 }

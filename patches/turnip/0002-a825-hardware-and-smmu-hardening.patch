@@ -1009,8 +1009,8 @@
     assert(info.chip);
 +   if (device->dev_id.chip_id == 0x44030000 ||
 +       device->dev_id.chip_id == 0xffff44030000) {
-+      info.props.gmem_ccu_color_cache_fraction = CCU_CACHE_SIZE_HALF;
-+      info.props.gmem_per_ccu_color_cache_size = 128 * 1024;
++      info.props.gmem_ccu_color_cache_fraction = CCU_CACHE_SIZE_EIGHTH;
++      info.props.gmem_per_ccu_color_cache_size = 16 * 1024;
 +      info.props.gmem_ccu_depth_cache_fraction = CCU_CACHE_SIZE_HALF;
 +      info.props.gmem_per_ccu_depth_cache_size = 128 * 1024;
 +      info.props.sysmem_ccu_color_cache_fraction = CCU_CACHE_SIZE_FULL;

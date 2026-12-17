@@ -983,6 +983,19 @@ def _build_registry() -> list[SuiteSpec]:
             sources=("drivers/gpu/tests/test_turnip_exact_height.cpp",),
             env=(("ASAN_OPTIONS", "detect_leaks=0"),),
         ),
+        SuiteSpec(
+            name="test_tu_tiling_cache",
+            subsystem="gpu",
+            kind="test",
+            description="Turnip legacy VkFramebuffer per-CB tiling cache, shared-FB thread safety & inline attachments (4 suites)",
+            extra_flags=("-O2", "-pthread"),
+            pedantic=True,
+            patch_headers=(
+                ("patches/turnip/0011-cpu-hotpath-lazy-ralloc-and-tiling-cache.patch", "src/freedreno/vulkan/tu_tiling_cache.h"),
+            ),
+            sources=("drivers/gpu/metal/test_tu_tiling_cache.cpp",),
+            env=(("ASAN_OPTIONS", "detect_leaks=0"),),
+        ),
 
         # --- Sensors (3 suites) ---
         SuiteSpec(

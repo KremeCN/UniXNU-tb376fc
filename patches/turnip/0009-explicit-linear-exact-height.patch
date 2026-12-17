@@ -1,5 +1,5 @@
 From: KremeCN and UniXNU-tb376fc Contributors
-Subject: [PATCH] turnip/a825: exact-height linear RT layout & hybrid interior-row GMEM BLIT_EVENT (3504x2190)
+Subject: [PATCH] turnip/a825: exact-height linear RT layout & 2-scanline bottom-strip GMEM split (3504x2190)
 
 Add exact-height linear layout to avoid last-level linear align(nblocksy, 4)
 over-allocation on explicit DRM_FORMAT_MOD_LINEAR host-external 1-mip/1-layer/
@@ -16,14 +16,16 @@ staging copies):
   tu_choose_gmem_layout() always reserves TU_GMEM_LAYOUT_AVOID_CCU.
 - Exact-height linear RT GMEM (default when TU_EXPLICIT_LINEAR_EXACT_HEIGHT_RT=1):
   permits GMEM rendering; SYSMEM fallback via TU_EXPLICIT_LINEAR_EXACT_HEIGHT_RT_GMEM=0.
-- Hybrid interior-row BLIT_EVENT_LOAD/STORE (default ON, debug kill-switch
+- 2-Scanline Bottom-Strip Split (default ON, debug kill-switch
   TU_EXPLICIT_LINEAR_HYBRID_BLIT=0): on CHIP >= A7XX non-FDM passes with
-  pitch-safe exact-height linear RTs, sets per-tile TU_PREDICATE_FAST_STORE /
-  TU_PREDICATE_NO_FAST_STORE in tu6_emit_tile_select() so interior tile rows
-  with tile_y2 <= (height0 & ~3) (Rows 0 & 1 = 22/33 tiles on 3504x2190) run
-  hardware FD_CCU_RESOLVE BLIT_EVENT_LOAD + BLIT_EVENT_STORE while bottom edge
-  tiles (tile_y2 > (height0 & ~3)) fall back to exact-pixel load_3d_blit +
-  store_cp_blit.
+  pitch-safe exact-height linear RTs, clamps A6XX_RB_RESOLVE_CNTL_2.y down to
+  (height0 & ~3) - 1 (2187 for 3504x2190) so ALL 33 tiles run hardware
+  FD_CCU_RESOLVE BLIT_EVENT_LOAD + BLIT_EVENT_STORE across y = 0..2187 (99.91%
+  of the surface, 4-row aligned, zero overrun past height0 - 1), closes the
+  resolve group via CCU_END_RESOLVE_GROUP, and executes exact-pixel load_3d_blit
+  (with FD_CCU_CLEAN_BLIT_CACHE + WFI ordering) and store_cp_blit strictly on
+  the 1..3-row bottom strip y = (height0 & ~3) .. height0 - 1 (2188..2189 =
+  0.09% of screen) only on bottom-row tiles under TU_PREDICATE_NO_FAST_STORE.
 
 ---
 diff --git a/src/freedreno/fdl/fd6_layout.c b/src/freedreno/fdl/fd6_layout.c
@@ -63,7 +65,7 @@ index 9fd1471..6e0416b 100644
     view->ubwc_enabled = ubwc_enabled;
     /* Mutability changes how a tiled image's swap is stored (MUTABLEEN above, only set for TILE6_3). A linear image keeps its
 diff --git a/src/freedreno/fdl/freedreno_layout.h b/src/freedreno/fdl/freedreno_layout.h
-index d0e482d..ac45f3a 100644
+index d0e482d..88a76f7 100644
 --- a/src/freedreno/fdl/freedreno_layout.h
 +++ b/src/freedreno/fdl/freedreno_layout.h
 @@ -113,6 +113,9 @@ struct fdl_image_params {
@@ -87,7 +89,7 @@ index d0e482d..ac45f3a 100644
      * of compression), including each sample in the case of multisample
      * layouts.
 diff --git a/src/freedreno/vulkan/tu_clear_blit.cc b/src/freedreno/vulkan/tu_clear_blit.cc
-index b9b1e3f..59416db 100644
+index b9b1e3f..142f48b 100644
 --- a/src/freedreno/vulkan/tu_clear_blit.cc
 +++ b/src/freedreno/vulkan/tu_clear_blit.cc
 @@ -4449,6 +4449,8 @@ static bool
@@ -146,7 +148,7 @@ index b9b1e3f..59416db 100644
     const struct fd_dev_info *info = cmd->device->physical_device->info;
     const struct fdl_layout *layout = &iview->image->layout[0];
     if (layout->tile_mode != TILE6_LINEAR ||
-@@ -5818,6 +5852,62 @@ tu_attachment_unpadded(struct tu_cmd_buffer *cmd, const struct tu_image_view *iv
+@@ -5818,13 +5852,82 @@ tu_attachment_unpadded(struct tu_cmd_buffer *cmd, const struct tu_image_view *iv
     return iview->view.height % info->gmem_align_h || reach > fdl_pitch(layout, level);
  }
  
@@ -162,9 +164,13 @@ index b9b1e3f..59416db 100644
 +   return val != 0;
 +}
 +
-+bool
-+tu_attachment_hybrid_linear_blit_eligible(const struct tu_cmd_buffer *cmd, uint32_t a)
++static bool
++tu_attachment_hybrid_linear_strip_plan(const struct tu_cmd_buffer *cmd,
++                                       uint32_t a,
++                                       struct tu_exact_height_strip_plan *out_plan)
 +{
++   if (out_plan)
++      *out_plan = {};
 +   if (!cmd || !cmd->state.pass || !cmd->state.attachments ||
 +       a >= cmd->state.pass->attachment_count)
 +      return false;
@@ -203,13 +209,46 @@ index b9b1e3f..59416db 100644
 +      .ra_x2 = ra_x1 + ra->extent.width,
 +      .ra_y2 = ra_y1 + ra->extent.height,
 +   };
++   if (out_plan)
++      return tu_exact_height_compute_strip_plan(&in, out_plan);
 +   return tu_exact_height_hybrid_linear_blit_eligible(&in);
++}
++
++bool
++tu_attachment_hybrid_linear_blit_eligible(const struct tu_cmd_buffer *cmd, uint32_t a)
++{
++   return tu_attachment_hybrid_linear_strip_plan(cmd, a, NULL);
 +}
 +
  template <chip CHIP>
  static void
  load_3d_blit(struct tu_cmd_buffer *cmd,
-@@ -5892,7 +5982,7 @@ load_3d_blit(struct tu_cmd_buffer *cmd,
+              struct tu_cs *cs,
+              const struct tu_image_view *iview,
+              const struct tu_render_pass_attachment *att,
+-             bool separate_stencil)
++             bool separate_stencil,
++             const VkRect2D *strip_rect = NULL)
+ {
+    if (CHIP >= A7XX && vk_format_is_depth_or_stencil(att->format)) {
+       /* Workaround for when concurrent resolve is enabled.
+@@ -5849,8 +5952,13 @@ load_3d_blit(struct tu_cmd_buffer *cmd,
+                    att->samples);
+ 
+    if (!cmd->state.pass->has_fdm) {
+-      r3d_coords(cmd, cs, (VkOffset2D) { 0, 0 }, (VkOffset2D) { 0, 0 },
+-                 (VkExtent2D) { fb->width, fb->height });
++      if (strip_rect) {
++         r3d_coords(cmd, cs, strip_rect->offset, strip_rect->offset,
++                    strip_rect->extent);
++      } else {
++         r3d_coords(cmd, cs, (VkOffset2D) { 0, 0 }, (VkOffset2D) { 0, 0 },
++                    (VkExtent2D) { fb->width, fb->height });
++      }
+    }
+ 
+    /* Normal loads read directly from system memory, so we have to invalidate
+@@ -5892,7 +6000,7 @@ load_3d_blit(struct tu_cmd_buffer *cmd,
      * Note: the blob also uses a WFI for color attachments but this hasn't
      * been seen to be necessary.
      */
@@ -218,7 +257,28 @@ index b9b1e3f..59416db 100644
        tu_cs_emit_wfi(cs);
  }
  
-@@ -5976,12 +6066,45 @@ tu_load_gmem_attachment(struct tu_cmd_buffer *cmd,
+@@ -5972,16 +6080,77 @@ tu_load_gmem_attachment(struct tu_cmd_buffer *cmd,
+     * To simplify conditions treat partially cleared separate DS as fully
+     * cleared and don't emit cond_exec.
+     */
++   struct tu_exact_height_strip_plan strip_plan = {};
++   const bool hybrid_linear =
++      CHIP >= A7XX &&
++      !TU_DEBUG(3D_LOAD) &&
++      !cmd->state.pass->has_fdm &&
++      (a == gmem_a) &&
++      tu_attachment_hybrid_linear_strip_plan(cmd, a, &strip_plan);
++
+    bool cond_exec = cond_exec_allowed && attachment->cond_load_allowed;
++   if (cond_exec && hybrid_linear &&
++       strip_plan.has_fast_region && strip_plan.has_strip_region) {
++      /* Close any earlier attachment's resolves outside cond_exec so closing
++       * our own resolve group inside cond_exec never leaves prior resolves open
++       * on tiles skipped by PRED_TEST.
++       */
++      tu_emit_resolve_group<CHIP>(cmd, cs, resolve_group);
++   }
++
     if (cond_exec)
        tu_begin_load_store_cond_exec(cmd, cs, true);
  
@@ -228,39 +288,50 @@ index b9b1e3f..59416db 100644
 -       /* Replicating unresolve seems to not work and the blob never uses it.
 -        */
 -       (a != gmem_a)) {
-+   const bool hybrid_linear =
-+      CHIP >= A7XX &&
-+      !TU_DEBUG(3D_LOAD) &&
-+      !cmd->state.pass->has_fdm &&
-+      (a == gmem_a) &&
-+      tu_attachment_hybrid_linear_blit_eligible(cmd, a);
-+
 +   if (hybrid_linear) {
-+      /* Interior tile rows (tile_y2 <= height0 & ~3) execute fast hardware
-+       * BLIT_EVENT_LOAD; bottom edge tiles fall back to exact-pixel
-+       * load_3d_blit. Per-tile predicate bits are set in tu6_emit_tile_select.
++      /* Clamp RB_RESOLVE_CNTL_2.y to (height0 & ~3) - 1 so ALL tiles run fast
++       * hardware BLIT_EVENT_LOAD across y = 0 .. safe_y_max - 1 (99.91% of a
++       * 3504x2190 surface, 4-row aligned, zero overrun), then load only the
++       * 1..3-scanline bottom strip y = safe_y_max .. height0 - 1 via exact
++       * load_3d_blit on bottom-row tiles under TU_PREDICATE_NO_FAST_STORE.
 +       */
-+      tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(PRED_TEST) |
-+                         CP_COND_REG_EXEC_0_PRED_BIT(TU_PREDICATE_FAST_STORE));
-+      if (load_common)
-+         tu_emit_blit<CHIP>(cmd, cs, resolve_group, iview, attachment, NULL,
-+                            BLIT_EVENT_LOAD, per_layer_render_area, true, false);
-+      if (load_stencil)
-+         tu_emit_blit<CHIP>(cmd, cs, resolve_group, iview, attachment, NULL,
-+                            BLIT_EVENT_LOAD, per_layer_render_area, true, true);
-+      tu_cond_exec_end(cs);
++      if (strip_plan.has_fast_region) {
++         tu_cs_emit_regs(cs,
++                         A6XX_RB_RESOLVE_CNTL_1(.x = strip_plan.fast_x1,
++                                                .y = strip_plan.fast_y1),
++                         A6XX_RB_RESOLVE_CNTL_2(.x = strip_plan.fast_x2,
++                                                .y = strip_plan.fast_y2));
++         if (load_common)
++            tu_emit_blit<CHIP>(cmd, cs, resolve_group, iview, attachment, NULL,
++                               BLIT_EVENT_LOAD, per_layer_render_area, true, false);
++         if (load_stencil)
++            tu_emit_blit<CHIP>(cmd, cs, resolve_group, iview, attachment, NULL,
++                               BLIT_EVENT_LOAD, per_layer_render_area, true, true);
++         if (strip_plan.has_strip_region)
++            tu_emit_resolve_group<CHIP>(cmd, cs, resolve_group);
++         if (cmd->state.pass->attachment_count > 1)
++            tu6_emit_blit_scissor(cmd, cs, 0, true);
++      }
 +
-+      tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(PRED_TEST) |
-+                         CP_COND_REG_EXEC_0_PRED_BIT(TU_PREDICATE_NO_FAST_STORE));
-+      if (load_common || load_stencil)
-+         tu_disable_draw_states(cmd, cs);
++      if (strip_plan.has_strip_region) {
++         const VkRect2D strip_rect = {
++            .offset = { (int32_t)strip_plan.strip_x, (int32_t)strip_plan.strip_y },
++            .extent = { strip_plan.strip_w, strip_plan.strip_h },
++         };
++         tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(PRED_TEST) |
++                            CP_COND_REG_EXEC_0_PRED_BIT(TU_PREDICATE_NO_FAST_STORE));
++         if (CHIP >= A7XX && strip_plan.has_fast_region)
++            tu_emit_event_write<CHIP>(cmd, cs, FD_CCU_CLEAN_BLIT_CACHE);
++         if (load_common || load_stencil)
++            tu_disable_draw_states(cmd, cs);
 +
-+      if (load_common)
-+         load_3d_blit<CHIP>(cmd, cs, iview, attachment, false);
++         if (load_common)
++            load_3d_blit<CHIP>(cmd, cs, iview, attachment, false, &strip_rect);
 +
-+      if (load_stencil)
-+         load_3d_blit<CHIP>(cmd, cs, iview, attachment, true);
-+      tu_cond_exec_end(cs);
++         if (load_stencil)
++            load_3d_blit<CHIP>(cmd, cs, iview, attachment, true, &strip_rect);
++         tu_cond_exec_end(cs);
++      }
 +   } else if (TU_DEBUG(3D_LOAD) ||
 +              cmd->state.pass->has_fdm ||
 +              tu_attachment_unpadded(cmd, iview) ||
@@ -270,7 +341,7 @@ index b9b1e3f..59416db 100644
        if (load_common || load_stencil)
           tu_disable_draw_states(cmd, cs);
  
-@@ -6104,9 +6227,11 @@ store_cp_blit(struct tu_cmd_buffer *cmd,
+@@ -6104,9 +6273,11 @@ store_cp_blit(struct tu_cmd_buffer *cmd,
  
     /* CP_BLIT writes to the CCU, unlike CP_EVENT_WRITE::BLIT which writes to
      * sysmem, and we generally assume that GMEM renderpasses leave their
@@ -283,7 +354,7 @@ index b9b1e3f..59416db 100644
  }
  
  template <chip CHIP>
-@@ -6172,8 +6297,10 @@ store_3d_blit(struct tu_cmd_buffer *cmd,
+@@ -6172,8 +6343,10 @@ store_3d_blit(struct tu_cmd_buffer *cmd,
      * sysmem, and we generally assume that GMEM renderpasses leave their
      * results in sysmem, so we need to flush manually here. The 3d blit path
      * writes to depth images as a color RT, so there's no need to flush depth.
@@ -294,29 +365,130 @@ index b9b1e3f..59416db 100644
  
     /* Restore RB_CNTL/GRAS_SC_BIN_CNTL saved above. */
     tu_cs_emit_pkt7(cs, CP_SCRATCH_TO_REG, 1);
-@@ -6460,12 +6587,20 @@ tu_store_gmem_attachment(struct tu_cmd_buffer *cmd,
+@@ -6460,12 +6633,25 @@ tu_store_gmem_attachment(struct tu_cmd_buffer *cmd,
     bool store_common = dst->store && !resolve_d32s8_s8;
     bool store_separate_stencil = dst->store_stencil || resolve_d32s8_s8;
  
 -   bool use_fast_path = !unaligned && !mismatched_mutability &&
-+   bool hybrid_linear =
++   struct tu_exact_height_strip_plan strip_plan = {};
++   const bool hybrid_linear =
 +      CHIP >= A7XX &&
 +      !cmd->state.pass->has_fdm &&
 +      (a == gmem_a) &&
-+      tu_attachment_hybrid_linear_blit_eligible(cmd, a);
++      tu_attachment_hybrid_linear_strip_plan(cmd, a, &strip_plan);
 +
-+   bool use_fast_path = (!unaligned || hybrid_linear) &&
++   const bool hybrid_strip_split =
++      hybrid_linear && !mismatched_mutability && !resolve_d24s8_s8;
++
++   bool use_fast_path = (!unaligned || (hybrid_strip_split && strip_plan.has_fast_region)) &&
 +                        !mismatched_mutability &&
                          !resolve_d24s8_s8 &&
                          (a == gmem_a || blit_can_resolve(dst->format)) &&
                          (!cmd->state.pass->has_fdm || CHIP >= A7XX);
  
 -   bool fast_path_conditional = use_fast_path && cmd->state.pass->has_fdm;
-+   bool fast_path_conditional =
-+      use_fast_path && (cmd->state.pass->has_fdm || hybrid_linear);
++   const bool fdm_conditional = use_fast_path && cmd->state.pass->has_fdm;
++   const bool need_strip_fallback = hybrid_strip_split && strip_plan.has_strip_region;
++   const bool slow_path_predicated = fdm_conditional || need_strip_fallback;
  
     trace_start_gmem_store(&cmd->rp_trace, cs, cmd, dst->format, use_fast_path, unaligned);
  
+@@ -6473,15 +6659,29 @@ tu_store_gmem_attachment(struct tu_cmd_buffer *cmd,
+     * which could have happened either by load_op or via vkCmdClearAttachments.
+     */
+    bool cond_exec = cond_exec_allowed && src->cond_store_allowed;
++   if (cond_exec && hybrid_strip_split &&
++       strip_plan.has_fast_region && strip_plan.has_strip_region) {
++      tu_emit_resolve_group<CHIP>(cmd, cs, resolve_group);
++   }
+    if (cond_exec) {
+       tu_begin_load_store_cond_exec(cmd, cs, false);
+    }
+ 
+    /* use fast path when render area is aligned, except for unsupported resolve cases */
+    if (use_fast_path) {
+-      if (fast_path_conditional) {
++      if (fdm_conditional) {
+          tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(PRED_TEST) |
+                             CP_COND_REG_EXEC_0_PRED_BIT(TU_PREDICATE_FAST_STORE));
++      } else if (hybrid_strip_split) {
++         /* Clamp RB_RESOLVE_CNTL_2.y to (height0 & ~3) - 1 so ALL tiles run
++          * hardware BLIT_EVENT_STORE across y = 0 .. safe_y_max - 1 (4-row
++          * aligned, zero overrun past height0 - 1).
++          */
++         tu_cs_emit_regs(cs,
++                         A6XX_RB_RESOLVE_CNTL_1(.x = strip_plan.fast_x1,
++                                                .y = strip_plan.fast_y1),
++                         A6XX_RB_RESOLVE_CNTL_2(.x = strip_plan.fast_x2,
++                                                .y = strip_plan.fast_y2));
+       }
+ 
+       if (store_common)
+@@ -6491,9 +6691,16 @@ tu_store_gmem_attachment(struct tu_cmd_buffer *cmd,
+          tu_emit_blit<CHIP>(cmd, cs, resolve_group, dst_iview, src, clear_value,
+                             BLIT_EVENT_STORE, per_layer_render_area, true, true);
+ 
+-      if (fast_path_conditional) {
++      if (fdm_conditional) {
+          tu_cond_exec_end(cs);
+-      } else {
++      } else if (hybrid_strip_split) {
++         if (need_strip_fallback)
++            tu_emit_resolve_group<CHIP>(cmd, cs, resolve_group);
++         if (cmd->state.pass->attachment_count > 1)
++            tu6_emit_blit_scissor(cmd, cs, 0, true);
++      }
++
++      if (!fdm_conditional && !need_strip_fallback) {
+          if (cond_exec) {
+             tu_end_load_store_cond_exec(cmd, cs, false);
+          }
+@@ -6505,11 +6712,16 @@ tu_store_gmem_attachment(struct tu_cmd_buffer *cmd,
+ 
+    assert(cmd->state.gmem_layout == TU_GMEM_LAYOUT_AVOID_CCU);
+ 
+-   if (fast_path_conditional) {
++   if (slow_path_predicated) {
+       tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(PRED_TEST) |
+                          CP_COND_REG_EXEC_0_PRED_BIT(TU_PREDICATE_NO_FAST_STORE));
+    }
+ 
++   const VkRect2D strip_rect = {
++      .offset = { (int32_t)strip_plan.strip_x, (int32_t)strip_plan.strip_y },
++      .extent = { strip_plan.strip_w, strip_plan.strip_h },
++   };
++
+    enum pipe_format src_format = vk_format_to_pipe_format(src->format);
+    if (src_format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT)
+       src_format = PIPE_FORMAT_Z32_FLOAT;
+@@ -6532,7 +6744,7 @@ tu_store_gmem_attachment(struct tu_cmd_buffer *cmd,
+       for_each_layer(i, layer_mask, layers) {
+          const VkRect2D *render_area =
+             per_layer_render_area ? &cmd->state.render_areas[i] :
+-            &cmd->state.render_areas[0];
++            (need_strip_fallback ? &strip_rect : &cmd->state.render_areas[0]);
+          if (store_common) {
+             store_3d_blit<CHIP>(cmd, cs, src_iview, dst_iview, dst->samples, false, src_format,
+                           dst_format, render_area, i, tu_attachment_gmem_offset(cmd, src, i), src->cpp);
+@@ -6545,7 +6757,8 @@ tu_store_gmem_attachment(struct tu_cmd_buffer *cmd,
+       }
+    } else {
+       if (!per_layer_render_area) {
+-         const VkRect2D *render_area = &cmd->state.render_areas[0];
++         const VkRect2D *render_area =
++            need_strip_fallback ? &strip_rect : &cmd->state.render_areas[0];
+          if (!cmd->state.pass->has_fdm) {
+             r2d_coords<CHIP>(cmd, cs, render_area->offset, render_area->offset,
+                              render_area->extent);
+@@ -6609,7 +6822,7 @@ tu_store_gmem_attachment(struct tu_cmd_buffer *cmd,
+       }
+    }
+ 
+-   if (fast_path_conditional)
++   if (slow_path_predicated)
+       tu_cond_exec_end(cs);
+ 
+    if (cond_exec) {
 diff --git a/src/freedreno/vulkan/tu_clear_blit.h b/src/freedreno/vulkan/tu_clear_blit.h
 index 37942c3..5065704 100644
 --- a/src/freedreno/vulkan/tu_clear_blit.h
@@ -332,7 +504,7 @@ index 37942c3..5065704 100644
   * 2 a 2D store's source, 3 an input attachment read from tile memory, 4 an event blit load, 5 an event blit store (swap 0xff: the
   * blit event's own tile side).
 diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
-index e0642ec..43e3d95 100644
+index e0642ec..08b2900 100644
 --- a/src/freedreno/vulkan/tu_cmd_buffer.cc
 +++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
 @@ -1426,6 +1426,53 @@ tu_sheng_set_thread_render_mode(char mode)
@@ -547,145 +719,12 @@ index e0642ec..43e3d95 100644
           if (!emitted_scissor && emit_blit_scissor) {
              tu6_emit_blit_scissor(cmd, cs, 0, false);
              emitted_scissor = true;
-diff --git a/src/freedreno/vulkan/tu_image.cc b/src/freedreno/vulkan/tu_image.cc
-index a1366d9..578c21b 100644
---- a/src/freedreno/vulkan/tu_image.cc
-+++ b/src/freedreno/vulkan/tu_image.cc
-@@ -265,6 +265,30 @@ tu_format_for_aspect(enum pipe_format format, VkImageAspectFlags aspect_mask)
-    }
- }
- 
-+static bool
-+tu_darwin_explicit_linear_exact_height(void)
-+{
-+   static int cached = -1;
-+   int val = __atomic_load_n(&cached, __ATOMIC_RELAXED);
-+   if (val < 0) {
-+      val = tu_exact_height_parse_env_default_on(getenv("TU_EXPLICIT_LINEAR_EXACT_HEIGHT")) ? 1 : 0;
-+      __atomic_store_n(&cached, val, __ATOMIC_RELAXED);
-+   }
-+   return val != 0;
-+}
-+
-+static bool
-+tu_darwin_explicit_linear_exact_height_rt(void)
-+{
-+   static int cached = -1;
-+   int val = __atomic_load_n(&cached, __ATOMIC_RELAXED);
-+   if (val < 0) {
-+      val = tu_exact_height_parse_env_default_off(getenv("TU_EXPLICIT_LINEAR_EXACT_HEIGHT_RT")) ? 1 : 0;
-+      __atomic_store_n(&cached, val, __ATOMIC_RELAXED);
-+   }
-+   return val != 0;
-+}
-+
- static bool
- tu_is_r8g8(enum pipe_format format)
- {
-@@ -908,6 +932,61 @@ tu_image_init(struct tu_device *device, struct tu_image *image,
-       layout->tile_mode = tile_mode;
-       layout->ubwc = ubwc_enabled;
- 
-+      /* Exact-height linear layout: omit last-level linear align(nblocksy, 4) padding ONLY
-+       * when height0 % 4 != 0 and all safety invariants hold simultaneously. When
-+       * TU_EXPLICIT_LINEAR_EXACT_HEIGHT_RT=1, COLOR_ATTACHMENT / INPUT_ATTACHMENT
-+       * (+ ATTACHMENT_FEEDBACK_LOOP_EXT) are also accepted; all 16x4 BLIT_EVENT_CLEAR /
-+       * generic-clear paths are bypassed, tu_attachment_unpadded() reserves AVOID_CCU
-+       * for hybrid interior BLIT_EVENT + bottom-row 3D/r2d blits, and SYSMEM fallback
-+       * remains available via TU_EXPLICIT_LINEAR_EXACT_HEIGHT_RT_GMEM=0. */
-+      const bool exact_h_format_ok =
-+         image->vk.format == VK_FORMAT_B8G8R8A8_UNORM ||
-+         image->vk.format == VK_FORMAT_B8G8R8A8_SRGB ||
-+         image->vk.format == VK_FORMAT_R16G16B16A16_SFLOAT;
-+      const VkExternalMemoryHandleTypeFlags host_ext_mask =
-+         VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT |
-+         VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_MAPPED_FOREIGN_MEMORY_BIT_EXT;
-+      const bool exact_h_rt_ok = tu_darwin_explicit_linear_exact_height_rt();
-+      const VkImageUsageFlags exact_h_allowed_usage =
-+         VK_IMAGE_USAGE_SAMPLED_BIT |
-+         VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
-+         VK_IMAGE_USAGE_TRANSFER_DST_BIT |
-+         (exact_h_rt_ok ? (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
-+                        VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT |
-+                        VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT) : 0);
-+      const struct tu_exact_height_image_input exact_h_in = {
-+         .env_enabled = tu_darwin_explicit_linear_exact_height(),
-+         .env_rt_enabled = exact_h_rt_ok,
-+         .has_plane_layouts = plane_layouts != NULL,
-+         .is_drm_mod_linear = modifier == DRM_FORMAT_MOD_LINEAR,
-+         .is_tile_linear = tile_mode == TILE6_LINEAR,
-+         .ubwc_enabled = ubwc_enabled,
-+         .is_host_external = (image->vk.external_handle_types & host_ext_mask) != 0,
-+         .format_ok = exact_h_format_ok,
-+         .is_2d = image->vk.image_type == VK_IMAGE_TYPE_2D,
-+         .mip_levels = image->vk.mip_levels,
-+         .array_layers = image->vk.array_layers,
-+         .depth = image->vk.extent.depth,
-+         .samples = (uint32_t)image->vk.samples,
-+         .plane_count = tu6_plane_count(image->vk.format),
-+         .is_depth_stencil = vk_format_is_depth_or_stencil(image->vk.format),
-+         .block_width = util_format_get_blockwidth(format),
-+         .block_height = util_format_get_blockheight(format),
-+         .height0 = height0,
-+         .has_sampled_usage = (image->vk.usage & VK_IMAGE_USAGE_SAMPLED_BIT) != 0,
-+         .has_rt_usage = (image->vk.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
-+                                             VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT)) != 0,
-+         .has_disallowed_usage = (image->vk.usage & ~exact_h_allowed_usage) != 0,
-+         .has_disallowed_create_flags =
-+            (image->vk.create_flags &
-+             (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
-+              VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
-+              VK_IMAGE_CREATE_SUBSAMPLED_BIT_EXT |
-+              VK_IMAGE_CREATE_FRAGMENT_DENSITY_MAP_OFFSET_BIT_EXT |
-+              VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT)) != 0,
-+      };
-+      const bool exact_linear_height = tu_exact_height_linear_eligible(&exact_h_in);
-+
-       struct fdl_image_params params = {
-          .format = format,
-          .nr_samples = image->vk.samples,
-@@ -925,6 +1004,7 @@ tu_image_init(struct tu_device *device, struct tu_image *image,
-             VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT,
-          .force_disable_linear_fallback = force_disable_linear_fallback,
-          .plane = i,
-+         .no_linear_height4_pad = exact_linear_height,
-       };
- 
-       if (!fdl6_layout_image(layout, &device->physical_device->dev_info,
-diff --git a/src/freedreno/vulkan/tu_image.h b/src/freedreno/vulkan/tu_image.h
-index fe6678e..4f7b4ed 100644
---- a/src/freedreno/vulkan/tu_image.h
-+++ b/src/freedreno/vulkan/tu_image.h
-@@ -14,6 +14,7 @@
- 
- #include "fdl/freedreno_lrz_layout.h"
- #include "tu_knl.h"
-+#include "tu_exact_height_linear.h"
- 
- #define TU_MAX_PLANE_COUNT 3
- 
-@@ -58,6 +59,15 @@ struct tu_image
- };
- VK_DEFINE_NONDISP_HANDLE_CASTS(tu_image, vk.base, VkImage, VK_OBJECT_TYPE_IMAGE)
- 
-+/* Exact-height linear: stored in layout[0].no_linear_height4_pad (spare bit 6 of
-+ * fdl_layout) so sizeof(struct tu_image) and sizeof(struct tu_cmd_buffer) stay
-+ * 100% ABI-compatible with prebuilt Mesa objects. */
-+static inline bool
-+tu_image_no_linear_height4_pad(const struct tu_image *image)
-+{
-+   return image && image->layout[0].no_linear_height4_pad != 0u;
-+}
-+
- template <chip CHIP>
- VkResult
- tu_image_init(struct tu_device *device, struct tu_image *image,
 diff --git a/src/freedreno/vulkan/tu_exact_height_linear.h b/src/freedreno/vulkan/tu_exact_height_linear.h
 new file mode 100644
-index 0000000..4554cf3
+index 0000000..7f9e263
 --- /dev/null
 +++ b/src/freedreno/vulkan/tu_exact_height_linear.h
-@@ -0,0 +1,226 @@
+@@ -0,0 +1,443 @@
 +/*
 + * Copyright (c) 2026 KremeCN and UniXNU-tb376fc Contributors
 + * SPDX-License-Identifier: MIT
@@ -888,7 +927,8 @@ index 0000000..4554cf3
 +
 +/* Return true iff tile [tile_y1, tile_y2) (exclusive tile_y2) lies strictly
 + * within the 4-row-aligned safe interior [0, height0 & ~(gmem_align_h - 1))
-+ * so 16x4 BLIT_EVENT_LOAD and BLIT_EVENT_STORE cannot touch past height0 - 1.
++ * so the tile does not overlap the unaligned bottom strip [safe_y_max, height0)
++ * and can skip the bottom-strip 3D/A2D fallback under TU_PREDICATE_NO_FAST_STORE.
 + */
 +static inline bool
 +tu_exact_height_tile_safe_for_fast_blit(uint32_t tile_y1,
@@ -907,8 +947,357 @@ index 0000000..4554cf3
 +   return safe_y_max > 0u && tile_y2 <= safe_y_max;
 +}
 +
++struct tu_exact_height_strip_plan {
++   bool has_fast_region;
++   uint32_t fast_x1;   /* inclusive, gmem_align_w aligned */
++   uint32_t fast_y1;   /* inclusive, gmem_align_h aligned */
++   uint32_t fast_x2;   /* inclusive (ALIGN_POT(ra_x2, gmem_align_w) - 1) */
++   uint32_t fast_y2;   /* inclusive (MIN(ra_y2, safe_y_max) - 1) */
++
++   bool has_strip_region;
++   uint32_t strip_x;   /* exact offset.x (= ra_x1) */
++   uint32_t strip_y;   /* exact offset.y (= MAX(ra_y1, safe_y_max)) */
++   uint32_t strip_w;   /* exact extent.width (= ra_x2 - ra_x1) */
++   uint32_t strip_h;   /* exact extent.height (strictly in [1, gmem_align_h - 1]) */
++};
++
++/* Split an eligible exact-height linear RT render area into:
++ *   1. An aligned hardware BLIT_EVENT region [fast_x1..fast_x2] x [fast_y1..fast_y2]
++ *      clamped strictly to y <= (height & ~(gmem_align_h - 1)) - 1 (e.g. y = 0..2187
++ *      for 3504x2190, 99.91% of screen) so ALL tiles run fast FD_CCU_RESOLVE with
++ *      zero overrun past height - 1.
++ *   2. A disjoint exact-pixel bottom strip {strip_x, strip_y, strip_w, strip_h}
++ *      covering only y = safe_y_max .. height - 1 (e.g. y = 2188..2189, 2 scanlines
++ *      = 0.09% of screen) executed only on bottom-row tiles under
++ *      TU_PREDICATE_NO_FAST_STORE.
++ *
++ * Returns true iff the input is hybrid-eligible and produces a valid plan.
++ */
++static inline bool
++tu_exact_height_compute_strip_plan(const struct tu_exact_height_hybrid_input *in,
++                                   struct tu_exact_height_strip_plan *out)
++{
++   if (out) {
++      out->has_fast_region = false;
++      out->fast_x1 = 0u;
++      out->fast_y1 = 0u;
++      out->fast_x2 = 0u;
++      out->fast_y2 = 0u;
++      out->has_strip_region = false;
++      out->strip_x = 0u;
++      out->strip_y = 0u;
++      out->strip_w = 0u;
++      out->strip_h = 0u;
++   }
++   if (!in || !out || !tu_exact_height_hybrid_linear_blit_eligible(in))
++      return false;
++
++   const uint32_t w_mask = in->gmem_align_w - 1u;
++   const uint32_t h_mask = in->gmem_align_h - 1u;
++   const uint32_t safe_y_max = in->height & ~h_mask;
++   const uint32_t fast_y_end = (in->ra_y2 < safe_y_max) ? in->ra_y2 : safe_y_max;
++
++   if (in->ra_y1 < fast_y_end) {
++      const uint64_t aligned_x2 =
++         ((uint64_t)in->ra_x2 + (uint64_t)w_mask) & ~(uint64_t)w_mask;
++      if (aligned_x2 == 0u || aligned_x2 > UINT32_MAX)
++         return false;
++      out->has_fast_region = true;
++      out->fast_x1 = in->ra_x1;
++      out->fast_y1 = in->ra_y1;
++      out->fast_x2 = (uint32_t)(aligned_x2 - 1u);
++      out->fast_y2 = fast_y_end - 1u;
++   }
++
++   if (in->ra_y2 > safe_y_max) {
++      const uint32_t strip_y = (in->ra_y1 > safe_y_max) ? in->ra_y1 : safe_y_max;
++      out->has_strip_region = true;
++      out->strip_x = in->ra_x1;
++      out->strip_y = strip_y;
++      out->strip_w = in->ra_x2 - in->ra_x1;
++      out->strip_h = in->ra_y2 - strip_y;
++   }
++
++   return out->has_fast_region || out->has_strip_region;
++}
++
++#define TU_LINEAR_WIDE_TILE_MAX_TILES_Y UINT32_C(64)
++
++struct tu_linear_wide_tile_input {
++   bool env_enabled;            /* TU_LINEAR_WIDE_TILES != "0" */
++   uint32_t chip_gen;           /* must be >= 8 (A8XX 10-bit BINW, max 32,736) */
++   bool has_fdm;                /* must be false */
++   uint32_t layers;             /* must be 1 */
++   uint32_t fb_width;           /* > 0 */
++   uint32_t fb_height;          /* > 0 */
++   uint32_t gmem_pixels;        /* pass->gmem_pixels[gmem_layout], > 0 */
++   uint32_t tile_align_w;       /* pass->tile_align_w (64 on A825), > 0 */
++   uint32_t tile_align_h;       /* info->tile_align_h (32 on A825), > 0 */
++   uint32_t max_tile_width;     /* MIN3(tile_max_w, align(fb_w, align_w), constraint) */
++   uint32_t max_tile_height;    /* MIN3(tile_max_h, align(fb_h, align_h), constraint) */
++};
++
++struct tu_linear_wide_tile_result {
++   uint32_t tile_w;
++   uint32_t tile_h;
++   uint32_t tiles_x;
++   uint32_t tiles_y;
++};
++
++/* Compute full-width horizontal-stripe tiling (tiles_x == 1) for single-color
++ * uncompressed TILE6_LINEAR GMEM passes on A8xx+.
++ *
++ * Contiguous full-width scanline stripes eliminate cross-column linear DRAM
++ * row-buffer thrashing (e.g. 14,080 B contiguous bursts vs 1,280 B narrow
++ * columns on 3504x2190 BGRA8) and collapse height % 4 != 0 bottom-row fallback
++ * from 11 bottom tiles (33 WFIs) down to 1 bottom tile (3 WFIs).
++ *
++ * Returns true iff a valid, bounded (tiles_y <= 64) full-width stripe layout
++ * fits inside gmem_pixels and hardware tile limits; otherwise returns false so
++ * the caller falls back to Turnip's standard tile search.
++ */
++static inline bool
++tu_linear_wide_tile_compute(const struct tu_linear_wide_tile_input *in,
++                            struct tu_linear_wide_tile_result *out)
++{
++   if (out) {
++      out->tile_w = 0u;
++      out->tile_h = 0u;
++      out->tiles_x = 0u;
++      out->tiles_y = 0u;
++   }
++   if (!in || !out || !in->env_enabled || in->chip_gen < 8u ||
++       in->has_fdm || in->layers != 1u)
++      return false;
++   if (in->fb_width == 0u || in->fb_height == 0u || in->gmem_pixels == 0u ||
++       in->tile_align_w == 0u || in->tile_align_h == 0u ||
++       in->max_tile_width == 0u || in->max_tile_height == 0u)
++      return false;
++
++   const uint64_t align_w = (uint64_t)in->tile_align_w;
++   const uint64_t align_h = (uint64_t)in->tile_align_h;
++   const uint64_t aligned_w =
++      (((uint64_t)in->fb_width + align_w - 1u) / align_w) * align_w;
++   if (aligned_w == 0u || aligned_w > (uint64_t)in->max_tile_width)
++      return false;
++
++   const uint32_t raw_h = (uint32_t)((uint64_t)in->gmem_pixels / aligned_w);
++   const uint32_t clamped_h =
++      (raw_h < in->max_tile_height) ? raw_h : in->max_tile_height;
++   const uint32_t stripe_h = (clamped_h / in->tile_align_h) * in->tile_align_h;
++   if (stripe_h == 0u)
++      return false;
++
++   const uint64_t tiles_y64 =
++      ((uint64_t)in->fb_height + (uint64_t)stripe_h - 1u) / (uint64_t)stripe_h;
++   if (tiles_y64 == 0u || tiles_y64 > (uint64_t)TU_LINEAR_WIDE_TILE_MAX_TILES_Y)
++      return false;
++   const uint32_t tiles_y = (uint32_t)tiles_y64;
++
++   const uint64_t even_raw =
++      ((uint64_t)in->fb_height + tiles_y64 - 1u) / tiles_y64;
++   uint64_t even_h = ((even_raw + align_h - 1u) / align_h) * align_h;
++   if (even_h == 0u || even_h > (uint64_t)in->max_tile_height ||
++       aligned_w * even_h > (uint64_t)in->gmem_pixels) {
++      even_h = (uint64_t)stripe_h;
++   }
++   if (aligned_w * even_h > (uint64_t)in->gmem_pixels)
++      return false;
++
++   out->tile_w = (uint32_t)aligned_w;
++   out->tile_h = (uint32_t)even_h;
++   out->tiles_x = 1u;
++   out->tiles_y = tiles_y;
++   return true;
++}
++
++struct tu_a8xx_gmem_ccu_layout {
++   uint32_t vpc_base;
++   uint32_t color_ccu_offset;
++   uint32_t depth_ccu_offset;
++   uint32_t usable_gmem_bytes;
++};
++
++/* Mirror fd6_calc_gmem_cache_offsets() for CHIP == 8 and verify strict
++ * 4 KiB alignment and non-overlapping partition ordering:
++ *   [0, usable_gmem_bytes) | Depth CCU | Color CCU | VPC <= gmem_bytes
++ */
++static inline bool
++tu_a8xx_compute_gmem_ccu_layout(uint32_t gmem_bytes,
++                                uint32_t num_ccu,
++                                uint32_t vpc_bv_pos_per_ccu,
++                                uint32_t vpc_attr_per_ccu,
++                                uint32_t vpc_pos_per_ccu,
++                                uint32_t color_per_ccu,
++                                uint32_t depth_per_ccu,
++                                struct tu_a8xx_gmem_ccu_layout *out)
++{
++   if (out) {
++      out->vpc_base = 0u;
++      out->color_ccu_offset = 0u;
++      out->depth_ccu_offset = 0u;
++      out->usable_gmem_bytes = 0u;
++   }
++   if (!out || num_ccu == 0u || gmem_bytes == 0u)
++      return false;
++   const uint64_t vpc_total =
++      (uint64_t)num_ccu * ((uint64_t)vpc_bv_pos_per_ccu +
++                           (uint64_t)vpc_attr_per_ccu +
++                           (uint64_t)vpc_pos_per_ccu);
++   const uint64_t color_total = (uint64_t)num_ccu * (uint64_t)color_per_ccu;
++   const uint64_t depth_total = (uint64_t)num_ccu * (uint64_t)depth_per_ccu;
++   if (vpc_total + color_total + depth_total >= (uint64_t)gmem_bytes)
++      return false;
++
++   const uint32_t vpc_base = gmem_bytes - (uint32_t)vpc_total;
++   const uint32_t color_off = vpc_base - (uint32_t)color_total;
++   const uint32_t depth_off = color_off - (uint32_t)depth_total;
++   if ((vpc_base & 0xFFFu) != 0u || (color_off & 0xFFFu) != 0u ||
++       (depth_off & 0xFFFu) != 0u)
++      return false;
++
++   out->vpc_base = vpc_base;
++   out->color_ccu_offset = color_off;
++   out->depth_ccu_offset = depth_off;
++   out->usable_gmem_bytes = depth_off;
++   return true;
++}
++
 +#ifdef __cplusplus
 +}
 +#endif
 +
 +#endif /* TU_EXACT_HEIGHT_LINEAR_H */
+diff --git a/src/freedreno/vulkan/tu_image.cc b/src/freedreno/vulkan/tu_image.cc
+index a1366d9..3fe236a 100644
+--- a/src/freedreno/vulkan/tu_image.cc
++++ b/src/freedreno/vulkan/tu_image.cc
+@@ -265,6 +265,30 @@ tu_format_for_aspect(enum pipe_format format, VkImageAspectFlags aspect_mask)
+    }
+ }
+ 
++static bool
++tu_darwin_explicit_linear_exact_height(void)
++{
++   static int cached = -1;
++   int val = __atomic_load_n(&cached, __ATOMIC_RELAXED);
++   if (val < 0) {
++      val = tu_exact_height_parse_env_default_on(getenv("TU_EXPLICIT_LINEAR_EXACT_HEIGHT")) ? 1 : 0;
++      __atomic_store_n(&cached, val, __ATOMIC_RELAXED);
++   }
++   return val != 0;
++}
++
++static bool
++tu_darwin_explicit_linear_exact_height_rt(void)
++{
++   static int cached = -1;
++   int val = __atomic_load_n(&cached, __ATOMIC_RELAXED);
++   if (val < 0) {
++      val = tu_exact_height_parse_env_default_off(getenv("TU_EXPLICIT_LINEAR_EXACT_HEIGHT_RT")) ? 1 : 0;
++      __atomic_store_n(&cached, val, __ATOMIC_RELAXED);
++   }
++   return val != 0;
++}
++
+ static bool
+ tu_is_r8g8(enum pipe_format format)
+ {
+@@ -908,6 +932,61 @@ tu_image_init(struct tu_device *device, struct tu_image *image,
+       layout->tile_mode = tile_mode;
+       layout->ubwc = ubwc_enabled;
+ 
++      /* Exact-height linear layout: omit last-level linear align(nblocksy, 4) padding ONLY
++       * when height0 % 4 != 0 and all safety invariants hold simultaneously. When
++       * TU_EXPLICIT_LINEAR_EXACT_HEIGHT_RT=1, COLOR_ATTACHMENT / INPUT_ATTACHMENT
++       * (+ ATTACHMENT_FEEDBACK_LOOP_EXT) are also accepted; all 16x4 BLIT_EVENT_CLEAR /
++       * generic-clear paths are bypassed, tu_attachment_unpadded() reserves AVOID_CCU
++       * for hybrid interior BLIT_EVENT + bottom-row 3D/r2d blits, and SYSMEM fallback
++       * remains available via TU_EXPLICIT_LINEAR_EXACT_HEIGHT_RT_GMEM=0. */
++      const bool exact_h_format_ok =
++         image->vk.format == VK_FORMAT_B8G8R8A8_UNORM ||
++         image->vk.format == VK_FORMAT_B8G8R8A8_SRGB ||
++         image->vk.format == VK_FORMAT_R16G16B16A16_SFLOAT;
++      const VkExternalMemoryHandleTypeFlags host_ext_mask =
++         VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT |
++         VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_MAPPED_FOREIGN_MEMORY_BIT_EXT;
++      const bool exact_h_rt_ok = tu_darwin_explicit_linear_exact_height_rt();
++      const VkImageUsageFlags exact_h_allowed_usage =
++         VK_IMAGE_USAGE_SAMPLED_BIT |
++         VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
++         VK_IMAGE_USAGE_TRANSFER_DST_BIT |
++         (exact_h_rt_ok ? (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
++                        VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT |
++                        VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT) : 0);
++      const struct tu_exact_height_image_input exact_h_in = {
++         .env_enabled = tu_darwin_explicit_linear_exact_height(),
++         .env_rt_enabled = exact_h_rt_ok,
++         .has_plane_layouts = plane_layouts != NULL,
++         .is_drm_mod_linear = modifier == DRM_FORMAT_MOD_LINEAR,
++         .is_tile_linear = tile_mode == TILE6_LINEAR,
++         .ubwc_enabled = ubwc_enabled,
++         .is_host_external = (image->vk.external_handle_types & host_ext_mask) != 0,
++         .format_ok = exact_h_format_ok,
++         .is_2d = image->vk.image_type == VK_IMAGE_TYPE_2D,
++         .mip_levels = image->vk.mip_levels,
++         .array_layers = image->vk.array_layers,
++         .depth = image->vk.extent.depth,
++         .samples = (uint32_t)image->vk.samples,
++         .plane_count = tu6_plane_count(image->vk.format),
++         .is_depth_stencil = vk_format_is_depth_or_stencil(image->vk.format),
++         .block_width = util_format_get_blockwidth(format),
++         .block_height = util_format_get_blockheight(format),
++         .height0 = height0,
++         .has_sampled_usage = (image->vk.usage & VK_IMAGE_USAGE_SAMPLED_BIT) != 0,
++         .has_rt_usage = (image->vk.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
++                                             VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT)) != 0,
++         .has_disallowed_usage = (image->vk.usage & ~exact_h_allowed_usage) != 0,
++         .has_disallowed_create_flags =
++            (image->vk.create_flags &
++             (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
++              VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
++              VK_IMAGE_CREATE_SUBSAMPLED_BIT_EXT |
++              VK_IMAGE_CREATE_FRAGMENT_DENSITY_MAP_OFFSET_BIT_EXT |
++              VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT)) != 0,
++      };
++      const bool exact_linear_height = tu_exact_height_linear_eligible(&exact_h_in);
++
+       struct fdl_image_params params = {
+          .format = format,
+          .nr_samples = image->vk.samples,
+@@ -925,6 +1004,7 @@ tu_image_init(struct tu_device *device, struct tu_image *image,
+             VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT,
+          .force_disable_linear_fallback = force_disable_linear_fallback,
+          .plane = i,
++         .no_linear_height4_pad = exact_linear_height,
+       };
+ 
+       if (!fdl6_layout_image(layout, &device->physical_device->dev_info,
+diff --git a/src/freedreno/vulkan/tu_image.h b/src/freedreno/vulkan/tu_image.h
+index fe6678e..a929c99 100644
+--- a/src/freedreno/vulkan/tu_image.h
++++ b/src/freedreno/vulkan/tu_image.h
+@@ -14,6 +14,7 @@
+ 
+ #include "fdl/freedreno_lrz_layout.h"
+ #include "tu_knl.h"
++#include "tu_exact_height_linear.h"
+ 
+ #define TU_MAX_PLANE_COUNT 3
+ 
+@@ -58,6 +59,15 @@ struct tu_image
+ };
+ VK_DEFINE_NONDISP_HANDLE_CASTS(tu_image, vk.base, VkImage, VK_OBJECT_TYPE_IMAGE)
+ 
++/* Exact-height linear: stored in layout[0].no_linear_height4_pad (spare bit 6 of
++ * fdl_layout) so sizeof(struct tu_image) and sizeof(struct tu_cmd_buffer) stay
++ * 100% ABI-compatible with prebuilt Mesa objects. */
++static inline bool
++tu_image_no_linear_height4_pad(const struct tu_image *image)
++{
++   return image && image->layout[0].no_linear_height4_pad != 0u;
++}
++
+ template <chip CHIP>
+ VkResult
+ tu_image_init(struct tu_device *device, struct tu_image *image,

@@ -277,15 +277,22 @@ static void test_barrier_stall_and_flush_elision() {
 }
 
 static void test_autotune_prior_and_steady_throttle() {
-    // Draw bucket monotonicity.
+    // Draw bucket monotonicity (fine-grained 5..15 separation: 5..6 / 7..9 / 10..11 / 12..15 / 16..23 / 24..63 / 64+).
     assert(tu_cc_opt_draw_bucket(0u) == 0u);
     assert(tu_cc_opt_draw_bucket(4u) == 0u);
     assert(tu_cc_opt_draw_bucket(5u) == 1u);
-    assert(tu_cc_opt_draw_bucket(9u) == 1u);
-    assert(tu_cc_opt_draw_bucket(10u) == 2u);
-    assert(tu_cc_opt_draw_bucket(23u) == 2u);
-    assert(tu_cc_opt_draw_bucket(24u) == 3u);
-    assert(tu_cc_opt_draw_bucket(64u) == 4u);
+    assert(tu_cc_opt_draw_bucket(6u) == 1u);
+    assert(tu_cc_opt_draw_bucket(7u) == 2u);
+    assert(tu_cc_opt_draw_bucket(9u) == 2u);
+    assert(tu_cc_opt_draw_bucket(10u) == 3u);
+    assert(tu_cc_opt_draw_bucket(11u) == 3u);
+    assert(tu_cc_opt_draw_bucket(12u) == 4u);
+    assert(tu_cc_opt_draw_bucket(15u) == 4u);
+    assert(tu_cc_opt_draw_bucket(16u) == 5u);
+    assert(tu_cc_opt_draw_bucket(23u) == 5u);
+    assert(tu_cc_opt_draw_bucket(24u) == 6u);
+    assert(tu_cc_opt_draw_bucket(63u) == 6u);
+    assert(tu_cc_opt_draw_bucket(64u) == 7u);
 
     // Draw-bandwidth bucket monotonicity & opaque vs blended discrimination.
     assert(tu_cc_opt_draw_bw_bucket(0u) == 0u);
@@ -436,8 +443,8 @@ static void test_autotune_prior_and_steady_throttle() {
 }
 
 static void test_linear_scanout_key_isolation_and_stride() {
-    static_assert(sizeof(tu_cc_opt_steady_state) == 16u,
-                  "tu_cc_opt_steady_state size must remain 16 B");
+    static_assert(sizeof(tu_cc_opt_steady_state) == 24u,
+                  "tu_cc_opt_steady_state size must remain 24 B");
 
     // 1. Eligibility matrix for slot-independent linear scanout primary keying.
     assert(!tu_cc_opt_linear_scanout_key_eligible(nullptr));
@@ -519,10 +526,69 @@ static void test_linear_scanout_key_isolation_and_stride() {
     //    so all 3 swapchain slots share ONE primary rp_history key (and tolerate minor draw/blend jitter).
     const tu_cc_opt_rp_signature sig_aec_slot2 = sig_aec_6;
     tu_cc_opt_rp_signature sig_aec_slot3 = sig_aec_6;
-    sig_aec_slot3.draw_bucket = tu_cc_opt_draw_bucket(7u);
+    sig_aec_slot3.draw_bucket = tu_cc_opt_draw_bucket(5u);
     sig_aec_slot3.draw_bw_bucket = tu_cc_opt_draw_bw_bucket(7u);
     assert(tu_cc_opt_hash_linear_scanout_rp_key(&sig_aec_slot2) == k_aec_6);
     assert(tu_cc_opt_hash_linear_scanout_rp_key(&sig_aec_slot3) == k_aec_6);
+
+    // 3b. Regression guard: Multitask sparse overlays (0xbf0 d=12, 0xaec d=7) MUST NEVER
+    //     collide with full-screen composites (0xbf0 d=10, 0xaec d=6) in linear scanout
+    //     rp_history or structural priors, via both fine draw buckets and the small-scissor flag.
+    {
+        const tu_cc_opt_rp_signature sig_bf0_10{
+            3504u, 2190u, 1u, 1u, 44u, 5u, tu_cc_opt_draw_bucket(10u), 0x66660BF0u, tu_cc_opt_draw_bw_bucket(8u)};
+        const tu_cc_opt_rp_signature sig_bf0_12{
+            3504u, 2190u, 1u, 1u, 44u, 5u, tu_cc_opt_draw_bucket(12u), 0x66660BF0u, tu_cc_opt_draw_bw_bucket(8u)};
+        assert(sig_bf0_10.draw_bucket != sig_bf0_12.draw_bucket);
+        assert(tu_cc_opt_hash_linear_scanout_rp_key(&sig_bf0_10) !=
+               tu_cc_opt_hash_linear_scanout_rp_key(&sig_bf0_12));
+        assert(tu_cc_opt_hash_rp_signature(&sig_bf0_10) !=
+               tu_cc_opt_hash_rp_signature(&sig_bf0_12));
+
+        // 0xbf0 d=7,8,9 remain unified in bucket 2 and isolated from both d=6 and d=10.
+        const tu_cc_opt_rp_signature sig_bf0_7{
+            3504u, 2190u, 1u, 1u, 44u, 5u, tu_cc_opt_draw_bucket(7u), 0x66660BF0u, tu_cc_opt_draw_bw_bucket(8u)};
+        const tu_cc_opt_rp_signature sig_bf0_9{
+            3504u, 2190u, 1u, 1u, 44u, 5u, tu_cc_opt_draw_bucket(9u), 0x66660BF0u, tu_cc_opt_draw_bw_bucket(8u)};
+        assert(tu_cc_opt_hash_linear_scanout_rp_key(&sig_bf0_7) ==
+               tu_cc_opt_hash_linear_scanout_rp_key(&sig_bf0_9));
+        assert(tu_cc_opt_hash_linear_scanout_rp_key(&sig_bf0_7) !=
+               tu_cc_opt_hash_linear_scanout_rp_key(&sig_bf0_10));
+
+        // 0xaec d=6 (full-screen) vs 0xaec d=7 (tiny sparse overlay) MUST separate.
+        tu_cc_opt_rp_signature sig_aec_7 = sig_aec_6;
+        sig_aec_7.draw_bucket = tu_cc_opt_draw_bucket(7u);
+        assert(sig_aec_6.draw_bucket != sig_aec_7.draw_bucket);
+        assert(tu_cc_opt_hash_linear_scanout_rp_key(&sig_aec_6) !=
+               tu_cc_opt_hash_linear_scanout_rp_key(&sig_aec_7));
+        assert(tu_cc_opt_hash_rp_signature(&sig_aec_6) !=
+               tu_cc_opt_hash_rp_signature(&sig_aec_7));
+
+        // Even with identical shader and draw_bucket, a tiny-scissor (<25% area) pass
+        // MUST separate from a full-screen pass via TU_CC_OPT_ATT0_FLAG_SMALL_SCISSOR.
+        tu_cc_opt_rp_signature sig_bf0_10_small = sig_bf0_10;
+        sig_bf0_10_small.att0_flags |= TU_CC_OPT_ATT0_FLAG_SMALL_SCISSOR;
+        assert(tu_cc_opt_hash_linear_scanout_rp_key(&sig_bf0_10_small) !=
+               tu_cc_opt_hash_linear_scanout_rp_key(&sig_bf0_10));
+        tu_cc_opt_rp_signature sig_aec_6_small = sig_aec_6;
+        sig_aec_6_small.att0_flags |= TU_CC_OPT_ATT0_FLAG_SMALL_SCISSOR;
+        assert(tu_cc_opt_hash_linear_scanout_rp_key(&sig_aec_6_small) != k_aec_6);
+
+        // Small-scissor coverage classifier (<25% of render area).
+        // Valid union (tb_scissor_flags == 2):
+        assert(tu_cc_opt_scissor_is_small_coverage(2u, 0u, 0u, 3504u, 2190u, 0u, 0u, 3504u, 100u));     // 4.6% -> small
+        assert(tu_cc_opt_scissor_is_small_coverage(2u, 0u, 0u, 3504u, 2190u, 100u, 100u, 500u, 500u));  // 2.1% -> small
+        assert(tu_cc_opt_scissor_is_small_coverage(2u, 0u, 0u, 100u, 100u, 0u, 0u, 49u, 50u));          // 2450 < 2500 -> small
+        assert(!tu_cc_opt_scissor_is_small_coverage(2u, 0u, 0u, 100u, 100u, 0u, 0u, 50u, 50u));         // 2500 == 25% -> not small
+        assert(!tu_cc_opt_scissor_is_small_coverage(2u, 0u, 0u, 3504u, 2190u, 0u, 0u, 3504u, 2190u));   // 100% -> not small
+        assert(tu_cc_opt_scissor_is_small_coverage(2u, 0u, 0u, 3504u, 2190u, 4000u, 0u, 4500u, 100u));  // disjoint -> 0% -> small
+        // Invalidated (bit 0 set), unset (bit 1 clear), or empty render area -> conservative false.
+        assert(!tu_cc_opt_scissor_is_small_coverage(3u, 0u, 0u, 3504u, 2190u, 0u, 0u, 10u, 10u));
+        assert(!tu_cc_opt_scissor_is_small_coverage(1u, 0u, 0u, 3504u, 2190u, 0u, 0u, 10u, 10u));
+        assert(!tu_cc_opt_scissor_is_small_coverage(0u, 0u, 0u, 3504u, 2190u, 0u, 0u, 10u, 10u));
+        assert(!tu_cc_opt_scissor_is_small_coverage(2u, 0u, 0u, 0u, 2190u, 0u, 0u, 10u, 10u));
+        assert(!tu_cc_opt_scissor_is_small_coverage(2u, 0u, 0u, 1u, 1u, 0u, 0u, 1u, 1u));
+    }
 
     // Distinct render area, format, load/store flags, or opaque vs blended MUST separate.
     { auto x = sig_aec_6; x.width = 2560u; assert(tu_cc_opt_hash_linear_scanout_rp_key(&x) != k_aec_6); }
@@ -565,17 +631,19 @@ static void test_linear_scanout_key_isolation_and_stride() {
     assert(tu_cc_opt_steady_should_sample_for_pass(&st_aec, true, true, false, 6u, true));
     assert(tu_cc_opt_steady_should_sample_for_pass(&st_aec, true, true, false, 6u, true));
 
-    // Once decisively in GMEM (200 MB sysmem > 88 MB gmem): returns to stride=16!
+    // Once decisively in GMEM (200 MB sysmem > 88 MB gmem): symmetric stride=4
+    // stays active on large linear non-UBWC passes (>=5 draws) so GMEM->SYSMEM
+    // cooldown transitions adapt within <=4 frames instead of ~100 frames!
     tu_cc_opt_steady_note_decision(&st_aec, 6u, 200000000ull, 88000000ull);
     assert(st_aec.last_mode_sysmem == 0u);
     assert(st_aec.last_decision_decisive == 1u);
-    assert(tu_cc_opt_steady_effective_stride(&st_aec, true, 6u) == TU_CC_OPT_STEADY_STRIDE);
-    for (uint32_t k = 1u; k < TU_CC_OPT_STEADY_STRIDE; ++k) {
+    assert(tu_cc_opt_steady_effective_stride(&st_aec, true, 6u) == TU_CC_OPT_STEADY_LINEAR_STRIDE);
+    for (uint32_t k = 1u; k < TU_CC_OPT_STEADY_LINEAR_STRIDE; ++k) {
         assert(!tu_cc_opt_steady_should_sample_for_pass(&st_aec, true, true, false, 6u, true));
     }
     assert(tu_cc_opt_steady_should_sample_for_pass(&st_aec, true, true, false, 6u, true));
 
-    // Sparse <5-draw linear SYSMEM pass (sig=0x853 drw=3) stays at stride=16!
+    // Sparse <5-draw linear GMEM/SYSMEM pass (sig=0x853 drw=3) stays at stride=16!
     tu_cc_opt_steady_state st_853{};
     for (uint32_t i = 0u; i < TU_CC_OPT_STEADY_MIN_SAMPLES; ++i) {
         assert(tu_cc_opt_steady_should_sample_for_pass(&st_853, true, true, false, 3u, true));
@@ -587,7 +655,7 @@ static void test_linear_scanout_key_isolation_and_stride() {
     }
     assert(tu_cc_opt_steady_should_sample_for_pass(&st_853, true, true, false, 3u, true));
 
-    // Small or UBWC SYSMEM pass with >=5 draws stays at stride=16!
+    // Small or UBWC pass with >=5 draws stays at stride=16 in BOTH SYSMEM and GMEM!
     tu_cc_opt_steady_state st_ubwc{};
     for (uint32_t i = 0u; i < TU_CC_OPT_STEADY_MIN_SAMPLES; ++i) {
         assert(tu_cc_opt_steady_should_sample_for_pass(&st_ubwc, true, true, false, 6u, false));
@@ -598,6 +666,133 @@ static void test_linear_scanout_key_isolation_and_stride() {
         assert(!tu_cc_opt_steady_should_sample_for_pass(&st_ubwc, true, true, false, 6u, false));
     }
     assert(tu_cc_opt_steady_should_sample_for_pass(&st_ubwc, true, true, false, 6u, false));
+
+    // 5. Regime-shift (>40% sample divergence) & idle-gap (>500 ms) fast-adapt breakout.
+    // 5a. Exact 40% divergence boundary & overflow safety.
+    assert(!tu_cc_opt_sample_regime_shifted(0u, 10000000u));
+    assert(!tu_cc_opt_sample_regime_shifted(100u, 100u));
+    assert(!tu_cc_opt_sample_regime_shifted(100u, 140u)); // exact +40%
+    assert(tu_cc_opt_sample_regime_shifted(100u, 141u));  // +41% -> shifted
+    assert(!tu_cc_opt_sample_regime_shifted(100u, 60u));  // exact -40%
+    assert(tu_cc_opt_sample_regime_shifted(100u, 59u));   // -41% -> shifted
+    assert(tu_cc_opt_sample_regime_shifted(100u, 0u));    // -100% -> shifted
+    assert(!tu_cc_opt_sample_regime_shifted(UINT64_MAX - 10u, UINT64_MAX - 10u));
+    assert(tu_cc_opt_sample_regime_shifted(1000u, UINT64_MAX));
+    assert(tu_cc_opt_sample_regime_shifted(UINT64_MAX, 1000u));
+
+    // 5b. Exact 500 ms idle-gap boundary & monotonic guard.
+    assert(!tu_cc_opt_steady_idle_gap_exceeded(0u, 1000000000ull));
+    assert(!tu_cc_opt_steady_idle_gap_exceeded(1000000000ull, 1000000000ull));
+    assert(!tu_cc_opt_steady_idle_gap_exceeded(1000000000ull, 500000000ull));
+    assert(!tu_cc_opt_steady_idle_gap_exceeded(1000000000ull, 1000000000ull + TU_CC_OPT_STEADY_IDLE_BREAKOUT_NS));
+    assert(tu_cc_opt_steady_idle_gap_exceeded(1000000000ull, 1000000000ull + TU_CC_OPT_STEADY_IDLE_BREAKOUT_NS + 1ull));
+
+    // 5c. End-to-end GMEM->SYSMEM cooldown (symmetric stride=4 + >40% fast-adapt alpha=0.5):
+    //     full-screen 10M px settling to 2.5M px flips below 5.5M crossover in <=8 passes
+    //     (vs ~100 passes with asymmetric stride=16 and alpha=0.1).
+    {
+        tu_cc_opt_steady_state st{};
+        double ema = 10000000.0;
+        uint64_t ts = 1000000000ull; // 1.0 s
+        for (uint32_t i = 0u; i < TU_CC_OPT_STEADY_MIN_SAMPLES; ++i) {
+            ts += 8333333ull; // 120 Hz
+            assert(tu_cc_opt_steady_should_sample_for_pass_at(&st, true, true, false, 6u, true, ts));
+            tu_cc_opt_steady_note_decision(&st, 6u, 200000000ull, 88000000ull);
+            const bool fast = tu_cc_opt_steady_note_real_sample_ex(&st, true, (uint64_t)ema, 10000000u);
+            assert(!fast);
+        }
+        assert(st.last_mode_sysmem == 0u && st.fast_adapt_remaining == 0u);
+
+        uint32_t passes_to_flip = 0u;
+        for (uint32_t p = 1u; p <= 20u; ++p) {
+            ts += 8333333ull;
+            const bool sampled =
+                tu_cc_opt_steady_should_sample_for_pass_at(&st, true, true, false, 6u, true, ts);
+            if (sampled) {
+                const bool fast =
+                    tu_cc_opt_steady_note_real_sample_ex(&st, true, (uint64_t)ema, 2500000u);
+                const double a = fast ? 0.5 : 0.1;
+                ema = (1.0 - a) * ema + a * 2500000.0;
+            }
+            if (ema <= 5500000.0 && passes_to_flip == 0u) {
+                passes_to_flip = p;
+                break;
+            }
+        }
+        assert(passes_to_flip > 0u && passes_to_flip <= 6u);
+    }
+
+    // 5d. End-to-end >500 ms idle-gap SYSMEM->GMEM breakout:
+    //     returning after a 7.2 s gap forces sampling on pass #1 immediately and
+    //     fast-adapts alpha=0.5 so pass #2 already crosses into GMEM.
+    {
+        tu_cc_opt_steady_state st{};
+        double ema = 2000000.0;
+        uint64_t ts = 2000000000ull;
+        for (uint32_t i = 0u; i < TU_CC_OPT_STEADY_MIN_SAMPLES; ++i) {
+            ts += 8333333ull;
+            assert(tu_cc_opt_steady_should_sample_for_pass_at(&st, true, true, false, 6u, true, ts));
+            tu_cc_opt_steady_note_decision(&st, 6u, 15000000ull, 75000000ull);
+            assert(!tu_cc_opt_steady_note_real_sample_ex(&st, true, (uint64_t)ema, 2000000u));
+        }
+        // Skip 1 steady frame (skip_counter == 1, normally would skip 2 more frames).
+        ts += 8333333ull;
+        assert(!tu_cc_opt_steady_should_sample_for_pass_at(&st, true, true, false, 6u, true, ts));
+        assert(st.skip_counter == 1u);
+
+        // 7.2 s idle gap -> MUST break out on the very first frame!
+        ts += 7200000000ull;
+        assert(tu_cc_opt_steady_should_sample_for_pass_at(&st, true, true, false, 6u, true, ts));
+        assert(st.skip_counter == 0u);
+        assert(st.fast_adapt_remaining == TU_CC_OPT_STEADY_FAST_ADAPT_SAMPLES);
+
+        // Real sample from pass #1 (12M px vs stale 2M EMA) fast-adapts with alpha=0.5 -> 7M!
+        const bool fast1 = tu_cc_opt_steady_note_real_sample_ex(&st, true, (uint64_t)ema, 12000000u);
+        assert(fast1);
+        ema = 0.5 * ema + 0.5 * 12000000.0;
+        assert(ema >= 7000000.0);
+
+        // Next 4 settled samples drain fast_adapt_remaining cleanly back to 0.
+        for (uint32_t k = 0u; k < TU_CC_OPT_STEADY_FAST_ADAPT_SAMPLES; ++k) {
+            ts += 8333333ull;
+            assert(tu_cc_opt_steady_should_sample_for_pass_at(&st, true, true, false, 6u, true, ts));
+            assert(tu_cc_opt_steady_note_real_sample_ex(&st, true, (uint64_t)ema, (uint64_t)ema));
+        }
+        assert(st.fast_adapt_remaining == 0u);
+        // Kill-switch disables fast-adapt.
+        assert(!tu_cc_opt_steady_note_real_sample_ex(&st, false, 1000u, 10000000u));
+        assert(!tu_cc_opt_steady_note_real_sample_ex(nullptr, true, 1000u, 10000000u));
+    }
+
+    // 5e. Small / UBWC passes (is_large_linear_non_ubwc == false) MUST stay pinned
+    //     at stride=16 without triggering >500 ms idle breakout or >40% fast-adapt
+    //     breakout (preventing extra trailing autotune submit-fence IBs on scrolling
+    //     UBWC passes while preserving 100% of large-linear breakout behavior).
+    {
+        tu_cc_opt_steady_state st_small{};
+        uint64_t ts = 3000000000ull;
+        for (uint32_t i = 0u; i < TU_CC_OPT_STEADY_MIN_SAMPLES; ++i) {
+            ts += 8333333ull;
+            assert(tu_cc_opt_steady_should_sample_for_pass_at(&st_small, true, true, false, 6u, false, ts));
+            tu_cc_opt_steady_note_decision(&st_small, 6u, 500000ull, 20000000ull);
+            assert(!tu_cc_opt_steady_note_real_sample_ex(&st_small, true, 100000u, 100000u));
+        }
+        assert(st_small.last_is_large_linear == 0u);
+        assert(st_small.fast_adapt_remaining == 0u);
+
+        // Even a >40% sample swing on a small/UBWC pass MUST NOT arm fast-adapt.
+        assert(!tu_cc_opt_steady_note_real_sample_ex(&st_small, true, 100000u, 500000u));
+        assert(st_small.fast_adapt_remaining == 0u);
+
+        // Even a 7.2 s idle gap MUST NOT break stride=16 on a small/UBWC pass.
+        ts += 7200000000ull;
+        for (uint32_t k = 1u; k < TU_CC_OPT_STEADY_STRIDE; ++k) {
+            assert(!tu_cc_opt_steady_should_sample_for_pass_at(&st_small, true, true, false, 6u, false, ts));
+            ts += 8333333ull;
+        }
+        assert(tu_cc_opt_steady_should_sample_for_pass_at(&st_small, true, true, false, 6u, false, ts));
+        assert(st_small.fast_adapt_remaining == 0u);
+    }
 }
 
 static void test_clear_only_tile_fast_path() {
@@ -733,6 +928,8 @@ static void test_patch_embedded_header_identity() {
     assert(patch_text.find("tu_cc_opt_linear_scanout_key_eligible") != std::string::npos);
     assert(patch_text.find("tu_cc_opt_hash_linear_scanout_rp_key") != std::string::npos);
     assert(patch_text.find("tu_cc_opt_steady_should_sample_for_pass") != std::string::npos);
+    assert(patch_text.find("tu_cc_opt_scissor_is_small_coverage") != std::string::npos);
+    assert(patch_text.find("TU_CC_OPT_ATT0_FLAG_SMALL_SCISSOR") != std::string::npos);
 }
 
 // ============================================================================
