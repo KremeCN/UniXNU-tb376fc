@@ -147,6 +147,7 @@ struct VpuXnuRuntime {
     uint32_t s2idleSkipCount;
     volatile uint32_t stopping;
     Tb376fcVpuIdleFsm idleFsm;
+    uint8_t diagDbgPkt[256];
     Tb376fcVpuController ctrl;
 };
 
@@ -485,8 +486,6 @@ static int xnuSmmuHwUnmap(void *, uint32_t bank, uint64_t iova, uint64_t bytes) 
     return (tb376fc_ipc2_smmu_unmap_range(&gVpuRt->cmdqDom, ipcMmio, iova, bytes) == TB376FC_IPC2_OK) ? 0 : -1;
 }
 
-static uint8_t gVpuDiagDbgPkt[256];
-
 static void clearVpuSmmuFaultsLocked(void) {
     if (!gVpuRt || !gVpuRt->smmuProgrammed || !gVpuRt->cmdqDom.hw_programmed) return;
     const Tb376fcIpc2MmioOps *ipcMmio = tb376fc_ipc2_get_mmio_ops();
@@ -535,7 +534,7 @@ static void logVpuDbgQueueBoundedLocked(void) {
         uint32_t got = 0u;
         if (tb376fc_iris_vpu_hfi_queue_pop(
                 &gVpuRt->ctrl.rings, TB376FC_VPU_HFI_QID_DBGQ,
-                gVpuDiagDbgPkt, static_cast<uint32_t>(sizeof(gVpuDiagDbgPkt)),
+                gVpuRt->diagDbgPkt, static_cast<uint32_t>(sizeof(gVpuRt->diagDbgPkt)),
                 &got, &gVpuRt->ctrl.mmio) != TB376FC_VPU_OK) {
             break;
         }
@@ -543,7 +542,7 @@ static void logVpuDbgQueueBoundedLocked(void) {
         uint32_t outIdx = 0u;
         const uint32_t start = (got > 64u) ? 64u : 0u;
         for (uint32_t i = start; i < got && outIdx < 64u; ++i) {
-            const uint8_t ch = gVpuDiagDbgPkt[i];
+            const uint8_t ch = gVpuRt->diagDbgPkt[i];
             if (ch >= 32u && ch <= 126u) {
                 txt[outIdx++] = static_cast<char>(ch);
             } else if (outIdx > 0u && txt[outIdx - 1u] != ' ') {
@@ -1057,12 +1056,27 @@ static void releaseIdleScratchLocked(void) {
     releaseAllScratchLocked();
 }
 
+static void completeForceResetCleanupLocked(void) {
+    if (!gVpuRt) return;
+    releaseAllDpbLocked();
+    releaseAllScratchLocked();
+    gVpuRt->s2idleSkipCount = 0u;
+    gVpuRt->idleFsm.active_sessions = 0u;
+    tb376fc_vpu_idle_on_collapsed(&gVpuRt->idleFsm);
+    __atomic_store_n(&tb376fc_vpu_idle_collapses, gVpuRt->idleFsm.collapse_count, __ATOMIC_RELEASE);
+}
+
 static void retryStaleSelftestSessionLocked(void) {
     if (!gVpuRt || !gVpuRt->ctrl.sys_inited) return;
     for (uint32_t i = 0u; i < TB376FC_VPU_MAX_SESSIONS; ++i) {
         if (gVpuRt->ctrl.sessions[i].active && gVpuRt->ctrl.sessions[i].owner_client_id == 0u) {
-            (void)tb376fc_iris_vpu_ctrl_drain_destroy_session(
-                &gVpuRt->ctrl, gVpuRt->ctrl.sessions[i].session_id);
+            bool forceReset = false;
+            (void)tb376fc_iris_vpu_ctrl_drain_destroy_session_ex(
+                &gVpuRt->ctrl, gVpuRt->ctrl.sessions[i].session_id, &forceReset);
+            if (forceReset) {
+                completeForceResetCleanupLocked();
+                return;
+            }
         }
     }
 }
@@ -1208,6 +1222,164 @@ static int bootStagedFwLocked(bool waitNgpu) {
     return brc;
 }
 
+static void runVerifyMultiSessionDeferSelftestLocked(void) {
+    if (!gVpuRt || !gVpuRt->ctrl.sys_inited) return;
+    const IOOptionBits opts = static_cast<IOOptionBits>(kIODirectionInOut) |
+                              static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous);
+    IOBufferMemoryDescriptor *nalDma = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+        kernel_task, opts, 65536u, 0x0000000fffff0000ULL);
+    IOBufferMemoryDescriptor *outDmaA = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+        kernel_task, opts, 131072u, 0x0000000fffff0000ULL);
+    IOBufferMemoryDescriptor *outDmaB = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+        kernel_task, opts, 131072u, 0x0000000fffff0000ULL);
+    if (!nalDma || !outDmaA || !outDmaB) {
+        if (nalDma) nalDma->release();
+        if (outDmaA) outDmaA->release();
+        if (outDmaB) outDmaB->release();
+        return;
+    }
+    vpuZero(nalDma->getBytesNoCopy(), 65536u);
+    vpuZero(outDmaA->getBytesNoCopy(), 131072u);
+    vpuZero(outDmaB->getBytesNoCopy(), 131072u);
+    vpuCopy(nalDma->getBytesNoCopy(), kVpuSelfTestH264Idr, sizeof(kVpuSelfTestH264Idr));
+
+    Tb376fcVpuSessionConfig cfg;
+    vpuZero(&cfg, sizeof(cfg));
+    cfg.codec = TB376FC_VPU_CODEC_H264;
+    cfg.width = 128u;
+    cfg.height = 128u;
+    cfg.color_format = TB376FC_VPU_COLOR_NV12_LINEAR;
+    cfg.work_mode = TB376FC_VPU_WORK_MODE_2STAGE;
+
+    Tb376fcVpuSessionInfo infoA, infoB;
+    vpuZero(&infoA, sizeof(infoA));
+    vpuZero(&infoB, sizeof(infoB));
+    const int rcA = tb376fc_iris_vpu_ctrl_create_session(&gVpuRt->ctrl, 101u, &cfg, &infoA);
+    const int rcB = (rcA == TB376FC_VPU_OK)
+        ? tb376fc_iris_vpu_ctrl_create_session(&gVpuRt->ctrl, 102u, &cfg, &infoB)
+        : TB376FC_VPU_ERR_STATE;
+    if (rcA != TB376FC_VPU_OK || rcB != TB376FC_VPU_OK) {
+        IOLog("[tb376fc-vpu] selftest defer_reset open_fail rcA=%d rcB=%d\n", rcA, rcB);
+        if (rcA == TB376FC_VPU_OK) {
+            bool fr = false;
+            (void)tb376fc_iris_vpu_ctrl_drain_destroy_session_ex(&gVpuRt->ctrl, infoA.session_id, &fr);
+            if (fr) completeForceResetCleanupLocked();
+        }
+        nalDma->release();
+        outDmaA->release();
+        outDmaB->release();
+        return;
+    }
+
+    const uint32_t active2 = countActiveSessionsLocked();
+    Tb376fcVpuDecodeResult resA, resB1, resB2;
+    vpuZero(&resA, sizeof(resA));
+    vpuZero(&resB1, sizeof(resB1));
+    vpuZero(&resB2, sizeof(resB2));
+    const int decA = tb376fc_iris_vpu_ctrl_decode_frame(
+        &gVpuRt->ctrl, infoA.session_id,
+        static_cast<const uint8_t *>(nalDma->getBytesNoCopy()), nalDma->getPhysicalAddress(),
+        static_cast<uint32_t>(sizeof(kVpuSelfTestH264Idr)),
+        static_cast<uint8_t *>(outDmaA->getBytesNoCopy()), outDmaA->getPhysicalAddress(),
+        131072u, 1000ull, TB376FC_VPU_HFI_BUF_FLAG_KEYFRAME | TB376FC_VPU_HFI_BUF_FLAG_EOS, &resA);
+    const uint32_t offA = (gVpuRt->ctrl.last_raw_offset < 131072u) ? gVpuRt->ctrl.last_raw_offset : 0u;
+    const uint8_t yA = static_cast<const uint8_t *>(outDmaA->getBytesNoCopy())[offA];
+    const int decB1 = tb376fc_iris_vpu_ctrl_decode_frame(
+        &gVpuRt->ctrl, infoB.session_id,
+        static_cast<const uint8_t *>(nalDma->getBytesNoCopy()), nalDma->getPhysicalAddress(),
+        static_cast<uint32_t>(sizeof(kVpuSelfTestH264Idr)),
+        static_cast<uint8_t *>(outDmaB->getBytesNoCopy()), outDmaB->getPhysicalAddress(),
+        131072u, 2000ull, TB376FC_VPU_HFI_BUF_FLAG_KEYFRAME, &resB1);
+    const uint32_t offB1 = (gVpuRt->ctrl.last_raw_offset < 131072u) ? gVpuRt->ctrl.last_raw_offset : 0u;
+    const uint8_t yB1 = static_cast<const uint8_t *>(outDmaB->getBytesNoCopy())[offB1];
+
+    /* Arm sidA as quiesce_dirty + orphaned while sidB is live (without wedging Xtensa),
+     * confirm immediate reset is deferred, decode on sidB, then verify destroying sidB
+     * automatically executes deferred force_reset() to active=0, fw=0, dma_quiesce_required=0. */
+    Tb376fcVpuSession *slotA = nullptr;
+    for (uint32_t i = 0u; i < TB376FC_VPU_MAX_SESSIONS; ++i) {
+        if (gVpuRt->ctrl.sessions[i].active && gVpuRt->ctrl.sessions[i].session_id == infoA.session_id) {
+            slotA = &gVpuRt->ctrl.sessions[i];
+            break;
+        }
+    }
+    if (slotA) slotA->quiesce_dirty = true;
+    gVpuRt->ctrl.dma_quiesce_required = true;
+    const bool deferOk = !tb376fc_iris_vpu_ctrl_should_force_reset_on_quiesce(&gVpuRt->ctrl, 101u);
+    if (slotA) {
+        slotA->orphaned = true;
+        slotA->started = false;
+        slotA->owner_client_id = 0u;
+    }
+    IOLog("[tb376fc-vpu] selftest defer_reset sidA=%u sidB=%u active=%u defer=%u decA=%d decB1=%d y=(%u,%u)\n",
+          static_cast<unsigned>(infoA.session_id), static_cast<unsigned>(infoB.session_id),
+          static_cast<unsigned>(active2), deferOk ? 1u : 0u, decA, decB1,
+          static_cast<unsigned>(yA), static_cast<unsigned>(yB1));
+
+    if (resB1.bytes_written > 0ull) {
+        vpuZero(outDmaB->getBytesNoCopy(), 131072u);
+    }
+    const int decB2 = tb376fc_iris_vpu_ctrl_decode_frame(
+        &gVpuRt->ctrl, infoB.session_id,
+        static_cast<const uint8_t *>(nalDma->getBytesNoCopy()), nalDma->getPhysicalAddress(),
+        static_cast<uint32_t>(sizeof(kVpuSelfTestH264Idr)),
+        static_cast<uint8_t *>(outDmaB->getBytesNoCopy()), outDmaB->getPhysicalAddress(),
+        131072u, 3000ull, TB376FC_VPU_HFI_BUF_FLAG_KEYFRAME | TB376FC_VPU_HFI_BUF_FLAG_EOS, &resB2);
+    const uint32_t offB2 = (gVpuRt->ctrl.last_raw_offset < 131072u) ? gVpuRt->ctrl.last_raw_offset : 0u;
+    const uint8_t *pxB2 = static_cast<const uint8_t *>(outDmaB->getBytesNoCopy()) + offB2;
+    const uint32_t uvOffB2 = (infoB.uv_offset + 1u < (131072u - offB2)) ? static_cast<uint32_t>(infoB.uv_offset) : 0u;
+    const uint8_t yB2 = pxB2[0], uB2 = pxB2[uvOffB2], vB2 = pxB2[uvOffB2 + 1u];
+
+    bool forceReset = false;
+    const int escRc = tb376fc_iris_vpu_ctrl_drain_destroy_session_ex(
+        &gVpuRt->ctrl, infoB.session_id, &forceReset);
+    if (forceReset) {
+        completeForceResetCleanupLocked();
+    }
+    IOLog("[tb376fc-vpu] selftest defer_reset_escalate rc=%d fr=%u active=%u fw=%u dq=%u decB2=%d y=%u uv=(%u,%u)\n",
+          escRc, forceReset ? 1u : 0u, static_cast<unsigned>(countActiveSessionsLocked()),
+          gVpuRt->ctrl.fw_booted ? 1u : 0u, gVpuRt->ctrl.dma_quiesce_required ? 1u : 0u,
+          decB2, static_cast<unsigned>(yB2), static_cast<unsigned>(uB2), static_cast<unsigned>(vB2));
+
+    /* Re-boot after deferred force_reset(), open sidC, decode 1 real IDR, and close cleanly
+     * so post-selftest idle_collapse runs normally. */
+    const int brc = gVpuRt->ctrl.sys_inited ? TB376FC_VPU_OK : bootStagedFwLocked(false);
+    int decC = TB376FC_VPU_ERR_STATE;
+    int drcC = TB376FC_VPU_ERR_STATE;
+    uint32_t sidC = 0u;
+    uint8_t yC = 0u, uC = 0u, vC = 0u;
+    if (brc == TB376FC_VPU_OK && gVpuRt->ctrl.sys_inited) {
+        Tb376fcVpuSessionInfo infoC;
+        vpuZero(&infoC, sizeof(infoC));
+        if (tb376fc_iris_vpu_ctrl_create_session(&gVpuRt->ctrl, 0u, &cfg, &infoC) == TB376FC_VPU_OK) {
+            sidC = infoC.session_id;
+            vpuZero(outDmaA->getBytesNoCopy(), 131072u);
+            Tb376fcVpuDecodeResult resC;
+            vpuZero(&resC, sizeof(resC));
+            decC = tb376fc_iris_vpu_ctrl_decode_frame(
+                &gVpuRt->ctrl, sidC,
+                static_cast<const uint8_t *>(nalDma->getBytesNoCopy()), nalDma->getPhysicalAddress(),
+                static_cast<uint32_t>(sizeof(kVpuSelfTestH264Idr)),
+                static_cast<uint8_t *>(outDmaA->getBytesNoCopy()), outDmaA->getPhysicalAddress(),
+                131072u, 4000ull, TB376FC_VPU_HFI_BUF_FLAG_KEYFRAME | TB376FC_VPU_HFI_BUF_FLAG_EOS, &resC);
+            const uint32_t offC = (gVpuRt->ctrl.last_raw_offset < 131072u) ? gVpuRt->ctrl.last_raw_offset : 0u;
+            const uint8_t *pxC = static_cast<const uint8_t *>(outDmaA->getBytesNoCopy()) + offC;
+            const uint32_t uvOffC = (infoC.uv_offset + 1u < (131072u - offC)) ? static_cast<uint32_t>(infoC.uv_offset) : 0u;
+            yC = pxC[0]; uC = pxC[uvOffC]; vC = pxC[uvOffC + 1u];
+            bool frC = false;
+            drcC = tb376fc_iris_vpu_ctrl_drain_destroy_session_ex(&gVpuRt->ctrl, sidC, &frC);
+            if (frC) completeForceResetCleanupLocked();
+        }
+    }
+    IOLog("[tb376fc-vpu] selftest defer_reset_reboot brc=%d sidC=%u decC=%d drc=%d y=%u uv=(%u,%u) active=%u\n",
+          brc, static_cast<unsigned>(sidC), decC, drcC,
+          static_cast<unsigned>(yC), static_cast<unsigned>(uC), static_cast<unsigned>(vC),
+          static_cast<unsigned>(countActiveSessionsLocked()));
+    nalDma->release();
+    outDmaA->release();
+    outDmaB->release();
+}
+
 static void runSelfTestDecodeLocked(void) {
     if (!gVpuRt || !gVpuRt->ctrl.sys_inited) return;
     const IOOptionBits opts = static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous);
@@ -1283,6 +1455,11 @@ static void runSelfTestDecodeLocked(void) {
     } else if (gVpuRt->idleFsm.tier1_enabled == 0u) {
         /* When vpu-idle=1, keep CB12 scratch mapped until after immediate post-selftest collapse */
         releaseIdleScratchLocked();
+    }
+    uint32_t e2eProbe = 0u;
+    (void)PE_parse_boot_argn("tb376fc-e2e-probe", &e2eProbe, sizeof(e2eProbe));
+    if (e2eProbe == 1u && destroyRc == TB376FC_VPU_OK && gVpuRt->ctrl.sys_inited) {
+        runVerifyMultiSessionDeferSelftestLocked();
     }
     logVpuSmmuFaultsLocked();
 }
@@ -1443,14 +1620,9 @@ IOReturn Tb376fcIrisVpuUserClient::clientClose(void) {
             (void)tb376fc_vpu_idle_on_session_close(&gVpuRt->idleFsm, 0ull);
         }
         if (forceReset) {
-            IOLog("[tb376fc-vpu] clientClose drain failed client=%u -> escalated force_reset + collapse\n",
+            IOLog("[tb376fc-vpu] clientClose client=%u -> force_reset + collapse\n",
                   static_cast<unsigned>(clientId_));
-            releaseAllDpbLocked();
-            releaseIdleScratchLocked();
-            gVpuRt->s2idleSkipCount = 0u;
-            gVpuRt->idleFsm.active_sessions = 0u;
-            tb376fc_vpu_idle_on_collapsed(&gVpuRt->idleFsm);
-            __atomic_store_n(&tb376fc_vpu_idle_collapses, gVpuRt->idleFsm.collapse_count, __ATOMIC_RELEASE);
+            completeForceResetCleanupLocked();
         } else if (crc == TB376FC_VPU_OK) {
             if (gVpuRt->idleFsm.tier1_enabled != 0u && countActiveSessionsLocked() == 0u) {
                 collapseIdleVpuLocked("close");
@@ -1492,6 +1664,7 @@ IOReturn Tb376fcIrisVpuUserClient::clientMemoryForType(
     bool ownsSession = false;
     for (uint32_t i = 0u; i < TB376FC_VPU_MAX_SESSIONS; ++i) {
         if (gVpuRt->ctrl.sessions[i].active &&
+            !gVpuRt->ctrl.sessions[i].orphaned &&
             gVpuRt->ctrl.sessions[i].owner_client_id == clientId_) {
             ownsSession = true;
             break;
@@ -1569,6 +1742,7 @@ IOReturn Tb376fcIrisVpuUserClient::externalMethod(
         bool clientOwnsSession = false;
         for (uint32_t i = 0u; i < TB376FC_VPU_MAX_SESSIONS; ++i) {
             if (gVpuRt->ctrl.sessions[i].active &&
+                !gVpuRt->ctrl.sessions[i].orphaned &&
                 gVpuRt->ctrl.sessions[i].owner_client_id == clientId_) {
                 clientOwnsSession = true;
                 break;
@@ -1601,8 +1775,14 @@ IOReturn Tb376fcIrisVpuUserClient::externalMethod(
                     if (rc == TB376FC_VPU_OK) {
                         const uint32_t wantOut = tb376fc_vpu_calc_out_dma_bytes(info.total_bytes);
                         if (!ensureOutDmaLocked(wantOut, true)) {
-                            (void)tb376fc_iris_vpu_ctrl_drain_destroy_session(&gVpuRt->ctrl, info.session_id);
-                            releaseIdleScratchLocked();
+                            bool forceReset = false;
+                            (void)tb376fc_iris_vpu_ctrl_drain_destroy_session_ex(
+                                &gVpuRt->ctrl, info.session_id, &forceReset);
+                            if (forceReset) {
+                                completeForceResetCleanupLocked();
+                            } else {
+                                releaseIdleScratchLocked();
+                            }
                             ret = kIOReturnNoMemory;
                         } else {
                             vpuZero(&lastRes_, sizeof(lastRes_));
@@ -1663,7 +1843,9 @@ IOReturn Tb376fcIrisVpuUserClient::externalMethod(
             bool ownedSess = false;
             bool sessRawInflight = false;
             for (uint32_t i = 0u; i < TB376FC_VPU_MAX_SESSIONS; ++i) {
-                if (gVpuRt->ctrl.sessions[i].active && gVpuRt->ctrl.sessions[i].session_id == sid) {
+                if (gVpuRt->ctrl.sessions[i].active &&
+                    !gVpuRt->ctrl.sessions[i].orphaned &&
+                    gVpuRt->ctrl.sessions[i].session_id == sid) {
                     foundSess = true;
                     ownedSess = (gVpuRt->ctrl.sessions[i].owner_client_id == clientId_);
                     sessTotalBytes = gVpuRt->ctrl.sessions[i].layout.total_bytes;
@@ -1775,12 +1957,7 @@ IOReturn Tb376fcIrisVpuUserClient::externalMethod(
                                      * can ever be resized or freed. */
                                     IOLog("[tb376fc-vpu] decode_abort force_reset sid=%u rc=%d\n", sid, rc);
                                     (void)tb376fc_iris_vpu_ctrl_force_reset(&gVpuRt->ctrl);
-                                    releaseAllDpbLocked();
-                                    releaseIdleScratchLocked();
-                                    gVpuRt->s2idleSkipCount = 0u;
-                                    gVpuRt->idleFsm.active_sessions = 0u;
-                                    tb376fc_vpu_idle_on_collapsed(&gVpuRt->idleFsm);
-                                    __atomic_store_n(&tb376fc_vpu_idle_collapses, gVpuRt->idleFsm.collapse_count, __ATOMIC_RELEASE);
+                                    completeForceResetCleanupLocked();
                                 } else {
                                     IOLog("[tb376fc-vpu] decode_abort defer force_reset sid=%u rc=%d (other client live)\n", sid, rc);
                                 }
@@ -1843,7 +2020,9 @@ IOReturn Tb376fcIrisVpuUserClient::externalMethod(
             bool foundSess = false;
             bool ownedSess = false;
             for (uint32_t i = 0u; i < TB376FC_VPU_MAX_SESSIONS; ++i) {
-                if (gVpuRt->ctrl.sessions[i].active && gVpuRt->ctrl.sessions[i].session_id == sid) {
+                if (gVpuRt->ctrl.sessions[i].active &&
+                    !gVpuRt->ctrl.sessions[i].orphaned &&
+                    gVpuRt->ctrl.sessions[i].session_id == sid) {
                     foundSess = true;
                     ownedSess = (gVpuRt->ctrl.sessions[i].owner_client_id == clientId_);
                     break;
@@ -1854,8 +2033,18 @@ IOReturn Tb376fcIrisVpuUserClient::externalMethod(
             } else if (!ownedSess) {
                 ret = kIOReturnNotPrivileged;
             } else {
-                int rc = tb376fc_iris_vpu_ctrl_drain_destroy_session(&gVpuRt->ctrl, sid);
-                if (rc == TB376FC_VPU_OK) {
+                bool forceReset = false;
+                int rc = tb376fc_iris_vpu_ctrl_drain_destroy_session_ex(&gVpuRt->ctrl, sid, &forceReset);
+                if (forceReset) {
+                    IOLog("[tb376fc-vpu] destroy sid=%u -> force_reset + collapse rc=%d\n",
+                          static_cast<unsigned>(sid), rc);
+                    if (lastRes_.session_id == sid) {
+                        vpuZero(&lastRes_, sizeof(lastRes_));
+                        lastRawOff_ = 0u;
+                    }
+                    completeForceResetCleanupLocked();
+                    ret = (rc == TB376FC_VPU_OK) ? kIOReturnSuccess : kIOReturnIOError;
+                } else if (rc == TB376FC_VPU_OK) {
                     if (lastRes_.session_id == sid) {
                         vpuZero(&lastRes_, sizeof(lastRes_));
                         lastRawOff_ = 0u;
@@ -1867,34 +2056,7 @@ IOReturn Tb376fcIrisVpuUserClient::externalMethod(
                     releaseIdleScratchLocked();
                     ret = kIOReturnSuccess;
                 } else {
-                    /* Match clientClose(): escalate failed session destroy to hard PAS + VideoCC reset
-                     * when no other client owns an active session so reset/auto-next never leaks a slot. */
-                    bool otherClientLive = false;
-                    for (uint32_t i = 0u; i < TB376FC_VPU_MAX_SESSIONS; ++i) {
-                        if (gVpuRt->ctrl.sessions[i].active &&
-                            gVpuRt->ctrl.sessions[i].owner_client_id != clientId_) {
-                            otherClientLive = true;
-                            break;
-                        }
-                    }
-                    if (!otherClientLive &&
-                        tb376fc_iris_vpu_ctrl_force_reset(&gVpuRt->ctrl) == TB376FC_VPU_OK) {
-                        IOLog("[tb376fc-vpu] destroy sid=%u failed rc=%d -> escalated force_reset + collapse\n",
-                              static_cast<unsigned>(sid), rc);
-                        if (lastRes_.session_id == sid) {
-                            vpuZero(&lastRes_, sizeof(lastRes_));
-                            lastRawOff_ = 0u;
-                        }
-                        releaseAllDpbLocked();
-                        releaseIdleScratchLocked();
-                        gVpuRt->s2idleSkipCount = 0u;
-                        gVpuRt->idleFsm.active_sessions = 0u;
-                        tb376fc_vpu_idle_on_collapsed(&gVpuRt->idleFsm);
-                        __atomic_store_n(&tb376fc_vpu_idle_collapses, gVpuRt->idleFsm.collapse_count, __ATOMIC_RELEASE);
-                        ret = kIOReturnSuccess;
-                    } else {
-                        ret = (rc == TB376FC_VPU_ERR_TIMEOUT) ? kIOReturnTimeout : kIOReturnBadArgument;
-                    }
+                    ret = (rc == TB376FC_VPU_ERR_TIMEOUT) ? kIOReturnTimeout : kIOReturnBadArgument;
                 }
             }
         }
@@ -1917,7 +2079,9 @@ IOReturn Tb376fcIrisVpuUserClient::externalMethod(
             const Tb376fcVpuSession *sess = nullptr;
             bool ownedSess = false;
             for (uint32_t i = 0u; i < TB376FC_VPU_MAX_SESSIONS; ++i) {
-                if (gVpuRt->ctrl.sessions[i].active && gVpuRt->ctrl.sessions[i].session_id == sid) {
+                if (gVpuRt->ctrl.sessions[i].active &&
+                    !gVpuRt->ctrl.sessions[i].orphaned &&
+                    gVpuRt->ctrl.sessions[i].session_id == sid) {
                     sess = &gVpuRt->ctrl.sessions[i];
                     ownedSess = (sess->owner_client_id == clientId_);
                     break;

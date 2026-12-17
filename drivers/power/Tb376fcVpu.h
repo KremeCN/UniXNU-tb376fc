@@ -734,10 +734,14 @@ typedef struct Tb376fcVpuSession {
     uint64_t raw_iova;
     uint64_t raw_pa;
     uint32_t raw_bytes;
+    uint64_t stuck_nal_iova;
+    uint32_t stuck_nal_bytes;
     bool raw_inflight;
     bool drain_active;
     bool drain_eos_seen;
     bool started;
+    bool quiesce_dirty;
+    bool orphaned;
     Tb376fcVpu420vLayout layout;
 } Tb376fcVpuSession;
 
@@ -746,6 +750,22 @@ typedef struct Tb376fcVpuScratchOps {
     int (*acquire_scratch)(void *ctx, uint32_t session_id, uint32_t scratch_bytes, uint64_t *out_iova);
     void (*release_scratch)(void *ctx, uint32_t session_id);
 } Tb376fcVpuScratchOps;
+
+#define TB376FC_VPU_HFI_SCRATCH_PKT_BYTES      UINT32_C(2048)
+#define TB376FC_VPU_PENDING_PER_SESS           UINT32_C(8)
+#define TB376FC_VPU_PENDING_MAX_BYTES          UINT32_C(512)
+
+typedef struct Tb376fcVpuParkedPacket {
+    uint32_t bytes;
+    uint8_t data[TB376FC_VPU_PENDING_MAX_BYTES];
+} Tb376fcVpuParkedPacket;
+
+typedef struct Tb376fcVpuSessPendingQueue {
+    uint32_t session_id;
+    uint32_t head;
+    uint32_t count;
+    Tb376fcVpuParkedPacket slots[TB376FC_VPU_PENDING_PER_SESS];
+} Tb376fcVpuSessPendingQueue;
 
 /* Master Iris 3.3 Controller Context */
 typedef struct Tb376fcVpuController {
@@ -791,6 +811,9 @@ typedef struct Tb376fcVpuController {
     uint64_t stuck_nal_iova;
     uint32_t stuck_nal_bytes;
     Tb376fcVpuProbeReport last_probe;
+    uint8_t hfi_tx_pkt[TB376FC_VPU_HFI_SCRATCH_PKT_BYTES];
+    uint8_t hfi_rx_pkt[TB376FC_VPU_HFI_SCRATCH_PKT_BYTES];
+    Tb376fcVpuSessPendingQueue sess_pending[TB376FC_VPU_MAX_SESSIONS];
 } Tb376fcVpuController;
 
 typedef struct Tb376fcVpuFwUploadState {
@@ -1250,6 +1273,10 @@ int tb376fc_iris_vpu_ctrl_drain_frame(
 int tb376fc_iris_vpu_ctrl_drain_destroy_session(
     Tb376fcVpuController *ctrl,
     uint32_t session_id);
+int tb376fc_iris_vpu_ctrl_drain_destroy_session_ex(
+    Tb376fcVpuController *ctrl,
+    uint32_t session_id,
+    bool *out_force_reset);
 int tb376fc_iris_vpu_ctrl_close_client_sessions(
     Tb376fcVpuController *ctrl,
     uint32_t owner_client_id,

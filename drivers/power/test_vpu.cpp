@@ -2155,19 +2155,24 @@ static void testSuite10MultiSessionScratchAndHevcProfile() {
     assert(tb376fc_iris_vpu_ctrl_drain_destroy_session(&ctrl, infos[1].session_id) == TB376FC_VPU_OK);
     assert(scratchMgr.live == 3u && dpbMgr.live == 3u);
 
-    /* Failed clientClose on client 100 while clients 102/103 are live MUST NOT force-reset VPU! */
+    /* Failed clientClose on client 100 while clients 102/103 are live MUST NOT force-reset VPU;
+     * it detaches client 100 ownership and marks the slot orphaned with dma_quiesce_required! */
     hw.failCloseAck = true;
     uint32_t closedCnt = 0u;
     bool didForceReset = false;
     assert(tb376fc_iris_vpu_ctrl_close_client_sessions(&ctrl, 100u, &closedCnt, &didForceReset) == TB376FC_VPU_ERR_TIMEOUT);
     assert(!didForceReset && ctrl.powered_on && ctrl.sys_inited && scratchMgr.live == 3u);
+    assert(ctrl.sessions[0].active && ctrl.sessions[0].orphaned &&
+           ctrl.sessions[0].owner_client_id == 0u && ctrl.dma_quiesce_required);
 
-    /* Recover & close all remaining sessions cleanly */
+    /* Recover orphaned slot directly & close remaining healthy sessions cleanly */
     hw.failCloseAck = false;
-    assert(tb376fc_iris_vpu_ctrl_close_client_sessions(&ctrl, 100u, &closedCnt, &didForceReset) == TB376FC_VPU_OK);
-    assert(closedCnt == 1u && !didForceReset && scratchMgr.live == 2u && dpbMgr.live == 2u);
+    assert(tb376fc_iris_vpu_ctrl_drain_destroy_session(&ctrl, infos[0].session_id) == TB376FC_VPU_OK);
+    assert(!ctrl.dma_quiesce_required && scratchMgr.live == 2u && dpbMgr.live == 2u);
     assert(tb376fc_iris_vpu_ctrl_close_client_sessions(&ctrl, 102u, &closedCnt, &didForceReset) == TB376FC_VPU_OK);
+    assert(closedCnt == 1u && !didForceReset);
     assert(tb376fc_iris_vpu_ctrl_close_client_sessions(&ctrl, 103u, &closedCnt, &didForceReset) == TB376FC_VPU_OK);
+    assert(closedCnt == 1u && !didForceReset);
     assert(scratchMgr.live == 0u && dpbMgr.live == 0u);
 
     assert(tb376fc_iris_vpu_ctrl_shutdown(&ctrl) == TB376FC_VPU_OK);
@@ -3527,6 +3532,406 @@ static void testSuite17ConcurrentMsgqIsolationDrainEofAndQuiesceGuard() {
     tb376fc_iris_vpu_ctrl_set_dpb_ops(nullptr);
 }
 
+/* Suite 18: Multi-session deferred force_reset() cleanup across all 3 exit orders
+ * (without manually calling tb376fc_iris_vpu_ctrl_force_reset()). */
+static void testSuite18MultiSessionDeferredForceResetOrders() {
+    std::vector<uint8_t> fw(8192u, 0u);
+    auto wr16 = [&](size_t off, uint16_t v) {
+        fw[off] = static_cast<uint8_t>(v & 0xffu);
+        fw[off + 1u] = static_cast<uint8_t>((v >> 8u) & 0xffu);
+    };
+    auto wr32 = [&](size_t off, uint32_t v) {
+        for (size_t i = 0u; i < 4u; ++i) fw[off + i] = static_cast<uint8_t>((v >> (i * 8u)) & 0xffu);
+    };
+    fw[0] = 0x7fu; fw[1] = 'E'; fw[2] = 'L'; fw[3] = 'F';
+    fw[4] = 1u; fw[5] = 1u; fw[6] = 1u;
+    wr16(16u, 2u); wr16(18u, 40u); wr32(20u, 1u); wr32(24u, 0x00100000u);
+    wr32(28u, 52u); wr16(40u, 52u); wr16(42u, 32u); wr16(44u, 2u);
+    wr32(52u + 4u, 0x1000u); wr32(52u + 8u, 0x000ff000u); wr32(52u + 12u, 0x000ff000u);
+    wr32(52u + 16u, 0x100u); wr32(52u + 20u, 0x100u); wr32(52u + 24u, 0x02000000u); wr32(52u + 28u, 0x1000u);
+    const size_t ph1 = 84u;
+    wr32(ph1 + 0u, 1u); wr32(ph1 + 4u, 0x1100u); wr32(ph1 + 8u, 0x00100000u); wr32(ph1 + 12u, 0x00100000u);
+    wr32(ph1 + 16u, 0x400u); wr32(ph1 + 20u, 0x1000u); wr32(ph1 + 24u, 5u); wr32(ph1 + 28u, 0x1000u);
+
+    struct DefScratchMgr {
+        struct Entry { bool inUse = false; uint32_t sid = 0u; };
+        Entry entries[TB376FC_VPU_MAX_SESSIONS]{};
+        uint32_t live = 0u;
+        uint64_t nextIova = UINT64_C(0x3e000000);
+        static int acquireFn(void *raw, uint32_t sid, uint32_t bytes, uint64_t *outIova) {
+            auto *m = static_cast<DefScratchMgr *>(raw);
+            for (uint32_t i = 0u; i < TB376FC_VPU_MAX_SESSIONS; ++i) {
+                if (!m->entries[i].inUse) {
+                    m->entries[i].inUse = true;
+                    m->entries[i].sid = sid;
+                    m->live += 1u;
+                    *outIova = m->nextIova;
+                    m->nextIova += (static_cast<uint64_t>(bytes) + UINT64_C(0xfffff)) & ~UINT64_C(0xfffff);
+                    return TB376FC_VPU_OK;
+                }
+            }
+            return TB376FC_VPU_ERR_NOMEM;
+        }
+        static void releaseFn(void *raw, uint32_t sid) {
+            auto *m = static_cast<DefScratchMgr *>(raw);
+            for (uint32_t i = 0u; i < TB376FC_VPU_MAX_SESSIONS; ++i) {
+                if (m->entries[i].inUse && m->entries[i].sid == sid) {
+                    m->entries[i] = Entry{};
+                    m->live -= 1u;
+                }
+            }
+        }
+    };
+    struct DefDpbMgr {
+        struct Pool { bool inUse = false; uint32_t sid = 0u; };
+        Pool pools[TB376FC_VPU_MAX_SESSIONS * 2u]{};
+        uint32_t live = 0u;
+        uint64_t nextIova = UINT64_C(0x5a000000);
+        static int acquireFn(void *raw, uint32_t sid, uint32_t cnt, uint32_t bytes, Tb376fcVpuDpbSlot *out) {
+            auto *m = static_cast<DefDpbMgr *>(raw);
+            for (uint32_t i = 0u; i < TB376FC_VPU_MAX_SESSIONS * 2u; ++i) {
+                if (!m->pools[i].inUse) {
+                    m->pools[i].inUse = true;
+                    m->pools[i].sid = sid;
+                    m->live += 1u;
+                    for (uint32_t d = 0u; d < cnt; ++d) {
+                        out[d].iova = m->nextIova;
+                        out[d].bytes = bytes;
+                        out[d].reserved = 0u;
+                        m->nextIova += (static_cast<uint64_t>(bytes) + 0xffffull) & ~0xffffull;
+                    }
+                    return TB376FC_VPU_OK;
+                }
+            }
+            return TB376FC_VPU_ERR_NOMEM;
+        }
+        static void releaseFn(void *raw, uint32_t sid) {
+            auto *m = static_cast<DefDpbMgr *>(raw);
+            for (uint32_t i = 0u; i < TB376FC_VPU_MAX_SESSIONS * 2u; ++i) {
+                if (m->pools[i].inUse && m->pools[i].sid == sid) {
+                    m->pools[i] = Pool{};
+                    m->live -= 1u;
+                }
+            }
+        }
+    };
+
+    FakeVpuHw hw;
+    hw.injectPscOnDecode = false;
+    Tb376fcVpuMmioOps mmio{};
+    mmio.ctx = &hw; mmio.read32 = simRead32; mmio.write32 = simWrite32; mmio.allow_writes = true;
+    mmio.smmu_hw_map = simSmmuHwMap; mmio.smmu_hw_unmap = simSmmuHwUnmap;
+    Tb376fcVpuSmcOps smc{};
+    smc.ctx = &hw; smc.pas_is_supported = simPasSup; smc.pas_init_image = simPasInit;
+    smc.pas_mem_setup = simPasMem; smc.pas_auth_and_reset = simPasAuth; smc.pas_shutdown = simPasShut;
+    smc.mem_protect_video_var = simMemProtectVideoVar; smc.allow_mutating = true;
+
+    DefScratchMgr scMgr;
+    DefDpbMgr dpbMgr;
+    Tb376fcVpuScratchOps scOps = {&scMgr, &DefScratchMgr::acquireFn, &DefScratchMgr::releaseFn};
+    Tb376fcVpuDpbOps dpbOps = {&dpbMgr, &DefDpbMgr::acquireFn, &DefDpbMgr::releaseFn, nullptr};
+    tb376fc_iris_vpu_ctrl_set_scratch_ops(&scOps);
+    tb376fc_iris_vpu_ctrl_set_dpb_ops(&dpbOps);
+
+    Tb376fcVpuController ctrl{};
+    assert(tb376fc_iris_vpu_ctrl_init(&ctrl, TB376FC_VPU_BOOT_ACTIVE, &mmio, &smc) == TB376FC_VPU_OK);
+    std::vector<uint8_t> meta(65536u, 0u);
+    std::vector<uint8_t> carve(TB376FC_VPU_CARVEOUT_SIZE, 0u);
+    std::vector<uint8_t> uc(256u * 1024u, 0u);
+    hw.simRings = &ctrl.rings;
+    hw.simMmio = &ctrl.mmio;
+
+    auto countActive = [&]() -> uint32_t {
+        uint32_t n = 0u;
+        for (uint32_t i = 0u; i < TB376FC_VPU_MAX_SESSIONS; ++i) {
+            if (ctrl.sessions[i].active) ++n;
+        }
+        return n;
+    };
+    auto findSess = [&](uint32_t sid) -> const Tb376fcVpuSession * {
+        for (uint32_t i = 0u; i < TB376FC_VPU_MAX_SESSIONS; ++i) {
+            if (ctrl.sessions[i].active && ctrl.sessions[i].session_id == sid) {
+                return &ctrl.sessions[i];
+            }
+        }
+        return nullptr;
+    };
+    auto rebootFw = [&]() {
+        assert(tb376fc_iris_vpu_smmu_init(
+                   &ctrl.smmu_cmdq, TB376FC_VPU_SID_NS_CMDQ, TB376FC_VPU_SMMU_BANK_NS_CMDQ,
+                   TB376FC_VPU_IOVA_START, TB376FC_VPU_IOVA_START + 0x20000000ull) == TB376FC_VPU_OK);
+        assert(tb376fc_iris_vpu_smmu_init(
+                   &ctrl.smmu_pixel, TB376FC_VPU_SID_NS_PIXEL, TB376FC_VPU_SMMU_BANK_NS_PIXEL,
+                   TB376FC_VPU_IOVA_START + 0x20000000ull, TB376FC_VPU_IOVA_END) == TB376FC_VPU_OK);
+        assert(tb376fc_iris_vpu_ctrl_boot_fw(
+                   &ctrl, fw.data(), fw.size(),
+                   meta.data(), 0xa0000000ull, meta.size(),
+                   carve.data(), TB376FC_VPU_CARVEOUT_BASE, carve.size(),
+                   uc.data(), 0xa2000000ull, uc.size()) == TB376FC_VPU_OK);
+    };
+
+    const uint8_t au[] = {0, 0, 0, 1, 0x67, 0x64, 0x00, 0x1f, 0, 0, 0, 1, 0x65, 0x88, 0x84, 0x00};
+    std::vector<uint8_t> outA(2u * 1024u * 1024u, 0u);
+    std::vector<uint8_t> outB(2u * 1024u * 1024u, 0u);
+    std::vector<uint8_t> outC(2u * 1024u * 1024u, 0u);
+    Tb376fcVpuSessionConfig cfg{
+        TB376FC_VPU_CODEC_H264, 1280u, 720u, TB376FC_VPU_COLOR_NV12_LINEAR, TB376FC_VPU_WORK_MODE_2STAGE, 0u
+    };
+
+    /* Order 1A (close_client_sessions path):
+     *   A decode fails (STOP ACK fails, reset deferred because B live) ->
+     *   A exits with CLOSE ACK failure (marked orphaned) ->
+     *   B decodes and exits cleanly => deferred force_reset() triggers automatically,
+     *   active == 0, dma_quiesce_required == false, subsequent session C opens/decodes
+     *   and idle collapse succeeds. */
+    Tb376fcVpuIdleFsm idleFsm{};
+    tb376fc_vpu_idle_init(&idleFsm, 1u);
+    rebootFw();
+    tb376fc_vpu_idle_on_fw_booted(&idleFsm, 0ull);
+
+    Tb376fcVpuSessionInfo sA{}, sB{};
+    assert(tb376fc_iris_vpu_ctrl_create_session(&ctrl, 301u, &cfg, &sA) == TB376FC_VPU_OK);
+    tb376fc_vpu_idle_on_session_open(&idleFsm, 10ull);
+    assert(tb376fc_iris_vpu_ctrl_create_session(&ctrl, 302u, &cfg, &sB) == TB376FC_VPU_OK);
+    tb376fc_vpu_idle_on_session_open(&idleFsm, 11ull);
+    assert(scMgr.live == 2u && dpbMgr.live == 2u && countActive() == 2u);
+
+    hw.dropDecodeReply = true;
+    hw.failStopAck = true;
+    Tb376fcVpuDecodeResult resFail{};
+    assert(tb376fc_iris_vpu_ctrl_decode_frame(
+               &ctrl, sA.session_id, au, 0xa3000000ull, sizeof(au),
+               outA.data(), 0xa4000000ull, static_cast<uint32_t>(outA.size()),
+               1000ull, 0u, &resFail) == TB376FC_VPU_ERR_TIMEOUT);
+    const Tb376fcVpuSession *slotA = findSess(sA.session_id);
+    assert(slotA != nullptr && slotA->quiesce_dirty && !slotA->orphaned);
+    assert(ctrl.dma_quiesce_required);
+    assert(!tb376fc_iris_vpu_ctrl_should_force_reset_on_quiesce(&ctrl, 301u));
+
+    hw.failCloseAck = true;
+    uint32_t closedCnt = 0u;
+    bool didForceReset = false;
+    assert(tb376fc_iris_vpu_ctrl_close_client_sessions(&ctrl, 301u, &closedCnt, &didForceReset) == TB376FC_VPU_ERR_TIMEOUT);
+    assert(closedCnt == 0u && !didForceReset);
+    assert(ctrl.powered_on && ctrl.sys_inited && ctrl.dma_quiesce_required);
+    assert(scMgr.live == 2u && dpbMgr.live == 2u && countActive() == 2u);
+    slotA = findSess(sA.session_id);
+    assert(slotA != nullptr && slotA->orphaned && slotA->owner_client_id == 0u);
+    /* Orphaned session A no longer blocks B if B were to check quiesce reset eligibility */
+    assert(tb376fc_iris_vpu_ctrl_should_force_reset_on_quiesce(&ctrl, 302u));
+
+    /* B continues decoding cleanly while A is orphaned, then B exits cleanly -> automatic deferred force_reset */
+    hw.dropDecodeReply = false;
+    hw.failStopAck = false;
+    hw.failCloseAck = false;
+    Tb376fcVpuDecodeResult resB{};
+    assert(tb376fc_iris_vpu_ctrl_decode_frame(
+               &ctrl, sB.session_id, au, 0xa3100000ull, sizeof(au),
+               outB.data(), 0xa5000000ull, static_cast<uint32_t>(outB.size()),
+               2000ull, TB376FC_VPU_HFI_BUF_FLAG_KEYFRAME, &resB) == TB376FC_VPU_OK);
+    assert(resB.bytes_written > 0ull);
+    const uint32_t smcShutBefore1 = hw.smcShut;
+    assert(tb376fc_iris_vpu_ctrl_close_client_sessions(&ctrl, 302u, &closedCnt, &didForceReset) == TB376FC_VPU_OK);
+    assert(closedCnt == 1u && didForceReset);
+    assert(hw.smcShut == smcShutBefore1 + 1u);
+    assert(!hw.clocked() && !ctrl.powered_on && !ctrl.fw_booted && !ctrl.sys_inited);
+    assert(countActive() == 0u && !ctrl.dma_quiesce_required);
+    assert(ctrl.stuck_out_iova == 0ull && ctrl.stuck_nal_iova == 0ull);
+    assert(scMgr.live == 0u && dpbMgr.live == 0u);
+    Tb376fcVpuCapsStatus caps{};
+    assert(tb376fc_iris_vpu_ctrl_get_caps(&ctrl, 0u, false, &caps) == TB376FC_VPU_OK);
+    assert(caps.active_sessions == 0u);
+
+    idleFsm.active_sessions = 0u;
+    tb376fc_vpu_idle_on_collapsed(&idleFsm);
+    assert(idleFsm.state == TB376FC_VPU_IDLE_STATE_COLLAPSED && idleFsm.collapse_count == 1u);
+
+    /* Subsequent session C re-wakes VPU, opens, decodes, closes cleanly, and idle collapse succeeds */
+    rebootFw();
+    tb376fc_vpu_idle_on_fw_booted(&idleFsm, 100ull);
+    assert(idleFsm.rewake_count == 1u);
+    Tb376fcVpuSessionInfo sC{};
+    assert(tb376fc_iris_vpu_ctrl_create_session(&ctrl, 303u, &cfg, &sC) == TB376FC_VPU_OK);
+    tb376fc_vpu_idle_on_session_open(&idleFsm, 101ull);
+    Tb376fcVpuDecodeResult resC{};
+    assert(tb376fc_iris_vpu_ctrl_decode_frame(
+               &ctrl, sC.session_id, au, 0xa3200000ull, sizeof(au),
+               outC.data(), 0xa6000000ull, static_cast<uint32_t>(outC.size()),
+               3000ull, TB376FC_VPU_HFI_BUF_FLAG_KEYFRAME, &resC) == TB376FC_VPU_OK);
+    assert(resC.bytes_written > 0ull);
+    assert(tb376fc_iris_vpu_ctrl_close_client_sessions(&ctrl, 303u, &closedCnt, &didForceReset) == TB376FC_VPU_OK);
+    assert(closedCnt == 1u && !didForceReset && countActive() == 0u && !ctrl.dma_quiesce_required);
+    assert(tb376fc_vpu_idle_on_session_close(&idleFsm, 102ull));
+    hw.seenPcPrep = false;
+    assert(tb376fc_iris_vpu_ctrl_shutdown(&ctrl) == TB376FC_VPU_OK);
+    assert(hw.seenPcPrep && !ctrl.powered_on);
+    tb376fc_vpu_idle_on_collapsed(&idleFsm);
+    assert(idleFsm.collapse_count == 2u);
+
+    /* Order 1B (single-session drain_destroy_session_ex path):
+     *   A decode fails -> A destroy fails CLOSE ACK (orphaned while B live) ->
+     *   B destroys cleanly via drain_destroy_session_ex => automatic deferred force_reset(). */
+    rebootFw();
+    assert(tb376fc_iris_vpu_ctrl_create_session(&ctrl, 311u, &cfg, &sA) == TB376FC_VPU_OK);
+    assert(tb376fc_iris_vpu_ctrl_create_session(&ctrl, 312u, &cfg, &sB) == TB376FC_VPU_OK);
+    hw.dropDecodeReply = true;
+    hw.failStopAck = true;
+    assert(tb376fc_iris_vpu_ctrl_decode_frame(
+               &ctrl, sA.session_id, au, 0xa3000000ull, sizeof(au),
+               outA.data(), 0xa4000000ull, static_cast<uint32_t>(outA.size()),
+               3100ull, 0u, &resFail) == TB376FC_VPU_ERR_TIMEOUT);
+    hw.failCloseAck = true;
+    didForceReset = false;
+    assert(tb376fc_iris_vpu_ctrl_drain_destroy_session_ex(&ctrl, sA.session_id, &didForceReset) == TB376FC_VPU_ERR_TIMEOUT);
+    assert(!didForceReset && ctrl.powered_on && ctrl.dma_quiesce_required);
+    slotA = findSess(sA.session_id);
+    assert(slotA != nullptr && slotA->orphaned && slotA->owner_client_id == 0u);
+    hw.dropDecodeReply = false;
+    hw.failStopAck = false;
+    hw.failCloseAck = false;
+    assert(tb376fc_iris_vpu_ctrl_drain_destroy_session_ex(&ctrl, sB.session_id, &didForceReset) == TB376FC_VPU_OK);
+    assert(didForceReset && !ctrl.powered_on && countActive() == 0u && !ctrl.dma_quiesce_required);
+    assert(scMgr.live == 0u && dpbMgr.live == 0u);
+
+    /* Order 2A (close_client_sessions path):
+     *   A decode fails (STOP ACK fails, reset deferred because B live) ->
+     *   B exits cleanly FIRST (A stays live, no reset yet) ->
+     *   A exits with CLOSE ACK error => immediate force_reset(), active == 0, dma_quiesce_required == false. */
+    rebootFw();
+    assert(tb376fc_iris_vpu_ctrl_create_session(&ctrl, 401u, &cfg, &sA) == TB376FC_VPU_OK);
+    assert(tb376fc_iris_vpu_ctrl_create_session(&ctrl, 402u, &cfg, &sB) == TB376FC_VPU_OK);
+    hw.dropDecodeReply = true;
+    hw.failStopAck = true;
+    assert(tb376fc_iris_vpu_ctrl_decode_frame(
+               &ctrl, sA.session_id, au, 0xa3000000ull, sizeof(au),
+               outA.data(), 0xa4000000ull, static_cast<uint32_t>(outA.size()),
+               4000ull, 0u, &resFail) == TB376FC_VPU_ERR_TIMEOUT);
+    assert(ctrl.dma_quiesce_required && !tb376fc_iris_vpu_ctrl_should_force_reset_on_quiesce(&ctrl, 401u));
+
+    hw.dropDecodeReply = false;
+    hw.failStopAck = false;
+    hw.failCloseAck = false;
+    assert(tb376fc_iris_vpu_ctrl_close_client_sessions(&ctrl, 402u, &closedCnt, &didForceReset) == TB376FC_VPU_OK);
+    assert(closedCnt == 1u && !didForceReset);
+    assert(ctrl.powered_on && ctrl.sys_inited && ctrl.dma_quiesce_required && countActive() == 1u);
+
+    hw.failCloseAck = true;
+    const uint32_t smcShutBefore2 = hw.smcShut;
+    assert(tb376fc_iris_vpu_ctrl_close_client_sessions(&ctrl, 401u, &closedCnt, &didForceReset) == TB376FC_VPU_OK);
+    assert(closedCnt == 0u && didForceReset);
+    assert(hw.smcShut == smcShutBefore2 + 1u);
+    assert(!ctrl.powered_on && !ctrl.fw_booted && countActive() == 0u && !ctrl.dma_quiesce_required);
+    assert(scMgr.live == 0u && dpbMgr.live == 0u);
+
+    /* Order 2B (single-session drain_destroy_session_ex path):
+     *   B destroys cleanly -> A destroys with CLOSE ACK failure => immediate force_reset(). */
+    hw.failCloseAck = false;
+    rebootFw();
+    assert(tb376fc_iris_vpu_ctrl_create_session(&ctrl, 411u, &cfg, &sA) == TB376FC_VPU_OK);
+    assert(tb376fc_iris_vpu_ctrl_create_session(&ctrl, 412u, &cfg, &sB) == TB376FC_VPU_OK);
+    hw.dropDecodeReply = true;
+    hw.failStopAck = true;
+    assert(tb376fc_iris_vpu_ctrl_decode_frame(
+               &ctrl, sA.session_id, au, 0xa3000000ull, sizeof(au),
+               outA.data(), 0xa4000000ull, static_cast<uint32_t>(outA.size()),
+               4100ull, 0u, &resFail) == TB376FC_VPU_ERR_TIMEOUT);
+    hw.dropDecodeReply = false;
+    hw.failStopAck = false;
+    assert(tb376fc_iris_vpu_ctrl_drain_destroy_session_ex(&ctrl, sB.session_id, &didForceReset) == TB376FC_VPU_OK);
+    assert(!didForceReset && ctrl.powered_on && ctrl.dma_quiesce_required && countActive() == 1u);
+    hw.failCloseAck = true;
+    assert(tb376fc_iris_vpu_ctrl_drain_destroy_session_ex(&ctrl, sA.session_id, &didForceReset) == TB376FC_VPU_OK);
+    assert(didForceReset && !ctrl.powered_on && countActive() == 0u && !ctrl.dma_quiesce_required);
+    assert(scMgr.live == 0u && dpbMgr.live == 0u);
+
+    /* Order 3:
+     *   A sets quiesce_dirty (STOP ACK fails while B live), recovers and closes cleanly ->
+     *   dma_quiesce_required clears & A's stuck out/nal IOVAs unmap cleanly ->
+     *   B decodes and closes cleanly => NO spurious force_reset(), active == 0,
+     *   dma_quiesce_required == false, and graceful shutdown succeeds. */
+    hw.failCloseAck = false;
+    rebootFw();
+    assert(tb376fc_iris_vpu_ctrl_create_session(&ctrl, 501u, &cfg, &sA) == TB376FC_VPU_OK);
+    assert(tb376fc_iris_vpu_ctrl_create_session(&ctrl, 502u, &cfg, &sB) == TB376FC_VPU_OK);
+    const uint32_t smcShutBefore3 = hw.smcShut;
+    hw.dropDecodeReply = true;
+    hw.failStopAck = true;
+    hw.smmuUnmapCalls = 0u;
+    assert(tb376fc_iris_vpu_ctrl_decode_frame(
+               &ctrl, sA.session_id, au, 0xa3000000ull, sizeof(au),
+               outA.data(), 0xa4000000ull, static_cast<uint32_t>(outA.size()),
+               5000ull, 0u, &resFail) == TB376FC_VPU_ERR_TIMEOUT);
+    assert(ctrl.dma_quiesce_required && hw.smmuUnmapCalls == 0u);
+    assert(ctrl.stuck_out_iova != 0ull && ctrl.stuck_nal_iova != 0ull);
+    assert(!tb376fc_iris_vpu_ctrl_should_force_reset_on_quiesce(&ctrl, 501u));
+
+    /* A recovers and closes cleanly -> clears stale dma_quiesce_required and unmaps stuck out + nal IOVAs */
+    hw.dropDecodeReply = false;
+    hw.failStopAck = false;
+    hw.failCloseAck = false;
+    assert(tb376fc_iris_vpu_ctrl_close_client_sessions(&ctrl, 501u, &closedCnt, &didForceReset) == TB376FC_VPU_OK);
+    assert(closedCnt == 1u && !didForceReset);
+    assert(!ctrl.dma_quiesce_required);
+    assert(ctrl.stuck_out_iova == 0ull && ctrl.stuck_nal_iova == 0ull);
+    assert(hw.smmuUnmapCalls == 2u); /* Both raw_iova and stuck_nal_iova unmapped after CLOSE ACK */
+    assert(ctrl.powered_on && ctrl.sys_inited && countActive() == 1u);
+    assert(scMgr.live == 1u && dpbMgr.live == 1u);
+
+    /* B decodes & closes cleanly -> NO spurious force_reset! */
+    assert(tb376fc_iris_vpu_ctrl_decode_frame(
+               &ctrl, sB.session_id, au, 0xa3100000ull, sizeof(au),
+               outB.data(), 0xa5000000ull, static_cast<uint32_t>(outB.size()),
+               5100ull, TB376FC_VPU_HFI_BUF_FLAG_KEYFRAME, &resB) == TB376FC_VPU_OK);
+    assert(resB.bytes_written > 0ull);
+    assert(tb376fc_iris_vpu_ctrl_close_client_sessions(&ctrl, 502u, &closedCnt, &didForceReset) == TB376FC_VPU_OK);
+    assert(closedCnt == 1u && !didForceReset);
+    assert(countActive() == 0u && !ctrl.dma_quiesce_required);
+    assert(ctrl.powered_on && ctrl.sys_inited && hw.smcShut == smcShutBefore3);
+    assert(scMgr.live == 0u && dpbMgr.live == 0u);
+    hw.seenPcPrep = false;
+    assert(tb376fc_iris_vpu_ctrl_shutdown(&ctrl) == TB376FC_VPU_OK);
+    assert(hw.seenPcPrep && !ctrl.powered_on);
+
+    /* Bonus 3-session multi-dirty recompute check:
+     *   A & B both hit quiesce_dirty while C is live; A recovers and closes cleanly ->
+     *   dma_quiesce_required MUST stay true for B; B exits with CLOSE ACK failure (orphaned) ->
+     *   C closes cleanly => deferred force_reset() reclaims B cleanly with zero leaks. */
+    rebootFw();
+    assert(tb376fc_iris_vpu_ctrl_create_session(&ctrl, 601u, &cfg, &sA) == TB376FC_VPU_OK);
+    assert(tb376fc_iris_vpu_ctrl_create_session(&ctrl, 602u, &cfg, &sB) == TB376FC_VPU_OK);
+    assert(tb376fc_iris_vpu_ctrl_create_session(&ctrl, 603u, &cfg, &sC) == TB376FC_VPU_OK);
+    hw.dropDecodeReply = true;
+    hw.failStopAck = true;
+    assert(tb376fc_iris_vpu_ctrl_decode_frame(
+               &ctrl, sA.session_id, au, 0xa3000000ull, sizeof(au),
+               outA.data(), 0xa4000000ull, static_cast<uint32_t>(outA.size()),
+               6000ull, 0u, &resFail) == TB376FC_VPU_ERR_TIMEOUT);
+    assert(tb376fc_iris_vpu_ctrl_decode_frame(
+               &ctrl, sB.session_id, au, 0xa3100000ull, sizeof(au),
+               outB.data(), 0xa5000000ull, static_cast<uint32_t>(outB.size()),
+               6001ull, 0u, &resFail) == TB376FC_VPU_ERR_TIMEOUT);
+    assert(ctrl.dma_quiesce_required);
+
+    hw.dropDecodeReply = false;
+    hw.failStopAck = false;
+    hw.failCloseAck = false;
+    assert(tb376fc_iris_vpu_ctrl_close_client_sessions(&ctrl, 601u, &closedCnt, &didForceReset) == TB376FC_VPU_OK);
+    assert(closedCnt == 1u && !didForceReset && ctrl.dma_quiesce_required); /* B still dirty! */
+
+    hw.failCloseAck = true;
+    assert(tb376fc_iris_vpu_ctrl_close_client_sessions(&ctrl, 602u, &closedCnt, &didForceReset) == TB376FC_VPU_ERR_TIMEOUT);
+    assert(closedCnt == 0u && !didForceReset && ctrl.dma_quiesce_required);
+
+    hw.failCloseAck = false;
+    assert(tb376fc_iris_vpu_ctrl_close_client_sessions(&ctrl, 603u, &closedCnt, &didForceReset) == TB376FC_VPU_OK);
+    assert(closedCnt == 1u && didForceReset);
+    assert(countActive() == 0u && !ctrl.dma_quiesce_required && !ctrl.powered_on);
+    assert(scMgr.live == 0u && dpbMgr.live == 0u);
+
+    tb376fc_iris_vpu_ctrl_set_scratch_ops(nullptr);
+    tb376fc_iris_vpu_ctrl_set_dpb_ops(nullptr);
+}
+
 int main(int argc, char **argv) {
     const char *fwPath = (argc > 1) ? argv[1] : "";
     testSuite1SafetyAndUnclockedBarrier();
@@ -3546,6 +3951,7 @@ int main(int argc, char **argv) {
     testSuite15StreamingBFramePipelineAndDrain();
     testSuite16DecodeOrderSplitPscAndErrorDiagnostics();
     testSuite17ConcurrentMsgqIsolationDrainEofAndQuiesceGuard();
-    std::printf("PASS [test_vpu]: 17/17 suites PASS (unclocked barrier, real vpu30_2v.mbn PAS ELF, SMMU 0x1940/0x1947, 420v+UBWC roundtrip, HFI v4 H.264 decode+PSC+shutdown, standby-tier/a1-tier boot-arg compat, session abort & PSC SMMU safety, boot rollback & timeout force-reset & contiguous FW upload, single-session scratch guard & failed clientClose recovery & multi-PSC DPB pool growth, VideoToolbox AVCC/HVCC->Annex-B & 420v bridge & sandbox grant parity, 4-session per-session scratch & HEVC Main/Main10 HFI profile/level/tier, idle-collapse re-wake & AON MVP NoC LPI recovery, MVS0 retained-reset & pre-PAS preset ordering & UC/carveout scrub & FW_LAST, real-world HEVC wire enums/dynamic scratch/Lucid Evo 576MHz PLL0/10-frame BS+RAW drain & DPB top-up/1080p fast copy, PSC HFI_PROP_CROP_OFFSETS 1920x1088->1920x1080 & non-zero crop, streaming B-frame DPB buffering & HFI_CMD_DRAIN, decode-order output & split-PSC single-RESUME & preserved error/DBGQ diagnostics, concurrent MSGQ isolation & drain EOF/has_drain_done & otherClientLive quiesce guard)\n");
+    testSuite18MultiSessionDeferredForceResetOrders();
+    std::printf("PASS [test_vpu]: 18/18 suites PASS (unclocked barrier, real vpu30_2v.mbn PAS ELF, SMMU 0x1940/0x1947, 420v+UBWC roundtrip, HFI v4 H.264 decode+PSC+shutdown, standby-tier/a1-tier boot-arg compat, session abort & PSC SMMU safety, boot rollback & timeout force-reset & contiguous FW upload, single-session scratch guard & failed clientClose recovery & multi-PSC DPB pool growth, VideoToolbox AVCC/HVCC->Annex-B & 420v bridge & sandbox grant parity, 4-session per-session scratch & HEVC Main/Main10 HFI profile/level/tier, idle-collapse re-wake & AON MVP NoC LPI recovery, MVS0 retained-reset & pre-PAS preset ordering & UC/carveout scrub & FW_LAST, real-world HEVC wire enums/dynamic scratch/Lucid Evo 576MHz PLL0/10-frame BS+RAW drain & DPB top-up/1080p fast copy, PSC HFI_PROP_CROP_OFFSETS 1920x1088->1920x1080 & non-zero crop, streaming B-frame DPB buffering & HFI_CMD_DRAIN, decode-order output & split-PSC single-RESUME & preserved error/DBGQ diagnostics, concurrent MSGQ isolation & drain EOF/has_drain_done & otherClientLive quiesce guard, multi-session deferred force_reset exit orders 1/2/3 & stale dma_quiesce_required recovery)\n");
     return 0;
 }
