@@ -17,6 +17,23 @@
 //   6. 16-slot thread-local encoder pool magazine (TbMetalEncoderPoolMagazine).
 //   7. Zero-lock per-CB pending EncodeBatch holder & TLS spare batch cache
 //      (TbMetalPendingBatch / TbMetalBatchSpareCache).
+//   8. Scheduled-handler fast-path state machine (TbMetalSchedFastState):
+//      snapshots pre-commit scheduled handlers once at commit so command
+//      buffers with zero scheduled handlers skip dispatch_group_create/enter/
+//      leave/wait and skip nmb_command_buffer_on_scheduled(), letting the
+//      runtime wake wait_until_scheduled() directly after vkQueueSubmit2.
+//   9. Lock-free caller classification cache (TbMetalCallerClassifyCache)
+//      eliminating per-call dladdr() in supportsFamily: hot paths.
+//  10. Lock-free immutable device-answer table (TbMetalDeviceAnswerCache),
+//      parameterless selector table (TbMetalFlatSelCache), and seen-format
+//      filter (TbMetalSeenFormatSet) eliminating mutex/unordered_map lookups.
+//  11. Single-entry texture-descriptor capability cache (TbMetalTexDescCapCache)
+//      caching class selector support flags across MTLTextureDescriptor calls.
+//  12. Race-safe per-CB IOSurfaceRef use-count deduplicator
+//      (TbMetalSurfaceUseDedup) guaranteeing exact 1:1 increment/decrement.
+//  13. Per-CB direct submit-completion signal (TbMetalDirectSubmitSignal)
+//      allowing waitUntilScheduledRaw to wake right after commit without
+//      pushing a redundant empty drain EncodeBatch.
 //
 // Compiles cleanly in both arm64e Objective-C++ and host ASan+UBSan/TSan -pedantic tests.
 
@@ -191,11 +208,11 @@ static inline bool tbMetalShouldDeferKeep(
 // 3. Busy-Coalescing EncodeBatch Flush Policy
 // ============================================================================
 // When EncodeThread is idle (inFlight == 0), flush immediately at endEncoding
-// (or mid-pass at 48 closures) so Pass 0 wakes EncodeThread with ZERO pipelining
-// latency. While EncodeThread is already busy (inFlight > 0), coalesce small
-// consecutive passes up to kTbMetalBatchBusyCoalesce (96) closures before
-// flushing, cutting HandoffQueue / spareLock / __ulock_wake / pinned-ARC churn
-// by 60-70% without stalling EncodeThread.
+// (or mid-pass at 48 closures) so Pass 0 wakes EncodeThread with minimal
+// pipelining latency. While EncodeThread is already busy (inFlight > 0),
+// coalesce small consecutive passes up to kTbMetalBatchBusyCoalesce (96)
+// closures before flushing, keeping per-batch handoff, spare-lock, ARC pin,
+// and ulock wake overhead low across high-pass compositor command buffers.
 // Cross-thread encoding (!sameOwnerThread) ALWAYS flushes eagerly for low
 // handoff latency; cross-thread commit handoff (Thread A creates+ends while
 // busy, then hands CB to Thread B to commit or continue encoding) is ordered
@@ -427,6 +444,550 @@ struct TbMetalBatchSpareCache {
             drainFn(slots, count);
             count = 0u;
         }
+    }
+};
+
+// ============================================================================
+// 8. Scheduled-Handler Fast-Path State Machine (NBCommandBuffer)
+// ============================================================================
+// Over 99% of compositor command buffers register zero scheduled handlers
+// before commit. Unconditionally registering nmb_command_buffer_on_scheduled()
+// forces the runtime's CbInner::scheduled(now, handlers=true) to leave
+// scheduled_done=false, causing a spurious condvar wake/re-sleep in
+// wait_until_scheduled(), a C/ObjC callback round-trip into -didSchedule
+// (gCommitLock + _callbackLock + empty NSArray copy + dispatch_group_leave),
+// and a second condvar broadcast before waitUntilScheduledRaw returns.
+//
+// Snapshotting hasScheduledHandlers once under _callbackLock at -commit
+// (immutable post-commit per Metal spec) lets empty-handler command buffers
+// skip _schedulingHandlers group creation/enter/leave/wait and skip
+// nmb_command_buffer_on_scheduled(), while still running encodeDrain() +
+// nmb_command_buffer_wait_scheduled() to strictly enforce KMD RB0 submission
+// before returning. Any pre-commit addScheduledHandler: takes the exact
+// existing callback + dispatch_group path, and defensive post-commit calls
+// never drop handlers or underflow the dispatch group.
+struct TbMetalSchedFastState {
+    std::atomic<bool> hasScheduledCallback{false};
+    bool committed = false;
+
+    // Called once in -commit while holding _callbackLock.
+    // Caller must create and enter _schedulingHandlers (when hasPreCommitHandlers
+    // is true) BEFORE calling this method so the release store publishes the
+    // initialized, entered group to all lock-free acquire readers.
+    inline bool snapshotAtCommitLocked(bool hasPreCommitHandlers) noexcept {
+        committed = true;
+        hasScheduledCallback.store(hasPreCommitHandlers, std::memory_order_release);
+        return hasPreCommitHandlers;
+    }
+
+    // Lock-free reader safe after -commit (used in -submit, -waitUntilScheduled*,
+    // and -addScheduledHandler: fast check).
+    inline bool needsCallbackAndGroup() const noexcept {
+        return hasScheduledCallback.load(std::memory_order_acquire);
+    }
+
+    // Called in -finish while holding _callbackLock when transitioning
+    // _schedulingDelivered from false -> true. Returns true iff -commit entered
+    // _schedulingHandlers and therefore -finish must call dispatch_group_leave()
+    // exactly once (preventing dispatch_group underflow on fast-path CBs).
+    inline bool shouldLeaveGroupOnFinishLocked() const noexcept {
+        return hasScheduledCallback.load(std::memory_order_relaxed);
+    }
+
+    // Called in -addScheduledHandler: while holding _callbackLock.
+    // Returns true iff the handler should dispatch asynchronously immediately:
+    //   - scheduling was already delivered (-didSchedule or -finish ran), OR
+    //   - defensive post-commit call on a fast-path CB whose runtime status
+    //     has already reached Scheduled/Completed/Error.
+    // Otherwise the handler is queued into _scheduledHandlers (which -didSchedule
+    // runs for callback-path CBs, or -finish drains before completed handlers for
+    // defensive pre-schedule post-commit calls).
+    inline bool shouldDispatchLateHandlerLocked(
+        bool schedulingDelivered,
+        bool runtimeAlreadyScheduled) const noexcept {
+        if (schedulingDelivered) return true;
+        return committed &&
+               !hasScheduledCallback.load(std::memory_order_relaxed) &&
+               runtimeAlreadyScheduled;
+    }
+};
+
+// ============================================================================
+// 9. Lock-Free Caller Address Classification Cache (familyForCaller)
+// ============================================================================
+// Eliminates per-call dladdr() under dyld locks when supportsFamily: checks
+// whether the caller belongs to RenderBox.framework. Combines a 1-range
+// [textStart, textEnd) check (populated once RenderBox is observed) with a
+// 64-slot lock-free direct-mapped atomic cache of recent return addresses.
+struct TbMetalCallerClassifyCache {
+    static constexpr size_t kSlots = 64u;
+    static constexpr size_t kMask = kSlots - 1u;
+    static constexpr uint64_t kTagShift = 62u;
+    static constexpr uint64_t kAddrMask = (UINT64_C(1) << kTagShift) - UINT64_C(1);
+    static constexpr uint64_t kTagEmpty = 0u;
+    static constexpr uint64_t kTagOther = 1u;
+    static constexpr uint64_t kTagMatch = 2u;
+    static constexpr uint64_t kFibMul = UINT64_C(11400714819323198485);
+
+    std::atomic<uint8_t> rangeState_{0u}; // 0=empty, 1=publishing, 2=ready
+    uintptr_t rangeStart_ = 0u;
+    uintptr_t rangeEnd_ = 0u;
+    std::atomic<uint64_t> slots_[kSlots];
+
+    TbMetalCallerClassifyCache() {
+        for (size_t i = 0u; i < kSlots; ++i) {
+            slots_[i].store(0ull, std::memory_order_relaxed);
+        }
+    }
+
+    static inline size_t slotIndex(uintptr_t addr) noexcept {
+        const uint64_t k = static_cast<uint64_t>(addr);
+        return static_cast<size_t>(((k >> 2u) * kFibMul) >> 58u) & kMask;
+    }
+
+    // Publishes an immutable [start, end) text range once (first valid writer wins).
+    inline bool publishRange(uintptr_t start, uintptr_t end) noexcept {
+        if (start == 0u || end <= start) return false;
+        uint8_t expected = 0u;
+        if (!rangeState_.compare_exchange_strong(
+                expected, 1u, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            return false;
+        }
+        rangeStart_ = start;
+        rangeEnd_ = end;
+        rangeState_.store(2u, std::memory_order_release);
+        return true;
+    }
+
+    // Fast lock-free lookup. Returns:
+    //   +1 = hit (matches target framework)
+    //    0 = hit (known non-matching caller)
+    //   -1 = miss (caller should run slow dladdr fallback and record)
+    inline int lookup(uintptr_t addr) const noexcept {
+        if (addr == 0u) return 0;
+        if (rangeState_.load(std::memory_order_acquire) == 2u) {
+            if (addr >= rangeStart_ && addr < rangeEnd_) return 1;
+        }
+        const uint64_t a64 = static_cast<uint64_t>(addr);
+        if ((a64 & ~kAddrMask) != 0ull) return -1;
+        const uint64_t entry = slots_[slotIndex(addr)].load(std::memory_order_relaxed);
+        const uint64_t tag = entry >> kTagShift;
+        if (tag != kTagEmpty && (entry & kAddrMask) == a64) {
+            return (tag == kTagMatch) ? 1 : 0;
+        }
+        return -1;
+    }
+
+    inline void record(uintptr_t addr, bool isMatch) noexcept {
+        const uint64_t a64 = static_cast<uint64_t>(addr);
+        if (a64 == 0ull || (a64 & ~kAddrMask) != 0ull) return;
+        const uint64_t packed = ((isMatch ? kTagMatch : kTagOther) << kTagShift) | a64;
+        slots_[slotIndex(addr)].store(packed, std::memory_order_relaxed);
+    }
+
+    template <typename SlowResolveFn>
+    inline bool classify(uintptr_t addr, SlowResolveFn &&slowResolve) noexcept {
+        const int hit = lookup(addr);
+        if (__builtin_expect(hit >= 0, 1)) return hit != 0;
+        uintptr_t foundStart = 0u, foundEnd = 0u;
+        const bool isMatch = slowResolve(addr, &foundStart, &foundEnd);
+        if (isMatch && foundStart != 0u && foundEnd > foundStart) {
+            (void)publishRange(foundStart, foundEnd);
+        }
+        record(addr, isMatch);
+        return isMatch;
+    }
+};
+
+// ============================================================================
+// 10. Lock-Free Device Query & Seen-Format Caches
+// ============================================================================
+// Lock-free open-addressed immutable (selector, arg) -> value cache for
+// parameterized MTLDevice queries (askAnswer). Readers use acquire loads with
+// zero locks; misses serialize through the caller's existing slow-path mutex
+// so at most one writer ever mutates slots and published entries are immutable.
+template <size_t kCap = 256u>
+struct TbMetalDeviceAnswerCache {
+    static_assert((kCap & (kCap - 1u)) == 0u, "kCap must be power of 2");
+    static constexpr size_t kMask = kCap - 1u;
+    static constexpr size_t kMaxLoad = (kCap * 3u) / 4u;
+    static constexpr uint64_t kFibMul = UINT64_C(11400714819323198485);
+
+    struct Slot {
+        std::atomic<uint8_t> state{0u}; // 0=empty, 2=ready
+        uintptr_t selKey = 0u;
+        uint64_t argKey = 0u;
+        uint64_t value = 0u;
+    };
+
+    Slot slots_[kCap];
+    size_t count_ = 0u;
+
+    static inline size_t hashPair(uintptr_t selKey, uint64_t argKey) noexcept {
+        uint64_t x = static_cast<uint64_t>(selKey) ^ (argKey * UINT64_C(0x9E3779B97F4A7C15));
+        x ^= x >> 33u;
+        x *= kFibMul;
+        return static_cast<size_t>(x >> 48u) & kMask;
+    }
+
+    inline bool lookup(uintptr_t selKey, uint64_t argKey, uint64_t *outValue) const noexcept {
+        size_t idx = hashPair(selKey, argKey);
+        for (size_t probes = 0u; probes < kCap; ++probes) {
+            const uint8_t st = slots_[idx].state.load(std::memory_order_acquire);
+            if (st == 0u) return false;
+            if (st == 2u && slots_[idx].selKey == selKey && slots_[idx].argKey == argKey) {
+                if (outValue) *outValue = slots_[idx].value;
+                return true;
+            }
+            idx = (idx + 1u) & kMask;
+        }
+        return false;
+    }
+
+    // Must be invoked while holding the caller's single slow-path writer mutex.
+    // Returns true if stored (or already present); false if table is at kMaxLoad.
+    inline bool insertLocked(uintptr_t selKey, uint64_t argKey, uint64_t value) noexcept {
+        size_t idx = hashPair(selKey, argKey);
+        for (size_t probes = 0u; probes < kCap; ++probes) {
+            const uint8_t st = slots_[idx].state.load(std::memory_order_relaxed);
+            if (st == 2u) {
+                if (slots_[idx].selKey == selKey && slots_[idx].argKey == argKey) {
+                    return true;
+                }
+            } else if (st == 0u) {
+                if (count_ >= kMaxLoad) return false;
+                slots_[idx].selKey = selKey;
+                slots_[idx].argKey = argKey;
+                slots_[idx].value = value;
+                slots_[idx].state.store(2u, std::memory_order_release);
+                ++count_;
+                return true;
+            }
+            idx = (idx + 1u) & kMask;
+        }
+        return false;
+    }
+};
+
+// Open-addressed read-only selector -> uint64_t table populated once during
+// installAnswers() so parameterless device getters avoid std::unordered_map
+// bucket chasing on hot calls.
+template <size_t kCap = 256u>
+struct TbMetalFlatSelCache {
+    static_assert((kCap & (kCap - 1u)) == 0u, "kCap must be power of 2");
+    static constexpr size_t kMask = kCap - 1u;
+    static constexpr size_t kMaxLoad = (kCap * 3u) / 4u;
+    static constexpr uint64_t kFibMul = UINT64_C(11400714819323198485);
+
+    struct Slot {
+        uintptr_t selKey = 0u;
+        uint64_t value = 0u;
+        bool occupied = false;
+    };
+
+    Slot slots_[kCap]{};
+    size_t count_ = 0u;
+
+    static inline size_t hashSel(uintptr_t selKey) noexcept {
+        const uint64_t k = static_cast<uint64_t>(selKey);
+        return static_cast<size_t>(((k >> 3u) * kFibMul) >> 48u) & kMask;
+    }
+
+    inline bool insertInit(uintptr_t selKey, uint64_t value) noexcept {
+        size_t idx = hashSel(selKey);
+        for (size_t probes = 0u; probes < kCap; ++probes) {
+            if (!slots_[idx].occupied) {
+                if (count_ >= kMaxLoad) return false;
+                slots_[idx].selKey = selKey;
+                slots_[idx].value = value;
+                slots_[idx].occupied = true;
+                ++count_;
+                return true;
+            }
+            if (slots_[idx].selKey == selKey) {
+                slots_[idx].value = value;
+                return true;
+            }
+            idx = (idx + 1u) & kMask;
+        }
+        return false;
+    }
+
+    inline bool lookup(uintptr_t selKey, uint64_t *outValue) const noexcept {
+        size_t idx = hashSel(selKey);
+        for (size_t probes = 0u; probes < kCap; ++probes) {
+            if (!slots_[idx].occupied) return false;
+            if (slots_[idx].selKey == selKey) {
+                if (outValue) *outValue = slots_[idx].value;
+                return true;
+            }
+            idx = (idx + 1u) & kMask;
+        }
+        return false;
+    }
+};
+
+// Lock-free seen-format filter for noteFormat(): after up to kMaxFormats (8)
+// distinct pixel formats are recorded, successful texture creations skip
+// acquiring gProblemLock completely (1 acquire load).
+template <size_t kMaxFormats = 8u>
+struct TbMetalSeenFormatSet {
+    std::atomic<uint32_t> count_{0u};
+    std::atomic<uint32_t> formats_[kMaxFormats];
+
+    TbMetalSeenFormatSet() {
+        for (size_t i = 0u; i < kMaxFormats; ++i) {
+            formats_[i].store(0u, std::memory_order_relaxed);
+        }
+    }
+
+    inline bool fastAlreadyTracked(uint32_t format) const noexcept {
+        const uint32_t n = count_.load(std::memory_order_acquire);
+        if (__builtin_expect(n >= static_cast<uint32_t>(kMaxFormats), 1)) {
+            return true;
+        }
+        for (uint32_t i = 0u; i < n; ++i) {
+            if (formats_[i].load(std::memory_order_relaxed) == format) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Must be invoked under caller's writer lock (e.g., gProblemLock).
+    inline bool insertLocked(uint32_t format) noexcept {
+        const uint32_t n = count_.load(std::memory_order_relaxed);
+        for (uint32_t i = 0u; i < n && i < static_cast<uint32_t>(kMaxFormats); ++i) {
+            if (formats_[i].load(std::memory_order_relaxed) == format) {
+                return false;
+            }
+        }
+        if (n >= static_cast<uint32_t>(kMaxFormats)) return false;
+        formats_[n].store(format, std::memory_order_relaxed);
+        count_.store(n + 1u, std::memory_order_release);
+        return true;
+    }
+};
+
+// ============================================================================
+// 11. Single-Entry Texture-Descriptor Class Capability Cache
+// ============================================================================
+// Caches respondsToSelector: capability bits for the hot MTLTextureDescriptor
+// concrete runtime class so textureRotation/textureFlag avoid sel_registerName
+// and respondsToSelector: on every texture allocation.
+struct TbMetalTexDescCapCache {
+    static constexpr uint8_t kCapRotation        = 1u << 0;
+    static constexpr uint8_t kCapFramebufferOnly = 1u << 1;
+    static constexpr uint8_t kCapIsDrawable      = 1u << 2;
+
+    std::atomic<uint8_t> state_{0u}; // 0=empty, 1=publishing, 2=ready
+    uintptr_t clsKey_ = 0u;
+    uint8_t flags_ = 0u;
+
+    inline bool lookup(uintptr_t clsKey, uint8_t *outFlags) const noexcept {
+        if (clsKey != 0u &&
+            state_.load(std::memory_order_acquire) == 2u &&
+            clsKey_ == clsKey) {
+            if (outFlags) *outFlags = flags_;
+            return true;
+        }
+        return false;
+    }
+
+    inline void publishOnce(uintptr_t clsKey, uint8_t flags) noexcept {
+        if (clsKey == 0u) return;
+        uint8_t expected = 0u;
+        if (!state_.compare_exchange_strong(
+                expected, 1u, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            return;
+        }
+        clsKey_ = clsKey;
+        flags_ = flags;
+        state_.store(2u, std::memory_order_release);
+    }
+};
+
+// ============================================================================
+// 12. Race-Safe Per-CB IOSurfaceRef Use-Count Deduplicator
+// ============================================================================
+// Tracks distinct IOSurfaceRef pointers whose use count was incremented for a
+// command buffer, avoiding redundant IOSurfaceIncrementUseCount Mach traps when
+// multiple NBTexture views/planes share the same IOSurfaceRef in one CB while
+// guaranteeing exact 1:1 IOSurfaceDecrementUseCount on disown or rollback.
+template <typename HandleT>
+struct TbMetalSurfaceUseDedup {
+    std::vector<HandleT> handles;
+    bool disowned = false;
+
+    inline bool containsLocked(HandleT h) const noexcept {
+        for (const HandleT &existing : handles) {
+            if (existing == h) return true;
+        }
+        return false;
+    }
+
+    // Phase 1 (under lock, before calling IOSurfaceIncrementUseCount):
+    // Returns true iff caller should proceed to increment use count.
+    inline bool shouldAcquireLocked(HandleT h) const noexcept {
+        if (!h || disowned) return false;
+        return !containsLocked(h);
+    }
+
+    // Phase 2 (under lock, after caller incremented use count & retained):
+    // Returns true iff ownership was recorded (disown will decrement/release).
+    // Returns false iff disowned concurrently or inserted concurrently (caller
+    // MUST immediately decrement/release to preserve exact 1:1 balance).
+    inline bool commitAcquiredLocked(HandleT h) {
+        if (!h || disowned || containsLocked(h)) {
+            return false;
+        }
+        handles.push_back(h);
+        return true;
+    }
+
+    // Called in disown under lock: marks disowned and swaps out all handles
+    // for caller to decrement/release outside the lock.
+    inline void drainOnDisownLocked(std::vector<HandleT> &out) noexcept {
+        disowned = true;
+        out.swap(handles);
+    }
+};
+
+// ============================================================================
+// 13. Direct Per-CB Submit-Completion Signal (waitUntilScheduledRaw fast wake)
+// ============================================================================
+// Published with seq_cst immediately after nmb_command_buffer_commit() returns
+// (or on local refusal / wallpaper park) on EncodeThread, BEFORE PerfTrace
+// 0x7104 flushing, fireEarly, or batch recycling. Lets waitUntilScheduled*
+// wait directly on the CB without allocating/pushing a second empty drain
+// EncodeBatch onto HandoffQueue.
+struct TbMetalDirectSubmitSignal {
+    std::atomic<bool> done{false};
+
+    inline void reset() noexcept {
+        done.store(false, std::memory_order_relaxed);
+    }
+
+    inline void markDone() noexcept {
+        done.store(true, std::memory_order_seq_cst);
+    }
+
+    inline bool isDoneFast() const noexcept {
+        return done.load(std::memory_order_acquire);
+    }
+
+    inline bool isDoneSeqCst() const noexcept {
+        return done.load(std::memory_order_seq_cst);
+    }
+};
+
+// ============================================================================
+// 14. Per-CommandBuffer Batched Deferred Keep Buffer
+// ============================================================================
+// Coalesces up to kCap (16) deferred nmb_command_buffer_keep(cb, handle, kind)
+// calls into a single EncodeBatch closure, cutting indirect closure dispatch
+// and EncodeBatch header overhead on both Caller Thread and EncodeThread while
+// strictly preserving FIFO ordering before enqueue() / commit() and leaking
+// nothing on uncommitted CB dealloc.
+struct TbMetalDeferredKeepEntry {
+    void *rustHandle;
+    uint32_t kind;
+};
+
+template <size_t kCap = 16u>
+struct TbMetalDeferredKeepBatch {
+    static_assert(kCap > 0u, "kCap must be positive");
+    TbMetalDeferredKeepEntry entries[kCap]{};
+    uint32_t count = 0u;
+
+    inline bool empty() const noexcept { return count == 0u; }
+    inline uint32_t size() const noexcept { return count; }
+
+    // Appends one deferred keep entry. Returns true iff the buffer reached kCap
+    // and the caller should immediately flush it as one batched closure.
+    inline bool push(void *rustHandle, uint32_t kind) noexcept {
+        if (!rustHandle || count >= kCap) return count >= kCap;
+        entries[count++] = {rustHandle, kind};
+        return count >= kCap;
+    }
+
+    template <typename FlushFn>
+    inline void flush(FlushFn &&flushFn) {
+        if (count == 0u) return;
+        const uint32_t n = count;
+        count = 0u;
+        flushFn(entries, n);
+    }
+
+    inline void clear() noexcept {
+        count = 0u;
+    }
+};
+
+// ============================================================================
+// 15. Inline-First Unique Pointer List for Per-CB Surface Tracking
+// ============================================================================
+// Replaces per-CB NSMutableSet allocations for _surfaces and _writtenSurfaces
+// with a zero-heap-alloc inline array (spilling to std::vector only beyond
+// kInlineCap entries). Deduplicates exact pointer identity even when a fast
+// 2-way OwnMemo front-end cache suffers a conflict eviction.
+// Lifetime invariant: every pointer pushed into this list MUST already be
+// strongly retained by the owning command buffer (e.g. via _ownedRefs), and
+// clear() MUST run before _ownedRefs is cleared in disown/dealloc.
+template <typename PtrT, size_t kInlineCap = 16u>
+struct TbMetalSurfaceList {
+    static_assert(kInlineCap > 0u, "kInlineCap must be positive");
+    PtrT inlineItems[kInlineCap]{};
+    uint32_t inlineCount = 0u;
+    std::vector<PtrT> overflow;
+
+    inline size_t size() const noexcept {
+        return static_cast<size_t>(inlineCount) + overflow.size();
+    }
+
+    inline bool empty() const noexcept {
+        return inlineCount == 0u && overflow.empty();
+    }
+
+    inline bool contains(PtrT ptr) const noexcept {
+        for (uint32_t i = 0u; i < inlineCount; ++i) {
+            if (inlineItems[i] == ptr) return true;
+        }
+        for (const PtrT &p : overflow) {
+            if (p == ptr) return true;
+        }
+        return false;
+    }
+
+    // Inserts ptr if not already present. Returns true iff newly inserted.
+    inline bool pushUnique(PtrT ptr) {
+        if (!ptr || contains(ptr)) return false;
+        if (inlineCount < kInlineCap) {
+            inlineItems[inlineCount++] = ptr;
+        } else {
+            overflow.push_back(ptr);
+        }
+        return true;
+    }
+
+    inline PtrT at(size_t idx) const noexcept {
+        if (idx < inlineCount) return inlineItems[idx];
+        return overflow[idx - inlineCount];
+    }
+
+    template <typename Fn>
+    inline void forEach(Fn &&fn) const {
+        for (uint32_t i = 0u; i < inlineCount; ++i) {
+            fn(inlineItems[i]);
+        }
+        for (const PtrT &p : overflow) {
+            fn(p);
+        }
+    }
+
+    inline void clear() noexcept {
+        inlineCount = 0u;
+        overflow.clear();
     }
 };
 

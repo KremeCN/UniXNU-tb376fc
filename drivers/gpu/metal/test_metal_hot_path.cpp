@@ -15,9 +15,18 @@
 //  11. Turnip lazy dynamic-rendering input-attachment deferral state machine
 //  12. Turnip per-CB local RP cost counter accumulation & single-flush batching
 //  13. Zero-lock per-CB EncodeBatch lifecycle, cross-thread handoff & uncommitted dealloc
+//  14. Scheduled-handler fast-path state machine & multi-thread KMD-RB0 / TSan stress
+//  15. Lock-free caller classification cache (TbMetalCallerClassifyCache)
+//  16. Lock-free device answer, flat selector & seen-format caches
+//  17. Texture descriptor capability cache (TbMetalTexDescCapCache)
+//  18. Per-CB IOSurface use-count deduplication (TbMetalSurfaceUseDedup)
+//  19. Direct commit-done wakeup signal (TbMetalDirectSubmitSignal)
+//  20. Inline-first per-CB surface tracking list (TbMetalSurfaceList)
+//  21. Per-CB batched deferred keep buffer (TbMetalDeferredKeepBatch)
 
 #include "Tb376fcMetalHotPath.h"
 #include "Tb376fcMetalSyncPolicy.h"
+#include "Tb376fcBackdropOpt.h"
 #include "tu_tiling_cache.h"
 
 #include <atomic>
@@ -36,11 +45,11 @@
 
 namespace {
 
-static int gChecks = 0;
+static std::atomic<int> gChecks{0};
 
 #define CHECK(cond)                                                                           \
     do {                                                                                      \
-        ++gChecks;                                                                            \
+        gChecks.fetch_add(1, std::memory_order_relaxed);                                      \
         if (!(cond)) {                                                                        \
             std::fprintf(stderr, "FAIL at %s:%d: %s\n", __FILE__, __LINE__, #cond);           \
             std::exit(1);                                                                     \
@@ -302,6 +311,8 @@ static void testFlushCoalescerPolicy() {
     CHECK(tbMetalShouldFlushAtEndEncoding(true, false, true, 5u, 0u));
 
     // Busy EncodeThread (inFlight > 0) on same owner thread coalesces up to 96.
+    CHECK(kTbMetalBatchIdleAutoFlush == 48u);
+    CHECK(kTbMetalBatchBusyCoalesce == 96u);
     CHECK(!tbMetalShouldFlushAtEndEncoding(true, false, true, 1u, 1u));
     CHECK(!tbMetalShouldFlushAtEndEncoding(true, false, true, 48u, 1u));
     CHECK(!tbMetalShouldFlushAtEndEncoding(true, false, true, 95u, 2u));
@@ -1658,6 +1669,1353 @@ static void testCrossThreadBatchHandoffLifecycle() {
     }
 }
 
+// ============================================================================
+// Suite 14: Scheduled-Handler Fast-Path State Machine & Multi-Thread TSan Test
+// ============================================================================
+static void testScheduledHandlerFastPath() {
+    // 1. Exhaustive TbMetalSchedFastState state-machine transitions.
+    {
+        TbMetalSchedFastState s;
+        CHECK(!s.committed);
+        CHECK(!s.needsCallbackAndGroup());
+        CHECK(!s.shouldLeaveGroupOnFinishLocked());
+        CHECK(!s.shouldDispatchLateHandlerLocked(false, false));
+        CHECK(!s.shouldDispatchLateHandlerLocked(false, true));
+        CHECK(s.shouldDispatchLateHandlerLocked(true, false));
+        CHECK(s.shouldDispatchLateHandlerLocked(true, true));
+
+        // Fast path (no pre-commit scheduled handlers).
+        CHECK(!s.snapshotAtCommitLocked(false));
+        CHECK(s.committed);
+        CHECK(!s.needsCallbackAndGroup());
+        CHECK(!s.shouldLeaveGroupOnFinishLocked());
+        CHECK(!s.shouldDispatchLateHandlerLocked(false, false));
+        CHECK(s.shouldDispatchLateHandlerLocked(false, true));
+        CHECK(s.shouldDispatchLateHandlerLocked(true, false));
+        CHECK(s.shouldDispatchLateHandlerLocked(true, true));
+    }
+    {
+        TbMetalSchedFastState s;
+        // Callback path (pre-commit scheduled handlers present).
+        CHECK(s.snapshotAtCommitLocked(true));
+        CHECK(s.committed);
+        CHECK(s.needsCallbackAndGroup());
+        CHECK(s.shouldLeaveGroupOnFinishLocked());
+        CHECK(!s.shouldDispatchLateHandlerLocked(false, false));
+        CHECK(!s.shouldDispatchLateHandlerLocked(false, true));
+        CHECK(s.shouldDispatchLateHandlerLocked(true, false));
+        CHECK(s.shouldDispatchLateHandlerLocked(true, true));
+    }
+
+    // 2. Full multi-thread frontend + runtime scheduling/completion model
+    //    mirroring NativeBridgeMetalFrontend.mm + metal2vulkan-runtime v2
+    //    (CbInner::scheduled(now, !handlers.empty()) -> optional run_scheduled ->
+    //    wait_until_scheduled). Verifies KMD RB0 ordering, dispatch_group balance,
+    //    status monotonicity, local refusals, and defensive post-commit handlers.
+    struct SimGroup {
+        std::mutex mu;
+        std::condition_variable cv;
+        int count = 0;
+        uint32_t enters = 0u;
+        uint32_t leaves = 0u;
+        uint32_t waits = 0u;
+
+        void enter() {
+            std::lock_guard<std::mutex> lk(mu);
+            ++count;
+            ++enters;
+        }
+        void leave() {
+            std::lock_guard<std::mutex> lk(mu);
+            CHECK(count > 0); // Strict underflow guard matching libdispatch crash!
+            --count;
+            ++leaves;
+            if (count == 0) cv.notify_all();
+        }
+        void wait() {
+            std::unique_lock<std::mutex> lk(mu);
+            ++waits;
+            cv.wait(lk, [&]() { return count == 0; });
+        }
+    };
+
+    struct SimRuntimeCb {
+        std::mutex mu;
+        std::condition_variable cv;
+        uint32_t status = 0u; // 0=NotEnqueued, 2=Committed, 3=Scheduled, 4=Completed, 5=Error
+        bool scheduledDone = false;
+        std::function<void()> onScheduled;
+        std::function<void()> onCompleted;
+        std::atomic<bool> kmdRbWritten{false};
+        std::atomic<uint32_t> onScheduledRegCount{0u};
+        std::atomic<uint32_t> waitScheduledCount{0u};
+        std::atomic<uint32_t> condBroadcasts{0u};
+
+        void registerScheduled(std::function<void()> fn) {
+            onScheduledRegCount.fetch_add(1u, std::memory_order_relaxed);
+            std::lock_guard<std::mutex> lk(mu);
+            onScheduled = std::move(fn);
+        }
+        void registerCompleted(std::function<void()> fn) {
+            std::lock_guard<std::mutex> lk(mu);
+            onCompleted = std::move(fn);
+        }
+        uint32_t readStatus() {
+            std::lock_guard<std::mutex> lk(mu);
+            return status;
+        }
+        void waitUntilScheduled() {
+            waitScheduledCount.fetch_add(1u, std::memory_order_relaxed);
+            std::unique_lock<std::mutex> lk(mu);
+            cv.wait(lk, [&]() { return scheduledDone || status == 4u || status == 5u; });
+        }
+    };
+
+    struct SimFrontendCb {
+        std::mutex callbackLock;
+        std::mutex runtimeHandleLock;
+        std::atomic<bool> schedulingDelivered{false};
+        TbMetalSchedFastState schedFast;
+        bool completionDelivered = false;
+        std::atomic<bool> committed{false};
+        std::atomic<bool> submitted{false};
+        std::atomic<bool> failedLocally{false};
+        std::atomic<bool> encodeDrained{false};
+        bool injectLocalRefusal = false;
+
+        std::vector<std::function<void(SimFrontendCb *)>> scheduledHandlers;
+        std::vector<std::function<void(SimFrontendCb *)>> completedHandlers;
+        SimGroup handlersGroup;
+        SimGroup *schedulingGroup = nullptr; // Lazy: allocated ONLY when hasSched==true!
+        std::atomic<bool> schedulingGroupCreated{false};
+        std::mutex asyncDispatchedMu;
+        std::vector<std::thread> asyncThreads;
+
+        SimRuntimeCb *rt = nullptr;
+        std::thread encodeThread;
+        std::thread submitThread;
+        std::thread completeThread;
+
+        explicit SimFrontendCb(SimRuntimeCb *r, bool refuse = false)
+            : injectLocalRefusal(refuse), rt(r) {}
+
+        ~SimFrontendCb() {
+            if (encodeThread.joinable()) encodeThread.join();
+            if (submitThread.joinable()) submitThread.join();
+            if (completeThread.joinable()) completeThread.join();
+            {
+                std::vector<std::thread> toJoin;
+                {
+                    std::lock_guard<std::mutex> lk(asyncDispatchedMu);
+                    toJoin.swap(asyncThreads);
+                }
+                for (auto &t : toJoin) {
+                    if (t.joinable()) t.join();
+                }
+            }
+            if (schedulingGroup) {
+                CHECK(schedulingGroup->count == 0);
+                delete schedulingGroup;
+                schedulingGroup = nullptr;
+            }
+        }
+
+        uint32_t status() {
+            if (failedLocally.load(std::memory_order_acquire)) return 5u;
+            if (committed.load(std::memory_order_acquire) &&
+                !submitted.load(std::memory_order_acquire) &&
+                !schedulingDelivered.load(std::memory_order_acquire)) {
+                return 2u;
+            }
+            std::lock_guard<std::mutex> lk(runtimeHandleLock);
+            if (!rt) return 5u;
+            return rt->readStatus();
+        }
+
+        void addScheduledHandler(std::function<void(SimFrontendCb *)> fn) {
+            bool runtimeScheduled = false;
+            if (!schedFast.needsCallbackAndGroup() && submitted.load(std::memory_order_acquire)) {
+                std::lock_guard<std::mutex> guard(runtimeHandleLock);
+                if (!failedLocally.load(std::memory_order_acquire) && rt && rt->readStatus() >= 3u) {
+                    runtimeScheduled = true;
+                }
+            }
+            bool already = false;
+            {
+                std::lock_guard<std::mutex> lk(callbackLock);
+                if (schedFast.shouldDispatchLateHandlerLocked(
+                        schedulingDelivered.load(std::memory_order_relaxed), runtimeScheduled)) {
+                    already = true;
+                } else {
+                    scheduledHandlers.push_back(fn);
+                }
+            }
+            if (already) {
+                std::lock_guard<std::mutex> lk(asyncDispatchedMu);
+                asyncThreads.emplace_back([this, f = std::move(fn)]() { f(this); });
+            }
+        }
+
+        void addCompletedHandler(std::function<void(SimFrontendCb *)> fn) {
+            bool already = false;
+            {
+                std::lock_guard<std::mutex> lk(callbackLock);
+                if (completionDelivered) already = true;
+                else completedHandlers.push_back(fn);
+            }
+            if (already) {
+                std::lock_guard<std::mutex> lk(asyncDispatchedMu);
+                asyncThreads.emplace_back([this, f = std::move(fn)]() { f(this); });
+            }
+        }
+
+        void didSchedule() {
+            std::vector<std::function<void(SimFrontendCb *)>> handlers;
+            bool leave = false;
+            {
+                std::lock_guard<std::mutex> lk(callbackLock);
+                if (!schedulingDelivered.load(std::memory_order_relaxed)) {
+                    schedulingDelivered.store(true, std::memory_order_release);
+                    leave = true;
+                    handlers.swap(scheduledHandlers);
+                }
+            }
+            if (leave) {
+                for (auto &h : handlers) h(this);
+                CHECK(schedulingGroup != nullptr);
+                schedulingGroup->leave();
+            }
+        }
+
+        void finish() {
+            if (failedLocally.load(std::memory_order_acquire)) {
+                std::lock_guard<std::mutex> guard(runtimeHandleLock);
+                rt = nullptr;
+            }
+            std::vector<std::function<void(SimFrontendCb *)>> sched;
+            std::vector<std::function<void(SimFrontendCb *)>> comp;
+            bool leaveScheduling = false;
+            {
+                std::lock_guard<std::mutex> lk(callbackLock);
+                if (!schedulingDelivered.load(std::memory_order_relaxed)) {
+                    schedulingDelivered.store(true, std::memory_order_release);
+                    leaveScheduling = schedFast.shouldLeaveGroupOnFinishLocked();
+                    sched.swap(scheduledHandlers);
+                }
+                completionDelivered = true;
+                comp.swap(completedHandlers);
+            }
+            for (auto &h : sched) h(this);
+            if (leaveScheduling) {
+                CHECK(schedulingGroup != nullptr);
+                schedulingGroup->leave();
+            }
+            for (auto &h : comp) h(this);
+            handlersGroup.leave();
+        }
+
+        void commit() {
+            committed.store(true, std::memory_order_release);
+            handlersGroup.enter();
+            {
+                std::lock_guard<std::mutex> lk(callbackLock);
+                const bool hasSched = !scheduledHandlers.empty();
+                if (hasSched) {
+                    if (!schedulingGroup) {
+                        schedulingGroup = new SimGroup();
+                        schedulingGroupCreated.store(true, std::memory_order_release);
+                    }
+                    schedulingGroup->enter();
+                }
+                schedFast.snapshotAtCommitLocked(hasSched);
+            }
+            encodeThread = std::thread([this]() { submit(); });
+        }
+
+        void submit() {
+            if (injectLocalRefusal) {
+                failedLocally.store(true, std::memory_order_release);
+                submitted.store(true, std::memory_order_release);
+                encodeDrained.store(true, std::memory_order_release);
+                completeThread = std::thread([this]() { finish(); });
+                return;
+            }
+            const bool regSched = schedFast.needsCallbackAndGroup();
+            rt->registerCompleted([this]() { finish(); });
+            if (regSched) {
+                rt->registerScheduled([this]() { didSchedule(); });
+            }
+            {
+                std::lock_guard<std::mutex> lk(rt->mu);
+                rt->status = 2u; // Committed
+            }
+            submitted.store(true, std::memory_order_release);
+            encodeDrained.store(true, std::memory_order_release);
+            // Runtime submit thread mirrors metal2vulkan-runtime v2 submit::submit:
+            // vkQueueSubmit2 (KMD RB0 write) -> CbInner::scheduled(now, !handlers.empty())
+            // -> optional run_scheduled -> completion.
+            submitThread = std::thread([this]() {
+                // Step 1: vkQueueSubmit2 -> KMD RB0 write completes strictly BEFORE Scheduled.
+                std::this_thread::yield();
+                rt->kmdRbWritten.store(true, std::memory_order_release);
+
+                // Step 2: CbInner::scheduled(now, hasHandlers).
+                std::function<void()> schedCb;
+                {
+                    std::lock_guard<std::mutex> lk(rt->mu);
+                    schedCb = std::move(rt->onScheduled);
+                    rt->status = 3u; // Scheduled
+                    rt->scheduledDone = !static_cast<bool>(schedCb);
+                    rt->condBroadcasts.fetch_add(1u, std::memory_order_relaxed);
+                    rt->cv.notify_all();
+                }
+
+                // Step 3: run_scheduled (ONLY when on_scheduled was registered!).
+                if (schedCb) {
+                    schedCb();
+                    std::lock_guard<std::mutex> lk(rt->mu);
+                    rt->scheduledDone = true;
+                    rt->condBroadcasts.fetch_add(1u, std::memory_order_relaxed);
+                    rt->cv.notify_all();
+                }
+
+                // Step 4: GPU finishes -> completion callback invokes -finish.
+                completeThread = std::thread([this]() {
+                    std::function<void()> compCb;
+                    {
+                        std::lock_guard<std::mutex> lk(rt->mu);
+                        rt->status = 4u; // Completed
+                        compCb = std::move(rt->onCompleted);
+                        rt->cv.notify_all();
+                    }
+                    if (compCb) compCb();
+                });
+            });
+        }
+
+        void waitUntilScheduledRaw() {
+            if (!committed.load(std::memory_order_acquire)) return;
+            while (!encodeDrained.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            if (!failedLocally.load(std::memory_order_acquire)) {
+                rt->waitUntilScheduled();
+            }
+            if (schedFast.needsCallbackAndGroup()) {
+                CHECK(schedulingGroup != nullptr);
+                schedulingGroup->wait();
+            }
+        }
+
+        void waitUntilCompleted() {
+            if (!committed.load(std::memory_order_acquire)) return;
+            while (!encodeDrained.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            handlersGroup.wait();
+        }
+    };
+
+    // Case A: Fast path (hasSched == false, >99% of compositor CBs) across 64 iterations.
+    for (int iter = 0; iter < 64; ++iter) {
+        SimRuntimeCb rt;
+        std::atomic<uint32_t> compCount{0u};
+        {
+            SimFrontendCb cb(&rt);
+            cb.addCompletedHandler([&](SimFrontendCb *c) {
+                CHECK(c->status() == 4u);
+                compCount.fetch_add(1u, std::memory_order_release);
+            });
+            cb.commit();
+            cb.waitUntilScheduledRaw();
+            // KMD RB0 write MUST already be complete before waitUntilScheduledRaw returns!
+            CHECK(rt.kmdRbWritten.load(std::memory_order_acquire));
+            const uint32_t st = cb.status();
+            CHECK(st == 3u || st == 4u);
+            cb.waitUntilCompleted();
+            CHECK(cb.status() == 4u);
+            CHECK(compCount.load(std::memory_order_acquire) == 1u);
+            CHECK(!cb.schedulingGroupCreated.load(std::memory_order_acquire));
+            CHECK(cb.schedulingGroup == nullptr);
+            CHECK(rt.onScheduledRegCount.load(std::memory_order_relaxed) == 0u);
+            CHECK(rt.waitScheduledCount.load(std::memory_order_relaxed) == 1u);
+            CHECK(rt.condBroadcasts.load(std::memory_order_relaxed) == 1u); // Single zero-hop wake!
+        }
+    }
+
+    // Case B: Callback path (hasSched == true, pre-commit handlers) across 64 iterations.
+    for (int iter = 0; iter < 64; ++iter) {
+        SimRuntimeCb rt;
+        std::atomic<uint32_t> seq{0u};
+        std::atomic<uint32_t> s1Order{0u}, s2Order{0u}, compOrder{0u};
+        {
+            SimFrontendCb cb(&rt);
+            cb.addScheduledHandler([&](SimFrontendCb *c) {
+                CHECK(c->status() == 3u); // Scheduled inside scheduled handler!
+                s1Order.store(seq.fetch_add(1u, std::memory_order_acq_rel) + 1u, std::memory_order_release);
+            });
+            cb.addScheduledHandler([&](SimFrontendCb *c) {
+                CHECK(c->status() == 3u);
+                s2Order.store(seq.fetch_add(1u, std::memory_order_acq_rel) + 1u, std::memory_order_release);
+            });
+            cb.addCompletedHandler([&](SimFrontendCb *c) {
+                CHECK(c->status() == 4u);
+                compOrder.store(seq.fetch_add(1u, std::memory_order_acq_rel) + 1u, std::memory_order_release);
+            });
+            cb.commit();
+            cb.waitUntilScheduledRaw();
+            CHECK(rt.kmdRbWritten.load(std::memory_order_acquire));
+            CHECK(s1Order.load(std::memory_order_acquire) == 1u);
+            CHECK(s2Order.load(std::memory_order_acquire) == 2u);
+            cb.waitUntilCompleted();
+            CHECK(compOrder.load(std::memory_order_acquire) == 3u);
+            CHECK(cb.schedulingGroupCreated.load(std::memory_order_acquire));
+            CHECK(cb.schedulingGroup != nullptr);
+            CHECK(cb.schedulingGroup->enters == 1u);
+            CHECK(cb.schedulingGroup->leaves == 1u);
+            CHECK(cb.schedulingGroup->waits == 1u);
+            CHECK(cb.schedulingGroup->count == 0);
+            CHECK(rt.onScheduledRegCount.load(std::memory_order_relaxed) == 1u);
+            CHECK(rt.waitScheduledCount.load(std::memory_order_relaxed) == 1u);
+            CHECK(rt.condBroadcasts.load(std::memory_order_relaxed) == 2u);
+        }
+    }
+
+    // Case C: Local refusal on BOTH fast path (hasSched=false) and callback path (hasSched=true).
+    for (int withSched = 0; withSched <= 1; ++withSched) {
+        SimRuntimeCb rt;
+        std::atomic<uint32_t> seq{0u}, schedOrder{0u}, compOrder{0u}, lateSched{0u};
+        {
+            SimFrontendCb cb(&rt, /*refuse=*/true);
+            if (withSched) {
+                cb.addScheduledHandler([&](SimFrontendCb *c) {
+                    CHECK(c->status() == 5u);
+                    schedOrder.store(seq.fetch_add(1u, std::memory_order_acq_rel) + 1u, std::memory_order_release);
+                });
+            }
+            cb.addCompletedHandler([&](SimFrontendCb *c) {
+                CHECK(c->status() == 5u);
+                compOrder.store(seq.fetch_add(1u, std::memory_order_acq_rel) + 1u, std::memory_order_release);
+            });
+            cb.commit();
+            cb.waitUntilScheduledRaw();
+            if (withSched) {
+                CHECK(schedOrder.load(std::memory_order_acquire) == 1u);
+            }
+            cb.waitUntilCompleted();
+            CHECK(cb.status() == 5u);
+            CHECK(compOrder.load(std::memory_order_acquire) == (withSched ? 2u : 1u));
+            CHECK(rt.onScheduledRegCount.load(std::memory_order_relaxed) == 0u);
+            if (withSched) {
+                CHECK(cb.schedulingGroup != nullptr);
+                CHECK(cb.schedulingGroup->enters == 1u && cb.schedulingGroup->leaves == 1u);
+            } else {
+                CHECK(cb.schedulingGroup == nullptr);
+            }
+            // Late addScheduledHandler: after error completion must fire immediately without hanging.
+            cb.addScheduledHandler([&](SimFrontendCb *) {
+                lateSched.fetch_add(1u, std::memory_order_release);
+            });
+        }
+        CHECK(lateSched.load(std::memory_order_acquire) == 1u);
+    }
+
+    // Case D: Concurrent defensive post-commit addScheduledHandler: stress under TSan (64 rounds).
+    // Verifies zero dropped handlers, zero double executions, zero group underflow, zero races!
+    for (int iter = 0; iter < 64; ++iter) {
+        SimRuntimeCb rt;
+        std::atomic<uint32_t> lateRan{0u};
+        std::atomic<uint32_t> compRan{0u};
+        {
+            SimFrontendCb cb(&rt);
+            cb.addCompletedHandler([&](SimFrontendCb *) {
+                compRan.fetch_add(1u, std::memory_order_release);
+            });
+            std::thread racer([&]() {
+                if ((iter & 1) == 0) {
+                    while (!cb.committed.load(std::memory_order_acquire)) std::this_thread::yield();
+                } else {
+                    while (!cb.submitted.load(std::memory_order_acquire)) std::this_thread::yield();
+                }
+                cb.addScheduledHandler([&](SimFrontendCb *) {
+                    lateRan.fetch_add(1u, std::memory_order_release);
+                });
+            });
+            cb.commit();
+            cb.waitUntilScheduledRaw();
+            CHECK(rt.kmdRbWritten.load(std::memory_order_acquire));
+            cb.waitUntilCompleted();
+            racer.join();
+            // Post-completion late handler also runs cleanly.
+            cb.addScheduledHandler([&](SimFrontendCb *) {
+                lateRan.fetch_add(1u, std::memory_order_release);
+            });
+        }
+        CHECK(compRan.load(std::memory_order_acquire) == 1u);
+        CHECK(lateRan.load(std::memory_order_acquire) == 2u);
+    }
+
+    // Case E: Source-level contract check on 0022 patch hunks.
+    if (FILE *fp = std::fopen("patches/adreno-metal/0022-cpu-hotpath-own-defer-and-flush-coalesce.patch", "rb")) {
+        std::string patch;
+        char buf[4096];
+        while (size_t n = std::fread(buf, 1, sizeof(buf), fp)) {
+            patch.append(buf, n);
+        }
+        std::fclose(fp);
+        CHECK(patch.find("TbMetalSchedFastState _schedFast;") != std::string::npos);
+        CHECK(patch.find("_schedFast.snapshotAtCommitLocked(hasSched);") != std::string::npos);
+        CHECK(patch.find("(!regSched || nmb_command_buffer_on_scheduled(_handle,scheduled,context))") != std::string::npos);
+        CHECK(patch.find("leaveScheduling=_schedFast.shouldLeaveGroupOnFinishLocked();") != std::string::npos);
+        CHECK(patch.find("if(_schedFast.needsCallbackAndGroup())dispatch_group_wait(_schedulingHandlers,DISPATCH_TIME_FOREVER);") != std::string::npos);
+    }
+}
+
+// ============================================================================
+// Suite 15: Lock-Free Caller Address Classification Cache (familyForCaller)
+// ============================================================================
+static void testCallerClassifyCache() {
+    TbMetalCallerClassifyCache cache;
+    std::atomic<uint32_t> slowCalls{0u};
+    constexpr uintptr_t kRbStart = 0x1A0000000ull;
+    constexpr uintptr_t kRbEnd   = 0x1A0200000ull;
+
+    auto resolver = [&](uintptr_t addr, uintptr_t *outStart, uintptr_t *outEnd) -> bool {
+        slowCalls.fetch_add(1u, std::memory_order_relaxed);
+        if (addr >= kRbStart && addr < kRbEnd) {
+            *outStart = kRbStart;
+            *outEnd = kRbEnd;
+            return true;
+        }
+        return false;
+    };
+
+    // 1. First RenderBox address misses, runs resolver once, and publishes [kRbStart, kRbEnd).
+    CHECK(cache.classify(kRbStart + 0x1234u, resolver));
+    CHECK(slowCalls.load() == 1u);
+
+    // 2. Any OTHER address inside RenderBox __TEXT hits via range check with 0 resolver calls!
+    for (uintptr_t off = 0u; off < 0x1F0000u; off += 0x4004u) {
+        CHECK(cache.classify(kRbStart + off, resolver));
+    }
+    CHECK(slowCalls.load() == 1u);
+
+    // 3. Non-RenderBox address (e.g. QuartzCore) resolves once, then hits 64-slot cache!
+    const uintptr_t qcAddr = 0x1B5000400ull;
+    CHECK(!cache.classify(qcAddr, resolver));
+    CHECK(slowCalls.load() == 2u);
+    for (int i = 0; i < 100; ++i) {
+        CHECK(!cache.classify(qcAddr, resolver));
+    }
+    CHECK(slowCalls.load() == 2u);
+
+    // 4. Null address returns false without invoking resolver.
+    CHECK(!cache.classify(0u, resolver));
+    CHECK(slowCalls.load() == 2u);
+
+    // 5. High-bit address (unstripped PAC bits >= 1<<62) safely falls back to resolver.
+    const uintptr_t hiAddr = (UINT64_C(3) << 62u) | qcAddr;
+    CHECK(!cache.classify(hiAddr, resolver));
+    CHECK(slowCalls.load() == 3u);
+
+    // 6. Multi-thread TSan stress test (4 concurrent threads classifying inside + outside + colliding).
+    TbMetalCallerClassifyCache mtCache;
+    std::atomic<uint32_t> mtSlow{0u};
+    auto mtResolver = [&](uintptr_t addr, uintptr_t *outStart, uintptr_t *outEnd) -> bool {
+        mtSlow.fetch_add(1u, std::memory_order_relaxed);
+        if (addr >= kRbStart && addr < kRbEnd) {
+            *outStart = kRbStart;
+            *outEnd = kRbEnd;
+            return true;
+        }
+        return false;
+    };
+    std::vector<std::thread> workers;
+    for (int t = 0; t < 4; ++t) {
+        workers.emplace_back([&, t]() {
+            for (uint32_t i = 0u; i < 2000u; ++i) {
+                const bool expectRb = ((i + static_cast<uint32_t>(t)) & 1u) == 0u;
+                const uintptr_t addr = expectRb
+                    ? (kRbStart + ((i * 64u + static_cast<uint32_t>(t) * 16u) & 0x1FFFFCu))
+                    : (0x1C0000000ull + ((i & 127u) * 64u));
+                CHECK(mtCache.classify(addr, mtResolver) == expectRb);
+            }
+        });
+    }
+    for (auto &w : workers) w.join();
+    CHECK(mtSlow.load() > 0u);
+    CHECK(mtSlow.load() < 8000u); // Cache eliminated majority of slow calls!
+}
+
+// ============================================================================
+// Suite 16: Lock-Free Device Query, Flat Selector, and Seen-Format Caches
+// ============================================================================
+static void testDeviceAnswerFlatSelAndSeenFormatCaches() {
+    // 1. TbMetalDeviceAnswerCache<64>: lock-free hit, multi-arg, capacity limit, TSan concurrency.
+    {
+        TbMetalDeviceAnswerCache<64> cache;
+        uint64_t val = 0u;
+        CHECK(!cache.lookup(0x1000u, 1003u, &val));
+        CHECK(cache.insertLocked(0x1000u, 1003u, 1u));
+        CHECK(cache.insertLocked(0x1000u, 1008u, 0u));
+        CHECK(cache.insertLocked(0x2000u, 4u, 42u));
+        CHECK(cache.lookup(0x1000u, 1003u, &val) && val == 1u);
+        CHECK(cache.lookup(0x1000u, 1008u, &val) && val == 0u);
+        CHECK(cache.lookup(0x2000u, 4u, &val) && val == 42u);
+        CHECK(!cache.lookup(0x1000u, 1009u, &val));
+
+        // Duplicate insert is idempotent and does not consume extra slots.
+        CHECK(cache.insertLocked(0x1000u, 1003u, 1u));
+        CHECK(cache.count_ == 3u);
+
+        // Saturation at kMaxLoad (48) returns false cleanly (overflow falls back to mutex map).
+        for (uint64_t a = 100u; a < 145u; ++a) {
+            CHECK(cache.insertLocked(0x3000u, a, a * 3u));
+        }
+        CHECK(cache.count_ == 48u);
+        CHECK(!cache.insertLocked(0x3000u, 999u, 1u));
+        // Previously stored entries still resolve accurately.
+        for (uint64_t a = 100u; a < 145u; ++a) {
+            CHECK(cache.lookup(0x3000u, a, &val) && val == a * 3u);
+        }
+    }
+    // Multi-thread TSan test: 1 serialized writer (under mutex, matching askAnswer) + 3 lock-free readers.
+    {
+        TbMetalDeviceAnswerCache<256> mtCache;
+        std::mutex writeMu;
+        std::atomic<bool> writerDone{false};
+        std::thread writer([&]() {
+            for (uint64_t k = 1u; k <= 160u; ++k) {
+                std::lock_guard<std::mutex> lk(writeMu);
+                CHECK(mtCache.insertLocked(0x5000u + (k & 7u) * 16u, k, k * 17u + 3u));
+            }
+            writerDone.store(true, std::memory_order_release);
+        });
+        std::vector<std::thread> readers;
+        for (int r = 0; r < 3; ++r) {
+            readers.emplace_back([&]() {
+                while (!writerDone.load(std::memory_order_acquire)) {
+                    for (uint64_t k = 1u; k <= 160u; ++k) {
+                        uint64_t v = 0u;
+                        if (mtCache.lookup(0x5000u + (k & 7u) * 16u, k, &v)) {
+                            CHECK(v == k * 17u + 3u);
+                        }
+                    }
+                }
+                for (uint64_t k = 1u; k <= 160u; ++k) {
+                    uint64_t v = 0u;
+                    CHECK(mtCache.lookup(0x5000u + (k & 7u) * 16u, k, &v) && v == k * 17u + 3u);
+                }
+            });
+        }
+        writer.join();
+        for (auto &rd : readers) rd.join();
+    }
+
+    // 2. TbMetalFlatSelCache<64>: write-once init + fast lookup + saturation.
+    {
+        TbMetalFlatSelCache<64> flat;
+        uint64_t v = 0u;
+        CHECK(!flat.lookup(0x8000u, &v));
+        for (uintptr_t i = 1u; i <= 48u; ++i) {
+            CHECK(flat.insertInit(0x8000u + i * 8u, i * 11u));
+        }
+        CHECK(!flat.insertInit(0x99990u, 1u)); // 49th exceeds kMaxLoad=48
+        for (uintptr_t i = 1u; i <= 48u; ++i) {
+            CHECK(flat.lookup(0x8000u + i * 8u, &v) && v == i * 11u);
+        }
+        // Updating an existing selector key succeeds even at kMaxLoad.
+        CHECK(flat.insertInit(0x8008u, 777u));
+        CHECK(flat.lookup(0x8008u, &v) && v == 777u);
+    }
+
+    // 3. TbMetalSeenFormatSet<8>: lock-free hit + 8-format saturation + TSan concurrency.
+    {
+        TbMetalSeenFormatSet<8> seen;
+        CHECK(!seen.fastAlreadyTracked(80u));
+        CHECK(seen.insertLocked(80u));
+        CHECK(seen.fastAlreadyTracked(80u));
+        CHECK(!seen.insertLocked(80u)); // duplicate
+        CHECK(!seen.fastAlreadyTracked(81u));
+        for (uint32_t fmt = 81u; fmt <= 87u; ++fmt) {
+            CHECK(seen.insertLocked(fmt));
+        }
+        // Full (8 formats tracked) -> any new format skips lock on made==true!
+        CHECK(seen.fastAlreadyTracked(999u));
+        CHECK(!seen.insertLocked(999u));
+
+        // TSan concurrent readers + locked writer.
+        TbMetalSeenFormatSet<8> mtSeen;
+        std::mutex mu;
+        std::atomic<bool> done{false};
+        std::thread w([&]() {
+            for (uint32_t f = 10u; f < 22u; ++f) {
+                std::lock_guard<std::mutex> lk(mu);
+                (void)mtSeen.insertLocked(f);
+                std::this_thread::yield();
+            }
+            done.store(true, std::memory_order_release);
+        });
+        std::vector<std::thread> rds;
+        for (int r = 0; r < 3; ++r) {
+            rds.emplace_back([&]() {
+                while (!done.load(std::memory_order_acquire)) {
+                    (void)mtSeen.fastAlreadyTracked(12u);
+                    (void)mtSeen.fastAlreadyTracked(99u);
+                }
+                CHECK(mtSeen.fastAlreadyTracked(10u));
+                CHECK(mtSeen.fastAlreadyTracked(999u));
+            });
+        }
+        w.join();
+        for (auto &rd : rds) rd.join();
+    }
+}
+
+// ============================================================================
+// Suite 17: Single-Entry Texture-Descriptor Class Capability Cache
+// ============================================================================
+static void testTexDescCapCache() {
+    TbMetalTexDescCapCache cap;
+    uint8_t flags = 0u;
+    constexpr uintptr_t kHotCls = 0x1F0001230ull;
+    constexpr uintptr_t kAltCls = 0x1F0009990ull;
+    const uint8_t kAll = TbMetalTexDescCapCache::kCapRotation |
+                         TbMetalTexDescCapCache::kCapFramebufferOnly |
+                         TbMetalTexDescCapCache::kCapIsDrawable;
+
+    CHECK(!cap.lookup(0u, &flags));
+    CHECK(!cap.lookup(kHotCls, &flags));
+    cap.publishOnce(kHotCls, kAll);
+    CHECK(cap.lookup(kHotCls, &flags) && flags == kAll);
+    // Alternate class misses cleanly and cannot overwrite published primary class.
+    CHECK(!cap.lookup(kAltCls, &flags));
+    cap.publishOnce(kAltCls, TbMetalTexDescCapCache::kCapRotation);
+    CHECK(cap.lookup(kHotCls, &flags) && flags == kAll);
+    CHECK(!cap.lookup(kAltCls, &flags));
+
+    // Multi-thread TSan publish race: all 4 threads race lookup + publishOnce -> 0 races.
+    TbMetalTexDescCapCache mtCap;
+    std::vector<std::thread> workers;
+    for (int t = 0; t < 4; ++t) {
+        workers.emplace_back([&]() {
+            for (int i = 0; i < 1000; ++i) {
+                uint8_t f = 0u;
+                if (!mtCap.lookup(kHotCls, &f)) {
+                    mtCap.publishOnce(kHotCls, kAll);
+                } else {
+                    CHECK(f == kAll);
+                }
+            }
+        });
+    }
+    for (auto &w : workers) w.join();
+    CHECK(mtCap.lookup(kHotCls, &flags) && flags == kAll);
+}
+
+// ============================================================================
+// Suite 18: Race-Safe Per-CB IOSurfaceRef Use-Count Deduplicator (TSan Stress)
+// ============================================================================
+static void testSurfaceUseDedup() {
+    struct FakeSurf {
+        std::atomic<int> useCount{0};
+        std::atomic<int> retains{0};
+        std::atomic<int> totalInc{0};
+        void inc() {
+            useCount.fetch_add(1, std::memory_order_acq_rel);
+            retains.fetch_add(1, std::memory_order_acq_rel);
+            totalInc.fetch_add(1, std::memory_order_relaxed);
+        }
+        void dec() {
+            const int prevUse = useCount.fetch_sub(1, std::memory_order_acq_rel);
+            const int prevRet = retains.fetch_sub(1, std::memory_order_acq_rel);
+            CHECK(prevUse >= 1);
+            CHECK(prevRet >= 1);
+        }
+    };
+
+    // 1. Multiple NBTexture views sharing the same IOSurfaceRef -> ONLY 1 increment & 1 decrement!
+    {
+        FakeSurf sA, sB;
+        TbMetalSurfaceUseDedup<FakeSurf *> dedup;
+        auto acquire = [&](FakeSurf *s) {
+            if (!dedup.shouldAcquireLocked(s)) return;
+            s->inc();
+            if (!dedup.commitAcquiredLocked(s)) s->dec();
+        };
+        acquire(&sA);
+        acquire(&sA);
+        acquire(&sA);
+        acquire(&sB);
+        acquire(&sA);
+        acquire(nullptr);
+        CHECK(sA.useCount.load() == 1 && sA.totalInc.load() == 1);
+        CHECK(sB.useCount.load() == 1 && sB.totalInc.load() == 1);
+
+        std::vector<FakeSurf *> toRelease;
+        dedup.drainOnDisownLocked(toRelease);
+        CHECK(toRelease.size() == 2u);
+        for (FakeSurf *s : toRelease) s->dec();
+        CHECK(sA.useCount.load() == 0 && sA.retains.load() == 0);
+        CHECK(sB.useCount.load() == 0 && sB.retains.load() == 0);
+
+        // Post-disown acquire is rejected cleanly.
+        CHECK(!dedup.shouldAcquireLocked(&sA));
+    }
+
+    // 2. Concurrent disown rollback + concurrent duplicate-acquire rollback -> exact 1:1 balance!
+    {
+        FakeSurf sC;
+        TbMetalSurfaceUseDedup<FakeSurf *> dedup;
+        CHECK(dedup.shouldAcquireLocked(&sC));
+        // Simulate another thread running disown between Phase 1 and Phase 2!
+        std::vector<FakeSurf *> drained;
+        dedup.drainOnDisownLocked(drained);
+        CHECK(drained.empty());
+        sC.inc();
+        const bool kept = dedup.commitAcquiredLocked(&sC);
+        CHECK(!kept);
+        if (!kept) sC.dec();
+        CHECK(sC.useCount.load() == 0 && sC.retains.load() == 0);
+    }
+
+    // 3. Multi-thread TSan stress: 4 threads racing acquire + disown across 256 CBs.
+    {
+        FakeSurf pool[6];
+        for (int round = 0; round < 256; ++round) {
+            std::mutex mu;
+            TbMetalSurfaceUseDedup<FakeSurf *> dedup;
+            auto tryOwn = [&](FakeSurf *s) {
+                bool need = false;
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    need = dedup.shouldAcquireLocked(s);
+                }
+                if (need) {
+                    s->inc();
+                    bool kept = false;
+                    {
+                        std::lock_guard<std::mutex> lk(mu);
+                        kept = dedup.commitAcquiredLocked(s);
+                    }
+                    if (!kept) s->dec();
+                }
+            };
+            std::vector<std::thread> ts;
+            for (int t = 0; t < 3; ++t) {
+                ts.emplace_back([&, t]() {
+                    for (int k = 0; k < 12; ++k) {
+                        tryOwn(&pool[(k + t) % 6]);
+                    }
+                });
+            }
+            ts.emplace_back([&]() {
+                std::this_thread::yield();
+                std::vector<FakeSurf *> rel;
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    dedup.drainOnDisownLocked(rel);
+                }
+                for (FakeSurf *s : rel) s->dec();
+            });
+            for (auto &th : ts) th.join();
+            // Ensure final cleanup if disown ran early (already marked disowned, rel empty).
+            std::vector<FakeSurf *> tail;
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                dedup.drainOnDisownLocked(tail);
+            }
+            CHECK(tail.empty());
+            for (int i = 0; i < 6; ++i) {
+                CHECK(pool[i].useCount.load() == 0);
+                CHECK(pool[i].retains.load() == 0);
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Suite 19: Direct Commit-Done Wakeup Signal (TSan Lost-Wakeup Stress + Contract)
+// ============================================================================
+static void testDirectSubmitSignalWakeupAndContract() {
+    // Portable model of m47_sync::OwnedWord + ChangeWord + TbMetalDirectSubmitSignal
+    // verifying zero lost wakeups when encodeMarkSubmitDone() clears drainWord + bumps
+    // drainChange mid-burst and the burst loop restores drainWord for subsequent batches.
+    struct SimSync {
+        std::mutex mu;
+        std::condition_variable cv;
+        std::atomic<uint32_t> owner{0u};
+        std::atomic<uint32_t> changeWord{0u};
+
+        void setOwner(uint32_t id) {
+            std::lock_guard<std::mutex> lk(mu);
+            owner.store(id, std::memory_order_seq_cst);
+            cv.notify_all();
+        }
+        void clearOwner() { setOwner(0u); }
+        bool hasOwner() const { return owner.load(std::memory_order_acquire) != 0u; }
+        void changed() {
+            std::lock_guard<std::mutex> lk(mu);
+            changeWord.fetch_add(1u, std::memory_order_seq_cst);
+            cv.notify_all();
+        }
+        void waitUntil(const std::function<bool()> &isDone) {
+            while (!isDone()) {
+                std::unique_lock<std::mutex> lk(mu);
+                const uint32_t curOwner = owner.load(std::memory_order_seq_cst);
+                if (isDone()) break;
+                if (curOwner != 0u) {
+                    cv.wait(lk, [&]() {
+                        return isDone() || owner.load(std::memory_order_seq_cst) != curOwner;
+                    });
+                } else {
+                    const uint32_t seenW = changeWord.load(std::memory_order_seq_cst);
+                    cv.wait(lk, [&]() {
+                        return isDone() ||
+                               owner.load(std::memory_order_seq_cst) != 0u ||
+                               changeWord.load(std::memory_order_seq_cst) != seenW;
+                    });
+                }
+            }
+        }
+    };
+
+    struct SimCb {
+        TbMetalDirectSubmitSignal submitSig;
+        std::atomic<bool> kmdRbWritten{false};
+        std::atomic<bool> postSubmitDone{false};
+    };
+
+    SimSync sync;
+    std::mutex qMu;
+    std::condition_variable qCv;
+    std::vector<SimCb *> queue;
+    bool stop = false;
+    constexpr uint32_t kEncOwner = 42u;
+
+    // EncodeThread executing bursts of up to 4 CBs; each CB marks submitSig done
+    // immediately after kmdRbWritten BEFORE post-submit housekeeping!
+    std::thread encThread([&]() {
+        for (;;) {
+            SimCb *cb = nullptr;
+            {
+                std::unique_lock<std::mutex> lk(qMu);
+                qCv.wait(lk, [&]() { return stop || !queue.empty(); });
+                if (stop && queue.empty()) break;
+                cb = queue.front();
+                queue.erase(queue.begin());
+            }
+            sync.setOwner(kEncOwner);
+            sync.changed();
+            uint32_t burst = 0u;
+            for (;;) {
+                cb->kmdRbWritten.store(true, std::memory_order_release);
+                // Direct commit-done wake (mirrors encodeMarkSubmitDone):
+                cb->submitSig.markDone();
+                sync.clearOwner();
+                sync.changed();
+                // Simulate post-submit perfBatch.flush / fireEarly AFTER waiter already woke!
+                std::this_thread::yield();
+                cb->postSubmitDone.store(true, std::memory_order_release);
+                ++burst;
+                SimCb *nextCb = nullptr;
+                {
+                    std::lock_guard<std::mutex> lk(qMu);
+                    if (!queue.empty() && burst < 4u) {
+                        nextCb = queue.front();
+                        queue.erase(queue.begin());
+                    }
+                }
+                if (!nextCb) break;
+                cb = nextCb;
+                // Mirrors burst-loop owner restoration:
+                if (!sync.hasOwner()) {
+                    sync.setOwner(kEncOwner);
+                    sync.changed();
+                }
+            }
+            sync.clearOwner();
+            sync.changed();
+        }
+    });
+
+    // 2 producer/waiter threads submitting 256 CBs each (512 CBs total) -> 0 lost wakeups!
+    std::vector<std::thread> clients;
+    for (int c = 0; c < 2; ++c) {
+        clients.emplace_back([&]() {
+            for (int i = 0; i < 256; ++i) {
+                SimCb cb;
+                cb.submitSig.reset();
+                CHECK(!cb.submitSig.isDoneFast());
+                {
+                    std::lock_guard<std::mutex> lk(qMu);
+                    queue.push_back(&cb);
+                }
+                qCv.notify_one();
+                if (!cb.submitSig.isDoneFast()) {
+                    sync.waitUntil([&]() { return cb.submitSig.isDoneSeqCst(); });
+                }
+                // KMD RB0 write MUST already be visible when wait returns!
+                CHECK(cb.kmdRbWritten.load(std::memory_order_acquire));
+                // Wait for simulated post-submit cleanup before stack SimCb unwinds.
+                while (!cb.postSubmitDone.load(std::memory_order_acquire)) {
+                    std::this_thread::yield();
+                }
+            }
+        });
+    }
+    for (auto &cl : clients) cl.join();
+    {
+        std::lock_guard<std::mutex> lk(qMu);
+        stop = true;
+    }
+    qCv.notify_all();
+    encThread.join();
+
+    // Source-level contract checks on 0022 patch hunks for lock-free caches,
+    // surface-use deduplication, and direct commit-done wakeup.
+    if (FILE *fp = std::fopen("patches/adreno-metal/0022-cpu-hotpath-own-defer-and-flush-coalesce.patch", "rb")) {
+        std::string patch;
+        char buf[4096];
+        while (size_t n = std::fread(buf, 1, sizeof(buf), fp)) {
+            patch.append(buf, n);
+        }
+        std::fclose(fp);
+        CHECK(patch.find("static TbMetalCallerClassifyCache gRbCallerCache;") != std::string::npos);
+        CHECK(patch.find("ptrauth_strip(rawRet,ptrauth_key_return_address)") != std::string::npos);
+        CHECK(patch.find("getsegmentdata(mh,\"__TEXT\",&textSize)") != std::string::npos);
+        CHECK(patch.find("static TbMetalDeviceAnswerCache<256> gAskAnswerCache;") != std::string::npos);
+        CHECK(patch.find("static TbMetalFlatSelCache<256> gFlatAnswers;") != std::string::npos);
+        CHECK(patch.find("static TbMetalTexDescCapCache gTexDescCapCache;") != std::string::npos);
+        CHECK(patch.find("static TbMetalSeenFormatSet<8> gSeenFormats;") != std::string::npos);
+        CHECK(patch.find("static SEL sTargetDeviceInfo=sel_registerName(\"targetDeviceInfo\");") != std::string::npos);
+        CHECK(patch.find("std::atomic<uint64_t> _cachedLength;") != std::string::npos);
+        CHECK(patch.find("TbMetalSurfaceUseDedup<IOSurfaceRef> _countedSurfaces;") != std::string::npos);
+        CHECK(patch.find("TbMetalDirectSubmitSignal _submitSignal;") != std::string::npos);
+        CHECK(patch.find("encodeMarkSubmitDone(self);") != std::string::npos);
+        CHECK(patch.find("encodeWaitSubmitDone(self);") != std::string::npos);
+        CHECK(patch.find("if(!t.drainWord.hasOwner()){t.drainWord.setOwner(selfPort);t.drainChange.changed();}") != std::string::npos);
+        CHECK(patch.find("static std::atomic<bool> gReady{false};") != std::string::npos);
+    }
+}
+
+// ============================================================================
+// Suite 20: Inline-First Surface Tracking List (Dedup, Overflow & Lifetime)
+// ============================================================================
+static void testSurfaceListAndDedup() {
+    struct FakeTex {
+        uint32_t id = 0u;
+        bool alive = true;
+    };
+
+    // 1. Inline capacity (<= 16): zero overflow spill, exact dedup, nullptr rejected.
+    {
+        TbMetalSurfaceList<FakeTex *, 16u> list;
+        CHECK(list.empty());
+        CHECK(list.size() == 0u);
+        CHECK(!list.pushUnique(nullptr));
+        CHECK(list.empty());
+
+        std::vector<FakeTex> pool(16u);
+        for (uint32_t i = 0u; i < 16u; ++i) {
+            pool[i].id = i + 1u;
+            CHECK(list.pushUnique(&pool[i]));
+            CHECK(!list.pushUnique(&pool[i])); // duplicate rejected
+        }
+        CHECK(!list.empty());
+        CHECK(list.size() == 16u);
+        CHECK(list.overflow.empty());
+        for (uint32_t i = 0u; i < 16u; ++i) {
+            CHECK(list.contains(&pool[i]));
+            CHECK(list.at(i) == &pool[i]);
+        }
+        uint32_t visited = 0u;
+        list.forEach([&](FakeTex *t) {
+            CHECK(t == &pool[visited]);
+            ++visited;
+        });
+        CHECK(visited == 16u);
+
+        list.clear();
+        CHECK(list.empty());
+        CHECK(list.size() == 0u);
+        CHECK(!list.contains(&pool[0]));
+        CHECK(list.pushUnique(&pool[0]));
+        CHECK(list.size() == 1u);
+    }
+
+    // 2. Overflow beyond 16 entries (40 unique textures) + dedup across inline and overflow.
+    {
+        TbMetalSurfaceList<FakeTex *, 16u> list;
+        std::vector<FakeTex> pool(40u);
+        for (uint32_t i = 0u; i < 40u; ++i) {
+            pool[i].id = 100u + i;
+            CHECK(list.pushUnique(&pool[i]));
+        }
+        CHECK(list.size() == 40u);
+        CHECK(list.inlineCount == 16u);
+        CHECK(list.overflow.size() == 24u);
+        for (uint32_t i = 0u; i < 40u; ++i) {
+            CHECK(!list.pushUnique(&pool[i]));
+            CHECK(list.contains(&pool[i]));
+            CHECK(list.at(i) == &pool[i]);
+        }
+        uint32_t sum = 0u;
+        list.forEach([&](FakeTex *t) { sum += t->id; });
+        CHECK(sum == 40u * 100u + (39u * 40u) / 2u);
+        list.clear();
+        CHECK(list.empty());
+        CHECK(list.overflow.empty());
+    }
+
+    // 3. 2-way OwnMemo conflict-eviction safety + _ownedRefs lifetime ordering:
+    // find 6 distinct pointers colliding into the same OwnMemo bucket so OwnMemo evicts,
+    // verify TbMetalSurfaceList::pushUnique keeps exact seenInCb == true and zero duplicates,
+    // and verify clearing surface list strictly BEFORE releasing owned refs touches only live objects.
+    {
+        std::vector<std::unique_ptr<FakeTex>> ownedRefs;
+        TbMetalOwnMemo surfaceMemo;
+        TbMetalSurfaceList<FakeTex *, 16u> surfacesVec;
+
+        auto bucketOf = [](const void *p) -> size_t {
+            const uintptr_t x = reinterpret_cast<uintptr_t>(p);
+            return ((x >> 4) * 11400714819323198485ull) >> (64 - 5);
+        };
+
+        std::vector<std::unique_ptr<FakeTex>> candidates;
+        std::vector<FakeTex *> colliding;
+        const size_t targetBucket = 7u;
+        for (uint32_t i = 0u; i < 2048u && colliding.size() < 6u; ++i) {
+            auto ptr = std::make_unique<FakeTex>();
+            ptr->id = i + 1u;
+            if (bucketOf(ptr.get()) == targetBucket) {
+                colliding.push_back(ptr.get());
+            }
+            candidates.push_back(std::move(ptr));
+        }
+        CHECK(colliding.size() == 6u);
+
+        auto noteSurfaceUse = [&](FakeTex *t) -> bool {
+            if (surfaceMemo.hitOrInsert(t)) return true;
+            // Ensure owned before inserting non-owning raw pointer into surfacesVec.
+            bool alreadyOwned = false;
+            for (const auto &r : ownedRefs) {
+                if (r.get() == t) {
+                    alreadyOwned = true;
+                    break;
+                }
+            }
+            if (!alreadyOwned) {
+                // Transfer ownership via fresh tracking box (keep candidates alive too).
+                CHECK(t->alive);
+            }
+            return !surfacesVec.pushUnique(t);
+        };
+
+        // Round 0: all 6 must report seenInCb == false (first appearance in CB).
+        for (FakeTex *t : colliding) {
+            CHECK(!noteSurfaceUse(t));
+        }
+        CHECK(surfacesVec.size() == 6u);
+        // Rounds 1..3: even though OwnMemo (2-way) evicts entries in the same bucket,
+        // pushUnique MUST report seenInCb == true and keep size == 6!
+        for (int round = 0; round < 3; ++round) {
+            for (FakeTex *t : colliding) {
+                CHECK(noteSurfaceUse(t));
+            }
+        }
+        CHECK(surfacesVec.size() == 6u);
+
+        // Simulate disown: clear surfacesVec BEFORE destroying owned backing objects.
+        surfacesVec.forEach([](FakeTex *t) { CHECK(t->alive); });
+        surfacesVec.clear();
+        surfaceMemo.clear();
+        for (auto &c : candidates) c->alive = false;
+        candidates.clear();
+        CHECK(surfacesVec.empty());
+    }
+}
+
+// ============================================================================
+// Suite 21: Batched Deferred Keep Buffer (FIFO, TSan Stress & 0022 Contract)
+// ============================================================================
+static void testDeferredKeepBatchAndContract() {
+    // 1. Unit checks: push boundary at kCap=16, tail flush, idempotent empty flush,
+    //    null handle rejection, and uncommitted clear() with zero callbacks.
+    {
+        TbMetalDeferredKeepBatch<16u> batch;
+        CHECK(batch.empty());
+        CHECK(batch.size() == 0u);
+        CHECK(!batch.push(nullptr, kTbMetalKindTexture));
+        CHECK(batch.empty());
+
+        std::vector<std::pair<void *, uint32_t>> flushed;
+        uint32_t flushCalls = 0u;
+        auto doFlush = [&]() {
+            batch.flush([&](const TbMetalDeferredKeepEntry *entries, uint32_t n) {
+                ++flushCalls;
+                for (uint32_t i = 0u; i < n; ++i) {
+                    flushed.emplace_back(entries[i].rustHandle, entries[i].kind);
+                }
+            });
+        };
+
+        // Empty flush must be a no-op.
+        doFlush();
+        CHECK(flushCalls == 0u);
+
+        // Push 37 entries: should trigger 2 auto-flushes of 16 + 1 tail flush of 5.
+        for (uintptr_t i = 1u; i <= 37u; ++i) {
+            void *h = reinterpret_cast<void *>(0x10000u + i * 16u);
+            const uint32_t k = static_cast<uint32_t>(i % 6u);
+            const bool full = batch.push(h, k);
+            CHECK(full == ((i % 16u) == 0u));
+            if (full) doFlush();
+        }
+        CHECK(flushCalls == 2u);
+        CHECK(batch.size() == 5u);
+        doFlush(); // commit / enqueue tail flush
+        CHECK(flushCalls == 3u);
+        CHECK(batch.empty());
+        CHECK(flushed.size() == 37u);
+        for (uintptr_t i = 0u; i < 37u; ++i) {
+            CHECK(flushed[i].first == reinterpret_cast<void *>(0x10000u + (i + 1u) * 16u));
+            CHECK(flushed[i].second == static_cast<uint32_t>((i + 1u) % 6u));
+        }
+
+        // Uncommitted CB dealloc: clear() drops entries without invoking flushFn.
+        for (uintptr_t i = 1u; i <= 7u; ++i) {
+            CHECK(!batch.push(reinterpret_cast<void *>(0x20000u + i * 16u), kTbMetalKindBuffer));
+        }
+        CHECK(batch.size() == 7u);
+        batch.clear();
+        CHECK(batch.empty());
+        doFlush();
+        CHECK(flushCalls == 3u);
+    }
+
+    // 2. Multi-thread TSan FIFO stress: owner thread batches deferred keeps into an
+    //    EncodeThread queue across 200 CBs (1..45 resources/CB), verifying every keep
+    //    executes in strict FIFO order BEFORE submit with zero data races.
+    {
+        struct Task {
+            bool isSubmit = false;
+            uint32_t cbId = 0u;
+            std::vector<TbMetalDeferredKeepEntry> keeps;
+        };
+        std::mutex qMu;
+        std::condition_variable qCv;
+        std::vector<Task> queue;
+        bool stop = false;
+
+        std::mutex resMu;
+        std::vector<std::vector<uint64_t>> keptPerCb(200u);
+        std::vector<uint32_t> submitOrder;
+
+        std::thread consumer([&]() {
+            for (;;) {
+                Task t;
+                {
+                    std::unique_lock<std::mutex> lk(qMu);
+                    qCv.wait(lk, [&]() { return stop || !queue.empty(); });
+                    if (stop && queue.empty()) break;
+                    t = std::move(queue.front());
+                    queue.erase(queue.begin());
+                }
+                std::lock_guard<std::mutex> rlk(resMu);
+                if (t.isSubmit) {
+                    submitOrder.push_back(t.cbId);
+                } else {
+                    for (const auto &e : t.keeps) {
+                        const uint64_t tag = (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(e.rustHandle)) << 4) |
+                                             static_cast<uint64_t>(e.kind);
+                        keptPerCb[t.cbId].push_back(tag);
+                    }
+                }
+            }
+        });
+
+        for (uint32_t cbId = 0u; cbId < 200u; ++cbId) {
+            TbMetalDeferredKeepBatch<16u> dk;
+            const uint32_t nRes = 1u + (cbId % 45u);
+            auto pushFlushed = [&]() {
+                dk.flush([&](const TbMetalDeferredKeepEntry *entries, uint32_t n) {
+                    Task t;
+                    t.isSubmit = false;
+                    t.cbId = cbId;
+                    t.keeps.assign(entries, entries + n);
+                    {
+                        std::lock_guard<std::mutex> lk(qMu);
+                        queue.push_back(std::move(t));
+                    }
+                    qCv.notify_one();
+                });
+            };
+            for (uint32_t r = 0u; r < nRes; ++r) {
+                void *h = reinterpret_cast<void *>(static_cast<uintptr_t>((cbId + 1u) * 1024u + (r + 1u) * 16u));
+                const uint32_t k = r % 6u;
+                if (dk.push(h, k)) pushFlushed();
+            }
+            // Commit flushes remainder strictly BEFORE submit!
+            pushFlushed();
+            {
+                std::lock_guard<std::mutex> lk(qMu);
+                Task sub;
+                sub.isSubmit = true;
+                sub.cbId = cbId;
+                queue.push_back(std::move(sub));
+            }
+            qCv.notify_one();
+        }
+        {
+            std::lock_guard<std::mutex> lk(qMu);
+            stop = true;
+        }
+        qCv.notify_all();
+        consumer.join();
+
+        CHECK(submitOrder.size() == 200u);
+        for (uint32_t cbId = 0u; cbId < 200u; ++cbId) {
+            CHECK(submitOrder[cbId] == cbId);
+            const uint32_t nRes = 1u + (cbId % 45u);
+            CHECK(keptPerCb[cbId].size() == nRes);
+            for (uint32_t r = 0u; r < nRes; ++r) {
+                const uintptr_t h = static_cast<uintptr_t>((cbId + 1u) * 1024u + (r + 1u) * 16u);
+                const uint64_t expTag = (static_cast<uint64_t>(h) << 4) | static_cast<uint64_t>(r % 6u);
+                CHECK(keptPerCb[cbId][r] == expTag);
+            }
+        }
+    }
+
+    // 3. Source-level contract checks on 0022 patch for inline surface vectors,
+    //    batched deferred keeps, direct ivar fast paths, and disown ordering.
+    if (FILE *fp = std::fopen("patches/adreno-metal/0022-cpu-hotpath-own-defer-and-flush-coalesce.patch", "rb")) {
+        std::string patch;
+        char buf[4096];
+        while (size_t n = std::fread(buf, 1, sizeof(buf), fp)) {
+            patch.append(buf, n);
+        }
+        std::fclose(fp);
+        CHECK(patch.find("using TbSurfaceVec=TbMetalSurfaceList<__unsafe_unretained NBTexture *,16u>;") != std::string::npos);
+        CHECK(patch.find("TbSurfaceVec _surfacesVec;") != std::string::npos);
+        CHECK(patch.find("TbSurfaceVec _writtenSurfacesVec;") != std::string::npos);
+        CHECK(patch.find("TbMetalDeferredKeepBatch<16u> _deferredKeeps;") != std::string::npos);
+        CHECK(patch.find("static inline BOOL tbCbNoteSurfaceUse(") != std::string::npos);
+        CHECK(patch.find("static inline void tbCbNoteSurfaceWrite(") != std::string::npos);
+        CHECK(patch.find("static inline void tbCbFlushDeferredKeepsToBatch(") != std::string::npos);
+        CHECK(patch.find("static inline void tbCbFlushDeferredKeeps(") != std::string::npos);
+        CHECK(patch.find("_ownedRefs.reserve(32u);") != std::string::npos);
+        CHECK(patch.find("std::unordered_map<TbHeldImportKey,HeldImport,TbHeldImportKeyHash>") != std::string::npos);
+        CHECK(patch.find("static inline size_t tbCachedPageSize()") != std::string::npos);
+        CHECK(patch.find("nmb_texture_describe(handle,&texture->_descriptor);") != std::string::npos);
+        // Verify disown clears _deferredKeeps, _surfacesVec, and _writtenSurfacesVec strictly BEFORE _ownedRefs.clear()!
+        const size_t posDisown = patch.find("+ _deferredKeeps.clear();\n+ _surfacesVec.clear();\n+ _writtenSurfacesVec.clear();");
+        CHECK(posDisown != std::string::npos);
+        const size_t posOwnedClear = patch.find("_ownedRefs.clear();", posDisown);
+        CHECK(posOwnedClear != std::string::npos && posOwnedClear > posDisown);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1674,6 +3032,14 @@ int main() {
     testLazyDynamicInputAttachments();
     testRpCostLocalBatching();
     testCrossThreadBatchHandoffLifecycle();
-    std::printf("test_metal_hot_path: PASS (%d checks across 13 suites)\n", gChecks);
+    testScheduledHandlerFastPath();
+    testCallerClassifyCache();
+    testDeviceAnswerFlatSelAndSeenFormatCaches();
+    testTexDescCapCache();
+    testSurfaceUseDedup();
+    testDirectSubmitSignalWakeupAndContract();
+    testSurfaceListAndDedup();
+    testDeferredKeepBatchAndContract();
+    std::printf("test_metal_hot_path: PASS (%d checks across 21 suites)\n", gChecks.load(std::memory_order_relaxed));
     return 0;
 }

@@ -63,7 +63,7 @@ CB-correlated METAL_WUS_WAIT (4) via KMD 0x7104.
    uint8_t *dst=slot+rounded(sizeof(Header));
    memcpy(dst,src,len);
    return dst;
-@@ -3819,27 +3825,37 @@
+@@ -3819,26 +3825,49 @@
    static_assert(alignof(Closure)<=kAlign,"an encoder call's closure is aligned beyond its batch's slots");
    const size_t need=rounded(sizeof(Header))+rounded(sizeof(Closure));
    uint8_t *slot=allocRaw(need);
@@ -81,7 +81,19 @@ CB-correlated METAL_WUS_WAIT (4) via KMD 0x7104.
   // Each call in the order added, each destroyed once it ran; pinned owners released once at batch end.
   void run() {
 +  const bool perfOn=__builtin_expect(gTbMetalPerf.isEnabled(),0);
-+  if(__builtin_expect(perfOn,0))tTbMetalPerfEncAcc.onBatchBegin(tbMetalPerfSampleNow());
++  if(__builtin_expect(perfOn,0)) {
++   uint32_t firstCbId=0u;
++   bool foundFirst=false;
++   for(const Chunk &chunk:chunks) {
++    for(size_t off=0;off<chunk.used;) {
++     const Header &h=*reinterpret_cast<const Header *>(chunk.bytes.get()+off);
++     if(h.run){firstCbId=h.perfCbId;foundFirst=true;break;}
++     off+=h.size;
++    }
++    if(foundFirst)break;
++   }
++   tTbMetalPerfEncAcc.onBatchBegin(tbMetalPerfSampleNow(),firstCbId);
++  }
    for(Chunk &chunk:chunks) {
     for(size_t offset=0;offset<chunk.used;) {
      const Header &header=*reinterpret_cast<const Header *>(chunk.bytes.get()+offset);
@@ -97,14 +109,14 @@ CB-correlated METAL_WUS_WAIT (4) via KMD 0x7104.
    }
    at=0;count=0;
    lastPinned=nil;
-+  if(__builtin_expect(perfOn,0) && tTbMetalPerfEncAcc.activeOwnerCbId()!=0u)
-+   tTbMetalPerfEncAcc.switchOwner(0u,tbMetalPerfSampleNow());
++  if(__builtin_expect(perfOn,0)) {
++   if(tTbMetalPerfEncAcc.activeOwnerCbId()!=0u)tTbMetalPerfEncAcc.onBatchEnd(tbMetalPerfSampleNow());
++   else tTbMetalPerfEncAcc.onBatchEndUnassigned();
++  }
    if(!pinned.empty())pinned.clear();
-+  if(__builtin_expect(perfOn,0))tTbMetalPerfEncAcc.onBatchEnd(tbMetalPerfSampleNow());
   }
  };
- 
-@@ -4072,6 +4088,24 @@
+@@ -4072,6 +4101,24 @@
    enc->_rotDeferred->add(std::forward<F>(work));
    return;
   }
@@ -129,7 +141,7 @@ CB-correlated METAL_WUS_WAIT (4) via KMD 0x7104.
   encodeLater(std::forward<F>(work),label,line,command);
  }
  template<class F>
-@@ -4089,12 +4123,16 @@
+@@ -4089,12 +4136,16 @@
    __strong id strongOwner=owner;
    using Closure=std::decay_t<F>;
    Closure fn(std::forward<F>(work));
@@ -147,15 +159,15 @@ CB-correlated METAL_WUS_WAIT (4) via KMD 0x7104.
   if(b->count>=kEncodeBatchAutoFlush)encodeFlush();
  }
  static inline void encCheck(__unsafe_unretained NBEncoder *enc,bool ok,const char *what) {
-@@ -4304,6 +4342,7 @@
+@@ -4304,6 +4355,7 @@
  }
  - (void)endEncoding {
   MetalTimeScope mtlScope;
-+ TbMetalPerfEndEncoderScope tbPerfEndEnc(_commandBuffer?&_commandBuffer->perfTiming:nullptr,tbMetalPerfSampleNow);
++ TbMetalPerfEndEncoderScope tbPerfEndEnc(_commandBuffer?&_commandBuffer->perfTiming:nullptr,tbMetalPerfSampleWallNow,true);
   if(__builtin_expect(_dumpEntries.count!=0,0)) {
    NSString *lbl=self.label;
    if(lbl.length)for(NSMutableDictionary *entry in _dumpEntries)entry[@"encoder"]=lbl;
-@@ -4314,6 +4353,7 @@
+@@ -4314,6 +4366,7 @@
                             (unsigned long)([run[2] unsignedIntegerValue]+[run[3] unsignedIntegerValue]-1),run[0],run[1]]);
   __unsafe_unretained NBEncoder *enc=self;
   encodeLaterPinned(enc,[enc]{
@@ -163,7 +175,7 @@ CB-correlated METAL_WUS_WAIT (4) via KMD 0x7104.
    NmbEncoder *handle=enc->_handle;enc->_handle=nullptr;
    if(!handle){[enc->_commandBuffer refuse:@"endEncoding twice"];return;}
    if(__builtin_expect(!nmb_encoder_end(handle),0)){[enc check:false what:"endEncoding"];return;}
-@@ -4506,6 +4546,7 @@
+@@ -4506,6 +4559,7 @@
     b->pin(self);
     const void *copied=b->allocData(bytes,length);
     __unsafe_unretained NBEncoder *enc=self;
@@ -171,7 +183,7 @@ CB-correlated METAL_WUS_WAIT (4) via KMD 0x7104.
     b->add([enc,stage,copied,length,idx]{
      encCheck(enc,nmb_encoder_set_bytes(enc->_handle,stage,copied,length,idx),"setBytes");
     });
-@@ -4588,6 +4629,7 @@
+@@ -4588,6 +4642,7 @@
   const std::array<uint64_t,3> s={size.width,size.height,size.depth},g={group.width,group.height,group.depth};
   __unsafe_unretained NBEncoder *enc=self;
   encodeLaterPinned(enc,[enc,s,g,threads]{
@@ -179,7 +191,7 @@ CB-correlated METAL_WUS_WAIT (4) via KMD 0x7104.
    encCheck(enc,nmb_compute_dispatch(enc->_handle,s.data(),g.data(),threads),"dispatch");
   },__func__,__LINE__,diagOn()?encodeCommandOf(self):0);
  }
-@@ -4601,6 +4643,7 @@
+@@ -4601,6 +4656,7 @@
   __unsafe_unretained NBEncoder *enc=self;
   NmbBuffer *bHandle=((NBBuffer *)buffer).handle;
   encodeLaterPinned(enc,[enc,bHandle,offset,g]{
@@ -187,7 +199,7 @@ CB-correlated METAL_WUS_WAIT (4) via KMD 0x7104.
    encCheck(enc,nmb_compute_dispatch_indirect(enc->_handle,bHandle,offset,g.data()),"indirect dispatch");
   },__func__,__LINE__,diagOn()?encodeCommandOf(self):0);
  }
-@@ -4706,7 +4749,9 @@
+@@ -4706,7 +4762,9 @@
   NmbCommandBuffer *cbHandle=cb.handle;
   NmbRenderPassDescriptor passCopy=_rotPass;
   NBRenderEncoder *enc=self;
@@ -197,7 +209,7 @@ CB-correlated METAL_WUS_WAIT (4) via KMD 0x7104.
    NmbEncoder *h=nmb_render_encoder_new(cbHandle,&passCopy);
    if(!h)[cb refuse:[NSString stringWithFormat:@"renderCommandEncoder: %@",lastError()]];
    enc->_handle=h;
-@@ -5695,7 +5740,7 @@
+@@ -5695,7 +5753,7 @@
  - (void)setResponsibleTaskIDs:(const void *)ids count:(NSUInteger)count {(void)ids;(void)count;}
  - (instancetype)init {
   if((self=[super init])){_schedulingDelivered=false;_tbWriteFlags.store(kTbWriteNone,std::memory_order_relaxed);_scheduledHandlers=[NSMutableArray array];_completedHandlers=[NSMutableArray array];_surfaces=[NSMutableSet set];_writtenSurfaces=[NSMutableSet set];_resourceOwners=[NSMutableSet set];_handlers=dispatch_group_create();_schedulingHandlers=dispatch_group_create();_externalSyncGroup=dispatch_group_create();}
@@ -206,11 +218,11 @@ CB-correlated METAL_WUS_WAIT (4) via KMD 0x7104.
   if(self && cpuProfOn()) {
    _cpuProf.active=true;
    _cpuProf.callerStartNs=cpuProfNowNs();
-@@ -5842,10 +5887,12 @@
+@@ -5842,10 +5900,12 @@
  // fail on the null handle and the buffer completes with an error. RenderBox caches the encoder's IMPs with methodForSelector:, and on
  // nil it called address 0 (i568: WidgetRenderer_Default crashed eight launches running, then hit its open cap and lost the device).
  - (id)encoder:(NBEncoder *)encoder make:(NmbEncoder *(^)(void))make what:(NSString *)what {
-+ TbMetalPerfMakeEncoderScope tbPerfMakeEnc(gTbMetalPerf,&perfTiming,tbMetalPerfSampleNow);
++ TbMetalPerfMakeEncoderScope tbPerfMakeEnc(gTbMetalPerf,&perfTiming,tbMetalPerfSampleNow,tbMetalPerfSampleWallNow);
   if(self.committed){[self refuse:[what stringByAppendingString:@" after commit"]];return nil;}
   encoder.commandBuffer=self;
   make=[make copy];   // the caller's block literal is on its stack; the encoding thread calls it later
@@ -220,7 +232,7 @@ CB-correlated METAL_WUS_WAIT (4) via KMD 0x7104.
          if(!handle)[self refuse:[NSString stringWithFormat:@"%@: %@",what,lastError()]];
          encoder.handle=handle);
   if([encoder isKindOfClass:[NBComputeEncoder class]])_dumpKernels++;
-@@ -5853,6 +5900,7 @@
+@@ -5853,6 +5913,7 @@
    if(!_dumpTargets)_dumpTargets=[NSMutableArray array];
    [_dumpTargets addObjectsFromArray:_dumpPending];encoder.dumpEntries=_dumpPending;_dumpPending=nil;
   }
@@ -228,15 +240,15 @@ CB-correlated METAL_WUS_WAIT (4) via KMD 0x7104.
   return encoder;
  }
  - (id<MTLComputeCommandEncoder>)computeCommandEncoder {
-@@ -5878,6 +5926,7 @@
+@@ -5878,6 +5939,7 @@
  }
  - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d {
   MetalTimeScope mtlScope;
-+ TbMetalPerfMakeEncoderScope tbPerfMakeEnc(gTbMetalPerf,&perfTiming,tbMetalPerfSampleNow);
++ TbMetalPerfMakeEncoderScope tbPerfMakeEnc(gTbMetalPerf,&perfTiming,tbMetalPerfSampleNow,tbMetalPerfSampleWallNow);
   NmbRenderPassDescriptor pass={};
   std::vector<SingleSampleCopy> resolveCopies;
   _dumpPasses++;
-@@ -6136,6 +6185,7 @@
+@@ -6136,6 +6198,7 @@
   encoder.commandBuffer=self;
   if(!resolveCopies.empty())encoder->_resolveCopies=new std::vector<SingleSampleCopy>(std::move(resolveCopies));
   if(rotTex)encoder->_rotTrackTelemetry=true;
@@ -244,7 +256,7 @@ CB-correlated METAL_WUS_WAIT (4) via KMD 0x7104.
   if(rotDeferNow) {
    encoder->_rotPending=true;
    encoder->_rotDeferred=new TbRotDeferredQueue;
-@@ -6157,14 +6207,18 @@
+@@ -6157,14 +6220,18 @@
    const NmbRenderPassDescriptor *passCopy=(const NmbRenderPassDescriptor *)b->allocData(&pass,sizeof pass);
    __unsafe_unretained NBCommandBuffer *cb=self;
    __unsafe_unretained NBRenderEncoder *enc=encoder;
@@ -265,7 +277,7 @@ CB-correlated METAL_WUS_WAIT (4) via KMD 0x7104.
           if(!eh)[self refuse:[NSString stringWithFormat:@"renderCommandEncoder: %@",lastError()]];
           encoder->_handle=eh);
   }
-@@ -6187,6 +6241,7 @@
+@@ -6187,6 +6254,7 @@
   }
   encoder.passKey=(t0?(uint64_t)t0.pixelFormat:0)|(color0Load<<16)|
    (uint64_t)([(id)t0 isKindOfClass:[NBTexture class]] && ((NBTexture *)t0).surface?1:0)<<18|big<<19;
@@ -273,17 +285,20 @@ CB-correlated METAL_WUS_WAIT (4) via KMD 0x7104.
   return (id<MTLRenderCommandEncoder>)encoder;
  }
  - (void)addScheduledHandler:(MTLCommandBufferHandler)block {
-@@ -6385,6 +6440,9 @@
+@@ -6385,6 +6453,12 @@
  - (void)commit {
   MetalTimeScope mtlScope;
   if(self.committed){NBLOG(@"native-metal: commit twice");return;}
 + const bool perfOn=__builtin_expect(gTbMetalPerf.checkEnabledOrReprobe(mach_absolute_time),0);
 + const uint64_t perfCommitTs=perfOn?mach_absolute_time():0ull;
-+ const TbMetalPerfClockSample perfCommitSample=perfOn?tbMetalPerfSampleNow():TbMetalPerfClockSample{};
++ const bool perfNeedCommitCpu=perfOn && !perfTiming.hasCbCpuAnchor;
++ const TbMetalPerfClockSample perfCommitSample=perfOn
++     ? (perfNeedCommitCpu ? tbMetalPerfSampleNow() : tbMetalPerfSampleWallNow())
++     : TbMetalPerfClockSample{};
   self.committed=YES;
   self.committedUs=nowUs();
   if(__builtin_expect(traceWanted(),0)){commitCpu=threadCpuUs();commitTid=threadIdLow();}
-@@ -6395,6 +6453,17 @@
+@@ -6395,6 +6469,17 @@
    CommitRecord &r=gCommitRing[index%32];
    r={};r.index=index;r.committedUs=self.committedUs;r.ageUs=self.committedUs-createdUs;r.work=encodedWork;
   }
@@ -295,13 +310,13 @@ CB-correlated METAL_WUS_WAIT (4) via KMD 0x7104.
 +    if(sid!=0u){writtenSid=sid;break;}
 +   }
 +  }
-+  perfTiming.onCommitEnter(perfCommitTs,perfCommitSample,
-+                           tbMetalPerfPackCommitArg1(writtenSid,self.hasPresents!=NO,self.nativePresentation!=NO));
++  perfTiming.onCommitEnterCbLevel(perfCommitTs,perfCommitSample,perfNeedCommitCpu,
++                                  tbMetalPerfPackCommitArg1(writtenSid,self.hasPresents!=NO,self.nativePresentation!=NO));
 + }
   dispatch_group_enter(_handlers);
   dispatch_group_enter(_schedulingHandlers);
   dispatch_group_enter(_externalSyncGroup);
-@@ -6454,6 +6523,8 @@
+@@ -6454,6 +6539,8 @@
    }
    for(IOSurfaceRef old : seedSurfaces){CFRelease(old);}
   }
@@ -310,7 +325,7 @@ CB-correlated METAL_WUS_WAIT (4) via KMD 0x7104.
   ENCODE([self submit]);
   encodeFlush();
   // Bounded 2 ms GPU wait on camera client IOSurface writers so camera frames finish
-@@ -6482,10 +6553,20 @@
+@@ -6482,10 +6569,20 @@
     ++gWallpaperParked;
     // gInFlight and the runtime queue lease retain this pending command and its
     // resources. No GPU commit, scheduled callback or completed callback is made.
@@ -331,7 +346,7 @@ CB-correlated METAL_WUS_WAIT (4) via KMD 0x7104.
   if(self.nativePresentation && !self.encodeFailure && !nmb_command_buffer_native_presentation(_handle))
    [self refuse:[@"native presentation: " stringByAppendingString:lastError()]];
   if(!self.encodeFailure) {
-@@ -6546,6 +6627,25 @@
+@@ -6546,6 +6643,25 @@
       nmb_command_buffer_on_scheduled(_handle,scheduled,context) && nmb_command_buffer_commit(_handle)) {
     frontStage(traceNumber,self.commitIndex,7);
     self.submitted=YES;
@@ -357,7 +372,7 @@ CB-correlated METAL_WUS_WAIT (4) via KMD 0x7104.
     if(!isRenderServer() && self.hasPresents && tbPresentKickOn()) {
      gTbPresentKicks.fetch_add(1,std::memory_order_relaxed);
      NBCommandBuffer *strongSelf=self;
-@@ -6565,6 +6665,8 @@
+@@ -6565,6 +6681,8 @@
    [self refuse:[@"commit: " stringByAppendingString:lastError()]];
   }
   self.failedLocally=YES;gCommitFailures++;
@@ -366,7 +381,7 @@ CB-correlated METAL_WUS_WAIT (4) via KMD 0x7104.
   self.submitted=YES;
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT,0),^{[self finish];});
  }
-@@ -6599,6 +6701,8 @@
+@@ -6599,6 +6717,8 @@
  - (void)waitUntilScheduledRaw {
   if(!self.committed)return;
   encodeDrain();
@@ -375,7 +390,7 @@ CB-correlated METAL_WUS_WAIT (4) via KMD 0x7104.
   const uint64_t began=nowUs();
   if(!self.failedLocally && !nmb_command_buffer_wait_scheduled(_handle)){
    NBLOG(@"native-metal: waitUntilScheduled refused: %@",lastError());return;
-@@ -6606,6 +6710,15 @@
+@@ -6606,6 +6726,15 @@
   const bool trace=__builtin_expect(traceWanted(),0);
   const uint32_t cpuStart=trace?threadCpuUs():0;
   dispatch_group_wait(_schedulingHandlers,DISPATCH_TIME_FOREVER);
@@ -391,7 +406,7 @@ CB-correlated METAL_WUS_WAIT (4) via KMD 0x7104.
   if(trace) {
    TraceRec rec={};rec.type=3;rec.t0=began;rec.t1=nowUs();rec.tid=threadIdLow();rec.a=(uint32_t)(uintptr_t)__builtin_return_address(0);
    rec.cpu0=cpuStart;rec.cpu1=threadCpuUs();traceNote(rec.tid);tracePush(rec);
-@@ -6624,6 +6737,8 @@
+@@ -6624,6 +6753,8 @@
   wusIn.hasNativePresentation=(self.nativePresentation!=NO);
   wusIn.writeFlags=_tbWriteFlags.load(std::memory_order_acquire);
   const TbMetalWusDecision dec=tbMetalDecideWusSync(wusIn);
@@ -400,7 +415,7 @@ CB-correlated METAL_WUS_WAIT (4) via KMD 0x7104.
   const uint64_t began=nowUs();
   const bool trace=__builtin_expect(traceWanted(),0);
   const bool diag=__builtin_expect(diagOn(),0);
-@@ -6635,6 +6750,15 @@
+@@ -6635,6 +6766,15 @@
    const uint32_t cpuStart=trace?threadCpuUs():0;
    dispatch_group_wait(_schedulingHandlers,DISPATCH_TIME_FOREVER);
    dispatch_group_wait(_externalSyncGroup,DISPATCH_TIME_FOREVER);
@@ -416,7 +431,7 @@ CB-correlated METAL_WUS_WAIT (4) via KMD 0x7104.
    const uint64_t ended=(trace || diag)?nowUs():0;
    if(trace) {
     TraceRec rec={};rec.type=3;rec.t0=began;rec.t1=ended;rec.tid=threadIdLow();rec.a=(uint32_t)(uintptr_t)__builtin_return_address(0);
-@@ -6657,6 +6781,15 @@
+@@ -6657,6 +6797,15 @@
     NBLOG(@"native-metal: waitUntilScheduled(surface) wait refused: %@",lastError());
    gTbWusUpgrades.fetch_add(1,std::memory_order_relaxed);
   }
@@ -432,7 +447,7 @@ CB-correlated METAL_WUS_WAIT (4) via KMD 0x7104.
   const uint64_t ended=(trace || diag)?nowUs():0;
   if(trace) {
    TraceRec rec={};rec.type=3;rec.t0=began;rec.t1=ended;rec.tid=threadIdLow();rec.a=(uint32_t)(uintptr_t)__builtin_return_address(0);
-@@ -8381,6 +8514,11 @@
+@@ -8381,6 +8530,11 @@
      auto setSubmit=(void (*)(uint64_t))dlsym(h,"tu_darwin_phase1_set_submit_seq");
      if(setTag || setSubmit) nmb_device_set_phase1_turnip_hooks(gDevice,setTag,setSubmit);
     }

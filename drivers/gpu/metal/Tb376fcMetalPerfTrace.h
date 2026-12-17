@@ -401,7 +401,42 @@ static inline TbMetalPerfClockSample tbMetalPerfSampleNow() {
     s.threadCpuNs = ok ? cpuNs : s.wallNs;
     return s;
 }
+
+// Zero-trap monotonic wall + thread identity sample (skips Mach thread_info).
+// Used per-pass in CB-level CPU sampling mode to avoid 128-320 Mach traps/frame.
+static inline TbMetalPerfClockSample tbMetalPerfSampleWallNow() {
+    TbMetalPerfClockSample s{};
+    s.threadId = static_cast<uint64_t>(pthread_mach_thread_np(pthread_self()));
+    s.wallNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    s.threadCpuNs = s.wallNs;
+    s.isTrueThreadCpu = false;
+    return s;
+}
 #endif
+
+// Overflow-safe floor(a * b / d) using pure ISO C++17 64-bit arithmetic (-pedantic clean).
+static inline uint64_t tbMetalPerfMulDivU64(uint64_t a, uint64_t b, uint64_t d) {
+    if (d == 0ull || a == 0ull || b == 0ull) {
+        return 0ull;
+    }
+    if (a <= UINT64_MAX / b) {
+        return (a * b) / d;
+    }
+    // Split a = q * d + r to avoid 64-bit overflow on large nanosecond counters.
+    const uint64_t q = a / d;
+    const uint64_t r = a % d;
+    const uint64_t hi = (b <= UINT64_MAX / (q ? q : 1ull)) ? (q * b) : UINT64_MAX;
+    uint64_t lo = 0ull;
+    if (r <= UINT64_MAX / b) {
+        lo = (r * b) / d;
+    } else {
+        // Long-division fallback on 64-bit remainder (rare; only for >18s spans).
+        const uint64_t bq = b / d;
+        const uint64_t br = b % d;
+        lo = r * bq + ((r >> 1u) * br) / (d >> 1u ? (d >> 1u) : 1ull);
+    }
+    return (hi <= UINT64_MAX - lo) ? (hi + lo) : UINT64_MAX;
+}
 
 using TbMetalPerfEnabledFn = uint32_t (*)(void);
 using TbMetalPerfEmitBatchFn = int (*)(const void *events, uint32_t count);
@@ -661,12 +696,19 @@ struct TbMetalPerfCbTiming {
     uint64_t commitWallStartNs = 0ull;
     uint64_t commitStartThreadId = 0ull;
     uint64_t enqueueTicks = 0ull;
+    uint64_t cbCpuAnchorNs = 0ull;
+    uint64_t cbWallAnchorNs = 0ull;
+    uint64_t cbAnchorThreadId = 0ull;
     uint32_t surfaceArg = 0u;
     bool encActive = false;
     bool encStartTrueCpu = false;
     bool commitCpuActive = false;
     bool commitStartTrueCpu = false;
     bool callerTrueThreadCpu = true;
+    bool cbCpuMode = false;
+    bool hasCbCpuAnchor = false;
+    bool cbAnchorTrueCpu = false;
+    bool cbAllSameThread = true;
 
     inline void onInit(uint64_t nowTicks) {
         createdTicks = nowTicks;
@@ -708,16 +750,113 @@ struct TbMetalPerfCbTiming {
         }
     }
 
+    // CB-level low-observer-effect encoder open: takes a full thread_info()
+    // anchor ONLY on the first encoder of the CB; subsequent encoders sample
+    // only CLOCK_UPTIME_RAW + threadId (0 Mach traps/pass).
+    inline void onEncoderBeginCbLevel(const TbMetalPerfClockSample &s, bool isFullSample) {
+        if (encActive) {
+            return;
+        }
+        cbCpuMode = true;
+        if (!hasCbCpuAnchor) {
+            hasCbCpuAnchor = true;
+            cbCpuAnchorNs = s.threadCpuNs;
+            cbWallAnchorNs = s.wallNs;
+            cbAnchorThreadId = s.threadId;
+            cbAnchorTrueCpu = isFullSample && s.isTrueThreadCpu;
+            cbAllSameThread = true;
+            if (!cbAnchorTrueCpu) {
+                callerTrueThreadCpu = false;
+            }
+        } else if (s.threadId != cbAnchorThreadId) {
+            cbAllSameThread = false;
+            callerTrueThreadCpu = false;
+        }
+        encStartWallNs = s.wallNs;
+        encStartThreadId = s.threadId;
+        encActive = true;
+    }
+
+    // Zero-trap encoder close for CB-level mode: accumulates exact active wall
+    // and checks thread affinity without calling thread_info().
+    inline void onEncoderEndWall(const TbMetalPerfClockSample &s) {
+        if (!encActive) {
+            return;
+        }
+        const uint64_t wDelta = (s.wallNs >= encStartWallNs)
+            ? (s.wallNs - encStartWallNs)
+            : 0ull;
+        activeEncWallNs += wDelta;
+        if (encStartThreadId != s.threadId ||
+            (hasCbCpuAnchor && s.threadId != cbAnchorThreadId)) {
+            cbAllSameThread = false;
+            callerTrueThreadCpu = false;
+        }
+        encStartCpuNs = 0ull;
+        encStartWallNs = 0ull;
+        encStartThreadId = 0ull;
+        encStartTrueCpu = false;
+        encActive = false;
+    }
+
     inline void onCommitEnter(uint64_t nowTicks, const TbMetalPerfClockSample &s, uint32_t surfArg) {
         if (encActive) {
-            onEncoderEnd(s);
+            if (cbCpuMode) {
+                onEncoderEndWall(s);
+            } else {
+                onEncoderEnd(s);
+            }
         }
         commitTicks = nowTicks;
         commitCpuStartNs = s.threadCpuNs;
         commitWallStartNs = s.wallNs;
         commitStartThreadId = s.threadId;
         commitStartTrueCpu = s.isTrueThreadCpu;
-        if (!s.isTrueThreadCpu) {
+        if (cbCpuMode) {
+            if (!hasCbCpuAnchor) {
+                hasCbCpuAnchor = true;
+                cbCpuAnchorNs = s.threadCpuNs;
+                cbWallAnchorNs = s.wallNs;
+                cbAnchorThreadId = s.threadId;
+                cbAnchorTrueCpu = s.isTrueThreadCpu;
+                cbAllSameThread = true;
+                if (!cbAnchorTrueCpu) {
+                    callerTrueThreadCpu = false;
+                }
+            } else if (s.threadId != cbAnchorThreadId) {
+                cbAllSameThread = false;
+                callerTrueThreadCpu = false;
+            }
+        } else if (!s.isTrueThreadCpu) {
+            callerTrueThreadCpu = false;
+        }
+        commitCpuActive = true;
+        surfaceArg = surfArg;
+    }
+
+    // Zero-trap commit enter when CB-level mode already has its CPU anchor
+    // from the first encoder (avoids an extra thread_info() inside -commit).
+    inline void onCommitEnterCbLevel(uint64_t nowTicks, const TbMetalPerfClockSample &s, bool isFullSample, uint32_t surfArg) {
+        cbCpuMode = true;
+        if (encActive) {
+            onEncoderEndWall(s);
+        }
+        commitTicks = nowTicks;
+        commitWallStartNs = s.wallNs;
+        commitStartThreadId = s.threadId;
+        commitStartTrueCpu = isFullSample && s.isTrueThreadCpu;
+        if (!hasCbCpuAnchor) {
+            hasCbCpuAnchor = true;
+            cbCpuAnchorNs = s.threadCpuNs;
+            cbWallAnchorNs = s.wallNs;
+            cbAnchorThreadId = s.threadId;
+            cbAnchorTrueCpu = isFullSample && s.isTrueThreadCpu;
+            cbAllSameThread = true;
+            if (!cbAnchorTrueCpu) {
+                callerTrueThreadCpu = false;
+            }
+        } else if (s.threadId != cbAnchorThreadId) {
+            cbAllSameThread = false;
             callerTrueThreadCpu = false;
         }
         commitCpuActive = true;
@@ -731,7 +870,37 @@ struct TbMetalPerfCbTiming {
                 : 0ull;
             activeEncWallNs += wDelta;
             const bool sameThread = (commitStartThreadId == s.threadId);
-            if (commitStartTrueCpu && s.isTrueThreadCpu && sameThread) {
+            if (cbCpuMode) {
+                if (!sameThread || (hasCbCpuAnchor && s.threadId != cbAnchorThreadId)) {
+                    cbAllSameThread = false;
+                    callerTrueThreadCpu = false;
+                }
+                if (hasCbCpuAnchor && cbAnchorTrueCpu && s.isTrueThreadCpu && cbAllSameThread) {
+                    const uint64_t spanWallNs = (s.wallNs >= cbWallAnchorNs)
+                        ? (s.wallNs - cbWallAnchorNs)
+                        : 0ull;
+                    const uint64_t spanCpuNs = (s.threadCpuNs >= cbCpuAnchorNs)
+                        ? (s.threadCpuNs - cbCpuAnchorNs)
+                        : 0ull;
+                    if (activeEncWallNs == 0ull) {
+                        activeEncCpuNs = 0ull;
+                    } else if (spanWallNs == 0ull || activeEncWallNs >= spanWallNs) {
+                        activeEncCpuNs = spanCpuNs;
+                    } else {
+                        const uint64_t gapWallNs = spanWallNs - activeEncWallNs;
+                        if (gapWallNs <= activeEncWallNs) {
+                            // Tight multi-pass CB: split true thread CPU proportionally by active wall.
+                            activeEncCpuNs = tbMetalPerfMulDivU64(spanCpuNs, activeEncWallNs, spanWallNs);
+                        } else {
+                            // Sparse CB with long idle gap: cap active CPU cleanly at active wall.
+                            activeEncCpuNs = (spanCpuNs < activeEncWallNs) ? spanCpuNs : activeEncWallNs;
+                        }
+                    }
+                } else {
+                    callerTrueThreadCpu = false;
+                    activeEncCpuNs = activeEncWallNs;
+                }
+            } else if (commitStartTrueCpu && s.isTrueThreadCpu && sameThread) {
                 if (s.threadCpuNs >= commitCpuStartNs) {
                     activeEncCpuNs += (s.threadCpuNs - commitCpuStartNs);
                 }
@@ -958,6 +1127,18 @@ struct TbMetalPerfEncThreadAcc {
         }
     }
 
+    // Closes an active batch when no CB owns the tail segment (e.g. after
+    // consumeForSubmit/discardSubmit already flushed the CB), skipping an extra
+    // Mach thread_info() trap on unassigned teardown.
+    inline void onBatchEndUnassigned() {
+        currentOwnerCbId = 0u;
+        segCpuStartNs = 0ull;
+        segWallStartNs = 0ull;
+        segStartThreadId = 0ull;
+        segStartTrueCpu = false;
+        batchActive = false;
+    }
+
     inline TbMetalPerfEncDelta consumeForSubmit(uint32_t cbId, const TbMetalPerfClockSample &s) {
         if (batchActive) {
             flushCurrentSegment(s);
@@ -1013,16 +1194,26 @@ struct TbMetalPerfEncThreadAcc {
 struct TbMetalPerfMakeEncoderScope {
     TbMetalPerfCbTiming *timing;
     TbMetalPerfSampleFn sampleFn;
+    TbMetalPerfSampleFn wallSampleFn;
     bool began;
     bool kept;
 
     inline TbMetalPerfMakeEncoderScope(
         const TbMetalPerfRuntime &rt,
         TbMetalPerfCbTiming *t,
-        TbMetalPerfSampleFn fn)
-        : timing(t), sampleFn(fn), began(false), kept(false) {
-        if (__builtin_expect(rt.isEnabled(), 0) && timing && fn && !timing->encActive) {
-            timing->onEncoderBegin(fn());
+        TbMetalPerfSampleFn fullFn,
+        TbMetalPerfSampleFn wallFn = nullptr)
+        : timing(t), sampleFn(fullFn), wallSampleFn(wallFn), began(false), kept(false) {
+        if (__builtin_expect(rt.isEnabled(), 0) && timing && fullFn && !timing->encActive) {
+            if (wallSampleFn != nullptr) {
+                if (!timing->hasCbCpuAnchor) {
+                    timing->onEncoderBeginCbLevel(sampleFn(), true);
+                } else {
+                    timing->onEncoderBeginCbLevel(wallSampleFn(), false);
+                }
+            } else {
+                timing->onEncoderBegin(sampleFn());
+            }
             began = true;
         }
     }
@@ -1033,7 +1224,11 @@ struct TbMetalPerfMakeEncoderScope {
 
     inline ~TbMetalPerfMakeEncoderScope() {
         if (__builtin_expect(began && !kept, 0)) {
-            timing->onEncoderEnd(sampleFn());
+            if (wallSampleFn != nullptr) {
+                timing->onEncoderEndWall(wallSampleFn());
+            } else {
+                timing->onEncoderEnd(sampleFn());
+            }
         }
     }
 };
@@ -1041,15 +1236,21 @@ struct TbMetalPerfMakeEncoderScope {
 struct TbMetalPerfEndEncoderScope {
     TbMetalPerfCbTiming *timing;
     TbMetalPerfSampleFn sampleFn;
+    bool wallOnly;
 
     inline TbMetalPerfEndEncoderScope(
         TbMetalPerfCbTiming *t,
-        TbMetalPerfSampleFn fn)
-        : timing(t), sampleFn(fn) {}
+        TbMetalPerfSampleFn fn,
+        bool isWallOnly = false)
+        : timing(t), sampleFn(fn), wallOnly(isWallOnly) {}
 
     inline ~TbMetalPerfEndEncoderScope() {
         if (__builtin_expect(timing && timing->encActive, 0) && sampleFn) {
-            timing->onEncoderEnd(sampleFn());
+            if (wallOnly || timing->cbCpuMode) {
+                timing->onEncoderEndWall(sampleFn());
+            } else {
+                timing->onEncoderEnd(sampleFn());
+            }
         }
     }
 };

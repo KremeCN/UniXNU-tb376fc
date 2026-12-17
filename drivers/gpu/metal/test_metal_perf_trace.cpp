@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <vector>
 
 #include "Tb376fcPerfTrace.h"
@@ -1218,6 +1219,251 @@ static void testCrossThreadClocksAndWallFallback() {
     }
 }
 
+static TbMetalPerfClockSample gCbClk{};
+static uint32_t gCbFullSampleCalls = 0u;
+static uint32_t gCbWallSampleCalls = 0u;
+
+static TbMetalPerfClockSample cbMockFullSample() {
+    ++gCbFullSampleCalls;
+    return gCbClk;
+}
+
+static TbMetalPerfClockSample cbMockWallSample() {
+    ++gCbWallSampleCalls;
+    TbMetalPerfClockSample s{};
+    s.threadId = gCbClk.threadId;
+    s.wallNs = gCbClk.wallNs;
+    s.threadCpuNs = gCbClk.wallNs;
+    s.isTrueThreadCpu = false;
+    return s;
+}
+
+static uint32_t cbAlwaysFullStatus() { return kTbMetalPerfStatusFullBit; }
+static int cbNoopEmit(const void *, uint32_t n) { return static_cast<int>(n); }
+
+static void testCbLevelPerfSamplingAndBatchOptimization() {
+    constexpr uint64_t kUs = UINT64_C(1000);
+    constexpr uint64_t kMs = UINT64_C(1000000);
+    const uint64_t tBase = UINT64_C(24000000) * UINT64_C(60);
+
+    TbMetalPerfRuntime rt;
+    rt.init(cbAlwaysFullStatus, cbNoopEmit);
+    assert(rt.isEnabled());
+
+    // 1. 64-pass Control Center CB in CB-level mode:
+    //    MUST execute ONLY 2 full thread_info() traps total (1st encoder open + before submit enqueue)
+    //    instead of 130 traps, while accurately separating active wall, proportional CPU, and preempt!
+    {
+        gCbClk = {50 * kMs, 200 * kMs, true, 701ull};
+        gCbFullSampleCalls = 0u;
+        gCbWallSampleCalls = 0u;
+
+        TbMetalPerfCbTiming cb{};
+        cb.onInit(tBase);
+
+        // 64 tight passes: each pass runs 40 us wall (30 us CPU, 10 us preempt),
+        // with 10 us wall (10 us CPU) CA gap between passes.
+        // Active passes: 64 * 40 = 2560 us wall; gaps: 63 * 10 = 630 us wall.
+        for (int p = 0; p < 64; ++p) {
+            {
+                TbMetalPerfMakeEncoderScope mk(rt, &cb, cbMockFullSample, cbMockWallSample);
+                mk.commitEncoder();
+            }
+            gCbClk.wallNs += 40u * kUs;
+            gCbClk.threadCpuNs += 30u * kUs;
+            {
+                TbMetalPerfEndEncoderScope end(&cb, cbMockWallSample, true);
+            }
+            if (p < 63) {
+                gCbClk.wallNs += 10u * kUs;
+                gCbClk.threadCpuNs += 10u * kUs;
+            }
+        }
+        // Commit enter: anchor already exists -> ZERO thread_info() call!
+        const bool needCommitCpu = !cb.hasCbCpuAnchor;
+        assert(!needCommitCpu);
+        cb.onCommitEnterCbLevel(tBase + 3200ull * 24ull, cbMockWallSample(), needCommitCpu, 0x321u);
+        gCbClk.wallNs += 20u * kUs;
+        gCbClk.threadCpuNs += 20u * kUs;
+        // Final trap #2 before submit enqueue!
+        cb.onBeforeSubmitEnqueue(tBase + 3220ull * 24ull, cbMockFullSample());
+
+        assert(gCbFullSampleCalls == 2u);   // 2 traps instead of 130!
+        assert(gCbWallSampleCalls == 128u); // 63 subsequent opens + 64 closes + 1 commit enter
+
+        const TbMetalPerfSplitTiming sp = cb.finalize(
+            tBase + 3300ull * 24ull, tBase + 3500ull * 24ull, 500u * kUs, 600u * kUs, true);
+        // Total active wall = 64 * 40 + 20 = 2580 us; total span wall = 2580 + 630 = 3210 us.
+        // Total span CPU = 64 * 30 + 63 * 10 + 20 = 2570 us.
+        // Proportional active CPU = floor(2570 * 2580 / 3210) = 2065 us; preempt = 2580 - 2065 = 515 us.
+        assert(sp.callerWallActiveUs == 2580u);
+        assert(sp.callerCpuUs == 2065u);
+        assert(sp.callerPreemptOrWaitUs == 515u);
+        assert(sp.isTrueThreadCpu);
+    }
+
+    // 2. Sparse CB with long idle gap (10 ms sleep between 2 passes, gapWall > activeEncWall):
+    //    caps active CPU cleanly at min(spanCpu, activeEncWall) without diluting CPU by sleep!
+    {
+        gCbClk = {10 * kMs, 100 * kMs, true, 702ull};
+        gCbFullSampleCalls = 0u;
+        gCbWallSampleCalls = 0u;
+
+        TbMetalPerfCbTiming cb{};
+        cb.onInit(tBase);
+        {
+            TbMetalPerfMakeEncoderScope mk(rt, &cb, cbMockFullSample, cbMockWallSample);
+            mk.commitEncoder();
+        }
+        gCbClk.wallNs += 100u * kUs;
+        gCbClk.threadCpuNs += 80u * kUs;
+        {
+            TbMetalPerfEndEncoderScope end(&cb, cbMockWallSample, true);
+        }
+        // 10 ms sleep (0 CPU)
+        gCbClk.wallNs += 10u * kMs;
+        {
+            TbMetalPerfMakeEncoderScope mk(rt, &cb, cbMockFullSample, cbMockWallSample);
+            mk.commitEncoder();
+        }
+        gCbClk.wallNs += 100u * kUs;
+        gCbClk.threadCpuNs += 90u * kUs;
+        {
+            TbMetalPerfEndEncoderScope end(&cb, cbMockWallSample, true);
+        }
+        cb.onCommitEnterCbLevel(tBase + 10200ull * 24ull, cbMockWallSample(), false, 0u);
+        gCbClk.wallNs += 20u * kUs;
+        gCbClk.threadCpuNs += 20u * kUs;
+        cb.onBeforeSubmitEnqueue(tBase + 10220ull * 24ull, cbMockFullSample());
+
+        assert(gCbFullSampleCalls == 2u);
+        const TbMetalPerfSplitTiming sp = cb.finalize(tBase + 10300ull * 24ull, tBase + 10400ull * 24ull, 50u * kUs, 50u * kUs, true);
+        // activeEncWall = 220 us, spanCpu = 190 us < 220 us -> callerCpuUs = 190 us, preempt = 30 us!
+        assert(sp.callerWallActiveUs == 220u);
+        assert(sp.callerCpuUs == 190u);
+        assert(sp.callerPreemptOrWaitUs == 30u);
+        assert(sp.isTrueThreadCpu);
+    }
+
+    // 3. Zero-encoder CB (empty/present-only): takes full sample at commit enter + before enqueue (2 traps).
+    {
+        gCbClk = {20 * kMs, 300 * kMs, true, 703ull};
+        gCbFullSampleCalls = 0u;
+        gCbWallSampleCalls = 0u;
+        TbMetalPerfCbTiming cb{};
+        cb.onInit(tBase);
+        const bool needCommitCpu = !cb.hasCbCpuAnchor;
+        assert(needCommitCpu);
+        cb.onCommitEnterCbLevel(tBase + 100ull * 24ull, cbMockFullSample(), needCommitCpu, 0x44u);
+        gCbClk.wallNs += 60u * kUs;
+        gCbClk.threadCpuNs += 45u * kUs;
+        cb.onBeforeSubmitEnqueue(tBase + 160ull * 24ull, cbMockFullSample());
+
+        assert(gCbFullSampleCalls == 2u);
+        assert(gCbWallSampleCalls == 0u);
+        const TbMetalPerfSplitTiming sp = cb.finalize(tBase + 200ull * 24ull, tBase + 250ull * 24ull, 30u * kUs, 30u * kUs, true);
+        assert(sp.callerWallActiveUs == 60u);
+        assert(sp.callerCpuUs == 45u);
+        assert(sp.callerPreemptOrWaitUs == 15u);
+        assert(sp.isTrueThreadCpu);
+    }
+
+    // 4. Refused encoder (TbMetalPerfMakeEncoderScope destroyed without commitEncoder()):
+    //    cleanly closes encActive via wallSampleFn without extra full thread_info() trap.
+    {
+        gCbClk = {30 * kMs, 400 * kMs, true, 704ull};
+        gCbFullSampleCalls = 0u;
+        gCbWallSampleCalls = 0u;
+        TbMetalPerfCbTiming cb{};
+        cb.onInit(tBase);
+        {
+            TbMetalPerfMakeEncoderScope mk(rt, &cb, cbMockFullSample, cbMockWallSample);
+            gCbClk.wallNs += 15u * kUs;
+            // no commitEncoder() -> destructor closes via cbMockWallSample!
+        }
+        assert(!cb.encActive);
+        assert(gCbFullSampleCalls == 1u);
+        assert(gCbWallSampleCalls == 1u);
+        assert(cb.activeEncWallNs == 15u * kUs);
+    }
+
+    // 5. Cross-thread mismatch OR thread_info failure in CB-level mode -> WALL_CLOCK_FALLBACK.
+    {
+        TbMetalPerfCbTiming cbX{};
+        cbX.onEncoderBeginCbLevel({50 * kMs, 100 * kMs, true, 801ull}, true);
+        cbX.onEncoderEndWall({100 * kMs + 300 * kUs, 100 * kMs + 300 * kUs, false, 802ull}); // migrated thread!
+        cbX.onCommitEnterCbLevel(tBase, {100 * kMs + 310 * kUs, 100 * kMs + 310 * kUs, false, 802ull}, false, 0u);
+        cbX.onBeforeSubmitEnqueue(tBase + 240ull, {999 * kMs, 100 * kMs + 350 * kUs, true, 802ull});
+        const TbMetalPerfSplitTiming spX = cbX.finalize(tBase + 240ull, tBase + 240ull, 100u * kUs, 100u * kUs, true);
+        assert(spX.callerWallActiveUs == 340u);
+        assert(spX.callerCpuUs == 340u);
+        assert(!spX.isTrueThreadCpu);
+
+        TbMetalPerfCbTiming cbFail{};
+        cbFail.onEncoderBeginCbLevel({100 * kMs, 100 * kMs, false, 803ull}, true); // thread_info failed!
+        cbFail.onEncoderEndWall({100 * kMs + 200 * kUs, 100 * kMs + 200 * kUs, false, 803ull});
+        cbFail.onCommitEnterCbLevel(tBase, {100 * kMs + 210 * kUs, 100 * kMs + 210 * kUs, false, 803ull}, false, 0u);
+        cbFail.onBeforeSubmitEnqueue(tBase + 240ull, {100 * kMs + 240 * kUs, 100 * kMs + 240 * kUs, false, 803ull});
+        const TbMetalPerfSplitTiming spF = cbFail.finalize(tBase + 240ull, tBase + 240ull, 100u * kUs, 100u * kUs, true);
+        assert(spF.callerWallActiveUs == 230u && spF.callerCpuUs == 230u && !spF.isTrueThreadCpu);
+    }
+
+    // 6. Overflow-safe tbMetalPerfMulDivU64 on large 64-bit nanosecond spans (>18s).
+    {
+        assert(tbMetalPerfMulDivU64(0ull, 100ull, 10ull) == 0ull);
+        assert(tbMetalPerfMulDivU64(100ull, 0ull, 10ull) == 0ull);
+        assert(tbMetalPerfMulDivU64(100ull, 10ull, 0ull) == 0ull);
+        assert(tbMetalPerfMulDivU64(2570ull, 2580ull, 3210ull) == 2065ull);
+        // Large operands whose raw product exceeds UINT64_MAX (2e10 * 2e10 = 4e20 > 1.84e19):
+        const uint64_t bigA = UINT64_C(20000000000); // 20s in ns
+        const uint64_t bigB = UINT64_C(15000000000); // 15s in ns
+        const uint64_t bigD = UINT64_C(20000000000); // 20s in ns
+        assert(tbMetalPerfMulDivU64(bigA, bigB, bigD) == bigB);
+    }
+
+    // 7. EncodeBatch::run() initialOwnerCbId avoids redundant switchOwner(firstCbId) on closure #0,
+    //    onBatchEnd() BEFORE pinned.clear() excludes teardown with 1 fewer trap (2 vs 3), and
+    //    onBatchEndUnassigned() closes submit-tail batches with 0 extra traps!
+    {
+        TbMetalPerfEncThreadAcc acc{};
+        TbMetalPerfClockSample s = {10 * kMs, 50 * kMs, true, 901ull};
+        acc.onBatchBegin(s, 777u);
+        assert(acc.activeOwnerCbId() == 777u);
+        s.threadCpuNs += 400u * kUs;
+        s.wallNs += 500u * kUs;
+        // Closure #0 has cbId=777 == activeOwnerCbId() -> 0 switchOwner call!
+        // onBatchEnd(s) BEFORE pinned.clear() flushes CB 777 once with no separate switchOwner(0) trap.
+        acc.onBatchEnd(s);
+        assert(!acc.batchActive && acc.activeOwnerCbId() == 0u);
+        // Simulated pinned.clear() runs outside batchActive -> excluded from CB 777 and next CB!
+        s.threadCpuNs += 25u * kUs;
+        s.wallNs += 35u * kUs;
+        acc.onBatchBegin(s, 777u);
+        s.threadCpuNs += 100u * kUs;
+        s.wallNs += 120u * kUs;
+        const TbMetalPerfEncDelta d = acc.consumeForSubmit(777u, s);
+        assert(d.cpuNs == 500u * kUs && d.wallNs == 620u * kUs && d.isTrueThreadCpu);
+        assert(acc.activeOwnerCbId() == 0u);
+        acc.onBatchEndUnassigned();
+        assert(!acc.batchActive && acc.activeOwnerCbId() == 0u);
+        assert(acc.unassignedCpuNs == 0ull && acc.unassignedWallNs == 0ull);
+    }
+
+    // 8. Source-level contract checks on 0019 patch hunks.
+    if (FILE *fp = std::fopen("patches/adreno-metal/0019-perf-trace-userspace-events.patch", "rb")) {
+        std::string patch;
+        char buf[4096];
+        while (size_t n = std::fread(buf, 1, sizeof(buf), fp)) {
+            patch.append(buf, n);
+        }
+        std::fclose(fp);
+        assert(patch.find("tbMetalPerfSampleWallNow") != std::string::npos);
+        assert(patch.find("perfTiming.onCommitEnterCbLevel(") != std::string::npos);
+        assert(patch.find("tTbMetalPerfEncAcc.onBatchBegin(tbMetalPerfSampleNow(),firstCbId);") != std::string::npos);
+        assert(patch.find("tTbMetalPerfEncAcc.onBatchEndUnassigned();") != std::string::npos);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1233,6 +1479,7 @@ int main() {
     testTrueLeanModeAndHeartbeatReprobe();
     testEncodeThreadPerCbAttributionAndEdgeCases();
     testCrossThreadClocksAndWallFallback();
-    std::printf("test_metal_perf_trace: PASS (12 suites, Lean pause/reprobe + per-CB EncodeThread attribution + cross-thread fallback + 0x7104 PRF1 ring verified)\n");
+    testCbLevelPerfSamplingAndBatchOptimization();
+    std::printf("test_metal_perf_trace: PASS (13 suites, CB-level sampling + Lean pause/reprobe + per-CB EncodeThread attribution + cross-thread fallback + 0x7104 PRF1 ring verified)\n");
     return 0;
 }
