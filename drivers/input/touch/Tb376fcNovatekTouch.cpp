@@ -5185,6 +5185,8 @@ void Tb376fcNovatekTouchService::runAutoloopSwipeSuite(uint32_t profile) {
         uint32_t fbcapVisualArg = 0U;
         (void)PE_parse_boot_argn("tb376fc-fbcap", &fbcapVisualArg, sizeof(fbcapVisualArg));
         const bool haveBenchFbCap = (fbcapVisualArg != 0U) ? tb376fc_fbcap_init() : false;
+        const bool isTvTimedFbCap =
+            (haveBenchFbCap && fbcapVisualArg == 2U && profile == TB376FC_BENCH_PROFILE_TODAY_VIEW);
         const uint32_t prefsPre = __atomic_load_n(&tb376fc_prefs_launched, __ATOMIC_ACQUIRE);
         struct BenchCtx {
             Tb376fcNovatekTouchService *self;
@@ -5192,9 +5194,24 @@ void Tb376fcNovatekTouchService::runAutoloopSwipeSuite(uint32_t profile) {
             uint32_t vpW;
             uint32_t vpH;
             bool haveFbCap;
+            uint32_t fbcapMode;
             uint32_t capturedMask;
+            bool inTvReturnLeft;
+            uint32_t tvRlRep;
+            uint32_t tvRlStep;
         };
-        BenchCtx bctx{ this, profile, vpW, vpH, haveBenchFbCap, 0U };
+        BenchCtx bctx{
+            this,
+            profile,
+            vpW,
+            vpH,
+            haveBenchFbCap,
+            isTvTimedFbCap ? 2U : (haveBenchFbCap ? 1U : 0U),
+            0U,
+            false,
+            0U,
+            0U
+        };
         // Ensure panel is awake and Lock Screen is dismissed before running full suite (outside scenario markers).
         if (!isDisplayPanelPowered()) {
             IOLog("[tb376fc-bench] pre_wake_panel profile=%u\n", static_cast<unsigned>(profile));
@@ -5202,7 +5219,8 @@ void Tb376fcNovatekTouchService::runAutoloopSwipeSuite(uint32_t profile) {
             sleepInterruptible(1800U);
         }
         if (profile == TB376FC_BENCH_PROFILE_FULL_SUITE ||
-            profile == TB376FC_BENCH_PROFILE_PURE_SUITE) {
+            profile == TB376FC_BENCH_PROFILE_PURE_SUITE ||
+            isTvTimedFbCap) {
             emitDrag(cx, botY, cx, static_cast<int32_t>(vpH / 3U), 28U, 8U, true);
             sleepInterruptible(1600U);
         }
@@ -5252,6 +5270,29 @@ void Tb376fcNovatekTouchService::runAutoloopSwipeSuite(uint32_t profile) {
                 __atomic_store_n(&gTb376fcEdgeSwipeActive, 0U, __ATOMIC_RELEASE);
             }
             if (c->self->pollActiveLock_) IOLockUnlock(c->self->pollActiveLock_);
+            // Strictly verify-only staggered Today View return_left FBCAP (tb376fc-fbcap=2, profile=12):
+            // 1 synchronous capture per unperturbed rep after releasing pollActiveLock_.
+            if (c->fbcapMode == 2U && c->inTvReturnLeft) {
+                const uint32_t curStep = c->tvRlStep++;
+                uint32_t capTag = 0U;
+                uint32_t bit = 0U;
+                if (c->tvRlRep == 1U && curStep == 5U) {
+                    capTag = 71U; bit = (1U << 1U);  // dx~329 px (+42 ms)
+                } else if (c->tvRlRep == 2U && curStep == 10U) {
+                    capTag = 72U; bit = (1U << 2U);  // dx~659 px (+84 ms)
+                } else if (c->tvRlRep == 3U && curStep == 14U) {
+                    capTag = 73U; bit = (1U << 3U);  // dx~923 px (+117 ms)
+                } else if (c->tvRlRep == 4U && curStep == 21U) {
+                    capTag = 74U; bit = (1U << 4U);  // dx~1385 px (+176 ms)
+                }
+                if (capTag != 0U && (c->capturedMask & bit) == 0U) {
+                    c->capturedMask |= bit;
+                    IOLog("[tb376fc-bench] tv_fbcap rep=%u step=%u x=%u tag=%u\n",
+                          static_cast<unsigned>(c->tvRlRep), static_cast<unsigned>(curStep),
+                          static_cast<unsigned>(contacts[0].x), static_cast<unsigned>(capTag));
+                    (void)tb376fc_fbcap_capture_now(capTag);
+                }
+            }
         };
         bops.sleepMs = [](void *rawCtx, uint32_t ms) {
             BenchCtx *c = static_cast<BenchCtx *>(rawCtx);
@@ -5289,8 +5330,8 @@ void Tb376fcNovatekTouchService::runAutoloopSwipeSuite(uint32_t profile) {
                       c ? static_cast<unsigned>(c->profile) : 0U,
                       static_cast<unsigned>(tb376fc_touch_hid_reports_sent));
             }
-            // Strictly opt-in untimed visual verification (tb376fc-fbcap=1 only; 0 overhead on timed runs).
-            if (c && c->haveFbCap) {
+            // Strictly opt-in untimed visual verification (tb376fc-fbcap=1|2 only; 0 overhead on timed runs).
+            if (c && c->haveFbCap && c->fbcapMode == 1U) {
                 uint32_t capTag = 0U;
                 uint32_t bit = 0U;
                 if (scenarioId == TB376FC_BENCH_SCENARIO_HOME_SWIPE && action == TB376FC_BENCH_MARKER_START) {
@@ -5313,6 +5354,64 @@ void Tb376fcNovatekTouchService::runAutoloopSwipeSuite(uint32_t profile) {
                     c->capturedMask |= bit;
                     (void)tb376fc_fbcap_capture_now(capTag);
                 }
+            } else if (c && c->haveFbCap && c->fbcapMode == 2U &&
+                       scenarioId == TB376FC_BENCH_SCENARIO_TODAY_VIEW) {
+                if (action == TB376FC_BENCH_MARKER_PHASE) {
+                    const uint8_t ph = tb376fcBenchPhaseFromAux(aux);
+                    const uint8_t sub = tb376fcBenchSubstepFromAux(aux);
+                    if (sub == TB376FC_BENCH_SUBSTEP_TODAY_FLICK_DOWN && ph == TB376FC_BENCH_PHASE_INERTIA) {
+                        if (c->tvRlRep == 0U && (c->capturedMask & (1U << 0U)) == 0U) {
+                            c->capturedMask |= (1U << 0U);
+                            uint32_t rem = 120U;
+                            while (rem > 0U && c->self &&
+                                   __atomic_load_n(&c->self->stopping_, __ATOMIC_ACQUIRE) == 0U) {
+                                const uint32_t chunk = (rem > 50U) ? 50U : rem;
+                                IOSleep(chunk);
+                                rem -= chunk;
+                            }
+                            if (c->self && __atomic_load_n(&c->self->stopping_, __ATOMIC_ACQUIRE) == 0U) {
+                                IOLog("[tb376fc-bench] tv_fbcap rep=%u phase=FLICK_DOWN_SETTLED tag=70\n",
+                                      static_cast<unsigned>(c->tvRlRep));
+                                (void)tb376fc_fbcap_capture_now(70U);  // start (Today View settled before RL_DOWN)
+                            }
+                        }
+                    } else if (sub == TB376FC_BENCH_SUBSTEP_TODAY_RETURN_LEFT && ph == TB376FC_BENCH_PHASE_DOWN) {
+                        c->inTvReturnLeft = true;
+                        c->tvRlStep = 0U;
+                    } else if (sub == TB376FC_BENCH_SUBSTEP_TODAY_RETURN_LEFT &&
+                               ph == TB376FC_BENCH_PHASE_TRANSITION) {
+                        c->inTvReturnLeft = false;
+                        if (c->tvRlRep == 5U && (c->capturedMask & (1U << 5U)) == 0U) {
+                            c->capturedMask |= (1U << 5U);
+                            IOLog("[tb376fc-bench] tv_fbcap rep=%u phase=RELEASE tag=75\n",
+                                  static_cast<unsigned>(c->tvRlRep));
+                            (void)tb376fc_fbcap_capture_now(75U);  // release (+293 ms)
+                        } else if (c->tvRlRep == 6U && (c->capturedMask & (1U << 6U)) == 0U) {
+                            c->capturedMask |= (1U << 6U);
+                            uint32_t rem = 170U;
+                            while (rem > 0U && c->self &&
+                                   __atomic_load_n(&c->self->stopping_, __ATOMIC_ACQUIRE) == 0U) {
+                                const uint32_t chunk = (rem > 50U) ? 50U : rem;
+                                IOSleep(chunk);
+                                rem -= chunk;
+                            }
+                            if (c->self && __atomic_load_n(&c->self->stopping_, __ATOMIC_ACQUIRE) == 0U) {
+                                IOLog("[tb376fc-bench] tv_fbcap rep=%u phase=POSTGAP_463MS tag=77\n",
+                                      static_cast<unsigned>(c->tvRlRep));
+                                (void)tb376fc_fbcap_capture_now(77U);  // postgap (+463 ms)
+                            }
+                        }
+                        c->tvRlRep += 1U;
+                    }
+                } else if (action == TB376FC_BENCH_MARKER_END) {
+                    c->inTvReturnLeft = false;
+                    if (c->tvRlRep == 8U && (c->capturedMask & (1U << 7U)) == 0U) {
+                        c->capturedMask |= (1U << 7U);
+                        IOLog("[tb376fc-bench] tv_fbcap rep=%u phase=END_620MS tag=76\n",
+                              static_cast<unsigned>(c->tvRlRep));
+                        (void)tb376fc_fbcap_capture_now(76U);  // end (+620 ms settled)
+                    }
+                }
             }
         };
         bops.nowTicks = [](void *) -> uint64_t {
@@ -5330,7 +5429,30 @@ void Tb376fcNovatekTouchService::runAutoloopSwipeSuite(uint32_t profile) {
         Tb376fcBenchRunStats bstats{};
         const uint64_t tStartMs = nowMs();
         const uint32_t flStart = curFlips();
-        (void)tb376fcBenchRunProfile(&bops, profile, &bstats);
+        if (isTvTimedFbCap && __atomic_load_n(&stopping_, __ATOMIC_ACQUIRE) == 0U) {
+            // Warmup HOME_SWIPE pass (fbcapMode=0 -> 0 captures) matches profile=5 so SpringBoard
+            // widgets and Home Page 0 are 100% hydrated before Today View return_left sampling.
+            Tb376fcBenchRunStats warmStats{};
+            bctx.fbcapMode = 0U;
+            (void)tb376fcBenchRunProfile(&bops, TB376FC_BENCH_PROFILE_HOME_SWIPE, &warmStats);
+            if (__atomic_load_n(&stopping_, __ATOMIC_ACQUIRE) == 0U) {
+                sleepInterruptible(600U);
+            }
+            bctx.fbcapMode = 2U;
+            bctx.inTvReturnLeft = false;
+            bctx.tvRlRep = 0U;
+            bctx.tvRlStep = 0U;
+        }
+        const uint32_t benchPasses = isTvTimedFbCap ? 4U : 1U;
+        for (uint32_t passIdx = 0U;
+             passIdx < benchPasses && __atomic_load_n(&stopping_, __ATOMIC_ACQUIRE) == 0U;
+             ++passIdx) {
+            (void)tb376fcBenchRunProfile(&bops, profile, &bstats);
+            if (passIdx + 1U < benchPasses &&
+                __atomic_load_n(&stopping_, __ATOMIC_ACQUIRE) == 0U) {
+                sleepInterruptible(300U);
+            }
+        }
         if (haveBenchFbCap) {
             const uint32_t fbBytes = tb376fc_fbcap_finalize();
             IOLog("[tb376fc-bench] fbcap_visual_finalized mask=0x%x bytes=%u\n",

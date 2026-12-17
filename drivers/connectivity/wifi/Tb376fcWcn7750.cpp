@@ -2137,6 +2137,7 @@ static bool isWifiSleepScanSuppressedNow(void);
 static bool hasUrgentWifiCtrlCmd(void);
 static void dropStaleBgHwScanReq(void);
 static void setHwScanInFlight(bool active);
+static bool isA11ReadyForE2eUnassocDisconnProbe(uint64_t now_ms, uint64_t *out_ttl_age_ms);
 static void wifiSvcWakeLoop(void);
 static void wifiSvcSleepMs(uint32_t sleepMs);
 
@@ -5144,6 +5145,11 @@ static int runStageW2ScanOnBar(
         const bool wifiStandbyLog =
             (PE_parse_boot_argn("tb376fc-standby-log", &standbyLogArg, sizeof(standbyLogArg)) && standbyLogArg != 0u) ||
             (PE_parse_boot_argn("standby-log", &standbyLogArg, sizeof(standbyLogArg)) && standbyLogArg != 0u);
+        uint32_t e2eProbeArg = 0u;
+        const bool wifiE2eProbe =
+            (PE_parse_boot_argn("tb376fc-e2e-probe", &e2eProbeArg, sizeof(e2eProbeArg)) && e2eProbeArg != 0u);
+        bool e2eDisconnProbeDone = false;
+        uint64_t e2eConnSinceMs = 0ull;
         Tb376fcWifiHbFilter hbFilter;
         tb376fc_wifi_hb_filter_init(&hbFilter);
         Tb376fcWifiPsDataTracker psDataTr;
@@ -5255,6 +5261,39 @@ static int runStageW2ScanOnBar(
                     autoConnectPending = false;
                 } else {
                     nextAutoConnectMs = wifiNowMs() + 6000ull;
+                }
+            }
+
+            if (wifiE2eProbe && !e2eDisconnProbeDone && !wpssFatalSeen && !suppressSleepScan) {
+                if (gWifiAssoc.connected) {
+                    if (e2eConnSinceMs == 0ull) {
+                        e2eConnSinceMs = loopNowMs;
+                    } else if (loopNowMs >= e2eConnSinceMs + 10000ull) {
+                        e2eDisconnProbeDone = true;
+                        gWifiAssoc.bmiss_disconnect_seen = true;
+                        IOLog("[tb376fc-wifi-e2e] inject bmiss_disconnect conn=1 up=%llums\n",
+                              static_cast<unsigned long long>(loopNowMs));
+                    }
+                } else if (!autoConnectPending && getWifiSettingsEnabled() != 0u) {
+                    uint64_t ttlAgeMs = 0ull;
+                    if (isA11ReadyForE2eUnassocDisconnProbe(loopNowMs, &ttlAgeMs)) {
+                        e2eDisconnProbeDone = true;
+                        uint8_t evictBssid[6];
+                        wcnZero(evictBssid, sizeof(evictBssid));
+                        lockStateSpin();
+                        if (gScanTbl.count > 0u) {
+                            wcnCopy(evictBssid, gScanTbl.aps[0].bssid, 6u);
+                        }
+                        unlockStateSpin();
+                        const uint32_t evicted = evictBssidFromScanTbl(evictBssid);
+                        syncScanTblToA11(nullptr, false);
+                        markDisconnectedToA11(false, 4u, evictBssid);
+                        uint8_t linkDown[TB376FC_A11_LINK_CHANGED_BYTES];
+                        tb376fc_wifi_a11_encode_link_changed(1u, -90, -95, 4u, linkDown);
+                        postWifiKevEvent(TB376FC_A11_M_LINK_CHANGED, linkDown, sizeof(linkDown));
+                        IOLog("[tb376fc-wifi-e2e] inject unassoc_evict_disconn evict=%u aps=%u ttl_age_ms=%llu\n",
+                              evicted, gScanTbl.count, static_cast<unsigned long long>(ttlAgeMs));
+                    }
                 }
             }
 
@@ -6157,6 +6196,26 @@ static uint32_t isA11PowerOn(void) {
     const uint32_t p = gA11->power_on;
     IOLockUnlock(gA11StateLock);
     return p;
+}
+static bool isA11ReadyForE2eUnassocDisconnProbe(uint64_t now_ms, uint64_t *out_ttl_age_ms) {
+    if (out_ttl_age_ms) *out_ttl_age_ms = 0ull;
+    if (!gA11 || !gA11StateLock) return false;
+    if (__atomic_load_n(&gHwScanInFlight, __ATOMIC_ACQUIRE) != 0u ||
+        __atomic_load_n(&gPendingHwScanReq, __ATOMIC_ACQUIRE) != 0u) {
+        return false;
+    }
+    bool ready = false;
+    IOLockLock(gA11StateLock);
+    if (gA11->power_on != 0u && gA11->hw_ready != 0u && gA11->ap_count > 1u &&
+        gA11->associated == 0u && gA11->interactive_scan_hint == 0u &&
+        gA11->unassoc_scan_streak >= TB376FC_A11_UNASSOC_INTERACTIVE_STREAK &&
+        gA11->last_hw_scan_ms != 0ull && now_ms >= gA11->last_hw_scan_ms + 5000ull &&
+        (now_ms - gA11->last_hw_scan_ms) < 120000ull) {
+        ready = true;
+        if (out_ttl_age_ms) *out_ttl_age_ms = now_ms - gA11->last_hw_scan_ms;
+    }
+    IOLockUnlock(gA11StateLock);
+    return ready;
 }
 
 static uint64_t wifiNowMs(void) {
