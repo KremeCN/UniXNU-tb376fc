@@ -1,0 +1,543 @@
+Subject: metal2vulkan-runtime: fold full-overwrite heap alias transitions into pass opening barrier
+
+When a render pass unconditionally overwrites every texel and aspect of a
+heap-aliased texture (Clear or DontCare over the full extent of a non-view
+single-mip/single-slice 2D or 2D-MS image, or full color resolve), the prior
+contents of that image are discarded. Fold its VK_IMAGE_LAYOUT_UNDEFINED
+transition straight into the pass's opening barrier on the current command
+buffer segment instead of splitting the segment and queueing a submit-time
+check pre-command buffer, while still recording the write in segment metadata
+so overlapping aliases are marked stale at stage time.
+
+diff --git a/crates/metal2vulkan-runtime/src/alias.rs b/crates/metal2vulkan-runtime/src/alias.rs
+index 99580f4..5e006cb 100644
+--- a/crates/metal2vulkan-runtime/src/alias.rs
++++ b/crates/metal2vulkan-runtime/src/alias.rs
+@@ -145,9 +145,45 @@ impl Places {
+     }
+ }
+ 
++/// Holder for a placement's owning [`HeapId`]; wraps `Option` under `#[cfg(test)]` so pure-CPU
++/// unit tests can exercise [`Marks`] without constructing a Vulkan device.
++struct HeapRef(
++    #[cfg(not(test))] Arc<HeapId>,
++    #[cfg(test)] Option<Arc<HeapId>>,
++);
++
++impl HeapRef {
++    fn new(heap: &Arc<HeapId>) -> Self {
++        #[cfg(not(test))]
++        {
++            Self(Arc::clone(heap))
++        }
++        #[cfg(test)]
++        {
++            Self(Some(Arc::clone(heap)))
++        }
++    }
++
++    #[cfg(test)]
++    fn none() -> Self {
++        Self(None)
++    }
++
++    fn get(&self) -> Option<&Arc<HeapId>> {
++        #[cfg(not(test))]
++        {
++            Some(&self.0)
++        }
++        #[cfg(test)]
++        {
++            self.0.as_ref()
++        }
++    }
++}
++
+ /// A resource's bytes in its heap: a heap texture's or a heap buffer's.
+ pub(crate) struct Placement {
+-    heap: Arc<HeapId>,
++    heap: HeapRef,
+     /// A texture's image; `None` for a buffer.
+     moved: Option<Moved>,
+     /// The placements of its heap whose bytes meet its, a buffer's textures alone, changed under
+@@ -173,7 +209,7 @@ impl Placement {
+         moved: Option<Moved>,
+     ) -> Arc<Placement> {
+         let place = Arc::new(Placement {
+-            heap: Arc::clone(heap),
++            heap: HeapRef::new(heap),
+             moved,
+             links: Mutex::new(Links::default()),
+             linked: AtomicBool::new(false),
+@@ -256,7 +292,9 @@ impl Drop for Placement {
+         let me: *const Placement = self;
+         let texture = self.moved.is_some();
+         let met: Vec<Arc<Placement>> = {
+-            lock(self.heap.places()).of(texture).remove(&self.key());
++            if let Some(heap) = self.heap.get() {
++                lock(heap.places()).of(texture).remove(&self.key());
++            }
+             let links = self.links.get_mut().unwrap_or_else(PoisonError::into_inner);
+             links
+                 .all()
+@@ -264,14 +302,18 @@ impl Drop for Placement {
+                 .collect()
+         };
+         if *self.linked.get_mut() {
+-            self.heap.linked(false);
++            if let Some(heap) = self.heap.get() {
++                heap.linked(false);
++            }
+         }
+         for other in &met {
+             let mut links = lock(&other.links);
+             links.drop_to(me, texture);
+             let linked = links.take_part() || other.owes_move();
+             if other.linked.swap(linked, Relaxed) && !linked {
+-                self.heap.linked(false);
++                if let Some(heap) = self.heap.get() {
++                    heap.linked(false);
++                }
+             }
+         }
+     }
+@@ -306,6 +348,38 @@ struct Mark {
+     read: usize,
+ }
+ 
++/// Inline deduplicated set of `vk::Image` handles that require an `UNDEFINED -> layout`
++/// transition folded into a render pass's opening barrier (zero heap allocation in the common
++/// case).
++#[derive(Default)]
++pub(crate) struct OverwriteMoves {
++    inline: [vk::Image; 16],
++    len: usize,
++    spill: Vec<vk::Image>,
++}
++
++impl OverwriteMoves {
++    pub(crate) fn push(&mut self, image: vk::Image) {
++        if self.contains(image) {
++            return;
++        }
++        if self.len < self.inline.len() {
++            self.inline[self.len] = image;
++            self.len += 1;
++        } else {
++            self.spill.push(image);
++        }
++    }
++
++    pub(crate) fn contains(&self, image: vk::Image) -> bool {
++        self.inline[..self.len].contains(&image) || self.spill.contains(&image)
++    }
++
++    pub(crate) fn len(&self) -> usize {
++        self.len + self.spill.len()
++    }
++}
++
+ /// What a command buffer's commands did to the linked placements they touched, by placement's
+ /// address. Its hasher takes no seed, so a command buffer that touches none makes nothing.
+ #[derive(Default)]
+@@ -385,6 +459,45 @@ impl Marks {
+         }
+         moves
+     }
++
++    /// Like [`used`](Self::used), for render-pass targets and resolves whose pass unconditionally
++    /// overwrites every texel and aspect of their whole underlying `VkImage` (`Clear` or
++    /// `DontCare` over the full texture extent on a non-view image).
++    ///
++    /// Because all prior contents of the image are discarded by the pass, an `Untouched` or
++    /// `Stale` placement does not need a submit-time `part.checks` entry or a segment split after
++    /// an alias's read in the same segment: the caller folds `VK_IMAGE_LAYOUT_UNDEFINED -> layout`
++    /// directly into the pass's opening barrier, while `part.writes` still clears this placement's
++    /// staleness and marks overlapping texture links stale when the segment is staged.
++    pub(crate) fn used_overwrite<'a>(
++        &mut self,
++        places: impl IntoIterator<Item = &'a Arc<Placement>> + Clone,
++        part: &mut Aliased,
++    ) -> OverwriteMoves {
++        let mut moves = OverwriteMoves::default();
++        for place in places.clone() {
++            let Some(moved) = place.moved else {
++                continue;
++            };
++            match self.state(place) {
++                State::Fresh => {}
++                State::Stale | State::Untouched => {
++                    moves.push(moved.image);
++                }
++            }
++        }
++        for place in places {
++            if self.state(place) != State::Fresh {
++                self.mark(place.key(), || Arc::downgrade(place)).state = State::Fresh;
++                for link in lock(&place.links).textures.iter() {
++                    let key = link.place.as_ptr() as usize;
++                    self.mark(key, || link.place.clone()).state = State::Stale;
++                }
++                part.writes.push(Arc::clone(place));
++            }
++        }
++        moves
++    }
+ }
+ 
+ /// A segment's part: the checks at its head and its writes of linked placements, in order.
+@@ -404,7 +517,7 @@ impl Placement {
+     /// For the device tests: the entries its heap's last placement looked at.
+     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+     pub(crate) fn examined(&self) -> usize {
+-        lock(self.heap.places()).examined
++        lock(self.heap.get().expect("heap ref").places()).examined
+     }
+ }
+ 
+@@ -438,7 +551,9 @@ pub(crate) fn stage(
+         }
+         // A texture that took part only for the move it owed takes none once written.
+         if !links.take_part() && place.linked.swap(false, Relaxed) {
+-            place.heap.linked(false);
++            if let Some(heap) = place.heap.get() {
++                heap.linked(false);
++            }
+         }
+     }
+     if moves.is_empty() {
+@@ -497,3 +612,123 @@ pub(crate) unsafe fn record(
+         count(Metric::HeapMoves);
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use ash::vk::Handle;
++
++    fn make_linked_texture_pair(img_a: u64, img_b: u64) -> (Arc<Placement>, Arc<Placement>) {
++        let a = Arc::new(Placement {
++            heap: HeapRef::none(),
++            moved: Some(Moved {
++                image: vk::Image::from_raw(img_a),
++                home: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
++                aspects: vk::ImageAspectFlags::COLOR,
++            }),
++            links: Mutex::new(Links::default()),
++            linked: AtomicBool::new(true),
++            stale: Arc::new(AtomicBool::new(true)),
++        });
++        let b = Arc::new(Placement {
++            heap: HeapRef::none(),
++            moved: Some(Moved {
++                image: vk::Image::from_raw(img_b),
++                home: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
++                aspects: vk::ImageAspectFlags::COLOR,
++            }),
++            links: Mutex::new(Links::default()),
++            linked: AtomicBool::new(true),
++            stale: Arc::new(AtomicBool::new(true)),
++        });
++        lock(&a.links).push(
++            Link {
++                place: Arc::downgrade(&b),
++                stale: Arc::clone(&b.stale),
++            },
++            true,
++        );
++        lock(&b.links).push(
++            Link {
++                place: Arc::downgrade(&a),
++                stale: Arc::clone(&a.stale),
++            },
++            true,
++        );
++        (a, b)
++    }
++
++    #[test]
++    fn full_overwrite_after_alias_read_skips_split_and_emits_inplace_move() {
++        let (a, b) = make_linked_texture_pair(0x101, 0x202);
++        let mut marks = Marks::default();
++        let mut part = Aliased::default();
++
++        // Segment 0 reads alias A.
++        let read_moves = marks.used(&[(&a, Access::Read)], 0, &mut part);
++        assert!(read_moves.is_empty());
++        assert!(part.checks.is_empty());
++
++        // Conservative write of B (e.g. LoadAction::Load) MUST require a segment split.
++        assert!(marks.splits(&[(&b, Access::Write)], 0));
++
++        // Full-overwrite write of B (Clear/DontCare full image) handles it in-place on segment 0:
++        // no split, no submit-time check, emits UNDEFINED move for B, marks B fresh and A stale,
++        // and records B in part.writes.
++        let ow = marks.used_overwrite([&b], &mut part);
++        assert_eq!(ow.len(), 1);
++        assert!(ow.contains(vk::Image::from_raw(0x202)));
++        assert!(part.checks.is_empty());
++        assert_eq!(part.writes.len(), 1);
++        assert!(Arc::ptr_eq(&part.writes[0], &b));
++        assert!(marks.state(&b) == State::Fresh);
++        assert!(marks.state(&a) == State::Stale);
++
++        // Subsequent full-overwrite of B while already Fresh needs no redundant move or write.
++        let ow2 = marks.used_overwrite([&b], &mut part);
++        assert_eq!(ow2.len(), 0);
++        assert_eq!(part.writes.len(), 1);
++
++        // Full-overwrite of A (now Stale) moves A in-place, marks A fresh and B stale.
++        let ow3 = marks.used_overwrite([&a], &mut part);
++        assert_eq!(ow3.len(), 1);
++        assert!(ow3.contains(vk::Image::from_raw(0x101)));
++        assert!(part.checks.is_empty());
++        assert_eq!(part.writes.len(), 2);
++        assert!(marks.state(&a) == State::Fresh);
++        assert!(marks.state(&b) == State::Stale);
++    }
++
++    #[test]
++    fn partial_or_load_write_after_alias_read_keeps_conservative_split_and_check() {
++        let (a, b) = make_linked_texture_pair(0x303, 0x404);
++        let mut marks = Marks::default();
++        let mut seg0 = Aliased::default();
++        let mut seg1 = Aliased::default();
++
++        // Segment 0 reads alias A.
++        let _ = marks.used(&[(&a, Access::Read)], 0, &mut seg0);
++        // Non-overwrite write of B splits segment and records submit-time check on segment 1.
++        assert!(marks.splits(&[(&b, Access::Write)], 0));
++        let moves = marks.used(&[(&b, Access::Write)], 1, &mut seg1);
++        assert!(moves.is_empty());
++        assert_eq!(seg1.checks.len(), 1);
++        assert!(Arc::ptr_eq(&seg1.checks[0], &b));
++        assert_eq!(seg1.writes.len(), 1);
++        assert!(Arc::ptr_eq(&seg1.writes[0], &b));
++    }
++
++    #[test]
++    fn overwrite_moves_deduplicates_and_spills_past_inline_cap() {
++        let mut moves = OverwriteMoves::default();
++        for i in 1..=20u64 {
++            moves.push(vk::Image::from_raw(i));
++            moves.push(vk::Image::from_raw(i));
++        }
++        assert_eq!(moves.len(), 20);
++        for i in 1..=20u64 {
++            assert!(moves.contains(vk::Image::from_raw(i)));
++        }
++        assert!(!moves.contains(vk::Image::from_raw(99)));
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index b443091..cebd1b1 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -1273,6 +1273,29 @@ impl Building {
+         Ok(marks.used(uses, segment, part))
+     }
+ 
++    /// Like [`aliases`](Self::aliases), for full-overwrite render-pass attachments and resolves
++    /// recorded on the already-open current segment: avoids segment splits and submit-time checks,
++    /// returning the images whose opening pass barrier must transition from
++    /// `VK_IMAGE_LAYOUT_UNDEFINED`.
++    pub(crate) fn aliases_overwrite<'a>(
++        &mut self,
++        places: impl IntoIterator<Item = &'a Arc<Placement>> + Clone,
++    ) -> crate::alias::OverwriteMoves {
++        if places.clone().into_iter().next().is_none() {
++            return crate::alias::OverwriteMoves::default();
++        }
++        let segment = self.gpu.segments.len() - 1;
++        let part = self.gpu.segments[segment]
++            .aliased
++            .get_or_insert_with(Box::default);
++        let marks = self.marks.get_or_insert_with(Box::default);
++        let moves = marks.used_overwrite(places, part);
++        for _ in 0..moves.len() {
++            self.tally.count(Metric::HeapMoves);
++        }
++        moves
++    }
++
+     /// Whether a heap placement of the device has links (`crate::alias`): where none has, a
+     /// command's uses look at no placement.
+     pub(crate) fn aliased(&self) -> bool {
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index b9dc55a..f66e995 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -1549,6 +1549,60 @@ fn begin_inner(
+             .into_iter()
+             .flatten()
+     };
++    let target_alias_full_overwrite = |t: &crate::pass::Target| -> bool {
++        if !matches!(t.metal_load, LoadAction::Clear | LoadAction::DontCare) {
++            return false;
++        }
++        let obj = TextureObject::object(&t.texture);
++        if !obj.owns_whole_image() {
++            return false;
++        }
++        let d = t.texture.descriptor();
++        if !matches!(
++            d.texture_type,
++            crate::TextureType::Type2D | crate::TextureType::Type2DMultisample
++        ) || d.mipmap_level_count != 1
++            || d.array_length != 1
++            || d.depth != 1
++            || pass.reach[0] != d.width
++            || pass.reach[1] != d.height
++        {
++            return false;
++        }
++        let is_depth = pass.depth.as_ref().is_some_and(|d| std::ptr::eq(d, t));
++        let is_stencil = pass.stencil.as_ref().is_some_and(|s| std::ptr::eq(s, t));
++        if is_depth {
++            let has_stencil_aspect = t.attachment.aspects.contains(vk::ImageAspectFlags::STENCIL);
++            if has_stencil_aspect {
++                return pass
++                    .stencil
++                    .as_ref()
++                    .is_some_and(|s| matches!(s.metal_load, LoadAction::Clear | LoadAction::DontCare));
++            }
++        } else if is_stencil {
++            let has_depth_aspect = t.attachment.aspects.contains(vk::ImageAspectFlags::DEPTH);
++            if has_depth_aspect {
++                return false;
++            }
++        }
++        true
++    };
++    let resolve_alias_full_overwrite = |r: &crate::pass::Resolve| -> bool {
++        if r.copy.is_some() || r.attachment.aspects != vk::ImageAspectFlags::COLOR {
++            return false;
++        }
++        let obj = TextureObject::object(&r.texture);
++        if !obj.owns_whole_image() {
++            return false;
++        }
++        let d = r.texture.descriptor();
++        d.texture_type == crate::TextureType::Type2D
++            && d.mipmap_level_count == 1
++            && d.array_length == 1
++            && d.depth == 1
++            && pass.reach[0] == d.width
++            && pass.reach[1] == d.height
++    };
+     let dir_on = crate::over::over_directional_enabled();
+     let target_full_overwrite = |t: &crate::pass::Target| -> bool {
+         if !dir_on
+@@ -1716,16 +1770,61 @@ fn begin_inner(
+         (lent, descriptor.visibility_result_type)
+     });
+     // Heap textures it renders into that an alias's write left stale move from undefined first
+-    // (`crate::alias`).
++    // (`crate::alias`). Full-overwrite targets and resolves (Clear/DontCare over the whole image)
++    // fold their `UNDEFINED -> layout` transition straight into this pass's opening barrier without
++    // splitting the command buffer segment or queuing a submit-time check.
++    let mut overwrite_buf: [Option<&Arc<crate::alias::Placement>>; 18] = [None; 18];
++    let mut overwrite_len: usize = 0;
+     if building.aliased() {
+-        let places = (pass.targets().map(|t| &t.texture))
+-            .chain(resolves().map(|r| &r.texture))
+-            .map(|texture| (TextureObject::object(texture).placement(), Access::Write));
+-        building.places(places)?;
++        let mut regular_places: Vec<(&Arc<crate::alias::Placement>, Access)> = Vec::new();
++        for t in pass.targets() {
++            if let Some(place) = TextureObject::object(&t.texture).placement() {
++                if place.linked() {
++                    if target_alias_full_overwrite(t) && overwrite_len < overwrite_buf.len() {
++                        overwrite_buf[overwrite_len] = Some(place);
++                        overwrite_len += 1;
++                    } else {
++                        regular_places.push((place, Access::Write));
++                    }
++                }
++            }
++        }
++        for r in resolves() {
++            if let Some(place) = TextureObject::object(&r.texture).placement() {
++                if place.linked() {
++                    if resolve_alias_full_overwrite(r) && overwrite_len < overwrite_buf.len() {
++                        overwrite_buf[overwrite_len] = Some(place);
++                        overwrite_len += 1;
++                    } else {
++                        regular_places.push((place, Access::Write));
++                    }
++                }
++            }
++        }
++        // If the same placement appears as both non-overwrite and full-overwrite in one pass,
++        // keep it solely on the conservative path.
++        if !regular_places.is_empty() && overwrite_len > 0 {
++            for slot in &mut overwrite_buf[..overwrite_len] {
++                if let Some(ow) = *slot {
++                    if regular_places.iter().any(|(reg, _)| Arc::ptr_eq(reg, ow)) {
++                        *slot = None;
++                    }
++                }
++            }
++        }
++        if !regular_places.is_empty() {
++            let moves = building.aliases(&regular_places, false)?;
++            building.record_moves(&moves)?;
++        }
+     }
+     building.overs_before_ex(overs_before_iter(), false)?;
+     let opens = building.opens_command_buffer();
+     let command = building.ordered_command()?;
++    let overwrite_moves = if overwrite_len > 0 {
++        building.aliases_overwrite(overwrite_buf[..overwrite_len].iter().flatten().copied())
++    } else {
++        crate::alias::OverwriteMoves::default()
++    };
+     // Marked after `ordered_command`, as a blit's copy marks it: the host reads a texture over a
+     // Shared buffer's bytes in the buffer.
+     let host_reads = pass.targets().any(|t| t.texture.host_reads())
+@@ -1754,14 +1853,25 @@ fn begin_inner(
+     building.count(Metric::Passes);
+     let earlier = [memory_barrier(Reach::Commands)];
+     let mut away = StackBarriers::new();
++    let mut overwrite_emitted = crate::alias::OverwriteMoves::default();
+     for t in pass.targets() {
+-        if t.moves() {
++        if overwrite_moves.contains(t.attachment.image) {
++            if !overwrite_emitted.contains(t.attachment.image) {
++                overwrite_emitted.push(t.attachment.image);
++                away.push(t.barrier(vk::ImageLayout::UNDEFINED, t.layout));
++            }
++        } else if t.moves() {
+             away.push(t.barrier(t.attachment.home, t.layout));
+         }
+     }
+     if pass.resolving {
+         for r in pass.resolves() {
+-            if r.moves() {
++            if overwrite_moves.contains(r.attachment.image) {
++                if !overwrite_emitted.contains(r.attachment.image) {
++                    overwrite_emitted.push(r.attachment.image);
++                    away.push(r.barrier(vk::ImageLayout::UNDEFINED, r.layout));
++                }
++            } else if r.moves() {
+                 away.push(r.barrier(r.from(), r.layout));
+             }
+         }
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index d1a7177..1b1b986 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -4703,6 +4703,12 @@ impl TextureInner {
+         self.place.as_ref()
+     }
+ 
++    /// Whether this texture owns its entire underlying `VkImage` (not a texture view over a
++    /// subresource range of a parent texture).
++    pub(crate) fn owns_whole_image(&self) -> bool {
++        self.view.is_none()
++    }
++
+     /// Its image: its own, or a view's parent's; `None` for a texture buffer.
+     fn image_of(&self) -> Option<&Arc<Image>> {
+         match &self.body {

@@ -1,1 +1,4 @@
 0001-shared-memory-coherent-fallback.patch
+0002-heap-alias-overwrite-no-split.patch
+0003-merge-interpass-back-barriers.patch
+0004-render-scratch-and-pf-fastpath.patch

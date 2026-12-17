@@ -1,0 +1,1075 @@
+Subject: metal2vulkan-runtime: defer and merge inter-pass layout restoration barriers
+
+Defer render-pass closing layout-restoration image barriers (attachment -> home)
+in a heap-boxed, queue-recycled PendingBackBarriers buffer (8 B Option<Box<...>>
+on Building and ByKind) instead of emitting an immediate vkCmdPipelineBarrier2
+at every encoder end or inflating Building by value.
+
+- When another render pass starts in the same command buffer segment, merge
+  the deferred back barriers in-place into the next pass's opening StackBarriers
+  for a single vkCmdPipelineBarrier2 (zero by-value StackBarriers copies):
+  cancel round-trip transitions on identical subresources, fold chained
+  transitions directly, drop pending barriers superseded by UNDEFINED
+  full-overwrite transitions, and append disjoint transitions (falling back to
+  a separate flush without mutating away on any partial subresource overlap).
+- When a segment closes without swapchain presents or shadow buffer copies,
+  fold deferred back barriers directly into record::end().
+- Flush immediately before any non-render command (compute, blit, queue
+  release, shadow copy, resolve-image copy, or present).
+
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index cebd1b1..799dba2 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -249,10 +249,240 @@ pub(crate) struct Building {
+     pub(crate) prev_render: Option<crate::counters::FusionEncoderSummary>,
+     /// OPT-PF Part A: open `vkCmdBeginRendering` parked from a fusible render encoder.
+     pub(crate) deferred_rendering: Option<crate::render_encoder::DeferredRendering>,
++    /// Deferred post-render-pass layout-restoration barriers awaiting merge into the next render
++    /// pass's opening barrier, folding into `record::end()`, or flush before non-render commands.
++    /// Boxed (8 B on `Building`) and recycled via `ByKind::pending_back_slot`.
++    pending_back: Option<Box<PendingBackBarriers>>,
+     /// M4.6 `METAL2VULKAN_CPU_PROF=1` zero-alloc per-CB exclusive CPU profiler accumulator.
+     pub(crate) cpu_prof: crate::cpu_prof::CpuProfAcc,
+ }
+ 
++/// One deferred post-pass image layout transition (`from_layout -> home_layout`).
++#[derive(Clone, Copy)]
++pub(crate) struct PendingBackEntry {
++    pub(crate) image: vk::Image,
++    pub(crate) range: vk::ImageSubresourceRange,
++    pub(crate) from_layout: vk::ImageLayout,
++    pub(crate) home_layout: vk::ImageLayout,
++}
++
++impl PendingBackEntry {
++    fn empty() -> Self {
++        Self {
++            image: vk::Image::null(),
++            range: vk::ImageSubresourceRange::default(),
++            from_layout: vk::ImageLayout::UNDEFINED,
++            home_layout: vk::ImageLayout::UNDEFINED,
++        }
++    }
++
++    pub(crate) fn to_barrier(self) -> vk::ImageMemoryBarrier2<'static> {
++        crate::pass::layout_barrier(self.image, self.range, self.from_layout, self.home_layout)
++    }
++}
++
++/// Heap-boxed, queue-recycled buffer (8 inline slots + spill) of deferred render-pass closing
++/// layout transitions.
++pub(crate) struct PendingBackBarriers {
++    command: vk::CommandBuffer,
++    inline: [PendingBackEntry; 8],
++    len: usize,
++    spill: Vec<PendingBackEntry>,
++}
++
++impl Default for PendingBackBarriers {
++    fn default() -> Self {
++        Self::new(vk::CommandBuffer::null())
++    }
++}
++
++impl PendingBackBarriers {
++    #[inline]
++    pub(crate) fn new(command: vk::CommandBuffer) -> Self {
++        Self {
++            command,
++            inline: [PendingBackEntry::empty(); 8],
++            len: 0,
++            spill: Vec::new(),
++        }
++    }
++
++    #[inline]
++    pub(crate) fn clear(&mut self) {
++        self.command = vk::CommandBuffer::null();
++        self.len = 0;
++        self.spill.clear();
++    }
++
++    #[inline]
++    pub(crate) fn reset(&mut self, command: vk::CommandBuffer) {
++        self.command = command;
++        self.len = 0;
++        self.spill.clear();
++    }
++
++    #[inline]
++    pub(crate) fn push(&mut self, entry: PendingBackEntry) {
++        if self.spill.is_empty() && self.len < self.inline.len() {
++            self.inline[self.len] = entry;
++            self.len += 1;
++        } else {
++            if self.spill.is_empty() {
++                self.spill.reserve(self.len + 4);
++                self.spill.extend_from_slice(&self.inline[..self.len]);
++            }
++            self.spill.push(entry);
++        }
++    }
++
++    #[inline]
++    pub(crate) fn is_empty(&self) -> bool {
++        self.len == 0 && self.spill.is_empty()
++    }
++
++    #[inline]
++    pub(crate) fn command(&self) -> vk::CommandBuffer {
++        self.command
++    }
++
++    #[inline]
++    pub(crate) fn as_slice(&self) -> &[PendingBackEntry] {
++        if self.spill.is_empty() {
++            &self.inline[..self.len]
++        } else {
++            &self.spill
++        }
++    }
++}
++
++#[inline]
++fn same_subresource_range(a: vk::ImageSubresourceRange, b: vk::ImageSubresourceRange) -> bool {
++    a.aspect_mask == b.aspect_mask
++        && a.base_mip_level == b.base_mip_level
++        && a.level_count == b.level_count
++        && a.base_array_layer == b.base_array_layer
++        && a.layer_count == b.layer_count
++}
++
++#[inline]
++fn subresource_ranges_overlap(a: vk::ImageSubresourceRange, b: vk::ImageSubresourceRange) -> bool {
++    if (a.aspect_mask & b.aspect_mask).is_empty() {
++        return false;
++    }
++    let span_overlaps = |a_base: u32, a_cnt: u32, b_base: u32, b_cnt: u32, rem: u32| -> bool {
++        if a_cnt == 0 || b_cnt == 0 {
++            return false;
++        }
++        let a_end = if a_cnt == rem {
++            u64::MAX
++        } else {
++            u64::from(a_base) + u64::from(a_cnt)
++        };
++        let b_end = if b_cnt == rem {
++            u64::MAX
++        } else {
++            u64::from(b_base) + u64::from(b_cnt)
++        };
++        u64::from(a_base) < b_end && u64::from(b_base) < a_end
++    };
++    span_overlaps(
++        a.base_mip_level,
++        a.level_count,
++        b.base_mip_level,
++        b.level_count,
++        vk::REMAINING_MIP_LEVELS,
++    ) && span_overlaps(
++        a.base_array_layer,
++        a.layer_count,
++        b.base_array_layer,
++        b.layer_count,
++        vk::REMAINING_ARRAY_LAYERS,
++    )
++}
++
++/// Attempts to merge deferred post-pass barriers `pending` (`from -> home`) in-place into the
++/// next render pass's opening barriers `away` (`old -> new`) for one combined `vkCmdPipelineBarrier2`:
++/// - Same image + exact same subresource range + `away.old == UNDEFINED`: drops `pending`, keeps
++///   `UNDEFINED -> away.new`.
++/// - Same image + exact same subresource range + `pending.home == away.old` + `pending.from ==
++///   away.new`: cancels both image barriers (the caller's global memory barrier still synchronizes
++///   Pass 1 -> Pass 2).
++/// - Same image + exact same subresource range + `pending.home == away.old` + `pending.from !=
++///   away.new`: folds both into one direct transition `pending.from -> away.new`.
++/// - Disjoint image or disjoint subresource range: appends `pending` directly into `away`.
++/// - Partial overlapping subresource range or mismatched layout chain: leaves `away` unmodified
++///   and returns `false` so the caller flushes `pending` as its own barrier before emitting `away`.
++pub(crate) fn merge_pending_back_with_away(
++    pending: &[PendingBackEntry],
++    away: &mut crate::render_encoder::StackBarriers,
++) -> bool {
++    {
++        let away_slice = away.as_slice();
++        for p in pending {
++            let mut exact_matches = 0usize;
++            for a in away_slice {
++                if p.image != a.image {
++                    continue;
++                }
++                if same_subresource_range(p.range, a.subresource_range) {
++                    exact_matches += 1;
++                    if exact_matches > 1 {
++                        return false;
++                    }
++                    if a.old_layout != vk::ImageLayout::UNDEFINED && p.home_layout != a.old_layout
++                    {
++                        return false;
++                    }
++                } else if subresource_ranges_overlap(p.range, a.subresource_range) {
++                    return false;
++                }
++            }
++        }
++    }
++    let orig_len = away.as_slice().len();
++    let mut removed_mask: u64 = 0;
++    let mut removed_spill: Vec<bool> = if orig_len > 64 {
++        vec![false; orig_len]
++    } else {
++        Vec::new()
++    };
++    let mut any_removed = false;
++    for p in pending {
++        let matched = away.as_slice()[..orig_len]
++            .iter()
++            .position(|a| p.image == a.image && same_subresource_range(p.range, a.subresource_range));
++        match matched {
++            None => away.push(p.to_barrier()),
++            Some(j) => {
++                let a = away.as_slice()[j];
++                if a.old_layout == vk::ImageLayout::UNDEFINED {
++                    // Opening UNDEFINED transition supersedes the deferred layout restoration.
++                } else if p.from_layout == a.new_layout {
++                    // Round-trip cancels both image layout transitions.
++                    any_removed = true;
++                    if removed_spill.is_empty() {
++                        removed_mask |= 1u64 << j;
++                    } else {
++                        removed_spill[j] = true;
++                    }
++                } else {
++                    away.as_mut_slice()[j].old_layout = p.from_layout;
++                }
++            }
++        }
++    }
++    if any_removed {
++        away.retain_prefix_and_tail(orig_len, |j| {
++            if removed_spill.is_empty() {
++                (removed_mask & (1u64 << j)) == 0
++            } else {
++                !removed_spill[j]
++            }
++        });
++    }
++    true
++}
++
+ /// The push constant bytes a command buffer holds, from offset 0, as its pushes left them.
+ ///
+ /// Every pipeline, compute and graphics, has the device's one layout and its one push range of
+@@ -473,6 +703,7 @@ impl CommandBuffer {
+                         obs5_frame_id: 0,
+                         prev_render: None,
+                         deferred_rendering: None,
++                        pending_back: None,
+                         cpu_prof,
+                     }),
+                     ended: None,
+@@ -1034,6 +1265,102 @@ impl Building {
+         }
+     }
+ 
++    /// Takes the queue-recycled boxed [`PendingBackBarriers`] buffer (allocating once per queue
++    /// slot) and resets it for `command`.
++    pub(crate) fn take_pending_back_buf(
++        &mut self,
++        command: vk::CommandBuffer,
++    ) -> Box<PendingBackBarriers> {
++        match self.gpu.kept.pending_back_slot.take() {
++            Some(mut buf) => {
++                buf.reset(command);
++                buf
++            }
++            None => Box::new(PendingBackBarriers::new(command)),
++        }
++    }
++
++    /// Clears and returns `buf` to the queue-recycled [`ByKind`] slot for reuse on later passes.
++    pub(crate) fn recycle_pending_back_buf(&mut self, mut buf: Box<PendingBackBarriers>) {
++        buf.clear();
++        self.gpu.kept.pending_back_slot = Some(buf);
++    }
++
++    /// Parks post-render-pass layout-restoration barriers to merge into the next render pass's
++    /// opening barrier, fold into `record::end()`, or flush before any non-render command.
++    pub(crate) fn defer_back_barriers(&mut self, back: Box<PendingBackBarriers>) {
++        if back.is_empty() {
++            self.recycle_pending_back_buf(back);
++            return;
++        }
++        if self.pending_back.is_some() {
++            self.flush_pending_back();
++        }
++        self.pending_back = Some(back);
++    }
++
++    /// Takes any parked post-render-pass layout-restoration barriers without emitting them.
++    pub(crate) fn take_pending_back(&mut self) -> Option<Box<PendingBackBarriers>> {
++        self.pending_back.take()
++    }
++
++    /// Emits `back` immediately as a standalone `vkCmdPipelineBarrier2` with a global
++    /// `Reach::Commands` memory barrier, clearing any owed barrier flags on `self`.
++    pub(crate) fn emit_back_barriers(&mut self, back: &PendingBackBarriers) {
++        if back.is_empty() {
++            return;
++        }
++        let mut barriers = crate::render_encoder::StackBarriers::new();
++        for entry in back.as_slice() {
++            barriers.push(entry.to_barrier());
++        }
++        let later = [crate::record::memory_barrier(Reach::Commands)];
++        let device = &self.device.core().device;
++        let command = back.command();
++        // SAFETY: `command` records outside any rendering and keeps each texture until it
++        // retires; every entry transitions its subresource from its render layout to home.
++        if self.cpu_prof.enabled {
++            let t0 = crate::cpu_prof::now_ns();
++            unsafe {
++                device.cmd_pipeline_barrier2(
++                    command,
++                    &vk::DependencyInfo::default()
++                        .memory_barriers(&later)
++                        .image_memory_barriers(barriers.as_slice()),
++                );
++            }
++            self.cpu_prof.tu_barrier_ns = self
++                .cpu_prof
++                .tu_barrier_ns
++                .saturating_add(crate::cpu_prof::now_ns().saturating_sub(t0));
++            self.cpu_prof.vk_barriers = self.cpu_prof.vk_barriers.saturating_add(1);
++        } else {
++            unsafe {
++                device.cmd_pipeline_barrier2(
++                    command,
++                    &vk::DependencyInfo::default()
++                        .memory_barriers(&later)
++                        .image_memory_barriers(barriers.as_slice()),
++                );
++            }
++        }
++        self.tally.count(Metric::Barriers);
++        self.owed = false;
++        self.owed_all = false;
++        self.args_unordered = false;
++        if let Some(recorder) = &mut self.gpu.recorder {
++            recorder.hazards.clear();
++        }
++    }
++
++    /// Flushes any parked post-render-pass layout-restoration barriers immediately.
++    pub(crate) fn flush_pending_back(&mut self) {
++        if let Some(pending) = self.pending_back.take() {
++            self.emit_back_barriers(&pending);
++            self.recycle_pending_back_buf(pending);
++        }
++    }
++
+     fn finish(&mut self) -> Result<(), Error> {
+         self.flush_deferred_rendering();
+         let prof_on = self.cpu_prof.enabled;
+@@ -1117,6 +1444,8 @@ impl Building {
+                 // The images commands wrote go back to their buffers first (`crate::over`).
+                 let back = self.last().overs.end();
+                 if !back.is_empty() {
++                    // `over::record_side` assumes every image is already in its home layout.
++                    self.flush_pending_back();
+                     // SAFETY: the command buffer records outside any render pass and keeps each
+                     // texture, which holds its buffer, until it retires; each image is in its
+                     // home layout between commands.
+@@ -1137,9 +1466,36 @@ impl Building {
+                 // completes, and may read after an event the segment signals.
+                 let host = self.host_written || !self.last().signals.is_empty();
+                 self.host_written = false;
+-                record::end(&core.device, command, host, moves, end, &core.counters, &mut self.cpu_prof)
++                if self.pending_back.is_none() {
++                    record::end(&core.device, command, host, moves, end, &core.counters, &mut self.cpu_prof)
++                } else if !moves.is_empty() {
++                    // Restore attachments to home before present transitions (`home -> PRESENT`)
++                    // so overlapping subresource ranges never appear in one barrier.
++                    self.flush_pending_back();
++                    record::end(&core.device, command, host, moves, end, &core.counters, &mut self.cpu_prof)
++                } else {
++                    let pending = self.take_pending_back().expect("checked is_some");
++                    debug_assert!(pending.command() == command);
++                    let mut end_moves = crate::render_encoder::StackBarriers::new();
++                    for entry in pending.as_slice() {
++                        end_moves.push(entry.to_barrier());
++                    }
++                    self.recycle_pending_back_buf(pending);
++                    record::end(
++                        &core.device,
++                        command,
++                        host,
++                        end_moves.as_slice(),
++                        end,
++                        &core.counters,
++                        &mut self.cpu_prof,
++                    )
++                }
++            }
++            None => {
++                debug_assert!(self.pending_back.is_none());
++                Ok(())
+             }
+-            None => Ok(()),
+         }
+     }
+ 
+@@ -1191,6 +1547,7 @@ impl Building {
+     /// the caller records next (`reach`). Commands after a signal go in a new segment.
+     pub(crate) fn command(&mut self, reach: Reach) -> Result<vk::CommandBuffer, Error> {
+         self.flush_deferred_rendering();
++        self.flush_pending_back();
+         let command = self.current()?;
+         if self.owed {
+             self.barrier(command, reach);
+@@ -1202,6 +1559,20 @@ impl Building {
+     /// first that orders every earlier command before every later one and makes their writes
+     /// visible to them (a blit's): it pays what is owed, and the hazard sets start again.
+     pub(crate) fn ordered_command(&mut self) -> Result<vk::CommandBuffer, Error> {
++        self.flush_deferred_rendering();
++        self.flush_pending_back();
++        let command = self.current()?;
++        self.owed = false;
++        self.owed_all = false;
++        self.args_unordered = false;
++        self.hazards().clear();
++        Ok(command)
++    }
++
++    /// Like [`ordered_command`](Self::ordered_command), for starting a render pass on the current
++    /// segment that will consume and merge any parked [`PendingBackBarriers`] into its own opening
++    /// barrier (or fold them into the previous segment's closing barrier if a signal splits here).
++    pub(crate) fn ordered_command_for_render(&mut self) -> Result<vk::CommandBuffer, Error> {
+         self.flush_deferred_rendering();
+         let command = self.current()?;
+         self.owed = false;
+@@ -1393,6 +1764,7 @@ impl Building {
+     /// follows.
+     pub(crate) fn release_command(&mut self) -> Result<vk::CommandBuffer, Error> {
+         self.flush_deferred_rendering();
++        self.flush_pending_back();
+         let command = self.current()?;
+         self.owe_pass();
+         Ok(command)
+@@ -2178,3 +2550,268 @@ mod opt_b1_feedback_loop_tests {
+         assert_eq!(raw(feedback_loop_step(&mut held, color)), None);
+     }
+ }
++
++#[cfg(test)]
++mod pending_back_tests {
++    use super::{merge_pending_back_with_away, PendingBackBarriers, PendingBackEntry};
++    use crate::pass::layout_barrier;
++    use crate::render_encoder::StackBarriers;
++    use ash::vk::{self, Handle};
++
++    fn color_range(mip: u32, layer: u32) -> vk::ImageSubresourceRange {
++        vk::ImageSubresourceRange {
++            aspect_mask: vk::ImageAspectFlags::COLOR,
++            base_mip_level: mip,
++            level_count: 1,
++            base_array_layer: layer,
++            layer_count: 1,
++        }
++    }
++
++    fn stack_of(barriers: &[vk::ImageMemoryBarrier2<'static>]) -> StackBarriers {
++        let mut s = StackBarriers::new();
++        for &b in barriers {
++            s.push(b);
++        }
++        s
++    }
++
++    #[test]
++    fn roundtrip_same_layout_cancels_both_image_barriers() {
++        let img = vk::Image::from_raw(0x10);
++        let range = color_range(0, 0);
++        let pending = [PendingBackEntry {
++            image: img,
++            range,
++            from_layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
++            home_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
++        }];
++        let mut away = stack_of(&[layout_barrier(
++            img,
++            range,
++            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
++            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
++        )]);
++        assert!(merge_pending_back_with_away(&pending, &mut away));
++        assert!(away.is_empty());
++    }
++
++    #[test]
++    fn chained_layout_folds_to_single_direct_transition() {
++        let img = vk::Image::from_raw(0x20);
++        let range = color_range(0, 0);
++        let pending = [PendingBackEntry {
++            image: img,
++            range,
++            from_layout: vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT,
++            home_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
++        }];
++        let mut away = stack_of(&[layout_barrier(
++            img,
++            range,
++            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
++            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
++        )]);
++        assert!(merge_pending_back_with_away(&pending, &mut away));
++        assert_eq!(away.as_slice().len(), 1);
++        assert_eq!(
++            away.as_slice()[0].old_layout.as_raw(),
++            vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT.as_raw()
++        );
++        assert_eq!(
++            away.as_slice()[0].new_layout.as_raw(),
++            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL.as_raw()
++        );
++    }
++
++    #[test]
++    fn undefined_overwrite_away_drops_pending_back() {
++        let img = vk::Image::from_raw(0x30);
++        let range = color_range(0, 0);
++        let pending = [PendingBackEntry {
++            image: img,
++            range,
++            from_layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
++            home_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
++        }];
++        let mut away = stack_of(&[layout_barrier(
++            img,
++            range,
++            vk::ImageLayout::UNDEFINED,
++            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
++        )]);
++        assert!(merge_pending_back_with_away(&pending, &mut away));
++        assert_eq!(away.as_slice().len(), 1);
++        assert_eq!(
++            away.as_slice()[0].old_layout.as_raw(),
++            vk::ImageLayout::UNDEFINED.as_raw()
++        );
++        assert_eq!(
++            away.as_slice()[0].new_layout.as_raw(),
++            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL.as_raw()
++        );
++    }
++
++    #[test]
++    fn distinct_images_and_disjoint_mips_merge_into_one_barrier() {
++        let img_a = vk::Image::from_raw(0x40);
++        let img_b = vk::Image::from_raw(0x50);
++        let pending = [
++            PendingBackEntry {
++                image: img_a,
++                range: color_range(0, 0),
++                from_layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
++                home_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
++            },
++            PendingBackEntry {
++                image: img_b,
++                range: color_range(0, 0),
++                from_layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
++                home_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
++            },
++        ];
++        let mut away = stack_of(&[layout_barrier(
++            img_b,
++            color_range(1, 0),
++            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
++            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
++        )]);
++        assert!(merge_pending_back_with_away(&pending, &mut away));
++        assert_eq!(away.as_slice().len(), 3);
++    }
++
++    #[test]
++    fn partial_subresource_overlap_falls_back_without_mutating_away() {
++        let img = vk::Image::from_raw(0x60);
++        let whole = vk::ImageSubresourceRange {
++            aspect_mask: vk::ImageAspectFlags::COLOR,
++            base_mip_level: 0,
++            level_count: vk::REMAINING_MIP_LEVELS,
++            base_array_layer: 0,
++            layer_count: vk::REMAINING_ARRAY_LAYERS,
++        };
++        let pending = [PendingBackEntry {
++            image: img,
++            range: whole,
++            from_layout: vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT,
++            home_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
++        }];
++        let mut away = stack_of(&[layout_barrier(
++            img,
++            color_range(0, 0),
++            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
++            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
++        )]);
++        assert!(!merge_pending_back_with_away(&pending, &mut away));
++        assert_eq!(away.as_slice().len(), 1);
++        assert_eq!(
++            away.as_slice()[0].old_layout.as_raw(),
++            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL.as_raw()
++        );
++    }
++
++    #[test]
++    fn pending_back_spills_and_resets_cleanly_for_reuse() {
++        let mut back = PendingBackBarriers::new(vk::CommandBuffer::from_raw(0x99));
++        for i in 1..=12u64 {
++            back.push(PendingBackEntry {
++                image: vk::Image::from_raw(i),
++                range: color_range(0, 0),
++                from_layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
++                home_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
++            });
++        }
++        assert!(!back.is_empty());
++        assert_eq!(back.command().as_raw(), 0x99);
++        assert_eq!(back.as_slice().len(), 12);
++        assert_eq!(back.as_slice()[0].image.as_raw(), 1);
++        assert_eq!(back.as_slice()[11].image.as_raw(), 12);
++
++        back.reset(vk::CommandBuffer::from_raw(0xAA));
++        assert!(back.is_empty());
++        assert_eq!(back.command().as_raw(), 0xAA);
++        back.push(PendingBackEntry {
++            image: vk::Image::from_raw(0xBB),
++            range: color_range(0, 0),
++            from_layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
++            home_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
++        });
++        assert_eq!(back.as_slice().len(), 1);
++        assert_eq!(back.as_slice()[0].image.as_raw(), 0xBB);
++    }
++
++    #[test]
++    fn empty_away_keeps_pending_and_mismatched_home_falls_back() {
++        let img = vk::Image::from_raw(0x70);
++        let range = color_range(0, 0);
++        let pending = [PendingBackEntry {
++            image: img,
++            range,
++            from_layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
++            home_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
++        }];
++        let mut away = StackBarriers::new();
++        assert!(merge_pending_back_with_away(&pending, &mut away));
++        assert_eq!(away.as_slice().len(), 1);
++        assert_eq!(
++            away.as_slice()[0].old_layout.as_raw(),
++            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL.as_raw()
++        );
++        assert_eq!(
++            away.as_slice()[0].new_layout.as_raw(),
++            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL.as_raw()
++        );
++        let mut mismatch = stack_of(&[layout_barrier(
++            img,
++            range,
++            vk::ImageLayout::GENERAL,
++            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
++        )]);
++        assert!(!merge_pending_back_with_away(&pending, &mut mismatch));
++        assert_eq!(mismatch.as_slice().len(), 1);
++        assert_eq!(
++            mismatch.as_slice()[0].old_layout.as_raw(),
++            vk::ImageLayout::GENERAL.as_raw()
++        );
++    }
++
++    #[test]
++    fn roundtrip_cancel_compacts_mixed_away_and_appended_pending() {
++        let img_a = vk::Image::from_raw(0x80);
++        let img_b = vk::Image::from_raw(0x81);
++        let img_c = vk::Image::from_raw(0x82);
++        let r = color_range(0, 0);
++        let pending = [
++            PendingBackEntry {
++                image: img_a,
++                range: r,
++                from_layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
++                home_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
++            },
++            PendingBackEntry {
++                image: img_c,
++                range: r,
++                from_layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
++                home_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
++            },
++        ];
++        let mut away = stack_of(&[
++            layout_barrier(
++                img_a,
++                r,
++                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
++                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
++            ),
++            layout_barrier(
++                img_b,
++                r,
++                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
++                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
++            ),
++        ]);
++        assert!(merge_pending_back_with_away(&pending, &mut away));
++        assert_eq!(away.as_slice().len(), 2);
++        assert_eq!(away.as_slice()[0].image.as_raw(), 0x81);
++        assert_eq!(away.as_slice()[1].image.as_raw(), 0x82);
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/kept.rs b/crates/metal2vulkan-runtime/src/kept.rs
+index 87d107d..952893a 100644
+--- a/crates/metal2vulkan-runtime/src/kept.rs
++++ b/crates/metal2vulkan-runtime/src/kept.rs
+@@ -248,12 +248,18 @@ pub(crate) struct ByKind {
+     pub(crate) pipelines: Kept<ComputePipelineState>,
+     pub(crate) render_pipelines: Kept<RenderPipelineState>,
+     pub(crate) variants: Kept<Arc<Listed>>,
++    /// Queue-recycled boxed buffer for deferred post-render-pass layout-restoration barriers
++    /// (holds raw `vk::Image` handles only; cleared on reset and never retains objects).
++    pub(crate) pending_back_slot: Option<Box<crate::command::PendingBackBarriers>>,
+ }
+ 
+ impl ByKind {
+     /// Releases every object, keeping each list's capacity, within [`KEPT_BOUND`], for the next
+     /// recording.
+     pub(crate) fn clear(&mut self) {
++        if let Some(slot) = &mut self.pending_back_slot {
++            slot.clear();
++        }
+         self.buffers.clear();
+         self.textures.clear();
+         self.samplers.clear();
+diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
+index 17f13ae..e46a7fd 100644
+--- a/crates/metal2vulkan-runtime/src/pass.rs
++++ b/crates/metal2vulkan-runtime/src/pass.rs
+@@ -495,7 +495,12 @@ impl Resolve {
+         new: vk::ImageLayout,
+     ) -> vk::ImageMemoryBarrier2<'static> {
+         let a = &self.attachment;
+-        layout_barrier(a.image, range(a), old, new)
++        layout_barrier(a.image, self.range(), old, new)
++    }
++
++    /// Its level and layers, every aspect.
++    pub(crate) fn range(&self) -> vk::ImageSubresourceRange {
++        range(&self.attachment)
+     }
+ }
+ 
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index f66e995..603d23f 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -488,7 +488,7 @@ impl RecordedDynamicState {
+ }
+ 
+ /// Stack-backed barrier buffer (16 inline slots, zero heap allocation on normal passes).
+-struct StackBarriers {
++pub(crate) struct StackBarriers {
+     inline: [vk::ImageMemoryBarrier2<'static>; 16],
+     len: usize,
+     spill: Vec<vk::ImageMemoryBarrier2<'static>>,
+@@ -496,7 +496,7 @@ struct StackBarriers {
+ 
+ impl StackBarriers {
+     #[inline]
+-    fn new() -> Self {
++    pub(crate) fn new() -> Self {
+         Self {
+             inline: [vk::ImageMemoryBarrier2::default(); 16],
+             len: 0,
+@@ -505,7 +505,7 @@ impl StackBarriers {
+     }
+ 
+     #[inline]
+-    fn push(&mut self, b: vk::ImageMemoryBarrier2<'static>) {
++    pub(crate) fn push(&mut self, b: vk::ImageMemoryBarrier2<'static>) {
+         if self.spill.is_empty() && self.len < self.inline.len() {
+             self.inline[self.len] = b;
+             self.len += 1;
+@@ -519,18 +519,55 @@ impl StackBarriers {
+     }
+ 
+     #[inline]
+-    fn is_empty(&self) -> bool {
++    pub(crate) fn is_empty(&self) -> bool {
+         self.len == 0 && self.spill.is_empty()
+     }
+ 
+     #[inline]
+-    fn as_slice(&self) -> &[vk::ImageMemoryBarrier2<'static>] {
++    pub(crate) fn as_slice(&self) -> &[vk::ImageMemoryBarrier2<'static>] {
+         if self.spill.is_empty() {
+             &self.inline[..self.len]
+         } else {
+             &self.spill
+         }
+     }
++
++    #[inline]
++    pub(crate) fn as_mut_slice(&mut self) -> &mut [vk::ImageMemoryBarrier2<'static>] {
++        if self.spill.is_empty() {
++            &mut self.inline[..self.len]
++        } else {
++            &mut self.spill
++        }
++    }
++
++    /// Compacts `0..prefix_len` in-place keeping entries where `keep(i)` is true, followed by all
++    /// entries appended at `prefix_len..`.
++    pub(crate) fn retain_prefix_and_tail(&mut self, prefix_len: usize, keep: impl Fn(usize) -> bool) {
++        if self.spill.is_empty() {
++            let mut dst = 0usize;
++            for src in 0..self.len {
++                if src >= prefix_len || keep(src) {
++                    if dst != src {
++                        self.inline[dst] = self.inline[src];
++                    }
++                    dst += 1;
++                }
++            }
++            self.len = dst;
++        } else {
++            let mut dst = 0usize;
++            for src in 0..self.spill.len() {
++                if src >= prefix_len || keep(src) {
++                    if dst != src {
++                        self.spill[dst] = self.spill[src];
++                    }
++                    dst += 1;
++                }
++            }
++            self.spill.truncate(dst);
++        }
++    }
+ }
+ 
+ pub(crate) struct DeferredRendering {
+@@ -559,13 +596,6 @@ pub(crate) fn finish_deferred_rendering(building: &mut Building, deferred: Defer
+     } else {
+         (0, 0)
+     };
+-    let later = [memory_barrier(Reach::Commands)];
+-    let mut back = StackBarriers::new();
+-    for t in deferred.pass.targets() {
+-        if t.moves() {
+-            back.push(t.barrier(t.layout, t.attachment.home));
+-        }
+-    }
+     if core.counters.phase1 {
+         let mut flags = deferred.obs_pass_flags;
+         if deferred.obs_pass_draws == 0 {
+@@ -611,37 +641,26 @@ pub(crate) fn finish_deferred_rendering(building: &mut Building, deferred: Defer
+     if core.counters.phase1 {
+         core.counters.call_turnip_pass_tag(None);
+     }
+-    if back.is_empty() {
+-        building.owe_pass();
+-    } else {
+-        // SAFETY: `deferred.command` records outside any rendering; each moving target is in its
+-        // pass rendering layout and transitions back to its home layout.
+-        if prof_on {
+-            let t0 = crate::cpu_prof::now_ns();
+-            unsafe {
+-                device.cmd_pipeline_barrier2(
+-                    deferred.command,
+-                    &vk::DependencyInfo::default()
+-                        .memory_barriers(&later)
+-                        .image_memory_barriers(back.as_slice()),
+-                );
+-            }
+-            building.cpu_prof.tu_barrier_ns = building
+-                .cpu_prof
+-                .tu_barrier_ns
+-                .saturating_add(crate::cpu_prof::now_ns().saturating_sub(t0));
+-            building.cpu_prof.vk_barriers = building.cpu_prof.vk_barriers.saturating_add(1);
+-        } else {
+-            unsafe {
+-                device.cmd_pipeline_barrier2(
+-                    deferred.command,
+-                    &vk::DependencyInfo::default()
+-                        .memory_barriers(&later)
+-                        .image_memory_barriers(back.as_slice()),
+-                );
+-            }
++    let mut back: Option<Box<crate::command::PendingBackBarriers>> = None;
++    for t in deferred.pass.targets() {
++        if t.moves() {
++            back.get_or_insert_with(|| building.take_pending_back_buf(deferred.command))
++                .push(crate::command::PendingBackEntry {
++                    image: t.attachment.image,
++                    range: t.range(),
++                    from_layout: t.layout,
++                    home_layout: t.attachment.home,
++                });
++        }
++    }
++    match back {
++        None => building.owe_pass(),
++        Some(back) => {
++            // Defer layout restoration to merge into the next render pass's opening barrier, fold
++            // into the segment's closing barrier, or flush before any non-render command.
++            building.defer_back_barriers(back);
++            building.owe_pass();
+         }
+-        building.count(Metric::Barriers);
+     }
+     if prof_on {
+         let elapsed = crate::cpu_prof::now_ns().saturating_sub(prof_t0);
+@@ -1819,7 +1838,7 @@ fn begin_inner(
+     }
+     building.overs_before_ex(overs_before_iter(), false)?;
+     let opens = building.opens_command_buffer();
+-    let command = building.ordered_command()?;
++    let command = building.ordered_command_for_render()?;
+     let overwrite_moves = if overwrite_len > 0 {
+         building.aliases_overwrite(overwrite_buf[..overwrite_len].iter().flatten().copied())
+     } else {
+@@ -1876,6 +1895,16 @@ fn begin_inner(
+             }
+         }
+     }
++    if let Some(pending_back) = building.take_pending_back() {
++        debug_assert!(!opens);
++        debug_assert!(pending_back.command() == command);
++        if !crate::command::merge_pending_back_with_away(pending_back.as_slice(), &mut away) {
++            // Rare partial subresource overlap on the same image: restore the previous pass's
++            // attachments in a standalone barrier before issuing this pass's opening barrier.
++            building.emit_back_barriers(&pending_back);
++        }
++        building.recycle_pending_back_buf(pending_back);
++    }
+     let device = &core.device;
+     // A pass that opens its command buffer and moves no attachment needs no first barrier: each
+     // earlier command buffer on the queue ended with one that orders it before every later
+@@ -5204,25 +5233,7 @@ impl RenderCommandEncoder {
+                 return;
+             }
+         }
+-        let later = [memory_barrier(Reach::Commands)];
+         let looped = vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
+-        let moved = &self.moved;
+-        let mut back = StackBarriers::new();
+-        for t in self.pass.targets() {
+-            if t.moves() && !moved.iter().any(|m| m.hazard == t.texture.hazard_id()) {
+-                back.push(t.barrier(t.layout, t.attachment.home));
+-            }
+-        }
+-        for m in moved {
+-            back.push(layout_barrier(m.image, m.whole, looped, m.home));
+-        }
+-        if self.pass.resolving {
+-            for r in self.pass.resolves() {
+-                if r.moves() {
+-                    back.push(r.barrier(r.layout, r.attachment.home));
+-                }
+-            }
+-        }
+         let device = &core.device;
+         if core.counters.phase1 {
+             let mut flags = self.obs_pass_flags;
+@@ -5275,39 +5286,61 @@ impl RenderCommandEncoder {
+                 building.count(Metric::Resolves);
+             }
+         }
+-        if back.is_empty() {
+-            // Nothing moves home: the barrier that orders the pass before later commands is the
+-            // segment's next command's, or its end's.
+-            building.owe_pass();
+-        } else {
+-            // SAFETY: the command buffer records outside any rendering; each attachment the
+-            // barrier moves is in the layout the pass rendered it in.
+-            if prof_on {
+-                let t0 = crate::cpu_prof::now_ns();
+-                unsafe {
+-                    device.cmd_pipeline_barrier2(
+-                        self.command,
+-                        &vk::DependencyInfo::default()
+-                            .memory_barriers(&later)
+-                            .image_memory_barriers(back.as_slice()),
+-                    );
+-                }
+-                building.cpu_prof.tu_barrier_ns = building
+-                    .cpu_prof
+-                    .tu_barrier_ns
+-                    .saturating_add(crate::cpu_prof::now_ns().saturating_sub(t0));
+-                building.cpu_prof.vk_barriers = building.cpu_prof.vk_barriers.saturating_add(1);
+-            } else {
+-                unsafe {
+-                    device.cmd_pipeline_barrier2(
+-                        self.command,
+-                        &vk::DependencyInfo::default()
+-                            .memory_barriers(&later)
+-                            .image_memory_barriers(back.as_slice()),
+-                    );
++        let mut back: Option<Box<crate::command::PendingBackBarriers>> = None;
++        let moved = &self.moved;
++        for t in self.pass.targets() {
++            if t.moves() && !moved.iter().any(|m| m.hazard == t.texture.hazard_id()) {
++                back.get_or_insert_with(|| building.take_pending_back_buf(self.command))
++                    .push(crate::command::PendingBackEntry {
++                        image: t.attachment.image,
++                        range: t.range(),
++                        from_layout: t.layout,
++                        home_layout: t.attachment.home,
++                    });
++            }
++        }
++        for m in moved {
++            back.get_or_insert_with(|| building.take_pending_back_buf(self.command))
++                .push(crate::command::PendingBackEntry {
++                    image: m.image,
++                    range: m.whole,
++                    from_layout: looped,
++                    home_layout: m.home,
++                });
++        }
++        if self.pass.resolving {
++            for r in self.pass.resolves() {
++                if r.moves() {
++                    back.get_or_insert_with(|| building.take_pending_back_buf(self.command))
++                        .push(crate::command::PendingBackEntry {
++                            image: r.attachment.image,
++                            range: r.range(),
++                            from_layout: r.layout,
++                            home_layout: r.attachment.home,
++                        });
+                 }
+             }
+-            building.count(Metric::Barriers);
++        }
++        let has_resolve_copy =
++            self.pass.resolving && self.pass.resolves().any(|r| r.copy.is_some());
++        match back {
++            None => {
++                // Nothing moves home: the barrier that orders the pass before later commands is
++                // the segment's next command's, or its end's.
++                building.owe_pass();
++            }
++            Some(back) if !has_resolve_copy => {
++                // Defer layout restoration to merge into the next render pass's opening barrier,
++                // fold into the segment's closing barrier, or flush before any non-render command.
++                building.defer_back_barriers(back);
++                building.owe_pass();
++            }
++            Some(back) => {
++                // A resolve-image copy immediately below requires the resolve image in its home
++                // (`TRANSFER_SRC_OPTIMAL`) layout right now.
++                building.emit_back_barriers(&back);
++                building.recycle_pending_back_buf(back);
++            }
+         }
+         if prof_on {
+             let elapsed = crate::cpu_prof::now_ns().saturating_sub(prof_t0);

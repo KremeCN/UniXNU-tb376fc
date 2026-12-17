@@ -1,0 +1,844 @@
+Subject: metal2vulkan-runtime: recycle render scratch, box deferred pass state, hoist PF body scan
+
+Eliminate per-render-pass heap allocation/free churn, shrink Building and
+RenderCommandEncoder below baseline to keep boxed bridge encoders safely under
+the 8 KB allocator cliff, and hoist redundant per-draw scans:
+- Add boxed, queue-recycled RenderScratch (Tables with O(dirty) bitmask reset
+  for 31 buffers, 128 textures, and 16 samplers, plus push/blocks/vertex_facts
+  Vecs) stored behind an 8 B Option<Box<RenderScratch>> on kept::ByKind.
+- Box Building::deferred_rendering as Option<Box<DeferredRendering>> recycled
+  through kept::ByKind::deferred_slot (dropping Pass on recycle so zero
+  textures are retained) and pass only 32 B FusedCarry inside BeganRender,
+  shrinking Building and RenderCommandEncoder by ~900 B below baseline while
+  keeping Pass::colors compact as Vec<Option<Target>>.
+- Initialize only slot 0 in EncoderInitialState::for_area and fast-path single
+  viewport/scissor updates without copying all 16 slots.
+- Hoist pass-fusion non-attachment write and target-alias checks into
+  Facts::find() and skip them once pf_body_unsafe is set outside phase1 tracing.
+
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index 799dba2..db1924b 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -247,8 +247,9 @@ pub(crate) struct Building {
+     pub(crate) obs5_scene_id: u32,
+     pub(crate) obs5_frame_id: u32,
+     pub(crate) prev_render: Option<crate::counters::FusionEncoderSummary>,
+-    /// OPT-PF Part A: open `vkCmdBeginRendering` parked from a fusible render encoder.
+-    pub(crate) deferred_rendering: Option<crate::render_encoder::DeferredRendering>,
++    /// OPT-PF Part A: open `vkCmdBeginRendering` parked from a fusible render encoder (boxed to
++    /// keep `Building` and `RenderCommandEncoder` compact; recycled via `ByKind::deferred_slot`).
++    pub(crate) deferred_rendering: Option<Box<crate::render_encoder::DeferredRendering>>,
+     /// Deferred post-render-pass layout-restoration barriers awaiting merge into the next render
+     /// pass's opening barrier, folding into `record::end()`, or flush before non-render commands.
+     /// Boxed (8 B on `Building`) and recycled via `ByKind::pending_back_slot`.
+@@ -1265,6 +1266,29 @@ impl Building {
+         }
+     }
+ 
++    /// Parks `value` in `self.deferred_rendering`, reusing the queue-recycled
++    /// `ByKind::deferred_slot` allocation when available (zero per-pass heap alloc in steady state).
++    pub(crate) fn park_deferred_rendering(&mut self, value: crate::render_encoder::DeferredRendering) {
++        let mut boxed = self
++            .gpu
++            .kept
++            .deferred_slot
++            .take()
++            .unwrap_or_else(|| Box::new(crate::render_encoder::DeferredRendering::empty()));
++        *boxed = value;
++        self.deferred_rendering = Some(boxed);
++    }
++
++    /// Drops any `Pass` references held by `boxed` and returns the allocation to
++    /// `ByKind::deferred_slot` for reuse on later passes and command buffers.
++    pub(crate) fn recycle_deferred_box(
++        &mut self,
++        mut boxed: Box<crate::render_encoder::DeferredRendering>,
++    ) {
++        boxed.clear_for_reuse();
++        self.gpu.kept.deferred_slot = Some(boxed);
++    }
++
+     /// Takes the queue-recycled boxed [`PendingBackBarriers`] buffer (allocating once per queue
+     /// slot) and resets it for `command`.
+     pub(crate) fn take_pending_back_buf(
+@@ -1897,6 +1921,26 @@ impl Building {
+         self.gpu.kept.buffers.hold(buffer);
+     }
+ 
++    /// Takes the recycled per-render-encoder scratch storage from the queue-recycled boxed slot
++    /// (allocating once per queue slot).
++    pub(crate) fn take_render_scratch(&mut self) -> crate::render_encoder::RenderScratch {
++        match &mut self.gpu.kept.render_scratch {
++            Some(slot) if slot.is_populated() => slot.take_for_encoder(),
++            _ => crate::render_encoder::RenderScratch::new(),
++        }
++    }
++
++    /// Resets and returns `scratch` to this command buffer's queue-recycled boxed [`ByKind`]
++    /// storage so subsequent render passes and command buffers reuse its backing capacities
++    /// without allocation.
++    pub(crate) fn return_render_scratch(&mut self, mut scratch: crate::render_encoder::RenderScratch) {
++        scratch.reset();
++        match &mut self.gpu.kept.render_scratch {
++            Some(slot) => **slot = scratch,
++            None => self.gpu.kept.render_scratch = Some(Box::new(scratch)),
++        }
++    }
++
+     /// Keeps `buffer` as [`keep`](Self::keep) does, and lends it for a binding slot: no count
+     /// changes but at the recording's first use of it.
+     ///
+diff --git a/crates/metal2vulkan-runtime/src/kept.rs b/crates/metal2vulkan-runtime/src/kept.rs
+index 952893a..c99a795 100644
+--- a/crates/metal2vulkan-runtime/src/kept.rs
++++ b/crates/metal2vulkan-runtime/src/kept.rs
+@@ -251,6 +251,12 @@ pub(crate) struct ByKind {
+     /// Queue-recycled boxed buffer for deferred post-render-pass layout-restoration barriers
+     /// (holds raw `vk::Image` handles only; cleared on reset and never retains objects).
+     pub(crate) pending_back_slot: Option<Box<crate::command::PendingBackBarriers>>,
++    /// Queue-recycled boxed per-render-encoder scratch tables and byte vectors (8 B on `ByKind`;
++    /// zero `Lent<T>` borrows remain after reset).
++    pub(crate) render_scratch: Option<Box<crate::render_encoder::RenderScratch>>,
++    /// Queue-recycled boxed `DeferredRendering` storage for OPT-PF pass fusion (8 B on `ByKind`;
++    /// cleared to an empty `Pass` before returning so zero textures are retained).
++    pub(crate) deferred_slot: Option<Box<crate::render_encoder::DeferredRendering>>,
+ }
+ 
+ impl ByKind {
+@@ -260,6 +266,14 @@ impl ByKind {
+         if let Some(slot) = &mut self.pending_back_slot {
+             slot.clear();
+         }
++        if let Some(scratch) = &mut self.render_scratch {
++            if scratch.is_populated() {
++                scratch.reset();
++            }
++        }
++        if let Some(slot) = &mut self.deferred_slot {
++            slot.clear_for_reuse();
++        }
+         self.buffers.clear();
+         self.textures.clear();
+         self.samplers.clear();
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 603d23f..769881a 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -168,6 +168,19 @@ pub(crate) struct PfPassSpec {
+     pub(crate) slots: [Option<PfAttachmentSpec>; 10],
+ }
+ 
++impl PfPassSpec {
++    fn empty() -> Self {
++        Self {
++            area: [0, 0],
++            reach: [0, 0],
++            layers: 0,
++            samples: vk::SampleCountFlags::TYPE_1,
++            resolving: false,
++            slots: [None; 10],
++        }
++    }
++}
++
+ #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+ pub(crate) struct PfEndConditions {
+     pub(crate) resolving: bool,
+@@ -585,9 +598,50 @@ pub(crate) struct DeferredRendering {
+     pub(crate) obs_fusible: bool,
+ }
+ 
++impl DeferredRendering {
++    /// Empty placeholder used to initialize or recycle a boxed `DeferredRendering` slot without
++    /// retaining any textures or attachments.
++    pub(crate) fn empty() -> Self {
++        Self {
++            command: vk::CommandBuffer::null(),
++            pass: Pass::empty_for_drop(),
++            spec: PfPassSpec::empty(),
++            dontcare_mask: (0, false, false),
++            drew: false,
++            pass_drew: false,
++            fused_encoders: 0,
++            obs_encoder_seq: 0,
++            obs_resumed_pass_idx: 0,
++            obs_pass_flags: 0,
++            obs_pass_draws: 0,
++            obs_fusible: false,
++        }
++    }
++
++    /// Drops any `Pass` references so the heap box can be recycled safely across passes and CBs.
++    #[inline]
++    pub(crate) fn clear_for_reuse(&mut self) {
++        self.command = vk::CommandBuffer::null();
++        self.pass = Pass::empty_for_drop();
++    }
++}
++
++/// Scalar pass-fusion state carried from a parked `DeferredRendering` into the fused successor
++/// encoder (32 B, avoiding returning a full `DeferredRendering` inside `BeganRender`).
++#[derive(Clone, Copy)]
++struct FusedCarry {
++    drew: bool,
++    pass_drew: bool,
++    fused_encoders: u32,
++    obs_encoder_seq: u64,
++    obs_resumed_pass_idx: u32,
++    obs_pass_flags: u32,
++    obs_pass_draws: u32,
++}
++
+ /// Flushes a parked `DeferredRendering` on `building`, executing the exact `cmd_end_rendering`
+ /// and `back`-barrier / `owe_pass` tail that `RenderCommandEncoder::end()` deferred.
+-pub(crate) fn finish_deferred_rendering(building: &mut Building, deferred: DeferredRendering) {
++pub(crate) fn finish_deferred_rendering(building: &mut Building, deferred: Box<DeferredRendering>) {
+     let core = Arc::clone(building.device.core());
+     let device = &core.device;
+     let prof_on = building.cpu_prof.enabled;
+@@ -667,6 +721,7 @@ pub(crate) fn finish_deferred_rendering(building: &mut Building, deferred: Defer
+         let inner = building.cpu_prof.total_tu_ns().saturating_sub(prof_inner0);
+         crate::cpu_prof::CpuProfAcc::add_exclusive(&mut building.cpu_prof.m2v_pass_end_ns, elapsed, inner);
+     }
++    building.recycle_deferred_box(deferred);
+     core.counters.note_pf_deferred_flush();
+ }
+ 
+@@ -694,20 +749,33 @@ struct EncoderInitialState {
+     topology: Option<(vk::PrimitiveTopology, bool)>,
+ }
+ 
++const ZERO_VIEWPORT: Viewport = Viewport {
++    origin_x: 0.0,
++    origin_y: 0.0,
++    width: 0.0,
++    height: 0.0,
++    znear: 0.0,
++    zfar: 0.0,
++};
++
+ impl EncoderInitialState {
+     fn for_area([width, height]: [u32; 2]) -> Self {
++        let mut viewports = [ZERO_VIEWPORT; MAX_VIEWPORTS];
++        viewports[0] = Viewport {
++            origin_x: 0.0,
++            origin_y: 0.0,
++            width: f64::from(width),
++            height: f64::from(height),
++            znear: 0.0,
++            zfar: 1.0,
++        };
++        let mut scissors = [[[0, 0], [0, 0]]; MAX_VIEWPORTS];
++        scissors[0] = [[0, width], [0, height]];
+         Self {
+             tests: Tests::of(&DepthStencilDescriptor::default()),
+-            viewports: [Viewport {
+-                origin_x: 0.0,
+-                origin_y: 0.0,
+-                width: f64::from(width),
+-                height: f64::from(height),
+-                znear: 0.0,
+-                zfar: 1.0,
+-            }; MAX_VIEWPORTS],
++            viewports,
+             viewport_count: 1,
+-            scissors: [[[0, width], [0, height]]; MAX_VIEWPORTS],
++            scissors,
+             scissor_count: 1,
+             cull_mode: CullMode::None,
+             winding: Winding::Clockwise,
+@@ -730,7 +798,7 @@ struct BeganRender {
+     pass: Pass,
+     command: vk::CommandBuffer,
+     visibility: Option<Visibility>,
+-    fused_from: Option<DeferredRendering>,
++    fused_from: Option<FusedCarry>,
+     rendering_open: bool,
+ }
+ 
+@@ -907,6 +975,12 @@ struct Facts {
+     /// The draw's push carries a storage texture's level count or first level element
+     /// ([`FieldValue::TextureLevels`], [`FieldValue::TextureLevelBase`]).
+     levels: bool,
++    /// Cached pass-fusion body-safety check: whether bound/declared non-attachment resources are
++    /// written by this draw's pipeline + binding state.
++    pf_writes_non_att: bool,
++    /// Cached pass-fusion body-safety check: whether any bound texture or buffer aliases one of
++    /// the current pass's targets by hazard id or memory span.
++    pf_aliases_target: bool,
+ }
+ 
+ impl Facts {
+@@ -923,6 +997,7 @@ impl Facts {
+         tables: &[Tables; 2],
+         pass: &Pass,
+         declared: &Declarations,
++        track_pf_body: bool,
+     ) -> Result<(), Error> {
+         self.vertex.clear();
+         for &(binding, index) in &draws.bindings {
+@@ -1005,13 +1080,58 @@ impl Facts {
+                 FieldValue::TextureLevels(_) | FieldValue::TextureLevelBase(_)
+             )
+         });
+-        self.attachments = !draws.fetched.is_empty()
+-            || (draws.textures.iter()).any(|&(table, slot, _)| {
+-                tables[table].texture(slot).is_some_and(|texture| {
+-                    let hazard = texture.hazard_id();
+-                    pass.targets().any(|t| t.texture.hazard_id() == hazard)
++        let mut attachments = !draws.fetched.is_empty();
++        let mut pf_aliases_target = false;
++        for &(table, slot, _) in &draws.textures {
++            if let Some(texture) = tables[table].texture(slot) {
++                let hazard = texture.hazard_id();
++                let sp = if track_pf_body && !pf_aliases_target {
++                    texture.obs_span()
++                } else {
++                    None
++                };
++                if !attachments || (track_pf_body && !pf_aliases_target) {
++                    for t in pass.targets() {
++                        if t.texture.hazard_id() == hazard {
++                            attachments = true;
++                            if track_pf_body {
++                                pf_aliases_target = true;
++                            }
++                            break;
++                        }
++                        if track_pf_body
++                            && !pf_aliases_target
++                            && sp.zip(t.texture.obs_span()).is_some_and(|(a, b)| a.meets(b))
++                        {
++                            pf_aliases_target = true;
++                        }
++                    }
++                }
++                if attachments && (!track_pf_body || pf_aliases_target) {
++                    break;
++                }
++            }
++        }
++        if track_pf_body && !pf_aliases_target {
++            pf_aliases_target = draws.buffers.iter().any(|&(table, slot, _)| {
++                tables[table].buffer(slot).is_some_and(|buf| {
++                    let hz = buf.id();
++                    let sp = buf.span();
++                    pass.targets().any(|t| {
++                        t.texture.hazard_id() == hz
++                            || t.texture.obs_span().is_some_and(|ts| sp.meets(ts))
++                    })
+                 })
+             });
++        }
++        self.attachments = attachments;
++        self.pf_aliases_target = pf_aliases_target;
++        self.pf_writes_non_att = track_pf_body
++            && (draws.writes_unbound
++                || declared.host_write
++                || draws.buffers.iter().any(|&(_, _, a)| a.writes())
++                || draws.textures.iter().any(|&(_, _, a)| a.writes())
++                || declared.each.iter().any(|d| d.1.writes()));
+         let copied = |buffer: &Arc<BufferInner>| buffer.held().1.is_some();
+         self.managed = (draws.buffers.iter())
+             .any(|&(table, slot, _)| tables[table].buffer(slot).is_some_and(copied))
+@@ -1065,11 +1185,16 @@ enum Bound {
+ }
+ 
+ /// One function's argument tables: their objects borrowed from what the command buffer keeps
+-/// (`crate::kept`).
++/// (`crate::kept`). Dirty bitmasks track which slots were bound during the current render pass so
++/// [`Tables::reset`] clears only touched slots in O(dirty) without reallocating the backing Vecs.
++#[derive(Default)]
+ struct Tables {
+     buffers: Vec<Bound>,
+     textures: Vec<Option<Lent<Texture>>>,
+     samplers: Vec<Option<Lent<SamplerState>>>,
++    buf_dirty: u32,
++    tex_dirty: [u64; 2],
++    samp_dirty: u16,
+     /// The textures bound that are over a buffer in an image of their own (`crate::over`).
+     copied: u32,
+ }
+@@ -1080,16 +1205,64 @@ impl Tables {
+             buffers: vec![Bound::Empty; BUFFER_SLOTS as usize],
+             textures: vec![None; TEXTURE_SLOTS as usize],
+             samplers: vec![None; SAMPLER_SLOTS as usize],
++            buf_dirty: 0,
++            tex_dirty: [0; 2],
++            samp_dirty: 0,
+             copied: 0,
+         }
+     }
+ 
++    #[inline]
++    fn set_buffer(&mut self, slot: usize, bound: Bound) {
++        self.buffers[slot] = bound;
++        self.buf_dirty |= 1u32 << slot;
++    }
++
+     /// Binds `texture` at `slot`, counting it where it is over a buffer in an image of its own.
++    #[inline]
+     fn set_texture(&mut self, slot: u32, texture: Option<Lent<Texture>>) {
+-        let held = &mut self.textures[slot as usize];
++        let s = slot as usize;
++        let held = &mut self.textures[s];
+         self.copied =
+             self.copied - over::copied(held.as_deref()) + over::copied(texture.as_deref());
+         *held = texture;
++        self.tex_dirty[s >> 6] |= 1u64 << (s & 63);
++    }
++
++    #[inline]
++    fn set_sampler(&mut self, slot: usize, sampler: Option<Lent<SamplerState>>) {
++        self.samplers[slot] = sampler;
++        self.samp_dirty |= 1u16 << slot;
++    }
++
++    /// Clears every slot dirtied during this pass back to empty, preserving all Vec capacities.
++    fn reset(&mut self) {
++        let mut bm = self.buf_dirty;
++        while bm != 0 {
++            let i = bm.trailing_zeros() as usize;
++            self.buffers[i] = Bound::Empty;
++            bm &= bm - 1;
++        }
++        self.buf_dirty = 0;
++
++        for word in 0..2 {
++            let mut tm = self.tex_dirty[word];
++            while tm != 0 {
++                let bit = tm.trailing_zeros() as usize;
++                self.textures[(word << 6) | bit] = None;
++                tm &= tm - 1;
++            }
++            self.tex_dirty[word] = 0;
++        }
++
++        let mut sm = self.samp_dirty;
++        while sm != 0 {
++            let i = sm.trailing_zeros() as usize;
++            self.samplers[i] = None;
++            sm &= sm - 1;
++        }
++        self.samp_dirty = 0;
++        self.copied = 0;
+     }
+ 
+     /// The buffer bound at `slot`, where a buffer is.
+@@ -1129,6 +1302,68 @@ impl Tables {
+     }
+ }
+ 
++/// Reusable per-render-encoder scratch storage recycled across passes within a command buffer and
++/// across command buffers through a boxed slot on [`crate::kept::ByKind`].
++#[derive(Default)]
++pub(crate) struct RenderScratch {
++    tables: [Tables; 2],
++    push: Vec<u8>,
++    blocks: [Vec<u8>; 2],
++    vertex_facts: Vec<(u32, vk::Buffer, u64)>,
++    populated: bool,
++}
++
++impl RenderScratch {
++    pub(crate) fn new() -> Self {
++        Self {
++            tables: [Tables::new(), Tables::new()],
++            push: Vec::new(),
++            blocks: [Vec::new(), Vec::new()],
++            vertex_facts: Vec::new(),
++            populated: true,
++        }
++    }
++
++    #[inline]
++    pub(crate) fn is_populated(&self) -> bool {
++        self.populated
++    }
++
++    /// Moves the populated `Tables` and scratch `Vec`s out of the recycled box, leaving an empty
++    /// placeholder (`populated = false`) inside the box so it stays allocated on `ByKind`.
++    #[inline]
++    pub(crate) fn take_for_encoder(&mut self) -> Self {
++        debug_assert!(self.populated);
++        std::mem::take(self)
++    }
++
++    /// Clears every bound borrow (`Lent<T>`) in O(dirty slots) and clears scratch buffers while
++    /// retaining backing heap allocations within bounded capacity.
++    pub(crate) fn reset(&mut self) {
++        self.tables[VERTEX].reset();
++        self.tables[FRAGMENT].reset();
++        const SCRATCH_CAP_BOUND: usize = 4096;
++        if self.push.capacity() > SCRATCH_CAP_BOUND {
++            self.push = Vec::new();
++        } else {
++            self.push.clear();
++        }
++        for block in &mut self.blocks {
++            if block.capacity() > SCRATCH_CAP_BOUND {
++                *block = Vec::new();
++            } else {
++                block.clear();
++            }
++        }
++        if self.vertex_facts.capacity() > 64 {
++            self.vertex_facts = Vec::new();
++        } else {
++            self.vertex_facts.clear();
++        }
++        self.populated = true;
++    }
++}
++
+ /// What a draw of `draws` reaches through its slots with `tables` bound and through the
+ /// `use_resource` declarations `declared`, as the copies over buffers read it (`crate::over`), in
+ /// order: its buffers where `buffers`, then its textures, then the declared textures and, where
+@@ -1452,12 +1687,17 @@ impl CommandBuffer {
+                     ),
+                 };
+                 let obs_used_visibility = visibility.is_some();
++                let scratch = building.take_render_scratch();
++                let facts = Facts {
++                    vertex: scratch.vertex_facts,
++                    ..Facts::default()
++                };
+                 Ok(RenderCommandEncoder {
+                     command_buffer: self.clone(),
+                     core,
+                     building: Some(building),
+                     command,
+-                    tables: [Tables::new(), Tables::new()],
++                    tables: scratch.tables,
+                     pipeline: None,
+                     factors: None,
+                     renders_into: false,
+@@ -1488,10 +1728,10 @@ impl CommandBuffer {
+                     moved: Vec::new(),
+                     shadowed: Vec::new(),
+                     shadow_slots: Vec::new(),
+-                    facts: Facts::default(),
++                    facts,
+                     declared: Declarations::default(),
+-                    push: Vec::new(),
+-                    blocks: [Vec::new(), Vec::new()],
++                    push: scratch.push,
++                    blocks: scratch.blocks,
+                     push_filled: false,
+                     obs_encoder_kinds: 0,
+                     obs_encoder_seq,
+@@ -1761,11 +2001,21 @@ fn begin_inner(
+                 saved_barriers,
+             );
+             let command = deferred.command;
++            let carry = FusedCarry {
++                drew: deferred.drew,
++                pass_drew: deferred.pass_drew,
++                fused_encoders: deferred.fused_encoders,
++                obs_encoder_seq: deferred.obs_encoder_seq,
++                obs_resumed_pass_idx: deferred.obs_resumed_pass_idx,
++                obs_pass_flags: deferred.obs_pass_flags,
++                obs_pass_draws: deferred.obs_pass_draws,
++            };
++            building.recycle_deferred_box(deferred);
+             return Ok(BeganRender {
+                 pass,
+                 command,
+                 visibility: None,
+-                fused_from: Some(deferred),
++                fused_from: Some(carry),
+                 rendering_open: true,
+             });
+         }
+@@ -2052,7 +2302,7 @@ impl RenderCommandEncoder {
+             }
+             None => Bound::Empty,
+         };
+-        self.tables[table].buffers[slot] = bound;
++        self.tables[table].set_buffer(slot, bound);
+         self.changed();
+         Ok(())
+     }
+@@ -2073,9 +2323,11 @@ impl RenderCommandEncoder {
+     }
+ 
+     fn set_buffer_offset(&mut self, table: usize, offset: u64, index: u32) -> Result<(), Error> {
+-        match &mut self.tables[table].buffers[slot(index)?] {
++        let slot = slot(index)?;
++        match &mut self.tables[table].buffers[slot] {
+             Bound::Buffer { offset: bound, .. } => {
+                 *bound = offset;
++                self.tables[table].buf_dirty |= 1u32 << slot;
+                 self.changed();
+                 Ok(())
+             }
+@@ -2113,7 +2365,7 @@ impl RenderCommandEncoder {
+         }
+         let placed = self.building().write_ring_placed(bytes)?;
+         // At most one chunk, 64 KiB.
+-        self.tables[table].buffers[slot] = Bound::Bytes(placed, bytes.len() as u32);
++        self.tables[table].set_buffer(slot, Bound::Bytes(placed, bytes.len() as u32));
+         self.changed();
+         Ok(())
+     }
+@@ -2287,7 +2539,7 @@ impl RenderCommandEncoder {
+         if held.as_ref().map(Lent::address) == lent.as_ref().map(Lent::address) {
+             return Ok(());
+         }
+-        self.tables[table].samplers[index as usize] = lent;
++        self.tables[table].set_sampler(index as usize, lent);
+         self.push_filled = false;
+         Ok(())
+     }
+@@ -2706,8 +2958,11 @@ impl RenderCommandEncoder {
+                 kind: DrawKind::Viewports,
+             }));
+         }
+-        let mut checked = self.viewports;
+-        for (at, viewport) in checked.iter_mut().zip(viewports) {
++        if viewports.len() == 1 {
++            return self.set_viewport(viewports[0]);
++        }
++        let mut checked = [ZERO_VIEWPORT; MAX_VIEWPORTS];
++        for (at, viewport) in checked[..viewports.len()].iter_mut().zip(viewports) {
+             *at = self.checked(*viewport)?;
+         }
+         if fe_dedup_enabled()
+@@ -2719,7 +2974,7 @@ impl RenderCommandEncoder {
+         {
+             return Ok(());
+         }
+-        self.viewports = checked;
++        self.viewports[..viewports.len()].copy_from_slice(&checked[..viewports.len()]);
+         self.viewports_set(viewports.len());
+         Ok(())
+     }
+@@ -2735,7 +2990,11 @@ impl RenderCommandEncoder {
+                 kind: DrawKind::Viewports,
+             }));
+         }
+-        let mut cut = self.scissors;
++        if rects.len() == 1 {
++            self.set_scissor_rect(rects[0]);
++            return Ok(());
++        }
++        let mut cut = [[[0, 0], [0, 0]]; MAX_VIEWPORTS];
+         for (at, rect) in rects.iter().enumerate() {
+             cut[at] = self.cut(*rect);
+         }
+@@ -2745,7 +3004,7 @@ impl RenderCommandEncoder {
+         {
+             return Ok(());
+         }
+-        self.scissors = cut;
++        self.scissors[..rects.len()].copy_from_slice(&cut[..rects.len()]);
+         self.scissor_count = rects.len();
+         self.dirty |= VIEWPORT;
+         Ok(())
+@@ -3651,9 +3910,11 @@ impl RenderCommandEncoder {
+                 Some((buffer, reached, place, vk::IndexType::from_raw(ty.as_raw())))
+             }
+         };
++        let need_pf_body =
++            self.core.counters.phase1 || (pass_fusion_enabled() && !self.pf_body_unsafe);
+         if !self.facts.held {
+             self.facts
+-                .find(draws, &self.tables, &self.pass, &self.declared)?;
++                .find(draws, &self.tables, &self.pass, &self.declared, need_pf_body)?;
+         }
+         // Metal orders a colour attachment's read (`[[color(n)]]`) after every earlier fragment of
+         // the pass, with no barrier from the program: after a draw of the pass, a draw that reads
+@@ -3671,34 +3932,8 @@ impl RenderCommandEncoder {
+         }
+         let obs_declared = !draws.fetched.is_empty();
+         let obs_indirect = draws.reads_unbound || draws.writes_unbound;
+-        let track_pf_body = self.core.counters.phase1 || pass_fusion_enabled();
+-        let (obs_writes_non_att, obs_aliases_target) = if track_pf_body {
+-            let writes = draws.writes_unbound
+-                || self.declared.host_write
+-                || draws.buffers.iter().any(|&(_, _, a)| a.writes())
+-                || draws.textures.iter().any(|&(_, _, a)| a.writes())
+-                || self.declared.each.iter().any(|d| d.1.writes());
+-            let aliases = !self.obs_read_attachment_alias
+-                && (draws.textures.iter().any(|&(table, slot, _)| {
+-                    self.tables[table].texture(slot).is_some_and(|tex| {
+-                        let hz = tex.hazard_id();
+-                        let sp = tex.obs_span();
+-                        self.pass.targets().any(|t| {
+-                            t.texture.hazard_id() == hz
+-                                || sp.zip(t.texture.obs_span()).is_some_and(|(a, b)| a.meets(b))
+-                        })
+-                    })
+-                }) || draws.buffers.iter().any(|&(table, slot, _)| {
+-                    self.tables[table].buffer(slot).is_some_and(|buf| {
+-                        let hz = buf.id();
+-                        let sp = buf.span();
+-                        self.pass.targets().any(|t| {
+-                            t.texture.hazard_id() == hz
+-                                || t.texture.obs_span().is_some_and(|ts| sp.meets(ts))
+-                        })
+-                    })
+-                }));
+-            (writes, aliases)
++        let (obs_writes_non_att, obs_aliases_target) = if need_pf_body {
++            (self.facts.pf_writes_non_att, self.facts.pf_aliases_target)
+         } else {
+             (false, false)
+         };
+@@ -5121,6 +5356,17 @@ impl RenderCommandEncoder {
+         self.end();
+     }
+ 
++    fn recycle_scratch(&mut self, building: &mut Building) {
++        let scratch = RenderScratch {
++            tables: std::mem::take(&mut self.tables),
++            push: std::mem::take(&mut self.push),
++            blocks: std::mem::take(&mut self.blocks),
++            vertex_facts: std::mem::take(&mut self.facts.vertex),
++            populated: true,
++        };
++        building.return_render_scratch(scratch);
++    }
++
+     fn end(&mut self) {
+         let prof_on = self.building.as_ref().is_some_and(|b| b.cpu_prof.enabled);
+         let (prof_t0, prof_inner0) = if prof_on {
+@@ -5135,6 +5381,7 @@ impl RenderCommandEncoder {
+         let Some(mut building) = self.building.take() else {
+             return;
+         };
++        self.recycle_scratch(&mut building);
+         let core = &*self.core;
+         let mut obs_fusible = false;
+         if core.counters.phase1 {
+@@ -5209,7 +5456,7 @@ impl RenderCommandEncoder {
+             };
+             if can_defer_pass_spec(pf_enabled, &end_cond, &spec) {
+                 let pass = std::mem::replace(&mut self.pass, Pass::empty_for_drop());
+-                building.deferred_rendering = Some(DeferredRendering {
++                building.park_deferred_rendering(DeferredRendering {
+                     command: self.command,
+                     pass,
+                     spec,
+@@ -6555,3 +6802,120 @@ mod m47_opt_tests {
+         assert_eq!(m.entries[1].access, crate::obs3::ACCESS_READ | crate::obs3::ACCESS_WRITE);
+     }
+ }
++
++#[cfg(test)]
++mod render_scratch_tests {
++    use super::*;
++    use ash::vk;
++
++    #[test]
++    fn render_scratch_dirty_bitmask_reset_and_boxed_slot_reuse() {
++        let mut slot = Box::new(RenderScratch::new());
++        assert!(slot.is_populated());
++
++        let mut scratch = slot.take_for_encoder();
++        assert!(!slot.is_populated());
++        assert!(scratch.is_populated());
++
++        let buf_ptr = scratch.tables[VERTEX].buffers.as_ptr();
++        let tex_ptr = scratch.tables[FRAGMENT].textures.as_ptr();
++        let samp_ptr = scratch.tables[FRAGMENT].samplers.as_ptr();
++
++        let placed = Placed {
++            buffer: vk::Buffer::null(),
++            offset: 64,
++            address: 0x1000,
++        };
++        scratch.tables[VERTEX].set_buffer(0, Bound::Bytes(placed, 16));
++        scratch.tables[VERTEX].set_buffer(30, Bound::Bytes(placed, 32));
++        scratch.tables[FRAGMENT].set_texture(3, None);
++        scratch.tables[FRAGMENT].set_texture(127, None);
++        scratch.tables[FRAGMENT].set_sampler(15, None);
++        scratch.tables[FRAGMENT].copied = 2;
++        scratch.push.extend_from_slice(&[1, 2, 3, 4]);
++        scratch.blocks[0].extend_from_slice(&[5, 6]);
++        scratch.blocks[1].extend_from_slice(&[7, 8, 9]);
++        scratch.vertex_facts.push((0, vk::Buffer::null(), 128));
++
++        assert_eq!(scratch.tables[VERTEX].buf_dirty, (1u32 << 0) | (1u32 << 30));
++        assert_eq!(scratch.tables[FRAGMENT].tex_dirty[0], 1u64 << 3);
++        assert_eq!(scratch.tables[FRAGMENT].tex_dirty[1], 1u64 << 63);
++        assert_eq!(scratch.tables[FRAGMENT].samp_dirty, 1u16 << 15);
++
++        let push_cap = scratch.push.capacity();
++        let blk0_cap = scratch.blocks[0].capacity();
++        let vf_cap = scratch.vertex_facts.capacity();
++
++        scratch.reset();
++        *slot = scratch;
++        assert!(slot.is_populated());
++
++        // Re-taking from the same Box preserves every backing Vec allocation without realloc.
++        let mut reused = slot.take_for_encoder();
++        assert!(!slot.is_populated());
++        assert_eq!(reused.tables[VERTEX].buffers.as_ptr(), buf_ptr);
++        assert_eq!(reused.tables[FRAGMENT].textures.as_ptr(), tex_ptr);
++        assert_eq!(reused.tables[FRAGMENT].samplers.as_ptr(), samp_ptr);
++        assert_eq!(reused.push.capacity(), push_cap);
++        assert_eq!(reused.blocks[0].capacity(), blk0_cap);
++        assert_eq!(reused.vertex_facts.capacity(), vf_cap);
++        assert_eq!(reused.tables[VERTEX].buf_dirty, 0);
++        assert_eq!(reused.tables[FRAGMENT].tex_dirty, [0, 0]);
++        assert_eq!(reused.tables[FRAGMENT].samp_dirty, 0);
++        assert_eq!(reused.tables[FRAGMENT].copied, 0);
++        assert!(matches!(reused.tables[VERTEX].buffers[0], Bound::Empty));
++        assert!(matches!(reused.tables[VERTEX].buffers[30], Bound::Empty));
++        assert!(reused.push.is_empty());
++        assert!(reused.blocks[0].is_empty());
++        assert!(reused.blocks[1].is_empty());
++        assert!(reused.vertex_facts.is_empty());
++
++        // Oversized scratch buffers are released instead of pinned forever.
++        reused.push.resize(8192, 0xAA);
++        reused.vertex_facts.resize(128, (0, vk::Buffer::null(), 0));
++        reused.reset();
++        assert_eq!(reused.push.capacity(), 0);
++        assert_eq!(reused.vertex_facts.capacity(), 0);
++    }
++
++    #[test]
++    fn encoder_initial_state_slot0_only_and_compact_struct_layouts() {
++        let init = EncoderInitialState::for_area([3504, 2190]);
++        assert_eq!(init.viewport_count, 1);
++        assert_eq!(init.scissor_count, 1);
++        assert_eq!(init.viewports[0].width, 3504.0);
++        assert_eq!(init.viewports[0].height, 2190.0);
++        assert_eq!(init.viewports[0].zfar, 1.0);
++        assert_eq!(init.viewports[1].width, 0.0);
++        assert_eq!(init.scissors[0], [[0, 3504], [0, 2190]]);
++        assert_eq!(init.scissors[1], [[0, 0], [0, 0]]);
++
++        let mut def = DeferredRendering::empty();
++        assert!(def.pass.colors.is_empty());
++        def.clear_for_reuse();
++        assert!(def.pass.colors.is_empty());
++        assert_eq!(def.command, vk::CommandBuffer::null());
++
++        // Guard against struct size regressions that push boxed NmbEncoder past 8 KB.
++        assert!(
++            std::mem::size_of::<Pass>() <= 320,
++            "Pass bloated to {} B",
++            std::mem::size_of::<Pass>()
++        );
++        assert!(
++            std::mem::size_of::<Building>() < 2600,
++            "Building bloated to {} B",
++            std::mem::size_of::<Building>()
++        );
++        assert!(
++            std::mem::size_of::<RenderCommandEncoder>() < 4800,
++            "RenderCommandEncoder bloated to {} B",
++            std::mem::size_of::<RenderCommandEncoder>()
++        );
++        assert!(
++            std::mem::size_of::<BeganRender>() < 384,
++            "BeganRender bloated to {} B",
++            std::mem::size_of::<BeganRender>()
++        );
++    }
++}
