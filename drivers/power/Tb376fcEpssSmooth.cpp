@@ -87,16 +87,23 @@ namespace {
 //     clamping hot Prime X4 (dom2, dpc=295) down to 1478 MHz (row 7, -45% X4 power on tsens0 s1..3)
 //     and Eff (dom0) to ~1075-1190 MHz -> keeps die cool (cap=0) and GPU OPP avg >= 9.7!
 //   - t1 ThermalCap (75-81.9 C soft cap) steps 5x A720-Big symmetrically to 1401 MHz (row 7) and caps
-//     avoided Prime X4 (dom2, dpc=295) down to 787 MHz (row 2) to free shared-die thermal headroom,
-//     keeping (0x7C, 0x83) 5-Big placement through 81.9 C and (0x03, 0x80) Eff only on >=82 C hard rail.
+//     avoided Prime X4 (dom2, dpc=295) down to its 480 MHz LUT floor (row 0) to bound post-boot
+//     all-core saturation peak die well below 83 C while keeping (0x7C, 0x83) 5-Big placement through
+//     81.9 C and (0x03, 0x80) Eff eviction strictly on the >=82 C hard rail.
 //   - t3 LaunchTurbo (< 68 C cold boot / fg+in >= 3 burst) caps <= 2323 MHz Big / <= 2300 MHz Prime
 //     so boot never spikes shared-die thermal peaks.
 constexpr uint32_t kSmoothEpssTierMhz[TB376FC_SMOOTH_CPU_TIER_COUNT][4] = {
-    {  700U,  800U,  800U,  800U }, // t0 Idle (>= 500ms or S2Idle): 614 / 787 / 787 / 787 MHz
-    { 1050U, 1420U,  850U, 1420U }, // t1 ThermalCap (75..81.9 C): 979 / 1401 / 787 / 1401 MHz
+    {  700U,  800U,  500U,  800U }, // t0 Idle (>= 500ms or S2Idle): 614 / 787 / 480 / 787 MHz
+    { 1050U, 1420U,  520U, 1420U }, // t1 ThermalCap (75..81.9 C): 979 / 1401 / 480 / 1401 MHz
     { 1200U, 1850U, 1550U, 1850U }, // t2 ActiveEff (120 Hz cool UI): ~1075-1190 / 1824 / 1478 / 1824 MHz
     { 1650U, 2350U, 2300U, 2350U }, // t3 LaunchTurbo (< 68 C burst): 1632 / 2323 / ~2169-2284 / 2323 MHz
 };
+
+constexpr int32_t kEpssWarmAppGraceMaxCpuDc = 775; // < 77.5 C CPU ceiling for bounded warm app-launch t2 grace
+constexpr int32_t kEpssWarmAppGraceMaxGpuDc = 750; // < 75.0 C GPU ceiling for bounded warm app-launch t2 grace
+constexpr int32_t kEpssPeakDieGuardCpuDc    = 780; // >= 78.0 C CPU -> unconditional t1 peak-die guard (Prime X4 480 MHz)
+constexpr int32_t kEpssHardReliefOnCpuDc    = 825; // >= 82.5 C CPU -> step t1 -> t0 (614/787/480/787 MHz) for <85 C rail
+constexpr int32_t kEpssHardReliefOffCpuDc   = 805; // <= 80.5 C CPU -> release hard relief back to t1 (-2.0 C hysteresis)
 
 #ifndef TB376FC_RTC_HOST_TEST
 volatile uint32_t gSmoothBootInit = 0U; // 0 = uninit, 1 = disabled, 2 = enabled
@@ -309,6 +316,12 @@ uint32_t tb376fc_epss_compute_touch_fast_tier(
     const int32_t cpuD = (tsensCpuDeciC > 0) ? tsensCpuDeciC : tsensMaxDeciC;
     const int32_t pkgD = (tsensMaxDeciC > 0) ? tsensMaxDeciC : cpuD;
 
+    if (tsensValid && (cpuD >= kEpssHardReliefOnCpuDc ||
+                       (cTier >= 2U && cpuD > kEpssHardReliefOffCpuDc))) {
+        // Hard CPU peak-die relief (>= 82.5 C, or cooling through > 80.5 C under cpuSevere):
+        // do NOT fast-ramp CPU back up to t1 on 120 Hz touch interrupts while DCVS holds t0!
+        return TB376FC_SMOOTH_CPU_TIER_IDLE;
+    }
     if (top >= 2U || cTier >= 1U || gTier >= 3U ||
         (tsensValid && (cpuD >= 750 || pkgD >= 790))) {
         return TB376FC_SMOOTH_CPU_TIER_THERMAL_CAP;
@@ -329,15 +342,19 @@ Tb376fcEpssCpuPrefPlan tb376fc_epss_plan_cpu_preference(
     Tb376fcEpssCpuPrefPlan plan = { 0ULL, 0ULL };
     const bool isSleep = (s2idleState == TB376FC_S2IDLE_STATE_DISPLAY_BLANKED ||
                           s2idleState == TB376FC_S2IDLE_STATE_QUIESCED);
-    if (isSleep || cpuTier == TB376FC_SMOOTH_CPU_TIER_IDLE) {
-        // S2Idle & awake idle: restore vanilla XNU placement (CPU 0-1 dpc=100, zero S2Idle core wakes).
+    if (isSleep) {
+        // S2Idle: always restore vanilla XNU placement (CPU 0-1 dpc=100, zero S2Idle core wakes).
         return plan;
     }
     if (severeThermal || cpuSevereThermal) {
-        // Hard severe thermal (>=83 C): steer wakeups onto cool dpc=100 Eff cores (CPU 0-1 @ 979 MHz)
-        // and off hot Prime X4 (CPU 7) to strictly enforce the <85 C hardware safety envelope.
+        // Hard severe thermal (>= 82.0 C or >= 82.5 C hard t0 relief): steer wakeups onto cool dpc=100
+        // Eff cores (CPU 0-1) and off hot Prime X4 (CPU 7) to strictly enforce the < 85 C safety envelope.
         plan.preferredMask = TB376FC_SM8735_CPU_MASK_EFF;
         plan.migrationMask = TB376FC_SM8735_CPU_MASK_PRIME_X4;
+        return plan;
+    }
+    if (cpuTier == TB376FC_SMOOTH_CPU_TIER_IDLE) {
+        // Cool awake idle: restore vanilla XNU placement (CPU 0-1 dpc=100).
         return plan;
     }
     if (warmAvoidPrime || thermalCapped || cpuTier <= TB376FC_SMOOTH_CPU_TIER_THERMAL_CAP) {
@@ -517,19 +534,61 @@ void tb376fc_epss_eval_responsiveness_core(
     }
 
     // 4. Unconditional thermal ceilings (applied LAST so no responsiveness lift can ever exceed safety bounds!)
+    //    - Hard CPU peak-die relief (>= 82.5 C, clears <= 80.5 C via baseCpuTier == t0 handoff):
+    //      steps 5x A720-Big 1401 -> 787 MHz & 2x Eff 979 -> 614 MHz (t0, Prime X4 stays 480 MHz)
+    //      to arrest post-boot all-core saturation spikes well below the 85.0 C safety rail without
+    //      ever triggering during steady-state (< 82.5 C) workloads.
+    //    - Peak-die guard (>= 78.0 C CPU): unconditionally clamps CPU <= ThermalCap (t1, pinning
+    //      Prime X4 dom2 to its 480 MHz floor) and steers wakeups off Prime X4 even during boot tail.
+    //    - Bounded warm app-launch t2 grace: preserves ActiveEff (t2, NEVER t3) ONLY when the base
+    //      governor explicitly passed t2 across soft thermalCapped during the first <= 1500 ms of
+    //      appExecBoost AND GPU is idle with CPU < 77.5 C and GPU < 75.0 C.
+    const bool cpuPeakDieGuard = in->tsensValid && (cpuD >= kEpssPeakDieGuardCpuDc);
+    const bool cpuHardThermalRelief = in->tsensValid && (
+        (cpuD >= kEpssHardReliefOnCpuDc) ||
+        (baseCpuTier == TB376FC_SMOOTH_CPU_TIER_IDLE &&
+         (in->cpuSevereThermal || in->thermalCapped) &&
+         cpuD > kEpssHardReliefOffCpuDc));
+    const bool warmAppExecGrace =
+        (baseCpuTier == TB376FC_SMOOTH_CPU_TIER_ACTIVE_EFF) &&
+        in->thermalCapped &&
+        !in->severeThermal &&
+        !in->cpuSevereThermal &&
+        !cpuPeakDieGuard &&
+        !cpuHardThermalRelief &&
+        !in->gpuBusy &&
+        in->tsensValid &&
+        (cpuD < kEpssWarmAppGraceMaxCpuDc) &&
+        (gpuD < kEpssWarmAppGraceMaxGpuDc);
+
     bool thermallyClamped = false;
     if (in->severeThermal) {
-        if (cpuTier > TB376FC_SMOOTH_CPU_TIER_THERMAL_CAP) {
-            cpuTier = TB376FC_SMOOTH_CPU_TIER_THERMAL_CAP;
+        const uint32_t maxCpu = cpuHardThermalRelief
+            ? static_cast<uint32_t>(TB376FC_SMOOTH_CPU_TIER_IDLE)
+            : static_cast<uint32_t>(TB376FC_SMOOTH_CPU_TIER_THERMAL_CAP);
+        if (cpuTier > maxCpu) {
+            cpuTier = maxCpu;
             thermallyClamped = true;
         }
         if (tgtOpp > 3U) { tgtOpp = 3U; thermallyClamped = true; }
         if (tgtBw > 6U)  { tgtBw  = 6U; }
     } else {
-        if ((in->thermalCapped || in->cpuSevereThermal) &&
-            cpuTier > TB376FC_SMOOTH_CPU_TIER_THERMAL_CAP) {
-            cpuTier = TB376FC_SMOOTH_CPU_TIER_THERMAL_CAP;
-            thermallyClamped = true;
+        if (cpuHardThermalRelief) {
+            if (cpuTier > TB376FC_SMOOTH_CPU_TIER_IDLE) {
+                cpuTier = TB376FC_SMOOTH_CPU_TIER_IDLE;
+                thermallyClamped = true;
+            }
+        } else if ((in->thermalCapped || in->cpuSevereThermal || cpuPeakDieGuard) &&
+                   cpuTier > TB376FC_SMOOTH_CPU_TIER_THERMAL_CAP) {
+            if (warmAppExecGrace) {
+                if (cpuTier > TB376FC_SMOOTH_CPU_TIER_ACTIVE_EFF) {
+                    cpuTier = TB376FC_SMOOTH_CPU_TIER_ACTIVE_EFF;
+                    thermallyClamped = true;
+                }
+            } else {
+                cpuTier = TB376FC_SMOOTH_CPU_TIER_THERMAL_CAP;
+                thermallyClamped = true;
+            }
         } else if (in->turboThermalBlocked && cpuTier > TB376FC_SMOOTH_CPU_TIER_ACTIVE_EFF) {
             cpuTier = TB376FC_SMOOTH_CPU_TIER_ACTIVE_EFF;
             thermallyClamped = true;
@@ -550,7 +609,10 @@ void tb376fc_epss_eval_responsiveness_core(
 
     // 5. Classify transition reason for PerfTrace CPU_FREQ_CHANGE
     uint32_t reason = TB376FC_EPSS_REASON_GPU_ACTIVE;
-    if (thermallyClamped || in->severeThermal || in->thermalCapped || in->cpuSevereThermal) {
+    if (warmAppExecGrace) {
+        reason = TB376FC_EPSS_REASON_LAUNCH_TURBO;
+    } else if (thermallyClamped || in->severeThermal || in->thermalCapped ||
+               in->cpuSevereThermal || cpuPeakDieGuard || cpuHardThermalRelief) {
         reason = TB376FC_EPSS_REASON_THERMAL_CLAMP;
     } else if (cpuTier == TB376FC_SMOOTH_CPU_TIER_IDLE) {
         reason = TB376FC_EPSS_REASON_IDLE_DROP;
@@ -565,6 +627,8 @@ void tb376fc_epss_eval_responsiveness_core(
     const bool coolPrimeBurst = in->launchTurboActive &&
         (cpuTier >= TB376FC_SMOOTH_CPU_TIER_LAUNCH_TURBO) &&
         !dieWarmForTurbo &&
+        !cpuPeakDieGuard &&
+        !cpuHardThermalRelief &&
         (!in->tsensValid || (cpuD < TB376FC_EPSS_PRIME_COOL_DIE_DC &&
                              pkgD < TB376FC_EPSS_PRIME_COOL_DIE_DC));
 
@@ -577,13 +641,14 @@ void tb376fc_epss_eval_responsiveness_core(
     out->opp11ThermalBlocked = st->opp11ThermalBlocked;
     out->opp10ThermalBlocked = st->opp10ThermalBlocked;
     // Gate Eff-core eviction (preferredMask=0x03) strictly to the true hard CPU safety rail (>= 82.0 C)
-    // so soft 79 C cpuSevereThermal (cleared at 76.5 C) and GPU-only severeThermal retain symmetric
-    // 5x A720-Big placement (0x7C, migrationMask=0x83) without stalling backboardd onto 979 MHz Eff cores.
-    const bool hardCpuThermal = in->tsensValid && (cpuD >= TB376FC_EPSS_HARD_CPU_THERMAL_DC);
+    // or active >= 82.5 C hard relief cool-down so soft 79 C cpuSevereThermal (cleared at 76.5 C) and
+    // GPU-only severeThermal retain symmetric 5x A720-Big placement (0x7C, migrationMask=0x83).
+    const bool hardCpuThermal = in->tsensValid &&
+        (cpuD >= TB376FC_EPSS_HARD_CPU_THERMAL_DC || cpuHardThermalRelief);
     out->cpuPref = tb376fc_epss_plan_cpu_preference(
         in->s2idleState, cpuTier,
-        dieWarmForTurbo, coolPrimeBurst,
-        in->thermalCapped || in->cpuSevereThermal || in->severeThermal,
+        dieWarmForTurbo || cpuPeakDieGuard, coolPrimeBurst,
+        in->thermalCapped || in->cpuSevereThermal || in->severeThermal || cpuPeakDieGuard,
         hardCpuThermal,
         false);
 }

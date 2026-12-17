@@ -1728,8 +1728,13 @@ static constexpr int32_t  kA825ThmTurboClearCpuDc      = 610;  // 61.0 C CPU cle
 static constexpr int32_t  kA825ThmTurboClearPkgDc      = 650;  // 65.0 C pkg clear
 static constexpr int32_t  kA825ThmCpuCapOnDc           = 750;  // 75.0 C CPU -> <= t1 (keeps t2 ActiveEff through 66-74.9 C)
 static constexpr int32_t  kA825ThmCpuCapOffDc          = 725;  // 72.5 C CPU clear (-2.5 C hysteresis; avoids 70 C trap)
+static constexpr int32_t  kA825ThmAppExecGraceMaxCpuDc = 775;  // < 77.5 C CPU max for bounded warm app-launch t2 grace
+static constexpr int32_t  kA825ThmAppExecGraceMaxGpuDc = 750;  // < 75.0 C GPU max for bounded warm app-launch t2 grace
+static constexpr int32_t  kA825ThmPeakDieGuardCpuDc    = 780;  // >= 78.0 C CPU -> unconditional t1 peak-die guard (Prime X4 480 MHz floor)
 static constexpr int32_t  kA825ThmCpuSevereOnDc        = 790;  // 79.0 C CPU -> cpuSevere: CPU <= t1, GPU <= OPP 8/7/6/5 stair-step
 static constexpr int32_t  kA825ThmCpuSevereOffDc       = 765;  // 76.5 C CPU severe clear (-2.5 C hysteresis; clears cleanly at ~75 C soak)
+static constexpr int32_t  kA825ThmCpuHardReliefOnDc    = 825;  // >= 82.5 C CPU -> step t1 -> t0 (614/787/480/787 MHz) to enforce <85 C rail
+static constexpr int32_t  kA825ThmCpuHardReliefOffDc   = 805;  // <= 80.5 C CPU -> release hard relief back to t1 (-2.0 C hysteresis)
 static constexpr int32_t  kA825ThmCpuSevereGpuStep7Dc  = 740;  // 74.0 C GPU -> OPP 7 (873 MHz, 0x140) under cpuSevere
 static constexpr int32_t  kA825ThmCpuSevereGpuStep6Dc  = 755;  // 75.5 C GPU -> OPP 6 (763 MHz, 0x100) under cpuSevere
 static constexpr int32_t  kA825ThmCpuSevereGpuStep5Dc  = 770;  // 77.0 C GPU -> OPP 5 (688 MHz, 0x0e0) under cpuSevere
@@ -1772,7 +1777,9 @@ static constexpr uint32_t kA825GovStepdownHoldMs       = 200u;
 static constexpr uint32_t kA825GovIdleTransMs          = 250u;
 static constexpr uint32_t kA825GovIdleCoolMs           = 500u;
 static constexpr uint32_t kA825GovWakeBoostMs          = 600u;  // GPU-WAKE-BOOST-01: 600 ms opp10 burst on S2Idle wake
-static constexpr uint32_t kA825GovAppExecBoostMs       = 4500u; // Hold CPU turbo across pre-AGX cold app startup (Settings/Safari/Freeform)
+static constexpr uint32_t kA825GovAppExecBoostMs        = 4500u; // Hold CPU turbo across pre-AGX cold app startup (Settings/Safari/Freeform)
+static constexpr uint32_t kA825GovAppExecWarmGraceMs    = 1500u; // Bounded <= 1500 ms warm t2 (1824 MHz) grace at start of app execve()
+static constexpr uint32_t kA825GovAppExecWarmCooldownMs = 8000u; // Anti-retrigger cooldown so continuous exec bursts cannot pin t2
 static constexpr uint32_t kA825GovHeavyCompMinIbs      = 4u;    // Heavy compositor submit IB1 count pre-boost (hwctr Maps/Freeform/Photos avg=3-4)
 static constexpr uint32_t kA825GovHeavyCompMinDwords   = 4096u; // Heavy compositor submit dwords pre-boost (hwctr Maps/Freeform/Photos 4.3-7.5K vs light <=2.8K)
 static constexpr uint32_t kA825GovHeavyBgMinIbs        = 4u;    // Heavy app Metal (bg) submit IB1 count pre-boost threshold
@@ -2027,6 +2034,9 @@ struct Tb376fcA825SmoothGovState {
     uint32_t appExecBoostMs;
     uint32_t touchGpuHoldMs;
     uint32_t rollingBusyUs;
+    uint32_t appExecWarmGraceMs;
+    uint32_t appExecWarmCooldownMs;
+    bool     cpuHardThermalRelief;
 };
 
 struct Tb376fcA825SmoothGovOutput {
@@ -2042,6 +2052,7 @@ struct Tb376fcA825SmoothGovOutput {
     bool     gpuThermalCapped;
     bool     gpuThermalStep5;
     bool     severeThermal;
+    bool     cpuHardThermalRelief;
 };
 
 static inline uint32_t tb376fcA825ComputeGpuThermalCeilOpp(
@@ -2106,6 +2117,12 @@ static inline void tb376fcA825EvalSmoothGovP14(
             st->cpuSevereThermal = false;
         }
 
+        if (cpuD >= kA825ThmCpuHardReliefOnDc) {
+            st->cpuHardThermalRelief = true;
+        } else if (cpuD <= kA825ThmCpuHardReliefOffDc) {
+            st->cpuHardThermalRelief = false;
+        }
+
         if (gpuD >= kA825ThmGpuMidOnDc) {
             st->gpuThermalMid = true;
         } else if (gpuD <= kA825ThmGpuMidOffDc) {
@@ -2163,6 +2180,9 @@ static inline void tb376fcA825EvalSmoothGovP14(
         st->wakeBoostMs = 0u;
         st->lastAppExecSeq = curExecSeq;
         st->appExecBoostMs = 0u;
+        st->appExecWarmGraceMs = 0u;
+        st->appExecWarmCooldownMs = (st->appExecWarmCooldownMs > dtMs)
+            ? (st->appExecWarmCooldownMs - dtMs) : 0u;
         st->touchGpuHoldMs = 0u;
         st->rollingBusyUs = 0u;
         st->curOpp = idleOpp;
@@ -2179,12 +2199,24 @@ static inline void tb376fcA825EvalSmoothGovP14(
         out->gpuThermalCapped = st->gpuThermalCapped;
         out->gpuThermalStep5 = st->gpuThermalStep5;
         out->severeThermal = st->severeThermal;
+        out->cpuHardThermalRelief = st->cpuHardThermalRelief;
         return;
     }
 
     if (in->wakingFromSleep) {
         st->wakeBoostMs = kA825GovWakeBoostMs;
         st->idleMs = 0u;
+    }
+
+    // Decay warm app-launch grace & anti-retrigger cooldown before arming so warm grace
+    // is strictly bounded to <= kA825GovAppExecWarmGraceMs (1500 ms) from app execve().
+    if (st->appExecWarmCooldownMs > 0u) {
+        st->appExecWarmCooldownMs = (st->appExecWarmCooldownMs > dtMs)
+            ? (st->appExecWarmCooldownMs - dtMs) : 0u;
+    }
+    if (st->appExecWarmGraceMs > 0u) {
+        st->appExecWarmGraceMs = (st->appExecWarmGraceMs > dtMs)
+            ? (st->appExecWarmGraceMs - dtMs) : 0u;
     }
 
     // Arm a CPU-only launch boost on stock app execve() so CPU-bound pre-Metal app
@@ -2194,6 +2226,9 @@ static inline void tb376fcA825EvalSmoothGovP14(
     if (appExecArmedNow) {
         st->lastAppExecSeq = curExecSeq;
         st->appExecBoostMs = kA825GovAppExecBoostMs;
+        if (st->appExecWarmCooldownMs == 0u && !in->bootTurboActive) {
+            st->appExecWarmGraceMs = kA825GovAppExecWarmGraceMs;
+        }
     }
     const bool cpuLaunchBoost = in->launchTurboActive || (st->appExecBoostMs > 0u);
 
@@ -2362,15 +2397,50 @@ static inline void tb376fcA825EvalSmoothGovP14(
         st->appExecBoostMs = (st->appExecBoostMs > dtMs) ? (st->appExecBoostMs - dtMs) : 0u;
     }
 
+    // Peak-die thermal guard (>= 78.0 C CPU) unconditionally clamps CPU <= t1 (Prime X4 480 MHz floor)
+    // across boot-turbo tail and post-SpringBoard settle while leaving cold boot (< 78 C) untouched.
+    const bool cpuPeakDieGuard = in->tsensValid && (cpuD >= kA825ThmPeakDieGuardCpuDc);
+
+    // Bounded warm app-launch t2 (1824 MHz) grace:
+    // Allow ActiveEff (t2, NEVER t3) during the first <= 1500 ms of appExecBoost across soft
+    // thermalCapped ONLY when GPU is idle, not in boot-turbo or severe thermal, and strictly
+    // below < 77.5 C CPU and < 75.0 C GPU, with an 8 s anti-retrigger cooldown.
+    const bool warmAppExecGrace =
+        (st->appExecBoostMs > 0u) &&
+        (st->appExecWarmGraceMs > 0u) &&
+        !in->bootTurboActive &&
+        !in->gpuBusy &&
+        !st->severeThermal &&
+        !st->cpuSevereThermal &&
+        !st->cpuHardThermalRelief &&
+        !cpuPeakDieGuard &&
+        st->thermalCapped &&
+        in->tsensValid &&
+        (cpuD < kA825ThmAppExecGraceMaxCpuDc) &&
+        (gpuD < kA825ThmAppExecGraceMaxGpuDc);
+    if (warmAppExecGrace && st->appExecWarmCooldownMs == 0u) {
+        st->appExecWarmCooldownMs = kA825GovAppExecWarmCooldownMs;
+    }
+
     // Hard thermal safety envelope (< 85 C guaranteed!)
     if (st->severeThermal) {
-        // gpuSevere (gpuD >= 83 C) or unknown-zone pkg severe: hard-cap GPU <= OPP 3 / BW 6 + CPU t1
+        // gpuSevere (gpuD >= 79 C) or unknown-zone pkg severe: hard-cap GPU <= OPP 3 / BW 6 + CPU <= t1
+        // (or t0 under >= 82.5 C CPU hard peak-die relief to guarantee < 85 C under all-core saturation).
         if (tgtOpp > 3u) tgtOpp = 3u;
         if (tgtBw > 6u)  tgtBw  = 6u;
-        if (cpuTier > 1u) cpuTier = 1u;  // kA825CpuTierThermalCap
+        const uint32_t maxCpu = st->cpuHardThermalRelief ? 0u : 1u;
+        if (cpuTier > maxCpu) cpuTier = maxCpu;
     } else {
-        if ((st->thermalCapped || st->cpuSevereThermal) && cpuTier > 1u) {
-            cpuTier = 1u;
+        if (st->cpuHardThermalRelief) {
+            // >= 82.5 C CPU hard peak-die relief (clears <= 80.5 C): step 5x A720-Big 1401 -> 787 MHz
+            // & 2x Eff 979 -> 614 MHz (t0, Prime X4 stays 480 MHz) to arrest >83.5 C spikes cleanly!
+            cpuTier = 0u;
+        } else if ((st->thermalCapped || st->cpuSevereThermal || cpuPeakDieGuard) && cpuTier > 1u) {
+            if (warmAppExecGrace) {
+                if (cpuTier > 2u) cpuTier = 2u;  // Bounded t2 (1824 MHz), NEVER t3
+            } else {
+                cpuTier = 1u;
+            }
         }
         if (tgtOpp > gpuThmCeilOpp) {
             tgtOpp = gpuThmCeilOpp;
@@ -2392,6 +2462,7 @@ static inline void tb376fcA825EvalSmoothGovP14(
     out->gpuThermalCapped = st->gpuThermalCapped;
     out->gpuThermalStep5 = st->gpuThermalStep5;
     out->severeThermal = st->severeThermal;
+    out->cpuHardThermalRelief = st->cpuHardThermalRelief;
 }
 
 // Lock-free PWR1 standby ring telemetry helper:

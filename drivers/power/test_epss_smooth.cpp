@@ -174,15 +174,17 @@ void testAbiAndTierLut() {
           tb376fc_epss_tier_mhz(TB376FC_SMOOTH_CPU_TIER_LAUNCH_TURBO, 0U));
     // Cool sweet-spot ActiveEff (t2) & ThermalCap (t1):
     // 5x A720-Big (dom1/dom3, dpc=121) runs at 1824 MHz (t2) / 1401 MHz (t1) while clamping hot
-    // Prime X4 (dom2, dpc=295) down to 1478 MHz (t2) / 787 MHz (t1) so GPU retains OPP headroom!
+    // Prime X4 (dom2, dpc=295) down to 1478 MHz (t2) / 480 MHz floor (t1 & t0) so post-boot
+    // all-core saturation stays well below 83 C and GPU retains full OPP headroom!
     CHECK(tb376fc_epss_tier_mhz(TB376FC_SMOOTH_CPU_TIER_ACTIVE_EFF, 3U) == 1850U);
     CHECK(tb376fc_epss_tier_mhz(TB376FC_SMOOTH_CPU_TIER_ACTIVE_EFF, 1U) == 1850U);
     CHECK(tb376fc_epss_tier_mhz(TB376FC_SMOOTH_CPU_TIER_ACTIVE_EFF, 2U) == 1550U);
     CHECK(tb376fc_epss_tier_mhz(TB376FC_SMOOTH_CPU_TIER_ACTIVE_EFF, 0U) == 1200U);
     CHECK(tb376fc_epss_tier_mhz(TB376FC_SMOOTH_CPU_TIER_THERMAL_CAP, 3U) == 1420U);
     CHECK(tb376fc_epss_tier_mhz(TB376FC_SMOOTH_CPU_TIER_THERMAL_CAP, 1U) == 1420U);
-    CHECK(tb376fc_epss_tier_mhz(TB376FC_SMOOTH_CPU_TIER_THERMAL_CAP, 2U) == 850U);
+    CHECK(tb376fc_epss_tier_mhz(TB376FC_SMOOTH_CPU_TIER_THERMAL_CAP, 2U) == 520U);
     CHECK(tb376fc_epss_tier_mhz(TB376FC_SMOOTH_CPU_TIER_THERMAL_CAP, 0U) == 1050U);
+    CHECK(tb376fc_epss_tier_mhz(TB376FC_SMOOTH_CPU_TIER_IDLE, 2U) == 500U);
 
     // Bounds checks
     CHECK(tb376fc_epss_tier_mhz(TB376FC_SMOOTH_CPU_TIER_COUNT, 0U) == 0U);
@@ -276,7 +278,7 @@ void testTouchFastRampAndGates() {
     CHECK(((e2.arg0 >> 8U) & 0xFFu) == 14U);
     CHECK(((e2.arg0 >> 16U) & 0xFFFFu) == TB376FC_EPSS_REASON_TOUCH_BOOST);
     CHECK(e2.arg1 == 1550U);
-    CHECK((e2.aux >> 32U) == 800U);
+    CHECK((e2.aux >> 32U) == 500U);
     CHECK((e2.aux & 0xFFFFFFFFULL) == simulatedRampUs);
 
     std::printf("  [PASS] Suite 2: Sub-ms touch boost ramp latency & thermal/S2Idle gates\n");
@@ -542,14 +544,22 @@ void testThermalCeilingsAndHysteresis() {
     tb376fc_epss_eval_responsiveness_core(&st, &in, TB376FC_SMOOTH_CPU_TIER_ACTIVE_EFF, 11U, 11U, &out);
     CHECK(out.tgtOpp == 10U && !out.opp10ThermalBlocked && out.opp11ThermalBlocked);
 
-    // 9. Severe thermal: unconditionally caps CPU <= t1, GPU <= OPP 3, BW <= 6 despite touch + FG busy!
+    // 9. Severe thermal: GPU-severe below 82.5 C caps CPU <= t1 + GPU <= OPP 3 / BW 6;
+    //    at >= 82.5 C CPU hard relief steps CPU further down to t0 (614/787/480/787 MHz) + OPP 3 / BW 6!
     in.nowNs += 100ULL * kMs;
     in.launchTurboActive = true;
     in.severeThermal = true;
     in.thermalCapped = true;
-    in.tsensCpuDeciC = 835; in.tsensGpuDeciC = 835; in.tsensMaxDeciC = 835;
+    in.tsensCpuDeciC = 800; in.tsensGpuDeciC = 795; in.tsensMaxDeciC = 800;
     tb376fc_epss_eval_responsiveness_core(&st, &in, TB376FC_SMOOTH_CPU_TIER_LAUNCH_TURBO, 11U, 11U, &out);
     CHECK(out.cpuTier == TB376FC_SMOOTH_CPU_TIER_THERMAL_CAP);
+    CHECK(out.tgtOpp == 3U && out.tgtBw == 6U);
+    CHECK(out.epssReason == TB376FC_EPSS_REASON_THERMAL_CLAMP);
+
+    in.nowNs += 100ULL * kMs;
+    in.tsensCpuDeciC = 835; in.tsensGpuDeciC = 835; in.tsensMaxDeciC = 835;
+    tb376fc_epss_eval_responsiveness_core(&st, &in, TB376FC_SMOOTH_CPU_TIER_IDLE, 11U, 11U, &out);
+    CHECK(out.cpuTier == TB376FC_SMOOTH_CPU_TIER_IDLE);
     CHECK(out.tgtOpp == 3U && out.tgtBw == 6U);
     CHECK(out.epssReason == TB376FC_EPSS_REASON_THERMAL_CLAMP);
 
@@ -895,6 +905,177 @@ void testPerfTraceCpuFreqChange() {
     std::printf("  [PASS] Suite 8: PerfTrace CPU_FREQ_CHANGE (type=14) zero-cost & ABI\n");
 }
 
+// ============================================================================
+// Suite 9: Bounded Warm App-Launch t2 Grace & >= 78.0 C Prime X4 Peak-Die Guard
+// ============================================================================
+void testWarmAppExecGraceAndPeakDieGuard() {
+    gMock.reset();
+    Tb376fcEpssRespState st{};
+    Tb376fcEpssRespOutput out{};
+
+    auto mkIn = [](uint64_t ms, bool gpuBusy, bool launchTurbo,
+                   bool thmCap, bool cpuSev, bool sev,
+                   int32_t cpuDc, int32_t gpuDc, int32_t pkgDc,
+                   uint32_t fg = 1U) {
+        Tb376fcEpssRespInput in{};
+        in.nowNs = ms * kMs;
+        in.s2idleState = TB376FC_S2IDLE_STATE_ACTIVE;
+        in.gpuBusy = gpuBusy;
+        in.launchTurboActive = launchTurbo;
+        in.tsensValid = true;
+        in.tsensCpuDeciC = cpuDc;
+        in.tsensGpuDeciC = gpuDc;
+        in.tsensMaxDeciC = pkgDc;
+        in.turboThermalBlocked = (cpuDc >= 660);
+        in.thermalCapped = thmCap;
+        in.cpuSevereThermal = cpuSev;
+        in.severeThermal = sev;
+        in.cpuLoad = { fg, 0U, 0U, 0U, fg + 1U };
+        return in;
+    };
+
+    // 1. Base governor grants warm app-launch grace (baseCpuTier == t2 despite thermalCapped):
+    //    Preserves t2 (1824 MHz on 5x A720-Big, avoiding Prime X4 & Eff) when GPU idle & < 77.5/75.0 C!
+    auto inGrace = mkIn(80000ULL, false, false, true, false, false, 745, 720, 745, 1U);
+    tb376fc_epss_eval_responsiveness_core(&st, &inGrace, TB376FC_SMOOTH_CPU_TIER_ACTIVE_EFF, 1U, 3U, &out);
+    CHECK(out.cpuTier == TB376FC_SMOOTH_CPU_TIER_ACTIVE_EFF);
+    CHECK(out.tgtOpp == 1U && out.tgtBw == 3U);
+    CHECK(out.epssReason == TB376FC_EPSS_REASON_LAUNCH_TURBO);
+    CHECK(out.cpuPref.preferredMask == TB376FC_SM8735_CPU_MASK_PERF_A720);
+    CHECK(out.cpuPref.migrationMask == (TB376FC_SM8735_CPU_MASK_PRIME_X4 | TB376FC_SM8735_CPU_MASK_EFF));
+
+    // Upper inclusive boundary (77.4 C CPU, 74.9 C GPU) STILL preserves t2 (NEVER t3 even with fg=4!)
+    auto inGraceEdge = mkIn(80020ULL, false, false, true, false, false, 774, 749, 774, 4U);
+    tb376fc_epss_eval_responsiveness_core(&st, &inGraceEdge, TB376FC_SMOOTH_CPU_TIER_ACTIVE_EFF, 1U, 3U, &out);
+    CHECK(out.cpuTier == TB376FC_SMOOTH_CPU_TIER_ACTIVE_EFF);
+    CHECK(out.epssReason == TB376FC_EPSS_REASON_LAUNCH_TURBO);
+
+    // 2. Hard gate blocks: gpuBusy, cpu >= 77.5 C, gpu >= 75.0 C, cpuSevere, severeThermal, !tsensValid
+    auto inBusy = mkIn(80040ULL, true, false, true, false, false, 745, 720, 745, 1U);
+    tb376fc_epss_eval_responsiveness_core(&st, &inBusy, TB376FC_SMOOTH_CPU_TIER_ACTIVE_EFF, 5U, 7U, &out);
+    CHECK(out.cpuTier == TB376FC_SMOOTH_CPU_TIER_THERMAL_CAP);
+    CHECK(out.epssReason == TB376FC_EPSS_REASON_THERMAL_CLAMP);
+
+    auto inCpu775 = mkIn(80060ULL, false, false, true, false, false, 775, 720, 775, 1U);
+    tb376fc_epss_eval_responsiveness_core(&st, &inCpu775, TB376FC_SMOOTH_CPU_TIER_ACTIVE_EFF, 1U, 3U, &out);
+    CHECK(out.cpuTier == TB376FC_SMOOTH_CPU_TIER_THERMAL_CAP);
+
+    auto inGpu750 = mkIn(80080ULL, false, false, true, false, false, 745, 750, 750, 1U);
+    tb376fc_epss_eval_responsiveness_core(&st, &inGpu750, TB376FC_SMOOTH_CPU_TIER_ACTIVE_EFF, 1U, 3U, &out);
+    CHECK(out.cpuTier == TB376FC_SMOOTH_CPU_TIER_THERMAL_CAP);
+
+    auto inCpuSev = mkIn(80100ULL, false, false, true, true, false, 770, 720, 770, 1U);
+    tb376fc_epss_eval_responsiveness_core(&st, &inCpuSev, TB376FC_SMOOTH_CPU_TIER_ACTIVE_EFF, 1U, 3U, &out);
+    CHECK(out.cpuTier == TB376FC_SMOOTH_CPU_TIER_THERMAL_CAP);
+
+    auto inSev = mkIn(80120ULL, false, false, true, false, true, 745, 720, 745, 1U);
+    tb376fc_epss_eval_responsiveness_core(&st, &inSev, TB376FC_SMOOTH_CPU_TIER_ACTIVE_EFF, 8U, 11U, &out);
+    CHECK(out.cpuTier == TB376FC_SMOOTH_CPU_TIER_THERMAL_CAP && out.tgtOpp == 3U && out.tgtBw == 6U);
+
+    auto inInvalid = mkIn(80140ULL, false, false, true, false, false, 745, 720, 745, 1U);
+    inInvalid.tsensValid = false;
+    tb376fc_epss_eval_responsiveness_core(&st, &inInvalid, TB376FC_SMOOTH_CPU_TIER_ACTIVE_EFF, 1U, 3U, &out);
+    CHECK(out.cpuTier == TB376FC_SMOOTH_CPU_TIER_THERMAL_CAP);
+
+    // 3. Zero steady-state leakage: baseCpuTier == t1 (no app-exec grace) with FG busy MUST stay clamped at t1!
+    auto inSteady = mkIn(80160ULL, false, false, true, false, false, 745, 720, 745, 3U);
+    tb376fc_epss_eval_responsiveness_core(&st, &inSteady, TB376FC_SMOOTH_CPU_TIER_THERMAL_CAP, 1U, 3U, &out);
+    CHECK(out.cpuTier == TB376FC_SMOOTH_CPU_TIER_THERMAL_CAP);
+    CHECK(out.epssReason == TB376FC_EPSS_REASON_THERMAL_CLAMP);
+
+    // Passing baseCpuTier == t3 while thermalCapped is also NEVER granted grace -> clamps to t1!
+    auto inNoT3 = mkIn(80180ULL, false, true, true, false, false, 745, 720, 745, 3U);
+    tb376fc_epss_eval_responsiveness_core(&st, &inNoT3, TB376FC_SMOOTH_CPU_TIER_LAUNCH_TURBO, 1U, 3U, &out);
+    CHECK(out.cpuTier == TB376FC_SMOOTH_CPU_TIER_THERMAL_CAP);
+
+    // 4. >= 78.0 C Peak-Die Guard: unconditionally clamps t1 & avoids Prime X4 (0x7C / 0x83)
+    //    even if thermalCapped was not set and launchTurboActive is still true (post-boot settle),
+    //    without triggering >= 82.0 C Eff eviction prematurely!
+    auto inPeak78 = mkIn(80200ULL, false, true, false, false, false, 780, 720, 780, 4U);
+    tb376fc_epss_eval_responsiveness_core(&st, &inPeak78, TB376FC_SMOOTH_CPU_TIER_LAUNCH_TURBO, 5U, 7U, &out);
+    CHECK(out.cpuTier == TB376FC_SMOOTH_CPU_TIER_THERMAL_CAP);
+    CHECK(out.epssReason == TB376FC_EPSS_REASON_THERMAL_CLAMP);
+    CHECK(out.cpuPref.preferredMask == TB376FC_SM8735_CPU_MASK_PERF_A720);
+    CHECK(out.cpuPref.migrationMask == (TB376FC_SM8735_CPU_MASK_PRIME_X4 | TB376FC_SM8735_CPU_MASK_EFF));
+
+    // 81.9 C keeps symmetric 5-Big (0x7C / 0x83); 82.0 C engages hard Eff rail (0x03 / 0x80)
+    auto in819 = mkIn(80220ULL, false, false, true, true, false, 819, 730, 819, 2U);
+    tb376fc_epss_eval_responsiveness_core(&st, &in819, TB376FC_SMOOTH_CPU_TIER_THERMAL_CAP, 8U, 11U, &out);
+    CHECK(out.cpuTier == TB376FC_SMOOTH_CPU_TIER_THERMAL_CAP);
+    CHECK(out.cpuPref.preferredMask == TB376FC_SM8735_CPU_MASK_PERF_A720);
+    CHECK(out.cpuPref.migrationMask == (TB376FC_SM8735_CPU_MASK_PRIME_X4 | TB376FC_SM8735_CPU_MASK_EFF));
+
+    auto in820 = mkIn(80240ULL, false, false, true, true, false, 820, 730, 820, 2U);
+    tb376fc_epss_eval_responsiveness_core(&st, &in820, TB376FC_SMOOTH_CPU_TIER_THERMAL_CAP, 8U, 11U, &out);
+    CHECK(out.cpuTier == TB376FC_SMOOTH_CPU_TIER_THERMAL_CAP);
+    CHECK(out.cpuPref.preferredMask == TB376FC_SM8735_CPU_MASK_EFF);
+    CHECK(out.cpuPref.migrationMask == TB376FC_SM8735_CPU_MASK_PRIME_X4);
+
+    // Cold boot (< 60 C) with launchTurboActive remains 100% untouched (t3 + Prime X4 burst!)
+    auto inColdBoot = mkIn(80260ULL, false, true, false, false, false, 580, 500, 580, 2U);
+    tb376fc_epss_eval_responsiveness_core(&st, &inColdBoot, TB376FC_SMOOTH_CPU_TIER_LAUNCH_TURBO, 5U, 7U, &out);
+    CHECK(out.cpuTier == TB376FC_SMOOTH_CPU_TIER_LAUNCH_TURBO);
+    CHECK(out.cpuPref.preferredMask == TB376FC_SM8735_CPU_MASK_PRIME_X4);
+    CHECK(out.cpuPref.migrationMask == TB376FC_SM8735_CPU_MASK_EFF);
+
+    // 5. >= 82.5 C Hard CPU Thermal Relief (t1 -> t0, clear <= 80.5 C) & touch-fast-path coordination:
+    //    - 82.4 C stays at t1 (zero steady-state r1..r3 cost!)
+    auto in824 = mkIn(80300ULL, true, false, true, true, false, 824, 740, 824, 4U);
+    in824.touchActive = true;
+    tb376fc_epss_eval_responsiveness_core(&st, &in824, TB376FC_SMOOTH_CPU_TIER_THERMAL_CAP, 7U, 11U, &out);
+    CHECK(out.cpuTier == TB376FC_SMOOTH_CPU_TIER_THERMAL_CAP);
+    CHECK(out.cpuPref.preferredMask == TB376FC_SM8735_CPU_MASK_EFF);
+    CHECK(out.cpuPref.migrationMask == TB376FC_SM8735_CPU_MASK_PRIME_X4);
+
+    //    - 82.5 C drops immediately to t0 (614/787/480/787 MHz) despite touch + FG busy, keeps Eff pref (0x03/0x80)
+    auto in825 = mkIn(80400ULL, true, false, true, true, false, 825, 740, 825, 4U);
+    in825.touchActive = true;
+    tb376fc_epss_eval_responsiveness_core(&st, &in825, TB376FC_SMOOTH_CPU_TIER_IDLE, 7U, 11U, &out);
+    CHECK(out.cpuTier == TB376FC_SMOOTH_CPU_TIER_IDLE);
+    CHECK(out.epssReason == TB376FC_EPSS_REASON_THERMAL_CLAMP);
+    CHECK(out.cpuPref.preferredMask == TB376FC_SM8735_CPU_MASK_EFF);
+    CHECK(out.cpuPref.migrationMask == TB376FC_SM8735_CPU_MASK_PRIME_X4);
+
+    //    - Hysteresis hold via baseCpuTier == t0 across 81.2 & 80.6 C: holds t0 + (0x03/0x80), no bounce!
+    for (int32_t cDc : { 812, 806 }) {
+        auto inHold = mkIn(80500ULL + static_cast<uint64_t>(820 - cDc) * 10ULL,
+                           true, false, true, true, false, cDc, 735, cDc, 4U);
+        inHold.touchActive = true;
+        tb376fc_epss_eval_responsiveness_core(&st, &inHold, TB376FC_SMOOTH_CPU_TIER_IDLE, 7U, 11U, &out);
+        CHECK(out.cpuTier == TB376FC_SMOOTH_CPU_TIER_IDLE);
+        CHECK(out.epssReason == TB376FC_EPSS_REASON_THERMAL_CLAMP);
+        CHECK(out.cpuPref.preferredMask == TB376FC_SM8735_CPU_MASK_EFF);
+        CHECK(out.cpuPref.migrationMask == TB376FC_SM8735_CPU_MASK_PRIME_X4);
+    }
+
+    //    - Releases cleanly at 80.5 C (baseCpuTier == t1): restores t1 + symmetric 5-Big (0x7C/0x83)!
+    auto inRel = mkIn(80700ULL, true, false, true, true, false, 805, 735, 805, 4U);
+    inRel.touchActive = true;
+    tb376fc_epss_eval_responsiveness_core(&st, &inRel, TB376FC_SMOOTH_CPU_TIER_THERMAL_CAP, 7U, 11U, &out);
+    CHECK(out.cpuTier == TB376FC_SMOOTH_CPU_TIER_THERMAL_CAP);
+    CHECK(out.cpuPref.preferredMask == TB376FC_SM8735_CPU_MASK_PERF_A720);
+    CHECK(out.cpuPref.migrationMask == (TB376FC_SM8735_CPU_MASK_PRIME_X4 | TB376FC_SM8735_CPU_MASK_EFF));
+
+    //    - Touch fast-path never fights DCVS t0 relief at >= 82.5 C or > 80.5 C under cTier=2,
+    //      while <= 80.5 C (cTier=2) and 82.4 C (cTier=1) still return t1!
+    CHECK(tb376fc_epss_compute_touch_fast_tier(1U, TB376FC_S2IDLE_STATE_ACTIVE, 1U, true, 825, 825, 2U << 8U) ==
+          TB376FC_SMOOTH_CPU_TIER_IDLE);
+    CHECK(tb376fc_epss_compute_touch_fast_tier(1U, TB376FC_S2IDLE_STATE_ACTIVE, 1U, true, 810, 810, 2U << 8U) ==
+          TB376FC_SMOOTH_CPU_TIER_IDLE);
+    CHECK(tb376fc_epss_compute_touch_fast_tier(1U, TB376FC_S2IDLE_STATE_ACTIVE, 1U, true, 805, 805, 2U << 8U) ==
+          TB376FC_SMOOTH_CPU_TIER_THERMAL_CAP);
+    CHECK(tb376fc_epss_compute_touch_fast_tier(1U, TB376FC_S2IDLE_STATE_ACTIVE, 1U, true, 824, 824, 1U << 8U) ==
+          TB376FC_SMOOTH_CPU_TIER_THERMAL_CAP);
+
+    //    - S2Idle while hot (>= 82.5 C) STILL restores (0, 0) (zero S2Idle core wakes!)
+    const auto pHotSleep = tb376fc_epss_plan_cpu_preference(
+        TB376FC_S2IDLE_STATE_QUIESCED, TB376FC_SMOOTH_CPU_TIER_IDLE,
+        true, false, true, true, true);
+    CHECK(pHotSleep.preferredMask == 0ULL && pHotSleep.migrationMask == 0ULL);
+
+    std::printf("  [PASS] Suite 9: Bounded warm app-launch t2 grace, >=78.0 C guard & >=82.5 C hard relief\n");
+}
+
 } // namespace
 
 // Strong C-ABI overrides for Tb376fcEpssSmooth.cpp weak symbols
@@ -953,7 +1134,7 @@ void tb376fc_vpu_notify_s2idle(uint32_t s2idleState) {
 } // extern "C"
 
 int main() {
-    std::printf("Running Tb376fcEpssSmooth ASan+UBSan unit test suite (8 suites)...\n");
+    std::printf("Running Tb376fcEpssSmooth ASan+UBSan unit test suite (9 suites)...\n");
     testAbiAndTierLut();
     testTouchFastRampAndGates();
     testCpuBusyWithGpuIdle();
@@ -962,6 +1143,7 @@ int main() {
     testS2IdleDownclockPreservation();
     testHeterogeneousCpuPlacement();
     testPerfTraceCpuFreqChange();
-    std::printf("PASS: all 8 Tb376fcEpssSmooth suites succeeded\n");
+    testWarmAppExecGraceAndPeakDieGuard();
+    std::printf("PASS: all 9 Tb376fcEpssSmooth suites succeeded\n");
     return 0;
 }

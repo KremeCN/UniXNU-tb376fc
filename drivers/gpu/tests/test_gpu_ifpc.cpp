@@ -3637,6 +3637,269 @@ void testAppExecCpuLaunchBoost() {
     assert(st.appExecBoostMs == 0u && out.cpuTier == 0u && out.tgtOpp == 1u);
 }
 
+void testAppExecWarmGraceAndPeakDieGuard() {
+    static_assert(kA825GovAppExecWarmGraceMs == 1500u, "warm app-launch grace must be 1500 ms");
+    static_assert(kA825GovAppExecWarmCooldownMs == 8000u, "warm app-launch cooldown must be 8000 ms");
+    static_assert(kA825ThmAppExecGraceMaxCpuDc == 775, "warm grace CPU ceiling must be 775 dC");
+    static_assert(kA825ThmAppExecGraceMaxGpuDc == 750, "warm grace GPU ceiling must be 750 dC");
+    static_assert(kA825ThmPeakDieGuardCpuDc == 780, "peak-die guard CPU ceiling must be 780 dC");
+    static_assert(kA825ThmCpuCapOnDc == 750, "CPU soft cap engage must remain 750 dC");
+    static_assert(kA825ThmCpuCapOffDc == 725, "CPU soft cap release must remain 725 dC");
+    static_assert(kA825ThmCpuHardReliefOnDc == 825, "CPU hard relief engage must be 825 dC");
+    static_assert(kA825ThmCpuHardReliefOffDc == 805, "CPU hard relief release must be 805 dC");
+    static_assert(kA825ThmSevereOnDc == 790, "GPU severe ladder must remain 790 dC");
+
+    auto mkIn = [](uint64_t ms, uint32_t execSeq, bool gpuBusy, bool bootTurbo, bool launchTurbo,
+                   int32_t cpuDc, int32_t gpuDc, int32_t pkgDc) {
+        Tb376fcA825SmoothGovInput in{};
+        in.nowNs = ms * 1000000ull;
+        in.gpuBusy = gpuBusy;
+        in.bootTurboActive = bootTurbo;
+        in.launchTurboActive = launchTurbo;
+        in.tsensValid = true;
+        in.tsensCpuDeciC = cpuDc;
+        in.tsensGpuDeciC = gpuDc;
+        in.tsensMaxDeciC = pkgDc;
+        in.idleOppFloor = 1u;
+        in.idleBwFloor = 3u;
+        in.appExecSeq = execSeq;
+        return in;
+    };
+
+    // 1. Active warm grace when GPU idle & cpu < 77.5 C && gpu < 75.0 C; strict <= 1500 ms cutoff!
+    {
+        Tb376fcA825SmoothGovState st{};
+        Tb376fcA825SmoothGovOutput out{};
+
+        // Latch soft thermalCapped at 75.5 C, then settle warm at 74.5 C CPU / 72.0 C GPU while idle
+        auto inHeat = mkIn(400000ull, 0u, true, false, false, 755, 720, 755);
+        tb376fcA825EvalSmoothGovP14(&st, &inHeat, 0u, 200u, &out);
+        assert(out.thermalCapped && !out.cpuSevereThermal && !out.severeThermal && out.cpuTier == 1u);
+
+        auto inIdle1 = mkIn(400500ull, 0u, false, false, false, 745, 720, 745);
+        tb376fcA825EvalSmoothGovP14(&st, &inIdle1, 0u, 200u, &out);
+        assert(out.thermalCapped && out.cpuTier == 0u && out.tgtOpp == 1u);
+
+        // App execve() fires while warm & GPU idle: grants t2 (1824 MHz, NEVER t3), GPU stays OPP 1
+        auto inExec = mkIn(400520ull, 1u, false, false, false, 745, 720, 745);
+        tb376fcA825EvalSmoothGovP14(&st, &inExec, 0u, 200u, &out);
+        assert(out.thermalCapped && out.cpuTier == 2u && out.tgtOpp == 1u && out.tgtBw == 3u);
+        assert(st.appExecWarmGraceMs == kA825GovAppExecWarmGraceMs);
+        assert(st.appExecWarmCooldownMs == kA825GovAppExecWarmCooldownMs);
+
+        // Upper inclusive safe boundary (77.4 C CPU, 74.9 C GPU) inside 1500 ms -> still t2!
+        auto inEdge = mkIn(401020ull, 1u, false, false, false, 774, 749, 774);
+        tb376fcA825EvalSmoothGovP14(&st, &inEdge, 0u, 200u, &out);
+        assert(out.thermalCapped && out.cpuTier == 2u && st.appExecWarmGraceMs == 1000u);
+
+        // At +1480 ms elapsed (graceMs = 20 ms remaining): still t2
+        auto inAlmostEnd1 = mkIn(401520ull, 1u, false, false, false, 750, 725, 750);
+        tb376fcA825EvalSmoothGovP14(&st, &inAlmostEnd1, 0u, 200u, &out);
+        assert(out.cpuTier == 2u && st.appExecWarmGraceMs == 500u);
+        auto inAlmostEnd2 = mkIn(402000ull, 1u, false, false, false, 750, 725, 750);
+        tb376fcA825EvalSmoothGovP14(&st, &inAlmostEnd2, 0u, 200u, &out);
+        assert(out.cpuTier == 2u && st.appExecWarmGraceMs == 20u);
+
+        // At +1500 ms elapsed (graceMs = 0): cut off immediately to t1 even while appExecBoostMs > 0!
+        auto inCutoff = mkIn(402020ull, 1u, false, false, false, 750, 725, 750);
+        tb376fcA825EvalSmoothGovP14(&st, &inCutoff, 0u, 200u, &out);
+        assert(st.appExecWarmGraceMs == 0u && st.appExecBoostMs > 0u);
+        assert(out.thermalCapped && out.cpuTier == 1u && out.tgtOpp == 1u);
+    }
+
+    // 2. Hard gate rejections: gpuBusy, cpu >= 77.5 C, gpu >= 75.0 C, cpuSevere, severeThermal, !tsensValid, bootTurbo
+    {
+        Tb376fcA825SmoothGovState st{};
+        Tb376fcA825SmoothGovOutput out{};
+        auto inHeat = mkIn(500000ull, 0u, true, false, false, 755, 720, 755);
+        tb376fcA825EvalSmoothGovP14(&st, &inHeat, 0u, 200u, &out);
+        assert(out.thermalCapped);
+
+        // 2a. Blocked when gpuBusy == true; resumes t2 once GPU goes idle inside 1500 ms window
+        auto inBusy = mkIn(500020ull, 1u, true, false, false, 750, 720, 750);
+        tb376fcA825EvalSmoothGovP14(&st, &inBusy, 0u, 200u, &out);
+        assert(out.cpuTier == 1u && st.appExecWarmGraceMs == kA825GovAppExecWarmGraceMs);
+
+        auto inIdleOk = mkIn(500120ull, 1u, false, false, false, 750, 720, 750);
+        tb376fcA825EvalSmoothGovP14(&st, &inIdleOk, 0u, 200u, &out);
+        assert(out.cpuTier == 2u && st.appExecWarmCooldownMs == kA825GovAppExecWarmCooldownMs);
+
+        // 2b. Blocked at cpu == 77.5 C (775 dC)
+        auto inCpu775 = mkIn(500140ull, 1u, false, false, false, 775, 720, 775);
+        tb376fcA825EvalSmoothGovP14(&st, &inCpu775, 0u, 200u, &out);
+        assert(out.cpuTier == 1u);
+
+        // 2c. Blocked at gpu == 75.0 C (750 dC)
+        auto inGpu750 = mkIn(500160ull, 1u, false, false, false, 745, 750, 750);
+        tb376fcA825EvalSmoothGovP14(&st, &inGpu750, 0u, 200u, &out);
+        assert(out.cpuTier == 1u);
+
+        // 2d. Fail-closed when !tsensValid
+        auto inInvalid = mkIn(500180ull, 1u, false, false, false, 745, 720, 745);
+        inInvalid.tsensValid = false;
+        tb376fcA825EvalSmoothGovP14(&st, &inInvalid, 0u, 200u, &out);
+        assert(out.cpuTier == 1u);
+
+        // 2e. Blocked when cpuSevereThermal is latched (79.0 C -> cools to 77.0 C > 76.5 C clear)
+        auto inCpuSev = mkIn(500200ull, 1u, false, false, false, 790, 720, 790);
+        tb376fcA825EvalSmoothGovP14(&st, &inCpuSev, 0u, 200u, &out);
+        assert(out.cpuSevereThermal && out.cpuTier == 1u);
+        auto inCpuSevHold = mkIn(500220ull, 1u, false, false, false, 770, 720, 770);
+        tb376fcA825EvalSmoothGovP14(&st, &inCpuSevHold, 0u, 200u, &out);
+        assert(out.cpuSevereThermal && out.cpuTier == 1u);
+
+        // 2f. Blocked when severeThermal (79.0 C GPU) is latched (never raises 79 C GPU ladder)
+        Tb376fcA825SmoothGovState stSev{};
+        auto inGpuSev = mkIn(510000ull, 0u, true, false, false, 755, 790, 790);
+        tb376fcA825EvalSmoothGovP14(&stSev, &inGpuSev, 0u, 200u, &out);
+        assert(out.severeThermal && out.tgtOpp == 3u && out.cpuTier == 1u);
+        auto inGpuSevExec = mkIn(510020ull, 1u, false, false, false, 745, 745, 745);
+        tb376fcA825EvalSmoothGovP14(&stSev, &inGpuSevExec, 0u, 200u, &out);
+        assert(out.severeThermal && out.cpuTier == 1u && out.tgtOpp <= 3u);
+
+        // 2g. Blocked while bootTurboActive == true
+        Tb376fcA825SmoothGovState stBoot{};
+        auto inBootWarm = mkIn(520000ull, 0u, true, true, true, 755, 720, 755);
+        tb376fcA825EvalSmoothGovP14(&stBoot, &inBootWarm, 0u, 10u, &out);
+        assert(out.thermalCapped && out.cpuTier == 1u);
+        auto inBootExec = mkIn(520020ull, 1u, false, true, true, 755, 720, 755);
+        tb376fcA825EvalSmoothGovP14(&stBoot, &inBootExec, 0u, 10u, &out);
+        assert(stBoot.appExecWarmGraceMs == 0u && out.cpuTier == 1u);
+    }
+
+    // 3. Anti-retrigger cooldown (8000 ms): continuous exec bursts CANNOT pin t2 past 1500 ms!
+    {
+        Tb376fcA825SmoothGovState st{};
+        Tb376fcA825SmoothGovOutput out{};
+        auto inHeat = mkIn(600000ull, 0u, true, false, false, 755, 720, 755);
+        tb376fcA825EvalSmoothGovP14(&st, &inHeat, 0u, 200u, &out);
+        assert(out.thermalCapped);
+
+        // t = 0: execSeq = 1 grants t2 and arms 8000 ms cooldown
+        uint64_t tMs = 600020ull;
+        uint32_t seq = 1u;
+        auto in0 = mkIn(tMs, seq, false, false, false, 745, 720, 745);
+        tb376fcA825EvalSmoothGovP14(&st, &in0, 0u, 200u, &out);
+        assert(out.cpuTier == 2u && st.appExecWarmCooldownMs == 8000u);
+
+        // Continuous new execve() every 300 ms across 7800 ms:
+        // t = 300..1200 ms -> remaining initial grace only (never reset);
+        // t = 1500..7800 ms -> strictly clamped to t1 despite repeated execSeq increments!
+        for (uint32_t elapsed = 300u; elapsed <= 7800u; elapsed += 300u) {
+            tMs += 300ull;
+            ++seq;
+            auto inBurst = mkIn(tMs, seq, false, false, false, 745, 720, 745);
+            tb376fcA825EvalSmoothGovP14(&st, &inBurst, 0u, 200u, &out);
+            if (elapsed < kA825GovAppExecWarmGraceMs) {
+                assert(out.cpuTier == 2u);
+            } else {
+                assert(st.appExecWarmGraceMs == 0u && out.cpuTier == 1u);
+            }
+        }
+
+        // At t = 8000 ms (cooldown reaches 0): next launch cleanly re-arms bounded t2 grace!
+        tMs += 200ull;
+        ++seq;
+        auto inRearm = mkIn(tMs, seq, false, false, false, 745, 720, 745);
+        tb376fcA825EvalSmoothGovP14(&st, &inRearm, 0u, 200u, &out);
+        assert(out.cpuTier == 2u && st.appExecWarmGraceMs == kA825GovAppExecWarmGraceMs);
+        assert(st.appExecWarmCooldownMs == kA825GovAppExecWarmCooldownMs);
+
+        // S2Idle clears active grace immediately while preserving non-zero cooldown bound
+        tMs += 20ull;
+        auto inSleep = mkIn(tMs, seq, false, false, false, 745, 720, 745);
+        tb376fcA825EvalSmoothGovP14(&st, &inSleep, 3u, 200u, &out);
+        assert(st.appExecWarmGraceMs == 0u && st.appExecWarmCooldownMs > 0u && out.cpuTier == 0u);
+    }
+
+    // 4. Cold launch does NOT consume warm-grace cooldown!
+    {
+        Tb376fcA825SmoothGovState st{};
+        Tb376fcA825SmoothGovOutput out{};
+        auto inColdExec = mkIn(700000ull, 1u, false, false, false, 550, 500, 550);
+        tb376fcA825EvalSmoothGovP14(&st, &inColdExec, 0u, 200u, &out);
+        assert(!out.thermalCapped && out.cpuTier == 3u && st.appExecWarmCooldownMs == 0u);
+
+        // 2s later device warms to 75.5 C; next app launch immediately gets warm t2 grace
+        auto inWarm = mkIn(702000ull, 1u, true, false, false, 755, 720, 755);
+        tb376fcA825EvalSmoothGovP14(&st, &inWarm, 0u, 200u, &out);
+        assert(out.thermalCapped && out.cpuTier == 1u && st.appExecWarmCooldownMs == 0u);
+
+        auto inWarmExec = mkIn(702020ull, 2u, false, false, false, 755, 720, 755);
+        tb376fcA825EvalSmoothGovP14(&st, &inWarmExec, 0u, 200u, &out);
+        assert(out.thermalCapped && out.cpuTier == 2u && st.appExecWarmCooldownMs == kA825GovAppExecWarmCooldownMs);
+    }
+
+    // 5. >= 78.0 C Peak-Die Guard: cold boot (< 78 C) 100% untouched; >= 78.0 C unconditionally clamps t1!
+    {
+        Tb376fcA825SmoothGovState st{};
+        Tb376fcA825SmoothGovOutput out{};
+
+        // Cold boot (bootTurboActive=1, cpu=63.0 C): full t3 + boot lift untouched
+        auto inBootCold = mkIn(20000ull, 0u, false, true, true, 630, 520, 630);
+        tb376fcA825EvalSmoothGovP14(&st, &inBootCold, 0u, 10u, &out);
+        assert(!out.thermalCapped && out.cpuTier == 3u);
+        assert(tb376fcA825ShouldUseBootEpssLift(1u, out.cpuTier, true, true, 630, false));
+
+        // Boot tail / post-SpringBoard peak-die hit at 78.0 C (even with launchTurbo + wakeBoost + exec):
+        // unconditionally clamped to t1 (where Prime X4 dom2 runs at its 480 MHz LUT floor) & boot lift OFF!
+        auto inPeak78 = mkIn(20500ull, 1u, false, false, true, 780, 730, 780);
+        inPeak78.wakingFromSleep = true;
+        tb376fcA825EvalSmoothGovP14(&st, &inPeak78, 0u, 120u, &out);
+        assert(out.thermalCapped && !out.cpuHardThermalRelief && out.cpuTier == 1u);
+        assert(!tb376fcA825ShouldUseBootEpssLift(1u, out.cpuTier, false, true, 780, true));
+        assert(!tb376fcA825ShouldUseBootEpssLift(1u, 3u, true, true, 780, true));
+    }
+
+    // 6. >= 82.5 C Hard CPU Thermal Relief (t1 -> t0, clear <= 80.5 C):
+    //    Zero triggers at <= 82.4 C (steady-state untouched), immediate t0 step at >= 82.5 C
+    //    (both with normal GPU and simultaneous >= 79 C GPU severe), clean 2.0 C hysteresis!
+    {
+        Tb376fcA825SmoothGovState st{};
+        Tb376fcA825SmoothGovOutput out{};
+
+        // 82.4 C: steady-state boundary stays at t1 (never engages t0 relief)
+        auto in824 = mkIn(800000ull, 0u, true, false, false, 824, 740, 824);
+        in824.touchActive = true;
+        in824.recentGpuUs = 7000u;
+        tb376fcA825EvalSmoothGovP14(&st, &in824, 0u, 200u, &out);
+        assert(out.thermalCapped && out.cpuSevereThermal && !out.cpuHardThermalRelief);
+        assert(out.cpuTier == 1u && out.tgtOpp == 7u);
+
+        // 82.5 C: engages cpuHardThermalRelief -> drops 5x Big 1401 -> 787 MHz (t0), GPU ladder untouched!
+        auto in825 = mkIn(800100ull, 0u, true, false, false, 825, 740, 825);
+        in825.touchActive = true;
+        in825.recentGpuUs = 7000u;
+        tb376fcA825EvalSmoothGovP14(&st, &in825, 0u, 200u, &out);
+        assert(out.cpuHardThermalRelief && out.cpuTier == 0u && out.tgtOpp == 7u);
+
+        // Simultaneous GPU severe (>= 79 C) + CPU >= 82.5 C STILL drops CPU to t0 AND GPU to OPP 3 / BW 6!
+        auto inBothSev = mkIn(800200ull, 0u, true, false, false, 832, 795, 832);
+        inBothSev.touchActive = true;
+        inBothSev.recentGpuUs = 7000u;
+        tb376fcA825EvalSmoothGovP14(&st, &inBothSev, 0u, 200u, &out);
+        assert(out.severeThermal && out.cpuHardThermalRelief);
+        assert(out.cpuTier == 0u && out.tgtOpp == 3u && out.tgtBw == 6u);
+
+        // Hysteresis holds t0 through 82.0, 81.2, 80.6 C (even after GPU severe clears at 74 C!)
+        for (int32_t cDc : { 820, 812, 806 }) {
+            auto inHold = mkIn(800300ull + static_cast<uint64_t>(830 - cDc) * 10ull, 0u, true, false, false, cDc, 735, cDc);
+            inHold.touchActive = true;
+            inHold.recentGpuUs = 7000u;
+            tb376fcA825EvalSmoothGovP14(&st, &inHold, 0u, 200u, &out);
+            assert(out.cpuHardThermalRelief && out.cpuTier == 0u);
+        }
+
+        // Cool to <= 80.5 C: releases hard relief cleanly back to t1 (1401 MHz 5-Big)!
+        auto inRel = mkIn(800600ull, 0u, true, false, false, 805, 735, 805);
+        inRel.touchActive = true;
+        inRel.recentGpuUs = 7000u;
+        tb376fcA825EvalSmoothGovP14(&st, &inRel, 0u, 200u, &out);
+        assert(!out.cpuHardThermalRelief && out.cpuSevereThermal && out.thermalCapped);
+        assert(out.cpuTier == 1u);
+    }
+}
+
 void testMetal120HzTuning() {
     static constexpr uint64_t kMs = UINT64_C(1000000);
 
@@ -4397,6 +4660,7 @@ int main() {
     testCamPaceAndTier2Bw11();
     testTouchActiveIdGuard();
     testAppExecCpuLaunchBoost();
+    testAppExecWarmGraceAndPeakDieGuard();
     testMetal120HzTuning();
     testAutoloopZeroHzParkAndDirectWake();
     testDcvsAndWatchZeroHzS2IdlePark();
