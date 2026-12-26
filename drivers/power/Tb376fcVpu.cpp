@@ -137,6 +137,7 @@ struct VpuXnuRuntime {
     uint32_t activeNalBytes;
     VpuDpbPool dpbPools[kVpuMaxDpbPools];
     VpuScratchPool scratchPools[TB376FC_VPU_MAX_SESSIONS];
+    Tb376fcVpuOrphanDmaPool orphanDmas;
     uint32_t nextDpbGen;
     Tb376fcIpc2SmmuDomain cmdqDom;
     Tb376fcIpc2SmmuDomain pixelDom;
@@ -1056,10 +1057,28 @@ static void releaseIdleScratchLocked(void) {
     releaseAllScratchLocked();
 }
 
+static void vpuReleaseOrphanDesc(void *, void *rawDesc) {
+    auto *desc = static_cast<IOBufferMemoryDescriptor *>(rawDesc);
+    if (!desc) return;
+    (void)desc->complete();
+    desc->release();
+}
+
+static void releaseOrphanDmasLocked(void) {
+    if (!gVpuRt) return;
+    const uint32_t drained = tb376fc_vpu_orphan_dma_drain(
+        &gVpuRt->orphanDmas, vpuReleaseOrphanDesc, nullptr);
+    if (drained > 0u) {
+        IOLog("[tb376fc-vpu] drained %u quarantined client DMA buffer(s) post-quiesce\n",
+              static_cast<unsigned>(drained));
+    }
+}
+
 static void completeForceResetCleanupLocked(void) {
     if (!gVpuRt) return;
     releaseAllDpbLocked();
     releaseAllScratchLocked();
+    releaseOrphanDmasLocked();
     gVpuRt->s2idleSkipCount = 0u;
     gVpuRt->idleFsm.active_sessions = 0u;
     tb376fc_vpu_idle_on_collapsed(&gVpuRt->idleFsm);
@@ -1101,6 +1120,7 @@ static void collapseIdleVpuLocked(const char *why) {
     }
     releaseAllDpbLocked();
     releaseIdleScratchLocked();
+    releaseOrphanDmasLocked();
     gVpuRt->s2idleSkipCount = 0u;
     tb376fc_vpu_idle_on_collapsed(&gVpuRt->idleFsm);
     __atomic_store_n(&tb376fc_vpu_idle_collapses, gVpuRt->idleFsm.collapse_count, __ATOMIC_RELEASE);
@@ -1550,8 +1570,16 @@ bool Tb376fcIrisVpuUserClient::ensureNalDmaLocked(uint32_t wantBytes) {
     }
     vpuZero(newNal->getBytesNoCopy(), target);
     if (nalDma_) {
-        (void)nalDma_->complete();
-        nalDma_->release();
+        if (gVpuRt && gVpuRt->ctrl.dma_quiesce_required) {
+            if (!tb376fc_vpu_orphan_dma_push(&gVpuRt->orphanDmas, nalDma_)) {
+                (void)newNal->complete();
+                newNal->release();
+                return false;
+            }
+        } else {
+            (void)nalDma_->complete();
+            nalDma_->release();
+        }
     }
     nalDma_ = newNal;
     nalDmaBytes_ = target;
@@ -1583,8 +1611,16 @@ bool Tb376fcIrisVpuUserClient::ensureOutDmaLocked(uint32_t wantBytes, bool force
     }
     vpuZero(newOut->getBytesNoCopy(), wantBytes);
     if (outDma_) {
-        (void)outDma_->complete();
-        outDma_->release();
+        if (gVpuRt && gVpuRt->ctrl.dma_quiesce_required) {
+            if (!tb376fc_vpu_orphan_dma_push(&gVpuRt->orphanDmas, outDma_)) {
+                (void)newOut->complete();
+                newOut->release();
+                return false;
+            }
+        } else {
+            (void)outDma_->complete();
+            outDma_->release();
+        }
     }
     outDma_ = newOut;
     outDmaBytes_ = wantBytes;
@@ -1623,11 +1659,39 @@ IOReturn Tb376fcIrisVpuUserClient::clientClose(void) {
             IOLog("[tb376fc-vpu] clientClose client=%u -> force_reset + collapse\n",
                   static_cast<unsigned>(clientId_));
             completeForceResetCleanupLocked();
-        } else if (crc == TB376FC_VPU_OK) {
-            if (gVpuRt->idleFsm.tier1_enabled != 0u && countActiveSessionsLocked() == 0u) {
-                collapseIdleVpuLocked("close");
+        } else {
+            if (tb376fc_vpu_should_quarantine_client_dma(
+                    forceReset, crc, gVpuRt->ctrl.dma_quiesce_required)) {
+                uint32_t qCnt = 0u;
+                if (nalDma_) {
+                    if (tb376fc_vpu_orphan_dma_push(&gVpuRt->orphanDmas, nalDma_)) {
+                        qCnt += 1u;
+                    } else {
+                        IOLog("[tb376fc-vpu] WARN orphan DMA pool full; retaining nalDma pinned\n");
+                    }
+                    nalDma_ = nullptr;
+                    nalDmaBytes_ = 0u;
+                }
+                if (outDma_) {
+                    if (tb376fc_vpu_orphan_dma_push(&gVpuRt->orphanDmas, outDma_)) {
+                        qCnt += 1u;
+                    } else {
+                        IOLog("[tb376fc-vpu] WARN orphan DMA pool full; retaining outDma pinned\n");
+                    }
+                    outDma_ = nullptr;
+                    outDmaBytes_ = 0u;
+                }
+                if (qCnt > 0u) {
+                    IOLog("[tb376fc-vpu] clientClose client=%u quarantined %u DMA buf(s) pending deferred force_reset\n",
+                          static_cast<unsigned>(clientId_), static_cast<unsigned>(qCnt));
+                }
             }
-            releaseIdleScratchLocked();
+            if (crc == TB376FC_VPU_OK) {
+                if (gVpuRt->idleFsm.tier1_enabled != 0u && countActiveSessionsLocked() == 0u) {
+                    collapseIdleVpuLocked("close");
+                }
+                releaseIdleScratchLocked();
+            }
         }
         IOLockUnlock(gVpuRt->lock);
     }
@@ -2424,6 +2488,12 @@ int tb376fc_iris_vpu_stop(void) {
     if (rc == TB376FC_VPU_OK) {
         releaseAllDpbLocked();
         releaseIdleScratchLocked();
+        releaseOrphanDmasLocked();
+    } else if (gVpuRt->ctrl.dma_quiesce_required || gVpuRt->orphanDmas.count > 0u) {
+        rc = tb376fc_iris_vpu_ctrl_force_reset(&gVpuRt->ctrl);
+        if (rc == TB376FC_VPU_OK) {
+            completeForceResetCleanupLocked();
+        }
     }
     IOLockUnlock(gVpuRt->lock);
     return rc;

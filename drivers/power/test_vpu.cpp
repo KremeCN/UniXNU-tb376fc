@@ -3932,6 +3932,57 @@ static void testSuite18MultiSessionDeferredForceResetOrders() {
     tb376fc_iris_vpu_ctrl_set_dpb_ops(nullptr);
 }
 
+static void testSuite19OrphanedClientDmaQuarantine() {
+    // 1. Policy predicate: quarantine ONLY when force_reset did NOT run AND
+    //    either close failed or dma_quiesce_required remains active.
+    assert(!tb376fc_vpu_should_quarantine_client_dma(false, TB376FC_VPU_OK, false));
+    assert(!tb376fc_vpu_should_quarantine_client_dma(true, TB376FC_VPU_OK, false));
+    assert(!tb376fc_vpu_should_quarantine_client_dma(true, TB376FC_VPU_ERR_TIMEOUT, true));
+    assert(tb376fc_vpu_should_quarantine_client_dma(false, TB376FC_VPU_ERR_TIMEOUT, false));
+    assert(tb376fc_vpu_should_quarantine_client_dma(false, TB376FC_VPU_OK, true));
+    assert(tb376fc_vpu_should_quarantine_client_dma(false, TB376FC_VPU_ERR_TIMEOUT, true));
+
+    // 2. End-to-end multi-session deferred force_reset lifecycle with simulated
+    //    client NAL/output DMA descriptors: A's DMA buffers MUST stay pinned while
+    //    B is still running, and drain strictly AFTER B closes and triggers force_reset.
+    Tb376fcVpuOrphanDmaPool pool{};
+    struct MockDmaLog {
+        std::vector<void *> freed;
+    } log;
+    auto releaseCb = [](void *ctx, void *desc) {
+        static_cast<MockDmaLog *>(ctx)->freed.push_back(desc);
+    };
+
+    int fakeNalA = 1, fakeOutA = 2;
+    // NULL is a no-op; duplicate pointer push deduplicates cleanly.
+    assert(tb376fc_vpu_orphan_dma_push(&pool, nullptr));
+    assert(pool.count == 0u);
+    assert(tb376fc_vpu_orphan_dma_push(&pool, &fakeNalA));
+    assert(tb376fc_vpu_orphan_dma_push(&pool, &fakeNalA)); // dedup
+    assert(tb376fc_vpu_orphan_dma_push(&pool, &fakeOutA));
+    assert(pool.count == 2u);
+    assert(log.freed.empty()); // Still pinned while client B is active!
+
+    // Deferred force_reset completes -> drain releases both in order and empties pool.
+    const uint32_t drained = tb376fc_vpu_orphan_dma_drain(&pool, releaseCb, &log);
+    assert(drained == 2u);
+    assert(pool.count == 0u);
+    assert(log.freed.size() == 2u && log.freed[0] == &fakeNalA && log.freed[1] == &fakeOutA);
+    assert(tb376fc_vpu_orphan_dma_drain(&pool, releaseCb, &log) == 0u);
+
+    // 3. Capacity boundary check (TB376FC_VPU_MAX_ORPHAN_DMAS slots -> overflow fails closed).
+    int bufs[TB376FC_VPU_MAX_ORPHAN_DMAS + 1u];
+    for (uint32_t i = 0u; i < TB376FC_VPU_MAX_ORPHAN_DMAS; ++i) {
+        bufs[i] = static_cast<int>(i);
+        assert(tb376fc_vpu_orphan_dma_push(&pool, &bufs[i]));
+    }
+    assert(pool.count == TB376FC_VPU_MAX_ORPHAN_DMAS);
+    assert(!tb376fc_vpu_orphan_dma_push(&pool, &bufs[TB376FC_VPU_MAX_ORPHAN_DMAS]));
+    log.freed.clear();
+    assert(tb376fc_vpu_orphan_dma_drain(&pool, releaseCb, &log) == TB376FC_VPU_MAX_ORPHAN_DMAS);
+    assert(pool.count == 0u && log.freed.size() == TB376FC_VPU_MAX_ORPHAN_DMAS);
+}
+
 int main(int argc, char **argv) {
     const char *fwPath = (argc > 1) ? argv[1] : "";
     testSuite1SafetyAndUnclockedBarrier();
@@ -3952,6 +4003,7 @@ int main(int argc, char **argv) {
     testSuite16DecodeOrderSplitPscAndErrorDiagnostics();
     testSuite17ConcurrentMsgqIsolationDrainEofAndQuiesceGuard();
     testSuite18MultiSessionDeferredForceResetOrders();
-    std::printf("PASS [test_vpu]: 18/18 suites PASS (unclocked barrier, real vpu30_2v.mbn PAS ELF, SMMU 0x1940/0x1947, 420v+UBWC roundtrip, HFI v4 H.264 decode+PSC+shutdown, standby-tier/a1-tier boot-arg compat, session abort & PSC SMMU safety, boot rollback & timeout force-reset & contiguous FW upload, single-session scratch guard & failed clientClose recovery & multi-PSC DPB pool growth, VideoToolbox AVCC/HVCC->Annex-B & 420v bridge & sandbox grant parity, 4-session per-session scratch & HEVC Main/Main10 HFI profile/level/tier, idle-collapse re-wake & AON MVP NoC LPI recovery, MVS0 retained-reset & pre-PAS preset ordering & UC/carveout scrub & FW_LAST, real-world HEVC wire enums/dynamic scratch/Lucid Evo 576MHz PLL0/10-frame BS+RAW drain & DPB top-up/1080p fast copy, PSC HFI_PROP_CROP_OFFSETS 1920x1088->1920x1080 & non-zero crop, streaming B-frame DPB buffering & HFI_CMD_DRAIN, decode-order output & split-PSC single-RESUME & preserved error/DBGQ diagnostics, concurrent MSGQ isolation & drain EOF/has_drain_done & otherClientLive quiesce guard, multi-session deferred force_reset exit orders 1/2/3 & stale dma_quiesce_required recovery)\n");
+    testSuite19OrphanedClientDmaQuarantine();
+    std::printf("PASS [test_vpu]: 19/19 suites PASS (unclocked barrier, real vpu30_2v.mbn PAS ELF, SMMU 0x1940/0x1947, 420v+UBWC roundtrip, HFI v4 H.264 decode+PSC+shutdown, standby-tier/a1-tier boot-arg compat, session abort & PSC SMMU safety, boot rollback & timeout force-reset & contiguous FW upload, single-session scratch guard & failed clientClose recovery & multi-PSC DPB pool growth, VideoToolbox AVCC/HVCC->Annex-B & 420v bridge & sandbox grant parity, 4-session per-session scratch & HEVC Main/Main10 HFI profile/level/tier, idle-collapse re-wake & AON MVP NoC LPI recovery, MVS0 retained-reset & pre-PAS preset ordering & UC/carveout scrub & FW_LAST, real-world HEVC wire enums/dynamic scratch/Lucid Evo 576MHz PLL0/10-frame BS+RAW drain & DPB top-up/1080p fast copy, PSC HFI_PROP_CROP_OFFSETS 1920x1088->1920x1080 & non-zero crop, streaming B-frame DPB buffering & HFI_CMD_DRAIN, decode-order output & split-PSC single-RESUME & preserved error/DBGQ diagnostics, concurrent MSGQ isolation & drain EOF/has_drain_done & otherClientLive quiesce guard, multi-session deferred force_reset exit orders 1/2/3 & stale dma_quiesce_required recovery, orphaned client NAL/output DMA quarantine & post-quiesce drain)\n");
     return 0;
 }

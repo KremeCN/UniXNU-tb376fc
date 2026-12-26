@@ -1301,6 +1301,72 @@ int tb376fc_iris_vpu_ctrl_get_caps(
     bool ufs_fw_avail,
     Tb376fcVpuCapsStatus *out_caps);
 
+/* Bounded quarantine pool for closing-client NAL/output DMA descriptors when
+ * VPU hardware reset is deferred because another client session is still live.
+ * Descriptors remain pinned (neither complete() nor release() called) until
+ * hardware quiesce/force_reset completes cleanly. */
+#define TB376FC_VPU_MAX_ORPHAN_DMAS (TB376FC_VPU_MAX_SESSIONS * 4U)
+
+typedef struct Tb376fcVpuOrphanDmaPool {
+    void    *slots[TB376FC_VPU_MAX_ORPHAN_DMAS];
+    uint32_t count;
+} Tb376fcVpuOrphanDmaPool;
+
+static inline bool tb376fc_vpu_should_quarantine_client_dma(
+    bool force_reset_done,
+    int close_rc,
+    bool dma_quiesce_required) {
+    return !force_reset_done && (close_rc != TB376FC_VPU_OK || dma_quiesce_required);
+}
+
+static inline bool tb376fc_vpu_orphan_dma_push(
+    Tb376fcVpuOrphanDmaPool *pool,
+    void *desc) {
+    if (desc == NULL) {
+        return true;
+    }
+    if (pool == NULL) {
+        return false;
+    }
+    for (uint32_t i = 0u; i < pool->count && i < TB376FC_VPU_MAX_ORPHAN_DMAS; ++i) {
+        if (pool->slots[i] == desc) {
+            return true;
+        }
+    }
+    if (pool->count >= TB376FC_VPU_MAX_ORPHAN_DMAS) {
+        return false;
+    }
+    pool->slots[pool->count] = desc;
+    pool->count += 1u;
+    return true;
+}
+
+static inline uint32_t tb376fc_vpu_orphan_dma_drain(
+    Tb376fcVpuOrphanDmaPool *pool,
+    void (*release_fn)(void *ctx, void *desc),
+    void *ctx) {
+    if (pool == NULL) {
+        return 0u;
+    }
+    uint32_t n = pool->count;
+    if (n > TB376FC_VPU_MAX_ORPHAN_DMAS) {
+        n = TB376FC_VPU_MAX_ORPHAN_DMAS;
+    }
+    uint32_t drained = 0u;
+    for (uint32_t i = 0u; i < n; ++i) {
+        void *d = pool->slots[i];
+        pool->slots[i] = NULL;
+        if (d != NULL) {
+            if (release_fn != NULL) {
+                release_fn(ctx, d);
+            }
+            drained += 1u;
+        }
+    }
+    pool->count = 0u;
+    return drained;
+}
+
 /* Required XNU kernel entrypoints */
 int tb376fc_iris_vpu_probe(void);
 int tb376fc_iris_vpu_start(void);
