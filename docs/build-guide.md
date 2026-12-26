@@ -48,12 +48,16 @@ directories or `--out-dir`.
      `compile_commands.json` and `build.ninja`.
    - `--bridge-archive`: Prebuilt arm64e `libNativeMetalBridge_pac.a` (built
      from pinned `metal2vulkan@87a869f7` + upstream UniXNU bridge patches +
-     `patches/metal2vulkan/0001-shared-memory-coherent-fallback.patch`, paired
-     with `drivers/AdrenoMetal/{bridge/,shaders/}` patched with
+     `patches/metal2vulkan/0001..0004` (`0001-shared-memory-coherent-fallback`,
+     `0002-heap-alias-overwrite-no-split`,
+     `0003-merge-interpass-back-barriers`,
+     `0004-render-scratch-and-pf-fastpath`), paired with
+     `drivers/AdrenoMetal/{bridge/,shaders/}` patched with
      `patches/adreno-metal/{0007,0009,0010,0011,0013,0015,0016,0018}` and
      assembled `shaders/scanout_convert.ll` -> `NMB_SCANOUT_AIR`, compiled with
      `-C llvm-args=-enable-machine-outliner=never` and the 7 `_nmb_pac_*`
-     callback symbol renames).
+     callback symbol renames; keep the Cargo crate lockfile / vendored crates
+     such as `serde` and `serde_json` pinned for bit-exact offline rebuilds).
 
 ### External Non-OSS Asset Directories
 
@@ -95,7 +99,7 @@ two external directories to `tools/pack.py`:
 ### Step 1: Run All Host Unit Tests & Hygiene Gates
 
 ```bash
-# Run all 85 targets (64 ASan+UBSan suites, 11 header checks, 10 hygiene/tooling/packaging checks)
+# Run all 86 targets (65 ASan+UBSan suites, 11 header checks, 10 hygiene/tooling/packaging checks)
 python3 -B tools/test.py
 
 # Filter by subsystem if iterating on one driver area

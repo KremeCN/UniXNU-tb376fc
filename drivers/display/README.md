@@ -5,8 +5,8 @@ This directory contains the freestanding XNU internal display, frame-pacing, bac
 ## Internal 120 Hz ProMotion DPU Display (`dpu/`)
 
 - **Direct-Scanout Framebuffer & `IOMobileFramebuffer` Bridge (`NativeLegacyDisplay.cpp`, `Tb376fcDpuDisplay.{h,cpp}`, `OriginalLegacyFramebufferABI.h`, `surface_addresses.S`, `surface_bindings.S`)**:
-  - Single-layer direct-scanout bridge with early-retire scanout pin (`tb376fc-dpu-early=1` default, self-checked at start with automatic fallback on failure).
-  - **LLCC Scanout Notification**: When `tb376fc-dpu-llcc != 0`, `NativeLegacyDisplay.cpp` notifies the Adreno KMD via `tb376fc_a825_mark_dpu_scanout_llcc_pa(pa0)` so direct-scanout surfaces use LLCC-coherent paths without redundant `0x7102` host D-cache cleans.
+  - Single-layer direct-scanout bridge with early-retire scanout pin (`tb376fc-dpu-early=1` default, self-checked at start with automatic fallback on failure) paired with the fail-closed `shown_surf`-IOVA-aware KMD DPU VBlank latch guard (`tb376fc_a825_set_dpu_latch_pending`, preventing mid-scanout front-buffer overwrites under zero-copy in-place linear RT rendering while preserving zero-wait 120 Hz pipelining on 3rd-buffer/offscreen submits) and `IOMobileFramebuffer` `doSwapInfoNotify` VBlank presentation feedback (`tb376fc-disp-sync=1` default, paired with userspace `AppleInternalDisplay` 2-quanta `DisplayTimings` alignment and `SpringBoard` `CAPresentationModifierGroup` Phase-1 / shared-memory flip synchronization in `drivers/gpu/metal/`).
+  - **Coherent Scanout Notification & Optional LLCC Mode**: By default (`tb376fc-dpu-llcc=0`), `NativeLegacyDisplay.cpp` maps scanout pages NC/OSH (`0x6c7`) and notifies the Adreno KMD via `tb376fc_a825_mark_dpu_scanout_pa(pa0)` so direct-scanout surfaces downgrade once to NC/OSH with `hasCacheable=false` (eliminating redundant `0x7102` host D-cache cleans while preventing DPU snoops of stale CPU cache lines on LLCC-only GPU writes). Opt-in `tb376fc-dpu-llcc=1|2` switches to `tb376fc_a825_mark_dpu_scanout_llcc_pa(pa0)` and Stage-1 WBWA/ISH mapping.
   - **`IOMFBNumLayers` (`MaxNumLayers = 1`) / `IOSurfaceAccelerator` Architecture**: The display advertises `MaxNumLayers = 1` because iPadOS CoreAnimation routes detached full-screen/overlay layers through `IOSurfaceAccelerator` (which does not exist on SM8735P DPU, causing `backboardd` to abort on creation failure). All multi-layer composition therefore executes on the GPU in `backboardd` and scans out as a single direct-scanout surface.
 - **Blur-Safe Per-Surface Pacing & Slop-Safe Latch Scheduling (`Tb376fcDispPacing.h`)**:
   - Multi-pass blur-safe per-surface write-fence selection (`NativeAdrenoSurfaceFenceInfo` / `Tb376fcDispSwapFenceState`) with late-pass promotion and fail-closed global fallback on GPU recovery.
@@ -29,8 +29,10 @@ This directory contains the freestanding XNU internal display, frame-pacing, bac
 ## Boot Arguments
 
 - `tb376fc-dfps=60|120` — Select internal display refresh rate / ProMotion policy.
-- `tb376fc-dpu-early=0|1` — Enable/disable early-retire scanout pin (default `1`).
-- `tb376fc-dpu-llcc=0|1` — Enable/disable DPU LLCC stage-1 caching and KMD LLCC scanout marking.
+- `tb376fc-dpu-early=0|1|2|3` — Select swap-retirement policy (`1` = default post-GPU early-retire paired with KMD `shown_surf` VBlank latch guard; `0` = strict post-latch; `2|3` = opt-in pre-GPU early modes).
+- `tb376fc-dpu-latch-guard=0|1` — Enable/disable KMD `shown_surf`-IOVA-aware VBlank latch guard (default `1`).
+- `tb376fc-disp-sync=0|1|2|3` — Client-server `DisplayTimings` 2-quanta frame-target alignment, `SpringBoard` `CAPresentationModifierGroup` Phase-1 / shared-memory flip synchronization, and `IOMobileFramebuffer` `doSwapInfoNotify` presentation feedback (`1` = default synchronizer; `0` = off; `2|3` = optional FrameInfo feedback modes).
+- `tb376fc-dpu-llcc=0|1|2` — Select DPU scanout cache policy (`0` = coherent NC/OSH default with one-time KMD NC downgrade; `1|2` = opt-in DPU Stage-1 WBWA/ISH + LLCC scanout marking).
 - `tb376fc-dp=0|1|2|3` — Control DisplayPort Alt-Mode bring-up and external display activation (`0` = inert default).
 - `tb376fc-dp-max-hz=0|60..240` — Gated external DP refresh-rate ceiling (`0` = 60 Hz default).
 - `tb376fc-dp-audio=0|1|2` — Control DisplayPort audio (`0` = off, `2` = active `IOAudio2Device` output).

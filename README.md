@@ -17,12 +17,14 @@ UniXNU checkout, Mesa checkout, iOS SDK, and user-supplied stock/device assets.
 
 - **14 freestanding arm64e kernel driver components** (`-mgeneral-regs-only
   -fno-builtin -fno-stack-protector -Os`): Adreno 825 GPU KMD with
-  dependency-preserving priority scheduler, LLCC scanout caching, cool 120 Hz
+  dependency-preserving priority scheduler, coherent NC/OSH direct-scanout
+  marking + fail-closed `shown_surf`-IOVA-aware DPU VBlank latch guard, cool 120 Hz
   DCVS with smooth warm-band `OPP 7 (873 MHz)` / `OPP 6 (763 MHz)` thermal
   stair-stepping (`< 85 C` hard safety rail), utility-priority (`pri=20`)
   touch-deferred pool scrubber, and GMU HFI/IFPC (0 Hz S2Idle park); 120 Hz
   ProMotion DPU display with instant first-touch `60 -> 120 Hz` ramp,
-  per-surface pacing, XNU timer-slop pre-compensation & frame-rollover latch
+  per-surface pacing, `IOMobileFramebuffer` `doSwapInfoNotify` VBlank
+  presentation feedback, XNU timer-slop pre-compensation & frame-rollover latch
   guard + 4K60 DisplayPort Alt-Mode (DisplayID parsing, dual-LM clock scaling,
   external DP LLCC scanout parity, deduplicated hot-unplug, gated
   `tb376fc-dp-max-hz`) + DP Audio; Spectra CAMSS rear OV13B10 4K (`3840x2160`)
@@ -35,8 +37,8 @@ UniXNU checkout, Mesa checkout, iOS SDK, and user-supplied stock/device assets.
   NVRAM/COW; SDHC microSD; Iris 3.3 / Venus VPU hardware H.264/HEVC decoder
   (`576 MHz` Lucid Evo PLL, dynamic scratch sizing, `1920x1080` HFI crop
   offsets, 20-slot multi-frame DPB reuse, automatic multi-session deferred reset
-  cleanup, heap-allocated HFI runtime buffers reclaiming `~21 KiB` static BSS
-  for `__DATA=0x1dc000`); PMK8550 SPMI smart battery
+  cleanup with orphaned client DMA quarantine, heap-allocated HFI runtime
+  buffers reclaiming `~21 KiB` static BSS for `__DATA=0x1dc000`); PMK8550 SPMI smart battery
   (coalesced `IOPMPowerSource::updateStatus()`)/backlight/RTC/keys + calibrated
   cool symmetric 5-Big EPSS governor with `>= 82.5 C` hard CPU thermal relief
   rail (`< 85 C`), `480 MHz` ThermalCap Prime X4 pinning, and bounded warm
@@ -55,7 +57,10 @@ UniXNU checkout, Mesa checkout, iOS SDK, and user-supplied stock/device assets.
     caches (`TbMetalCallerClassifyCache`, `TbMetalDeviceAnswerCache`), inline
     `TbMetalSurfaceList` + batched `TbMetalDeferredKeepBatch`, direct
     commit-done wakeup (`encodeWaitSubmitDone`), encoder hot-path dedup, Rust
-    dependency batching, and async RenderServer encoding default),
+    dependency batching, async RenderServer encoding default, and default
+    `tb376fc-disp-sync=1` 2-quanta client-server `DisplayTimings` &
+    `SpringBoard` `CAPresentationModifierGroup` Phase-1 / shared-memory flip
+    synchronization [`quartzcore_linked=False`]),
     `metal2vulkan-runtime` (`patches/metal2vulkan/0001..0004`, with coherent WC
     shared-memory fallback, full-overwrite heap-alias no-split CB folding,
     adjacent inter-pass `PendingBackBarriers` coalescing, and recycled

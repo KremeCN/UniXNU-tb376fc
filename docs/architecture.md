@@ -157,8 +157,10 @@ Enforced automatically by `tools/build.py` and `tools/pack.py` on every build:
     `@package _commandBuffer` + 512-slot inline `TbMetalOwnerTable`,
     `_tbPurgeFixed`, 16-slot TLS encoder magazine, busy-coalescing
     `encodeFlush()`, encoder hot-path dedup, Rust dependency batching, async
-    RenderServer encoding default, explicit MSAA resolve guard, and
-    `KERN_DENIED` fallback) and Mesa Freedreno Turnip
+    RenderServer encoding default, explicit MSAA resolve guard,
+    `KERN_DENIED` fallback, and `tb376fc-disp-sync` 2-quanta client-server
+    `DisplayTimings` & `SpringBoard` `CAPresentationModifierGroup` Phase-1 /
+    shared-memory flip synchronization [`quartzcore_linked=False`]) and Mesa Freedreno Turnip
     (`patches/turnip/0001..0011`: `tum=n` NoBin GMEM policy, exact-height
     linear RT GMEM + predicated A8xx hybrid interior-row `BLIT_EVENT` + 1.5x
     linear SYSMEM RMW bandwidth weighting, fragment-hash autotune prior table,
@@ -170,16 +172,23 @@ Enforced automatically by `tools/build.py` and `tools/pack.py` on every build:
   - Internal Dual-DSI panel (`3504x2190`) runs adaptive 60/120 Hz ProMotion
     with post-latch `60/30 -> 120 Hz` boost stepping and lock-free finger-down
     touch/stylus wakeup (preventing continuous `tb376fc-dpu-early=1` 60 Hz ramp
-    starvation), blur-safe per-surface pacing (`tb376fc-dpu-early=1` default), XNU
+    starvation), blur-safe per-surface pacing (`tb376fc-dpu-early=1` default)
+    paired with the fail-closed `shown_surf`-IOVA-aware KMD DPU VBlank latch
+    guard (`tb376fc_a825_set_dpu_latch_pending`: zero-wait 120 Hz pipelining
+    for 3rd-buffer/offscreen submits while holding submits that reference the
+    actively scanning front buffer until hardware VBlank latch), `IOMobileFramebuffer`
+    `doSwapInfoNotify` VBlank presentation feedback (`tb376fc-disp-sync=1` default), XNU
     `>>3` timer-slop pre-compensation + `INTF1_FRAME_COUNT` rollover guard in
     `armLatchTimer` (`0.00%` `>= 80`-line latch overshoots), linear color
-    calibration (`UCSC_IGC + PCC + GC_HPM`), DPU LLCC stage-1 caching, and
+    calibration (`UCSC_IGC + PCC + GC_HPM`), coherent NC/OSH direct-scanout
+    marking (`tb376fc-dpu-llcc=0` default, preserving one-time KMD cache-clean
+    elision without DPU-to-CPU-cache snooping; `1|2` opt-in), and
     Dual-DSI ULPS sleep/wake sequencing. `MaxNumLayers=1` remains a hard 24A446
     runtime invariant until an `IOSurfaceAccelerator` detachment service is
     implemented.
   - External DisplayPort Alt-Mode (`dispext0`) supports CTA-861 EDID + DisplayID
-    parsing, dual-LM clock scaling, external DP LLCC scanout parity under
-    `tb376fc-dpu-llcc=1` (`tb376fc_a825_mark_dpu_scanout_llcc_pa`), deduplicated
+    parsing, dual-LM clock scaling, external DP LLCC scanout parity when
+    opt-in `tb376fc-dpu-llcc=1` is enabled (`tb376fc_a825_mark_dpu_scanout_llcc_pa`), deduplicated
     hot-unplug disconnect signaling, live-verified `3840x2160@60 Hz` scanout +
     DP Audio, and an offline-verified gated high-refresh override
     (`tb376fc-dp-max-hz`, defaulting to `60 Hz` until live-verified).
