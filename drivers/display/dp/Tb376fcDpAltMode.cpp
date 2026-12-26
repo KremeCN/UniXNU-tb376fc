@@ -11811,6 +11811,12 @@ public:
         IOMobileFramebufferLegacy::free();
     }
 
+    bool finfoSupportIOSharedQueue() override { return false; }
+    IOReturn setNotifyTagMaskGated(uint32_t, void *, uint32_t) override { return kIOReturnUnsupported; }
+    IOReturn setFrameInfoNotificationState(void *, bool) override { return kIOReturnSuccess; }
+    IOReturn doSwapInfoNotify(void *, const void *) override { return kIOReturnUnsupported; }
+    IOReturn notifyCrcReady(uint32_t) override { return kIOReturnSuccess; }
+
 #define LEAF(n) __attribute__((noreturn, noinline)) void opaque##n() override { panic("[tb376fc-dp-ext] unimpl leaf %u", n##U); }
     NATIVE_LEGACY_LEAVES(LEAF)
 #undef LEAF

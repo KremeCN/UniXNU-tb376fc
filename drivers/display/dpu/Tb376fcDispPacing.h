@@ -428,7 +428,17 @@ static inline uint32_t tb376fcDispComputeFenceBackupPollUs(
 
 /* ============================================================================
  * 4. Early-Retire Policy Decision Helpers (Modes 0 / 1 / 2 / 3)
- * ============================================================================ */
+ * ============================================================================
+ * Default Mode 1 (post-GPU, pre-VBlank-latch swap retirement paired with the
+ * KMD DPU latch guard): retiring right after CTL0_FLUSH keeps IOMFB queue
+ * depth at 1 so CARenderServer pipelines CPU layout/Metal encoding without
+ * stalling, while the KMD latch guard holds compositor GPU ring-buffer
+ * execution until latchTick() confirms hardware VBlank latch so zero-copy
+ * in-place linear RT rendering never clears/overwrites the live scanout buffer.
+ * Modes 0/2/3 remain selectable via `tb376fc-dpu-early=0|1|2|3`.
+ */
+#define TB376FC_DISP_DEFAULT_EARLY_MODE UINT32_C(1)
+
 static inline bool tb376fcDispAllowEarlyMode1Policy(
     uint32_t earlyMode,
     bool useCountOk,
@@ -671,6 +681,229 @@ static inline uint32_t tb376fcDispComputeSlopSafeLatchDelayForFrameUs(
     }
     return tb376fcDispComputeSlopSafeLatchDelayUs(
         curLine, latchLine, vtotal, periodUs, calibrated);
+}
+
+/* ============================================================================
+ * 8. DPU Early-Retire VBlank Latch Guard Policy
+ * ============================================================================
+ * Bounded wait contract shared between NativeLegacyDisplay and the Adreno KMD
+ * submit path: while an early-retired flip is awaiting hardware VBlank latch,
+ * compositor GPU submits wait up to 40 ms (covering 120 / 60 / 30 Hz frames)
+ * until latchTick() clears latchPending, preventing GPU clears/draws from
+ * overwriting the currently scanning-out front buffer while preserving full
+ * CPU-side pipelining under Mode 1.
+ */
+#define TB376FC_DISP_LATCH_GUARD_MAX_WAIT_US UINT32_C(40000)
+
+static inline bool tb376fcDispLatchGuardShouldWait(
+    bool guardEnabled,
+    bool isCompositor,
+    uint32_t ibCount,
+    bool gpuStarted,
+    bool latchPending) {
+    return guardEnabled && isCompositor && (ibCount > 0U) && gpuStarted && latchPending;
+}
+
+static inline uint32_t tb376fcDispLatchGuardRemainingUs(
+    uint64_t startUs,
+    uint64_t nowUs,
+    uint32_t maxWaitUs) {
+    if (maxWaitUs == 0U) return 0U;
+    if (nowUs <= startUs) return maxWaitUs;
+    const uint64_t elapsed = nowUs - startUs;
+    if (elapsed >= (uint64_t)maxWaitUs) return 0U;
+    return (uint32_t)((uint64_t)maxWaitUs - elapsed);
+}
+
+/* ============================================================================
+ * 9. Compositor 2-Quanta Frame Target Alignment & Diagnostic FrameInfo Policy
+ * ============================================================================
+ * Controls `tb376fc-disp-sync` (default 1):
+ *   - Mode 0: legacy baseline (`FrameInfo` Type 3 disabled; userspace
+ *     `AppleInternalDisplay` keeps stock 4-quanta extended timings; swap
+ *     retirement remains post-GPU `Mode 1` unless overridden by `tb376fc-dpu-early`).
+ *   - Mode 1 (default):
+ *     1. Preserves `IOMFBDisplayRefresh` `words[4..5] = 0` (`displayRefreshStep*`)
+ *        so `AppleInternalDisplay` (`[disp + 0x2a8]` bit 4) keeps its native
+ *        `1/240 s` quantum base and `2`-quantum (`1/120 s = 8.333 ms`) active
+ *        `CARenderServer` cadence (`words[2..3]` only locked when `fixed` or
+ *        `vsync-fixed=1` is requested).
+ *     2. Pairs with `Tb376fcIos27MetalShim.mm` in `backboardd`, which clears
+ *        `AppleInternalDisplay` extended-timings bit 8 (`[disp + 0x2a8] & 0x100`)
+ *        and zeros `[shmem + 0x08]` so client `_UIUpdate` / `CADisplayLink`
+ *        `targetTimestamp` and server `T_eval` align identically to `V_{k+1}`
+ *        at full 120 Hz without `IOMFB` FrameInfo wait overhead.
+ *     3. Keeps post-GPU `Mode 1` swap retirement (`TB376FC_DISP_DEFAULT_EARLY_MODE`
+ *        paired with Adreno KMD PM4 per-surface `shownPa0` VBlank latch guard)
+ *        for un-throttled 120 Hz multi-pass blur overlap across the 3-surface
+ *        `{1, 2, 3}` swap pool.
+ *   - Mode 2: diagnostic `FrameInfo` + post-GPU `Mode 1` swap retirement.
+ *   - Mode 3: diagnostic `FrameInfo` + 3-surface pre-fence swap retirement.
+ */
+enum {
+    TB376FC_DISP_SYNC_MODE_OFF              = 0U,
+    TB376FC_DISP_SYNC_MODE_DEFAULT          = 1U,
+    TB376FC_DISP_SYNC_MODE_FRAMEINFO_ONLY   = 2U,
+    TB376FC_DISP_SYNC_MODE_PREFENCE         = 3U
+};
+
+static inline bool tb376fcDispSyncFrameInfoEnabled(uint32_t dispSyncMode) {
+    return (dispSyncMode == (uint32_t)TB376FC_DISP_SYNC_MODE_FRAMEINFO_ONLY) ||
+           (dispSyncMode == (uint32_t)TB376FC_DISP_SYNC_MODE_PREFENCE);
+}
+
+static inline bool tb376fcDispSyncPreFenceRetireEnabled(uint32_t dispSyncMode) {
+    return dispSyncMode == (uint32_t)TB376FC_DISP_SYNC_MODE_PREFENCE;
+}
+
+static inline uint32_t tb376fcDispResolveEffectiveEarlyMode(
+    uint32_t dispSyncMode,
+    bool hasExplicitEarlyArg,
+    uint32_t explicitEarlyArg) {
+    (void)dispSyncMode;
+    if (hasExplicitEarlyArg) {
+        return (explicitEarlyArg <= 3U) ? explicitEarlyArg : TB376FC_DISP_DEFAULT_EARLY_MODE;
+    }
+    return TB376FC_DISP_DEFAULT_EARLY_MODE;
+}
+
+static inline bool tb376fcDispSyncQuantizeRefreshWords(
+    uint64_t *words,
+    uint32_t hz,
+    uint64_t machIntervalTicks,
+    bool fixedArg,
+    uint32_t vsyncFixedArg,
+    uint32_t dispSyncMode) {
+    (void)dispSyncMode;
+    if (words == NULL || hz < 60U || hz > 240U) {
+        return false;
+    }
+    const uint64_t intervalFixed32 = (UINT64_C(1) << 32U) / (uint64_t)hz;
+    words[0] = intervalFixed32;
+    words[1] = machIntervalTicks;
+    if (fixedArg || vsyncFixedArg == 1U) {
+        words[2] = intervalFixed32;
+        words[3] = machIntervalTicks;
+    }
+    return true;
+}
+
+/*
+ * Gate 3-surface-preserving pre-fence swap retirement under `tb376fc-disp-sync=1`:
+ *   - Requires `earlyMode == 1` (respecting explicit `tb376fc-dpu-early=0` off),
+ *   - Tracks active swapchain slots (`lastFlipSeq` within the last 8 flips and
+ *     `flipsSinceMap >= 4`). Because two new surfaces `{A, B}` require at least
+ *     `4 + 4 = 8` flips strictly after any retired early-boot surface `S0`'s
+ *     final flip `F0` (`curTotalFlips - F0 >= 8`), dead boot slot 0 is
+ *     algebraically guaranteed to age out before `{A, B}` can qualify, so
+ *     `activeSwapchainSlots >= 3` holds iff `CARenderServer` is actively
+ *     rotating a true 3-surface `{A, B, C}` pool (`num_pages >= 3`),
+ *   - Requires verified `IOSurface` use-count pinning, no external DP mirror,
+ *     distinct `shownSlot` and `cachedSlot`, and at least one idle active third slot.
+ */
+#define TB376FC_DISP_ACTIVE_POOL_WINDOW_FLIPS   UINT32_C(8)
+#define TB376FC_DISP_ACTIVE_POOL_MIN_SLOT_FLIPS UINT32_C(4)
+
+static inline bool tb376fcDispIsActiveSwapchainSlot(
+    bool surfaceMapped,
+    uint32_t curTotalFlips,
+    uint32_t slotLastFlipSeq,
+    uint32_t slotFlipsSinceMap) {
+    if (!surfaceMapped || slotLastFlipSeq == 0U ||
+        slotFlipsSinceMap < TB376FC_DISP_ACTIVE_POOL_MIN_SLOT_FLIPS) {
+        return false;
+    }
+    if (curTotalFlips < slotLastFlipSeq) {
+        return false;
+    }
+    return (curTotalFlips - slotLastFlipSeq) < TB376FC_DISP_ACTIVE_POOL_WINDOW_FLIPS;
+}
+
+static inline bool tb376fcDispAllowSyncEarlyPreFence(
+    uint32_t dispSyncMode,
+    uint32_t earlyMode,
+    bool useCountVerifiedAndOk,
+    bool extDpActive,
+    uint32_t activeSwapchainSlots,
+    int shownSlot,
+    int cachedSlot,
+    bool hasShownSurface,
+    uint32_t validatedDepth,
+    bool hasFreeOtherActiveSlot) {
+    if (!tb376fcDispSyncPreFenceRetireEnabled(dispSyncMode) || earlyMode != 1U) {
+        return false;
+    }
+    if (!useCountVerifiedAndOk || extDpActive || activeSwapchainSlots < 3U) {
+        return false;
+    }
+    if (shownSlot < 0 || cachedSlot < 0 || shownSlot == cachedSlot || !hasShownSurface) {
+        return false;
+    }
+    if (validatedDepth > 2U || !hasFreeOtherActiveSlot) {
+        return false;
+    }
+    return true;
+}
+
+/*
+ * Back-project a hardware VBlank latch timestamp in `mach_absolute_time()`
+ * onto the calibrated physical DPU latch scanline (`hwLatchLine`).
+ *
+ * Guarantees:
+ *   1. Never produces a future timestamp (`<= absNowTicks` whenever
+ *      `absNowTicks > prevLatchAbsTicks`), so `CARenderServer` (`0x18441b25c`)
+ *      never rejects the timestamp and its notification thread (`0x18441b7fc`)
+ *      never enters `usleep()`.
+ *   2. Bounds backward line-overshoot correction to `<= periodTicks / 4`.
+ *   3. Enforces strict monotonicity (`> prevLatchAbsTicks` when non-zero)
+ *      across consecutive VBlank latches.
+ */
+static inline uint64_t tb376fcDispComputeAnchoredLatchAbs(
+    uint64_t absNowTicks,
+    bool haveHw,
+    bool calibrated,
+    uint32_t latchedLine,
+    uint32_t hwLatchLine,
+    uint32_t hwVtotal,
+    uint64_t periodTicks,
+    uint64_t prevLatchAbsTicks) {
+    uint64_t latched = absNowTicks;
+    if (haveHw && calibrated && hwVtotal > 0U && periodTicks > 0ULL &&
+        latchedLine < hwVtotal && hwLatchLine < hwVtotal) {
+        const int64_t lineErr = tb376fcDispSignedCircularDelta(latchedLine, hwLatchLine, hwVtotal);
+        if (lineErr > 0) {
+            uint64_t shiftTicks = ((uint64_t)lineErr * periodTicks) / (uint64_t)hwVtotal;
+            const uint64_t maxShift = periodTicks / 4ULL;
+            if (shiftTicks > maxShift) {
+                shiftTicks = maxShift;
+            }
+            if (shiftTicks > absNowTicks) {
+                shiftTicks = 0ULL;
+            }
+            latched = absNowTicks - shiftTicks;
+        }
+    }
+    if (prevLatchAbsTicks > 0ULL && latched <= prevLatchAbsTicks) {
+        latched = prevLatchAbsTicks + 1ULL;
+    }
+    return latched;
+}
+
+/*
+ * Resolve `Last_Fence_or_Event_Time` in `mach_absolute_time()` bounded within
+ * `[issuedAbsTicks, ceilingAbsTicks]` (`[disp + 0x756e] == 0` causes
+ * `CARenderServer` at `0x18441ba64..0x18441ba70` to add `cont - abs` itself).
+ */
+static inline uint64_t tb376fcDispResolveSwapFenceAbs(
+    uint64_t issuedAbsTicks,
+    uint64_t fenceDoneAbsTicks,
+    uint64_t ceilingAbsTicks) {
+    const uint64_t floorTicks = (issuedAbsTicks != 0ULL) ? issuedAbsTicks : ceilingAbsTicks;
+    const uint64_t capTicks = (ceilingAbsTicks >= floorTicks) ? ceilingAbsTicks : floorTicks;
+    if (fenceDoneAbsTicks >= floorTicks && fenceDoneAbsTicks <= capTicks) {
+        return fenceDoneAbsTicks;
+    }
+    return capTicks;
 }
 
 #ifdef __cplusplus

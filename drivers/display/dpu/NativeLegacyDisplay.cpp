@@ -868,6 +868,7 @@ static bool tb376fcDpuDirectInit(void) {
 
 extern "C" void tb376fc_a825_mark_dpu_scanout_pa(uint64_t pa0);
 extern "C" bool tb376fc_a825_mark_dpu_scanout_llcc_pa(uint64_t pa0);
+extern "C" void tb376fc_a825_set_dpu_latch_pending(bool pending, uint64_t shownPa0);
 static uint32_t tb376fcDpuDirectMap(unsigned slot, const uint64_t *pages, unsigned count) {
     if (!gTb376fcDpuDirectOk || !gTb376fcDpuL3 || slot >= 4u || !pages || count == 0u || count > 8192u) return 0u;
     for (unsigned i = 0u; i < count; ++i) {
@@ -1057,6 +1058,8 @@ struct Tb376fcDispSlotPacingMeta {
     uint64_t midPa;
     uint64_t lastPa;
     uint32_t lastFlippedFence;
+    uint32_t lastFlipSeq;
+    uint32_t flipsSinceMap;
     uint8_t  hasLastFlippedFence;
     uint8_t  reserved[3];
 };
@@ -1065,6 +1068,7 @@ static Tb376fcDispSwapFenceState gDispFenceState = {};
 static Tb376fcDispSwapFenceState gDispEarlyFenceState = {};
 static uint32_t gDispLastLatchPollUs = 0u;
 static uint64_t gDispLastVsyncReportedTs = 0ull;
+static uint64_t gDispVsyncFrameCount = 0ull;
 static uint32_t gDispPendingFlipSwapId = 0u;
 static uint32_t gDispPendingFlipSurfId = 0u;
 static uint32_t gDispPendingFlipFence = 0u;
@@ -2620,7 +2624,105 @@ extern "C" __attribute__((weak)) unsigned native_legacy_refresh_hz(void) {
 // The unchanged original setDisplayRefreshProperties: publishes IOMFBDisplayRefresh from slot 301 (getRefreshAttributes below).
 extern "C" bool native_legacy_set_refresh_properties(void *display);
 extern "C" void native_legacy_vsync_observed(unsigned event,unsigned hz);
+extern "C" void native_legacy_swap_info_dispatch(void *display,const void *blob);
+IOReturn nativeSendAsyncResult64(io_user_reference_t *reference,IOReturn result,io_user_reference_t *args,UInt32 count,IOOptionBits options)
+    __asm("__ZN12IOUserClient28sendAsyncResult64WithOptionsEPyiS0_jj");
 extern "C" uint64_t mach_continuous_time(void);
+
+namespace {
+static constexpr unsigned kLegacyCurrentSwap24A446 = 0x1a40u;
+static constexpr unsigned kLegacySwapInfoList24A446 = 0x1a98u;
+static constexpr unsigned kLegacySwapInfoHeld24A446 = 0x1db8u;
+static constexpr unsigned kNotifyAsyncRef24A446 = 0x18u;
+static constexpr unsigned kNotifyMask24A446 = 0x78u;
+static constexpr unsigned kNotifyLastTime24A446 = 0x80u;
+static constexpr unsigned kReqRequestedPres24A446 = 0x390u;
+static constexpr unsigned kReqIssuedTime24A446 = 0x398u;
+static constexpr unsigned kReqSwapId24A446 = 0x3d4u;
+static constexpr unsigned kReqDropReasons24A446 = 0x3ecu;
+
+static constexpr const char *kTb376fcFrameInfoKeys24A446[27] = {
+    "Layer_0_CRC",
+    "Layer_1_CRC",
+    "Layer_2_CRC",
+    "Blend_CRC",
+    "ColorManager_CRC",
+    "Dither_CRC",
+    "Presentation_time",
+    "Presentation_delta",
+    "Requested_presentation",
+    "Issued_time",
+    "Performance_headroom",
+    "Min_FrameTime",
+    "Max_FrameTime",
+    "Frame_APCE",
+    "Bright_ScalingFactor",
+    "BrightOut_NoScale",
+    "RTPLC_Bright_Capped",
+    "RTPLC_RT_Trig",
+    "RTPLC_Nits_Cap",
+    "GP0_Max_BW",
+    "GP1_Max_BW",
+    "GP2_Max_BW",
+    "GP0_Obs_BW",
+    "GP1_Obs_BW",
+    "GP2_Obs_BW",
+    "Vbl_FrameTime",
+    "Last_Fence_or_Event_Time",
+};
+
+struct Tb376fcSwapInfoBlob24A446 {
+    uint32_t swapID;
+    uint32_t awaitingLatch;
+    uint64_t issuedTime;
+    uint64_t requestedPres;
+    uint64_t presentationTime;
+    uint64_t vblFrameTime;
+    uint64_t lastFenceTime;
+    uint64_t minFrameTime;
+    uint64_t maxFrameTime;
+};
+
+static constexpr unsigned kTb376fcSwapInfoRingCap = 16u;
+static Tb376fcSwapInfoBlob24A446 gDispSwapInfoRing[kTb376fcSwapInfoRingCap] = {};
+static uint32_t gDispSwapInfoRead = 0u;
+static uint32_t gDispSwapInfoWrite = 0u;
+static int32_t gDispSyncModeCached = -1;
+static uint32_t gDispPendingIomfbSwapId = 0u;
+static uint32_t gDispEarlyIomfbSwapId = 0u;
+static uint32_t gDispShownIomfbSwapId = 0u;
+static uint32_t gDispLastLatchedIomfbSwapId = 0u;
+static uint64_t gDispLastLatchAbs = 0ull;
+static uint64_t gDispLastFenceDoneAbs = 0ull;
+static uint32_t gDispFinfoSupportedCalls = 0u;
+static uint32_t gDispSetTagMaskCalls = 0u;
+static uint32_t gDispLastTagMask = 0u;
+static uint32_t gDispSwapInfoSent = 0u;
+static uint32_t gDispRelbufSent = 0u;
+
+static uint32_t tb376fcDispSyncMode(void) {
+    if (gDispSyncModeCached < 0) {
+        uint32_t v = TB376FC_DISP_SYNC_MODE_DEFAULT;
+        (void)PE_parse_boot_argn("tb376fc-disp-sync", &v, sizeof(v));
+        gDispSyncModeCached = static_cast<int32_t>(v);
+    }
+    return static_cast<uint32_t>(gDispSyncModeCached);
+}
+
+static bool tb376fcDispFrameInfoOn(void) {
+    return tb376fcDispSyncFrameInfoEnabled(tb376fcDispSyncMode());
+}
+
+static void tb376fcResetSwapInfoState(void) {
+    gDispSwapInfoRead = 0u;
+    gDispSwapInfoWrite = 0u;
+    gDispPendingIomfbSwapId = 0u;
+    gDispEarlyIomfbSwapId = 0u;
+    gDispShownIomfbSwapId = 0u;
+    gDispLastLatchedIomfbSwapId = 0u;
+    gDispLastFenceDoneAbs = 0ull;
+}
+} // namespace
 extern "C" void flush_dcache64(addr64_t addr,unsigned count,int phys);
 // 32-bit BGRA, plain ('BGRA') or in Apple's lossless-compressed spelling ('&BGA', one plane): the GPU that renders the surface here writes plain rows
 // either way (no compression is implemented), so the bytes are the same.
@@ -2946,6 +3048,37 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         const uint32_t clamped=(us>20000u)?20000u:us;
         emaGpuWaitUs=(emaGpuWaitUs*3u+clamped+2u)/4u;
     }
+    bool isActiveDirectSwapchainSlot(unsigned k) const {
+        if(k>=kDirectSlots)return false;
+        const uint32_t curFlips=static_cast<uint32_t>(native_legacy_direct[0]);
+        return tb376fcDispIsActiveSwapchainSlot(
+            directSlots[k].surface!=nullptr,
+            curFlips,
+            gDispSlotPacing[k].lastFlipSeq,
+            gDispSlotPacing[k].flipsSinceMap);
+    }
+    unsigned activeSwapchainSlotCount() const {
+        unsigned n=0u;
+        for(unsigned k=0u;k<kDirectSlots;++k) {
+            if(isActiveDirectSwapchainSlot(k))++n;
+        }
+        return n;
+    }
+    bool hasFreeOtherActiveSwapchainSlot(int slotA,int slotB) const {
+        unsigned otherActive=0u,otherFree=0u;
+        const uint32_t base=dpuUseCountVerified?idleUseBaseline:2u;
+        for(unsigned k=0u;k<kDirectSlots;++k) {
+            if(int(k)==slotA || int(k)==slotB)continue;
+            if(!isActiveDirectSwapchainSlot(k))continue;
+            if(int(k)==pendingSlot || (scanoutPendingSurf && int(k)==scanoutPendingSlot) ||
+               (earlyFenceActive && int(k)==earlyFenceSlot))continue;
+            OSObject *s=directSlots[k].surface;
+            if(!s)continue;
+            ++otherActive;
+            if(tb376fc_surface_get_use_count(s)<=base)++otherFree;
+        }
+        return (otherActive>0u) && (otherFree>0u);
+    }
     bool hasFreeOtherDirectSlot(int slotA,int slotB) const {
         unsigned otherMapped=0u,otherFree=0u;
         const uint32_t base=dpuUseCountVerified?idleUseBaseline:2u;
@@ -2957,6 +3090,15 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             if(tb376fc_surface_get_use_count(s)<=base)++otherFree;
         }
         return (otherMapped==0u) || (otherFree>0u);
+    }
+    bool allowSyncEarlyPreFence(int slot) const {
+        const bool extOn=(tb376fc_dp_ext_is_active()!=0u);
+        const bool hasShown=(shownSlot>=0 && shownSlot<int(kDirectSlots) && directSlots[shownSlot].surface!=nullptr);
+        return tb376fcDispAllowSyncEarlyPreFence(
+            tb376fcDispSyncMode(),dpuEarlyMode,
+            dpuUseCountVerified && dpuUseCountOk,extOn,
+            activeSwapchainSlotCount(),shownSlot,slot,hasShown,
+            validatedCount(),hasFreeOtherActiveSwapchainSlot(slot,shownSlot));
     }
     bool allowEarlyMode2(int slot,const OriginalLegacySwapRequest *req) {
         const bool extOn=(tb376fc_dp_ext_is_active()!=0u);
@@ -3338,9 +3480,12 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(phaseArg<-4000)phaseArg=-4000;
         if(phaseArg>4000)phaseArg=4000;
         vsyncPhaseUs=phaseArg;
-        // Default: Mode 1 (strictly post-GPU-fence 3-buffer early-retire; Mode 2 pre-fence retire disabled unless explicitly requested).
-        unsigned earlyArg=1u;PE_parse_boot_argn("tb376fc-dpu-early",&earlyArg,sizeof(earlyArg));
-        dpuEarlyMode=(earlyArg<=3u)?earlyArg:1u;
+        // Preserve post-GPU Mode 1 swap retirement by default (paired with Adreno KMD
+        // per-surface VBlank latch protection and backboardd 2-quanta display sync)
+        // unless tb376fc-dpu-early is explicitly overridden in boot-args.
+        unsigned earlyArg=TB376FC_DISP_DEFAULT_EARLY_MODE;
+        const bool hasExplicitEarly=PE_parse_boot_argn("tb376fc-dpu-early",&earlyArg,sizeof(earlyArg));
+        dpuEarlyMode=tb376fcDispResolveEffectiveEarlyMode(tb376fcDispSyncMode(),hasExplicitEarly,earlyArg);
         tb376fc_disp_dpu_early_mode=dpuEarlyMode;
         const uint32_t i1En=mdp[(kIntf1Base+0x000u)/4],i1Hs=mdp[(kIntf1Base+0x008u)/4],i1Vp=mdp[(kIntf1Base+0x00cu)/4];
         const uint32_t hCycle=(i1Hs>>16)&0xffffu;
@@ -3559,6 +3704,8 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             gDispSlotPacing[pick].midPa=(count>0u)?directPages[count/2u]:0ull;
             gDispSlotPacing[pick].lastPa=(count>0u)?directPages[count-1u]:0ull;
             gDispSlotPacing[pick].lastFlippedFence=0u;
+            gDispSlotPacing[pick].lastFlipSeq=0u;
+            gDispSlotPacing[pick].flipsSinceMap=0u;
             gDispSlotPacing[pick].hasLastFlippedFence=0u;
         }
         native_legacy_direct[1]=native_legacy_direct[1]+1;
@@ -3661,6 +3808,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(known && ready) {
             __atomic_store_n(&gTb376fcFenceWaitArmed,0u,__ATOMIC_RELEASE);
             traceGpuComplete=true;
+            gDispLastFenceDoneAbs=mach_absolute_time();
             gpuTraceEvent(GpuTraceDisplayFence,0,traceId(request),1,fenceTarget,submitted,retired,0,detail[0],detail[1],detail[2]);
             if(fenceSince)note(3,-1,request);
             uint32_t us=0u;
@@ -3709,6 +3857,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             if(k2 && ready2) {
                 __atomic_store_n(&gTb376fcFenceWaitArmed,0u,__ATOMIC_RELEASE);
                 traceGpuComplete=true;
+                gDispLastFenceDoneAbs=mach_absolute_time();
                 uint32_t us2=0u;
                 if(fenceSince) {
                     uint64_t ns2=0;absolutetime_to_nanoseconds(mach_absolute_time()-fenceSince,&ns2);
@@ -3760,7 +3909,11 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                     }
                     ready=true;
                 } else {
+                    const uint32_t abortedIomfbId=gDispEarlyIomfbSwapId;
+                    gDispEarlyIomfbSwapId=0u;
+                    dropAwaitingSwapInfoLocked(abortedIomfbId);
                     earlyFenceActive=false;earlyFenceSlot=-1;earlyFenceSince=0;
+                    tb376fc_a825_set_dpu_latch_pending(false,0ull);
                     tb376fcDispSwapFenceReset(&gDispEarlyFenceState);
                     releasePendingScanoutSurface();
                     transferred=false;kickSwapQueue();
@@ -3769,9 +3922,12 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             }
             if(ready) {
                 __atomic_store_n(&gTb376fcFenceWaitArmed,0u,__ATOMIC_RELEASE);
+                const uint64_t fenceDoneAbs=mach_absolute_time();
+                gDispLastFenceDoneAbs=fenceDoneAbs;
+                noteSwapInfoFenceDoneLocked(gDispEarlyIomfbSwapId,fenceDoneAbs);
                 uint32_t us=0u;
                 if(earlyFenceSince) {
-                    uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time()-earlyFenceSince,&ns);
+                    uint64_t ns=0;absolutetime_to_nanoseconds(fenceDoneAbs-earlyFenceSince,&ns);
                     us=uint32_t(ns/1000);
                     native_legacy_direct[10]=native_legacy_direct[10]+us;
                     if(us>native_legacy_direct[11])native_legacy_direct[11]=us;
@@ -3789,14 +3945,18 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                     if(!bootLogoDone){uint32_t w=0,h=0;getDisplayDimensions(&w,&h);maybeUnsquashBootLogoSurface(directSlots[slot].surface,directSlots[slot].memory,stride,w,h);}
                     native_legacy_swap_stage(1);
                     flip(directSlots[slot].iova,stride,&latchPreFrame,gTb376fcDpuScaler.plan.enabled);directBoot=false;
-                    gDispSlotPacing[slot].lastFlippedFence=doneFence;
-                    gDispSlotPacing[slot].hasLastFlippedFence=1u;
                     native_legacy_direct[0]=native_legacy_direct[0]+1;countFormat(5);stat(9);
+                    gDispSlotPacing[slot].lastFlippedFence=doneFence;
+                    gDispSlotPacing[slot].lastFlipSeq=static_cast<uint32_t>(native_legacy_direct[0]);
+                    gDispSlotPacing[slot].flipsSinceMap=gDispSlotPacing[slot].flipsSinceMap+1u;
+                    gDispSlotPacing[slot].hasLastFlippedFence=1u;
                     if(native_legacy_direct[0]==1u)tb376fcLogPrecleanFb(true);
                     if(gDispEarlyFenceW>0u && gDispEarlyFenceH>0u) {
                         recordDisp0SurfaceMeta(directSlots[slot].surface,gDispEarlyFenceW,gDispEarlyFenceH,stride,gDispEarlyFenceFmt);
                     }
                     gDispPendingFlipSwapId=gDispEarlyFenceSwapId;
+                    gDispPendingIomfbSwapId=gDispEarlyIomfbSwapId;
+                    gDispEarlyIomfbSwapId=0u;
                     gDispPendingFlipSurfId=gDispEarlyFenceSurfId;
                     gDispPendingFlipFence=doneFence;
                     if(tb376fcDispPerfTraceOn()) {
@@ -3809,6 +3969,10 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                     shadowValid=false;pendingSlot=slot;latchPending=true;latchRetired=true;latchRequest=nullptr;
                     latchStart=mach_absolute_time();armLatchTimer(true);
                 } else {
+                    const uint32_t abortedIomfbId=gDispEarlyIomfbSwapId;
+                    gDispEarlyIomfbSwapId=0u;
+                    dropAwaitingSwapInfoLocked(abortedIomfbId);
+                    tb376fc_a825_set_dpu_latch_pending(false,0ull);
                     releasePendingScanoutSurface();transferred=false;kickSwapQueue();
                 }
                 return;
@@ -3869,6 +4033,13 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         shownSlot=pendingSlot;pendingSlot=-1;
         shownStride=gDirectPendingStride;
         promotePendingToShownScanout();
+        tb376fc_a825_set_dpu_latch_pending(false,0ull);
+        const uint64_t latchAbs=computeAnchoredLatchAbs(haveLatchHw,latchedLine);
+        const uint32_t latchedIomfbSwapId=gDispPendingIomfbSwapId;
+        gDispLastLatchedIomfbSwapId=latchedIomfbSwapId;
+        gDispLastLatchAbs=latchAbs;
+        gDispShownIomfbSwapId=latchedIomfbSwapId;
+        flushSwapInfoAtLatchLocked(latchedIomfbSwapId,latchAbs);
         if(tb376fcDispPerfTraceOn()) {
             if(!haveLatchHw)haveLatchHw=readHwDpuCounters(&latchedFrame,&latchedLine);
             const int32_t phaseErr=(haveLatchHw && hwLatchCalibrated && hwVtotal>0u)
@@ -3913,13 +4084,26 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                 if(hwVtotal>0u && liveSkew>(hwVtotal>>1))liveSkew=hwVtotal-liveSkew;
                 liveCfg=mdp[(kIntf1Base+0x004u)/4];
             }
-            IOLog("[tb376fc-dpu-early] #%u fl=%u m2=%u m1=%u thr=%u late=%u vb=%u/%u ema=%u ufln_post=(0x%x,0x%x) uf_cnt=(%u,%u) skew=%u lt=(%u/%u)\n",
+            uint32_t notifyMask=0u;
+            const unsigned char *selfBytes=reinterpret_cast<const unsigned char *>(this);
+            for(unsigned nt=0u;nt<12u;++nt) {
+                const void *nh=nullptr;
+                memcpy(&nh,selfBytes+0x1a68u+nt*0x10u,sizeof(nh));
+                if(nh)notifyMask|=(1u<<nt);
+            }
+            const void *finfoTail=nullptr;
+            memcpy(&finfoTail,selfBytes+0x1aa0u,sizeof(finfoTail));
+            IOLog("[tb376fc-dpu-early] #%u fl=%u m2=%u m1=%u thr=%u late=%u vb=%u/%u ema=%u ufln_post=(0x%x,0x%x) uf_cnt=(%u,%u) skew=%u lt=(%u/%u) nmask=0x%x ft=%u fi=(%u,%u,0x%x,%u,%u) sync=%u\n",
                   totFlips>>8,totFlips,earlyM2Count,earlyM1Count,
                   tb376fc_disp_early_throttled,tb376fc_disp_fence_late_caught,
                   tb376fc_disp_vblank_spins,tb376fc_disp_vblank_timeouts,emaGpuWaitUs,
                   tb376fc_dfps_ufln_post0,tb376fc_dfps_ufln_post1,
                   tb376fc_dfps_uf_cnt0,tb376fc_dfps_uf_cnt1,liveSkew,
-                  gTb376fcLatchCoarseCount,gTb376fcLatchFineCount);
+                  gTb376fcLatchCoarseCount,gTb376fcLatchFineCount,
+                  notifyMask,finfoTail!=nullptr?1u:0u,
+                  gDispFinfoSupportedCalls,gDispSetTagMaskCalls,gDispLastTagMask,
+                  gDispSwapInfoSent,gDispRelbufSent,
+                  tb376fcDispSyncMode());
             (void)liveCfg;
         }
         stat(10);
@@ -3977,6 +4161,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             return;
         }
         releasePendingScanoutSurface();
+        if(request) {
+            memcpy(&gDispPendingIomfbSwapId,reinterpret_cast<const unsigned char *>(request)+kReqSwapId24A446,4u);
+        }
         pendingSlot=-1;latchPending=true;latchRetired=false;latchRequest=request;
         latchStart=mach_absolute_time();armLatchTimer(true);
     }
@@ -4037,8 +4224,27 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                 true,gDispLastVsyncReportedTs,&repMono,&repCont,&lineErr);
             tb376fc_vsync_pll_err_lines=lineErr;
         }
+        const uint64_t prevVsyncTs=gDispLastVsyncReportedTs;
         gDispLastVsyncReportedTs=repMono;
-        native_legacy_vsync_notify(this,repMono,repCont,effInterval);
+        const uint64_t vsyncSeq=++gDispVsyncFrameCount;
+        {
+            unsigned char *selfBytes=reinterpret_cast<unsigned char *>(this);
+            uint32_t cnt32=0u;
+            memcpy(&cnt32,selfBytes+0xf8u,sizeof(cnt32));
+            cnt32+=1u;
+            memcpy(selfBytes+0xf8u,&cnt32,sizeof(cnt32));
+            memcpy(selfBytes+0x100u,&vsyncSeq,sizeof(vsyncSeq));
+            memcpy(selfBytes+0x108u,&repMono,sizeof(repMono));
+            memcpy(selfBytes+0x110u,&effInterval,sizeof(effInterval));
+            uint64_t prev128=0ull;
+            memcpy(&prev128,selfBytes+0x128u,sizeof(prev128));
+            const uint64_t delta120=(prev128!=0ull && repMono>prev128)?(repMono-prev128):effInterval;
+            __atomic_store_n(reinterpret_cast<uint64_t *>(selfBytes+0x120u),delta120,__ATOMIC_RELEASE);
+            memcpy(selfBytes+0x128u,&repMono,sizeof(repMono));
+            const uint64_t uncalFlag=(prevVsyncTs==0ull)?1ull:0ull;
+            __atomic_store_n(reinterpret_cast<uint64_t *>(selfBytes+0x1ce8u),uncalFlag,__ATOMIC_RELEASE);
+        }
+        native_legacy_vsync_notify(this,vsyncSeq,repMono,effInterval);
         tb376fc_nld_vsync_ticks=tb376fc_nld_vsync_ticks+1u;
         native_legacy_vsync_observed(1,vsyncHz);
         if(haveHw) {
@@ -4318,6 +4524,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             __atomic_store_n(&gTb376fcFenceWaitArmed,0u,__ATOMIC_RELEASE);
             if(self->fenceTimer)self->fenceTimer->cancelTimeout();
             if(self->latchTimer)self->latchTimer->cancelTimeout();
+            tb376fc_a825_set_dpu_latch_pending(false,0ull);
             self->vsyncArmed=false;
             return kIOReturnSuccess;
         };
@@ -4385,14 +4592,16 @@ public:
         earlyFenceActive=false;earlyFenceSlot=-1;lastFrameGpuWaitUs=0;emaGpuWaitUs=0;lastFenceOutstanding=0;lastThrottledReq=nullptr;
         tb376fcDispSwapFenceReset(&gDispFenceState);tb376fcDispSwapFenceReset(&gDispEarlyFenceState);
         gDispPendingFlipSwapId=0u;gDispPendingFlipSurfId=0u;gDispPendingFlipFence=0u;
-        gDispEarlyFenceSwapId=0u;gDispEarlyFenceSurfId=0u;gDispLastVsyncReportedTs=0ull;
+        gDispEarlyFenceSwapId=0u;gDispEarlyFenceSurfId=0u;gDispLastVsyncReportedTs=0ull;gDispVsyncFrameCount=0ull;
         for(unsigned k=0u;k<kDirectSlots;++k)gDispSlotPacing[k]={};
         directToBoot();releasePendingScanoutSurface();releaseShownScanoutSurface();
         tb376fc_dpu_scaler_disable(&gTb376fcDpuScaler);
         latchPending=false;latchRetired=false;latchRequest=nullptr;pendingSlot=-1;shownSlot=-1;
+        tb376fc_a825_set_dpu_latch_pending(false,0ull);
         if(fenceWakeSource){fenceWakeSource->disable();if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(fenceWakeSource);OSSafeReleaseNULL(fenceWakeSource);}
         if(fenceTimer){fenceTimer->cancelTimeout();if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(fenceTimer);OSSafeReleaseNULL(fenceTimer);}
         if(latchTimer){latchTimer->cancelTimeout();if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(latchTimer);OSSafeReleaseNULL(latchTimer);}
+        tb376fcResetSwapInfoState();
         directOn=false;
         if(logicalPM){PMstop();logicalPM=false;}
         primary=false;IOMobileFramebufferLegacy::stop(provider);OSSafeReleaseNULL(bootMapping);
@@ -4652,24 +4861,20 @@ public:
         // 1/60 s heartbeat (int-210: refresh=0). Publish it before any client can find the display, only when vsync asks for more.
         unsigned hz=native_legacy_refresh_hz();
         if(primary && hz>=60 && hz<=240){if(native_legacy_set_refresh_properties(this))tb376fc_nld_refresh_props_ok=hz;}
-        IOLog("[tb376fc-dfps-reg] primary=%u hz=%u props_ok=%u\n",primary?1u:0u,hz,tb376fc_nld_refresh_props_ok);
+        IOLog("[tb376fc-dfps-reg] primary=%u hz=%u props_ok=%u sync=%u\n",primary?1u:0u,hz,tb376fc_nld_refresh_props_ok,tb376fcDispSyncMode());
         IOService::registerService(options);native_legacy_registration_observed(this);
     }
     bool isMainDisplay() override {return primary;}
-    // The render server paces its display timer by the minimum refresh interval in IOMFBDisplayRefresh (int-209: no vsync client ever
-    // registered, frames came every 16.7 ms), and the generic slot 301 fixes it at 1/60 s. With vsync=<Hz> it reports the panel's
-    // own rate instead; the maximum interval and the step keep the original values. Words in 32.32 seconds, then their mach times.
-    // The original maximum interval is 1/24 s (int-240), which offers the render server a 24 to vsync Hz range. The panel has no
-    // variable refresh, so vsync-fixed=1 reports the maximum interval equal to the minimum: one fixed rate.
+    // The render server reads displayMinRefreshInterval (words[0..1]) and displayRefreshStepMachTime (words[5]) from IOMFBDisplayRefresh.
+    // Keep words[4..5] at 0 so AppleInternalDisplay preserves its native 1/240 s quantum base and 2-quantum (1/120 s = 8.333 ms) active cadence.
     bool getRefreshAttributes(uint64_t *words,bool fixed) override {
         if(!IOMobileFramebufferLegacy::getRefreshAttributes(words,fixed) || !words)return false;
         unsigned hz=native_legacy_refresh_hz();
         if(hz<60 || hz>240)return true;
         unsigned locked=0;PE_parse_boot_argn("vsync-fixed",&locked,sizeof(locked));
         const uint64_t interval=(1ull<<32)/hz;
-        uint64_t machTime=0;nanoseconds_to_absolutetime(interval*1000000000ull>>32,&machTime);
-        words[0]=interval;words[1]=machTime;
-        if(fixed || locked==1){words[2]=interval;words[3]=machTime;}
+        uint64_t machTime=0;nanoseconds_to_absolutetime((interval*1000000000ull)>>32,&machTime);
+        (void)tb376fcDispSyncQuantizeRefreshWords(words,hz,machTime,fixed,locked,tb376fcDispSyncMode());
         tb376fc_nld_refresh_attr_calls=tb376fc_nld_refresh_attr_calls+1u;
         native_legacy_vsync_observed(5,hz);
         return true;
@@ -4792,8 +4997,13 @@ public:
         if(directOn && !half && !gpuBypass) {
             const int cachedSlot=findExistingDirectSlot(surface,memory);
             if(!gpuWrote(request,cachedSlot)) {
-                if((dpuEarlyMode==2u || dpuEarlyMode==3u) && fenceCaptured && cachedSlot>=0 && shownSlot>=0 && directSlots[shownSlot].surface) {
-                    if(cachedSlot!=shownSlot && allowEarlyMode2(cachedSlot,request)) {
+                const bool wantPreFence=(dpuEarlyMode==2u || dpuEarlyMode==3u) ||
+                    tb376fcDispSyncPreFenceRetireEnabled(tb376fcDispSyncMode());
+                if(wantPreFence && fenceCaptured && cachedSlot>=0 && shownSlot>=0 && directSlots[shownSlot].surface) {
+                    const bool allowPreFence=(dpuEarlyMode==2u || dpuEarlyMode==3u)
+                        ? allowEarlyMode2(cachedSlot,request)
+                        : allowSyncEarlyPreFence(cachedSlot);
+                    if(cachedSlot!=shownSlot && allowPreFence) {
                         const int slot=directSlot(surface,memory);
                         if(slot>=0 && slot!=shownSlot && pinPendingScanoutSurface(surface,slot)) {
                             earlyFenceTarget=fenceTarget;
@@ -4801,9 +5011,11 @@ public:
                             earlyFenceSlot=slot;earlyFenceStride=uint32_t(sourceStride);
                             gDispEarlyFenceState=gDispFenceState;
                             gDispEarlyFenceSwapId=static_cast<uint32_t>(traceId(request));
+                            memcpy(&gDispEarlyIomfbSwapId,reinterpret_cast<const unsigned char *>(request)+kReqSwapId24A446,4u);
                             gDispEarlyFenceSurfId=tb376fcDispCompactSurfaceId(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(surface)));
                             gDispEarlyFenceW=width;gDispEarlyFenceH=height;
                             gDispEarlyFenceFmt=native_legacy_surface_format(surface);
+                            tb376fc_a825_set_dpu_latch_pending(true,directSlots[shownSlot].physical);
                             if(retireSwap(request,true)) {
                                 earlyFenceActive=true;fenceFor=nullptr;transferred=true;
                                 tb376fcDispSwapFenceReset(&gDispFenceState);
@@ -4820,6 +5032,8 @@ public:
                                 if(fenceTimer)fenceTimer->setTimeoutUS(fencePollUs());
                                 return;
                             }
+                            gDispEarlyIomfbSwapId=0u;
+                            tb376fc_a825_set_dpu_latch_pending(false,0ull);
                             tb376fcDispSwapFenceReset(&gDispEarlyFenceState);
                             releasePendingScanoutSurface();earlyFenceSlot=-1;
                         }
@@ -4836,14 +5050,17 @@ public:
                 const uint32_t flipFence=fenceTarget;
                 native_legacy_swap_stage(1);
                 flip(directSlots[slot].iova,uint32_t(sourceStride),&latchPreFrame,gTb376fcDpuScaler.plan.enabled);directBoot=false;
-                gDispSlotPacing[slot].lastFlippedFence=flipFence;
-                gDispSlotPacing[slot].hasLastFlippedFence=1u;
                 native_legacy_direct[0]=native_legacy_direct[0]+1;countFormat(5);
+                gDispSlotPacing[slot].lastFlippedFence=flipFence;
+                gDispSlotPacing[slot].lastFlipSeq=static_cast<uint32_t>(native_legacy_direct[0]);
+                gDispSlotPacing[slot].flipsSinceMap=gDispSlotPacing[slot].flipsSinceMap+1u;
+                gDispSlotPacing[slot].hasLastFlippedFence=1u;
                 if(native_legacy_direct[0]==1u)tb376fcLogPrecleanFb(true);
                 recordDisp0SurfaceMeta(surface,width,height,uint32_t(sourceStride),native_legacy_surface_format(surface));
                 logRotDiagDisp0Flip(surface,memory,slot,width,height,uint32_t(sourceStride));
                 stat(9);note(4,slot,request);noteFlipDelay(request);
                 gDispPendingFlipSwapId=swapId32;
+                memcpy(&gDispPendingIomfbSwapId,reinterpret_cast<const unsigned char *>(request)+kReqSwapId24A446,4u);
                 gDispPendingFlipSurfId=surfId32;
                 gDispPendingFlipFence=flipFence;
                 if(tb376fcDispPerfTraceOn()) {
@@ -4854,11 +5071,14 @@ public:
                         tb376fcDispPackFlipAux(latchPreFrame,gDispLastFlipExitLine,gDispLastFlipGpuWaitUs));
                 }
                 shadowValid=false;pendingSlot=slot;latchPending=true;latchRetired=false;latchRequest=request;transferred=true;
-                if(pinned && shownSlot>=0 && shownSlot!=slot && directSlots[shownSlot].surface && allowEarlyMode1(slot)) {
-                    if(retireSwap(request,true)) {
-                        latchRetired=true;latchRequest=nullptr;
-                        earlyM1Count=earlyM1Count+1u;
-                        tb376fc_disp_dpu_early_retires=tb376fc_disp_dpu_early_retires+1u;
+                if(pinned && shownSlot>=0 && shownSlot!=slot && directSlots[shownSlot].surface) {
+                    tb376fc_a825_set_dpu_latch_pending(true,directSlots[shownSlot].physical);
+                    if(allowEarlyMode1(slot)) {
+                        if(retireSwap(request,true)) {
+                            latchRetired=true;latchRequest=nullptr;
+                            earlyM1Count=earlyM1Count+1u;
+                            tb376fc_disp_dpu_early_retires=tb376fc_disp_dpu_early_retires+1u;
+                        }
                     }
                 }
                 latchStart=mach_absolute_time();armLatchTimer(true);
@@ -4990,6 +5210,9 @@ public:
         stat(11);note(6,-1,request);
         removeValidated(request);
         IOMobileFramebufferLegacy::completeCurrentSwap();
+#if !(defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS)
+        drainReadySwapInfoRingLocked();
+#endif
         native_legacy_retirement_observed(this);
         return true;
     }
@@ -5013,6 +5236,7 @@ public:
         __atomic_store_n(&gTb376fcFenceWaitArmed,0u,__ATOMIC_RELEASE);
         if(fenceTimer)fenceTimer->cancelTimeout();
         if(latchTimer)latchTimer->cancelTimeout();
+        tb376fcResetSwapInfoState();
         const bool needRestoreNative=tb376fc_dpu_scaler_needs_program(&gTb376fcDpuScaler,false);
         if(directOn && (!directBoot || needRestoreNative)) {
             if(isPanelHardwareAwake()) {
@@ -5037,6 +5261,7 @@ public:
         gDispPendingFlipSwapId=0u;gDispPendingFlipSurfId=0u;gDispPendingFlipFence=0u;
         gDispEarlyFenceSwapId=0u;gDispEarlyFenceSurfId=0u;
         latchPending=false;latchRetired=false;latchRequest=nullptr;pendingSlot=-1;
+        tb376fc_a825_set_dpu_latch_pending(false,0ull);
         fenceFor=nullptr;fenceTarget=0;fenceSince=0;fenceCaptured=false;fenceSlow=false;traceGpuComplete=false;
         for(unsigned i=0;i<8;++i){validated[i]=nullptr;validatedFence[i]=0;validatedFenceKnown[i]=false;}
         gpuRequest=nullptr;gpuRetired=false;gpuNeedsBootFlip=false;transferred=false;
@@ -5108,11 +5333,194 @@ public:
     IOReturn setFrameInfoNotificationState(void *,bool) override {return kIOReturnSuccess;}
     IOReturn notifyCrcReady(uint32_t) override {return kIOReturnSuccess;}
 #else
-    IOReturn collectCompletionReports(uint32_t,void *,uint32_t *count,uint32_t) override {
-        // The original completion helper passes null optional outputs and
-        // ignores this IOReturn. GOP exposes no hardware completion telemetry.
-        if(count)*count=0;
-        return kIOReturnUnsupported;
+    uint64_t effectiveFrameIntervalTicks() const {
+        if(vsyncLockOn && hwPeriodTicks>0ull)return hwPeriodTicks;
+        if(vsyncInterval>0ull)return vsyncInterval;
+        uint64_t fallback=0ull;
+        const unsigned hz=native_legacy_refresh_hz();
+        nanoseconds_to_absolutetime(1000000000ull/((hz>=30u && hz<=240u)?hz:120u),&fallback);
+        return fallback?fallback:160000ull;
+    }
+    uint64_t minFrameIntervalTicks() const {
+        if(vsyncInterval>0ull)return vsyncInterval;
+        uint64_t minTicks=0ull;
+        nanoseconds_to_absolutetime(1000000000ull/120ull,&minTicks);
+        return minTicks?minTicks:160000ull;
+    }
+    uint64_t computeAnchoredLatchAbs(bool haveHw,uint32_t latchedLine) const {
+        return tb376fcDispComputeAnchoredLatchAbs(
+            mach_absolute_time(),haveHw,hwLatchCalibrated,
+            latchedLine,hwLatchLine,hwVtotal,
+            effectiveFrameIntervalTicks(),gDispLastLatchAbs);
+    }
+    bool isSwapInfoHeldByFamily() const {
+        uint32_t held=0u;
+        memcpy(&held,reinterpret_cast<const unsigned char *>(this)+kLegacySwapInfoHeld24A446,4u);
+        return held!=0u;
+    }
+    bool hasSwapInfoClients() const {
+        const void *head=nullptr;
+        memcpy(&head,reinterpret_cast<const unsigned char *>(this)+kLegacySwapInfoList24A446,sizeof(head));
+        return head!=nullptr;
+    }
+    void noteSwapInfoFenceDoneLocked(uint32_t swapId,uint64_t fenceDoneAbs) {
+        if(swapId==0u || fenceDoneAbs==0ull)return;
+        for(uint32_t idx=gDispSwapInfoRead;idx!=gDispSwapInfoWrite;idx=(idx+1u)%kTb376fcSwapInfoRingCap) {
+            Tb376fcSwapInfoBlob24A446 &rec=gDispSwapInfoRing[idx];
+            if(rec.swapID==swapId && rec.awaitingLatch!=0u) {
+                rec.lastFenceTime=tb376fcDispResolveSwapFenceAbs(rec.issuedTime,fenceDoneAbs,fenceDoneAbs);
+            }
+        }
+    }
+    void dropAwaitingSwapInfoLocked(uint32_t swapId) {
+        if(swapId==0u)return;
+        const uint64_t nowAbs=mach_absolute_time();
+        for(uint32_t idx=gDispSwapInfoRead;idx!=gDispSwapInfoWrite;idx=(idx+1u)%kTb376fcSwapInfoRingCap) {
+            Tb376fcSwapInfoBlob24A446 &rec=gDispSwapInfoRing[idx];
+            if(rec.swapID==swapId && rec.awaitingLatch!=0u) {
+                rec.presentationTime=nowAbs;
+                rec.vblFrameTime=nowAbs;
+                rec.lastFenceTime=tb376fcDispResolveSwapFenceAbs(rec.issuedTime,rec.lastFenceTime,nowAbs);
+                rec.awaitingLatch=0u;
+            }
+        }
+        drainReadySwapInfoRingLocked();
+    }
+    void drainReadySwapInfoRingLocked() {
+        if(isSwapInfoHeldByFamily())return;
+        while(gDispSwapInfoRead!=gDispSwapInfoWrite) {
+            const Tb376fcSwapInfoBlob24A446 &rec=gDispSwapInfoRing[gDispSwapInfoRead];
+            if(rec.awaitingLatch!=0u)break;
+            if(hasSwapInfoClients()) {
+                native_legacy_swap_info_dispatch(this,&rec);
+            }
+            gDispSwapInfoRead=(gDispSwapInfoRead+1u)%kTb376fcSwapInfoRingCap;
+        }
+    }
+    void flushSwapInfoAtLatchLocked(uint32_t latchedSwapId,uint64_t latchAbs) {
+        if(!tb376fcDispFrameInfoOn())return;
+        for(uint32_t idx=gDispSwapInfoRead;idx!=gDispSwapInfoWrite;idx=(idx+1u)%kTb376fcSwapInfoRingCap) {
+            Tb376fcSwapInfoBlob24A446 &rec=gDispSwapInfoRing[idx];
+            if(rec.awaitingLatch!=0u) {
+                rec.presentationTime=latchAbs;
+                rec.vblFrameTime=latchAbs;
+                rec.lastFenceTime=tb376fcDispResolveSwapFenceAbs(
+                    rec.issuedTime,
+                    rec.lastFenceTime!=0ull?rec.lastFenceTime:gDispLastFenceDoneAbs,
+                    latchAbs);
+                rec.awaitingLatch=0u;
+                if(rec.swapID==latchedSwapId)break;
+            }
+        }
+        drainReadySwapInfoRingLocked();
+    }
+    bool finfoSupportIOSharedQueue() override {
+        return false;
+    }
+    IOReturn setNotifyTagMaskGated(uint32_t type,void *request,uint32_t mask) override {
+        ++gDispSetTagMaskCalls;
+        gDispLastTagMask=mask;
+        if(type!=3u || !request)return kIOReturnBadArgument;
+        memcpy(static_cast<unsigned char *>(request)+kNotifyMask24A446,&mask,4u);
+        return kIOReturnSuccess;
+    }
+    IOReturn setFrameInfoNotificationState(void *,bool) override {
+        return kIOReturnSuccess;
+    }
+    IOReturn notifyCrcReady(uint32_t) override {
+        return kIOReturnSuccess;
+    }
+    IOReturn collectCompletionReports(uint32_t swapID,void *,uint32_t *count,uint32_t) override {
+        if(count)*count=0u;
+        if(!tb376fcDispFrameInfoOn())return kIOReturnUnsupported;
+        const unsigned char *selfBytes=reinterpret_cast<const unsigned char *>(this);
+        const unsigned char *swap=nullptr;
+        memcpy(&swap,selfBytes+kLegacyCurrentSwap24A446,sizeof(swap));
+        uint32_t dropped=0u;
+        if(swap)memcpy(&dropped,swap+kReqDropReasons24A446,4u);
+        if(!swap || dropped!=0u)return kIOReturnUnsupported;
+        const uint64_t nowAbs=mach_absolute_time();
+        uint64_t issued=0ull,reqPres=0ull;
+        memcpy(&issued,swap+kReqIssuedTime24A446,8u);
+        memcpy(&reqPres,swap+kReqRequestedPres24A446,8u);
+        if(issued==0ull)issued=nowAbs;
+        const bool preFenceRetiring=(gDispEarlyIomfbSwapId==swapID && swapID!=0u);
+        const bool inFlightLatch=
+            (latchPending && gDispPendingIomfbSwapId==swapID) || preFenceRetiring;
+        uint64_t presAbs=nowAbs;
+        if(!inFlightLatch) {
+            if(gDispLastLatchedIomfbSwapId==swapID && gDispLastLatchAbs!=0ull) {
+                presAbs=gDispLastLatchAbs;
+            } else if(gDispLastLatchAbs!=0ull && presAbs<=gDispLastLatchAbs) {
+                presAbs=gDispLastLatchAbs+1ull;
+            }
+            if(presAbs>gDispLastLatchAbs)gDispLastLatchAbs=presAbs;
+        }
+        const uint64_t fenceAbs=preFenceRetiring
+            ? 0ull
+            : tb376fcDispResolveSwapFenceAbs(issued,gDispLastFenceDoneAbs,inFlightLatch?nowAbs:presAbs);
+        const uint32_t nextWrite=(gDispSwapInfoWrite+1u)%kTb376fcSwapInfoRingCap;
+        if(nextWrite==gDispSwapInfoRead) {
+            // Ring full (e.g. SwapInfo held across >15 frames): drop oldest so ring never wedges.
+            gDispSwapInfoRead=(gDispSwapInfoRead+1u)%kTb376fcSwapInfoRingCap;
+        }
+        Tb376fcSwapInfoBlob24A446 &rec=gDispSwapInfoRing[gDispSwapInfoWrite];
+        rec.swapID=swapID;
+        rec.awaitingLatch=inFlightLatch?1u:0u;
+        rec.issuedTime=issued;
+        rec.requestedPres=reqPres;
+        rec.presentationTime=presAbs;
+        rec.vblFrameTime=presAbs;
+        rec.lastFenceTime=fenceAbs;
+        rec.minFrameTime=minFrameIntervalTicks();
+        rec.maxFrameTime=effectiveFrameIntervalTicks();
+        gDispSwapInfoWrite=nextWrite;
+        drainReadySwapInfoRingLocked();
+        return kIOReturnSuccess;
+    }
+    IOReturn doSwapInfoNotify(void *request,const void *blob) override {
+        if(!request || !blob)return kIOReturnBadArgument;
+        auto *r=static_cast<unsigned char *>(request);
+        const auto *info=static_cast<const Tb376fcSwapInfoBlob24A446 *>(blob);
+        uint32_t rawMask=0u;
+        uint64_t lastPres=0ull;
+        memcpy(&rawMask,r+kNotifyMask24A446,4u);
+        memcpy(&lastPres,r+kNotifyLastTime24A446,8u);
+        const bool split32=((rawMask&0x80000000u)!=0u);
+        const uint32_t tagBits=(rawMask&0x07ffffffu);
+        io_user_reference_t args[16]={0,info->swapID};
+        uint32_t sentBits=0u;
+        uint32_t argc=2u;
+        const unsigned need=split32?2u:1u;
+        for(unsigned idx=0u;idx<27u;++idx) {
+            if(((tagBits>>idx)&1u)==0u)continue;
+            if(argc+need>16u)break;
+            uint64_t val=0ull;
+            switch(idx) {
+                case 6u:  val=info->presentationTime; break;
+                case 7u:  val=info->presentationTime-lastPres; break;
+                case 8u:  val=info->requestedPres; break;
+                case 9u:  val=info->issuedTime; break;
+                case 11u: val=info->minFrameTime; break;
+                case 12u: val=info->maxFrameTime; break;
+                case 25u: val=info->vblFrameTime; break;
+                case 26u: val=info->lastFenceTime; break;
+                default:  val=0ull; break;
+            }
+            if(split32) {
+                args[argc++]=static_cast<uint32_t>(val);
+                args[argc++]=static_cast<uint32_t>(val>>32);
+            } else {
+                args[argc++]=val;
+            }
+            sentBits|=(1u<<idx);
+        }
+        args[0]=split32?(static_cast<uint64_t>(sentBits)|0x80000000ull):static_cast<uint64_t>(sentBits);
+        memcpy(r+kNotifyLastTime24A446,&info->presentationTime,8u);
+        ++gDispSwapInfoSent;
+        return nativeSendAsyncResult64(
+            reinterpret_cast<io_user_reference_t *>(r+kNotifyAsyncRef24A446),
+            kIOReturnSuccess,args,argc,1u /* kIOUserNotifyOptionCanDrop */);
     }
 #endif
 #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
@@ -5244,11 +5652,19 @@ public:
         if(!data || data->getLength()!=sizeof(*pitch))return kIOReturnBadArgument;
         memcpy(pitch,data->getBytesNoCopy(),sizeof(*pitch));return kIOReturnSuccess;
     }
-    // Selector 74 enumerates optional frame-info trace keys, not display
-    // modes. This backend implements no trace-key subscription contract.
-    IOReturn supportedFrameInfo(uint32_t,uint32_t *count,char *key,uint32_t *mask) override {
-        if(!count || !key || !mask)return kIOReturnBadArgument;
-        *count=0;*mask=0;bzero(key,64);return kIOReturnUnsupported;
+    // Selector 74 enumerates FrameInfo keys supported by doSwapInfoNotify when
+    // tb376fc-disp-sync FrameInfo feedback is enabled.
+    IOReturn supportedFrameInfo(uint32_t idx,uint32_t *count,char *key,uint32_t *useSharedQueue) override {
+        ++gDispFinfoSupportedCalls;
+        if(!count || !key || !useSharedQueue)return kIOReturnBadArgument;
+        bzero(key,64);
+        *useSharedQueue=0u;
+        if(!tb376fcDispFrameInfoOn()){*count=0u;return kIOReturnUnsupported;}
+        *count=27u;
+        if(idx>=27u)return kIOReturnBadArgument;
+        const char *src=kTb376fcFrameInfoKeys24A446[idx];
+        for(unsigned i=0u;i<63u && src[i]!='\0';++i)key[i]=src[i];
+        return kIOReturnSuccess;
     }
     IOReturn newUserClient(task_t task,void *security,UInt32 type,IOUserClient **client) override {
         native_legacy_client_enter(task,type);

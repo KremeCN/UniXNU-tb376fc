@@ -127,7 +127,6 @@ DEFAULT_VERIFY_BOOT_ARGS: tuple[str, ...] = (
     "tb376fc-psci-idle=4",
     "tb376fc-cs4k-par=8",
     "tb376fc-audio-delay-ms=8500",
-    "tb376fc-dpu-llcc=1",
     "tb376fc-stylus=1",
     "tb376fc-bt-pen-snoop=1",
     "tb376fc-promotion=1",

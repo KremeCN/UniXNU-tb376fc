@@ -186,6 +186,7 @@
     "__ZN25IOMobileFramebufferLegacy16opaque355_149885Ev": "0xfffffff00a28bcd0",
     "__ZN25IOMobileFramebufferLegacy16opaque356_313714Ev": "0xfffffff00a28d7d0",
     "__ZN25IOMobileFramebufferLegacy16opaque357_105345Ev": "0xfffffff00a297d4c",
+    "__ZN25IOMobileFramebufferLegacy32finfoSupportIOSharedQueue_126624Ev": "0xfffffff00a297d4c",
     "__ZN25IOMobileFramebufferLegacy16opaque360_117484Ev": "0xfffffff00a296668",
     "__ZN25IOMobileFramebufferLegacy16opaque361_177585Ev": "0xfffffff00a28ad08",
     "__ZN25IOMobileFramebufferLegacy16opaque362_175273Ev": "0xfffffff00a297d58",
@@ -215,6 +216,7 @@
     "__ZN25IOMobileFramebufferLegacyC2EPK11OSMetaClass": "0xfffffff00a288c74",
     "__ZN25IOMobileFramebufferLegacyD2Ev": "0xfffffff00a288c6c",
     "__ZNK25IOMobileFramebufferLegacy11getWorkLoopEv": "0xfffffff00a28cda8",
+    "_native_legacy_relbufinfo_notify_dispatch": "0xfffffff00a292bdc",
     "_native_legacy_set_refresh_properties": "0xfffffff00a296ca8",
     "_native_legacy_surface_allocate": "0xfffffff00a42f464",
     "_native_legacy_surface_create": "0xfffffff00a444a68",
@@ -224,6 +226,7 @@
     "_native_legacy_surface_planes": "0xfffffff00a4331fc",
     "_native_legacy_surface_stride": "0xfffffff00a4331cc",
     "_native_legacy_surface_width": "0xfffffff00a4331a8",
+    "_native_legacy_swap_info_dispatch": "0xfffffff00a292cf4",
     "_native_legacy_vsync_notify": "0xfffffff00a292ad4"
   }
 }

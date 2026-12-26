@@ -22,4 +22,5 @@ __attribute__((weak, visibility("hidden"))) void native_gpu_trace_record(uint32_
 __attribute__((weak)) uint32_t tb376fcPerfTraceEnabled(void) { return 0u; }
 __attribute__((weak)) void tb376fcPerfTraceRecord(uint16_t, uint32_t, uint16_t, uint32_t, uint32_t, uint64_t) {}
 __attribute__((weak)) bool tb376fc_a825_mark_dpu_scanout_llcc_pa(uint64_t) { return false; }
+__attribute__((weak)) void tb376fc_a825_set_dpu_latch_pending(bool, uint64_t) {}
 }

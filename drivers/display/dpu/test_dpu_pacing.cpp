@@ -452,6 +452,12 @@ static void test_vblank_deadline_fence_backup_poll() {
 }
 
 static void test_early_retire_invariants() {
+    // Default early-retire mode must be Mode 1 (paired with KMD VBlank latch guard)
+    static_assert(TB376FC_DISP_DEFAULT_EARLY_MODE == 1U,
+                  "Default DPU early-retire mode must be 1 (post-GPU, KMD latch-guarded)");
+    CHECK(tb376fcDispAllowEarlyMode1Policy(TB376FC_DISP_DEFAULT_EARLY_MODE, true, false, true, 0, 1, true));
+    CHECK(!tb376fcDispAllowEarlyMode2Policy(TB376FC_DISP_DEFAULT_EARLY_MODE, true, false, 0, 1, true, 1U, true, 1U, 3000U, 3000U));
+
     // Mode 0: never early retires
     CHECK(!tb376fcDispAllowEarlyMode1Policy(0U, true, false, true, 0, 1, true));
     CHECK(!tb376fcDispAllowEarlyMode2Policy(0U, true, false, 0, 1, true, 1U, true, 1U, 3000U, 3000U));
@@ -739,6 +745,190 @@ static void test_slop_safe_latch_scheduling() {
               0U, 0xFFFFFFFFU, 145U, 6U, 2440U, 8333U, true) == TB376FC_DISP_LATCH_FINE_POLL_US);
 }
 
+static void test_dpu_latch_guard_invariants() {
+    static_assert(TB376FC_DISP_LATCH_GUARD_MAX_WAIT_US >= 35000U &&
+                  TB376FC_DISP_LATCH_GUARD_MAX_WAIT_US <= 50000U,
+                  "Latch guard max wait must cover 30 Hz (33.3 ms) while staying bounded");
+
+    // 1. Only waits when ALL five gates hold: guardEnabled && isCompositor && ibCount>0 && gpuStarted && latchPending
+    CHECK(tb376fcDispLatchGuardShouldWait(true, true, 1U, true, true));
+    CHECK(tb376fcDispLatchGuardShouldWait(true, true, 12U, true, true));
+    CHECK(!tb376fcDispLatchGuardShouldWait(false, true, 1U, true, true));  // kill-switch off
+    CHECK(!tb376fcDispLatchGuardShouldWait(true, false, 1U, true, true));  // non-compositor app never waits
+    CHECK(!tb376fcDispLatchGuardShouldWait(true, true, 0U, true, true));   // NOP/fence-only submit never waits
+    CHECK(!tb376fcDispLatchGuardShouldWait(true, true, 1U, false, true));  // GPU stopped -> immediate wake
+    CHECK(!tb376fcDispLatchGuardShouldWait(true, true, 1U, true, false));  // latch already cleared -> 0 wait
+
+    // 2. Bounded remaining-deadline arithmetic (monotonic, wrap/clock-skew safe, zero underflow)
+    CHECK(tb376fcDispLatchGuardRemainingUs(1000ULL, 1000ULL, 40000U) == 40000U);
+    CHECK(tb376fcDispLatchGuardRemainingUs(1000ULL, 900ULL, 40000U) == 40000U);
+    CHECK(tb376fcDispLatchGuardRemainingUs(1000ULL, 3500ULL, 40000U) == 37500U);
+    CHECK(tb376fcDispLatchGuardRemainingUs(1000ULL, 40999ULL, 40000U) == 1U);
+    CHECK(tb376fcDispLatchGuardRemainingUs(1000ULL, 41000ULL, 40000U) == 0U);
+    CHECK(tb376fcDispLatchGuardRemainingUs(1000ULL, 999999ULL, 40000U) == 0U);
+    CHECK(tb376fcDispLatchGuardRemainingUs(1000ULL, 1000ULL, 0U) == 0U);
+}
+
+static void test_disp_sync_vblank_abs_and_3surf_retire() {
+    // 1. Mode flags: default (1) pairs post-GPU Mode 1 swap retirement + KMD
+    //    per-surface VBlank latch guard with userspace 2-quanta client-server
+    //    targetTimestamp == T_eval alignment (no IOMFB FrameInfo wait stall);
+    //    mode 0 disables userspace alignment for baseline A/B;
+    //    mode 2 enables diagnostic FrameInfo; mode 3 enables diagnostic pre-fence.
+    CHECK(!tb376fcDispSyncFrameInfoEnabled(TB376FC_DISP_SYNC_MODE_OFF));
+    CHECK(!tb376fcDispSyncPreFenceRetireEnabled(TB376FC_DISP_SYNC_MODE_OFF));
+    CHECK(!tb376fcDispSyncFrameInfoEnabled(TB376FC_DISP_SYNC_MODE_DEFAULT));
+    CHECK(!tb376fcDispSyncPreFenceRetireEnabled(TB376FC_DISP_SYNC_MODE_DEFAULT));
+    CHECK(tb376fcDispSyncFrameInfoEnabled(TB376FC_DISP_SYNC_MODE_FRAMEINFO_ONLY));
+    CHECK(!tb376fcDispSyncPreFenceRetireEnabled(TB376FC_DISP_SYNC_MODE_FRAMEINFO_ONLY));
+    CHECK(tb376fcDispSyncFrameInfoEnabled(TB376FC_DISP_SYNC_MODE_PREFENCE));
+    CHECK(tb376fcDispSyncPreFenceRetireEnabled(TB376FC_DISP_SYNC_MODE_PREFENCE));
+
+    CHECK(tb376fcDispResolveEffectiveEarlyMode(TB376FC_DISP_SYNC_MODE_DEFAULT, false, 1U) == 1U);
+    CHECK(tb376fcDispResolveEffectiveEarlyMode(TB376FC_DISP_SYNC_MODE_OFF, false, 1U) == 1U);
+    CHECK(tb376fcDispResolveEffectiveEarlyMode(TB376FC_DISP_SYNC_MODE_FRAMEINFO_ONLY, false, 1U) == 1U);
+    CHECK(tb376fcDispResolveEffectiveEarlyMode(TB376FC_DISP_SYNC_MODE_PREFENCE, false, 1U) == 1U);
+    // Explicit tb376fc-dpu-early=0|1|2|3 override always wins
+    CHECK(tb376fcDispResolveEffectiveEarlyMode(TB376FC_DISP_SYNC_MODE_DEFAULT, true, 0U) == 0U);
+    CHECK(tb376fcDispResolveEffectiveEarlyMode(TB376FC_DISP_SYNC_MODE_DEFAULT, true, 1U) == 1U);
+    CHECK(tb376fcDispResolveEffectiveEarlyMode(TB376FC_DISP_SYNC_MODE_DEFAULT, true, 2U) == 2U);
+    CHECK(tb376fcDispResolveEffectiveEarlyMode(TB376FC_DISP_SYNC_MODE_OFF, true, 0U) == 0U);
+    CHECK(tb376fcDispResolveEffectiveEarlyMode(TB376FC_DISP_SYNC_MODE_DEFAULT, true, 99U) == 1U);
+
+    // 2. IOMFBDisplayRefresh words[4..5] (displayRefreshStep*) MUST stay untouched (0)
+    //    so AppleInternalDisplay ([disp + 0x2a8] bits 4 & 8) keeps its 1/240 s quantum
+    //    base and 2-quantum (8.333 ms = 120 Hz) active cadence instead of halving to 60 Hz!
+    const uint64_t kLegacy24HzFixed = (UINT64_C(1) << 32U) / 24ULL;
+    const uint64_t k120HzFixed      = (UINT64_C(1) << 32U) / 120ULL;
+    const uint64_t k60HzFixed       = (UINT64_C(1) << 32U) / 60ULL;
+
+    uint64_t words[6] = {
+        k60HzFixed, 400000ULL,
+        kLegacy24HzFixed, 1000000ULL,
+        0ULL, 0ULL,
+    };
+    CHECK(tb376fcDispSyncQuantizeRefreshWords(
+        words, 120U, 200000ULL, false, 0U, TB376FC_DISP_SYNC_MODE_DEFAULT));
+    CHECK(words[0] == k120HzFixed && words[1] == 200000ULL);
+    CHECK(words[2] == kLegacy24HzFixed && words[3] == 1000000ULL);
+    CHECK(words[4] == 0ULL && words[5] == 0ULL);
+
+    // Explicit fixed / vsync-fixed=1 locks words[2..3] while STILL keeping words[4..5] == 0
+    CHECK(tb376fcDispSyncQuantizeRefreshWords(
+        words, 120U, 200000ULL, false, 1U, TB376FC_DISP_SYNC_MODE_DEFAULT));
+    CHECK(words[2] == k120HzFixed && words[3] == 200000ULL);
+    CHECK(words[4] == 0ULL && words[5] == 0ULL);
+
+    CHECK(tb376fcDispSyncQuantizeRefreshWords(
+        words, 60U, 400000ULL, true, 0U, TB376FC_DISP_SYNC_MODE_OFF));
+    CHECK(words[0] == k60HzFixed && words[1] == 400000ULL);
+    CHECK(words[2] == k60HzFixed && words[3] == 400000ULL);
+    CHECK(words[4] == 0ULL && words[5] == 0ULL);
+    CHECK(!tb376fcDispSyncQuantizeRefreshWords(nullptr, 120U, 200000ULL, false, 0U, 1U));
+    CHECK(!tb376fcDispSyncQuantizeRefreshWords(words, 30U, 800000ULL, false, 0U, 1U));
+
+    // 3. 3-surface-preserving pre-fence retirement policy gates & boot-slot-0 proof
+    //    Simulate ProgressUI on slot 0 (flips 1..4) followed by SpringBoard starting with
+    //    only 2 pages {slot 1, slot 2} ping-ponging (flips 5..20): active count MUST NEVER
+    //    reach 3 while only {slot 1, slot 2} flip, so CARenderServer expands to 3 pages!
+    {
+        uint32_t lastSeq[4] = { 4U, 0U, 0U, 0U };
+        uint32_t flips[4]   = { 4U, 0U, 0U, 0U };
+        const bool mapped[4] = { true, true, true, false };
+        for (uint32_t tot = 5U; tot <= 24U; ++tot) {
+            const uint32_t s = (tot & 1U) ? 1U : 2U;
+            lastSeq[s] = tot;
+            flips[s]  += 1U;
+            uint32_t activeCnt = 0U;
+            for (uint32_t k = 0U; k < 4U; ++k) {
+                if (tb376fcDispIsActiveSwapchainSlot(mapped[k], tot, lastSeq[k], flips[k])) {
+                    ++activeCnt;
+                }
+            }
+            CHECK(activeCnt < 3U);
+        }
+        // Now CARenderServer allocates slot 3 and rotates {1, 2, 3}: once all 3 reach
+        // flipsSinceMap >= 4 within the 8-flip window, activeCnt reaches 3 and stays 3
+        // across arbitrary idle pauses (tot unchanged while user pauses on Home Screen).
+        const bool mapped3[4] = { true, true, true, true };
+        uint32_t tot = 24U;
+        for (uint32_t step = 0U; step < 12U; ++step) {
+            const uint32_t s = 1U + (step % 3U);
+            ++tot;
+            lastSeq[s] = tot;
+            flips[s]  += 1U;
+        }
+        uint32_t activeAfter3 = 0U;
+        for (uint32_t k = 0U; k < 4U; ++k) {
+            if (tb376fcDispIsActiveSwapchainSlot(mapped3[k], tot, lastSeq[k], flips[k])) {
+                ++activeAfter3;
+            }
+        }
+        CHECK(activeAfter3 == 3U);
+        CHECK(!tb376fcDispIsActiveSwapchainSlot(mapped3[0], tot, lastSeq[0], flips[0]));
+    }
+    CHECK(!tb376fcDispAllowSyncEarlyPreFence(
+        TB376FC_DISP_SYNC_MODE_DEFAULT, 0U, true, false, 3U, 1, 2, true, 1U, true));
+    CHECK(!tb376fcDispAllowSyncEarlyPreFence(
+        TB376FC_DISP_SYNC_MODE_PREFENCE, 1U, true, false, 1U, 1, 2, true, 1U, true));
+    CHECK(!tb376fcDispAllowSyncEarlyPreFence(
+        TB376FC_DISP_SYNC_MODE_PREFENCE, 1U, true, false, 2U, 1, 2, true, 1U, true));
+    // Diagnostic mode 3 activates pre-fence only once 3 active swapchain surfaces rotate
+    CHECK(tb376fcDispAllowSyncEarlyPreFence(
+        TB376FC_DISP_SYNC_MODE_PREFENCE, 1U, true, false, 3U, 1, 2, true, 1U, true));
+    CHECK(tb376fcDispAllowSyncEarlyPreFence(
+        TB376FC_DISP_SYNC_MODE_PREFENCE, 1U, true, false, 3U, 1, 2, true, 2U, true));
+    // Rejects when disp-sync=0|1|2, dpu-early=0, extDP active, same slot, no idle 3rd slot, or depth > 2
+    CHECK(!tb376fcDispAllowSyncEarlyPreFence(
+        TB376FC_DISP_SYNC_MODE_OFF, 1U, true, false, 3U, 0, 1, true, 1U, true));
+    CHECK(!tb376fcDispAllowSyncEarlyPreFence(
+        TB376FC_DISP_SYNC_MODE_DEFAULT, 1U, true, false, 3U, 0, 1, true, 1U, true));
+    CHECK(!tb376fcDispAllowSyncEarlyPreFence(
+        TB376FC_DISP_SYNC_MODE_FRAMEINFO_ONLY, 1U, true, false, 3U, 0, 1, true, 1U, true));
+    CHECK(!tb376fcDispAllowSyncEarlyPreFence(
+        TB376FC_DISP_SYNC_MODE_PREFENCE, 0U, true, false, 3U, 0, 1, true, 1U, true));
+    CHECK(!tb376fcDispAllowSyncEarlyPreFence(
+        TB376FC_DISP_SYNC_MODE_PREFENCE, 1U, false, false, 3U, 0, 1, true, 1U, true));
+    CHECK(!tb376fcDispAllowSyncEarlyPreFence(
+        TB376FC_DISP_SYNC_MODE_PREFENCE, 1U, true, true, 3U, 0, 1, true, 1U, true));
+    CHECK(!tb376fcDispAllowSyncEarlyPreFence(
+        TB376FC_DISP_SYNC_MODE_PREFENCE, 1U, true, false, 3U, 1, 1, true, 1U, true));
+    CHECK(!tb376fcDispAllowSyncEarlyPreFence(
+        TB376FC_DISP_SYNC_MODE_PREFENCE, 1U, true, false, 3U, 0, 1, true, 1U, false));
+    CHECK(!tb376fcDispAllowSyncEarlyPreFence(
+        TB376FC_DISP_SYNC_MODE_PREFENCE, 1U, true, false, 3U, 0, 1, true, 3U, true));
+
+    // 4. mach_absolute_time() anchored latch back-projection (24.0 MHz = 200,000 ticks @ 120 Hz)
+    const uint64_t abs1 = 240000000ULL;
+    // Latched +61 lines past hwLatchLine=10 out of 2440 -> back-shifts by 61*200000/2440 = 5000 ticks
+    const uint64_t l1 = tb376fcDispComputeAnchoredLatchAbs(
+        abs1, true, true, 71U, 10U, 2440U, 200000ULL, 0ULL);
+    CHECK(l1 == abs1 - 5000ULL);
+    CHECK(l1 <= abs1);
+
+    // Large poll delay (+900 lines) clamps back-shift to period/4 = 50,000 ticks and stays > l1
+    const uint64_t abs2 = abs1 + 200000ULL;
+    const uint64_t l2 = tb376fcDispComputeAnchoredLatchAbs(
+        abs2, true, true, 910U, 10U, 2440U, 200000ULL, l1);
+    CHECK(l2 == abs2 - 50000ULL);
+    CHECK(l2 > l1 && l2 <= abs2);
+
+    // Monotonicity guard when called back-to-back within maxShift window
+    const uint64_t l3 = tb376fcDispComputeAnchoredLatchAbs(
+        l2 + 1000ULL, true, true, 910U, 10U, 2440U, 200000ULL, l2);
+    CHECK(l3 == l2 + 1ULL);
+
+    // 5. mach_absolute_time() swap fence timestamp resolution bounded within [issued, latch]
+    const uint64_t issuedAbs = abs2 + 20000ULL;
+    const uint64_t fenceAbs  = issuedAbs + 110000ULL;
+    const uint64_t latchAbs  = fenceAbs + 40000ULL;
+    CHECK(tb376fcDispResolveSwapFenceAbs(issuedAbs, fenceAbs, latchAbs) == fenceAbs);
+    // Stale pre-swap fence timestamp clamps cleanly to latchAbs (>= issuedAbs)
+    CHECK(tb376fcDispResolveSwapFenceAbs(issuedAbs, issuedAbs - 5000ULL, latchAbs) == latchAbs);
+    // Fence timestamp slightly after back-projected latchAbs clamps cleanly to latchAbs
+    CHECK(tb376fcDispResolveSwapFenceAbs(issuedAbs, latchAbs + 800ULL, latchAbs) == latchAbs);
+}
+
 } // namespace
 
 int main() {
@@ -751,13 +941,15 @@ int main() {
     test_perf_trace_event_packing_and_abi();
     test_llcc_scanout_kmd_notify();
     test_slop_safe_latch_scheduling();
+    test_dpu_latch_guard_invariants();
+    test_disp_sync_vblank_abs_and_3surf_retire();
 
     if (gFailures != 0) {
         std::fprintf(stderr, "FAIL [test_dpu_pacing]: %d failures across %llu checks\n",
                      gFailures, static_cast<unsigned long long>(gChecks));
         return 1;
     }
-    std::printf("PASS [test_dpu_pacing]: 9/9 suites (%llu checks, ASan+UBSan clean)\n",
+    std::printf("PASS [test_dpu_pacing]: 11/11 suites (%llu checks, ASan+UBSan clean)\n",
                 static_cast<unsigned long long>(gChecks));
     return 0;
 }
