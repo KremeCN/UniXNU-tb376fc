@@ -1443,6 +1443,584 @@ extern "C" bool tb376fc_a825_mark_dpu_scanout_llcc_pa(uint64_t pa0) {
     return true;
 }
 
+static IOLock *gA825DpuLatchLock = nullptr;
+static volatile uint32_t gA825DpuLatchGuardOn = 1u;
+static volatile uint32_t gA825DpuLatchPending = 0u;
+static volatile uint32_t gA825DpuLatchEpoch = 0u;
+static volatile uint64_t gA825DpuLatchShownPa0 = 0ull;
+static volatile uint32_t gA825DpuLatchWaits = 0u;
+static volatile uint32_t gA825DpuLatchSkips = 0u;
+static volatile uint32_t gA825DpuLatchHits = 0u;
+static volatile uint32_t gA825DpuLatchFailClosed = 0u;
+static volatile uint32_t gA825DpuLatchLastFcCode = 0u;
+static volatile uint32_t gA825DpuLatchTimeouts = 0u;
+static volatile uint32_t gA825DpuLatchMaxWaitUs = 0u;
+static volatile uint32_t gA825DpuLatchScanMaxUs = 0u;
+
+static IOLock *a825EnsureDpuLatchLock(void) {
+    IOLock *cur = __atomic_load_n(&gA825DpuLatchLock, __ATOMIC_ACQUIRE);
+    if (cur) return cur;
+    IOLock *fresh = IOLockAlloc();
+    if (!fresh) return nullptr;
+    IOLock *expected = nullptr;
+    if (__atomic_compare_exchange_n(
+            &gA825DpuLatchLock, &expected, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        return fresh;
+    }
+    IOLockFree(fresh);
+    return expected;
+}
+
+void a825DpuLatchGuardInit(uint32_t mode) {
+    (void)a825EnsureDpuLatchLock();
+    __atomic_store_n(&gA825DpuLatchGuardOn, (mode != 0u) ? 1u : 0u, __ATOMIC_RELEASE);
+}
+
+void a825DpuLatchGuardWakeAll(void) {
+    IOLock *lk = __atomic_load_n(&gA825DpuLatchLock, __ATOMIC_ACQUIRE);
+    if (lk) {
+        IOLockLock(lk);
+        __atomic_store_n(&gA825DpuLatchShownPa0, 0ull, __ATOMIC_RELEASE);
+        __atomic_store_n(&gA825DpuLatchPending, 0u, __ATOMIC_RELEASE);
+        IOLockWakeup(lk, const_cast<uint32_t *>(&gA825DpuLatchPending), false);
+        IOLockUnlock(lk);
+    } else {
+        __atomic_store_n(&gA825DpuLatchShownPa0, 0ull, __ATOMIC_RELEASE);
+        __atomic_store_n(&gA825DpuLatchPending, 0u, __ATOMIC_RELEASE);
+    }
+}
+
+extern "C" void tb376fc_a825_set_dpu_latch_pending(bool pending, uint64_t shownPa0) {
+    IOLock *lk = __atomic_load_n(&gA825DpuLatchLock, __ATOMIC_ACQUIRE);
+    if (!lk) {
+        if (pending) {
+            __atomic_store_n(&gA825DpuLatchShownPa0, shownPa0, __ATOMIC_RELEASE);
+            __atomic_fetch_add(&gA825DpuLatchEpoch, 1u, __ATOMIC_ACQ_REL);
+            __atomic_store_n(&gA825DpuLatchPending, 1u, __ATOMIC_RELEASE);
+        } else {
+            __atomic_store_n(&gA825DpuLatchShownPa0, 0ull, __ATOMIC_RELEASE);
+            __atomic_store_n(&gA825DpuLatchPending, 0u, __ATOMIC_RELEASE);
+        }
+        return;
+    }
+    IOLockLock(lk);
+    if (pending) {
+        __atomic_store_n(&gA825DpuLatchShownPa0, shownPa0, __ATOMIC_RELEASE);
+        __atomic_fetch_add(&gA825DpuLatchEpoch, 1u, __ATOMIC_ACQ_REL);
+        __atomic_store_n(&gA825DpuLatchPending, 1u, __ATOMIC_RELEASE);
+    } else {
+        __atomic_store_n(&gA825DpuLatchShownPa0, 0ull, __ATOMIC_RELEASE);
+        __atomic_store_n(&gA825DpuLatchPending, 0u, __ATOMIC_RELEASE);
+        IOLockWakeup(lk, const_cast<uint32_t *>(&gA825DpuLatchPending), false);
+    }
+    IOLockUnlock(lk);
+}
+
+struct A825Pm4MapSlot {
+    IOMemoryDescriptor *desc;
+    IOMemoryMap *map;
+    uintptr_t base;
+    uint64_t mapOff;
+    uint64_t mapLen;
+    bool prepared;
+
+    void clear(void) {
+        desc = nullptr;
+        map = nullptr;
+        base = 0u;
+        mapOff = 0ull;
+        mapLen = 0ull;
+        prepared = false;
+    }
+
+    void release(void) {
+        if (map) {
+            map->release();
+            map = nullptr;
+        }
+        if (desc) {
+            if (prepared) (void)desc->complete();
+            desc->release();
+            desc = nullptr;
+        }
+        base = 0u;
+        mapOff = 0ull;
+        mapLen = 0ull;
+        prepared = false;
+    }
+};
+
+struct A825Pm4MapCache {
+    static constexpr uint32_t kEntries = 4u;
+    A825Pm4MapSlot slots[kEntries];
+    uint32_t nextEvict;
+
+    void init(void) {
+        for (uint32_t i = 0u; i < kEntries; ++i) slots[i].clear();
+        nextEvict = 0u;
+    }
+
+    void reset(void) {
+        for (uint32_t i = 0u; i < kEntries; ++i) slots[i].release();
+        nextEvict = 0u;
+    }
+
+    A825Pm4MapSlot *findHit(IOMemoryDescriptor *desc, uint64_t off) {
+        for (uint32_t i = 0u; i < kEntries; ++i) {
+            A825Pm4MapSlot &s = slots[i];
+            if (s.desc == desc && s.map != nullptr &&
+                off >= s.mapOff && off < s.mapOff + s.mapLen &&
+                ((s.mapOff + s.mapLen) - off) >= 4ull) {
+                return &s;
+            }
+        }
+        return nullptr;
+    }
+
+    A825Pm4MapSlot *allocSlot(void) {
+        for (uint32_t i = 0u; i < kEntries; ++i) {
+            if (slots[i].desc == nullptr) return &slots[i];
+        }
+        const uint32_t victim = nextEvict % kEntries;
+        nextEvict = (victim + 1u) % kEntries;
+        slots[victim].release();
+        return &slots[victim];
+    }
+};
+
+static bool a825ScanDescRangeForPm4(
+    IOMemoryDescriptor *desc,
+    uint64_t boOff,
+    uint32_t dwords,
+    Tb376fcA825Pm4ScanCtx *ctx,
+    A825Pm4MapCache *cache) {
+    if (!desc || !ctx || !cache || dwords == 0u) return false;
+    const uint64_t descLen = static_cast<uint64_t>(desc->getLength());
+    const uint64_t totalBytes = static_cast<uint64_t>(dwords) * 4ull;
+    if (boOff > descLen || totalBytes > descLen - boOff || (boOff & 3ull) != 0ull) {
+        ctx->hit = true;
+        ctx->failClosed = true;
+        ctx->fcDetail = 0xD101u;
+        return true;
+    }
+
+    static constexpr uint64_t kWholeBoMapLimit = (1ull << 20);
+    static constexpr uint64_t kChunkMapLimit   = (256ull << 10);
+    uint32_t burstBuf[128] A825_UNINIT;
+
+    uint64_t curOff = boOff;
+    uint64_t remBytes = totalBytes;
+    while (remBytes >= 4ull) {
+        A825Pm4MapSlot *slot = cache->findHit(desc, curOff);
+        if (!slot) {
+            slot = cache->allocSlot();
+            desc->retain();
+            slot->desc = desc;
+            if (desc->prepare() != kIOReturnSuccess) {
+                slot->release();
+                ctx->hit = true;
+                ctx->failClosed = true;
+                ctx->fcDetail = 0xD100u;
+                return true;
+            }
+            slot->prepared = true;
+
+            uint64_t winOff = 0ull;
+            uint64_t winLen = descLen;
+            if (descLen > kWholeBoMapLimit) {
+                winOff = curOff & ~UINT64_C(4095);
+                const uint64_t inPage = curOff & UINT64_C(4095);
+                uint64_t want = inPage + remBytes;
+                if (want > kChunkMapLimit) want = kChunkMapLimit;
+                winLen = (want + 4095ull) & ~UINT64_C(4095);
+                if (winLen > descLen - winOff) winLen = descLen - winOff;
+            }
+
+            IOMemoryMap *m = desc->createMappingInTask(
+                kernel_task, 0,
+                static_cast<IOOptionBits>(kIOMapAnywhere) |
+                static_cast<IOOptionBits>(kIOMapReadOnly) |
+                static_cast<IOOptionBits>(kIOMapWriteCombineCache),
+                static_cast<mach_vm_size_t>(winOff),
+                static_cast<mach_vm_size_t>(winLen));
+            if (!m) {
+                m = desc->createMappingInTask(
+                    kernel_task, 0,
+                    static_cast<IOOptionBits>(kIOMapAnywhere) |
+                    static_cast<IOOptionBits>(kIOMapWriteCombineCache),
+                    static_cast<mach_vm_size_t>(winOff),
+                    static_cast<mach_vm_size_t>(winLen));
+            }
+            if (!m) {
+                m = desc->createMappingInTask(
+                    kernel_task, 0,
+                    static_cast<IOOptionBits>(kIOMapAnywhere) |
+                    static_cast<IOOptionBits>(kIOMapReadOnly) |
+                    static_cast<IOOptionBits>(kIOMapDefaultCache),
+                    static_cast<mach_vm_size_t>(winOff),
+                    static_cast<mach_vm_size_t>(winLen));
+            }
+            if (!m) {
+                slot->release();
+                ctx->hit = true;
+                ctx->failClosed = true;
+                ctx->fcDetail = 0xD210u;
+                return true;
+            }
+            const uintptr_t va = static_cast<uintptr_t>(m->getVirtualAddress());
+            const uint64_t ml = static_cast<uint64_t>(m->getLength());
+            if (!va || curOff < winOff || ml < (curOff - winOff) + 4ull) {
+                m->release();
+                slot->release();
+                ctx->hit = true;
+                ctx->failClosed = true;
+                ctx->fcDetail = 0xD211u;
+                return true;
+            }
+            slot->map = m;
+            slot->base = va;
+            slot->mapOff = winOff;
+            slot->mapLen = ml;
+            __asm__ volatile("dsb ish" ::: "memory");
+        }
+
+        const uint64_t relOff = curOff - slot->mapOff;
+        const uint64_t avail = slot->mapLen - relOff;
+        uint64_t take = (avail > remBytes) ? remBytes : avail;
+        take &= ~UINT64_C(3);
+        if (take == 0ull) {
+            ctx->hit = true;
+            ctx->failClosed = true;
+            ctx->fcDetail = 0xD300u;
+            return true;
+        }
+        // Burst-copy up to 512 B (128 dwords) from WC mapping into L1 stack buffer
+        // using 64-bit loads when 8-byte aligned to avoid per-dword uncached WC stalls.
+        const uintptr_t srcAddr = slot->base + static_cast<uintptr_t>(relOff);
+        uint32_t dwsLeft = static_cast<uint32_t>(take >> 2);
+        uintptr_t p = srcAddr;
+        while (dwsLeft > 0u) {
+            const uint32_t chunkDw = (dwsLeft > 128u) ? 128u : dwsLeft;
+            uint32_t di = 0u;
+            if ((p & 7u) != 0u && chunkDw > 0u) {
+                burstBuf[0] = *reinterpret_cast<const uint32_t *>(p);
+                p += 4u;
+                di = 1u;
+            }
+            while (di + 2u <= chunkDw) {
+                const uint64_t q = *reinterpret_cast<const uint64_t *>(p);
+                burstBuf[di] = static_cast<uint32_t>(q);
+                burstBuf[di + 1u] = static_cast<uint32_t>(q >> 32);
+                p += 8u;
+                di += 2u;
+            }
+            if (di < chunkDw) {
+                burstBuf[di] = *reinterpret_cast<const uint32_t *>(p);
+                p += 4u;
+            }
+            if (tb376fcA825Pm4ScanFeed(ctx, burstBuf, chunkDw)) {
+                return true;
+            }
+            dwsLeft -= chunkDw;
+        }
+        curOff += take;
+        remBytes -= take;
+    }
+    return tb376fcA825Pm4ScanFinishStream(ctx);
+}
+
+static void a825RecordDpuLatchScanResult(uint64_t t0Us, uint32_t kind) {
+    const uint64_t nowUs = a825NowUs();
+    const uint32_t dtUs = (nowUs > t0Us)
+        ? static_cast<uint32_t>(((nowUs - t0Us) > UINT32_MAX) ? UINT32_MAX : (nowUs - t0Us)) : 0u;
+    uint32_t prevMax = __atomic_load_n(&gA825DpuLatchScanMaxUs, __ATOMIC_RELAXED);
+    while (dtUs > prevMax && !__atomic_compare_exchange_n(
+        &gA825DpuLatchScanMaxUs, &prevMax, dtUs, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+    uint32_t h = 0u, s = 0u, f = 0u;
+    if (kind == 1u) {
+        h = __atomic_add_fetch(&gA825DpuLatchHits, 1u, __ATOMIC_RELAXED);
+        s = __atomic_load_n(&gA825DpuLatchSkips, __ATOMIC_RELAXED);
+        f = __atomic_load_n(&gA825DpuLatchFailClosed, __ATOMIC_RELAXED);
+    } else if (kind == 2u) {
+        h = __atomic_load_n(&gA825DpuLatchHits, __ATOMIC_RELAXED);
+        s = __atomic_add_fetch(&gA825DpuLatchSkips, 1u, __ATOMIC_RELAXED);
+        f = __atomic_load_n(&gA825DpuLatchFailClosed, __ATOMIC_RELAXED);
+    } else {
+        h = __atomic_load_n(&gA825DpuLatchHits, __ATOMIC_RELAXED);
+        s = __atomic_load_n(&gA825DpuLatchSkips, __ATOMIC_RELAXED);
+        f = __atomic_add_fetch(&gA825DpuLatchFailClosed, 1u, __ATOMIC_RELAXED);
+    }
+    const uint32_t total = h + s + f;
+    if (total <= 4u || (total & 255u) == 0u) {
+        IOLog("[tb376fc-dpu-latch-guard] scan#%u waits=%u hits=%u skips=%u fc=%u(0x%x) to=%u max=%uus scanMax=%uus\n",
+              total,
+              __atomic_load_n(&gA825DpuLatchWaits, __ATOMIC_RELAXED),
+              h, s, f,
+              __atomic_load_n(&gA825DpuLatchLastFcCode, __ATOMIC_RELAXED),
+              __atomic_load_n(&gA825DpuLatchTimeouts, __ATOMIC_RELAXED),
+              __atomic_load_n(&gA825DpuLatchMaxWaitUs, __ATOMIC_RELAXED),
+              __atomic_load_n(&gA825DpuLatchScanMaxUs, __ATOMIC_RELAXED));
+    }
+}
+
+static bool a825SubmitMayTargetShownSurface(
+    uint32_t ownerClientId,
+    const Tb376fcA825IbDesc *ibs,
+    uint32_t count,
+    uint64_t shownPa0) {
+    const uint64_t t0Us = a825NowUs();
+    if (shownPa0 == 0ull || !ibs || count == 0u ||
+        count > kA825Pm4ScanMaxIb1Ibs || !gA825.lock || !gA825.bos) {
+        __atomic_store_n(&gA825DpuLatchLastFcCode, 0x010000u | (count & 0xFFFFu), __ATOMIC_RELAXED);
+        a825RecordDpuLatchScanResult(t0Us, 3u);
+        return true;
+    }
+    struct BoundIb {
+        IOMemoryDescriptor *desc;
+        uint64_t boOff;
+        uint32_t dwords;
+    };
+    Tb376fcA825IovaRange targets[kA825Pm4ScanMaxTargets] A825_UNINIT;
+    uint32_t targetCount = 0u;
+    Tb376fcA825Pm4ScanCtx scanCtx A825_UNINIT;
+    A825Pm4MapCache mapCache A825_UNINIT;
+    mapCache.init();
+
+    {
+        BoundIb boundIb1[kA825Pm4ScanMaxIb1Ibs] A825_UNINIT;
+        uint32_t boundIb1Count = 0u;
+        uint32_t totalIb1Dwords = 0u;
+        bool snapOk = true;
+
+        IOLockLock(gA825.lock);
+        if (!gA825.started) {
+            IOLockUnlock(gA825.lock);
+            return false;
+        }
+        auto recordTarget = [&](const A825BoSlot &s) {
+            if (!s.inUse || !s.mapped || s.pa0 != shownPa0 || s.iova == 0ull || s.bytes == 0ull) return;
+            if (s.iova > UINT64_MAX - s.bytes) return;
+            const uint64_t hi = s.iova + s.bytes;
+            for (uint32_t t = 0u; t < targetCount; ++t) {
+                if (targets[t].lo == s.iova && targets[t].hi == hi) return;
+            }
+            if (targetCount < kA825Pm4ScanMaxTargets) {
+                targets[targetCount].lo = s.iova;
+                targets[targetCount].hi = hi;
+                targets[targetCount].hi32Lo = 0u;
+                targets[targetCount].hi32Hi = 0u;
+                ++targetCount;
+            }
+        };
+        if (gA825.impIdx) {
+            for (uint32_t ii = 0u; ii < gA825.impCount; ++ii) {
+                const uint32_t ix = gA825.impIdx[ii];
+                if (ix < kV8MaxBos) recordTarget(gA825.bos[ix]);
+            }
+        }
+        if (targetCount == 0u) {
+            for (uint32_t ix = 0u; ix < kV8MaxBos; ++ix) {
+                recordTarget(gA825.bos[ix]);
+            }
+        }
+        if (targetCount == 0u) {
+            snapOk = false;
+        } else {
+            for (uint32_t i = 0u; i < count; ++i) {
+                if (ibs[i].dwords == 0u || ibs[i].dwords > kA825Pm4ScanMaxIb1Dwords ||
+                    totalIb1Dwords > kA825Pm4ScanMaxIb1Dwords - ibs[i].dwords ||
+                    (ibs[i].iova & 3ull) != 0ull || ibs[i].handle == 0ull) {
+                    snapOk = false;
+                    break;
+                }
+                const int ix = findBoIdxForClientLocked(ibs[i].handle, ownerClientId);
+                if (ix < 0 || !gA825.bos[ix].mapped || !gA825.bos[ix].desc) {
+                    snapOk = false;
+                    break;
+                }
+                const A825BoSlot &b = gA825.bos[ix];
+                const uint64_t ibBytes = static_cast<uint64_t>(ibs[i].dwords) * 4ull;
+                if (ibs[i].iova < b.iova || (ibs[i].iova - b.iova) > b.bytes ||
+                    ibBytes > b.bytes - (ibs[i].iova - b.iova)) {
+                    snapOk = false;
+                    break;
+                }
+                b.desc->retain();
+                boundIb1[boundIb1Count++] = { b.desc, ibs[i].iova - b.iova, ibs[i].dwords };
+                totalIb1Dwords += ibs[i].dwords;
+            }
+        }
+        IOLockUnlock(gA825.lock);
+
+        if (!snapOk) {
+            for (uint32_t i = 0u; i < boundIb1Count; ++i) boundIb1[i].desc->release();
+            __atomic_store_n(&gA825DpuLatchLastFcCode,
+                             (targetCount == 0u) ? 0x020000u : (0x020100u | (count & 0xFFu)),
+                             __ATOMIC_RELAXED);
+            a825RecordDpuLatchScanResult(t0Us, 3u);
+            return true;
+        }
+
+        tb376fcA825Pm4ScanInit(&scanCtx, targets, targetCount, /*allowChildIbs=*/true);
+        for (uint32_t i = 0u; i < boundIb1Count; ++i) {
+            if (!scanCtx.hit) {
+                tb376fcA825Pm4ScanResetStream(&scanCtx, /*allowChildIbs=*/true);
+                (void)a825ScanDescRangeForPm4(
+                    boundIb1[i].desc, boundIb1[i].boOff, boundIb1[i].dwords, &scanCtx, &mapCache);
+            }
+            boundIb1[i].desc->release();
+        }
+    }
+
+    if (scanCtx.hit) {
+        mapCache.reset();
+        if (scanCtx.failClosed) {
+            __atomic_store_n(&gA825DpuLatchLastFcCode, 0x030000u | scanCtx.fcDetail, __ATOMIC_RELAXED);
+        }
+        a825RecordDpuLatchScanResult(t0Us, scanCtx.failClosed ? 3u : 1u);
+        return true;
+    }
+    if (__atomic_load_n(&gA825DpuLatchPending, __ATOMIC_ACQUIRE) == 0u) {
+        mapCache.reset();
+        a825RecordDpuLatchScanResult(t0Us, 2u);
+        return false;
+    }
+
+    if (scanCtx.childCount > 0u) {
+        BoundIb boundIb2[kA825Pm4ScanMaxChildIbs] A825_UNINIT;
+        uint32_t boundIb2Count = 0u;
+        uint32_t totalIb2Dwords = 0u;
+        bool ib2SnapOk = true;
+
+        IOLockLock(gA825.lock);
+        if (!gA825.started) {
+            IOLockUnlock(gA825.lock);
+            mapCache.reset();
+            return false;
+        }
+        if (!gA825.mappedRanges) {
+            ib2SnapOk = false;
+        } else {
+            for (uint32_t c = 0u; c < scanCtx.childCount; ++c) {
+                const uint64_t ciova = scanCtx.childIbs[c].iova;
+                const uint32_t cdw = scanCtx.childIbs[c].dwords;
+                if (cdw == 0u || cdw > kA825Pm4ScanMaxIb2Dwords ||
+                    totalIb2Dwords > kA825Pm4ScanMaxIb2Dwords - cdw ||
+                    (ciova & 3ull) != 0ull) {
+                    ib2SnapOk = false;
+                    break;
+                }
+                const uint64_t cbytes = static_cast<uint64_t>(cdw) * 4ull;
+                if (ciova > UINT64_MAX - cbytes) {
+                    ib2SnapOk = false;
+                    break;
+                }
+                int foundIx = -1;
+                for (uint32_t mi = 0u; mi < gA825.mappedCount; ++mi) {
+                    const A825MappedRange &mr = gA825.mappedRanges[mi];
+                    if (mr.cid == ownerClientId && ciova >= mr.lo && (ciova + cbytes) <= mr.hi &&
+                        mr.boIdx < kV8MaxBos) {
+                        const A825BoSlot &b = gA825.bos[mr.boIdx];
+                        if (b.inUse && b.mapped && b.desc &&
+                            ciova >= b.iova && (ciova - b.iova) <= b.bytes &&
+                            cbytes <= b.bytes - (ciova - b.iova)) {
+                            foundIx = static_cast<int>(mr.boIdx);
+                            break;
+                        }
+                    }
+                }
+                if (foundIx < 0) {
+                    ib2SnapOk = false;
+                    break;
+                }
+                const A825BoSlot &b = gA825.bos[foundIx];
+                b.desc->retain();
+                boundIb2[boundIb2Count++] = { b.desc, ciova - b.iova, cdw };
+                totalIb2Dwords += cdw;
+            }
+        }
+        IOLockUnlock(gA825.lock);
+
+        if (!ib2SnapOk) {
+            mapCache.reset();
+            for (uint32_t c = 0u; c < boundIb2Count; ++c) boundIb2[c].desc->release();
+            __atomic_store_n(&gA825DpuLatchLastFcCode, 0x040000u | (scanCtx.childCount & 0xFFFFu), __ATOMIC_RELAXED);
+            a825RecordDpuLatchScanResult(t0Us, 3u);
+            return true;
+        }
+        for (uint32_t c = 0u; c < boundIb2Count; ++c) {
+            if (!scanCtx.hit && __atomic_load_n(&gA825DpuLatchPending, __ATOMIC_ACQUIRE) != 0u) {
+                tb376fcA825Pm4ScanResetStream(&scanCtx, /*allowChildIbs=*/false);
+                (void)a825ScanDescRangeForPm4(
+                    boundIb2[c].desc, boundIb2[c].boOff, boundIb2[c].dwords, &scanCtx, &mapCache);
+            }
+            boundIb2[c].desc->release();
+        }
+        if (scanCtx.hit) {
+            mapCache.reset();
+            if (scanCtx.failClosed) {
+                __atomic_store_n(&gA825DpuLatchLastFcCode, 0x050000u | scanCtx.fcDetail, __ATOMIC_RELAXED);
+            }
+            a825RecordDpuLatchScanResult(t0Us, scanCtx.failClosed ? 3u : 1u);
+            return true;
+        }
+    }
+
+    mapCache.reset();
+    a825RecordDpuLatchScanResult(t0Us, 2u);
+    return false;
+}
+
+static void a825WaitDpuLatchCleared(uint32_t targetEpoch) {
+    IOLock *lk = a825EnsureDpuLatchLock();
+    if (!lk) return;
+    const uint64_t t0 = a825NowUs();
+    IOLockLock(lk);
+    bool waited = false;
+    bool timedOut = false;
+    while (tb376fcA825DpuLatchGuardShouldWait(
+               __atomic_load_n(&gA825DpuLatchGuardOn, __ATOMIC_RELAXED) != 0u,
+               true,
+               1u,
+               __atomic_load_n(&gA825.started, __ATOMIC_ACQUIRE),
+               (__atomic_load_n(&gA825DpuLatchPending, __ATOMIC_ACQUIRE) != 0u) &&
+                   (__atomic_load_n(&gA825DpuLatchEpoch, __ATOMIC_ACQUIRE) == targetEpoch))) {
+        const uint64_t now = a825NowUs();
+        const uint32_t remUs = tb376fcA825DpuLatchGuardRemainingUs(t0, now, kA825DpuLatchGuardMaxWaitUs);
+        if (remUs == 0u) {
+            timedOut = true;
+            break;
+        }
+        waited = true;
+        uint64_t dl = 0ull;
+        clock_interval_to_deadline(remUs, kMicrosecondScale, &dl);
+        (void)IOLockSleepDeadline(lk, const_cast<uint32_t *>(&gA825DpuLatchPending), dl, THREAD_UNINT);
+    }
+    IOLockUnlock(lk);
+    if (waited) {
+        const uint64_t now = a825NowUs();
+        const uint32_t dtUs = (now > t0)
+            ? static_cast<uint32_t>(((now - t0) > UINT32_MAX) ? UINT32_MAX : (now - t0)) : 0u;
+        const uint32_t wCnt = __atomic_add_fetch(&gA825DpuLatchWaits, 1u, __ATOMIC_RELAXED);
+        if (timedOut) {
+            __atomic_fetch_add(&gA825DpuLatchTimeouts, 1u, __ATOMIC_RELAXED);
+        }
+        uint32_t prevMax = __atomic_load_n(&gA825DpuLatchMaxWaitUs, __ATOMIC_RELAXED);
+        while (dtUs > prevMax && !__atomic_compare_exchange_n(
+            &gA825DpuLatchMaxWaitUs, &prevMax, dtUs, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+        if (wCnt <= 4u || (wCnt & 255u) == 0u) {
+            IOLog("[tb376fc-dpu-latch-guard] waits=%u hits=%u skips=%u fc=%u(0x%x) to=%u max=%uus\n",
+                  wCnt,
+                  __atomic_load_n(&gA825DpuLatchHits, __ATOMIC_RELAXED),
+                  __atomic_load_n(&gA825DpuLatchSkips, __ATOMIC_RELAXED),
+                  __atomic_load_n(&gA825DpuLatchFailClosed, __ATOMIC_RELAXED),
+                  __atomic_load_n(&gA825DpuLatchLastFcCode, __ATOMIC_RELAXED),
+                  __atomic_load_n(&gA825DpuLatchTimeouts, __ATOMIC_RELAXED),
+                  __atomic_load_n(&gA825DpuLatchMaxWaitUs, __ATOMIC_RELAXED));
+        }
+    }
+}
+
 void a825ReapGraveyard(bool forceAll) {
     if (!gA825.lock || !gA825.grave) return;
     if (forceAll) {
@@ -2382,6 +2960,41 @@ int a825SubmitIb1ForClientEx(
                     (void)tb376fc_a825_wait_fence(prevFence, kA825CamPaceWaitTimeoutMs, nullptr);
                 }
             }
+        }
+    }
+
+    // DPU Early-Retire VBlank Latch Guard (runs strictly BEFORE schedRt->lock and gA825.lock):
+    // When Mode 1..3 early-retire releases the previous front buffer before VBlank latch,
+    // inspect compositor IB1/IB2 streams for references to the currently scanning-out
+    // `shownPa0` GPU IOVA range (strictly fail-closed). Submits targeting the 3rd buffer
+    // (S2) or offscreen passes proceed with 0.00 ms wait for full 120 Hz pipelining;
+    // submits targeting `shown_surf` wait until latchTick() confirms hardware VBlank latch.
+    const bool isCompForLatchGuard = isCompSub ||
+        (ownerClientId != 0u && ownerClientId <= kV8MaxClients &&
+         tb376fcA825SchedIsCompositorProc(gA825.clientProcName[ownerClientId]));
+    for (uint32_t lgAttempt = 0u; lgAttempt < 2u; ++lgAttempt) {
+        if (!tb376fcA825DpuLatchGuardShouldWait(
+                __atomic_load_n(&gA825DpuLatchGuardOn, __ATOMIC_RELAXED) != 0u,
+                isCompForLatchGuard,
+                count,
+                __atomic_load_n(&gA825.started, __ATOMIC_ACQUIRE),
+                __atomic_load_n(&gA825DpuLatchPending, __ATOMIC_ACQUIRE) != 0u)) {
+            break;
+        }
+        const uint32_t snapEpoch = __atomic_load_n(&gA825DpuLatchEpoch, __ATOMIC_ACQUIRE);
+        const uint64_t snapShownPa0 = __atomic_load_n(&gA825DpuLatchShownPa0, __ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&gA825DpuLatchPending, __ATOMIC_ACQUIRE) == 0u) {
+            break;
+        }
+        if (lgAttempt == 1u ||
+            a825SubmitMayTargetShownSurface(ownerClientId, ibs, count, snapShownPa0)) {
+            a825WaitDpuLatchCleared(snapEpoch);
+            break;
+        }
+        // Re-check epoch to close any flip->latch->flip ABA transition during scan.
+        if (__atomic_load_n(&gA825DpuLatchPending, __ATOMIC_ACQUIRE) == 0u ||
+            __atomic_load_n(&gA825DpuLatchEpoch, __ATOMIC_ACQUIRE) == snapEpoch) {
+            break;
         }
     }
 

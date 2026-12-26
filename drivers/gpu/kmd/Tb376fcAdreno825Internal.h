@@ -1516,7 +1516,10 @@ extern void tb376fcPerfTraceRecordAt(
     uint64_t aux);
 extern void tb376fc_a825_mark_dpu_scanout_pa(uint64_t pa0);
 extern bool tb376fc_a825_mark_dpu_scanout_llcc_pa(uint64_t pa0);
+extern void tb376fc_a825_set_dpu_latch_pending(bool pending, uint64_t shownPa0);
 }
+void a825DpuLatchGuardInit(uint32_t mode);
+void a825DpuLatchGuardWakeAll(void);
 void a825BoReleaseAllForClient(uint32_t ownerClientId);
 void a825ReapGraveyard(bool forceAll);
 void a825PublishClientImports(uint32_t ownerClientId);

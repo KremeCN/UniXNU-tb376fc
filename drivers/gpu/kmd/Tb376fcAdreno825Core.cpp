@@ -1999,6 +1999,9 @@ int a825CoreStartLocked(void) {
     uint32_t camPace = 1u;
     (void)PE_parse_boot_argn("tb376fc-gpu-cam-pace", &camPace, sizeof(camPace));
     __atomic_store_n(&gA825.camPaceEnabled, (camPace > 2u) ? 2u : static_cast<uint8_t>(camPace), __ATOMIC_RELEASE);
+    uint32_t dpuLatchGuard = 1u;
+    (void)PE_parse_boot_argn("tb376fc-dpu-latch-guard", &dpuLatchGuard, sizeof(dpuLatchGuard));
+    a825DpuLatchGuardInit(dpuLatchGuard);
     __atomic_store_n(&gA825.lastBgSubmitNs, 0ull, __ATOMIC_RELEASE);
     a825SchedInitMode(kA825SchedModeBalanced);
     __atomic_store_n(&gA825.lastFenceIrqTicks, 0ull, __ATOMIC_RELEASE);
@@ -2269,6 +2272,7 @@ int a825CoreStopLocked(void) {
         (__atomic_load_n(&gA825.sched, __ATOMIC_ACQUIRE) != nullptr);
     if (needDrain) {
         if (gA825.lock) IOLockUnlock(gA825.lock);
+        a825DpuLatchGuardWakeAll();
         a825SchedResetAndWakeAll(0u);
         if (waitLk) {
             IOLockLock(waitLk);

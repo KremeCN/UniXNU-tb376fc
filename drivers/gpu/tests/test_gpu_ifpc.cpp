@@ -4635,6 +4635,195 @@ void testScrubberTouchDeferralAndEmergencyWatermark() {
     }
 }
 
+static void testDpuLatchGuardPolicyAndConcurrency() {
+    static_assert(kA825DpuLatchGuardMaxWaitUs == 40000u,
+                  "DPU latch guard max wait must cover 30 Hz frames (33.3 ms)");
+    // 1. Exact gate predicate
+    assert(tb376fcA825DpuLatchGuardShouldWait(true, true, 1u, true, true));
+    assert(tb376fcA825DpuLatchGuardShouldWait(true, true, 8u, true, true));
+    assert(!tb376fcA825DpuLatchGuardShouldWait(false, true, 1u, true, true));
+    assert(!tb376fcA825DpuLatchGuardShouldWait(true, false, 1u, true, true));
+    assert(!tb376fcA825DpuLatchGuardShouldWait(true, true, 0u, true, true));
+    assert(!tb376fcA825DpuLatchGuardShouldWait(true, true, 1u, false, true));
+    assert(!tb376fcA825DpuLatchGuardShouldWait(true, true, 1u, true, false));
+
+    // 2. Bounded remaining-wait arithmetic
+    assert(tb376fcA825DpuLatchGuardRemainingUs(5000ull, 5000ull, 40000u) == 40000u);
+    assert(tb376fcA825DpuLatchGuardRemainingUs(5000ull, 4000ull, 40000u) == 40000u);
+    assert(tb376fcA825DpuLatchGuardRemainingUs(5000ull, 6500ull, 40000u) == 38500u);
+    assert(tb376fcA825DpuLatchGuardRemainingUs(5000ull, 45000ull, 40000u) == 0u);
+    assert(tb376fcA825DpuLatchGuardRemainingUs(5000ull, 90000ull, 40000u) == 0u);
+    assert(tb376fcA825DpuLatchGuardRemainingUs(5000ull, 5000ull, 0u) == 0u);
+
+    // 3. Zero-lost-wakeup lock+predicate stress across 400 concurrent flip->latch cycles
+    for (uint32_t iter = 0u; iter < 400u; ++iter) {
+        std::mutex lk;
+        std::condition_variable cv;
+        std::atomic<uint32_t> latchPending{1u};
+        std::atomic<bool> started{true};
+        std::atomic<bool> done{false};
+
+        std::thread submitter([&]() {
+            std::unique_lock<std::mutex> g(lk);
+            while (tb376fcA825DpuLatchGuardShouldWait(
+                       true, true, 1u,
+                       started.load(std::memory_order_acquire),
+                       latchPending.load(std::memory_order_acquire) != 0u)) {
+                cv.wait(g);
+            }
+            done.store(true, std::memory_order_release);
+        });
+
+        if ((iter & 1u) != 0u) {
+            std::this_thread::yield();
+        }
+        {
+            std::lock_guard<std::mutex> g(lk);
+            if ((iter & 3u) == 3u) {
+                started.store(false, std::memory_order_release);
+            } else {
+                latchPending.store(0u, std::memory_order_release);
+            }
+            cv.notify_all();
+        }
+        submitter.join();
+        assert(done.load(std::memory_order_acquire));
+    }
+
+    // 4. Exact shown_surf PM4 scanner: match, 3rd-buffer skip, page-split 64b addr,
+    //    23-tile IB2 deduplication, and strict fail-closed on malformed/nested/overflow streams.
+    auto pkt4 = [](uint32_t reg, uint32_t cnt) -> uint32_t {
+        return (4u << 28) | ((reg & 0x3FFFFu) << 8) | (cnt & 0x7Fu);
+    };
+    auto pkt7 = [](uint32_t op, uint32_t cnt) -> uint32_t {
+        return (7u << 28) | ((op & 0x7Fu) << 16) | (cnt & 0x7FFFu);
+    };
+    const Tb376fcA825IovaRange shownRng = { 0x104000000ull, 0x104000000ull + 0x01d46000ull, 0u, 0u };
+    const uint64_t thirdBufIova = 0x108000000ull;
+
+    // 4a. 3rd-buffer (S2) render pass + CP_MEM_WRITE (0x3D) + 23-tile duplicate IB2 -> 0 hit, 1 unique IB2!
+    {
+        std::vector<uint32_t> ib1;
+        ib1.push_back(pkt7(0x3Du, 3u)); // CP_MEM_WRITE (normal Turnip packet, must NOT fail-closed!)
+        ib1.push_back(0x10001000u);
+        ib1.push_back(0x00000001u);
+        ib1.push_back(0xDEADBEEFu);
+        ib1.push_back(pkt4(0x8820u, 3u));
+        ib1.push_back(0x1234u);
+        ib1.push_back(static_cast<uint32_t>(thirdBufIova & 0xFFFFFFFFull));
+        ib1.push_back(static_cast<uint32_t>(thirdBufIova >> 32));
+        for (uint32_t tile = 0u; tile < 23u; ++tile) {
+            ib1.push_back(pkt7(0x3Fu, 3u)); // CP_INDIRECT_BUFFER -> same draw_cs IB2
+            ib1.push_back(0x20001000u);
+            ib1.push_back(0x00000001u);
+            ib1.push_back(64u);
+        }
+        Tb376fcA825Pm4ScanCtx ctx{};
+        tb376fcA825Pm4ScanInit(&ctx, &shownRng, 1u, true);
+        assert(!tb376fcA825Pm4ScanFeed(&ctx, ib1.data(), static_cast<uint32_t>(ib1.size())));
+        assert(!tb376fcA825Pm4ScanFinishStream(&ctx));
+        assert(!ctx.hit && !ctx.failClosed);
+        assert(ctx.childCount == 1u);
+        assert(ctx.childIbs[0].iova == 0x120001000ull && ctx.childIbs[0].dwords == 64u);
+    }
+    // 4a2. CP_MEM_WRITE (0x3D) targeting shown_surf MUST still trigger exact HIT!
+    {
+        const uint32_t mw[] = {
+            pkt7(0x3Du, 3u),
+            static_cast<uint32_t>(shownRng.lo & 0xFFFFFFFFull),
+            static_cast<uint32_t>(shownRng.lo >> 32),
+            0x12345678u,
+        };
+        Tb376fcA825Pm4ScanCtx ctx{};
+        tb376fcA825Pm4ScanInit(&ctx, &shownRng, 1u, true);
+        assert(tb376fcA825Pm4ScanFeed(&ctx, mw, 4u) && ctx.hit && !ctx.failClosed);
+    }
+
+    // 4b. Direct hit at mid-surface offset (e.g. bottom 2-row strip) split across two 1-dword chunks!
+    {
+        const uint64_t stripAddr = shownRng.lo + 2188ull * (3504ull * 4ull);
+        const uint32_t ib[] = {
+            pkt4(0x88f0u, 2u),
+            static_cast<uint32_t>(stripAddr & 0xFFFFFFFFull),
+            static_cast<uint32_t>(stripAddr >> 32),
+        };
+        Tb376fcA825Pm4ScanCtx ctx{};
+        tb376fcA825Pm4ScanInit(&ctx, &shownRng, 1u, true);
+        assert(!tb376fcA825Pm4ScanFeed(&ctx, &ib[0], 2u));  // ends with lo32 at chunk boundary
+        assert(tb376fcA825Pm4ScanFeed(&ctx, &ib[2], 1u));   // hi32 in next page -> EXACT HIT!
+        assert(ctx.hit && !ctx.failClosed);
+    }
+
+    // 4c. Exact boundary check: lo-1 and hi must NOT match; lo and hi-1 MUST match
+    {
+        const uint64_t cases[4] = { shownRng.lo - 4ull, shownRng.lo, shownRng.hi - 4ull, shownRng.hi };
+        const bool expect[4]    = { false,              true,        true,               false };
+        for (int c = 0; c < 4; ++c) {
+            const uint32_t ib[] = {
+                pkt4(0x8820u, 2u),
+                static_cast<uint32_t>(cases[c] & 0xFFFFFFFFull),
+                static_cast<uint32_t>(cases[c] >> 32),
+            };
+            Tb376fcA825Pm4ScanCtx ctx{};
+            tb376fcA825Pm4ScanInit(&ctx, &shownRng, 1u, false);
+            const bool got = tb376fcA825Pm4ScanFeed(&ctx, ib, 3u) || tb376fcA825Pm4ScanFinishStream(&ctx);
+            assert(got == expect[c]);
+            assert(!ctx.failClosed);
+        }
+    }
+
+    // 4d. Strict fail-closed cases: nested IB3 inside IB2, unknown pkt type, indirect chain, truncated pkt, >32 IB2s
+    {
+        // Nested CP_INDIRECT_BUFFER inside IB2 (allowChildIbs=false)
+        const uint32_t nested[] = { pkt7(0x3Fu, 3u), 0x30000000u, 1u, 16u };
+        Tb376fcA825Pm4ScanCtx ctx{};
+        tb376fcA825Pm4ScanInit(&ctx, &shownRng, 1u, false);
+        assert(tb376fcA825Pm4ScanFeed(&ctx, nested, 4u) && ctx.hit && ctx.failClosed);
+    }
+    {
+        // Unknown packet type (type 0)
+        const uint32_t badHdr[] = { 0x00001234u };
+        Tb376fcA825Pm4ScanCtx ctx{};
+        tb376fcA825Pm4ScanInit(&ctx, &shownRng, 1u, true);
+        assert(tb376fcA825Pm4ScanFeed(&ctx, badHdr, 1u) && ctx.hit && ctx.failClosed);
+    }
+    {
+        // CP_INDIRECT_BUFFER_CHAIN (0x57)
+        const uint32_t chain[] = { pkt7(0x57u, 3u), 0x30000000u, 1u, 16u };
+        Tb376fcA825Pm4ScanCtx ctx{};
+        tb376fcA825Pm4ScanInit(&ctx, &shownRng, 1u, true);
+        assert(tb376fcA825Pm4ScanFeed(&ctx, chain, 4u) && ctx.hit && ctx.failClosed);
+    }
+    {
+        // Truncated packet at end of IB
+        const uint32_t trunc[] = { pkt4(0x8820u, 4u), 0x1u, 0x2u };
+        Tb376fcA825Pm4ScanCtx ctx{};
+        tb376fcA825Pm4ScanInit(&ctx, &shownRng, 1u, true);
+        assert(!tb376fcA825Pm4ScanFeed(&ctx, trunc, 3u));
+        assert(tb376fcA825Pm4ScanFinishStream(&ctx) && ctx.hit && ctx.failClosed);
+    }
+    {
+        // > 32 unique child IB2s -> fail-closed
+        std::vector<uint32_t> many;
+        for (uint32_t k = 0u; k <= kA825Pm4ScanMaxChildIbs; ++k) {
+            many.push_back(pkt7(0x3Fu, 3u));
+            many.push_back(0x20000000u + k * 0x1000u);
+            many.push_back(1u);
+            many.push_back(16u);
+        }
+        Tb376fcA825Pm4ScanCtx ctx{};
+        tb376fcA825Pm4ScanInit(&ctx, &shownRng, 1u, true);
+        assert(tb376fcA825Pm4ScanFeed(&ctx, many.data(), static_cast<uint32_t>(many.size())));
+        assert(ctx.hit && ctx.failClosed);
+    }
+    {
+        // Empty target list -> fail-closed
+        Tb376fcA825Pm4ScanCtx ctx{};
+        tb376fcA825Pm4ScanInit(&ctx, nullptr, 0u, true);
+        assert(ctx.hit && ctx.failClosed);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -4666,6 +4855,7 @@ int main() {
     testDcvsAndWatchZeroHzS2IdlePark();
     testGpuDcvsResponsiveness();
     testScrubberTouchDeferralAndEmergencyWatermark();
+    testDpuLatchGuardPolicyAndConcurrency();
     std::printf("PASS: Adreno 825 GPU IFPC (modes 0/1/2A/2B Non-IFPC CX Slumber + Warm-Wake No-SECVID-TSB/HFI-Check/gmuBuf-Zero/cx_st=930..936, GPU-WAKE-BOOST-01, AppExecCpuLaunchBoost, Metal120HzTuning, GpuDcvsResponsiveness, ScrubberTouchDeferral, Autoloop-0Hz-Park+DirectWake, DCVS+Watch-0Hz-S2IdlePark, BOOT-02 512M-BootScrub, Multi-Tier 74/78/81/83C + Decoupled cpuSevere/gpuSevere + Tier2-BW11 + CamPace 250ms/45ms + TouchActiveIdGuard + CPU80/75C + BootPkg78C + PackedCap, OVF-TRIM-30s/512M/S2Idle+Concurrent, Cold-Boot EPSS<68C/64C-Hyst + Autoloop 5s + MultiRun-PMAP-WCOMB + PoolBeforeOvf + SecondaryOpenWait, 100x+50x soak) ASan+UBSan\n");
     return 0;
 }

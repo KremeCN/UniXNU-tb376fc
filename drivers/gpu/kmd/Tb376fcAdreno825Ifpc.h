@@ -3027,4 +3027,242 @@ static inline bool tb376fcA825IsTouchActive(
     return (curSeq != lastSeq) || (activeFingers > 0u);
 }
 
+// ============================================================================
+// 14. DPU Early-Retire VBlank Latch Guard (0 __DATA, 0 FP/SIMD)
+//     Holds compositor GPU ring-buffer submits during an armed Mode 1..3 early
+//     retire window until hardware VBlank latch confirms DPU has finished
+//     scanning out the previous front buffer, preventing mid-scanout clear/draw
+//     corruption while preserving full CPU-side pipelining.
+// ============================================================================
+static constexpr uint32_t kA825DpuLatchGuardMaxWaitUs = 40000u;
+
+static inline bool tb376fcA825DpuLatchGuardShouldWait(
+    bool guardEnabled,
+    bool isCompositor,
+    uint32_t ibCount,
+    bool gpuStarted,
+    bool latchPending) {
+    return guardEnabled && isCompositor && (ibCount > 0u) && gpuStarted && latchPending;
+}
+
+static inline uint32_t tb376fcA825DpuLatchGuardRemainingUs(
+    uint64_t startUs,
+    uint64_t nowUs,
+    uint32_t maxWaitUs) {
+    if (maxWaitUs == 0u) return 0u;
+    if (nowUs <= startUs) return maxWaitUs;
+    const uint64_t elapsed = nowUs - startUs;
+    if (elapsed >= static_cast<uint64_t>(maxWaitUs)) return 0u;
+    return static_cast<uint32_t>(static_cast<uint64_t>(maxWaitUs) - elapsed);
+}
+
+// Streaming, zero-allocation, fail-closed Gen8 PM4 scanner that determines
+// whether a compositor IB1/IB2 submit references any GPU IOVA range backing
+// the currently scanning-out DPU front buffer (`shownPa0`).
+//   - Returns true (HIT / fail-closed) if any 64-bit payload pair falls inside
+//     [lo, hi), or on malformed/unknown PM4 headers, nested IB3, indirect
+//     chains, or child-IB overflow -> caller waits for VBlank latch.
+//   - Returns false ONLY when the entire IB1 + unique IB2 graph is cleanly
+//     parsed and proves zero reference to `shown_surf` (e.g. 3rd buffer S2 or
+//     offscreen blur pass) -> 0.00 ms wait, full 120 Hz pipelining!
+static constexpr uint32_t kA825Pm4ScanMaxTargets   = 4u;
+static constexpr uint32_t kA825Pm4ScanMaxChildIbs  = 96u;
+static constexpr uint32_t kA825Pm4ScanMaxIb1Ibs    = 32u;
+static constexpr uint32_t kA825Pm4ScanMaxIb1Dwords = 32768u;
+static constexpr uint32_t kA825Pm4ScanMaxIb2Dwords = 65536u;
+
+struct Tb376fcA825IovaRange {
+    uint64_t lo;
+    uint64_t hi;
+    uint32_t hi32Lo;
+    uint32_t hi32Hi;
+};
+
+struct Tb376fcA825IbRef {
+    uint64_t iova;
+    uint32_t dwords;
+    uint32_t pad;
+};
+
+struct Tb376fcA825Pm4ScanCtx {
+    Tb376fcA825IovaRange targets[kA825Pm4ScanMaxTargets];
+    uint32_t targetCount;
+    uint32_t pktRemaining;
+    uint32_t prevWord;
+    uint32_t ibTmp[3];
+    uint8_t  pktKind;        // 0=normal payload, 1=CP_INDIRECT_BUFFER (0x3F)
+    uint8_t  ibWordIdx;
+    bool     hasPrevWord;
+    bool     allowChildIbs;
+    bool     hit;
+    bool     failClosed;
+    uint16_t fcDetail;
+    uint32_t childCount;
+    Tb376fcA825IbRef childIbs[kA825Pm4ScanMaxChildIbs];
+};
+
+static inline void tb376fcA825Pm4ScanResetStream(
+    Tb376fcA825Pm4ScanCtx *ctx,
+    bool allowChildIbs) {
+    if (!ctx) return;
+    ctx->pktRemaining = 0u;
+    ctx->prevWord = 0u;
+    ctx->ibTmp[0] = 0u; ctx->ibTmp[1] = 0u; ctx->ibTmp[2] = 0u;
+    ctx->pktKind = 0u;
+    ctx->ibWordIdx = 0u;
+    ctx->hasPrevWord = false;
+    ctx->allowChildIbs = allowChildIbs;
+}
+
+static inline void tb376fcA825Pm4ScanInit(
+    Tb376fcA825Pm4ScanCtx *ctx,
+    const Tb376fcA825IovaRange *targets,
+    uint32_t targetCount,
+    bool allowChildIbs) {
+    if (!ctx) return;
+    ctx->targetCount = 0u;
+    ctx->hit = false;
+    ctx->failClosed = false;
+    ctx->fcDetail = 0u;
+    ctx->childCount = 0u;
+    const uint32_t n = (targetCount > kA825Pm4ScanMaxTargets) ? kA825Pm4ScanMaxTargets : targetCount;
+    for (uint32_t i = 0u; i < n; ++i) {
+        if (targets[i].hi > targets[i].lo) {
+            Tb376fcA825IovaRange &dst = ctx->targets[ctx->targetCount++];
+            dst.lo = targets[i].lo;
+            dst.hi = targets[i].hi;
+            dst.hi32Lo = static_cast<uint32_t>(targets[i].lo >> 32);
+            dst.hi32Hi = static_cast<uint32_t>((targets[i].hi - 1ull) >> 32);
+        }
+    }
+    tb376fcA825Pm4ScanResetStream(ctx, allowChildIbs);
+    if (ctx->targetCount == 0u) {
+        ctx->hit = true;
+        ctx->failClosed = true;
+    }
+}
+
+static inline bool tb376fcA825Pm4ScanMatchAddr(
+    const Tb376fcA825Pm4ScanCtx *ctx,
+    uint32_t lo32,
+    uint32_t hi32) {
+    for (uint32_t t = 0u; t < ctx->targetCount; ++t) {
+        const Tb376fcA825IovaRange &r = ctx->targets[t];
+        if (hi32 >= r.hi32Lo && hi32 <= r.hi32Hi) {
+            const uint64_t addr = static_cast<uint64_t>(lo32) | (static_cast<uint64_t>(hi32) << 32);
+            if (addr >= r.lo && addr < r.hi) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static inline bool tb376fcA825Pm4ScanFeed(
+    Tb376fcA825Pm4ScanCtx *ctx,
+    const uint32_t *words,
+    uint32_t dwordCount) {
+    if (!ctx) return true;
+    if (ctx->hit) return true;
+    if (dwordCount > 0u && !words) {
+        ctx->hit = true;
+        ctx->failClosed = true;
+        return true;
+    }
+    for (uint32_t i = 0u; i < dwordCount; ++i) {
+        const uint32_t w = words[i];
+        if (ctx->pktRemaining == 0u) {
+            const uint32_t ptype = w >> 28;
+            ctx->hasPrevWord = false;
+            if (ptype == 4u) {
+                ctx->pktRemaining = w & 0x7Fu;
+                ctx->pktKind = 0u;
+            } else if (ptype == 7u) {
+                const uint32_t op = (w >> 16) & 0x7Fu;
+                const uint32_t cnt = w & 0x7FFFu;
+                ctx->pktRemaining = cnt;
+                if (op == 0x3Fu) {
+                    // CP_INDIRECT_BUFFER: 3 payload dwords (lo, hi, dwords)
+                    if (!ctx->allowChildIbs || cnt != 3u) {
+                        ctx->hit = true;
+                        ctx->failClosed = true;
+                        ctx->fcDetail = static_cast<uint16_t>(0x3F00u | (cnt & 0xFFu));
+                        return true;
+                    }
+                    ctx->pktKind = 1u;
+                    ctx->ibWordIdx = 0u;
+                } else if (op == 0x57u) {
+                    // CP_INDIRECT_BUFFER_CHAIN -> fail-closed
+                    ctx->hit = true;
+                    ctx->failClosed = true;
+                    ctx->fcDetail = 0x5700u;
+                    return true;
+                } else {
+                    ctx->pktKind = 0u;
+                }
+            } else {
+                // Unknown PM4 packet type -> fail-closed
+                ctx->hit = true;
+                ctx->failClosed = true;
+                ctx->fcDetail = static_cast<uint16_t>(0xF000u | (ptype & 0xFu));
+                return true;
+            }
+        } else {
+            ctx->pktRemaining -= 1u;
+            if (ctx->pktKind == 1u) {
+                ctx->ibTmp[ctx->ibWordIdx++] = w;
+                if (ctx->ibWordIdx == 3u) {
+                    const uint64_t childIova =
+                        static_cast<uint64_t>(ctx->ibTmp[0]) | (static_cast<uint64_t>(ctx->ibTmp[1]) << 32);
+                    const uint32_t childDwords = ctx->ibTmp[2] & 0xFFFFFu;
+                    if (childDwords > 0u) {
+                        bool dup = false;
+                        for (uint32_t c = 0u; c < ctx->childCount; ++c) {
+                            if (ctx->childIbs[c].iova == childIova &&
+                                ctx->childIbs[c].dwords == childDwords) {
+                                dup = true;
+                                break;
+                            }
+                        }
+                        if (!dup) {
+                            if (ctx->childCount >= kA825Pm4ScanMaxChildIbs) {
+                                ctx->hit = true;
+                                ctx->failClosed = true;
+                                ctx->fcDetail = 0xC000u;
+                                return true;
+                            }
+                            ctx->childIbs[ctx->childCount].iova = childIova;
+                            ctx->childIbs[ctx->childCount].dwords = childDwords;
+                            ctx->childIbs[ctx->childCount].pad = 0u;
+                            ctx->childCount += 1u;
+                        }
+                    }
+                    ctx->pktKind = 0u;
+                }
+            } else {
+                if (ctx->hasPrevWord && tb376fcA825Pm4ScanMatchAddr(ctx, ctx->prevWord, w)) {
+                    ctx->hit = true;
+                    return true;
+                }
+                ctx->prevWord = w;
+                ctx->hasPrevWord = true;
+            }
+        }
+    }
+    return ctx->hit;
+}
+
+static inline bool tb376fcA825Pm4ScanFinishStream(Tb376fcA825Pm4ScanCtx *ctx) {
+    if (!ctx) return true;
+    if (ctx->hit) return true;
+    if (ctx->pktRemaining != 0u) {
+        // Truncated packet at end of IB -> fail-closed
+        ctx->hit = true;
+        ctx->failClosed = true;
+        ctx->fcDetail = 0xE000u;
+        return true;
+    }
+    return false;
+}
+
 #endif  // TB376FC_ADRENO825_IFPC_H

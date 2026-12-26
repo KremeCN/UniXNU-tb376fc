@@ -223,6 +223,7 @@ uint32_t tb376fc_gpu_get_pwr_telemetry(uint8_t *out_opp);
 bool     native_adreno_fences(uint32_t *submitted, uint32_t *retired);
 bool     native_adreno_fences_detail(uint32_t *submitted, uint32_t *retired, uint32_t *last_ts);
 void     tb376fc_a825_mark_dpu_scanout_pa(uint64_t pa0);
+void     tb376fc_a825_set_dpu_latch_pending(bool pending, uint64_t shown_pa0);
 void     tb376fc_a825_wake_autoloop(void);
 void     tb376fc_a825_notify_wake(void);
 
