@@ -72,13 +72,14 @@ documented in [drivers/connectivity/README.md](../drivers/connectivity/README.md
       `_b` boot partitions verified SHA-256 unchanged after returning to
       Android.
     - Production-mode CDC-NCM bidirectional IPv4 connectivity on Linux while
-      awake, display-off traffic gating during S2Idle, and automatic
+      awake, display-off traffic suspension during S2Idle, and automatic
       connectivity recovery after screen wake and after USB-C cable replug.
     - Verification (`--mode verify`) 4-interface enumeration (`IF 0..3`, 126 B
       configuration descriptor, `DALEPENA` `0xBF`), concurrent `TDBG` commands,
-      complete `PRF1` trace pulls, and zero-loss CDC-NCM traffic over shared
-      DWC3 Bulk endpoints, plus S2Idle `ncm_gate=1` sleep gating and automatic
-      NCM recovery on wake.
+      complete `PRF1` trace pulls, and CDC-NCM traffic over separate Bulk
+      endpoints on the same DWC3 controller (no packet loss observed during
+      testing), plus kernel-logged S2Idle `ncm_gate=1` sleep gating and
+      automatic NCM recovery on wake.
     - USB-OTG HID and Mass Storage operation, and USB-C DisplayPort Alt-Mode
       output at 3840x2160 at 60 Hz SDR with DP Audio.
   - **Host-tested**:

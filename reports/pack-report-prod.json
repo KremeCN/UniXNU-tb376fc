@@ -1,0 +1,183 @@
+{
+  "report_id": "tb376fc-prod-pack-determinism-report",
+  "device": "Lenovo Xiaoxin Pad Pro 13 (TB376FC, Qualcomm SM8735P)",
+  "os_profile": "ipados-27.0.1-24A446",
+  "source_revision": "b927e5fcf6a76b001e3c57ec86f9cea8866d28dc",
+  "uefi_revision": "d44c89bdea9549337d02ecbb4b89d85a7b8b04f8",
+  "uefi_artifacts": {
+    "sec_name": "TB376FCMinimalSec.efi",
+    "sec_bytes": 30720,
+    "sec_sha256": "654cbb097ae4e3126ee39aeddeb1fb4d15f521411ffe59fc6f917866d8525f75",
+    "fd_name": "TB376FC_MINIMAL_DXE.fd",
+    "fd_bytes": 5242880,
+    "fd_sha256": "a70213c79db90ded1bb34d1e79606045af10dea1466cb4303752193e82eab909"
+  },
+  "determinism_2x_verified": true,
+  "determinism_pass1_sha256": "54c92db0683a90bc47dbe173f8ab6f58140a69d540ddfd24b8f622b2dbfe9ed8",
+  "determinism_pass2_sha256": "54c92db0683a90bc47dbe173f8ab6f58140a69d540ddfd24b8f622b2dbfe9ed8",
+  "prod_boot_args_gate_max_bytes": 900,
+  "xnu_boot_args_ceiling_bytes": 1023,
+  "prod_gate_headroom_bytes": 152,
+  "status": "PASS",
+  "mode": "prod",
+  "production_mode": true,
+  "audio_gate": "PROD_CLEAN_NO_CHIME",
+  "elapsed_s": 108.8,
+  "boot_args": "serial=0 smp=1 wdt=-1 vsync=120 vm_compressor=2 fb-bgra=1 tum=n tb376fc-lite=8 tb376fc-touch=1 tb376fc-epss=1 tb376fc-dfps=120 tb376fc-usb-ncm=1 tb376fc-ufs-data=1 tb376fc-audio=1 tb376fc-wifi=2 tb376fc-wifi-settings=1 tb376fc-bt=1 tb376fc-bt-settings=1 timebase-hz=24000000 tb376fc-swap=1 tb376fc-vpu=2 tb376fc-mic=1 tb376fc-a1-tier=4 tb376fc-usb-vbus-track=1 tb376fc-wifi-ps=3 tb376fc-gpu-ifpc=2 tb376fc-chg-ctrl=0 tb376fc-touch-lpwg=1 tb376fc-psci-idle=4 tb376fc-cs4k-par=8 tb376fc-audio-delay-ms=8500 tb376fc-stylus=1 tb376fc-bt-pen-snoop=1 tb376fc-promotion=1 tb376fc-vpu-idle=1 tb376fc-ufs-ahit=1 tb376fc-sdcard=2 tb376fc-dp=3 tb376fc-dp-pm=1 tb376fc-dp-audio=2 tb376fc-dp-aud-ladder=1 tb376fc-otg-host=2 tb376fc-cam=7 -apfs_shared_datavolume",
+  "boot_args_bytes": 748,
+  "boot_args_headroom_bytes": 275,
+  "kernel": {
+    "direct_upstream_objects": 1035,
+    "patched_overlay_objects": 32,
+    "kernel_bytes": 26700664,
+    "kernel_sha256": "943db774f067d2ec27fba05864770cdbac7d538f27ab392e112d94a8273b296a",
+    "text_exec_vmsize_hex": "0xb54000",
+    "kld_vmsize_hex": "0x4000",
+    "text_exec_margin_hex": "0x38000",
+    "data_vmsize_hex": "0x1e0000",
+    "unresolved_symbols": 0,
+    "strong_symbols_verified": 31
+  },
+  "prelink": {
+    "fileset_bytes": 95289344,
+    "fileset_sha256": "e93eb7d75247d2fa4796c414fed6ff9caf5f4d1a0b57f8d437ebf433f36d428d",
+    "missing": 1,
+    "stubbed": 11,
+    "crypto_owner": "com.apple.kec.corecrypto"
+  },
+  "payloads": {
+    "zboot_bytes": 19277681,
+    "adt_bytes": 14140,
+    "adt_sha256": "e95cce5ed47f08e0b81c6e3ef6d032f55c078cc1dcee16e71c060541876e4045",
+    "adt_acoustic_id": {
+      "acoustic_id": 2028,
+      "action": "inserted",
+      "sha256": "e95cce5ed47f08e0b81c6e3ef6d032f55c078cc1dcee16e71c060541876e4045"
+    },
+    "camera_ext": {
+      "uvc_bytes": 232448,
+      "uvc_cdhash": "76c332710c91d03bc0fa8370718f7ed413221713",
+      "h6isp_bytes": 106608,
+      "h6isp_cdhash": "9f267e88db0e7081f5bd36f0d7116eca1436210b",
+      "addon_bytes": 115176,
+      "addon_sha256": "7a6d0f7bbc3c067089f4de6e93d7bb6e73160cec791f89fed8c1b1fe01bbde05",
+      "e2e_probe_included": false
+    },
+    "vpu_vt": {
+      "decoder_path": "videodecoders/H8.videodecoder",
+      "decoder_bytes": 111456,
+      "decoder_cdhash": "e35465a569d36d4048f8b8dd9091f602d27418e8",
+      "addon_bytes": 23408,
+      "addon_sha256": "c5cad1f7f8001dd4629a83c1226ce82e90511492ed872319c5f1f32a6d0f3e83",
+      "vpu_vt_probe_included": false
+    },
+    "bt_userspace": {
+      "binary_path": "sbin/BlueTool",
+      "binary_bytes": 70016,
+      "binary_cdhash": "c39ece32824b816b5d7e50adb867677e71161612",
+      "addon_bytes": 3736,
+      "addon_sha256": "60286a0c36325839802448003385b6a7df3363d0cb6e6bb5ec0c4c6154b78198"
+    },
+    "vpu_firmware": {
+      "firmware_path": "usr/local/share/vpu30_2v.mbn",
+      "raw_bytes": 2335432,
+      "raw_sha256": "d0d1ffb826add6f3e96c731081c808dd988ed36ae3ac4ef79de9ebb173538343",
+      "addon_bytes": 843152,
+      "addon_sha256": "2b7107fb208a933fca0fbe22edf96805c55abcb6ede8b684cd1a391b3676cd9c"
+    },
+    "addon_bytes": 15604152,
+    "addon_merges": [
+      {
+        "label": "base_0",
+        "name": "app-cryptex-addon.ngpuadd2",
+        "base_entries": 6,
+        "extra_entries": 147,
+        "merged_entries": 153,
+        "merged_bytes": 15071584
+      },
+      {
+        "label": "camera_ext",
+        "base_entries": 153,
+        "extra_entries": 3,
+        "merged_entries": 156,
+        "merged_bytes": 15186736
+      },
+      {
+        "label": "vpu_vt",
+        "base_entries": 156,
+        "extra_entries": 1,
+        "merged_entries": 157,
+        "merged_bytes": 15210120
+      },
+      {
+        "label": "bt_userspace",
+        "base_entries": 157,
+        "extra_entries": 1,
+        "merged_entries": 158,
+        "merged_bytes": 15213832
+      },
+      {
+        "label": "vpu_firmware",
+        "base_entries": 158,
+        "extra_entries": 1,
+        "merged_entries": 159,
+        "merged_bytes": 16056960
+      },
+      {
+        "label": "recompress_z9",
+        "orig_bytes": 16056960,
+        "new_bytes": 15604152,
+        "saved_bytes": 452808,
+        "entries_recompressed": 3,
+        "entries_total": 159
+      }
+    ],
+    "trustcache_bytes": 89296,
+    "trustcache_merges": [
+      {
+        "label": "base_0",
+        "name": "app-cryptex-cdhashes.json",
+        "base_mod0_entries": 2,
+        "extra_source_entries": 34,
+        "added_entries": 34,
+        "final_mod0_entries": 36,
+        "bundle_bytes": 89200
+      },
+      {
+        "label": "camera_ext",
+        "base_mod0_entries": 36,
+        "extra_source_entries": 2,
+        "added_entries": 2,
+        "final_mod0_entries": 38,
+        "bundle_bytes": 89248
+      },
+      {
+        "label": "vpu_vt",
+        "base_mod0_entries": 38,
+        "extra_source_entries": 1,
+        "added_entries": 1,
+        "final_mod0_entries": 39,
+        "bundle_bytes": 89272
+      },
+      {
+        "label": "bt_userspace",
+        "base_mod0_entries": 39,
+        "extra_source_entries": 1,
+        "added_entries": 1,
+        "final_mod0_entries": 40,
+        "bundle_bytes": 89296
+      }
+    ]
+  },
+  "fat32_free_bytes": 13406208,
+  "fat32_free_mib": 12.7852,
+  "boot_img": {
+    "name": "boot-tb376fc-prod.img",
+    "bytes": 110071808,
+    "sha256": "54c92db0683a90bc47dbe173f8ab6f58140a69d540ddfd24b8f622b2dbfe9ed8",
+    "margin_bytes": 133201920,
+    "fat_offset": 59736064,
+    "fat_byte_size": 50331648
+  },
+  "firmware_determinism_note": "2x clean builds executed against a fixed external --firmware-dir (10 factory firmware blobs from proprietary-files.txt plus TBQSHRG1 qsh_sensor_registry.bin; per-unit persist calibration alters qsh_sensor_registry.bin across different devices unless extracted with --strip-factory-cal)."
+}

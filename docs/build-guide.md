@@ -128,7 +128,9 @@ python3 -B tools/prepare_app_cryptex_addon.py \
 
 All 9 device firmware blobs are read from `--firmware-dir` (`gpu_*`, `bt_*`,
 and `touch_novatek.bin` link into read-only kernel Mach-O sections;
-`vpu30_2v.mbn` packs into `NGPUADD2` as `usr/local/share/vpu30_2v.mbn`):
+`vpu30_2v.mbn` packs into `NGPUADD2` as `usr/local/share/vpu30_2v.mbn`).
+Expected source partition paths and SHA-256 digests are listed in
+[proprietary-files.txt](../proprietary-files.txt):
 
 | Filename | Target Subsystem |
 |---|---|

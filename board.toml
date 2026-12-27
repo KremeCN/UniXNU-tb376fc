@@ -1,0 +1,43 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+schema_version = 2
+
+[board]
+name = "tb376fc"
+soc = "SM8735P"
+os_profile = "ipados-27.0.1-24A446"
+description = "Lenovo Xiaoxin Pad Pro 13 (TB376FC)"
+kit = "tb376fc"
+
+[components]
+include = [
+  "ArmDTPlatform",
+  "ArmCpu",
+  "XnuPrelink",
+  "DarwinBoot",
+  "QcomGeniSpi",
+  "RamBlock",
+  "GopFramebuffer",
+  "SoftwareAES",
+  "AppleKeyStoreState",
+  "VerifiedRoot",
+  "AdrenoPM4",
+]
+
+[firmware]
+dsc = "Platforms/Lenovo/TB376FCPkg/TB376FC.dsc"
+
+[firmware.defines]
+DEVICE_MODEL = "TB376FC"
+
+[payload]
+volume = "TB376FC"
+size_mib = 48
+loader = "firmware"
+title = "UniXNU"
+
+[payload.adt]
+chip_id = "0x8132"
+unique_chip_id = "required"
+
+[package]
+unixnu = "../UniXNU"

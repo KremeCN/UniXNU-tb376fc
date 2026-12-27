@@ -1,0 +1,117 @@
+{
+  "report_id": "tb376fc-usb-prod-verify-isolation-2026-12-27",
+  "device": "Lenovo Xiaoxin Pad Pro 13 (TB376FC, Qualcomm SM8735P)",
+  "os_profile": "ipados-27.0.1-24A446",
+  "driver_revision": "b927e5fcf6a76b001e3c57ec86f9cea8866d28dc",
+  "uefi_revision": "d44c89bdea9549337d02ecbb4b89d85a7b8b04f8",
+  "uefi_sec_sha256": "654cbb097ae4e3126ee39aeddeb1fb4d15f521411ffe59fc6f917866d8525f75",
+  "uefi_fd_sha256": "a70213c79db90ded1bb34d1e79606045af10dea1466cb4303752193e82eab909",
+  "prod_boot_img_name": "boot-tb376fc-prod.img",
+  "prod_boot_img_bytes": 110071808,
+  "prod_boot_img_sha256": "54c92db0683a90bc47dbe173f8ab6f58140a69d540ddfd24b8f622b2dbfe9ed8",
+  "verify_boot_img_name": "boot-tb376fc-verify.img",
+  "verify_boot_img_bytes": 110071808,
+  "boot_method": "RAM-only fastboot boot without flashing Android boot partitions",
+  "bus_speed_verified_mbps": 480,
+  "overall_status": "PASS",
+  "total_required_checks": 15,
+  "passed_required_checks": 15,
+  "failed_checks": 0,
+  "stages": {
+    "prod_initial_boot": {
+      "status": "PASS",
+      "bNumInterfaces": 3,
+      "config_wTotalLength": 103,
+      "has_debug_interface_ff_db": false,
+      "has_debug_endpoints_02_82": false,
+      "sysfs_endpoints": [
+        "ep_01",
+        "ep_81",
+        "ep_83"
+      ],
+      "iad": [
+        {
+          "first_if": 1,
+          "if_count": 2
+        }
+      ],
+      "cdc_union": [
+        {
+          "master_if": 1,
+          "slave_if": 2
+        }
+      ],
+      "awake_ncm_ping_packets_tx": 4,
+      "awake_ncm_ping_packets_rx": 4,
+      "awake_ncm_rtt_avg_ms": 6.142
+    },
+    "prod_s2idle_wake_recovery": {
+      "status": "PASS",
+      "checks_passed": 2,
+      "display_off_suspended_probes": 409,
+      "wake_steady_ping_tx": 4,
+      "wake_steady_ping_rx": 4,
+      "wake_steady_rtt_avg_ms": 4.27
+    },
+    "prod_physical_usb_replug": {
+      "status": "PASS",
+      "checks_passed": 4,
+      "devnum_transition": "110 -> 111",
+      "post_replug_bNumInterfaces": 3,
+      "post_replug_wTotalLength": 103,
+      "post_replug_has_debug_interface": false,
+      "post_replug_has_debug_endpoints": false,
+      "post_replug_ncm_probes_to_first_ok": 1,
+      "post_replug_steady_ping_tx": 4,
+      "post_replug_steady_ping_rx": 4,
+      "post_replug_steady_rtt_avg_ms": 4.237
+    },
+    "post_prod_android_b_integrity": {
+      "status": "PASS",
+      "checks_passed": 1,
+      "active_slot": "_b",
+      "verified_partitions": [
+        "boot_b",
+        "init_boot_b",
+        "vendor_boot_b",
+        "dtbo_b",
+        "vbmeta_b"
+      ],
+      "hashes_identical": true,
+      "root_container_intact": true
+    },
+    "verify_strict_coexistence_and_s2idle": {
+      "status": "PASS",
+      "checks_passed": 8,
+      "bNumInterfaces": 4,
+      "config_wTotalLength": 126,
+      "dwc3_dalepena_hex": "0xbf",
+      "tdbg_ping_reply": "PONGverify-live",
+      "tdbg_status_ok": true,
+      "awake_ncm_ping_tx": 4,
+      "awake_ncm_ping_rx": 4,
+      "awake_ncm_rtt_avg_ms": 4.148,
+      "concurrent_prf1_pulls_completed": 21,
+      "concurrent_prf1_all_valid": true,
+      "concurrent_prf1_bytes_per_pull": 68800,
+      "concurrent_prf1_events_per_pull": 2148,
+      "concurrent_prf1_dropped_events": 0,
+      "concurrent_icmp_pings_tx": 56,
+      "concurrent_icmp_pings_rx": 56,
+      "concurrent_direct_pull_overlaps": 16,
+      "concurrent_max_single_overlap_ms": 8.354,
+      "s2idle_sleep_klog": "[tb376fc-usb][s2idle] sleep st=3 poll=500ms ncm_gate=1 n=1",
+      "s2idle_gated_ping_loss_pct": 100,
+      "s2idle_wake_klog": "[tb376fc-usb][s2idle] wake st=0 poll=1ms ncm_gate=0 n=1",
+      "s2idle_wake_first_recovery_from_klog_ms": 184.81,
+      "s2idle_wake_steady_ping_tx": 4,
+      "s2idle_wake_steady_ping_rx": 4,
+      "s2idle_wake_steady_rtt_avg_ms": 4.529,
+      "tdbg_cmd_reboot_to_android_ok": true,
+      "pre_and_post_android_b_hashes_identical": true,
+      "pre_and_post_root_container_intact": true
+    }
+  },
+  "tested_pre_externalization_prod_boot_img_sha256": "9d22286047640813174185a6b72ded698114357e50a74fcb4caf68531579c60a",
+  "externalization_provenance_note": "Live 15/15 USB acceptance executed prior to open-source history rewrite externalizing aw882xx_acf.bin and qsh_sensor_registry.bin into --firmware-dir and rebuilding clean uefi-tb376fc SEC/DXE artifacts; zero DWC3, CDC-NCM, TDBG, PRF1, or S2Idle driver lines changed."
+}

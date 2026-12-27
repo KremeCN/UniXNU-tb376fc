@@ -1,0 +1,807 @@
+{
+  "report_id": "tb376fc-host-verification-88-targets",
+  "source_revision": "b927e5fcf6a76b001e3c57ec86f9cea8866d28dc",
+  "command": "python3 -B tools/test.py",
+  "overall_status": "PASS",
+  "targets_total": 88,
+  "targets_passed": 88,
+  "targets_failed": 0,
+  "subsystems": {
+    "audio": {
+      "passed": 2,
+      "suites": [
+        "test_audio",
+        "test_mic_tx"
+      ]
+    },
+    "camera": {
+      "passed": 3,
+      "suites": [
+        "check_camera_metallib",
+        "test_camera_kernel",
+        "test_camera_ext"
+      ]
+    },
+    "common": {
+      "passed": 7,
+      "suites": [
+        "test_analyze_perf_trace",
+        "test_perf_trace",
+        "test_qcom_ipc_smmu",
+        "test_warm_ls_stamp",
+        "test_ui_identity_and_ext_disp",
+        "test_psci_deep_idle",
+        "test_native_swap_guard"
+      ]
+    },
+    "connectivity/bt": {
+      "passed": 5,
+      "suites": [
+        "test_bt_audio_sco",
+        "test_bt_hci_bridge",
+        "test_bt_uart_nvm",
+        "test_bt_prodid_gate",
+        "test_bt_hid"
+      ]
+    },
+    "connectivity/sdcard": {
+      "passed": 1,
+      "suites": [
+        "test_sdcard"
+      ]
+    },
+    "connectivity/usb": {
+      "passed": 4,
+      "suites": [
+        "test_usb_vbus_c11",
+        "test_usb_vbus",
+        "test_usb_otg",
+        "test_usb_net_dbg"
+      ]
+    },
+    "connectivity/wifi": {
+      "passed": 6,
+      "suites": [
+        "test_wifi_ps_c11",
+        "test_wifi_ps",
+        "test_wifi_apple80211",
+        "test_wifi_c11",
+        "test_wifi_core",
+        "test_wifi_connect"
+      ]
+    },
+    "display/dp": {
+      "passed": 2,
+      "suites": [
+        "test_dp_ext",
+        "test_usb_dp"
+      ]
+    },
+    "display/dpu": {
+      "passed": 7,
+      "suites": [
+        "test_dpu_scaler",
+        "test_dpu_pacing",
+        "test_dpu_pcc",
+        "test_disp_ulps",
+        "test_promotion",
+        "test_bl_wake_ramp",
+        "test_dpu_llcc"
+      ]
+    },
+    "gpu": {
+      "passed": 15,
+      "suites": [
+        "test_gpu_ifpc",
+        "test_gpu_ptpool",
+        "test_gpu_pool",
+        "test_gpu_thermal_gov",
+        "test_gpu_coherence",
+        "test_gpu_guard",
+        "test_gpu_scheduler",
+        "test_gpu_metal_addon",
+        "test_metal_perf_trace",
+        "test_backdrop_opt",
+        "test_metal_hot_path",
+        "test_gpu_gmem_policy",
+        "test_turnip_cc_opt",
+        "test_turnip_exact_height",
+        "test_tu_tiling_cache"
+      ]
+    },
+    "headers": {
+      "passed": 11,
+      "suites": [
+        "headers_shared_abi_c11",
+        "headers_shared_abi_cxx17",
+        "headers_perf_trace_c11",
+        "headers_perf_trace_cxx17",
+        "headers_dpu_scaler_c11",
+        "headers_ufs_storage_c11",
+        "headers_audio_host_stub",
+        "headers_display_dp_c11",
+        "headers_camera_c11",
+        "headers_sensors_input_c11",
+        "headers_vpu_vt_c11"
+      ]
+    },
+    "hygiene": {
+      "passed": 3,
+      "suites": [
+        "check_hygiene",
+        "test_check_hygiene",
+        "test_ext_disp_pack_guard"
+      ]
+    },
+    "input": {
+      "passed": 5,
+      "suites": [
+        "test_multitouch",
+        "test_tap_wake",
+        "test_stylus",
+        "test_tddi_lpwg",
+        "test_spmi_keys"
+      ]
+    },
+    "power": {
+      "passed": 4,
+      "suites": [
+        "test_smart_battery",
+        "test_backlight",
+        "test_epss_smooth",
+        "test_vpu"
+      ]
+    },
+    "sensors": {
+      "passed": 3,
+      "suites": [
+        "test_imu",
+        "test_als_color",
+        "test_sensors_peripherals"
+      ]
+    },
+    "storage": {
+      "passed": 2,
+      "suites": [
+        "test_ufs_storage",
+        "test_nvram_cow_persist"
+      ]
+    },
+    "tools": {
+      "passed": 6,
+      "suites": [
+        "test_pack_and_codesign",
+        "test_build_rust_bridge",
+        "test_prepare_app_cryptex_addon",
+        "test_compare_ab_runs",
+        "test_usb_perf_client",
+        "test_perf_tools"
+      ]
+    },
+    "video": {
+      "passed": 2,
+      "suites": [
+        "test_vpu_vt",
+        "test_vpu_vt_pack"
+      ]
+    }
+  },
+  "results": [
+    {
+      "subsystem": "hygiene",
+      "suite": "check_hygiene",
+      "status": "PASS",
+      "time_s": 14.67,
+      "summary": "PASS: 423 file(s) scanned, 0 hygiene violations."
+    },
+    {
+      "subsystem": "hygiene",
+      "suite": "test_check_hygiene",
+      "status": "PASS",
+      "time_s": 14.73,
+      "summary": "OK"
+    },
+    {
+      "subsystem": "hygiene",
+      "suite": "test_ext_disp_pack_guard",
+      "status": "PASS",
+      "time_s": 0.1,
+      "summary": "OK"
+    },
+    {
+      "subsystem": "tools",
+      "suite": "test_pack_and_codesign",
+      "status": "PASS",
+      "time_s": 0.3,
+      "summary": "OK"
+    },
+    {
+      "subsystem": "tools",
+      "suite": "test_build_rust_bridge",
+      "status": "PASS",
+      "time_s": 0.05,
+      "summary": "PASS: build_rust_bridge.py --self-test (lock_pkgs=39, m2v_patches=4, am_patches=22, pac_syms"
+    },
+    {
+      "subsystem": "tools",
+      "suite": "test_prepare_app_cryptex_addon",
+      "status": "PASS",
+      "time_s": 0.05,
+      "summary": "PASS: prepare_app_cryptex_addon.py --self-test (IM4P v2, Mach-O CDHash, CAML rewrite, NGPUAD"
+    },
+    {
+      "subsystem": "camera",
+      "suite": "check_camera_metallib",
+      "status": "PASS",
+      "time_s": 0.12,
+      "summary": "PASS: Tb376fcCameraIspMetallibData.h: MTLB v2.8 + canonical IR equivalent (28514 B, host LLV"
+    },
+    {
+      "subsystem": "common",
+      "suite": "test_analyze_perf_trace",
+      "status": "PASS",
+      "time_s": 0.09,
+      "summary": "PASS: analyze_perf_trace --self-test (frames=62, idle_excluded=2.51s, stalls=8, perfetto_eve"
+    },
+    {
+      "subsystem": "tools",
+      "suite": "test_compare_ab_runs",
+      "status": "PASS",
+      "time_s": 0.22,
+      "summary": "[PASS] compare_ab_runs.py --self-test: 3x A/B/C/D/E aggregation, median/mean/min-max spread,"
+    },
+    {
+      "subsystem": "tools",
+      "suite": "test_usb_perf_client",
+      "status": "PASS",
+      "time_s": 0.11,
+      "summary": "[PASS] usb_perf_client.py --self-test: 13/13 checks passed (TDBG codec/CRC, 0x81/0x82/0x86/0"
+    },
+    {
+      "subsystem": "tools",
+      "suite": "test_perf_tools",
+      "status": "PASS",
+      "time_s": 0.26,
+      "summary": "OK"
+    },
+    {
+      "subsystem": "headers",
+      "suite": "headers_shared_abi_c11",
+      "status": "PASS",
+      "time_s": 0.01,
+      "summary": "syntax clean"
+    },
+    {
+      "subsystem": "headers",
+      "suite": "headers_shared_abi_cxx17",
+      "status": "PASS",
+      "time_s": 0.02,
+      "summary": "syntax clean"
+    },
+    {
+      "subsystem": "headers",
+      "suite": "headers_perf_trace_c11",
+      "status": "PASS",
+      "time_s": 0.01,
+      "summary": "syntax clean"
+    },
+    {
+      "subsystem": "headers",
+      "suite": "headers_perf_trace_cxx17",
+      "status": "PASS",
+      "time_s": 0.02,
+      "summary": "syntax clean"
+    },
+    {
+      "subsystem": "headers",
+      "suite": "headers_dpu_scaler_c11",
+      "status": "PASS",
+      "time_s": 0.02,
+      "summary": "syntax clean"
+    },
+    {
+      "subsystem": "headers",
+      "suite": "headers_ufs_storage_c11",
+      "status": "PASS",
+      "time_s": 0.03,
+      "summary": "syntax clean"
+    },
+    {
+      "subsystem": "headers",
+      "suite": "headers_audio_host_stub",
+      "status": "PASS",
+      "time_s": 0.03,
+      "summary": "syntax clean"
+    },
+    {
+      "subsystem": "headers",
+      "suite": "headers_display_dp_c11",
+      "status": "PASS",
+      "time_s": 0.04,
+      "summary": "syntax clean"
+    },
+    {
+      "subsystem": "headers",
+      "suite": "headers_camera_c11",
+      "status": "PASS",
+      "time_s": 0.02,
+      "summary": "syntax clean"
+    },
+    {
+      "subsystem": "headers",
+      "suite": "headers_sensors_input_c11",
+      "status": "PASS",
+      "time_s": 0.02,
+      "summary": "syntax clean"
+    },
+    {
+      "subsystem": "headers",
+      "suite": "headers_vpu_vt_c11",
+      "status": "PASS",
+      "time_s": 0.02,
+      "summary": "syntax clean"
+    },
+    {
+      "subsystem": "common",
+      "suite": "test_perf_trace",
+      "status": "PASS",
+      "time_s": 1.1,
+      "summary": "SUMMARY: 8/8 tests passed (0 failures)"
+    },
+    {
+      "subsystem": "common",
+      "suite": "test_qcom_ipc_smmu",
+      "status": "PASS",
+      "time_s": 2.18,
+      "summary": "PASS: 23/23 Tb376fcQcomIpcSmmu SMMU, IPCC, GLINK, SMEM, PAS, RPMh, ABI & EPSS tests"
+    },
+    {
+      "subsystem": "common",
+      "suite": "test_warm_ls_stamp",
+      "status": "PASS",
+      "time_s": 0.28,
+      "summary": "PASS: warm_ls guarded manifest stamp, apps-onevol VFS invariants, MG pre-copyinstr gate & FS"
+    },
+    {
+      "subsystem": "common",
+      "suite": "test_ui_identity_and_ext_disp",
+      "status": "PASS",
+      "time_s": 0.22,
+      "summary": "test_ui_identity_and_ext_disp: ALL PASS"
+    },
+    {
+      "subsystem": "common",
+      "suite": "test_psci_deep_idle",
+      "status": "PASS",
+      "time_s": 0.46,
+      "summary": "PASS: test_psci_deep_idle (def-ipi opt-in default=0, user-idle slop 128/0, unclamped deadlin"
+    },
+    {
+      "subsystem": "common",
+      "suite": "test_native_swap_guard",
+      "status": "PASS",
+      "time_s": 0.12,
+      "summary": "PASS: test_native_swap_guard (lazy init, failed-create cooldown Jetsam+breather, recovery &"
+    },
+    {
+      "subsystem": "audio",
+      "suite": "test_audio",
+      "status": "PASS",
+      "time_s": 3.98,
+      "summary": "[tb376fc-audio-test] PASS: 19/19 suites (1469252 assertions) \u2014 AUD-SLEEP-01, AUD-RAMP-01, AU"
+    },
+    {
+      "subsystem": "audio",
+      "suite": "test_mic_tx",
+      "status": "PASS",
+      "time_s": 2.36,
+      "summary": "PASS [test_mic_tx]: 9/9 suites PASS (WCD939x/SWR2/VA-TX + 0 speaker touches, GPR/SPF TX CODE"
+    },
+    {
+      "subsystem": "power",
+      "suite": "test_smart_battery",
+      "status": "PASS",
+      "time_s": 1.74,
+      "summary": "PASS [test_smart_battery]: 14/14 suites (847 assertions) PASS \u2014 RO allowlist, SPMI/QBG parit"
+    },
+    {
+      "subsystem": "power",
+      "suite": "test_backlight",
+      "status": "PASS",
+      "time_s": 0.9,
+      "summary": "PASS [test_backlight]: 5/5 suites (PMK8550 SPMI Ripple-Safe RTC, NT36536 Dual-DSI 12-bit DCS"
+    },
+    {
+      "subsystem": "power",
+      "suite": "test_epss_smooth",
+      "status": "PASS",
+      "time_s": 0.88,
+      "summary": "PASS: all 9 Tb376fcEpssSmooth suites succeeded"
+    },
+    {
+      "subsystem": "power",
+      "suite": "test_vpu",
+      "status": "PASS",
+      "time_s": 4.62,
+      "summary": "PASS [test_vpu]: 19/19 suites PASS (unclocked barrier, real vpu30_2v.mbn PAS ELF, SMMU 0x194"
+    },
+    {
+      "subsystem": "video",
+      "suite": "test_vpu_vt",
+      "status": "PASS",
+      "time_s": 3.13,
+      "summary": "PASS [test_vpu_vt]: 17/17 suites PASS (H.264/HEVC lifecycle, 64KiB OOB, SPS/PPS/VPS 10-bit/4"
+    },
+    {
+      "subsystem": "video",
+      "suite": "test_vpu_vt_pack",
+      "status": "PASS",
+      "time_s": 0.1,
+      "summary": "OK"
+    },
+    {
+      "subsystem": "storage",
+      "suite": "test_ufs_storage",
+      "status": "PASS",
+      "time_s": 6.35,
+      "summary": "[tb376fc-ufs-test] PASS: 10/10 suites (4833225 assertions) \u2014 QD=8 TaskTag==hwSlot, 128B UTRD"
+    },
+    {
+      "subsystem": "storage",
+      "suite": "test_nvram_cow_persist",
+      "status": "PASS",
+      "time_s": 0.97,
+      "summary": "[tb376fc-storage-reg-test] PASS: 4/4 suites (72 assertions) \u2014 persist 0Hz S2Idle / 0% post-r"
+    },
+    {
+      "subsystem": "connectivity/wifi",
+      "suite": "test_wifi_ps_c11",
+      "status": "PASS",
+      "time_s": 0.48,
+      "summary": "[test_wifi_ps_c11] PASS: freestanding ISO C11 -pedantic verified"
+    },
+    {
+      "subsystem": "connectivity/wifi",
+      "suite": "test_wifi_ps",
+      "status": "PASS",
+      "time_s": 1.78,
+      "summary": "[test_wifi_ps] PASS: all 18 suites (bootargs, isAsleep, WMI 0x9001/0x9002/0x29003/0x5021/0xb"
+    },
+    {
+      "subsystem": "connectivity/wifi",
+      "suite": "test_wifi_apple80211",
+      "status": "PASS",
+      "time_s": 0.73,
+      "summary": "PASS [test_wifi_apple80211]: WIFI APPLE80211 UNIT TESTS PASSED (logs=21)"
+    },
+    {
+      "subsystem": "connectivity/wifi",
+      "suite": "test_wifi_c11",
+      "status": "PASS",
+      "time_s": 0.16,
+      "summary": "PASS [test_wifi_c11]: pure C11 ABI & fail-closed guards verified"
+    },
+    {
+      "subsystem": "connectivity/wifi",
+      "suite": "test_wifi_core",
+      "status": "PASS",
+      "time_s": 2.24,
+      "summary": "PASS [test_wifi_core]: QMI/PAS + CE/HTC/WMI/802.11 Scan + WPA2/WPA3-SAE + PAS hole exclusion"
+    },
+    {
+      "subsystem": "connectivity/wifi",
+      "suite": "test_wifi_connect",
+      "status": "PASS",
+      "time_s": 0.66,
+      "summary": "PASS [test_wifi_connect]: WIFI CONNECT UNIT TESTS PASSED"
+    },
+    {
+      "subsystem": "connectivity/bt",
+      "suite": "test_bt_audio_sco",
+      "status": "PASS",
+      "time_s": 4.86,
+      "summary": "PASS [test_bt_audio_sco]: BT AUDIO + SCO + BLE HOGP UNIT TESTS PASSED"
+    },
+    {
+      "subsystem": "connectivity/bt",
+      "suite": "test_bt_hci_bridge",
+      "status": "PASS",
+      "time_s": 3.56,
+      "summary": "PASS [test_bt_hci_bridge]: BT HCI BRIDGE UNIT TESTS PASSED (logs=736 diag=11)"
+    },
+    {
+      "subsystem": "connectivity/bt",
+      "suite": "test_bt_uart_nvm",
+      "status": "PASS",
+      "time_s": 1.1,
+      "summary": "PASS [test_bt_uart_nvm]: ASYNC BT UART/NVM + DRV2 RPMH UNIT TESTS PASSED (12/12)"
+    },
+    {
+      "subsystem": "connectivity/bt",
+      "suite": "test_bt_prodid_gate",
+      "status": "PASS",
+      "time_s": 0.18,
+      "summary": "PASS [test_bt_prodid_gate]: BT PRODUCT-ID ISOLATION UNIT TESTS PASSED"
+    },
+    {
+      "subsystem": "connectivity/bt",
+      "suite": "test_bt_hid",
+      "status": "PASS",
+      "time_s": 2.49,
+      "summary": "PASS [test_bt_hid]: BT HID UNIT TESTS PASSED (ASan+UBSan clean)"
+    },
+    {
+      "subsystem": "connectivity/usb",
+      "suite": "test_usb_vbus_c11",
+      "status": "PASS",
+      "time_s": 0.19,
+      "summary": "[test_usb_vbus_c11] PASS: strict ISO C11 -pedantic verified (gate, masks, firewall, 2-sample"
+    },
+    {
+      "subsystem": "connectivity/usb",
+      "suite": "test_usb_vbus",
+      "status": "PASS",
+      "time_s": 1.65,
+      "summary": "[test_usb_vbus] PASS: 1264/1264 checks (gate, 2-sample debounce, masks, firewall, 10x replug"
+    },
+    {
+      "subsystem": "connectivity/usb",
+      "suite": "test_usb_otg",
+      "status": "PASS",
+      "time_s": 3.32,
+      "summary": "[ALL PASS] test_usb_otg complete (8794 assertions, 0 failures)"
+    },
+    {
+      "subsystem": "connectivity/usb",
+      "suite": "test_usb_net_dbg",
+      "status": "PASS",
+      "time_s": 3.36,
+      "summary": "SUMMARY: 17/17 tests passed (0 failures)"
+    },
+    {
+      "subsystem": "connectivity/sdcard",
+      "suite": "test_sdcard",
+      "status": "PASS",
+      "time_s": 1.68,
+      "summary": "PASS [test_sdcard]: 9/9 suites (323 assertions) PASS"
+    },
+    {
+      "subsystem": "display/dpu",
+      "suite": "test_dpu_scaler",
+      "status": "PASS",
+      "time_s": 0.98,
+      "summary": "[test_dpu_scaler] PASS 4/4 suites (mode1=2560x1600 step=0x00176105 req=0x06400500 | mode2=28"
+    },
+    {
+      "subsystem": "display/dpu",
+      "suite": "test_dpu_pacing",
+      "status": "PASS",
+      "time_s": 0.42,
+      "summary": "PASS [test_dpu_pacing]: 11/11 suites (1464 checks, ASan+UBSan clean)"
+    },
+    {
+      "subsystem": "display/dpu",
+      "suite": "test_dpu_pcc",
+      "status": "PASS",
+      "time_s": 0.45,
+      "summary": "PASS [test_dpu_pcc]: linear pipeline (UCSC_IGC+PCC+GC_HPM) all assertions passed!"
+    },
+    {
+      "subsystem": "display/dpu",
+      "suite": "test_disp_ulps",
+      "status": "PASS",
+      "time_s": 1.09,
+      "summary": "PASS [test_disp_ulps]: 6/6 suites (52942 checks, ASan+UBSan clean)"
+    },
+    {
+      "subsystem": "display/dpu",
+      "suite": "test_promotion",
+      "status": "PASS",
+      "time_s": 0.83,
+      "summary": "PASS [test_promotion]: 20/20 Adaptive ProMotion + VBlank Guard + 2-Stage Latch + RPMh + FBCA"
+    },
+    {
+      "subsystem": "display/dpu",
+      "suite": "test_bl_wake_ramp",
+      "status": "PASS",
+      "time_s": 0.44,
+      "summary": "PASS [test_bl_wake_ramp]: 4/4 suites (84 checks, ASan+UBSan clean)"
+    },
+    {
+      "subsystem": "display/dpu",
+      "suite": "test_dpu_llcc",
+      "status": "PASS",
+      "time_s": 0.18,
+      "summary": "[test_dpu_llcc] PASS 4/4 suites (leaf_nc=0x600000000006c7 leaf_wbwa=0x600000000007c3 vbif_st"
+    },
+    {
+      "subsystem": "display/dp",
+      "suite": "test_dp_ext",
+      "status": "PASS",
+      "time_s": 7.38,
+      "summary": "PASS [test_dp_ext]: 15/15 suites (462321 assertions, 0 failures)"
+    },
+    {
+      "subsystem": "display/dp",
+      "suite": "test_usb_dp",
+      "status": "PASS",
+      "time_s": 8.84,
+      "summary": "PASS [test_usb_dp]: 12/12 suites (33797 assertions, 0 failures) PASS"
+    },
+    {
+      "subsystem": "camera",
+      "suite": "test_camera_kernel",
+      "status": "PASS",
+      "time_s": 10.89,
+      "summary": "PASS [test_camera_kernel]: 11/11 suites (1301 assertions) PASS"
+    },
+    {
+      "subsystem": "camera",
+      "suite": "test_camera_ext",
+      "status": "PASS",
+      "time_s": 9.29,
+      "summary": "PASS [test_camera_ext] checks=776568 all 28 suites green (ASan+UBSan)"
+    },
+    {
+      "subsystem": "gpu",
+      "suite": "test_gpu_ifpc",
+      "status": "PASS",
+      "time_s": 3.18,
+      "summary": "PASS: Adreno 825 GPU IFPC (modes 0/1/2A/2B Non-IFPC CX Slumber + Warm-Wake No-SECVID-TSB/HFI"
+    },
+    {
+      "subsystem": "gpu",
+      "suite": "test_gpu_ptpool",
+      "status": "PASS",
+      "time_s": 1.23,
+      "summary": "PASS: ptPool 50000 cycles cum=61.57GiB peakUsed=156/8192 peakBump=156 reclaimed=58336 reused"
+    },
+    {
+      "subsystem": "gpu",
+      "suite": "test_gpu_pool",
+      "status": "PASS",
+      "time_s": 1.04,
+      "summary": "PASS: NativeAdrenoPool 100% Zero-Init (cold+warm+same-PID+cross-PID+bg-scrub+200x stress) bg"
+    },
+    {
+      "subsystem": "gpu",
+      "suite": "test_gpu_thermal_gov",
+      "status": "PASS",
+      "time_s": 0.61,
+      "summary": "PASS: EPSS Thermal Governor + EPSS LUT + TSENS v2.8.0 + GPU OPP 8->7->6->5->3 Stair-Step ASa"
+    },
+    {
+      "subsystem": "gpu",
+      "suite": "test_gpu_coherence",
+      "status": "PASS",
+      "time_s": 0.38,
+      "summary": "PASS: KMD Coherence(32-case) + RangeAlign + pmap_batch WIMG + Graveyard/Overflow + MemoryPre"
+    },
+    {
+      "subsystem": "gpu",
+      "suite": "test_gpu_guard",
+      "status": "PASS",
+      "time_s": 0.41,
+      "summary": "PASS: KMD Guard (64 disjoint VA windows, UCHE_TRAP skip, cross-slot/iova0 reject, fault-reco"
+    },
+    {
+      "subsystem": "gpu",
+      "suite": "test_gpu_scheduler",
+      "status": "PASS",
+      "time_s": 5.0,
+      "summary": "PASS: Adreno 825 KMD SW Priority Scheduler (wrap-safe 32b fences, Metal prio/role classifica"
+    },
+    {
+      "subsystem": "gpu",
+      "suite": "test_gpu_metal_addon",
+      "status": "PASS",
+      "time_s": 4.59,
+      "summary": "PASS: 25/25 upstream GPU addon host ASan+UBSan suites verified."
+    },
+    {
+      "subsystem": "gpu",
+      "suite": "test_metal_perf_trace",
+      "status": "PASS",
+      "time_s": 0.95,
+      "summary": "test_metal_perf_trace: PASS (13 suites, CB-level sampling + Lean pause/reprobe + per-CB Enco"
+    },
+    {
+      "subsystem": "gpu",
+      "suite": "test_backdrop_opt",
+      "status": "PASS",
+      "time_s": 0.86,
+      "summary": "PASS: test_backdrop_opt (8 suites, 1368 checks)"
+    },
+    {
+      "subsystem": "gpu",
+      "suite": "test_metal_hot_path",
+      "status": "PASS",
+      "time_s": 6.59,
+      "summary": "test_metal_hot_path: PASS (42205 checks across 21 suites)"
+    },
+    {
+      "subsystem": "gpu",
+      "suite": "test_gpu_gmem_policy",
+      "status": "PASS",
+      "time_s": 0.37,
+      "summary": "PASS: 11/11 Turnip Adreno 825 GMEM NoBin policy, CCU/reap, FP16/vec-frag-out/BO tuning & Sto"
+    },
+    {
+      "subsystem": "gpu",
+      "suite": "test_turnip_cc_opt",
+      "status": "PASS",
+      "time_s": 2.16,
+      "summary": "[PASS] test_turnip_cc_opt: all 16 suites passed (stat_count=12)"
+    },
+    {
+      "subsystem": "gpu",
+      "suite": "test_turnip_exact_height",
+      "status": "PASS",
+      "time_s": 0.95,
+      "summary": "PASS: 11/11 Turnip exact-height linear RT, 2-scanline bottom-strip split, A825 CCU/wide-tile"
+    },
+    {
+      "subsystem": "gpu",
+      "suite": "test_tu_tiling_cache",
+      "status": "PASS",
+      "time_s": 1.11,
+      "summary": "PASS: 6/6 Turnip 0011 deferred tiling, fb pool, MRT/ZS/LRZ elision & batch reuse suites veri"
+    },
+    {
+      "subsystem": "sensors",
+      "suite": "test_imu",
+      "status": "PASS",
+      "time_s": 3.3,
+      "summary": "PASS [test_imu] 13/13 suites passed!"
+    },
+    {
+      "subsystem": "sensors",
+      "suite": "test_als_color",
+      "status": "PASS",
+      "time_s": 0.58,
+      "summary": "PASS [test_als_color] all assertions passed!"
+    },
+    {
+      "subsystem": "sensors",
+      "suite": "test_sensors_peripherals",
+      "status": "PASS",
+      "time_s": 2.16,
+      "summary": "PASS [test_sensors_peripherals]: 12/12 suites (Hall RO, NT36536 Stylus, QSH Accel/Gyro/ALS +"
+    },
+    {
+      "subsystem": "input",
+      "suite": "test_multitouch",
+      "status": "PASS",
+      "time_s": 2.63,
+      "summary": "ALL 11 MULTI-TOUCH & BENCHMARK GESTURE SUITES PASSED!"
+    },
+    {
+      "subsystem": "input",
+      "suite": "test_tap_wake",
+      "status": "PASS",
+      "time_s": 0.51,
+      "summary": "PASS [test_tap_wake]: all 9 Tap-to-Wake, SmartCover interlock & cover-open holdoff assertion"
+    },
+    {
+      "subsystem": "input",
+      "suite": "test_stylus",
+      "status": "PASS",
+      "time_s": 1.24,
+      "summary": "PASS [test_stylus]: all 15 AP501U stylus suites passed (ASan+UBSan)!"
+    },
+    {
+      "subsystem": "input",
+      "suite": "test_tddi_lpwg",
+      "status": "PASS",
+      "time_s": 1.72,
+      "summary": "PASS [test_tddi_lpwg] 11/11 suites (bootargs/=0 bypass, {0x50,0x13}/{0x50,0x11} enc, VDDI/VE"
+    },
+    {
+      "subsystem": "input",
+      "suite": "test_spmi_keys",
+      "status": "PASS",
+      "time_s": 1.12,
+      "summary": "ALL 8 SPMI KEYS HOST TESTS PASSED"
+    }
+  ]
+}

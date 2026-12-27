@@ -14,6 +14,12 @@ external UniXNU checkout, Mesa and Metal2Vulkan checkouts, an iOS SDK, and
 user-supplied stock/device assets, it reproducibly builds a complete Android v4
 `boot.img` and userspace GPU addon.
 
+> **UniXNU Format 2 Support:** The structured porting record
+> ([porting.toml](porting.toml)) and firmware manifest
+> ([proprietary-files.txt](proprietary-files.txt)) are available for catalog
+> integration. The existing device-specific build and packaging scripts under
+> `tools/` remain the supported build path.
+
 ## Overview
 
 - **14 freestanding `arm64e` kernel driver components**:
@@ -154,6 +160,8 @@ and `--mode verify` usage.
 | `patches/` | Upstream patches for XNU, UniXNU, AdrenoMetal, Turnip, and Metal2Vulkan ([README](patches/README.md)) |
 | `tools/` | `test.py`, `check_hygiene.py`, `build.py`, `build_rust_bridge.py`, `build_gpu_addon.py`, `prepare_app_cryptex_addon.py`, `pack.py`, `abi_gen.py`, `codesign4k.py`, `retained_emit.py`, `perf/`, `boot_stub/`, `abi/`, `policies/` |
 | `tests/` | Hygiene scanner tests (`test_check_hygiene.py`), pack/codesign tests (`test_pack_and_codesign.py`), and C11 XNU helper tests |
+| `reports/` | Sanitized host test, packaging determinism, and hardware verification reports referenced by `porting.toml` |
+| `board.toml`, `porting.toml`, `proprietary-files.txt`, `AGENTS.md` | UniXNU Format 2 board metadata, structured subsystem porting record, required firmware SHA-256 manifest, and contributor/agent guide |
 
 ## External Assets & Legal Notice
 
