@@ -22,7 +22,7 @@ Verified on TB376FC (`SM8735P`, Iris 3.3 `hw=0x80120002`, Lucid Evo `VIDEO_CC_PL
 ## Build & Host Verification
 
 ```bash
-# Host ASan+UBSan video core (13 suites) + pack.py packaging & prod-guard unit tests
+# Host ASan+UBSan video core (17 suites) + pack.py packaging & prod-guard unit tests
 python3 -B tools/test.py --suite video
 
 # Cross-compile arm64e iOS decoder dylib + verify-only probe (2x bit-exact)

@@ -3,7 +3,7 @@
 This directory contains the unified freestanding UFS 4.0 (`ufshci` + QMP UFS PHY v4) storage driver for the **Lenovo Xiaoxin Pad Pro 13 (TB376FC / Qualcomm SM8735P)**:
 
 - **Verified Read-Only OS Windows (`Tb376fcUfsRoBlock.h`, `Sm8735UfsRoProbe.h`, `Tb376fcUfsTrustAnchors.inc`)**:
-  - Parses signed `SHNGEXT1` extent maps and `SHNGROOT` headers, verifies per-block SHA-256 hashes via the BSD-2-Clause-Patent `VerifiedRoot` kit (`drivers/common/verified_root.{h,c}`), and publishes verified OS/SystemOS block windows.
+  - Parses signed `SHNGEXT1` extent maps and `SHNGROOT` headers, verifies per-block SHA-256 hashes via the BSD-2-Clause-Patent `VerifiedRoot` kit (`drivers/common/verified_root.{h,c}`), and publishes verified OS/SystemOS block windows. Custom user-generated VerifiedRoot keys and extent headers can be supplied at build/pack time via `--ufs-trust-anchors /path/to/TrustAnchors.inc` (`TB376FC_UFS_TRUST_ANCHORS_OVERRIDE`) without modifying tracked source files.
 - **Hard Per-Request LBA Write-Firewall (`Tb376fcUfsFormats.h`, `Tb376fcUfsStorage.cpp`)**:
   - Structural fail-closed write allowlist restricting all UFS write commands exclusively to the authenticated `SHNGDAT1` persistent APFS Data extent map (zero writes outside bounds, protecting Android partitions).
 - **Multi-Slot Fast Read-Path & Auto-Hibern8 (`Tb376fcUfsFastRead.h`, `Tb376fcUfsStorage.cpp`)**:

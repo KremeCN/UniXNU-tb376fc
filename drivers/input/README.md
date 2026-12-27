@@ -31,7 +31,7 @@ Or invoke individual standalone suites manually (all compile with `-Wall -Wextra
 TCH=drivers/input/touch
 KEY=drivers/input/keys
 
-# 1. 10-finger Multi-Touch HID, Palm Rejection, Stylus, Benchmark Profiles & 120 Hz Deadline Pacing (10 suites)
+# 1. 10-finger Multi-Touch HID, Palm Rejection, Stylus, Benchmark Profiles & 120 Hz Deadline Pacing (11 suites)
 clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
   -I$TCH $TCH/test_multitouch.cpp -o /tmp/test_multitouch && /tmp/test_multitouch
 

@@ -1,154 +1,192 @@
 # TB376FC Hardware Support Matrix
 
-Target device: **Lenovo Xiaoxin Pad Pro 13 (TB376FC)** — Qualcomm **SM8735P**
-SoC, 13.0-inch 3504x2190 Dual-DSI LCD (144 Hz panel, 120 Hz ProMotion), 12 GiB
-LPDDR5X, UFS 4.0 storage, running **UniXNU** + iPadOS 27.0.1 (`24A446`, `arm64e`).
+Target device: **Lenovo Xiaoxin Pad Pro 13 (TB376FC)** — Qualcomm SM8735P SoC,
+13.0-inch 3504x2190 Dual-DSI LCD (144 Hz panel driven at 60/120 Hz ProMotion),
+12 GiB LPDDR5X, 256 GB UFS 4.0 storage (GPT `userdata` LBA `6419880..59293690`), running **UniXNU** with iPadOS 27.0.1
+(`24A446`, `arm64e`).
+
+## Status & Evidence Definitions
+
+### Support Status Tiers
+
+- **Working**: Primary hardware path operates reliably in regular use within
+  the documented scope.
+- **Partial**: Core path operates on hardware, while specific protocol tiers,
+  media profiles, accessory bridges, or Apple Silicon-only features remain
+  unimplemented or pending validation.
+
+### Validation Evidence Levels
+
+- **Device-verified**: Observed and verified on physical TB376FC hardware.
+- **Host-tested**: Verified by host ASan+UBSan unit tests or register-level
+  simulation, without full physical validation of that specific path.
+- **Implemented**: Present in driver or tooling code, pending dedicated
+  validation.
+- **Unsupported**: Not implemented in software or absent in hardware.
 
 ## Subsystem Support Matrix
 
-| Subsystem | SoC / Hardware Block | Driver Path | Key Capabilities | Primary Boot-Args | Host ASan+UBSan Suites | Status |
+| Subsystem | Hardware Block | Driver Path | Supported Functionality | Primary Boot-Args | Host Test Suites | Status |
 |---|---|---|---|---|---|---|
-| **GPU (KMD)** | Adreno 825 (Gen8.6.0), GMU CM3, TZ Zap (`PAS 13`), SMMU | `drivers/gpu/kmd/` | Full 3D acceleration, dependency-preserving SW priority scheduler (`Tb376fcAdreno825Scheduler`: strict FIFO/dep/surface ordering across timeout & 128-slot backpressure), batched `0x7104` userspace `PRF1` ingestion (incl. `METAL_CPU_DETAIL`, `RENDER_PASS_GPU_SPAN`, `METAL_CB_FENCE_BIND` & `SHADER_META`), continuous diag thermal watch + `EVT_THERMAL_SAMPLE` emission, LLCC scanout marker (`~98.2%` `0x7102` flush reduction), cool 120 Hz Metal DCVS + Launch-Turbo, daily `79 C` GPU thermal stair-step (`OPP 11 <= 69 C`, `OPP 10 <= 73 C`, `OPP 7..5` `74.5..77.5 C`, `OPP 3 >= 79 C`), utility-priority (`pri=20`) touch-deferred pool scrubber, GMU HFI/IFPC + Mode 2 CX slumber + 0 Hz S2Idle park, `NativeAdrenoPool` zero-init cross-PID grants, DPU scanout bridge | `tb376fc-gpu-ifpc=2`, `tb376fc-gpu-cam-pace=1` | 7 suites (`test_gpu_{ifpc,ptpool,pool,thermal_gov,coherence,guard,scheduler}`) | **Verified** |
-| **GPU (Userspace)** | Metal -> Metal2Vulkan -> Mesa Turnip (A8xx) | `drivers/gpu/metal/`, `patches/{adreno-metal,turnip,metal2vulkan}/` | `NativeAdrenoMetal` (`0001..0022`: RB0-ordered sync policy, prod Mach-trap scrub, `128`-slot/`288 MiB` RS held-import hit fast path + `unordered_map` `gHeldImports`, deferred alias-VA FFI, `@package _commandBuffer` + 512-slot inline `TbMetalOwnerTable` + inline `TbMetalSurfaceList` + batched 16-entry `TbMetalDeferredKeepBatch`, lock-free device/caller/texture caches (`TbMetalCallerClassifyCache`, `TbMetalDeviceAnswerCache`, `TbMetalTexDescCapCache`, `TbMetalSeenFormatSet`), lifetime-immutable `_tbPurgeFixed` purge-hold skip across 9 Fixed/Tied sites, 16-slot TLS encoder magazine + bitmask `_bindCache` reset, 2-slot MRU `EncodeBatch::pin()`, zero-ARC single-color fast encoder creation + direct ivar hot paths, busy-coalescing `encodeFlush()` with lock-free per-CB `TbMetalPendingBatch` cross-thread handoff, direct commit-done wakeup (`encodeWaitSubmitDone`), compositor offscreen CB encode pipelining, burst `EncodeThread` drain, lock-free cleaned-seed fast-skip, encoder hot-path dedup, Rust dependency batching, async RenderServer encoding default, rotated IOSurface, commit-time YCbCr sync & RT attachment, MSAA resolve guard, undeclared RT & dependency tracking, binary-archive miss filter, chunked `KERN_DENIED` fallback, Lock Screen & `PosterBoard` clock normalization, zero-overhead prod / opt-in `0x7104` `PRF1` trace with sticky Lean `PRFL` pause, CB-level `THREAD_EXTENDED_INFO` vs `CLOCK_UPTIME_RAW` split & 2-trap batch accounting, TLS CB-ID propagation to Turnip, default `tb376fc-disp-sync=1` 2-quanta client-server `DisplayTimings` reconciliation in `backboardd` + `SpringBoard` `CAPresentationModifierGroup` Phase-1 commit & cross-process `CARenderServer` `CA::Render::Shmem` flip synchronization [`quartzcore_linked=False`], & opt-in `tb376fc-backdrop-opt` default `0`), `metal2vulkan-runtime` (`0001..0004`: coherent WC shared-memory fallback, full-overwrite heap-alias no-split CB folding collapsing `vkCmdBufs` P95 `9 -> 3`, adjacent inter-pass `PendingBackBarriers` coalescing, recycled `RenderScratch` + boxed `DeferredRendering`/`PendingBackBarriers` keeping `NmbEncoder` at `6,736 B` below the `8 KiB` allocator cliff), Mesa Turnip (`0001..0011`: `tum=n` NoBin GMEM policy, A825 Color CCU `EIGHTH` [`1,440 KiB` usable GMEM], exact-height linear RT GMEM (`2190%4==2` `Form::InPlace` zero-OverCopy) with `3520x96` `1x23` wide horizontal-stripe tiling + 2-scanline bottom-strip split, `FD_CCU_INVALIDATE_COLOR`/WFI/native GMEM clear hardening & 1.5x linear SYSMEM RMW bandwidth weighting, fragment-shader-hash + draw-BW keyed 256-slot autotune prior table with symmetric `stride=4` & large-linear regime-shift fast-adapt breakout, lock-free 16-slot `tu_framebuffer` recycle pool + 16-entry per-CB `tb_tiling_cache`, dirty-MRT & color-only LRZ/ZS elision (`-11.5..-21.2%` CS dwords), lazy `patchpoints_ctx` & dynamic/legacy input-attachment draw states, `StoreDontCare`, `TILE6_3+UBWC 5.0`, fragment FP16 `sam.f16`/promoted `Fma` + vector fragment-output lowering, ABI-locked UCHE dirty tracking, A8xx WFI/CCU-clean elision, GMEM-NoBin clear-only tile fast path, single-reap monotonic FIFO fence pruning, mode-aware BO cache, batched per-CB `RENDER_PASS_STATS` + opt-in 19.2 MHz HW `RENDER_PASS_GPU_SPAN` V2 + post-submit causal `EVT_METAL_CB_FENCE_BIND` & static IR3 `EVT_SHADER_META`), `raw_blr=0`, 4K signed | *(loaded via NGPUADD2 + TrustCache; `tum=n`)* | 8 suites (`test_gpu_metal_addon` [25 suites], `test_gpu_gmem_policy` [11 suites], `test_metal_perf_trace`, `test_metal_hot_path`, `test_backdrop_opt`, `test_turnip_cc_opt` [16 suites], `test_turnip_exact_height` [11 suites], `test_tu_tiling_cache` [6 suites]) | **Verified** |
-| **Internal Display** | Qualcomm DPU 12.0.3, Dual-DSI NT36536 (3504x2190) | `drivers/display/dpu/` | 60/120 Hz adaptive ProMotion with post-latch ramp step + lock-free finger-down touch/stylus boost wakeup, blur-safe per-surface pacing (`tb376fc-dpu-early=1` default) paired with fail-closed `shown_surf`-IOVA-aware KMD VBlank latch guard (`tb376fc_a825_set_dpu_latch_pending`: zero-wait 120 Hz pipelining for 3rd-buffer/offscreen submits, prevents zero-copy in-place linear RT front-buffer overwrites), `IOMobileFramebuffer` `doSwapInfoNotify` VBlank presentation feedback (`tb376fc-disp-sync=1` default), hardware-scanline 2-stage latch timer with XNU `>>3` timer-slop pre-compensation & `INTF1_FRAME_COUNT` rollover guard (`0.00%` `>= 80`-line overshoots), VBlank underrun guard, opt-in hardware QSEED4 (`rev 0x3004`) split-LM internal render scaling (`tb376fc-dpu-scale=0/1/2`: `0` native `3504x2190` default, `1` `2560x1600`, `2` `2880x1800`, 0 steady-state MMIO writes + ULPS wake recovery), Dual-DSI ULPS sleep/wake, linear color (`UCSC_IGC+PCC+GC_HPM`), coherent NC/OSH scanout notification (`tb376fc-dpu-llcc=0` default, `1|2` opt-in), backlight soft-ramp | `vsync=120`, `fb-bgra=1`, `tb376fc-dfps=120`, `tb376fc-promotion=1` *(opt: `tb376fc-dpu-early`, `tb376fc-dpu-latch-guard`, `tb376fc-disp-sync`, `tb376fc-dpu-llcc`, `tb376fc-dpu-scale=0/1/2`)* | 7 suites (`test_{dpu_pacing,dpu_pcc,disp_ulps,promotion,bl_wake_ramp,dpu_llcc,dpu_scaler}`) | **Verified** |
-| **External Display & DP Audio** | QMP v420 Combo PHY, 4 nm DP PLL, DPU `INTF_0`, ADSP SPF `0x2005` | `drivers/display/dp/` | USB-C DP Alt-Mode (AUX/EDID CTA-861 + DisplayID parsing, HBR3..RBR link training, dual-LM clock scaling, external DP LLCC scanout parity under `tb376fc-dpu-llcc=1`, deduplicated hot-unplug disconnect signaling, up to 3840x2160@60 live-verified external `dispext0` scanout + offline-verified gated high-refresh override `tb376fc-dp-max-hz` defaulting to 60 Hz until live-verified, `Transport="DP"` + EDID `LegacyManufacturerID`, safe mode-switch/hotplug quiesce & 0 Hz S2Idle PM park; native iPadOS 27 Settings `Displays` card unlocked via default `tb376fc-ui-identity=0x01` `/product` DT caps — note iPadOS 27 requires an attached hardware mouse/trackpad + keyboard to switch active scanout from mirror to extended), `sde_dp` Audio SDP + `IOAudio2Device` (`'thun'`) volume control | `tb376fc-dp=3`, `tb376fc-dp-pm=1`, `tb376fc-dp-audio=2`, `tb376fc-dp-aud-ladder=1` *(opt: `tb376fc-dp-max-hz`)* | 3 suites (`test_dp_ext`, `test_usb_dp`, `test_ui_identity_and_ext_disp`) | **Verified** *(high-Hz offline)* |
-| **Camera (Rear & Front)** | Spectra CAMSS (CSIPHY/CSI/IFE/CCI), OV13B10 + GT9772 VCM & front sensor | `drivers/camera/{kernel,extension,h6isp-shim}/` | Live dual-sensor capture (rear **4K `3840x2160`** + 1080p, front `1632x1224`), GT9772 VCM continuous autofocus (CAF), **12x faster** Adreno 825 Metal GPU ISP demosaic for both `420v` & `420f` (0-LSB parity + BT.709 color metadata + safe DMA snapshot), OOM-safe live format-switch pool rollback, `Camera.app` + FaceTime + Code Scanner switching, JPEG photo + H.264 `.mov` recording, `UVCAssistant` CMIO extension + `H6ISP.mediacapture`, clean `0 mW` S2Idle sleep-park (`kIOReturnAborted`) | `tb376fc-cam=7` | 3 targets (`test_camera_kernel` [11 suites], `test_camera_ext` [28 suites], `check_camera_metallib`) | **Verified** |
-| **Speakers & Microphones** | ADSP (`PAS 36`/`1`), AudioReach SPF/GPR, 4x AW88461 SmartPA, WCD939x (`swr2`) | `drivers/audio/` | Quad-speaker 4-channel IMU orientation matrix, ACF factory calibration, pure-integer DSP limiter & PLL, silent-default boot, hardware mute gate, partial Phase-1 AW88461 `PWDN` rollback, idle safety-net SPF quiesce, dual-mic TX capture with dedicated Audio RPMh stream hold | `tb376fc-audio=1`, `tb376fc-mic=1`, `tb376fc-audio-delay-ms=8500` | 2 suites (`test_audio` [19 suites], `test_mic_tx` [9 suites]) | **Verified** |
-| **Wi-Fi 7** | Qualcomm WCN7750 (WPSS `PAS`, QMI/CE/HTC/WMI) | `drivers/connectivity/wifi/` | 2.4/5/6 GHz scan, WPA2/WPA3 association, Settings integration, progressive background scan pacer, unassociated periodic BG RF rescan `180 s` TTL + immediate unexpected-disconnect TTL bypass + `5 s` active-touch deferral (interactive scans immediate), S2Idle WoW/sleep defer (`0` rescans across 3 live S2Idle cycles) | `tb376fc-wifi=2`, `tb376fc-wifi-settings=1`, `tb376fc-wifi-ps=3` | 6 suites (`test_wifi_{ps,ps_c11,apple80211,c11,core,connect}`) | **Verified** |
-| **Bluetooth & BLE** | Qualcomm WCN7750 BT UART/QCA NVM/TLV | `drivers/connectivity/bt/` | HCI bridge, Skywalk transport, BT Settings, hardened BLE HOGP HID, SMP/ACL & audio SCO/mSBC, active-pen BLE button/gesture snoop | `tb376fc-bt=1`, `tb376fc-bt-settings=1`, `tb376fc-bt-pen-snoop=1` | 5 suites (`test_bt_{audio_sco,hci_bridge,uart_nvm,prodid_gate,hid}`) | **Verified** |
-| **USB Device, OTG Host & CDC-NCM** | Qualcomm DWC3 USB3/USB2 + QMP PHY | `drivers/connectivity/usb/` | USB device CDC-NCM networking, debug telemetry ring + `0x8E`/`0x8F` `PRF1` PerfTrace pull, VBUS role tracking, hardened USB-C dock xHCI/UCSI/DP transitions, USB-OTG host HID + Mass Storage (`Tb376fcUsbMscBlockDevice`) | `tb376fc-usb-dbg=1`, `tb376fc-usb-ncm=1`, `tb376fc-usb-vbus-track=1`, `tb376fc-otg-host=2` | 4 suites (`test_usb_{vbus_c11,vbus,otg,net_dbg}`) | **Verified** |
-| **Internal Storage & Swap** | Qualcomm UFS 4.0 host + verified block layer | `drivers/storage/` | QD=8 UFS 4.0 RO SystemOS/Cache + persistent RW Data volume, AHIT link power management, persistent NVRAM & COW, native VM swap compressor | `tb376fc-ufs-data=1`, `tb376fc-ufs-ahit=1`, `tb376fc-swap=1`, `-apfs_shared_datavolume` | 2 suites (`test_ufs_storage`, `test_nvram_cow_persist`) | **Verified** |
-| **microSD Card** | Qualcomm SDHC controller (`lifs` retained kext) | `drivers/connectivity/sdcard/` | Hot-plug detect, SDHC/SDXC block I/O, Files.app mounting via `lifs`, S2Idle suspend/resume | `tb376fc-sdcard=2` | 1 suite (`test_sdcard`) | **Verified** |
-| **Video Decode (VPU)** | Qualcomm Iris 3.3 / Venus VPU30 (`vpu30_2v.mbn` PAS, SMMU CB12) | `drivers/power/Tb376fcVpu*.cpp`, `drivers/video/vt/` | Live-verified `576 MHz` (`VIDEO_CC_PLL0` Lucid Evo) hardware H.264/HEVC/VP9/AV1 decode kernel driver (dynamic Iris 3.3 scratch sizing, `HFI_PROP_DECODE_ORDER_OUTPUT`, `HFI_PROP_CROP_OFFSETS` `1920x1080` display crop, 20-slot multi-frame DPB reuse, automatic multi-session deferred `force_reset()` cleanup with orphaned client DMA quarantine until VPU hardware quiesce/reset, heap-allocated HFI runtime buffers reclaiming `20.9 KiB` static BSS [`__DATA=0x1dc000`], 1 MiB CB12 SMMU PT pool, non-contiguous SG DMA, clocked `MVS0` collapse hygiene, 0 SMMU faults) + live-verified `H8.videodecoder` `VideoToolbox` HW plug-in (1-for-1 decode-order emission, ABR/reconfigure session reset, synchronous `pluginInvalidate` close, `direct`/`vt`/`multi`/`1080p`/`hevc` PASS, `leak=0`) | `tb376fc-vpu=2`, `tb376fc-vpu-idle=1` | 3 targets (`test_vpu` [19 suites], `test_vpu_vt` [17 suites], `test_vpu_vt_pack`) | **Verified** |
-| **Touch & Active Stylus** | Novatek NT36536 SPI TDDI + AP501U active pen | `drivers/input/touch/` | True 10-finger multi-touch `IOHIDDevice` + per-contact stylus/palm-rejection concurrency, lock-free finger-down `60 -> 120 Hz` ProMotion wakeup + touch-to-EPSS/GPU fast-path boost, 120.00 Hz (`8333 us`) `clock_delay_until` benchmark gesture suite, active stylus tilt/pressure/hover/barrel buttons, LPWG tap-to-wake, smart-cover interlock | `tb376fc-touch=1`, `tb376fc-touch-lpwg=1`, `tb376fc-stylus=1` | 4 suites (`test_multitouch`, `test_tap_wake`, `test_stylus`, `test_tddi_lpwg`) | **Verified** |
-| **Physical Keys, Battery, RTC & Power** | PMK8550 SPMI (PON/keys, QBG battery, RTC), EPSS, PSCI | `drivers/input/keys/`, `drivers/power/`, `patches/xnu/0002` | Power/Volume `IOHIDDevice`, read-only smart battery telemetry (`IOBattery`, coalesced `updateStatus()` `30 s` awake / `60 s` S2Idle heartbeat), ripple-safe RTC, calibrated cool symmetric 5-Big EPSS governor (`1824/1478 MHz` eff, `1401/1228 MHz` cap, `2323 MHz` cold turbo, `480 MHz` ThermalCap Prime X4, bounded `<= 1500 ms` warm `appExecBoost` grace, `>= 82.5 C` hard CPU thermal relief rail [`<= 84.4 C < 85 C`] with `80.5 C` hysteresis) + warm-band `0x83` Eff-core avoidance (`94.5-95.0%` Big residency) + CPU-busy floor + touch fast-path ramp, PSCI deep idle + OSI memory timer + S2Idle user-idle timer slop | `tb376fc-epss=1`, `tb376fc-chg-ctrl=0`, `tb376fc-a1-tier=4`, `tb376fc-psci-idle=4` | 4 suites (`test_smart_battery` [14 suites], `test_backlight`, `test_epss_smooth` [9 suites], `test_spmi_keys`) | **Verified** |
-| **Sensors (IMU, ALS, Hall)** | Qualcomm Sensor Hub (QSH) + GPIO 135 Hall | `drivers/sensors/` | Accelerometer & gyroscope (1g gravity orientation + speaker matrix, diagnostic `setProperty()` throttled `20 Hz -> 1 Hz`, QSH-live GPIO136 throttled `50 Hz -> 1 Hz`), ALS/color ambient light, Hall magnetic smart-cover sleep/wake (`QSH` on-change + GPIO) | *(enabled via platform bootstrap)* | 3 suites (`test_imu` [13 suites], `test_als_color`, `test_sensors_peripherals` [12 suites]) | **Verified** |
-| **Common IPC, SMMU, PerfTrace & XNU Helpers** | SMEM/GLINK/SMP2P/QMI, TZ PAS, `apps_smmu`/`lpass_smmu`, late `OSMetaClass` | `drivers/common/`, `patches/xnu/`, `tools/perf/` | Shared SoC IPC/SMMU bottom-up page-table mapping & quarantine TLB-sync, fail-closed `sync`/rollback, verified-root envelope, standby coordination, lazy 8 MiB (`262,144`-slot) binary `PRF1` PerfTrace ring with sticky Lean (`PRFL`) pause mode (opt-in diagnostic only, 0 B / forbidden in `--mode prod`), per-phase sub-markers & strict validated `visual_summary.json` `Settings` foreground evidence gating + `launch_splash`/`steady_scroll` sub-phase breakdown, post-submit causal CB/fence validation (`EVT_METAL_CB_FENCE_BIND` edge rejection), episode-scoped causal `touch_to_latch_ms` upper-bound proxy (`0` cross-gesture attributions across finger-up gaps), lossless `FBCAP001` scene-progression validator, per-CB `EncodeThread` `THREAD_EXTENDED_INFO` vs wall/preemption CPU split, async critical-path aggregation (`max(enc, caller)`), static IR3 shader-meta join (`EVT_SHADER_META` V2), fair stall attribution & strict `DPU_LATCH` A/B gate (`test_perf_tools` [37 checks]), unchanged-file warm LaunchServices preservation (`wr=0 -> ngpu_mm=0`), PSCI/swap helpers | *(shared platform core; diag: `tb376fc-perf-trace=1`)* | 8 targets (`test_perf_trace`, `test_analyze_perf_trace`, `test_perf_tools`, `test_qcom_ipc_smmu`, `test_warm_ls_stamp`, `test_ui_identity_and_ext_disp`, `test_psci_deep_idle`, `test_native_swap_guard`) | **Verified** |
+| GPU (KMD) | Adreno 825 (Gen8.6.0), GMU CM3, TZ Zap, SMMU | `drivers/gpu/kmd/` | 3D acceleration, single-RB0 software priority scheduler, coherent scanout tracking, DPU VBlank front-buffer latch guard, 120 Hz DCVS with 79 C daily thermal cap, GMU HFI/IFPC and S2Idle park, `NativeAdrenoPool` cross-PID zeroed grants | `tb376fc-gpu-ifpc=2`, `tb376fc-gpu-cam-pace=1` | 7 suites (`test_gpu_*`) | Partial |
+| GPU (Userspace) | Metal -> Metal2Vulkan -> Mesa Turnip | `drivers/gpu/metal/`, `patches/{adreno-metal,turnip,metal2vulkan}/` | `NativeAdrenoMetal` shim, `metal2vulkan-runtime` translation, Mesa Turnip A8xx Vulkan driver (`tum=n` NoBin GMEM, exact-height linear RT tiling, `TILE6_3` + UBWC 5.0), 2-quanta `DisplayTimings` and `SpringBoard` presentation modifier sync | `tum=n` | 8 suites (`test_gpu_metal_addon`, `test_turnip_*`, `test_metal_*`) | Partial |
+| Internal Display | DPU 12.0.3, Dual-DSI NT36536 (3504x2190) | `drivers/display/dpu/` | 60/120 Hz adaptive ProMotion SDR, touch/stylus boost wakeup, per-surface pacing, `IOMobileFramebuffer` VBlank feedback, scanline latch timer, optional QSEED4 render scaling (`tb376fc-dpu-scale`), Dual-DSI ULPS, linear color pipeline, backlight soft-ramp | `vsync=120`, `fb-bgra=1`, `tb376fc-dfps=120`, `tb376fc-promotion=1` | 7 suites (`test_dpu_*`, `test_disp_ulps`, `test_promotion`, `test_bl_wake_ramp`) | Working |
+| External Display & DP Audio | QMP v420 Combo PHY, DP PLL, DPU `INTF_0`, ADSP SPF | `drivers/display/dp/` | USB-C DisplayPort Alt-Mode (EDID/DisplayID parsing, HBR3..RBR link training, external `dispext0` SDR scanout up to 3840x2160 at 60 Hz, DP Audio SDP with volume control, S2Idle park, native Displays Settings integration) | `tb376fc-dp=3`, `tb376fc-dp-pm=1`, `tb376fc-dp-audio=2`, `tb376fc-dp-aud-ladder=1` | 3 suites (`test_dp_ext`, `test_usb_dp`, `test_ui_identity_and_ext_disp`) | Partial |
+| Camera (Rear & Front) | Spectra CAMSS, OV13B10 + GT9772 VCM, front GC08A8 | `drivers/camera/` | Rear 4K (3840x2160) and 1080p capture with continuous autofocus, front 1632x1224 capture, Adreno 825 Metal GPU ISP demosaic (`420v`/`420f`, BT.709), `UVCAssistant` CMIO extension and `H6ISP.mediacapture`, JPEG photo and H.264 `.mov` recording, S2Idle sleep abort | `tb376fc-cam=7` | 3 targets (`test_camera_kernel`, `test_camera_ext`, `check_camera_metallib`) | Partial |
+| Speakers & Microphones | ADSP AudioReach SPF/GPR, 4x AW88461, WCD939x | `drivers/audio/` | Quad-speaker IMU orientation routing, factory calibration, integer DSP limiter, silent-default boot, idle SPF quiesce, dual-microphone TX capture with dedicated Audio RPMh hold | `tb376fc-audio=1`, `tb376fc-mic=1`, `tb376fc-audio-delay-ms=8500` | 2 suites (`test_audio`, `test_mic_tx`) | Working |
+| Wi-Fi (2.4 / 5 GHz) | Qualcomm WCN7750 (WPSS, QMI/CE/HTC/WMI) | `drivers/connectivity/wifi/` | 2.4 and 5 GHz single-link `802.11a/b/g/n/ac/ax` station mode, WPA2/WPA3-Personal association, Settings integration, active-touch scan deferral, S2Idle power save | `tb376fc-wifi=2`, `tb376fc-wifi-settings=1`, `tb376fc-wifi-ps=3` | 6 suites (`test_wifi_*`) | Partial |
+| Bluetooth & BLE | Qualcomm WCN7750 BT UART / NVM / TLV | `drivers/connectivity/bt/` | HCI UART bridge, Skywalk transport, `sbin/BlueTool`, Settings integration, BLE HOGP HID, Classic/LE pairing, wideband SCO/mSBC audio, active-stylus BLE button snoop | `tb376fc-bt=1`, `tb376fc-bt-settings=1`, `tb376fc-bt-pen-snoop=1` | 5 suites (`test_bt_*`) | Partial |
+| USB Device, OTG & CDC-NCM | Qualcomm DWC3 USB3/USB2 + QMP PHY | `drivers/connectivity/usb/` | USB peripheral CDC-NCM networking (`en0`), VBUS tracking, USB-C dock role transitions, USB-OTG host HID and Mass Storage; verification-only `TDBG` debug/trace interface omitted in `--mode prod` (see [USB Validation Breakdown](#usb-device-cdc-ncm-and-otg-validation-breakdown)) | `tb376fc-usb-ncm=1`, `tb376fc-usb-vbus-track=1`, `tb376fc-otg-host=2` | 4 suites (`test_usb_vbus_c11`, `test_usb_vbus`, `test_usb_otg`, `test_usb_net_dbg`) | Partial |
+| Internal Storage & Swap | Qualcomm UFS 4.0 host + VerifiedRoot | `drivers/storage/` | QD=8 UFS 4.0 VerifiedRoot read-only SystemOS/Cache (`--ufs-trust-anchors` configurable), LBA-firewalled read/write Data volume, AHIT link power management, persistent NVRAM/COW, VM swap compressor | `tb376fc-ufs-data=1`, `tb376fc-ufs-ahit=1`, `tb376fc-swap=1`, `-apfs_shared_datavolume` | 2 suites (`test_ufs_storage`, `test_nvram_cow_persist`) | Working |
+| microSD Card | Qualcomm SDCC2 SDHCI (`lifs` kext) | `drivers/connectivity/sdcard/` | Hot-plug detection, SDHC/SDXC block I/O, `Files.app` mounting via `lifs`, S2Idle suspend/resume | `tb376fc-sdcard=2` | 1 suite (`test_sdcard`) | Working |
+| Video Decode (VPU) | Qualcomm Iris 3.3 / Venus VPU30 (`vpu30_2v.mbn`) | `drivers/power/Tb376fcVpu*.cpp`, `drivers/video/vt/` | Hardware 8-bit 4:2:0 H.264 and HEVC decode up to 4K, 4-to-20-slot dynamic DPB reuse, multi-session deferred reset with orphaned DMA quarantine, `H8.videodecoder` `VideoToolbox` plug-in | `tb376fc-vpu=2`, `tb376fc-vpu-idle=1` | 3 targets (`test_vpu`, `test_vpu_vt`, `test_vpu_vt_pack`) | Partial |
+| Touch & Active Stylus | Novatek NT36536 SPI TDDI + AP501U pen | `drivers/input/touch/` | 10-finger multi-touch `IOHIDDevice`, concurrent stylus/palm rejection, lock-free touch-to-120 Hz boost, stylus tilt/pressure/hover/buttons, LPWG tap-to-wake, smart-cover interlock | `tb376fc-touch=1`, `tb376fc-touch-lpwg=1`, `tb376fc-stylus=1` | 4 suites (`test_multitouch`, `test_tap_wake`, `test_stylus`, `test_tddi_lpwg`) | Working |
+| Keys, Battery, RTC & Power | PMK8550 SPMI, EPSS, PSCI | `drivers/input/keys/`, `drivers/power/`, `patches/xnu/0002` | Power/Volume `IOHIDDevice`, read-only `IOBattery` telemetry with S2Idle poll backoff, RTC, symmetric 5-Big EPSS CPU frequency/thermal governor (< 85 C hard rail), PSCI deep idle and coordinated S2Idle | `tb376fc-epss=1`, `tb376fc-chg-ctrl=0`, `tb376fc-a1-tier=4`, `tb376fc-psci-idle=4` | 4 suites (`test_smart_battery`, `test_backlight`, `test_epss_smooth`, `test_spmi_keys`) | Partial |
+| Sensors (IMU, ALS, Hall) | Qualcomm Sensor Hub (QSH) + GPIO 135 Hall | `drivers/sensors/` | Accelerometer and gyroscope orientation, ambient light/color sensor bridge, Hall magnetic smart-cover sleep/wake | *(platform bootstrap)* | 3 suites (`test_imu`, `test_als_color`, `test_sensors_peripherals`) | Partial |
+| Common IPC, SMMU & Helpers | SMEM/GLINK/SMP2P/QMI, TZ PAS, SMMU, PerfTrace | `drivers/common/`, `patches/xnu/`, `tools/perf/` | Shared QCOM IPC/SMMU mapping and TLB quarantine, late `OSMetaClass` registration, warm LaunchServices stamp preservation, PSCI/swap helpers, verification-only lazy 8 MiB `PRF1` trace ring | *(shared core; verify: `tb376fc-perf-trace=1`)* | 8 targets (`test_perf_*`, `test_qcom_ipc_smmu`, `test_warm_ls_stamp`, `test_psci_deep_idle`, `test_native_swap_guard`) | Working |
 
-## Verified Standalone Runtime Metrics
+## Validation Coverage & Known Limitations
 
-Measured on real TB376FC hardware booting a 100% standalone image built
-exclusively from this repository (`tools/build_gpu_addon.py` + `tools/pack.py`):
+### USB Device, CDC-NCM, and OTG Validation Breakdown
 
-- **120 Hz Native `3504x2190` Smoothness, Full-Stack Metal/M2V/Turnip Optimization, EPSS Peak Rail & Matched Same-Night Thermal Soaks**:
-  - **Latest Same-Night Counterbalanced 3x `AB/BA/AB` Native `3504x2190` Confirmation** (Metal lock-free device/caller/texture caches, zero-ARC single-color fast encoder, inline `TbMetalSurfaceList`, batched `TbMetalDeferredKeepBatch`, direct commit-done wakeup `encodeWaitSubmitDone`, `0019` CB-level `thread_info` + 2-trap batch accounting; `metal2vulkan-runtime` `0002..0004` full-overwrite heap-alias no-split CB folding [`vkCmdBufs` P95 `9 -> 3`], inter-pass `PendingBackBarriers` coalescing, recycled `RenderScratch` + boxed `DeferredRendering`/`PendingBackBarriers` shrinking `NmbEncoder` to `6,736 B` below the `8 KiB` allocator cliff; Turnip A825 Color CCU `EIGHTH` [`1,440 KiB` usable GMEM], `3520x96` `1x23` wide horizontal-stripe linear GMEM + 2-scanline bottom-strip split, symmetric `stride=4` + large-linear regime-shift breakout, lock-free 16-slot `tu_framebuffer` recycle pool, dirty-MRT & color-only LRZ/ZS elision [`-11.5..-21.2%` CS dwords]; EPSS `>= 82.5 C` hard CPU thermal relief rail + `480 MHz` ThermalCap Prime X4 + bounded warm `appExecBoost`; VPU multi-session deferred reset + `-20.9 KiB` BSS reclamation [`__DATA=0x1dc000`, `48 KiB` margin]; all 6 boots cold-matched at exact `33.3 C` battery pre-boot, `79 C` daily GPU thermal ladder untouched, zero new prod boot-args, `Settings` foreground visually verified with real `visual_summary.json`, `frame_source=DPU_LATCH`, `dropped=0`, `wrapped=False`):
-    - **Native `3504x2190` Lean (`PRFL`, `N=6` runs/arm — `compare_ab_runs.py --fail-on-regression`: **`PASS (IMPROVED)`**, `exit=0`, `6/6` scenarios `OK`, `0` regressions)**:
-      - **4-Scene Pooled AG**: **`73.96 -> 80.31 FPS`** (`+8.6%`), Overall Raw **`74.8 [70.2..77.4] -> 85.5 [74.1..87.8] FPS`** (`+14.3%`), 1% Low **`9.0 -> 9.5`**, P99 **`65.13 -> 58.35 ms`** (`-10.4%`), P99.9 **`225.28 -> 204.55 ms`**, `>16.67 ms` jank **`22.76% -> 13.82%`** (`-8.94 pp`, **`-39.3%`**).
-      - **Per-Scenario (`compare_ab_runs.py`, `N=6` Lean; Raw / AG)**: `HOME_SWIPE` **`97.5 -> 99.1`** / `99.53 -> 99.17` (`>16.67 ms -21.1%`, `OK`), `CONTROL_CENTER` **`50.4 -> 66.5`** / **`49.47 -> 66.12 AG FPS`** (`+33.7%`, P99 **`41.66 -> 30.78 ms`** Raw / `33.33 ms` AG [`-26.1%`], `>16.67 ms 61.18% -> 38.91%` [`-36.4%`], **`OK`** — reaches Phase-1 `>= 60 FPS, P99 <= 33.33 ms` at native `3504x2190`), `TODAY_VIEW` **`57.1 -> 66.4`** / **`55.93 -> 65.41 AG FPS`** (`+17.0%`, P99 **`95.39 -> 83.33 ms`** [`-12.6%`], `>16.67 ms -37.2%`, `OK`), `MULTITASK_SWITCH` **`69.0 -> 77.2`** / **`72.52 -> 78.38 AG FPS`** (`P99 53.15 -> 49.95 ms`, `>16.67 ms -34.0%`, `OK`), `VERTICAL_SCROLL` **`91.5 -> 112.5`** / **`89.44 -> 111.09 AG FPS`** (`+24.2%`, `1% Low 24.7 -> 41.9`, P99 **`21.35 -> 16.75 ms`** [`-21.6%`], `>16.67 ms 16.98% -> 3.31%` [`-80.5%`], `OK`).
-      - **Peak CPU Rail**: All candidate sessions stayed strictly `< 85.0 C` (`80.0..84.4 C` peak, vs `84.8 C` baseline).
-    - **Native `3504x2190` Full (`PRF1`, `N=3` runs/arm, `100.00%` causal CB<->Fence OK, `0.00%` misbind)**:
-      - `HOME_SWIPE` `95.0 -> 100.0 FPS` (`OK`), `CONTROL_CENTER` **`46.5 -> 58.3 FPS`** (`P50 24.94 -> 16.67 ms`, `P99 41.68 -> 33.33 ms` [`-20.0%`], `>16.67 ms -12.7%`; strict gate flags `>8.33 ms` share `84.91% -> 90.11%` due to 25% more `16.67 ms` frames), `TODAY_VIEW` **`53.7 -> 63.6 FPS`** (`P50 16.56 -> 8.35 ms`, `>16.67 ms -47.2%`, `OK`), `MULTITASK_SWITCH` **`62.3 -> 69.2 FPS`** (`P50 16.61 -> 8.40 ms`, `>16.67 ms -28.9%`; strict gate flags `+0.17 pp` `>50 ms` stationary-hold tail), `VERTICAL_SCROLL` **`80.4 -> 100.8 FPS`** (`1% Low 31.2 -> 52.9`, `P99 25.00 -> 16.79 ms` [`-32.9%`], `>16.67 ms -60.5%`, `OK`).
-    - **Same-Night Matched 15x (>17.5-Minute) Sustained Native `3504x2190` Thermal Soak (`soak_A_base_15x` vs `soak_B_cand_15x`, both `33.3 C` start -> `38.3/38.7 C`, `30/30 VALID`, `dropped=0`, `wrapped=False`, `0` GPU hangs, `0` SMMU faults, peak CPU `84.4 C < 85 C`, untouched `79 C` ladder)**:
-      - Swept **`15/15`** `4Sc_AG` and **`15/15`** `CONTROL_CENTER` head-to-head runs (`+5.09..+10.95 FPS` every cycle).
-      - **Hot Steady-State (`r4..r13`, `N=10` vs `10`)**: Overall Raw **`73.5 -> 84.5 FPS`** (`+15.0%`), `1% Low 8.5 -> 9.1`, `>16.67 ms` jank **`23.83% -> 14.27%`** (`-40.1%`), 4-Scene Pooled AG **`71.67 -> 79.20 FPS`** (`+10.5%`), **`5/5` named interactive scenarios `OK`**: `HOME_SWIPE` **`94.6 -> 97.4`** (`>16.67 ms -22.5%`), `CONTROL_CENTER` Raw **`51.3 -> 67.1`** / AG **`51.63 -> 66.72 FPS`** (`+29.2%`, P99 **`38.26 -> 29.16 ms`** Raw / **`47.84 -> 31.45 ms`** AG, `>16.67 ms -34.4%`), `TODAY_VIEW` **`52.5 -> 62.3`** (`>16.67 ms -38.7%`), `MULTITASK_SWITCH` **`66.7 -> 75.9`** (`>16.67 ms -30.6%`), `VERTICAL_SCROLL` **`90.3 -> 111.8`** (`P99 16.92 -> 16.73 ms`, `>16.67 ms 17.06% -> 2.41%` [`-85.9%`]). *(Strict `compare_ab_runs.py` flags only inter-scenario `UNSCOPED` P99 `76.84 -> 83.32 ms` while `UNSCOPED` FPS rises `61.3 -> 65.3` and `>16.67 ms` drops `-18.2%`.)*
-      - **Minute-17 Hot Final Full (`r14_full`, `batt=38.7 C`, `100.00%` causal CB<->Fence)**: Overall Raw **`67.2 -> 83.2 FPS`** (`+23.8%`), 4-Scene AG **`66.81 -> 77.76 FPS`** (`+16.4%`), `>16.67 ms` **`30.41% -> 15.81%`** (`-48.0%`), `CONTROL_CENTER` **`42.2 -> 64.8 FPS`** (`P99 41.65 -> 25.07 ms` [`-39.8%`]), `metal_caller_cpu` Mean/P99 **`4.27/12.76 -> 2.48/7.04 ms`** (`-44.8%` P99), `caller_preempt_or_wait` P99 **`2.27 -> 0.84 ms`** (`-63.1%`), `metal_encode_cpu` Mean/P99 **`2.98/6.99 -> 2.72/6.15 ms`** (`-12.1%` P99), `metal_cb_lifetime` P99 **`16.25 -> 8.63 ms`** (`-46.9%`), `wus_wait` P99 **`0.76 -> 0.64 ms`** (`-15.7%`).
-    - **Live Reliability & Visual Closures**:
-      - **Lossless Visual & App Switcher Transition Synchronization (`FBCAP001` & `tb376fc-disp-sync=1`)**: `validate_fbcap=VALID`, `blk16=0`, `hrow=0`, `0` SMMU faults, `0` wide-stripe (`96 px`) or bottom-2-row (`y=2188..2189`) seams across Home, Today View blur, Multitask Switcher, and `Preferences.app` Settings; default `tb376fc-disp-sync=1` (`backboardd` `AppleInternalDisplay` 2-quanta `DisplayTimings` alignment + `SpringBoard` `CAPresentationModifierGroup` Phase-1 commit & cross-process `CARenderServer` shared-memory flip synchronization + `shown_surf`-IOVA-aware KMD VBlank latch guard) eliminates `100%` of Home <-> App Switcher pre-commit presentation-modifier flashes and card snaps (`0/110` across `3` independent cold boots at native `3504x2190` and `0/18` at `2880x1800`, vs `11` top flashes / `14` card snaps across `18` transitions under same-binary `tb376fc-disp-sync=0`) while preserving native 120 Hz fluency (`80.14..83.83` 4-Scene Pooled AG FPS, `MULTITASK_SWITCH` `89.80..94.57` AG FPS, `CONTROL_CENTER` `64.82..70.03` AG FPS, `VERTICAL_SCROLL` `111.30..117.79` AG FPS).
-      - **Timed Today View `return_left` Visual Proof (`tb376fc-fbcap=2`, `9/9` lossless PNGs)**: Confirmed that `TODAY_FLICK_DOWN` (`widX=24% W = 840 px`) touches outside the widget column, closing Today View to Home Screen and then Spotlight Search, so the subsequent `return_left` horizontal drag traverses static Spotlight (`0` `backboardd` commits for `325 ms`, zero GPU/KMD/Metal stall).
-      - **Live VPU Multi-Session Deferred Reset, Wi-Fi Disconnect Rescan & 5x S2Idle Post-Wake (`tb376fc-e2e-probe=1` verify-only & S2Idle verification on final binaries)**: Concurrent `sidA=2` + `sidB=3` real H.264 IDR decodes (`y0=135, uv=(170,81)`), surviving `sidB` clean decode while `defer=1`, automatic deferred `force_reset()` (`rc=0 fr=1 active=0 dq=0`), clean Xtensa reboot + `sidC=4` decode (`sgfsr=0x0`, `0` SMMU faults); WCN7750 unexpected-disconnect TTL bypass (`ttl_age_ms=24759..25033 < 180 s`) triggered immediate real OTA RF rescan (`38 -> 43` and `36 -> 45` APs) with clean S2Idle sleep abort (`sleep-scan-aborted`) and `0` rescans during sleep; 5 consecutive S2Idle sleep/wake cycles (`sleeps=5/wakes=5`, `ulps=1->0`, `hz=120`, `wifi-ps slp=5 wk=5 blk=0 ssup=7 scol=0`, `0` SMMU faults) resumed directly to **`91.48 FPS`** 4-Scene AG (`CONTROL_CENTER=69.1 FPS`, `HOME_SWIPE=111.8 FPS`, `MULTITASK_SWITCH=100.7 FPS`).
-      - **Android `_b` Safety**: **`5/5`** pre/post SHA-256 identical (`boot_b`, `init_boot_b`, `vendor_boot_b`, `dtbo_b`, `vbmeta_b`).
-  - **Prior Counterbalanced 3x `AB/BA/AB` Native `3504x2190` Reference** (lock-free per-CB `EncodeBatch` ownership + cache-line isolated `EncodeThread` + inline Metal hot paths, slot-independent scanout `rp_history` keying + tighter linear SYSMEM `ZPASS_DONE` probing + multi-draw blended linear RMW weighting, EPSS Eff-core eviction gated strictly to `>= 82.0 C` with `75/72.5 C` & `79/76.5 C` release hysteresis + `787 MHz` `dom2` Prime X4 ThermalCap, and Wi-Fi disconnect rescan + VPU/VT multi-session auto-next fixes; all 6 boots cold-matched at `33.3 C` battery pre-boot, `79 C` daily GPU thermal ladder untouched, zero new prod boot-args, `Settings` foreground visually verified, `frame_source=DPU_LATCH`, `dropped=0`, `wrapped=False`):
-    - **Native `3504x2190` Lean (`PRFL`, `N=6` runs/arm; `GPU_P95` 9/9 wins, `VERTICAL_SCROLL` 9/9 wins, `CONTROL_CENTER` 7/9 wins across measured runs)**:
-      - **4-Scene Pooled AG**: **`72.24 -> 74.31 FPS`** (`+2.9%`), 4-Scene AG P99 **`74.95 -> 66.68 ms`** (`-11.0%`).
-      - **Overall Raw**: **`73.3 [69.8..79.1] -> 75.3 [71.1..77.4] FPS`** (`+2.7%`), 1% Low **`8.6 -> 9.1`**, P99 **`66.68 -> 62.53 ms`** (`-6.2%`), P99.9 **`237.36 -> 224.83 ms`**, `>16.67 ms` **`24.19% -> 22.88%`** (`-1.31 pp`).
-      - **Pipeline & Causal Input Latency**: `gpu_exec` Mean/P99 **`4.52/14.07 -> 4.22/11.94 ms`** (`-15.1%` P99; P95 **`10.68 -> 9.10 ms`**, `-14.8%`), `kmd_queue_wait` P99 **`10.38 -> 8.92 ms`** (`-14.1%`), causal `touch_to_latch` Mean/P99 **`15.46/37.12 -> 14.88/34.42 ms`** (`-7.3%` P99), GPU avg **`73.12 -> 73.03 C`**, CPU avg **`73.62 -> 73.70 C`**, GPU OPP **`7.42 -> 7.52`**.
-      - **Per-Scenario Raw (`compare_ab_runs.py`, `N=6` Lean)**: `HOME_SWIPE` **`95.7 -> 97.4 FPS`** (`P99 -6.7%`, `>16.67 ms 8.36% -> 7.68%`, `OK`), `CONTROL_CENTER` **`45.2 -> 51.4 FPS`** (`+13.7%`, AG `45.20 -> 49.97`, P50 `24.97 -> 16.72 ms` [`-33.0%`], `>16.67 ms 72.00% -> 61.22%` [`-10.79 pp`]; strict gate flags single-VSync P99 `39.23 -> 41.61 ms` & `>50 ms +0.28 pp`), `TODAY_VIEW` **`53.3 -> 58.2 FPS`** (`P50 16.57 -> 8.38 ms`, `P99 101.94 -> 91.99 ms` [`-9.8%`], `OK`), `MULTITASK_SWITCH` **`66.8 -> 66.8 FPS`** (`P50 12.51 -> 10.48 ms`, `>16.67 ms 31.21% -> 30.75%`; strict gate flags P99 `49.95 -> 54.19 ms`), `VERTICAL_SCROLL` **`89.0 -> 92.1 FPS`** (`1% Low 23.7 -> 33.6`, `P99 18.26 -> 16.90 ms`, `>16.67 ms 16.68% -> 16.27%`, **`OK`** — eliminates the prior Lean regression).
-    - **Native `3504x2190` Full (`PRF1`, `N=3` runs/arm, `100.00%` causal CB<->Fence OK, `0.00%` misbind)**:
-      - Every tracked pipeline stage improved simultaneously: `gpu_exec` P99 **`13.77 -> 12.26 ms`** (`-10.9%`), `kmd_queue_wait` P99 **`9.60 -> 8.50 ms`** (`-11.5%`), `metal_encode_cpu` P99 **`7.52 -> 6.89 ms`** (`-8.4%`), `encode_thread_wall` P99 **`7.56 -> 6.89 ms`** (`-8.9%`), `metal_caller_cpu` Mean/P99 **`4.33/12.72 -> 4.16/12.56 ms`** (`P95 10.29 -> 9.86 ms`), `metal_queue_wait` P99 **`1.42 -> 1.39 ms`** (`-1.9%`), `metal_commit_wall` P99 **`1.89 -> 1.77 ms`** (`-6.1%`), `wus_wait` P99 **`0.81 -> 0.78 ms`** (`-4.1%`). `VERTICAL_SCROLL` Full **`77.5 -> 80.5 FPS`** (`1% Low 18.2 -> 38.0`, `P50 16.55 -> 8.43 ms`, `OK`).
-      - *5-arm ablation*: Rejected asymmetric 2-core `dom1` (`0x60`) cluster split + `sched_prim.c` foreground promotion after live profiling proved 4 concurrent foreground threads crowded onto 2 cores (`metal_queue_wait` P99 `+141%..+167%`, `metal_encode_cpu` P99 `+10%..+25%`) and pushed peak CPU die to `82.8 C`, whereas symmetric 5-Big placement (`0x7C`, `migrationMask=0x83`) eliminated hot-soak Eff-core eviction with zero queue crowding.
-    - **Matched 15x (>17-Minute) Sustained Native `3504x2190` Thermal Soak (`33.3 C -> 39.3 C`, `15/15 VALID`, `dropped=0`, `0` GPU hangs, `0` SMMU faults, untouched `79 C` ladder)**:
-      - Won **`15/15`** `GPU_P95`, **`14/15`** `4Sc_AG` (`13/13` Lean), and **`11/15`** `CONTROL_CENTER` cycles.
-      - **All-Lean 13-Run Gate (`compare_ab_runs.py --fail-on-regression`, `N=13` vs `13`)**: **`PASS (IMPROVED)` (`exit=0`, `6/6` scenarios `OK`)** — Overall Raw **`69.9 -> 73.1 FPS`** (`+4.6%`), P95 **`33.25 -> 25.07 ms`** (`-24.6%`), P99 **`74.97 -> 66.69 ms`** (`-11.0%`), `>16.67 ms` **`26.27% -> 23.80%`** (`-9.4%`), `gpu_exec` P99 **`15.56 -> 13.20 ms`** (`-15.1%`), `kmd_queue_wait` P99 **`10.64 -> 8.99 ms`** (`-15.5%`), `touch_to_latch` P99 **`37.62 -> 35.35 ms`** (`-6.0%`); `CONTROL_CENTER` **`44.4 -> 51.1 FPS`** (`+15.1%`, `P50 24.98 -> 16.72 ms`, `>16.67 ms 72.23% -> 59.45%` `OK`), `MULTITASK_SWITCH` **`62.8 -> 67.2 FPS`** (`P50 16.57 -> 8.44 ms`, `P99 66.73 -> 58.34 ms` `OK`), `TODAY_VIEW` **`48.4 -> 52.2 FPS`** (`P99 -9.9%` `OK`), `VERTICAL_SCROLL` **`89.0 -> 92.2 FPS`** (`>16.67 ms -11.3%` `OK`), `HOME_SWIPE` **`91.8 -> 94.0 FPS`** (`>16.67 ms -21.3%` `OK`).
-      - **Hot Steady-State (`r4..r13`, `N=10`)**: 4-Scene Pooled AG **`68.28 -> 70.52 FPS`**, `CONTROL_CENTER` AG **`45.28 -> 51.52 FPS`** (`+13.8%`), `GPU_P95` **`11.39 -> 9.58 ms`** (`-15.9%`), hot-soak Eff-core (`d0`) residency cut **`12.5-27.4% -> 3.6-5.0%`** (5-6x lower), thermally neutral (`GPU_C 74.13 -> 74.22 C`, `CPU_C 75.72 -> 75.92 C`, `OPP 6.58 -> 6.60`).
-    - **Lossless Visual & Android `_b` Verification**: **`7/7`** final lossless `FBCAP001` frames (`validate_fbcap=VALID`, `blk16=0`, `hrow=0`, `0` SMMU faults across Home, Control Center, Today View, Multitask Switcher, and `Preferences.app` Settings) and **`5/5`** post-run Android `_b` partition SHA-256 identical.
-  - **Prior Post-Hardening Counterbalanced 3x `AB/BA/AB` Native `3504x2190` Baseline** (exact-height linear RT GMEM + initial Metal/Turnip CPU hot-path + cross-thread `EncodeBatch` handoff ordering; all 6 boots cold-matched at `33.3 C` battery pre-boot, identical `normal.fileset`, `79 C` daily thermal ladder untouched, zero new prod boot-args, `tb376fc-backdrop-opt=0`, `Settings` foreground visually verified, `frame_source=DPU_LATCH`, `dropped=0`, `wrapped=False`):
-    - **Native `3504x2190` Lean (`PRFL`, `N=6` runs/arm, 6/6 wins across all 3 counterbalanced pairs)**:
-      - **4-Scene Pooled AG**: **`66.58 [63.08..67.70] -> 71.16 [66.16..78.53] FPS`** (`+6.9%`), 4-Scene AG P99 **`77.1 -> 75.0 [58.4..75.0] ms`**, Excess `>33.33 ms` **`5,836 -> 5,106 ms/min`** (`-12.5%`).
-      - **Overall Raw**: **`70.3 [67.3..71.7] -> 72.8 [68.2..79.5] FPS`** (`+3.6%`), Overall 1% Low **`7.9 -> 8.7`**, `>16.67 ms` **`25.79% -> 24.65%`** (`-1.14 pp`).
-      - **Pipeline & Causal Input Latency**: `gpu_exec` Mean/P99 **`6.35/17.27 -> 4.55/14.28 ms`** (`-28.3%` Mean / `-17.3%` P99), `kmd_queue_wait` P99 **`15.79 -> 10.35 ms`** (`-34.4%`), causal `touch_to_latch` Mean/P99 **`16.84/39.30 -> 15.32/36.97 ms`** (P50 **`16.12 -> 13.98 ms`**, `-2.14 ms`).
-      - **Per-Scenario Raw (`compare_ab_runs.py`, `N=6` Lean)**: `HOME_SWIPE` **`89.5 -> 94.7 FPS`** (`P99 63.97 -> 54.18 ms` [`-15.3%`], `>16.67 ms 11.66% -> 9.32%`, `OK`), `CONTROL_CENTER` **`42.9 -> 45.8 FPS`** (`1% Low 21.0 -> 22.2`, `P99 41.74 -> 40.52 ms`; strict gate flags raw `>16.67 ms` frame count `304.5 -> 326.5` due to higher rendered frame count while rate is `+0.90 pp`), `TODAY_VIEW` **`46.3 -> 52.9 FPS`** (`P50 16.63 -> 12.50 ms`, `P99 122.13 -> 105.79 ms` [`-13.4%`], `OK`), `MULTITASK_SWITCH` **`60.0 -> 68.8 FPS`** (`P50 16.61 -> 8.41 ms`, `P99 65.61 -> 46.32 ms` [`-29.4%`], `OK`), `VERTICAL_SCROLL` (verified `Preferences.app`) **`95.4 -> 90.2 FPS`** (`>16.67 ms 13.30% -> 17.02%`, `+3.72 pp`, strict-gate `REGRESSION` in Lean while improving in Full `76.5 -> 78.5 FPS` / `P99 24.95 -> 16.98 ms` `OK`).
-      - *State note*: Persistent App Switcher UFS state expanded from 2 cards (`Settings`, `Notes` in earlier pre-hardening `74.16 -> 78.55` 4-Scene AG Lean runs) to 4 cards (adding `Safari` + another card), affecting baseline and candidate symmetrically under matched `33.3 C` starts.
-    - **Native `3504x2190` Full (`PRF1`, `N=3` runs/arm, 3/3 wins, `5/5` named scenarios `OK`, `100.00%` causal CB<->Fence OK, `0` violations)**:
-      - 4-Scene Pooled AG **`63.50 -> 67.81 FPS`** (`+6.8%`), Overall Raw **`63.5 -> 67.7 FPS`** (`+6.6%`), Overall P99 **`72.86 -> 66.66 ms`** (`-8.5%`), `>16.67 ms` **`31.38% -> 27.79%`** (`-3.59 pp`; only `UNSCOPED` inter-scenario transitions flagged `>50 ms +0.63 pp`).
-      - True per-thread CPU (`THREAD_EXTENDED_INFO`, per-CB `EncodeThread` accounting): `metal_encode_cpu` Mean/P99 **`3.98/10.31 -> 3.05/7.25 ms`** (`-29.7%` P99), `metal_caller_cpu` Mean/P99 **`4.52/14.14 -> 4.54/13.37 ms`** (`-5.5%` P99), `metal_queue_wait` P99 **`3.53 -> 1.30 ms`** (`-63.3%`), `metal_commit_wall` P99 **`3.64 -> 1.70 ms`** (`-53.3%`).
-      - Full `PRF1` overhead vs sticky Lean `PRFL` (`~5%` Raw FPS delta) is confined strictly to diagnostic Full mode (`2x thread_info()` traps/pass; `0.0 ms` in Lean and `--mode prod`).
-    - **Single-Variable 4-Arm Ablation (`33.3 C` cold-matched, identical kernel)**:
-      - `GPU_only` (exact-height linear RT GMEM + autotune only): captures the full `gpu_exec` (`6.35/17.27 -> 4.58/14.17 ms`, `-18.0%` P99), thermal/OPP, and causal `touch_to_latch` (`16.84 -> 15.09 ms`) gains, while alone regressing `CONTROL_CENTER` P99 (`67.26 ms`) and `VERTICAL_SCROLL` Lean (`95.4 -> 88.8 FPS`, `>16.67 ms +5.53 pp`).
-      - `CPU_only` (Metal + Turnip CPU hot-path + cross-thread `EncodeBatch` fix only): cuts `metal_encode_cpu` P99 (`-19.1%`) and `metal_queue_wait` P99 (`-51.3%`) and keeps `VERTICAL_SCROLL` clean (`96.4 FPS` Lean / `88.1 FPS` Full, `OK`), while leaving `gpu_exec` near baseline (`6.09/16.75 ms`).
-      - Combined final build outranks both single-variable arms (`71.16` vs `68.91`/`66.23` 4-Scene AG Lean, lowest `>16.67 ms` drop rate `24.65%` Lean / `27.79%` Full, and best tail P99 `66.64 ms`).
-  - **Matched 15x (>17-Minute) Sustained Native `3504x2190` Thermal Soak (exact final binary vs baseline, `33.3 C -> 39.1/39.3 C`, `30/30 VALID`, `dropped=0`, `wrapped=False`, `0` GPU hangs, `0` SMMU faults, untouched `79 C` ladder)**:
-    - Final build won **15/15 consecutive runs (`r0..r14`)** (one earlier baseline boot stalled prior to SpringBoard ready, caught as `INVALID` and archived cleanly before retrying `15/15` valid runs):
-      - **Hot Steady-State (`r4..r13`, `N=10` Lean runs/arm)**: 4-Scene Pooled AG **`63.94 -> 68.28 FPS`** (**`+6.8%`**), `gpu_exec` Mean/P99 **`6.59/18.38 -> 4.80/15.69 ms`** (`-27.2%` Mean / `-14.6%` P99), `kmd_queue_wait` P99 **`16.28 -> 10.71 ms`** (`-34.2%`), causal `touch_to_latch` P50 **`15.97 -> 13.89 ms`** (`-2.08 ms`), GPU OPP **`5.87 -> 6.58`** (`+0.71`), CPU avg **`77.2 -> 75.7 C`** (`-1.5 C`), GPU avg **`75.2 -> 74.1 C`** (`-1.1 C`).
-      - **Per-Scenario Hot Steady-State (`compare_ab_runs.py`, `N=10`)**: **`4/4` continuity scenarios pass `OK`** — `HOME_SWIPE` **`85.7 -> 91.4`** (`P99 -15.6%`, `>16.67 ms -29.2%`), `CONTROL_CENTER` **`43.4 -> 44.8`** (`1% Low 17.9 -> 21.5`, `P99 48.73 -> 41.70 ms` [`-14.4%`]), `TODAY_VIEW` **`43.4 -> 48.3`** (`P99 143.83 -> 119.82 ms` [`-16.7%`]), `MULTITASK_SWITCH` **`58.4 -> 62.7`** (`>16.67 ms -14.4%`); `VERTICAL_SCROLL` Lean (`91.2 -> 89.0`, `>16.67 ms 14.36% -> 17.73%`) and `UNSCOPED` remain the only strict-gate regression triggers.
-      - **Hot Final Full (`r14_full`)**: 4-Scene Pooled AG **`60.37 -> 67.85 FPS`** (**`+12.4%`**), Overall Raw **`60.4 -> 66.2 FPS`**, `>16.67 ms` **`34.82% -> 29.57%`** (`-5.25 pp`), `CONTROL_CENTER` **`34.5 -> 54.4 FPS`** (`P99 58.40 -> 47.68 ms`, `OK`), `VERTICAL_SCROLL` **`75.0 -> 77.8 FPS`** (`OK`).
-  - **Matched `2880x1800` Secondary Control (`tb376fc-dpu-scale=2`, both `33.3 C` exact pre-boot match)**:
-    - **Latest Full-Stack vs Prior Baseline at `2880x1800`** (Lean `N=2` median; candidate `7/7` lossless `2880x1800` `FBCAP001` `VALID` [`blk16=0`, `hrow=0`, `Preferences.app` verified]; baseline `prefs=0->1` confirmed in kernel logs without cross-reusing candidate `visual_summary.json`): Overall Raw **`82.68 -> 91.16 FPS`** (`+10.3%`), Overall P99 **`62.52 -> 54.19 ms`** (`-13.3%`), 4-Scene AG **`75.77 -> 86.18 FPS`** (`+13.7%`), `HOME_SWIPE` AG **`99.61 -> 104.13`**, **`CONTROL_CENTER` AG `56.93 -> 73.96 FPS` (`+29.9%`, AG P99 `60.74 -> 29.25 ms` [`-51.8%`])**, `TODAY_VIEW` AG **`53.47 -> 67.68`** (`+26.6%`), `MULTITASK_SWITCH` AG **`76.06 -> 86.09`** (`+13.2%`, AG P99 **`66.58 -> 49.05 ms`**), `VERTICAL_SCROLL` AG **`109.46 -> 113.75`** (`drag 118.5-118.7 FPS`). In Full `r3_full` (`100.00%` causal CB<->Fence): `2880x1800` wide-stripe GMEM cut tile count **`23.0 -> 15.0`** (`-34.8%`), `Caller CPU P95` **`8.22 -> 4.88 ms`** (`-40.6%`), `EncodeThread CPU P95` **`4.88 -> 4.53 ms`**, `CB Lifetime P95` **`10.59 -> 6.17 ms`** (`-41.7%`), and `CONTROL_CENTER` AG jumped **`46.60` (`P99 46.27 ms`) -> `70.92 FPS` (`P99 25.09 ms`)**.
-    - Prior baseline reference at `2880x1800` (Lean `N=2`): Overall Raw `83.33 -> 85.52 FPS`, 4-Scene AG `79.31 -> 82.19 FPS`, `CONTROL_CENTER` `52.45 -> 60.30 AG FPS`.
-  - **IR3 Shader & Remaining Ceiling Dissection (`EVT_SHADER_META` V2, `72-81` unique pipelines, `0` collisions)**:
-    - Root cause eliminated: `2190 % 4 == 2` overflowed `fd6_layout.c` linear height-4 alignment by `+28,032 B`, forcing 100% of native `3504x2190` IOSurface RTs out of `Form::InPlace` into `OverCopy` shadow copies. Exact-height linear RT GMEM (`0009`) + predicated A8xx interior-row `BLIT_EVENT` (`22/33` tiles `y=0..1471`, `0` seams) + 1.5x linear SYSMEM RMW weighting (`0010`) + CPU hot-path (`0011`/`0022`) removed this overhead without new prod boot-args.
-    - Surviving ceiling & visual proofs: Control Center runs `~68` Metal RenderPasses (`~227` draws) per frame under the untouched `79 C` thermal cap; lossless `FBCAP001` proofs confirmed that `VERTICAL_SCROLL substep_1` stalls reflect `Preferences.app` blank launch splash at `1.6 s` post-tap and `TODAY_VIEW return_left` gaps occur after the `~840 px` Today View sidebar has already closed onto static Home Screen. Rejected experiments (forced SYSMEM on exact-height RTs, sampled-only exact-height mode, unblinded asymmetric EMA autotune, spinlock fast-path) are kept strictly off `main`.
-  - **Structural Wins**: `backboardd` A720-Big core residency **`85.5-93.9%`**, `0x7102` CPU cache-flush traffic cut **`-98.2%`** (`289.4 GiB -> 5.2 GiB` / 3 runs, `8,694 -> 318 ms`), ProMotion first-touch `60 -> 120 Hz` ramp instantaneous (`rsn=1 sk=0 uf=(0,0)`), DPU `>= 80`-line latch overshoots cut from `17.5%` to **`0.00-0.05%`**, and synthetic touch pacing locked to **`119.89 Hz`** (`8.33 ms` P50, `resync=0`).
-  - **Lossless Visual Correctness**:
-    - **Native `3504x2190` (production default)**: **`7/7`** final post-hardening lossless `FBCAP001` frames (`validate_fbcap=VALID`, `blk16=0`, `hrow=0`, `0` SMMU faults, `0` tile seams at `y=736/1472`, `0` bottom-2-row clipping across Home, Liquid Glass Control Center, Today View blur, Multitask Switcher, and `Preferences.app` Settings) on top of prior `31/31` visual regression captures, plus live manual scrolling confirmation of zero black rectangles and zero element flicker.
-    - **Opt-In QSEED4 `2880x1800` (`tb376fc-dpu-scale=2`)**: **`30/30`** lossless `FBCAP001` frames (confirming `Preferences.app` Settings at `dock0=(983,2039)` -> logical `(808,1676)`, FNV-1a checksum PASS, clean ULPS sleep/wake restore across 6 cycles; pre-DPU `FBCAP001` does not certify post-QSEED4 physical panel sharpness, and production default stays native `tb376fc-dpu-scale=0`).
-    - **Android `_b` Safety**: **`5/5`** pre/post SHA-256 identical (`boot_b`, `init_boot_b`, `vendor_boot_b`, `dtbo_b`, `vbmeta_b`).
-  - External display: verified `3840x2160@60 Hz` `dispext0` scanout (`0`
-    flicker, `0` faults) with native iPadOS 27 `Displays` UI unlocked;
-    DisplayID parsing, dual-LM clock scaling, external DP LLCC scanout parity,
-    deduplicated hot-unplug, and gated `tb376fc-dp-max-hz` (default `60 Hz`
-    until live-verified) verified offline in host suites.
-- **Video Decode (Iris 3.3 VPU + VideoToolbox)**:
-  - Live-verified `576 MHz` (`VIDEO_CC_PLL0` Lucid Evo, `pll=(e0000005,7,101)`
-    across all 6 sessions & 6 idle collapses, **0 SMMU faults**) hardware decode
-    via `H8.videodecoder` & `vpu_vt_probe`: **`direct` PASS**, **`vt` PASS**,
-    **`multi` 10-frame IDR+9P PASS** (`10/10`, `total=64.43 ms`, `avg=6.44 ms`
-    [`~155 FPS`], `max=10.28 ms`, `y=[40..220]`, `leak=0`), **`1080p` Main
-    CABAC** (`1920x1080` exact `HFI_PROP_CROP_OFFSETS` display crop,
-    `y=(148,148,148) uv=(96,176)`, `23.45 ms`, `idle_collapse n=5`), and
-    **`hevc` 8-bit Main PASS** (`128x128 y=(142,142) uv=(180,76)`, `9.81 ms`,
-    `leak=0`).
-- **Cold Boot & LaunchServices**:
-  - Unified `/Applications` root-volume `bindfs` (`va_name="Applications"`,
-    native 64-bit `struct direntry` `VNODE_READDIR_EXTENDED`, `ATTR_DIR_MOUNTSTATUS`
-    filter, `ATTR_VOL_UUID`-keyed guarded warm `.csstore`, plus unchanged-addon
-    `wr=0 -> ngpu_mm=0` preservation) cuts cold boot to `SpringBoard` by
-    **-38.7 s** (`88.00 s -> 49.27 s` `sb_clk6b`, `81.87 s -> 43.09 s`
-    `sb_metal`) with 100% Home Screen icons, widgets, and Dock preserved across
-    warm boots (`0` crashes).
-- **Camera**:
-  - Live-verified rear OV13B10 **4K (`3840x2160`)** + 1080p and front
-    `1632x1224` real-sensor capture with **12x faster** Adreno 825 Metal GPU ISP
-    demosaic across both `420v` and `420f` full-range streams (0-LSB parity,
-    BT.709 color metadata), GT9772 VCM continuous autofocus (CAF), `rear-4k`
-    **`20/20`** + `rear-4k --420f` **`12/12`** PASS, `Camera.app` JPEG photo and
-    H.264 (`avc1`) `.mov` recording, clean front/rear switching, and clean
-    `0 mW` S2Idle sleep abort/resume.
-- **Input, Power, Wi-Fi & Standby**:
-  - True 10-finger multi-touch HID reporting with per-contact stylus/palm
-    rejection (`mt_selftest` PASS, 22/22 lossless 3504x2190 UI frames clean).
-  - Full standby tier 4 active across PSCI `CPU_SUSPEND` (unclamped CPU timer
-    deadlines + S2Idle `timer_set_user_idle_level(128)`), GMU IFPC CX slumber
-    with **0 Hz** parked GPU DCVS/addonWatch/autoloop, DP PM, microSD, MicTx,
-    idle BT, IMU, Sensors/HID2, Audio, Touch `DEEP_SLEEP`, and idle USB-OTG
-    workers, `500 ms` tethered USB S2Idle poll, SmartBattery `5 s` plugged /
-    `15 s` unplugged S2Idle backoff with instant USB-edge wake, Dual-DSI ULPS,
-    touch LPWG, Hall on-change wake, Wi-Fi `60 s` quiet S2Idle heartbeat with
-    suppressed sleep `M_SCAN_DONE` event-pipe chatter and `0` sleep-aborted
-    scans, and Audio/Wi-Fi boot stagger (`-7.16 s` audio ready, `cs4k par=8`).
-  - Settled 5-minute Lock-Screen S2Idle benchmark: `100.7/s` clean-window
-    `pc/s` (`-10.1%` full-sleep), `16.5/s` `mt_irq/s` (`-10.3%`), `12.16/s`
-    Cluster L3-off (`maxc=8`, `+8.2%`), and `-2.2 C` / `-2.4 C` cooler
-    battery/SoC floor (`27.1 C / 32.2 C`).
-- **Image & Link Margins**:
-  - Boot image: **110,071,808 B** (2x bit-exact SHA-256 deterministic, `807/1023 B` `--mode prod` boot-args with `216 B` headroom and zero new production boot-args),
-    **~12.80 MiB** (`13,417,984 B`) free space in the 48 MiB FAT32 ESP (`--mode prod`),
-    **127.03 MiB** (`133,201,920 B`) trailing Android boot margin.
-  - Kernel: **0** unresolved symbols, `__DATA = 0x1dc000` (`48 KiB` below `0x1e8000` limit),
-    `__TEXT_EXEC + __KLD = 0xb58000` (`0x38000` / `224 KiB` headroom),
-    prelink `1` missing / `11` stubbed (0 regressions).
-- **Host Verification**:
-  - `python3 -B tools/test.py`: **86/86 targets PASS** (65/65 driver ASan+UBSan
-    suites, 11/11 strict C11/C++17 header syntax checks, and 10/10 hygiene,
-    pack/codesign/guard, camera metallib, VPU VideoToolbox pack, and
-    `analyze_perf_trace` / `usb_perf_client` / `compare_ab_runs` /
-    `test_perf_tools` checks).
+Low-level DWC3 interface layouts, endpoint numbers, and register states are
+documented in [drivers/connectivity/README.md](../drivers/connectivity/README.md).
+
+- **Supported functionality**:
+  - USB peripheral CDC-NCM Ethernet (`en0`, `tb376fc-usb-ncm=1`) yielding the
+    default route to Wi-Fi (`en1`) when wireless networking is active.
+  - Dual-role USB-OTG host mode (`tb376fc-otg-host=2`) for USB HID keyboards,
+    mice, Mass Storage devices, and USB-C dock transitions.
+  - Verification-only `TDBG` console, command, and `PRF1` trace transport
+    (`tb376fc-usb-dbg=1`), sharing a unified kernel binary with `--mode prod`
+    while omitted from production USB descriptors and left unconfigured in DWC3
+    hardware when disabled.
+- **Validation coverage**:
+  - **Device-verified**:
+    - USB 2.0 High-Speed (480 Mbps) peripheral enumeration and physical USB-C
+      cable unplug/replug re-enumeration on Linux hosts.
+    - Production (`--mode prod`) 3-interface enumeration (`IF 0..2`, 103 B
+      configuration descriptor) with zero debug interface (`0xFF/0xDB`) and
+      zero debug Bulk endpoints (`0x02`/`0x82`) exposed in sysfs or raw
+      descriptors across initial boot and cable replug, with all five Android
+      `_b` boot partitions verified SHA-256 unchanged after returning to
+      Android.
+    - Production-mode CDC-NCM bidirectional IPv4 connectivity on Linux while
+      awake, display-off traffic gating during S2Idle, and automatic
+      connectivity recovery after screen wake and after USB-C cable replug.
+    - Verification (`--mode verify`) 4-interface enumeration (`IF 0..3`, 126 B
+      configuration descriptor, `DALEPENA` `0xBF`), concurrent `TDBG` commands,
+      complete `PRF1` trace pulls, and zero-loss CDC-NCM traffic over shared
+      DWC3 Bulk endpoints, plus S2Idle `ncm_gate=1` sleep gating and automatic
+      NCM recovery on wake.
+    - USB-OTG HID and Mass Storage operation, and USB-C DisplayPort Alt-Mode
+      output at 3840x2160 at 60 Hz SDR with DP Audio.
+  - **Host-tested**:
+    - USB 3.x SuperSpeed configuration descriptor generation (121 B production,
+      156 B verification).
+    - Production DWC3 `DALEPENA` (`0x8F`) endpoint-enable bitmask, physical
+      endpoint 4/5 TRB and transfer-resource suppression, and EP0 STALL
+      responses for String `#5` and out-of-range interfaces.
+    - Same-tick USB bus reset `configGeneration` re-arming and VBUS
+      disconnect/re-enumeration transitions (`test_usb_net_dbg`,
+      `test_usb_vbus`, `test_usb_vbus_c11`, `test_usb_otg`).
+- **Known limitations & pending checks**:
+  - Pending live-device validation: physical USB 3.x SuperSpeed peripheral
+    enumeration and Windows host CDC-NCM interoperability.
+  - **Unsupported**: USB Audio Class DACs, external UVC webcams, USB Ethernet
+    host adapters, and USB4 / Thunderbolt.
+
+### Other Subsystems: Unsupported Features & Validation Boundaries
+
+- **Absent Apple Silicon and optional hardware blocks** (**Unsupported**):
+  TB376FC has no Apple Neural Engine (`ANE`), Secure Enclave Processor (`SEP` —
+  Face ID, Touch ID, Apple Pay, and hardware SEP keybags are unavailable;
+  keystore state uses `AppleKeyStoreState` + `SoftwareAES`), ProRes hardware
+  codec, GPS/GNSS, cellular modem, NFC, UWB, or rear camera LED flash.
+- **Wi-Fi and Apple Continuity**:
+  - **Device-verified**: 2.4 and 5 GHz single-link `802.11a/b/g/n/ac/ax`
+    station association with WPA2/WPA3-Personal.
+  - **Unsupported**: 6 GHz operation, Wi-Fi 7 (`802.11be`) Multi-Link Operation
+    (MLO) and 320 MHz channels, 802.1X WPA-Enterprise, Personal Hotspot
+    soft-AP, and AWDL-based Continuity features (AirDrop, Handoff, Sidecar,
+    Universal Control, Continuity Camera, AirPlay P2P).
+- **Video codecs and graphics translation**:
+  - **Device-verified**: `H8.videodecoder` + Iris 3.3 VPU 8-bit 4:2:0 H.264 and
+    HEVC hardware decode up to 4K (4096x2304); Metal translation through
+    `NativeAdrenoMetal` -> `metal2vulkan-runtime` -> Mesa Turnip on single-RB0
+    scheduling.
+  - **Unsupported**: 10-bit / HDR10 / Dolby Vision hardware decode, VP9, AV1,
+    hardware video encoding (`VTCompressionSession`), hardware ray tracing,
+    mesh shaders, Metal 3 sparse resources, and hardware multi-RB preemption.
+- **Internal and external display**:
+  - **Device-verified**: Internal 3504x2190 60/120 Hz SDR scanout
+    (`MaxNumLayers=1` single composited plane) and external USB-C DP Alt-Mode up
+    to 3840x2160 at 60 Hz SDR with DP Audio.
+  - **Host-tested**: External DP refresh rates above 60 Hz
+    (`tb376fc-dp-max-hz`; capped at 60 Hz by default).
+  - **Unsupported**: Internal 144 Hz panel mode, HDR/EDR, HDCP, and DisplayPort
+    MST daisy-chaining. Switching external displays from mirroring to Stage
+    Manager extended desktop in iPadOS 27 requires an attached mouse/trackpad
+    and keyboard.
+- **Camera and accessory bridges**:
+  - **Implemented** (not device-verified): Pogo-pin keyboard/trackpad bridge in
+    `drivers/sensors/` (no physical pogo accessory tested).
+  - **Unsupported**: ANE-dependent camera effects (Portrait, Studio Light,
+    Center Stage) and RAW DNG capture.
+- **Power management and charging**:
+  - **Device-verified**: Coordinated S2Idle sleep (`PSCI CPU_SUSPEND`, GMU CX
+    slumber, Dual-DSI ULPS, peripheral worker parking) and autonomous PMIC
+    charging with read-only OS battery telemetry (`tb376fc-chg-ctrl=0`).
+  - **Unsupported**: S3 suspend-to-RAM and host-controlled charge thresholds.
+
+## Measured Hardware Baseline
+
+Measured on TB376FC hardware booted via RAM-only `fastboot boot` (without
+flashing Android boot partitions) running iPadOS 27.0.1 (`24A446`) built from
+`UniXNU-tb376fc` and `uefi-tb376fc`:
+
+- **120 Hz native 3504x2190 graphics and thermal behavior**:
+  - Counterbalanced 3x `AB/BA/AB` profile (6 cold-matched 33.3 C boots per arm,
+    `frame_source=DPU_LATCH`, 0 dropped frames, peak CPU 80.0–84.4 C < 85.0 C):
+    4-scene pooled 80.31 AG FPS (85.5 Raw FPS, P99 58.35 ms, 13.82% frames
+    > 16.67 ms), with `HOME_SWIPE` 99.17 AG FPS, `CONTROL_CENTER` 66.12 AG FPS,
+    `TODAY_VIEW` 65.41 AG FPS, `MULTITASK_SWITCH` 78.38 AG FPS, and
+    `VERTICAL_SCROLL` (`Preferences.app`) 111.09 AG FPS (P99 16.75 ms).
+  - Sustained 15-cycle (> 17.5-minute) thermal soak (33.3 C -> 38.7 C battery,
+    0 GPU hangs, 0 SMMU faults, peak CPU 84.4 C): hot steady-state (`r4..r13`)
+    84.5 Raw FPS, 4-scene pooled 79.20 AG FPS, `CONTROL_CENTER` 66.72 AG FPS,
+    and `VERTICAL_SCROLL` 111.8 FPS.
+  - Optional 2880x1800 QSEED4 scaling (`tb376fc-dpu-scale=2`): 91.16 Raw FPS,
+    4-scene pooled 86.18 AG FPS, `CONTROL_CENTER` 73.96 AG FPS. Native
+    3504x2190 (`tb376fc-dpu-scale=0`) remains the default.
+  - Scanout integrity: lossless `FBCAP001` framebuffer captures (`blk16=0`,
+    `hrow=0`, 0 stripe seams, 0 SMMU faults) across Home, Control Center, Today
+    View, App Switcher, and `Preferences.app`, with `tb376fc-disp-sync=1`
+    eliminating Home <-> App Switcher pre-commit flashes (0/110 across 3 cold
+    boots).
+- **Video decode, camera, boot time, and standby**:
+  - **Iris 3.3 VPU (576 MHz, 0 SMMU faults)**: 8-bit 4:2:0 H.264 10-frame
+    IDR+9P at 6.44 ms/frame (~155 FPS), 1920x1080 Main CABAC with exact display
+    crop (23.45 ms), 8-bit Main HEVC (9.81 ms), and multi-session concurrent
+    decode with zero orphaned DMA leaks.
+  - **Camera**: Rear OV13B10 3840x2160 (`420v` and `420f`) with GT9772 VCM CAF
+    and front 1632x1224 capture via Adreno 825 Metal GPU ISP demosaic, JPEG and
+    H.264 `.mov` capture in `Camera.app`, and clean S2Idle sleep abort/resume.
+  - **Warm boot**: Unchanged-addon stamp preservation (`wr=0 -> ngpu_mm=0`)
+    reaches `SpringBoard` in 43.1–49.3 s (-38.7 s vs cold LaunchServices
+    rebuild).
+  - **S2Idle standby and Android boot-partition integrity**: 5 consecutive
+    S2Idle sleep/wake cycles resume directly to 120 Hz UI with 0 SMMU faults;
+    5-minute Lock-Screen S2Idle holds 27.1 C battery / 32.2 C SoC floor; all 5
+    Android `_b` boot partitions (`boot_b`, `init_boot_b`, `vendor_boot_b`,
+    `dtbo_b`, `vbmeta_b`) remain SHA-256 identical across verification runs
+    (persistent UniXNU Data/NVRAM writes remain confined to the LBA-firewalled
+    Data container).
+- **Image and link budgets**:
+  - Deterministic 110,071,808 B Android v4 `boot.img` with 12.79 MiB free in
+    the 48 MiB FAT32 ESP, 0 unresolved kernel symbols, `__DATA = 0x1e0000`
+    (32 KiB below `0x1e8000`), and `__TEXT_EXEC + __KLD = 0xb58000` (224 KiB
+    below `0xb90000`). See [docs/build-guide.md](build-guide.md) for
+    `boot-args` size gates and packaging options.
+  - Host test suite (`python3 -B tools/test.py`): 88/88 targets PASS (65
+    ASan+UBSan suites, 11 header checks, 12 hygiene and packaging checks).

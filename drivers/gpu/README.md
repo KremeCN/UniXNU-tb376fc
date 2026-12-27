@@ -6,7 +6,8 @@ This directory contains the freestanding XNU kernel mode driver (`AGXAccelerator
 
 - **Core Device, SMMU & Memory Safety (`Tb376fcAdreno825Core.cpp`, `Tb376fcAdreno825Ops.cpp`, `Tb376fcAdreno825Service.cpp`, `Tb376fcAdreno825Internal.h`, `Tb376fcAdreno825Runtime.h`)**:
   - 3D slice initialization, TrustZone PAS Zap shader (`PAS_ID=13`), SMMU page-table pool (`ptPool`), LLCC coherence + `VM_WIMG_WCOMB` mapping validation, `BoMap` overlap/`iova0` guard, and bounded GPU fault recovery.
-  - **LLCC Scanout Marker (`tb376fc_a825_mark_dpu_scanout_llcc_pa`)**: Exported from `Tb376fcAdreno825Ops.cpp` for DPU direct scanout (`NativeLegacyDisplay.cpp`) to mark display-cached scanout BOs so `0x7102` skips redundant host `dc civac` flushes while preserving GPU PTE `attrIdx=2` (WBWA-LLCC) and non-cacheable dominance.
+  - **Coherent NC/OSH Scanout Marker & Optional LLCC Mode (`tb376fc_a825_mark_dpu_scanout_pa`, `tb376fc_a825_mark_dpu_scanout_llcc_pa`)**: By default (`tb376fc-dpu-llcc=0`), `NativeLegacyDisplay.cpp` calls `tb376fc_a825_mark_dpu_scanout_pa(pa0)` so direct-scanout surfaces downgrade once to Normal-NC/OSH (`hasCacheable=false`), eliminating redundant `0x7102` host `dc civac` flushes without DPU snoops of stale CPU cache lines. Opt-in `tb376fc-dpu-llcc=1|2` uses `tb376fc_a825_mark_dpu_scanout_llcc_pa(pa0)` with Stage-1 WBWA-LLCC (`attrIdx=2`) dominance.
+  - **Front-Buffer VBlank Latch Guard (`tb376fc_a825_set_dpu_latch_pending`)**: Zero-allocation fail-closed Gen8 PM4 IB1/IB2 streaming scanner (`Tb376fcA825Pm4ScanCtx`, default `tb376fc-dpu-latch-guard=1`) that holds only GPU submits referencing the actively scanning `shown_surf` IOVA range until hardware DPU VBlank latch completes (with `12 ms` timeout safety release), preventing mid-scanout in-place linear RT overwrites while preserving zero-wait 120 Hz pipelining on 3rd-buffer and offscreen work.
 - **Dependency-Preserving Software Priority Scheduler (`Tb376fcAdreno825Scheduler.h`)**:
   - Always-on balanced mode (`kA825SchedModeBalanced`) on single ringbuffer RB0 with 5 priority tiers (`Compositor` > `InteractiveFg` > `RealtimeMedia` > `Normal` > `Background`).
   - Preserves strict per-`(clientId, queueId)` FIFO ordering, applies transitive priority inheritance on fence/surface waits (preventing priority inversion and deadlock), bounds non-compositor RB0 inflight depth (`maxTotalInflight=6`, `maxCompInflight=4`, `maxFgInflight=2`, `maxNormalInflight=2`, `maxBgInflight=1`), enforces anti-starvation aging (`4 ms`/tier, `16 ms` hard promotion), and uses wrap-safe 32-bit modular fence arithmetic.
@@ -35,6 +36,8 @@ This directory contains the freestanding XNU kernel mode driver (`AGXAccelerator
   - `Tb376fcMetalSyncPolicy.h`: Pure-C++ RB0-ordered `waitUntilScheduled` sync classifier used by Metal patch `0017`.
   - `Tb376fcLockScreenClockFix.h`: Landscape/portrait adaptive Lock Screen clock normalization across `SpringBoard`, `PosterKit`, and `PosterBoard`.
   - `Tb376fcExternalWallpaperFix.h`: `PaperBoardUI` external display faux-scene snapshot retry fix for `SpringBoard` (`_isSnapshotting` scheduling deadlock recovery).
+  - `Tb376fcBackdropOpt.h`: Client-server display timing & presentation modifier synchronizer (`tb376fc-disp-sync=1` default, `quartzcore_linked=False`): reconciles `AppleInternalDisplay` `DisplayTimings` to a 2-quanta horizon in `backboardd` and aligns `SpringBoard` `CAPresentationModifierGroup` flushes with `CATransaction` Phase-1 commits and cross-process `CARenderServer` `CA::Render::Shmem` slot flips, plus opt-in `tb376fc-backdrop-opt` helpers (default `0`).
+  - `Tb376fcMetalHotPath.h`, `Tb376fcMetalPerfTrace.h`, `Tb376fcTurnipCcOptPolicy.h`: Lock-free device/caller/texture caches, inline `TbMetalOwnerTable` / `TbMetalSurfaceList`, opt-in `0x7104` `PRF1` userspace trace packing, and Turnip autotune policy helpers.
   - `test_gpu_addon.cpp`: 25-suite host ASan+UBSan verifier covering AdrenoMetal patches (`0001..0022`), Turnip patches (`0001..0011`), `metal2vulkan` patches (`0001..0004`), Lock Screen / `PosterBoard` clock math, WindowServer assembly scaling, external wallpaper retries, Metal sync policy, and encoder bind-cache dedup (paired with `test_metal_perf_trace`, `test_metal_hot_path`, `test_backdrop_opt`, `test_turnip_cc_opt`, `test_turnip_exact_height`, and `test_tu_tiling_cache`).
 - **Metal Bridge & Frontend Tuning (`patches/adreno-metal/0017..0022`)**:
   - `0017`: RB0-ordered `waitUntilScheduled` sync policy (`Tb376fcMetalSyncPolicy.h`), RenderServer scanout seed-bump skip, cacheable-surface seed-skip & post-GPU seed advance, `didModifyRange:` sub-range D-cache cleaning, and atomic `NBBuffer` cache-kind tracking.
@@ -58,6 +61,8 @@ This directory contains the freestanding XNU kernel mode driver (`AGXAccelerator
 
 - `tum=n` — Keep Turnip GMEM-NoBin mode active (required default on Gen8.6.0).
 - `tb376fc-gpu-ifpc=0|1|2` — Select GMU IFPC & S2Idle CX slumber mode (`2` = full IFPC + HFI `opp=0/bw=0` slumber).
+- `tb376fc-dpu-latch-guard=0|1` — Enable/disable `shown_surf`-IOVA-aware KMD DPU VBlank latch guard (default `1`).
+- `tb376fc-disp-sync=0|1|2|3` — Enable/disable 2-quanta `DisplayTimings` & `SpringBoard` presentation-modifier synchronization (default `1`).
 - `tb376fc-gpu-cam-pace=0|1` — Enable/disable camera-active compositor GPU pacing (default `1`).
 - `tb376fc-pool-defer=0|1` — Defer cold-DRAM background pool pre-zeroing until post-SpringBoard (default `1`).
 - `m2v-inline-encode=1` — Optional rollback override to force synchronous RenderServer Metal encoding (default is async).
@@ -109,6 +114,16 @@ clang++ -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined \
 clang++ -std=c++17 -O2 -pthread -Wall -Wextra -Werror -fsanitize=address,undefined \
   -Idrivers/gpu/metal drivers/gpu/metal/test_gpu_addon.cpp -o /tmp/test_gpu_addon && /tmp/test_gpu_addon
 
-# 9. Turnip GMEM NoBin Policy, CCU/Reap, Shader Tuning, BO Cache & StoreDontCare (11 suites; extracts headers from patches/turnip/0005..0006)
+# 9. Turnip GMEM NoBin Policy, CCU/Reap, Shader Tuning, BO Cache & StoreDontCare (11 suites)
 python3 -B tools/test.py --suite test_gpu_gmem_policy
+
+# 10..15. Metal PerfTrace (13 suites), Display Sync / BackdropOpt (8 suites), Metal Hot-Path (21 suites),
+#         Turnip CC Autotune (16 suites), Exact-Height Linear RT (11 suites) & Tiling/FB Pool Cache (6 suites)
+python3 -B tools/test.py \
+  --suite test_metal_perf_trace \
+  --suite test_backdrop_opt \
+  --suite test_metal_hot_path \
+  --suite test_turnip_cc_opt \
+  --suite test_turnip_exact_height \
+  --suite test_tu_tiling_cache
 ```

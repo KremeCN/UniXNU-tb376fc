@@ -30,7 +30,7 @@ across all TB376FC XNU drivers (`libtb376fc_common.a`).
     to `tb376fc-a1-tier`), shared standby audio/power state machine, diagnostic
     standby ring buffer, and persistence retry backoff.
 - **Binary Performance Trace Ring (`Tb376fcPerfTrace.{h,c}`)**:
-  - Freestanding ISO C11 lock-free `PRF1` binary trace ring (64 B header + 65,536 x 32 B events = 2 MiB) spanning Touch, Metal/KMD, DPU, and CPU EPSS events, pulled over the USB debug channel (`CMD_PERF_CTRL 0x8E` / `CMD_PERF_PULL 0x8F`).
+  - Freestanding ISO C11 lock-free `PRF1` binary trace ring (64 B header + 262,144 x 32 B events = 8 MiB) spanning Touch, Metal/KMD, DPU, and CPU EPSS events, pulled over the USB debug channel (`CMD_PERF_CTRL 0x8E` / `CMD_PERF_PULL 0x8F`) in `--mode verify` engineering builds.
   - Strictly opt-in via `tb376fc-perf-trace=1` (and forbidden in `tools/pack.py --mode prod`): allocates **0 bytes** of kernel memory and reduces to a single relaxed atomic load when disabled; exports strong `tb376fcPerfTraceEnabled()` / `tb376fcPerfTraceRecord()` overrides for subsystem weak hooks.
 - **Warm LaunchServices Preservation (`patches/xnu/0010-bsd-kern-exec-boot-runtime-hooks.patch`, `tests/test_warm_ls_stamp.c`)**:
   - `tb376fc_ngpu_install_changed()` in `native_gpu_addon_install()` distinguishes real addon changes (`wr > 0`, extraction/stamp error, or `tb376fc-ngpu-force=1`) from unchanged files (`wr == 0 && failed == 0 && same == count`), updating `.ngpuadd2.stamp` while returning `0` so `tb376fc_sysapps_refresh_caches()` preserves valid `.csstore` LaunchServices caches without a redundant cold rebuild.
@@ -39,7 +39,7 @@ across all TB376FC XNU drivers (`libtb376fc_common.a`).
 
 ## Verification
 
-The standalone common ASan+UBSan suites (`drivers/common/tests/test_perf_trace.cpp` — 7 tests, `drivers/common/tests/test_qcom_ipc_smmu.cpp` — 23 tests, and `tests/test_warm_ls_stamp.c` — ISO C11 `-pedantic`), strict ISO C11/C++17 header syntax checks, and kernel archive safety gates are tested automatically via:
+The common ASan+UBSan and ISO C11 `-pedantic` suites (`drivers/common/tests/test_perf_trace.cpp` — 8 tests, `drivers/common/tests/test_qcom_ipc_smmu.cpp` — 23 tests, `tests/test_warm_ls_stamp.c`, `tests/test_ui_identity_and_ext_disp.c`, `tests/test_psci_deep_idle.c`, `tests/test_native_swap_guard.c`, and `tools/perf/analyze_perf_trace.py --self-test`), strict ISO C11/C++17 header syntax checks, and kernel archive safety gates are tested automatically via:
 
 ```bash
 python3 -B tools/test.py --suite common --suite headers --suite power --suite audio --suite storage

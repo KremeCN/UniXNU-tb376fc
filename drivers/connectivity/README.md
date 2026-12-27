@@ -1,42 +1,136 @@
 # TB376FC Connectivity Drivers (Wi-Fi, Bluetooth, USB/OTG/NCM, microSD)
 
-This directory contains the freestanding XNU connectivity drivers for the **Lenovo Xiaoxin Pad Pro 13 (TB376FC / Qualcomm SM8735P)**:
+This directory contains the freestanding XNU connectivity drivers for the
+**Lenovo Xiaoxin Pad Pro 13 (TB376FC / Qualcomm SM8735P)**.
 
-- **Qualcomm WCN7750 ("Orne") Wi-Fi (`wifi/`)**:
-  - WPSS/WLFW QMI + QRTR remoteproc bring-up, CE/HTC/WMI control path, 802.11 passive/active scan, WPA2-PSK/WPA3-SAE association & 4-way handshake (`Tb376fcWcn7750*.{h,cpp}`, `Tb376fcWifiProto.{h,cpp}`), SRNG ring datapath (`Tb376fcWcn7750Datapath.{h,cpp}`), Apple80211 / `en1` IOKit bridge (`Tb376fcWifiApple80211.{h,c}`, `Tb376fcWifiIoKit.cpp`), and S2Idle power-save FSM + WFR1 forensic ring (`Tb376fcWifiPs.h`).
-  - Unassociated periodic background RF rescans use a 180 s TTL (`TB376FC_A11_HW_SCAN_TTL_UNASSOC_BG_MS`) and are deferred by 5 s (`Tb376fcWifiPsTouchGate`) whenever active touch occurred within the last 2 s, while keeping associated roaming/beacon scans (30 s TTL), empty-cache foreground scans, and explicit user/Settings scans (`TB376FC_A11_ACT_HW_SCAN_INTERACTIVE`) immediate.
-  - Loads device MAC from persistent calibration data when present, falling back to a locally-administered placeholder address (`02:00:00:...`).
+## Subsystems
 
-- **Qualcomm WCN7750 Bluetooth (`bt/`)**:
-  - GENI UART HCI + NVM/TLV patch loader (`Tb376fcBt.{h,cpp}`, `bt_bridge.inc`), Skywalk userspace HCI bridge (`Tb376fcBtSkywalkTransport.{h,c}`, `Tb376fcBtHciBridge.{h,c}`), wideband speech mSBC codec (`Tb376fcBtMsbc.{h,c}`), BLE/Classic HID engine & `IOHIDDevice` registration (`Tb376fcBtEngine.{h,cpp}`, `Tb376fcBtHidService.{h,cpp}`, `Tb376fcBtHidRegistration.cpp`), and Wi-Fi/BT 2.4 GHz coexistence & S2Idle scan pacing (`Tb376fcBtTiming.h`).
-  - Hardened SCO/SMP/ACL/HID handling: delayed SCO `NUM_COMPLETED_PKTS` credit-gate resync after auto-bypass, multi-link `SYNC_CONN_COMPLETE` runtime preservation, `SYNC_CONN_CHANGED` mSBC RX accumulator reset, atomic pending SCO codec flags on TX queue overflow, synthetic LE Connection Complete error on rejected deferred `0x2043`, strict LE `PB=0/2` SMP gating (isolating Classic A2DP/gamepad ACL and LE `PB=1` continuation fragments), expanded SC-stripped RPA fallback (`0x05`/`0x0D`), and spec-exact parallel-array `0x13` credit parsing, peer ATT MTU negotiation, and Classic L2CAP disconnect cleanup in `Tb376fcBtEngine`.
-  - Loads factory BD_ADDR from calibration/boot-arg when present, falling back to a locally-administered placeholder address.
+### Qualcomm WCN7750 2.4/5 GHz Wi-Fi (`wifi/`)
 
-- **DWC3 USB Device, USB-OTG Host/DRD, DebugLog & CDC-NCM (`usb/`)**:
-  - Synopsys DWC3 USB device controller (`Tb376fcDwc3Usb.{h,cpp}`) with QSCRATCH VBUS tracking and S2Idle PHY suspend (`Tb376fcDwc3VbusTrack.h`).
-  - Dual-Role USB-OTG / xHCI host driver (`Tb376fcUsbOtg.{h,cpp}`) with SPMI Type-C CC/Rp/Rd observer, UCSI v2 GLINK mux, PC-cable hard-latch safety, HID keyboard/mouse, and USB Mass Storage (BOT) support.
-  - Hardened USB-C dock concurrency & recovery: Halted-endpoint `RESET_EP` + `SET_TR_DEQ` recovery on `CC_SPLIT_XACT_ERR (36)` and `CC_TRB_ERR (5)` across control/bulk/HID/mouse-burst paths, mouse-burst unread DMA slot overwrite guard, 64-TRB Event Ring non-match drain, full ADSP UCSI PPM `SET_UOR`/`SET_PDR` handshake with mandatory `ACK_CC_CI`, MSC BOT Reset Recovery on invalid CSW / reserved status (fast-failing on timeout), and ordered DP Alt-Mode teardown before live Pin Assignment C <-> D QMP Combo PHY transitions (in `drivers/display/dp/Tb376fcDpAltMode.cpp`).
-  - Lock-free framed USB DebugLog (`Tb376fcUsbDebugLog.{h,cpp}`) supporting `CMD_SWIPE (0x86)` profiles `1..15` and the opt-in `PRF1` binary PerfTrace channel (`CMD_PERF_CTRL 0x8E`: `PRF0`/`PRFR`/`PRFE`/`PRFD`; `CMD_PERF_PULL 0x8F`: `PRFP` streaming `PKT_PERF_DATA 0x0B` chunks with offset resume), alongside CDC-NCM (`en0`, Wi-Fi yield aware) networking (`Tb376fcUsbNcm*.{h,cpp}`).
+- Implements WPSS/WLFW QMI + QRTR remoteproc bring-up, CE/HTC/WMI control,
+  2.4 GHz (Ch 1..13) and 5 GHz (UNII-1/2A/2C/3) single-link station scanning,
+  WPA2-PSK/WPA3-SAE association and 4-way handshake (`Tb376fcWcn7750*.{h,cpp}`,
+  `Tb376fcWifiProto.{h,cpp}`), SRNG ring datapath
+  (`Tb376fcWcn7750Datapath.{h,cpp}`), Apple80211 / `en1` IOKit integration
+  (`Tb376fcWifiApple80211.{h,c}`, `Tb376fcWifiIoKit.cpp`), and S2Idle
+  power-save state tracking (`Tb376fcWifiPs.h`). 6 GHz, 802.11be MLO/EHT,
+  802.1X enterprise, Personal Hotspot, and AWDL are not implemented.
+- Unassociated periodic background RF rescans use a 180 s TTL
+  (`TB376FC_A11_HW_SCAN_TTL_UNASSOC_BG_MS`, bypassed immediately after an
+  unexpected AP disconnect) and defer by 5 s (`Tb376fcWifiPsTouchGate`) after
+  recent touch input, while associated roaming scans (30 s TTL), empty-cache
+  foreground scans, and interactive Settings scans execute immediately.
+- Loads the station MAC from persistent calibration data when available,
+  falling back to a locally administered placeholder address (`02:00:00:...`).
 
-- **SDHCI microSD Card Reader (`sdcard/`)**:
-  - Qualcomm SDCC2 SDHCI controller driver (`Tb376fcSdcard.{h,Core.cpp,Xnu.cpp}`) with hotplug card-detect, SDHC/SDXC block I/O, and S2Idle quiesce/resume.
+### Qualcomm WCN7750 Bluetooth (`bt/`)
+
+- Implements GENI UART HCI + NVM/TLV patch loading (`Tb376fcBt.{h,cpp}`,
+  `bt_bridge.inc`), Skywalk userspace HCI transport
+  (`Tb376fcBtSkywalkTransport.{h,c}`, `Tb376fcBtHciBridge.{h,c}`), wideband
+  speech mSBC coding (`Tb376fcBtMsbc.{h,c}`), BLE/Classic HID and `IOHIDDevice`
+  registration (`Tb376fcBtEngine.{h,cpp}`, `Tb376fcBtHidService.{h,cpp}`,
+  `Tb376fcBtHidRegistration.cpp`), and 2.4 GHz coexistence / S2Idle scan pacing
+  (`Tb376fcBtTiming.h`).
+- Includes SCO credit-gate resynchronization, multi-link `SYNC_CONN_COMPLETE`
+  preservation, `SYNC_CONN_CHANGED` mSBC accumulator reset, LE `PB=0/2` SMP
+  filtering, SC-stripped RPA fallback, parallel-array `0x13` credit parsing,
+  peer ATT MTU negotiation, and Classic L2CAP disconnect cleanup.
+- Userspace `BlueTool` (`bt/userspace/BlueTool.c`, built as `bt-userspace` by
+  `tools/build.py` and 4K-signed as `sbin/BlueTool` by `tools/pack.py`) serves
+  the `com.apple.BlueTool` MachService dictionary protocol for `bluetoothd` and
+  synchronizes startup against `kern.qbt_power_on` when
+  `tb376fc-bt-settings=1`.
+
+### DWC3 USB Peripheral, CDC-NCM, DebugLog & USB-OTG (`usb/`)
+
+#### Shared DWC3 Controller & Re-Enumeration Sync
+
+- CDC-NCM wired networking (`Tb376fcUsbNcm*.{h,cpp}`, Bulk OUT `0x01`, Bulk IN
+  `0x81`, Interrupt IN `0x83`) and verification-only framed `TDBG` DebugLog
+  (`Tb376fcUsbDebugLog.{h,cpp}`, Bulk OUT `0x02`, Bulk IN `0x82`) share the
+  single Synopsys DWC3 peripheral engine (`Tb376fcDwc3Usb.{h,cpp}`) through
+  `Tb376fcUsbBulkRouter`.
+- Both `Tb376fcUsbNcmEngine` and `Tb376fcUsbDbgSession` track
+  `Tb376fcDwc3Engine::configGeneration` (`boundConfigGen`) so bus resets,
+  same-tick `SET_CONFIGURATION(1)` / `SET_INTERFACE` re-enumerations, and
+  QSCRATCH VBUS suspend/resume edges (`Tb376fcDwc3VbusTrack.h`) cleanly re-arm
+  Bulk RX/TX transfers.
+- `en0` (`Tb376fcUsbNcmNetV4.cpp`) assigns local IPv4 `10.77.0.2/24` and yields
+  the default route and `configd` primary service to Wi-Fi (`en1`) when Wi-Fi
+  is enabled. During S2Idle display sleep (`st=3`), the 500 ms tethered USB
+  poll loop asserts `ncm_gate=1` to gate host broadcast traffic until wake.
+
+#### Production vs Verification USB Isolation
+
+`Tb376fcDwc3Config::enableDebugInterface` defaults fail-closed to `false` and
+is enabled only when `tb376fc-usb-dbg=1` and `tb376fc-usb-dbg-probe!=1`
+(`tb376fcDwc3ResolveDebugInterfaceEnable()`), allowing `--mode prod` and
+`--mode verify` to share one unified kernel binary:
+
+| Property | Production (`enableDebugInterface = false`) | Verification (`enableDebugInterface = true`) |
+|---|---|---|
+| `Tb376fcUsbDebugLog` runtime state | Disabled (`TB376FC_USBDBG_ERR_DISABLED`, 0 B bounce DMA) | Active (`TDBG` console mirror, commands, optional `PRF1` pull) |
+| Configuration `bNumInterfaces` | 3 (`IF 0..2`) | 4 (`IF 0..3`) |
+| Configuration `wTotalLength` | 103 B (High-Speed) / 121 B (SuperSpeed) | 126 B (High-Speed) / 156 B (SuperSpeed) |
+| `IF 0` | Vendor placeholder (`0xFF/0xFE/0x02`, 0 EPs) | Vendor placeholder (`0xFF/0xFE/0x02`, 0 EPs) |
+| `IF 1` | CDC-NCM Control (`0x02/0x0D/0x00`, Interrupt IN `0x83`) | USB Debug (`0xFF/0xDB/0x01`, Bulk OUT `0x02` / IN `0x82`) |
+| `IF 2` | CDC-NCM Data (`0x0A/0x00/0x01`, Alt 0: 0 EPs, Alt 1: Bulk `0x01`/`0x81`) | CDC-NCM Control (`0x02/0x0D/0x00`, Interrupt IN `0x83`) |
+| `IF 3` | Not present (EP0 requests to `wIndex >= 3` STALL) | CDC-NCM Data (`0x0A/0x00/0x01`, Alt 0: 0 EPs, Alt 1: Bulk `0x01`/`0x81`) |
+| IAD / CDC Union / Notification `wIndex` | IAD `[1, 2]`, Union `1 -> 2`, `wIndex = 1` | IAD `[2, 2]`, Union `2 -> 3`, `wIndex = 2` |
+| String descriptor `#5` | Unassigned (STALL on EP0 `GET_DESCRIPTOR`) | `"TB376FC Bulk Debug"` |
+| DWC3 `phyEp 4/5` (`0x02` / `0x82`) | Zero `SETEPCONFIG`, `SETTRANSFRESOURCE`, or TRB init | Configured and TRB-initialized |
+| DWC3 `DALEPENA` bitmask | `0x8F` (bits 4 and 5 cleared) | `0xBF` (bits 0..5 and 7 enabled) |
+
+#### Dual-Role USB-OTG & USB-C Dock Coexistence (`Tb376fcUsbOtg.{h,cpp}`)
+
+- Shares the DWC3 core between peripheral mode and xHCI host mode through
+  `tb376fc_dwc3_usb_host_enter_quiesce()` and
+  `tb376fc_dwc3_usb_host_exit_recover()`, driven by an SPMI Type-C CC/Rp/Rd
+  observer and UCSI v2 GLINK mux for USB HID keyboards/mice and Mass Storage
+  (BOT).
+- Boot-time tethered PC-cable latching (`pcCableBootLatched = usbDbgActive ||
+  usbNcmActive`) remains active in `--mode prod` via `tb376fc-usb-ncm=1`,
+  preventing unintended host-mode role switches on a connected PC cable while
+  preserving `tb376fc-otg-host=2` role transitions for OTG peripherals and
+  USB-C docks.
+- Dock error recovery handles halted-endpoint `RESET_EP` + `SET_TR_DEQ` on
+  `CC_SPLIT_XACT_ERR (36)` and `CC_TRB_ERR (5)`, mouse-burst DMA ring bounds,
+  64-TRB Event Ring draining, ADSP UCSI PPM `SET_UOR`/`SET_PDR` + `ACK_CC_CI`
+  handshakes, MSC BOT Reset Recovery, and ordered DP Alt-Mode teardown across
+  Pin Assignment C <-> D QMP Combo PHY switches.
+
+### SDHCI microSD Card Reader (`sdcard/`)
+
+- Qualcomm SDCC2 SDHCI controller driver (`Tb376fcSdcard.{h,Core.cpp,Xnu.cpp}`)
+  with hot-plug card detection, SDHC/SDXC block I/O, and S2Idle suspend/resume.
 
 ## Boot Arguments
 
-- `tb376fc-wifi=0|1|2|3`, `tb376fc-wifi-probe=1`, `tb376fc-wifi-ro-probe=1`, `tb376fc-wifi-ps=0..3` — Control WCN7750 bring-up stage and power-save mode.
-- `tb376fc-bt=0|1`, `tb376fc-bt-sco=0|1` — Control WCN7750 Bluetooth and HCI SCO routing.
-- `tb376fc-otg-host=0|1|2`, `tb376fc-usb-otg=0|1`, `tb376fc-usb-dbg=0|1`, `tb376fc-usb-ncm=0|1` — Control DWC3 USB-OTG host mode (`tb376fc-otg-host=2` enables HID + Mass Storage), framed DebugLog, and CDC-NCM networking.
-- `tb376fc-sdcard=0|1|2` — Disable (`0`), read-only (`1`), or read/write (`2`) microSD storage.
+- `tb376fc-wifi=0|1|2|3`, `tb376fc-wifi-probe=1`, `tb376fc-wifi-ro-probe=1`,
+  `tb376fc-wifi-ps=0..3` — WCN7750 Wi-Fi bring-up stage and power-save mode.
+- `tb376fc-bt=0|1`, `tb376fc-bt-sco=0|1`, `tb376fc-bt-settings=0|1` — WCN7750
+  Bluetooth bring-up, SCO audio routing, and `BlueTool` Settings integration.
+- `tb376fc-usb-ncm=0|1`, `tb376fc-usb-vbus-track=0|1`, `tb376fc-otg-host=0|1|2`,
+  `tb376fc-usb-otg=0|1` — CDC-NCM peripheral networking, VBUS session tracking,
+  and USB-OTG xHCI host support (`tb376fc-otg-host=2` enables HID + Mass
+  Storage).
+- `tb376fc-usb-dbg=0|1`, `tb376fc-usb-dbg-probe=0|1` — Verification-only `TDBG`
+  debug interface and console/trace session (`tb376fc-usb-dbg=1` in
+  `--mode verify`; stripped and rejected in `--mode prod`).
+- `tb376fc-sdcard=0|1|2` — Disable (`0`), read-only (`1`), or read/write (`2`)
+  microSD storage.
 
 ## Host ASan + UBSan Unit Tests
 
-From the repository root, run all 16 connectivity ASan+UBSan suites via the unified runner (recommended):
+From the repository root, run all 16 connectivity ASan+UBSan suites via the
+unified runner:
 
 ```bash
 python3 -B tools/test.py --suite connectivity --suite headers
 ```
 
-Or invoke individual standalone suites manually (all compile with `-Wall -Wextra -Werror -fsanitize=address,undefined`):
+Or compile and run individual standalone suites manually:
 
 ```bash
 # 1. Wi-Fi (6 suites)
@@ -45,7 +139,6 @@ clang -std=c11 -pedantic -Wall -Wextra -Werror -fsanitize=address,undefined \
   -I$W $W/test_wifi_ps_c11.c -o /tmp/test_wifi_ps_c11 && /tmp/test_wifi_ps_c11
 clang -std=c11 -pedantic -Wall -Wextra -Werror -fsanitize=address,undefined \
   -I$W $W/Tb376fcWifiApple80211.c $W/test_wifi_apple80211.c -o /tmp/test_wifi_apple80211 && /tmp/test_wifi_apple80211
-# Compile shared Wi-Fi host objects + run test_wifi_ps (18 suites), test_wifi_c11, test_wifi_core, test_wifi_connect
 for s in Tb376fcWcn7750WlfwQmi Tb376fcWcn7750Scan Tb376fcWcn7750Assoc Tb376fcWifiProto Tb376fcWcn7750Datapath Tb376fcWifiProbe Tb376fcWcn7750; do
   clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -DTB376FC_WIFI_HOST_TEST=1 -I$W -Idrivers/common -c $W/$s.cpp -o /tmp/$s.o
 done
@@ -74,7 +167,7 @@ clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -DTB376FC_
 clang -std=c11 -pedantic -Wall -Wextra -Werror -fsanitize=address,undefined -DTB376FC_PERF_HOST_TEST=1 -Idrivers/common -c drivers/common/Tb376fcPerfTrace.c -o /tmp/perf_trace.o
 clang++ -std=c++17 -Wall -Wextra -Werror -Wno-unused-parameter -fsanitize=address,undefined -DTB376FC_USB_HOST_TEST=1 -DTB376FC_PERF_HOST_TEST=1 -I$U -Idrivers/audio -Idrivers/common $U/test_usb_net_dbg.cpp $U/Tb376fcUsbDebugLog.cpp $U/Tb376fcUsbNcm.cpp $U/Tb376fcDwc3Usb.cpp /tmp/perf_trace.o -o /tmp/test_usb_net_dbg && TB376FC_DBG_CAPTURE_OUT=/tmp/dbg_cap.bin /tmp/test_usb_net_dbg
 
-# 4. microSD (9 suites)
+# 4. microSD (1 suite, 9 sub-suites)
 S=drivers/connectivity/sdcard
 clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -I$S $S/Tb376fcSdcardCore.cpp $S/test_sdcard.cpp -o /tmp/test_sdcard && /tmp/test_sdcard
 ```

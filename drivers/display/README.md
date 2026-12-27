@@ -13,7 +13,7 @@ This directory contains the freestanding XNU internal display, frame-pacing, bac
   - **XNU `>>3` Timer-Slop Pre-Compensation & Rollover Guard in `armLatchTimer`**: XNU `thread_call_enter_delayed` adds `min(delay >> 3, 1000 us)` (+12.5%, capped at 1 ms) coalescing slop. `tb376fcDispCompensateTimerSlopUs()` pre-compensates coarse sleep deadlines (`(budget * 8) / 9` below 9 ms; `budget - 1000 us` at or above 9 ms) and `armLatchTimer()` requires `f == latchPreFrame` before coarse sleep so latch wakeups land cleanly before VBlank without frame-boundary rollover or line `>= 80` overshoots.
 - **ProMotion, Power, Color & Diagnostics**:
   - Adaptive 60/120 Hz ProMotion refresh scheduler with immediate first-touch `60/30 -> 120 Hz` ramp inside `latchTick()` before `kickSwapQueue()` (triggered via an `IOInterruptEventSource` wakeup from `tb376fc_promo_request_boost()` on `Tb376fcNovatekTouch.cpp` finger-down when `tb376fc_dfps_active_hz < 120`), stylus boost, PLL tracking, and VBlank underrun guard (`Tb376fcProMotion.h`).
-  - Dual-DSI ULPS sleep/wake power sequencing (`Tb376fcDispUlps.h`), linear color pipeline (`UCSC_IGC + PCC + GC_HPM`, `Tb376fcDpuPcc.h`), DPU LLCC/VBIF stage-1 caching (`Tb376fcDpuLlcc.h`), backlight service + soft wake ramp (`Tb376fcBacklightService.cpp`, `Tb376fcDisplayCore.h`), and optional lossless `FBCAP001` capture codec (`fbcap_codec.h`).
+  - Dual-DSI ULPS sleep/wake power sequencing (`Tb376fcDispUlps.h`), linear color pipeline (`UCSC_IGC + PCC + GC_HPM`, `Tb376fcDpuPcc.h`), DPU LLCC/VBIF stage-1 caching (`Tb376fcDpuLlcc.h`), opt-in hardware QSEED4 (`rev 0x3004`) split-LM internal render scaling (`Tb376fcDpuScaler.h`, `tb376fc-dpu-scale=0|1|2`: `0` native `3504x2190` default, `1` `2560x1600`, `2` `2880x1800`), backlight service + soft wake ramp (`Tb376fcBacklightService.cpp`, `Tb376fcDisplayCore.h`), and optional lossless `FBCAP001` capture codec (`fbcap_codec.h`).
 
 ## USB-C DisplayPort Alt-Mode & DP Audio (`dp/`)
 
@@ -33,6 +33,7 @@ This directory contains the freestanding XNU internal display, frame-pacing, bac
 - `tb376fc-dpu-latch-guard=0|1` — Enable/disable KMD `shown_surf`-IOVA-aware VBlank latch guard (default `1`).
 - `tb376fc-disp-sync=0|1|2|3` — Client-server `DisplayTimings` 2-quanta frame-target alignment, `SpringBoard` `CAPresentationModifierGroup` Phase-1 / shared-memory flip synchronization, and `IOMobileFramebuffer` `doSwapInfoNotify` presentation feedback (`1` = default synchronizer; `0` = off; `2|3` = optional FrameInfo feedback modes).
 - `tb376fc-dpu-llcc=0|1|2` — Select DPU scanout cache policy (`0` = coherent NC/OSH default with one-time KMD NC downgrade; `1|2` = opt-in DPU Stage-1 WBWA/ISH + LLCC scanout marking).
+- `tb376fc-dpu-scale=0|1|2` — Select internal render resolution / QSEED4 hardware scaling (`0` = native `3504x2190` default; `1` = `2560x1600`; `2` = `2880x1800`).
 - `tb376fc-dp=0|1|2|3` — Control DisplayPort Alt-Mode bring-up and external display activation (`0` = inert default).
 - `tb376fc-dp-max-hz=0|60..240` — Gated external DP refresh-rate ceiling (`0` = 60 Hz default).
 - `tb376fc-dp-audio=0|1|2` — Control DisplayPort audio (`0` = off, `2` = active `IOAudio2Device` output).
@@ -40,7 +41,7 @@ This directory contains the freestanding XNU internal display, frame-pacing, bac
 
 ## Host ASan + UBSan Unit Tests
 
-Run all 8 display suites via the unified test runner:
+Run all 9 display suites via the unified test runner:
 
 ```bash
 python3 -B tools/test.py --suite display
@@ -53,37 +54,41 @@ DPU=drivers/display/dpu
 DP=drivers/display/dp
 USB=drivers/connectivity/usb
 
-# 1. DPU per-surface fence pacing, LLCC notify & slop-safe latch scheduling (9 suites)
+# 1. DPU per-surface fence pacing, LLCC notify & slop-safe latch scheduling (11 suites)
 clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
   -I$DPU $DPU/test_dpu_pacing.cpp -o /tmp/test_dpu_pacing && /tmp/test_dpu_pacing
 
-# 2. DPU linear color pipeline (UCSC_IGC + PCC + GC_HPM)
+# 2. DPU QSEED4 split-LM hardware scaler (4 suites)
+clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
+  -I$DPU $DPU/test_dpu_scaler.cpp -o /tmp/test_dpu_scaler && /tmp/test_dpu_scaler
+
+# 3. DPU linear color pipeline (UCSC_IGC + PCC + GC_HPM)
 clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
   -I$DPU $DPU/test_dpu_pcc.cpp -o /tmp/test_dpu_pcc && /tmp/test_dpu_pcc
 
-# 3. Dual-DSI ULPS sleep/wake (6 suites)
+# 4. Dual-DSI ULPS sleep/wake (6 suites)
 clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
   -I$DPU $DPU/test_disp_ulps.cpp -o /tmp/test_disp_ulps && /tmp/test_disp_ulps
 
-# 4. Adaptive 120 Hz ProMotion, VBlank guard, touch boost & 2-stage latch timer (20 tests)
+# 5. Adaptive 120 Hz ProMotion, VBlank guard, touch boost & 2-stage latch timer (20 tests)
 clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
   -I$DPU $DPU/test_promotion.cpp -o /tmp/test_promotion && /tmp/test_promotion
 
-# 5. Backlight wake soft-ramp (4 suites)
+# 6. Backlight wake soft-ramp (4 suites)
 clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
   -I$DPU $DPU/test_bl_wake_ramp.cpp -o /tmp/test_bl_wake_ramp && /tmp/test_bl_wake_ramp
 
-# 6. DPU LLCC & VBIF Stage-1 cache policy (4 suites)
+# 7. DPU LLCC & VBIF Stage-1 cache policy (4 suites)
 clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
   -I$DPU $DPU/test_dpu_llcc.cpp -o /tmp/test_dpu_llcc && /tmp/test_dpu_llcc
 
-# 7. DP Alt-Mode external display, DisplayID, dual-LM clock scaling & DP Audio (15 suites)
+# 8. DP Alt-Mode external display, DisplayID, dual-LM clock scaling & DP Audio (15 suites)
 clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
   -DTB376FC_DP_HOST_TEST=1 -I$DP -I$USB -Idrivers/common \
   $DP/Tb376fcDpAltMode.cpp $DP/Tb376fcDpAudio.cpp $DP/test_dp_ext.cpp \
   -o /tmp/test_dp_ext && /tmp/test_dp_ext
 
-# 8. USB-OTG + DP Alt-Mode integrated suite (12 suites)
+# 9. USB-OTG + DP Alt-Mode integrated suite (12 suites)
 clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
   -DTB376FC_OTG_HOST_TEST=1 -DTB376FC_DP_HOST_TEST=1 -I$DP -I$USB -Idrivers/common \
   $USB/Tb376fcUsbOtg.cpp $DP/Tb376fcDpAltMode.cpp $DP/test_usb_dp.cpp \

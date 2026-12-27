@@ -11,8 +11,8 @@ Clean, `--fuzz=0` unified patch series for Lenovo Xiaoxin Pad Pro 13 (`TB376FC`,
   - `kits/XnuPrelink`: `34c8064`
 - **`xnu-12377`**: `UniXNU@7b12379` kernel baseline
 - **`AdrenoMetal`**: `UniXNU@7b12379` M5.0 Metal bridge frontend/plugin
-- **`Mesa / Turnip`**: `UniXNU` A8xx Darwin Turnip Vulkan ICD
-- **`metal2vulkan`**: `87a869f7` (with upstream `UniXNU` bridge patch stack)
+- **`Mesa / Turnip`**: `85fda3b36405` (with upstream `UniXNU` Darwin Turnip patch stack in `scripts/data/adreno-compiler-inputs.json`)
+- **`metal2vulkan`**: `87a869f7fc4b` (with upstream `UniXNU` bridge patch stack)
 
 ---
 
