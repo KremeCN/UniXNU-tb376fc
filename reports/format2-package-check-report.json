@@ -1,0 +1,24 @@
+{
+  "report_id": "tb376fc-format2-package-sh-check-report",
+  "device": "Lenovo Xiaoxin Pad Pro 13 (TB376FC, Qualcomm SM8735P)",
+  "base_revision": "d4a7c686fdbd6927a6e837589e66c30aec73afed",
+  "package_sh_sha256": "f7b8e3ea043058b9c61d5b45c32b8e7669a85737c89d55d404957c3b43ec4aab",
+  "matches_upstream_template_byte_for_byte": true,
+  "command": "scripts/package.sh --os 27 --no-deps --check",
+  "clean_room_fresh_out": true,
+  "os_selector": "27",
+  "resolved_os_profile": "ipados-27.0.1-24A446",
+  "selected_defconfig": "tb376fc_defconfig",
+  "steps_completed": [
+    "deps",
+    "preflight",
+    "patches"
+  ],
+  "patches_planned": 110,
+  "duplicate_patches": 0,
+  "payload_kernel_args_tokens": 44,
+  "payload_kernel_args_bytes": 748,
+  "payload_kernel_args_matches_pack_py_prod": true,
+  "prelink_regression_policy": "scripts/policies/ipados-27.0.1-24A446/tb376fc-prelink-regression.json",
+  "status": "PASS"
+}

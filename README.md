@@ -19,11 +19,14 @@ user-supplied stock/device assets, it reproducibly builds a complete Android v4
 > ([configs/tb376fc_defconfig](configs/tb376fc_defconfig)), board device tree
 > ([dts/tb376fc.dts](dts/tb376fc.dts)), pinned `sm8735` SoC profile resolution
 > ([feeds.toml](feeds.toml), [unixnu.lock](unixnu.lock)), four-layer XNU patch
-> inheritance, the structured porting record ([porting.toml](porting.toml)), and
-> the firmware manifest ([proprietary-files.txt](proprietary-files.txt)) are
-> integrated for catalog, `./unixnu defconfig`, and `./unixnu status --json`
-> resolution. The existing device-specific build and packaging scripts under
-> `tools/` remain the supported build path.
+> inheritance, the upstream packaging entrypoint
+> ([scripts/package.sh](scripts/package.sh) `--check`), the structured porting
+> record ([porting.toml](porting.toml)), and the firmware manifest
+> ([proprietary-files.txt](proprietary-files.txt)) are integrated for catalog,
+> `./unixnu defconfig`, `./unixnu status --json`, and `scripts/package.sh --check`
+> resolution. Full image assembly uses the device-specific build and
+> packaging scripts under `tools/` (required for TB376FC's `DynamicBoot` and
+> two-pass SEC + High-DRAM DXE UEFI layout).
 
 ## Overview
 
@@ -166,7 +169,7 @@ and `--mode verify` usage.
 | `tools/` | `test.py`, `check_hygiene.py`, `build.py`, `build_rust_bridge.py`, `build_gpu_addon.py`, `prepare_app_cryptex_addon.py`, `pack.py`, `abi_gen.py`, `codesign4k.py`, `retained_emit.py`, `perf/`, `boot_stub/`, `abi/`, `policies/` |
 | `tests/` | Hygiene scanner tests (`test_check_hygiene.py`), pack/codesign tests (`test_pack_and_codesign.py`), and C11 XNU helper tests |
 | `reports/` | Sanitized host test, packaging determinism, and hardware verification reports referenced by `porting.toml` |
-| `configs/`, `dts/` | Format 2 kernel configuration (`tb376fc_defconfig`) and board device tree (`tb376fc.dts` including `sm8735.dtsi`) |
+| `configs/`, `dts/`, `scripts/` | Format 2 kernel configuration (`tb376fc_defconfig`), board device tree (`tb376fc.dts`), upstream `package.sh` entrypoint, and prelink regression policy |
 | `board.toml`, `feeds.toml`, `unixnu.lock`, `local.toml.example`, `porting.toml`, `proprietary-files.txt`, `AGENTS.md` | UniXNU Format 2 board metadata, pinned `sm8735` SoC feed/lockfile, local override template, structured subsystem porting record, required firmware SHA-256 manifest, and contributor/agent guide |
 
 ## External Assets & Legal Notice

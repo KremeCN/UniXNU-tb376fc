@@ -3,10 +3,16 @@
 """Unit tests for tools/pack.py policy/header gates and tools/codesign4k.py verification."""
 from __future__ import annotations
 
+import fnmatch
+import os
 from pathlib import Path
+import re
+import shutil
 import struct
+import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from unittest import mock
 
@@ -466,6 +472,183 @@ class Codesign4kVerificationTests(unittest.TestCase):
             p_badoff.write_bytes(bytes(bad_off))
             with self.assertRaisesRegex(ValueError, "invalid existing LC_CODE_SIGNATURE"):
                 codesign4k.sign_macho_4k(p_badoff, "org.tb376fc.test.badoff", None)
+
+
+class Format2MetadataTests(unittest.TestCase):
+    REQUIRED_BASE_AREAS = {
+        "configuration",
+        "firmware",
+        "cpu",
+        "memory",
+        "storage",
+        "display",
+        "input",
+        "gpu",
+        "network",
+        "audio",
+        "power",
+        "packaging",
+        "diagnostics",
+    }
+    VALID_STATES = {
+        "planned",
+        "implemented",
+        "host-verified",
+        "device-verified",
+        "not-applicable",
+    }
+    ARG_RE = re.compile(r"[A-Za-z0-9_.\-]+(=[A-Za-z0-9_.,/\-:=]+)?")
+
+    def test_board_toml_and_prod_kernel_args_parity(self) -> None:
+        board = tomllib.loads((REPO_ROOT / "board.toml").read_text(encoding="utf-8"))
+        self.assertEqual(board["schema_version"], 2)
+        self.assertEqual(board["board"]["name"], "tb376fc")
+        self.assertEqual(board["board"]["soc"], "SM8735P")
+        self.assertEqual(board["board"]["soc_source"], "sm8735")
+        self.assertEqual(board["board"]["os_profile"], "ipados-27.0.1-24A446")
+
+        kernel = board["kernel"]
+        self.assertEqual(kernel["defconfig"], "tb376fc_defconfig")
+        self.assertTrue((REPO_ROOT / "configs" / kernel["defconfig"]).is_file())
+        self.assertEqual(
+            kernel["config_fragments"],
+            [
+                "arch:configs/common.config",
+                "soc:configs/sm8735.config",
+                "os:configs/ipados.config",
+            ],
+        )
+        self.assertEqual(
+            kernel["patch_series"],
+            [
+                "arch:patches/xnu/series",
+                "soc:patches/xnu/series",
+                "os:patches/xnu/series",
+                "device:patches/xnu/series",
+            ],
+        )
+        self.assertEqual(
+            board["package"]["defconfig"]["ipados-27.0.1-24A446"],
+            "tb376fc_defconfig",
+        )
+
+        payload_args = board["payload"]["kernel_args"]
+        self.assertIsInstance(payload_args, list)
+        for token in payload_args:
+            self.assertRegex(token, self.ARG_RE)
+        joined = " ".join(payload_args)
+        self.assertLess(len(joined), 1000)
+
+        expected_tokens, audio_gate = pack.build_and_validate_boot_args(
+            mode="prod",
+            watchdog=-1,
+            extra=[],
+            persistent_storage=True,
+        )
+        self.assertEqual(audio_gate, "PROD_CLEAN_NO_CHIME")
+        self.assertEqual(payload_args, expected_tokens)
+        self.assertEqual(joined, " ".join(expected_tokens))
+        self.assertEqual(len(joined.encode("utf-8")), 748)
+
+    def test_feeds_lockfile_defconfig_and_prelink_policy(self) -> None:
+        feeds = tomllib.loads((REPO_ROOT / "feeds.toml").read_text(encoding="utf-8"))
+        lock = tomllib.loads((REPO_ROOT / "unixnu.lock").read_text(encoding="utf-8"))
+        soc_entries = [
+            s for s in feeds.get("source", []) if s.get("kind") == "soc" and s.get("name") == "sm8735"
+        ]
+        self.assertEqual(len(soc_entries), 1)
+        soc_commit = soc_entries[0]["commit"]
+        self.assertRegex(soc_commit, r"^[0-9a-f]{40}$")
+        self.assertEqual(lock["source"]["sm8735"]["commit"], soc_commit)
+
+        defcfg_lines = (REPO_ROOT / "configs/tb376fc_defconfig").read_text(encoding="utf-8").splitlines()
+        parsed_keys: set[str] = set()
+        for num, raw_line in enumerate(defcfg_lines, 1):
+            line = raw_line.strip()
+            if re.fullmatch(r"#\s*CONFIG_(\w+) is not set", line):
+                continue
+            if not line or line.startswith("#"):
+                continue
+            m = re.fullmatch(r"CONFIG_(\w+)=(.*)", line)
+            self.assertIsNotNone(m, f"invalid defconfig line {num}: {line}")
+            assert m is not None
+            parsed_keys.add(m.group(1))
+        self.assertIn("XNU_KERNEL_CHAINED_FIXUPS", parsed_keys)
+        self.assertIn("XNU_NATIVE_RAM_BLOCK", parsed_keys)
+
+        board = tomllib.loads((REPO_ROOT / "board.toml").read_text(encoding="utf-8"))
+        script_policy = REPO_ROOT / board["kernel"]["prelink"]["regression_policy"]
+        tools_policy = REPO_ROOT / "tools/policies/ipados-27.0.1-24A446/prelink-regression.json"
+        self.assertTrue(script_policy.is_file())
+        self.assertEqual(script_policy.read_bytes(), tools_policy.read_bytes())
+
+    def test_package_sh_dts_and_porting_ownership(self) -> None:
+        pkg_sh = REPO_ROOT / "scripts/package.sh"
+        self.assertTrue(pkg_sh.is_file())
+        self.assertTrue(os.access(pkg_sh, os.X_OK), "scripts/package.sh must be executable")
+        subprocess.run(["bash", "-n", str(pkg_sh)], check=True)
+        self.assertIn('exec python3 "$ROOT/unixnu" release -D "$DEVICE" "$@"', pkg_sh.read_text(encoding="utf-8"))
+
+        prop_lines = [
+            ln.strip()
+            for ln in (REPO_ROOT / "proprietary-files.txt").read_text(encoding="utf-8").splitlines()
+            if ln.strip() and not ln.lstrip().startswith("#")
+        ]
+        self.assertEqual(len(prop_lines), 11)
+        for entry in prop_lines:
+            parts = [p.strip() for p in entry.split("|")]
+            self.assertEqual(len(parts), 4)
+            self.assertTrue(all(parts))
+            if parts[0] == "qsh_sensor_registry.bin":
+                self.assertEqual(parts[2], "per-device")
+            else:
+                self.assertRegex(parts[2], r"^[0-9a-f]{64}$")
+
+        dts = REPO_ROOT / "dts/tb376fc.dts"
+        self.assertTrue(dts.is_file())
+        soc_dts_dir = REPO_ROOT.parent / "UniXNU-sm8735-common/dts"
+        dtc = shutil.which("dtc")
+        if dtc and (soc_dts_dir / "sm8735.dtsi").is_file():
+            with tempfile.TemporaryDirectory() as td:
+                dtb = Path(td) / "hardware.dtb"
+                proc = subprocess.run(
+                    [dtc, "-I", "dts", "-O", "dtb", "-i", str(soc_dts_dir), "-o", str(dtb), str(dts)],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                self.assertEqual(proc.stderr.strip(), "")
+                self.assertGreater(dtb.stat().st_size, 4096)
+
+        board = tomllib.loads((REPO_ROOT / "board.toml").read_text(encoding="utf-8"))
+        record = tomllib.loads((REPO_ROOT / "porting.toml").read_text(encoding="utf-8"))
+        self.assertEqual(record["schema_version"], 1)
+        for key in ("name", "soc", "os_profile"):
+            self.assertEqual(record["device"][key], board["board"][key])
+
+        areas = record["area"]
+        area_ids = {a["id"] for a in areas}
+        self.assertTrue(self.REQUIRED_BASE_AREAS.issubset(area_ids))
+
+        covered_components: set[str] = set()
+        for area in areas:
+            self.assertIn(area["status"], self.VALID_STATES)
+            covered_components.update(area["components"])
+            for ev in area["evidence"]:
+                ref = ev["reference"]
+                if not ref.startswith("https://"):
+                    self.assertTrue((REPO_ROOT / ref).is_file(), f"{area['id']} missing evidence file: {ref}")
+        self.assertTrue(set(board["components"]["include"]).issubset(covered_components))
+
+        tracked = subprocess.check_output(
+            ["git", "-C", str(REPO_ROOT), "ls-files", "--cached", "--others", "--exclude-standard"],
+            text=True,
+        ).splitlines()
+        non_doc = [f for f in tracked if f != "porting.toml" and not f.lower().endswith((".md", ".rst"))]
+        unowned = [
+            f for f in non_doc if not any(any(fnmatch.fnmatchcase(f, pat) for pat in a["paths"]) for a in areas)
+        ]
+        self.assertEqual(unowned, [], f"unowned files: {unowned}")
 
 
 if __name__ == "__main__":

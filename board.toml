@@ -38,6 +38,9 @@ patch_series = [
   "device:patches/xnu/series",
 ]
 
+[kernel.prelink]
+regression_policy = "scripts/policies/ipados-27.0.1-24A446/tb376fc-prelink-regression.json"
+
 [device_tree]
 source = "device:dts/tb376fc.dts"
 include_dirs = ["soc:dts"]
@@ -59,6 +62,53 @@ size_mib = 48
 loader = "firmware"
 title = "UniXNU"
 dram_size = "0x140000000"
+panic_screen = false
+kernel_args = [
+  "serial=0",
+  "smp=1",
+  "wdt=-1",
+  "vsync=120",
+  "vm_compressor=2",
+  "fb-bgra=1",
+  "tum=n",
+  "tb376fc-lite=8",
+  "tb376fc-touch=1",
+  "tb376fc-epss=1",
+  "tb376fc-dfps=120",
+  "tb376fc-usb-ncm=1",
+  "tb376fc-ufs-data=1",
+  "tb376fc-audio=1",
+  "tb376fc-wifi=2",
+  "tb376fc-wifi-settings=1",
+  "tb376fc-bt=1",
+  "tb376fc-bt-settings=1",
+  "timebase-hz=24000000",
+  "tb376fc-swap=1",
+  "tb376fc-vpu=2",
+  "tb376fc-mic=1",
+  "tb376fc-a1-tier=4",
+  "tb376fc-usb-vbus-track=1",
+  "tb376fc-wifi-ps=3",
+  "tb376fc-gpu-ifpc=2",
+  "tb376fc-chg-ctrl=0",
+  "tb376fc-touch-lpwg=1",
+  "tb376fc-psci-idle=4",
+  "tb376fc-cs4k-par=8",
+  "tb376fc-audio-delay-ms=8500",
+  "tb376fc-stylus=1",
+  "tb376fc-bt-pen-snoop=1",
+  "tb376fc-promotion=1",
+  "tb376fc-vpu-idle=1",
+  "tb376fc-ufs-ahit=1",
+  "tb376fc-sdcard=2",
+  "tb376fc-dp=3",
+  "tb376fc-dp-pm=1",
+  "tb376fc-dp-audio=2",
+  "tb376fc-dp-aud-ladder=1",
+  "tb376fc-otg-host=2",
+  "tb376fc-cam=7",
+  "-apfs_shared_datavolume",
+]
 
 [payload.adt]
 chip_id = "0x8142"
@@ -102,3 +152,6 @@ home-button-type = 2
 
 [package]
 unixnu = "../UniXNU"
+
+[package.defconfig]
+"ipados-27.0.1-24A446" = "tb376fc_defconfig"
