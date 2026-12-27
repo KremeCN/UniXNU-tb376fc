@@ -110,11 +110,17 @@ class PackBootArgGateTests(unittest.TestCase):
         self.assertEqual(v_gate, "STRICT_SILENT_PASS")
         self.assertIn("tb376fc-audio-hw-mute=1", v_args)
         self.assertIn("tb376fc-loop-timeout=240", v_args)
+        self.assertIn("tb376fc-usb-dbg=1", v_args)
+        self.assertIn("tb376fc-standby-log=1", v_args)
+        self.assertIn("tb376fc-usb-ncm=1", v_args)
 
         p_args, p_gate = pack.build_and_validate_boot_args("prod", 240, [], True)
         self.assertEqual(p_gate, "PROD_CLEAN_NO_CHIME")
         self.assertNotIn("tb376fc-audio-hw-mute=1", p_args)
         self.assertNotIn("tb376fc-loop-timeout=240", p_args)
+        self.assertNotIn("tb376fc-usb-dbg=1", p_args)
+        self.assertNotIn("tb376fc-standby-log=1", p_args)
+        self.assertIn("tb376fc-usb-ncm=1", p_args)
 
         p_toml = pack.render_unixnu_toml(" ".join(p_args), 0, "none")
         pack.validate_packed_boot_img(b"\x00" * 64 + p_toml.encode("utf-8"), p_toml, is_prod=True, watchdog=240)
@@ -175,6 +181,10 @@ class PackBootArgGateTests(unittest.TestCase):
             "tb376fc-audio=0x2",
             "tb376fc-audio=02",
             "tb376fc-bench-vm",
+            "tb376fc-usb-dbg",
+            "tb376fc-usb-dbg=1",
+            "tb376fc-standby-log",
+            "tb376fc-standby-log=1",
         ):
             with self.subTest(bad_tok=bad_tok):
                 tampered_args = " ".join([*p_args, bad_tok])
@@ -234,6 +244,11 @@ class PackBootArgGateTests(unittest.TestCase):
         for bad_tok in (
             "tb376fc-apps-diag=1",
             "tb376fc-bt-tag28=1",
+            "tb376fc-usb-dbg=1",
+            "tb376fc-usb-dbg-probe=1",
+            "usb-dbg=1",
+            "tb376fc-standby-log=1",
+            "standby-log=1",
             f"tb376fc-bt-target-mac={fake_mac}",
             "tb376fc-bt-target-name=TestPeer",
         ):

@@ -1,22 +1,26 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Standalone zero-legacy TB376FC iPadOS 27 (24A446) boot-image packer.
+"""Deterministic TB376FC iPadOS 27 (24A446) Android v4 boot-image packer.
 
-Compiles and links a complete bootable Android v4 boot.img strictly from:
+Compiles and links a bootable Android v4 boot.img from:
   1. This repository (UniXNU-tb376fc/{drivers,patches,tools})
-  2. An external UniXNU checkout (--unixnu-root / UNIXNU_ROOT)
-  3. External non-OSS stock/device binary assets (--assets-dir)
-  4. External extracted device firmware blobs (--firmware-dir)
-  5. Userspace GPU addon & trustcache built by tools/build_gpu_addon.py
-  6. An iOS SDK root (--sdk-root / IPHONEOS_SDK_ROOT) for camera-ext
+  2. UEFI firmware built from uefi-tb376fc (--uefi-sec / --uefi-fd)
+  3. An external UniXNU checkout (--unixnu-root / UNIXNU_ROOT)
+  4. External stock/prepared OS & partition assets (--assets-dir)
+  5. External extracted device firmware blobs (--firmware-dir)
+  6. Userspace GPU addon & trustcache built by tools/build_gpu_addon.py
+  7. An iOS SDK root (--sdk-root / IPHONEOS_SDK_ROOT) for userspace helpers
 
 Two strict build modes:
-  --mode verify : Enforces STRICT_SILENT_PASS (tb376fc-audio-hw-mute=1, 0 chime,
-                  bounded watchdog) and allows optional --extra-addon /
-                  --extra-trustcache test harnesses.
-  --mode prod   : Strips all test/debug/mute boot-args (<= 900 B), forbids
-                  --extra-addon / --extra-trustcache (omitting any e2e probe),
-                  and verifies the final boot.img bytes are free of test flags.
+  --mode verify : Full engineering verification image enforcing STRICT_SILENT_PASS
+                  (tb376fc-audio-hw-mute=1, 0 chime, bounded watchdog), USB debug
+                  console/PerfTrace transport (tb376fc-usb-dbg=1), standby telemetry
+                  (tb376fc-standby-log=1), and optional --extra-addon test probes.
+  --mode prod   : Clean daily-use boot image stripping all debug/verify/telemetry/mute
+                  boot-args (including tb376fc-usb-dbg and tb376fc-standby-log while
+                  retaining tb376fc-usb-ncm=1; <= 900 B), forbidding --extra-addon /
+                  --extra-trustcache and test probe binaries, and scanning final
+                  boot.img bytes before writing --out.
 """
 from __future__ import annotations
 
@@ -82,12 +86,35 @@ VPU_VT_BUNDLE_ID = "com.tb376fc.vpu.videotoolbox"
 VPU_VT_ADDON_PATH = "videodecoders/H8.videodecoder"
 VPU_VT_PROBE_BUNDLE_ID = "com.tb376fc.vpu.vtprobe"
 VPU_VT_PROBE_ADDON_PATH = "libexec/vpu_vt_probe"
+BT_BLUETOOL_BUNDLE_ID = "com.apple.BlueTool"
+BT_BLUETOOL_ADDON_PATH = "sbin/BlueTool"
+VPU_FW_FILENAME = "vpu30_2v.mbn"
+VPU_FW_ADDON_PATH = "usr/local/share/vpu30_2v.mbn"
+
+BLUETOOL_ENTITLEMENTS: dict[str, object] = {
+    "com.apple.bluetooth.control": True,
+    "com.apple.developer.driverkit.userclient-access": ["com.apple.driver.AppleCentauriBeta"],
+    "com.apple.driver.AppleBluetoothModule.user-access": True,
+    "com.apple.driver.AppleConvergedIPC.user-access": True,
+    "com.apple.keystore.sik.access": True,
+    "com.apple.private.ZhuGeSupport.CopyValue": True,
+    "com.apple.security.exception.iokit-user-client-class": [
+        "AppleBTHciUC",
+        "AppleBTMgmtUC",
+        "AppleBluetoothModuleUserClient",
+        "AppleConvergedIPCUserClient",
+    ],
+    "seatbelt-profiles": ["BlueTool"],
+}
 
 PROD_FORBIDDEN_ADDON_TOKENS: tuple[str, ...] = (
     "e2e-probe",
     "e2e_probe",
     "vpu_vt_probe",
     "vpu-vt-probe",
+    "vpu_decode_test",
+    "vpu-decode-test",
+    "libtb376fcvpuvtbridge",
 )
 
 # Clean TB376FC default verify boot-args (scrubbed keys matching drivers/*)
@@ -144,6 +171,11 @@ DEFAULT_VERIFY_BOOT_ARGS: tuple[str, ...] = (
 )
 
 PROD_FORBIDDEN_TEST_KEYS: tuple[str, ...] = (
+    "tb376fc-usb-dbg",
+    "tb376fc-usb-dbg-probe",
+    "usb-dbg",
+    "tb376fc-standby-log",
+    "standby-log",
     "tb376fc-loop-timeout",
     "tb376fc-audio-hw-mute",
     "tb376fc-audio-qa",
@@ -471,6 +503,8 @@ def validate_packed_boot_img(
             require(pfx.encode("ascii") not in boot_img, f"PROD LEAK: {pfx}* found in boot.img bytes")
         require(b"libexec/tb376fc-e2e-probe" not in boot_img, "PROD LEAK: e2e-probe path found in boot.img bytes")
         require(b"libexec/vpu_vt_probe" not in boot_img, "PROD LEAK: vpu_vt_probe path found in boot.img bytes")
+        require(b"usr/local/bin/vpu_decode_test" not in boot_img, "PROD LEAK: vpu_decode_test path found in boot.img bytes")
+        require(b"libTb376fcVpuVTBridge" not in boot_img, "PROD LEAK: legacy VPU test bridge found in boot.img bytes")
     else:
         require(b"tb376fc-audio-hw-mute=1" in boot_img, "STRICT_SILENT_PASS: missing tb376fc-audio-hw-mute=1 in boot.img")
         require(f"tb376fc-loop-timeout={watchdog}".encode("ascii") in boot_img, "missing watchdog in boot.img")
@@ -2083,6 +2117,59 @@ def sign_and_pack_vpu_vt_probe_verify_only(
     return addon_blob, cd_map, meta
 
 
+def sign_and_pack_bt_userspace(bt_dir: Path, tmp: Path) -> tuple[bytes, dict[bytes, tuple[int, int, int]], dict[str, object]]:
+    import codesign4k  # local tools/codesign4k.py
+
+    src_bt = bt_dir / "BlueTool"
+    require(src_bt.is_file(), f"missing built BlueTool binary: {src_bt}")
+
+    bt_bin = tmp / "BlueTool.signed"
+    shutil.copyfile(src_bt, bt_bin)
+    bt_bin.chmod(0o755)
+
+    bt_cd = codesign4k.sign_macho_4k(bt_bin, BT_BLUETOOL_BUNDLE_ID, BLUETOOL_ENTITLEMENTS)
+    require(len(bt_cd) == 40, "invalid 4K CDHash length for BlueTool")
+
+    bt_raw = bt_bin.read_bytes()
+    addon_blob = pack_ngpuadd2([
+        (BT_BLUETOOL_ADDON_PATH, 0o755, bt_raw),
+    ])
+    _, packed_names = validate_ngpuadd2(addon_blob, "bt_userspace_addon")
+    validate_prod_addon_names(packed_names)
+
+    cd_map = {
+        bytes.fromhex(bt_cd): (2, 0, 0),
+    }
+    meta = {
+        "binary_path": BT_BLUETOOL_ADDON_PATH,
+        "binary_bytes": len(bt_raw),
+        "binary_cdhash": bt_cd,
+        "addon_bytes": len(addon_blob),
+        "addon_sha256": sha256_bytes(addon_blob),
+    }
+    return addon_blob, cd_map, meta
+
+
+def pack_vpu_firmware_addon(firmware_dir: Path) -> tuple[bytes, dict[str, object]]:
+    fw_path = firmware_dir / VPU_FW_FILENAME
+    require(fw_path.is_file(), f"missing extracted VPU firmware blob: {fw_path}")
+    fw_raw = fw_path.read_bytes()
+    require(len(fw_raw) >= 4096 and fw_raw[:4] == b"\x7fELF", f"invalid VPU ELF firmware blob: {fw_path}")
+    addon_blob = pack_ngpuadd2([
+        (VPU_FW_ADDON_PATH, 0o644, fw_raw),
+    ])
+    _, packed_names = validate_ngpuadd2(addon_blob, "vpu_fw_addon")
+    validate_prod_addon_names(packed_names)
+    meta = {
+        "firmware_path": VPU_FW_ADDON_PATH,
+        "raw_bytes": len(fw_raw),
+        "raw_sha256": sha256_bytes(fw_raw),
+        "addon_bytes": len(addon_blob),
+        "addon_sha256": sha256_bytes(addon_blob),
+    }
+    return addon_blob, meta
+
+
 # ---------------------------------------------------------------------------
 # Kernel linking & segment/symbol verification
 # ---------------------------------------------------------------------------
@@ -2321,8 +2408,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--shngext1", type=Path, default=None)
     ap.add_argument("--shngdat1", type=Path, default=None)
     ap.add_argument("--shngfw01", type=Path, default=None)
-    ap.add_argument("--stage6-sec", type=Path, default=None)
-    ap.add_argument("--stage6-fd", type=Path, default=None)
+    ap.add_argument("--ufs-trust-anchors", type=Path, default=None, help="Optional override .inc file for UFS VerifiedRoot trust anchors")
+    ap.add_argument("--uefi-sec", "--stage6-sec", dest="stage6_sec", type=Path, default=None)
+    ap.add_argument("--uefi-fd", "--stage6-fd", dest="stage6_fd", type=Path, default=None)
     ap.add_argument("--base-addon", type=Path, action="append", default=[])
     ap.add_argument("--base-trustcache", type=Path, action="append", default=[])
     ap.add_argument("--extra-addon", type=Path, action="append", default=[], help="Verify-only extra addon (forbidden in --mode prod)")
@@ -2423,24 +2511,25 @@ def main(argv: list[str] | None = None) -> int:
     gpu_addon_p = args.gpu_addon.resolve()
     gpu_tc_p = args.gpu_trustcache.resolve()
 
-    # Auto-discover optional paired base non-OSS addons inside assets_dir if not explicitly passed
+    # Auto-discover optional app-cryptex addon inside assets_dir if not explicitly passed
     base_addons: list[Path] = [p.resolve() for p in args.base_addon]
     base_tcs: list[Path] = [p.resolve() for p in args.base_trustcache]
     if not base_addons:
-        for stem in ("app-cryptex", "bt", "periph"):
-            a = assets_dir / f"{stem}-addon.ngpuadd2"
-            t = assets_dir / f"{stem}-cdhashes.json"
-            if a.is_file() and t.is_file():
-                base_addons.append(a.resolve())
-                base_tcs.append(t.resolve())
+        a = assets_dir / "app-cryptex-addon.ngpuadd2"
+        t = assets_dir / "app-cryptex-cdhashes.json"
+        if a.is_file() and t.is_file():
+            base_addons.append(a.resolve())
+            base_tcs.append(t.resolve())
 
     for req_p in (
         ref_kernel, profile_toml, prelink_dir / "fileset_match.py", PRELINK_POLICY_JSON,
         stage6_sec, stage6_fd, kernelcache, stock_boot, adt_path, data_seed,
-        shngext1, shngdat1, shngfw01, gpu_addon_p, gpu_tc_p,
+        shngext1, shngdat1, shngfw01, firmware_dir / VPU_FW_FILENAME, gpu_addon_p, gpu_tc_p,
         *base_addons, *base_tcs, *[p.resolve() for p in args.extra_addon], *[p.resolve() for p in args.extra_trustcache],
     ):
         require(req_p.is_file(), f"missing required input: {req_p}")
+    if args.ufs_trust_anchors is not None:
+        require(args.ufs_trust_anchors.resolve().is_file(), f"missing --ufs-trust-anchors: {args.ufs_trust_anchors}")
 
     # 1. Boot-args validation
     persistent_storage = not args.no_persistent_storage
@@ -2468,7 +2557,7 @@ def main(argv: list[str] | None = None) -> int:
         abi_ar = Path(str(abi_meta["archive"]))
         print(f"[3/8] ABI gen PASS: {abi_ar.name} ({abi_meta['archive_bytes']} B, 5 families)", flush=True)
 
-        # 4. Build all 14 kernel driver archives + userspace camera-ext & vpu-vt via tools/build.py
+        # 4. Build all 14 kernel driver archives + userspace camera-ext, vpu-vt & bt-userspace via tools/build.py
         drv_out = tmp / "drivers-build"
         build_cmd: list[object] = [
             sys.executable, "-B", TOOLS_DIR / "build.py",
@@ -2476,9 +2565,11 @@ def main(argv: list[str] | None = None) -> int:
             "--xnu-obj-dir", ios_obj,
             "--hid-abi-dir", abi_inc,
             "--out-dir", drv_out,
-            "--only", ",".join([*KERNEL_COMPONENTS, "camera-ext", "vpu-vt"]),
+            "--only", ",".join([*KERNEL_COMPONENTS, "camera-ext", "vpu-vt", "bt-userspace"]),
             "-j", str(args.jobs),
         ]
+        if args.ufs_trust_anchors is not None:
+            build_cmd.extend(["--ufs-trust-anchors", args.ufs_trust_anchors.resolve()])
         if args.sdk_root is not None:
             build_cmd.extend(["--sdk-root", args.sdk_root.resolve()])
         if args.llvm_bin is not None:
@@ -2510,14 +2601,17 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(f"[4/8] Drivers PASS: {len(driver_ars)} kernel archives + upstream support + external blobs", flush=True)
 
-        # 5. Sign & pack clean userspace camera-ext & vpu-vt (0 e2e-probe, 0 vpu_vt_probe!)
+        # 5. Sign & pack clean userspace camera-ext, vpu-vt, bt-userspace & VPU firmware (0 probe binaries!)
         cam_addon_bytes, cam_cd_map, cam_meta = sign_and_pack_camera_ext(drv_out / "camera-ext", tmp)
         vt_addon_bytes, vt_cd_map, vt_meta = sign_and_pack_vpu_vt(drv_out / "vpu-vt", tmp)
+        bt_addon_bytes, bt_cd_map, bt_meta = sign_and_pack_bt_userspace(drv_out / "bt-userspace", tmp)
+        vpu_fw_addon_bytes, vpu_fw_meta = pack_vpu_firmware_addon(firmware_dir)
         print(
             f"[5/8] Userspace PASS: UVCAssistant={cam_meta['uvc_bytes']} B (cd={str(cam_meta['uvc_cdhash'])[:12]}...), "
             f"H6ISP={cam_meta['h6isp_bytes']} B (cd={str(cam_meta['h6isp_cdhash'])[:12]}...), "
             f"H8.videodecoder={vt_meta['decoder_bytes']} B (cd={str(vt_meta['decoder_cdhash'])[:12]}...), "
-            f"e2e_probe=False, vpu_vt_probe=False",
+            f"BlueTool={bt_meta['binary_bytes']} B (cd={str(bt_meta['binary_cdhash'])[:12]}...), "
+            f"vpu_fw={vpu_fw_meta['raw_bytes']} B",
             flush=True,
         )
 
@@ -2598,6 +2692,10 @@ def main(argv: list[str] | None = None) -> int:
         addon_merges.append({"label": "camera_ext", **st})
         addon_bytes, st = merge_ngpuadd2(addon_bytes, vt_addon_bytes)
         addon_merges.append({"label": "vpu_vt", **st})
+        addon_bytes, st = merge_ngpuadd2(addon_bytes, bt_addon_bytes)
+        addon_merges.append({"label": "bt_userspace", **st})
+        addon_bytes, st = merge_ngpuadd2(addon_bytes, vpu_fw_addon_bytes)
+        addon_merges.append({"label": "vpu_firmware", **st})
         for idx, e_add in enumerate(args.extra_addon):
             addon_bytes, st = merge_ngpuadd2(addon_bytes, e_add.resolve().read_bytes())
             addon_merges.append({"label": f"extra_{idx}", "name": e_add.name, **st})
@@ -2619,6 +2717,8 @@ def main(argv: list[str] | None = None) -> int:
         tc_merges.append({"label": "camera_ext", **st})
         tc_bytes, st = merge_v2_trustcache_bundle(tc_bytes, vt_cd_map)
         tc_merges.append({"label": "vpu_vt", **st})
+        tc_bytes, st = merge_v2_trustcache_bundle(tc_bytes, bt_cd_map)
+        tc_merges.append({"label": "bt_userspace", **st})
         for idx, e_tc in enumerate(args.extra_trustcache):
             tc_bytes, st = merge_v2_trustcache_bundle(tc_bytes, _load_extra_cdhashes(e_tc.resolve()))
             tc_merges.append({"label": f"extra_{idx}", "name": e_tc.name, **st})
@@ -2687,6 +2787,8 @@ def main(argv: list[str] | None = None) -> int:
                 "adt_acoustic_id": adt_aid_info,
                 "camera_ext": cam_meta,
                 "vpu_vt": vt_meta,
+                "bt_userspace": bt_meta,
+                "vpu_firmware": vpu_fw_meta,
                 "addon_bytes": len(addon_bytes),
                 "addon_merges": addon_merges,
                 "trustcache_bytes": len(tc_bytes),

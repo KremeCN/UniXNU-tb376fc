@@ -1225,6 +1225,7 @@ extern "C" int tb376fcUsbNcmAttachEngine(
     ncm->attached = true;
     ncm->txInFlight = false;
     ncm->rxArmed = false;
+    ncm->boundConfigGen = engine->configGeneration;
     ncm->linkUp = engine->configured && (engine->ncmDataAlt == 1u);
 
     if (router) {
@@ -1287,6 +1288,12 @@ extern "C" int tb376fcUsbNcmFlushTx(Tb376fcUsbNcmEngine *ncm) {
         ncm->faulted = true;
         ncm->smmuFaultCount += 1u;
         return TB376FC_USBNCM_ERR_SMMU_FAULT;
+    }
+    if (ncm->boundConfigGen != ncm->engine->configGeneration) {
+        ncm->boundConfigGen = ncm->engine->configGeneration;
+        ncm->txInFlight = false;
+        ncm->rxArmed = false;
+        ncm->txBuilder.active = false;
     }
     if (!ncm->engine->configured || ncm->engine->ncmDataAlt != 1u) {
         ncm->linkUp = false;
@@ -1358,6 +1365,12 @@ extern "C" int tb376fcUsbNcmPoll(Tb376fcUsbNcmEngine *ncm) {
         ncm->faulted = true;
         ncm->smmuFaultCount += 1u;
         return TB376FC_USBNCM_ERR_SMMU_FAULT;
+    }
+    if (ncm->boundConfigGen != ncm->engine->configGeneration) {
+        ncm->boundConfigGen = ncm->engine->configGeneration;
+        ncm->txInFlight = false;
+        ncm->rxArmed = false;
+        ncm->txBuilder.active = false;
     }
     if (!ncm->engine->configured || ncm->engine->ncmDataAlt != 1u) {
         ncm->linkUp = false;
@@ -1724,7 +1737,7 @@ extern "C" void tb376fc_usb_ncm_on_alt_setting(uint8_t altSetting) {
     gNcmEngine.txBuilder.active = false;
     gNcmEngine.linkUp = (altSetting == 1u);
     syncNcmTelemetry();
-    IOLog("[tb376fc-usb-ncm] IF3 alt=%u link=%u ctrl_reqs=%u\n",
+    IOLog("[tb376fc-usb-ncm] data_if alt=%u link=%u ctrl_reqs=%u\n",
           static_cast<unsigned>(altSetting),
           gNcmEngine.linkUp ? 1u : 0u,
           static_cast<unsigned>(gNcmEngine.ctrlReqsHandled));

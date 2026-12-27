@@ -145,6 +145,33 @@ static inline bool isValidBulkPhyEp(uint32_t phyEp) {
     return phyEp >= TB376FC_USB_PHY_EP_MUX_OUT && phyEp <= TB376FC_USB_PHY_EP_DBG_IN;
 }
 
+static inline bool isDebugInterfaceEnabled(const Tb376fcDwc3Engine *engine) {
+    return engine && engine->cfg.enableDebugInterface;
+}
+
+static inline uint32_t activeBulkEpCount(const Tb376fcDwc3Engine *engine) {
+    return isDebugInterfaceEnabled(engine) ? 4u : 2u;
+}
+
+static inline bool isActiveBulkPhyEp(const Tb376fcDwc3Engine *engine, uint32_t phyEp) {
+    if (phyEp < TB376FC_USB_PHY_EP_MUX_OUT) {
+        return false;
+    }
+    return (phyEp - TB376FC_USB_PHY_EP_MUX_OUT) < activeBulkEpCount(engine);
+}
+
+static inline uint8_t ncmCtrlInterfaceNum(const Tb376fcDwc3Engine *engine) {
+    return isDebugInterfaceEnabled(engine) ? 2u : 1u;
+}
+
+static inline uint8_t ncmDataInterfaceNum(const Tb376fcDwc3Engine *engine) {
+    return isDebugInterfaceEnabled(engine) ? 3u : 2u;
+}
+
+static inline uint8_t totalInterfaceCount(const Tb376fcDwc3Engine *engine) {
+    return isDebugInterfaceEnabled(engine) ? 4u : 3u;
+}
+
 static int checkSmmuHealth(Tb376fcDwc3Engine *engine) {
     if (!engine) {
         return TB376FC_USB_ERR_ARG;
@@ -232,7 +259,19 @@ extern "C" void tb376fcDwc3DefaultConfig(Tb376fcDwc3Config *cfg) {
     cfg->bcdDevice = TB376FC_USB_DEFAULT_BCD_DEVICE;
     cfg->maxSpeed = TB376FC_DWC3_DCFG_HIGHSPEED;
     cfg->maskEventIrq = true;
+    cfg->enableDebugInterface = false;
     cfg->cmdTimeoutLoops = kDefaultCmdTimeoutLoops;
+}
+
+extern "C" bool tb376fcDwc3ResolveDebugInterfaceEnable(
+    bool hasDbgArg,
+    uint32_t dbgVal,
+    bool hasDbgProbeArg,
+    uint32_t dbgProbeVal) {
+    if (hasDbgProbeArg && dbgProbeVal == 1u) {
+        return false;
+    }
+    return hasDbgArg && (dbgVal == 1u);
 }
 
 // ============================================================================
@@ -930,9 +969,13 @@ static uint32_t buildConfigDescriptor(const Tb376fcDwc3Engine *engine, uint8_t *
     const bool ss = isSuperSpeed(engine->speed);
     const uint16_t mps = ss ? UINT16_C(1024)
                             : ((engine->speed == TB376FC_DWC3_DSTS_HIGHSPEED) ? UINT16_C(512) : UINT16_C(64));
+    const bool dbgEn = isDebugInterfaceEnabled(engine);
+    const uint8_t ncmCtrlIf = ncmCtrlInterfaceNum(engine);
+    const uint8_t ncmDataIf = ncmDataInterfaceNum(engine);
+    const uint8_t numIfs = totalInterfaceCount(engine);
     uint32_t off = 9u;
 
-    // IF 0: Placeholder vendor interface (0 EPs so EP 0x01/0x81 belong to CDC-NCM Data IF 3)
+    // IF 0: Placeholder vendor interface (0 EPs so EP 0x01/0x81 belong to CDC-NCM Data)
     buf[off++] = 9u; buf[off++] = TB376FC_USB_DT_INTERFACE;
     buf[off++] = 0u; buf[off++] = 0u; buf[off++] = 0u;
     buf[off++] = TB376FC_USB_USBMUX_CLASS;
@@ -940,30 +983,33 @@ static uint32_t buildConfigDescriptor(const Tb376fcDwc3Engine *engine, uint8_t *
     buf[off++] = TB376FC_USB_USBMUX_PROTOCOL;
     buf[off++] = 4u;
 
-    // IF 1: Live 480 Mbps USB Debug Console (Bulk OUT 0x02, Bulk IN 0x82) — unchanged for live_usb_console.py!
-    buf[off++] = 9u; buf[off++] = TB376FC_USB_DT_INTERFACE;
-    buf[off++] = 1u; buf[off++] = 0u; buf[off++] = 2u;
-    buf[off++] = TB376FC_USB_DEBUG_CLASS;
-    buf[off++] = TB376FC_USB_DEBUG_SUBCLASS;
-    buf[off++] = TB376FC_USB_DEBUG_PROTOCOL;
-    buf[off++] = 5u;
-    off += appendBulkEpDesc(buf + off, 0x02u, mps, ss);
-    off += appendBulkEpDesc(buf + off, 0x82u, mps, ss);
+    // Verify-only IF 1: Live 480 Mbps USB Debug Console (Bulk OUT 0x02, Bulk IN 0x82).
+    // Completely omitted in production (enableDebugInterface=false).
+    if (dbgEn) {
+        buf[off++] = 9u; buf[off++] = TB376FC_USB_DT_INTERFACE;
+        buf[off++] = 1u; buf[off++] = 0u; buf[off++] = 2u;
+        buf[off++] = TB376FC_USB_DEBUG_CLASS;
+        buf[off++] = TB376FC_USB_DEBUG_SUBCLASS;
+        buf[off++] = TB376FC_USB_DEBUG_PROTOCOL;
+        buf[off++] = 5u;
+        off += appendBulkEpDesc(buf + off, 0x02u, mps, ss);
+        off += appendBulkEpDesc(buf + off, 0x82u, mps, ss);
+    }
 
-    // IAD: groups CDC-NCM Control IF 2 + Data IF 3
+    // IAD: groups CDC-NCM Control IF + Data IF (IF 1+2 in prod, IF 2+3 in verify)
     buf[off++] = 8u; buf[off++] = 0x0bu;
-    buf[off++] = 2u; buf[off++] = 2u;
+    buf[off++] = ncmCtrlIf; buf[off++] = 2u;
     buf[off++] = 0x02u; buf[off++] = 0x0du; buf[off++] = 0x00u; buf[off++] = 7u;
 
-    // IF 2: CDC-NCM Control (0x02/0x0D/0x00) + Interrupt IN EP 0x83 (required by Linux cdc_ncm apple_tethering)
+    // CDC-NCM Control (0x02/0x0D/0x00) + Interrupt IN EP 0x83 (required by Linux cdc_ncm apple_tethering)
     buf[off++] = 9u; buf[off++] = TB376FC_USB_DT_INTERFACE;
-    buf[off++] = 2u; buf[off++] = 0u; buf[off++] = 1u;
+    buf[off++] = ncmCtrlIf; buf[off++] = 0u; buf[off++] = 1u;
     buf[off++] = 0x02u; buf[off++] = 0x0du; buf[off++] = 0x00u; buf[off++] = 7u;
 
     // CDC Header (1.10)
     buf[off++] = 5u; buf[off++] = 0x24u; buf[off++] = 0x00u; buf[off++] = 0x10u; buf[off++] = 0x01u;
-    // CDC Union (master=2, slave=3)
-    buf[off++] = 5u; buf[off++] = 0x24u; buf[off++] = 0x06u; buf[off++] = 2u; buf[off++] = 3u;
+    // CDC Union (master=ncmCtrlIf, slave=ncmDataIf)
+    buf[off++] = 5u; buf[off++] = 0x24u; buf[off++] = 0x06u; buf[off++] = ncmCtrlIf; buf[off++] = ncmDataIf;
     // CDC Ethernet Networking (iMACAddress=6 -> host MAC "025442376FC2", wMaxSegmentSize=1514)
     buf[off++] = 13u; buf[off++] = 0x24u; buf[off++] = 0x0fu; buf[off++] = 6u;
     buf[off++] = 0u; buf[off++] = 0u; buf[off++] = 0u; buf[off++] = 0u;
@@ -980,14 +1026,14 @@ static uint32_t buildConfigDescriptor(const Tb376fcDwc3Engine *engine, uint8_t *
         buf[off++] = 0u; buf[off++] = 0u; buf[off++] = 16u; buf[off++] = 0u;
     }
 
-    // IF 3 Alt 0: CDC-NCM Data inactive (0 EPs)
+    // CDC-NCM Data Alt 0: inactive (0 EPs)
     buf[off++] = 9u; buf[off++] = TB376FC_USB_DT_INTERFACE;
-    buf[off++] = 3u; buf[off++] = 0u; buf[off++] = 0u;
+    buf[off++] = ncmDataIf; buf[off++] = 0u; buf[off++] = 0u;
     buf[off++] = 0x0au; buf[off++] = 0x00u; buf[off++] = 0x01u; buf[off++] = 8u;
 
-    // IF 3 Alt 1: CDC-NCM Data active (Bulk OUT 0x01, Bulk IN 0x81)
+    // CDC-NCM Data Alt 1: active (Bulk OUT 0x01, Bulk IN 0x81)
     buf[off++] = 9u; buf[off++] = TB376FC_USB_DT_INTERFACE;
-    buf[off++] = 3u; buf[off++] = 1u; buf[off++] = 2u;
+    buf[off++] = ncmDataIf; buf[off++] = 1u; buf[off++] = 2u;
     buf[off++] = 0x0au; buf[off++] = 0x00u; buf[off++] = 0x01u; buf[off++] = 8u;
     off += appendBulkEpDesc(buf + off, 0x01u, mps, ss);
     off += appendBulkEpDesc(buf + off, 0x81u, mps, ss);
@@ -995,7 +1041,7 @@ static uint32_t buildConfigDescriptor(const Tb376fcDwc3Engine *engine, uint8_t *
     buf[0] = 9u; buf[1] = TB376FC_USB_DT_CONFIG;
     buf[2] = static_cast<uint8_t>(off & 0xffu);
     buf[3] = static_cast<uint8_t>((off >> 8) & 0xffu);
-    buf[4] = 4u;     // bNumInterfaces
+    buf[4] = numIfs; // bNumInterfaces (3 in prod, 4 in verify)
     buf[5] = 1u;     // bConfigurationValue
     buf[6] = 0u;
     buf[7] = 0xc0u;  // Self-powered
@@ -1003,7 +1049,11 @@ static uint32_t buildConfigDescriptor(const Tb376fcDwc3Engine *engine, uint8_t *
     return off;
 }
 
-static uint32_t buildStringDescriptor(uint8_t index, uint8_t *buf, uint32_t maxBytes) {
+static uint32_t buildStringDescriptor(
+    const Tb376fcDwc3Engine *engine,
+    uint8_t index,
+    uint8_t *buf,
+    uint32_t maxBytes) {
     if (index == 0u) {
         if (maxBytes < 4u) {
             return 0u;
@@ -1021,7 +1071,12 @@ static uint32_t buildStringDescriptor(uint8_t index, uint8_t *buf, uint32_t maxB
         case 2u: str = "Lenovo Xiaoxin Pad Pro 13 (TB376FC)"; break;
         case 3u: str = "TB376FC-SM8735-0001"; break;
         case 4u: str = "AppleUSBMux"; break;
-        case 5u: str = "TB376FC Bulk Debug"; break;
+        case 5u:
+            if (!isDebugInterfaceEnabled(engine)) {
+                return 0u;
+            }
+            str = "TB376FC Bulk Debug";
+            break;
         case 6u: str = "025442376FC2"; break;
         case 7u: str = "TB376FC USB-NCM Control"; break;
         case 8u: str = "TB376FC USB-NCM Data"; break;
@@ -1081,17 +1136,18 @@ static int ncmIntKickIfPending(Tb376fcDwc3Engine *engine) {
 
     uint32_t len = 0u;
     uint8_t *b = engine->ncmIntBufVirt;
+    const uint8_t ctrlIf = ncmCtrlInterfaceNum(engine);
     if ((engine->ncmIntNotifyPending & 0x01u) != 0u) {
         engine->ncmIntNotifyPending &= static_cast<uint8_t>(~0x01u);
-        // NETWORK_CONNECTION(connected=1, ctrlIface=2)
+        // NETWORK_CONNECTION(connected=1, ctrlIface=ctrlIf)
         b[0] = 0xa1u; b[1] = 0x00u; b[2] = 0x01u; b[3] = 0x00u;
-        b[4] = 0x02u; b[5] = 0x00u; b[6] = 0x00u; b[7] = 0x00u;
+        b[4] = ctrlIf; b[5] = 0x00u; b[6] = 0x00u; b[7] = 0x00u;
         len = 8u;
     } else if ((engine->ncmIntNotifyPending & 0x02u) != 0u) {
         engine->ncmIntNotifyPending &= static_cast<uint8_t>(~0x02u);
-        // CONNECTION_SPEED_CHANGE(480Mbps = 0x1c9c3800, ctrlIface=2)
+        // CONNECTION_SPEED_CHANGE(480Mbps = 0x1c9c3800, ctrlIface=ctrlIf)
         b[0] = 0xa1u; b[1] = 0x2au; b[2] = 0x00u; b[3] = 0x00u;
-        b[4] = 0x02u; b[5] = 0x00u; b[6] = 0x08u; b[7] = 0x00u;
+        b[4] = ctrlIf; b[5] = 0x00u; b[6] = 0x08u; b[7] = 0x00u;
         b[8] = 0x00u; b[9] = 0x38u; b[10] = 0x9cu; b[11] = 0x1cu;
         b[12] = 0x00u; b[13] = 0x38u; b[14] = 0x9cu; b[15] = 0x1cu;
         len = 16u;
@@ -1146,10 +1202,11 @@ static void resetNcmDataEps(Tb376fcDwc3Engine *engine, bool activate) {
 }
 
 static int disableBulkEndpoints(Tb376fcDwc3Engine *engine) {
+    const uint32_t bulkCount = activeBulkEpCount(engine);
     for (uint32_t i = 0u; i < 4u; ++i) {
         const uint32_t phyEp = TB376FC_USB_PHY_EP_MUX_OUT + i;
         Tb376fcDwc3BulkEpState *ep = &engine->bulkEps[i];
-        if (ep->xferActive && !engine->faulted) {
+        if (i < bulkCount && ep->xferActive && !engine->faulted) {
             const uint32_t cmd = TB376FC_DWC3_DEPCMD_ENDTRANSFER |
                                  TB376FC_DWC3_DEPCMD_HIPRI_FORCERM |
                                  (static_cast<uint32_t>(ep->xferRscIdx) << TB376FC_DWC3_DEPCMD_PARAM_SHIFT);
@@ -1202,11 +1259,24 @@ static int configureBulkEndpoints(Tb376fcDwc3Engine *engine) {
 
     const uint16_t mps = (engine->bulkMps > 0u) ? engine->bulkMps : UINT16_C(512);
     const uint32_t burst = isSuperSpeed(engine->speed) ? 3u : 0u;
+    const uint32_t bulkCount = activeBulkEpCount(engine);
     uint32_t dalepena = (1u << TB376FC_USB_PHY_EP0_OUT) | (1u << TB376FC_USB_PHY_EP0_IN);
 
     for (uint32_t i = 0u; i < 4u; ++i) {
-        const uint32_t phyEp = TB376FC_USB_PHY_EP_MUX_OUT + i;
         Tb376fcDwc3BulkEpState *ep = &engine->bulkEps[i];
+        if (i >= bulkCount) {
+            ep->enabled = false;
+            ep->stalled = false;
+            ep->xferActive = false;
+            ep->queuedHead = 0u;
+            ep->queuedTail = 0u;
+            ep->queuedCount = 0u;
+            ep->enqueueIdx = 0u;
+            ep->activeSlot = 0u;
+            zeroBytes(ep->pending, sizeof(ep->pending));
+            continue;
+        }
+        const uint32_t phyEp = TB376FC_USB_PHY_EP_MUX_OUT + i;
         const uint32_t par0 =
             (TB376FC_DWC3_DEPCFG_EP_TYPE_BULK << TB376FC_DWC3_DEPCFG_EP_TYPE_SHIFT) |
             (static_cast<uint32_t>(mps) << TB376FC_DWC3_DEPCFG_MPS_SHIFT) |
@@ -1282,8 +1352,11 @@ static int bulkKickIfIdle(Tb376fcDwc3Engine *engine, uint32_t phyEp) {
     if (!isValidBulkPhyEp(phyEp)) {
         return TB376FC_USB_ERR_ARG;
     }
+    if (!isActiveBulkPhyEp(engine, phyEp)) {
+        return TB376FC_USB_ERR_NOT_CONFIGURED;
+    }
     Tb376fcDwc3BulkEpState *ep = &engine->bulkEps[phyEp - TB376FC_USB_PHY_EP_MUX_OUT];
-    if (!ep->enabled || ep->stalled || ep->xferActive || ep->queuedCount == 0u) {
+    if (!ep->enabled || !ep->trbRingVirt || ep->stalled || ep->xferActive || ep->queuedCount == 0u) {
         return TB376FC_USB_OK;
     }
 
@@ -1341,7 +1414,7 @@ static int bulkKickIfIdle(Tb376fcDwc3Engine *engine, uint32_t phyEp) {
 }
 
 static int handleBulkEvent(Tb376fcDwc3Engine *engine, uint32_t phyEp, uint32_t evtType) {
-    if (!isValidBulkPhyEp(phyEp)) {
+    if (!isValidBulkPhyEp(phyEp) || !isActiveBulkPhyEp(engine, phyEp)) {
         return TB376FC_USB_OK;
     }
     if (evtType != TB376FC_DWC3_DEPEVT_XFERCOMPLETE && evtType != TB376FC_DWC3_DEPEVT_XFERINPROGRESS) {
@@ -1349,7 +1422,7 @@ static int handleBulkEvent(Tb376fcDwc3Engine *engine, uint32_t phyEp, uint32_t e
     }
 
     Tb376fcDwc3BulkEpState *ep = &engine->bulkEps[phyEp - TB376FC_USB_PHY_EP_MUX_OUT];
-    if (!ep->xferActive || ep->queuedCount == 0u) {
+    if (!ep->enabled || !ep->trbRingVirt || !ep->xferActive || ep->queuedCount == 0u) {
         return TB376FC_USB_OK;
     }
 
@@ -1400,7 +1473,11 @@ static int handleBulkEvent(Tb376fcDwc3Engine *engine, uint32_t phyEp, uint32_t e
 }
 
 static int findBulkEpByUsbAddr(const Tb376fcDwc3Engine *engine, uint8_t usbAddr, uint32_t *outPhyEp) {
-    for (uint32_t i = 0u; i < 4u; ++i) {
+    if (usbAddr == 0u) {
+        return TB376FC_USB_ERR_ARG;
+    }
+    const uint32_t bulkCount = activeBulkEpCount(engine);
+    for (uint32_t i = 0u; i < bulkCount; ++i) {
         if (engine->bulkEps[i].usbEpAddr == usbAddr) {
             *outPhyEp = TB376FC_USB_PHY_EP_MUX_OUT + i;
             return TB376FC_USB_OK;
@@ -1414,9 +1491,12 @@ static int handleEp0Setup(Tb376fcDwc3Engine *engine) {
     const uint8_t reqType = s->bmRequestType & 0x60u;  // 0x00 = Standard
     const uint8_t recipient = s->bmRequestType & 0x1fu;
     const bool dirIn = (s->bmRequestType & 0x80u) != 0u;
+    const uint8_t ncmCtrlIf = ncmCtrlInterfaceNum(engine);
+    const uint8_t ncmDataIf = ncmDataInterfaceNum(engine);
+    const uint8_t numIfs = totalInterfaceCount(engine);
 
-    // CDC-NCM Class Interface requests on IF 2
-    if (reqType == 0x20u && recipient == 0x01u && (s->wIndex & 0xffu) == 2u) {
+    // CDC-NCM Class Interface requests on active CDC-NCM Control IF (IF 1 in prod, IF 2 in verify)
+    if (reqType == 0x20u && recipient == 0x01u && (s->wIndex & 0xffu) == ncmCtrlIf) {
         if (dirIn) {
             if (s->wLength == 0u) {
                 return ep0StallAndRearm(engine);
@@ -1471,7 +1551,7 @@ static int handleEp0Setup(Tb376fcDwc3Engine *engine) {
             } else if (descType == TB376FC_USB_DT_CONFIG && descIdx == 0u) {
                 descLen = buildConfigDescriptor(engine, engine->ep0DataVirt);
             } else if (descType == TB376FC_USB_DT_STRING) {
-                descLen = buildStringDescriptor(descIdx, engine->ep0DataVirt, TB376FC_USB_EP0_MAX_DATA_BYTES);
+                descLen = buildStringDescriptor(engine, descIdx, engine->ep0DataVirt, TB376FC_USB_EP0_MAX_DATA_BYTES);
             } else if (descType == TB376FC_USB_DT_DEVICE_QUALIFIER && descIdx == 0u) {
                 descLen = buildDeviceQualifierDescriptor(engine->ep0DataVirt);
             } else if (descType == TB376FC_USB_DT_BOS && descIdx == 0u) {
@@ -1564,7 +1644,7 @@ static int handleEp0Setup(Tb376fcDwc3Engine *engine) {
             if (recipient == 0u) {
                 statusWord = 0x0001u;  // Self-powered
             } else if (recipient == 1u) {
-                if (s->wIndex > 3u) {
+                if (s->wIndex >= numIfs) {
                     return ep0StallAndRearm(engine);
                 }
                 statusWord = 0x0000u;
@@ -1598,10 +1678,10 @@ static int handleEp0Setup(Tb376fcDwc3Engine *engine) {
         }
 
         case TB376FC_USB_REQ_GET_INTERFACE: {
-            if (!dirIn || recipient != 1u || s->wIndex > 3u || s->wLength == 0u) {
+            if (!dirIn || recipient != 1u || s->wIndex >= numIfs || s->wLength == 0u) {
                 return ep0StallAndRearm(engine);
             }
-            engine->ep0DataVirt[0] = (s->wIndex == 3u) ? engine->ncmDataAlt : 0u;
+            engine->ep0DataVirt[0] = (s->wIndex == ncmDataIf) ? engine->ncmDataAlt : 0u;
             engine->ep0DataLen = 1u;
             engine->ep0State = TB376FC_EP0_DATA_IN;
             return ep0SubmitTrb(
@@ -1615,10 +1695,10 @@ static int handleEp0Setup(Tb376fcDwc3Engine *engine) {
         }
 
         case TB376FC_USB_REQ_SET_INTERFACE: {
-            if (dirIn || recipient != 1u || s->wIndex > 3u || s->wLength != 0u) {
+            if (dirIn || recipient != 1u || s->wIndex >= numIfs || s->wLength != 0u) {
                 return ep0StallAndRearm(engine);
             }
-            if (s->wIndex == 3u) {
+            if (s->wIndex == ncmDataIf) {
                 if (s->wValue > 1u) return ep0StallAndRearm(engine);
                 engine->ncmDataAlt = static_cast<uint8_t>(s->wValue);
                 resetNcmDataEps(engine, s->wValue == 1u);
@@ -1685,7 +1765,9 @@ static int handleEp0Event(Tb376fcDwc3Engine *engine, uint32_t phyEp, uint32_t ev
                     doCacheFlush(&engine->ops, engine->ep0DataVirt, engine->ep0DataPhys, engine->ep0DataLen);
                 }
                 const Tb376fcUsbSetupPacket *ls = &engine->lastSetup;
-                if ((ls->bmRequestType & 0x60u) == 0x20u && (ls->bmRequestType & 0x1fu) == 0x01u && (ls->wIndex & 0xffu) == 2u) {
+                if ((ls->bmRequestType & 0x60u) == 0x20u &&
+                    (ls->bmRequestType & 0x1fu) == 0x01u &&
+                    (ls->wIndex & 0xffu) == ncmCtrlInterfaceNum(engine)) {
                     if (tb376fc_usb_ncm_handle_ep0(ls, engine->ep0DataVirt, engine->ep0DataLen, nullptr, 0u, nullptr) != 0) {
                         return ep0StallAndRearm(engine);
                     }
@@ -2011,6 +2093,9 @@ static int submitBulkInternal(
     if (!engine || !bufVirt || bytes == 0u || bytes > TB376FC_DWC3_TRB_SIZE_MASK || !isValidBulkPhyEp(phyEp)) {
         return TB376FC_USB_ERR_ARG;
     }
+    if (!isActiveBulkPhyEp(engine, phyEp)) {
+        return TB376FC_USB_ERR_NOT_CONFIGURED;
+    }
     if (engine->faulted) {
         return TB376FC_USB_ERR_SMMU_FAULT;
     }
@@ -2130,7 +2215,8 @@ extern "C" int tb376fcDwc3Start(
     static const uint8_t kBulkUsbAddrs[4] = { 0x01u, 0x81u, 0x02u, 0x82u };
     static const bool kBulkIsIn[4] = { false, true, false, true };
     static const uint8_t kBulkFifos[4] = { 0u, 1u, 0u, 2u };
-    for (uint32_t i = 0u; i < 4u; ++i) {
+    const uint32_t bulkCount = activeBulkEpCount(engine);
+    for (uint32_t i = 0u; i < bulkCount; ++i) {
         const uint32_t ringOff = kBulkRingBaseOffset + i * kBulkRingStride;
         Tb376fcDwc3BulkEpState *ep = &engine->bulkEps[i];
         ep->usbEpAddr = kBulkUsbAddrs[i];
@@ -2229,7 +2315,7 @@ extern "C" int tb376fcDwc3PollEvents(Tb376fcDwc3Engine *engine, uint32_t *outPro
             const uint32_t evtStatus = (rawEvt >> 12) & 0xfu;
             if (phyEp <= TB376FC_USB_PHY_EP0_IN) {
                 rc = handleEp0Event(engine, phyEp, evtType, evtStatus);
-            } else if (isValidBulkPhyEp(phyEp)) {
+            } else if (isActiveBulkPhyEp(engine, phyEp)) {
                 rc = handleBulkEvent(engine, phyEp, evtType);
             } else if (phyEp == TB376FC_USB_PHY_EP_NCM_INT_IN) {
                 if (evtType == TB376FC_DWC3_DEPEVT_XFERCOMPLETE || evtType == TB376FC_DWC3_DEPEVT_XFERINPROGRESS) {
@@ -3493,6 +3579,13 @@ extern "C" int tb376fc_dwc3_usb_start(void) {
     if (PE_parse_boot_argn("tb376fc-usb-ss", &ssArg, sizeof(ssArg)) && ssArg == 1u) {
         cfg.maxSpeed = TB376FC_DWC3_DCFG_SUPERSPEED;
     }
+    uint32_t dbgArg = 0u;
+    uint32_t dbgProbeArg = 0u;
+    const bool hasDbgArg = PE_parse_boot_argn("tb376fc-usb-dbg", &dbgArg, sizeof(dbgArg)) ? true : false;
+    const bool hasDbgProbeArg = PE_parse_boot_argn(
+        "tb376fc-usb-dbg-probe", &dbgProbeArg, sizeof(dbgProbeArg)) ? true : false;
+    cfg.enableDebugInterface = tb376fcDwc3ResolveDebugInterfaceEnable(
+        hasDbgArg, dbgArg, hasDbgProbeArg, dbgProbeArg);
 
     Tb376fcDwc3Ops rwOps;
     makeXnuUsbOps(&rwOps, true);
@@ -3529,12 +3622,13 @@ extern "C" int tb376fc_dwc3_usb_start(void) {
               rc, static_cast<unsigned>(gUsbEngine.smmuFaultCount));
         return rc;
     }
-    IOLog("[tb376fc-usb] started ok evt_pa=0x%llx ctrl_pa=0x%llx slot=%d bank=%d maxspd=%u\n",
+    IOLog("[tb376fc-usb] started ok evt_pa=0x%llx ctrl_pa=0x%llx slot=%d bank=%d maxspd=%u dbg_if=%u\n",
           static_cast<unsigned long long>(arena.evtPhys),
           static_cast<unsigned long long>(arena.ctrlPhys),
           static_cast<int>(gUsbEngine.smmuSlot),
           static_cast<int>(gUsbEngine.smmuBank),
-          static_cast<unsigned>(cfg.maxSpeed));
+          static_cast<unsigned>(cfg.maxSpeed),
+          cfg.enableDebugInterface ? 1u : 0u);
     tb376fc_usb_vbus_fsm_init(&gUsbVbusFsm, 0u);
     __atomic_store_n(&gUsbVbusSuspendedFlag, 0u, __ATOMIC_RELEASE);
     if (__atomic_load_n(&gUsbEngineLock, __ATOMIC_ACQUIRE) == nullptr) {

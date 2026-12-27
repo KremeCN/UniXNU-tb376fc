@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Standalone arm64e cross-compiler and safety auditor for UniXNU-tb376fc.
+"""Cross-compiler and freestanding kernel safety auditor for UniXNU-tb376fc.
 
-Builds all kernel driver static archives (libtb376fc_*.a) and the userspace
+Builds all 14 kernel driver static archives (libtb376fc_*.a) and 4 userspace
 components (camera-ext: Tb376fcCameraExtension + H6ISP.mediacapture,
-gpu-metal-shim: libtb376fc_gpu_metal_shim.a, vpu-vt: H8.videodecoder + vpu_vt_probe)
-strictly from UniXNU-tb376fc/drivers/ and an external UniXNU checkout
-(--unixnu-root / UNIXNU_ROOT), writing all outputs strictly under --out-dir
-without modifying the git working tree.
+gpu-metal-shim: libtb376fc_gpu_metal_shim.a, vpu-vt: H8.videodecoder + vpu_vt_probe,
+bt-userspace: BlueTool) from UniXNU-tb376fc/drivers/ and an external UniXNU checkout
+(--unixnu-root / UNIXNU_ROOT), writing all outputs under --out-dir without
+modifying the git working tree.
 
 Kernel safety gates enforced automatically on every kernel object and archive:
   - Strict freestanding flags: -mgeneral-regs-only -fno-builtin
@@ -247,7 +247,7 @@ COMPONENTS: tuple[ComponentSpec, ...] = (
     ComponentSpec(
         name="connectivity-wifi",
         kind="kernel",
-        description="WCN7750 Wi-Fi 7 QMI/datapath/IOKit/Apple80211 driver",
+        description="WCN7750 2.4/5 GHz Wi-Fi QMI/datapath/IOKit/Apple80211 driver",
         output_name="libtb376fc_connectivity_wifi.a",
         sources=(
             "drivers/connectivity/wifi/Tb376fcWcn7750.cpp",
@@ -410,6 +410,15 @@ COMPONENTS: tuple[ComponentSpec, ...] = (
             "drivers/video/vt/vpu_vt_probe.mm",
         ),
     ),
+    ComponentSpec(
+        name="bt-userspace",
+        kind="userspace",
+        description="Userspace WCN7750 BlueTool XPC and CLI helper",
+        output_name="bt-userspace",
+        sources=(
+            "drivers/connectivity/bt/userspace/BlueTool.c",
+        ),
+    ),
 )
 
 COMPONENT_MAP: dict[str, ComponentSpec] = {c.name: c for c in COMPONENTS}
@@ -428,6 +437,7 @@ GROUP_ALIASES: dict[str, tuple[str, ...]] = {
     "camera": ("camera-kernel", "camera-ext"),
     "gpu": ("gpu-kmd", "gpu-metal-shim"),
     "video": ("power", "vpu-vt"),
+    "bt": ("connectivity-bt", "bt-userspace"),
 }
 
 
@@ -838,6 +848,7 @@ def build_kernel_component(
     tc: Toolchain,
     xnu: XnuContext,
     hid_abi_dir: Path | None,
+    ufs_trust_anchors: Path | None,
     jobs: int,
     verbose: bool,
 ) -> ComponentResult:
@@ -857,6 +868,16 @@ def build_kernel_component(
             f"-ffile-prefix-map={hid_resolved}=abi",
             f"-fdebug-prefix-map={hid_resolved}=abi",
         ]
+
+    if ufs_trust_anchors is not None and comp.name == "storage":
+        ta_dir = stage_dir / "ufs_trust_anchors"
+        ta_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ufs_trust_anchors, ta_dir / "Tb376fcUfsTrustAnchorsOverride.inc")
+        extra_hid.extend(["-DTB376FC_UFS_TRUST_ANCHORS_OVERRIDE=1", "-I", str(ta_dir)])
+        hid_prefix_maps.extend([
+            f"-ffile-prefix-map={ta_dir}=ufs_ta",
+            f"-fdebug-prefix-map={ta_dir}=ufs_ta",
+        ])
 
     prefix_maps = [
         f"-ffile-prefix-map={REPO_ROOT}=.",
@@ -1739,6 +1760,104 @@ def build_gpu_metal_shim_component(
     )
 
 
+def build_bt_userspace_component(
+    comp: ComponentSpec,
+    out_dir: Path,
+    stage_dir: Path,
+    tc: Toolchain,
+    sdk: SdkContext,
+    verbose: bool,
+) -> ComponentResult:
+    t0 = time.monotonic()
+    env = deterministic_env(tc.clt_bin)
+
+    src_path = REPO_ROOT / comp.sources[0]
+    if not src_path.is_file():
+        raise BuildError(f"Missing BlueTool source: {src_path}")
+
+    comp_stage = stage_dir / comp.name
+    comp_stage.mkdir(parents=True, exist_ok=True)
+    obj_path = comp_stage / "BlueTool.o"
+
+    run_cmd(
+        [
+            tc.clang,
+            "-target",
+            TARGET_TRIPLE,
+            "-fptrauth-calls",
+            "-fptrauth-intrinsics",
+            "-isysroot",
+            str(sdk.sdk_ld64),
+            "-I",
+            str(sdk.sdk_src / "usr/include"),
+            "-Os",
+            "-g0",
+            "-std=c11",
+            "-fblocks",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wno-unused-command-line-argument",
+            f"-ffile-prefix-map={REPO_ROOT}=.",
+            f"-fdebug-prefix-map={REPO_ROOT}=.",
+            "-fdebug-compilation-dir=.",
+            "-c",
+            src_path,
+            "-o",
+            obj_path,
+        ],
+        env=env,
+        verbose=verbose,
+    )
+
+    bt_out_dir = out_dir / comp.output_name
+    bt_out_dir.mkdir(parents=True, exist_ok=True)
+    bt_bin = bt_out_dir / "BlueTool"
+    run_cmd(
+        [
+            tc.clang,
+            "-target",
+            TARGET_TRIPLE,
+            "-isysroot",
+            str(sdk.sdk_ld64),
+            obj_path,
+            f"--ld-path={tc.ld64}",
+            "-Wl,-pie",
+            "-Wl,-dead_strip",
+            "-Wl,-platform_version,ios,27.0,26.2",
+            "-Wl,-fixup_chains",
+            "-Wl,-headerpad,0x400",
+            f"-L{sdk.darwin_rt}",
+            "-lSystem",
+            "-o",
+            bt_bin,
+        ],
+        env=env,
+        verbose=verbose,
+    )
+    run_cmd([tc.strip, "-x", bt_bin], env=env, verbose=verbose)
+    bt_bin.chmod(0o755)
+
+    raw = bt_bin.read_bytes()
+    if len(raw) < 12 or raw[:4] != b"\xcf\xfa\xed\xfe":
+        raise BuildError("BlueTool output is not a 64-bit Mach-O binary")
+    if b"com.apple.BlueTool" not in raw or b"kern.qbt_power_on" not in raw:
+        raise BuildError("BlueTool missing expected MachService or sysctl strings")
+
+    rec = ArtifactRecord(
+        rel_path=str(bt_bin.relative_to(out_dir)),
+        size_bytes=bt_bin.stat().st_size,
+        sha256=sha256_file(bt_bin),
+    )
+    return ComponentResult(
+        name=comp.name,
+        kind=comp.kind,
+        elapsed_s=time.monotonic() - t0,
+        artifacts=[rec],
+        tu_count=len(comp.sources),
+    )
+
+
 def verify_source_coverage() -> list[str]:
     """Return any non-test source files under drivers/ not covered by COMPONENTS."""
     registered = {src for comp in COMPONENTS for src in comp.sources}
@@ -1785,6 +1904,7 @@ def run_build_pass(
     xnu: XnuContext | None,
     sdk: SdkContext | None,
     hid_abi_dir: Path | None,
+    ufs_trust_anchors: Path | None,
     jobs: int,
     verbose: bool,
 ) -> list[ComponentResult]:
@@ -1813,6 +1933,7 @@ def run_build_pass(
                     tc=tc,
                     xnu=xnu,
                     hid_abi_dir=eff_hid_abi_dir,
+                    ufs_trust_anchors=ufs_trust_anchors,
                     jobs=jobs,
                     verbose=verbose,
                 )
@@ -1839,6 +1960,16 @@ def run_build_pass(
             elif comp.name == "vpu-vt":
                 assert sdk is not None
                 res = build_vpu_vt_component(
+                    comp=comp,
+                    out_dir=out_dir,
+                    stage_dir=stage_dir,
+                    tc=tc,
+                    sdk=sdk,
+                    verbose=verbose,
+                )
+            elif comp.name == "bt-userspace":
+                assert sdk is not None
+                res = build_bt_userspace_component(
                     comp=comp,
                     out_dir=out_dir,
                     stage_dir=stage_dir,
@@ -1976,6 +2107,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Optional directory containing OriginalHidDeviceABI.h/OriginalHidEventDriverABI.h/EventDriverEdgeABI.h (auto-generated via tools/abi_gen.py when omitted).",
     )
     parser.add_argument(
+        "--ufs-trust-anchors",
+        default="",
+        help="Optional override .inc file replacing drivers/storage/Tb376fcUfsTrustAnchors.inc for custom UFS VerifiedRoot keys.",
+    )
+    parser.add_argument(
         "--verbose",
         "-v",
         action="store_true",
@@ -2027,6 +2163,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     hid_abi_dir = Path(args.hid_abi_dir).resolve() if args.hid_abi_dir else None
     if hid_abi_dir is not None and not hid_abi_dir.is_dir():
         raise BuildError(f"--hid-abi-dir does not exist: {hid_abi_dir}")
+    ufs_trust_anchors = Path(args.ufs_trust_anchors).resolve() if args.ufs_trust_anchors else None
+    if ufs_trust_anchors is not None and not ufs_trust_anchors.is_file():
+        raise BuildError(f"--ufs-trust-anchors file does not exist: {ufs_trust_anchors}")
 
     t_total = time.monotonic()
     print(
@@ -2040,6 +2179,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         xnu=xnu,
         sdk=sdk,
         hid_abi_dir=hid_abi_dir,
+        ufs_trust_anchors=ufs_trust_anchors,
         jobs=max(1, args.jobs),
         verbose=args.verbose,
     )
@@ -2056,6 +2196,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 xnu=xnu,
                 sdk=sdk,
                 hid_abi_dir=hid_abi_dir,
+                ufs_trust_anchors=ufs_trust_anchors,
                 jobs=max(1, args.jobs),
                 verbose=args.verbose,
             )

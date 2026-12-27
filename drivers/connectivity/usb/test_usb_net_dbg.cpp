@@ -20,6 +20,25 @@ uint8_t * volatile tb376fc_cache_buf = nullptr;
 volatile uint32_t tb376fc_cache_ready = 0u;
 volatile uint32_t tb376fc_cache_arm = 0u;
 volatile uint32_t tb376fc_cache_pull_busy = 0u;
+
+static Tb376fcUsbNcmEngine *gHostTestEp0Ncm = nullptr;
+
+int tb376fc_usb_ncm_handle_ep0(
+    const Tb376fcUsbSetupPacket *setup,
+    const uint8_t *dataOut,
+    uint32_t dataOutLen,
+    uint8_t *dataIn,
+    uint32_t dataInCap,
+    uint32_t *outDataInLen) {
+    if (!gHostTestEp0Ncm) {
+        if (outDataInLen) {
+            *outDataInLen = 0u;
+        }
+        return TB376FC_USBNCM_ERR_DISABLED;
+    }
+    return tb376fcUsbNcmHandleControlRequest(
+        gHostTestEp0Ncm, setup, dataOut, dataOutLen, dataIn, dataInCap, outDataInLen);
+}
 }
 
 namespace {
@@ -83,6 +102,7 @@ struct MockSm8735UsbHw {
     uint32_t evtWriteOff = 0u;
     uint32_t nextRscIdx = 2u;
     uint32_t endTransferCount = 0u;
+    uint32_t depCmdCount[32] = {};
     bool failNextBulkStartTransfer = false;
 
     static constexpr uint32_t kSmmuNumCb = 83u;
@@ -255,6 +275,10 @@ struct MockSm8735UsbHw {
             return 0;
         }
         if (pa == TB376FC_USB_DWC3_BASE + TB376FC_DWC3_DCTL) {
+            if ((val & TB376FC_DWC3_DCTL_CSFTRST) != 0u) {
+                hw->evtWriteOff = 0u;
+                hw->regs[TB376FC_USB_DWC3_BASE + TB376FC_DWC3_GEVNTCOUNT(0u)] = 0u;
+            }
             hw->regs[pa] = val & ~TB376FC_DWC3_DCTL_CSFTRST;
             if ((val & TB376FC_DWC3_DCTL_RUN_STOP) != 0u) {
                 hw->regs[TB376FC_USB_DWC3_BASE + TB376FC_DWC3_DSTS] &= ~TB376FC_DWC3_DSTS_DEVCTRLHLT;
@@ -267,6 +291,9 @@ struct MockSm8735UsbHw {
             pa <= TB376FC_USB_DWC3_BASE + TB376FC_DWC3_DEPCMD(31u) &&
             ((pa - (TB376FC_USB_DWC3_BASE + TB376FC_DWC3_DEPCMD(0u))) % 0x10u) == 0u) {
             const uint32_t phyEp = static_cast<uint32_t>((pa - (TB376FC_USB_DWC3_BASE + TB376FC_DWC3_DEPCMD(0u))) / 0x10u);
+            if (phyEp < 32u) {
+                hw->depCmdCount[phyEp] += 1u;
+            }
             const uint32_t op = val & 0xfu;
             uint32_t result = val & ~TB376FC_DWC3_DEPCMD_CMDACT;
             if (op == TB376FC_DWC3_DEPCMD_ENDTRANSFER) {
@@ -334,7 +361,7 @@ struct ActiveDwc3Fixture {
     static constexpr uint64_t kEvtPhys = UINT64_C(0x8c1000000);
     static constexpr uint64_t kCtrlPhys = UINT64_C(0x8c1001000);
 
-    bool bringUpConfigured() {
+    bool bringUpConfigured(bool enableDebugInterface = true, uint32_t connectSpeed = TB376FC_DWC3_DSTS_HIGHSPEED) {
         std::memset(evtBuf, 0, sizeof(evtBuf));
         std::memset(ctrlBuf, 0, sizeof(ctrlBuf));
         hw.addDma(kEvtPhys, evtBuf, sizeof(evtBuf));
@@ -350,11 +377,18 @@ struct ActiveDwc3Fixture {
 
         Tb376fcDwc3Config cfg;
         tb376fcDwc3DefaultConfig(&cfg);
+        cfg.enableDebugInterface = enableDebugInterface;
+        if (connectSpeed == TB376FC_DWC3_DSTS_SUPERSPEED || connectSpeed == TB376FC_DWC3_DSTS_SUPERSPEED_PLUS) {
+            cfg.maxSpeed = TB376FC_DWC3_DCFG_SUPERSPEED;
+        }
         Tb376fcDwc3Ops ops = hw.makeOps(true);
         if (tb376fcDwc3Start(&engine, &ops, &dma, &cfg) != TB376FC_USB_OK) {
             return false;
         }
-        // Simulate host USBRST + CONNECTDONE (High Speed 480 Mbps)
+        hw.regs[TB376FC_USB_DWC3_BASE + TB376FC_DWC3_DSTS] =
+            (hw.regs[TB376FC_USB_DWC3_BASE + TB376FC_DWC3_DSTS] & ~TB376FC_DWC3_DSTS_CONNECTSPD_MASK) |
+            (connectSpeed & TB376FC_DWC3_DSTS_CONNECTSPD_MASK);
+        // Simulate host USBRST + CONNECTDONE
         hw.pushDeviceEvent(TB376FC_DWC3_DEVT_USBRST);
         hw.pushDeviceEvent(TB376FC_DWC3_DEVT_CONNECTDONE);
         uint32_t proc = 0u;
@@ -1937,6 +1971,296 @@ static bool testCmdPerfCtrlAndPullRoundtrip() {
     return true;
 }
 
+// ============================================================================
+// Test 17: Production USB Debug Interface/Endpoint Isolation & CDC-NCM Continuity
+// ============================================================================
+static bool testProdUsbDebugIsolationAndNcmContinuity() {
+    // 1. Fail-closed config defaults & boot-arg precedence matrix
+    Tb376fcDwc3Config defCfg;
+    std::memset(&defCfg, 0xFF, sizeof(defCfg));
+    tb376fcDwc3DefaultConfig(&defCfg);
+    CHECK(!defCfg.enableDebugInterface);
+    CHECK(!tb376fcDwc3ResolveDebugInterfaceEnable(false, 0u, false, 0u));
+    CHECK(!tb376fcDwc3ResolveDebugInterfaceEnable(true, 0u, false, 0u));
+    CHECK(!tb376fcDwc3ResolveDebugInterfaceEnable(true, 2u, false, 0u));
+    CHECK(tb376fcDwc3ResolveDebugInterfaceEnable(true, 1u, false, 0u));
+    CHECK(tb376fcDwc3ResolveDebugInterfaceEnable(true, 1u, true, 0u));
+    CHECK(!tb376fcDwc3ResolveDebugInterfaceEnable(true, 1u, true, 1u));  // RO probe always overrides active!
+
+    // Also verify nullptr cfg passed to tb376fcDwc3Start defaults to fail-closed prod isolation
+    {
+        MockSm8735UsbHw nullCfgHw;
+        Tb376fcDwc3Engine nullCfgEng;
+        alignas(64) uint8_t eBuf[4096] = {};
+        alignas(64) uint8_t cBuf[4096] = {};
+        nullCfgHw.addDma(UINT64_C(0x8c7000000), eBuf, sizeof(eBuf));
+        nullCfgHw.addDma(UINT64_C(0x8c7001000), cBuf, sizeof(cBuf));
+        Tb376fcDwc3DmaArena dma = { eBuf, UINT64_C(0x8c7000000), 256u, cBuf, UINT64_C(0x8c7001000), 4096u };
+        Tb376fcDwc3Ops ops = nullCfgHw.makeOps(true);
+        CHECK(tb376fcDwc3Start(&nullCfgEng, &ops, &dma, nullptr) == TB376FC_USB_OK);
+        CHECK(!nullCfgEng.cfg.enableDebugInterface);
+        CHECK(nullCfgEng.bulkEps[2].usbEpAddr == 0u && nullCfgEng.bulkEps[2].trbRingVirt == nullptr);
+        CHECK(nullCfgEng.bulkEps[3].usbEpAddr == 0u && nullCfgEng.bulkEps[3].trbRingVirt == nullptr);
+    }
+
+    // 2. Bring up DWC3 in production mode (enableDebugInterface = false)
+    ActiveDwc3Fixture f;
+    CHECK(f.bringUpConfigured(false, TB376FC_DWC3_DSTS_HIGHSPEED));
+
+    constexpr uint32_t kProdDalepena =
+        (1u << TB376FC_USB_PHY_EP0_OUT) |
+        (1u << TB376FC_USB_PHY_EP0_IN) |
+        (1u << TB376FC_USB_PHY_EP_MUX_OUT) |
+        (1u << TB376FC_USB_PHY_EP_MUX_IN) |
+        (1u << TB376FC_USB_PHY_EP_NCM_INT_IN);  // 0x8F (bits 4 & 5 strictly 0!)
+    CHECK(f.hw.regs[TB376FC_USB_DWC3_BASE + TB376FC_DWC3_DALEPENA] == kProdDalepena);
+    CHECK(f.hw.depCmdCount[TB376FC_USB_PHY_EP_DBG_OUT] == 0u);
+    CHECK(f.hw.depCmdCount[TB376FC_USB_PHY_EP_DBG_IN] == 0u);
+    CHECK(f.engine.bulkEps[0].enabled && f.engine.bulkEps[1].enabled);
+    CHECK(!f.engine.bulkEps[2].enabled && !f.engine.bulkEps[3].enabled);
+    CHECK(f.engine.bulkEps[2].trbRingVirt == nullptr && f.engine.bulkEps[3].trbRingVirt == nullptr);
+    for (uint32_t off = 0x800u; off < 0xc00u; ++off) {
+        CHECK(f.ctrlBuf[off] == 0u);
+    }
+
+    auto ep0InReq = [&](uint8_t bmReq, uint8_t bReq, uint16_t wVal, uint16_t wIdx, uint16_t wLen,
+                        std::vector<uint8_t> *outData) -> bool {
+        const uint32_t stallsBefore = f.engine.ep0StallCount;
+        f.engine.ep0SetupVirt[0] = bmReq;
+        f.engine.ep0SetupVirt[1] = bReq;
+        writeLe16(f.engine.ep0SetupVirt + 2, wVal);
+        writeLe16(f.engine.ep0SetupVirt + 4, wIdx);
+        writeLe16(f.engine.ep0SetupVirt + 6, wLen);
+        f.hw.pushEpEvent(TB376FC_USB_PHY_EP0_OUT, TB376FC_DWC3_DEPEVT_XFERCOMPLETE);
+        uint32_t proc = 0u;
+        if (tb376fcDwc3PollEvents(&f.engine, &proc) != TB376FC_USB_OK) {
+            return false;
+        }
+        if (f.engine.ep0StallCount != stallsBefore) {
+            return false;
+        }
+        outData->assign(f.engine.ep0DataVirt, f.engine.ep0DataVirt + f.engine.ep0DataLen);
+        f.hw.pushEpEvent(TB376FC_USB_PHY_EP0_IN, TB376FC_DWC3_DEPEVT_XFERCOMPLETE);
+        f.hw.pushEpEvent(TB376FC_USB_PHY_EP0_OUT, TB376FC_DWC3_DEPEVT_XFERNOTREADY,
+                         TB376FC_DWC3_DEPEVT_STATUS_CTRL_STATUS);
+        f.hw.pushEpEvent(TB376FC_USB_PHY_EP0_OUT, TB376FC_DWC3_DEPEVT_XFERCOMPLETE);
+        return tb376fcDwc3PollEvents(&f.engine, &proc) == TB376FC_USB_OK;
+    };
+
+    auto ep0NoDataReq = [&](uint8_t bmReq, uint8_t bReq, uint16_t wVal, uint16_t wIdx) -> bool {
+        const uint32_t stallsBefore = f.engine.ep0StallCount;
+        f.engine.ep0SetupVirt[0] = bmReq;
+        f.engine.ep0SetupVirt[1] = bReq;
+        writeLe16(f.engine.ep0SetupVirt + 2, wVal);
+        writeLe16(f.engine.ep0SetupVirt + 4, wIdx);
+        writeLe16(f.engine.ep0SetupVirt + 6, 0u);
+        f.hw.pushEpEvent(TB376FC_USB_PHY_EP0_OUT, TB376FC_DWC3_DEPEVT_XFERCOMPLETE);
+        uint32_t proc = 0u;
+        if (tb376fcDwc3PollEvents(&f.engine, &proc) != TB376FC_USB_OK) {
+            return false;
+        }
+        if (f.engine.ep0StallCount != stallsBefore) {
+            return false;
+        }
+        f.hw.pushEpEvent(TB376FC_USB_PHY_EP0_IN, TB376FC_DWC3_DEPEVT_XFERNOTREADY,
+                         TB376FC_DWC3_DEPEVT_STATUS_CTRL_STATUS);
+        f.hw.pushEpEvent(TB376FC_USB_PHY_EP0_IN, TB376FC_DWC3_DEPEVT_XFERCOMPLETE);
+        return tb376fcDwc3PollEvents(&f.engine, &proc) == TB376FC_USB_OK;
+    };
+
+    auto verifyProdConfigDescriptor = [&](bool expectSuperSpeed) -> bool {
+        std::vector<uint8_t> cfgBytes;
+        CHECK(ep0InReq(0x80u, TB376FC_USB_REQ_GET_DESCRIPTOR,
+                       static_cast<uint16_t>(TB376FC_USB_DT_CONFIG << 8), 0u, 255u, &cfgBytes));
+        CHECK(cfgBytes.size() == (expectSuperSpeed ? 121u : 103u));
+        CHECK(readLe16(cfgBytes.data() + 2) == cfgBytes.size());
+        CHECK(cfgBytes[4] == 3u);  // bNumInterfaces = 3 (IF 0 Vendor, IF 1 NCM Ctrl, IF 2 NCM Data)
+
+        bool sawIad = false, sawUnion = false, sawIf0 = false, sawNcmCtrl = false, sawNcmData1 = false;
+        size_t pos = 0u;
+        while (pos < cfgBytes.size()) {
+            const uint8_t dLen = cfgBytes[pos];
+            CHECK(dLen >= 2u && pos + dLen <= cfgBytes.size());
+            const uint8_t dType = cfgBytes[pos + 1u];
+            if (dType == TB376FC_USB_DT_INTERFACE) {
+                CHECK(dLen >= 9u);
+                const uint8_t ifNum = cfgBytes[pos + 2u];
+                const uint8_t alt = cfgBytes[pos + 3u];
+                const uint8_t cls = cfgBytes[pos + 5u];
+                const uint8_t sub = cfgBytes[pos + 6u];
+                CHECK(ifNum < 3u);
+                // ZERO Debug Console interface anywhere in production descriptor!
+                CHECK(!(cls == TB376FC_USB_DEBUG_CLASS && sub == TB376FC_USB_DEBUG_SUBCLASS));
+                if (ifNum == 0u) sawIf0 = true;
+                if (ifNum == 1u && cls == 0x02u && sub == 0x0du) sawNcmCtrl = true;
+                if (ifNum == 2u && alt == 1u && cls == 0x0au) sawNcmData1 = true;
+            } else if (dType == TB376FC_USB_DT_ENDPOINT) {
+                CHECK(dLen >= 7u);
+                const uint8_t epAddr = cfgBytes[pos + 2u];
+                // ZERO Debug Bulk EP 0x02 / 0x82 anywhere in production descriptor!
+                CHECK(epAddr != 0x02u && epAddr != 0x82u);
+                CHECK(epAddr == 0x83u || epAddr == 0x01u || epAddr == 0x81u);
+            } else if (dType == 0x0bu) {  // IAD
+                CHECK(dLen >= 8u && cfgBytes[pos + 2u] == 1u && cfgBytes[pos + 3u] == 2u);
+                sawIad = true;
+            } else if (dType == 0x24u && dLen >= 5u && cfgBytes[pos + 2u] == 0x06u) {  // CDC Union
+                CHECK(cfgBytes[pos + 3u] == 1u && cfgBytes[pos + 4u] == 2u);
+                sawUnion = true;
+            }
+            pos += dLen;
+        }
+        CHECK(sawIf0 && sawNcmCtrl && sawNcmData1 && sawIad && sawUnion);
+        return true;
+    };
+
+    // 3. Verify High-Speed production config descriptor, hidden debug string #5, & EP0 guards
+    CHECK(verifyProdConfigDescriptor(false));
+    std::vector<uint8_t> strBuf;
+    CHECK(!ep0InReq(0x80u, TB376FC_USB_REQ_GET_DESCRIPTOR,
+                    static_cast<uint16_t>((TB376FC_USB_DT_STRING << 8) | 5u), 0x0409u, 255u, &strBuf));
+    CHECK(ep0InReq(0x80u, TB376FC_USB_REQ_GET_DESCRIPTOR,
+                   static_cast<uint16_t>((TB376FC_USB_DT_STRING << 8) | 7u), 0x0409u, 255u, &strBuf));
+
+    // Out-of-range IF 3 and disabled EPs 0x02 / 0x82 must STALL with 0 DEPCMD touches on phyEp 4/5
+    CHECK(!ep0InReq(0x81u, TB376FC_USB_REQ_GET_STATUS, 0u, 3u, 2u, &strBuf));
+    CHECK(!ep0InReq(0x81u, TB376FC_USB_REQ_GET_INTERFACE, 0u, 3u, 1u, &strBuf));
+    CHECK(!ep0NoDataReq(0x01u, TB376FC_USB_REQ_SET_INTERFACE, 1u, 3u));
+    CHECK(!ep0InReq(0x82u, TB376FC_USB_REQ_GET_STATUS, 0u, 0x02u, 2u, &strBuf));
+    CHECK(!ep0InReq(0x82u, TB376FC_USB_REQ_GET_STATUS, 0u, 0x82u, 2u, &strBuf));
+    CHECK(!ep0NoDataReq(0x02u, TB376FC_USB_REQ_CLEAR_FEATURE, 0u, 0x02u));
+    CHECK(!ep0NoDataReq(0x02u, TB376FC_USB_REQ_SET_FEATURE, 0u, 0x82u));
+    CHECK(f.hw.depCmdCount[TB376FC_USB_PHY_EP_DBG_OUT] == 0u);
+    CHECK(f.hw.depCmdCount[TB376FC_USB_PHY_EP_DBG_IN] == 0u);
+
+    // 4. Direct Bulk submit, spurious event & DebugLog session attach must all fail closed
+    alignas(64) uint8_t dummyDma[512] = {};
+    const uint64_t kDummyPa = UINT64_C(0x8c7100000);
+    f.hw.addDma(kDummyPa, dummyDma, sizeof(dummyDma));
+    CHECK(tb376fcDwc3SubmitBulkOut(&f.engine, TB376FC_USB_PHY_EP_DBG_OUT, dummyDma, kDummyPa, 64u, 1u) ==
+          TB376FC_USB_ERR_NOT_CONFIGURED);
+    CHECK(tb376fcDwc3SubmitBulkIn(&f.engine, TB376FC_USB_PHY_EP_DBG_IN, dummyDma, kDummyPa, 64u, 2u) ==
+          TB376FC_USB_ERR_NOT_CONFIGURED);
+    f.hw.pushEpEvent(TB376FC_USB_PHY_EP_DBG_OUT, TB376FC_DWC3_DEPEVT_XFERCOMPLETE);
+    f.hw.pushEpEvent(TB376FC_USB_PHY_EP_DBG_IN, TB376FC_DWC3_DEPEVT_XFERCOMPLETE);
+    uint32_t proc = 0u;
+    CHECK(tb376fcDwc3PollEvents(&f.engine, &proc) == TB376FC_USB_OK && proc == 2u);
+    CHECK(!f.engine.hasLastCompletion);
+
+    Tb376fcUsbBulkRouter router;
+    tb376fcUsbBulkRouterInit(&router);
+    uint8_t dbgRing[512] = {};
+    alignas(64) uint8_t dbgTx[512] = {};
+    alignas(64) uint8_t dbgRx[512] = {};
+    f.hw.addDma(UINT64_C(0x8c7101000), dbgTx, sizeof(dbgTx));
+    f.hw.addDma(UINT64_C(0x8c7102000), dbgRx, sizeof(dbgRx));
+    Tb376fcUsbDbgSession dbg;
+    CHECK(tb376fcUsbDbgInit(&dbg, dbgRing, sizeof(dbgRing), dbgTx, UINT64_C(0x8c7101000), sizeof(dbgTx),
+                            dbgRx, UINT64_C(0x8c7102000), sizeof(dbgRx)) == TB376FC_USBDBG_OK);
+    CHECK(tb376fcUsbDbgAttachEngine(&dbg, &f.engine, &router) == TB376FC_USBDBG_ERR_DISABLED);
+
+    // 5. Bind CDC-NCM datapath & EP0 handler; verify IF 1 (Control) + IF 2 (Data) + Notification wIndex == 1
+    alignas(64) uint8_t ncmTx[4096] = {};
+    alignas(64) uint8_t ncmRx[4096] = {};
+    const uint64_t kNcmTxPa = UINT64_C(0x8c7110000);
+    const uint64_t kNcmRxPa = UINT64_C(0x8c7112000);
+    f.hw.addDma(kNcmTxPa, ncmTx, sizeof(ncmTx));
+    f.hw.addDma(kNcmRxPa, ncmRx, sizeof(ncmRx));
+    Tb376fcUsbNcmEngine ncm;
+    CHECK(tb376fcUsbNcmInit(&ncm, ncmTx, kNcmTxPa, sizeof(ncmTx), ncmRx, kNcmRxPa, sizeof(ncmRx)) == TB376FC_USBNCM_OK);
+    uint32_t rxDeliveredCount = 0u;
+    tb376fcUsbNcmSetRxCallback(
+        &ncm,
+        [](void *ctx, const uint8_t *, uint32_t, uint16_t) { *static_cast<uint32_t *>(ctx) += 1u; },
+        &rxDeliveredCount);
+    CHECK(tb376fcUsbNcmAttachEngine(&ncm, &f.engine, &router) == TB376FC_USBNCM_OK);
+    gHostTestEp0Ncm = &ncm;
+
+    CHECK(!ep0InReq(0xa1u, TB376FC_NCM_REQ_GET_NTB_PARAMETERS, 0u, 2u, 28u, &strBuf));  // IF 2 is Data, not Ctrl!
+    CHECK(ep0InReq(0xa1u, TB376FC_NCM_REQ_GET_NTB_PARAMETERS, 0u, 1u, 28u, &strBuf));
+    CHECK(strBuf.size() == 28u && readLe16(strBuf.data()) == 28u && ncm.ctrlReqsHandled == 1u);
+
+    CHECK(ep0NoDataReq(0x01u, TB376FC_USB_REQ_SET_INTERFACE, 1u, 2u));
+    CHECK(f.engine.ncmDataAlt == 1u && f.engine.ncmIntActive);
+    // Verify NETWORK_CONNECTION notification sent on EP 0x83 carries ctrlIface wIndex == 1!
+    CHECK(f.engine.ncmIntBufVirt[0] == 0xa1u && f.engine.ncmIntBufVirt[1] == 0x00u &&
+          f.engine.ncmIntBufVirt[4] == 1u);
+    f.hw.pushEpEvent(TB376FC_USB_PHY_EP_NCM_INT_IN, TB376FC_DWC3_DEPEVT_XFERCOMPLETE);
+    CHECK(tb376fcDwc3PollEvents(&f.engine, &proc) == TB376FC_USB_OK);
+    // Second queued notification (CONNECTION_SPEED_CHANGE) also carries ctrlIface wIndex == 1!
+    CHECK(f.engine.ncmIntActive && f.engine.ncmIntBufVirt[1] == 0x2au && f.engine.ncmIntBufVirt[4] == 1u);
+    f.hw.pushEpEvent(TB376FC_USB_PHY_EP_NCM_INT_IN, TB376FC_DWC3_DEPEVT_XFERCOMPLETE);
+    CHECK(tb376fcDwc3PollEvents(&f.engine, &proc) == TB376FC_USB_OK);
+    CHECK(f.engine.ncmIntSentCount == 2u);
+
+    CHECK(tb376fcUsbNcmPoll(&ncm) == TB376FC_USBNCM_OK && ncm.rxArmed);
+
+    const uint8_t bcast[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+    const uint8_t hostMac[6] = { 0x02, 0x54, 0x42, 0x37, 0x6f, 0xc2 };
+    const uint8_t arpPay[28] = { 0x00, 0x01, 0x08, 0x00, 6, 4, 0x00, 0x01 };
+    uint8_t ethFrame[128] = {};
+    uint32_t ethLen = 0u;
+    CHECK(tb376fcUsbNcmEthBuildFrame(bcast, hostMac, TB376FC_ETH_TYPE_ARP, arpPay, sizeof(arpPay),
+                                     true, ethFrame, sizeof(ethFrame), &ethLen) == TB376FC_USBNCM_OK);
+    CHECK(tb376fcUsbNcmEnqueueTxFrame(&ncm, ethFrame, ethLen) == TB376FC_USBNCM_OK);
+    CHECK(tb376fcUsbNcmPoll(&ncm) == TB376FC_USBNCM_OK);
+    std::vector<uint8_t> outNtb;
+    CHECK(f.hw.completeBulkIn(TB376FC_USB_PHY_EP_MUX_IN, &outNtb));
+    CHECK(tb376fcDwc3PollEvents(&f.engine, &proc) == TB376FC_USB_OK);
+    CHECK(ncm.txNtbsSent == 1ull);
+
+    // 6. Isolation persists across SET_CONFIGURATION(0->1), DISCONN/USBRST, and SoftReset (SuperSpeed)!
+    CHECK(ep0NoDataReq(0x00u, TB376FC_USB_REQ_SET_CONFIGURATION, 0u, 0u));
+    CHECK(ep0NoDataReq(0x00u, TB376FC_USB_REQ_SET_CONFIGURATION, 1u, 0u));
+    CHECK(f.hw.regs[TB376FC_USB_DWC3_BASE + TB376FC_DWC3_DALEPENA] == kProdDalepena);
+
+    f.hw.pushDeviceEvent(TB376FC_DWC3_DEVT_DISCONN);
+    f.hw.pushDeviceEvent(TB376FC_DWC3_DEVT_USBRST);
+    f.hw.pushDeviceEvent(TB376FC_DWC3_DEVT_CONNECTDONE);
+    CHECK(tb376fcDwc3PollEvents(&f.engine, &proc) == TB376FC_USB_OK);
+    CHECK(ep0NoDataReq(0x00u, TB376FC_USB_REQ_SET_CONFIGURATION, 1u, 0u));
+    CHECK(f.hw.regs[TB376FC_USB_DWC3_BASE + TB376FC_DWC3_DALEPENA] == kProdDalepena);
+
+    CHECK(tb376fcDwc3SoftReset(&f.engine) == TB376FC_USB_OK);
+    f.hw.regs[TB376FC_USB_DWC3_BASE + TB376FC_DWC3_DSTS] =
+        (f.hw.regs[TB376FC_USB_DWC3_BASE + TB376FC_DWC3_DSTS] & ~TB376FC_DWC3_DSTS_CONNECTSPD_MASK) |
+        TB376FC_DWC3_DSTS_SUPERSPEED;
+    f.hw.pushDeviceEvent(TB376FC_DWC3_DEVT_USBRST);
+    f.hw.pushDeviceEvent(TB376FC_DWC3_DEVT_CONNECTDONE);
+    CHECK(tb376fcDwc3PollEvents(&f.engine, &proc) == TB376FC_USB_OK);
+    CHECK(ep0NoDataReq(0x00u, TB376FC_USB_REQ_SET_CONFIGURATION, 1u, 0u));
+    CHECK(verifyProdConfigDescriptor(true));
+    CHECK(f.hw.regs[TB376FC_USB_DWC3_BASE + TB376FC_DWC3_DALEPENA] == kProdDalepena);
+    CHECK(f.hw.depCmdCount[TB376FC_USB_PHY_EP_DBG_OUT] == 0u);
+    CHECK(f.hw.depCmdCount[TB376FC_USB_PHY_EP_DBG_IN] == 0u);
+
+    // Re-activate NCM IF 2 Alt 1 after SuperSpeed reset & deliver host->device NTB16 frame
+    CHECK(ep0NoDataReq(0x01u, TB376FC_USB_REQ_SET_INTERFACE, 1u, 2u));
+    CHECK(tb376fcUsbNcmPoll(&ncm) == TB376FC_USBNCM_OK && ncm.rxArmed);
+    uint8_t rxNtb[1024] = {};
+    Tb376fcNcmNtbParams hp;
+    tb376fcUsbNcmDefaultParams(&hp, sizeof(rxNtb));
+    Tb376fcNcmTxBuilder htx;
+    uint32_t rxNtbLen = 0u;
+    CHECK(tb376fcUsbNcmTxBegin(&htx, rxNtb, sizeof(rxNtb), &hp, sizeof(rxNtb), 1514u, 1u, true) == TB376FC_USBNCM_OK);
+    CHECK(tb376fcUsbNcmTxAddDatagram(&htx, ethFrame, ethLen) == TB376FC_USBNCM_OK);
+    CHECK(tb376fcUsbNcmTxFinalize(&htx, 1024u, &rxNtbLen, nullptr) == TB376FC_USBNCM_OK);
+    CHECK(f.hw.completeBulkOut(TB376FC_USB_PHY_EP_MUX_OUT, rxNtb, rxNtbLen));
+    CHECK(tb376fcDwc3PollEvents(&f.engine, &proc) == TB376FC_USB_OK);
+    CHECK(rxDeliveredCount == 1u);
+
+    gHostTestEp0Ncm = nullptr;
+    tb376fcUsbNcmDetach(&ncm);
+
+    // 7. Verify mode (enableDebugInterface=true) retains full 4-interface (126 B HS) layout & 0xBF DALEPENA
+    ActiveDwc3Fixture vf;
+    CHECK(vf.bringUpConfigured(true, TB376FC_DWC3_DSTS_HIGHSPEED));
+    CHECK(vf.hw.regs[TB376FC_USB_DWC3_BASE + TB376FC_DWC3_DALEPENA] == 0xbfu);
+    CHECK(vf.hw.depCmdCount[TB376FC_USB_PHY_EP_DBG_OUT] >= 2u);
+    CHECK(vf.hw.depCmdCount[TB376FC_USB_PHY_EP_DBG_IN] >= 2u);
+    CHECK(vf.engine.bulkEps[2].enabled && vf.engine.bulkEps[3].enabled);
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -1961,6 +2285,7 @@ int main() {
         { "cmd_reboot_wakes_gpu_autoloop_directly", testCmdRebootWakesGpuAutoloopDirectly },
         { "cmd_swipe_profiles_1_to_15_and_bounds", testCmdSwipeWidenedProfiles },
         { "cmd_perf_ctrl_and_pull_roundtrip", testCmdPerfCtrlAndPullRoundtrip },
+        { "prod_usb_debug_isolation_and_ncm_continuity", testProdUsbDebugIsolationAndNcmContinuity },
     };
 
     int passed = 0;

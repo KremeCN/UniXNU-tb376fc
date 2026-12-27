@@ -172,15 +172,38 @@ class VpuVtPackAndProdGuardTests(unittest.TestCase):
             "videodecoders/H8.videodecoder",
             "mediacapture/H6ISP.mediacapture",
             "libexec/UVCAssistant",
+            "sbin/BlueTool",
+            "usr/local/share/vpu30_2v.mbn",
         ])
         for bad in (
             "libexec/vpu_vt_probe",
             "usr/local/bin/vpu-vt-probe",
             "libexec/tb376fc-e2e-probe",
             "libexec/e2e_probe",
+            "usr/local/bin/vpu_decode_test",
+            "usr/local/lib/libTb376fcVpuVTBridge.dylib",
         ):
             with self.assertRaises(SystemExit):
                 pack.validate_prod_addon_names(["videodecoders/H8.videodecoder", bad])
+
+    def test_sign_and_pack_bt_userspace_signs_4k_with_entitlements(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="bt-userspace-pack-test-") as tmp_s:
+            tmp = Path(tmp_s)
+            bt_dir = tmp / "bt-userspace"
+            bt_dir.mkdir()
+            (bt_dir / "BlueTool").write_bytes(_make_minimal_arm64e_macho(2, b"\xc0\x03\x5f\xd6" * 16))
+            addon_blob, cd_map, meta = pack.sign_and_pack_bt_userspace(bt_dir, tmp)
+            cd_hex = str(meta["binary_cdhash"])
+            self.assertEqual(len(cd_hex), 40)
+            self.assertEqual(cd_map, {bytes.fromhex(cd_hex): (2, 0, 0)})
+            cnt, names = pack.validate_ngpuadd2(addon_blob, "test_bt_userspace")
+            self.assertEqual(cnt, 1)
+            self.assertEqual(names, {"sbin/BlueTool"})
+            pack.validate_prod_addon_names(names)
+            verified = codesign4k.verify_macho_4k_signature(tmp / "BlueTool.signed")
+            self.assertEqual(verified["cdhash"], cd_hex)
+            self.assertEqual(verified["identifier"], pack.BT_BLUETOOL_BUNDLE_ID)
+            self.assertGreaterEqual(int(verified["n_special_slots"]), 5)
 
     def test_prod_validate_packed_boot_img_rejects_vpu_vt_probe_bytes(self) -> None:
         p_args, p_gate = pack.build_and_validate_boot_args("prod", 240, [], True)
@@ -188,7 +211,12 @@ class VpuVtPackAndProdGuardTests(unittest.TestCase):
         p_toml = pack.render_unixnu_toml(" ".join(p_args), 0, "none")
         clean_img = b"\x00" * 64 + p_toml.encode("utf-8")
         pack.validate_packed_boot_img(clean_img, p_toml, is_prod=True, watchdog=240)
-        for leak in (b"libexec/vpu_vt_probe", b"libexec/tb376fc-e2e-probe"):
+        for leak in (
+            b"libexec/vpu_vt_probe",
+            b"libexec/tb376fc-e2e-probe",
+            b"usr/local/bin/vpu_decode_test",
+            b"libTb376fcVpuVTBridge",
+        ):
             with self.subTest(leak=leak):
                 with self.assertRaises(SystemExit):
                     pack.validate_packed_boot_img(clean_img + leak, p_toml, is_prod=True, watchdog=240)

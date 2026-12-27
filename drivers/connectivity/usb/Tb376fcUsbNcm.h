@@ -254,6 +254,7 @@ typedef struct {
     uint16_t nextTxSeq;
     uint32_t nextTxTag;
     uint32_t nextRxTag;
+    uint32_t boundConfigGen;
 
     uint64_t txNtbsSent;
     uint64_t txFramesSent;

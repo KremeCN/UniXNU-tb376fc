@@ -464,12 +464,14 @@ static void simulateFullHostEnumeration(MockUsbHw &hw, Tb376fcDwc3Engine &eng, u
     simulateEp0GetDesc(hw, eng, TB376FC_USB_DT_CONFIG, 0u, 255u);
     simulateEp0SetupNoData(hw, eng, 0x00u, TB376FC_USB_REQ_SET_CONFIGURATION, 1u, 0u);
     CHECK(eng.configured && eng.configValue == 1u, "SET_CONFIGURATION(1) active");
-    // Exercise CDC-NCM class EP0 GET_NTB_PARAMETERS on IF 2 to verify NCM control stays intact after replug
+    const uint8_t ncmCtrlIf = eng.cfg.enableDebugInterface ? 2u : 1u;
+    const uint8_t ncmDataIf = eng.cfg.enableDebugInterface ? 3u : 2u;
+    // Exercise CDC-NCM class EP0 GET_NTB_PARAMETERS on active NCM Control IF to verify NCM control stays intact after replug
     eng.ep0SetupVirt[0] = 0xa1u;
     eng.ep0SetupVirt[1] = 0x80u;
     eng.ep0SetupVirt[2] = 0u;
     eng.ep0SetupVirt[3] = 0u;
-    eng.ep0SetupVirt[4] = 2u;
+    eng.ep0SetupVirt[4] = ncmCtrlIf;
     eng.ep0SetupVirt[5] = 0u;
     eng.ep0SetupVirt[6] = 28u;
     eng.ep0SetupVirt[7] = 0u;
@@ -481,8 +483,8 @@ static void simulateFullHostEnumeration(MockUsbHw &hw, Tb376fcDwc3Engine &eng, u
     processed = 0u;
     CHECK(tb376fcDwc3PollEvents(&eng, &processed) == TB376FC_USB_OK && processed == 4u,
           "CDC-NCM class EP0 request completed cleanly");
-    simulateEp0SetupNoData(hw, eng, 0x01u, TB376FC_USB_REQ_SET_INTERFACE, 1u, 3u);
-    CHECK(eng.ncmDataAlt == 1u && gStubNcmLastAlt == 1u, "CDC-NCM IF 3 Alt 1 active");
+    simulateEp0SetupNoData(hw, eng, 0x01u, TB376FC_USB_REQ_SET_INTERFACE, 1u, ncmDataIf);
+    CHECK(eng.ncmDataAlt == 1u && gStubNcmLastAlt == 1u, "CDC-NCM Data Alt 1 active");
 }
 
 // ============================================================================
@@ -751,6 +753,7 @@ static void testEndToEnd10xReplugCycles() {
 
     Tb376fcDwc3Config cfg{};
     tb376fcDwc3DefaultConfig(&cfg);
+    cfg.enableDebugInterface = true;
 
     Tb376fcDwc3Engine eng{};
     CHECK(tb376fcDwc3Start(&eng, &ops, &dma, &cfg) == TB376FC_USB_OK, "Initial tb376fcDwc3Start ok");
@@ -1217,6 +1220,50 @@ static void testOtgHostExitVbusFsmResync() {
           "Disabled FSM stays disabled across host-exit reset");
 }
 
+// ============================================================================
+// Suite 10: Production Mode (enableDebugInterface=false) VBUS Replug Isolation
+// ============================================================================
+static void testProdModeVbusReplugIsolation() {
+    MockUsbHw hw;
+    alignas(64) uint8_t evtBuf[TB376FC_USB_DMA_PAGE_BYTES] = {};
+    alignas(64) uint8_t ctrlBuf[TB376FC_USB_DMA_PAGE_BYTES] = {};
+    alignas(64) uint8_t bulkBuf[128] = {};
+    hw.evtVirt = evtBuf;
+    hw.evtBytes = TB376FC_USB_EVT_BUF_DEFAULT_BYTES;
+
+    Tb376fcDwc3Ops ops{&hw, mockRead32, mockWrite32, mockDsb, mockUdelay, mockCacheFlush};
+    Tb376fcDwc3DmaArena dma{evtBuf, 0x8d0000000ull, TB376FC_USB_EVT_BUF_DEFAULT_BYTES,
+                            ctrlBuf, 0x8d0001000ull, TB376FC_USB_DMA_PAGE_BYTES};
+    Tb376fcDwc3Config cfg{};
+    tb376fcDwc3DefaultConfig(&cfg);  // Fail-closed prod default: enableDebugInterface == false!
+    CHECK(!cfg.enableDebugInterface, "Default config must keep enableDebugInterface=false");
+
+    Tb376fcDwc3Engine eng{};
+    CHECK(tb376fcDwc3Start(&eng, &ops, &dma, &cfg) == TB376FC_USB_OK, "Prod VBUS engine start ok");
+    simulateFullHostEnumeration(hw, eng, 3u);
+    CHECK(hw.dalepena == 0x8fu, "Initial prod DALEPENA == 0x8F (debug bits 4/5 strictly 0)");
+    CHECK(hw.depcmd[TB376FC_USB_PHY_EP_DBG_OUT] == 0u && hw.depcmd[TB376FC_USB_PHY_EP_DBG_IN] == 0u,
+          "Zero DEPCMD writes to debug EPs 4 & 5");
+
+    for (uint32_t cyc = 1u; cyc <= 3u; ++cyc) {
+        CHECK(tb376fcDwc3SubmitBulkIn(&eng, TB376FC_USB_PHY_EP_MUX_IN, bulkBuf, 0x8d0003000ull, 64u, cyc) == TB376FC_USB_OK,
+              "Prod NCM Bulk IN submit ok");
+        CHECK(tb376fcDwc3SubmitBulkIn(&eng, TB376FC_USB_PHY_EP_DBG_IN, bulkBuf, 0x8d0003000ull, 64u, cyc) ==
+                  TB376FC_USB_ERR_NOT_CONFIGURED,
+              "Prod Debug Bulk IN submit rejected");
+
+        Tb376fcUsbVbusRegSnap sSnap{}, rSnap{};
+        CHECK(tb376fcDwc3HostTestVbusSuspend(&eng, &sSnap) == TB376FC_USB_OK, "Prod VBUS suspend ok");
+        CHECK(hw.dalepena == 0u, "Prod DALEPENA cleared on suspend");
+        CHECK(tb376fcDwc3HostTestVbusResume(&eng, &rSnap) == TB376FC_USB_OK, "Prod VBUS resume ok");
+        simulateFullHostEnumeration(hw, eng, static_cast<uint16_t>(20u + cyc));
+        CHECK(hw.dalepena == 0x8fu, "Post-replug prod DALEPENA stays 0x8F (debug bits 4/5 == 0)");
+        CHECK(hw.depcmd[TB376FC_USB_PHY_EP_DBG_OUT] == 0u && hw.depcmd[TB376FC_USB_PHY_EP_DBG_IN] == 0u,
+              "Post-replug DEPCMD on debug EPs 4 & 5 remains 0");
+        CHECK(!eng.bulkEps[2].enabled && !eng.bulkEps[3].enabled, "Debug Bulk EPs remain disabled after replug");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1229,6 +1276,7 @@ int main() {
     testWallClockHelpersHyg01();
     testUsbSleep01S2IdleBackoffAndNcmGate();
     testOtgHostExitVbusFsmResync();
+    testProdModeVbusReplugIsolation();
 
     if (gFailures != 0) {
         std::fprintf(stderr, "[test_usb_vbus] FAILED (%d failures / %d checks)\n", gFailures, gChecks);

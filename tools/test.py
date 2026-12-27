@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Unified host test, header syntax, and repository hygiene runner for UniXNU-tb376fc.
 
-Compiles and executes all 58 standalone driver/XNU ASan+UBSan suites, 10 strict ISO C11/C++17
-header checks, and 10 repository hygiene/tooling gates (78 total targets) strictly inside a
+Compiles and executes all 65 standalone driver/XNU ASan+UBSan suites, 11 strict ISO C11/C++17
+header checks, and 12 repository hygiene/tooling gates (88 total targets) strictly inside a
 temporary directory (leaving zero build artifacts in the working tree).
 """
 from __future__ import annotations
@@ -100,6 +100,20 @@ def _build_registry() -> list[SuiteSpec]:
             kind="hygiene",
             description="Pack boot-arg/header gates & codesign4k digest verifier unit tests",
             py_cmd=("-m", "unittest", "tests/test_pack_and_codesign.py"),
+        ),
+        SuiteSpec(
+            name="test_build_rust_bridge",
+            subsystem="tools",
+            kind="hygiene",
+            description="Deterministic Rust Metal2Vulkan bridge lockfile, patch-series & PAC symbol self-test",
+            py_cmd=("tools/build_rust_bridge.py", "--self-test"),
+        ),
+        SuiteSpec(
+            name="test_prepare_app_cryptex_addon",
+            subsystem="tools",
+            kind="hygiene",
+            description="App Cryptex & wallpaper NGPUADD2 / TrustCache v2 preparation helper self-test",
+            py_cmd=("tools/prepare_app_cryptex_addon.py", "--self-test"),
         ),
         SuiteSpec(
             name="check_camera_metallib",

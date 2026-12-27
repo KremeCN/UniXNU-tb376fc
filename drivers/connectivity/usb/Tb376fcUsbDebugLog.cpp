@@ -1498,6 +1498,9 @@ extern "C" int tb376fcUsbDbgAttachEngine(
     if (session->readOnlyMode) {
         return TB376FC_USBDBG_ERR_READONLY;
     }
+    if (!engine->cfg.enableDebugInterface) {
+        return TB376FC_USBDBG_ERR_DISABLED;
+    }
     if (isEngineSmmuFaulted(engine)) {
         session->faulted = true;
         session->smmuFaultCount += 1u;

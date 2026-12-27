@@ -83,7 +83,11 @@ class Tb376fcUfsDataWindowDevice;
 
 namespace {
 
+#if defined(TB376FC_UFS_TRUST_ANCHORS_OVERRIDE)
+#include <Tb376fcUfsTrustAnchorsOverride.inc>
+#else
 #include "Tb376fcUfsTrustAnchors.inc"
+#endif
 
 struct MappedWindow {
     uint64_t physBase;

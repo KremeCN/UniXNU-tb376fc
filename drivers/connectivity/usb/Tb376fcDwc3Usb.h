@@ -576,6 +576,7 @@ typedef struct {
     uint16_t bcdDevice;
     uint32_t maxSpeed;  // TB376FC_DWC3_DCFG_HIGHSPEED or SUPERSPEED
     bool maskEventIrq;  // true for poll-only bring-up, false when IRQ wired
+    bool enableDebugInterface;  // Fail-closed false by default (prod); true only when tb376fc-usb-dbg=1 & probe!=1
     uint32_t cmdTimeoutLoops;
 } Tb376fcDwc3Config;
 
@@ -704,6 +705,11 @@ int tb376fcDwc3Probe(const Tb376fcDwc3Ops *ops, Tb376fcDwc3ProbeResult *out);
 
 // Mode 2: Active DWC3 peripheral engine lifecycle
 void tb376fcDwc3DefaultConfig(Tb376fcDwc3Config *cfg);
+bool tb376fcDwc3ResolveDebugInterfaceEnable(
+    bool hasDbgArg,
+    uint32_t dbgVal,
+    bool hasDbgProbeArg,
+    uint32_t dbgProbeVal);
 int tb376fcDwc3Start(
     Tb376fcDwc3Engine *engine,
     const Tb376fcDwc3Ops *ops,

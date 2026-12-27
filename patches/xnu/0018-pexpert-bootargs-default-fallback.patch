@@ -18,9 +18,9 @@ diff --git a/pexpert/gen/bootargs.c b/pexpert/gen/bootargs.c
 + * (`smp=1`, `wdt=-1`, `vm_compressor=...`, `timebase-hz=24000000`,
 + * `tb376fc-ufs-data=1`, `tb376fc-wifi=2`, `tb376fc-wifi-settings=1`,
 + * `tb376fc-bt=1`, `tb376fc-bt-settings=1`, `tb376fc-epss=1`,
-+ * `tb376fc-dfps=120`, `tb376fc-lite=7`, `tb376fc-touch=1`,
-+ * `tb376fc-usb-dbg=1`, `tb376fc-usb-ncm=1`) remain explicitly in live
-+ * boot-args (~314 B / 1023 B -> >700 B headroom).
++ * `tb376fc-dfps=120`, `tb376fc-lite=8`, `tb376fc-touch=1`, and
++ * `tb376fc-usb-ncm=1`) remain explicitly in live production
++ * boot-args (~745 B / 1023 B -> >270 B headroom).
 + */
 +static const char tb376fc_default_boot_args[] =
 +	"armcpu-self-ipi=1 "
