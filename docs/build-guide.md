@@ -309,6 +309,71 @@ python3 -B tools/perf/compare_ab_runs.py \
   --out-md /tmp/ab-compare.md
 ```
 
+### Format 2 Kernel & Prelink Build (`./unixnu build kernel`)
+
+Upstream `UniXNU`'s Format 2 CLI compiles XNU with the 4-layer patch stack
+(`arch`, `soc`, `os`, `device`), builds all 14 TB376FC kernel driver archives
+and external blob archives via `scripts/build-tb376fc-kernel-archives.py`,
+compiles the isolated `RELEASE --lto` comparison kernel via
+`scripts/build-tb376fc-fileset-reference.py`, and emits the retained-corecrypto
+`MH_FILESET` collection directly to
+`<OUT>/tb376fc/ipados-27.0.1-24A446/tb376fc/kernel/kernel.macho` via
+`scripts/emit-tb376fc-prelink.py`:
+
+```bash
+cd /path/to/UniXNU
+./unixnu fetch -D /path/to/UniXNU-tb376fc --out /tmp/unixnu-out
+./unixnu defconfig tb376fc_defconfig -D /path/to/UniXNU-tb376fc --out /tmp/unixnu-out
+
+UNIXNU_FIRMWARE_DIR=/path/to/firmware \
+UNIXNU_ASSETS_DIR=/path/to/assets \
+./unixnu build kernel \
+  -D /path/to/UniXNU-tb376fc \
+  --out /tmp/unixnu-out \
+  --kernelcache /path/to/assets/kernelcache.decompressed \
+  -j "$(nproc)"
+```
+
+Explicit `--firmware-dir` / `UNIXNU_FIRMWARE_DIR` and `--assets-dir` /
+`UNIXNU_ASSETS_DIR` paths never fall back silently to `.cache/` directories, and
+all three `VerifiedRoot` manifests (`shngext1.bin`, `shngdat1.bin`,
+`shngfw01.bin`) must come from a single directory.
+
+Full Android v4 `boot.img` assembly continues to use `tools/build_uefi.py` and
+`tools/pack.py` so TB376FC's `DynamicBoot` trampoline, two-pass `CLANGDWARF`
+`SEC`, and High-DRAM `DXE` firmware relocation remain intact. Note how the two
+flows relate:
+
+- `./unixnu build kernel` emits a standalone prelinked `kernel/kernel.macho`
+  directly under `--out`.
+- `tools/pack.py` consumes the built XNU object tree (`DEVELOPMENT_ARM64_*` and
+  its `fileset-reference` comparison kernel) and performs its own deterministic
+  XNU overlay link, `MH_FILESET` prelink, userspace addon / `TrustCache` v2
+  assembly, and Android v4 `boot.img` packaging.
+
+When `./unixnu build kernel` writes to an external `--out` directory (or when
+multiple matching candidate XNU build trees exist under `<unixnu-root>/out`
+after preferring `tb376fc` targets, where `tools/pack.py` refuses ambiguous
+auto-discovery), pass `--unixnu-out` (or `UNIXNU_OUT`, or an explicit
+`--xnu-obj-dir`) to `tools/pack.py`:
+
+```bash
+python3 -B tools/pack.py \
+  --unixnu-root /path/to/UniXNU \
+  --unixnu-out /tmp/unixnu-out \
+  --uefi-sec /tmp/tb376fc-uefi/TB376FCMinimalSec.efi \
+  --uefi-fd /tmp/tb376fc-uefi/TB376FC_MINIMAL_DXE.fd \
+  --assets-dir /path/to/assets \
+  --firmware-dir /path/to/firmware \
+  --gpu-addon /tmp/tb376fc-gpu-addon/gpuaddon.bin \
+  --gpu-trustcache /tmp/tb376fc-gpu-addon/trustcache.bin \
+  --sdk-root /path/to/sdks/iphoneos-26.2 \
+  --mode prod \
+  --out /tmp/boot-tb376fc-prod.img \
+  --report-out /tmp/boot-tb376fc-prod.json \
+  -j "$(nproc)"
+```
+
 ## 3. Verification Gates Summary
 
 | Gate | Enforced By | Requirement |

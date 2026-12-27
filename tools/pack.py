@@ -25,6 +25,7 @@ Two strict build modes:
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import copy
 import hashlib
@@ -640,24 +641,35 @@ def strip_mod_init_globalize(obj: Path, *, nm: Path, otool: Path, objcopy: Path,
     return ctors
 
 
-def apply_xnu_patch_series(xnu_src_orig: Path, work_xnu: Path, *, patch_bin: Path | str = "patch") -> list[str]:
-    """Copy only the files touched by patches/xnu/series into work_xnu and apply all 22 patches at --fuzz=0."""
-    patch_dir = REPO_ROOT / "patches/xnu"
+def apply_xnu_patch_series(
+    xnu_src_orig: Path,
+    work_xnu: Path,
+    *,
+    patch_bin: Path | str = "patch",
+    patch_dir: Path | None = None,
+    expected_count: int | None = 22,
+) -> list[str]:
+    """Copy only the files touched by patches/xnu/series into work_xnu and apply all patches at --fuzz=0."""
+    resolved_patch_dir = patch_dir if patch_dir is not None else (REPO_ROOT / "patches/xnu")
     series = [
         ln.strip()
-        for ln in (patch_dir / "series").read_text(encoding="utf-8").splitlines()
+        for ln in (resolved_patch_dir / "series").read_text(encoding="utf-8").splitlines()
         if ln.strip() and not ln.lstrip().startswith("#")
     ]
-    require(len(series) == 22, f"expected 22 XNU patches in series, found {len(series)}")
+    if expected_count is not None:
+        require(
+            len(series) == expected_count,
+            f"expected {expected_count} XNU patches in series, found {len(series)}",
+        )
 
-    # Pre-seed work_xnu with symlinks for untouched headers/subdirs and real copies for every patched file.
+    # Pre-seed work_xnu with real copies for every patched file.
     touched_files: set[str] = set()
     for pname in series:
-        ptxt = (patch_dir / pname).read_text(encoding="utf-8")
+        ptxt = (resolved_patch_dir / pname).read_text(encoding="utf-8")
         for m in re.finditer(r"^\+\+\+ b/(.+)$", ptxt, re.M):
             touched_files.add(m.group(1))
-    # Also ensure KernelConfigTables.cpp is present in work_xnu.
-    touched_files.add("iokit/KernelConfigTables.cpp")
+    if patch_dir is None:
+        touched_files.add("iokit/KernelConfigTables.cpp")
 
     work_xnu.mkdir(parents=True, exist_ok=True)
     for rel in sorted(touched_files):
@@ -667,11 +679,34 @@ def apply_xnu_patch_series(xnu_src_orig: Path, work_xnu: Path, *, patch_bin: Pat
         if orig.is_file():
             shutil.copy2(orig, dst)
 
+    # Probe reverse-application sequentially inside an isolated scratch copy so
+    # even multi-patch hunks touching the same file reverse accurately.
+    already_applied = True
+    with tempfile.TemporaryDirectory(dir=str(work_xnu.parent), prefix=f".{work_xnu.name}-revprobe-") as probe_root_s:
+        probe_xnu = Path(probe_root_s) / "xnu"
+        shutil.copytree(work_xnu, probe_xnu, symlinks=True)
+        for pname in reversed(series):
+            pfile = resolved_patch_dir / pname
+            probe = subprocess.run(
+                [str(patch_bin), "-p1", "-R", "-f", "--no-backup-if-mismatch", "--fuzz=0", "-s", "-i", str(pfile)],
+                cwd=str(probe_xnu),
+                stdin=subprocess.DEVNULL,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+            )
+            if probe.returncode != 0:
+                already_applied = False
+                break
+    if already_applied:
+        return series
+
     for pname in series:
-        pfile = patch_dir / pname
+        pfile = resolved_patch_dir / pname
         res = subprocess.run(
-            [str(patch_bin), "-p1", "--no-backup-if-mismatch", "--fuzz=0", "-s", "-i", str(pfile)],
+            [str(patch_bin), "-p1", "-N", "-f", "--no-backup-if-mismatch", "--fuzz=0", "-s", "-i", str(pfile)],
             cwd=str(work_xnu),
+            stdin=subprocess.DEVNULL,
             text=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -1225,9 +1260,14 @@ def build_upstream_support_archive(
     sup_dir = tmp / "unixnu-support"
     sup_dir.mkdir(parents=True, exist_ok=True)
 
-    # Locate IOStorageFamily IOBlockStorageDevice.cpp inside unixnu_root/out/feeds/
-    feed_cands = sorted((unixnu_root / "out/feeds").glob("IOStorageFamily-*/IOBlockStorageDevice.cpp"))
-    require(bool(feed_cands), f"missing IOStorageFamily-*/IOBlockStorageDevice.cpp under {unixnu_root / 'out/feeds'}")
+    # Locate IOStorageFamily IOBlockStorageDevice.cpp inside tree/refer or out/feeds/
+    refer_ioblk = tree_root / "refer/IOStorageFamily/IOBlockStorageDevice.cpp"
+    feed_cands: list[Path] = [refer_ioblk] if refer_ioblk.is_file() else []
+    if not feed_cands and len(tree_root.parents) > 3:
+        feed_cands = sorted((tree_root.parents[3] / "feeds").glob("IOStorageFamily-*/IOBlockStorageDevice.cpp"))
+    if not feed_cands:
+        feed_cands = sorted((unixnu_root / "out/feeds").glob("IOStorageFamily-*/IOBlockStorageDevice.cpp"))
+    require(bool(feed_cands), f"missing IOStorageFamily IOBlockStorageDevice.cpp under {tree_root / 'refer'} or {unixnu_root / 'out/feeds'}")
     orig_ioblk = feed_cands[0].read_text(encoding="utf-8")
     macro = "OSDefineMetaClassAndAbstractStructors(IOBlockStorageDevice,IOService)"
     require(orig_ioblk.count(macro) == 1, "IOBlockStorageDevice.cpp macro anchor mismatch")
@@ -1256,11 +1296,14 @@ def build_upstream_support_archive(
     import build as tb_build  # local tools/build.py
 
     xnu_ctx = tb_build.discover_xnu_context(unixnu_root, ios_obj)
+    gop_override = os.environ.get("UNIXNU_GOP_INCLUDE_DIR", "").strip()
+    gop_inc_args = ["-isystem", gop_override] if gop_override else []
     common_inc = [
         "-isystem", str(tree_root / ".cache/xnu-work/osfmk"),
         "-isystem", str(tree_root / "build/storage-abi/include"),
         "-isystem", str(unixnu_root / "kits/VerifiedRoot/include"),
         "-isystem", str(unixnu_root / "drivers/RamBlock"),
+        *gop_inc_args,
         "-isystem", str(unixnu_root / "drivers/GopFramebuffer"),
         "-isystem", str(unixnu_root / "drivers/QcomGeniSpi"),
         "-isystem", str(unixnu_root / "drivers/SoftwareAES"),
@@ -2174,6 +2217,84 @@ def pack_vpu_firmware_addon(firmware_dir: Path) -> tuple[bytes, dict[str, object
 # Kernel linking & segment/symbol verification
 # ---------------------------------------------------------------------------
 
+REQUIRED_STRONG_EXTERNAL_SYMBOLS: tuple[str, ...] = (
+    "_tb376fc_display_gpu_fence_signal",
+    "_tb376fc_fbcap_init",
+    "_tb376fc_hid2_feed_hall_state",
+    "_tb376fc_hid2_build_als_device_report",
+    "_tb376fc_als_live_samples",
+    "_tb376fc_touch_tap_wakes",
+    "_tb376fc_touch_stylus_active",
+    "_tb376fc_promo_request_boost",
+    "_tb376fc_pwr_ring_pull",
+    "_tb376fc_pwr_ring_set_active",
+    "_tb376fc_pwr_ring_note_wake",
+    "_tb376fc_ufs_persist_wake",
+    "_tb376fc_hid2_poll_standby_hall_gpio",
+    "_tb376fc_hid2_consume_hall_wake_hint",
+    "_tb376fc_psci_pc_ok",
+    "_tb376fc_audio_start",
+    "_tb376fc_wifi_start",
+    "_tb376fc_gpu_provider_start",
+    "_tb376fc_epss_eval_governor_v2",
+    "_arm64_icache_check_cpu_ctr",
+    "_thread_group_mark_ui_critical",
+    "_armcpu_sleep_register",
+    "_armcpu_sleep_stats",
+    "__Z21m4_storage_after_loadP9kmod_infob",
+    "_native_verified_block_root_authorized",
+    "_native_owner_root_accepted",
+    "_tb376fc_perf_emit",
+    "_tb376fc_perf_read_chunk",
+    "_tb376fcPerfTraceRecord",
+    "_tb376fcPerfTraceEnabled",
+    "_tb376fcPerfTraceKmdStatus",
+)
+
+NM_MACHO_LINE_RE = re.compile(r"^\s*(?:[0-9a-fA-F]+\s+)?\(([^)]+)\)\s+(.+?)\s+(\S+)\s*$")
+
+
+def parse_nm_macho_symbols(nm_m_lines: Sequence[str]) -> list[tuple[str, str, str]]:
+    """Parse `nm -m` lines into exact `(location, normalized_binding, symbol_name)` tuples."""
+    records: list[tuple[str, str, str]] = []
+    for raw in nm_m_lines:
+        stripped = raw.strip()
+        if not stripped or stripped.endswith(":"):
+            continue
+        m = NM_MACHO_LINE_RE.match(raw)
+        require(m is not None, f"unrecognized nm -m symbol record: {raw!r}")
+        assert m is not None
+        location = m.group(1).strip()
+        binding = re.sub(r"\[[^\]]*\]\s*", "", m.group(2)).strip()
+        symbol = m.group(3).strip()
+        records.append((location, binding, symbol))
+    return records
+
+
+def verify_kernel_symbol_contract(
+    nm_m_lines: Sequence[str],
+    required_external_symbols: Sequence[str] = REQUIRED_STRONG_EXTERNAL_SYMBOLS,
+) -> None:
+    """Verify exact strong external symbol definitions and writable `__DATA` placement of `_arm64_platform_sleep_hook`."""
+    records = parse_nm_macho_symbols(nm_m_lines)
+    strong_externals = {
+        sym
+        for location, binding, sym in records
+        if location != "undefined" and "," in location and binding == "external"
+    }
+    missing = [sym for sym in required_external_symbols if sym not in strong_externals]
+    require(
+        not missing,
+        f"missing required strong external kernel symbol(s): {', '.join(missing)}",
+    )
+
+    hook_records = [rec for rec in records if rec[2] == "_arm64_platform_sleep_hook"]
+    require(
+        len(hook_records) == 1 and hook_records[0][0].startswith("__DATA,"),
+        f"_arm64_platform_sleep_hook must reside uniquely in writable __DATA, got: {hook_records}",
+    )
+
+
 def get_segment_vmsizes(macho: Path, otool: Path) -> dict[str, int]:
     out = run_cmd([otool, "-l", macho]).stdout
     res: dict[str, int] = {}
@@ -2280,48 +2401,7 @@ def link_kernel(
     require(text_vm + kld_vm <= KERNEL_TEXT_EXEC_KLD_LIMIT, f"__TEXT_EXEC+__KLD ({text_vm:#x}+{kld_vm:#x}) > {KERNEL_TEXT_EXEC_KLD_LIMIT:#x}")
 
     nm_m = run_cmd([nm, "-m", out_kernel], env=env).stdout.splitlines()
-    req_strong = [
-        "external _tb376fc_display_gpu_fence_signal",
-        "external _tb376fc_fbcap_init",
-        "external _tb376fc_hid2_feed_hall_state",
-        "external _tb376fc_hid2_build_als_device_report",
-        "external _tb376fc_als_live_samples",
-        "external _tb376fc_touch_tap_wakes",
-        "external _tb376fc_touch_stylus_active",
-        "external _tb376fc_promo_request_boost",
-        "external _tb376fc_pwr_ring_pull",
-        "external _tb376fc_pwr_ring_set_active",
-        "external _tb376fc_pwr_ring_note_wake",
-        "external _tb376fc_ufs_persist_wake",
-        "external _tb376fc_hid2_poll_standby_hall_gpio",
-        "external _tb376fc_hid2_consume_hall_wake_hint",
-        "external _tb376fc_psci_pc_ok",
-        "external _tb376fc_audio_start",
-        "external _tb376fc_wifi_start",
-        "external _tb376fc_gpu_provider_start",
-        "external _tb376fc_epss_eval_governor_v2",
-        "external _arm64_icache_check_cpu_ctr",
-        "external _thread_group_mark_ui_critical",
-        "external _armcpu_sleep_register",
-        "external _armcpu_sleep_stats",
-        "external __Z21m4_storage_after_loadP9kmod_infob",
-        "external _native_verified_block_root_authorized",
-        "external _native_owner_root_accepted",
-        "external _tb376fc_perf_emit",
-        "external _tb376fc_perf_read_chunk",
-        "external _tb376fcPerfTraceRecord",
-        "external _tb376fcPerfTraceEnabled",
-        "external _tb376fcPerfTraceKmdStatus",
-    ]
-    for sym in req_strong:
-        ok = any(sym in ln and "weak" not in ln for ln in nm_m)
-        require(ok, f"missing strong kernel symbol: {sym}")
-
-    hook_lines = [ln for ln in nm_m if " _arm64_platform_sleep_hook" in ln]
-    require(
-        len(hook_lines) == 1 and "(__DATA," in hook_lines[0] and "(__TEXT" not in hook_lines[0],
-        f"_arm64_platform_sleep_hook must reside in writable __DATA, got: {hook_lines}",
-    )
+    verify_kernel_symbol_contract(nm_m, REQUIRED_STRONG_EXTERNAL_SYMBOLS)
 
     return {
         "direct_upstream_objects": direct_cnt,
@@ -2333,7 +2413,7 @@ def link_kernel(
         "text_exec_margin_hex": f"{KERNEL_TEXT_EXEC_KLD_LIMIT - (text_vm + kld_vm):#x}",
         "data_vmsize_hex": f"{data_vm:#x}",
         "unresolved_symbols": 0,
-        "strong_symbols_verified": len(req_strong),
+        "strong_symbols_verified": len(REQUIRED_STRONG_EXTERNAL_SYMBOLS),
     }
 
 
@@ -2392,10 +2472,146 @@ def _redact_boot_args_for_report(args_str: str) -> str:
     return re.sub(r"\btb376fc-bt-target-mac=\S+", "tb376fc-bt-target-mac=<REDACTED>", redacted)
 
 
+def resolve_xnu_build_tree(
+    unixnu_root: Path,
+    *,
+    unixnu_out: Path | None = None,
+    xnu_obj_dir: Path | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> tuple[Path, Path]:
+    """Resolve `(tree_root, ios_obj)` without silent fallback or ambiguous candidate selection."""
+    if xnu_obj_dir is not None:
+        ios_obj = xnu_obj_dir.expanduser().resolve()
+        cpo = ios_obj / "iokit/DEVELOPMENT/IOPlatformExpert.cpo.json"
+        require(cpo.is_file(), f"explicit --xnu-obj-dir missing IOPlatformExpert.cpo.json: {cpo}")
+        require(len(ios_obj.parents) >= 4, f"invalid --xnu-obj-dir depth: {ios_obj}")
+        tree_root = ios_obj.parents[3].resolve()
+        require((tree_root / ".cache/xnu-work").is_dir(), f"missing .cache/xnu-work under {tree_root}")
+        return tree_root, ios_obj
+
+    env_map = os.environ if environ is None else environ
+    env_out = env_map.get("UNIXNU_OUT", "").strip()
+    if unixnu_out is not None:
+        out_root = unixnu_out.expanduser().resolve()
+        require(out_root.is_dir(), f"explicit --unixnu-out directory does not exist: {out_root}")
+    elif env_out:
+        out_root = Path(env_out).expanduser().resolve()
+        require(out_root.is_dir(), f"UNIXNU_OUT directory does not exist: {out_root}")
+    else:
+        out_root = (unixnu_root / "out").resolve()
+        require(
+            out_root.is_dir(),
+            f"UniXNU build output directory not found at {out_root}; pass --unixnu-out or --xnu-obj-dir",
+        )
+
+    cpo_cands = sorted(
+        out_root.glob("**/build/xnu/ios-obj/DEVELOPMENT_ARM64_*/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json")
+    )
+    require(
+        bool(cpo_cands),
+        f"could not locate built DEVELOPMENT_ARM64_* XNU tree under {out_root} (pass --unixnu-out or --xnu-obj-dir)",
+    )
+    tb_cands = [p for p in cpo_cands if "tb376fc" in p.relative_to(out_root).parts]
+    chosen_cpos = tb_cands if tb_cands else cpo_cands
+    unique_ios_objs: list[Path] = []
+    for cpo in chosen_cpos:
+        obj = cpo.parents[2].resolve()
+        if obj not in unique_ios_objs:
+            unique_ios_objs.append(obj)
+    if len(unique_ios_objs) != 1:
+        formatted = ", ".join(str(p) for p in unique_ios_objs)
+        raise SystemExit(
+            f"FATAL: multiple built XNU object directories found under {out_root} ({formatted}); "
+            "pass --unixnu-out or --xnu-obj-dir explicitly to avoid selecting a stale build tree"
+        )
+    ios_obj = unique_ios_objs[0]
+    tree_root = ios_obj.parents[3].resolve()
+    require((tree_root / ".cache/xnu-work").is_dir(), f"missing .cache/xnu-work under {tree_root}")
+    return tree_root, ios_obj
+
+
+def prepare_gop_header_overlay(
+    unixnu_root: Path,
+    tree_root: Path,
+    tmp: Path,
+    patch_bin: Path,
+) -> Path | None:
+    gop_dir = tree_root / "drivers/GopFramebuffer"
+    if not gop_dir.is_dir():
+        gop_dir = unixnu_root / "drivers/GopFramebuffer"
+    req_hdr = gop_dir / "NativeLegacyRequest.h"
+    require(req_hdr.is_file(), f"missing GopFramebuffer NativeLegacyRequest.h: {req_hdr}")
+    if "native_legacy_opaque_layer1_state" in req_hdr.read_text(encoding="utf-8"):
+        return None
+    gop_patch = REPO_ROOT / "patches/unixnu/submodules/drivers-GopFramebuffer.patch"
+    require(gop_patch.is_file(), f"missing GopFramebuffer patch: {gop_patch}")
+    ovl = tmp / "gop-overlay"
+    shutil.copytree(gop_dir, ovl, symlinks=True, ignore=shutil.ignore_patterns(".git"))
+    res = subprocess.run(
+        [str(patch_bin), "-p1", "-N", "-f", "--no-backup-if-mismatch", "--fuzz=0", "-s", "-i", str(gop_patch)],
+        cwd=str(ovl),
+        stdin=subprocess.DEVNULL,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+    )
+    require(res.returncode == 0, f"GopFramebuffer patch failed:\n{res.stdout}")
+    return ovl
+
+
+def prepare_xnu_prelink_dir(
+    unixnu_root: Path,
+    tree_root: Path,
+    tmp: Path,
+    patch_bin: Path,
+) -> Path:
+    src_dir = tree_root / "kits/XnuPrelink"
+    if not (src_dir / "fileset_match.py").is_file():
+        src_dir = unixnu_root / "kits/XnuPrelink"
+    require((src_dir / "fileset_match.py").is_file(), f"missing XnuPrelink directory: {src_dir}")
+    patch_file = REPO_ROOT / "patches/unixnu/submodules/kits-XnuPrelink.patch"
+    if not patch_file.is_file():
+        return src_dir.resolve()
+    work_dir = tmp / "XnuPrelink"
+    shutil.copytree(src_dir, work_dir, symlinks=False, ignore=shutil.ignore_patterns(".git", "__pycache__"))
+    rev_check = subprocess.run(
+        [str(patch_bin), "-p1", "-R", "--dry-run", "--fuzz=0", "-s", "-i", str(patch_file)],
+        cwd=str(work_dir),
+        stdin=subprocess.DEVNULL,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+    )
+    if rev_check.returncode == 0:
+        return src_dir.resolve()
+    fwd = subprocess.run(
+        [str(patch_bin), "-p1", "-N", "-f", "--no-backup-if-mismatch", "--fuzz=0", "-s", "-i", str(patch_file)],
+        cwd=str(work_dir),
+        stdin=subprocess.DEVNULL,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+    )
+    require(fwd.returncode == 0, f"kits-XnuPrelink.patch failed to apply:\n{fwd.stdout[-3000:]}")
+    return work_dir
+
+
 def main(argv: list[str] | None = None) -> int:
     t0 = time.monotonic()
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--unixnu-root", type=Path, default=None, help="External UniXNU checkout (or UNIXNU_ROOT env)")
+    ap.add_argument(
+        "--unixnu-out",
+        type=Path,
+        default=None,
+        help="UniXNU build output root (e.g. Format 2 --out directory, or UNIXNU_OUT env; default: <unixnu-root>/out)",
+    )
+    ap.add_argument(
+        "--xnu-obj-dir",
+        type=Path,
+        default=None,
+        help="Explicit built XNU DEVELOPMENT_ARM64_* object directory (disambiguates multiple builds)",
+    )
     ap.add_argument("--assets-dir", type=Path, required=True, help="Directory of external non-OSS stock/device assets")
     ap.add_argument("--firmware-dir", type=Path, required=True, help="Directory of external extracted device firmware blobs")
     ap.add_argument("--gpu-addon", type=Path, required=True, help="NGPUADD2 GPU addon from tools/build_gpu_addon.py")
@@ -2484,11 +2700,11 @@ def main(argv: list[str] | None = None) -> int:
     import abi_gen  # local tools/abi_gen.py
 
     # Discover UniXNU build tree & Stage6M6 UEFI binaries
-    cpo_cands = sorted((unixnu_root / "out").glob("**/build/xnu/ios-obj/DEVELOPMENT_ARM64_*/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json"))
-    require(bool(cpo_cands), f"could not locate built XNU tree under {unixnu_root / 'out'}")
-    tb_cands = [p for p in cpo_cands if "tb376fc" in p.parts]
-    ios_obj = (tb_cands[0] if tb_cands else cpo_cands[0]).parents[2].resolve()
-    tree_root = ios_obj.parents[3].resolve()
+    tree_root, ios_obj = resolve_xnu_build_tree(
+        unixnu_root,
+        unixnu_out=args.unixnu_out,
+        xnu_obj_dir=args.xnu_obj_dir,
+    )
     ref_dir = tree_root / "build/xnu/fileset-reference"
     ref_kernel = ref_dir / "mach.release.bcm2837.unstripped.noctf"
     if not ref_kernel.is_file():
@@ -2496,7 +2712,11 @@ def main(argv: list[str] | None = None) -> int:
         if ref_cands:
             ref_kernel = ref_cands[0]
     profile_toml = unixnu_root / "profiles/os/ipados-27.0.1-24A446/profile.toml"
-    prelink_dir = unixnu_root / "kits/XnuPrelink"
+    raw_prelink_dir = (
+        tree_root / "kits/XnuPrelink"
+        if (tree_root / "kits/XnuPrelink/fileset_match.py").is_file()
+        else unixnu_root / "kits/XnuPrelink"
+    )
     uefi_dir = unixnu_root / "out/uefi-stage6m6/Build/TB376FCStage6M6/RELEASE_CLANGDWARF"
     stage6_sec = (args.stage6_sec or (uefi_dir / "AARCH64/TB376FCMinimalSec.efi")).resolve()
     stage6_fd = (args.stage6_fd or (uefi_dir / "FV/TB376FC_MINIMAL_DXE.fd")).resolve()
@@ -2522,7 +2742,7 @@ def main(argv: list[str] | None = None) -> int:
             base_tcs.append(t.resolve())
 
     for req_p in (
-        ref_kernel, profile_toml, prelink_dir / "fileset_match.py", PRELINK_POLICY_JSON,
+        ref_kernel, profile_toml, raw_prelink_dir / "fileset_match.py", PRELINK_POLICY_JSON,
         stage6_sec, stage6_fd, kernelcache, stock_boot, adt_path, data_seed,
         shngext1, shngdat1, shngfw01, firmware_dir / VPU_FW_FILENAME, gpu_addon_p, gpu_tc_p,
         *base_addons, *base_tcs, *[p.resolve() for p in args.extra_addon], *[p.resolve() for p in args.extra_trustcache],
@@ -2540,6 +2760,10 @@ def main(argv: list[str] | None = None) -> int:
 
     with tempfile.TemporaryDirectory(prefix="tb376fc-pack-") as tmp_s:
         tmp = Path(tmp_s)
+        gop_ovl = prepare_gop_header_overlay(unixnu_root, tree_root, tmp, patch_bin)
+        if gop_ovl is not None:
+            env["UNIXNU_GOP_INCLUDE_DIR"] = str(gop_ovl)
+        prelink_dir = prepare_xnu_prelink_dir(unixnu_root, tree_root, tmp, patch_bin)
 
         # 2. Patch & compile all 32 XNU overlays + weak defaults + ArmCpu
         fl_swaps, wd_obj, armcpu_ar = build_xnu_overlays_and_armcpu(

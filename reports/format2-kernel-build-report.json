@@ -1,0 +1,154 @@
+{
+  "report_id": "tb376fc-format2-kernel-and-prelink-build-report",
+  "device": "Lenovo Xiaoxin Pad Pro 13 (TB376FC, Qualcomm SM8735P)",
+  "os_profile": "ipados-27.0.1-24A446",
+  "soc_source": "sm8735",
+  "soc_revision": "5578b83f43352d1ae9fd4be9456e38eb8f5ce2bb",
+  "base_revision": "0dfb50247c32b094b838af841cd6e24aa3d87224",
+  "unixnu_upstream_revision": "7b1237932be1c66c85b39ddb702e1473deb1cc3b",
+  "unixnu_overlay_patches_sha256": {
+    "patches/unixnu/0001-uefi-zboot-lz1-decompression.patch": "aa6ec5e06fb5c39c74a4927140e0c6054f671038cab7fb0bb8f92582c570b416",
+    "patches/unixnu/0002-xnu-4k-arm64e-arch-patches.patch": "068d18b7492d0defd55294d368d45d0c0816d743d85b9517374a0be47b99d770",
+    "patches/unixnu/0003-linux-toolchain-and-build-scripts.patch": "8bd39bf0779e5f306a7ed8bf5888132f9752d2b4530582dc44010c6fc7fad682",
+    "patches/unixnu/submodules/drivers-ArmCpu.patch": "596f4596f41f4f2aa09ed31da65c9615f110809aea7b9ec6230ce8ddbbc6b3f8",
+    "patches/unixnu/submodules/drivers-DarwinBoot.patch": "0eaf9c5296610f9eb65d8ec346232b35f4b6e211c7ad0f1abd53e04eec70e9c3",
+    "patches/unixnu/submodules/drivers-GopFramebuffer.patch": "cd1142f73acfa74d33489ea334f26d1064f3d3913bd9b4f6c54a060d8d194f60",
+    "patches/unixnu/submodules/kits-VerifiedRoot.patch": "3bc26f03926b91dbd742b4eae67541392dfa45427b48692e4a083e74c2f32839",
+    "patches/unixnu/submodules/kits-XnuPrelink.patch": "5786b809d976dae34f5e047290b19da367ebc40c33b38a01c70a0bd8d0cdee9d"
+  },
+  "toolchain": {
+    "clang": "clang version 24.0.0git (llvm-project/clang 58c46bae21181fb4240cf964461bea738d96d50e)",
+    "ld64": "@(#)PROGRAM:ld  PROJECT:ld64-956.6 / BUILD 10:11:36 Nov 18 2026"
+  },
+  "defconfig": "tb376fc_defconfig",
+  "command": "./unixnu build kernel -D ../UniXNU-tb376fc --out <CLEAN_OUT> --kernelcache <24A446_KERNELCACHE>",
+  "clean_build_verified": true,
+  "incremental_rebuild_identical": true,
+  "tb376fc_link_inputs_independent_clean_builds_identical": true,
+  "independent_clean_builds_identical": false,
+  "determinism": {
+    "clean_dir1_sha256": "2c71247d0c87b7de0aebf19292f9e7a3866363f50cd904ebe9ea14ef21bc6cc0",
+    "clean_dir1_incremental_sha256": "2c71247d0c87b7de0aebf19292f9e7a3866363f50cd904ebe9ea14ef21bc6cc0",
+    "clean_dir2_sha256": "2c71247d0c87b7de0aebf19292f9e7a3866363f50cd904ebe9ea14ef21bc6cc0",
+    "clean_dir1_link_inputs_combined_sha256": "e4fbc519007090b24f675cdb480e92e18b7768c7bfa2464b7c7bf45c362ab8e7",
+    "clean_dir2_link_inputs_combined_sha256": "e4fbc519007090b24f675cdb480e92e18b7768c7bfa2464b7c7bf45c362ab8e7",
+    "independent_clean_builds_note": "All 19 TB376FC kernel link inputs (18 static archives + tb376fc_weak_defaults.o) are bit-for-bit identical across independent --out directories, and incremental rebuilds within the same --out directory emit bit-identical kernel.macho outputs. Across distinct --out paths and timestamps, upstream XNU base objects differ in 1,386 metadata bytes (1,362 B --out path prefix characters in DEVELOPMENT assert __FILE__ strings, 8 B wall-clock timestamp digits from XNU config/newvers.pl, and 16 B derived Mach-O LC_UUID) with identical 95,797,248 B layout, 15,288 paired functions, 973 paired data slots, and 1 missing / 11 stubbed prelink counts.",
+    "clean_dir1_native_sha256": "b912906efdb3cf3ea006ba2a64fc765654343154798951da4e9d72cb99f18cfc",
+    "clean_dir2_native_sha256": "b912906efdb3cf3ea006ba2a64fc765654343154798951da4e9d72cb99f18cfc"
+  },
+  "selected_components": 11,
+  "xnu_patches_applied": 110,
+  "external_inputs": {
+    "input_provenance": {
+      "firmware_source": "env:UNIXNU_FIRMWARE_DIR",
+      "manifests_source": "env:UNIXNU_ASSETS_DIR"
+    },
+    "firmware_inputs_sha256": {
+      "aw882xx_acf.bin": "81761dde4c3e70ee1c20ef0af7b61647e35205106c65a4b88ff552a4230ea914",
+      "bt_nvm.bin": "1ee17211cd3bccbd1f8fb4ce996b4ed568d5e37cb51ef126ac900ee6ab52bd21",
+      "bt_tlv.bin": "485138bdfe71700a6da311b56824def37d9e7de73689b732e9c45ec558015786",
+      "bt_ver.bin": "d0209501e61c757262c99c49ec8326ddf5baa9079e6325dc1104c627add04f88",
+      "gpu_aqe.fw": "f04cb97e1e629b9003a26c5670b8f7e5b7bfeca95d35b2abd581fd8672efed20",
+      "gpu_gmu.bin": "75b3282a40e5411a1c154f698b923a916d1a6c8336d0ada677feabb15155a80e",
+      "gpu_sqe.fw": "9c8f009bea112d7c06dd2ccb67e889999459e53b92f0f4859f5ea0db067ad6b5",
+      "gpu_zap.mbn": "8ae0fe105ba8b2571fb83fa379d449926b216227aeda07e4a4d9911c55170b85",
+      "qsh_sensor_registry.bin": "<PER_DEVICE_EXTRACTED_TBQSHRG1>",
+      "touch_novatek.bin": "6516bc98480f9f8e82e14f387447b2c6986a93aedaf749f9aa0a662bb9136079"
+    },
+    "manifest_inputs_sha256": {
+      "shngdat1.bin": "0a942ca74d626ee15116dfda3f522f6337bdb9e758afbadf4cf8c732368c0e51",
+      "shngext1.bin": "fdf35718aa5530e5091af31c89a7a2c7dc159b3db5367a8c8e3166279427c51b",
+      "shngfw01.bin": "c3b2e2810e45c141ce14a018a2d4a10990e44320a43ffecac379484be52e89d0"
+    }
+  },
+  "kernel_link_inputs": {
+    "combined_sha256": "e4fbc519007090b24f675cdb480e92e18b7768c7bfa2464b7c7bf45c362ab8e7",
+    "count": 19,
+    "static_archives_count": 18,
+    "object_files_count": 1,
+    "digests": {
+      "build/armcpu/libArmCpu.a": "47f4ffbe624f3d80a803ac44225cc73efe659a79889e9a241541e90f25a73a1f",
+      "build/native-legacy-display/libNativeLegacyDisplay.late.a": "e76c901d65a3580887f31bb6bb606b12c8b62f4684f6412347fe8c8a7b1e4bc1",
+      "build/tb376fc-kernel/libtb376fc_abi_stubs.a": "c5df88f3ca261af2b3aa27f82312b4671fc6cdd1eb9c15a9de09f463c4820d07",
+      "build/tb376fc-kernel/libtb376fc_audio.a": "949a481c8c87724cf5e5be281f8497adc0bccc259a863bf56935a2574534c8b5",
+      "build/tb376fc-kernel/libtb376fc_camera_kernel.a": "bc1a6523da2d8236dadf976b18e372de06a22c31b11e48a5f98391a529c431a3",
+      "build/tb376fc-kernel/libtb376fc_common.a": "05059aa826e2ece64086b1eafa437c12d82ff898d4f8a5c7ce4011651252f048",
+      "build/tb376fc-kernel/libtb376fc_connectivity_bt.a": "9be54c8e4d155bac8b31513cdf81b5558bb18cd20df61973d7bd4b92502f1b79",
+      "build/tb376fc-kernel/libtb376fc_connectivity_sdcard.a": "82a9f3691ed4a433b575338f3be2da9fb3dfbd114fdd89b67761effac59fda5f",
+      "build/tb376fc-kernel/libtb376fc_connectivity_usb.a": "5e16767d991855c107190fb7dd4a5f536bf43cf21baf23fd0b2697fda7e9c44a",
+      "build/tb376fc-kernel/libtb376fc_connectivity_wifi.a": "d369b74848d122d3d65851f345370877424f2b16cd1dc04a416ade0f88e82a56",
+      "build/tb376fc-kernel/libtb376fc_display_dp.a": "5ecf44c4a61a2c161c403cd6ce41b2105b54a94175f75c37e3d585c1f10c7e44",
+      "build/tb376fc-kernel/libtb376fc_external_blobs.a": "9d05827265f6a807d6711ea13d078d183ea0684f44a10025ec1d84a04372e200",
+      "build/tb376fc-kernel/libtb376fc_gpu_kmd.a": "2a05c491644ca1a8340f47fd3758a923add65576e18529929268aab9235cc35d",
+      "build/tb376fc-kernel/libtb376fc_input.a": "3865daa2e2034635a206c4efa2f4a67709ff604def138d93d96da66b5d63691a",
+      "build/tb376fc-kernel/libtb376fc_power.a": "6e3ff7184efe6de3b040be1a931b81d8bcfb2ac1965f64f7192de42b6668497f",
+      "build/tb376fc-kernel/libtb376fc_sensors.a": "a1017ef8e575201606fa855779f53c782c7ecbd18f1fab48e7c713a2ccdcc9f9",
+      "build/tb376fc-kernel/libtb376fc_storage.a": "4463a9fa070246c79012428da4b6595b10e7fc4a77223d4c8a4fd58cb4f291a2",
+      "build/tb376fc-kernel/libtb376fc_unixnu_support.a": "cab4670a7e7f3e24c05116c45461b45988ee6c5a4e1f3272c134c0cca93126dc",
+      "build/tb376fc-kernel/tb376fc_weak_defaults.o": "7e60192a0a903784f1b7989b799777ea405b9f7159783d7bd7dcc272f44254f6"
+    }
+  },
+  "native_kernel": {
+    "sha256": "b912906efdb3cf3ea006ba2a64fc765654343154798951da4e9d72cb99f18cfc",
+    "text_exec_vmsize_hex": "0xb60000",
+    "kld_vmsize_hex": "0x4000",
+    "text_exec_kld_limit_hex": "0xb90000",
+    "text_exec_margin_hex": "0x2c000",
+    "data_vmsize_hex": "0x1e0000",
+    "data_limit_hex": "0x1e8000",
+    "data_margin_hex": "0x8000",
+    "unresolved_symbols": 0,
+    "strong_symbols_verified": 31,
+    "exact_symbol_token_matching": true,
+    "arm64_platform_sleep_hook_in_writable_data": true
+  },
+  "prelink": {
+    "format": "MH_FILESET",
+    "tool": "scripts/emit-tb376fc-prelink.py",
+    "regression_policy": "scripts/policies/ipados-27.0.1-24A446/tb376fc-prelink-regression.json",
+    "kernelcache_sha256": "38e6d9fa5f789b8228f4617ef4c6d2a3fd8ab564abdc9b62920f1db53fc1780a",
+    "reference_sha256": "a40f6305d9dd3b687331b81ce041de9ede945079f1ff142efd9eafaef03ad0e4",
+    "candidate_bytes": 95731712,
+    "candidate_sha256": "2c71247d0c87b7de0aebf19292f9e7a3866363f50cd904ebe9ea14ef21bc6cc0",
+    "closure_count": 41,
+    "includes_lifs": true,
+    "retained_crypto_seal_owner": "com.apple.kec.corecrypto",
+    "functions_paired": 15288,
+    "data_paired": 973,
+    "missing": 1,
+    "stubbed": 11,
+    "corecrypto_missing": 0,
+    "corecrypto_stubbed": 0,
+    "apfs_missing": 0,
+    "lifs_missing": 0
+  },
+  "pack_py_dual_path_verification": {
+    "legacy_unpatched_xnu_tree": {
+      "device_patches_preapplied": 0,
+      "boot_img_bytes": 110071808,
+      "boot_img_sha256": "54c92db0683a90bc47dbe173f8ab6f58140a69d540ddfd24b8f622b2dbfe9ed8",
+      "bit_exact_with_sealed_prod_baseline": true
+    },
+    "format2_patched_xnu_tree": {
+      "selection_flag": "--unixnu-out",
+      "device_patches_preapplied": 22,
+      "boot_img_bytes": 110071808,
+      "boot_img_sha256": "c5f97834320cb686bc518a11e57a64ff2099e6e0d17e24eaed56625562579600",
+      "boot_args_bytes": 748,
+      "audio_gate": "PROD_CLEAN_NO_CHIME",
+      "native_kernel_sha256": "0d86ab8f9c8c4551b121e49b1b3d6e462fe87185586c401011d51cb09bdcb622",
+      "fileset_bytes": 95174656,
+      "fileset_sha256": "1c1d24b7cf485ca4c8994a49e68de79d8ea9383d988e6df85b164024246be94d",
+      "data_vmsize_hex": "0x1e0000",
+      "text_exec_vmsize_hex": "0xb54000",
+      "unresolved_symbols": 0,
+      "strong_symbols_verified": 31,
+      "missing": 1,
+      "stubbed": 11,
+      "retained_crypto_seal_owner": "com.apple.kec.corecrypto",
+      "fat32_free_bytes": 13415424
+    },
+    "partial_patch_tree_rejected": true
+  },
+  "status": "PASS"
+}

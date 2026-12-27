@@ -670,9 +670,12 @@ def discover_xnu_context(unixnu_root: Path, xnu_obj_override: Path | None) -> Xn
     c_flags, c_cwd = _parse_xnu_recipe(c_json)
     osfmk_c_flags, osfmk_c_cwd = _parse_xnu_recipe(osfmk_json)
 
+    gop_override = os.environ.get("UNIXNU_GOP_INCLUDE_DIR", "").strip()
+    extra_gop = [Path(gop_override)] if gop_override else []
     cxx_inc_dirs = [
         tree_root / ".cache/xnu-work/osfmk",
         tree_root / "build/storage-abi/include",
+        *extra_gop,
         unixnu_root / "drivers/Adreno740",
         unixnu_root / "drivers/AdrenoMetal",
         unixnu_root / "drivers/GopFramebuffer",
@@ -681,6 +684,7 @@ def discover_xnu_context(unixnu_root: Path, xnu_obj_override: Path | None) -> Xn
     c_inc_dirs = [
         tree_root / ".cache/xnu-work/osfmk",
         tree_root / "build/storage-abi/include",
+        *extra_gop,
         unixnu_root / "drivers/Adreno740",
         unixnu_root / "drivers/GopFramebuffer",
     ]

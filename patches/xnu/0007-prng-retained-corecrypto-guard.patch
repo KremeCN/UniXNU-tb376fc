@@ -1,6 +1,13 @@
 diff --git a/osfmk/prng/prng_random.c b/osfmk/prng/prng_random.c
 --- a/osfmk/prng/prng_random.c
 +++ b/osfmk/prng/prng_random.c
+@@ -506,5 +506,5 @@
+ /* Internal source-provider verification; no replacement callbacks or skipped POST. */
+-#if defined(XNU_SOURCE_CORECRYPTO14)
++#if defined(XNU_SOURCE_CORECRYPTO14) || defined(XNU_M4_RETAINED_CRYPTO)
+ #include <kern/startup.h>
+ #include <mach/kmod.h>
+ #include <mach-o/loader.h>
 @@ -612,8 +612,12 @@
  		}
  		return;

@@ -14,19 +14,19 @@ external UniXNU checkout, Mesa and Metal2Vulkan checkouts, an iOS SDK, and
 user-supplied stock/device assets, it reproducibly builds a complete Android v4
 `boot.img` and userspace GPU addon.
 
-> **UniXNU Format 2 Support:** Board metadata
-> ([board.toml](board.toml)), kernel defconfig
-> ([configs/tb376fc_defconfig](configs/tb376fc_defconfig)), board device tree
-> ([dts/tb376fc.dts](dts/tb376fc.dts)), pinned `sm8735` SoC profile resolution
-> ([feeds.toml](feeds.toml), [unixnu.lock](unixnu.lock)), four-layer XNU patch
-> inheritance, the upstream packaging entrypoint
-> ([scripts/package.sh](scripts/package.sh) `--check`), the structured porting
-> record ([porting.toml](porting.toml)), and the firmware manifest
-> ([proprietary-files.txt](proprietary-files.txt)) are integrated for catalog,
-> `./unixnu defconfig`, `./unixnu status --json`, and `scripts/package.sh --check`
-> resolution. Full image assembly uses the device-specific build and
-> packaging scripts under `tools/` (required for TB376FC's `DynamicBoot` and
-> two-pass SEC + High-DRAM DXE UEFI layout).
+> **UniXNU Format 2 Support:** This repository provides Format 2 board metadata ([board.toml](board.toml)),
+> kernel defconfig ([configs/tb376fc_defconfig](configs/tb376fc_defconfig)),
+> board device tree ([dts/tb376fc.dts](dts/tb376fc.dts)), pinned `sm8735` SoC
+> profile resolution ([feeds.toml](feeds.toml), [unixnu.lock](unixnu.lock)),
+> four-layer XNU patch inheritance, native `arm64e` kernel + 14-driver archive
+> compilation and retained-corecrypto `MH_FILESET` prelinking
+> (`./unixnu build kernel` / `./unixnu build prelink`), the upstream packaging
+> entrypoint ([scripts/package.sh](scripts/package.sh) `--check`), the
+> structured porting record ([porting.toml](porting.toml)), and the firmware
+> manifest ([proprietary-files.txt](proprietary-files.txt)). Full Android v4
+> `boot.img` assembly uses `tools/build_uefi.py` and `tools/pack.py`
+> (required for TB376FC's `DynamicBoot` trampoline and two-pass SEC + High-DRAM
+> DXE UEFI layout).
 
 ## Overview
 

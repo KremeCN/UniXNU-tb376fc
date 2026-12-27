@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import fnmatch
+import importlib.util
+import json
 import os
 from pathlib import Path
 import re
@@ -575,8 +577,70 @@ class Format2MetadataTests(unittest.TestCase):
             parsed_keys.add(m.group(1))
         self.assertIn("XNU_KERNEL_CHAINED_FIXUPS", parsed_keys)
         self.assertIn("XNU_NATIVE_RAM_BLOCK", parsed_keys)
+        self.assertIn("XNU_SOURCE_STORAGE", parsed_keys)
+        self.assertIn("XNU_OWNER_DATA_VOLUME_UUID", parsed_keys)
+        self.assertIn("XNU_EXTRA_CFLAGS", parsed_keys)
+        self.assertIn("XNU_EXTRA_LD_ARCHIVES", parsed_keys)
+
+        defcfg_map = dict(
+            re.fullmatch(r"CONFIG_(\w+)=(.*)", ln.strip()).groups()  # type: ignore[union-attr]
+            for ln in defcfg_lines
+            if ln.strip() and not ln.strip().startswith("#")
+        )
+        for required_flag in (
+            "-DXNU_M4_QEMU_STORAGE=1",
+            "-DXNU_M4_RETAINED_CRYPTO=1",
+            "-DXNU_NATIVE_RAM_BLOCK=1",
+        ):
+            self.assertIn(required_flag, defcfg_map["XNU_EXTRA_CFLAGS"])
+        ld_archives = defcfg_map["XNU_EXTRA_LD_ARCHIVES"]
+        self.assertIn("{tree}/build/tb376fc-kernel/tb376fc_weak_defaults.o", ld_archives)
+        self.assertNotIn("libtb376fc_display_dpu.a", ld_archives)
+        for archive_name in (
+            "libtb376fc_abi_stubs.a",
+            "libtb376fc_unixnu_support.a",
+            "libtb376fc_external_blobs.a",
+            "libtb376fc_audio.a",
+            "libtb376fc_camera_kernel.a",
+            "libtb376fc_common.a",
+            "libtb376fc_connectivity_bt.a",
+            "libtb376fc_connectivity_sdcard.a",
+            "libtb376fc_connectivity_usb.a",
+            "libtb376fc_connectivity_wifi.a",
+            "libtb376fc_display_dp.a",
+            "libtb376fc_gpu_kmd.a",
+            "libtb376fc_input.a",
+            "libtb376fc_power.a",
+            "libtb376fc_sensors.a",
+            "libtb376fc_storage.a",
+        ):
+            self.assertIn(f"-Wl,-force_load,{{tree}}/build/tb376fc-kernel/{archive_name}", ld_archives)
 
         board = tomllib.loads((REPO_ROOT / "board.toml").read_text(encoding="utf-8"))
+        self.assertEqual(
+            board["kernel"]["embedded_components"],
+            {
+                "SoftwareAES": "build-tb376fc-kernel-archives.py",
+                "AppleKeyStoreState": "build-tb376fc-kernel-archives.py",
+                "RamBlock": "build-tb376fc-kernel-archives.py",
+            },
+        )
+        self.assertEqual(board["kernel"]["archives"].count("build-tb376fc-kernel-archives.py"), 1)
+        self.assertIn("build-tb376fc-fileset-reference.py --tree . --lto", board["kernel"]["archives"])
+        self.assertEqual(board["kernel"]["prelink"]["tool"], "scripts/emit-tb376fc-prelink.py")
+        override_roots = board["os_overrides"]["ipados-27.0.1-24A446"]["kernel"]["prelink"]["roots"]
+        self.assertIn("com.apple.filesystems.lifs", override_roots)
+        self.assertIn("com.apple.kec.corecrypto", override_roots)
+
+        for script_rel in (
+            "scripts/build-tb376fc-kernel-archives.py",
+            "scripts/build-tb376fc-fileset-reference.py",
+            "scripts/emit-tb376fc-prelink.py",
+        ):
+            script_path = REPO_ROOT / script_rel
+            self.assertTrue(script_path.is_file(), f"missing Format 2 bridge script: {script_rel}")
+            self.assertTrue(os.access(script_path, os.X_OK), f"script must be executable: {script_rel}")
+
         script_policy = REPO_ROOT / board["kernel"]["prelink"]["regression_policy"]
         tools_policy = REPO_ROOT / "tools/policies/ipados-27.0.1-24A446/prelink-regression.json"
         self.assertTrue(script_policy.is_file())
@@ -649,6 +713,301 @@ class Format2MetadataTests(unittest.TestCase):
             f for f in non_doc if not any(any(fnmatch.fnmatchcase(f, pat) for pat in a["paths"]) for a in areas)
         ]
         self.assertEqual(unowned, [], f"unowned files: {unowned}")
+
+
+def _load_script_module(rel_path: str, module_name: str) -> object:
+    script_path = REPO_ROOT / rel_path
+    spec = importlib.util.spec_from_file_location(module_name, script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class Format2BridgeHardeningTests(unittest.TestCase):
+    def test_exact_strong_symbol_and_sleep_hook_audit(self) -> None:
+        emit_prelink = _load_script_module("scripts/emit-tb376fc-prelink.py", "emit_tb376fc_prelink")
+        self.assertFalse(
+            hasattr(emit_prelink, "REQUIRED_STRONG_SYMBOLS"),
+            "emit-tb376fc-prelink.py must reuse pack.REQUIRED_STRONG_EXTERNAL_SYMBOLS as single source of truth",
+        )
+        emit_src = (REPO_ROOT / "scripts/emit-tb376fc-prelink.py").read_text(encoding="utf-8")
+        self.assertIn("pack_mod.verify_kernel_symbol_contract(nm_m)", emit_src)
+        self.assertEqual(len(pack.REQUIRED_STRONG_EXTERNAL_SYMBOLS), 31)
+
+        valid_lines = [
+            f"fffffff00701{i:04x} (__TEXT_EXEC,__text) "
+            f"{'[referenced dynamically] external' if i == 0 else 'external'} {sym}"
+            for i, sym in enumerate(pack.REQUIRED_STRONG_EXTERNAL_SYMBOLS)
+        ]
+        valid_lines.append(
+            "fffffff007c87ee0 (__DATA,__data) non-external (was a private external) _arm64_platform_sleep_hook"
+        )
+        pack.verify_kernel_symbol_contract(valid_lines)
+
+        # Regression: suffixed symbols (_other) must never satisfy exact symbol checks.
+        all_suffixed = [
+            f"fffffff00701{i:04x} (__TEXT_EXEC,__text) external {sym}_other"
+            for i, sym in enumerate(pack.REQUIRED_STRONG_EXTERNAL_SYMBOLS)
+        ] + ["fffffff007c87ee0 (__DATA,__data) non-external _arm64_platform_sleep_hook"]
+        with self.assertRaises(SystemExit) as ctx_all_suf:
+            pack.verify_kernel_symbol_contract(all_suffixed)
+        self.assertIn("_tb376fc_audio_start", str(ctx_all_suf.exception))
+
+        one_suffixed = [
+            ln.replace(" _tb376fc_audio_start", " _tb376fc_audio_start_other") for ln in valid_lines
+        ]
+        with self.assertRaises(SystemExit):
+            pack.verify_kernel_symbol_contract(one_suffixed)
+
+        # Weak external, non-external, and undefined symbols must all be rejected.
+        for bad_record in (
+            "fffffff007010010 (__TEXT_EXEC,__text) weak external _tb376fc_audio_start",
+            "fffffff007010010 (__TEXT_EXEC,__text) [referenced dynamically] weak external _tb376fc_audio_start",
+            "fffffff007010010 (__TEXT_EXEC,__text) non-external _tb376fc_audio_start",
+            "                 (undefined) external _tb376fc_audio_start",
+        ):
+            mutated = [ln for ln in valid_lines if not ln.endswith(" _tb376fc_audio_start")] + [bad_record]
+            with self.assertRaises(SystemExit):
+                pack.verify_kernel_symbol_contract(mutated)
+
+        # _arm64_platform_sleep_hook must match exact name and writable (__DATA,<sect>) segment.
+        for bad_hook in (
+            "fffffff007c87ee0 (__DATA,__data) non-external _arm64_platform_sleep_hook_other",
+            "fffffff007c87ee0 (__DATA_CONST,__const) non-external _arm64_platform_sleep_hook",
+            "fffffff007c87ee0 (__TEXT,__const) external _arm64_platform_sleep_hook",
+        ):
+            mutated_hook = [ln for ln in valid_lines if "_arm64_platform_sleep_hook" not in ln] + [bad_hook]
+            with self.assertRaises(SystemExit):
+                pack.verify_kernel_symbol_contract(mutated_hook)
+
+    def test_external_input_precedence_no_silent_fallback(self) -> None:
+        archives_mod = _load_script_module("scripts/build-tb376fc-kernel-archives.py", "build_tb376fc_archives")
+        resolve_inputs = archives_mod._resolve_external_inputs  # type: ignore[attr-defined]
+        req_fw = archives_mod.REQUIRED_KERNEL_FIRMWARE  # type: ignore[attr-defined]
+        req_mf = archives_mod.REQUIRED_MANIFESTS  # type: ignore[attr-defined]
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tree_root = root / "tree"
+            dev_root = root / "device"
+            cache_fw = tree_root / ".cache/firmware"
+            cache_assets = tree_root / ".cache/assets"
+            cache_fw.mkdir(parents=True)
+            cache_assets.mkdir(parents=True)
+            dev_root.mkdir(parents=True)
+
+            for name in req_fw:
+                (cache_fw / name).write_bytes(b"fw")
+            for name in req_mf:
+                (cache_assets / name).write_bytes(b"mf")
+                (cache_fw / name).write_bytes(b"mf-in-fw")
+
+            # 1. Auto-discovery works cleanly when neither CLI nor env is specified.
+            fw_dir, mf_dir, manifests, prov = resolve_inputs(tree_root, dev_root, None, None, environ={})
+            self.assertEqual(fw_dir, cache_fw.resolve())
+            self.assertEqual(mf_dir, cache_assets.resolve())
+            self.assertEqual({p.parent for p in manifests.values()}, {cache_assets.resolve()})
+            self.assertEqual(prov["firmware_source"], "cache:tree/.cache/firmware")
+
+            # 2. Explicit CLI --firmware-dir missing 1 blob must fail closed even when cache is complete.
+            incomplete_fw = root / "explicit-fw"
+            incomplete_fw.mkdir()
+            for name in req_fw[:-1]:
+                (incomplete_fw / name).write_bytes(b"fw")
+            with self.assertRaises(SystemExit) as ctx_cli_fw:
+                resolve_inputs(tree_root, dev_root, incomplete_fw, None, environ={})
+            self.assertIn(req_fw[-1], str(ctx_cli_fw.exception))
+
+            # 3. Explicit env UNIXNU_FIRMWARE_DIR missing 1 blob must fail closed even when cache is complete.
+            with self.assertRaises(SystemExit) as ctx_env_fw:
+                resolve_inputs(
+                    tree_root,
+                    dev_root,
+                    None,
+                    None,
+                    environ={"UNIXNU_FIRMWARE_DIR": str(incomplete_fw)},
+                )
+            self.assertIn("env:UNIXNU_FIRMWARE_DIR", str(ctx_env_fw.exception))
+
+            # 4. Explicit UNIXNU_ASSETS_DIR missing 1 manifest must NOT mix the 3rd manifest from firmware_dir.
+            partial_assets = root / "partial-assets"
+            partial_assets.mkdir()
+            for name in req_mf[:-1]:
+                (partial_assets / name).write_bytes(b"mf")
+            with self.assertRaises(SystemExit) as ctx_env_mf:
+                resolve_inputs(
+                    tree_root,
+                    dev_root,
+                    None,
+                    None,
+                    environ={"UNIXNU_ASSETS_DIR": str(partial_assets)},
+                )
+            self.assertIn(req_mf[-1], str(ctx_env_mf.exception))
+
+            # 5. Even in cache auto-discovery, partial .cache/assets must NOT mix the missing manifest from .cache/firmware.
+            (cache_assets / req_mf[-1]).unlink()
+            with self.assertRaises(SystemExit):
+                resolve_inputs(tree_root, dev_root, None, None, environ={})
+
+    def test_resolve_xnu_build_tree_disambiguation_and_unixnu_out(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            unixnu_root = root / "UniXNU"
+            unixnu_root.mkdir()
+
+            def make_built_tree(out_base: Path, cfg_name: str) -> tuple[Path, Path]:
+                tree = out_base / "tb376fc/ipados-27.0.1-24A446" / cfg_name / "tree"
+                ios_obj = tree / "build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837"
+                (tree / ".cache/xnu-work").mkdir(parents=True)
+                cpo = ios_obj / "iokit/DEVELOPMENT/IOPlatformExpert.cpo.json"
+                cpo.parent.mkdir(parents=True)
+                cpo.write_text("{}", encoding="utf-8")
+                return tree.resolve(), ios_obj.resolve()
+
+            # External Format 2 --out directory works cleanly via --unixnu-out and UNIXNU_OUT.
+            ext_out = root / "ext-f2-out"
+            ext_tree, ext_obj = make_built_tree(ext_out, "tb376fc")
+            self.assertEqual(
+                pack.resolve_xnu_build_tree(unixnu_root, unixnu_out=ext_out, environ={}),
+                (ext_tree, ext_obj),
+            )
+            self.assertEqual(
+                pack.resolve_xnu_build_tree(unixnu_root, environ={"UNIXNU_OUT": str(ext_out)}),
+                (ext_tree, ext_obj),
+            )
+
+            # Multiple built XNU trees under <unixnu_root>/out must fail closed unless --xnu-obj-dir is given.
+            default_out = unixnu_root / "out"
+            leg_tree, leg_obj = make_built_tree(default_out, "tb376fc_m6_ipados27")
+            f2_tree, f2_obj = make_built_tree(default_out, "tb376fc")
+            with self.assertRaises(SystemExit) as ctx_multi:
+                pack.resolve_xnu_build_tree(unixnu_root, environ={})
+            self.assertIn("multiple built XNU object directories", str(ctx_multi.exception))
+
+            self.assertEqual(
+                pack.resolve_xnu_build_tree(unixnu_root, xnu_obj_dir=f2_obj, environ={}),
+                (f2_tree, f2_obj),
+            )
+            self.assertEqual(
+                pack.resolve_xnu_build_tree(unixnu_root, xnu_obj_dir=leg_obj, environ={}),
+                (leg_tree, leg_obj),
+            )
+
+            # Explicit invalid --xnu-obj-dir must fail closed with zero fallback.
+            with self.assertRaises(SystemExit):
+                pack.resolve_xnu_build_tree(unixnu_root, xnu_obj_dir=root / "nonexistent", environ={})
+
+    def test_apply_xnu_patch_series_unpatched_full_and_partial_rejection(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pdir = root / "patches"
+            pdir.mkdir()
+
+            # Build two stacked patches touching the same file + one patch touching a second file.
+            v0 = "int alpha = 1;\nint beta = 2;\n"
+            v1 = "int alpha = 10;\nint beta = 2;\n"
+            v2 = "int alpha = 10;\nint beta = 20;\n"
+
+            def make_udiff(rel: str, before: str, after: str) -> str:
+                b_p = root / "before_tmp"
+                a_p = root / "after_tmp"
+                b_p.write_text(before, encoding="utf-8")
+                a_p.write_text(after, encoding="utf-8")
+                proc = subprocess.run(["diff", "-u", str(b_p), str(a_p)], text=True, capture_output=True)
+                lines = proc.stdout.splitlines()
+                lines[0] = f"--- a/{rel}"
+                lines[1] = f"+++ b/{rel}"
+                return "\n".join(lines) + "\n"
+
+            (pdir / "0001-first.patch").write_text(make_udiff("kern/foo.c", v0, v1), encoding="utf-8")
+            (pdir / "0002-stacked.patch").write_text(make_udiff("kern/foo.c", v1, v2), encoding="utf-8")
+            (pdir / "0003-second-file.patch").write_text(
+                make_udiff("kern/bar.c", "int bar = 0;\n", "int bar = 1;\n"),
+                encoding="utf-8",
+            )
+            (pdir / "series").write_text(
+                "0001-first.patch\n0002-stacked.patch\n0003-second-file.patch\n",
+                encoding="utf-8",
+            )
+
+            # Case A: unpatched source tree -> all 3 patches apply cleanly.
+            src_unpatched = root / "src-unpatched"
+            (src_unpatched / "kern").mkdir(parents=True)
+            (src_unpatched / "kern/foo.c").write_text(v0, encoding="utf-8")
+            (src_unpatched / "kern/bar.c").write_text("int bar = 0;\n", encoding="utf-8")
+            work_a = root / "work-a"
+            applied = pack.apply_xnu_patch_series(
+                src_unpatched, work_a, patch_dir=pdir, expected_count=3
+            )
+            self.assertEqual(len(applied), 3)
+            self.assertEqual((work_a / "kern/foo.c").read_text(encoding="utf-8"), v2)
+            self.assertEqual((work_a / "kern/bar.c").read_text(encoding="utf-8"), "int bar = 1;\n")
+
+            # Case B: fully patched Format 2 source tree (including stacked same-file hunks) -> skipped cleanly.
+            work_b = root / "work-b"
+            applied_b = pack.apply_xnu_patch_series(
+                work_a, work_b, patch_dir=pdir, expected_count=3
+            )
+            self.assertEqual(len(applied_b), 3)
+            self.assertEqual((work_b / "kern/foo.c").read_text(encoding="utf-8"), v2)
+            self.assertEqual((work_b / "kern/bar.c").read_text(encoding="utf-8"), "int bar = 1;\n")
+
+            # Case C: partially patched source tree (0001 applied, 0002..0003 missing) -> fails closed!
+            src_partial = root / "src-partial"
+            (src_partial / "kern").mkdir(parents=True)
+            (src_partial / "kern/foo.c").write_text(v1, encoding="utf-8")
+            (src_partial / "kern/bar.c").write_text("int bar = 0;\n", encoding="utf-8")
+            with self.assertRaises(SystemExit):
+                pack.apply_xnu_patch_series(
+                    src_partial, root / "work-c", patch_dir=pdir, expected_count=3
+                )
+
+    def test_fileset_reference_source_cache_hardening(self) -> None:
+        ref_mod = _load_script_module("scripts/build-tb376fc-fileset-reference.py", "build_tb376fc_ref")
+        prepare_src = ref_mod._prepare_clean_upstream_xnu_source  # type: ignore[attr-defined]
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_dir = root / "cfg"
+            tree_root = cfg_dir / "tree"
+            src_xnu = tree_root / ".cache/xnu-work"
+            src_xnu.mkdir(parents=True)
+            (src_xnu / "foo.c").write_text("int x = 2;\n", encoding="utf-8")
+
+            dev_root = root / "device"
+            pdir = dev_root / "patches/xnu"
+            pdir.mkdir(parents=True)
+            (pdir / "0001-test.patch").write_text(
+                "--- a/foo.c\n+++ b/foo.c\n@@ -1 +1 @@\n-int x = 1;\n+int x = 2;\n",
+                encoding="utf-8",
+            )
+            (pdir / "series").write_text("0001-test.patch\n", encoding="utf-8")
+
+            ref_tree = tree_root / "build/xnu/fileset-reference-tree"
+            ref_tree.mkdir(parents=True)
+
+            # 1. Missing xnu-inputs.json must fail closed instead of hashing b"".
+            with self.assertRaises(SystemExit) as ctx_missing_inputs:
+                prepare_src(tree_root, dev_root, ref_tree)
+            self.assertIn("xnu-inputs.json", str(ctx_missing_inputs.exception))
+
+            # 2. Valid xnu-inputs.json reverses the device patch atomically and writes stamp.
+            inputs_json = cfg_dir / "xnu-inputs.json"
+            inputs_json.write_text(json.dumps({"xnu_revision": "deadbeef", "patches": []}), encoding="utf-8")
+            prepare_src(tree_root, dev_root, ref_tree)
+            stamp = ref_tree / ".xnu-upstream-source.sha256"
+            dst_foo = ref_tree / ".cache/xnu-work/foo.c"
+            self.assertTrue(stamp.is_file())
+            self.assertEqual(dst_foo.read_text(encoding="utf-8"), "int x = 1;\n")
+
+            # 3. Failed rebuild (when xnu-inputs.json changes and reverse patch fails) unlinks stale stamp
+            # and preserves/does not mark a broken tree as valid.
+            (src_xnu / "foo.c").write_text("int x = 999;\n", encoding="utf-8")
+            inputs_json.write_text(json.dumps({"xnu_revision": "cafebabe", "patches": []}), encoding="utf-8")
+            with self.assertRaises(SystemExit):
+                prepare_src(tree_root, dev_root, ref_tree)
+            self.assertFalse(stamp.is_file(), "failed reverse-patch must not leave a stale cache stamp")
 
 
 if __name__ == "__main__":
