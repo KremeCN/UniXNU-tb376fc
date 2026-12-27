@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# External Format 2 sources pinned for UniXNU-tb376fc.
+
+[[source]]
+name = "sm8735"
+kind = "soc"
+git = "https://github.com/KremeCN/UniXNU-sm8735-common.git"
+commit = "5578b83f43352d1ae9fd4be9456e38eb8f5ce2bb"

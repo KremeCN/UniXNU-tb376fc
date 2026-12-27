@@ -1,0 +1,155 @@
+{
+  "report_id": "tb376fc-format2-soc-profile-defconfig-dts-audit",
+  "device": "Lenovo Xiaoxin Pad Pro 13 (TB376FC, Qualcomm SM8735P)",
+  "metadata_base_revision": "c17970f9ba70729cb6754ad088103fe27b64ce29",
+  "upstream_unixnu": {
+    "base_revision": "7b1237932be1c66c85b39ddb702e1473deb1cc3b",
+    "overlay_patches": "patches/unixnu/0001..0003"
+  },
+  "board": {
+    "schema_version": 2,
+    "name": "tb376fc",
+    "soc": "SM8735P",
+    "soc_source": "sm8735",
+    "os_profile": "ipados-27.0.1-24A446",
+    "arch": "arm64e",
+    "page_size": 4096,
+    "selected_configuration": "tb376fc_defconfig",
+    "configured_after_defconfig": true
+  },
+  "soc_feed": {
+    "name": "sm8735",
+    "kind": "soc",
+    "repository": "https://github.com/KremeCN/UniXNU-sm8735-common.git",
+    "pinned_commit": "5578b83f43352d1ae9fd4be9456e38eb8f5ce2bb",
+    "lockfile_recorded": true
+  },
+  "clean_room_resolution": {
+    "fresh_out_local_soc_pre_defconfig_ok": true,
+    "fresh_out_remote_fetch_ok": true,
+    "fresh_out_remote_pre_defconfig_status_ok": true,
+    "fresh_out_defconfig_ok": true,
+    "fresh_out_post_defconfig_status_ok": true,
+    "selected_defconfig": "tb376fc_defconfig",
+    "profile_layers": [
+      "arch",
+      "soc",
+      "os",
+      "device"
+    ],
+    "selected_components": [
+      "ArmDTPlatform",
+      "ArmCpu",
+      "XnuPrelink",
+      "DarwinBoot",
+      "QcomGeniSpi",
+      "RamBlock",
+      "GopFramebuffer",
+      "SoftwareAES",
+      "AppleKeyStoreState",
+      "VerifiedRoot",
+      "AdrenoPM4"
+    ],
+    "config_fragments": [
+      "arch:configs/common.config",
+      "soc:configs/sm8735.config",
+      "os:configs/ipados.config"
+    ],
+    "resolved_kernel_config": {
+      "XNU_BUILD_ARCHIVES": true,
+      "XNU_SOURCE_CORECRYPTO14": true,
+      "XNU_SOURCE_PTHREAD": true,
+      "XNU_ARM_DT_PLATFORM": true,
+      "XNU_ARMCPU": true,
+      "XNU_NATIVE_ARCH_TIMER": true,
+      "XNU_NATIVE_PAN": true,
+      "XNU_CRYPTO_BOOTSTRAP": "prelinked",
+      "XNU_NATIVE_CS_HASH_CACHE": true,
+      "XNU_KERNEL_CHAINED_FIXUPS": true,
+      "XNU_NATIVE_AES": false,
+      "XNU_NATIVE_UFS": false,
+      "XNU_NATIVE_ADRENO": false,
+      "XNU_NATIVE_VIRTIO_BLOCK": false,
+      "XNU_NATIVE_LEGACY_DISPLAY": true,
+      "XNU_NATIVE_RAM_BLOCK": true,
+      "XNU_OWNER_ROOT_AUDIT": true,
+      "XNU_OWNER_ROOT_TRUST": true,
+      "XNU_OWNER_BOOT_MANIFEST": true,
+      "XNU_OWNER_CACHE_MOUNT": true,
+      "XNU_OWNER_CACHE_STARTUP": true,
+      "XNU_OWNER_UNION_SYSTEMOS": true,
+      "XNU_OWNER_DATA_MOUNT": true
+    },
+    "patch_series": [
+      "arch:patches/xnu/series",
+      "soc:patches/xnu/series",
+      "os:patches/xnu/series",
+      "device:patches/xnu/series"
+    ],
+    "duplicate_patches": 0
+  },
+  "device_tree_and_adt_verification": {
+    "source": "device:dts/tb376fc.dts",
+    "include_dirs": [
+      "soc:dts"
+    ],
+    "dtc_zero_warnings": true,
+    "compiled_hardware_dtb_bytes": 10843,
+    "generated_adt_bytes": 14684,
+    "adt_roundtrip_verified": true,
+    "adt_enabled_cpus": 8,
+    "adt_root_children": [
+      "chosen",
+      "cpus",
+      "psci",
+      "arm-io",
+      "defaults",
+      "options",
+      "product",
+      "buttons"
+    ],
+    "adt_arm_io_children": [
+      "ufsphy",
+      "ufshc",
+      "intc"
+    ],
+    "dram_handoff_size_hex": "0x140000000",
+    "owned_memory_size_hex": "0x100000000",
+    "chip_id_hex": "0x8142",
+    "acoustic_id": 2028
+  },
+  "four_layer_xnu_patch_verification": {
+    "xnu_tag": "xnu-12377.121.6",
+    "xnu_revision": "ac9718fb1af618d5ce8678d0dc6e8a58f252216f",
+    "soc_patches": [
+      "sheng-platform-power.patch",
+      "gunyah-virtual-timer-only.patch",
+      "sm8735-mpidr-aff1.patch"
+    ],
+    "os_patches": [
+      "zzz-boot-progress.patch",
+      "darwin26-syscalls.patch",
+      "darwin26-kpi.patch",
+      "darwin26-shared-region.patch"
+    ],
+    "device_patches_count": 22,
+    "pure_upstream_7b12379": {
+      "arch_patches": 75,
+      "soc_patches": 3,
+      "os_patches": 4,
+      "device_patches": 22,
+      "total_patches": 104,
+      "applied_cleanly": 104,
+      "failed": 0
+    },
+    "with_arm64e_4k_arch_overlay": {
+      "arch_patches": 81,
+      "soc_patches": 3,
+      "os_patches": 4,
+      "device_patches": 22,
+      "total_patches": 110,
+      "applied_cleanly": 110,
+      "failed": 0
+    }
+  }
+}

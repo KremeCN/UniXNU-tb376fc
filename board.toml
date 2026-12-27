@@ -4,6 +4,7 @@ schema_version = 2
 [board]
 name = "tb376fc"
 soc = "SM8735P"
+soc_source = "sm8735"
 os_profile = "ipados-27.0.1-24A446"
 description = "Lenovo Xiaoxin Pad Pro 13 (TB376FC)"
 kit = "tb376fc"
@@ -23,21 +24,81 @@ include = [
   "AdrenoPM4",
 ]
 
+[kernel]
+defconfig = "tb376fc_defconfig"
+config_fragments = [
+  "arch:configs/common.config",
+  "soc:configs/sm8735.config",
+  "os:configs/ipados.config",
+]
+patch_series = [
+  "arch:patches/xnu/series",
+  "soc:patches/xnu/series",
+  "os:patches/xnu/series",
+  "device:patches/xnu/series",
+]
+
+[device_tree]
+source = "device:dts/tb376fc.dts"
+include_dirs = ["soc:dts"]
+
 [firmware]
 dsc = "Platforms/Lenovo/TB376FCPkg/TB376FC.dsc"
 
 [firmware.defines]
 DEVICE_MODEL = "TB376FC"
 
+[userdata]
+first_lba = 6419880
+last_lba = 59293690
+lba_bytes = 4096
+
 [payload]
 volume = "TB376FC"
 size_mib = 48
 loader = "firmware"
 title = "UniXNU"
+dram_size = "0x140000000"
 
 [payload.adt]
-chip_id = "0x8132"
+chip_id = "0x8142"
+owned_memory_size = "0x100000000"
+psci_method = "smc"
 unique_chip_id = "required"
+
+[adt.defaults.u32]
+sleep-disabled = 1
+vmm-present = 1
+"kern.maxvnodes" = 16384
+
+[adt.chosen.u32]
+kernel-ctrr-to-be-enabled = 0
+display-scale = 2
+display-rotation = 0
+
+[adt.product.string]
+product-name = "iPad Air (13-inch) (M3)"
+product-description = "iPad Air (13-inch) (M3)"
+artwork-device-idiom = "pad"
+artwork-display-gamut = "sRGB"
+
+[adt.product.u32]
+artwork-device-subtype = 2732
+artwork-scale-factor = 2
+thin-bezel = 1
+
+[adt.product.audio.u32]
+"acoustic-id" = 2028
+
+[adt.buttons.string]
+compatible = "buttons"
+device_type = "buttons"
+
+[adt.buttons.strings]
+button-names = ["hold", "voldown", "volup"]
+
+[adt.buttons.u32]
+home-button-type = 2
 
 [package]
 unixnu = "../UniXNU"

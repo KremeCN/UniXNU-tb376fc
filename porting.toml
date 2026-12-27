@@ -13,6 +13,11 @@ status = "implemented"
 components = []
 paths = [
   "board.toml",
+  "configs/*",
+  "feeds.toml",
+  "unixnu.lock",
+  "local.toml.example",
+  "reports/format2-profile-report.json",
   "LICENSE",
   "LICENSES/*",
   ".gitignore",
@@ -20,37 +25,55 @@ paths = [
 ]
 inputs = [
   "Lenovo Xiaoxin Pad Pro 13 (TB376FC) hardware parameters on Qualcomm SM8735P (12 GiB LPDDR5X, UFS 4.0, 3504x2190 Dual-DSI).",
-  "Target OS profile ipados-27.0.1-24A446 (arm64e) paired with upstream UniXNU@7b12379 and companion UEFI firmware repository uefi-tb376fc.",
+  "Target OS profile ipados-27.0.1-24A446 (arm64e) paired with upstream UniXNU@7b12379, shared SoC repository UniXNU-sm8735-common@5578b83, and companion UEFI firmware repository uefi-tb376fc.",
 ]
 configuration = [
-  "board.toml declares schema_version = 2, board.name = tb376fc, board.soc = SM8735P, board.os_profile = ipados-27.0.1-24A446, and 11 upstream support components.",
+  "board.toml declares schema_version = 2, board.name = tb376fc, board.soc = SM8735P, board.soc_source = sm8735 (pinned to UniXNU-sm8735-common@5578b83f43352d1ae9fd4be9456e38eb8f5ce2bb in feeds.toml and unixnu.lock), board.os_profile = ipados-27.0.1-24A446, kernel.defconfig = tb376fc_defconfig, three-layer kernel.config_fragments, four-layer kernel.patch_series, device_tree = device:dts/tb376fc.dts, ADT properties, and 11 upstream support components.",
   ".github/workflows/ci.yml runs repository hygiene plus all 88 host verification targets; .github/workflows/porting-record.yml validates porting.toml structure and area ownership.",
 ]
 procedure = [
   "Run python3 -B tools/check_hygiene.py to verify zero proprietary blobs or machine-specific paths.",
+  "Run ./unixnu fetch sm8735 --out /tmp/unixnu-out -D ../UniXNU-tb376fc, ./unixnu defconfig tb376fc_defconfig --out /tmp/unixnu-out -D ../UniXNU-tb376fc, and ./unixnu status --json --out /tmp/unixnu-out -D ../UniXNU-tb376fc from a fresh output directory to verify clean-room Format 2 profile resolution and four-layer XNU patch ordering.",
   "Run python3 -B tools/test.py to execute all 88 host verification targets.",
   "Run python3 /path/to/UniXNU/scripts/porting-record.py check --device . to validate Format 2 metadata and area ownership.",
 ]
 findings = [
   "Separating --mode prod (900 B boot-args project gate, 748 B default output) from --mode verify inside tools/pack.py keeps production images free of debug interfaces while sharing one unified kernel binary.",
   "Enforcing SPDX headers, binary-magic checks, and path hygiene in CI prevents proprietary firmware or local host identifiers from entering version control.",
+  "Explicitly declaring kernel.defconfig = tb376fc_defconfig alongside configs/tb376fc_defconfig and dts/tb376fc.dts allows ./unixnu fetch, ./unixnu defconfig, ./unixnu status --json, and devicetree.py ADT compilation to succeed in a brand-new --out directory without relying on remembered local state, with 0 duplicate XNU patches and clean sequential application across pure UniXNU@7b12379 (104/104) and the arm64e 4K arch overlay (110/110).",
 ]
 completion = [
-  "board.toml and porting.toml validate cleanly against upstream porting-record.py.",
+  "board.toml, configs/tb376fc_defconfig, dts/tb376fc.dts, feeds.toml, unixnu.lock, and porting.toml load cleanly in a brand-new --out directory via ./unixnu fetch, ./unixnu defconfig tb376fc_defconfig, ./unixnu status --json, devicetree.py ADT generation, and porting-record.py check.",
+  "All four XNU patch layers apply cleanly without duplicates or conflicts on xnu-12377.121.6 while keeping the 22 device patches frozen for tools/pack.py.",
   "All tracked non-documentation files map to an owning area and pass check_hygiene.py.",
 ]
 limits = [
-  "tools/build.py and tools/pack.py are the supported build and packaging entry points; direct unixnu release CLI integration requires a shared SM8735P SoC profile, four-layer XNU patch series alignment, board DTS conversion, and two-pass UEFI build hooks.",
+  "tools/build.py and tools/pack.py remain the supported build and packaging entry points; direct unixnu release CLI build execution requires Format 2 kernel archive recipes, package/ board kit wiring, and two-pass UEFI build hooks.",
   "Physical UFS boot_a and boot_b partitions are 96 MiB (100,663,296 B); the monolithic 105.0 MiB (110,071,808 B) boot.img embeds the 48 MiB FAT32 ESP for RAM-only fastboot boot within ABL's download buffer.",
 ]
 next_action = [
-  "Establish a shared SM8735P SoC profile (soc_source), verify ./unixnu status --json and porting-record.py check against a committed Format 2 revision, and promote configuration to host-verified.",
+  "Wire Format 2 kernel archive recipes and package/ board kit integration, then verify build parity against tools/build.py and tools/pack.py.",
 ]
 
 [[area.evidence]]
 kind = "source"
 reference = "board.toml"
-result = "Format 2 board metadata for TB376FC on SM8735P and ipados-27.0.1-24A446."
+result = "Format 2 board metadata for TB376FC selecting soc_source = sm8735, defconfig = tb376fc_defconfig, device:dts/tb376fc.dts, and four-layer kernel patch inheritance."
+
+[[area.evidence]]
+kind = "source"
+reference = "configs/tb376fc_defconfig"
+result = "Board kernel configuration fragment layered over arch, sm8735 SoC, and ipados-27.0.1-24A446 OS fragments."
+
+[[area.evidence]]
+kind = "source"
+reference = "feeds.toml"
+result = "Pinned Format 2 SoC feed pointing sm8735 to UniXNU-sm8735-common@5578b83f43352d1ae9fd4be9456e38eb8f5ce2bb."
+
+[[area.evidence]]
+kind = "source"
+reference = "reports/format2-profile-report.json"
+result = "Sanitized fresh-output-directory ./unixnu fetch/defconfig/status --json, DTS-to-ADT compilation, and four-layer XNU patch application report (104/104 on pure UniXNU@7b12379, 110/110 with arm64e 4K arch overlay, 0 duplicates)."
 
 [[area.evidence]]
 kind = "source"
@@ -172,6 +195,7 @@ id = "memory"
 status = "host-verified"
 components = []
 paths = [
+  "dts/*",
   "drivers/common/*",
   "drivers/gpu/kmd/NativeAdrenoPool*",
   "tests/test_native_swap_guard.c",
@@ -189,6 +213,7 @@ procedure = [
 findings = [
   "Deferring background GPU pool zeroing for 500 ms after active touch input (with a 128 MiB emergency watermark) prevents page-scrub worker preemption of compositor threads.",
   "Stripping __DATA,__mod_init_func from all C++ driver objects and invoking initializers deterministically in Tb376fcLateRegistration.cpp eliminates metaclass ordering panics against retained Apple kexts.",
+  "Declaring the 5 GiB contiguous High-DRAM handoff range (memory@8c0000000) alongside all 36 firmware/PIL/display reserved-memory carveouts in dts/tb376fc.dts satisfies upstream devicetree.py single-range ADT validation while documenting the full physical DRAM layout.",
 ]
 completion = [
   "SMMU context mapping, TLB quarantine, cross-PID zeroed GPU page pooling, swap cooldown guard, and kernel Mach-O segment budgets pass host ASan+UBSan and link checks.",
@@ -199,6 +224,11 @@ limits = [
 next_action = [
   "Archive a sanitized revision-pinned multi-subsystem SMMU soak report under reports/ to promote this area to device-verified.",
 ]
+
+[[area.evidence]]
+kind = "source"
+reference = "dts/tb376fc.dts"
+result = "Board device tree declaring the 5 GiB High-DRAM handoff bank (memory@8c0000000), 17 secondary DRAM banks, reserved-memory carveouts, and enabled SM8735P nodes."
 
 [[area.evidence]]
 kind = "source"
@@ -455,7 +485,7 @@ result = "15/15 live-hardware USB checks pass on TB376FC at 480 Mbps: prod 3-IF 
 id = "cellular"
 status = "not-applicable"
 components = []
-paths = ["board.toml"]
+paths = ["docs/hardware-matrix.md"]
 inputs = [
   "Lenovo Xiaoxin Pad Pro 13 (TB376FC) is a Wi-Fi-only tablet SKU without a cellular baseband modem, RF front-end, or SIM slot.",
 ]
@@ -466,7 +496,7 @@ procedure = [
   "Confirm Wi-Fi-only hardware inventory in board.toml and docs/hardware-matrix.md.",
 ]
 findings = [
-  "SM8735P on TB376FC exposes WPSS (WCN7750 Wi-Fi/BT), ADSP, CDSP/VPU, and GPU PAS remoteprocs only; no MPSS cellular subsystem is populated.",
+  "UniXNU-sm8735-common covers both SM8735 (TUNA) and the AP-only Wi-Fi tablet variant SM8735P (TUNAP, soc_id = 694); TB376FC exposes WPSS (WCN7750 Wi-Fi/BT), ADSP, CDSP/VPU, and GPU PAS remoteprocs only, with no MPSS cellular subsystem populated.",
 ]
 completion = [
   "Marked not-applicable for Wi-Fi-only tablet hardware.",
@@ -670,6 +700,7 @@ paths = [
   "tools/prepare_app_cryptex_addon.py",
   "tools/retained_emit.py",
   "tests/test_pack_and_codesign.py",
+  "reports/pack-report-prod.json",
 ]
 inputs = [
   "Decompressed stock 24A446 MH_FILESET kernelcache, static and system TrustCaches, TB376FC stock Android v4 boot.img header template, base ADT, VerifiedRoot partition manifests, and optional 24A446 App Cryptex overlay.",
@@ -694,7 +725,7 @@ limits = [
   "Requires a pre-built upstream UniXNU@7b12379 XNU object tree, iOS SDK, and user-supplied stock OS/device extracts outside the repository.",
 ]
 next_action = [
-  "Bridge tools/build.py and tools/pack.py into upstream scripts/package.sh once a shared SM8735P SoC repository and board DTS are established.",
+  "Bridge tools/build.py and tools/pack.py into upstream scripts/package.sh once Format 2 kernel archive recipes and package/ board kit wiring are established.",
 ]
 
 [[area.evidence]]
@@ -727,7 +758,8 @@ paths = [
   "tools/test.py",
   "tools/perf/*",
   "tests/test_check_hygiene.py",
-  "reports/*",
+  "reports/host-test-report.json",
+  "reports/usb-isolation-summary.json",
 ]
 inputs = [
   "Lazy 8 MiB (262,144 x 32 B) lock-free PRF1 kernel/userspace binary trace ring (drivers/common/Tb376fcPerfTrace.{h,c}), verify-only TDBG v1 framed USB Bulk protocol (0x02 OUT / 0x82 IN), and offline Python trace analyzers (tools/perf/).",
@@ -742,6 +774,7 @@ procedure = [
 findings = [
   "Avoiding exact 512-byte USB 2.0 High-Speed max-packet-size multiples on PKT_PERF_DATA chunks eliminates DWC3 zero-length-packet framing ambiguity during multi-chunk PRF1 pulls.",
   "Sequential TDBG command draining and per-chunk offset validation confirm 21/21 contiguous 68,800 B PRF1 pulls alongside 56/56 zero-loss CDC-NCM pings (16 direct single-pull temporal overlaps) on the same DWC3 controller.",
+  "Scoping reports/ path ownership per owning area (format2-profile-report.json under configuration, pack-report-prod.json under packaging, and host-test-report.json plus usb-isolation-summary.json under diagnostics) keeps porting-record.py change attribution specific.",
 ]
 completion = [
   "Offline host test runner (88/88 targets in reports/host-test-report.json), repository hygiene gate, and live verify-only USB TDBG/PRF1 telemetry pull and remote reboot (reports/usb-isolation-summary.json) pass verification.",

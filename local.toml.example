@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Copy to local.toml (ignored by Git) for local checkout overrides during development.
+
+# [[source]]
+# kind = "soc"
+# name = "sm8735"
+# local = "../UniXNU-sm8735-common"

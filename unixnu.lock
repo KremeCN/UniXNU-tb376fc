@@ -1,0 +1,4 @@
+# Resolved git sources, written by "unixnu fetch". Local sources are never recorded.
+
+[source."sm8735"]
+commit = "5578b83f43352d1ae9fd4be9456e38eb8f5ce2bb"

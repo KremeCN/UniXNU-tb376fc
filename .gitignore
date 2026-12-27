@@ -50,7 +50,8 @@
 *.pcap
 *.pcapng
 
-# Build, output, cache, and tooling directories
+# Build, output, cache, local overrides, and tooling directories
+local.toml
 build/
 out/
 .cache/
