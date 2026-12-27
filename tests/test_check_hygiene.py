@@ -367,6 +367,20 @@ class TestCheckHygiene(unittest.TestCase):
                 f"Expected symlink-privacy-home-path violation, got {v_bad}",
             )
 
+    def test_unlisted_large_c_byte_array_blocked(self) -> None:
+        row = "    " + ", ".join(f"0x{i & 0xff:02x}u" for i in range(16)) + ",\n"
+        blob_c = "/* SPDX-License-Identifier: BSD-2-Clause-Patent */\nconst unsigned char kBlob[] = {\n" + (row * 40) + "};\n"
+        v = check_hygiene.scan_bytes(blob_c.encode("utf-8"), "drivers/foo/EmbeddedBlob.c")
+        self.assertTrue(
+            any(x.rule == "c-byte-array-blob" for x in v),
+            f"Expected c-byte-array-blob violation, got {v}",
+        )
+        small_c = "/* SPDX-License-Identifier: BSD-2-Clause-Patent */\nconst unsigned char kSmall[] = {\n" + (row * 4) + "};\n"
+        self.assertEqual(
+            [x for x in check_hygiene.scan_bytes(small_c.encode("utf-8"), "drivers/foo/SmallTable.c") if x.rule == "c-byte-array-blob"],
+            [],
+        )
+
     def test_repository_itself_is_clean(self) -> None:
         count, violations = check_hygiene.scan_repository(REPO_ROOT)
         self.assertGreaterEqual(count, 3)

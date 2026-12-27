@@ -1026,6 +1026,10 @@ class Format2BridgeHardeningTests(unittest.TestCase):
         self.assertEqual(len(series), 23)
         self.assertEqual(series[-1], "0023-config-newvers-deterministic-stamp.patch")
 
+    def test_extract_sensor_registry_self_test(self) -> None:
+        ext_mod = _load_script_module("tools/extract_sensor_registry.py", "extract_sensor_registry")
+        ext_mod.run_self_test()  # type: ignore[attr-defined]
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -467,6 +467,129 @@ def scan_path_name(
 ITANIUM_MANGLED_SYM_RE = re.compile(r"(?<![A-Za-z0-9_])_{1,2}ZN[0-9KVrRO][A-Za-z0-9_]+")
 ITANIUM_PTR_LEN_RE = re.compile(r"^P([1-9][0-9]*)")
 
+C_BYTE_ARRAY_EXTENSIONS = frozenset({
+    ".c", ".cc", ".cpp", ".cxx", ".m", ".mm", ".h", ".hh", ".hpp", ".inc", ".inl",
+})
+DENSE_BYTE_TOKEN_RE = re.compile(
+    r"\b(?:0x[0-9a-fA-F]{1,2}|(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d))[uUlL]*\b\s*(?:,|\})"
+)
+DENSE_BYTE_MIN_PER_LINE = 4
+DENSE_BYTE_FILE_THRESHOLD = 512
+
+# Audited open-source C/C++ tables whose dense byte-literal count may exceed
+# DENSE_BYTE_FILE_THRESHOLD: rel_path -> (max_allowed_bytes, provenance_note).
+ALLOWED_DENSE_BYTE_ARRAY_FILES: dict[str, tuple[int, str]] = {
+    "drivers/camera/extension/Tb376fcCameraIspMetallibData.h": (
+        32768,
+        "compiled from in-repo Tb376fcCameraIspShaders.metal and verified by check_camera_metallib",
+    ),
+    "drivers/camera/kernel/Tb376fcCameraCore.cpp": (
+        1600,
+        "OV13B10/GC08A8 MIPI CSI-2 / CCI I2C register initialization tables",
+    ),
+    "drivers/connectivity/bt/test_bt_audio_sco.c": (
+        2304,
+        "synthetic Bluetooth HFP/SCO/mSBC unit-test packet vectors",
+    ),
+    "drivers/connectivity/bt/test_bt_hci_bridge.c": (
+        2304,
+        "synthetic Bluetooth HCI/ACL/TLV unit-test packet vectors",
+    ),
+    "drivers/connectivity/bt/test_bt_hid.cpp": (
+        1024,
+        "synthetic Bluetooth HID descriptor unit-test vectors",
+    ),
+    "drivers/connectivity/usb/test_usb_otg.cpp": (
+        768,
+        "synthetic USB-OTG HID/MSC descriptor unit-test vectors",
+    ),
+    "drivers/connectivity/wifi/Tb376fcWcn7750Assoc.cpp": (
+        768,
+        "IEEE 802.11 IE, rate, and RSN template tables",
+    ),
+    "drivers/display/dp/test_dp_ext.cpp": (
+        1536,
+        "synthetic CEA-861 multi-block EDID unit-test descriptors",
+    ),
+    "drivers/display/dp/test_usb_dp.cpp": (
+        1792,
+        "synthetic DisplayPort DPCD/EDID unit-test descriptors",
+    ),
+    "drivers/display/dpu/Tb376fcDispUlps.h": (
+        768,
+        "NT36536 Dual-DSI MIPI DCS command sequences",
+    ),
+    "drivers/gpu/tests/test_gpu_ifpc.cpp": (
+        896,
+        "synthetic Adreno GMU HFI/IFPC unit-test register tables",
+    ),
+    "drivers/power/test_vpu.cpp": (
+        768,
+        "synthetic VPU PAS ELF header and HFI packet unit-test vectors",
+    ),
+    "drivers/sensors/sensors/test_sensors_peripherals.cpp": (
+        768,
+        "synthetic QSH HID/ALS/Hall wire packet unit-test vectors",
+    ),
+    "drivers/storage/Tb376fcUfsTrustAnchors.inc": (
+        1792,
+        "VerifiedRoot default RSA-3072 public-key and signed manifest header anchors",
+    ),
+    "drivers/video/vt/test_vpu_vt.cpp": (
+        896,
+        "synthetic H.264/HEVC parameter-set unit-test vectors",
+    ),
+    "drivers/video/vt/vpu_vt_probe.mm": (
+        1920,
+        "synthetic 128x128 flat-luma H.264 Baseline verification NAL stream",
+    ),
+}
+
+
+def check_c_byte_array_blobs(text: str, rel_path: str) -> list[Violation]:
+    """Reject unlisted or oversized C/C++ byte-array dumps that could hide proprietary blobs."""
+    norm = rel_path.replace("\\", "/")
+    if Path(norm).suffix.lower() not in C_BYTE_ARRAY_EXTENSIONS:
+        return []
+    total = 0
+    first_line = 0
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        cnt = len(DENSE_BYTE_TOKEN_RE.findall(line))
+        if cnt >= DENSE_BYTE_MIN_PER_LINE:
+            if first_line == 0:
+                first_line = lineno
+            total += cnt
+    if total < DENSE_BYTE_FILE_THRESHOLD:
+        return []
+    allow = ALLOWED_DENSE_BYTE_ARRAY_FILES.get(norm)
+    if allow is None:
+        return [
+            Violation(
+                path=norm,
+                line=first_line,
+                rule="c-byte-array-blob",
+                message=(
+                    f"unlisted large C/C++ byte initializer ({total} byte literals >= "
+                    f"{DENSE_BYTE_FILE_THRESHOLD}); externalize firmware/calibration blobs "
+                    "or register audited open-source provenance"
+                ),
+            )
+        ]
+    max_allowed, _note = allow
+    if total > max_allowed:
+        return [
+            Violation(
+                path=norm,
+                line=first_line,
+                rule="c-byte-array-blob",
+                message=(
+                    f"C/C++ byte initializer ({total} byte literals) exceeds audited "
+                    f"ceiling ({max_allowed}) for {norm}"
+                ),
+            )
+        ]
+    return []
+
 
 def _itanium_nested_name_end(sym: str) -> int | None:
     """Return index immediately after nested-name terminator 'E' in _ZN...E, or None."""
@@ -598,6 +721,7 @@ def scan_bytes(
         return violations
 
     text = data.decode("utf-8", errors="replace")
+    violations.extend(check_c_byte_array_blobs(text, rel_path))
     violations.extend(scan_text(text, rel_path, extra_forbidden=extra_forbidden))
     return violations
 

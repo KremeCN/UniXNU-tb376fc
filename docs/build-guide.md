@@ -124,13 +124,14 @@ python3 -B tools/prepare_app_cryptex_addon.py \
   --out-dir /path/to/assets
 ```
 
-#### `--firmware-dir` (Extracted Device Firmware Blobs)
+#### `--firmware-dir` (Extracted Device Firmware & Sensor Registry Blobs)
 
-All 9 device firmware blobs are read from `--firmware-dir` (`gpu_*`, `bt_*`,
-and `touch_novatek.bin` link into read-only kernel Mach-O sections;
-`vpu30_2v.mbn` packs into `NGPUADD2` as `usr/local/share/vpu30_2v.mbn`).
-Expected source partition paths and SHA-256 digests are listed in
-[proprietary-files.txt](../proprietary-files.txt):
+All 11 device firmware and calibration blobs are read from `--firmware-dir`
+(`gpu_*`, `bt_*`, `touch_novatek.bin`, `aw882xx_acf.bin`, and
+`qsh_sensor_registry.bin` link into read-only kernel Mach-O sections via
+`libtb376fc_external_blobs.a`; `vpu30_2v.mbn` packs into `NGPUADD2` as
+`usr/local/share/vpu30_2v.mbn`). Expected source partition paths and SHA-256
+digests are listed in [proprietary-files.txt](../proprietary-files.txt):
 
 | Filename | Target Subsystem |
 |---|---|
@@ -142,7 +143,20 @@ Expected source partition paths and SHA-256 digests are listed in
 | `bt_nvm.bin` | WCN7750 Bluetooth NVM configuration |
 | `bt_ver.bin` | WCN7750 Bluetooth firmware version metadata |
 | `touch_novatek.bin` | Novatek NT36536 touch and active-stylus firmware |
+| `aw882xx_acf.bin` | Awinic AW88461 quad-speaker SmartPA profile (`/vendor/firmware/aw882xx_acf.bin`) |
+| `qsh_sensor_registry.bin` | Packed `TBQSHRG1` QSH sensor topology and per-unit factory IMU/ALS calibration (`tools/extract_sensor_registry.py`) |
 | `vpu30_2v.mbn` | Qualcomm Iris 3.3 / Venus VPU30 video decoder firmware (`PAS_ID=9`) |
+
+Generate `qsh_sensor_registry.bin` from your own TB376FC `persist` and `super`
+(or `vendor`) partition backups so your tablet's factory IMU/ALS calibration is
+preserved without redistributing device-extracted data:
+
+```bash
+python3 -B tools/extract_sensor_registry.py \
+  --persist-img /path/to/persist.img \
+  --super-img /path/to/super.img \
+  --out /path/to/firmware/qsh_sensor_registry.bin
+```
 
 ## 2. Step-by-Step Build & Verification
 
@@ -278,6 +292,20 @@ python3 -B tools/pack.py \
   --out /tmp/boot-tb376fc-verify.img \
   --report-out /tmp/boot-tb376fc-verify.json \
   -j "$(nproc)"
+```
+
+#### Booting on Hardware (RAM-Only `fastboot boot`)
+
+> **Important:** Physical `boot_a` and `boot_b` partitions on TB376FC are
+> `96 MiB` (`100,663,296 B`), whereas the monolithic `boot.img` is `105.0 MiB`
+> (`110,071,808 B`) because it embeds the 48 MiB trailing FAT32 ESP inside
+> ABL's RAM download buffer. Always boot in RAM with `fastboot boot` — **never**
+> run `fastboot flash boot`. Back up your device first, as the running OS
+> writes persistent Data, NVRAM, COW, and swap state to configured UFS Data
+> extents.
+
+```bash
+fastboot boot /tmp/boot-tb376fc-prod.img
 ```
 
 #### Diagnostic Performance Profiling (`tools/perf/`, Verification-Only)

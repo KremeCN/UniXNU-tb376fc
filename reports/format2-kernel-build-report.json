@@ -40,6 +40,30 @@
   },
   "selected_components": 11,
   "xnu_patches_applied": 111,
+  "xnu_patches_applied_pure_upstream": 105,
+  "four_layer_xnu_patch_verification": {
+    "xnu_tag": "xnu-12377.121.6",
+    "xnu_revision": "ac9718fb1af618d5ce8678d0dc6e8a58f252216f",
+    "duplicate_patches": 0,
+    "pure_upstream_7b12379": {
+      "arch_patches": 75,
+      "soc_patches": 3,
+      "os_patches": 4,
+      "device_patches": 23,
+      "total_patches": 105,
+      "applied_cleanly": 105,
+      "failed": 0
+    },
+    "with_arm64e_4k_arch_overlay": {
+      "arch_patches": 81,
+      "soc_patches": 3,
+      "os_patches": 4,
+      "device_patches": 23,
+      "total_patches": 111,
+      "applied_cleanly": 111,
+      "failed": 0
+    }
+  },
   "external_inputs": {
     "input_provenance": {
       "firmware_source": "env:UNIXNU_FIRMWARE_DIR",
@@ -151,7 +175,47 @@
       "stubbed": 11,
       "retained_crypto_seal_owner": "com.apple.kec.corecrypto",
       "fat32_free_bytes": 13415424,
-      "device_boot_verified": false
+      "pre_externalization_device_boot_verified": true,
+      "post_externalization_device_boot_verified": false,
+      "live_hardware_acceptance": {
+        "tested_revision": "890cd79229ab21ecd15af994bbc8c9a890599291",
+        "uefi_revision": "d44c89bdea9549337d02ecbb4b89d85a7b8b04f8",
+        "boot_method": "RAM-only fastboot boot without flashing Android boot partitions",
+        "overall_status": "PASS",
+        "pre_boot_android_b_slot": "_b",
+        "pre_boot_android_b_partitions_verified": [
+          "boot_b",
+          "init_boot_b",
+          "vendor_boot_b",
+          "dtbo_b",
+          "vbmeta_b"
+        ],
+        "pre_boot_android_b_hashes_identical": true,
+        "pre_boot_root_container_intact": true,
+        "usb_bus_speed_mbps": 480,
+        "usb_bNumInterfaces": 3,
+        "usb_config_wTotalLength": 103,
+        "usb_has_debug_interface_ff_db": false,
+        "usb_has_debug_endpoints_02_82": false,
+        "usb_sysfs_endpoints": [
+          "ep_01",
+          "ep_81",
+          "ep_83"
+        ],
+        "ncm_driver_binding_verified": true,
+        "awake_ncm_ping_tx": 4,
+        "awake_ncm_ping_rx": 4,
+        "awake_ncm_packet_loss_pct": 0,
+        "awake_ncm_rtt_avg_ms": 6.055,
+        "interactive_on_device_smoke_ok": true,
+        "interactive_on_device_checks": [
+          "desktop_and_settings_touch_gpu_scroll",
+          "power_button_s2idle_sleep_and_wake"
+        ],
+        "tested_pre_externalization_boot_img_sha256": "acac5d5c90d05130bf8660d4a3f24464ba0ca3989929b1d9236a73b1078d9b0d",
+        "post_externalization_rebuilt_boot_img_sha256": "c5f97834320cb686bc518a11e57a64ff2099e6e0d17e24eaed56625562579600",
+        "externalization_provenance_note": "Live Format 2 RAM-boot acceptance executed prior to open-source history rewrite externalizing aw882xx_acf.bin and qsh_sensor_registry.bin into --firmware-dir and rebuilding clean uefi-tb376fc SEC/DXE artifacts."
+      }
     },
     "partial_patch_tree_rejected": true
   },

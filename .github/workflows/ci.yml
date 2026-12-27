@@ -29,10 +29,12 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             clang \
+            device-tree-compiler \
             g++ \
+            libssl-dev \
             lld \
             llvm \
-            libssl-dev \
+            patch \
             python3
 
       - name: Run repository hygiene gate

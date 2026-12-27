@@ -9,10 +9,31 @@ This repository contains source code, build scripts, ABI descriptors, and
 patches only. It ships zero Apple, Qualcomm, or device-extracted proprietary
 firmware binaries or per-device calibration dumps (see
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for license attributions and
-hardware-interoperability register tables). Paired with the companion `uefi-tb376fc` UEFI firmware repository, an
-external UniXNU checkout, Mesa and Metal2Vulkan checkouts, an iOS SDK, and
-user-supplied stock/device assets, it reproducibly builds a complete Android v4
-`boot.img` and userspace GPU addon.
+hardware-interoperability register tables). Paired with the companion
+[`uefi-tb376fc`](https://github.com/KremeCN/uefi-tb376fc) UEFI firmware
+repository, the shared
+[`UniXNU-sm8735-common`](https://github.com/KremeCN/UniXNU-sm8735-common) SoC
+profile repository, an external UniXNU checkout, Mesa and Metal2Vulkan
+checkouts, an iOS SDK, and user-supplied stock/device assets, it reproducibly
+builds a complete Android v4 `boot.img` and userspace GPU addon.
+
+> **Warning — Data Persistence & RAM-Only Boot:**
+> - **Back up your device first:** This is experimental system software intended
+>   for experienced developers. Although booting via `fastboot boot` does not
+>   flash Android boot partitions, the running OS writes persistent state to
+>   configured UFS Data extents (`SHNGDAT1`, NVRAM, COW, and swap). Ensure you
+>   have a full backup and a working fastboot/recovery workflow before testing.
+> - **Do NOT flash `boot.img`:** The assembled monolithic `boot.img` is
+>   `105.0 MiB` (`110,071,808 B`, embedding the 48 MiB FAT32 ESP) for
+>   **RAM-only `fastboot boot`**, whereas physical UFS `boot_a` / `boot_b`
+>   partitions on TB376FC are `96 MiB` (`100,663,296 B`). Never run
+>   `fastboot flash boot`.
+> - **Target hardware & storage SKU:** Validated exclusively on the Lenovo
+>   Xiaoxin Pad Pro 13 (`TB376FC`, `SM8735P`, **12 GiB LPDDR5X / 256 GB UFS 4.0**
+>   Wi-Fi SKU; default `userdata` LBA geometry `6419880..59293690` in
+>   `dts/tb376fc.dts` matches the 256 GB UFS GPT layout, and fail-closed GPT
+>   range checks reject other storage capacities unless adjusted). Compatibility
+>   with other storage SKUs or `SM8735`-family devices is not claimed.
 
 > **UniXNU Format 2 Support:** This repository provides Format 2 board metadata ([board.toml](board.toml)),
 > kernel defconfig ([configs/tb376fc_defconfig](configs/tb376fc_defconfig)),
@@ -166,7 +187,7 @@ and `--mode verify` usage.
 | `drivers/storage/` | UFS 4.0 RO/RW storage, persistent NVRAM and COW store, verified block and memory helpers ([README](drivers/storage/README.md)) |
 | `drivers/video/vt/` | iPadOS 27 `H8.videodecoder` `VideoToolbox` hardware 8-bit H.264/HEVC decoder plug-in and probe CLI ([README](drivers/video/vt/README.md)) |
 | `patches/` | Upstream patches for XNU, UniXNU, AdrenoMetal, Turnip, and Metal2Vulkan ([README](patches/README.md)) |
-| `tools/` | `test.py`, `check_hygiene.py`, `build.py`, `build_rust_bridge.py`, `build_gpu_addon.py`, `prepare_app_cryptex_addon.py`, `pack.py`, `abi_gen.py`, `codesign4k.py`, `retained_emit.py`, `perf/`, `boot_stub/`, `abi/`, `policies/` |
+| `tools/` | `test.py`, `check_hygiene.py`, `build.py`, `build_rust_bridge.py`, `build_gpu_addon.py`, `prepare_app_cryptex_addon.py`, `extract_sensor_registry.py`, `pack.py`, `abi_gen.py`, `codesign4k.py`, `retained_emit.py`, `perf/`, `boot_stub/`, `abi/`, `policies/` |
 | `tests/` | Hygiene scanner tests (`test_check_hygiene.py`), pack/codesign tests (`test_pack_and_codesign.py`), and C11 XNU helper tests |
 | `reports/` | Sanitized host test, packaging determinism, and hardware verification reports referenced by `porting.toml` |
 | `configs/`, `dts/`, `scripts/` | Format 2 kernel configuration (`tb376fc_defconfig`), board device tree (`tb376fc.dts`), upstream `package.sh` entrypoint, and prelink regression policy |
@@ -188,7 +209,10 @@ except:
 
 - Files explicitly marked `SPDX-License-Identifier: MIT` under `drivers/gpu/`
   (derived from or integrated with MIT-licensed upstream UniXNU `Adreno740` /
-  `AdrenoMetal` components), which retain the **MIT** license.
+  `AdrenoMetal` components), which retain the **MIT** license (see
+  [LICENSES/MIT.txt](LICENSES/MIT.txt) and
+  [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
 - Upstream patch series under `patches/`, which follow their respective
   upstream project licenses (`APSL-2.0` for XNU in [LICENSES/APSL-2.0.txt](LICENSES/APSL-2.0.txt), `MIT` for AdrenoMetal /
-  Turnip / Metal2Vulkan, and `BSD-2-Clause-Patent` for UniXNU).
+  Turnip / Metal2Vulkan, and `BSD-2-Clause-Patent` for UniXNU; see
+  [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).

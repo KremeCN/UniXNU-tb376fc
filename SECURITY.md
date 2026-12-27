@@ -29,8 +29,12 @@ Please **do not** disclose exploitable kernel memory-corruption, SMMU escape,
 write-firewall bypass, or hardware-safety vulnerabilities in public issues.
 
 1. Use **GitHub Private Vulnerability Reporting** (the repository's **Security
-   -> Advisories -> Report a vulnerability** workflow) if enabled on the
-   hosting repository.
+   -> Advisories -> Report a vulnerability** workflow on
+   `https://github.com/KremeCN/UniXNU-tb376fc/security/advisories/new`). If
+   reporting against a fork or mirror where Private Vulnerability Reporting is
+   not enabled, contact the repository owner via the email listed on their
+   GitHub profile or open a minimal issue requesting a private contact channel
+   without disclosing exploit details.
 2. Include the affected file paths, commit hash, reproduction steps (or a host
    ASan+UBSan unit test demonstrating the fault), and impact assessment.
 3. Maintainers will acknowledge the report, evaluate impact, prepare a fix with

@@ -2963,6 +2963,100 @@ static void suite19_aw_partial_pwdn_idle_spf_and_mic_rpmh(void) {
         CHECK(tb376fc_t4_audio_rpmh_release(&ref, 8100ull) == 1);
         CHECK(ref.refcount == 0u);
     }
+
+    /* 19F. Synthetic 4-channel AW88461 ACF container parse, UFS fw_read load, and weak 0 B fallback */
+    {
+        auto wr16 = [](std::vector<uint8_t> &b, size_t off, uint16_t v) {
+            b[off + 0u] = static_cast<uint8_t>(v & 0xffu);
+            b[off + 1u] = static_cast<uint8_t>((v >> 8) & 0xffu);
+        };
+        auto wr32 = [](std::vector<uint8_t> &b, size_t off, uint32_t v) {
+            b[off + 0u] = static_cast<uint8_t>(v & 0xffu);
+            b[off + 1u] = static_cast<uint8_t>((v >> 8) & 0xffu);
+            b[off + 2u] = static_cast<uint8_t>((v >> 16) & 0xffu);
+            b[off + 3u] = static_cast<uint8_t>((v >> 24) & 0xffu);
+        };
+
+        const uint32_t hdrLen = 0x50u;
+        const uint32_t ddtNum = 4u;
+        const uint32_t ddtSize = ddtNum * 0x60u;
+        const uint32_t profPairs = 5u;
+        const uint32_t profLen = 0x3cu + profPairs * 4u;
+        std::vector<uint8_t> acf(hdrLen + ddtSize + ddtNum * profLen, 0u);
+
+        wr32(acf, 0x00u, TB376FC_AUDIO_ACF_MAGIC);
+        std::memcpy(acf.data() + 0x04u, "SYNTH-TB376FC", 13u);
+        std::memcpy(acf.data() + 0x1cu, "synthetic", 9u);
+        wr32(acf, 0x34u, ddtSize);
+        wr32(acf, 0x38u, ddtNum);
+        wr32(acf, 0x3cu, hdrLen);
+        wr32(acf, 0x40u, 0x01000000u);
+
+        for (uint32_t ch = 0u; ch < ddtNum; ++ch) {
+            const size_t eOff = hdrLen + ch * 0x60u;
+            const size_t pOff = hdrLen + ddtSize + ch * profLen;
+            wr32(acf, pOff + 0x04u, 0x01000000u);
+            wr32(acf, pOff + 0x10u, profPairs * 4u);
+            wr32(acf, pOff + 0x20u, 2u);
+            wr32(acf, pOff + 0x24u, 2u);
+
+            const uint16_t pairs[5][2] = {
+                { TB376FC_AUDIO_AW_REG_SYSCTRL,  0xf353u },
+                { TB376FC_AUDIO_AW_REG_SYSCTRL2, 0x0008u },
+                { TB376FC_AUDIO_AW_REG_I2SCFG1,  0x14c8u },
+                { TB376FC_AUDIO_AW_REG_I2SCFG2,  0x01a0u },
+                { TB376FC_AUDIO_AW_REG_I2SCFG3,  0x0210u },
+            };
+            for (uint32_t p = 0u; p < profPairs; ++p) {
+                wr16(acf, pOff + 0x3cu + p * 4u, pairs[p][0]);
+                wr16(acf, pOff + 0x3cu + p * 4u + 2u, pairs[p][1]);
+            }
+            uint32_t sum = 0u;
+            for (uint32_t k = 4u; k < profLen; ++k) sum += acf[pOff + k];
+            wr32(acf, pOff + 0x00u, sum);
+            const uint8_t crc = tb376fc_audio_aw_crc8(acf.data() + pOff, profLen);
+
+            std::memcpy(acf.data() + eOff + 0x04u, "aw88461", 7u);
+            wr16(acf, eOff + 0x14u, static_cast<uint16_t>(ch));
+            wr32(acf, eOff + 0x1cu, 4u);
+            wr32(acf, eOff + 0x20u, profLen);
+            wr32(acf, eOff + 0x24u, static_cast<uint32_t>(pOff));
+            wr32(acf, eOff + 0x28u, crc);
+            std::memcpy(acf.data() + eOff + 0x2cu, "Music", 5u);
+            wr32(acf, eOff + 0x4cu, TB376FC_AUDIO_AW_CHIPID_2308);
+        }
+
+        Tb376fcAudioAcfImage parsed{};
+        CHECK(tb376fc_audio_aw_parse_acf(acf.data(), acf.size(), TB376FC_AUDIO_AW_CHIPID_2308, &parsed) == TB376FC_AUDIO_OK);
+        CHECK(parsed.valid && parsed.ddt_entries == 4u);
+        for (uint32_t ch = 0u; ch < 4u; ++ch) {
+            CHECK(parsed.ch[ch].valid && parsed.ch[ch].reg_count == 5u && parsed.ch[ch].init_vol_raw == 8u);
+        }
+
+        /* Weak 0 B in-repo default fails closed when UFS fw_read is unavailable */
+        Tb376fcAudioAcfImage loaded{};
+        bool usedUfs = true;
+        CHECK(tb376fc_audio_aw_load_acf(nullptr, nullptr, nullptr, 0u, &loaded, &usedUfs) == TB376FC_AUDIO_ERR_ACF_FORMAT);
+        CHECK(!usedUfs && !loaded.valid);
+
+        /* UFS fw_read path loads and validates synthetic ACF cleanly */
+        auto mockFwRead = [](void *ctx, const char *relPath, void *dst, size_t cap, size_t *outBytes) -> int {
+            const auto *src = static_cast<const std::vector<uint8_t> *>(ctx);
+            if (!src || !relPath || std::strcmp(relPath, "adsp/aw882xx_acf.bin") != 0 || cap < src->size()) {
+                return -1;
+            }
+            std::memcpy(dst, src->data(), src->size());
+            *outBytes = src->size();
+            return TB376FC_UFS_FW_OK;
+        };
+        std::vector<uint8_t> scratch(8192u, 0u);
+        CHECK(tb376fc_audio_aw_load_acf(mockFwRead, &acf, scratch.data(), scratch.size(), &loaded, &usedUfs) == TB376FC_AUDIO_OK);
+        CHECK(usedUfs && loaded.valid);
+
+        /* Tampered payload byte fails CRC8 check */
+        acf.back() ^= 0xffu;
+        CHECK(tb376fc_audio_aw_parse_acf(acf.data(), acf.size(), TB376FC_AUDIO_AW_CHIPID_2308, &parsed) == TB376FC_AUDIO_ERR_ACF_CRC);
+    }
 }
 
 int main(void) {

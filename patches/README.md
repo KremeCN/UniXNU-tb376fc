@@ -59,7 +59,7 @@ Apply cumulatively in `patches/xnu/series` order (`patch -p1 --fuzz=0`) on top o
 | `patches/xnu/0020-osfmk-serial-console-usb-debug-tap.patch` | `osfmk/console/serial_console.c` | `+12/-0` | Non-blocking USB debug ring mirror hook in kernel console output |
 | `patches/xnu/0021-bsd-kern-proc-kqworkloop-limits-sentinel.patch` | `bsd/kern/kern_proc.c` | `+4/-2` | `kqworkloop` process limits sentinel guard |
 | `patches/xnu/0022-iokit-ioservice-storage-epoch-barrier.patch` | `iokit/Kernel/IOService.cpp` | `+42/-12` | Storage matching epoch barrier in `IOService` |
-| `patches/xnu/0023-config-newvers-deterministic-stamp.patch` | `config/newvers.pl` | `+7/-0` | Opt-in deterministic `newvers.pl` timestamp, builder, and `OBJROOT` stamping under `XNU_DETERMINISTIC_BUILD=1` (`KERNEL_BUILDER` override support) |
+| `patches/xnu/0023-config-newvers-deterministic-stamp.patch` | `config/newvers.pl` | `+6/-0` | Opt-in deterministic `newvers.pl` timestamp, builder, and `OBJROOT` stamping under `XNU_DETERMINISTIC_BUILD=1` (`KERNEL_BUILDER` override support) |
 
 ---
 
