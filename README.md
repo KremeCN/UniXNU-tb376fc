@@ -1,5 +1,7 @@
 # TB376FC Board Support for UniXNU
 
+English | [中文](README.zh-CN.md)
+
 Open-source board support package, kernel drivers, upstream patch series, and
 deterministic image-packaging toolchain for running **UniXNU** (iPadOS 27.0.1,
 build `24A446`, `arm64e`) on the **Lenovo Xiaoxin Pad Pro 13 (TB376FC /
@@ -17,7 +19,8 @@ profile repository, an external UniXNU checkout, Mesa and Metal2Vulkan
 checkouts, an iOS SDK, and user-supplied stock/device assets, it reproducibly
 builds a complete Android v4 `boot.img` and userspace GPU addon.
 
-> **Warning — Data Persistence & RAM-Only Boot:**
+> [!WARNING]
+> **Experimental Software — Data Persistence & RAM-Only Boot**
 > - **Back up your device first:** This is experimental system software intended
 >   for experienced developers. Although booting via `fastboot boot` does not
 >   flash Android boot partitions, the running OS writes persistent state to
@@ -30,10 +33,11 @@ builds a complete Android v4 `boot.img` and userspace GPU addon.
 >   `fastboot flash boot`.
 > - **Target hardware & storage SKU:** Validated exclusively on the Lenovo
 >   Xiaoxin Pad Pro 13 (`TB376FC`, `SM8735P`, **12 GiB LPDDR5X / 256 GB UFS 4.0**
->   Wi-Fi SKU; default `userdata` LBA geometry `6419880..59293690` in
->   `dts/tb376fc.dts` matches the 256 GB UFS GPT layout, and fail-closed GPT
->   range checks reject other storage capacities unless adjusted). Compatibility
->   with other storage SKUs or `SM8735`-family devices is not claimed.
+>   Wi-Fi SKU). The UFS storage driver validates the on-disk `userdata` GPT
+>   layout against the expected 256 GB partition geometry (`board.toml` and
+>   `drivers/storage/Sm8735UfsRoProbe.h`) and refuses to mount mismatched
+>   layouts. Compatibility with other storage SKUs or `SM8735`-family devices is
+>   not claimed.
 
 > **UniXNU Format 2 Support:** This repository provides Format 2 board metadata ([board.toml](board.toml)),
 > kernel defconfig ([configs/tb376fc_defconfig](configs/tb376fc_defconfig)),
@@ -45,9 +49,10 @@ builds a complete Android v4 `boot.img` and userspace GPU addon.
 > entrypoint ([scripts/package.sh](scripts/package.sh) `--check`), the
 > structured porting record ([porting.toml](porting.toml)), and the firmware
 > manifest ([proprietary-files.txt](proprietary-files.txt)). Full Android v4
-> `boot.img` assembly uses `tools/build_uefi.py` and `tools/pack.py`
-> (required for TB376FC's `DynamicBoot` trampoline and two-pass SEC + High-DRAM
-> DXE UEFI layout).
+> `boot.img` assembly builds UEFI firmware via `tools/build_uefi.py` in
+> [`uefi-tb376fc`](https://github.com/KremeCN/uefi-tb376fc) and packs the final
+> image via `tools/pack.py` in this repository (required for TB376FC's
+> `DynamicBoot` trampoline and two-pass SEC + High-DRAM DXE UEFI layout).
 
 ## Overview
 
@@ -85,23 +90,31 @@ builds a complete Android v4 `boot.img` and userspace GPU addon.
 - **Production and verification builds**:
   - Production images (`--mode prod`) retain CDC-NCM networking and USB-OTG
     functionality without exposing the USB debug interface. Verification images
-    (`--mode verify`) additionally enable USB diagnostics, performance tracing
-    support, and automated testing features. Both modes share the same kernel
-    binary.
+    (`--mode verify`) additionally enable the USB debug console and automated
+    testing features, and support opt-in `PRF1` performance tracing
+    (`tb376fc-perf-trace=1`). Both modes share the same kernel binary.
   - See [docs/build-guide.md](docs/build-guide.md) for configuration details
     and [docs/hardware-matrix.md](docs/hardware-matrix.md) for per-subsystem
     status tiers, validation coverage, and known limitations.
 - **Host test and CI verification**:
   - `tools/test.py` runs 88 host verification targets (65 ASan+UBSan C/C++
     driver and XNU helper suites, 11 C11/C++17 header checks, and 12 repository
-    hygiene, packaging, signing, lockfile, and trace-tooling checks), enforced
-    by `.github/workflows/ci.yml`.
+    hygiene, packaging, signing, lockfile, and trace-tooling checks), configured
+    in `.github/workflows/ci.yml` and runnable locally.
   - `tools/build.py` cross-compiles all 18 kernel and userspace components and
     audits kernel objects for zero FP/SIMD instructions, zero `dc zva`
     instructions, zero stack-protector imports, and zero `__mod_init_func`
     sections.
 
 ## Quick Start
+
+> [!NOTE]
+> Running steps 1–2 (**host verification tests and repository hygiene**) does
+> not require an iOS SDK, external device firmware, or Apple OS images — only
+> standard host tools (`python3`, `clang`/`lld`/`llvm`, `g++`, `dtc`, `patch`,
+> and `libssl-dev`). Steps 3–6 require the external checkouts, SDK, UEFI
+> artifacts, and device/OS assets documented in
+> [docs/build-guide.md](docs/build-guide.md).
 
 ```bash
 # 1. Run all 88 host verification targets
