@@ -1,0 +1,17 @@
+diff --git a/config/newvers.pl b/config/newvers.pl
+--- a/config/newvers.pl
++++ b/config/newvers.pl
+@@ -159,7 +159,13 @@
+ # Allow environment to override some versioning information (allowing for
+ # reproducible builds or building with changes that shouldn't affect the
+ # build artifacts).
++if ($ENV{'XNU_DETERMINISTIC_BUILD'}) {
++  $BUILD_DATE    = 'Thu Jan  1 00:00:00 UTC 1970' unless $ENV{'KERNEL_BUILD_DATE'};
++  $BUILDER       = 'unixnu'                       unless $ENV{'KERNEL_BUILDER'};
++  $BUILD_OBJROOT = "xnu/$BUILD_CONFIG"            unless $ENV{'KERNEL_BUILD_OBJROOT'};
++}
+ $BUILD_DATE    = $ENV{'KERNEL_BUILD_DATE'}    ? $ENV{'KERNEL_BUILD_DATE'}    : $BUILD_DATE;
++$BUILDER       = $ENV{'KERNEL_BUILDER'}       ? $ENV{'KERNEL_BUILDER'}       : $BUILDER;
+ $BUILD_OBJROOT = $ENV{'KERNEL_BUILD_OBJROOT'} ? $ENV{'KERNEL_BUILD_OBJROOT'} : $BUILD_OBJROOT;
+ 
+ my $file;

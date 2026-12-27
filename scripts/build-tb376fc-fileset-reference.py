@@ -129,6 +129,38 @@ def _prepare_clean_upstream_xnu_source(tree_root: Path, device_root: Path, ref_t
     stamp.write_text(signature + "\n", encoding="utf-8")
 
 
+def _ensure_path_free_upstream_archives(tree_root: Path) -> None:
+    """Rebuild libfirehose_kernel.a and libpthread_kernel.a with -ffile-prefix-map if they embed tree_root."""
+    tree_bytes = str(tree_root).encode("utf-8")
+    env = dict(os.environ, ZERO_AR_DATE="1")
+    ccc_prev = env.get("CCC_OVERRIDE_OPTIONS", "#").strip() or "#"
+    env["CCC_OVERRIDE_OPTIONS"] = (
+        f"{ccc_prev} "
+        f"+-ffile-prefix-map={tree_root}/.cache/libpthread-work=libpthread "
+        f"+-ffile-prefix-map={tree_root}/.cache/libdispatch-work=libdispatch "
+        f"+-ffile-prefix-map={tree_root}=tree "
+        "+-fdebug-compilation-dir=."
+    )
+
+    firehose_ar = tree_root / ".cache/fakeroot/usr/local/lib/kernel/libfirehose_kernel.a"
+    firehose_script = tree_root / "scripts/build-firehose.sh"
+    if firehose_ar.is_file() and firehose_script.is_file() and tree_bytes in firehose_ar.read_bytes():
+        res_fh = subprocess.run(["bash", str(firehose_script)], cwd=str(tree_root), env=env)
+        if res_fh.returncode != 0:
+            _fail("deterministic rebuild of libfirehose_kernel.a failed")
+        if tree_bytes in firehose_ar.read_bytes():
+            _fail(f"libfirehose_kernel.a still embeds build tree path: {firehose_ar}")
+
+    pthread_ar = tree_root / "build/libpthread-kernel/libpthread_kernel.a"
+    pthread_script = tree_root / "scripts/build-libpthread-kernel.py"
+    if pthread_ar.is_file() and pthread_script.is_file() and tree_bytes in pthread_ar.read_bytes():
+        res_pt = subprocess.run([sys.executable, "-B", str(pthread_script)], cwd=str(tree_root), env=env)
+        if res_pt.returncode != 0:
+            _fail("deterministic rebuild of libpthread_kernel.a failed")
+        if tree_bytes in pthread_ar.read_bytes():
+            _fail(f"libpthread_kernel.a still embeds build tree path: {pthread_ar}")
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--tree", type=Path, default=Path("."))
@@ -141,10 +173,20 @@ def main(argv: list[str] | None = None) -> int:
     if not upstream_script.is_file():
         _fail(f"missing upstream build-fileset-release-reference.py: {upstream_script}")
 
+    _ensure_path_free_upstream_archives(tree_root)
+
     ref_out = tree_root / "build/xnu/fileset-reference"
     ref_out.mkdir(parents=True, exist_ok=True)
     ref_tree = tree_root / "build/xnu/fileset-reference-tree"
     ref_tree.mkdir(parents=True, exist_ok=True)
+
+    det_bin = ref_tree / ".deterministic-bin"
+    det_bin.mkdir(parents=True, exist_ok=True)
+    whoami_shim = det_bin / "whoami"
+    whoami_body = "#!/bin/sh\necho unixnu\n"
+    if not whoami_shim.is_file() or whoami_shim.read_text(encoding="utf-8") != whoami_body:
+        whoami_shim.write_text(whoami_body, encoding="utf-8")
+        os.chmod(whoami_shim, 0o755)
 
     _link(tree_root / ".cache/fakeroot", ref_tree / ".cache/fakeroot")
     for sub in ("corecrypto-2023", "libpthread-kernel", "armdt-platform", "armcpu"):
@@ -153,16 +195,43 @@ def main(argv: list[str] | None = None) -> int:
 
     _prepare_clean_upstream_xnu_source(tree_root, device_root, ref_tree)
 
-    anchor = (
+    stub_anchor = (
         r'''stub_names = sorted(set(re.findall(r'^\s+"(_(?:native_[a-z0-9_]+|boot_log_[a-z0-9_]+|boot_cache_input_capture))"', build_log, re.M)))'''
     )
-    replacement = (
+    stub_replacement = (
         r'''stub_names = sorted(set(re.findall(r'^\s+"(_(?:native_[a-z0-9_]+|boot_log_[a-z0-9_]+|boot_cache_input_capture|arm64_platform_sleep_hook))"', build_log, re.M)))'''
     )
+    env_anchor = (
+        "    env = dict(os.environ, KERNEL_SDKROOT=str(sdk),\n"
+        "               XNU_AVAILABILITY_PL=str(sdk/'usr/local/libexec/availability.pl'))"
+    )
+    env_replacement = (
+        "    env = dict(os.environ, KERNEL_SDKROOT=str(sdk),\n"
+        "               XNU_AVAILABILITY_PL=str(sdk/'usr/local/libexec/availability.pl'),\n"
+        "               ZERO_AR_DATE='1',\n"
+        "               KERNEL_BUILD_DATE='Thu Jan  1 00:00:00 UTC 1970',\n"
+        "               KERNEL_BUILD_OBJROOT='xnu/release',\n"
+        "               PATH=str(root / '.deterministic-bin') + os.pathsep + os.environ.get('PATH', ''))"
+    )
+    flags_anchor = "    if platform.system() == 'Linux':\n        flags += ' -fno-ptrauth-auth-traps'"
+    flags_replacement = (
+        "    flags += f' -ffile-prefix-map={source}=xnu -ffile-prefix-map={output}=ref -ffile-prefix-map={root}=tree -fdebug-compilation-dir=.'\n"
+        "    if platform.system() == 'Linux':\n        flags += ' -fno-ptrauth-auth-traps'"
+    )
+
+    ld_anchor = "        'LD_KERNEL_ARCHIVES='+' '.join(["
+    ld_replacement = "        'LD_KERNEL_ARCHIVES='+' '.join([f'-Wl,-oso_prefix,{root}/',"
+
     source = upstream_script.read_text(encoding="utf-8")
-    if source.count(anchor) != 1:
-        _fail("upstream build-fileset-release-reference.py stub_names anchor changed")
-    patched_body = source.replace(anchor, replacement, 1)
+    for label, anc in (("stub_names", stub_anchor), ("env", env_anchor), ("flags", flags_anchor), ("ld", ld_anchor)):
+        if source.count(anc) != 1:
+            _fail(f"upstream build-fileset-release-reference.py {label} anchor changed")
+    patched_body = (
+        source.replace(stub_anchor, stub_replacement, 1)
+        .replace(env_anchor, env_replacement, 1)
+        .replace(flags_anchor, flags_replacement, 1)
+        .replace(ld_anchor, ld_replacement, 1)
+    )
     bridge_sha = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
     generated_source = f"# bridge_script_sha256: {bridge_sha}\n" + patched_body
     generated_script = ref_tree / "build-fileset-release-reference-tb376fc.py"

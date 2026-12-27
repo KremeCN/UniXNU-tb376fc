@@ -647,7 +647,7 @@ def apply_xnu_patch_series(
     *,
     patch_bin: Path | str = "patch",
     patch_dir: Path | None = None,
-    expected_count: int | None = 22,
+    expected_count: int | None = 23,
 ) -> list[str]:
     """Copy only the files touched by patches/xnu/series into work_xnu and apply all patches at --fuzz=0."""
     resolved_patch_dir = patch_dir if patch_dir is not None else (REPO_ROOT / "patches/xnu")
@@ -2362,11 +2362,18 @@ def link_kernel(
 
     # Substitute recorded compiler executable with the active --llvm-bin / UNIXNU_LLVM_BIN toolchain.
     link_compiler = _substitute_compiler_argv0(ldflags_tokens[0], clang, clangxx)
+    dot_config = tree_root.parent / ".config"
+    oso_prefix_flags = (
+        [f"-Wl,-oso_prefix,{tree_root}/"]
+        if dot_config.is_file() and "CONFIG_XNU_DETERMINISTIC_BUILD=y" in dot_config.read_text(encoding="utf-8")
+        else []
+    )
     link_cmd: list[str] = [
         link_compiler,
         "-target", TARGET_TRIPLE,
         f"-B{Path(link_compiler).parent}",
         *ldflags_tokens[1:],
+        *oso_prefix_flags,
         "-filelist", str(merged_fl),
         "lastkerneldataconst.o",
         "lastkernelconstructor.o",

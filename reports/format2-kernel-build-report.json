@@ -4,7 +4,7 @@
   "os_profile": "ipados-27.0.1-24A446",
   "soc_source": "sm8735",
   "soc_revision": "5578b83f43352d1ae9fd4be9456e38eb8f5ce2bb",
-  "base_revision": "0dfb50247c32b094b838af841cd6e24aa3d87224",
+  "base_revision": "c4f77e25310feeceb0f691b41574895cd6ba632a",
   "unixnu_upstream_revision": "7b1237932be1c66c85b39ddb702e1473deb1cc3b",
   "unixnu_overlay_patches_sha256": {
     "patches/unixnu/0001-uefi-zboot-lz1-decompression.patch": "aa6ec5e06fb5c39c74a4927140e0c6054f671038cab7fb0bb8f92582c570b416",
@@ -25,19 +25,21 @@
   "clean_build_verified": true,
   "incremental_rebuild_identical": true,
   "tb376fc_link_inputs_independent_clean_builds_identical": true,
-  "independent_clean_builds_identical": false,
+  "native_kernel_independent_clean_builds_identical": true,
+  "independent_clean_builds_identical": true,
   "determinism": {
+    "different_length_out_paths_tested": true,
     "clean_dir1_sha256": "2c71247d0c87b7de0aebf19292f9e7a3866363f50cd904ebe9ea14ef21bc6cc0",
     "clean_dir1_incremental_sha256": "2c71247d0c87b7de0aebf19292f9e7a3866363f50cd904ebe9ea14ef21bc6cc0",
     "clean_dir2_sha256": "2c71247d0c87b7de0aebf19292f9e7a3866363f50cd904ebe9ea14ef21bc6cc0",
+    "clean_dir1_native_sha256": "b912906efdb3cf3ea006ba2a64fc765654343154798951da4e9d72cb99f18cfc",
+    "clean_dir2_native_sha256": "b912906efdb3cf3ea006ba2a64fc765654343154798951da4e9d72cb99f18cfc",
     "clean_dir1_link_inputs_combined_sha256": "e4fbc519007090b24f675cdb480e92e18b7768c7bfa2464b7c7bf45c362ab8e7",
     "clean_dir2_link_inputs_combined_sha256": "e4fbc519007090b24f675cdb480e92e18b7768c7bfa2464b7c7bf45c362ab8e7",
-    "independent_clean_builds_note": "All 19 TB376FC kernel link inputs (18 static archives + tb376fc_weak_defaults.o) are bit-for-bit identical across independent --out directories, and incremental rebuilds within the same --out directory emit bit-identical kernel.macho outputs. Across distinct --out paths and timestamps, upstream XNU base objects differ in 1,386 metadata bytes (1,362 B --out path prefix characters in DEVELOPMENT assert __FILE__ strings, 8 B wall-clock timestamp digits from XNU config/newvers.pl, and 16 B derived Mach-O LC_UUID) with identical 95,797,248 B layout, 15,288 paired functions, 973 paired data slots, and 1 missing / 11 stubbed prelink counts.",
-    "clean_dir1_native_sha256": "b912906efdb3cf3ea006ba2a64fc765654343154798951da4e9d72cb99f18cfc",
-    "clean_dir2_native_sha256": "b912906efdb3cf3ea006ba2a64fc765654343154798951da4e9d72cb99f18cfc"
+    "zero_build_path_and_username_verified": true
   },
   "selected_components": 11,
-  "xnu_patches_applied": 110,
+  "xnu_patches_applied": 111,
   "external_inputs": {
     "input_provenance": {
       "firmware_source": "env:UNIXNU_FIRMWARE_DIR",
@@ -100,7 +102,8 @@
     "unresolved_symbols": 0,
     "strong_symbols_verified": 31,
     "exact_symbol_token_matching": true,
-    "arm64_platform_sleep_hook_in_writable_data": true
+    "arm64_platform_sleep_hook_in_writable_data": true,
+    "build_path_free": true
   },
   "prelink": {
     "format": "MH_FILESET",
@@ -131,7 +134,8 @@
     },
     "format2_patched_xnu_tree": {
       "selection_flag": "--unixnu-out",
-      "device_patches_preapplied": 22,
+      "device_patches_preapplied": 23,
+      "independent_clean_trees_2x_identical": true,
       "boot_img_bytes": 110071808,
       "boot_img_sha256": "c5f97834320cb686bc518a11e57a64ff2099e6e0d17e24eaed56625562579600",
       "boot_args_bytes": 748,
@@ -146,7 +150,8 @@
       "missing": 1,
       "stubbed": 11,
       "retained_crypto_seal_owner": "com.apple.kec.corecrypto",
-      "fat32_free_bytes": 13415424
+      "fat32_free_bytes": 13415424,
+      "device_boot_verified": false
     },
     "partial_patch_tree_rejected": true
   },

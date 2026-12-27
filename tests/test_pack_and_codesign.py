@@ -579,6 +579,7 @@ class Format2MetadataTests(unittest.TestCase):
         self.assertIn("XNU_NATIVE_RAM_BLOCK", parsed_keys)
         self.assertIn("XNU_SOURCE_STORAGE", parsed_keys)
         self.assertIn("XNU_OWNER_DATA_VOLUME_UUID", parsed_keys)
+        self.assertIn("XNU_DETERMINISTIC_BUILD", parsed_keys)
         self.assertIn("XNU_EXTRA_CFLAGS", parsed_keys)
         self.assertIn("XNU_EXTRA_LD_ARCHIVES", parsed_keys)
 
@@ -587,13 +588,18 @@ class Format2MetadataTests(unittest.TestCase):
             for ln in defcfg_lines
             if ln.strip() and not ln.strip().startswith("#")
         )
+        self.assertEqual(defcfg_map["XNU_DETERMINISTIC_BUILD"], "y")
         for required_flag in (
             "-DXNU_M4_QEMU_STORAGE=1",
             "-DXNU_M4_RETAINED_CRYPTO=1",
             "-DXNU_NATIVE_RAM_BLOCK=1",
+            "-ffile-prefix-map={tree}/.cache/xnu-work=xnu",
+            "-ffile-prefix-map={tree}=tree",
+            "-fdebug-compilation-dir=.",
         ):
             self.assertIn(required_flag, defcfg_map["XNU_EXTRA_CFLAGS"])
         ld_archives = defcfg_map["XNU_EXTRA_LD_ARCHIVES"]
+        self.assertIn("-Wl,-oso_prefix,{tree}/", ld_archives)
         self.assertIn("{tree}/build/tb376fc-kernel/tb376fc_weak_defaults.o", ld_archives)
         self.assertNotIn("libtb376fc_display_dpu.a", ld_archives)
         for archive_name in (
@@ -1008,6 +1014,17 @@ class Format2BridgeHardeningTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 prepare_src(tree_root, dev_root, ref_tree)
             self.assertFalse(stamp.is_file(), "failed reverse-patch must not leave a stale cache stamp")
+
+    def test_newvers_deterministic_patch_stamping(self) -> None:
+        patch_path = REPO_ROOT / "patches/xnu/0023-config-newvers-deterministic-stamp.patch"
+        self.assertTrue(patch_path.is_file())
+        series = [
+            ln.strip()
+            for ln in (REPO_ROOT / "patches/xnu/series").read_text(encoding="utf-8").splitlines()
+            if ln.strip() and not ln.lstrip().startswith("#")
+        ]
+        self.assertEqual(len(series), 23)
+        self.assertEqual(series[-1], "0023-config-newvers-deterministic-stamp.patch")
 
 
 if __name__ == "__main__":

@@ -63,7 +63,15 @@ def _resolve_device_root(tree_root: Path) -> Path:
     raise AssertionError("unreachable")
 
 
-def _audit_native_kernel(kernel: Path, pack_mod: object, nm: Path, otool: Path, env: dict[str, str]) -> None:
+def _audit_native_kernel(
+    kernel: Path,
+    pack_mod: object,
+    nm: Path,
+    otool: Path,
+    env: dict[str, str],
+    *,
+    tree_root: Path | None = None,
+) -> None:
     undefs = [
         ln.strip()
         for ln in pack_mod.run_cmd([nm, "-u", kernel], env=env).stdout.splitlines()  # type: ignore[attr-defined]
@@ -86,6 +94,16 @@ def _audit_native_kernel(kernel: Path, pack_mod: object, nm: Path, otool: Path, 
 
     nm_m = pack_mod.run_cmd([nm, "-m", kernel], env=env).stdout.splitlines()  # type: ignore[attr-defined]
     pack_mod.verify_kernel_symbol_contract(nm_m)  # type: ignore[attr-defined]
+
+    if tree_root is not None:
+        raw_kernel = kernel.read_bytes()
+        probe_paths = [tree_root.resolve()]
+        if len(tree_root.resolve().parents) >= 4:
+            probe_paths.append(tree_root.resolve().parents[3])
+        for p in probe_paths:
+            p_bytes = str(p).encode("utf-8")
+            if len(p_bytes) >= 4 and p_bytes in raw_kernel:
+                _fail(f"native kernel embeds non-reproducible build path {p}; check -ffile-prefix-map")
 
 
 def _prepare_xnu_prelink_dir(tree_root: Path, device_root: Path, tmp: Path, patch_bin: Path) -> Path:
@@ -194,7 +212,7 @@ def main(argv: list[str] | None = None) -> int:
     if ref_path is not None and not ref_path.is_file():
         _fail(f"--fileset-reference kernel not found: {ref_path}")
 
-    _audit_native_kernel(kernel_path, pack_mod, nm, otool, env)
+    _audit_native_kernel(kernel_path, pack_mod, nm, otool, env, tree_root=tree_root)
 
     with tempfile.TemporaryDirectory(prefix="tb376fc-f2-prelink-") as tmp_s:
         tmp = Path(tmp_s)

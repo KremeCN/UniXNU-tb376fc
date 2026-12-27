@@ -32,7 +32,7 @@ During early XNU bring-up:
 
 1. **XNU + Retained Apple Fileset (`tools/retained_emit.py`)**:
    - The native `arm64e` kernel links 1,035 upstream XNU objects, 32 patched
-     XNU overlays (`patches/xnu/0001..0022` + `KernelConfigTables.cpp`),
+     XNU overlays (`patches/xnu/0001..0023` + `KernelConfigTables.cpp`),
      patched `ArmCpu`, 5-family ABI bindings (`libtb376fc_abi_bindings.a`),
      upstream support adapters (`GeniSpi`, `xnu_crypto`,
      `IOBlockStorageDevice`, `NativeRamBlock`, `NativeAES`,
